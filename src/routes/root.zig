@@ -3,6 +3,7 @@
 
 pub const types = @import("types.zig");
 pub const weights = @import("weights.zig");
+pub const forward_plan = @import("forward_plan.zig");
 pub const hint8 = @import("hint8/plan.zig");
 pub const oq4e = @import("oq4e/plan.zig");
 

@@ -148,4 +148,19 @@ pub fn build(b: *std.Build) void {
     const run_ckpt = b.addRunArtifact(ckpt_test);
     run_ckpt.setCwd(b.path("."));
     test_step.dependOn(&run_ckpt.step);
+
+    const fp_test = b.addTest(.{
+        .name = "qwen4-forward-plan-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/forward_plan_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+    });
+    const run_fp = b.addRunArtifact(fp_test);
+    run_fp.setCwd(b.path("."));
+    test_step.dependOn(&run_fp.step);
 }
