@@ -68,7 +68,7 @@ pub fn validateAndSummarize(
 /// on the `hint8` route (decode/verify vs prefill selects tile variants within the same core).
 pub fn layerPlan(cfg: config.Config, layer_idx: u32, is_prefill: bool) types.LayerGraphBinding {
     const kind = types.layerKindFor(cfg, layer_idx);
-    const has_ple = cfg.has_ple and layer_idx == 2;
+    const has_ple = cfg.isPleLayer(layer_idx);
     const is_full = cfg.isFullAttnLayer(layer_idx);
     const is_moe = cfg.isMoe();
 

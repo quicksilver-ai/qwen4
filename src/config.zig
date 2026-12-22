@@ -97,6 +97,12 @@ pub const Config = struct {
         return self.num_experts > 0 and self.num_experts_per_tok > 0;
     }
 
+    pub fn isPleLayer(self: Config, layer: u32) bool {
+        if (!self.has_ple) return false;
+        const target = self.ple_layer_idx orelse 1;
+        return layer == target;
+    }
+
     pub fn rotaryDims(self: Config) u32 {
         const rd_f = @round(@as(f32, @floatFromInt(self.head_dim)) * self.partial_rotary_factor);
         var rd: u32 = @intFromFloat(@max(0.0, rd_f));

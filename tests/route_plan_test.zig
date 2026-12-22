@@ -59,18 +59,27 @@ test "routes/hint8: validates HINT8/HINT4L pack, binds 100% KGDAG graphs, and re
     try testing.expect(sum.uses_fwht256);
     try testing.expect(!sum.uses_sigtab_bf16_gates);
 
-    // Layer 2 carries PLE + GDN + MoE; Layer 3 is Full Attention + MoE.
+    // Layer 1 (0-based, from 1-based ple_layer_ids=[2]) carries PLE + GDN + MoE; Layer 3 is Full Attention + MoE.
+    const l1_dec = qwen4.routes.hint8.layerPlan(cfg, 1, false);
+    try testing.expect(l1_dec.has_ple);
+    try testing.expectEqual(qwen4.routes.types.LayerKind.gdn_moe, l1_dec.kind);
+    try testing.expectEqualStrings("qwen4_gdn_chunk_inplace", l1_dec.attn_or_gdn_graph);
+    try testing.expectEqualStrings("nax_int8_moe_hint4l_g16_decode_bf16", l1_dec.mlp_or_moe_graph);
+
     const l2_dec = qwen4.routes.hint8.layerPlan(cfg, 2, false);
-    try testing.expect(l2_dec.has_ple);
-    try testing.expectEqual(qwen4.routes.types.LayerKind.gdn_moe, l2_dec.kind);
-    try testing.expectEqualStrings("qwen4_gdn_chunk_inplace", l2_dec.attn_or_gdn_graph);
-    try testing.expectEqualStrings("nax_int8_moe_hint4l_g16_decode_bf16", l2_dec.mlp_or_moe_graph);
+    try testing.expect(!l2_dec.has_ple);
 
     const l3_pre = qwen4.routes.hint8.layerPlan(cfg, 3, true);
     try testing.expect(!l3_pre.has_ple);
     try testing.expectEqual(qwen4.routes.types.LayerKind.full_attn_moe, l3_pre.kind);
     try testing.expectEqualStrings("nax_prefill_int8_dk256_wn2", l3_pre.attn_or_gdn_graph);
     try testing.expectEqualStrings("qwen4_int8_attn_gate_rot_quant", l3_pre.epilogue_graph);
+
+    // Explicit ple_layer_idx override (0-based) is honored by both routes.
+    var custom_ple = cfg;
+    custom_ple.ple_layer_idx = 5;
+    try testing.expect(!qwen4.routes.hint8.layerPlan(custom_ple, 1, false).has_ple);
+    try testing.expect(qwen4.routes.hint8.layerPlan(custom_ple, 5, false).has_ple);
 
     // Fail-closed refusals
     try testing.expectError(error.RoutePackMismatch, qwen4.routes.hint8.validateAndSummarize(makeOq4eConfig(), 16384, 0));
@@ -94,9 +103,13 @@ test "routes/oq4e: validates oQ4e BF16 affine pack, binds BF16/sigtab/row-inv KG
     try testing.expect(sum.uses_q4_row_invariant);
 
     // Decode uses strict 0-ULP row-invariant Q4-G64 GEMV; prefill uses BM=64 NAX BF16 Q4-G64.
+    const l1_dec = qwen4.routes.oq4e.layerPlan(cfg, 1, false);
+    try testing.expect(l1_dec.has_ple);
+    try testing.expectEqualStrings("nax_bf16_q4_g64_row_inv_bf16", l1_dec.qkv_graph);
+    try testing.expectEqualStrings("nax_bf16_sigtab_swiglu_bf16", l1_dec.epilogue_graph);
+
     const l2_dec = qwen4.routes.oq4e.layerPlan(cfg, 2, false);
-    try testing.expectEqualStrings("nax_bf16_q4_g64_row_inv_bf16", l2_dec.qkv_graph);
-    try testing.expectEqualStrings("nax_bf16_sigtab_swiglu_bf16", l2_dec.epilogue_graph);
+    try testing.expect(!l2_dec.has_ple);
 
     const l3_pre = qwen4.routes.oq4e.layerPlan(cfg, 3, true);
     try testing.expectEqualStrings("nax_bf16_gemm_q4_g64_bf16", l3_pre.qkv_graph);
