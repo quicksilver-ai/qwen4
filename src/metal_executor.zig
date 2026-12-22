@@ -20,6 +20,7 @@ const config = @import("config.zig");
 const route = @import("route.zig");
 const kv_cache = @import("kv_cache.zig");
 const ckpt = @import("shared/checkpoint_loader.zig");
+const mw = @import("shared/metal_weights.zig");
 const model_weights = @import("shared/model_weights.zig");
 const forward_plan = @import("routes/forward_plan.zig");
 const forward_dataflow = @import("routes/forward_dataflow.zig");
@@ -70,6 +71,7 @@ pub const MetalExecutor = struct {
     max_concurrent: u32,
     ctx: qs.Context,
     weights_arena: qs.Arena,
+    ple_arena: ?qs.Arena = null,
     state_arena: qs.Arena,
     scratch_arena: qs.Arena,
     weights: model_weights.LoadedQwen4Weights,
@@ -118,6 +120,56 @@ pub const MetalExecutor = struct {
 
         var weights = try model_weights.loadModelWeights(allocator, &weights_arena, &idx, cfg, active_route);
         errdefer weights.deinit();
+
+        // Optional external PLE table directory (env `MLX_SERVE_QWEN4_NGRAM_TABLE` or sibling `ple_ngram_table.dir`)
+        var ple_arena_opt: ?qs.Arena = null;
+        errdefer if (ple_arena_opt) |*pa| pa.deinit();
+        if (cfg.has_ple and weights.ple_table == null) {
+            var sib_buf: [1024]u8 = undefined;
+            const ext_dir_opt: ?[]const u8 = blk_ext: {
+                if (std.c.getenv("MLX_SERVE_QWEN4_NGRAM_TABLE")) |raw| {
+                    const s = std.mem.sliceTo(raw, 0);
+                    if (s.len > 0) break :blk_ext s;
+                }
+                if (cfg.pleTableDir()) |rel| {
+                    var end = model_dir.len;
+                    while (end > 1 and model_dir[end - 1] == '/') end -= 1;
+                    const parent = if (std.mem.lastIndexOfScalar(u8, model_dir[0..end], '/')) |i|
+                        (if (i == 0) "/" else model_dir[0..i])
+                    else
+                        ".";
+                    if (std.fmt.bufPrint(&sib_buf, "{s}/{s}", .{ parent, rel })) |p| break :blk_ext p else |_| {}
+                }
+                break :blk_ext null;
+            };
+            if (ext_dir_opt) |ext_dir| {
+                if (hasSafetensorsWeights(allocator, ext_dir)) {
+                    var ext_idx = try ckpt.indexCheckpointDir(allocator, ext_dir);
+                    defer ext_idx.deinit();
+                    const ext_bytes = alignUp(ext_idx.totalTensorBytes() + 64 * 1024, 4096);
+                    var pa = try ctx.createArena(@intCast(ext_bytes));
+                    errdefer pa.deinit();
+                    var lb_ext: [256]u8 = undefined;
+                    const ple_li: u32 = cfg.ple_layer_idx orelse 1;
+                    const ext_prefixes = [_][]const u8{ weights.prefix, "model.language_model", "language_model.model", "model" };
+                    var loaded_ext = false;
+                    for (ext_prefixes) |epfx| {
+                        const lbase = std.fmt.bufPrint(&lb_ext, "{s}.layers.{d}", .{ epfx, ple_li }) catch continue;
+                        if (try mw.loadWrappedPleTableAny(&pa, &ext_idx, lbase)) |res| {
+                            weights.ple_table = res.table;
+                            weights.ple_format = res.format;
+                            weights.ple_row_bytes = res.row_bytes;
+                            weights.loaded_tensors += res.shard_count;
+                            weights.resident_bytes += res.table.nbytes();
+                            ple_arena_opt = pa;
+                            loaded_ext = true;
+                            break;
+                        }
+                    }
+                    if (!loaded_ext) pa.deinit();
+                }
+            }
+        }
 
         if (ple_ngram_mut) |nh| {
             if (cfg.has_ple) {
@@ -284,6 +336,7 @@ pub const MetalExecutor = struct {
             .max_concurrent = max_concurrent,
             .ctx = ctx,
             .weights_arena = weights_arena,
+            .ple_arena = ple_arena_opt,
             .state_arena = state_arena,
             .scratch_arena = scratch_arena,
             .weights = weights,
@@ -306,6 +359,7 @@ pub const MetalExecutor = struct {
         self.weights.deinit();
         self.scratch_arena.deinit();
         self.state_arena.deinit();
+        if (self.ple_arena) |*pa| pa.deinit();
         self.weights_arena.deinit();
         self.ctx.deinit();
     }

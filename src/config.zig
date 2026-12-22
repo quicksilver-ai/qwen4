@@ -71,6 +71,8 @@ pub const Config = struct {
     has_ple: bool = false,
     ple_layer_idx: ?u32 = null,
     ple_conv_kernel: u32 = 4,
+    ple_table_dir_buf: [128]u8 = @splat(0),
+    ple_table_dir_len: usize = 0,
 
     // Query-Sparse Attention (QSA)
     qsa: qsa_geom.QsaGeometry = .{},
@@ -101,6 +103,10 @@ pub const Config = struct {
         if (!self.has_ple) return false;
         const target = self.ple_layer_idx orelse 1;
         return layer == target;
+    }
+
+    pub fn pleTableDir(self: *const Config) ?[]const u8 {
+        return if (self.ple_table_dir_len > 0) self.ple_table_dir_buf[0..self.ple_table_dir_len] else null;
     }
 
     pub fn rotaryDims(self: Config) u32 {
@@ -242,6 +248,16 @@ pub fn parseConfigJson(allocator: Allocator, raw: []const u8) ParseError!Config 
     if (getU64(text_obj, "ngram_vocab_size_base") orelse getU64(root, "ngram_vocab_size_base")) |v| cfg.ple.ngram_vocab_size_base = v;
     if (getU64(text_obj, "make_ngram_vocab_size_divisible_by") orelse getU64(root, "make_ngram_vocab_size_divisible_by")) |v| cfg.ple.divisible_by = v;
     if (getU32(text_obj, "split_ngram_parts") orelse getU32(root, "split_ngram_parts")) |v| cfg.ple.split_parts = v;
+    if (root.get("ple_ngram_table") orelse text_obj.get("ple_ngram_table")) |pt| {
+        if (pt == .object) {
+            if (pt.object.get("dir")) |dv| {
+                if (dv == .string and dv.string.len > 0 and dv.string.len <= cfg.ple_table_dir_buf.len) {
+                    @memcpy(cfg.ple_table_dir_buf[0..dv.string.len], dv.string);
+                    cfg.ple_table_dir_len = dv.string.len;
+                }
+            }
+        }
+    }
 
     if (getU32(text_obj, "indexer_n_heads") orelse getU32(root, "indexer_n_heads")) |v| cfg.qsa.n_heads = v;
     if (getU32(text_obj, "indexer_head_dim") orelse getU32(root, "indexer_head_dim")) |v| cfg.qsa.head_dim = v;
