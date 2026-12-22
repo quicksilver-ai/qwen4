@@ -138,17 +138,36 @@ pub const MetalExecutor = struct {
         const budget = kv_cache.estimateSlotBudget(cfg, context_window);
         const kv_cap: u32 = @max(context_window, MAX_PREFILL_CHUNK);
         const qsa_blk_sz: u32 = @max(cfg.qsa.compress_ratio, 1);
+        const qsa_hd: u32 = @max(cfg.qsa.head_dim, 128);
         const qsa_pool_blocks: u32 = @max((kv_cap + qsa_blk_sz - 1) / qsa_blk_sz, MIN_QSA_POOL_BLOCKS);
+        var ple_k_size: u32 = @max(cfg.ple_conv_kernel, 2);
+        var has_ple_layer = cfg.has_ple;
+        for (weights.layers) |lw| {
+            if (lw.ple) |pw| {
+                has_ple_layer = true;
+                ple_k_size = @intCast(pw.conv_w.shape[1]);
+                break;
+            }
+        }
+        const ple_dilation: u32 = @max(cfg.ple.ngram_size, 1);
+        const ple_state_len: u32 = @max((ple_k_size -| 1) * ple_dilation, 1);
+        const ple_c_tot: u32 = @max(cfg.hc_count, 1) * cfg.hidden_size;
+        const ple_state_bytes: u64 = if (has_ple_layer)
+            alignUp(@as(u64, ple_state_len) * @as(u64, ple_c_tot) * 2, 4096)
+        else
+            0;
         const gdn_bytes_per_layer: u64 =
             alignUp(@as(u64, gdn_hv) * @as(u64, gdn_dk) * @as(u64, gdn_dk) * 4, 4096) +
             alignUp(@as(u64, @max(gdn_conv_k -| 1, 1)) * @as(u64, gdn_qkv_dim) * 2, 4096);
         const kv_bytes_per_layer: u64 =
             2 * alignUp(@as(u64, cfg.num_key_value_heads) * @as(u64, kv_cap) * @as(u64, cfg.head_dim) * 2, 4096) +
-            alignUp(@as(u64, qsa_pool_blocks) * @as(u64, @max(cfg.qsa.head_dim, 128)) * 2, 4096);
+            alignUp(@as(u64, qsa_pool_blocks) * @as(u64, qsa_hd) * 2, 4096) +
+            alignUp(@as(u64, qsa_blk_sz) * @as(u64, qsa_hd) * 2, 4096);
         const logits_bytes_per_slot: u64 = alignUp(@as(u64, MAX_STEP_TOKENS) * @as(u64, cfg.vocab_size) * 4, 4096);
         const per_slot_state_bytes: u64 =
             @as(u64, budget.gdn_layers) * gdn_bytes_per_layer +
             @as(u64, budget.full_attn_layers) * kv_bytes_per_layer +
+            ple_state_bytes +
             logits_bytes_per_slot + 256 * 1024;
         const total_state_bytes = alignUp(per_slot_state_bytes * @as(u64, max_concurrent) + 2 * 1024 * 1024, 4096);
 
@@ -172,6 +191,9 @@ pub const MetalExecutor = struct {
                 allocator.free(sl.kv_k_caches);
                 allocator.free(sl.kv_v_caches);
                 allocator.free(sl.qsa_k_pools);
+                allocator.free(sl.qsa_k_raw_tails);
+                allocator.free(sl.qsa_k_tail_lens);
+                allocator.free(sl.qsa_nb_cached);
             }
             allocator.free(slot_states);
         }
@@ -188,6 +210,14 @@ pub const MetalExecutor = struct {
             errdefer allocator.free(kvv_arr);
             const qsa_arr = try allocator.alloc(qs.Tensor, budget.full_attn_layers);
             errdefer allocator.free(qsa_arr);
+            const qsa_tail_arr = try allocator.alloc(qs.Tensor, budget.full_attn_layers);
+            errdefer allocator.free(qsa_tail_arr);
+            const qsa_tail_lens = try allocator.alloc(u32, budget.full_attn_layers);
+            errdefer allocator.free(qsa_tail_lens);
+            const qsa_nb_arr = try allocator.alloc(u32, budget.full_attn_layers);
+            errdefer allocator.free(qsa_nb_arr);
+            @memset(qsa_tail_lens, 0);
+            @memset(qsa_nb_arr, 0);
 
             for (gdn_arr, conv_arr) |*st, *cs| {
                 st.* = try state_arena.allocTensor(&.{ 1, @intCast(gdn_hv), @intCast(gdn_dk), @intCast(gdn_dk) }, .float32);
@@ -195,13 +225,21 @@ pub const MetalExecutor = struct {
                 cs.* = try state_arena.allocTensor(&.{ conv_hist, @intCast(gdn_qkv_dim) }, .bfloat16);
                 @memset(cs.hostSlice(u16).?, 0);
             }
-            for (kvk_arr, kvv_arr, qsa_arr) |*kc, *vc, *kp| {
+            for (kvk_arr, kvv_arr, qsa_arr, qsa_tail_arr) |*kc, *vc, *kp, *kt| {
                 kc.* = try state_arena.allocTensor(&.{ 1, @intCast(cfg.num_key_value_heads), @intCast(kv_cap), @intCast(cfg.head_dim) }, .bfloat16);
                 vc.* = try state_arena.allocTensor(&.{ 1, @intCast(cfg.num_key_value_heads), @intCast(kv_cap), @intCast(cfg.head_dim) }, .bfloat16);
-                kp.* = try state_arena.allocTensor(&.{ @intCast(qsa_pool_blocks), @intCast(@max(cfg.qsa.head_dim, 128)) }, .bfloat16);
+                kp.* = try state_arena.allocTensor(&.{ @intCast(qsa_pool_blocks), @intCast(qsa_hd) }, .bfloat16);
+                kt.* = try state_arena.allocTensor(&.{ @intCast(qsa_blk_sz), @intCast(qsa_hd) }, .bfloat16);
                 @memset(kc.hostSlice(u16).?, 0);
                 @memset(vc.hostSlice(u16).?, 0);
                 @memset(kp.hostSlice(u16).?, 0);
+                @memset(kt.hostSlice(u16).?, 0);
+            }
+            var ple_cs: ?qs.Tensor = null;
+            if (has_ple_layer) {
+                const pcs = try state_arena.allocTensor(&.{ 1, @intCast(ple_state_len), @intCast(ple_c_tot) }, .bfloat16);
+                @memset(pcs.hostSlice(u16).?, 0);
+                ple_cs = pcs;
             }
             const logits_t = try state_arena.allocTensor(&.{ @intCast(MAX_STEP_TOKENS), @intCast(cfg.vocab_size) }, .float32);
             @memset(logits_t.hostSlice(f32).?, 0.0);
@@ -212,6 +250,13 @@ pub const MetalExecutor = struct {
                 .kv_k_caches = kvk_arr,
                 .kv_v_caches = kvv_arr,
                 .qsa_k_pools = qsa_arr,
+                .qsa_k_raw_tails = qsa_tail_arr,
+                .qsa_k_tail_lens = qsa_tail_lens,
+                .qsa_nb_cached = qsa_nb_arr,
+                .ple_conv_state = ple_cs,
+                .ple_conv_valid = false,
+                .ple_prev_toks = @splat(0),
+                .ple_prev_valid = false,
                 .kv_pos = 0,
                 .logits_f32 = logits_t,
                 .last_top_token = 0,
@@ -241,6 +286,9 @@ pub const MetalExecutor = struct {
             self.allocator.free(sl.kv_k_caches);
             self.allocator.free(sl.kv_v_caches);
             self.allocator.free(sl.qsa_k_pools);
+            self.allocator.free(sl.qsa_k_raw_tails);
+            self.allocator.free(sl.qsa_k_tail_lens);
+            self.allocator.free(sl.qsa_nb_cached);
         }
         self.allocator.free(self.slot_states);
         self.weights.deinit();
@@ -258,6 +306,13 @@ pub const MetalExecutor = struct {
         for (sl.kv_k_caches) |kc| @memset(kc.hostSlice(u16).?, 0);
         for (sl.kv_v_caches) |vc| @memset(vc.hostSlice(u16).?, 0);
         for (sl.qsa_k_pools) |kp| @memset(kp.hostSlice(u16).?, 0);
+        for (sl.qsa_k_raw_tails) |kt| @memset(kt.hostSlice(u16).?, 0);
+        @memset(sl.qsa_k_tail_lens, 0);
+        @memset(sl.qsa_nb_cached, 0);
+        if (sl.ple_conv_state) |pcs| @memset(pcs.hostSlice(u16).?, 0);
+        sl.ple_conv_valid = false;
+        sl.ple_prev_toks = @splat(0);
+        sl.ple_prev_valid = false;
         @memset(sl.logits_f32.hostSlice(f32).?, 0.0);
         sl.kv_pos = 0;
         sl.last_top_token = 0;
@@ -266,7 +321,26 @@ pub const MetalExecutor = struct {
     pub fn rewindSlotState(self: *MetalExecutor, slot: u32, new_len: u32) void {
         if (slot >= self.slot_states.len) return;
         const sl = &self.slot_states[slot];
-        if (new_len <= sl.kv_pos) sl.kv_pos = new_len;
+        if (new_len <= sl.kv_pos) {
+            sl.kv_pos = new_len;
+            const qsa_blk_sz: u32 = @max(self.cfg.qsa.compress_ratio, 1);
+            const keep_nb: u32 = new_len / qsa_blk_sz;
+            const keep_rem: u32 = new_len % qsa_blk_sz;
+            for (sl.qsa_nb_cached, sl.qsa_k_tail_lens) |*nb, *tl| {
+                if (keep_nb < nb.*) {
+                    nb.* = keep_nb;
+                    tl.* = 0;
+                } else if (keep_nb == nb.* and keep_rem < tl.*) {
+                    tl.* = keep_rem;
+                }
+            }
+            if (new_len == 0) {
+                if (sl.ple_conv_state) |pcs| @memset(pcs.hostSlice(u16).?, 0);
+                sl.ple_conv_valid = false;
+                sl.ple_prev_toks = @splat(0);
+                sl.ple_prev_valid = false;
+            }
+        }
     }
 
     pub fn weightsResidentBytes(self: *const MetalExecutor) u64 {
@@ -290,19 +364,6 @@ pub const MetalExecutor = struct {
         if (tokens.len == 0) return error.InvalidTokenSpan;
         if (regime != .prefill and tokens.len > MAX_STEP_TOKENS) return error.BatchTooLarge;
 
-        // Optional PLE step binding (only when checkpoint carries PLE table)
-        var ple_opt: ?gpu_step.PleStepBinding = null;
-        if (self.cfg.has_ple and self.weights.ple_table != null and ple_ngram != null) {
-            const nh = ple_ngram.?;
-            const m_u32: u32 = @intCast(tokens.len);
-            const n_heads: u32 = nh.n_heads;
-            const nsz: u32 = nh.ngram_size;
-            const ple_dim: u32 = 128;
-            // Note: PLE scratch is allocated inside `forward_dataflow` if needed; kept null unless active.
-            _ = .{ m_u32, n_heads, nsz, ple_dim };
-            ple_opt = null;
-        }
-
         if (regime == .prefill and tokens.len > MAX_PREFILL_CHUNK) {
             var pos: usize = 0;
             var last_rcpt: gpu_step.StepReceipt = undefined;
@@ -319,7 +380,8 @@ pub const MetalExecutor = struct {
                     tokens[pos..end],
                     &self.slot_states[slot],
                     chunk_emit,
-                    ple_opt,
+                    null,
+                    ple_ngram,
                     telemetry,
                 );
                 pos = end;
@@ -338,7 +400,8 @@ pub const MetalExecutor = struct {
             tokens,
             &self.slot_states[slot],
             emit_logits,
-            ple_opt,
+            null,
+            ple_ngram,
             telemetry,
         );
         self.last_receipt = rcpt;

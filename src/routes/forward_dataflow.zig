@@ -20,6 +20,7 @@ const config = @import("../config.zig");
 const route = @import("../route.zig");
 const model_weights = @import("../shared/model_weights.zig");
 const linear_dispatch = @import("../shared/linear_dispatch.zig");
+const ple_hash = @import("../shared/ple_hash.zig");
 const forward_plan = @import("forward_plan.zig");
 const gpu_step = @import("gpu_step.zig");
 const telemetry_mod = @import("../shared/call_telemetry.zig");
@@ -51,6 +52,20 @@ pub const SlotDataflowState = struct {
     kv_v_caches: []qs.Tensor,
     /// Persistent QSA pooled-K buffers per full-attention layer (`[nb_cap, idx_dim] bf16`).
     qsa_k_pools: []qs.Tensor,
+    /// Persistent QSA raw (pre-norm, pre-RoPE) unpooled tail keys per full-attention layer (`[ratio, idx_dim] bf16`).
+    qsa_k_raw_tails: []qs.Tensor = &.{},
+    /// Number of valid unpooled tail rows (`0..ratio-1`) per full-attention layer.
+    qsa_k_tail_lens: []u32 = &.{},
+    /// Number of pooled blocks committed in `qsa_k_pools` per full-attention layer.
+    qsa_nb_cached: []u32 = &.{},
+    /// Persistent PLE dilated depthwise Conv1D rolling state (`[1, (k_size - 1) * dilation, hc * h] bf16`).
+    ple_conv_state: ?qs.Tensor = null,
+    /// Whether `ple_conv_state` contains valid state from a prior step.
+    ple_conv_valid: bool = false,
+    /// Sliding prior token history for PLE n-gram hashing (`ngram_size - 1` tokens, oldest -> newest).
+    ple_prev_toks: [8]u32 = @splat(0),
+    /// Whether `ple_prev_toks` has been initialized by a prior step.
+    ple_prev_valid: bool = false,
     /// Current KV sequence length (next write offset) for this slot.
     kv_pos: u32 = 0,
     /// Host-visible F32 logits view buffer `[max_step_tokens, vocab_size] f32`.
@@ -58,6 +73,84 @@ pub const SlotDataflowState = struct {
     /// Last winning greedy token for row `M - 1`.
     last_top_token: u32 = 0,
 };
+
+const PleGateSigParams = extern struct {
+    count: u32,
+    inv_sqrt_h: f32,
+};
+
+const PLE_GATE_SIG_MSL =
+    \\#include <metal_stdlib>
+    \\using namespace metal;
+    \\struct PleGateSigParams {
+    \\    uint count;
+    \\    float inv_sqrt_h;
+    \\};
+    \\kernel void qs_qwen4_ple_gate_sig_bf16(
+    \\    const device bfloat* gate_sum [[buffer(0)]],
+    \\    device bfloat* g_sig_out [[buffer(1)]],
+    \\    constant PleGateSigParams& p [[buffer(2)]],
+    \\    uint tid [[thread_position_in_grid]]) {
+    \\    if (tid >= p.count) return;
+    \\    const float g_sc = float(bfloat(float(gate_sum[tid]) * p.inv_sqrt_h));
+    \\    const float g_abs = metal::fabs(g_sc);
+    \\    const float g_floor = float(bfloat(1e-6f));
+    \\    const float g_max = metal::fmax(g_abs, g_floor);
+    \\    const float g_sqrt = float(bfloat(metal::precise::sqrt(g_max)));
+    \\    const float g_sign = (g_sc > 0.0f) ? 1.0f : ((g_sc < 0.0f) ? -1.0f : 0.0f);
+    \\    const float g_signed = float(bfloat(g_sqrt * g_sign));
+    \\    const float sig = (g_signed >= 0.0f)
+    \\        ? (1.0f / (1.0f + metal::precise::exp(-g_signed)))
+    \\        : (metal::precise::exp(g_signed) / (1.0f + metal::precise::exp(g_signed)));
+    \\    g_sig_out[tid] = bfloat(sig);
+    \\}
+    \\
+;
+
+fn encodePleGateSigBf16(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    gate_sum: qs.Tensor,
+    g_sig_out: qs.Tensor,
+    inv_sqrt_h: f32,
+) DataflowError!void {
+    const count: u32 = std.math.cast(u32, gate_sum.elemCount()) orelse return error.InvalidShape;
+    if (count == 0) return;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = "qs_qwen4_ple_gate_sig_bf16",
+        .msl_source = PLE_GATE_SIG_MSL,
+        .math_mode = .mlx_safe,
+    });
+    const p: PleGateSigParams = .{ .count = count, .inv_sqrt_h = inv_sqrt_h };
+    enc.setPipeline(pso);
+    try enc.setTensorReadOnly(gate_sum, 0);
+    try enc.setTensor(g_sig_out, 1);
+    try enc.setValue(PleGateSigParams, &p, 2);
+    try enc.dispatchThreads(.{ count, 1, 1 }, .{ @min(count, 256), 1, 1 });
+}
+
+fn encodeHcGroupNorm(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    x_3d: qs.Tensor,
+    norm_w: qs.Tensor,
+    eps: f32,
+    unit_3d: qs.Tensor,
+    out_3d: qs.Tensor,
+) DataflowError!void {
+    const m = x_3d.shape[0];
+    const hc_cnt = x_3d.shape[1];
+    const h_dim = x_3d.shape[2];
+    const x_2d = try viewAs(x_3d, &.{ m * hc_cnt, h_dim }, .bfloat16);
+    const u_2d = try viewAs(unit_3d, &.{ m * hc_cnt, h_dim }, .bfloat16);
+    try qs.ops.rmsNorm(dev, cache, enc, x_2d, null, u_2d, eps);
+    enc.memoryBarrierBuffers();
+    const nw_3d = try viewAs(norm_w, &.{ 1, hc_cnt, h_dim }, .bfloat16);
+    try qs.ops.elemwiseBroadcast(dev, cache, enc, unit_3d, nw_3d, out_3d, .mul);
+    enc.memoryBarrierBuffers();
+}
 
 fn viewAs(t: qs.Tensor, dims: []const i32, dtype: qs.DType) qs.Error!qs.Tensor {
     var v = try qs.Tensor.initContiguous(t.mtl_buf, t.byte_offset, t.host_ptr, dims, dtype);
@@ -109,6 +202,14 @@ fn linearOutDim(lin: model_weights.LinearTensor) i32 {
         .bf16 => |w| w.shape[0],
         .hint8 => |h8| h8.w_q.shape[0],
         .q4_g64 => |q4| q4.w_q.shape[0],
+    };
+}
+
+fn linearInDim(lin: model_weights.LinearTensor) i32 {
+    return switch (lin) {
+        .bf16 => |w| w.shape[1],
+        .hint8 => |h8| h8.w_q.shape[1],
+        .q4_g64 => |q4| q4.w_q.shape[1] * 8,
     };
 }
 
@@ -234,6 +335,7 @@ pub fn executeForwardStep(
     slot_state: *SlotDataflowState,
     emit_logits: bool,
     ple_opt: ?gpu_step.PleStepBinding,
+    ple_ngram: ?*const ple_hash.NgramHash,
     telemetry: *telemetry_mod.CallTelemetry,
 ) DataflowError!gpu_step.StepReceipt {
     const m_u32: u32 = @intCast(tokens.len);
@@ -396,19 +498,24 @@ pub fn executeForwardStep(
     const qsa_q_raw = try scratch.allocTensor(&.{ m, @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16);
     const qsa_q_norm = try scratch.allocTensor(&.{ m, @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16);
     const qsa_q_rot = try scratch.allocTensor(&.{ 1, @intCast(qsa_nh), m, @intCast(qsa_hd) }, .bfloat16);
-    const qsa_k_raw = try scratch.allocTensor(&.{ m, 1, @intCast(qsa_hd) }, .bfloat16);
-    const qsa_k_norm = try scratch.allocTensor(&.{ m, 1, @intCast(qsa_hd) }, .bfloat16);
-    const qsa_k_rot = try scratch.allocTensor(&.{ 1, 1, m, @intCast(qsa_hd) }, .bfloat16);
+    const qsa_k_raw = try scratch.allocTensor(&.{ m, @intCast(qsa_hd) }, .bfloat16);
     const qsa_nb: i32 = if (slot_state.qsa_k_pools.len > 0) slot_state.qsa_k_pools[0].shape[0] else 16;
     const qsa_blk_sz: u32 = @max(cfg.qsa.compress_ratio, 1);
-    const qsa_k_pool_tmp = try scratch.allocTensor(&.{ @max(@divTrunc(m, @as(i32, @intCast(qsa_blk_sz))), 1), @intCast(qsa_hd) }, .bfloat16);
+    const qsa_max_cat: u32 = qsa_blk_sz + m_u32;
+    const qsa_max_new_blks: u32 = @max(qsa_max_cat / qsa_blk_sz, 1);
+    const qsa_cat_k = try scratch.allocTensor(&.{ @intCast(qsa_max_cat), @intCast(qsa_hd) }, .bfloat16);
+    const qsa_pool_in_f32 = try scratch.allocTensor(&.{ @intCast(qsa_max_new_blks), @intCast(qsa_blk_sz), @intCast(qsa_hd) }, .float32);
+    const qsa_pool_mean_f32 = try scratch.allocTensor(&.{ @intCast(qsa_max_new_blks), @intCast(qsa_hd) }, .float32);
+    const qsa_pool_mean_bf16 = try scratch.allocTensor(&.{ @intCast(qsa_max_new_blks), @intCast(qsa_hd) }, .bfloat16);
+    const qsa_pool_norm_bf16 = try scratch.allocTensor(&.{ @intCast(qsa_max_new_blks), @intCast(qsa_hd) }, .bfloat16);
+    const qsa_pool_rot_bf16 = try scratch.allocTensor(&.{ 1, 1, @intCast(qsa_max_new_blks), @intCast(qsa_hd) }, .bfloat16);
     const qsa_scores = try scratch.allocTensor(&.{ m, qsa_nb }, .float32);
-    const qsa_k_sel: i32 = @intCast(@min(@max(cfg.qsa.budget / qsa_blk_sz, 1), @as(u32, @intCast(@max(@divTrunc(qsa_nb, 2), 1)))));
+    const qsa_k_sel: i32 = @intCast(@min(@max(cfg.qsa.budget / qsa_blk_sz, 1), @as(u32, @intCast(@max(qsa_nb, 1)))));
     const qsa_ids = try scratch.allocTensor(&.{ m, qsa_k_sel }, .int32);
     const qsa_dec_splits: u32 = 4;
     const qsa_pacc = try scratch.allocTensor(&.{ @intCast(hq), @intCast(qsa_dec_splits), @intCast(hd) }, .float32);
     const qsa_pml = try scratch.allocTensor(&.{ @intCast(hq), @intCast(qsa_dec_splits), 2 }, .float32);
-    const qsa_rope_dim: u32 = @min(qsa_hd, @max(qsa_hd / 2, 32));
+    const qsa_rope_dim: u32 = @min(qsa_hd, cfg.rotaryDims());
 
     // MoE + Shared Expert scratch
     const r_inds = try scratch.allocTensor(&.{ta}, .uint32);
@@ -453,6 +560,79 @@ pub fn executeForwardStep(
         .quant_s = try scratch.allocTensor(&.{ @max(@divTrunc(sh_inter, 256), 1), m }, .float32),
     };
 
+    // Optional auto-built PLE gather buffers when `ple_opt == null` and `weights.ple_table != null` + `ple_ngram != null`
+    var active_ple_bind: ?gpu_step.PleStepBinding = ple_opt;
+    var ple_prev_updated = false;
+    var ple_next_prev_toks: [8]u32 = slot_state.ple_prev_toks;
+    var ple_emb_dim_i32: i32 = h;
+    for (weights.layers) |lw| {
+        if (lw.ple) |pw| {
+            ple_emb_dim_i32 = linearInDim(pw.key_proj);
+            break;
+        }
+    }
+    if (active_ple_bind == null and cfg.has_ple and weights.ple_table != null and ple_ngram != null) {
+        const nh = ple_ngram.?;
+        const n_heads = nh.n_heads;
+        const nsz = nh.ngram_size;
+        if (n_heads > 0 and nsz >= 2 and nsz <= ple_hash.MAX_NGRAM_SIZE) {
+            const emb_u32: u32 = @intCast(ple_emb_dim_i32);
+            const ple_head_dim: u32 = @max(emb_u32 / n_heads, 1);
+            const ple_toks = try scratch.allocTensor(&.{ m, @intCast(nsz) }, .uint32);
+            const ple_params = try scratch.allocTensor(&.{80}, .int64);
+            const ple_out = try scratch.allocTensor(&.{ m, @intCast(n_heads), @intCast(ple_head_dim) }, .bfloat16);
+
+            const ctx_len: usize = @intCast(nsz - 1);
+            var prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32 = @splat(nh.eos);
+            if (slot_state.ple_prev_valid) {
+                for (0..ctx_len) |k| prev_ctx[k] = slot_state.ple_prev_toks[k];
+            }
+            const toks_s = ple_toks.hostSlice(u32).?;
+            for (0..tokens.len) |ti| {
+                const base_w = ti * @as(usize, @intCast(nsz));
+                toks_s[base_w] = tokens[ti];
+                for (1..@as(usize, @intCast(nsz))) |pos| {
+                    toks_s[base_w + pos] = if (ti >= pos)
+                        tokens[ti - pos]
+                    else
+                        prev_ctx[ctx_len + ti - pos];
+                }
+            }
+            for (0..ctx_len) |k| {
+                const idx_seq = tokens.len + k;
+                ple_next_prev_toks[k] = if (idx_seq < ctx_len) prev_ctx[idx_seq] else tokens[idx_seq - ctx_len];
+            }
+            ple_prev_updated = true;
+
+            const ple_fmt: qwen4_model.dispatch.PleRowFormat = .bf16;
+            const row_bytes: u64 = @as(u64, ple_head_dim) * 2;
+            const ps = ple_params.hostSlice(i64).?;
+            @memset(ps, 0);
+            ps[0] = m;
+            ps[1] = @intCast(n_heads);
+            ps[2] = @intCast(nh.heads_per_ngram);
+            ps[3] = @intCast(nsz);
+            ps[4] = @intCast(nh.eos);
+            ps[5] = @intCast(ple_head_dim);
+            ps[6] = @intCast(row_bytes);
+            ps[7] = @intFromEnum(ple_fmt);
+            for (0..@as(usize, @intCast(nsz))) |k| ps[8 + k] = nh.multipliers[k];
+            for (0..@as(usize, @intCast(n_heads))) |hi| {
+                ps[16 + hi] = nh.vocab[hi];
+                ps[48 + hi] = nh.offsets[hi];
+            }
+            active_ple_bind = .{
+                .table = weights.ple_table.?,
+                .toks = ple_toks,
+                .params_i64 = ple_params,
+                .out = ple_out,
+                .total_tokens = m_u32,
+                .n_heads = n_heads,
+                .format = ple_fmt,
+            };
+        }
+    }
+
     const lm_rows: i32 = if (regime == .prefill) 1 else m;
     const logits_bf16 = if (emit_logits) try scratch.allocTensor(&.{ lm_rows, vocab }, .bfloat16) else null;
 
@@ -460,7 +640,8 @@ pub fn executeForwardStep(
     var cb = try ctx.beginCommandBuffer(true);
     var enc = try cb.beginCompute();
 
-    if (ple_opt) |p| {
+    var ple_emb_opt: ?qs.Tensor = null;
+    if (active_ple_bind) |p| {
         _ = try qwen4_model.dispatch.encodePleGatherHost(dev, pcache, &enc, .{
             .table = p.table,
             .toks = p.toks,
@@ -469,18 +650,99 @@ pub fn executeForwardStep(
         }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .format = p.format });
         telemetry.record(.ple_gather);
         enc.memoryBarrierBuffers();
+        const emb_cols: i32 = @intCast(p.out.elemCount() / m_u32);
+        ple_emb_opt = try viewAs(p.out, &.{ m, emb_cols }, .bfloat16);
     }
 
     var h_cur = h_a;
     var h_nxt = h_b;
     var gdn_idx: usize = 0;
     var full_idx: usize = 0;
+    var pending_qsa_nb: [128]u32 = @splat(0);
+    var pending_qsa_rem: [128]u32 = @splat(0);
+    var ple_conv_updated = false;
     const total_kv: i32 = @intCast(slot_state.kv_pos + m_u32);
     const sdpa_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
-    const rotary_dim: u32 = @min(cfg.head_dim, @max(cfg.head_dim / 4, 32));
+    const rotary_dim: u32 = cfg.rotaryDims();
 
     for (weights.layers, 0..) |lw, li| {
         const is_full = cfg.isFullAttnLayer(@intCast(li));
+
+        // 0. Exact Layer-`ple_layer_idx` PLE injection (zero-MLX, single-CB) right BEFORE pre-attention HC read
+        if (lw.ple) |pw| {
+            if (ple_emb_opt) |ple_emb| {
+                const emb_dim = ple_emb.shape[1];
+                const lin_sc_ple: linear_dispatch.LinearScratch = if (emb_dim == h)
+                    lin_sc_h
+                else
+                    .{
+                        .rot_bf16 = try scratch.allocTensor(&.{ m, emb_dim }, .bfloat16),
+                        .quant_i8 = try scratch.allocTensor(&.{ m, emb_dim }, .int8),
+                        .quant_s = try scratch.allocTensor(&.{ @max(@divTrunc(emb_dim, 256), 1), m }, .float32),
+                    };
+                var ple_emb_cache: linear_dispatch.ActCache = .{};
+                // 1) key_raw = emb @ key_proj^T [m, hc*h], val = emb @ value_proj^T [m, h]
+                try linear_dispatch.encodeLinear(dev, pcache, &enc, ple_emb, pw.key_proj, hc_sc.up, &ple_emb_cache, lin_sc_ple);
+                try linear_dispatch.encodeLinear(dev, pcache, &enc, ple_emb, pw.value_proj, br_out, &ple_emb_cache, lin_sc_ple);
+                enc.memoryBarrierBuffers();
+
+                // 2) key4 = hcGroupNorm(key_raw, norm_key), query4 = hcGroupNorm(h_cur, norm_query)
+                const key_raw_3d = try viewAs(hc_sc.up, &.{ m, hc, h }, .bfloat16);
+                try encodeHcGroupNorm(dev, pcache, &enc, key_raw_3d, pw.norm_key, cfg.rms_norm_eps, hc_sc.n4_unit, hc_sc.n4);
+                try encodeHcGroupNorm(dev, pcache, &enc, h_cur, pw.norm_query, cfg.rms_norm_eps, hc_sc.n4_unit, hc_sc.mix);
+
+                // 3) gate = sum_d(key4 * query4) / sqrt(h), g_sig = sigmoid(sign(gate) * sqrt(max(|gate|, 1e-6)))
+                try qs.ops.elemwiseBf16(dev, pcache, &enc, hc_sc.n4, hc_sc.mix, hc_sc.prod, .mul);
+                enc.memoryBarrierBuffers();
+                try qs.ops.reduceAxis(dev, pcache, &enc, hc_sc.prod, hc_sc.raw_inj, 2, .sum);
+                enc.memoryBarrierBuffers();
+                const inv_sqrt_h: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(h_u32)));
+                try encodePleGateSigBf16(dev, pcache, &enc, hc_sc.raw_inj, hc_sc.sig_inj, inv_sqrt_h);
+                enc.memoryBarrierBuffers();
+
+                // 4) gv = reshape(g_sig * reshape(val, [m, 1, h]), [m, hc*h])
+                const g_sig_3d = try viewAs(hc_sc.sig_inj, &.{ m, hc, 1 }, .bfloat16);
+                const val_3d = try viewAs(br_out, &.{ m, 1, h }, .bfloat16);
+                try qs.ops.elemwiseBroadcast(dev, pcache, &enc, g_sig_3d, val_3d, hc_sc.mix, .mul);
+                enc.memoryBarrierBuffers();
+
+                // 5) gvn = reshape(hcGroupNorm(gv, norm_conv), [m, hc*h])
+                try encodeHcGroupNorm(dev, pcache, &enc, hc_sc.mix, pw.norm_conv, cfg.rms_norm_eps, hc_sc.n4_unit, hc_sc.prod);
+
+                // 6) Dilated causal depthwise Conv1D + SiLU + residual combine (`h_nxt = h_cur + gv + silu(conv(gvn))`)
+                const k_size: u32 = @intCast(pw.conv_w.shape[1]);
+                const ple_dilation: u32 = @max(cfg.ple.ngram_size, 1);
+                const state_len: i32 = @intCast(@max((k_size -| 1) * ple_dilation, 1));
+                const ple_conv_next = try scratch.allocTensor(&.{ 1, state_len, kh }, .bfloat16);
+                const ple_prev_state: qs.Tensor = if (slot_state.ple_conv_state) |pcs|
+                    pcs
+                else blk_z: {
+                    const z = try scratch.allocTensor(&.{ 1, state_len, kh }, .bfloat16);
+                    @memset(z.hostSlice(u16).?, 0);
+                    break :blk_z z;
+                };
+                const has_prev = slot_state.ple_conv_state != null and slot_state.ple_conv_valid;
+
+                _ = try turbonax.qwen4.shared.encodePleConv(dev, pcache, &enc, .{
+                    .gvn_in = try viewAs(hc_sc.prod, &.{ 1, m, kh }, .bfloat16),
+                    .prev_state = ple_prev_state,
+                    .conv_w = pw.conv_w,
+                    .gv_in = try viewAs(hc_sc.mix, &.{ 1, m, kh }, .bfloat16),
+                    .stream_in = try viewAs(h_cur, &.{ 1, m, kh }, .bfloat16),
+                    .out = try viewAs(h_nxt, &.{ 1, m, kh }, .bfloat16),
+                    .next_state = ple_conv_next,
+                    .dilation = ple_dilation,
+                    .has_prev = has_prev,
+                });
+                enc.memoryBarrierBuffers();
+                std.mem.swap(qs.Tensor, &h_cur, &h_nxt);
+                if (slot_state.ple_conv_state) |pcs| {
+                    try qs.ops.copyStrided(dev, pcache, &enc, ple_conv_next, pcs);
+                    enc.memoryBarrierBuffers();
+                    ple_conv_updated = true;
+                }
+            }
+        }
 
         // 1. Pre-attention HC read
         try encodeHcRead(dev, pcache, &enc, h_cur, lw.hc_attn, cfg.rms_norm_eps, mixed, inj, hc_sc);
@@ -620,68 +882,135 @@ pub fn executeForwardStep(
             telemetry.record(.kv_append);
             enc.memoryBarrierBuffers();
 
-            // Real QSA Indexer (`idx_qk` -> split q_idx + k_idx -> norms -> partial RoPE -> k_pool update -> QSA score + top-K)
-            if (linearOutDim(f.idx_qk) == qsa_qk_dim) {
+            // Real QSA Indexer (`idx_qk` -> split q_idx + raw k_idx -> cat(raw_tail, k_raw) ->
+            // mean-pool(f32->bf16) -> idx_k_norm -> RoPE(scale=ratio, offset=nb_cached) -> k_pool update)
+            const tail_len: u32 = if (full_idx < slot_state.qsa_k_tail_lens.len) slot_state.qsa_k_tail_lens[full_idx] else 0;
+            const nb_cached: u32 = if (full_idx < slot_state.qsa_nb_cached.len) slot_state.qsa_nb_cached[full_idx] else (slot_state.kv_pos / qsa_blk_sz);
+            const cat_len: u32 = tail_len + m_u32;
+            const n_new: u32 = cat_len / qsa_blk_sz;
+            const rem: u32 = cat_len % qsa_blk_sz;
+            const nb_cap: u32 = @intCast(qsa_nb);
+            const n_new_clamped: u32 = if (nb_cached < nb_cap) @min(n_new, nb_cap - nb_cached) else 0;
+            const nb_after: u32 = nb_cached + n_new_clamped;
+            if (full_idx < pending_qsa_nb.len) {
+                pending_qsa_nb[full_idx] = nb_after;
+                pending_qsa_rem[full_idx] = rem;
+            }
+
+            const has_valid_idx_qk = (linearOutDim(f.idx_qk) == qsa_qk_dim);
+            if (has_valid_idx_qk) {
                 try linear_dispatch.encodeLinear(dev, pcache, &enc, mixed, f.idx_qk, qsa_qk_raw, &attn_cache, lin_sc_h);
                 enc.memoryBarrierBuffers();
                 try qs.ops.stridedSliceCopyBf16(dev, pcache, &enc, qsa_qk_raw, try viewAs(qsa_q_raw, &.{ m, qsa_q_dim }, .bfloat16), m_u32, qsa_nh + 1, 0, qsa_nh, qsa_hd);
-                try qs.ops.stridedSliceCopyBf16(dev, pcache, &enc, qsa_qk_raw, try viewAs(qsa_k_raw, &.{ m, @intCast(qsa_hd) }, .bfloat16), m_u32, qsa_nh + 1, qsa_nh, 1, qsa_hd);
-                enc.memoryBarrierBuffers();
-                try qs.ops.rmsNorm(dev, pcache, &enc, try viewAs(qsa_q_raw, &.{ m * @as(i32, @intCast(qsa_nh)), @intCast(qsa_hd) }, .bfloat16), f.idx_q_norm, try viewAs(qsa_q_norm, &.{ m * @as(i32, @intCast(qsa_nh)), @intCast(qsa_hd) }, .bfloat16), cfg.rms_norm_eps);
-                try qs.ops.rmsNorm(dev, pcache, &enc, try viewAs(qsa_k_raw, &.{ m, @intCast(qsa_hd) }, .bfloat16), f.idx_k_norm, try viewAs(qsa_k_norm, &.{ m, @intCast(qsa_hd) }, .bfloat16), cfg.rms_norm_eps);
-                enc.memoryBarrierBuffers();
-                try qs.ops.rope(dev, pcache, &enc, viewBhsdFromMhd(qsa_q_norm, m, @intCast(qsa_nh), @intCast(qsa_hd)), qsa_q_rot, qsa_rope_dim, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos));
-                try qs.ops.rope(dev, pcache, &enc, viewBhsdFromMhd(qsa_k_norm, m, 1, @intCast(qsa_hd)), qsa_k_rot, qsa_rope_dim, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos));
+                try qs.ops.stridedSliceCopyBf16(dev, pcache, &enc, qsa_qk_raw, qsa_k_raw, m_u32, qsa_nh + 1, qsa_nh, 1, qsa_hd);
                 enc.memoryBarrierBuffers();
 
-                // Pool newly rotated `qsa_k_rot` into persistent `slot_state.qsa_k_pools[full_idx]`
-                const blk_start: u32 = slot_state.kv_pos / qsa_blk_sz;
-                const k_pool_t = slot_state.qsa_k_pools[full_idx];
-                const nb_cap: u32 = @intCast(qsa_nb);
-                if (m_u32 >= qsa_blk_sz and (slot_state.kv_pos % qsa_blk_sz) == 0 and blk_start < nb_cap) {
-                    const n_new_blks: u32 = @min(m_u32 / qsa_blk_sz, nb_cap - blk_start);
-                    const k_blk_in = try viewAs(qsa_k_rot, &.{ @intCast(n_new_blks), @intCast(qsa_blk_sz), @intCast(qsa_hd) }, .bfloat16);
-                    const k_blk_out = try viewAs(qsa_k_pool_tmp, &.{ @intCast(n_new_blks), @intCast(qsa_hd) }, .bfloat16);
-                    try qs.ops.reduceAxis(dev, pcache, &enc, k_blk_in, k_blk_out, 1, .mean);
-                    enc.memoryBarrierBuffers();
-                    const dst_off_b: usize = @as(usize, blk_start) * @as(usize, qsa_hd) * 2;
-                    var dst_slice = try qs.Tensor.initContiguous(k_pool_t.mtl_buf, k_pool_t.byte_offset + dst_off_b, if (k_pool_t.host_ptr) |p| p + dst_off_b else null, &.{ @intCast(n_new_blks), @intCast(qsa_hd) }, .bfloat16);
-                    dst_slice.owner = k_pool_t.owner;
-                    try qs.ops.copyStrided(dev, pcache, &enc, k_blk_out, dst_slice);
-                    enc.memoryBarrierBuffers();
-                } else if ((slot_state.kv_pos % qsa_blk_sz) == 0 and blk_start < nb_cap) {
-                    const dst_off_b: usize = @as(usize, blk_start) * @as(usize, qsa_hd) * 2;
-                    var dst_slice = try qs.Tensor.initContiguous(k_pool_t.mtl_buf, k_pool_t.byte_offset + dst_off_b, if (k_pool_t.host_ptr) |p| p + dst_off_b else null, &.{ 1, @intCast(qsa_hd) }, .bfloat16);
-                    dst_slice.owner = k_pool_t.owner;
-                    try qs.ops.copyStrided(dev, pcache, &enc, try viewAs(qsa_k_rot, &.{ 1, @intCast(qsa_hd) }, .bfloat16), dst_slice);
+                // Concatenate raw_tail[0..tail_len] + qsa_k_raw[0..m] BEFORE norm/RoPE
+                var cat_k_view = qsa_k_raw;
+                if (tail_len > 0 and full_idx < slot_state.qsa_k_raw_tails.len) {
+                    const tail_src = try viewAs(slot_state.qsa_k_raw_tails[full_idx], &.{ @intCast(tail_len), @intCast(qsa_hd) }, .bfloat16);
+                    cat_k_view = try viewAs(qsa_cat_k, &.{ @intCast(cat_len), @intCast(qsa_hd) }, .bfloat16);
+                    try qs.ops.concatAxis2(dev, pcache, &enc, tail_src, qsa_k_raw, cat_k_view, 1, tail_len, m_u32, qsa_hd);
                     enc.memoryBarrierBuffers();
                 }
-            } else {
-                try qs.ops.fillU32(dev, pcache, &enc, try viewAs(qsa_q_rot, &.{ @intCast(qsa_q_rot.nbytes() / 4) }, .uint32), 0);
-                enc.memoryBarrierBuffers();
-            }
-            _ = try turbonax.attn.bf16.encodeQsaScore(dev, pcache, &enc, .{
-                .q_idx = try viewAs(qsa_q_rot, &.{ @intCast(qsa_nh), m, @intCast(qsa_hd) }, .bfloat16),
-                .k_pool = slot_state.qsa_k_pools[full_idx],
-                .scores = qsa_scores,
-            }, .{ .blk_size = qsa_blk_sz, .q_offset = slot_state.kv_pos, .is_causal = true });
-            enc.memoryBarrierBuffers();
-            _ = try turbonax.attn.bf16.encodeQsaSelectTopK(dev, pcache, &enc, .{
-                .scores = qsa_scores,
-                .ids = qsa_ids,
-            });
-            telemetry.record(.qsa_attn);
-            enc.memoryBarrierBuffers();
 
+                // Pool newly completed blocks: mean_f32 -> bf16 -> idx_k_norm -> RoPE(scale=ratio, offset=nb_cached)
+                if (n_new_clamped > 0) {
+                    const full_k_3d = try viewAs(cat_k_view, &.{ @intCast(n_new_clamped), @intCast(qsa_blk_sz), @intCast(qsa_hd) }, .bfloat16);
+                    const pool_in_f32 = try viewAs(qsa_pool_in_f32, &.{ @intCast(n_new_clamped), @intCast(qsa_blk_sz), @intCast(qsa_hd) }, .float32);
+                    const pool_mean_f32 = try viewAs(qsa_pool_mean_f32, &.{ @intCast(n_new_clamped), @intCast(qsa_hd) }, .float32);
+                    const pool_mean_bf16 = try viewAs(qsa_pool_mean_bf16, &.{ @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16);
+                    const pool_norm_bf16 = try viewAs(qsa_pool_norm_bf16, &.{ @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16);
+                    const pool_rot_bf16 = try viewAs(qsa_pool_rot_bf16, &.{ 1, 1, @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16);
+
+                    try qs.ops.cast(dev, pcache, &enc, full_k_3d, pool_in_f32);
+                    enc.memoryBarrierBuffers();
+                    try qs.ops.reduceAxis(dev, pcache, &enc, pool_in_f32, pool_mean_f32, 1, .mean);
+                    enc.memoryBarrierBuffers();
+                    try qs.ops.cast(dev, pcache, &enc, pool_mean_f32, pool_mean_bf16);
+                    enc.memoryBarrierBuffers();
+                    try qs.ops.rmsNorm(dev, pcache, &enc, pool_mean_bf16, f.idx_k_norm, pool_norm_bf16, cfg.rms_norm_eps);
+                    enc.memoryBarrierBuffers();
+                    try qs.ops.rope(
+                        dev,
+                        pcache,
+                        &enc,
+                        try viewAs(pool_norm_bf16, &.{ 1, 1, @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16),
+                        pool_rot_bf16,
+                        qsa_rope_dim,
+                        false,
+                        cfg.rope_theta,
+                        @as(f32, @floatFromInt(qsa_blk_sz)),
+                        @intCast(nb_cached),
+                    );
+                    enc.memoryBarrierBuffers();
+
+                    const k_pool_t = slot_state.qsa_k_pools[full_idx];
+                    const dst_off_b: usize = @as(usize, nb_cached) * @as(usize, qsa_hd) * 2;
+                    var dst_slice = try qs.Tensor.initContiguous(
+                        k_pool_t.mtl_buf,
+                        k_pool_t.byte_offset + dst_off_b,
+                        if (k_pool_t.host_ptr) |p| p + dst_off_b else null,
+                        &.{ @intCast(n_new_clamped), @intCast(qsa_hd) },
+                        .bfloat16,
+                    );
+                    dst_slice.owner = k_pool_t.owner;
+                    try qs.ops.copyStrided(dev, pcache, &enc, try viewAs(pool_rot_bf16, &.{ @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16), dst_slice);
+                    enc.memoryBarrierBuffers();
+                }
+
+                // Save remaining unpooled tail rows (`rem = cat_len % qsa_blk_sz`) into persistent `qsa_k_raw_tails[full_idx]`
+                if (rem > 0 and full_idx < slot_state.qsa_k_raw_tails.len) {
+                    const src_off_b: usize = @as(usize, n_new * qsa_blk_sz) * @as(usize, qsa_hd) * 2;
+                    var rem_src = try qs.Tensor.initContiguous(
+                        cat_k_view.mtl_buf,
+                        cat_k_view.byte_offset + src_off_b,
+                        if (cat_k_view.host_ptr) |p| p + src_off_b else null,
+                        &.{ @intCast(rem), @intCast(qsa_hd) },
+                        .bfloat16,
+                    );
+                    rem_src.owner = cat_k_view.owner;
+                    const tail_dst = try viewAs(slot_state.qsa_k_raw_tails[full_idx], &.{ @intCast(rem), @intCast(qsa_hd) }, .bfloat16);
+                    try qs.ops.copyStrided(dev, pcache, &enc, rem_src, tail_dst);
+                    enc.memoryBarrierBuffers();
+                }
+            }
+
+            const use_sparse_qsa = cfg.qsa.budget > 0 and @as(u32, @intCast(total_kv)) > cfg.qsa.budget + qsa_blk_sz - 1 and nb_after > 0;
             const kv_k_act = sliceKvActive(kv_k_dst, total_kv);
             const kv_v_act = sliceKvActive(kv_v_dst, total_kv);
-            if (cfg.qsa.budget > 0 and @as(u32, @intCast(total_kv)) > cfg.qsa.budget) {
+            if (use_sparse_qsa) {
+                if (has_valid_idx_qk) {
+                    try qs.ops.rmsNorm(dev, pcache, &enc, try viewAs(qsa_q_raw, &.{ m * @as(i32, @intCast(qsa_nh)), @intCast(qsa_hd) }, .bfloat16), f.idx_q_norm, try viewAs(qsa_q_norm, &.{ m * @as(i32, @intCast(qsa_nh)), @intCast(qsa_hd) }, .bfloat16), cfg.rms_norm_eps);
+                    enc.memoryBarrierBuffers();
+                    try qs.ops.rope(dev, pcache, &enc, viewBhsdFromMhd(qsa_q_norm, m, @intCast(qsa_nh), @intCast(qsa_hd)), qsa_q_rot, qsa_rope_dim, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos));
+                    enc.memoryBarrierBuffers();
+                } else {
+                    try qs.ops.fillU32(dev, pcache, &enc, try viewAs(qsa_q_rot, &.{ @intCast(qsa_q_rot.nbytes() / 4) }, .uint32), 0);
+                    enc.memoryBarrierBuffers();
+                }
+                const k_pool_active = try viewAs(slot_state.qsa_k_pools[full_idx], &.{ @intCast(nb_after), @intCast(qsa_hd) }, .bfloat16);
+                const scores_active = try viewAs(qsa_scores, &.{ m, @intCast(nb_after) }, .float32);
+                const block_topk: u32 = @min(@max(cfg.qsa.budget / qsa_blk_sz, 1), nb_after);
+                const ids_active = try viewAs(qsa_ids, &.{ m, @intCast(block_topk) }, .int32);
+                _ = try turbonax.attn.bf16.encodeQsaScore(dev, pcache, &enc, .{
+                    .q_idx = try viewAs(qsa_q_rot, &.{ @intCast(qsa_nh), m, @intCast(qsa_hd) }, .bfloat16),
+                    .k_pool = k_pool_active,
+                    .scores = scores_active,
+                }, .{ .blk_size = qsa_blk_sz, .q_offset = slot_state.kv_pos, .is_causal = true });
+                enc.memoryBarrierBuffers();
+                _ = try turbonax.attn.bf16.encodeQsaSelectTopK(dev, pcache, &enc, .{
+                    .scores = scores_active,
+                    .ids = ids_active,
+                });
+                enc.memoryBarrierBuffers();
+
                 if (m_u32 > 1) {
                     _ = try turbonax.attn.bf16.encodeQsaGatherPrefill(dev, pcache, &enc, .{
                         .q = attn_q_rot,
                         .k = kv_k_act,
                         .v = kv_v_act,
-                        .blk_ids = qsa_ids,
+                        .blk_ids = ids_active,
                         .out = attn_sdpa,
                     }, .{
                         .blk_size = qsa_blk_sz,
@@ -694,7 +1023,7 @@ pub fn executeForwardStep(
                         .q = attn_q_rot,
                         .k = kv_k_act,
                         .v = kv_v_act,
-                        .blk_ids = qsa_ids,
+                        .blk_ids = ids_active,
                         .pacc = qsa_pacc,
                         .pml = qsa_pml,
                     }, .{
@@ -725,6 +1054,7 @@ pub fn executeForwardStep(
                     slot_state.kv_pos,
                 );
             }
+            telemetry.record(.qsa_attn);
             enc.memoryBarrierBuffers();
 
             // Transpose [1, HQ, M, D] -> [M, HQ, D]
@@ -1059,8 +1389,17 @@ pub fn executeForwardStep(
     enc.end();
     const tm = try cb.commitAndWait();
 
-    // Advance persistent KV cursor and record greedy winning token for the last emitted logits row
+    // Advance persistent KV, QSA pool/tail, and PLE state cursors AFTER GPU completion
     slot_state.kv_pos += m_u32;
+    for (0..full_idx) |fi| {
+        if (fi < slot_state.qsa_nb_cached.len) slot_state.qsa_nb_cached[fi] = pending_qsa_nb[fi];
+        if (fi < slot_state.qsa_k_tail_lens.len) slot_state.qsa_k_tail_lens[fi] = pending_qsa_rem[fi];
+    }
+    if (ple_conv_updated) slot_state.ple_conv_valid = true;
+    if (ple_prev_updated) {
+        slot_state.ple_prev_toks = ple_next_prev_toks;
+        slot_state.ple_prev_valid = true;
+    }
     if (emit_logits) {
         const all_f32 = slot_state.logits_f32.hostSlice(f32).?;
         const last_row: usize = @intCast(lm_rows - 1);

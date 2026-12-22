@@ -94,11 +94,21 @@ pub const MoeTensorBlock = struct {
     shared_expert_gate: LinearTensor,
 };
 
+pub const PleLayerTensors = struct {
+    key_proj: LinearTensor,
+    value_proj: LinearTensor,
+    norm_key: qs.Tensor,
+    norm_query: qs.Tensor,
+    norm_conv: qs.Tensor,
+    conv_w: qs.Tensor,
+};
+
 pub const LayerTensors = struct {
     hc_attn: HcTensorBlock,
     hc_mlp: HcTensorBlock,
     attn: union(enum) { linear: GdnTensorBlock, full: FullAttnTensorBlock },
     moe: MoeTensorBlock,
+    ple: ?PleLayerTensors = null,
 };
 
 pub const LoadedQwen4Weights = struct {
@@ -241,7 +251,13 @@ fn loadLinearTensor(
     var wb: [320]u8 = undefined;
     var sb: [320]u8 = undefined;
     var bb: [320]u8 = undefined;
-    const w_name = std.fmt.bufPrint(&wb, "{s}.weight", .{base}) catch return error.MissingRequiredWeight;
+    const w_name = blk_wn: {
+        const k1 = std.fmt.bufPrint(&wb, "{s}.weight", .{base}) catch return error.MissingRequiredWeight;
+        if (idx.get(k1) != null) break :blk_wn k1;
+        const k2 = std.fmt.bufPrint(&wb, "{s}.weight_q", .{base}) catch return error.MissingRequiredWeight;
+        if (idx.get(k2) != null) break :blk_wn k2;
+        break :blk_wn std.fmt.bufPrint(&wb, "{s}.weight", .{base}) catch return error.MissingRequiredWeight;
+    };
     const w = try mw.loadTensor(arena, idx, w_name);
     count_out.* += 1;
     bytes_out.* += w.nbytes();
@@ -290,6 +306,93 @@ fn loadLinearTensor(
     }
 
     return .{ .bf16 = w };
+}
+
+fn loadNormBf16(
+    arena: *qs.Arena,
+    idx: *const ckpt.CheckpointIndex,
+    name: []const u8,
+    delta: bool,
+    count_out: *u32,
+    bytes_out: *u64,
+) LoadModelError!qs.Tensor {
+    var raw = try mw.loadTensor(arena, idx, name);
+    count_out.* += 1;
+    bytes_out.* += raw.nbytes();
+    if (raw.dtype == .float16) {
+        coerceF16ToBf16InPlace(&raw);
+    } else if (raw.dtype == .float32) {
+        const src = raw.hostSlice(f32) orelse return error.HostSliceUnavailable;
+        const dst = try arena.allocTensor(raw.shape[0..raw.ndim], .bfloat16);
+        const dst_s = dst.hostSlice(u16) orelse return error.HostSliceUnavailable;
+        const add_v: f32 = if (delta) 1.0 else 0.0;
+        for (src, dst_s) |sv, *dv| dv.* = qs.f32ToBf16(sv + add_v);
+        bytes_out.* += dst.nbytes();
+        return dst;
+    }
+    if (delta) applyDeltaPlusOneInplace(raw);
+    return raw;
+}
+
+fn loadConv1d2dBf16(
+    arena: *qs.Arena,
+    idx: *const ckpt.CheckpointIndex,
+    name: []const u8,
+    count_out: *u32,
+    bytes_out: *u64,
+) LoadModelError!qs.Tensor {
+    var raw = try mw.loadTensor(arena, idx, name);
+    count_out.* += 1;
+    bytes_out.* += raw.nbytes();
+    const dims2: [2]i32 = switch (raw.ndim) {
+        2 => .{ raw.shape[0], raw.shape[1] },
+        3 => blk_d: {
+            if (raw.shape[1] == 1) break :blk_d .{ raw.shape[0], raw.shape[2] };
+            if (raw.shape[2] == 1) break :blk_d .{ raw.shape[0], raw.shape[1] };
+            return error.InvalidDimensions;
+        },
+        else => return error.InvalidDimensions,
+    };
+    if (raw.dtype == .float16) {
+        coerceF16ToBf16InPlace(&raw);
+    } else if (raw.dtype == .float32) {
+        const src = raw.hostSlice(f32) orelse return error.HostSliceUnavailable;
+        const dst = try arena.allocTensor(&dims2, .bfloat16);
+        const dst_s = dst.hostSlice(u16) orelse return error.HostSliceUnavailable;
+        for (src, dst_s) |sv, *dv| dv.* = qs.f32ToBf16(sv);
+        bytes_out.* += dst.nbytes();
+        return dst;
+    }
+    var squeezed = try qs.Tensor.initContiguous(raw.mtl_buf, raw.byte_offset, raw.host_ptr, &dims2, .bfloat16);
+    squeezed.owner = raw.owner;
+    return squeezed;
+}
+
+fn loadPleLayer(
+    arena: *qs.Arena,
+    idx: *const ckpt.CheckpointIndex,
+    base: []const u8,
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    count_out: *u32,
+    bytes_out: *u64,
+) LoadModelError!PleLayerTensors {
+    var nb: [320]u8 = undefined;
+    const delta = cfg.norm_convention == .delta;
+    const key_proj = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&nb, "{s}.ple.key_proj", .{base}) catch return error.MissingRequiredWeight, active_route, count_out, bytes_out);
+    const value_proj = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&nb, "{s}.ple.value_proj", .{base}) catch return error.MissingRequiredWeight, active_route, count_out, bytes_out);
+    const norm_key = try loadNormBf16(arena, idx, std.fmt.bufPrint(&nb, "{s}.ple.norm_key.weight", .{base}) catch return error.MissingRequiredWeight, delta, count_out, bytes_out);
+    const norm_query = try loadNormBf16(arena, idx, std.fmt.bufPrint(&nb, "{s}.ple.norm_query.weight", .{base}) catch return error.MissingRequiredWeight, delta, count_out, bytes_out);
+    const norm_conv = try loadNormBf16(arena, idx, std.fmt.bufPrint(&nb, "{s}.ple.norm_conv.weight", .{base}) catch return error.MissingRequiredWeight, delta, count_out, bytes_out);
+    const conv_w = try loadConv1d2dBf16(arena, idx, std.fmt.bufPrint(&nb, "{s}.ple.conv1d.weight", .{base}) catch return error.MissingRequiredWeight, count_out, bytes_out);
+    return .{
+        .key_proj = key_proj,
+        .value_proj = value_proj,
+        .norm_key = norm_key,
+        .norm_query = norm_query,
+        .norm_conv = norm_conv,
+        .conv_w = conv_w,
+    };
 }
 
 fn loadHcBlock(
@@ -486,6 +589,17 @@ pub fn loadModelWeights(
         const shared_down = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.mlp.shared_expert.down_proj", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
         const shared_expert_gate = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.mlp.shared_expert_gate", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
 
+        const has_ple_key = blk_pk: {
+            const k1 = std.fmt.bufPrint(&hb, "{s}.ple.key_proj.weight", .{base}) catch break :blk_pk false;
+            if (idx.get(k1) != null) break :blk_pk true;
+            const k2 = std.fmt.bufPrint(&hb, "{s}.ple.key_proj.weight_q", .{base}) catch break :blk_pk false;
+            break :blk_pk idx.get(k2) != null;
+        };
+        const ple_layer: ?PleLayerTensors = if (has_ple_key and (cfg.ple_layer_idx == null or cfg.ple_layer_idx.? == @as(u32, @intCast(li))))
+            try loadPleLayer(arena, idx, base, cfg, active_route, &count, &bytes)
+        else
+            null;
+
         layers[li] = .{
             .hc_attn = hc_attn,
             .hc_mlp = hc_mlp,
@@ -498,6 +612,7 @@ pub fn loadModelWeights(
                 .shared_down = shared_down,
                 .shared_expert_gate = shared_expert_gate,
             },
+            .ple = ple_layer,
         };
     }
 

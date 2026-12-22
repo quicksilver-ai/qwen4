@@ -56,6 +56,7 @@ pub const Config = struct {
     max_position_embeddings: u32 = 0,
     rms_norm_eps: f32 = 1e-6,
     rope_theta: f32 = 10_000_000.0,
+    partial_rotary_factor: f32 = 0.25,
 
     // Hybrid GDN / Full Attention geometry
     full_attention_interval: u32 = 4,
@@ -68,6 +69,8 @@ pub const Config = struct {
     // Per-Layer Embeddings (PLE)
     ple: ple_hash.PleConfig = .{},
     has_ple: bool = false,
+    ple_layer_idx: ?u32 = null,
+    ple_conv_kernel: u32 = 4,
 
     // Query-Sparse Attention (QSA)
     qsa: qsa_geom.QsaGeometry = .{},
@@ -92,6 +95,15 @@ pub const Config = struct {
 
     pub fn isMoe(self: Config) bool {
         return self.num_experts > 0 and self.num_experts_per_tok > 0;
+    }
+
+    pub fn rotaryDims(self: Config) u32 {
+        const rd_f = @round(@as(f32, @floatFromInt(self.head_dim)) * self.partial_rotary_factor);
+        var rd: u32 = @intFromFloat(@max(0.0, rd_f));
+        if (rd == 0) rd = self.head_dim;
+        if (rd > self.head_dim) rd = self.head_dim;
+        rd &= ~@as(u32, 1);
+        return if (rd == 0) (self.head_dim & ~@as(u32, 1)) else rd;
     }
 };
 
@@ -188,12 +200,36 @@ pub fn parseConfigJson(allocator: Allocator, raw: []const u8) ParseError!Config 
 
     if (getF32(text_obj, "rms_norm_eps") orelse getF32(root, "rms_norm_eps")) |v| cfg.rms_norm_eps = v;
     if (getF32(text_obj, "rope_theta") orelse getF32(root, "rope_theta")) |v| cfg.rope_theta = v;
+    if (getF32(text_obj, "partial_rotary_factor") orelse getF32(root, "partial_rotary_factor")) |v| cfg.partial_rotary_factor = v;
+    if (root.get("rope_parameters")) |rp| {
+        if (rp == .object) {
+            if (getF32(rp.object, "rope_theta")) |v| cfg.rope_theta = v;
+            if (getF32(rp.object, "partial_rotary_factor")) |v| cfg.partial_rotary_factor = v;
+        }
+    }
+    if (text_obj.get("rope_parameters")) |rp| {
+        if (rp == .object) {
+            if (getF32(rp.object, "rope_theta")) |v| cfg.rope_theta = v;
+            if (getF32(rp.object, "partial_rotary_factor")) |v| cfg.partial_rotary_factor = v;
+        }
+    }
     if (getU32(text_obj, "full_attention_interval") orelse getU32(root, "full_attention_interval")) |v| cfg.full_attention_interval = v;
     if (getU32(text_obj, "hc_count") orelse getU32(root, "hc_count")) |v| cfg.hc_count = v;
     if (getU32(text_obj, "hc_lowrank") orelse getU32(root, "hc_lowrank")) |v| cfg.hc_lowrank = v;
 
     if (text_obj.get("ple_layer_ids") orelse root.get("ple_layer_ids")) |pv| {
-        if (pv == .array and pv.array.items.len > 0) cfg.has_ple = true;
+        if (pv == .array and pv.array.items.len > 0) {
+            cfg.has_ple = true;
+            if (pv.array.items[0] == .integer and pv.array.items[0].integer >= 1) {
+                const id_u32 = std.math.cast(u32, pv.array.items[0].integer) orelse return error.InvalidGeometry;
+                if (id_u32 > cfg.num_hidden_layers) return error.InvalidGeometry;
+                cfg.ple_layer_idx = id_u32 - 1;
+            }
+        }
+    }
+    if (getU32(text_obj, "ple_conv_kernel_size") orelse getU32(root, "ple_conv_kernel_size")) |v| {
+        if (v == 0) return error.InvalidGeometry;
+        cfg.ple_conv_kernel = v;
     }
     if (getU32(text_obj, "ngram_size") orelse getU32(root, "ngram_size")) |v| cfg.ple.ngram_size = v;
     if (getU32(text_obj, "heads_per_ngram") orelse getU32(root, "heads_per_ngram")) |v| cfg.ple.heads_per_ngram = v;
@@ -212,8 +248,8 @@ pub fn parseConfigJson(allocator: Allocator, raw: []const u8) ParseError!Config 
     if (getU32(text_obj, "shared_expert_intermediate_size") orelse getU32(root, "shared_expert_intermediate_size")) |v| cfg.shared_expert_intermediate_size = v;
     if (getU32(text_obj, "num_nextn_predict_layers") orelse getU32(root, "num_nextn_predict_layers")) |v| cfg.num_nextn_predict_layers = v;
 
-    // Explicit norm convention marker if present.
-    if (text_obj.get("norm_convention") orelse root.get("norm_convention")) |nv| {
+    // Explicit norm convention marker if present (`qwen4_norm_convention` or `norm_convention`).
+    if (text_obj.get("qwen4_norm_convention") orelse root.get("qwen4_norm_convention") orelse text_obj.get("norm_convention") orelse root.get("norm_convention")) |nv| {
         if (nv == .string) {
             if (std.mem.eql(u8, nv.string, "delta")) cfg.norm_convention = .delta;
             if (std.mem.eql(u8, nv.string, "folded")) cfg.norm_convention = .folded;
@@ -302,4 +338,36 @@ test "config: rejects non-qwen4, invalid geometry, and ambiguous norm means" {
     try testing.expectEqual(NormConvention.delta, detectNormConventionFromMean(0.02));
     try testing.expectEqual(NormConvention.folded, detectNormConventionFromMean(0.98));
     try testing.expectEqual(NormConvention.unknown, detectNormConventionFromMean(0.50));
+}
+
+test "config: parses rope_parameters, rotaryDims, ple_layer_ids, ple_conv_kernel_size, and qwen4_norm_convention" {
+    const testing = std.testing;
+    const json_text_rp =
+        \\{"model_type":"qwen4_moe","qwen4_norm_convention":"delta","text_config":{
+        \\"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,
+        \\"ple_layer_ids":[2],"ple_conv_kernel_size":6,
+        \\"rope_parameters":{"rope_theta":5000000.0,"partial_rotary_factor":0.25}}}
+    ;
+    const cfg = try parseConfigJson(testing.allocator, json_text_rp);
+    try testing.expectApproxEqAbs(@as(f32, 5_000_000.0), cfg.rope_theta, 1e-3);
+    try testing.expectApproxEqAbs(@as(f32, 0.25), cfg.partial_rotary_factor, 1e-6);
+    try testing.expectEqual(@as(u32, 64), cfg.rotaryDims());
+    try testing.expectEqual(@as(?u32, 1), cfg.ple_layer_idx);
+    try testing.expectEqual(@as(u32, 6), cfg.ple_conv_kernel);
+    try testing.expectEqual(NormConvention.delta, cfg.norm_convention);
+
+    const json_root_rp =
+        \\{"model_type":"qwen4_moe","qwen4_norm_convention":"folded",
+        \\"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,
+        \\"rope_parameters":{"rope_theta":1000000.0,"partial_rotary_factor":0.5}}
+    ;
+    const cfg2 = try parseConfigJson(testing.allocator, json_root_rp);
+    try testing.expectApproxEqAbs(@as(f32, 1_000_000.0), cfg2.rope_theta, 1e-3);
+    try testing.expectApproxEqAbs(@as(f32, 0.5), cfg2.partial_rotary_factor, 1e-6);
+    try testing.expectEqual(@as(u32, 128), cfg2.rotaryDims());
+    try testing.expectEqual(@as(?u32, null), cfg2.ple_layer_idx);
+    try testing.expectEqual(@as(u32, 4), cfg2.ple_conv_kernel);
+    try testing.expectEqual(NormConvention.folded, cfg2.norm_convention);
 }
