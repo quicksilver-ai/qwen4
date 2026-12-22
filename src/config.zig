@@ -1,0 +1,305 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Zero-MLX configuration parser and pack layout detector for `quicksilver-ai/qwen4`.
+//!
+//! Recognizes both Qwen4 execution routes from `config.json`:
+//! - `hint8`: packs declaring `hint8_quant` or `hint4l_quant` (Hadamard-rotated INT8 NAX + HINT4L MoE).
+//! - `oq4e` : packs declaring standard MLX affine `quantization` (`bits`/`group_size`, e.g. oQ4e/oQ8e)
+//!            or unquantized BF16 Qwen4 checkpoints (`mlx-serve` `qwen4_exp` convention).
+//!
+//! Zero hardcoded token IDs, zero MLX dependencies, fail-closed on unsupported `model_type`
+//! or invalid geometry.
+
+const std = @import("std");
+const route = @import("route.zig");
+const ple_hash = @import("shared/ple_hash.zig");
+const qsa_geom = @import("shared/qsa_geom.zig");
+
+const Allocator = std.mem.Allocator;
+
+pub const supported_model_types = [_][]const u8{
+    "qwen4",
+    "qwen4_moe",
+    "qwen4_moe_text",
+    "qwen4_dense",
+};
+
+pub const NormConvention = enum {
+    unknown,
+    delta, // weights store (w - 1); effective scale is (1 + w)
+    folded, // weights already store final scale w
+};
+
+pub const AffineQuant = struct {
+    enabled: bool = false,
+    bits: u32 = 4,
+    group_size: u32 = 64,
+};
+
+pub const Hint8Quant = struct {
+    enabled: bool = false,
+    is_hint4l_experts: bool = false,
+    block_size: u32 = 256,
+    hadamard: u32 = 256,
+};
+
+pub const Config = struct {
+    model_type: []const u8 = "",
+    pack_format: route.PackFormat = .unknown,
+    norm_convention: NormConvention = .unknown,
+
+    vocab_size: u32 = 0,
+    hidden_size: u32 = 0,
+    num_hidden_layers: u32 = 0,
+    num_attention_heads: u32 = 0,
+    num_key_value_heads: u32 = 0,
+    head_dim: u32 = 256,
+    max_position_embeddings: u32 = 0,
+    rms_norm_eps: f32 = 1e-6,
+    rope_theta: f32 = 10_000_000.0,
+
+    // Hybrid GDN / Full Attention geometry
+    full_attention_interval: u32 = 4,
+    gdn_state_f32: bool = true,
+
+    // Hyper-Connections (HC)
+    hc_count: u32 = 4,
+    hc_lowrank: u32 = 256,
+
+    // Per-Layer Embeddings (PLE)
+    ple: ple_hash.PleConfig = .{},
+    has_ple: bool = false,
+
+    // Query-Sparse Attention (QSA)
+    qsa: qsa_geom.QsaGeometry = .{},
+
+    // Mixture-of-Experts (MoE)
+    num_experts: u32 = 0,
+    num_experts_per_tok: u32 = 0,
+    moe_intermediate_size: u32 = 0,
+    shared_expert_intermediate_size: u32 = 0,
+
+    // Speculative decoding
+    num_nextn_predict_layers: u32 = 0,
+
+    // Quantization metadata
+    hint8: Hint8Quant = .{},
+    affine: AffineQuant = .{},
+
+    pub fn isFullAttnLayer(self: Config, layer: u32) bool {
+        if (self.full_attention_interval == 0) return true;
+        return ((layer + 1) % self.full_attention_interval) == 0;
+    }
+
+    pub fn isMoe(self: Config) bool {
+        return self.num_experts > 0 and self.num_experts_per_tok > 0;
+    }
+};
+
+pub const ParseError = error{
+    InvalidJson,
+    UnsupportedModelType,
+    MissingRequiredField,
+    InvalidGeometry,
+    OutOfMemory,
+};
+
+pub fn isSupportedModelType(mt: []const u8) bool {
+    for (supported_model_types) |cand| {
+        if (std.mem.eql(u8, mt, cand)) return true;
+    }
+    return false;
+}
+
+/// Auto-detects `delta` (mean near 0) vs `folded` (mean near 1) RMSNorm convention from
+/// indexer layernorm weight means when unmarked in `config.json`. Returns `.unknown` (fail-closed)
+/// in the ambiguous middle band `[0.35, 0.65]`.
+pub fn detectNormConventionFromMean(mean_weight: f64) NormConvention {
+    if (!std.math.isFinite(mean_weight)) return .unknown;
+    if (mean_weight <= 0.35) return .delta;
+    if (mean_weight >= 0.65) return .folded;
+    return .unknown;
+}
+
+fn getU32(obj: std.json.ObjectMap, key: []const u8) ?u32 {
+    const v = obj.get(key) orelse return null;
+    if (v != .integer or v.integer < 0) return null;
+    return std.math.cast(u32, v.integer);
+}
+
+fn getU64(obj: std.json.ObjectMap, key: []const u8) ?u64 {
+    const v = obj.get(key) orelse return null;
+    if (v != .integer or v.integer < 0) return null;
+    return std.math.cast(u64, v.integer);
+}
+
+fn getF32(obj: std.json.ObjectMap, key: []const u8) ?f32 {
+    const v = obj.get(key) orelse return null;
+    return switch (v) {
+        .float => |f| @floatCast(f),
+        .integer => |i| @floatFromInt(i),
+        else => null,
+    };
+}
+
+/// Parses Qwen4 `config.json` and determines pack format (`hint8` vs `oq4e`).
+/// Note: `Config.model_type` is assigned a static canonical string slice (no lifetime coupling to `raw`).
+pub fn parseConfigJson(allocator: Allocator, raw: []const u8) ParseError!Config {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidJson,
+    };
+    defer parsed.deinit();
+
+    if (parsed.value != .object) return error.InvalidJson;
+    const root = parsed.value.object;
+
+    const mt_val = root.get("model_type") orelse return error.UnsupportedModelType;
+    if (mt_val != .string) return error.UnsupportedModelType;
+    const canonical_mt: []const u8 = blk: {
+        for (supported_model_types) |cand| {
+            if (std.mem.eql(u8, mt_val.string, cand)) break :blk cand;
+        }
+        return error.UnsupportedModelType;
+    };
+
+    const text_obj: std.json.ObjectMap = if (root.get("text_config")) |tc|
+        (if (tc == .object) tc.object else root)
+    else
+        root;
+
+    var cfg: Config = .{
+        .model_type = canonical_mt,
+    };
+
+    cfg.vocab_size = getU32(text_obj, "vocab_size") orelse getU32(root, "vocab_size") orelse return error.MissingRequiredField;
+    cfg.hidden_size = getU32(text_obj, "hidden_size") orelse getU32(root, "hidden_size") orelse return error.MissingRequiredField;
+    cfg.num_hidden_layers = getU32(text_obj, "num_hidden_layers") orelse getU32(root, "num_hidden_layers") orelse return error.MissingRequiredField;
+    cfg.num_attention_heads = getU32(text_obj, "num_attention_heads") orelse getU32(root, "num_attention_heads") orelse return error.MissingRequiredField;
+    cfg.num_key_value_heads = getU32(text_obj, "num_key_value_heads") orelse getU32(root, "num_key_value_heads") orelse cfg.num_attention_heads;
+    cfg.head_dim = getU32(text_obj, "head_dim") orelse getU32(root, "head_dim") orelse (if (cfg.num_attention_heads > 0) cfg.hidden_size / cfg.num_attention_heads else 0);
+    cfg.max_position_embeddings = getU32(text_obj, "max_position_embeddings") orelse getU32(root, "max_position_embeddings") orelse 32768;
+
+    if (cfg.vocab_size == 0 or cfg.hidden_size == 0 or cfg.num_hidden_layers == 0 or
+        cfg.num_attention_heads == 0 or cfg.num_key_value_heads == 0 or cfg.head_dim == 0 or
+        (cfg.num_attention_heads % cfg.num_key_value_heads) != 0)
+    {
+        return error.InvalidGeometry;
+    }
+
+    if (getF32(text_obj, "rms_norm_eps") orelse getF32(root, "rms_norm_eps")) |v| cfg.rms_norm_eps = v;
+    if (getF32(text_obj, "rope_theta") orelse getF32(root, "rope_theta")) |v| cfg.rope_theta = v;
+    if (getU32(text_obj, "full_attention_interval") orelse getU32(root, "full_attention_interval")) |v| cfg.full_attention_interval = v;
+    if (getU32(text_obj, "hc_count") orelse getU32(root, "hc_count")) |v| cfg.hc_count = v;
+    if (getU32(text_obj, "hc_lowrank") orelse getU32(root, "hc_lowrank")) |v| cfg.hc_lowrank = v;
+
+    if (text_obj.get("ple_layer_ids") orelse root.get("ple_layer_ids")) |pv| {
+        if (pv == .array and pv.array.items.len > 0) cfg.has_ple = true;
+    }
+    if (getU32(text_obj, "ngram_size") orelse getU32(root, "ngram_size")) |v| cfg.ple.ngram_size = v;
+    if (getU32(text_obj, "heads_per_ngram") orelse getU32(root, "heads_per_ngram")) |v| cfg.ple.heads_per_ngram = v;
+    if (getU64(text_obj, "ngram_vocab_size_base") orelse getU64(root, "ngram_vocab_size_base")) |v| cfg.ple.ngram_vocab_size_base = v;
+    if (getU64(text_obj, "make_ngram_vocab_size_divisible_by") orelse getU64(root, "make_ngram_vocab_size_divisible_by")) |v| cfg.ple.divisible_by = v;
+    if (getU32(text_obj, "split_ngram_parts") orelse getU32(root, "split_ngram_parts")) |v| cfg.ple.split_parts = v;
+
+    if (getU32(text_obj, "indexer_n_heads") orelse getU32(root, "indexer_n_heads")) |v| cfg.qsa.n_heads = v;
+    if (getU32(text_obj, "indexer_head_dim") orelse getU32(root, "indexer_head_dim")) |v| cfg.qsa.head_dim = v;
+    if (getU32(text_obj, "indexer_budget") orelse getU32(root, "indexer_budget")) |v| cfg.qsa.budget = v;
+    if (getU32(text_obj, "indexer_compress_ratio") orelse getU32(root, "indexer_compress_ratio")) |v| cfg.qsa.compress_ratio = v;
+
+    if (getU32(text_obj, "num_experts") orelse getU32(root, "num_experts")) |v| cfg.num_experts = v;
+    if (getU32(text_obj, "num_experts_per_tok") orelse getU32(root, "num_experts_per_tok")) |v| cfg.num_experts_per_tok = v;
+    if (getU32(text_obj, "moe_intermediate_size") orelse getU32(root, "moe_intermediate_size")) |v| cfg.moe_intermediate_size = v;
+    if (getU32(text_obj, "shared_expert_intermediate_size") orelse getU32(root, "shared_expert_intermediate_size")) |v| cfg.shared_expert_intermediate_size = v;
+    if (getU32(text_obj, "num_nextn_predict_layers") orelse getU32(root, "num_nextn_predict_layers")) |v| cfg.num_nextn_predict_layers = v;
+
+    // Explicit norm convention marker if present.
+    if (text_obj.get("norm_convention") orelse root.get("norm_convention")) |nv| {
+        if (nv == .string) {
+            if (std.mem.eql(u8, nv.string, "delta")) cfg.norm_convention = .delta;
+            if (std.mem.eql(u8, nv.string, "folded")) cfg.norm_convention = .folded;
+        }
+    }
+
+    // Detect pack format (`hint8` vs `oq4e`).
+    const has_hint4l = root.get("hint4l_quant") != null or text_obj.get("hint4l_quant") != null;
+    const has_hint8 = root.get("hint8_quant") != null or text_obj.get("hint8_quant") != null;
+    if (has_hint4l or has_hint8) {
+        cfg.pack_format = .hint8;
+        cfg.hint8.enabled = true;
+        cfg.hint8.is_hint4l_experts = has_hint4l;
+        const hq_val = root.get("hint4l_quant") orelse root.get("hint8_quant") orelse text_obj.get("hint4l_quant") orelse text_obj.get("hint8_quant");
+        if (hq_val) |hv| {
+            if (hv == .object) {
+                if (getU32(hv.object, "block_size")) |bs| cfg.hint8.block_size = bs;
+                if (getU32(hv.object, "hadamard")) |h| cfg.hint8.hadamard = h;
+            }
+        }
+    } else if (root.get("quantization") orelse text_obj.get("quantization") orelse root.get("quantization_config")) |qv| {
+        if (qv == .object) {
+            cfg.pack_format = .oq4e;
+            cfg.affine.enabled = true;
+            if (getU32(qv.object, "bits")) |b| cfg.affine.bits = b;
+            if (getU32(qv.object, "group_size")) |gs| cfg.affine.group_size = gs;
+        } else {
+            cfg.pack_format = .unknown;
+        }
+    } else {
+        // Unquantized BF16 Qwen4 checkpoint uses the BF16 (`oq4e`) route.
+        cfg.pack_format = .oq4e;
+        cfg.affine.enabled = false;
+    }
+
+    return cfg;
+}
+
+test "config: parses HINT4L/HINT8 pack and detects PackFormat.hint8" {
+    const testing = std.testing;
+    const json_hint4l =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":1048576,
+        \\"full_attention_interval":4,"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],"num_experts":256,
+        \\"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512},
+        \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
+    ;
+    const cfg = try parseConfigJson(testing.allocator, json_hint4l);
+    try testing.expectEqual(route.PackFormat.hint8, cfg.pack_format);
+    try testing.expect(cfg.hint8.enabled);
+    try testing.expect(cfg.hint8.is_hint4l_experts);
+    try testing.expect(cfg.has_ple);
+    try testing.expect(cfg.isMoe());
+    try testing.expect(!cfg.isFullAttnLayer(0));
+    try testing.expect(cfg.isFullAttnLayer(3));
+    try testing.expectEqual(route.ActiveRoute.hint8, try route.resolveRoute(.auto, cfg.pack_format));
+    try testing.expectError(error.RoutePackMismatch, route.resolveRoute(.oq4e, cfg.pack_format));
+}
+
+test "config: parses oQ4e MLX affine pack and detects PackFormat.oq4e" {
+    const testing = std.testing;
+    const json_oq4e =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":262144,
+        \\"num_experts":256,"num_experts_per_tok":8,"num_nextn_predict_layers":1},
+        \\"quantization":{"group_size":64,"bits":4}}
+    ;
+    const cfg = try parseConfigJson(testing.allocator, json_oq4e);
+    try testing.expectEqual(route.PackFormat.oq4e, cfg.pack_format);
+    try testing.expect(cfg.affine.enabled);
+    try testing.expectEqual(@as(u32, 4), cfg.affine.bits);
+    try testing.expectEqual(@as(u32, 64), cfg.affine.group_size);
+    try testing.expectEqual(@as(u32, 1), cfg.num_nextn_predict_layers);
+    try testing.expectEqual(route.ActiveRoute.oq4e, try route.resolveRoute(.auto, cfg.pack_format));
+    try testing.expectError(error.RoutePackMismatch, route.resolveRoute(.hint8, cfg.pack_format));
+}
+
+test "config: rejects non-qwen4, invalid geometry, and ambiguous norm means" {
+    const testing = std.testing;
+    try testing.expectError(error.UnsupportedModelType, parseConfigJson(testing.allocator, "{\"model_type\":\"llama\"}"));
+    try testing.expectError(error.InvalidJson, parseConfigJson(testing.allocator, "{bad"));
+    try testing.expectError(
+        error.InvalidGeometry,
+        parseConfigJson(testing.allocator, "{\"model_type\":\"qwen4_moe\",\"vocab_size\":100,\"hidden_size\":128,\"num_hidden_layers\":1,\"num_attention_heads\":3,\"num_key_value_heads\":2,\"head_dim\":64}"),
+    );
+    try testing.expectEqual(NormConvention.delta, detectNormConventionFromMean(0.02));
+    try testing.expectEqual(NormConvention.folded, detectNormConventionFromMean(0.98));
+    try testing.expectEqual(NormConvention.unknown, detectNormConventionFromMean(0.50));
+}

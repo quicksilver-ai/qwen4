@@ -1,0 +1,13 @@
+recipe:
+  schema: 2
+  description: "Qwen4 base Apple Silicon Metal serving recipe"
+
+target:
+  vendor: apple
+  os: macos
+  arch: arm64
+  required_features: [simdgroup_matrix]
+
+serve:
+  context: 16384
+  max_concurrent: 1

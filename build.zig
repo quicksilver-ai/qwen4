@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Build file for `quicksilver-ai/qwen4` reference `qpk` runner repository.
+//!
+//! Zero MLX, zero vendoring: consumes `davidtai/turbonax` and Quicksilver core
+//! libraries/groups via `qpk` (`.quickpack/`).
+
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    const qwen4_mod = b.addModule("qwen4", .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const test_step = b.step("test", "Run pure-Zig CPU unit tests for qwen4 config, routes, geometry, and recipes");
+
+    const unit_tests = b.addTest(.{
+        .name = "qwen4-unit-test",
+        .root_module = qwen4_mod,
+    });
+    test_step.dependOn(&b.addRunArtifact(unit_tests).step);
+
+    const integ_mod = b.createModule(.{
+        .root_source_file = b.path("tests/config_route_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "qwen4", .module = qwen4_mod },
+        },
+    });
+    const integ_test = b.addTest(.{
+        .name = "qwen4-config-route-integ-test",
+        .root_module = integ_mod,
+    });
+    const run_integ = b.addRunArtifact(integ_test);
+    run_integ.setCwd(b.path("."));
+    test_step.dependOn(&run_integ.step);
+}

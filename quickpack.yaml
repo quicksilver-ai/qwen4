@@ -1,0 +1,86 @@
+package:
+  name: qwen4
+  version: 0.1.0
+  kind: model
+  license: Apache-2.0
+  language: zig
+  description: "Standalone Quicksilver Qwen4 (35B-A3B / Qwen4-MoE) qs_engine_v1 runner: HINT8 (INT8 NAX) and oq4e (BF16 affine) routes"
+
+toolchain:
+  quicksilver: main
+  repo: https://github.com/quicksilver-ai/quicksilver
+
+entrypoints:
+  default:
+    library: zig-out/lib/libqwen4.dylib
+    symbol: qs_engine_v1
+    build: zig build -Doptimize=ReleaseFast
+  macos-arm64:
+    library: zig-out/lib/libqwen4.dylib
+    symbol: qs_engine_v1
+    build: zig build -Doptimize=ReleaseFast
+  metal:
+    library: zig-out/lib/libqwen4.dylib
+    symbol: qs_engine_v1
+    build: zig build -Doptimize=ReleaseFast
+
+scripts:
+  build: zig build -Doptimize=ReleaseFast
+  test: zig build test
+
+libs:
+  quickengine:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickengine
+    rev: "232b1cac9c4a181cf724aaf0fc89bd62a91b4555"
+    endpoints: [metal]
+  quickdraft:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickdraft
+    rev: "232b1cac9c4a181cf724aaf0fc89bd62a91b4555"
+    endpoints: [metal]
+
+kernels:
+  turbonax:
+    source: github
+    repo: davidtai/turbonax
+    rev: "e6c51a9457d116d63a93a4eee2b285ea745dbbe4"
+    endpoints: [metal]
+  quickgroup-common:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/groups/common
+    rev: "232b1cac9c4a181cf724aaf0fc89bd62a91b4555"
+    endpoints: [metal]
+  quickgroup-formats:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/groups/formats
+    rev: "232b1cac9c4a181cf724aaf0fc89bd62a91b4555"
+    endpoints: [metal]
+  quickgroup-elem:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/groups/elem
+    rev: "232b1cac9c4a181cf724aaf0fc89bd62a91b4555"
+    endpoints: [metal]
+  quickgroup-llm:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/groups/llm
+    rev: "232b1cac9c4a181cf724aaf0fc89bd62a91b4555"
+    endpoints: [metal]
+  quickgroup-ops:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/groups/ops
+    rev: "232b1cac9c4a181cf724aaf0fc89bd62a91b4555"
+    endpoints: [metal]
+  quickgroup-fusion:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/groups/fusion
+    rev: "232b1cac9c4a181cf724aaf0fc89bd62a91b4555"
+    endpoints: [metal]

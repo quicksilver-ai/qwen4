@@ -1,0 +1,34 @@
+# `quicksilver-ai/qwen4` — Reference QuickPack (`qpk`) Model Runner
+
+Canonical reference implementation of a standalone Quicksilver `qpk` model runner repository for **Qwen4 (`qwen4_moe`, `qwen4_moe_text`, `qwen4_dense`)** on Apple Silicon Metal 4 (NAX).
+
+## Package Ownership & Zero-Vendoring Architecture
+
+- **Zero MLX:** `libqwen4.dylib` links zero `libmlx` / `libmlxc` symbols and zero `mlx-serve-kit`.
+- **Zero Vendoring:** All Quicksilver runtime (`quickengine`, `quickdraft`), core kernel groups (`quickgroup-*`), and TurboNAX v2 composable NAX/FWHT/attention cores (`davidtai/turbonax`) are installed via `quickpack.yaml` + `quickpack.lock` (`qpk install --frozen && qpk verify`).
+- **Two First-Class Execution Routes:**
+  - **`routes/hint8` (INT8 NAX):** Hadamard-rotated HINT8-RF trunk + HINT4L MoE + Q2/Q4-G64 NAX LM head + INT8 QSA/Attention + GDN WY prefill + PLE (`uint64 [pages, 512]`) + DFlash2.
+  - **`routes/oq4e` (BF16 Affine):** Non-INT8 MLX affine (`q4_g64`/`q8_g64`) and BF16 checkpoints + BF16 attention/QSA/GDN/HC/PLE + in-checkpoint MTP / DFlash2.
+
+## Schema-2 Serving Recipes (`recipes/metal/`)
+
+`qsrv` auto-discovers `<engine_pkg>/recipes/metal/*.yaml` when invoked with `--engine qwen4`:
+
+```
+metal/default.yaml                      (Apple Silicon base: context=16384, max_concurrent=1; route=auto)
+ └── metal/apple10.yaml                 (extends: default — M5 Metal 4 NAX: context=32768)
+      ├── metal/apple10-m5-ultra-512.yaml  (extends: apple10 — M5 Ultra 512 GiB)
+      ├── metal/apple10@hint8.yaml         (extends: apple10 — pins route: hint8, refuses non-HINT8 packs)
+      └── metal/apple10@oq4e.yaml          (extends: apple10 — pins route: oq4e, refuses HINT8 packs)
+```
+
+### Usage
+
+```bash
+qpk install --frozen && qpk verify
+qsrv recipe show --engine qwen4
+qsrv recipe show --engine qwen4 --variant hint8
+qsrv recipe show --engine qwen4 --variant oq4e
+qsrv --engine qwen4 --model /path/to/Qwen4-35B-A3B-HINT4L
+qsrv --engine qwen4 --model /path/to/Qwen4-35B-A3B-oQ4e-mtp
+```

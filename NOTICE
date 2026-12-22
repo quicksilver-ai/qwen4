@@ -1,0 +1,12 @@
+Quicksilver Qwen4 Reference Runner (quicksilver-ai/qwen4)
+Copyright 2026 Quicksilver Contributors
+
+This product is licensed under the Apache License, Version 2.0.
+
+Attributions:
+- Quicksilver Runtime, QuickPack, QuickEngine, QuickDraft, and Core Kernel Groups:
+  https://github.com/quicksilver-ai/quicksilver (Apache-2.0)
+- TurboNAX v2 Composable Metal 4.0 NAX Kernel Groups:
+  https://github.com/davidtai/turbonax (Apache-2.0)
+- Qwen4 architectural references (HINT8/HINT4L route and oQ4e BF16 affine route):
+  CommunityServe/plugins (qwen4_hint8) and ddalcu/mlx-serve (qwen4_exp).

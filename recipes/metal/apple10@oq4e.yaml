@@ -1,0 +1,15 @@
+recipe:
+  schema: 2
+  extends: apple10
+  description: "Qwen4 oq4e BF16 route pin (refuses HINT8 packs)"
+
+target:
+  vendor: apple
+  os: macos
+  arch: arm64
+  gpu_family: apple10
+  required_features: [metal4, nax_int8, nax_bf16, simdgroup_matrix]
+
+serve:
+  engine_options:
+    route: oq4e
