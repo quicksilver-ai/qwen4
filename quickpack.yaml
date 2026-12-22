@@ -13,15 +13,15 @@ toolchain:
 entrypoints:
   default:
     library: zig-out/lib/libqwen4.dylib
-    symbol: qs_engine_v1
+    symbol: qs_model_vtable_v1
     build: zig build -Doptimize=ReleaseFast
   macos-arm64:
     library: zig-out/lib/libqwen4.dylib
-    symbol: qs_engine_v1
+    symbol: qs_model_vtable_v1
     build: zig build -Doptimize=ReleaseFast
   metal:
     library: zig-out/lib/libqwen4.dylib
-    symbol: qs_engine_v1
+    symbol: qs_model_vtable_v1
     build: zig build -Doptimize=ReleaseFast
 
 scripts:
