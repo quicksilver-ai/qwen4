@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Unified dispatcher over `quicksilver-ai/qwen4` execution routes (`hint8` and `oq4e`).
+
+pub const types = @import("types.zig");
+pub const hint8 = @import("hint8/plan.zig");
+pub const oq4e = @import("oq4e/plan.zig");
+
+const config = @import("../config.zig");
+const route = @import("../route.zig");
+
+pub fn validateAndSummarizeRoute(
+    active: route.ActiveRoute,
+    cfg: config.Config,
+    context_window: u32,
+    memory_budget_bytes: u64,
+) types.ValidationError!types.RouteManifestSummary {
+    return switch (active) {
+        .hint8 => hint8.validateAndSummarize(cfg, context_window, memory_budget_bytes),
+        .oq4e => oq4e.validateAndSummarize(cfg, context_window, memory_budget_bytes),
+    };
+}
+
+pub fn layerPlanForRoute(
+    active: route.ActiveRoute,
+    cfg: config.Config,
+    layer_idx: u32,
+    is_prefill: bool,
+) types.LayerGraphBinding {
+    return switch (active) {
+        .hint8 => hint8.layerPlan(cfg, layer_idx, is_prefill),
+        .oq4e => oq4e.layerPlan(cfg, layer_idx, is_prefill),
+    };
+}

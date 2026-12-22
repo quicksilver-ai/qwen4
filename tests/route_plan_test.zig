@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Route manifest, KGDAG graph binding, and fail-closed validation tests for BOTH
+//! `routes/hint8` (INT8 NAX + HINT4L) and `routes/oq4e` (BF16 affine non-INT8).
+
+const std = @import("std");
+const qwen4 = @import("qwen4");
+
+const testing = std.testing;
+
+fn makeHint8Config() qwen4.config.Config {
+    return .{
+        .model_type = "qwen4_moe",
+        .pack_format = .hint8,
+        .vocab_size = 248320,
+        .hidden_size = 2048,
+        .num_hidden_layers = 40,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .full_attention_interval = 4,
+        .has_ple = true,
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+        .hint8 = .{ .enabled = true, .is_hint4l_experts = true, .block_size = 256, .hadamard = 256 },
+    };
+}
+
+fn makeOq4eConfig() qwen4.config.Config {
+    return .{
+        .model_type = "qwen4_moe",
+        .pack_format = .oq4e,
+        .vocab_size = 248320,
+        .hidden_size = 2048,
+        .num_hidden_layers = 40,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .full_attention_interval = 4,
+        .has_ple = true,
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+        .num_nextn_predict_layers = 1,
+        .affine = .{ .enabled = true, .bits = 4, .group_size = 64 },
+    };
+}
+
+test "routes/hint8: validates HINT8/HINT4L pack, binds 100% KGDAG graphs, and refuses oQ4e/bad block sizes" {
+    const cfg = makeHint8Config();
+    const sum = try qwen4.routes.hint8.validateAndSummarize(cfg, 16384, 0);
+    try testing.expectEqual(qwen4.route.ActiveRoute.hint8, sum.active_route);
+    try testing.expectEqual(@as(u32, 40), sum.num_layers);
+    try testing.expectEqual(@as(u32, 10), sum.full_attn_layers);
+    try testing.expectEqual(@as(u32, 30), sum.gdn_layers);
+    try testing.expect(sum.uses_int8_activations);
+    try testing.expect(sum.uses_fwht256);
+    try testing.expect(!sum.uses_sigtab_bf16_gates);
+
+    // Layer 2 carries PLE + GDN + MoE; Layer 3 is Full Attention + MoE.
+    const l2_dec = qwen4.routes.hint8.layerPlan(cfg, 2, false);
+    try testing.expect(l2_dec.has_ple);
+    try testing.expectEqual(qwen4.routes.types.LayerKind.gdn_moe, l2_dec.kind);
+    try testing.expectEqualStrings("qwen4_gdn_chunk_inplace", l2_dec.attn_or_gdn_graph);
+    try testing.expectEqualStrings("nax_int8_moe_hint4l_g16_decode_bf16", l2_dec.mlp_or_moe_graph);
+
+    const l3_pre = qwen4.routes.hint8.layerPlan(cfg, 3, true);
+    try testing.expect(!l3_pre.has_ple);
+    try testing.expectEqual(qwen4.routes.types.LayerKind.full_attn_moe, l3_pre.kind);
+    try testing.expectEqualStrings("nax_prefill_int8_dk256_wn2", l3_pre.attn_or_gdn_graph);
+    try testing.expectEqualStrings("qwen4_int8_attn_gate_rot_quant", l3_pre.epilogue_graph);
+
+    // Fail-closed refusals
+    try testing.expectError(error.RoutePackMismatch, qwen4.routes.hint8.validateAndSummarize(makeOq4eConfig(), 16384, 0));
+    var bad_bs = cfg;
+    bad_bs.hint8.block_size = 128;
+    try testing.expectError(error.UnsupportedBlockSize, qwen4.routes.hint8.validateAndSummarize(bad_bs, 16384, 0));
+    var bad_h = cfg;
+    bad_h.hint8.hadamard = 128;
+    try testing.expectError(error.UnsupportedHadamard, qwen4.routes.hint8.validateAndSummarize(bad_h, 16384, 0));
+    try testing.expectError(error.MemoryBudgetExceeded, qwen4.routes.hint8.validateAndSummarize(cfg, 16384, 1024));
+}
+
+test "routes/oq4e: validates oQ4e BF16 affine pack, binds BF16/sigtab/row-inv KGDAG graphs, and refuses HINT8" {
+    const cfg = makeOq4eConfig();
+    const sum = try qwen4.routes.oq4e.validateAndSummarize(cfg, 16384, 0);
+    try testing.expectEqual(qwen4.route.ActiveRoute.oq4e, sum.active_route);
+    try testing.expectEqual(@as(u32, 40), sum.num_layers);
+    try testing.expect(!sum.uses_int8_activations);
+    try testing.expect(!sum.uses_fwht256);
+    try testing.expect(sum.uses_sigtab_bf16_gates);
+    try testing.expect(sum.uses_q4_row_invariant);
+
+    // Decode uses strict 0-ULP row-invariant Q4-G64 GEMV; prefill uses BM=64 NAX BF16 Q4-G64.
+    const l2_dec = qwen4.routes.oq4e.layerPlan(cfg, 2, false);
+    try testing.expectEqualStrings("nax_bf16_q4_g64_row_inv_bf16", l2_dec.qkv_graph);
+    try testing.expectEqualStrings("nax_bf16_sigtab_swiglu_bf16", l2_dec.epilogue_graph);
+
+    const l3_pre = qwen4.routes.oq4e.layerPlan(cfg, 3, true);
+    try testing.expectEqualStrings("nax_bf16_gemm_q4_g64_bf16", l3_pre.qkv_graph);
+    try testing.expectEqualStrings("nax_prefill_bf16_dk256_wn2", l3_pre.attn_or_gdn_graph);
+    try testing.expectEqualStrings("nax_bf16_sigtab_strided_sigmoid_gate_mul_bf16", l3_pre.epilogue_graph);
+
+    // Fail-closed refusals
+    try testing.expectError(error.RoutePackMismatch, qwen4.routes.oq4e.validateAndSummarize(makeHint8Config(), 16384, 0));
+    var bad_bits = cfg;
+    bad_bits.affine.bits = 3;
+    try testing.expectError(error.UnsupportedQuantBits, qwen4.routes.oq4e.validateAndSummarize(bad_bits, 16384, 0));
+    var bad_gs = cfg;
+    bad_gs.affine.group_size = 32;
+    try testing.expectError(error.UnsupportedGroupSize, qwen4.routes.oq4e.validateAndSummarize(bad_gs, 16384, 0));
+    try testing.expectError(error.MemoryBudgetExceeded, qwen4.routes.oq4e.validateAndSummarize(cfg, 16384, 1024));
+}
