@@ -40,7 +40,8 @@ pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadM
 };
 
 pub const MAX_STEP_TOKENS: u32 = 64;
-const QSA_POOL_BLOCKS: u32 = 16;
+pub const MAX_PREFILL_CHUNK: u32 = 512;
+const MIN_QSA_POOL_BLOCKS: u32 = 16;
 
 fn alignUp(v: u64, a: u64) u64 {
     return (v + a - 1) & ~(a - 1);
@@ -135,13 +136,15 @@ pub const MetalExecutor = struct {
         }
 
         const budget = kv_cache.estimateSlotBudget(cfg, context_window);
-        const kv_cap: u32 = @max(context_window, MAX_STEP_TOKENS);
+        const kv_cap: u32 = @max(context_window, MAX_PREFILL_CHUNK);
+        const qsa_blk_sz: u32 = @max(cfg.qsa.compress_ratio, 1);
+        const qsa_pool_blocks: u32 = @max((kv_cap + qsa_blk_sz - 1) / qsa_blk_sz, MIN_QSA_POOL_BLOCKS);
         const gdn_bytes_per_layer: u64 =
             alignUp(@as(u64, gdn_hv) * @as(u64, gdn_dk) * @as(u64, gdn_dk) * 4, 4096) +
             alignUp(@as(u64, @max(gdn_conv_k -| 1, 1)) * @as(u64, gdn_qkv_dim) * 2, 4096);
         const kv_bytes_per_layer: u64 =
             2 * alignUp(@as(u64, cfg.num_key_value_heads) * @as(u64, kv_cap) * @as(u64, cfg.head_dim) * 2, 4096) +
-            alignUp(@as(u64, QSA_POOL_BLOCKS) * @as(u64, @max(cfg.qsa.head_dim, 128)) * 2, 4096);
+            alignUp(@as(u64, qsa_pool_blocks) * @as(u64, @max(cfg.qsa.head_dim, 128)) * 2, 4096);
         const logits_bytes_per_slot: u64 = alignUp(@as(u64, MAX_STEP_TOKENS) * @as(u64, cfg.vocab_size) * 4, 4096);
         const per_slot_state_bytes: u64 =
             @as(u64, budget.gdn_layers) * gdn_bytes_per_layer +
@@ -152,9 +155,11 @@ pub const MetalExecutor = struct {
         var state_arena = try ctx.createArena(@intCast(total_state_bytes));
         errdefer state_arena.deinit();
 
-        const step_plan = forward_plan.planStep(cfg, active_route, .prefill, MAX_STEP_TOKENS, true) catch return error.InvalidTokenSpan;
+        const prefill_plan = forward_plan.planStep(cfg, active_route, .prefill, MAX_PREFILL_CHUNK, true) catch return error.InvalidTokenSpan;
+        const verify_plan = forward_plan.planStep(cfg, active_route, .tree_verify, MAX_STEP_TOKENS, true) catch return error.InvalidTokenSpan;
+        const base_scratch = @max(prefill_plan.scratch_bytes, verify_plan.scratch_bytes);
         const extra_scratch: u64 = 64 * 1024 * 1024;
-        const scratch_bytes = alignUp(step_plan.scratch_bytes * 4 + extra_scratch, 4096);
+        const scratch_bytes = alignUp(base_scratch * 4 + extra_scratch, 4096);
         var scratch_arena = try ctx.createArena(@intCast(scratch_bytes));
         errdefer scratch_arena.deinit();
 
@@ -193,7 +198,7 @@ pub const MetalExecutor = struct {
             for (kvk_arr, kvv_arr, qsa_arr) |*kc, *vc, *kp| {
                 kc.* = try state_arena.allocTensor(&.{ 1, @intCast(cfg.num_key_value_heads), @intCast(kv_cap), @intCast(cfg.head_dim) }, .bfloat16);
                 vc.* = try state_arena.allocTensor(&.{ 1, @intCast(cfg.num_key_value_heads), @intCast(kv_cap), @intCast(cfg.head_dim) }, .bfloat16);
-                kp.* = try state_arena.allocTensor(&.{ @intCast(QSA_POOL_BLOCKS), @intCast(@max(cfg.qsa.head_dim, 128)) }, .bfloat16);
+                kp.* = try state_arena.allocTensor(&.{ @intCast(qsa_pool_blocks), @intCast(@max(cfg.qsa.head_dim, 128)) }, .bfloat16);
                 @memset(kc.hostSlice(u16).?, 0);
                 @memset(vc.hostSlice(u16).?, 0);
                 @memset(kp.hostSlice(u16).?, 0);
@@ -283,7 +288,7 @@ pub const MetalExecutor = struct {
     ) ExecutorError!gpu_step.StepReceipt {
         if (slot >= self.slot_states.len) return error.InvalidSlot;
         if (tokens.len == 0) return error.InvalidTokenSpan;
-        if (tokens.len > MAX_STEP_TOKENS) return error.BatchTooLarge;
+        if (regime != .prefill and tokens.len > MAX_STEP_TOKENS) return error.BatchTooLarge;
 
         // Optional PLE step binding (only when checkpoint carries PLE table)
         var ple_opt: ?gpu_step.PleStepBinding = null;
@@ -296,6 +301,31 @@ pub const MetalExecutor = struct {
             // Note: PLE scratch is allocated inside `forward_dataflow` if needed; kept null unless active.
             _ = .{ m_u32, n_heads, nsz, ple_dim };
             ple_opt = null;
+        }
+
+        if (regime == .prefill and tokens.len > MAX_PREFILL_CHUNK) {
+            var pos: usize = 0;
+            var last_rcpt: gpu_step.StepReceipt = undefined;
+            while (pos < tokens.len) {
+                const end = @min(pos + MAX_PREFILL_CHUNK, tokens.len);
+                const chunk_emit = emit_logits and (end == tokens.len);
+                last_rcpt = try forward_dataflow.executeForwardStep(
+                    &self.ctx,
+                    &self.scratch_arena,
+                    &self.weights,
+                    self.cfg,
+                    self.active_route,
+                    .prefill,
+                    tokens[pos..end],
+                    &self.slot_states[slot],
+                    chunk_emit,
+                    ple_opt,
+                    telemetry,
+                );
+                pos = end;
+            }
+            self.last_receipt = last_rcpt;
+            return last_rcpt;
         }
 
         const rcpt = try forward_dataflow.executeForwardStep(

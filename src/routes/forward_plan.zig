@@ -104,9 +104,10 @@ pub fn planStep(
         .hint8 => alignUp(m * h * 3 + (h / 256) * m * 4, 4096),
         .oq4e => alignUp(m * h * 2, 4096),
     };
-    // - Logits / block-argmax scratch
+    // - Logits / block-argmax scratch (prefill only computes final-token logits; decode/verify computes all M rows)
+    const logits_rows: u64 = if (regime == .prefill) 1 else m;
     const logits_bytes: u64 = if (emit_logits)
-        alignUp(m * @as(u64, cfg.vocab_size) * 4, 4096)
+        alignUp(logits_rows * @as(u64, cfg.vocab_size) * 4, 4096)
     else
         0;
 

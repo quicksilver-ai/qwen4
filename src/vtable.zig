@@ -405,7 +405,7 @@ fn cPrefill(
     };
     if (is_last_chunk) {
         out_logits.* = .{
-            .ptr = gpu.logitsRowPtr(slot, tokens.len - 1),
+            .ptr = gpu.logitsRowPtr(slot, 0),
             .len = h.engine.cfg.vocab_size,
             .dtype = .f32,
         };

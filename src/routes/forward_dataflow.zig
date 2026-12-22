@@ -453,7 +453,8 @@ pub fn executeForwardStep(
         .quant_s = try scratch.allocTensor(&.{ @max(@divTrunc(sh_inter, 256), 1), m }, .float32),
     };
 
-    const logits_bf16 = if (emit_logits) try scratch.allocTensor(&.{ m, vocab }, .bfloat16) else null;
+    const lm_rows: i32 = if (regime == .prefill) 1 else m;
+    const logits_bf16 = if (emit_logits) try scratch.allocTensor(&.{ lm_rows, vocab }, .bfloat16) else null;
 
     // ── Encode ENTIRE forward pass into ONE single CommandBuffer (0 drains!) ─
     var cb = try ctx.beginCommandBuffer(true);
@@ -998,12 +999,59 @@ pub fn executeForwardStep(
     }
 
     // 7. Final Hyper-Connection Mixer + LM Head (`emit_logits == true`)
+    // For prefill (`m > 1`), slice only the final token row `m - 1` (`[1, hc, h]`) so we never waste
+    // `M - 1` rows of `[vocab]` compute or scratch; decode/verify emits all `m` rows (`0..m-1`).
     if (emit_logits) {
-        try encodeHcRead(dev, pcache, &enc, h_cur, weights.final_mixer, cfg.rms_norm_eps, mixed, null, hc_sc);
+        var h_final = h_cur;
+        var mix_final = mixed;
+        var hc_final = hc_sc;
+        var lin_final = lin_sc_h;
+        if (regime == .prefill and m > 1) {
+            const last_row_off_b: usize = @as(usize, @intCast(m - 1)) * @as(usize, @intCast(hc * h)) * 2;
+            h_final = try qs.Tensor.initContiguous(
+                h_cur.mtl_buf,
+                h_cur.byte_offset + last_row_off_b,
+                if (h_cur.host_ptr) |p| p + last_row_off_b else null,
+                &.{ 1, hc, h },
+                .bfloat16,
+            );
+            h_final.owner = h_cur.owner;
+            mix_final = try viewAs(mixed, &.{ 1, h }, .bfloat16);
+            hc_final = .{
+                .n4_unit = try viewAs(hc_sc.n4_unit, &.{ 1, hc, h }, .bfloat16),
+                .n4 = try viewAs(hc_sc.n4, &.{ 1, hc, h }, .bfloat16),
+                .down = try viewAs(hc_sc.down, &.{ 1, lr }, .bfloat16),
+                .act = try viewAs(hc_sc.act, &.{ 1, lr }, .bfloat16),
+                .ones_lr = try viewAs(hc_sc.ones_lr, &.{ 1, lr }, .bfloat16),
+                .up = try viewAs(hc_sc.up, &.{ 1, kh }, .bfloat16),
+                .mix = try viewAs(hc_sc.mix, &.{ 1, hc, h }, .bfloat16),
+                .prod = try viewAs(hc_sc.prod, &.{ 1, hc, h }, .bfloat16),
+                .raw_inj = try viewAs(hc_sc.raw_inj, &.{ 1, hc }, .bfloat16),
+                .sig_inj = try viewAs(hc_sc.sig_inj, &.{ 1, hc }, .bfloat16),
+                .two_s = hc_sc.two_s,
+                .add4 = try viewAs(hc_sc.add4, &.{ 1, hc, h }, .bfloat16),
+                .lin_scratch_kh = .{
+                    .rot_bf16 = try viewAs(lin_sc_kh.rot_bf16.?, &.{ 1, kh }, .bfloat16),
+                    .quant_i8 = try viewAs(lin_sc_kh.quant_i8.?, &.{ 1, kh }, .int8),
+                    .quant_s = try viewAs(lin_sc_kh.quant_s.?, &.{ @max(@divTrunc(kh, 256), 1), 1 }, .float32),
+                },
+                .lin_scratch_lr = .{
+                    .rot_bf16 = try viewAs(lin_sc_lr.rot_bf16.?, &.{ 1, lr }, .bfloat16),
+                    .quant_i8 = try viewAs(lin_sc_lr.quant_i8.?, &.{ 1, lr }, .int8),
+                    .quant_s = try viewAs(lin_sc_lr.quant_s.?, &.{ @max(@divTrunc(lr, 256), 1), 1 }, .float32),
+                },
+            };
+            lin_final = .{
+                .rot_bf16 = try viewAs(lin_sc_h.rot_bf16.?, &.{ 1, h }, .bfloat16),
+                .quant_i8 = try viewAs(lin_sc_h.quant_i8.?, &.{ 1, h }, .int8),
+                .quant_s = try viewAs(lin_sc_h.quant_s.?, &.{ @max(@divTrunc(h, 256), 1), 1 }, .float32),
+            };
+        }
+        try encodeHcRead(dev, pcache, &enc, h_final, weights.final_mixer, cfg.rms_norm_eps, mix_final, null, hc_final);
         var lm_cache: linear_dispatch.ActCache = .{};
-        try linear_dispatch.encodeLinear(dev, pcache, &enc, mixed, weights.lm_head, logits_bf16.?, &lm_cache, lin_sc_h);
+        try linear_dispatch.encodeLinear(dev, pcache, &enc, mix_final, weights.lm_head, logits_bf16.?, &lm_cache, lin_final);
         enc.memoryBarrierBuffers();
-        const dst_logits = try viewAs(slot_state.logits_f32, &.{ m, vocab }, .float32);
+        const dst_logits = try viewAs(slot_state.logits_f32, &.{ lm_rows, vocab }, .float32);
         try qs.ops.cast(dev, pcache, &enc, logits_bf16.?, dst_logits);
         telemetry.record(.lm_head);
     }
@@ -1011,11 +1059,12 @@ pub fn executeForwardStep(
     enc.end();
     const tm = try cb.commitAndWait();
 
-    // Advance persistent KV cursor and record greedy winning token for row `M - 1`
+    // Advance persistent KV cursor and record greedy winning token for the last emitted logits row
     slot_state.kv_pos += m_u32;
     if (emit_logits) {
         const all_f32 = slot_state.logits_f32.hostSlice(f32).?;
-        const last_off = (@as(usize, m_u32) - 1) * @as(usize, @intCast(vocab));
+        const last_row: usize = @intCast(lm_rows - 1);
+        const last_off = last_row * @as(usize, @intCast(vocab));
         const row = all_f32[last_off .. last_off + @as(usize, @intCast(vocab))];
         var best_v: f32 = -std.math.inf(f32);
         var best_i: u32 = 0;
