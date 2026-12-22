@@ -276,6 +276,7 @@ fn cOpen(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) callconv
 
     var gpu_opt: ?metal_exec.MetalExecutor = null;
     if (metal_exec.MetalExecutor.hasSafetensorsWeights(alloc, o.model_dir.slice())) {
+        const ple_mut = if (eng.ple_ngram) |*p| p else null;
         gpu_opt = metal_exec.MetalExecutor.init(
             alloc,
             o.model_dir.slice(),
@@ -283,6 +284,7 @@ fn cOpen(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) callconv
             eng.active_route,
             eng.context_window,
             @intCast(eng.slots.len),
+            ple_mut,
         ) catch |err| switch (err) {
             error.MetalNaxUnavailable => null,
             else => {

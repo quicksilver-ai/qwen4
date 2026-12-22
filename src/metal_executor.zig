@@ -97,6 +97,7 @@ pub const MetalExecutor = struct {
         active_route: route.ActiveRoute,
         context_window: u32,
         max_concurrent: u32,
+        ple_ngram_mut: ?*ple_hash.NgramHash,
     ) ExecutorError!MetalExecutor {
         var ctx = try qs.Context.init(allocator);
         errdefer ctx.deinit();
@@ -109,13 +110,24 @@ pub const MetalExecutor = struct {
 
         const raw_w_bytes = idx.totalTensorBytes();
         const sigtab_bytes: u64 = if (active_route == .oq4e) 65536 * 2 + 4096 else 0;
-        const w_arena_bytes = alignUp(raw_w_bytes + sigtab_bytes + @as(u64, idx.tensors.count() + 16) * 4096 + 4 * 1024 * 1024, 4096);
+        // Include 64 MiB headroom for in-arena router [E,K]->[K,E] transposes and f32->bf16 norm casts.
+        const w_arena_bytes = alignUp(raw_w_bytes + sigtab_bytes + @as(u64, idx.tensors.count() + 16) * 4096 + 64 * 1024 * 1024, 4096);
 
         var weights_arena = try ctx.createArena(@intCast(w_arena_bytes));
         errdefer weights_arena.deinit();
 
         var weights = try model_weights.loadModelWeights(allocator, &weights_arena, &idx, cfg, active_route);
         errdefer weights.deinit();
+
+        if (ple_ngram_mut) |nh| {
+            if (cfg.has_ple) {
+                var lb: [256]u8 = undefined;
+                const ple_li: u32 = cfg.ple_layer_idx orelse 1;
+                if (std.fmt.bufPrint(&lb, "{s}.layers.{d}", .{ weights.prefix, ple_li })) |lbase| {
+                    model_weights.maybeOverridePleHash(&idx, lbase, nh) catch {};
+                } else |_| {}
+            }
+        }
 
         // Infer exact GDN geometry from loaded weights (supports both 35B and compact synthetic checkpoints)
         var gdn_hv: u32 = @max(cfg.num_attention_heads * 2, 4);

@@ -655,6 +655,26 @@ pub fn loadModelWeights(
         bytes += st.nbytes();
     }
 
+    var ple_table_opt: ?qs.Tensor = null;
+    if (cfg.has_ple) {
+        const ple_li: u32 = cfg.ple_layer_idx orelse 1;
+        var pb: [320]u8 = undefined;
+        const k1 = std.fmt.bufPrint(&pb, "{s}.layers.{d}.ple.ple_embedding.weight", .{ prefix, ple_li }) catch null;
+        const k2 = std.fmt.bufPrint(&nb, "{s}.layers.{d}.ple.ple_embedding.weight_q", .{ prefix, ple_li }) catch null;
+        const ple_key: ?[]const u8 = if (k1 != null and idx.get(k1.?) != null)
+            k1
+        else if (k2 != null and idx.get(k2.?) != null)
+            k2
+        else
+            null;
+        if (ple_key) |pk| {
+            const pt = try mw.loadTensor(arena, idx, pk);
+            count += 1;
+            bytes += pt.nbytes();
+            ple_table_opt = pt;
+        }
+    }
+
     return .{
         .allocator = allocator,
         .prefix = prefix,
@@ -664,6 +684,7 @@ pub fn loadModelWeights(
         .final_mixer = final_mixer,
         .layers = layers,
         .sigtab_bf16 = sigtab_opt,
+        .ple_table = ple_table_opt,
         .loaded_tensors = count,
         .resident_bytes = bytes,
     };
