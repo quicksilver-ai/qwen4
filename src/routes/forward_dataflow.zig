@@ -603,8 +603,8 @@ pub fn executeForwardStep(
             }
             ple_prev_updated = true;
 
-            const ple_fmt: qwen4_model.dispatch.PleRowFormat = .bf16;
-            const row_bytes: u64 = @as(u64, ple_head_dim) * 2;
+            const ple_fmt: qwen4_model.dispatch.PleRowFormat = @enumFromInt(@intFromEnum(weights.ple_format));
+            const row_bytes: u64 = if (weights.ple_row_bytes > 0) weights.ple_row_bytes else @as(u64, ple_head_dim) * 2;
             const ps = ple_params.hostSlice(i64).?;
             @memset(ps, 0);
             ps[0] = m;

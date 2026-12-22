@@ -123,6 +123,8 @@ pub const LoadedQwen4Weights = struct {
     sigtab_bf16: ?qs.Tensor = null,
     /// Resident `uint64 [pages, 512]` wrapped PLE table when present.
     ple_table: ?qs.Tensor = null,
+    ple_format: mw.WrappedPleFormat = .bf16,
+    ple_row_bytes: u64 = 0,
     loaded_tensors: u32 = 0,
     resident_bytes: u64 = 0,
 
@@ -656,23 +658,20 @@ pub fn loadModelWeights(
     }
 
     var ple_table_opt: ?qs.Tensor = null;
+    var ple_fmt: mw.WrappedPleFormat = .bf16;
+    var ple_rb: u64 = 0;
     if (cfg.has_ple) {
         const ple_li: u32 = cfg.ple_layer_idx orelse 1;
         var pb: [320]u8 = undefined;
-        const k1 = std.fmt.bufPrint(&pb, "{s}.layers.{d}.ple.ple_embedding.weight", .{ prefix, ple_li }) catch null;
-        const k2 = std.fmt.bufPrint(&nb, "{s}.layers.{d}.ple.ple_embedding.weight_q", .{ prefix, ple_li }) catch null;
-        const ple_key: ?[]const u8 = if (k1 != null and idx.get(k1.?) != null)
-            k1
-        else if (k2 != null and idx.get(k2.?) != null)
-            k2
-        else
-            null;
-        if (ple_key) |pk| {
-            const pt = try mw.loadTensor(arena, idx, pk);
-            count += 1;
-            bytes += pt.nbytes();
-            ple_table_opt = pt;
-        }
+        if (std.fmt.bufPrint(&pb, "{s}.layers.{d}", .{ prefix, ple_li })) |lbase| {
+            if (try mw.loadWrappedPleTableAny(arena, idx, lbase)) |res| {
+                ple_table_opt = res.table;
+                ple_fmt = res.format;
+                ple_rb = res.row_bytes;
+                count += res.shard_count;
+                bytes += res.table.nbytes();
+            }
+        } else |_| {}
     }
 
     return .{
@@ -685,6 +684,8 @@ pub fn loadModelWeights(
         .layers = layers,
         .sigtab_bf16 = sigtab_opt,
         .ple_table = ple_table_opt,
+        .ple_format = ple_fmt,
+        .ple_row_bytes = ple_rb,
         .loaded_tensors = count,
         .resident_bytes = bytes,
     };
