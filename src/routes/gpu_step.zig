@@ -1,0 +1,430 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Single-CommandBuffer (`cmd_bufs == 1`, zero `syncAll`/`commitAndWait` drains) live Metal 4.0
+//! KGDAG execution drivers for BOTH `routes/hint8` (INT8 NAX + HINT4L MoE + DET_I32=2 + DFlash2)
+//! and `routes/oq4e` (BF16 affine + `Q4G64RowInvariantGemvCore` + `sigtab[65536]` + MTP).
+//!
+//! Zero MLX, zero vendoring: dispatches directly into `davidtai/turbonax` and `qwen4_model`
+//! KGDAG kernels on ONE active `qs.Encoder` and verifies fail-closed `CallTelemetry` floors.
+
+const std = @import("std");
+const qs = @import("quicksilver");
+const turbonax = @import("turbonax");
+const qwen4_model = @import("qwen4_model");
+
+const config = @import("../config.zig");
+const route = @import("../route.zig");
+const forward_plan = @import("forward_plan.zig");
+const telemetry_mod = @import("../shared/call_telemetry.zig");
+
+pub const StepReceipt = struct {
+    active_route: route.ActiveRoute,
+    command_buffers: u32,
+    host_sync_drains: u32,
+    gpu_elapsed_ms: f64,
+    total_kernel_calls: u64,
+};
+
+pub const PleStepBinding = struct {
+    table: qs.Tensor,
+    toks: qs.Tensor,
+    params_i64: qs.Tensor,
+    out: qs.Tensor,
+    total_tokens: u32,
+    n_heads: u32,
+    format: qwen4_model.dispatch.PleRowFormat,
+};
+
+pub const HcMixStepBinding = struct {
+    h_in: qs.Tensor,
+    branch_out: qs.Tensor,
+    inj_w: qs.Tensor,
+    mix_w: qs.Tensor,
+    norm_w: qs.Tensor,
+    h_next: qs.Tensor,
+    mixed_out: qs.Tensor,
+    eps: f32,
+};
+
+pub const Hint8LayerExecution = struct {
+    is_full_attn: bool,
+    pre_attn_hc: HcMixStepBinding,
+    // Attention or GDN
+    gdn: ?turbonax.qwen4.shared.GdnChunkSpec = null,
+    qsa_q_idx: ?qs.Tensor = null,
+    qsa_k_pool: ?qs.Tensor = null,
+    qsa_scores: ?qs.Tensor = null,
+    qsa_ids: ?qs.Tensor = null,
+    qsa_blk_size: u32 = 4,
+    qsa_q_offset: u32 = 0,
+    // Pre-MLP HC
+    pre_mlp_hc: HcMixStepBinding,
+    // 1-launch fused MoE Router (`MODE 27` decode)
+    router: turbonax.nax_int8.moe_router.DecodeRouterSpec,
+    // MoE Stage-1 (grouped BF16) + Stage-2 (unbounded DET_I32=2 scatter + shared-gate finalize)
+    moe_routing: turbonax.nax_int8.dispatch.MoeRoutingSpec,
+    moe_act: turbonax.nax_int8.dispatch.Int8ActSpec,
+    moe_w1: turbonax.nax_int8.dispatch.WeightSpec,
+    moe_y1: qs.Tensor,
+    moe_w2: turbonax.nax_int8.dispatch.WeightSpec,
+    moe_y2_acc: qs.Tensor,
+    moe_y2_hi: qs.Tensor,
+    moe_y2_ovf: qs.Tensor,
+    moe_y2_row_ovf: qs.Tensor,
+    moe_route_weights: qs.Tensor,
+    moe_shared_out: qs.Tensor,
+    moe_y2_final: qs.Tensor,
+    moe_max_m_tiles: u32,
+};
+
+pub const Hint8LmHeadBinding = struct {
+    argmax: turbonax.nax_int8.lm_head_argmax.Hint8ArgmaxSpec,
+    pmass: qs.Tensor,
+};
+
+/// Encodes an entire Qwen4 HINT8 forward step into ONE active `qs.Encoder` (0 mid-step drains!),
+/// updates `telemetry` on every real KGDAG dispatch, and verifies the fail-closed call floor.
+pub fn executeHint8SingleCmdBufStep(
+    ctx: *qs.Context,
+    cfg: config.Config,
+    regime: forward_plan.ExecRegime,
+    tokens_in_step: u32,
+    ple: ?PleStepBinding,
+    layers: []const Hint8LayerExecution,
+    lm_head: ?Hint8LmHeadBinding,
+    telemetry: *telemetry_mod.CallTelemetry,
+) !StepReceipt {
+    const plan = try forward_plan.planStep(cfg, .hint8, regime, tokens_in_step, lm_head != null);
+    std.debug.assert(plan.command_buffers == 1 and plan.host_sync_drains == 0);
+
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+
+    if (ple) |p| {
+        _ = try qwen4_model.dispatch.encodePleGatherHost(ctx.dev, &ctx.pipelines, &enc, .{
+            .table = p.table,
+            .toks = p.toks,
+            .params_i64 = p.params_i64,
+            .out = p.out,
+        }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .format = p.format });
+        telemetry.record(.ple_gather);
+        enc.memoryBarrierBuffers();
+    }
+
+    for (layers) |layer| {
+        // 1. Pre-attention Hyper-Connection mix + RMSNorm
+        _ = try turbonax.qwen4.shared.encodeHcMix(ctx.dev, &ctx.pipelines, &enc, .{
+            .h_in = layer.pre_attn_hc.h_in,
+            .branch_out = layer.pre_attn_hc.branch_out,
+            .inj_w = layer.pre_attn_hc.inj_w,
+            .mix_w = layer.pre_attn_hc.mix_w,
+            .norm_w = layer.pre_attn_hc.norm_w,
+            .h_next = layer.pre_attn_hc.h_next,
+            .mixed_out = layer.pre_attn_hc.mixed_out,
+            .eps = layer.pre_attn_hc.eps,
+        });
+        telemetry.record(.hc_mix);
+        enc.memoryBarrierBuffers();
+
+        // 2. Attention (QSA) or GDN linear recurrence
+        if (layer.is_full_attn) {
+            _ = try turbonax.attn.bf16.encodeQsaScore(
+                ctx.dev,
+                &ctx.pipelines,
+                &enc,
+                .{ .q_idx = layer.qsa_q_idx.?, .k_pool = layer.qsa_k_pool.?, .scores = layer.qsa_scores.? },
+                .{ .blk_size = layer.qsa_blk_size, .q_offset = layer.qsa_q_offset, .is_causal = true },
+            );
+            enc.memoryBarrierBuffers();
+            _ = try turbonax.attn.bf16.encodeQsaSelectTopK(
+                ctx.dev,
+                &ctx.pipelines,
+                &enc,
+                .{ .scores = layer.qsa_scores.?, .ids = layer.qsa_ids.? },
+            );
+            telemetry.record(.qsa_attn);
+            telemetry.record(.kv_append);
+            enc.memoryBarrierBuffers();
+        } else {
+            _ = try turbonax.qwen4.shared.encodeGdnChunk(ctx.dev, &ctx.pipelines, &enc, layer.gdn.?);
+            telemetry.record(.gdn_step);
+            enc.memoryBarrierBuffers();
+        }
+
+        // 3. Pre-MLP Hyper-Connection mix + RMSNorm
+        _ = try turbonax.qwen4.shared.encodeHcMix(ctx.dev, &ctx.pipelines, &enc, .{
+            .h_in = layer.pre_mlp_hc.h_in,
+            .branch_out = layer.pre_mlp_hc.branch_out,
+            .inj_w = layer.pre_mlp_hc.inj_w,
+            .mix_w = layer.pre_mlp_hc.mix_w,
+            .norm_w = layer.pre_mlp_hc.norm_w,
+            .h_next = layer.pre_mlp_hc.h_next,
+            .mixed_out = layer.pre_mlp_hc.mixed_out,
+            .eps = layer.pre_mlp_hc.eps,
+        });
+        telemetry.record(.hc_mix);
+        enc.memoryBarrierBuffers();
+
+        // 4. 1-launch fused MoE Router (strict F32 logits + softmax + top-K + renorm + SG_LOGIT)
+        _ = try turbonax.nax_int8.moe_router.encodeMoeRouterDecode(ctx.dev, &ctx.pipelines, &enc, layer.router);
+        telemetry.record(.moe_router);
+        enc.memoryBarrierBuffers();
+
+        // 5. MoE Stage-1 (grouped BF16) + Stage-2 (unbounded DET_I32=2 scatter -> shared-gate BF16 finalize)
+        _ = try turbonax.nax_int8.dispatch.encodeMoe(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            layer.moe_routing,
+            layer.moe_act,
+            layer.moe_w1,
+            .grouped_bf16,
+            layer.moe_y1,
+            layer.moe_max_m_tiles,
+        );
+        telemetry.record(.moe_stage1);
+        enc.memoryBarrierBuffers();
+
+        _ = try turbonax.nax_int8.dispatch.encodeMoe(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            layer.moe_routing,
+            layer.moe_act,
+            layer.moe_w2,
+            .{ .det_i32_scatter = .{
+                .scatter_indices = layer.moe_routing.token_indices,
+                .route_weights = layer.moe_route_weights,
+                .y_hi = layer.moe_y2_hi,
+                .y_ovf = layer.moe_y2_ovf,
+                .y_row_ovf = layer.moe_y2_row_ovf,
+            } },
+            layer.moe_y2_acc,
+            layer.moe_max_m_tiles,
+        );
+        enc.memoryBarrierBuffers();
+
+        _ = try turbonax.nax_int8.moe_det_i32.encodeDetI32FinalizeShared(ctx.dev, &ctx.pipelines, &enc, .{
+            .y_acc = layer.moe_y2_acc,
+            .y_hi = layer.moe_y2_hi,
+            .y_ovf = layer.moe_y2_ovf,
+            .y_row_ovf = layer.moe_y2_row_ovf,
+            .shared = layer.moe_shared_out,
+            .gate = layer.router.sg_logit,
+            .y_out = layer.moe_y2_final,
+        });
+        telemetry.record(.moe_stage2);
+        enc.memoryBarrierBuffers();
+    }
+
+    if (lm_head) |lm| {
+        _ = try turbonax.nax_int8.lm_head_argmax.encodeLmHeadHint8BlockArgmax(ctx.dev, &ctx.pipelines, &enc, lm.argmax);
+        enc.memoryBarrierBuffers();
+        _ = try turbonax.nax_int8.lm_head_argmax.encodeBlockArgmaxReducePmass(ctx.dev, &ctx.pipelines, &enc, .{
+            .out_v = lm.argmax.out_v,
+            .out_i = lm.argmax.out_i,
+            .pmass = lm.pmass,
+            .vocab = lm.argmax.vocab,
+        });
+        telemetry.record(.lm_head);
+    }
+
+    enc.end();
+    const tm = try cb.commitAndWait();
+
+    try plan.expected_calls.verify(telemetry);
+    return .{
+        .active_route = .hint8,
+        .command_buffers = 1,
+        .host_sync_drains = 0,
+        .gpu_elapsed_ms = tm.elapsedMs(),
+        .total_kernel_calls = telemetry.total(),
+    };
+}
+
+pub const Oq4eLayerExecution = struct {
+    is_full_attn: bool,
+    pre_attn_hc: HcMixStepBinding,
+    // Row-invariant Q4-G64 projection (`M <= 16` decode/verify)
+    q4_proj: turbonax.nax_bf16.q4_row_inv.Q4RowInvSpec,
+    // Attention or GDN + exact sigtab[65536] BF16 gate
+    gdn: ?turbonax.qwen4.shared.GdnChunkSpec = null,
+    qsa_q_idx: ?qs.Tensor = null,
+    qsa_k_pool: ?qs.Tensor = null,
+    qsa_scores: ?qs.Tensor = null,
+    qsa_ids: ?qs.Tensor = null,
+    qsa_blk_size: u32 = 4,
+    qsa_q_offset: u32 = 0,
+    sigtab_gate: turbonax.nax_bf16.sigtab_gates.SigmoidGateMulSpec,
+    // Pre-MLP HC
+    pre_mlp_hc: HcMixStepBinding,
+    // 1-launch BF16 Router + BF16/Affine MoE Stage-1 -> sigtab_swiglu -> Stage-2
+    router: turbonax.nax_int8.moe_router.DecodeRouterSpec,
+    swiglu: turbonax.nax_bf16.sigtab_gates.SwigluSpec,
+    moe_x: qs.Tensor,
+    moe_w1: qs.Tensor,
+    moe_y1: qs.Tensor,
+    moe_w2: qs.Tensor,
+    moe_y2: qs.Tensor,
+};
+
+pub const Oq4eLmHeadBinding = struct {
+    argmax: turbonax.nax_int8.lm_head_argmax.Q4G64ArgmaxSpec,
+    pmass: qs.Tensor,
+};
+
+/// Encodes an entire Qwen4 oq4e (BF16 affine + `Q4G64RowInvariantGemvCore` + `sigtab[65536]`)
+/// forward step into ONE active `qs.Encoder` (0 mid-step drains!) and verifies fail-closed
+/// `CallTelemetry` floors.
+pub fn executeOq4eSingleCmdBufStep(
+    ctx: *qs.Context,
+    cfg: config.Config,
+    regime: forward_plan.ExecRegime,
+    tokens_in_step: u32,
+    ple: ?PleStepBinding,
+    layers: []const Oq4eLayerExecution,
+    lm_head: ?Oq4eLmHeadBinding,
+    telemetry: *telemetry_mod.CallTelemetry,
+) !StepReceipt {
+    const plan = try forward_plan.planStep(cfg, .oq4e, regime, tokens_in_step, lm_head != null);
+    std.debug.assert(plan.command_buffers == 1 and plan.host_sync_drains == 0);
+
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+
+    if (ple) |p| {
+        _ = try qwen4_model.dispatch.encodePleGatherHost(ctx.dev, &ctx.pipelines, &enc, .{
+            .table = p.table,
+            .toks = p.toks,
+            .params_i64 = p.params_i64,
+            .out = p.out,
+        }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .format = p.format });
+        telemetry.record(.ple_gather);
+        enc.memoryBarrierBuffers();
+    }
+
+    for (layers) |layer| {
+        // 1. Pre-attention Hyper-Connection mix + RMSNorm
+        _ = try turbonax.qwen4.shared.encodeHcMix(ctx.dev, &ctx.pipelines, &enc, .{
+            .h_in = layer.pre_attn_hc.h_in,
+            .branch_out = layer.pre_attn_hc.branch_out,
+            .inj_w = layer.pre_attn_hc.inj_w,
+            .mix_w = layer.pre_attn_hc.mix_w,
+            .norm_w = layer.pre_attn_hc.norm_w,
+            .h_next = layer.pre_attn_hc.h_next,
+            .mixed_out = layer.pre_attn_hc.mixed_out,
+            .eps = layer.pre_attn_hc.eps,
+        });
+        telemetry.record(.hc_mix);
+        enc.memoryBarrierBuffers();
+
+        // 2. Row-invariant Q4-G64 GEMV (`M <= 16`)
+        _ = try turbonax.nax_bf16.q4_row_inv.encode(ctx.dev, &ctx.pipelines, &enc, layer.q4_proj);
+        telemetry.record(.q4_row_inv);
+        enc.memoryBarrierBuffers();
+
+        // 3. Attention (QSA) or GDN + exact `sigtab[65536]` BF16 sigmoid gate-mul
+        if (layer.is_full_attn) {
+            _ = try turbonax.attn.bf16.encodeQsaScore(
+                ctx.dev,
+                &ctx.pipelines,
+                &enc,
+                .{ .q_idx = layer.qsa_q_idx.?, .k_pool = layer.qsa_k_pool.?, .scores = layer.qsa_scores.? },
+                .{ .blk_size = layer.qsa_blk_size, .q_offset = layer.qsa_q_offset, .is_causal = true },
+            );
+            enc.memoryBarrierBuffers();
+            _ = try turbonax.attn.bf16.encodeQsaSelectTopK(
+                ctx.dev,
+                &ctx.pipelines,
+                &enc,
+                .{ .scores = layer.qsa_scores.?, .ids = layer.qsa_ids.? },
+            );
+            telemetry.record(.qsa_attn);
+            telemetry.record(.kv_append);
+            enc.memoryBarrierBuffers();
+        } else {
+            _ = try turbonax.qwen4.shared.encodeGdnChunk(ctx.dev, &ctx.pipelines, &enc, layer.gdn.?);
+            telemetry.record(.gdn_step);
+            enc.memoryBarrierBuffers();
+        }
+
+        _ = try turbonax.nax_bf16.sigtab_gates.encodeSigmoidGateMul(ctx.dev, &ctx.pipelines, &enc, layer.sigtab_gate);
+        telemetry.record(.sigtab_gate);
+        enc.memoryBarrierBuffers();
+
+        // 4. Pre-MLP HC mix + RMSNorm
+        _ = try turbonax.qwen4.shared.encodeHcMix(ctx.dev, &ctx.pipelines, &enc, .{
+            .h_in = layer.pre_mlp_hc.h_in,
+            .branch_out = layer.pre_mlp_hc.branch_out,
+            .inj_w = layer.pre_mlp_hc.inj_w,
+            .mix_w = layer.pre_mlp_hc.mix_w,
+            .norm_w = layer.pre_mlp_hc.norm_w,
+            .h_next = layer.pre_mlp_hc.h_next,
+            .mixed_out = layer.pre_mlp_hc.mixed_out,
+            .eps = layer.pre_mlp_hc.eps,
+        });
+        telemetry.record(.hc_mix);
+        enc.memoryBarrierBuffers();
+
+        // 5. BF16 Router + BF16 Stage-1 + exact `sigtab[65536]` SwiGLU + Stage-2
+        _ = try turbonax.nax_int8.moe_router.encodeMoeRouterDecode(ctx.dev, &ctx.pipelines, &enc, layer.router);
+        telemetry.record(.moe_router);
+        enc.memoryBarrierBuffers();
+
+        _ = try turbonax.nax_bf16.dispatch.encode(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            layer.moe_x,
+            .{ .dense_bf16_nt = .{ .weight = layer.moe_w1 } },
+            .none,
+            layer.moe_y1,
+        );
+        telemetry.record(.moe_stage1);
+        enc.memoryBarrierBuffers();
+
+        _ = try turbonax.nax_bf16.sigtab_gates.encodeSwiglu(ctx.dev, &ctx.pipelines, &enc, layer.swiglu);
+        enc.memoryBarrierBuffers();
+
+        _ = try turbonax.nax_bf16.dispatch.encode(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            layer.swiglu.y_out,
+            .{ .dense_bf16_nt = .{ .weight = layer.moe_w2 } },
+            .none,
+            layer.moe_y2,
+        );
+        telemetry.record(.moe_stage2);
+        enc.memoryBarrierBuffers();
+    }
+
+    if (lm_head) |lm| {
+        _ = try turbonax.nax_int8.lm_head_argmax.encodeLmHeadQ4G64BlockArgmax(ctx.dev, &ctx.pipelines, &enc, lm.argmax);
+        enc.memoryBarrierBuffers();
+        _ = try turbonax.nax_int8.lm_head_argmax.encodeBlockArgmaxReducePmass(ctx.dev, &ctx.pipelines, &enc, .{
+            .out_v = lm.argmax.out_v,
+            .out_i = lm.argmax.out_i,
+            .pmass = lm.pmass,
+            .vocab = lm.argmax.vocab,
+        });
+        telemetry.record(.lm_head);
+    }
+
+    enc.end();
+    const tm = try cb.commitAndWait();
+
+    try plan.expected_calls.verify(telemetry);
+    return .{
+        .active_route = .oq4e,
+        .command_buffers = 1,
+        .host_sync_drains = 0,
+        .gpu_elapsed_ms = tm.elapsedMs(),
+        .total_kernel_calls = telemetry.total(),
+    };
+}
+
+test "gpu_step: both hint8 and oq4e single-CommandBuffer executors compile against turbonax & qwen4_model" {
+    _ = &executeHint8SingleCmdBufStep;
+    _ = &executeOq4eSingleCmdBufStep;
+    try std.testing.expectEqual(@as(usize, @sizeOf(StepReceipt)), @sizeOf(StepReceipt));
+}

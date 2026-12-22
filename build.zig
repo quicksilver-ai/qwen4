@@ -1,19 +1,110 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Build file for `quicksilver-ai/qwen4` reference `qpk` runner repository.
 //!
-//! Zero MLX, zero vendoring: consumes `davidtai/turbonax` and Quicksilver core
-//! libraries/groups via `qpk` (`.quickpack/`).
+//! Zero MLX, zero vendoring: consumes `davidtai/turbonax` (116 generic composable KGDAG
+//! graphs + single-owner LUTs) and Quicksilver (`quickgroup_fusion`, `quicksilver` Metal runtime)
+//! directly via pinned public GitHub packages, and compiles all 12 Qwen4-only model kernels
+//! (`groups/qwen4_model/`) via `qwen4-fusion-gen`.
 
 const std = @import("std");
+
+const qwen4_model_kernel_units = [_][]const u8{
+    "groups/qwen4_model/kernels/ple_gather.qkh.hpp",
+    "groups/qwen4_model/kernels/dflash2_dyn_conv.qkh.hpp",
+    "groups/qwen4_model/kernels/dflash2_target_tap.qkh.hpp",
+};
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const precompile_metal = b.option(
+        bool,
+        "precompile-metal",
+        "Pass through to Quicksilver AOT Metal precompiler (default: false)",
+    ) orelse false;
+    const only = b.option([]const u8, "filter", "Run only tests whose names contain this text");
+    const filters: []const []const u8 = if (only) |f| b.dupeStrings(&.{f}) else &.{};
+
+    const qs_dep = b.dependency("quicksilver", .{
+        .target = target,
+        .optimize = optimize,
+        .@"precompile-metal" = precompile_metal,
+    });
+    const qs_mod = qs_dep.module("quicksilver");
+    const fusion_mod = qs_dep.module("quickgroup_fusion");
+
+    const turbonax_dep = b.dependency("turbonax", .{
+        .target = target,
+        .optimize = optimize,
+        .@"precompile-metal" = precompile_metal,
+    });
+    const turbonax_mod = turbonax_dep.module("turbonax");
+
+    // Host build-time DAG -> Metal 4.0 shader generator for `groups/qwen4_model/` (12 graphs).
+    const host_target = b.graph.host;
+    const qs_host_dep = b.dependency("quicksilver", .{
+        .target = host_target,
+        .optimize = .ReleaseFast,
+        .@"precompile-metal" = false,
+    });
+    const fusion_host_mod = qs_host_dep.module("quickgroup_fusion");
+
+    const qwen4_model_host_graphs = b.createModule(.{
+        .root_source_file = b.path("groups/qwen4_model/src/graphs.zig"),
+        .target = host_target,
+        .optimize = .ReleaseFast,
+        .imports = &.{.{ .name = "quickgroup_fusion", .module = fusion_host_mod }},
+    });
+
+    const fusion_gen_exe = b.addExecutable(.{
+        .name = "qwen4-fusion-gen",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/qwen4_fusion_gen.zig"),
+            .target = host_target,
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "quickgroup_fusion", .module = fusion_host_mod },
+                .{ .name = "qwen4_model_graphs", .module = qwen4_model_host_graphs },
+            },
+        }),
+    });
+
+    const gen_cmd = b.addRunArtifact(fusion_gen_exe);
+    gen_cmd.setName("qwen4-fusion-gen");
+    const gen_out_dir = gen_cmd.addOutputDirectoryArg("qwen4_fusion_generated");
+    gen_cmd.addFileArg(qs_dep.path("packages/groups/common/include/qs_kernel.h"));
+    gen_cmd.addFileArg(turbonax_dep.path("groups/nax_int8/kernels/nax_int8_luts.qkh.hpp"));
+    for (qwen4_model_kernel_units) |rel| gen_cmd.addFileArg(b.path(rel));
+
+    const fusion_gen_mod = b.createModule(.{
+        .root_source_file = gen_out_dir.path(b, "qwen4_fusion_generated.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+        },
+    });
+
+    const qwen4_model_mod = b.addModule("qwen4_model", .{
+        .root_source_file = b.path("groups/qwen4_model/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_fusion", .module = fusion_mod },
+            .{ .name = "qwen4_fusion_generated", .module = fusion_gen_mod },
+        },
+    });
 
     const qwen4_mod = b.addModule("qwen4", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax", .module = turbonax_mod },
+            .{ .name = "qwen4_model", .module = qwen4_model_mod },
+        },
     });
 
     const lib = b.addLibrary(.{
@@ -23,144 +114,74 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(lib);
 
-    const test_step = b.step("test", "Run pure-Zig CPU unit tests for qwen4 config, routes, geometry, and recipes");
+    // ── Host unit + KGDAG contract test step (0 GPU calls — CI safe) ─────────
+    const test_step = b.step("test", "Run host unit, recipe, ABI, and 12-graph KGDAG tests for qwen4");
 
     const unit_tests = b.addTest(.{
         .name = "qwen4-unit-test",
         .root_module = qwen4_mod,
+        .filters = filters,
     });
     test_step.dependOn(&b.addRunArtifact(unit_tests).step);
 
-    const integ_mod = b.createModule(.{
-        .root_source_file = b.path("tests/config_route_test.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "qwen4", .module = qwen4_mod },
-        },
+    const model_group_test = b.addTest(.{
+        .name = "qwen4-model-group-test",
+        .root_module = qwen4_model_mod,
+        .filters = filters,
     });
-    const integ_test = b.addTest(.{
-        .name = "qwen4-config-route-integ-test",
-        .root_module = integ_mod,
-    });
-    const run_integ = b.addRunArtifact(integ_test);
-    run_integ.setCwd(b.path("."));
-    test_step.dependOn(&run_integ.step);
+    test_step.dependOn(&b.addRunArtifact(model_group_test).step);
 
-    const recipe_test = b.addTest(.{
-        .name = "qwen4-recipe-contract-test",
+    const host_test_files = [_]struct { name: []const u8, path: []const u8, needs_qwen4: bool }{
+        .{ .name = "qwen4-config-route-integ-test", .path = "tests/config_route_test.zig", .needs_qwen4 = true },
+        .{ .name = "qwen4-recipe-contract-test", .path = "tests/recipe_contract_test.zig", .needs_qwen4 = true },
+        .{ .name = "qwen4-route-plan-test", .path = "tests/route_plan_test.zig", .needs_qwen4 = true },
+        .{ .name = "qwen4-model-kernel-audit-test", .path = "tests/model_kernel_audit_test.zig", .needs_qwen4 = false },
+        .{ .name = "qwen4-engine-lifecycle-test", .path = "tests/engine_lifecycle_test.zig", .needs_qwen4 = true },
+        .{ .name = "qwen4-vtable-abi-test", .path = "tests/vtable_abi_test.zig", .needs_qwen4 = true },
+        .{ .name = "qwen4-spec-ple-test", .path = "tests/spec_ple_test.zig", .needs_qwen4 = true },
+        .{ .name = "qwen4-checkpoint-loader-test", .path = "tests/checkpoint_loader_test.zig", .needs_qwen4 = true },
+        .{ .name = "qwen4-forward-plan-test", .path = "tests/forward_plan_test.zig", .needs_qwen4 = true },
+    };
+    for (host_test_files) |ht| {
+        const imports: []const std.Build.Module.Import = if (ht.needs_qwen4)
+            &.{.{ .name = "qwen4", .module = qwen4_mod }}
+        else
+            &.{};
+        const t = b.addTest(.{
+            .name = ht.name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(ht.path),
+                .target = target,
+                .optimize = optimize,
+                .imports = imports,
+            }),
+            .filters = filters,
+        });
+        const run_t = b.addRunArtifact(t);
+        run_t.setCwd(b.path("."));
+        test_step.dependOn(&run_t.step);
+    }
+
+    // ── Live Apple10 GPU 0-ULP Parity Test Step ──────────────────────────────
+    const gpu_step = b.step("gpu-test", "Run live Apple10 GPU 0-ULP parity tests for all 12 qwen4_model KGDAG graphs");
+    const gpu_parity_test = b.addTest(.{
+        .name = "qwen4-gpu-model-parity-test",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/recipe_contract_test.zig"),
+            .root_source_file = b.path("tests/gpu_qwen4_model_parity_test.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
                 .{ .name = "qwen4", .module = qwen4_mod },
+                .{ .name = "qwen4_model", .module = qwen4_model_mod },
             },
         }),
+        .filters = filters,
     });
-    const run_recipe = b.addRunArtifact(recipe_test);
-    run_recipe.setCwd(b.path("."));
-    test_step.dependOn(&run_recipe.step);
+    const run_gpu = b.addRunArtifact(gpu_parity_test);
+    run_gpu.setCwd(b.path("."));
+    gpu_step.dependOn(&run_gpu.step);
 
-    const route_plan_test = b.addTest(.{
-        .name = "qwen4-route-plan-test",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/route_plan_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "qwen4", .module = qwen4_mod },
-            },
-        }),
-    });
-    const run_route_plan = b.addRunArtifact(route_plan_test);
-    run_route_plan.setCwd(b.path("."));
-    test_step.dependOn(&run_route_plan.step);
-
-    const kernel_audit_test = b.addTest(.{
-        .name = "qwen4-model-kernel-audit-test",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/model_kernel_audit_test.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    const run_kernel_audit = b.addRunArtifact(kernel_audit_test);
-    run_kernel_audit.setCwd(b.path("."));
-    test_step.dependOn(&run_kernel_audit.step);
-
-    const engine_test = b.addTest(.{
-        .name = "qwen4-engine-lifecycle-test",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/engine_lifecycle_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "qwen4", .module = qwen4_mod },
-            },
-        }),
-    });
-    const run_engine = b.addRunArtifact(engine_test);
-    run_engine.setCwd(b.path("."));
-    test_step.dependOn(&run_engine.step);
-
-    const vtable_test = b.addTest(.{
-        .name = "qwen4-vtable-abi-test",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/vtable_abi_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "qwen4", .module = qwen4_mod },
-            },
-        }),
-    });
-    const run_vtable = b.addRunArtifact(vtable_test);
-    run_vtable.setCwd(b.path("."));
-    test_step.dependOn(&run_vtable.step);
-
-    const spec_ple_test = b.addTest(.{
-        .name = "qwen4-spec-ple-test",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/spec_ple_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "qwen4", .module = qwen4_mod },
-            },
-        }),
-    });
-    const run_spec_ple = b.addRunArtifact(spec_ple_test);
-    run_spec_ple.setCwd(b.path("."));
-    test_step.dependOn(&run_spec_ple.step);
-
-    const ckpt_test = b.addTest(.{
-        .name = "qwen4-checkpoint-loader-test",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/checkpoint_loader_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "qwen4", .module = qwen4_mod },
-            },
-        }),
-    });
-    const run_ckpt = b.addRunArtifact(ckpt_test);
-    run_ckpt.setCwd(b.path("."));
-    test_step.dependOn(&run_ckpt.step);
-
-    const fp_test = b.addTest(.{
-        .name = "qwen4-forward-plan-test",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/forward_plan_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "qwen4", .module = qwen4_mod },
-            },
-        }),
-    });
-    const run_fp = b.addRunArtifact(fp_test);
-    run_fp.setCwd(b.path("."));
-    test_step.dependOn(&run_fp.step);
+    const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
+    gpu_compile_step.dependOn(&gpu_parity_test.step);
 }

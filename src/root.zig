@@ -16,6 +16,7 @@ pub const call_telemetry = @import("shared/call_telemetry.zig");
 pub const spec_tree = @import("shared/spec_tree.zig");
 pub const ple_storage = @import("shared/ple_storage.zig");
 pub const checkpoint_loader = @import("shared/checkpoint_loader.zig");
+pub const metal_weights = @import("shared/metal_weights.zig");
 
 comptime {
     _ = vtable.qs_model_vtable_v1;
@@ -37,4 +38,5 @@ test {
     _ = spec_tree;
     _ = ple_storage;
     _ = checkpoint_loader;
+    _ = metal_weights;
 }

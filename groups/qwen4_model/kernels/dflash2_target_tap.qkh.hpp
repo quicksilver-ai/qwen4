@@ -74,7 +74,7 @@ struct Dflash2TapStoreBf16 {
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
         const qs_u32 m = ctx.row_idx;
         const qs_u32 c = ctx.col_idx;
-        const qs_u32 H = ctx.qs__op_h_dim;
+        const qs_u32 H = ctx.row_len;
         const qs_u32 num_taps = ctx.qs__op_num_taps;
         const qs_u32 tap_idx = ctx.qs__op_tap_idx;
         const qs_u64 out_off = ((qs_u64)m * (qs_u64)num_taps + (qs_u64)tap_idx) * (qs_u64)H + (qs_u64)c;
@@ -117,6 +117,7 @@ struct Dflash2TargetTapCore {
         typename Binding::Coord coord{};
         coord.row_idx = m;
         coord.col_idx = c;
+        coord.row_len = h_dim;
         const float val = Binding::eval_in(b, p, coord);
         (void)Binding::eval_store(val, b, p, coord);
 #else

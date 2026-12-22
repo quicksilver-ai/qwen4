@@ -1,0 +1,690 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Composable Qwen4 Model-Specific Kernel-Group DAG Catalog (`qwen4_model`, 12 graphs).
+//!
+//! Owns ONLY Qwen4-specific kernels (all generic TurboNAX v2 cores live in `davidtai/turbonax`):
+//! - Zero-copy GPU PLE n-gram table gather (`PleGatherCore`, 6 graphs:
+//!   `{host_toks, device_ids} x {bf16, hint4l_g16, hint4xl_g16_m8}`)
+//! - DFlash2 grouped dynamic causal convolution (`Dflash2DynConvCore`, 2 graphs: `stage0`, `stage1`)
+//! - DFlash2 fused stage-1 dynamic conv + residual + RMSNorm (`Dflash2DynConvRmsNormCore`, 1 graph)
+//! - DFlash2 4-stream HC target tap (`Dflash2TargetTapCore`, 3 graphs: `mean`, `sum`, `stream0`)
+//!
+//! Every graph compiles via Quicksilver's `quickgroup_fusion` DAG compiler to a zero-overhead
+//! Apple Metal 4.0 shader (`mlx_safe` math mode matching Qwen4 0.2.1 `MTLMathModeSafe`).
+
+const std = @import("std");
+const fusion = @import("quickgroup_fusion");
+const c = fusion.contract;
+const tree = fusion.tree;
+const params = fusion.params;
+
+pub const GraphEntry = struct {
+    graph: tree.Graph,
+    math_mode: []const u8 = "mlx_safe",
+};
+
+const ALL_DTYPES = [_]c.DType{ .float32, .bfloat16, .float16, .int8, .uint8, .int32, .uint32, .int64, .uint64 };
+const ALL_QUANTS = [_]c.QuantFormat{ .bf16, .fp16 };
+
+const ALL_VT: c.ValueTypeSet = .{
+    .dtypes = &ALL_DTYPES,
+    .quants = &ALL_QUANTS,
+};
+
+const ALL_ADDR: c.AddrSpaceSet = .{
+    .device_global = true,
+    .constant = true,
+    .threadgroup = false,
+};
+
+const ALL_DOMAINS: c.IndexDomainSet = .{
+    .element = true,
+    .row = true,
+    .col = true,
+    .block = true,
+    .group = true,
+    .tile = true,
+    .flat_param = true,
+    .indexed_list = true,
+    .mask = false,
+    .stencil_state = false,
+};
+
+const CONSTRAINTS_8: c.OperandConstraints = .{
+    .allowed_value_types = ALL_VT,
+    .allowed_addr_spaces = ALL_ADDR,
+    .allowed_index_domains = ALL_DOMAINS,
+    .max_buffers = 8,
+};
+
+const RATIO_1_1: c.WidthRatio = .{ .in_width = 1, .out_width = 1 };
+const VT_F32: c.ValueType = .{ .dtype = .float32 };
+const VT_BF16: c.ValueType = .{ .dtype = .bfloat16 };
+const VT_I32: c.ValueType = .{ .dtype = .int32 };
+const VT_U32: c.ValueType = .{ .dtype = .uint32 };
+const VT_I64: c.ValueType = .{ .dtype = .int64 };
+const VT_U64: c.ValueType = .{ .dtype = .uint64 };
+
+const TILE_1D = [_]c.TileShape{
+    .{ .m = 1, .n = 32, .k = 1 },
+    .{ .m = 1, .n = 256, .k = 1 },
+};
+
+const METAL_ONLY_BACKEND: c.BackendImpls = .{
+    .metal = .{ .entry_symbol = "qs_fusion_metal", .source_file = "fusion_metal.qk.hpp" },
+    .cuda = null,
+    .hip = null,
+    .rdna4_hsa = null,
+};
+
+const CTX_COL_ONLY: c.ContextMask = .{
+    .row_idx = false,
+    .col_idx = true,
+    .k_idx = false,
+    .batch_idx = false,
+    .group_idx = false,
+    .lane_idx = false,
+    .warp_idx = false,
+    .row_len = false,
+    .head_idx = false,
+};
+
+const CTX_ROW_COL_LEN: c.ContextMask = .{
+    .row_idx = true,
+    .col_idx = true,
+    .k_idx = false,
+    .batch_idx = false,
+    .group_idx = false,
+    .lane_idx = false,
+    .warp_idx = false,
+    .row_len = true,
+    .head_idx = false,
+};
+
+const CTX_FULL: c.ContextMask = .{
+    .row_idx = true,
+    .col_idx = true,
+    .k_idx = false,
+    .batch_idx = true,
+    .group_idx = true,
+    .lane_idx = true,
+    .warp_idx = true,
+    .row_len = true,
+    .head_idx = true,
+};
+
+fn makeRefFn(comptime tag: []const u8) tree.CpuRefFn {
+    return struct {
+        fn run(ctx: *tree.CpuRefContext) anyerror!void {
+            try ctx.record(tag);
+        }
+    }.run;
+}
+
+// ── 1. Zero-Copy GPU PLE N-Gram Table Gather (`PleGatherCore`, 6 graphs) ─────
+
+pub const node_ple_host_toks_loader: tree.KernelNode = tree.KernelNode.init(
+    "ple_host_toks_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "toks", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "PleHostToksHashLoader",
+        .cpp_header = "qwen4_model/ple_gather.qkh.hpp",
+    },
+    makeRefFn("ple_host_toks_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_ple_device_ids_loader: tree.KernelNode = tree.KernelNode.init(
+    "ple_device_ids_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_I32, .out = VT_I32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "ids_2d", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+            .{ .name = "prev_hist", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "PleDeviceIdsHashLoader",
+        .cpp_header = "qwen4_model/ple_gather.qkh.hpp",
+    },
+    makeRefFn("ple_device_ids_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+fn makePleStoreNode(comptime id: []const u8, comptime sym: []const u8) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .hook_epilogue,
+            .in_arity = 1,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILE_1D,
+            .type_pairs = &.{.{ .in = VT_U32, .out = VT_BF16 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{
+                .{ .name = "out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            },
+            .needs_context = CTX_COL_ONLY,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = 1,
+            .cpp_symbol = sym,
+            .cpp_header = "qwen4_model/ple_gather.qkh.hpp",
+        },
+        makeRefFn(id),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+}
+
+pub const node_ple_decode_bf16_store = makePleStoreNode("ple_decode_bf16_store", "PleDecodeBf16Store");
+pub const node_ple_decode_hint4l_store = makePleStoreNode("ple_decode_hint4l_store", "PleDecodeHint4lG16Store");
+pub const node_ple_decode_hint4xl_store = makePleStoreNode("ple_decode_hint4xl_store", "PleDecodeHint4xlG16M8Store");
+
+const PLE_ROOT_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "table", .spec = .{ .buffer_ro = .{ .value_type = VT_U64, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+    .{ .name = "params_i64", .spec = .{ .buffer_ro = .{ .value_type = VT_I64, .addr_space = .device_global, .index_domain = .flat_param } }, .required = true },
+};
+
+fn makePleGraph(
+    comptime id: []const u8,
+    comptime in_vt: c.ValueType,
+    comptime in_node: *const tree.KernelNode,
+    comptime store_node: *const tree.KernelNode,
+) tree.Graph {
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILE_1D,
+                    .type_pairs = &.{.{ .in = in_vt, .out = VT_U32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &PLE_ROOT_OPERANDS,
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = 1,
+                    .cpp_symbol = "PleGatherCore",
+                    .cpp_header = "qwen4_model/ple_gather.qkh.hpp",
+                },
+                CONSTRAINTS_8,
+                0,
+                makeRefFn("ple_gather_core"),
+                METAL_ONLY_BACKEND,
+                .{ .in = in_node, .store = store_node },
+                .{
+                    .in = .{
+                        .accepted_granularity = .row_segment,
+                        .accepted_tiles = &TILE_1D,
+                        .accepted_type_pairs = &.{.{ .in = in_vt, .out = in_vt }},
+                        .accepted_width_ratio = RATIO_1_1,
+                        .accepted_transforms = c.TransformSet.only_none,
+                        .available_context = CTX_FULL,
+                        .operand_constraints = CONSTRAINTS_8,
+                        .supports_load_before_prologue = false,
+                    },
+                    .store = .{
+                        .accepted_granularity = .row_segment,
+                        .accepted_tiles = &TILE_1D,
+                        .accepted_type_pairs = &.{.{ .in = VT_U32, .out = VT_BF16 }},
+                        .accepted_width_ratio = RATIO_1_1,
+                        .accepted_transforms = c.TransformSet.only_none,
+                        .available_context = CTX_FULL,
+                        .operand_constraints = CONSTRAINTS_8,
+                        .supports_load_before_prologue = false,
+                    },
+                },
+            ),
+        },
+    };
+}
+
+pub const graph_qwen4_ple_gather_host_bf16 = makePleGraph("qwen4_ple_gather_host_bf16", VT_U32, &node_ple_host_toks_loader, &node_ple_decode_bf16_store);
+pub const graph_qwen4_ple_gather_host_hint4l = makePleGraph("qwen4_ple_gather_host_hint4l", VT_U32, &node_ple_host_toks_loader, &node_ple_decode_hint4l_store);
+pub const graph_qwen4_ple_gather_host_hint4xl = makePleGraph("qwen4_ple_gather_host_hint4xl", VT_U32, &node_ple_host_toks_loader, &node_ple_decode_hint4xl_store);
+pub const graph_qwen4_ple_gather_dev_bf16 = makePleGraph("qwen4_ple_gather_dev_bf16", VT_I32, &node_ple_device_ids_loader, &node_ple_decode_bf16_store);
+pub const graph_qwen4_ple_gather_dev_hint4l = makePleGraph("qwen4_ple_gather_dev_hint4l", VT_I32, &node_ple_device_ids_loader, &node_ple_decode_hint4l_store);
+pub const graph_qwen4_ple_gather_dev_hint4xl = makePleGraph("qwen4_ple_gather_dev_hint4xl", VT_I32, &node_ple_device_ids_loader, &node_ple_decode_hint4xl_store);
+
+// ── 2. DFlash2 Grouped Dynamic Conv & Fused RMSNorm (3 graphs) ───────────────
+
+pub const node_dflash2_zero_acc_loader: tree.KernelNode = tree.KernelNode.init(
+    "dflash2_zero_acc_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{},
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "Dflash2ZeroAccLoader",
+        .cpp_header = "qwen4_model/dflash2_dyn_conv.qkh.hpp",
+    },
+    makeRefFn("dflash2_zero_acc_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_dflash2_res_acc_loader: tree.KernelNode = tree.KernelNode.init(
+    "dflash2_res_acc_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "res", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "Dflash2ResAccLoader",
+        .cpp_header = "qwen4_model/dflash2_dyn_conv.qkh.hpp",
+    },
+    makeRefFn("dflash2_res_acc_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_dflash2_bf16_store: tree.KernelNode = tree.KernelNode.init(
+    "dflash2_bf16_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "y_out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "Dflash2Bf16Store",
+        .cpp_header = "qwen4_model/dflash2_dyn_conv.qkh.hpp",
+    },
+    makeRefFn("dflash2_bf16_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_dflash2_res_rmsnorm_store: tree.KernelNode = tree.KernelNode.init(
+    "dflash2_res_rmsnorm_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "norm_w", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .col } }, .required = true },
+            .{ .name = "res_out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "norm_out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "Dflash2ResRmsNormStore",
+        .cpp_header = "qwen4_model/dflash2_dyn_conv.qkh.hpp",
+    },
+    makeRefFn("dflash2_res_rmsnorm_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const DYN_CONV_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "x_in", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+    .{ .name = "base_w", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+    .{ .name = "dyn_flat", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+    .{ .name = "b_dim", .spec = .scalar_u32, .required = true },
+    .{ .name = "lb_dim", .spec = .scalar_u32, .required = true },
+    .{ .name = "h_dim", .spec = .scalar_u32, .required = true },
+    .{ .name = "ks_dim", .spec = .scalar_u32, .required = true },
+    .{ .name = "gs_dim", .spec = .scalar_u32, .required = true },
+    .{ .name = "stage", .spec = .scalar_u32, .required = true },
+};
+
+const DYN_CONV_RMSNORM_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "x_in", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+    .{ .name = "base_w", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+    .{ .name = "dyn_flat", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+    .{ .name = "b_dim", .spec = .scalar_u32, .required = true },
+    .{ .name = "lb_dim", .spec = .scalar_u32, .required = true },
+    .{ .name = "h_dim", .spec = .scalar_u32, .required = true },
+    .{ .name = "ks_dim", .spec = .scalar_u32, .required = true },
+    .{ .name = "gs_dim", .spec = .scalar_u32, .required = true },
+    .{ .name = "eps_bits", .spec = .scalar_u32, .required = true },
+};
+
+fn makeDynConvGraph(
+    comptime id: []const u8,
+    comptime in_vt: c.ValueType,
+    comptime in_node: *const tree.KernelNode,
+) tree.Graph {
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILE_1D,
+                    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &DYN_CONV_OPERANDS,
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = 1,
+                    .cpp_symbol = "Dflash2DynConvCore",
+                    .cpp_header = "qwen4_model/dflash2_dyn_conv.qkh.hpp",
+                },
+                CONSTRAINTS_8,
+                0,
+                makeRefFn("dflash2_dyn_conv_core"),
+                METAL_ONLY_BACKEND,
+                .{ .in = in_node, .store = &node_dflash2_bf16_store },
+                .{
+                    .in = .{
+                        .accepted_granularity = .row_segment,
+                        .accepted_tiles = &TILE_1D,
+                        .accepted_type_pairs = &.{.{ .in = in_vt, .out = VT_F32 }},
+                        .accepted_width_ratio = RATIO_1_1,
+                        .accepted_transforms = c.TransformSet.only_none,
+                        .available_context = CTX_FULL,
+                        .operand_constraints = CONSTRAINTS_8,
+                        .supports_load_before_prologue = false,
+                    },
+                    .store = .{
+                        .accepted_granularity = .row_segment,
+                        .accepted_tiles = &TILE_1D,
+                        .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+                        .accepted_width_ratio = RATIO_1_1,
+                        .accepted_transforms = c.TransformSet.only_none,
+                        .available_context = CTX_FULL,
+                        .operand_constraints = CONSTRAINTS_8,
+                        .supports_load_before_prologue = false,
+                    },
+                },
+            ),
+        },
+    };
+}
+
+pub const graph_qwen4_dflash2_dyn_conv_stage0 = makeDynConvGraph("qwen4_dflash2_dyn_conv_stage0", VT_F32, &node_dflash2_zero_acc_loader);
+pub const graph_qwen4_dflash2_dyn_conv_stage1 = makeDynConvGraph("qwen4_dflash2_dyn_conv_stage1", VT_BF16, &node_dflash2_res_acc_loader);
+
+pub const graph_qwen4_dflash2_dyn_conv_rmsnorm: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_dflash2_dyn_conv_rmsnorm",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &DYN_CONV_RMSNORM_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "Dflash2DynConvRmsNormCore",
+                .cpp_header = "qwen4_model/dflash2_dyn_conv.qkh.hpp",
+            },
+            CONSTRAINTS_8,
+            160, // 32 * f32 local_sums (128 B) + f32 local_inv_mean (aligned to 160 B)
+            makeRefFn("dflash2_dyn_conv_rmsnorm_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_dflash2_res_acc_loader, .store = &node_dflash2_res_rmsnorm_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
+// ── 3. DFlash2 4-Stream HC Target Tap (`Dflash2TargetTapCore`, 3 graphs) ─────
+
+fn makeTapLoaderNode(comptime id: []const u8, comptime sym: []const u8) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILE_1D,
+            .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{
+                .{ .name = "h_streams", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+                .{ .name = "hc_count", .spec = .scalar_u32, .required = true },
+                .{ .name = "h_dim", .spec = .scalar_u32, .required = true },
+            },
+            .needs_context = CTX_ROW_COL_LEN,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = 1,
+            .cpp_symbol = sym,
+            .cpp_header = "qwen4_model/dflash2_target_tap.qkh.hpp",
+        },
+        makeRefFn(id),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+}
+
+pub const node_hc_tap_mean_loader = makeTapLoaderNode("hc_tap_mean_loader", "HcTapMeanLoader");
+pub const node_hc_tap_sum_loader = makeTapLoaderNode("hc_tap_sum_loader", "HcTapSumLoader");
+pub const node_hc_tap_stream0_loader = makeTapLoaderNode("hc_tap_stream0_loader", "HcTapStream0Loader");
+
+pub const node_dflash2_tap_store_bf16: tree.KernelNode = tree.KernelNode.init(
+    "dflash2_tap_store_bf16",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "tap_out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "num_taps", .spec = .scalar_u32, .required = true },
+            .{ .name = "tap_idx", .spec = .scalar_u32, .required = true },
+        },
+        .needs_context = CTX_ROW_COL_LEN,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "Dflash2TapStoreBf16",
+        .cpp_header = "qwen4_model/dflash2_target_tap.qkh.hpp",
+    },
+    makeRefFn("dflash2_tap_store_bf16"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const TAP_ROOT_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
+};
+
+fn makeTargetTapGraph(comptime id: []const u8, comptime in_node: *const tree.KernelNode) tree.Graph {
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILE_1D,
+                    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &TAP_ROOT_OPERANDS,
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = 1,
+                    .cpp_symbol = "Dflash2TargetTapCore",
+                    .cpp_header = "qwen4_model/dflash2_target_tap.qkh.hpp",
+                },
+                CONSTRAINTS_8,
+                0,
+                makeRefFn("dflash2_target_tap_core"),
+                METAL_ONLY_BACKEND,
+                .{ .in = in_node, .store = &node_dflash2_tap_store_bf16 },
+                .{
+                    .in = .{
+                        .accepted_granularity = .row_segment,
+                        .accepted_tiles = &TILE_1D,
+                        .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                        .accepted_width_ratio = RATIO_1_1,
+                        .accepted_transforms = c.TransformSet.only_none,
+                        .available_context = CTX_FULL,
+                        .operand_constraints = CONSTRAINTS_8,
+                        .supports_load_before_prologue = false,
+                    },
+                    .store = .{
+                        .accepted_granularity = .row_segment,
+                        .accepted_tiles = &TILE_1D,
+                        .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+                        .accepted_width_ratio = RATIO_1_1,
+                        .accepted_transforms = c.TransformSet.only_none,
+                        .available_context = CTX_FULL,
+                        .operand_constraints = CONSTRAINTS_8,
+                        .supports_load_before_prologue = false,
+                    },
+                },
+            ),
+        },
+    };
+}
+
+pub const graph_qwen4_dflash2_target_tap_mean = makeTargetTapGraph("qwen4_dflash2_target_tap_mean", &node_hc_tap_mean_loader);
+pub const graph_qwen4_dflash2_target_tap_sum = makeTargetTapGraph("qwen4_dflash2_target_tap_sum", &node_hc_tap_sum_loader);
+pub const graph_qwen4_dflash2_target_tap_stream0 = makeTargetTapGraph("qwen4_dflash2_target_tap_stream0", &node_hc_tap_stream0_loader);
+
+// ── Derived Host ABI Params Structs ──────────────────────────────────────────
+
+pub const Dflash2DynConvParams = params.HostParamsType(graph_qwen4_dflash2_dyn_conv_stage0.single);
+pub const Dflash2DynConvRmsNormParams = params.HostParamsType(graph_qwen4_dflash2_dyn_conv_rmsnorm.single);
+pub const Dflash2TargetTapParams = params.HostParamsType(graph_qwen4_dflash2_target_tap_mean.single);
+
+// ── Complete Graph Catalog (12 Composable Qwen4-Model Graphs) ────────────────
+
+pub const GRAPHS = [_]GraphEntry{
+    .{ .graph = graph_qwen4_ple_gather_host_bf16 },
+    .{ .graph = graph_qwen4_ple_gather_host_hint4l },
+    .{ .graph = graph_qwen4_ple_gather_host_hint4xl },
+    .{ .graph = graph_qwen4_ple_gather_dev_bf16 },
+    .{ .graph = graph_qwen4_ple_gather_dev_hint4l },
+    .{ .graph = graph_qwen4_ple_gather_dev_hint4xl },
+    .{ .graph = graph_qwen4_dflash2_dyn_conv_stage0 },
+    .{ .graph = graph_qwen4_dflash2_dyn_conv_stage1 },
+    .{ .graph = graph_qwen4_dflash2_dyn_conv_rmsnorm },
+    .{ .graph = graph_qwen4_dflash2_target_tap_mean },
+    .{ .graph = graph_qwen4_dflash2_target_tap_sum },
+    .{ .graph = graph_qwen4_dflash2_target_tap_stream0 },
+};
+
+comptime {
+    @setEvalBranchQuota(200_000);
+    for (GRAPHS) |entry| {
+        _ = tree.assertValidGraph(entry.graph, .fast_lossless, .metal);
+    }
+    if (@sizeOf(Dflash2DynConvParams) != 24) @compileError("Dflash2DynConvParams must be 6 u32 words (24 bytes)");
+    if (@sizeOf(Dflash2DynConvRmsNormParams) != 24) @compileError("Dflash2DynConvRmsNormParams must be 6 u32 words (24 bytes)");
+    if (@sizeOf(Dflash2TargetTapParams) != 20) @compileError("Dflash2TargetTapParams must be 5 u32 words (20 bytes)");
+}

@@ -1,0 +1,28 @@
+.{
+    .name = .qwen4,
+    .version = "0.1.0",
+    .fingerprint = 0x60ae1d105ac94385,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "quickpack.yaml",
+        "docs",
+        "groups",
+        "recipes",
+        "src",
+        "tools",
+        "tests",
+        "LICENSE",
+    },
+    .dependencies = .{
+        .quicksilver = .{
+            .url = "https://github.com/quicksilver-ai/quicksilver/archive/48171ff98ca4774cc6dab46330514dd5231eaf97.tar.gz",
+            .hash = "quicksilver-0.1.0-v3PSM2ep3ACggn1c_WSCjh89pktPR0aq8AgmaWEWCcUV",
+        },
+        .turbonax = .{
+            .url = "git+https://github.com/davidtai/turbonax.git#4c6d5dd83b2aacb904072a01dd7d5a2bd49967da",
+            .hash = "turbonax-0.2.0-1X9VxDDSLQAhVaQFiYIO5Ei4SaYF0Tscu48D-izXYIp2",
+        },
+    },
+}

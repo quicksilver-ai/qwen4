@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: Apache-2.0
+//! `qwen4_model` — Qwen4-only composable Metal 4.0 KGDAG kernel group (12 graphs).
+//!
+//! Consumes single-owner HINT4 LUTs from `davidtai/turbonax` and compiles all 12 Qwen4-specific
+//! model kernels via `quickgroup_fusion` (zero MLX, zero vendored TurboNAX code).
+
+const std = @import("std");
+const fusion = @import("quickgroup_fusion");
+
+pub const graphs = @import("graphs.zig");
+pub const dispatch = @import("dispatch.zig");
+pub const fusion_generated = @import("qwen4_fusion_generated");
+
+test "qwen4_model: all 12 composable graphs validate comptime and emit Metal 4.0 MSL" {
+    try std.testing.expectEqual(@as(usize, 12), graphs.GRAPHS.len);
+    inline for (graphs.GRAPHS) |entry| {
+        const abi = comptime fusion.params.deriveRootAbiLayout(entry.graph.single, .metal);
+        try std.testing.expect(abi.buffers.len >= 2 and abi.buffers.len <= 8);
+    }
+    inline for (.{
+        fusion_generated.qwen4_ple_gather_host_bf16_metal_msl,
+        fusion_generated.qwen4_ple_gather_host_hint4l_metal_msl,
+        fusion_generated.qwen4_ple_gather_host_hint4xl_metal_msl,
+        fusion_generated.qwen4_ple_gather_dev_bf16_metal_msl,
+        fusion_generated.qwen4_ple_gather_dev_hint4l_metal_msl,
+        fusion_generated.qwen4_ple_gather_dev_hint4xl_metal_msl,
+        fusion_generated.qwen4_dflash2_dyn_conv_stage0_metal_msl,
+        fusion_generated.qwen4_dflash2_dyn_conv_stage1_metal_msl,
+        fusion_generated.qwen4_dflash2_dyn_conv_rmsnorm_metal_msl,
+        fusion_generated.qwen4_dflash2_target_tap_mean_metal_msl,
+        fusion_generated.qwen4_dflash2_target_tap_sum_metal_msl,
+        fusion_generated.qwen4_dflash2_target_tap_stream0_metal_msl,
+    }) |msl| {
+        try std.testing.expect(msl.len > 1024);
+        try std.testing.expect(std.mem.indexOf(u8, msl, "mlx/") == null);
+    }
+}
+
+test {
+    _ = dispatch;
+}
