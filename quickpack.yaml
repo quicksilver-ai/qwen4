@@ -13,68 +13,20 @@ toolchain:
 entrypoints:
   default:
     library: zig-out/lib/libqwen4.dylib
-    symbol: qs_model_vtable_v1
+    symbol: qs_engine_v1
     build: zig build -Doptimize=ReleaseFast
   macos-arm64:
     library: zig-out/lib/libqwen4.dylib
-    symbol: qs_model_vtable_v1
+    symbol: qs_engine_v1
     build: zig build -Doptimize=ReleaseFast
   metal:
     library: zig-out/lib/libqwen4.dylib
-    symbol: qs_model_vtable_v1
+    symbol: qs_engine_v1
     build: zig build -Doptimize=ReleaseFast
 
 scripts:
   build: zig build -Doptimize=ReleaseFast
   test: zig build test
 
-libs:
-  quickengine:
-    source: github
-    repo: quicksilver-ai/quicksilver
-    subdir: packages/quickengine
-    rev: "232b1cac9c4a181cf724aaf0fc89bd62a91b4555"
-    endpoints: [metal]
-
-kernels:
-  turbonax:
-    source: github
-    repo: davidtai/turbonax
-    rev: "23de3433f3424c4b412773eebff361b4688a12a0"
-    endpoints: [metal]
-  quickgroup-common:
-    source: github
-    repo: quicksilver-ai/quicksilver
-    subdir: packages/groups/common
-    rev: "232b1cac9c4a181cf724aaf0fc89bd62a91b4555"
-    endpoints: [metal]
-  quickgroup-formats:
-    source: github
-    repo: quicksilver-ai/quicksilver
-    subdir: packages/groups/formats
-    rev: "232b1cac9c4a181cf724aaf0fc89bd62a91b4555"
-    endpoints: [metal]
-  quickgroup-elem:
-    source: github
-    repo: quicksilver-ai/quicksilver
-    subdir: packages/groups/elem
-    rev: "232b1cac9c4a181cf724aaf0fc89bd62a91b4555"
-    endpoints: [metal]
-  quickgroup-llm:
-    source: github
-    repo: quicksilver-ai/quicksilver
-    subdir: packages/groups/llm
-    rev: "232b1cac9c4a181cf724aaf0fc89bd62a91b4555"
-    endpoints: [metal]
-  quickgroup-ops:
-    source: github
-    repo: quicksilver-ai/quicksilver
-    subdir: packages/groups/ops
-    rev: "232b1cac9c4a181cf724aaf0fc89bd62a91b4555"
-    endpoints: [metal]
-  quickgroup-fusion:
-    source: github
-    repo: quicksilver-ai/quicksilver
-    subdir: packages/groups/fusion
-    rev: "232b1cac9c4a181cf724aaf0fc89bd62a91b4555"
-    endpoints: [metal]
+# Temporary: Quicksilver and turbonax commit pins stay in build.zig.zon until
+# qpk pin/publish resumes after major dev (https://github.com/quicksilver-ai/quicksilver/issues/1291).

@@ -129,7 +129,7 @@ test "vtable: open, load_bytes, cross-route refusal, slot lifecycle, memory_stat
     defer ptr.close(model);
     try testing.expect(verdict.isOk());
     try testing.expectEqual(@as(u32, 248320), info.vocab_size);
-    try testing.expectEqual(@as(u32, 18432), info.prefill_chunk_size);
+    try testing.expectEqual(@as(u32, 512), info.prefill_chunk_size);
     try testing.expectEqual(@as(u32, 2), info.max_concurrent);
     try testing.expect(std.mem.indexOf(u8, info.startup.slice(), "route=hint8") != null);
 
@@ -217,6 +217,8 @@ test "routes/weights: native NT/col-major detection, full Q4/HINT8/HINT4L shape 
         weights.validateHint8B256f(4096, 2048, .{ 4096, 2048 }, .i8, .{ 4, 4096 }, .f32),
     );
     try weights.validateHint4lMoe(256, 1024, 2048, .{ 256, 1024, 1024 }, .u8, .{ 256, 8, 1024 }, .f32);
+    // Real-checkpoint [E, N, K/256] HINT4L scale layout is also accepted and transposed on load.
+    try weights.validateHint4lMoe(256, 1024, 2048, .{ 256, 1024, 1024 }, .u8, .{ 256, 1024, 8 }, .f32);
 
     // Strict F32 router logits (cold-review item 7 + coordinator rule)
     try testing.expectEqual(

@@ -22,7 +22,7 @@ pub const OpenParams = struct {
     context_window: u32 = 16384,
     max_concurrent: u32 = 1,
     memory_budget_bytes: u64 = 0,
-    eos_token_id: u32 = 151645,
+    eos_token_id: ?u32 = null,
 };
 
 pub const SlotState = struct {
@@ -114,7 +114,7 @@ pub const Engine = struct {
                 cfg.ple.divisible_by,
                 cfg.ple.seed,
                 0,
-                params.eos_token_id,
+                params.eos_token_id orelse cfg.ngram_eos,
             );
         }
 

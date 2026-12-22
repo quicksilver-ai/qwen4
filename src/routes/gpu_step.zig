@@ -160,6 +160,7 @@ pub fn executeHint8SingleCmdBufStep(
                 &ctx.pipelines,
                 &enc,
                 .{ .scores = layer.qsa_scores.?, .ids = layer.qsa_ids.? },
+                .{ .q_offset = @intCast(layer.qsa_q_offset), .ratio = layer.qsa_blk_size },
             );
             telemetry.record(.qsa_attn);
             telemetry.record(.kv_append);
@@ -403,6 +404,7 @@ pub fn executeOq4eSingleCmdBufStep(
                 &ctx.pipelines,
                 &enc,
                 .{ .scores = layer.qsa_scores.?, .ids = layer.qsa_ids.? },
+                .{ .q_offset = @intCast(layer.qsa_q_offset), .ratio = layer.qsa_blk_size },
             );
             telemetry.record(.qsa_attn);
             telemetry.record(.kv_append);

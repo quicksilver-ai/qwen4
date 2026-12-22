@@ -197,7 +197,7 @@ const Handle = struct {
     allocator: std.mem.Allocator,
     engine: engine_mod.Engine,
     gpu: ?metal_exec.MetalExecutor = null,
-    eos_buf: [2]u32,
+    eos_buf: [8]u32,
     eos_len: usize,
     startup_buf: [256]u8 = @splat(0),
     startup_len: usize = 0,
@@ -259,6 +259,10 @@ fn cContextFor(o: *const Open, out: *u32) callconv(.c) Verdict {
 
 fn cOpen(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) callconv(.c) ?*anyopaque {
     const alloc = std.heap.page_allocator;
+    if (std.mem.trim(u8, o.settings_json.slice(), " \t\r\n").len > 0) {
+        out_verdict.* = Verdict.refuse(.unsupported, "qwen4: reserved settings_json must be empty");
+        return null;
+    }
     const ctx_win: u32 = if (o.context > 0) o.context else 32768;
     const conc: u32 = if (o.max_concurrent > 0) o.max_concurrent else 1;
 
@@ -269,6 +273,9 @@ fn cOpen(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) callconv
         .max_concurrent = conc,
         .memory_budget_bytes = o.memory_budget,
     }) catch |err| {
+        var msg_buf: [160]u8 = undefined;
+        const msg = std.fmt.bufPrint(&msg_buf, "qwen4 openFromDir failed: {s}", .{@errorName(err)}) catch "qwen4 openFromDir failed";
+        o.host.log(o.host.ctx, 2, Str.of(msg));
         out_verdict.* = verdictFromOpenError(err);
         return null;
     };
@@ -288,7 +295,11 @@ fn cOpen(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) callconv
         ) catch |err| switch (err) {
             error.MetalNaxUnavailable => null,
             else => {
-                out_verdict.* = Verdict.refuse(.failed, "qwen4 safetensors metal load failed");
+                var msg_buf: [192]u8 = undefined;
+                const msg = std.fmt.bufPrint(&msg_buf, "qwen4 MetalExecutor.init failed: {s}", .{@errorName(err)}) catch "qwen4 MetalExecutor.init failed";
+                o.host.log(o.host.ctx, 2, Str.of(msg));
+                std.log.err("{s}", .{msg});
+                out_verdict.* = .{ .code = .failed, .why = Str.of(@errorName(err)) };
                 return null;
             },
         };
@@ -299,12 +310,21 @@ fn cOpen(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) callconv
         out_verdict.* = Verdict.refuse(.failed, "out of memory");
         return null;
     };
+    var eos_buf: [8]u32 = @splat(0);
+    var eos_len: usize = 0;
+    if (eng.cfg.num_eos_tokens > 0) {
+        eos_len = @min(@as(usize, eng.cfg.num_eos_tokens), eos_buf.len);
+        @memcpy(eos_buf[0..eos_len], eng.cfg.eos_token_ids[0..eos_len]);
+    } else {
+        eos_buf[0] = eng.cfg.ngram_eos;
+        eos_len = 1;
+    }
     handle.* = .{
         .allocator = alloc,
         .engine = eng,
         .gpu = gpu_opt,
-        .eos_buf = .{ 151645, 151643 },
-        .eos_len = 2,
+        .eos_buf = eos_buf,
+        .eos_len = eos_len,
     };
 
     const startup = std.fmt.bufPrint(
@@ -328,7 +348,7 @@ fn cOpen(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) callconv
         .vocab_size = handle.engine.cfg.vocab_size,
         .context_window = handle.engine.context_window,
         .max_concurrent = @intCast(handle.engine.slots.len),
-        .prefill_chunk_size = 18432,
+        .prefill_chunk_size = metal_exec.MAX_PREFILL_CHUNK,
         .max_draft_tokens = if (handle.engine.cfg.num_nextn_predict_layers > 0) 16 else 0,
         .embedding_dims = handle.engine.cfg.hidden_size,
         .eos = Span(u32).of(handle.eos_buf[0..handle.eos_len]),
@@ -399,8 +419,9 @@ fn cPrefill(
     out_logits.* = .{};
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
-    _ = gpu.runForwardStep(slot, tokens.slice(), .prefill, is_last_chunk, ple_ptr, &h.engine.telemetry) catch {
-        return Verdict.refuse(.failed, "qwen4 metal prefill failed");
+    _ = gpu.runForwardStep(slot, tokens.slice(), .prefill, is_last_chunk, ple_ptr, &h.engine.telemetry) catch |err| {
+        std.log.err("qwen4 metal prefill failed: {s}", .{@errorName(err)});
+        return .{ .code = .failed, .why = Str.of(@errorName(err)) };
     };
     _ = h.engine.advanceSlot(slot, @intCast(tokens.len)) catch {
         return Verdict.refuse(.failed, "qwen4 slot context overflow");
@@ -434,8 +455,9 @@ fn cDecodeStep(
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     for (slots.slice(), tokens.slice(), 0..) |sl, tok, i| {
         const one = [_]u32{tok};
-        _ = gpu.runForwardStep(sl, &one, .decode_batch, true, ple_ptr, &h.engine.telemetry) catch {
-            return Verdict.refuse(.failed, "qwen4 metal decode_step failed");
+        _ = gpu.runForwardStep(sl, &one, .decode_batch, true, ple_ptr, &h.engine.telemetry) catch |err| {
+            std.log.err("qwen4 metal decode_step failed: {s}", .{@errorName(err)});
+            return .{ .code = .failed, .why = Str.of(@errorName(err)) };
         };
         _ = h.engine.advanceSlot(sl, 1) catch {
             return Verdict.refuse(.failed, "qwen4 slot context overflow");
@@ -462,8 +484,9 @@ fn cVerifyStep(
     }
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
-    _ = gpu.verifyLinearChain(slot, root_token, draft_tokens.slice(), ple_ptr, &h.engine.telemetry) catch {
-        return Verdict.refuse(.failed, "qwen4 metal verify_step failed");
+    _ = gpu.verifyLinearChain(slot, root_token, draft_tokens.slice(), ple_ptr, &h.engine.telemetry) catch |err| {
+        std.log.err("qwen4 metal verify_step failed: {s}", .{@errorName(err)});
+        return .{ .code = .failed, .why = Str.of(@errorName(err)) };
     };
     const total = 1 + draft_tokens.len;
     _ = h.engine.advanceSlot(slot, @intCast(total)) catch {

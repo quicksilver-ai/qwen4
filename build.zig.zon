@@ -16,13 +16,15 @@
         "LICENSE",
     },
     .dependencies = .{
+        // Matches frozen davidtai/turbonax#33 (e9ccf6b6) so Zig shares one quicksilver module.
+        // Re-pins to quicksilver main in lockstep once incremental turbonax v2 PRs land on main.
         .quicksilver = .{
             .url = "https://github.com/quicksilver-ai/quicksilver/archive/48171ff98ca4774cc6dab46330514dd5231eaf97.tar.gz",
             .hash = "quicksilver-0.1.0-v3PSM2ep3ACggn1c_WSCjh89pktPR0aq8AgmaWEWCcUV",
         },
         .turbonax = .{
-            .url = "git+https://github.com/davidtai/turbonax.git#23de3433f3424c4b412773eebff361b4688a12a0",
-            .hash = "turbonax-0.2.0-1X9VxM0bNABI6TK5f-nQUhCkAEm2HnPCzEHfr5fBnwhS",
+            .url = "git+https://github.com/davidtai/turbonax.git#e9ccf6b6118b933a2d95fc1508b3f9b9f23031b8",
+            .hash = "turbonax-0.2.0-1X9VxFYaMAAoFrCLVKbp9wrYjitjqaMUBDGcotMMf6WR",
         },
     },
 }

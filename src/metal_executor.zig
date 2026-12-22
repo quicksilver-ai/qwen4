@@ -112,8 +112,8 @@ pub const MetalExecutor = struct {
 
         const raw_w_bytes = idx.totalTensorBytes();
         const sigtab_bytes: u64 = if (active_route == .oq4e) 65536 * 2 + 4096 else 0;
-        // Include 64 MiB headroom for in-arena router [E,K]->[K,E] transposes and f32->bf16 norm casts.
-        const w_arena_bytes = alignUp(raw_w_bytes + sigtab_bytes + @as(u64, idx.tensors.count() + 16) * 4096 + 64 * 1024 * 1024, 4096);
+        // Include 256 MiB headroom for in-arena router [E,K]->[K,E] transposes and f32/bf16 casts.
+        const w_arena_bytes = alignUp(raw_w_bytes + sigtab_bytes + @as(u64, idx.tensors.count() + 16) * 4096 + 256 * 1024 * 1024, 4096);
 
         var weights_arena = try ctx.createArena(@intCast(w_arena_bytes));
         errdefer weights_arena.deinit();

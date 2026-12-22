@@ -135,7 +135,7 @@ pub fn validateHint8B256f(
 }
 
 /// Validates a 3D HINT4L-G16 MoE expert pack (`wq [E, N, K/2] u8`, `sel [E, N, K/32] u8`,
-/// `ws [E, K/256, N] f32|f16|bf16`).
+/// `ws [E, K/256, N]` or real-checkpoint `[E, N, K/256]` `f32|f16|bf16`).
 pub fn validateHint4lMoe(
     num_experts: u64,
     n_dim: u64,
@@ -152,7 +152,9 @@ pub fn validateHint4lMoe(
         return error.InvalidDimensions;
     }
     const nb = k_dim / 256;
-    if (ws_shape[0] != num_experts or ws_shape[1] != nb or ws_shape[2] != n_dim) {
+    const is_ebn = (ws_shape[0] == num_experts and ws_shape[1] == nb and ws_shape[2] == n_dim);
+    const is_enb = (ws_shape[0] == num_experts and ws_shape[1] == n_dim and ws_shape[2] == nb);
+    if (!is_ebn and !is_enb) {
         return error.ScaleShapeMismatch;
     }
     if (ws_dtype != .f32 and ws_dtype != .bf16 and ws_dtype != .f16) return error.ScaleDtypeMismatch;

@@ -511,7 +511,7 @@ pub fn executeForwardStep(
     const qsa_scores = try scratch.allocTensor(&.{ m, qsa_nb }, .float32);
     const qsa_k_sel: i32 = @intCast(@min(@max(cfg.qsa.budget / qsa_blk_sz, 1), @as(u32, @intCast(@max(qsa_nb, 1)))));
     const qsa_ids = try scratch.allocTensor(&.{ m, qsa_k_sel }, .int32);
-    const qsa_dec_splits: u32 = 4;
+    const qsa_dec_splits: u32 = turbonax.attn.bf16.QSA_DECODE_MERGE_NS;
     const qsa_pacc = try scratch.allocTensor(&.{ @intCast(hq), @intCast(qsa_dec_splits), @intCast(hd) }, .float32);
     const qsa_pml = try scratch.allocTensor(&.{ @intCast(hq), @intCast(qsa_dec_splits), 2 }, .float32);
     const qsa_rope_dim: u32 = @min(qsa_hd, cfg.rotaryDims());
@@ -1001,7 +1001,7 @@ pub fn executeForwardStep(
                 _ = try turbonax.attn.bf16.encodeQsaSelectTopK(dev, pcache, &enc, .{
                     .scores = scores_active,
                     .ids = ids_active,
-                });
+                }, .{ .q_offset = @intCast(slot_state.kv_pos), .ratio = qsa_blk_sz });
                 enc.memoryBarrierBuffers();
 
                 if (m_u32 > 1) {
@@ -1022,14 +1022,13 @@ pub fn executeForwardStep(
                         .q = attn_q_rot,
                         .k = kv_k_act,
                         .v = kv_v_act,
-                        .blk_ids = ids_active,
+                        .blocks = ids_active,
                         .pacc = qsa_pacc,
                         .pml = qsa_pml,
                     }, .{
+                        .ratio = qsa_blk_sz,
+                        .k_len = @intCast(total_kv),
                         .n_splits = qsa_dec_splits,
-                        .blk_size = qsa_blk_sz,
-                        .q_offset = slot_state.kv_pos,
-                        .local_tail = true,
                         .scale = sdpa_scale,
                     });
                     enc.memoryBarrierBuffers();
@@ -1037,7 +1036,7 @@ pub fn executeForwardStep(
                         .pacc = qsa_pacc,
                         .pml = qsa_pml,
                         .out = attn_sdpa,
-                    }, .{ .n_splits = qsa_dec_splits });
+                    });
                 }
             } else {
                 try qs.ops.sdpa(

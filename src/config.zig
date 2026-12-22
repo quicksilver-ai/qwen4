@@ -60,7 +60,15 @@ pub const Config = struct {
 
     // Hybrid GDN / Full Attention geometry
     full_attention_interval: u32 = 4,
+    has_explicit_layer_types: bool = false,
+    layer_is_global: [128]bool = @splat(false),
     gdn_state_f32: bool = true,
+
+    // Token IDs (Qwen4 default EOS/BOS = 248044)
+    bos_token_id: ?u32 = null,
+    eos_token_ids: [8]u32 = @splat(0),
+    num_eos_tokens: u32 = 0,
+    ngram_eos: u32 = 248044,
 
     // Hyper-Connections (HC)
     hc_count: u32 = 4,
@@ -91,8 +99,20 @@ pub const Config = struct {
     affine: AffineQuant = .{},
 
     pub fn isFullAttnLayer(self: Config, layer: u32) bool {
+        if (self.has_explicit_layer_types and layer < self.layer_is_global.len) {
+            return self.layer_is_global[layer];
+        }
         if (self.full_attention_interval == 0) return true;
         return ((layer + 1) % self.full_attention_interval) == 0;
+    }
+
+    pub fn addEos(self: *Config, id: u32) void {
+        if (self.num_eos_tokens < self.eos_token_ids.len) {
+            if (std.mem.indexOfScalar(u32, self.eos_token_ids[0..self.num_eos_tokens], id) == null) {
+                self.eos_token_ids[self.num_eos_tokens] = id;
+                self.num_eos_tokens += 1;
+            }
+        }
     }
 
     pub fn isMoe(self: Config) bool {
@@ -226,6 +246,46 @@ pub fn parseConfigJson(allocator: Allocator, raw: []const u8) ParseError!Config 
         }
     }
     if (getU32(text_obj, "full_attention_interval") orelse getU32(root, "full_attention_interval")) |v| cfg.full_attention_interval = v;
+    if (text_obj.get("layer_types") orelse root.get("layer_types")) |lt| {
+        if (lt == .array) {
+            cfg.has_explicit_layer_types = true;
+            for (lt.array.items, 0..) |item, i| {
+                if (i >= cfg.layer_is_global.len) break;
+                if (item == .string) cfg.layer_is_global[i] = std.mem.eql(u8, item.string, "full_attention");
+            }
+        }
+    }
+    if (getU32(text_obj, "bos_token_id") orelse getU32(root, "bos_token_id")) |v| cfg.bos_token_id = v;
+    if (text_obj.get("eos_token_id")) |ev| switch (ev) {
+        .integer => |i| if (i >= 0) {
+            const id: u32 = std.math.cast(u32, i) orelse return error.InvalidGeometry;
+            cfg.ngram_eos = id;
+            cfg.addEos(id);
+        },
+        .array => |arr| for (arr.items, 0..) |item, idx| {
+            if (item == .integer and item.integer >= 0) {
+                const id: u32 = std.math.cast(u32, item.integer) orelse return error.InvalidGeometry;
+                if (idx == 0) cfg.ngram_eos = id;
+                cfg.addEos(id);
+            }
+        },
+        else => {},
+    };
+    if (root.get("eos_token_id")) |ev| switch (ev) {
+        .integer => |i| if (i >= 0) {
+            const id: u32 = std.math.cast(u32, i) orelse return error.InvalidGeometry;
+            if (cfg.num_eos_tokens == 0) cfg.ngram_eos = id;
+            cfg.addEos(id);
+        },
+        .array => |arr| for (arr.items) |item| {
+            if (item == .integer and item.integer >= 0) {
+                const id: u32 = std.math.cast(u32, item.integer) orelse return error.InvalidGeometry;
+                if (cfg.num_eos_tokens == 0) cfg.ngram_eos = id;
+                cfg.addEos(id);
+            }
+        },
+        else => {},
+    };
     if (getU32(text_obj, "hc_count") orelse getU32(root, "hc_count")) |v| cfg.hc_count = v;
     if (getU32(text_obj, "hc_lowrank") orelse getU32(root, "hc_lowrank")) |v| cfg.hc_lowrank = v;
 
@@ -247,6 +307,7 @@ pub fn parseConfigJson(allocator: Allocator, raw: []const u8) ParseError!Config 
     if (getU32(text_obj, "heads_per_ngram") orelse getU32(root, "heads_per_ngram")) |v| cfg.ple.heads_per_ngram = v;
     if (getU64(text_obj, "ngram_vocab_size_base") orelse getU64(root, "ngram_vocab_size_base")) |v| cfg.ple.ngram_vocab_size_base = v;
     if (getU64(text_obj, "make_ngram_vocab_size_divisible_by") orelse getU64(root, "make_ngram_vocab_size_divisible_by")) |v| cfg.ple.divisible_by = v;
+    if (getU64(text_obj, "seed") orelse getU64(root, "seed")) |v| cfg.ple.seed = v;
     if (getU32(text_obj, "split_ngram_parts") orelse getU32(root, "split_ngram_parts")) |v| cfg.ple.split_parts = v;
     if (root.get("ple_ngram_table") orelse text_obj.get("ple_ngram_table")) |pt| {
         if (pt == .object) {
