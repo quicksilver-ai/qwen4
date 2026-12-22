@@ -396,10 +396,18 @@ pub fn executeForwardStep(
     const qsa_q_raw = try scratch.allocTensor(&.{ m, @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16);
     const qsa_q_norm = try scratch.allocTensor(&.{ m, @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16);
     const qsa_q_rot = try scratch.allocTensor(&.{ 1, @intCast(qsa_nh), m, @intCast(qsa_hd) }, .bfloat16);
+    const qsa_k_raw = try scratch.allocTensor(&.{ m, 1, @intCast(qsa_hd) }, .bfloat16);
+    const qsa_k_norm = try scratch.allocTensor(&.{ m, 1, @intCast(qsa_hd) }, .bfloat16);
+    const qsa_k_rot = try scratch.allocTensor(&.{ 1, 1, m, @intCast(qsa_hd) }, .bfloat16);
     const qsa_nb: i32 = if (slot_state.qsa_k_pools.len > 0) slot_state.qsa_k_pools[0].shape[0] else 16;
+    const qsa_blk_sz: u32 = @max(cfg.qsa.compress_ratio, 1);
+    const qsa_k_pool_tmp = try scratch.allocTensor(&.{ @max(@divTrunc(m, @as(i32, @intCast(qsa_blk_sz))), 1), @intCast(qsa_hd) }, .bfloat16);
     const qsa_scores = try scratch.allocTensor(&.{ m, qsa_nb }, .float32);
-    const qsa_k_sel: i32 = @intCast(@min(@max(cfg.qsa.budget / @max(cfg.qsa.compress_ratio, 1), 1), @as(u32, @intCast(@max(@divTrunc(qsa_nb, 2), 1)))));
+    const qsa_k_sel: i32 = @intCast(@min(@max(cfg.qsa.budget / qsa_blk_sz, 1), @as(u32, @intCast(@max(@divTrunc(qsa_nb, 2), 1)))));
     const qsa_ids = try scratch.allocTensor(&.{ m, qsa_k_sel }, .int32);
+    const qsa_dec_splits: u32 = 4;
+    const qsa_pacc = try scratch.allocTensor(&.{ @intCast(hq), @intCast(qsa_dec_splits), @intCast(hd) }, .float32);
+    const qsa_pml = try scratch.allocTensor(&.{ @intCast(hq), @intCast(qsa_dec_splits), 2 }, .float32);
     const qsa_rope_dim: u32 = @min(qsa_hd, @max(qsa_hd / 2, 32));
 
     // MoE + Shared Expert scratch
@@ -603,16 +611,42 @@ pub fn executeForwardStep(
             telemetry.record(.kv_append);
             enc.memoryBarrierBuffers();
 
-            // Real QSA Indexer (`idx_qk` -> split q_idx -> `idx_q_norm` -> partial RoPE -> QSA score + top-K)
+            // Real QSA Indexer (`idx_qk` -> split q_idx + k_idx -> norms -> partial RoPE -> k_pool update -> QSA score + top-K)
             if (linearOutDim(f.idx_qk) == qsa_qk_dim) {
                 try linear_dispatch.encodeLinear(dev, pcache, &enc, mixed, f.idx_qk, qsa_qk_raw, &attn_cache, lin_sc_h);
                 enc.memoryBarrierBuffers();
                 try qs.ops.stridedSliceCopyBf16(dev, pcache, &enc, qsa_qk_raw, try viewAs(qsa_q_raw, &.{ m, qsa_q_dim }, .bfloat16), m_u32, qsa_nh + 1, 0, qsa_nh, qsa_hd);
+                try qs.ops.stridedSliceCopyBf16(dev, pcache, &enc, qsa_qk_raw, try viewAs(qsa_k_raw, &.{ m, @intCast(qsa_hd) }, .bfloat16), m_u32, qsa_nh + 1, qsa_nh, 1, qsa_hd);
                 enc.memoryBarrierBuffers();
                 try qs.ops.rmsNorm(dev, pcache, &enc, try viewAs(qsa_q_raw, &.{ m * @as(i32, @intCast(qsa_nh)), @intCast(qsa_hd) }, .bfloat16), f.idx_q_norm, try viewAs(qsa_q_norm, &.{ m * @as(i32, @intCast(qsa_nh)), @intCast(qsa_hd) }, .bfloat16), cfg.rms_norm_eps);
+                try qs.ops.rmsNorm(dev, pcache, &enc, try viewAs(qsa_k_raw, &.{ m, @intCast(qsa_hd) }, .bfloat16), f.idx_k_norm, try viewAs(qsa_k_norm, &.{ m, @intCast(qsa_hd) }, .bfloat16), cfg.rms_norm_eps);
                 enc.memoryBarrierBuffers();
                 try qs.ops.rope(dev, pcache, &enc, viewBhsdFromMhd(qsa_q_norm, m, @intCast(qsa_nh), @intCast(qsa_hd)), qsa_q_rot, qsa_rope_dim, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos));
+                try qs.ops.rope(dev, pcache, &enc, viewBhsdFromMhd(qsa_k_norm, m, 1, @intCast(qsa_hd)), qsa_k_rot, qsa_rope_dim, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos));
                 enc.memoryBarrierBuffers();
+
+                // Pool newly rotated `qsa_k_rot` into persistent `slot_state.qsa_k_pools[full_idx]`
+                const blk_start: u32 = slot_state.kv_pos / qsa_blk_sz;
+                const k_pool_t = slot_state.qsa_k_pools[full_idx];
+                const nb_cap: u32 = @intCast(qsa_nb);
+                if (m_u32 >= qsa_blk_sz and (slot_state.kv_pos % qsa_blk_sz) == 0 and blk_start < nb_cap) {
+                    const n_new_blks: u32 = @min(m_u32 / qsa_blk_sz, nb_cap - blk_start);
+                    const k_blk_in = try viewAs(qsa_k_rot, &.{ @intCast(n_new_blks), @intCast(qsa_blk_sz), @intCast(qsa_hd) }, .bfloat16);
+                    const k_blk_out = try viewAs(qsa_k_pool_tmp, &.{ @intCast(n_new_blks), @intCast(qsa_hd) }, .bfloat16);
+                    try qs.ops.reduceAxis(dev, pcache, &enc, k_blk_in, k_blk_out, 1, .mean);
+                    enc.memoryBarrierBuffers();
+                    const dst_off_b: usize = @as(usize, blk_start) * @as(usize, qsa_hd) * 2;
+                    var dst_slice = try qs.Tensor.initContiguous(k_pool_t.mtl_buf, k_pool_t.byte_offset + dst_off_b, if (k_pool_t.host_ptr) |p| p + dst_off_b else null, &.{ @intCast(n_new_blks), @intCast(qsa_hd) }, .bfloat16);
+                    dst_slice.owner = k_pool_t.owner;
+                    try qs.ops.copyStrided(dev, pcache, &enc, k_blk_out, dst_slice);
+                    enc.memoryBarrierBuffers();
+                } else if ((slot_state.kv_pos % qsa_blk_sz) == 0 and blk_start < nb_cap) {
+                    const dst_off_b: usize = @as(usize, blk_start) * @as(usize, qsa_hd) * 2;
+                    var dst_slice = try qs.Tensor.initContiguous(k_pool_t.mtl_buf, k_pool_t.byte_offset + dst_off_b, if (k_pool_t.host_ptr) |p| p + dst_off_b else null, &.{ 1, @intCast(qsa_hd) }, .bfloat16);
+                    dst_slice.owner = k_pool_t.owner;
+                    try qs.ops.copyStrided(dev, pcache, &enc, try viewAs(qsa_k_rot, &.{ 1, @intCast(qsa_hd) }, .bfloat16), dst_slice);
+                    enc.memoryBarrierBuffers();
+                }
             } else {
                 try qs.ops.fillU32(dev, pcache, &enc, try viewAs(qsa_q_rot, &.{ @intCast(qsa_q_rot.nbytes() / 4) }, .uint32), 0);
                 enc.memoryBarrierBuffers();
@@ -621,26 +655,67 @@ pub fn executeForwardStep(
                 .q_idx = try viewAs(qsa_q_rot, &.{ @intCast(qsa_nh), m, @intCast(qsa_hd) }, .bfloat16),
                 .k_pool = slot_state.qsa_k_pools[full_idx],
                 .scores = qsa_scores,
-            }, .{ .blk_size = @max(cfg.qsa.compress_ratio, 1), .q_offset = slot_state.kv_pos, .is_causal = true });
+            }, .{ .blk_size = qsa_blk_sz, .q_offset = slot_state.kv_pos, .is_causal = true });
             enc.memoryBarrierBuffers();
             _ = try turbonax.attn.bf16.encodeQsaSelectTopK(dev, pcache, &enc, .{
                 .scores = qsa_scores,
                 .ids = qsa_ids,
             });
             telemetry.record(.qsa_attn);
+            enc.memoryBarrierBuffers();
 
-            try qs.ops.sdpa(
-                dev,
-                pcache,
-                &enc,
-                attn_q_rot,
-                sliceKvActive(kv_k_dst, total_kv),
-                sliceKvActive(kv_v_dst, total_kv),
-                attn_sdpa,
-                sdpa_scale,
-                true,
-                slot_state.kv_pos,
-            );
+            const kv_k_act = sliceKvActive(kv_k_dst, total_kv);
+            const kv_v_act = sliceKvActive(kv_v_dst, total_kv);
+            if (cfg.qsa.budget > 0 and @as(u32, @intCast(total_kv)) > cfg.qsa.budget) {
+                if (m_u32 > 1) {
+                    _ = try turbonax.attn.bf16.encodeQsaGatherPrefill(dev, pcache, &enc, .{
+                        .q = attn_q_rot,
+                        .k = kv_k_act,
+                        .v = kv_v_act,
+                        .blk_ids = qsa_ids,
+                        .out = attn_sdpa,
+                    }, .{
+                        .blk_size = qsa_blk_sz,
+                        .q_offset = slot_state.kv_pos,
+                        .local_tail = true,
+                        .scale = sdpa_scale,
+                    });
+                } else {
+                    _ = try turbonax.attn.bf16.encodeQsaGatherDecodePartial(dev, pcache, &enc, .{
+                        .q = attn_q_rot,
+                        .k = kv_k_act,
+                        .v = kv_v_act,
+                        .blk_ids = qsa_ids,
+                        .pacc = qsa_pacc,
+                        .pml = qsa_pml,
+                    }, .{
+                        .n_splits = qsa_dec_splits,
+                        .blk_size = qsa_blk_sz,
+                        .q_offset = slot_state.kv_pos,
+                        .local_tail = true,
+                        .scale = sdpa_scale,
+                    });
+                    enc.memoryBarrierBuffers();
+                    _ = try turbonax.attn.bf16.encodeQsaGatherDecodeMerge(dev, pcache, &enc, .{
+                        .pacc = qsa_pacc,
+                        .pml = qsa_pml,
+                        .out = attn_sdpa,
+                    }, .{ .n_splits = qsa_dec_splits });
+                }
+            } else {
+                try qs.ops.sdpa(
+                    dev,
+                    pcache,
+                    &enc,
+                    attn_q_rot,
+                    kv_k_act,
+                    kv_v_act,
+                    attn_sdpa,
+                    sdpa_scale,
+                    true,
+                    slot_state.kv_pos,
+                );
+            }
             enc.memoryBarrierBuffers();
 
             // Transpose [1, HQ, M, D] -> [M, HQ, D]
