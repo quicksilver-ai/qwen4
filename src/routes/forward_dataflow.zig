@@ -429,6 +429,14 @@ pub fn executeForwardStep(
     const moe_y2_hi = try scratch.allocTensor(&.{ ta, h }, .int32);
     const moe_y2_ovf = try scratch.allocTensor(&.{1}, .uint32);
     const moe_y2_rovf = try scratch.allocTensor(&.{@intCast((@as(u32, @intCast(ta)) + 31) / 32)}, .uint32);
+    const use_det5: bool = m_u32 >= 512;
+    const d5_ovf_idx = if (use_det5) try scratch.allocTensor(&.{262144}, .uint32) else null;
+    const d5_ovf_val = if (use_det5) try scratch.allocTensor(&.{262144}, .int32) else null;
+    const d5_ovf_cnt = if (use_det5) try scratch.allocTensor(&.{1}, .uint32) else null;
+    const d5_ht_key = if (use_det5) try scratch.allocTensor(&.{524288}, .uint32) else null;
+    const d5_ht_val = if (use_det5) try scratch.allocTensor(&.{524288}, .int32) else null;
+    const d5_bloom = if (use_det5) try scratch.allocTensor(&.{4096}, .uint32) else null;
+    const d5_ht_stat = if (use_det5) try scratch.allocTensor(&.{1}, .uint32) else null;
     const moe_y2_f32 = try scratch.allocTensor(&.{ ta, h }, .float32);
     const moe_y2_bf16 = try scratch.allocTensor(&.{ m, h }, .bfloat16);
 
@@ -865,29 +873,69 @@ pub fn executeForwardStep(
                     .floor_s = 1e-20,
                 });
                 try qs.ops.fillU32(dev, pcache, &enc, try viewAs(moe_y2_acc, &.{m * h}, .uint32), 0);
-                try qs.ops.fillU32(dev, pcache, &enc, try viewAs(moe_y2_hi, &.{m * h}, .uint32), 0);
-                try qs.ops.fillU32(dev, pcache, &enc, moe_y2_ovf, 0);
-                try qs.ops.fillU32(dev, pcache, &enc, moe_y2_rovf, 0);
-                enc.memoryBarrierBuffers();
+                if (use_det5) {
+                    try qs.ops.fillU32(dev, pcache, &enc, d5_ovf_cnt.?, 0);
+                    try qs.ops.fillU32(dev, pcache, &enc, d5_ht_key.?, 0);
+                    try qs.ops.fillU32(dev, pcache, &enc, try viewAs(d5_ht_val.?, &.{524288}, .uint32), 0);
+                    try qs.ops.fillU32(dev, pcache, &enc, d5_bloom.?, 0);
+                    try qs.ops.fillU32(dev, pcache, &enc, d5_ht_stat.?, 0);
+                    enc.memoryBarrierBuffers();
 
-                _ = try turbonax.nax_int8.dispatch.encodeMoe(dev, pcache, &enc, .{ .expert_offsets = moe_offs, .token_indices = moe_id_toks }, .{ .x_q = moe_mid_q, .x_scales = moe_mid_s }, w2_spec, .{ .det_i32_scatter = .{
-                    .scatter_indices = moe_toks,
-                    .route_weights = moe_rws,
-                    .y_hi = moe_y2_hi,
-                    .y_ovf = moe_y2_ovf,
-                    .y_row_ovf = moe_y2_rovf,
-                } }, moe_y2_acc, max_m_tiles);
-                enc.memoryBarrierBuffers();
+                    _ = try turbonax.nax_int8.dispatch.encodeMoe(dev, pcache, &enc, .{ .expert_offsets = moe_offs, .token_indices = moe_id_toks }, .{ .x_q = moe_mid_q, .x_scales = moe_mid_s }, w2_spec, .{ .det5_scatter = .{
+                        .scatter_indices = moe_toks,
+                        .route_weights = moe_rws,
+                        .ovf_idx = d5_ovf_idx.?,
+                        .ovf_val = d5_ovf_val.?,
+                        .ovf_cnt = d5_ovf_cnt.?,
+                    } }, moe_y2_acc, max_m_tiles);
+                    enc.memoryBarrierBuffers();
 
-                _ = try turbonax.nax_int8.moe_det_i32.encodeDetI32FinalizeShared(dev, pcache, &enc, .{
-                    .y_acc = try viewAs(moe_y2_acc, &.{ m, h }, .int32),
-                    .y_hi = try viewAs(moe_y2_hi, &.{ m, h }, .int32),
-                    .y_ovf = moe_y2_ovf,
-                    .y_row_ovf = moe_y2_rovf,
-                    .shared = sh_down,
-                    .gate = r_sg,
-                    .y_out = br_out,
-                });
+                    _ = try turbonax.nax_int8.moe_det_i32.encodeDet5HashBuild(dev, pcache, &enc, .{
+                        .ovf_idx = d5_ovf_idx.?,
+                        .ovf_val = d5_ovf_val.?,
+                        .ovf_cnt = d5_ovf_cnt.?,
+                        .ht_key = d5_ht_key.?,
+                        .ht_val = d5_ht_val.?,
+                        .ovf_bloom = d5_bloom.?,
+                        .ht_stat = d5_ht_stat.?,
+                    });
+                    enc.memoryBarrierBuffers();
+
+                    _ = try turbonax.nax_int8.moe_det_i32.encodeDet5FinalizeShared(dev, pcache, &enc, .{
+                        .y_acc = try viewAs(moe_y2_acc, &.{ m, h }, .int32),
+                        .ht_key = d5_ht_key.?,
+                        .ht_val = d5_ht_val.?,
+                        .ovf_bloom = d5_bloom.?,
+                        .ht_stat = d5_ht_stat.?,
+                        .shared = sh_down,
+                        .gate = r_sg,
+                        .y_out = br_out,
+                    });
+                } else {
+                    try qs.ops.fillU32(dev, pcache, &enc, try viewAs(moe_y2_hi, &.{m * h}, .uint32), 0);
+                    try qs.ops.fillU32(dev, pcache, &enc, moe_y2_ovf, 0);
+                    try qs.ops.fillU32(dev, pcache, &enc, moe_y2_rovf, 0);
+                    enc.memoryBarrierBuffers();
+
+                    _ = try turbonax.nax_int8.dispatch.encodeMoe(dev, pcache, &enc, .{ .expert_offsets = moe_offs, .token_indices = moe_id_toks }, .{ .x_q = moe_mid_q, .x_scales = moe_mid_s }, w2_spec, .{ .det_i32_scatter = .{
+                        .scatter_indices = moe_toks,
+                        .route_weights = moe_rws,
+                        .y_hi = moe_y2_hi,
+                        .y_ovf = moe_y2_ovf,
+                        .y_row_ovf = moe_y2_rovf,
+                    } }, moe_y2_acc, max_m_tiles);
+                    enc.memoryBarrierBuffers();
+
+                    _ = try turbonax.nax_int8.moe_det_i32.encodeDetI32FinalizeShared(dev, pcache, &enc, .{
+                        .y_acc = try viewAs(moe_y2_acc, &.{ m, h }, .int32),
+                        .y_hi = try viewAs(moe_y2_hi, &.{ m, h }, .int32),
+                        .y_ovf = moe_y2_ovf,
+                        .y_row_ovf = moe_y2_rovf,
+                        .shared = sh_down,
+                        .gate = r_sg,
+                        .y_out = br_out,
+                    });
+                }
                 telemetry.record(.moe_stage2);
             },
             .bf16, .q4_g64 => {
