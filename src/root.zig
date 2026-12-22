@@ -13,6 +13,12 @@ pub const rope = @import("shared/rope.zig");
 pub const suppress = @import("shared/suppress.zig");
 pub const safetensors_manifest = @import("shared/safetensors_manifest.zig");
 pub const call_telemetry = @import("shared/call_telemetry.zig");
+pub const spec_tree = @import("shared/spec_tree.zig");
+pub const ple_storage = @import("shared/ple_storage.zig");
+
+comptime {
+    _ = vtable.qs_model_vtable_v1;
+}
 
 test {
     _ = route;
@@ -27,4 +33,6 @@ test {
     _ = suppress;
     _ = safetensors_manifest;
     _ = call_telemetry;
+    _ = spec_tree;
+    _ = ple_storage;
 }

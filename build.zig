@@ -16,6 +16,13 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    const lib = b.addLibrary(.{
+        .name = "qwen4",
+        .linkage = .dynamic,
+        .root_module = qwen4_mod,
+    });
+    b.installArtifact(lib);
+
     const test_step = b.step("test", "Run pure-Zig CPU unit tests for qwen4 config, routes, geometry, and recipes");
 
     const unit_tests = b.addTest(.{
@@ -111,4 +118,19 @@ pub fn build(b: *std.Build) void {
     const run_vtable = b.addRunArtifact(vtable_test);
     run_vtable.setCwd(b.path("."));
     test_step.dependOn(&run_vtable.step);
+
+    const spec_ple_test = b.addTest(.{
+        .name = "qwen4-spec-ple-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/spec_ple_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+    });
+    const run_spec_ple = b.addRunArtifact(spec_ple_test);
+    run_spec_ple.setCwd(b.path("."));
+    test_step.dependOn(&run_spec_ple.step);
 }
