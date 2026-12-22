@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Zero-MLX `quicksilver-ai/qwen4` engine lifecycle, dual-route (`hint8` + `oq4e`) opener,
+//! slot manager, and per-layer KGDAG execution descriptor.
+//!
+//! Designed to plug directly into `quickengine`'s `QsModelVtable` C ABI with zero MLX,
+//! zero hidden GPU allocations, and strict fail-closed validation on `options_json`,
+//! `config.json`, pack format, and `memory_budget_bytes`.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const config = @import("config.zig");
+const route = @import("route.zig");
+const kv_cache = @import("kv_cache.zig");
+const routes = @import("routes/root.zig");
+const ple_hash = @import("shared/ple_hash.zig");
+const suppress = @import("shared/suppress.zig");
+const call_telemetry = @import("shared/call_telemetry.zig");
+
+pub const OpenParams = struct {
+    model_dir: []const u8,
+    options_json: []const u8 = "",
+    context_window: u32 = 16384,
+    max_concurrent: u32 = 1,
+    memory_budget_bytes: u64 = 0,
+    eos_token_id: u32 = 151645,
+};
+
+pub const SlotState = struct {
+    in_use: bool = false,
+    req_id: u64 = 0,
+    seq_len: u32 = 0,
+};
+
+pub const ProbeResult = struct {
+    supported: bool,
+    pack_format: route.PackFormat,
+    model_type: []const u8,
+};
+
+pub const OpenError = config.ParseError || route.ParseError || route.ResolveError || routes.types.ValidationError || error{
+    ConfigFileNotFound,
+    ConfigReadFailed,
+    InvalidConcurrency,
+    InvalidContextWindow,
+    InvalidQwen4NgramSize,
+    InvalidQwen4NgramHeads,
+    InvalidQwen4NgramVocab,
+};
+
+pub const SlotError = error{
+    NoFreeSlots,
+    InvalidSlot,
+    InvalidRewindLength,
+};
+
+pub const Engine = struct {
+    allocator: Allocator,
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    summary: routes.types.RouteManifestSummary,
+    context_window: u32,
+    slots: []SlotState,
+    ple_ngram: ?ple_hash.NgramHash,
+    telemetry: call_telemetry.CallTelemetry = .{},
+
+    /// Lightweight discovery probe matching `QsModelVtable.probe`.
+    pub fn probeConfigJson(allocator: Allocator, config_json: []const u8) ProbeResult {
+        const cfg = config.parseConfigJson(allocator, config_json) catch {
+            return .{ .supported = false, .pack_format = .unknown, .model_type = "" };
+        };
+        return .{
+            .supported = cfg.pack_format != .unknown,
+            .pack_format = cfg.pack_format,
+            .model_type = cfg.model_type,
+        };
+    }
+
+    /// Opens a Qwen4 engine from `params.model_dir/config.json`, resolving the execution route
+    /// (`auto`, `hint8`, or `oq4e`) fail-closed and validating total concurrent slot memory budget.
+    pub fn openFromDir(allocator: Allocator, params: OpenParams) OpenError!Engine {
+        if (params.max_concurrent == 0) return error.InvalidConcurrency;
+        if (params.context_window == 0) return error.InvalidContextWindow;
+
+        const opts = try route.parseOptionsJson(allocator, params.options_json);
+
+        const cfg_path = try std.fs.path.join(allocator, &.{ params.model_dir, "config.json" });
+        defer allocator.free(cfg_path);
+
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const cwd = std.Io.Dir.cwd();
+        const cfg_bytes = cwd.readFileAlloc(io, cfg_path, allocator, .limited(2 * 1024 * 1024)) catch |err| switch (err) {
+            error.FileNotFound => return error.ConfigFileNotFound,
+            else => return error.ConfigReadFailed,
+        };
+        defer allocator.free(cfg_bytes);
+
+        const cfg = try config.parseConfigJson(allocator, cfg_bytes);
+        const active_route = try route.resolveRoute(opts.route, cfg.pack_format);
+
+        // Enforce memory budget across ALL concurrent slots, not just 1 slot!
+        const per_slot_budget: u64 = if (params.memory_budget_bytes == 0)
+            0
+        else
+            params.memory_budget_bytes / @as(u64, params.max_concurrent);
+        const summary = try routes.validateAndSummarizeRoute(active_route, cfg, params.context_window, per_slot_budget);
+
+        var ple_ng: ?ple_hash.NgramHash = null;
+        if (cfg.has_ple) {
+            ple_ng = try ple_hash.NgramHash.init(
+                cfg.vocab_size,
+                cfg.ple.ngram_size,
+                cfg.ple.heads_per_ngram,
+                cfg.ple.ngram_vocab_size_base,
+                cfg.ple.divisible_by,
+                cfg.ple.seed,
+                0,
+                params.eos_token_id,
+            );
+        }
+
+        const slots = try allocator.alloc(SlotState, params.max_concurrent);
+        @memset(slots, .{});
+
+        return .{
+            .allocator = allocator,
+            .cfg = cfg,
+            .active_route = active_route,
+            .summary = summary,
+            .context_window = params.context_window,
+            .slots = slots,
+            .ple_ngram = ple_ng,
+        };
+    }
+
+    pub fn close(self: *Engine) void {
+        self.allocator.free(self.slots);
+        self.slots = &.{};
+    }
+
+    pub fn allocSlot(self: *Engine, req_id: u64) SlotError!u32 {
+        for (self.slots, 0..) |*sl, idx| {
+            if (!sl.in_use) {
+                sl.* = .{ .in_use = true, .req_id = req_id, .seq_len = 0 };
+                return @intCast(idx);
+            }
+        }
+        return error.NoFreeSlots;
+    }
+
+    pub fn advanceSlot(self: *Engine, slot: u32, delta_tokens: u32) SlotError!u32 {
+        if (slot >= self.slots.len or !self.slots[slot].in_use) return error.InvalidSlot;
+        const next = self.slots[slot].seq_len + delta_tokens;
+        if (next > self.context_window) return error.InvalidRewindLength;
+        self.slots[slot].seq_len = next;
+        return next;
+    }
+
+    pub fn rewindSlot(self: *Engine, slot: u32, new_len: u32) SlotError!void {
+        if (slot >= self.slots.len or !self.slots[slot].in_use) return error.InvalidSlot;
+        if (new_len > self.slots[slot].seq_len) return error.InvalidRewindLength;
+        self.slots[slot].seq_len = new_len;
+    }
+
+    pub fn freeSlot(self: *Engine, slot: u32) SlotError!void {
+        if (slot >= self.slots.len or !self.slots[slot].in_use) return error.InvalidSlot;
+        self.slots[slot] = .{};
+    }
+
+    pub fn layerPlan(self: *const Engine, layer_idx: u32, is_prefill: bool) routes.types.LayerGraphBinding {
+        return routes.layerPlanForRoute(self.active_route, self.cfg, layer_idx, is_prefill);
+    }
+
+    pub fn isTokenSuppressed(self: *const Engine, token_id: u32) bool {
+        return suppress.isSuppressedOutputToken(token_id, self.cfg.vocab_size);
+    }
+};

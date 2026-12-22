@@ -81,4 +81,19 @@ pub fn build(b: *std.Build) void {
     const run_kernel_audit = b.addRunArtifact(kernel_audit_test);
     run_kernel_audit.setCwd(b.path("."));
     test_step.dependOn(&run_kernel_audit.step);
+
+    const engine_test = b.addTest(.{
+        .name = "qwen4-engine-lifecycle-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/engine_lifecycle_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+    });
+    const run_engine = b.addRunArtifact(engine_test);
+    run_engine.setCwd(b.path("."));
+    test_step.dependOn(&run_engine.step);
 }
