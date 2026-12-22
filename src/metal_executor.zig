@@ -181,18 +181,30 @@ pub const MetalExecutor = struct {
             }
         }
 
-        // Infer exact GDN geometry from loaded weights (supports both 35B and compact synthetic checkpoints)
+        // Infer exact GDN / shared-expert / PLE geometry from loaded weights (supports both 35B and compact synthetic checkpoints)
         var gdn_hv: u32 = @max(cfg.num_attention_heads * 2, 4);
+        var gdn_hk: u32 = @max(gdn_hv / 2, 2);
         var gdn_dk: u32 = @min(cfg.head_dim, 128);
-        var gdn_qkv_dim: u32 = (2 * @max(gdn_hv / 2, 2) + gdn_hv) * gdn_dk;
+        var gdn_qkv_dim: u32 = (2 * gdn_hk + gdn_hv) * gdn_dk;
         var gdn_conv_k: u32 = 4;
+        var sh_inter: u32 = @max(cfg.shared_expert_intermediate_size, cfg.moe_intermediate_size);
+        var ple_emb_dim: u32 = cfg.hidden_size;
         for (weights.layers) |lw| {
+            sh_inter = linearOutDim(lw.moe.shared_gate);
+            if (lw.ple) |pw| {
+                ple_emb_dim = switch (pw.key_proj) {
+                    .bf16 => |w| @intCast(w.shape[1]),
+                    .hint8 => |h8| @intCast(h8.w_q.shape[1]),
+                    .q4_g64 => |q4| @intCast(q4.w_q.shape[1] * 8),
+                };
+            }
             switch (lw.attn) {
                 .linear => |g| {
                     gdn_hv = linearOutDim(g.in_proj_a);
                     const z_dim = linearOutDim(g.in_proj_z);
                     gdn_dk = z_dim / gdn_hv;
                     gdn_qkv_dim = linearOutDim(g.in_proj_qkv);
+                    gdn_hk = (gdn_qkv_dim - z_dim) / (2 * gdn_dk);
                     gdn_conv_k = if (g.conv1d_w.ndim >= 2) @intCast(g.conv1d_w.shape[1]) else 4;
                 },
                 .full => {},
@@ -238,13 +250,51 @@ pub const MetalExecutor = struct {
         var state_arena = try ctx.createArena(@intCast(total_state_bytes));
         errdefer state_arena.deinit();
 
-        const prefill_plan = forward_plan.planStep(cfg, active_route, .prefill, MAX_PREFILL_CHUNK, true) catch return error.InvalidTokenSpan;
-        const verify_plan = forward_plan.planStep(cfg, active_route, .tree_verify, MAX_STEP_TOKENS, true) catch return error.InvalidTokenSpan;
-        const base_scratch = @max(prefill_plan.scratch_bytes, verify_plan.scratch_bytes);
-        const extra_scratch: u64 = 64 * 1024 * 1024;
-        const scratch_bytes = alignUp(base_scratch * 4 + extra_scratch, 4096);
+        const ple_n_heads: u32 = if (ple_ngram_mut) |nh| nh.n_heads else @max(cfg.ple.heads_per_ngram * @max(cfg.ple.ngram_size -| 1, 1), 1);
+        const scratch_bytes = forward_dataflow.computeExecutorScratchBytes(
+            cfg,
+            active_route,
+            context_window,
+            MAX_PREFILL_CHUNK,
+            MAX_STEP_TOKENS,
+            gdn_hv,
+            gdn_hk,
+            gdn_dk,
+            sh_inter,
+            ple_emb_dim,
+            ple_k_size,
+            has_ple_layer,
+            ple_n_heads,
+        );
         var scratch_arena = try ctx.createArena(@intCast(scratch_bytes));
         errdefer scratch_arena.deinit();
+
+        // Startup fail-closed dry-run proof: verify the scratch arena can hold BOTH a full
+        // `MAX_PREFILL_CHUNK` step at full `context_window` (`qsa_pool_blocks`) AND a full
+        // `MAX_STEP_TOKENS` verify/decode step. Refuses cleanly at load (`ArenaOutOfMemory`)
+        // so OOM can never occur on a request that fits the declared context.
+        const prefill_spec: forward_dataflow.StepScratchSpec = .{
+            .cfg = cfg,
+            .active_route = active_route,
+            .regime = .prefill,
+            .tokens_in_step = MAX_PREFILL_CHUNK,
+            .qsa_nb = qsa_pool_blocks,
+            .gdn_hv = gdn_hv,
+            .gdn_hk = gdn_hk,
+            .gdn_dk = gdn_dk,
+            .sh_inter = sh_inter,
+            .ple_emb_dim = ple_emb_dim,
+            .ple_k_size = ple_k_size,
+            .has_ple = has_ple_layer,
+            .ple_n_heads = ple_n_heads,
+            .ple_ngram_size = @max(cfg.ple.ngram_size, 2),
+            .emit_logits = true,
+        };
+        _ = try forward_dataflow.dryRunVerifyScratch(&scratch_arena, prefill_spec);
+        var verify_spec = prefill_spec;
+        verify_spec.regime = .tree_verify;
+        verify_spec.tokens_in_step = MAX_STEP_TOKENS;
+        _ = try forward_dataflow.dryRunVerifyScratch(&scratch_arena, verify_spec);
 
         const slot_states = try allocator.alloc(SlotGpuState, max_concurrent);
         var init_slots: usize = 0;
@@ -429,6 +479,9 @@ pub const MetalExecutor = struct {
         if (slot >= self.slot_states.len) return error.InvalidSlot;
         if (tokens.len == 0) return error.InvalidTokenSpan;
         if (regime != .prefill and tokens.len > MAX_STEP_TOKENS) return error.BatchTooLarge;
+        if (@as(u64, self.slot_states[slot].kv_pos) + @as(u64, tokens.len) > @as(u64, self.context_window)) {
+            return error.ContextOverflow;
+        }
 
         if (regime == .prefill and tokens.len > MAX_PREFILL_CHUNK) {
             var pos: usize = 0;
@@ -496,4 +549,90 @@ pub const MetalExecutor = struct {
 
 test "metal_executor: compiles cleanly and checks non-existent checkpoint dir fail-closed" {
     try std.testing.expect(!MetalExecutor.hasSafetensorsWeights(std.testing.allocator, "/nonexistent-qwen4-dir"));
+}
+
+test "metal_executor: scratch arena sized from (context=32768, chunk=512) holds multi-chunk prefill up to full context and refuses undersized arena at load" {
+    const testing = std.testing;
+    const cfg_json =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":1048576,
+        \\"full_attention_interval":4,"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],"ple_conv_kernel_size":6,
+        \\"ngram_size":5,"heads_per_ngram":4,"num_experts":256,"num_experts_per_tok":8,
+        \\"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        \\"indexer_n_heads":4,"indexer_head_dim":128,"indexer_budget":2048,"indexer_compress_ratio":4},
+        \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
+    ;
+    const cfg = try config.parseConfigJson(testing.allocator, cfg_json);
+    const context_window: u32 = 32768;
+    const qsa_nb: u32 = (context_window + cfg.qsa.compress_ratio - 1) / cfg.qsa.compress_ratio;
+    const gdn_hv: u32 = 32;
+    const gdn_hk: u32 = 16;
+    const gdn_dk: u32 = 128;
+
+    const arena_bytes = forward_dataflow.computeExecutorScratchBytes(
+        cfg,
+        .hint8,
+        context_window,
+        MAX_PREFILL_CHUNK,
+        MAX_STEP_TOKENS,
+        gdn_hv,
+        gdn_hk,
+        gdn_dk,
+        cfg.shared_expert_intermediate_size,
+        cfg.hidden_size,
+        cfg.ple_conv_kernel,
+        cfg.has_ple,
+        16,
+    );
+    // Must exceed 256 MiB for full 35B M=512 + ctx=32768 (regression guard against old ~200 MiB under-sizing).
+    try testing.expect(arena_bytes > 256 * 1024 * 1024);
+
+    // Dry-run every chunk of a 17,725-token prompt AND a full 32,768-token prompt on a real arena.
+    var ctx = qs.Context.init(testing.allocator) catch return error.SkipZigTest;
+    defer ctx.deinit();
+
+    // 1) Undersized arena MUST fail cleanly at startup dry-run with `ArenaOutOfMemory`.
+    var too_small = try ctx.createArena(@intCast(arena_bytes / 2));
+    defer too_small.deinit();
+    const worst_spec: forward_dataflow.StepScratchSpec = .{
+        .cfg = cfg,
+        .active_route = .hint8,
+        .regime = .prefill,
+        .tokens_in_step = MAX_PREFILL_CHUNK,
+        .qsa_nb = qsa_nb,
+        .gdn_hv = gdn_hv,
+        .gdn_hk = gdn_hk,
+        .gdn_dk = gdn_dk,
+        .sh_inter = cfg.shared_expert_intermediate_size,
+        .ple_emb_dim = cfg.hidden_size,
+        .ple_k_size = cfg.ple_conv_kernel,
+        .has_ple = cfg.has_ple,
+        .ple_n_heads = 16,
+        .ple_ngram_size = cfg.ple.ngram_size,
+        .emit_logits = true,
+    };
+    try testing.expectError(error.ArenaOutOfMemory, forward_dataflow.dryRunVerifyScratch(&too_small, worst_spec));
+
+    // 2) Properly sized arena succeeds across ALL chunks of a 17,725-token AND full 32,768-token prompt + verify.
+    var ok_arena = try ctx.createArena(@intCast(arena_bytes));
+    defer ok_arena.deinit();
+    for ([_]u32{ 17725, context_window }) |prompt_len| {
+        var pos: u32 = 0;
+        var chunks: u32 = 0;
+        while (pos < prompt_len) {
+            const chunk_len: u32 = @min(MAX_PREFILL_CHUNK, prompt_len - pos);
+            var sp = worst_spec;
+            sp.tokens_in_step = chunk_len;
+            sp.emit_logits = (pos + chunk_len == prompt_len);
+            const used = try forward_dataflow.dryRunVerifyScratch(&ok_arena, sp);
+            try testing.expect(used <= arena_bytes);
+            pos += chunk_len;
+            chunks += 1;
+        }
+        try testing.expect(chunks > 1);
+    }
+    var ver_spec = worst_spec;
+    ver_spec.regime = .tree_verify;
+    ver_spec.tokens_in_step = MAX_STEP_TOKENS;
+    _ = try forward_dataflow.dryRunVerifyScratch(&ok_arena, ver_spec);
 }

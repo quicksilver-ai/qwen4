@@ -24,11 +24,21 @@ metal/default.yaml                      (Apple Silicon base: context=16384, max_
 
 ### Usage
 
+From a local checkout (built with `zig build -Doptimize=ReleaseFast install`):
+
+```bash
+zig build -Doptimize=ReleaseFast install
+qsrv recipe show --engine ./zig-out/lib/libqwen4.dylib
+qsrv recipe show --engine ./zig-out/lib/libqwen4.dylib --variant hint8
+qsrv recipe show --engine ./zig-out/lib/libqwen4.dylib --variant oq4e
+qsrv --engine ./zig-out/lib/libqwen4.dylib --model /path/to/Qwen4-35B-A3B-HINT4L
+qsrv --engine ./zig-out/lib/libqwen4.dylib --model /path/to/Qwen4-35B-A3B-oQ4e-mtp
+```
+
+When installed into a QuickPack (`qpk`) project store (`qpk install --frozen && qpk verify`), the short engine name `--engine qwen4` resolves the installed dylib and its bundled `recipes/metal/` directory:
+
 ```bash
 qpk install --frozen && qpk verify
 qsrv recipe show --engine qwen4
-qsrv recipe show --engine qwen4 --variant hint8
-qsrv recipe show --engine qwen4 --variant oq4e
 qsrv --engine qwen4 --model /path/to/Qwen4-35B-A3B-HINT4L
-qsrv --engine qwen4 --model /path/to/Qwen4-35B-A3B-oQ4e-mtp
 ```

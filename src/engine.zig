@@ -94,7 +94,17 @@ pub const Engine = struct {
         };
         defer allocator.free(cfg_bytes);
 
-        const cfg = try config.parseConfigJson(allocator, cfg_bytes);
+        var cfg = try config.parseConfigJson(allocator, cfg_bytes);
+
+        // Merge optional `generation_config.json` `eos_token_id` into the stop set ONLY
+        // (preserving `cfg.ngram_eos` from `config.json` for PLE n-gram hashing).
+        const gen_cfg_path = try std.fs.path.join(allocator, &.{ params.model_dir, "generation_config.json" });
+        defer allocator.free(gen_cfg_path);
+        if (cwd.readFileAlloc(io, gen_cfg_path, allocator, .limited(256 * 1024))) |gen_bytes| {
+            defer allocator.free(gen_bytes);
+            config.mergeGenerationConfigJson(allocator, &cfg, gen_bytes) catch {};
+        } else |_| {}
+
         const active_route = try route.resolveRoute(opts.route, cfg.pack_format);
 
         // Enforce memory budget across ALL concurrent slots, not just 1 slot!
@@ -174,3 +184,41 @@ pub const Engine = struct {
         return suppress.isSuppressedOutputToken(token_id, self.cfg.vocab_size);
     }
 };
+
+test "engine: openFromDir loads generation_config.json EOS stop id while keeping ngram_eos unchanged" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cfg_json =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"eos_token_id":248044,
+        \\"ple_layer_ids":[2],"ngram_size":5,"heads_per_ngram":4,"ngram_vocab_size_base":65536},
+        \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
+    ;
+    const gen_json = "{\"eos_token_id\":[248046,248044]}";
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+    try tmp.dir.writeFile(io, .{ .sub_path = "generation_config.json", .data = gen_json });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPathFile(io, ".", &path_buf);
+    const dir_path = path_buf[0..dir_len];
+
+    var eng = try Engine.openFromDir(testing.allocator, .{
+        .model_dir = dir_path,
+        .options_json = "",
+        .context_window = 32768,
+        .max_concurrent = 1,
+        .memory_budget_bytes = 0,
+    });
+    defer eng.close();
+
+    // Stop set MUST contain BOTH 248044 (config.json) and 248046 (<|im_end|> from generation_config.json).
+    try testing.expect(eng.cfg.isEos(248044));
+    try testing.expect(eng.cfg.isEos(248046));
+    // PLE n-gram EOS MUST remain 248044 (from text_config), NEVER overwritten by generation_config.json!
+    try testing.expectEqual(@as(u32, 248044), eng.cfg.ngram_eos);
+    try testing.expectEqual(@as(u32, 248044), eng.ple_ngram.?.eos);
+}

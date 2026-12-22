@@ -319,6 +319,326 @@ pub fn encodeHcWrite(
     enc.memoryBarrierBuffers();
 }
 
+pub const StepScratchSpec = struct {
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    regime: forward_plan.ExecRegime,
+    tokens_in_step: u32,
+    qsa_nb: u32,
+    gdn_hv: u32,
+    gdn_hk: u32,
+    gdn_dk: u32,
+    sh_inter: u32,
+    ple_emb_dim: u32,
+    ple_k_size: u32,
+    has_ple: bool,
+    ple_n_heads: u32,
+    ple_ngram_size: u32,
+    emit_logits: bool,
+};
+
+fn alignUp4096(v: u64) u64 {
+    return (v + 4095) & ~@as(u64, 4095);
+}
+
+fn linearScratchBytes(m: u64, dim: u64) u64 {
+    return alignUp4096(m * dim * 2) +
+        alignUp4096(m * dim) +
+        alignUp4096(@max(dim / 256, 1) * m * 4);
+}
+
+/// Single-source-of-truth exact page-aligned scratch byte count for `executeForwardStep`.
+/// Every `scratch.allocTensor` in `executeForwardStep` (all hoisted BEFORE the layer loop!)
+/// is accounted for 1:1 here, including context-dependent `qsa_scores [M, qsa_nb] f32` and
+/// `DET_I32=5` overflow/hash tables when `tokens_in_step >= 512`.
+pub fn exactStepScratchBytes(spec: StepScratchSpec) u64 {
+    const m: u64 = spec.tokens_in_step;
+    const h: u64 = spec.cfg.hidden_size;
+    const hc: u64 = @max(@as(u64, spec.cfg.hc_count), 1);
+    const kh: u64 = hc * h;
+    const lr: u64 = spec.cfg.hc_lowrank;
+    const vocab: u64 = spec.cfg.vocab_size;
+    const topk: u64 = spec.cfg.num_experts_per_tok;
+    const num_e: u64 = spec.cfg.num_experts;
+    const i_moe: u64 = spec.cfg.moe_intermediate_size;
+    const ta: u64 = m * topk;
+
+    const hq: u64 = spec.cfg.num_attention_heads;
+    const hkv: u64 = spec.cfg.num_key_value_heads;
+    const hd: u64 = spec.cfg.head_dim;
+    const q_tot: u64 = hq * hd;
+    const kv_tot: u64 = hkv * hd;
+    const qkv_dim: u64 = (2 * @as(u64, spec.gdn_hk) + @as(u64, spec.gdn_hv)) * @as(u64, spec.gdn_dk);
+    const val_dim: u64 = @as(u64, spec.gdn_hv) * @as(u64, spec.gdn_dk);
+
+    const qsa_nh: u64 = @max(@as(u64, spec.cfg.qsa.n_heads), 1);
+    const qsa_hd: u64 = @max(@as(u64, spec.cfg.qsa.head_dim), 128);
+    const qsa_qk_dim: u64 = (qsa_nh + 1) * qsa_hd;
+    const qsa_q_dim: u64 = qsa_nh * qsa_hd;
+    const qsa_blk_sz: u64 = @max(@as(u64, spec.cfg.qsa.compress_ratio), 1);
+    const qsa_nb: u64 = @max(@as(u64, spec.qsa_nb), 16);
+    const qsa_max_cat: u64 = qsa_blk_sz + m;
+    const qsa_max_new_blks: u64 = @max(qsa_max_cat / qsa_blk_sz, 1);
+    const qsa_k_sel: u64 = @min(@max(@as(u64, spec.cfg.qsa.budget) / qsa_blk_sz, 1), qsa_nb);
+    const qsa_dec_splits: u64 = turbonax.attn.bf16.QSA_DECODE_MERGE_NS;
+
+    var total: u64 = 0;
+
+    // 1. Core streams (`h_a`, `h_b`, `mixed`, `inj`, `br_out`)
+    total += 2 * alignUp4096(m * kh * 2);
+    total += 2 * alignUp4096(m * h * 2);
+    total += alignUp4096(m * hc * 2);
+
+    // 2. Shared linear activation scratch (`h`, `kh`, `lr`, `gdn`, `attn`, `sh`)
+    total += linearScratchBytes(m, h);
+    total += linearScratchBytes(m, kh);
+    total += linearScratchBytes(m, lr);
+    total += linearScratchBytes(m, val_dim);
+    total += linearScratchBytes(m, q_tot);
+    total += linearScratchBytes(m, spec.sh_inter);
+
+    // 3. HC scratch (`ones_lr`, `two_s`, `n4_unit`, `n4`, `down`, `act`, `up`, `mix`, `prod`, `raw_inj`, `sig_inj`, `add4`)
+    total += 5 * alignUp4096(m * kh * 2);
+    total += 3 * alignUp4096(m * lr * 2);
+    total += alignUp4096(m * kh * 2);
+    total += 2 * alignUp4096(m * hc * 2);
+    total += alignUp4096(2);
+
+    // 4. GDN scratch
+    total += alignUp4096(m * qkv_dim * 2);
+    total += 2 * alignUp4096(m * val_dim * 2);
+    total += 2 * alignUp4096(m * @as(u64, spec.gdn_hv) * 2);
+    total += 2 * alignUp4096(m * @as(u64, spec.gdn_hk) * @as(u64, spec.gdn_dk) * 2);
+    total += 2 * alignUp4096(m * @as(u64, spec.gdn_hv) * @as(u64, spec.gdn_dk) * 2);
+    total += 2 * alignUp4096(m * @as(u64, spec.gdn_hv) * 4);
+
+    // 5. Full-Attention + QSA scratch (including hoisted `v_contig` and `sig_g`)
+    total += alignUp4096(m * q_tot * 2 * 2); // attn_q_full
+    total += 8 * alignUp4096(m * q_tot * 2); // q_raw, q_gate, q_norm, q_rot, sdpa, mhd, gated, sig_g
+    total += 5 * alignUp4096(m * kv_tot * 2); // k_raw, k_norm, k_rot, v_raw, v_contig
+    total += alignUp4096(m * qsa_qk_dim * 2);
+    total += 3 * alignUp4096(m * qsa_q_dim * 2);
+    total += alignUp4096(m * qsa_hd * 2);
+    total += alignUp4096(qsa_max_cat * qsa_hd * 2);
+    total += alignUp4096(qsa_max_new_blks * qsa_blk_sz * qsa_hd * 4);
+    total += alignUp4096(qsa_max_new_blks * qsa_hd * 4);
+    total += 3 * alignUp4096(qsa_max_new_blks * qsa_hd * 2);
+    total += alignUp4096(m * qsa_nb * 4);
+    total += alignUp4096(m * qsa_k_sel * 4);
+    total += alignUp4096(hq * qsa_dec_splits * hd * 4);
+    total += alignUp4096(hq * qsa_dec_splits * 2 * 4);
+
+    // 6. MoE + Shared Expert scratch
+    const sc_elem_b: u64 = if (spec.active_route == .hint8) 2 else 4;
+    total += 4 * alignUp4096(ta * 4); // r_inds, moe_toks, moe_id_toks, moe_rws
+    total += alignUp4096(ta * sc_elem_b);
+    total += alignUp4096(m * sc_elem_b);
+    total += alignUp4096((num_e + 1) * 4);
+    total += alignUp4096(ta * i_moe * 2 * 2); // moe_y1
+    total += 3 * alignUp4096(ta * i_moe * 2); // moe_g, moe_u, moe_mid
+    total += alignUp4096(ta * i_moe); // moe_mid_q
+    total += alignUp4096(@max(i_moe / 256, 1) * ta * 4); // moe_mid_s
+    total += 3 * alignUp4096(ta * h * 4); // moe_y2_acc, moe_y2_hi, moe_y2_f32
+    total += alignUp4096(4); // moe_y2_ovf
+    total += alignUp4096(((ta + 31) / 32) * 4); // moe_y2_rovf
+    if (spec.tokens_in_step >= 512) {
+        total += 2 * alignUp4096(262144 * 4); // d5_ovf_idx, d5_ovf_val
+        total += 2 * alignUp4096(524288 * 4); // d5_ht_key, d5_ht_val
+        total += alignUp4096(4096 * 4); // d5_bloom
+        total += 2 * alignUp4096(4); // d5_ovf_cnt, d5_ht_stat
+    }
+    total += 3 * alignUp4096(m * h * 2); // moe_y2_bf16, sh_down, sh_gated
+    total += 3 * alignUp4096(m * @as(u64, spec.sh_inter) * 2); // sh_g, sh_u, sh_act
+    total += alignUp4096(m * 2); // sg_sig_bf16
+    total += alignUp4096(m * 4); // sg_sig_f32
+
+    // 7. PLE scratch (hoisted before layer loop)
+    if (spec.has_ple) {
+        const nsz: u64 = @max(@as(u64, spec.ple_ngram_size), 2);
+        const nh: u64 = @max(@as(u64, spec.ple_n_heads), 1);
+        const emb_d: u64 = @max(@as(u64, spec.ple_emb_dim), h);
+        const ple_hd: u64 = @max(emb_d / nh, 1);
+        total += alignUp4096(m * nsz * 4); // ple_toks
+        total += alignUp4096(80 * 8); // ple_params
+        total += alignUp4096(m * nh * ple_hd * 2); // ple_out
+        if (emb_d != h) total += linearScratchBytes(m, emb_d);
+        const state_len: u64 = @max((@as(u64, spec.ple_k_size) -| 1) * nsz, 1);
+        total += 2 * alignUp4096(state_len * kh * 2); // ple_conv_next + optional ple_zero_state
+    }
+
+    // 8. Logits scratch
+    if (spec.emit_logits) {
+        const lm_rows: u64 = if (spec.regime == .prefill) 1 else m;
+        total += alignUp4096(lm_rows * vocab * 2);
+    }
+
+    return total;
+}
+
+/// Computes the exact executor scratch arena capacity (bytes) needed to execute ANY request up to
+/// `context_window` with prefill chunk `max_prefill_chunk` and decode/verify batch `max_step_tokens`.
+pub fn computeExecutorScratchBytes(
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    context_window: u32,
+    max_prefill_chunk: u32,
+    max_step_tokens: u32,
+    gdn_hv: u32,
+    gdn_hk: u32,
+    gdn_dk: u32,
+    sh_inter: u32,
+    ple_emb_dim: u32,
+    ple_k_size: u32,
+    has_ple: bool,
+    ple_n_heads: u32,
+) u64 {
+    const kv_cap: u32 = @max(context_window, max_prefill_chunk);
+    const qsa_blk_sz: u32 = @max(cfg.qsa.compress_ratio, 1);
+    const qsa_nb: u32 = @max((kv_cap + qsa_blk_sz - 1) / qsa_blk_sz, 16);
+    const base_spec: StepScratchSpec = .{
+        .cfg = cfg,
+        .active_route = active_route,
+        .regime = .prefill,
+        .tokens_in_step = max_prefill_chunk,
+        .qsa_nb = qsa_nb,
+        .gdn_hv = gdn_hv,
+        .gdn_hk = gdn_hk,
+        .gdn_dk = gdn_dk,
+        .sh_inter = sh_inter,
+        .ple_emb_dim = ple_emb_dim,
+        .ple_k_size = ple_k_size,
+        .has_ple = has_ple,
+        .ple_n_heads = ple_n_heads,
+        .ple_ngram_size = @max(cfg.ple.ngram_size, 2),
+        .emit_logits = true,
+    };
+    const prefill_bytes = exactStepScratchBytes(base_spec);
+    var verify_spec = base_spec;
+    verify_spec.regime = .tree_verify;
+    verify_spec.tokens_in_step = max_step_tokens;
+    const verify_bytes = exactStepScratchBytes(verify_spec);
+    return alignUp4096(@max(prefill_bytes, verify_bytes) + 16 * 1024 * 1024);
+}
+
+/// Startup dry-run proof: allocates the exact worst-case tensor set for `spec` inside `scratch`
+/// and resets `scratch` afterward so `ArenaOutOfMemory` can NEVER happen on a request fitting
+/// the declared `context_window`.
+pub fn dryRunVerifyScratch(scratch: *qs.Arena, spec: StepScratchSpec) qs.Error!u64 {
+    try scratch.reset();
+    const required = exactStepScratchBytes(spec);
+    if (required > scratch.capacity()) return error.ArenaOutOfMemory;
+    const m: i32 = @intCast(spec.tokens_in_step);
+    const h: i32 = @intCast(spec.cfg.hidden_size);
+    const hc: i32 = @intCast(@max(spec.cfg.hc_count, 1));
+    const kh: i32 = hc * h;
+    const lr: i32 = @intCast(spec.cfg.hc_lowrank);
+    const ta: i32 = @intCast(spec.tokens_in_step * spec.cfg.num_experts_per_tok);
+    const i_moe: i32 = @intCast(spec.cfg.moe_intermediate_size);
+    const q_tot: i32 = @intCast(spec.cfg.num_attention_heads * spec.cfg.head_dim);
+    const kv_tot: i32 = @intCast(spec.cfg.num_key_value_heads * spec.cfg.head_dim);
+    const qkv_dim: i32 = @intCast((2 * spec.gdn_hk + spec.gdn_hv) * spec.gdn_dk);
+    const val_dim: i32 = @intCast(spec.gdn_hv * spec.gdn_dk);
+    const qsa_nb: i32 = @intCast(@max(spec.qsa_nb, 16));
+    const qsa_blk_sz: u32 = @max(spec.cfg.qsa.compress_ratio, 1);
+    const qsa_hd: u32 = @max(spec.cfg.qsa.head_dim, 128);
+    const qsa_nh: u32 = @max(spec.cfg.qsa.n_heads, 1);
+    const qsa_max_cat: u32 = qsa_blk_sz + spec.tokens_in_step;
+    const qsa_max_new: u32 = @max(qsa_max_cat / qsa_blk_sz, 1);
+    const qsa_k_sel: i32 = @intCast(@min(@max(spec.cfg.qsa.budget / qsa_blk_sz, 1), @as(u32, @intCast(qsa_nb))));
+    const qsa_splits: u32 = turbonax.attn.bf16.QSA_DECODE_MERGE_NS;
+
+    _ = try scratch.allocTensor(&.{ m, hc, h }, .bfloat16);
+    _ = try scratch.allocTensor(&.{ m, hc, h }, .bfloat16);
+    _ = try scratch.allocTensor(&.{ m, h }, .bfloat16);
+    _ = try scratch.allocTensor(&.{ m, hc }, .bfloat16);
+    _ = try scratch.allocTensor(&.{ m, h }, .bfloat16);
+
+    for ([_]i32{ h, kh, lr, val_dim, q_tot, @intCast(spec.sh_inter) }) |d| {
+        _ = try scratch.allocTensor(&.{ m, d }, .bfloat16);
+        _ = try scratch.allocTensor(&.{ m, d }, .int8);
+        _ = try scratch.allocTensor(&.{ @max(@divTrunc(d, 256), 1), m }, .float32);
+    }
+
+    for (0..5) |_| _ = try scratch.allocTensor(&.{ m, hc, h }, .bfloat16);
+    for (0..3) |_| _ = try scratch.allocTensor(&.{ m, lr }, .bfloat16);
+    _ = try scratch.allocTensor(&.{ m, kh }, .bfloat16);
+    for (0..2) |_| _ = try scratch.allocTensor(&.{ m, hc }, .bfloat16);
+    _ = try scratch.allocTensor(&.{1}, .bfloat16);
+
+    _ = try scratch.allocTensor(&.{ m, qkv_dim }, .bfloat16);
+    for (0..2) |_| _ = try scratch.allocTensor(&.{ m, val_dim }, .bfloat16);
+    for (0..2) |_| _ = try scratch.allocTensor(&.{ m, @intCast(spec.gdn_hv) }, .bfloat16);
+    for (0..2) |_| _ = try scratch.allocTensor(&.{ 1, m, @intCast(spec.gdn_hk), @intCast(spec.gdn_dk) }, .bfloat16);
+    for (0..2) |_| _ = try scratch.allocTensor(&.{ 1, m, @intCast(spec.gdn_hv), @intCast(spec.gdn_dk) }, .bfloat16);
+    for (0..2) |_| _ = try scratch.allocTensor(&.{ 1, m, @intCast(spec.gdn_hv) }, .float32);
+
+    _ = try scratch.allocTensor(&.{ m, q_tot * 2 }, .bfloat16);
+    for (0..8) |_| _ = try scratch.allocTensor(&.{ m, q_tot }, .bfloat16);
+    for (0..5) |_| _ = try scratch.allocTensor(&.{ m, kv_tot }, .bfloat16);
+    _ = try scratch.allocTensor(&.{ m, @intCast((qsa_nh + 1) * qsa_hd) }, .bfloat16);
+    for (0..3) |_| _ = try scratch.allocTensor(&.{ m, @intCast(qsa_nh * qsa_hd) }, .bfloat16);
+    _ = try scratch.allocTensor(&.{ m, @intCast(qsa_hd) }, .bfloat16);
+    _ = try scratch.allocTensor(&.{ @intCast(qsa_max_cat), @intCast(qsa_hd) }, .bfloat16);
+    _ = try scratch.allocTensor(&.{ @intCast(qsa_max_new), @intCast(qsa_blk_sz), @intCast(qsa_hd) }, .float32);
+    _ = try scratch.allocTensor(&.{ @intCast(qsa_max_new), @intCast(qsa_hd) }, .float32);
+    for (0..3) |_| _ = try scratch.allocTensor(&.{ @intCast(qsa_max_new), @intCast(qsa_hd) }, .bfloat16);
+    _ = try scratch.allocTensor(&.{ m, qsa_nb }, .float32);
+    _ = try scratch.allocTensor(&.{ m, qsa_k_sel }, .int32);
+    _ = try scratch.allocTensor(&.{ @intCast(spec.cfg.num_attention_heads), @intCast(qsa_splits), @intCast(spec.cfg.head_dim) }, .float32);
+    _ = try scratch.allocTensor(&.{ @intCast(spec.cfg.num_attention_heads), @intCast(qsa_splits), 2 }, .float32);
+
+    for (0..4) |_| _ = try scratch.allocTensor(&.{ta}, .uint32);
+    _ = try scratch.allocTensor(&.{ta}, if (spec.active_route == .hint8) .bfloat16 else .float32);
+    _ = try scratch.allocTensor(&.{m}, if (spec.active_route == .hint8) .bfloat16 else .float32);
+    _ = try scratch.allocTensor(&.{@intCast(spec.cfg.num_experts + 1)}, .uint32);
+    _ = try scratch.allocTensor(&.{ ta, i_moe * 2 }, .bfloat16);
+    for (0..3) |_| _ = try scratch.allocTensor(&.{ ta, i_moe }, .bfloat16);
+    _ = try scratch.allocTensor(&.{ ta, i_moe }, .int8);
+    _ = try scratch.allocTensor(&.{ @max(@divTrunc(i_moe, 256), 1), ta }, .float32);
+    for (0..3) |_| _ = try scratch.allocTensor(&.{ ta, h }, .int32);
+    _ = try scratch.allocTensor(&.{1}, .uint32);
+    _ = try scratch.allocTensor(&.{@intCast((@as(u32, @intCast(ta)) + 31) / 32)}, .uint32);
+    if (spec.tokens_in_step >= 512) {
+        _ = try scratch.allocTensor(&.{262144}, .uint32);
+        _ = try scratch.allocTensor(&.{262144}, .int32);
+        _ = try scratch.allocTensor(&.{1}, .uint32);
+        _ = try scratch.allocTensor(&.{524288}, .uint32);
+        _ = try scratch.allocTensor(&.{524288}, .int32);
+        _ = try scratch.allocTensor(&.{4096}, .uint32);
+        _ = try scratch.allocTensor(&.{1}, .uint32);
+    }
+    for (0..3) |_| _ = try scratch.allocTensor(&.{ m, h }, .bfloat16);
+    for (0..3) |_| _ = try scratch.allocTensor(&.{ m, @intCast(spec.sh_inter) }, .bfloat16);
+    _ = try scratch.allocTensor(&.{m}, .bfloat16);
+    _ = try scratch.allocTensor(&.{m}, .float32);
+
+    if (spec.has_ple) {
+        const nsz: i32 = @intCast(@max(spec.ple_ngram_size, 2));
+        const nh: i32 = @intCast(@max(spec.ple_n_heads, 1));
+        const emb_d: i32 = @intCast(@max(spec.ple_emb_dim, spec.cfg.hidden_size));
+        const ple_hd: i32 = @max(@divTrunc(emb_d, nh), 1);
+        _ = try scratch.allocTensor(&.{ m, nsz }, .uint32);
+        _ = try scratch.allocTensor(&.{80}, .int64);
+        _ = try scratch.allocTensor(&.{ m, nh, ple_hd }, .bfloat16);
+        if (emb_d != h) {
+            _ = try scratch.allocTensor(&.{ m, emb_d }, .bfloat16);
+            _ = try scratch.allocTensor(&.{ m, emb_d }, .int8);
+            _ = try scratch.allocTensor(&.{ @max(@divTrunc(emb_d, 256), 1), m }, .float32);
+        }
+        const st_len: i32 = @intCast(@max((spec.ple_k_size -| 1) * @max(spec.ple_ngram_size, 1), 1));
+        _ = try scratch.allocTensor(&.{ 1, st_len, kh }, .bfloat16);
+        _ = try scratch.allocTensor(&.{ 1, st_len, kh }, .bfloat16);
+    }
+    if (spec.emit_logits) {
+        const lm_rows: i32 = if (spec.regime == .prefill) 1 else m;
+        _ = try scratch.allocTensor(&.{ lm_rows, @intCast(spec.cfg.vocab_size) }, .bfloat16);
+    }
+
+    const used: u64 = scratch.offset;
+    try scratch.reset();
+    return used;
+}
+
 /// Executes a complete, real mathematical single-CommandBuffer (`cmd_bufs == 1`, `drains == 0`)
 /// forward step for `tokens` on `slot_state`, writing exact F32 logits into `slot_state.logits_f32`
 /// (when `emit_logits == true`), updating persistent GDN/conv/KV/QSA states, and enforcing
@@ -484,6 +804,9 @@ pub fn executeForwardStep(
     const attn_sdpa = try scratch.allocTensor(&.{ 1, @intCast(hq), m, @intCast(hd) }, .bfloat16);
     const attn_mhd = try scratch.allocTensor(&.{ m, @intCast(hq), @intCast(hd) }, .bfloat16);
     const attn_gated = try scratch.allocTensor(&.{ m, q_tot }, .bfloat16);
+    // Hoisted out of the layer loop so per-step scratch is strictly O(1) in `num_hidden_layers`.
+    const attn_v_contig = try scratch.allocTensor(&.{ 1, @intCast(hkv), m, @intCast(hd) }, .bfloat16);
+    const attn_sig_g = try scratch.allocTensor(&.{ m, q_tot }, .bfloat16);
     const lin_sc_attn: linear_dispatch.LinearScratch = .{
         .rot_bf16 = try scratch.allocTensor(&.{ m, q_tot }, .bfloat16),
         .quant_i8 = try scratch.allocTensor(&.{ m, q_tot }, .int8),
@@ -564,12 +887,35 @@ pub fn executeForwardStep(
     var ple_prev_updated = false;
     var ple_next_prev_toks: [8]u32 = slot_state.ple_prev_toks;
     var ple_emb_dim_i32: i32 = h;
+    var ple_k_size_u32: u32 = @max(cfg.ple_conv_kernel, 2);
+    var has_ple_layer = false;
     for (weights.layers) |lw| {
         if (lw.ple) |pw| {
+            has_ple_layer = true;
             ple_emb_dim_i32 = linearInDim(pw.key_proj);
+            ple_k_size_u32 = @intCast(pw.conv_w.shape[1]);
             break;
         }
     }
+    const lin_sc_ple_hoisted: linear_dispatch.LinearScratch = if (has_ple_layer and ple_emb_dim_i32 != h)
+        .{
+            .rot_bf16 = try scratch.allocTensor(&.{ m, ple_emb_dim_i32 }, .bfloat16),
+            .quant_i8 = try scratch.allocTensor(&.{ m, ple_emb_dim_i32 }, .int8),
+            .quant_s = try scratch.allocTensor(&.{ @max(@divTrunc(ple_emb_dim_i32, 256), 1), m }, .float32),
+        }
+    else
+        lin_sc_h;
+    const ple_dilation_hoisted: u32 = @max(cfg.ple.ngram_size, 1);
+    const ple_state_len_hoisted: i32 = @intCast(@max((ple_k_size_u32 -| 1) * ple_dilation_hoisted, 1));
+    const ple_conv_next_hoisted: ?qs.Tensor = if (has_ple_layer)
+        try scratch.allocTensor(&.{ 1, ple_state_len_hoisted, kh }, .bfloat16)
+    else
+        null;
+    const ple_zero_state_hoisted: ?qs.Tensor = if (has_ple_layer and slot_state.ple_conv_state == null) blk_pz: {
+        const z = try scratch.allocTensor(&.{ 1, ple_state_len_hoisted, kh }, .bfloat16);
+        @memset(z.hostSlice(u16).?, 0);
+        break :blk_pz z;
+    } else null;
     if (active_ple_bind == null and cfg.has_ple and weights.ple_table != null and ple_ngram != null) {
         const nh = ple_ngram.?;
         const n_heads = nh.n_heads;
@@ -670,15 +1016,7 @@ pub fn executeForwardStep(
         // 0. Exact Layer-`ple_layer_idx` PLE injection (zero-MLX, single-CB) right BEFORE pre-attention HC read
         if (lw.ple) |pw| {
             if (ple_emb_opt) |ple_emb| {
-                const emb_dim = ple_emb.shape[1];
-                const lin_sc_ple: linear_dispatch.LinearScratch = if (emb_dim == h)
-                    lin_sc_h
-                else
-                    .{
-                        .rot_bf16 = try scratch.allocTensor(&.{ m, emb_dim }, .bfloat16),
-                        .quant_i8 = try scratch.allocTensor(&.{ m, emb_dim }, .int8),
-                        .quant_s = try scratch.allocTensor(&.{ @max(@divTrunc(emb_dim, 256), 1), m }, .float32),
-                    };
+                const lin_sc_ple = lin_sc_ple_hoisted;
                 var ple_emb_cache: linear_dispatch.ActCache = .{};
                 // 1) key_raw = emb @ key_proj^T [m, hc*h], val = emb @ value_proj^T [m, h]
                 try linear_dispatch.encodeLinear(dev, pcache, &enc, ple_emb, pw.key_proj, hc_sc.up, &ple_emb_cache, lin_sc_ple);
@@ -709,17 +1047,12 @@ pub fn executeForwardStep(
                 try encodeHcGroupNorm(dev, pcache, &enc, hc_sc.mix, pw.norm_conv, cfg.rms_norm_eps, hc_sc.n4_unit, hc_sc.prod);
 
                 // 6) Dilated causal depthwise Conv1D + SiLU + residual combine (`h_nxt = h_cur + gv + silu(conv(gvn))`)
-                const k_size: u32 = @intCast(pw.conv_w.shape[1]);
-                const ple_dilation: u32 = @max(cfg.ple.ngram_size, 1);
-                const state_len: i32 = @intCast(@max((k_size -| 1) * ple_dilation, 1));
-                const ple_conv_next = try scratch.allocTensor(&.{ 1, state_len, kh }, .bfloat16);
+                const ple_dilation: u32 = ple_dilation_hoisted;
+                const ple_conv_next = ple_conv_next_hoisted.?;
                 const ple_prev_state: qs.Tensor = if (slot_state.ple_conv_state) |pcs|
                     pcs
-                else blk_z: {
-                    const z = try scratch.allocTensor(&.{ 1, state_len, kh }, .bfloat16);
-                    @memset(z.hostSlice(u16).?, 0);
-                    break :blk_z z;
-                };
+                else
+                    ple_zero_state_hoisted.?;
                 const has_prev = slot_state.ple_conv_state != null and slot_state.ple_conv_valid;
 
                 _ = try turbonax.qwen4.shared.encodePleConv(dev, pcache, &enc, .{
@@ -874,10 +1207,9 @@ pub fn executeForwardStep(
             // Append K+V into persistent per-slot cache at `slot_state.kv_pos`
             const kv_k_dst = slot_state.kv_k_caches[full_idx];
             const kv_v_dst = slot_state.kv_v_caches[full_idx];
-            const v_contig = try scratch.allocTensor(&.{ 1, @intCast(hkv), m, @intCast(hd) }, .bfloat16);
-            try qs.ops.copyStrided(dev, pcache, &enc, v_bhsd, v_contig);
+            try qs.ops.copyStrided(dev, pcache, &enc, v_bhsd, attn_v_contig);
             enc.memoryBarrierBuffers();
-            try qs.ops.kvAppendPairBf16(dev, pcache, &enc, attn_k_rot, v_contig, kv_k_dst, kv_v_dst, slot_state.kv_pos);
+            try qs.ops.kvAppendPairBf16(dev, pcache, &enc, attn_k_rot, attn_v_contig, kv_k_dst, kv_v_dst, slot_state.kv_pos);
             telemetry.record(.kv_append);
             enc.memoryBarrierBuffers();
 
@@ -1076,10 +1408,9 @@ pub fn executeForwardStep(
                 try linear_dispatch.encodeLinear(dev, pcache, &enc, attn_gated, f.o_proj, br_out, &o_cache, lin_sc_attn);
                 if (f.o_proj == .q4_g64 and m_u32 <= 16) telemetry.record(.q4_row_inv);
             } else {
-                const sig_g = try scratch.allocTensor(&.{ m, q_tot }, .bfloat16);
-                try qs.ops.sigmoid(dev, pcache, &enc, gate_2d, sig_g);
+                try qs.ops.sigmoid(dev, pcache, &enc, gate_2d, attn_sig_g);
                 enc.memoryBarrierBuffers();
-                try qs.ops.elemwiseBf16(dev, pcache, &enc, attn_2d, sig_g, attn_gated, .mul);
+                try qs.ops.elemwiseBf16(dev, pcache, &enc, attn_2d, attn_sig_g, attn_gated, .mul);
                 enc.memoryBarrierBuffers();
                 var o_cache: linear_dispatch.ActCache = .{};
                 try linear_dispatch.encodeLinear(dev, pcache, &enc, attn_gated, f.o_proj, br_out, &o_cache, lin_sc_attn);

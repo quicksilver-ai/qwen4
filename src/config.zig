@@ -115,6 +115,11 @@ pub const Config = struct {
         }
     }
 
+    pub fn isEos(self: *const Config, id: u32) bool {
+        if (self.num_eos_tokens == 0) return id == self.ngram_eos;
+        return std.mem.indexOfScalar(u32, self.eos_token_ids[0..self.num_eos_tokens], id) != null;
+    }
+
     pub fn isMoe(self: Config) bool {
         return self.num_experts > 0 and self.num_experts_per_tok > 0;
     }
@@ -371,6 +376,33 @@ pub fn parseConfigJson(allocator: Allocator, raw: []const u8) ParseError!Config 
     return cfg;
 }
 
+/// Merges optional `generation_config.json` `eos_token_id` (int or array of ints) into
+/// `cfg.eos_token_ids` (the generation stop set). NEVER modifies `cfg.ngram_eos`, which must
+/// stay pinned to `config.json`'s `text_config.eos_token_id` for PLE n-gram hashing.
+pub fn mergeGenerationConfigJson(allocator: Allocator, cfg: *Config, raw: []const u8) ParseError!void {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidJson,
+    };
+    defer parsed.deinit();
+
+    if (parsed.value != .object) return error.InvalidJson;
+    const root = parsed.value.object;
+    if (root.get("eos_token_id")) |ev| switch (ev) {
+        .integer => |i| if (i >= 0) {
+            const id: u32 = std.math.cast(u32, i) orelse return error.InvalidGeometry;
+            cfg.addEos(id);
+        },
+        .array => |arr| for (arr.items) |item| {
+            if (item == .integer and item.integer >= 0) {
+                const id: u32 = std.math.cast(u32, item.integer) orelse return error.InvalidGeometry;
+                cfg.addEos(id);
+            }
+        },
+        else => {},
+    };
+}
+
 test "config: parses HINT4L/HINT8 pack and detects PackFormat.hint8" {
     const testing = std.testing;
     const json_hint4l =
@@ -453,4 +485,26 @@ test "config: parses rope_parameters, rotaryDims, ple_layer_ids, ple_conv_kernel
     try testing.expectEqual(@as(?u32, null), cfg2.ple_layer_idx);
     try testing.expectEqual(@as(u32, 4), cfg2.ple_conv_kernel);
     try testing.expectEqual(NormConvention.folded, cfg2.norm_convention);
+}
+
+test "config: mergeGenerationConfigJson adds <|im_end|> stop id without changing ngram_eos" {
+    const testing = std.testing;
+    const cfg_json =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"eos_token_id":248044},
+        \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
+    ;
+    var cfg = try parseConfigJson(testing.allocator, cfg_json);
+    try testing.expectEqual(@as(u32, 248044), cfg.ngram_eos);
+    try testing.expect(cfg.isEos(248044));
+    try testing.expect(!cfg.isEos(248046));
+
+    const gen_json = "{\"eos_token_id\":[248046,248044]}";
+    try mergeGenerationConfigJson(testing.allocator, &cfg, gen_json);
+
+    // Must stop on <|im_end|> (248046) AND 248044, while ngram_eos MUST stay 248044 for PLE hash!
+    try testing.expect(cfg.isEos(248046));
+    try testing.expect(cfg.isEos(248044));
+    try testing.expectEqual(@as(u32, 248044), cfg.ngram_eos);
+    try testing.expectEqual(@as(u8, 2), cfg.num_eos_tokens);
 }
