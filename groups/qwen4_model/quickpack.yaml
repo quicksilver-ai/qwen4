@@ -1,0 +1,16 @@
+package:
+  name: qwen4-model
+  version: 0.1.0
+  kind: kernel
+  license: Apache-2.0
+  language: zig
+  description: "Qwen4 model-specific composable KGDAG kernels: zero-copy GPU PLE gather (BF16/HINT4L/HINT4XL), DFlash2 dynamic conv + RMSNorm, and 4-stream HC target tap"
+
+endpoints:
+  - metal
+
+dependencies:
+  turbonax:
+    source: github
+    repo: davidtai/turbonax
+    version: "^0.2.0"

@@ -1,0 +1,13 @@
+# kernel_id	core_struct	backends	status
+qwen4_ple_gather_host_bf16	PleGatherCore	metal	ready
+qwen4_ple_gather_host_hint4l	PleGatherCore	metal	ready
+qwen4_ple_gather_host_hint4xl	PleGatherCore	metal	ready
+qwen4_ple_gather_dev_bf16	PleGatherCore	metal	ready
+qwen4_ple_gather_dev_hint4l	PleGatherCore	metal	ready
+qwen4_ple_gather_dev_hint4xl	PleGatherCore	metal	ready
+qwen4_dflash2_dyn_conv_stage0	Dflash2DynConvCore	metal	ready
+qwen4_dflash2_dyn_conv_stage1	Dflash2DynConvCore	metal	ready
+qwen4_dflash2_dyn_conv_rmsnorm	Dflash2DynConvRmsNormCore	metal	ready
+qwen4_dflash2_target_tap_mean	Dflash2TargetTapCore	metal	ready
+qwen4_dflash2_target_tap_sum	Dflash2TargetTapCore	metal	ready
+qwen4_dflash2_target_tap_stream0	Dflash2TargetTapCore	metal	ready

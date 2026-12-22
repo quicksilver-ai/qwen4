@@ -133,4 +133,19 @@ pub fn build(b: *std.Build) void {
     const run_spec_ple = b.addRunArtifact(spec_ple_test);
     run_spec_ple.setCwd(b.path("."));
     test_step.dependOn(&run_spec_ple.step);
+
+    const ckpt_test = b.addTest(.{
+        .name = "qwen4-checkpoint-loader-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/checkpoint_loader_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+    });
+    const run_ckpt = b.addRunArtifact(ckpt_test);
+    run_ckpt.setCwd(b.path("."));
+    test_step.dependOn(&run_ckpt.step);
 }
