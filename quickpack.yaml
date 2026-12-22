@@ -52,7 +52,7 @@ kernels:
   turbonax:
     source: github
     repo: davidtai/turbonax
-    rev: "4c6d5dd83b2aacb904072a01dd7d5a2bd49967da"
+    rev: "23de3433f3424c4b412773eebff361b4688a12a0"
     endpoints: [metal]
   quickgroup-common:
     source: github

@@ -45,6 +45,26 @@ pub const HcMixStepBinding = struct {
     eps: f32,
 };
 
+pub const MoeStage2DetMode = union(enum) {
+    /// `DET_I32=2`: HINT4L direct prefill (`17 <= M < 512`) & decode fallback.
+    det_i32_2: struct {
+        y_hi: qs.Tensor,
+        y_ovf: qs.Tensor,
+        y_row_ovf: qs.Tensor,
+    },
+    /// `DET_I32=5`: served INT8 prefill (`M >= 512`) compact overflow log -> `MODE 46`
+    /// 524,288-slot hash table + 4,096-word bloom filter -> shared-gate BF16 finalize.
+    det_i32_5: struct {
+        ovf_idx: qs.Tensor,
+        ovf_val: qs.Tensor,
+        ovf_cnt: qs.Tensor,
+        ht_key: qs.Tensor,
+        ht_val: qs.Tensor,
+        ovf_bloom: qs.Tensor,
+        ht_stat: qs.Tensor,
+    },
+};
+
 pub const Hint8LayerExecution = struct {
     is_full_attn: bool,
     pre_attn_hc: HcMixStepBinding,
@@ -60,16 +80,14 @@ pub const Hint8LayerExecution = struct {
     pre_mlp_hc: HcMixStepBinding,
     // 1-launch fused MoE Router (`MODE 27` decode)
     router: turbonax.nax_int8.moe_router.DecodeRouterSpec,
-    // MoE Stage-1 (grouped BF16) + Stage-2 (unbounded DET_I32=2 scatter + shared-gate finalize)
+    // MoE Stage-1 (grouped BF16) + Stage-2 (`DET_I32=2` or served `DET_I32=5` + shared-gate finalize)
     moe_routing: turbonax.nax_int8.dispatch.MoeRoutingSpec,
     moe_act: turbonax.nax_int8.dispatch.Int8ActSpec,
     moe_w1: turbonax.nax_int8.dispatch.WeightSpec,
     moe_y1: qs.Tensor,
     moe_w2: turbonax.nax_int8.dispatch.WeightSpec,
     moe_y2_acc: qs.Tensor,
-    moe_y2_hi: qs.Tensor,
-    moe_y2_ovf: qs.Tensor,
-    moe_y2_row_ovf: qs.Tensor,
+    moe_det_mode: MoeStage2DetMode,
     moe_route_weights: qs.Tensor,
     moe_shared_out: qs.Tensor,
     moe_y2_final: qs.Tensor,
@@ -184,34 +202,80 @@ pub fn executeHint8SingleCmdBufStep(
         telemetry.record(.moe_stage1);
         enc.memoryBarrierBuffers();
 
-        _ = try turbonax.nax_int8.dispatch.encodeMoe(
-            ctx.dev,
-            &ctx.pipelines,
-            &enc,
-            layer.moe_routing,
-            layer.moe_act,
-            layer.moe_w2,
-            .{ .det_i32_scatter = .{
-                .scatter_indices = layer.moe_routing.token_indices,
-                .route_weights = layer.moe_route_weights,
-                .y_hi = layer.moe_y2_hi,
-                .y_ovf = layer.moe_y2_ovf,
-                .y_row_ovf = layer.moe_y2_row_ovf,
-            } },
-            layer.moe_y2_acc,
-            layer.moe_max_m_tiles,
-        );
-        enc.memoryBarrierBuffers();
+        switch (layer.moe_det_mode) {
+            .det_i32_2 => |d2| {
+                _ = try turbonax.nax_int8.dispatch.encodeMoe(
+                    ctx.dev,
+                    &ctx.pipelines,
+                    &enc,
+                    layer.moe_routing,
+                    layer.moe_act,
+                    layer.moe_w2,
+                    .{ .det_i32_scatter = .{
+                        .scatter_indices = layer.moe_routing.token_indices,
+                        .route_weights = layer.moe_route_weights,
+                        .y_hi = d2.y_hi,
+                        .y_ovf = d2.y_ovf,
+                        .y_row_ovf = d2.y_row_ovf,
+                    } },
+                    layer.moe_y2_acc,
+                    layer.moe_max_m_tiles,
+                );
+                enc.memoryBarrierBuffers();
 
-        _ = try turbonax.nax_int8.moe_det_i32.encodeDetI32FinalizeShared(ctx.dev, &ctx.pipelines, &enc, .{
-            .y_acc = layer.moe_y2_acc,
-            .y_hi = layer.moe_y2_hi,
-            .y_ovf = layer.moe_y2_ovf,
-            .y_row_ovf = layer.moe_y2_row_ovf,
-            .shared = layer.moe_shared_out,
-            .gate = layer.router.sg_logit,
-            .y_out = layer.moe_y2_final,
-        });
+                _ = try turbonax.nax_int8.moe_det_i32.encodeDetI32FinalizeShared(ctx.dev, &ctx.pipelines, &enc, .{
+                    .y_acc = layer.moe_y2_acc,
+                    .y_hi = d2.y_hi,
+                    .y_ovf = d2.y_ovf,
+                    .y_row_ovf = d2.y_row_ovf,
+                    .shared = layer.moe_shared_out,
+                    .gate = layer.router.sg_logit,
+                    .y_out = layer.moe_y2_final,
+                });
+            },
+            .det_i32_5 => |d5| {
+                _ = try turbonax.nax_int8.dispatch.encodeMoe(
+                    ctx.dev,
+                    &ctx.pipelines,
+                    &enc,
+                    layer.moe_routing,
+                    layer.moe_act,
+                    layer.moe_w2,
+                    .{ .det5_scatter = .{
+                        .scatter_indices = layer.moe_routing.token_indices,
+                        .route_weights = layer.moe_route_weights,
+                        .ovf_idx = d5.ovf_idx,
+                        .ovf_val = d5.ovf_val,
+                        .ovf_cnt = d5.ovf_cnt,
+                    } },
+                    layer.moe_y2_acc,
+                    layer.moe_max_m_tiles,
+                );
+                enc.memoryBarrierBuffers();
+
+                _ = try turbonax.nax_int8.moe_det_i32.encodeDet5HashBuild(ctx.dev, &ctx.pipelines, &enc, .{
+                    .ovf_idx = d5.ovf_idx,
+                    .ovf_val = d5.ovf_val,
+                    .ovf_cnt = d5.ovf_cnt,
+                    .ht_key = d5.ht_key,
+                    .ht_val = d5.ht_val,
+                    .ovf_bloom = d5.ovf_bloom,
+                    .ht_stat = d5.ht_stat,
+                });
+                enc.memoryBarrierBuffers();
+
+                _ = try turbonax.nax_int8.moe_det_i32.encodeDet5FinalizeShared(ctx.dev, &ctx.pipelines, &enc, .{
+                    .y_acc = layer.moe_y2_acc,
+                    .ht_key = d5.ht_key,
+                    .ht_val = d5.ht_val,
+                    .ovf_bloom = d5.ovf_bloom,
+                    .ht_stat = d5.ht_stat,
+                    .shared = layer.moe_shared_out,
+                    .gate = layer.router.sg_logit,
+                    .y_out = layer.moe_y2_final,
+                });
+            },
+        }
         telemetry.record(.moe_stage2);
         enc.memoryBarrierBuffers();
     }

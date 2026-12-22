@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Build file for `quicksilver-ai/qwen4` reference `qpk` runner repository.
 //!
-//! Zero MLX, zero vendoring: consumes `davidtai/turbonax` (116 generic composable KGDAG
+//! Zero MLX, zero vendoring: consumes `davidtai/turbonax` (125 generic composable KGDAG
 //! graphs + single-owner LUTs) and Quicksilver (`quickgroup_fusion`, `quicksilver` Metal runtime)
 //! directly via pinned public GitHub packages, and compiles all 12 Qwen4-only model kernels
 //! (`groups/qwen4_model/`) via `qwen4-fusion-gen`.

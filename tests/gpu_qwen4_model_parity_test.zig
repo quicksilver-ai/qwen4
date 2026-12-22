@@ -667,9 +667,7 @@ test "qwen4 single-CommandBuffer E2E GPU step: BOTH routes/hint8 AND routes/oq4e
                 .moe_y1 = my1,
                 .moe_w2 = .{ .i8_b256f = .{ .w_q = mwq, .w_s = mws } },
                 .moe_y2_acc = my2_acc,
-                .moe_y2_hi = my2_hi,
-                .moe_y2_ovf = my2_ovf,
-                .moe_y2_row_ovf = my2_rovf,
+                .moe_det_mode = .{ .det_i32_2 = .{ .y_hi = my2_hi, .y_ovf = my2_ovf, .y_row_ovf = my2_rovf } },
                 .moe_route_weights = moe_rws,
                 .moe_shared_out = m_shared,
                 .moe_y2_final = my2_fin,
@@ -690,15 +688,17 @@ test "qwen4 single-CommandBuffer E2E GPU step: BOTH routes/hint8 AND routes/oq4e
                 .moe_y1 = my1,
                 .moe_w2 = .{ .i8_b256f = .{ .w_q = mwq, .w_s = mws } },
                 .moe_y2_acc = my2_acc,
-                .moe_y2_hi = my2_hi,
-                .moe_y2_ovf = my2_ovf,
-                .moe_y2_row_ovf = my2_rovf,
+                .moe_det_mode = .{ .det_i32_2 = .{ .y_hi = my2_hi, .y_ovf = my2_ovf, .y_row_ovf = my2_rovf } },
                 .moe_route_weights = moe_rws,
                 .moe_shared_out = m_shared,
                 .moe_y2_final = my2_fin,
                 .moe_max_m_tiles = 1,
             },
         };
+
+        // Also test production `f16` x_rot LM-head input (`hint8_decode.zig:1284`)
+        const x_rot_f16 = try arena.allocTensor(&.{ @as(i32, M), @as(i32, H) }, .float16);
+        @memset(x_rot_f16.hostSlice(u16).?, @bitCast(@as(f16, 0.25)));
 
         var tel: qwen4.call_telemetry.CallTelemetry = .{};
         const rcpt = try qwen4.routes.gpu_step.executeHint8SingleCmdBufStep(
@@ -710,7 +710,7 @@ test "qwen4 single-CommandBuffer E2E GPU step: BOTH routes/hint8 AND routes/oq4e
             &h8_layers,
             .{
                 .argmax = .{
-                    .x_rot = mixed_out,
+                    .x_rot = x_rot_f16,
                     .wq = lm_wq,
                     .ws = lm_ws,
                     .mask = lm_mask,
@@ -730,8 +730,51 @@ test "qwen4 single-CommandBuffer E2E GPU step: BOTH routes/hint8 AND routes/oq4e
         try std.testing.expect(rcpt.total_kernel_calls >= 15);
         const top_tok: i32 = @bitCast(lm_pm.hostSlice(f32).?[3]);
         try std.testing.expect(top_tok >= 0 and top_tok < @as(i32, VOCAB));
-        std.debug.print("[qwen4 E2E single-CB] routes/hint8 PASS: cmd_bufs={d} drains={d} calls={d} gpu_ms={d:.3} top0={d}\n", .{
+        std.debug.print("[qwen4 E2E single-CB] routes/hint8 (DET_I32=2, f16 lm_head) PASS: cmd_bufs={d} drains={d} calls={d} gpu_ms={d:.3} top0={d}\n", .{
             rcpt.command_buffers, rcpt.host_sync_drains, rcpt.total_kernel_calls, rcpt.gpu_elapsed_ms, top_tok,
+        });
+
+        // 1b. Served `DET_I32=5` compact overflow log + MODE 46 hash build + bloom/hash finalize in ONE CB
+        const d5_oi = try arena.allocTensor(&.{262144}, .uint32);
+        const d5_ov = try arena.allocTensor(&.{262144}, .int32);
+        const d5_oc = try arena.allocTensor(&.{1}, .uint32);
+        const d5_hk = try arena.allocTensor(&.{524288}, .uint32);
+        const d5_hv = try arena.allocTensor(&.{524288}, .int32);
+        const d5_bl = try arena.allocTensor(&.{4096}, .uint32);
+        const d5_st = try arena.allocTensor(&.{1}, .uint32);
+        @memset(my2_acc.hostSlice(i32).?, 0);
+        @memset(d5_oc.hostSlice(u32).?, 0);
+        @memset(d5_hk.hostSlice(u32).?, 0);
+        @memset(d5_hv.hostSlice(i32).?, 0);
+        @memset(d5_bl.hostSlice(u32).?, 0);
+        @memset(d5_st.hostSlice(u32).?, 0);
+        var h8_det5_layers = h8_layers;
+        for (&h8_det5_layers) |*ly| {
+            ly.moe_det_mode = .{ .det_i32_5 = .{
+                .ovf_idx = d5_oi,
+                .ovf_val = d5_ov,
+                .ovf_cnt = d5_oc,
+                .ht_key = d5_hk,
+                .ht_val = d5_hv,
+                .ovf_bloom = d5_bl,
+                .ht_stat = d5_st,
+            } };
+        }
+        var tel5: qwen4.call_telemetry.CallTelemetry = .{};
+        const rcpt5 = try qwen4.routes.gpu_step.executeHint8SingleCmdBufStep(
+            &ctx,
+            cfg,
+            .prefill,
+            M,
+            ple_bind,
+            &h8_det5_layers,
+            null,
+            &tel5,
+        );
+        try std.testing.expectEqual(@as(u32, 1), rcpt5.command_buffers);
+        try std.testing.expectEqual(@as(u32, 0), rcpt5.host_sync_drains);
+        std.debug.print("[qwen4 E2E single-CB] routes/hint8 (served DET_I32=5 prefill) PASS: cmd_bufs={d} drains={d} calls={d} gpu_ms={d:.3}\n", .{
+            rcpt5.command_buffers, rcpt5.host_sync_drains, rcpt5.total_kernel_calls, rcpt5.gpu_elapsed_ms,
         });
     }
 
