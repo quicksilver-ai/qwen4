@@ -31,7 +31,6 @@ pub const DataflowError = qs.Error ||
     turbonax.qwen4.bf16.DispatchError ||
     turbonax.nax_int8.moe_router.DispatchError ||
     turbonax.nax_int8.moe_det_i32.DispatchError ||
-    turbonax.nax_int8.lm_head_argmax.DispatchError ||
     turbonax.nax_bf16.sigtab_gates.DispatchError ||
     turbonax.attn.bf16.DispatchError ||
     qwen4_model.dispatch.DispatchError ||

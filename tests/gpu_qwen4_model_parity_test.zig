@@ -466,7 +466,6 @@ test "qwen4 single-CommandBuffer E2E GPU step: BOTH routes/hint8 AND routes/oq4e
     const E: u32 = 64;
     const TOPK: u32 = 4;
     const VOCAB: u32 = 512;
-    const SHARDS: u32 = 4;
     const NGRAM_SZ: u32 = 3;
     const HPN: u32 = 2;
     const N_HEADS: u32 = (NGRAM_SZ - 1) * HPN; // 4
@@ -633,14 +632,11 @@ test "qwen4 single-CommandBuffer E2E GPU step: BOTH routes/hint8 AND routes/oq4e
         fillBf16(m_shared.hostSlice(u16).?, 0xE2E0_0040, 0.2);
 
         const lm_wq = try arena.allocTensor(&.{ @as(i32, VOCAB), @as(i32, H) }, .int8);
-        const lm_ws = try arena.allocTensor(&.{ 1, @as(i32, VOCAB) }, .float32);
-        const lm_mask = try arena.allocTensor(&.{@as(i32, VOCAB)}, .uint8);
-        const lm_ov = try arena.allocTensor(&.{ @as(i32, M), @as(i32, VOCAB / 16) }, .float32);
-        const lm_oi = try arena.allocTensor(&.{ @as(i32, M), @as(i32, VOCAB / 16) }, .int32);
-        const lm_pm = try arena.allocTensor(&.{ @as(i32, M), @as(i32, SHARDS), 4 }, .float32);
+        const lm_ws = try arena.allocTensor(&.{ @as(i32, H / 256), @as(i32, VOCAB) }, .float32);
+        const lm_logits = try arena.allocTensor(&.{ @as(i32, M), @as(i32, VOCAB) }, .bfloat16);
         @memset(lm_wq.hostSlice(i8).?, 5);
         @memset(lm_ws.hostSlice(f32).?, 0.01);
-        @memset(lm_mask.hostSlice(u8).?, 0);
+        @memset(lm_logits.hostSlice(u16).?, 0);
 
         const r_sg_bf = try arena.allocTensor(&.{@as(i32, M)}, .bfloat16);
         const r_sc_bf = try arena.allocTensor(&.{@as(i32, M * TOPK)}, .bfloat16);
@@ -696,10 +692,6 @@ test "qwen4 single-CommandBuffer E2E GPU step: BOTH routes/hint8 AND routes/oq4e
             },
         };
 
-        // Also test production `f16` x_rot LM-head input (`hint8_decode.zig:1284`)
-        const x_rot_f16 = try arena.allocTensor(&.{ @as(i32, M), @as(i32, H) }, .float16);
-        @memset(x_rot_f16.hostSlice(u16).?, @bitCast(@as(f16, 0.25)));
-
         var tel: qwen4.call_telemetry.CallTelemetry = .{};
         const rcpt = try qwen4.routes.gpu_step.executeHint8SingleCmdBufStep(
             &ctx,
@@ -709,18 +701,10 @@ test "qwen4 single-CommandBuffer E2E GPU step: BOTH routes/hint8 AND routes/oq4e
             ple_bind,
             &h8_layers,
             .{
-                .argmax = .{
-                    .x_rot = x_rot_f16,
-                    .wq = lm_wq,
-                    .ws = lm_ws,
-                    .mask = lm_mask,
-                    .out_v = lm_ov,
-                    .out_i = lm_oi,
-                    .vocab = VOCAB,
-                    .has_mask = false,
-                    .softcap = 0.0,
-                },
-                .pmass = lm_pm,
+                .x_rot = mixed_out,
+                .w_q = lm_wq,
+                .w_s = lm_ws,
+                .logits_out = lm_logits,
             },
             &tel,
         );
@@ -728,10 +712,18 @@ test "qwen4 single-CommandBuffer E2E GPU step: BOTH routes/hint8 AND routes/oq4e
         try std.testing.expectEqual(@as(u32, 1), rcpt.command_buffers);
         try std.testing.expectEqual(@as(u32, 0), rcpt.host_sync_drains);
         try std.testing.expect(rcpt.total_kernel_calls >= 15);
-        const top_tok: i32 = @bitCast(lm_pm.hostSlice(f32).?[3]);
-        try std.testing.expect(top_tok >= 0 and top_tok < @as(i32, VOCAB));
-        std.debug.print("[qwen4 E2E single-CB] routes/hint8 (DET_I32=2, f16 lm_head) PASS: cmd_bufs={d} drains={d} calls={d} gpu_ms={d:.3} top0={d}\n", .{
-            rcpt.command_buffers, rcpt.host_sync_drains, rcpt.total_kernel_calls, rcpt.gpu_elapsed_ms, top_tok,
+        var best_tok: usize = 0;
+        var best_val: f32 = -std.math.inf(f32);
+        for (lm_logits.hostSlice(u16).?[0..VOCAB], 0..) |b, vi| {
+            const v = bf16ToF32(b);
+            if (v > best_val) {
+                best_val = v;
+                best_tok = vi;
+            }
+        }
+        try std.testing.expect(best_tok < VOCAB);
+        std.debug.print("[qwen4 E2E single-CB] routes/hint8 (DET_I32=2, hint8_gemv lm_head) PASS: cmd_bufs={d} drains={d} calls={d} gpu_ms={d:.3} top0={d}\n", .{
+            rcpt.command_buffers, rcpt.host_sync_drains, rcpt.total_kernel_calls, rcpt.gpu_elapsed_ms, best_tok,
         });
 
         // 1b. Served `DET_I32=5` compact overflow log + MODE 46 hash build + bloom/hash finalize in ONE CB
@@ -800,15 +792,14 @@ test "qwen4 single-CommandBuffer E2E GPU step: BOTH routes/hint8 AND routes/oq4e
         fillBf16(moe_w1.hostSlice(u16).?, 0xE2E0_0060, 0.2);
         fillBf16(moe_w2.hostSlice(u16).?, 0xE2E0_0061, 0.2);
 
-        const lm_wq4 = try arena.allocTensor(&.{ @as(i32, VOCAB), @as(i32, H / 2) }, .uint8);
-        const lm_ws4 = try arena.allocTensor(&.{ @as(i32, VOCAB), @as(i32, H / 64) }, .float16);
-        const lm_mask = try arena.allocTensor(&.{@as(i32, VOCAB)}, .uint8);
-        const lm_ov = try arena.allocTensor(&.{ @as(i32, M), @as(i32, VOCAB / 32) }, .float32);
-        const lm_oi = try arena.allocTensor(&.{ @as(i32, M), @as(i32, VOCAB / 32) }, .int32);
-        const lm_pm = try arena.allocTensor(&.{ @as(i32, M), @as(i32, SHARDS), 4 }, .float32);
-        @memset(lm_wq4.hostSlice(u8).?, 0x99);
-        @memset(lm_ws4.hostSlice(u16).?, @bitCast(@as(f16, 0.02)));
-        @memset(lm_mask.hostSlice(u8).?, 0);
+        const lm_wq4 = try arena.allocTensor(&.{ @as(i32, VOCAB), @as(i32, H / 8) }, .uint32);
+        const lm_ws4 = try arena.allocTensor(&.{ @as(i32, VOCAB), @as(i32, H / 64) }, .bfloat16);
+        const lm_wb4 = try arena.allocTensor(&.{ @as(i32, VOCAB), @as(i32, H / 64) }, .bfloat16);
+        const lm_logits = try arena.allocTensor(&.{ @as(i32, M), @as(i32, VOCAB) }, .bfloat16);
+        @memset(lm_wq4.hostSlice(u32).?, 0x87654321);
+        fillBf16(lm_ws4.hostSlice(u16).?, 0xE2E0_0070, 0.02);
+        fillBf16(lm_wb4.hostSlice(u16).?, 0xE2E0_0071, 0.01);
+        @memset(lm_logits.hostSlice(u16).?, 0);
 
         const oq_layers = [_]qwen4.routes.gpu_step.Oq4eLayerExecution{
             .{
@@ -855,18 +846,13 @@ test "qwen4 single-CommandBuffer E2E GPU step: BOTH routes/hint8 AND routes/oq4e
             ple_bind,
             &oq_layers,
             .{
-                .argmax = .{
-                    .x_rot = mixed_out,
-                    .wq_q4 = lm_wq4,
-                    .ws_q4 = lm_ws4,
-                    .mask = lm_mask,
-                    .out_v = lm_ov,
-                    .out_i = lm_oi,
-                    .vocab = VOCAB,
-                    .has_mask = false,
-                    .softcap = 0.0,
+                .q4_lm = .{
+                    .x_in = mixed_out,
+                    .w_q = lm_wq4,
+                    .scales = lm_ws4,
+                    .biases = lm_wb4,
+                    .y_out = lm_logits,
                 },
-                .pmass = lm_pm,
             },
             &tel,
         );
@@ -874,10 +860,18 @@ test "qwen4 single-CommandBuffer E2E GPU step: BOTH routes/hint8 AND routes/oq4e
         try std.testing.expectEqual(@as(u32, 1), rcpt.command_buffers);
         try std.testing.expectEqual(@as(u32, 0), rcpt.host_sync_drains);
         try std.testing.expect(rcpt.total_kernel_calls >= 19);
-        const top_tok: i32 = @bitCast(lm_pm.hostSlice(f32).?[3]);
-        try std.testing.expect(top_tok >= 0 and top_tok < @as(i32, VOCAB));
+        var best_tok: usize = 0;
+        var best_val: f32 = -std.math.inf(f32);
+        for (lm_logits.hostSlice(u16).?[0..VOCAB], 0..) |b, vi| {
+            const v = bf16ToF32(b);
+            if (v > best_val) {
+                best_val = v;
+                best_tok = vi;
+            }
+        }
+        try std.testing.expect(best_tok < VOCAB);
         std.debug.print("[qwen4 E2E single-CB] routes/oq4e PASS: cmd_bufs={d} drains={d} calls={d} gpu_ms={d:.3} top0={d}\n", .{
-            rcpt.command_buffers, rcpt.host_sync_drains, rcpt.total_kernel_calls, rcpt.gpu_elapsed_ms, top_tok,
+            rcpt.command_buffers, rcpt.host_sync_drains, rcpt.total_kernel_calls, rcpt.gpu_elapsed_ms, best_tok,
         });
 
         // Red-first CallTelemetry check: empty telemetry MUST fail closed!

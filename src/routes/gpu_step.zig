@@ -95,8 +95,10 @@ pub const Hint8LayerExecution = struct {
 };
 
 pub const Hint8LmHeadBinding = struct {
-    argmax: turbonax.nax_int8.lm_head_argmax.Hint8ArgmaxSpec,
-    pmass: qs.Tensor,
+    x_rot: qs.Tensor,
+    w_q: qs.Tensor,
+    w_s: qs.Tensor,
+    logits_out: qs.Tensor,
 };
 
 /// Encodes an entire Qwen4 HINT8 forward step into ONE active `qs.Encoder` (0 mid-step drains!),
@@ -281,14 +283,15 @@ pub fn executeHint8SingleCmdBufStep(
     }
 
     if (lm_head) |lm| {
-        _ = try turbonax.nax_int8.lm_head_argmax.encodeLmHeadHint8BlockArgmax(ctx.dev, &ctx.pipelines, &enc, lm.argmax);
-        enc.memoryBarrierBuffers();
-        _ = try turbonax.nax_int8.lm_head_argmax.encodeBlockArgmaxReducePmass(ctx.dev, &ctx.pipelines, &enc, .{
-            .out_v = lm.argmax.out_v,
-            .out_i = lm.argmax.out_i,
-            .pmass = lm.pmass,
-            .vocab = lm.argmax.vocab,
-        });
+        _ = try turbonax.nax_int8.dispatch.encodeGemv(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            lm.x_rot,
+            .{ .i8_b256f = .{ .w_q = lm.w_q, .w_s = lm.w_s } },
+            .none,
+            lm.logits_out,
+        );
         telemetry.record(.lm_head);
     }
 
@@ -332,8 +335,7 @@ pub const Oq4eLayerExecution = struct {
 };
 
 pub const Oq4eLmHeadBinding = struct {
-    argmax: turbonax.nax_int8.lm_head_argmax.Q4G64ArgmaxSpec,
-    pmass: qs.Tensor,
+    q4_lm: turbonax.nax_bf16.q4_row_inv.Q4RowInvSpec,
 };
 
 /// Encodes an entire Qwen4 oq4e (BF16 affine + `Q4G64RowInvariantGemvCore` + `sigtab[65536]`)
@@ -463,14 +465,7 @@ pub fn executeOq4eSingleCmdBufStep(
     }
 
     if (lm_head) |lm| {
-        _ = try turbonax.nax_int8.lm_head_argmax.encodeLmHeadQ4G64BlockArgmax(ctx.dev, &ctx.pipelines, &enc, lm.argmax);
-        enc.memoryBarrierBuffers();
-        _ = try turbonax.nax_int8.lm_head_argmax.encodeBlockArgmaxReducePmass(ctx.dev, &ctx.pipelines, &enc, .{
-            .out_v = lm.argmax.out_v,
-            .out_i = lm.argmax.out_i,
-            .pmass = lm.pmass,
-            .vocab = lm.argmax.vocab,
-        });
+        _ = try turbonax.nax_bf16.q4_row_inv.encode(ctx.dev, &ctx.pipelines, &enc, lm.q4_lm);
         telemetry.record(.lm_head);
     }
 

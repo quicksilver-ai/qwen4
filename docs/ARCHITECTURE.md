@@ -12,7 +12,7 @@ This repository is the canonical reference implementation for standalone Quicksi
 2. **Two First-Class Execution Routes (`routes/hint8` & `routes/oq4e`)**
    - **`routes/hint8`** (Fast 8-bit INT8 NAX + HINT4L MoE):
      - Consumes `turbonax_nax_int8`, `turbonax_attn` (INT8 QSA), `turbonax_qwen4` (FWHT-256 epilogues `EPI=1/2/3/4/9`, GDN chunk WY, HC mix, PLE conv), `turbonax_nax_bf16` (row-invariant Q4 draft head), and `groups/qwen4_model`.
-     - Supports `hint8-rf`, `hint4l-g16-b256f`, and `hint4xl-g16m8` checkpoints with 1-launch fused MoE routers, LM-head block argmax, and zero-copy `uint64 [pages, 512]` resident PLE tables.
+     - Supports `hint8-rf`, `hint4l-g16-b256f`, and `hint4xl-g16m8` checkpoints with 1-launch fused MoE routers, HINT8 / Q4-G64 LM-head linear projections, and zero-copy `uint64 [pages, 512]` resident PLE tables.
    - **`routes/oq4e`** (Standard BF16 Affine, based on non-INT8 Qwen4 affine checkpoints):
      - Consumes `turbonax_nax_bf16` (`Q4G64RowInvariantGemvCore`, `sigtab[65536]` exact BF16 gates/SwiGLU, dense/narrow/MoE affine loaders), `turbonax_attn` (BF16 NAX/Lane/QSA), `turbonax_qwen4`, and `groups/qwen4_model`.
      - Zero INT8 quantization, zero FWHT-256 rotation; strict row-invariant Q4-G64 GEMV for decode/verify (`M <= 16`) and in-checkpoint Lightning MTP / DFlash2.
