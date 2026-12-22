@@ -69,4 +69,16 @@ pub fn build(b: *std.Build) void {
     const run_route_plan = b.addRunArtifact(route_plan_test);
     run_route_plan.setCwd(b.path("."));
     test_step.dependOn(&run_route_plan.step);
+
+    const kernel_audit_test = b.addTest(.{
+        .name = "qwen4-model-kernel-audit-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/model_kernel_audit_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_kernel_audit = b.addRunArtifact(kernel_audit_test);
+    run_kernel_audit.setCwd(b.path("."));
+    test_step.dependOn(&run_kernel_audit.step);
 }
