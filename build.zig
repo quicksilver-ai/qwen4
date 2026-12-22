@@ -39,4 +39,19 @@ pub fn build(b: *std.Build) void {
     const run_integ = b.addRunArtifact(integ_test);
     run_integ.setCwd(b.path("."));
     test_step.dependOn(&run_integ.step);
+
+    const recipe_test = b.addTest(.{
+        .name = "qwen4-recipe-contract-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/recipe_contract_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+    });
+    const run_recipe = b.addRunArtifact(recipe_test);
+    run_recipe.setCwd(b.path("."));
+    test_step.dependOn(&run_recipe.step);
 }

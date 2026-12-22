@@ -29,6 +29,12 @@ scripts:
   test: zig build test
 
 libs:
+  quickbatch:
+    source: github
+    repo: quicksilver-ai/quicksilver
+    subdir: packages/quickbatch
+    rev: "232b1cac9c4a181cf724aaf0fc89bd62a91b4555"
+    endpoints: [metal]
   quickengine:
     source: github
     repo: quicksilver-ai/quicksilver
