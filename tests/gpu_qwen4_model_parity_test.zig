@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const turbonax = @import("turbonax");
 const qwen4 = @import("qwen4");
 const qwen4_model = @import("qwen4_model");
 
@@ -449,5 +450,396 @@ test "qwen4_model GPU 0-ULP parity: all 12 composable KGDAG kernels (PLE x6, Dyn
                 try std.testing.expectEqual(@as(usize, 0), cpu_bad);
             }
         }
+    }
+}
+
+test "qwen4 single-CommandBuffer E2E GPU step: BOTH routes/hint8 AND routes/oq4e (cmd_bufs==1, drains==0, CallTelemetry)" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const M: u32 = 4;
+    const H: u32 = 256;
+    const HC: u32 = 4;
+    const E: u32 = 64;
+    const TOPK: u32 = 4;
+    const VOCAB: u32 = 512;
+    const SHARDS: u32 = 4;
+    const NGRAM_SZ: u32 = 3;
+    const HPN: u32 = 2;
+    const N_HEADS: u32 = (NGRAM_SZ - 1) * HPN; // 4
+    const PLE_DIM: u32 = 128;
+
+    const cfg: qwen4.config.Config = .{
+        .model_type = "qwen4_moe",
+        .pack_format = .hint8,
+        .vocab_size = VOCAB,
+        .hidden_size = H,
+        .num_hidden_layers = 2,
+        .num_attention_heads = 4,
+        .num_key_value_heads = 2,
+        .head_dim = 64,
+        .max_position_embeddings = 4096,
+        .full_attention_interval = 2, // layer 0 = GDN, layer 1 = Full QSA
+        .hc_count = HC,
+        .has_ple = true,
+        .num_experts = E,
+        .num_experts_per_tok = TOPK,
+        .moe_intermediate_size = H,
+        .shared_expert_intermediate_size = H,
+        .hint8 = .{ .enabled = true, .is_hint4l_experts = true, .block_size = 256, .hadamard = 256 },
+        .affine = .{ .enabled = true, .bits = 4, .group_size = 64 },
+    };
+
+    // Shared PLE buffers
+    const nh = try qwen4.ple_hash.NgramHash.init(VOCAB, NGRAM_SZ, HPN, 32, 16, 42, 0, 500);
+    const total_rows: usize = @intCast(nh.total_rows);
+    const pages = (total_rows * (PLE_DIM * 2) + 4095) / 4096;
+    const ple_table = try arena.allocTensor(&.{ @as(i32, @intCast(pages)), 512 }, .uint64);
+    fillBf16(std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(ple_table.hostSlice(u64).?)), 0xE2E0_0001, 0.5);
+    const ple_toks = try arena.allocTensor(&.{ @as(i32, M), @as(i32, NGRAM_SZ) }, .uint32);
+    for (ple_toks.hostSlice(u32).?, 0..) |*t, i| t.* = @intCast((i * 17 + 5) % (VOCAB - 20));
+    const ple_params = try arena.allocTensor(&.{81}, .int64);
+    const ps = ple_params.hostSlice(i64).?;
+    @memset(ps, 0);
+    ps[0] = M;
+    ps[1] = N_HEADS;
+    ps[2] = HPN;
+    ps[3] = NGRAM_SZ;
+    ps[4] = 500;
+    ps[5] = PLE_DIM;
+    ps[6] = PLE_DIM * 2;
+    ps[7] = 0;
+    for (0..NGRAM_SZ) |k| ps[8 + k] = nh.multipliers[k];
+    for (0..N_HEADS) |h| {
+        ps[16 + h] = nh.vocab[h];
+        ps[48 + h] = nh.offsets[h];
+    }
+    ps[80] = M;
+    const ple_out = try arena.allocTensor(&.{ @as(i32, M), @as(i32, N_HEADS), @as(i32, PLE_DIM) }, .bfloat16);
+
+    // Shared HC, GDN, QSA, Router buffers
+    const h_in = try arena.allocTensor(&.{ @as(i32, M), @as(i32, HC), @as(i32, H) }, .bfloat16);
+    const br_out = try arena.allocTensor(&.{ @as(i32, M), @as(i32, H) }, .bfloat16);
+    const inj_w = try arena.allocTensor(&.{ @as(i32, M), @as(i32, HC) }, .bfloat16);
+    const mix_w = try arena.allocTensor(&.{ @as(i32, M), @as(i32, HC) }, .float32);
+    const norm_w = try arena.allocTensor(&.{ @as(i32, HC), @as(i32, H) }, .bfloat16);
+    const h_next = try arena.allocTensor(&.{ @as(i32, M), @as(i32, HC), @as(i32, H) }, .bfloat16);
+    const mixed_out = try arena.allocTensor(&.{ @as(i32, M), @as(i32, H) }, .bfloat16);
+    fillBf16(h_in.hostSlice(u16).?, 0xE2E0_0002, 0.5);
+    fillBf16(br_out.hostSlice(u16).?, 0xE2E0_0003, 0.3);
+    fillBf16(inj_w.hostSlice(u16).?, 0xE2E0_0004, 0.5);
+    @memset(mix_w.hostSlice(f32).?, 0.25);
+    fillBf16(norm_w.hostSlice(u16).?, 0xE2E0_0005, 1.0);
+
+    const hc_bind: qwen4.routes.gpu_step.HcMixStepBinding = .{
+        .h_in = h_in,
+        .branch_out = br_out,
+        .inj_w = inj_w,
+        .mix_w = mix_w,
+        .norm_w = norm_w,
+        .h_next = h_next,
+        .mixed_out = mixed_out,
+        .eps = 1e-6,
+    };
+
+    // GDN layer 0
+    const gdn_q = try arena.allocTensor(&.{ 1, @as(i32, M), 2, 64 }, .bfloat16);
+    const gdn_k = try arena.allocTensor(&.{ 1, @as(i32, M), 2, 64 }, .bfloat16);
+    const gdn_v = try arena.allocTensor(&.{ 1, @as(i32, M), 4, 64 }, .bfloat16);
+    const gdn_g = try arena.allocTensor(&.{ 1, @as(i32, M), 4 }, .float32);
+    const gdn_b = try arena.allocTensor(&.{ 1, @as(i32, M), 4 }, .float32);
+    const gdn_st = try arena.allocTensor(&.{ 1, 4, 64, 64 }, .float32);
+    const gdn_y = try arena.allocTensor(&.{ 1, @as(i32, M), 4, 64 }, .bfloat16);
+    fillBf16(gdn_q.hostSlice(u16).?, 0xE2E0_0010, 0.4);
+    fillBf16(gdn_k.hostSlice(u16).?, 0xE2E0_0011, 0.4);
+    fillBf16(gdn_v.hostSlice(u16).?, 0xE2E0_0012, 0.4);
+    @memset(gdn_g.hostSlice(f32).?, -0.1);
+    @memset(gdn_b.hostSlice(f32).?, 0.2);
+    @memset(gdn_st.hostSlice(f32).?, 0.0);
+
+    // QSA layer 1 (`QSA_IDX_DIM=128`, `q_idx [H_idx, S, 128]`, `k_pool [NB, 128]`, `scores [S, NB]`, `ids [S, K]`)
+    const qsa_q = try arena.allocTensor(&.{ 4, @as(i32, M), 128 }, .bfloat16);
+    const qsa_k = try arena.allocTensor(&.{ 16, 128 }, .bfloat16);
+    const qsa_sc = try arena.allocTensor(&.{ @as(i32, M), 16 }, .float32);
+    const qsa_ids = try arena.allocTensor(&.{ @as(i32, M), 8 }, .int32);
+    fillBf16(qsa_q.hostSlice(u16).?, 0xE2E0_0020, 0.4);
+    fillBf16(qsa_k.hostSlice(u16).?, 0xE2E0_0021, 0.4);
+
+    // Router (`MODE 27` F32 scores + sg_logit)
+    const r_wr = try arena.allocTensor(&.{ @as(i32, H), @as(i32, E) }, .bfloat16);
+    const r_wsg = try arena.allocTensor(&.{@as(i32, H)}, .bfloat16);
+    const r_inds = try arena.allocTensor(&.{@as(i32, M * TOPK)}, .uint32);
+    const r_scores = try arena.allocTensor(&.{@as(i32, M * TOPK)}, .float32);
+    const r_sg = try arena.allocTensor(&.{@as(i32, M)}, .float32);
+    fillBf16(r_wr.hostSlice(u16).?, 0xE2E0_0030, 0.3);
+    fillBf16(r_wsg.hostSlice(u16).?, 0xE2E0_0031, 0.3);
+    const router_spec: turbonax.nax_int8.moe_router.DecodeRouterSpec = .{
+        .x_in = mixed_out,
+        .w_r = r_wr,
+        .w_sg = r_wsg,
+        .inds = r_inds,
+        .scores = r_scores,
+        .sg_logit = r_sg,
+        .topk = TOPK,
+    };
+
+    const ple_bind: qwen4.routes.gpu_step.PleStepBinding = .{
+        .table = ple_table,
+        .toks = ple_toks,
+        .params_i64 = ple_params,
+        .out = ple_out,
+        .total_tokens = M,
+        .n_heads = N_HEADS,
+        .format = .bf16,
+    };
+
+    // 1. Live single-CommandBuffer `routes/hint8` step
+    {
+        const TA: u32 = M * 2;
+        const moe_offs = try arena.allocTensor(&.{3}, .uint32);
+        const moe_toks = try arena.allocTensor(&.{@as(i32, TA)}, .uint32);
+        const moe_rws = try arena.allocTensor(&.{@as(i32, TA)}, .float32);
+        moe_offs.hostSlice(u32).?[0] = 0;
+        moe_offs.hostSlice(u32).?[1] = M;
+        moe_offs.hostSlice(u32).?[2] = TA;
+        for (0..M) |r| {
+            moe_toks.hostSlice(u32).?[r] = @intCast(r);
+            moe_toks.hostSlice(u32).?[M + r] = @intCast(r);
+            moe_rws.hostSlice(f32).?[r] = 0.6;
+            moe_rws.hostSlice(f32).?[M + r] = 0.4;
+        }
+        const xq = try arena.allocTensor(&.{ @as(i32, M), @as(i32, H) }, .int8);
+        const xs = try arena.allocTensor(&.{ 1, @as(i32, M) }, .float32);
+        const mwq = try arena.allocTensor(&.{ @as(i32, 2 * H), @as(i32, H) }, .int8);
+        const mws = try arena.allocTensor(&.{ 1, @as(i32, 2 * H) }, .float32);
+        const my1 = try arena.allocTensor(&.{ @as(i32, TA), @as(i32, H) }, .bfloat16);
+        const my2_acc = try arena.allocTensor(&.{ @as(i32, M), @as(i32, H) }, .int32);
+        const my2_hi = try arena.allocTensor(&.{ @as(i32, M), @as(i32, H) }, .int32);
+        const my2_ovf = try arena.allocTensor(&.{1}, .uint32);
+        const my2_rovf = try arena.allocTensor(&.{1}, .uint32);
+        const m_shared = try arena.allocTensor(&.{ @as(i32, M), @as(i32, H) }, .bfloat16);
+        const my2_fin = try arena.allocTensor(&.{ @as(i32, M), @as(i32, H) }, .bfloat16);
+        @memset(xq.hostSlice(i8).?, 7);
+        @memset(xs.hostSlice(f32).?, 0.02);
+        @memset(mwq.hostSlice(i8).?, 3);
+        @memset(mws.hostSlice(f32).?, 0.01);
+        @memset(my2_acc.hostSlice(i32).?, 0);
+        @memset(my2_hi.hostSlice(i32).?, 0);
+        @memset(my2_ovf.hostSlice(u32).?, 0);
+        @memset(my2_rovf.hostSlice(u32).?, 0);
+        fillBf16(m_shared.hostSlice(u16).?, 0xE2E0_0040, 0.2);
+
+        const lm_wq = try arena.allocTensor(&.{ @as(i32, VOCAB), @as(i32, H) }, .int8);
+        const lm_ws = try arena.allocTensor(&.{ 1, @as(i32, VOCAB) }, .float32);
+        const lm_mask = try arena.allocTensor(&.{@as(i32, VOCAB)}, .uint8);
+        const lm_ov = try arena.allocTensor(&.{ @as(i32, M), @as(i32, VOCAB / 16) }, .float32);
+        const lm_oi = try arena.allocTensor(&.{ @as(i32, M), @as(i32, VOCAB / 16) }, .int32);
+        const lm_pm = try arena.allocTensor(&.{ @as(i32, M), @as(i32, SHARDS), 4 }, .float32);
+        @memset(lm_wq.hostSlice(i8).?, 5);
+        @memset(lm_ws.hostSlice(f32).?, 0.01);
+        @memset(lm_mask.hostSlice(u8).?, 0);
+
+        const r_sg_bf = try arena.allocTensor(&.{@as(i32, M)}, .bfloat16);
+        const r_sc_bf = try arena.allocTensor(&.{@as(i32, M * TOPK)}, .bfloat16);
+        const h8_router: turbonax.nax_int8.moe_router.DecodeRouterSpec = .{
+            .x_in = mixed_out,
+            .w_r = r_wr,
+            .w_sg = r_wsg,
+            .inds = r_inds,
+            .scores = r_sc_bf,
+            .sg_logit = r_sg_bf,
+            .topk = TOPK,
+        };
+
+        const h8_layers = [_]qwen4.routes.gpu_step.Hint8LayerExecution{
+            .{
+                .is_full_attn = false,
+                .pre_attn_hc = hc_bind,
+                .gdn = .{ .q_in = gdn_q, .k_in = gdn_k, .v_in = gdn_v, .g_in = gdn_g, .beta_in = gdn_b, .state_io = gdn_st, .y_out = gdn_y },
+                .pre_mlp_hc = hc_bind,
+                .router = h8_router,
+                .moe_routing = .{ .expert_offsets = moe_offs, .token_indices = moe_toks },
+                .moe_act = .{ .x_q = xq, .x_scales = xs },
+                .moe_w1 = .{ .i8_b256f = .{ .w_q = mwq, .w_s = mws } },
+                .moe_y1 = my1,
+                .moe_w2 = .{ .i8_b256f = .{ .w_q = mwq, .w_s = mws } },
+                .moe_y2_acc = my2_acc,
+                .moe_y2_hi = my2_hi,
+                .moe_y2_ovf = my2_ovf,
+                .moe_y2_row_ovf = my2_rovf,
+                .moe_route_weights = moe_rws,
+                .moe_shared_out = m_shared,
+                .moe_y2_final = my2_fin,
+                .moe_max_m_tiles = 1,
+            },
+            .{
+                .is_full_attn = true,
+                .pre_attn_hc = hc_bind,
+                .qsa_q_idx = qsa_q,
+                .qsa_k_pool = qsa_k,
+                .qsa_scores = qsa_sc,
+                .qsa_ids = qsa_ids,
+                .pre_mlp_hc = hc_bind,
+                .router = h8_router,
+                .moe_routing = .{ .expert_offsets = moe_offs, .token_indices = moe_toks },
+                .moe_act = .{ .x_q = xq, .x_scales = xs },
+                .moe_w1 = .{ .i8_b256f = .{ .w_q = mwq, .w_s = mws } },
+                .moe_y1 = my1,
+                .moe_w2 = .{ .i8_b256f = .{ .w_q = mwq, .w_s = mws } },
+                .moe_y2_acc = my2_acc,
+                .moe_y2_hi = my2_hi,
+                .moe_y2_ovf = my2_ovf,
+                .moe_y2_row_ovf = my2_rovf,
+                .moe_route_weights = moe_rws,
+                .moe_shared_out = m_shared,
+                .moe_y2_final = my2_fin,
+                .moe_max_m_tiles = 1,
+            },
+        };
+
+        var tel: qwen4.call_telemetry.CallTelemetry = .{};
+        const rcpt = try qwen4.routes.gpu_step.executeHint8SingleCmdBufStep(
+            &ctx,
+            cfg,
+            .decode_batch,
+            M,
+            ple_bind,
+            &h8_layers,
+            .{
+                .argmax = .{
+                    .x_rot = mixed_out,
+                    .wq = lm_wq,
+                    .ws = lm_ws,
+                    .mask = lm_mask,
+                    .out_v = lm_ov,
+                    .out_i = lm_oi,
+                    .vocab = VOCAB,
+                    .has_mask = false,
+                    .softcap = 0.0,
+                },
+                .pmass = lm_pm,
+            },
+            &tel,
+        );
+        try std.testing.expectEqual(qwen4.route.ActiveRoute.hint8, rcpt.active_route);
+        try std.testing.expectEqual(@as(u32, 1), rcpt.command_buffers);
+        try std.testing.expectEqual(@as(u32, 0), rcpt.host_sync_drains);
+        try std.testing.expect(rcpt.total_kernel_calls >= 15);
+        const top_tok: i32 = @bitCast(lm_pm.hostSlice(f32).?[3]);
+        try std.testing.expect(top_tok >= 0 and top_tok < @as(i32, VOCAB));
+        std.debug.print("[qwen4 E2E single-CB] routes/hint8 PASS: cmd_bufs={d} drains={d} calls={d} gpu_ms={d:.3} top0={d}\n", .{
+            rcpt.command_buffers, rcpt.host_sync_drains, rcpt.total_kernel_calls, rcpt.gpu_elapsed_ms, top_tok,
+        });
+    }
+
+    // 2. Live single-CommandBuffer `routes/oq4e` step
+    {
+        const sigtab = try arena.allocTensor(&.{65536}, .bfloat16);
+        turbonax.nax_bf16.sigtab_gates.buildSigtabHostBf16(sigtab.hostSlice(u16).?[0..65536]);
+
+        const q4_w = try arena.allocTensor(&.{ @as(i32, H), @as(i32, H / 8) }, .uint32);
+        const q4_s = try arena.allocTensor(&.{ @as(i32, H), @as(i32, H / 64) }, .bfloat16);
+        const q4_b = try arena.allocTensor(&.{ @as(i32, H), @as(i32, H / 64) }, .bfloat16);
+        const q4_y = try arena.allocTensor(&.{ @as(i32, M), @as(i32, H) }, .bfloat16);
+        @memset(q4_w.hostSlice(u32).?, 0x87654321);
+        fillBf16(q4_s.hostSlice(u16).?, 0xE2E0_0050, 0.05);
+        fillBf16(q4_b.hostSlice(u16).?, 0xE2E0_0051, 0.02);
+
+        const gate_y = try arena.allocTensor(&.{ @as(i32, M), @as(i32, H) }, .bfloat16);
+        const sw_y = try arena.allocTensor(&.{ @as(i32, M), @as(i32, H) }, .bfloat16);
+        const moe_w1 = try arena.allocTensor(&.{ @as(i32, H), @as(i32, H) }, .bfloat16);
+        const moe_w2 = try arena.allocTensor(&.{ @as(i32, H), @as(i32, H) }, .bfloat16);
+        const moe_y1 = try arena.allocTensor(&.{ @as(i32, M), @as(i32, H) }, .bfloat16);
+        const moe_y2 = try arena.allocTensor(&.{ @as(i32, M), @as(i32, H) }, .bfloat16);
+        fillBf16(moe_w1.hostSlice(u16).?, 0xE2E0_0060, 0.2);
+        fillBf16(moe_w2.hostSlice(u16).?, 0xE2E0_0061, 0.2);
+
+        const lm_wq4 = try arena.allocTensor(&.{ @as(i32, VOCAB), @as(i32, H / 2) }, .uint8);
+        const lm_ws4 = try arena.allocTensor(&.{ @as(i32, VOCAB), @as(i32, H / 64) }, .float16);
+        const lm_mask = try arena.allocTensor(&.{@as(i32, VOCAB)}, .uint8);
+        const lm_ov = try arena.allocTensor(&.{ @as(i32, M), @as(i32, VOCAB / 32) }, .float32);
+        const lm_oi = try arena.allocTensor(&.{ @as(i32, M), @as(i32, VOCAB / 32) }, .int32);
+        const lm_pm = try arena.allocTensor(&.{ @as(i32, M), @as(i32, SHARDS), 4 }, .float32);
+        @memset(lm_wq4.hostSlice(u8).?, 0x99);
+        @memset(lm_ws4.hostSlice(u16).?, @bitCast(@as(f16, 0.02)));
+        @memset(lm_mask.hostSlice(u8).?, 0);
+
+        const oq_layers = [_]qwen4.routes.gpu_step.Oq4eLayerExecution{
+            .{
+                .is_full_attn = false,
+                .pre_attn_hc = hc_bind,
+                .q4_proj = .{ .x_in = mixed_out, .w_q = q4_w, .scales = q4_s, .biases = q4_b, .y_out = q4_y },
+                .gdn = .{ .q_in = gdn_q, .k_in = gdn_k, .v_in = gdn_v, .g_in = gdn_g, .beta_in = gdn_b, .state_io = gdn_st, .y_out = gdn_y },
+                .sigtab_gate = .{ .x = q4_y, .gate = mixed_out, .sigtab = sigtab, .y_out = gate_y, .group_size = 1 },
+                .pre_mlp_hc = hc_bind,
+                .router = router_spec,
+                .swiglu = .{ .gate = moe_y1, .up = gate_y, .sigtab = sigtab, .y_out = sw_y },
+                .moe_x = mixed_out,
+                .moe_w1 = moe_w1,
+                .moe_y1 = moe_y1,
+                .moe_w2 = moe_w2,
+                .moe_y2 = moe_y2,
+            },
+            .{
+                .is_full_attn = true,
+                .pre_attn_hc = hc_bind,
+                .q4_proj = .{ .x_in = mixed_out, .w_q = q4_w, .scales = q4_s, .biases = q4_b, .y_out = q4_y },
+                .qsa_q_idx = qsa_q,
+                .qsa_k_pool = qsa_k,
+                .qsa_scores = qsa_sc,
+                .qsa_ids = qsa_ids,
+                .sigtab_gate = .{ .x = q4_y, .gate = mixed_out, .sigtab = sigtab, .y_out = gate_y, .group_size = 1 },
+                .pre_mlp_hc = hc_bind,
+                .router = router_spec,
+                .swiglu = .{ .gate = moe_y1, .up = gate_y, .sigtab = sigtab, .y_out = sw_y },
+                .moe_x = mixed_out,
+                .moe_w1 = moe_w1,
+                .moe_y1 = moe_y1,
+                .moe_w2 = moe_w2,
+                .moe_y2 = moe_y2,
+            },
+        };
+
+        var tel: qwen4.call_telemetry.CallTelemetry = .{};
+        const rcpt = try qwen4.routes.gpu_step.executeOq4eSingleCmdBufStep(
+            &ctx,
+            cfg,
+            .decode_batch,
+            M,
+            ple_bind,
+            &oq_layers,
+            .{
+                .argmax = .{
+                    .x_rot = mixed_out,
+                    .wq_q4 = lm_wq4,
+                    .ws_q4 = lm_ws4,
+                    .mask = lm_mask,
+                    .out_v = lm_ov,
+                    .out_i = lm_oi,
+                    .vocab = VOCAB,
+                    .has_mask = false,
+                    .softcap = 0.0,
+                },
+                .pmass = lm_pm,
+            },
+            &tel,
+        );
+        try std.testing.expectEqual(qwen4.route.ActiveRoute.oq4e, rcpt.active_route);
+        try std.testing.expectEqual(@as(u32, 1), rcpt.command_buffers);
+        try std.testing.expectEqual(@as(u32, 0), rcpt.host_sync_drains);
+        try std.testing.expect(rcpt.total_kernel_calls >= 19);
+        const top_tok: i32 = @bitCast(lm_pm.hostSlice(f32).?[3]);
+        try std.testing.expect(top_tok >= 0 and top_tok < @as(i32, VOCAB));
+        std.debug.print("[qwen4 E2E single-CB] routes/oq4e PASS: cmd_bufs={d} drains={d} calls={d} gpu_ms={d:.3} top0={d}\n", .{
+            rcpt.command_buffers, rcpt.host_sync_drains, rcpt.total_kernel_calls, rcpt.gpu_elapsed_ms, top_tok,
+        });
+
+        // Red-first CallTelemetry check: empty telemetry MUST fail closed!
+        const empty_tel: qwen4.call_telemetry.CallTelemetry = .{};
+        const plan = try qwen4.routes.forward_plan.planStep(cfg, .oq4e, .decode_batch, M, true);
+        try std.testing.expectError(error.InsufficientHotPathCalls, plan.expected_calls.verify(&empty_tel));
     }
 }
