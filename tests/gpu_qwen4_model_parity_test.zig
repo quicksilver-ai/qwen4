@@ -886,3 +886,366 @@ test "qwen4 single-CommandBuffer E2E GPU step: BOTH routes/hint8 AND routes/oq4e
         try std.testing.expectError(error.InsufficientHotPathCalls, plan.expected_calls.verify(&empty_tel));
     }
 }
+
+const SynthTensor = struct {
+    name: []const u8,
+    dtype: []const u8,
+    shape: []const u64,
+    bytes: []u8,
+};
+
+fn writeSyntheticSafetensors(alloc: std.mem.Allocator, io: std.Io, path: []const u8, tensors: []const SynthTensor) !void {
+    var hdr: std.ArrayList(u8) = .empty;
+    defer hdr.deinit(alloc);
+    try hdr.append(alloc, '{');
+    var offset: u64 = 0;
+    for (tensors, 0..) |t, i| {
+        if (i > 0) try hdr.append(alloc, ',');
+        const end = offset + t.bytes.len;
+        var sb: [128]u8 = undefined;
+        var s_len: usize = 0;
+        for (t.shape, 0..) |d, di| {
+            const part = try std.fmt.bufPrint(sb[s_len..], "{s}{d}", .{ if (di > 0) "," else "", d });
+            s_len += part.len;
+        }
+        const entry = try std.fmt.allocPrint(alloc, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{s}],\"data_offsets\":[{d},{d}]}}", .{
+            t.name, t.dtype, sb[0..s_len], offset, end,
+        });
+        defer alloc.free(entry);
+        try hdr.appendSlice(alloc, entry);
+        offset = end;
+    }
+    try hdr.append(alloc, '}');
+
+    const total = 8 + hdr.items.len + @as(usize, @intCast(offset));
+    const buf = try alloc.alloc(u8, total);
+    defer alloc.free(buf);
+    std.mem.writeInt(u64, buf[0..8], hdr.items.len, .little);
+    @memcpy(buf[8 .. 8 + hdr.items.len], hdr.items);
+    var pos = 8 + hdr.items.len;
+    for (tensors) |t| {
+        @memcpy(buf[pos .. pos + t.bytes.len], t.bytes);
+        pos += t.bytes.len;
+    }
+    const cwd = std.Io.Dir.cwd();
+    const f = try cwd.createFile(io, path, .{ .truncate = true });
+    defer f.close(io);
+    try f.writeStreamingAll(io, buf);
+}
+
+fn addSynthTensor(
+    alloc: std.mem.Allocator,
+    list: *std.ArrayList(SynthTensor),
+    name: []const u8,
+    dtype: []const u8,
+    shape: []const u64,
+    fill_byte: u8,
+    elem_bytes: usize,
+) !void {
+    var elems: usize = 1;
+    for (shape) |d| elems *= @intCast(d);
+    const data = try alloc.alloc(u8, elems * elem_bytes);
+    @memset(data, fill_byte);
+    try list.append(alloc, .{
+        .name = try alloc.dupe(u8, name),
+        .dtype = dtype,
+        .shape = try alloc.dupe(u64, shape),
+        .bytes = data,
+    });
+}
+
+fn addSynthF32Tensor(
+    alloc: std.mem.Allocator,
+    list: *std.ArrayList(SynthTensor),
+    name: []const u8,
+    shape: []const u64,
+    val: f32,
+) !void {
+    var elems: usize = 1;
+    for (shape) |d| elems *= @intCast(d);
+    const data = try alloc.alloc(u8, elems * 4);
+    for (std.mem.bytesAsSlice(f32, data)) |*v| v.* = val;
+    try list.append(alloc, .{
+        .name = try alloc.dupe(u8, name),
+        .dtype = "F32",
+        .shape = try alloc.dupe(u64, shape),
+        .bytes = data,
+    });
+}
+
+fn addSynthBf16Tensor(
+    alloc: std.mem.Allocator,
+    list: *std.ArrayList(SynthTensor),
+    name: []const u8,
+    shape: []const u64,
+    val: f32,
+) !void {
+    var elems: usize = 1;
+    for (shape) |d| elems *= @intCast(d);
+    const data = try alloc.alloc(u8, elems * 2);
+    const bits = qs.f32ToBf16(val);
+    for (std.mem.bytesAsSlice(u16, data)) |*v| v.* = bits;
+    try list.append(alloc, .{
+        .name = try alloc.dupe(u8, name),
+        .dtype = "BF16",
+        .shape = try alloc.dupe(u64, shape),
+        .bytes = data,
+    });
+}
+
+fn addSynthF16Tensor(
+    alloc: std.mem.Allocator,
+    list: *std.ArrayList(SynthTensor),
+    name: []const u8,
+    shape: []const u64,
+    val: f16,
+) !void {
+    var elems: usize = 1;
+    for (shape) |d| elems *= @intCast(d);
+    const data = try alloc.alloc(u8, elems * 2);
+    const bits: u16 = @bitCast(val);
+    for (std.mem.bytesAsSlice(u16, data)) |*v| v.* = bits;
+    try list.append(alloc, .{
+        .name = try alloc.dupe(u8, name),
+        .dtype = "F16",
+        .shape = try alloc.dupe(u64, shape),
+        .bytes = data,
+    });
+}
+
+fn addSynthHcBlock(alloc: std.mem.Allocator, list: *std.ArrayList(SynthTensor), base: []const u8, with_inject: bool) !void {
+    var kb: [256]u8 = undefined;
+    try addSynthBf16Tensor(alloc, list, try std.fmt.bufPrint(&kb, "{s}.hc_norm.weight", .{base}), &.{ 4, 256 }, 1.0);
+    try addSynthBf16Tensor(alloc, list, try std.fmt.bufPrint(&kb, "{s}.input_mix_weight_down.weight", .{base}), &.{ 256, 256 }, 0.05);
+    try addSynthBf16Tensor(alloc, list, try std.fmt.bufPrint(&kb, "{s}.input_mix_weight_up.weight", .{base}), &.{ 256, 256 }, 0.05);
+    if (with_inject) {
+        try addSynthBf16Tensor(alloc, list, try std.fmt.bufPrint(&kb, "{s}.block_inject_weight.weight", .{base}), &.{ 4, 256 }, 0.5);
+    }
+}
+
+fn noopLog(_: *anyopaque, _: u8, _: qwen4.vtable.Str) callconv(.c) void {}
+fn noopWake(_: *anyopaque) callconv(.c) void {}
+
+test "qwen4 C-ABI qs_model_vtable_v1 live GPU E2E over real SafeTensors checkpoints (BOTH routes/hint8 AND routes/oq4e)" {
+    var probe_ctx = try qs.Context.init(std.testing.allocator);
+    const has_nax = (probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax());
+    probe_ctx.deinit();
+    if (!has_nax) return error.SkipZigTest;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+    const alloc = std.testing.allocator;
+    const vt = qwen4.vtable.qs_model_vtable_v1();
+
+    for ([_]struct { is_hint8: bool, dir: []const u8, cfg_json: []const u8, opts_json: []const u8 }{
+        .{
+            .is_hint8 = true,
+            .dir = ".zig-cache/test-qwen4-vtable-e2e-hint8",
+            .cfg_json =
+            \\{
+            \\  "model_type": "qwen4_moe",
+            \\  "vocab_size": 512,
+            \\  "hidden_size": 256,
+            \\  "num_hidden_layers": 2,
+            \\  "num_attention_heads": 4,
+            \\  "num_key_value_heads": 2,
+            \\  "head_dim": 64,
+            \\  "full_attention_interval": 2,
+            \\  "hc_count": 4,
+            \\  "num_experts": 64,
+            \\  "num_experts_per_tok": 4,
+            \\  "moe_intermediate_size": 128,
+            \\  "shared_expert_intermediate_size": 256,
+            \\  "hint8_quant": { "block_size": 256, "hadamard": 256 }
+            \\}
+            ,
+            .opts_json = "{\"route\":\"hint8\"}",
+        },
+        .{
+            .is_hint8 = false,
+            .dir = ".zig-cache/test-qwen4-vtable-e2e-oq4e",
+            .cfg_json =
+            \\{
+            \\  "model_type": "qwen4_moe",
+            \\  "vocab_size": 512,
+            \\  "hidden_size": 256,
+            \\  "num_hidden_layers": 2,
+            \\  "num_attention_heads": 4,
+            \\  "num_key_value_heads": 2,
+            \\  "head_dim": 64,
+            \\  "full_attention_interval": 2,
+            \\  "hc_count": 4,
+            \\  "num_experts": 64,
+            \\  "num_experts_per_tok": 4,
+            \\  "moe_intermediate_size": 128,
+            \\  "shared_expert_intermediate_size": 256,
+            \\  "quantization": { "bits": 4, "group_size": 64 }
+            \\}
+            ,
+            .opts_json = "{\"route\":\"oq4e\"}",
+        },
+    }) |case| {
+        try cwd.createDirPath(io, case.dir);
+        defer cwd.deleteTree(io, case.dir) catch {};
+
+        const cfg_path = try std.fs.path.join(alloc, &.{ case.dir, "config.json" });
+        defer alloc.free(cfg_path);
+        const cf = try cwd.createFile(io, cfg_path, .{ .truncate = true });
+        try cf.writeStreamingAll(io, case.cfg_json);
+        cf.close(io);
+
+        var tensors: std.ArrayList(SynthTensor) = .empty;
+        defer {
+            for (tensors.items) |t| {
+                alloc.free(t.name);
+                alloc.free(t.shape);
+                alloc.free(t.bytes);
+            }
+            tensors.deinit(alloc);
+        }
+
+        try addSynthBf16Tensor(alloc, &tensors, "model.embed_tokens.weight", &.{ 512, 256 }, 0.25);
+        if (case.is_hint8) {
+            try addSynthTensor(alloc, &tensors, "lm_head.weight", "I8", &.{ 512, 256 }, 5, 1);
+            try addSynthF32Tensor(alloc, &tensors, "lm_head.scales", &.{ 1, 512 }, 0.01);
+        } else {
+            try addSynthTensor(alloc, &tensors, "lm_head.weight", "U32", &.{ 512, 32 }, 0x33, 4);
+            try addSynthF16Tensor(alloc, &tensors, "lm_head.scales", &.{ 512, 4 }, 0.02);
+            try addSynthF16Tensor(alloc, &tensors, "lm_head.biases", &.{ 512, 4 }, 0.01);
+        }
+        try addSynthHcBlock(alloc, &tensors, "model.hyper_connection_mixer", false);
+
+        for (0..2) |li| {
+            var lb: [128]u8 = undefined;
+            const base = try std.fmt.bufPrint(&lb, "model.layers.{d}", .{li});
+            var kb: [256]u8 = undefined;
+            try addSynthHcBlock(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.attn_hyper_connection", .{base}), true);
+            try addSynthHcBlock(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp_hyper_connection", .{base}), true);
+
+            if (li == 0) {
+                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_qkv.weight", .{base}), &.{ 256, 256 }, 0.1);
+                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_z.weight", .{base}), &.{ 256, 256 }, 0.1);
+                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_a.weight", .{base}), &.{ 256, 256 }, 0.1);
+                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_b.weight", .{base}), &.{ 256, 256 }, 0.1);
+                if (case.is_hint8) {
+                    try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.out_proj.weight", .{base}), "I8", &.{ 256, 256 }, 3, 1);
+                    try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.out_proj.scales", .{base}), &.{ 1, 256 }, 0.01);
+                } else {
+                    try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.out_proj.weight", .{base}), "U32", &.{ 256, 32 }, 0x44, 4);
+                    try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.out_proj.scales", .{base}), &.{ 256, 4 }, 0.05);
+                    try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.out_proj.biases", .{base}), &.{ 256, 4 }, 0.01);
+                }
+                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.conv1d.weight", .{base}), &.{ 256, 4 }, 0.2);
+                try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.A_log", .{base}), &.{4}, -0.1);
+                try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.dt_bias", .{base}), &.{4}, 0.2);
+                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.norm.weight", .{base}), &.{128}, 1.0);
+            } else {
+                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.q_proj.weight", .{base}), &.{ 256, 256 }, 0.1);
+                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.k_proj.weight", .{base}), &.{ 256, 256 }, 0.1);
+                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.v_proj.weight", .{base}), &.{ 256, 256 }, 0.1);
+                if (case.is_hint8) {
+                    try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.o_proj.weight", .{base}), "I8", &.{ 256, 256 }, 3, 1);
+                    try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.o_proj.scales", .{base}), &.{ 1, 256 }, 0.01);
+                } else {
+                    try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.o_proj.weight", .{base}), "U32", &.{ 256, 32 }, 0x44, 4);
+                    try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.o_proj.scales", .{base}), &.{ 256, 4 }, 0.05);
+                    try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.o_proj.biases", .{base}), &.{ 256, 4 }, 0.01);
+                }
+                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.q_norm.weight", .{base}), &.{64}, 1.0);
+                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.k_norm.weight", .{base}), &.{64}, 1.0);
+                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.index_qk_proj.weight", .{base}), &.{ 256, 256 }, 0.1);
+                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.q_layernorm.weight", .{base}), &.{128}, 1.0);
+                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.k_layernorm.weight", .{base}), &.{128}, 1.0);
+            }
+
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.gate.weight", .{base}), &.{ 256, 64 }, 0.1);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert_gate.weight", .{base}), &.{256}, 0.2);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.gate_proj.weight", .{base}), &.{ 256, 256 }, 0.1);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.up_proj.weight", .{base}), &.{ 256, 256 }, 0.1);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.down_proj.weight", .{base}), &.{ 256, 256 }, 0.1);
+            if (case.is_hint8) {
+                try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj.weight", .{base}), "I8", &.{ 2, 256, 256 }, 3, 1);
+                try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj.scales", .{base}), &.{ 2, 1, 256 }, 0.01);
+                try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj.weight", .{base}), "I8", &.{ 2, 256, 256 }, 3, 1);
+                try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj.scales", .{base}), &.{ 2, 1, 256 }, 0.01);
+            } else {
+                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj.weight", .{base}), &.{ 256, 256 }, 0.1);
+                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj.weight", .{base}), &.{ 256, 256 }, 0.1);
+            }
+        }
+
+        const st_path = try std.fs.path.join(alloc, &.{ case.dir, "model.safetensors" });
+        defer alloc.free(st_path);
+        try writeSyntheticSafetensors(alloc, io, st_path, tensors.items);
+
+        var dummy_ctx: u8 = 0;
+        const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = noopLog, .wake = noopWake };
+        var probe_v: qwen4.vtable.Verdict = .{};
+        try std.testing.expect(vt.probe(qwen4.vtable.Str.of(case.dir), qwen4.vtable.Str.of(case.cfg_json), &probe_v));
+
+        const open_req: qwen4.vtable.Open = .{
+            .model_dir = qwen4.vtable.Str.of(case.dir),
+            .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+            .config_json = qwen4.vtable.Str.of(case.cfg_json),
+            .context = 256,
+            .max_concurrent = 2,
+            .memory_budget = 512 * 1024 * 1024,
+            .settings_json = .{},
+            .options_json = qwen4.vtable.Str.of(case.opts_json),
+            .host = &host,
+        };
+        var info: qwen4.vtable.QsModelInfo = .{};
+        var ov: qwen4.vtable.Verdict = .{};
+        const handle = vt.open(&open_req, &info, &ov) orelse {
+            std.debug.print("[qwen4 C-ABI E2E] open failed: code={s} why={s}\n", .{ @tagName(ov.code), ov.why.slice() });
+            return error.TestUnexpectedResult;
+        };
+        defer vt.close(handle);
+        try std.testing.expect(ov.isOk());
+        try std.testing.expect(std.mem.indexOf(u8, info.startup.slice(), "gpu=metal4-kgdag") != null);
+
+        var slot: u32 = 99;
+        var cached: u32 = 99;
+        const prompt = [_]u32{ 10, 20, 30, 40 };
+        const hint: qwen4.vtable.CacheHint = .{};
+        try std.testing.expect(vt.alloc_slot(handle, 1, qwen4.vtable.Span(u32).of(&prompt), &hint, &slot, &cached).isOk());
+        defer vt.free_slot(handle, slot, false, 0);
+
+        // 1. Prefill (4 tokens, single CB)
+        var pf_logits: qwen4.vtable.QsLogitsView = .{};
+        try std.testing.expect(vt.prefill(handle, slot, qwen4.vtable.Span(u32).of(&prompt), 0, true, &pf_logits).isOk());
+        try std.testing.expectEqual(@as(u32, 512), pf_logits.len);
+        const pf_s: [*]const f32 = @ptrCast(@alignCast(pf_logits.ptr.?));
+        for (0..512) |vi| try std.testing.expect(std.math.isFinite(pf_s[vi]));
+
+        // 2. Decode step (1 token, single CB)
+        const d_slots = [_]u32{slot};
+        const d_toks = [_]u32{41};
+        var d_logits = [_]qwen4.vtable.QsLogitsView{.{}};
+        try std.testing.expect(vt.decode_step(handle, qwen4.vtable.Span(u32).of(&d_slots), qwen4.vtable.Span(u32).of(&d_toks), &d_logits).isOk());
+        try std.testing.expectEqual(@as(u32, 512), d_logits[0].len);
+
+        // 3. Speculative linear-chain verify_step (root + 3 drafts = 4 tokens, single CB)
+        const drafts = [_]u32{ 42, 43, 44 };
+        var v_logits = [_]qwen4.vtable.QsLogitsView{ .{}, .{}, .{}, .{} };
+        try std.testing.expect(vt.verify_step.?(handle, slot, 41, qwen4.vtable.Span(u32).of(&drafts), &v_logits).isOk());
+        for (v_logits) |vl| {
+            try std.testing.expectEqual(@as(u32, 512), vl.len);
+            const vs: [*]const f32 = @ptrCast(@alignCast(vl.ptr.?));
+            try std.testing.expect(std.math.isFinite(vs[0]));
+        }
+
+        // 4. Rewind + real memory_stats + single-CB telemetry report_json
+        try std.testing.expect(vt.rewind_slot(handle, slot, 5).isOk());
+        var mem: qwen4.vtable.Memory = .{};
+        vt.memory_stats(handle, &mem);
+        try std.testing.expect(mem.active > 0 and mem.peak >= mem.active);
+
+        var metrics: qwen4.vtable.Str = .{};
+        vt.report_json.?(handle, .metrics, &metrics);
+        try std.testing.expect(std.mem.indexOf(u8, metrics.slice(), "\"cmd_bufs\":1,\"drains\":0") != null);
+        std.debug.print("[qwen4 C-ABI SafeTensors GPU E2E] route={s} PASS: active_bytes={d} metrics={s}\n", .{
+            if (case.is_hint8) "hint8" else "oq4e", mem.active, metrics.slice(),
+        });
+    }
+}

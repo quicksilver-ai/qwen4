@@ -18,6 +18,7 @@ pub const ple_storage = @import("shared/ple_storage.zig");
 pub const checkpoint_loader = @import("shared/checkpoint_loader.zig");
 pub const metal_weights = @import("shared/metal_weights.zig");
 pub const model_weights = @import("shared/model_weights.zig");
+pub const metal_executor = @import("metal_executor.zig");
 
 comptime {
     _ = vtable.qs_model_vtable_v1;
@@ -41,4 +42,5 @@ test {
     _ = checkpoint_loader;
     _ = metal_weights;
     _ = model_weights;
+    _ = metal_executor;
 }

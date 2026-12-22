@@ -10,6 +10,7 @@ const engine_mod = @import("engine.zig");
 const route_mod = @import("route.zig");
 const config_mod = @import("config.zig");
 const routes_mod = @import("routes/root.zig");
+const metal_exec = @import("metal_executor.zig");
 
 pub const model_abi_version: u32 = 1;
 pub const qwen4_version = "0.1.0";
@@ -195,6 +196,7 @@ pub const QsModelVtable = extern struct {
 const Handle = struct {
     allocator: std.mem.Allocator,
     engine: engine_mod.Engine,
+    gpu: ?metal_exec.MetalExecutor = null,
     eos_buf: [2]u32,
     eos_len: usize,
     startup_buf: [256]u8 = @splat(0),
@@ -272,6 +274,25 @@ fn cOpen(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) callconv
     };
     errdefer eng.close();
 
+    var gpu_opt: ?metal_exec.MetalExecutor = null;
+    if (metal_exec.MetalExecutor.hasSafetensorsWeights(alloc, o.model_dir.slice())) {
+        gpu_opt = metal_exec.MetalExecutor.init(
+            alloc,
+            o.model_dir.slice(),
+            eng.cfg,
+            eng.active_route,
+            eng.context_window,
+            @intCast(eng.slots.len),
+        ) catch |err| switch (err) {
+            error.MetalNaxUnavailable => null,
+            else => {
+                out_verdict.* = Verdict.refuse(.failed, "qwen4 safetensors metal load failed");
+                return null;
+            },
+        };
+    }
+    errdefer if (gpu_opt) |*g| g.deinit();
+
     const handle = alloc.create(Handle) catch {
         out_verdict.* = Verdict.refuse(.failed, "out of memory");
         return null;
@@ -279,19 +300,21 @@ fn cOpen(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) callconv
     handle.* = .{
         .allocator = alloc,
         .engine = eng,
+        .gpu = gpu_opt,
         .eos_buf = .{ 151645, 151643 },
         .eos_len = 2,
     };
 
     const startup = std.fmt.bufPrint(
         &handle.startup_buf,
-        "qwen4 route={s} pack={s} layers={d} ctx={d} conc={d}",
+        "qwen4 route={s} pack={s} layers={d} ctx={d} conc={d} gpu={s}",
         .{
             @tagName(handle.engine.active_route),
             @tagName(handle.engine.cfg.pack_format),
             handle.engine.cfg.num_hidden_layers,
             handle.engine.context_window,
             handle.engine.slots.len,
+            if (handle.gpu != null) "metal4-kgdag" else "config-only",
         },
     ) catch "";
     handle.startup_len = startup.len;
@@ -318,6 +341,7 @@ fn cOpen(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) callconv
 fn cClose(model: *anyopaque) callconv(.c) void {
     const h: *Handle = @ptrCast(@alignCast(model));
     const alloc = h.allocator;
+    if (h.gpu) |*g| g.deinit();
     h.engine.close();
     alloc.destroy(h);
 }
@@ -334,6 +358,7 @@ fn cAllocSlot(
     const slot = h.engine.allocSlot(req_id) catch {
         return Verdict.refuse(.busy, "no free qwen4 slots");
     };
+    if (h.gpu) |*g| g.resetSlotState(slot);
     out_slot.* = slot;
     out_cached.* = 0;
     return Verdict.ok;
@@ -341,6 +366,7 @@ fn cAllocSlot(
 
 fn cFreeSlot(model: *anyopaque, slot: u32, _: bool, _: u64) callconv(.c) void {
     const h: *Handle = @ptrCast(@alignCast(model));
+    if (h.gpu) |*g| g.resetSlotState(slot);
     h.engine.freeSlot(slot) catch {};
 }
 
@@ -359,7 +385,7 @@ fn cPrefill(
     slot: u32,
     tokens: Span(u32),
     _: u32,
-    _: bool,
+    is_last_chunk: bool,
     out_logits: *QsLogitsView,
 ) callconv(.c) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
@@ -368,14 +394,29 @@ fn cPrefill(
     }
     if (tokens.len == 0) return Verdict.refuse(.failed, "empty prefill token span");
     out_logits.* = .{};
-    return Verdict.refuse(.unsupported, "metal gpu executor not bound in cpu-only build");
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
+    _ = gpu.runForwardStep(slot, tokens.slice(), .prefill, is_last_chunk, ple_ptr, &h.engine.telemetry) catch {
+        return Verdict.refuse(.failed, "qwen4 metal prefill failed");
+    };
+    _ = h.engine.advanceSlot(slot, @intCast(tokens.len)) catch {
+        return Verdict.refuse(.failed, "qwen4 slot context overflow");
+    };
+    if (is_last_chunk) {
+        out_logits.* = .{
+            .ptr = gpu.logitsRowPtr(slot, tokens.len - 1),
+            .len = h.engine.cfg.vocab_size,
+            .dtype = .f32,
+        };
+    }
+    return Verdict.ok;
 }
 
 fn cDecodeStep(
     model: *anyopaque,
     slots: Span(u32),
     tokens: Span(u32),
-    _: [*]QsLogitsView,
+    out_logits: [*]QsLogitsView,
 ) callconv(.c) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
     if (slots.len == 0 or slots.len != tokens.len) {
@@ -386,18 +427,65 @@ fn cDecodeStep(
             return Verdict.refuse(.failed, "invalid qwen4 slot");
         }
     }
-    return Verdict.refuse(.unsupported, "metal gpu executor not bound in cpu-only build");
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
+    for (slots.slice(), tokens.slice(), 0..) |sl, tok, i| {
+        const one = [_]u32{tok};
+        _ = gpu.runForwardStep(sl, &one, .decode_batch, true, ple_ptr, &h.engine.telemetry) catch {
+            return Verdict.refuse(.failed, "qwen4 metal decode_step failed");
+        };
+        _ = h.engine.advanceSlot(sl, 1) catch {
+            return Verdict.refuse(.failed, "qwen4 slot context overflow");
+        };
+        out_logits[i] = .{
+            .ptr = gpu.logitsRowPtr(sl, 0),
+            .len = h.engine.cfg.vocab_size,
+            .dtype = .f32,
+        };
+    }
+    return Verdict.ok;
+}
+
+fn cVerifyStep(
+    model: *anyopaque,
+    slot: u32,
+    root_token: u32,
+    draft_tokens: Span(u32),
+    out_logits: [*]QsLogitsView,
+) callconv(.c) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
+        return Verdict.refuse(.failed, "invalid qwen4 slot");
+    }
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
+    _ = gpu.verifyLinearChain(slot, root_token, draft_tokens.slice(), ple_ptr, &h.engine.telemetry) catch {
+        return Verdict.refuse(.failed, "qwen4 metal verify_step failed");
+    };
+    const total = 1 + draft_tokens.len;
+    _ = h.engine.advanceSlot(slot, @intCast(total)) catch {
+        return Verdict.refuse(.failed, "qwen4 slot context overflow");
+    };
+    for (0..total) |i| {
+        out_logits[i] = .{
+            .ptr = gpu.logitsRowPtr(slot, i),
+            .len = h.engine.cfg.vocab_size,
+            .dtype = .f32,
+        };
+    }
+    return Verdict.ok;
 }
 
 fn cMemoryStats(model: *anyopaque, out: *Memory) callconv(.c) void {
     const h: *Handle = @ptrCast(@alignCast(model));
     const per_slot = h.engine.summary.slot_budget.totalBytes();
+    const w_bytes: u64 = if (h.gpu) |*g| g.weightsResidentBytes() else 0;
     var active_slots: u64 = 0;
     for (h.engine.slots) |sl| {
         if (sl.in_use) active_slots += 1;
     }
-    const active = per_slot * active_slots;
-    const cap = per_slot * @as(u64, h.engine.slots.len);
+    const active = w_bytes +| (per_slot * active_slots);
+    const cap = w_bytes +| (per_slot * @as(u64, h.engine.slots.len));
     out.* = .{
         .active = active,
         .cache = cap - active,
@@ -408,24 +496,29 @@ fn cMemoryStats(model: *anyopaque, out: *Memory) callconv(.c) void {
 fn cReportJson(model: *anyopaque, what: Report, out: *Str) callconv(.c) void {
     const h: *Handle = @ptrCast(@alignCast(model));
     const total_calls = h.engine.telemetry.total();
+    const cmd_bufs: u32 = if (h.gpu) |*g| (if (g.last_receipt) |r| r.command_buffers else 0) else 0;
+    const drains: u32 = if (h.gpu) |*g| (if (g.last_receipt) |r| r.host_sync_drains else 0) else 0;
     const s = switch (what) {
         .props => std.fmt.bufPrint(
             &h.report_buf,
-            "{{\"engine\":\"qwen4\",\"version\":\"{s}\",\"route\":\"{s}\",\"pack\":\"{s}\",\"layers\":{d},\"context_window\":{d}}}",
+            "{{\"engine\":\"qwen4\",\"version\":\"{s}\",\"route\":\"{s}\",\"pack\":\"{s}\",\"layers\":{d},\"context_window\":{d},\"gpu_bound\":{any}}}",
             .{
                 qwen4_version,
                 @tagName(h.engine.active_route),
                 @tagName(h.engine.cfg.pack_format),
                 h.engine.cfg.num_hidden_layers,
                 h.engine.context_window,
+                h.gpu != null,
             },
         ) catch "",
         .metrics => std.fmt.bufPrint(
             &h.report_buf,
-            "{{\"route\":\"{s}\",\"total_kernel_calls\":{d},\"active_slots\":{d}}}",
+            "{{\"route\":\"{s}\",\"total_kernel_calls\":{d},\"cmd_bufs\":{d},\"drains\":{d},\"active_slots\":{d}}}",
             .{
                 @tagName(h.engine.active_route),
                 total_calls,
+                cmd_bufs,
+                drains,
                 blk: {
                     var n: usize = 0;
                     for (h.engine.slots) |sl| {
@@ -453,6 +546,7 @@ pub const vtable: QsModelVtable = .{
     .rewind_slot = cRewindSlot,
     .prefill = cPrefill,
     .decode_step = cDecodeStep,
+    .verify_step = cVerifyStep,
     .memory_stats = cMemoryStats,
     .report_json = cReportJson,
 };
