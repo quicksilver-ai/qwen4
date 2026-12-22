@@ -194,7 +194,7 @@ struct Dflash2DynConvRmsNormCore {
         threadgroup float* local_sums = reinterpret_cast<threadgroup float*>(smem);
         threadgroup float* local_inv_mean = reinterpret_cast<threadgroup float*>(smem + 128u);
 
-        float thread_x[N_READS];
+        float4 thread_x = float4(0.0f);
         float sq_acc = 0.0f;
         const uint c0 = lid * N_READS;
         typename Binding::Coord coord{};
@@ -213,8 +213,6 @@ struct Dflash2DynConvRmsNormCore {
                 const float rvf = Store::store_res(b, row_off + size_t(c), acc);
                 thread_x[i] = rvf;
                 sq_acc += rvf * rvf;
-            } else {
-                thread_x[i] = 0.0f;
             }
         }
 

@@ -164,6 +164,34 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&run_t.step);
     }
 
+    // ── Metal 4.0 LLVM AIR Lint (all 16 qwen4_model shaders, CPU-only, <1s) ──
+    const air_check_unit_tests = b.addTest(.{
+        .name = "qwen4-air-check-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/qwen4_air_check.zig"),
+            .target = host_target,
+            .optimize = optimize,
+        }),
+        .filters = filters,
+    });
+    test_step.dependOn(&b.addRunArtifact(air_check_unit_tests).step);
+
+    const air_check_exe = b.addExecutable(.{
+        .name = "qwen4-air-check",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/qwen4_air_check.zig"),
+            .target = host_target,
+            .optimize = .ReleaseFast,
+        }),
+    });
+    const run_air_check = b.addRunArtifact(air_check_exe);
+    run_air_check.setName("qwen4-air-check");
+    run_air_check.addDirectoryArg(gen_out_dir);
+    _ = run_air_check.addOutputFileArg("qwen4_air_check.ok");
+    const air_check_step = b.step("air-check", "Compile and lint Metal 4.0 LLVM AIR (0 allocas, 0 outlined helpers) for all 16 qwen4_model shaders");
+    air_check_step.dependOn(&run_air_check.step);
+    test_step.dependOn(&run_air_check.step);
+
     // ── Live Apple10 GPU 0-ULP Parity Test Step ──────────────────────────────
     const gpu_step = b.step("gpu-test", "Run live Apple10 GPU 0-ULP parity tests for all 12 qwen4_model KGDAG graphs");
     const gpu_parity_test = b.addTest(.{

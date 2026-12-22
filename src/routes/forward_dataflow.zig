@@ -388,12 +388,19 @@ pub fn executeForwardStep(
         .quant_i8 = try scratch.allocTensor(&.{ m, q_tot }, .int8),
         .quant_s = try scratch.allocTensor(&.{ @max(@divTrunc(q_tot, 256), 1), m }, .float32),
     };
-    const qsa_q_dummy = try scratch.allocTensor(&.{ @intCast(@max(cfg.qsa.n_heads, 1)), m, @intCast(@max(cfg.qsa.head_dim, 128)) }, .bfloat16);
-    @memset(qsa_q_dummy.hostSlice(u16).?, 0);
+    const qsa_nh: u32 = @max(cfg.qsa.n_heads, 1);
+    const qsa_hd: u32 = @max(cfg.qsa.head_dim, 128);
+    const qsa_qk_dim: i32 = @intCast((qsa_nh + 1) * qsa_hd);
+    const qsa_q_dim: i32 = @intCast(qsa_nh * qsa_hd);
+    const qsa_qk_raw = try scratch.allocTensor(&.{ m, qsa_qk_dim }, .bfloat16);
+    const qsa_q_raw = try scratch.allocTensor(&.{ m, @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16);
+    const qsa_q_norm = try scratch.allocTensor(&.{ m, @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16);
+    const qsa_q_rot = try scratch.allocTensor(&.{ 1, @intCast(qsa_nh), m, @intCast(qsa_hd) }, .bfloat16);
     const qsa_nb: i32 = if (slot_state.qsa_k_pools.len > 0) slot_state.qsa_k_pools[0].shape[0] else 16;
     const qsa_scores = try scratch.allocTensor(&.{ m, qsa_nb }, .float32);
     const qsa_k_sel: i32 = @intCast(@min(@max(cfg.qsa.budget / @max(cfg.qsa.compress_ratio, 1), 1), @as(u32, @intCast(@max(@divTrunc(qsa_nb, 2), 1)))));
     const qsa_ids = try scratch.allocTensor(&.{ m, qsa_k_sel }, .int32);
+    const qsa_rope_dim: u32 = @min(qsa_hd, @max(qsa_hd / 2, 32));
 
     // MoE + Shared Expert scratch
     const r_inds = try scratch.allocTensor(&.{ta}, .uint32);
@@ -596,9 +603,22 @@ pub fn executeForwardStep(
             telemetry.record(.kv_append);
             enc.memoryBarrierBuffers();
 
-            // QSA score + top-K selection + exact causal GQA SDPA
+            // Real QSA Indexer (`idx_qk` -> split q_idx -> `idx_q_norm` -> partial RoPE -> QSA score + top-K)
+            if (linearOutDim(f.idx_qk) == qsa_qk_dim) {
+                try linear_dispatch.encodeLinear(dev, pcache, &enc, mixed, f.idx_qk, qsa_qk_raw, &attn_cache, lin_sc_h);
+                enc.memoryBarrierBuffers();
+                try qs.ops.stridedSliceCopyBf16(dev, pcache, &enc, qsa_qk_raw, try viewAs(qsa_q_raw, &.{ m, qsa_q_dim }, .bfloat16), m_u32, qsa_nh + 1, 0, qsa_nh, qsa_hd);
+                enc.memoryBarrierBuffers();
+                try qs.ops.rmsNorm(dev, pcache, &enc, try viewAs(qsa_q_raw, &.{ m * @as(i32, @intCast(qsa_nh)), @intCast(qsa_hd) }, .bfloat16), f.idx_q_norm, try viewAs(qsa_q_norm, &.{ m * @as(i32, @intCast(qsa_nh)), @intCast(qsa_hd) }, .bfloat16), cfg.rms_norm_eps);
+                enc.memoryBarrierBuffers();
+                try qs.ops.rope(dev, pcache, &enc, viewBhsdFromMhd(qsa_q_norm, m, @intCast(qsa_nh), @intCast(qsa_hd)), qsa_q_rot, qsa_rope_dim, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos));
+                enc.memoryBarrierBuffers();
+            } else {
+                try qs.ops.fillU32(dev, pcache, &enc, try viewAs(qsa_q_rot, &.{ @intCast(qsa_q_rot.nbytes() / 4) }, .uint32), 0);
+                enc.memoryBarrierBuffers();
+            }
             _ = try turbonax.attn.bf16.encodeQsaScore(dev, pcache, &enc, .{
-                .q_idx = qsa_q_dummy,
+                .q_idx = try viewAs(qsa_q_rot, &.{ @intCast(qsa_nh), m, @intCast(qsa_hd) }, .bfloat16),
                 .k_pool = slot_state.qsa_k_pools[full_idx],
                 .scores = qsa_scores,
             }, .{ .blk_size = @max(cfg.qsa.compress_ratio, 1), .q_offset = slot_state.kv_pos, .is_causal = true });
@@ -769,8 +789,8 @@ pub fn executeForwardStep(
                     .s_out = moe_mid_s,
                     .floor_s = 1e-20,
                 });
-                try qs.ops.fillU32(dev, pcache, &enc, try viewAs(moe_y2_acc, &.{ta * h}, .uint32), 0);
-                try qs.ops.fillU32(dev, pcache, &enc, try viewAs(moe_y2_hi, &.{ta * h}, .uint32), 0);
+                try qs.ops.fillU32(dev, pcache, &enc, try viewAs(moe_y2_acc, &.{m * h}, .uint32), 0);
+                try qs.ops.fillU32(dev, pcache, &enc, try viewAs(moe_y2_hi, &.{m * h}, .uint32), 0);
                 try qs.ops.fillU32(dev, pcache, &enc, moe_y2_ovf, 0);
                 try qs.ops.fillU32(dev, pcache, &enc, moe_y2_rovf, 0);
                 enc.memoryBarrierBuffers();

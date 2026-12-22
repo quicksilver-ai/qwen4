@@ -128,8 +128,8 @@ struct GdnConvQkNormCore {
         const qs_u32 ch = head_global * dk + tid;
 
         // Load per-channel conv weights and persistent state [conv_k - 1, qkv_dim] into registers.
-        float w[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        float st[3] = { 0.0f, 0.0f, 0.0f };
+        float4 w = float4(0.0f);
+        float3 st = float3(0.0f);
         if (active) {
             for (qs_u32 k = 0u; k < conv_k && k < 4u; ++k) {
                 w[k] = qs_hooks::q4_gdn_bf16_to_f32(b.qs__op_conv_w[(qs_u64)ch * (qs_u64)conv_k + (qs_u64)k]);
