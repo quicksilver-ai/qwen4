@@ -7,7 +7,7 @@ This repository is the canonical reference implementation for standalone Quicksi
 1. **Zero MLX, Zero Vendoring**
    - `libqwen4.dylib` exports pure C-ABI `QsModelVtable` (`qs_model_vtable_v1`) with zero `libmlx` / `libmlxc` symbols.
    - All shared runtime libraries (`quickengine`, `quickdraft`, `quickbatch`), core kernel groups (`quickgroup-*`), and TurboNAX v2 composable NAX/FWHT/attention cores (`davidtai/turbonax`) are declared in `quickpack.yaml` and installed via `qpk`.
-   - Model-specific kernels live strictly in `groups/qwen4_model/kernels/*.qkh.hpp` as 100% composable `quickgroup_fusion` cores (`PleGatherCore`, `Dflash2DynConvCore`, `Dflash2DynConvRmsNormCore`, `Dflash2TargetTapCore`), verified by the anti-stub-hook audit (`tests/model_kernel_audit_test.zig`).
+   - Model-specific kernels live strictly in `groups/qwen4_model/kernels/*.qkh.hpp` as 100% composable `quickgroup_fusion` cores (`PleGatherCore`, `Dflash2DynConvCore`, `Dflash2DynConvRmsNormCore`, `Dflash2TargetTapCore`, `MoeRouteSortCore`, `GdnConvQkNormCore`, `GdnDecayBetaCore` — 16 graphs total), verified by the anti-stub-hook audit (`tests/model_kernel_audit_test.zig`).
 
 2. **Two First-Class Execution Routes (`routes/hint8` & `routes/oq4e`)**
    - **`routes/hint8`** (Fast 8-bit INT8 NAX + HINT4L MoE):
@@ -46,17 +46,20 @@ qwen4/
 ├── quickpack.yaml                     # Package manifest & qpk dependencies (zero vendoring)
 ├── build.zig                          # Builds libqwen4.dylib + 100% host/audit/ABI test suites
 ├── recipes/metal/*.yaml               # Schema-2 serving recipes & route-pin variants
-├── groups/qwen4_model/                # Qwen4-only composable KGDAG cores
+├── groups/qwen4_model/                # Qwen4-only composable KGDAG cores (16 graphs)
 │   ├── quickpack.yaml
 │   ├── backends.tsv
 │   └── kernels/
 │       ├── ple_gather.qkh.hpp
 │       ├── dflash2_dyn_conv.qkh.hpp
-│       └── dflash2_target_tap.qkh.hpp
+│       ├── dflash2_target_tap.qkh.hpp
+│       ├── moe_route_sort.qkh.hpp
+│       └── gdn_prep.qkh.hpp
 ├── src/
 │   ├── config.zig                     # Dual-pack config.json parser
 │   ├── route.zig                      # Fail-closed route resolver (auto / hint8 / oq4e)
 │   ├── engine.zig                     # Engine lifecycle, slot pool & memory budget enforcement
+│   ├── metal_executor.zig             # Single-CB live Metal 4.0 executor & per-slot state
 │   ├── vtable.zig                     # Exported C-ABI QsModelVtable (`qs_model_vtable_v1`)
 │   ├── kv_cache.zig                   # Exact per-slot KV / GDN / QSA byte accounting
 │   ├── routes/
@@ -64,10 +67,15 @@ qwen4/
 │   │   ├── oq4e/plan.zig              # BF16 affine composable KGDAG layer bindings
 │   │   ├── weights.zig                # Native layout, Q4/HINT8/HINT4L, F32-router, PLE validators
 │   │   ├── forward_plan.zig           # Single-CB step planner, F32 scratch sizer, telemetry floors
+│   │   ├── forward_dataflow.zig       # Real tensor-to-tensor single-CB forward pass (hint8 & oq4e)
+│   │   ├── gpu_step.zig               # Low-level single-CB KGDAG step runner
 │   │   ├── types.zig
 │   │   └── root.zig
 │   └── shared/
 │       ├── checkpoint_loader.zig      # Multi-shard SafeTensors indexer & route validator
+│       ├── model_weights.zig          # Zero-MLX SafeTensors loader (+1 delta norm, inv_hc, sigtab)
+│       ├── linear_dispatch.zig        # Unified single-encoder BF16 / HINT8 / Q4-G64 linear dispatch
+│       ├── qwen4_math_ref.zig         # Independent pure-Zig f64 mathematical reference oracle
 │       ├── safetensors_manifest.zig   # Binary SafeTensors header parser
 │       ├── ple_hash.zig               # Prime-vocab SplitMix64 NgramHash + EOS cut
 │       ├── ple_storage.zig            # 70% RAM auto residency + speculative history rewind

@@ -4,6 +4,7 @@
 pub const types = @import("types.zig");
 pub const weights = @import("weights.zig");
 pub const forward_plan = @import("forward_plan.zig");
+pub const forward_dataflow = @import("forward_dataflow.zig");
 pub const gpu_step = @import("gpu_step.zig");
 pub const hint8 = @import("hint8/plan.zig");
 pub const oq4e = @import("oq4e/plan.zig");
@@ -37,4 +38,5 @@ pub fn layerPlanForRoute(
 
 test {
     _ = gpu_step;
+    _ = forward_dataflow;
 }

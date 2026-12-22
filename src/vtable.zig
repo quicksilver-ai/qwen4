@@ -377,6 +377,7 @@ fn cRewindSlot(model: *anyopaque, slot: u32, new_len: u32) callconv(.c) Verdict 
         error.InvalidRewindLength => return Verdict.refuse(.failed, "rewind length exceeds slot seq_len"),
         else => return Verdict.refuse(.failed, "rewind failed"),
     };
+    if (h.gpu) |*g| g.rewindSlotState(slot, new_len);
     return Verdict.ok;
 }
 

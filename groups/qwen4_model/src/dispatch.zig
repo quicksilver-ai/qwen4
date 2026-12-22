@@ -385,3 +385,171 @@ pub fn encodeDflash2TargetTap(
         .stream0 => encodeTapGraph(graphs.graph_qwen4_dflash2_target_tap_stream0, .{ .fn_name_z = fusion_gen.qwen4_dflash2_target_tap_stream0_metal_fn, .msl_source = fusion_gen.qwen4_dflash2_target_tap_stream0_metal_msl, .math_mode = fusion_gen.qwen4_dflash2_target_tap_stream0_metal_math_mode }, dev, cache, enc, bufs, opts),
     };
 }
+
+// ── 4. Deterministic MoE Routing CSR Sort ────────────────────────────────────
+
+pub const MoeRouteSortParams = graphs.MoeRouteSortParams;
+pub const GdnConvQkNormParams = graphs.GdnConvQkNormParams;
+pub const GdnDecayBetaParams = graphs.GdnDecayBetaParams;
+
+pub const MoeRouteSortSpec = struct {
+    r_inds: qs.Tensor,
+    r_scores: qs.Tensor,
+    expert_offsets: qs.Tensor,
+    token_indices: qs.Tensor,
+    sorted_weights: qs.Tensor,
+    m_tokens: u32,
+    topk: u32,
+    num_experts: u32,
+};
+
+fn encodeMoeRouteSortGraph(
+    comptime g: fusion.tree.Graph,
+    comptime bundle: qs.KernelBundle,
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: MoeRouteSortSpec,
+) DispatchError!DispatchResult {
+    if (spec.m_tokens == 0 or spec.topk == 0 or spec.num_experts == 0 or spec.num_experts > 512) return error.InvalidShape;
+    const pso = try cache.getOrCompileBundle(dev, bundle);
+    if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
+    const root = g.single;
+    const p: MoeRouteSortParams = .{
+        .m_tokens = spec.m_tokens,
+        .topk = spec.topk,
+        .num_experts = spec.num_experts,
+    };
+    const grid = [3]u32{ 1, 1, 1 };
+    const tg = [3]u32{ 256, 1, 1 };
+    enc.setPipeline(pso);
+    try enc.setTensorReadOnly(spec.r_inds, comptime bufSlot(root, "r_inds"));
+    try enc.setTensorReadOnly(spec.r_scores, comptime bufSlot(root, "r_scores"));
+    try enc.setTensor(spec.expert_offsets, comptime bufSlot(root, "expert_offsets"));
+    try enc.setTensor(spec.token_indices, comptime bufSlot(root, "token_indices"));
+    try enc.setTensor(spec.sorted_weights, comptime bufSlot(root, "sorted_weights"));
+    try enc.setValue(MoeRouteSortParams, &p, comptime paramsSlot(root));
+    try enc.dispatchThreadgroups(grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
+pub fn encodeMoeRouteSort(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: MoeRouteSortSpec,
+) DispatchError!DispatchResult {
+    return switch (spec.r_scores.dtype) {
+        .bfloat16 => encodeMoeRouteSortGraph(graphs.graph_qwen4_moe_route_sort_bf16, .{
+            .fn_name_z = fusion_gen.qwen4_moe_route_sort_bf16_metal_fn,
+            .msl_source = fusion_gen.qwen4_moe_route_sort_bf16_metal_msl,
+            .math_mode = fusion_gen.qwen4_moe_route_sort_bf16_metal_math_mode,
+        }, dev, cache, enc, spec),
+        .float32 => encodeMoeRouteSortGraph(graphs.graph_qwen4_moe_route_sort_f32, .{
+            .fn_name_z = fusion_gen.qwen4_moe_route_sort_f32_metal_fn,
+            .msl_source = fusion_gen.qwen4_moe_route_sort_f32_metal_msl,
+            .math_mode = fusion_gen.qwen4_moe_route_sort_f32_metal_math_mode,
+        }, dev, cache, enc, spec),
+        else => error.InvalidDType,
+    };
+}
+
+// ── 5. Fused GDN Pre-Recurrence Preparation ──────────────────────────────────
+
+pub const GdnConvQkNormSpec = struct {
+    qkv_in: qs.Tensor,
+    conv_w: qs.Tensor,
+    conv_state_io: qs.Tensor,
+    q_out: qs.Tensor,
+    k_out: qs.Tensor,
+    v_out: qs.Tensor,
+    m_rows: u32,
+    hk: u32,
+    hv: u32,
+    dk: u32,
+    conv_k: u32,
+    eps: f32,
+};
+
+pub fn encodeGdnConvQkNorm(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: GdnConvQkNormSpec,
+) DispatchError!DispatchResult {
+    if (spec.m_rows == 0 or spec.hk == 0 or spec.hv == 0 or spec.dk == 0 or spec.dk > 128 or spec.conv_k == 0 or spec.conv_k > 4) {
+        return error.InvalidShape;
+    }
+    const root = graphs.graph_qwen4_gdn_conv_qk_norm_bf16.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_gdn_conv_qk_norm_bf16_metal_fn,
+        .msl_source = fusion_gen.qwen4_gdn_conv_qk_norm_bf16_metal_msl,
+        .math_mode = fusion_gen.qwen4_gdn_conv_qk_norm_bf16_metal_math_mode,
+    });
+    const tg_x = alignUp32(spec.dk);
+    if (pso.max_tg_threads < tg_x) return error.OccupancyFloorViolated;
+    const p: GdnConvQkNormParams = .{
+        .m_rows = spec.m_rows,
+        .hk = spec.hk,
+        .hv = spec.hv,
+        .dk = spec.dk,
+        .conv_k = spec.conv_k,
+        .eps = spec.eps,
+    };
+    const grid = [3]u32{ 2 * spec.hk + spec.hv, 1, 1 };
+    const tg = [3]u32{ tg_x, 1, 1 };
+    enc.setPipeline(pso);
+    try enc.setTensorReadOnly(spec.conv_w, comptime bufSlot(root, "conv_w"));
+    try enc.setTensor(spec.conv_state_io, comptime bufSlot(root, "conv_state_io"));
+    try enc.setTensorReadOnly(spec.qkv_in, comptime bufSlot(root, "qkv_in"));
+    try enc.setTensor(spec.q_out, comptime bufSlot(root, "q_out"));
+    try enc.setTensor(spec.k_out, comptime bufSlot(root, "k_out"));
+    try enc.setTensor(spec.v_out, comptime bufSlot(root, "v_out"));
+    try enc.setValue(GdnConvQkNormParams, &p, comptime paramsSlot(root));
+    try enc.dispatchThreadgroups(grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
+pub const GdnDecayBetaSpec = struct {
+    a_in: qs.Tensor,
+    b_in: qs.Tensor,
+    a_log: qs.Tensor,
+    dt_bias: qs.Tensor,
+    g_out: qs.Tensor,
+    beta_out: qs.Tensor,
+    m_rows: u32,
+    hv: u32,
+};
+
+pub fn encodeGdnDecayBeta(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: GdnDecayBetaSpec,
+) DispatchError!DispatchResult {
+    if (spec.m_rows == 0 or spec.hv == 0) return error.InvalidShape;
+    const root = graphs.graph_qwen4_gdn_decay_beta_bf16.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_gdn_decay_beta_bf16_metal_fn,
+        .msl_source = fusion_gen.qwen4_gdn_decay_beta_bf16_metal_msl,
+        .math_mode = fusion_gen.qwen4_gdn_decay_beta_bf16_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
+    const p: GdnDecayBetaParams = .{
+        .m_rows = spec.m_rows,
+        .hv = spec.hv,
+    };
+    const total = std.math.mul(u32, spec.m_rows, spec.hv) catch return error.InvalidShape;
+    const grid = [3]u32{ ceilDiv(total, 256), 1, 1 };
+    const tg = [3]u32{ 256, 1, 1 };
+    enc.setPipeline(pso);
+    try enc.setTensorReadOnly(spec.a_in, comptime bufSlot(root, "a_in"));
+    try enc.setTensorReadOnly(spec.a_log, comptime bufSlot(root, "a_log"));
+    try enc.setTensorReadOnly(spec.dt_bias, comptime bufSlot(root, "dt_bias"));
+    try enc.setTensorReadOnly(spec.b_in, comptime bufSlot(root, "b_in"));
+    try enc.setTensor(spec.g_out, comptime bufSlot(root, "g_out"));
+    try enc.setTensor(spec.beta_out, comptime bufSlot(root, "beta_out"));
+    try enc.setValue(GdnDecayBetaParams, &p, comptime paramsSlot(root));
+    try enc.dispatchThreadgroups(grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}

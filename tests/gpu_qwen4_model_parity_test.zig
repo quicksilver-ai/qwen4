@@ -1016,10 +1016,10 @@ fn addSynthF16Tensor(
 fn addSynthHcBlock(alloc: std.mem.Allocator, list: *std.ArrayList(SynthTensor), base: []const u8, with_inject: bool) !void {
     var kb: [256]u8 = undefined;
     try addSynthBf16Tensor(alloc, list, try std.fmt.bufPrint(&kb, "{s}.hc_norm.weight", .{base}), &.{ 4, 256 }, 1.0);
-    try addSynthBf16Tensor(alloc, list, try std.fmt.bufPrint(&kb, "{s}.input_mix_weight_down.weight", .{base}), &.{ 256, 256 }, 0.05);
-    try addSynthBf16Tensor(alloc, list, try std.fmt.bufPrint(&kb, "{s}.input_mix_weight_up.weight", .{base}), &.{ 256, 256 }, 0.05);
+    try addSynthBf16Tensor(alloc, list, try std.fmt.bufPrint(&kb, "{s}.input_mix_weight_down.weight", .{base}), &.{ 64, 1024 }, 0.05);
+    try addSynthBf16Tensor(alloc, list, try std.fmt.bufPrint(&kb, "{s}.input_mix_weight_up.weight", .{base}), &.{ 1024, 64 }, 0.05);
     if (with_inject) {
-        try addSynthBf16Tensor(alloc, list, try std.fmt.bufPrint(&kb, "{s}.block_inject_weight.weight", .{base}), &.{ 4, 256 }, 0.5);
+        try addSynthBf16Tensor(alloc, list, try std.fmt.bufPrint(&kb, "{s}.block_inject_weight.weight", .{base}), &.{ 4, 1024 }, 0.5);
     }
 }
 
@@ -1052,9 +1052,10 @@ test "qwen4 C-ABI qs_model_vtable_v1 live GPU E2E over real SafeTensors checkpoi
             \\  "head_dim": 64,
             \\  "full_attention_interval": 2,
             \\  "hc_count": 4,
-            \\  "num_experts": 64,
-            \\  "num_experts_per_tok": 4,
-            \\  "moe_intermediate_size": 128,
+            \\  "hc_lowrank": 64,
+            \\  "num_experts": 8,
+            \\  "num_experts_per_tok": 2,
+            \\  "moe_intermediate_size": 256,
             \\  "shared_expert_intermediate_size": 256,
             \\  "hint8_quant": { "block_size": 256, "hadamard": 256 }
             \\}
@@ -1075,9 +1076,10 @@ test "qwen4 C-ABI qs_model_vtable_v1 live GPU E2E over real SafeTensors checkpoi
             \\  "head_dim": 64,
             \\  "full_attention_interval": 2,
             \\  "hc_count": 4,
-            \\  "num_experts": 64,
-            \\  "num_experts_per_tok": 4,
-            \\  "moe_intermediate_size": 128,
+            \\  "hc_lowrank": 64,
+            \\  "num_experts": 8,
+            \\  "num_experts_per_tok": 2,
+            \\  "moe_intermediate_size": 256,
             \\  "shared_expert_intermediate_size": 256,
             \\  "quantization": { "bits": 4, "group_size": 64 }
             \\}
@@ -1123,10 +1125,10 @@ test "qwen4 C-ABI qs_model_vtable_v1 live GPU E2E over real SafeTensors checkpoi
             try addSynthHcBlock(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp_hyper_connection", .{base}), true);
 
             if (li == 0) {
-                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_qkv.weight", .{base}), &.{ 256, 256 }, 0.1);
+                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_qkv.weight", .{base}), &.{ 512, 256 }, 0.1);
                 try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_z.weight", .{base}), &.{ 256, 256 }, 0.1);
-                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_a.weight", .{base}), &.{ 256, 256 }, 0.1);
-                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_b.weight", .{base}), &.{ 256, 256 }, 0.1);
+                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_a.weight", .{base}), &.{ 4, 256 }, 0.1);
+                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_b.weight", .{base}), &.{ 4, 256 }, 0.1);
                 if (case.is_hint8) {
                     try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.out_proj.weight", .{base}), "I8", &.{ 256, 256 }, 3, 1);
                     try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.out_proj.scales", .{base}), &.{ 1, 256 }, 0.01);
@@ -1135,14 +1137,14 @@ test "qwen4 C-ABI qs_model_vtable_v1 live GPU E2E over real SafeTensors checkpoi
                     try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.out_proj.scales", .{base}), &.{ 256, 4 }, 0.05);
                     try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.out_proj.biases", .{base}), &.{ 256, 4 }, 0.01);
                 }
-                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.conv1d.weight", .{base}), &.{ 256, 4 }, 0.2);
+                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.conv1d.weight", .{base}), &.{ 512, 4 }, 0.2);
                 try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.A_log", .{base}), &.{4}, -0.1);
-                try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.dt_bias", .{base}), &.{4}, 0.2);
-                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.norm.weight", .{base}), &.{128}, 1.0);
+                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.dt_bias", .{base}), &.{4}, 0.2);
+                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.norm.weight", .{base}), &.{64}, 1.0);
             } else {
-                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.q_proj.weight", .{base}), &.{ 256, 256 }, 0.1);
-                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.k_proj.weight", .{base}), &.{ 256, 256 }, 0.1);
-                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.v_proj.weight", .{base}), &.{ 256, 256 }, 0.1);
+                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.q_proj.weight", .{base}), &.{ 512, 256 }, 0.1);
+                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.k_proj.weight", .{base}), &.{ 128, 256 }, 0.1);
+                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.v_proj.weight", .{base}), &.{ 128, 256 }, 0.1);
                 if (case.is_hint8) {
                     try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.o_proj.weight", .{base}), "I8", &.{ 256, 256 }, 3, 1);
                     try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.o_proj.scales", .{base}), &.{ 1, 256 }, 0.01);
@@ -1158,19 +1160,19 @@ test "qwen4 C-ABI qs_model_vtable_v1 live GPU E2E over real SafeTensors checkpoi
                 try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.k_layernorm.weight", .{base}), &.{128}, 1.0);
             }
 
-            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.gate.weight", .{base}), &.{ 256, 64 }, 0.1);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.gate.weight", .{base}), &.{ 8, 256 }, 0.1);
             try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert_gate.weight", .{base}), &.{256}, 0.2);
             try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.gate_proj.weight", .{base}), &.{ 256, 256 }, 0.1);
             try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.up_proj.weight", .{base}), &.{ 256, 256 }, 0.1);
             try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.down_proj.weight", .{base}), &.{ 256, 256 }, 0.1);
             if (case.is_hint8) {
-                try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj.weight", .{base}), "I8", &.{ 2, 256, 256 }, 3, 1);
-                try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj.scales", .{base}), &.{ 2, 1, 256 }, 0.01);
-                try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj.weight", .{base}), "I8", &.{ 2, 256, 256 }, 3, 1);
-                try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj.scales", .{base}), &.{ 2, 1, 256 }, 0.01);
+                try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj.weight", .{base}), "I8", &.{ 8, 512, 256 }, 3, 1);
+                try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj.scales", .{base}), &.{ 8, 1, 512 }, 0.01);
+                try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj.weight", .{base}), "I8", &.{ 8, 256, 256 }, 3, 1);
+                try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj.scales", .{base}), &.{ 8, 1, 256 }, 0.01);
             } else {
-                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj.weight", .{base}), &.{ 256, 256 }, 0.1);
-                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj.weight", .{base}), &.{ 256, 256 }, 0.1);
+                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj.weight", .{base}), &.{ 8, 512, 256 }, 0.1);
+                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj.weight", .{base}), &.{ 8, 256, 256 }, 0.1);
             }
         }
 
@@ -1213,7 +1215,11 @@ test "qwen4 C-ABI qs_model_vtable_v1 live GPU E2E over real SafeTensors checkpoi
 
         // 1. Prefill (4 tokens, single CB)
         var pf_logits: qwen4.vtable.QsLogitsView = .{};
-        try std.testing.expect(vt.prefill(handle, slot, qwen4.vtable.Span(u32).of(&prompt), 0, true, &pf_logits).isOk());
+        const pf_v = vt.prefill(handle, slot, qwen4.vtable.Span(u32).of(&prompt), 0, true, &pf_logits);
+        if (!pf_v.isOk()) {
+            std.debug.print("[qwen4 C-ABI E2E] route={s} prefill failed: code={s} why={s}\n", .{ if (case.is_hint8) "hint8" else "oq4e", @tagName(pf_v.code), pf_v.why.slice() });
+        }
+        try std.testing.expect(pf_v.isOk());
         try std.testing.expectEqual(@as(u32, 512), pf_logits.len);
         const pf_s: [*]const f32 = @ptrCast(@alignCast(pf_logits.ptr.?));
         for (0..512) |vi| try std.testing.expect(std.math.isFinite(pf_s[vi]));
@@ -1247,5 +1253,339 @@ test "qwen4 C-ABI qs_model_vtable_v1 live GPU E2E over real SafeTensors checkpoi
         std.debug.print("[qwen4 C-ABI SafeTensors GPU E2E] route={s} PASS: active_bytes={d} metrics={s}\n", .{
             if (case.is_hint8) "hint8" else "oq4e", mem.active, metrics.slice(),
         });
+
+        // 5. Verify exported `qs_engine_v1` own-thread lifecycle (`qsrv --engine qwen4` ABI)
+        {
+            const eng = qwen4.engine_entry.qs_engine_get_v1();
+            var e_info: qwen4.engine_entry.Info = .{};
+            var e_v: qwen4.engine_entry.Verdict = .{};
+            const eh = eng.open(&open_req, &e_info, &e_v) orelse return error.TestUnexpectedResult;
+            defer eng.close(eh);
+            try std.testing.expect(e_v.isOk());
+            try std.testing.expectEqual(@as(u32, 512), e_info.vocab_size);
+
+            const SinkState = struct {
+                mu: std.Io.Mutex = .init,
+                cond: std.Io.Condition = .init,
+                got_prefilled: bool = false,
+                got_finished: bool = false,
+                finish_reason: qwen4.engine_entry.Reason = .failed,
+                n_tokens: u32 = 0,
+                fn onEvent(ctx_ptr: *anyopaque, _: u64, ev: *const qwen4.engine_entry.Event) callconv(.c) qwen4.engine_entry.Action {
+                    const st: *@This() = @ptrCast(@alignCast(ctx_ptr));
+                    const test_io = std.Io.Threaded.global_single_threaded.io();
+                    st.mu.lockUncancelable(test_io);
+                    defer st.mu.unlock(test_io);
+                    switch (ev.kind) {
+                        .prefilled => st.got_prefilled = true,
+                        .tokens => st.n_tokens += @intCast(ev.tokens.len),
+                        .finished => {
+                            st.got_finished = true;
+                            st.finish_reason = ev.reason;
+                            st.cond.broadcast(test_io);
+                        },
+                        .audio => {},
+                    }
+                    return .go;
+                }
+            };
+            var ss: SinkState = .{};
+            const req: qwen4.engine_entry.Request = .{
+                .prompt = qwen4.vtable.Span(u32).of(&prompt),
+                .max_tokens = 3,
+                .sampling = .{ .temperature = 0.0, .seed = 42, .seeded = true },
+            };
+            try std.testing.expect(eng.submit(eh, 7, &req, .{ .ctx = @ptrCast(&ss), .event = SinkState.onEvent }).isOk());
+            ss.mu.lockUncancelable(io);
+            while (!ss.got_finished) ss.cond.waitUncancelable(io, &ss.mu);
+            ss.mu.unlock(io);
+            try std.testing.expect(ss.got_prefilled);
+            try std.testing.expectEqual(@as(u32, 3), ss.n_tokens);
+            try std.testing.expectEqual(qwen4.engine_entry.Reason.length, ss.finish_reason);
+            std.debug.print("[qwen4 qs_engine_v1 E2E] route={s} PASS: prefilled=true emitted={d}\n", .{
+                if (case.is_hint8) "hint8" else "oq4e", ss.n_tokens,
+            });
+        }
     }
+}
+
+test "qwen4_model live GPU parity: MoeRouteSortCore (bf16 & f32) + GdnPrepCore (conv_state+L2+decay) vs f64 oracle" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
+
+    var arena = try ctx.createArena(16 * 1024 * 1024);
+    defer arena.deinit();
+
+    // 1. MoeRouteSortCore (bf16 & f32): exact 0-mismatch deterministic CSR parity
+    const M: u32 = 9;
+    const TOPK: u32 = 4;
+    const E: u32 = 16;
+    const TA: u32 = M * TOPK;
+    const r_inds = try arena.allocTensor(&.{@intCast(TA)}, .uint32);
+    const r_sc_bf16 = try arena.allocTensor(&.{@intCast(TA)}, .bfloat16);
+    const r_sc_f32 = try arena.allocTensor(&.{@intCast(TA)}, .float32);
+    const offs_out = try arena.allocTensor(&.{@intCast(E + 1)}, .uint32);
+    const toks_out = try arena.allocTensor(&.{@intCast(TA)}, .uint32);
+    const rws_out = try arena.allocTensor(&.{@intCast(TA)}, .float32);
+
+    var rng = std.Random.DefaultPrng.init(0xC0DE_4411);
+    const r = rng.random();
+    for (0..TA) |i| {
+        r_inds.hostSlice(u32).?[i] = r.intRangeLessThan(u32, 0, E);
+        const f: f32 = r.float(f32);
+        r_sc_f32.hostSlice(f32).?[i] = f;
+        r_sc_bf16.hostSlice(u16).?[i] = qs.f32ToBf16(f);
+    }
+
+    for ([_]bool{ true, false }) |is_bf16| {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        _ = try qwen4_model.dispatch.encodeMoeRouteSort(ctx.dev, &ctx.pipelines, &enc, .{
+            .r_inds = r_inds,
+            .r_scores = if (is_bf16) r_sc_bf16 else r_sc_f32,
+            .expert_offsets = offs_out,
+            .token_indices = toks_out,
+            .sorted_weights = rws_out,
+            .m_tokens = M,
+            .topk = TOPK,
+            .num_experts = E,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        // Independent CPU reference
+        var exp_offs: [E + 1]u32 = @splat(0);
+        for (0..TA) |i| exp_offs[r_inds.hostSlice(u32).?[i] + 1] += 1;
+        for (0..E) |e| exp_offs[e + 1] += exp_offs[e];
+        for (0..E + 1) |e| try std.testing.expectEqual(exp_offs[e], offs_out.hostSlice(u32).?[e]);
+
+        var cursor = exp_offs;
+        for (0..TA) |i| {
+            const e = r_inds.hostSlice(u32).?[i];
+            const pos = cursor[e];
+            cursor[e] += 1;
+            try std.testing.expectEqual(@as(u32, @intCast(i / TOPK)), toks_out.hostSlice(u32).?[pos]);
+            const want_w: f32 = if (is_bf16) bf16ToF32(r_sc_bf16.hostSlice(u16).?[i]) else r_sc_f32.hostSlice(f32).?[i];
+            try std.testing.expectEqual(@as(u32, @bitCast(want_w)), @as(u32, @bitCast(rws_out.hostSlice(f32).?[pos])));
+        }
+    }
+
+    // 2. GdnConvQkNormCore + GdnDecayBetaCore vs f64 math oracle (2 consecutive steps verifying state!)
+    const GM: u32 = 3;
+    const HK: u32 = 2;
+    const HV: u32 = 4;
+    const DK: u32 = 64;
+    const CK: u32 = 4;
+    const QKV_DIM: u32 = (2 * HK + HV) * DK;
+    const qkv_in = try arena.allocTensor(&.{ @intCast(GM), @intCast(QKV_DIM) }, .bfloat16);
+    const conv_w = try arena.allocTensor(&.{ @intCast(QKV_DIM), @intCast(CK) }, .bfloat16);
+    const conv_st = try arena.allocTensor(&.{ @intCast(CK - 1), @intCast(QKV_DIM) }, .bfloat16);
+    const q_out = try arena.allocTensor(&.{ 1, @intCast(GM), @intCast(HK), @intCast(DK) }, .bfloat16);
+    const k_out = try arena.allocTensor(&.{ 1, @intCast(GM), @intCast(HK), @intCast(DK) }, .bfloat16);
+    const v_out = try arena.allocTensor(&.{ 1, @intCast(GM), @intCast(HV), @intCast(DK) }, .bfloat16);
+    const a_in = try arena.allocTensor(&.{ @intCast(GM), @intCast(HV) }, .bfloat16);
+    const b_in = try arena.allocTensor(&.{ @intCast(GM), @intCast(HV) }, .bfloat16);
+    const a_log = try arena.allocTensor(&.{@intCast(HV)}, .float32);
+    const dt_bias = try arena.allocTensor(&.{@intCast(HV)}, .bfloat16);
+    const g_out = try arena.allocTensor(&.{ 1, @intCast(GM), @intCast(HV) }, .float32);
+    const beta_out = try arena.allocTensor(&.{ 1, @intCast(GM), @intCast(HV) }, .float32);
+
+    fillBf16(qkv_in.hostSlice(u16).?, 0x5511, 0.5);
+    fillBf16(conv_w.hostSlice(u16).?, 0x5512, 0.3);
+    @memset(conv_st.hostSlice(u16).?, 0);
+    fillBf16(a_in.hostSlice(u16).?, 0x5513, 0.7);
+    fillBf16(b_in.hostSlice(u16).?, 0x5514, 0.7);
+    for (0..HV) |h| {
+        a_log.hostSlice(f32).?[h] = -0.5 + 0.2 * @as(f32, @floatFromInt(h));
+        dt_bias.hostSlice(u16).?[h] = qs.f32ToBf16(0.1 * @as(f32, @floatFromInt(h)));
+    }
+
+    var cb = try ctx.beginCommandBuffer(false);
+    var enc = try cb.beginCompute();
+    _ = try qwen4_model.dispatch.encodeGdnConvQkNorm(ctx.dev, &ctx.pipelines, &enc, .{
+        .qkv_in = qkv_in,
+        .conv_w = conv_w,
+        .conv_state_io = conv_st,
+        .q_out = q_out,
+        .k_out = k_out,
+        .v_out = v_out,
+        .m_rows = GM,
+        .hk = HK,
+        .hv = HV,
+        .dk = DK,
+        .conv_k = CK,
+        .eps = 1e-6,
+    });
+    _ = try qwen4_model.dispatch.encodeGdnDecayBeta(ctx.dev, &ctx.pipelines, &enc, .{
+        .a_in = a_in,
+        .b_in = b_in,
+        .a_log = a_log,
+        .dt_bias = dt_bias,
+        .g_out = g_out,
+        .beta_out = beta_out,
+        .m_rows = GM,
+        .hv = HV,
+    });
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    // Verify g_out and beta_out against f64 oracle (`qwen4_math_ref`)
+    for (0..GM) |m| {
+        for (0..HV) |h| {
+            const idx = m * HV + h;
+            const av = qwen4.qwen4_math_ref.bf16ToF64(a_in.hostSlice(u16).?[idx]);
+            const dtv = qwen4.qwen4_math_ref.bf16ToF64(dt_bias.hostSlice(u16).?[h]);
+            const al = @as(f64, a_log.hostSlice(f32).?[h]);
+            const want_g = -@exp(al) * qwen4.qwen4_math_ref.softplusF64(av + dtv);
+            const bv = qwen4.qwen4_math_ref.bf16ToF64(b_in.hostSlice(u16).?[idx]);
+            const want_beta = qwen4.qwen4_math_ref.sigmoidF64(bv);
+            try std.testing.expect(@abs(@as(f64, g_out.hostSlice(f32).?[idx]) - want_g) < 1e-5);
+            try std.testing.expect(@abs(@as(f64, beta_out.hostSlice(f32).?[idx]) - want_beta) < 1e-5);
+        }
+    }
+    // Verify conv_st[CK-2] equals last input row qkv_in[GM-1] bit-for-bit!
+    for (0..QKV_DIM) |c| {
+        const st_last = conv_st.hostSlice(u16).?[(CK - 2) * QKV_DIM + c];
+        const in_last = qkv_in.hostSlice(u16).?[(GM - 1) * QKV_DIM + c];
+        try std.testing.expectEqual(in_last, st_last);
+    }
+    // Verify K head 0 row 0 L2 norm is ~1.0 and Q head 0 row 0 L2 norm is ~1/sqrt(DK)
+    var k_sq: f64 = 0.0;
+    var q_sq: f64 = 0.0;
+    for (0..DK) |d| {
+        const kv = qwen4.qwen4_math_ref.bf16ToF64(k_out.hostSlice(u16).?[d]);
+        const qv = qwen4.qwen4_math_ref.bf16ToF64(q_out.hostSlice(u16).?[d]);
+        k_sq += kv * kv;
+        q_sq += qv * qv;
+    }
+    try std.testing.expect(@abs(@sqrt(k_sq) - 1.0) < 2e-2);
+    try std.testing.expect(@abs(@sqrt(q_sq) - 1.0 / @sqrt(@as(f64, @floatFromInt(DK)))) < 2e-2);
+    std.debug.print("[qwen4_model GPU parity] MoeRouteSortCore(bf16+f32) + GdnPrepCore(conv+L2+decay): PASS\n", .{});
+}
+
+test "qwen4 forward_dataflow live GPU parity: encodeHcRead + encodeHcWrite vs f64 qwen4_math_ref oracle" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    var arena = try ctx.createArena(16 * 1024 * 1024);
+    defer arena.deinit();
+
+    const M: i32 = 3;
+    const HC: i32 = 4;
+    const H: i32 = 256;
+    const KH: i32 = HC * H;
+    const LR: i32 = 64;
+    const eps: f32 = 1e-6;
+    const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(HC));
+
+    const h_in = try arena.allocTensor(&.{ M, HC, H }, .bfloat16);
+    const hc_norm = try arena.allocTensor(&.{ HC, H }, .bfloat16);
+    const w_down_gpu = try arena.allocTensor(&.{ LR, KH }, .bfloat16);
+    const w_up_gpu = try arena.allocTensor(&.{ KH, LR }, .bfloat16);
+    const w_inj_gpu = try arena.allocTensor(&.{ HC, KH }, .bfloat16);
+    const mixed_out = try arena.allocTensor(&.{ M, H }, .bfloat16);
+    const inj_out = try arena.allocTensor(&.{ M, HC }, .bfloat16);
+    const branch_out = try arena.allocTensor(&.{ M, H }, .bfloat16);
+    const h_next_out = try arena.allocTensor(&.{ M, HC, H }, .bfloat16);
+
+    fillBf16(h_in.hostSlice(u16).?, 0xA101, 0.7);
+    fillBf16(hc_norm.hostSlice(u16).?, 0xA102, 0.3);
+    fillBf16(w_down_gpu.hostSlice(u16).?, 0xA103, 0.15);
+    fillBf16(w_up_gpu.hostSlice(u16).?, 0xA104, 0.15);
+    fillBf16(w_inj_gpu.hostSlice(u16).?, 0xA105, 0.15);
+    fillBf16(branch_out.hostSlice(u16).?, 0xA106, 0.5);
+
+    // Save raw weights in f64 BEFORE load-time delta/+1 and inv_hc scaling so oracle checks full pipeline!
+    const alloc = std.testing.allocator;
+    const norm_f64 = try alloc.alloc(f64, @intCast(KH));
+    defer alloc.free(norm_f64);
+    const wdown_f64 = try alloc.alloc(f64, @intCast(LR * KH));
+    defer alloc.free(wdown_f64);
+    const wup_f64 = try alloc.alloc(f64, @intCast(KH * LR));
+    defer alloc.free(wup_f64);
+    const winj_f64 = try alloc.alloc(f64, @intCast(HC * KH));
+    defer alloc.free(winj_f64);
+
+    for (hc_norm.hostSlice(u16).?, norm_f64) |*g, *r| {
+        r.* = qwen4.qwen4_math_ref.bf16ToF64(g.*);
+        g.* = qs.f32ToBf16(bf16ToF32(g.*) + 1.0); // delta_one == true
+    }
+    for (w_down_gpu.hostSlice(u16).?, wdown_f64) |*g, *r| {
+        r.* = qwen4.qwen4_math_ref.bf16ToF64(g.*);
+        g.* = qs.f32ToBf16(bf16ToF32(g.*) * inv_hc);
+    }
+    for (w_up_gpu.hostSlice(u16).?, wup_f64) |g, *r| r.* = qwen4.qwen4_math_ref.bf16ToF64(g);
+    for (w_inj_gpu.hostSlice(u16).?, winj_f64) |*g, *r| {
+        r.* = qwen4.qwen4_math_ref.bf16ToF64(g.*);
+        g.* = qs.f32ToBf16(bf16ToF32(g.*) * inv_hc);
+    }
+
+    const ones_lr = try arena.allocTensor(&.{ M, LR }, .bfloat16);
+    @memset(ones_lr.hostSlice(u16).?, qs.f32ToBf16(1.0));
+    const two_s = try arena.allocTensor(&.{1}, .bfloat16);
+    two_s.hostSlice(u16).?[0] = qs.f32ToBf16(2.0);
+    const hc_sc: qwen4.routes.forward_dataflow.HcScratch = .{
+        .n4_unit = try arena.allocTensor(&.{ M, HC, H }, .bfloat16),
+        .n4 = try arena.allocTensor(&.{ M, HC, H }, .bfloat16),
+        .down = try arena.allocTensor(&.{ M, LR }, .bfloat16),
+        .act = try arena.allocTensor(&.{ M, LR }, .bfloat16),
+        .ones_lr = ones_lr,
+        .up = try arena.allocTensor(&.{ M, KH }, .bfloat16),
+        .mix = try arena.allocTensor(&.{ M, HC, H }, .bfloat16),
+        .prod = try arena.allocTensor(&.{ M, HC, H }, .bfloat16),
+        .raw_inj = try arena.allocTensor(&.{ M, HC }, .bfloat16),
+        .sig_inj = try arena.allocTensor(&.{ M, HC }, .bfloat16),
+        .two_s = two_s,
+        .add4 = try arena.allocTensor(&.{ M, HC, H }, .bfloat16),
+        .lin_scratch_kh = .{},
+        .lin_scratch_lr = .{},
+    };
+
+    var cb = try ctx.beginCommandBuffer(false);
+    var enc = try cb.beginCompute();
+    try qwen4.routes.forward_dataflow.encodeHcRead(ctx.dev, &ctx.pipelines, &enc, h_in, .{
+        .hc_norm = hc_norm,
+        .down = .{ .bf16 = w_down_gpu },
+        .up = .{ .bf16 = w_up_gpu },
+        .inject = .{ .bf16 = w_inj_gpu },
+    }, eps, mixed_out, inj_out, hc_sc);
+    try qwen4.routes.forward_dataflow.encodeHcWrite(ctx.dev, &ctx.pipelines, &enc, h_in, branch_out, inj_out, h_next_out, hc_sc.add4);
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    // Compare every row against independent pure-Zig f64 oracle (`qwen4_math_ref`)
+    var max_mix_err: f64 = 0.0;
+    var max_inj_err: f64 = 0.0;
+    var max_nxt_err: f64 = 0.0;
+    var stream_row: [@intCast(KH)]f64 = undefined;
+    var ref_mixed: [@intCast(H)]f64 = undefined;
+    var ref_inj: [@intCast(HC)]f64 = undefined;
+    var ref_br: [@intCast(H)]f64 = undefined;
+
+    for (0..@as(usize, @intCast(M))) |row| {
+        for (0..@as(usize, @intCast(KH))) |k| {
+            stream_row[k] = qwen4.qwen4_math_ref.bf16ToF64(h_in.hostSlice(u16).?[row * @as(usize, @intCast(KH)) + k]);
+        }
+        try qwen4.qwen4_math_ref.hcReadRowRef(alloc, &stream_row, norm_f64, wdown_f64, wup_f64, winj_f64, @intCast(HC), @intCast(H), @intCast(LR), eps, true, &ref_mixed, &ref_inj);
+        for (0..@as(usize, @intCast(H))) |d| {
+            const got = qwen4.qwen4_math_ref.bf16ToF64(mixed_out.hostSlice(u16).?[row * @as(usize, @intCast(H)) + d]);
+            max_mix_err = @max(max_mix_err, @abs(got - ref_mixed[d]));
+            ref_br[d] = qwen4.qwen4_math_ref.bf16ToF64(branch_out.hostSlice(u16).?[row * @as(usize, @intCast(H)) + d]);
+        }
+        for (0..@as(usize, @intCast(HC))) |s| {
+            const got = qwen4.qwen4_math_ref.bf16ToF64(inj_out.hostSlice(u16).?[row * @as(usize, @intCast(HC)) + s]);
+            max_inj_err = @max(max_inj_err, @abs(got - ref_inj[s]));
+        }
+        qwen4.qwen4_math_ref.hcWriteRowRef(&stream_row, &ref_br, &ref_inj, @intCast(HC), @intCast(H));
+        for (0..@as(usize, @intCast(KH))) |k| {
+            const got = qwen4.qwen4_math_ref.bf16ToF64(h_next_out.hostSlice(u16).?[row * @as(usize, @intCast(KH)) + k]);
+            max_nxt_err = @max(max_nxt_err, @abs(got - stream_row[k]));
+        }
+    }
+    std.debug.print("[qwen4 HC GPU parity vs f64] max_mix_err={d:.5} max_inj_err={d:.5} max_nxt_err={d:.5}\n", .{ max_mix_err, max_inj_err, max_nxt_err });
+    try std.testing.expect(max_mix_err < 3e-2);
+    try std.testing.expect(max_inj_err < 3e-2);
+    try std.testing.expect(max_nxt_err < 4e-2);
 }

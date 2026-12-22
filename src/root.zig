@@ -7,6 +7,7 @@ pub const kv_cache = @import("kv_cache.zig");
 pub const routes = @import("routes/root.zig");
 pub const engine = @import("engine.zig");
 pub const vtable = @import("vtable.zig");
+pub const engine_entry = @import("engine_entry.zig");
 pub const ple_hash = @import("shared/ple_hash.zig");
 pub const qsa_geom = @import("shared/qsa_geom.zig");
 pub const rope = @import("shared/rope.zig");
@@ -18,10 +19,15 @@ pub const ple_storage = @import("shared/ple_storage.zig");
 pub const checkpoint_loader = @import("shared/checkpoint_loader.zig");
 pub const metal_weights = @import("shared/metal_weights.zig");
 pub const model_weights = @import("shared/model_weights.zig");
+pub const linear_dispatch = @import("shared/linear_dispatch.zig");
+pub const qwen4_math_ref = @import("shared/qwen4_math_ref.zig");
 pub const metal_executor = @import("metal_executor.zig");
 
 comptime {
     _ = vtable.qs_model_vtable_v1;
+    _ = engine_entry.qs_engine_v1;
+    _ = engine_entry.mlx_serve_engine_v1;
+    _ = engine_entry.qs_engine_get_v1;
 }
 
 test {
@@ -31,6 +37,7 @@ test {
     _ = routes;
     _ = engine;
     _ = vtable;
+    _ = engine_entry;
     _ = ple_hash;
     _ = qsa_geom;
     _ = rope;
@@ -42,5 +49,7 @@ test {
     _ = checkpoint_loader;
     _ = metal_weights;
     _ = model_weights;
+    _ = linear_dispatch;
+    _ = qwen4_math_ref;
     _ = metal_executor;
 }

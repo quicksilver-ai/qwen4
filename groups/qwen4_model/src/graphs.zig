@@ -656,13 +656,405 @@ pub const graph_qwen4_dflash2_target_tap_mean = makeTargetTapGraph("qwen4_dflash
 pub const graph_qwen4_dflash2_target_tap_sum = makeTargetTapGraph("qwen4_dflash2_target_tap_sum", &node_hc_tap_sum_loader);
 pub const graph_qwen4_dflash2_target_tap_stream0 = makeTargetTapGraph("qwen4_dflash2_target_tap_stream0", &node_hc_tap_stream0_loader);
 
+// ── 4. Deterministic Single-TG MoE Routing CSR Sort (`MoeRouteSortCore`, 2 graphs) ─
+
+fn makeMoeScoreLoaderNode(comptime id: []const u8, comptime sym: []const u8, comptime vt: c.ValueType) tree.KernelNode {
+    return tree.KernelNode.init(
+        id,
+        .{
+            .role = .source_loader,
+            .in_arity = 0,
+            .out_arity = 1,
+            .granularity = .row_segment,
+            .supported_tiles = &TILE_1D,
+            .type_pairs = &.{.{ .in = vt, .out = VT_F32 }},
+            .width_ratio = RATIO_1_1,
+            .output_transform = .none,
+            .operands = &.{
+                .{ .name = "r_scores", .spec = .{ .buffer_ro = .{ .value_type = vt, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+            },
+            .needs_context = CTX_COL_ONLY,
+            .load_schedule = .default,
+            .block_m = 1,
+            .block_k = 1,
+            .cpp_symbol = sym,
+            .cpp_header = "qwen4_model/moe_route_sort.qkh.hpp",
+        },
+        makeRefFn(id),
+        METAL_ONLY_BACKEND,
+        null,
+        null,
+    );
+}
+
+pub const node_moe_score_bf16_loader = makeMoeScoreLoaderNode("moe_score_bf16_loader", "MoeScoreBf16Loader", VT_BF16);
+pub const node_moe_score_f32_loader = makeMoeScoreLoaderNode("moe_score_f32_loader", "MoeScoreF32Loader", VT_F32);
+
+pub const node_moe_route_csr_u32_store: tree.KernelNode = tree.KernelNode.init(
+    "moe_route_csr_u32_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "expert_offsets", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+            .{ .name = "token_indices", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+        },
+        .needs_context = CTX_ROW_COL_LEN,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "MoeRouteCsrU32Store",
+        .cpp_header = "qwen4_model/moe_route_sort.qkh.hpp",
+    },
+    makeRefFn("moe_route_csr_u32_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_moe_route_csr_store: tree.KernelNode = tree.KernelNode.init(
+    "moe_route_csr_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "sorted_weights", .spec = .{ .buffer_wo = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+        },
+        .needs_context = CTX_ROW_COL_LEN,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "MoeRouteCsrStore",
+        .cpp_header = "qwen4_model/moe_route_sort.qkh.hpp",
+    },
+    makeRefFn("moe_route_csr_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    &node_moe_route_csr_u32_store,
+);
+
+const MOE_SORT_ROOT_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "r_inds", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+    .{ .name = "m_tokens", .spec = .scalar_u32, .required = true },
+    .{ .name = "topk", .spec = .scalar_u32, .required = true },
+    .{ .name = "num_experts", .spec = .scalar_u32, .required = true },
+};
+
+fn makeMoeRouteSortGraph(comptime id: []const u8, comptime in_node: *const tree.KernelNode, comptime in_vt: c.ValueType) tree.Graph {
+    return .{
+        .single = .{
+            .map = tree.MapCore.initMinimalMetal(
+                id,
+                .{
+                    .role = .core_map,
+                    .in_arity = 1,
+                    .out_arity = 1,
+                    .granularity = .row_segment,
+                    .supported_tiles = &TILE_1D,
+                    .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .width_ratio = RATIO_1_1,
+                    .output_transform = .none,
+                    .operands = &MOE_SORT_ROOT_OPERANDS,
+                    .needs_context = c.ContextMask.empty,
+                    .load_schedule = .default,
+                    .block_m = 1,
+                    .block_k = 1,
+                    .cpp_symbol = "MoeRouteSortCore",
+                    .cpp_header = "qwen4_model/moe_route_sort.qkh.hpp",
+                },
+                CONSTRAINTS_8,
+                4112,
+                makeRefFn("moe_route_sort_core"),
+                METAL_ONLY_BACKEND,
+                .{ .in = in_node, .store = &node_moe_route_csr_store },
+                .{
+                    .in = .{
+                        .accepted_granularity = .row_segment,
+                        .accepted_tiles = &TILE_1D,
+                        .accepted_type_pairs = &.{.{ .in = in_vt, .out = VT_F32 }},
+                        .accepted_width_ratio = RATIO_1_1,
+                        .accepted_transforms = c.TransformSet.only_none,
+                        .available_context = CTX_FULL,
+                        .operand_constraints = CONSTRAINTS_8,
+                        .supports_load_before_prologue = false,
+                    },
+                    .store = .{
+                        .accepted_granularity = .row_segment,
+                        .accepted_tiles = &TILE_1D,
+                        .accepted_type_pairs = &.{ .{ .in = VT_F32, .out = VT_F32 }, .{ .in = VT_F32, .out = VT_U32 } },
+                        .accepted_width_ratio = RATIO_1_1,
+                        .accepted_transforms = c.TransformSet.only_none,
+                        .available_context = CTX_FULL,
+                        .operand_constraints = CONSTRAINTS_8,
+                        .supports_load_before_prologue = false,
+                    },
+                },
+            ),
+        },
+    };
+}
+
+pub const graph_qwen4_moe_route_sort_bf16 = makeMoeRouteSortGraph("qwen4_moe_route_sort_bf16", &node_moe_score_bf16_loader, VT_BF16);
+pub const graph_qwen4_moe_route_sort_f32 = makeMoeRouteSortGraph("qwen4_moe_route_sort_f32", &node_moe_score_f32_loader, VT_F32);
+
+// ── 5. Fused GDN Pre-Recurrence Prep (`GdnConvQkNormCore` & `GdnDecayBetaCore`) ──
+
+pub const node_gdn_qkv_input_loader: tree.KernelNode = tree.KernelNode.init(
+    "gdn_qkv_input_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "qkv_in", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_ROW_COL_LEN,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "GdnQkvInputLoader",
+        .cpp_header = "qwen4_model/gdn_prep.qkh.hpp",
+    },
+    makeRefFn("gdn_qkv_input_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_gdn_qkv_split_store: tree.KernelNode = tree.KernelNode.init(
+    "gdn_qkv_split_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "conv_state_io", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "q_out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "k_out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "v_out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_FULL,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "GdnQkvSplitStore",
+        .cpp_header = "qwen4_model/gdn_prep.qkh.hpp",
+    },
+    makeRefFn("gdn_qkv_split_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const GDN_CONV_ROOT_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "conv_w", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+    .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
+    .{ .name = "hk", .spec = .scalar_u32, .required = true },
+    .{ .name = "hv", .spec = .scalar_u32, .required = true },
+    .{ .name = "dk", .spec = .scalar_u32, .required = true },
+    .{ .name = "conv_k", .spec = .scalar_u32, .required = true },
+    .{ .name = "eps", .spec = .scalar_f32, .required = true },
+};
+
+pub const graph_qwen4_gdn_conv_qk_norm_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_gdn_conv_qk_norm_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &GDN_CONV_ROOT_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "GdnConvQkNormCore",
+                .cpp_header = "qwen4_model/gdn_prep.qkh.hpp",
+            },
+            CONSTRAINTS_8,
+            16,
+            makeRefFn("gdn_conv_qk_norm_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_gdn_qkv_input_loader, .store = &node_gdn_qkv_split_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
+pub const node_gdn_ab_input_loader: tree.KernelNode = tree.KernelNode.init(
+    "gdn_ab_input_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "a_in", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "a_log", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+            .{ .name = "dt_bias", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .row } }, .required = true },
+        },
+        .needs_context = CTX_ROW_COL_LEN,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "GdnAbInputLoader",
+        .cpp_header = "qwen4_model/gdn_prep.qkh.hpp",
+    },
+    makeRefFn("gdn_ab_input_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_gdn_decay_beta_store: tree.KernelNode = tree.KernelNode.init(
+    "gdn_decay_beta_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "b_in", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "g_out", .spec = .{ .buffer_wo = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "beta_out", .spec = .{ .buffer_wo = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_ROW_COL_LEN,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "GdnDecayBetaStore",
+        .cpp_header = "qwen4_model/gdn_prep.qkh.hpp",
+    },
+    makeRefFn("gdn_decay_beta_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const GDN_DECAY_ROOT_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
+    .{ .name = "hv", .spec = .scalar_u32, .required = true },
+};
+
+pub const graph_qwen4_gdn_decay_beta_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_gdn_decay_beta_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &GDN_DECAY_ROOT_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "GdnDecayBetaCore",
+                .cpp_header = "qwen4_model/gdn_prep.qkh.hpp",
+            },
+            CONSTRAINTS_8,
+            0,
+            makeRefFn("gdn_decay_beta_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_gdn_ab_input_loader, .store = &node_gdn_decay_beta_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
 // ── Derived Host ABI Params Structs ──────────────────────────────────────────
 
 pub const Dflash2DynConvParams = params.HostParamsType(graph_qwen4_dflash2_dyn_conv_stage0.single);
 pub const Dflash2DynConvRmsNormParams = params.HostParamsType(graph_qwen4_dflash2_dyn_conv_rmsnorm.single);
 pub const Dflash2TargetTapParams = params.HostParamsType(graph_qwen4_dflash2_target_tap_mean.single);
+pub const MoeRouteSortParams = params.HostParamsType(graph_qwen4_moe_route_sort_bf16.single);
+pub const GdnConvQkNormParams = params.HostParamsType(graph_qwen4_gdn_conv_qk_norm_bf16.single);
+pub const GdnDecayBetaParams = params.HostParamsType(graph_qwen4_gdn_decay_beta_bf16.single);
 
-// ── Complete Graph Catalog (12 Composable Qwen4-Model Graphs) ────────────────
+// ── Complete Graph Catalog (16 Composable Qwen4-Model Graphs) ────────────────
 
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_ple_gather_host_bf16 },
@@ -677,6 +1069,10 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_dflash2_target_tap_mean },
     .{ .graph = graph_qwen4_dflash2_target_tap_sum },
     .{ .graph = graph_qwen4_dflash2_target_tap_stream0 },
+    .{ .graph = graph_qwen4_moe_route_sort_bf16 },
+    .{ .graph = graph_qwen4_moe_route_sort_f32 },
+    .{ .graph = graph_qwen4_gdn_conv_qk_norm_bf16 },
+    .{ .graph = graph_qwen4_gdn_decay_beta_bf16 },
 };
 
 comptime {
@@ -687,4 +1083,7 @@ comptime {
     if (@sizeOf(Dflash2DynConvParams) != 24) @compileError("Dflash2DynConvParams must be 6 u32 words (24 bytes)");
     if (@sizeOf(Dflash2DynConvRmsNormParams) != 24) @compileError("Dflash2DynConvRmsNormParams must be 6 u32 words (24 bytes)");
     if (@sizeOf(Dflash2TargetTapParams) != 20) @compileError("Dflash2TargetTapParams must be 5 u32 words (20 bytes)");
+    if (@sizeOf(MoeRouteSortParams) != 12) @compileError("MoeRouteSortParams must be 3 u32 words (12 bytes)");
+    if (@sizeOf(GdnConvQkNormParams) != 24) @compileError("GdnConvQkNormParams must be 6 words (24 bytes)");
+    if (@sizeOf(GdnDecayBetaParams) != 8) @compileError("GdnDecayBetaParams must be 2 u32 words (8 bytes)");
 }
