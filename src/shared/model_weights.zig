@@ -334,6 +334,32 @@ fn loadNormBf16(
     return raw;
 }
 
+fn loadFloat32Vec(
+    arena: *qs.Arena,
+    idx: *const ckpt.CheckpointIndex,
+    name: []const u8,
+    count_out: *u32,
+    bytes_out: *u64,
+) LoadModelError!qs.Tensor {
+    const raw = try mw.loadTensor(arena, idx, name);
+    count_out.* += 1;
+    bytes_out.* += raw.nbytes();
+    if (raw.dtype == .float32) return raw;
+    const dst = try arena.allocTensor(raw.shape[0..raw.ndim], .float32);
+    const dst_s = dst.hostSlice(f32) orelse return error.HostSliceUnavailable;
+    if (raw.dtype == .bfloat16) {
+        const src = raw.hostSlice(u16) orelse return error.HostSliceUnavailable;
+        for (src, dst_s) |sv, *dv| dv.* = bf16ToF32(sv);
+    } else if (raw.dtype == .float16) {
+        const src = raw.hostSlice(u16) orelse return error.HostSliceUnavailable;
+        for (src, dst_s) |sv, *dv| dv.* = @floatCast(@as(f16, @bitCast(sv)));
+    } else {
+        return error.UnsupportedSafetensorsDType;
+    }
+    bytes_out.* += dst.nbytes();
+    return dst;
+}
+
 fn loadConv1d2dBf16(
     arena: *qs.Arena,
     idx: *const ckpt.CheckpointIndex,
@@ -406,10 +432,14 @@ fn loadHcBlock(
     bytes_out: *u64,
 ) LoadModelError!HcTensorBlock {
     var nb: [320]u8 = undefined;
-    const norm = try mw.loadTensor(arena, idx, std.fmt.bufPrint(&nb, "{s}.hc_norm.weight", .{base}) catch return error.MissingRequiredWeight);
-    if (cfg.norm_convention == .delta) applyDeltaPlusOneInplace(norm);
-    count_out.* += 1;
-    bytes_out.* += norm.nbytes();
+    const norm = try loadNormBf16(
+        arena,
+        idx,
+        std.fmt.bufPrint(&nb, "{s}.hc_norm.weight", .{base}) catch return error.MissingRequiredWeight,
+        cfg.norm_convention == .delta,
+        count_out,
+        bytes_out,
+    );
     const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(@max(cfg.hc_count, 1)));
     const down = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&nb, "{s}.input_mix_weight_down", .{base}) catch return error.MissingRequiredWeight, active_route, count_out, bytes_out);
     scaleLinearInplace(down, inv_hc);
@@ -525,8 +555,12 @@ pub fn loadModelWeights(
     const lm_head = blk: {
         for ([_][]const u8{ "lm_head", "language_model.lm_head" }) |hbase| {
             var kb: [160]u8 = undefined;
-            const k = std.fmt.bufPrint(&kb, "{s}.weight", .{hbase}) catch continue;
-            if (idx.get(k) != null) {
+            const k1 = std.fmt.bufPrint(&kb, "{s}.weight", .{hbase}) catch continue;
+            if (idx.get(k1) != null) {
+                break :blk try loadLinearTensor(arena, idx, hbase, active_route, &count, &bytes);
+            }
+            const k2 = std.fmt.bufPrint(&kb, "{s}.weight_q", .{hbase}) catch continue;
+            if (idx.get(k2) != null) {
                 break :blk try loadLinearTensor(arena, idx, hbase, active_route, &count, &bytes);
             }
         }
@@ -543,17 +577,12 @@ pub fn loadModelWeights(
         const hc_attn = try loadHcBlock(arena, idx, std.fmt.bufPrint(&hb, "{s}.attn_hyper_connection", .{base}) catch return error.MissingRequiredWeight, true, cfg, active_route, &count, &bytes);
         const hc_mlp = try loadHcBlock(arena, idx, std.fmt.bufPrint(&hb, "{s}.mlp_hyper_connection", .{base}) catch return error.MissingRequiredWeight, true, cfg, active_route, &count, &bytes);
 
+        const delta = cfg.norm_convention == .delta;
         const attn_block: @FieldType(LayerTensors, "attn") = if (cfg.isFullAttnLayer(@intCast(li))) blk_full: {
-            const q_norm = try mw.loadTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.q_norm.weight", .{base}) catch return error.MissingRequiredWeight);
-            const k_norm = try mw.loadTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.k_norm.weight", .{base}) catch return error.MissingRequiredWeight);
-            const idx_q_norm = try mw.loadTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.indexer.q_layernorm.weight", .{base}) catch return error.MissingRequiredWeight);
-            const idx_k_norm = try mw.loadTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.indexer.k_layernorm.weight", .{base}) catch return error.MissingRequiredWeight);
-            if (cfg.norm_convention == .delta) {
-                applyDeltaPlusOneInplace(q_norm);
-                applyDeltaPlusOneInplace(k_norm);
-                applyDeltaPlusOneInplace(idx_q_norm);
-                applyDeltaPlusOneInplace(idx_k_norm);
-            }
+            const q_norm = try loadNormBf16(arena, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.q_norm.weight", .{base}) catch return error.MissingRequiredWeight, delta, &count, &bytes);
+            const k_norm = try loadNormBf16(arena, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.k_norm.weight", .{base}) catch return error.MissingRequiredWeight, delta, &count, &bytes);
+            const idx_q_norm = try loadNormBf16(arena, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.indexer.q_layernorm.weight", .{base}) catch return error.MissingRequiredWeight, delta, &count, &bytes);
+            const idx_k_norm = try loadNormBf16(arena, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.indexer.k_layernorm.weight", .{base}) catch return error.MissingRequiredWeight, delta, &count, &bytes);
             break :blk_full .{
                 .full = .{
                     .q_proj = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.q_proj", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes),
@@ -574,10 +603,10 @@ pub fn loadModelWeights(
                 .in_proj_a = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.in_proj_a", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes),
                 .in_proj_b = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.in_proj_b", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes),
                 .out_proj = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.out_proj", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes),
-                .conv1d_w = try mw.loadTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.conv1d.weight", .{base}) catch return error.MissingRequiredWeight),
-                .a_log = try mw.loadTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.A_log", .{base}) catch return error.MissingRequiredWeight),
-                .dt_bias = try mw.loadTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.dt_bias", .{base}) catch return error.MissingRequiredWeight),
-                .norm_w = try mw.loadTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.norm.weight", .{base}) catch return error.MissingRequiredWeight),
+                .conv1d_w = try loadConv1d2dBf16(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.conv1d.weight", .{base}) catch return error.MissingRequiredWeight, &count, &bytes),
+                .a_log = try loadFloat32Vec(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.A_log", .{base}) catch return error.MissingRequiredWeight, &count, &bytes),
+                .dt_bias = try loadNormBf16(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.dt_bias", .{base}) catch return error.MissingRequiredWeight, false, &count, &bytes),
+                .norm_w = try loadNormBf16(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.norm.weight", .{base}) catch return error.MissingRequiredWeight, false, &count, &bytes),
             },
         };
 
