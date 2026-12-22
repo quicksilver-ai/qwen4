@@ -1,0 +1,463 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Pure C-ABI `QsModelVtable` implementation (`qs_model_vtable_v1`) for `quicksilver-ai/qwen4`.
+//!
+//! Byte-for-byte ABI compatible with `quicksilver/packages/quickengine/src/model_vtable.zig`
+//! and `engine_abi.zig`, with zero MLX dependency and zero GPU work inside `memory_stats`
+//! or `probe`. Supports both `routes/hint8` and `routes/oq4e` from one binary.
+
+const std = @import("std");
+const engine_mod = @import("engine.zig");
+const route_mod = @import("route.zig");
+const config_mod = @import("config.zig");
+const routes_mod = @import("routes/root.zig");
+
+pub const model_abi_version: u32 = 1;
+pub const qwen4_version = "0.1.0";
+pub const qwen4_name = "qwen4";
+
+pub fn Span(comptime T: type) type {
+    return extern struct {
+        ptr: ?[*]const T = null,
+        len: usize = 0,
+
+        pub fn of(s: []const T) @This() {
+            return .{ .ptr = if (s.len > 0) s.ptr else null, .len = s.len };
+        }
+
+        pub fn slice(self: @This()) []const T {
+            return if (self.ptr) |p| p[0..self.len] else &.{};
+        }
+    };
+}
+
+pub const Str = Span(u8);
+
+pub const Verdict = extern struct {
+    code: Code = .ok,
+    why: Str = .{},
+
+    pub const Code = enum(u8) { ok, unsupported, too_large, busy, failed };
+    pub const ok: Verdict = .{};
+
+    pub fn refuse(code: Code, comptime why: []const u8) Verdict {
+        return .{ .code = code, .why = Str.of(why) };
+    }
+
+    pub fn isOk(self: Verdict) bool {
+        return self.code == .ok;
+    }
+};
+
+pub const Progress = enum(u8) {
+    load_total,
+    load_done,
+    load_slow,
+    prefill_todo,
+    prefill_done,
+};
+
+pub const Report = enum(u8) { props, metrics };
+
+pub const Host = extern struct {
+    size: u32 = @sizeOf(Host),
+    ctx: *anyopaque,
+    log: *const fn (ctx: *anyopaque, level: u8, msg: Str) callconv(.c) void,
+    wake: *const fn (ctx: *anyopaque) callconv(.c) void,
+    progress: ?*const fn (ctx: *anyopaque, what: Progress, n: i64) callconv(.c) void = null,
+};
+
+pub const Open = extern struct {
+    size: u32 = @sizeOf(Open),
+    model_dir: Str,
+    model_type: Str,
+    config_json: Str,
+    context: u32,
+    max_concurrent: u32,
+    memory_budget: u64,
+    settings_json: Str,
+    options_json: Str,
+    host: *const Host,
+};
+
+pub const CacheHint = extern struct {
+    history_len: u32 = 0,
+    key: u64 = 0,
+    keep: bool = true,
+    cold: bool = false,
+};
+
+pub const Memory = extern struct {
+    size: u32 = @sizeOf(Memory),
+    active: u64 = 0,
+    cache: u64 = 0,
+    peak: u64 = 0,
+};
+
+pub const LogitsDtype = enum(u8) {
+    f32 = 0,
+    f16 = 1,
+};
+
+pub const QsLogitsView = extern struct {
+    ptr: ?*const anyopaque = null,
+    len: u32 = 0,
+    dtype: LogitsDtype = .f32,
+};
+
+pub const QsModelInfo = extern struct {
+    size: u32 = @sizeOf(QsModelInfo),
+    name: Str = .{},
+    version: Str = .{},
+    startup: Str = .{},
+    vocab_size: u32 = 0,
+    context_window: u32 = 0,
+    max_concurrent: u32 = 1,
+    prefill_chunk_size: u32 = 512,
+    max_draft_tokens: u32 = 0,
+    embedding_dims: u32 = 0,
+    eos: Span(u32) = .{},
+    has_prefix_cache: bool = false,
+    owns_tokenizer: bool = false,
+    owns_template: bool = false,
+};
+
+pub const QsModelVtable = extern struct {
+    size: u32 = @sizeOf(QsModelVtable),
+    version: u32 = model_abi_version,
+
+    name: Str = .{},
+    model_version: Str = .{},
+
+    probe: *const fn (model_dir: Str, config_json: Str, out: *Verdict) callconv(.c) bool,
+    load_bytes: *const fn (o: *const Open, bytes: *u64) callconv(.c) Verdict,
+    context_for: ?*const fn (o: *const Open, out: *u32) callconv(.c) Verdict = null,
+    open: *const fn (o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) callconv(.c) ?*anyopaque,
+    close: *const fn (model: *anyopaque) callconv(.c) void,
+
+    alloc_slot: *const fn (
+        model: *anyopaque,
+        req_id: u64,
+        prompt: Span(u32),
+        cache_hint: *const CacheHint,
+        out_slot: *u32,
+        out_cached: *u32,
+    ) callconv(.c) Verdict,
+    free_slot: *const fn (model: *anyopaque, slot: u32, keep_prefix: bool, cache_key: u64) callconv(.c) void,
+    rewind_slot: *const fn (model: *anyopaque, slot: u32, new_len: u32) callconv(.c) Verdict,
+
+    prefill: *const fn (
+        model: *anyopaque,
+        slot: u32,
+        tokens: Span(u32),
+        pos_offset: u32,
+        is_last_chunk: bool,
+        out_logits: *QsLogitsView,
+    ) callconv(.c) Verdict,
+    decode_step: *const fn (
+        model: *anyopaque,
+        slots: Span(u32),
+        tokens: Span(u32),
+        out_logits: [*]QsLogitsView,
+    ) callconv(.c) Verdict,
+
+    draft_step: ?*const fn (
+        model: *anyopaque,
+        slot: u32,
+        last_token: u32,
+        max_draft: u32,
+        out_draft_tokens: [*]u32,
+        out_draft_probs: ?[*]f32,
+        out_n_draft: *u32,
+    ) callconv(.c) Verdict = null,
+    verify_step: ?*const fn (
+        model: *anyopaque,
+        slot: u32,
+        root_token: u32,
+        draft_tokens: Span(u32),
+        out_logits: [*]QsLogitsView,
+    ) callconv(.c) Verdict = null,
+
+    memory_stats: *const fn (model: *anyopaque, out: *Memory) callconv(.c) void,
+    trim: ?*const fn (model: *anyopaque, want_bytes: u64) callconv(.c) u64 = null,
+
+    tokenize: ?*const fn (model: *anyopaque, text: Str, specials: bool, out: [*]u32, cap: usize) callconv(.c) usize = null,
+    token_bytes: ?*const fn (model: *anyopaque, token: u32) callconv(.c) Str = null,
+    chat_template: ?*const fn (model: *anyopaque) callconv(.c) Str = null,
+    report_json: ?*const fn (model: *anyopaque, what: Report, out: *Str) callconv(.c) void = null,
+
+    pub fn validate(self: *const QsModelVtable) bool {
+        return self.size >= @sizeOf(QsModelVtable) and
+            self.version == model_abi_version and
+            self.name.len > 0;
+    }
+};
+
+const Handle = struct {
+    allocator: std.mem.Allocator,
+    engine: engine_mod.Engine,
+    eos_buf: [2]u32,
+    eos_len: usize,
+    startup_buf: [256]u8 = @splat(0),
+    startup_len: usize = 0,
+    report_buf: [1024]u8 = @splat(0),
+    report_len: usize = 0,
+};
+
+fn verdictFromOpenError(err: anyerror) Verdict {
+    return switch (err) {
+        error.RoutePackMismatch => Verdict.refuse(.unsupported, "qwen4 route does not match model pack format"),
+        error.UnsupportedModelType => Verdict.refuse(.unsupported, "unsupported model_type for qwen4"),
+        error.UnknownPackFormat => Verdict.refuse(.unsupported, "unknown qwen4 pack format"),
+        error.UnknownRoute => Verdict.refuse(.unsupported, "unknown qwen4 route in options_json"),
+        error.MemoryBudgetExceeded => Verdict.refuse(.too_large, "qwen4 slot budget exceeds memory_budget"),
+        error.ConfigFileNotFound => Verdict.refuse(.failed, "config.json not found"),
+        error.InvalidJson, error.InvalidOptionsJson, error.MalformedConfig => Verdict.refuse(.failed, "malformed json"),
+        else => Verdict.refuse(.failed, "qwen4 open failed"),
+    };
+}
+
+fn cProbe(_: Str, config_json: Str, out: *Verdict) callconv(.c) bool {
+    const res = engine_mod.Engine.probeConfigJson(std.heap.page_allocator, config_json.slice());
+    if (!res.supported) {
+        out.* = Verdict.refuse(.unsupported, "not a supported qwen4 checkpoint");
+        return false;
+    }
+    out.* = Verdict.ok;
+    return true;
+}
+
+fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
+    const cfg = config_mod.parseConfigJson(std.heap.page_allocator, o.config_json.slice()) catch |err| {
+        return verdictFromOpenError(err);
+    };
+    const opts = route_mod.parseOptionsJson(std.heap.page_allocator, o.options_json.slice()) catch |err| {
+        return verdictFromOpenError(err);
+    };
+    const active = route_mod.resolveRoute(opts.route, cfg.pack_format) catch |err| {
+        return verdictFromOpenError(err);
+    };
+    const ctx_win: u32 = if (o.context > 0) o.context else 32768;
+    const conc: u32 = if (o.max_concurrent > 0) o.max_concurrent else 1;
+    const summary = routes_mod.validateAndSummarizeRoute(active, cfg, ctx_win, 0) catch |err| {
+        return verdictFromOpenError(err);
+    };
+    bytes.* = summary.slot_budget.totalBytes() * @as(u64, conc);
+    return Verdict.ok;
+}
+
+fn cContextFor(o: *const Open, out: *u32) callconv(.c) Verdict {
+    const cfg = config_mod.parseConfigJson(std.heap.page_allocator, o.config_json.slice()) catch |err| {
+        return verdictFromOpenError(err);
+    };
+    const max_pos: u32 = if (cfg.max_position_embeddings > 0) cfg.max_position_embeddings else 32768;
+    const req: u32 = if (o.context > 0) o.context else 32768;
+    out.* = @min(req, max_pos);
+    return Verdict.ok;
+}
+
+fn cOpen(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) callconv(.c) ?*anyopaque {
+    const alloc = std.heap.page_allocator;
+    const ctx_win: u32 = if (o.context > 0) o.context else 32768;
+    const conc: u32 = if (o.max_concurrent > 0) o.max_concurrent else 1;
+
+    var eng = engine_mod.Engine.openFromDir(alloc, .{
+        .model_dir = o.model_dir.slice(),
+        .options_json = o.options_json.slice(),
+        .context_window = ctx_win,
+        .max_concurrent = conc,
+        .memory_budget_bytes = o.memory_budget,
+    }) catch |err| {
+        out_verdict.* = verdictFromOpenError(err);
+        return null;
+    };
+    errdefer eng.close();
+
+    const handle = alloc.create(Handle) catch {
+        out_verdict.* = Verdict.refuse(.failed, "out of memory");
+        return null;
+    };
+    handle.* = .{
+        .allocator = alloc,
+        .engine = eng,
+        .eos_buf = .{ 151645, 151643 },
+        .eos_len = 2,
+    };
+
+    const startup = std.fmt.bufPrint(
+        &handle.startup_buf,
+        "qwen4 route={s} pack={s} layers={d} ctx={d} conc={d}",
+        .{
+            @tagName(handle.engine.active_route),
+            @tagName(handle.engine.cfg.pack_format),
+            handle.engine.cfg.num_hidden_layers,
+            handle.engine.context_window,
+            handle.engine.slots.len,
+        },
+    ) catch "";
+    handle.startup_len = startup.len;
+
+    out_info.* = .{
+        .name = Str.of(qwen4_name),
+        .version = Str.of(qwen4_version),
+        .startup = Str.of(handle.startup_buf[0..handle.startup_len]),
+        .vocab_size = handle.engine.cfg.vocab_size,
+        .context_window = handle.engine.context_window,
+        .max_concurrent = @intCast(handle.engine.slots.len),
+        .prefill_chunk_size = 18432,
+        .max_draft_tokens = if (handle.engine.cfg.num_nextn_predict_layers > 0) 16 else 0,
+        .embedding_dims = handle.engine.cfg.hidden_size,
+        .eos = Span(u32).of(handle.eos_buf[0..handle.eos_len]),
+        .has_prefix_cache = false,
+        .owns_tokenizer = false,
+        .owns_template = false,
+    };
+    out_verdict.* = Verdict.ok;
+    return @ptrCast(handle);
+}
+
+fn cClose(model: *anyopaque) callconv(.c) void {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const alloc = h.allocator;
+    h.engine.close();
+    alloc.destroy(h);
+}
+
+fn cAllocSlot(
+    model: *anyopaque,
+    req_id: u64,
+    _: Span(u32),
+    _: *const CacheHint,
+    out_slot: *u32,
+    out_cached: *u32,
+) callconv(.c) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const slot = h.engine.allocSlot(req_id) catch {
+        return Verdict.refuse(.busy, "no free qwen4 slots");
+    };
+    out_slot.* = slot;
+    out_cached.* = 0;
+    return Verdict.ok;
+}
+
+fn cFreeSlot(model: *anyopaque, slot: u32, _: bool, _: u64) callconv(.c) void {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    h.engine.freeSlot(slot) catch {};
+}
+
+fn cRewindSlot(model: *anyopaque, slot: u32, new_len: u32) callconv(.c) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    h.engine.rewindSlot(slot, new_len) catch |err| switch (err) {
+        error.InvalidSlot => return Verdict.refuse(.failed, "invalid qwen4 slot"),
+        error.InvalidRewindLength => return Verdict.refuse(.failed, "rewind length exceeds slot seq_len"),
+        else => return Verdict.refuse(.failed, "rewind failed"),
+    };
+    return Verdict.ok;
+}
+
+fn cPrefill(
+    model: *anyopaque,
+    slot: u32,
+    tokens: Span(u32),
+    _: u32,
+    _: bool,
+    out_logits: *QsLogitsView,
+) callconv(.c) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
+        return Verdict.refuse(.failed, "invalid qwen4 slot");
+    }
+    if (tokens.len == 0) return Verdict.refuse(.failed, "empty prefill token span");
+    out_logits.* = .{};
+    return Verdict.refuse(.unsupported, "metal gpu executor not bound in cpu-only build");
+}
+
+fn cDecodeStep(
+    model: *anyopaque,
+    slots: Span(u32),
+    tokens: Span(u32),
+    _: [*]QsLogitsView,
+) callconv(.c) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (slots.len == 0 or slots.len != tokens.len) {
+        return Verdict.refuse(.failed, "decode_step slots/tokens length mismatch");
+    }
+    for (slots.slice()) |sl| {
+        if (sl >= h.engine.slots.len or !h.engine.slots[sl].in_use) {
+            return Verdict.refuse(.failed, "invalid qwen4 slot");
+        }
+    }
+    return Verdict.refuse(.unsupported, "metal gpu executor not bound in cpu-only build");
+}
+
+fn cMemoryStats(model: *anyopaque, out: *Memory) callconv(.c) void {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const per_slot = h.engine.summary.slot_budget.totalBytes();
+    var active_slots: u64 = 0;
+    for (h.engine.slots) |sl| {
+        if (sl.in_use) active_slots += 1;
+    }
+    const active = per_slot * active_slots;
+    const cap = per_slot * @as(u64, h.engine.slots.len);
+    out.* = .{
+        .active = active,
+        .cache = cap - active,
+        .peak = cap,
+    };
+}
+
+fn cReportJson(model: *anyopaque, what: Report, out: *Str) callconv(.c) void {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const total_calls = h.engine.telemetry.total();
+    const s = switch (what) {
+        .props => std.fmt.bufPrint(
+            &h.report_buf,
+            "{{\"engine\":\"qwen4\",\"version\":\"{s}\",\"route\":\"{s}\",\"pack\":\"{s}\",\"layers\":{d},\"context_window\":{d}}}",
+            .{
+                qwen4_version,
+                @tagName(h.engine.active_route),
+                @tagName(h.engine.cfg.pack_format),
+                h.engine.cfg.num_hidden_layers,
+                h.engine.context_window,
+            },
+        ) catch "",
+        .metrics => std.fmt.bufPrint(
+            &h.report_buf,
+            "{{\"route\":\"{s}\",\"total_kernel_calls\":{d},\"active_slots\":{d}}}",
+            .{
+                @tagName(h.engine.active_route),
+                total_calls,
+                blk: {
+                    var n: usize = 0;
+                    for (h.engine.slots) |sl| {
+                        if (sl.in_use) n += 1;
+                    }
+                    break :blk n;
+                },
+            },
+        ) catch "",
+    };
+    h.report_len = s.len;
+    out.* = Str.of(h.report_buf[0..h.report_len]);
+}
+
+pub const vtable: QsModelVtable = .{
+    .name = Str.of(qwen4_name),
+    .model_version = Str.of(qwen4_version),
+    .probe = cProbe,
+    .load_bytes = cLoadBytes,
+    .context_for = cContextFor,
+    .open = cOpen,
+    .close = cClose,
+    .alloc_slot = cAllocSlot,
+    .free_slot = cFreeSlot,
+    .rewind_slot = cRewindSlot,
+    .prefill = cPrefill,
+    .decode_step = cDecodeStep,
+    .memory_stats = cMemoryStats,
+    .report_json = cReportJson,
+};
+
+/// Exported C-ABI entrypoint symbol for `quickengine` dynamic registration.
+pub export fn qs_model_vtable_v1() callconv(.c) *const QsModelVtable {
+    return &vtable;
+}

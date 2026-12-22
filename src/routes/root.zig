@@ -2,6 +2,7 @@
 //! Unified dispatcher over `quicksilver-ai/qwen4` execution routes (`hint8` and `oq4e`).
 
 pub const types = @import("types.zig");
+pub const weights = @import("weights.zig");
 pub const hint8 = @import("hint8/plan.zig");
 pub const oq4e = @import("oq4e/plan.zig");
 

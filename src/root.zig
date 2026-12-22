@@ -6,6 +6,7 @@ pub const config = @import("config.zig");
 pub const kv_cache = @import("kv_cache.zig");
 pub const routes = @import("routes/root.zig");
 pub const engine = @import("engine.zig");
+pub const vtable = @import("vtable.zig");
 pub const ple_hash = @import("shared/ple_hash.zig");
 pub const qsa_geom = @import("shared/qsa_geom.zig");
 pub const rope = @import("shared/rope.zig");
@@ -19,6 +20,7 @@ test {
     _ = kv_cache;
     _ = routes;
     _ = engine;
+    _ = vtable;
     _ = ple_hash;
     _ = qsa_geom;
     _ = rope;
