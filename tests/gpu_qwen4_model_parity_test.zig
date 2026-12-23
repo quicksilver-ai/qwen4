@@ -3135,6 +3135,64 @@ test "qwen4 Stage 2: AOT qwen4_served.metallib covers all served kernels with ze
     const w_o4 = try qwen4.served_capture.warmServedPipelines(std.testing.allocator, &ctx, .oq4e);
     try std.testing.expect(w_h8 > 0 and w_o4 > 0);
 
+    // Explicitly exercise EVERY reachable sparse QSA decode split (`NS=64` & `NS=65`, `rem in 0..RATIO_SERVED`)
+    // AND every `selectQsaPackedPolicy` (`f16_t128_k512_d8`, `f16_t512_k512_d8`, `f16_t512_k512_d11`)
+    // on the live Metal device to prove 0 runtime JIT compiles on long prompts (`total_kv >= 2052`).
+    {
+        var qsa_arena = try ctx.createArena(64 * 1024 * 1024);
+        defer qsa_arena.deinit();
+        const q_t = try qsa_arena.allocTensor(&.{ 1, 16, 1, 256 }, .bfloat16);
+        const k_t = try qsa_arena.allocTensor(&.{ 1, 2, 2060, 256 }, .bfloat16);
+        const v_t = try qsa_arena.allocTensor(&.{ 1, 2, 2060, 256 }, .bfloat16);
+        const blks = try qsa_arena.allocTensor(&.{ 1, 1, 512 }, .int32);
+        const pacc65 = try qsa_arena.allocTensor(&.{ 16, 65, 256 }, .float32);
+        const pml65 = try qsa_arena.allocTensor(&.{ 16, 65, 2 }, .float32);
+        const out_t = try qsa_arena.allocTensor(&.{ 1, 16, 1, 256 }, .bfloat16);
+        const sc_d8_s = try qsa_arena.allocTensor(&.{ 1, 1, 513 }, .float16);
+        const sc_d8_l = try qsa_arena.allocTensor(&.{ 1, 1, 4097 }, .float16);
+        const sc_d11 = try qsa_arena.allocTensor(&.{ 1, 1, 8193 }, .float16);
+        @memset(q_t.hostSlice(u16).?, 0);
+        @memset(k_t.hostSlice(u16).?, 0);
+        @memset(v_t.hostSlice(u16).?, 0);
+        for (blks.hostSlice(i32).?, 0..) |*b, bi| b.* = @intCast(bi);
+        @memset(sc_d8_s.hostSlice(u16).?, 0);
+        @memset(sc_d8_l.hostSlice(u16).?, 0);
+        @memset(sc_d11.hostSlice(u16).?, 0);
+
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        for (0..turbonax_qsa.graphs.RATIO_SERVED) |rem| {
+            const total_kv: u32 = 2052 + @as(u32, @intCast(rem));
+            const dec_plan = try turbonax_qsa.QsaDecodeSplitPlan.init(total_kv, 512, turbonax_qsa.graphs.RATIO_SERVED);
+            const pacc_v = try qs.Tensor.initContiguous(pacc65.mtlBuf(), pacc65.byteOffset(), pacc65.hostPtr(), &.{ 16, @intCast(dec_plan.n_splits), 256 }, .float32);
+            const pml_v = try qs.Tensor.initContiguous(pml65.mtlBuf(), pml65.byteOffset(), pml65.hostPtr(), &.{ 16, @intCast(dec_plan.n_splits), 2 }, .float32);
+            _ = try turbonax_qsa.encodeDecodeParts(ctx.dev, &ctx.pipelines, &enc, .{
+                .q = q_t,
+                .k = k_t,
+                .v = v_t,
+                .blocks = blks,
+                .pacc = pacc_v,
+                .pml = pml_v,
+                .scale = 1.0 / 16.0,
+                .plan = dec_plan,
+            });
+            enc.memoryBarrierBuffers();
+            _ = try turbonax_qsa.encodeDecodeMerge(ctx.dev, &ctx.pipelines, &enc, .{
+                .pacc = pacc_v,
+                .pml = pml_v,
+                .out = out_t,
+                .plan = dec_plan,
+            });
+            enc.memoryBarrierBuffers();
+        }
+        _ = try turbonax_qsa.encodeSelectPacked(ctx.dev, &ctx.pipelines, &enc, .{ .scores = sc_d8_s, .ids = blks, .q_offset = 2052, .ratio = 4, .policy = .f16_t128_k512_d8 });
+        _ = try turbonax_qsa.encodeSelectPacked(ctx.dev, &ctx.pipelines, &enc, .{ .scores = sc_d8_l, .ids = blks, .q_offset = 16388, .ratio = 4, .policy = .f16_t512_k512_d8 });
+        _ = try turbonax_qsa.encodeSelectPacked(ctx.dev, &ctx.pipelines, &enc, .{ .scores = sc_d11, .ids = blks, .q_offset = 32772, .ratio = 4, .policy = .f16_t512_k512_d11 });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
     if (@hasDecl(qs.Device, "runtimeCompileCount")) {
         const rt_after = ctx.dev.runtimeCompileCount();
         if (rt_after != rt_before) {

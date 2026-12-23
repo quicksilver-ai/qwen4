@@ -1359,6 +1359,7 @@ pub fn executeForwardStep(
     ple_ngram: ?*const ple_hash.NgramHash,
     telemetry: *telemetry_mod.CallTelemetry,
 ) DataflowError!gpu_step.StepReceipt {
+    const t_step_start_ns = gpu_step.monotonicNowNs();
     const m_u32: u32 = @intCast(tokens.len);
     const m: i32 = @intCast(m_u32);
     const h_u32: u32 = cfg.hidden_size;
@@ -2638,8 +2639,8 @@ pub fn executeForwardStep(
                 .variant = .moe_fast2,
             });
             try qs.ops.fillU32(dev, pcache, enc, try viewAs(moe_y2_acc, &.{m * h}, .uint32), 0);
-            try qs.ops.fillU32(dev, pcache, enc, det5_ovf_idx, 0);
-            try qs.ops.fillU32(dev, pcache, enc, try viewAs(det5_ovf_val, &.{det5_ovf_val.shape[0]}, .uint32), 0);
+            // `det5_ovf_idx` & `det5_ovf_val` are strictly append-only up to `det5_ovf_cnt[0]`;
+            // zeroing `det5_ovf_cnt` suffices and saves 80 x 2 MiB fills per prefill.
             try qs.ops.fillU32(dev, pcache, enc, det5_ovf_cnt, 0);
             try qs.ops.fillU32(dev, pcache, enc, det5_ht_key, 0);
             try qs.ops.fillU32(dev, pcache, enc, try viewAs(det5_ht_val, &.{det5_ht_val.shape[0]}, .uint32), 0);
@@ -2925,7 +2926,9 @@ pub fn executeForwardStep(
         telemetry.record(.lm_head);
     }
 
+    const t_before_commit_ns = gpu_step.monotonicNowNs();
     const tm = try step.commitAndWait();
+    const t_after_commit_ns = gpu_step.monotonicNowNs();
 
     // Fail closed loudly if any emitted logit is NaN/Inf before advancing persistent slot state.
     if (emit_logits) {
@@ -2952,6 +2955,8 @@ pub fn executeForwardStep(
         .command_buffers = 1,
         .host_sync_drains = 0,
         .gpu_elapsed_ms = tm.elapsedMs(),
+        .encode_elapsed_ms = gpu_step.elapsedMs(t_step_start_ns, t_before_commit_ns),
+        .wall_elapsed_ms = gpu_step.elapsedMs(t_step_start_ns, t_after_commit_ns),
         .total_kernel_calls = telemetry.total(),
     };
 }

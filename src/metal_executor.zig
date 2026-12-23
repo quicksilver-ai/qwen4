@@ -121,6 +121,7 @@ pub const MetalExecutor = struct {
     slot_states: []SlotGpuState,
     last_receipt: ?gpu_step.StepReceipt = null,
     last_runtime_compile_count: u64 = 0,
+    step_log_count: u32 = 0,
 
     /// Returns true if `model_dir` contains either `model.safetensors` or `model.safetensors.index.json`.
     pub fn hasSafetensorsWeights(allocator: Allocator, model_dir: []const u8) bool {
@@ -153,11 +154,17 @@ pub const MetalExecutor = struct {
         if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) {
             return error.MetalNaxUnavailable;
         }
+        const t_init_0 = gpu_step.monotonicNowNs();
         try registerServedMetallib(ctx.dev);
+        const t_after_metallib = gpu_step.monotonicNowNs();
         const rt_before_load = runtimeCompileCount(ctx.dev);
-        _ = served_capture.warmServedPipelines(allocator, &ctx, active_route) catch |err| {
+        var warmed_psos: usize = 0;
+        if (served_capture.warmServedPipelines(allocator, &ctx, active_route)) |n| {
+            warmed_psos = n;
+        } else |err| {
             std.log.warn("qwen4: served pipeline load-time creation skipped ({s})", .{@errorName(err)});
-        };
+        }
+        const t_after_warm = gpu_step.monotonicNowNs();
         const rt_after_load = logRuntimeCompiles(ctx.dev, rt_before_load, "load");
 
         var idx = try ckpt.indexCheckpointDir(allocator, model_dir);
@@ -185,6 +192,7 @@ pub const MetalExecutor = struct {
 
         var weights = try model_weights.loadModelWeights(allocator, &weights_arena, &idx, cfg, active_route);
         errdefer weights.deinit();
+        const t_after_weights = gpu_step.monotonicNowNs();
 
         // Load-time GPU unpack of `.hint4l` MoE expert weights -> resident INT8 (`gu_w_i8`, `dn_w_i8`)
         // so prefill runs `#52` Coop B256 Stage 1 + Stage 2 with 0.0 ms unpack overhead per request.
@@ -292,6 +300,7 @@ pub const MetalExecutor = struct {
                 _ = try prep_cb.commitAndWait();
             }
         }
+        const t_after_unpack = gpu_step.monotonicNowNs();
 
         // Optional external PLE table directory (env `MLX_SERVE_QWEN4_NGRAM_TABLE` or sibling `ple_ngram_table.dir`)
         var ple_arena_opt: ?qs.Arena = null;
@@ -565,6 +574,21 @@ pub const MetalExecutor = struct {
         }
 
         const rt_after_init = logRuntimeCompiles(ctx.dev, rt_after_load, "init");
+        const t_init_done = gpu_step.monotonicNowNs();
+        std.debug.print(
+            "qwen4[init_timing]: metallib_ms={d:.2} warm_pso_ms={d:.2} warmed={d} weights_ms={d:.2} unpack_ms={d:.2} state_scratch_ms={d:.2} total_ms={d:.2} scratch_mb={d:.1} rt_jit={d}\n",
+            .{
+                gpu_step.elapsedMs(t_init_0, t_after_metallib),
+                gpu_step.elapsedMs(t_after_metallib, t_after_warm),
+                warmed_psos,
+                gpu_step.elapsedMs(t_after_warm, t_after_weights),
+                gpu_step.elapsedMs(t_after_weights, t_after_unpack),
+                gpu_step.elapsedMs(t_after_unpack, t_init_done),
+                gpu_step.elapsedMs(t_init_0, t_init_done),
+                @as(f64, @floatFromInt(scratch_bytes)) / (1024.0 * 1024.0),
+                rt_after_init -| rt_before_load,
+            },
+        );
 
         return .{
             .allocator = allocator,
@@ -678,6 +702,42 @@ pub const MetalExecutor = struct {
         };
     }
 
+    fn logStepTiming(
+        self: *MetalExecutor,
+        phase: []const u8,
+        m: usize,
+        kv_pos_before: u32,
+        emit_logits: bool,
+        rcpt: gpu_step.StepReceipt,
+        rt_before: u64,
+    ) void {
+        const rt_after = logRuntimeCompiles(self.ctx.dev, rt_before, phase);
+        self.last_runtime_compile_count = rt_after;
+        const rt_delta = rt_after -| rt_before;
+        const call_idx = self.step_log_count;
+        self.step_log_count +|= 1;
+        if (call_idx < 16 or m >= 512 or rt_delta > 0) {
+            const commit_wait_ms = rcpt.wall_elapsed_ms - rcpt.encode_elapsed_ms;
+            const host_overhead_ms = commit_wait_ms - rcpt.gpu_elapsed_ms;
+            std.debug.print(
+                "qwen4[step_timing]: call={d} phase={s} m={d} kv_pos={d} emit={} encode_ms={d:.2} gpu_ms={d:.2} wall_ms={d:.2} commit_wait_ms={d:.2} host_overhead_ms={d:.2} rt_jit_delta={d}\n",
+                .{
+                    call_idx,
+                    phase,
+                    m,
+                    kv_pos_before,
+                    emit_logits,
+                    rcpt.encode_elapsed_ms,
+                    rcpt.gpu_elapsed_ms,
+                    rcpt.wall_elapsed_ms,
+                    commit_wait_ms,
+                    host_overhead_ms,
+                    rt_delta,
+                },
+            );
+        }
+    }
+
     /// Executes a single-CommandBuffer (`cmd_bufs == 1`, `drains == 0`) real mathematical
     /// forward pass for `tokens` on `slot`, updating persistent GDN/conv/KV/QSA state,
     /// recording `telemetry`, verifying fail-closed hot-path call floors, and populating
@@ -706,7 +766,9 @@ pub const MetalExecutor = struct {
             var pos: usize = 0;
             while (pos < prefix.len) {
                 const end = @min(pos + self.prefill_chunk, prefix.len);
-                _ = try forward_dataflow.executeForwardStep(
+                const kv0 = self.slot_states[slot].kv_pos;
+                const rt0 = self.last_runtime_compile_count;
+                const chunk_rcpt = try forward_dataflow.executeForwardStep(
                     &self.ctx,
                     &self.scratch_arena,
                     &self.weights,
@@ -720,9 +782,12 @@ pub const MetalExecutor = struct {
                     ple_ngram,
                     telemetry,
                 );
+                self.logStepTiming("prefill_1a", end - pos, kv0, false, chunk_rcpt, rt0);
                 pos = end;
             }
             // Phase 1B: forward final prompt token alone (`m = 1`, `.decode_batch`, `emit_logits = true`).
+            const kv1 = self.slot_states[slot].kv_pos;
+            const rt1 = self.last_runtime_compile_count;
             const rcpt = try forward_dataflow.executeForwardStep(
                 &self.ctx,
                 &self.scratch_arena,
@@ -738,7 +803,7 @@ pub const MetalExecutor = struct {
                 telemetry,
             );
             self.last_receipt = rcpt;
-            self.last_runtime_compile_count = logRuntimeCompiles(self.ctx.dev, self.last_runtime_compile_count, "prefill");
+            self.logStepTiming("prefill_1b", 1, kv1, true, rcpt, rt1);
             return rcpt;
         }
 
@@ -748,6 +813,8 @@ pub const MetalExecutor = struct {
             while (pos < tokens.len) {
                 const end = @min(pos + self.prefill_chunk, tokens.len);
                 const chunk_emit = emit_logits and (end == tokens.len);
+                const kv0 = self.slot_states[slot].kv_pos;
+                const rt0 = self.last_runtime_compile_count;
                 last_rcpt = try forward_dataflow.executeForwardStep(
                     &self.ctx,
                     &self.scratch_arena,
@@ -762,12 +829,15 @@ pub const MetalExecutor = struct {
                     ple_ngram,
                     telemetry,
                 );
+                self.logStepTiming("prefill", end - pos, kv0, chunk_emit, last_rcpt, rt0);
                 pos = end;
             }
             self.last_receipt = last_rcpt;
             return last_rcpt;
         }
 
+        const kv0 = self.slot_states[slot].kv_pos;
+        const rt0 = self.last_runtime_compile_count;
         const rcpt = try forward_dataflow.executeForwardStep(
             &self.ctx,
             &self.scratch_arena,
@@ -783,7 +853,7 @@ pub const MetalExecutor = struct {
             telemetry,
         );
         self.last_receipt = rcpt;
-        self.last_runtime_compile_count = logRuntimeCompiles(self.ctx.dev, self.last_runtime_compile_count, @tagName(regime));
+        self.logStepTiming(@tagName(regime), tokens.len, kv0, emit_logits, rcpt, rt0);
         return rcpt;
     }
 

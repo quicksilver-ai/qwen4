@@ -16,11 +16,23 @@ const route = @import("../route.zig");
 const forward_plan = @import("forward_plan.zig");
 const telemetry_mod = @import("../shared/call_telemetry.zig");
 
+pub fn monotonicNowNs() u64 {
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.MONOTONIC, &ts) != 0) return 0;
+    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+}
+
+pub fn elapsedMs(start_ns: u64, end_ns: u64) f64 {
+    return @as(f64, @floatFromInt(end_ns -| start_ns)) / 1_000_000.0;
+}
+
 pub const StepReceipt = struct {
     active_route: route.ActiveRoute,
     command_buffers: u32,
     host_sync_drains: u32,
     gpu_elapsed_ms: f64,
+    encode_elapsed_ms: f64 = 0.0,
+    wall_elapsed_ms: f64 = 0.0,
     total_kernel_calls: u64,
 };
 

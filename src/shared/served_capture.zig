@@ -629,17 +629,42 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
     }
 
     // 2. Full served regime sweep covering EVERY branch in `forward_dataflow.zig` & `linear_dispatch.zig`.
+    // Sparse QSA `kv_positions` are derived directly from `cfg.qsa.budget` & `cfg.qsa.compress_ratio`
+    // (NOT hardcoded from a single run):
+    //   - `useSparseQsaForChunk` triggers at `total_kv >= budget + compress_ratio` (`2052`).
+    //   - For `m = 1`, `kv_pos = min_sparse_kv - 1 + rem` for `rem in 0..compress_ratio` (`2051..2054`)
+    //     hits EVERY reachable `total_kv % compress_ratio` -> BOTH `QsaDecodeSplitPlan` `NS=64` & `NS=65`,
+    //     `qsa_decode_parts_gqa8_ch32_bf16`, `tail_len = 0..3`, and `n_new_clamped = 0, 1`!
+    //   - `d11_kv_pos = 8192 * compress_ratio + compress_ratio` (`32772`) gives `nb_after = 8193 > 8192`,
+    //     hitting `selectQsaPackedPolicy` `.f16_t512_k512_d11` alongside `.f16_t128_k512_d8` & `.f16_t512_k512_d8`.
+    const blk_sz: u32 = @max(cfg.qsa.compress_ratio, 1);
+    const min_sparse_kv: u32 = cfg.qsa.budget + blk_sz;
+    const min_sparse_pos: u32 = min_sparse_kv - 1;
+    const d11_kv_pos: u32 = 8192 * blk_sz + blk_sz;
+    var hint8_kv_positions_buf: [16]u32 = undefined;
+    var hint8_kv_len: usize = 0;
+    hint8_kv_positions_buf[hint8_kv_len] = 0;
+    hint8_kv_len += 1;
+    for (0..blk_sz) |rem| {
+        hint8_kv_positions_buf[hint8_kv_len] = min_sparse_pos + @as(u32, @intCast(rem));
+        hint8_kv_len += 1;
+    }
+    hint8_kv_positions_buf[hint8_kv_len] = d11_kv_pos;
+    hint8_kv_len += 1;
+    const hint8_kv_positions = hint8_kv_positions_buf[0..hint8_kv_len];
+    const sparse_pair_kv_positions = [_]u32{ 0, min_sparse_pos, min_sparse_pos + 1 };
+
     const variants = [_]SyntheticVariant{
         // Primary served `routes/hint8` (HINT4L experts unpacked to INT8, joined QKVI/PLE/QKVZ/JHS, HINT4XL PLE):
         // covers decode M=1..12, narrow M=16/32, prefill M=64/65 (GDN tail + tail_init)/512/1024 (L369 single-TG route)/
-        // 2048 (L159/L160/L161 + L187 BM32)/4096 (L213 BM64), dense SDPA & sparse QSA (>2048).
+        // 2048 (L159/L160/L161 + L187 BM32)/4096 (L213 BM64), dense SDPA & sparse QSA (`NS=64`, `NS=65`, `d8`, `d11`).
         .{
             .active_route = .hint8,
             .expert_kind = .hint4l,
             .joined = true,
             .ple_format = .hint4xl_g16_m8,
             .ms = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16, 32, 64, 65, 512, 1024, 2048, 4096 },
-            .kv_positions = &.{ 0, 2048 },
+            .kv_positions = hint8_kv_positions,
         },
         // PLE `.bf16` & `.hint4l_g16` gather variants + `.hint8` routed experts (plus fallback non-unpacked HINT4L):
         .{
@@ -657,7 +682,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .joined = false,
             .ple_format = .bf16,
             .ms = &.{ 1, 16, 64 },
-            .kv_positions = &.{ 0, 2048 },
+            .kv_positions = &sparse_pair_kv_positions,
         },
         // Secondary served `routes/oq4e` (BF16 / MLX affine Q4-G64):
         .{
@@ -666,7 +691,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .joined = true,
             .ple_format = .bf16,
             .ms = &.{ 1, 16, 64, 512 },
-            .kv_positions = &.{ 0, 2048 },
+            .kv_positions = &sparse_pair_kv_positions,
         },
         .{
             .active_route = .oq4e,
@@ -686,7 +711,9 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             if (v.active_route != fr) continue;
         }
         const max_m: u32 = @intCast(v.ms[v.ms.len - 1]);
-        const ctx_win: u32 = 8192;
+        var max_kv_pos: u32 = 0;
+        for (v.kv_positions) |kp| max_kv_pos = @max(max_kv_pos, kp);
+        const ctx_win: u32 = @max(@as(u32, 8192), std.mem.alignForward(u32, max_kv_pos + max_m, 4096));
         const scratch_bytes = forward_dataflow.computeExecutorScratchBytes(
             cfg,
             v.active_route,
@@ -729,9 +756,18 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
 
         for (v.kv_positions) |kv_pos| {
             for (v.ms) |m| {
-                // At sparse `kv_pos=2048`, run only `M=1` (decode QSA + GDN), `M=65` (GDN tail_init),
-                // and `M=512, 2048` (sparse QSA prefill + aligned_init); skip redundant combinations.
-                if (kv_pos > 0 and m > 1 and m != 65 and m != 512 and m != 2048) continue;
+                // At sparse `kv_pos == min_sparse_pos`: run `M=1` (decode QSA NS=64 + GDN), `M=2,16`
+                // (verify sparse QSA `f16_t128_k512_d8`), `M=65` (GDN `tail_init`), and `M=512, 2048`
+                // (sparse QSA prefill `f16_t512_k512_d8` + GDN `aligned_init`).
+                // At other sparse `kv_pos` (`min_sparse_pos + 1..3` for NS=65 & tail remainders, and
+                // `d11_kv_pos` for `f16_t512_k512_d11`): run `M=1` (plus `M=512` at `d11_kv_pos`).
+                if (kv_pos == min_sparse_pos) {
+                    if (m != 1 and m != 2 and m != 16 and m != 65 and m != 512 and m != 2048) continue;
+                } else if (kv_pos == d11_kv_pos) {
+                    if (m != 1 and m != 512) continue;
+                } else if (kv_pos > 0) {
+                    if (m != 1) continue;
+                }
                 var slot: forward_dataflow.SlotDataflowState = .{
                     .gdn_states = &gdn_states,
                     .gdn_conv_states = &gdn_convs,
