@@ -277,6 +277,29 @@ fn sliceRowF32(t: qs.Tensor, row: usize, cols: usize) ?[]f32 {
     return all[off .. off + cols];
 }
 
+fn fillTensorZeroU32(
+    dev: qs.Device,
+    pcache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    t: qs.Tensor,
+) qs.Error!void {
+    const nb = t.nbytes();
+    if (nb < 4 or (nb & 3) != 0) return;
+    const count = nb / 4;
+    if (count > std.math.maxInt(i32)) {
+        // Chunk >8 GiB tensors into 4096-byte rows.
+        const rows = nb / 4096;
+        if (rows == 0 or rows > std.math.maxInt(i32)) return error.InvalidShape;
+        var view = try qs.Tensor.initContiguous(t.mtlBuf(), t.byteOffset(), t.hostPtr(), &.{ @intCast(rows), 1024 }, .uint32);
+        view.owner = t.owner;
+        try qs.ops.fillU32(dev, pcache, enc, view, 0);
+        return;
+    }
+    var view = try qs.Tensor.initContiguous(t.mtlBuf(), t.byteOffset(), t.hostPtr(), &.{@intCast(count)}, .uint32);
+    view.owner = t.owner;
+    try qs.ops.fillU32(dev, pcache, enc, view, 0);
+}
+
 fn linearOutDim(lin: model_weights.LinearTensor) u32 {
     return switch (lin) {
         .bf16 => |w| @intCast(w.shape[0]),
@@ -693,17 +716,45 @@ pub const MetalExecutor = struct {
             allocator.free(slot_states);
         }
 
+        // Load-time GPU prefault + residency flush AFTER every arena exists (`weights_arena`,
+        // optional `hint4l_i8_arena`/`ple_arena`, `state_arena`, `scratch_arena`). Faults all
+        // demand-zero XNU/GPU pages of `scratch_arena` and KV/QSA caches and flushes the
+        // `MTLResidencySet` (`st->dirty = 0`) before Request #1 arrives.
+        const t_before_prefault = gpu_step.monotonicNowNs();
+        {
+            var pf_cb = try ctx.beginCommandBuffer(false);
+            errdefer pf_cb.release();
+            var pf_enc = try pf_cb.beginComputeConcurrent();
+            try scratch_arena.reset();
+            const sc_pages = scratch_arena.capacity() / 4096;
+            if (sc_pages > 0 and sc_pages <= std.math.maxInt(i32)) {
+                const sc_view = try scratch_arena.allocTensor(&.{ @intCast(sc_pages), 1024 }, .uint32);
+                try qs.ops.fillU32(ctx.dev, &ctx.pipelines, &pf_enc, sc_view, 0);
+            }
+            for (slot_states) |sl| {
+                for (sl.kv_k_caches) |t| try fillTensorZeroU32(ctx.dev, &ctx.pipelines, &pf_enc, t);
+                for (sl.kv_v_caches) |t| try fillTensorZeroU32(ctx.dev, &ctx.pipelines, &pf_enc, t);
+                for (sl.qsa_k_pools) |t| try fillTensorZeroU32(ctx.dev, &ctx.pipelines, &pf_enc, t);
+                for (sl.qsa_k_raw_tails) |t| try fillTensorZeroU32(ctx.dev, &ctx.pipelines, &pf_enc, t);
+            }
+            pf_enc.end();
+            _ = try pf_cb.commitAndWait();
+            try scratch_arena.reset();
+        }
+        const t_after_prefault = gpu_step.monotonicNowNs();
+
         const rt_after_init = logRuntimeCompiles(ctx.dev, rt_after_load, "init");
         const t_init_done = gpu_step.monotonicNowNs();
         std.debug.print(
-            "qwen4[init_timing]: metallib_ms={d:.2} warm_pso_ms={d:.2} warmed={d} weights_ms={d:.2} unpack_ms={d:.2} state_scratch_ms={d:.2} total_ms={d:.2} scratch_mb={d:.1} rt_jit={d}\n",
+            "qwen4[init_timing]: metallib_ms={d:.2} warm_pso_ms={d:.2} warmed={d} weights_ms={d:.2} unpack_ms={d:.2} state_scratch_ms={d:.2} prefault_ms={d:.2} total_ms={d:.2} scratch_mb={d:.1} rt_jit={d}\n",
             .{
                 gpu_step.elapsedMs(t_init_0, t_after_metallib),
                 gpu_step.elapsedMs(t_after_metallib, t_after_warm),
                 warmed_psos,
                 gpu_step.elapsedMs(t_after_warm, t_after_weights),
                 gpu_step.elapsedMs(t_after_weights, t_after_unpack),
-                gpu_step.elapsedMs(t_after_unpack, t_init_done),
+                gpu_step.elapsedMs(t_after_unpack, t_before_prefault),
+                gpu_step.elapsedMs(t_before_prefault, t_after_prefault),
                 gpu_step.elapsedMs(t_init_0, t_init_done),
                 @as(f64, @floatFromInt(scratch_bytes)) / (1024.0 * 1024.0),
                 rt_after_init -| rt_before_load,
