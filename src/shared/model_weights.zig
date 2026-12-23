@@ -17,6 +17,7 @@ const ckpt = @import("checkpoint_loader.zig");
 const mw = @import("metal_weights.zig");
 const wval = @import("../routes/weights.zig");
 const ple_hash = @import("ple_hash.zig");
+const quickweights = @import("quickweights.zig");
 
 pub const LinearTensor = union(enum) {
     bf16: qs.Tensor,
@@ -40,8 +41,8 @@ pub const GdnTensorBlock = struct {
     in_proj_qkvz: ?LinearTensor = null,
     /// Pre-joined `[64, 2048]` (`in_proj_a` || `in_proj_b`) for `turbonax_gdn.encodeWyPrepV6`.
     in_proj_ab: ?LinearTensor = null,
-    /// Pre-transposed `[2048, 64]` BF16 (`in_proj_ab^T`) for `turbonax_gdn.encodeRotAndAb`.
-    in_proj_ab_t: ?qs.Tensor = null,
+    /// Pre-transposed `[2048, 64]` BF16 (`in_proj_ab^T`, `[K, N]`) for `turbonax_gdn.encodeRotAndAb`.
+    in_proj_ab_t: ?quickweights.WeightKN = null,
     out_proj: LinearTensor,
     conv1d_w: qs.Tensor,
     a_log: qs.Tensor,
@@ -455,7 +456,7 @@ fn joinLinearPair(
     }
 }
 
-fn transposeBf162d(arena: *qs.Arena, src: qs.Tensor, bytes_out: *u64) LoadModelError!qs.Tensor {
+fn transposeBf162dToKN(arena: *qs.Arena, src: qs.Tensor, bytes_out: *u64) LoadModelError!quickweights.WeightKN {
     const n: usize = @intCast(src.shape[0]);
     const k: usize = @intCast(src.shape[1]);
     const dst = try arena.allocTensor(&.{ @intCast(k), @intCast(n) }, .bfloat16);
@@ -467,7 +468,7 @@ fn transposeBf162d(arena: *qs.Arena, src: qs.Tensor, bytes_out: *u64) LoadModelE
         }
     }
     bytes_out.* += dst.nbytes();
-    return dst;
+    return .{ .raw = dst };
 }
 
 fn loadNormBf16(
@@ -825,8 +826,8 @@ pub fn loadModelWeights(
             const in_b = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.in_proj_b", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
             const qkvz_opt = try joinLinearPair(arena, in_qkv, in_z, &bytes);
             const ab_opt = try joinLinearPair(arena, in_a, in_b, &bytes);
-            const ab_t_opt: ?qs.Tensor = if (ab_opt) |ab| switch (ab) {
-                .bf16 => |w| if (w.shape[0] == 64 and w.shape[1] == 2048) try transposeBf162d(arena, w, &bytes) else null,
+            const ab_t_opt: ?quickweights.WeightKN = if (ab_opt) |ab| switch (ab) {
+                .bf16 => |w| if (w.shape[0] == 64 and w.shape[1] == 2048) try transposeBf162dToKN(arena, w, &bytes) else null,
                 else => null,
             } else null;
             break :blk_lin .{

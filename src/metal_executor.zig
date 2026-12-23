@@ -27,6 +27,7 @@ const forward_dataflow = @import("routes/forward_dataflow.zig");
 const gpu_step = @import("routes/gpu_step.zig");
 const telemetry_mod = @import("shared/call_telemetry.zig");
 const ple_hash = @import("shared/ple_hash.zig");
+const quickweights = @import("shared/quickweights.zig");
 const spec_tree = @import("shared/spec_tree.zig");
 
 pub const SlotGpuState = forward_dataflow.SlotDataflowState;
@@ -333,7 +334,7 @@ pub const MetalExecutor = struct {
 
         const conv_hist: i32 = @intCast(@max(gdn_conv_k -| 1, 1));
         for (0..max_concurrent) |si| {
-            const gdn_arr = try allocator.alloc(qs.Tensor, budget.gdn_layers);
+            const gdn_arr = try allocator.alloc(quickweights.GdnStateDvDk, budget.gdn_layers);
             errdefer allocator.free(gdn_arr);
             const conv_arr = try allocator.alloc(qs.Tensor, budget.gdn_layers);
             errdefer allocator.free(conv_arr);
@@ -353,8 +354,9 @@ pub const MetalExecutor = struct {
             @memset(qsa_nb_arr, 0);
 
             for (gdn_arr, conv_arr) |*st, *cs| {
-                st.* = try state_arena.allocTensor(&.{ 1, @intCast(gdn_hv), @intCast(gdn_dk), @intCast(gdn_dk) }, .float32);
-                @memset(st.hostSlice(f32).?, 0.0);
+                const raw_st = try state_arena.allocTensor(&.{ 1, @intCast(gdn_hv), @intCast(gdn_dk), @intCast(gdn_dk) }, .float32);
+                @memset(raw_st.hostSlice(f32).?, 0.0);
+                st.* = .{ .raw = raw_st };
                 cs.* = try state_arena.allocTensor(&.{ conv_hist, @intCast(gdn_qkv_dim) }, .bfloat16);
                 @memset(cs.hostSlice(u16).?, 0);
             }
@@ -436,7 +438,7 @@ pub const MetalExecutor = struct {
     pub fn resetSlotState(self: *MetalExecutor, slot: u32) void {
         if (slot >= self.slot_states.len) return;
         const sl = &self.slot_states[slot];
-        for (sl.gdn_states) |st| @memset(st.hostSlice(f32).?, 0.0);
+        for (sl.gdn_states) |st| @memset(st.raw.hostSlice(f32).?, 0.0);
         for (sl.gdn_conv_states) |cs| @memset(cs.hostSlice(u16).?, 0);
         for (sl.kv_k_caches) |kc| @memset(kc.hostSlice(u16).?, 0);
         for (sl.kv_v_caches) |vc| @memset(vc.hostSlice(u16).?, 0);

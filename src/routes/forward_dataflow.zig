@@ -49,8 +49,8 @@ pub const DataflowError = qs.Error ||
     };
 
 pub const SlotDataflowState = struct {
-    /// Persistent GDN recurrent state per GDN layer (`[1, hv, dk, dv] f32`).
-    gdn_states: []qs.Tensor,
+    /// Persistent GDN recurrent state per GDN layer (`[1, hv, dv, dk] f32`, typed via `quickweights`).
+    gdn_states: []quickweights.GdnStateDvDk,
     /// Persistent GDN causal conv1d state per GDN layer (`[conv_k - 1, qkv_dim] bf16`).
     gdn_conv_states: []qs.Tensor,
     /// Persistent Full-Attention KV caches per full-attention layer (`[1, hkv, cap, head_dim] bf16`).
@@ -1051,7 +1051,7 @@ pub fn executeForwardStep(
                 enc.memoryBarrierBuffers();
 
                 const state_in_opt: ?qs.Tensor = if (slot_state.kv_pos > 0)
-                    slot_state.gdn_states[gdn_idx]
+                    slot_state.gdn_states[gdn_idx].raw
                 else
                     null;
                 _ = try turbonax_gdn.encodeWyStateOutV6Dv8(dev, pcache, enc, .{
@@ -1069,7 +1069,7 @@ pub fn executeForwardStep(
                 enc.memoryBarrierBuffers();
 
                 try qs.ops.copyStrided(dev, pcache, enc, try viewAs(gdn_conv_next.?, &.{ 3, 8192 }, .bfloat16), slot_state.gdn_conv_states[gdn_idx]);
-                try qs.ops.copyStrided(dev, pcache, enc, gdn_state_next.?, slot_state.gdn_states[gdn_idx]);
+                try qs.ops.copyStrided(dev, pcache, enc, gdn_state_next.?, slot_state.gdn_states[gdn_idx].raw);
                 enc.memoryBarrierBuffers();
 
                 if (g.out_proj == .hint8) {
@@ -1110,7 +1110,7 @@ pub fn executeForwardStep(
                     const x_rot = lin_sc_h.rot_bf16.?;
                     _ = try turbonax_gdn.encodeRotAndAb(dev, pcache, enc, .{
                         .x = mixed,
-                        .w_ab = g.in_proj_ab_t.?,
+                        .w_ab = g.in_proj_ab_t.?.raw,
                         .x_rot = x_rot,
                         .a_out = try viewAs(gdn_a, &.{ 1, m, @intCast(gdn_hv) }, .bfloat16),
                         .b_out = try viewAs(gdn_b, &.{ 1, m, @intCast(gdn_hv) }, .bfloat16),
@@ -1160,7 +1160,7 @@ pub fn executeForwardStep(
                     .v_in = gdn_v,
                     .g_in = gdn_g,
                     .beta_in = gdn_beta,
-                    .state_io = slot_state.gdn_states[gdn_idx],
+                    .state_io = slot_state.gdn_states[gdn_idx].raw,
                     .y_out = gdn_y,
                 });
                 telemetry.record(.gdn_step);

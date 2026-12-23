@@ -1754,7 +1754,7 @@ const TinyQwen4Fixture = struct {
         var state_arena = try ctx.createArena(32 * 1024 * 1024);
         errdefer state_arena.deinit();
 
-        const gdn_states = try allocator.alloc(qs.Tensor, 1);
+        const gdn_states = try allocator.alloc(qwen4.quickweights.GdnStateDvDk, 1);
         const gdn_convs = try allocator.alloc(qs.Tensor, 1);
         const kv_ks = try allocator.alloc(qs.Tensor, 1);
         const kv_vs = try allocator.alloc(qs.Tensor, 1);
@@ -1765,8 +1765,9 @@ const TinyQwen4Fixture = struct {
         qsa_tlens[0] = 0;
         qsa_nbs[0] = 0;
 
-        gdn_states[0] = try state_arena.allocTensor(&.{ 1, GDN_HV, GDN_DK, GDN_DK }, .float32);
-        @memset(gdn_states[0].hostSlice(f32).?, 0.0);
+        const gdn_st0 = try state_arena.allocTensor(&.{ 1, GDN_HV, GDN_DK, GDN_DK }, .float32);
+        @memset(gdn_st0.hostSlice(f32).?, 0.0);
+        gdn_states[0] = .{ .raw = gdn_st0 };
         gdn_convs[0] = try state_arena.allocTensor(&.{ GDN_CK - 1, QKV_DIM }, .bfloat16);
         @memset(gdn_convs[0].hostSlice(u16).?, 0);
         kv_ks[0] = try state_arena.allocTensor(&.{ 1, HKV, @intCast(CTX_WIN), HD }, .bfloat16);
@@ -1828,7 +1829,7 @@ const TinyQwen4Fixture = struct {
     }
 
     fn resetSlot(self: *TinyQwen4Fixture) void {
-        @memset(self.slot.gdn_states[0].hostSlice(f32).?, 0.0);
+        @memset(self.slot.gdn_states[0].raw.hostSlice(f32).?, 0.0);
         @memset(self.slot.gdn_conv_states[0].hostSlice(u16).?, 0);
         @memset(self.slot.kv_k_caches[0].hostSlice(u16).?, 0);
         @memset(self.slot.kv_v_caches[0].hostSlice(u16).?, 0);
