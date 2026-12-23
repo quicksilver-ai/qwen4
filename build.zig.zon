@@ -16,15 +16,21 @@
         "LICENSE",
     },
     .dependencies = .{
-        // Matches davidtai/turbonax#33 (d7372c50) so Zig shares one quicksilver module.
-        // Re-pins to quicksilver main in lockstep once incremental turbonax v2 PRs land on main.
+        // Pinned Quicksilver runtime + op_contract + quickgroup_fusion matching turbonax main (3bce9200).
         .quicksilver = .{
-            .url = "https://github.com/quicksilver-ai/quicksilver/archive/48171ff98ca4774cc6dab46330514dd5231eaf97.tar.gz",
-            .hash = "quicksilver-0.1.0-v3PSM2ep3ACggn1c_WSCjh89pktPR0aq8AgmaWEWCcUV",
+            .url = "https://github.com/quicksilver-ai/quicksilver/archive/124d398fd7c106eb828db25909b81478fe63fdf1.tar.gz",
+            .hash = "quicksilver-0.1.0-v3PSM8SCkgGzBLJ_c3gGyRpMOilsDqMTj0doMkY21NWu",
         },
+        // Merged TurboNAX main (3bce9200): turbonax_qsa (#43), turbonax_gdn (#42), turbonax_nax_int8 (#40/#41).
         .turbonax = .{
-            .url = "git+https://github.com/davidtai/turbonax.git#d7372c509301360a21fa2ad16494b4ab5bb052e1",
-            .hash = "turbonax-0.2.0-1X9VxJw-MAAkU6-ZUEyU47jVXgGuAk8JQp0YHQJgNoeE",
+            .url = "git+https://github.com/davidtai/turbonax.git#3bce92008d57253fee75ae8f5ec82dff782c492a",
+            .hash = "turbonax-0.1.0-1X9VxMESygBZEdPXc3fO-4Y2ar8o1SeMMj-KcpZTYv_T",
+        },
+        // Staging branch (#33, aligned to quicksilver 124d398f) ONLY for not-yet-split families
+        // (nax_bf16, dense/MoE int8, HC, PLE, D=128/256 row quant); shrinks as remaining PRs land on main.
+        .turbonax_staging = .{
+            .url = "git+https://github.com/davidtai/turbonax.git#b215413879119ec813888093a4bea33e4f3663e1",
+            .hash = "turbonax-0.2.0-1X9VxOG0MAD5WZULB-K_IM7smmjlQVOO4Bs3qWlja2M5",
         },
     },
 }

@@ -10,6 +10,8 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const turbonax = @import("turbonax");
+const turbonax_qsa = @import("turbonax_qsa");
+const turbonax_gdn = @import("turbonax_gdn");
 const qwen4 = @import("qwen4");
 const qwen4_model = @import("qwen4_model");
 
@@ -563,7 +565,7 @@ test "qwen4 single-CommandBuffer E2E GPU step: BOTH routes/hint8 AND routes/oq4e
     const qsa_q = try arena.allocTensor(&.{ 4, @as(i32, M), 128 }, .bfloat16);
     const qsa_k = try arena.allocTensor(&.{ 16, 128 }, .bfloat16);
     const qsa_sc = try arena.allocTensor(&.{ @as(i32, M), 16 }, .float32);
-    const qsa_ids = try arena.allocTensor(&.{ @as(i32, M), 8 }, .int32);
+    const qsa_ids = try arena.allocTensor(&.{ @as(i32, M), @as(i32, turbonax.attn.bf16.QSA_SELECT_K) }, .int32);
     fillBf16(qsa_q.hostSlice(u16).?, 0xE2E0_0020, 0.4);
     fillBf16(qsa_k.hostSlice(u16).?, 0xE2E0_0021, 0.4);
 
@@ -1149,7 +1151,7 @@ test "qwen4 C-ABI qs_model_vtable_v1 live GPU E2E over real SafeTensors checkpoi
                 }
                 try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.q_norm.weight", .{base}), &.{64}, 1.0);
                 try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.k_norm.weight", .{base}), &.{64}, 1.0);
-                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.index_qk_proj.weight", .{base}), &.{ 256, 256 }, 0.1);
+                try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.index_qk_proj.weight", .{base}), &.{ 640, 256 }, 0.1);
                 try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.q_layernorm.weight", .{base}), &.{128}, 1.0);
                 try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.k_layernorm.weight", .{base}), &.{128}, 1.0);
             }
@@ -2051,4 +2053,627 @@ test "qwen4 forward_dataflow live GPU: failed prefill and bad idx_qk shape fail 
     try std.testing.expectEqual(@as(u32, 4), fx.slot.kv_pos);
     for (fx.slot.logits_f32.hostSlice(f32).?[0..512]) |v| try std.testing.expect(std.math.isFinite(v));
     std.debug.print("[qwen4 failed-prefill + bad-idx_qk recovery (no Busy)] PASS top={d}\n", .{fx.argmaxLastLogits(512)});
+}
+
+test "qwen4 Step 3 live GPU: turbonax_gdn WY prefill (S=70) -> encodeGdnChunk decode continuity & parity" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    var arena = try ctx.createArena(128 * 1024 * 1024);
+    defer arena.deinit();
+
+    const s_pre: i32 = 70; // 1 full chunk (64) + uneven tail (6)
+    const n_chunks: i32 = 2;
+    const s_qk: i32 = n_chunks * 64;
+
+    const qkvz = try arena.allocTensor(&.{ 1, s_pre, 12288 }, .bfloat16);
+    const qkv_only = try arena.allocTensor(&.{ s_pre, 8192 }, .bfloat16);
+    const ab_joined = try arena.allocTensor(&.{ 1, s_pre, 64 }, .bfloat16);
+    const a_only = try arena.allocTensor(&.{ s_pre, 32 }, .bfloat16);
+    const b_only = try arena.allocTensor(&.{ s_pre, 32 }, .bfloat16);
+    const conv_w = try arena.allocTensor(&.{ 8192, 4 }, .bfloat16);
+    const a_log = try arena.allocTensor(&.{32}, .float32);
+    const dt_bias = try arena.allocTensor(&.{32}, .bfloat16);
+    const norm_w = try arena.allocTensor(&.{128}, .bfloat16);
+    const q_scale = try arena.allocTensor(&.{1}, .bfloat16);
+    const k_scale = try arena.allocTensor(&.{1}, .bfloat16);
+    q_scale.hostSlice(u16).?[0] = qs.f32ToBf16(1.0 / 128.0);
+    k_scale.hostSlice(u16).?[0] = qs.f32ToBf16(1.0 / @sqrt(128.0));
+
+    // Deterministic pseudo-random inputs
+    var rng = std.Random.DefaultPrng.init(0x51E3_6D14);
+    const r = rng.random();
+    const qkvz_s = qkvz.hostSlice(u16).?;
+    const qkv_s = qkv_only.hostSlice(u16).?;
+    for (0..@as(usize, @intCast(s_pre))) |row| {
+        for (0..12288) |col| {
+            const fv: f32 = (r.float(f32) - 0.5) * 0.6;
+            const bv = qs.f32ToBf16(fv);
+            qkvz_s[row * 12288 + col] = bv;
+            if (col < 8192) qkv_s[row * 8192 + col] = bv;
+        }
+    }
+    const ab_s = ab_joined.hostSlice(u16).?;
+    const a_s = a_only.hostSlice(u16).?;
+    const b_s = b_only.hostSlice(u16).?;
+    for (0..@as(usize, @intCast(s_pre))) |row| {
+        for (0..32) |hi| {
+            const av = qs.f32ToBf16((r.float(f32) - 0.5) * 0.5);
+            const bv = qs.f32ToBf16((r.float(f32) - 0.5) * 0.5);
+            ab_s[row * 64 + hi] = av;
+            ab_s[row * 64 + 32 + hi] = bv;
+            a_s[row * 32 + hi] = av;
+            b_s[row * 32 + hi] = bv;
+        }
+    }
+    for (conv_w.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
+    for (a_log.hostSlice(f32).?) |*v| v.* = -1.5 + (r.float(f32) - 0.5) * 0.8;
+    for (dt_bias.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.3);
+    for (norm_w.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(0.8 + r.float(f32) * 0.4);
+
+    // Arm 1 (Step 3 turbonax_gdn WY prefill)
+    const wy_w = try arena.allocTensor(&.{ 1, 32, n_chunks, 64, 128 }, .bfloat16);
+    const wy_u = try arena.allocTensor(&.{ 1, 32, n_chunks, 64, 128 }, .bfloat16);
+    const wy_a = try arena.allocTensor(&.{ 1, 32, n_chunks, 64, 64 }, .bfloat16);
+    const wy_gc = try arena.allocTensor(&.{ 1, 32, n_chunks, 64 }, .float32);
+    const wy_q = try arena.allocTensor(&.{ 1, s_qk, 16, 128 }, .bfloat16);
+    const wy_k = try arena.allocTensor(&.{ 1, s_qk, 16, 128 }, .bfloat16);
+    const conv_fast = try arena.allocTensor(&.{ 1, 3, 8192 }, .bfloat16);
+    const state_fast = try arena.allocTensor(&.{ 1, 32, 128, 128 }, .float32);
+    const y_fast = try arena.allocTensor(&.{ 1, s_pre, 32, 128 }, .bfloat16);
+
+    // Arm 2 (Step 2 fallback encodeGdnConvQkNorm + encodeGdnDecayBeta + encodeGdnChunk)
+    const conv_ref = try arena.allocTensor(&.{ 3, 8192 }, .bfloat16);
+    const state_ref = try arena.allocTensor(&.{ 1, 32, 128, 128 }, .float32);
+    @memset(conv_ref.hostSlice(u16).?, 0);
+    @memset(state_ref.hostSlice(f32).?, 0.0);
+    const q_ref = try arena.allocTensor(&.{ 1, s_pre, 16, 128 }, .bfloat16);
+    const k_ref = try arena.allocTensor(&.{ 1, s_pre, 16, 128 }, .bfloat16);
+    const v_ref = try arena.allocTensor(&.{ 1, s_pre, 32, 128 }, .bfloat16);
+    const g_ref = try arena.allocTensor(&.{ 1, s_pre, 32 }, .float32);
+    const b_ref = try arena.allocTensor(&.{ 1, s_pre, 32 }, .float32);
+    const y_ref = try arena.allocTensor(&.{ 1, s_pre, 32, 128 }, .bfloat16);
+
+    // 1 decode follow-up token on BOTH states to verify zero-transpose [B, HV, DV, DK] handoff!
+    const dec_qkv = try arena.allocTensor(&.{ 1, 8192 }, .bfloat16);
+    const dec_a = try arena.allocTensor(&.{ 1, 32 }, .bfloat16);
+    const dec_b = try arena.allocTensor(&.{ 1, 32 }, .bfloat16);
+    for (dec_qkv.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.6);
+    for (dec_a.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.5);
+    for (dec_b.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.5);
+
+    const dec_q = try arena.allocTensor(&.{ 1, 1, 16, 128 }, .bfloat16);
+    const dec_k = try arena.allocTensor(&.{ 1, 1, 16, 128 }, .bfloat16);
+    const dec_v = try arena.allocTensor(&.{ 1, 1, 32, 128 }, .bfloat16);
+    const dec_g = try arena.allocTensor(&.{ 1, 1, 32 }, .float32);
+    const dec_beta = try arena.allocTensor(&.{ 1, 1, 32 }, .float32);
+    const y_dec_fast = try arena.allocTensor(&.{ 1, 1, 32, 128 }, .bfloat16);
+    const y_dec_ref = try arena.allocTensor(&.{ 1, 1, 32, 128 }, .bfloat16);
+
+    // Norm-gate-quant prefill parity (turbonax_gdn vs staging)
+    const ngq_q_fast = try arena.allocTensor(&.{ s_pre, 4096 }, .int8);
+    const ngq_s_fast = try arena.allocTensor(&.{ 16, s_pre }, .float32);
+    const ngq_q_ref = try arena.allocTensor(&.{ s_pre, 4096 }, .int8);
+    const ngq_s_ref = try arena.allocTensor(&.{ 16, s_pre }, .float32);
+
+    var cb = try ctx.beginCommandBuffer(false);
+    var enc = try cb.beginCompute();
+    // Arm 1 prefill
+    _ = try turbonax_gdn.encodeWyPrepV6(ctx.dev, &ctx.pipelines, &enc, .{
+        .qkv = qkvz,
+        .conv_state = null,
+        .conv_w = conv_w,
+        .a_in = ab_joined,
+        .b_in = ab_joined,
+        .a_log = a_log,
+        .dt_bias = dt_bias,
+        .q_scale = q_scale,
+        .k_scale = k_scale,
+        .w = wy_w,
+        .u = wy_u,
+        .a = wy_a,
+        .g_cum = wy_gc,
+        .q_out = wy_q,
+        .k_out = wy_k,
+        .conv_out = conv_fast,
+    });
+    enc.memoryBarrierBuffers();
+    _ = try turbonax_gdn.encodeWyStateOutV6Dv8(ctx.dev, &ctx.pipelines, &enc, .{
+        .q = wy_q,
+        .k = wy_k,
+        .w = wy_w,
+        .u = wy_u,
+        .a = wy_a,
+        .g_cum = wy_gc,
+        .state_in = null,
+        .y = y_fast,
+        .state_out = state_fast,
+    });
+    enc.memoryBarrierBuffers();
+    _ = try turbonax_gdn.encodeNormGateQuantPrefill(ctx.dev, &ctx.pipelines, &enc, .{
+        .y = y_fast,
+        .z_buf = qkvz,
+        .norm_w = norm_w,
+        .xq = ngq_q_fast,
+        .xs = ngq_s_fast,
+    });
+    const y_fast_3d = try qs.Tensor.initContiguous(y_fast.mtlBuf(), y_fast.byteOffset(), y_fast.hostPtr(), &.{ s_pre, 32, 128 }, .bfloat16);
+    const qkvz_2d = try qs.Tensor.initContiguous(qkvz.mtlBuf(), qkvz.byteOffset(), qkvz.hostPtr(), &.{ s_pre, 12288 }, .bfloat16);
+    _ = try turbonax.qwen4.int8.encodeGdnNormGateQuant(ctx.dev, &ctx.pipelines, &enc, .{
+        .y_in = y_fast_3d,
+        .z_buf = qkvz_2d,
+        .norm_w = norm_w,
+        .q_out = ngq_q_ref,
+        .s_out = ngq_s_ref,
+        .z_off = 8192,
+        .eps = 1e-6,
+        .floor_s = 1e-20,
+    });
+
+    // Arm 2 prefill
+    _ = try qwen4_model.dispatch.encodeGdnConvQkNorm(ctx.dev, &ctx.pipelines, &enc, .{
+        .qkv_in = qkv_only,
+        .conv_w = conv_w,
+        .conv_state_io = conv_ref,
+        .q_out = q_ref,
+        .k_out = k_ref,
+        .v_out = v_ref,
+        .m_rows = @intCast(s_pre),
+        .hk = 16,
+        .hv = 32,
+        .dk = 128,
+        .conv_k = 4,
+        .eps = 1e-6,
+    });
+    _ = try qwen4_model.dispatch.encodeGdnDecayBeta(ctx.dev, &ctx.pipelines, &enc, .{
+        .a_in = a_only,
+        .b_in = b_only,
+        .a_log = a_log,
+        .dt_bias = dt_bias,
+        .g_out = g_ref,
+        .beta_out = b_ref,
+        .m_rows = @intCast(s_pre),
+        .hv = 32,
+    });
+    enc.memoryBarrierBuffers();
+    _ = try turbonax.qwen4.shared.encodeGdnChunk(ctx.dev, &ctx.pipelines, &enc, .{
+        .q_in = q_ref,
+        .k_in = k_ref,
+        .v_in = v_ref,
+        .g_in = g_ref,
+        .beta_in = b_ref,
+        .state_io = state_ref,
+        .y_out = y_ref,
+    });
+    enc.memoryBarrierBuffers();
+
+    // Decode step on Arm 1 state (using conv_fast + state_fast!)
+    const conv_fast_2d = try qs.Tensor.initContiguous(conv_fast.mtlBuf(), conv_fast.byteOffset(), conv_fast.hostPtr(), &.{ 3, 8192 }, .bfloat16);
+    _ = try qwen4_model.dispatch.encodeGdnConvQkNorm(ctx.dev, &ctx.pipelines, &enc, .{
+        .qkv_in = dec_qkv,
+        .conv_w = conv_w,
+        .conv_state_io = conv_fast_2d,
+        .q_out = dec_q,
+        .k_out = dec_k,
+        .v_out = dec_v,
+        .m_rows = 1,
+        .hk = 16,
+        .hv = 32,
+        .dk = 128,
+        .conv_k = 4,
+        .eps = 1e-6,
+    });
+    _ = try qwen4_model.dispatch.encodeGdnDecayBeta(ctx.dev, &ctx.pipelines, &enc, .{
+        .a_in = dec_a,
+        .b_in = dec_b,
+        .a_log = a_log,
+        .dt_bias = dt_bias,
+        .g_out = dec_g,
+        .beta_out = dec_beta,
+        .m_rows = 1,
+        .hv = 32,
+    });
+    enc.memoryBarrierBuffers();
+    _ = try turbonax.qwen4.shared.encodeGdnChunk(ctx.dev, &ctx.pipelines, &enc, .{
+        .q_in = dec_q,
+        .k_in = dec_k,
+        .v_in = dec_v,
+        .g_in = dec_g,
+        .beta_in = dec_beta,
+        .state_io = state_fast,
+        .y_out = y_dec_fast,
+    });
+    enc.memoryBarrierBuffers();
+
+    // Decode step on Arm 2 state
+    _ = try qwen4_model.dispatch.encodeGdnConvQkNorm(ctx.dev, &ctx.pipelines, &enc, .{
+        .qkv_in = dec_qkv,
+        .conv_w = conv_w,
+        .conv_state_io = conv_ref,
+        .q_out = dec_q,
+        .k_out = dec_k,
+        .v_out = dec_v,
+        .m_rows = 1,
+        .hk = 16,
+        .hv = 32,
+        .dk = 128,
+        .conv_k = 4,
+        .eps = 1e-6,
+    });
+    enc.memoryBarrierBuffers();
+    _ = try turbonax.qwen4.shared.encodeGdnChunk(ctx.dev, &ctx.pipelines, &enc, .{
+        .q_in = dec_q,
+        .k_in = dec_k,
+        .v_in = dec_v,
+        .g_in = dec_g,
+        .beta_in = dec_beta,
+        .state_io = state_ref,
+        .y_out = y_dec_ref,
+    });
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    var max_y_diff: f32 = 0.0;
+    for (y_fast.hostSlice(u16).?, y_ref.hostSlice(u16).?) |a_v, b_v| {
+        const d = @abs(qs.bf16ToF32(a_v) - qs.bf16ToF32(b_v));
+        if (d > max_y_diff) max_y_diff = d;
+    }
+    var max_dec_diff: f32 = 0.0;
+    for (y_dec_fast.hostSlice(u16).?, y_dec_ref.hostSlice(u16).?) |a_v, b_v| {
+        const d = @abs(qs.bf16ToF32(a_v) - qs.bf16ToF32(b_v));
+        if (d > max_dec_diff) max_dec_diff = d;
+    }
+    var max_st_diff: f32 = 0.0;
+    for (state_fast.hostSlice(f32).?, state_ref.hostSlice(f32).?) |a_v, b_v| {
+        const d = @abs(a_v - b_v);
+        if (d > max_st_diff) max_st_diff = d;
+    }
+    var ngq_max_q_diff: i32 = 0;
+    for (ngq_q_fast.hostSlice(i8).?, ngq_q_ref.hostSlice(i8).?) |a_v, b_v| {
+        const d: i32 = @intCast(@abs(@as(i32, a_v) - @as(i32, b_v)));
+        if (d > ngq_max_q_diff) ngq_max_q_diff = d;
+    }
+    try std.testing.expect(max_y_diff < 5e-2);
+    try std.testing.expect(max_dec_diff < 5e-2);
+    try std.testing.expect(max_st_diff < 5e-2);
+    try std.testing.expect(ngq_max_q_diff <= 1);
+    std.debug.print(
+        "[qwen4 Step 3 GDN WY prefill->decode parity] PASS max_y={d:.5} max_dec={d:.5} max_state={d:.5} ngq_q_diff={d}\n",
+        .{ max_y_diff, max_dec_diff, max_st_diff, ngq_max_q_diff },
+    );
+}
+
+test "qwen4 Step 3 live GPU: turbonax_qsa NAX INT8 prefill + split-KV decode (NS=64 & NS=65) parity vs BF16 QSA" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    var arena = try ctx.createArena(128 * 1024 * 1024);
+    defer arena.deinit();
+
+    const m_pre: i32 = 64;
+    const total_kv_65: u32 = 2065; // nb_after=516 >= 512, tail=1 -> NS=65
+    const total_kv_64: u32 = 2064; // nb_after=516 >= 512, tail=0 -> NS=64
+    const nb: u32 = 516;
+    const l_pad: u32 = ((total_kv_65 + 3) / 4) * 4; // 2068
+    const kv_cap: i32 = 2112;
+    const scale: f32 = 1.0 / @sqrt(256.0);
+
+    const qk_in = try arena.allocTensor(&.{ 1, m_pre, 640 }, .bfloat16);
+    const idx_q_norm = try arena.allocTensor(&.{128}, .bfloat16);
+    const pos_i32 = try arena.allocTensor(&.{1}, .int32);
+    pos_i32.hostSlice(i32).?[0] = 0;
+    const qsa_q_rot = try arena.allocTensor(&.{ 1, 4, m_pre, 128 }, .bfloat16);
+    const k_pool = try arena.allocTensor(&.{ 1, @intCast(nb), 128 }, .bfloat16);
+
+    const attn_q = try arena.allocTensor(&.{ 1, 16, m_pre, 256 }, .bfloat16);
+    const kv_k = try arena.allocTensor(&.{ 1, 2, kv_cap, 256 }, .bfloat16);
+    const kv_v = try arena.allocTensor(&.{ 1, 2, kv_cap, 256 }, .bfloat16);
+
+    var rng = std.Random.DefaultPrng.init(0x51E3_05A1);
+    const r = rng.random();
+    for (qk_in.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 1.2);
+    for (idx_q_norm.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(0.8 + r.float(f32) * 0.4);
+    for (k_pool.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 1.2);
+    for (attn_q.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.8);
+    for (kv_k.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.8);
+    for (kv_v.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.8);
+
+    const q_q = try arena.allocTensor(&.{ 1, 4, m_pre, 128 }, .int8);
+    const q_s = try arena.allocTensor(&.{4 * m_pre}, .float32);
+    const pool_q = try arena.allocTensor(&.{ 1, @intCast(nb), 128 }, .int8);
+    const pool_s = try arena.allocTensor(&.{@intCast(nb)}, .float32);
+    const scores_f16 = try arena.allocTensor(&.{ 1, m_pre, @intCast(nb) }, .float16);
+    const ids_fast = try arena.allocTensor(&.{ 1, m_pre, 512 }, .int32);
+
+    const kv_splits = try turbonax_qsa.planKvStatsSplits(total_kv_65);
+    const kv_part = try arena.allocTensor(&.{ 2, 2, @intCast(kv_splits), 256 }, .float32);
+    const k_mu = try arena.allocTensor(&.{ 1, 2, 256 }, .float32);
+    const vm = try arena.allocTensor(&.{ 1, 2, 256 }, .float32);
+    const kq = try arena.allocTensor(&.{ 1, 2, @intCast(l_pad), 256 }, .int8);
+    const vq = try arena.allocTensor(&.{ 1, 2, @intCast(l_pad), 256 }, .int8);
+    const ks = try arena.allocTensor(&.{@intCast(2 * l_pad)}, .float32);
+    const attn_qq = try arena.allocTensor(&.{ 1, 16, m_pre, 256 }, .int8);
+    const attn_qs = try arena.allocTensor(&.{16 * m_pre}, .float32);
+
+    const out_pre_fast = try arena.allocTensor(&.{ 1, 16, m_pre, 256 }, .bfloat16);
+    const out_pre_ref = try arena.allocTensor(&.{ 1, 16, m_pre, 256 }, .bfloat16);
+
+    // S=1 decode (NS=65 and NS=64)
+    const dec_q = try arena.allocTensor(&.{ 1, 16, 1, 256 }, .bfloat16);
+    for (dec_q.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.8);
+    const dec_ids = try arena.allocTensor(&.{ 1, 1, 512 }, .int32);
+    for (0..512) |bi| dec_ids.hostSlice(i32).?[bi] = @intCast(bi);
+    const pacc65 = try arena.allocTensor(&.{ 16, 65, 256 }, .float32);
+    const pml65 = try arena.allocTensor(&.{ 16, 65, 2 }, .float32);
+    const out_dec65_fast = try arena.allocTensor(&.{ 1, 16, 1, 256 }, .bfloat16);
+    const out_dec65_ref = try arena.allocTensor(&.{ 1, 16, 1, 256 }, .bfloat16);
+    const pacc64 = try arena.allocTensor(&.{ 16, 64, 256 }, .float32);
+    const pml64 = try arena.allocTensor(&.{ 16, 64, 2 }, .float32);
+    const out_dec64_fast = try arena.allocTensor(&.{ 1, 16, 1, 256 }, .bfloat16);
+
+    var kv_k_act = kv_k;
+    kv_k_act.shape[2] = @intCast(total_kv_65);
+    var kv_v_act = kv_v;
+    kv_v_act.shape[2] = @intCast(total_kv_65);
+
+    const q_offset: i32 = @intCast(total_kv_65 - @as(u32, @intCast(m_pre)));
+
+    var cb = try ctx.beginCommandBuffer(false);
+    var enc = try cb.beginCompute();
+    _ = try turbonax_qsa.encodePrepIdxQ(ctx.dev, &ctx.pipelines, &enc, .{
+        .qk = qk_in,
+        .q_norm = idx_q_norm,
+        .pos = pos_i32,
+        .out = qsa_q_rot,
+        .rope_dims = 64,
+        .rope_theta = 10_000_000.0,
+        .eps = 1e-6,
+        .use_offset = true,
+        .offset = q_offset,
+    });
+    enc.memoryBarrierBuffers();
+    _ = try turbonax.attn.int8.encodeInt8RowQuant(ctx.dev, &ctx.pipelines, &enc, .{
+        .src = qsa_q_rot,
+        .q_out = q_q,
+        .s_out = q_s,
+    });
+    _ = try turbonax.attn.int8.encodeInt8RowQuant(ctx.dev, &ctx.pipelines, &enc, .{
+        .src = k_pool,
+        .q_out = pool_q,
+        .s_out = pool_s,
+    });
+    enc.memoryBarrierBuffers();
+    _ = try turbonax_qsa.encodeScoreI8(ctx.dev, &ctx.pipelines, &enc, .{
+        .q_q = q_q,
+        .q_s = q_s,
+        .pool_q = pool_q,
+        .pool_s = pool_s,
+        .out = scores_f16,
+        .causal_off = q_offset,
+        .causal_ratio = 4,
+    });
+    enc.memoryBarrierBuffers();
+    _ = try turbonax_qsa.encodeSelectPacked(ctx.dev, &ctx.pipelines, &enc, .{
+        .scores = scores_f16,
+        .ids = ids_fast,
+        .q_offset = q_offset,
+        .ratio = 4,
+        .policy = .f16_t128_k512_d8,
+    });
+    enc.memoryBarrierBuffers();
+
+    _ = try turbonax_qsa.encodeKvStatsPart(ctx.dev, &ctx.pipelines, &enc, .{
+        .k = kv_k_act,
+        .v = kv_v_act,
+        .part = kv_part,
+    });
+    _ = try turbonax.attn.int8.encodeInt8RowQuantD256(ctx.dev, &ctx.pipelines, &enc, .{
+        .src = attn_q,
+        .q_out = attn_qq,
+        .s_out = attn_qs,
+    });
+    enc.memoryBarrierBuffers();
+    _ = try turbonax_qsa.encodeKvStatsMerge(ctx.dev, &ctx.pipelines, &enc, .{
+        .part = kv_part,
+        .k_mu = k_mu,
+        .vm = vm,
+        .k_len = total_kv_65,
+    });
+    enc.memoryBarrierBuffers();
+    _ = try turbonax_qsa.encodeKvPrep256(ctx.dev, &ctx.pipelines, &enc, .{
+        .k = kv_k_act,
+        .v = kv_v_act,
+        .k_mu = k_mu,
+        .vm = vm,
+        .kq = kq,
+        .ks = ks,
+        .vq = vq,
+        .blk_kv = true,
+    });
+    enc.memoryBarrierBuffers();
+    _ = try turbonax_qsa.encodePrefillNaxI8Paired(ctx.dev, &ctx.pipelines, &enc, .{
+        .q_q = attn_qq,
+        .q_s = attn_qs,
+        .k_q = kq,
+        .k_s = ks,
+        .v_q = vq,
+        .vm = vm,
+        .blocks = ids_fast,
+        .out = out_pre_fast,
+        .offset = q_offset,
+        .k_len = total_kv_65,
+        .scale = scale,
+    });
+    // Reference BF16 prefill on the exact same selected block IDs
+    const ids_2d = try qs.Tensor.initContiguous(ids_fast.mtlBuf(), ids_fast.byteOffset(), ids_fast.hostPtr(), &.{ m_pre, 512 }, .int32);
+    _ = try turbonax.attn.bf16.encodeQsaGatherPrefill(ctx.dev, &ctx.pipelines, &enc, .{
+        .q = attn_q,
+        .k = kv_k_act,
+        .v = kv_v_act,
+        .blk_ids = ids_2d,
+        .out = out_pre_ref,
+    }, .{
+        .blk_size = 4,
+        .q_offset = @intCast(q_offset),
+        .local_tail = true,
+        .scale = scale,
+    });
+
+    // Decode NS=65 (`total_kv = 2065`, tail = 1) vs BF16 decode
+    const plan65 = try turbonax_qsa.QsaDecodeSplitPlan.init(total_kv_65, 512, 4);
+    try std.testing.expectEqual(@as(u32, 65), plan65.n_splits);
+    _ = try turbonax_qsa.encodeDecodeParts(ctx.dev, &ctx.pipelines, &enc, .{
+        .q = dec_q,
+        .k = kv_k,
+        .v = kv_v,
+        .blocks = dec_ids,
+        .pacc = pacc65,
+        .pml = pml65,
+        .scale = scale,
+        .plan = plan65,
+    });
+    enc.memoryBarrierBuffers();
+    _ = try turbonax_qsa.encodeDecodeMerge(ctx.dev, &ctx.pipelines, &enc, .{
+        .pacc = pacc65,
+        .pml = pml65,
+        .out = out_dec65_fast,
+        .plan = plan65,
+    });
+    enc.memoryBarrierBuffers();
+
+    // BF16 decode reference (uses QSA_DECODE_MERGE_NS)
+    const fb_ns: i32 = @intCast(turbonax.attn.bf16.QSA_DECODE_MERGE_NS);
+    const fb_pacc = try qs.Tensor.initContiguous(pacc65.mtlBuf(), pacc65.byteOffset(), pacc65.hostPtr(), &.{ 16, fb_ns, 256 }, .float32);
+    const fb_pml = try qs.Tensor.initContiguous(pml65.mtlBuf(), pml65.byteOffset(), pml65.hostPtr(), &.{ 16, fb_ns, 2 }, .float32);
+    const dec_ids_2d = try qs.Tensor.initContiguous(dec_ids.mtlBuf(), dec_ids.byteOffset(), dec_ids.hostPtr(), &.{ 1, 512 }, .int32);
+    _ = try turbonax.attn.bf16.encodeQsaGatherDecodePartial(ctx.dev, &ctx.pipelines, &enc, .{
+        .q = dec_q,
+        .k = kv_k_act,
+        .v = kv_v_act,
+        .blocks = dec_ids_2d,
+        .pacc = fb_pacc,
+        .pml = fb_pml,
+    }, .{
+        .ratio = 4,
+        .k_len = total_kv_65,
+        .n_splits = turbonax.attn.bf16.QSA_DECODE_MERGE_NS,
+        .scale = scale,
+    });
+    enc.memoryBarrierBuffers();
+    _ = try turbonax.attn.bf16.encodeQsaGatherDecodeMerge(ctx.dev, &ctx.pipelines, &enc, .{
+        .pacc = fb_pacc,
+        .pml = fb_pml,
+        .out = out_dec65_ref,
+    });
+
+    // Decode NS=64 (`total_kv = 2064`, tail = 0)
+    const plan64 = try turbonax_qsa.QsaDecodeSplitPlan.init(total_kv_64, 512, 4);
+    try std.testing.expectEqual(@as(u32, 64), plan64.n_splits);
+    _ = try turbonax_qsa.encodeDecodeParts(ctx.dev, &ctx.pipelines, &enc, .{
+        .q = dec_q,
+        .k = kv_k,
+        .v = kv_v,
+        .blocks = dec_ids,
+        .pacc = pacc64,
+        .pml = pml64,
+        .scale = scale,
+        .plan = plan64,
+    });
+    enc.memoryBarrierBuffers();
+    _ = try turbonax_qsa.encodeDecodeMerge(ctx.dev, &ctx.pipelines, &enc, .{
+        .pacc = pacc64,
+        .pml = pml64,
+        .out = out_dec64_fast,
+        .plan = plan64,
+    });
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    var max_pre_diff: f32 = 0.0;
+    for (out_pre_fast.hostSlice(u16).?, out_pre_ref.hostSlice(u16).?) |a_v, b_v| {
+        const d = @abs(qs.bf16ToF32(a_v) - qs.bf16ToF32(b_v));
+        if (d > max_pre_diff) max_pre_diff = d;
+    }
+    var max_dec_diff: f32 = 0.0;
+    for (out_dec65_fast.hostSlice(u16).?, out_dec65_ref.hostSlice(u16).?) |a_v, b_v| {
+        const d = @abs(qs.bf16ToF32(a_v) - qs.bf16ToF32(b_v));
+        if (d > max_dec_diff) max_dec_diff = d;
+    }
+    for (out_dec64_fast.hostSlice(u16).?) |v| try std.testing.expect(std.math.isFinite(qs.bf16ToF32(v)));
+    try std.testing.expect(max_pre_diff < 3e-2);
+    try std.testing.expect(max_dec_diff < 5e-3);
+    std.debug.print(
+        "[qwen4 Step 3 QSA NAX INT8 prefill + split-KV decode NS=64/65 parity] PASS max_pre={d:.5} max_dec65={d:.5}\n",
+        .{ max_pre_diff, max_dec_diff },
+    );
+}
+
+test "qwen4 Step 3 live GPU: dryRunVerifyScratch lockstep with full Qwen4-35B-A3B GDN+QSA dims" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const cfg: qwen4.config.Config = .{
+        .model_type = "qwen4_moe",
+        .pack_format = .hint8,
+        .vocab_size = 248320,
+        .hidden_size = 2048,
+        .num_hidden_layers = 40,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .full_attention_interval = 4,
+        .hc_count = 4,
+        .hc_lowrank = 256,
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+        .has_ple = true,
+        .qsa = .{ .n_heads = 4, .head_dim = 128, .compress_ratio = 4, .budget = 2048 },
+        .hint8 = .{ .enabled = true, .is_hint4l_experts = true, .block_size = 256, .hadamard = 256 },
+    };
+    const ctx_win: u32 = 4096;
+    const chunk: u32 = 512;
+    const bytes = qwen4.routes.forward_dataflow.computeExecutorScratchBytes(cfg, .hint8, ctx_win, chunk, 16, 32, 16, 128, 512, 2048, 4, true, 16);
+    var scratch = try ctx.createArena(@intCast(bytes));
+    defer scratch.deinit();
+
+    const pre_spec: qwen4.routes.forward_dataflow.StepScratchSpec = .{
+        .cfg = cfg,
+        .active_route = .hint8,
+        .regime = .prefill,
+        .tokens_in_step = chunk,
+        .qsa_nb = ctx_win / 4,
+        .gdn_hv = 32,
+        .gdn_hk = 16,
+        .gdn_dk = 128,
+        .sh_inter = 512,
+        .ple_emb_dim = 2048,
+        .ple_k_size = 4,
+        .has_ple = true,
+        .ple_n_heads = 16,
+        .ple_ngram_size = 2,
+        .emit_logits = true,
+    };
+    const used_pre = try qwen4.routes.forward_dataflow.dryRunVerifyScratch(&scratch, pre_spec);
+    const exact_pre = qwen4.routes.forward_dataflow.exactStepScratchBytes(pre_spec);
+    try std.testing.expect(used_pre <= exact_pre);
+
+    var dec_spec = pre_spec;
+    dec_spec.regime = .tree_verify;
+    dec_spec.tokens_in_step = 16;
+    const used_dec = try qwen4.routes.forward_dataflow.dryRunVerifyScratch(&scratch, dec_spec);
+    const exact_dec = qwen4.routes.forward_dataflow.exactStepScratchBytes(dec_spec);
+    try std.testing.expect(used_dec <= exact_dec);
+
+    // Also verify 32K ctx / 18432 chunk math stays strictly finite and well below 512 GiB.
+    const big_bytes = qwen4.routes.forward_dataflow.computeExecutorScratchBytes(cfg, .hint8, 32768, 18432, 16, 32, 16, 128, 512, 2048, 4, true, 16);
+    try std.testing.expect(big_bytes > 1024 * 1024 * 1024);
+    try std.testing.expect(big_bytes < 16 * @as(u64, 1024 * 1024 * 1024));
+    std.debug.print("[qwen4 Step 3 dryRunVerifyScratch exact 1:1 lockstep] PASS pre={d}B dec={d}B big_18432={d}MiB\n", .{
+        used_pre, used_dec, big_bytes / (1024 * 1024),
+    });
 }

@@ -36,6 +36,12 @@ pub const GdnTensorBlock = struct {
     in_proj_z: LinearTensor,
     in_proj_a: LinearTensor,
     in_proj_b: LinearTensor,
+    /// Pre-joined `[12288, 2048]` (`in_proj_qkv` || `in_proj_z`) for `turbonax_gdn.encodeWyPrepV6`.
+    in_proj_qkvz: ?LinearTensor = null,
+    /// Pre-joined `[64, 2048]` (`in_proj_a` || `in_proj_b`) for `turbonax_gdn.encodeWyPrepV6`.
+    in_proj_ab: ?LinearTensor = null,
+    /// Pre-transposed `[2048, 64]` BF16 (`in_proj_ab^T`) for `turbonax_gdn.encodeRotAndAb`.
+    in_proj_ab_t: ?qs.Tensor = null,
     out_proj: LinearTensor,
     conv1d_w: qs.Tensor,
     a_log: qs.Tensor,
@@ -121,6 +127,9 @@ pub const LoadedQwen4Weights = struct {
     layers: []LayerTensors,
     /// Exact MLX `Sigmoid<bfloat>` `sigtab[65536]` table resident on Metal (`routes/oq4e`).
     sigtab_bf16: ?qs.Tensor = null,
+    /// Resident `[1]` BF16 `1/dk` (`1/128`) and `1/sqrt(dk)` (`1/sqrt(128)`) scalars for `turbonax_gdn.encodeWyPrepV6`.
+    gdn_q_scale_bf16: ?qs.Tensor = null,
+    gdn_k_scale_bf16: ?qs.Tensor = null,
     /// Resident `uint64 [pages, 512]` wrapped PLE table when present.
     ple_table: ?qs.Tensor = null,
     ple_format: mw.WrappedPleFormat = .bf16,
@@ -380,6 +389,87 @@ fn loadLinearTensor(
     return .{ .bf16 = w };
 }
 
+fn joinLinearPair(
+    arena: *qs.Arena,
+    a: LinearTensor,
+    b: LinearTensor,
+    bytes_out: *u64,
+) LoadModelError!?LinearTensor {
+    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return null;
+    switch (a) {
+        .hint8 => |ah| {
+            const bh = b.hint8;
+            if (ah.w_q.shape[1] != bh.w_q.shape[1] or ah.w_s.shape[0] != bh.w_s.shape[0]) return null;
+            const n1: usize = @intCast(ah.w_q.shape[0]);
+            const n2: usize = @intCast(bh.w_q.shape[0]);
+            const k: usize = @intCast(ah.w_q.shape[1]);
+            const kb: usize = @intCast(ah.w_s.shape[0]);
+            const n_tot = n1 + n2;
+            const wq = try arena.allocTensor(&.{ @intCast(n_tot), @intCast(k) }, .int8);
+            const ws = try arena.allocTensor(&.{ @intCast(kb), @intCast(n_tot) }, .float32);
+            const wq_dst = wq.hostSlice(i8) orelse return error.HostSliceUnavailable;
+            @memcpy(wq_dst[0 .. n1 * k], ah.w_q.hostSlice(i8).?);
+            @memcpy(wq_dst[n1 * k .. n_tot * k], bh.w_q.hostSlice(i8).?);
+            const ws_dst = ws.hostSlice(f32) orelse return error.HostSliceUnavailable;
+            const ws_a = ah.w_s.hostSlice(f32).?;
+            const ws_b = bh.w_s.hostSlice(f32).?;
+            for (0..kb) |bi| {
+                @memcpy(ws_dst[bi * n_tot .. bi * n_tot + n1], ws_a[bi * n1 .. (bi + 1) * n1]);
+                @memcpy(ws_dst[bi * n_tot + n1 .. (bi + 1) * n_tot], ws_b[bi * n2 .. (bi + 1) * n2]);
+            }
+            bytes_out.* += wq.nbytes() + ws.nbytes();
+            return .{ .hint8 = .{ .w_q = wq, .w_s = ws } };
+        },
+        .bf16 => |ab| {
+            const bb = b.bf16;
+            if (ab.shape[1] != bb.shape[1]) return null;
+            const n1: usize = @intCast(ab.shape[0]);
+            const n2: usize = @intCast(bb.shape[0]);
+            const k: usize = @intCast(ab.shape[1]);
+            const w = try arena.allocTensor(&.{ @intCast(n1 + n2), @intCast(k) }, .bfloat16);
+            const dst = w.hostSlice(u16) orelse return error.HostSliceUnavailable;
+            @memcpy(dst[0 .. n1 * k], ab.hostSlice(u16).?);
+            @memcpy(dst[n1 * k .. (n1 + n2) * k], bb.hostSlice(u16).?);
+            bytes_out.* += w.nbytes();
+            return .{ .bf16 = w };
+        },
+        .q4_g64 => |aq| {
+            const bq = b.q4_g64;
+            if (aq.w_q.shape[1] != bq.w_q.shape[1] or aq.scales.shape[1] != bq.scales.shape[1]) return null;
+            const n1: usize = @intCast(aq.w_q.shape[0]);
+            const n2: usize = @intCast(bq.w_q.shape[0]);
+            const kp: usize = @intCast(aq.w_q.shape[1]);
+            const kg: usize = @intCast(aq.scales.shape[1]);
+            const wq = try arena.allocTensor(&.{ @intCast(n1 + n2), @intCast(kp) }, .uint32);
+            const sc = try arena.allocTensor(&.{ @intCast(n1 + n2), @intCast(kg) }, .bfloat16);
+            const bi = try arena.allocTensor(&.{ @intCast(n1 + n2), @intCast(kg) }, .bfloat16);
+            @memcpy(wq.hostSlice(u32).?[0 .. n1 * kp], aq.w_q.hostSlice(u32).?);
+            @memcpy(wq.hostSlice(u32).?[n1 * kp .. (n1 + n2) * kp], bq.w_q.hostSlice(u32).?);
+            @memcpy(sc.hostSlice(u16).?[0 .. n1 * kg], aq.scales.hostSlice(u16).?);
+            @memcpy(sc.hostSlice(u16).?[n1 * kg .. (n1 + n2) * kg], bq.scales.hostSlice(u16).?);
+            @memcpy(bi.hostSlice(u16).?[0 .. n1 * kg], aq.biases.hostSlice(u16).?);
+            @memcpy(bi.hostSlice(u16).?[n1 * kg .. (n1 + n2) * kg], bq.biases.hostSlice(u16).?);
+            bytes_out.* += wq.nbytes() + sc.nbytes() + bi.nbytes();
+            return .{ .q4_g64 = .{ .w_q = wq, .scales = sc, .biases = bi } };
+        },
+    }
+}
+
+fn transposeBf162d(arena: *qs.Arena, src: qs.Tensor, bytes_out: *u64) LoadModelError!qs.Tensor {
+    const n: usize = @intCast(src.shape[0]);
+    const k: usize = @intCast(src.shape[1]);
+    const dst = try arena.allocTensor(&.{ @intCast(k), @intCast(n) }, .bfloat16);
+    const s = src.hostSlice(u16) orelse return error.HostSliceUnavailable;
+    const d = dst.hostSlice(u16) orelse return error.HostSliceUnavailable;
+    for (0..n) |r| {
+        for (0..k) |c| {
+            d[c * n + r] = s[r * k + c];
+        }
+    }
+    bytes_out.* += dst.nbytes();
+    return dst;
+}
+
 fn loadNormBf16(
     arena: *qs.Arena,
     idx: *const ckpt.CheckpointIndex,
@@ -461,7 +551,7 @@ fn loadConv1d2dBf16(
         bytes_out.* += dst.nbytes();
         return dst;
     }
-    var squeezed = try qs.Tensor.initContiguous(raw.mtl_buf, raw.byte_offset, raw.host_ptr, &dims2, .bfloat16);
+    var squeezed = try qs.Tensor.initContiguous(raw.mtlBuf(), raw.byteOffset(), raw.hostPtr(), &dims2, .bfloat16);
     squeezed.owner = raw.owner;
     return squeezed;
 }
@@ -728,18 +818,33 @@ pub fn loadModelWeights(
                     .idx_k_norm = idx_k_norm,
                 },
             };
-        } else .{
-            .linear = .{
-                .in_proj_qkv = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.in_proj_qkv", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes),
-                .in_proj_z = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.in_proj_z", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes),
-                .in_proj_a = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.in_proj_a", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes),
-                .in_proj_b = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.in_proj_b", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes),
-                .out_proj = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.out_proj", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes),
-                .conv1d_w = try loadConv1d2dBf16(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.conv1d.weight", .{base}) catch return error.MissingRequiredWeight, &count, &bytes),
-                .a_log = try loadFloat32Vec(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.A_log", .{base}) catch return error.MissingRequiredWeight, &count, &bytes),
-                .dt_bias = try loadNormBf16(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.dt_bias", .{base}) catch return error.MissingRequiredWeight, false, &count, &bytes),
-                .norm_w = try loadNormBf16(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.norm.weight", .{base}) catch return error.MissingRequiredWeight, false, &count, &bytes),
-            },
+        } else blk_lin: {
+            const in_qkv = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.in_proj_qkv", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
+            const in_z = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.in_proj_z", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
+            const in_a = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.in_proj_a", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
+            const in_b = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.in_proj_b", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
+            const qkvz_opt = try joinLinearPair(arena, in_qkv, in_z, &bytes);
+            const ab_opt = try joinLinearPair(arena, in_a, in_b, &bytes);
+            const ab_t_opt: ?qs.Tensor = if (ab_opt) |ab| switch (ab) {
+                .bf16 => |w| if (w.shape[0] == 64 and w.shape[1] == 2048) try transposeBf162d(arena, w, &bytes) else null,
+                else => null,
+            } else null;
+            break :blk_lin .{
+                .linear = .{
+                    .in_proj_qkv = in_qkv,
+                    .in_proj_z = in_z,
+                    .in_proj_a = in_a,
+                    .in_proj_b = in_b,
+                    .in_proj_qkvz = qkvz_opt,
+                    .in_proj_ab = ab_opt,
+                    .in_proj_ab_t = ab_t_opt,
+                    .out_proj = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.out_proj", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes),
+                    .conv1d_w = try loadConv1d2dBf16(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.conv1d.weight", .{base}) catch return error.MissingRequiredWeight, &count, &bytes),
+                    .a_log = try loadFloat32Vec(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.A_log", .{base}) catch return error.MissingRequiredWeight, &count, &bytes),
+                    .dt_bias = try loadNormBf16(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.dt_bias", .{base}) catch return error.MissingRequiredWeight, false, &count, &bytes),
+                    .norm_w = try loadNormBf16(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.norm.weight", .{base}) catch return error.MissingRequiredWeight, false, &count, &bytes),
+                },
+            };
         };
 
         const router_raw = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.mlp.gate", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
@@ -787,6 +892,12 @@ pub fn loadModelWeights(
         bytes += st.nbytes();
     }
 
+    const gdn_q_scale = try arena.allocTensor(&.{1}, .bfloat16);
+    gdn_q_scale.hostSlice(u16).?[0] = qs.f32ToBf16(1.0 / 128.0);
+    const gdn_k_scale = try arena.allocTensor(&.{1}, .bfloat16);
+    gdn_k_scale.hostSlice(u16).?[0] = qs.f32ToBf16(1.0 / @sqrt(128.0));
+    bytes += gdn_q_scale.nbytes() + gdn_k_scale.nbytes();
+
     var ple_table_opt: ?qs.Tensor = null;
     var ple_fmt: mw.WrappedPleFormat = .bf16;
     var ple_rb: u64 = 0;
@@ -813,6 +924,8 @@ pub fn loadModelWeights(
         .final_mixer = final_mixer,
         .layers = layers,
         .sigtab_bf16 = sigtab_opt,
+        .gdn_q_scale_bf16 = gdn_q_scale,
+        .gdn_k_scale_bf16 = gdn_k_scale,
         .ple_table = ple_table_opt,
         .ple_format = ple_fmt,
         .ple_row_bytes = ple_rb,

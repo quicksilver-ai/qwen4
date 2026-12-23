@@ -41,7 +41,15 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .@"precompile-metal" = precompile_metal,
     });
-    const turbonax_mod = turbonax_dep.module("turbonax");
+    const turbonax_qsa_mod = turbonax_dep.module("turbonax_qsa");
+    const turbonax_gdn_mod = turbonax_dep.module("turbonax_gdn");
+
+    const turbonax_staging_dep = b.dependency("turbonax_staging", .{
+        .target = target,
+        .optimize = optimize,
+        .@"precompile-metal" = precompile_metal,
+    });
+    const turbonax_mod = turbonax_staging_dep.module("turbonax");
 
     // Host build-time DAG -> Metal 4.0 shader generator for `groups/qwen4_model/` (12 graphs).
     const host_target = b.graph.host;
@@ -76,7 +84,7 @@ pub fn build(b: *std.Build) void {
     gen_cmd.setName("qwen4-fusion-gen");
     const gen_out_dir = gen_cmd.addOutputDirectoryArg("qwen4_fusion_generated");
     gen_cmd.addFileArg(qs_dep.path("packages/groups/common/include/qs_kernel.h"));
-    gen_cmd.addFileArg(turbonax_dep.path("groups/nax_int8/kernels/nax_int8_luts.qkh.hpp"));
+    gen_cmd.addFileArg(turbonax_staging_dep.path("groups/nax_int8/kernels/nax_int8_luts.qkh.hpp"));
     for (qwen4_model_kernel_units) |rel| gen_cmd.addFileArg(b.path(rel));
 
     const fusion_gen_mod = b.createModule(.{
@@ -106,6 +114,8 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "turbonax", .module = turbonax_mod },
+            .{ .name = "turbonax_qsa", .module = turbonax_qsa_mod },
+            .{ .name = "turbonax_gdn", .module = turbonax_gdn_mod },
             .{ .name = "qwen4_model", .module = qwen4_model_mod },
         },
     });
@@ -204,6 +214,8 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
                 .{ .name = "turbonax", .module = turbonax_mod },
+                .{ .name = "turbonax_qsa", .module = turbonax_qsa_mod },
+                .{ .name = "turbonax_gdn", .module = turbonax_gdn_mod },
                 .{ .name = "qwen4", .module = qwen4_mod },
                 .{ .name = "qwen4_model", .module = qwen4_model_mod },
             },
