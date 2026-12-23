@@ -16,21 +16,20 @@
         "LICENSE",
     },
     .dependencies = .{
-        // Pinned Quicksilver runtime + op_contract + quickgroup_fusion matching turbonax main (3bce9200).
+        // Pinned Quicksilver runtime + op_contract + quickgroup_fusion matching turbonax main (c18c4b30).
         .quicksilver = .{
-            .url = "https://github.com/quicksilver-ai/quicksilver/archive/124d398fd7c106eb828db25909b81478fe63fdf1.tar.gz",
-            .hash = "quicksilver-0.1.0-v3PSM8SCkgGzBLJ_c3gGyRpMOilsDqMTj0doMkY21NWu",
+            .url = "https://github.com/quicksilver-ai/quicksilver/archive/2c01884518b89fcf604763cda6daa4dd03b4d7b4.tar.gz",
+            .hash = "quicksilver-0.1.0-v3PSM-ZoxQGdt8KN2vM6P0Gt_EPh93ynBiy6t6pRDs__",
         },
-        // Merged TurboNAX main + PR #47 (HC): turbonax_qsa (#43), turbonax_gdn (#42), turbonax_nax_int8 (#40/#41/#44), turbonax_hc (#47).
+        // Merged TurboNAX main (c18c4b30): #42 GDN, #43 QSA, #44 decode router, #45 prefill router+sort, #47 HC, #49 quant.
         .turbonax = .{
-            .url = "git+https://github.com/davidtai/turbonax.git#a9d508eae1c2e148580672d62204f5fb191e44dc",
-            .hash = "turbonax-0.1.0-1X9VxGym1QDSfaEbnRWcOXsV3Z83FdzZYjrhxbRezCMM",
+            .url = "git+https://github.com/davidtai/turbonax.git#c18c4b303729a7c81d96cf537542d7b04fc37078",
+            .hash = "turbonax-0.1.0-1X9VxI1T4gC47zykOrJWP36v_w6y5hK3stJ_IuFmokhM",
         },
-        // Staging branch (#33, aligned to quicksilver 124d398f) ONLY for not-yet-split families
-        // (nax_bf16, dense/MoE int8, HC, PLE, D=128/256 row quant); shrinks as remaining PRs land on main.
+        // Staging branch (#33, aligned to quicksilver 2c018845) ONLY for not-yet-split families.
         .turbonax_staging = .{
             .url = "git+https://github.com/davidtai/turbonax.git#b215413879119ec813888093a4bea33e4f3663e1",
-            .hash = "turbonax-0.2.0-1X9VxOG0MAD5WZULB-K_IM7smmjlQVOO4Bs3qWlja2M5",
+            .hash = "turbonax-0.2.0-1X9VxOG0MACyPKtTHCI4qZvDshzRWZLFcohUIQpZCYo_",
         },
     },
 }

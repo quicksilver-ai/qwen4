@@ -37,7 +37,7 @@ pub const StepScope = struct {
     pub fn begin(ctx: *qs.Context, scratch: ?*qs.Arena) qs.Error!StepScope {
         var cb = try ctx.beginCommandBuffer(true);
         errdefer cb.release();
-        const enc = try cb.beginCompute();
+        const enc = try cb.beginComputeConcurrent();
         return .{ .cb = cb, .enc = enc, .enc_open = true, .scratch = scratch };
     }
 

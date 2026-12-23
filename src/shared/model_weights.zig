@@ -99,6 +99,13 @@ pub const RoutedExpertsTensor = union(enum) {
 
 pub const MoeTensorBlock = struct {
     router: LinearTensor,
+    /// Optional row-major `[E, K]` BF16 router weight kept for load-time INT8 pre-quantization.
+    router_ek: ?qs.Tensor = null,
+    /// Optional load-time H=256 block-256 INT8 router weights (`[256, 2048]` i8, `[8, 256]` f32)
+    /// and H=256-rotated shared-expert gate (`[2048]` f32) for `#45` `encodeMoeRouterTopkGatePrefillI8`.
+    router_q: ?qs.Tensor = null,
+    router_s: ?qs.Tensor = null,
+    sg_rot_f32: ?qs.Tensor = null,
     experts: RoutedExpertsTensor,
     shared_gate: LinearTensor,
     shared_up: LinearTensor,
@@ -904,6 +911,27 @@ pub fn loadModelWeights(
         const shared_down = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.mlp.shared_expert.down_proj", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
         const shared_expert_gate = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.mlp.shared_expert_gate", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
 
+        // Allocate pre-quantized INT8 router & rotated shared-expert gate buffers (`#45` prefill_router_i8)
+        // when on HINT8 with served geometry (`E=256, K=2048`); populated on GPU at executor init via `#49`.
+        var router_ek_opt: ?qs.Tensor = null;
+        var router_q_opt: ?qs.Tensor = null;
+        var router_s_opt: ?qs.Tensor = null;
+        var sg_rot_f32_opt: ?qs.Tensor = null;
+        if (active_route == .hint8 and router_raw == .bf16 and shared_expert_gate == .bf16) {
+            const rek = router_raw.bf16;
+            const seg = shared_expert_gate.bf16;
+            if (rek.ndim == 2 and rek.shape[0] == 256 and rek.shape[1] == 2048 and seg.elemCount() == 2048) {
+                const rq = try arena.allocTensor(&.{ 256, 2048 }, .int8);
+                const rs = try arena.allocTensor(&.{ 8, 256 }, .float32);
+                const sgr = try arena.allocTensor(&.{2048}, .float32);
+                bytes += rq.nbytes() + rs.nbytes() + sgr.nbytes();
+                router_ek_opt = rek;
+                router_q_opt = rq;
+                router_s_opt = rs;
+                sg_rot_f32_opt = sgr;
+            }
+        }
+
         const has_ple_key = blk_pk: {
             const k1 = std.fmt.bufPrint(&hb, "{s}.ple.key_proj.weight", .{base}) catch break :blk_pk false;
             if (idx.get(k1) != null) break :blk_pk true;
@@ -921,6 +949,10 @@ pub fn loadModelWeights(
             .attn = attn_block,
             .moe = .{
                 .router = router,
+                .router_ek = router_ek_opt,
+                .router_q = router_q_opt,
+                .router_s = router_s_opt,
+                .sg_rot_f32 = sg_rot_f32_opt,
                 .experts = experts,
                 .shared_gate = shared_gate,
                 .shared_up = shared_up,

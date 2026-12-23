@@ -14,6 +14,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const qs = @import("quicksilver");
 const turbonax = @import("turbonax");
+const turbonax_quant = @import("turbonax_quant");
 const qwen4_model = @import("qwen4_model");
 
 const config = @import("config.zig");
@@ -131,6 +132,50 @@ pub const MetalExecutor = struct {
 
         var weights = try model_weights.loadModelWeights(allocator, &weights_arena, &idx, cfg, active_route);
         errdefer weights.deinit();
+
+        // Load-time GPU pre-quantization of MoE routers & H=256 rotation of shared_expert_gate
+        // via `#49` `turbonax_quant` (1 startup CB, ~2 ms) for `#45` `encodeMoeRouterTopkGatePrefillI8`.
+        {
+            var has_prep = false;
+            for (weights.layers) |lw| {
+                if (lw.moe.router_ek != null and lw.moe.router_q != null and lw.moe.router_s != null and lw.moe.sg_rot_f32 != null) {
+                    has_prep = true;
+                    break;
+                }
+            }
+            if (has_prep) {
+                var prep_cb = try ctx.beginCommandBuffer(false);
+                errdefer prep_cb.release();
+                var prep_enc = try prep_cb.beginComputeConcurrent();
+                for (weights.layers) |lw| {
+                    if (lw.moe.router_ek) |rek| {
+                        const rq = lw.moe.router_q orelse continue;
+                        const rs = lw.moe.router_s orelse continue;
+                        const sgr = lw.moe.sg_rot_f32 orelse continue;
+                        const seg_bf16 = switch (lw.moe.shared_expert_gate) {
+                            .bf16 => |t| t,
+                            else => continue,
+                        };
+                        _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &prep_enc, .{
+                            .x = rek,
+                            .q = rq,
+                            .s = rs,
+                            .variant = .r1,
+                        });
+                        var seg_2d = try qs.Tensor.initContiguous(seg_bf16.mtlBuf(), seg_bf16.byteOffset(), seg_bf16.hostPtr(), &.{ 1, 2048 }, .bfloat16);
+                        seg_2d.owner = seg_bf16.owner;
+                        var sgr_2d = try qs.Tensor.initContiguous(sgr.mtlBuf(), sgr.byteOffset(), sgr.hostPtr(), &.{ 1, 2048 }, .float32);
+                        sgr_2d.owner = sgr.owner;
+                        _ = try turbonax_quant.encodeHint8Rot(ctx.dev, &ctx.pipelines, &prep_enc, .{
+                            .x = seg_2d,
+                            .x_rot = sgr_2d,
+                        });
+                    }
+                }
+                prep_enc.end();
+                _ = try prep_cb.commitAndWait();
+            }
+        }
 
         // Optional external PLE table directory (env `MLX_SERVE_QWEN4_NGRAM_TABLE` or sibling `ple_ngram_table.dir`)
         var ple_arena_opt: ?qs.Arena = null;

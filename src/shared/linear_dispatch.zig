@@ -10,6 +10,7 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const turbonax = @import("turbonax");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
+const turbonax_quant = @import("turbonax_quant");
 const model_weights = @import("model_weights.zig");
 
 pub const DispatchError = qs.Error ||
@@ -17,6 +18,7 @@ pub const DispatchError = qs.Error ||
     turbonax.nax_bf16.q4_row_inv.DispatchError ||
     turbonax.nax_int8.dispatch.DispatchError ||
     turbonax_nax_int8.DispatchError ||
+    turbonax_quant.common.DispatchError ||
     turbonax.qwen4.int8.DispatchError ||
     error{
         MissingActScratch,
@@ -99,10 +101,17 @@ pub fn encodeLinear(
             if (use_main_gemv or m <= 4) {
                 const x_rot = if (act_cache.x_rot_bf16) |xr| xr else blk: {
                     const dst = scratch.rot_bf16 orelse return error.MissingActScratch;
-                    _ = try turbonax.qwen4.int8.encodeH256Rot(dev, cache, enc, .{
-                        .x_in = x,
-                        .x_rot_out = dst,
-                    });
+                    if (k_in == 2048 and turbonax_quant.hint8_rot.Domain.accepts(@intCast(m), @intCast(k_in))) {
+                        _ = try turbonax_quant.encodeHint8Rot(dev, cache, enc, .{
+                            .x = x,
+                            .x_rot = dst,
+                        });
+                    } else {
+                        _ = try turbonax.qwen4.int8.encodeH256Rot(dev, cache, enc, .{
+                            .x_in = x,
+                            .x_rot_out = dst,
+                        });
+                    }
                     enc.memoryBarrierBuffers();
                     act_cache.x_rot_bf16 = dst;
                     break :blk dst;
@@ -131,12 +140,25 @@ pub fn encodeLinear(
                 else blk: {
                     const dst_q = scratch.quant_i8 orelse return error.MissingActScratch;
                     const dst_s = scratch.quant_s orelse return error.MissingActScratch;
-                    _ = try turbonax.qwen4.int8.encodeH256RotQuant(dev, cache, enc, .{
-                        .x_in = x,
-                        .q_out = dst_q,
-                        .s_out = dst_s,
-                        .floor_s = 1e-20,
-                    });
+                    const m_u32: u32 = @intCast(m);
+                    const k_u32: u32 = @intCast(k_in);
+                    if (turbonax_quant.quant_b256.R1_DOMAIN.accepts(m_u32, k_u32) or
+                        turbonax_quant.quant_b256.MOE_FAST2_DOMAIN.accepts(m_u32, k_u32))
+                    {
+                        _ = try turbonax_quant.encodeQuantB256(dev, cache, enc, .{
+                            .x = x,
+                            .q = dst_q,
+                            .s = dst_s,
+                            .variant = if (k_u32 == 512) .moe_fast2 else .auto,
+                        });
+                    } else {
+                        _ = try turbonax.qwen4.int8.encodeH256RotQuant(dev, cache, enc, .{
+                            .x_in = x,
+                            .q_out = dst_q,
+                            .s_out = dst_s,
+                            .floor_s = 1e-20,
+                        });
+                    }
                     enc.memoryBarrierBuffers();
                     act_cache.x_q = dst_q;
                     act_cache.x_s = dst_s;

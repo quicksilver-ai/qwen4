@@ -56,8 +56,9 @@ struct MoeRouteCsrStore {
 
 namespace qs_cores {
 
-/// Deterministic single-TG MoE routing CSR sort (`Binding::eval_in -> Binding::eval_store`).
-/// Grid: `(1, 1, 1)`, TG: `(256, 1, 1)`.
+/// Deterministic O(P) parallel MoE routing CSR sort (`Binding::eval_in -> Binding::eval_store`).
+/// Grid: `(1, 1, 1)`, TG: `(512, 1, 1)` (16 simdgroups for `E <= 256`, 8 simdgroups for `256 < E <= 512`).
+/// Preserves strictly ascending `(idx = tok * topk + k)` order per expert with zero scatter atomics.
 struct MoeRouteSortCore {
     template <typename Binding, typename Bindings, typename Params>
     static QS_DEVICE QS_FORCEINLINE void run(
@@ -74,53 +75,107 @@ struct MoeRouteSortCore {
         if (num_e == 0u || num_e > MAX_E || topk == 0u) return;
 
         const qs_u32 total = m_tokens * topk;
-        const qs_u32 tid = QS_HW_WARP_ID() * 32u + QS_HW_LANE_ID();
+        const qs_u32 sg = QS_HW_WARP_ID();
+        const qs_u32 lane = QS_HW_LANE_ID();
+        const qs_u32 tid = sg * 32u + lane;
 
-        threadgroup atomic_uint* tg_counts = reinterpret_cast<threadgroup atomic_uint*>(smem);
-        threadgroup qs_u32* tg_offs = reinterpret_cast<threadgroup qs_u32*>(smem + MAX_E * 4u);
+        // 16 KiB per-simdgroup histogram/offset table (16x256 when E<=256, 8x512 when E<=512)
+        // + 2,052 B expert prefix table = 18,448 B total TG SRAM.
+        const qs_u32 active_sgs = (num_e <= 256u) ? 16u : 8u;
+        const qs_u32 e_stride = (num_e <= 256u) ? 256u : 512u;
 
-        for (qs_u32 e = tid; e < num_e; e += 256u) {
-            atomic_store_explicit(&tg_counts[e], 0u, memory_order_relaxed);
+        threadgroup atomic_uint* sg_cnt = reinterpret_cast<threadgroup atomic_uint*>(smem);
+        threadgroup qs_u32* sg_off = reinterpret_cast<threadgroup qs_u32*>(smem);
+        threadgroup qs_u32* tg_offs = reinterpret_cast<threadgroup qs_u32*>(smem + 16384u);
+
+        for (qs_u32 i = tid; i < 4096u; i += 512u) {
+            atomic_store_explicit(&sg_cnt[i], 0u, memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
+        // Align per-simdgroup partition to 32 elements for coalesced loads & fast small-M decode.
+        const qs_u32 per_sg = (((total + active_sgs - 1u) / active_sgs) + 31u) & ~31u;
+        const qs_u32 s_lo = sg * per_sg;
+        const qs_u32 s_hi = (sg < active_sgs && s_lo < total) ? metal::min(total, s_lo + per_sg) : s_lo;
+
+        // Pass 1: per-simdgroup histogram across disjoint contiguous [s_lo, s_hi) ranges.
         const device qs_u32* inds = b.qs__op_r_inds;
-        for (qs_u32 idx = tid; idx < total; idx += 256u) {
-            const qs_u32 e = inds[idx];
-            if (e < num_e) {
-                atomic_fetch_add_explicit(&tg_counts[e], 1u, memory_order_relaxed);
+        if (sg < active_sgs) {
+            const qs_u32 sg_base = sg * e_stride;
+            for (qs_u32 idx = s_lo + lane; idx < s_hi; idx += 32u) {
+                const qs_u32 e = inds[idx];
+                if (e < num_e) {
+                    atomic_fetch_add_explicit(&sg_cnt[sg_base + e], 1u, memory_order_relaxed);
+                }
             }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Pass 2: expert totals -> prefix scan -> per-simdgroup deterministic start offsets.
+        if (tid < num_e) {
+            qs_u32 sum_e = 0u;
+            for (qs_u32 s = 0u; s < active_sgs; ++s) {
+                sum_e += atomic_load_explicit(&sg_cnt[s * e_stride + tid], memory_order_relaxed);
+            }
+            tg_offs[tid] = sum_e;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (tid == 0u) {
             qs_u32 acc = 0u;
-            tg_offs[0] = 0u;
             b.qs__op_expert_offsets[0u] = 0u;
             for (qs_u32 e = 0u; e < num_e; ++e) {
-                acc += atomic_load_explicit(&tg_counts[e], memory_order_relaxed);
-                tg_offs[e + 1u] = acc;
+                const qs_u32 c = tg_offs[e];
+                tg_offs[e] = acc;
+                acc += c;
                 b.qs__op_expert_offsets[e + 1u] = acc;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Deterministic per-expert scan: disjoint expert ownership -> strictly ascending token order.
-        for (qs_u32 e = tid; e < num_e; e += 256u) {
-            const qs_u32 start = tg_offs[e];
-            const qs_u32 end = tg_offs[e + 1u];
-            if (start == end) continue;
-            qs_u32 cursor = start;
-            for (qs_u32 idx = 0u; idx < total; ++idx) {
-                if (inds[idx] == e) {
+        if (tid < num_e) {
+            qs_u32 cur = tg_offs[tid];
+            for (qs_u32 s = 0u; s < active_sgs; ++s) {
+                const qs_u32 c = atomic_load_explicit(&sg_cnt[s * e_stride + tid], memory_order_relaxed);
+                sg_off[s * e_stride + tid] = cur;
+                cur += c;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Pass 3: deterministic strictly-ascending parallel scatter (zero atomics).
+        if (sg < active_sgs) {
+            const qs_u32 sg_base = sg * e_stride;
+            for (qs_u32 base = s_lo; base < s_hi; base += 32u) {
+                const qs_u32 idx = base + lane;
+                const qs_u32 my_ex = (idx < s_hi) ? inds[idx] : 0xFFFFFFFFu;
+                const bool valid = (my_ex < num_e);
+
+                qs_u32 rank = 0u;
+                qs_u32 tot = 0u;
+                for (qs_u32 k = 0u; k < 32u; ++k) {
+                    const qs_u32 other = metal::simd_shuffle(my_ex, (ushort)k);
+                    if (valid && other == my_ex) {
+                        tot += 1u;
+                        if (k < lane) rank += 1u;
+                    }
+                }
+
+                const qs_u32 base_pos = valid ? sg_off[sg_base + my_ex] : 0u;
+                metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                if (valid && rank == 0u) {
+                    sg_off[sg_base + my_ex] = base_pos + tot;
+                }
+                metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+                if (valid) {
                     typename Binding::Coord load_coord{};
                     load_coord.col_idx = idx;
                     const float sc = Binding::eval_in(b, p, load_coord);
                     typename Binding::Coord store_coord{};
-                    store_coord.row_idx = cursor;
+                    store_coord.row_idx = base_pos + rank;
                     store_coord.col_idx = idx / topk;
                     (void)Binding::eval_store(sc, b, p, store_coord);
-                    cursor += 1u;
                 }
             }
         }

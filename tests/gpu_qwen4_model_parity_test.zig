@@ -1368,6 +1368,54 @@ test "qwen4_model live GPU parity: MoeRouteSortCore (bf16 & f32) + GdnPrepCore (
         }
     }
 
+    // 1b. Large-M MoeRouteSortCore (`M=2048, TOPK=8, E=256`, `P=16384` across all 16 simdgroups
+    //     + heavy same-warp collisions + non-aligned tail `M=333, TOPK=8, E=256`): 100% bit-exact CSR.
+    for ([_]u32{ 333, 2048 }) |LM| {
+        const LTOPK: u32 = 8;
+        const LE: u32 = 256;
+        const LTA: u32 = LM * LTOPK;
+        var l_arena = try ctx.createArena(16 * 1024 * 1024);
+        defer l_arena.deinit();
+        const l_inds = try l_arena.allocTensor(&.{@intCast(LTA)}, .uint32);
+        const l_sc = try l_arena.allocTensor(&.{@intCast(LTA)}, .bfloat16);
+        const l_offs = try l_arena.allocTensor(&.{@intCast(LE + 1)}, .uint32);
+        const l_toks = try l_arena.allocTensor(&.{@intCast(LTA)}, .uint32);
+        const l_rws = try l_arena.allocTensor(&.{@intCast(LTA)}, .float32);
+        for (0..LTA) |i| {
+            // Mix heavy collisions (experts 0..3) with full 0..255 spread.
+            l_inds.hostSlice(u32).?[i] = if ((i % 7) < 3) @intCast(i % 4) else r.intRangeLessThan(u32, 0, LE);
+            l_sc.hostSlice(u16).?[i] = qs.f32ToBf16(r.float(f32));
+        }
+        var lcb = try ctx.beginCommandBuffer(false);
+        var lenc = try lcb.beginComputeConcurrent();
+        _ = try qwen4_model.dispatch.encodeMoeRouteSort(ctx.dev, &ctx.pipelines, &lenc, .{
+            .r_inds = l_inds,
+            .r_scores = l_sc,
+            .expert_offsets = l_offs,
+            .token_indices = l_toks,
+            .sorted_weights = l_rws,
+            .m_tokens = LM,
+            .topk = LTOPK,
+            .num_experts = LE,
+        });
+        lenc.end();
+        _ = try lcb.commitAndWait();
+
+        var lexp: [LE + 1]u32 = @splat(0);
+        for (0..LTA) |i| lexp[l_inds.hostSlice(u32).?[i] + 1] += 1;
+        for (0..LE) |e| lexp[e + 1] += lexp[e];
+        for (0..LE + 1) |e| try std.testing.expectEqual(lexp[e], l_offs.hostSlice(u32).?[e]);
+        var lcur = lexp;
+        for (0..LTA) |i| {
+            const e = l_inds.hostSlice(u32).?[i];
+            const pos = lcur[e];
+            lcur[e] += 1;
+            try std.testing.expectEqual(@as(u32, @intCast(i / LTOPK)), l_toks.hostSlice(u32).?[pos]);
+            const want_w = bf16ToF32(l_sc.hostSlice(u16).?[i]);
+            try std.testing.expectEqual(@as(u32, @bitCast(want_w)), @as(u32, @bitCast(l_rws.hostSlice(f32).?[pos])));
+        }
+    }
+
     // 2. GdnConvQkNormCore + GdnDecayBetaCore vs f64 math oracle (2 consecutive steps verifying state!)
     const GM: u32 = 3;
     const HK: u32 = 2;

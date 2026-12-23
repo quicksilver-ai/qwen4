@@ -413,7 +413,7 @@ fn encodeMoeRouteSortGraph(
 ) DispatchError!DispatchResult {
     if (spec.m_tokens == 0 or spec.topk == 0 or spec.num_experts == 0 or spec.num_experts > 512) return error.InvalidShape;
     const pso = try cache.getOrCompileBundle(dev, bundle);
-    if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
+    if (pso.max_tg_threads < 512) return error.OccupancyFloorViolated;
     const root = g.single;
     const p: MoeRouteSortParams = .{
         .m_tokens = spec.m_tokens,
@@ -421,7 +421,7 @@ fn encodeMoeRouteSortGraph(
         .num_experts = spec.num_experts,
     };
     const grid = [3]u32{ 1, 1, 1 };
-    const tg = [3]u32{ 256, 1, 1 };
+    const tg = [3]u32{ 512, 1, 1 };
     enc.setPipeline(pso);
     try enc.setTensorReadOnly(spec.r_inds, comptime bufSlot(root, "r_inds"));
     try enc.setTensorReadOnly(spec.r_scores, comptime bufSlot(root, "r_scores"));

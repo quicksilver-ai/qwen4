@@ -775,7 +775,7 @@ fn makeMoeRouteSortGraph(comptime id: []const u8, comptime in_node: *const tree.
                     .cpp_header = "qwen4_model/moe_route_sort.qkh.hpp",
                 },
                 CONSTRAINTS_8,
-                4112,
+                18448,
                 makeRefFn("moe_route_sort_core"),
                 METAL_ONLY_BACKEND,
                 .{ .in = in_node, .store = &node_moe_route_csr_store },
