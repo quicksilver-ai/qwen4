@@ -368,11 +368,11 @@ fn allocQ4G64Linear(arena: *qs.Arena, out_dim: i32, in_dim: i32) !model_weights.
     return .{ .q4_g64 = .{ .w_q = wq, .scales = sc, .biases = bi } };
 }
 
-fn makeConfig() config.Config {
+fn makeConfig(ple_k4: bool) config.Config {
     return .{
         .vocab_size = 248320,
         .hidden_size = 2048,
-        .num_hidden_layers = 4, // L0=GDN, L1=GDN, L2=GDN+PLE, L3=Full-Attn+QSA
+        .num_hidden_layers = 4, // L0=GDN, L1=GDN+PLE (k4) or GDN (k6), L2=GDN+PLE (k6), L3=Full-Attn+QSA
         .num_attention_heads = 16,
         .num_key_value_heads = 2,
         .head_dim = 256,
@@ -382,10 +382,10 @@ fn makeConfig() config.Config {
         .hc_count = 4,
         .hc_lowrank = 256,
         .has_ple = true,
-        .ple_layer_idx = 2,
-        .ple_conv_kernel = 6,
+        .ple_layer_idx = if (ple_k4) 1 else 2,
+        .ple_conv_kernel = if (ple_k4) 4 else 6,
         .ple = .{
-            .ngram_size = 5,
+            .ngram_size = if (ple_k4) 3 else 5,
             .heads_per_ngram = 4,
             .ngram_vocab_size_base = 1024,
             .divisible_by = 512,
@@ -415,6 +415,9 @@ const SyntheticVariant = struct {
     expert_kind: enum { hint4l, hint8, q4_g64, bf16 },
     joined: bool,
     ple_format: mw.WrappedPleFormat,
+    ple_k4: bool = true,
+    ple_emb_dim: i32 = 1024,
+    ple_on_l0: bool = false,
     ms: []const usize,
     kv_positions: []const u32,
 };
@@ -541,20 +544,22 @@ fn buildSyntheticWeights(
         .shared_expert_gate = try allocBf16Linear(arena, 1, H),
     };
 
+    const ple_k_sz: i32 = @intCast(cfg.ple_conv_kernel);
+    const ple_emb_d: i32 = v.ple_emb_dim;
     const ple_block: model_weights.PleLayerTensors = .{
-        .key_proj = try makeLin(arena, v.active_route, KH, H),
-        .value_proj = try makeLin(arena, v.active_route, H, H),
-        .joined_kv = if (v.active_route == .hint8 and v.joined) try allocHint8Linear(arena, KH + H, H) else null,
+        .key_proj = try makeLin(arena, v.active_route, KH, ple_emb_d),
+        .value_proj = try makeLin(arena, v.active_route, H, ple_emb_d),
+        .joined_kv = if (v.active_route == .hint8 and v.joined) try allocHint8Linear(arena, KH + H, ple_emb_d) else null,
         .norm_key = try arena.allocTensor(&.{ HC, H }, .bfloat16),
         .norm_query = try arena.allocTensor(&.{ HC, H }, .bfloat16),
         .norm_conv = try arena.allocTensor(&.{ HC, H }, .bfloat16),
-        .conv_w = try arena.allocTensor(&.{ KH, 6 }, .bfloat16),
+        .conv_w = try arena.allocTensor(&.{ KH, ple_k_sz }, .bfloat16),
     };
 
     const layers = try allocator.alloc(model_weights.LayerTensors, 4);
-    layers[0] = .{ .hc_attn = hc_attn, .hc_mlp = hc_mlp, .attn = .{ .linear = gdn_block }, .moe = moe_block, .ple = null };
-    layers[1] = .{ .hc_attn = hc_attn, .hc_mlp = hc_mlp, .attn = .{ .linear = gdn_block }, .moe = moe_block, .ple = null };
-    layers[2] = .{ .hc_attn = hc_attn, .hc_mlp = hc_mlp, .attn = .{ .linear = gdn_block }, .moe = moe_block, .ple = ple_block };
+    layers[0] = .{ .hc_attn = hc_attn, .hc_mlp = hc_mlp, .attn = .{ .linear = gdn_block }, .moe = moe_block, .ple = if (v.ple_on_l0) ple_block else null };
+    layers[1] = .{ .hc_attn = hc_attn, .hc_mlp = hc_mlp, .attn = .{ .linear = gdn_block }, .moe = moe_block, .ple = if (!v.ple_on_l0 and v.ple_k4) ple_block else null };
+    layers[2] = .{ .hc_attn = hc_attn, .hc_mlp = hc_mlp, .attn = .{ .linear = gdn_block }, .moe = moe_block, .ple = if (!v.ple_on_l0 and !v.ple_k4) ple_block else null };
     layers[3] = .{ .hc_attn = hc_attn, .hc_mlp = hc_mlp, .attn = .{ .full = full_block }, .moe = moe_block, .ple = null };
 
     const ple_row_bytes: u64 = switch (v.ple_format) {
@@ -582,17 +587,7 @@ fn buildSyntheticWeights(
 }
 
 fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?route.ActiveRoute) !void {
-    const cfg = makeConfig();
-    const ple_nh = try ple_hash.NgramHash.init(
-        cfg.vocab_size,
-        cfg.ple.ngram_size,
-        cfg.ple.heads_per_ngram,
-        cfg.ple.ngram_vocab_size_base,
-        cfg.ple.divisible_by,
-        cfg.ple.seed,
-        0,
-        cfg.ngram_eos,
-    );
+    const base_cfg = makeConfig(true);
 
     // 1. Load-time router prep + HINT4L->INT8 unpack (`MetalExecutor.init`).
     if (filter_route == null or filter_route.? == .hint8) {
@@ -639,8 +634,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
     //     `qsa_decode_parts_gqa8_ch32_bf16`, `tail_len = 0..3`, and `n_new_clamped = 0, 1`!
     //   - `d11_kv_pos = 8192 * compress_ratio + compress_ratio` (`32772`) gives `nb_after = 8193 > 8192`,
     //     hitting `selectQsaPackedPolicy` `.f16_t512_k512_d11` alongside `.f16_t128_k512_d8` & `.f16_t512_k512_d8`.
-    const blk_sz: u32 = @max(cfg.qsa.compress_ratio, 1);
-    const min_sparse_kv: u32 = cfg.qsa.budget + blk_sz;
+    const blk_sz: u32 = @max(base_cfg.qsa.compress_ratio, 1);
+    const min_sparse_kv: u32 = base_cfg.qsa.budget + blk_sz;
     const min_sparse_pos: u32 = min_sparse_kv - 1;
     const d11_kv_pos: u32 = 8192 * blk_sz + blk_sz;
     var hint8_kv_positions_buf: [16]u32 = undefined;
@@ -657,23 +652,40 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
     const sparse_pair_kv_positions = [_]u32{ 0, min_sparse_pos, min_sparse_pos + 1 };
 
     const variants = [_]SyntheticVariant{
-        // Primary served `routes/hint8` (HINT4L experts unpacked to INT8, joined QKVI/PLE/QKVZ/JHS, HINT4XL PLE):
-        // covers decode M=1..12, narrow M=16/32, prefill M=64/65 (GDN tail + tail_init)/512/1024 (L369 single-TG route)/
-        // 2048 (L159/L160/L161 + L187 BM32)/4096 (L213 BM64), dense SDPA & sparse QSA (`NS=64`, `NS=65`, `d8`, `d11`).
+        // Primary served `routes/hint8` (real Qwen4-35B-A3B PLE K=4/D=3/emb=1024 on L1 with deferred_write=true -> L311,
+        // HINT4L experts unpacked to INT8, joined QKVI/PLE/QKVZ/JHS, HINT4XL PLE):
+        // covers decode M=1..12 (L50, L33, encodeScoreDecode + f32_t512_k512_d11, L103, L110/L296),
+        // narrow M=16/32/62 (L215, L142), prefill M=64/65/512/1024/2048/4096 (L311, L267, L215, L142, L159..L213).
         .{
             .active_route = .hint8,
             .expert_kind = .hint4l,
             .joined = true,
             .ple_format = .hint4xl_g16_m8,
+            .ple_k4 = true,
+            .ple_emb_dim = 1024,
             .ms = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16, 32, 62, 64, 65, 512, 1024, 2048, 4096 },
             .kv_positions = hint8_kv_positions,
         },
-        // PLE `.bf16` & `.hint4l_g16` gather variants + `.hint8` routed experts (plus fallback non-unpacked HINT4L):
+        // Served PLE K=4/D=3 with emb=2048 AND deferred_write=false (`ple_on_l0=true` -> captures L753 + 10240x2048):
+        .{
+            .active_route = .hint8,
+            .expert_kind = .hint4l,
+            .joined = true,
+            .ple_format = .hint4xl_g16_m8,
+            .ple_k4 = true,
+            .ple_emb_dim = 2048,
+            .ple_on_l0 = true,
+            .ms = &.{ 1, 64 },
+            .kv_positions = &.{0},
+        },
+        // PLE K=6 fallback + `.hint4l_g16` gather variant + unjoined HINT4L fallback:
         .{
             .active_route = .hint8,
             .expert_kind = .hint4l,
             .joined = false,
             .ple_format = .hint4l_g16,
+            .ple_k4 = false,
+            .ple_emb_dim = 2048,
             .ms = &.{ 1, 64 },
             .kv_positions = &.{0},
         },
@@ -683,6 +695,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .expert_kind = .hint8,
             .joined = false,
             .ple_format = .bf16,
+            .ple_k4 = false,
+            .ple_emb_dim = 2048,
             .ms = &.{ 1, 16, 64 },
             .kv_positions = &sparse_pair_kv_positions,
         },
@@ -692,6 +706,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .expert_kind = .q4_g64,
             .joined = true,
             .ple_format = .bf16,
+            .ple_k4 = false,
+            .ple_emb_dim = 2048,
             .ms = &.{ 1, 16, 64, 512 },
             .kv_positions = &sparse_pair_kv_positions,
         },
@@ -700,6 +716,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .expert_kind = .bf16,
             .joined = true,
             .ple_format = .bf16,
+            .ple_k4 = false,
+            .ple_emb_dim = 2048,
             .ms = &.{ 1, 64 },
             .kv_positions = &.{0},
         },
@@ -712,6 +730,17 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         if (filter_route) |fr| {
             if (v.active_route != fr) continue;
         }
+        const cfg = makeConfig(v.ple_k4);
+        const ple_nh = try ple_hash.NgramHash.init(
+            cfg.vocab_size,
+            cfg.ple.ngram_size,
+            cfg.ple.heads_per_ngram,
+            cfg.ple.ngram_vocab_size_base,
+            cfg.ple.divisible_by,
+            cfg.ple.seed,
+            0,
+            cfg.ngram_eos,
+        );
         const max_m: u32 = @intCast(v.ms[v.ms.len - 1]);
         var max_kv_pos: u32 = 0;
         for (v.kv_positions) |kp| max_kv_pos = @max(max_kv_pos, kp);
@@ -726,7 +755,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             16,
             128,
             cfg.shared_expert_intermediate_size,
-            cfg.hidden_size,
+            @intCast(v.ple_emb_dim),
             cfg.ple_conv_kernel,
             true,
             ple_nh.n_heads,
@@ -760,7 +789,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         var qsa_kt = [_]qs.Tensor{try s_arena.allocTensor(&.{ 4, 128 }, .bfloat16)};
         var qsa_tl = [_]u32{0};
         var qsa_nb = [_]u32{0};
-        const ple_cs = try s_arena.allocTensor(&.{ 1, 25, 8192 }, .bfloat16);
+        const ple_st_len: i32 = @intCast((cfg.ple_conv_kernel - 1) * cfg.ple.ngram_size);
+        const ple_cs = try s_arena.allocTensor(&.{ 1, ple_st_len, 8192 }, .bfloat16);
         const logits = try s_arena.allocTensor(&.{ 64, @intCast(cfg.vocab_size) }, .float32);
 
         for (v.kv_positions) |kv_pos| {

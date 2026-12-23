@@ -117,11 +117,12 @@ pub fn build(b: *std.Build) void {
     // Reuse the exact target modules on native macOS hosts so there is zero duplicate dependency
     // graph and 100% module identity across quicksilver, turbonax, turbonax_staging, and qwen4_model.
     const aot_enabled = precompile_metal and target.query.isNative() and target.result.os.tag == .macos;
+    const capture_native = target.query.isNative() and target.result.os.tag == .macos;
     const served_capture_mod = b.createModule(.{
         .root_source_file = b.path("src/served_capture_entry.zig"),
-        .target = if (aot_enabled) target else host_target,
+        .target = if (capture_native) target else host_target,
         .optimize = .ReleaseFast,
-        .imports = if (aot_enabled) &.{
+        .imports = if (capture_native) &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "turbonax", .module = turbonax_mod },
             .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
@@ -137,9 +138,9 @@ pub fn build(b: *std.Build) void {
         .name = "qwen4-aot-metallib",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tools/qwen4_aot_metallib.zig"),
-            .target = if (aot_enabled) target else host_target,
+            .target = if (capture_native) target else host_target,
             .optimize = .ReleaseFast,
-            .imports = if (aot_enabled) &.{
+            .imports = if (capture_native) &.{
                 .{ .name = "quicksilver", .module = qs_mod },
                 .{ .name = "served_capture", .module = served_capture_mod },
             } else &.{
