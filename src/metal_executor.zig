@@ -94,6 +94,7 @@ pub const SlotStateSpec = struct {
     gdn_layers: usize,
     full_attn_layers: usize,
     use_gdn_pingpong: bool,
+    gdn_state_f32: bool = false,
     gdn_hv: u32,
     gdn_dk: u32,
     conv_hist: i32,
@@ -184,18 +185,23 @@ fn buildSlotStatesWithSink(
         @memset(qsa_tail_lens, 0);
         @memset(qsa_nb_arr, 0);
 
+        const gdn_dt: qs.DType = if (spec.gdn_state_f32) .float32 else .bfloat16;
         for (gdn_arr, conv_arr, 0..) |*st, *cs, li| {
-            // Keep GDN SSM state in F32 (matching reference plugin `ssm_state_f32 = true`) so
-            // prefill `wy_state_out_v6_dv8_f32` and decode `decode_1disp_strided_tl{1,8}_f32`
+            // Match plugin `MLX_SERVE_GDN_STATE_F32=0` (BF16 SSM state by default; F32 opt-in) so
+            // prefill `wy_state_out_v6_dv8_bf16` and decode `decode_1disp_strided_tl{1,8}_bf16`
             // are 0-ULP bit-equal with zero mid-step state copy when ping-pong is active.
-            const raw_st = try sink.allocTensor(&.{ 1, @intCast(spec.gdn_hv), @intCast(spec.gdn_dk), @intCast(spec.gdn_dk) }, .float32);
-            if (!sink.isPlan()) @memset(raw_st.hostSlice(f32).?, 0.0);
+            const raw_st = try sink.allocTensor(&.{ 1, @intCast(spec.gdn_hv), @intCast(spec.gdn_dk), @intCast(spec.gdn_dk) }, gdn_dt);
+            if (!sink.isPlan()) {
+                if (gdn_dt == .bfloat16) @memset(raw_st.hostSlice(u16).?, 0) else @memset(raw_st.hostSlice(f32).?, 0.0);
+            }
             st.* = .{ .raw = raw_st };
             cs.* = try sink.allocTensor(&.{ spec.conv_hist, @intCast(spec.gdn_qkv_dim) }, .bfloat16);
             if (!sink.isPlan()) @memset(cs.hostSlice(u16).?, 0);
             if (spec.use_gdn_pingpong) {
-                const raw_st_alt = try sink.allocTensor(&.{ 1, @intCast(spec.gdn_hv), @intCast(spec.gdn_dk), @intCast(spec.gdn_dk) }, .float32);
-                if (!sink.isPlan()) @memset(raw_st_alt.hostSlice(f32).?, 0.0);
+                const raw_st_alt = try sink.allocTensor(&.{ 1, @intCast(spec.gdn_hv), @intCast(spec.gdn_dk), @intCast(spec.gdn_dk) }, gdn_dt);
+                if (!sink.isPlan()) {
+                    if (gdn_dt == .bfloat16) @memset(raw_st_alt.hostSlice(u16).?, 0) else @memset(raw_st_alt.hostSlice(f32).?, 0.0);
+                }
                 gdn_alt_arr.?[li] = .{ .raw = raw_st_alt };
                 const cs_alt = try sink.allocTensor(&.{ spec.conv_hist, @intCast(spec.gdn_qkv_dim) }, .bfloat16);
                 if (!sink.isPlan()) @memset(cs_alt.hostSlice(u16).?, 0);
@@ -583,6 +589,7 @@ pub const MetalExecutor = struct {
             .gdn_layers = budget.gdn_layers,
             .full_attn_layers = budget.full_attn_layers,
             .use_gdn_pingpong = use_gdn_pingpong,
+            .gdn_state_f32 = cfg.gdn_state_f32,
             .gdn_hv = gdn_hv,
             .gdn_dk = gdn_dk,
             .conv_hist = conv_hist,
@@ -1319,6 +1326,7 @@ test "metal_executor: real 40-layer Qwen4-35B-A3B-HINT4L arena plan (weights + s
         .gdn_layers = budget.gdn_layers,
         .full_attn_layers = budget.full_attn_layers,
         .use_gdn_pingpong = true,
+        .gdn_state_f32 = cfg.gdn_state_f32,
         .gdn_hv = 32,
         .gdn_dk = 128,
         .conv_hist = 3,

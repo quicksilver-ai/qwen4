@@ -18,6 +18,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const qs = @import("quicksilver");
+const turbonax_hc = @import("turbonax_hc");
 const turbonax_quant = @import("turbonax_quant");
 const qwen4_model = @import("qwen4_model");
 
@@ -601,6 +602,13 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         const up_w = try prep_arena.allocTensor(&.{ 1, 64, 1024 }, .uint8);
         const up_m = try prep_arena.allocTensor(&.{ 1, 64, 8 }, .uint64);
         const up_q = try prep_arena.allocTensor(&.{ 1, 64, 2048 }, .int8);
+        const hc_h = try prep_arena.allocTensor(&.{ 1, 4, 2048 }, .bfloat16);
+        const hc_nw = try prep_arena.allocTensor(&.{ 4, 2048 }, .bfloat16);
+        const hc_dq = try prep_arena.allocTensor(&.{ 256, 8192 }, .int8);
+        const hc_ds = try prep_arena.allocTensor(&.{ 32, 256 }, .float32);
+        const hc_n4 = try prep_arena.allocTensor(&.{ 1, 4, 2048 }, .bfloat16);
+        const hc_dp = try prep_arena.allocTensor(&.{ 1, 4, 256 }, .float32);
+        const hc_ip = try prep_arena.allocTensor(&.{ 1, 4, 4 }, .float32);
         var cb = try ctx.beginCommandBuffer(false);
         defer cb.release();
         var enc = try cb.beginComputeConcurrent();
@@ -620,6 +628,20 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .q_out = up_q,
             .total_rows = 64,
             .k_dim = 2048,
+        });
+        // Capture `hc_l1_fast_noinj_row0` (`deferred == null, inj_w == null`) so non-deferred final_mixer calls never JIT.
+        _ = try turbonax_hc.encodeHcL1Fast(ctx.dev, &ctx.pipelines, &enc, .{
+            .h_in = hc_h,
+            .norm_w = hc_nw,
+            .down_q = hc_dq,
+            .down_s = hc_ds,
+            .inj_w = null,
+            .prev_out = null,
+            .prev_inj = null,
+            .h_next = null,
+            .n4 = hc_n4,
+            .down_part = hc_dp,
+            .inj_part = hc_ip,
         });
         enc.end();
         _ = try cb.commitAndWait();
@@ -771,15 +793,16 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         defer weights.deinit();
 
         const use_gdn_pingpong = v.active_route == .hint8;
+        const gdn_dt: qs.DType = if (cfg.gdn_state_f32) .float32 else .bfloat16;
         var gdn_states: [3]quickweights.GdnStateDvDk = undefined;
         var gdn_convs: [3]qs.Tensor = undefined;
         var gdn_states_alt: [3]quickweights.GdnStateDvDk = undefined;
         var gdn_convs_alt: [3]qs.Tensor = undefined;
         for (0..3) |i| {
-            gdn_states[i] = .{ .raw = try s_arena.allocTensor(&.{ 1, 32, 128, 128 }, .float32) };
+            gdn_states[i] = .{ .raw = try s_arena.allocTensor(&.{ 1, 32, 128, 128 }, gdn_dt) };
             gdn_convs[i] = try s_arena.allocTensor(&.{ 3, 8192 }, .bfloat16);
             if (use_gdn_pingpong) {
-                gdn_states_alt[i] = .{ .raw = try s_arena.allocTensor(&.{ 1, 32, 128, 128 }, .float32) };
+                gdn_states_alt[i] = .{ .raw = try s_arena.allocTensor(&.{ 1, 32, 128, 128 }, gdn_dt) };
                 gdn_convs_alt[i] = try s_arena.allocTensor(&.{ 3, 8192 }, .bfloat16);
             }
         }

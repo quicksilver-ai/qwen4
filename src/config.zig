@@ -62,7 +62,7 @@ pub const Config = struct {
     full_attention_interval: u32 = 4,
     has_explicit_layer_types: bool = false,
     layer_is_global: [128]bool = @splat(false),
-    gdn_state_f32: bool = true,
+    gdn_state_f32: bool = false,
 
     // Token IDs (Qwen4 default EOS/BOS = 248044)
     bos_token_id: ?u32 = null,

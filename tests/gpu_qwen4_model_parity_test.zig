@@ -1482,11 +1482,15 @@ test "qwen4_model live GPU parity: MoeRouteSortCore (bf16 & f32) + GdnPrepCore (
             const av = qwen4.qwen4_math_ref.bf16ToF64(a_in.hostSlice(u16).?[idx]);
             const dtv = qwen4.qwen4_math_ref.bf16ToF64(dt_bias.hostSlice(u16).?[h]);
             const al = @as(f64, a_log.hostSlice(f32).?[h]);
-            const want_g = -@exp(al) * qwen4.qwen4_math_ref.softplusF64(av + dtv);
+            // Match plugin `TNX_GDN_PREWORK_BF16=1` (`GT = bfloat`): `apd = bf16(a + dt_bias)`,
+            // `decay = bf16(exp(-exp(a_log) * softplus(apd)))`, `g = log(decay)`.
+            const apd = @as(f64, qs.bf16ToF32(qs.f32ToBf16(@floatCast(av + dtv))));
+            const dec_bf16 = @as(f64, qs.bf16ToF32(qs.f32ToBf16(@floatCast(@exp(-@exp(al) * qwen4.qwen4_math_ref.softplusF64(apd))))));
+            const want_g: f64 = if (dec_bf16 > 0.0) @log(dec_bf16) else -88.0;
             const bv = qwen4.qwen4_math_ref.bf16ToF64(b_in.hostSlice(u16).?[idx]);
             // Plugin `gdn_core_prework.metal` rounds `beta` through BF16 (`sigtab[bv]`).
             const want_beta = @as(f64, qs.bf16ToF32(qs.f32ToBf16(@floatCast(qwen4.qwen4_math_ref.sigmoidF64(bv)))));
-            try std.testing.expect(@abs(@as(f64, g_out.hostSlice(f32).?[idx]) - want_g) < 1e-5);
+            try std.testing.expect(@abs(@as(f64, g_out.hostSlice(f32).?[idx]) - want_g) < 1e-4);
             try std.testing.expect(@abs(@as(f64, beta_out.hostSlice(f32).?[idx]) - want_beta) < 1e-5);
         }
     }
@@ -3980,9 +3984,10 @@ test "gpu: qwen4 GDN strided m=62 conv+qknorm+decay+beta matches gdn_core_prewor
     const b_sl = beta_out.hostSlice(f32).?;
     for (0..m) |row| {
         for (0..hv) |h| {
-            const x = qs.bf16ToF32(ab_sl[row * ab_stride + h]) + qs.bf16ToF32(dt_sl[h]);
+            const x = qs.bf16ToF32(qs.f32ToBf16(qs.bf16ToF32(ab_sl[row * ab_stride + h]) + qs.bf16ToF32(dt_sl[h])));
             const sp: f32 = if (x > 20.0) x else if (x < -20.0) @exp(x) else @log(1.0 + @exp(x));
-            const ref_g = -(@exp(al_sl[h]) * sp);
+            const dec_bf16 = qs.bf16ToF32(qs.f32ToBf16(@exp(-(@exp(al_sl[h]) * sp))));
+            const ref_g: f32 = if (dec_bf16 > 0.0) @log(dec_bf16) else -88.0;
             max_dg = @max(max_dg, @abs(g_sl[row * hv + h] - ref_g));
 
             const bf = qs.bf16ToF32(ab_sl[row * ab_stride + hv + h]);
