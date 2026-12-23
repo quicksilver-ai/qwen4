@@ -59,7 +59,7 @@ pub fn encodeLinear(
 
     switch (weight) {
         .bf16 => |w| {
-            try qs.ops.bf16GemmNt(dev, cache, enc, x, w, y_out, .fast_lossless);
+            try qs.ops.bf16GemmNt(dev, cache, enc, x, w, y_out, .mlx);
         },
         .q4_g64 => |q4| {
             if (m <= 16) {

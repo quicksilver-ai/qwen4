@@ -741,17 +741,16 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         var weights = try buildSyntheticWeights(allocator, &w_arena, cfg, v);
         defer weights.deinit();
 
-        const use_bf16_gdn = v.active_route == .hint8;
+        const use_gdn_pingpong = v.active_route == .hint8;
         var gdn_states: [3]quickweights.GdnStateDvDk = undefined;
         var gdn_convs: [3]qs.Tensor = undefined;
         var gdn_states_alt: [3]quickweights.GdnStateDvDk = undefined;
         var gdn_convs_alt: [3]qs.Tensor = undefined;
         for (0..3) |i| {
-            const st_dt: qs.DType = if (use_bf16_gdn) .bfloat16 else .float32;
-            gdn_states[i] = .{ .raw = try s_arena.allocTensor(&.{ 1, 32, 128, 128 }, st_dt) };
+            gdn_states[i] = .{ .raw = try s_arena.allocTensor(&.{ 1, 32, 128, 128 }, .float32) };
             gdn_convs[i] = try s_arena.allocTensor(&.{ 3, 8192 }, .bfloat16);
-            if (use_bf16_gdn) {
-                gdn_states_alt[i] = .{ .raw = try s_arena.allocTensor(&.{ 1, 32, 128, 128 }, .bfloat16) };
+            if (use_gdn_pingpong) {
+                gdn_states_alt[i] = .{ .raw = try s_arena.allocTensor(&.{ 1, 32, 128, 128 }, .float32) };
                 gdn_convs_alt[i] = try s_arena.allocTensor(&.{ 3, 8192 }, .bfloat16);
             }
         }
@@ -781,8 +780,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 var slot: forward_dataflow.SlotDataflowState = .{
                     .gdn_states = &gdn_states,
                     .gdn_conv_states = &gdn_convs,
-                    .gdn_states_alt = if (use_bf16_gdn) &gdn_states_alt else null,
-                    .gdn_conv_states_alt = if (use_bf16_gdn) &gdn_convs_alt else null,
+                    .gdn_states_alt = if (use_gdn_pingpong) &gdn_states_alt else null,
+                    .gdn_conv_states_alt = if (use_gdn_pingpong) &gdn_convs_alt else null,
                     .gdn_buf_idx = 0,
                     .kv_k_caches = &kvk,
                     .kv_v_caches = &kvv,

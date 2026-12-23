@@ -3556,8 +3556,8 @@ test "qwen4 live GPU: turbonax#55 decode_1disp (TL=1 & TL=8, joined QKVZ, BF16 p
         const conv_in = try arena.allocTensor(&.{ 3, 8192 }, .bfloat16);
         const conv_out_fast = try arena.allocTensor(&.{ 3, 8192 }, .bfloat16);
         const conv_io_ref = try arena.allocTensor(&.{ 3, 8192 }, .bfloat16);
-        const st_in_bf16 = try arena.allocTensor(&.{ 1, 32, 128, 128 }, .bfloat16);
-        const st_out_bf16 = try arena.allocTensor(&.{ 1, 32, 128, 128 }, .bfloat16);
+        const st_in_f32 = try arena.allocTensor(&.{ 1, 32, 128, 128 }, .float32);
+        const st_out_f32 = try arena.allocTensor(&.{ 1, 32, 128, 128 }, .float32);
         const st_io_f32 = try arena.allocTensor(&.{ 1, 32, 128, 128 }, .float32);
         const conv_w = try arena.allocTensor(&.{ 8192, 4 }, .bfloat16);
         const a_log_f32 = try arena.allocTensor(&.{32}, .float32);
@@ -3597,10 +3597,10 @@ test "qwen4 live GPU: turbonax#55 decode_1disp (TL=1 & TL=8, joined QKVZ, BF16 p
             a_v.* = bv;
             b_v.* = bv;
         }
-        for (st_in_bf16.hostSlice(u16).?, st_io_f32.hostSlice(f32).?) |*a_v, *b_v| {
-            const bv = qs.f32ToBf16((r.float(f32) - 0.5) * 0.3);
-            a_v.* = bv;
-            b_v.* = qs.bf16ToF32(bv);
+        for (st_in_f32.hostSlice(f32).?, st_io_f32.hostSlice(f32).?) |*a_v, *b_v| {
+            const fv = (r.float(f32) - 0.5) * 0.3;
+            a_v.* = fv;
+            b_v.* = fv;
         }
         for (conv_w.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
         for (a_log_f32.hostSlice(f32).?, a_log_bf16.hostSlice(u16).?) |*af, *ab| {
@@ -3622,7 +3622,7 @@ test "qwen4 live GPU: turbonax#55 decode_1disp (TL=1 & TL=8, joined QKVZ, BF16 p
             .a_in = a_in,
             .b_in = b_in,
             .conv_state = conv_in,
-            .state_in = st_in_bf16,
+            .state_in = st_in_f32,
             .conv_w = conv_w,
             .a_log = a_log_bf16,
             .dt_bias = dt_bias,
@@ -3632,7 +3632,7 @@ test "qwen4 live GPU: turbonax#55 decode_1disp (TL=1 & TL=8, joined QKVZ, BF16 p
             .norm_w = norm_w,
             .x_rot = x_rot_fast,
             .conv_out = conv_out_fast,
-            .state_out = st_out_bf16,
+            .state_out = st_out_f32,
             .a_off = 0,
             .b_off = 0,
             .z_off = 8192,
@@ -3691,17 +3691,141 @@ test "qwen4 live GPU: turbonax#55 decode_1disp (TL=1 & TL=8, joined QKVZ, BF16 p
             if (d > max_xr) max_xr = d;
         }
         var max_st: f32 = 0.0;
-        for (st_out_bf16.hostSlice(u16).?, st_io_f32.hostSlice(f32).?) |a_v, b_v| {
-            const d = @abs(qs.bf16ToF32(a_v) - b_v);
+        for (st_out_f32.hostSlice(f32).?, st_io_f32.hostSlice(f32).?) |a_v, b_v| {
+            const d = @abs(a_v - b_v);
             if (d > max_st) max_st = d;
         }
         var conv_bad: usize = 0;
         for (conv_out_fast.hostSlice(u16).?, conv_io_ref.hostSlice(u16).?) |a_v, b_v| {
             if (a_v != b_v) conv_bad += 1;
         }
-        std.debug.print("[qwen4 #55 GDN decode_1disp TL={d}] PASS max_xrot={d:.5} max_st={d:.5} conv_bad={d}\n", .{ tl, max_xr, max_st, conv_bad });
+        std.debug.print("[qwen4 GDN decode_1disp F32 state TL={d}] PASS max_xrot={d:.5} max_st={d:.5} conv_bad={d}\n", .{ tl, max_xr, max_st, conv_bad });
         try std.testing.expect(max_xr < 5e-2);
         try std.testing.expect(max_st < 2e-2);
         try std.testing.expectEqual(@as(usize, 0), conv_bad);
     }
+}
+
+test "qwen4 GPU parity: tiled encodeHcReadFused at M=62 matches 62x M=1 bit-for-bit (0-ULP)" {
+    const allocator = std.testing.allocator;
+    var ctx = qs.Context.init(allocator) catch return error.SkipZigTest;
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
+
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const m: i32 = 62;
+    const h_in = try arena.allocTensor(&.{ m, 4, 2048 }, .bfloat16);
+    const prev_out = try arena.allocTensor(&.{ m, 2048 }, .bfloat16);
+    const prev_inj = try arena.allocTensor(&.{ m, 4 }, .bfloat16);
+    const h_next_tiled = try arena.allocTensor(&.{ m, 4, 2048 }, .bfloat16);
+    const mix_tiled = try arena.allocTensor(&.{ m, 2048 }, .bfloat16);
+    const inj_tiled = try arena.allocTensor(&.{ m, 4 }, .bfloat16);
+    const h_next_ref = try arena.allocTensor(&.{ m, 4, 2048 }, .bfloat16);
+    const mix_ref = try arena.allocTensor(&.{ m, 2048 }, .bfloat16);
+    const inj_ref = try arena.allocTensor(&.{ m, 4 }, .bfloat16);
+
+    const hc_norm = try arena.allocTensor(&.{ 4, 2048 }, .bfloat16);
+    const down_q = try arena.allocTensor(&.{ 256, 8192 }, .int8);
+    const down_s = try arena.allocTensor(&.{ 32, 256 }, .float32);
+    const up_q = try arena.allocTensor(&.{ 8192, 256 }, .int8);
+    const up_s = try arena.allocTensor(&.{ 1, 8192 }, .float32);
+    const up_jhs_q = try arena.allocTensor(&.{ 2048, 4, 256 }, .int8);
+    const up_jhs_s = try arena.allocTensor(&.{ 2048, 4 }, .float32);
+    const inject_t = try arena.allocTensor(&.{ 8192, 4 }, .bfloat16);
+
+    var rng = std.Random.DefaultPrng.init(0xC462_0001);
+    const r = rng.random();
+    for (h_in.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.8);
+    for (prev_out.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.6);
+    for (prev_inj.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(0.5 + r.float(f32));
+    for (hc_norm.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(0.8 + r.float(f32) * 0.4);
+    for (down_q.hostSlice(i8).?) |*v| v.* = @intCast(r.intRangeAtMost(i32, -120, 120));
+    for (down_s.hostSlice(f32).?) |*v| v.* = 0.002 + r.float(f32) * 0.004;
+    for (up_q.hostSlice(i8).?) |*v| v.* = @intCast(r.intRangeAtMost(i32, -120, 120));
+    for (up_s.hostSlice(f32).?) |*v| v.* = 0.002 + r.float(f32) * 0.004;
+    for (up_jhs_q.hostSlice(i8).?) |*v| v.* = @intCast(r.intRangeAtMost(i32, -120, 120));
+    for (up_jhs_s.hostSlice(f32).?) |*v| v.* = 0.002 + r.float(f32) * 0.004;
+    for (inject_t.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.05);
+
+    const hc_blk: qwen4.model_weights.HcTensorBlock = .{
+        .hc_norm = hc_norm,
+        .down = .{ .hint8 = .{ .w_q = down_q, .w_s = down_s } },
+        .up = .{ .hint8 = .{ .w_q = up_q, .w_s = up_s } },
+        .up_jhs_q = up_jhs_q,
+        .up_jhs_s = up_jhs_s,
+        .inject_t = .{ .raw = inject_t },
+    };
+
+    const dummy_t = try arena.allocTensor(&.{1}, .bfloat16);
+    const n4_sc = try arena.allocTensor(&.{ 8, 4, 2048 }, .bfloat16);
+    const dp_sc = try arena.allocTensor(&.{ 8, 4, 256 }, .float32);
+    const ip_sc = try arena.allocTensor(&.{ 8, 4, 4 }, .float32);
+    const hc_sc: qwen4.routes.forward_dataflow.HcScratch = .{
+        .n4_unit = dummy_t,
+        .n4 = n4_sc,
+        .down = dummy_t,
+        .act = dummy_t,
+        .ones_lr = dummy_t,
+        .up = dummy_t,
+        .mix = dummy_t,
+        .prod = dummy_t,
+        .raw_inj = dummy_t,
+        .sig_inj = dummy_t,
+        .two_s = dummy_t,
+        .add4 = dummy_t,
+        .lin_scratch_kh = .{},
+        .lin_scratch_lr = .{},
+        .down_part_f32 = dp_sc,
+        .inj_part_f32 = ip_sc,
+    };
+
+    var s = try qwen4.routes.gpu_step.StepScope.begin(&ctx, null);
+    errdefer s.abort();
+    const enc = &s.enc;
+    try qwen4.routes.forward_dataflow.encodeHcReadFused(
+        ctx.dev,
+        &ctx.pipelines,
+        enc,
+        h_in,
+        hc_blk,
+        1e-6,
+        mix_tiled,
+        inj_tiled,
+        .{ .prev_out = prev_out, .prev_inj = prev_inj, .h_next = h_next_tiled },
+        hc_sc,
+    );
+    for (0..@as(usize, @intCast(m))) |row| {
+        const h_row = try qs.Tensor.initContiguous(h_in.mtlBuf(), h_in.byteOffset() + row * 4 * 2048 * 2, null, &.{ 1, 4, 2048 }, .bfloat16);
+        const po_row = try qs.Tensor.initContiguous(prev_out.mtlBuf(), prev_out.byteOffset() + row * 2048 * 2, null, &.{ 1, 2048 }, .bfloat16);
+        const pi_row = try qs.Tensor.initContiguous(prev_inj.mtlBuf(), prev_inj.byteOffset() + row * 4 * 2, null, &.{ 1, 4 }, .bfloat16);
+        const hn_row = try qs.Tensor.initContiguous(h_next_ref.mtlBuf(), h_next_ref.byteOffset() + row * 4 * 2048 * 2, null, &.{ 1, 4, 2048 }, .bfloat16);
+        const mx_row = try qs.Tensor.initContiguous(mix_ref.mtlBuf(), mix_ref.byteOffset() + row * 2048 * 2, null, &.{ 1, 2048 }, .bfloat16);
+        const ij_row = try qs.Tensor.initContiguous(inj_ref.mtlBuf(), inj_ref.byteOffset() + row * 4 * 2, null, &.{ 1, 4 }, .bfloat16);
+        try qwen4.routes.forward_dataflow.encodeHcReadFused(
+            ctx.dev,
+            &ctx.pipelines,
+            enc,
+            h_row,
+            hc_blk,
+            1e-6,
+            mx_row,
+            ij_row,
+            .{ .prev_out = po_row, .prev_inj = pi_row, .h_next = hn_row },
+            hc_sc,
+        );
+    }
+    _ = try s.commitAndWait();
+
+    var bad_mix: usize = 0;
+    for (mix_tiled.hostSlice(u16).?, mix_ref.hostSlice(u16).?) |a, b| if (a != b) { bad_mix += 1; };
+    var bad_inj: usize = 0;
+    for (inj_tiled.hostSlice(u16).?, inj_ref.hostSlice(u16).?) |a, b| if (a != b) { bad_inj += 1; };
+    var bad_hn: usize = 0;
+    for (h_next_tiled.hostSlice(u16).?, h_next_ref.hostSlice(u16).?) |a, b| if (a != b) { bad_hn += 1; };
+    std.debug.print("[qwen4 HC tiled M=62 vs 62x M=1] PASS bad_mix={d} bad_inj={d} bad_hn={d}\n", .{ bad_mix, bad_inj, bad_hn });
+    try std.testing.expectEqual(@as(usize, 0), bad_mix);
+    try std.testing.expectEqual(@as(usize, 0), bad_inj);
+    try std.testing.expectEqual(@as(usize, 0), bad_hn);
 }

@@ -106,7 +106,7 @@ fn encodeHcGroupNorm(
     const h_dim = x_3d.shape[2];
     const x_2d = try viewAs(x_3d, &.{ m * hc_cnt, h_dim }, .bfloat16);
     const u_2d = try viewAs(unit_3d, &.{ m * hc_cnt, h_dim }, .bfloat16);
-    try qs.ops.rmsNorm(dev, cache, enc, x_2d, null, u_2d, eps, .fast_lossless);
+    try qs.ops.rmsNorm(dev, cache, enc, x_2d, null, u_2d, eps, .mlx);
     enc.memoryBarrierBuffers();
     const nw_3d = try viewAs(norm_w, &.{ 1, hc_cnt, h_dim }, .bfloat16);
     try qs.ops.elemwiseBroadcast(dev, cache, enc, unit_3d, nw_3d, out_3d, .mul);
@@ -222,7 +222,7 @@ pub fn encodeHcRead(
     // 1. Per-stream RMSNorm (unit weight) then multiply by hc_norm [1, HC, H]
     const h_2d = try viewAs(h_stream, &.{ m * hc_cnt, h_dim }, .bfloat16);
     const n4u_2d = try viewAs(sc.n4_unit, &.{ m * hc_cnt, h_dim }, .bfloat16);
-    try qs.ops.rmsNorm(dev, cache, enc, h_2d, null, n4u_2d, eps, .fast_lossless);
+    try qs.ops.rmsNorm(dev, cache, enc, h_2d, null, n4u_2d, eps, .mlx);
     enc.memoryBarrierBuffers();
 
     const norm_3d = try viewAs(hc.hc_norm, &.{ 1, hc_cnt, h_dim }, .bfloat16);
@@ -244,13 +244,13 @@ pub fn encodeHcRead(
     enc.memoryBarrierBuffers();
 
     const up_3d = try viewAs(sc.up, &.{ m, hc_cnt, h_dim }, .bfloat16);
-    try qs.ops.sigmoid(dev, cache, enc, up_3d, sc.mix, .fast_lossless);
+    try qs.ops.sigmoid(dev, cache, enc, up_3d, sc.mix, .mlx);
     enc.memoryBarrierBuffers();
 
     try qs.ops.elemwiseBf16(dev, cache, enc, sc.mix, sc.n4, sc.prod, .mul);
     enc.memoryBarrierBuffers();
 
-    try qs.ops.reduceAxis(dev, cache, enc, sc.prod, mixed_out, 1, .mean, .fast_lossless);
+    try qs.ops.reduceAxis(dev, cache, enc, sc.prod, mixed_out, 1, .mean, .mlx);
     enc.memoryBarrierBuffers();
 
     // 4. Optional branch inject weight: inj = 2.0 * sigmoid(n_flat @ W_inj^T)
@@ -258,7 +258,7 @@ pub fn encodeHcRead(
         if (inj_out) |io| {
             try linear_dispatch.encodeLinear(dev, cache, enc, n_flat, w_inj, sc.raw_inj, &n_cache, sc.lin_scratch_kh);
             enc.memoryBarrierBuffers();
-            try qs.ops.sigmoid(dev, cache, enc, sc.raw_inj, sc.sig_inj, .fast_lossless);
+            try qs.ops.sigmoid(dev, cache, enc, sc.raw_inj, sc.sig_inj, .mlx);
             enc.memoryBarrierBuffers();
             try qs.ops.elemwiseBroadcast(dev, cache, enc, sc.sig_inj, sc.two_s, io, .mul);
             enc.memoryBarrierBuffers();
@@ -295,9 +295,12 @@ pub const DeferredHcWrite = struct {
     h_next: qs.Tensor,
 };
 
+pub const HC_DEC_MAX_M: u32 = 64;
+
 /// Fused Hyper-Connection read with optional deferred `hcWrite` using `turbonax_hc` (`#47`):
-/// - Decode/verify (`1 <= M <= 8`): `encodeHcL1Fast` -> `encodeHcL2U2v` (2 launches)
-/// - Prefill (`M > 8`): `encodeHcPrefillDown` -> `encodeHcSiluQuantRfPart` -> `encodeHcUpMixPrefillFromH` (3 launches)
+/// - Decode/verify & small prefill (`1 <= M <= 64`, matching plugin `MLX_SERVE_QWEN4_HC_DEC_MAX_M=64`):
+///   `encodeHcL1Fast` -> `encodeHcL2U2v` tiled in `<= 8`-row slices (0-ULP bit-equal to plugin)
+/// - Large prefill (`M > 64`): `encodeHcPrefillDown` -> `encodeHcSiluQuantRfPart` -> `encodeHcUpMixPrefillFromH` (3 launches)
 /// - Falls back to generic `encodeHcWrite` + `encodeHcRead` for `routes/oq4e` or non-(4, 2048, 256) test geometry.
 pub fn encodeHcReadFused(
     dev: qs.Device,
@@ -319,40 +322,73 @@ pub fn encodeHcReadFused(
         hc.down == .hint8 and hc.up == .hint8 and
         (inj_out == null or hc.inject_t != null);
 
-    if (weights_ok and m_u32 >= 1 and m_u32 <= turbonax_hc.graphs.SUPPORTED_L2_MAX_BM and
+    if (weights_ok and m_u32 >= 1 and m_u32 <= HC_DEC_MAX_M and
         hc.up_jhs_q != null and hc.up_jhs_s != null and sc.down_part_f32 != null and sc.inj_part_f32 != null)
     {
-        const m_i: i32 = @intCast(m_u32);
-        const dp_v = try viewAs(sc.down_part_f32.?, &.{ m_i, 4, 256 }, .float32);
-        const ip_v = try viewAs(sc.inj_part_f32.?, &.{ m_i, 4, 4 }, .float32);
-        _ = try turbonax_hc.encodeHcL1Fast(dev, cache, enc, .{
-            .h_in = h_stream,
-            .norm_w = hc.hc_norm,
-            .down_q = hc.down.hint8.w_q,
-            .down_s = hc.down.hint8.w_s,
-            .inj_w = if (inj_out != null) hc.inject_t.?.raw else null,
-            .prev_out = if (deferred) |d| d.prev_out else null,
-            .prev_inj = if (deferred) |d| d.prev_inj else null,
-            .h_next = if (deferred) |d| d.h_next else null,
-            .n4 = sc.n4,
-            .down_part = dp_v,
-            .inj_part = ip_v,
-        });
-        enc.memoryBarrierBuffers();
-        _ = try turbonax_hc.encodeHcL2U2v(dev, cache, enc, .{
-            .down_part = dp_v,
-            .up_q = hc.up_jhs_q.?,
-            .up_s = hc.up_jhs_s.?,
-            .n4 = sc.n4,
-            .inj_part = if (inj_out != null) ip_v else null,
-            .mixed = mixed_out,
-            .inj = inj_out,
-        });
-        enc.memoryBarrierBuffers();
+        var row_off: u32 = 0;
+        while (row_off < m_u32) {
+            const bm_u32: u32 = @min(turbonax_hc.graphs.SUPPORTED_L2_MAX_BM, m_u32 - row_off);
+            const bm_i: i32 = @intCast(bm_u32);
+            const h_off_b: usize = @as(usize, row_off) * 4 * 2048 * 2;
+            const m_off_b: usize = @as(usize, row_off) * 2048 * 2;
+            const i_off_b: usize = @as(usize, row_off) * 4 * 2;
+            const h_sl = if (row_off == 0 and bm_u32 == m_u32)
+                h_stream
+            else
+                try viewAs(try h_stream.advanceBytes(h_off_b), &.{ bm_i, 4, 2048 }, .bfloat16);
+            const mixed_sl = if (row_off == 0 and bm_u32 == m_u32)
+                mixed_out
+            else
+                try viewAs(try mixed_out.advanceBytes(m_off_b), &.{ bm_i, 2048 }, .bfloat16);
+            const inj_sl: ?qs.Tensor = if (inj_out) |io| (if (row_off == 0 and bm_u32 == m_u32)
+                io
+            else
+                try viewAs(try io.advanceBytes(i_off_b), &.{ bm_i, 4 }, .bfloat16)) else null;
+            const prev_out_sl: ?qs.Tensor = if (deferred) |d| (if (row_off == 0 and bm_u32 == m_u32)
+                d.prev_out
+            else
+                try viewAs(try d.prev_out.advanceBytes(m_off_b), &.{ bm_i, 2048 }, .bfloat16)) else null;
+            const prev_inj_sl: ?qs.Tensor = if (deferred) |d| (if (row_off == 0 and bm_u32 == m_u32)
+                d.prev_inj
+            else
+                try viewAs(try d.prev_inj.advanceBytes(i_off_b), &.{ bm_i, 4 }, .bfloat16)) else null;
+            const h_next_sl: ?qs.Tensor = if (deferred) |d| (if (row_off == 0 and bm_u32 == m_u32)
+                d.h_next
+            else
+                try viewAs(try d.h_next.advanceBytes(h_off_b), &.{ bm_i, 4, 2048 }, .bfloat16)) else null;
+            const n4_v = try viewAs(sc.n4, &.{ bm_i, 4, 2048 }, .bfloat16);
+            const dp_v = try viewAs(sc.down_part_f32.?, &.{ bm_i, 4, 256 }, .float32);
+            const ip_v = try viewAs(sc.inj_part_f32.?, &.{ bm_i, 4, 4 }, .float32);
+            _ = try turbonax_hc.encodeHcL1Fast(dev, cache, enc, .{
+                .h_in = h_sl,
+                .norm_w = hc.hc_norm,
+                .down_q = hc.down.hint8.w_q,
+                .down_s = hc.down.hint8.w_s,
+                .inj_w = if (inj_sl != null) hc.inject_t.?.raw else null,
+                .prev_out = prev_out_sl,
+                .prev_inj = prev_inj_sl,
+                .h_next = h_next_sl,
+                .n4 = n4_v,
+                .down_part = dp_v,
+                .inj_part = ip_v,
+            });
+            enc.memoryBarrierBuffers();
+            _ = try turbonax_hc.encodeHcL2U2v(dev, cache, enc, .{
+                .down_part = dp_v,
+                .up_q = hc.up_jhs_q.?,
+                .up_s = hc.up_jhs_s.?,
+                .n4 = n4_v,
+                .inj_part = if (inj_sl != null) ip_v else null,
+                .mixed = mixed_sl,
+                .inj = inj_sl,
+            });
+            enc.memoryBarrierBuffers();
+            row_off += bm_u32;
+        }
         return;
     }
 
-    if (weights_ok and m_u32 > turbonax_hc.graphs.SUPPORTED_L2_MAX_BM and
+    if (weights_ok and m_u32 > HC_DEC_MAX_M and
         sc.inv_rms_f32 != null and sc.down_part_f16 != null and sc.act_q_i8 != null and sc.act_s_f32 != null and
         (deferred == null or inj_out != null))
     {
@@ -1003,9 +1039,12 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const hc_sig_inj = plan.add("hc_sig_inj", &.{ m, hc }, .bfloat16, true) catch unreachable;
     const hc_add4 = plan.add("hc_add4", &.{ m, hc, h }, .bfloat16, true) catch unreachable;
     const has_tnx_hc = spec.active_route == .hint8 and spec.cfg.hc_count == 4 and spec.cfg.hidden_size == 2048 and spec.cfg.hc_lowrank == 256;
-    const has_tnx_hc_dec = has_tnx_hc and (spec.tokens_in_step <= turbonax_hc.graphs.SUPPORTED_L2_MAX_BM or spec.emit_logits);
-    const has_tnx_hc_pre = has_tnx_hc and spec.tokens_in_step > turbonax_hc.graphs.SUPPORTED_L2_MAX_BM;
-    const hc_m_dec: i32 = if (spec.tokens_in_step <= turbonax_hc.graphs.SUPPORTED_L2_MAX_BM) m else 1;
+    const has_tnx_hc_dec = has_tnx_hc and (spec.tokens_in_step <= HC_DEC_MAX_M or spec.emit_logits);
+    const has_tnx_hc_pre = has_tnx_hc and spec.tokens_in_step > HC_DEC_MAX_M;
+    const hc_m_dec: i32 = if (spec.tokens_in_step <= HC_DEC_MAX_M)
+        @intCast(@min(spec.tokens_in_step, turbonax_hc.graphs.SUPPORTED_L2_MAX_BM))
+    else
+        1;
     const hc_down_part_f32 = plan.add("hc_down_part_f32", &.{ hc_m_dec, 4, 256 }, .float32, has_tnx_hc_dec) catch unreachable;
     const hc_inj_part_f32 = plan.add("hc_inj_part_f32", &.{ hc_m_dec, 4, 4 }, .float32, has_tnx_hc_dec) catch unreachable;
     const hc_inv_rms_f32 = plan.add("hc_inv_rms_f32", &.{ m, 4 }, .float32, has_tnx_hc_pre) catch unreachable;
@@ -1776,7 +1815,7 @@ pub fn executeForwardStep(
                 // 3) gate = sum_d(key4 * query4) / sqrt(h), g_sig = sigmoid(sign(gate) * sqrt(max(|gate|, 1e-6)))
                 try qs.ops.elemwiseBf16(dev, pcache, enc, hc_sc.n4, hc_sc.mix, hc_sc.prod, .mul);
                 enc.memoryBarrierBuffers();
-                try qs.ops.reduceAxis(dev, pcache, enc, hc_sc.prod, hc_sc.raw_inj, 2, .sum, .fast_lossless);
+                try qs.ops.reduceAxis(dev, pcache, enc, hc_sc.prod, hc_sc.raw_inj, 2, .sum, .mlx);
                 enc.memoryBarrierBuffers();
                 const inv_sqrt_h: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(h_u32)));
                 _ = try qwen4_model.dispatch.encodePleGateSig(dev, pcache, enc, .{
@@ -1859,7 +1898,7 @@ pub fn executeForwardStep(
             else
                 null;
             const use_gdn_1disp = has_tnx_gdn_dec_1disp and
-                gdn_st_in.dtype == .bfloat16 and
+                (gdn_st_in.dtype == .float32 or gdn_st_in.dtype == .bfloat16) and
                 gdn_qkvz != null and
                 g.in_proj_ab_t != null and g.in_proj_qkvz != null and
                 g.a_log_bf16 != null and
@@ -1873,7 +1912,12 @@ pub fn executeForwardStep(
             {
                 // Fast composable `turbonax_gdn` WY chunked prefill path (`#42` on turbonax main).
                 try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, g.in_proj_qkvz.?, gdn_qkvz.?, &attn_cache, lin_sc_h);
-                try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, g.in_proj_ab.?, gdn_ab.?, &attn_cache, lin_sc_h);
+                if (g.in_proj_ab_t) |ab_t| {
+                    // Match plugin `mlx_matmul(mixed, joined_ab [2048, 64])` (NN, `.mlx` NAX order) 0-ULP.
+                    try qs.ops.bf16GemmNn(dev, pcache, enc, mixed, ab_t.raw, gdn_ab.?, .mlx);
+                } else {
+                    try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, g.in_proj_ab.?, gdn_ab.?, &attn_cache, lin_sc_h);
+                }
                 enc.memoryBarrierBuffers();
 
                 const qkvz_3d = try viewAs(gdn_qkvz.?, &.{ 1, m, 12288 }, .bfloat16);
@@ -2003,7 +2047,7 @@ pub fn executeForwardStep(
 
                 const y_rot = lin_sc_gdn.rot_bf16.?;
                 const conv_out_dst = gdn_conv_alt_opt orelse try viewAs(gdn_conv_next.?, &.{ 3, 8192 }, .bfloat16);
-                const state_out_dst = gdn_st_alt_opt orelse gdn_state_next_bf16.?;
+                const state_out_dst = gdn_st_alt_opt orelse (if (gdn_st_in.dtype == .bfloat16) gdn_state_next_bf16.? else gdn_state_next.?);
                 _ = try turbonax_gdn.encodeDecode1DispStrided(dev, pcache, enc, .{
                     .qkv = gdn_qkvz.?,
                     .a_in = gdn_a,
@@ -2215,16 +2259,16 @@ pub fn executeForwardStep(
             }
 
             // Q/K RMSNorm (effective 1+w already applied at load time)
-            try qs.ops.rmsNorm(dev, pcache, enc, try viewAs(attn_q_raw, &.{ m * @as(i32, @intCast(hq)), @intCast(hd) }, .bfloat16), f.q_norm, try viewAs(attn_q_norm, &.{ m * @as(i32, @intCast(hq)), @intCast(hd) }, .bfloat16), cfg.rms_norm_eps, .fast_lossless);
-            try qs.ops.rmsNorm(dev, pcache, enc, try viewAs(attn_k_raw, &.{ m * @as(i32, @intCast(hkv)), @intCast(hd) }, .bfloat16), f.k_norm, try viewAs(attn_k_norm, &.{ m * @as(i32, @intCast(hkv)), @intCast(hd) }, .bfloat16), cfg.rms_norm_eps, .fast_lossless);
+            try qs.ops.rmsNorm(dev, pcache, enc, try viewAs(attn_q_raw, &.{ m * @as(i32, @intCast(hq)), @intCast(hd) }, .bfloat16), f.q_norm, try viewAs(attn_q_norm, &.{ m * @as(i32, @intCast(hq)), @intCast(hd) }, .bfloat16), cfg.rms_norm_eps, .mlx);
+            try qs.ops.rmsNorm(dev, pcache, enc, try viewAs(attn_k_raw, &.{ m * @as(i32, @intCast(hkv)), @intCast(hd) }, .bfloat16), f.k_norm, try viewAs(attn_k_norm, &.{ m * @as(i32, @intCast(hkv)), @intCast(hd) }, .bfloat16), cfg.rms_norm_eps, .mlx);
             enc.memoryBarrierBuffers();
 
             // Partial RoPE (reads strided [1, H, M, D] directly -> writes contiguous [1, H, M, D])
             const q_bhsd = viewBhsdFromMhd(attn_q_norm, m, @intCast(hq), @intCast(hd));
             const k_bhsd = viewBhsdFromMhd(attn_k_norm, m, @intCast(hkv), @intCast(hd));
             const v_bhsd = viewBhsdFromMhd(attn_v_raw, m, @intCast(hkv), @intCast(hd));
-            try qs.ops.rope(dev, pcache, enc, q_bhsd, attn_q_rot, rotary_dim, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos), .fast_lossless);
-            try qs.ops.rope(dev, pcache, enc, k_bhsd, attn_k_rot, rotary_dim, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos), .fast_lossless);
+            try qs.ops.rope(dev, pcache, enc, q_bhsd, attn_q_rot, rotary_dim, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos), .mlx);
+            try qs.ops.rope(dev, pcache, enc, k_bhsd, attn_k_rot, rotary_dim, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos), .mlx);
             enc.memoryBarrierBuffers();
 
             // Append K+V directly into persistent per-slot cache at `slot_state.kv_pos`
@@ -2278,11 +2322,11 @@ pub fn executeForwardStep(
 
                 try qs.ops.cast(dev, pcache, enc, full_k_3d, pool_in_f32);
                 enc.memoryBarrierBuffers();
-                try qs.ops.reduceAxis(dev, pcache, enc, pool_in_f32, pool_mean_f32, 1, .mean, .fast_lossless);
+                try qs.ops.reduceAxis(dev, pcache, enc, pool_in_f32, pool_mean_f32, 1, .mean, .mlx);
                 enc.memoryBarrierBuffers();
                 try qs.ops.cast(dev, pcache, enc, pool_mean_f32, pool_mean_bf16);
                 enc.memoryBarrierBuffers();
-                try qs.ops.rmsNorm(dev, pcache, enc, pool_mean_bf16, f.idx_k_norm, pool_norm_bf16, cfg.rms_norm_eps, .fast_lossless);
+                try qs.ops.rmsNorm(dev, pcache, enc, pool_mean_bf16, f.idx_k_norm, pool_norm_bf16, cfg.rms_norm_eps, .mlx);
                 enc.memoryBarrierBuffers();
                 try qs.ops.rope(
                     dev,
@@ -2295,7 +2339,7 @@ pub fn executeForwardStep(
                     cfg.rope_theta,
                     @as(f32, @floatFromInt(qsa_blk_sz)),
                     @intCast(nb_cached),
-                    .fast_lossless,
+                    .mlx,
                 );
                 enc.memoryBarrierBuffers();
 
@@ -2460,9 +2504,9 @@ pub fn executeForwardStep(
                         try qs.ops.stridedSliceCopyBf16(dev, pcache, enc, qsa_qk_raw, try viewAs(qsa_q_raw, &.{ m, qsa_q_dim }, .bfloat16), m_u32, qsa_nh + 1, 0, qsa_nh, qsa_hd);
                         enc.memoryBarrierBuffers();
                     }
-                    try qs.ops.rmsNorm(dev, pcache, enc, try viewAs(qsa_q_raw, &.{ m * @as(i32, @intCast(qsa_nh)), @intCast(qsa_hd) }, .bfloat16), f.idx_q_norm, try viewAs(qsa_q_norm, &.{ m * @as(i32, @intCast(qsa_nh)), @intCast(qsa_hd) }, .bfloat16), cfg.rms_norm_eps, .fast_lossless);
+                    try qs.ops.rmsNorm(dev, pcache, enc, try viewAs(qsa_q_raw, &.{ m * @as(i32, @intCast(qsa_nh)), @intCast(qsa_hd) }, .bfloat16), f.idx_q_norm, try viewAs(qsa_q_norm, &.{ m * @as(i32, @intCast(qsa_nh)), @intCast(qsa_hd) }, .bfloat16), cfg.rms_norm_eps, .mlx);
                     enc.memoryBarrierBuffers();
-                    try qs.ops.rope(dev, pcache, enc, viewBhsdFromMhd(qsa_q_norm, m, @intCast(qsa_nh), @intCast(qsa_hd)), qsa_q_rot, qsa_rope_dim, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos), .fast_lossless);
+                    try qs.ops.rope(dev, pcache, enc, viewBhsdFromMhd(qsa_q_norm, m, @intCast(qsa_nh), @intCast(qsa_hd)), qsa_q_rot, qsa_rope_dim, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos), .mlx);
                     enc.memoryBarrierBuffers();
                     const k_pool_active = try viewAs(slot_state.qsa_k_pools[full_idx], &.{ @intCast(nb_after), @intCast(qsa_hd) }, .bfloat16);
                     const scores_active = try viewAs(qsa_scores, &.{ m, @intCast(nb_after) }, .float32);
@@ -2529,7 +2573,7 @@ pub fn executeForwardStep(
                     sdpa_scale,
                     true,
                     slot_state.kv_pos,
-                    .fast_lossless,
+                    .mlx,
                 );
             }
             telemetry.record(.qsa_attn);
@@ -2556,7 +2600,7 @@ pub fn executeForwardStep(
                 try linear_dispatch.encodeLinear(dev, pcache, enc, attn_gated, f.o_proj, br_out, &o_cache, lin_sc_attn);
                 if (f.o_proj == .q4_g64 and m_u32 <= 16) telemetry.record(.q4_row_inv);
             } else {
-                try qs.ops.sigmoid(dev, pcache, enc, gate_2d, attn_sig_g, .fast_lossless);
+                try qs.ops.sigmoid(dev, pcache, enc, gate_2d, attn_sig_g, .mlx);
                 enc.memoryBarrierBuffers();
                 try qs.ops.elemwiseBf16(dev, pcache, enc, attn_2d, attn_sig_g, attn_gated, .mul);
                 enc.memoryBarrierBuffers();
@@ -3058,11 +3102,11 @@ pub fn executeForwardStep(
 
                 try qs.ops.cast(dev, pcache, enc, moe_y2_f32, moe_y2_bf16);
                 if (r_sg.dtype == .float32) {
-                    try qs.ops.sigmoid(dev, pcache, enc, r_sg, sg_sig_f32, .fast_lossless);
+                    try qs.ops.sigmoid(dev, pcache, enc, r_sg, sg_sig_f32, .mlx);
                     enc.memoryBarrierBuffers();
                     try qs.ops.cast(dev, pcache, enc, sg_sig_f32, sg_sig_bf16);
                 } else {
-                    try qs.ops.sigmoid(dev, pcache, enc, r_sg, sg_sig_bf16, .fast_lossless);
+                    try qs.ops.sigmoid(dev, pcache, enc, r_sg, sg_sig_bf16, .mlx);
                 }
                 enc.memoryBarrierBuffers();
                 try qs.ops.elemwiseBroadcast(dev, pcache, enc, sh_down, try viewAs(sg_sig_bf16, &.{ m, 1 }, .bfloat16), sh_gated, .mul);
