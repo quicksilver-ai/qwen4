@@ -20,6 +20,7 @@ pub const checkpoint_loader = @import("shared/checkpoint_loader.zig");
 pub const metal_weights = @import("shared/metal_weights.zig");
 pub const model_weights = @import("shared/model_weights.zig");
 pub const linear_dispatch = @import("shared/linear_dispatch.zig");
+pub const quickweights = @import("shared/quickweights.zig");
 pub const qwen4_math_ref = @import("shared/qwen4_math_ref.zig");
 pub const metal_executor = @import("metal_executor.zig");
 
@@ -50,6 +51,7 @@ test {
     _ = metal_weights;
     _ = model_weights;
     _ = linear_dispatch;
+    _ = quickweights;
     _ = qwen4_math_ref;
     _ = metal_executor;
 }
