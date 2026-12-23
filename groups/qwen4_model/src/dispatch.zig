@@ -412,8 +412,10 @@ fn encodeMoeRouteSortGraph(
     spec: MoeRouteSortSpec,
 ) DispatchError!DispatchResult {
     if (spec.m_tokens == 0 or spec.topk == 0 or spec.num_experts == 0 or spec.num_experts > 512) return error.InvalidShape;
+    const total = std.math.mul(u32, spec.m_tokens, spec.topk) catch return error.InvalidShape;
     const pso = try cache.getOrCompileBundle(dev, bundle);
-    if (pso.max_tg_threads < 512) return error.OccupancyFloorViolated;
+    const tg_x: u32 = if (total <= 128) 32 else 512;
+    if (pso.max_tg_threads < tg_x) return error.OccupancyFloorViolated;
     const root = g.single;
     const p: MoeRouteSortParams = .{
         .m_tokens = spec.m_tokens,
@@ -421,7 +423,7 @@ fn encodeMoeRouteSortGraph(
         .num_experts = spec.num_experts,
     };
     const grid = [3]u32{ 1, 1, 1 };
-    const tg = [3]u32{ 512, 1, 1 };
+    const tg = [3]u32{ tg_x, 1, 1 };
     enc.setPipeline(pso);
     try enc.setTensorReadOnly(spec.r_inds, comptime bufSlot(root, "r_inds"));
     try enc.setTensorReadOnly(spec.r_scores, comptime bufSlot(root, "r_scores"));
@@ -588,6 +590,124 @@ pub fn encodePleGateSig(
     try enc.setTensorReadOnly(spec.gate_sum, comptime bufSlot(root, "gate_sum"));
     try enc.setTensor(spec.g_sig_out, comptime bufSlot(root, "g_sig_out"));
     try enc.setValue(graphs.PleGateSigParams, &p, comptime paramsSlot(root));
+    try enc.dispatchThreadgroups(grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
+// ── 7. Single-Pass Vectorized Joined Q/K/V/IdxQK Split ───────────────────────
+
+pub const QkviSplitSpec = struct {
+    /// `[M, 9856]` bf16 (`q_proj(8192) | k_proj(512) | v_proj(512) | idx_qk(640)`), 16-byte aligned.
+    qkvi: qs.Tensor,
+    /// `[M, 16, 256]` bf16, 16-byte aligned.
+    q_raw: qs.Tensor,
+    /// `[M, 16, 256]` bf16, 16-byte aligned.
+    q_gate: qs.Tensor,
+    /// `[M, 2, 256]` bf16, 16-byte aligned.
+    k_raw: qs.Tensor,
+    /// `[M, 2, 256]` bf16, 16-byte aligned.
+    v_raw: qs.Tensor,
+    /// `[M, 640]` bf16, 16-byte aligned.
+    qsa_qk_raw: qs.Tensor,
+    /// `[M, 128]` bf16, 16-byte aligned.
+    qsa_k_raw: qs.Tensor,
+    m_rows: u32,
+};
+
+pub fn encodeQkviSplit(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: QkviSplitSpec,
+) DispatchError!DispatchResult {
+    if (spec.m_rows == 0) return error.InvalidShape;
+    if (spec.qkvi.dtype != .bfloat16 or spec.q_raw.dtype != .bfloat16 or spec.q_gate.dtype != .bfloat16 or
+        spec.k_raw.dtype != .bfloat16 or spec.v_raw.dtype != .bfloat16 or
+        spec.qsa_qk_raw.dtype != .bfloat16 or spec.qsa_k_raw.dtype != .bfloat16)
+        return error.InvalidShape;
+    const m_u64: u64 = spec.m_rows;
+    if (spec.qkvi.elemCount() != m_u64 * 9856 or
+        spec.q_raw.elemCount() != m_u64 * 4096 or spec.q_gate.elemCount() != m_u64 * 4096 or
+        spec.k_raw.elemCount() != m_u64 * 512 or spec.v_raw.elemCount() != m_u64 * 512 or
+        spec.qsa_qk_raw.elemCount() != m_u64 * 640 or spec.qsa_k_raw.elemCount() != m_u64 * 128)
+        return error.InvalidShape;
+    if ((spec.qkvi.byteOffset() | spec.q_raw.byteOffset() | spec.q_gate.byteOffset() |
+        spec.k_raw.byteOffset() | spec.v_raw.byteOffset() |
+        spec.qsa_qk_raw.byteOffset() | spec.qsa_k_raw.byteOffset()) & 15 != 0)
+        return error.InvalidShape;
+
+    const root = graphs.graph_qwen4_qkvi_split_bf16.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_qkvi_split_bf16_metal_fn,
+        .msl_source = fusion_gen.qwen4_qkvi_split_bf16_metal_msl,
+        .math_mode = fusion_gen.qwen4_qkvi_split_bf16_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
+    const p: graphs.QkviSplitParams = .{ .m_rows = spec.m_rows };
+    const grid = [3]u32{ 5, spec.m_rows, 1 };
+    const tg = [3]u32{ 256, 1, 1 };
+    enc.setPipeline(pso);
+    try enc.setTensorReadOnly(spec.qkvi, comptime bufSlot(root, "qkvi"));
+    try enc.setTensor(spec.q_raw, comptime bufSlot(root, "q_raw"));
+    try enc.setTensor(spec.q_gate, comptime bufSlot(root, "q_gate"));
+    try enc.setTensor(spec.k_raw, comptime bufSlot(root, "k_raw"));
+    try enc.setTensor(spec.v_raw, comptime bufSlot(root, "v_raw"));
+    try enc.setTensor(spec.qsa_qk_raw, comptime bufSlot(root, "qsa_qk_raw"));
+    try enc.setTensor(spec.qsa_k_raw, comptime bufSlot(root, "qsa_k_raw"));
+    try enc.setValue(graphs.QkviSplitParams, &p, comptime paramsSlot(root));
+    try enc.dispatchThreadgroups(grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
+// ── 8. HINT4L G16-U64 -> INT8 Load-Time Unpack ───────────────────────────────
+
+pub const Hint4lUnpackG16U64Spec = struct {
+    /// Packed 4-bit weights `[E, N, K / 2]` or `[total_rows, K / 2]` uint8, 8-byte aligned.
+    w_pack: qs.Tensor,
+    /// Packed 4-bit micro-scales `[E, N, K / 256]` or `[total_rows, K / 256]` uint64.
+    m_scales: qs.Tensor,
+    /// Output unpacked `[E, N, K]` or `[total_rows, K]` int8, 16-byte aligned.
+    q_out: qs.Tensor,
+    total_rows: u32,
+    k_dim: u32,
+};
+
+pub fn encodeHint4lUnpackG16U64(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Hint4lUnpackG16U64Spec,
+) DispatchError!DispatchResult {
+    if (spec.total_rows == 0 or spec.k_dim < 256 or (spec.k_dim % 256) != 0) return error.InvalidShape;
+    if (spec.w_pack.dtype != .uint8 or spec.m_scales.dtype != .uint64 or spec.q_out.dtype != .int8) return error.InvalidShape;
+    const rows_u64: u64 = spec.total_rows;
+    const k_u64: u64 = spec.k_dim;
+    if (spec.w_pack.elemCount() != rows_u64 * (k_u64 / 2) or
+        spec.m_scales.elemCount() != rows_u64 * (k_u64 / 256) or
+        spec.q_out.elemCount() != rows_u64 * k_u64)
+        return error.InvalidShape;
+    if ((spec.w_pack.byteOffset() & 7) != 0 or (spec.q_out.byteOffset() & 15) != 0) return error.InvalidShape;
+
+    const root = graphs.graph_qwen4_hint4l_unpack_g16_u64.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_hint4l_unpack_g16_u64_metal_fn,
+        .msl_source = fusion_gen.qwen4_hint4l_unpack_g16_u64_metal_msl,
+        .math_mode = fusion_gen.qwen4_hint4l_unpack_g16_u64_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
+    const p: graphs.Hint4lUnpackG16U64Params = .{
+        .total_rows = spec.total_rows,
+        .k_dim = spec.k_dim,
+    };
+    const total_chunks16: u64 = rows_u64 * (k_u64 / 16);
+    const grid_x: u32 = std.math.cast(u32, (total_chunks16 + 255) / 256) orelse return error.InvalidShape;
+    const grid = [3]u32{ grid_x, 1, 1 };
+    const tg = [3]u32{ 256, 1, 1 };
+    enc.setPipeline(pso);
+    try enc.setTensorReadOnly(spec.w_pack, comptime bufSlot(root, "w_pack"));
+    try enc.setTensorReadOnly(spec.m_scales, comptime bufSlot(root, "m_scales"));
+    try enc.setTensor(spec.q_out, comptime bufSlot(root, "q_out"));
+    try enc.setValue(graphs.Hint4lUnpackG16U64Params, &p, comptime paramsSlot(root));
     try enc.dispatchThreadgroups(grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }

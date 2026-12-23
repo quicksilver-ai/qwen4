@@ -78,6 +78,88 @@ struct MoeRouteSortCore {
         const qs_u32 sg = QS_HW_WARP_ID();
         const qs_u32 lane = QS_HW_LANE_ID();
         const qs_u32 tid = sg * 32u + lane;
+        const device qs_u32* inds = b.qs__op_r_inds;
+
+        // Small-count fast path (`total <= 128`, e.g. decode M=1..16): 1 simdgroup (TG=32),
+        // zero only `num_e` entries (256 u32s instead of 4,096 atomic u32s), zero atomics,
+        // parallel 32-lane SIMD prefix scan, and zero threadgroup_barrier.
+        if (total <= 128u) {
+            if (sg != 0u) return;
+            threadgroup qs_u32* tg_offs = reinterpret_cast<threadgroup qs_u32*>(smem);
+            for (qs_u32 e = lane; e < num_e; e += 32u) {
+                tg_offs[e] = 0u;
+            }
+            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+            // Pass 1: exact per-expert counts with zero atomics (coalesce duplicate lanes in-wave).
+            for (qs_u32 base = 0u; base < total; base += 32u) {
+                const qs_u32 idx = base + lane;
+                const qs_u32 my_ex = (idx < total) ? inds[idx] : 0xFFFFFFFFu;
+                const bool valid = (my_ex < num_e);
+                qs_u32 rank = 0u;
+                qs_u32 tot = 0u;
+                for (qs_u32 k = 0u; k < 32u; ++k) {
+                    const qs_u32 other = metal::simd_shuffle(my_ex, (ushort)k);
+                    if (valid && other == my_ex) {
+                        tot += 1u;
+                        if (k < lane) rank += 1u;
+                    }
+                }
+                if (valid && rank == 0u) {
+                    tg_offs[my_ex] += tot;
+                }
+                metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+            }
+
+            // Pass 2: 32-lane parallel SIMD exclusive/inclusive prefix scan -> expert_offsets.
+            if (lane == 0u) b.qs__op_expert_offsets[0u] = 0u;
+            qs_u32 running = 0u;
+            for (qs_u32 base = 0u; base < num_e; base += 32u) {
+                const qs_u32 e = base + lane;
+                const qs_u32 c = (e < num_e) ? tg_offs[e] : 0u;
+                const qs_u32 excl = metal::simd_prefix_exclusive_sum(c);
+                const qs_u32 incl = excl + c;
+                if (e < num_e) {
+                    tg_offs[e] = running + excl;
+                    b.qs__op_expert_offsets[e + 1u] = running + incl;
+                }
+                running += metal::simd_sum(c);
+            }
+            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+            // Pass 3: deterministic strictly-ascending scatter (zero atomics).
+            for (qs_u32 base = 0u; base < total; base += 32u) {
+                const qs_u32 idx = base + lane;
+                const qs_u32 my_ex = (idx < total) ? inds[idx] : 0xFFFFFFFFu;
+                const bool valid = (my_ex < num_e);
+                qs_u32 rank = 0u;
+                qs_u32 tot = 0u;
+                for (qs_u32 k = 0u; k < 32u; ++k) {
+                    const qs_u32 other = metal::simd_shuffle(my_ex, (ushort)k);
+                    if (valid && other == my_ex) {
+                        tot += 1u;
+                        if (k < lane) rank += 1u;
+                    }
+                }
+                const qs_u32 base_pos = valid ? tg_offs[my_ex] : 0u;
+                metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                if (valid && rank == 0u) {
+                    tg_offs[my_ex] = base_pos + tot;
+                }
+                metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+                if (valid) {
+                    typename Binding::Coord load_coord{};
+                    load_coord.col_idx = idx;
+                    const float sc = Binding::eval_in(b, p, load_coord);
+                    typename Binding::Coord store_coord{};
+                    store_coord.row_idx = base_pos + rank;
+                    store_coord.col_idx = idx / topk;
+                    (void)Binding::eval_store(sc, b, p, store_coord);
+                }
+            }
+            return;
+        }
 
         // 16 KiB per-simdgroup histogram/offset table (16x256 when E<=256, 8x512 when E<=512)
         // + 2,052 B expert prefix table = 18,448 B total TG SRAM.
@@ -99,7 +181,6 @@ struct MoeRouteSortCore {
         const qs_u32 s_hi = (sg < active_sgs && s_lo < total) ? metal::min(total, s_lo + per_sg) : s_lo;
 
         // Pass 1: per-simdgroup histogram across disjoint contiguous [s_lo, s_hi) ranges.
-        const device qs_u32* inds = b.qs__op_r_inds;
         if (sg < active_sgs) {
             const qs_u32 sg_base = sg * e_stride;
             for (qs_u32 idx = s_lo + lane; idx < s_hi; idx += 32u) {

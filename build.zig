@@ -15,6 +15,8 @@ const qwen4_model_kernel_units = [_][]const u8{
     "groups/qwen4_model/kernels/dflash2_target_tap.qkh.hpp",
     "groups/qwen4_model/kernels/moe_route_sort.qkh.hpp",
     "groups/qwen4_model/kernels/gdn_prep.qkh.hpp",
+    "groups/qwen4_model/kernels/qkvi_split.qkh.hpp",
+    "groups/qwen4_model/kernels/hint4l_unpack_g16_u64.qkh.hpp",
 };
 
 pub fn build(b: *std.Build) void {
@@ -23,8 +25,8 @@ pub fn build(b: *std.Build) void {
     const precompile_metal = b.option(
         bool,
         "precompile-metal",
-        "Pass through to Quicksilver AOT Metal precompiler (default: false)",
-    ) orelse false;
+        "Build-time AOT Metal precompilation for Quicksilver + qwen4 served kernels (default: true on macOS)",
+    ) orelse (target.result.os.tag == .macos);
     const only = b.option([]const u8, "filter", "Run only tests whose names contain this text");
     const filters: []const []const u8 = if (only) |f| b.dupeStrings(&.{f}) else &.{};
 
@@ -42,6 +44,7 @@ pub fn build(b: *std.Build) void {
         .@"precompile-metal" = precompile_metal,
     });
     const turbonax_nax_int8_mod = turbonax_dep.module("turbonax_nax_int8");
+    const turbonax_dense_int8_mod = turbonax_dep.module("turbonax_dense_int8");
     const turbonax_qsa_mod = turbonax_dep.module("turbonax_qsa");
     const turbonax_gdn_mod = turbonax_dep.module("turbonax_gdn");
     const turbonax_hc_mod = turbonax_dep.module("turbonax_hc");
@@ -110,6 +113,51 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    // ── Single-source build-time AOT `.metallib` covering ALL served qwen4 + turbonax kernels ──
+    // Reuse the exact target modules on native macOS hosts so there is zero duplicate dependency
+    // graph and 100% module identity across quicksilver, turbonax, turbonax_staging, and qwen4_model.
+    const aot_enabled = precompile_metal and target.query.isNative() and target.result.os.tag == .macos;
+    const served_capture_mod = b.createModule(.{
+        .root_source_file = b.path("src/served_capture_entry.zig"),
+        .target = if (aot_enabled) target else host_target,
+        .optimize = .ReleaseFast,
+        .imports = if (aot_enabled) &.{
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "turbonax", .module = turbonax_mod },
+            .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
+            .{ .name = "turbonax_dense_int8", .module = turbonax_dense_int8_mod },
+            .{ .name = "turbonax_qsa", .module = turbonax_qsa_mod },
+            .{ .name = "turbonax_gdn", .module = turbonax_gdn_mod },
+            .{ .name = "turbonax_hc", .module = turbonax_hc_mod },
+            .{ .name = "turbonax_quant", .module = turbonax_quant_mod },
+            .{ .name = "qwen4_model", .module = qwen4_model_mod },
+        } else &.{},
+    });
+    const aot_metallib_exe = b.addExecutable(.{
+        .name = "qwen4-aot-metallib",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/qwen4_aot_metallib.zig"),
+            .target = if (aot_enabled) target else host_target,
+            .optimize = .ReleaseFast,
+            .imports = if (aot_enabled) &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "served_capture", .module = served_capture_mod },
+            } else &.{
+                .{ .name = "quicksilver", .module = qs_host_dep.module("quicksilver") },
+            },
+        }),
+    });
+    const aot_cmd = b.addRunArtifact(aot_metallib_exe);
+    aot_cmd.setName("qwen4-aot-metallib");
+    const aot_out_dir = aot_cmd.addOutputDirectoryArg("qwen4_served_metallib");
+    if (!aot_enabled) aot_cmd.addArg("--disable");
+
+    const served_metallib_mod = b.createModule(.{
+        .root_source_file = aot_out_dir.path(b, "qwen4_served_metallib.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const qwen4_mod = b.addModule("qwen4", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -118,11 +166,13 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "turbonax", .module = turbonax_mod },
             .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
+            .{ .name = "turbonax_dense_int8", .module = turbonax_dense_int8_mod },
             .{ .name = "turbonax_qsa", .module = turbonax_qsa_mod },
             .{ .name = "turbonax_gdn", .module = turbonax_gdn_mod },
             .{ .name = "turbonax_hc", .module = turbonax_hc_mod },
             .{ .name = "turbonax_quant", .module = turbonax_quant_mod },
             .{ .name = "qwen4_model", .module = qwen4_model_mod },
+            .{ .name = "qwen4_served_metallib", .module = served_metallib_mod },
         },
     });
 
@@ -221,6 +271,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "quicksilver", .module = qs_mod },
                 .{ .name = "turbonax", .module = turbonax_mod },
                 .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
+                .{ .name = "turbonax_dense_int8", .module = turbonax_dense_int8_mod },
                 .{ .name = "turbonax_qsa", .module = turbonax_qsa_mod },
                 .{ .name = "turbonax_gdn", .module = turbonax_gdn_mod },
                 .{ .name = "turbonax_hc", .module = turbonax_hc_mod },

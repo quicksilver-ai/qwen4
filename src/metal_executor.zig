@@ -30,6 +30,44 @@ const telemetry_mod = @import("shared/call_telemetry.zig");
 const ple_hash = @import("shared/ple_hash.zig");
 const quickweights = @import("shared/quickweights.zig");
 const spec_tree = @import("shared/spec_tree.zig");
+const served_capture = @import("shared/served_capture.zig");
+pub const served_aot = @import("qwen4_served_metallib");
+
+fn runtimeCompileCount(dev: qs.Device) u64 {
+    if (@hasDecl(qs.Device, "runtimeCompileCount")) {
+        return dev.runtimeCompileCount();
+    }
+    return 0;
+}
+
+fn logRuntimeCompiles(dev: qs.Device, since: u64, phase: []const u8) u64 {
+    const now = runtimeCompileCount(dev);
+    if (now > since and @hasDecl(qs.Device, "runtimeCompileName")) {
+        var buf: [128]u8 = undefined;
+        var idx: u64 = since;
+        while (idx < now) : (idx += 1) {
+            const name = dev.runtimeCompileName(idx, &buf);
+            std.log.err(
+                "qwen4[{s}]: unexpected runtime MSL JIT compile #{d}: fn={s}",
+                .{ phase, idx + 1, name },
+            );
+        }
+    }
+    return now;
+}
+
+/// Registers the build-time AOT `.metallib` archive(s) (`qwen4_served.metallib`) and manifests
+/// on `dev` so all served `qwen4` + `turbonax` kernels load from the shared `MTLLibrary`.
+pub fn registerServedMetallib(dev: qs.Device) qs.Error!void {
+    if (!served_aot.enabled) return;
+    if (@hasDecl(qs, "PrecompiledEntry") and @hasDecl(qs.Device, "registerPrecompiledLibrary")) {
+        for (served_aot.archives) |arch| {
+            if (arch.metallib.len == 0 or arch.manifest.len == 0) continue;
+            const entries: []const qs.PrecompiledEntry = @ptrCast(arch.manifest);
+            try dev.registerPrecompiledLibrary(arch.metallib, entries);
+        }
+    }
+}
 
 pub const SlotGpuState = forward_dataflow.SlotDataflowState;
 
@@ -75,12 +113,14 @@ pub const MetalExecutor = struct {
     max_concurrent: u32,
     ctx: qs.Context,
     weights_arena: qs.Arena,
+    hint4l_i8_arena: ?qs.Arena = null,
     ple_arena: ?qs.Arena = null,
     state_arena: qs.Arena,
     scratch_arena: qs.Arena,
     weights: model_weights.LoadedQwen4Weights,
     slot_states: []SlotGpuState,
     last_receipt: ?gpu_step.StepReceipt = null,
+    last_runtime_compile_count: u64 = 0,
 
     /// Returns true if `model_dir` contains either `model.safetensors` or `model.safetensors.index.json`.
     pub fn hasSafetensorsWeights(allocator: Allocator, model_dir: []const u8) bool {
@@ -113,6 +153,12 @@ pub const MetalExecutor = struct {
         if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) {
             return error.MetalNaxUnavailable;
         }
+        try registerServedMetallib(ctx.dev);
+        const rt_before_load = runtimeCompileCount(ctx.dev);
+        _ = served_capture.warmServedPipelines(allocator, &ctx, active_route) catch |err| {
+            std.log.warn("qwen4: served pipeline load-time creation skipped ({s})", .{@errorName(err)});
+        };
+        const rt_after_load = logRuntimeCompiles(ctx.dev, rt_before_load, "load");
 
         var idx = try ckpt.indexCheckpointDir(allocator, model_dir);
         defer idx.deinit();
@@ -124,14 +170,84 @@ pub const MetalExecutor = struct {
             (@as(u64, cfg.num_hidden_layers) * 2 + 1) * (2048 * 4 * 256 + 2048 * 4 * 4 + 8192 * 4 * 2 + 4 * 4096)
         else
             0;
+        // Exact extra weight-arena bytes for untransposed `[E, N, K/256]` coop MoE scales (`gu_s_enb`/`dn_s_enb`).
+        const moe_enb_extra_bytes: u64 = if (active_route == .hint8)
+            @as(u64, cfg.num_hidden_layers) * @as(u64, cfg.num_experts) *
+                (@as(u64, 2) * @as(u64, cfg.moe_intermediate_size) * @max(@as(u64, cfg.hidden_size) / 256, 1) +
+                    @as(u64, cfg.hidden_size) * @max(@as(u64, cfg.moe_intermediate_size) / 256, 1)) * 4
+        else
+            0;
         // Include 256 MiB headroom for in-arena router [E,K]->[K,E] transposes, GDN joined projections, and f32/bf16 casts.
-        const w_arena_bytes = alignUp(raw_w_bytes + sigtab_bytes + hc_jhs_extra_bytes + @as(u64, idx.tensors.count() + 16) * 4096 + 256 * 1024 * 1024, 4096);
+        const w_arena_bytes = alignUp(raw_w_bytes + sigtab_bytes + hc_jhs_extra_bytes + moe_enb_extra_bytes + @as(u64, idx.tensors.count() + 16) * 4096 + 256 * 1024 * 1024, 4096);
 
         var weights_arena = try ctx.createArena(@intCast(w_arena_bytes));
         errdefer weights_arena.deinit();
 
         var weights = try model_weights.loadModelWeights(allocator, &weights_arena, &idx, cfg, active_route);
         errdefer weights.deinit();
+
+        // Load-time GPU unpack of `.hint4l` MoE expert weights -> resident INT8 (`gu_w_i8`, `dn_w_i8`)
+        // so prefill runs `#52` Coop B256 Stage 1 + Stage 2 with 0.0 ms unpack overhead per request.
+        // Enabled when the device has >= 64 GiB recommended working set (e.g. M5 Ultra 512 GiB) or
+        // the unpacked footprint is <= 64 MiB (compact test fixtures), while honoring `memory_budget_bytes`.
+        var hint4l_i8_arena_opt: ?qs.Arena = null;
+        errdefer if (hint4l_i8_arena_opt) |*ha| ha.deinit();
+        if (active_route == .hint8 and cfg.hidden_size == 2048 and cfg.moe_intermediate_size == 512 and cfg.num_experts == 256) {
+            var unpack_bytes: u64 = 0;
+            for (weights.layers) |lw| {
+                switch (lw.moe.experts) {
+                    .hint4l => |e| {
+                        unpack_bytes += alignUp(@as(u64, @intCast(e.gu_w.shape[0])) * @as(u64, @intCast(e.gu_w.shape[1])) * @as(u64, @intCast(e.gu_w.shape[2])) * 2, 4096);
+                        unpack_bytes += alignUp(@as(u64, @intCast(e.dn_w.shape[0])) * @as(u64, @intCast(e.dn_w.shape[1])) * @as(u64, @intCast(e.dn_w.shape[2])) * 2, 4096);
+                    },
+                    else => {},
+                }
+            }
+            const allow_unpack = unpack_bytes > 0 and
+                (ctx.dev.info.recommended_working_set_bytes >= 64 * 1024 * 1024 * 1024 or unpack_bytes <= 64 * 1024 * 1024) and
+                (memory_budget_bytes == 0 or w_arena_bytes + unpack_bytes + 8 * 1024 * 1024 * 1024 <= memory_budget_bytes);
+            if (allow_unpack) {
+                var ha = try ctx.createArena(@intCast(alignUp(unpack_bytes + 4 * 1024 * 1024, 4096)));
+                errdefer ha.deinit();
+                var up_cb = try ctx.beginCommandBuffer(false);
+                errdefer up_cb.release();
+                var up_enc = try up_cb.beginComputeConcurrent();
+                for (weights.layers) |*lw| {
+                    switch (lw.moe.experts) {
+                        .hint4l => |*e| {
+                            const e_dim = e.gu_w.shape[0];
+                            const gu_n = e.gu_w.shape[1];
+                            const gu_k = e.gu_w.shape[2] * 2;
+                            const dn_n = e.dn_w.shape[1];
+                            const dn_k = e.dn_w.shape[2] * 2;
+                            const gu_i8 = try ha.allocTensor(&.{ e_dim, gu_n, gu_k }, .int8);
+                            const dn_i8 = try ha.allocTensor(&.{ e_dim, dn_n, dn_k }, .int8);
+                            _ = try qwen4_model.dispatch.encodeHint4lUnpackG16U64(ctx.dev, &ctx.pipelines, &up_enc, .{
+                                .w_pack = e.gu_w,
+                                .m_scales = e.gu_m,
+                                .q_out = gu_i8,
+                                .total_rows = @intCast(@as(i64, e_dim) * @as(i64, gu_n)),
+                                .k_dim = @intCast(gu_k),
+                            });
+                            _ = try qwen4_model.dispatch.encodeHint4lUnpackG16U64(ctx.dev, &ctx.pipelines, &up_enc, .{
+                                .w_pack = e.dn_w,
+                                .m_scales = e.dn_m,
+                                .q_out = dn_i8,
+                                .total_rows = @intCast(@as(i64, e_dim) * @as(i64, dn_n)),
+                                .k_dim = @intCast(dn_k),
+                            });
+                            e.gu_w_i8 = gu_i8;
+                            e.dn_w_i8 = dn_i8;
+                            weights.resident_bytes += gu_i8.nbytes() + dn_i8.nbytes();
+                        },
+                        else => {},
+                    }
+                }
+                up_enc.end();
+                _ = try up_cb.commitAndWait();
+                hint4l_i8_arena_opt = ha;
+            }
+        }
 
         // Load-time GPU pre-quantization of MoE routers & H=256 rotation of shared_expert_gate
         // via `#49` `turbonax_quant` (1 startup CB, ~2 ms) for `#45` `encodeMoeRouterTopkGatePrefillI8`.
@@ -322,7 +438,8 @@ pub const MetalExecutor = struct {
             ple_n_heads,
         );
         const ple_arena_bytes: u64 = if (ple_arena_opt) |pa| pa.capacity() else 0;
-        const total_gpu_bytes: u64 = w_arena_bytes + ple_arena_bytes + total_state_bytes + scratch_bytes;
+        const hint4l_i8_bytes: u64 = if (hint4l_i8_arena_opt) |ha| ha.capacity() else 0;
+        const total_gpu_bytes: u64 = w_arena_bytes + hint4l_i8_bytes + ple_arena_bytes + total_state_bytes + scratch_bytes;
         if (memory_budget_bytes > 0 and total_gpu_bytes > memory_budget_bytes) {
             std.log.err(
                 "qwen4: memory budget exceeded for ctx={d} chunk={d}: needed={d} bytes (weights={d} ple={d} state={d} scratch={d}) > budget={d} bytes",
@@ -411,14 +528,12 @@ pub const MetalExecutor = struct {
                 @memset(cs.hostSlice(u16).?, 0);
             }
             for (kvk_arr, kvv_arr, qsa_arr, qsa_tail_arr) |*kc, *vc, *kp, *kt| {
+                // KV/QSA caches are strictly indexed up to `kv_pos` / `qsa_nb_cached` / `qsa_k_tail_lens`;
+                // do not zero the 640 MB tail at startup or slot reset (proven by NaN-tail parity test).
                 kc.* = try state_arena.allocTensor(&.{ 1, @intCast(cfg.num_key_value_heads), @intCast(kv_cap), @intCast(cfg.head_dim) }, .bfloat16);
                 vc.* = try state_arena.allocTensor(&.{ 1, @intCast(cfg.num_key_value_heads), @intCast(kv_cap), @intCast(cfg.head_dim) }, .bfloat16);
                 kp.* = try state_arena.allocTensor(&.{ @intCast(qsa_pool_blocks), @intCast(qsa_hd) }, .bfloat16);
                 kt.* = try state_arena.allocTensor(&.{ @intCast(qsa_blk_sz), @intCast(qsa_hd) }, .bfloat16);
-                @memset(kc.hostSlice(u16).?, 0);
-                @memset(vc.hostSlice(u16).?, 0);
-                @memset(kp.hostSlice(u16).?, 0);
-                @memset(kt.hostSlice(u16).?, 0);
             }
             var ple_cs: ?qs.Tensor = null;
             if (has_ple_layer) {
@@ -443,10 +558,13 @@ pub const MetalExecutor = struct {
                 .ple_prev_toks = @splat(0),
                 .ple_prev_valid = false,
                 .kv_pos = 0,
+                .dirty = false,
                 .logits_f32 = logits_t,
             };
             init_slots = si + 1;
         }
+
+        const rt_after_init = logRuntimeCompiles(ctx.dev, rt_after_load, "init");
 
         return .{
             .allocator = allocator,
@@ -457,11 +575,13 @@ pub const MetalExecutor = struct {
             .max_concurrent = max_concurrent,
             .ctx = ctx,
             .weights_arena = weights_arena,
+            .hint4l_i8_arena = hint4l_i8_arena_opt,
             .ple_arena = ple_arena_opt,
             .state_arena = state_arena,
             .scratch_arena = scratch_arena,
             .weights = weights,
             .slot_states = slot_states,
+            .last_runtime_compile_count = rt_after_init,
         };
     }
 
@@ -481,6 +601,7 @@ pub const MetalExecutor = struct {
         self.scratch_arena.deinit();
         self.state_arena.deinit();
         if (self.ple_arena) |*pa| pa.deinit();
+        if (self.hint4l_i8_arena) |*ha| ha.deinit();
         self.weights_arena.deinit();
         self.ctx.deinit();
     }
@@ -488,12 +609,12 @@ pub const MetalExecutor = struct {
     pub fn resetSlotState(self: *MetalExecutor, slot: u32) void {
         if (slot >= self.slot_states.len) return;
         const sl = &self.slot_states[slot];
+        if (!sl.dirty and sl.kv_pos == 0) return;
         for (sl.gdn_states) |st| @memset(st.raw.hostSlice(f32).?, 0.0);
         for (sl.gdn_conv_states) |cs| @memset(cs.hostSlice(u16).?, 0);
-        for (sl.kv_k_caches) |kc| @memset(kc.hostSlice(u16).?, 0);
-        for (sl.kv_v_caches) |vc| @memset(vc.hostSlice(u16).?, 0);
-        for (sl.qsa_k_pools) |kp| @memset(kp.hostSlice(u16).?, 0);
-        for (sl.qsa_k_raw_tails) |kt| @memset(kt.hostSlice(u16).?, 0);
+        // KV caches (`kv_k_caches`, `kv_v_caches`) and QSA pools/tails (`qsa_k_pools`, `qsa_k_raw_tails`)
+        // are never read past `kv_pos` / `qsa_nb_cached` / `qsa_k_tail_lens`, so skipping the 640 MB
+        // zero-fill avoids multi-millisecond host memset stalls on every request.
         @memset(sl.qsa_k_tail_lens, 0);
         @memset(sl.qsa_nb_cached, 0);
         if (sl.ple_conv_state) |pcs| @memset(pcs.hostSlice(u16).?, 0);
@@ -502,6 +623,7 @@ pub const MetalExecutor = struct {
         sl.ple_prev_valid = false;
         @memset(sl.logits_f32.hostSlice(f32).?, 0.0);
         sl.kv_pos = 0;
+        sl.dirty = false;
     }
 
     pub fn rewindSlotState(self: *MetalExecutor, slot: u32, new_len: u32) void {
@@ -575,6 +697,7 @@ pub const MetalExecutor = struct {
         if (@as(u64, self.slot_states[slot].kv_pos) + @as(u64, tokens.len) > @as(u64, self.context_window)) {
             return error.ContextOverflow;
         }
+        self.slot_states[slot].dirty = true;
 
         const split = planPrefillSplit(regime, emit_logits, tokens.len);
         if (split.tail_decode_one) {
@@ -615,6 +738,7 @@ pub const MetalExecutor = struct {
                 telemetry,
             );
             self.last_receipt = rcpt;
+            self.last_runtime_compile_count = logRuntimeCompiles(self.ctx.dev, self.last_runtime_compile_count, "prefill");
             return rcpt;
         }
 
@@ -659,6 +783,7 @@ pub const MetalExecutor = struct {
             telemetry,
         );
         self.last_receipt = rcpt;
+        self.last_runtime_compile_count = logRuntimeCompiles(self.ctx.dev, self.last_runtime_compile_count, @tagName(regime));
         return rcpt;
     }
 

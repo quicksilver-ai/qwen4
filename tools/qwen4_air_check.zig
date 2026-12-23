@@ -49,6 +49,10 @@ const EXPECTED_SHADERS = [_]ShaderSpec{
     // GDN pre-recurrence preparation (2 graphs)
     .{ .graph_id = "qwen4_gdn_conv_qk_norm_bf16" },
     .{ .graph_id = "qwen4_gdn_decay_beta_bf16" },
+    // Single-pass vectorized joined Q/K/V/IdxQK split (1 graph)
+    .{ .graph_id = "qwen4_qkvi_split_bf16" },
+    // Load-time HINT4L G16-U64 -> INT8 unpack (1 graph)
+    .{ .graph_id = "qwen4_hint4l_unpack_g16_u64" },
 };
 
 const MetalToolchain = struct {

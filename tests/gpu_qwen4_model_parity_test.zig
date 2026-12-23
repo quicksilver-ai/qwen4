@@ -1368,9 +1368,9 @@ test "qwen4_model live GPU parity: MoeRouteSortCore (bf16 & f32) + GdnPrepCore (
         }
     }
 
-    // 1b. Large-M MoeRouteSortCore (`M=2048, TOPK=8, E=256`, `P=16384` across all 16 simdgroups
-    //     + heavy same-warp collisions + non-aligned tail `M=333, TOPK=8, E=256`): 100% bit-exact CSR.
-    for ([_]u32{ 333, 2048 }) |LM| {
+    // 1b. Small-M fast path (`M=1,4,16`, `P=8,32,128` -> 1-SG zero-atomic TG=32) + boundary (`M=17`, `P=136`)
+    //     + Large-M (`M=333,2048`, `P=2664,16384` -> 16-SG TG=512) with heavy collisions: 100% bit-exact CSR.
+    for ([_]u32{ 1, 4, 16, 17, 333, 2048 }) |LM| {
         const LTOPK: u32 = 8;
         const LE: u32 = 256;
         const LTA: u32 = LM * LTOPK;
@@ -2925,4 +2925,310 @@ test "qwen4 MoE Stage-2 DET_I32=2 vs bounded det5 overflow: >262144 Q22 overflow
     std.debug.print("[qwen4 DET_I32=2 vs det5 overflow] PASS det5(ovf_cnt={d},ht_stat={d})->NaN; det_i32=2(ovf={d})->{d:.2} exact\n", .{
         ovf_cnt, ht_stat, y_ovf_d2.hostSlice(u32).?[0], bf16ToF32(d2_out[0]),
     });
+}
+
+test "qwen4 Stage 2: QkviSplitCore 0-ULP bit-exact parity across M=1,7,137" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
+
+    var arena = try ctx.createArena(32 * 1024 * 1024);
+    defer arena.deinit();
+
+    for ([_]u32{ 1, 7, 137 }) |m_u32| {
+        try arena.reset();
+        const m: i32 = @intCast(m_u32);
+        const qkvi = try arena.allocTensor(&.{ m, 9856 }, .bfloat16);
+        const q_raw = try arena.allocTensor(&.{ m, 16, 256 }, .bfloat16);
+        const q_gate = try arena.allocTensor(&.{ m, 16, 256 }, .bfloat16);
+        const k_raw = try arena.allocTensor(&.{ m, 2, 256 }, .bfloat16);
+        const v_raw = try arena.allocTensor(&.{ m, 2, 256 }, .bfloat16);
+        const qsa_qk = try arena.allocTensor(&.{ m, 640 }, .bfloat16);
+        const qsa_k = try arena.allocTensor(&.{ m, 128 }, .bfloat16);
+
+        const src = qkvi.hostSlice(u16).?;
+        for (0..m_u32) |r| {
+            for (0..9856) |c| {
+                // Deterministic non-repeating bit pattern per (row, col)
+                src[r * 9856 + c] = @truncate((r * 9857 + c * 31 + 17) ^ 0x3C00);
+            }
+        }
+        @memset(q_raw.hostSlice(u16).?, 0);
+        @memset(q_gate.hostSlice(u16).?, 0);
+        @memset(k_raw.hostSlice(u16).?, 0);
+        @memset(v_raw.hostSlice(u16).?, 0);
+        @memset(qsa_qk.hostSlice(u16).?, 0);
+        @memset(qsa_k.hostSlice(u16).?, 0);
+
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginComputeConcurrent();
+        _ = try qwen4_model.dispatch.encodeQkviSplit(ctx.dev, &ctx.pipelines, &enc, .{
+            .qkvi = qkvi,
+            .q_raw = q_raw,
+            .q_gate = q_gate,
+            .k_raw = k_raw,
+            .v_raw = v_raw,
+            .qsa_qk_raw = qsa_qk,
+            .qsa_k_raw = qsa_k,
+            .m_rows = m_u32,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const qr_s = q_raw.hostSlice(u16).?;
+        const qg_s = q_gate.hostSlice(u16).?;
+        const kr_s = k_raw.hostSlice(u16).?;
+        const vr_s = v_raw.hostSlice(u16).?;
+        const qk_s = qsa_qk.hostSlice(u16).?;
+        const sk_s = qsa_k.hostSlice(u16).?;
+
+        for (0..m_u32) |r| {
+            const row = src[r * 9856 .. (r + 1) * 9856];
+            for (0..16) |h_i| {
+                for (0..256) |d_i| {
+                    try std.testing.expectEqual(row[(h_i * 2) * 256 + d_i], qr_s[(r * 16 + h_i) * 256 + d_i]);
+                    try std.testing.expectEqual(row[(h_i * 2 + 1) * 256 + d_i], qg_s[(r * 16 + h_i) * 256 + d_i]);
+                }
+            }
+            for (0..512) |c| {
+                try std.testing.expectEqual(row[8192 + c], kr_s[r * 512 + c]);
+                try std.testing.expectEqual(row[8704 + c], vr_s[r * 512 + c]);
+            }
+            for (0..640) |c| {
+                try std.testing.expectEqual(row[9216 + c], qk_s[r * 640 + c]);
+            }
+            for (0..128) |c| {
+                try std.testing.expectEqual(row[9728 + c], sk_s[r * 128 + c]);
+            }
+        }
+    }
+    std.debug.print("[qwen4 Stage 2 QkviSplitCore 0-ULP parity] PASS M=1,7,137\n", .{});
+}
+
+test "qwen4 Stage 2: NaN-poisoned unused KV/QSA caches produce bit-exact logits on prefill (>2048 QSA) and decode" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    var fx_clean = try TinyQwen4Fixture.init(&ctx, std.testing.allocator);
+    defer fx_clean.deinit(std.testing.allocator);
+
+    var fx_nan = try TinyQwen4Fixture.init(&ctx, std.testing.allocator);
+    defer fx_nan.deinit(std.testing.allocator);
+
+    // Poison 100% of KV caches, QSA K-pools, and QSA raw tails with BF16 quiet NaN (0x7FC0).
+    // Skipping the 640 MB KV memset in `resetSlotState` is only safe if zero unused tail slots
+    // are ever read during dense SDPA, sparse QSA (>2048), or decode steps.
+    const BF16_QNAN: u16 = 0x7FC0;
+    for (fx_nan.slot.kv_k_caches) |kc| @memset(kc.hostSlice(u16).?, BF16_QNAN);
+    for (fx_nan.slot.kv_v_caches) |vc| @memset(vc.hostSlice(u16).?, BF16_QNAN);
+    for (fx_nan.slot.qsa_k_pools) |kp| @memset(kp.hostSlice(u16).?, BF16_QNAN);
+    for (fx_nan.slot.qsa_k_raw_tails) |kt| @memset(kt.hostSlice(u16).?, BF16_QNAN);
+
+    // Multi-chunk prefill crossing QSA sparse budget (2048) with uneven final chunk: 2317 tokens.
+    const prompt_len: usize = 4 * 512 + 269;
+    const prompt = try std.testing.allocator.alloc(u32, prompt_len);
+    defer std.testing.allocator.free(prompt);
+    for (prompt, 0..) |*t, i| t.* = @intCast((i * 19 + 3) % 512);
+
+    var tel_clean: qwen4.call_telemetry.CallTelemetry = .{};
+    var tel_nan: qwen4.call_telemetry.CallTelemetry = .{};
+    var pos: usize = 0;
+    while (pos < prompt.len) {
+        const end = @min(pos + 512, prompt.len);
+        const is_last = (end == prompt.len);
+        _ = try qwen4.routes.forward_dataflow.executeForwardStep(
+            &ctx,
+            &fx_clean.scratch_arena,
+            &fx_clean.weights,
+            fx_clean.cfg,
+            .hint8,
+            .prefill,
+            prompt[pos..end],
+            &fx_clean.slot,
+            is_last,
+            null,
+            null,
+            &tel_clean,
+        );
+        _ = try qwen4.routes.forward_dataflow.executeForwardStep(
+            &ctx,
+            &fx_nan.scratch_arena,
+            &fx_nan.weights,
+            fx_nan.cfg,
+            .hint8,
+            .prefill,
+            prompt[pos..end],
+            &fx_nan.slot,
+            is_last,
+            null,
+            null,
+            &tel_nan,
+        );
+        pos = end;
+    }
+
+    const pf_clean = fx_clean.slot.logits_f32.hostSlice(f32).?[0..512];
+    const pf_nan = fx_nan.slot.logits_f32.hostSlice(f32).?[0..512];
+    for (pf_clean, pf_nan) |a, b| {
+        try std.testing.expect(std.math.isFinite(a));
+        try std.testing.expectEqual(@as(u32, @bitCast(a)), @as(u32, @bitCast(b)));
+    }
+
+    // Sparse QSA decode step (m = 1, kv_pos = 2317) while unused KV/QSA tail remains NaN-poisoned.
+    const tok = [_]u32{fx_clean.argmaxLastLogits(512)};
+    _ = try qwen4.routes.forward_dataflow.executeForwardStep(
+        &ctx,
+        &fx_clean.scratch_arena,
+        &fx_clean.weights,
+        fx_clean.cfg,
+        .hint8,
+        .decode_batch,
+        &tok,
+        &fx_clean.slot,
+        true,
+        null,
+        null,
+        &tel_clean,
+    );
+    _ = try qwen4.routes.forward_dataflow.executeForwardStep(
+        &ctx,
+        &fx_nan.scratch_arena,
+        &fx_nan.weights,
+        fx_nan.cfg,
+        .hint8,
+        .decode_batch,
+        &tok,
+        &fx_nan.slot,
+        true,
+        null,
+        null,
+        &tel_nan,
+    );
+
+    const dec_clean = fx_clean.slot.logits_f32.hostSlice(f32).?[0..512];
+    const dec_nan = fx_nan.slot.logits_f32.hostSlice(f32).?[0..512];
+    for (dec_clean, dec_nan) |a, b| {
+        try std.testing.expect(std.math.isFinite(a));
+        try std.testing.expectEqual(@as(u32, @bitCast(a)), @as(u32, @bitCast(b)));
+    }
+    std.debug.print("[qwen4 Stage 2 NaN-poisoned KV/QSA tail parity] PASS bit-exact prefill+decode kv_pos={d}\n", .{fx_nan.slot.kv_pos});
+}
+
+test "qwen4 Stage 2: AOT qwen4_served.metallib covers all served kernels with zero runtime JIT compiles" {
+    const aot = qwen4.metal_executor.served_aot;
+    try std.testing.expect(aot.enabled);
+    try std.testing.expect(aot.unit_count >= 100);
+    try std.testing.expect(aot.archives.len >= 1);
+    for (aot.archives) |arch| {
+        try std.testing.expect(std.mem.startsWith(u8, arch.metallib, "MTLB"));
+        try std.testing.expect(arch.manifest.len > 0);
+    }
+
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    try qwen4.metal_executor.registerServedMetallib(ctx.dev);
+    const rt_before: u64 = if (@hasDecl(qs.Device, "runtimeCompileCount")) ctx.dev.runtimeCompileCount() else 0;
+    const w_h8 = try qwen4.served_capture.warmServedPipelines(std.testing.allocator, &ctx, .hint8);
+    const w_o4 = try qwen4.served_capture.warmServedPipelines(std.testing.allocator, &ctx, .oq4e);
+    try std.testing.expect(w_h8 > 0 and w_o4 > 0);
+
+    if (@hasDecl(qs.Device, "runtimeCompileCount")) {
+        const rt_after = ctx.dev.runtimeCompileCount();
+        if (rt_after != rt_before) {
+            var buf: [128]u8 = undefined;
+            var idx: u64 = rt_before;
+            while (idx < rt_after) : (idx += 1) {
+                std.debug.print(
+                    "FAIL: served kernel missed AOT metallib and triggered runtime JIT #{d}: fn={s}\n",
+                    .{ idx + 1, ctx.dev.runtimeCompileName(idx, &buf) },
+                );
+            }
+            return error.UnexpectedRuntimeJitCompile;
+        }
+    }
+    std.debug.print(
+        "[qwen4 Stage 2 AOT served metallib] PASS units={d} archives={d} warmed_h8={d} warmed_oq4e={d}\n",
+        .{ aot.unit_count, aot.archives.len, w_h8, w_o4 },
+    );
+}
+
+test "qwen4 Stage 2: Hint4lUnpackG16U64Core 0-ULP GPU parity vs exact HINT4_LUT_G16" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const LUT: [256]i8 = .{
+        -36,  -27, -21, -16, -12, -9,  -5,  -2,  2,   5,   9,   12,  16,  21,  27,  36,
+        -42,  -32, -25, -19, -14, -10, -6,  -2,  2,   6,   10,  14,  19,  25,  32,  42,
+        -48,  -36, -28, -22, -16, -11, -7,  -2,  2,   7,   11,  16,  22,  28,  36,  48,
+        -54,  -41, -32, -25, -19, -13, -8,  -3,  3,   8,   13,  19,  25,  32,  41,  54,
+        -60,  -45, -35, -28, -21, -14, -9,  -3,  3,   9,   14,  21,  28,  35,  45,  60,
+        -66,  -50, -39, -30, -23, -16, -9,  -3,  3,   9,   16,  23,  30,  39,  50,  66,
+        -72,  -55, -43, -33, -25, -17, -10, -3,  3,   10,  17,  25,  33,  43,  55,  72,
+        -78,  -59, -46, -36, -27, -19, -11, -4,  4,   11,  19,  27,  36,  46,  59,  78,
+        -83,  -64, -50, -39, -29, -20, -12, -4,  4,   12,  20,  29,  39,  50,  64,  83,
+        -90,  -68, -54, -42, -31, -22, -13, -4,  4,   13,  22,  31,  42,  54,  68,  90,
+        -100, -71, -57, -44, -33, -23, -14, -5,  5,   14,  23,  33,  44,  57,  71,  100,
+        -94,  -78, -61, -47, -35, -25, -15, -5,  5,   15,  25,  35,  47,  61,  78,  94,
+        -110, -76, -64, -50, -37, -26, -15, -5,  5,   15,  26,  37,  50,  64,  76,  110,
+        -104, -84, -68, -53, -40, -28, -16, -5,  5,   16,  28,  40,  53,  68,  84,  104,
+        -117, -88, -73, -56, -42, -29, -17, -6,  6,   17,  29,  42,  56,  73,  88,  117,
+        -127, -91, -75, -58, -44, -31, -18, -6,  6,   18,  31,  44,  58,  75,  91,  127,
+    };
+
+    var arena = try ctx.createArena(16 * 1024 * 1024);
+    defer arena.deinit();
+
+    for ([_]struct { rows: u32, k: u32 }{
+        .{ .rows = 37, .k = 512 },
+        .{ .rows = 19, .k = 2048 },
+    }) |tc| {
+        try arena.reset();
+        const w_pack = try arena.allocTensor(&.{ @intCast(tc.rows), @intCast(tc.k / 2) }, .uint8);
+        const m_scales = try arena.allocTensor(&.{ @intCast(tc.rows), @intCast(tc.k / 256) }, .uint64);
+        const q_out = try arena.allocTensor(&.{ @intCast(tc.rows), @intCast(tc.k) }, .int8);
+
+        var rng = std.Random.DefaultPrng.init(0x41A7_4100 + tc.k);
+        const r = rng.random();
+        const wp = w_pack.hostSlice(u8).?;
+        const ms = m_scales.hostSlice(u64).?;
+        for (wp, 0..) |*b, i| b.* = if (i < 256) @intCast(i) else r.int(u8);
+        for (ms, 0..) |*m, i| m.* = if (i == 0) 0xFEDCBA9876543210 else r.int(u64);
+        @memset(q_out.hostSlice(i8).?, 0);
+
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginComputeConcurrent();
+        _ = try qwen4_model.dispatch.encodeHint4lUnpackG16U64(ctx.dev, &ctx.pipelines, &enc, .{
+            .w_pack = w_pack,
+            .m_scales = m_scales,
+            .q_out = q_out,
+            .total_rows = tc.rows,
+            .k_dim = tc.k,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const got = q_out.hostSlice(i8).?;
+        const ng: usize = tc.k / 256;
+        for (0..tc.rows) |row| {
+            for (0..ng) |blk| {
+                const mword = ms[row * ng + blk];
+                for (0..16) |g| {
+                    const sc4: usize = @intCast((mword >> @intCast(g * 4)) & 0xF);
+                    const base_k = blk * 256 + g * 16;
+                    for (0..8) |bi| {
+                        const packed_byte = wp[row * (tc.k / 2) + base_k / 2 + bi];
+                        const lo = LUT[sc4 * 16 + (packed_byte & 0xF)];
+                        const hi = LUT[sc4 * 16 + (packed_byte >> 4)];
+                        try std.testing.expectEqual(lo, got[row * tc.k + base_k + bi * 2]);
+                        try std.testing.expectEqual(hi, got[row * tc.k + base_k + bi * 2 + 1]);
+                    }
+                }
+            }
+        }
+    }
+    std.debug.print("[qwen4 Stage 2 Hint4lUnpackG16U64Core 0-ULP parity] PASS K=512,2048\n", .{});
 }

@@ -16,6 +16,7 @@ const MODEL_KERNEL_UNITS = [_][]const u8{
     "groups/qwen4_model/kernels/dflash2_target_tap.qkh.hpp",
     "groups/qwen4_model/kernels/moe_route_sort.qkh.hpp",
     "groups/qwen4_model/kernels/gdn_prep.qkh.hpp",
+    "groups/qwen4_model/kernels/qkvi_split.qkh.hpp",
 };
 
 fn auditCoresInSource(src: []const u8) !usize {
@@ -70,7 +71,7 @@ test "qwen4_model: 100% of model kernel cores invoke real Binding:: hooks and ha
         try testing.expect(n > 0);
         total_cores += n;
     }
-    try testing.expectEqual(@as(usize, 8), total_cores); // PleGatherCore, PleGateSigCore, Dflash2DynConvCore, Dflash2DynConvRmsNormCore, Dflash2TargetTapCore, MoeRouteSortCore, GdnConvQkNormCore, GdnDecayBetaCore
+    try testing.expectEqual(@as(usize, 9), total_cores); // PleGatherCore, PleGateSigCore, Dflash2DynConvCore, Dflash2DynConvRmsNormCore, Dflash2TargetTapCore, MoeRouteSortCore, GdnConvQkNormCore, GdnDecayBetaCore, QkviSplitCore
 }
 
 test "qwen4_model: red-first mutant catches stub core omitting Binding::" {

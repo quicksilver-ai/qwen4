@@ -10,6 +10,7 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const turbonax = @import("turbonax");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
+const turbonax_dense_int8 = @import("turbonax_dense_int8");
 const turbonax_quant = @import("turbonax_quant");
 const model_weights = @import("model_weights.zig");
 
@@ -18,6 +19,7 @@ pub const DispatchError = qs.Error ||
     turbonax.nax_bf16.q4_row_inv.DispatchError ||
     turbonax.nax_int8.dispatch.DispatchError ||
     turbonax_nax_int8.DispatchError ||
+    turbonax_dense_int8.common.DispatchError ||
     turbonax_quant.common.DispatchError ||
     turbonax.qwen4.int8.DispatchError ||
     error{
@@ -57,17 +59,7 @@ pub fn encodeLinear(
 
     switch (weight) {
         .bf16 => |w| {
-            const core: turbonax.nax_bf16.dispatch.CoreKind = if (m <= 16) .narrow_bm16 else .dense_bm64;
-            _ = try turbonax.nax_bf16.dispatch.encodeForCore(
-                core,
-                dev,
-                cache,
-                enc,
-                x,
-                .{ .dense_bf16_nt = .{ .weight = w } },
-                .none,
-                y_out,
-            );
+            try qs.ops.bf16GemmNt(dev, cache, enc, x, w, y_out, .fast_lossless);
         },
         .q4_g64 => |q4| {
             if (m <= 16) {
@@ -93,11 +85,13 @@ pub fn encodeLinear(
         .hint8 => |h8| {
             const n_out: i32 = h8.w_q.shape[0];
             const k_in: i32 = h8.w_q.shape[1];
-            const use_main_gemv = m <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_COMPILED_BM)) and
-                n_out > 0 and
-                n_out <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N)) and
-                k_in > 0 and
-                @mod(k_in, 256) == 0;
+            const m_u32: u32 = @intCast(m);
+            const n_u32: u32 = @intCast(n_out);
+            const k_u32: u32 = @intCast(k_in);
+            const is_lm_head = turbonax_nax_int8.dispatch.isServedLmHeadPair(m_u32, n_u32, k_u32, y_out.dtype);
+            const use_main_gemv = m_u32 <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM and
+                n_out > 0 and k_in > 0 and k_u32 <= turbonax_nax_int8.dispatch.MAX_GEMV_K and @mod(k_in, 256) == 0 and
+                (is_lm_head or (y_out.dtype == .bfloat16 and n_u32 <= turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N));
             if (use_main_gemv or m <= 4) {
                 const x_rot = if (act_cache.x_rot_bf16) |xr| xr else blk: {
                     const dst = scratch.rot_bf16 orelse return error.MissingActScratch;
@@ -140,8 +134,6 @@ pub fn encodeLinear(
                 else blk: {
                     const dst_q = scratch.quant_i8 orelse return error.MissingActScratch;
                     const dst_s = scratch.quant_s orelse return error.MissingActScratch;
-                    const m_u32: u32 = @intCast(m);
-                    const k_u32: u32 = @intCast(k_in);
                     if (turbonax_quant.quant_b256.R1_DOMAIN.accepts(m_u32, k_u32) or
                         turbonax_quant.quant_b256.MOE_FAST2_DOMAIN.accepts(m_u32, k_u32))
                     {
@@ -164,17 +156,45 @@ pub fn encodeLinear(
                     act_cache.x_s = dst_s;
                     break :blk .{ .x_q = dst_q, .x_scales = dst_s };
                 };
-                const core: turbonax.nax_int8.dispatch.CoreKind = if (m <= 16) .narrow_m16_bn64 else .dense_bm64;
-                _ = try turbonax.nax_int8.dispatch.encodeDense(
-                    dev,
-                    cache,
-                    enc,
-                    core,
-                    act,
-                    .{ .i8_b256f = .{ .w_q = h8.w_q, .w_s = h8.w_s } },
-                    .none,
-                    y_out,
-                );
+                const use_v2_narrow = dev.info.supportsNax() and
+                    m_u32 >= turbonax_dense_int8.dense_narrow.MIN_M and
+                    m_u32 <= turbonax_dense_int8.dense_narrow.MAX_M and
+                    turbonax_dense_int8.dense_narrow.isSupportedShape(n_u32, k_u32);
+                const use_v2_fold = dev.info.supportsNax() and
+                    m_u32 >= turbonax_dense_int8.dense_fold.MIN_M and
+                    m_u32 <= turbonax_dense_int8.dense_fold.MAX_M and
+                    turbonax_dense_int8.dense_fold.isSupportedShape(n_u32, k_u32);
+                if (use_v2_narrow) {
+                    _ = try turbonax_dense_int8.encodeDenseNarrow(dev, cache, enc, .{
+                        .xq = act.x_q,
+                        .wq = h8.w_q,
+                        .xs = act.x_scales,
+                        .ws = h8.w_s,
+                        .y = y_out,
+                        .xs_blk_major = true,
+                    });
+                } else if (use_v2_fold) {
+                    _ = try turbonax_dense_int8.encodeDenseFold(dev, cache, enc, .{
+                        .x = act.x_q,
+                        .w = h8.w_q,
+                        .xs = act.x_scales,
+                        .ws = h8.w_s,
+                        .y = y_out,
+                        .schedule = .auto,
+                    });
+                } else {
+                    const core: turbonax.nax_int8.dispatch.CoreKind = if (m <= 16) .narrow_m16_bn64 else .dense_bm64;
+                    _ = try turbonax.nax_int8.dispatch.encodeDense(
+                        dev,
+                        cache,
+                        enc,
+                        core,
+                        act,
+                        .{ .i8_b256f = .{ .w_q = h8.w_q, .w_s = h8.w_s } },
+                        .none,
+                        y_out,
+                    );
+                }
             }
         },
     }

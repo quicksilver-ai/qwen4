@@ -16,20 +16,20 @@
         "LICENSE",
     },
     .dependencies = .{
-        // Pinned Quicksilver runtime + op_contract + quickgroup_fusion matching turbonax main (c18c4b30).
+        // Pinned Quicksilver runtime + op_contract + quickgroup_fusion (#1444 AOT .metallib manifest).
         .quicksilver = .{
-            .url = "https://github.com/quicksilver-ai/quicksilver/archive/2c01884518b89fcf604763cda6daa4dd03b4d7b4.tar.gz",
-            .hash = "quicksilver-0.1.0-v3PSM-ZoxQGdt8KN2vM6P0Gt_EPh93ynBiy6t6pRDs__",
+            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#7f02a5b5f8ea54867d22a4982feb53fc8728dfa7",
+            .hash = "quicksilver-0.1.0-v3PSMxch1gFYRpIDFyFPP8jDx65_7-KAf2mf09DYFIVu",
         },
-        // Merged TurboNAX main (c18c4b30): #42 GDN, #43 QSA, #44 decode router, #45 prefill router+sort, #47 HC, #49 quant.
+        // Pinned TurboNAX main (#52 Coop B256 MoE + #51 dense_int8/GDN/lm_head + #50 DET5 + #45/#46/#49 + #53 quicksilver 7f02a5b5).
         .turbonax = .{
-            .url = "git+https://github.com/davidtai/turbonax.git#c18c4b303729a7c81d96cf537542d7b04fc37078",
-            .hash = "turbonax-0.1.0-1X9VxI1T4gC47zykOrJWP36v_w6y5hK3stJ_IuFmokhM",
+            .url = "git+https://github.com/davidtai/turbonax.git#ab4d2c90208a46f022d717eaf846f1ad48be1388",
+            .hash = "turbonax-0.1.0-1X9VxHJO7QAfI7sihuMpgb622b5W2DzupYRIHlO09vE_",
         },
-        // Staging branch (#33, aligned to quicksilver 2c018845) ONLY for not-yet-split families.
+        // Staging branch (aligned to quicksilver 7f02a5b5) ONLY for not-yet-split families.
         .turbonax_staging = .{
-            .url = "git+https://github.com/davidtai/turbonax.git#b215413879119ec813888093a4bea33e4f3663e1",
-            .hash = "turbonax-0.2.0-1X9VxOG0MACyPKtTHCI4qZvDshzRWZLFcohUIQpZCYo_",
+            .url = "git+https://github.com/davidtai/turbonax.git#769f7eea208a74c272f77cacb673edaaff381bf3",
+            .hash = "turbonax-0.2.0-1X9VxNq0MACbsDK2EvGO18Lah-wg_CatorkJGWLjGlzG",
         },
     },
 }

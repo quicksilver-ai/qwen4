@@ -23,6 +23,7 @@ pub const linear_dispatch = @import("shared/linear_dispatch.zig");
 pub const quickweights = @import("shared/quickweights.zig");
 pub const qwen4_math_ref = @import("shared/qwen4_math_ref.zig");
 pub const metal_executor = @import("metal_executor.zig");
+pub const served_capture = @import("shared/served_capture.zig");
 
 comptime {
     _ = vtable.qs_model_vtable_v1;

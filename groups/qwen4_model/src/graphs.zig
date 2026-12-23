@@ -59,6 +59,8 @@ const CONSTRAINTS_8: c.OperandConstraints = .{
 const RATIO_1_1: c.WidthRatio = .{ .in_width = 1, .out_width = 1 };
 const VT_F32: c.ValueType = .{ .dtype = .float32 };
 const VT_BF16: c.ValueType = .{ .dtype = .bfloat16 };
+const VT_I8: c.ValueType = .{ .dtype = .int8 };
+const VT_U8: c.ValueType = .{ .dtype = .uint8 };
 const VT_I32: c.ValueType = .{ .dtype = .int32 };
 const VT_U32: c.ValueType = .{ .dtype = .uint32 };
 const VT_I64: c.ValueType = .{ .dtype = .int64 };
@@ -1158,6 +1160,237 @@ pub const graph_qwen4_ple_gate_sig_bf16: tree.Graph = .{
     },
 };
 
+// ── 7. Single-Pass Vectorized Joined Q/K/V/IdxQK Split (`QkviSplitCore`) ─────
+
+pub const node_qkvi_split_loader: tree.KernelNode = tree.KernelNode.init(
+    "qkvi_split_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "qkvi", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "QkviSplitInputLoader",
+        .cpp_header = "qwen4_model/qkvi_split.qkh.hpp",
+    },
+    makeRefFn("qkvi_split_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_qkvi_split_store: tree.KernelNode = tree.KernelNode.init(
+    "qkvi_split_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "q_raw", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "q_gate", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "k_raw", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "v_raw", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "qsa_qk_raw", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "qsa_k_raw", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "QkviSplitStore",
+        .cpp_header = "qwen4_model/qkvi_split.qkh.hpp",
+    },
+    makeRefFn("qkvi_split_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const QKVI_SPLIT_ROOT_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
+};
+
+pub const graph_qwen4_qkvi_split_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_qkvi_split_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &QKVI_SPLIT_ROOT_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "QkviSplitCore",
+                .cpp_header = "qwen4_model/qkvi_split.qkh.hpp",
+            },
+            CONSTRAINTS_8,
+            0,
+            makeRefFn("qkvi_split_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_qkvi_split_loader, .store = &node_qkvi_split_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
+// ── 8. HINT4L G16-U64 -> INT8 Load-Time Unpack (1) ───────────────────────────
+
+pub const node_hint4l_unpack_g16_u64_loader: tree.KernelNode = tree.KernelNode.init(
+    "hint4l_unpack_g16_u64_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_U8, .out = VT_U8 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "w_pack", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "m_scales", .spec = .{ .buffer_ro = .{ .value_type = VT_U64, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "Hint4lUnpackG16U64Loader",
+        .cpp_header = "qwen4_model/hint4l_unpack_g16_u64.qkh.hpp",
+    },
+    makeRefFn("hint4l_unpack_g16_u64_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_hint4l_unpack_g16_u64_store: tree.KernelNode = tree.KernelNode.init(
+    "hint4l_unpack_g16_u64_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_I8, .out = VT_I8 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "q_out", .spec = .{ .buffer_wo = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "Hint4lUnpackG16U64Store",
+        .cpp_header = "qwen4_model/hint4l_unpack_g16_u64.qkh.hpp",
+    },
+    makeRefFn("hint4l_unpack_g16_u64_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const HINT4L_UNPACK_G16_U64_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "total_rows", .spec = .scalar_u32, .required = true },
+    .{ .name = "k_dim", .spec = .scalar_u32, .required = true },
+};
+
+pub const graph_qwen4_hint4l_unpack_g16_u64: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_hint4l_unpack_g16_u64",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_U8, .out = VT_I8 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &HINT4L_UNPACK_G16_U64_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "Hint4lUnpackG16U64Core",
+                .cpp_header = "qwen4_model/hint4l_unpack_g16_u64.qkh.hpp",
+            },
+            CONSTRAINTS_8,
+            0,
+            makeRefFn("hint4l_unpack_g16_u64_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_hint4l_unpack_g16_u64_loader, .store = &node_hint4l_unpack_g16_u64_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_U8, .out = VT_U8 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_I8, .out = VT_I8 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
 // ── Derived Host ABI Params Structs ──────────────────────────────────────────
 
 pub const Dflash2DynConvParams = params.HostParamsType(graph_qwen4_dflash2_dyn_conv_stage0.single);
@@ -1167,8 +1400,10 @@ pub const MoeRouteSortParams = params.HostParamsType(graph_qwen4_moe_route_sort_
 pub const GdnConvQkNormParams = params.HostParamsType(graph_qwen4_gdn_conv_qk_norm_bf16.single);
 pub const GdnDecayBetaParams = params.HostParamsType(graph_qwen4_gdn_decay_beta_bf16.single);
 pub const PleGateSigParams = params.HostParamsType(graph_qwen4_ple_gate_sig_bf16.single);
+pub const QkviSplitParams = params.HostParamsType(graph_qwen4_qkvi_split_bf16.single);
+pub const Hint4lUnpackG16U64Params = params.HostParamsType(graph_qwen4_hint4l_unpack_g16_u64.single);
 
-// ── Complete Graph Catalog (17 Composable Qwen4-Model Graphs) ────────────────
+// ── Complete Graph Catalog (19 Composable Qwen4-Model Graphs) ────────────────
 
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_ple_gather_host_bf16 },
@@ -1188,6 +1423,8 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_moe_route_sort_f32 },
     .{ .graph = graph_qwen4_gdn_conv_qk_norm_bf16 },
     .{ .graph = graph_qwen4_gdn_decay_beta_bf16 },
+    .{ .graph = graph_qwen4_qkvi_split_bf16 },
+    .{ .graph = graph_qwen4_hint4l_unpack_g16_u64 },
 };
 
 comptime {
@@ -1202,4 +1439,6 @@ comptime {
     if (@sizeOf(GdnConvQkNormParams) != 24) @compileError("GdnConvQkNormParams must be 6 words (24 bytes)");
     if (@sizeOf(GdnDecayBetaParams) != 8) @compileError("GdnDecayBetaParams must be 2 u32 words (8 bytes)");
     if (@sizeOf(PleGateSigParams) != 8) @compileError("PleGateSigParams must be 2 words (8 bytes)");
+    if (@sizeOf(QkviSplitParams) != 4) @compileError("QkviSplitParams must be 1 u32 word (4 bytes)");
+    if (@sizeOf(Hint4lUnpackG16U64Params) != 8) @compileError("Hint4lUnpackG16U64Params must be 2 u32 words (8 bytes)");
 }
