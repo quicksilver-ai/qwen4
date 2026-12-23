@@ -21,10 +21,10 @@
             .url = "https://github.com/quicksilver-ai/quicksilver/archive/124d398fd7c106eb828db25909b81478fe63fdf1.tar.gz",
             .hash = "quicksilver-0.1.0-v3PSM8SCkgGzBLJ_c3gGyRpMOilsDqMTj0doMkY21NWu",
         },
-        // Merged TurboNAX main (3bce9200): turbonax_qsa (#43), turbonax_gdn (#42), turbonax_nax_int8 (#40/#41).
+        // Merged TurboNAX main + PR #47 (HC): turbonax_qsa (#43), turbonax_gdn (#42), turbonax_nax_int8 (#40/#41/#44), turbonax_hc (#47).
         .turbonax = .{
-            .url = "git+https://github.com/davidtai/turbonax.git#3bce92008d57253fee75ae8f5ec82dff782c492a",
-            .hash = "turbonax-0.1.0-1X9VxMESygBZEdPXc3fO-4Y2ar8o1SeMMj-KcpZTYv_T",
+            .url = "git+https://github.com/davidtai/turbonax.git#a9d508eae1c2e148580672d62204f5fb191e44dc",
+            .hash = "turbonax-0.1.0-1X9VxGym1QDSfaEbnRWcOXsV3Z83FdzZYjrhxbRezCMM",
         },
         // Staging branch (#33, aligned to quicksilver 124d398f) ONLY for not-yet-split families
         // (nax_bf16, dense/MoE int8, HC, PLE, D=128/256 row quant); shrinks as remaining PRs land on main.

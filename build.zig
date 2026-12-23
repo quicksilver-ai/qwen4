@@ -44,6 +44,7 @@ pub fn build(b: *std.Build) void {
     const turbonax_nax_int8_mod = turbonax_dep.module("turbonax_nax_int8");
     const turbonax_qsa_mod = turbonax_dep.module("turbonax_qsa");
     const turbonax_gdn_mod = turbonax_dep.module("turbonax_gdn");
+    const turbonax_hc_mod = turbonax_dep.module("turbonax_hc");
 
     const turbonax_staging_dep = b.dependency("turbonax_staging", .{
         .target = target,
@@ -118,6 +119,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
             .{ .name = "turbonax_qsa", .module = turbonax_qsa_mod },
             .{ .name = "turbonax_gdn", .module = turbonax_gdn_mod },
+            .{ .name = "turbonax_hc", .module = turbonax_hc_mod },
             .{ .name = "qwen4_model", .module = qwen4_model_mod },
         },
     });
@@ -219,6 +221,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
                 .{ .name = "turbonax_qsa", .module = turbonax_qsa_mod },
                 .{ .name = "turbonax_gdn", .module = turbonax_gdn_mod },
+                .{ .name = "turbonax_hc", .module = turbonax_hc_mod },
                 .{ .name = "qwen4", .module = qwen4_mod },
                 .{ .name = "qwen4_model", .module = qwen4_model_mod },
             },

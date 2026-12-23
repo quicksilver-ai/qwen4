@@ -30,6 +30,11 @@ pub const HcTensorBlock = struct {
     down: LinearTensor,
     up: LinearTensor,
     inject: ?LinearTensor = null,
+    /// Pre-transposed JHS up weights (`[2048, 4, 256]` I8 + `[2048, 4]` F32) for `turbonax_hc.encodeHcL2U2v` (decode `M=1..8`).
+    up_jhs_q: ?qs.Tensor = null,
+    up_jhs_s: ?qs.Tensor = null,
+    /// Pre-transposed inject weights (`[8192, 4]` BF16, `[K, HC]`) for `turbonax_hc.encodeHcL1Fast` / `encodeHcPrefillDown`.
+    inject_t: ?quickweights.WeightKN = null,
 };
 
 pub const GdnTensorBlock = struct {
@@ -612,7 +617,50 @@ fn loadHcBlock(
         scaleLinearInplace(inj, inv_hc);
         break :blk inj;
     } else null;
-    return .{ .hc_norm = norm, .down = down, .up = up, .inject = inject };
+
+    var up_jhs_q: ?qs.Tensor = null;
+    var up_jhs_s: ?qs.Tensor = null;
+    if (cfg.hc_count == 4 and cfg.hidden_size == 2048 and up == .hint8) {
+        const uq = up.hint8.w_q;
+        const us = up.hint8.w_s;
+        if (uq.ndim == 2 and uq.shape[0] == 8192 and uq.shape[1] == 256 and us.elemCount() == 8192) {
+            const jhs_q = try arena.allocTensor(&.{ 2048, 4, 256 }, .int8);
+            const jhs_s = try arena.allocTensor(&.{ 2048, 4 }, .float32);
+            const src_q = uq.hostSlice(i8) orelse return error.HostSliceUnavailable;
+            const dst_q = jhs_q.hostSlice(i8) orelse return error.HostSliceUnavailable;
+            const src_s = us.hostSlice(f32) orelse return error.HostSliceUnavailable;
+            const dst_s = jhs_s.hostSlice(f32) orelse return error.HostSliceUnavailable;
+            for (0..4) |s_i| {
+                for (0..2048) |j_i| {
+                    const src_row = s_i * 2048 + j_i;
+                    const dst_row = j_i * 4 + s_i;
+                    @memcpy(dst_q[dst_row * 256 .. (dst_row + 1) * 256], src_q[src_row * 256 .. (src_row + 1) * 256]);
+                    dst_s[dst_row] = src_s[src_row];
+                }
+            }
+            bytes_out.* += jhs_q.nbytes() + jhs_s.nbytes();
+            up_jhs_q = jhs_q;
+            up_jhs_s = jhs_s;
+        }
+    }
+
+    const inject_t: ?quickweights.WeightKN = if (inject) |ij| switch (ij) {
+        .bf16 => |w| if (w.ndim == 2 and w.shape[0] == 4 and w.shape[1] == 8192)
+            try transposeBf162dToKN(arena, w, bytes_out)
+        else
+            null,
+        else => null,
+    } else null;
+
+    return .{
+        .hc_norm = norm,
+        .down = down,
+        .up = up,
+        .inject = inject,
+        .up_jhs_q = up_jhs_q,
+        .up_jhs_s = up_jhs_s,
+        .inject_t = inject_t,
+    };
 }
 
 fn loadRoutedExperts(

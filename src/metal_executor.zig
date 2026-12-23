@@ -118,8 +118,13 @@ pub const MetalExecutor = struct {
 
         const raw_w_bytes = idx.totalTensorBytes();
         const sigtab_bytes: u64 = if (active_route == .oq4e) 65536 * 2 + 4096 else 0;
-        // Include 256 MiB headroom for in-arena router [E,K]->[K,E] transposes and f32/bf16 casts.
-        const w_arena_bytes = alignUp(raw_w_bytes + sigtab_bytes + @as(u64, idx.tensors.count() + 16) * 4096 + 256 * 1024 * 1024, 4096);
+        // Exact extra weight-arena bytes for HC JHS up_q/up_s + inject_t transposes across all (2*L + 1) HC blocks.
+        const hc_jhs_extra_bytes: u64 = if (active_route == .hint8 and cfg.hc_count == 4 and cfg.hidden_size == 2048 and cfg.hc_lowrank == 256)
+            (@as(u64, cfg.num_hidden_layers) * 2 + 1) * (2048 * 4 * 256 + 2048 * 4 * 4 + 8192 * 4 * 2 + 4 * 4096)
+        else
+            0;
+        // Include 256 MiB headroom for in-arena router [E,K]->[K,E] transposes, GDN joined projections, and f32/bf16 casts.
+        const w_arena_bytes = alignUp(raw_w_bytes + sigtab_bytes + hc_jhs_extra_bytes + @as(u64, idx.tensors.count() + 16) * 4096 + 256 * 1024 * 1024, 4096);
 
         var weights_arena = try ctx.createArena(@intCast(w_arena_bytes));
         errdefer weights_arena.deinit();
