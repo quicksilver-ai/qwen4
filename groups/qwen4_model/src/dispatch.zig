@@ -471,6 +471,8 @@ pub const GdnConvQkNormSpec = struct {
     dk: u32,
     conv_k: u32,
     eps: f32,
+    /// Optional row stride of `qkv_in` (elements). `0` defaults to `(2 * hk + hv) * dk`.
+    qkv_stride: u32 = 0,
 };
 
 pub fn encodeGdnConvQkNorm(
@@ -488,7 +490,7 @@ pub fn encodeGdnConvQkNorm(
         .msl_source = fusion_gen.qwen4_gdn_conv_qk_norm_bf16_metal_msl,
         .math_mode = fusion_gen.qwen4_gdn_conv_qk_norm_bf16_metal_math_mode,
     });
-    const tg_x = alignUp32(spec.dk);
+    const tg_x: u32 = if (spec.dk == 128) 32 else alignUp32(spec.dk);
     if (pso.max_tg_threads < tg_x) return error.OccupancyFloorViolated;
     const p: GdnConvQkNormParams = .{
         .m_rows = spec.m_rows,
@@ -497,6 +499,7 @@ pub fn encodeGdnConvQkNorm(
         .dk = spec.dk,
         .conv_k = spec.conv_k,
         .eps = spec.eps,
+        .qkv_stride = spec.qkv_stride,
     };
     const grid = [3]u32{ 2 * spec.hk + spec.hv, 1, 1 };
     const tg = [3]u32{ tg_x, 1, 1 };
@@ -521,6 +524,12 @@ pub const GdnDecayBetaSpec = struct {
     beta_out: qs.Tensor,
     m_rows: u32,
     hv: u32,
+    /// Optional row stride of `a_in` (elements). `0` defaults to `hv`.
+    a_stride: u32 = 0,
+    /// Optional row stride of `b_in` (elements). `0` defaults to `hv`.
+    b_stride: u32 = 0,
+    /// Optional column offset into `b_in` per row (e.g. `hv` when reading joined `[m, 2*hv]` `gdn_ab`).
+    b_off: u32 = 0,
 };
 
 pub fn encodeGdnDecayBeta(
@@ -540,6 +549,9 @@ pub fn encodeGdnDecayBeta(
     const p: GdnDecayBetaParams = .{
         .m_rows = spec.m_rows,
         .hv = spec.hv,
+        .a_stride = spec.a_stride,
+        .b_stride = spec.b_stride,
+        .b_off = spec.b_off,
     };
     const total = std.math.mul(u32, spec.m_rows, spec.hv) catch return error.InvalidShape;
     const grid = [3]u32{ ceilDiv(total, 256), 1, 1 };

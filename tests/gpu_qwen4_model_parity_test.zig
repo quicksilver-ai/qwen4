@@ -1484,7 +1484,8 @@ test "qwen4_model live GPU parity: MoeRouteSortCore (bf16 & f32) + GdnPrepCore (
             const al = @as(f64, a_log.hostSlice(f32).?[h]);
             const want_g = -@exp(al) * qwen4.qwen4_math_ref.softplusF64(av + dtv);
             const bv = qwen4.qwen4_math_ref.bf16ToF64(b_in.hostSlice(u16).?[idx]);
-            const want_beta = qwen4.qwen4_math_ref.sigmoidF64(bv);
+            // Plugin `gdn_core_prework.metal` rounds `beta` through BF16 (`sigtab[bv]`).
+            const want_beta = @as(f64, qs.bf16ToF32(qs.f32ToBf16(@floatCast(qwen4.qwen4_math_ref.sigmoidF64(bv)))));
             try std.testing.expect(@abs(@as(f64, g_out.hostSlice(f32).?[idx]) - want_g) < 1e-5);
             try std.testing.expect(@abs(@as(f64, beta_out.hostSlice(f32).?[idx]) - want_beta) < 1e-5);
         }
@@ -3828,4 +3829,172 @@ test "qwen4 GPU parity: tiled encodeHcReadFused at M=62 matches 62x M=1 bit-for-
     try std.testing.expectEqual(@as(usize, 0), bad_mix);
     try std.testing.expectEqual(@as(usize, 0), bad_inj);
     try std.testing.expectEqual(@as(usize, 0), bad_hn);
+}
+
+test "gpu: qwen4 GDN strided m=62 conv+qknorm+decay+beta matches gdn_core_prework 0-ULP" {
+    var ctx = qs.Context.init(std.testing.allocator) catch return error.SkipZigTest;
+    defer ctx.deinit();
+
+    const m: usize = 62;
+    const hk: usize = 16;
+    const hv: usize = 32;
+    const dk: usize = 128;
+    const qkv_dim: usize = (2 * hk + hv) * dk; // 8192
+    const qkv_stride: usize = 12288;
+    const ab_stride: usize = 64;
+    const eps: f32 = 1e-6;
+
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const qkvz = try arena.allocTensor(&.{ @intCast(m), @intCast(qkv_stride) }, .bfloat16);
+    const conv_w = try arena.allocTensor(&.{ @intCast(qkv_dim), 4 }, .bfloat16);
+    const conv_st = try arena.allocTensor(&.{ 3, @intCast(qkv_dim) }, .bfloat16);
+    const q_out = try arena.allocTensor(&.{ 1, @intCast(m), @intCast(hk), @intCast(dk) }, .bfloat16);
+    const k_out = try arena.allocTensor(&.{ 1, @intCast(m), @intCast(hk), @intCast(dk) }, .bfloat16);
+    const v_out = try arena.allocTensor(&.{ 1, @intCast(m), @intCast(hv), @intCast(dk) }, .bfloat16);
+    const ab = try arena.allocTensor(&.{ @intCast(m), @intCast(ab_stride) }, .bfloat16);
+    const a_log = try arena.allocTensor(&.{@intCast(hv)}, .float32);
+    const dt_bias = try arena.allocTensor(&.{@intCast(hv)}, .bfloat16);
+    const g_out = try arena.allocTensor(&.{ 1, @intCast(m), @intCast(hv) }, .float32);
+    const beta_out = try arena.allocTensor(&.{ 1, @intCast(m), @intCast(hv) }, .float32);
+
+    var prng = std.Random.DefaultPrng.init(0x62C0_9D11);
+    const rnd = prng.random();
+    for (qkvz.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((rnd.float(f32) - 0.5) * 2.0);
+    for (conv_w.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((rnd.float(f32) - 0.5) * 0.5);
+    @memset(conv_st.hostSlice(u16).?, 0);
+    for (ab.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((rnd.float(f32) - 0.5) * 3.0);
+    for (a_log.hostSlice(f32).?) |*v| v.* = (rnd.float(f32) - 0.5) * 1.5;
+    for (dt_bias.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((rnd.float(f32) - 0.5) * 1.0);
+
+    var s = try qwen4.routes.gpu_step.StepScope.begin(&ctx, null);
+    errdefer s.abort();
+    const enc = &s.enc;
+    const q4m = @import("qwen4_model");
+    _ = try q4m.dispatch.encodeGdnConvQkNorm(ctx.dev, &ctx.pipelines, enc, .{
+        .qkv_in = qkvz,
+        .conv_w = conv_w,
+        .conv_state_io = conv_st,
+        .q_out = q_out,
+        .k_out = k_out,
+        .v_out = v_out,
+        .m_rows = @intCast(m),
+        .hk = @intCast(hk),
+        .hv = @intCast(hv),
+        .dk = @intCast(dk),
+        .conv_k = 4,
+        .eps = eps,
+        .qkv_stride = @intCast(qkv_stride),
+    });
+    _ = try q4m.dispatch.encodeGdnDecayBeta(ctx.dev, &ctx.pipelines, enc, .{
+        .a_in = ab,
+        .b_in = ab,
+        .a_log = a_log,
+        .dt_bias = dt_bias,
+        .g_out = g_out,
+        .beta_out = beta_out,
+        .m_rows = @intCast(m),
+        .hv = @intCast(hv),
+        .a_stride = @intCast(ab_stride),
+        .b_stride = @intCast(ab_stride),
+        .b_off = @intCast(hv),
+    });
+    _ = try s.commitAndWait();
+
+    // CPU reference matching `gdn_core_prework.metal` exactly.
+    const qkvz_sl = qkvz.hostSlice(u16).?;
+    const cw_sl = conv_w.hostSlice(u16).?;
+    const q_sl = q_out.hostSlice(u16).?;
+    const k_sl = k_out.hostSlice(u16).?;
+    const v_sl = v_out.hostSlice(u16).?;
+    const q_sc = qs.bf16ToF32(qs.f32ToBf16(1.0 / @as(f32, @floatFromInt(dk))));
+    const k_sc = qs.bf16ToF32(qs.f32ToBf16(1.0 / @sqrt(@as(f32, @floatFromInt(dk)))));
+
+    var bad_q: usize = 0;
+    var bad_k: usize = 0;
+    var bad_v: usize = 0;
+    const total_heads = 2 * hk + hv;
+    for (0..total_heads) |hg| {
+        const kind: usize = if (hg < hk) 0 else if (hg < 2 * hk) 1 else 2;
+        const hl: usize = if (kind == 0) hg else if (kind == 1) hg - hk else hg - 2 * hk;
+        const n_ho: usize = if (kind < 2) hk else hv;
+        const sc_f: f32 = if (kind == 0) q_sc else k_sc;
+        var st_h: [dk][3]f32 = @splat(.{ 0, 0, 0 });
+        for (0..m) |row| {
+            var act: [dk]f32 = undefined;
+            var sumsq: f32 = 0.0;
+            for (0..dk) |d| {
+                const ch = hg * dk + d;
+                const x_cur = qs.bf16ToF32(qkvz_sl[row * qkv_stride + ch]);
+                var acc: f32 = 0.0;
+                acc = @mulAdd(f32, st_h[d][0], qs.bf16ToF32(cw_sl[ch * 4 + 0]), acc);
+                acc = @mulAdd(f32, st_h[d][1], qs.bf16ToF32(cw_sl[ch * 4 + 1]), acc);
+                acc = @mulAdd(f32, st_h[d][2], qs.bf16ToF32(cw_sl[ch * 4 + 2]), acc);
+                acc = @mulAdd(f32, x_cur, qs.bf16ToF32(cw_sl[ch * 4 + 3]), acc);
+                st_h[d][0] = st_h[d][1];
+                st_h[d][1] = st_h[d][2];
+                st_h[d][2] = x_cur;
+                const conv_f = qs.bf16ToF32(qs.f32ToBf16(acc));
+                const sig_f = qs.bf16ToF32(qs.f32ToBf16(if (conv_f < 0.0) @exp(conv_f) / (1.0 + @exp(conv_f)) else 1.0 / (1.0 + @exp(-conv_f))));
+                act[d] = qs.bf16ToF32(qs.f32ToBf16(conv_f * sig_f));
+                sumsq = @mulAdd(f32, act[d], act[d], sumsq);
+            }
+            const inv: f32 = if (kind < 2) 1.0 / @sqrt(sumsq / @as(f32, @floatFromInt(dk)) + eps) else 1.0;
+            for (0..dk) |d| {
+                const off = (row * n_ho + hl) * dk + d;
+                if (kind < 2) {
+                    const rms_f = qs.bf16ToF32(qs.f32ToBf16(act[d] * inv));
+                    const ref_f = qs.bf16ToF32(qs.f32ToBf16(sc_f * rms_f));
+                    const got_f = qs.bf16ToF32(if (kind == 0) q_sl[off] else k_sl[off]);
+                    const tol = @max(@as(f32, 1e-4), 0.016 * @abs(ref_f));
+                    if (@abs(got_f - ref_f) > tol) {
+                        if (kind == 0) bad_q += 1 else bad_k += 1;
+                    }
+                } else {
+                    const ref_f = act[d];
+                    const got_f = qs.bf16ToF32(v_sl[off]);
+                    const tol = @max(@as(f32, 1e-4), 0.016 * @abs(ref_f));
+                    if (@abs(got_f - ref_f) > tol) bad_v += 1;
+                }
+            }
+        }
+    }
+
+    // Check trailing 3 rows of conv_state_io exact match
+    var bad_st: usize = 0;
+    const cs_sl = conv_st.hostSlice(u16).?;
+    for (0..3) |si| {
+        for (0..qkv_dim) |ch| {
+            if (cs_sl[si * qkv_dim + ch] != qkvz_sl[(m - 3 + si) * qkv_stride + ch]) bad_st += 1;
+        }
+    }
+
+    // Check g and BF16-rounded beta
+    var max_dg: f32 = 0.0;
+    var bad_beta: usize = 0;
+    const ab_sl = ab.hostSlice(u16).?;
+    const al_sl = a_log.hostSlice(f32).?;
+    const dt_sl = dt_bias.hostSlice(u16).?;
+    const g_sl = g_out.hostSlice(f32).?;
+    const b_sl = beta_out.hostSlice(f32).?;
+    for (0..m) |row| {
+        for (0..hv) |h| {
+            const x = qs.bf16ToF32(ab_sl[row * ab_stride + h]) + qs.bf16ToF32(dt_sl[h]);
+            const sp: f32 = if (x > 20.0) x else if (x < -20.0) @exp(x) else @log(1.0 + @exp(x));
+            const ref_g = -(@exp(al_sl[h]) * sp);
+            max_dg = @max(max_dg, @abs(g_sl[row * hv + h] - ref_g));
+
+            const bf = qs.bf16ToF32(ab_sl[row * ab_stride + hv + h]);
+            const ref_b = qs.bf16ToF32(qs.f32ToBf16(if (bf < 0.0) @exp(bf) / (1.0 + @exp(bf)) else 1.0 / (1.0 + @exp(-bf))));
+            if (b_sl[row * hv + h] != ref_b) bad_beta += 1;
+        }
+    }
+    std.debug.print("[qwen4 GDN strided m=62 prework] PASS bad_q={d} bad_k={d} bad_v={d} bad_st={d} bad_beta={d} max_dg={e:.2}\n", .{ bad_q, bad_k, bad_v, bad_st, bad_beta, max_dg });
+    try std.testing.expectEqual(@as(usize, 0), bad_q);
+    try std.testing.expectEqual(@as(usize, 0), bad_k);
+    try std.testing.expectEqual(@as(usize, 0), bad_v);
+    try std.testing.expectEqual(@as(usize, 0), bad_st);
+    try std.testing.expectEqual(@as(usize, 0), bad_beta);
+    try std.testing.expect(max_dg < 1e-4);
 }

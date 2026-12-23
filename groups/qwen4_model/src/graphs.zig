@@ -878,6 +878,7 @@ const GDN_CONV_ROOT_OPERANDS = [_]c.OperandDecl{
     .{ .name = "dk", .spec = .scalar_u32, .required = true },
     .{ .name = "conv_k", .spec = .scalar_u32, .required = true },
     .{ .name = "eps", .spec = .scalar_f32, .required = true },
+    .{ .name = "qkv_stride", .spec = .scalar_u32, .required = true },
 };
 
 pub const graph_qwen4_gdn_conv_qk_norm_bf16: tree.Graph = .{
@@ -977,7 +978,7 @@ pub const node_gdn_decay_beta_store: tree.KernelNode = tree.KernelNode.init(
             .{ .name = "g_out", .spec = .{ .buffer_wo = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
             .{ .name = "beta_out", .spec = .{ .buffer_wo = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
         },
-        .needs_context = CTX_ROW_COL_LEN,
+        .needs_context = CTX_FULL,
         .load_schedule = .default,
         .block_m = 1,
         .block_k = 1,
@@ -993,6 +994,9 @@ pub const node_gdn_decay_beta_store: tree.KernelNode = tree.KernelNode.init(
 const GDN_DECAY_ROOT_OPERANDS = [_]c.OperandDecl{
     .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
     .{ .name = "hv", .spec = .scalar_u32, .required = true },
+    .{ .name = "a_stride", .spec = .scalar_u32, .required = true },
+    .{ .name = "b_stride", .spec = .scalar_u32, .required = true },
+    .{ .name = "b_off", .spec = .scalar_u32, .required = true },
 };
 
 pub const graph_qwen4_gdn_decay_beta_bf16: tree.Graph = .{
@@ -1436,8 +1440,8 @@ comptime {
     if (@sizeOf(Dflash2DynConvRmsNormParams) != 24) @compileError("Dflash2DynConvRmsNormParams must be 6 u32 words (24 bytes)");
     if (@sizeOf(Dflash2TargetTapParams) != 20) @compileError("Dflash2TargetTapParams must be 5 u32 words (20 bytes)");
     if (@sizeOf(MoeRouteSortParams) != 12) @compileError("MoeRouteSortParams must be 3 u32 words (12 bytes)");
-    if (@sizeOf(GdnConvQkNormParams) != 24) @compileError("GdnConvQkNormParams must be 6 words (24 bytes)");
-    if (@sizeOf(GdnDecayBetaParams) != 8) @compileError("GdnDecayBetaParams must be 2 u32 words (8 bytes)");
+    if (@sizeOf(GdnConvQkNormParams) != 28) @compileError("GdnConvQkNormParams must be 7 words (28 bytes)");
+    if (@sizeOf(GdnDecayBetaParams) != 20) @compileError("GdnDecayBetaParams must be 5 u32 words (20 bytes)");
     if (@sizeOf(PleGateSigParams) != 8) @compileError("PleGateSigParams must be 2 words (8 bytes)");
     if (@sizeOf(QkviSplitParams) != 4) @compileError("QkviSplitParams must be 1 u32 word (4 bytes)");
     if (@sizeOf(Hint4lUnpackG16U64Params) != 8) @compileError("Hint4lUnpackG16U64Params must be 2 u32 words (8 bytes)");

@@ -665,7 +665,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .expert_kind = .hint4l,
             .joined = true,
             .ple_format = .hint4xl_g16_m8,
-            .ms = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16, 32, 64, 65, 512, 1024, 2048, 4096 },
+            .ms = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16, 32, 62, 64, 65, 512, 1024, 2048, 4096 },
             .kv_positions = hint8_kv_positions,
         },
         // PLE `.bf16` & `.hint4l_g16` gather variants + `.hint8` routed experts (plus fallback non-unpacked HINT4L):

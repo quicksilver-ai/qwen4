@@ -1068,8 +1068,12 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         turbonax_gdn.decode_1disp.isServedTl(@intCast(spec.tokens_in_step)) and
         spec.cfg.hidden_size == 2048 and
         spec.gdn_hk == 16 and spec.gdn_hv == 32 and spec.gdn_dk == 128;
-    const gdn_qkvz = plan.add("gdn_qkvz", &.{ m, 12288 }, .bfloat16, has_tnx_gdn or has_tnx_gdn_dec_1disp) catch unreachable;
-    const gdn_ab = plan.add("gdn_ab", &.{ m, 64 }, .bfloat16, has_tnx_gdn) catch unreachable;
+    const has_tnx_gdn_small_pre = spec.active_route == .hint8 and
+        spec.tokens_in_step > turbonax_nax_int8.dispatch.MAX_COMPILED_BM and
+        spec.tokens_in_step < turbonax_gdn.wy_prep.MIN_SEQ_LEN and
+        spec.gdn_hk == 16 and spec.gdn_hv == 32 and spec.gdn_dk == 128;
+    const gdn_qkvz = plan.add("gdn_qkvz", &.{ m, 12288 }, .bfloat16, has_tnx_gdn or has_tnx_gdn_dec_1disp or has_tnx_gdn_small_pre) catch unreachable;
+    const gdn_ab = plan.add("gdn_ab", &.{ m, 64 }, .bfloat16, has_tnx_gdn or has_tnx_gdn_small_pre) catch unreachable;
     const gdn_wy_w = plan.add("gdn_wy_w", &.{ 1, 32, gdn_nc, 64, 128 }, .bfloat16, has_tnx_gdn) catch unreachable;
     const gdn_wy_u = plan.add("gdn_wy_u", &.{ 1, 32, gdn_nc, 64, 128 }, .bfloat16, has_tnx_gdn) catch unreachable;
     const gdn_wy_a = plan.add("gdn_wy_a", &.{ 1, 32, gdn_nc, 64, 64 }, .bfloat16, has_tnx_gdn) catch unreachable;
@@ -2088,6 +2092,120 @@ pub fn executeForwardStep(
                 });
                 enc.memoryBarrierBuffers();
             } else {
+                const use_gdn_small_pre = active_route == .hint8 and
+                    m_u32 > turbonax_nax_int8.dispatch.MAX_COMPILED_BM and
+                    m_u32 < turbonax_gdn.wy_prep.MIN_SEQ_LEN and
+                    gdn_hk == 16 and gdn_hv == 32 and gdn_dk == 128 and
+                    gdn_qkvz != null and gdn_ab != null and
+                    g.in_proj_qkvz != null and g.in_proj_ab_t != null and
+                    g.out_proj == .hint8;
+
+                if (use_gdn_small_pre) {
+                    // Match plugin's `13 <= M <= 63` non-WY GDN prefill path:
+                    // joined `in_proj_qkvz` + `in_proj_ab_t` NN (`.mlx`) -> strided BF16-rounded conv/SiLU/QK-norm +
+                    // decay/beta -> `encodeGdnChunk` -> `turbonax_gdn.encodeNormGateQuantPrefill` (`.rps1`) ->
+                    // `encodeDenseNarrow` / `encodeDenseFold`.
+                    try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, g.in_proj_qkvz.?, gdn_qkvz.?, &attn_cache, lin_sc_h);
+                    try qs.ops.bf16GemmNn(dev, pcache, enc, mixed, g.in_proj_ab_t.?.raw, gdn_ab.?, .mlx);
+                    enc.memoryBarrierBuffers();
+
+                    _ = try qwen4_model.dispatch.encodeGdnConvQkNorm(dev, pcache, enc, .{
+                        .qkv_in = gdn_qkvz.?,
+                        .conv_w = g.conv1d_w,
+                        .conv_state_io = gdn_conv_in,
+                        .q_out = gdn_q,
+                        .k_out = gdn_k,
+                        .v_out = gdn_v,
+                        .m_rows = m_u32,
+                        .hk = gdn_hk,
+                        .hv = gdn_hv,
+                        .dk = gdn_dk,
+                        .conv_k = gdn_conv_k,
+                        .eps = cfg.rms_norm_eps,
+                        .qkv_stride = 12288,
+                    });
+                    _ = try qwen4_model.dispatch.encodeGdnDecayBeta(dev, pcache, enc, .{
+                        .a_in = gdn_ab.?,
+                        .b_in = gdn_ab.?,
+                        .a_log = g.a_log,
+                        .dt_bias = g.dt_bias,
+                        .g_out = gdn_g,
+                        .beta_out = gdn_beta,
+                        .m_rows = m_u32,
+                        .hv = gdn_hv,
+                        .a_stride = 64,
+                        .b_stride = 64,
+                        .b_off = 32,
+                    });
+                    const gdn_chunk_st = if (gdn_st_in.dtype == .bfloat16) blk_st: {
+                        const st_f32 = gdn_state_next.?;
+                        try qs.ops.cast(dev, pcache, enc, gdn_st_in, st_f32);
+                        break :blk_st st_f32;
+                    } else gdn_st_in;
+                    enc.memoryBarrierBuffers();
+
+                    _ = try turbonax.qwen4.shared.encodeGdnChunk(dev, pcache, enc, .{
+                        .q_in = gdn_q,
+                        .k_in = gdn_k,
+                        .v_in = gdn_v,
+                        .g_in = gdn_g,
+                        .beta_in = gdn_beta,
+                        .state_io = gdn_chunk_st,
+                        .y_out = gdn_y,
+                    });
+                    telemetry.record(.gdn_step);
+                    enc.memoryBarrierBuffers();
+                    if (gdn_st_in.dtype == .bfloat16) {
+                        try qs.ops.cast(dev, pcache, enc, gdn_chunk_st, gdn_st_in);
+                        enc.memoryBarrierBuffers();
+                    }
+
+                    const yq = lin_sc_gdn.quant_i8.?;
+                    const ys = lin_sc_gdn.quant_s.?;
+                    _ = try turbonax_gdn.encodeNormGateQuantPrefill(dev, pcache, enc, .{
+                        .y = gdn_y,
+                        .z_buf = gdn_qkvz.?,
+                        .norm_w = g.norm_w,
+                        .xq = yq,
+                        .xs = ys,
+                    });
+                    enc.memoryBarrierBuffers();
+                    const out_n: u32 = @intCast(g.out_proj.hint8.w_q.shape[0]);
+                    const out_k: u32 = @intCast(g.out_proj.hint8.w_q.shape[1]);
+                    if (dev.info.supportsNax() and
+                        m_u32 >= turbonax_dense_int8.dense_narrow.MIN_M and
+                        m_u32 <= turbonax_dense_int8.dense_narrow.MAX_M and
+                        turbonax_dense_int8.dense_narrow.isSupportedShape(out_n, out_k))
+                    {
+                        _ = try turbonax_dense_int8.encodeDenseNarrow(dev, pcache, enc, .{
+                            .xq = yq,
+                            .wq = g.out_proj.hint8.w_q,
+                            .xs = ys,
+                            .ws = g.out_proj.hint8.w_s,
+                            .y = br_out,
+                            .xs_blk_major = true,
+                        });
+                    } else if (dev.info.supportsNax() and
+                        m_u32 >= turbonax_dense_int8.dense_fold.MIN_M and
+                        m_u32 <= turbonax_dense_int8.dense_fold.MAX_M and
+                        turbonax_dense_int8.dense_fold.isSupportedShape(out_n, out_k))
+                    {
+                        _ = try turbonax_dense_int8.encodeDenseFold(dev, pcache, enc, .{
+                            .x = yq,
+                            .w = g.out_proj.hint8.w_q,
+                            .xs = ys,
+                            .ws = g.out_proj.hint8.w_s,
+                            .y = br_out,
+                            .schedule = .auto,
+                        });
+                    } else {
+                        const core: turbonax.nax_int8.dispatch.CoreKind = if (m_u32 <= 16) .narrow_m16_bn64 else .dense_bm64;
+                        _ = try turbonax.nax_int8.dispatch.encodeDense(dev, pcache, enc, core, .{ .x_q = yq, .x_scales = ys }, .{
+                            .i8_b256f = .{ .w_q = g.out_proj.hint8.w_q, .w_s = g.out_proj.hint8.w_s },
+                        }, .none, br_out);
+                    }
+                    enc.memoryBarrierBuffers();
+                } else {
                 if (m_u32 <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM and h_u32 == 2048 and gdn_hv == 32 and g.in_proj_ab_t != null and g.in_proj_qkv == .hint8) {
                     const x_rot = lin_sc_h.rot_bf16.?;
                     _ = try turbonax_gdn.encodeRotAndAb(dev, pcache, enc, .{
@@ -2225,6 +2343,7 @@ pub fn executeForwardStep(
                     if (active_route == .oq4e and g.out_proj == .q4_g64 and m_u32 <= 16) telemetry.record(.q4_row_inv);
                 }
                 enc.memoryBarrierBuffers();
+                }
             }
             gdn_idx += 1;
         } else {
@@ -3190,7 +3309,9 @@ pub fn executeForwardStep(
         try encodeHcReadFused(dev, pcache, enc, h_final, weights.final_mixer, cfg.rms_norm_eps, mix_final, null, final_def, hc_final);
         var lm_cache: linear_dispatch.ActCache = .{};
         const dst_logits = try viewAs(slot_state.logits_f32, &.{ lm_rows, vocab }, .float32);
-        const lm_direct_f32 = weights.lm_head == .hint8 and
+        // Match plugin `h8l.matmul(head_in, &m.lm_head, null, s)` BF16 logit rounding for M=1 (`L219` -> cast F32).
+        const lm_direct_f32 = lm_rows > 1 and
+            weights.lm_head == .hint8 and
             lm_rows <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_COMPILED_BM)) and
             turbonax_nax_int8.dispatch.isServedLmHeadShape(@intCast(vocab), h_u32);
         if (lm_direct_f32) {
