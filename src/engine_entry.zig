@@ -261,6 +261,7 @@ const QueuedReq = struct {
     prompt: []u32,
     eos: []u32,
     max_tokens: u32,
+    logprobs: u8 = 0,
     sampling: Sampling,
     cache: CacheHint,
     cancelled: std.atomic.Value(bool) = .init(false),
@@ -294,6 +295,7 @@ const Qwen4EngineRuntime = struct {
             return null;
         };
         const caps: Caps = .{
+            .logprobs = true,
             .batches = minfo.max_concurrent > 1,
             .drafts = minfo.max_draft_tokens > 0,
             .prefix_cache = minfo.has_prefix_cache,
@@ -375,6 +377,7 @@ const Qwen4EngineRuntime = struct {
             .prompt = prompt_dup,
             .eos = eos_dup,
             .max_tokens = r.max_tokens,
+            .logprobs = r.logprobs,
             .sampling = r.sampling,
             .cache = r.cache,
         };
@@ -431,6 +434,72 @@ const Qwen4EngineRuntime = struct {
             if (e == tok) return true;
         }
         return false;
+    }
+
+    /// Exact log-softmax logprob + top-K logprobs matching `quickengine/src/sampler.zig:computeLogprob`.
+    /// `top_buf` holds up to `req.logprobs` top entries sorted descending by `(logprob, -token_id)`.
+    fn computeLogprob(raw_logits: []const f32, token: u32, top_buf: []Bias) Logprob {
+        if (raw_logits.len == 0 or token >= raw_logits.len) {
+            return .{ .token = token, .logprob = -std.math.inf(f32), .top = .{} };
+        }
+        var max_v: f32 = -std.math.inf(f32);
+        for (raw_logits) |v| {
+            if (!std.math.isNan(v) and v > max_v) max_v = v;
+        }
+        if (!std.math.isFinite(max_v)) {
+            return .{ .token = token, .logprob = -std.math.inf(f32), .top = .{} };
+        }
+        var sum: f64 = 0.0;
+        for (raw_logits) |v| {
+            if (!std.math.isNan(v)) {
+                sum += @exp(@as(f64, v) - @as(f64, max_v));
+            }
+        }
+        const lse: f32 = max_v + @as(f32, @floatCast(@log(sum)));
+
+        var n: usize = 0;
+        if (top_buf.len > 0) {
+            for (raw_logits, 0..) |v, i| {
+                const x: f32 = if (std.math.isNan(v)) -std.math.inf(f32) else v;
+                const tok_id: u32 = @intCast(i);
+                if (n == top_buf.len) {
+                    const last = top_buf[n - 1];
+                    if (x < last.bias or (x == last.bias and tok_id > last.token)) continue;
+                }
+                var j: usize = if (n < top_buf.len) n else n - 1;
+                if (n < top_buf.len) n += 1;
+                while (j > 0) : (j -= 1) {
+                    const prev = top_buf[j - 1];
+                    const beats = (x > prev.bias) or (x == prev.bias and tok_id < prev.token);
+                    if (!beats) break;
+                    top_buf[j] = prev;
+                }
+                top_buf[j] = .{ .token = tok_id, .bias = x };
+            }
+            for (top_buf[0..n]) |*t| {
+                t.bias -= lse;
+            }
+        }
+
+        const tok_v = raw_logits[token];
+        const tok_lp = if (std.math.isNan(tok_v)) -std.math.inf(f32) else tok_v - lse;
+        return .{
+            .token = token,
+            .logprob = tok_lp,
+            .top = Span(Bias).of(top_buf[0..n]),
+        };
+    }
+
+    fn computeLogprobFromView(logits: vtable_mod.QsLogitsView, token: u32, top_buf: []Bias) Logprob {
+        if (logits.ptr == null or logits.len == 0) {
+            return .{ .token = token, .logprob = -std.math.inf(f32), .top = .{} };
+        }
+        const f32_ptr: [*]const f32 = @ptrCast(@alignCast(logits.ptr.?));
+        return computeLogprob(f32_ptr[0..@as(usize, @intCast(logits.len))], token, top_buf);
+    }
+
+    fn shouldStopBeforeEmit(self: *const Qwen4EngineRuntime, req: *const QueuedReq, tok: u32) bool {
+        return self.isEos(req, tok);
     }
 
     fn sampleNextToken(logits: vtable_mod.QsLogitsView, sampling: Sampling, rng: *std.Random.DefaultPrng) u32 {
@@ -559,7 +628,9 @@ const Qwen4EngineRuntime = struct {
         }
 
         var rng = std.Random.DefaultPrng.init(if (req.sampling.seeded) req.sampling.seed else (req.id ^ t_pf_end));
-        var next_tok = sampleNextToken(last_logits, req.sampling, &rng);
+        var cur_logits = last_logits;
+        var next_tok = sampleNextToken(cur_logits, req.sampling, &rng);
+        var top_buf: [255]Bias = undefined;
         var emitted: u32 = 0;
         var finish_reason: Reason = .length;
         const t_dec0 = nowNs();
@@ -569,16 +640,28 @@ const Qwen4EngineRuntime = struct {
                 finish_reason = .cancelled;
                 break;
             }
+            stats.rounds += 1;
+            // Match `quickengine/src/runtime.zig:commitTokens` and `mlx-serve`: never emit EOS
+            // tokens in `.tokens` events or count them in `completion_tokens`.
+            if (self.shouldStopBeforeEmit(req, next_tok)) {
+                finish_reason = .stop;
+                break;
+            }
             const tok_arr = [_]u32{next_tok};
+            var lp_arr: [1]Logprob = undefined;
+            const lp_span: Span(Logprob) = if (req.logprobs > 0) blk_lp: {
+                lp_arr[0] = computeLogprobFromView(cur_logits, next_tok, top_buf[0..req.logprobs]);
+                break :blk_lp Span(Logprob).of(&lp_arr);
+            } else .{};
             const tok_ev: Event = .{
                 .kind = .tokens,
                 .tokens = Span(u32).of(&tok_arr),
+                .logprobs = lp_span,
             };
             const act = req.sink.event(req.sink.ctx, req.id, &tok_ev);
             emitted += 1;
-            stats.rounds += 1;
 
-            if (act == .stop or self.isEos(req, next_tok)) {
+            if (act == .stop) {
                 finish_reason = .stop;
                 break;
             }
@@ -601,7 +684,8 @@ const Qwen4EngineRuntime = struct {
                 _ = req.sink.event(req.sink.ctx, req.id, &ev);
                 return;
             }
-            next_tok = sampleNextToken(d_logits[0], req.sampling, &rng);
+            cur_logits = d_logits[0];
+            next_tok = sampleNextToken(cur_logits, req.sampling, &rng);
         }
 
         const t_dec1 = nowNs();
@@ -750,4 +834,59 @@ test "engine_entry: qs_engine_v1 dispatch table probes Qwen4 and refuses non-Qwe
     var v2: Verdict = .{};
     try std.testing.expect(!eng.probe(Str.of("/tmp/llama"), Str.of("{\"model_type\":\"llama\"}"), &v2));
     try std.testing.expectEqual(Verdict.Code.unsupported, v2.code);
+}
+
+test "engine_entry: EOS token stops generation before emitting .tokens (matches quickengine/mlx-serve completion_tokens)" {
+    const model_eos = [_]u32{ 248046, 248044 };
+    var dummy_rt: Qwen4EngineRuntime = .{
+        .allocator = std.testing.allocator,
+        .model_handle = undefined,
+        .model_info = .{ .eos = Span(u32).of(&model_eos) },
+        .host = undefined,
+        .caps = .{},
+    };
+    var dummy_req: QueuedReq = .{
+        .id = 1,
+        .sink = undefined,
+        .prompt = &.{},
+        .eos = &.{},
+        .max_tokens = 16,
+        .sampling = .{},
+        .cache = .{},
+    };
+
+    // Simulate decoding sequence ["Paris" (12345), <|im_end|> (248046)]:
+    // Only non-EOS tokens may be emitted; EOS stops BEFORE emit so completion_tokens == 1 (not 2).
+    const seq = [_]u32{ 12345, 248046 };
+    var emitted: u32 = 0;
+    var finish_reason: Reason = .length;
+    for (seq) |tok| {
+        if (dummy_rt.shouldStopBeforeEmit(&dummy_req, tok)) {
+            finish_reason = .stop;
+            break;
+        }
+        emitted += 1;
+    }
+    try std.testing.expectEqual(@as(u32, 1), emitted);
+    try std.testing.expectEqual(Reason.stop, finish_reason);
+
+    // Immediate EOS on step 0 emits 0 tokens and stops cleanly.
+    try std.testing.expect(dummy_rt.shouldStopBeforeEmit(&dummy_req, 248046));
+    try std.testing.expect(dummy_rt.shouldStopBeforeEmit(&dummy_req, 248044));
+    try std.testing.expect(!dummy_rt.shouldStopBeforeEmit(&dummy_req, 12345));
+}
+
+test "engine_entry: computeLogprob returns exact log-softmax top-K logprobs matching quickengine" {
+    const logits = [_]f32{ -1.5, 4.25, 11.75, 11.50, 0.0, 9.0 };
+    var top_buf: [2]Bias = undefined;
+    const lp = Qwen4EngineRuntime.computeLogprob(&logits, 2, &top_buf);
+    try std.testing.expectEqual(@as(u32, 2), lp.token);
+    const top = lp.top.slice();
+    try std.testing.expectEqual(@as(usize, 2), top.len);
+    try std.testing.expectEqual(@as(u32, 2), top[0].token);
+    try std.testing.expectEqual(@as(u32, 3), top[1].token);
+    // Logprob gap equals raw logit gap (`11.75 - 11.50 = 0.25`) and chosen logprob matches top[0].
+    try std.testing.expectApproxEqAbs(lp.logprob, top[0].bias, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), top[0].bias - top[1].bias, 1e-5);
+    try std.testing.expect(lp.logprob < 0.0);
 }

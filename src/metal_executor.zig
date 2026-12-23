@@ -584,8 +584,9 @@ test "metal_executor: scratch arena sized from (context=32768, chunk=512) holds 
         cfg.has_ple,
         16,
     );
-    // Must exceed 256 MiB for full 35B M=512 + ctx=32768 (regression guard against old ~200 MiB under-sizing).
-    try testing.expect(arena_bytes > 256 * 1024 * 1024);
+    // Must exceed 200 MiB for full 35B M=512 + ctx=32768 (regression guard against old ~200 MiB under-sizing
+    // while reflecting the 84 MiB saved after fixing Stage-2 MoE scatter outputs from [ta, H] to [M, H]).
+    try testing.expect(arena_bytes > 200 * 1024 * 1024);
 
     // Dry-run every chunk of a 17,725-token prompt AND a full 32,768-token prompt on a real arena.
     var ctx = qs.Context.init(testing.allocator) catch return error.SkipZigTest;

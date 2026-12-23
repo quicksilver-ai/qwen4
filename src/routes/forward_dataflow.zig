@@ -438,9 +438,9 @@ pub fn exactStepScratchBytes(spec: StepScratchSpec) u64 {
     total += 3 * alignUp4096(ta * i_moe * 2); // moe_g, moe_u, moe_mid
     total += alignUp4096(ta * i_moe); // moe_mid_q
     total += alignUp4096(@max(i_moe / 256, 1) * ta * 4); // moe_mid_s
-    total += 3 * alignUp4096(ta * h * 4); // moe_y2_acc, moe_y2_hi, moe_y2_f32
+    total += 3 * alignUp4096(m * h * 4); // moe_y2_acc, moe_y2_hi, moe_y2_f32
     total += alignUp4096(4); // moe_y2_ovf
-    total += alignUp4096(((ta + 31) / 32) * 4); // moe_y2_rovf
+    total += alignUp4096(((m + 31) / 32) * 4); // moe_y2_rovf
     if (spec.tokens_in_step >= 512) {
         total += 2 * alignUp4096(262144 * 4); // d5_ovf_idx, d5_ovf_val
         total += 2 * alignUp4096(524288 * 4); // d5_ht_key, d5_ht_val
@@ -595,9 +595,9 @@ pub fn dryRunVerifyScratch(scratch: *qs.Arena, spec: StepScratchSpec) qs.Error!u
     for (0..3) |_| _ = try scratch.allocTensor(&.{ ta, i_moe }, .bfloat16);
     _ = try scratch.allocTensor(&.{ ta, i_moe }, .int8);
     _ = try scratch.allocTensor(&.{ @max(@divTrunc(i_moe, 256), 1), ta }, .float32);
-    for (0..3) |_| _ = try scratch.allocTensor(&.{ ta, h }, .int32);
+    for (0..3) |_| _ = try scratch.allocTensor(&.{ m, h }, .int32);
     _ = try scratch.allocTensor(&.{1}, .uint32);
-    _ = try scratch.allocTensor(&.{@intCast((@as(u32, @intCast(ta)) + 31) / 32)}, .uint32);
+    _ = try scratch.allocTensor(&.{@intCast((spec.tokens_in_step + 31) / 32)}, .uint32);
     if (spec.tokens_in_step >= 512) {
         _ = try scratch.allocTensor(&.{262144}, .uint32);
         _ = try scratch.allocTensor(&.{262144}, .int32);
@@ -854,10 +854,10 @@ pub fn executeForwardStep(
     const moe_mid = try scratch.allocTensor(&.{ ta, i_moe }, .bfloat16);
     const moe_mid_q = try scratch.allocTensor(&.{ ta, i_moe }, .int8);
     const moe_mid_s = try scratch.allocTensor(&.{ @max(@divTrunc(i_moe, 256), 1), ta }, .float32);
-    const moe_y2_acc = try scratch.allocTensor(&.{ ta, h }, .int32);
-    const moe_y2_hi = try scratch.allocTensor(&.{ ta, h }, .int32);
+    const moe_y2_acc = try scratch.allocTensor(&.{ m, h }, .int32);
+    const moe_y2_hi = try scratch.allocTensor(&.{ m, h }, .int32);
     const moe_y2_ovf = try scratch.allocTensor(&.{1}, .uint32);
-    const moe_y2_rovf = try scratch.allocTensor(&.{@intCast((@as(u32, @intCast(ta)) + 31) / 32)}, .uint32);
+    const moe_y2_rovf = try scratch.allocTensor(&.{@intCast((m_u32 + 31) / 32)}, .uint32);
     const use_det5: bool = m_u32 >= 512;
     const d5_ovf_idx = if (use_det5) try scratch.allocTensor(&.{262144}, .uint32) else null;
     const d5_ovf_val = if (use_det5) try scratch.allocTensor(&.{262144}, .int32) else null;
@@ -866,7 +866,7 @@ pub fn executeForwardStep(
     const d5_ht_val = if (use_det5) try scratch.allocTensor(&.{524288}, .int32) else null;
     const d5_bloom = if (use_det5) try scratch.allocTensor(&.{4096}, .uint32) else null;
     const d5_ht_stat = if (use_det5) try scratch.allocTensor(&.{1}, .uint32) else null;
-    const moe_y2_f32 = try scratch.allocTensor(&.{ ta, h }, .float32);
+    const moe_y2_f32 = try scratch.allocTensor(&.{ m, h }, .float32);
     const moe_y2_bf16 = try scratch.allocTensor(&.{ m, h }, .bfloat16);
 
     const sh_g = try scratch.allocTensor(&.{ m, sh_inter }, .bfloat16);
@@ -982,12 +982,16 @@ pub fn executeForwardStep(
     const logits_bf16 = if (emit_logits) try scratch.allocTensor(&.{ lm_rows, vocab }, .bfloat16) else null;
 
     // ── Encode ENTIRE forward pass into ONE single CommandBuffer (0 drains!) ─
-    var cb = try ctx.beginCommandBuffer(true);
-    var enc = try cb.beginCompute();
+    // `StepScope` is the single owner for closing `enc`, releasing `cb` (dropping all open
+    // residency holds), and resetting `scratch` on every error path so failures never leave
+    // the executor stuck in `error.Busy`.
+    var step = try gpu_step.StepScope.begin(ctx, scratch);
+    errdefer step.abort();
+    const enc = &step.enc;
 
     var ple_emb_opt: ?qs.Tensor = null;
     if (active_ple_bind) |p| {
-        _ = try qwen4_model.dispatch.encodePleGatherHost(dev, pcache, &enc, .{
+        _ = try qwen4_model.dispatch.encodePleGatherHost(dev, pcache, enc, .{
             .table = p.table,
             .toks = p.toks,
             .params_i64 = p.params_i64,
@@ -1019,32 +1023,32 @@ pub fn executeForwardStep(
                 const lin_sc_ple = lin_sc_ple_hoisted;
                 var ple_emb_cache: linear_dispatch.ActCache = .{};
                 // 1) key_raw = emb @ key_proj^T [m, hc*h], val = emb @ value_proj^T [m, h]
-                try linear_dispatch.encodeLinear(dev, pcache, &enc, ple_emb, pw.key_proj, hc_sc.up, &ple_emb_cache, lin_sc_ple);
-                try linear_dispatch.encodeLinear(dev, pcache, &enc, ple_emb, pw.value_proj, br_out, &ple_emb_cache, lin_sc_ple);
+                try linear_dispatch.encodeLinear(dev, pcache, enc, ple_emb, pw.key_proj, hc_sc.up, &ple_emb_cache, lin_sc_ple);
+                try linear_dispatch.encodeLinear(dev, pcache, enc, ple_emb, pw.value_proj, br_out, &ple_emb_cache, lin_sc_ple);
                 enc.memoryBarrierBuffers();
 
                 // 2) key4 = hcGroupNorm(key_raw, norm_key), query4 = hcGroupNorm(h_cur, norm_query)
                 const key_raw_3d = try viewAs(hc_sc.up, &.{ m, hc, h }, .bfloat16);
-                try encodeHcGroupNorm(dev, pcache, &enc, key_raw_3d, pw.norm_key, cfg.rms_norm_eps, hc_sc.n4_unit, hc_sc.n4);
-                try encodeHcGroupNorm(dev, pcache, &enc, h_cur, pw.norm_query, cfg.rms_norm_eps, hc_sc.n4_unit, hc_sc.mix);
+                try encodeHcGroupNorm(dev, pcache, enc, key_raw_3d, pw.norm_key, cfg.rms_norm_eps, hc_sc.n4_unit, hc_sc.n4);
+                try encodeHcGroupNorm(dev, pcache, enc, h_cur, pw.norm_query, cfg.rms_norm_eps, hc_sc.n4_unit, hc_sc.mix);
 
                 // 3) gate = sum_d(key4 * query4) / sqrt(h), g_sig = sigmoid(sign(gate) * sqrt(max(|gate|, 1e-6)))
-                try qs.ops.elemwiseBf16(dev, pcache, &enc, hc_sc.n4, hc_sc.mix, hc_sc.prod, .mul);
+                try qs.ops.elemwiseBf16(dev, pcache, enc, hc_sc.n4, hc_sc.mix, hc_sc.prod, .mul);
                 enc.memoryBarrierBuffers();
-                try qs.ops.reduceAxis(dev, pcache, &enc, hc_sc.prod, hc_sc.raw_inj, 2, .sum);
+                try qs.ops.reduceAxis(dev, pcache, enc, hc_sc.prod, hc_sc.raw_inj, 2, .sum);
                 enc.memoryBarrierBuffers();
                 const inv_sqrt_h: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(h_u32)));
-                try encodePleGateSigBf16(dev, pcache, &enc, hc_sc.raw_inj, hc_sc.sig_inj, inv_sqrt_h);
+                try encodePleGateSigBf16(dev, pcache, enc, hc_sc.raw_inj, hc_sc.sig_inj, inv_sqrt_h);
                 enc.memoryBarrierBuffers();
 
                 // 4) gv = reshape(g_sig * reshape(val, [m, 1, h]), [m, hc*h])
                 const g_sig_3d = try viewAs(hc_sc.sig_inj, &.{ m, hc, 1 }, .bfloat16);
                 const val_3d = try viewAs(br_out, &.{ m, 1, h }, .bfloat16);
-                try qs.ops.elemwiseBroadcast(dev, pcache, &enc, g_sig_3d, val_3d, hc_sc.mix, .mul);
+                try qs.ops.elemwiseBroadcast(dev, pcache, enc, g_sig_3d, val_3d, hc_sc.mix, .mul);
                 enc.memoryBarrierBuffers();
 
                 // 5) gvn = reshape(hcGroupNorm(gv, norm_conv), [m, hc*h])
-                try encodeHcGroupNorm(dev, pcache, &enc, hc_sc.mix, pw.norm_conv, cfg.rms_norm_eps, hc_sc.n4_unit, hc_sc.prod);
+                try encodeHcGroupNorm(dev, pcache, enc, hc_sc.mix, pw.norm_conv, cfg.rms_norm_eps, hc_sc.n4_unit, hc_sc.prod);
 
                 // 6) Dilated causal depthwise Conv1D + SiLU + residual combine (`h_nxt = h_cur + gv + silu(conv(gvn))`)
                 const ple_dilation: u32 = ple_dilation_hoisted;
@@ -1055,7 +1059,7 @@ pub fn executeForwardStep(
                     ple_zero_state_hoisted.?;
                 const has_prev = slot_state.ple_conv_state != null and slot_state.ple_conv_valid;
 
-                _ = try turbonax.qwen4.shared.encodePleConv(dev, pcache, &enc, .{
+                _ = try turbonax.qwen4.shared.encodePleConv(dev, pcache, enc, .{
                     .gvn_in = try viewAs(hc_sc.prod, &.{ 1, m, kh }, .bfloat16),
                     .prev_state = ple_prev_state,
                     .conv_w = pw.conv_w,
@@ -1069,7 +1073,7 @@ pub fn executeForwardStep(
                 enc.memoryBarrierBuffers();
                 std.mem.swap(qs.Tensor, &h_cur, &h_nxt);
                 if (slot_state.ple_conv_state) |pcs| {
-                    try qs.ops.copyStrided(dev, pcache, &enc, ple_conv_next, pcs);
+                    try qs.ops.copyStrided(dev, pcache, enc, ple_conv_next, pcs);
                     enc.memoryBarrierBuffers();
                     ple_conv_updated = true;
                 }
@@ -1077,19 +1081,19 @@ pub fn executeForwardStep(
         }
 
         // 1. Pre-attention HC read
-        try encodeHcRead(dev, pcache, &enc, h_cur, lw.hc_attn, cfg.rms_norm_eps, mixed, inj, hc_sc);
+        try encodeHcRead(dev, pcache, enc, h_cur, lw.hc_attn, cfg.rms_norm_eps, mixed, inj, hc_sc);
 
         // 2. Attention (GDN or Full-Attn + QSA)
         var attn_cache: linear_dispatch.ActCache = .{};
         if (!is_full) {
             const g = lw.attn.linear;
-            try linear_dispatch.encodeLinear(dev, pcache, &enc, mixed, g.in_proj_qkv, gdn_qkv, &attn_cache, lin_sc_h);
-            try linear_dispatch.encodeLinear(dev, pcache, &enc, mixed, g.in_proj_z, gdn_z, &attn_cache, lin_sc_h);
-            try linear_dispatch.encodeLinear(dev, pcache, &enc, mixed, g.in_proj_a, gdn_a, &attn_cache, lin_sc_h);
-            try linear_dispatch.encodeLinear(dev, pcache, &enc, mixed, g.in_proj_b, gdn_b, &attn_cache, lin_sc_h);
+            try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, g.in_proj_qkv, gdn_qkv, &attn_cache, lin_sc_h);
+            try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, g.in_proj_z, gdn_z, &attn_cache, lin_sc_h);
+            try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, g.in_proj_a, gdn_a, &attn_cache, lin_sc_h);
+            try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, g.in_proj_b, gdn_b, &attn_cache, lin_sc_h);
             enc.memoryBarrierBuffers();
 
-            _ = try qwen4_model.dispatch.encodeGdnConvQkNorm(dev, pcache, &enc, .{
+            _ = try qwen4_model.dispatch.encodeGdnConvQkNorm(dev, pcache, enc, .{
                 .qkv_in = gdn_qkv,
                 .conv_w = g.conv1d_w,
                 .conv_state_io = slot_state.gdn_conv_states[gdn_idx],
@@ -1103,7 +1107,7 @@ pub fn executeForwardStep(
                 .conv_k = gdn_conv_k,
                 .eps = cfg.rms_norm_eps,
             });
-            _ = try qwen4_model.dispatch.encodeGdnDecayBeta(dev, pcache, &enc, .{
+            _ = try qwen4_model.dispatch.encodeGdnDecayBeta(dev, pcache, enc, .{
                 .a_in = gdn_a,
                 .b_in = gdn_b,
                 .a_log = g.a_log,
@@ -1115,7 +1119,7 @@ pub fn executeForwardStep(
             });
             enc.memoryBarrierBuffers();
 
-            _ = try turbonax.qwen4.shared.encodeGdnChunk(dev, pcache, &enc, .{
+            _ = try turbonax.qwen4.shared.encodeGdnChunk(dev, pcache, enc, .{
                 .q_in = gdn_q,
                 .k_in = gdn_k,
                 .v_in = gdn_v,
@@ -1131,7 +1135,7 @@ pub fn executeForwardStep(
             const gdn_y_3d = try viewAs(gdn_y, &.{ m, @intCast(gdn_hv), @intCast(gdn_dk) }, .bfloat16);
             if (g.out_proj == .hint8 and m_u32 <= 4 and gdn_dk == 128) {
                 const y_rot = lin_sc_gdn.rot_bf16.?;
-                _ = try turbonax.qwen4.int8.encodeGdnNormGateRot(dev, pcache, &enc, .{
+                _ = try turbonax.qwen4.int8.encodeGdnNormGateRot(dev, pcache, enc, .{
                     .y_in = gdn_y_3d,
                     .z_buf = gdn_z,
                     .norm_w = g.norm_w,
@@ -1140,13 +1144,13 @@ pub fn executeForwardStep(
                     .eps = cfg.rms_norm_eps,
                 });
                 enc.memoryBarrierBuffers();
-                _ = try turbonax.nax_int8.dispatch.encodeGemv(dev, pcache, &enc, y_rot, .{
+                _ = try turbonax.nax_int8.dispatch.encodeGemv(dev, pcache, enc, y_rot, .{
                     .i8_b256f = .{ .w_q = g.out_proj.hint8.w_q, .w_s = g.out_proj.hint8.w_s },
                 }, .none, br_out);
             } else if (g.out_proj == .hint8 and gdn_dk == 128) {
                 const yq = lin_sc_gdn.quant_i8.?;
                 const ys = lin_sc_gdn.quant_s.?;
-                _ = try turbonax.qwen4.int8.encodeGdnNormGateQuant(dev, pcache, &enc, .{
+                _ = try turbonax.qwen4.int8.encodeGdnNormGateQuant(dev, pcache, enc, .{
                     .y_in = gdn_y_3d,
                     .z_buf = gdn_z,
                     .norm_w = g.norm_w,
@@ -1158,13 +1162,13 @@ pub fn executeForwardStep(
                 });
                 enc.memoryBarrierBuffers();
                 const core: turbonax.nax_int8.dispatch.CoreKind = if (m_u32 <= 16) .narrow_m16_bn64 else .dense_bm64;
-                _ = try turbonax.nax_int8.dispatch.encodeDense(dev, pcache, &enc, core, .{ .x_q = yq, .x_scales = ys }, .{
+                _ = try turbonax.nax_int8.dispatch.encodeDense(dev, pcache, enc, core, .{ .x_q = yq, .x_scales = ys }, .{
                     .i8_b256f = .{ .w_q = g.out_proj.hint8.w_q, .w_s = g.out_proj.hint8.w_s },
                 }, .none, br_out);
             } else {
                 const gdn_z_3d = try viewAs(gdn_z, &.{ m, @intCast(gdn_hv), @intCast(gdn_dk) }, .bfloat16);
                 const gdn_gated_3d = try viewAs(gdn_gated, &.{ m, @intCast(gdn_hv), @intCast(gdn_dk) }, .bfloat16);
-                _ = try turbonax.qwen4.bf16.encodeBf16GdnNormGate(dev, pcache, &enc, .{
+                _ = try turbonax.qwen4.bf16.encodeBf16GdnNormGate(dev, pcache, enc, .{
                     .y_in = gdn_y_3d,
                     .z_in = gdn_z_3d,
                     .norm_w = g.norm_w,
@@ -1174,42 +1178,42 @@ pub fn executeForwardStep(
                 if (active_route == .oq4e) telemetry.record(.sigtab_gate);
                 enc.memoryBarrierBuffers();
                 var out_cache: linear_dispatch.ActCache = .{};
-                try linear_dispatch.encodeLinear(dev, pcache, &enc, gdn_gated, g.out_proj, br_out, &out_cache, lin_sc_gdn);
+                try linear_dispatch.encodeLinear(dev, pcache, enc, gdn_gated, g.out_proj, br_out, &out_cache, lin_sc_gdn);
                 if (active_route == .oq4e and g.out_proj == .q4_g64 and m_u32 <= 16) telemetry.record(.q4_row_inv);
             }
             enc.memoryBarrierBuffers();
             gdn_idx += 1;
         } else {
             const f = lw.attn.full;
-            try linear_dispatch.encodeLinear(dev, pcache, &enc, mixed, f.q_proj, attn_q_full, &attn_cache, lin_sc_h);
-            try linear_dispatch.encodeLinear(dev, pcache, &enc, mixed, f.k_proj, try viewAs(attn_k_raw, &.{ m, kv_tot }, .bfloat16), &attn_cache, lin_sc_h);
-            try linear_dispatch.encodeLinear(dev, pcache, &enc, mixed, f.v_proj, try viewAs(attn_v_raw, &.{ m, kv_tot }, .bfloat16), &attn_cache, lin_sc_h);
+            try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.q_proj, attn_q_full, &attn_cache, lin_sc_h);
+            try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.k_proj, try viewAs(attn_k_raw, &.{ m, kv_tot }, .bfloat16), &attn_cache, lin_sc_h);
+            try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.v_proj, try viewAs(attn_v_raw, &.{ m, kv_tot }, .bfloat16), &attn_cache, lin_sc_h);
             enc.memoryBarrierBuffers();
 
             // Split interleaved [M*HQ, 2, D] -> q_raw [M, HQ, D] and q_gate [M, HQ, D]
-            try qs.ops.stridedSliceCopyBf16(dev, pcache, &enc, attn_q_full, attn_q_raw, m_u32 * hq, 2, 0, 1, hd);
-            try qs.ops.stridedSliceCopyBf16(dev, pcache, &enc, attn_q_full, attn_q_gate, m_u32 * hq, 2, 1, 1, hd);
+            try qs.ops.stridedSliceCopyBf16(dev, pcache, enc, attn_q_full, attn_q_raw, m_u32 * hq, 2, 0, 1, hd);
+            try qs.ops.stridedSliceCopyBf16(dev, pcache, enc, attn_q_full, attn_q_gate, m_u32 * hq, 2, 1, 1, hd);
             enc.memoryBarrierBuffers();
 
             // Q/K RMSNorm (effective 1+w already applied at load time)
-            try qs.ops.rmsNorm(dev, pcache, &enc, try viewAs(attn_q_raw, &.{ m * @as(i32, @intCast(hq)), @intCast(hd) }, .bfloat16), f.q_norm, try viewAs(attn_q_norm, &.{ m * @as(i32, @intCast(hq)), @intCast(hd) }, .bfloat16), cfg.rms_norm_eps);
-            try qs.ops.rmsNorm(dev, pcache, &enc, try viewAs(attn_k_raw, &.{ m * @as(i32, @intCast(hkv)), @intCast(hd) }, .bfloat16), f.k_norm, try viewAs(attn_k_norm, &.{ m * @as(i32, @intCast(hkv)), @intCast(hd) }, .bfloat16), cfg.rms_norm_eps);
+            try qs.ops.rmsNorm(dev, pcache, enc, try viewAs(attn_q_raw, &.{ m * @as(i32, @intCast(hq)), @intCast(hd) }, .bfloat16), f.q_norm, try viewAs(attn_q_norm, &.{ m * @as(i32, @intCast(hq)), @intCast(hd) }, .bfloat16), cfg.rms_norm_eps);
+            try qs.ops.rmsNorm(dev, pcache, enc, try viewAs(attn_k_raw, &.{ m * @as(i32, @intCast(hkv)), @intCast(hd) }, .bfloat16), f.k_norm, try viewAs(attn_k_norm, &.{ m * @as(i32, @intCast(hkv)), @intCast(hd) }, .bfloat16), cfg.rms_norm_eps);
             enc.memoryBarrierBuffers();
 
             // Partial RoPE (reads strided [1, H, M, D] directly -> writes contiguous [1, H, M, D])
             const q_bhsd = viewBhsdFromMhd(attn_q_norm, m, @intCast(hq), @intCast(hd));
             const k_bhsd = viewBhsdFromMhd(attn_k_norm, m, @intCast(hkv), @intCast(hd));
             const v_bhsd = viewBhsdFromMhd(attn_v_raw, m, @intCast(hkv), @intCast(hd));
-            try qs.ops.rope(dev, pcache, &enc, q_bhsd, attn_q_rot, rotary_dim, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos));
-            try qs.ops.rope(dev, pcache, &enc, k_bhsd, attn_k_rot, rotary_dim, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos));
+            try qs.ops.rope(dev, pcache, enc, q_bhsd, attn_q_rot, rotary_dim, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos));
+            try qs.ops.rope(dev, pcache, enc, k_bhsd, attn_k_rot, rotary_dim, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos));
             enc.memoryBarrierBuffers();
 
             // Append K+V into persistent per-slot cache at `slot_state.kv_pos`
             const kv_k_dst = slot_state.kv_k_caches[full_idx];
             const kv_v_dst = slot_state.kv_v_caches[full_idx];
-            try qs.ops.copyStrided(dev, pcache, &enc, v_bhsd, attn_v_contig);
+            try qs.ops.copyStrided(dev, pcache, enc, v_bhsd, attn_v_contig);
             enc.memoryBarrierBuffers();
-            try qs.ops.kvAppendPairBf16(dev, pcache, &enc, attn_k_rot, attn_v_contig, kv_k_dst, kv_v_dst, slot_state.kv_pos);
+            try qs.ops.kvAppendPairBf16(dev, pcache, enc, attn_k_rot, attn_v_contig, kv_k_dst, kv_v_dst, slot_state.kv_pos);
             telemetry.record(.kv_append);
             enc.memoryBarrierBuffers();
 
@@ -1230,10 +1234,10 @@ pub fn executeForwardStep(
 
             const has_valid_idx_qk = (linearOutDim(f.idx_qk) == qsa_qk_dim);
             if (has_valid_idx_qk) {
-                try linear_dispatch.encodeLinear(dev, pcache, &enc, mixed, f.idx_qk, qsa_qk_raw, &attn_cache, lin_sc_h);
+                try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.idx_qk, qsa_qk_raw, &attn_cache, lin_sc_h);
                 enc.memoryBarrierBuffers();
-                try qs.ops.stridedSliceCopyBf16(dev, pcache, &enc, qsa_qk_raw, try viewAs(qsa_q_raw, &.{ m, qsa_q_dim }, .bfloat16), m_u32, qsa_nh + 1, 0, qsa_nh, qsa_hd);
-                try qs.ops.stridedSliceCopyBf16(dev, pcache, &enc, qsa_qk_raw, qsa_k_raw, m_u32, qsa_nh + 1, qsa_nh, 1, qsa_hd);
+                try qs.ops.stridedSliceCopyBf16(dev, pcache, enc, qsa_qk_raw, try viewAs(qsa_q_raw, &.{ m, qsa_q_dim }, .bfloat16), m_u32, qsa_nh + 1, 0, qsa_nh, qsa_hd);
+                try qs.ops.stridedSliceCopyBf16(dev, pcache, enc, qsa_qk_raw, qsa_k_raw, m_u32, qsa_nh + 1, qsa_nh, 1, qsa_hd);
                 enc.memoryBarrierBuffers();
 
                 // Concatenate raw_tail[0..tail_len] + qsa_k_raw[0..m] BEFORE norm/RoPE
@@ -1241,7 +1245,7 @@ pub fn executeForwardStep(
                 if (tail_len > 0 and full_idx < slot_state.qsa_k_raw_tails.len) {
                     const tail_src = try viewAs(slot_state.qsa_k_raw_tails[full_idx], &.{ @intCast(tail_len), @intCast(qsa_hd) }, .bfloat16);
                     cat_k_view = try viewAs(qsa_cat_k, &.{ @intCast(cat_len), @intCast(qsa_hd) }, .bfloat16);
-                    try qs.ops.concatAxis2(dev, pcache, &enc, tail_src, qsa_k_raw, cat_k_view, 1, tail_len, m_u32, qsa_hd);
+                    try qs.ops.concatAxis2(dev, pcache, enc, tail_src, qsa_k_raw, cat_k_view, 1, tail_len, m_u32, qsa_hd);
                     enc.memoryBarrierBuffers();
                 }
 
@@ -1254,18 +1258,18 @@ pub fn executeForwardStep(
                     const pool_norm_bf16 = try viewAs(qsa_pool_norm_bf16, &.{ @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16);
                     const pool_rot_bf16 = try viewAs(qsa_pool_rot_bf16, &.{ 1, 1, @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16);
 
-                    try qs.ops.cast(dev, pcache, &enc, full_k_3d, pool_in_f32);
+                    try qs.ops.cast(dev, pcache, enc, full_k_3d, pool_in_f32);
                     enc.memoryBarrierBuffers();
-                    try qs.ops.reduceAxis(dev, pcache, &enc, pool_in_f32, pool_mean_f32, 1, .mean);
+                    try qs.ops.reduceAxis(dev, pcache, enc, pool_in_f32, pool_mean_f32, 1, .mean);
                     enc.memoryBarrierBuffers();
-                    try qs.ops.cast(dev, pcache, &enc, pool_mean_f32, pool_mean_bf16);
+                    try qs.ops.cast(dev, pcache, enc, pool_mean_f32, pool_mean_bf16);
                     enc.memoryBarrierBuffers();
-                    try qs.ops.rmsNorm(dev, pcache, &enc, pool_mean_bf16, f.idx_k_norm, pool_norm_bf16, cfg.rms_norm_eps);
+                    try qs.ops.rmsNorm(dev, pcache, enc, pool_mean_bf16, f.idx_k_norm, pool_norm_bf16, cfg.rms_norm_eps);
                     enc.memoryBarrierBuffers();
                     try qs.ops.rope(
                         dev,
                         pcache,
-                        &enc,
+                        enc,
                         try viewAs(pool_norm_bf16, &.{ 1, 1, @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16),
                         pool_rot_bf16,
                         qsa_rope_dim,
@@ -1286,7 +1290,7 @@ pub fn executeForwardStep(
                         .bfloat16,
                     );
                     dst_slice.owner = k_pool_t.owner;
-                    try qs.ops.copyStrided(dev, pcache, &enc, try viewAs(pool_rot_bf16, &.{ @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16), dst_slice);
+                    try qs.ops.copyStrided(dev, pcache, enc, try viewAs(pool_rot_bf16, &.{ @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16), dst_slice);
                     enc.memoryBarrierBuffers();
                 }
 
@@ -1302,7 +1306,7 @@ pub fn executeForwardStep(
                     );
                     rem_src.owner = cat_k_view.owner;
                     const tail_dst = try viewAs(slot_state.qsa_k_raw_tails[full_idx], &.{ @intCast(rem), @intCast(qsa_hd) }, .bfloat16);
-                    try qs.ops.copyStrided(dev, pcache, &enc, rem_src, tail_dst);
+                    try qs.ops.copyStrided(dev, pcache, enc, rem_src, tail_dst);
                     enc.memoryBarrierBuffers();
                 }
             }
@@ -1312,32 +1316,32 @@ pub fn executeForwardStep(
             const kv_v_act = sliceKvActive(kv_v_dst, total_kv);
             if (use_sparse_qsa) {
                 if (has_valid_idx_qk) {
-                    try qs.ops.rmsNorm(dev, pcache, &enc, try viewAs(qsa_q_raw, &.{ m * @as(i32, @intCast(qsa_nh)), @intCast(qsa_hd) }, .bfloat16), f.idx_q_norm, try viewAs(qsa_q_norm, &.{ m * @as(i32, @intCast(qsa_nh)), @intCast(qsa_hd) }, .bfloat16), cfg.rms_norm_eps);
+                    try qs.ops.rmsNorm(dev, pcache, enc, try viewAs(qsa_q_raw, &.{ m * @as(i32, @intCast(qsa_nh)), @intCast(qsa_hd) }, .bfloat16), f.idx_q_norm, try viewAs(qsa_q_norm, &.{ m * @as(i32, @intCast(qsa_nh)), @intCast(qsa_hd) }, .bfloat16), cfg.rms_norm_eps);
                     enc.memoryBarrierBuffers();
-                    try qs.ops.rope(dev, pcache, &enc, viewBhsdFromMhd(qsa_q_norm, m, @intCast(qsa_nh), @intCast(qsa_hd)), qsa_q_rot, qsa_rope_dim, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos));
+                    try qs.ops.rope(dev, pcache, enc, viewBhsdFromMhd(qsa_q_norm, m, @intCast(qsa_nh), @intCast(qsa_hd)), qsa_q_rot, qsa_rope_dim, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos));
                     enc.memoryBarrierBuffers();
                 } else {
-                    try qs.ops.fillU32(dev, pcache, &enc, try viewAs(qsa_q_rot, &.{ @intCast(qsa_q_rot.nbytes() / 4) }, .uint32), 0);
+                    try qs.ops.fillU32(dev, pcache, enc, try viewAs(qsa_q_rot, &.{ @intCast(qsa_q_rot.nbytes() / 4) }, .uint32), 0);
                     enc.memoryBarrierBuffers();
                 }
                 const k_pool_active = try viewAs(slot_state.qsa_k_pools[full_idx], &.{ @intCast(nb_after), @intCast(qsa_hd) }, .bfloat16);
                 const scores_active = try viewAs(qsa_scores, &.{ m, @intCast(nb_after) }, .float32);
                 const block_topk: u32 = @min(@max(cfg.qsa.budget / qsa_blk_sz, 1), nb_after);
                 const ids_active = try viewAs(qsa_ids, &.{ m, @intCast(block_topk) }, .int32);
-                _ = try turbonax.attn.bf16.encodeQsaScore(dev, pcache, &enc, .{
+                _ = try turbonax.attn.bf16.encodeQsaScore(dev, pcache, enc, .{
                     .q_idx = try viewAs(qsa_q_rot, &.{ @intCast(qsa_nh), m, @intCast(qsa_hd) }, .bfloat16),
                     .k_pool = k_pool_active,
                     .scores = scores_active,
                 }, .{ .blk_size = qsa_blk_sz, .q_offset = slot_state.kv_pos, .is_causal = true });
                 enc.memoryBarrierBuffers();
-                _ = try turbonax.attn.bf16.encodeQsaSelectTopK(dev, pcache, &enc, .{
+                _ = try turbonax.attn.bf16.encodeQsaSelectTopK(dev, pcache, enc, .{
                     .scores = scores_active,
                     .ids = ids_active,
                 }, .{ .q_offset = @intCast(slot_state.kv_pos), .ratio = qsa_blk_sz });
                 enc.memoryBarrierBuffers();
 
                 if (m_u32 > 1) {
-                    _ = try turbonax.attn.bf16.encodeQsaGatherPrefill(dev, pcache, &enc, .{
+                    _ = try turbonax.attn.bf16.encodeQsaGatherPrefill(dev, pcache, enc, .{
                         .q = attn_q_rot,
                         .k = kv_k_act,
                         .v = kv_v_act,
@@ -1350,7 +1354,7 @@ pub fn executeForwardStep(
                         .scale = sdpa_scale,
                     });
                 } else {
-                    _ = try turbonax.attn.bf16.encodeQsaGatherDecodePartial(dev, pcache, &enc, .{
+                    _ = try turbonax.attn.bf16.encodeQsaGatherDecodePartial(dev, pcache, enc, .{
                         .q = attn_q_rot,
                         .k = kv_k_act,
                         .v = kv_v_act,
@@ -1364,7 +1368,7 @@ pub fn executeForwardStep(
                         .scale = sdpa_scale,
                     });
                     enc.memoryBarrierBuffers();
-                    _ = try turbonax.attn.bf16.encodeQsaGatherDecodeMerge(dev, pcache, &enc, .{
+                    _ = try turbonax.attn.bf16.encodeQsaGatherDecodeMerge(dev, pcache, enc, .{
                         .pacc = qsa_pacc,
                         .pml = qsa_pml,
                         .out = attn_sdpa,
@@ -1374,7 +1378,7 @@ pub fn executeForwardStep(
                 try qs.ops.sdpa(
                     dev,
                     pcache,
-                    &enc,
+                    enc,
                     attn_q_rot,
                     kv_k_act,
                     kv_v_act,
@@ -1388,14 +1392,14 @@ pub fn executeForwardStep(
             enc.memoryBarrierBuffers();
 
             // Transpose [1, HQ, M, D] -> [M, HQ, D]
-            try qs.ops.copyStrided(dev, pcache, &enc, viewMhdFromBhsd(attn_sdpa, m, @intCast(hq), @intCast(hd)), attn_mhd);
+            try qs.ops.copyStrided(dev, pcache, enc, viewMhdFromBhsd(attn_sdpa, m, @intCast(hq), @intCast(hd)), attn_mhd);
             enc.memoryBarrierBuffers();
 
             // Output gate * attn_out -> o_proj
             const attn_2d = try viewAs(attn_mhd, &.{ m, q_tot }, .bfloat16);
             const gate_2d = try viewAs(attn_q_gate, &.{ m, q_tot }, .bfloat16);
             if (active_route == .oq4e and weights.sigtab_bf16 != null) {
-                _ = try turbonax.nax_bf16.sigtab_gates.encodeSigmoidGateMul(dev, pcache, &enc, .{
+                _ = try turbonax.nax_bf16.sigtab_gates.encodeSigmoidGateMul(dev, pcache, enc, .{
                     .x = attn_2d,
                     .gate = gate_2d,
                     .sigtab = weights.sigtab_bf16.?,
@@ -1405,29 +1409,29 @@ pub fn executeForwardStep(
                 telemetry.record(.sigtab_gate);
                 enc.memoryBarrierBuffers();
                 var o_cache: linear_dispatch.ActCache = .{};
-                try linear_dispatch.encodeLinear(dev, pcache, &enc, attn_gated, f.o_proj, br_out, &o_cache, lin_sc_attn);
+                try linear_dispatch.encodeLinear(dev, pcache, enc, attn_gated, f.o_proj, br_out, &o_cache, lin_sc_attn);
                 if (f.o_proj == .q4_g64 and m_u32 <= 16) telemetry.record(.q4_row_inv);
             } else {
-                try qs.ops.sigmoid(dev, pcache, &enc, gate_2d, attn_sig_g);
+                try qs.ops.sigmoid(dev, pcache, enc, gate_2d, attn_sig_g);
                 enc.memoryBarrierBuffers();
-                try qs.ops.elemwiseBf16(dev, pcache, &enc, attn_2d, attn_sig_g, attn_gated, .mul);
+                try qs.ops.elemwiseBf16(dev, pcache, enc, attn_2d, attn_sig_g, attn_gated, .mul);
                 enc.memoryBarrierBuffers();
                 var o_cache: linear_dispatch.ActCache = .{};
-                try linear_dispatch.encodeLinear(dev, pcache, &enc, attn_gated, f.o_proj, br_out, &o_cache, lin_sc_attn);
+                try linear_dispatch.encodeLinear(dev, pcache, enc, attn_gated, f.o_proj, br_out, &o_cache, lin_sc_attn);
             }
             enc.memoryBarrierBuffers();
             full_idx += 1;
         }
 
         // 3. Post-attention HC write (`h_nxt = h_cur + br_out * inj`)
-        try encodeHcWrite(dev, pcache, &enc, h_cur, br_out, inj, h_nxt, hc_sc.add4);
+        try encodeHcWrite(dev, pcache, enc, h_cur, br_out, inj, h_nxt, hc_sc.add4);
         telemetry.record(.hc_mix);
         std.mem.swap(qs.Tensor, &h_cur, &h_nxt);
 
         // 4. Pre-MLP HC read
-        try encodeHcRead(dev, pcache, &enc, h_cur, lw.hc_mlp, cfg.rms_norm_eps, mixed, inj, hc_sc);
+        try encodeHcRead(dev, pcache, enc, h_cur, lw.hc_mlp, cfg.rms_norm_eps, mixed, inj, hc_sc);
 
-        // 5. MoE Router (chunked in <=16-row windows for any prefill M) + Deterministic GPU CSR Route Sort
+        // 5. MoE Router (single dispatch for all M rows via grid.y) + Deterministic GPU CSR Route Sort
         const wr_t = switch (lw.moe.router) {
             .bf16 => |t| t,
             else => return error.UnsupportedLinearLayout,
@@ -1436,39 +1440,19 @@ pub fn executeForwardStep(
             .bf16 => |t| try viewAs(t, &.{h}, .bfloat16),
             else => return error.UnsupportedLinearLayout,
         };
-        var row_off: u32 = 0;
-        while (row_off < m_u32) {
-            const chunk: u32 = @min(m_u32 - row_off, 16);
-            const x_off_b: usize = @as(usize, row_off) * @as(usize, h_u32) * 2;
-            const i_off_b: usize = @as(usize, row_off) * @as(usize, topk) * 4;
-            const sc_elem_b: usize = r_scores.dtype.byteSize();
-            const s_off_b: usize = @as(usize, row_off) * @as(usize, topk) * sc_elem_b;
-            const g_off_b: usize = @as(usize, row_off) * sc_elem_b;
-
-            var x_sub = try qs.Tensor.initContiguous(mixed.mtl_buf, mixed.byte_offset + x_off_b, if (mixed.host_ptr) |p| p + x_off_b else null, &.{ @intCast(chunk), h }, .bfloat16);
-            x_sub.owner = mixed.owner;
-            var ind_sub = try qs.Tensor.initContiguous(r_inds.mtl_buf, r_inds.byte_offset + i_off_b, if (r_inds.host_ptr) |p| p + i_off_b else null, &.{@intCast(chunk * topk)}, .uint32);
-            ind_sub.owner = r_inds.owner;
-            var sc_sub = try qs.Tensor.initContiguous(r_scores.mtl_buf, r_scores.byte_offset + s_off_b, if (r_scores.host_ptr) |p| p + s_off_b else null, &.{@intCast(chunk * topk)}, r_scores.dtype);
-            sc_sub.owner = r_scores.owner;
-            var sg_sub = try qs.Tensor.initContiguous(r_sg.mtl_buf, r_sg.byte_offset + g_off_b, if (r_sg.host_ptr) |p| p + g_off_b else null, &.{@intCast(chunk)}, r_sg.dtype);
-            sg_sub.owner = r_sg.owner;
-
-            _ = try turbonax.nax_int8.moe_router.encodeMoeRouterDecode(dev, pcache, &enc, .{
-                .x_in = x_sub,
-                .w_r = wr_t,
-                .w_sg = wsg_t,
-                .inds = ind_sub,
-                .scores = sc_sub,
-                .sg_logit = sg_sub,
-                .topk = topk,
-            });
-            row_off += chunk;
-        }
+        _ = try turbonax.nax_int8.moe_router.encodeMoeRouterDecode(dev, pcache, enc, .{
+            .x_in = mixed,
+            .w_r = wr_t,
+            .w_sg = wsg_t,
+            .inds = r_inds,
+            .scores = r_scores,
+            .sg_logit = r_sg,
+            .topk = topk,
+        });
         telemetry.record(.moe_router);
         enc.memoryBarrierBuffers();
 
-        _ = try qwen4_model.dispatch.encodeMoeRouteSort(dev, pcache, &enc, .{
+        _ = try qwen4_model.dispatch.encodeMoeRouteSort(dev, pcache, enc, .{
             .r_inds = r_inds,
             .r_scores = r_scores,
             .expert_offsets = moe_offs,
@@ -1482,13 +1466,13 @@ pub fn executeForwardStep(
 
         // Shared expert: `sh_down = down(silu(gate(mixed)) * up(mixed))`
         var moe_cache: linear_dispatch.ActCache = .{};
-        try linear_dispatch.encodeLinear(dev, pcache, &enc, mixed, lw.moe.shared_gate, sh_g, &moe_cache, lin_sc_h);
-        try linear_dispatch.encodeLinear(dev, pcache, &enc, mixed, lw.moe.shared_up, sh_u, &moe_cache, lin_sc_h);
+        try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, lw.moe.shared_gate, sh_g, &moe_cache, lin_sc_h);
+        try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, lw.moe.shared_up, sh_u, &moe_cache, lin_sc_h);
         enc.memoryBarrierBuffers();
-        try qs.ops.elemwiseBf16(dev, pcache, &enc, sh_g, sh_u, sh_act, .silu_mul);
+        try qs.ops.elemwiseBf16(dev, pcache, enc, sh_g, sh_u, sh_act, .silu_mul);
         enc.memoryBarrierBuffers();
         var sh_cache: linear_dispatch.ActCache = .{};
-        try linear_dispatch.encodeLinear(dev, pcache, &enc, sh_act, lw.moe.shared_down, sh_down, &sh_cache, lin_sc_sh);
+        try linear_dispatch.encodeLinear(dev, pcache, enc, sh_act, lw.moe.shared_down, sh_down, &sh_cache, lin_sc_sh);
         enc.memoryBarrierBuffers();
 
         // Routed experts (Stage 1 + SwiGLU + Stage 2 + shared-gate merge -> br_out)
@@ -1499,7 +1483,7 @@ pub fn executeForwardStep(
                 const xq = lin_sc_h.quant_i8.?;
                 const xs = lin_sc_h.quant_s.?;
                 if (moe_cache.x_q == null) {
-                    _ = try turbonax.qwen4.int8.encodeH256RotQuant(dev, pcache, &enc, .{
+                    _ = try turbonax.qwen4.int8.encodeH256RotQuant(dev, pcache, enc, .{
                         .x_in = mixed,
                         .q_out = xq,
                         .s_out = xs,
@@ -1517,31 +1501,31 @@ pub fn executeForwardStep(
                     .hint4l => |e| .{ .hint4l_g16 = .{ .w_packed = try flatten3dTo2d(e.dn_w), .mscales = try flatten3dTo2d(e.dn_m), .w_s = try flattenScales3dTo2d(e.dn_s) } },
                     else => unreachable,
                 };
-                _ = try turbonax.nax_int8.dispatch.encodeMoe(dev, pcache, &enc, .{ .expert_offsets = moe_offs, .token_indices = moe_toks }, .{ .x_q = xq, .x_scales = xs }, w1_spec, .grouped_bf16, moe_y1, max_m_tiles);
+                _ = try turbonax.nax_int8.dispatch.encodeMoe(dev, pcache, enc, .{ .expert_offsets = moe_offs, .token_indices = moe_toks }, .{ .x_q = xq, .x_scales = xs }, w1_spec, .grouped_bf16, moe_y1, max_m_tiles);
                 telemetry.record(.moe_stage1);
                 enc.memoryBarrierBuffers();
 
-                try qs.ops.stridedSliceCopyBf16(dev, pcache, &enc, moe_y1, moe_g, @intCast(ta), 2, 0, 1, @intCast(i_moe));
-                try qs.ops.stridedSliceCopyBf16(dev, pcache, &enc, moe_y1, moe_u, @intCast(ta), 2, 1, 1, @intCast(i_moe));
+                try qs.ops.stridedSliceCopyBf16(dev, pcache, enc, moe_y1, moe_g, @intCast(ta), 2, 0, 1, @intCast(i_moe));
+                try qs.ops.stridedSliceCopyBf16(dev, pcache, enc, moe_y1, moe_u, @intCast(ta), 2, 1, 1, @intCast(i_moe));
                 enc.memoryBarrierBuffers();
-                try qs.ops.elemwiseBf16(dev, pcache, &enc, moe_g, moe_u, moe_mid, .silu_mul);
+                try qs.ops.elemwiseBf16(dev, pcache, enc, moe_g, moe_u, moe_mid, .silu_mul);
                 enc.memoryBarrierBuffers();
-                _ = try turbonax.qwen4.int8.encodeH256RotQuant(dev, pcache, &enc, .{
+                _ = try turbonax.qwen4.int8.encodeH256RotQuant(dev, pcache, enc, .{
                     .x_in = moe_mid,
                     .q_out = moe_mid_q,
                     .s_out = moe_mid_s,
                     .floor_s = 1e-20,
                 });
-                try qs.ops.fillU32(dev, pcache, &enc, try viewAs(moe_y2_acc, &.{m * h}, .uint32), 0);
+                try qs.ops.fillU32(dev, pcache, enc, try viewAs(moe_y2_acc, &.{m * h}, .uint32), 0);
                 if (use_det5) {
-                    try qs.ops.fillU32(dev, pcache, &enc, d5_ovf_cnt.?, 0);
-                    try qs.ops.fillU32(dev, pcache, &enc, d5_ht_key.?, 0);
-                    try qs.ops.fillU32(dev, pcache, &enc, try viewAs(d5_ht_val.?, &.{524288}, .uint32), 0);
-                    try qs.ops.fillU32(dev, pcache, &enc, d5_bloom.?, 0);
-                    try qs.ops.fillU32(dev, pcache, &enc, d5_ht_stat.?, 0);
+                    try qs.ops.fillU32(dev, pcache, enc, d5_ovf_cnt.?, 0);
+                    try qs.ops.fillU32(dev, pcache, enc, d5_ht_key.?, 0);
+                    try qs.ops.fillU32(dev, pcache, enc, try viewAs(d5_ht_val.?, &.{524288}, .uint32), 0);
+                    try qs.ops.fillU32(dev, pcache, enc, d5_bloom.?, 0);
+                    try qs.ops.fillU32(dev, pcache, enc, d5_ht_stat.?, 0);
                     enc.memoryBarrierBuffers();
 
-                    _ = try turbonax.nax_int8.dispatch.encodeMoe(dev, pcache, &enc, .{ .expert_offsets = moe_offs, .token_indices = moe_id_toks }, .{ .x_q = moe_mid_q, .x_scales = moe_mid_s }, w2_spec, .{ .det5_scatter = .{
+                    _ = try turbonax.nax_int8.dispatch.encodeMoe(dev, pcache, enc, .{ .expert_offsets = moe_offs, .token_indices = moe_id_toks }, .{ .x_q = moe_mid_q, .x_scales = moe_mid_s }, w2_spec, .{ .det5_scatter = .{
                         .scatter_indices = moe_toks,
                         .route_weights = moe_rws,
                         .ovf_idx = d5_ovf_idx.?,
@@ -1550,7 +1534,7 @@ pub fn executeForwardStep(
                     } }, moe_y2_acc, max_m_tiles);
                     enc.memoryBarrierBuffers();
 
-                    _ = try turbonax.nax_int8.moe_det_i32.encodeDet5HashBuild(dev, pcache, &enc, .{
+                    _ = try turbonax.nax_int8.moe_det_i32.encodeDet5HashBuild(dev, pcache, enc, .{
                         .ovf_idx = d5_ovf_idx.?,
                         .ovf_val = d5_ovf_val.?,
                         .ovf_cnt = d5_ovf_cnt.?,
@@ -1561,8 +1545,8 @@ pub fn executeForwardStep(
                     });
                     enc.memoryBarrierBuffers();
 
-                    _ = try turbonax.nax_int8.moe_det_i32.encodeDet5FinalizeShared(dev, pcache, &enc, .{
-                        .y_acc = try viewAs(moe_y2_acc, &.{ m, h }, .int32),
+                    _ = try turbonax.nax_int8.moe_det_i32.encodeDet5FinalizeShared(dev, pcache, enc, .{
+                        .y_acc = moe_y2_acc,
                         .ht_key = d5_ht_key.?,
                         .ht_val = d5_ht_val.?,
                         .ovf_bloom = d5_bloom.?,
@@ -1572,12 +1556,12 @@ pub fn executeForwardStep(
                         .y_out = br_out,
                     });
                 } else {
-                    try qs.ops.fillU32(dev, pcache, &enc, try viewAs(moe_y2_hi, &.{m * h}, .uint32), 0);
-                    try qs.ops.fillU32(dev, pcache, &enc, moe_y2_ovf, 0);
-                    try qs.ops.fillU32(dev, pcache, &enc, moe_y2_rovf, 0);
+                    try qs.ops.fillU32(dev, pcache, enc, try viewAs(moe_y2_hi, &.{m * h}, .uint32), 0);
+                    try qs.ops.fillU32(dev, pcache, enc, moe_y2_ovf, 0);
+                    try qs.ops.fillU32(dev, pcache, enc, moe_y2_rovf, 0);
                     enc.memoryBarrierBuffers();
 
-                    _ = try turbonax.nax_int8.dispatch.encodeMoe(dev, pcache, &enc, .{ .expert_offsets = moe_offs, .token_indices = moe_id_toks }, .{ .x_q = moe_mid_q, .x_scales = moe_mid_s }, w2_spec, .{ .det_i32_scatter = .{
+                    _ = try turbonax.nax_int8.dispatch.encodeMoe(dev, pcache, enc, .{ .expert_offsets = moe_offs, .token_indices = moe_id_toks }, .{ .x_q = moe_mid_q, .x_scales = moe_mid_s }, w2_spec, .{ .det_i32_scatter = .{
                         .scatter_indices = moe_toks,
                         .route_weights = moe_rws,
                         .y_hi = moe_y2_hi,
@@ -1586,9 +1570,9 @@ pub fn executeForwardStep(
                     } }, moe_y2_acc, max_m_tiles);
                     enc.memoryBarrierBuffers();
 
-                    _ = try turbonax.nax_int8.moe_det_i32.encodeDetI32FinalizeShared(dev, pcache, &enc, .{
-                        .y_acc = try viewAs(moe_y2_acc, &.{ m, h }, .int32),
-                        .y_hi = try viewAs(moe_y2_hi, &.{ m, h }, .int32),
+                    _ = try turbonax.nax_int8.moe_det_i32.encodeDetI32FinalizeShared(dev, pcache, enc, .{
+                        .y_acc = moe_y2_acc,
+                        .y_hi = moe_y2_hi,
                         .y_ovf = moe_y2_ovf,
                         .y_row_ovf = moe_y2_rovf,
                         .shared = sh_down,
@@ -1609,50 +1593,50 @@ pub fn executeForwardStep(
                     .q4_g64 => |e| .{ .mlx_q4_g64 = .{ .qweight = try flatten3dTo2d(e.dn_w), .scales = try flatten3dTo2d(e.dn_s), .biases = try flatten3dTo2d(e.dn_b) } },
                     else => unreachable,
                 };
-                _ = try turbonax.nax_bf16.moe_dispatch.encodeMoe(dev, pcache, &enc, .{ .expert_offsets = moe_offs, .token_indices = moe_toks }, mixed, w1_bf, .grouped_bf16, moe_y1, max_m_tiles);
+                _ = try turbonax.nax_bf16.moe_dispatch.encodeMoe(dev, pcache, enc, .{ .expert_offsets = moe_offs, .token_indices = moe_toks }, mixed, w1_bf, .grouped_bf16, moe_y1, max_m_tiles);
                 telemetry.record(.moe_stage1);
                 enc.memoryBarrierBuffers();
 
                 if (weights.sigtab_bf16) |st| {
-                    _ = try turbonax.nax_bf16.sigtab_gates.encodeSwigluJoined(dev, pcache, &enc, .{
+                    _ = try turbonax.nax_bf16.sigtab_gates.encodeSwigluJoined(dev, pcache, enc, .{
                         .both = moe_y1,
                         .sigtab = st,
                         .y_out = moe_mid,
                     });
                 } else {
-                    try qs.ops.stridedSliceCopyBf16(dev, pcache, &enc, moe_y1, moe_g, @intCast(ta), 2, 0, 1, @intCast(i_moe));
-                    try qs.ops.stridedSliceCopyBf16(dev, pcache, &enc, moe_y1, moe_u, @intCast(ta), 2, 1, 1, @intCast(i_moe));
+                    try qs.ops.stridedSliceCopyBf16(dev, pcache, enc, moe_y1, moe_g, @intCast(ta), 2, 0, 1, @intCast(i_moe));
+                    try qs.ops.stridedSliceCopyBf16(dev, pcache, enc, moe_y1, moe_u, @intCast(ta), 2, 1, 1, @intCast(i_moe));
                     enc.memoryBarrierBuffers();
-                    try qs.ops.elemwiseBf16(dev, pcache, &enc, moe_g, moe_u, moe_mid, .silu_mul);
+                    try qs.ops.elemwiseBf16(dev, pcache, enc, moe_g, moe_u, moe_mid, .silu_mul);
                 }
-                try qs.ops.fillF32(dev, pcache, &enc, try viewAs(moe_y2_f32, &.{ta * h}, .float32), 0.0);
+                try qs.ops.fillF32(dev, pcache, enc, try viewAs(moe_y2_f32, &.{m * h}, .float32), 0.0);
                 enc.memoryBarrierBuffers();
 
-                _ = try turbonax.nax_bf16.moe_dispatch.encodeMoe(dev, pcache, &enc, .{ .expert_offsets = moe_offs, .token_indices = moe_id_toks }, moe_mid, w2_bf, .{ .weighted_scatter_f32 = .{
+                _ = try turbonax.nax_bf16.moe_dispatch.encodeMoe(dev, pcache, enc, .{ .expert_offsets = moe_offs, .token_indices = moe_id_toks }, moe_mid, w2_bf, .{ .weighted_scatter_f32 = .{
                     .scatter_indices = moe_toks,
                     .route_weights = moe_rws,
                 } }, moe_y2_f32, max_m_tiles);
                 telemetry.record(.moe_stage2);
                 enc.memoryBarrierBuffers();
 
-                try qs.ops.cast(dev, pcache, &enc, try viewAs(moe_y2_f32, &.{ m, h }, .float32), moe_y2_bf16);
+                try qs.ops.cast(dev, pcache, enc, moe_y2_f32, moe_y2_bf16);
                 if (r_sg.dtype == .float32) {
-                    try qs.ops.sigmoid(dev, pcache, &enc, r_sg, sg_sig_f32);
+                    try qs.ops.sigmoid(dev, pcache, enc, r_sg, sg_sig_f32);
                     enc.memoryBarrierBuffers();
-                    try qs.ops.cast(dev, pcache, &enc, sg_sig_f32, sg_sig_bf16);
+                    try qs.ops.cast(dev, pcache, enc, sg_sig_f32, sg_sig_bf16);
                 } else {
-                    try qs.ops.sigmoid(dev, pcache, &enc, r_sg, sg_sig_bf16);
+                    try qs.ops.sigmoid(dev, pcache, enc, r_sg, sg_sig_bf16);
                 }
                 enc.memoryBarrierBuffers();
-                try qs.ops.elemwiseBroadcast(dev, pcache, &enc, sh_down, try viewAs(sg_sig_bf16, &.{ m, 1 }, .bfloat16), sh_gated, .mul);
+                try qs.ops.elemwiseBroadcast(dev, pcache, enc, sh_down, try viewAs(sg_sig_bf16, &.{ m, 1 }, .bfloat16), sh_gated, .mul);
                 enc.memoryBarrierBuffers();
-                try qs.ops.elemwiseBf16(dev, pcache, &enc, moe_y2_bf16, sh_gated, br_out, .add);
+                try qs.ops.elemwiseBf16(dev, pcache, enc, moe_y2_bf16, sh_gated, br_out, .add);
             },
         }
         enc.memoryBarrierBuffers();
 
         // 6. Post-MLP HC write (`h_nxt = h_cur + br_out * inj`)
-        try encodeHcWrite(dev, pcache, &enc, h_cur, br_out, inj, h_nxt, hc_sc.add4);
+        try encodeHcWrite(dev, pcache, enc, h_cur, br_out, inj, h_nxt, hc_sc.add4);
         telemetry.record(.hc_mix);
         std.mem.swap(qs.Tensor, &h_cur, &h_nxt);
     }
@@ -1706,17 +1690,16 @@ pub fn executeForwardStep(
                 .quant_s = try viewAs(lin_sc_h.quant_s.?, &.{ @max(@divTrunc(h, 256), 1), 1 }, .float32),
             };
         }
-        try encodeHcRead(dev, pcache, &enc, h_final, weights.final_mixer, cfg.rms_norm_eps, mix_final, null, hc_final);
+        try encodeHcRead(dev, pcache, enc, h_final, weights.final_mixer, cfg.rms_norm_eps, mix_final, null, hc_final);
         var lm_cache: linear_dispatch.ActCache = .{};
-        try linear_dispatch.encodeLinear(dev, pcache, &enc, mix_final, weights.lm_head, logits_bf16.?, &lm_cache, lin_final);
+        try linear_dispatch.encodeLinear(dev, pcache, enc, mix_final, weights.lm_head, logits_bf16.?, &lm_cache, lin_final);
         enc.memoryBarrierBuffers();
         const dst_logits = try viewAs(slot_state.logits_f32, &.{ lm_rows, vocab }, .float32);
-        try qs.ops.cast(dev, pcache, &enc, logits_bf16.?, dst_logits);
+        try qs.ops.cast(dev, pcache, enc, logits_bf16.?, dst_logits);
         telemetry.record(.lm_head);
     }
 
-    enc.end();
-    const tm = try cb.commitAndWait();
+    const tm = try step.commitAndWait();
 
     // Advance persistent KV, QSA pool/tail, and PLE state cursors AFTER GPU completion
     slot_state.kv_pos += m_u32;
