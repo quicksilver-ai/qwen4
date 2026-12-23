@@ -21,10 +21,10 @@
             .url = "git+https://github.com/quicksilver-ai/quicksilver.git#7f02a5b5f8ea54867d22a4982feb53fc8728dfa7",
             .hash = "quicksilver-0.1.0-v3PSMxch1gFYRpIDFyFPP8jDx65_7-KAf2mf09DYFIVu",
         },
-        // Pinned TurboNAX main (#57 graphs count fix + #56 prefill L129/L215/L729/L267 + #55 decode_1disp + #54 decode HINT4L MoE + #52 Coop B256 + #51 dense_int8/GDN/lm_head + #50 DET5 + #45/#46/#49 + #53 quicksilver 7f02a5b5).
+        // Pinned TurboNAX PR #59 (incl. #58 PLE Layer-2 & qk_norm_rope_256 + #59 MTP verify GDN TL=2/3 & QSA multi-Q).
         .turbonax = .{
-            .url = "git+https://github.com/davidtai/turbonax.git#5b6529bb265f1ead46883569884cf3de094365aa",
-            .hash = "turbonax-0.1.0-1X9VxFxL8wC4zkXQ7uQfTdmYC0pzDGkGi_Ed-1DUaBpW",
+            .url = "git+https://github.com/davidtai/turbonax.git#7d88f901680c88fdb8d6ac11ab37a663bfc9f8ba",
+            .hash = "turbonax-0.1.0-1X9VxNje-wC0hla-veh64Yaq29vOizs1UmbhUWRwRL1N",
         },
         // Staging branch (aligned to quicksilver 7f02a5b5) ONLY for not-yet-split families.
         .turbonax_staging = .{

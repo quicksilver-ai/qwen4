@@ -37,6 +37,7 @@ pub fn build(b: *std.Build) void {
         .@"precompile-metal" = precompile_metal,
     });
     const qs_mod = qs_dep.module("quicksilver");
+    const quickdraft_mod = qs_dep.module("quickdraft");
     const fusion_mod = qs_dep.module("quickgroup_fusion");
 
     const turbonax_dep = b.dependency("turbonax", .{
@@ -124,6 +125,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseFast,
         .imports = if (aot_enabled) &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickdraft", .module = quickdraft_mod },
             .{ .name = "turbonax", .module = turbonax_mod },
             .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
             .{ .name = "turbonax_dense_int8", .module = turbonax_dense_int8_mod },
@@ -165,6 +167,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickdraft", .module = quickdraft_mod },
             .{ .name = "turbonax", .module = turbonax_mod },
             .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
             .{ .name = "turbonax_dense_int8", .module = turbonax_dense_int8_mod },
@@ -270,6 +273,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "quickdraft", .module = quickdraft_mod },
                 .{ .name = "turbonax", .module = turbonax_mod },
                 .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
                 .{ .name = "turbonax_dense_int8", .module = turbonax_dense_int8_mod },

@@ -391,7 +391,7 @@ fn cOpen(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) callconv
         .context_window = handle.engine.context_window,
         .max_concurrent = @intCast(handle.engine.slots.len),
         .prefill_chunk_size = handle.engine.prefill_chunk,
-        .max_draft_tokens = if (handle.engine.cfg.num_nextn_predict_layers > 0) 16 else 0,
+        .max_draft_tokens = if (handle.gpu) |*g| g.maxDraftTokens() else 0,
         .embedding_dims = handle.engine.cfg.hidden_size,
         .eos = Span(u32).of(handle.eos_buf[0..handle.eos_len]),
         .has_prefix_cache = false,
@@ -513,6 +513,39 @@ fn cDecodeStep(
     return Verdict.ok;
 }
 
+fn cDraftStep(
+    model: *anyopaque,
+    slot: u32,
+    last_token: u32,
+    max_draft: u32,
+    out_draft_tokens: [*]u32,
+    out_draft_probs: ?[*]f32,
+    out_n_draft: *u32,
+) callconv(.c) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
+        return Verdict.refuse(.failed, "invalid qwen4 slot");
+    }
+    const gpu = if (h.gpu) |*g| g else {
+        out_n_draft.* = 0;
+        return Verdict.ok;
+    };
+    const cap = @min(max_draft, gpu.maxDraftTokens());
+    if (cap == 0) {
+        out_n_draft.* = 0;
+        return Verdict.ok;
+    }
+    const n = gpu.draftStep(slot, last_token, cap, out_draft_tokens[0..cap]) catch |err| {
+        std.log.err("qwen4 metal draft_step failed: {s}", .{@errorName(err)});
+        return .{ .code = .failed, .why = Str.of(@errorName(err)) };
+    };
+    if (out_draft_probs) |probs| {
+        for (0..n) |i| probs[i] = 1.0;
+    }
+    out_n_draft.* = n;
+    return Verdict.ok;
+}
+
 fn cVerifyStep(
     model: *anyopaque,
     slot: u32,
@@ -526,14 +559,12 @@ fn cVerifyStep(
     }
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
+    // Strictly READ-ONLY on live slot state: do NOT advance `h.engine` slot cursor until `commitSpeculative`.
     _ = gpu.verifyLinearChain(slot, root_token, draft_tokens.slice(), ple_ptr, &h.engine.telemetry) catch |err| {
         std.log.err("qwen4 metal verify_step failed: {s}", .{@errorName(err)});
         return .{ .code = .failed, .why = Str.of(@errorName(err)) };
     };
     const total = 1 + draft_tokens.len;
-    _ = h.engine.advanceSlot(slot, @intCast(total)) catch {
-        return Verdict.refuse(.failed, "qwen4 slot context overflow");
-    };
     for (0..total) |i| {
         out_logits[i] = .{
             .ptr = gpu.logitsRowPtr(slot, i),
@@ -541,6 +572,29 @@ fn cVerifyStep(
             .dtype = .f32,
         };
     }
+    return Verdict.ok;
+}
+
+/// Single-owner atomic 4-subsystem speculative round commit (`GDN + Full-Attn/QSA + PLE + Drafter`).
+pub fn commitSpeculative(
+    model: *anyopaque,
+    slot: u32,
+    accepted: u32,
+    verified_tokens: []const u32,
+) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
+        return Verdict.refuse(.failed, "invalid qwen4 slot");
+    }
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
+    gpu.commitSpeculativeRound(slot, accepted, verified_tokens, ple_ptr, &h.engine.telemetry) catch |err| {
+        std.log.err("qwen4 metal commitSpeculativeRound failed: {s}", .{@errorName(err)});
+        return .{ .code = .failed, .why = Str.of(@errorName(err)) };
+    };
+    _ = h.engine.advanceSlot(slot, @intCast(accepted + 1)) catch {
+        return Verdict.refuse(.failed, "qwen4 slot context overflow");
+    };
     return Verdict.ok;
 }
 
@@ -614,6 +668,7 @@ pub const vtable: QsModelVtable = .{
     .rewind_slot = cRewindSlot,
     .prefill = cPrefill,
     .decode_step = cDecodeStep,
+    .draft_step = cDraftStep,
     .verify_step = cVerifyStep,
     .memory_stats = cMemoryStats,
     .report_json = cReportJson,

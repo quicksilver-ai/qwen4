@@ -3709,3 +3709,397 @@ test "qwen4 live GPU: turbonax#55 decode_1disp (TL=1 & TL=8, joined QKVZ, BF16 p
         try std.testing.expectEqual(@as(usize, 0), conv_bad);
     }
 }
+
+fn argmaxF32Slice(xs: []const f32) u32 {
+    var best_v: f32 = -std.math.inf(f32);
+    var best_i: u32 = 0;
+    for (xs, 0..) |v, i| {
+        if (v > best_v) {
+            best_v = v;
+            best_i = @intCast(i);
+        }
+    }
+    return best_i;
+}
+
+test "qwen4 live GPU MTP + quickdraft E2E: read-only verify invariance, 0/1/2/3-accept atomic commit, and qs_engine_v1 exact parity" {
+    var probe_ctx = try qs.Context.init(std.testing.allocator);
+    const has_nax = (probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax());
+    probe_ctx.deinit();
+    if (!has_nax) return error.SkipZigTest;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+    const alloc = std.testing.allocator;
+    const dir = ".zig-cache/test-qwen4-mtp-quickdraft-e2e";
+    try cwd.createDirPath(io, dir);
+    defer cwd.deleteTree(io, dir) catch {};
+
+    const cfg_json =
+        \\{
+        \\  "model_type": "qwen4_moe",
+        \\  "vocab_size": 512,
+        \\  "hidden_size": 256,
+        \\  "num_hidden_layers": 2,
+        \\  "num_attention_heads": 4,
+        \\  "num_key_value_heads": 2,
+        \\  "head_dim": 64,
+        \\  "full_attention_interval": 2,
+        \\  "hc_count": 4,
+        \\  "hc_lowrank": 64,
+        \\  "num_experts": 8,
+        \\  "num_experts_per_tok": 2,
+        \\  "moe_intermediate_size": 256,
+        \\  "shared_expert_intermediate_size": 256,
+        \\  "hint8_quant": { "block_size": 256, "hadamard": 256 }
+        \\}
+    ;
+    const cfg_path = try std.fs.path.join(alloc, &.{ dir, "config.json" });
+    defer alloc.free(cfg_path);
+    const cf = try cwd.createFile(io, cfg_path, .{ .truncate = true });
+    try cf.writeStreamingAll(io, cfg_json);
+    cf.close(io);
+
+    var tensors: std.ArrayList(SynthTensor) = .empty;
+    defer {
+        for (tensors.items) |t| {
+            alloc.free(t.name);
+            alloc.free(t.shape);
+            alloc.free(t.bytes);
+        }
+        tensors.deinit(alloc);
+    }
+
+    // Use deterministic non-uniform weights so greedy argmax varies meaningfully across positions!
+    const addVariedBf16 = struct {
+        fn run(a: std.mem.Allocator, list: *std.ArrayList(SynthTensor), name: []const u8, shape: []const usize, seed: u64, scale: f32) !void {
+            var elems: usize = 1;
+            for (shape) |d| elems *= d;
+            const bytes = try a.alloc(u8, elems * 2);
+            errdefer a.free(bytes);
+            var rng_bf = std.Random.DefaultPrng.init(seed);
+            const r_bf = rng_bf.random();
+            for (0..elems) |ei| {
+                const bits = qs.f32ToBf16((r_bf.float(f32) * 2.0 - 1.0) * scale);
+                std.mem.writeInt(u16, bytes[ei * 2 ..][0..2], bits, .little);
+            }
+            try list.append(a, .{
+                .name = try a.dupe(u8, name),
+                .dtype = "BF16",
+                .shape = try a.dupe(usize, shape),
+                .bytes = bytes,
+            });
+        }
+    }.run;
+
+    try addVariedBf16(alloc, &tensors, "model.embed_tokens.weight", &.{ 512, 256 }, 0x1100_0001, 0.35);
+    try addSynthTensor(alloc, &tensors, "lm_head.weight", "I8", &.{ 512, 256 }, 5, 1);
+    // Vary lm_head bytes slightly per vocab row so distinct tokens have distinct scores.
+    {
+        var rng = std.Random.DefaultPrng.init(0x1100_0002);
+        const r = rng.random();
+        for (tensors.items[tensors.items.len - 1].bytes) |*b| b.* = @bitCast(@as(i8, @intCast(r.intRangeAtMost(i32, -40, 40))));
+    }
+    try addSynthF32Tensor(alloc, &tensors, "lm_head.scales", &.{ 1, 512 }, 0.015);
+    try addSynthHcBlock(alloc, &tensors, "model.hyper_connection_mixer", false);
+
+    // Trunk layers 0 (GDN) & 1 (Full-Attn)
+    for (0..2) |li| {
+        var lb: [128]u8 = undefined;
+        const base = try std.fmt.bufPrint(&lb, "model.layers.{d}", .{li});
+        var kb: [256]u8 = undefined;
+        try addSynthHcBlock(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.attn_hyper_connection", .{base}), true);
+        try addSynthHcBlock(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp_hyper_connection", .{base}), true);
+        if (li == 0) {
+            try addVariedBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_qkv.weight", .{base}), &.{ 512, 256 }, 0x2001, 0.12);
+            try addVariedBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_z.weight", .{base}), &.{ 256, 256 }, 0x2002, 0.12);
+            try addVariedBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_a.weight", .{base}), &.{ 4, 256 }, 0x2003, 0.12);
+            try addVariedBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_b.weight", .{base}), &.{ 4, 256 }, 0x2005, 0.12);
+            try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.out_proj.weight", .{base}), "I8", &.{ 256, 256 }, 3, 1);
+            try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.out_proj.scales", .{base}), &.{ 1, 256 }, 0.01);
+            try addVariedBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.conv1d.weight", .{base}), &.{ 512, 4 }, 0x2004, 0.2);
+            try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.A_log", .{base}), &.{4}, -0.15);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.dt_bias", .{base}), &.{4}, 0.2);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.norm.weight", .{base}), &.{64}, 1.0);
+        } else {
+            try addVariedBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.q_proj.weight", .{base}), &.{ 512, 256 }, 0x3001, 0.12);
+            try addVariedBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.k_proj.weight", .{base}), &.{ 128, 256 }, 0x3002, 0.12);
+            try addVariedBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.v_proj.weight", .{base}), &.{ 128, 256 }, 0x3003, 0.12);
+            try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.o_proj.weight", .{base}), "I8", &.{ 256, 256 }, 3, 1);
+            try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.o_proj.scales", .{base}), &.{ 1, 256 }, 0.01);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.q_norm.weight", .{base}), &.{64}, 1.0);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.k_norm.weight", .{base}), &.{64}, 1.0);
+            try addVariedBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.index_qk_proj.weight", .{base}), &.{ 640, 256 }, 0x3004, 0.12);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.q_layernorm.weight", .{base}), &.{128}, 1.0);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.k_layernorm.weight", .{base}), &.{128}, 1.0);
+        }
+        try addVariedBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.gate.weight", .{base}), &.{ 8, 256 }, 0x4001 + li, 0.15);
+        try addVariedBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert_gate.weight", .{base}), &.{256}, 0x4010 + li, 0.2);
+        try addVariedBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.gate_proj.weight", .{base}), &.{ 256, 256 }, 0x4020 + li, 0.12);
+        try addVariedBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.up_proj.weight", .{base}), &.{ 256, 256 }, 0x4030 + li, 0.12);
+        try addVariedBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.down_proj.weight", .{base}), &.{ 256, 256 }, 0x4040 + li, 0.12);
+        try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj.weight", .{base}), "I8", &.{ 8, 512, 256 }, 3, 1);
+        try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj.scales", .{base}), &.{ 8, 1, 512 }, 0.01);
+        try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj.weight", .{base}), "I8", &.{ 8, 256, 256 }, 3, 1);
+        try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj.scales", .{base}), &.{ 8, 1, 256 }, 0.01);
+    }
+
+    // In-checkpoint MTP head weights (`mtp.*`)
+    try addSynthBf16Tensor(alloc, &tensors, "mtp.pre_fc_norm_embedding.weight", &.{256}, 1.0);
+    try addSynthBf16Tensor(alloc, &tensors, "mtp.pre_fc_norm_hidden.weight", &.{1024}, 1.0);
+    try addVariedBf16(alloc, &tensors, "mtp.fc_embedding.weight", &.{ 256, 256 }, 0x5001, 0.12);
+    try addVariedBf16(alloc, &tensors, "mtp.fc_hidden.weight", &.{ 256, 256 }, 0x5002, 0.12);
+    try addSynthHcBlock(alloc, &tensors, "mtp.layers.0.attn_hyper_connection", true);
+    try addSynthHcBlock(alloc, &tensors, "mtp.layers.0.mlp_hyper_connection", true);
+    try addVariedBf16(alloc, &tensors, "mtp.layers.0.self_attn.q_proj.weight", &.{ 512, 256 }, 0x5003, 0.12);
+    try addVariedBf16(alloc, &tensors, "mtp.layers.0.self_attn.k_proj.weight", &.{ 128, 256 }, 0x5004, 0.12);
+    try addVariedBf16(alloc, &tensors, "mtp.layers.0.self_attn.v_proj.weight", &.{ 128, 256 }, 0x5005, 0.12);
+    try addSynthTensor(alloc, &tensors, "mtp.layers.0.self_attn.o_proj.weight", "I8", &.{ 256, 256 }, 3, 1);
+    try addSynthF32Tensor(alloc, &tensors, "mtp.layers.0.self_attn.o_proj.scales", &.{ 1, 256 }, 0.01);
+    try addSynthBf16Tensor(alloc, &tensors, "mtp.layers.0.self_attn.q_norm.weight", &.{64}, 1.0);
+    try addSynthBf16Tensor(alloc, &tensors, "mtp.layers.0.self_attn.k_norm.weight", &.{64}, 1.0);
+    try addVariedBf16(alloc, &tensors, "mtp.layers.0.self_attn.indexer.index_qk_proj.weight", &.{ 640, 256 }, 0x5006, 0.12);
+    try addSynthBf16Tensor(alloc, &tensors, "mtp.layers.0.self_attn.indexer.q_layernorm.weight", &.{128}, 1.0);
+    try addSynthBf16Tensor(alloc, &tensors, "mtp.layers.0.self_attn.indexer.k_layernorm.weight", &.{128}, 1.0);
+    try addVariedBf16(alloc, &tensors, "mtp.layers.0.mlp.gate.weight", &.{ 8, 256 }, 0x5007, 0.15);
+    try addVariedBf16(alloc, &tensors, "mtp.layers.0.mlp.shared_expert_gate.weight", &.{256}, 0x5008, 0.2);
+    try addVariedBf16(alloc, &tensors, "mtp.layers.0.mlp.shared_expert.gate_proj.weight", &.{ 256, 256 }, 0x5009, 0.12);
+    try addVariedBf16(alloc, &tensors, "mtp.layers.0.mlp.shared_expert.up_proj.weight", &.{ 256, 256 }, 0x500A, 0.12);
+    try addVariedBf16(alloc, &tensors, "mtp.layers.0.mlp.shared_expert.down_proj.weight", &.{ 256, 256 }, 0x500B, 0.12);
+    try addSynthTensor(alloc, &tensors, "mtp.layers.0.mlp.experts.gate_up_proj.weight", "I8", &.{ 8, 512, 256 }, 3, 1);
+    try addSynthF32Tensor(alloc, &tensors, "mtp.layers.0.mlp.experts.gate_up_proj.scales", &.{ 8, 1, 512 }, 0.01);
+    try addSynthTensor(alloc, &tensors, "mtp.layers.0.mlp.experts.down_proj.weight", "I8", &.{ 8, 256, 256 }, 3, 1);
+    try addSynthF32Tensor(alloc, &tensors, "mtp.layers.0.mlp.experts.down_proj.scales", &.{ 8, 1, 256 }, 0.01);
+    try addSynthHcBlock(alloc, &tensors, "mtp.hyper_connection_mixer", false);
+
+    const st_path = try std.fs.path.join(alloc, &.{ dir, "model.safetensors" });
+    defer alloc.free(st_path);
+    try writeSyntheticSafetensors(alloc, io, st_path, tensors.items);
+
+    const prompt = [_]u32{ 11, 23, 37, 53, 71 };
+
+    // ── PART A & B: Direct MetalExecutor Read-Only Invariance + Forced 0/1/2/3-Accept Atomic Commit via quickdraft ──
+    {
+        const parsed_cfg = try qwen4.config.parseConfigJson(alloc, cfg_json);
+        var exec = try qwen4.metal_executor.MetalExecutor.init(
+            alloc,
+            dir,
+            parsed_cfg,
+            .hint8,
+            256,
+            64,
+            2,
+            512 * 1024 * 1024,
+            null,
+        );
+        defer exec.deinit();
+        try std.testing.expect(exec.weights.mtp != null);
+        try std.testing.expectEqual(@as(u32, 2), exec.maxDraftTokens());
+
+        // Reference plain decode on slot 1: prefill + 12 plain 1-token steps.
+        var tel_ref: qwen4.call_telemetry.CallTelemetry = .{};
+        _ = try exec.runForwardStep(1, &prompt, .prefill, true, null, &tel_ref);
+        var ref_toks: [13]u32 = undefined;
+        {
+            const p_ptr: [*]const f32 = @ptrCast(@alignCast(exec.logitsRowPtr(1, 0).?));
+            ref_toks[0] = argmaxF32Slice(p_ptr[0..512]);
+        }
+        for (0..12) |step_i| {
+            const t_in = [_]u32{ref_toks[step_i]};
+            _ = try exec.runForwardStep(1, &t_in, .decode_batch, true, null, &tel_ref);
+            const p_ptr: [*]const f32 = @ptrCast(@alignCast(exec.logitsRowPtr(1, 0).?));
+            ref_toks[step_i + 1] = argmaxF32Slice(p_ptr[0..512]);
+        }
+
+        // Speculative slot 0: prefill same prompt.
+        var tel_sp: qwen4.call_telemetry.CallTelemetry = .{};
+        _ = try exec.runForwardStep(0, &prompt, .prefill, true, null, &tel_sp);
+        {
+            const p_ptr: [*]const f32 = @ptrCast(@alignCast(exec.logitsRowPtr(0, 0).?));
+            try std.testing.expectEqual(ref_toks[0], argmaxF32Slice(p_ptr[0..512]));
+        }
+
+        // Snapshot ALL live GPU state tensors byte-for-byte BEFORE read-only draftStep + verifyLinearChain.
+        const sl0 = &exec.slot_states[0];
+        const snapBytes = struct {
+            fn dupe(a: std.mem.Allocator, t: qs.Tensor) ![]u8 {
+                const p = t.hostPtr().?;
+                return try a.dupe(u8, p[0..t.nbytes()]);
+            }
+        }.dupe;
+        const gdn_st_before = try snapBytes(alloc, sl0.gdn_states[0].raw);
+        defer alloc.free(gdn_st_before);
+        const gdn_cv_before = try snapBytes(alloc, sl0.gdn_conv_states[0]);
+        defer alloc.free(gdn_cv_before);
+        const kvk_before = try snapBytes(alloc, sl0.kv_k_caches[0]);
+        defer alloc.free(kvk_before);
+        const kvv_before = try snapBytes(alloc, sl0.kv_v_caches[0]);
+        defer alloc.free(kvv_before);
+        const qpool_before = try snapBytes(alloc, sl0.qsa_k_pools[0]);
+        defer alloc.free(qpool_before);
+        const qtail_before = try snapBytes(alloc, sl0.qsa_k_raw_tails[0]);
+        defer alloc.free(qtail_before);
+        const mtp_k_before = try snapBytes(alloc, sl0.mtp.?.k_cache);
+        defer alloc.free(mtp_k_before);
+        const mtp_v_before = try snapBytes(alloc, sl0.mtp.?.v_cache);
+        defer alloc.free(mtp_v_before);
+        const mtp_ls_before = try snapBytes(alloc, sl0.mtp.?.last_stream);
+        defer alloc.free(mtp_ls_before);
+        const kv_pos_before = sl0.kv_pos;
+        const gdn_idx_before = sl0.gdn_buf_idx;
+        const mtp_off_before = sl0.mtp.?.head_seq_offset;
+
+        // Call READ-ONLY draftStep(depth=3) + verifyLinearChain(4 rows) and assert 0 live bytes mutated!
+        var d_probe: [3]u32 = @splat(0);
+        const nd_probe = try exec.draftStep(0, ref_toks[0], 3, &d_probe);
+        try std.testing.expectEqual(@as(u32, 3), nd_probe);
+        _ = try exec.verifyLinearChain(0, ref_toks[0], &d_probe, null, &tel_sp);
+
+        try std.testing.expectEqual(kv_pos_before, sl0.kv_pos);
+        try std.testing.expectEqual(gdn_idx_before, sl0.gdn_buf_idx);
+        try std.testing.expectEqual(mtp_off_before, sl0.mtp.?.head_seq_offset);
+        try std.testing.expectEqualSlices(u8, gdn_st_before, sl0.gdn_states[0].raw.hostPtr().?[0..sl0.gdn_states[0].raw.nbytes()]);
+        try std.testing.expectEqualSlices(u8, gdn_cv_before, sl0.gdn_conv_states[0].hostPtr().?[0..sl0.gdn_conv_states[0].nbytes()]);
+        try std.testing.expectEqualSlices(u8, kvk_before, sl0.kv_k_caches[0].hostPtr().?[0..sl0.kv_k_caches[0].nbytes()]);
+        try std.testing.expectEqualSlices(u8, kvv_before, sl0.kv_v_caches[0].hostPtr().?[0..sl0.kv_v_caches[0].nbytes()]);
+        try std.testing.expectEqualSlices(u8, qpool_before, sl0.qsa_k_pools[0].hostPtr().?[0..sl0.qsa_k_pools[0].nbytes()]);
+        try std.testing.expectEqualSlices(u8, qtail_before, sl0.qsa_k_raw_tails[0].hostPtr().?[0..sl0.qsa_k_raw_tails[0].nbytes()]);
+        try std.testing.expectEqualSlices(u8, mtp_k_before, sl0.mtp.?.k_cache.hostPtr().?[0..sl0.mtp.?.k_cache.nbytes()]);
+        try std.testing.expectEqualSlices(u8, mtp_v_before, sl0.mtp.?.v_cache.hostPtr().?[0..sl0.mtp.?.v_cache.nbytes()]);
+        try std.testing.expectEqualSlices(u8, mtp_ls_before, sl0.mtp.?.last_stream.hostPtr().?[0..sl0.mtp.?.last_stream.nbytes()]);
+
+        // Forced 0, 1, 2, AND 3 accepted rounds coordinated through `quickdraft.QuickDraftSession`!
+        var qd_sess = try qwen4.spec_decode.QuickDraftSession.initMtp(alloc, sl0.kv_pos, 32, ref_toks[0], 3);
+        defer qd_sess.deinit();
+
+        var cur_idx: usize = 0; // ref_toks[cur_idx] is current root
+        const forced_rounds = [_]struct { n_draft: usize, want_acc: u32 }{
+            .{ .n_draft = 2, .want_acc = 0 },
+            .{ .n_draft = 2, .want_acc = 1 },
+            .{ .n_draft = 2, .want_acc = 2 },
+            .{ .n_draft = 3, .want_acc = 3 },
+        };
+        for (forced_rounds) |fr| {
+            var drafts: [3]u32 = @splat(0);
+            for (0..fr.n_draft) |di| {
+                const true_tok = ref_toks[cur_idx + 1 + di];
+                drafts[di] = if (di < fr.want_acc) true_tok else ((true_tok + 1) % 512);
+            }
+            const pr = try qd_sess.packLinearRound(ref_toks[cur_idx], drafts[0..fr.n_draft]);
+            _ = try exec.verifyLinearChain(0, ref_toks[cur_idx], drafts[0..fr.n_draft], null, &tel_sp);
+
+            var tgt_am: [4]u32 = @splat(0);
+            for (0..pr.len) |vi| {
+                const p_ptr: [*]const f32 = @ptrCast(@alignCast(exec.logitsRowPtr(0, vi).?));
+                tgt_am[vi] = argmaxF32Slice(p_ptr[0..512]);
+            }
+            const vr = try qd_sess.verifyGreedy(&pr, tgt_am[0..pr.len], &.{}, 32);
+            try std.testing.expectEqual(fr.want_acc, vr.accepted);
+            try std.testing.expectEqual(fr.want_acc + 1, vr.k_commit);
+            for (0..vr.emitted_len) |ei| {
+                try std.testing.expectEqual(ref_toks[cur_idx + 1 + ei], vr.emitted[ei]);
+            }
+
+            try exec.commitSpeculativeRound(0, vr.accepted, pr.tokens_u32[0..vr.k_commit], null, &tel_sp);
+            const kv_op = try qd_sess.commitRound(pr.round, &vr, fr.n_draft);
+            try std.testing.expectEqual(sl0.kv_pos, kv_op.kv_new_pos);
+            cur_idx += vr.k_commit;
+        }
+        std.debug.print("[qwen4 GPU MTP + quickdraft] PART A+B PASS: read-only 0B mutated, 0/1/2/3-accept exact vs plain decode ({d} tokens)\n", .{cur_idx});
+    }
+
+    // ── PART C: Full `qs_engine_v1` E2E (`no_drafts=false` via quickdraft vs `no_drafts=true`) ──
+    {
+        var dummy_ctx: u8 = 0;
+        const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = noopLog, .wake = noopWake };
+        const open_req: qwen4.vtable.Open = .{
+            .model_dir = qwen4.vtable.Str.of(dir),
+            .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+            .config_json = qwen4.vtable.Str.of(cfg_json),
+            .context = 256,
+            .max_concurrent = 2,
+            .memory_budget = 512 * 1024 * 1024,
+            .settings_json = .{},
+            .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\"}"),
+            .host = &host,
+        };
+        const eng = qwen4.engine_entry.qs_engine_get_v1();
+        var e_info: qwen4.engine_entry.Info = .{};
+        var e_v: qwen4.engine_entry.Verdict = .{};
+        const eh = eng.open(&open_req, &e_info, &e_v) orelse return error.TestUnexpectedResult;
+        defer eng.close(eh);
+        try std.testing.expect(e_v.isOk());
+        try std.testing.expect(e_info.caps.drafts);
+
+        const Collector = struct {
+            mu: std.Io.Mutex = .init,
+            cond: std.Io.Condition = .init,
+            done: bool = false,
+            reason: qwen4.engine_entry.Reason = .failed,
+            toks: [32]u32 = @splat(0),
+            len: usize = 0,
+            stats: qwen4.engine_entry.Stats = .{},
+            fn onEvent(ctx_ptr: *anyopaque, _: u64, ev: *const qwen4.engine_entry.Event) callconv(.c) qwen4.engine_entry.Action {
+                const st: *@This() = @ptrCast(@alignCast(ctx_ptr));
+                const t_io = std.Io.Threaded.global_single_threaded.io();
+                st.mu.lockUncancelable(t_io);
+                defer st.mu.unlock(t_io);
+                switch (ev.kind) {
+                    .tokens => {
+                        for (ev.tokens.slice()) |tk| {
+                            if (st.len < st.toks.len) {
+                                st.toks[st.len] = tk;
+                                st.len += 1;
+                            }
+                        }
+                    },
+                    .finished => {
+                        st.done = true;
+                        st.reason = ev.reason;
+                        if (ev.stats) |sp| st.stats = sp.*;
+                        st.cond.broadcast(t_io);
+                    },
+                    else => {},
+                }
+                return .go;
+            }
+        };
+
+        var c_base: Collector = .{};
+        const req_base: qwen4.engine_entry.Request = .{
+            .prompt = qwen4.vtable.Span(u32).of(&prompt),
+            .max_tokens = 14,
+            .no_drafts = true,
+            .sampling = .{ .temperature = 0.0, .seed = 42, .seeded = true },
+        };
+        try std.testing.expect(eng.submit(eh, 101, &req_base, .{ .ctx = @ptrCast(&c_base), .event = Collector.onEvent }).isOk());
+        c_base.mu.lockUncancelable(io);
+        while (!c_base.done) c_base.cond.waitUncancelable(io, &c_base.mu);
+        c_base.mu.unlock(io);
+
+        var c_spec: Collector = .{};
+        const req_spec: qwen4.engine_entry.Request = .{
+            .prompt = qwen4.vtable.Span(u32).of(&prompt),
+            .max_tokens = 14,
+            .no_drafts = false,
+            .sampling = .{ .temperature = 0.0, .seed = 42, .seeded = true },
+        };
+        try std.testing.expect(eng.submit(eh, 102, &req_spec, .{ .ctx = @ptrCast(&c_spec), .event = Collector.onEvent }).isOk());
+        c_spec.mu.lockUncancelable(io);
+        while (!c_spec.done) c_spec.cond.waitUncancelable(io, &c_spec.mu);
+        c_spec.mu.unlock(io);
+
+        try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c_base.reason);
+        try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c_spec.reason);
+        try std.testing.expectEqual(@as(usize, 14), c_base.len);
+        try std.testing.expectEqual(@as(usize, 14), c_spec.len);
+        try std.testing.expectEqualSlices(u32, c_base.toks[0..14], c_spec.toks[0..14]);
+        try std.testing.expect(c_spec.stats.drafted > 0);
+        try std.testing.expect(c_spec.stats.rounds > 0);
+        try std.testing.expectEqualStrings("mtp", c_spec.stats.spec_mode.slice());
+        std.debug.print(
+            "[qwen4 qs_engine_v1 MTP + quickdraft E2E] PASS: 14/14 greedy tokens bit-exact! rounds={d} drafted={d} accepted={d}\n",
+            .{ c_spec.stats.rounds, c_spec.stats.drafted, c_spec.stats.accepted },
+        );
+    }
+}

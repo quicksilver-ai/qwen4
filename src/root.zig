@@ -15,6 +15,8 @@ pub const suppress = @import("shared/suppress.zig");
 pub const safetensors_manifest = @import("shared/safetensors_manifest.zig");
 pub const call_telemetry = @import("shared/call_telemetry.zig");
 pub const spec_tree = @import("shared/spec_tree.zig");
+pub const spec_decode = @import("shared/spec_decode.zig");
+pub const drafter_mtp = @import("shared/drafter_mtp.zig");
 pub const ple_storage = @import("shared/ple_storage.zig");
 pub const checkpoint_loader = @import("shared/checkpoint_loader.zig");
 pub const metal_weights = @import("shared/metal_weights.zig");
@@ -47,6 +49,8 @@ test {
     _ = safetensors_manifest;
     _ = call_telemetry;
     _ = spec_tree;
+    _ = spec_decode;
+    _ = drafter_mtp;
     _ = ple_storage;
     _ = checkpoint_loader;
     _ = metal_weights;
