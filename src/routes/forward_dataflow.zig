@@ -14,6 +14,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const turbonax = @import("turbonax");
+const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const turbonax_qsa = @import("turbonax_qsa");
 const turbonax_gdn = @import("turbonax_gdn");
 const qwen4_model = @import("qwen4_model");
@@ -1105,7 +1106,7 @@ pub fn executeForwardStep(
                 }
                 enc.memoryBarrierBuffers();
             } else {
-                if (m_u32 <= 4 and h_u32 == 2048 and gdn_hv == 32 and g.in_proj_ab_t != null and g.in_proj_qkv == .hint8) {
+                if (m_u32 <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM and h_u32 == 2048 and gdn_hv == 32 and g.in_proj_ab_t != null and g.in_proj_qkv == .hint8) {
                     const x_rot = lin_sc_h.rot_bf16.?;
                     _ = try turbonax_gdn.encodeRotAndAb(dev, pcache, enc, .{
                         .x = mixed,
@@ -1167,7 +1168,10 @@ pub fn executeForwardStep(
 
                 // GDN Norm + Gate + out_proj (fused INT8 epilogue on HINT8, BF16/Q4 on oq4e)
                 const gdn_y_3d = try viewAs(gdn_y, &.{ m, @intCast(gdn_hv), @intCast(gdn_dk) }, .bfloat16);
-                if (g.out_proj == .hint8 and m_u32 <= 4 and gdn_dk == 128) {
+                if (g.out_proj == .hint8 and m_u32 <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM and gdn_dk == 128 and
+                    g.out_proj.hint8.w_q.shape[0] <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N)) and
+                    @mod(g.out_proj.hint8.w_q.shape[1], 256) == 0)
+                {
                     const y_rot = lin_sc_gdn.rot_bf16.?;
                     _ = try turbonax.qwen4.int8.encodeGdnNormGateRot(dev, pcache, enc, .{
                         .y_in = gdn_y_3d,
@@ -1178,9 +1182,12 @@ pub fn executeForwardStep(
                         .eps = cfg.rms_norm_eps,
                     });
                     enc.memoryBarrierBuffers();
-                    _ = try turbonax.nax_int8.dispatch.encodeGemv(dev, pcache, enc, y_rot, .{
-                        .i8_b256f = .{ .w_q = g.out_proj.hint8.w_q, .w_s = g.out_proj.hint8.w_s },
-                    }, .none, br_out);
+                    _ = try turbonax_nax_int8.encodeGemv(dev, pcache, enc, .{
+                        .x_in = y_rot,
+                        .w_q = g.out_proj.hint8.w_q,
+                        .w_s = g.out_proj.hint8.w_s,
+                        .y_out = br_out,
+                    });
                 } else if (g.out_proj == .hint8 and gdn_dk == 128) {
                     const yq = lin_sc_gdn.quant_i8.?;
                     const ys = lin_sc_gdn.quant_s.?;

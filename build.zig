@@ -41,6 +41,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .@"precompile-metal" = precompile_metal,
     });
+    const turbonax_nax_int8_mod = turbonax_dep.module("turbonax_nax_int8");
     const turbonax_qsa_mod = turbonax_dep.module("turbonax_qsa");
     const turbonax_gdn_mod = turbonax_dep.module("turbonax_gdn");
 
@@ -114,6 +115,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "turbonax", .module = turbonax_mod },
+            .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
             .{ .name = "turbonax_qsa", .module = turbonax_qsa_mod },
             .{ .name = "turbonax_gdn", .module = turbonax_gdn_mod },
             .{ .name = "qwen4_model", .module = qwen4_model_mod },
@@ -214,6 +216,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
                 .{ .name = "turbonax", .module = turbonax_mod },
+                .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
                 .{ .name = "turbonax_qsa", .module = turbonax_qsa_mod },
                 .{ .name = "turbonax_gdn", .module = turbonax_gdn_mod },
                 .{ .name = "qwen4", .module = qwen4_mod },

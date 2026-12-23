@@ -10,6 +10,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const turbonax = @import("turbonax");
+const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const turbonax_qsa = @import("turbonax_qsa");
 const turbonax_gdn = @import("turbonax_gdn");
 const qwen4 = @import("qwen4");
@@ -2676,4 +2677,57 @@ test "qwen4 Step 3 live GPU: dryRunVerifyScratch lockstep with full Qwen4-35B-A3
     std.debug.print("[qwen4 Step 3 dryRunVerifyScratch exact 1:1 lockstep] PASS pre={d}B dec={d}B big_18432={d}MiB\n", .{
         used_pre, used_dec, big_bytes / (1024 * 1024),
     });
+}
+
+test "qwen4 Step 4 live GPU parity: linear_dispatch hint8 uses turbonax_nax_int8.encodeGemv for M=1,4,12" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const K: i32 = 2048;
+    const N: i32 = 512;
+    const lin = try makeTinyHint8Linear(&arena, N, K, 0x9182_7364);
+
+    for ([_]i32{ 1, 4, 12 }) |M| {
+        const x = try arena.allocTensor(&.{ M, K }, .bfloat16);
+        fillBf16(x.hostSlice(u16).?, 0x5500 +% @as(u64, @intCast(M)), 0.35);
+
+        const x_rot_ref = try arena.allocTensor(&.{ M, K }, .bfloat16);
+        const y_got = try arena.allocTensor(&.{ M, N }, .bfloat16);
+        const y_ref = try arena.allocTensor(&.{ M, N }, .bfloat16);
+        const lin_sc: qwen4.linear_dispatch.LinearScratch = .{
+            .rot_bf16 = try arena.allocTensor(&.{ M, K }, .bfloat16),
+            .quant_i8 = try arena.allocTensor(&.{ M, K }, .int8),
+            .quant_s = try arena.allocTensor(&.{ @divExact(K, 256), M }, .float32),
+        };
+        var act_cache: qwen4.linear_dispatch.ActCache = .{};
+
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        try qwen4.linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x, lin, y_got, &act_cache, lin_sc);
+        enc.memoryBarrierBuffers();
+        // Direct turbonax_nax_int8.encodeGemv reference on the same H256-rotated activation
+        _ = try turbonax.qwen4.int8.encodeH256Rot(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = x,
+            .x_rot_out = x_rot_ref,
+        });
+        enc.memoryBarrierBuffers();
+        _ = try turbonax_nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = x_rot_ref,
+            .w_q = lin.hint8.w_q,
+            .w_s = lin.hint8.w_s,
+            .y_out = y_ref,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        // Must have populated x_rot_bf16 (and NOT quantized to INT8) for all M in {1, 4, 12}!
+        try std.testing.expect(act_cache.x_rot_bf16 != null);
+        try std.testing.expect(act_cache.x_q == null);
+        try std.testing.expectEqualSlices(u16, y_ref.hostSlice(u16).?, y_got.hostSlice(u16).?);
+    }
+    std.debug.print("[qwen4 Step 4 turbonax_nax_int8.encodeGemv BM=1,4,12 0-ULP parity] PASS\n", .{});
 }

@@ -9,29 +9,31 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const turbonax = @import("turbonax");
+const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const model_weights = @import("model_weights.zig");
 
 pub const DispatchError = qs.Error ||
     turbonax.nax_bf16.dispatch.DispatchError ||
     turbonax.nax_bf16.q4_row_inv.DispatchError ||
     turbonax.nax_int8.dispatch.DispatchError ||
+    turbonax_nax_int8.DispatchError ||
     turbonax.qwen4.int8.DispatchError ||
     error{
         MissingActScratch,
     };
 
 pub const ActCache = struct {
-    /// Pre-rotated `[M, K]` bf16 activation (reused by `M <= 4` HINT8 GEMV).
+    /// Pre-rotated `[M, K]` bf16 activation (reused by `M <= 12` HINT8 GEMV).
     x_rot_bf16: ?qs.Tensor = null,
-    /// Pre-quantized `[M, K]` int8 activation + `[K/256, M]` f32 scales (reused by `M >= 5` HINT8 NAX).
+    /// Pre-quantized `[M, K]` int8 activation + `[K/256, M]` f32 scales (reused by `M >= 13` HINT8 NAX).
     x_q: ?qs.Tensor = null,
     x_s: ?qs.Tensor = null,
 };
 
 pub const LinearScratch = struct {
-    /// Optional scratch `[M, K]` bf16 for on-demand H256 rotation (`M <= 4`).
+    /// Optional scratch `[M, K]` bf16 for on-demand H256 rotation (`M <= 12`).
     rot_bf16: ?qs.Tensor = null,
-    /// Optional scratch `[M, K]` int8 + `[K/256, M]` f32 for on-demand H256 rotation+quant (`M >= 5`).
+    /// Optional scratch `[M, K]` int8 + `[K/256, M]` f32 for on-demand H256 rotation+quant (`M >= 13`).
     quant_i8: ?qs.Tensor = null,
     quant_s: ?qs.Tensor = null,
 };
@@ -87,7 +89,14 @@ pub fn encodeLinear(
             }
         },
         .hint8 => |h8| {
-            if (m <= 4) {
+            const n_out: i32 = h8.w_q.shape[0];
+            const k_in: i32 = h8.w_q.shape[1];
+            const use_main_gemv = m <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_COMPILED_BM)) and
+                n_out > 0 and
+                n_out <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N)) and
+                k_in > 0 and
+                @mod(k_in, 256) == 0;
+            if (use_main_gemv or m <= 4) {
                 const x_rot = if (act_cache.x_rot_bf16) |xr| xr else blk: {
                     const dst = scratch.rot_bf16 orelse return error.MissingActScratch;
                     _ = try turbonax.qwen4.int8.encodeH256Rot(dev, cache, enc, .{
@@ -98,15 +107,24 @@ pub fn encodeLinear(
                     act_cache.x_rot_bf16 = dst;
                     break :blk dst;
                 };
-                _ = try turbonax.nax_int8.dispatch.encodeGemv(
-                    dev,
-                    cache,
-                    enc,
-                    x_rot,
-                    .{ .i8_b256f = .{ .w_q = h8.w_q, .w_s = h8.w_s } },
-                    .none,
-                    y_out,
-                );
+                if (use_main_gemv) {
+                    _ = try turbonax_nax_int8.encodeGemv(dev, cache, enc, .{
+                        .x_in = x_rot,
+                        .w_q = h8.w_q,
+                        .w_s = h8.w_s,
+                        .y_out = y_out,
+                    });
+                } else {
+                    _ = try turbonax.nax_int8.dispatch.encodeGemv(
+                        dev,
+                        cache,
+                        enc,
+                        x_rot,
+                        .{ .i8_b256f = .{ .w_q = h8.w_q, .w_s = h8.w_s } },
+                        .none,
+                        y_out,
+                    );
+                }
             } else {
                 const act: turbonax.nax_int8.dispatch.Int8ActSpec = if (act_cache.x_q != null and act_cache.x_s != null)
                     .{ .x_q = act_cache.x_q.?, .x_scales = act_cache.x_s.? }
