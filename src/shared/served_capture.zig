@@ -629,6 +629,23 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         enc.end();
         _ = try cb.commitAndWait();
     }
+    // Load-time all-arena GPU page-table prefault (`encodeGpuPrefaultPages`, both routes).
+    {
+        var pf_arena = try ctx.createArena(2 * 1024 * 1024);
+        defer pf_arena.deinit();
+        const pf_src = try pf_arena.allocTensor(&.{ 4, 4096 }, .uint32);
+        const pf_sink = try pf_arena.allocTensor(&.{8}, .uint32);
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        _ = try qwen4_model.dispatch.encodeGpuPrefaultPages(ctx.dev, &ctx.pipelines, &enc, .{
+            .src_u32 = pf_src,
+            .out_sink = pf_sink,
+            .num_pages = 4,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
 
     // 2. Full served regime sweep covering EVERY branch in `forward_dataflow.zig` & `linear_dispatch.zig`.
     // Sparse QSA `kv_positions` are derived directly from `cfg.qsa.budget` & `cfg.qsa.compress_ratio`

@@ -1391,6 +1391,118 @@ pub const graph_qwen4_hint4l_unpack_g16_u64: tree.Graph = .{
     },
 };
 
+// ── 9. GPU 16 KiB Page-Table Prefault (`GpuPrefaultPagesCore`) ──────────────
+
+pub const node_gpu_prefault_pages_loader: tree.KernelNode = tree.KernelNode.init(
+    "gpu_prefault_pages_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "src_u32", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "GpuPrefaultPagesLoader",
+        .cpp_header = "qwen4_model/gpu_prefault_pages.qkh.hpp",
+    },
+    makeRefFn("gpu_prefault_pages_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_gpu_prefault_pages_store: tree.KernelNode = tree.KernelNode.init(
+    "gpu_prefault_pages_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "out_sink", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "GpuPrefaultPagesStore",
+        .cpp_header = "qwen4_model/gpu_prefault_pages.qkh.hpp",
+    },
+    makeRefFn("gpu_prefault_pages_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const GPU_PREFAULT_PAGES_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "num_pages", .spec = .scalar_u32, .required = true },
+};
+
+pub const graph_qwen4_gpu_prefault_pages_u32: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_gpu_prefault_pages_u32",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &GPU_PREFAULT_PAGES_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "GpuPrefaultPagesCore",
+                .cpp_header = "qwen4_model/gpu_prefault_pages.qkh.hpp",
+            },
+            CONSTRAINTS_8,
+            0,
+            makeRefFn("gpu_prefault_pages_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_gpu_prefault_pages_loader, .store = &node_gpu_prefault_pages_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
 // ── Derived Host ABI Params Structs ──────────────────────────────────────────
 
 pub const Dflash2DynConvParams = params.HostParamsType(graph_qwen4_dflash2_dyn_conv_stage0.single);
@@ -1402,8 +1514,9 @@ pub const GdnDecayBetaParams = params.HostParamsType(graph_qwen4_gdn_decay_beta_
 pub const PleGateSigParams = params.HostParamsType(graph_qwen4_ple_gate_sig_bf16.single);
 pub const QkviSplitParams = params.HostParamsType(graph_qwen4_qkvi_split_bf16.single);
 pub const Hint4lUnpackG16U64Params = params.HostParamsType(graph_qwen4_hint4l_unpack_g16_u64.single);
+pub const GpuPrefaultPagesParams = params.HostParamsType(graph_qwen4_gpu_prefault_pages_u32.single);
 
-// ── Complete Graph Catalog (19 Composable Qwen4-Model Graphs) ────────────────
+// ── Complete Graph Catalog (20 Composable Qwen4-Model Graphs) ────────────────
 
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_ple_gather_host_bf16 },
@@ -1425,6 +1538,7 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_gdn_decay_beta_bf16 },
     .{ .graph = graph_qwen4_qkvi_split_bf16 },
     .{ .graph = graph_qwen4_hint4l_unpack_g16_u64 },
+    .{ .graph = graph_qwen4_gpu_prefault_pages_u32 },
 };
 
 comptime {
@@ -1441,4 +1555,5 @@ comptime {
     if (@sizeOf(PleGateSigParams) != 8) @compileError("PleGateSigParams must be 2 words (8 bytes)");
     if (@sizeOf(QkviSplitParams) != 4) @compileError("QkviSplitParams must be 1 u32 word (4 bytes)");
     if (@sizeOf(Hint4lUnpackG16U64Params) != 8) @compileError("Hint4lUnpackG16U64Params must be 2 u32 words (8 bytes)");
+    if (@sizeOf(GpuPrefaultPagesParams) != 4) @compileError("GpuPrefaultPagesParams must be 1 u32 word (4 bytes)");
 }

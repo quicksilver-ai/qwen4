@@ -53,6 +53,8 @@ const EXPECTED_SHADERS = [_]ShaderSpec{
     .{ .graph_id = "qwen4_qkvi_split_bf16" },
     // Load-time HINT4L G16-U64 -> INT8 unpack (1 graph)
     .{ .graph_id = "qwen4_hint4l_unpack_g16_u64" },
+    // Load-time all-arena 16 KiB GPU page-table prefault (1 graph)
+    .{ .graph_id = "qwen4_gpu_prefault_pages_u32" },
 };
 
 const MetalToolchain = struct {

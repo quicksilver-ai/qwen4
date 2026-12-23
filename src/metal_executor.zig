@@ -15,6 +15,7 @@ const Allocator = std.mem.Allocator;
 const qs = @import("quicksilver");
 const turbonax = @import("turbonax");
 const turbonax_quant = @import("turbonax_quant");
+const qwen4_model = @import("qwen4_model");
 
 const config = @import("config.zig");
 const route = @import("route.zig");
@@ -274,6 +275,35 @@ fn sliceRowF32(t: qs.Tensor, row: usize, cols: usize) ?[]f32 {
     const off = row * cols;
     if (off + cols > all.len) return null;
     return all[off .. off + cols];
+}
+
+fn prefaultArenaPages(
+    dev: qs.Device,
+    pcache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    arena_to_touch: *const qs.Arena,
+    sink_arena: *qs.Arena,
+) ExecutorError!void {
+    const cap = arena_to_touch.capacity();
+    const num_pages_u64 = cap / 16384;
+    if (num_pages_u64 == 0 or num_pages_u64 > std.math.maxInt(u32)) return;
+    const num_pages: u32 = @intCast(num_pages_u64);
+    const grid_x: u32 = (num_pages + 255) / 256;
+    const sink_elems: i32 = @intCast(@as(u64, grid_x) * 8);
+    const out_sink = try sink_arena.allocTensor(&.{sink_elems}, .uint32);
+    var src_u32 = try qs.Tensor.initContiguous(
+        arena_to_touch.buf.raw,
+        0,
+        arena_to_touch.buf.ptr,
+        &.{ @intCast(num_pages), 4096 },
+        .uint32,
+    );
+    src_u32.owner = arena_to_touch.ownerHold();
+    _ = try qwen4_model.dispatch.encodeGpuPrefaultPages(dev, pcache, enc, .{
+        .src_u32 = src_u32,
+        .out_sink = out_sink,
+        .num_pages = num_pages,
+    });
 }
 
 fn fillTensorZeroU32(
@@ -661,18 +691,34 @@ pub const MetalExecutor = struct {
         }
 
         // Load-time GPU prefault + residency flush AFTER every arena exists (`weights_arena`,
-        // optional `hint4l_i8_arena`/`ple_arena`, `state_arena`, `scratch_arena`). Faults all
-        // demand-zero XNU/GPU pages of `scratch_arena` and KV/QSA caches and flushes the
-        // `MTLResidencySet` (`st->dirty = 0`) before Request #1 arrives.
+        // optional `ple_arena`, `state_arena`, `scratch_arena`).
+        //   1. Read-only 1-word-per-16KiB-page GPU touch across `weights_arena`, `ple_arena`,
+        //      and `state_arena` maps all resident GPU page-table entries (`IOPT`) at load.
+        //   2. GPU `fillU32(..., 0)` across `scratch_arena` + KV/QSA caches faults all demand-zero
+        //      pages and overwrites the tiny prefault sink.
+        //   3. Single `commitAndWait()` flushes `MTLResidencySet` (`st->dirty = 0`) before Request #1.
         const t_before_prefault = gpu_step.monotonicNowNs();
         {
+            try scratch_arena.reset();
             var pf_cb = try ctx.beginCommandBuffer(false);
             errdefer pf_cb.release();
             var pf_enc = try pf_cb.beginComputeConcurrent();
-            try scratch_arena.reset();
+            try prefaultArenaPages(ctx.dev, &ctx.pipelines, &pf_enc, &weights_arena, &scratch_arena);
+            if (ple_arena_opt) |*pa| {
+                try prefaultArenaPages(ctx.dev, &ctx.pipelines, &pf_enc, pa, &scratch_arena);
+            }
+            try prefaultArenaPages(ctx.dev, &ctx.pipelines, &pf_enc, &state_arena, &scratch_arena);
+            pf_enc.memoryBarrierBuffers();
             const sc_pages = scratch_arena.capacity() / 4096;
             if (sc_pages > 0 and sc_pages <= std.math.maxInt(i32)) {
-                const sc_view = try scratch_arena.allocTensor(&.{ @intCast(sc_pages), 1024 }, .uint32);
+                var sc_view = try qs.Tensor.initContiguous(
+                    scratch_arena.buf.raw,
+                    0,
+                    scratch_arena.buf.ptr,
+                    &.{ @intCast(sc_pages), 1024 },
+                    .uint32,
+                );
+                sc_view.owner = scratch_arena.ownerHold();
                 try qs.ops.fillU32(ctx.dev, &ctx.pipelines, &pf_enc, sc_view, 0);
             }
             for (slot_states) |sl| {
