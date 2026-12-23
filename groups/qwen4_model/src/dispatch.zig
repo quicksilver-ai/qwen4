@@ -553,3 +553,41 @@ pub fn encodeGdnDecayBeta(
     try enc.dispatchThreadgroups(grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
+
+// ── 6. Qwen4 PLE Signed-Sqrt-Sigmoid Gate ────────────────────────────────────
+
+pub const PleGateSigSpec = struct {
+    gate_sum: qs.Tensor,
+    g_sig_out: qs.Tensor,
+    inv_sqrt_h: f32,
+};
+
+pub fn encodePleGateSig(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: PleGateSigSpec,
+) DispatchError!DispatchResult {
+    if (spec.gate_sum.dtype != .bfloat16 or spec.g_sig_out.dtype != .bfloat16) return error.InvalidShape;
+    const count: u32 = std.math.cast(u32, spec.gate_sum.elemCount()) orelse return error.InvalidShape;
+    if (count == 0 or spec.g_sig_out.elemCount() != spec.gate_sum.elemCount()) return error.InvalidShape;
+    const root = graphs.graph_qwen4_ple_gate_sig_bf16.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_ple_gate_sig_bf16_metal_fn,
+        .msl_source = fusion_gen.qwen4_ple_gate_sig_bf16_metal_msl,
+        .math_mode = fusion_gen.qwen4_ple_gate_sig_bf16_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
+    const p: graphs.PleGateSigParams = .{
+        .count = count,
+        .inv_sqrt_h = spec.inv_sqrt_h,
+    };
+    const grid = [3]u32{ ceilDiv(count, 256), 1, 1 };
+    const tg = [3]u32{ 256, 1, 1 };
+    enc.setPipeline(pso);
+    try enc.setTensorReadOnly(spec.gate_sum, comptime bufSlot(root, "gate_sum"));
+    try enc.setTensor(spec.g_sig_out, comptime bufSlot(root, "g_sig_out"));
+    try enc.setValue(graphs.PleGateSigParams, &p, comptime paramsSlot(root));
+    try enc.dispatchThreadgroups(grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}

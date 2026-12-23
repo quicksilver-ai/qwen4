@@ -175,9 +175,8 @@ pub const MetalExecutor = struct {
             if (cfg.has_ple) {
                 var lb: [256]u8 = undefined;
                 const ple_li: u32 = cfg.ple_layer_idx orelse 1;
-                if (std.fmt.bufPrint(&lb, "{s}.layers.{d}", .{ weights.prefix, ple_li })) |lbase| {
-                    model_weights.maybeOverridePleHash(&idx, lbase, nh) catch {};
-                } else |_| {}
+                const lbase = std.fmt.bufPrint(&lb, "{s}.layers.{d}", .{ weights.prefix, ple_li }) catch return error.InvalidPleHashOverride;
+                try model_weights.maybeOverridePleHash(&idx, lbase, nh);
             }
         }
 
@@ -373,7 +372,6 @@ pub const MetalExecutor = struct {
                 .ple_prev_valid = false,
                 .kv_pos = 0,
                 .logits_f32 = logits_t,
-                .last_top_token = 0,
             };
             init_slots = si + 1;
         }
@@ -431,7 +429,6 @@ pub const MetalExecutor = struct {
         sl.ple_prev_valid = false;
         @memset(sl.logits_f32.hostSlice(f32).?, 0.0);
         sl.kv_pos = 0;
-        sl.last_top_token = 0;
     }
 
     pub fn rewindSlotState(self: *MetalExecutor, slot: u32, new_len: u32) void {

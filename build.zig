@@ -10,6 +10,7 @@ const std = @import("std");
 
 const qwen4_model_kernel_units = [_][]const u8{
     "groups/qwen4_model/kernels/ple_gather.qkh.hpp",
+    "groups/qwen4_model/kernels/ple_gate_sig.qkh.hpp",
     "groups/qwen4_model/kernels/dflash2_dyn_conv.qkh.hpp",
     "groups/qwen4_model/kernels/dflash2_target_tap.qkh.hpp",
     "groups/qwen4_model/kernels/moe_route_sort.qkh.hpp",

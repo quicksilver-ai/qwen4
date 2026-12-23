@@ -138,6 +138,8 @@ pub const LoadModelError = mw.LoadTensorError || wval.ValidationError || error{
     MissingModelPrefix,
     MissingRequiredWeight,
     UnsupportedRouteWeightDtype,
+    InvalidPleHashOverride,
+    PleHashReadFailed,
     OutOfMemory,
 };
 
@@ -821,7 +823,8 @@ pub fn loadModelWeights(
 
 /// Applies checkpoint PLE hash table overrides (`layer_multipliers`, `ngram_heads_offsets`,
 /// `ngram_heads_vocab_sizes`) if present in the SafeTensors index.
-pub fn maybeOverridePleHash(idx: *const ckpt.CheckpointIndex, layer_base: []const u8, hash: *ple_hash.NgramHash) !void {
+/// Missing override keys are allowed; present keys with wrong dtype/size or I/O errors fail closed.
+pub fn maybeOverridePleHash(idx: *const ckpt.CheckpointIndex, layer_base: []const u8, hash: *ple_hash.NgramHash) LoadModelError!void {
     const io = std.Io.Threaded.global_single_threaded.io();
     const cwd = std.Io.Dir.cwd();
     const fields = .{
@@ -831,19 +834,17 @@ pub fn maybeOverridePleHash(idx: *const ckpt.CheckpointIndex, layer_base: []cons
     };
     inline for (fields) |f| {
         var kb: [320]u8 = undefined;
-        if (std.fmt.bufPrint(&kb, "{s}{s}", .{ layer_base, f[0] })) |key| {
-            if (idx.get(key)) |rec| {
-                if (std.mem.eql(u8, rec.entry.dtype, "I64") and rec.entry.byteLen() >= f[1].len * 8) {
-                    if (cwd.openFile(io, idx.shard_paths[rec.shard_index], .{})) |file| {
-                        defer file.close(io);
-                        var rdr = file.reader(io, &.{});
-                        if (rdr.seekTo(rec.file_offset)) |_| {
-                            rdr.interface.readSliceAll(std.mem.sliceAsBytes(f[1])) catch {};
-                        } else |_| {}
-                    } else |_| {}
-                }
+        const key = std.fmt.bufPrint(&kb, "{s}{s}", .{ layer_base, f[0] }) catch return error.InvalidPleHashOverride;
+        if (idx.get(key)) |rec| {
+            if (!std.mem.eql(u8, rec.entry.dtype, "I64") or rec.entry.byteLen() < f[1].len * 8) {
+                return error.InvalidPleHashOverride;
             }
-        } else |_| {}
+            const file = cwd.openFile(io, idx.shard_paths[rec.shard_index], .{}) catch return error.PleHashReadFailed;
+            defer file.close(io);
+            var rdr = file.reader(io, &.{});
+            rdr.seekTo(rec.file_offset) catch return error.PleHashReadFailed;
+            rdr.interface.readSliceAll(std.mem.sliceAsBytes(f[1])) catch return error.PleHashReadFailed;
+        }
     }
 }
 

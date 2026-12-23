@@ -98,12 +98,17 @@ pub const Engine = struct {
 
         // Merge optional `generation_config.json` `eos_token_id` into the stop set ONLY
         // (preserving `cfg.ngram_eos` from `config.json` for PLE n-gram hashing).
+        // Missing `generation_config.json` is allowed; unreadable or malformed files fail closed.
         const gen_cfg_path = try std.fs.path.join(allocator, &.{ params.model_dir, "generation_config.json" });
         defer allocator.free(gen_cfg_path);
-        if (cwd.readFileAlloc(io, gen_cfg_path, allocator, .limited(256 * 1024))) |gen_bytes| {
+        const gen_bytes_opt: ?[]u8 = cwd.readFileAlloc(io, gen_cfg_path, allocator, .limited(256 * 1024)) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return error.ConfigReadFailed,
+        };
+        if (gen_bytes_opt) |gen_bytes| {
             defer allocator.free(gen_bytes);
-            config.mergeGenerationConfigJson(allocator, &cfg, gen_bytes) catch {};
-        } else |_| {}
+            try config.mergeGenerationConfigJson(allocator, &cfg, gen_bytes);
+        }
 
         const active_route = try route.resolveRoute(opts.route, cfg.pack_format);
 

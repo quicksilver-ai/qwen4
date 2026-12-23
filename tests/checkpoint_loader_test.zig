@@ -94,3 +94,46 @@ test "checkpoint_loader: multi-shard index, vision skip, PLE/MTP detection, and 
         loader.validateLinearProjection(&idx, .oq4e, oq4e_cfg, "model.layers.0.self_attn.o_proj", 2048, 4096),
     );
 }
+
+test "model_weights: maybeOverridePleHash allows absent keys and fails closed on wrong dtype or truncated shard" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp_bad_dt = testing.tmpDir(.{});
+    defer tmp_bad_dt.cleanup();
+
+    // 1. Wrong dtype (BF16 instead of I64) must return InvalidPleHashOverride
+    const bad_dt_hdr =
+        \\{"model.layers.2.ple.ple_embedding.layer_multipliers":{"dtype":"BF16","shape":[3],"data_offsets":[0,6]}}
+    ;
+    try writeSyntheticShard(tmp_bad_dt.dir, io, "model.safetensors", bad_dt_hdr, 6);
+    const bad_dt_dir = try tmp_bad_dt.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(bad_dt_dir);
+
+    var idx_bad_dt = try loader.indexCheckpointDir(testing.allocator, bad_dt_dir);
+    defer idx_bad_dt.deinit();
+
+    var nh = try qwen4.ple_hash.NgramHash.init(248320, 3, 4, 1000, 512, 42, 0, 151645);
+    // Absent layer prefix succeeds cleanly (no-op)
+    try qwen4.model_weights.maybeOverridePleHash(&idx_bad_dt, "model.layers.9", &nh);
+    // Present key with wrong dtype fails closed
+    try testing.expectError(
+        error.InvalidPleHashOverride,
+        qwen4.model_weights.maybeOverridePleHash(&idx_bad_dt, "model.layers.2", &nh),
+    );
+
+    // 2. Truncated shard payload for I64 override must return PleHashReadFailed
+    var tmp_trunc = testing.tmpDir(.{});
+    defer tmp_trunc.cleanup();
+    const trunc_hdr =
+        \\{"model.layers.2.ple.ple_embedding.layer_multipliers":{"dtype":"I64","shape":[3],"data_offsets":[0,24]}}
+    ;
+    try writeSyntheticShard(tmp_trunc.dir, io, "model.safetensors", trunc_hdr, 4);
+    const trunc_dir = try tmp_trunc.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(trunc_dir);
+
+    var idx_trunc = try loader.indexCheckpointDir(testing.allocator, trunc_dir);
+    defer idx_trunc.deinit();
+    try testing.expectError(
+        error.PleHashReadFailed,
+        qwen4.model_weights.maybeOverridePleHash(&idx_trunc, "model.layers.2", &nh),
+    );
+}

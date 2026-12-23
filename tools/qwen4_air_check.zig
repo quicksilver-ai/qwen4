@@ -24,16 +24,17 @@ const ShaderSpec = struct {
     max_outlined: usize = 0,
 };
 
-/// Canonical 16 `qwen4_model` KGDAG shaders. Adding a new graph to `groups/qwen4_model/src/graphs.zig`
+/// Canonical 17 `qwen4_model` KGDAG shaders. Adding a new graph to `groups/qwen4_model/src/graphs.zig`
 /// without updating this table fails closed because the directory scan verifies exact coverage.
 const EXPECTED_SHADERS = [_]ShaderSpec{
-    // PLE n-gram table gather (6 graphs)
+    // PLE n-gram table gather & gate activation (7 graphs)
     .{ .graph_id = "qwen4_ple_gather_host_bf16" },
     .{ .graph_id = "qwen4_ple_gather_host_hint4l" },
     .{ .graph_id = "qwen4_ple_gather_host_hint4xl" },
     .{ .graph_id = "qwen4_ple_gather_dev_bf16" },
     .{ .graph_id = "qwen4_ple_gather_dev_hint4l" },
     .{ .graph_id = "qwen4_ple_gather_dev_hint4xl" },
+    .{ .graph_id = "qwen4_ple_gate_sig_bf16" },
     // DFlash2 grouped dynamic conv & fused RMSNorm (3 graphs)
     .{ .graph_id = "qwen4_dflash2_dyn_conv_stage0" },
     .{ .graph_id = "qwen4_dflash2_dyn_conv_stage1" },

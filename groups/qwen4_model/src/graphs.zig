@@ -1045,6 +1045,119 @@ pub const graph_qwen4_gdn_decay_beta_bf16: tree.Graph = .{
     },
 };
 
+// ── 6. Qwen4 PLE Signed-Sqrt-Sigmoid Gate (`PleGateSigCore`, 1 graph) ────────
+
+pub const node_ple_gate_sig_loader: tree.KernelNode = tree.KernelNode.init(
+    "ple_gate_sig_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "gate_sum", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "PleGateSigInputLoader",
+        .cpp_header = "qwen4_model/ple_gate_sig.qkh.hpp",
+    },
+    makeRefFn("ple_gate_sig_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_ple_gate_sig_store: tree.KernelNode = tree.KernelNode.init(
+    "ple_gate_sig_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "g_sig_out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "PleGateSigStore",
+        .cpp_header = "qwen4_model/ple_gate_sig.qkh.hpp",
+    },
+    makeRefFn("ple_gate_sig_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const PLE_GATE_SIG_ROOT_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "count", .spec = .scalar_u32, .required = true },
+    .{ .name = "inv_sqrt_h", .spec = .scalar_f32, .required = true },
+};
+
+pub const graph_qwen4_ple_gate_sig_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_ple_gate_sig_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &PLE_GATE_SIG_ROOT_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "PleGateSigCore",
+                .cpp_header = "qwen4_model/ple_gate_sig.qkh.hpp",
+            },
+            CONSTRAINTS_8,
+            0,
+            makeRefFn("ple_gate_sig_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_ple_gate_sig_loader, .store = &node_ple_gate_sig_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
 // ── Derived Host ABI Params Structs ──────────────────────────────────────────
 
 pub const Dflash2DynConvParams = params.HostParamsType(graph_qwen4_dflash2_dyn_conv_stage0.single);
@@ -1053,8 +1166,9 @@ pub const Dflash2TargetTapParams = params.HostParamsType(graph_qwen4_dflash2_tar
 pub const MoeRouteSortParams = params.HostParamsType(graph_qwen4_moe_route_sort_bf16.single);
 pub const GdnConvQkNormParams = params.HostParamsType(graph_qwen4_gdn_conv_qk_norm_bf16.single);
 pub const GdnDecayBetaParams = params.HostParamsType(graph_qwen4_gdn_decay_beta_bf16.single);
+pub const PleGateSigParams = params.HostParamsType(graph_qwen4_ple_gate_sig_bf16.single);
 
-// ── Complete Graph Catalog (16 Composable Qwen4-Model Graphs) ────────────────
+// ── Complete Graph Catalog (17 Composable Qwen4-Model Graphs) ────────────────
 
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_ple_gather_host_bf16 },
@@ -1063,6 +1177,7 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_ple_gather_dev_bf16 },
     .{ .graph = graph_qwen4_ple_gather_dev_hint4l },
     .{ .graph = graph_qwen4_ple_gather_dev_hint4xl },
+    .{ .graph = graph_qwen4_ple_gate_sig_bf16 },
     .{ .graph = graph_qwen4_dflash2_dyn_conv_stage0 },
     .{ .graph = graph_qwen4_dflash2_dyn_conv_stage1 },
     .{ .graph = graph_qwen4_dflash2_dyn_conv_rmsnorm },
@@ -1086,4 +1201,5 @@ comptime {
     if (@sizeOf(MoeRouteSortParams) != 12) @compileError("MoeRouteSortParams must be 3 u32 words (12 bytes)");
     if (@sizeOf(GdnConvQkNormParams) != 24) @compileError("GdnConvQkNormParams must be 6 words (24 bytes)");
     if (@sizeOf(GdnDecayBetaParams) != 8) @compileError("GdnDecayBetaParams must be 2 u32 words (8 bytes)");
+    if (@sizeOf(PleGateSigParams) != 8) @compileError("PleGateSigParams must be 2 words (8 bytes)");
 }

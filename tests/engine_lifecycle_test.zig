@@ -111,3 +111,18 @@ test "engine: opens hint8 and oq4e model dirs, enforces fail-closed pins/budgets
     try eng_h8.freeSlot(s1);
     try eng_h8.freeSlot(s2);
 }
+
+test "engine: fails closed on malformed generation_config.json while allowing missing file" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = HINT8_CONFIG_JSON });
+    try tmp.dir.writeFile(io, .{ .sub_path = "generation_config.json", .data = "{not-valid-json" });
+
+    const dir_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer testing.allocator.free(dir_path);
+
+    try testing.expectError(error.InvalidJson, qwen4.engine.Engine.openFromDir(testing.allocator, .{
+        .model_dir = dir_path,
+    }));
+}

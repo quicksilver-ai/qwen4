@@ -1820,7 +1820,6 @@ const TinyQwen4Fixture = struct {
                 .qsa_nb_cached = qsa_nbs,
                 .kv_pos = 0,
                 .logits_f32 = logits_f32,
-                .last_top_token = 0,
             },
         };
     }
@@ -1835,7 +1834,19 @@ const TinyQwen4Fixture = struct {
         self.slot.qsa_k_tail_lens[0] = 0;
         self.slot.qsa_nb_cached[0] = 0;
         self.slot.kv_pos = 0;
-        self.slot.last_top_token = 0;
+    }
+
+    fn argmaxLastLogits(self: *const TinyQwen4Fixture, vocab: usize) u32 {
+        const row = self.slot.logits_f32.hostSlice(f32).?[0..vocab];
+        var best_v: f32 = -std.math.inf(f32);
+        var best_i: u32 = 0;
+        for (row, 0..) |v, i| {
+            if (v > best_v) {
+                best_v = v;
+                best_i = @intCast(i);
+            }
+        }
+        return best_i;
     }
 
     fn deinit(self: *TinyQwen4Fixture, allocator: std.mem.Allocator) void {
@@ -1896,7 +1907,8 @@ test "qwen4 forward_dataflow live GPU: multi-chunk prefill crossing QSA sparse t
     for (pf_logits) |v| try std.testing.expect(std.math.isFinite(v));
 
     // Follow up with a single sparse-QSA decode token (m = 1, kv_pos = 2877)
-    const dec_tok = [_]u32{fx.slot.last_top_token};
+    const pf_top = fx.argmaxLastLogits(512);
+    const dec_tok = [_]u32{pf_top};
     _ = try qwen4.routes.forward_dataflow.executeForwardStep(
         &ctx,
         &fx.scratch_arena,
@@ -1913,10 +1925,60 @@ test "qwen4 forward_dataflow live GPU: multi-chunk prefill crossing QSA sparse t
     );
     try std.testing.expectEqual(@as(u32, @intCast(prompt_len + 1)), fx.slot.kv_pos);
     for (fx.slot.logits_f32.hostSlice(f32).?[0..512]) |v| try std.testing.expect(std.math.isFinite(v));
-    std.debug.print("[qwen4 multi-chunk sparse QSA + uneven tail + decode] PASS kv_pos={d} top={d}\n", .{ fx.slot.kv_pos, fx.slot.last_top_token });
+    std.debug.print("[qwen4 multi-chunk sparse QSA + uneven tail + decode] PASS kv_pos={d} top={d}\n", .{ fx.slot.kv_pos, fx.argmaxLastLogits(512) });
 }
 
-test "qwen4 forward_dataflow live GPU: failed prefill releases scratch/CB cleanly so subsequent request succeeds" {
+test "qwen4_model live GPU: PleGateSigCore 0-ULP bit-exact vs CPU reference" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    var arena = try ctx.createArena(1024 * 1024);
+    defer arena.deinit();
+
+    const n: usize = 259; // non-multiple of 256 to exercise tail guard
+    const inv_sqrt_h: f32 = 1.0 / @sqrt(@as(f32, 2048.0));
+    const gate_sum = try arena.allocTensor(&.{@intCast(n)}, .bfloat16);
+    const g_sig_out = try arena.allocTensor(&.{@intCast(n)}, .bfloat16);
+
+    const in_u16 = gate_sum.hostSlice(u16).?;
+    for (0..n) |i| {
+        const v: f32 = if (i == 0) 0.0 else if (i == 1) -1e-7 else if (i == 2) 1e-7 else (@as(f32, @floatFromInt(@as(i32, @intCast(i)) - 130)) * 3.75);
+        in_u16[i] = qs.f32ToBf16(v);
+    }
+    @memset(g_sig_out.hostSlice(u16).?, 0xDEAD);
+
+    var cb = try ctx.beginCommandBuffer(false);
+    var enc = try cb.beginCompute();
+    _ = try qwen4_model.dispatch.encodePleGateSig(ctx.dev, &ctx.pipelines, &enc, .{
+        .gate_sum = gate_sum,
+        .g_sig_out = g_sig_out,
+        .inv_sqrt_h = inv_sqrt_h,
+    });
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    const out_u16 = g_sig_out.hostSlice(u16).?;
+    const g_floor = qs.bf16ToF32(qs.f32ToBf16(1e-6));
+    var mismatches: usize = 0;
+    for (0..n) |i| {
+        const g_sc = qs.bf16ToF32(qs.f32ToBf16(qs.bf16ToF32(in_u16[i]) * inv_sqrt_h));
+        const g_max = @max(@abs(g_sc), g_floor);
+        const g_sqrt = qs.bf16ToF32(qs.f32ToBf16(@sqrt(g_max)));
+        const g_sign: f32 = if (g_sc > 0.0) 1.0 else if (g_sc < 0.0) -1.0 else 0.0;
+        const g_signed = qs.bf16ToF32(qs.f32ToBf16(g_sqrt * g_sign));
+        const sig: f32 = if (g_signed >= 0.0)
+            1.0 / (1.0 + @exp(-g_signed))
+        else
+            @exp(g_signed) / (1.0 + @exp(g_signed));
+        const expected = qs.f32ToBf16(sig);
+        if (out_u16[i] != expected) mismatches += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), mismatches);
+    std.debug.print("[qwen4 PleGateSigCore 0-ULP parity] PASS n={d}\n", .{n});
+}
+
+test "qwen4 forward_dataflow live GPU: failed prefill and bad idx_qk shape fail closed and recover cleanly" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
@@ -1924,14 +1986,34 @@ test "qwen4 forward_dataflow live GPU: failed prefill releases scratch/CB cleanl
     var fx = try TinyQwen4Fixture.init(&ctx, std.testing.allocator);
     defer fx.deinit(std.testing.allocator);
 
-    // Inject a mid-encoding error AFTER beginCommandBuffer/beginCompute and scratch bindings:
+    // 1. Mismatched idx_qk shape MUST fail closed with error.InvalidShape (never silently zero qsa_q_rot)
+    const saved_idx_qk = fx.weights.layers[1].attn.full.idx_qk;
+    const bad_idx_qk = try fx.weights_arena.allocTensor(&.{ 128, 256 }, .bfloat16);
+    fx.weights.layers[1].attn.full.idx_qk = .{ .bf16 = bad_idx_qk };
+    var tel: qwen4.call_telemetry.CallTelemetry = .{};
+    const bad_toks = [_]u32{ 1, 2, 3, 4 };
+    try std.testing.expectError(error.InvalidShape, qwen4.routes.forward_dataflow.executeForwardStep(
+        &ctx,
+        &fx.scratch_arena,
+        &fx.weights,
+        fx.cfg,
+        .hint8,
+        .prefill,
+        &bad_toks,
+        &fx.slot,
+        true,
+        null,
+        null,
+        &tel,
+    ));
+    fx.weights.layers[1].attn.full.idx_qk = saved_idx_qk;
+
+    // 2. Inject a mid-encoding error AFTER beginCommandBuffer/beginCompute and scratch bindings:
     // replace layer 1 o_proj with a wrong input dimension so encodeLinear returns InvalidShape mid-CB.
     const saved_o_proj = fx.weights.layers[1].attn.full.o_proj;
     const bad_w = try fx.weights_arena.allocTensor(&.{ 256, 256 }, .bfloat16);
     fx.weights.layers[1].attn.full.o_proj = .{ .bf16 = bad_w };
 
-    var tel: qwen4.call_telemetry.CallTelemetry = .{};
-    const bad_toks = [_]u32{ 1, 2, 3, 4 };
     const fail_res = qwen4.routes.forward_dataflow.executeForwardStep(
         &ctx,
         &fx.scratch_arena,
@@ -1968,5 +2050,5 @@ test "qwen4 forward_dataflow live GPU: failed prefill releases scratch/CB cleanl
     );
     try std.testing.expectEqual(@as(u32, 4), fx.slot.kv_pos);
     for (fx.slot.logits_f32.hostSlice(f32).?[0..512]) |v| try std.testing.expect(std.math.isFinite(v));
-    std.debug.print("[qwen4 failed-prefill recovery (no Busy)] PASS top={d}\n", .{fx.slot.last_top_token});
+    std.debug.print("[qwen4 failed-prefill + bad-idx_qk recovery (no Busy)] PASS top={d}\n", .{fx.argmaxLastLogits(512)});
 }
