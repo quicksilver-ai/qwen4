@@ -608,7 +608,9 @@ pub fn loadLinearTensor(
         return .{ .q4_g64 = .{ .w_q = w, .scales = s, .biases = b } };
     }
 
-    return .{ .bf16 = w };
+    var w_bf = w;
+    coerceF16ToBf16InPlace(&w_bf);
+    return .{ .bf16 = w_bf };
 }
 
 pub fn joinLinearPair(
@@ -1419,10 +1421,10 @@ fn loadRoutedExperts(
 
     if (gu.dtype == .uint32) {
         var nb: [320]u8 = undefined;
-        const gu_s = try sink.loadTensor(idx, std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj.scales", .{base}) catch return error.MissingRequiredWeight);
-        const gu_b = try sink.loadTensor(idx, std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj.biases", .{base}) catch return error.MissingRequiredWeight);
-        const dn_s = try sink.loadTensor(idx, std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj.scales", .{base}) catch return error.MissingRequiredWeight);
-        const dn_b = try sink.loadTensor(idx, std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj.biases", .{base}) catch return error.MissingRequiredWeight);
+        var gu_s = try sink.loadTensor(idx, std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj.scales", .{base}) catch return error.MissingRequiredWeight);
+        var gu_b = try sink.loadTensor(idx, std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj.biases", .{base}) catch return error.MissingRequiredWeight);
+        var dn_s = try sink.loadTensor(idx, std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj.scales", .{base}) catch return error.MissingRequiredWeight);
+        var dn_b = try sink.loadTensor(idx, std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj.biases", .{base}) catch return error.MissingRequiredWeight);
         count_out.* += 4;
         bytes_out.* += gu_s.nbytes() + gu_b.nbytes() + dn_s.nbytes() + dn_b.nbytes();
         if (gu.ndim != 3 or gu_s.ndim != 3 or gu_b.ndim != 3 or dn.ndim != 3 or dn_s.ndim != 3 or dn_b.ndim != 3) return error.InvalidDimensions;
@@ -1437,10 +1439,19 @@ fn loadRoutedExperts(
             .{ @intCast(dn_s.shape[0]), @intCast(dn_s.shape[1]), @intCast(dn_s.shape[2]) },
             .{ @intCast(dn_b.shape[0]), @intCast(dn_b.shape[1]), @intCast(dn_b.shape[2]) },
         );
+        // Normalize f16 Q4-G64 expert scales/biases to bf16 in-place (0 extra GPU memory).
+        coerceF16ToBf16InPlace(&gu_s);
+        coerceF16ToBf16InPlace(&gu_b);
+        coerceF16ToBf16InPlace(&dn_s);
+        coerceF16ToBf16InPlace(&dn_b);
         return .{ .q4_g64 = .{ .gu_w = gu, .gu_s = gu_s, .gu_b = gu_b, .dn_w = dn, .dn_s = dn_s, .dn_b = dn_b } };
     }
 
-    return .{ .bf16 = .{ .gu_w = gu, .dn_w = dn } };
+    var gu_bf = gu;
+    var dn_bf = dn;
+    coerceF16ToBf16InPlace(&gu_bf);
+    coerceF16ToBf16InPlace(&dn_bf);
+    return .{ .bf16 = .{ .gu_w = gu_bf, .dn_w = dn_bf } };
 }
 
 fn loadFullAttnBlock(
