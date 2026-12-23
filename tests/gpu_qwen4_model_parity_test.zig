@@ -1596,7 +1596,7 @@ test "qwen4 forward_dataflow live GPU parity: encodeHcRead + encodeHcWrite vs f6
         .up = .{ .bf16 = w_up_gpu },
         .inject = .{ .bf16 = w_inj_gpu },
     }, eps, mixed_out, inj_out, hc_sc);
-    try qwen4.routes.forward_dataflow.encodeHcWrite(ctx.dev, &ctx.pipelines, &enc, h_in, branch_out, inj_out, h_next_out, hc_sc.add4);
+    try qwen4.routes.forward_dataflow.encodeHcWrite(ctx.dev, &ctx.pipelines, &enc, h_in, branch_out, inj_out, h_next_out, hc_sc.add4.?);
     enc.end();
     _ = try cb.commitAndWait();
 
@@ -2719,12 +2719,14 @@ test "qwen4 Step 3 live GPU: dryRunVerifyScratch lockstep with full Qwen4-35B-A3
     const exact_dec = qwen4.routes.forward_dataflow.exactStepScratchBytes(dec_spec);
     try std.testing.expect(used_dec <= exact_dec);
 
-    // Also verify 32K ctx / 18432 chunk math stays strictly finite and well below 512 GiB.
+    // Also verify 32K ctx / 18432 chunk math stays strictly finite and real fast-caps stays < 2.5 GiB.
     const big_bytes = qwen4.routes.forward_dataflow.computeExecutorScratchBytes(cfg, .hint8, 32768, 18432, 16, 32, 16, 128, 512, 2048, 4, true, 16);
+    const fast_big_bytes = qwen4.routes.forward_dataflow.computeExecutorScratchBytesWithCaps(cfg, .hint8, 32768, 18432, 16, 32, 16, 128, 512, 2048, 4, true, 16, qwen4.routes.forward_dataflow.FastWeightCaps.all_fast);
     try std.testing.expect(big_bytes > 1024 * 1024 * 1024);
     try std.testing.expect(big_bytes < 16 * @as(u64, 1024 * 1024 * 1024));
-    std.debug.print("[qwen4 Step 3 dryRunVerifyScratch exact 1:1 lockstep] PASS pre={d}B dec={d}B big_18432={d}MiB\n", .{
-        used_pre, used_dec, big_bytes / (1024 * 1024),
+    try std.testing.expect(fast_big_bytes < 2500 * 1024 * 1024);
+    std.debug.print("[qwen4 Step 3 dryRunVerifyScratch exact 1:1 lockstep] PASS pre={d}B dec={d}B fallback_18432={d}MiB fast_18432={d}MiB\n", .{
+        used_pre, used_dec, big_bytes / (1024 * 1024), fast_big_bytes / (1024 * 1024),
     });
 }
 

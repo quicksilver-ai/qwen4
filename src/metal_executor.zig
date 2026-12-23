@@ -607,7 +607,8 @@ pub const MetalExecutor = struct {
         errdefer state_arena.deinit();
 
         const ple_n_heads: u32 = if (ple_ngram_mut) |nh| nh.n_heads else @max(cfg.ple.heads_per_ngram * @max(cfg.ple.ngram_size -| 1, 1), 1);
-        const scratch_bytes = forward_dataflow.computeExecutorScratchBytes(
+        const fast_caps = forward_dataflow.FastWeightCaps.fromWeights(&weights, ctx.dev.info.supportsNax());
+        const scratch_bytes = forward_dataflow.computeExecutorScratchBytesWithCaps(
             cfg,
             active_route,
             context_window,
@@ -621,6 +622,7 @@ pub const MetalExecutor = struct {
             ple_k_size,
             has_ple_layer,
             ple_n_heads,
+            fast_caps,
         );
         const ple_arena_bytes: u64 = if (ple_arena_opt) |pa| pa.capacity() else 0;
         const hint4l_i8_bytes: u64 = if (hint4l_i8_arena_opt) |ha| ha.capacity() else 0;
@@ -661,6 +663,7 @@ pub const MetalExecutor = struct {
             .ple_n_heads = ple_n_heads,
             .ple_ngram_size = @max(cfg.ple.ngram_size, 2),
             .emit_logits = true,
+            .fast_caps = fast_caps,
         };
         _ = try forward_dataflow.dryRunVerifyScratch(&scratch_arena, prefill_spec);
         var verify_spec = prefill_spec;
@@ -1071,9 +1074,9 @@ test "metal_executor: scratch arena sized from (context=32768, chunk=512) holds 
         cfg.has_ple,
         16,
     );
-    // Must exceed 200 MiB for full 35B M=512 + ctx=32768 (regression guard against old ~200 MiB under-sizing
-    // while reflecting the 84 MiB saved after fixing Stage-2 MoE scatter outputs from [ta, H] to [M, H]).
-    try testing.expect(arena_bytes > 200 * 1024 * 1024);
+    // Phase-overlaid scratch for 35B M=512 + ctx=32768 (fallback caps): strictly > 50 MiB and < 200 MiB.
+    try testing.expect(arena_bytes > 50 * 1024 * 1024);
+    try testing.expect(arena_bytes < 200 * 1024 * 1024);
 
     // Dry-run every chunk of a 17,725-token prompt AND a full 32,768-token prompt on a real arena.
     var ctx = qs.Context.init(testing.allocator) catch return error.SkipZigTest;
@@ -1162,6 +1165,32 @@ test "metal_executor: scratch arena sized from (context=32768, chunk=512) holds 
         chunks32 += 1;
     }
     try testing.expectEqual(@as(u32, 2), chunks32);
+
+    // 4) Real served fast-weight caps at chunk=18432 + ctx=32768 MUST stay under 2.15 GiB and dry-run cleanly.
+    const fast_18k_bytes = forward_dataflow.computeExecutorScratchBytesWithCaps(
+        cfg,
+        .hint8,
+        context_window,
+        chunk_18k,
+        MAX_STEP_TOKENS,
+        gdn_hv,
+        gdn_hk,
+        gdn_dk,
+        cfg.shared_expert_intermediate_size,
+        cfg.hidden_size,
+        cfg.ple_conv_kernel,
+        cfg.has_ple,
+        16,
+        forward_dataflow.FastWeightCaps.all_fast,
+    );
+    try testing.expect(fast_18k_bytes < 2200 * 1024 * 1024);
+    var ok_fast_18k = try ctx.createArena(@intCast(fast_18k_bytes));
+    defer ok_fast_18k.deinit();
+    var fast_sp = worst_spec;
+    fast_sp.tokens_in_step = chunk_18k;
+    fast_sp.fast_caps = forward_dataflow.FastWeightCaps.all_fast;
+    const fast_used = try forward_dataflow.dryRunVerifyScratch(&ok_fast_18k, fast_sp);
+    try testing.expect(fast_used <= fast_18k_bytes);
 }
 
 test "metal_executor: real 40-layer Qwen4-35B-A3B-HINT4L arena plan (weights + state + scratch, ctx=32768 chunk=18432, zero disk weights)" {
@@ -1308,11 +1337,13 @@ test "metal_executor: real 40-layer Qwen4-35B-A3B-HINT4L arena plan (weights + s
         }
     }
 
-    // 1. Weights arena plan: MUST strictly exceed raw checkpoint bytes by ALL derived weights
-    //    (in_proj_qkvz 731MiB + joined_qkvi 196MiB + moe_enb 480MiB + hc_jhs 173MiB + shared_gate_up 81MiB + router/ple ~96MiB).
+    // 1. Weights arena plan: with zero-copy joined HINT8 `w_q` views (`in_proj_qkvz` -720MiB,
+    //    `joined_qkvi` -192.5MiB, `shared_gate_up` -80MiB, `ple.joined_kv` -20MiB = -1,012.5MiB),
+    //    derived overhead drops from ~1,750 MiB to ~740 MiB (`moe_enb 480MiB + hc_jhs 173MiB + router/scales ~88MiB`).
     const raw_bytes = idx.totalTensorBytes();
     const planned_w = try model_weights.planWeightsArenaBytes(alloc, &idx, cfg, .hint8);
-    try testing.expect(planned_w > raw_bytes + 1500 * 1024 * 1024);
+    try testing.expect(planned_w > raw_bytes + 600 * 1024 * 1024);
+    try testing.expect(planned_w < raw_bytes + 850 * 1024 * 1024);
 
     // 2. State arena plan for real ctx=32768, chunk=18432, max_concurrent=1:
     //    verify exact byte-for-byte match against real `qs.Arena` allocation.
@@ -1341,8 +1372,9 @@ test "metal_executor: real 40-layer Qwen4-35B-A3B-HINT4L arena plan (weights + s
     try testing.expect(planned_st > 700 * 1024 * 1024);
 
     // 3. Scratch arena plan for real ctx=32768, chunk=18432 (prefill + verify + decode):
-    const planned_sc = forward_dataflow.computeExecutorScratchBytes(cfg, .hint8, 32768, 18432, MAX_STEP_TOKENS, 32, 16, 128, 512, 2048, 6, true, 16);
+    const planned_sc = forward_dataflow.computeExecutorScratchBytesWithCaps(cfg, .hint8, 32768, 18432, MAX_STEP_TOKENS, 32, 16, 128, 512, 2048, 6, true, 16, forward_dataflow.FastWeightCaps.all_fast);
     try testing.expect(planned_sc > 0);
+    try testing.expect(planned_sc < 2200 * 1024 * 1024);
 
     // Live Metal exact-byte lockstep check on `state_arena` (allocates exact `alignUp(planned_st, 4096)` with 0 slack!).
     if (qs.Context.init(alloc)) |ctx_val| {
