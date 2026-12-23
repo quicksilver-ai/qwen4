@@ -661,7 +661,7 @@ const Qwen4EngineRuntime = struct {
                 } else {
                     // Own per-request speculative round lifecycle through `quickdraft`
                     // (`BatchDraftPool` + `MtpController` + `TreeDraft` + `verifyGreedyWithOptions` + `AcceptanceTracker`).
-                    var qd_sess = spec_decode.QuickDraftSession.initMtp(
+                    const qd_sess = spec_decode.QuickDraftSession.createMtp(
                         self.allocator,
                         @intCast(req.prompt.len),
                         req.max_tokens -| emitted,
@@ -672,7 +672,7 @@ const Qwen4EngineRuntime = struct {
                         _ = req.sink.event(req.sink.ctx, req.id, &ev);
                         return;
                     };
-                    defer qd_sess.deinit();
+                    defer qd_sess.destroy();
 
                     // Build combined EOS list (request EOS + model default EOS) for `quickdraft.verifyGreedyWithOptions`.
                     var eos_all: [64]u32 = @splat(0);
@@ -692,6 +692,10 @@ const Qwen4EngineRuntime = struct {
 
                     var cur_root = next_tok;
                     var acc_hist: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
+                    var tot_draft_ns: u64 = 0;
+                    var tot_verify_ns: u64 = 0;
+                    var tot_commit_ns: u64 = 0;
+                    var spec_rounds: u64 = 0;
                     while (emitted < req.max_tokens) {
                         if (req.cancelled.load(.acquire)) {
                             finish_reason = .cancelled;
@@ -728,7 +732,9 @@ const Qwen4EngineRuntime = struct {
                         const d_lim: u32 = @min(self.model_info.max_draft_tokens, @min(spec_decode.MAX_DRAFT_TOKENS, rem - 1));
                         var draft_buf: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0);
                         var n_draft: u32 = 0;
+                        const t_dr0 = nowNs();
                         const dr_v = vtable_mod.vtable.draft_step.?(self.model_handle, slot, cur_root, d_lim, &draft_buf, null, &n_draft);
+                        tot_draft_ns += nowNs() -| t_dr0;
                         if (!dr_v.isOk()) {
                             const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = dr_v };
                             _ = req.sink.event(req.sink.ctx, req.id, &ev);
@@ -769,6 +775,7 @@ const Qwen4EngineRuntime = struct {
                         };
 
                         var v_logits: [spec_decode.MAX_VERIFY_TOKENS]vtable_mod.QsLogitsView = @splat(.{});
+                        const t_vr0 = nowNs();
                         const vv = vtable_mod.vtable.verify_step.?(
                             self.model_handle,
                             slot,
@@ -776,6 +783,7 @@ const Qwen4EngineRuntime = struct {
                             Span(u32).of(draft_buf[0..n_draft]),
                             &v_logits,
                         );
+                        tot_verify_ns += nowNs() -| t_vr0;
                         if (!vv.isOk()) {
                             qd_sess.abortRound(packed_round.round);
                             const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = vv };
@@ -795,7 +803,9 @@ const Qwen4EngineRuntime = struct {
                         };
 
                         // Commit GPU 4 subsystems atomically first, then commit `quickdraft.BatchDraftPool`.
+                        const t_cm0 = nowNs();
                         const cv = vtable_mod.commitSpeculative(self.model_handle, slot, verdict.accepted, packed_round.tokens_u32[0..verdict.k_commit]);
+                        tot_commit_ns += nowNs() -| t_cm0;
                         if (!cv.isOk()) {
                             qd_sess.abortRound(packed_round.round);
                             const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = cv };
@@ -809,6 +819,7 @@ const Qwen4EngineRuntime = struct {
                         };
 
                         stats.rounds += 1;
+                        spec_rounds += 1;
                         stats.drafted += n_draft;
                         stats.accepted += verdict.accepted;
                         acc_hist[@min(verdict.accepted, spec_decode.MAX_VERIFY_TOKENS - 1)] += 1;
@@ -839,14 +850,22 @@ const Qwen4EngineRuntime = struct {
                     }
                     if (stats.drafted > 0) {
                         const hit_pct = 100.0 * @as(f64, @floatFromInt(stats.accepted)) / @as(f64, @floatFromInt(stats.drafted));
+                        const denom: f64 = @floatFromInt(@max(spec_rounds, 1));
+                        const avg_draft_ms = @as(f64, @floatFromInt(tot_draft_ns)) / 1.0e6 / denom;
+                        const avg_verify_ms = @as(f64, @floatFromInt(tot_verify_ns)) / 1.0e6 / denom;
+                        const avg_commit_ms = @as(f64, @floatFromInt(tot_commit_ns)) / 1.0e6 / denom;
                         std.debug.print(
-                            "qwen4[spec_summary]: mode={s} rounds={d} drafted={d} accepted={d} hit_pct={d:.2} acc_hist=[{d},{d},{d},{d},{d},{d},{d},{d}]\n",
+                            "qwen4[spec_summary]: mode={s} rounds={d} drafted={d} accepted={d} hit_pct={d:.2} avg_draft_ms={d:.2} avg_verify_ms={d:.2} avg_commit_ms={d:.2} avg_round_ms={d:.2} acc_hist=[{d},{d},{d},{d},{d},{d},{d},{d}]\n",
                             .{
                                 stats.spec_mode.slice(),
                                 stats.rounds,
                                 stats.drafted,
                                 stats.accepted,
                                 hit_pct,
+                                avg_draft_ms,
+                                avg_verify_ms,
+                                avg_commit_ms,
+                                avg_draft_ms + avg_verify_ms + avg_commit_ms,
                                 acc_hist[0],
                                 acc_hist[1],
                                 acc_hist[2],

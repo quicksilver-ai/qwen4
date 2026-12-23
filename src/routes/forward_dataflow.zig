@@ -606,7 +606,7 @@ fn hasCoopB256Moe(active_route: route.ActiveRoute, tokens_in_step: u32, cfg: con
         cfg.num_experts_per_tok == turbonax_nax_int8.moe_coop_b256.TOPK;
 }
 
-const SCRATCH_PLAN_CAP: usize = 208;
+const SCRATCH_PLAN_CAP: usize = 216;
 
 const PHASE_PERSISTENT: u8 = 0;
 const PHASE_HC: u8 = 1;
@@ -785,6 +785,10 @@ pub const StepScratchTensors = struct {
     ple_gate_sum: ?qs.Tensor,
     ple_g_sig: ?qs.Tensor,
     logits_bf16: ?qs.Tensor,
+    mtp_tok_ids: qs.Tensor,
+    mtp_qsa_offs: qs.Tensor,
+    mtp_ones_lr: ?qs.Tensor,
+    mtp_two_s: ?qs.Tensor,
 };
 
 pub const StepScratchPlan = struct {
@@ -942,6 +946,10 @@ pub const StepScratchPlan = struct {
     ple_gate_sum: usize,
     ple_g_sig: usize,
     logits_bf16: usize,
+    mtp_tok_ids: usize,
+    mtp_qsa_offs: usize,
+    mtp_ones_lr: usize,
+    mtp_two_s: usize,
 
     pub fn allocTensors(self: *const StepScratchPlan, arena: *qs.Arena) qs.Error!StepScratchTensors {
         var slots: [SCRATCH_PLAN_CAP]?qs.Tensor = @splat(null);
@@ -1143,6 +1151,10 @@ pub const StepScratchPlan = struct {
             .ple_gate_sum = slots[self.ple_gate_sum],
             .ple_g_sig = slots[self.ple_g_sig],
             .logits_bf16 = slots[self.logits_bf16],
+            .mtp_tok_ids = slots[self.mtp_tok_ids].?,
+            .mtp_qsa_offs = slots[self.mtp_qsa_offs].?,
+            .mtp_ones_lr = slots[self.mtp_ones_lr],
+            .mtp_two_s = slots[self.mtp_two_s],
         };
     }
 };
@@ -1206,17 +1218,18 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const hc_m_dec: i32 = if (spec.tokens_in_step <= turbonax_hc.graphs.SUPPORTED_L2_MAX_BM) m else 1;
     const need_lin_rot = spec.tokens_in_step <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM;
     const has_tnx_gdn_dec_1disp = spec.active_route == .hint8 and
-        turbonax_gdn.decode_1disp.isServedTl(@intCast(spec.tokens_in_step)) and
+        (turbonax_gdn.decode_1disp.isServedTl(@intCast(spec.tokens_in_step)) or
+            (spec.regime == .tree_verify and turbonax_gdn.verify_1disp.isServedTl(@intCast(spec.tokens_in_step)))) and
         spec.cfg.hidden_size == 2048 and
         spec.gdn_hk == 16 and spec.gdn_hv == 32 and spec.gdn_dk == 128;
     const fast_gdn = has_tnx_gdn and spec.fast_caps.joined_gdn;
     const need_legacy_gdn = !fast_gdn;
     const need_gdn_bf16_gate = need_legacy_gdn or spec.active_route != .hint8;
-    const has_joined_qkvi = spec.active_route == .hint8 and spec.tokens_in_step > 12 and
+    const has_joined_qkvi = spec.active_route == .hint8 and (spec.tokens_in_step > 12 or spec.regime == .tree_verify) and
         spec.cfg.num_attention_heads == 16 and spec.cfg.num_key_value_heads == 2 and
         spec.cfg.head_dim == 256 and spec.cfg.qsa.n_heads == 4 and spec.cfg.qsa.head_dim == 128 and
         spec.cfg.hidden_size == 2048;
-    const fast_qkvi = has_joined_qkvi and spec.fast_caps.joined_qkvi;
+    const fast_qkvi = has_joined_qkvi and spec.tokens_in_step > 12 and spec.fast_caps.joined_qkvi;
     const fast_l267_qkv_prep = fast_qkvi and
         use_tnx_qsa_scores_f16 and
         spec.fast_caps.hint8_o_proj and
@@ -1252,6 +1265,14 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const ple_params = plan.addInPhase("ple_params", &.{80}, .int64, spec.has_ple, PHASE_PERSISTENT) catch unreachable;
     const ple_zero_state = plan.addInPhase("ple_zero_state", &.{ 1, ple_st_len, kh }, .bfloat16, spec.has_ple, PHASE_PERSISTENT) catch unreachable;
     const logits_bf16 = plan.addInPhase("logits_bf16", &.{ lm_rows, @intCast(spec.cfg.vocab_size) }, .bfloat16, spec.emit_logits, PHASE_PERSISTENT) catch unreachable;
+    // Host-staged MTP observe inputs live in `PHASE_PERSISTENT` (strictly `< sc.persistent_end`)
+    // so NO GPU phase (`PHASE_HC..PHASE_MOE` or `mtp_sc`) can ever clobber them inside the open CB.
+    const mtp_tok_ids = plan.addInPhase("mtp_tok_ids", &.{m}, .int32, true, PHASE_PERSISTENT) catch unreachable;
+    const mtp_qsa_offs_len: i32 = @intCast(@max((spec.tokens_in_step + qsa_blk_sz) / qsa_blk_sz, 1));
+    const mtp_qsa_offs = plan.addInPhase("mtp_qsa_offs", &.{mtp_qsa_offs_len}, .int32, true, PHASE_PERSISTENT) catch unreachable;
+    const mtp_need_hc_const = !has_tnx_hc;
+    const mtp_ones_lr = plan.addInPhase("mtp_ones_lr", &.{ @min(m, 1024), lr }, .bfloat16, mtp_need_hc_const, PHASE_PERSISTENT) catch unreachable;
+    const mtp_two_s = plan.addInPhase("mtp_two_s", &.{1}, .bfloat16, mtp_need_hc_const, PHASE_PERSISTENT) catch unreachable;
 
     // ── PHASE_HC (1): Hyper-Connection read/write between sub-layers ──
     const lin_kh = addLinearScratchInPhase(&plan, m, kh, lin_h_rot_rows, need_legacy_hc and (need_lin_rot or spec.emit_logits), need_legacy_hc, PHASE_HC);
@@ -1578,6 +1599,10 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .ple_gate_sum = ple_gate_sum,
         .ple_g_sig = ple_g_sig,
         .logits_bf16 = logits_bf16,
+        .mtp_tok_ids = mtp_tok_ids,
+        .mtp_qsa_offs = mtp_qsa_offs,
+        .mtp_ones_lr = mtp_ones_lr,
+        .mtp_two_s = mtp_two_s,
     };
 }
 
@@ -4303,6 +4328,12 @@ pub fn executeForwardStep(
             pcache,
             enc,
             &mtp_sc,
+            .{
+                .tok_ids = sc.mtp_tok_ids,
+                .qsa_offs = sc.mtp_qsa_offs,
+                .ones_lr = sc.mtp_ones_lr,
+                .two_s = sc.mtp_two_s,
+            },
             weights,
             mtp_w,
             cfg,

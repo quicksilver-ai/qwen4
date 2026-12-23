@@ -894,7 +894,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             var cand_v = [_]qs.Tensor{try s_arena.allocTensor(&.{ 1, 2, 8, 256 }, .bfloat16)};
             var cand_kr = [_]qs.Tensor{try s_arena.allocTensor(&.{ 8, 128 }, .bfloat16)};
             const ple_cat = try s_arena.allocTensor(&.{ 1, 33, 8192 }, .bfloat16);
-            const vh_stream = try s_arena.allocTensor(&.{ 8, 8192 }, .bfloat16);
+            const vh_stream = try s_arena.allocTensor(&.{ 65, 8192 }, .bfloat16);
             const mtp_st: spec_decode.MtpSlotState = .{
                 .k_cache = try s_arena.allocTensor(&.{ 1, 2, @intCast(ctx_win), 256 }, .bfloat16),
                 .v_cache = try s_arena.allocTensor(&.{ 1, 2, @intCast(ctx_win), 256 }, .bfloat16),
@@ -1024,12 +1024,32 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             };
             var mtp_obs = mtp_st;
             mtp_obs.reset();
+            const mtp_cap_host_small: drafter_mtp.MtpHostScratch = .{
+                .tok_ids = try sc_arena.allocTensor(&.{8}, .int32),
+                .qsa_offs = try sc_arena.allocTensor(&.{4}, .int32),
+            };
+            const mtp_cap_host_pf: drafter_mtp.MtpHostScratch = .{
+                .tok_ids = try sc_arena.allocTensor(&.{65}, .int32),
+                .qsa_offs = try sc_arena.allocTensor(&.{20}, .int32),
+            };
+            const mtp_cap_host_cm: drafter_mtp.MtpHostScratch = .{
+                .tok_ids = try sc_arena.allocTensor(&.{4}, .int32),
+                .qsa_offs = try sc_arena.allocTensor(&.{4}, .int32),
+            };
             var mtp_sc_cur = drafter_mtp.ScratchCursor.fromArena(&sc_arena);
-            drafter_mtp.encodeObserveTrunk(ctx.dev, &ctx.pipelines, &c_enc, &mtp_sc_cur, &weights, &mtp_w, cfg, &mtp_obs, vh_stream, tok_buf[0..8], 0) catch |err| {
-                std.debug.print("served_capture: MTP encodeObserveTrunk failed: {s}\n", .{@errorName(err)});
+            drafter_mtp.encodeObserveTrunk(ctx.dev, &ctx.pipelines, &c_enc, &mtp_sc_cur, mtp_cap_host_small, &weights, &mtp_w, cfg, &mtp_obs, vh_stream, tok_buf[0..8], 0) catch |err| {
+                std.debug.print("served_capture: MTP encodeObserveTrunk (m=8) failed: {s}\n", .{@errorName(err)});
                 return err;
             };
-            drafter_mtp.encodeMtpCommit(ctx.dev, &ctx.pipelines, &c_enc, &mtp_sc_cur, &weights, &mtp_w, cfg, &mtp_obs, 2, tok_buf[0..3], vh_stream, 8) catch |err| {
+            // Also capture prefill observe (`s_len = 64 > SUPPORTED_L2_MAX_BM=16`) so
+            // `qs_fus__hc_prefill_down_split_noinj_f16` & `qs_fus__hc_silu_quant_rf_part_f16`
+            // are AOT-compiled into the single `.metallib` (`rt_jit == 0`!).
+            mtp_obs.reset();
+            drafter_mtp.encodeObserveTrunk(ctx.dev, &ctx.pipelines, &c_enc, &mtp_sc_cur, mtp_cap_host_pf, &weights, &mtp_w, cfg, &mtp_obs, vh_stream, tok_buf[0..65], 0) catch |err| {
+                std.debug.print("served_capture: MTP encodeObserveTrunk (m=65) failed: {s}\n", .{@errorName(err)});
+                return err;
+            };
+            drafter_mtp.encodeMtpCommit(ctx.dev, &ctx.pipelines, &c_enc, &mtp_sc_cur, mtp_cap_host_cm, &weights, &mtp_w, cfg, &mtp_obs, 2, tok_buf[0..3], vh_stream, 65) catch |err| {
                 std.debug.print("served_capture: MTP encodeMtpCommit failed: {s}\n", .{@errorName(err)});
                 return err;
             };

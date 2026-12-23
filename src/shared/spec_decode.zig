@@ -160,27 +160,31 @@ pub const VerifiedRound = struct {
 };
 
 /// Per-request speculative decoding session powered directly by `quickdraft`:
-/// owns `BatchDraftPool`, attached `MtpController` (and future `DFlash2Controller`),
-/// generation-tagged slot `Handle`, and online `AcceptanceTracker`.
+/// heap-pinned so `mtp_ctrl.attach(pool)` always holds a stable `&self.mtp_ctrl` pointer
+/// (never a dangling stack address across return-by-value!).
 pub const QuickDraftSession = struct {
+    allocator: Allocator,
     pool: *quickdraft.BatchDraftPool,
     mtp_ctrl: quickdraft.MtpController,
     handle: quickdraft.Handle,
     tracker: quickdraft.AcceptanceTracker,
     kind: DrafterKind,
 
-    pub fn initMtp(
+    pub fn createMtp(
         allocator: Allocator,
         initial_kv_pos: u32,
         max_new_tokens: u32,
         anchor_token: u32,
         max_draft_tokens: u32,
-    ) quickdraft.DrafterError!QuickDraftSession {
+    ) quickdraft.DrafterError!*QuickDraftSession {
         const clamped_heads: u16 = @intCast(@max(@as(u32, 1), @min(max_draft_tokens, MAX_DRAFT_TOKENS)));
+        const self = allocator.create(QuickDraftSession) catch return quickdraft.DrafterError.OutOfMemory;
+        errdefer allocator.destroy(self);
+
         const pool = try quickdraft.BatchDraftPool.create(allocator, 1);
         errdefer pool.destroy();
 
-        var mtp_ctrl = try quickdraft.MtpController.init(.{
+        const mtp_ctrl = try quickdraft.MtpController.init(.{
             .num_heads = clamped_heads,
             .top_k = 1,
             .max_nodes = clamped_heads + 1,
@@ -188,28 +192,31 @@ pub const QuickDraftSession = struct {
             .log_prob_threshold = -1e9,
             .preorder_flatten = false,
         });
-        try mtp_ctrl.attach(pool);
-        errdefer mtp_ctrl.deinit();
+        self.* = .{
+            .allocator = allocator,
+            .pool = pool,
+            .mtp_ctrl = mtp_ctrl,
+            .handle = undefined,
+            .tracker = quickdraft.AcceptanceTracker.init(0.2),
+            .kind = .mtp,
+        };
+        try self.mtp_ctrl.attach(pool);
+        errdefer self.mtp_ctrl.deinit();
 
-        const handle = try pool.registerSlot(
+        self.handle = try pool.registerSlot(
             initial_kv_pos,
             max_new_tokens,
             @intCast(anchor_token),
             .mtp,
         );
-        return .{
-            .pool = pool,
-            .mtp_ctrl = mtp_ctrl,
-            .handle = handle,
-            .tracker = quickdraft.AcceptanceTracker.init(0.2),
-            .kind = .mtp,
-        };
+        return self;
     }
 
-    pub fn deinit(self: *QuickDraftSession) void {
+    pub fn destroy(self: *QuickDraftSession) void {
         _ = self.pool.removeSlot(self.handle) catch {};
         self.mtp_ctrl.deinit();
         self.pool.destroy();
+        self.allocator.destroy(self);
     }
 
     /// Expands `[root_token, draft_tokens...]` into a `quickdraft.TreeDraft` via
@@ -325,8 +332,8 @@ test "spec_decode: QuickDraftSession drives quickdraft BatchDraftPool + MtpContr
 
     // Depth 2: 0, 1, 2 accepted + abort recovery
     {
-        var sess = try QuickDraftSession.initMtp(alloc, 16, 32, 100, 2);
-        defer sess.deinit();
+        const sess = try QuickDraftSession.createMtp(alloc, 16, 32, 100, 2);
+        defer sess.destroy();
 
         // 0 accepted
         const r0 = try sess.packLinearRound(100, &.{ 10, 20 });
@@ -368,8 +375,8 @@ test "spec_decode: QuickDraftSession drives quickdraft BatchDraftPool + MtpContr
 
     // Depth 7 (MAX_VERIFY_TOKENS = 8): 5 accepted, 7 accepted, and EOS stop mid-chain
     {
-        var sess = try QuickDraftSession.initMtp(alloc, 32, 64, 5, 7);
-        defer sess.deinit();
+        const sess = try QuickDraftSession.createMtp(alloc, 32, 64, 5, 7);
+        defer sess.destroy();
 
         const r5 = try sess.packLinearRound(5, &.{ 1, 2, 3, 4, 5, 6, 7 });
         const v5 = try sess.verifyGreedy(&r5, &.{ 1, 2, 3, 4, 5, 99, 7, 8 }, &.{}, 64);

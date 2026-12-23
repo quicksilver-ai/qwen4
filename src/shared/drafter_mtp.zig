@@ -137,8 +137,25 @@ pub fn fillLinearScoreExtraTables(
     }
 }
 
+/// Pre-allocated host-staged scratch tensors for MTP open-CommandBuffer work.
+/// MUST live in `PHASE_PERSISTENT` (or monotonically allocated before any `ScratchCursor`
+/// GPU overlay/rewind) so NO earlier GPU dispatch in the same CommandBuffer can ever
+/// overwrite CPU-staged inputs before the MTP kernels execute.
+pub const MtpHostScratch = struct {
+    /// `[>= max_tokens] i32` — token IDs consumed by `qs.ops.embedTake`.
+    tok_ids: qs.Tensor,
+    /// `[>= max_new_qsa_blocks] i32` — absolute block RoPE offsets for `qs.ops.ropeDynamic`.
+    qsa_offs: qs.Tensor,
+    /// Optional `[>= min(max_tokens, 1024), hc_lowrank] bf16` filled with `1.0` (legacy HC only).
+    ones_lr: ?qs.Tensor = null,
+    /// Optional `[1] bf16` filled with `2.0` (legacy HC only).
+    two_s: ?qs.Tensor = null,
+};
+
 /// Appends `k_raw [n_rows, qsa_hd]` bf16 into persistent `(k_pool, raw_tail)` with exact
 /// pooled-block RoPE (`pos = pos_base + (nb_cached + i) * ratio`), updating `nb_cached` & `tail_len`.
+/// When `pos_base != 0` and `n_new_clamped > 1`, `offs_host` MUST point to a non-overlaid
+/// host-staged `[>= n_new_clamped] i32` tensor (never inside a rewound/overlaid `ScratchCursor`).
 pub fn encodeQsaAppendRawKeys(
     dev: qs.Device,
     pcache: *qs.PipelineCache,
@@ -153,6 +170,7 @@ pub fn encodeQsaAppendRawKeys(
     n_rows: u32,
     pos_base: u32,
     cfg: config.Config,
+    offs_host: ?qs.Tensor,
 ) MtpError!void {
     if (n_rows == 0) return;
     const ratio: u32 = @max(cfg.qsa.compress_ratio, 1);
@@ -223,7 +241,8 @@ pub fn encodeQsaAppendRawKeys(
                 .fast_lossless,
             );
         } else {
-            const offs = try scratch.allocTensor(&.{nn}, .int32);
+            const offs_base = offs_host orelse return error.InvalidShape;
+            const offs = try viewAs(offs_base, &.{nn}, .int32);
             const os = offs.hostSlice(i32) orelse return error.InvalidShape;
             for (0..n_new_clamped) |bi| {
                 os[bi] = @intCast(pos_base + (nb_cached.* + @as(u32, @intCast(bi))) * ratio);
@@ -262,9 +281,10 @@ pub fn encodeQsaAppendRawKeys(
 }
 
 /// Computes the fused MTP input `h_out [m, hc, h]`:
-///   `en = rmsNorm(embed(tok_ids), pre_norm_emb)`, `ep = fc_emb(en)`
+///   `en = rmsNorm(embedTake(embed_tokens, tok_ids_host), pre_norm_emb)`, `ep = fc_emb(en)`
 ///   `hn = rmsNorm(stream_prev, pre_norm_hid)`, `hp = fc_hid(hn)`
 ///   `h_out = hp + ep` (broadcast across `hc`).
+/// Makes ZERO CPU writes into `scratch` (uses GPU `embedTake` on pre-staged `tok_ids_host`).
 fn encodeMtpInputMix(
     dev: qs.Device,
     pcache: *qs.PipelineCache,
@@ -274,10 +294,10 @@ fn encodeMtpInputMix(
     mtp_w: *const model_weights.MtpTensorBlock,
     cfg: config.Config,
     stream_prev: qs.Tensor, // [m, hc * h] bf16
-    tokens: []const u32,
+    tok_ids_host: qs.Tensor, // [m] u32 (pre-filled in non-overlaid host scratch)
     h_out: qs.Tensor, // [m, hc, h] bf16
 ) MtpError!void {
-    const m: i32 = @intCast(tokens.len);
+    const m: i32 = tok_ids_host.shape[0];
     const hc: i32 = @intCast(@max(cfg.hc_count, 1));
     const h: i32 = @intCast(cfg.hidden_size);
     const kh: i32 = hc * h;
@@ -289,16 +309,8 @@ fn encodeMtpInputMix(
     const ep = try scratch.allocTensor(&.{ m, h }, .bfloat16);
     const hn = try scratch.allocTensor(&.{ m, kh }, .bfloat16);
 
-    {
-        const emb_s = embed_tokens.hostSlice(u16).?;
-        const dst_s = emb_raw.hostSlice(u16).?;
-        const v_u: usize = @intCast(cfg.vocab_size);
-        const h_u: usize = @intCast(cfg.hidden_size);
-        for (tokens, 0..) |raw_tok, r| {
-            const tid: usize = @intCast(raw_tok % v_u);
-            @memcpy(dst_s[r * h_u .. (r + 1) * h_u], emb_s[tid * h_u .. (tid + 1) * h_u]);
-        }
-    }
+    try qs.ops.embedTake(dev, pcache, enc, embed_tokens, tok_ids_host, emb_raw);
+    enc.memoryBarrierBuffers();
 
     try qs.ops.rmsNorm(dev, pcache, enc, emb_raw, mtp_w.pre_norm_emb, en, cfg.rms_norm_eps, .fast_lossless);
     try qs.ops.rmsNorm(dev, pcache, enc, try viewAs(stream_prev, &.{ m, kh }, .bfloat16), mtp_w.pre_norm_hid, hn, cfg.rms_norm_eps, .fast_lossless);
@@ -360,14 +372,14 @@ fn allocHcScratch(
     hc: i32,
     h: i32,
     lr: i32,
+    ones_lr_host: ?qs.Tensor,
+    two_s_host: ?qs.Tensor,
 ) qs.Error!forward_dataflow.HcScratch {
     const kh = hc * h;
     const n_blks_kh = @max(@divTrunc(kh, 256), 1);
     const n_blks_lr = @max(@divTrunc(lr, 256), 1);
-    const ones_lr = try scratch.allocTensor(&.{ m, lr }, .bfloat16);
-    @memset(ones_lr.hostSlice(u16).?, qs.f32ToBf16(1.0));
-    const two_s = try scratch.allocTensor(&.{1}, .bfloat16);
-    two_s.hostSlice(u16).?[0] = qs.f32ToBf16(2.0);
+    const ones_lr: ?qs.Tensor = if (ones_lr_host) |ol| try viewAs(ol, &.{ m, lr }, .bfloat16) else null;
+    const two_s: ?qs.Tensor = two_s_host;
     const is_served_hc = (hc == 4 and h == 2048 and lr == 256);
     const m_u32: u32 = @intCast(m);
     const use_dec_fused = is_served_hc and m_u32 <= turbonax_hc.graphs.SUPPORTED_L2_MAX_BM;
@@ -406,8 +418,10 @@ fn allocHcScratch(
 }
 
 /// Observe-only MTP forward (`project == .none`): populates live `mtp_st.{k_cache,v_cache,qsa_k_pool,qsa_k_raw_tail}`
-/// for `s_len` pairs `(stream_prev[0..s_len], tok_ids[0..s_len])` at absolute RoPE position `abs_pos_offset`.
+/// for `s_len` pairs `(stream_prev[0..s_len], tok_ids_host[0..s_len])` at absolute RoPE position `abs_pos_offset`.
 /// Skips SDPA, `o_proj`, `hc_mlp`, `MoE`, `mixer`, and `lm_head` completely.
+/// Makes ZERO CPU writes into `scratch` (all host-staged inputs come from `tok_ids_host`, `offs_host`,
+/// `ones_lr_host`, `two_s_host` outside any overlaid/rewound `ScratchCursor`).
 pub fn encodeMtpObservePairs(
     dev: qs.Device,
     pcache: *qs.PipelineCache,
@@ -418,12 +432,15 @@ pub fn encodeMtpObservePairs(
     cfg: config.Config,
     mtp_st: *spec_decode.MtpSlotState,
     stream_prev: qs.Tensor, // [s_len, hc * h] bf16
-    tokens: []const u32,
+    tok_ids_host: qs.Tensor, // [s_len] u32 (pre-filled in non-overlaid host scratch)
     abs_pos_offset: u32,
+    offs_host: ?qs.Tensor,
+    ones_lr_host: ?qs.Tensor,
+    two_s_host: ?qs.Tensor,
 ) MtpError!void {
-    if (tokens.len == 0) return;
-    const s_u32: u32 = @intCast(tokens.len);
-    const s_i32: i32 = @intCast(s_u32);
+    if (tok_ids_host.shape[0] <= 0) return;
+    const s_i32: i32 = tok_ids_host.shape[0];
+    const s_u32: u32 = @intCast(s_i32);
     const hc: i32 = @intCast(@max(cfg.hc_count, 1));
     const h: i32 = @intCast(cfg.hidden_size);
     const lr: i32 = @intCast(@max(cfg.hc_lowrank, 1));
@@ -443,10 +460,10 @@ pub fn encodeMtpObservePairs(
     if (@as(i64, abs_pos_offset) != expect_pos) return error.MtpPositionGap;
 
     const h_cur = try scratch.allocTensor(&.{ s_i32, hc, h }, .bfloat16);
-    try encodeMtpInputMix(dev, pcache, enc, scratch, weights.embed_tokens, mtp_w, cfg, stream_prev, tokens, h_cur);
+    try encodeMtpInputMix(dev, pcache, enc, scratch, weights.embed_tokens, mtp_w, cfg, stream_prev, tok_ids_host, h_cur);
 
     const mixed = try scratch.allocTensor(&.{ s_i32, h }, .bfloat16);
-    const hc_sc = try allocHcScratch(scratch, s_i32, hc, h, lr);
+    const hc_sc = try allocHcScratch(scratch, s_i32, hc, h, lr, ones_lr_host, two_s_host);
     _ = try forward_dataflow.encodeHcReadFused(dev, pcache, enc, h_cur, mtp_w.hc_attn, cfg.rms_norm_eps, mixed, null, null, hc_sc, null);
 
     // Project ONLY K, V, and idx_qk (sharing one ActCache — skips Q completely!).
@@ -493,17 +510,21 @@ pub fn encodeMtpObservePairs(
         s_u32,
         @intCast(mtp_st.head_pos_base),
         cfg,
+        offs_host,
     );
     mtp_st.head_seq_offset += s_u32;
 }
 
 /// Updates live MTP history from a committed trunk chunk (`h_stream [tokens.len, hc*h]`, `tokens`, `pos_offset`).
 /// Automatically handles `pos_offset == 0` (1-token or multi-token prompt) and continuation chunks (`pos_offset > 0`).
+/// All host-staged inputs (`tok_ids`, `qsa_offs`, `ones_lr`, `two_s`) live in `host` (outside any GPU phase
+/// overlay or `ScratchCursor` rewind), preventing any open-CB CPU-before-GPU clobbering across chunks.
 pub fn encodeObserveTrunk(
     dev: qs.Device,
     pcache: *qs.PipelineCache,
     enc: *qs.Encoder,
     scratch: *ScratchCursor,
+    host: MtpHostScratch,
     weights: *const model_weights.LoadedQwen4Weights,
     mtp_w: *const model_weights.MtpTensorBlock,
     cfg: config.Config,
@@ -515,25 +536,52 @@ pub fn encodeObserveTrunk(
     if (tokens.len == 0) return;
     const kh: i32 = @intCast(@max(cfg.hc_count, 1) * cfg.hidden_size);
     const m_u32: u32 = @intCast(tokens.len);
+    const ratio: u32 = @max(cfg.qsa.compress_ratio, 1);
+
+    // Stage ALL token IDs and HC constants once into non-overlaid `host` buffers before any chunk runs.
+    {
+        const td = host.tok_ids.hostSlice(i32) orelse return error.InvalidShape;
+        const v_u: u32 = cfg.vocab_size;
+        for (tokens, 0..) |raw_tok, i| td[i] = @intCast(raw_tok % v_u);
+    }
+    if (host.ones_lr) |ol| @memset(ol.hostSlice(u16).?, qs.f32ToBf16(1.0));
+    if (host.two_s) |ts| ts.hostSlice(u16).?[0] = qs.f32ToBf16(2.0);
 
     if (pos_offset == 0) mtp_st.reset();
 
     const obs_mark = scratch.save();
     const max_obs_chunk: usize = 1024;
+    var qsa_offs_cursor: usize = 0;
     if (pos_offset > 0 and mtp_st.has_last_stream and mtp_st.last_pos + 1 == pos_offset) {
         if (m_u32 == 1) {
-            try encodeMtpObservePairs(dev, pcache, enc, scratch, weights, mtp_w, cfg, mtp_st, mtp_st.last_stream, tokens, pos_offset);
+            const t_view = try viewAs(host.tok_ids, &.{1}, .int32);
+            const nb_before = mtp_st.qsa_nb_cached;
+            const offs_sl = try viewAs(try host.qsa_offs.advanceBytes(qsa_offs_cursor * 4), &.{1}, .int32);
+            try encodeMtpObservePairs(dev, pcache, enc, scratch, weights, mtp_w, cfg, mtp_st, mtp_st.last_stream, t_view, pos_offset, offs_sl, host.ones_lr, host.two_s);
+            qsa_offs_cursor += @intCast(mtp_st.qsa_nb_cached - nb_before);
         } else {
             // Pair 0 uses `mtp_st.last_stream` + `tokens[0]`; pairs 1..m-1 use `h_stream[0..m-1]` + `tokens[1..m]`.
-            try encodeMtpObservePairs(dev, pcache, enc, scratch, weights, mtp_w, cfg, mtp_st, mtp_st.last_stream, tokens[0..1], pos_offset);
-            enc.memoryBarrierBuffers();
-            scratch.rewind(obs_mark);
+            {
+                const t0_view = try viewAs(host.tok_ids, &.{1}, .int32);
+                const nb_before = mtp_st.qsa_nb_cached;
+                const offs_sl = try viewAs(try host.qsa_offs.advanceBytes(qsa_offs_cursor * 4), &.{1}, .int32);
+                try encodeMtpObservePairs(dev, pcache, enc, scratch, weights, mtp_w, cfg, mtp_st, mtp_st.last_stream, t0_view, pos_offset, offs_sl, host.ones_lr, host.two_s);
+                qsa_offs_cursor += @intCast(mtp_st.qsa_nb_cached - nb_before);
+                enc.memoryBarrierBuffers();
+                scratch.rewind(obs_mark);
+            }
             var ci: usize = 0;
             const rem_n: usize = tokens.len - 1;
             while (ci < rem_n) {
                 const ce = @min(ci + max_obs_chunk, rem_n);
-                const h_sl = try viewAs(try h_stream.advanceBytes(ci * @as(usize, @intCast(kh)) * 2), &.{ @intCast(ce - ci), kh }, .bfloat16);
-                try encodeMtpObservePairs(dev, pcache, enc, scratch, weights, mtp_w, cfg, mtp_st, h_sl, tokens[ci + 1 .. ce + 1], pos_offset + 1 + @as(u32, @intCast(ci)));
+                const clen: usize = ce - ci;
+                const h_sl = try viewAs(try h_stream.advanceBytes(ci * @as(usize, @intCast(kh)) * 2), &.{ @intCast(clen), kh }, .bfloat16);
+                const t_sl = try viewAs(try host.tok_ids.advanceBytes((ci + 1) * 4), &.{@intCast(clen)}, .int32);
+                const max_new_b: usize = (mtp_st.qsa_tail_len + clen) / ratio;
+                const offs_sl = try viewAs(try host.qsa_offs.advanceBytes(qsa_offs_cursor * 4), &.{@intCast(@max(max_new_b, 1))}, .int32);
+                const nb_before = mtp_st.qsa_nb_cached;
+                try encodeMtpObservePairs(dev, pcache, enc, scratch, weights, mtp_w, cfg, mtp_st, h_sl, t_sl, pos_offset + 1 + @as(u32, @intCast(ci)), offs_sl, host.ones_lr, host.two_s);
+                qsa_offs_cursor += @intCast(mtp_st.qsa_nb_cached - nb_before);
                 enc.memoryBarrierBuffers();
                 scratch.rewind(obs_mark);
                 ci = ce;
@@ -546,8 +594,14 @@ pub fn encodeObserveTrunk(
             const rem_n: usize = tokens.len - 1;
             while (ci < rem_n) {
                 const ce = @min(ci + max_obs_chunk, rem_n);
-                const h_sl = try viewAs(try h_stream.advanceBytes(ci * @as(usize, @intCast(kh)) * 2), &.{ @intCast(ce - ci), kh }, .bfloat16);
-                try encodeMtpObservePairs(dev, pcache, enc, scratch, weights, mtp_w, cfg, mtp_st, h_sl, tokens[ci + 1 .. ce + 1], pos_offset + 1 + @as(u32, @intCast(ci)));
+                const clen: usize = ce - ci;
+                const h_sl = try viewAs(try h_stream.advanceBytes(ci * @as(usize, @intCast(kh)) * 2), &.{ @intCast(clen), kh }, .bfloat16);
+                const t_sl = try viewAs(try host.tok_ids.advanceBytes((ci + 1) * 4), &.{@intCast(clen)}, .int32);
+                const max_new_b: usize = (mtp_st.qsa_tail_len + clen) / ratio;
+                const offs_sl = try viewAs(try host.qsa_offs.advanceBytes(qsa_offs_cursor * 4), &.{@intCast(@max(max_new_b, 1))}, .int32);
+                const nb_before = mtp_st.qsa_nb_cached;
+                try encodeMtpObservePairs(dev, pcache, enc, scratch, weights, mtp_w, cfg, mtp_st, h_sl, t_sl, pos_offset + 1 + @as(u32, @intCast(ci)), offs_sl, host.ones_lr, host.two_s);
+                qsa_offs_cursor += @intCast(mtp_st.qsa_nb_cached - nb_before);
                 enc.memoryBarrierBuffers();
                 scratch.rewind(obs_mark);
                 ci = ce;
@@ -613,13 +667,21 @@ fn runSingleMtpDraftStep(
     const pos_base: u32 = if (mtp_st.head_pos_base >= 0) @intCast(mtp_st.head_pos_base) else 1;
     const abs_pos: u32 = pos_base + live_len + d_idx;
 
-    const tok_arr = [_]u32{tok_id};
+    const tok_id_t = try scratch.allocTensor(&.{1}, .int32);
+    tok_id_t.hostSlice(i32).?[0] = @intCast(tok_id % cfg.vocab_size);
+    const ones_lr_t = try scratch.allocTensor(&.{ 1, lr }, .bfloat16);
+    @memset(ones_lr_t.hostSlice(u16).?, qs.f32ToBf16(1.0));
+    const two_s_t = try scratch.allocTensor(&.{1}, .bfloat16);
+    two_s_t.hostSlice(u16).?[0] = qs.f32ToBf16(2.0);
+
     var h_cur = try scratch.allocTensor(&.{ 1, hc, h }, .bfloat16);
     var h_nxt = try scratch.allocTensor(&.{ 1, hc, h }, .bfloat16);
     {
         var mix_sc = ScratchCursor.fromArena(scratch);
-        try encodeMtpInputMix(dev, pcache, &enc, &mix_sc, weights.embed_tokens, mtp_w, cfg, stream_in, &tok_arr, h_cur);
-        // `encodeMtpInputMix` ends with `enc.memoryBarrierBuffers()`; its temporaries are dead now.
+        try encodeMtpInputMix(dev, pcache, &enc, &mix_sc, weights.embed_tokens, mtp_w, cfg, stream_in, tok_id_t, h_cur);
+        // Advance `scratch.offset` past `mix_sc` so ZERO later allocation can ever alias `mix_sc`.
+        scratch.offset = mix_sc.offset;
+        if (scratch.offset > scratch.high_water) scratch.high_water = scratch.offset;
     }
 
     const mixed = try scratch.allocTensor(&.{ 1, h }, .bfloat16);
@@ -628,7 +690,7 @@ fn runSingleMtpDraftStep(
     const inj_m = try scratch.allocTensor(&.{ 1, hc }, .bfloat16);
     const hc_sc = blk_hc: {
         var hc_cur = ScratchCursor.fromArena(scratch);
-        const res = try allocHcScratch(&hc_cur, 1, hc, h, lr);
+        const res = try allocHcScratch(&hc_cur, 1, hc, h, lr, ones_lr_t, two_s_t);
         scratch.offset = hc_cur.offset;
         if (scratch.offset > scratch.high_water) scratch.high_water = scratch.offset;
         break :blk_hc res;
@@ -1024,6 +1086,7 @@ pub fn encodeMtpCommit(
     pcache: *qs.PipelineCache,
     enc: *qs.Encoder,
     scratch: *ScratchCursor,
+    host: MtpHostScratch,
     weights: *const model_weights.LoadedQwen4Weights,
     mtp_w: *const model_weights.MtpTensorBlock,
     cfg: config.Config,
@@ -1037,6 +1100,16 @@ pub fn encodeMtpCommit(
     const qsa_hd: u32 = @max(cfg.qsa.head_dim, 128);
     const pos_base: u32 = if (mtp_st.head_pos_base >= 0) @intCast(mtp_st.head_pos_base) else 1;
 
+    // Stage verified_tokens and HC constants into non-overlaid `host` buffers up front.
+    {
+        const td = host.tok_ids.hostSlice(i32) orelse return error.InvalidShape;
+        const v_u: u32 = cfg.vocab_size;
+        for (verified_tokens, 0..) |raw_tok, i| td[i] = @intCast(raw_tok % v_u);
+    }
+    if (host.ones_lr) |ol| @memset(ol.hostSlice(u16).?, qs.f32ToBf16(1.0));
+    if (host.two_s) |ts| ts.hostSlice(u16).?[0] = qs.f32ToBf16(2.0);
+    var qsa_offs_cursor: usize = 0;
+
     // 1. Commit position `base_pos` (`verified_tokens[0]`): reuse draft step 0's cached K/V/kraw if valid!
     if (mtp_st.draft_k0_valid and mtp_st.draft_pos0 == base_pos) {
         var k0 = mtp_st.draft_k;
@@ -1046,6 +1119,7 @@ pub fn encodeMtpCommit(
         const kr0 = try viewAs(mtp_st.draft_kraw, &.{ 1, @intCast(qsa_hd) }, .bfloat16);
         try qs.ops.kvAppendPairBf16(dev, pcache, enc, k0, v0, mtp_st.k_cache, mtp_st.v_cache, mtp_st.head_seq_offset);
         enc.memoryBarrierBuffers();
+        const nb_before = mtp_st.qsa_nb_cached;
         try encodeQsaAppendRawKeys(
             dev,
             pcache,
@@ -1060,16 +1134,54 @@ pub fn encodeMtpCommit(
             1,
             pos_base,
             cfg,
+            try viewAs(try host.qsa_offs.advanceBytes(qsa_offs_cursor * 4), &.{1}, .int32),
         );
+        qsa_offs_cursor += @intCast(mtp_st.qsa_nb_cached - nb_before);
         mtp_st.head_seq_offset += 1;
     } else {
-        try encodeMtpObservePairs(dev, pcache, enc, scratch, weights, mtp_w, cfg, mtp_st, mtp_st.last_stream, verified_tokens[0..1], base_pos);
+        const t0_view = try viewAs(host.tok_ids, &.{1}, .int32);
+        const nb_before = mtp_st.qsa_nb_cached;
+        try encodeMtpObservePairs(
+            dev,
+            pcache,
+            enc,
+            scratch,
+            weights,
+            mtp_w,
+            cfg,
+            mtp_st,
+            mtp_st.last_stream,
+            t0_view,
+            base_pos,
+            try viewAs(try host.qsa_offs.advanceBytes(qsa_offs_cursor * 4), &.{1}, .int32),
+            host.ones_lr,
+            host.two_s,
+        );
+        qsa_offs_cursor += @intCast(mtp_st.qsa_nb_cached - nb_before);
     }
 
     // 2. Commit positions `base_pos + 1 .. base_pos + accepted` (when `accepted >= 1`).
     if (accepted >= 1) {
         const h_acc = try viewAs(verify_h_stream, &.{ @intCast(accepted), kh }, .bfloat16);
-        try encodeMtpObservePairs(dev, pcache, enc, scratch, weights, mtp_w, cfg, mtp_st, h_acc, verified_tokens[1 .. accepted + 1], base_pos + 1);
+        const t_acc = try viewAs(try host.tok_ids.advanceBytes(4), &.{@intCast(accepted)}, .int32);
+        const ratio: u32 = @max(cfg.qsa.compress_ratio, 1);
+        const max_new_b: u32 = (mtp_st.qsa_tail_len + accepted) / ratio;
+        try encodeMtpObservePairs(
+            dev,
+            pcache,
+            enc,
+            scratch,
+            weights,
+            mtp_w,
+            cfg,
+            mtp_st,
+            h_acc,
+            t_acc,
+            base_pos + 1,
+            try viewAs(try host.qsa_offs.advanceBytes(qsa_offs_cursor * 4), &.{@intCast(@max(max_new_b, 1))}, .int32),
+            host.ones_lr,
+            host.two_s,
+        );
     }
 
     // 3. Save `verify_h_stream[accepted]` as the new `mtp_st.last_stream` at `base_pos + accepted`.

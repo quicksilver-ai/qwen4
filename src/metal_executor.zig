@@ -669,7 +669,7 @@ pub const MetalExecutor = struct {
             .ple_state_len = ple_state_len,
             .ple_c_tot = ple_c_tot,
             .vocab_size = cfg.vocab_size,
-            .has_mtp = weights.mtp != null,
+            .has_mtp = weights.mtp != null and configuredMtpDepth() > 0,
             .hc_count = cfg.hc_count,
             .hidden_size = cfg.hidden_size,
         };
@@ -865,6 +865,18 @@ pub const MetalExecutor = struct {
             }
         }
         for (sl.gdn_conv_states) |cs| @memset(cs.hostSlice(u16).?, 0);
+        if (sl.gdn_states_alt) |alts| {
+            for (alts) |st| {
+                if (st.raw.dtype == .bfloat16) {
+                    @memset(st.raw.hostSlice(u16).?, 0);
+                } else {
+                    @memset(st.raw.hostSlice(f32).?, 0.0);
+                }
+            }
+        }
+        if (sl.gdn_conv_states_alt) |calts| {
+            for (calts) |cs| @memset(cs.hostSlice(u16).?, 0);
+        }
         sl.gdn_buf_idx = 0;
         // KV caches (`kv_k_caches`, `kv_v_caches`) and QSA pools/tails (`qsa_k_pools`, `qsa_k_raw_tails`)
         // are never read past `kv_pos` / `qsa_nb_cached` / `qsa_k_tail_lens`, so skipping the 640 MB
@@ -877,7 +889,15 @@ pub const MetalExecutor = struct {
         sl.ple_prev_valid = false;
         @memset(sl.logits_f32.hostSlice(f32).?, 0.0);
         if (sl.verify_capture) |*vc| vc.clearActive();
-        if (sl.mtp) |*ms| ms.reset();
+        if (sl.mtp) |*ms| {
+            ms.reset();
+            @memset(ms.last_stream.hostSlice(u16).?, 0);
+            @memset(ms.draft_stream.hostSlice(u16).?, 0);
+            @memset(ms.draft_k.hostSlice(u16).?, 0);
+            @memset(ms.draft_v.hostSlice(u16).?, 0);
+            @memset(ms.draft_kraw.hostSlice(u16).?, 0);
+            @memset(ms.qsa_k_raw_tail.hostSlice(u16).?, 0);
+        }
         sl.kv_pos = 0;
         sl.dirty = false;
     }
@@ -1109,17 +1129,23 @@ pub const MetalExecutor = struct {
         return self.runForwardStep(slot, tree.tokens[0..tree.len], .tree_verify, true, ple_ngram, telemetry);
     }
 
-    /// Configured speculative draft depth (`0` if disabled or no drafter weights loaded; default `2`,
-    /// overrideable via `MLX_SERVE_QWEN4_MTP_DEPTH` in `0..MAX_DRAFT_TOKENS`).
-    pub fn maxDraftTokens(self: *const MetalExecutor) u32 {
-        if (self.weights.mtp == null) return 0;
+    /// Reads `MLX_SERVE_QWEN4_MTP_DEPTH` (`0` = OFF by default until verified exact & faster
+    /// than plain decode; opt-in `1..MAX_DRAFT_TOKENS`).
+    pub fn configuredMtpDepth() u32 {
         if (std.c.getenv("MLX_SERVE_QWEN4_MTP_DEPTH")) |raw| {
             const s = std.mem.trim(u8, std.mem.sliceTo(raw, 0), " \t\r\n");
             if (std.fmt.parseInt(u32, s, 10)) |d| {
                 return @min(d, spec_decode.MAX_DRAFT_TOKENS);
             } else |_| {}
         }
-        return 2;
+        return 0;
+    }
+
+    /// Configured speculative draft depth (`0` = OFF by default until verified exact & faster
+    /// than plain decode; opt-in via `MLX_SERVE_QWEN4_MTP_DEPTH` in `1..MAX_DRAFT_TOKENS`).
+    pub fn maxDraftTokens(self: *const MetalExecutor) u32 {
+        if (self.weights.mtp == null) return 0;
+        return configuredMtpDepth();
     }
 
     pub fn activeDrafterKind(self: *const MetalExecutor) ?spec_decode.DrafterKind {
@@ -1280,6 +1306,20 @@ pub const MetalExecutor = struct {
             enc.memoryBarrierBuffers();
         }
 
+        // Pre-allocate MTP host-staged inputs monotonically from `scratch` BEFORE `sc_cur` starts
+        // so NO GPU dispatch in this CommandBuffer (Full-Attention or MTP) can ever overwrite them.
+        const mtp_host: ?drafter_mtp.MtpHostScratch = if (sl.mtp != null and self.weights.mtp != null) blk_mh: {
+            const lr: i32 = @intCast(@max(self.cfg.hc_lowrank, 1));
+            const ratio: u32 = @max(self.cfg.qsa.compress_ratio, 1);
+            const max_offs: i32 = @intCast(@max((k_commit + ratio) / ratio + 1, 2));
+            break :blk_mh .{
+                .tok_ids = try scratch.allocTensor(&.{@intCast(k_commit)}, .int32),
+                .qsa_offs = try scratch.allocTensor(&.{max_offs}, .int32),
+                .ones_lr = try scratch.allocTensor(&.{ @intCast(k_commit), lr }, .bfloat16),
+                .two_s = try scratch.allocTensor(&.{1}, .bfloat16),
+            };
+        } else null;
+
         // 2. Full-Attention KV + QSA pool/tail (10 layers):
         // Note: `forward_dataflow` wrote `attn_cand_k/v[fi]` contiguously with shape `[1, hkv, vc.active_len, hd]`.
         var sc_cur = drafter_mtp.ScratchCursor.fromArena(scratch);
@@ -1293,7 +1333,6 @@ pub const MetalExecutor = struct {
         for (self.weights.layers) |lw| {
             if (lw.attn != .full) continue;
             const f = lw.attn.full;
-            const mark_f = sc_cur.save();
             var ck = try qs.Tensor.initContiguous(vc.attn_cand_k[fi].mtlBuf(), vc.attn_cand_k[fi].byteOffset(), vc.attn_cand_k[fi].hostPtr(), &.{ 1, hkv, active_i, hd }, .bfloat16);
             ck.owner = vc.attn_cand_k[fi].owner;
             var cv = try qs.Tensor.initContiguous(vc.attn_cand_v[fi].mtlBuf(), vc.attn_cand_v[fi].byteOffset(), vc.attn_cand_v[fi].hostPtr(), &.{ 1, hkv, active_i, hd }, .bfloat16);
@@ -1329,9 +1368,9 @@ pub const MetalExecutor = struct {
                 k_commit,
                 0,
                 self.cfg,
+                null,
             );
             enc.memoryBarrierBuffers();
-            sc_cur.rewind(mark_f);
             pending_nb[fi] = nb_c;
             pending_tl[fi] = tl_c;
             fi += 1;
@@ -1352,12 +1391,13 @@ pub const MetalExecutor = struct {
         }
 
         // 4. Active drafter commit (MTP head): reuses `draft_k0/v0/kraw0` for pos 0, observes `1..accepted`, saves `last_stream`.
-        if (sl.mtp != null and self.weights.mtp != null) {
+        if (mtp_host) |mh| {
             try drafter_mtp.encodeMtpCommit(
                 dev,
                 pcache,
                 &enc,
                 &sc_cur,
+                mh,
                 &self.weights,
                 &self.weights.mtp.?,
                 self.cfg,
