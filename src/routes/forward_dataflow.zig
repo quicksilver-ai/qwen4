@@ -46,6 +46,7 @@ pub const DataflowError = qs.Error ||
         UnsupportedLinearLayout,
         InsufficientHotPathCalls,
         ContextOverflow,
+        NonFiniteLogits,
     };
 
 pub const SlotDataflowState = struct {
@@ -431,13 +432,6 @@ pub const StepScratchTensors = struct {
     moe_y2_hi: qs.Tensor,
     moe_y2_ovf: qs.Tensor,
     moe_y2_rovf: qs.Tensor,
-    d5_ovf_idx: ?qs.Tensor,
-    d5_ovf_val: ?qs.Tensor,
-    d5_ovf_cnt: ?qs.Tensor,
-    d5_ht_key: ?qs.Tensor,
-    d5_ht_val: ?qs.Tensor,
-    d5_bloom: ?qs.Tensor,
-    d5_ht_stat: ?qs.Tensor,
     moe_y2_f32: qs.Tensor,
     moe_y2_bf16: qs.Tensor,
     sh_g: qs.Tensor,
@@ -560,13 +554,6 @@ pub const StepScratchPlan = struct {
     moe_y2_hi: usize,
     moe_y2_ovf: usize,
     moe_y2_rovf: usize,
-    d5_ovf_idx: usize,
-    d5_ovf_val: usize,
-    d5_ovf_cnt: usize,
-    d5_ht_key: usize,
-    d5_ht_val: usize,
-    d5_bloom: usize,
-    d5_ht_stat: usize,
     moe_y2_f32: usize,
     moe_y2_bf16: usize,
     sh_g: usize,
@@ -705,13 +692,6 @@ pub const StepScratchPlan = struct {
             .moe_y2_hi = slots[self.moe_y2_hi].?,
             .moe_y2_ovf = slots[self.moe_y2_ovf].?,
             .moe_y2_rovf = slots[self.moe_y2_rovf].?,
-            .d5_ovf_idx = slots[self.d5_ovf_idx],
-            .d5_ovf_val = slots[self.d5_ovf_val],
-            .d5_ovf_cnt = slots[self.d5_ovf_cnt],
-            .d5_ht_key = slots[self.d5_ht_key],
-            .d5_ht_val = slots[self.d5_ht_val],
-            .d5_bloom = slots[self.d5_bloom],
-            .d5_ht_stat = slots[self.d5_ht_stat],
             .moe_y2_f32 = slots[self.moe_y2_f32].?,
             .moe_y2_bf16 = slots[self.moe_y2_bf16].?,
             .sh_g = slots[self.sh_g].?,
@@ -761,7 +741,6 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const has_tnx_gdn = hasTurbonaxGdnPrefill(spec.tokens_in_step, spec.gdn_hk, spec.gdn_hv, spec.gdn_dk);
     const has_tnx_qsa = hasTurbonaxQsa(spec.cfg);
     const has_tnx_qsa_pre = has_tnx_qsa and spec.tokens_in_step > 1;
-    const use_det5 = spec.tokens_in_step >= 512;
     const gdn_nc: i32 = @intCast((spec.tokens_in_step + 63) / 64);
     const gdn_sqk: i32 = gdn_nc * 64;
     const l_pad_cap: i32 = qsa_nb * 4;
@@ -885,13 +864,6 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const moe_y2_hi = plan.add("moe_y2_hi", &.{ m, h }, .int32, true) catch unreachable;
     const moe_y2_ovf = plan.add("moe_y2_ovf", &.{1}, .uint32, true) catch unreachable;
     const moe_y2_rovf = plan.add("moe_y2_rovf", &.{@intCast((spec.tokens_in_step + 31) / 32)}, .uint32, true) catch unreachable;
-    const d5_ovf_idx = plan.add("d5_ovf_idx", &.{262144}, .uint32, use_det5) catch unreachable;
-    const d5_ovf_val = plan.add("d5_ovf_val", &.{262144}, .int32, use_det5) catch unreachable;
-    const d5_ovf_cnt = plan.add("d5_ovf_cnt", &.{1}, .uint32, use_det5) catch unreachable;
-    const d5_ht_key = plan.add("d5_ht_key", &.{524288}, .uint32, use_det5) catch unreachable;
-    const d5_ht_val = plan.add("d5_ht_val", &.{524288}, .int32, use_det5) catch unreachable;
-    const d5_bloom = plan.add("d5_bloom", &.{4096}, .uint32, use_det5) catch unreachable;
-    const d5_ht_stat = plan.add("d5_ht_stat", &.{1}, .uint32, use_det5) catch unreachable;
     const moe_y2_f32 = plan.add("moe_y2_f32", &.{ m, h }, .float32, true) catch unreachable;
     const moe_y2_bf16 = plan.add("moe_y2_bf16", &.{ m, h }, .bfloat16, true) catch unreachable;
     const sh_g = plan.add("sh_g", &.{ m, @intCast(spec.sh_inter) }, .bfloat16, true) catch unreachable;
@@ -1014,13 +986,6 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .moe_y2_hi = moe_y2_hi,
         .moe_y2_ovf = moe_y2_ovf,
         .moe_y2_rovf = moe_y2_rovf,
-        .d5_ovf_idx = d5_ovf_idx,
-        .d5_ovf_val = d5_ovf_val,
-        .d5_ovf_cnt = d5_ovf_cnt,
-        .d5_ht_key = d5_ht_key,
-        .d5_ht_val = d5_ht_val,
-        .d5_bloom = d5_bloom,
-        .d5_ht_stat = d5_ht_stat,
         .moe_y2_f32 = moe_y2_f32,
         .moe_y2_bf16 = moe_y2_bf16,
         .sh_g = sh_g,
@@ -1330,14 +1295,6 @@ pub fn executeForwardStep(
     const moe_y2_hi = sc.moe_y2_hi;
     const moe_y2_ovf = sc.moe_y2_ovf;
     const moe_y2_rovf = sc.moe_y2_rovf;
-    const use_det5: bool = m_u32 >= 512;
-    const d5_ovf_idx = sc.d5_ovf_idx;
-    const d5_ovf_val = sc.d5_ovf_val;
-    const d5_ovf_cnt = sc.d5_ovf_cnt;
-    const d5_ht_key = sc.d5_ht_key;
-    const d5_ht_val = sc.d5_ht_val;
-    const d5_bloom = sc.d5_bloom;
-    const d5_ht_stat = sc.d5_ht_stat;
     const moe_y2_f32 = sc.moe_y2_f32;
     const moe_y2_bf16 = sc.moe_y2_bf16;
 
@@ -2196,70 +2153,32 @@ pub fn executeForwardStep(
                     .s_out = moe_mid_s,
                     .floor_s = 1e-20,
                 });
+                // Unbounded deterministic DET_I32=2 scatter + finalize (matches plugin Wave 17S;
+                // avoids bounded DET_I32=5 262,144-entry log / 524,288-slot hash-table qNaN poison).
                 try qs.ops.fillU32(dev, pcache, enc, try viewAs(moe_y2_acc, &.{m * h}, .uint32), 0);
-                if (use_det5) {
-                    try qs.ops.fillU32(dev, pcache, enc, d5_ovf_cnt.?, 0);
-                    try qs.ops.fillU32(dev, pcache, enc, d5_ht_key.?, 0);
-                    try qs.ops.fillU32(dev, pcache, enc, try viewAs(d5_ht_val.?, &.{524288}, .uint32), 0);
-                    try qs.ops.fillU32(dev, pcache, enc, d5_bloom.?, 0);
-                    try qs.ops.fillU32(dev, pcache, enc, d5_ht_stat.?, 0);
-                    enc.memoryBarrierBuffers();
+                try qs.ops.fillU32(dev, pcache, enc, try viewAs(moe_y2_hi, &.{m * h}, .uint32), 0);
+                try qs.ops.fillU32(dev, pcache, enc, moe_y2_ovf, 0);
+                try qs.ops.fillU32(dev, pcache, enc, moe_y2_rovf, 0);
+                enc.memoryBarrierBuffers();
 
-                    _ = try turbonax.nax_int8.dispatch.encodeMoe(dev, pcache, enc, .{ .expert_offsets = moe_offs, .token_indices = moe_id_toks }, .{ .x_q = moe_mid_q, .x_scales = moe_mid_s }, w2_spec, .{ .det5_scatter = .{
-                        .scatter_indices = moe_toks,
-                        .route_weights = moe_rws,
-                        .ovf_idx = d5_ovf_idx.?,
-                        .ovf_val = d5_ovf_val.?,
-                        .ovf_cnt = d5_ovf_cnt.?,
-                    } }, moe_y2_acc, max_m_tiles);
-                    enc.memoryBarrierBuffers();
+                _ = try turbonax.nax_int8.dispatch.encodeMoe(dev, pcache, enc, .{ .expert_offsets = moe_offs, .token_indices = moe_id_toks }, .{ .x_q = moe_mid_q, .x_scales = moe_mid_s }, w2_spec, .{ .det_i32_scatter = .{
+                    .scatter_indices = moe_toks,
+                    .route_weights = moe_rws,
+                    .y_hi = moe_y2_hi,
+                    .y_ovf = moe_y2_ovf,
+                    .y_row_ovf = moe_y2_rovf,
+                } }, moe_y2_acc, max_m_tiles);
+                enc.memoryBarrierBuffers();
 
-                    _ = try turbonax.nax_int8.moe_det_i32.encodeDet5HashBuild(dev, pcache, enc, .{
-                        .ovf_idx = d5_ovf_idx.?,
-                        .ovf_val = d5_ovf_val.?,
-                        .ovf_cnt = d5_ovf_cnt.?,
-                        .ht_key = d5_ht_key.?,
-                        .ht_val = d5_ht_val.?,
-                        .ovf_bloom = d5_bloom.?,
-                        .ht_stat = d5_ht_stat.?,
-                    });
-                    enc.memoryBarrierBuffers();
-
-                    _ = try turbonax.nax_int8.moe_det_i32.encodeDet5FinalizeShared(dev, pcache, enc, .{
-                        .y_acc = moe_y2_acc,
-                        .ht_key = d5_ht_key.?,
-                        .ht_val = d5_ht_val.?,
-                        .ovf_bloom = d5_bloom.?,
-                        .ht_stat = d5_ht_stat.?,
-                        .shared = sh_down,
-                        .gate = r_sg,
-                        .y_out = br_out,
-                    });
-                } else {
-                    try qs.ops.fillU32(dev, pcache, enc, try viewAs(moe_y2_hi, &.{m * h}, .uint32), 0);
-                    try qs.ops.fillU32(dev, pcache, enc, moe_y2_ovf, 0);
-                    try qs.ops.fillU32(dev, pcache, enc, moe_y2_rovf, 0);
-                    enc.memoryBarrierBuffers();
-
-                    _ = try turbonax.nax_int8.dispatch.encodeMoe(dev, pcache, enc, .{ .expert_offsets = moe_offs, .token_indices = moe_id_toks }, .{ .x_q = moe_mid_q, .x_scales = moe_mid_s }, w2_spec, .{ .det_i32_scatter = .{
-                        .scatter_indices = moe_toks,
-                        .route_weights = moe_rws,
-                        .y_hi = moe_y2_hi,
-                        .y_ovf = moe_y2_ovf,
-                        .y_row_ovf = moe_y2_rovf,
-                    } }, moe_y2_acc, max_m_tiles);
-                    enc.memoryBarrierBuffers();
-
-                    _ = try turbonax.nax_int8.moe_det_i32.encodeDetI32FinalizeShared(dev, pcache, enc, .{
-                        .y_acc = moe_y2_acc,
-                        .y_hi = moe_y2_hi,
-                        .y_ovf = moe_y2_ovf,
-                        .y_row_ovf = moe_y2_rovf,
-                        .shared = sh_down,
-                        .gate = r_sg,
-                        .y_out = br_out,
-                    });
-                }
+                _ = try turbonax.nax_int8.moe_det_i32.encodeDetI32FinalizeShared(dev, pcache, enc, .{
+                    .y_acc = moe_y2_acc,
+                    .y_hi = moe_y2_hi,
+                    .y_ovf = moe_y2_ovf,
+                    .y_row_ovf = moe_y2_rovf,
+                    .shared = sh_down,
+                    .gate = r_sg,
+                    .y_out = br_out,
+                });
                 telemetry.record(.moe_stage2);
             },
             .bf16, .q4_g64 => {
@@ -2374,6 +2293,13 @@ pub fn executeForwardStep(
 
     const tm = try step.commitAndWait();
 
+    // Fail closed loudly if any emitted logit is NaN/Inf before advancing persistent slot state.
+    if (emit_logits) {
+        const n_emitted: usize = @as(usize, @intCast(lm_rows)) * @as(usize, @intCast(vocab));
+        const lp = slot_state.logits_f32.hostSlice(f32) orelse return error.InvalidShape;
+        try verifyFiniteLogits(lp[0..n_emitted]);
+    }
+
     // Advance persistent KV, QSA pool/tail, and PLE state cursors AFTER GPU completion
     slot_state.kv_pos += m_u32;
     for (0..full_idx) |fi| {
@@ -2440,6 +2366,66 @@ test "forward_dataflow: useSparseQsaForChunk matches upstream end-of-chunk rule 
     // Chunk 18,432 over a 17,725-token prompt: single chunk ends at 17,725 > 2051 -> 1 sparse pass
     // (matches upstream plugin's recorded single-pass `c1:16=[1,16,17724,256]` sparse prefill).
     try testing.expect(useSparseQsaForChunk(budget, blk_sz, 17725, 17725 / blk_sz));
+}
+
+/// Fail-closed check rejecting any non-finite (`NaN`/`+Inf`/`-Inf`) emitted logit so
+/// numerical overflow or poisoned kernel output never returns silently from the server.
+pub fn verifyFiniteLogits(logits: []const f32) DataflowError!void {
+    for (logits) |v| {
+        if (!std.math.isFinite(v)) return error.NonFiniteLogits;
+    }
+}
+
+test "forward_dataflow: verifyFiniteLogits rejects NaN/Inf and BufferPlan uses unbounded DET_I32=2 without det5 slots" {
+    const testing = std.testing;
+    try verifyFiniteLogits(&.{ -12.5, 0.0, 42.25 });
+    try testing.expectError(error.NonFiniteLogits, verifyFiniteLogits(&.{ 1.0, std.math.nan(f32), 2.0 }));
+    try testing.expectError(error.NonFiniteLogits, verifyFiniteLogits(&.{ 1.0, std.math.inf(f32) }));
+    try testing.expectError(error.NonFiniteLogits, verifyFiniteLogits(&.{ -std.math.inf(f32), 0.0 }));
+
+    const cfg: config.Config = .{
+        .hidden_size = 2048,
+        .num_hidden_layers = 40,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .vocab_size = 248320,
+        .hc_count = 4,
+        .hc_lowrank = 256,
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+        .has_ple = true,
+        .qsa = .{ .n_heads = 4, .head_dim = 128, .compress_ratio = 4, .budget = 2048 },
+    };
+    const sp = buildScratchBufferPlan(.{
+        .cfg = cfg,
+        .active_route = .hint8,
+        .regime = .prefill,
+        .tokens_in_step = 18432,
+        .qsa_nb = 8192,
+        .gdn_hv = 32,
+        .gdn_hk = 16,
+        .gdn_dk = 128,
+        .sh_inter = 512,
+        .ple_emb_dim = 2048,
+        .ple_k_size = 4,
+        .has_ple = true,
+        .ple_n_heads = 16,
+        .ple_ngram_size = 2,
+        .emit_logits = true,
+    });
+    var saw_hi = false;
+    var saw_ovf = false;
+    var saw_rovf = false;
+    for (sp.plan.slots[0..sp.plan.len]) |slot| {
+        try testing.expect(!std.mem.startsWith(u8, slot.name, "d5_"));
+        if (std.mem.eql(u8, slot.name, "moe_y2_hi")) saw_hi = slot.enabled;
+        if (std.mem.eql(u8, slot.name, "moe_y2_ovf")) saw_ovf = slot.enabled;
+        if (std.mem.eql(u8, slot.name, "moe_y2_rovf")) saw_rovf = slot.enabled;
+    }
+    try testing.expect(saw_hi and saw_ovf and saw_rovf);
 }
 
 test "forward_dataflow: compiles cleanly against quicksilver ops, turbonax, and qwen4_model" {

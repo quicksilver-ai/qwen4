@@ -2732,3 +2732,149 @@ test "qwen4 Step 4 live GPU parity: linear_dispatch hint8 uses turbonax_nax_int8
     }
     std.debug.print("[qwen4 Step 4 turbonax_nax_int8.encodeGemv BM=1,4,12 0-ULP parity] PASS\n", .{});
 }
+
+test "qwen4 MoE Stage-2 DET_I32=2 vs bounded det5 overflow: >262144 Q22 overflows poison det5 with NaN while unbounded DET_I32=2 stays exact" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    // M=256, H=2048 -> 524,288 elements (> DET5_LOG_CAP=262,144), all forced to overflow Q22 (|v| >= 32.0).
+    // Proves bounded det5 trips ht_stat bit 1 and poisons output with NaN (caught by verifyFiniteLogits),
+    // while qwen4's unbounded DET_I32=2 path produces exact, finite results matching f64.
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const M: i32 = 256;
+    const H: i32 = 2048;
+    const K: i32 = 256; // 1 block of 256
+    const total_elems: usize = @intCast(M * H);
+
+    const x_q = try arena.allocTensor(&.{ M, K }, .int8);
+    const x_s = try arena.allocTensor(&.{ 1, M }, .float32);
+    const w_q = try arena.allocTensor(&.{ H, K }, .int8); // E=1 flattened [E*H, K]
+    const w_s = try arena.allocTensor(&.{ 1, H }, .float32); // E=1 flattened [E*nb, H]
+    const offs = try arena.allocTensor(&.{2}, .uint32);
+    const toks = try arena.allocTensor(&.{M}, .uint32);
+    const rws = try arena.allocTensor(&.{M}, .float32);
+    const shared = try arena.allocTensor(&.{ M, H }, .bfloat16);
+    const gate = try arena.allocTensor(&.{M}, .bfloat16);
+
+    @memset(x_q.hostSlice(i8).?, 127);
+    @memset(x_s.hostSlice(f32).?, 1.0);
+    @memset(w_q.hostSlice(i8).?, 127);
+    @memset(w_s.hostSlice(f32).?, 0.0001); // 256 * 127 * 127 * 0.0001 = 412.9024 >> 32.0 (Q22 overflow on EVERY element!)
+    offs.hostSlice(u32).?[0] = 0;
+    offs.hostSlice(u32).?[1] = @intCast(M);
+    for (0..@as(usize, @intCast(M))) |i| toks.hostSlice(u32).?[i] = @intCast(i);
+    @memset(rws.hostSlice(f32).?, 1.0);
+    @memset(shared.hostSlice(u16).?, qs.f32ToBf16(2.0));
+    @memset(gate.hostSlice(u16).?, qs.f32ToBf16(0.0)); // sigmoid(0) = 0.5 -> +1.0
+
+    const y_acc_d5 = try arena.allocTensor(&.{ M, H }, .int32);
+    const d5_ovf_idx = try arena.allocTensor(&.{262144}, .uint32);
+    const d5_ovf_val = try arena.allocTensor(&.{262144}, .int32);
+    const d5_ovf_cnt = try arena.allocTensor(&.{1}, .uint32);
+    const d5_ht_key = try arena.allocTensor(&.{524288}, .uint32);
+    const d5_ht_val = try arena.allocTensor(&.{524288}, .int32);
+    const d5_bloom = try arena.allocTensor(&.{4096}, .uint32);
+    const d5_ht_stat = try arena.allocTensor(&.{1}, .uint32);
+    const y_out_d5 = try arena.allocTensor(&.{ M, H }, .bfloat16);
+
+    const y_acc_d2 = try arena.allocTensor(&.{ M, H }, .int32);
+    const y_hi_d2 = try arena.allocTensor(&.{ M, H }, .int32);
+    const y_ovf_d2 = try arena.allocTensor(&.{1}, .uint32);
+    const y_rovf_d2 = try arena.allocTensor(&.{@divExact(M, 32)}, .uint32);
+    const y_out_d2 = try arena.allocTensor(&.{ M, H }, .bfloat16);
+
+    @memset(y_acc_d5.hostSlice(i32).?, 0);
+    @memset(d5_ovf_cnt.hostSlice(u32).?, 0);
+    @memset(d5_ht_key.hostSlice(u32).?, 0);
+    @memset(d5_ht_val.hostSlice(i32).?, 0);
+    @memset(d5_bloom.hostSlice(u32).?, 0);
+    @memset(d5_ht_stat.hostSlice(u32).?, 0);
+
+    @memset(y_acc_d2.hostSlice(i32).?, 0);
+    @memset(y_hi_d2.hostSlice(i32).?, 0);
+    @memset(y_ovf_d2.hostSlice(u32).?, 0);
+    @memset(y_rovf_d2.hostSlice(u32).?, 0);
+
+    const w_spec: turbonax.nax_int8.dispatch.WeightSpec = .{ .i8_b256f = .{ .w_q = w_q, .w_s = w_s } };
+    const max_m_tiles: u32 = @intCast(@divExact(M, 32));
+
+    var cb = try ctx.beginCommandBuffer(false);
+    var enc = try cb.beginCompute();
+    // 1) Bounded det5: overflows 262,144-entry log -> ht_stat bit 1 -> NaN poison
+    _ = try turbonax.nax_int8.dispatch.encodeMoe(ctx.dev, &ctx.pipelines, &enc, .{ .expert_offsets = offs, .token_indices = toks }, .{ .x_q = x_q, .x_scales = x_s }, w_spec, .{ .det5_scatter = .{
+        .scatter_indices = toks,
+        .route_weights = rws,
+        .ovf_idx = d5_ovf_idx,
+        .ovf_val = d5_ovf_val,
+        .ovf_cnt = d5_ovf_cnt,
+    } }, y_acc_d5, max_m_tiles);
+    enc.memoryBarrierBuffers();
+    _ = try turbonax.nax_int8.moe_det_i32.encodeDet5HashBuild(ctx.dev, &ctx.pipelines, &enc, .{
+        .ovf_idx = d5_ovf_idx,
+        .ovf_val = d5_ovf_val,
+        .ovf_cnt = d5_ovf_cnt,
+        .ht_key = d5_ht_key,
+        .ht_val = d5_ht_val,
+        .ovf_bloom = d5_bloom,
+        .ht_stat = d5_ht_stat,
+    });
+    enc.memoryBarrierBuffers();
+    _ = try turbonax.nax_int8.moe_det_i32.encodeDet5FinalizeShared(ctx.dev, &ctx.pipelines, &enc, .{
+        .y_acc = y_acc_d5,
+        .ht_key = d5_ht_key,
+        .ht_val = d5_ht_val,
+        .ovf_bloom = d5_bloom,
+        .ht_stat = d5_ht_stat,
+        .shared = shared,
+        .gate = gate,
+        .y_out = y_out_d5,
+    });
+
+    // 2) Unbounded DET_I32=2: exact finite output with zero fixed-table limit
+    _ = try turbonax.nax_int8.dispatch.encodeMoe(ctx.dev, &ctx.pipelines, &enc, .{ .expert_offsets = offs, .token_indices = toks }, .{ .x_q = x_q, .x_scales = x_s }, w_spec, .{ .det_i32_scatter = .{
+        .scatter_indices = toks,
+        .route_weights = rws,
+        .y_hi = y_hi_d2,
+        .y_ovf = y_ovf_d2,
+        .y_row_ovf = y_rovf_d2,
+    } }, y_acc_d2, max_m_tiles);
+    enc.memoryBarrierBuffers();
+    _ = try turbonax.nax_int8.moe_det_i32.encodeDetI32FinalizeShared(ctx.dev, &ctx.pipelines, &enc, .{
+        .y_acc = y_acc_d2,
+        .y_hi = y_hi_d2,
+        .y_ovf = y_ovf_d2,
+        .y_row_ovf = y_rovf_d2,
+        .shared = shared,
+        .gate = gate,
+        .y_out = y_out_d2,
+    });
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    // Verify bounded det5 overflowed and poisoned outputs with NaN
+    const ovf_cnt = d5_ovf_cnt.hostSlice(u32).?[0];
+    const ht_stat = d5_ht_stat.hostSlice(u32).?[0];
+    try std.testing.expect(ovf_cnt == total_elems and ovf_cnt > 262144);
+    try std.testing.expect((ht_stat & 2) != 0);
+    const d5_out = y_out_d5.hostSlice(u16).?;
+    try std.testing.expect(std.math.isNan(bf16ToF32(d5_out[0])));
+    try std.testing.expectError(error.NonFiniteLogits, qwen4.routes.forward_dataflow.verifyFiniteLogits(&.{bf16ToF32(d5_out[0])}));
+
+    // Verify unbounded DET_I32=2 handled all 524,288 Q22 overflows cleanly with exact finite output
+    try std.testing.expect(y_ovf_d2.hostSlice(u32).?[0] != 0);
+    const expected_f32: f32 = 256.0 * 127.0 * 127.0 * 0.0001 + 1.0; // 413.9024 -> bf16 414.0
+    const expected_bf16: u16 = qs.f32ToBf16(expected_f32);
+    const d2_out = y_out_d2.hostSlice(u16).?;
+    for (d2_out) |bits| {
+        const v = bf16ToF32(bits);
+        try std.testing.expect(std.math.isFinite(v));
+        const diff_ulp = @abs(@as(i32, bits) - @as(i32, expected_bf16));
+        try std.testing.expect(diff_ulp <= 1);
+    }
+    std.debug.print("[qwen4 DET_I32=2 vs det5 overflow] PASS det5(ovf_cnt={d},ht_stat={d})->NaN; det_i32=2(ovf={d})->{d:.2} exact\n", .{
+        ovf_cnt, ht_stat, y_ovf_d2.hostSlice(u32).?[0], bf16ToF32(d2_out[0]),
+    });
+}
