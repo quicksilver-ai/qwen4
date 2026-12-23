@@ -483,6 +483,29 @@ pub const MetalExecutor = struct {
         return self.weights.resident_bytes;
     }
 
+    /// Single source of truth for splitting a prefill-with-logits call into Phase 1A (prefix
+    /// chunks with `.prefill`, `emit_logits=false`) + Phase 1B (final prompt token alone with
+    /// `.decode_batch`, `m=1`, `emit_logits=true`), matching upstream `qwen4_hint8`
+    /// (`plugins/qwen4_hint8/src/qs_engine_v1.zig:1058-1176`) and `mlx-serve`
+    /// (`generate/init.zig:573`, `plugin/driver.zig:1356-1361,1600-1619`).
+    pub const PrefillSplit = struct {
+        prefix_len: usize,
+        tail_decode_one: bool,
+    };
+
+    pub fn planPrefillSplit(regime: forward_plan.ExecRegime, emit_logits: bool, token_len: usize) PrefillSplit {
+        if (regime == .prefill and emit_logits and token_len > 0) {
+            return .{
+                .prefix_len = token_len - 1,
+                .tail_decode_one = true,
+            };
+        }
+        return .{
+            .prefix_len = token_len,
+            .tail_decode_one = false,
+        };
+    }
+
     /// Executes a single-CommandBuffer (`cmd_bufs == 1`, `drains == 0`) real mathematical
     /// forward pass for `tokens` on `slot`, updating persistent GDN/conv/KV/QSA state,
     /// recording `telemetry`, verifying fail-closed hot-path call floors, and populating
@@ -501,6 +524,48 @@ pub const MetalExecutor = struct {
         if (regime != .prefill and tokens.len > MAX_STEP_TOKENS) return error.BatchTooLarge;
         if (@as(u64, self.slot_states[slot].kv_pos) + @as(u64, tokens.len) > @as(u64, self.context_window)) {
             return error.ContextOverflow;
+        }
+
+        const split = planPrefillSplit(regime, emit_logits, tokens.len);
+        if (split.tail_decode_one) {
+            // Phase 1A: prefill prefix tokens[0 .. tokens.len - 1] in chunks of self.prefill_chunk.
+            const prefix = tokens[0..split.prefix_len];
+            var pos: usize = 0;
+            while (pos < prefix.len) {
+                const end = @min(pos + self.prefill_chunk, prefix.len);
+                _ = try forward_dataflow.executeForwardStep(
+                    &self.ctx,
+                    &self.scratch_arena,
+                    &self.weights,
+                    self.cfg,
+                    self.active_route,
+                    .prefill,
+                    prefix[pos..end],
+                    &self.slot_states[slot],
+                    false,
+                    null,
+                    ple_ngram,
+                    telemetry,
+                );
+                pos = end;
+            }
+            // Phase 1B: forward final prompt token alone (`m = 1`, `.decode_batch`, `emit_logits = true`).
+            const rcpt = try forward_dataflow.executeForwardStep(
+                &self.ctx,
+                &self.scratch_arena,
+                &self.weights,
+                self.cfg,
+                self.active_route,
+                .decode_batch,
+                tokens[tokens.len - 1 .. tokens.len],
+                &self.slot_states[slot],
+                true,
+                null,
+                ple_ngram,
+                telemetry,
+            );
+            self.last_receipt = rcpt;
+            return rcpt;
         }
 
         if (regime == .prefill and tokens.len > self.prefill_chunk) {
@@ -569,6 +634,37 @@ pub const MetalExecutor = struct {
 
 test "metal_executor: compiles cleanly and checks non-existent checkpoint dir fail-closed" {
     try std.testing.expect(!MetalExecutor.hasSafetensorsWeights(std.testing.allocator, "/nonexistent-qwen4-dir"));
+}
+
+test "metal_executor: planPrefillSplit splits final prompt token to 1-token decode matching upstream qwen4_hint8" {
+    const testing = std.testing;
+    // p14 single-chunk prefill (17,787 tok at chunk=18432): Phase 1A = 17,786 + Phase 1B = 1 decode token.
+    const s_p14 = MetalExecutor.planPrefillSplit(.prefill, true, 17787);
+    try testing.expectEqual(@as(usize, 17786), s_p14.prefix_len);
+    try testing.expect(s_p14.tail_decode_one);
+
+    // Last chunk of chunk=512 (379 tok): Phase 1A = 378 + Phase 1B = 1 decode token.
+    const s_tail = MetalExecutor.planPrefillSplit(.prefill, true, 379);
+    try testing.expectEqual(@as(usize, 378), s_tail.prefix_len);
+    try testing.expect(s_tail.tail_decode_one);
+
+    // Single-token prompt or prompt_len % chunk == 1: Phase 1A empty, Phase 1B = 1 decode token.
+    const s_one = MetalExecutor.planPrefillSplit(.prefill, true, 1);
+    try testing.expectEqual(@as(usize, 0), s_one.prefix_len);
+    try testing.expect(s_one.tail_decode_one);
+
+    // Non-final prefill chunk (emit_logits=false): never splits.
+    const s_mid = MetalExecutor.planPrefillSplit(.prefill, false, 512);
+    try testing.expectEqual(@as(usize, 512), s_mid.prefix_len);
+    try testing.expect(!s_mid.tail_decode_one);
+
+    // Decode & tree_verify regimes: never split.
+    const s_dec = MetalExecutor.planPrefillSplit(.decode_batch, true, 4);
+    try testing.expectEqual(@as(usize, 4), s_dec.prefix_len);
+    try testing.expect(!s_dec.tail_decode_one);
+    const s_ver = MetalExecutor.planPrefillSplit(.tree_verify, true, 8);
+    try testing.expectEqual(@as(usize, 8), s_ver.prefix_len);
+    try testing.expect(!s_ver.tail_decode_one);
 }
 
 test "metal_executor: scratch arena sized from (context=32768, chunk=512) holds multi-chunk prefill up to full context and refuses undersized arena at load" {
