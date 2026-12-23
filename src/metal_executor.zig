@@ -37,11 +37,12 @@ pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadM
     InvalidTokenSpan,
     InvalidTokenCount,
     BatchTooLarge,
+    MemoryBudgetExceeded,
     OutOfMemory,
 };
 
 pub const MAX_STEP_TOKENS: u32 = 64;
-pub const MAX_PREFILL_CHUNK: u32 = 512;
+pub const MAX_PREFILL_CHUNK: u32 = route.DEFAULT_PREFILL_CHUNK;
 const MIN_QSA_POOL_BLOCKS: u32 = 16;
 
 fn alignUp(v: u64, a: u64) u64 {
@@ -68,6 +69,7 @@ pub const MetalExecutor = struct {
     cfg: config.Config,
     active_route: route.ActiveRoute,
     context_window: u32,
+    prefill_chunk: u32,
     max_concurrent: u32,
     ctx: qs.Context,
     weights_arena: qs.Arena,
@@ -98,9 +100,12 @@ pub const MetalExecutor = struct {
         cfg: config.Config,
         active_route: route.ActiveRoute,
         context_window: u32,
+        prefill_chunk: u32,
         max_concurrent: u32,
+        memory_budget_bytes: u64,
         ple_ngram_mut: ?*ple_hash.NgramHash,
     ) ExecutorError!MetalExecutor {
+        const resolved_chunk: u32 = route.resolvePrefillChunk(prefill_chunk, context_window);
         var ctx = try qs.Context.init(allocator);
         errdefer ctx.deinit();
         if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) {
@@ -211,7 +216,7 @@ pub const MetalExecutor = struct {
         }
 
         const budget = kv_cache.estimateSlotBudget(cfg, context_window);
-        const kv_cap: u32 = @max(context_window, MAX_PREFILL_CHUNK);
+        const kv_cap: u32 = @max(context_window, resolved_chunk);
         const qsa_blk_sz: u32 = @max(cfg.qsa.compress_ratio, 1);
         const qsa_hd: u32 = @max(cfg.qsa.head_dim, 128);
         const qsa_pool_blocks: u32 = @max((kv_cap + qsa_blk_sz - 1) / qsa_blk_sz, MIN_QSA_POOL_BLOCKS);
@@ -254,7 +259,7 @@ pub const MetalExecutor = struct {
             cfg,
             active_route,
             context_window,
-            MAX_PREFILL_CHUNK,
+            resolved_chunk,
             MAX_STEP_TOKENS,
             gdn_hv,
             gdn_hk,
@@ -265,18 +270,33 @@ pub const MetalExecutor = struct {
             has_ple_layer,
             ple_n_heads,
         );
-        var scratch_arena = try ctx.createArena(@intCast(scratch_bytes));
+        const ple_arena_bytes: u64 = if (ple_arena_opt) |pa| pa.capacity() else 0;
+        const total_gpu_bytes: u64 = w_arena_bytes + ple_arena_bytes + total_state_bytes + scratch_bytes;
+        if (memory_budget_bytes > 0 and total_gpu_bytes > memory_budget_bytes) {
+            std.log.err(
+                "qwen4: memory budget exceeded for ctx={d} chunk={d}: needed={d} bytes (weights={d} ple={d} state={d} scratch={d}) > budget={d} bytes",
+                .{ context_window, resolved_chunk, total_gpu_bytes, w_arena_bytes, ple_arena_bytes, total_state_bytes, scratch_bytes, memory_budget_bytes },
+            );
+            return error.MemoryBudgetExceeded;
+        }
+        var scratch_arena = ctx.createArena(@intCast(scratch_bytes)) catch |err| {
+            std.log.err(
+                "qwen4: scratch arena alloc failed for ctx={d} chunk={d}: requested={d} bytes ({s})",
+                .{ context_window, resolved_chunk, scratch_bytes, @errorName(err) },
+            );
+            return err;
+        };
         errdefer scratch_arena.deinit();
 
         // Startup fail-closed dry-run proof: verify the scratch arena can hold BOTH a full
-        // `MAX_PREFILL_CHUNK` step at full `context_window` (`qsa_pool_blocks`) AND a full
+        // `resolved_chunk` step at full `context_window` (`qsa_pool_blocks`) AND a full
         // `MAX_STEP_TOKENS` verify/decode step. Refuses cleanly at load (`ArenaOutOfMemory`)
         // so OOM can never occur on a request that fits the declared context.
         const prefill_spec: forward_dataflow.StepScratchSpec = .{
             .cfg = cfg,
             .active_route = active_route,
             .regime = .prefill,
-            .tokens_in_step = MAX_PREFILL_CHUNK,
+            .tokens_in_step = resolved_chunk,
             .qsa_nb = qsa_pool_blocks,
             .gdn_hv = gdn_hv,
             .gdn_hk = gdn_hk,
@@ -381,6 +401,7 @@ pub const MetalExecutor = struct {
             .cfg = cfg,
             .active_route = active_route,
             .context_window = context_window,
+            .prefill_chunk = resolved_chunk,
             .max_concurrent = max_concurrent,
             .ctx = ctx,
             .weights_arena = weights_arena,
@@ -480,11 +501,11 @@ pub const MetalExecutor = struct {
             return error.ContextOverflow;
         }
 
-        if (regime == .prefill and tokens.len > MAX_PREFILL_CHUNK) {
+        if (regime == .prefill and tokens.len > self.prefill_chunk) {
             var pos: usize = 0;
             var last_rcpt: gpu_step.StepReceipt = undefined;
             while (pos < tokens.len) {
-                const end = @min(pos + MAX_PREFILL_CHUNK, tokens.len);
+                const end = @min(pos + self.prefill_chunk, tokens.len);
                 const chunk_emit = emit_logits and (end == tokens.len);
                 last_rcpt = try forward_dataflow.executeForwardStep(
                     &self.ctx,
@@ -633,4 +654,43 @@ test "metal_executor: scratch arena sized from (context=32768, chunk=512) holds 
     ver_spec.regime = .tree_verify;
     ver_spec.tokens_in_step = MAX_STEP_TOKENS;
     _ = try forward_dataflow.dryRunVerifyScratch(&ok_arena, ver_spec);
+
+    // 3) Large recipe prefill chunks (`2048`, `4096`, `8192`, `18432`) size monotonically and
+    //    `18432` dry-runs across a full 32,768-token prompt (2 chunks: 18432 + 14336).
+    var prev_bytes: u64 = arena_bytes;
+    for ([_]u32{ 2048, 4096, 8192, 18432 }) |chunk_sz| {
+        const b = forward_dataflow.computeExecutorScratchBytes(
+            cfg,
+            .hint8,
+            context_window,
+            chunk_sz,
+            MAX_STEP_TOKENS,
+            gdn_hv,
+            gdn_hk,
+            gdn_dk,
+            cfg.shared_expert_intermediate_size,
+            cfg.hidden_size,
+            cfg.ple_conv_kernel,
+            cfg.has_ple,
+            16,
+        );
+        try testing.expect(b > prev_bytes);
+        prev_bytes = b;
+    }
+    const chunk_18k: u32 = 18432;
+    var ok_18k = try ctx.createArena(@intCast(prev_bytes));
+    defer ok_18k.deinit();
+    var pos32: u32 = 0;
+    var chunks32: u32 = 0;
+    while (pos32 < context_window) {
+        const clen: u32 = @min(chunk_18k, context_window - pos32);
+        var sp = worst_spec;
+        sp.tokens_in_step = clen;
+        sp.emit_logits = (pos32 + clen == context_window);
+        const used = try forward_dataflow.dryRunVerifyScratch(&ok_18k, sp);
+        try testing.expect(used <= prev_bytes);
+        pos32 += clen;
+        chunks32 += 1;
+    }
+    try testing.expectEqual(@as(u32, 2), chunks32);
 }

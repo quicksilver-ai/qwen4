@@ -126,3 +126,49 @@ test "engine: fails closed on malformed generation_config.json while allowing mi
         .model_dir = dir_path,
     }));
 }
+
+test "engine: prefill_chunk defaults to 512, respects recipe option, clamps to context, and fails closed on bad values" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = HINT8_CONFIG_JSON });
+
+    const dir_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer testing.allocator.free(dir_path);
+
+    // Unset -> default 512
+    var e_def = try qwen4.engine.Engine.openFromDir(testing.allocator, .{
+        .model_dir = dir_path,
+        .context_window = 32768,
+    });
+    defer e_def.close();
+    try testing.expectEqual(@as(u32, 512), e_def.prefill_chunk);
+
+    // Explicit prefill_chunk = 18432
+    var e_18k = try qwen4.engine.Engine.openFromDir(testing.allocator, .{
+        .model_dir = dir_path,
+        .options_json = "{\"route\":\"hint8\",\"prefill_chunk\":18432}",
+        .context_window = 32768,
+    });
+    defer e_18k.close();
+    try testing.expectEqual(@as(u32, 18432), e_18k.prefill_chunk);
+
+    // Chunk > context clamps to context (not an error)
+    var e_clamp = try qwen4.engine.Engine.openFromDir(testing.allocator, .{
+        .model_dir = dir_path,
+        .options_json = "{\"prefill_chunk\":18432}",
+        .context_window = 4096,
+    });
+    defer e_clamp.close();
+    try testing.expectEqual(@as(u32, 4096), e_clamp.prefill_chunk);
+
+    // Invalid prefill_chunk (0 / string / unknown key) fails closed
+    try testing.expectError(error.InvalidPrefillChunkValue, qwen4.engine.Engine.openFromDir(testing.allocator, .{
+        .model_dir = dir_path,
+        .options_json = "{\"prefill_chunk\":0}",
+    }));
+    try testing.expectError(error.InvalidPrefillChunkValue, qwen4.engine.Engine.openFromDir(testing.allocator, .{
+        .model_dir = dir_path,
+        .options_json = "{\"prefill_chunk\":\"8192\"}",
+    }));
+}

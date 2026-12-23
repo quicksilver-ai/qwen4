@@ -22,6 +22,11 @@ metal/default.yaml                      (Apple Silicon base: context=16384, max_
       └── metal/apple10@oq4e.yaml          (extends: apple10 — pins route: oq4e, refuses HINT8 packs)
 ```
 
+### Engine Options (`serve.engine_options` / `--engine-options`)
+
+- `route` (`"auto"` | `"hint8"` | `"oq4e"`, default `"auto"`): selects or pins the execution route; refuses mismatched packs fail-closed.
+- `prefill_chunk` (integer `>= 1`, default `512`): maximum tokens processed per prefill chunk. Values larger than the active `context` are clamped to `context`. The scratch arena is sized from `(context, prefill_chunk)` at load and refuses at load if the budget is insufficient (never lowered silently). Any unknown key or invalid value is refused fail-closed.
+
 ### Usage
 
 From a local checkout (built with `zig build -Doptimize=ReleaseFast install`):

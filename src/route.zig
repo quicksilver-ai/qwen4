@@ -54,14 +54,20 @@ pub const PackFormat = enum {
     unknown,
 };
 
+pub const DEFAULT_PREFILL_CHUNK: u32 = 512;
+
 pub const EngineOptions = struct {
     route: RequestedRoute = .auto,
+    /// Optional prefill chunk size from `serve.engine_options.prefill_chunk` / `--engine-options`.
+    /// When `null`, the engine uses `DEFAULT_PREFILL_CHUNK` (`512`).
+    prefill_chunk: ?u32 = null,
 };
 
 pub const ParseError = error{
     InvalidOptionsJson,
     UnknownOptionKey,
     InvalidRouteValue,
+    InvalidPrefillChunkValue,
     OutOfMemory,
 };
 
@@ -70,9 +76,25 @@ pub const ResolveError = error{
     UnsupportedPackFormat,
 };
 
+/// Resolves the effective prefill chunk size from an optional requested chunk and `context_window`.
+/// Unset uses `DEFAULT_PREFILL_CHUNK` (`512`). A chunk larger than `context_window` is clamped
+/// to `context_window` (never refused as an error).
+pub fn resolvePrefillChunk(requested: ?u32, context_window: u32) u32 {
+    const raw = requested orelse DEFAULT_PREFILL_CHUNK;
+    const ctx = @max(context_window, 1);
+    return @min(raw, ctx);
+}
+
 /// Parses `Open.options_json` strictly (fail-closed on malformed JSON, non-object JSON,
-/// unknown keys, or invalid `"route"` values).
-pub fn parseOptionsJson(allocator: Allocator, raw: []const u8) ParseError!EngineOptions {
+/// unknown keys, invalid `"route"` values, or non-positive/non-integer `"prefill_chunk"`).
+/// When `bad_key_out` is provided, writes the offending key name into it on key/value errors.
+pub fn parseOptionsJsonDetailed(
+    allocator: Allocator,
+    raw: []const u8,
+    bad_key_out: ?*[64]u8,
+    bad_key_len_out: ?*usize,
+) ParseError!EngineOptions {
+    if (bad_key_len_out) |lp| lp.* = 0;
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0) return .{};
 
@@ -91,13 +113,43 @@ pub fn parseOptionsJson(allocator: Allocator, raw: []const u8) ParseError!Engine
         const k = entry.key_ptr.*;
         const v = entry.value_ptr.*;
         if (std.mem.eql(u8, k, "route")) {
-            if (v != .string) return error.InvalidRouteValue;
-            opts.route = RequestedRoute.parse(v.string) orelse return error.InvalidRouteValue;
+            if (v != .string) {
+                recordBadKey(k, bad_key_out, bad_key_len_out);
+                return error.InvalidRouteValue;
+            }
+            opts.route = RequestedRoute.parse(v.string) orelse {
+                recordBadKey(k, bad_key_out, bad_key_len_out);
+                return error.InvalidRouteValue;
+            };
+        } else if (std.mem.eql(u8, k, "prefill_chunk")) {
+            if (v != .integer or v.integer <= 0) {
+                recordBadKey(k, bad_key_out, bad_key_len_out);
+                return error.InvalidPrefillChunkValue;
+            }
+            opts.prefill_chunk = std.math.cast(u32, v.integer) orelse {
+                recordBadKey(k, bad_key_out, bad_key_len_out);
+                return error.InvalidPrefillChunkValue;
+            };
         } else {
+            recordBadKey(k, bad_key_out, bad_key_len_out);
             return error.UnknownOptionKey;
         }
     }
     return opts;
+}
+
+fn recordBadKey(k: []const u8, buf_opt: ?*[64]u8, len_opt: ?*usize) void {
+    if (buf_opt) |buf| {
+        const n = @min(k.len, buf.len);
+        @memcpy(buf[0..n], k[0..n]);
+        if (len_opt) |lp| lp.* = n;
+    }
+}
+
+/// Parses `Open.options_json` strictly (fail-closed on malformed JSON, non-object JSON,
+/// unknown keys, invalid `"route"` values, or invalid `"prefill_chunk"` values).
+pub fn parseOptionsJson(allocator: Allocator, raw: []const u8) ParseError!EngineOptions {
+    return parseOptionsJsonDetailed(allocator, raw, null, null);
 }
 
 /// Resolves the active execution route given the requested route and detected pack format.
@@ -131,22 +183,39 @@ pub fn mismatchReason(requested: RequestedRoute, pack: PackFormat) []const u8 {
     };
 }
 
-test "route: parseOptionsJson accepts empty, empty object, auto, hint8, oq4e" {
+test "route: parseOptionsJson accepts empty, empty object, auto, hint8, oq4e, and valid prefill_chunk" {
     const testing = std.testing;
     try testing.expectEqual(RequestedRoute.auto, (try parseOptionsJson(testing.allocator, "")).route);
+    try testing.expectEqual(@as(?u32, null), (try parseOptionsJson(testing.allocator, "")).prefill_chunk);
     try testing.expectEqual(RequestedRoute.auto, (try parseOptionsJson(testing.allocator, "   \n\t ")).route);
     try testing.expectEqual(RequestedRoute.auto, (try parseOptionsJson(testing.allocator, "{}")).route);
     try testing.expectEqual(RequestedRoute.auto, (try parseOptionsJson(testing.allocator, "{\"route\":\"auto\"}")).route);
     try testing.expectEqual(RequestedRoute.hint8, (try parseOptionsJson(testing.allocator, "{\"route\":\"hint8\"}")).route);
     try testing.expectEqual(RequestedRoute.oq4e, (try parseOptionsJson(testing.allocator, "{\"route\":\"oq4e\"}")).route);
+
+    const both = try parseOptionsJson(testing.allocator, "{\"route\":\"hint8\",\"prefill_chunk\":18432}");
+    try testing.expectEqual(RequestedRoute.hint8, both.route);
+    try testing.expectEqual(@as(?u32, 18432), both.prefill_chunk);
+    try testing.expectEqual(@as(u32, DEFAULT_PREFILL_CHUNK), resolvePrefillChunk(null, 32768));
+    try testing.expectEqual(@as(u32, 18432), resolvePrefillChunk(18432, 32768));
+    try testing.expectEqual(@as(u32, 4096), resolvePrefillChunk(18432, 4096));
 }
 
 test "route: parseOptionsJson fails closed on unknown keys, bad types, bad values, malformed JSON" {
     const testing = std.testing;
-    try testing.expectError(error.UnknownOptionKey, parseOptionsJson(testing.allocator, "{\"unknown\":true}"));
+    var bad_key: [64]u8 = undefined;
+    var bad_len: usize = 0;
+    try testing.expectError(error.UnknownOptionKey, parseOptionsJsonDetailed(testing.allocator, "{\"unknown\":true}", &bad_key, &bad_len));
+    try testing.expectEqualStrings("unknown", bad_key[0..bad_len]);
     try testing.expectError(error.UnknownOptionKey, parseOptionsJson(testing.allocator, "{\"route\":\"hint8\",\"extra\":1}"));
     try testing.expectError(error.InvalidRouteValue, parseOptionsJson(testing.allocator, "{\"route\":\"bf16\"}"));
     try testing.expectError(error.InvalidRouteValue, parseOptionsJson(testing.allocator, "{\"route\":123}"));
+    try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJsonDetailed(testing.allocator, "{\"prefill_chunk\":0}", &bad_key, &bad_len));
+    try testing.expectEqualStrings("prefill_chunk", bad_key[0..bad_len]);
+    try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJson(testing.allocator, "{\"prefill_chunk\":-16}"));
+    try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJson(testing.allocator, "{\"prefill_chunk\":\"8192\"}"));
+    try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJson(testing.allocator, "{\"prefill_chunk\":8192.5}"));
+    try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJson(testing.allocator, "{\"prefill_chunk\":true}"));
     try testing.expectError(error.InvalidOptionsJson, parseOptionsJson(testing.allocator, "[]"));
     try testing.expectError(error.InvalidOptionsJson, parseOptionsJson(testing.allocator, "{broken"));
 }

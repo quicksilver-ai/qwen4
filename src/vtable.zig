@@ -210,8 +210,10 @@ fn verdictFromOpenError(err: anyerror) Verdict {
         error.RoutePackMismatch => Verdict.refuse(.unsupported, "qwen4 route does not match model pack format"),
         error.UnsupportedModelType => Verdict.refuse(.unsupported, "unsupported model_type for qwen4"),
         error.UnknownPackFormat => Verdict.refuse(.unsupported, "unknown qwen4 pack format"),
-        error.UnknownRoute => Verdict.refuse(.unsupported, "unknown qwen4 route in options_json"),
-        error.MemoryBudgetExceeded => Verdict.refuse(.too_large, "qwen4 slot budget exceeds memory_budget"),
+        error.InvalidRouteValue => Verdict.refuse(.unsupported, "invalid options_json key 'route' (expected auto|hint8|oq4e)"),
+        error.InvalidPrefillChunkValue => Verdict.refuse(.unsupported, "invalid options_json key 'prefill_chunk' (expected integer >= 1)"),
+        error.UnknownOptionKey => Verdict.refuse(.unsupported, "unknown key in options_json (allowed: route, prefill_chunk)"),
+        error.MemoryBudgetExceeded => Verdict.refuse(.too_large, "qwen4 memory requirement exceeds memory_budget"),
         error.ConfigFileNotFound => Verdict.refuse(.failed, "config.json not found"),
         error.InvalidJson, error.InvalidOptionsJson, error.MalformedConfig => Verdict.refuse(.failed, "malformed json"),
         else => Verdict.refuse(.failed, "qwen4 open failed"),
@@ -240,10 +242,31 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
     };
     const ctx_win: u32 = if (o.context > 0) o.context else 32768;
     const conc: u32 = if (o.max_concurrent > 0) o.max_concurrent else 1;
+    const resolved_chunk = route_mod.resolvePrefillChunk(opts.prefill_chunk, ctx_win);
     const summary = routes_mod.validateAndSummarizeRoute(active, cfg, ctx_win, 0) catch |err| {
         return verdictFromOpenError(err);
     };
-    bytes.* = summary.slot_budget.totalBytes() * @as(u64, conc);
+    const gdn_hv: u32 = @max(cfg.num_attention_heads * 2, 4);
+    const gdn_hk: u32 = @max(gdn_hv / 2, 2);
+    const gdn_dk: u32 = @min(cfg.head_dim, 128);
+    const sh_inter: u32 = @max(cfg.shared_expert_intermediate_size, cfg.moe_intermediate_size);
+    const ple_n_heads: u32 = @max(cfg.ple.heads_per_ngram * @max(cfg.ple.ngram_size -| 1, 1), 1);
+    const scratch_bytes = routes_mod.forward_dataflow.computeExecutorScratchBytes(
+        cfg,
+        active,
+        ctx_win,
+        resolved_chunk,
+        metal_exec.MAX_STEP_TOKENS,
+        gdn_hv,
+        gdn_hk,
+        gdn_dk,
+        sh_inter,
+        cfg.hidden_size,
+        @max(cfg.ple_conv_kernel, 2),
+        cfg.has_ple,
+        ple_n_heads,
+    );
+    bytes.* = summary.slot_budget.totalBytes() * @as(u64, conc) + scratch_bytes;
     return Verdict.ok;
 }
 
@@ -265,6 +288,19 @@ fn cOpen(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) callconv
     }
     const ctx_win: u32 = if (o.context > 0) o.context else 32768;
     const conc: u32 = if (o.max_concurrent > 0) o.max_concurrent else 1;
+
+    var bad_key_buf: [64]u8 = undefined;
+    var bad_key_len: usize = 0;
+    _ = route_mod.parseOptionsJsonDetailed(alloc, o.options_json.slice(), &bad_key_buf, &bad_key_len) catch |err| {
+        var msg_buf: [160]u8 = undefined;
+        const msg = if (bad_key_len > 0)
+            std.fmt.bufPrint(&msg_buf, "qwen4 options_json error ({s}) on key '{s}'", .{ @errorName(err), bad_key_buf[0..bad_key_len] }) catch "qwen4 invalid options_json"
+        else
+            std.fmt.bufPrint(&msg_buf, "qwen4 options_json error: {s}", .{@errorName(err)}) catch "qwen4 invalid options_json";
+        o.host.log(o.host.ctx, 2, Str.of(msg));
+        out_verdict.* = verdictFromOpenError(err);
+        return null;
+    };
 
     var eng = engine_mod.Engine.openFromDir(alloc, .{
         .model_dir = o.model_dir.slice(),
@@ -290,16 +326,21 @@ fn cOpen(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) callconv
             eng.cfg,
             eng.active_route,
             eng.context_window,
+            eng.prefill_chunk,
             @intCast(eng.slots.len),
+            o.memory_budget,
             ple_mut,
         ) catch |err| switch (err) {
             error.MetalNaxUnavailable => null,
             else => {
                 var msg_buf: [192]u8 = undefined;
-                const msg = std.fmt.bufPrint(&msg_buf, "qwen4 MetalExecutor.init failed: {s}", .{@errorName(err)}) catch "qwen4 MetalExecutor.init failed";
+                const msg = std.fmt.bufPrint(&msg_buf, "qwen4 MetalExecutor.init failed (ctx={d} chunk={d}): {s}", .{ eng.context_window, eng.prefill_chunk, @errorName(err) }) catch "qwen4 MetalExecutor.init failed";
                 o.host.log(o.host.ctx, 2, Str.of(msg));
                 std.log.err("{s}", .{msg});
-                out_verdict.* = .{ .code = .failed, .why = Str.of(@errorName(err)) };
+                out_verdict.* = if (err == error.MemoryBudgetExceeded or err == error.ArenaOutOfMemory)
+                    .{ .code = .too_large, .why = Str.of(@errorName(err)) }
+                else
+                    .{ .code = .failed, .why = Str.of(@errorName(err)) };
                 return null;
             },
         };
@@ -329,12 +370,13 @@ fn cOpen(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) callconv
 
     const startup = std.fmt.bufPrint(
         &handle.startup_buf,
-        "qwen4 route={s} pack={s} layers={d} ctx={d} conc={d} gpu={s}",
+        "qwen4 route={s} pack={s} layers={d} ctx={d} chunk={d} conc={d} gpu={s}",
         .{
             @tagName(handle.engine.active_route),
             @tagName(handle.engine.cfg.pack_format),
             handle.engine.cfg.num_hidden_layers,
             handle.engine.context_window,
+            handle.engine.prefill_chunk,
             handle.engine.slots.len,
             if (handle.gpu != null) "metal4-kgdag" else "config-only",
         },
@@ -348,7 +390,7 @@ fn cOpen(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) callconv
         .vocab_size = handle.engine.cfg.vocab_size,
         .context_window = handle.engine.context_window,
         .max_concurrent = @intCast(handle.engine.slots.len),
-        .prefill_chunk_size = metal_exec.MAX_PREFILL_CHUNK,
+        .prefill_chunk_size = handle.engine.prefill_chunk,
         .max_draft_tokens = if (handle.engine.cfg.num_nextn_predict_layers > 0) 16 else 0,
         .embedding_dims = handle.engine.cfg.hidden_size,
         .eos = Span(u32).of(handle.eos_buf[0..handle.eos_len]),

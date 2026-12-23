@@ -59,6 +59,7 @@ pub const Engine = struct {
     active_route: route.ActiveRoute,
     summary: routes.types.RouteManifestSummary,
     context_window: u32,
+    prefill_chunk: u32,
     slots: []SlotState,
     ple_ngram: ?ple_hash.NgramHash,
     telemetry: call_telemetry.CallTelemetry = .{},
@@ -111,6 +112,7 @@ pub const Engine = struct {
         }
 
         const active_route = try route.resolveRoute(opts.route, cfg.pack_format);
+        const resolved_chunk = route.resolvePrefillChunk(opts.prefill_chunk, params.context_window);
 
         // Enforce memory budget across ALL concurrent slots, not just 1 slot!
         const per_slot_budget: u64 = if (params.memory_budget_bytes == 0)
@@ -142,6 +144,7 @@ pub const Engine = struct {
             .active_route = active_route,
             .summary = summary,
             .context_window = params.context_window,
+            .prefill_chunk = resolved_chunk,
             .slots = slots,
             .ple_ngram = ple_ng,
         };
