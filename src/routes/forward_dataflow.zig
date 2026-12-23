@@ -306,9 +306,48 @@ pub const DeferredHcWrite = struct {
     h_next: qs.Tensor,
 };
 
+/// Optional HINT4L gate_up unpack (`[E, N, K]` int8) overlapped in two halves (`0..E/2`, `E/2..E`)
+/// with `encodeHcPrefillDown` (Wave 1) and `encodeHcUpMixPrefillFromH` (Wave 3) inside `HC_MLP`.
+/// Caller guarantees `q_out.byteOffset() >= sc.hc_phase_end` so `PHASE_HC` and `q_out` are disjoint.
+pub const OverlapHint4lUnpack = struct {
+    w_pack: qs.Tensor,
+    m_scales: qs.Tensor,
+    q_out: qs.Tensor,
+};
+
+fn encodeHint4lUnpackHalf(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    u: OverlapHint4lUnpack,
+    half: u32,
+) DataflowError!void {
+    const e_tot: i32 = u.w_pack.shape[0];
+    const half_e: i32 = @divExact(e_tot, 2);
+    const n_dim: i32 = u.w_pack.shape[1];
+    const k_half: i32 = u.w_pack.shape[2];
+    const k_dim: u32 = @intCast(k_half * 2);
+    const k_ms: i32 = u.m_scales.shape[2];
+    const w_off: usize = if (half == 0) 0 else @intCast(@as(u64, @intCast(half_e)) * @as(u64, @intCast(n_dim)) * @as(u64, @intCast(k_half)));
+    const m_off: usize = if (half == 0) 0 else @intCast(@as(u64, @intCast(half_e)) * @as(u64, @intCast(n_dim)) * @as(u64, @intCast(k_ms)) * 8);
+    const q_off: usize = if (half == 0) 0 else @intCast(@as(u64, @intCast(half_e)) * @as(u64, @intCast(n_dim)) * @as(u64, k_dim));
+    const w_slice = try viewAs(try u.w_pack.advanceBytes(w_off), &.{ half_e, n_dim, k_half }, .uint8);
+    const m_slice = try viewAs(try u.m_scales.advanceBytes(m_off), &.{ half_e, n_dim, k_ms }, .uint64);
+    const q_slice = try viewAs(try u.q_out.advanceBytes(q_off), &.{ half_e, n_dim, @intCast(k_dim) }, .int8);
+    _ = try qwen4_model.dispatch.encodeHint4lUnpackG16U64(dev, cache, enc, .{
+        .w_pack = w_slice,
+        .m_scales = m_slice,
+        .q_out = q_slice,
+        .total_rows = @intCast(@as(i64, half_e) * @as(i64, n_dim)),
+        .k_dim = k_dim,
+    });
+}
+
 /// Fused Hyper-Connection read with optional deferred `hcWrite` using `turbonax_hc` (`#47`):
 /// - Decode/verify (`1 <= M <= 8`): `encodeHcL1Fast` -> `encodeHcL2U2v` (2 launches)
 /// - Prefill (`M > 8`): `encodeHcPrefillDown` -> `encodeHcSiluQuantRfPart` -> `encodeHcUpMixPrefillFromH` (3 launches)
+///   When `overlap_gu` is supplied on prefill, splits HINT4L `gate_up` unpack across Wave 1 & Wave 3
+///   and returns `true`; otherwise returns `false`.
 /// - Falls back to generic `encodeHcWrite` + `encodeHcRead` for `routes/oq4e` or non-(4, 2048, 256) test geometry.
 pub fn encodeHcReadFused(
     dev: qs.Device,
@@ -321,7 +360,8 @@ pub fn encodeHcReadFused(
     inj_out: ?qs.Tensor,
     deferred: ?DeferredHcWrite,
     sc: HcScratch,
-) DataflowError!void {
+    overlap_gu: ?OverlapHint4lUnpack,
+) DataflowError!bool {
     const m_u32: u32 = @intCast(h_stream.shape[0]);
     const hc_cnt: u32 = @intCast(h_stream.shape[1]);
     const h_dim: u32 = @intCast(h_stream.shape[2]);
@@ -361,13 +401,17 @@ pub fn encodeHcReadFused(
             .inj = inj_out,
         });
         enc.memoryBarrierBuffers();
-        return;
+        return false;
     }
 
     if (weights_ok and m_u32 > turbonax_hc.graphs.SUPPORTED_L2_MAX_BM and
         sc.inv_rms_f32 != null and sc.down_part_f16 != null and sc.act_q_i8 != null and sc.act_s_f32 != null and
         (deferred == null or inj_out != null))
     {
+        const do_split_gu = if (overlap_gu) |u|
+            (u.w_pack.ndim == 3 and u.m_scales.ndim == 3 and u.w_pack.shape[0] >= 2 and @rem(u.w_pack.shape[0], 2) == 0)
+        else
+            false;
         _ = try turbonax_hc.encodeHcPrefillDown(dev, cache, enc, .{
             .h_in = h_stream,
             .norm_w = hc.hc_norm,
@@ -381,6 +425,7 @@ pub fn encodeHcReadFused(
             .down_part = sc.down_part_f16.?,
             .inj_part = if (inj_out != null) sc.inj_part_pf_f32.? else null,
         });
+        if (do_split_gu) try encodeHint4lUnpackHalf(dev, cache, enc, overlap_gu.?, 0);
         enc.memoryBarrierBuffers();
         _ = try turbonax_hc.encodeHcSiluQuantRfPart(dev, cache, enc, .{
             .down_part = sc.down_part_f16.?,
@@ -401,8 +446,9 @@ pub fn encodeHcReadFused(
             .mixed = mixed_out,
             .variant = if (m_u32 >= 64) .bn128_swz1 else .bn32_swz0,
         });
+        if (do_split_gu) try encodeHint4lUnpackHalf(dev, cache, enc, overlap_gu.?, 1);
         enc.memoryBarrierBuffers();
-        return;
+        return do_split_gu;
     }
 
     // Generic fallback (`routes/oq4e` or non-(4, 2048, 256) synthetic tests).
@@ -412,6 +458,7 @@ pub fn encodeHcReadFused(
         h_use = d.h_next;
     }
     try encodeHcRead(dev, cache, enc, h_use, hc, eps, mixed_out, inj_out, sc);
+    return false;
 }
 
 /// Fast-path weight/device capabilities inferred from `LoadedQwen4Weights` so `BufferPlan`
@@ -423,6 +470,7 @@ pub const FastWeightCaps = struct {
     hint8_o_proj: bool = false,
     joined_shared_gu: bool = false,
     coop_moe: bool = false,
+    transient_hint4l_unpack: bool = false,
     nax_qsa: bool = false,
 
     pub const all_fast: FastWeightCaps = .{
@@ -432,6 +480,7 @@ pub const FastWeightCaps = struct {
         .hint8_o_proj = true,
         .joined_shared_gu = true,
         .coop_moe = true,
+        .transient_hint4l_unpack = false,
         .nax_qsa = true,
     };
 
@@ -447,6 +496,7 @@ pub const FastWeightCaps = struct {
             .hint8_o_proj = true,
             .joined_shared_gu = weights.layers.len > 0,
             .coop_moe = weights.layers.len > 0,
+            .transient_hint4l_unpack = false,
             .nax_qsa = supports_nax,
         };
         for (weights.layers) |lw| {
@@ -472,7 +522,13 @@ pub const FastWeightCaps = struct {
 
             const moe_ok = switch (lw.moe.experts) {
                 .hint8 => |e| e.gu_s_enb != null and e.dn_s_enb != null,
-                .hint4l => |e| e.gu_w_i8 != null and e.gu_s_enb != null and e.dn_w_i8 != null and e.dn_s_enb != null,
+                .hint4l => |e| blk_h4: {
+                    const has_scales = e.gu_s_enb != null and e.dn_s_enb != null;
+                    if (has_scales and (e.gu_w_i8 == null or e.dn_w_i8 == null)) {
+                        caps.transient_hint4l_unpack = true;
+                    }
+                    break :blk_h4 has_scales;
+                },
                 else => false,
             };
             if (!moe_ok) caps.coop_moe = false;
@@ -525,6 +581,11 @@ fn selectQsaPackedPolicy(m: u32, nb: u32) turbonax_qsa.SelectPackedPolicy {
     if (nb <= 8192) return .f16_t512_k512_d8;
     return .f16_t512_k512_d11;
 }
+
+/// Minimum token count for transient per-layer HINT4L -> INT8 unpack (`MLX_SERVE_QWEN4_H4L_UNPACK_MIN_M=512`).
+/// Below 512 tokens, packed 4-bit HINT4L decode (`M <= 3`) or direct 4-bit HINT4L NAX MoE (`4 <= M < 512`)
+/// avoids unpacking all 256 experts x 40 layers (~30.72 GiB writes) on short prompts like `s66`.
+pub const HINT4L_UNPACK_MIN_M: u32 = 512;
 
 fn hasCoopB256Moe(active_route: route.ActiveRoute, tokens_in_step: u32, cfg: config.Config) bool {
     return active_route == .hint8 and
@@ -592,6 +653,7 @@ pub const StepScratchTensors = struct {
     ones_lr: ?qs.Tensor,
     two_s: ?qs.Tensor,
     hc_sc: HcScratch,
+    hc_phase_end: usize,
     gdn_qkv: ?qs.Tensor,
     gdn_z: ?qs.Tensor,
     gdn_a: ?qs.Tensor,
@@ -685,6 +747,8 @@ pub const StepScratchTensors = struct {
     coop_tg_cnt: ?qs.Tensor,
     coop_tg_base: ?qs.Tensor,
     coop_sg_off: ?qs.Tensor,
+    moe_h4l_gu_i8: ?qs.Tensor,
+    moe_h4l_dn_i8: ?qs.Tensor,
     det5_ovf_idx: ?qs.Tensor,
     det5_ovf_val: ?qs.Tensor,
     det5_ovf_cnt: ?qs.Tensor,
@@ -840,6 +904,8 @@ pub const StepScratchPlan = struct {
     coop_tg_cnt: usize,
     coop_tg_base: usize,
     coop_sg_off: usize,
+    moe_h4l_gu_i8: usize,
+    moe_h4l_dn_i8: usize,
     det5_ovf_idx: usize,
     det5_ovf_val: usize,
     det5_ovf_cnt: usize,
@@ -894,6 +960,14 @@ pub const StepScratchPlan = struct {
         const attn_mhd: ?qs.Tensor = attn_q_norm;
         const attn_sig_g: ?qs.Tensor = if (attn_q_raw) |qr| try viewAs(qr, &.{ self.m, q_tot }, .bfloat16) else null;
         const attn_gated: ?qs.Tensor = if (attn_q_rot) |qt| try viewAs(qt, &.{ self.m, q_tot }, .bfloat16) else null;
+        var hc_phase_end: usize = 0;
+        for (self.plan.slots[0..self.plan.len], 0..) |spec_s, idx_s| {
+            if (!spec_s.enabled or spec_s.phase != PHASE_HC) continue;
+            if (slots[idx_s]) |t| {
+                const end_b = t.byteOffset() + @as(usize, @intCast(t.nbytes()));
+                if (end_b > hc_phase_end) hc_phase_end = end_b;
+            }
+        }
         return .{
             .h_a = slots[self.h_a].?,
             .h_b = slots[self.h_b].?,
@@ -933,6 +1007,7 @@ pub const StepScratchPlan = struct {
                 .act_q_i8 = slots[self.hc_act_q_i8],
                 .act_s_f32 = slots[self.hc_act_s_f32],
             },
+            .hc_phase_end = hc_phase_end,
             .gdn_qkv = slots[self.gdn_qkv],
             .gdn_z = slots[self.gdn_z],
             .gdn_a = slots[self.gdn_a],
@@ -1026,6 +1101,8 @@ pub const StepScratchPlan = struct {
             .coop_tg_cnt = slots[self.coop_tg_cnt],
             .coop_tg_base = slots[self.coop_tg_base],
             .coop_sg_off = slots[self.coop_sg_off],
+            .moe_h4l_gu_i8 = slots[self.moe_h4l_gu_i8],
+            .moe_h4l_dn_i8 = slots[self.moe_h4l_dn_i8],
             .det5_ovf_idx = slots[self.det5_ovf_idx],
             .det5_ovf_val = slots[self.det5_ovf_val],
             .det5_ovf_cnt = slots[self.det5_ovf_cnt],
@@ -1139,7 +1216,8 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         spec.tokens_in_step <= turbonax_nax_int8.moe_dense_stage1.MAX_M and
         spec.cfg.hidden_size == turbonax_nax_int8.moe_dense_stage1.K_DIM and
         spec.sh_inter == turbonax_nax_int8.moe_dense_stage1.INTER_DIM;
-    const has_coop = hasCoopB256Moe(spec.active_route, spec.tokens_in_step, spec.cfg);
+    const has_coop = hasCoopB256Moe(spec.active_route, spec.tokens_in_step, spec.cfg) and
+        (!spec.fast_caps.transient_hint4l_unpack or spec.tokens_in_step >= HINT4L_UNPACK_MIN_M);
     const fast_coop = has_coop and spec.fast_caps.coop_moe;
     const need_legacy_moe = !fast_coop;
 
@@ -1310,6 +1388,11 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const coop_tg_cnt = plan.addInPhase("coop_tg_cnt", &.{@intCast(turbonax_nax_int8.prefill_route_sort.B256_NTG * turbonax_nax_int8.prefill_route_sort.E_DIM)}, .uint32, has_coop_multi, PHASE_MOE) catch unreachable;
     const coop_tg_base = plan.addInPhase("coop_tg_base", &.{@intCast(turbonax_nax_int8.prefill_route_sort.B256_NTG * turbonax_nax_int8.prefill_route_sort.E_DIM)}, .uint32, has_coop_multi, PHASE_MOE) catch unreachable;
     const coop_sg_off = plan.addInPhase("coop_sg_off", &.{@intCast(turbonax_nax_int8.prefill_route_sort.B256_NTG * turbonax_nax_int8.prefill_route_sort.B256_NSG * turbonax_nax_int8.prefill_route_sort.E_DIM)}, .uint32, has_coop_multi, PHASE_MOE) catch unreachable;
+    const need_transient_h4l = has_coop and spec.fast_caps.transient_hint4l_unpack;
+    // Place `moe_h4l_dn_i8` (256 MiB) + `det5_*` + `sh_*` BEFORE `moe_h4l_gu_i8` (512 MiB) so
+    // `moe_h4l_gu_i8.byteOffset() >= hc_phase_end` (~42 MiB max) at every M >= 512, allowing
+    // split-2 `gu` unpack to overlap `HC_MLP` with zero aliasing and 0 extra scratch bytes.
+    const moe_h4l_dn_i8 = plan.addInPhase("moe_h4l_dn_i8", &.{ @intCast(spec.cfg.num_experts), h, i_moe }, .int8, need_transient_h4l, PHASE_MOE) catch unreachable;
     const det5_ovf_idx = plan.addInPhase("det5_ovf_idx", &.{@intCast(turbonax_nax_int8.moe_det5_finalize.DET5_MAX_OVF)}, .uint32, has_coop, PHASE_MOE) catch unreachable;
     const det5_ovf_val = plan.addInPhase("det5_ovf_val", &.{@intCast(turbonax_nax_int8.moe_det5_finalize.DET5_MAX_OVF)}, .int32, has_coop, PHASE_MOE) catch unreachable;
     const det5_ovf_cnt = plan.addInPhase("det5_ovf_cnt", &.{1}, .uint32, has_coop, PHASE_MOE) catch unreachable;
@@ -1324,6 +1407,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const sg_sig_bf16 = plan.addInPhase("sg_sig_bf16", &.{m}, .bfloat16, need_legacy_moe, PHASE_MOE) catch unreachable;
     const sg_sig_f32 = plan.addInPhase("sg_sig_f32", &.{m}, .float32, need_legacy_moe, PHASE_MOE) catch unreachable;
     const sh_gated = plan.addInPhase("sh_gated", &.{ m, h }, .bfloat16, need_legacy_moe, PHASE_MOE) catch unreachable;
+    const moe_h4l_gu_i8 = plan.addInPhase("moe_h4l_gu_i8", &.{ @intCast(spec.cfg.num_experts), i_moe * 2, h }, .int8, need_transient_h4l, PHASE_MOE) catch unreachable;
 
     return .{
         .plan = plan,
@@ -1452,6 +1536,8 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .coop_tg_cnt = coop_tg_cnt,
         .coop_tg_base = coop_tg_base,
         .coop_sg_off = coop_sg_off,
+        .moe_h4l_gu_i8 = moe_h4l_gu_i8,
+        .moe_h4l_dn_i8 = moe_h4l_dn_i8,
         .det5_ovf_idx = det5_ovf_idx,
         .det5_ovf_val = det5_ovf_val,
         .det5_ovf_cnt = det5_ovf_cnt,
@@ -1573,7 +1659,11 @@ pub fn computeExecutorScratchBytesWithCaps(
     verify8_spec.regime = .tree_verify;
     verify8_spec.tokens_in_step = @min(max_step_tokens, 8);
     const verify8_bytes = exactStepScratchBytes(verify8_spec);
-    const peak_bytes = @max(@max(prefill_bytes, verify_bytes), @max(decode_bytes, verify8_bytes));
+    var sub_unpack_spec = base_spec;
+    sub_unpack_spec.regime = .prefill;
+    sub_unpack_spec.tokens_in_step = @min(max_prefill_chunk, HINT4L_UNPACK_MIN_M - 1);
+    const sub_unpack_bytes = exactStepScratchBytes(sub_unpack_spec);
+    const peak_bytes = @max(@max(prefill_bytes, verify_bytes), @max(@max(decode_bytes, verify8_bytes), sub_unpack_bytes));
     return alignUp4096(peak_bytes + 16 * 1024 * 1024);
 }
 
@@ -2046,7 +2136,7 @@ pub fn executeForwardStep(
             .prev_inj = inj_cur,
             .h_next = h_nxt,
         } else null;
-        try encodeHcReadFused(dev, pcache, enc, h_cur, lw.hc_attn, cfg.rms_norm_eps, mixed, inj_nxt, pre_attn_def, hc_sc);
+        _ = try encodeHcReadFused(dev, pcache, enc, h_cur, lw.hc_attn, cfg.rms_norm_eps, mixed, inj_nxt, pre_attn_def, hc_sc, null);
         if (deferred_write) {
             std.mem.swap(qs.Tensor, &h_cur, &h_nxt);
             deferred_write = false;
@@ -2872,12 +2962,37 @@ pub fn executeForwardStep(
             full_idx += 1;
         }
 
-        // 3 & 4. Fused post-attention HC write + pre-MLP HC read (`turbonax_hc` deferred write)
-        try encodeHcReadFused(dev, pcache, enc, h_cur, lw.hc_mlp, cfg.rms_norm_eps, mixed, inj_nxt, .{
+        // Check if this layer uses transient per-layer HINT4L -> INT8 unpack (`M >= HINT4L_UNPACK_MIN_M=512`,
+        // matching plugin `MLX_SERVE_QWEN4_H4L_UNPACK_MIN_M=512`). Below 512 tokens, packed 4-bit HINT4L
+        // decode (`M <= 3`) or direct 4-bit HINT4L NAX MoE (`4 <= M < 512`) runs with zero unpack.
+        const transient_h4l = switch (lw.moe.experts) {
+            .hint4l => |e| if ((e.gu_w_i8 == null or e.dn_w_i8 == null) and
+                m_u32 >= HINT4L_UNPACK_MIN_M and
+                e.gu_s_enb != null and e.dn_s_enb != null and
+                sc.moe_h4l_gu_i8 != null and sc.moe_h4l_dn_i8 != null and
+                sc.coop_tiles != null and hasCoopB256Moe(active_route, m_u32, cfg) and
+                r_scores.dtype == .bfloat16 and r_sg.dtype == .bfloat16 and
+                lin_sc_h.quant_i8 != null and lin_sc_h.quant_s != null)
+                e
+            else
+                null,
+            else => null,
+        };
+        const hc_overlap_gu: ?OverlapHint4lUnpack = if (transient_h4l) |e|
+            if (sc.moe_h4l_gu_i8.?.byteOffset() >= sc.hc_phase_end)
+                .{ .w_pack = e.gu_w, .m_scales = e.gu_m, .q_out = sc.moe_h4l_gu_i8.? }
+            else
+                null
+        else
+            null;
+
+        // 3 & 4. Fused post-attention HC write + pre-MLP HC read (`turbonax_hc` deferred write),
+        // overlapping split-2 `V4=3` HINT4L `gate_up` unpack across Wave 1 (`hc_l1`) & Wave 3 (`hc_l2_up`).
+        const gu_unpacked_in_hc = try encodeHcReadFused(dev, pcache, enc, h_cur, lw.hc_mlp, cfg.rms_norm_eps, mixed, inj_nxt, .{
             .prev_out = br_out,
             .prev_inj = inj_cur,
             .h_next = h_nxt,
-        }, hc_sc);
+        }, hc_sc, hc_overlap_gu);
         telemetry.record(.hc_mix);
         std.mem.swap(qs.Tensor, &h_cur, &h_nxt);
         std.mem.swap(qs.Tensor, &inj_cur, &inj_nxt);
@@ -3058,6 +3173,18 @@ pub fn executeForwardStep(
                 try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, lw.moe.shared_gate, sh_g.?, &moe_cache, lin_sc_h);
                 try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, lw.moe.shared_up, sh_u.?, &moe_cache, lin_sc_h);
             }
+            if (transient_h4l) |e| {
+                if (!gu_unpacked_in_hc) {
+                    // Fallback when `encodeHcReadFused` did not overlap split-2 `gu` unpack.
+                    _ = try qwen4_model.dispatch.encodeHint4lUnpackG16U64(dev, pcache, enc, .{
+                        .w_pack = e.gu_w,
+                        .m_scales = e.gu_m,
+                        .q_out = sc.moe_h4l_gu_i8.?,
+                        .total_rows = @intCast(@as(i64, e.gu_w.shape[0]) * @as(i64, e.gu_w.shape[1])),
+                        .k_dim = @intCast(e.gu_w.shape[2] * 2),
+                    });
+                }
+            }
             enc.memoryBarrierBuffers();
         } else {
             if (use_dense_stage1_shared) {
@@ -3098,6 +3225,17 @@ pub fn executeForwardStep(
                 try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, lw.moe.shared_gate, sh_g.?, &moe_cache, lin_sc_h);
                 try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, lw.moe.shared_up, sh_u.?, &moe_cache, lin_sc_h);
             }
+            if (transient_h4l) |e| {
+                if (!gu_unpacked_in_hc) {
+                    _ = try qwen4_model.dispatch.encodeHint4lUnpackG16U64(dev, pcache, enc, .{
+                        .w_pack = e.gu_w,
+                        .m_scales = e.gu_m,
+                        .q_out = sc.moe_h4l_gu_i8.?,
+                        .total_rows = @intCast(@as(i64, e.gu_w.shape[0]) * @as(i64, e.gu_w.shape[1])),
+                        .k_dim = @intCast(e.gu_w.shape[2] * 2),
+                    });
+                }
+            }
             enc.memoryBarrierBuffers();
         }
 
@@ -3117,6 +3255,14 @@ pub fn executeForwardStep(
                 .hint4l => |e| {
                     if (e.gu_w_i8 != null and e.gu_s_enb != null and e.dn_w_i8 != null and e.dn_s_enb != null) {
                         break :blk_cw .{ .w_gu = e.gu_w_i8.?, .ws_gu = e.gu_s_enb.?, .w_dn = e.dn_w_i8.?, .ws_dn = e.dn_s_enb.? };
+                    }
+                    if (transient_h4l != null) {
+                        break :blk_cw .{
+                            .w_gu = sc.moe_h4l_gu_i8.?,
+                            .ws_gu = e.gu_s_enb.?,
+                            .w_dn = sc.moe_h4l_dn_i8.?,
+                            .ws_dn = e.dn_s_enb.?,
+                        };
                     }
                     break :blk_cw null;
                 },
@@ -3206,6 +3352,16 @@ pub fn executeForwardStep(
                 .rmap = rmap,
                 .act_sw = moe_mid,
             });
+            if (transient_h4l) |e| {
+                // Overlaps DRAM-bound HINT4L down_proj unpack (256 MiB) with compute-bound Coop Stage 1 (~2.5 ms).
+                _ = try qwen4_model.dispatch.encodeHint4lUnpackG16U64(dev, pcache, enc, .{
+                    .w_pack = e.dn_w,
+                    .m_scales = e.dn_m,
+                    .q_out = sc.moe_h4l_dn_i8.?,
+                    .total_rows = @intCast(@as(i64, e.dn_w.shape[0]) * @as(i64, e.dn_w.shape[1])),
+                    .k_dim = @intCast(e.dn_w.shape[2] * 2),
+                });
+            }
             telemetry.record(.moe_stage1);
             enc.memoryBarrierBuffers();
 
@@ -3289,7 +3445,7 @@ pub fn executeForwardStep(
         const sg_sig_bf16_t = sg_sig_bf16.?;
         const sg_sig_f32_t = sg_sig_f32.?;
         const sh_gated_t = sh_gated.?;
-        // Route sort AND shared-expert SiLU*mul run concurrently (disjoint buffers).
+        // Route sort AND shared-expert (L129 prequant -> `shared_down`, else SiLU*mul) run concurrently (disjoint buffers).
         _ = try qwen4_model.dispatch.encodeMoeRouteSort(dev, pcache, enc, .{
             .r_inds = r_inds,
             .r_scores = r_scores,
@@ -3300,17 +3456,17 @@ pub fn executeForwardStep(
             .topk = topk,
             .num_experts = num_e,
         });
-        if (!sh_prequant) try qs.ops.elemwiseBf16(dev, pcache, enc, sh_g.?, sh_u.?, sh_act.?, .silu_mul);
-        enc.memoryBarrierBuffers();
-
         if (sh_prequant) {
             var sh_cache: linear_dispatch.ActCache = .{ .x_q = lin_sc_sh.quant_i8.?, .x_s = lin_sc_sh.quant_s.? };
             try linear_dispatch.encodeLinear(dev, pcache, enc, lin_sc_sh.quant_i8.?, lw.moe.shared_down, sh_down, &sh_cache, lin_sc_sh);
+            enc.memoryBarrierBuffers();
         } else {
+            try qs.ops.elemwiseBf16(dev, pcache, enc, sh_g.?, sh_u.?, sh_act.?, .silu_mul);
+            enc.memoryBarrierBuffers();
             var sh_cache: linear_dispatch.ActCache = .{};
             try linear_dispatch.encodeLinear(dev, pcache, enc, sh_act.?, lw.moe.shared_down, sh_down, &sh_cache, lin_sc_sh);
+            enc.memoryBarrierBuffers();
         }
-        enc.memoryBarrierBuffers();
 
         // Routed experts (Stage 1 + SwiGLU + Stage 2 + shared-gate merge -> br_out)
         const max_m_tiles: u32 = @max((m_u32 + 31) / 32, 1);
@@ -3523,7 +3679,7 @@ pub fn executeForwardStep(
             .prev_inj = inj_final,
             .h_next = h_final_nxt,
         } else null;
-        try encodeHcReadFused(dev, pcache, enc, h_final, weights.final_mixer, cfg.rms_norm_eps, mix_final, null, final_def, hc_final);
+        _ = try encodeHcReadFused(dev, pcache, enc, h_final, weights.final_mixer, cfg.rms_norm_eps, mix_final, null, final_def, hc_final, null);
         var lm_cache: linear_dispatch.ActCache = .{};
         const dst_logits = try viewAs(slot_state.logits_f32, &.{ lm_rows, vocab }, .float32);
         const lm_direct_f32 = weights.lm_head == .hint8 and

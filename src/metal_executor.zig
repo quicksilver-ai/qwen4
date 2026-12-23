@@ -15,7 +15,6 @@ const Allocator = std.mem.Allocator;
 const qs = @import("quicksilver");
 const turbonax = @import("turbonax");
 const turbonax_quant = @import("turbonax_quant");
-const qwen4_model = @import("qwen4_model");
 
 const config = @import("config.zig");
 const route = @import("route.zig");
@@ -317,7 +316,6 @@ pub const MetalExecutor = struct {
     max_concurrent: u32,
     ctx: qs.Context,
     weights_arena: qs.Arena,
-    hint4l_i8_arena: ?qs.Arena = null,
     ple_arena: ?qs.Arena = null,
     state_arena: qs.Arena,
     scratch_arena: qs.Arena,
@@ -388,68 +386,11 @@ pub const MetalExecutor = struct {
         errdefer weights.deinit();
         const t_after_weights = gpu_step.monotonicNowNs();
 
-        // Load-time GPU unpack of `.hint4l` MoE expert weights -> resident INT8 (`gu_w_i8`, `dn_w_i8`)
-        // so prefill runs `#52` Coop B256 Stage 1 + Stage 2 with 0.0 ms unpack overhead per request.
-        // Enabled when the device has >= 64 GiB recommended working set (e.g. M5 Ultra 512 GiB) or
-        // the unpacked footprint is <= 64 MiB (compact test fixtures), while honoring `memory_budget_bytes`.
-        var hint4l_i8_arena_opt: ?qs.Arena = null;
-        errdefer if (hint4l_i8_arena_opt) |*ha| ha.deinit();
-        if (active_route == .hint8 and cfg.hidden_size == 2048 and cfg.moe_intermediate_size == 512 and cfg.num_experts == 256) {
-            var unpack_bytes: u64 = 0;
-            for (weights.layers) |lw| {
-                switch (lw.moe.experts) {
-                    .hint4l => |e| {
-                        unpack_bytes += alignUp(@as(u64, @intCast(e.gu_w.shape[0])) * @as(u64, @intCast(e.gu_w.shape[1])) * @as(u64, @intCast(e.gu_w.shape[2])) * 2, 4096);
-                        unpack_bytes += alignUp(@as(u64, @intCast(e.dn_w.shape[0])) * @as(u64, @intCast(e.dn_w.shape[1])) * @as(u64, @intCast(e.dn_w.shape[2])) * 2, 4096);
-                    },
-                    else => {},
-                }
-            }
-            const allow_unpack = unpack_bytes > 0 and
-                (ctx.dev.info.recommended_working_set_bytes >= 64 * 1024 * 1024 * 1024 or unpack_bytes <= 64 * 1024 * 1024) and
-                (memory_budget_bytes == 0 or w_arena_bytes + unpack_bytes + 8 * 1024 * 1024 * 1024 <= memory_budget_bytes);
-            if (allow_unpack) {
-                var ha = try ctx.createArena(@intCast(alignUp(unpack_bytes + 4 * 1024 * 1024, 4096)));
-                errdefer ha.deinit();
-                var up_cb = try ctx.beginCommandBuffer(false);
-                errdefer up_cb.release();
-                var up_enc = try up_cb.beginComputeConcurrent();
-                for (weights.layers) |*lw| {
-                    switch (lw.moe.experts) {
-                        .hint4l => |*e| {
-                            const e_dim = e.gu_w.shape[0];
-                            const gu_n = e.gu_w.shape[1];
-                            const gu_k = e.gu_w.shape[2] * 2;
-                            const dn_n = e.dn_w.shape[1];
-                            const dn_k = e.dn_w.shape[2] * 2;
-                            const gu_i8 = try ha.allocTensor(&.{ e_dim, gu_n, gu_k }, .int8);
-                            const dn_i8 = try ha.allocTensor(&.{ e_dim, dn_n, dn_k }, .int8);
-                            _ = try qwen4_model.dispatch.encodeHint4lUnpackG16U64(ctx.dev, &ctx.pipelines, &up_enc, .{
-                                .w_pack = e.gu_w,
-                                .m_scales = e.gu_m,
-                                .q_out = gu_i8,
-                                .total_rows = @intCast(@as(i64, e_dim) * @as(i64, gu_n)),
-                                .k_dim = @intCast(gu_k),
-                            });
-                            _ = try qwen4_model.dispatch.encodeHint4lUnpackG16U64(ctx.dev, &ctx.pipelines, &up_enc, .{
-                                .w_pack = e.dn_w,
-                                .m_scales = e.dn_m,
-                                .q_out = dn_i8,
-                                .total_rows = @intCast(@as(i64, e_dim) * @as(i64, dn_n)),
-                                .k_dim = @intCast(dn_k),
-                            });
-                            e.gu_w_i8 = gu_i8;
-                            e.dn_w_i8 = dn_i8;
-                            weights.resident_bytes += gu_i8.nbytes() + dn_i8.nbytes();
-                        },
-                        else => {},
-                    }
-                }
-                up_enc.end();
-                _ = try up_cb.commitAndWait();
-                hint4l_i8_arena_opt = ha;
-            }
-        }
+        // Arm B: `.hint4l` experts stay packed in `weights_arena` (`gu_w_i8 = null, dn_w_i8 = null`,
+        // saving 30.0 GiB resident RAM and ~748 ms load time on 40L Qwen4-35B); prefill unpacks each
+        // layer transiently into overlaid `PHASE_MOE` scratch (`512 + 256 MiB <= PHASE_PLE`, 0 extra bytes)
+        // overlapped with Router+L129 (`gu`) and Coop Stage 1 (`dn`). Decode (`turbonax#54`) reads packed
+        // HINT4L directly.
 
         // Load-time GPU pre-quantization of MoE routers & H=256 rotation of shared_expert_gate
         // via `#49` `turbonax_quant` (1 startup CB, ~2 ms) for `#45` `encodeMoeRouterTopkGatePrefillI8`.
@@ -648,8 +589,7 @@ pub const MetalExecutor = struct {
             fast_caps,
         );
         const ple_arena_bytes: u64 = if (ple_arena_opt) |pa| pa.capacity() else 0;
-        const hint4l_i8_bytes: u64 = if (hint4l_i8_arena_opt) |ha| ha.capacity() else 0;
-        const total_gpu_bytes: u64 = w_arena_bytes + hint4l_i8_bytes + ple_arena_bytes + total_state_bytes + scratch_bytes;
+        const total_gpu_bytes: u64 = w_arena_bytes + ple_arena_bytes + total_state_bytes + scratch_bytes;
         if (memory_budget_bytes > 0 and total_gpu_bytes > memory_budget_bytes) {
             std.log.err(
                 "qwen4: memory budget exceeded for ctx={d} chunk={d}: needed={d} bytes (weights={d} ple={d} state={d} scratch={d}) > budget={d} bytes",
@@ -697,6 +637,10 @@ pub const MetalExecutor = struct {
         decode_spec.regime = .decode_batch;
         decode_spec.tokens_in_step = 1;
         _ = try forward_dataflow.dryRunVerifyScratch(&scratch_arena, decode_spec);
+        var sub_unpack_spec = prefill_spec;
+        sub_unpack_spec.regime = .prefill;
+        sub_unpack_spec.tokens_in_step = @min(resolved_chunk, forward_dataflow.HINT4L_UNPACK_MIN_M - 1);
+        _ = try forward_dataflow.dryRunVerifyScratch(&scratch_arena, sub_unpack_spec);
 
         var state_sink: StateArenaSink = .{ .load = &state_arena };
         const slot_states = try buildSlotStatesWithSink(allocator, &state_sink, state_spec);
@@ -770,7 +714,6 @@ pub const MetalExecutor = struct {
             .max_concurrent = max_concurrent,
             .ctx = ctx,
             .weights_arena = weights_arena,
-            .hint4l_i8_arena = hint4l_i8_arena_opt,
             .ple_arena = ple_arena_opt,
             .state_arena = state_arena,
             .scratch_arena = scratch_arena,
@@ -798,7 +741,6 @@ pub const MetalExecutor = struct {
         self.scratch_arena.deinit();
         self.state_arena.deinit();
         if (self.ple_arena) |*pa| pa.deinit();
-        if (self.hint4l_i8_arena) |*ha| ha.deinit();
         self.weights_arena.deinit();
         self.ctx.deinit();
     }
@@ -1423,9 +1365,14 @@ test "metal_executor: real 40-layer Qwen4-35B-A3B-HINT4L arena plan (weights + s
     try testing.expect(planned_st > 700 * 1024 * 1024);
 
     // 3. Scratch arena plan for real ctx=32768, chunk=18432 (prefill + verify + decode):
+    //    Verify Arm B transient HINT4L unpack (512 MiB gu + 256 MiB dn inside PHASE_MOE) adds 0 bytes!
     const planned_sc = forward_dataflow.computeExecutorScratchBytesWithCaps(cfg, .hint8, 32768, 18432, MAX_STEP_TOKENS, 32, 16, 128, 512, 2048, 6, true, 16, forward_dataflow.FastWeightCaps.all_fast);
+    var arm_b_caps = forward_dataflow.FastWeightCaps.all_fast;
+    arm_b_caps.transient_hint4l_unpack = true;
+    const planned_sc_b = forward_dataflow.computeExecutorScratchBytesWithCaps(cfg, .hint8, 32768, 18432, MAX_STEP_TOKENS, 32, 16, 128, 512, 2048, 6, true, 16, arm_b_caps);
     try testing.expect(planned_sc > 0);
     try testing.expect(planned_sc < 2200 * 1024 * 1024);
+    try testing.expectEqual(planned_sc, planned_sc_b);
 
     // Live Metal exact-byte lockstep check on `state_arena` (allocates exact `alignUp(planned_st, 4096)` with 0 slack!).
     if (qs.Context.init(alloc)) |ctx_val| {
@@ -1451,6 +1398,42 @@ test "metal_executor: real 40-layer Qwen4-35B-A3B-HINT4L arena plan (weights + s
             alloc.free(slots);
         }
         try testing.expectEqual(planned_st, @as(u64, st_arena.offset));
+
+        // Verify Arm B+ M<512 no-unpack gate (M=67, M=511) AND M>=512 non-aliasing HC_MLP overlap (M=512, M=18432).
+        var sc_arena = try ctx.createArena(@intCast(planned_sc_b));
+        defer sc_arena.deinit();
+        for ([_]u32{ 67, 511, 512, 18432 }) |test_m| {
+            try sc_arena.reset();
+            const sp = forward_dataflow.buildScratchBufferPlan(.{
+                .cfg = cfg,
+                .active_route = .hint8,
+                .regime = .prefill,
+                .tokens_in_step = test_m,
+                .qsa_nb = 8192,
+                .gdn_hv = 32,
+                .gdn_hk = 16,
+                .gdn_dk = 128,
+                .sh_inter = 512,
+                .ple_emb_dim = 2048,
+                .ple_k_size = 6,
+                .has_ple = true,
+                .ple_n_heads = 16,
+                .ple_ngram_size = 6,
+                .emit_logits = true,
+                .fast_caps = arm_b_caps,
+            });
+            const sc = try sp.allocTensors(&sc_arena);
+            if (test_m < forward_dataflow.HINT4L_UNPACK_MIN_M) {
+                try testing.expect(sc.moe_h4l_gu_i8 == null);
+                try testing.expect(sc.moe_h4l_dn_i8 == null);
+                try testing.expect(sc.coop_tiles == null);
+                try testing.expect(sc.moe_y1 != null);
+            } else {
+                try testing.expect(sc.moe_h4l_gu_i8 != null);
+                try testing.expect(sc.moe_h4l_dn_i8 != null);
+                try testing.expect(sc.moe_h4l_gu_i8.?.byteOffset() >= sc.hc_phase_end);
+            }
+        }
     } else |_| {}
 
     std.debug.print(

@@ -498,12 +498,12 @@ fn buildSyntheticWeights(
             .gu_m = try arena.allocTensor(&.{ E, 2 * IMOE, @divExact(H, 256) }, .uint64),
             .gu_s = try arena.allocTensor(&.{ E, @divExact(H, 256), 2 * IMOE }, .float32),
             .gu_s_enb = if (v.joined) try arena.allocTensor(&.{ E, 2 * IMOE, @divExact(H, 256) }, .float32) else null,
-            .gu_w_i8 = if (v.joined) try arena.allocTensor(&.{ E, 2 * IMOE, H }, .int8) else null,
+            .gu_w_i8 = null,
             .dn_w = try arena.allocTensor(&.{ E, H, @divExact(IMOE, 2) }, .uint8),
             .dn_m = try arena.allocTensor(&.{ E, H, @divExact(IMOE, 256) }, .uint64),
             .dn_s = try arena.allocTensor(&.{ E, @divExact(IMOE, 256), H }, .float32),
             .dn_s_enb = if (v.joined) try arena.allocTensor(&.{ E, H, @divExact(IMOE, 256) }, .float32) else null,
-            .dn_w_i8 = if (v.joined) try arena.allocTensor(&.{ E, H, IMOE }, .int8) else null,
+            .dn_w_i8 = null,
         } },
         .hint8 => .{ .hint8 = .{
             .gu_w = try arena.allocTensor(&.{ E, 2 * IMOE, H }, .int8),
@@ -716,7 +716,14 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         var max_kv_pos: u32 = 0;
         for (v.kv_positions) |kp| max_kv_pos = @max(max_kv_pos, kp);
         const ctx_win: u32 = @max(@as(u32, 8192), std.mem.alignForward(u32, max_kv_pos + max_m, 4096));
-        const scratch_bytes = forward_dataflow.computeExecutorScratchBytes(
+        var w_arena = try ctx.createArena(4 * 1024 * 1024 * 1024);
+        defer w_arena.deinit();
+        var s_arena = try ctx.createArena(1024 * 1024 * 1024);
+        defer s_arena.deinit();
+
+        var weights = try buildSyntheticWeights(allocator, &w_arena, cfg, v);
+        defer weights.deinit();
+        const scratch_bytes = forward_dataflow.computeExecutorScratchBytesWithCaps(
             cfg,
             v.active_route,
             ctx_win,
@@ -730,16 +737,10 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             cfg.ple_conv_kernel,
             true,
             ple_nh.n_heads,
+            forward_dataflow.FastWeightCaps.fromWeights(&weights, true),
         );
-        var w_arena = try ctx.createArena(4 * 1024 * 1024 * 1024);
-        defer w_arena.deinit();
-        var s_arena = try ctx.createArena(1024 * 1024 * 1024);
-        defer s_arena.deinit();
         var sc_arena = try ctx.createArena(@intCast(scratch_bytes));
         defer sc_arena.deinit();
-
-        var weights = try buildSyntheticWeights(allocator, &w_arena, cfg, v);
-        defer weights.deinit();
 
         const use_bf16_gdn = v.active_route == .hint8;
         var gdn_states: [3]quickweights.GdnStateDvDk = undefined;

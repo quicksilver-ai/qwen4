@@ -1361,7 +1361,7 @@ pub const graph_qwen4_hint4l_unpack_g16_u64: tree.Graph = .{
                 .cpp_header = "qwen4_model/hint4l_unpack_g16_u64.qkh.hpp",
             },
             CONSTRAINTS_8,
-            0,
+            8192,
             makeRefFn("hint4l_unpack_g16_u64_core"),
             METAL_ONLY_BACKEND,
             .{ .in = &node_hint4l_unpack_g16_u64_loader, .store = &node_hint4l_unpack_g16_u64_store },

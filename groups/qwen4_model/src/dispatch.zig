@@ -686,7 +686,7 @@ pub fn encodeHint4lUnpackG16U64(
         spec.m_scales.elemCount() != rows_u64 * (k_u64 / 256) or
         spec.q_out.elemCount() != rows_u64 * k_u64)
         return error.InvalidShape;
-    if ((spec.w_pack.byteOffset() & 7) != 0 or (spec.q_out.byteOffset() & 15) != 0) return error.InvalidShape;
+    if ((spec.w_pack.byteOffset() & 7) != 0 or (spec.m_scales.byteOffset() & 7) != 0 or (spec.q_out.byteOffset() & 15) != 0) return error.InvalidShape;
 
     const root = graphs.graph_qwen4_hint4l_unpack_g16_u64.single;
     const pso = try cache.getOrCompileBundle(dev, .{
@@ -700,7 +700,8 @@ pub fn encodeHint4lUnpackG16U64(
         .k_dim = spec.k_dim,
     };
     const total_chunks16: u64 = rows_u64 * (k_u64 / 16);
-    const grid_x: u32 = std.math.cast(u32, (total_chunks16 + 255) / 256) orelse return error.InvalidShape;
+    const chunks_per_tg: u64 = 256 * 32;
+    const grid_x: u32 = std.math.cast(u32, (total_chunks16 + chunks_per_tg - 1) / chunks_per_tg) orelse return error.InvalidShape;
     const grid = [3]u32{ grid_x, 1, 1 };
     const tg = [3]u32{ 256, 1, 1 };
     enc.setPipeline(pso);

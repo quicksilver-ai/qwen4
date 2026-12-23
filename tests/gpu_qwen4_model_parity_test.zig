@@ -3243,8 +3243,10 @@ test "qwen4 Stage 2: Hint4lUnpackG16U64Core 0-ULP GPU parity vs exact HINT4_LUT_
     defer arena.deinit();
 
     for ([_]struct { rows: u32, k: u32 }{
-        .{ .rows = 37, .k = 512 },
-        .{ .rows = 19, .k = 2048 },
+        .{ .rows = 37, .k = 512 },   // tail-only (< 8192 chunks16)
+        .{ .rows = 19, .k = 2048 },  // tail-only (< 8192 chunks16)
+        .{ .rows = 128, .k = 2048 }, // fast_full exact (2 TGs = 16384 chunks16)
+        .{ .rows = 263, .k = 512 },  // fast_full + partial tail (8416 chunks16)
     }) |tc| {
         try arena.reset();
         const w_pack = try arena.allocTensor(&.{ @intCast(tc.rows), @intCast(tc.k / 2) }, .uint8);
