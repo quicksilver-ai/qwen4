@@ -312,11 +312,431 @@ fn selectQsaPackedPolicy(m: u32, nb: u32) turbonax_qsa.SelectPackedPolicy {
     return .f16_t512_k512_d11;
 }
 
+const SCRATCH_PLAN_CAP: usize = 160;
+
+const LinearScratchIds = struct {
+    rot: usize,
+    q: usize,
+    s: usize,
+};
+
+fn addLinearScratch(plan: *quickweights.BufferPlan(SCRATCH_PLAN_CAP), m: i32, d: i32, enabled: bool) LinearScratchIds {
+    return .{
+        .rot = plan.add("lin_rot", &.{ m, d }, .bfloat16, enabled) catch unreachable,
+        .q = plan.add("lin_q", &.{ m, d }, .int8, enabled) catch unreachable,
+        .s = plan.add("lin_s", &.{ @max(@divTrunc(d, 256), 1), m }, .float32, enabled) catch unreachable,
+    };
+}
+
+fn bindLinearScratch(slots: []const ?qs.Tensor, ids: LinearScratchIds) linear_dispatch.LinearScratch {
+    return .{
+        .rot_bf16 = slots[ids.rot].?,
+        .quant_i8 = slots[ids.q].?,
+        .quant_s = slots[ids.s].?,
+    };
+}
+
+pub const StepScratchTensors = struct {
+    h_a: qs.Tensor,
+    h_b: qs.Tensor,
+    mixed: qs.Tensor,
+    inj: qs.Tensor,
+    br_out: qs.Tensor,
+    lin_sc_h: linear_dispatch.LinearScratch,
+    lin_sc_kh: linear_dispatch.LinearScratch,
+    lin_sc_lr: linear_dispatch.LinearScratch,
+    lin_sc_gdn: linear_dispatch.LinearScratch,
+    lin_sc_attn: linear_dispatch.LinearScratch,
+    lin_sc_sh: linear_dispatch.LinearScratch,
+    lin_sc_ple: linear_dispatch.LinearScratch,
+    ones_lr: qs.Tensor,
+    two_s: qs.Tensor,
+    hc_sc: HcScratch,
+    gdn_qkv: qs.Tensor,
+    gdn_z: qs.Tensor,
+    gdn_a: qs.Tensor,
+    gdn_b: qs.Tensor,
+    gdn_q: qs.Tensor,
+    gdn_k: qs.Tensor,
+    gdn_v: qs.Tensor,
+    gdn_g: qs.Tensor,
+    gdn_beta: qs.Tensor,
+    gdn_y: qs.Tensor,
+    gdn_gated: qs.Tensor,
+    gdn_qkvz: ?qs.Tensor,
+    gdn_ab: ?qs.Tensor,
+    gdn_wy_w: ?qs.Tensor,
+    gdn_wy_u: ?qs.Tensor,
+    gdn_wy_a: ?qs.Tensor,
+    gdn_wy_gcum: ?qs.Tensor,
+    gdn_wy_q: ?qs.Tensor,
+    gdn_wy_k: ?qs.Tensor,
+    gdn_conv_next: ?qs.Tensor,
+    gdn_state_next: ?qs.Tensor,
+    attn_q_full: qs.Tensor,
+    attn_q_raw: qs.Tensor,
+    attn_q_gate: qs.Tensor,
+    attn_q_norm: qs.Tensor,
+    attn_q_rot: qs.Tensor,
+    attn_k_raw: qs.Tensor,
+    attn_k_norm: qs.Tensor,
+    attn_k_rot: qs.Tensor,
+    attn_v_raw: qs.Tensor,
+    attn_sdpa: qs.Tensor,
+    attn_mhd: qs.Tensor,
+    attn_gated: qs.Tensor,
+    attn_sig_g: qs.Tensor,
+    qsa_qk_raw: qs.Tensor,
+    qsa_q_raw: qs.Tensor,
+    qsa_q_norm: qs.Tensor,
+    qsa_q_rot: qs.Tensor,
+    qsa_k_raw: qs.Tensor,
+    qsa_cat_k: qs.Tensor,
+    qsa_pool_in_f32: qs.Tensor,
+    qsa_pool_mean_f32: qs.Tensor,
+    qsa_pool_mean_bf16: qs.Tensor,
+    qsa_pool_norm_bf16: qs.Tensor,
+    qsa_pool_rot_bf16: qs.Tensor,
+    qsa_scores: qs.Tensor,
+    qsa_ids: qs.Tensor,
+    qsa_pacc: qs.Tensor,
+    qsa_pml: qs.Tensor,
+    qsa_pos_i32: ?qs.Tensor,
+    qsa_q_q: ?qs.Tensor,
+    qsa_q_s: ?qs.Tensor,
+    qsa_k_pool_q: ?qs.Tensor,
+    qsa_k_pool_s: ?qs.Tensor,
+    qsa_kv_part: ?qs.Tensor,
+    qsa_k_mu: ?qs.Tensor,
+    qsa_vm: ?qs.Tensor,
+    qsa_kv_kq: ?qs.Tensor,
+    qsa_kv_vq: ?qs.Tensor,
+    qsa_kv_ks: ?qs.Tensor,
+    qsa_attn_qq: ?qs.Tensor,
+    qsa_attn_qs: ?qs.Tensor,
+    r_inds: qs.Tensor,
+    r_scores: qs.Tensor,
+    r_sg: qs.Tensor,
+    moe_offs: qs.Tensor,
+    moe_toks: qs.Tensor,
+    moe_id_toks: qs.Tensor,
+    moe_rws: qs.Tensor,
+    moe_y1: qs.Tensor,
+    moe_g: qs.Tensor,
+    moe_u: qs.Tensor,
+    moe_mid: qs.Tensor,
+    moe_mid_q: qs.Tensor,
+    moe_mid_s: qs.Tensor,
+    moe_y2_acc: qs.Tensor,
+    moe_y2_hi: qs.Tensor,
+    moe_y2_ovf: qs.Tensor,
+    moe_y2_rovf: qs.Tensor,
+    d5_ovf_idx: ?qs.Tensor,
+    d5_ovf_val: ?qs.Tensor,
+    d5_ovf_cnt: ?qs.Tensor,
+    d5_ht_key: ?qs.Tensor,
+    d5_ht_val: ?qs.Tensor,
+    d5_bloom: ?qs.Tensor,
+    d5_ht_stat: ?qs.Tensor,
+    moe_y2_f32: qs.Tensor,
+    moe_y2_bf16: qs.Tensor,
+    sh_g: qs.Tensor,
+    sh_u: qs.Tensor,
+    sh_act: qs.Tensor,
+    sh_down: qs.Tensor,
+    sg_sig_bf16: qs.Tensor,
+    sg_sig_f32: qs.Tensor,
+    sh_gated: qs.Tensor,
+    ple_toks: ?qs.Tensor,
+    ple_params: ?qs.Tensor,
+    ple_out: ?qs.Tensor,
+    ple_conv_next: ?qs.Tensor,
+    ple_zero_state: ?qs.Tensor,
+    logits_bf16: ?qs.Tensor,
+};
+
+pub const StepScratchPlan = struct {
+    plan: quickweights.BufferPlan(SCRATCH_PLAN_CAP),
+    h_a: usize,
+    h_b: usize,
+    mixed: usize,
+    inj: usize,
+    br_out: usize,
+    lin_h: LinearScratchIds,
+    lin_kh: LinearScratchIds,
+    lin_lr: LinearScratchIds,
+    lin_gdn: LinearScratchIds,
+    lin_attn: LinearScratchIds,
+    lin_sh: LinearScratchIds,
+    lin_ple: ?LinearScratchIds,
+    hc_n4_unit: usize,
+    hc_n4: usize,
+    hc_down: usize,
+    hc_act: usize,
+    hc_ones_lr: usize,
+    hc_up: usize,
+    hc_mix: usize,
+    hc_prod: usize,
+    hc_raw_inj: usize,
+    hc_sig_inj: usize,
+    hc_two_s: usize,
+    hc_add4: usize,
+    gdn_qkv: usize,
+    gdn_z: usize,
+    gdn_a: usize,
+    gdn_b: usize,
+    gdn_q: usize,
+    gdn_k: usize,
+    gdn_v: usize,
+    gdn_g: usize,
+    gdn_beta: usize,
+    gdn_y: usize,
+    gdn_gated: usize,
+    gdn_qkvz: usize,
+    gdn_ab: usize,
+    gdn_wy_w: usize,
+    gdn_wy_u: usize,
+    gdn_wy_a: usize,
+    gdn_wy_gcum: usize,
+    gdn_wy_q: usize,
+    gdn_wy_k: usize,
+    gdn_conv_next: usize,
+    gdn_state_next: usize,
+    attn_q_full: usize,
+    attn_q_raw: usize,
+    attn_q_gate: usize,
+    attn_q_norm: usize,
+    attn_q_rot: usize,
+    attn_k_raw: usize,
+    attn_k_norm: usize,
+    attn_k_rot: usize,
+    attn_v_raw: usize,
+    attn_sdpa: usize,
+    attn_mhd: usize,
+    attn_gated: usize,
+    attn_sig_g: usize,
+    qsa_qk_raw: usize,
+    qsa_q_raw: usize,
+    qsa_q_norm: usize,
+    qsa_q_rot: usize,
+    qsa_k_raw: usize,
+    qsa_cat_k: usize,
+    qsa_pool_in_f32: usize,
+    qsa_pool_mean_f32: usize,
+    qsa_pool_mean_bf16: usize,
+    qsa_pool_norm_bf16: usize,
+    qsa_pool_rot_bf16: usize,
+    qsa_scores: usize,
+    qsa_ids: usize,
+    qsa_pacc: usize,
+    qsa_pml: usize,
+    qsa_pos_i32: usize,
+    qsa_q_q: usize,
+    qsa_q_s: usize,
+    qsa_k_pool_q: usize,
+    qsa_k_pool_s: usize,
+    qsa_kv_part: usize,
+    qsa_k_mu: usize,
+    qsa_vm: usize,
+    qsa_kv_kq: usize,
+    qsa_kv_vq: usize,
+    qsa_kv_ks: usize,
+    qsa_attn_qq: usize,
+    qsa_attn_qs: usize,
+    r_inds: usize,
+    r_scores: usize,
+    r_sg: usize,
+    moe_offs: usize,
+    moe_toks: usize,
+    moe_id_toks: usize,
+    moe_rws: usize,
+    moe_y1: usize,
+    moe_g: usize,
+    moe_u: usize,
+    moe_mid: usize,
+    moe_mid_q: usize,
+    moe_mid_s: usize,
+    moe_y2_acc: usize,
+    moe_y2_hi: usize,
+    moe_y2_ovf: usize,
+    moe_y2_rovf: usize,
+    d5_ovf_idx: usize,
+    d5_ovf_val: usize,
+    d5_ovf_cnt: usize,
+    d5_ht_key: usize,
+    d5_ht_val: usize,
+    d5_bloom: usize,
+    d5_ht_stat: usize,
+    moe_y2_f32: usize,
+    moe_y2_bf16: usize,
+    sh_g: usize,
+    sh_u: usize,
+    sh_act: usize,
+    sh_down: usize,
+    sg_sig_bf16: usize,
+    sg_sig_f32: usize,
+    sh_gated: usize,
+    ple_toks: usize,
+    ple_params: usize,
+    ple_out: usize,
+    ple_conv_next: usize,
+    ple_zero_state: usize,
+    logits_bf16: usize,
+
+    pub fn allocTensors(self: *const StepScratchPlan, arena: *qs.Arena) qs.Error!StepScratchTensors {
+        var slots: [SCRATCH_PLAN_CAP]?qs.Tensor = @splat(null);
+        _ = self.plan.allocAll(arena, &slots) catch |err| switch (err) {
+            error.DTypeMismatch, error.RankMismatch, error.ShapeMismatch, error.InvalidAxisPermutation, error.BufferPlanOverflow, error.SlotDisabled => return error.InvalidShape,
+            else => |qs_err| return qs_err,
+        };
+        const lin_h = bindLinearScratch(&slots, self.lin_h);
+        const lin_kh = bindLinearScratch(&slots, self.lin_kh);
+        const lin_lr = bindLinearScratch(&slots, self.lin_lr);
+        const lin_ple = if (self.lin_ple) |lp| bindLinearScratch(&slots, lp) else lin_h;
+        const ones_lr = slots[self.hc_ones_lr].?;
+        const two_s = slots[self.hc_two_s].?;
+        return .{
+            .h_a = slots[self.h_a].?,
+            .h_b = slots[self.h_b].?,
+            .mixed = slots[self.mixed].?,
+            .inj = slots[self.inj].?,
+            .br_out = slots[self.br_out].?,
+            .lin_sc_h = lin_h,
+            .lin_sc_kh = lin_kh,
+            .lin_sc_lr = lin_lr,
+            .lin_sc_gdn = bindLinearScratch(&slots, self.lin_gdn),
+            .lin_sc_attn = bindLinearScratch(&slots, self.lin_attn),
+            .lin_sc_sh = bindLinearScratch(&slots, self.lin_sh),
+            .lin_sc_ple = lin_ple,
+            .ones_lr = ones_lr,
+            .two_s = two_s,
+            .hc_sc = .{
+                .n4_unit = slots[self.hc_n4_unit].?,
+                .n4 = slots[self.hc_n4].?,
+                .down = slots[self.hc_down].?,
+                .act = slots[self.hc_act].?,
+                .ones_lr = ones_lr,
+                .up = slots[self.hc_up].?,
+                .mix = slots[self.hc_mix].?,
+                .prod = slots[self.hc_prod].?,
+                .raw_inj = slots[self.hc_raw_inj].?,
+                .sig_inj = slots[self.hc_sig_inj].?,
+                .two_s = two_s,
+                .add4 = slots[self.hc_add4].?,
+                .lin_scratch_kh = lin_kh,
+                .lin_scratch_lr = lin_lr,
+            },
+            .gdn_qkv = slots[self.gdn_qkv].?,
+            .gdn_z = slots[self.gdn_z].?,
+            .gdn_a = slots[self.gdn_a].?,
+            .gdn_b = slots[self.gdn_b].?,
+            .gdn_q = slots[self.gdn_q].?,
+            .gdn_k = slots[self.gdn_k].?,
+            .gdn_v = slots[self.gdn_v].?,
+            .gdn_g = slots[self.gdn_g].?,
+            .gdn_beta = slots[self.gdn_beta].?,
+            .gdn_y = slots[self.gdn_y].?,
+            .gdn_gated = slots[self.gdn_gated].?,
+            .gdn_qkvz = slots[self.gdn_qkvz],
+            .gdn_ab = slots[self.gdn_ab],
+            .gdn_wy_w = slots[self.gdn_wy_w],
+            .gdn_wy_u = slots[self.gdn_wy_u],
+            .gdn_wy_a = slots[self.gdn_wy_a],
+            .gdn_wy_gcum = slots[self.gdn_wy_gcum],
+            .gdn_wy_q = slots[self.gdn_wy_q],
+            .gdn_wy_k = slots[self.gdn_wy_k],
+            .gdn_conv_next = slots[self.gdn_conv_next],
+            .gdn_state_next = slots[self.gdn_state_next],
+            .attn_q_full = slots[self.attn_q_full].?,
+            .attn_q_raw = slots[self.attn_q_raw].?,
+            .attn_q_gate = slots[self.attn_q_gate].?,
+            .attn_q_norm = slots[self.attn_q_norm].?,
+            .attn_q_rot = slots[self.attn_q_rot].?,
+            .attn_k_raw = slots[self.attn_k_raw].?,
+            .attn_k_norm = slots[self.attn_k_norm].?,
+            .attn_k_rot = slots[self.attn_k_rot].?,
+            .attn_v_raw = slots[self.attn_v_raw].?,
+            .attn_sdpa = slots[self.attn_sdpa].?,
+            .attn_mhd = slots[self.attn_mhd].?,
+            .attn_gated = slots[self.attn_gated].?,
+            .attn_sig_g = slots[self.attn_sig_g].?,
+            .qsa_qk_raw = slots[self.qsa_qk_raw].?,
+            .qsa_q_raw = slots[self.qsa_q_raw].?,
+            .qsa_q_norm = slots[self.qsa_q_norm].?,
+            .qsa_q_rot = slots[self.qsa_q_rot].?,
+            .qsa_k_raw = slots[self.qsa_k_raw].?,
+            .qsa_cat_k = slots[self.qsa_cat_k].?,
+            .qsa_pool_in_f32 = slots[self.qsa_pool_in_f32].?,
+            .qsa_pool_mean_f32 = slots[self.qsa_pool_mean_f32].?,
+            .qsa_pool_mean_bf16 = slots[self.qsa_pool_mean_bf16].?,
+            .qsa_pool_norm_bf16 = slots[self.qsa_pool_norm_bf16].?,
+            .qsa_pool_rot_bf16 = slots[self.qsa_pool_rot_bf16].?,
+            .qsa_scores = slots[self.qsa_scores].?,
+            .qsa_ids = slots[self.qsa_ids].?,
+            .qsa_pacc = slots[self.qsa_pacc].?,
+            .qsa_pml = slots[self.qsa_pml].?,
+            .qsa_pos_i32 = slots[self.qsa_pos_i32],
+            .qsa_q_q = slots[self.qsa_q_q],
+            .qsa_q_s = slots[self.qsa_q_s],
+            .qsa_k_pool_q = slots[self.qsa_k_pool_q],
+            .qsa_k_pool_s = slots[self.qsa_k_pool_s],
+            .qsa_kv_part = slots[self.qsa_kv_part],
+            .qsa_k_mu = slots[self.qsa_k_mu],
+            .qsa_vm = slots[self.qsa_vm],
+            .qsa_kv_kq = slots[self.qsa_kv_kq],
+            .qsa_kv_vq = slots[self.qsa_kv_vq],
+            .qsa_kv_ks = slots[self.qsa_kv_ks],
+            .qsa_attn_qq = slots[self.qsa_attn_qq],
+            .qsa_attn_qs = slots[self.qsa_attn_qs],
+            .r_inds = slots[self.r_inds].?,
+            .r_scores = slots[self.r_scores].?,
+            .r_sg = slots[self.r_sg].?,
+            .moe_offs = slots[self.moe_offs].?,
+            .moe_toks = slots[self.moe_toks].?,
+            .moe_id_toks = slots[self.moe_id_toks].?,
+            .moe_rws = slots[self.moe_rws].?,
+            .moe_y1 = slots[self.moe_y1].?,
+            .moe_g = slots[self.moe_g].?,
+            .moe_u = slots[self.moe_u].?,
+            .moe_mid = slots[self.moe_mid].?,
+            .moe_mid_q = slots[self.moe_mid_q].?,
+            .moe_mid_s = slots[self.moe_mid_s].?,
+            .moe_y2_acc = slots[self.moe_y2_acc].?,
+            .moe_y2_hi = slots[self.moe_y2_hi].?,
+            .moe_y2_ovf = slots[self.moe_y2_ovf].?,
+            .moe_y2_rovf = slots[self.moe_y2_rovf].?,
+            .d5_ovf_idx = slots[self.d5_ovf_idx],
+            .d5_ovf_val = slots[self.d5_ovf_val],
+            .d5_ovf_cnt = slots[self.d5_ovf_cnt],
+            .d5_ht_key = slots[self.d5_ht_key],
+            .d5_ht_val = slots[self.d5_ht_val],
+            .d5_bloom = slots[self.d5_bloom],
+            .d5_ht_stat = slots[self.d5_ht_stat],
+            .moe_y2_f32 = slots[self.moe_y2_f32].?,
+            .moe_y2_bf16 = slots[self.moe_y2_bf16].?,
+            .sh_g = slots[self.sh_g].?,
+            .sh_u = slots[self.sh_u].?,
+            .sh_act = slots[self.sh_act].?,
+            .sh_down = slots[self.sh_down].?,
+            .sg_sig_bf16 = slots[self.sg_sig_bf16].?,
+            .sg_sig_f32 = slots[self.sg_sig_f32].?,
+            .sh_gated = slots[self.sh_gated].?,
+            .ple_toks = slots[self.ple_toks],
+            .ple_params = slots[self.ple_params],
+            .ple_out = slots[self.ple_out],
+            .ple_conv_next = slots[self.ple_conv_next],
+            .ple_zero_state = slots[self.ple_zero_state],
+            .logits_bf16 = slots[self.logits_bf16],
+        };
+    }
+};
+
 /// Single-owner `quickweights.BufferPlan` for `executeForwardStep`.
-/// Drives BOTH `exactStepScratchBytes` and `dryRunVerifyScratch` from one declarative list
-/// of `BufferSpec` entries so sizing and dry-run verification cannot drift.
-pub fn buildScratchBufferPlan(spec: StepScratchSpec) quickweights.BufferPlan(160) {
-    var plan: quickweights.BufferPlan(160) = .{};
+/// Drives ALL THREE of `exactStepScratchBytes`, `dryRunVerifyScratch`, and
+/// `executeForwardStep` from one declarative list of `BufferSpec` entries so sizing,
+/// dry-run verification, and runtime allocation can never drift.
+pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
+    var plan: quickweights.BufferPlan(SCRATCH_PLAN_CAP) = .{};
     const m: i32 = @intCast(spec.tokens_in_step);
     const h: i32 = @intCast(spec.cfg.hidden_size);
     const hc: i32 = @intCast(@max(spec.cfg.hc_count, 1));
@@ -324,8 +744,10 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) quickweights.BufferPlan(160
     const lr: i32 = @intCast(spec.cfg.hc_lowrank);
     const ta: i32 = @intCast(spec.tokens_in_step * spec.cfg.num_experts_per_tok);
     const i_moe: i32 = @intCast(spec.cfg.moe_intermediate_size);
-    const q_tot: i32 = @intCast(spec.cfg.num_attention_heads * spec.cfg.head_dim);
-    const kv_tot: i32 = @intCast(spec.cfg.num_key_value_heads * spec.cfg.head_dim);
+    const hq: i32 = @intCast(spec.cfg.num_attention_heads);
+    const hkv: i32 = @intCast(spec.cfg.num_key_value_heads);
+    const hd: i32 = @intCast(spec.cfg.head_dim);
+    const q_tot: i32 = hq * hd;
     const qkv_dim: i32 = @intCast((2 * spec.gdn_hk + spec.gdn_hv) * spec.gdn_dk);
     const val_dim: i32 = @intCast(spec.gdn_hv * spec.gdn_dk);
     const qsa_nb: i32 = @intCast(@max(spec.qsa_nb, 16));
@@ -338,143 +760,290 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) quickweights.BufferPlan(160
     const qsa_splits: u32 = @max(turbonax.attn.bf16.QSA_DECODE_MERGE_NS, turbonax_qsa.graphs.DECODE_NS_65);
     const has_tnx_gdn = hasTurbonaxGdnPrefill(spec.tokens_in_step, spec.gdn_hk, spec.gdn_hv, spec.gdn_dk);
     const has_tnx_qsa = hasTurbonaxQsa(spec.cfg);
+    const has_tnx_qsa_pre = has_tnx_qsa and spec.tokens_in_step > 1;
+    const use_det5 = spec.tokens_in_step >= 512;
+    const gdn_nc: i32 = @intCast((spec.tokens_in_step + 63) / 64);
+    const gdn_sqk: i32 = gdn_nc * 64;
+    const l_pad_cap: i32 = qsa_nb * 4;
+    const r_dt: qs.DType = if (spec.active_route == .hint8) .bfloat16 else .float32;
+    const nsz: i32 = @intCast(@max(spec.ple_ngram_size, 2));
+    const ple_nh: i32 = @intCast(@max(spec.ple_n_heads, 1));
+    const ple_emb_d: i32 = @intCast(@max(spec.ple_emb_dim, spec.cfg.hidden_size));
+    const ple_hd: i32 = @max(@divTrunc(ple_emb_d, ple_nh), 1);
+    const ple_st_len: i32 = @intCast(@max((spec.ple_k_size -| 1) * @max(spec.ple_ngram_size, 1), 1));
+    const lm_rows: i32 = if (spec.regime == .prefill) 1 else m;
 
-    // 1. Core streams (`h_a`, `h_b`, `mixed`, `inj`, `br_out`)
-    _ = plan.add("h_a", &.{ m, hc, h }, .bfloat16, true) catch unreachable;
-    _ = plan.add("h_b", &.{ m, hc, h }, .bfloat16, true) catch unreachable;
-    _ = plan.add("mixed", &.{ m, h }, .bfloat16, true) catch unreachable;
-    _ = plan.add("inj", &.{ m, hc }, .bfloat16, true) catch unreachable;
-    _ = plan.add("br_out", &.{ m, h }, .bfloat16, true) catch unreachable;
+    const h_a = plan.add("h_a", &.{ m, hc, h }, .bfloat16, true) catch unreachable;
+    const h_b = plan.add("h_b", &.{ m, hc, h }, .bfloat16, true) catch unreachable;
+    const mixed = plan.add("mixed", &.{ m, h }, .bfloat16, true) catch unreachable;
+    const inj = plan.add("inj", &.{ m, hc }, .bfloat16, true) catch unreachable;
+    const br_out = plan.add("br_out", &.{ m, h }, .bfloat16, true) catch unreachable;
 
-    // 2. Shared linear activation scratch (`h`, `kh`, `lr`, `gdn`, `attn`, `sh`)
-    for ([_]i32{ h, kh, lr, val_dim, q_tot, @intCast(spec.sh_inter) }) |d| {
-        _ = plan.add("lin_rot", &.{ m, d }, .bfloat16, true) catch unreachable;
-        _ = plan.add("lin_q", &.{ m, d }, .int8, true) catch unreachable;
-        _ = plan.add("lin_s", &.{ @max(@divTrunc(d, 256), 1), m }, .float32, true) catch unreachable;
-    }
+    const lin_h = addLinearScratch(&plan, m, h, true);
+    const lin_kh = addLinearScratch(&plan, m, kh, true);
+    const lin_lr = addLinearScratch(&plan, m, lr, true);
+    const lin_gdn = addLinearScratch(&plan, m, val_dim, true);
+    const lin_attn = addLinearScratch(&plan, m, q_tot, true);
+    const lin_sh = addLinearScratch(&plan, m, @intCast(spec.sh_inter), true);
+    const lin_ple: ?LinearScratchIds = if (spec.has_ple and ple_emb_d != h)
+        addLinearScratch(&plan, m, ple_emb_d, true)
+    else
+        null;
 
-    // 3. HC scratch (`n4_unit`, `n4`, `mix`, `prod`, `add4`, `ones_lr`, `down`, `act`, `up`, `raw_inj`, `sig_inj`, `two_s`)
-    for (0..5) |_| _ = plan.add("hc_kh3", &.{ m, hc, h }, .bfloat16, true) catch unreachable;
-    for (0..3) |_| _ = plan.add("hc_lr", &.{ m, lr }, .bfloat16, true) catch unreachable;
-    _ = plan.add("hc_up", &.{ m, kh }, .bfloat16, true) catch unreachable;
-    for (0..2) |_| _ = plan.add("hc_inj", &.{ m, hc }, .bfloat16, true) catch unreachable;
-    _ = plan.add("two_s", &.{1}, .bfloat16, true) catch unreachable;
+    const hc_ones_lr = plan.add("ones_lr", &.{ m, lr }, .bfloat16, true) catch unreachable;
+    const hc_two_s = plan.add("two_s", &.{1}, .bfloat16, true) catch unreachable;
+    const hc_n4_unit = plan.add("hc_n4_unit", &.{ m, hc, h }, .bfloat16, true) catch unreachable;
+    const hc_n4 = plan.add("hc_n4", &.{ m, hc, h }, .bfloat16, true) catch unreachable;
+    const hc_down = plan.add("hc_down", &.{ m, lr }, .bfloat16, true) catch unreachable;
+    const hc_act = plan.add("hc_act", &.{ m, lr }, .bfloat16, true) catch unreachable;
+    const hc_up = plan.add("hc_up", &.{ m, kh }, .bfloat16, true) catch unreachable;
+    const hc_mix = plan.add("hc_mix", &.{ m, hc, h }, .bfloat16, true) catch unreachable;
+    const hc_prod = plan.add("hc_prod", &.{ m, hc, h }, .bfloat16, true) catch unreachable;
+    const hc_raw_inj = plan.add("hc_raw_inj", &.{ m, hc }, .bfloat16, true) catch unreachable;
+    const hc_sig_inj = plan.add("hc_sig_inj", &.{ m, hc }, .bfloat16, true) catch unreachable;
+    const hc_add4 = plan.add("hc_add4", &.{ m, hc, h }, .bfloat16, true) catch unreachable;
 
-    // 4. GDN scratch + optional `turbonax_gdn` WY prefill buffers
-    _ = plan.add("gdn_qkv", &.{ m, qkv_dim }, .bfloat16, true) catch unreachable;
-    for (0..2) |_| _ = plan.add("gdn_val", &.{ m, val_dim }, .bfloat16, true) catch unreachable;
-    for (0..2) |_| _ = plan.add("gdn_ab_sep", &.{ m, @intCast(spec.gdn_hv) }, .bfloat16, true) catch unreachable;
-    for (0..2) |_| _ = plan.add("gdn_qk", &.{ 1, m, @intCast(spec.gdn_hk), @intCast(spec.gdn_dk) }, .bfloat16, true) catch unreachable;
-    for (0..2) |_| _ = plan.add("gdn_vy", &.{ 1, m, @intCast(spec.gdn_hv), @intCast(spec.gdn_dk) }, .bfloat16, true) catch unreachable;
-    for (0..2) |_| _ = plan.add("gdn_gb", &.{ 1, m, @intCast(spec.gdn_hv) }, .float32, true) catch unreachable;
-    if (has_tnx_gdn) {
-        const gdn_nc: i32 = @intCast((spec.tokens_in_step + 63) / 64);
-        const gdn_sqk: i32 = gdn_nc * 64;
-        _ = plan.add("gdn_qkvz", &.{ m, 12288 }, .bfloat16, true) catch unreachable;
-        _ = plan.add("gdn_ab", &.{ m, 64 }, .bfloat16, true) catch unreachable;
-        _ = plan.add("gdn_wy_w", &.{ 1, 32, gdn_nc, 64, 128 }, .bfloat16, true) catch unreachable;
-        _ = plan.add("gdn_wy_u", &.{ 1, 32, gdn_nc, 64, 128 }, .bfloat16, true) catch unreachable;
-        _ = plan.add("gdn_wy_a", &.{ 1, 32, gdn_nc, 64, 64 }, .bfloat16, true) catch unreachable;
-        _ = plan.add("gdn_wy_gcum", &.{ 1, 32, gdn_nc, 64 }, .float32, true) catch unreachable;
-        _ = plan.add("gdn_wy_q", &.{ 1, gdn_sqk, 16, 128 }, .bfloat16, true) catch unreachable;
-        _ = plan.add("gdn_wy_k", &.{ 1, gdn_sqk, 16, 128 }, .bfloat16, true) catch unreachable;
-        _ = plan.add("gdn_conv_next", &.{ 1, 3, 8192 }, .bfloat16, true) catch unreachable;
-        _ = plan.add("gdn_state_next", &.{ 1, 32, 128, 128 }, .float32, true) catch unreachable;
-    }
+    const gdn_qkv = plan.add("gdn_qkv", &.{ m, qkv_dim }, .bfloat16, true) catch unreachable;
+    const gdn_z = plan.add("gdn_z", &.{ m, val_dim }, .bfloat16, true) catch unreachable;
+    const gdn_a = plan.add("gdn_a", &.{ m, @intCast(spec.gdn_hv) }, .bfloat16, true) catch unreachable;
+    const gdn_b = plan.add("gdn_b", &.{ m, @intCast(spec.gdn_hv) }, .bfloat16, true) catch unreachable;
+    const gdn_q = plan.add("gdn_q", &.{ 1, m, @intCast(spec.gdn_hk), @intCast(spec.gdn_dk) }, .bfloat16, true) catch unreachable;
+    const gdn_k = plan.add("gdn_k", &.{ 1, m, @intCast(spec.gdn_hk), @intCast(spec.gdn_dk) }, .bfloat16, true) catch unreachable;
+    const gdn_v = plan.add("gdn_v", &.{ 1, m, @intCast(spec.gdn_hv), @intCast(spec.gdn_dk) }, .bfloat16, true) catch unreachable;
+    const gdn_g = plan.add("gdn_g", &.{ 1, m, @intCast(spec.gdn_hv) }, .float32, true) catch unreachable;
+    const gdn_beta = plan.add("gdn_beta", &.{ 1, m, @intCast(spec.gdn_hv) }, .float32, true) catch unreachable;
+    const gdn_y = plan.add("gdn_y", &.{ 1, m, @intCast(spec.gdn_hv), @intCast(spec.gdn_dk) }, .bfloat16, true) catch unreachable;
+    const gdn_gated = plan.add("gdn_gated", &.{ m, val_dim }, .bfloat16, true) catch unreachable;
+    const gdn_qkvz = plan.add("gdn_qkvz", &.{ m, 12288 }, .bfloat16, has_tnx_gdn) catch unreachable;
+    const gdn_ab = plan.add("gdn_ab", &.{ m, 64 }, .bfloat16, has_tnx_gdn) catch unreachable;
+    const gdn_wy_w = plan.add("gdn_wy_w", &.{ 1, 32, gdn_nc, 64, 128 }, .bfloat16, has_tnx_gdn) catch unreachable;
+    const gdn_wy_u = plan.add("gdn_wy_u", &.{ 1, 32, gdn_nc, 64, 128 }, .bfloat16, has_tnx_gdn) catch unreachable;
+    const gdn_wy_a = plan.add("gdn_wy_a", &.{ 1, 32, gdn_nc, 64, 64 }, .bfloat16, has_tnx_gdn) catch unreachable;
+    const gdn_wy_gcum = plan.add("gdn_wy_gcum", &.{ 1, 32, gdn_nc, 64 }, .float32, has_tnx_gdn) catch unreachable;
+    const gdn_wy_q = plan.add("gdn_wy_q", &.{ 1, gdn_sqk, 16, 128 }, .bfloat16, has_tnx_gdn) catch unreachable;
+    const gdn_wy_k = plan.add("gdn_wy_k", &.{ 1, gdn_sqk, 16, 128 }, .bfloat16, has_tnx_gdn) catch unreachable;
+    const gdn_conv_next = plan.add("gdn_conv_next", &.{ 1, 3, 8192 }, .bfloat16, has_tnx_gdn) catch unreachable;
+    const gdn_state_next = plan.add("gdn_state_next", &.{ 1, 32, 128, 128 }, .float32, has_tnx_gdn) catch unreachable;
 
-    // 5. Full-Attention + QSA scratch + optional `turbonax_qsa` NAX INT8 buffers
-    _ = plan.add("attn_q_full", &.{ m, q_tot * 2 }, .bfloat16, true) catch unreachable;
-    for (0..8) |_| _ = plan.add("attn_q", &.{ m, q_tot }, .bfloat16, true) catch unreachable;
-    for (0..4) |_| _ = plan.add("attn_kv", &.{ m, kv_tot }, .bfloat16, true) catch unreachable;
-    _ = plan.add("qsa_qk_raw", &.{ m, @intCast((qsa_nh + 1) * qsa_hd) }, .bfloat16, true) catch unreachable;
-    for (0..3) |_| _ = plan.add("qsa_q", &.{ m, @intCast(qsa_nh * qsa_hd) }, .bfloat16, true) catch unreachable;
-    _ = plan.add("qsa_k_raw", &.{ m, @intCast(qsa_hd) }, .bfloat16, true) catch unreachable;
-    _ = plan.add("qsa_cat_k", &.{ @intCast(qsa_max_cat), @intCast(qsa_hd) }, .bfloat16, true) catch unreachable;
-    _ = plan.add("qsa_pool_in_f32", &.{ @intCast(qsa_max_new), @intCast(qsa_blk_sz), @intCast(qsa_hd) }, .float32, true) catch unreachable;
-    _ = plan.add("qsa_pool_mean_f32", &.{ @intCast(qsa_max_new), @intCast(qsa_hd) }, .float32, true) catch unreachable;
-    for (0..3) |_| _ = plan.add("qsa_pool_bf16", &.{ @intCast(qsa_max_new), @intCast(qsa_hd) }, .bfloat16, true) catch unreachable;
-    _ = plan.add("qsa_scores", &.{ m, qsa_nb }, .float32, true) catch unreachable;
-    _ = plan.add("qsa_ids", &.{ m, qsa_k_sel }, .int32, true) catch unreachable;
-    _ = plan.add("qsa_pacc", &.{ @intCast(spec.cfg.num_attention_heads), @intCast(qsa_splits), @intCast(spec.cfg.head_dim) }, .float32, true) catch unreachable;
-    _ = plan.add("qsa_pml", &.{ @intCast(spec.cfg.num_attention_heads), @intCast(qsa_splits), 2 }, .float32, true) catch unreachable;
-    if (has_tnx_qsa) {
-        _ = plan.add("qsa_pos_i32", &.{1}, .int32, true) catch unreachable;
-        _ = plan.add("qsa_q_q", &.{ 1, 4, m, 128 }, .int8, true) catch unreachable;
-        _ = plan.add("qsa_q_s", &.{4 * m}, .float32, true) catch unreachable;
-        _ = plan.add("qsa_k_pool_q", &.{ 1, qsa_nb, 128 }, .int8, true) catch unreachable;
-        _ = plan.add("qsa_k_pool_s", &.{qsa_nb}, .float32, true) catch unreachable;
-        if (spec.tokens_in_step > 1) {
-            const l_pad_cap: i32 = qsa_nb * 4;
-            _ = plan.add("qsa_kv_part", &.{ 2, 2, 64, 256 }, .float32, true) catch unreachable;
-            _ = plan.add("qsa_k_mu", &.{ 1, 2, 256 }, .float32, true) catch unreachable;
-            _ = plan.add("qsa_vm", &.{ 1, 2, 256 }, .float32, true) catch unreachable;
-            _ = plan.add("qsa_kv_kq", &.{ 1, 2, l_pad_cap, 256 }, .int8, true) catch unreachable;
-            _ = plan.add("qsa_kv_vq", &.{ 1, 2, l_pad_cap, 256 }, .int8, true) catch unreachable;
-            _ = plan.add("qsa_kv_ks", &.{2 * l_pad_cap}, .float32, true) catch unreachable;
-            _ = plan.add("qsa_attn_qq", &.{ 1, 16, m, 256 }, .int8, true) catch unreachable;
-            _ = plan.add("qsa_attn_qs", &.{16 * m}, .float32, true) catch unreachable;
-        }
-    }
+    const attn_q_full = plan.add("attn_q_full", &.{ m, q_tot * 2 }, .bfloat16, true) catch unreachable;
+    const attn_q_raw = plan.add("attn_q_raw", &.{ m, hq, hd }, .bfloat16, true) catch unreachable;
+    const attn_q_gate = plan.add("attn_q_gate", &.{ m, hq, hd }, .bfloat16, true) catch unreachable;
+    const attn_q_norm = plan.add("attn_q_norm", &.{ m, hq, hd }, .bfloat16, true) catch unreachable;
+    const attn_q_rot = plan.add("attn_q_rot", &.{ 1, hq, m, hd }, .bfloat16, true) catch unreachable;
+    const attn_k_raw = plan.add("attn_k_raw", &.{ m, hkv, hd }, .bfloat16, true) catch unreachable;
+    const attn_k_norm = plan.add("attn_k_norm", &.{ m, hkv, hd }, .bfloat16, true) catch unreachable;
+    const attn_k_rot = plan.add("attn_k_rot", &.{ 1, hkv, m, hd }, .bfloat16, true) catch unreachable;
+    const attn_v_raw = plan.add("attn_v_raw", &.{ m, hkv, hd }, .bfloat16, true) catch unreachable;
+    const attn_sdpa = plan.add("attn_sdpa", &.{ 1, hq, m, hd }, .bfloat16, true) catch unreachable;
+    const attn_mhd = plan.add("attn_mhd", &.{ m, hq, hd }, .bfloat16, true) catch unreachable;
+    const attn_gated = plan.add("attn_gated", &.{ m, q_tot }, .bfloat16, true) catch unreachable;
+    const attn_sig_g = plan.add("attn_sig_g", &.{ m, q_tot }, .bfloat16, true) catch unreachable;
 
-    // 6. MoE + Shared Expert scratch
-    for (0..4) |_| _ = plan.add("moe_idx", &.{ta}, .uint32, true) catch unreachable;
-    _ = plan.add("r_scores", &.{ta}, if (spec.active_route == .hint8) .bfloat16 else .float32, true) catch unreachable;
-    _ = plan.add("r_sg", &.{m}, if (spec.active_route == .hint8) .bfloat16 else .float32, true) catch unreachable;
-    _ = plan.add("moe_offs", &.{@intCast(spec.cfg.num_experts + 1)}, .uint32, true) catch unreachable;
-    _ = plan.add("moe_y1", &.{ ta, i_moe * 2 }, .bfloat16, true) catch unreachable;
-    for (0..3) |_| _ = plan.add("moe_mid", &.{ ta, i_moe }, .bfloat16, true) catch unreachable;
-    _ = plan.add("moe_mid_q", &.{ ta, i_moe }, .int8, true) catch unreachable;
-    _ = plan.add("moe_mid_s", &.{ @max(@divTrunc(i_moe, 256), 1), ta }, .float32, true) catch unreachable;
-    for (0..3) |_| _ = plan.add("moe_y2_i32", &.{ m, h }, .int32, true) catch unreachable;
-    _ = plan.add("moe_y2_ovf", &.{1}, .uint32, true) catch unreachable;
-    _ = plan.add("moe_y2_rovf", &.{@intCast((spec.tokens_in_step + 31) / 32)}, .uint32, true) catch unreachable;
-    if (spec.tokens_in_step >= 512) {
-        _ = plan.add("d5_ovf_idx", &.{262144}, .uint32, true) catch unreachable;
-        _ = plan.add("d5_ovf_val", &.{262144}, .int32, true) catch unreachable;
-        _ = plan.add("d5_ovf_cnt", &.{1}, .uint32, true) catch unreachable;
-        _ = plan.add("d5_ht_key", &.{524288}, .uint32, true) catch unreachable;
-        _ = plan.add("d5_ht_val", &.{524288}, .int32, true) catch unreachable;
-        _ = plan.add("d5_bloom", &.{4096}, .uint32, true) catch unreachable;
-        _ = plan.add("d5_ht_stat", &.{1}, .uint32, true) catch unreachable;
-    }
-    for (0..3) |_| _ = plan.add("moe_out_bf16", &.{ m, h }, .bfloat16, true) catch unreachable;
-    for (0..3) |_| _ = plan.add("sh_inter_bf16", &.{ m, @intCast(spec.sh_inter) }, .bfloat16, true) catch unreachable;
-    _ = plan.add("sg_sig_bf16", &.{m}, .bfloat16, true) catch unreachable;
-    _ = plan.add("sg_sig_f32", &.{m}, .float32, true) catch unreachable;
+    const qsa_qk_raw = plan.add("qsa_qk_raw", &.{ m, @intCast((qsa_nh + 1) * qsa_hd) }, .bfloat16, true) catch unreachable;
+    const qsa_q_raw = plan.add("qsa_q_raw", &.{ m, @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16, true) catch unreachable;
+    const qsa_q_norm = plan.add("qsa_q_norm", &.{ m, @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16, true) catch unreachable;
+    const qsa_q_rot = plan.add("qsa_q_rot", &.{ 1, @intCast(qsa_nh), m, @intCast(qsa_hd) }, .bfloat16, true) catch unreachable;
+    const qsa_k_raw = plan.add("qsa_k_raw", &.{ m, @intCast(qsa_hd) }, .bfloat16, true) catch unreachable;
+    const qsa_cat_k = plan.add("qsa_cat_k", &.{ @intCast(qsa_max_cat), @intCast(qsa_hd) }, .bfloat16, true) catch unreachable;
+    const qsa_pool_in_f32 = plan.add("qsa_pool_in_f32", &.{ @intCast(qsa_max_new), @intCast(qsa_blk_sz), @intCast(qsa_hd) }, .float32, true) catch unreachable;
+    const qsa_pool_mean_f32 = plan.add("qsa_pool_mean_f32", &.{ @intCast(qsa_max_new), @intCast(qsa_hd) }, .float32, true) catch unreachable;
+    const qsa_pool_mean_bf16 = plan.add("qsa_pool_mean_bf16", &.{ @intCast(qsa_max_new), @intCast(qsa_hd) }, .bfloat16, true) catch unreachable;
+    const qsa_pool_norm_bf16 = plan.add("qsa_pool_norm_bf16", &.{ @intCast(qsa_max_new), @intCast(qsa_hd) }, .bfloat16, true) catch unreachable;
+    const qsa_pool_rot_bf16 = plan.add("qsa_pool_rot_bf16", &.{ 1, 1, @intCast(qsa_max_new), @intCast(qsa_hd) }, .bfloat16, true) catch unreachable;
+    const qsa_scores = plan.add("qsa_scores", &.{ m, qsa_nb }, .float32, true) catch unreachable;
+    const qsa_ids = plan.add("qsa_ids", &.{ m, qsa_k_sel }, .int32, true) catch unreachable;
+    const qsa_pacc = plan.add("qsa_pacc", &.{ hq, @intCast(qsa_splits), hd }, .float32, true) catch unreachable;
+    const qsa_pml = plan.add("qsa_pml", &.{ hq, @intCast(qsa_splits), 2 }, .float32, true) catch unreachable;
+    const qsa_pos_i32 = plan.add("qsa_pos_i32", &.{1}, .int32, has_tnx_qsa) catch unreachable;
+    const qsa_q_q = plan.add("qsa_q_q", &.{ 1, 4, m, 128 }, .int8, has_tnx_qsa) catch unreachable;
+    const qsa_q_s = plan.add("qsa_q_s", &.{4 * m}, .float32, has_tnx_qsa) catch unreachable;
+    const qsa_k_pool_q = plan.add("qsa_k_pool_q", &.{ 1, qsa_nb, 128 }, .int8, has_tnx_qsa) catch unreachable;
+    const qsa_k_pool_s = plan.add("qsa_k_pool_s", &.{qsa_nb}, .float32, has_tnx_qsa) catch unreachable;
+    const qsa_kv_part = plan.add("qsa_kv_part", &.{ 2, 2, 64, 256 }, .float32, has_tnx_qsa_pre) catch unreachable;
+    const qsa_k_mu = plan.add("qsa_k_mu", &.{ 1, 2, 256 }, .float32, has_tnx_qsa_pre) catch unreachable;
+    const qsa_vm = plan.add("qsa_vm", &.{ 1, 2, 256 }, .float32, has_tnx_qsa_pre) catch unreachable;
+    const qsa_kv_kq = plan.add("qsa_kv_kq", &.{ 1, 2, l_pad_cap, 256 }, .int8, has_tnx_qsa_pre) catch unreachable;
+    const qsa_kv_vq = plan.add("qsa_kv_vq", &.{ 1, 2, l_pad_cap, 256 }, .int8, has_tnx_qsa_pre) catch unreachable;
+    const qsa_kv_ks = plan.add("qsa_kv_ks", &.{2 * l_pad_cap}, .float32, has_tnx_qsa_pre) catch unreachable;
+    const qsa_attn_qq = plan.add("qsa_attn_qq", &.{ 1, 16, m, 256 }, .int8, has_tnx_qsa_pre) catch unreachable;
+    const qsa_attn_qs = plan.add("qsa_attn_qs", &.{16 * m}, .float32, has_tnx_qsa_pre) catch unreachable;
 
-    // 7. PLE scratch (hoisted before layer loop)
-    if (spec.has_ple) {
-        const nsz: i32 = @intCast(@max(spec.ple_ngram_size, 2));
-        const nh: i32 = @intCast(@max(spec.ple_n_heads, 1));
-        const emb_d: i32 = @intCast(@max(spec.ple_emb_dim, spec.cfg.hidden_size));
-        const ple_hd: i32 = @max(@divTrunc(emb_d, nh), 1);
-        _ = plan.add("ple_toks", &.{ m, nsz }, .uint32, true) catch unreachable;
-        _ = plan.add("ple_params", &.{80}, .int64, true) catch unreachable;
-        _ = plan.add("ple_out", &.{ m, nh, ple_hd }, .bfloat16, true) catch unreachable;
-        if (emb_d != h) {
-            _ = plan.add("ple_lin_rot", &.{ m, emb_d }, .bfloat16, true) catch unreachable;
-            _ = plan.add("ple_lin_q", &.{ m, emb_d }, .int8, true) catch unreachable;
-            _ = plan.add("ple_lin_s", &.{ @max(@divTrunc(emb_d, 256), 1), m }, .float32, true) catch unreachable;
-        }
-        const st_len: i32 = @intCast(@max((spec.ple_k_size -| 1) * @max(spec.ple_ngram_size, 1), 1));
-        _ = plan.add("ple_conv_next", &.{ 1, st_len, kh }, .bfloat16, true) catch unreachable;
-        _ = plan.add("ple_zero_state", &.{ 1, st_len, kh }, .bfloat16, true) catch unreachable;
-    }
+    const r_inds = plan.add("r_inds", &.{ta}, .uint32, true) catch unreachable;
+    const r_scores = plan.add("r_scores", &.{ta}, r_dt, true) catch unreachable;
+    const r_sg = plan.add("r_sg", &.{m}, r_dt, true) catch unreachable;
+    const moe_offs = plan.add("moe_offs", &.{@intCast(spec.cfg.num_experts + 1)}, .uint32, true) catch unreachable;
+    const moe_toks = plan.add("moe_toks", &.{ta}, .uint32, true) catch unreachable;
+    const moe_id_toks = plan.add("moe_id_toks", &.{ta}, .uint32, true) catch unreachable;
+    const moe_rws = plan.add("moe_rws", &.{ta}, .float32, true) catch unreachable;
+    const moe_y1 = plan.add("moe_y1", &.{ ta, i_moe * 2 }, .bfloat16, true) catch unreachable;
+    const moe_g = plan.add("moe_g", &.{ ta, i_moe }, .bfloat16, true) catch unreachable;
+    const moe_u = plan.add("moe_u", &.{ ta, i_moe }, .bfloat16, true) catch unreachable;
+    const moe_mid = plan.add("moe_mid", &.{ ta, i_moe }, .bfloat16, true) catch unreachable;
+    const moe_mid_q = plan.add("moe_mid_q", &.{ ta, i_moe }, .int8, true) catch unreachable;
+    const moe_mid_s = plan.add("moe_mid_s", &.{ @max(@divTrunc(i_moe, 256), 1), ta }, .float32, true) catch unreachable;
+    const moe_y2_acc = plan.add("moe_y2_acc", &.{ m, h }, .int32, true) catch unreachable;
+    const moe_y2_hi = plan.add("moe_y2_hi", &.{ m, h }, .int32, true) catch unreachable;
+    const moe_y2_ovf = plan.add("moe_y2_ovf", &.{1}, .uint32, true) catch unreachable;
+    const moe_y2_rovf = plan.add("moe_y2_rovf", &.{@intCast((spec.tokens_in_step + 31) / 32)}, .uint32, true) catch unreachable;
+    const d5_ovf_idx = plan.add("d5_ovf_idx", &.{262144}, .uint32, use_det5) catch unreachable;
+    const d5_ovf_val = plan.add("d5_ovf_val", &.{262144}, .int32, use_det5) catch unreachable;
+    const d5_ovf_cnt = plan.add("d5_ovf_cnt", &.{1}, .uint32, use_det5) catch unreachable;
+    const d5_ht_key = plan.add("d5_ht_key", &.{524288}, .uint32, use_det5) catch unreachable;
+    const d5_ht_val = plan.add("d5_ht_val", &.{524288}, .int32, use_det5) catch unreachable;
+    const d5_bloom = plan.add("d5_bloom", &.{4096}, .uint32, use_det5) catch unreachable;
+    const d5_ht_stat = plan.add("d5_ht_stat", &.{1}, .uint32, use_det5) catch unreachable;
+    const moe_y2_f32 = plan.add("moe_y2_f32", &.{ m, h }, .float32, true) catch unreachable;
+    const moe_y2_bf16 = plan.add("moe_y2_bf16", &.{ m, h }, .bfloat16, true) catch unreachable;
+    const sh_g = plan.add("sh_g", &.{ m, @intCast(spec.sh_inter) }, .bfloat16, true) catch unreachable;
+    const sh_u = plan.add("sh_u", &.{ m, @intCast(spec.sh_inter) }, .bfloat16, true) catch unreachable;
+    const sh_act = plan.add("sh_act", &.{ m, @intCast(spec.sh_inter) }, .bfloat16, true) catch unreachable;
+    const sh_down = plan.add("sh_down", &.{ m, h }, .bfloat16, true) catch unreachable;
+    const sg_sig_bf16 = plan.add("sg_sig_bf16", &.{m}, .bfloat16, true) catch unreachable;
+    const sg_sig_f32 = plan.add("sg_sig_f32", &.{m}, .float32, true) catch unreachable;
+    const sh_gated = plan.add("sh_gated", &.{ m, h }, .bfloat16, true) catch unreachable;
 
-    // 8. Logits scratch
-    if (spec.emit_logits) {
-        const lm_rows: i32 = if (spec.regime == .prefill) 1 else m;
-        _ = plan.add("logits_bf16", &.{ lm_rows, @intCast(spec.cfg.vocab_size) }, .bfloat16, true) catch unreachable;
-    }
+    const ple_toks = plan.add("ple_toks", &.{ m, nsz }, .uint32, spec.has_ple) catch unreachable;
+    const ple_params = plan.add("ple_params", &.{80}, .int64, spec.has_ple) catch unreachable;
+    const ple_out = plan.add("ple_out", &.{ m, ple_nh, ple_hd }, .bfloat16, spec.has_ple) catch unreachable;
+    const ple_conv_next = plan.add("ple_conv_next", &.{ 1, ple_st_len, kh }, .bfloat16, spec.has_ple) catch unreachable;
+    const ple_zero_state = plan.add("ple_zero_state", &.{ 1, ple_st_len, kh }, .bfloat16, spec.has_ple) catch unreachable;
+    const logits_bf16 = plan.add("logits_bf16", &.{ lm_rows, @intCast(spec.cfg.vocab_size) }, .bfloat16, spec.emit_logits) catch unreachable;
 
-    return plan;
+    return .{
+        .plan = plan,
+        .h_a = h_a,
+        .h_b = h_b,
+        .mixed = mixed,
+        .inj = inj,
+        .br_out = br_out,
+        .lin_h = lin_h,
+        .lin_kh = lin_kh,
+        .lin_lr = lin_lr,
+        .lin_gdn = lin_gdn,
+        .lin_attn = lin_attn,
+        .lin_sh = lin_sh,
+        .lin_ple = lin_ple,
+        .hc_n4_unit = hc_n4_unit,
+        .hc_n4 = hc_n4,
+        .hc_down = hc_down,
+        .hc_act = hc_act,
+        .hc_ones_lr = hc_ones_lr,
+        .hc_up = hc_up,
+        .hc_mix = hc_mix,
+        .hc_prod = hc_prod,
+        .hc_raw_inj = hc_raw_inj,
+        .hc_sig_inj = hc_sig_inj,
+        .hc_two_s = hc_two_s,
+        .hc_add4 = hc_add4,
+        .gdn_qkv = gdn_qkv,
+        .gdn_z = gdn_z,
+        .gdn_a = gdn_a,
+        .gdn_b = gdn_b,
+        .gdn_q = gdn_q,
+        .gdn_k = gdn_k,
+        .gdn_v = gdn_v,
+        .gdn_g = gdn_g,
+        .gdn_beta = gdn_beta,
+        .gdn_y = gdn_y,
+        .gdn_gated = gdn_gated,
+        .gdn_qkvz = gdn_qkvz,
+        .gdn_ab = gdn_ab,
+        .gdn_wy_w = gdn_wy_w,
+        .gdn_wy_u = gdn_wy_u,
+        .gdn_wy_a = gdn_wy_a,
+        .gdn_wy_gcum = gdn_wy_gcum,
+        .gdn_wy_q = gdn_wy_q,
+        .gdn_wy_k = gdn_wy_k,
+        .gdn_conv_next = gdn_conv_next,
+        .gdn_state_next = gdn_state_next,
+        .attn_q_full = attn_q_full,
+        .attn_q_raw = attn_q_raw,
+        .attn_q_gate = attn_q_gate,
+        .attn_q_norm = attn_q_norm,
+        .attn_q_rot = attn_q_rot,
+        .attn_k_raw = attn_k_raw,
+        .attn_k_norm = attn_k_norm,
+        .attn_k_rot = attn_k_rot,
+        .attn_v_raw = attn_v_raw,
+        .attn_sdpa = attn_sdpa,
+        .attn_mhd = attn_mhd,
+        .attn_gated = attn_gated,
+        .attn_sig_g = attn_sig_g,
+        .qsa_qk_raw = qsa_qk_raw,
+        .qsa_q_raw = qsa_q_raw,
+        .qsa_q_norm = qsa_q_norm,
+        .qsa_q_rot = qsa_q_rot,
+        .qsa_k_raw = qsa_k_raw,
+        .qsa_cat_k = qsa_cat_k,
+        .qsa_pool_in_f32 = qsa_pool_in_f32,
+        .qsa_pool_mean_f32 = qsa_pool_mean_f32,
+        .qsa_pool_mean_bf16 = qsa_pool_mean_bf16,
+        .qsa_pool_norm_bf16 = qsa_pool_norm_bf16,
+        .qsa_pool_rot_bf16 = qsa_pool_rot_bf16,
+        .qsa_scores = qsa_scores,
+        .qsa_ids = qsa_ids,
+        .qsa_pacc = qsa_pacc,
+        .qsa_pml = qsa_pml,
+        .qsa_pos_i32 = qsa_pos_i32,
+        .qsa_q_q = qsa_q_q,
+        .qsa_q_s = qsa_q_s,
+        .qsa_k_pool_q = qsa_k_pool_q,
+        .qsa_k_pool_s = qsa_k_pool_s,
+        .qsa_kv_part = qsa_kv_part,
+        .qsa_k_mu = qsa_k_mu,
+        .qsa_vm = qsa_vm,
+        .qsa_kv_kq = qsa_kv_kq,
+        .qsa_kv_vq = qsa_kv_vq,
+        .qsa_kv_ks = qsa_kv_ks,
+        .qsa_attn_qq = qsa_attn_qq,
+        .qsa_attn_qs = qsa_attn_qs,
+        .r_inds = r_inds,
+        .r_scores = r_scores,
+        .r_sg = r_sg,
+        .moe_offs = moe_offs,
+        .moe_toks = moe_toks,
+        .moe_id_toks = moe_id_toks,
+        .moe_rws = moe_rws,
+        .moe_y1 = moe_y1,
+        .moe_g = moe_g,
+        .moe_u = moe_u,
+        .moe_mid = moe_mid,
+        .moe_mid_q = moe_mid_q,
+        .moe_mid_s = moe_mid_s,
+        .moe_y2_acc = moe_y2_acc,
+        .moe_y2_hi = moe_y2_hi,
+        .moe_y2_ovf = moe_y2_ovf,
+        .moe_y2_rovf = moe_y2_rovf,
+        .d5_ovf_idx = d5_ovf_idx,
+        .d5_ovf_val = d5_ovf_val,
+        .d5_ovf_cnt = d5_ovf_cnt,
+        .d5_ht_key = d5_ht_key,
+        .d5_ht_val = d5_ht_val,
+        .d5_bloom = d5_bloom,
+        .d5_ht_stat = d5_ht_stat,
+        .moe_y2_f32 = moe_y2_f32,
+        .moe_y2_bf16 = moe_y2_bf16,
+        .sh_g = sh_g,
+        .sh_u = sh_u,
+        .sh_act = sh_act,
+        .sh_down = sh_down,
+        .sg_sig_bf16 = sg_sig_bf16,
+        .sg_sig_f32 = sg_sig_f32,
+        .sh_gated = sh_gated,
+        .ple_toks = ple_toks,
+        .ple_params = ple_params,
+        .ple_out = ple_out,
+        .ple_conv_next = ple_conv_next,
+        .ple_zero_state = ple_zero_state,
+        .logits_bf16 = logits_bf16,
+    };
 }
 
 /// Single-source-of-truth exact page-aligned scratch byte count for `executeForwardStep`,
 /// derived directly from `buildScratchBufferPlan`.
 pub fn exactStepScratchBytes(spec: StepScratchSpec) u64 {
-    const plan = buildScratchBufferPlan(spec);
-    return plan.exactBytes(4096);
+    const sp = buildScratchBufferPlan(spec);
+    return sp.plan.exactBytes(4096);
 }
 
 /// Computes the exact executor scratch arena capacity (bytes) needed to execute ANY request up to
@@ -526,8 +1095,8 @@ pub fn computeExecutorScratchBytes(
 /// and resets `scratch` afterward so `ArenaOutOfMemory` can NEVER happen on a request fitting
 /// the declared `context_window`.
 pub fn dryRunVerifyScratch(scratch: *qs.Arena, spec: StepScratchSpec) qs.Error!u64 {
-    const plan = buildScratchBufferPlan(spec);
-    return plan.dryRunVerify(scratch) catch |err| switch (err) {
+    const sp = buildScratchBufferPlan(spec);
+    return sp.plan.dryRunVerify(scratch) catch |err| switch (err) {
         error.DTypeMismatch, error.RankMismatch, error.ShapeMismatch, error.InvalidAxisPermutation, error.BufferPlanOverflow, error.SlotDisabled => error.InvalidShape,
         else => |qs_err| qs_err,
     };
@@ -601,12 +1170,46 @@ pub fn executeForwardStep(
 
     try scratch.reset();
 
-    // ── Scratch allocations (one arena reset, zero heap allocs) ──────────────
-    const h_a = try scratch.allocTensor(&.{ m, hc, h }, .bfloat16);
-    const h_b = try scratch.allocTensor(&.{ m, hc, h }, .bfloat16);
-    const mixed = try scratch.allocTensor(&.{ m, h }, .bfloat16);
-    const inj = try scratch.allocTensor(&.{ m, hc }, .bfloat16);
-    const br_out = try scratch.allocTensor(&.{ m, h }, .bfloat16);
+    var ple_emb_dim_i32: i32 = h;
+    var ple_k_size_u32: u32 = @max(cfg.ple_conv_kernel, 2);
+    var has_ple_layer = false;
+    for (weights.layers) |lw| {
+        if (lw.ple) |pw| {
+            has_ple_layer = true;
+            ple_emb_dim_i32 = linearInDim(pw.key_proj);
+            ple_k_size_u32 = @intCast(pw.conv_w.shape[1]);
+            break;
+        }
+    }
+    const qsa_nb: i32 = if (slot_state.qsa_k_pools.len > 0) slot_state.qsa_k_pools[0].shape[0] else 16;
+    const ple_n_heads_u32: u32 = if (ple_ngram) |nh| @max(nh.n_heads, 1) else 1;
+    const ple_ngram_sz_u32: u32 = if (ple_ngram) |nh| @max(nh.ngram_size, 2) else @max(cfg.ple.ngram_size, 2);
+
+    // ── Single-owner scratch allocation via `quickweights.BufferPlan` ────────
+    const step_scratch_plan = buildScratchBufferPlan(.{
+        .cfg = cfg,
+        .active_route = active_route,
+        .regime = regime,
+        .tokens_in_step = m_u32,
+        .qsa_nb = @intCast(@max(qsa_nb, 16)),
+        .gdn_hv = gdn_hv,
+        .gdn_hk = gdn_hk,
+        .gdn_dk = gdn_dk,
+        .sh_inter = @intCast(sh_inter),
+        .ple_emb_dim = @intCast(ple_emb_dim_i32),
+        .ple_k_size = ple_k_size_u32,
+        .has_ple = has_ple_layer,
+        .ple_n_heads = ple_n_heads_u32,
+        .ple_ngram_size = ple_ngram_sz_u32,
+        .emit_logits = emit_logits,
+    });
+    const sc = try step_scratch_plan.allocTensors(scratch);
+
+    const h_a = sc.h_a;
+    const h_b = sc.h_b;
+    const mixed = sc.mixed;
+    const inj = sc.inj;
+    const br_out = sc.br_out;
 
     // Populate initial HC stream from `embed_tokens` (`[M, HC, H]`, replicated across streams)
     {
@@ -624,220 +1227,137 @@ pub fn executeForwardStep(
         }
     }
 
-    // Shared linear activation scratch for H, KH, lowrank, I_sh, HV*DK, HQ*D
-    const lin_sc_h: linear_dispatch.LinearScratch = .{
-        .rot_bf16 = try scratch.allocTensor(&.{ m, h }, .bfloat16),
-        .quant_i8 = try scratch.allocTensor(&.{ m, h }, .int8),
-        .quant_s = try scratch.allocTensor(&.{ @max(@divTrunc(h, 256), 1), m }, .float32),
-    };
-    const lin_sc_kh: linear_dispatch.LinearScratch = .{
-        .rot_bf16 = try scratch.allocTensor(&.{ m, kh }, .bfloat16),
-        .quant_i8 = try scratch.allocTensor(&.{ m, kh }, .int8),
-        .quant_s = try scratch.allocTensor(&.{ @max(@divTrunc(kh, 256), 1), m }, .float32),
-    };
-    const lin_sc_lr: linear_dispatch.LinearScratch = .{
-        .rot_bf16 = try scratch.allocTensor(&.{ m, lr }, .bfloat16),
-        .quant_i8 = try scratch.allocTensor(&.{ m, lr }, .int8),
-        .quant_s = try scratch.allocTensor(&.{ @max(@divTrunc(lr, 256), 1), m }, .float32),
-    };
+    const lin_sc_h = sc.lin_sc_h;
+    const lin_sc_kh = sc.lin_sc_kh;
+    const lin_sc_lr = sc.lin_sc_lr;
+    @memset(sc.ones_lr.hostSlice(u16).?, qs.f32ToBf16(1.0));
+    sc.two_s.hostSlice(u16).?[0] = qs.f32ToBf16(2.0);
+    const hc_sc = sc.hc_sc;
 
-    const ones_lr = try scratch.allocTensor(&.{ m, lr }, .bfloat16);
-    @memset(ones_lr.hostSlice(u16).?, qs.f32ToBf16(1.0));
-    const two_s = try scratch.allocTensor(&.{1}, .bfloat16);
-    two_s.hostSlice(u16).?[0] = qs.f32ToBf16(2.0);
-
-    const hc_sc: HcScratch = .{
-        .n4_unit = try scratch.allocTensor(&.{ m, hc, h }, .bfloat16),
-        .n4 = try scratch.allocTensor(&.{ m, hc, h }, .bfloat16),
-        .down = try scratch.allocTensor(&.{ m, lr }, .bfloat16),
-        .act = try scratch.allocTensor(&.{ m, lr }, .bfloat16),
-        .ones_lr = ones_lr,
-        .up = try scratch.allocTensor(&.{ m, kh }, .bfloat16),
-        .mix = try scratch.allocTensor(&.{ m, hc, h }, .bfloat16),
-        .prod = try scratch.allocTensor(&.{ m, hc, h }, .bfloat16),
-        .raw_inj = try scratch.allocTensor(&.{ m, hc }, .bfloat16),
-        .sig_inj = try scratch.allocTensor(&.{ m, hc }, .bfloat16),
-        .two_s = two_s,
-        .add4 = try scratch.allocTensor(&.{ m, hc, h }, .bfloat16),
-        .lin_scratch_kh = lin_sc_kh,
-        .lin_scratch_lr = lin_sc_lr,
-    };
-
-    // GDN scratch
-    const qkv_dim: i32 = @intCast((2 * gdn_hk + gdn_hv) * gdn_dk);
-    const val_dim: i32 = @intCast(gdn_hv * gdn_dk);
-    const gdn_qkv = try scratch.allocTensor(&.{ m, qkv_dim }, .bfloat16);
-    const gdn_z = try scratch.allocTensor(&.{ m, val_dim }, .bfloat16);
-    const gdn_a = try scratch.allocTensor(&.{ m, @intCast(gdn_hv) }, .bfloat16);
-    const gdn_b = try scratch.allocTensor(&.{ m, @intCast(gdn_hv) }, .bfloat16);
-    const gdn_q = try scratch.allocTensor(&.{ 1, m, @intCast(gdn_hk), @intCast(gdn_dk) }, .bfloat16);
-    const gdn_k = try scratch.allocTensor(&.{ 1, m, @intCast(gdn_hk), @intCast(gdn_dk) }, .bfloat16);
-    const gdn_v = try scratch.allocTensor(&.{ 1, m, @intCast(gdn_hv), @intCast(gdn_dk) }, .bfloat16);
-    const gdn_g = try scratch.allocTensor(&.{ 1, m, @intCast(gdn_hv) }, .float32);
-    const gdn_beta = try scratch.allocTensor(&.{ 1, m, @intCast(gdn_hv) }, .float32);
-    const gdn_y = try scratch.allocTensor(&.{ 1, m, @intCast(gdn_hv), @intCast(gdn_dk) }, .bfloat16);
-    const gdn_gated = try scratch.allocTensor(&.{ m, val_dim }, .bfloat16);
-    const lin_sc_gdn: linear_dispatch.LinearScratch = .{
-        .rot_bf16 = try scratch.allocTensor(&.{ m, val_dim }, .bfloat16),
-        .quant_i8 = try scratch.allocTensor(&.{ m, val_dim }, .int8),
-        .quant_s = try scratch.allocTensor(&.{ @max(@divTrunc(val_dim, 256), 1), m }, .float32),
-    };
+    const gdn_qkv = sc.gdn_qkv;
+    const gdn_z = sc.gdn_z;
+    const gdn_a = sc.gdn_a;
+    const gdn_b = sc.gdn_b;
+    const gdn_q = sc.gdn_q;
+    const gdn_k = sc.gdn_k;
+    const gdn_v = sc.gdn_v;
+    const gdn_g = sc.gdn_g;
+    const gdn_beta = sc.gdn_beta;
+    const gdn_y = sc.gdn_y;
+    const gdn_gated = sc.gdn_gated;
+    const lin_sc_gdn = sc.lin_sc_gdn;
     const has_tnx_gdn = hasTurbonaxGdnPrefill(m_u32, gdn_hk, gdn_hv, gdn_dk);
-    const gdn_nc: i32 = @intCast((m_u32 + 63) / 64);
-    const gdn_sqk: i32 = gdn_nc * 64;
-    const gdn_qkvz = if (has_tnx_gdn) try scratch.allocTensor(&.{ m, 12288 }, .bfloat16) else null;
-    const gdn_ab = if (has_tnx_gdn) try scratch.allocTensor(&.{ m, 64 }, .bfloat16) else null;
-    const gdn_wy_w = if (has_tnx_gdn) try scratch.allocTensor(&.{ 1, 32, gdn_nc, 64, 128 }, .bfloat16) else null;
-    const gdn_wy_u = if (has_tnx_gdn) try scratch.allocTensor(&.{ 1, 32, gdn_nc, 64, 128 }, .bfloat16) else null;
-    const gdn_wy_a = if (has_tnx_gdn) try scratch.allocTensor(&.{ 1, 32, gdn_nc, 64, 64 }, .bfloat16) else null;
-    const gdn_wy_gcum = if (has_tnx_gdn) try scratch.allocTensor(&.{ 1, 32, gdn_nc, 64 }, .float32) else null;
-    const gdn_wy_q = if (has_tnx_gdn) try scratch.allocTensor(&.{ 1, gdn_sqk, 16, 128 }, .bfloat16) else null;
-    const gdn_wy_k = if (has_tnx_gdn) try scratch.allocTensor(&.{ 1, gdn_sqk, 16, 128 }, .bfloat16) else null;
-    const gdn_conv_next = if (has_tnx_gdn) try scratch.allocTensor(&.{ 1, 3, 8192 }, .bfloat16) else null;
-    const gdn_state_next = if (has_tnx_gdn) try scratch.allocTensor(&.{ 1, 32, 128, 128 }, .float32) else null;
+    const gdn_qkvz = sc.gdn_qkvz;
+    const gdn_ab = sc.gdn_ab;
+    const gdn_wy_w = sc.gdn_wy_w;
+    const gdn_wy_u = sc.gdn_wy_u;
+    const gdn_wy_a = sc.gdn_wy_a;
+    const gdn_wy_gcum = sc.gdn_wy_gcum;
+    const gdn_wy_q = sc.gdn_wy_q;
+    const gdn_wy_k = sc.gdn_wy_k;
+    const gdn_conv_next = sc.gdn_conv_next;
+    const gdn_state_next = sc.gdn_state_next;
 
-    // Full-Attention + QSA scratch
     const q_tot: i32 = @intCast(hq * hd);
     const kv_tot: i32 = @intCast(hkv * hd);
-    const attn_q_full = try scratch.allocTensor(&.{ m, q_tot * 2 }, .bfloat16);
-    const attn_q_raw = try scratch.allocTensor(&.{ m, @intCast(hq), @intCast(hd) }, .bfloat16);
-    const attn_q_gate = try scratch.allocTensor(&.{ m, @intCast(hq), @intCast(hd) }, .bfloat16);
-    const attn_q_norm = try scratch.allocTensor(&.{ m, @intCast(hq), @intCast(hd) }, .bfloat16);
-    const attn_q_rot = try scratch.allocTensor(&.{ 1, @intCast(hq), m, @intCast(hd) }, .bfloat16);
-    const attn_k_raw = try scratch.allocTensor(&.{ m, @intCast(hkv), @intCast(hd) }, .bfloat16);
-    const attn_k_norm = try scratch.allocTensor(&.{ m, @intCast(hkv), @intCast(hd) }, .bfloat16);
-    const attn_k_rot = try scratch.allocTensor(&.{ 1, @intCast(hkv), m, @intCast(hd) }, .bfloat16);
-    const attn_v_raw = try scratch.allocTensor(&.{ m, @intCast(hkv), @intCast(hd) }, .bfloat16);
-    const attn_sdpa = try scratch.allocTensor(&.{ 1, @intCast(hq), m, @intCast(hd) }, .bfloat16);
-    const attn_mhd = try scratch.allocTensor(&.{ m, @intCast(hq), @intCast(hd) }, .bfloat16);
-    const attn_gated = try scratch.allocTensor(&.{ m, q_tot }, .bfloat16);
-    // Hoisted out of the layer loop so per-step scratch is strictly O(1) in `num_hidden_layers`.
-    const attn_sig_g = try scratch.allocTensor(&.{ m, q_tot }, .bfloat16);
-    const lin_sc_attn: linear_dispatch.LinearScratch = .{
-        .rot_bf16 = try scratch.allocTensor(&.{ m, q_tot }, .bfloat16),
-        .quant_i8 = try scratch.allocTensor(&.{ m, q_tot }, .int8),
-        .quant_s = try scratch.allocTensor(&.{ @max(@divTrunc(q_tot, 256), 1), m }, .float32),
-    };
+    const attn_q_full = sc.attn_q_full;
+    const attn_q_raw = sc.attn_q_raw;
+    const attn_q_gate = sc.attn_q_gate;
+    const attn_q_norm = sc.attn_q_norm;
+    const attn_q_rot = sc.attn_q_rot;
+    const attn_k_raw = sc.attn_k_raw;
+    const attn_k_norm = sc.attn_k_norm;
+    const attn_k_rot = sc.attn_k_rot;
+    const attn_v_raw = sc.attn_v_raw;
+    const attn_sdpa = sc.attn_sdpa;
+    const attn_mhd = sc.attn_mhd;
+    const attn_gated = sc.attn_gated;
+    const attn_sig_g = sc.attn_sig_g;
+    const lin_sc_attn = sc.lin_sc_attn;
     const qsa_nh: u32 = @max(cfg.qsa.n_heads, 1);
     const qsa_hd: u32 = @max(cfg.qsa.head_dim, 128);
     const qsa_qk_dim: i32 = @intCast((qsa_nh + 1) * qsa_hd);
     const qsa_q_dim: i32 = @intCast(qsa_nh * qsa_hd);
-    const qsa_qk_raw = try scratch.allocTensor(&.{ m, qsa_qk_dim }, .bfloat16);
-    const qsa_q_raw = try scratch.allocTensor(&.{ m, @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16);
-    const qsa_q_norm = try scratch.allocTensor(&.{ m, @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16);
-    const qsa_q_rot = try scratch.allocTensor(&.{ 1, @intCast(qsa_nh), m, @intCast(qsa_hd) }, .bfloat16);
-    const qsa_k_raw = try scratch.allocTensor(&.{ m, @intCast(qsa_hd) }, .bfloat16);
-    const qsa_nb: i32 = if (slot_state.qsa_k_pools.len > 0) slot_state.qsa_k_pools[0].shape[0] else 16;
+    const qsa_qk_raw = sc.qsa_qk_raw;
+    const qsa_q_raw = sc.qsa_q_raw;
+    const qsa_q_norm = sc.qsa_q_norm;
+    const qsa_q_rot = sc.qsa_q_rot;
+    const qsa_k_raw = sc.qsa_k_raw;
     const qsa_blk_sz: u32 = @max(cfg.qsa.compress_ratio, 1);
-    const qsa_max_cat: u32 = qsa_blk_sz + m_u32;
-    const qsa_max_new_blks: u32 = @max(qsa_max_cat / qsa_blk_sz, 1);
-    const qsa_cat_k = try scratch.allocTensor(&.{ @intCast(qsa_max_cat), @intCast(qsa_hd) }, .bfloat16);
-    const qsa_pool_in_f32 = try scratch.allocTensor(&.{ @intCast(qsa_max_new_blks), @intCast(qsa_blk_sz), @intCast(qsa_hd) }, .float32);
-    const qsa_pool_mean_f32 = try scratch.allocTensor(&.{ @intCast(qsa_max_new_blks), @intCast(qsa_hd) }, .float32);
-    const qsa_pool_mean_bf16 = try scratch.allocTensor(&.{ @intCast(qsa_max_new_blks), @intCast(qsa_hd) }, .bfloat16);
-    const qsa_pool_norm_bf16 = try scratch.allocTensor(&.{ @intCast(qsa_max_new_blks), @intCast(qsa_hd) }, .bfloat16);
-    const qsa_pool_rot_bf16 = try scratch.allocTensor(&.{ 1, 1, @intCast(qsa_max_new_blks), @intCast(qsa_hd) }, .bfloat16);
-    const qsa_scores = try scratch.allocTensor(&.{ m, qsa_nb }, .float32);
-    const qsa_k_sel: i32 = @intCast(@min(@max(cfg.qsa.budget / qsa_blk_sz, 1), @as(u32, @intCast(@max(qsa_nb, 1)))));
-    const qsa_ids = try scratch.allocTensor(&.{ m, qsa_k_sel }, .int32);
-    const qsa_dec_splits: u32 = @max(turbonax.attn.bf16.QSA_DECODE_MERGE_NS, turbonax_qsa.graphs.DECODE_NS_65);
-    const qsa_pacc = try scratch.allocTensor(&.{ @intCast(hq), @intCast(qsa_dec_splits), @intCast(hd) }, .float32);
-    const qsa_pml = try scratch.allocTensor(&.{ @intCast(hq), @intCast(qsa_dec_splits), 2 }, .float32);
+    const qsa_cat_k = sc.qsa_cat_k;
+    const qsa_pool_in_f32 = sc.qsa_pool_in_f32;
+    const qsa_pool_mean_f32 = sc.qsa_pool_mean_f32;
+    const qsa_pool_mean_bf16 = sc.qsa_pool_mean_bf16;
+    const qsa_pool_norm_bf16 = sc.qsa_pool_norm_bf16;
+    const qsa_pool_rot_bf16 = sc.qsa_pool_rot_bf16;
+    const qsa_scores = sc.qsa_scores;
+    const qsa_ids = sc.qsa_ids;
+    const qsa_pacc = sc.qsa_pacc;
+    const qsa_pml = sc.qsa_pml;
     const qsa_rope_dim: u32 = @min(qsa_hd, cfg.rotaryDims());
     const has_tnx_qsa = hasTurbonaxQsa(cfg);
-    const qsa_pos_i32: ?qs.Tensor = if (has_tnx_qsa) blk_qpos: {
-        const t = try scratch.allocTensor(&.{1}, .int32);
-        t.hostSlice(i32).?[0] = 0;
-        break :blk_qpos t;
-    } else null;
-    const qsa_q_q = if (has_tnx_qsa) try scratch.allocTensor(&.{ 1, 4, m, 128 }, .int8) else null;
-    const qsa_q_s = if (has_tnx_qsa) try scratch.allocTensor(&.{4 * m}, .float32) else null;
-    const qsa_k_pool_q = if (has_tnx_qsa) try scratch.allocTensor(&.{ 1, qsa_nb, 128 }, .int8) else null;
-    const qsa_k_pool_s = if (has_tnx_qsa) try scratch.allocTensor(&.{qsa_nb}, .float32) else null;
+    const qsa_pos_i32 = sc.qsa_pos_i32;
+    if (qsa_pos_i32) |qp| qp.hostSlice(i32).?[0] = 0;
+    const qsa_q_q = sc.qsa_q_q;
+    const qsa_q_s = sc.qsa_q_s;
+    const qsa_k_pool_q = sc.qsa_k_pool_q;
+    const qsa_k_pool_s = sc.qsa_k_pool_s;
     const qsa_l_pad_cap: i32 = qsa_nb * 4;
-    const qsa_kv_part = if (has_tnx_qsa and m_u32 > 1) try scratch.allocTensor(&.{ 2, 2, 64, 256 }, .float32) else null;
-    const qsa_k_mu = if (has_tnx_qsa and m_u32 > 1) try scratch.allocTensor(&.{ 1, 2, 256 }, .float32) else null;
-    const qsa_vm = if (has_tnx_qsa and m_u32 > 1) try scratch.allocTensor(&.{ 1, 2, 256 }, .float32) else null;
-    const qsa_kv_kq = if (has_tnx_qsa and m_u32 > 1) try scratch.allocTensor(&.{ 1, 2, qsa_l_pad_cap, 256 }, .int8) else null;
-    const qsa_kv_vq = if (has_tnx_qsa and m_u32 > 1) try scratch.allocTensor(&.{ 1, 2, qsa_l_pad_cap, 256 }, .int8) else null;
-    const qsa_kv_ks = if (has_tnx_qsa and m_u32 > 1) try scratch.allocTensor(&.{2 * qsa_l_pad_cap}, .float32) else null;
-    const qsa_attn_qq = if (has_tnx_qsa and m_u32 > 1) try scratch.allocTensor(&.{ 1, 16, m, 256 }, .int8) else null;
-    const qsa_attn_qs = if (has_tnx_qsa and m_u32 > 1) try scratch.allocTensor(&.{16 * m}, .float32) else null;
+    const qsa_kv_part = sc.qsa_kv_part;
+    const qsa_k_mu = sc.qsa_k_mu;
+    const qsa_vm = sc.qsa_vm;
+    const qsa_kv_kq = sc.qsa_kv_kq;
+    const qsa_kv_vq = sc.qsa_kv_vq;
+    const qsa_kv_ks = sc.qsa_kv_ks;
+    const qsa_attn_qq = sc.qsa_attn_qq;
+    const qsa_attn_qs = sc.qsa_attn_qs;
 
-    // MoE + Shared Expert scratch
-    const r_inds = try scratch.allocTensor(&.{ta}, .uint32);
-    const r_scores = try scratch.allocTensor(&.{ta}, if (active_route == .hint8) .bfloat16 else .float32);
-    const r_sg = try scratch.allocTensor(&.{m}, if (active_route == .hint8) .bfloat16 else .float32);
-    const moe_offs = try scratch.allocTensor(&.{@intCast(num_e + 1)}, .uint32);
-    const moe_toks = try scratch.allocTensor(&.{ta}, .uint32);
-    const moe_id_toks = try scratch.allocTensor(&.{ta}, .uint32);
+    const r_inds = sc.r_inds;
+    const r_scores = sc.r_scores;
+    const r_sg = sc.r_sg;
+    const moe_offs = sc.moe_offs;
+    const moe_toks = sc.moe_toks;
+    const moe_id_toks = sc.moe_id_toks;
     for (0..@as(usize, @intCast(ta))) |idx| moe_id_toks.hostSlice(u32).?[idx] = @intCast(idx);
-    const moe_rws = try scratch.allocTensor(&.{ta}, .float32);
-    const moe_y1 = try scratch.allocTensor(&.{ ta, i_moe * 2 }, .bfloat16);
-    const moe_g = try scratch.allocTensor(&.{ ta, i_moe }, .bfloat16);
-    const moe_u = try scratch.allocTensor(&.{ ta, i_moe }, .bfloat16);
-    const moe_mid = try scratch.allocTensor(&.{ ta, i_moe }, .bfloat16);
-    const moe_mid_q = try scratch.allocTensor(&.{ ta, i_moe }, .int8);
-    const moe_mid_s = try scratch.allocTensor(&.{ @max(@divTrunc(i_moe, 256), 1), ta }, .float32);
-    const moe_y2_acc = try scratch.allocTensor(&.{ m, h }, .int32);
-    const moe_y2_hi = try scratch.allocTensor(&.{ m, h }, .int32);
-    const moe_y2_ovf = try scratch.allocTensor(&.{1}, .uint32);
-    const moe_y2_rovf = try scratch.allocTensor(&.{@intCast((m_u32 + 31) / 32)}, .uint32);
+    const moe_rws = sc.moe_rws;
+    const moe_y1 = sc.moe_y1;
+    const moe_g = sc.moe_g;
+    const moe_u = sc.moe_u;
+    const moe_mid = sc.moe_mid;
+    const moe_mid_q = sc.moe_mid_q;
+    const moe_mid_s = sc.moe_mid_s;
+    const moe_y2_acc = sc.moe_y2_acc;
+    const moe_y2_hi = sc.moe_y2_hi;
+    const moe_y2_ovf = sc.moe_y2_ovf;
+    const moe_y2_rovf = sc.moe_y2_rovf;
     const use_det5: bool = m_u32 >= 512;
-    const d5_ovf_idx = if (use_det5) try scratch.allocTensor(&.{262144}, .uint32) else null;
-    const d5_ovf_val = if (use_det5) try scratch.allocTensor(&.{262144}, .int32) else null;
-    const d5_ovf_cnt = if (use_det5) try scratch.allocTensor(&.{1}, .uint32) else null;
-    const d5_ht_key = if (use_det5) try scratch.allocTensor(&.{524288}, .uint32) else null;
-    const d5_ht_val = if (use_det5) try scratch.allocTensor(&.{524288}, .int32) else null;
-    const d5_bloom = if (use_det5) try scratch.allocTensor(&.{4096}, .uint32) else null;
-    const d5_ht_stat = if (use_det5) try scratch.allocTensor(&.{1}, .uint32) else null;
-    const moe_y2_f32 = try scratch.allocTensor(&.{ m, h }, .float32);
-    const moe_y2_bf16 = try scratch.allocTensor(&.{ m, h }, .bfloat16);
+    const d5_ovf_idx = sc.d5_ovf_idx;
+    const d5_ovf_val = sc.d5_ovf_val;
+    const d5_ovf_cnt = sc.d5_ovf_cnt;
+    const d5_ht_key = sc.d5_ht_key;
+    const d5_ht_val = sc.d5_ht_val;
+    const d5_bloom = sc.d5_bloom;
+    const d5_ht_stat = sc.d5_ht_stat;
+    const moe_y2_f32 = sc.moe_y2_f32;
+    const moe_y2_bf16 = sc.moe_y2_bf16;
 
-    const sh_g = try scratch.allocTensor(&.{ m, sh_inter }, .bfloat16);
-    const sh_u = try scratch.allocTensor(&.{ m, sh_inter }, .bfloat16);
-    const sh_act = try scratch.allocTensor(&.{ m, sh_inter }, .bfloat16);
-    const sh_down = try scratch.allocTensor(&.{ m, h }, .bfloat16);
-    const sg_sig_bf16 = try scratch.allocTensor(&.{m}, .bfloat16);
-    const sg_sig_f32 = try scratch.allocTensor(&.{m}, .float32);
-    const sh_gated = try scratch.allocTensor(&.{ m, h }, .bfloat16);
-    const lin_sc_sh: linear_dispatch.LinearScratch = .{
-        .rot_bf16 = try scratch.allocTensor(&.{ m, sh_inter }, .bfloat16),
-        .quant_i8 = try scratch.allocTensor(&.{ m, sh_inter }, .int8),
-        .quant_s = try scratch.allocTensor(&.{ @max(@divTrunc(sh_inter, 256), 1), m }, .float32),
-    };
+    const sh_g = sc.sh_g;
+    const sh_u = sc.sh_u;
+    const sh_act = sc.sh_act;
+    const sh_down = sc.sh_down;
+    const sg_sig_bf16 = sc.sg_sig_bf16;
+    const sg_sig_f32 = sc.sg_sig_f32;
+    const sh_gated = sc.sh_gated;
+    const lin_sc_sh = sc.lin_sc_sh;
 
-    // Optional auto-built PLE gather buffers when `ple_opt == null` and `weights.ple_table != null` + `ple_ngram != null`
     var active_ple_bind: ?gpu_step.PleStepBinding = ple_opt;
     var ple_prev_updated = false;
     var ple_next_prev_toks: [8]u32 = slot_state.ple_prev_toks;
-    var ple_emb_dim_i32: i32 = h;
-    var ple_k_size_u32: u32 = @max(cfg.ple_conv_kernel, 2);
-    var has_ple_layer = false;
-    for (weights.layers) |lw| {
-        if (lw.ple) |pw| {
-            has_ple_layer = true;
-            ple_emb_dim_i32 = linearInDim(pw.key_proj);
-            ple_k_size_u32 = @intCast(pw.conv_w.shape[1]);
-            break;
-        }
-    }
-    const lin_sc_ple_hoisted: linear_dispatch.LinearScratch = if (has_ple_layer and ple_emb_dim_i32 != h)
-        .{
-            .rot_bf16 = try scratch.allocTensor(&.{ m, ple_emb_dim_i32 }, .bfloat16),
-            .quant_i8 = try scratch.allocTensor(&.{ m, ple_emb_dim_i32 }, .int8),
-            .quant_s = try scratch.allocTensor(&.{ @max(@divTrunc(ple_emb_dim_i32, 256), 1), m }, .float32),
-        }
-    else
-        lin_sc_h;
+    const lin_sc_ple_hoisted = sc.lin_sc_ple;
     const ple_dilation_hoisted: u32 = @max(cfg.ple.ngram_size, 1);
-    const ple_state_len_hoisted: i32 = @intCast(@max((ple_k_size_u32 -| 1) * ple_dilation_hoisted, 1));
-    const ple_conv_next_hoisted: ?qs.Tensor = if (has_ple_layer)
-        try scratch.allocTensor(&.{ 1, ple_state_len_hoisted, kh }, .bfloat16)
-    else
-        null;
+    const ple_conv_next_hoisted = sc.ple_conv_next;
     const ple_zero_state_hoisted: ?qs.Tensor = if (has_ple_layer and slot_state.ple_conv_state == null) blk_pz: {
-        const z = try scratch.allocTensor(&.{ 1, ple_state_len_hoisted, kh }, .bfloat16);
+        const z = sc.ple_zero_state.?;
         @memset(z.hostSlice(u16).?, 0);
         break :blk_pz z;
     } else null;
@@ -848,9 +1368,9 @@ pub fn executeForwardStep(
         if (n_heads > 0 and nsz >= 2 and nsz <= ple_hash.MAX_NGRAM_SIZE) {
             const emb_u32: u32 = @intCast(ple_emb_dim_i32);
             const ple_head_dim: u32 = @max(emb_u32 / n_heads, 1);
-            const ple_toks = try scratch.allocTensor(&.{ m, @intCast(nsz) }, .uint32);
-            const ple_params = try scratch.allocTensor(&.{80}, .int64);
-            const ple_out = try scratch.allocTensor(&.{ m, @intCast(n_heads), @intCast(ple_head_dim) }, .bfloat16);
+            const ple_toks = sc.ple_toks.?;
+            const ple_params = sc.ple_params.?;
+            const ple_out = sc.ple_out.?;
 
             const ctx_len: usize = @intCast(nsz - 1);
             var prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32 = @splat(nh.eos);
@@ -904,7 +1424,7 @@ pub fn executeForwardStep(
     }
 
     const lm_rows: i32 = if (regime == .prefill) 1 else m;
-    const logits_bf16 = if (emit_logits) try scratch.allocTensor(&.{ lm_rows, vocab }, .bfloat16) else null;
+    const logits_bf16 = sc.logits_bf16;
 
     // ── Encode ENTIRE forward pass into ONE single CommandBuffer (0 drains!) ─
     // `StepScope` is the single owner for closing `enc`, releasing `cb` (dropping all open
