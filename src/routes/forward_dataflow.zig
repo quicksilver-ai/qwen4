@@ -1357,7 +1357,16 @@ pub fn computeExecutorScratchBytes(
     verify_spec.regime = .tree_verify;
     verify_spec.tokens_in_step = max_step_tokens;
     const verify_bytes = exactStepScratchBytes(verify_spec);
-    return alignUp4096(@max(prefill_bytes, verify_bytes) + 16 * 1024 * 1024);
+    var decode_spec = base_spec;
+    decode_spec.regime = .decode_batch;
+    decode_spec.tokens_in_step = 1;
+    const decode_bytes = exactStepScratchBytes(decode_spec);
+    var verify8_spec = base_spec;
+    verify8_spec.regime = .tree_verify;
+    verify8_spec.tokens_in_step = @min(max_step_tokens, 8);
+    const verify8_bytes = exactStepScratchBytes(verify8_spec);
+    const peak_bytes = @max(@max(prefill_bytes, verify_bytes), @max(decode_bytes, verify8_bytes));
+    return alignUp4096(peak_bytes + 16 * 1024 * 1024);
 }
 
 /// Startup dry-run proof: allocates the exact worst-case `BufferPlan` for `spec` inside `scratch`

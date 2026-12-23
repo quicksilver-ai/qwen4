@@ -187,6 +187,50 @@ pub fn loadWrappedPleTableAny(
     return null;
 }
 
+/// Metadata-only planner matching `loadWrappedPleTableAny` 1:1 with zero disk I/O and zero GPU allocation.
+pub fn planWrappedPleTableAny(
+    idx: *const ckpt.CheckpointIndex,
+    layer_base: []const u8,
+) LoadTensorError!?WrappedPleResult {
+    var kb: [384]u8 = undefined;
+
+    const s0_key = std.fmt.bufPrint(&kb, "{s}.ple.ple_embedding.ngram_embedding.shard_0.weight", .{layer_base}) catch return null;
+    if (idx.get(s0_key)) |rec0| {
+        if (rec0.entry.ndim != 2) return error.RankTooHigh;
+        const det = try detectPleFormat(rec0.entry.dtype, rec0.entry.shape[1]);
+        var total_bytes: u64 = 0;
+        var n_shards: u32 = 0;
+        while (n_shards < 4096) : (n_shards += 1) {
+            const sk = std.fmt.bufPrint(&kb, "{s}.ple.ple_embedding.ngram_embedding.shard_{d}.weight", .{ layer_base, n_shards }) catch break;
+            const rec = idx.get(sk) orelse break;
+            if (rec.entry.ndim != 2 or !std.mem.eql(u8, rec.entry.dtype, rec0.entry.dtype) or rec.entry.shape[1] != rec0.entry.shape[1]) {
+                return error.ByteLengthMismatch;
+            }
+            total_bytes += rec.entry.byteLen();
+        }
+        if (total_bytes == 0) return error.ByteLengthMismatch;
+        const pages_u64 = (total_bytes + 4095) / 4096;
+        if (pages_u64 > std.math.maxInt(i32)) return error.DimOutOfRange;
+        const t = try qs.Tensor.initContiguous(null, 0, null, &.{ @as(i32, @intCast(pages_u64)), 512 }, .uint64);
+        return .{ .table = t, .format = det.fmt, .row_bytes = det.row_bytes, .shard_count = n_shards };
+    }
+
+    for ([_][]const u8{ "weight", "weight_q" }) |sfx| {
+        const k = std.fmt.bufPrint(&kb, "{s}.ple.ple_embedding.{s}", .{ layer_base, sfx }) catch continue;
+        if (idx.get(k)) |rec| {
+            if (rec.entry.ndim != 2) return error.RankTooHigh;
+            const det = try detectPleFormat(rec.entry.dtype, rec.entry.shape[1]);
+            const raw_len = rec.entry.byteLen();
+            if (raw_len == 0) return error.ByteLengthMismatch;
+            const pages_u64 = (raw_len + 4095) / 4096;
+            if (pages_u64 > std.math.maxInt(i32)) return error.DimOutOfRange;
+            const t = try qs.Tensor.initContiguous(null, 0, null, &.{ @as(i32, @intCast(pages_u64)), 512 }, .uint64);
+            return .{ .table = t, .format = det.fmt, .row_bytes = det.row_bytes, .shard_count = 1 };
+        }
+    }
+    return null;
+}
+
 test "metal_weights: safetensors dtype mapping covers all Qwen4 dtypes fail-closed" {
     try std.testing.expectEqual(qs.DType.bfloat16, try safetensorsDTypeToQs("BF16"));
     try std.testing.expectEqual(qs.DType.float16, try safetensorsDTypeToQs("F16"));

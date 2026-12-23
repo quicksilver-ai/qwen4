@@ -255,18 +255,86 @@ fn scaleLinearInplace(lin: LinearTensor, factor: f32) void {
     }
 }
 
-fn maybeTransposeRouterEkToKe(arena: *qs.Arena, lin: LinearTensor, cfg: config.Config) LoadModelError!LinearTensor {
+/// Single-owner sink for `loadModelWeightsWithSink`:
+/// - `.plan` runs the exact same shape/branch/join/transpose logic with zero disk I/O and zero GPU
+///   allocation, computing the exact byte-for-byte `qs.Arena` offset using `qs.Arena.ARENA_ALIGN`.
+/// - `.load` streams tensors and derived weights into the real `qs.Arena`.
+/// Because sizing and allocation share ONE code path, `weights_arena` can never under-allocate.
+pub const WeightSink = union(enum) {
+    load: *qs.Arena,
+    plan: struct {
+        offset: u64 = 0,
+        tensor_count: u32 = 0,
+    },
+
+    pub fn isPlan(self: *const WeightSink) bool {
+        return self.* == .plan;
+    }
+
+    pub fn allocTensor(self: *WeightSink, dims: []const i32, dtype: qs.DType) qs.Error!qs.Tensor {
+        switch (self.*) {
+            .load => |arena| return arena.allocTensor(dims, dtype),
+            .plan => |*p| {
+                const t = try qs.Tensor.initContiguous(null, 0, null, dims, dtype);
+                const start = std.mem.alignForward(u64, p.offset, qs.arena.ARENA_ALIGN);
+                p.offset = start + t.nbytes();
+                p.tensor_count += 1;
+                return t;
+            },
+        }
+    }
+
+    pub fn loadTensor(self: *WeightSink, idx: *const ckpt.CheckpointIndex, name: []const u8) mw.LoadTensorError!qs.Tensor {
+        switch (self.*) {
+            .load => |arena| return mw.loadTensor(arena, idx, name),
+            .plan => |*p| {
+                const rec = idx.get(name) orelse return error.TensorNotFound;
+                const dtype = try mw.safetensorsDTypeToQs(rec.entry.dtype);
+                if (rec.entry.ndim == 0 or rec.entry.ndim > 8) return error.RankTooHigh;
+                var dims: [8]i32 = undefined;
+                for (0..rec.entry.ndim) |i| {
+                    const d = rec.entry.shape[i];
+                    if (d == 0 or d > std.math.maxInt(i32)) return error.DimOutOfRange;
+                    dims[i] = @intCast(d);
+                }
+                const t = try qs.Tensor.initContiguous(null, 0, null, dims[0..rec.entry.ndim], dtype);
+                if (t.nbytes() != rec.entry.byteLen()) return error.ByteLengthMismatch;
+                const start = std.mem.alignForward(u64, p.offset, qs.arena.ARENA_ALIGN);
+                p.offset = start + t.nbytes();
+                p.tensor_count += 1;
+                return t;
+            },
+        }
+    }
+
+    pub fn loadWrappedPleTableAny(self: *WeightSink, idx: *const ckpt.CheckpointIndex, layer_base: []const u8) mw.LoadTensorError!?mw.WrappedPleResult {
+        switch (self.*) {
+            .load => |arena| return mw.loadWrappedPleTableAny(arena, idx, layer_base),
+            .plan => |*p| {
+                const res = try mw.planWrappedPleTableAny(idx, layer_base) orelse return null;
+                const start = std.mem.alignForward(u64, p.offset, qs.arena.ARENA_ALIGN);
+                p.offset = start + res.table.nbytes();
+                p.tensor_count += 1;
+                return res;
+            },
+        }
+    }
+};
+
+fn maybeTransposeRouterEkToKe(sink: *WeightSink, lin: LinearTensor, cfg: config.Config) LoadModelError!LinearTensor {
     switch (lin) {
         .bf16 => |w| {
             if (w.ndim == 2 and w.shape[0] == @as(i32, @intCast(cfg.num_experts)) and w.shape[1] == @as(i32, @intCast(cfg.hidden_size)) and cfg.num_experts != cfg.hidden_size) {
                 const e_cnt: usize = @intCast(cfg.num_experts);
                 const k_dim: usize = @intCast(cfg.hidden_size);
-                const dst = try arena.allocTensor(&.{ @intCast(k_dim), @intCast(e_cnt) }, .bfloat16);
-                const src_s = w.hostSlice(u16).?;
-                const dst_s = dst.hostSlice(u16).?;
-                for (0..e_cnt) |e| {
-                    for (0..k_dim) |k| {
-                        dst_s[k * e_cnt + e] = src_s[e * k_dim + k];
+                const dst = try sink.allocTensor(&.{ @intCast(k_dim), @intCast(e_cnt) }, .bfloat16);
+                if (!sink.isPlan()) {
+                    const src_s = w.hostSlice(u16).?;
+                    const dst_s = dst.hostSlice(u16).?;
+                    for (0..e_cnt) |e| {
+                        for (0..k_dim) |k| {
+                            dst_s[k * e_cnt + e] = src_s[e * k_dim + k];
+                        }
                     }
                 }
                 return .{ .bf16 = dst };
@@ -288,28 +356,34 @@ fn coerceF16ToBf16InPlace(t: *qs.Tensor) void {
     t.dtype = .bfloat16;
 }
 
-fn ensureF32Tensor(arena: *qs.Arena, raw: qs.Tensor, bytes_out: *u64) LoadModelError!qs.Tensor {
+fn ensureF32Tensor(sink: *WeightSink, raw: qs.Tensor, bytes_out: *u64) LoadModelError!qs.Tensor {
     if (raw.dtype == .float32) return raw;
-    const dst = try arena.allocTensor(raw.shape[0..raw.ndim], .float32);
-    const dst_s = dst.hostSlice(f32) orelse return error.HostSliceUnavailable;
-    if (raw.dtype == .bfloat16) {
-        const src = raw.hostSlice(u16) orelse return error.HostSliceUnavailable;
-        for (src, dst_s) |sv, *dv| dv.* = bf16ToF32(sv);
-    } else if (raw.dtype == .float16) {
-        const src = raw.hostSlice(u16) orelse return error.HostSliceUnavailable;
-        for (src, dst_s) |sv, *dv| dv.* = @floatCast(@as(f16, @bitCast(sv)));
-    } else {
+    const dst = try sink.allocTensor(raw.shape[0..raw.ndim], .float32);
+    if (!sink.isPlan()) {
+        const dst_s = dst.hostSlice(f32) orelse return error.HostSliceUnavailable;
+        if (raw.dtype == .bfloat16) {
+            const src = raw.hostSlice(u16) orelse return error.HostSliceUnavailable;
+            for (src, dst_s) |sv, *dv| dv.* = bf16ToF32(sv);
+        } else if (raw.dtype == .float16) {
+            const src = raw.hostSlice(u16) orelse return error.HostSliceUnavailable;
+            for (src, dst_s) |sv, *dv| dv.* = @floatCast(@as(f16, @bitCast(sv)));
+        } else {
+            return error.UnsupportedSafetensorsDType;
+        }
+    } else if (raw.dtype != .bfloat16 and raw.dtype != .float16) {
         return error.UnsupportedSafetensorsDType;
     }
     bytes_out.* += dst.nbytes();
     return dst;
 }
 
-fn cloneTensorF32(arena: *qs.Arena, src: qs.Tensor, bytes_out: *u64) LoadModelError!qs.Tensor {
-    const dst = try arena.allocTensor(src.shape[0..src.ndim], .float32);
-    const src_s = src.hostSlice(f32) orelse return error.HostSliceUnavailable;
-    const dst_s = dst.hostSlice(f32) orelse return error.HostSliceUnavailable;
-    @memcpy(dst_s, src_s);
+fn cloneTensorF32(sink: *WeightSink, src: qs.Tensor, bytes_out: *u64) LoadModelError!qs.Tensor {
+    const dst = try sink.allocTensor(src.shape[0..src.ndim], .float32);
+    if (!sink.isPlan()) {
+        const src_s = src.hostSlice(f32) orelse return error.HostSliceUnavailable;
+        const dst_s = dst.hostSlice(f32) orelse return error.HostSliceUnavailable;
+        @memcpy(dst_s, src_s);
+    }
     bytes_out.* += dst.nbytes();
     return dst;
 }
@@ -317,7 +391,7 @@ fn cloneTensorF32(arena: *qs.Arena, src: qs.Tensor, bytes_out: *u64) LoadModelEr
 /// Transposes 3D MoE scales `[E, N, nb]` (real checkpoint layout) in-place to `[E, nb, N]`
 /// (layout expected by `turbonax` `NaxInt8MoeCore` `B256fScaleFold`) using a small temporary
 /// single-expert host buffer (zero extra GPU arena bytes).
-fn maybeTransposeMoeScalesEnbToEbn(allocator: Allocator, t: *qs.Tensor, n_dim: u32, nb: u32) LoadModelError!void {
+fn maybeTransposeMoeScalesEnbToEbn(allocator: Allocator, sink: *const WeightSink, t: *qs.Tensor, n_dim: u32, nb: u32) LoadModelError!void {
     if (t.ndim != 3) return error.InvalidDimensions;
     const e_cnt: usize = @intCast(t.shape[0]);
     if (t.shape[1] == @as(i32, @intCast(nb)) and t.shape[2] == @as(i32, @intCast(n_dim))) {
@@ -329,15 +403,17 @@ fn maybeTransposeMoeScalesEnbToEbn(allocator: Allocator, t: *qs.Tensor, n_dim: u
     const n_u: usize = @intCast(n_dim);
     const nb_u: usize = @intCast(nb);
     const per_e = n_u * nb_u;
-    const tmp = try allocator.alloc(f32, per_e);
-    defer allocator.free(tmp);
-    const data = t.hostSlice(f32) orelse return error.HostSliceUnavailable;
-    for (0..e_cnt) |e| {
-        const slice = data[e * per_e .. (e + 1) * per_e];
-        @memcpy(tmp, slice);
-        for (0..n_u) |r| {
-            for (0..nb_u) |b| {
-                slice[b * n_u + r] = tmp[r * nb_u + b];
+    if (!sink.isPlan()) {
+        const tmp = try allocator.alloc(f32, per_e);
+        defer allocator.free(tmp);
+        const data = t.hostSlice(f32) orelse return error.HostSliceUnavailable;
+        for (0..e_cnt) |e| {
+            const slice = data[e * per_e .. (e + 1) * per_e];
+            @memcpy(tmp, slice);
+            for (0..n_u) |r| {
+                for (0..nb_u) |b| {
+                    slice[b * n_u + r] = tmp[r * nb_u + b];
+                }
             }
         }
     }
@@ -349,7 +425,7 @@ fn maybeTransposeMoeScalesEnbToEbn(allocator: Allocator, t: *qs.Tensor, n_dim: u
 }
 
 fn loadLinearTensor(
-    arena: *qs.Arena,
+    sink: *WeightSink,
     idx: *const ckpt.CheckpointIndex,
     base: []const u8,
     active_route: route.ActiveRoute,
@@ -366,7 +442,7 @@ fn loadLinearTensor(
         if (idx.get(k2) != null) break :blk_wn k2;
         break :blk_wn std.fmt.bufPrint(&wb, "{s}.weight", .{base}) catch return error.MissingRequiredWeight;
     };
-    const w = mw.loadTensor(arena, idx, w_name) catch |err| {
+    const w = sink.loadTensor(idx, w_name) catch |err| {
         std.log.err("qwen4: failed loading linear weight {s}: {s}", .{ w_name, @errorName(err) });
         return err;
     };
@@ -376,7 +452,7 @@ fn loadLinearTensor(
     if (w.dtype == .int8) {
         if (active_route != .hint8) return error.UnsupportedRouteWeightDtype;
         const s_name = std.fmt.bufPrint(&sb, "{s}.scales", .{base}) catch return error.MissingRequiredWeight;
-        var s = mw.loadTensor(arena, idx, s_name) catch |err| {
+        var s = sink.loadTensor(idx, s_name) catch |err| {
             std.log.err("qwen4: failed loading hint8 scales {s}: {s}", .{ s_name, @errorName(err) });
             return err;
         };
@@ -393,7 +469,7 @@ fn loadLinearTensor(
             s.strides[1] = 1;
         }
         if (s.ndim != 2) return error.InvalidDimensions;
-        s = try ensureF32Tensor(arena, s, bytes_out);
+        s = try ensureF32Tensor(sink, s, bytes_out);
         try wval.validateHint8B256f(
             @intCast(w.shape[0]),
             @intCast(w.shape[1]),
@@ -408,8 +484,8 @@ fn loadLinearTensor(
     if (w.dtype == .uint32) {
         const s_name = std.fmt.bufPrint(&sb, "{s}.scales", .{base}) catch return error.MissingRequiredWeight;
         const b_name = std.fmt.bufPrint(&bb, "{s}.biases", .{base}) catch return error.MissingRequiredWeight;
-        var s = try mw.loadTensor(arena, idx, s_name);
-        var b = try mw.loadTensor(arena, idx, b_name);
+        var s = try sink.loadTensor(idx, s_name);
+        var b = try sink.loadTensor(idx, b_name);
         count_out.* += 2;
         bytes_out.* += s.nbytes() + b.nbytes();
         if (w.ndim != 2 or s.ndim != 2 or b.ndim != 2) return error.InvalidDimensions;
@@ -434,7 +510,7 @@ fn loadLinearTensor(
 }
 
 fn joinLinearPair(
-    arena: *qs.Arena,
+    sink: *WeightSink,
     a: LinearTensor,
     b: LinearTensor,
     bytes_out: *u64,
@@ -449,17 +525,19 @@ fn joinLinearPair(
             const k: usize = @intCast(ah.w_q.shape[1]);
             const kb: usize = @intCast(ah.w_s.shape[0]);
             const n_tot = n1 + n2;
-            const wq = try arena.allocTensor(&.{ @intCast(n_tot), @intCast(k) }, .int8);
-            const ws = try arena.allocTensor(&.{ @intCast(kb), @intCast(n_tot) }, .float32);
-            const wq_dst = wq.hostSlice(i8) orelse return error.HostSliceUnavailable;
-            @memcpy(wq_dst[0 .. n1 * k], ah.w_q.hostSlice(i8).?);
-            @memcpy(wq_dst[n1 * k .. n_tot * k], bh.w_q.hostSlice(i8).?);
-            const ws_dst = ws.hostSlice(f32) orelse return error.HostSliceUnavailable;
-            const ws_a = ah.w_s.hostSlice(f32).?;
-            const ws_b = bh.w_s.hostSlice(f32).?;
-            for (0..kb) |bi| {
-                @memcpy(ws_dst[bi * n_tot .. bi * n_tot + n1], ws_a[bi * n1 .. (bi + 1) * n1]);
-                @memcpy(ws_dst[bi * n_tot + n1 .. (bi + 1) * n_tot], ws_b[bi * n2 .. (bi + 1) * n2]);
+            const wq = try sink.allocTensor(&.{ @intCast(n_tot), @intCast(k) }, .int8);
+            const ws = try sink.allocTensor(&.{ @intCast(kb), @intCast(n_tot) }, .float32);
+            if (!sink.isPlan()) {
+                const wq_dst = wq.hostSlice(i8) orelse return error.HostSliceUnavailable;
+                @memcpy(wq_dst[0 .. n1 * k], ah.w_q.hostSlice(i8).?);
+                @memcpy(wq_dst[n1 * k .. n_tot * k], bh.w_q.hostSlice(i8).?);
+                const ws_dst = ws.hostSlice(f32) orelse return error.HostSliceUnavailable;
+                const ws_a = ah.w_s.hostSlice(f32).?;
+                const ws_b = bh.w_s.hostSlice(f32).?;
+                for (0..kb) |bi| {
+                    @memcpy(ws_dst[bi * n_tot .. bi * n_tot + n1], ws_a[bi * n1 .. (bi + 1) * n1]);
+                    @memcpy(ws_dst[bi * n_tot + n1 .. (bi + 1) * n_tot], ws_b[bi * n2 .. (bi + 1) * n2]);
+                }
             }
             bytes_out.* += wq.nbytes() + ws.nbytes();
             return .{ .hint8 = .{ .w_q = wq, .w_s = ws } };
@@ -470,10 +548,12 @@ fn joinLinearPair(
             const n1: usize = @intCast(ab.shape[0]);
             const n2: usize = @intCast(bb.shape[0]);
             const k: usize = @intCast(ab.shape[1]);
-            const w = try arena.allocTensor(&.{ @intCast(n1 + n2), @intCast(k) }, .bfloat16);
-            const dst = w.hostSlice(u16) orelse return error.HostSliceUnavailable;
-            @memcpy(dst[0 .. n1 * k], ab.hostSlice(u16).?);
-            @memcpy(dst[n1 * k .. (n1 + n2) * k], bb.hostSlice(u16).?);
+            const w = try sink.allocTensor(&.{ @intCast(n1 + n2), @intCast(k) }, .bfloat16);
+            if (!sink.isPlan()) {
+                const dst = w.hostSlice(u16) orelse return error.HostSliceUnavailable;
+                @memcpy(dst[0 .. n1 * k], ab.hostSlice(u16).?);
+                @memcpy(dst[n1 * k .. (n1 + n2) * k], bb.hostSlice(u16).?);
+            }
             bytes_out.* += w.nbytes();
             return .{ .bf16 = w };
         },
@@ -484,15 +564,17 @@ fn joinLinearPair(
             const n2: usize = @intCast(bq.w_q.shape[0]);
             const kp: usize = @intCast(aq.w_q.shape[1]);
             const kg: usize = @intCast(aq.scales.shape[1]);
-            const wq = try arena.allocTensor(&.{ @intCast(n1 + n2), @intCast(kp) }, .uint32);
-            const sc = try arena.allocTensor(&.{ @intCast(n1 + n2), @intCast(kg) }, .bfloat16);
-            const bi = try arena.allocTensor(&.{ @intCast(n1 + n2), @intCast(kg) }, .bfloat16);
-            @memcpy(wq.hostSlice(u32).?[0 .. n1 * kp], aq.w_q.hostSlice(u32).?);
-            @memcpy(wq.hostSlice(u32).?[n1 * kp .. (n1 + n2) * kp], bq.w_q.hostSlice(u32).?);
-            @memcpy(sc.hostSlice(u16).?[0 .. n1 * kg], aq.scales.hostSlice(u16).?);
-            @memcpy(sc.hostSlice(u16).?[n1 * kg .. (n1 + n2) * kg], bq.scales.hostSlice(u16).?);
-            @memcpy(bi.hostSlice(u16).?[0 .. n1 * kg], aq.biases.hostSlice(u16).?);
-            @memcpy(bi.hostSlice(u16).?[n1 * kg .. (n1 + n2) * kg], bq.biases.hostSlice(u16).?);
+            const wq = try sink.allocTensor(&.{ @intCast(n1 + n2), @intCast(kp) }, .uint32);
+            const sc = try sink.allocTensor(&.{ @intCast(n1 + n2), @intCast(kg) }, .bfloat16);
+            const bi = try sink.allocTensor(&.{ @intCast(n1 + n2), @intCast(kg) }, .bfloat16);
+            if (!sink.isPlan()) {
+                @memcpy(wq.hostSlice(u32).?[0 .. n1 * kp], aq.w_q.hostSlice(u32).?);
+                @memcpy(wq.hostSlice(u32).?[n1 * kp .. (n1 + n2) * kp], bq.w_q.hostSlice(u32).?);
+                @memcpy(sc.hostSlice(u16).?[0 .. n1 * kg], aq.scales.hostSlice(u16).?);
+                @memcpy(sc.hostSlice(u16).?[n1 * kg .. (n1 + n2) * kg], bq.scales.hostSlice(u16).?);
+                @memcpy(bi.hostSlice(u16).?[0 .. n1 * kg], aq.biases.hostSlice(u16).?);
+                @memcpy(bi.hostSlice(u16).?[n1 * kg .. (n1 + n2) * kg], bq.biases.hostSlice(u16).?);
+            }
             bytes_out.* += wq.nbytes() + sc.nbytes() + bi.nbytes();
             return .{ .q4_g64 = .{ .w_q = wq, .scales = sc, .biases = bi } };
         },
@@ -500,7 +582,7 @@ fn joinLinearPair(
 }
 
 fn joinHint8Four(
-    arena: *qs.Arena,
+    sink: *WeightSink,
     a: LinearTensor,
     b: LinearTensor,
     c: LinearTensor,
@@ -516,33 +598,37 @@ fn joinHint8Four(
         if (@as(usize, @intCast(p.w_q.shape[1])) != k or @as(usize, @intCast(p.w_s.shape[0])) != kb) return null;
         n_tot += @intCast(p.w_q.shape[0]);
     }
-    const wq = try arena.allocTensor(&.{ @intCast(n_tot), @intCast(k) }, .int8);
-    const ws = try arena.allocTensor(&.{ @intCast(kb), @intCast(n_tot) }, .float32);
-    const wq_dst = wq.hostSlice(i8) orelse return error.HostSliceUnavailable;
-    const ws_dst = ws.hostSlice(f32) orelse return error.HostSliceUnavailable;
-    var row_off: usize = 0;
-    for (parts) |p| {
-        const ni: usize = @intCast(p.w_q.shape[0]);
-        @memcpy(wq_dst[row_off * k .. (row_off + ni) * k], p.w_q.hostSlice(i8).?);
-        const ws_src = p.w_s.hostSlice(f32).?;
-        for (0..kb) |bi| {
-            @memcpy(ws_dst[bi * n_tot + row_off .. bi * n_tot + row_off + ni], ws_src[bi * ni .. (bi + 1) * ni]);
+    const wq = try sink.allocTensor(&.{ @intCast(n_tot), @intCast(k) }, .int8);
+    const ws = try sink.allocTensor(&.{ @intCast(kb), @intCast(n_tot) }, .float32);
+    if (!sink.isPlan()) {
+        const wq_dst = wq.hostSlice(i8) orelse return error.HostSliceUnavailable;
+        const ws_dst = ws.hostSlice(f32) orelse return error.HostSliceUnavailable;
+        var row_off: usize = 0;
+        for (parts) |p| {
+            const ni: usize = @intCast(p.w_q.shape[0]);
+            @memcpy(wq_dst[row_off * k .. (row_off + ni) * k], p.w_q.hostSlice(i8).?);
+            const ws_src = p.w_s.hostSlice(f32).?;
+            for (0..kb) |bi| {
+                @memcpy(ws_dst[bi * n_tot + row_off .. bi * n_tot + row_off + ni], ws_src[bi * ni .. (bi + 1) * ni]);
+            }
+            row_off += ni;
         }
-        row_off += ni;
     }
     bytes_out.* += wq.nbytes() + ws.nbytes();
     return .{ .hint8 = .{ .w_q = wq, .w_s = ws } };
 }
 
-fn transposeBf162dToKN(arena: *qs.Arena, src: qs.Tensor, bytes_out: *u64) LoadModelError!quickweights.WeightKN {
+fn transposeBf162dToKN(sink: *WeightSink, src: qs.Tensor, bytes_out: *u64) LoadModelError!quickweights.WeightKN {
     const n: usize = @intCast(src.shape[0]);
     const k: usize = @intCast(src.shape[1]);
-    const dst = try arena.allocTensor(&.{ @intCast(k), @intCast(n) }, .bfloat16);
-    const s = src.hostSlice(u16) orelse return error.HostSliceUnavailable;
-    const d = dst.hostSlice(u16) orelse return error.HostSliceUnavailable;
-    for (0..n) |r| {
-        for (0..k) |c| {
-            d[c * n + r] = s[r * k + c];
+    const dst = try sink.allocTensor(&.{ @intCast(k), @intCast(n) }, .bfloat16);
+    if (!sink.isPlan()) {
+        const s = src.hostSlice(u16) orelse return error.HostSliceUnavailable;
+        const d = dst.hostSlice(u16) orelse return error.HostSliceUnavailable;
+        for (0..n) |r| {
+            for (0..k) |c| {
+                d[c * n + r] = s[r * k + c];
+            }
         }
     }
     bytes_out.* += dst.nbytes();
@@ -550,24 +636,26 @@ fn transposeBf162dToKN(arena: *qs.Arena, src: qs.Tensor, bytes_out: *u64) LoadMo
 }
 
 fn loadNormBf16(
-    arena: *qs.Arena,
+    sink: *WeightSink,
     idx: *const ckpt.CheckpointIndex,
     name: []const u8,
     delta: bool,
     count_out: *u32,
     bytes_out: *u64,
 ) LoadModelError!qs.Tensor {
-    var raw = try mw.loadTensor(arena, idx, name);
+    var raw = try sink.loadTensor(idx, name);
     count_out.* += 1;
     bytes_out.* += raw.nbytes();
     if (raw.dtype == .float16) {
         coerceF16ToBf16InPlace(&raw);
     } else if (raw.dtype == .float32) {
-        const src = raw.hostSlice(f32) orelse return error.HostSliceUnavailable;
-        const dst = try arena.allocTensor(raw.shape[0..raw.ndim], .bfloat16);
-        const dst_s = dst.hostSlice(u16) orelse return error.HostSliceUnavailable;
-        const add_v: f32 = if (delta) 1.0 else 0.0;
-        for (src, dst_s) |sv, *dv| dv.* = qs.f32ToBf16(sv + add_v);
+        const dst = try sink.allocTensor(raw.shape[0..raw.ndim], .bfloat16);
+        if (!sink.isPlan()) {
+            const src = raw.hostSlice(f32) orelse return error.HostSliceUnavailable;
+            const dst_s = dst.hostSlice(u16) orelse return error.HostSliceUnavailable;
+            const add_v: f32 = if (delta) 1.0 else 0.0;
+            for (src, dst_s) |sv, *dv| dv.* = qs.f32ToBf16(sv + add_v);
+        }
         bytes_out.* += dst.nbytes();
         return dst;
     }
@@ -576,25 +664,29 @@ fn loadNormBf16(
 }
 
 fn loadFloat32Vec(
-    arena: *qs.Arena,
+    sink: *WeightSink,
     idx: *const ckpt.CheckpointIndex,
     name: []const u8,
     count_out: *u32,
     bytes_out: *u64,
 ) LoadModelError!qs.Tensor {
-    const raw = try mw.loadTensor(arena, idx, name);
+    const raw = try sink.loadTensor(idx, name);
     count_out.* += 1;
     bytes_out.* += raw.nbytes();
     if (raw.dtype == .float32) return raw;
-    const dst = try arena.allocTensor(raw.shape[0..raw.ndim], .float32);
-    const dst_s = dst.hostSlice(f32) orelse return error.HostSliceUnavailable;
-    if (raw.dtype == .bfloat16) {
-        const src = raw.hostSlice(u16) orelse return error.HostSliceUnavailable;
-        for (src, dst_s) |sv, *dv| dv.* = bf16ToF32(sv);
-    } else if (raw.dtype == .float16) {
-        const src = raw.hostSlice(u16) orelse return error.HostSliceUnavailable;
-        for (src, dst_s) |sv, *dv| dv.* = @floatCast(@as(f16, @bitCast(sv)));
-    } else {
+    const dst = try sink.allocTensor(raw.shape[0..raw.ndim], .float32);
+    if (!sink.isPlan()) {
+        const dst_s = dst.hostSlice(f32) orelse return error.HostSliceUnavailable;
+        if (raw.dtype == .bfloat16) {
+            const src = raw.hostSlice(u16) orelse return error.HostSliceUnavailable;
+            for (src, dst_s) |sv, *dv| dv.* = bf16ToF32(sv);
+        } else if (raw.dtype == .float16) {
+            const src = raw.hostSlice(u16) orelse return error.HostSliceUnavailable;
+            for (src, dst_s) |sv, *dv| dv.* = @floatCast(@as(f16, @bitCast(sv)));
+        } else {
+            return error.UnsupportedSafetensorsDType;
+        }
+    } else if (raw.dtype != .bfloat16 and raw.dtype != .float16) {
         return error.UnsupportedSafetensorsDType;
     }
     bytes_out.* += dst.nbytes();
@@ -602,13 +694,13 @@ fn loadFloat32Vec(
 }
 
 fn loadConv1d2dBf16(
-    arena: *qs.Arena,
+    sink: *WeightSink,
     idx: *const ckpt.CheckpointIndex,
     name: []const u8,
     count_out: *u32,
     bytes_out: *u64,
 ) LoadModelError!qs.Tensor {
-    var raw = try mw.loadTensor(arena, idx, name);
+    var raw = try sink.loadTensor(idx, name);
     count_out.* += 1;
     bytes_out.* += raw.nbytes();
     const dims2: [2]i32 = switch (raw.ndim) {
@@ -623,10 +715,12 @@ fn loadConv1d2dBf16(
     if (raw.dtype == .float16) {
         coerceF16ToBf16InPlace(&raw);
     } else if (raw.dtype == .float32) {
-        const src = raw.hostSlice(f32) orelse return error.HostSliceUnavailable;
-        const dst = try arena.allocTensor(&dims2, .bfloat16);
-        const dst_s = dst.hostSlice(u16) orelse return error.HostSliceUnavailable;
-        for (src, dst_s) |sv, *dv| dv.* = qs.f32ToBf16(sv);
+        const dst = try sink.allocTensor(&dims2, .bfloat16);
+        if (!sink.isPlan()) {
+            const src = raw.hostSlice(f32) orelse return error.HostSliceUnavailable;
+            const dst_s = dst.hostSlice(u16) orelse return error.HostSliceUnavailable;
+            for (src, dst_s) |sv, *dv| dv.* = qs.f32ToBf16(sv);
+        }
         bytes_out.* += dst.nbytes();
         return dst;
     }
@@ -636,7 +730,7 @@ fn loadConv1d2dBf16(
 }
 
 fn loadPleLayer(
-    arena: *qs.Arena,
+    sink: *WeightSink,
     idx: *const ckpt.CheckpointIndex,
     base: []const u8,
     cfg: config.Config,
@@ -646,16 +740,16 @@ fn loadPleLayer(
 ) LoadModelError!PleLayerTensors {
     var nb: [320]u8 = undefined;
     const delta = cfg.norm_convention == .delta;
-    const key_proj = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&nb, "{s}.ple.key_proj", .{base}) catch return error.MissingRequiredWeight, active_route, count_out, bytes_out);
-    const value_proj = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&nb, "{s}.ple.value_proj", .{base}) catch return error.MissingRequiredWeight, active_route, count_out, bytes_out);
-    const norm_key = try loadNormBf16(arena, idx, std.fmt.bufPrint(&nb, "{s}.ple.norm_key.weight", .{base}) catch return error.MissingRequiredWeight, delta, count_out, bytes_out);
-    const norm_query = try loadNormBf16(arena, idx, std.fmt.bufPrint(&nb, "{s}.ple.norm_query.weight", .{base}) catch return error.MissingRequiredWeight, delta, count_out, bytes_out);
-    const norm_conv = try loadNormBf16(arena, idx, std.fmt.bufPrint(&nb, "{s}.ple.norm_conv.weight", .{base}) catch return error.MissingRequiredWeight, delta, count_out, bytes_out);
-    const conv_w = try loadConv1d2dBf16(arena, idx, std.fmt.bufPrint(&nb, "{s}.ple.conv1d.weight", .{base}) catch return error.MissingRequiredWeight, count_out, bytes_out);
+    const key_proj = try loadLinearTensor(sink, idx, std.fmt.bufPrint(&nb, "{s}.ple.key_proj", .{base}) catch return error.MissingRequiredWeight, active_route, count_out, bytes_out);
+    const value_proj = try loadLinearTensor(sink, idx, std.fmt.bufPrint(&nb, "{s}.ple.value_proj", .{base}) catch return error.MissingRequiredWeight, active_route, count_out, bytes_out);
+    const norm_key = try loadNormBf16(sink, idx, std.fmt.bufPrint(&nb, "{s}.ple.norm_key.weight", .{base}) catch return error.MissingRequiredWeight, delta, count_out, bytes_out);
+    const norm_query = try loadNormBf16(sink, idx, std.fmt.bufPrint(&nb, "{s}.ple.norm_query.weight", .{base}) catch return error.MissingRequiredWeight, delta, count_out, bytes_out);
+    const norm_conv = try loadNormBf16(sink, idx, std.fmt.bufPrint(&nb, "{s}.ple.norm_conv.weight", .{base}) catch return error.MissingRequiredWeight, delta, count_out, bytes_out);
+    const conv_w = try loadConv1d2dBf16(sink, idx, std.fmt.bufPrint(&nb, "{s}.ple.conv1d.weight", .{base}) catch return error.MissingRequiredWeight, count_out, bytes_out);
     const joined_kv: ?LinearTensor = if (active_route == .hint8 and key_proj == .hint8 and value_proj == .hint8 and
         key_proj.hint8.w_q.shape[0] == 8192 and value_proj.hint8.w_q.shape[0] == 2048 and
         key_proj.hint8.w_q.shape[1] == value_proj.hint8.w_q.shape[1])
-        try joinLinearPair(arena, key_proj, value_proj, bytes_out)
+        try joinLinearPair(sink, key_proj, value_proj, bytes_out)
     else
         null;
     return .{
@@ -670,7 +764,7 @@ fn loadPleLayer(
 }
 
 fn loadHcBlock(
-    arena: *qs.Arena,
+    sink: *WeightSink,
     idx: *const ckpt.CheckpointIndex,
     base: []const u8,
     with_inject: bool,
@@ -681,7 +775,7 @@ fn loadHcBlock(
 ) LoadModelError!HcTensorBlock {
     var nb: [320]u8 = undefined;
     const norm = try loadNormBf16(
-        arena,
+        sink,
         idx,
         std.fmt.bufPrint(&nb, "{s}.hc_norm.weight", .{base}) catch return error.MissingRequiredWeight,
         cfg.norm_convention == .delta,
@@ -689,11 +783,11 @@ fn loadHcBlock(
         bytes_out,
     );
     const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(@max(cfg.hc_count, 1)));
-    const down = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&nb, "{s}.input_mix_weight_down", .{base}) catch return error.MissingRequiredWeight, active_route, count_out, bytes_out);
+    const down = try loadLinearTensor(sink, idx, std.fmt.bufPrint(&nb, "{s}.input_mix_weight_down", .{base}) catch return error.MissingRequiredWeight, active_route, count_out, bytes_out);
     scaleLinearInplace(down, inv_hc);
-    const up = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&nb, "{s}.input_mix_weight_up", .{base}) catch return error.MissingRequiredWeight, active_route, count_out, bytes_out);
+    const up = try loadLinearTensor(sink, idx, std.fmt.bufPrint(&nb, "{s}.input_mix_weight_up", .{base}) catch return error.MissingRequiredWeight, active_route, count_out, bytes_out);
     const inject: ?LinearTensor = if (with_inject) blk: {
-        const inj = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&nb, "{s}.block_inject_weight", .{base}) catch return error.MissingRequiredWeight, active_route, count_out, bytes_out);
+        const inj = try loadLinearTensor(sink, idx, std.fmt.bufPrint(&nb, "{s}.block_inject_weight", .{base}) catch return error.MissingRequiredWeight, active_route, count_out, bytes_out);
         scaleLinearInplace(inj, inv_hc);
         break :blk inj;
     } else null;
@@ -704,18 +798,20 @@ fn loadHcBlock(
         const uq = up.hint8.w_q;
         const us = up.hint8.w_s;
         if (uq.ndim == 2 and uq.shape[0] == 8192 and uq.shape[1] == 256 and us.elemCount() == 8192) {
-            const jhs_q = try arena.allocTensor(&.{ 2048, 4, 256 }, .int8);
-            const jhs_s = try arena.allocTensor(&.{ 2048, 4 }, .float32);
-            const src_q = uq.hostSlice(i8) orelse return error.HostSliceUnavailable;
-            const dst_q = jhs_q.hostSlice(i8) orelse return error.HostSliceUnavailable;
-            const src_s = us.hostSlice(f32) orelse return error.HostSliceUnavailable;
-            const dst_s = jhs_s.hostSlice(f32) orelse return error.HostSliceUnavailable;
-            for (0..4) |s_i| {
-                for (0..2048) |j_i| {
-                    const src_row = s_i * 2048 + j_i;
-                    const dst_row = j_i * 4 + s_i;
-                    @memcpy(dst_q[dst_row * 256 .. (dst_row + 1) * 256], src_q[src_row * 256 .. (src_row + 1) * 256]);
-                    dst_s[dst_row] = src_s[src_row];
+            const jhs_q = try sink.allocTensor(&.{ 2048, 4, 256 }, .int8);
+            const jhs_s = try sink.allocTensor(&.{ 2048, 4 }, .float32);
+            if (!sink.isPlan()) {
+                const src_q = uq.hostSlice(i8) orelse return error.HostSliceUnavailable;
+                const dst_q = jhs_q.hostSlice(i8) orelse return error.HostSliceUnavailable;
+                const src_s = us.hostSlice(f32) orelse return error.HostSliceUnavailable;
+                const dst_s = jhs_s.hostSlice(f32) orelse return error.HostSliceUnavailable;
+                for (0..4) |s_i| {
+                    for (0..2048) |j_i| {
+                        const src_row = s_i * 2048 + j_i;
+                        const dst_row = j_i * 4 + s_i;
+                        @memcpy(dst_q[dst_row * 256 .. (dst_row + 1) * 256], src_q[src_row * 256 .. (src_row + 1) * 256]);
+                        dst_s[dst_row] = src_s[src_row];
+                    }
                 }
             }
             bytes_out.* += jhs_q.nbytes() + jhs_s.nbytes();
@@ -726,7 +822,7 @@ fn loadHcBlock(
 
     const inject_t: ?quickweights.WeightKN = if (inject) |ij| switch (ij) {
         .bf16 => |w| if (w.ndim == 2 and w.shape[0] == 4 and w.shape[1] == 8192)
-            try transposeBf162dToKN(arena, w, bytes_out)
+            try transposeBf162dToKN(sink, w, bytes_out)
         else
             null,
         else => null,
@@ -745,7 +841,7 @@ fn loadHcBlock(
 
 fn loadRoutedExperts(
     allocator: Allocator,
-    arena: *qs.Arena,
+    sink: *WeightSink,
     idx: *const ckpt.CheckpointIndex,
     base: []const u8,
     cfg: config.Config,
@@ -765,22 +861,22 @@ fn loadRoutedExperts(
         break :blk std.fmt.bufPrint(&b2, "{s}.mlp.experts.down_proj", .{base}) catch return error.MissingRequiredWeight;
     };
 
-    const gu = try mw.loadTensor(arena, idx, gu_key);
-    const dn = try mw.loadTensor(arena, idx, dn_key);
+    const gu = try sink.loadTensor(idx, gu_key);
+    const dn = try sink.loadTensor(idx, dn_key);
     count_out.* += 2;
     bytes_out.* += gu.nbytes() + dn.nbytes();
 
     if (gu.dtype == .uint8) {
         var nb: [320]u8 = undefined;
-        const gu_m = try mw.loadTensor(arena, idx, std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj.mscales", .{base}) catch return error.MissingRequiredWeight);
-        var gu_s = try mw.loadTensor(arena, idx, std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj.scales", .{base}) catch return error.MissingRequiredWeight);
-        const dn_m = try mw.loadTensor(arena, idx, std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj.mscales", .{base}) catch return error.MissingRequiredWeight);
-        var dn_s = try mw.loadTensor(arena, idx, std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj.scales", .{base}) catch return error.MissingRequiredWeight);
+        const gu_m = try sink.loadTensor(idx, std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj.mscales", .{base}) catch return error.MissingRequiredWeight);
+        var gu_s = try sink.loadTensor(idx, std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj.scales", .{base}) catch return error.MissingRequiredWeight);
+        const dn_m = try sink.loadTensor(idx, std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj.mscales", .{base}) catch return error.MissingRequiredWeight);
+        var dn_s = try sink.loadTensor(idx, std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj.scales", .{base}) catch return error.MissingRequiredWeight);
         count_out.* += 4;
         bytes_out.* += gu_m.nbytes() + gu_s.nbytes() + dn_m.nbytes() + dn_s.nbytes();
         if (gu.ndim != 3 or gu_s.ndim != 3 or dn.ndim != 3 or dn_s.ndim != 3) return error.InvalidDimensions;
-        gu_s = try ensureF32Tensor(arena, gu_s, bytes_out);
-        dn_s = try ensureF32Tensor(arena, dn_s, bytes_out);
+        gu_s = try ensureF32Tensor(sink, gu_s, bytes_out);
+        dn_s = try ensureF32Tensor(sink, dn_s, bytes_out);
         try wval.validateHint4lMoe(
             cfg.num_experts,
             cfg.moe_intermediate_size * 2,
@@ -799,10 +895,10 @@ fn loadRoutedExperts(
             .{ @intCast(dn_s.shape[0]), @intCast(dn_s.shape[1]), @intCast(dn_s.shape[2]) },
             try qsDTypeToValTag(dn_s.dtype),
         );
-        const gu_s_enb = try cloneTensorF32(arena, gu_s, bytes_out);
-        const dn_s_enb = try cloneTensorF32(arena, dn_s, bytes_out);
-        try maybeTransposeMoeScalesEnbToEbn(allocator, &gu_s, cfg.moe_intermediate_size * 2, cfg.hidden_size / 256);
-        try maybeTransposeMoeScalesEnbToEbn(allocator, &dn_s, cfg.hidden_size, cfg.moe_intermediate_size / 256);
+        const gu_s_enb = try cloneTensorF32(sink, gu_s, bytes_out);
+        const dn_s_enb = try cloneTensorF32(sink, dn_s, bytes_out);
+        try maybeTransposeMoeScalesEnbToEbn(allocator, sink, &gu_s, cfg.moe_intermediate_size * 2, cfg.hidden_size / 256);
+        try maybeTransposeMoeScalesEnbToEbn(allocator, sink, &dn_s, cfg.hidden_size, cfg.moe_intermediate_size / 256);
         return .{ .hint4l = .{
             .gu_w = gu,
             .gu_m = gu_m,
@@ -817,16 +913,16 @@ fn loadRoutedExperts(
 
     if (gu.dtype == .int8) {
         var nb: [320]u8 = undefined;
-        var gu_s = try mw.loadTensor(arena, idx, std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj.scales", .{base}) catch return error.MissingRequiredWeight);
-        var dn_s = try mw.loadTensor(arena, idx, std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj.scales", .{base}) catch return error.MissingRequiredWeight);
+        var gu_s = try sink.loadTensor(idx, std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj.scales", .{base}) catch return error.MissingRequiredWeight);
+        var dn_s = try sink.loadTensor(idx, std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj.scales", .{base}) catch return error.MissingRequiredWeight);
         count_out.* += 2;
         bytes_out.* += gu_s.nbytes() + dn_s.nbytes();
-        gu_s = try ensureF32Tensor(arena, gu_s, bytes_out);
-        dn_s = try ensureF32Tensor(arena, dn_s, bytes_out);
-        const gu_s_enb = try cloneTensorF32(arena, gu_s, bytes_out);
-        const dn_s_enb = try cloneTensorF32(arena, dn_s, bytes_out);
-        try maybeTransposeMoeScalesEnbToEbn(allocator, &gu_s, cfg.moe_intermediate_size * 2, cfg.hidden_size / 256);
-        try maybeTransposeMoeScalesEnbToEbn(allocator, &dn_s, cfg.hidden_size, cfg.moe_intermediate_size / 256);
+        gu_s = try ensureF32Tensor(sink, gu_s, bytes_out);
+        dn_s = try ensureF32Tensor(sink, dn_s, bytes_out);
+        const gu_s_enb = try cloneTensorF32(sink, gu_s, bytes_out);
+        const dn_s_enb = try cloneTensorF32(sink, dn_s, bytes_out);
+        try maybeTransposeMoeScalesEnbToEbn(allocator, sink, &gu_s, cfg.moe_intermediate_size * 2, cfg.hidden_size / 256);
+        try maybeTransposeMoeScalesEnbToEbn(allocator, sink, &dn_s, cfg.hidden_size, cfg.moe_intermediate_size / 256);
         return .{ .hint8 = .{
             .gu_w = gu,
             .gu_s = gu_s,
@@ -839,10 +935,10 @@ fn loadRoutedExperts(
 
     if (gu.dtype == .uint32) {
         var nb: [320]u8 = undefined;
-        const gu_s = try mw.loadTensor(arena, idx, std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj.scales", .{base}) catch return error.MissingRequiredWeight);
-        const gu_b = try mw.loadTensor(arena, idx, std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj.biases", .{base}) catch return error.MissingRequiredWeight);
-        const dn_s = try mw.loadTensor(arena, idx, std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj.scales", .{base}) catch return error.MissingRequiredWeight);
-        const dn_b = try mw.loadTensor(arena, idx, std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj.biases", .{base}) catch return error.MissingRequiredWeight);
+        const gu_s = try sink.loadTensor(idx, std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj.scales", .{base}) catch return error.MissingRequiredWeight);
+        const gu_b = try sink.loadTensor(idx, std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj.biases", .{base}) catch return error.MissingRequiredWeight);
+        const dn_s = try sink.loadTensor(idx, std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj.scales", .{base}) catch return error.MissingRequiredWeight);
+        const dn_b = try sink.loadTensor(idx, std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj.biases", .{base}) catch return error.MissingRequiredWeight);
         count_out.* += 4;
         bytes_out.* += gu_s.nbytes() + gu_b.nbytes() + dn_s.nbytes() + dn_b.nbytes();
         if (gu.ndim != 3 or gu_s.ndim != 3 or gu_b.ndim != 3 or dn.ndim != 3 or dn_s.ndim != 3 or dn_b.ndim != 3) return error.InvalidDimensions;
@@ -863,11 +959,36 @@ fn loadRoutedExperts(
     return .{ .bf16 = .{ .gu_w = gu, .dn_w = dn } };
 }
 
+/// Computes the exact byte size required in `weights_arena` by running the single-owner
+/// loader graph in zero-I/O `.plan` mode. Guaranteed byte-for-byte lockstep with `loadModelWeights`.
+pub fn planWeightsArenaBytes(
+    allocator: Allocator,
+    idx: *const ckpt.CheckpointIndex,
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+) LoadModelError!u64 {
+    var sink: WeightSink = .{ .plan = .{} };
+    var planned = try loadModelWeightsWithSink(allocator, &sink, idx, cfg, active_route);
+    planned.deinit();
+    return sink.plan.offset;
+}
+
 /// Loads and validates a complete Qwen4 checkpoint (either `routes/hint8` or `routes/oq4e`)
 /// directly from indexed SafeTensors shards into `arena` with zero MLX calls.
 pub fn loadModelWeights(
     allocator: Allocator,
     arena: *qs.Arena,
+    idx: *const ckpt.CheckpointIndex,
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+) LoadModelError!LoadedQwen4Weights {
+    var sink: WeightSink = .{ .load = arena };
+    return loadModelWeightsWithSink(allocator, &sink, idx, cfg, active_route);
+}
+
+fn loadModelWeightsWithSink(
+    allocator: Allocator,
+    sink: *WeightSink,
     idx: *const ckpt.CheckpointIndex,
     cfg: config.Config,
     active_route: route.ActiveRoute,
@@ -881,45 +1002,47 @@ pub fn loadModelWeights(
     // mean weight (real Qwen4 packs default to `.delta`; synthetic 1.0 fixtures resolve `.folded`).
     var resolved_cfg = cfg;
     if (resolved_cfg.norm_convention == .unknown) {
-        if (std.fmt.bufPrint(&nb, "{s}.layers.0.attn_hyper_connection.hc_norm.weight", .{prefix})) |probe_k| {
-            if (idx.get(probe_k)) |rec| {
-                const probe_bytes = @min(@as(usize, @intCast(rec.entry.byteLen())), 4096);
-                var tmp_b: [4096]u8 = undefined;
-                const io = std.Io.Threaded.global_single_threaded.io();
-                const cwd = std.Io.Dir.cwd();
-                if (cwd.openFile(io, idx.shard_paths[rec.shard_index], .{})) |f| {
-                    defer f.close(io);
-                    var rdr = f.reader(io, &.{});
-                    if (rdr.seekTo(rec.file_offset)) |_| {
-                        if (rdr.interface.readSliceAll(tmp_b[0..probe_bytes])) |_| {
-                            var sum: f64 = 0.0;
-                            var n_el: usize = 0;
-                            if (std.mem.eql(u8, rec.entry.dtype, "BF16")) {
-                                n_el = probe_bytes / 2;
-                                for (0..n_el) |k| {
-                                    const bits = std.mem.readInt(u16, tmp_b[k * 2 ..][0..2], .little);
-                                    sum += @as(f64, bf16ToF32(bits));
+        if (!sink.isPlan()) {
+            if (std.fmt.bufPrint(&nb, "{s}.layers.0.attn_hyper_connection.hc_norm.weight", .{prefix})) |probe_k| {
+                if (idx.get(probe_k)) |rec| {
+                    const probe_bytes = @min(@as(usize, @intCast(rec.entry.byteLen())), 4096);
+                    var tmp_b: [4096]u8 = undefined;
+                    const io = std.Io.Threaded.global_single_threaded.io();
+                    const cwd = std.Io.Dir.cwd();
+                    if (cwd.openFile(io, idx.shard_paths[rec.shard_index], .{})) |f| {
+                        defer f.close(io);
+                        var rdr = f.reader(io, &.{});
+                        if (rdr.seekTo(rec.file_offset)) |_| {
+                            if (rdr.interface.readSliceAll(tmp_b[0..probe_bytes])) |_| {
+                                var sum: f64 = 0.0;
+                                var n_el: usize = 0;
+                                if (std.mem.eql(u8, rec.entry.dtype, "BF16")) {
+                                    n_el = probe_bytes / 2;
+                                    for (0..n_el) |k| {
+                                        const bits = std.mem.readInt(u16, tmp_b[k * 2 ..][0..2], .little);
+                                        sum += @as(f64, bf16ToF32(bits));
+                                    }
+                                } else if (std.mem.eql(u8, rec.entry.dtype, "F32")) {
+                                    n_el = probe_bytes / 4;
+                                    for (0..n_el) |k| {
+                                        const bits = std.mem.readInt(u32, tmp_b[k * 4 ..][0..4], .little);
+                                        sum += @as(f64, @as(f32, @bitCast(bits)));
+                                    }
                                 }
-                            } else if (std.mem.eql(u8, rec.entry.dtype, "F32")) {
-                                n_el = probe_bytes / 4;
-                                for (0..n_el) |k| {
-                                    const bits = std.mem.readInt(u32, tmp_b[k * 4 ..][0..4], .little);
-                                    sum += @as(f64, @as(f32, @bitCast(bits)));
+                                if (n_el > 0) {
+                                    const det = config.detectNormConventionFromMean(sum / @as(f64, @floatFromInt(n_el)));
+                                    resolved_cfg.norm_convention = if (det != .unknown) det else .delta;
                                 }
-                            }
-                            if (n_el > 0) {
-                                const det = config.detectNormConventionFromMean(sum / @as(f64, @floatFromInt(n_el)));
-                                resolved_cfg.norm_convention = if (det != .unknown) det else .delta;
-                            }
+                            } else |_| {}
                         } else |_| {}
                     } else |_| {}
-                } else |_| {}
-            }
-        } else |_| {}
+                }
+            } else |_| {}
+        }
         if (resolved_cfg.norm_convention == .unknown) resolved_cfg.norm_convention = .delta;
     }
 
-    const embed_tokens = try mw.loadTensor(arena, idx, std.fmt.bufPrint(&nb, "{s}.embed_tokens.weight", .{prefix}) catch return error.MissingRequiredWeight);
+    const embed_tokens = try sink.loadTensor(idx, std.fmt.bufPrint(&nb, "{s}.embed_tokens.weight", .{prefix}) catch return error.MissingRequiredWeight);
     count += 1;
     bytes += embed_tokens.nbytes();
 
@@ -928,14 +1051,14 @@ pub fn loadModelWeights(
             var kb: [160]u8 = undefined;
             const k1 = std.fmt.bufPrint(&kb, "{s}.weight", .{hbase}) catch continue;
             if (idx.get(k1) != null) {
-                break :blk try loadLinearTensor(arena, idx, hbase, active_route, &count, &bytes);
+                break :blk try loadLinearTensor(sink, idx, hbase, active_route, &count, &bytes);
             }
             const k2 = std.fmt.bufPrint(&kb, "{s}.weight_q", .{hbase}) catch continue;
             if (idx.get(k2) != null) {
-                break :blk try loadLinearTensor(arena, idx, hbase, active_route, &count, &bytes);
+                break :blk try loadLinearTensor(sink, idx, hbase, active_route, &count, &bytes);
             }
         }
-        break :blk try loadLinearTensor(arena, idx, std.fmt.bufPrint(&nb, "{s}.lm_head", .{prefix}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
+        break :blk try loadLinearTensor(sink, idx, std.fmt.bufPrint(&nb, "{s}.lm_head", .{prefix}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
     };
 
     const layers = try allocator.alloc(LayerTensors, cfg.num_hidden_layers);
@@ -945,26 +1068,26 @@ pub fn loadModelWeights(
         var lb: [256]u8 = undefined;
         const base = std.fmt.bufPrint(&lb, "{s}.layers.{d}", .{ prefix, li }) catch return error.MissingRequiredWeight;
         var hb: [320]u8 = undefined;
-        const hc_attn = try loadHcBlock(arena, idx, std.fmt.bufPrint(&hb, "{s}.attn_hyper_connection", .{base}) catch return error.MissingRequiredWeight, true, resolved_cfg, active_route, &count, &bytes);
-        const hc_mlp = try loadHcBlock(arena, idx, std.fmt.bufPrint(&hb, "{s}.mlp_hyper_connection", .{base}) catch return error.MissingRequiredWeight, true, resolved_cfg, active_route, &count, &bytes);
+        const hc_attn = try loadHcBlock(sink, idx, std.fmt.bufPrint(&hb, "{s}.attn_hyper_connection", .{base}) catch return error.MissingRequiredWeight, true, resolved_cfg, active_route, &count, &bytes);
+        const hc_mlp = try loadHcBlock(sink, idx, std.fmt.bufPrint(&hb, "{s}.mlp_hyper_connection", .{base}) catch return error.MissingRequiredWeight, true, resolved_cfg, active_route, &count, &bytes);
 
         const delta = resolved_cfg.norm_convention == .delta;
         const attn_block: @FieldType(LayerTensors, "attn") = if (cfg.isFullAttnLayer(@intCast(li))) blk_full: {
-            const q_norm = try loadNormBf16(arena, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.q_norm.weight", .{base}) catch return error.MissingRequiredWeight, delta, &count, &bytes);
-            const k_norm = try loadNormBf16(arena, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.k_norm.weight", .{base}) catch return error.MissingRequiredWeight, delta, &count, &bytes);
-            const idx_q_norm = try loadNormBf16(arena, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.indexer.q_layernorm.weight", .{base}) catch return error.MissingRequiredWeight, delta, &count, &bytes);
-            const idx_k_norm = try loadNormBf16(arena, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.indexer.k_layernorm.weight", .{base}) catch return error.MissingRequiredWeight, delta, &count, &bytes);
-            const q_proj = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.q_proj", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
-            const k_proj = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.k_proj", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
-            const v_proj = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.v_proj", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
-            const o_proj = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.o_proj", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
-            const idx_qk = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.indexer.index_qk_proj", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
+            const q_norm = try loadNormBf16(sink, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.q_norm.weight", .{base}) catch return error.MissingRequiredWeight, delta, &count, &bytes);
+            const k_norm = try loadNormBf16(sink, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.k_norm.weight", .{base}) catch return error.MissingRequiredWeight, delta, &count, &bytes);
+            const idx_q_norm = try loadNormBf16(sink, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.indexer.q_layernorm.weight", .{base}) catch return error.MissingRequiredWeight, delta, &count, &bytes);
+            const idx_k_norm = try loadNormBf16(sink, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.indexer.k_layernorm.weight", .{base}) catch return error.MissingRequiredWeight, delta, &count, &bytes);
+            const q_proj = try loadLinearTensor(sink, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.q_proj", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
+            const k_proj = try loadLinearTensor(sink, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.k_proj", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
+            const v_proj = try loadLinearTensor(sink, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.v_proj", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
+            const o_proj = try loadLinearTensor(sink, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.o_proj", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
+            const idx_qk = try loadLinearTensor(sink, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.indexer.index_qk_proj", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
             const joined_qkvi: ?LinearTensor = if (active_route == .hint8 and
                 q_proj == .hint8 and k_proj == .hint8 and v_proj == .hint8 and idx_qk == .hint8 and
                 q_proj.hint8.w_q.shape[0] == 8192 and k_proj.hint8.w_q.shape[0] == 512 and
                 v_proj.hint8.w_q.shape[0] == 512 and idx_qk.hint8.w_q.shape[0] == 640 and
                 q_proj.hint8.w_q.shape[1] == 2048)
-                try joinHint8Four(arena, q_proj, k_proj, v_proj, idx_qk, &bytes)
+                try joinHint8Four(sink, q_proj, k_proj, v_proj, idx_qk, &bytes)
             else
                 null;
             break :blk_full .{
@@ -982,24 +1105,26 @@ pub fn loadModelWeights(
                 },
             };
         } else blk_lin: {
-            const in_qkv = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.in_proj_qkv", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
-            const in_z = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.in_proj_z", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
-            const in_a = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.in_proj_a", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
-            const in_b = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.in_proj_b", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
-            const qkvz_opt = try joinLinearPair(arena, in_qkv, in_z, &bytes);
-            const ab_opt = try joinLinearPair(arena, in_a, in_b, &bytes);
+            const in_qkv = try loadLinearTensor(sink, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.in_proj_qkv", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
+            const in_z = try loadLinearTensor(sink, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.in_proj_z", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
+            const in_a = try loadLinearTensor(sink, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.in_proj_a", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
+            const in_b = try loadLinearTensor(sink, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.in_proj_b", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
+            const qkvz_opt = try joinLinearPair(sink, in_qkv, in_z, &bytes);
+            const ab_opt = try joinLinearPair(sink, in_a, in_b, &bytes);
             const ab_t_opt: ?quickweights.WeightKN = if (ab_opt) |ab| switch (ab) {
-                .bf16 => |w| if (w.shape[0] == 64 and w.shape[1] == 2048) try transposeBf162dToKN(arena, w, &bytes) else null,
+                .bf16 => |w| if (w.shape[0] == 64 and w.shape[1] == 2048) try transposeBf162dToKN(sink, w, &bytes) else null,
                 else => null,
             } else null;
-            const a_log_f32 = try loadFloat32Vec(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.A_log", .{base}) catch return error.MissingRequiredWeight, &count, &bytes);
+            const a_log_f32 = try loadFloat32Vec(sink, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.A_log", .{base}) catch return error.MissingRequiredWeight, &count, &bytes);
             var a_log_bf16_opt: ?qs.Tensor = null;
             if (a_log_f32.ndim == 1) {
                 const n_al = a_log_f32.shape[0];
-                const al_b = try arena.allocTensor(&.{n_al}, .bfloat16);
-                if (a_log_f32.hostSlice(f32)) |src_al| {
-                    if (al_b.hostSlice(u16)) |dst_al| {
-                        for (src_al, dst_al) |sv, *dv| dv.* = qs.f32ToBf16(sv);
+                const al_b = try sink.allocTensor(&.{n_al}, .bfloat16);
+                if (!sink.isPlan()) {
+                    if (a_log_f32.hostSlice(f32)) |src_al| {
+                        if (al_b.hostSlice(u16)) |dst_al| {
+                            for (src_al, dst_al) |sv, *dv| dv.* = qs.f32ToBf16(sv);
+                        }
                     }
                 }
                 bytes += @as(u64, @intCast(n_al)) * 2;
@@ -1014,24 +1139,24 @@ pub fn loadModelWeights(
                     .in_proj_qkvz = qkvz_opt,
                     .in_proj_ab = ab_opt,
                     .in_proj_ab_t = ab_t_opt,
-                    .out_proj = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.out_proj", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes),
-                    .conv1d_w = try loadConv1d2dBf16(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.conv1d.weight", .{base}) catch return error.MissingRequiredWeight, &count, &bytes),
+                    .out_proj = try loadLinearTensor(sink, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.out_proj", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes),
+                    .conv1d_w = try loadConv1d2dBf16(sink, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.conv1d.weight", .{base}) catch return error.MissingRequiredWeight, &count, &bytes),
                     .a_log = a_log_f32,
                     .a_log_bf16 = a_log_bf16_opt,
-                    .dt_bias = try loadNormBf16(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.dt_bias", .{base}) catch return error.MissingRequiredWeight, false, &count, &bytes),
-                    .norm_w = try loadNormBf16(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.norm.weight", .{base}) catch return error.MissingRequiredWeight, false, &count, &bytes),
+                    .dt_bias = try loadNormBf16(sink, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.dt_bias", .{base}) catch return error.MissingRequiredWeight, false, &count, &bytes),
+                    .norm_w = try loadNormBf16(sink, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.norm.weight", .{base}) catch return error.MissingRequiredWeight, false, &count, &bytes),
                 },
             };
         };
 
-        const router_raw = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.mlp.gate", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
-        const router = try maybeTransposeRouterEkToKe(arena, router_raw, cfg);
-        const experts = try loadRoutedExperts(allocator, arena, idx, base, resolved_cfg, &count, &bytes);
-        const shared_gate = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.mlp.shared_expert.gate_proj", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
-        const shared_up = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.mlp.shared_expert.up_proj", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
-        const shared_gate_up = try joinLinearPair(arena, shared_gate, shared_up, &bytes);
-        const shared_down = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.mlp.shared_expert.down_proj", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
-        const shared_expert_gate = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.mlp.shared_expert_gate", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
+        const router_raw = try loadLinearTensor(sink, idx, std.fmt.bufPrint(&hb, "{s}.mlp.gate", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
+        const router = try maybeTransposeRouterEkToKe(sink, router_raw, cfg);
+        const experts = try loadRoutedExperts(allocator, sink, idx, base, resolved_cfg, &count, &bytes);
+        const shared_gate = try loadLinearTensor(sink, idx, std.fmt.bufPrint(&hb, "{s}.mlp.shared_expert.gate_proj", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
+        const shared_up = try loadLinearTensor(sink, idx, std.fmt.bufPrint(&hb, "{s}.mlp.shared_expert.up_proj", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
+        const shared_gate_up = try joinLinearPair(sink, shared_gate, shared_up, &bytes);
+        const shared_down = try loadLinearTensor(sink, idx, std.fmt.bufPrint(&hb, "{s}.mlp.shared_expert.down_proj", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
+        const shared_expert_gate = try loadLinearTensor(sink, idx, std.fmt.bufPrint(&hb, "{s}.mlp.shared_expert_gate", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
 
         // Allocate pre-quantized INT8 router & rotated shared-expert gate buffers (`#45` prefill_router_i8)
         // when on HINT8 with served geometry (`E=256, K=2048`); populated on GPU at executor init via `#49`.
@@ -1043,9 +1168,9 @@ pub fn loadModelWeights(
             const rek = router_raw.bf16;
             const seg = shared_expert_gate.bf16;
             if (rek.ndim == 2 and rek.shape[0] == 256 and rek.shape[1] == 2048 and seg.elemCount() == 2048) {
-                const rq = try arena.allocTensor(&.{ 256, 2048 }, .int8);
-                const rs = try arena.allocTensor(&.{ 8, 256 }, .float32);
-                const sgr = try arena.allocTensor(&.{2048}, .float32);
+                const rq = try sink.allocTensor(&.{ 256, 2048 }, .int8);
+                const rs = try sink.allocTensor(&.{ 8, 256 }, .float32);
+                const sgr = try sink.allocTensor(&.{2048}, .float32);
                 bytes += rq.nbytes() + rs.nbytes() + sgr.nbytes();
                 router_ek_opt = rek;
                 router_q_opt = rq;
@@ -1061,7 +1186,7 @@ pub fn loadModelWeights(
             break :blk_pk idx.get(k2) != null;
         };
         const ple_layer: ?PleLayerTensors = if (has_ple_key and (resolved_cfg.ple_layer_idx == null or resolved_cfg.ple_layer_idx.? == @as(u32, @intCast(li))))
-            try loadPleLayer(arena, idx, base, resolved_cfg, active_route, &count, &bytes)
+            try loadPleLayer(sink, idx, base, resolved_cfg, active_route, &count, &bytes)
         else
             null;
 
@@ -1086,20 +1211,24 @@ pub fn loadModelWeights(
         };
     }
 
-    const final_mixer = try loadHcBlock(arena, idx, std.fmt.bufPrint(&nb, "{s}.hyper_connection_mixer", .{prefix}) catch return error.MissingRequiredWeight, false, resolved_cfg, active_route, &count, &bytes);
+    const final_mixer = try loadHcBlock(sink, idx, std.fmt.bufPrint(&nb, "{s}.hyper_connection_mixer", .{prefix}) catch return error.MissingRequiredWeight, false, resolved_cfg, active_route, &count, &bytes);
 
     var sigtab_opt: ?qs.Tensor = null;
     if (active_route == .oq4e) {
-        const st = try arena.allocTensor(&.{65536}, .bfloat16);
-        turbonax.nax_bf16.sigtab_gates.buildSigtabHostBf16(st.hostSlice(u16).?[0..65536]);
+        const st = try sink.allocTensor(&.{65536}, .bfloat16);
+        if (!sink.isPlan()) {
+            turbonax.nax_bf16.sigtab_gates.buildSigtabHostBf16(st.hostSlice(u16).?[0..65536]);
+        }
         sigtab_opt = st;
         bytes += st.nbytes();
     }
 
-    const gdn_q_scale = try arena.allocTensor(&.{1}, .bfloat16);
-    gdn_q_scale.hostSlice(u16).?[0] = qs.f32ToBf16(1.0 / 128.0);
-    const gdn_k_scale = try arena.allocTensor(&.{1}, .bfloat16);
-    gdn_k_scale.hostSlice(u16).?[0] = qs.f32ToBf16(1.0 / @sqrt(128.0));
+    const gdn_q_scale = try sink.allocTensor(&.{1}, .bfloat16);
+    const gdn_k_scale = try sink.allocTensor(&.{1}, .bfloat16);
+    if (!sink.isPlan()) {
+        gdn_q_scale.hostSlice(u16).?[0] = qs.f32ToBf16(1.0 / 128.0);
+        gdn_k_scale.hostSlice(u16).?[0] = qs.f32ToBf16(1.0 / @sqrt(128.0));
+    }
     bytes += gdn_q_scale.nbytes() + gdn_k_scale.nbytes();
 
     var ple_table_opt: ?qs.Tensor = null;
@@ -1109,7 +1238,7 @@ pub fn loadModelWeights(
         const ple_li: u32 = cfg.ple_layer_idx orelse 1;
         var pb: [320]u8 = undefined;
         if (std.fmt.bufPrint(&pb, "{s}.layers.{d}", .{ prefix, ple_li })) |lbase| {
-            if (try mw.loadWrappedPleTableAny(arena, idx, lbase)) |res| {
+            if (try sink.loadWrappedPleTableAny(idx, lbase)) |res| {
                 ple_table_opt = res.table;
                 ple_fmt = res.format;
                 ple_rb = res.row_bytes;

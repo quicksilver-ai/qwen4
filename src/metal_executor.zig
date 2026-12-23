@@ -89,6 +89,187 @@ fn alignUp(v: u64, a: u64) u64 {
     return (v + a - 1) & ~(a - 1);
 }
 
+pub const SlotStateSpec = struct {
+    max_concurrent: u32,
+    gdn_layers: usize,
+    full_attn_layers: usize,
+    use_bf16_gdn_state: bool,
+    gdn_hv: u32,
+    gdn_dk: u32,
+    conv_hist: i32,
+    gdn_qkv_dim: u32,
+    num_key_value_heads: u32,
+    kv_cap: u32,
+    head_dim: u32,
+    qsa_pool_blocks: u32,
+    qsa_hd: u32,
+    qsa_blk_sz: u32,
+    has_ple_layer: bool,
+    ple_state_len: u32,
+    ple_c_tot: u32,
+    vocab_size: u32,
+};
+
+const StateArenaSink = union(enum) {
+    load: *qs.Arena,
+    plan: u64,
+
+    fn isPlan(self: *const StateArenaSink) bool {
+        return self.* == .plan;
+    }
+
+    fn allocTensor(self: *StateArenaSink, dims: []const i32, dtype: qs.DType) qs.Error!qs.Tensor {
+        switch (self.*) {
+            .load => |arena| return arena.allocTensor(dims, dtype),
+            .plan => |*off| {
+                const t = try qs.Tensor.initContiguous(null, 0, null, dims, dtype);
+                const start = std.mem.alignForward(u64, off.*, qs.arena.ARENA_ALIGN);
+                off.* = start + t.nbytes();
+                return t;
+            },
+        }
+    }
+};
+
+fn buildSlotStatesWithSink(
+    allocator: Allocator,
+    sink: *StateArenaSink,
+    spec: SlotStateSpec,
+) ExecutorError![]SlotGpuState {
+    const slot_states = try allocator.alloc(SlotGpuState, spec.max_concurrent);
+    var init_slots: usize = 0;
+    errdefer {
+        for (slot_states[0..init_slots]) |sl| {
+            allocator.free(sl.gdn_states);
+            allocator.free(sl.gdn_conv_states);
+            if (sl.gdn_states_alt) |a| allocator.free(a);
+            if (sl.gdn_conv_states_alt) |a| allocator.free(a);
+            allocator.free(sl.kv_k_caches);
+            allocator.free(sl.kv_v_caches);
+            allocator.free(sl.qsa_k_pools);
+            allocator.free(sl.qsa_k_raw_tails);
+            allocator.free(sl.qsa_k_tail_lens);
+            allocator.free(sl.qsa_nb_cached);
+        }
+        allocator.free(slot_states);
+    }
+
+    for (0..spec.max_concurrent) |si| {
+        const gdn_arr = try allocator.alloc(quickweights.GdnStateDvDk, spec.gdn_layers);
+        errdefer allocator.free(gdn_arr);
+        const conv_arr = try allocator.alloc(qs.Tensor, spec.gdn_layers);
+        errdefer allocator.free(conv_arr);
+        const gdn_alt_arr: ?[]quickweights.GdnStateDvDk = if (spec.use_bf16_gdn_state)
+            try allocator.alloc(quickweights.GdnStateDvDk, spec.gdn_layers)
+        else
+            null;
+        errdefer if (gdn_alt_arr) |a| allocator.free(a);
+        const conv_alt_arr: ?[]qs.Tensor = if (spec.use_bf16_gdn_state)
+            try allocator.alloc(qs.Tensor, spec.gdn_layers)
+        else
+            null;
+        errdefer if (conv_alt_arr) |a| allocator.free(a);
+        const kvk_arr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
+        errdefer allocator.free(kvk_arr);
+        const kvv_arr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
+        errdefer allocator.free(kvv_arr);
+        const qsa_arr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
+        errdefer allocator.free(qsa_arr);
+        const qsa_tail_arr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
+        errdefer allocator.free(qsa_tail_arr);
+        const qsa_tail_lens = try allocator.alloc(u32, spec.full_attn_layers);
+        errdefer allocator.free(qsa_tail_lens);
+        const qsa_nb_arr = try allocator.alloc(u32, spec.full_attn_layers);
+        errdefer allocator.free(qsa_nb_arr);
+        @memset(qsa_tail_lens, 0);
+        @memset(qsa_nb_arr, 0);
+
+        for (gdn_arr, conv_arr, 0..) |*st, *cs, li| {
+            if (spec.use_bf16_gdn_state) {
+                const raw_st = try sink.allocTensor(&.{ 1, @intCast(spec.gdn_hv), @intCast(spec.gdn_dk), @intCast(spec.gdn_dk) }, .bfloat16);
+                if (!sink.isPlan()) @memset(raw_st.hostSlice(u16).?, 0);
+                st.* = .{ .raw = raw_st };
+                const raw_st_alt = try sink.allocTensor(&.{ 1, @intCast(spec.gdn_hv), @intCast(spec.gdn_dk), @intCast(spec.gdn_dk) }, .bfloat16);
+                if (!sink.isPlan()) @memset(raw_st_alt.hostSlice(u16).?, 0);
+                gdn_alt_arr.?[li] = .{ .raw = raw_st_alt };
+                cs.* = try sink.allocTensor(&.{ spec.conv_hist, @intCast(spec.gdn_qkv_dim) }, .bfloat16);
+                if (!sink.isPlan()) @memset(cs.hostSlice(u16).?, 0);
+                const cs_alt = try sink.allocTensor(&.{ spec.conv_hist, @intCast(spec.gdn_qkv_dim) }, .bfloat16);
+                if (!sink.isPlan()) @memset(cs_alt.hostSlice(u16).?, 0);
+                conv_alt_arr.?[li] = cs_alt;
+            } else {
+                const raw_st = try sink.allocTensor(&.{ 1, @intCast(spec.gdn_hv), @intCast(spec.gdn_dk), @intCast(spec.gdn_dk) }, .float32);
+                if (!sink.isPlan()) @memset(raw_st.hostSlice(f32).?, 0.0);
+                st.* = .{ .raw = raw_st };
+                cs.* = try sink.allocTensor(&.{ spec.conv_hist, @intCast(spec.gdn_qkv_dim) }, .bfloat16);
+                if (!sink.isPlan()) @memset(cs.hostSlice(u16).?, 0);
+            }
+        }
+        for (kvk_arr, kvv_arr, qsa_arr, qsa_tail_arr) |*kc, *vc, *kp, *kt| {
+            // KV/QSA caches are strictly indexed up to `kv_pos` / `qsa_nb_cached` / `qsa_k_tail_lens`;
+            // do not zero the 640 MB tail at startup or slot reset (proven by NaN-tail parity test).
+            kc.* = try sink.allocTensor(&.{ 1, @intCast(spec.num_key_value_heads), @intCast(spec.kv_cap), @intCast(spec.head_dim) }, .bfloat16);
+            vc.* = try sink.allocTensor(&.{ 1, @intCast(spec.num_key_value_heads), @intCast(spec.kv_cap), @intCast(spec.head_dim) }, .bfloat16);
+            kp.* = try sink.allocTensor(&.{ @intCast(spec.qsa_pool_blocks), @intCast(spec.qsa_hd) }, .bfloat16);
+            kt.* = try sink.allocTensor(&.{ @intCast(spec.qsa_blk_sz), @intCast(spec.qsa_hd) }, .bfloat16);
+        }
+        var ple_cs: ?qs.Tensor = null;
+        if (spec.has_ple_layer) {
+            const pcs = try sink.allocTensor(&.{ 1, @intCast(spec.ple_state_len), @intCast(spec.ple_c_tot) }, .bfloat16);
+            if (!sink.isPlan()) @memset(pcs.hostSlice(u16).?, 0);
+            ple_cs = pcs;
+        }
+        const logits_t = try sink.allocTensor(&.{ @intCast(MAX_STEP_TOKENS), @intCast(spec.vocab_size) }, .float32);
+        if (!sink.isPlan()) @memset(logits_t.hostSlice(f32).?, 0.0);
+
+        slot_states[si] = .{
+            .gdn_states = gdn_arr,
+            .gdn_conv_states = conv_arr,
+            .gdn_states_alt = gdn_alt_arr,
+            .gdn_conv_states_alt = conv_alt_arr,
+            .gdn_buf_idx = 0,
+            .kv_k_caches = kvk_arr,
+            .kv_v_caches = kvv_arr,
+            .qsa_k_pools = qsa_arr,
+            .qsa_k_raw_tails = qsa_tail_arr,
+            .qsa_k_tail_lens = qsa_tail_lens,
+            .qsa_nb_cached = qsa_nb_arr,
+            .ple_conv_state = ple_cs,
+            .ple_conv_valid = false,
+            .ple_prev_toks = @splat(0),
+            .ple_prev_valid = false,
+            .kv_pos = 0,
+            .dirty = false,
+            .logits_f32 = logits_t,
+        };
+        init_slots = si + 1;
+    }
+    return slot_states;
+}
+
+/// Computes the exact byte size required in `state_arena` from the same single-owner
+/// allocator loop as `buildSlotStatesWithSink`. Guaranteed byte-for-byte lockstep.
+pub fn planStateArenaBytes(allocator: Allocator, spec: SlotStateSpec) ExecutorError!u64 {
+    var sink: StateArenaSink = .{ .plan = 0 };
+    const planned = try buildSlotStatesWithSink(allocator, &sink, spec);
+    defer {
+        for (planned) |sl| {
+            allocator.free(sl.gdn_states);
+            allocator.free(sl.gdn_conv_states);
+            if (sl.gdn_states_alt) |a| allocator.free(a);
+            if (sl.gdn_conv_states_alt) |a| allocator.free(a);
+            allocator.free(sl.kv_k_caches);
+            allocator.free(sl.kv_v_caches);
+            allocator.free(sl.qsa_k_pools);
+            allocator.free(sl.qsa_k_raw_tails);
+            allocator.free(sl.qsa_k_tail_lens);
+            allocator.free(sl.qsa_nb_cached);
+        }
+        allocator.free(planned);
+    }
+    return sink.plan;
+}
+
 fn sliceRowF32(t: qs.Tensor, row: usize, cols: usize) ?[]f32 {
     const all = t.hostSlice(f32) orelse return null;
     const off = row * cols;
@@ -170,22 +351,12 @@ pub const MetalExecutor = struct {
         var idx = try ckpt.indexCheckpointDir(allocator, model_dir);
         defer idx.deinit();
 
-        const raw_w_bytes = idx.totalTensorBytes();
-        const sigtab_bytes: u64 = if (active_route == .oq4e) 65536 * 2 + 4096 else 0;
-        // Exact extra weight-arena bytes for HC JHS up_q/up_s + inject_t transposes across all (2*L + 1) HC blocks.
-        const hc_jhs_extra_bytes: u64 = if (active_route == .hint8 and cfg.hc_count == 4 and cfg.hidden_size == 2048 and cfg.hc_lowrank == 256)
-            (@as(u64, cfg.num_hidden_layers) * 2 + 1) * (2048 * 4 * 256 + 2048 * 4 * 4 + 8192 * 4 * 2 + 4 * 4096)
-        else
-            0;
-        // Exact extra weight-arena bytes for untransposed `[E, N, K/256]` coop MoE scales (`gu_s_enb`/`dn_s_enb`).
-        const moe_enb_extra_bytes: u64 = if (active_route == .hint8)
-            @as(u64, cfg.num_hidden_layers) * @as(u64, cfg.num_experts) *
-                (@as(u64, 2) * @as(u64, cfg.moe_intermediate_size) * @max(@as(u64, cfg.hidden_size) / 256, 1) +
-                    @as(u64, cfg.hidden_size) * @max(@as(u64, cfg.moe_intermediate_size) / 256, 1)) * 4
-        else
-            0;
-        // Include 256 MiB headroom for in-arena router [E,K]->[K,E] transposes, GDN joined projections, and f32/bf16 casts.
-        const w_arena_bytes = alignUp(raw_w_bytes + sigtab_bytes + hc_jhs_extra_bytes + moe_enb_extra_bytes + @as(u64, idx.tensors.count() + 16) * 4096 + 256 * 1024 * 1024, 4096);
+        // Single-owner weights arena sizing: runs the exact `model_weights` loader graph in zero-I/O
+        // `.plan` mode so every weight, join (`in_proj_qkvz`, `joined_qkvi`, `shared_gate_up`,
+        // `ple.joined_kv`), transpose (`hc_jhs`, `inject_t`, `in_proj_ab_t`, `router`), scale clone
+        // (`gu_s_enb`, `dn_s_enb`), and cast is accounted for byte-for-byte.
+        const planned_w_bytes = try model_weights.planWeightsArenaBytes(allocator, &idx, cfg, active_route);
+        const w_arena_bytes = alignUp(planned_w_bytes, 4096);
 
         var weights_arena = try ctx.createArena(@intCast(w_arena_bytes));
         errdefer weights_arena.deinit();
@@ -408,28 +579,29 @@ pub const MetalExecutor = struct {
         const ple_dilation: u32 = @max(cfg.ple.ngram_size, 1);
         const ple_state_len: u32 = @max((ple_k_size -| 1) * ple_dilation, 1);
         const ple_c_tot: u32 = @max(cfg.hc_count, 1) * cfg.hidden_size;
-        const ple_state_bytes: u64 = if (has_ple_layer)
-            alignUp(@as(u64, ple_state_len) * @as(u64, ple_c_tot) * 2, 4096)
-        else
-            0;
         const use_bf16_gdn_state = active_route == .hint8 and gdn_hv == 32 and gdn_dk == 128;
-        const gdn_bytes_per_layer: u64 = if (use_bf16_gdn_state)
-            2 * alignUp(@as(u64, gdn_hv) * @as(u64, gdn_dk) * @as(u64, gdn_dk) * 2, 4096) +
-                2 * alignUp(@as(u64, @max(gdn_conv_k -| 1, 1)) * @as(u64, gdn_qkv_dim) * 2, 4096)
-        else
-            alignUp(@as(u64, gdn_hv) * @as(u64, gdn_dk) * @as(u64, gdn_dk) * 4, 4096) +
-                alignUp(@as(u64, @max(gdn_conv_k -| 1, 1)) * @as(u64, gdn_qkv_dim) * 2, 4096);
-        const kv_bytes_per_layer: u64 =
-            2 * alignUp(@as(u64, cfg.num_key_value_heads) * @as(u64, kv_cap) * @as(u64, cfg.head_dim) * 2, 4096) +
-            alignUp(@as(u64, qsa_pool_blocks) * @as(u64, qsa_hd) * 2, 4096) +
-            alignUp(@as(u64, qsa_blk_sz) * @as(u64, qsa_hd) * 2, 4096);
-        const logits_bytes_per_slot: u64 = alignUp(@as(u64, MAX_STEP_TOKENS) * @as(u64, cfg.vocab_size) * 4, 4096);
-        const per_slot_state_bytes: u64 =
-            @as(u64, budget.gdn_layers) * gdn_bytes_per_layer +
-            @as(u64, budget.full_attn_layers) * kv_bytes_per_layer +
-            ple_state_bytes +
-            logits_bytes_per_slot + 256 * 1024;
-        const total_state_bytes = alignUp(per_slot_state_bytes * @as(u64, max_concurrent) + 2 * 1024 * 1024, 4096);
+        const conv_hist: i32 = @intCast(@max(gdn_conv_k -| 1, 1));
+        const state_spec: SlotStateSpec = .{
+            .max_concurrent = max_concurrent,
+            .gdn_layers = budget.gdn_layers,
+            .full_attn_layers = budget.full_attn_layers,
+            .use_bf16_gdn_state = use_bf16_gdn_state,
+            .gdn_hv = gdn_hv,
+            .gdn_dk = gdn_dk,
+            .conv_hist = conv_hist,
+            .gdn_qkv_dim = gdn_qkv_dim,
+            .num_key_value_heads = cfg.num_key_value_heads,
+            .kv_cap = kv_cap,
+            .head_dim = cfg.head_dim,
+            .qsa_pool_blocks = qsa_pool_blocks,
+            .qsa_hd = qsa_hd,
+            .qsa_blk_sz = qsa_blk_sz,
+            .has_ple_layer = has_ple_layer,
+            .ple_state_len = ple_state_len,
+            .ple_c_tot = ple_c_tot,
+            .vocab_size = cfg.vocab_size,
+        };
+        const total_state_bytes = alignUp(try planStateArenaBytes(allocator, state_spec), 4096);
 
         var state_arena = try ctx.createArena(@intCast(total_state_bytes));
         errdefer state_arena.deinit();
@@ -495,11 +667,15 @@ pub const MetalExecutor = struct {
         verify_spec.regime = .tree_verify;
         verify_spec.tokens_in_step = MAX_STEP_TOKENS;
         _ = try forward_dataflow.dryRunVerifyScratch(&scratch_arena, verify_spec);
+        var decode_spec = prefill_spec;
+        decode_spec.regime = .decode_batch;
+        decode_spec.tokens_in_step = 1;
+        _ = try forward_dataflow.dryRunVerifyScratch(&scratch_arena, decode_spec);
 
-        const slot_states = try allocator.alloc(SlotGpuState, max_concurrent);
-        var init_slots: usize = 0;
+        var state_sink: StateArenaSink = .{ .load = &state_arena };
+        const slot_states = try buildSlotStatesWithSink(allocator, &state_sink, state_spec);
         errdefer {
-            for (slot_states[0..init_slots]) |sl| {
+            for (slot_states) |sl| {
                 allocator.free(sl.gdn_states);
                 allocator.free(sl.gdn_conv_states);
                 if (sl.gdn_states_alt) |a| allocator.free(a);
@@ -512,98 +688,6 @@ pub const MetalExecutor = struct {
                 allocator.free(sl.qsa_nb_cached);
             }
             allocator.free(slot_states);
-        }
-
-        const conv_hist: i32 = @intCast(@max(gdn_conv_k -| 1, 1));
-        for (0..max_concurrent) |si| {
-            const gdn_arr = try allocator.alloc(quickweights.GdnStateDvDk, budget.gdn_layers);
-            errdefer allocator.free(gdn_arr);
-            const conv_arr = try allocator.alloc(qs.Tensor, budget.gdn_layers);
-            errdefer allocator.free(conv_arr);
-            const gdn_alt_arr: ?[]quickweights.GdnStateDvDk = if (use_bf16_gdn_state)
-                try allocator.alloc(quickweights.GdnStateDvDk, budget.gdn_layers)
-            else
-                null;
-            errdefer if (gdn_alt_arr) |a| allocator.free(a);
-            const conv_alt_arr: ?[]qs.Tensor = if (use_bf16_gdn_state)
-                try allocator.alloc(qs.Tensor, budget.gdn_layers)
-            else
-                null;
-            errdefer if (conv_alt_arr) |a| allocator.free(a);
-            const kvk_arr = try allocator.alloc(qs.Tensor, budget.full_attn_layers);
-            errdefer allocator.free(kvk_arr);
-            const kvv_arr = try allocator.alloc(qs.Tensor, budget.full_attn_layers);
-            errdefer allocator.free(kvv_arr);
-            const qsa_arr = try allocator.alloc(qs.Tensor, budget.full_attn_layers);
-            errdefer allocator.free(qsa_arr);
-            const qsa_tail_arr = try allocator.alloc(qs.Tensor, budget.full_attn_layers);
-            errdefer allocator.free(qsa_tail_arr);
-            const qsa_tail_lens = try allocator.alloc(u32, budget.full_attn_layers);
-            errdefer allocator.free(qsa_tail_lens);
-            const qsa_nb_arr = try allocator.alloc(u32, budget.full_attn_layers);
-            errdefer allocator.free(qsa_nb_arr);
-            @memset(qsa_tail_lens, 0);
-            @memset(qsa_nb_arr, 0);
-
-            for (gdn_arr, conv_arr, 0..) |*st, *cs, li| {
-                if (use_bf16_gdn_state) {
-                    const raw_st = try state_arena.allocTensor(&.{ 1, @intCast(gdn_hv), @intCast(gdn_dk), @intCast(gdn_dk) }, .bfloat16);
-                    @memset(raw_st.hostSlice(u16).?, 0);
-                    st.* = .{ .raw = raw_st };
-                    const raw_st_alt = try state_arena.allocTensor(&.{ 1, @intCast(gdn_hv), @intCast(gdn_dk), @intCast(gdn_dk) }, .bfloat16);
-                    @memset(raw_st_alt.hostSlice(u16).?, 0);
-                    gdn_alt_arr.?[li] = .{ .raw = raw_st_alt };
-                    cs.* = try state_arena.allocTensor(&.{ conv_hist, @intCast(gdn_qkv_dim) }, .bfloat16);
-                    @memset(cs.hostSlice(u16).?, 0);
-                    const cs_alt = try state_arena.allocTensor(&.{ conv_hist, @intCast(gdn_qkv_dim) }, .bfloat16);
-                    @memset(cs_alt.hostSlice(u16).?, 0);
-                    conv_alt_arr.?[li] = cs_alt;
-                } else {
-                    const raw_st = try state_arena.allocTensor(&.{ 1, @intCast(gdn_hv), @intCast(gdn_dk), @intCast(gdn_dk) }, .float32);
-                    @memset(raw_st.hostSlice(f32).?, 0.0);
-                    st.* = .{ .raw = raw_st };
-                    cs.* = try state_arena.allocTensor(&.{ conv_hist, @intCast(gdn_qkv_dim) }, .bfloat16);
-                    @memset(cs.hostSlice(u16).?, 0);
-                }
-            }
-            for (kvk_arr, kvv_arr, qsa_arr, qsa_tail_arr) |*kc, *vc, *kp, *kt| {
-                // KV/QSA caches are strictly indexed up to `kv_pos` / `qsa_nb_cached` / `qsa_k_tail_lens`;
-                // do not zero the 640 MB tail at startup or slot reset (proven by NaN-tail parity test).
-                kc.* = try state_arena.allocTensor(&.{ 1, @intCast(cfg.num_key_value_heads), @intCast(kv_cap), @intCast(cfg.head_dim) }, .bfloat16);
-                vc.* = try state_arena.allocTensor(&.{ 1, @intCast(cfg.num_key_value_heads), @intCast(kv_cap), @intCast(cfg.head_dim) }, .bfloat16);
-                kp.* = try state_arena.allocTensor(&.{ @intCast(qsa_pool_blocks), @intCast(qsa_hd) }, .bfloat16);
-                kt.* = try state_arena.allocTensor(&.{ @intCast(qsa_blk_sz), @intCast(qsa_hd) }, .bfloat16);
-            }
-            var ple_cs: ?qs.Tensor = null;
-            if (has_ple_layer) {
-                const pcs = try state_arena.allocTensor(&.{ 1, @intCast(ple_state_len), @intCast(ple_c_tot) }, .bfloat16);
-                @memset(pcs.hostSlice(u16).?, 0);
-                ple_cs = pcs;
-            }
-            const logits_t = try state_arena.allocTensor(&.{ @intCast(MAX_STEP_TOKENS), @intCast(cfg.vocab_size) }, .float32);
-            @memset(logits_t.hostSlice(f32).?, 0.0);
-
-            slot_states[si] = .{
-                .gdn_states = gdn_arr,
-                .gdn_conv_states = conv_arr,
-                .gdn_states_alt = gdn_alt_arr,
-                .gdn_conv_states_alt = conv_alt_arr,
-                .gdn_buf_idx = 0,
-                .kv_k_caches = kvk_arr,
-                .kv_v_caches = kvv_arr,
-                .qsa_k_pools = qsa_arr,
-                .qsa_k_raw_tails = qsa_tail_arr,
-                .qsa_k_tail_lens = qsa_tail_lens,
-                .qsa_nb_cached = qsa_nb_arr,
-                .ple_conv_state = ple_cs,
-                .ple_conv_valid = false,
-                .ple_prev_toks = @splat(0),
-                .ple_prev_valid = false,
-                .kv_pos = 0,
-                .dirty = false,
-                .logits_f32 = logits_t,
-            };
-            init_slots = si + 1;
         }
 
         const rt_after_init = logRuntimeCompiles(ctx.dev, rt_after_load, "init");
@@ -1078,4 +1162,222 @@ test "metal_executor: scratch arena sized from (context=32768, chunk=512) holds 
         chunks32 += 1;
     }
     try testing.expectEqual(@as(u32, 2), chunks32);
+}
+
+test "metal_executor: real 40-layer Qwen4-35B-A3B-HINT4L arena plan (weights + state + scratch, ctx=32768 chunk=18432, zero disk weights)" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const st = @import("shared/safetensors_manifest.zig");
+
+    const cfg: config.Config = .{
+        .vocab_size = 248320,
+        .hidden_size = 2048,
+        .num_hidden_layers = 40,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .max_position_embeddings = 32768,
+        .full_attention_interval = 4,
+        .rms_norm_eps = 1e-6,
+        .hc_count = 4,
+        .hc_lowrank = 256,
+        .has_ple = true,
+        .ple_layer_idx = 1,
+        .ple_conv_kernel = 6,
+        .ple = .{ .ngram_size = 5, .heads_per_ngram = 4, .ngram_vocab_size_base = 1024, .divisible_by = 512, .split_parts = 1, .seed = 10007 },
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+        .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
+        .hint8 = .{ .is_hint4l_experts = true, .block_size = 256, .hadamard = 256 },
+    };
+
+    // Build an in-memory `CheckpointIndex` matching the exact 40-layer Qwen4-35B-A3B-HINT4L layout.
+    var arena_names = std.heap.ArenaAllocator.init(alloc);
+    defer arena_names.deinit();
+    const na = arena_names.allocator();
+
+    var idx: ckpt.CheckpointIndex = .{
+        .allocator = alloc,
+        .shard_paths = &.{},
+        .manifests = &.{},
+        .tensors = .empty,
+        .ple_shard_count = 0,
+        .skipped_vision_count = 0,
+        .has_mtp_tensors = false,
+        .has_dflash2_tensors = false,
+    };
+    defer idx.tensors.deinit(alloc);
+
+    const AddHelper = struct {
+        fn put(map: *std.StringHashMapUnmanaged(ckpt.IndexedTensor), a: Allocator, str_a: Allocator, name: []const u8, dtype: []const u8, dims: []const u64) !void {
+            const key = try str_a.dupe(u8, name);
+            var sh: [8]u64 = @splat(0);
+            var elems: u64 = 1;
+            for (dims, 0..) |d, i| {
+                sh[i] = d;
+                elems *= d;
+            }
+            const elem_b: u64 = if (std.mem.eql(u8, dtype, "F32") or std.mem.eql(u8, dtype, "U32") or std.mem.eql(u8, dtype, "I32"))
+                4
+            else if (std.mem.eql(u8, dtype, "BF16") or std.mem.eql(u8, dtype, "F16"))
+                2
+            else if (std.mem.eql(u8, dtype, "U64") or std.mem.eql(u8, dtype, "I64"))
+                8
+            else
+                1;
+            const entry: st.TensorEntry = .{
+                .name = key,
+                .dtype = dtype,
+                .shape = sh,
+                .ndim = @intCast(dims.len),
+                .data_start = 0,
+                .data_end = elems * elem_b,
+            };
+            try map.put(a, key, .{ .shard_index = 0, .file_offset = 0, .entry = entry });
+        }
+        fn putHint8(map: *std.StringHashMapUnmanaged(ckpt.IndexedTensor), a: Allocator, str_a: Allocator, base: []const u8, n: u64, k: u64) !void {
+            const wn = try std.fmt.allocPrint(str_a, "{s}.weight", .{base});
+            const sn = try std.fmt.allocPrint(str_a, "{s}.scales", .{base});
+            try put(map, a, str_a, wn, "I8", &.{ n, k });
+            if (k == 256) {
+                try put(map, a, str_a, sn, "F32", &.{n});
+            } else {
+                try put(map, a, str_a, sn, "F32", &.{ k / 256, n });
+            }
+        }
+        fn putHc(map: *std.StringHashMapUnmanaged(ckpt.IndexedTensor), a: Allocator, str_a: Allocator, base: []const u8, with_inj: bool) !void {
+            try put(map, a, str_a, try std.fmt.allocPrint(str_a, "{s}.hc_norm.weight", .{base}), "BF16", &.{ 4, 2048 });
+            try putHint8(map, a, str_a, try std.fmt.allocPrint(str_a, "{s}.input_mix_weight_down", .{base}), 256, 8192);
+            try putHint8(map, a, str_a, try std.fmt.allocPrint(str_a, "{s}.input_mix_weight_up", .{base}), 8192, 256);
+            if (with_inj) {
+                try put(map, a, str_a, try std.fmt.allocPrint(str_a, "{s}.block_inject_weight.weight", .{base}), "BF16", &.{ 4, 8192 });
+            }
+        }
+    };
+
+    const pfx = "model.language_model";
+    try AddHelper.put(&idx.tensors, alloc, na, pfx ++ ".embed_tokens.weight", "BF16", &.{ 248320, 2048 });
+    try AddHelper.putHint8(&idx.tensors, alloc, na, "lm_head", 248320, 2048);
+    try AddHelper.putHc(&idx.tensors, alloc, na, pfx ++ ".hyper_connection_mixer", false);
+
+    for (0..cfg.num_hidden_layers) |li| {
+        const base = try std.fmt.allocPrint(na, "{s}.layers.{d}", .{ pfx, li });
+        try AddHelper.putHc(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.attn_hyper_connection", .{base}), true);
+        try AddHelper.putHc(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.mlp_hyper_connection", .{base}), true);
+        if (cfg.isFullAttnLayer(@intCast(li))) {
+            try AddHelper.put(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.self_attn.q_norm.weight", .{base}), "BF16", &.{256});
+            try AddHelper.put(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.self_attn.k_norm.weight", .{base}), "BF16", &.{256});
+            try AddHelper.put(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.self_attn.indexer.q_layernorm.weight", .{base}), "BF16", &.{128});
+            try AddHelper.put(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.self_attn.indexer.k_layernorm.weight", .{base}), "BF16", &.{128});
+            try AddHelper.putHint8(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.self_attn.q_proj", .{base}), 8192, 2048);
+            try AddHelper.putHint8(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.self_attn.k_proj", .{base}), 512, 2048);
+            try AddHelper.putHint8(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.self_attn.v_proj", .{base}), 512, 2048);
+            try AddHelper.putHint8(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.self_attn.o_proj", .{base}), 2048, 4096);
+            try AddHelper.putHint8(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.self_attn.indexer.index_qk_proj", .{base}), 640, 2048);
+        } else {
+            try AddHelper.putHint8(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.linear_attn.in_proj_qkv", .{base}), 8192, 2048);
+            try AddHelper.putHint8(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.linear_attn.in_proj_z", .{base}), 4096, 2048);
+            try AddHelper.put(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.linear_attn.in_proj_a.weight", .{base}), "BF16", &.{ 32, 2048 });
+            try AddHelper.put(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.linear_attn.in_proj_b.weight", .{base}), "BF16", &.{ 32, 2048 });
+            try AddHelper.putHint8(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.linear_attn.out_proj", .{base}), 2048, 4096);
+            try AddHelper.put(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.linear_attn.conv1d.weight", .{base}), "BF16", &.{ 8192, 1, 4 });
+            try AddHelper.put(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.linear_attn.A_log", .{base}), "F32", &.{32});
+            try AddHelper.put(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.linear_attn.dt_bias", .{base}), "BF16", &.{32});
+            try AddHelper.put(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.linear_attn.norm.weight", .{base}), "BF16", &.{128});
+        }
+        try AddHelper.put(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.mlp.gate.weight", .{base}), "BF16", &.{ 256, 2048 });
+        try AddHelper.put(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.mlp.experts.gate_up_proj.weight", .{base}), "U8", &.{ 256, 1024, 1024 });
+        try AddHelper.put(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.mlp.experts.gate_up_proj.mscales", .{base}), "U64", &.{ 256, 1024, 8 });
+        try AddHelper.put(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.mlp.experts.gate_up_proj.scales", .{base}), "F32", &.{ 256, 1024, 8 });
+        try AddHelper.put(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.mlp.experts.down_proj.weight", .{base}), "U8", &.{ 256, 2048, 256 });
+        try AddHelper.put(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.mlp.experts.down_proj.mscales", .{base}), "U64", &.{ 256, 2048, 2 });
+        try AddHelper.put(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.mlp.experts.down_proj.scales", .{base}), "F32", &.{ 256, 2048, 2 });
+        try AddHelper.putHint8(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.mlp.shared_expert.gate_proj", .{base}), 512, 2048);
+        try AddHelper.putHint8(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.mlp.shared_expert.up_proj", .{base}), 512, 2048);
+        try AddHelper.putHint8(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.mlp.shared_expert.down_proj", .{base}), 2048, 512);
+        try AddHelper.put(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.mlp.shared_expert_gate.weight", .{base}), "BF16", &.{ 1, 2048 });
+        if (li == 1) {
+            try AddHelper.putHint8(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.ple.key_proj", .{base}), 8192, 2048);
+            try AddHelper.putHint8(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.ple.value_proj", .{base}), 2048, 2048);
+            try AddHelper.put(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.ple.norm_key.weight", .{base}), "BF16", &.{ 4, 2048 });
+            try AddHelper.put(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.ple.norm_query.weight", .{base}), "BF16", &.{ 4, 2048 });
+            try AddHelper.put(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.ple.norm_conv.weight", .{base}), "BF16", &.{ 4, 2048 });
+            try AddHelper.put(&idx.tensors, alloc, na, try std.fmt.allocPrint(na, "{s}.ple.conv1d.weight", .{base}), "BF16", &.{ 8192, 1, 6 });
+        }
+    }
+
+    // 1. Weights arena plan: MUST strictly exceed raw checkpoint bytes by ALL derived weights
+    //    (in_proj_qkvz 731MiB + joined_qkvi 196MiB + moe_enb 480MiB + hc_jhs 173MiB + shared_gate_up 81MiB + router/ple ~96MiB).
+    const raw_bytes = idx.totalTensorBytes();
+    const planned_w = try model_weights.planWeightsArenaBytes(alloc, &idx, cfg, .hint8);
+    try testing.expect(planned_w > raw_bytes + 1500 * 1024 * 1024);
+
+    // 2. State arena plan for real ctx=32768, chunk=18432, max_concurrent=1:
+    //    verify exact byte-for-byte match against real `qs.Arena` allocation.
+    const budget = kv_cache.estimateSlotBudget(cfg, 32768);
+    const state_spec: SlotStateSpec = .{
+        .max_concurrent = 1,
+        .gdn_layers = budget.gdn_layers,
+        .full_attn_layers = budget.full_attn_layers,
+        .use_bf16_gdn_state = true,
+        .gdn_hv = 32,
+        .gdn_dk = 128,
+        .conv_hist = 3,
+        .gdn_qkv_dim = 8192,
+        .num_key_value_heads = cfg.num_key_value_heads,
+        .kv_cap = 32768,
+        .head_dim = cfg.head_dim,
+        .qsa_pool_blocks = 8192,
+        .qsa_hd = 128,
+        .qsa_blk_sz = 4,
+        .has_ple_layer = true,
+        .ple_state_len = 25,
+        .ple_c_tot = 8192,
+        .vocab_size = cfg.vocab_size,
+    };
+    const planned_st = try planStateArenaBytes(alloc, state_spec);
+    try testing.expect(planned_st > 700 * 1024 * 1024);
+
+    // 3. Scratch arena plan for real ctx=32768, chunk=18432 (prefill + verify + decode):
+    const planned_sc = forward_dataflow.computeExecutorScratchBytes(cfg, .hint8, 32768, 18432, MAX_STEP_TOKENS, 32, 16, 128, 512, 2048, 6, true, 16);
+    try testing.expect(planned_sc > 0);
+
+    // Live Metal exact-byte lockstep check on `state_arena` (allocates exact `alignUp(planned_st, 4096)` with 0 slack!).
+    if (qs.Context.init(alloc)) |ctx_val| {
+        var ctx = ctx_val;
+        defer ctx.deinit();
+        var st_arena = try ctx.createArena(@intCast(alignUp(planned_st, 4096)));
+        defer st_arena.deinit();
+        var sink: StateArenaSink = .{ .load = &st_arena };
+        const slots = try buildSlotStatesWithSink(alloc, &sink, state_spec);
+        defer {
+            for (slots) |sl| {
+                alloc.free(sl.gdn_states);
+                alloc.free(sl.gdn_conv_states);
+                if (sl.gdn_states_alt) |a| alloc.free(a);
+                if (sl.gdn_conv_states_alt) |a| alloc.free(a);
+                alloc.free(sl.kv_k_caches);
+                alloc.free(sl.kv_v_caches);
+                alloc.free(sl.qsa_k_pools);
+                alloc.free(sl.qsa_k_raw_tails);
+                alloc.free(sl.qsa_k_tail_lens);
+                alloc.free(sl.qsa_nb_cached);
+            }
+            alloc.free(slots);
+        }
+        try testing.expectEqual(planned_st, @as(u64, st_arena.offset));
+    } else |_| {}
+
+    std.debug.print(
+        "[qwen4 real-35B-40L arena plan ctx=32768 chunk=18432] PASS raw_w={d:.1}MiB planned_w={d:.1}MiB extra={d:.1}MiB state={d:.1}MiB scratch={d:.1}MiB\n",
+        .{
+            @as(f64, @floatFromInt(raw_bytes)) / (1024.0 * 1024.0),
+            @as(f64, @floatFromInt(planned_w)) / (1024.0 * 1024.0),
+            @as(f64, @floatFromInt(planned_w - raw_bytes)) / (1024.0 * 1024.0),
+            @as(f64, @floatFromInt(planned_st)) / (1024.0 * 1024.0),
+            @as(f64, @floatFromInt(planned_sc)) / (1024.0 * 1024.0),
+        },
+    );
 }
