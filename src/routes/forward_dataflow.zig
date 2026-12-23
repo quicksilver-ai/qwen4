@@ -1253,7 +1253,7 @@ pub fn executeForwardStep(
                 enc.memoryBarrierBuffers();
             }
 
-            const use_sparse_qsa = cfg.qsa.budget > 0 and @as(u32, @intCast(total_kv)) > cfg.qsa.budget + qsa_blk_sz - 1 and nb_after > 0;
+            const use_sparse_qsa = useSparseQsaForChunk(cfg.qsa.budget, qsa_blk_sz, @intCast(total_kv), nb_after);
             const kv_k_act = sliceKvActive(kv_k_dst, total_kv);
             const kv_v_act = sliceKvActive(kv_v_dst, total_kv);
             if (use_sparse_qsa) {
@@ -1658,6 +1658,52 @@ pub fn executeForwardStep(
         .gpu_elapsed_ms = tm.elapsedMs(),
         .total_kernel_calls = telemetry.total(),
     };
+}
+
+/// Single-owner QSA dense-vs-sparse route gate matching upstream `mlx-serve`
+/// (`transformer.zig:12067`: `if (kv <= budget + ratio - 1) return dense`).
+/// Decided on the end-of-chunk `total_kv = kv_pos + chunk_tokens` (NOT per-token), so at
+/// large prefill chunks (e.g. `18432`) a long prompt runs in one sparse pass rather than
+/// splitting tokens `0..budget-1` into a separate dense pass.
+pub fn useSparseQsaForChunk(budget: u32, blk_sz: u32, total_kv: u32, nb_after: u32) bool {
+    if (budget == 0 or blk_sz == 0 or nb_after == 0) return false;
+    return total_kv > budget + blk_sz - 1;
+}
+
+test "forward_dataflow: useSparseQsaForChunk matches upstream end-of-chunk rule at 2047..2052 and chunks 512 vs 18432" {
+    const testing = std.testing;
+    const budget: u32 = 2048;
+    const blk_sz: u32 = 4;
+
+    // Exact boundary tokens (2047, 2048, 2051 -> dense; 2052 -> sparse).
+    try testing.expect(!useSparseQsaForChunk(budget, blk_sz, 2047, 2047 / blk_sz));
+    try testing.expect(!useSparseQsaForChunk(budget, blk_sz, 2048, 2048 / blk_sz));
+    try testing.expect(!useSparseQsaForChunk(budget, blk_sz, 2051, 2051 / blk_sz));
+    try testing.expect(useSparseQsaForChunk(budget, blk_sz, 2052, 2052 / blk_sz));
+    // Budget == 0 or nb_after == 0 always stays dense.
+    try testing.expect(!useSparseQsaForChunk(0, blk_sz, 4096, 1024));
+    try testing.expect(!useSparseQsaForChunk(budget, blk_sz, 4096, 0));
+
+    // Chunk 512 over a 17,725-token prompt: first 4 chunks (512, 1024, 1536, 2048) are dense,
+    // chunk 5 (2560) and onward are sparse.
+    var kv: u32 = 0;
+    var dense_chunks: u32 = 0;
+    var sparse_chunks: u32 = 0;
+    while (kv < 17725) {
+        const step = @min(@as(u32, 512), 17725 - kv);
+        kv += step;
+        if (useSparseQsaForChunk(budget, blk_sz, kv, kv / blk_sz)) {
+            sparse_chunks += 1;
+        } else {
+            dense_chunks += 1;
+        }
+    }
+    try testing.expectEqual(@as(u32, 4), dense_chunks);
+    try testing.expectEqual(@as(u32, 31), sparse_chunks);
+
+    // Chunk 18,432 over a 17,725-token prompt: single chunk ends at 17,725 > 2051 -> 1 sparse pass
+    // (matches upstream plugin's recorded single-pass `c1:16=[1,16,17724,256]` sparse prefill).
+    try testing.expect(useSparseQsaForChunk(budget, blk_sz, 17725, 17725 / blk_sz));
 }
 
 test "forward_dataflow: compiles cleanly against quicksilver ops, turbonax, and qwen4_model" {

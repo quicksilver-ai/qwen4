@@ -20,12 +20,13 @@ const RECIPE_SPECS = [_]struct {
     path: []const u8,
     parent: ?[]const u8,
     expected_route: ?[]const u8,
+    expected_prefill_chunk: ?u32,
 }{
-    .{ .stem = "default", .path = "recipes/metal/default.yaml", .parent = null, .expected_route = null },
-    .{ .stem = "apple10", .path = "recipes/metal/apple10.yaml", .parent = "default", .expected_route = null },
-    .{ .stem = "apple10-m5-ultra-512", .path = "recipes/metal/apple10-m5-ultra-512.yaml", .parent = "apple10", .expected_route = null },
-    .{ .stem = "apple10@hint8", .path = "recipes/metal/apple10@hint8.yaml", .parent = "apple10", .expected_route = "hint8" },
-    .{ .stem = "apple10@oq4e", .path = "recipes/metal/apple10@oq4e.yaml", .parent = "apple10", .expected_route = "oq4e" },
+    .{ .stem = "default", .path = "recipes/metal/default.yaml", .parent = null, .expected_route = null, .expected_prefill_chunk = null },
+    .{ .stem = "apple10", .path = "recipes/metal/apple10.yaml", .parent = "default", .expected_route = null, .expected_prefill_chunk = null },
+    .{ .stem = "apple10-m5-ultra-512", .path = "recipes/metal/apple10-m5-ultra-512.yaml", .parent = "apple10", .expected_route = null, .expected_prefill_chunk = 18432 },
+    .{ .stem = "apple10@hint8", .path = "recipes/metal/apple10@hint8.yaml", .parent = "apple10", .expected_route = "hint8", .expected_prefill_chunk = null },
+    .{ .stem = "apple10@oq4e", .path = "recipes/metal/apple10@oq4e.yaml", .parent = "apple10", .expected_route = "oq4e", .expected_prefill_chunk = null },
 };
 
 const FORBIDDEN_TOKENS = [_][]const u8{
@@ -37,7 +38,12 @@ const FORBIDDEN_TOKENS = [_][]const u8{
     "\n  name:",
 };
 
-fn validateRecipeBytes(bytes: []const u8, expected_parent: ?[]const u8, expected_route: ?[]const u8) !void {
+fn validateRecipeBytes(
+    bytes: []const u8,
+    expected_parent: ?[]const u8,
+    expected_route: ?[]const u8,
+    expected_prefill_chunk: ?u32,
+) !void {
     if (std.mem.indexOf(u8, bytes, "schema: 2") == null) return error.MissingSchema2;
     if (std.mem.indexOf(u8, bytes, "target:") == null) return error.MissingTargetSection;
     if (std.mem.indexOf(u8, bytes, "serve:") == null) return error.MissingServeSection;
@@ -80,6 +86,18 @@ fn validateRecipeBytes(bytes: []const u8, expected_parent: ?[]const u8, expected
         const parsed = try qwen4.route.parseOptionsJson(testing.allocator, json_str);
         try testing.expectEqualStrings(rname, parsed.route.name());
     }
+
+    if (expected_prefill_chunk) |chunk_sz| {
+        var needle_buf: [128]u8 = undefined;
+        const needle = std.fmt.bufPrint(&needle_buf, "prefill_chunk: {d}", .{chunk_sz}) catch unreachable;
+        if (std.mem.indexOf(u8, bytes, needle) == null) return error.MissingExpectedPrefillChunk;
+        var json_buf: [128]u8 = undefined;
+        const json_str = std.fmt.bufPrint(&json_buf, "{{\"prefill_chunk\":{d}}}", .{chunk_sz}) catch unreachable;
+        const parsed = try qwen4.route.parseOptionsJson(testing.allocator, json_str);
+        try testing.expectEqual(chunk_sz, parsed.prefill_chunk.?);
+    } else {
+        if (std.mem.indexOf(u8, bytes, "prefill_chunk:") != null) return error.UnexpectedPrefillChunk;
+    }
 }
 
 test "recipe_contract: all 5 Metal schema-2 recipes pass inheritance, feature, and route checks" {
@@ -88,7 +106,7 @@ test "recipe_contract: all 5 Metal schema-2 recipes pass inheritance, feature, a
     for (RECIPE_SPECS) |spec| {
         const bytes = try cwd.readFileAlloc(io, spec.path, testing.allocator, .limited(64 * 1024));
         defer testing.allocator.free(bytes);
-        try validateRecipeBytes(bytes, spec.parent, spec.expected_route);
+        try validateRecipeBytes(bytes, spec.parent, spec.expected_route, spec.expected_prefill_chunk);
     }
 }
 
@@ -101,7 +119,7 @@ test "recipe_contract: red-first mutants reject math_order, min_memory_gb, and m
         \\serve:
         \\  math_order: fast_lossless
     ;
-    try testing.expectError(error.ForbiddenRecipeKey, validateRecipeBytes(mut_math, null, null));
+    try testing.expectError(error.ForbiddenRecipeKey, validateRecipeBytes(mut_math, null, null, null));
 
     const mut_min =
         \\recipe:
@@ -117,7 +135,7 @@ test "recipe_contract: red-first mutants reject math_order, min_memory_gb, and m
         \\serve:
         \\  context: 32768
     ;
-    try testing.expectError(error.ForbiddenRecipeKey, validateRecipeBytes(mut_min, "apple10", null));
+    try testing.expectError(error.ForbiddenRecipeKey, validateRecipeBytes(mut_min, "apple10", null, null));
 
     const mut_drop_parent =
         \\recipe:
@@ -133,5 +151,5 @@ test "recipe_contract: red-first mutants reject math_order, min_memory_gb, and m
         \\  engine_options:
         \\    route: oq4e
     ;
-    try testing.expectError(error.ChildViolatesParent, validateRecipeBytes(mut_drop_parent, "apple10", "oq4e"));
+    try testing.expectError(error.ChildViolatesParent, validateRecipeBytes(mut_drop_parent, "apple10", "oq4e", null));
 }
