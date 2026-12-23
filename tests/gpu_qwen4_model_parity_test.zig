@@ -3290,3 +3290,418 @@ test "qwen4 Stage 2: Hint4lUnpackG16U64Core 0-ULP GPU parity vs exact HINT4_LUT_
     }
     std.debug.print("[qwen4 Stage 2 Hint4lUnpackG16U64Core 0-ULP parity] PASS K=512,2048\n", .{});
 }
+
+test "qwen4 Stage 3 + #54 Decode MoE live GPU: StepScope.flushAsync + HINT4L-G16 inline-shared (M=1,2)" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    // 1. StepScope.flushAsync 3-CB 0-ULP parity + abort drain
+    {
+        var arena = try ctx.createArena(4 * 1024 * 1024);
+        defer arena.deinit();
+        const n: i32 = 4096;
+        const x = try arena.allocTensor(&.{n}, .bfloat16);
+        const y = try arena.allocTensor(&.{n}, .bfloat16);
+        const z1 = try arena.allocTensor(&.{n}, .bfloat16);
+        const z2 = try arena.allocTensor(&.{n}, .bfloat16);
+        const ref_out = try arena.allocTensor(&.{n}, .bfloat16);
+        const pipe_out = try arena.allocTensor(&.{n}, .bfloat16);
+        var rng0 = std.Random.DefaultPrng.init(0x57A6_E303);
+        const r0 = rng0.random();
+        for (0..@as(usize, @intCast(n))) |i| {
+            x.hostSlice(u16).?[i] = qs.f32ToBf16((r0.float(f32) - 0.5) * 4.0);
+            y.hostSlice(u16).?[i] = qs.f32ToBf16((r0.float(f32) - 0.5) * 4.0);
+        }
+        {
+            var s = try qwen4.routes.gpu_step.StepScope.begin(&ctx, null);
+            errdefer s.abort();
+            try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &s.enc, x, y, z1, .add);
+            s.enc.memoryBarrierBuffers();
+            try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &s.enc, z1, x, z2, .mul);
+            s.enc.memoryBarrierBuffers();
+            try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &s.enc, z2, y, ref_out, .add);
+            _ = try s.commitAndWait();
+            try std.testing.expectEqual(@as(u32, 1), s.total_cbs);
+        }
+        {
+            var s = try qwen4.routes.gpu_step.StepScope.begin(&ctx, null);
+            errdefer s.abort();
+            try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &s.enc, x, y, z1, .add);
+            try s.flushAsync(&ctx);
+            try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &s.enc, z1, x, z2, .mul);
+            try s.flushAsync(&ctx);
+            try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &s.enc, z2, y, pipe_out, .add);
+            _ = try s.commitAndWait();
+            try std.testing.expectEqual(@as(u32, 3), s.total_cbs);
+        }
+        for (ref_out.hostSlice(u16).?, pipe_out.hostSlice(u16).?) |a, b| try std.testing.expectEqual(a, b);
+        {
+            var sc_arena = try ctx.createArena(1024 * 1024);
+            defer sc_arena.deinit();
+            const tmp = try sc_arena.allocTensor(&.{n}, .bfloat16);
+            var s = try qwen4.routes.gpu_step.StepScope.begin(&ctx, &sc_arena);
+            try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, &s.enc, x, y, tmp, .add);
+            try s.flushAsync(&ctx);
+            s.abort();
+            try std.testing.expectEqual(@as(usize, 0), s.pending_count);
+        }
+    }
+
+    // 2. Decode MoE #54 (L79/L95 S1 + SwiGLU-Rot + L80/L96 S2 inline-shared) M=1,2 parity
+    const e_cnt: i32 = 16;
+    const h: i32 = 2048;
+    const inter: i32 = 512;
+    const n_gu: i32 = 1024;
+    const topk: i32 = 8;
+    const nb_k: i32 = 8;
+    const nb_i: i32 = 2;
+
+    var arena = try ctx.createArena(128 * 1024 * 1024);
+    defer arena.deinit();
+
+    const gu_w = try arena.allocTensor(&.{ e_cnt, n_gu, h / 2 }, .uint8);
+    const gu_m = try arena.allocTensor(&.{ e_cnt, n_gu, nb_k }, .uint64);
+    const gu_s_enb = try arena.allocTensor(&.{ e_cnt, n_gu, nb_k }, .float32);
+    const gu_s_ebn = try arena.allocTensor(&.{ e_cnt, nb_k, n_gu }, .float32);
+    const dn_w = try arena.allocTensor(&.{ e_cnt, h, inter / 2 }, .uint8);
+    const dn_m = try arena.allocTensor(&.{ e_cnt, h, nb_i }, .uint64);
+    const dn_s_enb = try arena.allocTensor(&.{ e_cnt, h, nb_i }, .float32);
+    const dn_s_ebn = try arena.allocTensor(&.{ e_cnt, nb_i, h }, .float32);
+    const sg_w = try arena.allocTensor(&.{ inter, h }, .int8);
+    const sg_s = try arena.allocTensor(&.{ nb_k, inter }, .float32);
+    const su_w = try arena.allocTensor(&.{ inter, h }, .int8);
+    const su_s = try arena.allocTensor(&.{ nb_k, inter }, .float32);
+    const sgu_w = try arena.allocTensor(&.{ n_gu, h }, .int8);
+    const sgu_s = try arena.allocTensor(&.{ nb_k, n_gu }, .float32);
+    const sdn_w = try arena.allocTensor(&.{ h, inter }, .int8);
+    const sdn_s = try arena.allocTensor(&.{ nb_i, h }, .float32);
+
+    var rng = std.Random.DefaultPrng.init(0x54D3_C0DE);
+    const r = rng.random();
+    for (gu_w.hostSlice(u8).?) |*v| v.* = r.int(u8);
+    for (gu_m.hostSlice(u64).?) |*v| v.* = r.int(u64) & 0x7777_7777_7777_7777;
+    for (dn_w.hostSlice(u8).?) |*v| v.* = r.int(u8);
+    for (dn_m.hostSlice(u64).?) |*v| v.* = r.int(u64) & 0x7777_7777_7777_7777;
+    for (0..@as(usize, @intCast(e_cnt))) |ei| {
+        for (0..@as(usize, @intCast(n_gu))) |ni| {
+            for (0..@as(usize, @intCast(nb_k))) |bi| {
+                const sv: f32 = 0.005 + r.float(f32) * 0.015;
+                gu_s_enb.hostSlice(f32).?[(ei * @as(usize, @intCast(n_gu)) + ni) * @as(usize, @intCast(nb_k)) + bi] = sv;
+                gu_s_ebn.hostSlice(f32).?[(ei * @as(usize, @intCast(nb_k)) + bi) * @as(usize, @intCast(n_gu)) + ni] = sv;
+            }
+        }
+        for (0..@as(usize, @intCast(h))) |ni| {
+            for (0..@as(usize, @intCast(nb_i))) |bi| {
+                const sv: f32 = 0.005 + r.float(f32) * 0.015;
+                dn_s_enb.hostSlice(f32).?[(ei * @as(usize, @intCast(h)) + ni) * @as(usize, @intCast(nb_i)) + bi] = sv;
+                dn_s_ebn.hostSlice(f32).?[(ei * @as(usize, @intCast(nb_i)) + bi) * @as(usize, @intCast(h)) + ni] = sv;
+            }
+        }
+    }
+    for (sg_w.hostSlice(i8).?) |*v| v.* = @intCast(r.intRangeAtMost(i32, -64, 64));
+    for (su_w.hostSlice(i8).?) |*v| v.* = @intCast(r.intRangeAtMost(i32, -64, 64));
+    for (sg_s.hostSlice(f32).?) |*v| v.* = 0.005 + r.float(f32) * 0.01;
+    for (su_s.hostSlice(f32).?) |*v| v.* = 0.005 + r.float(f32) * 0.01;
+    @memcpy(sgu_w.hostSlice(i8).?[0 .. @as(usize, @intCast(inter * h))], sg_w.hostSlice(i8).?);
+    @memcpy(sgu_w.hostSlice(i8).?[@as(usize, @intCast(inter * h))..], su_w.hostSlice(i8).?);
+    for (0..@as(usize, @intCast(nb_k))) |bi| {
+        @memcpy(sgu_s.hostSlice(f32).?[bi * 1024 .. bi * 1024 + 512], sg_s.hostSlice(f32).?[bi * 512 .. (bi + 1) * 512]);
+        @memcpy(sgu_s.hostSlice(f32).?[bi * 1024 + 512 .. (bi + 1) * 1024], su_s.hostSlice(f32).?[bi * 512 .. (bi + 1) * 512]);
+    }
+    for (sdn_w.hostSlice(i8).?) |*v| v.* = @intCast(r.intRangeAtMost(i32, -64, 64));
+    for (sdn_s.hostSlice(f32).?) |*v| v.* = 0.005 + r.float(f32) * 0.01;
+
+    for ([_]i32{ 1, 2 }) |m| {
+        const ta: i32 = m * topk;
+        const x_in = try arena.allocTensor(&.{ m, h }, .bfloat16);
+        const x_rot = try arena.allocTensor(&.{ m, h }, .bfloat16);
+        const x_q = try arena.allocTensor(&.{ m, h }, .int8);
+        const x_s = try arena.allocTensor(&.{ nb_k, m }, .float32);
+        const inds = try arena.allocTensor(&.{ta}, .uint32);
+        const scores = try arena.allocTensor(&.{ta}, .bfloat16);
+        const gate = try arena.allocTensor(&.{m}, .bfloat16);
+        for (x_in.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 1.5);
+        for (0..@as(usize, @intCast(m))) |ti| {
+            var sw_sum: f32 = 0.0;
+            var sw_raw: [8]f32 = undefined;
+            for (0..8) |ki| {
+                inds.hostSlice(u32).?[ti * 8 + ki] = @intCast((ti * 5 + ki * 2) % @as(usize, @intCast(e_cnt)));
+                sw_raw[ki] = 0.05 + r.float(f32) * 0.25;
+                sw_sum += sw_raw[ki];
+            }
+            for (0..8) |ki| scores.hostSlice(u16).?[ti * 8 + ki] = qs.f32ToBf16(sw_raw[ki] / sw_sum);
+            gate.hostSlice(u16).?[ti] = qs.f32ToBf16((r.float(f32) - 0.5) * 2.0);
+        }
+
+        const dec_y1 = try arena.allocTensor(&.{ m * 9, n_gu }, .bfloat16);
+        const dec_act = try arena.allocTensor(&.{ m * 9, inter }, .bfloat16);
+        const out_fast = try arena.allocTensor(&.{ m, h }, .bfloat16);
+        const moe_offs = try arena.allocTensor(&.{e_cnt + 1}, .uint32);
+        const moe_toks = try arena.allocTensor(&.{ta}, .uint32);
+        const moe_id_toks = try arena.allocTensor(&.{ta}, .uint32);
+        for (0..@as(usize, @intCast(ta))) |i| moe_id_toks.hostSlice(u32).?[i] = @intCast(i);
+        const moe_rws = try arena.allocTensor(&.{ta}, .float32);
+        const moe_y1 = try arena.allocTensor(&.{ ta, n_gu }, .bfloat16);
+        const moe_g = try arena.allocTensor(&.{ ta, inter }, .bfloat16);
+        const moe_u = try arena.allocTensor(&.{ ta, inter }, .bfloat16);
+        const moe_mid = try arena.allocTensor(&.{ ta, inter }, .bfloat16);
+        const moe_mid_q = try arena.allocTensor(&.{ ta, inter }, .int8);
+        const moe_mid_s = try arena.allocTensor(&.{ nb_i, ta }, .float32);
+        const moe_y2_acc = try arena.allocTensor(&.{ m, h }, .int32);
+        const moe_y2_hi = try arena.allocTensor(&.{ m, h }, .int32);
+        const moe_y2_ovf = try arena.allocTensor(&.{1}, .uint32);
+        const moe_y2_rovf = try arena.allocTensor(&.{1}, .uint32);
+        const sh_g = try arena.allocTensor(&.{ m, inter }, .bfloat16);
+        const sh_u = try arena.allocTensor(&.{ m, inter }, .bfloat16);
+        const sh_act = try arena.allocTensor(&.{ m, inter }, .bfloat16);
+        const sh_rot = try arena.allocTensor(&.{ m, inter }, .bfloat16);
+        const sh_down = try arena.allocTensor(&.{ m, h }, .bfloat16);
+        const out_ref = try arena.allocTensor(&.{ m, h }, .bfloat16);
+
+        var s = try qwen4.routes.gpu_step.StepScope.begin(&ctx, null);
+        errdefer s.abort();
+        const enc = &s.enc;
+        _ = try turbonax.qwen4.int8.encodeH256Rot(ctx.dev, &ctx.pipelines, enc, .{ .x_in = x_in, .x_rot_out = x_rot });
+        _ = try turbonax.qwen4.int8.encodeH256RotQuant(ctx.dev, &ctx.pipelines, enc, .{ .x_in = x_in, .q_out = x_q, .s_out = x_s, .floor_s = 1e-20 });
+        enc.memoryBarrierBuffers();
+
+        _ = try turbonax_nax_int8.hint4l_moe_decode.encodeHint4lMoeDecodeS1SharedFast(ctx.dev, &ctx.pipelines, enc, .{
+            .x_rot = x_rot, .w = gu_w, .ms = gu_m, .ws = gu_s_enb, .inds = inds, .w_sgu = sgu_w, .ws_sgu = sgu_s, .y = dec_y1,
+        });
+        enc.memoryBarrierBuffers();
+        _ = try turbonax_nax_int8.swiglu_rot.encodeSwigluRot(ctx.dev, &ctx.pipelines, enc, .{ .y1 = dec_y1, .act_rot = dec_act });
+        enc.memoryBarrierBuffers();
+        _ = try turbonax_nax_int8.hint4l_moe_decode.encodeHint4lMoeDecodeS2WsumInlineShared(ctx.dev, &ctx.pipelines, enc, .{
+            .act_rot = dec_act, .w_dn = dn_w, .ms_dn = dn_m, .ws_dn = dn_s_enb, .inds = inds, .scores = scores, .w_sdn = sdn_w, .ws_sdn = sdn_s, .gate = gate, .out = out_fast,
+        });
+
+        try qs.ops.fillU32(ctx.dev, &ctx.pipelines, enc, try qs.Tensor.initContiguous(moe_y2_acc.mtlBuf(), moe_y2_acc.byteOffset(), moe_y2_acc.hostPtr(), &.{m * h}, .uint32), 0);
+        try qs.ops.fillU32(ctx.dev, &ctx.pipelines, enc, try qs.Tensor.initContiguous(moe_y2_hi.mtlBuf(), moe_y2_hi.byteOffset(), moe_y2_hi.hostPtr(), &.{m * h}, .uint32), 0);
+        try qs.ops.fillU32(ctx.dev, &ctx.pipelines, enc, moe_y2_ovf, 0);
+        try qs.ops.fillU32(ctx.dev, &ctx.pipelines, enc, moe_y2_rovf, 0);
+        _ = try qwen4_model.dispatch.encodeMoeRouteSort(ctx.dev, &ctx.pipelines, enc, .{
+            .r_inds = inds, .r_scores = scores, .expert_offsets = moe_offs, .token_indices = moe_toks, .sorted_weights = moe_rws,
+            .m_tokens = @intCast(m), .topk = @intCast(topk), .num_experts = @intCast(e_cnt),
+        });
+        _ = try turbonax_nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, enc, .{ .x_in = x_rot, .w_q = sg_w, .w_s = sg_s, .y_out = sh_g });
+        _ = try turbonax_nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, enc, .{ .x_in = x_rot, .w_q = su_w, .w_s = su_s, .y_out = sh_u });
+        enc.memoryBarrierBuffers();
+        const w1_spec: turbonax.nax_int8.dispatch.WeightSpec = .{ .hint4l_g16 = .{
+            .w_packed = try qs.Tensor.initContiguous(gu_w.mtlBuf(), gu_w.byteOffset(), gu_w.hostPtr(), &.{ e_cnt * n_gu, h / 2 }, .uint8),
+            .mscales = try qs.Tensor.initContiguous(gu_m.mtlBuf(), gu_m.byteOffset(), gu_m.hostPtr(), &.{ e_cnt * n_gu, nb_k }, .uint64),
+            .w_s = try qs.Tensor.initContiguous(gu_s_ebn.mtlBuf(), gu_s_ebn.byteOffset(), gu_s_ebn.hostPtr(), &.{ e_cnt * nb_k, n_gu }, .float32),
+        } };
+        const w2_spec: turbonax.nax_int8.dispatch.WeightSpec = .{ .hint4l_g16 = .{
+            .w_packed = try qs.Tensor.initContiguous(dn_w.mtlBuf(), dn_w.byteOffset(), dn_w.hostPtr(), &.{ e_cnt * h, inter / 2 }, .uint8),
+            .mscales = try qs.Tensor.initContiguous(dn_m.mtlBuf(), dn_m.byteOffset(), dn_m.hostPtr(), &.{ e_cnt * h, nb_i }, .uint64),
+            .w_s = try qs.Tensor.initContiguous(dn_s_ebn.mtlBuf(), dn_s_ebn.byteOffset(), dn_s_ebn.hostPtr(), &.{ e_cnt * nb_i, h }, .float32),
+        } };
+        _ = try turbonax.nax_int8.dispatch.encodeMoe(ctx.dev, &ctx.pipelines, enc, .{ .expert_offsets = moe_offs, .token_indices = moe_toks }, .{ .x_q = x_q, .x_scales = x_s }, w1_spec, .grouped_bf16, moe_y1, 1);
+        try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, enc, sh_g, sh_u, sh_act, .silu_mul);
+        enc.memoryBarrierBuffers();
+        try qs.ops.stridedSliceCopyBf16(ctx.dev, &ctx.pipelines, enc, moe_y1, moe_g, @intCast(ta), 2, 0, 1, @intCast(inter));
+        try qs.ops.stridedSliceCopyBf16(ctx.dev, &ctx.pipelines, enc, moe_y1, moe_u, @intCast(ta), 2, 1, 1, @intCast(inter));
+        _ = try turbonax.qwen4.int8.encodeH256Rot(ctx.dev, &ctx.pipelines, enc, .{ .x_in = sh_act, .x_rot_out = sh_rot });
+        enc.memoryBarrierBuffers();
+        try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, enc, moe_g, moe_u, moe_mid, .silu_mul);
+        _ = try turbonax_nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, enc, .{ .x_in = sh_rot, .w_q = sdn_w, .w_s = sdn_s, .y_out = sh_down });
+        enc.memoryBarrierBuffers();
+        _ = try turbonax.qwen4.int8.encodeH256RotQuant(ctx.dev, &ctx.pipelines, enc, .{ .x_in = moe_mid, .q_out = moe_mid_q, .s_out = moe_mid_s, .floor_s = 1e-20 });
+        enc.memoryBarrierBuffers();
+        _ = try turbonax.nax_int8.dispatch.encodeMoe(ctx.dev, &ctx.pipelines, enc, .{ .expert_offsets = moe_offs, .token_indices = moe_id_toks }, .{ .x_q = moe_mid_q, .x_scales = moe_mid_s }, w2_spec, .{ .det_i32_scatter = .{
+            .scatter_indices = moe_toks, .route_weights = moe_rws, .y_hi = moe_y2_hi, .y_ovf = moe_y2_ovf, .y_row_ovf = moe_y2_rovf,
+        } }, moe_y2_acc, 1);
+        enc.memoryBarrierBuffers();
+        _ = try turbonax.nax_int8.moe_det_i32.encodeDetI32FinalizeShared(ctx.dev, &ctx.pipelines, enc, .{
+            .y_acc = moe_y2_acc, .y_hi = moe_y2_hi, .y_ovf = moe_y2_ovf, .y_row_ovf = moe_y2_rovf, .shared = sh_down, .gate = gate, .y_out = out_ref,
+        });
+        _ = try s.commitAndWait();
+
+        var dot: f64 = 0.0;
+        var na: f64 = 0.0;
+        var nb: f64 = 0.0;
+        for (out_fast.hostSlice(u16).?, out_ref.hostSlice(u16).?) |ab, bb| {
+            const a = qs.bf16ToF32(ab);
+            const b = qs.bf16ToF32(bb);
+            try std.testing.expect(std.math.isFinite(a));
+            dot += @as(f64, a) * @as(f64, b);
+            na += @as(f64, a) * @as(f64, a);
+            nb += @as(f64, b) * @as(f64, b);
+        }
+        const cos = dot / @max(@sqrt(na * nb), 1e-12);
+        std.debug.print("[qwen4 AOT+Stage3+#54 Decode MoE M={d}] PASS cos={d:.6}\n", .{ m, cos });
+        try std.testing.expect(cos >= 0.998);
+    }
+}
+
+test "qwen4 live GPU: turbonax#55 decode_1disp (TL=1 & TL=8, joined QKVZ, BF16 ping-pong state) parity vs 4-pass reference" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    try qwen4.metal_executor.registerServedMetallib(ctx.dev);
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    var rng = std.Random.DefaultPrng.init(0xD3C0_DE55);
+    const r = rng.random();
+
+    inline for ([_]i32{ 1, 8 }) |tl| {
+        const qkvz = try arena.allocTensor(&.{ tl, 12288 }, .bfloat16);
+        const qkv_ref = try arena.allocTensor(&.{ tl, 8192 }, .bfloat16);
+        const z_ref = try arena.allocTensor(&.{ tl, 4096 }, .bfloat16);
+        const a_in = try arena.allocTensor(&.{ tl, 32 }, .bfloat16);
+        const b_in = try arena.allocTensor(&.{ tl, 32 }, .bfloat16);
+        const conv_in = try arena.allocTensor(&.{ 3, 8192 }, .bfloat16);
+        const conv_out_fast = try arena.allocTensor(&.{ 3, 8192 }, .bfloat16);
+        const conv_io_ref = try arena.allocTensor(&.{ 3, 8192 }, .bfloat16);
+        const st_in_bf16 = try arena.allocTensor(&.{ 1, 32, 128, 128 }, .bfloat16);
+        const st_out_bf16 = try arena.allocTensor(&.{ 1, 32, 128, 128 }, .bfloat16);
+        const st_io_f32 = try arena.allocTensor(&.{ 1, 32, 128, 128 }, .float32);
+        const conv_w = try arena.allocTensor(&.{ 8192, 4 }, .bfloat16);
+        const a_log_f32 = try arena.allocTensor(&.{32}, .float32);
+        const a_log_bf16 = try arena.allocTensor(&.{32}, .bfloat16);
+        const dt_bias = try arena.allocTensor(&.{32}, .bfloat16);
+        const q_scale = try arena.allocTensor(&.{1}, .bfloat16);
+        const k_scale = try arena.allocTensor(&.{1}, .bfloat16);
+        const norm_w = try arena.allocTensor(&.{128}, .bfloat16);
+        const x_rot_fast = try arena.allocTensor(&.{ tl, 4096 }, .bfloat16);
+        const x_rot_ref = try arena.allocTensor(&.{ tl, 4096 }, .bfloat16);
+        const gdn_q = try arena.allocTensor(&.{ 1, tl, 16, 128 }, .bfloat16);
+        const gdn_k = try arena.allocTensor(&.{ 1, tl, 16, 128 }, .bfloat16);
+        const gdn_v = try arena.allocTensor(&.{ 1, tl, 32, 128 }, .bfloat16);
+        const gdn_g = try arena.allocTensor(&.{ 1, tl, 32 }, .float32);
+        const gdn_beta = try arena.allocTensor(&.{ 1, tl, 32 }, .float32);
+        const gdn_y = try arena.allocTensor(&.{ 1, tl, 32, 128 }, .bfloat16);
+
+        const qkvz_s = qkvz.hostSlice(u16).?;
+        const qkv_s = qkv_ref.hostSlice(u16).?;
+        const z_s = z_ref.hostSlice(u16).?;
+        for (0..@intCast(tl)) |row| {
+            for (0..8192) |c| {
+                const bv = qs.f32ToBf16((r.float(f32) - 0.5) * 0.8);
+                qkvz_s[row * 12288 + c] = bv;
+                qkv_s[row * 8192 + c] = bv;
+            }
+            for (0..4096) |c| {
+                const bv = qs.f32ToBf16((r.float(f32) - 0.5) * 0.8);
+                qkvz_s[row * 12288 + 8192 + c] = bv;
+                z_s[row * 4096 + c] = bv;
+            }
+        }
+        for (a_in.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.8);
+        for (b_in.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.8);
+        for (conv_in.hostSlice(u16).?, conv_io_ref.hostSlice(u16).?) |*a_v, *b_v| {
+            const bv = qs.f32ToBf16((r.float(f32) - 0.5) * 0.6);
+            a_v.* = bv;
+            b_v.* = bv;
+        }
+        for (st_in_bf16.hostSlice(u16).?, st_io_f32.hostSlice(f32).?) |*a_v, *b_v| {
+            const bv = qs.f32ToBf16((r.float(f32) - 0.5) * 0.3);
+            a_v.* = bv;
+            b_v.* = qs.bf16ToF32(bv);
+        }
+        for (conv_w.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
+        for (a_log_f32.hostSlice(f32).?, a_log_bf16.hostSlice(u16).?) |*af, *ab| {
+            const bv = qs.f32ToBf16(-1.0 - r.float(f32) * 2.0);
+            ab.* = bv;
+            af.* = qs.bf16ToF32(bv);
+        }
+        for (dt_bias.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.5);
+        for (norm_w.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(0.8 + r.float(f32) * 0.4);
+        q_scale.hostSlice(u16).?[0] = qs.f32ToBf16(1.0 / 128.0);
+        k_scale.hostSlice(u16).?[0] = qs.f32ToBf16(1.0 / @sqrt(128.0));
+
+        var s = try qwen4.routes.gpu_step.StepScope.begin(&ctx, null);
+        errdefer s.abort();
+        const enc = &s.enc;
+
+        _ = try turbonax_gdn.encodeDecode1DispStrided(ctx.dev, &ctx.pipelines, enc, .{
+            .qkv = qkvz,
+            .a_in = a_in,
+            .b_in = b_in,
+            .conv_state = conv_in,
+            .state_in = st_in_bf16,
+            .conv_w = conv_w,
+            .a_log = a_log_bf16,
+            .dt_bias = dt_bias,
+            .q_scale = q_scale,
+            .k_scale = k_scale,
+            .z_buf = qkvz,
+            .norm_w = norm_w,
+            .x_rot = x_rot_fast,
+            .conv_out = conv_out_fast,
+            .state_out = st_out_bf16,
+            .a_off = 0,
+            .b_off = 0,
+            .z_off = 8192,
+            .eps = 1e-6,
+        });
+
+        _ = try qwen4_model.dispatch.encodeGdnConvQkNorm(ctx.dev, &ctx.pipelines, enc, .{
+            .qkv_in = qkv_ref,
+            .conv_w = conv_w,
+            .conv_state_io = conv_io_ref,
+            .q_out = gdn_q,
+            .k_out = gdn_k,
+            .v_out = gdn_v,
+            .m_rows = @intCast(tl),
+            .hk = 16,
+            .hv = 32,
+            .dk = 128,
+            .conv_k = 4,
+            .eps = 1e-6,
+        });
+        _ = try qwen4_model.dispatch.encodeGdnDecayBeta(ctx.dev, &ctx.pipelines, enc, .{
+            .a_in = a_in,
+            .b_in = b_in,
+            .a_log = a_log_f32,
+            .dt_bias = dt_bias,
+            .g_out = gdn_g,
+            .beta_out = gdn_beta,
+            .m_rows = @intCast(tl),
+            .hv = 32,
+        });
+        enc.memoryBarrierBuffers();
+        _ = try turbonax.qwen4.shared.encodeGdnChunk(ctx.dev, &ctx.pipelines, enc, .{
+            .q_in = gdn_q,
+            .k_in = gdn_k,
+            .v_in = gdn_v,
+            .g_in = gdn_g,
+            .beta_in = gdn_beta,
+            .state_io = st_io_f32,
+            .y_out = gdn_y,
+        });
+        enc.memoryBarrierBuffers();
+        const gdn_y_3d = try qs.Tensor.initContiguous(gdn_y.mtlBuf(), gdn_y.byteOffset(), gdn_y.hostPtr(), &.{ tl, 32, 128 }, .bfloat16);
+        _ = try turbonax_gdn.encodeNormGateRot(ctx.dev, &ctx.pipelines, enc, .{
+            .y_in = gdn_y_3d,
+            .z_buf = z_ref,
+            .norm_w = norm_w,
+            .x_rot_out = x_rot_ref,
+            .z_off = 0,
+            .eps = 1e-6,
+        });
+        _ = try s.commitAndWait();
+
+        var max_xr: f32 = 0.0;
+        for (x_rot_fast.hostSlice(u16).?, x_rot_ref.hostSlice(u16).?) |a_v, b_v| {
+            const d = @abs(qs.bf16ToF32(a_v) - qs.bf16ToF32(b_v));
+            if (d > max_xr) max_xr = d;
+        }
+        var max_st: f32 = 0.0;
+        for (st_out_bf16.hostSlice(u16).?, st_io_f32.hostSlice(f32).?) |a_v, b_v| {
+            const d = @abs(qs.bf16ToF32(a_v) - b_v);
+            if (d > max_st) max_st = d;
+        }
+        var conv_bad: usize = 0;
+        for (conv_out_fast.hostSlice(u16).?, conv_io_ref.hostSlice(u16).?) |a_v, b_v| {
+            if (a_v != b_v) conv_bad += 1;
+        }
+        std.debug.print("[qwen4 #55 GDN decode_1disp TL={d}] PASS max_xrot={d:.5} max_st={d:.5} conv_bad={d}\n", .{ tl, max_xr, max_st, conv_bad });
+        try std.testing.expect(max_xr < 5e-2);
+        try std.testing.expect(max_st < 2e-2);
+        try std.testing.expectEqual(@as(usize, 0), conv_bad);
+    }
+}

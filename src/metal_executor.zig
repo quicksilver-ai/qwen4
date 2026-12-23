@@ -412,9 +412,13 @@ pub const MetalExecutor = struct {
             alignUp(@as(u64, ple_state_len) * @as(u64, ple_c_tot) * 2, 4096)
         else
             0;
-        const gdn_bytes_per_layer: u64 =
+        const use_bf16_gdn_state = active_route == .hint8 and gdn_hv == 32 and gdn_dk == 128;
+        const gdn_bytes_per_layer: u64 = if (use_bf16_gdn_state)
+            2 * alignUp(@as(u64, gdn_hv) * @as(u64, gdn_dk) * @as(u64, gdn_dk) * 2, 4096) +
+                2 * alignUp(@as(u64, @max(gdn_conv_k -| 1, 1)) * @as(u64, gdn_qkv_dim) * 2, 4096)
+        else
             alignUp(@as(u64, gdn_hv) * @as(u64, gdn_dk) * @as(u64, gdn_dk) * 4, 4096) +
-            alignUp(@as(u64, @max(gdn_conv_k -| 1, 1)) * @as(u64, gdn_qkv_dim) * 2, 4096);
+                alignUp(@as(u64, @max(gdn_conv_k -| 1, 1)) * @as(u64, gdn_qkv_dim) * 2, 4096);
         const kv_bytes_per_layer: u64 =
             2 * alignUp(@as(u64, cfg.num_key_value_heads) * @as(u64, kv_cap) * @as(u64, cfg.head_dim) * 2, 4096) +
             alignUp(@as(u64, qsa_pool_blocks) * @as(u64, qsa_hd) * 2, 4096) +
@@ -498,6 +502,8 @@ pub const MetalExecutor = struct {
             for (slot_states[0..init_slots]) |sl| {
                 allocator.free(sl.gdn_states);
                 allocator.free(sl.gdn_conv_states);
+                if (sl.gdn_states_alt) |a| allocator.free(a);
+                if (sl.gdn_conv_states_alt) |a| allocator.free(a);
                 allocator.free(sl.kv_k_caches);
                 allocator.free(sl.kv_v_caches);
                 allocator.free(sl.qsa_k_pools);
@@ -514,6 +520,16 @@ pub const MetalExecutor = struct {
             errdefer allocator.free(gdn_arr);
             const conv_arr = try allocator.alloc(qs.Tensor, budget.gdn_layers);
             errdefer allocator.free(conv_arr);
+            const gdn_alt_arr: ?[]quickweights.GdnStateDvDk = if (use_bf16_gdn_state)
+                try allocator.alloc(quickweights.GdnStateDvDk, budget.gdn_layers)
+            else
+                null;
+            errdefer if (gdn_alt_arr) |a| allocator.free(a);
+            const conv_alt_arr: ?[]qs.Tensor = if (use_bf16_gdn_state)
+                try allocator.alloc(qs.Tensor, budget.gdn_layers)
+            else
+                null;
+            errdefer if (conv_alt_arr) |a| allocator.free(a);
             const kvk_arr = try allocator.alloc(qs.Tensor, budget.full_attn_layers);
             errdefer allocator.free(kvk_arr);
             const kvv_arr = try allocator.alloc(qs.Tensor, budget.full_attn_layers);
@@ -529,12 +545,26 @@ pub const MetalExecutor = struct {
             @memset(qsa_tail_lens, 0);
             @memset(qsa_nb_arr, 0);
 
-            for (gdn_arr, conv_arr) |*st, *cs| {
-                const raw_st = try state_arena.allocTensor(&.{ 1, @intCast(gdn_hv), @intCast(gdn_dk), @intCast(gdn_dk) }, .float32);
-                @memset(raw_st.hostSlice(f32).?, 0.0);
-                st.* = .{ .raw = raw_st };
-                cs.* = try state_arena.allocTensor(&.{ conv_hist, @intCast(gdn_qkv_dim) }, .bfloat16);
-                @memset(cs.hostSlice(u16).?, 0);
+            for (gdn_arr, conv_arr, 0..) |*st, *cs, li| {
+                if (use_bf16_gdn_state) {
+                    const raw_st = try state_arena.allocTensor(&.{ 1, @intCast(gdn_hv), @intCast(gdn_dk), @intCast(gdn_dk) }, .bfloat16);
+                    @memset(raw_st.hostSlice(u16).?, 0);
+                    st.* = .{ .raw = raw_st };
+                    const raw_st_alt = try state_arena.allocTensor(&.{ 1, @intCast(gdn_hv), @intCast(gdn_dk), @intCast(gdn_dk) }, .bfloat16);
+                    @memset(raw_st_alt.hostSlice(u16).?, 0);
+                    gdn_alt_arr.?[li] = .{ .raw = raw_st_alt };
+                    cs.* = try state_arena.allocTensor(&.{ conv_hist, @intCast(gdn_qkv_dim) }, .bfloat16);
+                    @memset(cs.hostSlice(u16).?, 0);
+                    const cs_alt = try state_arena.allocTensor(&.{ conv_hist, @intCast(gdn_qkv_dim) }, .bfloat16);
+                    @memset(cs_alt.hostSlice(u16).?, 0);
+                    conv_alt_arr.?[li] = cs_alt;
+                } else {
+                    const raw_st = try state_arena.allocTensor(&.{ 1, @intCast(gdn_hv), @intCast(gdn_dk), @intCast(gdn_dk) }, .float32);
+                    @memset(raw_st.hostSlice(f32).?, 0.0);
+                    st.* = .{ .raw = raw_st };
+                    cs.* = try state_arena.allocTensor(&.{ conv_hist, @intCast(gdn_qkv_dim) }, .bfloat16);
+                    @memset(cs.hostSlice(u16).?, 0);
+                }
             }
             for (kvk_arr, kvv_arr, qsa_arr, qsa_tail_arr) |*kc, *vc, *kp, *kt| {
                 // KV/QSA caches are strictly indexed up to `kv_pos` / `qsa_nb_cached` / `qsa_k_tail_lens`;
@@ -556,6 +586,9 @@ pub const MetalExecutor = struct {
             slot_states[si] = .{
                 .gdn_states = gdn_arr,
                 .gdn_conv_states = conv_arr,
+                .gdn_states_alt = gdn_alt_arr,
+                .gdn_conv_states_alt = conv_alt_arr,
+                .gdn_buf_idx = 0,
                 .kv_k_caches = kvk_arr,
                 .kv_v_caches = kvv_arr,
                 .qsa_k_pools = qsa_arr,
@@ -613,6 +646,8 @@ pub const MetalExecutor = struct {
         for (self.slot_states) |sl| {
             self.allocator.free(sl.gdn_states);
             self.allocator.free(sl.gdn_conv_states);
+            if (sl.gdn_states_alt) |a| self.allocator.free(a);
+            if (sl.gdn_conv_states_alt) |a| self.allocator.free(a);
             self.allocator.free(sl.kv_k_caches);
             self.allocator.free(sl.kv_v_caches);
             self.allocator.free(sl.qsa_k_pools);
@@ -634,8 +669,15 @@ pub const MetalExecutor = struct {
         if (slot >= self.slot_states.len) return;
         const sl = &self.slot_states[slot];
         if (!sl.dirty and sl.kv_pos == 0) return;
-        for (sl.gdn_states) |st| @memset(st.raw.hostSlice(f32).?, 0.0);
+        for (sl.gdn_states) |st| {
+            if (st.raw.dtype == .bfloat16) {
+                @memset(st.raw.hostSlice(u16).?, 0);
+            } else {
+                @memset(st.raw.hostSlice(f32).?, 0.0);
+            }
+        }
         for (sl.gdn_conv_states) |cs| @memset(cs.hostSlice(u16).?, 0);
+        sl.gdn_buf_idx = 0;
         // KV caches (`kv_k_caches`, `kv_v_caches`) and QSA pools/tails (`qsa_k_pools`, `qsa_k_raw_tails`)
         // are never read past `kv_pos` / `qsa_nb_cached` / `qsa_k_tail_lens`, so skipping the 640 MB
         // zero-fill avoids multi-millisecond host memset stalls on every request.

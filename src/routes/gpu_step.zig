@@ -36,21 +36,49 @@ pub const StepReceipt = struct {
     total_kernel_calls: u64,
 };
 
-/// Single owner for a step's Metal `CommandBuffer`, active `Encoder`, and optional scratch
-/// `Arena`. Guarantees that ANY error path between `begin` and `commitAndWait` closes the
-/// encoder, releases the uncommitted command buffer (dropping all open residency holds), and
-/// resets the scratch arena so subsequent requests can never get stuck with `error.Busy`.
+/// Single owner for a step's Metal `CommandBuffer` sequence, active `Encoder`, and optional scratch
+/// `Arena`. Supports zero-drain multi-CB async commit pipelining (`flushAsync`) on decode steps so
+/// the GPU executes early layers while the CPU encodes remaining layers, while guaranteeing that
+/// ANY error path between `begin` and `commitAndWait` drains any already-committed CBs before
+/// resetting `scratch` so GPU work can never race against a reset or leave the executor `Busy`.
 pub const StepScope = struct {
+    pub const MAX_PENDING_CBS: usize = 32;
+
     cb: qs.CommandBuffer,
     enc: qs.Encoder,
     enc_open: bool = true,
     scratch: ?*qs.Arena = null,
+    pending_cbs: [MAX_PENDING_CBS]qs.CommandBuffer = undefined,
+    pending_count: usize = 0,
+    total_cbs: u32 = 1,
 
     pub fn begin(ctx: *qs.Context, scratch: ?*qs.Arena) qs.Error!StepScope {
         var cb = try ctx.beginCommandBuffer(true);
         errdefer cb.release();
         const enc = try cb.beginComputeConcurrent();
-        return .{ .cb = cb, .enc = enc, .enc_open = true, .scratch = scratch };
+        return .{ .cb = cb, .enc = enc, .enc_open = true, .scratch = scratch, .pending_count = 0, .total_cbs = 1 };
+    }
+
+    /// Ends the active compute encoder, commits the current command buffer asynchronously to the
+    /// Metal FIFO queue (zero CPU wait), and opens a fresh command buffer + concurrent encoder.
+    pub fn flushAsync(self: *StepScope, ctx: *qs.Context) qs.Error!void {
+        if (self.pending_count >= MAX_PENDING_CBS) return;
+        if (self.enc_open) {
+            self.enc.end();
+            self.enc_open = false;
+        }
+        try self.cb.commitAsync();
+        self.pending_cbs[self.pending_count] = self.cb;
+        self.pending_count += 1;
+        self.cb.raw = null;
+
+        var next_cb = try ctx.beginCommandBuffer(true);
+        errdefer next_cb.release();
+        const next_enc = try next_cb.beginComputeConcurrent();
+        self.cb = next_cb;
+        self.enc = next_enc;
+        self.enc_open = true;
+        self.total_cbs += 1;
     }
 
     pub fn abort(self: *StepScope) void {
@@ -59,6 +87,13 @@ pub const StepScope = struct {
             self.enc_open = false;
         }
         self.cb.release();
+        if (self.pending_count > 0) {
+            _ = self.pending_cbs[self.pending_count - 1].wait() catch {};
+            for (self.pending_cbs[0 .. self.pending_count - 1]) |*pcb| {
+                pcb.release();
+            }
+            self.pending_count = 0;
+        }
         if (self.scratch) |sc| sc.reset() catch {};
     }
 
@@ -67,7 +102,20 @@ pub const StepScope = struct {
             self.enc.end();
             self.enc_open = false;
         }
-        return self.cb.commitAndWait();
+        var final_tm = try self.cb.commitAndWait();
+        var first_err: ?qs.Error = null;
+        for (self.pending_cbs[0..self.pending_count], 0..) |*pcb, idx| {
+            if (pcb.wait()) |ptm| {
+                if (idx == 0 and ptm.start_s > 0.0 and (final_tm.start_s == 0.0 or ptm.start_s < final_tm.start_s)) {
+                    final_tm.start_s = ptm.start_s;
+                }
+            } else |err| {
+                if (first_err == null) first_err = err;
+            }
+        }
+        self.pending_count = 0;
+        if (first_err) |e| return e;
+        return final_tm;
     }
 };
 

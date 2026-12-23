@@ -51,6 +51,8 @@ pub const GdnTensorBlock = struct {
     out_proj: LinearTensor,
     conv1d_w: qs.Tensor,
     a_log: qs.Tensor,
+    /// Pre-converted `[32]` BF16 copy of `a_log` for `turbonax_gdn.encodeDecode1DispStrided`.
+    a_log_bf16: ?qs.Tensor = null,
     dt_bias: qs.Tensor,
     /// Note: Qwen4 `linear_attn.norm.weight` uses plain 1.0 convention (NOT delta +1).
     norm_w: qs.Tensor,
@@ -124,6 +126,8 @@ pub const MoeTensorBlock = struct {
     experts: RoutedExpertsTensor,
     shared_gate: LinearTensor,
     shared_up: LinearTensor,
+    /// Load-time joined `[1024, 2048]` HINT8 (`shared_gate | shared_up`) for `turbonax#54` decode MoE S1.
+    shared_gate_up: ?LinearTensor = null,
     shared_down: LinearTensor,
     shared_expert_gate: LinearTensor,
 };
@@ -988,6 +992,19 @@ pub fn loadModelWeights(
                 .bf16 => |w| if (w.shape[0] == 64 and w.shape[1] == 2048) try transposeBf162dToKN(arena, w, &bytes) else null,
                 else => null,
             } else null;
+            const a_log_f32 = try loadFloat32Vec(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.A_log", .{base}) catch return error.MissingRequiredWeight, &count, &bytes);
+            var a_log_bf16_opt: ?qs.Tensor = null;
+            if (a_log_f32.ndim == 1) {
+                const n_al = a_log_f32.shape[0];
+                const al_b = try arena.allocTensor(&.{n_al}, .bfloat16);
+                if (a_log_f32.hostSlice(f32)) |src_al| {
+                    if (al_b.hostSlice(u16)) |dst_al| {
+                        for (src_al, dst_al) |sv, *dv| dv.* = qs.f32ToBf16(sv);
+                    }
+                }
+                bytes += @as(u64, @intCast(n_al)) * 2;
+                a_log_bf16_opt = al_b;
+            }
             break :blk_lin .{
                 .linear = .{
                     .in_proj_qkv = in_qkv,
@@ -999,7 +1016,8 @@ pub fn loadModelWeights(
                     .in_proj_ab_t = ab_t_opt,
                     .out_proj = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.out_proj", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes),
                     .conv1d_w = try loadConv1d2dBf16(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.conv1d.weight", .{base}) catch return error.MissingRequiredWeight, &count, &bytes),
-                    .a_log = try loadFloat32Vec(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.A_log", .{base}) catch return error.MissingRequiredWeight, &count, &bytes),
+                    .a_log = a_log_f32,
+                    .a_log_bf16 = a_log_bf16_opt,
                     .dt_bias = try loadNormBf16(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.dt_bias", .{base}) catch return error.MissingRequiredWeight, false, &count, &bytes),
                     .norm_w = try loadNormBf16(arena, idx, std.fmt.bufPrint(&hb, "{s}.linear_attn.norm.weight", .{base}) catch return error.MissingRequiredWeight, false, &count, &bytes),
                 },
@@ -1011,6 +1029,7 @@ pub fn loadModelWeights(
         const experts = try loadRoutedExperts(allocator, arena, idx, base, resolved_cfg, &count, &bytes);
         const shared_gate = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.mlp.shared_expert.gate_proj", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
         const shared_up = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.mlp.shared_expert.up_proj", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
+        const shared_gate_up = try joinLinearPair(arena, shared_gate, shared_up, &bytes);
         const shared_down = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.mlp.shared_expert.down_proj", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
         const shared_expert_gate = try loadLinearTensor(arena, idx, std.fmt.bufPrint(&hb, "{s}.mlp.shared_expert_gate", .{base}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
 
@@ -1059,6 +1078,7 @@ pub fn loadModelWeights(
                 .experts = experts,
                 .shared_gate = shared_gate,
                 .shared_up = shared_up,
+                .shared_gate_up = shared_gate_up,
                 .shared_down = shared_down,
                 .shared_expert_gate = shared_expert_gate,
             },

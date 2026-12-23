@@ -474,6 +474,7 @@ fn buildSyntheticWeights(
         .out_proj = try makeLin(arena, v.active_route, H, 4096),
         .conv1d_w = try arena.allocTensor(&.{ 8192, 4 }, .bfloat16),
         .a_log = try arena.allocTensor(&.{32}, .float32),
+        .a_log_bf16 = try arena.allocTensor(&.{32}, .bfloat16),
         .dt_bias = try arena.allocTensor(&.{32}, .bfloat16),
         .norm_w = try arena.allocTensor(&.{128}, .bfloat16),
     };
@@ -535,6 +536,7 @@ fn buildSyntheticWeights(
         .experts = experts,
         .shared_gate = try makeLin(arena, v.active_route, SH, H),
         .shared_up = try makeLin(arena, v.active_route, SH, H),
+        .shared_gate_up = if (v.active_route == .hint8 and v.joined) try allocHint8Linear(arena, 2 * SH, H) else null,
         .shared_down = try makeLin(arena, v.active_route, H, SH),
         .shared_expert_gate = try allocBf16Linear(arena, 1, H),
     };
@@ -739,11 +741,19 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         var weights = try buildSyntheticWeights(allocator, &w_arena, cfg, v);
         defer weights.deinit();
 
+        const use_bf16_gdn = v.active_route == .hint8;
         var gdn_states: [3]quickweights.GdnStateDvDk = undefined;
         var gdn_convs: [3]qs.Tensor = undefined;
+        var gdn_states_alt: [3]quickweights.GdnStateDvDk = undefined;
+        var gdn_convs_alt: [3]qs.Tensor = undefined;
         for (0..3) |i| {
-            gdn_states[i] = .{ .raw = try s_arena.allocTensor(&.{ 1, 32, 128, 128 }, .float32) };
+            const st_dt: qs.DType = if (use_bf16_gdn) .bfloat16 else .float32;
+            gdn_states[i] = .{ .raw = try s_arena.allocTensor(&.{ 1, 32, 128, 128 }, st_dt) };
             gdn_convs[i] = try s_arena.allocTensor(&.{ 3, 8192 }, .bfloat16);
+            if (use_bf16_gdn) {
+                gdn_states_alt[i] = .{ .raw = try s_arena.allocTensor(&.{ 1, 32, 128, 128 }, .bfloat16) };
+                gdn_convs_alt[i] = try s_arena.allocTensor(&.{ 3, 8192 }, .bfloat16);
+            }
         }
         var kvk = [_]qs.Tensor{try s_arena.allocTensor(&.{ 1, 2, @intCast(ctx_win), 256 }, .bfloat16)};
         var kvv = [_]qs.Tensor{try s_arena.allocTensor(&.{ 1, 2, @intCast(ctx_win), 256 }, .bfloat16)};
@@ -771,6 +781,9 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 var slot: forward_dataflow.SlotDataflowState = .{
                     .gdn_states = &gdn_states,
                     .gdn_conv_states = &gdn_convs,
+                    .gdn_states_alt = if (use_bf16_gdn) &gdn_states_alt else null,
+                    .gdn_conv_states_alt = if (use_bf16_gdn) &gdn_convs_alt else null,
+                    .gdn_buf_idx = 0,
                     .kv_k_caches = &kvk,
                     .kv_v_caches = &kvv,
                     .qsa_k_pools = &qsa_kp,
