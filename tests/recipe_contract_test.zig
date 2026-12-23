@@ -12,6 +12,8 @@
 
 const std = @import("std");
 const qwen4 = @import("qwen4");
+const qs = @import("quicksilver");
+const qd = qs.quickdevice;
 
 const testing = std.testing;
 
@@ -152,4 +154,90 @@ test "recipe_contract: red-first mutants reject math_order, min_memory_gb, and m
         \\    route: oq4e
     ;
     try testing.expectError(error.ChildViolatesParent, validateRecipeBytes(mut_drop_parent, "apple10", "oq4e", null));
+}
+
+test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain on recipes/ (M5 Ultra, Apple10 variants, M3 Max)" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var conflict: qd.devmatch.SealConflict = undefined;
+    var set = try qd.recipes.loadRecipes(testing.allocator, io, &.{"recipes"}, "serve", &conflict);
+    defer set.deinit(testing.allocator);
+
+    // Exact 5 Metal recipes sealed with zero skipped entries and zero conflicts.
+    try testing.expectEqual(@as(usize, 5), set.recipes.len);
+    try testing.expectEqual(@as(usize, 0), set.skipped.len);
+
+    // 1. M5 Ultra 512 GiB (apple10 + metal4 + nax_int8 + nax_bf16 + simdgroup_matrix):
+    var m5_ultra = try qd.testProfile(testing.allocator, .{
+        .vendor = qd.Vendor.apple,
+        .os = qd.Os.macos,
+        .arch = qd.Arch.arm64,
+        .gpu_family = "apple10",
+        .vram_gb = 512,
+        .total_memory_bytes = @as(u64, 512) * 1024 * 1024 * 1024,
+        .unified_memory = true,
+        .endpoints = &[_][]const u8{"metal"},
+        .features = &[_][]const u8{ "metal4", "nax_int8", "nax_bf16", "simdgroup_matrix" },
+    }, .metal);
+    defer m5_ultra.deinit(testing.allocator);
+
+    // Default chain: default -> apple10 -> apple10-m5-ultra-512
+    {
+        var diag: qd.recipes.SelectDiagnostic = .{};
+        var sel = try qd.recipes.selectChain(testing.allocator, &set, &m5_ultra, "metal", null, null, &diag);
+        defer sel.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 3), sel.chain.len);
+        try testing.expectEqualStrings("metal/default", set.recipes[sel.chain[0]].name);
+        try testing.expectEqualStrings("metal/apple10", set.recipes[sel.chain[1]].name);
+        try testing.expectEqualStrings("metal/apple10-m5-ultra-512", set.recipes[sel.chain[2]].name);
+    }
+
+    // Variant `hint8`: default -> apple10 -> apple10@hint8
+    {
+        var diag: qd.recipes.SelectDiagnostic = .{};
+        var sel = try qd.recipes.selectChain(testing.allocator, &set, &m5_ultra, "metal", null, "hint8", &diag);
+        defer sel.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 3), sel.chain.len);
+        try testing.expectEqualStrings("metal/apple10@hint8", set.recipes[sel.chain[2]].name);
+        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[2]].payload_raw, "route: hint8") != null);
+    }
+
+    // Variant `oq4e`: default -> apple10 -> apple10@oq4e
+    {
+        var diag: qd.recipes.SelectDiagnostic = .{};
+        var sel = try qd.recipes.selectChain(testing.allocator, &set, &m5_ultra, "metal", null, "oq4e", &diag);
+        defer sel.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 3), sel.chain.len);
+        try testing.expectEqualStrings("metal/apple10@oq4e", set.recipes[sel.chain[2]].name);
+        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[2]].payload_raw, "route: oq4e") != null);
+    }
+
+    // 2. Non-Apple10 Apple Silicon (M3 Max 64 GiB, no NAX):
+    //    default chain resolves to `metal/default`, and forcing `metal/apple10@hint8` fails closed.
+    var m3_max = try qd.testProfile(testing.allocator, .{
+        .vendor = qd.Vendor.apple,
+        .os = qd.Os.macos,
+        .arch = qd.Arch.arm64,
+        .gpu_family = "apple9",
+        .vram_gb = 64,
+        .total_memory_bytes = @as(u64, 64) * 1024 * 1024 * 1024,
+        .unified_memory = true,
+        .endpoints = &[_][]const u8{"metal"},
+        .features = &[_][]const u8{"simdgroup_matrix"},
+    }, .metal);
+    defer m3_max.deinit(testing.allocator);
+
+    {
+        var diag: qd.recipes.SelectDiagnostic = .{};
+        var sel = try qd.recipes.selectChain(testing.allocator, &set, &m3_max, "metal", null, null, &diag);
+        defer sel.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 1), sel.chain.len);
+        try testing.expectEqualStrings("metal/default", set.recipes[sel.chain[0]].name);
+    }
+    {
+        var diag: qd.recipes.SelectDiagnostic = .{};
+        try testing.expectError(
+            error.AttestedFeatureNotObserved,
+            qd.recipes.selectChain(testing.allocator, &set, &m3_max, "metal", "metal/apple10@hint8", null, &diag),
+        );
+    }
 }

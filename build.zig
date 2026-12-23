@@ -221,9 +221,9 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(model_group_test).step);
 
-    const host_test_files = [_]struct { name: []const u8, path: []const u8, needs_qwen4: bool }{
+    const host_test_files = [_]struct { name: []const u8, path: []const u8, needs_qwen4: bool, needs_qs: bool = false }{
         .{ .name = "qwen4-config-route-integ-test", .path = "tests/config_route_test.zig", .needs_qwen4 = true },
-        .{ .name = "qwen4-recipe-contract-test", .path = "tests/recipe_contract_test.zig", .needs_qwen4 = true },
+        .{ .name = "qwen4-recipe-contract-test", .path = "tests/recipe_contract_test.zig", .needs_qwen4 = true, .needs_qs = true },
         .{ .name = "qwen4-route-plan-test", .path = "tests/route_plan_test.zig", .needs_qwen4 = true },
         .{ .name = "qwen4-model-kernel-audit-test", .path = "tests/model_kernel_audit_test.zig", .needs_qwen4 = false },
         .{ .name = "qwen4-engine-lifecycle-test", .path = "tests/engine_lifecycle_test.zig", .needs_qwen4 = true },
@@ -233,7 +233,12 @@ pub fn build(b: *std.Build) void {
         .{ .name = "qwen4-forward-plan-test", .path = "tests/forward_plan_test.zig", .needs_qwen4 = true },
     };
     for (host_test_files) |ht| {
-        const imports: []const std.Build.Module.Import = if (ht.needs_qwen4)
+        const imports: []const std.Build.Module.Import = if (ht.needs_qwen4 and ht.needs_qs)
+            &.{
+                .{ .name = "qwen4", .module = qwen4_mod },
+                .{ .name = "quicksilver", .module = qs_mod },
+            }
+        else if (ht.needs_qwen4)
             &.{.{ .name = "qwen4", .module = qwen4_mod }}
         else
             &.{};
