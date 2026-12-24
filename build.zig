@@ -50,8 +50,37 @@ pub fn build(b: *std.Build) void {
         .@"precompile-metal" = precompile_metal,
     });
     const qs_mod = qs_dep.module("quicksilver");
-    const quickdraft_mod = qs_dep.module("quickdraft");
     const fusion_mod = qs_dep.module("quickgroup_fusion");
+
+    // Standalone `quickdraft` from PR #1491 (`be4e7d19`, zero dependency on `quicksilver` runtime
+    // so `quicksilver` stays 100% module-identical across `turbonax` and `turbonax_staging`).
+    const qs_qd_dep = b.dependency("quicksilver_quickdraft", .{});
+    const qd_qsgate_mod = b.createModule(.{
+        .root_source_file = qs_qd_dep.path("packages/qsgate/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const qd_lifecycle_mod = b.createModule(.{
+        .root_source_file = qs_qd_dep.path("packages/qslifecycle/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const qd_cabi_error_mod = b.createModule(.{
+        .root_source_file = qs_qd_dep.path("packages/quickdevice/src/cabi_error.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "qsgate", .module = qd_qsgate_mod }},
+    });
+    const quickdraft_mod = b.createModule(.{
+        .root_source_file = qs_qd_dep.path("packages/quickdraft/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "qslifecycle", .module = qd_lifecycle_mod },
+            .{ .name = "cabi_error", .module = qd_cabi_error_mod },
+        },
+    });
 
     const turbonax_dep = b.dependency("turbonax", .{
         .target = target,

@@ -8,9 +8,13 @@
 //! Plugs directly into `quickdraft` (#1100) and mirrors `plugins/plugins/qwen4_hint8/src/mtp.zig`.
 
 const std = @import("std");
+const quickdraft = @import("quickdraft");
 
 pub const MAX_TREE_NODES: usize = 64;
 pub const ROOT_PARENT: i16 = -1;
+
+pub const TreeBudget = quickdraft.TreeBudget;
+pub const EdgeCalibration = quickdraft.EdgeCalibration;
 
 pub const TreeError = error{
     EmptyTree,
@@ -106,6 +110,18 @@ pub const SpecTree = struct {
             if (self.parents[i] != @as(i16, @intCast(i - 1))) return false;
         }
         return true;
+    }
+
+    /// Converts this `SpecTree` into a `quickdraft.TreeDraft`, preserving exact topological
+    /// node indices (`0..self.len - 1`), tokens, parents, depths, and ancestor bitsets.
+    pub fn toQuickDraftTree(self: *const SpecTree) quickdraft.TreeDraft {
+        if (self.len == 0) return .{};
+        var qd = quickdraft.TreeDraft.initRoot(@intCast(self.tokens[0]));
+        for (1..self.len) |i| {
+            const p: u16 = @intCast(self.parents[i]);
+            _ = qd.addChild(p, @intCast(self.tokens[i]), 1.0) catch unreachable;
+        }
+        return qd;
     }
 
     /// Walks `hops` ancestor steps upward from `node`, returning `null` if walking past root.
@@ -254,6 +270,22 @@ pub const SpecTree = struct {
         }
     }
 
+    /// Converts a `quickdraft.TreeDraft` into `SpecTree` for Qwen4 GPU table packing
+    /// (`GDN`, `PLE`, `QSA`, dense `SDPA`).
+    pub fn fromQuickDraftTree(qd: *const quickdraft.TreeDraft) TreeError!SpecTree {
+        if (qd.len == 0) return error.EmptyTree;
+        if (qd.len > MAX_TREE_NODES) return error.TreeTooLarge;
+        var toks: [MAX_TREE_NODES]u32 = @splat(0);
+        var pars: [MAX_TREE_NODES]i16 = @splat(ROOT_PARENT);
+        const n: usize = qd.len;
+        for (0..n) |i| {
+            const node = qd.nodes[i];
+            toks[i] = @intCast(node.token_id);
+            pars[i] = if (node.parent) |p| @intCast(p) else ROOT_PARENT;
+        }
+        return SpecTree.fromNodes(toks[0..n], pars[0..n]);
+    }
+
     /// Reconstructs the accepted path from root (0) to `leaf_node` into `out_nodes`
     /// in root-to-leaf order and returns the accepted path length (including root).
     pub fn acceptedPath(self: *const SpecTree, leaf_node: u16, out_nodes: []u16) TreeError!usize {
@@ -305,6 +337,48 @@ pub const SpecTree = struct {
     }
 };
 
+/// Delegates best-first marginal-EV tree expansion directly to `quickdraft.expandBestFirstTree`
+/// (single owner in `quicksilver/packages/quickdraft`) and wraps the resulting `quickdraft.TreeDraft`
+/// into `SpecTree` for Qwen4 GPU table packing (`GDN`, `PLE`, `QSA`, dense `SDPA`).
+pub fn expandBestFirstTree(
+    anchor_token: u32,
+    cands: []const i32,
+    probs: []const f32,
+    depth_cap: usize,
+    top_k: usize,
+    budget: TreeBudget,
+    calib: EdgeCalibration,
+    stop_tokens: []const u32,
+) SpecTree {
+    var stops_i32: [16]i32 = @splat(0);
+    const n_stops = @min(stop_tokens.len, stops_i32.len);
+    for (0..n_stops) |i| stops_i32[i] = @intCast(stop_tokens[i]);
+
+    const eff_depth_cap: usize = if (top_k > 0)
+        @min(depth_cap, @min(cands.len / top_k, probs.len / (top_k * top_k)))
+    else
+        0;
+    var eff_budget = budget;
+    eff_budget.max_nodes = @min(@max(budget.max_nodes, 1), @as(u16, @intCast(MAX_TREE_NODES)));
+
+    var qd_tree = quickdraft.TreeDraft.initRoot(@intCast(anchor_token));
+    quickdraft.expandBestFirstTree(
+        @intCast(anchor_token),
+        cands,
+        probs,
+        eff_depth_cap,
+        top_k,
+        eff_budget,
+        calib,
+        stops_i32[0..n_stops],
+        &qd_tree,
+    ) catch {
+        return SpecTree.fromLinearChain(anchor_token, &.{}) catch unreachable;
+    };
+    return SpecTree.fromQuickDraftTree(&qd_tree) catch
+        (SpecTree.fromLinearChain(anchor_token, &.{}) catch unreachable);
+}
+
 test "spec_tree: branching tree anc_masks, GDN tree_table, PLE taps, QSA extra tables, and dense SDPA mask" {
     const testing = std.testing;
     // Exact reference branching tree from `plugins/plugins/qwen4_hint8/src/gpu_tests.zig:5205`
@@ -346,4 +420,131 @@ test "spec_tree: branching tree anc_masks, GDN tree_table, PLE taps, QSA extra t
     t.fillDenseSdpaTreeMaskBf16(&mask, 2);
     const r7 = mask[7 * 10 .. 8 * 10];
     try testing.expectEqualSlices(u16, &.{ 0, 0, 0, 0xFF80, 0, 0xFF80, 0xFF80, 0, 0xFF80, 0 }, r7);
+}
+
+test "spec_tree: expandBestFirstTree EV early pruning respects min_nodes and exact min_gain cutoff" {
+    const testing = std.testing;
+    // Depth cap = 3, top_k = 2
+    const cands = [_]i32{
+        101, 102, // depth 0
+        201, 202, // depth 1
+        301, 302, // depth 2
+    };
+    var probs: [3 * 2 * 2]f32 = @splat(0.0);
+    // depth 0, slot 0 (anchor): p(101)=0.90, p(102)=0.05
+    probs[(0 * 2 + 0) * 2 + 0] = 0.90;
+    probs[(0 * 2 + 0) * 2 + 1] = 0.05;
+    // depth 1, slot 0 (after 101): p(201)=0.10 -> sc=0.09, p(202)=0.02 -> sc=0.018
+    probs[(1 * 2 + 0) * 2 + 0] = 0.10;
+    probs[(1 * 2 + 0) * 2 + 1] = 0.02;
+    // depth 2, slot 0 (after 201): p(301)=0.95 -> sc=0.0855
+    probs[(2 * 2 + 0) * 2 + 0] = 0.95;
+
+    // With step_cost_ms = 2.0, base_cost_ms = 8.0, min_nodes = 3:
+    //   - Start: len=1, ev_sum=1.0
+    //   - Add 101 (sc=0.90, len=1 < min_nodes=3 -> accepted): len=2, ev_sum=1.90
+    //   - Add 201 (sc=0.09, len=2 < min_nodes=3 -> accepted despite low sc!): len=3, ev_sum=1.99
+    //   - Next best is 301 (sc=0.0855). At len=3 >= min_nodes:
+    //     cur_cost = 8.0 + 3 * 2.0 = 14.0
+    //     min_gain = (1.99 * 2.0) / 14.0 = 0.284285...
+    //     0.0855 < min_gain -> PRUNED!
+    const pruned = expandBestFirstTree(
+        42,
+        &cands,
+        &probs,
+        3,
+        2,
+        .{ .max_nodes = 8, .max_children = 3, .min_nodes = 3, .step_cost_ms = 2.0, .base_cost_ms = 8.0 },
+        .{},
+        &.{},
+    );
+    try testing.expectEqual(@as(u16, 3), pruned.len);
+    try testing.expectEqualSlices(u32, &.{ 42, 101, 201 }, pruned.tokens[0..pruned.len]);
+    try testing.expectEqualSlices(i16, &.{ -1, 0, 1 }, pruned.parents[0..pruned.len]);
+    try testing.expectEqualSlices(u16, &.{ 0, 1, 2 }, pruned.depths[0..pruned.len]);
+
+    // With step_cost_ms = 0.0 (EV pruning disabled), expands all remaining positive-prob nodes.
+    const unpruned = expandBestFirstTree(
+        42,
+        &cands,
+        &probs,
+        3,
+        2,
+        .{ .max_nodes = 8, .max_children = 3, .min_nodes = 3, .step_cost_ms = 0.0, .base_cost_ms = 8.0 },
+        .{},
+        &.{},
+    );
+    try testing.expectEqual(@as(u16, 6), unpruned.len);
+    try testing.expectEqualSlices(u32, &.{ 42, 101, 201, 301, 102, 202 }, unpruned.tokens[0..unpruned.len]);
+}
+
+test "spec_tree: expandBestFirstTree branching, max_children, sibling dedup, stop-token leaf, and toQuickDraftTree roundtrip" {
+    const testing = std.testing;
+    // depth_cap = 2, top_k = 4
+    // Include duplicate token 100 at d=0 (j=0 and j=1) to verify sibling dedup,
+    // stop token 999 at d=0 (j=2) to verify stop-token leaf cutoff (never expanded at d=1),
+    // and 4 distinct-capable slots with max_children = 2 to verify parent fanout cap.
+    const cands = [_]i32{
+        100, 100, 999, 103, // depth 0: j=1 dupes j=0; j=2 is stop token; j=3 blocked by max_children=2
+        200, 201, 202, 203, // depth 1
+    };
+    var probs: [2 * 4 * 4]f32 = @splat(0.0);
+    // depth 0 from root (slot 0):
+    probs[(0 * 4 + 0) * 4 + 0] = 0.60; // tok 100 (j=0)
+    probs[(0 * 4 + 0) * 4 + 1] = 0.55; // tok 100 dup (must be skipped!)
+    probs[(0 * 4 + 0) * 4 + 2] = 0.50; // tok 999 stop (j=2) -> root now has 2 children == max_children!
+    probs[(0 * 4 + 0) * 4 + 3] = 0.45; // tok 103 (must be blocked by root max_children=2!)
+    // depth 1 from j=0 (tok 100, score 0.60):
+    probs[(1 * 4 + 0) * 4 + 0] = 0.80; // tok 200 -> sc=0.48
+    probs[(1 * 4 + 0) * 4 + 1] = 0.70; // tok 201 -> sc=0.42
+    probs[(1 * 4 + 0) * 4 + 2] = 0.60; // tok 202 -> sc=0.36 (blocked by node 1 max_children=2!)
+    // depth 1 from j=2 (tok 999 stop, score 0.50): huge prob 0.99 must NEVER be expanded!
+    probs[(1 * 4 + 2) * 4 + 3] = 0.99;
+
+    const t = expandBestFirstTree(
+        7,
+        &cands,
+        &probs,
+        2,
+        4,
+        .{ .max_nodes = 8, .max_children = 2, .min_nodes = 2, .step_cost_ms = 0.0, .base_cost_ms = 7.5 },
+        .{},
+        &.{999},
+    );
+    // Insertion order:
+    //   0: anchor 7 (parent=-1, d=0, anc=0b00001)
+    //   1: tok 100  (parent=0,  d=1, sc=0.60, anc=0b00011)
+    //   2: tok 999  (parent=0,  d=1, sc=0.50, stop leaf, root hits max_children=2, anc=0b00101)
+    //   3: tok 200  (parent=1,  d=2, sc=0.48, anc=0b01011)
+    //   4: tok 201  (parent=1,  d=2, sc=0.42, node 1 hits max_children=2, anc=0b10011)
+    //   No active parents remain (root full, node 1 full, node 2 stop, nodes 3/4 at depth_cap=2).
+    try testing.expectEqual(@as(u16, 5), t.len);
+    try testing.expectEqual(@as(u16, 2), t.max_depth);
+    try testing.expectEqualSlices(u32, &.{ 7, 100, 999, 200, 201 }, t.tokens[0..t.len]);
+    try testing.expectEqualSlices(i16, &.{ -1, 0, 0, 1, 1 }, t.parents[0..t.len]);
+    try testing.expectEqualSlices(u16, &.{ 0, 1, 1, 2, 2 }, t.depths[0..t.len]);
+    try testing.expectEqualSlices(u32, &.{ 0b00001, 0b00011, 0b00101, 0b01011, 0b10011 }, t.anc_masks[0..t.len]);
+
+    // Exact roundtrip through `toQuickDraftTree()` and `SpecTree.fromNodes()`
+    const qd = t.toQuickDraftTree();
+    try testing.expectEqual(t.len, qd.len);
+    try testing.expectEqual(t.max_depth, qd.max_depth);
+    var rt_toks: [MAX_TREE_NODES]u32 = @splat(0);
+    var rt_pars: [MAX_TREE_NODES]i16 = @splat(ROOT_PARENT);
+    for (0..qd.len) |i| {
+        const node = qd.nodes[i];
+        rt_toks[i] = @intCast(node.token_id);
+        rt_pars[i] = if (node.parent) |p| @intCast(p) else ROOT_PARENT;
+        try testing.expectEqual(t.depths[i], node.depth);
+        for (0..qd.len) |j| {
+            try testing.expectEqual(t.isAncestor(@intCast(i), @intCast(j)), node.hasAncestor(@intCast(j)));
+        }
+    }
+    const rt = try SpecTree.fromNodes(rt_toks[0..qd.len], rt_pars[0..qd.len]);
+    try testing.expectEqual(t.len, rt.len);
+    try testing.expectEqual(t.max_depth, rt.max_depth);
+    try testing.expectEqualSlices(u32, t.tokens[0..t.len], rt.tokens[0..rt.len]);
+    try testing.expectEqualSlices(i16, t.parents[0..t.len], rt.parents[0..rt.len]);
+    try testing.expectEqualSlices(u16, t.depths[0..t.len], rt.depths[0..rt.len]);
+    try testing.expectEqualSlices(u32, t.anc_masks[0..t.len], rt.anc_masks[0..rt.len]);
 }

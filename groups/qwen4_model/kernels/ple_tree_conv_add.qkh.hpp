@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-// Composable Qwen4 Branching-Tree PLE Dilated Conv + SiLU + Residual Add Core (`PleTreeConvAddCore`).
+// Composable Qwen4 Branching-Tree PLE Dilated Conv + SiLU + Residual Add KGDAG (`PleTreeConvAddCore`).
 //
-// Exact 0-ULP port of `plugins/plugins/qwen4_hint8/src/mtp.zig:5320-5385` for non-linear
-// speculative verify trees (`W <= MAX_VERIFY_TOKENS`, `K <= 8`, `ch = hc_cnt * hidden`):
-//   1. `PleTreeConvTapDotLoader`: `sum_f = sum_{k=0..K-1} float(conv_cat[tap_idx[r*K+k], c]) * float(conv_w[c, k])`
-//   2. `PleTreeConvAddCore`:      `conv_bf = bf16(sum_f)`, `conv_act = bf16(silu(conv_bf))`
-//   3. `PleTreeConvResidualStore`: `out[r, c] = bf16(float(stream_in[r, c]) + float(bf16(float(gv[r, c]) + conv_act)))`
+// Clean 3-stage composable decomposition (`plugins/plugins/qwen4_hint8/src/mtp.zig:5320-5385`):
+//   1. `PleTreeConvTapDotLoader` (.in):          `sum_f = sum_{k=0..K-1} float(conv_cat[tap_idx[r*K+k], c]) * float(conv_w[c, k])`
+//   2. `PleBf16SiluActHook`      (.in.epilogue): `conv_act = bf16(silu(bf16(sum_f)))` (precise exp, 0-ULP)
+//   3. `PleTreeConvResidualStore` (.store):      `out[r, c] = bf16(float(stream_in[r, c]) + float(bf16(float(gv[r, c]) + conv_act)))`
+//   Core (`PleTreeConvAddCore`): pure 2D `(r, c)` thread scheduling (`Binding::eval_store(Binding::eval_in(...))`),
+//   zero hardcoded math or activation inside the Core.
 //
 // Grid: `(ceilDiv(ch, 256), W, 1)`, TG: `(256, 1, 1)`. Zero allocas, zero outlined helpers.
 
@@ -34,6 +35,24 @@ struct PleTreeConvTapDotLoader {
     }
 };
 
+struct PleBf16SiluActHook {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(float sum_f, QS_CONST_REF(CtxT) ctx) {
+        (void)ctx;
+        const float conv_bf = qs_bf16_to_f32(qs_f32_to_bf16_rne(sum_f));
+#if defined(__METAL_VERSION__)
+        const float sig = (conv_bf >= 0.0f)
+            ? (1.0f / (1.0f + metal::precise::exp(-conv_bf)))
+            : (metal::precise::exp(conv_bf) / (1.0f + metal::precise::exp(conv_bf)));
+#else
+        const float sig = (conv_bf >= 0.0f)
+            ? (1.0f / (1.0f + expf(-conv_bf)))
+            : (expf(conv_bf) / (1.0f + expf(conv_bf)));
+#endif
+        return qs_bf16_to_f32(qs_f32_to_bf16_rne(conv_bf * sig));
+    }
+};
+
 struct PleTreeConvResidualStore {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float conv_act, QS_CONST_REF(CtxT) ctx) {
@@ -51,7 +70,8 @@ struct PleTreeConvResidualStore {
 
 namespace qs_cores {
 
-/// Branching-tree PLE dilated conv + SiLU + residual add (`Binding::eval_in -> Binding::eval_store`).
+/// Pure 2D `(row, col)` element scheduler (`Binding::eval_store(Binding::eval_in(...))`).
+/// All tap-dot gathering, BF16 SiLU activation, and residual store live in composable hooks.
 /// Grid: `(ceilDiv(ch, 256), W, 1)`, TG: `(256, 1, 1)`.
 struct PleTreeConvAddCore {
     template <typename Binding, typename Bindings, typename Params>
@@ -69,13 +89,8 @@ struct PleTreeConvAddCore {
         coord.row_idx = r;
         coord.col_idx = c;
         coord.row_len = p.qs__op_ch;
-        const float sum_f = Binding::eval_in(b, p, coord);
-        const float conv_bf = float(bfloat(sum_f));
-        const float sig = (conv_bf >= 0.0f)
-            ? (1.0f / (1.0f + metal::precise::exp(-conv_bf)))
-            : (metal::precise::exp(conv_bf) / (1.0f + metal::precise::exp(conv_bf)));
-        const float conv_act = float(bfloat(conv_bf * sig));
-        (void)Binding::eval_store(conv_act, b, p, coord);
+        const float act_val = Binding::eval_in(b, p, coord);
+        (void)Binding::eval_store(act_val, b, p, coord);
 #else
         (void)b;
         (void)p;

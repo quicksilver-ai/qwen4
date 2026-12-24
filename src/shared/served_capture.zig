@@ -34,6 +34,7 @@ const forward_dataflow = @import("../routes/forward_dataflow.zig");
 const telemetry_mod = @import("call_telemetry.zig");
 const ple_hash = @import("ple_hash.zig");
 const quickweights = @import("quickweights.zig");
+const spec_tree = @import("spec_tree.zig");
 const spec_decode = @import("spec_decode.zig");
 const drafter_mtp = @import("drafter_mtp.zig");
 const drafter_dflash2 = @import("drafter_dflash2.zig");
@@ -1258,6 +1259,98 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 };
             }
 
+            // Capture branching-tree verify across ALL widths `W = 3..8`, BOTH dense (`kl_rem == 0`
+            // via `kv_pos = 32 - W` -> `total_kv = 32` AND `kl_rem != 0` via `kv_pos = 16` ->
+            // `total_kv = 16 + W` so `sdpaMlxBf16Masked(.full_nax_stock)` captures BOTH `fc[201]`
+            // variants) AND sparse QSA (`kv_pos = 2060, 2062, 2063` hitting `n_new = 0, 1, 2`),
+            // PLUS both `ple_conv_valid = false` (`has_prev = false`) and `true` (`has_prev = true`)
+            // so `encodeVerify1DispTree` (TL=3..8), `encodeTreeDecSoloMultiq(tree_mode=true)` (W=3..8),
+            // `encodeScoreDecodeExtra` (`n_new=0,1,2`), and `encodePleTreeConvAdd` are all AOT-captured.
+            const branch_parents_3 = [_]i16{ -1, 0, 0 };
+            const branch_parents_4 = [_]i16{ -1, 0, 0, 1 };
+            const branch_parents_5 = [_]i16{ -1, 0, 0, 1, 3 };
+            const branch_parents_6 = [_]i16{ -1, 0, 0, 1, 3, 4 };
+            const branch_parents_7 = [_]i16{ -1, 0, 0, 1, 3, 4, 5 };
+            const branch_parents_8 = [_]i16{ -1, 0, 0, 1, 3, 4, 5, 2 };
+            const branch_parent_sets = [_][]const i16{
+                &branch_parents_3,
+                &branch_parents_4,
+                &branch_parents_5,
+                &branch_parents_6,
+                &branch_parents_7,
+                &branch_parents_8,
+            };
+            for (branch_parent_sets) |bpars| {
+                const bw: u32 = @intCast(bpars.len);
+                const btree = try spec_tree.SpecTree.fromNodes(tok_buf[0..bpars.len], bpars);
+                std.debug.assert(!btree.isLinearChain());
+                const bt_regimes = [_]struct { kv: u32, ple_valid: bool }{
+                    .{ .kv = 32 - bw, .ple_valid = false }, // dense kl_rem == 0 (`total_kv == 32`), PLE `has_prev = false`
+                    .{ .kv = 16, .ple_valid = true }, // dense kl_rem != 0 (`total_kv == 16 + W`), PLE `has_prev = true`
+                    .{ .kv = 2060, .ple_valid = true }, // sparse QSA (`tail_len=0`, hits `n_new=0` for W=3..4 and `n_new=1` for W=5..8)
+                    .{ .kv = 2062, .ple_valid = true }, // sparse QSA (`tail_len=2`, hits `n_new=1` for W=3..6 and `n_new=2` for W=7..8)
+                    .{ .kv = 2063, .ple_valid = true }, // sparse QSA (`tail_len=3`, hits `n_new=1` for W=3..5 and `n_new=2` for W=6..8)
+                };
+                for (bt_regimes) |br| {
+                    var slot_bt: forward_dataflow.SlotDataflowState = .{
+                        .gdn_states = &gdn_states,
+                        .gdn_conv_states = &gdn_convs,
+                        .gdn_states_alt = &gdn_states_alt,
+                        .gdn_conv_states_alt = &gdn_convs_alt,
+                        .gdn_buf_idx = 0,
+                        .kv_k_caches = &kvk,
+                        .kv_v_caches = &kvv,
+                        .qsa_k_pools = &qsa_kp,
+                        .qsa_k_raw_tails = &qsa_kt,
+                        .qsa_k_tail_lens = &qsa_tl,
+                        .qsa_nb_cached = &qsa_nb,
+                        .ple_conv_state = ple_cs,
+                        .ple_conv_valid = br.ple_valid,
+                        .ple_prev_toks = @splat(1),
+                        .ple_prev_valid = br.ple_valid,
+                        .kv_pos = br.kv,
+                        .logits_f32 = logits,
+                        .verify_capture = .{
+                            .gdn_pk = &gdn_pk,
+                            .gdn_pv = &gdn_pv,
+                            .gdn_pg = &gdn_pg,
+                            .gdn_conv_in = &gdn_ci,
+                            .attn_cand_k = &cand_k,
+                            .attn_cand_v = &cand_v,
+                            .attn_cand_kraw = &cand_kr,
+                            .ple_conv_cat = ple_cat,
+                            .verify_h_stream = vh_stream,
+                            .has_verify_h_stream = true,
+                        },
+                        .mtp = mtp_st,
+                    };
+                    qsa_nb[0] = br.kv / 4;
+                    qsa_tl[0] = br.kv % 4;
+                    var tel_bt: telemetry_mod.CallTelemetry = .{};
+                    _ = forward_dataflow.executeForwardStepTree(
+                        ctx,
+                        &sc_arena,
+                        &weights,
+                        cfg,
+                        .hint8,
+                        .tree_verify,
+                        btree.tokens[0..btree.len],
+                        &btree,
+                        &slot_bt,
+                        true,
+                        null,
+                        &ple_nh,
+                        &tel_bt,
+                    ) catch |err| {
+                        std.debug.print(
+                            "served_capture: branching-tree verify failed (W={d} kv={d} ple_valid={}): {s}\n",
+                            .{ bw, br.kv, br.ple_valid, @errorName(err) },
+                        );
+                        return err;
+                    };
+                }
+            }
+
             // Capture MTP draftStep (dense + sparse) + encodeDecodeReplay + encodeObserveTrunk (ropeDynamic) + encodeMtpCommit
             var mtp_cap = mtp_st;
             var d_out: [2]u32 = @splat(0);
@@ -1573,7 +1666,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             // `gate_up_proj` (`N=12288`), `mlp_down` (`K=6144`), and Q2 greedy (`M=1..7`) are ALL
             // AOT-captured into the single `.metallib` (`rt_jit == 0`!).
             {
-                var df2_arena = try ctx.createArena(512 * 1024 * 1024);
+                var df2_arena = try ctx.createArena(1024 * 1024 * 1024);
                 defer df2_arena.deinit();
                 const df2_cfg: drafter_dflash2.DFlash2Config = .{
                     .hidden_size = 2048,
@@ -1606,6 +1699,12 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 const df2_meta5 = try df2_arena.allocTensor(&.{5}, .int32);
                 const df2_ids8 = try df2_arena.allocTensor(&.{8}, .int32);
                 const df2_nf = try df2_arena.allocTensor(&.{1}, .uint32);
+
+                const df2_selector: drafter_dflash2.CandidateSelectorWeights = .{
+                    .hidden_projection = .{ .bf16 = try df2_arena.allocTensor(&.{ 256, 2048 }, .bfloat16) },
+                    .predecessor_codebook = try df2_arena.allocTensor(&.{ @intCast(cfg.vocab_size), 256 }, .bfloat16),
+                    .successor_codebook = try df2_arena.allocTensor(&.{ @intCast(cfg.vocab_size), 256 }, .bfloat16),
+                };
 
                 const df2_q4_layer: drafter_dflash2.DFlash2LayerWeights = .{
                     .input_layernorm = df2_ln,
@@ -1643,6 +1742,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     .hidden_norm = df2_ln,
                     .norm = df2_ln,
                     .layers = &df2_layers_q4,
+                    .selector = df2_selector,
                 };
                 const df2_w_bf16: drafter_dflash2.DFlash2Weights = .{
                     .allocator = allocator,
@@ -1652,6 +1752,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     .hidden_norm = df2_ln,
                     .norm = df2_ln,
                     .layers = &df2_layers_bf16,
+                    .selector = df2_selector,
                 };
 
                 const df2_lm_q2: ?model_weights.LmHeadQ2 = if (weights.lm_head == .hint8) .{
@@ -1662,6 +1763,99 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     .vocab = cfg.vocab_size,
                     .k_dim = 2048,
                 } else null;
+
+                // Capture `prepareForwardStepTree` + `encodeForwardStepIntoEncoder` with Q2 greedy
+                // verify (`q2_greedy_ids_out_opt != null`) on branching trees (dense + sparse) so
+                // Q2 greedy branching-tree verify is AOT-captured into `qwen4_served.metallib`.
+                {
+                    const saved_q2_tree = weights.lm_head_q2;
+                    defer weights.lm_head_q2 = saved_q2_tree;
+                    weights.lm_head_q2 = df2_lm_q2;
+                    for ([_]struct { parents: []const i16, kv: u32 }{
+                        .{ .parents = &branch_parents_3, .kv = 16 },
+                        .{ .parents = &branch_parents_8, .kv = 24 },
+                        .{ .parents = &branch_parents_8, .kv = 2062 },
+                    }) |qt| {
+                        const qtree = try spec_tree.SpecTree.fromNodes(tok_buf[0..qt.parents.len], qt.parents);
+                        var slot_qt: forward_dataflow.SlotDataflowState = .{
+                            .gdn_states = &gdn_states,
+                            .gdn_conv_states = &gdn_convs,
+                            .gdn_states_alt = &gdn_states_alt,
+                            .gdn_conv_states_alt = &gdn_convs_alt,
+                            .gdn_buf_idx = 0,
+                            .kv_k_caches = &kvk,
+                            .kv_v_caches = &kvv,
+                            .qsa_k_pools = &qsa_kp,
+                            .qsa_k_raw_tails = &qsa_kt,
+                            .qsa_k_tail_lens = &qsa_tl,
+                            .qsa_nb_cached = &qsa_nb,
+                            .ple_conv_state = ple_cs,
+                            .ple_conv_valid = true,
+                            .ple_prev_toks = @splat(1),
+                            .ple_prev_valid = true,
+                            .kv_pos = qt.kv,
+                            .logits_f32 = logits,
+                            .verify_capture = .{
+                                .gdn_pk = &gdn_pk,
+                                .gdn_pv = &gdn_pv,
+                                .gdn_pg = &gdn_pg,
+                                .gdn_conv_in = &gdn_ci,
+                                .attn_cand_k = &cand_k,
+                                .attn_cand_v = &cand_v,
+                                .attn_cand_kraw = &cand_kr,
+                                .ple_conv_cat = ple_cat,
+                                .verify_h_stream = vh_stream,
+                                .has_verify_h_stream = true,
+                            },
+                            .mtp = mtp_st,
+                        };
+                        qsa_nb[0] = qt.kv / 4;
+                        qsa_tl[0] = qt.kv % 4;
+                        try sc_arena.reset();
+                        const d_q2_out = try sc_arena.allocTensor(&.{@intCast(qtree.len)}, .int32);
+                        const d_q2_nf = try sc_arena.allocTensor(&.{1}, .uint32);
+                        const prep_qt = try forward_dataflow.prepareForwardStepTree(
+                            ctx.dev,
+                            &sc_arena,
+                            &weights,
+                            cfg,
+                            .hint8,
+                            .tree_verify,
+                            qtree.tokens[0..qtree.len],
+                            null,
+                            &qtree,
+                            d_q2_out,
+                            d_q2_nf,
+                            &slot_qt,
+                            true,
+                            null,
+                            &ple_nh,
+                        );
+                        var qt_cb = try ctx.beginCommandBuffer(false);
+                        errdefer qt_cb.release();
+                        var qt_enc = try qt_cb.beginComputeConcurrent();
+                        var tel_qt: telemetry_mod.CallTelemetry = .{};
+                        _ = try forward_dataflow.encodeForwardStepIntoEncoder(
+                            ctx.dev,
+                            &ctx.pipelines,
+                            &qt_enc,
+                            null,
+                            null,
+                            &sc_arena,
+                            &prep_qt,
+                            &weights,
+                            cfg,
+                            .hint8,
+                            .tree_verify,
+                            qtree.tokens[0..qtree.len],
+                            &slot_qt,
+                            true,
+                            &tel_qt,
+                        );
+                        qt_enc.end();
+                        _ = try qt_cb.commitAndWait();
+                    }
+                }
 
                 for ([_]*const drafter_dflash2.DFlash2Weights{ &df2_w_q4, &df2_w_bf16 }) |dw| {
                     var df2_slot: drafter_dflash2.DFlash2SlotState = .{
@@ -1749,6 +1943,56 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                             df2_nf,
                         ) catch |err| {
                             std.debug.print("served_capture: DFlash2 encodeDraftBlock (q4={} q_len={d} ctx={d} q2={}) failed: {s}\n", .{ dw.quantized_q4, dc.q_len, dc.ctx_len, dc.use_q2, @errorName(err) });
+                            return err;
+                        };
+                        df2_enc.end();
+                        _ = try df2_cb.commitAndWait();
+                    }
+
+                    // 3. Capture `encodeDraftSelector` across `q_len in {2, 3, 4, 8}` (`splits=1` and
+                    // `splits>=2`) so `edges_probs_bundle`, `encodeQ2LmHeadTopK(k=16)` (`q2_gemv_lse1`,
+                    // `q2_nax_smallm_lse1`, `q2_rerank_blk_lse_bundle`), and `hidden_projection`
+                    // (`[256, 2048]` BF16 GEMM) are ALL captured into `qwen4_served.metallib`.
+                    weights.lm_head_q2 = df2_lm_q2;
+                    for ([_]struct { q_len: u32, ctx_len: u32 }{
+                        .{ .q_len = 2, .ctx_len = 16 },
+                        .{ .q_len = 3, .ctx_len = 16 },
+                        .{ .q_len = 4, .ctx_len = 16 },
+                        .{ .q_len = 8, .ctx_len = 16 },
+                        .{ .q_len = 8, .ctx_len = 2048 },
+                    }) |sc_case| {
+                        df2_slot.head = 0;
+                        df2_slot.ctx_len = sc_case.ctx_len;
+                        df2_slot.base_pos = 0;
+                        const attn_plan = try drafter_dflash2.planDraftAttn(&df2_slot, sc_case.ctx_len, sc_case.q_len, df2_cfg.sliding_window);
+                        const r_i32: i32 = @intCast(sc_case.q_len - 1);
+                        const k_sel_i32: i32 = @intCast(df2_cfg.selector_top_k);
+                        try sc_arena.reset();
+                        const df2_out_cands = try sc_arena.allocTensor(&.{ r_i32, k_sel_i32 }, .int32);
+                        const df2_out_probs = try sc_arena.allocTensor(&.{ r_i32, k_sel_i32, k_sel_i32 }, .float32);
+                        var df2_sc = drafter_dflash2.ScratchCursor.fromArena(&sc_arena);
+                        var df2_cb = try ctx.beginCommandBuffer(false);
+                        errdefer df2_cb.release();
+                        var df2_enc = try df2_cb.beginComputeConcurrent();
+                        drafter_dflash2.encodeDraftSelector(
+                            ctx.dev,
+                            &ctx.pipelines,
+                            &df2_enc,
+                            &df2_sc,
+                            df2_qpos,
+                            df2_meta5,
+                            attn_plan,
+                            &weights,
+                            dw,
+                            cfg,
+                            &df2_slot,
+                            df2_ids8,
+                            sc_case.q_len,
+                            df2_out_cands,
+                            df2_out_probs,
+                            df2_nf,
+                        ) catch |err| {
+                            std.debug.print("served_capture: DFlash2 encodeDraftSelector (q4={} q_len={d} ctx={d}) failed: {s}\n", .{ dw.quantized_q4, sc_case.q_len, sc_case.ctx_len, @errorName(err) });
                             return err;
                         };
                         df2_enc.end();

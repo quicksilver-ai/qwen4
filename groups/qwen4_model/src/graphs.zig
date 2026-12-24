@@ -518,7 +518,10 @@ pub const graph_qwen4_dflash2_dyn_conv_rmsnorm: tree.Graph = .{
                 .in = .{
                     .accepted_granularity = .row_segment,
                     .accepted_tiles = &TILE_1D,
-                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                    .accepted_type_pairs = &.{
+                        .{ .in = VT_BF16, .out = VT_F32 },
+                        .{ .in = VT_F32, .out = VT_F32 },
+                    },
                     .accepted_width_ratio = RATIO_1_1,
                     .accepted_transforms = c.TransformSet.only_none,
                     .available_context = CTX_FULL,
@@ -921,7 +924,10 @@ pub const graph_qwen4_gdn_conv_qk_norm_bf16: tree.Graph = .{
                 .in = .{
                     .accepted_granularity = .row_segment,
                     .accepted_tiles = &TILE_1D,
-                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                    .accepted_type_pairs = &.{
+                        .{ .in = VT_BF16, .out = VT_F32 },
+                        .{ .in = VT_F32, .out = VT_F32 },
+                    },
                     .accepted_width_ratio = RATIO_1_1,
                     .accepted_transforms = c.TransformSet.only_none,
                     .available_context = CTX_FULL,
@@ -1068,7 +1074,10 @@ pub const graph_qwen4_gdn_decay_beta_bf16: tree.Graph = .{
                 .in = .{
                     .accepted_granularity = .row_segment,
                     .accepted_tiles = &TILE_1D,
-                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                    .accepted_type_pairs = &.{
+                        .{ .in = VT_BF16, .out = VT_F32 },
+                        .{ .in = VT_F32, .out = VT_F32 },
+                    },
                     .accepted_width_ratio = RATIO_1_1,
                     .accepted_transforms = c.TransformSet.only_none,
                     .available_context = CTX_FULL,
@@ -1120,7 +1129,10 @@ pub const graph_qwen4_gdn_decay_beta_linear_bf16: tree.Graph = .{
                 .in = .{
                     .accepted_granularity = .row_segment,
                     .accepted_tiles = &TILE_1D,
-                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                    .accepted_type_pairs = &.{
+                        .{ .in = VT_BF16, .out = VT_F32 },
+                        .{ .in = VT_F32, .out = VT_F32 },
+                    },
                     .accepted_width_ratio = RATIO_1_1,
                     .accepted_transforms = c.TransformSet.only_none,
                     .available_context = CTX_FULL,
@@ -1409,7 +1421,10 @@ pub const graph_qwen4_ple_gate_sig_bf16: tree.Graph = .{
                 .in = .{
                     .accepted_granularity = .row_segment,
                     .accepted_tiles = &TILE_1D,
-                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                    .accepted_type_pairs = &.{
+                        .{ .in = VT_BF16, .out = VT_F32 },
+                        .{ .in = VT_F32, .out = VT_F32 },
+                    },
                     .accepted_width_ratio = RATIO_1_1,
                     .accepted_transforms = c.TransformSet.only_none,
                     .available_context = CTX_FULL,
@@ -1432,6 +1447,31 @@ pub const graph_qwen4_ple_gate_sig_bf16: tree.Graph = .{
 };
 
 // ── 6b. Qwen4 Branching-Tree PLE Dilated Conv + SiLU + Residual Add (1 graph) ─
+
+pub const node_ple_bf16_silu: tree.KernelNode = tree.KernelNode.init(
+    "ple_bf16_silu",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{},
+        .needs_context = CTX_FULL,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "PleBf16SiluActHook",
+        .cpp_header = "qwen4_model/ple_tree_conv_add.qkh.hpp",
+    },
+    makeRefFn("ple_bf16_silu"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
 
 pub const node_ple_tree_conv_loader: tree.KernelNode = tree.KernelNode.init(
     "ple_tree_conv_loader",
@@ -1460,7 +1500,7 @@ pub const node_ple_tree_conv_loader: tree.KernelNode = tree.KernelNode.init(
     makeRefFn("ple_tree_conv_loader"),
     METAL_ONLY_BACKEND,
     null,
-    null,
+    &node_ple_bf16_silu,
 );
 
 pub const node_ple_tree_conv_store: tree.KernelNode = tree.KernelNode.init(
@@ -1527,7 +1567,10 @@ pub const graph_qwen4_ple_tree_conv_add_bf16: tree.Graph = .{
                 .in = .{
                     .accepted_granularity = .row_segment,
                     .accepted_tiles = &TILE_1D,
-                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                    .accepted_type_pairs = &.{
+                        .{ .in = VT_BF16, .out = VT_F32 },
+                        .{ .in = VT_F32, .out = VT_F32 },
+                    },
                     .accepted_width_ratio = RATIO_1_1,
                     .accepted_transforms = c.TransformSet.only_none,
                     .available_context = CTX_FULL,

@@ -4444,12 +4444,24 @@ pub fn encodeForwardStepIntoEncoder(
                             try qs.ops.rope(dev, pcache, enc, q_in_r, q_out_r, rotary_dim, false, cfg.rope_theta, 1.0, pos_r, .mlx);
                             try qs.ops.rope(dev, pcache, enc, k_in_r, k_out_r, rotary_dim, false, cfg.rope_theta, 1.0, pos_r, .mlx);
                             enc.memoryBarrierBuffers();
-                            var q_dst_r = try q_rot_v.advanceBytes(ri * @as(usize, @intCast(q_rot_v.strides[2])) * 2);
-                            q_dst_r.shape[2] = 1;
-                            var k_dst_r = try cand_k.advanceBytes(ri * @as(usize, @intCast(cand_k.strides[2])) * 2);
-                            k_dst_r.shape[2] = 1;
-                            try qs.ops.copyStrided(dev, pcache, enc, q_out_r, q_dst_r);
-                            try qs.ops.copyStrided(dev, pcache, enc, k_out_r, k_dst_r);
+                            for (0..@as(usize, @intCast(hq))) |h_i| {
+                                const q_s_off = h_i * @as(usize, @intCast(hd)) * 2;
+                                const q_d_off = (h_i * @as(usize, @intCast(q_rot_v.strides[1])) + ri * @as(usize, @intCast(q_rot_v.strides[2]))) * 2;
+                                var qs_r = try qs.Tensor.initContiguous(q_out_r.mtlBuf(), q_out_r.byteOffset() + q_s_off, if (q_out_r.hostPtr()) |p| p + q_s_off else null, &.{ 1, @intCast(hd) }, .bfloat16);
+                                qs_r.owner = q_out_r.owner;
+                                var qd_r = try qs.Tensor.initContiguous(q_rot_v.mtlBuf(), q_rot_v.byteOffset() + q_d_off, if (q_rot_v.hostPtr()) |p| p + q_d_off else null, &.{ 1, @intCast(hd) }, .bfloat16);
+                                qd_r.owner = q_rot_v.owner;
+                                try qs.ops.copyStrided(dev, pcache, enc, qs_r, qd_r);
+                            }
+                            for (0..@as(usize, @intCast(hkv))) |h_i| {
+                                const k_s_off = h_i * @as(usize, @intCast(hd)) * 2;
+                                const k_d_off = (h_i * @as(usize, @intCast(cand_k.strides[1])) + ri * @as(usize, @intCast(cand_k.strides[2]))) * 2;
+                                var ks_r = try qs.Tensor.initContiguous(k_out_r.mtlBuf(), k_out_r.byteOffset() + k_s_off, if (k_out_r.hostPtr()) |p| p + k_s_off else null, &.{ 1, @intCast(hd) }, .bfloat16);
+                                ks_r.owner = k_out_r.owner;
+                                var kd_r = try qs.Tensor.initContiguous(cand_k.mtlBuf(), cand_k.byteOffset() + k_d_off, if (cand_k.hostPtr()) |p| p + k_d_off else null, &.{ 1, @intCast(hd) }, .bfloat16);
+                                kd_r.owner = cand_k.owner;
+                                try qs.ops.copyStrided(dev, pcache, enc, ks_r, kd_r);
+                            }
                         }
                     } else {
                         try qs.ops.rope(dev, pcache, enc, viewBhsdFromMhd(attn_q_norm_t, m, @intCast(hq), @intCast(hd)), q_rot_v, rotary_dim, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos), .mlx);

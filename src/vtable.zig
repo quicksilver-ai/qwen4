@@ -11,6 +11,7 @@ const route_mod = @import("route.zig");
 const config_mod = @import("config.zig");
 const routes_mod = @import("routes/root.zig");
 const metal_exec = @import("metal_executor.zig");
+const spec_tree = @import("shared/spec_tree.zig");
 
 pub const model_abi_version: u32 = 1;
 pub const qwen4_version = "0.1.0";
@@ -589,8 +590,61 @@ pub fn dflash2QuickDraftConfig(model: *anyopaque) ?@import("shared/spec_decode.z
     return gpu.dflash2QuickDraftConfig();
 }
 
+/// Returns `true` when DFlash2 branching selector tree drafting is active on `model`.
+pub fn usesDFlash2SelectorTree(model: *anyopaque) bool {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const gpu = if (h.gpu) |*g| g else return false;
+    return gpu.usesDFlash2SelectorTree();
+}
+
+/// Standalone Round-0 DFlash2 selector tree draft (1 CB, strictly READ-ONLY on live slot state).
+pub fn draftSpeculativeTree(
+    model: *anyopaque,
+    slot: u32,
+    root_token: u32,
+    max_draft: u32,
+    stop_tokens: []const u32,
+    out_tree: *spec_tree.SpecTree,
+) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
+        return Verdict.refuse(.failed, "invalid qwen4 slot");
+    }
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    const cap = @min(max_draft, gpu.maxDraftTokens());
+    if (cap == 0) {
+        out_tree.* = spec_tree.SpecTree.fromLinearChain(root_token, &.{}) catch unreachable;
+        return Verdict.ok;
+    }
+    out_tree.* = gpu.draftSpeculativeTree(slot, root_token, cap, stop_tokens, &h.engine.telemetry) catch |err| {
+        std.log.err("qwen4 metal draftSpeculativeTree failed: {s}", .{@errorName(err)});
+        return .{ .code = .failed, .why = Str.of(@errorName(err)) };
+    };
+    return Verdict.ok;
+}
+
+/// Single-CB READ-ONLY branching-tree target verification (`2..MAX_VERIFY_TOKENS` nodes).
+pub fn verifySpeculativeTree(
+    model: *anyopaque,
+    slot: u32,
+    tree: *const spec_tree.SpecTree,
+    out_verify_argmax: []u32,
+) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
+        return Verdict.refuse(.failed, "invalid qwen4 slot");
+    }
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
+    _ = gpu.verifySpeculativeTree(slot, tree, out_verify_argmax, ple_ptr, &h.engine.telemetry) catch |err| {
+        std.log.err("qwen4 metal verifySpeculativeTree failed: {s}", .{@errorName(err)});
+        return .{ .code = .failed, .why = Str.of(@errorName(err)) };
+    };
+    return Verdict.ok;
+}
+
 /// 1-CB chained greedy speculative round (`draft_chain -> tree_verify -> GPU argmax+finite`).
-/// Strictly READ-ONLY on live slot state; caller follows with `commitSpeculative`.
+/// Strictly READ-ONLY on live slot state; caller follows with `commitSpeculative` / `commitSpeculativeTree`.
 pub fn runGreedySpeculativeRound(
     model: *anyopaque,
     slot: u32,
@@ -645,6 +699,69 @@ pub fn commitSpeculative(
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     gpu.commitSpeculativeRound(slot, accepted, verified_tokens, ple_ptr, &h.engine.telemetry) catch |err| {
         std.log.err("qwen4 metal commitSpeculativeRound failed: {s}", .{@errorName(err)});
+        return .{ .code = .failed, .why = Str.of(@errorName(err)) };
+    };
+    _ = h.engine.advanceSlot(slot, @intCast(accepted + 1)) catch {
+        return Verdict.refuse(.failed, "qwen4 slot context overflow");
+    };
+    return Verdict.ok;
+}
+
+/// Single-owner atomic 4-subsystem speculative tree commit along an arbitrary `accepted_path`.
+pub fn commitSpeculativeTree(
+    model: *anyopaque,
+    slot: u32,
+    accepted: u32,
+    verified_tokens: []const u32,
+    accepted_path: []const u32,
+) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
+        return Verdict.refuse(.failed, "invalid qwen4 slot");
+    }
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
+    gpu.commitSpeculativeTree(slot, accepted, verified_tokens, accepted_path, ple_ptr, &h.engine.telemetry) catch |err| {
+        std.log.err("qwen4 metal commitSpeculativeTree failed: {s}", .{@errorName(err)});
+        return .{ .code = .failed, .why = Str.of(@errorName(err)) };
+    };
+    _ = h.engine.advanceSlot(slot, @intCast(accepted + 1)) catch {
+        return Verdict.refuse(.failed, "qwen4 slot context overflow");
+    };
+    return Verdict.ok;
+}
+
+/// Fused 1-CB 4-subsystem atomic commit PLUS Round `N+1` DFlash2 selector tree draft.
+pub fn commitAndDraftNextTree(
+    model: *anyopaque,
+    slot: u32,
+    accepted: u32,
+    verified_tokens: []const u32,
+    accepted_path: []const u32,
+    next_root_token: u32,
+    next_max_draft: u32,
+    stop_tokens: []const u32,
+    out_next_tree: *spec_tree.SpecTree,
+) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
+        return Verdict.refuse(.failed, "invalid qwen4 slot");
+    }
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
+    const cap = @min(next_max_draft, gpu.maxDraftTokens());
+    out_next_tree.* = gpu.commitAndDraftNextTree(
+        slot,
+        accepted,
+        verified_tokens,
+        accepted_path,
+        next_root_token,
+        cap,
+        stop_tokens,
+        ple_ptr,
+        &h.engine.telemetry,
+    ) catch |err| {
+        std.log.err("qwen4 metal commitAndDraftNextTree failed: {s}", .{@errorName(err)});
         return .{ .code = .failed, .why = Str.of(@errorName(err)) };
     };
     _ = h.engine.advanceSlot(slot, @intCast(accepted + 1)) catch {

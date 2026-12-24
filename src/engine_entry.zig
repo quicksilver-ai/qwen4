@@ -9,6 +9,7 @@
 const std = @import("std");
 const vtable_mod = @import("vtable.zig");
 const spec_decode = @import("shared/spec_decode.zig");
+const spec_tree = @import("shared/spec_tree.zig");
 
 pub const engine_abi_version: u32 = 1;
 pub const no_token: u32 = 0xffff_ffff;
@@ -752,6 +753,8 @@ const Qwen4EngineRuntime = struct {
                         cur_root = forced_toks.items[0];
                     }
                     const use_chained_greedy = isPureGreedy(req.sampling);
+                    const use_selector_tree = use_chained_greedy and vtable_mod.usesDFlash2SelectorTree(self.model_handle);
+                    var next_tree_opt: ?spec_tree.SpecTree = null;
                     while (emitted < req.max_tokens) {
                         if (req.cancelled.load(.acquire)) {
                             finish_reason = .cancelled;
@@ -790,8 +793,86 @@ const Qwen4EngineRuntime = struct {
                         var target_argmax: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
                         var n_draft: u32 = 0;
                         var packed_round: spec_decode.PackedRound = undefined;
+                        var cur_tree: spec_tree.SpecTree = undefined;
+                        var has_cur_tree = false;
 
-                        if (use_chained_greedy) {
+                        if (use_selector_tree) {
+                            // Branching-tree DFlash2 selector path:
+                            // Round 0 runs standalone `draftSpeculativeTree`; Round N+1 consumes the tree
+                            // already drafted inside Round N's fused `commitAndDraftNextTree` CB (2 CBs/round).
+                            if (next_tree_opt) |nt| {
+                                cur_tree = nt;
+                                next_tree_opt = null;
+                            } else {
+                                const t_dr0 = nowNs();
+                                const dr_v = vtable_mod.draftSpeculativeTree(
+                                    self.model_handle,
+                                    slot,
+                                    cur_root,
+                                    d_lim,
+                                    eos_all[0..n_eos],
+                                    &cur_tree,
+                                );
+                                tot_draft_ns += nowNs() -| t_dr0;
+                                if (!dr_v.isOk()) {
+                                    const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = dr_v };
+                                    _ = req.sink.event(req.sink.ctx, req.id, &ev);
+                                    return;
+                                }
+                            }
+                            has_cur_tree = true;
+                            n_draft = @intCast(cur_tree.len -| 1);
+                            if (n_draft == 0) {
+                                stats.rounds += 1;
+                                const slots = [_]u32{slot};
+                                const toks = [_]u32{cur_root};
+                                var d_logits = [_]vtable_mod.QsLogitsView{.{}};
+                                const dv = vtable_mod.vtable.decode_step(self.model_handle, Span(u32).of(&slots), Span(u32).of(&toks), &d_logits);
+                                if (!dv.isOk()) {
+                                    const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = dv };
+                                    _ = req.sink.event(req.sink.ctx, req.id, &ev);
+                                    return;
+                                }
+                                const t1 = sampleNextToken(d_logits[0], req.sampling, &rng);
+                                if (self.shouldStopBeforeEmit(req, t1)) {
+                                    finish_reason = .stop;
+                                    break;
+                                }
+                                const ta1 = [_]u32{t1};
+                                const tev: Event = .{ .kind = .tokens, .tokens = Span(u32).of(&ta1) };
+                                const act = req.sink.event(req.sink.ctx, req.id, &tev);
+                                emitted += 1;
+                                cur_root = t1;
+                                if (act == .stop) {
+                                    finish_reason = .stop;
+                                    break;
+                                }
+                                continue;
+                            }
+                            for (0..@min(@as(usize, n_draft), draft_buf.len)) |di| {
+                                draft_buf[di] = cur_tree.tokens[1 + di];
+                            }
+                            const qd_tree = cur_tree.toQuickDraftTree();
+                            packed_round = qd_sess.packTreeRound(&qd_tree) catch {
+                                const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = Verdict.refuse(.failed, "quickdraft packTreeRound failed") };
+                                _ = req.sink.event(req.sink.ctx, req.id, &ev);
+                                return;
+                            };
+                            const t_vr0 = nowNs();
+                            const vv = vtable_mod.verifySpeculativeTree(
+                                self.model_handle,
+                                slot,
+                                &cur_tree,
+                                &target_argmax,
+                            );
+                            tot_verify_ns += nowNs() -| t_vr0;
+                            if (!vv.isOk()) {
+                                qd_sess.abortRound(packed_round.round);
+                                const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = vv };
+                                _ = req.sink.event(req.sink.ctx, req.id, &ev);
+                                return;
+                            }
+                        } else if (use_chained_greedy) {
                             // D3: 1-CB chained GPU-argmax draft -> verify -> finite check (0 mid-round readbacks!).
                             const t_ch0 = nowNs();
                             const ch_v = vtable_mod.runGreedySpeculativeRound(
@@ -910,10 +991,31 @@ const Qwen4EngineRuntime = struct {
                         var eval_target = target_argmax;
                         if (forced_toks.items.len > 0) {
                             // Teacher-forced oracle: evaluate our drafter against the exact reference completion!
-                            for (0..packed_round.len) |vi| {
-                                const fi = tf_idx + 1 + vi;
-                                if (fi < forced_toks.items.len) {
-                                    eval_target[vi] = forced_toks.items[fi];
+                            if (has_cur_tree) {
+                                for (0..packed_round.len) |vi| {
+                                    const depth: usize = cur_tree.depths[vi];
+                                    var path_ok = true;
+                                    var walk: i16 = @intCast(vi);
+                                    while (walk >= 0) {
+                                        const wu: usize = @intCast(walk);
+                                        const fpos = tf_idx + @as(usize, cur_tree.depths[wu]);
+                                        if (fpos >= forced_toks.items.len or cur_tree.tokens[wu] != forced_toks.items[fpos]) {
+                                            path_ok = false;
+                                            break;
+                                        }
+                                        walk = cur_tree.parents[wu];
+                                    }
+                                    const fi = tf_idx + 1 + depth;
+                                    if (path_ok and fi < forced_toks.items.len) {
+                                        eval_target[vi] = forced_toks.items[fi];
+                                    }
+                                }
+                            } else {
+                                for (0..packed_round.len) |vi| {
+                                    const fi = tf_idx + 1 + vi;
+                                    if (fi < forced_toks.items.len) {
+                                        eval_target[vi] = forced_toks.items[fi];
+                                    }
                                 }
                             }
                         }
@@ -924,29 +1026,93 @@ const Qwen4EngineRuntime = struct {
                             return;
                         };
                         if (trace_rounds) {
-                            std.debug.print(
-                                "qwen4[mtp_round]: r={d} pos={d} root={d} d=[{d},{d}] t=[{d},{d},{d}] ref=[{d},{d},{d}] acc={d}\n",
-                                .{
-                                    spec_rounds,
-                                    @as(usize, req.prompt.len) + tf_idx,
-                                    cur_root,
-                                    draft_buf[0],
-                                    if (n_draft > 1) draft_buf[1] else 0,
-                                    target_argmax[0],
-                                    if (packed_round.len > 1) target_argmax[1] else 0,
-                                    if (packed_round.len > 2) target_argmax[2] else 0,
-                                    eval_target[0],
-                                    if (packed_round.len > 1) eval_target[1] else 0,
-                                    if (packed_round.len > 2) eval_target[2] else 0,
-                                    verdict.accepted,
-                                },
-                            );
+                            if (packed_round.len > 3 or (has_cur_tree and !cur_tree.isLinearChain())) {
+                                var p_buf: [128]u8 = undefined;
+                                var d_buf: [256]u8 = undefined;
+                                var t_buf: [256]u8 = undefined;
+                                var path_buf: [128]u8 = undefined;
+                                std.debug.print(
+                                    "qwen4[spec_round]: r={d} pos={d} w={d} root={d} p=[{s}] d=[{s}] t=[{s}] path=[{s}] acc={d}\n",
+                                    .{
+                                        spec_rounds,
+                                        @as(usize, req.prompt.len) + tf_idx,
+                                        packed_round.len,
+                                        cur_root,
+                                        fmtSliceI16(&p_buf, packed_round.parents[0..packed_round.len]),
+                                        fmtSliceU32(&d_buf, packed_round.tokens_u32[1..packed_round.len]),
+                                        fmtSliceU32(&t_buf, target_argmax[0..packed_round.len]),
+                                        fmtSliceU32(&path_buf, verdict.acceptedPathSlice()),
+                                        verdict.accepted,
+                                    },
+                                );
+                            } else {
+                                std.debug.print(
+                                    "qwen4[mtp_round]: r={d} pos={d} root={d} d=[{d},{d}] t=[{d},{d},{d}] ref=[{d},{d},{d}] acc={d}\n",
+                                    .{
+                                        spec_rounds,
+                                        @as(usize, req.prompt.len) + tf_idx,
+                                        cur_root,
+                                        draft_buf[0],
+                                        if (n_draft > 1) draft_buf[1] else 0,
+                                        target_argmax[0],
+                                        if (packed_round.len > 1) target_argmax[1] else 0,
+                                        if (packed_round.len > 2) target_argmax[2] else 0,
+                                        eval_target[0],
+                                        if (packed_round.len > 1) eval_target[1] else 0,
+                                        if (packed_round.len > 2) eval_target[2] else 0,
+                                        verdict.accepted,
+                                    },
+                                );
+                            }
                         }
                         tf_idx += verdict.k_commit;
 
-                        // Commit GPU 4 subsystems atomically first, then commit `quickdraft.BatchDraftPool`.
+                        // Never emit EOS tokens (matching `quickengine` and `mlx-serve`).
+                        const emit_cnt: usize = if (verdict.stopped_on_eos)
+                            (if (verdict.emitted_len > 0) verdict.emitted_len - 1 else 0)
+                        else
+                            @min(verdict.emitted_len, @as(usize, req.max_tokens - emitted));
+
+                        const next_root = verdict.bonus_token;
+                        const will_continue = use_selector_tree and
+                            !verdict.stopped_on_eos and
+                            (emitted + @as(u32, @intCast(emit_cnt)) + 1 < req.max_tokens) and
+                            !req.cancelled.load(.acquire) and
+                            forced_toks.items.len == 0;
+
+                        // Commit GPU 4 subsystems atomically first (fusing Round N+1 selector draft when continuing),
+                        // then commit `quickdraft.BatchDraftPool`.
                         const t_cm0 = nowNs();
-                        const cv = vtable_mod.commitSpeculative(self.model_handle, slot, verdict.accepted, packed_round.tokens_u32[0..verdict.k_commit]);
+                        const cv = if (will_continue) blk_cm: {
+                            const next_rem: u32 = req.max_tokens - (emitted + @as(u32, @intCast(emit_cnt)));
+                            const next_d_lim: u32 = @min(
+                                self.model_info.max_draft_tokens,
+                                @min(spec_decode.MAX_DRAFT_TOKENS, next_rem - 1),
+                            );
+                            var next_tree: spec_tree.SpecTree = undefined;
+                            const v = vtable_mod.commitAndDraftNextTree(
+                                self.model_handle,
+                                slot,
+                                verdict.accepted,
+                                verdict.committed_tokens[0..verdict.k_commit],
+                                verdict.acceptedPathSlice(),
+                                next_root,
+                                next_d_lim,
+                                eos_all[0..n_eos],
+                                &next_tree,
+                            );
+                            if (v.isOk()) next_tree_opt = next_tree;
+                            break :blk_cm v;
+                        } else blk_cm: {
+                            next_tree_opt = null;
+                            break :blk_cm vtable_mod.commitSpeculativeTree(
+                                self.model_handle,
+                                slot,
+                                verdict.accepted,
+                                verdict.committed_tokens[0..verdict.k_commit],
+                                verdict.acceptedPathSlice(),
+                            );
+                        };
                         tot_commit_ns += nowNs() -| t_cm0;
                         if (!cv.isOk()) {
                             qd_sess.abortRound(packed_round.round);
@@ -966,12 +1132,6 @@ const Qwen4EngineRuntime = struct {
                         stats.accepted += verdict.accepted;
                         acc_hist[@min(verdict.accepted, spec_decode.MAX_VERIFY_TOKENS - 1)] += 1;
 
-                        // Never emit EOS tokens (matching `quickengine` and `mlx-serve`).
-                        const emit_cnt: usize = if (verdict.stopped_on_eos)
-                            (if (verdict.emitted_len > 0) verdict.emitted_len - 1 else 0)
-                        else
-                            @min(verdict.emitted_len, @as(usize, req.max_tokens - emitted));
-
                         if (emit_cnt > 0) {
                             const tok_ev: Event = .{
                                 .kind = .tokens,
@@ -988,7 +1148,7 @@ const Qwen4EngineRuntime = struct {
                             finish_reason = .stop;
                             break;
                         }
-                        cur_root = verdict.bonus_token;
+                        cur_root = next_root;
                     }
                     if (stats.drafted > 0) {
                         const hit_pct = 100.0 * @as(f64, @floatFromInt(stats.accepted)) / @as(f64, @floatFromInt(stats.drafted));
@@ -1117,6 +1277,30 @@ const Qwen4EngineRuntime = struct {
         }
     }
 };
+
+fn fmtSliceU32(buf: []u8, vals: []const u32) []const u8 {
+    var pos: usize = 0;
+    for (vals, 0..) |v, i| {
+        const s = if (i == 0)
+            (std.fmt.bufPrint(buf[pos..], "{d}", .{v}) catch break)
+        else
+            (std.fmt.bufPrint(buf[pos..], ",{d}", .{v}) catch break);
+        pos += s.len;
+    }
+    return buf[0..pos];
+}
+
+fn fmtSliceI16(buf: []u8, vals: []const i16) []const u8 {
+    var pos: usize = 0;
+    for (vals, 0..) |v, i| {
+        const s = if (i == 0)
+            (std.fmt.bufPrint(buf[pos..], "{d}", .{v}) catch break)
+        else
+            (std.fmt.bufPrint(buf[pos..], ",{d}", .{v}) catch break);
+        pos += s.len;
+    }
+    return buf[0..pos];
+}
 
 fn castRt(e: *anyopaque) *Qwen4EngineRuntime {
     return @ptrCast(@alignCast(e));
