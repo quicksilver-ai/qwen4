@@ -2161,9 +2161,14 @@ pub fn planServableWeights(
 threadlocal var refusal_buf: [320]u8 = undefined;
 threadlocal var refusal_len: usize = 0;
 
-/// Text of this thread's last `error.UnsupportedLinearLayout`: tensor, bits, group size, shape, reason.
+/// Text of this thread's last load/verify refusal (e.g. `UnsupportedLinearLayout`, `VerifyUnsupported`).
 pub fn refusal() []const u8 {
     return refusal_buf[0..refusal_len];
+}
+
+pub fn setRefusalFmt(comptime fmt: []const u8, args: anytype) void {
+    const text = std.fmt.bufPrint(&refusal_buf, fmt, args) catch &refusal_buf;
+    refusal_len = text.len;
 }
 
 fn refuse(base: []const u8, suffix: []const u8, lt: LinearTensor, comptime why: []const u8, args: anytype) LoadModelError {

@@ -12,6 +12,7 @@ const config_mod = @import("config.zig");
 const routes_mod = @import("routes/root.zig");
 const metal_exec = @import("metal_executor.zig");
 const model_weights = @import("shared/model_weights.zig");
+const spec_decode = @import("shared/spec_decode.zig");
 const spec_tree = @import("shared/spec_tree.zig");
 
 pub const model_abi_version: u32 = 1;
@@ -395,13 +396,15 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
             ) catch |err| switch (err) {
                 error.MetalNaxUnavailable => null,
                 else => {
-                    const why = if (err == error.UnsupportedLinearLayout) model_weights.refusal() else @errorName(err);
+                    const why = if (err == error.UnsupportedLinearLayout or err == error.VerifyUnsupported) model_weights.refusal() else @errorName(err);
                     var msg_buf: [512]u8 = undefined;
                     const msg = std.fmt.bufPrint(&msg_buf, "qwen4 MetalExecutor.init failed (ctx={d} chunk={d}): {s}", .{ e.context_window, e.prefill_chunk, why }) catch "qwen4 MetalExecutor.init failed";
                     self.o.host.log(self.o.host.ctx, 2, Str.of(msg));
                     std.log.err("{s}", .{msg});
                     self.out_verdict.* = if (err == error.MemoryBudgetExceeded or err == error.ArenaOutOfMemory)
                         .{ .code = .too_large, .why = Str.of(why) }
+                    else if (err == error.VerifyUnsupported)
+                        .{ .code = .unsupported, .why = Str.of(why) }
                     else
                         .{ .code = .failed, .why = Str.of(why) };
                     return err;
@@ -603,22 +606,55 @@ fn cDraftStep(
     return Verdict.ok;
 }
 
-fn cVerifyStep(
+fn validateVerifyStepArgs(
+    draft_len: usize,
+    verify_ready: bool,
+    internal_max_draft: u32,
+    advertised_max_draft: u32,
+) ?Verdict {
+    if (advertised_max_draft == 0) {
+        return Verdict.refuse(.unsupported, "verify_step refused: vtable advertises max_draft_tokens=0 (no C-ABI commit)");
+    }
+    if (!verify_ready or internal_max_draft == 0) {
+        return Verdict.refuse(.unsupported, "verify_step refused: engine has no active verify-ready drafter");
+    }
+    if (draft_len == 0 or draft_len > spec_decode.MAX_DRAFT_TOKENS) {
+        return Verdict.refuse(.unsupported, "verify_step requires 1..7 draft tokens (m in 2..8)");
+    }
+    return null;
+}
+
+pub fn draftLinearStep(
+    model: *anyopaque,
+    slot: u32,
+    last_token: u32,
+    max_draft: u32,
+    out_draft_tokens: [*]u32,
+    out_draft_probs: ?[*]f32,
+    out_n_draft: *u32,
+) Verdict {
+    return cDraftStep(model, slot, last_token, max_draft, out_draft_tokens, out_draft_probs, out_n_draft);
+}
+
+pub fn verifyLinearStep(
     model: *anyopaque,
     slot: u32,
     root_token: u32,
     draft_tokens: Span(u32),
     out_logits: [*]QsLogitsView,
-) callconv(.c) Verdict {
+) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
     if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
         return Verdict.refuse(.failed, "invalid qwen4 slot");
     }
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    const max_d = gpu.maxDraftTokens();
+    if (validateVerifyStepArgs(draft_tokens.len, gpu.verify_ready, max_d, max_d)) |refusal| {
+        return refusal;
+    }
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
-    // Strictly READ-ONLY on live slot state: do NOT advance `h.engine` slot cursor until `commitSpeculative`.
     _ = gpu.verifyLinearChain(slot, root_token, draft_tokens.slice(), ple_ptr, &h.engine.telemetry) catch |err| {
-        std.log.err("qwen4 metal verify_step failed: {s}", .{@errorName(err)});
+        std.log.err("qwen4 metal verifyLinearStep failed: {s}", .{@errorName(err)});
         return .{ .code = .failed, .why = Str.of(@errorName(err)) };
     };
     const total = 1 + draft_tokens.len;
@@ -630,6 +666,25 @@ fn cVerifyStep(
         };
     }
     return Verdict.ok;
+}
+
+fn cVerifyStep(
+    model: *anyopaque,
+    slot: u32,
+    root_token: u32,
+    draft_tokens: Span(u32),
+    out_logits: [*]QsLogitsView,
+) callconv(.c) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
+        return Verdict.refuse(.failed, "invalid qwen4 slot");
+    }
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "verify_step refused: vtable advertises max_draft_tokens=0 (config-only mode)");
+    const max_d = gpu.maxDraftTokens();
+    if (validateVerifyStepArgs(draft_tokens.len, gpu.verify_ready, max_d, exportedMaxDraftTokens(max_d))) |refusal| {
+        return refusal;
+    }
+    return verifyLinearStep(model, slot, root_token, draft_tokens, out_logits);
 }
 
 /// Active speculative drafter kind (`.dflash2`, `.mtp`, or `null` when drafting is off).
@@ -1121,4 +1176,81 @@ test "vtable: [review-fix] failed cOpen cleans up engine without leaks on OOM or
     );
     try testing.expectEqual(@as(usize, 1), c_oom.gpu_deinited);
     try testing.expectEqual(@as(usize, 1), c_oom.eng_closed);
+}
+
+test "vtable: [verify-ready] V07 verify_step refuses 0/8/63 drafts, no drafter, and exported max_draft_tokens=0 without moving slot" {
+    const testing = std.testing;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    // 1. V07 argument & capability validator checks:
+    //    - 0, 8, 63 drafts refused even when engine is verify-ready and internal drafter active.
+    for ([_]usize{ 0, 8, 63 }) |bad_len| {
+        const v = validateVerifyStepArgs(bad_len, true, 7, 7);
+        try testing.expect(v != null);
+        try testing.expect(!v.?.isOk());
+    }
+    //    - Engine without a drafter (max_draft == 0) or not verify_ready -> refused for valid draft len 3.
+    try testing.expect(validateVerifyStepArgs(3, true, 0, 0) != null);
+    try testing.expect(validateVerifyStepArgs(3, false, 7, 7) != null);
+    //    - Exported C ABI reports max_draft_tokens = 0 (N2) -> refused for valid draft len 3.
+    try testing.expect(validateVerifyStepArgs(3, true, 7, exportedMaxDraftTokens(7)) != null);
+    //    - Internal engine_entry path with verify_ready=true, max_draft=7, draft_len in 1..7 -> allowed.
+    for ([_]usize{ 1, 3, 7 }) |ok_len| {
+        try testing.expect(validateVerifyStepArgs(ok_len, true, 7, 7) == null);
+    }
+
+    // 2. End-to-end exported qs_model_vtable_v1().verify_step refusal leaves slot seq_len untouched.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg_json =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"eos_token_id":248044,
+        \\"ple_layer_ids":[2],"ngram_size":5,"heads_per_ngram":4,"ngram_vocab_size_base":65536},
+        \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPathFile(io, ".", &path_buf);
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: u8, _: Str) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy_ctx: u8 = 0;
+    const host: Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = DummyHost.log, .wake = DummyHost.wake };
+    const open_args: Open = .{
+        .model_dir = Str.of(path_buf[0..dir_len]),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = Str.of(cfg_json),
+        .context = 512,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+    var info: QsModelInfo = .{};
+    var verdict: Verdict = .{};
+    const vt = qs_model_vtable_v1();
+    const mh = vt.open(&open_args, &info, &verdict) orelse return error.TestUnexpectedResult;
+    defer vt.close(mh);
+    try testing.expectEqual(@as(u32, 0), info.max_draft_tokens);
+
+    var slot: u32 = 99;
+    var cached: u32 = 99;
+    const prompt = [_]u32{ 1, 2, 3 };
+    const hint: CacheHint = .{};
+    try testing.expect(vt.alloc_slot(mh, 1, Span(u32).of(&prompt), &hint, &slot, &cached).isOk());
+    defer vt.free_slot(mh, slot, false, 0);
+
+    const h: *Handle = @ptrCast(@alignCast(mh));
+    _ = try h.engine.advanceSlot(slot, 17);
+    const seq_before = h.engine.slots[slot].seq_len;
+
+    var drafts63: [63]u32 = @splat(5);
+    var v_logits: [64]QsLogitsView = @splat(.{});
+    for ([_]usize{ 0, 3, 8, 63 }) |n_d| {
+        const vv = vt.verify_step.?(mh, slot, 42, Span(u32).of(drafts63[0..n_d]), &v_logits);
+        try testing.expect(!vv.isOk());
+        try testing.expectEqual(seq_before, h.engine.slots[slot].seq_len);
+    }
 }

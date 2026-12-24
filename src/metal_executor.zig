@@ -656,6 +656,7 @@ pub const MetalExecutor = struct {
     last_runtime_compile_count: u64 = 0,
     step_log_count: u32 = 0,
     verify_profile_calls: u32 = 0,
+    verify_ready: bool = false,
 
     /// Returns true if `model_dir` contains either `model.safetensors` or `model.safetensors.index.json`.
     pub fn hasSafetensorsWeights(allocator: Allocator, model_dir: []const u8) bool {
@@ -899,6 +900,15 @@ pub const MetalExecutor = struct {
             df2_cfg_opt = dcfg;
         }
         const has_dflash2 = df2_cfg_opt != null;
+        const vr = forward_dataflow.verifyReady(active_route, cfg, &weights);
+        const is_verify_ready = (vr == .ready);
+        const drafter_configured = has_dflash2 or (weights.mtp != null and configuredMtpDepth() > 0);
+        if (drafter_configured and !is_verify_ready) {
+            var rbuf: [256]u8 = undefined;
+            const reason = vr.unsupported.formatMessage(&rbuf);
+            model_weights.setRefusalFmt("drafter configured but pack cannot verify: {s}", .{reason});
+            return error.VerifyUnsupported;
+        }
         const state_spec: SlotStateSpec = .{
             .max_concurrent = max_concurrent,
             .gdn_layers = budget.gdn_layers,
@@ -1211,6 +1221,7 @@ pub const MetalExecutor = struct {
             .dflash2_layer_shift = df2_layer_shift,
             .slot_states = slot_states,
             .last_runtime_compile_count = rt_after_init,
+            .verify_ready = is_verify_ready,
         };
     }
 
@@ -1790,6 +1801,8 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!gpu_step.StepReceipt {
+        if (!self.verify_ready) return error.VerifyUnsupported;
+        if (draft_tokens.len == 0 or draft_tokens.len > spec_decode.MAX_DRAFT_TOKENS) return error.VerifyUnsupported;
         const tree = spec_tree.SpecTree.fromLinearChain(root_token, draft_tokens) catch return error.BatchTooLarge;
         return self.runForwardStep(slot, tree.tokens[0..tree.len], .tree_verify, true, ple_ngram, telemetry);
     }
@@ -1809,25 +1822,29 @@ pub const MetalExecutor = struct {
     /// Configured speculative draft depth (`0` = OFF by default until verified exact & faster
     /// than plain decode; opt-in via `MLX_SERVE_QWEN4_DFLASH2_PATH` or `MLX_SERVE_QWEN4_MTP_DEPTH`).
     pub fn maxDraftTokens(self: *const MetalExecutor) u32 {
+        if (!self.verify_ready) return 0;
         if (self.dflash2) |dw| return drafter_dflash2.configuredMaxDraft(dw.config.draftCount());
         if (self.weights.mtp == null) return 0;
         return configuredMtpDepth();
     }
 
     pub fn activeDrafterKind(self: *const MetalExecutor) ?spec_decode.DrafterKind {
+        if (!self.verify_ready) return null;
         if (self.dflash2 != null and self.maxDraftTokens() > 0) return .dflash2;
         if (self.weights.mtp != null and self.maxDraftTokens() > 0) return .mtp;
         return null;
     }
 
     pub fn dflash2QuickDraftConfig(self: *const MetalExecutor) ?spec_decode.quickdraft.DFlash2Config {
+        if (!self.verify_ready) return null;
         const dw = self.dflash2 orelse return null;
         const max_nodes: u16 = @intCast(@min(self.maxDraftTokens() + 1, spec_decode.MAX_VERIFY_TOKENS));
         return dw.config.toQuickDraftConfig(max_nodes);
     }
 
     pub fn usesDFlash2SelectorTree(self: *const MetalExecutor) bool {
-        return self.activeDrafterKind() == .dflash2 and
+        return self.verify_ready and
+            self.activeDrafterKind() == .dflash2 and
             self.dflash2 != null and
             drafter_dflash2.useSelectorTree(&self.dflash2.?) and
             self.weights.lm_head == .hint8 and
@@ -1896,6 +1913,7 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!GreedySpecRoundResult {
+        if (!self.verify_ready) return error.VerifyUnsupported;
         if (slot >= self.slot_states.len) return error.InvalidSlot;
         const sl = &self.slot_states[slot];
         const drafter_kind: spec_decode.DrafterKind = self.activeDrafterKind() orelse blk_dk: {
@@ -2424,6 +2442,7 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!gpu_step.StepReceipt {
+        if (!self.verify_ready) return error.VerifyUnsupported;
         if (slot >= self.slot_states.len) return error.InvalidSlot;
         const sl = &self.slot_states[slot];
         const m_verify = tree.len;
@@ -2708,26 +2727,9 @@ pub const MetalExecutor = struct {
             break :blk_ap ap;
         } else default_path[0..k_commit];
 
-        // Generic fallback when `verifyStep` did not run `encodeVerify1Disp`/`encodeVerify1DispTree`
-        // (e.g. compact synthetic geometry with `hv != 32` or `routes/oq4e`): commit atomically by
-        // forwarding the `k_commit` verified tokens as clean `.decode_batch` steps (0 rewind!).
-        if (!vc.gdn_replay_valid) {
-            try forward_dataflow.guardSlowFallback(.spec_commit_replay_fallback, self.cfg, null, k_commit, self.active_route, "gdn_replay_invalid");
-            vc.clearActive();
-            for (verified_tokens) |tok| {
-                const one = [_]u32{tok};
-                _ = try self.executeForwardAndUpdateDFlash2(
-                    slot,
-                    &one,
-                    .decode_batch,
-                    false,
-                    ple_ngram,
-                    telemetry,
-                    .{},
-                );
-            }
-            return;
-        }
+        // Every accepted verify step runs `verify_1disp` (`gdn_replay_valid == true`);
+        // token-by-token replay was deleted with the scalar verify branch (verifyReady design).
+        if (!vc.gdn_replay_valid) return error.NoActiveVerifyCapture;
 
         _ = try self.executeCommitFastPath(slot, accepted, verified_tokens, path, null, ple_ngram, telemetry);
     }
@@ -2750,8 +2752,9 @@ pub const MetalExecutor = struct {
         if (slot >= self.slot_states.len) return error.InvalidSlot;
         const sl = &self.slot_states[slot];
         const vc = if (sl.verify_capture) |*v| v else return error.NoActiveVerifyCapture;
+        if (!vc.gdn_replay_valid) return error.NoActiveVerifyCapture;
 
-        if (!vc.gdn_replay_valid or !self.usesDFlash2SelectorTree() or slot >= self.dflash2_slots.len or vc.dflash2_num_taps == 0) {
+        if (!self.usesDFlash2SelectorTree() or slot >= self.dflash2_slots.len or vc.dflash2_num_taps == 0) {
             try self.commitSpeculativeTree(slot, accepted, verified_tokens, accepted_path_opt, ple_ngram, telemetry);
             return self.draftSpeculativeTree(slot, next_root_token, next_max_draft, stop_tokens, telemetry);
         }

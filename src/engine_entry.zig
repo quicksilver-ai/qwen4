@@ -1179,9 +1179,7 @@ pub const Qwen4EngineRuntime = struct {
             self.internal_max_draft_tokens > 0 and
             noSamplingPenalties(req.sampling) and
             (req.sampling.temperature <= 0.0 or has_df2_tree) and
-            req.logprobs == 0 and
-            vtable_mod.vtable.draft_step != null and
-            vtable_mod.vtable.verify_step != null;
+            req.logprobs == 0;
         const df2_win: usize = vtable_mod.dflash2SlidingWindow(self.model_handle);
         vtable_mod.setSlotDFlash2TapEnabled(self.model_handle, slot, use_spec);
 
@@ -1560,7 +1558,7 @@ pub const Qwen4EngineRuntime = struct {
                             };
                         } else {
                             const t_dr0 = nowNs();
-                            const dr_v = vtable_mod.vtable.draft_step.?(self.model_handle, slot, cur_root, d_lim, &draft_buf, null, &n_draft);
+                            const dr_v = vtable_mod.draftLinearStep(self.model_handle, slot, cur_root, d_lim, &draft_buf, null, &n_draft);
                             tot_draft_ns += nowNs() -| t_dr0;
                             if (!dr_v.isOk()) {
                                 const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = dr_v };
@@ -1603,7 +1601,7 @@ pub const Qwen4EngineRuntime = struct {
 
                             var v_logits: [spec_decode.MAX_VERIFY_TOKENS]vtable_mod.QsLogitsView = @splat(.{});
                             const t_vr0 = nowNs();
-                            const vv = vtable_mod.vtable.verify_step.?(
+                            const vv = vtable_mod.verifyLinearStep(
                                 self.model_handle,
                                 slot,
                                 cur_root,

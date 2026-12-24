@@ -1142,10 +1142,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 };
                 qsa_nb[0] = kv_pos / 4;
                 qsa_tl[0] = kv_pos % 4;
-                const regime: forward_plan.ExecRegime = if (m == 1)
+                const regime: forward_plan.ExecRegime = if (m <= 16)
                     .decode_batch
-                else if (m <= 16)
-                    .tree_verify
                 else
                     .prefill;
                 const emit_logits = (m <= 64);

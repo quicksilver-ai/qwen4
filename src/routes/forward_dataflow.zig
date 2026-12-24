@@ -61,7 +61,143 @@ pub const DataflowError = qs.Error ||
         MtpPositionGap,
         InvalidDraftDepth,
         SlowFallbackRefused,
+        VerifyUnsupported,
     };
+
+pub const VerifyRefusalKind = enum {
+    unsupported_route,
+    f32_gdn_state,
+    missing_layers,
+    unsupported_gdn_geometry,
+    missing_gdn_scales,
+    unsupported_full_attn_geometry,
+    layer_gdn_not_verify_ready,
+    layer_full_attn_not_verify_ready,
+};
+
+pub const VerifyRefusal = struct {
+    kind: VerifyRefusalKind,
+    layer: ?u32 = null,
+    detail: []const u8 = "",
+
+    pub fn formatMessage(self: VerifyRefusal, buf: []u8) []const u8 {
+        if (self.layer) |li| {
+            return std.fmt.bufPrint(buf, "{s} (layer {d}: {s})", .{ @tagName(self.kind), li, self.detail }) catch @tagName(self.kind);
+        }
+        if (self.detail.len > 0) {
+            return std.fmt.bufPrint(buf, "{s} ({s})", .{ @tagName(self.kind), self.detail }) catch @tagName(self.kind);
+        }
+        return std.fmt.bufPrint(buf, "{s}", .{@tagName(self.kind)}) catch @tagName(self.kind);
+    }
+};
+
+pub const VerifyCheck = union(enum) {
+    ready,
+    unsupported: VerifyRefusal,
+};
+
+fn hasVerifyGdnGeometry(cfg: config.Config) bool {
+    const gdn_hv: u32 = @max(cfg.num_attention_heads * 2, 4);
+    const gdn_hk: u32 = @max(gdn_hv / 2, 2);
+    const gdn_dk: u32 = @min(cfg.head_dim, 128);
+    return gdn_hk == 16 and gdn_hv == 32 and gdn_dk == 128 and cfg.hidden_size == 2048;
+}
+
+pub fn layerSupportsVerifyGdn(
+    active_route: route.ActiveRoute,
+    cfg: config.Config,
+    weights: *const model_weights.LoadedQwen4Weights,
+    g: *const model_weights.GdnTensorBlock,
+) bool {
+    return active_route == .hint8 and
+        !cfg.gdn_state_f32 and
+        hasVerifyGdnGeometry(cfg) and
+        weights.gdn_q_scale_bf16 != null and
+        weights.gdn_k_scale_bf16 != null and
+        g.in_proj_qkvz != null and
+        g.in_proj_ab_t != null and
+        g.a_log_bf16 != null and
+        g.out_proj == .hint8 and
+        g.out_proj.hint8.w_q.shape[0] <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N)) and
+        @mod(g.out_proj.hint8.w_q.shape[1], 256) == 0;
+}
+
+pub fn layerSupportsVerifyFullAttn(
+    active_route: route.ActiveRoute,
+    cfg: config.Config,
+    f: *const model_weights.FullAttnTensorBlock,
+) bool {
+    return active_route == .hint8 and
+        cfg.num_attention_heads == 16 and
+        cfg.num_key_value_heads == 2 and
+        cfg.head_dim == 256 and
+        cfg.rotaryDims() == 64 and
+        cfg.qsa.n_heads == 4 and
+        cfg.qsa.head_dim == 128 and
+        cfg.qsa.compress_ratio == 4 and
+        f.joined_qkvi != null and
+        f.o_proj == .hint8;
+}
+
+/// Single-owner verify readiness check run once at open (and enforced per layer during verify).
+/// Returns `.ready` iff every layer can verify with the same function as plain decoding
+/// (same attention selection, same BF16 GDN state precision) without any fallback path.
+pub fn verifyReady(
+    active_route: route.ActiveRoute,
+    cfg: config.Config,
+    weights: *const model_weights.LoadedQwen4Weights,
+) VerifyCheck {
+    if (active_route != .hint8) {
+        return .{ .unsupported = .{ .kind = .unsupported_route, .detail = @tagName(active_route) } };
+    }
+    if (cfg.gdn_state_f32) {
+        return .{ .unsupported = .{ .kind = .f32_gdn_state, .detail = "F32 GDN state cannot run BF16 verify_1disp" } };
+    }
+    if (weights.layers.len == 0) {
+        return .{ .unsupported = .{ .kind = .missing_layers, .detail = "no layers loaded" } };
+    }
+    if (!hasVerifyGdnGeometry(cfg)) {
+        return .{ .unsupported = .{ .kind = .unsupported_gdn_geometry, .detail = "GDN geometry requires hv=32, hk=16, dk=128, h=2048" } };
+    }
+    if (weights.gdn_q_scale_bf16 == null or weights.gdn_k_scale_bf16 == null) {
+        return .{ .unsupported = .{ .kind = .missing_gdn_scales, .detail = "missing gdn_q_scale_bf16 or gdn_k_scale_bf16" } };
+    }
+    if (cfg.num_attention_heads != 16 or cfg.num_key_value_heads != 2 or cfg.head_dim != 256 or
+        cfg.rotaryDims() != 64 or cfg.qsa.n_heads != 4 or cfg.qsa.head_dim != 128 or cfg.qsa.compress_ratio != 4)
+    {
+        return .{ .unsupported = .{ .kind = .unsupported_full_attn_geometry, .detail = "full attention requires hq=16, hkv=2, hd=256, rope=64, qsa=4x128/4" } };
+    }
+    for (weights.layers, 0..) |lw, li| {
+        const li_u32: u32 = @intCast(li);
+        switch (lw.attn) {
+            .linear => |g| {
+                if (!layerSupportsVerifyGdn(active_route, cfg, weights, &g)) {
+                    const detail: []const u8 = if (g.in_proj_qkvz == null)
+                        "missing in_proj_qkvz"
+                    else if (g.in_proj_ab_t == null)
+                        "missing in_proj_ab_t"
+                    else if (g.a_log_bf16 == null)
+                        "missing a_log_bf16"
+                    else if (g.out_proj != .hint8)
+                        "out_proj is not hint8"
+                    else
+                        "out_proj shape unsupported by verify_1disp";
+                    return .{ .unsupported = .{ .kind = .layer_gdn_not_verify_ready, .layer = li_u32, .detail = detail } };
+                }
+            },
+            .full => |f| {
+                if (!layerSupportsVerifyFullAttn(active_route, cfg, &f)) {
+                    const detail: []const u8 = if (f.joined_qkvi == null)
+                        "missing joined_qkvi"
+                    else
+                        "o_proj is not hint8";
+                    return .{ .unsupported = .{ .kind = .layer_full_attn_not_verify_ready, .layer = li_u32, .detail = detail } };
+                }
+            },
+        }
+    }
+    return .ready;
+}
 
 pub const FallbackDebugMode = fallback_guard.FallbackDebugMode;
 pub const FallbackSite = fallback_guard.FallbackSite;
@@ -3579,9 +3715,17 @@ pub fn encodeForwardStepIntoEncoder(
     var inj_nxt = sc.inj_b;
     var deferred_write = false;
     var gdn_wrote_alt = false;
-    const is_readonly_verify = (regime == .tree_verify and slot_state.verify_capture != null and m_u32 >= 2 and m_u32 <= spec_decode.MAX_VERIFY_TOKENS);
+    if (regime == .tree_verify) {
+        if (m_u32 < 2 or m_u32 > spec_decode.MAX_VERIFY_TOKENS or slot_state.verify_capture == null) {
+            return error.VerifyUnsupported;
+        }
+        if (verifyReady(active_route, cfg, weights) != .ready) {
+            return error.VerifyUnsupported;
+        }
+    }
+    const is_readonly_verify = (regime == .tree_verify);
     var vc_gdn_full_accept = is_readonly_verify and !is_branching_tree;
-    var vc_gdn_replay_valid = is_readonly_verify;
+    const vc_gdn_replay_valid = is_readonly_verify;
     var gdn_idx: usize = 0;
     var full_idx: usize = 0;
     var pending_qsa_nb: [128]u32 = @splat(0);
@@ -3999,21 +4143,18 @@ pub fn encodeForwardStepIntoEncoder(
                 @mod(g.out_proj.hint8.w_q.shape[1], 256) == 0;
 
             const use_gdn_verify_1disp = is_readonly_verify and
-                active_route == .hint8 and
+                layerSupportsVerifyGdn(active_route, cfg, weights, &g) and
                 (if (is_branching_tree)
                     (turbonax_gdn.verify_1disp.isServedTreeTl(m_u32) and prep.tree_gdn_parents != null)
                 else
                     turbonax_gdn.verify_1disp.isServedTl(m_u32)) and
                 gdn_st_in.dtype == .bfloat16 and
                 gdn_qkvz != null and
-                g.in_proj_ab_t != null and g.in_proj_qkvz != null and
-                g.a_log_bf16 != null and
-                weights.gdn_q_scale_bf16 != null and weights.gdn_k_scale_bf16 != null and
-                gdn_st_alt_opt != null and gdn_conv_alt_opt != null and
-                g.out_proj == .hint8 and
-                g.out_proj.hint8.w_q.shape[0] <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N)) and
-                @mod(g.out_proj.hint8.w_q.shape[1], 256) == 0;
+                gdn_st_alt_opt != null and gdn_conv_alt_opt != null;
 
+            if (is_readonly_verify and !use_gdn_verify_1disp) {
+                return error.VerifyUnsupported;
+            }
             if (use_gdn_verify_1disp) {
                 // Strictly READ-ONLY speculative verify GDN (`encodeVerify1Disp` linear TL=2..8 or
                 // `encodeVerify1DispTree` branching tree TL=3..8): live `gdn_conv_in`/`gdn_st_in`
@@ -4423,23 +4564,13 @@ pub fn encodeForwardStepIntoEncoder(
                     enc.memoryBarrierBuffers();
                 }
 
-                if (is_readonly_verify) {
-                    vc_gdn_full_accept = false;
-                    vc_gdn_replay_valid = false;
-                }
                 if (active_route == .hint8) {
-                    try guardSlowFallback(.gdn_scalar_fallback, cfg, li, m_u32, active_route, if (is_readonly_verify) "verify_scalar_gdn" else "decode_prefill_scalar_gdn");
+                    try guardSlowFallback(.gdn_scalar_fallback, cfg, li, m_u32, active_route, "decode_prefill_scalar_gdn");
                 }
-                const conv_state_work = if (is_readonly_verify) blk_cs: {
-                    const tmp_c = try scratch.allocTensor(&.{ gdn_conv_in.shape[0], gdn_conv_in.shape[1] }, .bfloat16);
-                    try qs.ops.copyStrided(dev, pcache, enc, gdn_conv_in, tmp_c);
-                    enc.memoryBarrierBuffers();
-                    break :blk_cs tmp_c;
-                } else gdn_conv_in;
                 _ = try qwen4_model.dispatch.encodeGdnConvQkNorm(dev, pcache, enc, .{
                     .qkv_in = gdn_qkv_t,
                     .conv_w = g.conv1d_w,
-                    .conv_state_io = conv_state_work,
+                    .conv_state_io = gdn_conv_in,
                     .q_out = gdn_q_t,
                     .k_out = gdn_k_t,
                     .v_out = gdn_v_t,
@@ -4464,10 +4595,6 @@ pub fn encodeForwardStepIntoEncoder(
                     const st_f32 = gdn_state_next.?;
                     try qs.ops.cast(dev, pcache, enc, gdn_st_in, st_f32);
                     break :blk_st st_f32;
-                } else if (is_readonly_verify) blk_st2: {
-                    const tmp_s = try scratch.allocTensor(&.{ 1, @intCast(gdn_hv), @intCast(gdn_dk), @intCast(gdn_dk) }, .float32);
-                    try qs.ops.copyStrided(dev, pcache, enc, gdn_st_in, tmp_s);
-                    break :blk_st2 tmp_s;
                 } else gdn_st_in;
                 enc.memoryBarrierBuffers();
 
@@ -4482,7 +4609,7 @@ pub fn encodeForwardStepIntoEncoder(
                 });
                 telemetry.record(.gdn_step);
                 enc.memoryBarrierBuffers();
-                if (!is_readonly_verify and gdn_st_in.dtype == .bfloat16) {
+                if (gdn_st_in.dtype == .bfloat16) {
                     try qs.ops.cast(dev, pcache, enc, gdn_chunk_st, gdn_st_in);
                     enc.memoryBarrierBuffers();
                 }
@@ -4606,120 +4733,45 @@ pub fn encodeForwardStepIntoEncoder(
                 // Live `kv_k_caches`, `kv_v_caches`, `qsa_k_pools`, and `qsa_k_raw_tails` are NEVER written.
                 // Candidate `(k, v, kraw)` are written into `vc.attn_cand_*[full_idx]` for atomic commit.
                 // Reuses Wave-4 pre-computed `sc.attn_rope_angles` (1x per step, bit-exact with M=1 decode!).
+                if (!layerSupportsVerifyFullAttn(active_route, cfg, &f) or lin_sc_attn.rot_bf16 == null) {
+                    return error.VerifyUnsupported;
+                }
                 const vc = &slot_state.verify_capture.?;
                 const cand_k = try viewAs(vc.attn_cand_k[full_idx], &.{ 1, @intCast(hkv), m, @intCast(hd) }, .bfloat16);
                 const cand_v = try viewAs(vc.attn_cand_v[full_idx], &.{ 1, @intCast(hkv), m, @intCast(hd) }, .bfloat16);
                 const cand_kraw = try viewAs(vc.attn_cand_kraw[full_idx], &.{ m, @intCast(qsa_hd) }, .bfloat16);
-                const can_joined_prep = active_route == .hint8 and f.joined_qkvi != null and hq == 16 and hkv == 2 and hd == 256 and rotary_dim == 64 and qsa_nh == 4 and qsa_hd == 128;
                 const q_rot_v = attn_q_rot orelse try scratch.allocTensor(&.{ 1, @intCast(hq), m, @intCast(hd) }, .bfloat16);
-                var qkvi_v_opt: ?qs.Tensor = null;
+                const qkvi_buf = sc.attn_qkvi orelse try scratch.allocTensor(&.{ m, 9856 }, .bfloat16);
+                try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.joined_qkvi.?, qkvi_buf, &attn_cache, lin_sc_h);
+                enc.memoryBarrierBuffers();
 
-                if (can_joined_prep) {
-                    const qkvi_buf = sc.attn_qkvi orelse try scratch.allocTensor(&.{ m, 9856 }, .bfloat16);
-                    qkvi_v_opt = qkvi_buf;
-                    try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.joined_qkvi.?, qkvi_buf, &attn_cache, lin_sc_h);
-                    enc.memoryBarrierBuffers();
-
-                    const ang = if (sc.attn_rope_angles) |pre_ang| pre_ang else blk_ang: {
-                        const tmp_probe = try scratch.allocTensor(&.{ 1, 1, m, 64 }, .float32);
-                        const ps = tmp_probe.hostSlice(f32).?;
-                        for (0..@as(usize, @intCast(m))) |ri| {
-                            @memset(ps[ri * 64 .. ri * 64 + 32], 1.0);
-                            @memset(ps[ri * 64 + 32 .. (ri + 1) * 64], 0.0);
-                        }
-                        const tmp_ang = try scratch.allocTensor(&.{ m, 64 }, .float32);
-                        try qs.ops.rope(dev, pcache, enc, tmp_probe, try viewAs(tmp_ang, &.{ 1, 1, m, 64 }, .float32), 64, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos), .mlx);
-                        enc.memoryBarrierBuffers();
-                        break :blk_ang tmp_ang;
-                    };
-                    _ = try turbonax_qsa.encodeAttnPrepJoinedKrawIdxQ(dev, pcache, enc, .{
-                        .j_all = qkvi_buf,
-                        .qw = f.q_norm,
-                        .kw = f.k_norm,
-                        .iqw = f.idx_q_norm,
-                        .angles = ang,
-                        .oq = q_rot_v,
-                        .ok = cand_k,
-                        .ov = cand_v,
-                        .ok_raw = cand_kraw,
-                        .oq_idx = qsa_q_rot,
-                        .eps = cfg.rms_norm_eps,
-                    });
-                    telemetry.record(.kv_append);
-                    enc.memoryBarrierBuffers();
-                } else {
-                    if (active_route == .hint8) {
-                        try guardSlowFallback(.attn_unfused_prep, cfg, li, m_u32, active_route, "verify_unfused_qkvi");
+                const ang = if (sc.attn_rope_angles) |pre_ang| pre_ang else blk_ang: {
+                    const tmp_probe = try scratch.allocTensor(&.{ 1, 1, m, 64 }, .float32);
+                    const ps = tmp_probe.hostSlice(f32).?;
+                    for (0..@as(usize, @intCast(m))) |ri| {
+                        @memset(ps[ri * 64 .. ri * 64 + 32], 1.0);
+                        @memset(ps[ri * 64 + 32 .. (ri + 1) * 64], 0.0);
                     }
-                    const attn_q_full_t = attn_q_full.?;
-                    const attn_q_raw_t = attn_q_raw.?;
-                    const attn_q_gate_t = attn_q_gate.?;
-                    const attn_q_norm_t = attn_q_norm.?;
-                    const attn_k_raw_t = attn_k_raw.?;
-                    const attn_k_norm_t = attn_k_norm.?;
-                    const attn_v_raw_t = attn_v_raw.?;
-                    try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.q_proj, attn_q_full_t, &attn_cache, lin_sc_h);
-                    try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.k_proj, try viewAs(attn_k_raw_t, &.{ m, kv_tot }, .bfloat16), &attn_cache, lin_sc_h);
-                    try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.v_proj, try viewAs(attn_v_raw_t, &.{ m, kv_tot }, .bfloat16), &attn_cache, lin_sc_h);
-                    try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.idx_qk, qsa_qk_raw, &attn_cache, lin_sc_h);
+                    const tmp_ang = try scratch.allocTensor(&.{ m, 64 }, .float32);
+                    try qs.ops.rope(dev, pcache, enc, tmp_probe, try viewAs(tmp_ang, &.{ 1, 1, m, 64 }, .float32), 64, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos), .mlx);
                     enc.memoryBarrierBuffers();
-
-                    try qs.ops.stridedSliceCopyBf16(dev, pcache, enc, attn_q_full_t, attn_q_raw_t, m_u32 * hq, 2, 0, 1, hd);
-                    try qs.ops.stridedSliceCopyBf16(dev, pcache, enc, attn_q_full_t, attn_q_gate_t, m_u32 * hq, 2, 1, 1, hd);
-                    try qs.ops.stridedSliceCopyBf16(dev, pcache, enc, qsa_qk_raw, cand_kraw, m_u32, qsa_nh + 1, qsa_nh, 1, qsa_hd);
-                    enc.memoryBarrierBuffers();
-
-                    try qs.ops.rmsNorm(dev, pcache, enc, try viewAs(attn_q_raw_t, &.{ m * @as(i32, @intCast(hq)), @intCast(hd) }, .bfloat16), f.q_norm, try viewAs(attn_q_norm_t, &.{ m * @as(i32, @intCast(hq)), @intCast(hd) }, .bfloat16), cfg.rms_norm_eps, .fast_lossless);
-                    try qs.ops.rmsNorm(dev, pcache, enc, try viewAs(attn_k_raw_t, &.{ m * @as(i32, @intCast(hkv)), @intCast(hd) }, .bfloat16), f.k_norm, try viewAs(attn_k_norm_t, &.{ m * @as(i32, @intCast(hkv)), @intCast(hd) }, .bfloat16), cfg.rms_norm_eps, .fast_lossless);
-                    enc.memoryBarrierBuffers();
-
-                    if (is_branching_tree) {
-                        const vt = &prep.verify_tree.?;
-                        const q_bhsd = viewBhsdFromMhd(attn_q_norm_t, m, @intCast(hq), @intCast(hd));
-                        const k_bhsd = viewBhsdFromMhd(attn_k_norm_t, m, @intCast(hkv), @intCast(hd));
-                        for (0..@as(usize, @intCast(m_u32))) |ri| {
-                            const pos_r: i32 = @intCast(slot_state.kv_pos + vt.depths[ri]);
-                            const q_in_r = try scratch.allocTensor(&.{ 1, @intCast(hq), 1, @intCast(hd) }, .bfloat16);
-                            const q_out_r = try scratch.allocTensor(&.{ 1, @intCast(hq), 1, @intCast(hd) }, .bfloat16);
-                            const k_in_r = try scratch.allocTensor(&.{ 1, @intCast(hkv), 1, @intCast(hd) }, .bfloat16);
-                            const k_out_r = try scratch.allocTensor(&.{ 1, @intCast(hkv), 1, @intCast(hd) }, .bfloat16);
-                            var q_sl = try q_bhsd.advanceBytes(ri * @as(usize, @intCast(q_bhsd.strides[2])) * 2);
-                            q_sl.shape[2] = 1;
-                            var k_sl = try k_bhsd.advanceBytes(ri * @as(usize, @intCast(k_bhsd.strides[2])) * 2);
-                            k_sl.shape[2] = 1;
-                            try qs.ops.copyStrided(dev, pcache, enc, q_sl, q_in_r);
-                            try qs.ops.copyStrided(dev, pcache, enc, k_sl, k_in_r);
-                            enc.memoryBarrierBuffers();
-                            try qs.ops.rope(dev, pcache, enc, q_in_r, q_out_r, rotary_dim, false, cfg.rope_theta, 1.0, pos_r, .mlx);
-                            try qs.ops.rope(dev, pcache, enc, k_in_r, k_out_r, rotary_dim, false, cfg.rope_theta, 1.0, pos_r, .mlx);
-                            enc.memoryBarrierBuffers();
-                            for (0..@as(usize, @intCast(hq))) |h_i| {
-                                const q_s_off = h_i * @as(usize, @intCast(hd)) * 2;
-                                const q_d_off = (h_i * @as(usize, @intCast(q_rot_v.strides[1])) + ri * @as(usize, @intCast(q_rot_v.strides[2]))) * 2;
-                                var qs_r = try qs.Tensor.initContiguous(q_out_r.mtlBuf(), q_out_r.byteOffset() + q_s_off, if (q_out_r.hostPtr()) |p| p + q_s_off else null, &.{ 1, @intCast(hd) }, .bfloat16);
-                                qs_r.owner = q_out_r.owner;
-                                var qd_r = try qs.Tensor.initContiguous(q_rot_v.mtlBuf(), q_rot_v.byteOffset() + q_d_off, if (q_rot_v.hostPtr()) |p| p + q_d_off else null, &.{ 1, @intCast(hd) }, .bfloat16);
-                                qd_r.owner = q_rot_v.owner;
-                                try qs.ops.copyStrided(dev, pcache, enc, qs_r, qd_r);
-                            }
-                            for (0..@as(usize, @intCast(hkv))) |h_i| {
-                                const k_s_off = h_i * @as(usize, @intCast(hd)) * 2;
-                                const k_d_off = (h_i * @as(usize, @intCast(cand_k.strides[1])) + ri * @as(usize, @intCast(cand_k.strides[2]))) * 2;
-                                var ks_r = try qs.Tensor.initContiguous(k_out_r.mtlBuf(), k_out_r.byteOffset() + k_s_off, if (k_out_r.hostPtr()) |p| p + k_s_off else null, &.{ 1, @intCast(hd) }, .bfloat16);
-                                ks_r.owner = k_out_r.owner;
-                                var kd_r = try qs.Tensor.initContiguous(cand_k.mtlBuf(), cand_k.byteOffset() + k_d_off, if (cand_k.hostPtr()) |p| p + k_d_off else null, &.{ 1, @intCast(hd) }, .bfloat16);
-                                kd_r.owner = cand_k.owner;
-                                try qs.ops.copyStrided(dev, pcache, enc, ks_r, kd_r);
-                            }
-                        }
-                    } else {
-                        try qs.ops.rope(dev, pcache, enc, viewBhsdFromMhd(attn_q_norm_t, m, @intCast(hq), @intCast(hd)), q_rot_v, rotary_dim, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos), .mlx);
-                        try qs.ops.rope(dev, pcache, enc, viewBhsdFromMhd(attn_k_norm_t, m, @intCast(hkv), @intCast(hd)), cand_k, rotary_dim, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos), .mlx);
-                    }
-                    try qs.ops.copyStrided(dev, pcache, enc, viewBhsdFromMhd(attn_v_raw_t, m, @intCast(hkv), @intCast(hd)), cand_v);
-                    telemetry.record(.kv_append);
-                    enc.memoryBarrierBuffers();
-                }
+                    break :blk_ang tmp_ang;
+                };
+                _ = try turbonax_qsa.encodeAttnPrepJoinedKrawIdxQ(dev, pcache, enc, .{
+                    .j_all = qkvi_buf,
+                    .qw = f.q_norm,
+                    .kw = f.k_norm,
+                    .iqw = f.idx_q_norm,
+                    .angles = ang,
+                    .oq = q_rot_v,
+                    .ok = cand_k,
+                    .ov = cand_v,
+                    .ok_raw = cand_kraw,
+                    .oq_idx = qsa_q_rot,
+                    .eps = cfg.rms_norm_eps,
+                });
+                telemetry.record(.kv_append);
+                enc.memoryBarrierBuffers();
 
                 const qsa_eff_len: u32 = if (is_branching_tree) (prep.verify_tree.?.max_depth + 1) else m_u32;
                 const qsa_total_kv_v: u32 = slot_state.kv_pos + qsa_eff_len;
@@ -4727,8 +4779,8 @@ pub fn encodeForwardStepIntoEncoder(
                 const nb_after_v: u32 = nb_cached + n_new_v;
                 const use_sparse_qsa_v = useSparseQsaForChunk(cfg.qsa.budget, qsa_blk_sz, qsa_total_kv_v, nb_after_v);
                 const block_topk_v: u32 = if (use_sparse_qsa_v) @min(@max(cfg.qsa.budget / qsa_blk_sz, 1), nb_after_v) else 0;
-                const use_sparse_verify = use_sparse_qsa_v and can_joined_prep and qsa_blk_sz == 4 and nb_cached > 0 and n_new_v <= 8;
-                if (use_sparse_verify) {
+                if (use_sparse_qsa_v) {
+                    if (nb_cached == 0 or n_new_v > 8) return error.VerifyUnsupported;
                     const nb_tot: u32 = nb_cached + n_new_v;
                     const scores_f32 = try scratch.allocTensor(&.{ 1, m, @intCast(nb_tot) }, .float32);
                     if (n_new_v == 0) {
@@ -4876,45 +4928,15 @@ pub fn encodeForwardStepIntoEncoder(
                 telemetry.record(.qsa_attn);
                 enc.memoryBarrierBuffers();
 
-                if (can_joined_prep and f.o_proj == .hint8 and lin_sc_attn.rot_bf16 != null) {
-                    const x_rot = lin_sc_attn.rot_bf16.?;
-                    _ = try turbonax_qsa.encodeAttnGateMulRot(dev, pcache, enc, .{
-                        .attn_out = attn_sdpa,
-                        .q_proj = qkvi_v_opt.?,
-                        .x_rot = x_rot,
-                    });
-                    enc.memoryBarrierBuffers();
-                    var o_cache: linear_dispatch.ActCache = .{ .x_rot_bf16 = x_rot };
-                    try linear_dispatch.encodeLinear(dev, pcache, enc, x_rot, f.o_proj, br_out, &o_cache, lin_sc_attn);
-                } else {
-                    const attn_mhd_t = attn_mhd.?;
-                    const attn_gated_t = attn_gated.?;
-                    try qs.ops.copyStrided(dev, pcache, enc, viewMhdFromBhsd(attn_sdpa, m, @intCast(hq), @intCast(hd)), attn_mhd_t);
-                    enc.memoryBarrierBuffers();
-                    const attn_2d = try viewAs(attn_mhd_t, &.{ m, q_tot }, .bfloat16);
-                    const gate_2d = try viewAs(attn_q_gate.?, &.{ m, q_tot }, .bfloat16);
-                    if (active_route == .oq4e and weights.sigtab_bf16 != null) {
-                        _ = try turbonax.nax_bf16.sigtab_gates.encodeSigmoidGateMul(dev, pcache, enc, .{
-                            .x = attn_2d,
-                            .gate = gate_2d,
-                            .sigtab = weights.sigtab_bf16.?,
-                            .y_out = attn_gated_t,
-                            .group_size = 1,
-                        });
-                        telemetry.record(.sigtab_gate);
-                    } else {
-                        const attn_sig_g_t = attn_sig_g.?;
-                        try qs.ops.sigmoid(dev, pcache, enc, gate_2d, attn_sig_g_t, .mlx);
-                        enc.memoryBarrierBuffers();
-                        try qs.ops.elemwiseBf16(dev, pcache, enc, attn_2d, attn_sig_g_t, attn_gated_t, .mul);
-                    }
-                    enc.memoryBarrierBuffers();
-                    var o_cache: linear_dispatch.ActCache = .{};
-                    try linear_dispatch.encodeLinear(dev, pcache, enc, attn_gated_t, f.o_proj, br_out, &o_cache, lin_sc_attn);
-                    if (active_route == .oq4e and m_u32 <= 16) {
-                        if (f.o_proj == .q4_g64) telemetry.record(.q4_row_inv) else if (f.o_proj == .affine) telemetry.record(.affine_small_m);
-                    }
-                }
+                const x_rot = lin_sc_attn.rot_bf16.?;
+                _ = try turbonax_qsa.encodeAttnGateMulRot(dev, pcache, enc, .{
+                    .attn_out = attn_sdpa,
+                    .q_proj = qkvi_buf,
+                    .x_rot = x_rot,
+                });
+                enc.memoryBarrierBuffers();
+                var o_cache: linear_dispatch.ActCache = .{ .x_rot_bf16 = x_rot };
+                try linear_dispatch.encodeLinear(dev, pcache, enc, x_rot, f.o_proj, br_out, &o_cache, lin_sc_attn);
                 enc.memoryBarrierBuffers();
                 full_idx += 1;
             } else {
@@ -7186,6 +7208,193 @@ test "forward_dataflow: shouldFlushLayerAsync covers M=1 decode pipelining and 2
     try testing.expect(!shouldFlushLayerAsync(.prefill, 32, 40, 3));
     try testing.expect(!shouldFlushLayerAsync(.tree_verify, 8, 40, 3));
     try testing.expect(!shouldFlushLayerAsync(.decode_batch, 8, 40, 3));
+}
+
+test "forward_dataflow: [verify-ready] V01-V06 single-owner verifyReady accepts HINT4L and refuses every failing TSV path" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    const dummyHint8 = struct {
+        fn make(n: i32, k: i32) model_weights.LinearTensor {
+            var wq: qs.Tensor = .{};
+            wq.ndim = 2;
+            wq.shape[0] = n;
+            wq.shape[1] = k;
+            wq.dtype = .int8;
+            var ws: qs.Tensor = .{};
+            ws.ndim = 2;
+            ws.shape[0] = n;
+            ws.shape[1] = @max(@divTrunc(k, 256), 1);
+            ws.dtype = .float32;
+            return .{ .hint8 = .{ .w_q = wq, .w_s = ws } };
+        }
+        fn makeBf16(n: i32, k: i32) model_weights.LinearTensor {
+            var t: qs.Tensor = .{};
+            t.ndim = 2;
+            t.shape[0] = n;
+            t.shape[1] = k;
+            t.dtype = .bfloat16;
+            return .{ .bf16 = t };
+        }
+    };
+
+    const base_cfg: config.Config = .{
+        .vocab_size = 248320,
+        .hidden_size = 2048,
+        .num_hidden_layers = 4,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .full_attention_interval = 4,
+        .gdn_state_f32 = false,
+        .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
+        .hint8 = .{ .enabled = true, .is_hint4l_experts = true, .block_size = 256, .hadamard = 256 },
+    };
+
+    const makeValidLayers = struct {
+        fn dummyHc() model_weights.HcTensorBlock {
+            const z: qs.Tensor = .{};
+            return .{
+                .hc_norm = z,
+                .down = dummyHint8.makeBf16(256, 8192),
+                .up = dummyHint8.makeBf16(8192, 256),
+            };
+        }
+        fn dummyMoe() model_weights.MoeTensorBlock {
+            const z: qs.Tensor = .{};
+            return .{
+                .router = dummyHint8.makeBf16(256, 2048),
+                .experts = .{ .bf16 = .{ .gu_w = z, .dn_w = z } },
+                .shared_gate = dummyHint8.makeBf16(512, 2048),
+                .shared_up = dummyHint8.makeBf16(512, 2048),
+                .shared_down = dummyHint8.makeBf16(2048, 512),
+                .shared_expert_gate = dummyHint8.makeBf16(1, 2048),
+            };
+        }
+        fn build(a: std.mem.Allocator) ![]model_weights.LayerTensors {
+            const z: qs.Tensor = .{};
+            const layers = try a.alloc(model_weights.LayerTensors, 4);
+            for (layers, 0..) |*lw, li| {
+                if (li < 3) {
+                    lw.* = .{
+                        .hc_attn = dummyHc(),
+                        .hc_mlp = dummyHc(),
+                        .attn = .{ .linear = .{
+                            .in_proj_qkv = dummyHint8.make(8192, 2048),
+                            .in_proj_z = dummyHint8.make(4096, 2048),
+                            .in_proj_a = dummyHint8.makeBf16(32, 2048),
+                            .in_proj_b = dummyHint8.makeBf16(32, 2048),
+                            .in_proj_qkvz = dummyHint8.make(12288, 2048),
+                            .in_proj_ab_t = .{ .raw = z },
+                            .out_proj = dummyHint8.make(2048, 4096),
+                            .conv1d_w = z,
+                            .a_log = z,
+                            .a_log_bf16 = z,
+                            .dt_bias = z,
+                            .norm_w = z,
+                        } },
+                        .moe = dummyMoe(),
+                    };
+                } else {
+                    lw.* = .{
+                        .hc_attn = dummyHc(),
+                        .hc_mlp = dummyHc(),
+                        .attn = .{ .full = .{
+                            .q_proj = dummyHint8.make(8192, 2048),
+                            .k_proj = dummyHint8.make(512, 2048),
+                            .v_proj = dummyHint8.make(512, 2048),
+                            .o_proj = dummyHint8.make(2048, 4096),
+                            .q_norm = z,
+                            .k_norm = z,
+                            .idx_qk = dummyHint8.make(640, 2048),
+                            .idx_q_norm = z,
+                            .idx_k_norm = z,
+                            .joined_qkvi = dummyHint8.make(9856, 2048),
+                        } },
+                        .moe = dummyMoe(),
+                    };
+                }
+            }
+            return layers;
+        }
+    };
+
+    const zt: qs.Tensor = .{};
+    var base_w: model_weights.LoadedQwen4Weights = .{
+        .allocator = alloc,
+        .prefix = "model",
+        .active_route = .hint8,
+        .embed_tokens = .{ .bf16 = zt },
+        .lm_head = dummyHint8.make(248320, 2048),
+        .final_mixer = makeValidLayers.dummyHc(),
+        .layers = try makeValidLayers.build(alloc),
+        .gdn_q_scale_bf16 = zt,
+        .gdn_k_scale_bf16 = zt,
+    };
+    defer alloc.free(base_w.layers);
+
+    // Baseline: shipped HINT4L pack is verify-ready.
+    try testing.expect(verifyReady(.hint8, base_cfg, &base_w) == .ready);
+
+    // V01: Pure HINT8 pack with F32 GDN state -> refused naming f32_gdn_state.
+    {
+        var cfg_v01 = base_cfg;
+        cfg_v01.gdn_state_f32 = true;
+        const r = verifyReady(.hint8, cfg_v01, &base_w);
+        try testing.expect(r == .unsupported);
+        try testing.expectEqual(VerifyRefusalKind.f32_gdn_state, r.unsupported.kind);
+    }
+
+    // V02 / V06: HINT4L with quantized in_proj_a/b (in_proj_ab_t == null) or non-hint8 out_proj -> refused naming layer 1.
+    {
+        var w_v02 = base_w;
+        const layers_v02 = try makeValidLayers.build(alloc);
+        defer alloc.free(layers_v02);
+        layers_v02[1].attn.linear.in_proj_ab_t = null;
+        w_v02.layers = layers_v02;
+        const r = verifyReady(.hint8, base_cfg, &w_v02);
+        try testing.expect(r == .unsupported);
+        try testing.expectEqual(VerifyRefusalKind.layer_gdn_not_verify_ready, r.unsupported.kind);
+        try testing.expectEqual(@as(?u32, 1), r.unsupported.layer);
+    }
+    {
+        var w_out = base_w;
+        const layers_out = try makeValidLayers.build(alloc);
+        defer alloc.free(layers_out);
+        layers_out[0].attn.linear.out_proj = dummyHint8.makeBf16(2048, 4096);
+        w_out.layers = layers_out;
+        const r = verifyReady(.hint8, base_cfg, &w_out);
+        try testing.expect(r == .unsupported);
+        try testing.expectEqual(VerifyRefusalKind.layer_gdn_not_verify_ready, r.unsupported.kind);
+        try testing.expectEqual(@as(?u32, 0), r.unsupported.layer);
+    }
+
+    // V03 / V04: route oq4e -> refused naming unsupported_route.
+    {
+        const r = verifyReady(.oq4e, base_cfg, &base_w);
+        try testing.expect(r == .unsupported);
+        try testing.expectEqual(VerifyRefusalKind.unsupported_route, r.unsupported.kind);
+    }
+
+    // V05: HINT8 with unjoined Q/K/V (joined_qkvi == null) or non-16x256 geometry -> refused.
+    {
+        var w_v05 = base_w;
+        const layers_v05 = try makeValidLayers.build(alloc);
+        defer alloc.free(layers_v05);
+        layers_v05[3].attn.full.joined_qkvi = null;
+        w_v05.layers = layers_v05;
+        const r = verifyReady(.hint8, base_cfg, &w_v05);
+        try testing.expect(r == .unsupported);
+        try testing.expectEqual(VerifyRefusalKind.layer_full_attn_not_verify_ready, r.unsupported.kind);
+        try testing.expectEqual(@as(?u32, 3), r.unsupported.layer);
+    }
+    {
+        var cfg_v05g = base_cfg;
+        cfg_v05g.head_dim = 128;
+        const r = verifyReady(.hint8, cfg_v05g, &base_w);
+        try testing.expect(r == .unsupported);
+        try testing.expectEqual(VerifyRefusalKind.unsupported_full_attn_geometry, r.unsupported.kind);
+    }
 }
 
 test "forward_dataflow: compiles cleanly against quicksilver ops, turbonax, and qwen4_model" {
