@@ -271,7 +271,7 @@ const QueuedReq = struct {
     running: bool = false,
 };
 
-const Qwen4EngineRuntime = struct {
+pub const Qwen4EngineRuntime = struct {
     allocator: std.mem.Allocator,
     model_handle: *anyopaque,
     model_info: vtable_mod.QsModelInfo,
@@ -801,16 +801,140 @@ const Qwen4EngineRuntime = struct {
         return .{ .sparse = .{ .items = scratch.cands.items[0..keep], .total_w = sample_sum } };
     }
 
+    const MAX_GPU_TOPK: u32 = 64;
+
+    fn usesGpuTopK(sampling: Sampling, vocab_size: u32) bool {
+        return sampling.temperature > 0.0 and
+            sampling.top_k >= 1 and
+            sampling.top_k <= MAX_GPU_TOPK and
+            sampling.top_k < vocab_size and
+            sampling.min_p < 1.0 and
+            noSamplingPenalties(sampling);
+    }
+
+    /// Exact filtered per-row target distribution built directly from GPU-sorted Top-K pairs
+    /// (`k_req in 1..64`, `k_req < vocab_size`). Uses identical `f64` math, `min_p` cutoff,
+    /// summation order, and `top_p` cutoff to `buildFilteredRowDist`, guaranteeing 0-ULP bit-equal
+    /// token selection on all finite logits.
+    pub fn buildFilteredRowDistFromTopK(
+        allocator: std.mem.Allocator,
+        scratch: *SamplerScratch,
+        vals: []const f32,
+        ids: []const i32,
+        sampling: Sampling,
+    ) FilteredRowDist {
+        const k = @min(vals.len, ids.len);
+        if (k == 0) return .{ .greedy = 0 };
+        if (ids[0] < 0 or ids[0] == std.math.maxInt(i32)) return .{ .greedy = 0 };
+        const max_v = vals[0];
+        const best_i: u32 = @intCast(ids[0]);
+        if (std.math.isNan(max_v) or max_v == -std.math.inf(f32)) return .{ .greedy = 0 };
+        if (sampling.temperature <= 0.0 or sampling.top_k == 1 or sampling.min_p >= 1.0 or std.math.isPositiveInf(max_v)) {
+            return .{ .greedy = best_i };
+        }
+
+        const inv_t: f32 = 1.0 / sampling.temperature;
+        const has_top_p = sampling.top_p > 0.0 and sampling.top_p < 1.0;
+        const has_min_p = sampling.min_p > 0.0 and sampling.min_p < 1.0;
+        const min_scaled: f64 = if (has_min_p) @max(-40.0, @log(@as(f64, sampling.min_p))) else -40.0;
+
+        scratch.cands.clearRetainingCapacity();
+        for (0..k) |idx| {
+            const raw_id = ids[idx];
+            if (raw_id < 0 or raw_id == std.math.maxInt(i32)) break;
+            const v = vals[idx];
+            if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
+            const tok: u32 = @intCast(raw_id);
+            const scaled = @as(f64, (v - max_v) * inv_t);
+            const is_best = (tok == best_i);
+            if (scaled < min_scaled and !is_best) continue;
+            scratch.cands.append(allocator, .{
+                .tok = tok,
+                .logit = v,
+                .weight = @exp(scaled),
+            }) catch return .{ .greedy = best_i };
+        }
+        if (scratch.cands.items.len <= 1) return .{ .greedy = best_i };
+
+        const keep_k: usize = @min(scratch.cands.items.len, @as(usize, @intCast(sampling.top_k)));
+        if (keep_k == 0) return .{ .greedy = best_i };
+
+        var total_w: f64 = 0.0;
+        for (scratch.cands.items[0..keep_k]) |c| total_w += c.weight;
+        if (total_w <= 0.0) return .{ .greedy = scratch.cands.items[0].tok };
+
+        var keep = keep_k;
+        var sample_sum: f64 = total_w;
+        if (has_top_p) {
+            const thresh: f64 = @as(f64, sampling.top_p) * total_w;
+            var cum: f64 = 0.0;
+            var p_keep: usize = 0;
+            for (scratch.cands.items[0..keep], 0..) |c, idx| {
+                cum += c.weight;
+                p_keep = idx + 1;
+                if (cum >= thresh) break;
+            }
+            keep = @max(p_keep, 1);
+            sample_sum = cum;
+        }
+        return .{ .sparse = .{ .items = scratch.cands.items[0..keep], .total_w = sample_sum } };
+    }
+
+    pub fn sampleNextTokenTopKWithScratch(
+        allocator: std.mem.Allocator,
+        scratch: *SamplerScratch,
+        vals: []const f32,
+        ids: []const i32,
+        sampling: Sampling,
+        rng: *std.Random.DefaultPrng,
+    ) u32 {
+        const dist = buildFilteredRowDistFromTopK(allocator, scratch, vals, ids, sampling);
+        return dist.sampleResidual(&.{}, 1.0, rng.random().float(f64));
+    }
+
+    pub const RowLogitSource = union(enum) {
+        full: []const vtable_mod.QsLogitsView,
+        topk: struct {
+            k: usize,
+            vals: []const f32,
+            ids: []const i32,
+        },
+    };
+
     /// Exact unbiased lazy tree-walk speculative verifier (Leviathan 2023 / SpecInfer Alg. 1
     /// for `.point_mass` deterministic DFlash2 candidate trees, matching `quickdraft` ABI v3
     /// `verifyStochasticFullVocab(..., .point_mass, ...)`).
-    /// Lazily computes `buildFilteredRowDist` ONLY for visited nodes along the accepted path;
+    /// Lazily builds `FilteredRowDist` ONLY for visited nodes along the accepted path;
     /// rejected branches are never filtered. Zero per-rejection vocab rescaling.
-    fn verifyTreeStochasticLazy(
+    pub fn verifyTreeStochasticLazy(
         allocator: std.mem.Allocator,
         scratch: *SamplerScratch,
         packed_round: *const spec_decode.PackedRound,
         row_logits: []const vtable_mod.QsLogitsView,
+        sampling: Sampling,
+        request_seed: u64,
+        eos_tokens: []const u32,
+        max_emit_tokens: ?usize,
+        bias_mutant_delta: f64,
+    ) spec_decode.VerifiedRound {
+        return verifyTreeStochasticLazyFromSource(
+            allocator,
+            scratch,
+            packed_round,
+            .{ .full = row_logits },
+            sampling,
+            request_seed,
+            eos_tokens,
+            max_emit_tokens,
+            bias_mutant_delta,
+        );
+    }
+
+    pub fn verifyTreeStochasticLazyFromSource(
+        allocator: std.mem.Allocator,
+        scratch: *SamplerScratch,
+        packed_round: *const spec_decode.PackedRound,
+        source: RowLogitSource,
         sampling: Sampling,
         request_seed: u64,
         eos_tokens: []const u32,
@@ -833,12 +957,26 @@ const Qwen4EngineRuntime = struct {
 
         if (max_emit_tokens == null or max_emit_tokens.? > 0) {
             while (true) {
-                const view = row_logits[cur];
-                const raw_slice: []const f32 = if (view.ptr != null and view.len > 0)
-                    @as([*]const f32, @ptrCast(@alignCast(view.ptr.?)))[0..@intCast(view.len)]
-                else
-                    &.{};
-                const dist = buildFilteredRowDist(allocator, scratch, raw_slice, sampling);
+                const dist = switch (source) {
+                    .full => |rows| blk_f: {
+                        const view = rows[cur];
+                        const raw_slice: []const f32 = if (view.ptr != null and view.len > 0)
+                            @as([*]const f32, @ptrCast(@alignCast(view.ptr.?)))[0..@intCast(view.len)]
+                        else
+                            &.{};
+                        break :blk_f buildFilteredRowDist(allocator, scratch, raw_slice, sampling);
+                    },
+                    .topk => |tk| blk_t: {
+                        const base = @as(usize, cur) * tk.k;
+                        break :blk_t buildFilteredRowDistFromTopK(
+                            allocator,
+                            scratch,
+                            tk.vals[base .. base + tk.k],
+                            tk.ids[base .. base + tk.k],
+                            sampling,
+                        );
+                    },
+                };
 
                 var rejected: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
                 var n_rej: usize = 0;
@@ -987,7 +1125,7 @@ const Qwen4EngineRuntime = struct {
         return sampleNextTokenSliceWithScratch(allocator, &scratch, raw_logits, sampling, rng);
     }
 
-    fn sampleNextTokenSliceWithScratch(
+    pub fn sampleNextTokenSliceWithScratch(
         allocator: std.mem.Allocator,
         scratch: *SamplerScratch,
         raw_logits: []const f32,
@@ -1209,6 +1347,7 @@ const Qwen4EngineRuntime = struct {
                     const use_chained_greedy = isPureGreedy(req.sampling);
                     const use_selector_tree = noSamplingPenalties(req.sampling) and has_df2_tree;
                     const is_stochastic_spec = use_selector_tree and !use_chained_greedy;
+                    const use_gpu_topk_spec = is_stochastic_spec and usesGpuTopK(req.sampling, self.model_info.vocab_size);
                     var next_tree_opt: ?spec_tree.SpecTree = null;
                     while (emitted < req.max_tokens) {
                         if (req.cancelled.load(.acquire)) {
@@ -1251,6 +1390,8 @@ const Qwen4EngineRuntime = struct {
                         var cur_tree: spec_tree.SpecTree = undefined;
                         var has_cur_tree = false;
                         var stoch_v_logits: [spec_decode.MAX_VERIFY_TOKENS]vtable_mod.QsLogitsView = @splat(.{});
+                        var stoch_topk_vals: [spec_decode.MAX_VERIFY_TOKENS * MAX_GPU_TOPK]f32 = undefined;
+                        var stoch_topk_ids: [spec_decode.MAX_VERIFY_TOKENS * MAX_GPU_TOPK]i32 = undefined;
 
                         if (use_selector_tree) {
                             // Branching-tree DFlash2 selector path:
@@ -1315,7 +1456,16 @@ const Qwen4EngineRuntime = struct {
                                 return;
                             };
                             const t_vr0 = nowNs();
-                            const vv = if (is_stochastic_spec)
+                            const vv = if (use_gpu_topk_spec)
+                                vtable_mod.verifySpeculativeTreeTopK(
+                                    self.model_handle,
+                                    slot,
+                                    &cur_tree,
+                                    req.sampling.top_k,
+                                    &stoch_topk_vals,
+                                    &stoch_topk_ids,
+                                )
+                            else if (is_stochastic_spec)
                                 vtable_mod.verifySpeculativeTreeLogits(
                                     self.model_handle,
                                     slot,
@@ -1487,11 +1637,20 @@ const Qwen4EngineRuntime = struct {
                         }
                         const verdict = if (is_stochastic_spec) blk_sv: {
                             const t_sv0 = nowNs();
-                            const v = verifyTreeStochasticLazy(
+                            const src: RowLogitSource = if (use_gpu_topk_spec) .{
+                                .topk = .{
+                                    .k = @intCast(req.sampling.top_k),
+                                    .vals = stoch_topk_vals[0 .. packed_round.len * @as(usize, req.sampling.top_k)],
+                                    .ids = stoch_topk_ids[0 .. packed_round.len * @as(usize, req.sampling.top_k)],
+                                },
+                            } else .{
+                                .full = stoch_v_logits[0..packed_round.len],
+                            };
+                            const v = verifyTreeStochasticLazyFromSource(
                                 self.allocator,
                                 &self.sampler_scratch,
                                 &packed_round,
-                                stoch_v_logits[0..packed_round.len],
+                                src,
                                 req.sampling,
                                 req_seed,
                                 eos_all[0..n_eos],
@@ -1721,27 +1880,59 @@ const Qwen4EngineRuntime = struct {
                     break;
                 }
 
-                const slots = [_]u32{slot};
-                const toks = [_]u32{next_tok};
-                var d_logits = [_]vtable_mod.QsLogitsView{.{}};
-                const t_dg0 = nowNs();
-                const dv = vtable_mod.vtable.decode_step(
-                    self.model_handle,
-                    Span(u32).of(&slots),
-                    Span(u32).of(&toks),
-                    &d_logits,
-                );
-                plain_dec_gpu_ns += nowNs() -| t_dg0;
-                if (!dv.isOk()) {
-                    const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = dv };
-                    _ = req.sink.event(req.sink.ctx, req.id, &ev);
-                    return;
+                if (usesGpuTopK(req.sampling, self.model_info.vocab_size)) {
+                    var tk_vals: [MAX_GPU_TOPK]f32 = undefined;
+                    var tk_ids: [MAX_GPU_TOPK]i32 = undefined;
+                    const k_req = req.sampling.top_k;
+                    const t_dg0 = nowNs();
+                    const dv = vtable_mod.decodeStepTopK(
+                        self.model_handle,
+                        slot,
+                        next_tok,
+                        k_req,
+                        tk_vals[0..k_req],
+                        tk_ids[0..k_req],
+                    );
+                    plain_dec_gpu_ns += nowNs() -| t_dg0;
+                    if (!dv.isOk()) {
+                        const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = dv };
+                        _ = req.sink.event(req.sink.ctx, req.id, &ev);
+                        return;
+                    }
+                    const t_sc0 = nowNs();
+                    next_tok = sampleNextTokenTopKWithScratch(
+                        self.allocator,
+                        &self.sampler_scratch,
+                        tk_vals[0..k_req],
+                        tk_ids[0..k_req],
+                        req.sampling,
+                        &rng,
+                    );
+                    plain_sample_cpu_ns += nowNs() -| t_sc0;
+                    plain_steps += 1;
+                } else {
+                    const slots = [_]u32{slot};
+                    const toks = [_]u32{next_tok};
+                    var d_logits = [_]vtable_mod.QsLogitsView{.{}};
+                    const t_dg0 = nowNs();
+                    const dv = vtable_mod.vtable.decode_step(
+                        self.model_handle,
+                        Span(u32).of(&slots),
+                        Span(u32).of(&toks),
+                        &d_logits,
+                    );
+                    plain_dec_gpu_ns += nowNs() -| t_dg0;
+                    if (!dv.isOk()) {
+                        const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = dv };
+                        _ = req.sink.event(req.sink.ctx, req.id, &ev);
+                        return;
+                    }
+                    cur_logits = d_logits[0];
+                    const t_sc0 = nowNs();
+                    next_tok = self.sampleNextToken(cur_logits, req.sampling, &rng);
+                    plain_sample_cpu_ns += nowNs() -| t_sc0;
+                    plain_steps += 1;
                 }
-                cur_logits = d_logits[0];
-                const t_sc0 = nowNs();
-                next_tok = self.sampleNextToken(cur_logits, req.sampling, &rng);
-                plain_sample_cpu_ns += nowNs() -| t_sc0;
-                plain_steps += 1;
             }
             if (plain_steps > 0 and req.sampling.temperature > 0.0) {
                 const d_s: f64 = @floatFromInt(plain_steps);

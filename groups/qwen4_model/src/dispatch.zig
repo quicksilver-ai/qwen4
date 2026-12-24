@@ -1296,6 +1296,103 @@ pub fn encodeArgmaxFiniteF32(
     return .{ .grid = grid2, .tg = tg2, .max_tg_threads = @min(r1.max_tg_threads, pso2.max_tg_threads) };
 }
 
+// ── 12b. Two-Stage Deterministic F32 Top-K (K <= 64) + Non-Finite Detector ──
+
+pub const MAX_GPU_TOPK: u32 = 64;
+
+pub const TopKFiniteF32Spec = struct {
+    /// Input logits `[M, V]` float32 (`M >= 1`, `V >= 1`).
+    logits: qs.Tensor,
+    /// Scratch partial top-K values `[>= M, 64 * k_req]` (or 1D `>= M * 64 * k_req`) float32.
+    part_val: qs.Tensor,
+    /// Scratch partial top-K indices `[>= M, 64 * k_req]` (or 1D `>= M * 64 * k_req`) int32.
+    part_idx: qs.Tensor,
+    /// Output sorted top-K values `[>= M, k_req]` (or 1D `>= M * k_req`) float32.
+    out_val: qs.Tensor,
+    /// Output sorted top-K indices `[>= M, k_req]` (or 1D `>= M * k_req`) int32.
+    out_idx: qs.Tensor,
+    /// Monotone non-finite flag `[>= 1]` uint32 (set to `1u` on any NaN / +/-Inf; never cleared).
+    nonfinite_flag: qs.Tensor,
+    /// Requested top-K count (`1..64`).
+    k_req: u32,
+};
+
+pub fn encodeTopKFiniteF32(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: TopKFiniteF32Spec,
+) DispatchError!DispatchResult {
+    if (spec.k_req == 0 or spec.k_req > MAX_GPU_TOPK) return error.InvalidShape;
+    if (spec.logits.dtype != .float32 or spec.part_val.dtype != .float32 or
+        spec.part_idx.dtype != .int32 or spec.out_val.dtype != .float32 or
+        spec.out_idx.dtype != .int32 or spec.nonfinite_flag.dtype != .uint32)
+        return error.InvalidDType;
+    if (!isRowContiguous(spec.logits) or !isRowContiguous(spec.part_val) or
+        !isRowContiguous(spec.part_idx) or !isRowContiguous(spec.out_val) or
+        !isRowContiguous(spec.out_idx) or !isRowContiguous(spec.nonfinite_flag))
+        return error.InvalidShape;
+    if (spec.logits.ndim != 2) return error.InvalidShape;
+
+    const m_i32 = spec.logits.shape[0];
+    const v_i32 = spec.logits.shape[1];
+    if (m_i32 <= 0 or v_i32 <= 0) return error.InvalidShape;
+    const m_rows: u32 = @intCast(m_i32);
+    const vocab: u32 = @intCast(v_i32);
+    const part_need = @as(u64, m_rows) * 64 * @as(u64, spec.k_req);
+    const out_need = @as(u64, m_rows) * @as(u64, spec.k_req);
+    if (spec.part_val.elemCount() < part_need or spec.part_idx.elemCount() < part_need) return error.InvalidShape;
+    if (spec.out_val.elemCount() < out_need or spec.out_idx.elemCount() < out_need) return error.InvalidShape;
+    if (spec.nonfinite_flag.elemCount() < 1) return error.InvalidShape;
+
+    const root1 = graphs.graph_qwen4_topk_finite_f32_stage1.single;
+    const pso1 = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_topk_finite_f32_stage1_metal_fn,
+        .msl_source = fusion_gen.qwen4_topk_finite_f32_stage1_metal_msl,
+        .math_mode = fusion_gen.qwen4_topk_finite_f32_stage1_metal_math_mode,
+    });
+    if (pso1.max_tg_threads < 256) return error.OccupancyFloorViolated;
+    const p1: graphs.TopKFiniteF32Stage1Params = .{
+        .m_rows = m_rows,
+        .vocab = vocab,
+        .k_req = spec.k_req,
+    };
+    const grid1 = [3]u32{ 64, m_rows, 1 };
+    const tg1 = [3]u32{ 256, 1, 1 };
+    enc.setPipeline(pso1);
+    try enc.setTensorReadOnly(spec.logits, comptime bufSlot(root1, "logits"));
+    try enc.setTensor(spec.part_val, comptime bufSlot(root1, "part_val"));
+    try enc.setTensor(spec.part_idx, comptime bufSlot(root1, "part_idx"));
+    try enc.setTensor(spec.nonfinite_flag, comptime bufSlot(root1, "nonfinite_flag"));
+    try enc.setValue(graphs.TopKFiniteF32Stage1Params, &p1, comptime paramsSlot(root1));
+    try dispatchWithHook(enc, root1.map.id, grid1, tg1);
+
+    enc.memoryBarrierBuffers();
+
+    const root2 = graphs.graph_qwen4_topk_finite_f32_stage2.single;
+    const pso2 = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_topk_finite_f32_stage2_metal_fn,
+        .msl_source = fusion_gen.qwen4_topk_finite_f32_stage2_metal_msl,
+        .math_mode = fusion_gen.qwen4_topk_finite_f32_stage2_metal_math_mode,
+    });
+    if (pso2.max_tg_threads < 256) return error.OccupancyFloorViolated;
+    const p2: graphs.TopKFiniteF32Stage2Params = .{
+        .m_rows = m_rows,
+        .k_req = spec.k_req,
+    };
+    const grid2 = [3]u32{ m_rows, 1, 1 };
+    const tg2 = [3]u32{ 256, 1, 1 };
+    enc.setPipeline(pso2);
+    try enc.setTensorReadOnly(spec.part_val, comptime bufSlot(root2, "part_val"));
+    try enc.setTensorReadOnly(spec.part_idx, comptime bufSlot(root2, "part_idx"));
+    try enc.setTensor(spec.out_val, comptime bufSlot(root2, "out_val"));
+    try enc.setTensor(spec.out_idx, comptime bufSlot(root2, "out_idx"));
+    try enc.setValue(graphs.TopKFiniteF32Stage2Params, &p2, comptime paramsSlot(root2));
+    try dispatchWithHook(enc, root2.map.id, grid2, tg2);
+
+    return .{ .grid = grid2, .tg = tg2, .max_tg_threads = @min(pso1.max_tg_threads, pso2.max_tg_threads) };
+}
+
 // ── 13. M=1 HINT8 MoE Decode (Stage 1 & Stage 2 Weighted Sum + Shared) ──────
 
 pub const Hint8MoeDecodeS1Spec = struct {

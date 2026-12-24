@@ -9180,3 +9180,375 @@ test "qwen4 oQ4e mixed-format affine live GPU E2E (Q6-G64 embed+lm_head, Q8-G64 
     try std.testing.expectEqual(rt_before, post_ctx.dev.runtimeCompileCount());
     std.debug.print("[oq4e-mixed-e2e] PASS (Q6-G64 embed+lm_head, Q8-G64 attn/GDN, Q8-G128 shared, Q4-G64 experts, M=64/1/4 2x bit-exact, rt_jit=0, metrics={s})\n", .{metrics.slice()});
 }
+
+test "qwen4_model GPU 0-ULP parity & sampler bit-equality: encodeTopKFiniteF32 (M=1..12, V=248320, k=1/20/64, ties, min_p, +/-Inf & qNaN)" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const vocab: usize = 248320;
+    const max_m: usize = 12;
+    const max_k: usize = 64;
+
+    const logits12 = try arena.allocTensor(&.{ @intCast(max_m), @intCast(vocab) }, .float32);
+    const part_val = try arena.allocTensor(&.{ @intCast(max_m), 64 * @as(i32, @intCast(max_k)) }, .float32);
+    const part_idx = try arena.allocTensor(&.{ @intCast(max_m), 64 * @as(i32, @intCast(max_k)) }, .int32);
+    const out_val = try arena.allocTensor(&.{ @intCast(max_m), @intCast(max_k) }, .float32);
+    const out_idx = try arena.allocTensor(&.{ @intCast(max_m), @intCast(max_k) }, .int32);
+    const nf_flag = try arena.allocTensor(&.{1}, .uint32);
+
+    const Pair = struct {
+        v: f32,
+        i: i32,
+        fn better(_: void, a: @This(), b: @This()) bool {
+            if (a.v != b.v) return a.v > b.v;
+            return a.i < b.i;
+        }
+    };
+
+    const cpuTopK = struct {
+        fn run(row: []const f32, k: usize, out_pairs: []Pair) void {
+            var n_kept: usize = 0;
+            for (row, 0..) |v, idx| {
+                if (!std.math.isFinite(v)) continue;
+                const cand: Pair = .{ .v = v, .i = @intCast(idx) };
+                if (n_kept < k) {
+                    out_pairs[n_kept] = cand;
+                    n_kept += 1;
+                    var j = n_kept - 1;
+                    while (j > 0 and Pair.better({}, out_pairs[j], out_pairs[j - 1])) : (j -= 1) {
+                        const tmp = out_pairs[j - 1];
+                        out_pairs[j - 1] = out_pairs[j];
+                        out_pairs[j] = tmp;
+                    }
+                } else if (Pair.better({}, cand, out_pairs[k - 1])) {
+                    out_pairs[k - 1] = cand;
+                    var j = k - 1;
+                    while (j > 0 and Pair.better({}, out_pairs[j], out_pairs[j - 1])) : (j -= 1) {
+                        const tmp = out_pairs[j - 1];
+                        out_pairs[j - 1] = out_pairs[j];
+                        out_pairs[j] = tmp;
+                    }
+                }
+            }
+            while (n_kept < k) : (n_kept += 1) {
+                out_pairs[n_kept] = .{ .v = -std.math.inf(f32), .i = std.math.maxInt(i32) };
+            }
+        }
+    }.run;
+
+    // Construct realistic + adversarial logit patterns across all 12 rows:
+    // - Row 0: realistic peaky LLM logits with explicit distant multi-way ties & ties across k=20/64 boundaries
+    // - Row 1: all-equal 0.0 / -0.0 tie across all 248,320 tokens (must pick 0..k-1!)
+    // - Row 2: strictly increasing (worst-case reverse order: must pick vocab-1 down to vocab-k!)
+    // - Rows 3..11: realistic random LLM logits with distinct top clusters + injected boundary ties
+    var rng = std.Random.DefaultPrng.init(0x709C_1642);
+    const r = rng.random();
+    const lp = logits12.hostSlice(f32).?;
+    for (0..max_m) |row| {
+        const rs = lp[row * vocab .. (row + 1) * vocab];
+        if (row == 1) {
+            for (rs, 0..) |*v, i| v.* = if ((i & 1) == 0) 0.0 else -0.0;
+        } else if (row == 2) {
+            for (rs, 0..) |*v, i| v.* = -10.0 + @as(f32, @floatFromInt(i)) * 1.0e-4;
+        } else {
+            for (rs) |*v| v.* = (r.float(f32) * 2.0 - 1.0) * 6.0;
+            // Realistic peaky top ~80 tokens around 10..15 with explicit ties.
+            for (0..80) |t| {
+                const pos = (t * 3083 + row * 977 + 13) % vocab;
+                rs[pos] = 15.0 - @as(f32, @floatFromInt(t / 3)) * 0.125;
+            }
+            // Explicit ties across distant blocks at top-1 and at k=20/k=64 boundary.
+            rs[17 + row] = 16.5;
+            rs[200017 + row] = 16.5;
+            rs[5] = 14.25;
+            rs[16384] = 14.25;
+            rs[16385] = 14.25;
+            rs[vocab - 1] = 14.25;
+        }
+    }
+
+    // 1. Negative contract tests: k_req == 0 and k_req == 65 MUST fail closed.
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try std.testing.expectError(error.InvalidShape, qwen4_model.dispatch.encodeTopKFiniteF32(ctx.dev, &ctx.pipelines, &enc, .{
+            .logits = logits12,
+            .part_val = part_val,
+            .part_idx = part_idx,
+            .out_val = out_val,
+            .out_idx = out_idx,
+            .nonfinite_flag = nf_flag,
+            .k_req = 0,
+        }));
+        try std.testing.expectError(error.InvalidShape, qwen4_model.dispatch.encodeTopKFiniteF32(ctx.dev, &ctx.pipelines, &enc, .{
+            .logits = logits12,
+            .part_val = part_val,
+            .part_idx = part_idx,
+            .out_val = out_val,
+            .out_idx = out_idx,
+            .nonfinite_flag = nf_flag,
+            .k_req = 65,
+        }));
+        enc.end();
+        cb.release();
+    }
+
+    // 2. Exact 0-ULP GPU Top-K parity against CPU full sort for EVERY row count M=1..12 and k in {1, 20, 64}.
+    var ref_pairs: [max_m * max_k]Pair = undefined;
+    for (0..max_m) |row| {
+        cpuTopK(lp[row * vocab .. (row + 1) * vocab], max_k, ref_pairs[row * max_k .. (row + 1) * max_k]);
+    }
+
+    const ks = [_]u32{ 1, 20, 64 };
+    for (ks) |k_req| {
+        const ku: usize = @intCast(k_req);
+        for (1..max_m + 1) |m_rows| {
+            var lm = try qs.Tensor.initContiguous(logits12.mtlBuf(), logits12.byteOffset(), logits12.hostPtr(), &.{ @intCast(m_rows), @intCast(vocab) }, .float32);
+            lm.owner = logits12.owner;
+            var pv = try qs.Tensor.initContiguous(part_val.mtlBuf(), part_val.byteOffset(), part_val.hostPtr(), &.{ @intCast(m_rows), @intCast(64 * ku) }, .float32);
+            pv.owner = part_val.owner;
+            var pi = try qs.Tensor.initContiguous(part_idx.mtlBuf(), part_idx.byteOffset(), part_idx.hostPtr(), &.{ @intCast(m_rows), @intCast(64 * ku) }, .int32);
+            pi.owner = part_idx.owner;
+            var ov = try qs.Tensor.initContiguous(out_val.mtlBuf(), out_val.byteOffset(), out_val.hostPtr(), &.{ @intCast(m_rows), @intCast(ku) }, .float32);
+            ov.owner = out_val.owner;
+            var oi = try qs.Tensor.initContiguous(out_idx.mtlBuf(), out_idx.byteOffset(), out_idx.hostPtr(), &.{ @intCast(m_rows), @intCast(ku) }, .int32);
+            oi.owner = out_idx.owner;
+
+            @memset(ov.hostSlice(f32).?, -999.0);
+            @memset(oi.hostSlice(i32).?, -999);
+            nf_flag.hostSlice(u32).?[0] = 0;
+
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            _ = try qwen4_model.dispatch.encodeTopKFiniteF32(ctx.dev, &ctx.pipelines, &enc, .{
+                .logits = lm,
+                .part_val = pv,
+                .part_idx = pi,
+                .out_val = ov,
+                .out_idx = oi,
+                .nonfinite_flag = nf_flag,
+                .k_req = k_req,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            try std.testing.expectEqual(@as(u32, 0), nf_flag.hostSlice(u32).?[0]);
+            const gv = ov.hostSlice(f32).?;
+            const gi = oi.hostSlice(i32).?;
+            for (0..m_rows) |row| {
+                for (0..ku) |j| {
+                    const exp = ref_pairs[row * max_k + j];
+                    try std.testing.expectEqual(exp.i, gi[row * ku + j]);
+                    try std.testing.expectEqual(@as(u32, @bitCast(exp.v)), @as(u32, @bitCast(gv[row * ku + j])));
+                }
+            }
+        }
+    }
+
+    // 3. End-to-end old CPU path vs new GPU Top-K path bit-equality for BOTH plain M=1 sampling
+    //    AND speculative branching-tree verify (M=1..12), across k=1/20/64, T=0.7/1.0, top_p=0.9/1.0, min_p=0/0.05/0.25.
+    const Sampling = qwen4.engine_entry.Sampling;
+    const RT = qwen4.engine_entry.Qwen4EngineRuntime;
+    var cpu_scratch: RT.SamplerScratch = .{};
+    defer cpu_scratch.deinit(alloc);
+    var gpu_scratch: RT.SamplerScratch = .{};
+    defer gpu_scratch.deinit(alloc);
+
+    const configs = [_]Sampling{
+        .{ .temperature = 0.7, .top_p = 0.9, .top_k = 1, .min_p = 0.0 },
+        .{ .temperature = 0.7, .top_p = 0.9, .top_k = 20, .min_p = 0.0 },
+        .{ .temperature = 0.7, .top_p = 0.9, .top_k = 20, .min_p = 0.05 },
+        .{ .temperature = 0.7, .top_p = 0.9, .top_k = 20, .min_p = 0.25 },
+        .{ .temperature = 0.7, .top_p = 1.0, .top_k = 20, .min_p = 0.0 },
+        .{ .temperature = 1.0, .top_p = 0.9, .top_k = 64, .min_p = 0.0 },
+        .{ .temperature = 1.0, .top_p = 0.9, .top_k = 64, .min_p = 0.08 },
+        .{ .temperature = 1.0, .top_p = 1.0, .top_k = 64, .min_p = 0.0 },
+    };
+
+    for (configs) |samp| {
+        const k_req = samp.top_k;
+        const ku: usize = @intCast(k_req);
+        var pv = try qs.Tensor.initContiguous(part_val.mtlBuf(), part_val.byteOffset(), part_val.hostPtr(), &.{ @intCast(max_m), @intCast(64 * ku) }, .float32);
+        pv.owner = part_val.owner;
+        var pi = try qs.Tensor.initContiguous(part_idx.mtlBuf(), part_idx.byteOffset(), part_idx.hostPtr(), &.{ @intCast(max_m), @intCast(64 * ku) }, .int32);
+        pi.owner = part_idx.owner;
+        var ov = try qs.Tensor.initContiguous(out_val.mtlBuf(), out_val.byteOffset(), out_val.hostPtr(), &.{ @intCast(max_m), @intCast(ku) }, .float32);
+        ov.owner = out_val.owner;
+        var oi = try qs.Tensor.initContiguous(out_idx.mtlBuf(), out_idx.byteOffset(), out_idx.hostPtr(), &.{ @intCast(max_m), @intCast(ku) }, .int32);
+        oi.owner = out_idx.owner;
+        nf_flag.hostSlice(u32).?[0] = 0;
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try qwen4_model.dispatch.encodeTopKFiniteF32(ctx.dev, &ctx.pipelines, &enc, .{
+            .logits = logits12,
+            .part_val = pv,
+            .part_idx = pi,
+            .out_val = ov,
+            .out_idx = oi,
+            .nonfinite_flag = nf_flag,
+            .k_req = k_req,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+        try std.testing.expectEqual(@as(u32, 0), nf_flag.hostSlice(u32).?[0]);
+
+        const gv = ov.hostSlice(f32).?;
+        const gi = oi.hostSlice(i32).?;
+
+        // 3a. Plain M=1 sampling across every row (0..11) and 2 seeds.
+        for (0..max_m) |row| {
+            const full_row = lp[row * vocab .. (row + 1) * vocab];
+            const tk_v = gv[row * ku .. (row + 1) * ku];
+            const tk_i = gi[row * ku .. (row + 1) * ku];
+            for (0..2) |seed_i| {
+                var r_cpu = std.Random.DefaultPrng.init(0x5EED_0001 + seed_i * 97 + row);
+                var r_gpu = std.Random.DefaultPrng.init(0x5EED_0001 + seed_i * 97 + row);
+                const tok_cpu = RT.sampleNextTokenSliceWithScratch(alloc, &cpu_scratch, full_row, samp, &r_cpu);
+                const tok_gpu = RT.sampleNextTokenTopKWithScratch(alloc, &gpu_scratch, tk_v, tk_i, samp, &r_gpu);
+                try std.testing.expectEqual(tok_cpu, tok_gpu);
+            }
+        }
+
+        // 3b. Branching speculative tree verify (M=MAX_VERIFY_TOKENS=8) across 8 seeds using actual top-K draft children!
+        const tree_m: usize = qwen4.spec_decode.MAX_VERIFY_TOKENS;
+        var tree: qwen4.spec_tree.SpecTree = .{
+            .len = tree_m,
+            .tokens = @splat(0),
+            .parents = @splat(-1),
+            .depths = @splat(0),
+        };
+        tree.tokens[0] = @intCast(gi[0]);
+        // Build a branching tree with children drawn from each parent's real top candidates:
+        // node 0 -> children 1, 2; node 1 -> children 3, 4; node 2 -> child 5; node 3 -> 6, 7.
+        const parents_arr = [_]i16{ -1, 0, 0, 1, 1, 2, 3, 3 };
+        const child_rank = [_]usize{ 0, 0, 1, 0, 1, 0, 0, 1 };
+        for (1..tree_m) |ni| {
+            const p: usize = @intCast(parents_arr[ni]);
+            tree.parents[ni] = parents_arr[ni];
+            tree.depths[ni] = tree.depths[p] + 1;
+            const rk = @min(child_rank[ni], ku - 1);
+            tree.tokens[ni] = @intCast(gi[p * ku + rk]);
+        }
+        const qd_tree = tree.toQuickDraftTree();
+        const qd_sess = try qwen4.spec_decode.QuickDraftSession.createMtp(alloc, 0, 64, tree.tokens[0], @intCast(tree_m - 1));
+        defer qd_sess.destroy();
+        const packed_round = try qd_sess.packTreeRound(&qd_tree);
+        defer qd_sess.abortRound(packed_round.round);
+
+        var views: [tree_m]qwen4.vtable.QsLogitsView = undefined;
+        for (0..tree_m) |row| {
+            views[row] = .{ .ptr = lp[row * vocab ..].ptr, .len = @intCast(vocab), .dtype = .f32 };
+        }
+        for (0..8) |seed_i| {
+            const seed: u64 = 0xD7A5_1000 + seed_i * 131;
+            const v_cpu = RT.verifyTreeStochasticLazy(alloc, &cpu_scratch, &packed_round, &views, samp, seed, &.{}, 32, 0.0);
+            const v_gpu = RT.verifyTreeStochasticLazyFromSource(
+                alloc,
+                &gpu_scratch,
+                &packed_round,
+                .{ .topk = .{ .k = ku, .vals = gv[0 .. tree_m * ku], .ids = gi[0 .. tree_m * ku] } },
+                samp,
+                seed,
+                &.{},
+                32,
+                0.0,
+            );
+            try std.testing.expectEqual(v_cpu.accepted, v_gpu.accepted);
+            try std.testing.expectEqual(v_cpu.k_commit, v_gpu.k_commit);
+            try std.testing.expectEqual(v_cpu.bonus_token, v_gpu.bonus_token);
+            try std.testing.expectEqual(v_cpu.emitted_len, v_gpu.emitted_len);
+            try std.testing.expectEqualSlices(u32, v_cpu.acceptedPathSlice(), v_gpu.acceptedPathSlice());
+            try std.testing.expectEqualSlices(u32, v_cpu.committed_tokens[0..v_cpu.k_commit], v_gpu.committed_tokens[0..v_gpu.k_commit]);
+            try std.testing.expectEqualSlices(u32, v_cpu.emitted[0..v_cpu.emitted_len], v_gpu.emitted[0..v_gpu.emitted_len]);
+        }
+    }
+
+    // 4. Small vocab (V=13 < k=20): real items 0..12 exact, tail 13..19 sentinels.
+    {
+        const sv: usize = 13;
+        const small_l = try arena.allocTensor(&.{ 1, @intCast(sv) }, .float32);
+        const sl = small_l.hostSlice(f32).?;
+        for (sl, 0..) |*v, i| v.* = -50.0 + @as(f32, @floatFromInt(i % 5));
+        var sref: [20]Pair = undefined;
+        cpuTopK(sl, 20, &sref);
+
+        var pv = try qs.Tensor.initContiguous(part_val.mtlBuf(), part_val.byteOffset(), part_val.hostPtr(), &.{ 1, 64 * 20 }, .float32);
+        pv.owner = part_val.owner;
+        var pi = try qs.Tensor.initContiguous(part_idx.mtlBuf(), part_idx.byteOffset(), part_idx.hostPtr(), &.{ 1, 64 * 20 }, .int32);
+        pi.owner = part_idx.owner;
+        var ov = try qs.Tensor.initContiguous(out_val.mtlBuf(), out_val.byteOffset(), out_val.hostPtr(), &.{ 1, 20 }, .float32);
+        ov.owner = out_val.owner;
+        var oi = try qs.Tensor.initContiguous(out_idx.mtlBuf(), out_idx.byteOffset(), out_idx.hostPtr(), &.{ 1, 20 }, .int32);
+        oi.owner = out_idx.owner;
+        nf_flag.hostSlice(u32).?[0] = 0;
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try qwen4_model.dispatch.encodeTopKFiniteF32(ctx.dev, &ctx.pipelines, &enc, .{
+            .logits = small_l,
+            .part_val = pv,
+            .part_idx = pi,
+            .out_val = ov,
+            .out_idx = oi,
+            .nonfinite_flag = nf_flag,
+            .k_req = 20,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqual(@as(u32, 0), nf_flag.hostSlice(u32).?[0]);
+        for (0..20) |j| {
+            try std.testing.expectEqual(sref[j].i, oi.hostSlice(i32).?[j]);
+            try std.testing.expectEqual(@as(u32, @bitCast(sref[j].v)), @as(u32, @bitCast(ov.hostSlice(f32).?[j])));
+        }
+    }
+
+    // 5. Non-finite detection: qNaN, +Inf, -Inf at start/middle/end of rows MUST set nonfinite_flag == 1
+    //    AND never corrupt finite top-K entries.
+    const bad_vals = [_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) };
+    const bad_locs = [_]struct { row: usize, col: usize }{
+        .{ .row = 0, .col = 0 },
+        .{ .row = 5, .col = 123456 },
+        .{ .row = 11, .col = vocab - 1 },
+    };
+    for (bad_vals, bad_locs) |bv, loc| {
+        const flat_idx = loc.row * vocab + loc.col;
+        const saved = lp[flat_idx];
+        lp[flat_idx] = bv;
+        defer lp[flat_idx] = saved;
+
+        var pv = try qs.Tensor.initContiguous(part_val.mtlBuf(), part_val.byteOffset(), part_val.hostPtr(), &.{ @intCast(max_m), 64 * 20 }, .float32);
+        pv.owner = part_val.owner;
+        var pi = try qs.Tensor.initContiguous(part_idx.mtlBuf(), part_idx.byteOffset(), part_idx.hostPtr(), &.{ @intCast(max_m), 64 * 20 }, .int32);
+        pi.owner = part_idx.owner;
+        var ov = try qs.Tensor.initContiguous(out_val.mtlBuf(), out_val.byteOffset(), out_val.hostPtr(), &.{ @intCast(max_m), 20 }, .float32);
+        ov.owner = out_val.owner;
+        var oi = try qs.Tensor.initContiguous(out_idx.mtlBuf(), out_idx.byteOffset(), out_idx.hostPtr(), &.{ @intCast(max_m), 20 }, .int32);
+        oi.owner = out_idx.owner;
+        nf_flag.hostSlice(u32).?[0] = 0;
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try qwen4_model.dispatch.encodeTopKFiniteF32(ctx.dev, &ctx.pipelines, &enc, .{
+            .logits = logits12,
+            .part_val = pv,
+            .part_idx = pi,
+            .out_val = ov,
+            .out_idx = oi,
+            .nonfinite_flag = nf_flag,
+            .k_req = 20,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqual(@as(u32, 1), nf_flag.hostSlice(u32).?[0]);
+        // Every returned entry must still be finite (NaN/Inf never poisons the bitonic sort).
+        for (ov.hostSlice(f32).?) |v| try std.testing.expect(std.math.isFinite(v));
+    }
+
+    std.debug.print("[topk-finite-f32] PASS (M=1..12, V=248320+13, k=1/20/64, ties, min_p, plain+tree bit-exact vs CPU, NaN/+Inf/-Inf fail-closed)\n", .{});
+}

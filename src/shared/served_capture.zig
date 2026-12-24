@@ -857,6 +857,19 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .nonfinite_flag = am_nf,
             .dst_offset = 0,
         });
+        const tk_pv = try pf_arena.allocTensor(&.{ 1, 64 * 20 }, .float32);
+        const tk_pi = try pf_arena.allocTensor(&.{ 1, 64 * 20 }, .int32);
+        const tk_ov = try pf_arena.allocTensor(&.{ 1, 20 }, .float32);
+        const tk_oi = try pf_arena.allocTensor(&.{ 1, 20 }, .int32);
+        _ = try qwen4_model.dispatch.encodeTopKFiniteF32(ctx.dev, &ctx.pipelines, &enc, .{
+            .logits = am_logits,
+            .part_val = tk_pv,
+            .part_idx = tk_pi,
+            .out_val = tk_ov,
+            .out_idx = tk_oi,
+            .nonfinite_flag = am_nf,
+            .k_req = 20,
+        });
         // Capture all 3 `encodePleGatherDevice` (`PleDeviceIdsHashLoader`) variants + `embedTakeTile`
         // for 1-CB chained draft -> verify (`rt_jit == 0` across every PLE format & route).
         const ple_tbl = try pf_arena.allocTensor(&.{ 16, 512 }, .uint64);

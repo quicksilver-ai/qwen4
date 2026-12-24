@@ -6540,6 +6540,12 @@ pub fn encodeForwardStepIntoEncoder(
 /// forward step for `tokens` on `slot_state`, writing exact F32 logits into `slot_state.logits_f32`
 /// (when `emit_logits == true`), updating persistent GDN/conv/KV/QSA states, and enforcing
 /// fail-closed `CallTelemetry` floors.
+pub const TopKOutSpec = struct {
+    k_req: u32,
+    out_vals: []f32,
+    out_ids: []i32,
+};
+
 pub fn executeForwardStep(
     ctx: *qs.Context,
     scratch: *qs.Arena,
@@ -6554,7 +6560,7 @@ pub fn executeForwardStep(
     ple_ngram: ?*const ple_hash.NgramHash,
     telemetry: *telemetry_mod.CallTelemetry,
 ) DataflowError!gpu_step.StepReceipt {
-    return executeForwardStepTree(
+    return executeForwardStepTreeWithTopK(
         ctx,
         scratch,
         weights,
@@ -6565,6 +6571,7 @@ pub fn executeForwardStep(
         null,
         slot_state,
         emit_logits,
+        null,
         ple_opt,
         ple_ngram,
         telemetry,
@@ -6586,12 +6593,65 @@ pub fn executeForwardStepTree(
     ple_ngram: ?*const ple_hash.NgramHash,
     telemetry: *telemetry_mod.CallTelemetry,
 ) DataflowError!gpu_step.StepReceipt {
+    return executeForwardStepTreeWithTopK(
+        ctx,
+        scratch,
+        weights,
+        cfg,
+        active_route,
+        regime,
+        tokens,
+        verify_tree_opt,
+        slot_state,
+        emit_logits,
+        null,
+        ple_opt,
+        ple_ngram,
+        telemetry,
+    );
+}
+
+pub fn executeForwardStepTreeWithTopK(
+    ctx: *qs.Context,
+    scratch: *qs.Arena,
+    weights: *const model_weights.LoadedQwen4Weights,
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    regime: forward_plan.ExecRegime,
+    tokens: []const u32,
+    verify_tree_opt: ?*const spec_tree.SpecTree,
+    slot_state: *SlotDataflowState,
+    emit_logits: bool,
+    topk_out_opt: ?TopKOutSpec,
+    ple_opt: ?gpu_step.PleStepBinding,
+    ple_ngram: ?*const ple_hash.NgramHash,
+    telemetry: *telemetry_mod.CallTelemetry,
+) DataflowError!gpu_step.StepReceipt {
     const t_step_start_ns = gpu_step.monotonicNowNs();
     const eff_tokens: []const u32 = if (verify_tree_opt) |vt| vt.tokens[0..vt.len] else tokens;
     const m_u32: u32 = @intCast(eff_tokens.len);
     const vocab: i32 = @intCast(cfg.vocab_size);
 
     try scratch.reset();
+    var tk_part_val: ?qs.Tensor = null;
+    var tk_part_idx: ?qs.Tensor = null;
+    var tk_out_val: ?qs.Tensor = null;
+    var tk_out_idx: ?qs.Tensor = null;
+    var tk_nonfinite: ?qs.Tensor = null;
+    if (topk_out_opt) |tk| {
+        if (!emit_logits or tk.k_req == 0 or tk.k_req > qwen4_model.dispatch.MAX_GPU_TOPK) return error.InvalidShape;
+        const lm_rows_est: usize = if (regime == .tree_verify) eff_tokens.len else 1;
+        const need = lm_rows_est * @as(usize, tk.k_req);
+        if (tk.out_vals.len < need or tk.out_ids.len < need) return error.InvalidShape;
+        tk_nonfinite = try scratch.allocTensor(&.{1}, .uint32);
+        tk_nonfinite.?.hostSlice(u32).?[0] = 0;
+        const k_i: i32 = @intCast(tk.k_req);
+        const rows_i: i32 = @intCast(lm_rows_est);
+        tk_part_val = try scratch.allocTensor(&.{ rows_i, 64 * k_i }, .float32);
+        tk_part_idx = try scratch.allocTensor(&.{ rows_i, 64 * k_i }, .int32);
+        tk_out_val = try scratch.allocTensor(&.{ rows_i, k_i }, .float32);
+        tk_out_idx = try scratch.allocTensor(&.{ rows_i, k_i }, .int32);
+    }
     const prep = try prepareForwardStepTree(
         ctx.dev,
         scratch,
@@ -6631,12 +6691,40 @@ pub fn executeForwardStepTree(
         telemetry,
     );
 
+    if (topk_out_opt) |tk| {
+        step.enc.memoryBarrierBuffers();
+        var logits_m = try qs.Tensor.initContiguous(
+            slot_state.logits_f32.mtlBuf(),
+            slot_state.logits_f32.byteOffset(),
+            slot_state.logits_f32.hostPtr(),
+            &.{ meta.lm_rows, vocab },
+            .float32,
+        );
+        logits_m.owner = slot_state.logits_f32.owner;
+        _ = try qwen4_model.dispatch.encodeTopKFiniteF32(ctx.dev, &ctx.pipelines, &step.enc, .{
+            .logits = logits_m,
+            .part_val = tk_part_val.?,
+            .part_idx = tk_part_idx.?,
+            .out_val = tk_out_val.?,
+            .out_idx = tk_out_idx.?,
+            .nonfinite_flag = tk_nonfinite.?,
+            .k_req = tk.k_req,
+        });
+    }
+
     const t_before_commit_ns = gpu_step.monotonicNowNs();
     const tm = try step.commitAndWait();
     const t_after_commit_ns = gpu_step.monotonicNowNs();
 
     // Fail closed loudly if any emitted logit is NaN/Inf before advancing persistent slot state.
-    if (emit_logits) {
+    if (topk_out_opt) |tk| {
+        if (tk_nonfinite.?.hostSlice(u32).?[0] != 0) return error.NonFiniteLogits;
+        const n_out: usize = @as(usize, @intCast(meta.lm_rows)) * @as(usize, tk.k_req);
+        const gv = tk_out_val.?.hostSlice(f32) orelse return error.InvalidShape;
+        const gi = tk_out_idx.?.hostSlice(i32) orelse return error.InvalidShape;
+        @memcpy(tk.out_vals[0..n_out], gv[0..n_out]);
+        @memcpy(tk.out_ids[0..n_out], gi[0..n_out]);
+    } else if (emit_logits) {
         const n_emitted: usize = @as(usize, @intCast(meta.lm_rows)) * @as(usize, @intCast(vocab));
         const lp = slot_state.logits_f32.hostSlice(f32) orelse return error.InvalidShape;
         try verifyFiniteLogits(lp[0..n_emitted]);

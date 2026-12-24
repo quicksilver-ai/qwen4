@@ -22,6 +22,7 @@ const qwen4_model_kernel_units = [_][]const u8{
     "groups/qwen4_model/kernels/quant_bf16_to_q4_g64.qkh.hpp",
     "groups/qwen4_model/kernels/q4_g64_moe_decode.qkh.hpp",
     "groups/qwen4_model/kernels/argmax_finite_f32.qkh.hpp",
+    "groups/qwen4_model/kernels/topk_finite_f32.qkh.hpp",
     "groups/qwen4_model/kernels/hint8_moe_decode.qkh.hpp",
     "groups/qwen4_model/kernels/spec_commit_gather.qkh.hpp",
     "groups/qwen4_model/kernels/qsa_pool_k_prep.qkh.hpp",

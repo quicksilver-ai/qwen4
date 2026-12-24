@@ -1472,6 +1472,29 @@ pub const MetalExecutor = struct {
         telemetry: *telemetry_mod.CallTelemetry,
         tap_policy: DFlash2TapPolicy,
     ) ExecutorError!gpu_step.StepReceipt {
+        return self.executeForwardAndUpdateDFlash2WithTopK(
+            slot,
+            tokens,
+            regime,
+            emit_logits,
+            null,
+            ple_ngram,
+            telemetry,
+            tap_policy,
+        );
+    }
+
+    fn executeForwardAndUpdateDFlash2WithTopK(
+        self: *MetalExecutor,
+        slot: u32,
+        tokens: []const u32,
+        regime: forward_plan.ExecRegime,
+        emit_logits: bool,
+        topk_out_opt: ?forward_dataflow.TopKOutSpec,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        telemetry: *telemetry_mod.CallTelemetry,
+        tap_policy: DFlash2TapPolicy,
+    ) ExecutorError!gpu_step.StepReceipt {
         const sl = &self.slot_states[slot];
         const kv0 = sl.kv_pos;
         const do_df2_tap = (regime != .tree_verify and
@@ -1512,7 +1535,7 @@ pub const MetalExecutor = struct {
             sl.dflash2_tap = null;
         };
 
-        const rcpt = try forward_dataflow.executeForwardStep(
+        const rcpt = try forward_dataflow.executeForwardStepTreeWithTopK(
             &self.ctx,
             &self.scratch_arena,
             &self.weights,
@@ -1520,8 +1543,10 @@ pub const MetalExecutor = struct {
             self.active_route,
             regime,
             tokens,
+            null,
             sl,
             emit_logits,
+            topk_out_opt,
             null,
             ple_ngram,
             telemetry,
@@ -1705,6 +1730,43 @@ pub const MetalExecutor = struct {
         );
         self.last_receipt = rcpt;
         self.logStepTiming(@tagName(regime), tokens.len, kv0, emit_logits, rcpt, rt0);
+        return rcpt;
+    }
+
+    /// Runs a 1-token `.decode_batch` step with fused in-CB GPU Top-K (`k_req in 1..64`) +
+    /// non-finite check, eliminating the full-vocab CPU scan on plain sampled decode.
+    pub fn runDecodeStepTopK(
+        self: *MetalExecutor,
+        slot: u32,
+        token: u32,
+        k_req: u32,
+        out_vals: []f32,
+        out_ids: []i32,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        telemetry: *telemetry_mod.CallTelemetry,
+    ) ExecutorError!gpu_step.StepReceipt {
+        if (slot >= self.slot_states.len) return error.InvalidSlot;
+        if (k_req == 0 or k_req > qwen4_model.dispatch.MAX_GPU_TOPK) return error.InvalidShape;
+        if (out_vals.len < k_req or out_ids.len < k_req) return error.InvalidShape;
+        if (@as(u64, self.slot_states[slot].kv_pos) + 1 > @as(u64, self.context_window)) {
+            return error.ContextOverflow;
+        }
+        self.slot_states[slot].dirty = true;
+        const one = [_]u32{token};
+        const kv0 = self.slot_states[slot].kv_pos;
+        const rt0 = self.last_runtime_compile_count;
+        const rcpt = try self.executeForwardAndUpdateDFlash2WithTopK(
+            slot,
+            &one,
+            .decode_batch,
+            true,
+            .{ .k_req = k_req, .out_vals = out_vals, .out_ids = out_ids },
+            ple_ngram,
+            telemetry,
+            .{},
+        );
+        self.last_receipt = rcpt;
+        self.logStepTiming("decode_topk", 1, kv0, true, rcpt, rt0);
         return rcpt;
     }
 
@@ -2308,12 +2370,12 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!gpu_step.StepReceipt {
-        return self.verifySpeculativeTreeImpl(slot, tree, out_verify_argmax, null, ple_ngram, telemetry);
+        return self.verifySpeculativeTreeImpl(slot, tree, out_verify_argmax, null, null, ple_ngram, telemetry);
     }
 
     /// Strictly READ-ONLY single-CB branching-tree target verify returning full F32 target logits
     /// (`[tree.len, vocab_size]`) via `lm_direct_f32` (skipping Q2 greedy argmax) for unbiased
-    /// stochastic speculative verification (`temperature > 0`). Zero extra shaders (`rt_jit=0`).
+    /// stochastic speculative verification (`temperature > 0`, `top_k == 0` / `> 64`).
     pub fn verifySpeculativeTreeLogits(
         self: *MetalExecutor,
         slot: u32,
@@ -2322,7 +2384,30 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!gpu_step.StepReceipt {
-        return self.verifySpeculativeTreeImpl(slot, tree, null, out_verify_logits, ple_ngram, telemetry);
+        return self.verifySpeculativeTreeImpl(slot, tree, null, out_verify_logits, null, ple_ngram, telemetry);
+    }
+
+    /// Strictly READ-ONLY single-CB branching-tree target verify with fused in-CB GPU Top-K
+    /// (`k_req in 1..64`) + non-finite check, returning exact sorted `(out_vals, out_ids)`.
+    pub fn verifySpeculativeTreeTopK(
+        self: *MetalExecutor,
+        slot: u32,
+        tree: *const spec_tree.SpecTree,
+        k_req: u32,
+        out_vals: []f32,
+        out_ids: []i32,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        telemetry: *telemetry_mod.CallTelemetry,
+    ) ExecutorError!gpu_step.StepReceipt {
+        return self.verifySpeculativeTreeImpl(
+            slot,
+            tree,
+            null,
+            null,
+            .{ .k_req = k_req, .out_vals = out_vals, .out_ids = out_ids },
+            ple_ngram,
+            telemetry,
+        );
     }
 
     fn verifySpeculativeTreeImpl(
@@ -2331,6 +2416,7 @@ pub const MetalExecutor = struct {
         tree: *const spec_tree.SpecTree,
         out_verify_argmax: ?[]u32,
         out_verify_logits: ?[]?[]const f32,
+        out_verify_topk: ?forward_dataflow.TopKOutSpec,
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!gpu_step.StepReceipt {
@@ -2340,6 +2426,11 @@ pub const MetalExecutor = struct {
         if (m_verify < 2 or m_verify > spec_decode.MAX_VERIFY_TOKENS) return error.InvalidShape;
         if (out_verify_argmax) |oa| if (oa.len < m_verify) return error.InvalidShape;
         if (out_verify_logits) |ol| if (ol.len < m_verify) return error.InvalidShape;
+        if (out_verify_topk) |tk| {
+            if (tk.k_req == 0 or tk.k_req > qwen4_model.dispatch.MAX_GPU_TOPK) return error.InvalidShape;
+            const need = @as(usize, m_verify) * @as(usize, tk.k_req);
+            if (tk.out_vals.len < need or tk.out_ids.len < need) return error.InvalidShape;
+        }
         if (sl.verify_capture == null) return error.NoActiveVerifyCapture;
 
         sl.dirty = true;
@@ -2366,13 +2457,27 @@ pub const MetalExecutor = struct {
         };
 
         try self.scratch_arena.reset();
-        const verify_argmax_gpu = try self.scratch_arena.allocTensor(&.{@intCast(m_verify)}, .int32);
         const nonfinite_flag = try self.scratch_arena.allocTensor(&.{1}, .uint32);
         nonfinite_flag.hostSlice(u32).?[0] = 0;
-        const part_val = try self.scratch_arena.allocTensor(&.{ @intCast(m_verify), 64 }, .float32);
-        const part_idx = try self.scratch_arena.allocTensor(&.{ @intCast(m_verify), 64 }, .int32);
 
-        const want_full_logits = out_verify_logits != null;
+        var verify_argmax_gpu: ?qs.Tensor = null;
+        var part_val: ?qs.Tensor = null;
+        var part_idx: ?qs.Tensor = null;
+        var tk_out_val: ?qs.Tensor = null;
+        var tk_out_idx: ?qs.Tensor = null;
+        if (out_verify_topk) |tk| {
+            const k_i: i32 = @intCast(tk.k_req);
+            part_val = try self.scratch_arena.allocTensor(&.{ @intCast(m_verify), 64 * k_i }, .float32);
+            part_idx = try self.scratch_arena.allocTensor(&.{ @intCast(m_verify), 64 * k_i }, .int32);
+            tk_out_val = try self.scratch_arena.allocTensor(&.{ @intCast(m_verify), k_i }, .float32);
+            tk_out_idx = try self.scratch_arena.allocTensor(&.{ @intCast(m_verify), k_i }, .int32);
+        } else {
+            verify_argmax_gpu = try self.scratch_arena.allocTensor(&.{@intCast(m_verify)}, .int32);
+            part_val = try self.scratch_arena.allocTensor(&.{ @intCast(m_verify), 64 }, .float32);
+            part_idx = try self.scratch_arena.allocTensor(&.{ @intCast(m_verify), 64 }, .int32);
+        }
+
+        const want_full_logits = out_verify_logits != null or out_verify_topk != null;
         const use_q2_verify = !want_full_logits and
             self.active_route == .hint8 and
             self.weights.lm_head == .hint8 and
@@ -2439,14 +2544,26 @@ pub const MetalExecutor = struct {
                 .float32,
             );
             logits_m.owner = sl.logits_f32.owner;
-            _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(self.ctx.dev, &self.ctx.pipelines, enc, .{
-                .logits = logits_m,
-                .part_val = part_val,
-                .part_idx = part_idx,
-                .out_ids = verify_argmax_gpu,
-                .nonfinite_flag = nonfinite_flag,
-                .dst_offset = 0,
-            });
+            if (out_verify_topk) |tk| {
+                _ = try qwen4_model.dispatch.encodeTopKFiniteF32(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                    .logits = logits_m,
+                    .part_val = part_val.?,
+                    .part_idx = part_idx.?,
+                    .out_val = tk_out_val.?,
+                    .out_idx = tk_out_idx.?,
+                    .nonfinite_flag = nonfinite_flag,
+                    .k_req = tk.k_req,
+                });
+            } else {
+                _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                    .logits = logits_m,
+                    .part_val = part_val.?,
+                    .part_idx = part_idx.?,
+                    .out_ids = verify_argmax_gpu.?,
+                    .nonfinite_flag = nonfinite_flag,
+                    .dst_offset = 0,
+                });
+            }
         }
 
         const t_before_commit_ns = gpu_step.monotonicNowNs();
@@ -2458,7 +2575,7 @@ pub const MetalExecutor = struct {
         if (meta.prof_split_active) {
             var rb1_ms: f64 = 0.0;
             var rbm_ms: f64 = 0.0;
-            if (want_full_logits) {
+            if (out_verify_logits != null) {
                 const v_len: usize = @intCast(self.cfg.vocab_size);
                 const t_rb0 = gpu_step.monotonicNowNs();
                 var acc: f32 = 0.0;
@@ -2478,11 +2595,17 @@ pub const MetalExecutor = struct {
                 rb1_ms = gpu_step.elapsedMs(t_rb0, t_rb1);
                 rbm_ms = gpu_step.elapsedMs(t_rb0, t_rbm);
             }
+            const mode_lbl: []const u8 = if (out_verify_topk != null)
+                "sampled_topk"
+            else if (out_verify_logits != null)
+                "sampled"
+            else
+                "greedy";
             std.debug.print(
                 "qwen4[verify_split]: call={d} mode={s} m={d} trunk_gpu_ms={d:.3} lm_gpu_ms={d:.3} finite_gpu_ms={d:.3} rb_1row_ms={d:.3} rb_m_ms={d:.3} lm_direct_f32={}\n",
                 .{
                     self.verify_profile_calls - 1,
-                    if (want_full_logits) "sampled" else "greedy",
+                    mode_lbl,
                     m_verify,
                     meta.prof_trunk_gpu_ms,
                     meta.prof_lm_gpu_ms,
@@ -2495,7 +2618,7 @@ pub const MetalExecutor = struct {
         }
 
         if (out_verify_argmax) |oa| {
-            const vam_s = verify_argmax_gpu.hostSlice(i32) orelse return error.InvalidShape;
+            const vam_s = verify_argmax_gpu.?.hostSlice(i32) orelse return error.InvalidShape;
             for (0..m_verify) |vi| oa[vi] = @intCast(vam_s[vi]);
         }
         if (out_verify_logits) |ol| {
@@ -2503,6 +2626,13 @@ pub const MetalExecutor = struct {
             for (0..m_verify) |vi| {
                 ol[vi] = sliceRowF32(sl.logits_f32, vi, v_len) orelse return error.InvalidShape;
             }
+        }
+        if (out_verify_topk) |tk| {
+            const n_out: usize = @as(usize, m_verify) * @as(usize, tk.k_req);
+            const gv = tk_out_val.?.hostSlice(f32) orelse return error.InvalidShape;
+            const gi = tk_out_idx.?.hostSlice(i32) orelse return error.InvalidShape;
+            @memcpy(tk.out_vals[0..n_out], gv[0..n_out]);
+            @memcpy(tk.out_ids[0..n_out], gi[0..n_out]);
         }
 
         const vc = &sl.verify_capture.?;

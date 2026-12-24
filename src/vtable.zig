@@ -686,6 +686,57 @@ pub fn verifySpeculativeTreeLogits(
     return Verdict.ok;
 }
 
+/// Single-CB READ-ONLY branching-tree target verification with fused in-CB GPU Top-K (`k_req in 1..64`)
+/// + non-finite check, returning exact sorted `(out_vals, out_ids)` of length `tree.len * k_req`.
+pub fn verifySpeculativeTreeTopK(
+    model: *anyopaque,
+    slot: u32,
+    tree: *const spec_tree.SpecTree,
+    k_req: u32,
+    out_vals: []f32,
+    out_ids: []i32,
+) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
+        return Verdict.refuse(.failed, "invalid qwen4 slot");
+    }
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    const need = @as(usize, tree.len) * @as(usize, k_req);
+    if (out_vals.len < need or out_ids.len < need) return Verdict.refuse(.failed, "out_verify_topk buffer too small");
+    const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
+    _ = gpu.verifySpeculativeTreeTopK(slot, tree, k_req, out_vals[0..need], out_ids[0..need], ple_ptr, &h.engine.telemetry) catch |err| {
+        std.log.err("qwen4 metal verifySpeculativeTreeTopK failed: {s}", .{@errorName(err)});
+        return .{ .code = .failed, .why = Str.of(@errorName(err)) };
+    };
+    return Verdict.ok;
+}
+
+/// Single-CB 1-token `.decode_batch` step with fused in-CB GPU Top-K (`k_req in 1..64`) + non-finite check.
+pub fn decodeStepTopK(
+    model: *anyopaque,
+    slot: u32,
+    token: u32,
+    k_req: u32,
+    out_vals: []f32,
+    out_ids: []i32,
+) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
+        return Verdict.refuse(.failed, "invalid qwen4 slot");
+    }
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    if (out_vals.len < k_req or out_ids.len < k_req) return Verdict.refuse(.failed, "decodeStepTopK buffer too small");
+    const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
+    _ = gpu.runDecodeStepTopK(slot, token, k_req, out_vals[0..k_req], out_ids[0..k_req], ple_ptr, &h.engine.telemetry) catch |err| {
+        std.log.err("qwen4 metal decodeStepTopK failed: {s}", .{@errorName(err)});
+        return .{ .code = .failed, .why = Str.of(@errorName(err)) };
+    };
+    _ = h.engine.advanceSlot(slot, 1) catch {
+        return Verdict.refuse(.failed, "qwen4 slot context overflow");
+    };
+    return Verdict.ok;
+}
+
 /// 1-CB chained greedy speculative round (`draft_chain -> tree_verify -> GPU argmax+finite`).
 /// Strictly READ-ONLY on live slot state; caller follows with `commitSpeculative` / `commitSpeculativeTree`.
 pub fn runGreedySpeculativeRound(

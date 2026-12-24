@@ -2579,6 +2579,261 @@ pub const graph_qwen4_argmax_finite_f32_stage2: tree.Graph = .{
     },
 };
 
+// ── 12b. Two-Stage Deterministic F32 Top-K (K <= 64) + Non-Finite Detector (2 graphs) ──
+
+pub const node_topk_finite_f32_s1_loader: tree.KernelNode = tree.KernelNode.init(
+    "topk_finite_f32_s1_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "logits", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "TopKFiniteF32Stage1Loader",
+        .cpp_header = "qwen4_model/topk_finite_f32.qkh.hpp",
+    },
+    makeRefFn("topk_finite_f32_s1_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_topk_finite_f32_s1_flag_store: tree.KernelNode = tree.KernelNode.init(
+    "topk_finite_f32_s1_flag_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_I32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "nonfinite_flag", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "TopKFiniteF32Stage1FlagStore",
+        .cpp_header = "qwen4_model/topk_finite_f32.qkh.hpp",
+    },
+    makeRefFn("topk_finite_f32_s1_flag_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_topk_finite_f32_s1_idx_store: tree.KernelNode = tree.KernelNode.init(
+    "topk_finite_f32_s1_idx_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_I32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "part_idx", .spec = .{ .buffer_wo = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "TopKFiniteF32Stage1IdxStore",
+        .cpp_header = "qwen4_model/topk_finite_f32.qkh.hpp",
+    },
+    makeRefFn("topk_finite_f32_s1_idx_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    &node_topk_finite_f32_s1_flag_store,
+);
+
+const TOPK_FINITE_S1_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "part_val", .spec = .{ .buffer_wo = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+    .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
+    .{ .name = "vocab", .spec = .scalar_u32, .required = true },
+    .{ .name = "k_req", .spec = .scalar_u32, .required = true },
+};
+
+pub const graph_qwen4_topk_finite_f32_stage1: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_topk_finite_f32_stage1",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &TOPK_FINITE_S1_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "TopKFiniteF32Stage1Core",
+                .cpp_header = "qwen4_model/topk_finite_f32.qkh.hpp",
+            },
+            CONSTRAINTS_8,
+            4160, // s_sort_v[256] + s_sort_i[256] + s_cand_v[256] + s_cand_i[256] + s_sg_cnt[8] + s_sg_bad[8]
+            makeRefFn("topk_finite_f32_stage1_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_topk_finite_f32_s1_loader, .store = &node_topk_finite_f32_s1_idx_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{ .{ .in = VT_F32, .out = VT_I32 }, .{ .in = VT_I32, .out = VT_U32 } },
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
+pub const node_topk_finite_f32_s2_loader: tree.KernelNode = tree.KernelNode.init(
+    "topk_finite_f32_s2_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "part_val", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "part_idx", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "TopKFiniteF32Stage2Loader",
+        .cpp_header = "qwen4_model/topk_finite_f32.qkh.hpp",
+    },
+    makeRefFn("topk_finite_f32_s2_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_topk_finite_f32_s2_store: tree.KernelNode = tree.KernelNode.init(
+    "topk_finite_f32_s2_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_I32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "out_idx", .spec = .{ .buffer_wo = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "TopKFiniteF32Stage2Store",
+        .cpp_header = "qwen4_model/topk_finite_f32.qkh.hpp",
+    },
+    makeRefFn("topk_finite_f32_s2_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const TOPK_FINITE_S2_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "out_val", .spec = .{ .buffer_wo = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+    .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
+    .{ .name = "k_req", .spec = .scalar_u32, .required = true },
+};
+
+pub const graph_qwen4_topk_finite_f32_stage2: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_topk_finite_f32_stage2",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &TOPK_FINITE_S2_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "TopKFiniteF32Stage2Core",
+                .cpp_header = "qwen4_model/topk_finite_f32.qkh.hpp",
+            },
+            CONSTRAINTS_8,
+            4160, // s_sort_v[256] + s_sort_i[256] + s_cand_v[256] + s_cand_i[256] + s_sg_cnt[8] (padded)
+            makeRefFn("topk_finite_f32_stage2_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_topk_finite_f32_s2_loader, .store = &node_topk_finite_f32_s2_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_I32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
 // ── 13. M=1 HINT8 MoE Decode Stage 1 + Stage 2 Sum+Shared (2 graphs) ───────
 
 pub const node_hint8_moe_s1_loader: tree.KernelNode = tree.KernelNode.init(
@@ -3189,6 +3444,8 @@ pub const Q4G64MoeDecodeS1Params = params.HostParamsType(graph_qwen4_q4_g64_moe_
 pub const Q4G64MoeDecodeS2Params = params.HostParamsType(graph_qwen4_q4_g64_moe_decode_s2_sum_shared.single);
 pub const ArgmaxFiniteF32Stage1Params = params.HostParamsType(graph_qwen4_argmax_finite_f32_stage1.single);
 pub const ArgmaxFiniteF32Stage2Params = params.HostParamsType(graph_qwen4_argmax_finite_f32_stage2.single);
+pub const TopKFiniteF32Stage1Params = params.HostParamsType(graph_qwen4_topk_finite_f32_stage1.single);
+pub const TopKFiniteF32Stage2Params = params.HostParamsType(graph_qwen4_topk_finite_f32_stage2.single);
 pub const Hint8MoeDecodeS1Params = params.HostParamsType(graph_qwen4_hint8_moe_decode_s1.single);
 pub const Hint8MoeDecodeS2Params = params.HostParamsType(graph_qwen4_hint8_moe_decode_s2_wsum_shared.single);
 pub const RowGatherBf16Params = params.HostParamsType(graph_qwen4_row_gather_bf16.single);
@@ -3229,6 +3486,8 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_q4_g64_moe_decode_s2_sum_shared },
     .{ .graph = graph_qwen4_argmax_finite_f32_stage1, .math_mode = "precise" },
     .{ .graph = graph_qwen4_argmax_finite_f32_stage2, .math_mode = "precise" },
+    .{ .graph = graph_qwen4_topk_finite_f32_stage1, .math_mode = "precise" },
+    .{ .graph = graph_qwen4_topk_finite_f32_stage2, .math_mode = "precise" },
     .{ .graph = graph_qwen4_hint8_moe_decode_s1 },
     .{ .graph = graph_qwen4_hint8_moe_decode_s2_wsum_shared },
     .{ .graph = graph_qwen4_row_gather_bf16 },
@@ -3257,6 +3516,8 @@ comptime {
     if (@sizeOf(Q4G64MoeDecodeS2Params) != 16) @compileError("Q4G64MoeDecodeS2Params must be 4 u32 words (16 bytes)");
     if (@sizeOf(ArgmaxFiniteF32Stage1Params) != 8) @compileError("ArgmaxFiniteF32Stage1Params must be 2 u32 words (8 bytes)");
     if (@sizeOf(ArgmaxFiniteF32Stage2Params) != 8) @compileError("ArgmaxFiniteF32Stage2Params must be 2 u32 words (8 bytes)");
+    if (@sizeOf(TopKFiniteF32Stage1Params) != 12) @compileError("TopKFiniteF32Stage1Params must be 3 u32 words (12 bytes)");
+    if (@sizeOf(TopKFiniteF32Stage2Params) != 8) @compileError("TopKFiniteF32Stage2Params must be 2 u32 words (8 bytes)");
     if (@sizeOf(Hint8MoeDecodeS1Params) != 16) @compileError("Hint8MoeDecodeS1Params must be 4 u32 words (16 bytes)");
     if (@sizeOf(Hint8MoeDecodeS2Params) != 16) @compileError("Hint8MoeDecodeS2Params must be 4 u32 words (16 bytes)");
     if (@sizeOf(RowGatherBf16Params) != 8) @compileError("RowGatherBf16Params must be 2 u32 words (8 bytes)");
