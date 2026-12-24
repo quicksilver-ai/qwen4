@@ -723,6 +723,7 @@ const Qwen4EngineRuntime = struct {
                     var tot_verify_ns: u64 = 0;
                     var tot_chain_ns: u64 = 0;
                     var tot_commit_ns: u64 = 0;
+                    var fused_commit_draft_rounds: u64 = 0;
                     var spec_rounds: u64 = 0;
                     const trace_rounds = blk_tr: {
                         const raw = std.c.getenv("MLX_SERVE_QWEN4_MTP_ROUND_TRACE") orelse break :blk_tr false;
@@ -1101,7 +1102,10 @@ const Qwen4EngineRuntime = struct {
                                 eos_all[0..n_eos],
                                 &next_tree,
                             );
-                            if (v.isOk()) next_tree_opt = next_tree;
+                            if (v.isOk()) {
+                                next_tree_opt = next_tree;
+                                fused_commit_draft_rounds += 1;
+                            }
                             break :blk_cm v;
                         } else blk_cm: {
                             next_tree_opt = null;
@@ -1158,7 +1162,7 @@ const Qwen4EngineRuntime = struct {
                         const avg_chain_ms = @as(f64, @floatFromInt(tot_chain_ns)) / 1.0e6 / denom;
                         const avg_commit_ms = @as(f64, @floatFromInt(tot_commit_ns)) / 1.0e6 / denom;
                         std.debug.print(
-                            "qwen4[spec_summary]: mode={s} rounds={d} drafted={d} accepted={d} hit_pct={d:.2} avg_draft_ms={d:.2} avg_verify_ms={d:.2} avg_chain_ms={d:.2} avg_commit_ms={d:.2} avg_round_ms={d:.2} acc_hist=[{d},{d},{d},{d},{d},{d},{d},{d}]\n",
+                            "qwen4[spec_summary]: mode={s} rounds={d} drafted={d} accepted={d} hit_pct={d:.2} avg_draft_ms={d:.2} avg_verify_ms={d:.2} avg_chain_ms={d:.2} avg_commit_ms={d:.2} fused_cd={d} avg_round_ms={d:.2} acc_hist=[{d},{d},{d},{d},{d},{d},{d},{d}]\n",
                             .{
                                 stats.spec_mode.slice(),
                                 stats.rounds,
@@ -1169,6 +1173,7 @@ const Qwen4EngineRuntime = struct {
                                 avg_verify_ms,
                                 avg_chain_ms,
                                 avg_commit_ms,
+                                fused_commit_draft_rounds,
                                 avg_draft_ms + avg_verify_ms + avg_commit_ms,
                                 acc_hist[0],
                                 acc_hist[1],

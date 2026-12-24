@@ -109,6 +109,18 @@ const CTX_ROW_COL_LEN: c.ContextMask = .{
     .head_idx = false,
 };
 
+const CTX_KV_PATH_GATHER: c.ContextMask = .{
+    .row_idx = true,
+    .col_idx = true,
+    .k_idx = false,
+    .batch_idx = false,
+    .group_idx = true,
+    .lane_idx = false,
+    .warp_idx = false,
+    .row_len = true,
+    .head_idx = true,
+};
+
 const CTX_FULL: c.ContextMask = .{
     .row_idx = true,
     .col_idx = true,
@@ -2804,6 +2816,241 @@ pub const graph_qwen4_hint8_moe_decode_s2_wsum_shared: tree.Graph = .{
     },
 };
 
+// ── 14. Speculative-Tree Commit Gather KGDAGs (2 graphs) ───────────────────
+
+pub const node_indexed_row_bf16_loader: tree.KernelNode = tree.KernelNode.init(
+    "indexed_row_bf16_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "src", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "row_idx", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+        },
+        .needs_context = CTX_ROW_COL_LEN,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "IndexedRowBf16Loader",
+        .cpp_header = "qwen4_model/spec_commit_gather.qkh.hpp",
+    },
+    makeRefFn("indexed_row_bf16_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_contig_row_bf16_store: tree.KernelNode = tree.KernelNode.init(
+    "contig_row_bf16_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "dst", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_ROW_COL_LEN,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "ContigRowBf16Store",
+        .cpp_header = "qwen4_model/spec_commit_gather.qkh.hpp",
+    },
+    makeRefFn("contig_row_bf16_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const ROW_GATHER_BF16_ROOT_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "n_rows", .spec = .scalar_u32, .required = true },
+    .{ .name = "width", .spec = .scalar_u32, .required = true },
+};
+
+pub const graph_qwen4_row_gather_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_row_gather_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &ROW_GATHER_BF16_ROOT_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "RowGather2dCore",
+                .cpp_header = "qwen4_model/spec_commit_gather.qkh.hpp",
+            },
+            CONSTRAINTS_8,
+            0,
+            makeRefFn("row_gather_2d_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_indexed_row_bf16_loader, .store = &node_contig_row_bf16_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
+pub const node_kv_path_gather_loader: tree.KernelNode = tree.KernelNode.init(
+    "kv_path_gather_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "cand_k", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "cand_v", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "cand_kraw", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "path", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+            .{ .name = "active_len", .spec = .scalar_u32, .required = true },
+        },
+        .needs_context = CTX_KV_PATH_GATHER,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "KvPathGatherLoader",
+        .cpp_header = "qwen4_model/spec_commit_gather.qkh.hpp",
+    },
+    makeRefFn("kv_path_gather_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_kv_cache_append_store: tree.KernelNode = tree.KernelNode.init(
+    "kv_cache_append_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "kv_k_dst", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "kv_v_dst", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "kraw_dst", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "ctx_win", .spec = .scalar_u32, .required = true },
+            .{ .name = "base_pos", .spec = .scalar_u32, .required = true },
+        },
+        .needs_context = CTX_KV_PATH_GATHER,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "KvCacheAppendStore",
+        .cpp_header = "qwen4_model/spec_commit_gather.qkh.hpp",
+    },
+    makeRefFn("kv_cache_append_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const KV_PATH_GATHER_APPEND_ROOT_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "k_commit", .spec = .scalar_u32, .required = true },
+    .{ .name = "hkv", .spec = .scalar_u32, .required = true },
+    .{ .name = "hd", .spec = .scalar_u32, .required = true },
+    .{ .name = "qsa_hd", .spec = .scalar_u32, .required = true },
+};
+
+pub const graph_qwen4_kv_path_gather_append_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_kv_path_gather_append_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &KV_PATH_GATHER_APPEND_ROOT_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "KvPathGatherAppendCore",
+                .cpp_header = "qwen4_model/spec_commit_gather.qkh.hpp",
+            },
+            CONSTRAINTS_8,
+            0,
+            makeRefFn("kv_path_gather_append_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_kv_path_gather_loader, .store = &node_kv_cache_append_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_U32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_U32, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
 // ── Derived Host ABI Params Structs ──────────────────────────────────────────
 
 pub const Dflash2DynConvParams = params.HostParamsType(graph_qwen4_dflash2_dyn_conv_stage0.single);
@@ -2825,8 +3072,10 @@ pub const ArgmaxFiniteF32Stage1Params = params.HostParamsType(graph_qwen4_argmax
 pub const ArgmaxFiniteF32Stage2Params = params.HostParamsType(graph_qwen4_argmax_finite_f32_stage2.single);
 pub const Hint8MoeDecodeS1Params = params.HostParamsType(graph_qwen4_hint8_moe_decode_s1.single);
 pub const Hint8MoeDecodeS2Params = params.HostParamsType(graph_qwen4_hint8_moe_decode_s2_wsum_shared.single);
+pub const RowGatherBf16Params = params.HostParamsType(graph_qwen4_row_gather_bf16.single);
+pub const KvPathGatherAppendParams = params.HostParamsType(graph_qwen4_kv_path_gather_append_bf16.single);
 
-// ── Complete Graph Catalog (33 Composable Qwen4-Model Graphs) ────────────────
+// ── Complete Graph Catalog (35 Composable Qwen4-Model Graphs) ────────────────
 
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_ple_gather_host_bf16 },
@@ -2862,6 +3111,8 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_argmax_finite_f32_stage2, .math_mode = "precise" },
     .{ .graph = graph_qwen4_hint8_moe_decode_s1 },
     .{ .graph = graph_qwen4_hint8_moe_decode_s2_wsum_shared },
+    .{ .graph = graph_qwen4_row_gather_bf16 },
+    .{ .graph = graph_qwen4_kv_path_gather_append_bf16 },
 };
 
 comptime {
@@ -2887,4 +3138,6 @@ comptime {
     if (@sizeOf(ArgmaxFiniteF32Stage2Params) != 8) @compileError("ArgmaxFiniteF32Stage2Params must be 2 u32 words (8 bytes)");
     if (@sizeOf(Hint8MoeDecodeS1Params) != 16) @compileError("Hint8MoeDecodeS1Params must be 4 u32 words (16 bytes)");
     if (@sizeOf(Hint8MoeDecodeS2Params) != 16) @compileError("Hint8MoeDecodeS2Params must be 4 u32 words (16 bytes)");
+    if (@sizeOf(RowGatherBf16Params) != 8) @compileError("RowGatherBf16Params must be 2 u32 words (8 bytes)");
+    if (@sizeOf(KvPathGatherAppendParams) != 28) @compileError("KvPathGatherAppendParams must be 7 u32 words (28 bytes)");
 }

@@ -8231,8 +8231,10 @@ test "qwen4 branching-tree verify + 4-subsystem path-gather commit matches seque
         conv_rows_t.hostSlice(i32).?[1] = 3 + @as(i32, path[2]);
         conv_rows_t.hostSlice(i32).?[2] = 3 + @as(i32, path[3]);
 
-        const ck_contig = try sc_arena.allocTensor(&.{ 1, 2, 4, 256 }, .bfloat16);
-        const cv_contig = try sc_arena.allocTensor(&.{ 1, 2, 4, 256 }, .bfloat16);
+        const kraw_dst = try sc_arena.allocTensor(&.{ 4, 128 }, .bfloat16);
+        const ple_rows_t = try sc_arena.allocTensor(&.{9}, .int32);
+        const ple_src_rows = [_]i32{ 4, 5, 6, 7, 8, 9 + @as(i32, path[0]), 9 + @as(i32, path[1]), 9 + @as(i32, path[2]), 9 + @as(i32, path[3]) };
+        @memcpy(ple_rows_t.hostSlice(i32).?, &ple_src_rows);
 
         const st_in = if (slot_tree.gdn_buf_idx == 1) slot_tree.gdn_states_alt.?[0].raw else slot_tree.gdn_states[0].raw;
         const st_out = if (slot_tree.gdn_buf_idx == 0) slot_tree.gdn_states_alt.?[0].raw else slot_tree.gdn_states[0].raw;
@@ -8252,6 +8254,7 @@ test "qwen4 branching-tree verify + 4-subsystem path-gather commit matches seque
         var cb = try ctx.beginCommandBuffer(false);
         defer cb.release();
         var enc = try cb.beginComputeConcurrent();
+        // Wave 1 (ALL concurrent, zero intermediate barriers):
         // 1) GDN non-sequential path replay
         _ = try turbonax_gdn.encodeDecodeReplay(ctx.dev, &ctx.pipelines, &enc, .{
             .state_in = st_in,
@@ -8265,45 +8268,48 @@ test "qwen4 branching-tree verify + 4-subsystem path-gather commit matches seque
             .state_out = st_out,
             .conv_out = co_v,
         });
-        // 2) Full-Attn KV cache path-gather `[0, 2, 5, 7]` -> append at `kv_pos = 4` (contiguous `[1, 256]` slices)
-        const ck_all = vc.attn_cand_k[0];
-        const cv_all = vc.attn_cand_v[0];
-        for (path, 0..) |node, pi| {
-            for (0..2) |h_i| {
-                const ck_s_off = (h_i * @as(usize, @intCast(ck_all.strides[1])) + @as(usize, node) * @as(usize, @intCast(ck_all.strides[2]))) * 2;
-                const ck_d_off = (h_i * @as(usize, @intCast(ck_contig.strides[1])) + pi * @as(usize, @intCast(ck_contig.strides[2]))) * 2;
-                var ck_src = try qs.Tensor.initContiguous(ck_all.mtlBuf(), ck_all.byteOffset() + ck_s_off, if (ck_all.hostPtr()) |p| p + ck_s_off else null, &.{ 1, 256 }, .bfloat16);
-                ck_src.owner = ck_all.owner;
-                var ck_dst = try qs.Tensor.initContiguous(ck_contig.mtlBuf(), ck_contig.byteOffset() + ck_d_off, if (ck_contig.hostPtr()) |p| p + ck_d_off else null, &.{ 1, 256 }, .bfloat16);
-                ck_dst.owner = ck_contig.owner;
-                try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, ck_src, ck_dst);
-
-                const cv_s_off = (h_i * @as(usize, @intCast(cv_all.strides[1])) + @as(usize, node) * @as(usize, @intCast(cv_all.strides[2]))) * 2;
-                const cv_d_off = (h_i * @as(usize, @intCast(cv_contig.strides[1])) + pi * @as(usize, @intCast(cv_contig.strides[2]))) * 2;
-                var cv_src = try qs.Tensor.initContiguous(cv_all.mtlBuf(), cv_all.byteOffset() + cv_s_off, if (cv_all.hostPtr()) |p| p + cv_s_off else null, &.{ 1, 256 }, .bfloat16);
-                cv_src.owner = cv_all.owner;
-                var cv_dst = try qs.Tensor.initContiguous(cv_contig.mtlBuf(), cv_contig.byteOffset() + cv_d_off, if (cv_contig.hostPtr()) |p| p + cv_d_off else null, &.{ 1, 256 }, .bfloat16);
-                cv_dst.owner = cv_contig.owner;
-                try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, cv_src, cv_dst);
-            }
-        }
-        enc.memoryBarrierBuffers();
-        try qs.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, ck_contig, cv_contig, slot_tree.kv_k_caches[0], slot_tree.kv_v_caches[0], slot_tree.kv_pos);
-
-        // 3) PLE rolling conv state path-gather (`state_len = 9`, `k_commit = 4`: rows `4..9` + `9 + path[0..4]`)
+        // 2) Full-Attn KV + kraw single-dispatch KGDAG path-gather & append (`[0, 2, 5, 7]` -> `kv_pos = 4`)
+        _ = try qwen4_model.dispatch.encodeKvPathGatherAppend(ctx.dev, &ctx.pipelines, &enc, .{
+            .cand_k = vc.attn_cand_k[0],
+            .cand_v = vc.attn_cand_v[0],
+            .cand_kraw = vc.attn_cand_kraw[0],
+            .path = path_t,
+            .kv_k_dst = slot_tree.kv_k_caches[0],
+            .kv_v_dst = slot_tree.kv_v_caches[0],
+            .kraw_dst = kraw_dst,
+            .k_commit = 4,
+            .hkv = 2,
+            .hd = 256,
+            .qsa_hd = 128,
+            .active_len = 8,
+            .ctx_win = ctx_win,
+            .base_pos = slot_tree.kv_pos,
+        });
+        // 3) PLE rolling conv state single-dispatch KGDAG row gather (`state_len = 9`)
         const pcat = vc.ple_conv_cat.?;
         const pcs = slot_tree.ple_conv_state.?;
-        const ple_row_bytes: usize = 8192 * 2;
-        const ple_src_rows = [_]usize{ 4, 5, 6, 7, 8, 9 + path[0], 9 + path[1], 9 + path[2], 9 + path[3] };
-        for (ple_src_rows, 0..) |sr, dr| {
-            var src_r = try qs.Tensor.initContiguous(pcat.mtlBuf(), pcat.byteOffset() + sr * ple_row_bytes, if (pcat.hostPtr()) |p| p + sr * ple_row_bytes else null, &.{ 1, 8192 }, .bfloat16);
-            src_r.owner = pcat.owner;
-            var dst_r = try qs.Tensor.initContiguous(pcs.mtlBuf(), pcs.byteOffset() + dr * ple_row_bytes, if (pcs.hostPtr()) |p| p + dr * ple_row_bytes else null, &.{ 1, 8192 }, .bfloat16);
-            dst_r.owner = pcs.owner;
-            try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, src_r, dst_r);
-        }
+        var pcat_2d = try qs.Tensor.initContiguous(pcat.mtlBuf(), pcat.byteOffset(), pcat.hostPtr(), &.{ 17, 8192 }, .bfloat16);
+        pcat_2d.owner = pcat.owner;
+        var pcs_2d = try qs.Tensor.initContiguous(pcs.mtlBuf(), pcs.byteOffset(), pcs.hostPtr(), &.{ 9, 8192 }, .bfloat16);
+        pcs_2d.owner = pcs.owner;
+        _ = try qwen4_model.dispatch.encodeRowGatherBf16(ctx.dev, &ctx.pipelines, &enc, .{
+            .src = pcat_2d,
+            .row_idx = ple_rows_t,
+            .dst = pcs_2d,
+            .n_rows = 9,
+            .width = 8192,
+        });
         enc.end();
         _ = try cb.commitAndWait();
+
+        // Verify bit-exact 0-ULP `kraw_dst` gather from `encodeKvPathGatherAppend`
+        const kr_src_s = vc.attn_cand_kraw[0].hostSlice(u16).?;
+        const kr_dst_s = kraw_dst.hostSlice(u16).?;
+        for (path, 0..) |node, pi| {
+            for (0..128) |d_i| {
+                try std.testing.expectEqual(kr_src_s[@as(usize, node) * 128 + d_i], kr_dst_s[pi * 128 + d_i]);
+            }
+        }
 
         slot_tree.gdn_buf_idx ^= 1;
         slot_tree.kv_pos += 4;

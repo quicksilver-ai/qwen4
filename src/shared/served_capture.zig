@@ -1399,6 +1399,46 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 std.debug.print("served_capture: GDN encodeDecodeReplay failed: {s}\n", .{@errorName(err)});
                 return err;
             };
+            // Capture composable speculative commit KGDAGs (`encodeKvPathGatherAppend` + `encodeRowGatherBf16`)
+            // so branching-tree and partial-accept commits execute with `rt_jit == 0`.
+            const kraw_cap_dst = try sc_arena.allocTensor(&.{ 2, 128 }, .bfloat16);
+            var ck_cap = try qs.Tensor.initContiguous(cand_k[0].mtlBuf(), cand_k[0].byteOffset(), cand_k[0].hostPtr(), &.{ 1, 2, 8, 256 }, .bfloat16);
+            ck_cap.owner = cand_k[0].owner;
+            var cv_cap = try qs.Tensor.initContiguous(cand_v[0].mtlBuf(), cand_v[0].byteOffset(), cand_v[0].hostPtr(), &.{ 1, 2, 8, 256 }, .bfloat16);
+            cv_cap.owner = cand_v[0].owner;
+            var kr_cap = try qs.Tensor.initContiguous(cand_kr[0].mtlBuf(), cand_kr[0].byteOffset(), cand_kr[0].hostPtr(), &.{ 8, 128 }, .bfloat16);
+            kr_cap.owner = cand_kr[0].owner;
+            _ = qwen4_model.dispatch.encodeKvPathGatherAppend(ctx.dev, &ctx.pipelines, &c_enc, .{
+                .cand_k = ck_cap,
+                .cand_v = cv_cap,
+                .cand_kraw = kr_cap,
+                .path = path_t,
+                .kv_k_dst = kvk[0],
+                .kv_v_dst = kvv[0],
+                .kraw_dst = kraw_cap_dst,
+                .k_commit = 2,
+                .hkv = 2,
+                .hd = 256,
+                .qsa_hd = 128,
+                .active_len = 8,
+                .ctx_win = @intCast(kvk[0].shape[2]),
+                .base_pos = 0,
+            }) catch |err| {
+                std.debug.print("served_capture: encodeKvPathGatherAppend failed: {s}\n", .{@errorName(err)});
+                return err;
+            };
+            const rg_dst = try sc_arena.allocTensor(&.{ 2, 2048 }, .bfloat16);
+            const rg_src = try sc_arena.allocTensor(&.{ 8, 2048 }, .bfloat16);
+            _ = qwen4_model.dispatch.encodeRowGatherBf16(ctx.dev, &ctx.pipelines, &c_enc, .{
+                .src = rg_src,
+                .row_idx = path_t,
+                .dst = rg_dst,
+                .n_rows = 2,
+                .width = 2048,
+            }) catch |err| {
+                std.debug.print("served_capture: encodeRowGatherBf16 failed: {s}\n", .{@errorName(err)});
+                return err;
+            };
             var mtp_obs = mtp_st;
             mtp_obs.reset();
             const mtp_cap_host_small: drafter_mtp.MtpHostScratch = .{

@@ -1517,3 +1517,139 @@ pub fn encodePleTreeConvAdd(
     try dispatchWithHook(enc, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
+
+// ── 14. Speculative-Tree Commit Gather KGDAGs ───────────────────────────────
+
+pub const RowGatherBf16Args = struct {
+    src: qs.Tensor, // [*, width] bf16
+    row_idx: qs.Tensor, // [n_rows] i32
+    dst: qs.Tensor, // [n_rows, width] bf16
+    n_rows: u32,
+    width: u32,
+};
+
+pub fn encodeRowGatherBf16(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    args: RowGatherBf16Args,
+) DispatchError!DispatchResult {
+    if (args.n_rows == 0 or args.width == 0) return error.InvalidShape;
+    if (args.src.dtype != .bfloat16 or args.row_idx.dtype != .int32 or args.dst.dtype != .bfloat16) {
+        return error.InvalidDType;
+    }
+    if (!isRowContiguous(args.src) or !isRowContiguous(args.row_idx) or !isRowContiguous(args.dst)) {
+        return error.InvalidShape;
+    }
+    const dst_need: u64 = @as(u64, args.n_rows) * @as(u64, args.width);
+    if (args.src.elemCount() < args.width or args.row_idx.elemCount() < args.n_rows or args.dst.elemCount() < dst_need) {
+        return error.InvalidShape;
+    }
+
+    const root = graphs.graph_qwen4_row_gather_bf16.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_row_gather_bf16_metal_fn,
+        .msl_source = fusion_gen.qwen4_row_gather_bf16_metal_msl,
+        .math_mode = fusion_gen.qwen4_row_gather_bf16_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
+
+    const p: graphs.RowGatherBf16Params = .{
+        .n_rows = args.n_rows,
+        .width = args.width,
+    };
+    const grid = [3]u32{ ceilDiv(args.width, 256), args.n_rows, 1 };
+    const tg = [3]u32{ 256, 1, 1 };
+    enc.setPipeline(pso);
+    try enc.setTensorReadOnly(args.src, comptime bufSlot(root, "src"));
+    try enc.setTensorReadOnly(args.row_idx, comptime bufSlot(root, "row_idx"));
+    try enc.setTensor(args.dst, comptime bufSlot(root, "dst"));
+    try enc.setValue(graphs.RowGatherBf16Params, &p, comptime paramsSlot(root));
+    try dispatchWithHook(enc, root.map.id, grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
+pub const KvPathGatherAppendArgs = struct {
+    cand_k: qs.Tensor, // [1, hkv, active_len, hd] bf16
+    cand_v: qs.Tensor, // [1, hkv, active_len, hd] bf16
+    cand_kraw: qs.Tensor, // [active_len, qsa_hd] bf16
+    path: qs.Tensor, // [k_commit] i32
+    kv_k_dst: qs.Tensor, // [1, hkv, ctx_win, hd] bf16
+    kv_v_dst: qs.Tensor, // [1, hkv, ctx_win, hd] bf16
+    kraw_dst: qs.Tensor, // [k_commit, qsa_hd] bf16
+    k_commit: u32,
+    hkv: u32,
+    hd: u32,
+    qsa_hd: u32,
+    active_len: u32,
+    ctx_win: u32,
+    base_pos: u32,
+};
+
+pub fn encodeKvPathGatherAppend(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    args: KvPathGatherAppendArgs,
+) DispatchError!DispatchResult {
+    if (args.k_commit == 0 or args.hkv == 0 or args.hd == 0 or args.active_len == 0 or args.ctx_win == 0) {
+        return error.InvalidShape;
+    }
+    const end_pos = std.math.add(u32, args.base_pos, args.k_commit) catch return error.InvalidShape;
+    if (end_pos > args.ctx_win) return error.InvalidShape;
+    const kv_elems = std.math.mul(u32, args.hkv, args.hd) catch return error.InvalidShape;
+    const total_elems = std.math.add(u32, kv_elems, args.qsa_hd) catch return error.InvalidShape;
+    if (total_elems == 0) return error.InvalidShape;
+
+    if (args.cand_k.dtype != .bfloat16 or args.cand_v.dtype != .bfloat16 or
+        args.cand_kraw.dtype != .bfloat16 or args.path.dtype != .int32 or
+        args.kv_k_dst.dtype != .bfloat16 or args.kv_v_dst.dtype != .bfloat16 or
+        args.kraw_dst.dtype != .bfloat16)
+        return error.InvalidDType;
+    if (!isRowContiguous(args.cand_k) or !isRowContiguous(args.cand_v) or
+        !isRowContiguous(args.cand_kraw) or !isRowContiguous(args.path) or
+        !isRowContiguous(args.kv_k_dst) or !isRowContiguous(args.kv_v_dst) or
+        !isRowContiguous(args.kraw_dst))
+        return error.InvalidShape;
+
+    const cand_kv_need: u64 = @as(u64, kv_elems) * @as(u64, args.active_len);
+    const dst_kv_need: u64 = @as(u64, kv_elems) * @as(u64, args.ctx_win);
+    const cand_kraw_need: u64 = @as(u64, args.active_len) * @as(u64, args.qsa_hd);
+    const dst_kraw_need: u64 = @as(u64, args.k_commit) * @as(u64, args.qsa_hd);
+    if (args.cand_k.elemCount() < cand_kv_need or args.cand_v.elemCount() < cand_kv_need or
+        args.kv_k_dst.elemCount() < dst_kv_need or args.kv_v_dst.elemCount() < dst_kv_need or
+        args.cand_kraw.elemCount() < cand_kraw_need or args.kraw_dst.elemCount() < dst_kraw_need or
+        args.path.elemCount() < args.k_commit)
+        return error.InvalidShape;
+
+    const root = graphs.graph_qwen4_kv_path_gather_append_bf16.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_kv_path_gather_append_bf16_metal_fn,
+        .msl_source = fusion_gen.qwen4_kv_path_gather_append_bf16_metal_msl,
+        .math_mode = fusion_gen.qwen4_kv_path_gather_append_bf16_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
+
+    const p: graphs.KvPathGatherAppendParams = .{
+        .k_commit = args.k_commit,
+        .hkv = args.hkv,
+        .hd = args.hd,
+        .qsa_hd = args.qsa_hd,
+        .active_len = args.active_len,
+        .ctx_win = args.ctx_win,
+        .base_pos = args.base_pos,
+    };
+    const grid = [3]u32{ ceilDiv(total_elems, 256), args.k_commit, 1 };
+    const tg = [3]u32{ 256, 1, 1 };
+    enc.setPipeline(pso);
+    try enc.setTensorReadOnly(args.cand_k, comptime bufSlot(root, "cand_k"));
+    try enc.setTensorReadOnly(args.cand_v, comptime bufSlot(root, "cand_v"));
+    try enc.setTensorReadOnly(args.cand_kraw, comptime bufSlot(root, "cand_kraw"));
+    try enc.setTensorReadOnly(args.path, comptime bufSlot(root, "path"));
+    try enc.setTensor(args.kv_k_dst, comptime bufSlot(root, "kv_k_dst"));
+    try enc.setTensor(args.kv_v_dst, comptime bufSlot(root, "kv_v_dst"));
+    try enc.setTensor(args.kraw_dst, comptime bufSlot(root, "kraw_dst"));
+    try enc.setValue(graphs.KvPathGatherAppendParams, &p, comptime paramsSlot(root));
+    try dispatchWithHook(enc, root.map.id, grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}

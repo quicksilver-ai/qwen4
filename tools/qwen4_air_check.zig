@@ -72,6 +72,9 @@ const EXPECTED_SHADERS = [_]ShaderSpec{
     // M=1 HINT8 MoE decode Stage 1 + Stage 2 sum+shared (2 graphs)
     .{ .graph_id = "qwen4_hint8_moe_decode_s1" },
     .{ .graph_id = "qwen4_hint8_moe_decode_s2_wsum_shared" },
+    // Speculative-tree commit gather KGDAGs (2 graphs)
+    .{ .graph_id = "qwen4_row_gather_bf16" },
+    .{ .graph_id = "qwen4_kv_path_gather_append_bf16" },
 };
 
 const MetalToolchain = struct {
