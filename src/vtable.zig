@@ -659,6 +659,33 @@ pub fn verifySpeculativeTree(
     return Verdict.ok;
 }
 
+/// Single-CB READ-ONLY branching-tree target verification returning full F32 target logits
+/// (`out_verify_logits[0..tree.len]`, each `[vocab_size]` F32) for stochastic speculative sampling.
+pub fn verifySpeculativeTreeLogits(
+    model: *anyopaque,
+    slot: u32,
+    tree: *const spec_tree.SpecTree,
+    out_verify_logits: []QsLogitsView,
+) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
+        return Verdict.refuse(.failed, "invalid qwen4 slot");
+    }
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    if (out_verify_logits.len < tree.len) return Verdict.refuse(.failed, "out_verify_logits buffer too small");
+    var row_slices: [@import("shared/spec_decode.zig").MAX_VERIFY_TOKENS]?[]const f32 = @splat(null);
+    const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
+    _ = gpu.verifySpeculativeTreeLogits(slot, tree, row_slices[0..tree.len], ple_ptr, &h.engine.telemetry) catch |err| {
+        std.log.err("qwen4 metal verifySpeculativeTreeLogits failed: {s}", .{@errorName(err)});
+        return .{ .code = .failed, .why = Str.of(@errorName(err)) };
+    };
+    for (0..tree.len) |vi| {
+        const rs = row_slices[vi] orelse return Verdict.refuse(.failed, "missing verify tree logits row");
+        out_verify_logits[vi] = .{ .ptr = rs.ptr, .len = @intCast(rs.len) };
+    }
+    return Verdict.ok;
+}
+
 /// 1-CB chained greedy speculative round (`draft_chain -> tree_verify -> GPU argmax+finite`).
 /// Strictly READ-ONLY on live slot state; caller follows with `commitSpeculative` / `commitSpeculativeTree`.
 pub fn runGreedySpeculativeRound(

@@ -2307,12 +2307,38 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!gpu_step.StepReceipt {
+        return self.verifySpeculativeTreeImpl(slot, tree, out_verify_argmax, null, ple_ngram, telemetry);
+    }
+
+    /// Strictly READ-ONLY single-CB branching-tree target verify returning full F32 target logits
+    /// (`[tree.len, vocab_size]`) via `lm_direct_f32` (skipping Q2 greedy argmax) for unbiased
+    /// stochastic speculative verification (`temperature > 0`). Zero extra shaders (`rt_jit=0`).
+    pub fn verifySpeculativeTreeLogits(
+        self: *MetalExecutor,
+        slot: u32,
+        tree: *const spec_tree.SpecTree,
+        out_verify_logits: []?[]const f32,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        telemetry: *telemetry_mod.CallTelemetry,
+    ) ExecutorError!gpu_step.StepReceipt {
+        return self.verifySpeculativeTreeImpl(slot, tree, null, out_verify_logits, ple_ngram, telemetry);
+    }
+
+    fn verifySpeculativeTreeImpl(
+        self: *MetalExecutor,
+        slot: u32,
+        tree: *const spec_tree.SpecTree,
+        out_verify_argmax: ?[]u32,
+        out_verify_logits: ?[]?[]const f32,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        telemetry: *telemetry_mod.CallTelemetry,
+    ) ExecutorError!gpu_step.StepReceipt {
         if (slot >= self.slot_states.len) return error.InvalidSlot;
         const sl = &self.slot_states[slot];
         const m_verify = tree.len;
-        if (m_verify < 2 or m_verify > spec_decode.MAX_VERIFY_TOKENS or out_verify_argmax.len < m_verify) {
-            return error.InvalidShape;
-        }
+        if (m_verify < 2 or m_verify > spec_decode.MAX_VERIFY_TOKENS) return error.InvalidShape;
+        if (out_verify_argmax) |oa| if (oa.len < m_verify) return error.InvalidShape;
+        if (out_verify_logits) |ol| if (ol.len < m_verify) return error.InvalidShape;
         if (sl.verify_capture == null) return error.NoActiveVerifyCapture;
 
         sl.dirty = true;
@@ -2345,7 +2371,9 @@ pub const MetalExecutor = struct {
         const part_val = try self.scratch_arena.allocTensor(&.{ @intCast(m_verify), 64 }, .float32);
         const part_idx = try self.scratch_arena.allocTensor(&.{ @intCast(m_verify), 64 }, .int32);
 
-        const use_q2_verify = self.active_route == .hint8 and
+        const want_full_logits = out_verify_logits != null;
+        const use_q2_verify = !want_full_logits and
+            self.active_route == .hint8 and
             self.weights.lm_head == .hint8 and
             self.weights.lm_head_q2 != null and
             m_verify <= 16;
@@ -2416,8 +2444,16 @@ pub const MetalExecutor = struct {
 
         if (nonfinite_flag.hostSlice(u32).?[0] != 0) return error.NonFiniteLogits;
 
-        const vam_s = verify_argmax_gpu.hostSlice(i32) orelse return error.InvalidShape;
-        for (0..m_verify) |vi| out_verify_argmax[vi] = @intCast(vam_s[vi]);
+        if (out_verify_argmax) |oa| {
+            const vam_s = verify_argmax_gpu.hostSlice(i32) orelse return error.InvalidShape;
+            for (0..m_verify) |vi| oa[vi] = @intCast(vam_s[vi]);
+        }
+        if (out_verify_logits) |ol| {
+            const v_len: usize = @intCast(self.cfg.vocab_size);
+            for (0..m_verify) |vi| {
+                ol[vi] = sliceRowF32(sl.logits_f32, vi, v_len) orelse return error.InvalidShape;
+            }
+        }
 
         const vc = &sl.verify_capture.?;
         vc.active_len = m_verify;

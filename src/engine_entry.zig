@@ -522,12 +522,407 @@ const Qwen4EngineRuntime = struct {
         return self.isEos(req, tok);
     }
 
-    fn isPureGreedy(sampling: Sampling) bool {
-        return sampling.temperature <= 0.0 and
-            sampling.repeat_penalty == 1.0 and
+    fn noSamplingPenalties(sampling: Sampling) bool {
+        return sampling.repeat_penalty == 1.0 and
             sampling.frequency_penalty == 0.0 and
             sampling.presence_penalty == 0.0 and
             sampling.logit_bias.len == 0;
+    }
+
+    fn isPureGreedy(sampling: Sampling) bool {
+        return sampling.temperature <= 0.0 and noSamplingPenalties(sampling);
+    }
+
+    /// Exact Salmon et al. (2011) Philox-4x32-10 counter-based PRNG (matches quickdraft ABI v3).
+    const Philox4x32 = struct {
+        const M0: u32 = 0xD2511F53;
+        const M1: u32 = 0xCD9E8D57;
+        const W0: u32 = 0x9E3779B9;
+        const W1: u32 = 0xBB67AE85;
+
+        key: [2]u32,
+        base_ctr: [2]u32,
+        stream_id: u32 = 0,
+
+        fn init(request_seed: u64, round_id: u64, stream_id: u32) Philox4x32 {
+            return .{
+                .key = .{ @truncate(request_seed), @truncate(request_seed >> 32) },
+                .base_ctr = .{ @truncate(round_id), @truncate(round_id >> 32) },
+                .stream_id = stream_id,
+            };
+        }
+
+        inline fn mulHiLo(a: u32, b: u32) struct { hi: u32, lo: u32 } {
+            const prod: u64 = @as(u64, a) * @as(u64, b);
+            return .{ .hi = @truncate(prod >> 32), .lo = @truncate(prod) };
+        }
+
+        fn block(self: Philox4x32, sub_counter: u32) [4]u32 {
+            var ctr = [4]u32{ self.base_ctr[0], self.base_ctr[1], sub_counter, self.stream_id };
+            var k = self.key;
+            var r: usize = 0;
+            while (r < 10) : (r += 1) {
+                const p0 = mulHiLo(M0, ctr[0]);
+                const p1 = mulHiLo(M1, ctr[2]);
+                ctr = .{ p1.hi ^ ctr[1] ^ k[0], p1.lo, p0.hi ^ ctr[3] ^ k[1], p0.lo };
+                k[0] +%= W0;
+                k[1] +%= W1;
+            }
+            return ctr;
+        }
+
+        fn uniformF32(self: Philox4x32, draw_index: u32) f32 {
+            const word = self.block(draw_index >> 2)[draw_index & 3];
+            return @as(f32, @floatFromInt(word >> 8)) * (1.0 / 16777216.0);
+        }
+    };
+
+    /// Exact filtered per-row target distribution shared by `sampleNextTokenSliceWithScratch`
+    /// and lazy stochastic tree verification (`verifyTreeStochasticLazy`), ensuring identical
+    /// `temperature`, `top_k ∩ min_p`, `top_p`, and tie-breaking semantics.
+    const FilteredRowDist = union(enum) {
+        greedy: u32,
+        sparse: struct {
+            items: []const SamplerCand,
+            total_w: f64,
+        },
+        unfiltered: struct {
+            logits: []const f32,
+            max_v: f32,
+            inv_t: f32,
+            total_w: f64,
+            best_i: u32,
+        },
+
+        fn probOf(self: *const FilteredRowDist, tok: u32) f64 {
+            switch (self.*) {
+                .greedy => |best| return if (tok == best) 1.0 else 0.0,
+                .sparse => |sp| {
+                    if (sp.total_w <= 0.0) return 0.0;
+                    for (sp.items) |c| {
+                        if (c.tok == tok) return c.weight / sp.total_w;
+                    }
+                    return 0.0;
+                },
+                .unfiltered => |uf| {
+                    if (uf.total_w <= 0.0 or tok >= uf.logits.len) return 0.0;
+                    const v = uf.logits[tok];
+                    if (std.math.isNan(v) or !std.math.isFinite(v)) return 0.0;
+                    const scaled = @as(f64, (v - uf.max_v) * uf.inv_t);
+                    if (scaled <= -80.0) return 0.0;
+                    return @exp(scaled) / uf.total_w;
+                },
+            }
+        }
+
+        fn sampleResidual(self: *const FilteredRowDist, rejected: []const u32, rem_mass: f64, u_01: f64) u32 {
+            switch (self.*) {
+                .greedy => |best| return best,
+                .sparse => |sp| {
+                    if (sp.items.len == 0) return 0;
+                    const eff_sum = sp.total_w * rem_mass;
+                    if (eff_sum <= 1e-12) {
+                        // All mass exhausted by floating-point rounding: pick first non-rejected item.
+                        for (sp.items) |c| {
+                            if (!sliceContainsU32(rejected, c.tok)) return c.tok;
+                        }
+                        return sp.items[0].tok;
+                    }
+                    const target = u_01 * eff_sum;
+                    var acc: f64 = 0.0;
+                    var last_valid: u32 = sp.items[0].tok;
+                    for (sp.items) |c| {
+                        if (sliceContainsU32(rejected, c.tok)) continue;
+                        last_valid = c.tok;
+                        acc += c.weight;
+                        if (acc >= target) return c.tok;
+                    }
+                    return last_valid;
+                },
+                .unfiltered => |uf| {
+                    const eff_sum = uf.total_w * rem_mass;
+                    if (eff_sum <= 1e-12) return uf.best_i;
+                    const target = u_01 * eff_sum;
+                    var acc: f64 = 0.0;
+                    var last_valid: u32 = uf.best_i;
+                    for (uf.logits, 0..) |v, i| {
+                        const ti: u32 = @intCast(i);
+                        if (sliceContainsU32(rejected, ti)) continue;
+                        if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
+                        const scaled = @as(f64, (v - uf.max_v) * uf.inv_t);
+                        if (scaled > -80.0) {
+                            last_valid = ti;
+                            acc += @exp(scaled);
+                            if (acc >= target) return ti;
+                        }
+                    }
+                    return last_valid;
+                },
+            }
+        }
+    };
+
+    fn sliceContainsU32(hay: []const u32, needle: u32) bool {
+        for (hay) |x| if (x == needle) return true;
+        return false;
+    }
+
+    fn buildFilteredRowDist(
+        allocator: std.mem.Allocator,
+        scratch: *SamplerScratch,
+        raw_logits: []const f32,
+        sampling: Sampling,
+    ) FilteredRowDist {
+        const n = raw_logits.len;
+        if (n == 0) return .{ .greedy = 0 };
+
+        // Find argmax (skipping NaNs, tie-breaking to lowest token id; `+inf` wins as in mlx-serve/quickengine).
+        var max_v: f32 = -std.math.inf(f32);
+        var best_i: u32 = 0;
+        for (raw_logits, 0..) |v, i| {
+            if (!std.math.isNan(v) and v > max_v) {
+                max_v = v;
+                best_i = @intCast(i);
+            }
+        }
+        if (max_v == -std.math.inf(f32)) return .{ .greedy = 0 };
+
+        // Greedy path when temperature <= 0, top_k == 1, min_p >= 1.0, or max logit is +inf.
+        if (sampling.temperature <= 0.0 or sampling.top_k == 1 or sampling.min_p >= 1.0 or std.math.isPositiveInf(max_v)) {
+            return .{ .greedy = best_i };
+        }
+
+        const inv_t: f32 = 1.0 / sampling.temperature;
+        const has_top_k = sampling.top_k > 0 and sampling.top_k < n;
+        const has_top_p = sampling.top_p > 0.0 and sampling.top_p < 1.0;
+        const has_min_p = sampling.min_p > 0.0 and sampling.min_p < 1.0;
+
+        // Fast zero-allocation streaming softmax when no top_k / top_p / min_p filter is active.
+        if (!has_top_k and !has_top_p and !has_min_p) {
+            var sum: f64 = 0.0;
+            for (raw_logits) |v| {
+                if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
+                const scaled = @as(f64, (v - max_v) * inv_t);
+                if (scaled > -80.0) sum += @exp(scaled);
+            }
+            if (sum <= 0.0) return .{ .greedy = best_i };
+            return .{ .unfiltered = .{
+                .logits = raw_logits,
+                .max_v = max_v,
+                .inv_t = inv_t,
+                .total_w = sum,
+                .best_i = best_i,
+            } };
+        }
+
+        // Filtered sampling (`top_k ∩ min_p`, then `top_p`) on temperature-scaled probabilities
+        // reusing `scratch.cands` (zero per-token heap allocation after warmup, zero full-vocab sort).
+        const min_scaled: f64 = if (has_min_p) @max(-40.0, @log(@as(f64, sampling.min_p))) else -40.0;
+        const fast_cut: f64 = @max(min_scaled, -10.0);
+
+        scratch.cands.clearRetainingCapacity();
+        var full_total_w: f64 = 0.0;
+        var high_w: f64 = 0.0;
+
+        for (raw_logits, 0..) |v, i| {
+            if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
+            const scaled = @as(f64, (v - max_v) * inv_t);
+            const is_best = @as(u32, @intCast(i)) == best_i;
+            if (scaled < min_scaled and !is_best) continue;
+            const w = @exp(scaled);
+            full_total_w += w;
+            if (scaled >= fast_cut or is_best) {
+                scratch.cands.append(allocator, .{
+                    .tok = @intCast(i),
+                    .logit = v,
+                    .weight = w,
+                }) catch return .{ .greedy = best_i };
+                high_w += w;
+            }
+        }
+
+        const k_lim: usize = if (has_top_k) @as(usize, @intCast(sampling.top_k)) else 0;
+        const fast_tier_complete = (min_scaled >= fast_cut) or
+            (has_top_k and scratch.cands.items.len >= k_lim) or
+            (!has_top_k and has_top_p and high_w >= @as(f64, sampling.top_p) * full_total_w);
+
+        if (!fast_tier_complete) {
+            scratch.cands.clearRetainingCapacity();
+            for (raw_logits, 0..) |v, i| {
+                if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
+                const scaled = @as(f64, (v - max_v) * inv_t);
+                const is_best = @as(u32, @intCast(i)) == best_i;
+                if (scaled < min_scaled and !is_best) continue;
+                scratch.cands.append(allocator, .{
+                    .tok = @intCast(i),
+                    .logit = v,
+                    .weight = @exp(scaled),
+                }) catch return .{ .greedy = best_i };
+            }
+        }
+        if (scratch.cands.items.len <= 1) return .{ .greedy = best_i };
+
+        var keep: usize = scratch.cands.items.len;
+        if (has_top_k) {
+            keep = @min(keep, k_lim);
+            if (keep == 0) return .{ .greedy = best_i };
+            if (scratch.cands.items.len > keep) {
+                selectTopK(scratch.cands.items, keep);
+            }
+            std.mem.sort(SamplerCand, scratch.cands.items[0..keep], {}, candBetter);
+        } else if (has_top_p) {
+            std.mem.sort(SamplerCand, scratch.cands.items, {}, candBetter);
+        } else {
+            if (full_total_w <= 0.0) return .{ .greedy = best_i };
+            return .{ .sparse = .{ .items = scratch.cands.items, .total_w = full_total_w } };
+        }
+
+        var total_w: f64 = 0.0;
+        if (has_top_k) {
+            for (scratch.cands.items[0..keep]) |c| total_w += c.weight;
+        } else {
+            total_w = full_total_w;
+        }
+        if (total_w <= 0.0) return .{ .greedy = scratch.cands.items[0].tok };
+
+        var sample_sum: f64 = total_w;
+        if (has_top_p) {
+            const thresh: f64 = @as(f64, sampling.top_p) * total_w;
+            var cum: f64 = 0.0;
+            var p_keep: usize = 0;
+            for (scratch.cands.items[0..keep], 0..) |c, idx| {
+                cum += c.weight;
+                p_keep = idx + 1;
+                if (cum >= thresh) break;
+            }
+            keep = @max(p_keep, 1);
+            sample_sum = cum;
+        }
+        return .{ .sparse = .{ .items = scratch.cands.items[0..keep], .total_w = sample_sum } };
+    }
+
+    /// Exact unbiased lazy tree-walk speculative verifier (Leviathan 2023 / SpecInfer Alg. 1
+    /// for `.point_mass` deterministic DFlash2 candidate trees, matching `quickdraft` ABI v3
+    /// `verifyStochasticFullVocab(..., .point_mass, ...)`).
+    /// Lazily computes `buildFilteredRowDist` ONLY for visited nodes along the accepted path;
+    /// rejected branches are never filtered. Zero per-rejection vocab rescaling.
+    fn verifyTreeStochasticLazy(
+        allocator: std.mem.Allocator,
+        scratch: *SamplerScratch,
+        packed_round: *const spec_decode.PackedRound,
+        row_logits: []const vtable_mod.QsLogitsView,
+        sampling: Sampling,
+        request_seed: u64,
+        eos_tokens: []const u32,
+        max_emit_tokens: ?usize,
+        bias_mutant_delta: f64,
+    ) spec_decode.VerifiedRound {
+        var raw: spec_decode.quickdraft.VerifyResult = .{};
+        raw.accepted_nodes[0] = 0;
+        raw.accepted_nodes_len = 1;
+
+        const n: usize = packed_round.len;
+        const max_draft_accepts: usize = if (max_emit_tokens) |cap|
+            (if (cap == 0) 0 else cap - 1)
+        else
+            spec_decode.MAX_VERIFY_TOKENS - 1;
+
+        const rng = Philox4x32.init(request_seed, packed_round.round, 0);
+        var draw_idx: u32 = 0;
+        var cur: u16 = 0;
+
+        if (max_emit_tokens == null or max_emit_tokens.? > 0) {
+            while (true) {
+                const view = row_logits[cur];
+                const raw_slice: []const f32 = if (view.ptr != null and view.len > 0)
+                    @as([*]const f32, @ptrCast(@alignCast(view.ptr.?)))[0..@intCast(view.len)]
+                else
+                    &.{};
+                const dist = buildFilteredRowDist(allocator, scratch, raw_slice, sampling);
+
+                var rejected: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
+                var n_rej: usize = 0;
+                var rem_mass: f64 = 1.0;
+                var accepted_child: ?u16 = null;
+
+                if (raw.emitted_len < max_draft_accepts) {
+                    for (@as(usize, cur) + 1..n) |ci| {
+                        const node = packed_round.tree.nodes[ci];
+                        if (node.parent != cur) continue;
+                        const tok_u: u32 = @intCast(node.token_id);
+                        const p_base = if (sliceContainsU32(rejected[0..n_rej], tok_u)) 0.0 else dist.probOf(tok_u);
+                        var p_tok: f64 = if (rem_mass > 1e-12) @min(1.0, p_base / rem_mass) else 0.0;
+                        if (bias_mutant_delta != 0.0) {
+                            p_tok = std.math.clamp(p_tok + bias_mutant_delta, 0.0, 1.0);
+                        }
+                        const u_acc: f64 = @floatCast(rng.uniformF32(draw_idx));
+                        draw_idx +%= 1;
+
+                        if (u_acc < p_tok) {
+                            accepted_child = @intCast(ci);
+                            break;
+                        }
+                        rem_mass = @max(0.0, rem_mass - p_base);
+                        if (n_rej < rejected.len) {
+                            rejected[n_rej] = tok_u;
+                            n_rej += 1;
+                        }
+                    }
+                }
+
+                if (accepted_child) |child| {
+                    const tok_u: u32 = @intCast(packed_round.tree.nodes[child].token_id);
+                    if (sliceContainsU32(eos_tokens, tok_u)) {
+                        raw.bonus_token = @intCast(tok_u);
+                        raw.emitted_tokens[raw.emitted_len] = @intCast(tok_u);
+                        raw.emitted_len += 1;
+                        raw.stopped_on_eos = true;
+                        break;
+                    }
+                    raw.emitted_tokens[raw.emitted_len] = @intCast(tok_u);
+                    raw.emitted_len += 1;
+                    raw.accepted_nodes[raw.accepted_nodes_len] = child;
+                    raw.accepted_nodes_len += 1;
+                    cur = child;
+                } else {
+                    const u_res: f64 = @floatCast(rng.uniformF32(draw_idx));
+                    draw_idx +%= 1;
+                    const bonus = dist.sampleResidual(rejected[0..n_rej], rem_mass, u_res);
+                    raw.bonus_token = @intCast(bonus);
+                    raw.emitted_tokens[raw.emitted_len] = @intCast(bonus);
+                    raw.emitted_len += 1;
+                    raw.stopped_on_eos = sliceContainsU32(eos_tokens, bonus);
+                    break;
+                }
+            }
+        }
+
+        raw.terminal_node = cur;
+        var compact_needed = false;
+        for (raw.acceptedNodes(), 0..) |node_idx, i| {
+            if (node_idx != i) {
+                compact_needed = true;
+                break;
+            }
+        }
+        raw.kv_compact_needed = compact_needed;
+
+        var out: spec_decode.VerifiedRound = .{
+            .raw = raw,
+            .accepted = @intCast(raw.draftAcceptedCount()),
+            .k_commit = @intCast(raw.kvCommitLen()),
+            .bonus_token = @intCast(raw.bonus_token),
+            .stopped_on_eos = raw.stopped_on_eos,
+            .emitted_len = raw.emitted_len,
+        };
+        for (raw.acceptedNodes(), 0..) |node_idx, i| {
+            out.accepted_path[i] = node_idx;
+            out.committed_tokens[i] = packed_round.tokens_u32[node_idx];
+        }
+        for (0..raw.emitted_len) |i| {
+            out.emitted[i] = @intCast(raw.emitted_tokens[i]);
+        }
+        return out;
     }
 
     fn candBetter(_: void, a: SamplerCand, b: SamplerCand) bool {
@@ -599,162 +994,8 @@ const Qwen4EngineRuntime = struct {
         sampling: Sampling,
         rng: *std.Random.DefaultPrng,
     ) u32 {
-        const n = raw_logits.len;
-        if (n == 0) return 0;
-
-        // Find argmax (skipping NaNs, tie-breaking to lowest token id; `+inf` wins as in mlx-serve/quickengine).
-        var max_v: f32 = -std.math.inf(f32);
-        var best_i: u32 = 0;
-        for (raw_logits, 0..) |v, i| {
-            if (!std.math.isNan(v) and v > max_v) {
-                max_v = v;
-                best_i = @intCast(i);
-            }
-        }
-        if (max_v == -std.math.inf(f32)) return 0;
-
-        // Greedy path when temperature <= 0, top_k == 1, min_p >= 1.0, or max logit is +inf.
-        if (sampling.temperature <= 0.0 or sampling.top_k == 1 or sampling.min_p >= 1.0 or std.math.isPositiveInf(max_v)) {
-            return best_i;
-        }
-
-        const inv_t: f32 = 1.0 / sampling.temperature;
-        const has_top_k = sampling.top_k > 0 and sampling.top_k < n;
-        const has_top_p = sampling.top_p > 0.0 and sampling.top_p < 1.0;
-        const has_min_p = sampling.min_p > 0.0 and sampling.min_p < 1.0;
-
-        // Fast zero-allocation streaming softmax when no top_k / top_p / min_p filter is active.
-        if (!has_top_k and !has_top_p and !has_min_p) {
-            var sum: f64 = 0.0;
-            for (raw_logits) |v| {
-                if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
-                const scaled = @as(f64, (v - max_v) * inv_t);
-                if (scaled > -80.0) sum += @exp(scaled);
-            }
-            if (sum <= 0.0) return best_i;
-            const target = rng.random().float(f64) * sum;
-            var acc: f64 = 0.0;
-            for (raw_logits, 0..) |v, i| {
-                if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
-                const scaled = @as(f64, (v - max_v) * inv_t);
-                if (scaled > -80.0) {
-                    acc += @exp(scaled);
-                    if (acc >= target) return @intCast(i);
-                }
-            }
-            return best_i;
-        }
-
-        // Filtered sampling (`top_k ∩ min_p`, then `top_p`) on temperature-scaled probabilities
-        // reusing `scratch.cands` (zero per-token heap allocation after warmup, zero full-vocab sort).
-        // Tokens with `scaled < -40.0` have weight `< 4.3e-18` (below f64 epsilon relative to max).
-        const min_scaled: f64 = if (has_min_p) @max(-40.0, @log(@as(f64, sampling.min_p))) else -40.0;
-        const fast_cut: f64 = @max(min_scaled, -10.0);
-
-        scratch.cands.clearRetainingCapacity();
-        var full_total_w: f64 = 0.0;
-        var high_w: f64 = 0.0;
-
-        // Pass 1 (fast exact tier): collect only high-weight candidates (`scaled >= max(min_scaled, -10.0)`),
-        // while accumulating exact `full_total_w` across all `scaled >= min_scaled` tokens.
-        // Because every skipped token has strictly lower logit than every kept candidate,
-        // the exact top-k / top-p prefix lies entirely inside `scratch.cands` whenever:
-        //   - `has_top_k` and `cands.len >= k`, OR
-        //   - `!has_top_k and has_top_p` and `high_w >= top_p * full_total_w`, OR
-        //   - `min_scaled >= fast_cut` (all surviving tokens already collected).
-        for (raw_logits, 0..) |v, i| {
-            if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
-            const scaled = @as(f64, (v - max_v) * inv_t);
-            const is_best = @as(u32, @intCast(i)) == best_i;
-            if (scaled < min_scaled and !is_best) continue;
-            const w = @exp(scaled);
-            full_total_w += w;
-            if (scaled >= fast_cut or is_best) {
-                scratch.cands.append(allocator, .{
-                    .tok = @intCast(i),
-                    .logit = v,
-                    .weight = w,
-                }) catch return best_i;
-                high_w += w;
-            }
-        }
-
-        const k_lim: usize = if (has_top_k) @as(usize, @intCast(sampling.top_k)) else 0;
-        const fast_tier_complete = (min_scaled >= fast_cut) or
-            (has_top_k and scratch.cands.items.len >= k_lim) or
-            (!has_top_k and has_top_p and high_w >= @as(f64, sampling.top_p) * full_total_w);
-
-        if (!fast_tier_complete) {
-            // Exact fallback for ultra-flat / extreme-temperature distributions: collect all `scaled >= min_scaled`.
-            scratch.cands.clearRetainingCapacity();
-            for (raw_logits, 0..) |v, i| {
-                if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
-                const scaled = @as(f64, (v - max_v) * inv_t);
-                const is_best = @as(u32, @intCast(i)) == best_i;
-                if (scaled < min_scaled and !is_best) continue;
-                scratch.cands.append(allocator, .{
-                    .tok = @intCast(i),
-                    .logit = v,
-                    .weight = @exp(scaled),
-                }) catch return best_i;
-            }
-        }
-        if (scratch.cands.items.len <= 1) return best_i;
-
-        var keep: usize = scratch.cands.items.len;
-        if (has_top_k) {
-            keep = @min(keep, k_lim);
-            if (keep == 0) return best_i;
-            if (scratch.cands.items.len > keep) {
-                selectTopK(scratch.cands.items, keep);
-            }
-            std.mem.sort(SamplerCand, scratch.cands.items[0..keep], {}, candBetter);
-        } else if (has_top_p) {
-            std.mem.sort(SamplerCand, scratch.cands.items, {}, candBetter);
-        } else {
-            // min_p only: ascending token order from the scan preserves the exact multinomial
-            // distribution without sorting.
-            if (full_total_w <= 0.0) return best_i;
-            const target = rng.random().float(f64) * full_total_w;
-            var acc: f64 = 0.0;
-            for (scratch.cands.items) |c| {
-                acc += c.weight;
-                if (acc >= target) return c.tok;
-            }
-            return scratch.cands.items[scratch.cands.items.len - 1].tok;
-        }
-
-        // Exact denominator: for `!has_top_k` (top_p over all min_p survivors), use `full_total_w`
-        // so the fast-tier nucleus cutoff is 100% identical to full-vocab sorting.
-        var total_w: f64 = 0.0;
-        if (has_top_k) {
-            for (scratch.cands.items[0..keep]) |c| total_w += c.weight;
-        } else {
-            total_w = full_total_w;
-        }
-        if (total_w <= 0.0) return scratch.cands.items[0].tok;
-
-        var sample_sum: f64 = total_w;
-        if (has_top_p) {
-            const thresh: f64 = @as(f64, sampling.top_p) * total_w;
-            var cum: f64 = 0.0;
-            var p_keep: usize = 0;
-            for (scratch.cands.items[0..keep], 0..) |c, idx| {
-                cum += c.weight;
-                p_keep = idx + 1;
-                if (cum >= thresh) break;
-            }
-            keep = @max(p_keep, 1);
-            sample_sum = cum;
-        }
-
-        const target = rng.random().float(f64) * sample_sum;
-        var acc: f64 = 0.0;
-        for (scratch.cands.items[0..keep]) |c| {
-            acc += c.weight;
-            if (acc >= target) return c.tok;
-        }
-        return scratch.cands.items[keep - 1].tok;
+        const dist = buildFilteredRowDist(allocator, scratch, raw_logits, sampling);
+        return dist.sampleResidual(&.{}, 1.0, rng.random().float(f64));
     }
 
     fn runOneRequest(self: *Qwen4EngineRuntime, req: *QueuedReq) void {
@@ -782,10 +1023,12 @@ const Qwen4EngineRuntime = struct {
         }
         defer vtable_mod.vtable.free_slot(self.model_handle, slot, req.cache.keep, req.cache.key);
 
+        const has_df2_tree = vtable_mod.usesDFlash2SelectorTree(self.model_handle);
         const use_spec = !req.no_drafts and
             self.caps.drafts and
             self.model_info.max_draft_tokens > 0 and
-            req.sampling.temperature <= 0.0 and
+            noSamplingPenalties(req.sampling) and
+            (req.sampling.temperature <= 0.0 or has_df2_tree) and
             req.logprobs == 0 and
             vtable_mod.vtable.draft_step != null and
             vtable_mod.vtable.verify_step != null;
@@ -853,7 +1096,8 @@ const Qwen4EngineRuntime = struct {
             return;
         }
 
-        var rng = std.Random.DefaultPrng.init(if (req.sampling.seeded) req.sampling.seed else (req.id ^ t_pf_end));
+        const req_seed: u64 = if (req.sampling.seeded) req.sampling.seed else (req.id ^ t_pf_end);
+        var rng = std.Random.DefaultPrng.init(req_seed);
         var cur_logits = last_logits;
         var next_tok = self.sampleNextToken(cur_logits, req.sampling, &rng);
         var top_buf: [255]Bias = undefined;
@@ -960,7 +1204,8 @@ const Qwen4EngineRuntime = struct {
                         cur_root = forced_toks.items[0];
                     }
                     const use_chained_greedy = isPureGreedy(req.sampling);
-                    const use_selector_tree = use_chained_greedy and vtable_mod.usesDFlash2SelectorTree(self.model_handle);
+                    const use_selector_tree = noSamplingPenalties(req.sampling) and has_df2_tree;
+                    const is_stochastic_spec = use_selector_tree and !use_chained_greedy;
                     var next_tree_opt: ?spec_tree.SpecTree = null;
                     while (emitted < req.max_tokens) {
                         if (req.cancelled.load(.acquire)) {
@@ -1002,6 +1247,7 @@ const Qwen4EngineRuntime = struct {
                         var packed_round: spec_decode.PackedRound = undefined;
                         var cur_tree: spec_tree.SpecTree = undefined;
                         var has_cur_tree = false;
+                        var stoch_v_logits: [spec_decode.MAX_VERIFY_TOKENS]vtable_mod.QsLogitsView = @splat(.{});
 
                         if (use_selector_tree) {
                             // Branching-tree DFlash2 selector path:
@@ -1066,12 +1312,20 @@ const Qwen4EngineRuntime = struct {
                                 return;
                             };
                             const t_vr0 = nowNs();
-                            const vv = vtable_mod.verifySpeculativeTree(
-                                self.model_handle,
-                                slot,
-                                &cur_tree,
-                                &target_argmax,
-                            );
+                            const vv = if (is_stochastic_spec)
+                                vtable_mod.verifySpeculativeTreeLogits(
+                                    self.model_handle,
+                                    slot,
+                                    &cur_tree,
+                                    &stoch_v_logits,
+                                )
+                            else
+                                vtable_mod.verifySpeculativeTree(
+                                    self.model_handle,
+                                    slot,
+                                    &cur_tree,
+                                    &target_argmax,
+                                );
                             tot_verify_ns += nowNs() -| t_vr0;
                             if (!vv.isOk()) {
                                 qd_sess.abortRound(packed_round.round);
@@ -1226,7 +1480,22 @@ const Qwen4EngineRuntime = struct {
                                 }
                             }
                         }
-                        const verdict = qd_sess.verifyGreedy(&packed_round, eval_target[0..packed_round.len], eos_all[0..n_eos], rem) catch {
+                        const verdict = if (is_stochastic_spec) blk_sv: {
+                            const t_sv0 = nowNs();
+                            const v = verifyTreeStochasticLazy(
+                                self.allocator,
+                                &self.sampler_scratch,
+                                &packed_round,
+                                stoch_v_logits[0..packed_round.len],
+                                req.sampling,
+                                req_seed,
+                                eos_all[0..n_eos],
+                                rem,
+                                0.0,
+                            );
+                            tot_verify_ns += nowNs() -| t_sv0;
+                            break :blk_sv v;
+                        } else qd_sess.verifyGreedy(&packed_round, eval_target[0..packed_round.len], eos_all[0..n_eos], rem) catch {
                             qd_sess.abortRound(packed_round.round);
                             const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = Verdict.refuse(.failed, "quickdraft verifyGreedyWithOptions failed") };
                             _ = req.sink.event(req.sink.ctx, req.id, &ev);
@@ -1829,4 +2098,140 @@ test "engine_entry: sampleNextToken enforces top_k, min_p, top_p, and NaN safety
             }
         }
     }
+}
+
+test "engine_entry: verifyTreeStochasticLazy is unbiased across T=0.7/top_p=0.9/top_k=4, T=1.0 unfiltered, and flat dist; biased mutant fails" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var scratch: Qwen4EngineRuntime.SamplerScratch = .{};
+    defer scratch.deinit(alloc);
+
+    // Branching 4-node tree: root(0)->child1(tok=1), root(0)->child2(tok=2), child1->grandchild(tok=3).
+    var pr: spec_decode.PackedRound = .{
+        .round = 1,
+        .tree = .{},
+        .len = 4,
+    };
+    pr.tree.len = 4;
+    pr.tree.nodes[0] = .{ .token_id = 0, .parent = null, .depth = 0 };
+    pr.tree.nodes[1] = .{ .token_id = 1, .parent = 0, .depth = 1 };
+    pr.tree.nodes[2] = .{ .token_id = 2, .parent = 0, .depth = 1 };
+    pr.tree.nodes[3] = .{ .token_id = 3, .parent = 1, .depth = 2 };
+    pr.tokens_u32[0] = 0;
+    pr.tokens_u32[1] = 1;
+    pr.tokens_u32[2] = 2;
+    pr.tokens_u32[3] = 3;
+
+    const Case = struct {
+        logits: [8]f32,
+        sampling: Sampling,
+    };
+    const cases = [_]Case{
+        // Filtered T=0.7, top_p=0.9, top_k=4
+        .{ .logits = .{ 0.1, 2.2, 1.8, 1.1, 0.7, -0.5, -1.2, -2.0 }, .sampling = .{ .temperature = 0.7, .top_p = 0.9, .top_k = 4 } },
+        // Unfiltered T=1.0
+        .{ .logits = .{ 0.4, 1.5, 1.2, 0.9, 0.5, 0.2, -0.1, -0.4 }, .sampling = .{ .temperature = 1.0, .top_p = 1.0, .top_k = 0 } },
+        // Very flat distribution
+        .{ .logits = .{ 0.00, 0.03, 0.02, 0.01, -0.01, -0.02, -0.03, 0.00 }, .sampling = .{ .temperature = 1.0, .top_p = 1.0, .top_k = 0 } },
+    };
+
+    const n_draws: usize = 20000;
+    for (cases) |c| {
+        const dist = Qwen4EngineRuntime.buildFilteredRowDist(alloc, &scratch, &c.logits, c.sampling);
+        var exp_p: [8]f64 = @splat(0.0);
+        for (0..8) |t| exp_p[t] = dist.probOf(@intCast(t));
+
+        const views = [_]vtable_mod.QsLogitsView{
+            .{ .ptr = &c.logits, .len = c.logits.len },
+            .{ .ptr = &c.logits, .len = c.logits.len },
+            .{ .ptr = &c.logits, .len = c.logits.len },
+            .{ .ptr = &c.logits, .len = c.logits.len },
+        };
+
+        var counts_unbiased: [8]u64 = @splat(0);
+        var counts_mutant: [8]u64 = @splat(0);
+        for (1..n_draws + 1) |ri| {
+            pr.round = @intCast(ri);
+            const v_ok = Qwen4EngineRuntime.verifyTreeStochasticLazy(
+                alloc,
+                &scratch,
+                &pr,
+                &views,
+                c.sampling,
+                0x5eed1234,
+                &.{},
+                16,
+                0.0,
+            );
+            counts_unbiased[v_ok.emitted[0]] += 1;
+
+            const v_mut = Qwen4EngineRuntime.verifyTreeStochasticLazy(
+                alloc,
+                &scratch,
+                &pr,
+                &views,
+                c.sampling,
+                0x5eed1234,
+                &.{},
+                16,
+                0.20,
+            );
+            counts_mutant[v_mut.emitted[0]] += 1;
+        }
+
+        // Exact TVD + Pearson chi-squared check for unbiased verifier vs exact target distribution.
+        var tvd_ok: f64 = 0.0;
+        var tvd_mut: f64 = 0.0;
+        var chi2_ok: f64 = 0.0;
+        for (0..8) |t| {
+            const obs_ok = @as(f64, @floatFromInt(counts_unbiased[t])) / @as(f64, @floatFromInt(n_draws));
+            const obs_mut = @as(f64, @floatFromInt(counts_mutant[t])) / @as(f64, @floatFromInt(n_draws));
+            tvd_ok += 0.5 * @abs(obs_ok - exp_p[t]);
+            tvd_mut += 0.5 * @abs(obs_mut - exp_p[t]);
+            if (exp_p[t] > 1e-6) {
+                const exp_cnt = exp_p[t] * @as(f64, @floatFromInt(n_draws));
+                const diff = @as(f64, @floatFromInt(counts_unbiased[t])) - exp_cnt;
+                chi2_ok += (diff * diff) / exp_cnt;
+            } else {
+                try testing.expectEqual(@as(u64, 0), counts_unbiased[t]);
+            }
+        }
+        try testing.expect(tvd_ok < 0.015);
+        try testing.expect(chi2_ok < 30.0); // df <= 7, p > 1e-4
+        // Negative mutant MUST deviate strongly from the exact target distribution.
+        try testing.expect(tvd_mut > 0.05);
+    }
+}
+
+test "engine_entry: verifyTreeStochasticLazy is deterministic per seed and never touches rejected branch rows" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var scratch: Qwen4EngineRuntime.SamplerScratch = .{};
+    defer scratch.deinit(alloc);
+
+    var pr: spec_decode.PackedRound = .{ .round = 7, .tree = .{}, .len = 3 };
+    pr.tree.len = 3;
+    pr.tree.nodes[0] = .{ .token_id = 0, .parent = null, .depth = 0 };
+    pr.tree.nodes[1] = .{ .token_id = 1, .parent = 0, .depth = 1 };
+    pr.tree.nodes[2] = .{ .token_id = 2, .parent = 0, .depth = 1 };
+    pr.tokens_u32[0] = 0;
+    pr.tokens_u32[1] = 1;
+    pr.tokens_u32[2] = 2;
+
+    // Root puts 100% probability on token 3 (neither child 1 nor child 2 can ever be accepted).
+    const root_logits = [_]f32{ -100.0, -100.0, -100.0, 20.0 };
+    // Poison/null views on nodes 1 & 2: must NEVER be dereferenced because root rejects both children.
+    const views = [_]vtable_mod.QsLogitsView{
+        .{ .ptr = &root_logits, .len = root_logits.len },
+        .{ .ptr = null, .len = 0 },
+        .{ .ptr = null, .len = 0 },
+    };
+    const samp: Sampling = .{ .temperature = 0.7, .top_p = 0.9, .top_k = 20, .seed = 1234, .seeded = true };
+    const v1 = Qwen4EngineRuntime.verifyTreeStochasticLazy(alloc, &scratch, &pr, &views, samp, 1234, &.{}, 16, 0.0);
+    const v2 = Qwen4EngineRuntime.verifyTreeStochasticLazy(alloc, &scratch, &pr, &views, samp, 1234, &.{}, 16, 0.0);
+    try testing.expectEqual(@as(u32, 0), v1.accepted);
+    try testing.expectEqual(@as(u32, 3), v1.bonus_token);
+    try testing.expectEqual(v1.accepted, v2.accepted);
+    try testing.expectEqual(v1.bonus_token, v2.bonus_token);
+    try testing.expectEqualSlices(u32, v1.emitted[0..v1.emitted_len], v2.emitted[0..v2.emitted_len]);
 }

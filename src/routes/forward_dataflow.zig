@@ -6430,7 +6430,7 @@ pub fn encodeForwardStepIntoEncoder(
             );
             used_q2_greedy_lm_head = true;
         } else {
-            if (is_readonly_verify and active_route == .hint8 and weights.lm_head == .hint8) {
+            if (is_readonly_verify and prep.q2_greedy_ids_out != null and active_route == .hint8 and weights.lm_head == .hint8) {
                 try guardSlowFallback(.lm_head_spec_no_q2, cfg, null, m_u32, active_route, "verify_full_hint8_lm_head");
             }
             var lm_cache: linear_dispatch.ActCache = .{};
