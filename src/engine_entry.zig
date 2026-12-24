@@ -723,6 +723,34 @@ const Qwen4EngineRuntime = struct {
                     var tot_chain_ns: u64 = 0;
                     var tot_commit_ns: u64 = 0;
                     var spec_rounds: u64 = 0;
+                    const trace_rounds = blk_tr: {
+                        const raw = std.c.getenv("MLX_SERVE_QWEN4_MTP_ROUND_TRACE") orelse break :blk_tr false;
+                        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+                        break :blk_tr s.len > 0 and !std.mem.eql(u8, s, "0");
+                    };
+                    var forced_toks: std.ArrayList(u32) = .empty;
+                    defer forced_toks.deinit(self.allocator);
+                    if (std.c.getenv("MLX_SERVE_QWEN4_MTP_FORCE_FILE")) |fraw| {
+                        const fpath = std.mem.trim(u8, std.mem.span(fraw), " \t\r\n");
+                        if (fpath.len > 0) {
+                            if (std.Io.Dir.cwd().readFileAlloc(io, fpath, self.allocator, .limited(1024 * 1024))) |fbytes| {
+                                defer self.allocator.free(fbytes);
+                                var it = std.mem.tokenizeAny(u8, fbytes, " \t\r\n,");
+                                while (it.next()) |tok_s| {
+                                    if (std.fmt.parseInt(u32, tok_s, 10)) |tid| {
+                                        forced_toks.append(self.allocator, tid) catch break;
+                                    } else |_| {}
+                                }
+                            } else |_| {}
+                        }
+                    }
+                    var tf_idx: usize = 0;
+                    if (forced_toks.items.len > 0) {
+                        if (trace_rounds) {
+                            std.debug.print("qwen4[mtp_tf_init]: prefill_tok={d} forced0={d} n_forced={d}\n", .{ next_tok, forced_toks.items[0], forced_toks.items.len });
+                        }
+                        cur_root = forced_toks.items[0];
+                    }
                     const use_chained_greedy = isPureGreedy(req.sampling);
                     while (emitted < req.max_tokens) {
                         if (req.cancelled.load(.acquire)) {
@@ -879,12 +907,42 @@ const Qwen4EngineRuntime = struct {
                                 target_argmax[vi] = sampleNextToken(v_logits[vi], req.sampling, &rng);
                             }
                         }
-                        const verdict = qd_sess.verifyGreedy(&packed_round, target_argmax[0..packed_round.len], eos_all[0..n_eos], rem) catch {
+                        var eval_target = target_argmax;
+                        if (forced_toks.items.len > 0) {
+                            // Teacher-forced oracle: evaluate our drafter against the exact reference completion!
+                            for (0..packed_round.len) |vi| {
+                                const fi = tf_idx + 1 + vi;
+                                if (fi < forced_toks.items.len) {
+                                    eval_target[vi] = forced_toks.items[fi];
+                                }
+                            }
+                        }
+                        const verdict = qd_sess.verifyGreedy(&packed_round, eval_target[0..packed_round.len], eos_all[0..n_eos], rem) catch {
                             qd_sess.abortRound(packed_round.round);
                             const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = Verdict.refuse(.failed, "quickdraft verifyGreedyWithOptions failed") };
                             _ = req.sink.event(req.sink.ctx, req.id, &ev);
                             return;
                         };
+                        if (trace_rounds) {
+                            std.debug.print(
+                                "qwen4[mtp_round]: r={d} pos={d} root={d} d=[{d},{d}] t=[{d},{d},{d}] ref=[{d},{d},{d}] acc={d}\n",
+                                .{
+                                    spec_rounds,
+                                    @as(usize, req.prompt.len) + tf_idx,
+                                    cur_root,
+                                    draft_buf[0],
+                                    if (n_draft > 1) draft_buf[1] else 0,
+                                    target_argmax[0],
+                                    if (packed_round.len > 1) target_argmax[1] else 0,
+                                    if (packed_round.len > 2) target_argmax[2] else 0,
+                                    eval_target[0],
+                                    if (packed_round.len > 1) eval_target[1] else 0,
+                                    if (packed_round.len > 2) eval_target[2] else 0,
+                                    verdict.accepted,
+                                },
+                            );
+                        }
+                        tf_idx += verdict.k_commit;
 
                         // Commit GPU 4 subsystems atomically first, then commit `quickdraft.BatchDraftPool`.
                         const t_cm0 = nowNs();

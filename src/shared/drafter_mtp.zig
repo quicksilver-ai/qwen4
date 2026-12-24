@@ -207,7 +207,7 @@ pub fn encodeQsaAppendRawKeys(
 
         try qs.ops.cast(dev, pcache, enc, full_k_3d, in_f32);
         enc.memoryBarrierBuffers();
-        try qs.ops.reduceAxis(dev, pcache, enc, in_f32, mean_f32, 1, .mean, .fast_lossless);
+        try qs.ops.reduceAxis(dev, pcache, enc, in_f32, mean_f32, 1, .mean, .mlx);
         enc.memoryBarrierBuffers();
         try qs.ops.cast(dev, pcache, enc, mean_f32, mean_bf16);
         enc.memoryBarrierBuffers();
@@ -226,7 +226,7 @@ pub fn encodeQsaAppendRawKeys(
                 cfg.rope_theta,
                 @floatFromInt(ratio),
                 @intCast(nb_cached.*),
-                .fast_lossless,
+                .mlx,
             );
         } else if (n_new_clamped == 1) {
             const abs_blk: i32 = @intCast(pos_base + nb_cached.* * ratio);
@@ -241,7 +241,7 @@ pub fn encodeQsaAppendRawKeys(
                 cfg.rope_theta,
                 1.0,
                 abs_blk,
-                .fast_lossless,
+                .mlx,
             );
         } else {
             const offs_base = offs_host orelse return error.InvalidShape;
@@ -261,7 +261,7 @@ pub fn encodeQsaAppendRawKeys(
                 false,
                 cfg.rope_theta,
                 1.0,
-                .fast_lossless,
+                .mlx,
             );
         }
         enc.memoryBarrierBuffers();
@@ -495,7 +495,7 @@ pub fn encodeMtpObservePairs(
     try qs.ops.copyStrided(dev, pcache, enc, viewBhsdFromMhd(v_raw, s_i32, @intCast(hkv), @intCast(hd)), v_bhsd);
     enc.memoryBarrierBuffers();
 
-    try qs.ops.rope(dev, pcache, enc, viewBhsdFromMhd(k_norm, s_i32, @intCast(hkv), @intCast(hd)), k_rot, rotary_dim, false, cfg.rope_theta, 1.0, @intCast(abs_pos_offset), .fast_lossless);
+    try qs.ops.rope(dev, pcache, enc, viewBhsdFromMhd(k_norm, s_i32, @intCast(hkv), @intCast(hd)), k_rot, rotary_dim, false, cfg.rope_theta, 1.0, @intCast(abs_pos_offset), .mlx);
     enc.memoryBarrierBuffers();
 
     try qs.ops.kvAppendPairBf16(dev, pcache, enc, k_rot, v_bhsd, mtp_st.k_cache, mtp_st.v_cache, mtp_st.head_seq_offset);
@@ -855,9 +855,9 @@ pub fn encodeMtpDraftChain(
             try qs.ops.rmsNorm(dev, pcache, enc, try viewAs(qsa_q_raw, &.{ @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16), f.idx_q_norm, try viewAs(qsa_q_norm, &.{ @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16), cfg.rms_norm_eps, .fast_lossless);
             enc.memoryBarrierBuffers();
 
-            try qs.ops.rope(dev, pcache, enc, viewBhsdFromMhd(q_norm, 1, @intCast(hq), @intCast(hd)), q_rot, rotary_dim, false, cfg.rope_theta, 1.0, @intCast(abs_pos), .fast_lossless);
-            try qs.ops.rope(dev, pcache, enc, viewBhsdFromMhd(k_norm, 1, @intCast(hkv), @intCast(hd)), k_rot, rotary_dim, false, cfg.rope_theta, 1.0, @intCast(abs_pos), .fast_lossless);
-            try qs.ops.rope(dev, pcache, enc, viewBhsdFromMhd(qsa_q_norm, 1, @intCast(qsa_nh), @intCast(qsa_hd)), qsa_q_rot, @min(rotary_dim, qsa_hd), false, cfg.rope_theta, 1.0, @intCast(abs_pos), .fast_lossless);
+            try qs.ops.rope(dev, pcache, enc, viewBhsdFromMhd(q_norm, 1, @intCast(hq), @intCast(hd)), q_rot, rotary_dim, false, cfg.rope_theta, 1.0, @intCast(abs_pos), .mlx);
+            try qs.ops.rope(dev, pcache, enc, viewBhsdFromMhd(k_norm, 1, @intCast(hkv), @intCast(hd)), k_rot, rotary_dim, false, cfg.rope_theta, 1.0, @intCast(abs_pos), .mlx);
+            try qs.ops.rope(dev, pcache, enc, viewBhsdFromMhd(qsa_q_norm, 1, @intCast(qsa_nh), @intCast(qsa_hd)), qsa_q_rot, @min(rotary_dim, qsa_hd), false, cfg.rope_theta, 1.0, @intCast(abs_pos), .mlx);
             try qs.ops.copyStrided(dev, pcache, enc, viewBhsdFromMhd(v_raw, 1, @intCast(hkv), @intCast(hd)), v_bhsd);
             enc.memoryBarrierBuffers();
         }
@@ -990,7 +990,7 @@ pub fn encodeMtpDraftChain(
             }
             try qs.ops.kvAppendPairBf16(dev, pcache, enc, ov_k, ov_v, k_cat, v_cat, live_len);
             enc.memoryBarrierBuffers();
-            try qs.ops.sdpa(dev, pcache, enc, q_rot, k_cat, v_cat, attn_sdpa, sdpa_scale, true, total_kv - 1, .fast_lossless);
+            try qs.ops.sdpa(dev, pcache, enc, q_rot, k_cat, v_cat, attn_sdpa, sdpa_scale, true, total_kv - 1, .mlx);
         }
         enc.memoryBarrierBuffers();
 
@@ -1043,7 +1043,7 @@ pub fn encodeMtpDraftChain(
                 });
             } else {
                 const sig_g = try scratch.allocTensor(&.{ 1, q_tot }, .bfloat16);
-                try qs.ops.sigmoid(dev, pcache, enc, gate_2d, sig_g, .fast_lossless);
+                try qs.ops.sigmoid(dev, pcache, enc, gate_2d, sig_g, .mlx);
                 enc.memoryBarrierBuffers();
                 try qs.ops.elemwiseBf16(dev, pcache, enc, attn_2d, sig_g, attn_gated, .mul);
             }
