@@ -14,6 +14,7 @@ const turbonax_dense_int8 = @import("turbonax_dense_int8");
 const turbonax_quant = @import("turbonax_quant");
 const qwen4_model = @import("qwen4_model");
 const model_weights = @import("model_weights.zig");
+const fallback_guard = @import("fallback_guard.zig");
 
 pub const DispatchError = qs.Error ||
     turbonax.nax_bf16.dispatch.DispatchError ||
@@ -25,7 +26,7 @@ pub const DispatchError = qs.Error ||
     turbonax.qwen4.int8.DispatchError ||
     error{
         MissingActScratch,
-    };
+    } || fallback_guard.GuardError;
 
 pub const ActCache = struct {
     /// Pre-rotated `[M, K]` bf16 activation (reused by `M <= 12` HINT8 GEMV).
@@ -120,7 +121,7 @@ pub fn encodeLinear(
                         .y_out = y_out,
                     });
                 } else {
-                    qwen4_model.kernel_hook.emit(.{ .kernel = "tnx_staging_int8_gemv", .stage = "linear", .m_rows = m_u32, .is_fallback = true, .detail = "staging_gemv" });
+                    try fallback_guard.guardSlowFallbackRaw(.linear_staging_gemv, @max(n_u32, k_u32) >= 2048, null, m_u32, "hint8", "tnx_staging_int8_gemv");
                     _ = try turbonax.nax_int8.dispatch.encodeGemv(
                         dev,
                         cache,
@@ -186,6 +187,7 @@ pub fn encodeLinear(
                         .schedule = .auto,
                     });
                 } else {
+                    try fallback_guard.guardSlowFallbackRaw(.linear_staging_dense, @max(n_u32, k_u32) >= 2048, null, m_u32, "hint8", "tnx_staging_int8_dense");
                     const core: turbonax.nax_int8.dispatch.CoreKind = if (m <= 16) .narrow_m16_bn64 else .dense_bm64;
                     _ = try turbonax.nax_int8.dispatch.encodeDense(
                         dev,

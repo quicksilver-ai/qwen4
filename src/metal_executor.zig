@@ -1873,6 +1873,7 @@ pub const MetalExecutor = struct {
         // geometry with `hv != 32` or `M = 4..8` before `TL=4..8`): commit atomically by forwarding
         // the `k_commit` verified tokens as a clean `.decode_batch` step (0 rewind!).
         if (!vc.gdn_full_accept_valid) {
+            try forward_dataflow.guardSlowFallback(.spec_commit_replay_fallback, self.cfg, null, k_commit, self.active_route, "gdn_full_accept_invalid");
             vc.clearActive();
             for (verified_tokens) |tok| {
                 const one = [_]u32{tok};

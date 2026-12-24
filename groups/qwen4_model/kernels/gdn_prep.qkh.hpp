@@ -72,14 +72,13 @@ struct GdnAbInputLoader {
         const float a_val = q4_gdn_bf16_to_f32(ctx.qs__op_a_in[a_idx]);
         const float dt_val = q4_gdn_bf16_to_f32(ctx.qs__op_dt_bias[ctx.col_idx]);
         const float alog = ctx.qs__op_a_log[ctx.col_idx];
-        // Match plugin `TNX_GDN_PREWORK_BF16=1` (`GT = bfloat` in `gdn_core_prework`):
-        // `apd = bf16(a + dt_bias)`, `decay = bf16(exp(-exp(a_log) * log1p(exp(apd))))`,
-        // returning `log(decay)` so `exp(g)` in `encodeGdnChunk` equals `decay` 0-ULP.
+        // Match served plugin `gdn.zig:3235` (`gdnPreworkFused(..., .g_dtype = .float32)`):
+        // `apd = bf16(a + dt_bias)`, full F32 log-decay `g = -(exp(a_log) * softplus(apd))`
+        // (never round `decay` to BF16: `TNX_GDN_PREWORK_BF16=1` is for lazy-commit `pk`/`pv` only).
         const float apd = q4_gdn_bf16_to_f32(q4_gdn_f32_to_bf16(a_val + dt_val));
 #if defined(__METAL_VERSION__)
         const float sp = (apd > 20.0f) ? apd : ((apd < -20.0f) ? metal::precise::exp(apd) : metal::precise::log(1.0f + metal::precise::exp(apd)));
-        const float decay_bf16 = q4_gdn_bf16_to_f32(q4_gdn_f32_to_bf16(metal::precise::exp(-(metal::precise::exp(alog) * sp))));
-        return (decay_bf16 > 0.0f) ? metal::precise::log(decay_bf16) : -88.0f;
+        return -(metal::precise::exp(alog) * sp);
 #else
         return -alog * apd;
 #endif

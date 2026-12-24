@@ -1255,6 +1255,9 @@ pub fn encodeDraftBlock(
             q2_sc,
         );
     } else {
+        if (weights.lm_head == .hint8) {
+            try forward_dataflow.guardSlowFallbackRaw(.dflash2_lm_head_no_q2, h >= 2048, null, @intCast(n_draft_i32), "hint8", "dflash2_full_248k_lm_head");
+        }
         const lm_bf16 = try sc.allocTensor(&.{ n_draft_i32, vocab }, .bfloat16);
         const lm_f32 = try sc.allocTensor(&.{ n_draft_i32, vocab }, .float32);
         var lm_cache: linear_dispatch.ActCache = .{};

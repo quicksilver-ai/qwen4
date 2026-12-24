@@ -33,6 +33,7 @@ const drafter_mtp = @import("../shared/drafter_mtp.zig");
 const forward_plan = @import("forward_plan.zig");
 const gpu_step = @import("gpu_step.zig");
 const telemetry_mod = @import("../shared/call_telemetry.zig");
+const fallback_guard = @import("../shared/fallback_guard.zig");
 
 pub const DataflowError = qs.Error ||
     linear_dispatch.DispatchError ||
@@ -61,83 +62,12 @@ pub const DataflowError = qs.Error ||
         SlowFallbackRefused,
     };
 
-/// Controls how real-model (`H >= 2048`) slow/generic fallback paths behave:
-///   - `off` (`0`): silent (opt-out)
-///   - `warn` (default): logs `qwen4[SLOW_FALLBACK]` once per fallback site with exact layer/m/route/weight tags
-///   - `strict` (`1` / `strict` / `fail`): logs `qwen4[SLOW_FALLBACK_REFUSED]` and returns `error.SlowFallbackRefused`!
-pub const FallbackDebugMode = enum(u8) {
-    off = 1,
-    warn = 2,
-    strict = 3,
-};
-
-pub const FallbackSite = enum(u5) {
-    moe_m1_generic = 0,
-    moe_trunk_generic = 1,
-    gdn_scalar_fallback = 2,
-    attn_unfused_prep = 3,
-    lm_head_spec_no_q2 = 4,
-};
-
-var g_fallback_debug_mode: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=warn(default), 3=strict
-var g_fallback_warned_mask: std.atomic.Value(u32) = .init(0);
-
-pub fn fallbackDebugMode() FallbackDebugMode {
-    const cached = g_fallback_debug_mode.load(.monotonic);
-    if (cached != 0) return @enumFromInt(cached);
-    const mode: FallbackDebugMode = if (std.c.getenv("MLX_SERVE_QWEN4_FALLBACK_DEBUG")) |raw| blk: {
-        const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (std.mem.eql(u8, val, "0") or std.ascii.eqlIgnoreCase(val, "off")) break :blk .off;
-        if (std.mem.eql(u8, val, "1") or std.ascii.eqlIgnoreCase(val, "strict") or std.ascii.eqlIgnoreCase(val, "fail")) break :blk .strict;
-        break :blk .warn;
-    } else .warn;
-    g_fallback_debug_mode.store(@intFromEnum(mode), .monotonic);
-    return mode;
-}
-
-/// Test seam for overriding `fallbackDebugMode()` deterministically in unit tests.
-pub fn setFallbackDebugModeForTest(mode: ?FallbackDebugMode) void {
-    g_fallback_debug_mode.store(if (mode) |m| @intFromEnum(m) else 0, .monotonic);
-    g_fallback_warned_mask.store(0, .monotonic);
-}
-
-/// Loudly reports (and in `strict` mode fails closed on) any real-model (`H >= 2048`)
-/// entry into a slow/generic fallback path. Zero overhead on fast paths.
-pub fn guardSlowFallback(
-    site: FallbackSite,
-    cfg: config.Config,
-    layer_opt: ?usize,
-    m_rows: u32,
-    active_route: route.ActiveRoute,
-    detail: []const u8,
-) DataflowError!void {
-    if (cfg.hidden_size < 2048) return;
-    qwen4_model.kernel_hook.emit(.{
-        .kernel = @tagName(site),
-        .stage = "slow_fallback",
-        .layer = if (layer_opt) |l| @intCast(l) else null,
-        .m_rows = m_rows,
-        .is_fallback = true,
-        .detail = detail,
-    });
-    const mode = fallbackDebugMode();
-    if (mode == .off) return;
-    const bit: u32 = @as(u32, 1) << @intFromEnum(site);
-    const prev = g_fallback_warned_mask.fetchOr(bit, .monotonic);
-    if (mode == .strict) {
-        std.debug.print(
-            "qwen4[SLOW_FALLBACK_REFUSED]: site={s} layer={?d} m={d} route={s} detail={s}\n",
-            .{ @tagName(site), layer_opt, m_rows, @tagName(active_route), detail },
-        );
-        return error.SlowFallbackRefused;
-    }
-    if ((prev & bit) == 0) {
-        std.debug.print(
-            "qwen4[SLOW_FALLBACK]: site={s} layer={?d} m={d} route={s} detail={s}\n",
-            .{ @tagName(site), layer_opt, m_rows, @tagName(active_route), detail },
-        );
-    }
-}
+pub const FallbackDebugMode = fallback_guard.FallbackDebugMode;
+pub const FallbackSite = fallback_guard.FallbackSite;
+pub const fallbackDebugMode = fallback_guard.fallbackDebugMode;
+pub const setFallbackDebugModeForTest = fallback_guard.setFallbackDebugModeForTest;
+pub const guardSlowFallback = fallback_guard.guardSlowFallback;
+pub const guardSlowFallbackRaw = fallback_guard.guardSlowFallbackRaw;
 
 pub const SlotDataflowState = struct {
     /// Persistent GDN recurrent state per GDN layer (`[1, hv, dv, dk]`, `bf16` on served HINT8 or `f32`).
@@ -582,6 +512,9 @@ pub fn encodeHcReadFused(
     }
 
     // Generic fallback (`routes/oq4e` or non-(4, 2048, 256) synthetic tests).
+    if (hc.down == .hint8 and h_stream.shape[2] >= 2048) {
+        try fallback_guard.guardSlowFallbackRaw(.hc_legacy_fallback, true, null, @intCast(h_stream.shape[0]), "hint8", "legacy_hc_read_write");
+    }
     var h_use = h_stream;
     if (deferred) |d| {
         try encodeHcWrite(dev, cache, enc, h_stream, d.prev_out, d.prev_inj, d.h_next, sc.add4.?);
@@ -2867,18 +2800,19 @@ pub fn prepareForwardStep(
         }
     }
 
-    // Precompute exact F32 `mlx_fast_rope` [cos(32), sin(32)] table once per step for fused decode/verify QKV prep (`L50`).
+    // Precompute exact F64 `qs.ops.rope` (`ops.zig:6262` `inv_freq_scale_f64`) [cos(32), sin(32)]
+    // table once per step for fused decode/verify QKV prep (`L50`), matching plugin `ropeAngleRows`
+    // 0-ULP even at long context (`pos >= 16K`) where F32 `exp2` drifts by ~1e-3.
     if (sc.attn_rope_angles) |ang_t| {
         const dst = ang_t.hostSlice(f32).?;
-        const log2_theta: f32 = @log2(cfg.rope_theta);
+        const inv_freq_scale_f64: f64 = -2.0 * std.math.log2(@as(f64, cfg.rope_theta)) / 64.0;
         for (0..@as(usize, @intCast(m_u32))) |s_i| {
-            const pos: f32 = @floatFromInt(slot_state.kv_pos + @as(u32, @intCast(s_i)));
+            const pos: f64 = @floatFromInt(slot_state.kv_pos + @as(u32, @intCast(s_i)));
             const row = dst[s_i * 64 .. (s_i + 1) * 64];
             for (0..32) |j| {
-                const exp_arg: f32 = (-@as(f32, @floatFromInt(2 * j)) / 64.0) * log2_theta;
-                const ang: f32 = pos * std.math.exp2(exp_arg);
-                row[j] = @cos(ang);
-                row[32 + j] = @sin(ang);
+                const ang: f64 = pos * std.math.exp2(@as(f64, @floatFromInt(j)) * inv_freq_scale_f64);
+                row[j] = @floatCast(@cos(ang));
+                row[32 + j] = @floatCast(@sin(ang));
             }
         }
     }
@@ -3974,14 +3908,13 @@ pub fn encodeForwardStepIntoEncoder(
                     const ang = if (sc.attn_rope_angles) |pre_ang| pre_ang else blk_ang: {
                         const tmp_ang = try scratch.allocTensor(&.{ m, 64 }, .float32);
                         const ang_s = tmp_ang.hostSlice(f32).?;
-                        const log2_theta: f32 = std.math.log2(cfg.rope_theta);
+                        const inv_freq_scale_f64: f64 = -2.0 * std.math.log2(@as(f64, cfg.rope_theta)) / 64.0;
                         for (0..@as(usize, @intCast(m))) |ri| {
-                            const pos_f: f32 = @floatFromInt(slot_state.kv_pos + @as(u32, @intCast(ri)));
+                            const pos_f: f64 = @floatFromInt(slot_state.kv_pos + @as(u32, @intCast(ri)));
                             for (0..32) |di| {
-                                const exp_arg: f32 = (-@as(f32, @floatFromInt(2 * di)) / 64.0) * log2_theta;
-                                const a: f32 = pos_f * std.math.exp2(exp_arg);
-                                ang_s[ri * 64 + di] = @cos(a);
-                                ang_s[ri * 64 + 32 + di] = @sin(a);
+                                const a: f64 = pos_f * std.math.exp2(@as(f64, @floatFromInt(di)) * inv_freq_scale_f64);
+                                ang_s[ri * 64 + di] = @floatCast(@cos(a));
+                                ang_s[ri * 64 + 32 + di] = @floatCast(@sin(a));
                             }
                         }
                         break :blk_ang tmp_ang;
@@ -4637,6 +4570,9 @@ pub fn encodeForwardStepIntoEncoder(
                 });
             } else {
                 // Generic fallback (`routes/oq4e` or non-16x256 synthetic geometry).
+                if (active_route == .hint8 and f.o_proj == .hint8) {
+                    try guardSlowFallback(.attn_unfused_gate_oproj, cfg, li, m_u32, active_route, "unfused_gate_mul_oproj");
+                }
                 const attn_mhd_t = attn_mhd.?;
                 const attn_gated_t = attn_gated.?;
                 try qs.ops.copyStrided(dev, pcache, enc, viewMhdFromBhsd(attn_sdpa, m, @intCast(hq), @intCast(hd)), attn_mhd_t);
