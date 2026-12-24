@@ -1178,9 +1178,17 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 .{ .m = 2, .kv = 16 },
                 .{ .m = 3, .kv = 16 },
                 .{ .m = 4, .kv = 16 },
+                .{ .m = 5, .kv = 16 },
+                .{ .m = 6, .kv = 16 },
+                .{ .m = 7, .kv = 16 },
+                .{ .m = 8, .kv = 16 },
                 .{ .m = 2, .kv = min_sparse_pos },
                 .{ .m = 3, .kv = min_sparse_pos + 2 },
                 .{ .m = 4, .kv = min_sparse_pos + 2 },
+                .{ .m = 5, .kv = min_sparse_pos + 2 },
+                .{ .m = 6, .kv = min_sparse_pos + 2 },
+                .{ .m = 7, .kv = min_sparse_pos + 2 },
+                .{ .m = 8, .kv = min_sparse_pos + 2 },
             };
             for (verify_cases) |vc_case| {
                 var slot_v: forward_dataflow.SlotDataflowState = .{
