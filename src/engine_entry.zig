@@ -275,12 +275,14 @@ pub const Qwen4EngineRuntime = struct {
     allocator: std.mem.Allocator,
     model_handle: *anyopaque,
     model_info: vtable_mod.QsModelInfo,
+    internal_max_draft_tokens: u32 = 0,
     host: Host,
     caps: Caps,
 
     mu: std.Io.Mutex = .init,
     cond: std.Io.Condition = .init,
     queue: std.ArrayListUnmanaged(*QueuedReq) = .empty,
+    running_req: ?*QueuedReq = null,
     closing: bool = false,
     running_cnt: u32 = 0,
     decode_tps: f64 = 0.0,
@@ -312,10 +314,11 @@ pub const Qwen4EngineRuntime = struct {
             out_verdict.* = Verdict.refuse(.failed, "out of memory");
             return null;
         };
+        const internal_max_draft = vtable_mod.internalMaxDraftTokens(mh);
         const caps: Caps = .{
             .logprobs = true,
             .batches = minfo.max_concurrent > 1,
-            .drafts = minfo.max_draft_tokens > 0,
+            .drafts = internal_max_draft > 0,
             .prefix_cache = minfo.has_prefix_cache,
             .owns_tokenizer = minfo.owns_tokenizer,
             .owns_template = minfo.owns_template,
@@ -324,6 +327,7 @@ pub const Qwen4EngineRuntime = struct {
             .allocator = alloc,
             .model_handle = mh,
             .model_info = minfo,
+            .internal_max_draft_tokens = internal_max_draft,
             .host = o.host.*,
             .caps = caps,
         };
@@ -351,10 +355,15 @@ pub const Qwen4EngineRuntime = struct {
         return rt;
     }
 
+    fn cancelAllLocked(self: *Qwen4EngineRuntime) void {
+        if (self.running_req) |req| req.cancelled.store(true, .release);
+        for (self.queue.items) |req| req.cancelled.store(true, .release);
+    }
+
     fn close(self: *Qwen4EngineRuntime) void {
         self.mu.lockUncancelable(io);
         self.closing = true;
-        for (self.queue.items) |req| req.cancelled.store(true, .release);
+        self.cancelAllLocked();
         self.cond.broadcast(io);
         self.mu.unlock(io);
 
@@ -419,6 +428,9 @@ pub const Qwen4EngineRuntime = struct {
     fn cancel(self: *Qwen4EngineRuntime, id: u64) void {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
+        if (self.running_req) |req| {
+            if (req.id == id) req.cancelled.store(true, .release);
+        }
         for (self.queue.items) |req| {
             if (req.id == id) req.cancelled.store(true, .release);
         }
@@ -1164,7 +1176,7 @@ pub const Qwen4EngineRuntime = struct {
         const has_df2_tree = vtable_mod.usesDFlash2SelectorTree(self.model_handle);
         const use_spec = !req.no_drafts and
             self.caps.drafts and
-            self.model_info.max_draft_tokens > 0 and
+            self.internal_max_draft_tokens > 0 and
             noSamplingPenalties(req.sampling) and
             (req.sampling.temperature <= 0.0 or has_df2_tree) and
             req.logprobs == 0 and
@@ -1215,6 +1227,12 @@ pub const Qwen4EngineRuntime = struct {
             self.mu.lockUncancelable(io);
             self.prefill_tps = ptps;
             self.mu.unlock(io);
+        }
+
+        if (req.cancelled.load(.acquire)) {
+            const ev: Event = .{ .kind = .finished, .reason = .cancelled, .stats = &stats };
+            _ = req.sink.event(req.sink.ctx, req.id, &ev);
+            return;
         }
 
         const pf_ev: Event = .{
@@ -1280,7 +1298,7 @@ pub const Qwen4EngineRuntime = struct {
                             @intCast(req.prompt.len),
                             req.max_tokens -| emitted,
                             next_tok,
-                            self.model_info.max_draft_tokens,
+                            self.internal_max_draft_tokens,
                         ) catch {
                             const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = Verdict.refuse(.failed, "quickdraft session init failed") };
                             _ = req.sink.event(req.sink.ctx, req.id, &ev);
@@ -1382,7 +1400,7 @@ pub const Qwen4EngineRuntime = struct {
                         }
 
                         // Drafter-agnostic speculative round (`2..MAX_VERIFY_TOKENS` rows) coordinated by `quickdraft`.
-                        const d_lim: u32 = @min(self.model_info.max_draft_tokens, @min(spec_decode.MAX_DRAFT_TOKENS, rem - 1));
+                        const d_lim: u32 = @min(self.internal_max_draft_tokens, @min(spec_decode.MAX_DRAFT_TOKENS, rem - 1));
                         var draft_buf: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0);
                         var target_argmax: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
                         var n_draft: u32 = 0;
@@ -1734,7 +1752,7 @@ pub const Qwen4EngineRuntime = struct {
                         const cv = if (will_continue) blk_cm: {
                             const next_rem: u32 = req.max_tokens - (emitted + @as(u32, @intCast(emit_cnt)));
                             const next_d_lim: u32 = @min(
-                                self.model_info.max_draft_tokens,
+                                self.internal_max_draft_tokens,
                                 @min(spec_decode.MAX_DRAFT_TOKENS, next_rem - 1),
                             );
                             var next_tree: spec_tree.SpecTree = undefined;
@@ -1975,14 +1993,17 @@ pub const Qwen4EngineRuntime = struct {
             const req = self.queue.orderedRemove(0);
             req.running = true;
             self.running_cnt = 1;
+            self.running_req = req;
             self.mu.unlock(io);
 
             self.runOneRequest(req);
-            self.freeReq(req);
 
             self.mu.lockUncancelable(io);
+            self.running_req = null;
             self.running_cnt = 0;
             self.mu.unlock(io);
+
+            self.freeReq(req);
         }
     }
 };
@@ -2463,4 +2484,86 @@ test "engine_entry: verifyTreeStochasticLazy is deterministic per seed and never
     try testing.expectEqual(v1.accepted, v2.accepted);
     try testing.expectEqual(v1.bonus_token, v2.bonus_token);
     try testing.expectEqualSlices(u32, v1.emitted[0..v1.emitted_len], v2.emitted[0..v2.emitted_len]);
+}
+
+test "engine_entry: [review-fix] cancel and close signal a running request popped from queue (N1)" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: u8, _: Str) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    const DummySink = struct {
+        fn event(_: *anyopaque, _: u64, _: *const Event) callconv(.c) Action {
+            return .go;
+        }
+    };
+    var dummy_ctx: u8 = 0;
+    var dummy_handle: u8 = 0;
+    var rt: Qwen4EngineRuntime = .{
+        .allocator = alloc,
+        .model_handle = @ptrCast(&dummy_handle),
+        .model_info = .{},
+        .host = .{
+            .ctx = @ptrCast(&dummy_ctx),
+            .log = DummyHost.log,
+            .wake = DummyHost.wake,
+        },
+        .caps = .{},
+    };
+    defer rt.queue.deinit(alloc);
+
+    var running_req: QueuedReq = .{
+        .id = 42,
+        .sink = .{ .ctx = @ptrCast(&dummy_ctx), .event = DummySink.event },
+        .prompt = &.{},
+        .eos = &.{},
+        .max_tokens = 16,
+        .sampling = .{},
+        .cache = .{},
+        .running = true,
+    };
+    var queued_req: QueuedReq = .{
+        .id = 99,
+        .sink = .{ .ctx = @ptrCast(&dummy_ctx), .event = DummySink.event },
+        .prompt = &.{},
+        .eos = &.{},
+        .max_tokens = 16,
+        .sampling = .{},
+        .cache = .{},
+    };
+    try rt.queue.append(alloc, &queued_req);
+
+    // Simulate workerMain having popped `running_req` out of `rt.queue` before running it.
+    rt.running_cnt = 1;
+    rt.running_req = &running_req;
+
+    // Cancelling the running request ID must flip its atomic flag (and leave unrelated queued req intact).
+    rt.cancel(42);
+    try testing.expect(running_req.cancelled.load(.acquire));
+    try testing.expect(!queued_req.cancelled.load(.acquire));
+
+    // Verify a decode loop observing `cancelled` stops within 1 round after `rt.cancel(42)`.
+    running_req.cancelled.store(false, .release);
+    var rounds_executed: u32 = 0;
+    var finish_reason: Reason = .length;
+    var step: u32 = 0;
+    while (step < running_req.max_tokens) : (step += 1) {
+        if (running_req.cancelled.load(.acquire)) {
+            finish_reason = .cancelled;
+            break;
+        }
+        rounds_executed += 1;
+        if (rounds_executed == 1) rt.cancel(42);
+    }
+    try testing.expectEqual(@as(u32, 1), rounds_executed);
+    try testing.expectEqual(Reason.cancelled, finish_reason);
+
+    // Close cancellation path must cancel BOTH running and queued requests.
+    running_req.cancelled.store(false, .release);
+    rt.mu.lockUncancelable(io);
+    rt.cancelAllLocked();
+    rt.mu.unlock(io);
+    try testing.expect(running_req.cancelled.load(.acquire));
+    try testing.expect(queued_req.cancelled.load(.acquire));
 }

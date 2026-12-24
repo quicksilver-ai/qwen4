@@ -281,11 +281,67 @@ fn cContextFor(o: *const Open, out: *u32) callconv(.c) Verdict {
     return Verdict.ok;
 }
 
+/// Exported C ABI (`qs_model_vtable_v1`) does not yet expose an explicit commit entry point
+/// for read-only verify (`cVerifyStep`), so keep `max_draft_tokens = 0` on the C ABI until
+/// `QsModelVtable` gains commit support (review N2). `engine_entry.zig` queries internal
+/// drafter capacity via `internalMaxDraftTokens`.
+fn exportedMaxDraftTokens(_: u32) u32 {
+    return 0;
+}
+
+pub fn internalMaxDraftTokens(model: *anyopaque) u32 {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    return if (h.gpu) |*g| g.maxDraftTokens() else 0;
+}
+
+fn assembleHandle(
+    comptime EngineT: type,
+    comptime GpuT: type,
+    comptime HandleT: type,
+    alloc: std.mem.Allocator,
+    eng_in: EngineT,
+    gpu_init_ctx: anytype,
+    makeHandle: *const fn (std.mem.Allocator, EngineT, ?GpuT) HandleT,
+) !*HandleT {
+    var eng = eng_in;
+    errdefer eng.close();
+
+    var gpu_opt: ?GpuT = try gpu_init_ctx.init(&eng);
+    errdefer if (gpu_opt) |*g| g.deinit();
+
+    const handle = try alloc.create(HandleT);
+    handle.* = makeHandle(alloc, eng, gpu_opt);
+    return handle;
+}
+
+fn makeRealHandle(alloc: std.mem.Allocator, eng: engine_mod.Engine, gpu_opt: ?metal_exec.MetalExecutor) Handle {
+    var eos_buf: [8]u32 = @splat(0);
+    var eos_len: usize = 0;
+    if (eng.cfg.num_eos_tokens > 0) {
+        eos_len = @min(@as(usize, eng.cfg.num_eos_tokens), eos_buf.len);
+        @memcpy(eos_buf[0..eos_len], eng.cfg.eos_token_ids[0..eos_len]);
+    } else {
+        eos_buf[0] = eng.cfg.ngram_eos;
+        eos_len = 1;
+    }
+    return .{
+        .allocator = alloc,
+        .engine = eng,
+        .gpu = gpu_opt,
+        .eos_buf = eos_buf,
+        .eos_len = eos_len,
+    };
+}
+
 fn cOpen(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) callconv(.c) ?*anyopaque {
-    const alloc = std.heap.page_allocator;
+    const handle = openHandleWithAllocator(std.heap.page_allocator, o, out_info, out_verdict) catch return null;
+    return @ptrCast(handle);
+}
+
+fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) !*Handle {
     if (std.mem.trim(u8, o.settings_json.slice(), " \t\r\n").len > 0) {
         out_verdict.* = Verdict.refuse(.unsupported, "qwen4: reserved settings_json must be empty");
-        return null;
+        return error.UnsupportedSettings;
     }
     const ctx_win: u32 = if (o.context > 0) o.context else 32768;
     const conc: u32 = if (o.max_concurrent > 0) o.max_concurrent else 1;
@@ -300,10 +356,10 @@ fn cOpen(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) callconv
             std.fmt.bufPrint(&msg_buf, "qwen4 options_json error: {s}", .{@errorName(err)}) catch "qwen4 invalid options_json";
         o.host.log(o.host.ctx, 2, Str.of(msg));
         out_verdict.* = verdictFromOpenError(err);
-        return null;
+        return err;
     };
 
-    var eng = engine_mod.Engine.openFromDir(alloc, .{
+    const eng = engine_mod.Engine.openFromDir(alloc, .{
         .model_dir = o.model_dir.slice(),
         .options_json = o.options_json.slice(),
         .context_window = ctx_win,
@@ -314,59 +370,57 @@ fn cOpen(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) callconv
         const msg = std.fmt.bufPrint(&msg_buf, "qwen4 openFromDir failed: {s}", .{@errorName(err)}) catch "qwen4 openFromDir failed";
         o.host.log(o.host.ctx, 2, Str.of(msg));
         out_verdict.* = verdictFromOpenError(err);
-        return null;
+        return err;
     };
-    errdefer eng.close();
 
-    var gpu_opt: ?metal_exec.MetalExecutor = null;
-    if (metal_exec.MetalExecutor.hasSafetensorsWeights(alloc, o.model_dir.slice())) {
-        const ple_mut = if (eng.ple_ngram) |*p| p else null;
-        gpu_opt = metal_exec.MetalExecutor.init(
-            alloc,
-            o.model_dir.slice(),
-            eng.cfg,
-            eng.active_route,
-            eng.context_window,
-            eng.prefill_chunk,
-            @intCast(eng.slots.len),
-            o.memory_budget,
-            ple_mut,
-        ) catch |err| switch (err) {
-            error.MetalNaxUnavailable => null,
-            else => {
-                var msg_buf: [192]u8 = undefined;
-                const msg = std.fmt.bufPrint(&msg_buf, "qwen4 MetalExecutor.init failed (ctx={d} chunk={d}): {s}", .{ eng.context_window, eng.prefill_chunk, @errorName(err) }) catch "qwen4 MetalExecutor.init failed";
-                o.host.log(o.host.ctx, 2, Str.of(msg));
-                std.log.err("{s}", .{msg});
-                out_verdict.* = if (err == error.MemoryBudgetExceeded or err == error.ArenaOutOfMemory)
-                    .{ .code = .too_large, .why = Str.of(@errorName(err)) }
-                else
-                    .{ .code = .failed, .why = Str.of(@errorName(err)) };
-                return null;
-            },
-        };
-    }
-    errdefer if (gpu_opt) |*g| g.deinit();
+    const GpuInitCtx = struct {
+        alloc: std.mem.Allocator,
+        o: *const Open,
+        out_verdict: *Verdict,
 
-    const handle = alloc.create(Handle) catch {
-        out_verdict.* = Verdict.refuse(.failed, "out of memory");
-        return null;
+        fn init(self: @This(), e: *engine_mod.Engine) !?metal_exec.MetalExecutor {
+            if (!metal_exec.MetalExecutor.hasSafetensorsWeights(self.alloc, self.o.model_dir.slice())) return null;
+            const ple_mut = if (e.ple_ngram) |*p| p else null;
+            return metal_exec.MetalExecutor.init(
+                self.alloc,
+                self.o.model_dir.slice(),
+                e.cfg,
+                e.active_route,
+                e.context_window,
+                e.prefill_chunk,
+                @intCast(e.slots.len),
+                self.o.memory_budget,
+                ple_mut,
+            ) catch |err| switch (err) {
+                error.MetalNaxUnavailable => null,
+                else => {
+                    var msg_buf: [192]u8 = undefined;
+                    const msg = std.fmt.bufPrint(&msg_buf, "qwen4 MetalExecutor.init failed (ctx={d} chunk={d}): {s}", .{ e.context_window, e.prefill_chunk, @errorName(err) }) catch "qwen4 MetalExecutor.init failed";
+                    self.o.host.log(self.o.host.ctx, 2, Str.of(msg));
+                    std.log.err("{s}", .{msg});
+                    self.out_verdict.* = if (err == error.MemoryBudgetExceeded or err == error.ArenaOutOfMemory)
+                        .{ .code = .too_large, .why = Str.of(@errorName(err)) }
+                    else
+                        .{ .code = .failed, .why = Str.of(@errorName(err)) };
+                    return err;
+                },
+            };
+        }
     };
-    var eos_buf: [8]u32 = @splat(0);
-    var eos_len: usize = 0;
-    if (eng.cfg.num_eos_tokens > 0) {
-        eos_len = @min(@as(usize, eng.cfg.num_eos_tokens), eos_buf.len);
-        @memcpy(eos_buf[0..eos_len], eng.cfg.eos_token_ids[0..eos_len]);
-    } else {
-        eos_buf[0] = eng.cfg.ngram_eos;
-        eos_len = 1;
-    }
-    handle.* = .{
-        .allocator = alloc,
-        .engine = eng,
-        .gpu = gpu_opt,
-        .eos_buf = eos_buf,
-        .eos_len = eos_len,
+
+    const handle = assembleHandle(
+        engine_mod.Engine,
+        metal_exec.MetalExecutor,
+        Handle,
+        alloc,
+        eng,
+        GpuInitCtx{ .alloc = alloc, .o = o, .out_verdict = out_verdict },
+        makeRealHandle,
+    ) catch |err| {
+        if (err == error.OutOfMemory) {
+            out_verdict.* = Verdict.refuse(.failed, "out of memory");
+        }
+        return err;
     };
 
     const startup = std.fmt.bufPrint(
@@ -392,7 +446,7 @@ fn cOpen(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) callconv
         .context_window = handle.engine.context_window,
         .max_concurrent = @intCast(handle.engine.slots.len),
         .prefill_chunk_size = handle.engine.prefill_chunk,
-        .max_draft_tokens = if (handle.gpu) |*g| g.maxDraftTokens() else 0,
+        .max_draft_tokens = exportedMaxDraftTokens(if (handle.gpu) |*g| g.maxDraftTokens() else 0),
         .embedding_dims = handle.engine.cfg.hidden_size,
         .eos = Span(u32).of(handle.eos_buf[0..handle.eos_len]),
         .has_prefix_cache = false,
@@ -400,7 +454,7 @@ fn cOpen(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) callconv
         .owns_template = false,
     };
     out_verdict.* = Verdict.ok;
-    return @ptrCast(handle);
+    return handle;
 }
 
 fn cClose(model: *anyopaque) callconv(.c) void {
@@ -943,4 +997,126 @@ pub const vtable: QsModelVtable = .{
 /// Exported C-ABI entrypoint symbol for `quickengine` dynamic registration.
 pub export fn qs_model_vtable_v1() callconv(.c) *const QsModelVtable {
     return &vtable;
+}
+
+test "vtable: [review-fix] exported qs_model_vtable_v1 reports max_draft_tokens = 0 (N2)" {
+    const testing = std.testing;
+    try testing.expectEqual(@as(u32, 0), exportedMaxDraftTokens(0));
+    try testing.expectEqual(@as(u32, 0), exportedMaxDraftTokens(7));
+}
+
+test "vtable: [review-fix] failed cOpen cleans up engine without leaks on OOM or init failure (N3)" {
+    const testing = std.testing;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cfg_json =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"eos_token_id":248044,
+        \\"ple_layer_ids":[2],"ngram_size":5,"heads_per_ngram":4,"ngram_vocab_size_base":65536},
+        \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPathFile(io, ".", &path_buf);
+    const dir_path = path_buf[0..dir_len];
+
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: u8, _: Str) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy_ctx: u8 = 0;
+    const host: Host = .{
+        .ctx = @ptrCast(&dummy_ctx),
+        .log = DummyHost.log,
+        .wake = DummyHost.wake,
+    };
+    const open_args: Open = .{
+        .model_dir = Str.of(dir_path),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = Str.of(cfg_json),
+        .context = 512,
+        .max_concurrent = 2,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+
+    // Case 1: Sweep OOM across every allocation inside openHandleWithAllocator (including alloc.create(Handle)).
+    // std.testing.allocator fails this test immediately if eng.close() or gpu.deinit() is skipped.
+    var fail_idx: usize = 0;
+    var opened = false;
+    while (fail_idx < 512) : (fail_idx += 1) {
+        var fa = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_idx });
+        var info: QsModelInfo = .{};
+        var verdict: Verdict = .{};
+        if (openHandleWithAllocator(fa.allocator(), &open_args, &info, &verdict)) |mh| {
+            try testing.expectEqual(@as(u32, 0), info.max_draft_tokens);
+            cClose(@ptrCast(mh));
+            opened = true;
+            break;
+        } else |_| {
+            try testing.expect(!verdict.isOk());
+        }
+    }
+    try testing.expect(opened);
+
+    // Case 2: Executor init failure (e.g. DFlash2DirNotFound) and Handle OOM after executor init
+    // must deterministically clean up both `eng.close()` and `gpu.deinit()` with zero leaks.
+    const MockCounts = struct {
+        eng_closed: usize = 0,
+        gpu_deinited: usize = 0,
+    };
+    const MockEng = struct {
+        c: *MockCounts,
+        fn close(self: *@This()) void {
+            self.c.eng_closed += 1;
+        }
+    };
+    const MockGpu = struct {
+        c: *MockCounts,
+        fn deinit(self: *@This()) void {
+            self.c.gpu_deinited += 1;
+        }
+    };
+    const MockHandle = struct {
+        eng: MockEng,
+        gpu: ?MockGpu,
+    };
+    const Hooks = struct {
+        fn make(_: std.mem.Allocator, e: MockEng, g: ?MockGpu) MockHandle {
+            return .{ .eng = e, .gpu = g };
+        }
+    };
+    const InitFail = struct {
+        fn init(_: @This(), _: *MockEng) !?MockGpu {
+            return error.DFlash2DirNotFound;
+        }
+    };
+    const InitOk = struct {
+        c: *MockCounts,
+        fn init(self: @This(), _: *MockEng) !?MockGpu {
+            return .{ .c = self.c };
+        }
+    };
+
+    var c_fail: MockCounts = .{};
+    try testing.expectError(
+        error.DFlash2DirNotFound,
+        assembleHandle(MockEng, MockGpu, MockHandle, testing.allocator, .{ .c = &c_fail }, InitFail{}, Hooks.make),
+    );
+    try testing.expectEqual(@as(usize, 1), c_fail.eng_closed);
+    try testing.expectEqual(@as(usize, 0), c_fail.gpu_deinited);
+
+    var c_oom: MockCounts = .{};
+    var fa_zero = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectError(
+        error.OutOfMemory,
+        assembleHandle(MockEng, MockGpu, MockHandle, fa_zero.allocator(), .{ .c = &c_oom }, InitOk{ .c = &c_oom }, Hooks.make),
+    );
+    try testing.expectEqual(@as(usize, 1), c_oom.gpu_deinited);
+    try testing.expectEqual(@as(usize, 1), c_oom.eng_closed);
 }

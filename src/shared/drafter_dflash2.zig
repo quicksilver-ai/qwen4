@@ -717,21 +717,74 @@ pub fn loadFromDir(
 
     const exact_bytes = try planWeightsArenaBytes(allocator, &idx, cfg, active_route, quantize_to_q4);
     const arena_cap: usize = std.mem.alignForward(usize, @max(@as(usize, @intCast(exact_bytes)), 64 * 1024), 4096);
-    var arena = try ctx.createArena(arena_cap);
-    errdefer arena.deinit();
+    const arena = try ctx.createArena(arena_cap);
 
     var q4_jobs: [128]model_weights.PendingMtpQ4Job = undefined;
     var q4_len: u32 = 0;
     const pq: ?model_weights.PendingMtpQ4Sink = if (quantize_to_q4) .{ .jobs = &q4_jobs, .len = &q4_len } else null;
 
-    var sink: model_weights.WeightSink = .{ .load = &arena };
-    var out = try loadWeightsWithSink(allocator, &sink, &idx, cfg, active_route, pq);
-    errdefer out.deinit();
-    out.arena = arena;
+    const LoadCtx = struct {
+        allocator: Allocator,
+        idx: *const ckpt.CheckpointIndex,
+        cfg: DFlash2Config,
+        active_route: route.ActiveRoute,
+        pq: ?model_weights.PendingMtpQ4Sink,
 
-    if (q4_len > 0) {
-        try executePendingQ4Jobs(ctx, scratch, &idx, q4_jobs[0..q4_len]);
-    }
+        fn run(self: @This(), a: *qs.Arena) !DFlash2Weights {
+            var sink: model_weights.WeightSink = .{ .load = a };
+            return loadWeightsWithSink(self.allocator, &sink, self.idx, self.cfg, self.active_route, self.pq);
+        }
+    };
+    const PostCtx = struct {
+        ctx: *qs.Context,
+        scratch: *qs.Arena,
+        idx: *const ckpt.CheckpointIndex,
+        jobs: []const model_weights.PendingMtpQ4Job,
+        len: *const u32,
+
+        fn run(self: @This()) !void {
+            if (self.len.* > 0) {
+                try executePendingQ4Jobs(self.ctx, self.scratch, self.idx, self.jobs[0..self.len.*]);
+            }
+        }
+    };
+    return finalizeArenaLoad(
+        qs.Arena,
+        DFlash2Weights,
+        arena,
+        LoadCtx{
+            .allocator = allocator,
+            .idx = &idx,
+            .cfg = cfg,
+            .active_route = active_route,
+            .pq = pq,
+        },
+        PostCtx{
+            .ctx = ctx,
+            .scratch = scratch,
+            .idx = &idx,
+            .jobs = &q4_jobs,
+            .len = &q4_len,
+        },
+    );
+}
+
+fn finalizeArenaLoad(
+    comptime ArenaT: type,
+    comptime OutT: type,
+    arena_in: ArenaT,
+    load_ctx: anytype,
+    post_ctx: anytype,
+) !OutT {
+    var arena_opt: ?ArenaT = arena_in;
+    errdefer if (arena_opt) |*a| a.deinit();
+
+    var out: OutT = try load_ctx.run(&arena_opt.?);
+    out.arena = arena_opt;
+    arena_opt = null;
+    errdefer out.deinit();
+
+    try post_ctx.run();
     return out;
 }
 
@@ -1809,4 +1862,78 @@ test "drafter_dflash2: SelectorConfig defaults, useSelectorTree, and encodeDraft
     _ = &configuredSelector;
     _ = &encodeDraftBlock;
     _ = &encodeDraftSelector;
+}
+
+test "drafter_dflash2: [review-fix] failed Q4 job frees arena exactly once (B1)" {
+    const testing = std.testing;
+    const State = struct {
+        holds: isize = 1,
+        deinit_calls: usize = 0,
+        out_deinit_calls: usize = 0,
+    };
+    const MockArena = struct {
+        st: *State,
+        pub fn deinit(self: *@This()) void {
+            self.st.holds -= 1;
+            self.st.deinit_calls += 1;
+        }
+    };
+    const MockOut = struct {
+        st: *State,
+        arena: ?MockArena = null,
+        pub fn deinit(self: *@This()) void {
+            self.st.out_deinit_calls += 1;
+            if (self.arena) |*a| {
+                a.deinit();
+                self.arena = null;
+            }
+        }
+    };
+    const LoadOk = struct {
+        st: *State,
+        fn run(self: @This(), _: *MockArena) !MockOut {
+            return .{ .st = self.st };
+        }
+    };
+    const LoadFail = struct {
+        fn run(_: @This(), _: *MockArena) anyerror!MockOut {
+            return error.OutOfMemory;
+        }
+    };
+    const PostFail = struct {
+        fn run(_: @This()) anyerror!void {
+            return error.DFlash2WeightsNotFound;
+        }
+    };
+    const PostOk = struct {
+        fn run(_: @This()) anyerror!void {}
+    };
+
+    // Case 1: failure during Q4 jobs AFTER arena moved into `out` -> freed exactly once via `out.deinit()`.
+    var st1: State = .{};
+    try testing.expectError(
+        error.DFlash2WeightsNotFound,
+        finalizeArenaLoad(MockArena, MockOut, .{ .st = &st1 }, LoadOk{ .st = &st1 }, PostFail{}),
+    );
+    try testing.expectEqual(@as(isize, 0), st1.holds);
+    try testing.expectEqual(@as(usize, 1), st1.deinit_calls);
+    try testing.expectEqual(@as(usize, 1), st1.out_deinit_calls);
+
+    // Case 2: failure during loadWeightsWithSink BEFORE ownership move -> freed exactly once via local `arena.deinit()`.
+    var st2: State = .{};
+    try testing.expectError(
+        error.OutOfMemory,
+        finalizeArenaLoad(MockArena, MockOut, .{ .st = &st2 }, LoadFail{}, PostOk{}),
+    );
+    try testing.expectEqual(@as(isize, 0), st2.holds);
+    try testing.expectEqual(@as(usize, 1), st2.deinit_calls);
+    try testing.expectEqual(@as(usize, 0), st2.out_deinit_calls);
+
+    // Case 3: success path -> hold stays 1 until caller calls `out.deinit()`.
+    var st3: State = .{};
+    var ok = try finalizeArenaLoad(MockArena, MockOut, .{ .st = &st3 }, LoadOk{ .st = &st3 }, PostOk{});
+    try testing.expectEqual(@as(isize, 1), st3.holds);
+    ok.deinit();
+    try testing.expectEqual(@as(isize, 0), st3.holds);
+    try testing.expectEqual(@as(usize, 1), st3.deinit_calls);
 }
