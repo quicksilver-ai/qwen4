@@ -591,7 +591,7 @@ pub fn loadLinearTensor(
         count_out.* += 2;
         bytes_out.* += s.nbytes() + b.nbytes();
         if (w.ndim != 2 or s.ndim != 2 or b.ndim != 2) return error.InvalidDimensions;
-        try wval.validateAffineQ4G64(
+        wval.validateAffineQ4G64(
             @intCast(w.shape[0]),
             @intCast(@as(u64, @intCast(w.shape[1])) * 8),
             .{ @intCast(w.shape[0]), @intCast(w.shape[1]) },
@@ -600,7 +600,26 @@ pub fn loadLinearTensor(
             try qsDTypeToValTag(s.dtype),
             .{ @intCast(b.shape[0]), @intCast(b.shape[1]) },
             try qsDTypeToValTag(b.dtype),
-        );
+        ) catch |err| {
+            std.log.err(
+                "qwen4[weight_validate]: tensor={s} err={s} w_shape=[{d},{d}] ({s}) s_shape=[{d},{d}] ({s}) b_shape=[{d},{d}] ({s}) expected_q4_g64_groups={d}",
+                .{
+                    base,
+                    @errorName(err),
+                    w.shape[0],
+                    w.shape[1],
+                    @tagName(w.dtype),
+                    s.shape[0],
+                    s.shape[1],
+                    @tagName(s.dtype),
+                    b.shape[0],
+                    b.shape[1],
+                    @tagName(b.dtype),
+                    @divTrunc(@as(u64, @intCast(w.shape[1])) * 8, 64),
+                },
+            );
+            return err;
+        };
         // Normalize f16 Q4-G64 scales/biases to bf16 in-place so `q4_g64_row_inv` / `gemm_q4_g64`
         // match bf16 activations without extra GPU memory.
         coerceF16ToBf16InPlace(&s);
@@ -1428,7 +1447,7 @@ fn loadRoutedExperts(
         count_out.* += 4;
         bytes_out.* += gu_s.nbytes() + gu_b.nbytes() + dn_s.nbytes() + dn_b.nbytes();
         if (gu.ndim != 3 or gu_s.ndim != 3 or gu_b.ndim != 3 or dn.ndim != 3 or dn_s.ndim != 3 or dn_b.ndim != 3) return error.InvalidDimensions;
-        try wval.validateAffineQ4G64Moe(
+        wval.validateAffineQ4G64Moe(
             cfg.num_experts,
             cfg.hidden_size,
             cfg.moe_intermediate_size,
@@ -1438,7 +1457,33 @@ fn loadRoutedExperts(
             .{ @intCast(dn.shape[0]), @intCast(dn.shape[1]), @intCast(dn.shape[2]) },
             .{ @intCast(dn_s.shape[0]), @intCast(dn_s.shape[1]), @intCast(dn_s.shape[2]) },
             .{ @intCast(dn_b.shape[0]), @intCast(dn_b.shape[1]), @intCast(dn_b.shape[2]) },
-        );
+        ) catch |err| {
+            std.log.err(
+                "qwen4[weight_validate]: moe={s} err={s} gu=[{d},{d},{d}] gu_s=[{d},{d},{d}] dn=[{d},{d},{d}] dn_s=[{d},{d},{d}] expected(E={d},H={d},I={d},kg={d},ig={d})",
+                .{
+                    base,
+                    @errorName(err),
+                    gu.shape[0],
+                    gu.shape[1],
+                    gu.shape[2],
+                    gu_s.shape[0],
+                    gu_s.shape[1],
+                    gu_s.shape[2],
+                    dn.shape[0],
+                    dn.shape[1],
+                    dn.shape[2],
+                    dn_s.shape[0],
+                    dn_s.shape[1],
+                    dn_s.shape[2],
+                    cfg.num_experts,
+                    cfg.hidden_size,
+                    cfg.moe_intermediate_size,
+                    cfg.hidden_size / 64,
+                    cfg.moe_intermediate_size / 64,
+                },
+            );
+            return err;
+        };
         // Normalize f16 Q4-G64 expert scales/biases to bf16 in-place (0 extra GPU memory).
         coerceF16ToBf16InPlace(&gu_s);
         coerceF16ToBf16InPlace(&gu_b);

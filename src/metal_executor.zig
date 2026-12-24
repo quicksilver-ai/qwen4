@@ -2270,6 +2270,41 @@ pub const MetalExecutor = struct {
         nonfinite_flag: qs.Tensor,
     };
 
+    const CommitProfileMode = enum { off, summary, phases };
+
+    fn commitProfileMode() CommitProfileMode {
+        const raw = std.c.getenv("MLX_SERVE_QWEN4_COMMIT_PROFILE") orelse return .off;
+        const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (val.len == 0 or std.mem.eql(u8, val, "0")) return .off;
+        if (std.mem.eql(u8, val, "summary")) return .summary;
+        return .phases;
+    }
+
+    const PhaseSplitTiming = struct {
+        gpu_ms: f64 = 0.0,
+        enc_ms: f64 = 0.0,
+        wall_ms: f64 = 0.0,
+    };
+
+    fn finishProfilePhase(
+        step: *gpu_step.StepScope,
+        ctx: *qs.Context,
+        t_phase0_ns: *u64,
+        out: *PhaseSplitTiming,
+        reopen: bool,
+    ) qs.Error!void {
+        const t_sub_ns = gpu_step.monotonicNowNs();
+        const tm = try step.commitAndWait();
+        const t_done_ns = gpu_step.monotonicNowNs();
+        out.gpu_ms = tm.elapsedMs();
+        out.enc_ms = gpu_step.elapsedMs(t_phase0_ns.*, t_sub_ns);
+        out.wall_ms = gpu_step.elapsedMs(t_phase0_ns.*, t_done_ns);
+        if (reopen) {
+            step.* = try gpu_step.StepScope.begin(ctx, null);
+            t_phase0_ns.* = gpu_step.monotonicNowNs();
+        }
+    }
+
     fn executeCommitFastPath(
         self: *MetalExecutor,
         slot: u32,
@@ -2294,6 +2329,7 @@ pub const MetalExecutor = struct {
         const dev = self.ctx.dev;
         const pcache = &self.ctx.pipelines;
         const scratch = &self.scratch_arena;
+        const prof_mode = commitProfileMode();
         const t_start_ns = gpu_step.monotonicNowNs();
         const rt0 = self.last_runtime_compile_count;
 
@@ -2423,12 +2459,22 @@ pub const MetalExecutor = struct {
         }
 
         // All transient GPU allocations begin strictly AFTER all host-staged inputs & outputs.
+        const t_stage_end_ns = gpu_step.monotonicNowNs();
+        const cpu_stage_ms = gpu_step.elapsedMs(t_start_ns, t_stage_end_ns);
         var sc_cur = drafter_mtp.ScratchCursor.fromArena(scratch);
         const post_stage_off = sc_cur.offset;
 
         var step = try gpu_step.StepScope.begin(&self.ctx, scratch);
         errdefer step.abort();
-        const enc = &step.enc;
+        var enc = &step.enc;
+
+        var pt_gdn: PhaseSplitTiming = .{};
+        var pt_kv_ple: PhaseSplitTiming = .{};
+        var pt_qsa: PhaseSplitTiming = .{};
+        var pt_df2_app: PhaseSplitTiming = .{};
+        var pt_df2_5l: PhaseSplitTiming = .{};
+        var pt_df2_sel: PhaseSplitTiming = .{};
+        var t_phase0_ns = gpu_step.monotonicNowNs();
 
         // ── Wave 1 (ALL INDEPENDENT — ONE SINGLE CONCURRENT WAVE, ZERO INTERMEDIATE BARRIERS) ──
         // Runs concurrently:
@@ -2471,6 +2517,10 @@ pub const MetalExecutor = struct {
                     .conv_out = co_v,
                 });
             }
+        }
+        if (prof_mode == .phases) {
+            try finishProfilePhase(&step, &self.ctx, &t_phase0_ns, &pt_gdn, true);
+            enc = &step.enc;
         }
 
         // 2. Full-Attention KV + kraw gather (10 layers, 1 dispatch/layer in Wave 1):
@@ -2620,7 +2670,10 @@ pub const MetalExecutor = struct {
         }
 
         // Single barrier after Wave 1 whenever Wave 2 reads `kraw_contig` or gathered drafter inputs.
-        if ((wave1_wrote_kraw and (any_qsa_concat or any_qsa_new or any_qsa_rem)) or wave1_wrote_drafter) {
+        if (prof_mode == .phases) {
+            try finishProfilePhase(&step, &self.ctx, &t_phase0_ns, &pt_kv_ple, true);
+            enc = &step.enc;
+        } else if ((wave1_wrote_kraw and (any_qsa_concat or any_qsa_new or any_qsa_rem)) or wave1_wrote_drafter) {
             enc.memoryBarrierBuffers();
         }
 
@@ -2718,7 +2771,12 @@ pub const MetalExecutor = struct {
         // 4. Active drafter commit (MTP head OR DFlash2 context KV ring append) in the SAME single CB.
         //    No barrier needed before DFlash2 `encodeAppendContext`: `df2_taps_use` was already synced at
         //    end of Wave 1 and has zero data dependency on QSA Wave C/D (and `sc_cur` is monotonic).
-        if (mtp_host != null and (any_qsa_new or any_qsa_rem)) enc.memoryBarrierBuffers();
+        if (prof_mode == .phases) {
+            try finishProfilePhase(&step, &self.ctx, &t_phase0_ns, &pt_qsa, true);
+            enc = &step.enc;
+        } else if (mtp_host != null and (any_qsa_new or any_qsa_rem)) {
+            enc.memoryBarrierBuffers();
+        }
         if (mtp_host) |mh| {
             try drafter_mtp.encodeMtpCommit(
                 dev,
@@ -2756,28 +2814,69 @@ pub const MetalExecutor = struct {
         // 5. Fused Round `N+1` DFlash2 selector draft inside the SAME single CommandBuffer!
         //    Barrier guarantees updated `ds.k_rings`/`ds.v_rings` are visible and all Wave A..D
         //    transient scratch reads in `[post_stage_off ..)` have completed before rewinding `sc_cur`.
+        if (prof_mode == .phases) {
+            try finishProfilePhase(&step, &self.ctx, &t_phase0_ns, &pt_df2_app, staged_next_opt != null);
+            if (staged_next_opt != null) enc = &step.enc;
+        }
         if (staged_next_opt) |sn| {
-            enc.memoryBarrierBuffers();
+            if (prof_mode != .phases) enc.memoryBarrierBuffers();
             sc_cur.rewind(post_stage_off);
             const dw = &self.dflash2.?;
-            try drafter_dflash2.encodeDraftSelector(
-                dev,
-                pcache,
-                enc,
-                &sc_cur,
-                sn.q_pos,
-                sn.attn_meta,
-                sn.attn_plan,
-                &self.weights,
-                dw,
-                self.cfg,
-                &sn.ds_next,
-                sn.draft_ids_gpu,
-                sn.q_len,
-                sn.out_cands_i32,
-                sn.out_probs_f32,
-                sn.nonfinite_flag,
-            );
+            if (prof_mode == .phases) {
+                const h_dim_i: i32 = @intCast(dw.config.hidden_size);
+                const normed_out = try sc_cur.allocTensor(&.{ @intCast(sn.q_len), h_dim_i }, .bfloat16);
+                const h_draft = try drafter_dflash2.encodeDraftHidden(
+                    dev,
+                    pcache,
+                    enc,
+                    &sc_cur,
+                    sn.q_pos,
+                    sn.attn_meta,
+                    sn.attn_plan,
+                    &self.weights,
+                    dw,
+                    &sn.ds_next,
+                    sn.draft_ids_gpu,
+                    sn.q_len,
+                    normed_out,
+                );
+                try finishProfilePhase(&step, &self.ctx, &t_phase0_ns, &pt_df2_5l, true);
+                enc = &step.enc;
+                try drafter_dflash2.encodeDraftSelectorHead(
+                    dev,
+                    pcache,
+                    enc,
+                    &sc_cur,
+                    &self.weights,
+                    dw,
+                    self.cfg,
+                    sn.draft_ids_gpu,
+                    h_draft,
+                    sn.q_len,
+                    sn.out_cands_i32,
+                    sn.out_probs_f32,
+                    sn.nonfinite_flag,
+                );
+            } else {
+                try drafter_dflash2.encodeDraftSelector(
+                    dev,
+                    pcache,
+                    enc,
+                    &sc_cur,
+                    sn.q_pos,
+                    sn.attn_meta,
+                    sn.attn_plan,
+                    &self.weights,
+                    dw,
+                    self.cfg,
+                    &sn.ds_next,
+                    sn.draft_ids_gpu,
+                    sn.q_len,
+                    sn.out_cands_i32,
+                    sn.out_probs_f32,
+                    sn.nonfinite_flag,
+                );
+            }
         }
         if (sc_cur.high_water > scratch.offset) {
             scratch.offset = sc_cur.high_water;
@@ -2787,7 +2886,14 @@ pub const MetalExecutor = struct {
         }
 
         const t_before_commit_ns = gpu_step.monotonicNowNs();
-        const tm = try step.commitAndWait();
+        var tm: qs.GpuTiming = .{ .start_s = 0.0, .end_s = 0.0 };
+        if (prof_mode == .phases) {
+            if (staged_next_opt != null) {
+                try finishProfilePhase(&step, &self.ctx, &t_phase0_ns, &pt_df2_sel, false);
+            }
+        } else {
+            tm = try step.commitAndWait();
+        }
         const t_after_commit_ns = gpu_step.monotonicNowNs();
 
         // Advance ALL host cursors atomically ONLY AFTER GPU commit succeeds!
@@ -2826,6 +2932,7 @@ pub const MetalExecutor = struct {
                 var eff_budget = sel_cfg.budget;
                 eff_budget.max_nodes = @min(sel_cfg.budget.max_nodes, @as(u16, @intCast(sn.max_draft_clamped + 1)));
                 eff_budget.min_nodes = @min(sel_cfg.budget.min_nodes, eff_budget.max_nodes);
+                const t_tree0_ns = gpu_step.monotonicNowNs();
                 const next_tree = spec_tree.expandBestFirstTree(
                     nd.root_token,
                     sn.out_cands_i32.hostSlice(i32).?,
@@ -2836,6 +2943,25 @@ pub const MetalExecutor = struct {
                     sel_cfg.calib,
                     nd.stop_tokens,
                 );
+                const t_tree1_ns = gpu_step.monotonicNowNs();
+                const cpu_tree_ms = gpu_step.elapsedMs(t_tree0_ns, t_tree1_ns);
+                if (prof_mode == .summary) {
+                    const enc_only_ms = gpu_step.elapsedMs(t_stage_end_ns, t_before_commit_ns);
+                    const wall_cb_ms = gpu_step.elapsedMs(t_stage_end_ns, t_after_commit_ns);
+                    const tot_ms = gpu_step.elapsedMs(t_start_ns, t_tree1_ns);
+                    std.debug.print(
+                        "qwen4[commit_prof_1cb]: kv_pos={d} k={d} seq={} qsa_new={} fused=1 cpu_stage={d:.3} encode={d:.3} gpu={d:.3} cb_wall={d:.3} cpu_tree={d:.3} total={d:.3}\n",
+                        .{ base_pos, k_commit, is_seq_prefix, any_qsa_new, cpu_stage_ms, enc_only_ms, tm.elapsedMs(), wall_cb_ms, cpu_tree_ms, tot_ms },
+                    );
+                } else if (prof_mode == .phases) {
+                    const sum_gpu = pt_gdn.gpu_ms + pt_kv_ple.gpu_ms + pt_qsa.gpu_ms + pt_df2_app.gpu_ms + pt_df2_5l.gpu_ms + pt_df2_sel.gpu_ms;
+                    const sum_enc = pt_gdn.enc_ms + pt_kv_ple.enc_ms + pt_qsa.enc_ms + pt_df2_app.enc_ms + pt_df2_5l.enc_ms + pt_df2_sel.enc_ms;
+                    const sum_wall = pt_gdn.wall_ms + pt_kv_ple.wall_ms + pt_qsa.wall_ms + pt_df2_app.wall_ms + pt_df2_5l.wall_ms + pt_df2_sel.wall_ms;
+                    std.debug.print(
+                        "qwen4[commit_prof_phases]: kv_pos={d} k={d} seq={} qsa_new={} cpu_stage={d:.3} gdn_gpu={d:.3} kv_ple_gpu={d:.3} qsa_gpu={d:.3} df2_app_gpu={d:.3} df2_5l_gpu={d:.3} df2_sel_gpu={d:.3} cpu_tree={d:.3} sum_gpu={d:.3} sum_enc={d:.3} sum_wall={d:.3}\n",
+                        .{ base_pos, k_commit, is_seq_prefix, any_qsa_new, cpu_stage_ms, pt_gdn.gpu_ms, pt_kv_ple.gpu_ms, pt_qsa.gpu_ms, pt_df2_app.gpu_ms, pt_df2_5l.gpu_ms, pt_df2_sel.gpu_ms, cpu_tree_ms, sum_gpu, sum_enc, sum_wall },
+                    );
+                }
                 const rcpt: gpu_step.StepReceipt = .{
                     .active_route = self.active_route,
                     .command_buffers = step.total_cbs,
@@ -2850,6 +2976,22 @@ pub const MetalExecutor = struct {
                 return next_tree;
             }
             return spec_tree.SpecTree.fromLinearChain(nd.root_token, &.{}) catch unreachable;
+        }
+        if (prof_mode == .summary) {
+            const enc_only_ms = gpu_step.elapsedMs(t_stage_end_ns, t_before_commit_ns);
+            const wall_cb_ms = gpu_step.elapsedMs(t_stage_end_ns, t_after_commit_ns);
+            std.debug.print(
+                "qwen4[commit_prof_1cb]: kv_pos={d} k={d} seq={} qsa_new={} fused=0 cpu_stage={d:.3} encode={d:.3} gpu={d:.3} cb_wall={d:.3} cpu_tree=0.000 total={d:.3}\n",
+                .{ base_pos, k_commit, is_seq_prefix, any_qsa_new, cpu_stage_ms, enc_only_ms, tm.elapsedMs(), wall_cb_ms, gpu_step.elapsedMs(t_start_ns, t_after_commit_ns) },
+            );
+        } else if (prof_mode == .phases) {
+            const sum_gpu = pt_gdn.gpu_ms + pt_kv_ple.gpu_ms + pt_qsa.gpu_ms + pt_df2_app.gpu_ms;
+            const sum_enc = pt_gdn.enc_ms + pt_kv_ple.enc_ms + pt_qsa.enc_ms + pt_df2_app.enc_ms;
+            const sum_wall = pt_gdn.wall_ms + pt_kv_ple.wall_ms + pt_qsa.wall_ms + pt_df2_app.wall_ms;
+            std.debug.print(
+                "qwen4[commit_prof_phases]: kv_pos={d} k={d} seq={} qsa_new={} cpu_stage={d:.3} gdn_gpu={d:.3} kv_ple_gpu={d:.3} qsa_gpu={d:.3} df2_app_gpu={d:.3} df2_5l_gpu=0.000 df2_sel_gpu=0.000 cpu_tree=0.000 sum_gpu={d:.3} sum_enc={d:.3} sum_wall={d:.3}\n",
+                .{ base_pos, k_commit, is_seq_prefix, any_qsa_new, cpu_stage_ms, pt_gdn.gpu_ms, pt_kv_ple.gpu_ms, pt_qsa.gpu_ms, pt_df2_app.gpu_ms, sum_gpu, sum_enc, sum_wall },
+            );
         }
         return null;
     }

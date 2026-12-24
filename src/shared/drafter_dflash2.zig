@@ -1027,7 +1027,7 @@ pub fn planDraftAttn(
 /// Shared 5-layer DFlash2 sliding-window GQA + DynConv + SwiGLU transformer + final RMSNorm.
 /// Writes `[q_len, 2048] bf16` into caller-owned `normed_out`, emits a buffer barrier, rewinds all
 /// internal layer scratch, and returns the `[q_len - 1, 2048] bf16` draft-row slice (`rows 1..q_len`).
-fn encodeDraftHidden(
+pub fn encodeDraftHidden(
     dev: qs.Device,
     pcache: *qs.PipelineCache,
     enc: *qs.Encoder,
@@ -1394,62 +1394,37 @@ pub fn encodeDraftBlock(
 /// Overlaps `hp = h_draft @ sel.hidden_projection` concurrently behind the 248K Q2-G64 + HINT8
 /// Top-K LM-Head wave before running `turbonax_dflash2.encodeEdgesProbsWithPso`.
 /// Strictly READ-ONLY on `slot` (`k_rings`, `v_rings`) and trunk state!
-pub fn encodeDraftSelector(
+/// Encodes the selector head (`hidden_projection` + concurrent 248K `encodeQ2LmHeadTopK` +
+/// `edges_probs`) given `[q_len - 1, H] bf16` `h_draft` from `encodeDraftHidden`.
+pub fn encodeDraftSelectorHead(
     dev: qs.Device,
     pcache: *qs.PipelineCache,
     enc: *qs.Encoder,
     sc: *ScratchCursor,
-    host_q_pos: qs.Tensor,
-    host_attn_meta: qs.Tensor,
-    attn_plan: DraftAttnPlan,
     weights: *const model_weights.LoadedQwen4Weights,
     w: *const DFlash2Weights,
     trunk_cfg: config.Config,
-    slot: *const DFlash2SlotState,
-    draft_ids_gpu: qs.Tensor, // [q_len] i32: row 0 = anchor, rows 1..q_len-1 = mask_token_id
+    draft_ids_gpu: qs.Tensor,
+    h_draft: qs.Tensor,
     q_len: u32,
-    out_cands_i32: qs.Tensor, // [(q_len - 1) * k_sel] i32
-    out_probs_f32: qs.Tensor, // [(q_len - 1) * k_sel * k_sel] f32
+    out_cands_i32: qs.Tensor,
+    out_probs_f32: qs.Tensor,
     nonfinite_flag: ?qs.Tensor,
 ) DFlash2Error!void {
     const sel = w.selector orelse return error.UnsupportedDFlash2Geometry;
     if (weights.lm_head != .hint8 or weights.lm_head_q2 == null) return error.UnsupportedDFlash2Geometry;
-    if (q_len < 2 or q_len > MAX_BLOCK_SIZE) return error.InvalidShape;
-
     const cfg = &w.config;
-    if (cfg.selector_rank != turbonax_dflash2.graphs.SUPPORTED_SELECTOR_RANK) {
-        return error.UnsupportedDFlash2Geometry;
-    }
-
     const k_sel: u32 = @min(@max(cfg.selector_top_k, 1), 16);
     const k_sel_i32: i32 = @intCast(k_sel);
     const n_draft: u32 = q_len - 1;
     const n_draft_i32: i32 = @intCast(n_draft);
     const h: i32 = @intCast(cfg.hidden_size);
-    const m: i32 = @intCast(q_len);
     const rank_i32: i32 = @intCast(cfg.selector_rank);
     const rk_i32: i32 = @intCast(n_draft * k_sel);
     const rkk_i32: i32 = @intCast(n_draft * k_sel * k_sel);
 
     const base_off = sc.offset;
     defer sc.rewind(base_off);
-
-    const normed_out = try sc.allocTensor(&.{ m, h }, .bfloat16);
-    const h_draft = try encodeDraftHidden(
-        dev,
-        pcache,
-        enc,
-        sc,
-        host_q_pos,
-        host_attn_meta,
-        attn_plan,
-        weights,
-        w,
-        slot,
-        draft_ids_gpu,
-        q_len,
-        normed_out,
-    );
 
     const hp = try sc.allocTensor(&.{ n_draft_i32, rank_i32 }, .bfloat16);
     const unary_2d = try sc.allocTensor(&.{ n_draft_i32, k_sel_i32 }, .float32);
@@ -1521,6 +1496,73 @@ pub fn encodeDraftSelector(
         probs_1d,
     );
     enc.memoryBarrierBuffers();
+}
+
+pub fn encodeDraftSelector(
+    dev: qs.Device,
+    pcache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    sc: *ScratchCursor,
+    host_q_pos: qs.Tensor,
+    host_attn_meta: qs.Tensor,
+    attn_plan: DraftAttnPlan,
+    weights: *const model_weights.LoadedQwen4Weights,
+    w: *const DFlash2Weights,
+    trunk_cfg: config.Config,
+    slot: *const DFlash2SlotState,
+    draft_ids_gpu: qs.Tensor, // [q_len] i32: row 0 = anchor, rows 1..q_len-1 = mask_token_id
+    q_len: u32,
+    out_cands_i32: qs.Tensor, // [(q_len - 1) * k_sel] i32
+    out_probs_f32: qs.Tensor, // [(q_len - 1) * k_sel * k_sel] f32
+    nonfinite_flag: ?qs.Tensor,
+) DFlash2Error!void {
+    if (w.selector == null) return error.UnsupportedDFlash2Geometry;
+    if (weights.lm_head != .hint8 or weights.lm_head_q2 == null) return error.UnsupportedDFlash2Geometry;
+    if (q_len < 2 or q_len > MAX_BLOCK_SIZE) return error.InvalidShape;
+
+    const cfg = &w.config;
+    if (cfg.selector_rank != turbonax_dflash2.graphs.SUPPORTED_SELECTOR_RANK) {
+        return error.UnsupportedDFlash2Geometry;
+    }
+
+    const h: i32 = @intCast(cfg.hidden_size);
+    const m: i32 = @intCast(q_len);
+
+    const base_off = sc.offset;
+    defer sc.rewind(base_off);
+
+    const normed_out = try sc.allocTensor(&.{ m, h }, .bfloat16);
+    const h_draft = try encodeDraftHidden(
+        dev,
+        pcache,
+        enc,
+        sc,
+        host_q_pos,
+        host_attn_meta,
+        attn_plan,
+        weights,
+        w,
+        slot,
+        draft_ids_gpu,
+        q_len,
+        normed_out,
+    );
+
+    try encodeDraftSelectorHead(
+        dev,
+        pcache,
+        enc,
+        sc,
+        weights,
+        w,
+        trunk_cfg,
+        draft_ids_gpu,
+        h_draft,
+        q_len,
+        out_cands_i32,
+        out_probs_f32,
+        nonfinite_flag,
+    );
 }
 
 // ── Unit Tests ───────────────────────────────────────────────────────────────
