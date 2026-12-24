@@ -2177,17 +2177,29 @@ pub fn warmServedPipelines(
     return state.warm_count;
 }
 
-test "served_capture: captures both inline 4-bit (512..4096) and unpacked INT8 (>4096) Coop Stage-1 kernels" {
+test "served_capture: captures both inline 4-bit (512..4096) and unpacked INT8 (>4096) Coop Stage-1 & Stage-2 kernels" {
     if (comptime builtin.os.tag != .macos) return;
     const alloc = std.testing.allocator;
     var captured = try collectServedKernels(alloc);
     defer freeCaptured(alloc, &captured);
-    var saw_inline_h4l = false;
-    var saw_direct_i8 = false;
+    var saw_s1_inline_h4l = false;
+    var saw_s1_direct_i8 = false;
+    var saw_s2_inline_bm32 = false;
+    var saw_s2_inline_bm64 = false;
+    var saw_s2_direct_bm32 = false;
+    var saw_s2_direct_bm64 = false;
     for (captured.items) |it| {
-        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_moe_coop_stage1_direct_b256_hint4l_bf16")) saw_inline_h4l = true;
-        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_moe_coop_stage1_direct_b256_bf16")) saw_direct_i8 = true;
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_moe_coop_stage1_direct_b256_hint4l_bf16")) saw_s1_inline_h4l = true;
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_moe_coop_stage1_direct_b256_bf16")) saw_s1_direct_i8 = true;
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32")) saw_s2_inline_bm32 = true;
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64")) saw_s2_inline_bm64 = true;
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_moe_coop_stage2_det5_rc_b256_bm32")) saw_s2_direct_bm32 = true;
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_moe_coop_stage2_det5_rc_b256_bm64")) saw_s2_direct_bm64 = true;
     }
-    try std.testing.expect(saw_inline_h4l);
-    try std.testing.expect(saw_direct_i8);
+    try std.testing.expect(saw_s1_inline_h4l);
+    try std.testing.expect(saw_s1_direct_i8);
+    try std.testing.expect(saw_s2_inline_bm32);
+    try std.testing.expect(saw_s2_inline_bm64);
+    try std.testing.expect(saw_s2_direct_bm32);
+    try std.testing.expect(saw_s2_direct_bm64);
 }
