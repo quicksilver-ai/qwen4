@@ -218,6 +218,7 @@ fn makePleStoreNode(comptime id: []const u8, comptime sym: []const u8) tree.Kern
 pub const node_ple_decode_bf16_store = makePleStoreNode("ple_decode_bf16_store", "PleDecodeBf16Store");
 pub const node_ple_decode_hint4l_store = makePleStoreNode("ple_decode_hint4l_store", "PleDecodeHint4lG16Store");
 pub const node_ple_decode_hint4xl_store = makePleStoreNode("ple_decode_hint4xl_store", "PleDecodeHint4xlG16M8Store");
+pub const node_ple_decode_q4_g32_store = makePleStoreNode("ple_decode_q4_g32_store", "PleDecodeQ4G32Store");
 
 const PLE_ROOT_OPERANDS = [_]c.OperandDecl{
     .{ .name = "table", .spec = .{ .buffer_ro = .{ .value_type = VT_U64, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
@@ -286,9 +287,11 @@ fn makePleGraph(
 pub const graph_qwen4_ple_gather_host_bf16 = makePleGraph("qwen4_ple_gather_host_bf16", VT_U32, &node_ple_host_toks_loader, &node_ple_decode_bf16_store);
 pub const graph_qwen4_ple_gather_host_hint4l = makePleGraph("qwen4_ple_gather_host_hint4l", VT_U32, &node_ple_host_toks_loader, &node_ple_decode_hint4l_store);
 pub const graph_qwen4_ple_gather_host_hint4xl = makePleGraph("qwen4_ple_gather_host_hint4xl", VT_U32, &node_ple_host_toks_loader, &node_ple_decode_hint4xl_store);
+pub const graph_qwen4_ple_gather_host_q4_g32 = makePleGraph("qwen4_ple_gather_host_q4_g32", VT_U32, &node_ple_host_toks_loader, &node_ple_decode_q4_g32_store);
 pub const graph_qwen4_ple_gather_dev_bf16 = makePleGraph("qwen4_ple_gather_dev_bf16", VT_I32, &node_ple_device_ids_loader, &node_ple_decode_bf16_store);
 pub const graph_qwen4_ple_gather_dev_hint4l = makePleGraph("qwen4_ple_gather_dev_hint4l", VT_I32, &node_ple_device_ids_loader, &node_ple_decode_hint4l_store);
 pub const graph_qwen4_ple_gather_dev_hint4xl = makePleGraph("qwen4_ple_gather_dev_hint4xl", VT_I32, &node_ple_device_ids_loader, &node_ple_decode_hint4xl_store);
+pub const graph_qwen4_ple_gather_dev_q4_g32 = makePleGraph("qwen4_ple_gather_dev_q4_g32", VT_I32, &node_ple_device_ids_loader, &node_ple_decode_q4_g32_store);
 
 // ── 2. DFlash2 Grouped Dynamic Conv & Fused RMSNorm (3 graphs) ───────────────
 
@@ -2409,9 +2412,11 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_ple_gather_host_bf16 },
     .{ .graph = graph_qwen4_ple_gather_host_hint4l },
     .{ .graph = graph_qwen4_ple_gather_host_hint4xl },
+    .{ .graph = graph_qwen4_ple_gather_host_q4_g32 },
     .{ .graph = graph_qwen4_ple_gather_dev_bf16 },
     .{ .graph = graph_qwen4_ple_gather_dev_hint4l },
     .{ .graph = graph_qwen4_ple_gather_dev_hint4xl },
+    .{ .graph = graph_qwen4_ple_gather_dev_q4_g32 },
     .{ .graph = graph_qwen4_ple_gate_sig_bf16 },
     .{ .graph = graph_qwen4_dflash2_dyn_conv_stage0 },
     .{ .graph = graph_qwen4_dflash2_dyn_conv_stage1 },

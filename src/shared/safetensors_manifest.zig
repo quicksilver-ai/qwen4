@@ -129,17 +129,28 @@ pub fn parseSafetensorsHeader(allocator: Allocator, bytes: []const u8) ParseErro
 }
 
 /// Identifies a PLE n-gram embedding shard tensor name and extracts `(layer, shard)`.
+/// Supports BOTH `.ngram_embedding.shard_{d}.{weight,scales,biases}` (HINT4L/HINT4XL/BF16 packs)
+/// AND `.ngram_embedding.shards.{d}.{weight,scales,biases}` (MLX affine `oQ4e` packs).
 pub fn parsePleShardName(name: []const u8) ?struct { layer: u32, shard: u32 } {
-    const marker = ".ple.ple_embedding.ngram_embedding.shard_";
-    const mpos = std.mem.indexOf(u8, name, marker) orelse return null;
-    if (!std.mem.endsWith(u8, name, ".weight")) return null;
-    const before = name[0..mpos];
-    const dot = std.mem.lastIndexOfScalar(u8, before, '.') orelse return null;
-    const layer = std.fmt.parseInt(u32, before[dot + 1 ..], 10) catch return null;
-    const after = name[mpos + marker.len .. name.len - ".weight".len];
-    if (after.len == 0) return null;
-    const shard = std.fmt.parseInt(u32, after, 10) catch return null;
-    return .{ .layer = layer, .shard = shard };
+    const markers = [_][]const u8{
+        ".ple.ple_embedding.ngram_embedding.shard_",
+        ".ple.ple_embedding.ngram_embedding.shards.",
+    };
+    const suffixes = [_][]const u8{ ".weight", ".scales", ".biases" };
+    for (markers) |marker| {
+        const mpos = std.mem.indexOf(u8, name, marker) orelse continue;
+        for (suffixes) |sfx| {
+            if (!std.mem.endsWith(u8, name, sfx)) continue;
+            const before = name[0..mpos];
+            const dot = std.mem.lastIndexOfScalar(u8, before, '.') orelse return null;
+            const layer = std.fmt.parseInt(u32, before[dot + 1 ..], 10) catch return null;
+            const after = name[mpos + marker.len .. name.len - sfx.len];
+            if (after.len == 0) return null;
+            const shard = std.fmt.parseInt(u32, after, 10) catch return null;
+            return .{ .layer = layer, .shard = shard };
+        }
+    }
+    return null;
 }
 
 /// True for tensors skipped by text-only inference (PLE shards loaded into host/GPU table
@@ -174,6 +185,11 @@ test "safetensors_manifest: parses binary header, validates offsets, and classif
     try testing.expectEqual(@as(u32, 2), parsed_ple.layer);
     try testing.expectEqual(@as(u32, 0), parsed_ple.shard);
     try testing.expect(isUnusedTextModelKey(ple_ent.name));
+    const parsed_oq4e = parsePleShardName("language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.19.scales").?;
+    try testing.expectEqual(@as(u32, 1), parsed_oq4e.layer);
+    try testing.expectEqual(@as(u32, 19), parsed_oq4e.shard);
+    try testing.expect(isUnusedTextModelKey("language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.0.weight"));
+    try testing.expect(isUnusedTextModelKey("language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.0.biases"));
     try testing.expect(isUnusedTextModelKey("model.visual.patch_embed.weight"));
     try testing.expect(!isUnusedTextModelKey("model.layers.0.self_attn.q_proj.weight"));
 

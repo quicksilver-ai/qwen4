@@ -573,6 +573,7 @@ fn buildSyntheticWeights(
         .bf16 => 128 * 2,
         .hint4l_g16 => 72,
         .hint4xl_g16_m8 => 76,
+        .q4_g32 => 80,
     };
 
     _ = LR;
@@ -860,7 +861,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         const ple_prev = try pf_arena.allocTensor(&.{ 1, 2 }, .uint32);
         const ple_p81 = try pf_arena.allocTensor(&.{81}, .int64);
         const ple_out = try pf_arena.allocTensor(&.{ 3, 8, 128 }, .bfloat16);
-        for ([_]qwen4_model.dispatch.PleRowFormat{ .bf16, .hint4l_g16, .hint4xl_g16_m8 }) |pfmt| {
+        for ([_]qwen4_model.dispatch.PleRowFormat{ .bf16, .hint4l_g16, .hint4xl_g16_m8, .q4_g32 }) |pfmt| {
             _ = try qwen4_model.dispatch.encodePleGatherDevice(ctx.dev, &ctx.pipelines, &enc, .{
                 .table = ple_tbl,
                 .ids_2d = ple_ids,
@@ -952,12 +953,12 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .ms = &.{ 1, 16, 64 },
             .kv_positions = &sparse_pair_kv_positions,
         },
-        // Secondary served `routes/oq4e` (BF16 / MLX affine Q4-G64):
+        // Secondary served `routes/oq4e` (BF16 / MLX affine Q4-G64 + sharded Q4-G32 PLE):
         .{
             .active_route = .oq4e,
             .expert_kind = .q4_g64,
             .joined = true,
-            .ple_format = .bf16,
+            .ple_format = .q4_g32,
             .ple_k4 = false,
             .ple_emb_dim = 2048,
             .ms = &.{ 1, 16, 64, 512 },

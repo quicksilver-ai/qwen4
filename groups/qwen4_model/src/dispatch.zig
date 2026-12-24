@@ -39,6 +39,7 @@ pub const PleRowFormat = enum(u8) {
     bf16 = 0,
     hint4l_g16 = 1,
     hint4xl_g16_m8 = 2,
+    q4_g32 = 3,
 };
 
 pub const TargetTapMode = enum(u8) {
@@ -182,6 +183,7 @@ pub fn encodePleGatherHost(
         .bf16 => encodePleHostGraph(graphs.graph_qwen4_ple_gather_host_bf16, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_host_bf16_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_host_bf16_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_host_bf16_metal_math_mode }, dev, cache, enc, bufs, opts.total_tokens, opts.n_heads),
         .hint4l_g16 => encodePleHostGraph(graphs.graph_qwen4_ple_gather_host_hint4l, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_host_hint4l_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_host_hint4l_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_host_hint4l_metal_math_mode }, dev, cache, enc, bufs, opts.total_tokens, opts.n_heads),
         .hint4xl_g16_m8 => encodePleHostGraph(graphs.graph_qwen4_ple_gather_host_hint4xl, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_host_hint4xl_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_host_hint4xl_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_host_hint4xl_metal_math_mode }, dev, cache, enc, bufs, opts.total_tokens, opts.n_heads),
+        .q4_g32 => encodePleHostGraph(graphs.graph_qwen4_ple_gather_host_q4_g32, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_host_q4_g32_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_host_q4_g32_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_host_q4_g32_metal_math_mode }, dev, cache, enc, bufs, opts.total_tokens, opts.n_heads),
     };
 }
 
@@ -196,6 +198,7 @@ pub fn encodePleGatherDevice(
         .bf16 => encodePleDeviceGraph(graphs.graph_qwen4_ple_gather_dev_bf16, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_dev_bf16_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_dev_bf16_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_dev_bf16_metal_math_mode }, dev, cache, enc, bufs, opts.total_tokens, opts.n_heads),
         .hint4l_g16 => encodePleDeviceGraph(graphs.graph_qwen4_ple_gather_dev_hint4l, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_dev_hint4l_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_dev_hint4l_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_dev_hint4l_metal_math_mode }, dev, cache, enc, bufs, opts.total_tokens, opts.n_heads),
         .hint4xl_g16_m8 => encodePleDeviceGraph(graphs.graph_qwen4_ple_gather_dev_hint4xl, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_dev_hint4xl_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_dev_hint4xl_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_dev_hint4xl_metal_math_mode }, dev, cache, enc, bufs, opts.total_tokens, opts.n_heads),
+        .q4_g32 => encodePleDeviceGraph(graphs.graph_qwen4_ple_gather_dev_q4_g32, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_dev_q4_g32_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_dev_q4_g32_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_dev_q4_g32_metal_math_mode }, dev, cache, enc, bufs, opts.total_tokens, opts.n_heads),
     };
 }
 

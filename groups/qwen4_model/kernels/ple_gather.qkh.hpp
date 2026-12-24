@@ -12,6 +12,8 @@
 //       * `PleDecodeBf16Store`       (`fmt=0`: raw BF16 table)
 //       * `PleDecodeHint4lG16Store`  (`fmt=1`: 72 B/row L4G16-B128F, `qs_hint4_lut_g16[256]`)
 //       * `PleDecodeHint4xlG16M8Store` (`fmt=2`: 76 B/row L4G16M8-B128F, `qs_hint4_lut_g16_m8[4096]`)
+//       * `PleDecodeQ4G32Store`      (`fmt=3`: 80 B/row interleaved MLX affine Q4-G32/G64:
+//                                     64 B packed u4 + 8 B bf16 scales[4] + 8 B bf16 biases[4])
 //
 // Resident table is wrapped as `uint64 [pages, 512]` (8 B/elem) so 11–32 GiB tables stay below
 // Quicksilver's `op_contract.index_limit` (`maxInt(u32)` elements = 32 GiB).
@@ -231,6 +233,65 @@ struct PleDecodeHint4xlG16M8Store {
             const uint lr = uint(tb[row_off + 64ul + ulong(g)]);
             const int8_t lv_i8 = qs_hint4_lut_g16_m8[(lr << 4) + code];
             const uint u = as_type<uint>(sc * float(lv_i8));
+            const ushort q16 = ushort((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+            out[out_base + ulong(i)] = as_type<bfloat>(q16);
+        }
+    }
+#endif
+};
+
+/// `Binding::store_t` MLX affine Q4-G32/G64 80 B/row interleaved decoder (`fmt=3`):
+///   `[0..64)` packed 4-bit nibbles (16 x u32, low nibble = even elem, high nibble = odd elem),
+///   `[64..72)` 4 x bf16 scales (`g = i >> 5`, `g in 0..3`),
+///   `[72..80)` 4 x bf16 biases (`g = i >> 5`, `g in 0..3`).
+/// Decodes `bfloat(float(code) * float(scale_bf16[g]) + float(bias_bf16[g]))` (0-ULP MLX affine).
+struct PleDecodeQ4G32Store {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_u32 v, QS_CONST_REF(CtxT) ctx) {
+        qs_bf16 out;
+        out.bits = (qs_u16)v;
+        ctx.qs__op_out[ctx.col_idx] = out;
+        return out;
+    }
+
+#if defined(__METAL_VERSION__)
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void decode_and_store(
+        QS_CONST_REF(Bindings) b,
+        ulong row_off,
+        ulong out_base,
+        uint dim,
+        uint lane
+    ) {
+        const device uchar* tb = reinterpret_cast<const device uchar*>(b.qs__op_table);
+        device bfloat* out = reinterpret_cast<device bfloat*>(b.qs__op_out);
+        uint s01 = 0u;
+        uint s23 = 0u;
+        uint b01 = 0u;
+        uint b23 = 0u;
+        if (lane == 0u) {
+            s01 = q4_ple_u32(tb, row_off + 64ul);
+            s23 = q4_ple_u32(tb, row_off + 68ul);
+            b01 = q4_ple_u32(tb, row_off + 72ul);
+            b23 = q4_ple_u32(tb, row_off + 76ul);
+        }
+        s01 = simd_broadcast(s01, ushort(0));
+        s23 = simd_broadcast(s23, ushort(0));
+        b01 = simd_broadcast(b01, ushort(0));
+        b23 = simd_broadcast(b23, ushort(0));
+        for (uint i = lane; i < dim; i += 32u) {
+            const uint g = i >> 5;
+            const ushort s_bits = (g < 2u)
+                ? ushort((s01 >> (16u * g)) & 0xFFFFu)
+                : ushort((s23 >> (16u * (g - 2u))) & 0xFFFFu);
+            const ushort b_bits = (g < 2u)
+                ? ushort((b01 >> (16u * g)) & 0xFFFFu)
+                : ushort((b23 >> (16u * (g - 2u))) & 0xFFFFu);
+            const float sc = float(as_type<bfloat>(s_bits));
+            const float bi = float(as_type<bfloat>(b_bits));
+            const uint cb = uint(tb[row_off + ulong(i >> 1)]);
+            const uint code = ((i & 1u) == 0u) ? (cb & 0xFu) : (cb >> 4);
+            const uint u = as_type<uint>(float(code) * sc + bi);
             const ushort q16 = ushort((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
             out[out_base + ulong(i)] = as_type<bfloat>(q16);
         }

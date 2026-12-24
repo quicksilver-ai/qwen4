@@ -1668,6 +1668,106 @@ pub fn loadModelWeights(
     return loadModelWeightsWithSink(allocator, &sink, idx, cfg, active_route);
 }
 
+/// Loads `embed_tokens` as `[vocab, hidden] BF16`:
+///   - `BF16`: zero-copy direct stream into arena
+///   - `F16`: stream + in-place `f16 -> bf16` coercion
+///   - `U32` (+ `embed_tokens.{scales,biases}`): MLX affine 4-bit or 8-bit (G32/G64/G128)
+///     streamed and dequantized into `[vocab, hidden] BF16` at load time (zero extra permanent RAM).
+fn loadEmbedTokensBf16(
+    allocator: Allocator,
+    sink: *WeightSink,
+    idx: *const ckpt.CheckpointIndex,
+    prefix: []const u8,
+    hidden_size: u32,
+    count_out: *u32,
+    bytes_out: *u64,
+) LoadModelError!qs.Tensor {
+    var wb: [320]u8 = undefined;
+    const w_name = std.fmt.bufPrint(&wb, "{s}.embed_tokens.weight", .{prefix}) catch return error.MissingRequiredWeight;
+    const w_rec = idx.get(w_name) orelse return error.TensorNotFound;
+    if (w_rec.entry.ndim != 2) return error.InvalidDimensions;
+
+    if (!std.mem.eql(u8, w_rec.entry.dtype, "U32")) {
+        var emb = try sink.loadTensor(idx, w_name);
+        if (!sink.isPlan()) coerceF16ToBf16InPlace(&emb);
+        if (emb.dtype != .bfloat16) return error.UnsupportedSafetensorsDType;
+        count_out.* += 1;
+        bytes_out.* += emb.nbytes();
+        return emb;
+    }
+
+    // MLX affine quantized embedding table (`U32` + `scales` + `biases`) -> dequantize to BF16.
+    var sb: [320]u8 = undefined;
+    var bb: [320]u8 = undefined;
+    const s_name = std.fmt.bufPrint(&sb, "{s}.embed_tokens.scales", .{prefix}) catch return error.MissingRequiredWeight;
+    const b_name = std.fmt.bufPrint(&bb, "{s}.embed_tokens.biases", .{prefix}) catch return error.MissingRequiredWeight;
+    const s_rec = idx.get(s_name) orelse return error.TensorNotFound;
+    const b_rec = idx.get(b_name) orelse return error.TensorNotFound;
+    if (s_rec.entry.ndim != 2 or b_rec.entry.ndim != 2) return error.InvalidDimensions;
+    const vocab_u64 = w_rec.entry.shape[0];
+    const h_u64: u64 = hidden_size;
+    if (vocab_u64 == 0 or h_u64 == 0 or s_rec.entry.shape[0] != vocab_u64 or b_rec.entry.shape[0] != vocab_u64) {
+        return error.InvalidDimensions;
+    }
+    const packed_cols = w_rec.entry.shape[1];
+    const bits: u32 = if (packed_cols * 8 == h_u64) 4 else if (packed_cols * 4 == h_u64) 8 else return error.InvalidDimensions;
+    const g_cols = s_rec.entry.shape[1];
+    if (g_cols == 0 or b_rec.entry.shape[1] != g_cols or (h_u64 % g_cols) != 0) return error.ScaleShapeMismatch;
+    const group_size: usize = @intCast(h_u64 / g_cols);
+    const s_is_f16 = std.mem.eql(u8, s_rec.entry.dtype, "F16");
+    if (!s_is_f16 and !std.mem.eql(u8, s_rec.entry.dtype, "BF16")) return error.UnsupportedSafetensorsDType;
+    if (!std.mem.eql(u8, b_rec.entry.dtype, s_rec.entry.dtype)) return error.UnsupportedSafetensorsDType;
+
+    const dst = try sink.allocTensor(&.{ @intCast(vocab_u64), @intCast(h_u64) }, .bfloat16);
+    count_out.* += 3;
+    bytes_out.* += dst.nbytes();
+    if (sink.isPlan()) return dst;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const rows_u: usize = @intCast(vocab_u64);
+    const h_u: usize = @intCast(h_u64);
+    const w_row_bytes: usize = @intCast(packed_cols * 4);
+    const sb_row_bytes: usize = @intCast(g_cols * 2);
+    const CHUNK_ROWS: usize = 256;
+    const w_tmp = try allocator.alloc(u8, CHUNK_ROWS * w_row_bytes);
+    defer allocator.free(w_tmp);
+    const s_tmp = try allocator.alloc(u8, CHUNK_ROWS * sb_row_bytes);
+    defer allocator.free(s_tmp);
+    const b_tmp = try allocator.alloc(u8, CHUNK_ROWS * sb_row_bytes);
+    defer allocator.free(b_tmp);
+    const dst_u16 = dst.hostSlice(u16) orelse return error.HostSliceUnavailable;
+
+    var r0: usize = 0;
+    while (r0 < rows_u) {
+        const take: usize = @min(CHUNK_ROWS, rows_u - r0);
+        const w_len: usize = take * w_row_bytes;
+        const sb_len: usize = take * sb_row_bytes;
+        try mw.readExactAt(io, idx.shard_paths[w_rec.shard_index], w_rec.file_offset + @as(u64, r0) * w_row_bytes, w_tmp[0..w_len]);
+        try mw.readExactAt(io, idx.shard_paths[s_rec.shard_index], s_rec.file_offset + @as(u64, r0) * sb_row_bytes, s_tmp[0..sb_len]);
+        try mw.readExactAt(io, idx.shard_paths[b_rec.shard_index], b_rec.file_offset + @as(u64, r0) * sb_row_bytes, b_tmp[0..sb_len]);
+        for (0..take) |ri| {
+            const out_row = dst_u16[(r0 + ri) * h_u .. (r0 + ri + 1) * h_u];
+            const w_row = w_tmp[ri * w_row_bytes .. (ri + 1) * w_row_bytes];
+            const s_row = s_tmp[ri * sb_row_bytes .. (ri + 1) * sb_row_bytes];
+            const b_row = b_tmp[ri * sb_row_bytes .. (ri + 1) * sb_row_bytes];
+            for (0..h_u) |c| {
+                const g = c / group_size;
+                const s_raw = std.mem.readInt(u16, s_row[g * 2 ..][0..2], .little);
+                const b_raw = std.mem.readInt(u16, b_row[g * 2 ..][0..2], .little);
+                const sc: f32 = if (s_is_f16) @floatCast(@as(f16, @bitCast(s_raw))) else bf16ToF32(s_raw);
+                const bi: f32 = if (s_is_f16) @floatCast(@as(f16, @bitCast(b_raw))) else bf16ToF32(b_raw);
+                const q: f32 = if (bits == 4) blk_q: {
+                    const cb = w_row[c >> 1];
+                    break :blk_q @floatFromInt(if ((c & 1) == 0) (cb & 0xF) else (cb >> 4));
+                } else @floatFromInt(w_row[c]);
+                out_row[c] = qs.f32ToBf16(q * sc + bi);
+            }
+        }
+        r0 += take;
+    }
+    return dst;
+}
+
 fn loadModelWeightsWithSink(
     allocator: Allocator,
     sink: *WeightSink,
@@ -1724,9 +1824,7 @@ fn loadModelWeightsWithSink(
         if (resolved_cfg.norm_convention == .unknown) resolved_cfg.norm_convention = .delta;
     }
 
-    const embed_tokens = try sink.loadTensor(idx, std.fmt.bufPrint(&nb, "{s}.embed_tokens.weight", .{prefix}) catch return error.MissingRequiredWeight);
-    count += 1;
-    bytes += embed_tokens.nbytes();
+    const embed_tokens = try loadEmbedTokensBf16(allocator, sink, idx, prefix, cfg.hidden_size, &count, &bytes);
 
     const lm_head = blk: {
         for ([_][]const u8{ "lm_head", "language_model.lm_head" }) |hbase| {

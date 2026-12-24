@@ -350,11 +350,12 @@ test "qwen4_model GPU 0-ULP parity: all 12 composable KGDAG kernels (PLE x6, Dyn
             }
         }
 
-        // Test all 3 formats: BF16 (256 B/row), HINT4L (72 B/row), HINT4XL (76 B/row)
+        // Test all 4 formats: BF16 (256 B/row), HINT4L (72 B/row), HINT4XL (76 B/row), Q4-G32 (80 B/row)
         const formats = [_]struct { fmt: qwen4_model.dispatch.PleRowFormat, row_bytes: usize }{
             .{ .fmt = .bf16, .row_bytes = DIM * 2 },
             .{ .fmt = .hint4l_g16, .row_bytes = 72 },
             .{ .fmt = .hint4xl_g16_m8, .row_bytes = 76 },
+            .{ .fmt = .q4_g32, .row_bytes = 80 },
         };
 
         // Wrap largest table size as uint64 [pages, 512] (4096 B/page)
@@ -378,10 +379,18 @@ test "qwen4_model GPU 0-ULP parity: all 12 composable KGDAG kernels (PLE x6, Dyn
                         std.mem.writeInt(u32, row[64..68], r.int(u32), .little);
                         const sc: f32 = 0.01 + r.float(f32) * 0.05;
                         std.mem.writeInt(u32, row[68..72], @bitCast(sc), .little);
-                    } else {
+                    } else if (fspec.fmt == .hint4xl_g16_m8) {
                         for (row[64..72]) |*m| m.* = r.int(u8);
                         const sc: f32 = 0.01 + r.float(f32) * 0.05;
                         std.mem.writeInt(u32, row[72..76], @bitCast(sc), .little);
+                    } else {
+                        // Q4-G32 80 B/row: 64 B packed nibbles + 4x bf16 scales + 4x bf16 biases
+                        for (0..4) |g| {
+                            const sc: f32 = 0.01 + r.float(f32) * 0.2;
+                            const bi: f32 = (r.float(f32) - 0.5) * 0.4;
+                            std.mem.writeInt(u16, row[64 + g * 2 ..][0..2], qs.f32ToBf16(sc), .little);
+                            std.mem.writeInt(u16, row[72 + g * 2 ..][0..2], qs.f32ToBf16(bi), .little);
+                        }
                     }
                 }
             }
@@ -429,12 +438,13 @@ test "qwen4_model GPU 0-ULP parity: all 12 composable KGDAG kernels (PLE x6, Dyn
             std.debug.print("[qwen4_model 0-ULP] ple_gather_{s} (host vs dev): bit_mismatches={d}\n", .{ @tagName(fspec.fmt), h_vs_d });
             try std.testing.expectEqual(@as(usize, 0), h_vs_d);
 
-            // 2) For BF16, also verify exact byte-for-byte match against CPU `NgramHash.rowIds` + table lookup!
-            if (fspec.fmt == .bf16) {
+            // 2) For BF16 and Q4-G32, also verify exact 0-ULP bit-for-bit match against CPU `NgramHash.rowIds` + decoder!
+            if (fspec.fmt == .bf16 or fspec.fmt == .q4_g32) {
                 const out_s = out_host_t.hostSlice(u16).?;
                 var cpu_bad: usize = 0;
                 var lane_ids_u32: [W]u32 = undefined;
                 var lane_rows: [W * N_HEADS]i64 = undefined;
+                var exp_row: [DIM]u16 = undefined;
                 for (0..B) |bi| {
                     for (0..W) |ti| lane_ids_u32[ti] = @intCast(ids_s[bi * W + ti]);
                     const prev_lane = prev_s[bi * (NGRAM_SZ - 1) .. (bi + 1) * (NGRAM_SZ - 1)];
@@ -443,15 +453,173 @@ test "qwen4_model GPU 0-ULP parity: all 12 composable KGDAG kernels (PLE x6, Dyn
                         const t_flat = bi * W + ti;
                         for (0..N_HEADS) |h| {
                             const row_id: usize = @intCast(lane_rows[ti * N_HEADS + h]);
-                            const row_u16 = std.mem.bytesAsSlice(u16, raw_bytes[row_id * fspec.row_bytes .. (row_id + 1) * fspec.row_bytes]);
+                            const row_raw = raw_bytes[row_id * fspec.row_bytes .. (row_id + 1) * fspec.row_bytes];
                             const got = out_s[(t_flat * N_HEADS + h) * DIM .. (t_flat * N_HEADS + h + 1) * DIM];
-                            cpu_bad += countDiffU16(row_u16, got);
+                            if (fspec.fmt == .bf16) {
+                                const row_u16 = std.mem.bytesAsSlice(u16, row_raw);
+                                cpu_bad += countDiffU16(row_u16, got);
+                            } else {
+                                for (0..DIM) |di| {
+                                    const g = di >> 5;
+                                    const cb_byte = row_raw[di >> 1];
+                                    const code: f32 = @floatFromInt(if ((di & 1) == 0) (cb_byte & 0xF) else (cb_byte >> 4));
+                                    const sc = bf16ToF32(std.mem.readInt(u16, row_raw[64 + g * 2 ..][0..2], .little));
+                                    const bi_v = bf16ToF32(std.mem.readInt(u16, row_raw[72 + g * 2 ..][0..2], .little));
+                                    exp_row[di] = qs.f32ToBf16(code * sc + bi_v);
+                                }
+                                cpu_bad += countDiffU16(&exp_row, got);
+                            }
                         }
                     }
                 }
-                std.debug.print("[qwen4_model 0-ULP] ple_gather_bf16 vs CPU NgramHash oracle: bit_mismatches={d}\n", .{cpu_bad});
+                std.debug.print("[qwen4_model 0-ULP] ple_gather_{s} vs CPU NgramHash oracle: bit_mismatches={d}\n", .{ @tagName(fspec.fmt), cpu_bad });
                 try std.testing.expectEqual(@as(usize, 0), cpu_bad);
             }
+        }
+
+        // 3) Real multi-shard SafeTensors load test for `oQ4e` sharded Q4-G32 PLE:
+        //    `language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.{0,1}.{weight,scales,biases}`
+        {
+            const tmp_dir = "/tmp/qwen4-oq4e-sharded-ple-test";
+            const io = std.testing.io;
+            const cwd = std.Io.Dir.cwd();
+            cwd.deleteTree(io, tmp_dir) catch {};
+            try cwd.createDirPath(io, tmp_dir);
+            defer cwd.deleteTree(io, tmp_dir) catch {};
+
+            const r0: usize = 64;
+            const r1: usize = total_rows - r0;
+            const sh_rows = [_]usize{ r0, r1 };
+            var ref_rows = try std.testing.allocator.alloc(u8, total_rows * 80);
+            defer std.testing.allocator.free(ref_rows);
+
+            var rng_sh = std.Random.DefaultPrng.init(0x0004_E320);
+            const rsh = rng_sh.random();
+            var raw_blob: std.ArrayList(u8) = .empty;
+            defer raw_blob.deinit(std.testing.allocator);
+            var hdr_json: std.ArrayList(u8) = .empty;
+            defer hdr_json.deinit(std.testing.allocator);
+            try hdr_json.appendSlice(std.testing.allocator, "{");
+
+            var row_cursor: usize = 0;
+            var first_key = true;
+            for (sh_rows, 0..) |nr, si| {
+                const w_bytes = try std.testing.allocator.alloc(u8, nr * 64);
+                defer std.testing.allocator.free(w_bytes);
+                const s_bytes = try std.testing.allocator.alloc(u8, nr * 8);
+                defer std.testing.allocator.free(s_bytes);
+                const b_bytes = try std.testing.allocator.alloc(u8, nr * 8);
+                defer std.testing.allocator.free(b_bytes);
+                for (0..nr) |ri| {
+                    for (w_bytes[ri * 64 .. (ri + 1) * 64]) |*v| v.* = rsh.int(u8);
+                    for (0..4) |g| {
+                        const sc = qs.f32ToBf16(0.02 + rsh.float(f32) * 0.15);
+                        const bi = qs.f32ToBf16((rsh.float(f32) - 0.5) * 0.3);
+                        std.mem.writeInt(u16, s_bytes[ri * 8 + g * 2 ..][0..2], sc, .little);
+                        std.mem.writeInt(u16, b_bytes[ri * 8 + g * 2 ..][0..2], bi, .little);
+                    }
+                    const dst_row = ref_rows[(row_cursor + ri) * 80 ..][0..80];
+                    @memcpy(dst_row[0..64], w_bytes[ri * 64 ..][0..64]);
+                    @memcpy(dst_row[64..72], s_bytes[ri * 8 ..][0..8]);
+                    @memcpy(dst_row[72..80], b_bytes[ri * 8 ..][0..8]);
+                }
+                row_cursor += nr;
+
+                const specs = .{
+                    .{ "weight", "U32", 16, w_bytes },
+                    .{ "scales", "BF16", 4, s_bytes },
+                    .{ "biases", "BF16", 4, b_bytes },
+                };
+                inline for (specs) |sp| {
+                    const off0 = raw_blob.items.len;
+                    try raw_blob.appendSlice(std.testing.allocator, sp[3]);
+                    const off1 = raw_blob.items.len;
+                    if (!first_key) try hdr_json.append(std.testing.allocator, ',');
+                    first_key = false;
+                    var kb: [256]u8 = undefined;
+                    const entry_str = try std.fmt.bufPrint(
+                        &kb,
+                        "\"language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.{d}.{s}\":{{\"dtype\":\"{s}\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}",
+                        .{ si, sp[0], sp[1], nr, sp[2], off0, off1 },
+                    );
+                    try hdr_json.appendSlice(std.testing.allocator, entry_str);
+                }
+            }
+            try hdr_json.appendSlice(std.testing.allocator, "}");
+
+            const st_path = tmp_dir ++ "/model.safetensors";
+            {
+                const f = try cwd.createFile(io, st_path, .{});
+                defer f.close(io);
+                var len_le: [8]u8 = undefined;
+                std.mem.writeInt(u64, &len_le, hdr_json.items.len, .little);
+                try f.writePositionalAll(io, &len_le, 0);
+                try f.writePositionalAll(io, hdr_json.items, 8);
+                try f.writePositionalAll(io, raw_blob.items, 8 + hdr_json.items.len);
+            }
+
+            var ckpt_idx = try qwen4.checkpoint_loader.indexCheckpointDir(std.testing.allocator, tmp_dir);
+            defer ckpt_idx.deinit();
+
+            const lbase = "language_model.model.layers.1";
+            const plan_res = (try qwen4.metal_weights.planWrappedPleTableAny(&ckpt_idx, lbase)).?;
+            const load_res = (try qwen4.metal_weights.loadWrappedPleTableAny(&arena, &ckpt_idx, lbase)).?;
+            try std.testing.expectEqual(qwen4.metal_weights.WrappedPleFormat.q4_g32, plan_res.format);
+            try std.testing.expectEqual(qwen4.metal_weights.WrappedPleFormat.q4_g32, load_res.format);
+            try std.testing.expectEqual(@as(u64, 80), plan_res.row_bytes);
+            try std.testing.expectEqual(@as(u64, 80), load_res.row_bytes);
+            try std.testing.expectEqual(@as(u32, 2), load_res.shard_count);
+            try std.testing.expectEqual(plan_res.table.nbytes(), load_res.table.nbytes());
+
+            // Verify loaded table bytes match interleaved ref_rows identically & GPU gather is 0-ULP!
+            const loaded_bytes = std.mem.sliceAsBytes(load_res.table.hostSlice(u64).?)[0 .. total_rows * 80];
+            try std.testing.expectEqualSlices(u8, ref_rows, loaded_bytes);
+
+            const ps = params_t.hostSlice(i64).?;
+            ps[6] = 80;
+            ps[7] = @intFromEnum(qwen4_model.dispatch.PleRowFormat.q4_g32);
+            @memset(out_host_t.hostSlice(u16).?, 0xDEAD);
+
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginCompute();
+            _ = try qwen4_model.dispatch.encodePleGatherHost(ctx.dev, &ctx.pipelines, &enc, .{
+                .table = load_res.table,
+                .toks = toks_t,
+                .params_i64 = params_t,
+                .out = out_host_t,
+            }, .{ .total_tokens = TOTAL_TOKS, .n_heads = N_HEADS, .format = .q4_g32 });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            const out_s = out_host_t.hostSlice(u16).?;
+            var sh_bad: usize = 0;
+            var lane_ids_u32: [W]u32 = undefined;
+            var lane_rows: [W * N_HEADS]i64 = undefined;
+            var exp_row: [DIM]u16 = undefined;
+            for (0..B) |bi| {
+                for (0..W) |ti| lane_ids_u32[ti] = @intCast(ids_s[bi * W + ti]);
+                const prev_lane = prev_s[bi * (NGRAM_SZ - 1) .. (bi + 1) * (NGRAM_SZ - 1)];
+                nh.rowIds(prev_lane, &lane_ids_u32, &lane_rows);
+                for (0..W) |ti| {
+                    const t_flat = bi * W + ti;
+                    for (0..N_HEADS) |h| {
+                        const row_id: usize = @intCast(lane_rows[ti * N_HEADS + h]);
+                        const row_raw = ref_rows[row_id * 80 .. (row_id + 1) * 80];
+                        for (0..DIM) |di| {
+                            const g = di >> 5;
+                            const cb_b = row_raw[di >> 1];
+                            const code: f32 = @floatFromInt(if ((di & 1) == 0) (cb_b & 0xF) else (cb_b >> 4));
+                            const sc = bf16ToF32(std.mem.readInt(u16, row_raw[64 + g * 2 ..][0..2], .little));
+                            const bi_v = bf16ToF32(std.mem.readInt(u16, row_raw[72 + g * 2 ..][0..2], .little));
+                            exp_row[di] = qs.f32ToBf16(code * sc + bi_v);
+                        }
+                        const got = out_s[(t_flat * N_HEADS + h) * DIM .. (t_flat * N_HEADS + h + 1) * DIM];
+                        sh_bad += countDiffU16(&exp_row, got);
+                    }
+                }
+            }
+            std.debug.print("[qwen4_model 0-ULP] oQ4e multi-shard SafeTensors PLE (shards.0..1) -> GPU gather: bit_mismatches={d}\n", .{sh_bad});
+            try std.testing.expectEqual(@as(usize, 0), sh_bad);
         }
     }
 }
