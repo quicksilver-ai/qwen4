@@ -1455,3 +1455,65 @@ pub fn encodeHint8MoeDecodeS2WsumShared(
     try dispatchWithHook(enc, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
+
+pub const PleTreeConvAddSpec = struct {
+    conv_cat: qs.Tensor, // [state_len + W, ch] bf16
+    conv_w: qs.Tensor, // [ch, 1, K] or [ch, K] bf16
+    tap_idx: qs.Tensor, // [W * K] i32
+    gv: qs.Tensor, // [W, ch] or [W, hc, h] bf16
+    stream_in: qs.Tensor, // [W, ch] or [W, hc, h] bf16
+    out: qs.Tensor, // [W, ch] or [W, hc, h] bf16
+    w_nodes: u32,
+    ch: u32,
+    k_size: u32,
+};
+
+pub fn encodePleTreeConvAdd(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: PleTreeConvAddSpec,
+) DispatchError!DispatchResult {
+    if (spec.w_nodes == 0 or spec.ch == 0 or spec.k_size == 0 or spec.k_size > 8) return error.InvalidShape;
+    if (spec.conv_cat.dtype != .bfloat16 or spec.conv_w.dtype != .bfloat16 or
+        spec.tap_idx.dtype != .int32 or spec.gv.dtype != .bfloat16 or
+        spec.stream_in.dtype != .bfloat16 or spec.out.dtype != .bfloat16)
+        return error.InvalidDType;
+    if (!isRowContiguous(spec.conv_cat) or !isRowContiguous(spec.conv_w) or
+        !isRowContiguous(spec.tap_idx) or !isRowContiguous(spec.gv) or
+        !isRowContiguous(spec.stream_in) or !isRowContiguous(spec.out))
+        return error.InvalidShape;
+    const expected_elems: usize = @as(usize, spec.w_nodes) * @as(usize, spec.ch);
+    if (spec.gv.elemCount() != expected_elems or
+        spec.stream_in.elemCount() != expected_elems or
+        spec.out.elemCount() != expected_elems or
+        spec.conv_w.elemCount() != @as(usize, spec.ch) * @as(usize, spec.k_size) or
+        spec.tap_idx.elemCount() != @as(usize, spec.w_nodes) * @as(usize, spec.k_size))
+        return error.InvalidShape;
+
+    const root = graphs.graph_qwen4_ple_tree_conv_add_bf16.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_ple_tree_conv_add_bf16_metal_fn,
+        .msl_source = fusion_gen.qwen4_ple_tree_conv_add_bf16_metal_msl,
+        .math_mode = fusion_gen.qwen4_ple_tree_conv_add_bf16_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
+
+    const p: graphs.PleTreeConvAddParams = .{
+        .w_nodes = spec.w_nodes,
+        .ch = spec.ch,
+        .k_size = spec.k_size,
+    };
+    const grid = [3]u32{ ceilDiv(spec.ch, 256), spec.w_nodes, 1 };
+    const tg = [3]u32{ 256, 1, 1 };
+    enc.setPipeline(pso);
+    try enc.setTensorReadOnly(spec.conv_cat, comptime bufSlot(root, "conv_cat"));
+    try enc.setTensorReadOnly(spec.conv_w, comptime bufSlot(root, "conv_w"));
+    try enc.setTensorReadOnly(spec.tap_idx, comptime bufSlot(root, "tap_idx"));
+    try enc.setTensorReadOnly(spec.gv, comptime bufSlot(root, "gv"));
+    try enc.setTensorReadOnly(spec.stream_in, comptime bufSlot(root, "stream_in"));
+    try enc.setTensor(spec.out, comptime bufSlot(root, "out"));
+    try enc.setValue(graphs.PleTreeConvAddParams, &p, comptime paramsSlot(root));
+    try dispatchWithHook(enc, root.map.id, grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}

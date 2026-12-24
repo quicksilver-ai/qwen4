@@ -1431,6 +1431,124 @@ pub const graph_qwen4_ple_gate_sig_bf16: tree.Graph = .{
     },
 };
 
+// ── 6b. Qwen4 Branching-Tree PLE Dilated Conv + SiLU + Residual Add (1 graph) ─
+
+pub const node_ple_tree_conv_loader: tree.KernelNode = tree.KernelNode.init(
+    "ple_tree_conv_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "conv_cat", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "conv_w", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "tap_idx", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "k_size", .spec = .scalar_u32, .required = true },
+        },
+        .needs_context = CTX_FULL,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "PleTreeConvTapDotLoader",
+        .cpp_header = "qwen4_model/ple_tree_conv_add.qkh.hpp",
+    },
+    makeRefFn("ple_tree_conv_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_ple_tree_conv_store: tree.KernelNode = tree.KernelNode.init(
+    "ple_tree_conv_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "gv", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "stream_in", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = CTX_FULL,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "PleTreeConvResidualStore",
+        .cpp_header = "qwen4_model/ple_tree_conv_add.qkh.hpp",
+    },
+    makeRefFn("ple_tree_conv_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const PLE_TREE_CONV_ADD_ROOT_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "w_nodes", .spec = .scalar_u32, .required = true },
+    .{ .name = "ch", .spec = .scalar_u32, .required = true },
+};
+
+pub const graph_qwen4_ple_tree_conv_add_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_ple_tree_conv_add_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &PLE_TREE_CONV_ADD_ROOT_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "PleTreeConvAddCore",
+                .cpp_header = "qwen4_model/ple_tree_conv_add.qkh.hpp",
+            },
+            CONSTRAINTS_8,
+            0,
+            makeRefFn("ple_tree_conv_add_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_ple_tree_conv_loader, .store = &node_ple_tree_conv_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
 // ── 7. Single-Pass Vectorized Joined Q/K/V/IdxQK Split (`QkviSplitCore`) ─────
 
 pub const node_qkvi_split_loader: tree.KernelNode = tree.KernelNode.init(
@@ -2653,6 +2771,7 @@ pub const GdnConvQkNormParams = params.HostParamsType(graph_qwen4_gdn_conv_qk_no
 pub const GdnDecayBetaParams = params.HostParamsType(graph_qwen4_gdn_decay_beta_bf16.single);
 pub const GdnStockParams = params.HostParamsType(graph_qwen4_gdn_stock_bf16.single);
 pub const PleGateSigParams = params.HostParamsType(graph_qwen4_ple_gate_sig_bf16.single);
+pub const PleTreeConvAddParams = params.HostParamsType(graph_qwen4_ple_tree_conv_add_bf16.single);
 pub const QkviSplitParams = params.HostParamsType(graph_qwen4_qkvi_split_bf16.single);
 pub const Hint4lUnpackG16U64Params = params.HostParamsType(graph_qwen4_hint4l_unpack_g16_u64.single);
 pub const GpuPrefaultPagesParams = params.HostParamsType(graph_qwen4_gpu_prefault_pages_u32.single);
@@ -2664,7 +2783,7 @@ pub const ArgmaxFiniteF32Stage2Params = params.HostParamsType(graph_qwen4_argmax
 pub const Hint8MoeDecodeS1Params = params.HostParamsType(graph_qwen4_hint8_moe_decode_s1.single);
 pub const Hint8MoeDecodeS2Params = params.HostParamsType(graph_qwen4_hint8_moe_decode_s2_wsum_shared.single);
 
-// ── Complete Graph Catalog (30 Composable Qwen4-Model Graphs) ────────────────
+// ── Complete Graph Catalog (33 Composable Qwen4-Model Graphs) ────────────────
 
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_ple_gather_host_bf16 },
@@ -2676,6 +2795,7 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_ple_gather_dev_hint4xl },
     .{ .graph = graph_qwen4_ple_gather_dev_q4_g32 },
     .{ .graph = graph_qwen4_ple_gate_sig_bf16 },
+    .{ .graph = graph_qwen4_ple_tree_conv_add_bf16 },
     .{ .graph = graph_qwen4_dflash2_dyn_conv_stage0 },
     .{ .graph = graph_qwen4_dflash2_dyn_conv_stage1 },
     .{ .graph = graph_qwen4_dflash2_dyn_conv_rmsnorm },

@@ -18,6 +18,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const qs = @import("quicksilver");
+const spec_tree = @import("spec_tree.zig");
 pub const quickdraft = @import("quickdraft");
 
 pub const MAX_VERIFY_TOKENS: u32 = 8;
@@ -201,8 +202,13 @@ pub const PackedRound = struct {
     round: u32,
     tree: quickdraft.TreeDraft,
     tokens_u32: [MAX_VERIFY_TOKENS]u32 = @splat(0),
+    parents: [MAX_VERIFY_TOKENS]i16 = @splat(spec_tree.ROOT_PARENT),
     positions: [MAX_VERIFY_TOKENS]i32 = @splat(0),
     len: usize = 0,
+
+    pub fn toSpecTree(self: *const PackedRound) spec_tree.TreeError!spec_tree.SpecTree {
+        return spec_tree.SpecTree.fromNodes(self.tokens_u32[0..self.len], self.parents[0..self.len]);
+    }
 };
 
 /// Verified greedy round outcome produced directly by `quickdraft.verifyGreedyWithOptions`.
@@ -216,9 +222,24 @@ pub const VerifiedRound = struct {
     bonus_token: u32,
     /// Whether `quickdraft` stopped on an EOS token.
     stopped_on_eos: bool,
+    /// Accepted tree node indices in root-to-leaf order (`accepted_path[0] == 0`, length `k_commit`).
+    accepted_path: [MAX_VERIFY_TOKENS]u32 = @splat(0),
+    /// Tokens along the accepted path (`tokens[accepted_path[0..k_commit]]`, matching `commitSpeculativeRound`).
+    committed_tokens: [MAX_VERIFY_TOKENS]u32 = @splat(0),
     /// Emitted tokens for this round (`draft[0..accepted] ++ [bonus_token]`, or truncated on EOS).
     emitted: [MAX_VERIFY_TOKENS]u32 = @splat(0),
     emitted_len: usize = 0,
+
+    pub fn acceptedPathSlice(self: *const VerifiedRound) []const u32 {
+        return self.accepted_path[0..self.k_commit];
+    }
+
+    pub fn isSequentialPrefix(self: *const VerifiedRound) bool {
+        for (0..self.k_commit) |i| {
+            if (self.accepted_path[i] != @as(u32, @intCast(i))) return false;
+        }
+        return true;
+    }
 };
 
 /// Per-request speculative decoding session powered directly by `quickdraft`:
@@ -419,6 +440,12 @@ pub const QuickDraftSession = struct {
         return self.packPreparedTree(&tree);
     }
 
+    /// Packs any already-constructed `quickdraft.TreeDraft` (linear or branching, from MTP or
+    /// DFlash2 `buildBestFirstTreeEv`) through `BatchDraftPool.packTrees`.
+    pub fn packTreeRound(self: *QuickDraftSession, tree: *const quickdraft.TreeDraft) !PackedRound {
+        return self.packPreparedTree(tree);
+    }
+
     fn packPreparedTree(self: *QuickDraftSession, tree: *const quickdraft.TreeDraft) !PackedRound {
         if (tree.len == 0 or tree.len > MAX_VERIFY_TOKENS) return error.InvalidShape;
         const handles = [_]quickdraft.Handle{self.handle};
@@ -442,6 +469,7 @@ pub const QuickDraftSession = struct {
         };
         for (0..tree.len) |i| {
             out.tokens_u32[i] = @intCast(tok_i32[i]);
+            out.parents[i] = @intCast(par_i32[i]);
             out.positions[i] = pos_i32[i];
         }
         return out;
@@ -487,6 +515,10 @@ pub const QuickDraftSession = struct {
             .stopped_on_eos = vr.stopped_on_eos,
             .emitted_len = vr.emitted_len,
         };
+        for (vr.acceptedNodes(), 0..) |node_idx, i| {
+            out.accepted_path[i] = node_idx;
+            out.committed_tokens[i] = packed_round.tokens_u32[node_idx];
+        }
         for (0..vr.emitted_len) |i| {
             out.emitted[i] = @intCast(vr.emitted_tokens[i]);
         }
