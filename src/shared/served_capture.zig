@@ -22,6 +22,7 @@ const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const turbonax_hc = @import("turbonax_hc");
 const turbonax_gdn = @import("turbonax_gdn");
 const turbonax_quant = @import("turbonax_quant");
+const turbonax_dflash2 = @import("turbonax_dflash2");
 const qwen4_model = @import("qwen4_model");
 
 const config = @import("../config.zig");
@@ -1405,12 +1406,31 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             q4_enc.end();
             _ = try q4_cb.commitAndWait();
 
-            // Capture D3 1-CB chained verify (`prepareForwardStep` + `encodeForwardStepIntoEncoder` with `DeviceVerifyInput`)
-            for ([_]struct { m: u32, kv: u32 }{
-                .{ .m = 2, .kv = 16 },
-                .{ .m = 3, .kv = 16 },
-                .{ .m = 3, .kv = min_sparse_pos + 2 },
+            // Capture D3 1-CB chained verify across ALL MTP (`m=2..3`) and DFlash2 (`m=2..8`) widths
+            // (`turbonax_gdn.verify_1disp` TL=2..8, QSA W=2..8, Q2 GEMV m=1..3 + Q2 NAX SmallM m=4..8,
+            // and DFlash2 target-layer tap capture modes `.attn_mix`/`.mlp_mix`/`.mean`/`.sum`/`.stream0`).
+            const df2_tap_buf = try s_arena.allocTensor(&.{ @intCast(spec_decode.MAX_VERIFY_TOKENS), 2048 }, .bfloat16);
+            const df2_tap_arr = [_]qs.Tensor{df2_tap_buf};
+            const df2_tap_modes = [_]spec_decode.DFlash2TapMode{ .attn_mix, .mlp_mix, .mean, .sum, .stream0 };
+            for ([_]struct { m: u32, kv: u32, tap_idx: usize }{
+                .{ .m = 2, .kv = 16, .tap_idx = 0 },
+                .{ .m = 3, .kv = 16, .tap_idx = 1 },
+                .{ .m = 4, .kv = 16, .tap_idx = 2 },
+                .{ .m = 5, .kv = 16, .tap_idx = 3 },
+                .{ .m = 6, .kv = 16, .tap_idx = 4 },
+                .{ .m = 7, .kv = 16, .tap_idx = 0 },
+                .{ .m = 8, .kv = 16, .tap_idx = 0 },
+                .{ .m = 3, .kv = min_sparse_pos + 2, .tap_idx = 0 },
+                .{ .m = 8, .kv = min_sparse_pos + 2, .tap_idx = 0 },
             }) |dc| {
+                var tap_spec: spec_decode.DFlash2TapSpec = .{
+                    .num_taps = 1,
+                    .layer_shift = 0,
+                    .mode = df2_tap_modes[dc.tap_idx],
+                    .max_rows = spec_decode.MAX_VERIFY_TOKENS,
+                    .out_taps = &df2_tap_arr,
+                };
+                tap_spec.target_layer_ids[0] = 0;
                 var slot_d3: forward_dataflow.SlotDataflowState = .{
                     .gdn_states = &gdn_states,
                     .gdn_conv_states = &gdn_convs,
@@ -1442,12 +1462,15 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                         .has_verify_h_stream = true,
                     },
                     .mtp = mtp_st,
+                    .dflash2_tap = tap_spec,
                 };
                 qsa_nb[0] = dc.kv / 4;
                 qsa_tl[0] = dc.kv % 4;
                 try sc_arena.reset();
                 const d_ids = try sc_arena.allocTensor(&.{@intCast(dc.m)}, .int32);
                 const d_ph = try sc_arena.allocTensor(&.{ 1, @intCast(ple_nh.ngram_size - 1) }, .uint32);
+                const d_q2_out = try sc_arena.allocTensor(&.{@intCast(dc.m)}, .int32);
+                const d_q2_nf = try sc_arena.allocTensor(&.{1}, .uint32);
                 const prep = try forward_dataflow.prepareForwardStep(
                     ctx.dev,
                     &sc_arena,
@@ -1456,7 +1479,12 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     .hint8,
                     .tree_verify,
                     null,
-                    .{ .ids_i32 = d_ids, .ple_prev_hist = d_ph },
+                    .{
+                        .ids_i32 = d_ids,
+                        .ple_prev_hist = d_ph,
+                        .q2_greedy_ids_out = d_q2_out,
+                        .q2_nonfinite_flag = d_q2_nf,
+                    },
                     &slot_d3,
                     true,
                     null,
@@ -1485,6 +1513,33 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 );
                 d3_enc.end();
                 _ = try d3_cb.commitAndWait();
+            }
+
+            // Capture ALL 20 `turbonax_dflash2` bundles AOT so DFlash2 runs with `rt_jit == 0`.
+            const df2_bundles = [_]qs.KernelBundle{
+                turbonax_dflash2.dyn_conv_s0_bundle,
+                turbonax_dflash2.dyn_conv_s1_bundle,
+                turbonax_dflash2.dyn_conv_s0_lb2_bundle,
+                turbonax_dflash2.dyn_conv_s0_lb3_bundle,
+                turbonax_dflash2.dyn_conv_s0_lb4_bundle,
+                turbonax_dflash2.dyn_conv_s0_lb8_bundle,
+                turbonax_dflash2.dyn_conv_s1_lb2_bundle,
+                turbonax_dflash2.dyn_conv_s1_lb3_bundle,
+                turbonax_dflash2.dyn_conv_s1_lb4_bundle,
+                turbonax_dflash2.dyn_conv_s1_lb8_bundle,
+                turbonax_dflash2.kv_norm_rope_bundle,
+                turbonax_dflash2.qkv_norm_rope_bundle,
+                turbonax_dflash2.swiglu_bundle,
+                turbonax_dflash2.attn_part_bundle,
+                turbonax_dflash2.attn_part_sp_bundle,
+                turbonax_dflash2.attn_merge_bundle,
+                turbonax_dflash2.edges_probs_bundle,
+                turbonax_dflash2.scatter_probs_bundle,
+                turbonax_dflash2.sampled_select_bundle,
+                turbonax_dflash2.overlap_verdict_bundle,
+            };
+            for (df2_bundles) |b| {
+                _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, b);
             }
 
             weights.mtp = null;

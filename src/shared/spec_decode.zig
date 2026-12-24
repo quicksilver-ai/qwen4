@@ -22,7 +22,59 @@ pub const quickdraft = @import("quickdraft");
 
 pub const MAX_VERIFY_TOKENS: u32 = 8;
 pub const MAX_DRAFT_TOKENS: u32 = MAX_VERIFY_TOKENS - 1;
+pub const MAX_DFLASH2_TAPS: usize = 16;
 pub const DrafterKind = quickdraft.DrafterKind;
+
+/// Trunk feature tap mode for DFlash2 conditioning (`MLX_SERVE_QWEN4_DFLASH2_TAP`).
+/// Matches served plugin (`plugins/qwen4_hint8/src/dflash2.zig:tapMode`): defaults to `.attn_mix`
+/// with `layer_shift = +1` (capturing `pre_a.mixed` at layer `tid + 1` concurrently with Attn/GDN).
+pub const DFlash2TapMode = enum(u8) {
+    attn_mix = 1,
+    mlp_mix = 2,
+    mean = 3,
+    sum = 4,
+    stream0 = 5,
+
+    pub fn fromEnv() DFlash2TapMode {
+        const raw = std.c.getenv("MLX_SERVE_QWEN4_DFLASH2_TAP") orelse return .attn_mix;
+        const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (std.ascii.eqlIgnoreCase(val, "mean")) return .mean;
+        if (std.ascii.eqlIgnoreCase(val, "sum")) return .sum;
+        if (std.ascii.eqlIgnoreCase(val, "s0") or std.ascii.eqlIgnoreCase(val, "stream0")) return .stream0;
+        if (std.ascii.eqlIgnoreCase(val, "mlp_mix") or std.ascii.eqlIgnoreCase(val, "mlpmix")) return .mlp_mix;
+        return .attn_mix;
+    }
+
+    pub fn layerShiftFromEnv() i32 {
+        const raw = std.c.getenv("MLX_SERVE_QWEN4_DFLASH2_LAYER_SHIFT") orelse return 1;
+        const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        const parsed = std.fmt.parseInt(i32, val, 10) catch 1;
+        return std.math.clamp(parsed, -4, 4);
+    }
+};
+
+/// Active per-step DFlash2 trunk target-layer tap specification.
+/// During prefill, `max_rows = sliding_window` (only the last `min(M, sliding_window)` rows are copied);
+/// during speculative verify (`2..MAX_VERIFY_TOKENS`), `max_rows = MAX_VERIFY_TOKENS` (`VerifyCaptureState.dflash2_taps`).
+pub const DFlash2TapSpec = struct {
+    target_layer_ids: [MAX_DFLASH2_TAPS]u32 = @splat(0),
+    num_taps: usize = 0,
+    layer_shift: i32 = 1,
+    mode: DFlash2TapMode = .attn_mix,
+    max_rows: u32 = MAX_VERIFY_TOKENS,
+    /// Pre-allocated destination buffers `[max_rows, hidden_size] bf16` (slice of length `num_taps`).
+    out_taps: []const qs.Tensor = &.{},
+
+    /// Returns the tap slot index (`0..num_taps-1`) if trunk layer `layer_idx` should be tapped.
+    pub fn capturesLayer(self: *const DFlash2TapSpec, layer_idx: u32) ?usize {
+        const l_i64: i64 = @intCast(layer_idx);
+        const shift: i64 = @intCast(self.layer_shift);
+        for (self.target_layer_ids[0..self.num_taps], 0..) |tid, idx| {
+            if (@as(i64, @intCast(tid)) + shift == l_i64) return idx;
+        }
+        return null;
+    }
+};
 
 /// Read-only capture buffers written during `verifyStep` (`2..MAX_VERIFY_TOKENS` rows)
 /// and consumed exclusively by `commitSpeculativeRound`.
@@ -65,6 +117,13 @@ pub const VerifyCaptureState = struct {
     verify_h_stream: qs.Tensor = undefined,
     has_verify_h_stream: bool = false,
 
+    /// Captured DFlash2 target-layer trunk features `[MAX_VERIFY_TOKENS, hidden_size] bf16` per tap
+    /// (`0..dflash2_num_taps-1`), written read-only during `verifyStep` and projected into
+    /// `DFlash2SlotState` during `commitSpeculativeRound`.
+    dflash2_taps: [MAX_DFLASH2_TAPS]qs.Tensor = undefined,
+    dflash2_num_taps: usize = 0,
+    dflash2_captured_rows: u32 = 0,
+
     pub fn deinitSlices(self: *VerifyCaptureState, allocator: Allocator) void {
         if (self.gdn_pk.len > 0) allocator.free(self.gdn_pk);
         if (self.gdn_pv.len > 0) allocator.free(self.gdn_pv);
@@ -82,6 +141,8 @@ pub const VerifyCaptureState = struct {
         self.attn_cand_kraw = &.{};
         self.active_len = 0;
         self.gdn_full_accept_valid = false;
+        self.dflash2_num_taps = 0;
+        self.dflash2_captured_rows = 0;
     }
 
     pub fn clearActive(self: *VerifyCaptureState) void {
@@ -89,6 +150,7 @@ pub const VerifyCaptureState = struct {
         self.active_kv_pos = 0;
         self.active_tokens = @splat(0);
         self.gdn_full_accept_valid = false;
+        self.dflash2_captured_rows = 0;
     }
 };
 
@@ -160,12 +222,15 @@ pub const VerifiedRound = struct {
 };
 
 /// Per-request speculative decoding session powered directly by `quickdraft`:
-/// heap-pinned so `mtp_ctrl.attach(pool)` always holds a stable `&self.mtp_ctrl` pointer
-/// (never a dangling stack address across return-by-value!).
+/// heap-pinned so attached `MtpController` / `DFlash2Controller` pointers stored in
+/// `BatchDraftPool` never move or dangle for the lifetime of the session.
 pub const QuickDraftSession = struct {
     allocator: Allocator,
     pool: *quickdraft.BatchDraftPool,
-    mtp_ctrl: quickdraft.MtpController,
+    ctrl: union(enum) {
+        mtp: quickdraft.MtpController,
+        dflash2: quickdraft.DFlash2Controller,
+    },
     handle: quickdraft.Handle,
     tracker: quickdraft.AcceptanceTracker,
     kind: DrafterKind,
@@ -184,24 +249,25 @@ pub const QuickDraftSession = struct {
         const pool = try quickdraft.BatchDraftPool.create(allocator, 1);
         errdefer pool.destroy();
 
-        const mtp_ctrl = try quickdraft.MtpController.init(.{
-            .num_heads = clamped_heads,
-            .top_k = 1,
-            .max_nodes = clamped_heads + 1,
-            .min_branch_prob = 0.0,
-            .log_prob_threshold = -1e9,
-            .preorder_flatten = false,
-        });
         self.* = .{
             .allocator = allocator,
             .pool = pool,
-            .mtp_ctrl = mtp_ctrl,
+            .ctrl = .{
+                .mtp = try quickdraft.MtpController.init(.{
+                    .num_heads = clamped_heads,
+                    .top_k = 1,
+                    .max_nodes = clamped_heads + 1,
+                    .min_branch_prob = 0.0,
+                    .log_prob_threshold = -1e9,
+                    .preorder_flatten = false,
+                }),
+            },
             .handle = undefined,
             .tracker = quickdraft.AcceptanceTracker.init(0.2),
             .kind = .mtp,
         };
-        try self.mtp_ctrl.attach(pool);
-        errdefer self.mtp_ctrl.deinit();
+        try self.ctrl.mtp.attach(pool);
+        errdefer self.ctrl.mtp.deinit();
 
         self.handle = try pool.registerSlot(
             initial_kv_pos,
@@ -212,16 +278,79 @@ pub const QuickDraftSession = struct {
         return self;
     }
 
-    pub fn destroy(self: *QuickDraftSession) void {
-        _ = self.pool.removeSlot(self.handle) catch {};
-        self.mtp_ctrl.deinit();
-        self.pool.destroy();
-        self.allocator.destroy(self);
+    pub fn createDFlash2(
+        allocator: Allocator,
+        initial_kv_pos: u32,
+        max_new_tokens: u32,
+        anchor_token: u32,
+        cfg: quickdraft.DFlash2Config,
+    ) quickdraft.DrafterError!*QuickDraftSession {
+        const self = allocator.create(QuickDraftSession) catch return quickdraft.DrafterError.OutOfMemory;
+        errdefer allocator.destroy(self);
+
+        const pool = try quickdraft.BatchDraftPool.create(allocator, 1);
+        errdefer pool.destroy();
+
+        self.* = .{
+            .allocator = allocator,
+            .pool = pool,
+            .ctrl = .{
+                .dflash2 = try quickdraft.DFlash2Controller.init(cfg),
+            },
+            .handle = undefined,
+            .tracker = quickdraft.AcceptanceTracker.init(0.2),
+            .kind = .dflash2,
+        };
+        try self.ctrl.dflash2.attach(pool);
+        errdefer self.ctrl.dflash2.deinit();
+
+        self.handle = try pool.registerSlot(
+            initial_kv_pos,
+            max_new_tokens,
+            @intCast(anchor_token),
+            .dflash2,
+        );
+        return self;
     }
 
-    /// Expands `[root_token, draft_tokens...]` into a `quickdraft.TreeDraft` via
-    /// `MtpController.expandSequential` and packs it through `BatchDraftPool.packTrees`
-    /// (`ready -> packed(round)`).
+    pub fn destroy(self: *QuickDraftSession) void {
+        const alloc = self.allocator;
+        _ = self.pool.removeSlot(self.handle) catch {};
+        switch (self.ctrl) {
+            .mtp => |*c| c.deinit(),
+            .dflash2 => |*c| c.deinit(),
+        }
+        self.pool.destroy();
+        alloc.destroy(self);
+    }
+
+    /// Builds a DFlash2 diffusion input block `[anchor, mask, ...]` and logical RoPE
+    /// positions `[kv_pos, kv_pos + 1, ...]` via `quickdraft.DFlash2Controller.buildMaskBlock`.
+    pub fn buildDFlash2MaskBlock(
+        self: *QuickDraftSession,
+        anchor_token: u32,
+        requested_width: u16,
+        out_tokens: []u32,
+        out_positions: []i32,
+    ) quickdraft.DrafterError!u16 {
+        if (self.ctrl != .dflash2) return quickdraft.DrafterError.InvalidState;
+        if (out_tokens.len < requested_width or out_positions.len < requested_width) {
+            return quickdraft.DrafterError.BufferTooSmall;
+        }
+        var tok_i32: [quickdraft.MAX_TREE_NODES]i32 = @splat(0);
+        const w = try self.ctrl.dflash2.buildMaskBlock(
+            self.handle,
+            @intCast(anchor_token),
+            requested_width,
+            tok_i32[0..requested_width],
+            out_positions[0..requested_width],
+        );
+        for (0..w) |i| out_tokens[i] = @intCast(tok_i32[i]);
+        return w;
+    }
+
+    /// Expands `[root_token, draft_tokens...]` into a linear `quickdraft.TreeDraft` via
+    /// the active controller (`.mtp` or `.dflash2`) and packs it through `BatchDraftPool.packTrees`.
     pub fn packLinearRound(
         self: *QuickDraftSession,
         root_token: u32,
@@ -233,15 +362,67 @@ pub const QuickDraftSession = struct {
         for (draft_tokens, 0..) |t, i| d_i32[i] = @intCast(t);
 
         var tree = quickdraft.TreeDraft.initRoot(@intCast(root_token));
-        try self.mtp_ctrl.expandSequential(
+        switch (self.ctrl) {
+            .mtp => |*c| try c.expandSequential(
+                @intCast(root_token),
+                d_i32[0..draft_tokens.len],
+                d_probs[0..draft_tokens.len],
+                &tree,
+            ),
+            .dflash2 => |*c| try c.buildDraftTreeFromCandidates(
+                @intCast(root_token),
+                draft_tokens.len,
+                1,
+                d_i32[0..draft_tokens.len],
+                d_probs[0..draft_tokens.len],
+                null,
+                @intCast(draft_tokens.len + 1),
+                &tree,
+            ),
+        }
+        return self.packPreparedTree(&tree);
+    }
+
+    /// Expands DFlash2 selector candidates (linear `top_k == 1` or best-first lattice tree
+    /// `top_k > 1` with optional pairwise `edge_scores`) via `DFlash2Controller.buildDraftTreeFromCandidates`
+    /// and packs the resulting preorder-flattened `TreeDraft` through `BatchDraftPool.packTrees`.
+    pub fn packDFlash2Candidates(
+        self: *QuickDraftSession,
+        root_token: u32,
+        draft_steps: usize,
+        top_k: usize,
+        cand_tokens: []const u32,
+        cand_probs: []const f32,
+        edge_scores: ?[]const f32,
+        max_nodes: u16,
+    ) !PackedRound {
+        if (self.ctrl != .dflash2) return quickdraft.DrafterError.InvalidState;
+        const need = draft_steps * top_k;
+        if (cand_tokens.len < need or cand_probs.len < need or max_nodes > MAX_VERIFY_TOKENS) {
+            return quickdraft.DrafterError.InvalidShape;
+        }
+        const tok_i32 = try self.allocator.alloc(i32, need);
+        defer self.allocator.free(tok_i32);
+        for (0..need) |i| tok_i32[i] = @intCast(cand_tokens[i]);
+
+        var tree = quickdraft.TreeDraft.initRoot(@intCast(root_token));
+        try self.ctrl.dflash2.buildDraftTreeFromCandidates(
             @intCast(root_token),
-            d_i32[0..draft_tokens.len],
-            d_probs[0..draft_tokens.len],
+            draft_steps,
+            top_k,
+            tok_i32,
+            cand_probs[0..need],
+            edge_scores,
+            max_nodes,
             &tree,
         );
+        return self.packPreparedTree(&tree);
+    }
 
+    fn packPreparedTree(self: *QuickDraftSession, tree: *const quickdraft.TreeDraft) !PackedRound {
+        if (tree.len == 0 or tree.len > MAX_VERIFY_TOKENS) return error.InvalidShape;
         const handles = [_]quickdraft.Handle{self.handle};
-        const trees = [_]*const quickdraft.TreeDraft{&tree};
+        const trees = [_]*const quickdraft.TreeDraft{tree};
         var tok_i32: [MAX_VERIFY_TOKENS]i32 = @splat(0);
         var pos_i32: [MAX_VERIFY_TOKENS]i32 = @splat(0);
         var par_i32: [MAX_VERIFY_TOKENS]i32 = @splat(-1);
@@ -256,7 +437,7 @@ pub const QuickDraftSession = struct {
 
         var out: PackedRound = .{
             .round = batch.slot_rounds[0],
-            .tree = tree,
+            .tree = tree.*,
             .len = tree.len,
         };
         for (0..tree.len) |i| {
@@ -399,4 +580,102 @@ test "spec_decode: QuickDraftSession drives quickdraft BatchDraftPool + MtpContr
         try testing.expectEqual(@as(u32, 1), veos.accepted);
         try testing.expectEqual(@as(u32, 248046), veos.bonus_token);
     }
+}
+
+test "spec_decode: DFlash2TapSpec capturesLayer honors layer_shift (+1 default vs 0)" {
+    const testing = std.testing;
+    var tap: DFlash2TapSpec = .{
+        .num_taps = 5,
+        .layer_shift = 1,
+        .mode = .attn_mix,
+        .max_rows = 2048,
+    };
+    const targets = [_]u32{ 19, 23, 27, 31, 35 };
+    for (targets, 0..) |t, i| tap.target_layer_ids[i] = t;
+
+    // Default shift=+1 (matching served plugin): [19,23,27,31,35] -> [20,24,28,32,36]
+    try testing.expectEqual(@as(?usize, null), tap.capturesLayer(19));
+    try testing.expectEqual(@as(?usize, 0), tap.capturesLayer(20));
+    try testing.expectEqual(@as(?usize, 1), tap.capturesLayer(24));
+    try testing.expectEqual(@as(?usize, 2), tap.capturesLayer(28));
+    try testing.expectEqual(@as(?usize, 3), tap.capturesLayer(32));
+    try testing.expectEqual(@as(?usize, 4), tap.capturesLayer(36));
+    try testing.expectEqual(@as(?usize, null), tap.capturesLayer(35));
+
+    // shift=0: exact layer IDs
+    tap.layer_shift = 0;
+    try testing.expectEqual(@as(?usize, 0), tap.capturesLayer(19));
+    try testing.expectEqual(@as(?usize, null), tap.capturesLayer(20));
+    try testing.expectEqual(@as(?usize, 4), tap.capturesLayer(35));
+}
+
+test "spec_decode: QuickDraftSession drives quickdraft DFlash2Controller (mask block, linear & tree verify, sliding-window eviction)" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    const sess = try QuickDraftSession.createDFlash2(alloc, 12, 64, 500, .{
+        .block_size = 8,
+        .mask_token_id = 248077,
+        .sliding_window = 16,
+        .is_causal = false,
+        .selector_top_k = 2,
+        .max_tree_nodes = 8,
+    });
+    defer sess.destroy();
+
+    // 1. Mask block construction: [anchor, mask x 7] at positions [12..19].
+    var blk_toks: [8]u32 = @splat(0);
+    var blk_pos: [8]i32 = @splat(0);
+    const w = try sess.buildDFlash2MaskBlock(500, 8, &blk_toks, &blk_pos);
+    try testing.expectEqual(@as(u16, 8), w);
+    try testing.expectEqual(@as(u32, 500), blk_toks[0]);
+    for (1..8) |i| {
+        try testing.expectEqual(@as(u32, 248077), blk_toks[i]);
+        try testing.expectEqual(@as(i32, @intCast(12 + i)), blk_pos[i]);
+    }
+
+    // 2. Linear chain verify (5 accepted, k_commit=6): cond_window grows from 12 -> 18, evicting 2 tokens.
+    const r_lin = try sess.packLinearRound(500, &.{ 10, 20, 30, 40, 50, 60, 70 });
+    try testing.expectEqual(@as(usize, 8), r_lin.len);
+    const v_lin = try sess.verifyGreedy(&r_lin, &.{ 10, 20, 30, 40, 50, 999, 70, 80 }, &.{}, 64);
+    try testing.expectEqual(@as(u32, 5), v_lin.accepted);
+    try testing.expectEqual(@as(u32, 6), v_lin.k_commit);
+    try testing.expectEqual(@as(u32, 999), v_lin.bonus_token);
+    const op_lin = try sess.commitRound(r_lin.round, &v_lin, 7);
+    try testing.expectEqual(@as(u32, 18), op_lin.kv_new_pos);
+    try testing.expectEqual(@as(u32, 2), op_lin.cond_evicted_this_round);
+    try testing.expectEqual(@as(u32, 2), op_lin.cond_window_start);
+    try testing.expectEqual(@as(u32, 16), op_lin.cond_window_len);
+
+    // 3. Best-first lattice tree (`top_k=2`, 3 draft steps, pairwise edge scores, `max_nodes=8`) + abort safety.
+    const cand_toks = [_]u32{
+        101, 102,
+        201, 202,
+        301, 302,
+    };
+    const cand_probs = [_]f32{
+        0.65, 0.30,
+        0.70, 0.25,
+        0.80, 0.15,
+    };
+    const edges = [_]f32{
+        0.4, 0.1, 0.2, 0.3,
+        0.5, 0.0, 0.1, 0.2,
+    };
+    const r_abort = try sess.packDFlash2Candidates(999, 3, 2, &cand_toks, &cand_probs, &edges, 8);
+    sess.abortRound(r_abort.round);
+
+    const r_tree = try sess.packDFlash2Candidates(999, 3, 2, &cand_toks, &cand_probs, &edges, 8);
+    try testing.expect(r_tree.len >= 4 and r_tree.len <= 8);
+    try testing.expectEqual(@as(u32, 999), r_tree.tokens_u32[0]);
+    var tgt: [MAX_VERIFY_TOKENS]u32 = @splat(777);
+    for (1..r_tree.len) |ni| {
+        const p: usize = @intCast(r_tree.tree.nodes[ni].parent.?);
+        if (tgt[p] == 777) tgt[p] = r_tree.tokens_u32[ni];
+    }
+    const v_tree = try sess.verifyGreedy(&r_tree, tgt[0..r_tree.len], &.{}, 50);
+    try testing.expect(v_tree.accepted >= 1);
+    const op_tree = try sess.commitRound(r_tree.round, &v_tree, r_tree.len - 1);
+    try testing.expectEqual(@as(u32, 18 + v_tree.k_commit), op_tree.kv_new_pos);
+    try testing.expectEqual(@as(u32, 16), op_tree.cond_window_len);
 }

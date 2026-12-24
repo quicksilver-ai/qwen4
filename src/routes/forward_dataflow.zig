@@ -178,6 +178,12 @@ pub const SlotDataflowState = struct {
     verify_capture: ?spec_decode.VerifyCaptureState = null,
     /// Optional per-slot in-checkpoint MTP drafter state (live KV/QSA/last_stream + draft overlay).
     mtp: ?spec_decode.MtpSlotState = null,
+    /// Optional active DFlash2 target-layer trunk feature tap specification (prefill or read-only verify).
+    /// When non-null, `encodeForwardStepIntoEncoder` copies/reduces the last `min(M, max_rows)` rows
+    /// at every matched target layer (`tid + layer_shift`) concurrently with Attention/GDN (zero extra barriers).
+    dflash2_tap: ?spec_decode.DFlash2TapSpec = null,
+    /// Number of tail rows captured into `dflash2_tap.out_taps` by the most recent forward step.
+    dflash2_tap_captured_rows: u32 = 0,
 };
 
 fn encodeHcGroupNorm(
@@ -3305,6 +3311,54 @@ pub fn encodeForwardStepIntoEncoder(
         }
         std.mem.swap(qs.Tensor, &inj_cur, &inj_nxt);
 
+        // Optional DFlash2 target-layer trunk feature capture (runs concurrently with Attention/GDN —
+        // zero extra barrier because Attention/GDN only reads `mixed` and does not touch `h_cur` or `out_taps`).
+        if (slot_state.dflash2_tap) |df2_tap| {
+            if (df2_tap.mode != .mlp_mix) {
+                if (df2_tap.capturesLayer(@intCast(li))) |tap_slot| {
+                    if (tap_slot < df2_tap.out_taps.len) {
+                        const cap_rows: u32 = @min(m_u32, df2_tap.max_rows);
+                        const tail_off: u32 = m_u32 - cap_rows;
+                        const cap_i32: i32 = @intCast(cap_rows);
+                        const dst_tap = try viewAs(df2_tap.out_taps[tap_slot], &.{ cap_i32, h }, .bfloat16);
+                        switch (df2_tap.mode) {
+                            .attn_mix => {
+                                const src_off_b: usize = @as(usize, tail_off) * @as(usize, h_u32) * 2;
+                                const src_tail = try viewAs(try mixed.advanceBytes(src_off_b), &.{ cap_i32, h }, .bfloat16);
+                                try qs.ops.copyStrided(dev, pcache, enc, src_tail, dst_tap);
+                            },
+                            .mean, .sum, .stream0 => {
+                                const src_off_b: usize = @as(usize, tail_off) * @as(usize, @intCast(kh)) * 2;
+                                const h_tail = try viewAs(try h_cur.advanceBytes(src_off_b), &.{ cap_i32, hc, h }, .bfloat16);
+                                const tap_m: qwen4_model.dispatch.TargetTapMode = switch (df2_tap.mode) {
+                                    .mean => .mean,
+                                    .sum => .sum,
+                                    .stream0 => .stream0,
+                                    else => unreachable,
+                                };
+                                _ = try qwen4_model.dispatch.encodeDflash2TargetTap(dev, pcache, enc, .{
+                                    .h_streams = h_tail,
+                                    .tap_out = dst_tap,
+                                }, .{
+                                    .m_rows = cap_rows,
+                                    .hc_count = hc_u32,
+                                    .h_dim = h_u32,
+                                    .num_taps = 1,
+                                    .tap_idx = 0,
+                                    .mode = tap_m,
+                                });
+                            },
+                            .mlp_mix => unreachable,
+                        }
+                        slot_state.dflash2_tap_captured_rows = cap_rows;
+                        if (is_readonly_verify) {
+                            slot_state.verify_capture.?.dflash2_captured_rows = cap_rows;
+                        }
+                    }
+                }
+            }
+        }
+
         // 2. Attention (GDN or Full-Attn + QSA)
         var attn_cache: linear_dispatch.ActCache = .{};
         if (!is_full) {
@@ -4653,6 +4707,27 @@ pub fn encodeForwardStepIntoEncoder(
         telemetry.record(.hc_mix);
         std.mem.swap(qs.Tensor, &h_cur, &h_nxt);
         std.mem.swap(qs.Tensor, &inj_cur, &inj_nxt);
+
+        // Optional DFlash2 `.mlp_mix` target-layer capture (concurrent with MoE — zero extra barrier).
+        if (slot_state.dflash2_tap) |df2_tap| {
+            if (df2_tap.mode == .mlp_mix) {
+                if (df2_tap.capturesLayer(@intCast(li))) |tap_slot| {
+                    if (tap_slot < df2_tap.out_taps.len) {
+                        const cap_rows: u32 = @min(m_u32, df2_tap.max_rows);
+                        const tail_off: u32 = m_u32 - cap_rows;
+                        const cap_i32: i32 = @intCast(cap_rows);
+                        const src_off_b: usize = @as(usize, tail_off) * @as(usize, h_u32) * 2;
+                        const src_tail = try viewAs(try mixed.advanceBytes(src_off_b), &.{ cap_i32, h }, .bfloat16);
+                        const dst_tap = try viewAs(df2_tap.out_taps[tap_slot], &.{ cap_i32, h }, .bfloat16);
+                        try qs.ops.copyStrided(dev, pcache, enc, src_tail, dst_tap);
+                        slot_state.dflash2_tap_captured_rows = cap_rows;
+                        if (is_readonly_verify) {
+                            slot_state.verify_capture.?.dflash2_captured_rows = cap_rows;
+                        }
+                    }
+                }
+            }
+        }
 
         // 5. MoE Router + Deterministic GPU CSR Route Sort
         var moe_cache: linear_dispatch.ActCache = .{};

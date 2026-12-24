@@ -447,7 +447,7 @@ fn maybeTransposeRouterEkToKe(sink: *WeightSink, lin: LinearTensor, cfg: config.
     }
 }
 
-fn coerceF16ToBf16InPlace(t: *qs.Tensor) void {
+pub fn coerceF16ToBf16InPlace(t: *qs.Tensor) void {
     if (t.dtype != .float16) return;
     if (t.hostSlice(u16)) |sl| {
         for (sl) |*bits| {
@@ -526,7 +526,7 @@ fn maybeTransposeMoeScalesEnbToEbn(allocator: Allocator, sink: *const WeightSink
     t.strides[2] = 1;
 }
 
-fn loadLinearTensor(
+pub fn loadLinearTensor(
     sink: *WeightSink,
     idx: *const ckpt.CheckpointIndex,
     base: []const u8,
@@ -611,7 +611,7 @@ fn loadLinearTensor(
     return .{ .bf16 = w };
 }
 
-fn joinLinearPair(
+pub fn joinLinearPair(
     sink: *WeightSink,
     a: LinearTensor,
     b: LinearTensor,
@@ -1087,7 +1087,7 @@ const PendingMtpQ4Sink = struct {
     }
 };
 
-fn loadLinearTensorOptQ4(
+pub fn loadLinearTensorOptQ4(
     sink: *WeightSink,
     idx: *const ckpt.CheckpointIndex,
     base: []const u8,
