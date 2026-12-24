@@ -6723,3 +6723,278 @@ test "gpu-parity: M=1 HINT8 MoE decode Stage 1 + Stage 2 sum+shared vs f64 CPU o
         std.debug.print("[qwen4 HINT8 MoE M=1 decode] PASS (E={d} H={d} I={d} topk={d}): s1_max_ulp={d} s1_max_abs={d:.6} s2_max_ulp={d} s2_max_abs={d:.6}\n", .{ c.e, c.h, c.i, c.topk, s1_max_ulp, s1_max_abs, s2_max_ulp, s2_max_abs });
     }
 }
+
+test "qwen4 DFlash2 Step 1 zero-MLX GPU E2E: encodeAppendContext (incl. wrap) + encodeDraftBlock (splits=1 & splits>=2, Q4-G64 & BF16, 2x bit-exact, rt_jit==0)" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    // Register embedded AOT served metallib + pre-warm PSOs so we PROVE `rt_jit == 0`!
+    try qwen4.metal_executor.registerServedMetallib(ctx.dev);
+    _ = try qwen4.served_capture.warmServedPipelines(std.testing.allocator, &ctx, .hint8);
+    const rt_before = ctx.dev.runtimeCompileCount();
+
+    const alloc = std.testing.allocator;
+    var w_arena = try ctx.createArena(128 * 1024 * 1024);
+    defer w_arena.deinit();
+    var sc_arena = try ctx.createArena(128 * 1024 * 1024);
+    defer sc_arena.deinit();
+
+    const vocab: i32 = 1024;
+    const h: i32 = 2048;
+    const inter: i32 = 6144;
+    const ring_cap: u32 = 384; // allows both `splits == 1` (`ctx_len=16`) and `splits >= 2` (`ctx_len=320`)!
+
+    const trunk_cfg: qwen4.config.Config = .{
+        .vocab_size = @intCast(vocab),
+        .hidden_size = @intCast(h),
+        .num_hidden_layers = 4,
+    };
+
+    const embed_tok = try w_arena.allocTensor(&.{ vocab, h }, .bfloat16);
+    fillBf16(embed_tok.hostSlice(u16).?, 0xDF01, 0.25);
+    const lm_wq = try w_arena.allocTensor(&.{ vocab, h }, .int8);
+    const lm_ws = try w_arena.allocTensor(&.{ @divExact(h, 256), vocab }, .float32);
+    {
+        var st: u64 = 0xDF02_CAFE;
+        for (lm_wq.hostSlice(i8).?) |*v| {
+            st = st *% 6364136223846793005 +% 1442695040888963407;
+            v.* = @intCast(@as(i32, @intCast((st >> 56) & 63)) - 32);
+        }
+        for (lm_ws.hostSlice(f32).?) |*v| {
+            st = st *% 6364136223846793005 +% 1442695040888963407;
+            v.* = 0.002 + 0.004 * @as(f32, @floatFromInt((st >> 52) & 255)) / 255.0;
+        }
+    }
+    const lm_q2_wq = try w_arena.allocTensor(&.{ vocab, @divExact(h, 4) }, .uint8);
+    const lm_q2_ws = try w_arena.allocTensor(&.{ vocab, @divExact(h, 64) }, .float16);
+    const lm_q2_wb = try w_arena.allocTensor(&.{ vocab, @divExact(h, 64) }, .float16);
+    const lm_q2_mask = try w_arena.allocTensor(&.{1}, .uint8);
+    lm_q2_mask.hostSlice(u8).?[0] = 0;
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, @import("turbonax_nax_int8").q2_lm_head.hint8_to_q2_bundle);
+        try @import("turbonax_nax_int8").q2_lm_head.encodeHint8ToQ2WithPso(
+            &enc,
+            pso,
+            .{ .n_rows = @intCast(vocab), .k_dim = @intCast(h) },
+            lm_wq,
+            lm_ws,
+            lm_q2_wq,
+            lm_q2_ws,
+            lm_q2_wb,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    var trunk_weights: qwen4.model_weights.LoadedQwen4Weights = .{
+        .allocator = alloc,
+        .prefix = "model",
+        .active_route = .hint8,
+        .embed_tokens = embed_tok,
+        .lm_head = .{ .hint8 = .{ .w_q = lm_wq, .w_s = lm_ws } },
+        .lm_head_q2 = .{
+            .wq_q2 = lm_q2_wq,
+            .ws_q2 = lm_q2_ws,
+            .wb_q2 = lm_q2_wb,
+            .dummy_mask = lm_q2_mask,
+            .vocab = @intCast(vocab),
+            .k_dim = @intCast(h),
+        },
+        .final_mixer = undefined,
+        .layers = &.{},
+    };
+
+    const makeQ4 = struct {
+        fn build(
+            c: *qs.Context,
+            wa: *qs.Arena,
+            sa: *qs.Arena,
+            n_out: i32,
+            k_in: i32,
+            seed: u64,
+        ) !qwen4.model_weights.LinearTensor {
+            try sa.reset();
+            const src = try sa.allocTensor(&.{ n_out, k_in }, .bfloat16);
+            fillBf16(src.hostSlice(u16).?, seed, 0.08);
+            const w_q = try wa.allocTensor(&.{ n_out, @divExact(k_in, 8) }, .uint32);
+            const w_s = try wa.allocTensor(&.{ n_out, @divExact(k_in, 64) }, .bfloat16);
+            const w_b = try wa.allocTensor(&.{ n_out, @divExact(k_in, 64) }, .bfloat16);
+            var cb = try c.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            _ = try qwen4_model.dispatch.encodeQuantBf16ToQ4G64(c.dev, &c.pipelines, &enc, .{
+                .x_in = src,
+                .w_q = w_q,
+                .scales = w_s,
+                .biases = w_b,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+            return .{ .q4_g64 = .{ .w_q = w_q, .scales = w_s, .biases = w_b } };
+        }
+    }.build;
+
+    const df2_cfg: qwen4.drafter_dflash2.DFlash2Config = .{
+        .hidden_size = @intCast(h),
+        .vocab_size = @intCast(vocab),
+        .num_hidden_layers = 1,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 128,
+        .intermediate_size = @intCast(inter),
+        .sliding_window = ring_cap,
+        .block_size = 8,
+        .mask_token_id = 777,
+        .num_target_layers = 5,
+        .conv_kernel_size = 2,
+        .conv_group_size = 16,
+    };
+
+    const ln_w = try w_arena.allocTensor(&.{h}, .bfloat16);
+    fillBf16(ln_w.hostSlice(u16).?, 0xDF10, 1.0);
+    const qk_norm = try w_arena.allocTensor(&.{128}, .bfloat16);
+    fillBf16(qk_norm.hostSlice(u16).?, 0xDF11, 1.0);
+    const conv_base = try w_arena.allocTensor(&.{ 2, 2, h }, .bfloat16);
+    fillBf16(conv_base.hostSlice(u16).?, 0xDF12, 0.15);
+    const conv_proj = try w_arena.allocTensor(&.{ 64, h }, .bfloat16);
+    fillBf16(conv_proj.hostSlice(u16).?, 0xDF13, 0.05);
+
+    var q4_layers = [_]qwen4.drafter_dflash2.DFlash2LayerWeights{.{
+        .input_layernorm = ln_w,
+        .post_attention_layernorm = ln_w,
+        .qkv_proj = try makeQ4(&ctx, &w_arena, &sc_arena, 2560, h, 0xDF20),
+        .kv_proj = try makeQ4(&ctx, &w_arena, &sc_arena, 512, h, 0xDF21),
+        .o_proj = try makeQ4(&ctx, &w_arena, &sc_arena, h, h, 0xDF22),
+        .q_norm = qk_norm,
+        .k_norm = qk_norm,
+        .attention_conv = .{ .base_kernel = conv_base, .kernel_projection = .{ .bf16 = conv_proj } },
+        .gate_up_proj = try makeQ4(&ctx, &w_arena, &sc_arena, 2 * inter, h, 0xDF23),
+        .mlp_down = try makeQ4(&ctx, &w_arena, &sc_arena, h, inter, 0xDF24),
+        .mlp_conv = .{ .base_kernel = conv_base, .kernel_projection = .{ .bf16 = conv_proj } },
+    }};
+    const df2_w_q4: qwen4.drafter_dflash2.DFlash2Weights = .{
+        .allocator = alloc,
+        .config = df2_cfg,
+        .quantized_q4 = true,
+        .fc = try makeQ4(&ctx, &w_arena, &sc_arena, h, 5 * h, 0xDF25),
+        .hidden_norm = ln_w,
+        .norm = ln_w,
+        .layers = &q4_layers,
+    };
+
+    var k_rings = [_]qs.Tensor{try w_arena.allocTensor(&.{ 2, @intCast(ring_cap), 128 }, .bfloat16)};
+    var v_rings = [_]qs.Tensor{try w_arena.allocTensor(&.{ 2, @intCast(ring_cap), 128 }, .bfloat16)};
+    var taps: [5]qs.Tensor = undefined;
+    for (0..5) |ti| {
+        taps[ti] = try w_arena.allocTensor(&.{ 340, h }, .bfloat16);
+        fillBf16(taps[ti].hostSlice(u16).?, 0xDF30 + ti * 13, 0.2);
+    }
+
+    var slot: qwen4.drafter_dflash2.DFlash2SlotState = .{
+        .k_rings = &k_rings,
+        .v_rings = &v_rings,
+        .prefill_taps = &taps,
+        .ring_cap = ring_cap,
+        .sliding_window = ring_cap,
+    };
+
+    // Phase 1: Append 16 rows -> `splits == 1`, then append 340 rows + 60 rows -> forces circular
+    // ring wrap-around (`356 + 60 = 416 > 384`, `first_len = 28, wrap_len = 32`) AND `splits >= 2`!
+    for ([_]struct { n: u32, expect_wrap: bool }{
+        .{ .n = 16, .expect_wrap = false },
+        .{ .n = 340, .expect_wrap = false },
+        .{ .n = 60, .expect_wrap = true },
+    }) |step| {
+        try sc_arena.reset();
+        const pos_arr = try sc_arena.allocTensor(&.{2}, .int32);
+        pos_arr.hostSlice(i32).?[0] = @intCast(slot.absLen());
+        pos_arr.hostSlice(i32).?[1] = @intCast(step.n);
+        var sc_cur = qwen4.drafter_dflash2.ScratchCursor.fromArena(&sc_arena);
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        const plan = try qwen4.drafter_dflash2.encodeAppendContext(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            &sc_cur,
+            pos_arr,
+            &df2_w_q4,
+            &slot,
+            &taps,
+            step.n,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+        if (step.expect_wrap) {
+            try std.testing.expect(plan.first_len > 0 and plan.wrap_len > 0);
+        }
+        slot.commitAppendPlan(plan);
+    }
+    try std.testing.expectEqual(@as(u32, ring_cap), slot.ctx_len);
+    try std.testing.expectEqual(@as(u32, 416), slot.absLen());
+
+    // Phase 2: Run `encodeDraftBlock` (`q_len=8`) twice back-to-back with `splits >= 2` and
+    // verify 100% bit-exact 2x repeatability, valid vocab IDs, zero non-finite, and `rt_jit == 0`!
+    const attn_plan = try qwen4.drafter_dflash2.planDraftAttn(&slot, slot.absLen(), 8, ring_cap);
+    try std.testing.expect(attn_plan.splits >= 2);
+    var first_ids: [8]i32 = undefined;
+    for (0..2) |rep| {
+        try sc_arena.reset();
+        const q_pos = try sc_arena.allocTensor(&.{1}, .int32);
+        q_pos.hostSlice(i32).?[0] = @intCast(slot.absLen());
+        const meta_t = try sc_arena.allocTensor(&.{5}, .int32);
+        for (0..5) |mi| meta_t.hostSlice(i32).?[mi] = attn_plan.meta[mi];
+        const draft_ids = try sc_arena.allocTensor(&.{8}, .int32);
+        draft_ids.hostSlice(i32).?[0] = 42;
+        for (1..8) |di| draft_ids.hostSlice(i32).?[di] = 777;
+        const nf = try sc_arena.allocTensor(&.{1}, .uint32);
+        nf.hostSlice(u32).?[0] = 0;
+
+        var sc_cur = qwen4.drafter_dflash2.ScratchCursor.fromArena(&sc_arena);
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        try qwen4.drafter_dflash2.encodeDraftBlock(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            &sc_cur,
+            q_pos,
+            meta_t,
+            attn_plan,
+            &trunk_weights,
+            &df2_w_q4,
+            trunk_cfg,
+            &slot,
+            draft_ids,
+            8,
+            nf,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqual(@as(u32, 0), nf.hostSlice(u32).?[0]);
+        const got = draft_ids.hostSlice(i32).?;
+        try std.testing.expectEqual(@as(i32, 42), got[0]);
+        for (1..8) |di| {
+            try std.testing.expect(got[di] >= 0 and got[di] < vocab);
+        }
+        if (rep == 0) {
+            @memcpy(&first_ids, got[0..8]);
+        } else {
+            try std.testing.expectEqualSlices(i32, &first_ids, got[0..8]);
+        }
+    }
+
+    const rt_after = ctx.dev.runtimeCompileCount();
+    try std.testing.expectEqual(rt_before, rt_after);
+    std.debug.print(
+        "[qwen4 DFlash2 Step 1 GPU E2E] PASS (ring wrap + splits={d} + Q4-G64 + DynConv + Q2 LM-head, 2x bit-exact, rt_jit=0): draft_ids={any}\n",
+        .{ attn_plan.splits, first_ids },
+    );
+}

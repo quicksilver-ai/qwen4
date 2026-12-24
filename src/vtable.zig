@@ -575,6 +575,20 @@ fn cVerifyStep(
     return Verdict.ok;
 }
 
+/// Active speculative drafter kind (`.dflash2`, `.mtp`, or `null` when drafting is off).
+pub fn activeDrafterKind(model: *anyopaque) ?@import("shared/spec_decode.zig").DrafterKind {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const gpu = if (h.gpu) |*g| g else return null;
+    return gpu.activeDrafterKind();
+}
+
+/// Returns `quickdraft.DFlash2Config` when DFlash2 is the active drafter on `model`.
+pub fn dflash2QuickDraftConfig(model: *anyopaque) ?@import("shared/spec_decode.zig").quickdraft.DFlash2Config {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const gpu = if (h.gpu) |*g| g else return null;
+    return gpu.dflash2QuickDraftConfig();
+}
+
 /// 1-CB chained greedy speculative round (`draft_chain -> tree_verify -> GPU argmax+finite`).
 /// Strictly READ-ONLY on live slot state; caller follows with `commitSpeculative`.
 pub fn runGreedySpeculativeRound(

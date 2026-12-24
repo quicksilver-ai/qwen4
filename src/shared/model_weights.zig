@@ -1072,17 +1072,17 @@ fn loadHcBlock(
     };
 }
 
-const PendingMtpQ4Sink = struct {
-    jobs: *[16]PendingMtpQ4Job,
+pub const PendingMtpQ4Sink = struct {
+    jobs: []PendingMtpQ4Job,
     len: *u32,
 
-    fn append(self: PendingMtpQ4Sink, job: PendingMtpQ4Job) void {
+    pub fn append(self: PendingMtpQ4Sink, job: PendingMtpQ4Job) void {
         std.debug.assert(self.len.* < self.jobs.len);
         self.jobs[self.len.*] = job;
         self.len.* += 1;
     }
 
-    fn hasSpace(self: PendingMtpQ4Sink, need: u32) bool {
+    pub fn hasSpace(self: PendingMtpQ4Sink, need: u32) bool {
         return self.len.* + need <= self.jobs.len;
     }
 };
@@ -1140,7 +1140,7 @@ pub fn loadLinearTensorOptQ4(
 /// allocates ONE contiguous `(w_q, scales, biases)` triplet in `weights_arena`, slices out the `N`
 /// constituent row views via `advanceBytes`, and appends `N` `PendingMtpQ4Job` entries pointing at
 /// the row slices so raw BF16 bytes never occupy `weights_arena`.
-fn tryLoadJoinedBf16OptQ4Group(
+pub fn tryLoadJoinedBf16OptQ4Group(
     comptime N: usize,
     sink: *WeightSink,
     idx: *const ckpt.CheckpointIndex,

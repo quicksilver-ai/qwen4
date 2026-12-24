@@ -36,6 +36,7 @@ const ple_hash = @import("ple_hash.zig");
 const quickweights = @import("quickweights.zig");
 const spec_decode = @import("spec_decode.zig");
 const drafter_mtp = @import("drafter_mtp.zig");
+const drafter_dflash2 = @import("drafter_dflash2.zig");
 
 pub const CapturedKernel = struct {
     source: []const u8,
@@ -1542,6 +1543,198 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 _ = try ctx.pipelines.getOrCompileBundle(ctx.dev, b);
             }
 
+            // Drive REAL `drafter_dflash2.encodeAppendContext` + `drafter_dflash2.encodeDraftBlock`
+            // across BOTH Q4-G64 (default `MLX_SERVE_QWEN4_DFLASH2_BITS=4`) and BF16 (`BITS=16`),
+            // `n_rows = 1, 2, 4, 8, 64, 512, 2048` (with ring wrap-around), `q_len = 2..8`,
+            // `splits == 1` & `splits >= 2`, DynConv on & off, and Q2 LM-head on & off so
+            // `qs.ops.concatAxis` (5-way axis=1), `fc` (`K=10240`), `kernel_projection` (`N=64`),
+            // `gate_up_proj` (`N=12288`), `mlp_down` (`K=6144`), and Q2 greedy (`M=1..7`) are ALL
+            // AOT-captured into the single `.metallib` (`rt_jit == 0`!).
+            {
+                var df2_arena = try ctx.createArena(512 * 1024 * 1024);
+                defer df2_arena.deinit();
+                const df2_cfg: drafter_dflash2.DFlash2Config = .{
+                    .hidden_size = 2048,
+                    .vocab_size = cfg.vocab_size,
+                    .num_hidden_layers = 1,
+                    .num_attention_heads = 16,
+                    .num_key_value_heads = 2,
+                    .head_dim = 128,
+                    .intermediate_size = 6144,
+                    .sliding_window = 2048,
+                    .block_size = 8,
+                    .mask_token_id = 248077,
+                    .num_target_layers = 5,
+                    .conv_kernel_size = 2,
+                    .conv_group_size = 16,
+                };
+                const df2_ring_cap: u32 = 2048;
+                var df2_k_rings = [_]qs.Tensor{try df2_arena.allocTensor(&.{ 2, @intCast(df2_ring_cap), 128 }, .bfloat16)};
+                var df2_v_rings = [_]qs.Tensor{try df2_arena.allocTensor(&.{ 2, @intCast(df2_ring_cap), 128 }, .bfloat16)};
+                var df2_taps: [5]qs.Tensor = undefined;
+                for (0..5) |ti| {
+                    df2_taps[ti] = try df2_arena.allocTensor(&.{ 2048, 2048 }, .bfloat16);
+                }
+                const df2_conv_base = try df2_arena.allocTensor(&.{ 2, 2, 2048 }, .bfloat16);
+                const df2_conv_proj: model_weights.LinearTensor = .{ .bf16 = try df2_arena.allocTensor(&.{ 64, 2048 }, .bfloat16) };
+                const df2_ln = try df2_arena.allocTensor(&.{2048}, .bfloat16);
+                const df2_qk_norm = try df2_arena.allocTensor(&.{128}, .bfloat16);
+                const df2_pos2 = try df2_arena.allocTensor(&.{2}, .int32);
+                const df2_qpos = try df2_arena.allocTensor(&.{1}, .int32);
+                const df2_meta5 = try df2_arena.allocTensor(&.{5}, .int32);
+                const df2_ids8 = try df2_arena.allocTensor(&.{8}, .int32);
+                const df2_nf = try df2_arena.allocTensor(&.{1}, .uint32);
+
+                const df2_q4_layer: drafter_dflash2.DFlash2LayerWeights = .{
+                    .input_layernorm = df2_ln,
+                    .post_attention_layernorm = df2_ln,
+                    .qkv_proj = try allocQ4G64Linear(&df2_arena, 2560, 2048),
+                    .kv_proj = try allocQ4G64Linear(&df2_arena, 512, 2048),
+                    .o_proj = try allocQ4G64Linear(&df2_arena, 2048, 2048),
+                    .q_norm = df2_qk_norm,
+                    .k_norm = df2_qk_norm,
+                    .attention_conv = .{ .base_kernel = df2_conv_base, .kernel_projection = df2_conv_proj },
+                    .gate_up_proj = try allocQ4G64Linear(&df2_arena, 12288, 2048),
+                    .mlp_down = try allocQ4G64Linear(&df2_arena, 2048, 6144),
+                    .mlp_conv = .{ .base_kernel = df2_conv_base, .kernel_projection = df2_conv_proj },
+                };
+                const df2_bf16_layer: drafter_dflash2.DFlash2LayerWeights = .{
+                    .input_layernorm = df2_ln,
+                    .post_attention_layernorm = df2_ln,
+                    .qkv_proj = .{ .bf16 = try df2_arena.allocTensor(&.{ 2560, 2048 }, .bfloat16) },
+                    .kv_proj = .{ .bf16 = try df2_arena.allocTensor(&.{ 512, 2048 }, .bfloat16) },
+                    .o_proj = .{ .bf16 = try df2_arena.allocTensor(&.{ 2048, 2048 }, .bfloat16) },
+                    .q_norm = df2_qk_norm,
+                    .k_norm = df2_qk_norm,
+                    .attention_conv = null,
+                    .gate_up_proj = .{ .bf16 = try df2_arena.allocTensor(&.{ 12288, 2048 }, .bfloat16) },
+                    .mlp_down = .{ .bf16 = try df2_arena.allocTensor(&.{ 2048, 6144 }, .bfloat16) },
+                    .mlp_conv = null,
+                };
+                var df2_layers_q4 = [_]drafter_dflash2.DFlash2LayerWeights{df2_q4_layer};
+                var df2_layers_bf16 = [_]drafter_dflash2.DFlash2LayerWeights{df2_bf16_layer};
+                const df2_w_q4: drafter_dflash2.DFlash2Weights = .{
+                    .allocator = allocator,
+                    .config = df2_cfg,
+                    .quantized_q4 = true,
+                    .fc = try allocQ4G64Linear(&df2_arena, 2048, 10240),
+                    .hidden_norm = df2_ln,
+                    .norm = df2_ln,
+                    .layers = &df2_layers_q4,
+                };
+                const df2_w_bf16: drafter_dflash2.DFlash2Weights = .{
+                    .allocator = allocator,
+                    .config = df2_cfg,
+                    .quantized_q4 = false,
+                    .fc = .{ .bf16 = try df2_arena.allocTensor(&.{ 2048, 10240 }, .bfloat16) },
+                    .hidden_norm = df2_ln,
+                    .norm = df2_ln,
+                    .layers = &df2_layers_bf16,
+                };
+
+                const df2_lm_q2: ?model_weights.LmHeadQ2 = if (weights.lm_head == .hint8) .{
+                    .wq_q2 = try df2_arena.allocTensor(&.{ @intCast(cfg.vocab_size), 512 }, .uint8),
+                    .ws_q2 = try df2_arena.allocTensor(&.{ @intCast(cfg.vocab_size), 32 }, .float16),
+                    .wb_q2 = try df2_arena.allocTensor(&.{ @intCast(cfg.vocab_size), 32 }, .float16),
+                    .dummy_mask = try df2_arena.allocTensor(&.{1}, .uint8),
+                    .vocab = cfg.vocab_size,
+                    .k_dim = 2048,
+                } else null;
+
+                for ([_]*const drafter_dflash2.DFlash2Weights{ &df2_w_q4, &df2_w_bf16 }) |dw| {
+                    var df2_slot: drafter_dflash2.DFlash2SlotState = .{
+                        .k_rings = &df2_k_rings,
+                        .v_rings = &df2_v_rings,
+                        .prefill_taps = &df2_taps,
+                        .ring_cap = df2_ring_cap,
+                        .sliding_window = df2_cfg.sliding_window,
+                    };
+                    // 1. Capture `encodeAppendContext` across decode-commit & prefill widths + wrap-around.
+                    for ([_]struct { n: u32, start_ctx: u32 }{
+                        .{ .n = 1, .start_ctx = 0 },
+                        .{ .n = 2, .start_ctx = 1 },
+                        .{ .n = 4, .start_ctx = 3 },
+                        .{ .n = 8, .start_ctx = 7 },
+                        .{ .n = 64, .start_ctx = 15 },
+                        .{ .n = 512, .start_ctx = 100 },
+                        .{ .n = 2048, .start_ctx = 0 },
+                        .{ .n = 8, .start_ctx = 2044 }, // forces ring wrap (`first_len=4, wrap_len=4`)
+                    }) |ac| {
+                        df2_slot.head = 0;
+                        df2_slot.ctx_len = ac.start_ctx;
+                        df2_slot.base_pos = 0;
+                        try sc_arena.reset();
+                        var df2_sc = drafter_dflash2.ScratchCursor.fromArena(&sc_arena);
+                        var df2_cb = try ctx.beginCommandBuffer(false);
+                        errdefer df2_cb.release();
+                        var df2_enc = try df2_cb.beginComputeConcurrent();
+                        _ = drafter_dflash2.encodeAppendContext(
+                            ctx.dev,
+                            &ctx.pipelines,
+                            &df2_enc,
+                            &df2_sc,
+                            df2_pos2,
+                            dw,
+                            &df2_slot,
+                            &df2_taps,
+                            ac.n,
+                        ) catch |err| {
+                            std.debug.print("served_capture: DFlash2 encodeAppendContext (q4={} n={d} start_ctx={d}) failed: {s}\n", .{ dw.quantized_q4, ac.n, ac.start_ctx, @errorName(err) });
+                            return err;
+                        };
+                        df2_enc.end();
+                        _ = try df2_cb.commitAndWait();
+                    }
+
+                    // 2. Capture `encodeDraftBlock` for `q_len = 2..8` (`splits=1` & `splits>=2`, Q2 on & off).
+                    const saved_q2 = weights.lm_head_q2;
+                    defer weights.lm_head_q2 = saved_q2;
+                    for ([_]struct { q_len: u32, ctx_len: u32, use_q2: bool }{
+                        .{ .q_len = 2, .ctx_len = 16, .use_q2 = true },
+                        .{ .q_len = 3, .ctx_len = 16, .use_q2 = true },
+                        .{ .q_len = 4, .ctx_len = 16, .use_q2 = true },
+                        .{ .q_len = 5, .ctx_len = 16, .use_q2 = true },
+                        .{ .q_len = 6, .ctx_len = 16, .use_q2 = true },
+                        .{ .q_len = 7, .ctx_len = 16, .use_q2 = true },
+                        .{ .q_len = 8, .ctx_len = 16, .use_q2 = true },
+                        .{ .q_len = 8, .ctx_len = 2048, .use_q2 = true },
+                        .{ .q_len = 8, .ctx_len = 16, .use_q2 = false },
+                    }) |dc| {
+                        weights.lm_head_q2 = if (dc.use_q2) df2_lm_q2 else null;
+                        df2_slot.head = 0;
+                        df2_slot.ctx_len = dc.ctx_len;
+                        df2_slot.base_pos = 0;
+                        const attn_plan = try drafter_dflash2.planDraftAttn(&df2_slot, dc.ctx_len, dc.q_len, df2_cfg.sliding_window);
+                        try sc_arena.reset();
+                        var df2_sc = drafter_dflash2.ScratchCursor.fromArena(&sc_arena);
+                        var df2_cb = try ctx.beginCommandBuffer(false);
+                        errdefer df2_cb.release();
+                        var df2_enc = try df2_cb.beginComputeConcurrent();
+                        drafter_dflash2.encodeDraftBlock(
+                            ctx.dev,
+                            &ctx.pipelines,
+                            &df2_enc,
+                            &df2_sc,
+                            df2_qpos,
+                            df2_meta5,
+                            attn_plan,
+                            &weights,
+                            dw,
+                            cfg,
+                            &df2_slot,
+                            df2_ids8,
+                            dc.q_len,
+                            df2_nf,
+                        ) catch |err| {
+                            std.debug.print("served_capture: DFlash2 encodeDraftBlock (q4={} q_len={d} ctx={d} q2={}) failed: {s}\n", .{ dw.quantized_q4, dc.q_len, dc.ctx_len, dc.use_q2, @errorName(err) });
+                            return err;
+                        };
+                        df2_enc.end();
+                        _ = try df2_cb.commitAndWait();
+                    }
+                }
+            }
+
             weights.mtp = null;
         }
     }
@@ -1597,6 +1790,8 @@ pub fn warmServedPipelines(
     if (comptime builtin.os.tag != .macos) return 0;
     _ = std.c.pthread_mutex_lock(&g_state_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_state_mu);
+    forward_dataflow.setFallbackDebugModeForTest(.off);
+    defer forward_dataflow.setFallbackDebugModeForTest(null);
 
     var state: CaptureState = .{
         .allocator = allocator,

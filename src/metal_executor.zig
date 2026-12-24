@@ -34,6 +34,7 @@ const quickweights = @import("shared/quickweights.zig");
 const spec_tree = @import("shared/spec_tree.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const drafter_mtp = @import("shared/drafter_mtp.zig");
+const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
 const served_capture = @import("shared/served_capture.zig");
 pub const served_aot = @import("qwen4_served_metallib");
 
@@ -75,7 +76,7 @@ pub fn registerServedMetallib(dev: qs.Device) qs.Error!void {
 
 pub const SlotGpuState = forward_dataflow.SlotDataflowState;
 
-pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadModelError || forward_dataflow.DataflowError || drafter_mtp.MtpError || error{
+pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadModelError || forward_dataflow.DataflowError || drafter_mtp.MtpError || drafter_dflash2.DFlash2Error || error{
     MetalNaxUnavailable,
     InvalidSlot,
     InvalidTokenSpan,
@@ -117,6 +118,13 @@ pub const SlotStateSpec = struct {
     ple_c_tot: u32,
     vocab_size: u32,
     has_mtp: bool = false,
+    has_dflash2: bool = false,
+    df2_layers: u32 = 0,
+    df2_hkv: u32 = 2,
+    df2_head_dim: u32 = 128,
+    df2_ring_cap: u32 = 0,
+    df2_sliding_window: u32 = 0,
+    df2_num_taps: u32 = 0,
     hc_count: u32 = 4,
     hidden_size: u32 = 2048,
 };
@@ -241,7 +249,7 @@ fn buildSlotStatesWithSink(
         var verify_cap_opt: ?spec_decode.VerifyCaptureState = null;
         var mtp_st_opt: ?spec_decode.MtpSlotState = null;
         errdefer if (verify_cap_opt) |*vc| vc.deinitSlices(allocator);
-        if (spec.has_mtp) {
+        if (spec.has_mtp or spec.has_dflash2) {
             const vmax: i32 = @intCast(spec_decode.MAX_VERIFY_TOKENS);
             const dmax: i32 = @intCast(spec_decode.MAX_DRAFT_TOKENS);
             const kh: i32 = @intCast(@max(spec.hc_count, 1) * spec.hidden_size);
@@ -279,7 +287,7 @@ fn buildSlotStatesWithSink(
                 null;
             const vh_stream = try sink.allocTensor(&.{ vmax, kh }, .bfloat16);
 
-            verify_cap_opt = .{
+            var vc_val: spec_decode.VerifyCaptureState = .{
                 .max_verify = spec_decode.MAX_VERIFY_TOKENS,
                 .gdn_pk = gdn_pk,
                 .gdn_pv = gdn_pv,
@@ -292,27 +300,37 @@ fn buildSlotStatesWithSink(
                 .verify_h_stream = vh_stream,
                 .has_verify_h_stream = true,
             };
+            if (spec.has_dflash2 and spec.df2_num_taps > 0) {
+                const n_taps = @min(@as(usize, spec.df2_num_taps), spec_decode.MAX_DFLASH2_TAPS);
+                for (0..n_taps) |ti| {
+                    vc_val.dflash2_taps[ti] = try sink.allocTensor(&.{ vmax, @intCast(spec.hidden_size) }, .bfloat16);
+                }
+                vc_val.dflash2_num_taps = n_taps;
+            }
+            verify_cap_opt = vc_val;
 
-            const mk = try sink.allocTensor(&.{ 1, @intCast(spec.num_key_value_heads), @intCast(spec.kv_cap), @intCast(spec.head_dim) }, .bfloat16);
-            const mv = try sink.allocTensor(&.{ 1, @intCast(spec.num_key_value_heads), @intCast(spec.kv_cap), @intCast(spec.head_dim) }, .bfloat16);
-            const mpool = try sink.allocTensor(&.{ @intCast(spec.qsa_pool_blocks), @intCast(spec.qsa_hd) }, .bfloat16);
-            const mtail = try sink.allocTensor(&.{ @intCast(spec.qsa_blk_sz), @intCast(spec.qsa_hd) }, .bfloat16);
-            const mlast = try sink.allocTensor(&.{ 1, kh }, .bfloat16);
-            const mdk = try sink.allocTensor(&.{ 1, @intCast(spec.num_key_value_heads), dmax, @intCast(spec.head_dim) }, .bfloat16);
-            const mdv = try sink.allocTensor(&.{ 1, @intCast(spec.num_key_value_heads), dmax, @intCast(spec.head_dim) }, .bfloat16);
-            const mdkr = try sink.allocTensor(&.{ dmax, @intCast(spec.qsa_hd) }, .bfloat16);
-            const mdst = try sink.allocTensor(&.{ 1, kh }, .bfloat16);
-            mtp_st_opt = .{
-                .k_cache = mk,
-                .v_cache = mv,
-                .qsa_k_pool = mpool,
-                .qsa_k_raw_tail = mtail,
-                .last_stream = mlast,
-                .draft_k = mdk,
-                .draft_v = mdv,
-                .draft_kraw = mdkr,
-                .draft_stream = mdst,
-            };
+            if (spec.has_mtp) {
+                const mk = try sink.allocTensor(&.{ 1, @intCast(spec.num_key_value_heads), @intCast(spec.kv_cap), @intCast(spec.head_dim) }, .bfloat16);
+                const mv = try sink.allocTensor(&.{ 1, @intCast(spec.num_key_value_heads), @intCast(spec.kv_cap), @intCast(spec.head_dim) }, .bfloat16);
+                const mpool = try sink.allocTensor(&.{ @intCast(spec.qsa_pool_blocks), @intCast(spec.qsa_hd) }, .bfloat16);
+                const mtail = try sink.allocTensor(&.{ @intCast(spec.qsa_blk_sz), @intCast(spec.qsa_hd) }, .bfloat16);
+                const mlast = try sink.allocTensor(&.{ 1, kh }, .bfloat16);
+                const mdk = try sink.allocTensor(&.{ 1, @intCast(spec.num_key_value_heads), dmax, @intCast(spec.head_dim) }, .bfloat16);
+                const mdv = try sink.allocTensor(&.{ 1, @intCast(spec.num_key_value_heads), dmax, @intCast(spec.head_dim) }, .bfloat16);
+                const mdkr = try sink.allocTensor(&.{ dmax, @intCast(spec.qsa_hd) }, .bfloat16);
+                const mdst = try sink.allocTensor(&.{ 1, kh }, .bfloat16);
+                mtp_st_opt = .{
+                    .k_cache = mk,
+                    .v_cache = mv,
+                    .qsa_k_pool = mpool,
+                    .qsa_k_raw_tail = mtail,
+                    .last_stream = mlast,
+                    .draft_k = mdk,
+                    .draft_v = mdv,
+                    .draft_kraw = mdkr,
+                    .draft_stream = mdst,
+                };
+            }
         }
 
         slot_states[si] = .{
@@ -342,6 +360,45 @@ fn buildSlotStatesWithSink(
     return slot_states;
 }
 
+fn buildDFlash2SlotsWithSink(
+    allocator: Allocator,
+    sink: *StateArenaSink,
+    spec: SlotStateSpec,
+) ExecutorError![]drafter_dflash2.DFlash2SlotState {
+    if (!spec.has_dflash2 or spec.df2_layers == 0) return &.{};
+    const out = try allocator.alloc(drafter_dflash2.DFlash2SlotState, spec.max_concurrent);
+    var built: usize = 0;
+    errdefer {
+        for (out[0..built]) |*s| s.deinitSlices(allocator);
+        allocator.free(out);
+    }
+    for (0..spec.max_concurrent) |si| {
+        const k_rings = try allocator.alloc(qs.Tensor, spec.df2_layers);
+        errdefer allocator.free(k_rings);
+        const v_rings = try allocator.alloc(qs.Tensor, spec.df2_layers);
+        errdefer allocator.free(v_rings);
+        const prefill_taps = try allocator.alloc(qs.Tensor, spec.df2_num_taps);
+        errdefer allocator.free(prefill_taps);
+
+        for (0..spec.df2_layers) |li| {
+            k_rings[li] = try sink.allocTensor(&.{ @intCast(spec.df2_hkv), @intCast(spec.df2_ring_cap), @intCast(spec.df2_head_dim) }, .bfloat16);
+            v_rings[li] = try sink.allocTensor(&.{ @intCast(spec.df2_hkv), @intCast(spec.df2_ring_cap), @intCast(spec.df2_head_dim) }, .bfloat16);
+        }
+        for (0..spec.df2_num_taps) |ti| {
+            prefill_taps[ti] = try sink.allocTensor(&.{ @intCast(spec.df2_sliding_window), @intCast(spec.hidden_size) }, .bfloat16);
+        }
+        out[si] = .{
+            .k_rings = k_rings,
+            .v_rings = v_rings,
+            .prefill_taps = prefill_taps,
+            .ring_cap = spec.df2_ring_cap,
+            .sliding_window = spec.df2_sliding_window,
+        };
+        built = si + 1;
+    }
+    return out;
+}
+
 /// Computes the exact byte size required in `state_arena` from the same single-owner
 /// allocator loop as `buildSlotStatesWithSink`. Guaranteed byte-for-byte lockstep.
 pub fn planStateArenaBytes(allocator: Allocator, spec: SlotStateSpec) ExecutorError!u64 {
@@ -350,6 +407,11 @@ pub fn planStateArenaBytes(allocator: Allocator, spec: SlotStateSpec) ExecutorEr
     defer {
         for (planned) |*sl| freeSlotStateSlices(allocator, sl);
         allocator.free(planned);
+    }
+    const planned_df2 = try buildDFlash2SlotsWithSink(allocator, &sink, spec);
+    defer {
+        for (planned_df2) |*s| s.deinitSlices(allocator);
+        if (planned_df2.len > 0) allocator.free(planned_df2);
     }
     return sink.plan;
 }
@@ -541,6 +603,10 @@ pub const MetalExecutor = struct {
     state_arena: qs.Arena,
     scratch_arena: qs.Arena,
     weights: model_weights.LoadedQwen4Weights,
+    dflash2: ?drafter_dflash2.DFlash2Weights = null,
+    dflash2_slots: []drafter_dflash2.DFlash2SlotState = &.{},
+    dflash2_tap_mode: spec_decode.DFlash2TapMode = .attn_mix,
+    dflash2_layer_shift: i32 = 1,
     slot_states: []SlotGpuState,
     last_receipt: ?gpu_step.StepReceipt = null,
     last_runtime_compile_count: u64 = 0,
@@ -760,6 +826,21 @@ pub const MetalExecutor = struct {
         const ple_c_tot: u32 = @max(cfg.hc_count, 1) * cfg.hidden_size;
         const use_gdn_pingpong = active_route == .hint8 and gdn_hv == 32 and gdn_dk == 128;
         const conv_hist: i32 = @intCast(@max(gdn_conv_k -| 1, 1));
+        const df2_tap_mode = spec_decode.DFlash2TapMode.fromEnv();
+        const df2_layer_shift = spec_decode.DFlash2TapMode.layerShiftFromEnv();
+        const df2_path_opt = drafter_dflash2.configuredPath();
+        var df2_cfg_opt: ?drafter_dflash2.DFlash2Config = null;
+        if (df2_path_opt) |df2_dir| {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            var d = std.Io.Dir.cwd().openDir(io, df2_dir, .{}) catch return error.DFlash2DirNotFound;
+            defer d.close(io);
+            const cbytes = d.readFileAlloc(io, "config.json", allocator, .limited(1 << 20)) catch return error.DFlash2ConfigNotFound;
+            defer allocator.free(cbytes);
+            const dcfg = try drafter_dflash2.DFlash2Config.parseFromJson(allocator, cbytes);
+            try dcfg.validateTrunkLayers(cfg.num_hidden_layers, df2_layer_shift);
+            df2_cfg_opt = dcfg;
+        }
+        const has_dflash2 = df2_cfg_opt != null;
         const state_spec: SlotStateSpec = .{
             .max_concurrent = max_concurrent,
             .gdn_layers = budget.gdn_layers,
@@ -781,7 +862,14 @@ pub const MetalExecutor = struct {
             .ple_state_len = ple_state_len,
             .ple_c_tot = ple_c_tot,
             .vocab_size = cfg.vocab_size,
-            .has_mtp = weights.mtp != null and configuredMtpDepth() > 0,
+            .has_mtp = !has_dflash2 and weights.mtp != null and configuredMtpDepth() > 0,
+            .has_dflash2 = has_dflash2,
+            .df2_layers = if (df2_cfg_opt) |dc| dc.num_hidden_layers else 0,
+            .df2_hkv = if (df2_cfg_opt) |dc| dc.num_key_value_heads else 2,
+            .df2_head_dim = if (df2_cfg_opt) |dc| dc.head_dim else 128,
+            .df2_ring_cap = if (df2_cfg_opt) |dc| dc.sliding_window else 0,
+            .df2_sliding_window = if (df2_cfg_opt) |dc| dc.sliding_window else 0,
+            .df2_num_taps = if (df2_cfg_opt) |dc| @intCast(dc.num_target_layers) else 0,
             .hc_count = cfg.hc_count,
             .hidden_size = cfg.hidden_size,
         };
@@ -868,18 +956,29 @@ pub const MetalExecutor = struct {
         try executePendingMtpQ4Jobs(&ctx, &scratch_arena, &idx, &weights);
         try executeLmHeadQ2Quant(&ctx, &weights);
 
+        var dflash2_opt: ?drafter_dflash2.DFlash2Weights = if (df2_path_opt) |df2_dir|
+            try drafter_dflash2.loadFromDir(allocator, &ctx, &scratch_arena, df2_dir, active_route, drafter_dflash2.configuredQ4())
+        else
+            null;
+        errdefer if (dflash2_opt) |*dw| dw.deinit();
+
         var state_sink: StateArenaSink = .{ .load = &state_arena };
         const slot_states = try buildSlotStatesWithSink(allocator, &state_sink, state_spec);
         errdefer {
             for (slot_states) |*sl| freeSlotStateSlices(allocator, sl);
             allocator.free(slot_states);
         }
+        const dflash2_slots = try buildDFlash2SlotsWithSink(allocator, &state_sink, state_spec);
+        errdefer {
+            for (dflash2_slots) |*ds| ds.deinitSlices(allocator);
+            if (dflash2_slots.len > 0) allocator.free(dflash2_slots);
+        }
 
         // Load-time GPU prefault + residency flush AFTER every arena exists (`weights_arena`,
-        // optional `ple_arena`, `state_arena`, `scratch_arena`).
+        // optional `ple_arena`, optional `dflash2.arena`, `state_arena`, `scratch_arena`).
         //   1. Read-only 1-word-per-16KiB-page GPU touch across `weights_arena`, `ple_arena`,
-        //      and `state_arena` maps all resident GPU page-table entries (`IOPT`) at load.
-        //   2. GPU `fillU32(..., 0)` across `scratch_arena` + KV/QSA caches faults all demand-zero
+        //      `dflash2.arena`, and `state_arena` maps all resident GPU page-table entries (`IOPT`) at load.
+        //   2. GPU `fillU32(..., 0)` across `scratch_arena` + KV/QSA/DFlash2 caches faults all demand-zero
         //      pages and overwrites the tiny prefault sink.
         //   3. Single `commitAndWait()` flushes `MTLResidencySet` (`st->dirty = 0`) before Request #1.
         const t_before_prefault = gpu_step.monotonicNowNs();
@@ -891,6 +990,11 @@ pub const MetalExecutor = struct {
             try prefaultArenaPages(ctx.dev, &ctx.pipelines, &pf_enc, &weights_arena, &scratch_arena);
             if (ple_arena_opt) |*pa| {
                 try prefaultArenaPages(ctx.dev, &ctx.pipelines, &pf_enc, pa, &scratch_arena);
+            }
+            if (dflash2_opt) |*dw| {
+                if (dw.arena) |*da| {
+                    try prefaultArenaPages(ctx.dev, &ctx.pipelines, &pf_enc, da, &scratch_arena);
+                }
             }
             try prefaultArenaPages(ctx.dev, &ctx.pipelines, &pf_enc, &state_arena, &scratch_arena);
             pf_enc.memoryBarrierBuffers();
@@ -917,6 +1021,11 @@ pub const MetalExecutor = struct {
                     try fillTensorZeroU32(ctx.dev, &ctx.pipelines, &pf_enc, ms.qsa_k_pool);
                     try fillTensorZeroU32(ctx.dev, &ctx.pipelines, &pf_enc, ms.qsa_k_raw_tail);
                 }
+            }
+            for (dflash2_slots) |ds| {
+                for (ds.k_rings) |t| try fillTensorZeroU32(ctx.dev, &ctx.pipelines, &pf_enc, t);
+                for (ds.v_rings) |t| try fillTensorZeroU32(ctx.dev, &ctx.pipelines, &pf_enc, t);
+                for (ds.prefill_taps) |t| try fillTensorZeroU32(ctx.dev, &ctx.pipelines, &pf_enc, t);
             }
             pf_enc.end();
             _ = try pf_cb.commitAndWait();
@@ -952,12 +1061,25 @@ pub const MetalExecutor = struct {
                 rt_after_init -| rt_before_load,
             },
         );
+        var df2_tag_buf: [128]u8 = undefined;
+        const df2_tag: []const u8 = if (dflash2_opt) |dw|
+            std.fmt.bufPrint(&df2_tag_buf, "dflash2(L={d},W={d},q4={},tap={s},shift={d},mb={d:.1})", .{
+                dw.config.num_hidden_layers,
+                drafter_dflash2.configuredMaxDraft(dw.config.draftCount()) + 1,
+                dw.quantized_q4,
+                @tagName(df2_tap_mode),
+                df2_layer_shift,
+                @as(f64, @floatFromInt(dw.resident_bytes)) / (1024.0 * 1024.0),
+            }) catch "dflash2"
+        else
+            "off";
         std.debug.print(
-            "qwen4[route_audit]: route={s} trunk_moe={s} mtp_moe={s} lm_head={s} q2_lm_head={s} fallback_debug={s} rt_jit={d}\n",
+            "qwen4[route_audit]: route={s} trunk_moe={s} mtp_moe={s} dflash2={s} lm_head={s} q2_lm_head={s} fallback_debug={s} rt_jit={d}\n",
             .{
                 @tagName(active_route),
                 trunk_moe_tag,
                 mtp_moe_tag,
+                df2_tag,
                 @tagName(weights.lm_head),
                 q2_tag,
                 @tagName(forward_dataflow.fallbackDebugMode()),
@@ -978,12 +1100,19 @@ pub const MetalExecutor = struct {
             .state_arena = state_arena,
             .scratch_arena = scratch_arena,
             .weights = weights,
+            .dflash2 = dflash2_opt,
+            .dflash2_slots = dflash2_slots,
+            .dflash2_tap_mode = df2_tap_mode,
+            .dflash2_layer_shift = df2_layer_shift,
             .slot_states = slot_states,
             .last_runtime_compile_count = rt_after_init,
         };
     }
 
     pub fn deinit(self: *MetalExecutor) void {
+        for (self.dflash2_slots) |*ds| ds.deinitSlices(self.allocator);
+        if (self.dflash2_slots.len > 0) self.allocator.free(self.dflash2_slots);
+        if (self.dflash2) |*dw| dw.deinit();
         for (self.slot_states) |*sl| freeSlotStateSlices(self.allocator, sl);
         self.allocator.free(self.slot_states);
         self.weights.deinit();
@@ -1039,6 +1168,11 @@ pub const MetalExecutor = struct {
             @memset(ms.draft_kraw.hostSlice(u16).?, 0);
             @memset(ms.qsa_k_raw_tail.hostSlice(u16).?, 0);
         }
+        if (slot < self.dflash2_slots.len) {
+            self.dflash2_slots[slot].reset();
+        }
+        sl.dflash2_tap = null;
+        sl.dflash2_tap_captured_rows = 0;
         sl.kv_pos = 0;
         sl.dirty = false;
     }
@@ -1131,6 +1265,87 @@ pub const MetalExecutor = struct {
         }
     }
 
+    fn executeForwardAndUpdateDFlash2(
+        self: *MetalExecutor,
+        slot: u32,
+        tokens: []const u32,
+        regime: forward_plan.ExecRegime,
+        emit_logits: bool,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        telemetry: *telemetry_mod.CallTelemetry,
+    ) ExecutorError!gpu_step.StepReceipt {
+        const sl = &self.slot_states[slot];
+        const kv0 = sl.kv_pos;
+        const do_df2_tap = (regime != .tree_verify and self.dflash2 != null and slot < self.dflash2_slots.len);
+        if (do_df2_tap) {
+            const dw = &self.dflash2.?;
+            const ds = &self.dflash2_slots[slot];
+            sl.dflash2_tap = dw.config.toTapSpec(
+                self.dflash2_tap_mode,
+                self.dflash2_layer_shift,
+                dw.config.sliding_window,
+                ds.prefill_taps,
+            );
+            sl.dflash2_tap_captured_rows = 0;
+        }
+        defer if (do_df2_tap) {
+            sl.dflash2_tap = null;
+        };
+
+        const rcpt = try forward_dataflow.executeForwardStep(
+            &self.ctx,
+            &self.scratch_arena,
+            &self.weights,
+            self.cfg,
+            self.active_route,
+            regime,
+            tokens,
+            sl,
+            emit_logits,
+            null,
+            ple_ngram,
+            telemetry,
+        );
+
+        if (do_df2_tap and sl.dflash2_tap_captured_rows > 0) {
+            const dw = &self.dflash2.?;
+            const ds = &self.dflash2_slots[slot];
+            const full_n: u32 = @intCast(tokens.len);
+            const cap_n: u32 = sl.dflash2_tap_captured_rows;
+            const drop_n: u32 = full_n -| cap_n;
+            const rope_first_pos: u32 = kv0 + drop_n;
+            if (kv0 == 0 and ds.ctx_len > 0) ds.reset();
+            if (ds.ctx_len == 0) ds.base_pos = kv0;
+            try self.scratch_arena.reset();
+            const pos_arr = try self.scratch_arena.allocTensor(&.{2}, .int32);
+            const ps = pos_arr.hostSlice(i32).?;
+            ps[0] = @intCast(rope_first_pos);
+            ps[1] = @intCast(cap_n);
+
+            var sc_cur = drafter_dflash2.ScratchCursor.fromArena(&self.scratch_arena);
+            var cb = try self.ctx.beginCommandBuffer(false);
+            errdefer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            var plan = try drafter_dflash2.encodeAppendContext(
+                self.ctx.dev,
+                &self.ctx.pipelines,
+                &enc,
+                &sc_cur,
+                pos_arr,
+                dw,
+                ds,
+                ds.prefill_taps,
+                cap_n,
+            );
+            enc.end();
+            _ = try cb.commitAndWait();
+            // Account for any leading prompt tokens trimmed beyond `sliding_window` during capture.
+            plan.next_base_pos += drop_n;
+            ds.commitAppendPlan(plan);
+        }
+        return rcpt;
+    }
+
     /// Executes a single-CommandBuffer (`cmd_bufs == 1`, `drains == 0`) real mathematical
     /// forward pass for `tokens` on `slot`, updating persistent GDN/conv/KV/QSA state,
     /// recording `telemetry`, verifying fail-closed hot-path call floors, and populating
@@ -1161,17 +1376,11 @@ pub const MetalExecutor = struct {
                 const end = @min(pos + self.prefill_chunk, prefix.len);
                 const kv0 = self.slot_states[slot].kv_pos;
                 const rt0 = self.last_runtime_compile_count;
-                const chunk_rcpt = try forward_dataflow.executeForwardStep(
-                    &self.ctx,
-                    &self.scratch_arena,
-                    &self.weights,
-                    self.cfg,
-                    self.active_route,
-                    .prefill,
+                const chunk_rcpt = try self.executeForwardAndUpdateDFlash2(
+                    slot,
                     prefix[pos..end],
-                    &self.slot_states[slot],
+                    .prefill,
                     false,
-                    null,
                     ple_ngram,
                     telemetry,
                 );
@@ -1181,17 +1390,11 @@ pub const MetalExecutor = struct {
             // Phase 1B: forward final prompt token alone (`m = 1`, `.decode_batch`, `emit_logits = true`).
             const kv1 = self.slot_states[slot].kv_pos;
             const rt1 = self.last_runtime_compile_count;
-            const rcpt = try forward_dataflow.executeForwardStep(
-                &self.ctx,
-                &self.scratch_arena,
-                &self.weights,
-                self.cfg,
-                self.active_route,
-                .decode_batch,
+            const rcpt = try self.executeForwardAndUpdateDFlash2(
+                slot,
                 tokens[tokens.len - 1 .. tokens.len],
-                &self.slot_states[slot],
+                .decode_batch,
                 true,
-                null,
                 ple_ngram,
                 telemetry,
             );
@@ -1208,17 +1411,11 @@ pub const MetalExecutor = struct {
                 const chunk_emit = emit_logits and (end == tokens.len);
                 const kv0 = self.slot_states[slot].kv_pos;
                 const rt0 = self.last_runtime_compile_count;
-                last_rcpt = try forward_dataflow.executeForwardStep(
-                    &self.ctx,
-                    &self.scratch_arena,
-                    &self.weights,
-                    self.cfg,
-                    self.active_route,
-                    .prefill,
+                last_rcpt = try self.executeForwardAndUpdateDFlash2(
+                    slot,
                     tokens[pos..end],
-                    &self.slot_states[slot],
+                    .prefill,
                     chunk_emit,
-                    null,
                     ple_ngram,
                     telemetry,
                 );
@@ -1231,17 +1428,11 @@ pub const MetalExecutor = struct {
 
         const kv0 = self.slot_states[slot].kv_pos;
         const rt0 = self.last_runtime_compile_count;
-        const rcpt = try forward_dataflow.executeForwardStep(
-            &self.ctx,
-            &self.scratch_arena,
-            &self.weights,
-            self.cfg,
-            self.active_route,
-            regime,
+        const rcpt = try self.executeForwardAndUpdateDFlash2(
+            slot,
             tokens,
-            &self.slot_states[slot],
+            regime,
             emit_logits,
-            null,
             ple_ngram,
             telemetry,
         );
@@ -1283,15 +1474,23 @@ pub const MetalExecutor = struct {
     }
 
     /// Configured speculative draft depth (`0` = OFF by default until verified exact & faster
-    /// than plain decode; opt-in via `MLX_SERVE_QWEN4_MTP_DEPTH` in `1..MAX_DRAFT_TOKENS`).
+    /// than plain decode; opt-in via `MLX_SERVE_QWEN4_DFLASH2_PATH` or `MLX_SERVE_QWEN4_MTP_DEPTH`).
     pub fn maxDraftTokens(self: *const MetalExecutor) u32 {
+        if (self.dflash2) |dw| return drafter_dflash2.configuredMaxDraft(dw.config.draftCount());
         if (self.weights.mtp == null) return 0;
         return configuredMtpDepth();
     }
 
     pub fn activeDrafterKind(self: *const MetalExecutor) ?spec_decode.DrafterKind {
+        if (self.dflash2 != null and self.maxDraftTokens() > 0) return .dflash2;
         if (self.weights.mtp != null and self.maxDraftTokens() > 0) return .mtp;
         return null;
+    }
+
+    pub fn dflash2QuickDraftConfig(self: *const MetalExecutor) ?spec_decode.quickdraft.DFlash2Config {
+        const dw = self.dflash2 orelse return null;
+        const max_nodes: u16 = @intCast(@min(self.maxDraftTokens() + 1, spec_decode.MAX_VERIFY_TOKENS));
+        return dw.config.toQuickDraftConfig(max_nodes);
     }
 
     /// Drafts up to `max_draft` (`1..MAX_DRAFT_TOKENS`) candidate tokens greedily behind the
@@ -1358,11 +1557,15 @@ pub const MetalExecutor = struct {
         if (slot >= self.slot_states.len) return error.InvalidSlot;
         const sl = &self.slot_states[slot];
         const drafter_kind: spec_decode.DrafterKind = self.activeDrafterKind() orelse blk_dk: {
+            if (self.dflash2 != null and slot < self.dflash2_slots.len) break :blk_dk .dflash2;
             if (self.weights.mtp != null and sl.mtp != null) break :blk_dk .mtp;
             return .{ .n_draft = 0, .receipt = null };
         };
         if (sl.verify_capture == null) return error.NoActiveVerifyCapture;
         if (drafter_kind == .mtp and (self.weights.mtp == null or sl.mtp == null or !sl.mtp.?.has_last_stream)) {
+            return .{ .n_draft = 0, .receipt = null };
+        }
+        if (drafter_kind == .dflash2 and (self.dflash2 == null or slot >= self.dflash2_slots.len)) {
             return .{ .n_draft = 0, .receipt = null };
         }
         const avail_draft: u32 = self.context_window -| (sl.kv_pos + 1);
@@ -1382,14 +1585,57 @@ pub const MetalExecutor = struct {
         try self.scratch_arena.reset();
 
         // 1. Stage tiny non-overlaid host buffers at offset 0 of `scratch_arena` BEFORE `beginCommandBuffer`.
-        const draft_host = try drafter_mtp.stageMtpDraftChainHost(
-            &self.scratch_arena,
-            self.cfg,
-            &sl.mtp.?,
-            root_token,
-            cap,
-            m_verify,
-        );
+        var mtp_host_opt: ?drafter_mtp.MtpDraftChainHost = null;
+        var df2_q_pos_opt: ?qs.Tensor = null;
+        var df2_attn_meta_opt: ?qs.Tensor = null;
+        var df2_attn_plan: drafter_dflash2.DraftAttnPlan = undefined;
+        var draft_ids_gpu: qs.Tensor = undefined;
+        var nonfinite_flag: qs.Tensor = undefined;
+        var part_val: qs.Tensor = undefined;
+        var part_idx: qs.Tensor = undefined;
+
+        switch (drafter_kind) {
+            .mtp => {
+                const dh = try drafter_mtp.stageMtpDraftChainHost(
+                    &self.scratch_arena,
+                    self.cfg,
+                    &sl.mtp.?,
+                    root_token,
+                    cap,
+                    m_verify,
+                );
+                mtp_host_opt = dh;
+                draft_ids_gpu = dh.draft_ids_gpu;
+                nonfinite_flag = dh.nonfinite_flag;
+                part_val = dh.part_val;
+                part_idx = dh.part_idx;
+            },
+            .dflash2 => {
+                const dw = &self.dflash2.?;
+                const ds = &self.dflash2_slots[slot];
+                draft_ids_gpu = try self.scratch_arena.allocTensor(&.{@intCast(m_verify)}, .int32);
+                const dids_init = draft_ids_gpu.hostSlice(i32).?;
+                dids_init[0] = @intCast(root_token);
+                for (1..m_verify) |di| dids_init[di] = @intCast(dw.config.mask_token_id);
+
+                const q_pos = try self.scratch_arena.allocTensor(&.{1}, .int32);
+                q_pos.hostSlice(i32).?[0] = @intCast(sl.kv_pos);
+                df2_q_pos_opt = q_pos;
+
+                df2_attn_plan = try drafter_dflash2.planDraftAttn(ds, sl.kv_pos, m_verify, dw.config.sliding_window);
+                const meta_t = try self.scratch_arena.allocTensor(&.{5}, .int32);
+                const ms = meta_t.hostSlice(i32).?;
+                for (0..5) |mi| ms[mi] = df2_attn_plan.meta[mi];
+                df2_attn_meta_opt = meta_t;
+
+                nonfinite_flag = try self.scratch_arena.allocTensor(&.{1}, .uint32);
+                nonfinite_flag.hostSlice(u32).?[0] = 0;
+                part_val = try self.scratch_arena.allocTensor(&.{ @intCast(m_verify), 64 }, .float32);
+                part_idx = try self.scratch_arena.allocTensor(&.{ @intCast(m_verify), 64 }, .int32);
+            },
+            else => return error.InvalidDraftDepth,
+        }
+
         const verify_argmax_gpu = try self.scratch_arena.allocTensor(&.{@intCast(m_verify)}, .int32);
         var ple_prev_hist_opt: ?qs.Tensor = null;
         if (self.cfg.has_ple and self.weights.ple_table != null) {
@@ -1408,16 +1654,32 @@ pub const MetalExecutor = struct {
             }
         }
 
+        // Enable read-only target-layer DFlash2 tap capture into `vc.dflash2_taps` during verify.
+        if (drafter_kind == .dflash2) {
+            const dw = &self.dflash2.?;
+            const vc_ptr = &sl.verify_capture.?;
+            sl.dflash2_tap = dw.config.toTapSpec(
+                self.dflash2_tap_mode,
+                self.dflash2_layer_shift,
+                spec_decode.MAX_VERIFY_TOKENS,
+                vc_ptr.dflash2_taps[0..dw.config.num_target_layers],
+            );
+            sl.dflash2_tap_captured_rows = 0;
+        }
+        defer if (drafter_kind == .dflash2) {
+            sl.dflash2_tap = null;
+        };
+
         // 2. Prepare verify `StepScratchPlan` at `post_stage_off` (all verify `PHASE_PERSISTENT`
         //    buffers allocated & host-staged BEFORE `beginCommandBuffer` -> 0 `Error.Busy`, 0 CPU races!).
         const use_q2_verify = self.weights.lm_head == .hint8 and
             self.weights.lm_head_q2 != null and
             m_verify >= 1 and m_verify <= 16;
         const dev_in: forward_dataflow.DeviceVerifyInput = .{
-            .ids_i32 = draft_host.draft_ids_gpu, // exact [1 + cap] i32
+            .ids_i32 = draft_ids_gpu, // exact [1 + cap] i32
             .ple_prev_hist = ple_prev_hist_opt,
             .q2_greedy_ids_out = if (use_q2_verify) verify_argmax_gpu else null,
-            .q2_nonfinite_flag = if (use_q2_verify) draft_host.nonfinite_flag else null,
+            .q2_nonfinite_flag = if (use_q2_verify) nonfinite_flag else null,
         };
         const prep = try forward_dataflow.prepareForwardStep(
             self.ctx.dev,
@@ -1458,7 +1720,7 @@ pub const MetalExecutor = struct {
                     &self.ctx.pipelines,
                     enc,
                     &draft_sc,
-                    draft_host,
+                    mtp_host_opt.?,
                     &self.weights,
                     &self.weights.mtp.?,
                     self.cfg,
@@ -1467,9 +1729,31 @@ pub const MetalExecutor = struct {
                     logits_row0,
                     cap,
                 );
-                // Advance `scratch_arena.offset` past `draft_sc.high_water` so any monotonic
-                // `scratch.allocTensor` inside verify (e.g. `gids`/`vflags`/`ancb`) never overlaps
-                // any GPU buffer read or written by the draft chain in this open CB!
+                if (draft_sc.high_water > self.scratch_arena.offset) {
+                    self.scratch_arena.offset = draft_sc.high_water;
+                    if (self.scratch_arena.offset > self.scratch_arena.high_water) {
+                        self.scratch_arena.high_water = self.scratch_arena.offset;
+                    }
+                }
+            },
+            .dflash2 => {
+                var draft_sc = drafter_dflash2.ScratchCursor.fromArenaAt(&self.scratch_arena, prep.sc.persistent_end);
+                try drafter_dflash2.encodeDraftBlock(
+                    self.ctx.dev,
+                    &self.ctx.pipelines,
+                    enc,
+                    &draft_sc,
+                    df2_q_pos_opt.?,
+                    df2_attn_meta_opt.?,
+                    df2_attn_plan,
+                    &self.weights,
+                    &self.dflash2.?,
+                    self.cfg,
+                    &self.dflash2_slots[slot],
+                    draft_ids_gpu,
+                    m_verify,
+                    nonfinite_flag,
+                );
                 if (draft_sc.high_water > self.scratch_arena.offset) {
                     self.scratch_arena.offset = draft_sc.high_water;
                     if (self.scratch_arena.offset > self.scratch_arena.high_water) {
@@ -1500,7 +1784,7 @@ pub const MetalExecutor = struct {
             telemetry,
         );
         // 3c. GPU Argmax + NaN/Inf check across all `1 + cap` verify logit rows
-        //     (skipped when V1 Q2-G64 + Top-16 HINT8 rerank already wrote `verify_argmax_gpu`
+        //     (skipped when V1 Q2-G64 + Top-32 HINT8 rerank already wrote `verify_argmax_gpu`
         //      and checked `nonfinite_flag` inside `encodeForwardStepIntoEncoder`!)
         if (!meta.used_q2_greedy_lm_head) {
             enc.memoryBarrierBuffers();
@@ -1514,10 +1798,10 @@ pub const MetalExecutor = struct {
             logits_m.owner = sl.logits_f32.owner;
             _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(self.ctx.dev, &self.ctx.pipelines, enc, .{
                 .logits = logits_m,
-                .part_val = draft_host.part_val,
-                .part_idx = draft_host.part_idx,
+                .part_val = part_val,
+                .part_idx = part_idx,
                 .out_ids = verify_argmax_gpu,
-                .nonfinite_flag = draft_host.nonfinite_flag,
+                .nonfinite_flag = nonfinite_flag,
                 .dst_offset = 0,
             });
         }
@@ -1528,10 +1812,10 @@ pub const MetalExecutor = struct {
         const t_after_commit_ns = gpu_step.monotonicNowNs();
 
         // 5. GPU finite check (zero 248K-float CPU scans!)
-        if (draft_host.nonfinite_flag.hostSlice(u32).?[0] != 0) return error.NonFiniteLogits;
+        if (nonfinite_flag.hostSlice(u32).?[0] != 0) return error.NonFiniteLogits;
 
         // 6. Read ONLY tiny token ID arrays (`cap` draft tokens + `1 + cap` verify argmaxes)
-        const dids_s = draft_host.draft_ids_gpu.hostSlice(i32) orelse return error.InvalidShape;
+        const dids_s = draft_ids_gpu.hostSlice(i32) orelse return error.InvalidShape;
         for (0..cap) |di| out_draft_tokens[di] = @intCast(dids_s[1 + di]);
         const vam_s = verify_argmax_gpu.hostSlice(i32) orelse return error.InvalidShape;
         for (0..m_verify) |vi| out_verify_argmax[vi] = @intCast(vam_s[vi]);
@@ -1592,17 +1876,11 @@ pub const MetalExecutor = struct {
             vc.clearActive();
             for (verified_tokens) |tok| {
                 const one = [_]u32{tok};
-                _ = try forward_dataflow.executeForwardStep(
-                    &self.ctx,
-                    &self.scratch_arena,
-                    &self.weights,
-                    self.cfg,
-                    self.active_route,
-                    .decode_batch,
+                _ = try self.executeForwardAndUpdateDFlash2(
+                    slot,
                     &one,
-                    sl,
+                    .decode_batch,
                     false,
-                    null,
                     ple_ngram,
                     telemetry,
                 );
@@ -1684,6 +1962,14 @@ pub const MetalExecutor = struct {
                 .ones_lr = try scratch.allocTensor(&.{ @intCast(k_commit), lr }, .bfloat16),
                 .two_s = try scratch.allocTensor(&.{1}, .bfloat16),
             };
+        } else null;
+
+        const df2_ctx_pos_opt: ?qs.Tensor = if (self.dflash2 != null and slot < self.dflash2_slots.len and vc.dflash2_num_taps > 0) blk_dfp: {
+            const p = try scratch.allocTensor(&.{2}, .int32);
+            const ps = p.hostSlice(i32).?;
+            ps[0] = @intCast(base_pos);
+            ps[1] = @intCast(k_commit);
+            break :blk_dfp p;
         } else null;
 
         // 2. Full-Attention KV + QSA pool/tail (10 layers) + PLE rolling conv state:
@@ -1860,7 +2146,7 @@ pub const MetalExecutor = struct {
         }
         if (any_qsa_new or any_qsa_rem or n_full > 0 or ple_conv_committed) enc.memoryBarrierBuffers();
 
-        // 4. Active drafter commit (MTP head): reuses `draft_k0/v0/kraw0` for pos 0, observes `1..accepted`, saves `last_stream`.
+        // 4. Active drafter commit (MTP head OR DFlash2 context KV ring append) in the SAME single CB.
         if (mtp_host) |mh| {
             try drafter_mtp.encodeMtpCommit(
                 dev,
@@ -1878,11 +2164,30 @@ pub const MetalExecutor = struct {
                 base_pos,
             );
         }
+        var df2_commit_plan_opt: ?drafter_dflash2.DFlash2SlotState.RingWritePlan = null;
+        if (df2_ctx_pos_opt) |df2_pos| {
+            const dw = &self.dflash2.?;
+            const ds = &self.dflash2_slots[slot];
+            df2_commit_plan_opt = try drafter_dflash2.encodeAppendContext(
+                dev,
+                pcache,
+                &enc,
+                &sc_cur,
+                df2_pos,
+                dw,
+                ds,
+                vc.dflash2_taps[0..dw.config.num_target_layers],
+                k_commit,
+            );
+        }
 
         enc.end();
         _ = try cb.commitAndWait();
 
         // Advance ALL host cursors atomically ONLY AFTER GPU commit succeeds!
+        if (df2_commit_plan_opt) |df2_plan| {
+            self.dflash2_slots[slot].commitAppendPlan(df2_plan);
+        }
         sl.kv_pos = base_pos + k_commit;
         sl.gdn_buf_idx ^= 1;
         for (0..fi) |idx_f| {

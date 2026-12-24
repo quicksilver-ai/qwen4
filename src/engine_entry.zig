@@ -655,7 +655,8 @@ const Qwen4EngineRuntime = struct {
             vtable_mod.vtable.verify_step != null;
 
         if (use_spec) {
-            stats.spec_mode = Str.of("mtp");
+            const drafter_kind = vtable_mod.activeDrafterKind(self.model_handle) orelse .mtp;
+            stats.spec_mode = Str.of(if (drafter_kind == .dflash2) "dflash2" else "mtp");
             // Emit first prefill-sampled token immediately so TTFT adds ZERO drafting latency.
             if (self.shouldStopBeforeEmit(req, next_tok)) {
                 finish_reason = .stop;
@@ -668,17 +669,34 @@ const Qwen4EngineRuntime = struct {
                     finish_reason = .stop;
                 } else {
                     // Own per-request speculative round lifecycle through `quickdraft`
-                    // (`BatchDraftPool` + `MtpController` + `TreeDraft` + `verifyGreedyWithOptions` + `AcceptanceTracker`).
-                    const qd_sess = spec_decode.QuickDraftSession.createMtp(
-                        self.allocator,
-                        @intCast(req.prompt.len),
-                        req.max_tokens -| emitted,
-                        next_tok,
-                        self.model_info.max_draft_tokens,
-                    ) catch {
-                        const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = Verdict.refuse(.failed, "quickdraft session init failed") };
-                        _ = req.sink.event(req.sink.ctx, req.id, &ev);
-                        return;
+                    // (`BatchDraftPool` + `MtpController`/`DFlash2Controller` + `TreeDraft` + `verifyGreedyWithOptions` + `AcceptanceTracker`).
+                    const qd_sess = blk_qd: {
+                        if (drafter_kind == .dflash2) {
+                            if (vtable_mod.dflash2QuickDraftConfig(self.model_handle)) |df2_qd_cfg| {
+                                break :blk_qd spec_decode.QuickDraftSession.createDFlash2(
+                                    self.allocator,
+                                    @intCast(req.prompt.len),
+                                    req.max_tokens -| emitted,
+                                    next_tok,
+                                    df2_qd_cfg,
+                                ) catch {
+                                    const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = Verdict.refuse(.failed, "quickdraft dflash2 session init failed") };
+                                    _ = req.sink.event(req.sink.ctx, req.id, &ev);
+                                    return;
+                                };
+                            }
+                        }
+                        break :blk_qd spec_decode.QuickDraftSession.createMtp(
+                            self.allocator,
+                            @intCast(req.prompt.len),
+                            req.max_tokens -| emitted,
+                            next_tok,
+                            self.model_info.max_draft_tokens,
+                        ) catch {
+                            const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = Verdict.refuse(.failed, "quickdraft session init failed") };
+                            _ = req.sink.event(req.sink.ctx, req.id, &ev);
+                            return;
+                        };
                     };
                     defer qd_sess.destroy();
 
