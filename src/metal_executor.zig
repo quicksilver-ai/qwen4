@@ -423,6 +423,49 @@ fn sliceRowF32(t: qs.Tensor, row: usize, cols: usize) ?[]f32 {
     return all[off .. off + cols];
 }
 
+fn countActiveResidencySlots(ctx: *const qs.Context) usize {
+    const hc = ctx.holdContext();
+    _ = std.c.pthread_mutex_lock(&hc.residency_mu);
+    defer _ = std.c.pthread_mutex_unlock(&hc.residency_mu);
+    var wired: usize = 0;
+    for (hc.residency_slots.items) |slot| {
+        if (slot.isWired()) wired += 1;
+    }
+    return wired;
+}
+
+const ArenaResidencyReport = struct {
+    wired_count: usize = 0,
+    total_count: usize = 0,
+    rset_slots: usize = 0,
+    wired_bytes: u64 = 0,
+    wired_limit: u64 = 0,
+
+    fn statusTag(self: ArenaResidencyReport) []const u8 {
+        if (self.wired_count == self.total_count and self.total_count > 0) return "all_wired";
+        if (self.wired_count == 0) return "unwired";
+        return "partial_limit_refused";
+    }
+};
+
+fn inspectArenaResidency(
+    ctx: *const qs.Context,
+    arenas: []const *const qs.Arena,
+) ArenaResidencyReport {
+    var wired_count: usize = 0;
+    for (arenas) |a| {
+        if (a.buf.isWired()) wired_count += 1;
+    }
+    const hc = ctx.holdContext();
+    return .{
+        .wired_count = wired_count,
+        .total_count = arenas.len,
+        .rset_slots = countActiveResidencySlots(ctx),
+        .wired_bytes = hc.wiredBytes(),
+        .wired_limit = hc.wiredLimit(),
+    };
+}
+
 fn prefaultArenaPages(
     dev: qs.Device,
     pcache: *qs.PipelineCache,
@@ -675,6 +718,8 @@ pub const MetalExecutor = struct {
 
         // Load-time GPU pre-quantization of MoE routers & H=256 rotation of shared_expert_gate
         // via `#49` `turbonax_quant` (1 startup CB, ~2 ms) for `#45` `encodeMoeRouterTopkGatePrefillI8`.
+        const pre_first_cb_rset_slots = countActiveResidencySlots(&ctx);
+        const pre_first_cb_wired_bytes = ctx.holdContext().wiredBytes();
         {
             var has_prep = false;
             for (weights.layers) |lw| {
@@ -776,6 +821,7 @@ pub const MetalExecutor = struct {
                 try model_weights.maybeOverridePleHash(&idx, lbase, nh);
             }
         }
+        const t_after_ple = gpu_step.monotonicNowNs();
 
         // Infer exact GDN / shared-expert / PLE geometry from loaded weights (supports both 35B and compact synthetic checkpoints)
         var gdn_hv: u32 = @max(cfg.num_attention_heads * 2, 4);
@@ -949,18 +995,22 @@ pub const MetalExecutor = struct {
         sub_unpack_spec.regime = .prefill;
         sub_unpack_spec.tokens_in_step = @min(resolved_chunk, forward_dataflow.HINT4L_UNPACK_MIN_M - 1);
         _ = try forward_dataflow.dryRunVerifyScratch(&scratch_arena, sub_unpack_spec);
+        const t_after_alloc = gpu_step.monotonicNowNs();
 
         // Execute pending load-time BF16 -> Q4-G64 MTP quantization jobs via `scratch_arena`
         // AND load-time HINT8 -> Q2-G64 LM-head quantization BEFORE prefault so all quantized
         // weights are populated and resident in `weights_arena`.
         try executePendingMtpQ4Jobs(&ctx, &scratch_arena, &idx, &weights);
+        const t_after_mtp_q4 = gpu_step.monotonicNowNs();
         try executeLmHeadQ2Quant(&ctx, &weights);
+        const t_after_lm_q2 = gpu_step.monotonicNowNs();
 
         var dflash2_opt: ?drafter_dflash2.DFlash2Weights = if (df2_path_opt) |df2_dir|
             try drafter_dflash2.loadFromDir(allocator, &ctx, &scratch_arena, df2_dir, active_route, drafter_dflash2.configuredQ4())
         else
             null;
         errdefer if (dflash2_opt) |*dw| dw.deinit();
+        const t_after_dflash2 = gpu_step.monotonicNowNs();
 
         var state_sink: StateArenaSink = .{ .load = &state_arena };
         const slot_states = try buildSlotStatesWithSink(allocator, &state_sink, state_spec);
@@ -973,6 +1023,26 @@ pub const MetalExecutor = struct {
             for (dflash2_slots) |*ds| ds.deinitSlices(allocator);
             if (dflash2_slots.len > 0) allocator.free(dflash2_slots);
         }
+
+        var live_arenas_buf: [5]*const qs.Arena = undefined;
+        var live_arenas_len: usize = 0;
+        live_arenas_buf[live_arenas_len] = &weights_arena;
+        live_arenas_len += 1;
+        if (ple_arena_opt) |*pa| {
+            live_arenas_buf[live_arenas_len] = pa;
+            live_arenas_len += 1;
+        }
+        if (dflash2_opt) |*dw| {
+            if (dw.arena) |*da| {
+                live_arenas_buf[live_arenas_len] = da;
+                live_arenas_len += 1;
+            }
+        }
+        live_arenas_buf[live_arenas_len] = &state_arena;
+        live_arenas_len += 1;
+        live_arenas_buf[live_arenas_len] = &scratch_arena;
+        live_arenas_len += 1;
+        const residency_audit = inspectArenaResidency(&ctx, live_arenas_buf[0..live_arenas_len]);
 
         // Load-time GPU prefault + residency flush AFTER every arena exists (`weights_arena`,
         // optional `ple_arena`, optional `dflash2.arena`, `state_arena`, `scratch_arena`).
@@ -1046,8 +1116,9 @@ pub const MetalExecutor = struct {
             (if (forward_dataflow.q2RerankK32Enabled()) "on(k=32)" else "on(k=16)")
         else
             "off";
+        const gib_div: f64 = 1024.0 * 1024.0 * 1024.0;
         std.debug.print(
-            "qwen4[init_timing]: metallib_ms={d:.2} warm_pso_ms={d:.2} warmed={d} weights_ms={d:.2} unpack_ms={d:.2} state_scratch_ms={d:.2} prefault_ms={d:.2} total_ms={d:.2} scratch_mb={d:.1} rt_jit={d}\n",
+            "qwen4[init_timing]: metallib_ms={d:.2} warm_pso_ms={d:.2} warmed={d} weights_ms={d:.2} unpack_ms={d:.2} state_scratch_ms={d:.2} prefault_ms={d:.2} total_ms={d:.2} scratch_mb={d:.1} rt_jit={d} ple_ms={d:.2} alloc_ms={d:.2} mtp_q4_ms={d:.2} lm_q2_ms={d:.2} dflash2_ms={d:.2} slots_ms={d:.2} pre_first_cb_rset={d} pre_first_cb_wired_gib={d:.2} rset_slots={d} wired_arenas={d}/{d} wired_gib={d:.2} wired_limit_gib={d:.2} wired_status={s}\n",
             .{
                 gpu_step.elapsedMs(t_init_0, t_after_metallib),
                 gpu_step.elapsedMs(t_after_metallib, t_after_warm),
@@ -1059,6 +1130,20 @@ pub const MetalExecutor = struct {
                 gpu_step.elapsedMs(t_init_0, t_init_done),
                 @as(f64, @floatFromInt(scratch_bytes)) / (1024.0 * 1024.0),
                 rt_after_init -| rt_before_load,
+                gpu_step.elapsedMs(t_after_unpack, t_after_ple),
+                gpu_step.elapsedMs(t_after_ple, t_after_alloc),
+                gpu_step.elapsedMs(t_after_alloc, t_after_mtp_q4),
+                gpu_step.elapsedMs(t_after_mtp_q4, t_after_lm_q2),
+                gpu_step.elapsedMs(t_after_lm_q2, t_after_dflash2),
+                gpu_step.elapsedMs(t_after_dflash2, t_before_prefault),
+                pre_first_cb_rset_slots,
+                @as(f64, @floatFromInt(pre_first_cb_wired_bytes)) / gib_div,
+                residency_audit.rset_slots,
+                residency_audit.wired_count,
+                residency_audit.total_count,
+                @as(f64, @floatFromInt(residency_audit.wired_bytes)) / gib_div,
+                @as(f64, @floatFromInt(residency_audit.wired_limit)) / gib_div,
+                residency_audit.statusTag(),
             },
         );
         var df2_tag_buf: [128]u8 = undefined;
