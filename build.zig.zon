@@ -28,10 +28,10 @@
             .url = "git+https://github.com/quicksilver-ai/quicksilver.git#be4e7d1924cf9d2b402da6c71e458aca7d392ee9",
             .hash = "quicksilver-0.1.0-v3PSM1-iAAJoZboEl1avQR23OF6SSap7LrL8S2WS6Ory",
         },
-        // Pinned TurboNAX main (`b3ccfe14`: PR #67 inline 4-bit S1 + PR #69/#72/#74 HC + PR #70 nax_bf16 affine oQ4e + PR #71 dense_int8 reg-acc + PR #73 inline 4-bit S2 DET5).
+        // Pinned TurboNAX main (`b75cf204`: PR #75 dual-wb inline 4-bit Coop S1 up to 4608 and S2 up to 7168).
         .turbonax = .{
-            .url = "git+https://github.com/davidtai/turbonax.git#b3ccfe14b1a1169bc1481ee55371f38a5fcb7fb7",
-            .hash = "turbonax-0.1.0-1X9VxOk7DQGsvyFBlG0I_cpsVxm73WkRIaqkguIqwDZB",
+            .url = "git+https://github.com/davidtai/turbonax.git#b75cf2040feb40f4fb9b013ce0012fa74bc177ca",
+            .hash = "turbonax-0.1.0-1X9VxAY-DgExz3nlwbB9EM0fwopbT2is9vKWvZxWifTQ",
         },
         // Staging branch (aligned to quicksilver 7f02a5b5) ONLY for not-yet-split families.
         .turbonax_staging = .{

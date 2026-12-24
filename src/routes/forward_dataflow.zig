@@ -696,8 +696,8 @@ pub fn configuredUnpackMinM() u32 {
     return std.fmt.parseInt(u32, s, 10) catch HINT4L_UNPACK_MIN_M;
 }
 
-/// Maximum token count for bit-identical inline 4-bit HINT4L-G16 Coop Stage-1 (`turbonax` #67 `f1`,
-/// `512..4096`), eliminating the 512 MiB/layer transient `gate_up` unpack pass while keeping
+/// Maximum token count for bit-identical inline 4-bit HINT4L-G16 Coop Stage-1 (`turbonax` #75 `f1` dual-`wb`,
+/// `512..4608`), eliminating the 512 MiB/layer transient `gate_up` unpack pass while keeping
 /// `dn` unpack overlapped with Stage 1 and existing Stage-2 DET5 0-ULP bit-identical.
 pub const HINT4L_INLINE_S1_MAX_M: u32 = turbonax_nax_int8.STAGE1_HINT4L_DOMAIN.max_m;
 
@@ -721,8 +721,8 @@ pub fn shouldUseInlineHint4lStage1(m_u32: u32, cfg: config.Config, inline_max_m:
         cfg.num_experts <= dom.max_e;
 }
 
-/// Maximum token count for bit-identical inline 4-bit HINT4L-G16 Coop Stage-2 DET5 (`turbonax` #73,
-/// `512..4096`), eliminating the 256 MiB/layer transient `dn` unpack pass (`-8.4` to `-16.0 ms` / 40L
+/// Maximum token count for bit-identical inline 4-bit HINT4L-G16 Coop Stage-2 DET5 (`turbonax` #75,
+/// `512..7168`), eliminating the 256 MiB/layer transient `dn` unpack pass (`-8.4` to `-16.0 ms` / 40L
 /// on M5 Ultra). `bm32` wins up to `1,004` rows; `bm64` wins above `1,004` rows.
 pub const HINT4L_INLINE_S2_MAX_M: u32 = turbonax_nax_int8.STAGE2_HINT4L_BM64_DOMAIN.max_m;
 pub const HINT4L_INLINE_S2_BM32_MAX_M: u32 = 1004;
@@ -7021,7 +7021,7 @@ test "forward_dataflow: o_proj unpack overlap (Step A, +0 GiB) BufferPlan non-al
     }
 }
 
-test "forward_dataflow: shouldUseInlineHint4lStage1 bounds (512..4096)" {
+test "forward_dataflow: shouldUseInlineHint4lStage1/2 bounds (S1 512..4608, S2 512..7168)" {
     const testing = std.testing;
     const cfg: config.Config = .{
         .vocab_size = 248320,
@@ -7038,35 +7038,41 @@ test "forward_dataflow: shouldUseInlineHint4lStage1 bounds (512..4096)" {
         .moe_intermediate_size = 512,
         .shared_expert_intermediate_size = 512,
     };
+    try testing.expectEqual(@as(u32, 4608), HINT4L_INLINE_S1_MAX_M);
+    try testing.expectEqual(@as(u32, 7168), HINT4L_INLINE_S2_MAX_M);
     try testing.expect(!shouldUseInlineHint4lStage1(511, cfg, HINT4L_INLINE_S1_MAX_M));
     try testing.expect(shouldUseInlineHint4lStage1(512, cfg, HINT4L_INLINE_S1_MAX_M));
     try testing.expect(shouldUseInlineHint4lStage1(1004, cfg, HINT4L_INLINE_S1_MAX_M));
     try testing.expect(shouldUseInlineHint4lStage1(2048, cfg, HINT4L_INLINE_S1_MAX_M));
     try testing.expect(shouldUseInlineHint4lStage1(4096, cfg, HINT4L_INLINE_S1_MAX_M));
-    try testing.expect(!shouldUseInlineHint4lStage1(4097, cfg, HINT4L_INLINE_S1_MAX_M));
+    try testing.expect(shouldUseInlineHint4lStage1(4608, cfg, HINT4L_INLINE_S1_MAX_M));
+    try testing.expect(!shouldUseInlineHint4lStage1(4609, cfg, HINT4L_INLINE_S1_MAX_M));
+    try testing.expect(!shouldUseInlineHint4lStage1(5120, cfg, HINT4L_INLINE_S1_MAX_M));
     try testing.expect(!shouldUseInlineHint4lStage1(17725, cfg, HINT4L_INLINE_S1_MAX_M));
     // Override cap clamps cleanly and 0 disables inline Stage 1.
     try testing.expect(!shouldUseInlineHint4lStage1(512, cfg, 0));
     try testing.expect(shouldUseInlineHint4lStage1(3072, cfg, 3072));
     try testing.expect(!shouldUseInlineHint4lStage1(4096, cfg, 3072));
-    try testing.expect(!shouldUseInlineHint4lStage1(4097, cfg, 8192));
+    try testing.expect(!shouldUseInlineHint4lStage1(4609, cfg, 8192));
 
-    // Inline Stage-2 DET5 bounds (512..4096) and variant switch (bm32 <= 1004, bm64 > 1004).
+    // Inline Stage-2 DET5 bounds (512..7168) and variant switch (bm32 <= 1004, bm64 > 1004).
     try testing.expect(!shouldUseInlineHint4lStage2(511, cfg, HINT4L_INLINE_S2_MAX_M));
     try testing.expect(shouldUseInlineHint4lStage2(512, cfg, HINT4L_INLINE_S2_MAX_M));
     try testing.expect(shouldUseInlineHint4lStage2(1004, cfg, HINT4L_INLINE_S2_MAX_M));
     try testing.expect(shouldUseInlineHint4lStage2(2048, cfg, HINT4L_INLINE_S2_MAX_M));
     try testing.expect(shouldUseInlineHint4lStage2(4096, cfg, HINT4L_INLINE_S2_MAX_M));
-    try testing.expect(!shouldUseInlineHint4lStage2(4097, cfg, HINT4L_INLINE_S2_MAX_M));
+    try testing.expect(shouldUseInlineHint4lStage2(7168, cfg, HINT4L_INLINE_S2_MAX_M));
+    try testing.expect(!shouldUseInlineHint4lStage2(7169, cfg, HINT4L_INLINE_S2_MAX_M));
+    try testing.expect(!shouldUseInlineHint4lStage2(7680, cfg, HINT4L_INLINE_S2_MAX_M));
     try testing.expect(!shouldUseInlineHint4lStage2(17725, cfg, HINT4L_INLINE_S2_MAX_M));
     try testing.expect(!shouldUseInlineHint4lStage2(512, cfg, 0));
     try testing.expect(shouldUseInlineHint4lStage2(3072, cfg, 3072));
     try testing.expect(!shouldUseInlineHint4lStage2(4096, cfg, 3072));
-    try testing.expect(!shouldUseInlineHint4lStage2(4097, cfg, 8192));
+    try testing.expect(!shouldUseInlineHint4lStage2(7169, cfg, 8192));
     try testing.expectEqual(turbonax_nax_int8.moe_coop_b256.Stage2BmVariant.bm32, selectInlineHint4lStage2Variant(512));
     try testing.expectEqual(turbonax_nax_int8.moe_coop_b256.Stage2BmVariant.bm32, selectInlineHint4lStage2Variant(1004));
     try testing.expectEqual(turbonax_nax_int8.moe_coop_b256.Stage2BmVariant.bm64, selectInlineHint4lStage2Variant(1005));
-    try testing.expectEqual(turbonax_nax_int8.moe_coop_b256.Stage2BmVariant.bm64, selectInlineHint4lStage2Variant(4096));
+    try testing.expectEqual(turbonax_nax_int8.moe_coop_b256.Stage2BmVariant.bm64, selectInlineHint4lStage2Variant(7168));
 }
 
 test "forward_dataflow: compiles cleanly against quicksilver ops, turbonax, and qwen4_model" {
