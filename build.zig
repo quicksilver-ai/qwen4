@@ -351,4 +351,20 @@ pub fn build(b: *std.Build) void {
 
     const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
     gpu_compile_step.dependOn(&gpu_parity_test.step);
+
+    // ── Standalone Paired ABBA Microbenchmark: QsaPoolKPrepCore vs 6-op chain ─
+    const pool_k_bench_exe = b.addExecutable(.{
+        .name = "qwen4-pool-k-prep-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/qsa_pool_k_prep_bench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4_model", .module = qwen4_model_mod },
+            },
+        }),
+    });
+    const bench_pool_compile_step = b.step("bench-pool-k-prep-compile", "Compile QsaPoolKPrepCore vs 6-op chain microbenchmark");
+    bench_pool_compile_step.dependOn(&b.addInstallArtifact(pool_k_bench_exe, .{}).step);
 }
