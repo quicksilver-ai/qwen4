@@ -420,6 +420,86 @@ fn linearOutDim(lin: model_weights.LinearTensor) u32 {
     };
 }
 
+/// Streams pending load-time BF16 MTP weights directly from SafeTensors shards through
+/// `scratch` (chunked to `<= scratch.capacity() / 2`), quantizes them on GPU via
+/// `qwen4_model.dispatch.encodeQuantBf16ToQ4G64` into permanent `weights_arena` Q4-G64 tensors,
+/// and clears `weights.pending_mtp_q4_len = 0`. Raw BF16 MTP bytes never reside in `weights_arena`.
+pub fn executePendingMtpQ4Jobs(
+    ctx: *qs.Context,
+    scratch: *qs.Arena,
+    idx: *const ckpt.CheckpointIndex,
+    weights: *model_weights.LoadedQwen4Weights,
+) ExecutorError!void {
+    const n_jobs: usize = weights.pending_mtp_q4_len;
+    if (n_jobs == 0) return;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+
+    for (weights.pending_mtp_q4[0..n_jobs]) |job| {
+        const total_rows: usize = @intCast(job.rows);
+        const k_u: usize = @intCast(job.k_dim);
+        const row_bytes: usize = k_u * 2;
+        if (job.byte_len != @as(u64, total_rows) * @as(u64, row_bytes)) {
+            return error.ByteLengthMismatch;
+        }
+        const kp: i32 = @divExact(job.k_dim, 8);
+        const kg: i32 = @divExact(job.k_dim, 64);
+        const wq_row_b: usize = @as(usize, @intCast(kp)) * 4;
+        const sb_row_b: usize = @as(usize, @intCast(kg)) * 2;
+
+        const max_stage_bytes: usize = @max(scratch.capacity() / 2, row_bytes);
+        const chunk_rows: usize = @min(total_rows, @max(max_stage_bytes / row_bytes, 1));
+
+        const file = cwd.openFile(io, idx.shard_paths[job.shard_index], .{}) catch return error.ShardOpenFailed;
+        defer file.close(io);
+        var rdr = file.reader(io, &.{});
+
+        var row_off: usize = 0;
+        while (row_off < total_rows) {
+            const this_rows = @min(chunk_rows, total_rows - row_off);
+            const this_i32: i32 = @intCast(this_rows);
+            try scratch.reset();
+            const stage_bf16 = try scratch.allocTensor(&.{ this_i32, job.k_dim }, .bfloat16);
+            const dst_bytes = stage_bf16.hostSlice(u8) orelse return error.HostSliceUnavailable;
+            const read_len = this_rows * row_bytes;
+            rdr.seekTo(job.file_offset + @as(u64, row_off) * @as(u64, row_bytes)) catch return error.ShardReadFailed;
+            rdr.interface.readSliceAll(dst_bytes[0..read_len]) catch return error.ShardReadFailed;
+
+            const wq_adv = try job.dst_w_q.advanceBytes(row_off * wq_row_b);
+            var dst_wq_sl = try qs.Tensor.initContiguous(wq_adv.mtlBuf(), wq_adv.byteOffset(), wq_adv.hostPtr(), &.{ this_i32, kp }, .uint32);
+            dst_wq_sl.owner = job.dst_w_q.owner;
+
+            const sc_adv = try job.dst_scales.advanceBytes(row_off * sb_row_b);
+            var dst_sc_sl = try qs.Tensor.initContiguous(sc_adv.mtlBuf(), sc_adv.byteOffset(), sc_adv.hostPtr(), &.{ this_i32, kg }, .bfloat16);
+            dst_sc_sl.owner = job.dst_scales.owner;
+
+            const bi_adv = try job.dst_biases.advanceBytes(row_off * sb_row_b);
+            var dst_bi_sl = try qs.Tensor.initContiguous(bi_adv.mtlBuf(), bi_adv.byteOffset(), bi_adv.hostPtr(), &.{ this_i32, kg }, .bfloat16);
+            dst_bi_sl.owner = job.dst_biases.owner;
+
+            var cb = try ctx.beginCommandBuffer(false);
+            errdefer cb.release();
+            var enc = try cb.beginCompute();
+            _ = try qwen4_model.dispatch.encodeQuantBf16ToQ4G64(ctx.dev, &ctx.pipelines, &enc, .{
+                .x_in = stage_bf16,
+                .w_q = dst_wq_sl,
+                .scales = dst_sc_sl,
+                .biases = dst_bi_sl,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+            try scratch.reset();
+            row_off += this_rows;
+        }
+    }
+    weights.pending_mtp_q4_len = 0;
+}
+
+pub const GreedySpecRoundResult = struct {
+    n_draft: u32,
+    receipt: ?gpu_step.StepReceipt = null,
+};
+
 pub const MetalExecutor = struct {
     allocator: Allocator,
     cfg: config.Config,
@@ -753,6 +833,10 @@ pub const MetalExecutor = struct {
         sub_unpack_spec.regime = .prefill;
         sub_unpack_spec.tokens_in_step = @min(resolved_chunk, forward_dataflow.HINT4L_UNPACK_MIN_M - 1);
         _ = try forward_dataflow.dryRunVerifyScratch(&scratch_arena, sub_unpack_spec);
+
+        // Execute pending load-time BF16 -> Q4-G64 MTP quantization jobs via `scratch_arena`
+        // BEFORE prefault so all quantized MTP weights are populated and resident in `weights_arena`.
+        try executePendingMtpQ4Jobs(&ctx, &scratch_arena, &idx, &weights);
 
         var state_sink: StateArenaSink = .{ .load = &state_arena };
         const slot_states = try buildSlotStatesWithSink(allocator, &state_sink, state_spec);
@@ -1201,6 +1285,223 @@ pub const MetalExecutor = struct {
             cap,
             out_draft_tokens,
         );
+    }
+
+    /// Runs ONE 1-CommandBuffer chained speculative round (`draft_chain -> tree_verify -> GPU argmax+finite`)
+    /// with ZERO host readbacks between draft steps or between draft and verify, and ZERO CPU 248K-float scans.
+    /// Drafter-agnostic (dispatches via `activeDrafterKind()` so MTP and DFlash2 share the exact same
+    /// `draft_ids_gpu -> encodeForwardStepIntoEncoder(DeviceVerifyInput) -> encodeArgmaxFiniteF32` chain).
+    /// Strictly READ-ONLY on live slot state; caller commits via `commitSpeculativeRound`.
+    pub fn runGreedySpeculativeRound(
+        self: *MetalExecutor,
+        slot: u32,
+        root_token: u32,
+        max_draft: u32,
+        out_draft_tokens: []u32,
+        out_verify_argmax: []u32,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        telemetry: *telemetry_mod.CallTelemetry,
+    ) ExecutorError!GreedySpecRoundResult {
+        if (slot >= self.slot_states.len) return error.InvalidSlot;
+        const sl = &self.slot_states[slot];
+        const drafter_kind: spec_decode.DrafterKind = self.activeDrafterKind() orelse blk_dk: {
+            if (self.weights.mtp != null and sl.mtp != null) break :blk_dk .mtp;
+            return .{ .n_draft = 0, .receipt = null };
+        };
+        if (sl.verify_capture == null) return error.NoActiveVerifyCapture;
+        if (drafter_kind == .mtp and (self.weights.mtp == null or sl.mtp == null or !sl.mtp.?.has_last_stream)) {
+            return .{ .n_draft = 0, .receipt = null };
+        }
+        const avail_draft: u32 = self.context_window -| (sl.kv_pos + 1);
+        const cap: u32 = @min(
+            max_draft,
+            @min(spec_decode.MAX_DRAFT_TOKENS, @min(@as(u32, @intCast(out_draft_tokens.len)), avail_draft)),
+        );
+        if (cap == 0) return .{ .n_draft = 0, .receipt = null };
+        const m_verify: u32 = 1 + cap;
+        if (out_verify_argmax.len < m_verify) return error.BatchTooLarge;
+
+        sl.dirty = true;
+        const t_start_ns = gpu_step.monotonicNowNs();
+        const kv0 = sl.kv_pos;
+        const rt0 = self.last_runtime_compile_count;
+
+        try self.scratch_arena.reset();
+
+        // 1. Stage tiny non-overlaid host buffers at offset 0 of `scratch_arena` BEFORE `beginCommandBuffer`.
+        const draft_host = try drafter_mtp.stageMtpDraftChainHost(
+            &self.scratch_arena,
+            self.cfg,
+            &sl.mtp.?,
+            root_token,
+            cap,
+            m_verify,
+        );
+        const verify_argmax_gpu = try self.scratch_arena.allocTensor(&.{@intCast(m_verify)}, .int32);
+        var ple_prev_hist_opt: ?qs.Tensor = null;
+        if (self.cfg.has_ple and self.weights.ple_table != null) {
+            if (ple_ngram) |nh| {
+                if (nh.n_heads > 0 and nh.ngram_size >= 2 and nh.ngram_size <= ple_hash.MAX_NGRAM_SIZE) {
+                    const ctx_len: usize = @intCast(nh.ngram_size - 1);
+                    const ph = try self.scratch_arena.allocTensor(&.{ 1, @intCast(ctx_len) }, .uint32);
+                    const ph_s = ph.hostSlice(u32).?;
+                    if (sl.ple_prev_valid) {
+                        for (0..ctx_len) |k| ph_s[k] = sl.ple_prev_toks[k];
+                    } else {
+                        @memset(ph_s, nh.eos);
+                    }
+                    ple_prev_hist_opt = ph;
+                }
+            }
+        }
+
+        // 2. Prepare verify `StepScratchPlan` at `post_stage_off` (all verify `PHASE_PERSISTENT`
+        //    buffers allocated & host-staged BEFORE `beginCommandBuffer` -> 0 `Error.Busy`, 0 CPU races!).
+        const dev_in: forward_dataflow.DeviceVerifyInput = .{
+            .ids_i32 = draft_host.draft_ids_gpu, // exact [1 + cap] i32
+            .ple_prev_hist = ple_prev_hist_opt,
+        };
+        const prep = try forward_dataflow.prepareForwardStep(
+            self.ctx.dev,
+            &self.scratch_arena,
+            &self.weights,
+            self.cfg,
+            self.active_route,
+            .tree_verify,
+            null,
+            dev_in,
+            sl,
+            true,
+            null,
+            ple_ngram,
+        );
+
+        // 3. Encode ENTIRE draft -> verify -> GPU argmax+finite chain into ONE CommandBuffer!
+        var step = try gpu_step.StepScope.begin(&self.ctx, &self.scratch_arena);
+        errdefer step.abort();
+        const enc = &step.enc;
+        const vocab: i32 = @intCast(self.cfg.vocab_size);
+
+        var logits_row0 = try qs.Tensor.initContiguous(
+            sl.logits_f32.mtlBuf(),
+            sl.logits_f32.byteOffset(),
+            sl.logits_f32.hostPtr(),
+            &.{ 1, vocab },
+            .float32,
+        );
+        logits_row0.owner = sl.logits_f32.owner;
+
+        // 3a. Active drafter chain (`draft_ids_gpu[1..1+cap]`) in transient `[prep.sc.persistent_end ..)`
+        switch (drafter_kind) {
+            .mtp => {
+                var draft_sc = drafter_mtp.ScratchCursor.fromArenaAt(&self.scratch_arena, prep.sc.persistent_end);
+                try drafter_mtp.encodeMtpDraftChain(
+                    self.ctx.dev,
+                    &self.ctx.pipelines,
+                    enc,
+                    &draft_sc,
+                    draft_host,
+                    &self.weights,
+                    &self.weights.mtp.?,
+                    self.cfg,
+                    self.active_route,
+                    &sl.mtp.?,
+                    logits_row0,
+                    cap,
+                );
+                // Advance `scratch_arena.offset` past `draft_sc.high_water` so any monotonic
+                // `scratch.allocTensor` inside verify (e.g. `gids`/`vflags`/`ancb`) never overlaps
+                // any GPU buffer read or written by the draft chain in this open CB!
+                if (draft_sc.high_water > self.scratch_arena.offset) {
+                    self.scratch_arena.offset = draft_sc.high_water;
+                    if (self.scratch_arena.offset > self.scratch_arena.high_water) {
+                        self.scratch_arena.high_water = self.scratch_arena.offset;
+                    }
+                }
+            },
+            else => return error.InvalidDraftDepth,
+        }
+        enc.memoryBarrierBuffers();
+
+        // 3b. Read-only target verify (`[1 + cap]` rows) directly consuming `draft_ids_gpu` on GPU!
+        const meta = try forward_dataflow.encodeForwardStepIntoEncoder(
+            self.ctx.dev,
+            &self.ctx.pipelines,
+            enc,
+            null,
+            null,
+            &self.scratch_arena,
+            &prep,
+            &self.weights,
+            self.cfg,
+            self.active_route,
+            .tree_verify,
+            null,
+            sl,
+            true,
+            telemetry,
+        );
+        enc.memoryBarrierBuffers();
+
+        // 3c. GPU Argmax + NaN/Inf check across all `1 + cap` verify logit rows
+        var logits_m = try qs.Tensor.initContiguous(
+            sl.logits_f32.mtlBuf(),
+            sl.logits_f32.byteOffset(),
+            sl.logits_f32.hostPtr(),
+            &.{ @intCast(m_verify), vocab },
+            .float32,
+        );
+        logits_m.owner = sl.logits_f32.owner;
+        _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(self.ctx.dev, &self.ctx.pipelines, enc, .{
+            .logits = logits_m,
+            .part_val = draft_host.part_val,
+            .part_idx = draft_host.part_idx,
+            .out_ids = verify_argmax_gpu,
+            .nonfinite_flag = draft_host.nonfinite_flag,
+            .dst_offset = 0,
+        });
+
+        // 4. ONE `commitAndWait()` for the entire draft + verify + argmax chain!
+        const t_before_commit_ns = gpu_step.monotonicNowNs();
+        const tm = try step.commitAndWait();
+        const t_after_commit_ns = gpu_step.monotonicNowNs();
+
+        // 5. GPU finite check (zero 248K-float CPU scans!)
+        if (draft_host.nonfinite_flag.hostSlice(u32).?[0] != 0) return error.NonFiniteLogits;
+
+        // 6. Read ONLY tiny token ID arrays (`cap` draft tokens + `1 + cap` verify argmaxes)
+        const dids_s = draft_host.draft_ids_gpu.hostSlice(i32) orelse return error.InvalidShape;
+        for (0..cap) |di| out_draft_tokens[di] = @intCast(dids_s[1 + di]);
+        const vam_s = verify_argmax_gpu.hostSlice(i32) orelse return error.InvalidShape;
+        for (0..m_verify) |vi| out_verify_argmax[vi] = @intCast(vam_s[vi]);
+
+        if (drafter_kind == .mtp) {
+            const ms = &sl.mtp.?;
+            const pos_base: u32 = if (ms.head_pos_base >= 0) @intCast(ms.head_pos_base) else 1;
+            ms.draft_pos0 = pos_base + ms.head_seq_offset;
+            ms.draft_k0_valid = true;
+        }
+
+        const vc = &sl.verify_capture.?;
+        vc.active_len = m_verify;
+        vc.active_kv_pos = sl.kv_pos;
+        vc.active_tokens[0] = root_token;
+        @memcpy(vc.active_tokens[1 .. 1 + cap], out_draft_tokens[0..cap]);
+        vc.gdn_full_accept_valid = meta.vc_gdn_full_accept;
+
+        try prep.plan.expected_calls.verify(telemetry);
+        const rcpt: gpu_step.StepReceipt = .{
+            .active_route = self.active_route,
+            .command_buffers = step.total_cbs,
+            .host_sync_drains = 0,
+            .gpu_elapsed_ms = tm.elapsedMs(),
+            .encode_elapsed_ms = gpu_step.elapsedMs(t_start_ns, t_before_commit_ns),
+            .wall_elapsed_ms = gpu_step.elapsedMs(t_start_ns, t_after_commit_ns),
+            .total_kernel_calls = telemetry.total(),
+        };
+        self.last_receipt = rcpt;
+        self.logStepTiming("spec_chain", m_verify, kv0, true, rcpt, rt0);
+        return .{ .n_draft = cap, .receipt = rcpt };
     }
 
     /// ONE single-owner atomic commit moving ALL 4 subsystems (GDN, Full-Attention KV/QSA,

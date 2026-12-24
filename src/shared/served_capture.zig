@@ -663,6 +663,88 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .out_sink = pf_sink,
             .num_pages = 4,
         });
+        // Capture the 5 fast MTP & DFlash2 speculative decoding `qwen4_model` graphs into the
+        // ONE `qwen4_served.metallib` (`rt_jit == 0`):
+        //   - `qwen4_quant_bf16_to_q4_g64`
+        //   - `qwen4_q4_g64_moe_decode_s1_swiglu`
+        //   - `qwen4_q4_g64_moe_decode_s2_sum_shared`
+        //   - `qwen4_argmax_finite_f32_stage1` & `qwen4_argmax_finite_f32_stage2`
+        const q_x = try pf_arena.allocTensor(&.{ 8, 64 }, .bfloat16);
+        const q_w = try pf_arena.allocTensor(&.{ 8, 8 }, .uint32);
+        const q_s = try pf_arena.allocTensor(&.{ 8, 1 }, .bfloat16);
+        const q_b = try pf_arena.allocTensor(&.{ 8, 1 }, .bfloat16);
+        _ = try qwen4_model.dispatch.encodeQuantBf16ToQ4G64(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = q_x,
+            .w_q = q_w,
+            .scales = q_s,
+            .biases = q_b,
+        });
+        const moe_x = try pf_arena.allocTensor(&.{ 1, 64 }, .bfloat16);
+        const moe_gu_w = try pf_arena.allocTensor(&.{ 4, 128, 8 }, .uint32);
+        const moe_gu_s = try pf_arena.allocTensor(&.{ 4, 128, 1 }, .bfloat16);
+        const moe_gu_b = try pf_arena.allocTensor(&.{ 4, 128, 1 }, .bfloat16);
+        const moe_inds = try pf_arena.allocTensor(&.{2}, .uint32);
+        const moe_scores = try pf_arena.allocTensor(&.{2}, .bfloat16);
+        const moe_act = try pf_arena.allocTensor(&.{ 2, 64 }, .bfloat16);
+        const moe_dn_w = try pf_arena.allocTensor(&.{ 4, 64, 8 }, .uint32);
+        const moe_dn_s = try pf_arena.allocTensor(&.{ 4, 64, 1 }, .bfloat16);
+        const moe_dn_b = try pf_arena.allocTensor(&.{ 4, 64, 1 }, .bfloat16);
+        const moe_sh = try pf_arena.allocTensor(&.{ 1, 64 }, .bfloat16);
+        const moe_sg = try pf_arena.allocTensor(&.{1}, .bfloat16);
+        const moe_y = try pf_arena.allocTensor(&.{ 1, 64 }, .bfloat16);
+        _ = try qwen4_model.dispatch.encodeQ4G64MoeDecodeS1Swiglu(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = moe_x,
+            .w_q = moe_gu_w,
+            .scales = moe_gu_s,
+            .biases = moe_gu_b,
+            .inds = moe_inds,
+            .act_out = moe_act,
+        });
+        enc.memoryBarrierBuffers();
+        _ = try qwen4_model.dispatch.encodeQ4G64MoeDecodeS2SumShared(ctx.dev, &ctx.pipelines, &enc, .{
+            .act_in = moe_act,
+            .w_q = moe_dn_w,
+            .scales = moe_dn_s,
+            .biases = moe_dn_b,
+            .inds = moe_inds,
+            .scores = moe_scores,
+            .sh_down = moe_sh,
+            .sg_logit = moe_sg,
+            .y_out = moe_y,
+        });
+        const am_logits = try pf_arena.allocTensor(&.{ 1, 256 }, .float32);
+        const am_pv = try pf_arena.allocTensor(&.{ 1, 64 }, .float32);
+        const am_pi = try pf_arena.allocTensor(&.{ 1, 64 }, .int32);
+        const am_out = try pf_arena.allocTensor(&.{2}, .int32);
+        const am_nf = try pf_arena.allocTensor(&.{1}, .uint32);
+        _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(ctx.dev, &ctx.pipelines, &enc, .{
+            .logits = am_logits,
+            .part_val = am_pv,
+            .part_idx = am_pi,
+            .out_ids = am_out,
+            .nonfinite_flag = am_nf,
+            .dst_offset = 0,
+        });
+        // Capture all 3 `encodePleGatherDevice` (`PleDeviceIdsHashLoader`) variants + `embedTakeTile`
+        // for 1-CB chained draft -> verify (`rt_jit == 0` across every PLE format & route).
+        const ple_tbl = try pf_arena.allocTensor(&.{ 16, 512 }, .uint64);
+        const ple_ids = try pf_arena.allocTensor(&.{ 1, 3 }, .int32);
+        const ple_prev = try pf_arena.allocTensor(&.{ 1, 2 }, .uint32);
+        const ple_p81 = try pf_arena.allocTensor(&.{81}, .int64);
+        const ple_out = try pf_arena.allocTensor(&.{ 3, 8, 128 }, .bfloat16);
+        for ([_]qwen4_model.dispatch.PleRowFormat{ .bf16, .hint4l_g16, .hint4xl_g16_m8 }) |pfmt| {
+            _ = try qwen4_model.dispatch.encodePleGatherDevice(ctx.dev, &ctx.pipelines, &enc, .{
+                .table = ple_tbl,
+                .ids_2d = ple_ids,
+                .prev_hist = ple_prev,
+                .params_i64 = ple_p81,
+                .out = ple_out,
+            }, .{ .total_tokens = 3, .n_heads = 8, .format = pfmt });
+        }
+        const emb_tbl = try pf_arena.allocTensor(&.{ 16, 2048 }, .bfloat16);
+        const emb_ids = try pf_arena.allocTensor(&.{3}, .int32);
+        const emb_out = try pf_arena.allocTensor(&.{ 3, 4, 2048 }, .bfloat16);
+        try qs.ops.embedTakeTile(ctx.dev, &ctx.pipelines, &enc, emb_tbl, emb_ids, emb_out, 4);
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -946,7 +1028,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             var cand_v = [_]qs.Tensor{try s_arena.allocTensor(&.{ 1, 2, 8, 256 }, .bfloat16)};
             var cand_kr = [_]qs.Tensor{try s_arena.allocTensor(&.{ 8, 128 }, .bfloat16)};
             const ple_cat = try s_arena.allocTensor(&.{ 1, 33, 8192 }, .bfloat16);
-            const vh_stream = try s_arena.allocTensor(&.{ 65, 8192 }, .bfloat16);
+            const vh_stream = try s_arena.allocTensor(&.{ 66, 8192 }, .bfloat16);
             const mtp_st: spec_decode.MtpSlotState = .{
                 .k_cache = try s_arena.allocTensor(&.{ 1, 2, @intCast(ctx_win), 256 }, .bfloat16),
                 .v_cache = try s_arena.allocTensor(&.{ 1, 2, @intCast(ctx_win), 256 }, .bfloat16),
@@ -1081,7 +1163,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 .qsa_offs = try sc_arena.allocTensor(&.{4}, .int32),
             };
             const mtp_cap_host_pf: drafter_mtp.MtpHostScratch = .{
-                .tok_ids = try sc_arena.allocTensor(&.{65}, .int32),
+                .tok_ids = try sc_arena.allocTensor(&.{66}, .int32),
                 .qsa_offs = try sc_arena.allocTensor(&.{20}, .int32),
             };
             const mtp_cap_host_cm: drafter_mtp.MtpHostScratch = .{
@@ -1093,20 +1175,192 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 std.debug.print("served_capture: MTP encodeObserveTrunk (m=8) failed: {s}\n", .{@errorName(err)});
                 return err;
             };
-            // Also capture prefill observe (`s_len = 64 > SUPPORTED_L2_MAX_BM=16`) so
-            // `qs_fus__hc_prefill_down_split_noinj_f16` & `qs_fus__hc_silu_quant_rf_part_f16`
-            // are AOT-compiled into the single `.metallib` (`rt_jit == 0`!).
+            // Also capture prefill observe (`s_len = 65 > HC_DEC_MAX_M=64`) so both tiled and
+            // prefill MTP observe kernels are AOT-compiled into the single `.metallib` (`rt_jit == 0`!).
             mtp_obs.reset();
-            drafter_mtp.encodeObserveTrunk(ctx.dev, &ctx.pipelines, &c_enc, &mtp_sc_cur, mtp_cap_host_pf, &weights, &mtp_w, cfg, &mtp_obs, vh_stream, tok_buf[0..65], 0) catch |err| {
-                std.debug.print("served_capture: MTP encodeObserveTrunk (m=65) failed: {s}\n", .{@errorName(err)});
+            drafter_mtp.encodeObserveTrunk(ctx.dev, &ctx.pipelines, &c_enc, &mtp_sc_cur, mtp_cap_host_pf, &weights, &mtp_w, cfg, &mtp_obs, vh_stream, tok_buf[0..66], 0) catch |err| {
+                std.debug.print("served_capture: MTP encodeObserveTrunk (m=66) failed: {s}\n", .{@errorName(err)});
                 return err;
             };
-            drafter_mtp.encodeMtpCommit(ctx.dev, &ctx.pipelines, &c_enc, &mtp_sc_cur, mtp_cap_host_cm, &weights, &mtp_w, cfg, &mtp_obs, 2, tok_buf[0..3], vh_stream, 65) catch |err| {
+            drafter_mtp.encodeMtpCommit(ctx.dev, &ctx.pipelines, &c_enc, &mtp_sc_cur, mtp_cap_host_cm, &weights, &mtp_w, cfg, &mtp_obs, 2, tok_buf[0..3], vh_stream, 66) catch |err| {
                 std.debug.print("served_capture: MTP encodeMtpCommit failed: {s}\n", .{@errorName(err)});
                 return err;
             };
             c_enc.end();
             _ = try c_cb.commitAndWait();
+
+            // Also capture D1 load-time Q4-G64 MTP (`fc_emb`, `fc_hid`, `joined_qkvi`, `o_proj`,
+            // `shared_gate_up`, `shared_down`, `experts = .q4_g64`) AND D3 1-CB chained verify
+            // (`encodeForwardStepIntoEncoder` with `DeviceVerifyInput` + `encodePleGatherDevice`)
+            // so real `m512-1` checkpoints with `MLX_SERVE_QWEN4_MTP_Q4=1` hit `rt_jit == 0`!
+            var q4_mtp_arena = try ctx.createArena(512 * 1024 * 1024);
+            defer q4_mtp_arena.deinit();
+            var mtp_self_q4 = weights.layers[3].attn.full;
+            mtp_self_q4.q_proj = try allocQ4G64Linear(&q4_mtp_arena, 8192, 2048);
+            mtp_self_q4.k_proj = try allocQ4G64Linear(&q4_mtp_arena, 512, 2048);
+            mtp_self_q4.v_proj = try allocQ4G64Linear(&q4_mtp_arena, 512, 2048);
+            mtp_self_q4.idx_qk = try allocQ4G64Linear(&q4_mtp_arena, 640, 2048);
+            mtp_self_q4.joined_qkvi = try allocQ4G64Linear(&q4_mtp_arena, 9856, 2048);
+            mtp_self_q4.o_proj = try allocQ4G64Linear(&q4_mtp_arena, 2048, 4096);
+            var mtp_moe_q4 = weights.layers[3].moe;
+            mtp_moe_q4.shared_gate = try allocQ4G64Linear(&q4_mtp_arena, 512, 2048);
+            mtp_moe_q4.shared_up = try allocQ4G64Linear(&q4_mtp_arena, 512, 2048);
+            mtp_moe_q4.shared_gate_up = try allocQ4G64Linear(&q4_mtp_arena, 1024, 2048);
+            mtp_moe_q4.shared_down = try allocQ4G64Linear(&q4_mtp_arena, 2048, 512);
+            mtp_moe_q4.experts = .{ .q4_g64 = .{
+                .gu_w = try q4_mtp_arena.allocTensor(&.{ 256, 1024, 256 }, .uint32),
+                .gu_s = try q4_mtp_arena.allocTensor(&.{ 256, 1024, 32 }, .bfloat16),
+                .gu_b = try q4_mtp_arena.allocTensor(&.{ 256, 1024, 32 }, .bfloat16),
+                .dn_w = try q4_mtp_arena.allocTensor(&.{ 256, 2048, 64 }, .uint32),
+                .dn_s = try q4_mtp_arena.allocTensor(&.{ 256, 2048, 8 }, .bfloat16),
+                .dn_b = try q4_mtp_arena.allocTensor(&.{ 256, 2048, 8 }, .bfloat16),
+            } };
+            const mtp_w_q4: model_weights.MtpTensorBlock = .{
+                .prefix = "mtp",
+                .pre_norm_emb = mtp_w.pre_norm_emb,
+                .pre_norm_hid = mtp_w.pre_norm_hid,
+                .fc_emb = try allocQ4G64Linear(&q4_mtp_arena, 2048, 2048),
+                .fc_hid = try allocQ4G64Linear(&q4_mtp_arena, 2048, 2048),
+                .fc_hid_flat = false,
+                .hc_attn = mtp_w.hc_attn,
+                .self_attn = mtp_self_q4,
+                .hc_mlp = mtp_w.hc_mlp,
+                .moe = mtp_moe_q4,
+                .mixer = mtp_w.mixer,
+            };
+            weights.mtp = mtp_w_q4;
+
+            var mtp_q4_cap = mtp_st;
+            _ = drafter_mtp.runMtpDraftStep(ctx, &sc_arena, &weights, &mtp_w_q4, cfg, .hint8, &mtp_q4_cap, logits, 1, 2, &d_out) catch |err| {
+                std.debug.print("served_capture: Q4-G64 MTP draft dense failed: {s}\n", .{@errorName(err)});
+                return err;
+            };
+            mtp_q4_cap.head_seq_offset = min_sparse_pos + 2;
+            mtp_q4_cap.qsa_nb_cached = (min_sparse_pos + 2) / 4;
+            mtp_q4_cap.qsa_tail_len = (min_sparse_pos + 2) % 4;
+            mtp_q4_cap.last_pos = min_sparse_pos + 2;
+            _ = drafter_mtp.runMtpDraftStep(ctx, &sc_arena, &weights, &mtp_w_q4, cfg, .hint8, &mtp_q4_cap, logits, 1, 2, &d_out) catch |err| {
+                std.debug.print("served_capture: Q4-G64 MTP draft sparse failed: {s}\n", .{@errorName(err)});
+                return err;
+            };
+
+            try sc_arena.reset();
+            var q4_cb = try ctx.beginCommandBuffer(false);
+            errdefer q4_cb.release();
+            var q4_enc = try q4_cb.beginComputeConcurrent();
+            const q4_host_sm: drafter_mtp.MtpHostScratch = .{
+                .tok_ids = try sc_arena.allocTensor(&.{8}, .int32),
+                .qsa_offs = try sc_arena.allocTensor(&.{4}, .int32),
+            };
+            const q4_host_pf: drafter_mtp.MtpHostScratch = .{
+                .tok_ids = try sc_arena.allocTensor(&.{66}, .int32),
+                .qsa_offs = try sc_arena.allocTensor(&.{20}, .int32),
+            };
+            const q4_host_cm: drafter_mtp.MtpHostScratch = .{
+                .tok_ids = try sc_arena.allocTensor(&.{4}, .int32),
+                .qsa_offs = try sc_arena.allocTensor(&.{4}, .int32),
+            };
+            var q4_sc_cur = drafter_mtp.ScratchCursor.fromArena(&sc_arena);
+            var mtp_q4_obs = mtp_st;
+            mtp_q4_obs.reset();
+            drafter_mtp.encodeObserveTrunk(ctx.dev, &ctx.pipelines, &q4_enc, &q4_sc_cur, q4_host_sm, &weights, &mtp_w_q4, cfg, &mtp_q4_obs, vh_stream, tok_buf[0..8], 0) catch |err| {
+                std.debug.print("served_capture: Q4-G64 MTP encodeObserveTrunk (m=8) failed: {s}\n", .{@errorName(err)});
+                return err;
+            };
+            mtp_q4_obs.reset();
+            drafter_mtp.encodeObserveTrunk(ctx.dev, &ctx.pipelines, &q4_enc, &q4_sc_cur, q4_host_pf, &weights, &mtp_w_q4, cfg, &mtp_q4_obs, vh_stream, tok_buf[0..66], 0) catch |err| {
+                std.debug.print("served_capture: Q4-G64 MTP encodeObserveTrunk (m=66) failed: {s}\n", .{@errorName(err)});
+                return err;
+            };
+            drafter_mtp.encodeMtpCommit(ctx.dev, &ctx.pipelines, &q4_enc, &q4_sc_cur, q4_host_cm, &weights, &mtp_w_q4, cfg, &mtp_q4_obs, 2, tok_buf[0..3], vh_stream, 66) catch |err| {
+                std.debug.print("served_capture: Q4-G64 MTP encodeMtpCommit failed: {s}\n", .{@errorName(err)});
+                return err;
+            };
+            q4_enc.end();
+            _ = try q4_cb.commitAndWait();
+
+            // Capture D3 1-CB chained verify (`prepareForwardStep` + `encodeForwardStepIntoEncoder` with `DeviceVerifyInput`)
+            for ([_]struct { m: u32, kv: u32 }{
+                .{ .m = 2, .kv = 16 },
+                .{ .m = 3, .kv = 16 },
+                .{ .m = 3, .kv = min_sparse_pos + 2 },
+            }) |dc| {
+                var slot_d3: forward_dataflow.SlotDataflowState = .{
+                    .gdn_states = &gdn_states,
+                    .gdn_conv_states = &gdn_convs,
+                    .gdn_states_alt = &gdn_states_alt,
+                    .gdn_conv_states_alt = &gdn_convs_alt,
+                    .gdn_buf_idx = 0,
+                    .kv_k_caches = &kvk,
+                    .kv_v_caches = &kvv,
+                    .qsa_k_pools = &qsa_kp,
+                    .qsa_k_raw_tails = &qsa_kt,
+                    .qsa_k_tail_lens = &qsa_tl,
+                    .qsa_nb_cached = &qsa_nb,
+                    .ple_conv_state = ple_cs,
+                    .ple_conv_valid = true,
+                    .ple_prev_toks = @splat(1),
+                    .ple_prev_valid = true,
+                    .kv_pos = dc.kv,
+                    .logits_f32 = logits,
+                    .verify_capture = .{
+                        .gdn_pk = &gdn_pk,
+                        .gdn_pv = &gdn_pv,
+                        .gdn_pg = &gdn_pg,
+                        .gdn_conv_in = &gdn_ci,
+                        .attn_cand_k = &cand_k,
+                        .attn_cand_v = &cand_v,
+                        .attn_cand_kraw = &cand_kr,
+                        .ple_conv_cat = ple_cat,
+                        .verify_h_stream = vh_stream,
+                        .has_verify_h_stream = true,
+                    },
+                    .mtp = mtp_st,
+                };
+                qsa_nb[0] = dc.kv / 4;
+                qsa_tl[0] = dc.kv % 4;
+                try sc_arena.reset();
+                const d_ids = try sc_arena.allocTensor(&.{@intCast(dc.m)}, .int32);
+                const d_ph = try sc_arena.allocTensor(&.{ 1, @intCast(ple_nh.ngram_size - 1) }, .uint32);
+                const prep = try forward_dataflow.prepareForwardStep(
+                    ctx.dev,
+                    &sc_arena,
+                    &weights,
+                    cfg,
+                    .hint8,
+                    .tree_verify,
+                    null,
+                    .{ .ids_i32 = d_ids, .ple_prev_hist = d_ph },
+                    &slot_d3,
+                    true,
+                    null,
+                    &ple_nh,
+                );
+                var d3_cb = try ctx.beginCommandBuffer(false);
+                errdefer d3_cb.release();
+                var d3_enc = try d3_cb.beginComputeConcurrent();
+                var tel_d3: telemetry_mod.CallTelemetry = .{};
+                _ = try forward_dataflow.encodeForwardStepIntoEncoder(
+                    ctx.dev,
+                    &ctx.pipelines,
+                    &d3_enc,
+                    null,
+                    null,
+                    &sc_arena,
+                    &prep,
+                    &weights,
+                    cfg,
+                    .hint8,
+                    .tree_verify,
+                    null,
+                    &slot_d3,
+                    true,
+                    &tel_d3,
+                );
+                d3_enc.end();
+                _ = try d3_cb.commitAndWait();
+            }
+
             weights.mtp = null;
         }
     }

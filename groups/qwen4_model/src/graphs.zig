@@ -56,6 +56,13 @@ const CONSTRAINTS_8: c.OperandConstraints = .{
     .max_buffers = 8,
 };
 
+const CONSTRAINTS_10: c.OperandConstraints = .{
+    .allowed_value_types = ALL_VT,
+    .allowed_addr_spaces = ALL_ADDR,
+    .allowed_index_domains = ALL_DOMAINS,
+    .max_buffers = 10,
+};
+
 const RATIO_1_1: c.WidthRatio = .{ .in_width = 1, .out_width = 1 };
 const VT_F32: c.ValueType = .{ .dtype = .float32 };
 const VT_BF16: c.ValueType = .{ .dtype = .bfloat16 };
@@ -1507,6 +1514,638 @@ pub const graph_qwen4_gpu_prefault_pages_u32: tree.Graph = .{
     },
 };
 
+// ── 10. Load-Time BF16 -> Affine Q4-G64 Quantizer (`QuantBf16ToQ4G64Core`) ──
+
+pub const node_quant_bf16_to_q4_g64_loader: tree.KernelNode = tree.KernelNode.init(
+    "quant_bf16_to_q4_g64_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "x_in", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "QuantBf16ToQ4G64Loader",
+        .cpp_header = "qwen4_model/quant_bf16_to_q4_g64.qkh.hpp",
+    },
+    makeRefFn("quant_bf16_to_q4_g64_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_quant_bf16_to_q4_g64_sb_store: tree.KernelNode = tree.KernelNode.init(
+    "quant_bf16_to_q4_g64_sb_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "scales", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+            .{ .name = "biases", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "QuantBf16ToQ4G64SbStore",
+        .cpp_header = "qwen4_model/quant_bf16_to_q4_g64.qkh.hpp",
+    },
+    makeRefFn("quant_bf16_to_q4_g64_sb_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_quant_bf16_to_q4_g64_store: tree.KernelNode = tree.KernelNode.init(
+    "quant_bf16_to_q4_g64_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "w_q", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "QuantBf16ToQ4G64Store",
+        .cpp_header = "qwen4_model/quant_bf16_to_q4_g64.qkh.hpp",
+    },
+    makeRefFn("quant_bf16_to_q4_g64_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    &node_quant_bf16_to_q4_g64_sb_store,
+);
+
+const QUANT_BF16_TO_Q4_G64_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "total_groups", .spec = .scalar_u32, .required = true },
+};
+
+pub const graph_qwen4_quant_bf16_to_q4_g64: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_quant_bf16_to_q4_g64",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_U32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &QUANT_BF16_TO_Q4_G64_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "QuantBf16ToQ4G64Core",
+                .cpp_header = "qwen4_model/quant_bf16_to_q4_g64.qkh.hpp",
+            },
+            CONSTRAINTS_8,
+            0,
+            makeRefFn("quant_bf16_to_q4_g64_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_quant_bf16_to_q4_g64_loader, .store = &node_quant_bf16_to_q4_g64_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{ .{ .in = VT_U32, .out = VT_U32 }, .{ .in = VT_U32, .out = VT_BF16 } },
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
+// ── 11. Affine Q4-G64 M=1 MoE Decode (Stage 1 SwiGLU & Stage 2 Sum+Shared) ──
+
+pub const node_q4_g64_moe_s1_loader: tree.KernelNode = tree.KernelNode.init(
+    "q4_g64_moe_s1_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "x_in", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "scales", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+            .{ .name = "biases", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+            .{ .name = "inds", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "Q4G64MoeS1Loader",
+        .cpp_header = "qwen4_model/q4_g64_moe_decode.qkh.hpp",
+    },
+    makeRefFn("q4_g64_moe_s1_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_q4_g64_moe_s1_store: tree.KernelNode = tree.KernelNode.init(
+    "q4_g64_moe_s1_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "act_out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "Q4G64MoeS1SwigluStore",
+        .cpp_header = "qwen4_model/q4_g64_moe_decode.qkh.hpp",
+    },
+    makeRefFn("q4_g64_moe_s1_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const Q4_G64_MOE_S1_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "w_q", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+    .{ .name = "e_dim", .spec = .scalar_u32, .required = true },
+    .{ .name = "i_dim", .spec = .scalar_u32, .required = true },
+    .{ .name = "h_dim", .spec = .scalar_u32, .required = true },
+    .{ .name = "topk", .spec = .scalar_u32, .required = true },
+};
+
+pub const graph_qwen4_q4_g64_moe_decode_s1_swiglu: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_q4_g64_moe_decode_s1_swiglu",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &Q4_G64_MOE_S1_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "Q4G64MoeDecodeS1SwigluCore",
+                .cpp_header = "qwen4_model/q4_g64_moe_decode.qkh.hpp",
+            },
+            CONSTRAINTS_8,
+            0,
+            makeRefFn("q4_g64_moe_decode_s1_swiglu_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_q4_g64_moe_s1_loader, .store = &node_q4_g64_moe_s1_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
+pub const node_q4_g64_moe_s2_loader: tree.KernelNode = tree.KernelNode.init(
+    "q4_g64_moe_s2_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "act_in", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "scales", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+            .{ .name = "biases", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+            .{ .name = "inds", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+            .{ .name = "scores", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "Q4G64MoeS2Loader",
+        .cpp_header = "qwen4_model/q4_g64_moe_decode.qkh.hpp",
+    },
+    makeRefFn("q4_g64_moe_s2_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_q4_g64_moe_s2_store: tree.KernelNode = tree.KernelNode.init(
+    "q4_g64_moe_s2_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "sh_down", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "sg_logit", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "y_out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "Q4G64MoeS2SharedStore",
+        .cpp_header = "qwen4_model/q4_g64_moe_decode.qkh.hpp",
+    },
+    makeRefFn("q4_g64_moe_s2_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const Q4_G64_MOE_S2_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "w_q", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+    .{ .name = "e_dim", .spec = .scalar_u32, .required = true },
+    .{ .name = "h_dim", .spec = .scalar_u32, .required = true },
+    .{ .name = "i_dim", .spec = .scalar_u32, .required = true },
+    .{ .name = "topk", .spec = .scalar_u32, .required = true },
+};
+
+pub const graph_qwen4_q4_g64_moe_decode_s2_sum_shared: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_q4_g64_moe_decode_s2_sum_shared",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &Q4_G64_MOE_S2_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "Q4G64MoeDecodeS2SumSharedCore",
+                .cpp_header = "qwen4_model/q4_g64_moe_decode.qkh.hpp",
+            },
+            CONSTRAINTS_10,
+            0,
+            makeRefFn("q4_g64_moe_decode_s2_sum_shared_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_q4_g64_moe_s2_loader, .store = &node_q4_g64_moe_s2_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_10,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_10,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
+// ── 12. Two-Stage Deterministic F32 Argmax + Non-Finite Detector (2 graphs) ─
+
+pub const node_argmax_finite_f32_s1_loader: tree.KernelNode = tree.KernelNode.init(
+    "argmax_finite_f32_s1_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "logits", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "ArgmaxFiniteF32Stage1Loader",
+        .cpp_header = "qwen4_model/argmax_finite_f32.qkh.hpp",
+    },
+    makeRefFn("argmax_finite_f32_s1_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_argmax_finite_f32_s1_flag_store: tree.KernelNode = tree.KernelNode.init(
+    "argmax_finite_f32_s1_flag_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_I32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "nonfinite_flag", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "ArgmaxFiniteF32Stage1FlagStore",
+        .cpp_header = "qwen4_model/argmax_finite_f32.qkh.hpp",
+    },
+    makeRefFn("argmax_finite_f32_s1_flag_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_argmax_finite_f32_s1_idx_store: tree.KernelNode = tree.KernelNode.init(
+    "argmax_finite_f32_s1_idx_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_I32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "part_idx", .spec = .{ .buffer_wo = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "ArgmaxFiniteF32Stage1IdxStore",
+        .cpp_header = "qwen4_model/argmax_finite_f32.qkh.hpp",
+    },
+    makeRefFn("argmax_finite_f32_s1_idx_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    &node_argmax_finite_f32_s1_flag_store,
+);
+
+const ARGMAX_FINITE_S1_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "part_val", .spec = .{ .buffer_wo = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+    .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
+    .{ .name = "vocab", .spec = .scalar_u32, .required = true },
+};
+
+pub const graph_qwen4_argmax_finite_f32_stage1: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_argmax_finite_f32_stage1",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &ARGMAX_FINITE_S1_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "ArgmaxFiniteF32Stage1Core",
+                .cpp_header = "qwen4_model/argmax_finite_f32.qkh.hpp",
+            },
+            CONSTRAINTS_8,
+            96, // s_val[8] (32 B) + s_idx[8] (32 B) + s_bad[8] (32 B)
+            makeRefFn("argmax_finite_f32_stage1_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_argmax_finite_f32_s1_loader, .store = &node_argmax_finite_f32_s1_idx_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{ .{ .in = VT_F32, .out = VT_I32 }, .{ .in = VT_I32, .out = VT_U32 } },
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
+pub const node_argmax_finite_f32_s2_loader: tree.KernelNode = tree.KernelNode.init(
+    "argmax_finite_f32_s2_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "part_val", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "part_idx", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "ArgmaxFiniteF32Stage2Loader",
+        .cpp_header = "qwen4_model/argmax_finite_f32.qkh.hpp",
+    },
+    makeRefFn("argmax_finite_f32_s2_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_argmax_finite_f32_s2_store: tree.KernelNode = tree.KernelNode.init(
+    "argmax_finite_f32_s2_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_I32, .out = VT_I32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "out_ids", .spec = .{ .buffer_wo = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "ArgmaxFiniteF32Stage2Store",
+        .cpp_header = "qwen4_model/argmax_finite_f32.qkh.hpp",
+    },
+    makeRefFn("argmax_finite_f32_s2_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const ARGMAX_FINITE_S2_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
+    .{ .name = "dst_offset", .spec = .scalar_u32, .required = true },
+};
+
+pub const graph_qwen4_argmax_finite_f32_stage2: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_argmax_finite_f32_stage2",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_I32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &ARGMAX_FINITE_S2_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "ArgmaxFiniteF32Stage2Core",
+                .cpp_header = "qwen4_model/argmax_finite_f32.qkh.hpp",
+            },
+            CONSTRAINTS_8,
+            16, // s_val[2] (8 B) + s_idx[2] (8 B)
+            makeRefFn("argmax_finite_f32_stage2_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_argmax_finite_f32_s2_loader, .store = &node_argmax_finite_f32_s2_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_I32, .out = VT_I32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
 // ── Derived Host ABI Params Structs ──────────────────────────────────────────
 
 pub const Dflash2DynConvParams = params.HostParamsType(graph_qwen4_dflash2_dyn_conv_stage0.single);
@@ -1519,8 +2158,13 @@ pub const PleGateSigParams = params.HostParamsType(graph_qwen4_ple_gate_sig_bf16
 pub const QkviSplitParams = params.HostParamsType(graph_qwen4_qkvi_split_bf16.single);
 pub const Hint4lUnpackG16U64Params = params.HostParamsType(graph_qwen4_hint4l_unpack_g16_u64.single);
 pub const GpuPrefaultPagesParams = params.HostParamsType(graph_qwen4_gpu_prefault_pages_u32.single);
+pub const QuantBf16ToQ4G64Params = params.HostParamsType(graph_qwen4_quant_bf16_to_q4_g64.single);
+pub const Q4G64MoeDecodeS1Params = params.HostParamsType(graph_qwen4_q4_g64_moe_decode_s1_swiglu.single);
+pub const Q4G64MoeDecodeS2Params = params.HostParamsType(graph_qwen4_q4_g64_moe_decode_s2_sum_shared.single);
+pub const ArgmaxFiniteF32Stage1Params = params.HostParamsType(graph_qwen4_argmax_finite_f32_stage1.single);
+pub const ArgmaxFiniteF32Stage2Params = params.HostParamsType(graph_qwen4_argmax_finite_f32_stage2.single);
 
-// ── Complete Graph Catalog (20 Composable Qwen4-Model Graphs) ────────────────
+// ── Complete Graph Catalog (25 Composable Qwen4-Model Graphs) ────────────────
 
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_ple_gather_host_bf16 },
@@ -1543,6 +2187,11 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_qkvi_split_bf16 },
     .{ .graph = graph_qwen4_hint4l_unpack_g16_u64 },
     .{ .graph = graph_qwen4_gpu_prefault_pages_u32 },
+    .{ .graph = graph_qwen4_quant_bf16_to_q4_g64 },
+    .{ .graph = graph_qwen4_q4_g64_moe_decode_s1_swiglu },
+    .{ .graph = graph_qwen4_q4_g64_moe_decode_s2_sum_shared },
+    .{ .graph = graph_qwen4_argmax_finite_f32_stage1, .math_mode = "precise" },
+    .{ .graph = graph_qwen4_argmax_finite_f32_stage2, .math_mode = "precise" },
 };
 
 comptime {
@@ -1560,4 +2209,9 @@ comptime {
     if (@sizeOf(QkviSplitParams) != 4) @compileError("QkviSplitParams must be 1 u32 word (4 bytes)");
     if (@sizeOf(Hint4lUnpackG16U64Params) != 8) @compileError("Hint4lUnpackG16U64Params must be 2 u32 words (8 bytes)");
     if (@sizeOf(GpuPrefaultPagesParams) != 4) @compileError("GpuPrefaultPagesParams must be 1 u32 word (4 bytes)");
+    if (@sizeOf(QuantBf16ToQ4G64Params) != 4) @compileError("QuantBf16ToQ4G64Params must be 1 u32 word (4 bytes)");
+    if (@sizeOf(Q4G64MoeDecodeS1Params) != 16) @compileError("Q4G64MoeDecodeS1Params must be 4 u32 words (16 bytes)");
+    if (@sizeOf(Q4G64MoeDecodeS2Params) != 16) @compileError("Q4G64MoeDecodeS2Params must be 4 u32 words (16 bytes)");
+    if (@sizeOf(ArgmaxFiniteF32Stage1Params) != 8) @compileError("ArgmaxFiniteF32Stage1Params must be 2 u32 words (8 bytes)");
+    if (@sizeOf(ArgmaxFiniteF32Stage2Params) != 8) @compileError("ArgmaxFiniteF32Stage2Params must be 2 u32 words (8 bytes)");
 }

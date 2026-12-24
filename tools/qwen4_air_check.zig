@@ -55,6 +55,14 @@ const EXPECTED_SHADERS = [_]ShaderSpec{
     .{ .graph_id = "qwen4_hint4l_unpack_g16_u64" },
     // Load-time all-arena 16 KiB GPU page-table prefault (1 graph)
     .{ .graph_id = "qwen4_gpu_prefault_pages_u32" },
+    // Load-time BF16 -> MLX affine Q4-G64 quantizer (1 graph)
+    .{ .graph_id = "qwen4_quant_bf16_to_q4_g64" },
+    // M=1 affine Q4-G64 MoE decode Stage 1 SwiGLU + Stage 2 sum+shared (2 graphs)
+    .{ .graph_id = "qwen4_q4_g64_moe_decode_s1_swiglu" },
+    .{ .graph_id = "qwen4_q4_g64_moe_decode_s2_sum_shared" },
+    // Two-stage deterministic F32 argmax + non-finite detector (2 graphs)
+    .{ .graph_id = "qwen4_argmax_finite_f32_stage1" },
+    .{ .graph_id = "qwen4_argmax_finite_f32_stage2" },
 };
 
 const MetalToolchain = struct {

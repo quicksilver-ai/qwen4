@@ -5018,18 +5018,91 @@ test "qwen4 35B-geometry MTP repeatability + dense/sparse verify parity (Bug #3/
         }
     }.go;
 
+    const runSpecChained = struct {
+        fn go(ex: *qwen4.metal_executor.MetalExecutor, nh: *const qwen4.ple_hash.NgramHash, prompt: []const u32, out: []u32, drafts_log: []u32) !void {
+            ex.resetSlotState(0);
+            var tel: qwen4.call_telemetry.CallTelemetry = .{};
+            _ = try ex.runForwardStep(0, prompt, .prefill, true, nh, &tel);
+            var cur = argmaxF32Slice(@as([*]const f32, @ptrCast(@alignCast(ex.logitsRowPtr(0, 0).?)))[0..512]);
+            out[0] = cur;
+            var emitted: usize = 1;
+            var d_pos: usize = 0;
+
+            const qd_sess = try qwen4.spec_decode.QuickDraftSession.createMtp(
+                ex.allocator,
+                @intCast(prompt.len),
+                @intCast(out.len - emitted),
+                cur,
+                2,
+            );
+            defer qd_sess.destroy();
+
+            while (emitted < out.len) {
+                const rem = out.len - emitted;
+                if (rem == 1) {
+                    const one = [_]u32{cur};
+                    _ = try ex.runForwardStep(0, &one, .decode_batch, true, nh, &tel);
+                    cur = argmaxF32Slice(@as([*]const f32, @ptrCast(@alignCast(ex.logitsRowPtr(0, 0).?)))[0..512]);
+                    out[emitted] = cur;
+                    emitted += 1;
+                    break;
+                }
+                const d_lim: u32 = @min(@as(u32, 2), @as(u32, @intCast(rem - 1)));
+                var dbuf: [2]u32 = @splat(0);
+                var target_am: [3]u32 = @splat(0);
+                // First run separate draftStep + verifyLinearChain from identical read-only slot state
+                // to prove 0-mismatch bit-identity against 1-CB chained runGreedySpeculativeRound!
+                var sep_draft: [2]u32 = @splat(0);
+                var sep_am: [3]u32 = @splat(0);
+                const nd_sep = try ex.draftStep(0, cur, d_lim, &sep_draft);
+                _ = try ex.verifyLinearChain(0, cur, sep_draft[0..nd_sep], nh, &tel);
+                for (0..1 + nd_sep) |vi| {
+                    sep_am[vi] = argmaxF32Slice(@as([*]const f32, @ptrCast(@alignCast(ex.logitsRowPtr(0, vi).?)))[0..512]);
+                }
+
+                // Now run 1-CB chained draft -> verify -> GPU argmax+finite from the exact same live state!
+                const ch_res = try ex.runGreedySpeculativeRound(0, cur, d_lim, &dbuf, &target_am, nh, &tel);
+                try std.testing.expectEqual(@as(u32, 1), ch_res.receipt.?.command_buffers);
+                try std.testing.expectEqual(nd_sep, ch_res.n_draft);
+                try std.testing.expectEqualSlices(u32, sep_draft[0..nd_sep], dbuf[0..ch_res.n_draft]);
+                try std.testing.expectEqualSlices(u32, sep_am[0 .. 1 + nd_sep], target_am[0 .. 1 + ch_res.n_draft]);
+                try std.testing.expect(ex.slot_states[0].verify_capture.?.gdn_full_accept_valid);
+
+                for (0..ch_res.n_draft) |di| {
+                    if (d_pos < drafts_log.len) {
+                        drafts_log[d_pos] = dbuf[di];
+                        d_pos += 1;
+                    }
+                }
+                const packed_round = try qd_sess.packLinearRound(cur, dbuf[0..ch_res.n_draft]);
+                const verdict = try qd_sess.verifyGreedy(&packed_round, target_am[0..packed_round.len], &.{}, rem);
+                try ex.commitSpeculativeRound(0, verdict.accepted, packed_round.tokens_u32[0..verdict.k_commit], nh, &tel);
+                _ = try qd_sess.commitRound(packed_round.round, &verdict, ch_res.n_draft);
+                for (0..verdict.emitted_len) |ei| {
+                    if (emitted < out.len) {
+                        out[emitted] = verdict.emitted[ei];
+                        emitted += 1;
+                    }
+                }
+                cur = verdict.bonus_token;
+            }
+        }
+    }.go;
+
     var s66_plain: [12]u32 = undefined;
     try runPlain(&exec, &ple_nh, &s66, &s66_plain);
     var p_plain: [8]u32 = undefined;
     try runPlain(&exec, &ple_nh, &p_long, &p_plain);
 
-    // Run alternating & repeated sequence in ONE executor: P_long x2 -> S66 x3 -> P_long -> S66.
+    // Run alternating & repeated sequence in ONE executor: P_long x2 -> S66 x3 -> P_long -> S66 -> Chained P_long & S66!
     var p_spec1: [8]u32 = undefined;
     var p_spec2: [8]u32 = undefined;
     var p_spec3: [8]u32 = undefined;
+    var p_chained: [8]u32 = undefined;
     var p_d1: [16]u32 = @splat(9999);
     var p_d2: [16]u32 = @splat(9999);
     var p_d3: [16]u32 = @splat(9999);
+    var p_d_ch: [16]u32 = @splat(9999);
     try runSpec(&exec, &ple_nh, &p_long, &p_spec1, &p_d1);
     try runSpec(&exec, &ple_nh, &p_long, &p_spec2, &p_d2);
 
@@ -5037,30 +5110,916 @@ test "qwen4 35B-geometry MTP repeatability + dense/sparse verify parity (Bug #3/
     var s66_spec2: [12]u32 = undefined;
     var s66_spec3: [12]u32 = undefined;
     var s66_spec4: [12]u32 = undefined;
+    var s66_chained: [12]u32 = undefined;
     var s66_d1: [24]u32 = @splat(9999);
     var s66_d2: [24]u32 = @splat(9999);
     var s66_d3: [24]u32 = @splat(9999);
     var s66_d4: [24]u32 = @splat(9999);
+    var s66_d_ch: [24]u32 = @splat(9999);
     try runSpec(&exec, &ple_nh, &s66, &s66_spec1, &s66_d1);
     try runSpec(&exec, &ple_nh, &s66, &s66_spec2, &s66_d2);
     try runSpec(&exec, &ple_nh, &s66, &s66_spec3, &s66_d3);
     try runSpec(&exec, &ple_nh, &p_long, &p_spec3, &p_d3);
     try runSpec(&exec, &ple_nh, &s66, &s66_spec4, &s66_d4);
+    try runSpecChained(&exec, &ple_nh, &p_long, &p_chained, &p_d_ch);
+    try runSpecChained(&exec, &ple_nh, &s66, &s66_chained, &s66_d_ch);
 
     try std.testing.expectEqualSlices(u32, &p_plain, &p_spec1);
     try std.testing.expectEqualSlices(u32, &p_spec1, &p_spec2);
     try std.testing.expectEqualSlices(u32, &p_spec1, &p_spec3);
+    try std.testing.expectEqualSlices(u32, &p_spec1, &p_chained);
     try std.testing.expectEqualSlices(u32, &p_d1, &p_d2);
     try std.testing.expectEqualSlices(u32, &p_d1, &p_d3);
+    try std.testing.expectEqualSlices(u32, &p_d1, &p_d_ch);
     try std.testing.expectEqualSlices(u32, &s66_plain, &s66_spec1);
     try std.testing.expectEqualSlices(u32, &s66_spec1, &s66_spec2);
     try std.testing.expectEqualSlices(u32, &s66_spec2, &s66_spec3);
     try std.testing.expectEqualSlices(u32, &s66_spec3, &s66_spec4);
+    try std.testing.expectEqualSlices(u32, &s66_spec1, &s66_chained);
     try std.testing.expectEqualSlices(u32, &s66_d1, &s66_d2);
     try std.testing.expectEqualSlices(u32, &s66_d2, &s66_d3);
     try std.testing.expectEqualSlices(u32, &s66_d3, &s66_d4);
+    try std.testing.expectEqualSlices(u32, &s66_d1, &s66_d_ch);
 
     const rt_after_all = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec.ctx.dev.runtimeCompileCount() else 0;
     try std.testing.expectEqual(rt_before_all, rt_after_all);
-    std.debug.print("[35B-geom MTP gate] P_long(x3) + S66(x4) alternating: 100% bit-exact vs plain, 100% repeatable, gdn_fa=true, rt_jit=0!\n", .{});
+    std.debug.print("[35B-geom MTP gate + D3 1-CB chained] P_long(x4) + S66(x5) alternating: 0-ULP bit-exact vs plain & separate, cmd_bufs=1, gdn_fa=true, rt_jit=0!\n", .{});
+}
+
+fn rintF32(x: f32) f32 {
+    const ax = @abs(x);
+    if (ax >= 8388608.0) return x;
+    const two23: f32 = 8388608.0;
+    return if (x >= 0.0) (x + two23) - two23 else (x - two23) + two23;
+}
+
+fn bf16OrderedKey(bits: u16) i32 {
+    if ((bits & 0x8000) != 0) return -@as(i32, bits & 0x7FFF);
+    return @as(i32, bits);
+}
+
+fn bf16UlpDiff(a: u16, b: u16) u32 {
+    const d = bf16OrderedKey(a) - bf16OrderedKey(b);
+    return @intCast(if (d < 0) -d else d);
+}
+
+fn cpuQuantBf16ToQ4G64(
+    x_bf16: []const u16,
+    w_q_out: []u32,
+    scales_out: []u16,
+    biases_out: []u16,
+    total_groups: usize,
+) void {
+    for (0..total_groups) |g| {
+        const base = g * 64;
+        var vmin: f32 = std.math.inf(f32);
+        var vmax: f32 = -std.math.inf(f32);
+        for (0..64) |i| {
+            const v = bf16ToF32(x_bf16[base + i]);
+            if (v < vmin) vmin = v;
+            if (v > vmax) vmax = v;
+        }
+        const b_u16 = f32ToBf16Rne(vmin);
+        const s_u16 = f32ToBf16Rne((vmax - vmin) / 15.0);
+        biases_out[g] = b_u16;
+        scales_out[g] = s_u16;
+        const bias = bf16ToF32(b_u16);
+        const scale = bf16ToF32(s_u16);
+        const inv_s: f32 = if (scale > 0.0) (1.0 / scale) else 0.0;
+        for (0..8) |wi| {
+            var word: u32 = 0;
+            for (0..8) |j| {
+                const v = bf16ToF32(x_bf16[base + wi * 8 + j]);
+                const qf = std.math.clamp(rintF32((v - bias) * inv_s), 0.0, 15.0);
+                const q: u32 = @intFromFloat(qf);
+                word |= (q << @intCast(j * 4));
+            }
+            w_q_out[g * 8 + wi] = word;
+        }
+    }
+}
+
+test "qwen4_model GPU 0-ULP parity: encodeQuantBf16ToQ4G64 + turbonax q4_row_inv matmul" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(16 * 1024 * 1024);
+    defer arena.deinit();
+
+    // Part A: 2D [13, 256] BF16 -> Q4-G64 with constant group + exact .5 midpoints
+    {
+        const rows: usize = 13;
+        const k: usize = 256;
+        const ng = rows * (k / 64);
+        const x_t = try arena.allocTensor(&.{ @intCast(rows), @intCast(k) }, .bfloat16);
+        const wq_t = try arena.allocTensor(&.{ @intCast(rows), @intCast(k / 8) }, .uint32);
+        const sc_t = try arena.allocTensor(&.{ @intCast(rows), @intCast(k / 64) }, .bfloat16);
+        const bi_t = try arena.allocTensor(&.{ @intCast(rows), @intCast(k / 64) }, .bfloat16);
+
+        const xs = x_t.hostSlice(u16).?;
+        fillBf16(xs, 0x9401_0001, 1.25);
+        // Group 0: constant value (scale == 0 edge case)
+        for (0..64) |i| xs[i] = f32ToBf16Rne(0.375);
+        // Group 1: exact range [0, 15] with .5 midpoints (tests IEEE-754 rint ties-to-even)
+        xs[64] = f32ToBf16Rne(0.0);
+        xs[65] = f32ToBf16Rne(15.0);
+        for (2..64) |i| {
+            xs[64 + i] = f32ToBf16Rne(@as(f32, @floatFromInt(i % 15)) + 0.5);
+        }
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try qwen4_model.dispatch.encodeQuantBf16ToQ4G64(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = x_t,
+            .w_q = wq_t,
+            .scales = sc_t,
+            .biases = bi_t,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const ref_wq = try alloc.alloc(u32, ng * 8);
+        defer alloc.free(ref_wq);
+        const ref_sc = try alloc.alloc(u16, ng);
+        defer alloc.free(ref_sc);
+        const ref_bi = try alloc.alloc(u16, ng);
+        defer alloc.free(ref_bi);
+        cpuQuantBf16ToQ4G64(xs, ref_wq, ref_sc, ref_bi, ng);
+
+        var wq_bad: usize = 0;
+        for (wq_t.hostSlice(u32).?, ref_wq) |a, b| {
+            if (a != b) wq_bad += 1;
+        }
+        const sc_bad = countDiffU16(sc_t.hostSlice(u16).?, ref_sc);
+        const bi_bad = countDiffU16(bi_t.hostSlice(u16).?, ref_bi);
+        std.debug.print("[qwen4_model 0-ULP] quant_bf16_to_q4_g64 2D[13,256]: wq_bad={d} sc_bad={d} bi_bad={d}\n", .{ wq_bad, sc_bad, bi_bad });
+        try std.testing.expectEqual(@as(usize, 0), wq_bad);
+        try std.testing.expectEqual(@as(usize, 0), sc_bad);
+        try std.testing.expectEqual(@as(usize, 0), bi_bad);
+    }
+
+    // Part B: 3D [4, 9, 128] BF16 -> Q4-G64
+    {
+        try arena.reset();
+        const e: usize = 4;
+        const n: usize = 9;
+        const k: usize = 128;
+        const ng = e * n * (k / 64);
+        const x_t = try arena.allocTensor(&.{ @intCast(e), @intCast(n), @intCast(k) }, .bfloat16);
+        const wq_t = try arena.allocTensor(&.{ @intCast(e), @intCast(n), @intCast(k / 8) }, .uint32);
+        const sc_t = try arena.allocTensor(&.{ @intCast(e), @intCast(n), @intCast(k / 64) }, .bfloat16);
+        const bi_t = try arena.allocTensor(&.{ @intCast(e), @intCast(n), @intCast(k / 64) }, .bfloat16);
+        fillBf16(x_t.hostSlice(u16).?, 0x9401_0002, 0.85);
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try qwen4_model.dispatch.encodeQuantBf16ToQ4G64(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = x_t,
+            .w_q = wq_t,
+            .scales = sc_t,
+            .biases = bi_t,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const ref_wq = try alloc.alloc(u32, ng * 8);
+        defer alloc.free(ref_wq);
+        const ref_sc = try alloc.alloc(u16, ng);
+        defer alloc.free(ref_sc);
+        const ref_bi = try alloc.alloc(u16, ng);
+        defer alloc.free(ref_bi);
+        cpuQuantBf16ToQ4G64(x_t.hostSlice(u16).?, ref_wq, ref_sc, ref_bi, ng);
+
+        var wq_bad: usize = 0;
+        for (wq_t.hostSlice(u32).?, ref_wq) |a, b| {
+            if (a != b) wq_bad += 1;
+        }
+        const sc_bad = countDiffU16(sc_t.hostSlice(u16).?, ref_sc);
+        const bi_bad = countDiffU16(bi_t.hostSlice(u16).?, ref_bi);
+        std.debug.print("[qwen4_model 0-ULP] quant_bf16_to_q4_g64 3D[4,9,128]: wq_bad={d} sc_bad={d} bi_bad={d}\n", .{ wq_bad, sc_bad, bi_bad });
+        try std.testing.expectEqual(@as(usize, 0), wq_bad);
+        try std.testing.expectEqual(@as(usize, 0), sc_bad);
+        try std.testing.expectEqual(@as(usize, 0), bi_bad);
+    }
+
+    // Part C: `turbonax.nax_bf16.q4_row_inv.encode` on GPU-quantized weights matches BF16 matmul
+    {
+        try arena.reset();
+        const m: usize = 4;
+        const n: usize = 32;
+        const k: usize = 256;
+        const x_t = try arena.allocTensor(&.{ @intCast(m), @intCast(k) }, .bfloat16);
+        const w_bf16_t = try arena.allocTensor(&.{ @intCast(n), @intCast(k) }, .bfloat16);
+        const wq_t = try arena.allocTensor(&.{ @intCast(n), @intCast(k / 8) }, .uint32);
+        const sc_t = try arena.allocTensor(&.{ @intCast(n), @intCast(k / 64) }, .bfloat16);
+        const bi_t = try arena.allocTensor(&.{ @intCast(n), @intCast(k / 64) }, .bfloat16);
+        const y_t = try arena.allocTensor(&.{ @intCast(m), @intCast(n) }, .bfloat16);
+
+        fillBf16(x_t.hostSlice(u16).?, 0x9401_0003, 0.5);
+        fillBf16(w_bf16_t.hostSlice(u16).?, 0x9401_0004, 0.5);
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try qwen4_model.dispatch.encodeQuantBf16ToQ4G64(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = w_bf16_t,
+            .w_q = wq_t,
+            .scales = sc_t,
+            .biases = bi_t,
+        });
+        enc.memoryBarrierBuffers();
+        _ = try turbonax.nax_bf16.q4_row_inv.encode(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = x_t,
+            .w_q = wq_t,
+            .scales = sc_t,
+            .biases = bi_t,
+            .y_out = y_t,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const xs = x_t.hostSlice(u16).?;
+        const ws = w_bf16_t.hostSlice(u16).?;
+        const wqs = wq_t.hostSlice(u32).?;
+        const scs = sc_t.hostSlice(u16).?;
+        const bis = bi_t.hostSlice(u16).?;
+        const ys = y_t.hostSlice(u16).?;
+
+        var max_deq_ulp: u32 = 0;
+        var sq_err: f64 = 0.0;
+        var sq_ref: f64 = 0.0;
+        for (0..m) |mi| {
+            for (0..n) |ni| {
+                var acc_deq: f32 = 0.0;
+                var acc_bf16: f32 = 0.0;
+                for (0..k / 64) |gi| {
+                    const s_val = bf16ToF32(scs[ni * (k / 64) + gi]);
+                    const b_val = bf16ToF32(bis[ni * (k / 64) + gi]);
+                    for (0..8) |wi| {
+                        const word = wqs[ni * (k / 8) + gi * 8 + wi];
+                        for (0..8) |j| {
+                            const ki = gi * 64 + wi * 8 + j;
+                            const xv = bf16ToF32(xs[mi * k + ki]);
+                            const q: f32 = @floatFromInt((word >> @intCast(j * 4)) & 0xF);
+                            acc_deq += xv * (s_val * q + b_val);
+                            acc_bf16 += xv * bf16ToF32(ws[ni * k + ki]);
+                        }
+                    }
+                }
+                const got_u16 = ys[mi * n + ni];
+                const deq_u16 = f32ToBf16Rne(acc_deq);
+                max_deq_ulp = @max(max_deq_ulp, bf16UlpDiff(got_u16, deq_u16));
+                const diff: f64 = @as(f64, bf16ToF32(got_u16)) - @as(f64, acc_bf16);
+                sq_err += diff * diff;
+                sq_ref += @as(f64, acc_bf16) * @as(f64, acc_bf16);
+            }
+        }
+        const rel_rmse = @sqrt(sq_err / @max(sq_ref, 1e-12));
+        std.debug.print("[qwen4_model parity] quant_bf16_to_q4_g64 -> q4_row_inv: max_deq_ulp={d} rel_rmse_vs_bf16={d:.5}\n", .{ max_deq_ulp, rel_rmse });
+        try std.testing.expect(max_deq_ulp <= 1);
+        try std.testing.expect(rel_rmse < 0.08);
+    }
+}
+
+test "qwen4_model GPU parity: encodeQ4G64MoeDecodeS1Swiglu + encodeQ4G64MoeDecodeS2SumShared" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const cases = [_]struct { e: usize, h: usize, i: usize, topk: usize, seed: u64 }{
+        .{ .e = 16, .h = 256, .i = 128, .topk = 8, .seed = 0x5100_0001 },
+        .{ .e = 8, .h = 2048, .i = 512, .topk = 8, .seed = 0x5100_0002 },
+    };
+
+    for (cases) |tc| {
+        try arena.reset();
+        const x_in = try arena.allocTensor(&.{ 1, @intCast(tc.h) }, .bfloat16);
+        const w_gu_bf16 = try arena.allocTensor(&.{ @intCast(tc.e), @intCast(2 * tc.i), @intCast(tc.h) }, .bfloat16);
+        const w_gu_q = try arena.allocTensor(&.{ @intCast(tc.e), @intCast(2 * tc.i), @intCast(tc.h / 8) }, .uint32);
+        const w_gu_s = try arena.allocTensor(&.{ @intCast(tc.e), @intCast(2 * tc.i), @intCast(tc.h / 64) }, .bfloat16);
+        const w_gu_b = try arena.allocTensor(&.{ @intCast(tc.e), @intCast(2 * tc.i), @intCast(tc.h / 64) }, .bfloat16);
+
+        const w_dn_bf16 = try arena.allocTensor(&.{ @intCast(tc.e), @intCast(tc.h), @intCast(tc.i) }, .bfloat16);
+        const w_dn_q = try arena.allocTensor(&.{ @intCast(tc.e), @intCast(tc.h), @intCast(tc.i / 8) }, .uint32);
+        const w_dn_s = try arena.allocTensor(&.{ @intCast(tc.e), @intCast(tc.h), @intCast(tc.i / 64) }, .bfloat16);
+        const w_dn_b = try arena.allocTensor(&.{ @intCast(tc.e), @intCast(tc.h), @intCast(tc.i / 64) }, .bfloat16);
+
+        const inds = try arena.allocTensor(&.{@intCast(tc.topk)}, .uint32);
+        const scores = try arena.allocTensor(&.{@intCast(tc.topk)}, .bfloat16);
+        const sh_down = try arena.allocTensor(&.{ 1, @intCast(tc.h) }, .bfloat16);
+        const sg_logit = try arena.allocTensor(&.{1}, .bfloat16);
+        const act_out1 = try arena.allocTensor(&.{ @intCast(tc.topk), @intCast(tc.i) }, .bfloat16);
+        const act_out2 = try arena.allocTensor(&.{ @intCast(tc.topk), @intCast(tc.i) }, .bfloat16);
+        const y_out1 = try arena.allocTensor(&.{ 1, @intCast(tc.h) }, .bfloat16);
+        const y_out2 = try arena.allocTensor(&.{ 1, @intCast(tc.h) }, .bfloat16);
+
+        fillBf16(x_in.hostSlice(u16).?, tc.seed + 1, 0.35);
+        fillBf16(w_gu_bf16.hostSlice(u16).?, tc.seed + 2, 0.12);
+        fillBf16(w_dn_bf16.hostSlice(u16).?, tc.seed + 3, 0.12);
+        fillBf16(sh_down.hostSlice(u16).?, tc.seed + 4, 0.4);
+        sg_logit.hostSlice(u16).?[0] = f32ToBf16Rne(0.65);
+
+        const ind_s = inds.hostSlice(u32).?;
+        const sc_s = scores.hostSlice(u16).?;
+        for (0..tc.topk) |slot| {
+            ind_s[slot] = @intCast((slot * 3 + 1) % tc.e);
+            sc_s[slot] = f32ToBf16Rne(0.05 + 0.025 * @as(f32, @floatFromInt(slot)));
+        }
+
+        // Quantize weights on GPU, then run S1+S2 twice to verify determinism + CPU parity.
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try qwen4_model.dispatch.encodeQuantBf16ToQ4G64(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = w_gu_bf16,
+            .w_q = w_gu_q,
+            .scales = w_gu_s,
+            .biases = w_gu_b,
+        });
+        _ = try qwen4_model.dispatch.encodeQuantBf16ToQ4G64(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = w_dn_bf16,
+            .w_q = w_dn_q,
+            .scales = w_dn_s,
+            .biases = w_dn_b,
+        });
+        enc.memoryBarrierBuffers();
+        _ = try qwen4_model.dispatch.encodeQ4G64MoeDecodeS1Swiglu(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = x_in,
+            .w_q = w_gu_q,
+            .scales = w_gu_s,
+            .biases = w_gu_b,
+            .inds = inds,
+            .act_out = act_out1,
+        });
+        _ = try qwen4_model.dispatch.encodeQ4G64MoeDecodeS1Swiglu(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = x_in,
+            .w_q = w_gu_q,
+            .scales = w_gu_s,
+            .biases = w_gu_b,
+            .inds = inds,
+            .act_out = act_out2,
+        });
+        enc.memoryBarrierBuffers();
+        _ = try qwen4_model.dispatch.encodeQ4G64MoeDecodeS2SumShared(ctx.dev, &ctx.pipelines, &enc, .{
+            .act_in = act_out1,
+            .w_q = w_dn_q,
+            .scales = w_dn_s,
+            .biases = w_dn_b,
+            .inds = inds,
+            .scores = scores,
+            .sh_down = sh_down,
+            .sg_logit = sg_logit,
+            .y_out = y_out1,
+        });
+        _ = try qwen4_model.dispatch.encodeQ4G64MoeDecodeS2SumShared(ctx.dev, &ctx.pipelines, &enc, .{
+            .act_in = act_out2,
+            .w_q = w_dn_q,
+            .scales = w_dn_s,
+            .biases = w_dn_b,
+            .inds = inds,
+            .scores = scores,
+            .sh_down = sh_down,
+            .sg_logit = sg_logit,
+            .y_out = y_out2,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        // 0-ULP determinism across repeated runs
+        try std.testing.expectEqual(@as(usize, 0), countDiffU16(act_out1.hostSlice(u16).?, act_out2.hostSlice(u16).?));
+        try std.testing.expectEqual(@as(usize, 0), countDiffU16(y_out1.hostSlice(u16).?, y_out2.hostSlice(u16).?));
+
+        // Exact CPU reference for Stage 1 (SwiGLU)
+        const xs = x_in.hostSlice(u16).?;
+        const gu_q = w_gu_q.hostSlice(u32).?;
+        const gu_s = w_gu_s.hostSlice(u16).?;
+        const gu_b = w_gu_b.hostSlice(u16).?;
+        const act_got = act_out1.hostSlice(u16).?;
+        var max_ulp_s1: u32 = 0;
+        const h_ng = tc.h / 64;
+        const h_nw = tc.h / 8;
+        for (0..tc.topk) |slot| {
+            const ex: usize = ind_s[slot];
+            for (0..tc.i) |col| {
+                const row_g = ex * (2 * tc.i) + col;
+                const row_u = row_g + tc.i;
+                var gate: f32 = 0.0;
+                var up: f32 = 0.0;
+                for (0..h_ng) |gi| {
+                    const wsg = bf16ToF32(gu_s[row_g * h_ng + gi]);
+                    const wbg = bf16ToF32(gu_b[row_g * h_ng + gi]);
+                    const wsu = bf16ToF32(gu_s[row_u * h_ng + gi]);
+                    const wbu = bf16ToF32(gu_b[row_u * h_ng + gi]);
+                    var dpg: f32 = 0.0;
+                    var dpu: f32 = 0.0;
+                    var xsum: f32 = 0.0;
+                    for (0..8) |wi| {
+                        const wg_word = gu_q[row_g * h_nw + gi * 8 + wi];
+                        const wu_word = gu_q[row_u * h_nw + gi * 8 + wi];
+                        for (0..8) |j| {
+                            const xv = bf16ToF32(xs[gi * 64 + wi * 8 + j]);
+                            const qg: f32 = @floatFromInt((wg_word >> @intCast(j * 4)) & 0xF);
+                            const qu: f32 = @floatFromInt((wu_word >> @intCast(j * 4)) & 0xF);
+                            dpg += xv * qg;
+                            dpu += xv * qu;
+                            xsum += xv;
+                        }
+                    }
+                    gate += wsg * dpg + wbg * xsum;
+                    up += wsu * dpu + wbu * xsum;
+                }
+                const sw = (gate / (1.0 + @exp(-gate))) * up;
+                const ref_u16 = f32ToBf16Rne(sw);
+                max_ulp_s1 = @max(max_ulp_s1, bf16UlpDiff(act_got[slot * tc.i + col], ref_u16));
+            }
+        }
+
+        // Exact CPU reference for Stage 2 (weighted sum + shared expert gate)
+        const dn_q = w_dn_q.hostSlice(u32).?;
+        const dn_s = w_dn_s.hostSlice(u16).?;
+        const dn_b = w_dn_b.hostSlice(u16).?;
+        const sh_s = sh_down.hostSlice(u16).?;
+        const sg_val = bf16ToF32(sg_logit.hostSlice(u16).?[0]);
+        const sg_w: f32 = 1.0 / (1.0 + @exp(-sg_val));
+        const y_got = y_out1.hostSlice(u16).?;
+        var max_ulp_s2: u32 = 0;
+        const i_ng = tc.i / 64;
+        const i_nw = tc.i / 8;
+        for (0..tc.h) |col| {
+            var total: f32 = 0.0;
+            for (0..tc.topk) |slot| {
+                const ex: usize = ind_s[slot];
+                const rw = bf16ToF32(sc_s[slot]);
+                const w_row = ex * tc.h + col;
+                var dot: f32 = 0.0;
+                for (0..i_ng) |gi| {
+                    const ws = bf16ToF32(dn_s[w_row * i_ng + gi]);
+                    const wb = bf16ToF32(dn_b[w_row * i_ng + gi]);
+                    var dp: f32 = 0.0;
+                    var xsum: f32 = 0.0;
+                    for (0..8) |wi| {
+                        const w_word = dn_q[w_row * i_nw + gi * 8 + wi];
+                        for (0..8) |j| {
+                            const av = bf16ToF32(act_got[slot * tc.i + gi * 64 + wi * 8 + j]);
+                            const q: f32 = @floatFromInt((w_word >> @intCast(j * 4)) & 0xF);
+                            dp += av * q;
+                            xsum += av;
+                        }
+                    }
+                    dot += ws * dp + wb * xsum;
+                }
+                total += rw * dot;
+            }
+            const ref_u16 = f32ToBf16Rne(total + sg_w * bf16ToF32(sh_s[col]));
+            max_ulp_s2 = @max(max_ulp_s2, bf16UlpDiff(y_got[col], ref_u16));
+        }
+
+        std.debug.print(
+            "[qwen4_model parity] q4_g64_moe_decode E={d} H={d} I={d} topk={d}: max_ulp_s1={d} max_ulp_s2={d} (0-ULP repeatable)\n",
+            .{ tc.e, tc.h, tc.i, tc.topk, max_ulp_s1, max_ulp_s2 },
+        );
+        try std.testing.expect(max_ulp_s1 <= 1);
+        try std.testing.expect(max_ulp_s2 <= 1);
+    }
+}
+
+test "qwen4_model GPU 0-ULP parity: encodeArgmaxFiniteF32 (M=1/3, V=248320, ties, dst_offset, +/-Inf & qNaN)" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(16 * 1024 * 1024);
+    defer arena.deinit();
+
+    const vocab: usize = 248320;
+    const logits3 = try arena.allocTensor(&.{ 3, @intCast(vocab) }, .float32);
+    const part_val = try arena.allocTensor(&.{ 3, 64 }, .float32);
+    const part_idx = try arena.allocTensor(&.{ 3, 64 }, .int32);
+    const out_ids = try arena.allocTensor(&.{6}, .int32);
+    const nf_flag = try arena.allocTensor(&.{1}, .uint32);
+
+    var rng = std.Random.DefaultPrng.init(0xA46A_0001);
+    const r = rng.random();
+    const lp = logits3.hostSlice(f32).?;
+    for (lp) |*v| v.* = (r.float(f32) * 2.0 - 1.0) * 8.0;
+
+    // Exact ties across distant blocks/lanes: lowest index MUST win!
+    lp[0 * vocab + 17] = 12.5;
+    lp[0 * vocab + 200001] = 12.5;
+    lp[1 * vocab + 16384] = 15.25;
+    lp[1 * vocab + 16385] = 15.25;
+    lp[2 * vocab + 0] = 9.75;
+    lp[2 * vocab + vocab - 1] = 9.75;
+
+    // 1. M=1, V=248320, dst_offset=1
+    {
+        var logits1 = try qs.Tensor.initContiguous(logits3.mtlBuf(), logits3.byteOffset(), logits3.hostPtr(), &.{ 1, @intCast(vocab) }, .float32);
+        logits1.owner = logits3.owner;
+        @memset(out_ids.hostSlice(i32).?, -777);
+        nf_flag.hostSlice(u32).?[0] = 0;
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(ctx.dev, &ctx.pipelines, &enc, .{
+            .logits = logits1,
+            .part_val = part_val,
+            .part_idx = part_idx,
+            .out_ids = out_ids,
+            .nonfinite_flag = nf_flag,
+            .dst_offset = 1,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const outs = out_ids.hostSlice(i32).?;
+        try std.testing.expectEqual(@as(i32, -777), outs[0]);
+        try std.testing.expectEqual(@as(i32, 17), outs[1]);
+        try std.testing.expectEqual(@as(i32, -777), outs[2]);
+        try std.testing.expectEqual(@as(u32, 0), nf_flag.hostSlice(u32).?[0]);
+    }
+
+    // 2. M=3, V=248320, dst_offset=1
+    {
+        @memset(out_ids.hostSlice(i32).?, -777);
+        nf_flag.hostSlice(u32).?[0] = 0;
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(ctx.dev, &ctx.pipelines, &enc, .{
+            .logits = logits3,
+            .part_val = part_val,
+            .part_idx = part_idx,
+            .out_ids = out_ids,
+            .nonfinite_flag = nf_flag,
+            .dst_offset = 1,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const outs = out_ids.hostSlice(i32).?;
+        try std.testing.expectEqual(@as(i32, -777), outs[0]);
+        try std.testing.expectEqual(@as(i32, 17), outs[1]);
+        try std.testing.expectEqual(@as(i32, 16384), outs[2]);
+        try std.testing.expectEqual(@as(i32, 0), outs[3]);
+        try std.testing.expectEqual(@as(i32, -777), outs[4]);
+        try std.testing.expectEqual(@as(u32, 0), nf_flag.hostSlice(u32).?[0]);
+    }
+
+    // 3. Small V=512 (< 16384) with all negative logits (idle threads must never win)
+    {
+        const small_l = try arena.allocTensor(&.{ 1, 512 }, .float32);
+        const sl = small_l.hostSlice(f32).?;
+        for (sl, 0..) |*v, i| v.* = -500.0 + @as(f32, @floatFromInt(i % 100));
+        sl[333] = -100.5;
+        sl[444] = -100.5; // tie -> 333 must win
+        @memset(out_ids.hostSlice(i32).?, -1);
+        nf_flag.hostSlice(u32).?[0] = 0;
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(ctx.dev, &ctx.pipelines, &enc, .{
+            .logits = small_l,
+            .part_val = part_val,
+            .part_idx = part_idx,
+            .out_ids = out_ids,
+            .nonfinite_flag = nf_flag,
+            .dst_offset = 0,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqual(@as(i32, 333), out_ids.hostSlice(i32).?[0]);
+        try std.testing.expectEqual(@as(u32, 0), nf_flag.hostSlice(u32).?[0]);
+    }
+
+    // 4. Negative tests: +Inf, -Inf, and qNaN at arbitrary positions MUST set nonfinite_flag[0] == 1
+    const bad_cases = [_]struct { name: []const u8, row: usize, idx: usize, val: f32 }{
+        .{ .name = "+Inf", .row = 0, .idx = 123456, .val = std.math.inf(f32) },
+        .{ .name = "-Inf", .row = 2, .idx = vocab - 1, .val = -std.math.inf(f32) },
+        .{ .name = "qNaN", .row = 1, .idx = 0, .val = @bitCast(@as(u32, 0x7FC00000)) },
+    };
+    for (bad_cases) |bc| {
+        const saved = lp[bc.row * vocab + bc.idx];
+        lp[bc.row * vocab + bc.idx] = bc.val;
+        nf_flag.hostSlice(u32).?[0] = 0;
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(ctx.dev, &ctx.pipelines, &enc, .{
+            .logits = logits3,
+            .part_val = part_val,
+            .part_idx = part_idx,
+            .out_ids = out_ids,
+            .nonfinite_flag = nf_flag,
+            .dst_offset = 1,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqual(@as(u32, 1), nf_flag.hostSlice(u32).?[0]);
+        lp[bc.row * vocab + bc.idx] = saved;
+    }
+
+    // 5. Monotone accumulation: finite call MUST NOT clear nonfinite_flag[0] from 1 -> 0
+    {
+        nf_flag.hostSlice(u32).?[0] = 1;
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(ctx.dev, &ctx.pipelines, &enc, .{
+            .logits = logits3,
+            .part_val = part_val,
+            .part_idx = part_idx,
+            .out_ids = out_ids,
+            .nonfinite_flag = nf_flag,
+            .dst_offset = 1,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqual(@as(u32, 1), nf_flag.hostSlice(u32).?[0]);
+        try std.testing.expectEqual(@as(i32, 17), out_ids.hostSlice(i32).?[1]);
+        try std.testing.expectEqual(@as(i32, 16384), out_ids.hostSlice(i32).?[2]);
+        try std.testing.expectEqual(@as(i32, 0), out_ids.hostSlice(i32).?[3]);
+    }
+    std.debug.print("[qwen4_model 0-ULP] argmax_finite_f32: M=1/3 V=248320 ties dst_offset=1 +Inf/-Inf/qNaN monotone PASS\n", .{});
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "qwen4 D1+D3 GPU E2E: load-time BF16 -> Q4-G64 MTP SafeTensors + 1-CB chained speculative decode" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+
+    // Save/restore env vars cleanly so default-OFF drafting invariant is untouched for other tests.
+    var prev_depth_buf: [64:0]u8 = @splat(0);
+    const has_prev_depth = if (std.c.getenv("MLX_SERVE_QWEN4_MTP_DEPTH")) |p| blk_d: {
+        const s = std.mem.sliceTo(p, 0);
+        const n = @min(s.len, prev_depth_buf.len);
+        @memcpy(prev_depth_buf[0..n], s[0..n]);
+        prev_depth_buf[n] = 0;
+        break :blk_d true;
+    } else false;
+    defer {
+        if (has_prev_depth) {
+            _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", &prev_depth_buf, 1);
+        } else {
+            _ = unsetenv("MLX_SERVE_QWEN4_MTP_DEPTH");
+        }
+    }
+    var prev_q4_buf: [64:0]u8 = @splat(0);
+    const has_prev_q4 = if (std.c.getenv("MLX_SERVE_QWEN4_MTP_Q4")) |p| blk_q: {
+        const s = std.mem.sliceTo(p, 0);
+        const n = @min(s.len, prev_q4_buf.len);
+        @memcpy(prev_q4_buf[0..n], s[0..n]);
+        prev_q4_buf[n] = 0;
+        break :blk_q true;
+    } else false;
+    defer {
+        if (has_prev_q4) {
+            _ = setenv("MLX_SERVE_QWEN4_MTP_Q4", &prev_q4_buf, 1);
+        } else {
+            _ = unsetenv("MLX_SERVE_QWEN4_MTP_Q4");
+        }
+    }
+    _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "2", 1);
+    _ = setenv("MLX_SERVE_QWEN4_MTP_Q4", "1", 1);
+
+    const dir = "/tmp/qwen4_test_mtp_q4_e2e";
+    cwd.createDirPath(io, dir) catch {};
+    defer cwd.deleteTree(io, dir) catch {};
+
+    const cfg_json =
+        \\{"model_type":"qwen4_moe","vocab_size":512,"hidden_size":256,"num_hidden_layers":2,
+        \\"num_attention_heads":4,"num_key_value_heads":2,"head_dim":64,"max_position_embeddings":256,
+        \\"full_attention_interval":2,"hc_count":4,"hc_lowrank":64,"has_ple":false,
+        \\"num_experts":8,"num_experts_per_tok":2,"moe_intermediate_size":256,"shared_expert_intermediate_size":256,
+        \\"indexer_n_heads":4,"indexer_head_dim":128,"indexer_budget":64,"indexer_compress_ratio":4,
+        \\"hint4l_quant":{"expert_format":"hint8","trunk_format":"hint8","block_size":256,"hadamard":256}}
+    ;
+    const cfg_path = try std.fs.path.join(alloc, &.{ dir, "config.json" });
+    defer alloc.free(cfg_path);
+    try cwd.writeFile(io, .{ .sub_path = cfg_path, .data = cfg_json });
+
+    var tensors: std.ArrayList(SynthTensor) = .empty;
+    defer {
+        for (tensors.items) |t| {
+            alloc.free(t.name);
+            alloc.free(t.shape);
+            alloc.free(t.bytes);
+        }
+        tensors.deinit(alloc);
+    }
+
+    const addRandBf16 = struct {
+        fn go(a: std.mem.Allocator, list: *std.ArrayList(SynthTensor), name: []const u8, shape: []const u64, seed: u64, scale: f32) !void {
+            var elems: usize = 1;
+            for (shape) |d| elems *= @intCast(d);
+            const raw = try a.alloc(u8, elems * 2);
+            const u16s: []u16 = @alignCast(std.mem.bytesAsSlice(u16, raw));
+            fillBf16(u16s, seed, scale);
+            try list.append(a, .{
+                .name = try a.dupe(u8, name),
+                .dtype = "BF16",
+                .shape = try a.dupe(u64, shape),
+                .bytes = raw,
+            });
+        }
+    }.go;
+
+    // Trunk weights (`H=256`, `vocab=512`, 2 layers: L0=GDN, L1=Full-Attn)
+    try addRandBf16(alloc, &tensors, "model.embed_tokens.weight", &.{ 512, 256 }, 0x6001, 0.25);
+    try addSynthTensor(alloc, &tensors, "lm_head.weight", "I8", &.{ 512, 256 }, 5, 1);
+    try addSynthF32Tensor(alloc, &tensors, "lm_head.scales", &.{ 1, 512 }, 0.01);
+    try addSynthHcBlock(alloc, &tensors, "model.hyper_connection_mixer", false);
+
+    for (0..2) |li| {
+        var lb: [128]u8 = undefined;
+        const base = try std.fmt.bufPrint(&lb, "model.layers.{d}", .{li});
+        var kb: [256]u8 = undefined;
+        try addSynthHcBlock(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.attn_hyper_connection", .{base}), true);
+        try addSynthHcBlock(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp_hyper_connection", .{base}), true);
+        if (li == 0) {
+            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_qkv.weight", .{base}), &.{ 512, 256 }, 0x6101, 0.1);
+            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_z.weight", .{base}), &.{ 256, 256 }, 0x6102, 0.1);
+            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_a.weight", .{base}), &.{ 4, 256 }, 0x6103, 0.1);
+            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_b.weight", .{base}), &.{ 4, 256 }, 0x6104, 0.1);
+            try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.out_proj.weight", .{base}), "I8", &.{ 256, 256 }, 3, 1);
+            try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.out_proj.scales", .{base}), &.{ 1, 256 }, 0.01);
+            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.conv1d.weight", .{base}), &.{ 512, 4 }, 0x6105, 0.15);
+            try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.A_log", .{base}), &.{4}, -0.1);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.dt_bias", .{base}), &.{4}, 0.2);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.norm.weight", .{base}), &.{64}, 1.0);
+        } else {
+            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.q_proj.weight", .{base}), &.{ 512, 256 }, 0x6201, 0.1);
+            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.k_proj.weight", .{base}), &.{ 128, 256 }, 0x6202, 0.1);
+            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.v_proj.weight", .{base}), &.{ 128, 256 }, 0x6203, 0.1);
+            try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.o_proj.weight", .{base}), "I8", &.{ 256, 256 }, 3, 1);
+            try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.o_proj.scales", .{base}), &.{ 1, 256 }, 0.01);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.q_norm.weight", .{base}), &.{64}, 1.0);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.k_norm.weight", .{base}), &.{64}, 1.0);
+            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.index_qk_proj.weight", .{base}), &.{ 640, 256 }, 0x6204, 0.1);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.q_layernorm.weight", .{base}), &.{128}, 1.0);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.k_layernorm.weight", .{base}), &.{128}, 1.0);
+        }
+        try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.gate.weight", .{base}), &.{ 8, 256 }, 0x6301 + li, 0.1);
+        try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert_gate.weight", .{base}), &.{256}, 0x6311 + li, 0.15);
+        try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.gate_proj.weight", .{base}), &.{ 256, 256 }, 0x6321 + li, 0.1);
+        try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.up_proj.weight", .{base}), &.{ 256, 256 }, 0x6331 + li, 0.1);
+        try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.down_proj.weight", .{base}), &.{ 256, 256 }, 0x6341 + li, 0.1);
+        try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj.weight", .{base}), "I8", &.{ 8, 512, 256 }, 3, 1);
+        try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj.scales", .{base}), &.{ 8, 1, 512 }, 0.01);
+        try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj.weight", .{base}), "I8", &.{ 8, 256, 256 }, 3, 1);
+        try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj.scales", .{base}), &.{ 8, 1, 256 }, 0.01);
+    }
+
+    // BF16 `mtp.*` block (all K % 64 == 0) — MUST be quantized at load into Q4-G64 in `weights_arena`!
+    try addSynthBf16Tensor(alloc, &tensors, "mtp.pre_fc_norm_embedding.weight", &.{256}, 1.0);
+    try addSynthBf16Tensor(alloc, &tensors, "mtp.pre_fc_norm_hidden.weight", &.{1024}, 1.0);
+    try addRandBf16(alloc, &tensors, "mtp.fc_embedding.weight", &.{ 256, 256 }, 0x7001, 0.12);
+    try addRandBf16(alloc, &tensors, "mtp.fc_hidden.weight", &.{ 256, 256 }, 0x7002, 0.12);
+    try addSynthHcBlock(alloc, &tensors, "mtp.layers.0.attn_hyper_connection", true);
+    try addSynthHcBlock(alloc, &tensors, "mtp.layers.0.mlp_hyper_connection", true);
+    try addSynthHcBlock(alloc, &tensors, "mtp.hyper_connection_mixer", false);
+    try addRandBf16(alloc, &tensors, "mtp.layers.0.self_attn.q_proj.weight", &.{ 512, 256 }, 0x7101, 0.1);
+    try addRandBf16(alloc, &tensors, "mtp.layers.0.self_attn.k_proj.weight", &.{ 128, 256 }, 0x7102, 0.1);
+    try addRandBf16(alloc, &tensors, "mtp.layers.0.self_attn.v_proj.weight", &.{ 128, 256 }, 0x7103, 0.1);
+    try addRandBf16(alloc, &tensors, "mtp.layers.0.self_attn.indexer.index_qk_proj.weight", &.{ 640, 256 }, 0x7104, 0.1);
+    try addRandBf16(alloc, &tensors, "mtp.layers.0.self_attn.o_proj.weight", &.{ 256, 256 }, 0x7105, 0.1);
+    try addSynthBf16Tensor(alloc, &tensors, "mtp.layers.0.self_attn.q_norm.weight", &.{64}, 1.0);
+    try addSynthBf16Tensor(alloc, &tensors, "mtp.layers.0.self_attn.k_norm.weight", &.{64}, 1.0);
+    try addSynthBf16Tensor(alloc, &tensors, "mtp.layers.0.self_attn.indexer.q_layernorm.weight", &.{128}, 1.0);
+    try addSynthBf16Tensor(alloc, &tensors, "mtp.layers.0.self_attn.indexer.k_layernorm.weight", &.{128}, 1.0);
+    try addRandBf16(alloc, &tensors, "mtp.layers.0.mlp.gate.weight", &.{ 8, 256 }, 0x7201, 0.1);
+    try addRandBf16(alloc, &tensors, "mtp.layers.0.mlp.shared_expert_gate.weight", &.{256}, 0x7202, 0.15);
+    try addRandBf16(alloc, &tensors, "mtp.layers.0.mlp.shared_expert.gate_proj.weight", &.{ 256, 256 }, 0x7203, 0.1);
+    try addRandBf16(alloc, &tensors, "mtp.layers.0.mlp.shared_expert.up_proj.weight", &.{ 256, 256 }, 0x7204, 0.1);
+    try addRandBf16(alloc, &tensors, "mtp.layers.0.mlp.shared_expert.down_proj.weight", &.{ 256, 256 }, 0x7205, 0.1);
+    try addRandBf16(alloc, &tensors, "mtp.layers.0.mlp.experts.gate_up_proj.weight", &.{ 8, 512, 256 }, 0x7206, 0.1);
+    try addRandBf16(alloc, &tensors, "mtp.layers.0.mlp.experts.down_proj.weight", &.{ 8, 256, 256 }, 0x7207, 0.1);
+
+    const st_path = try std.fs.path.join(alloc, &.{ dir, "model.safetensors" });
+    defer alloc.free(st_path);
+    try writeSyntheticSafetensors(alloc, io, st_path, tensors.items);
+
+    const cfg = try qwen4.config.parseConfigJson(alloc, cfg_json);
+    var exec = try qwen4.metal_executor.MetalExecutor.init(
+        alloc,
+        dir,
+        cfg,
+        .hint8,
+        256,
+        64,
+        1,
+        512 * 1024 * 1024,
+        null,
+    );
+    defer exec.deinit();
+
+    // 1. Verify D1 load-time BF16 -> Q4-G64 conversion & zero pending jobs
+    try std.testing.expect(exec.weights.mtp != null);
+    const mtp_w = exec.weights.mtp.?;
+    try std.testing.expect(mtp_w.fc_emb == .q4_g64);
+    try std.testing.expect(mtp_w.fc_hid == .q4_g64);
+    try std.testing.expect(mtp_w.self_attn.joined_qkvi != null and mtp_w.self_attn.joined_qkvi.? == .q4_g64);
+    try std.testing.expect(mtp_w.self_attn.q_proj == .q4_g64);
+    try std.testing.expect(mtp_w.self_attn.o_proj == .q4_g64);
+    try std.testing.expect(mtp_w.moe.shared_gate_up != null and mtp_w.moe.shared_gate_up.? == .q4_g64);
+    try std.testing.expect(mtp_w.moe.shared_down == .q4_g64);
+    try std.testing.expect(mtp_w.moe.experts == .q4_g64);
+    try std.testing.expectEqual(@as(u32, 0), exec.weights.pending_mtp_q4_len);
+
+    // 2. Run plain decode vs multi-round 1-CB chained greedy speculative decode (x2 repeatability!)
+    const prompt = [_]u32{ 5, 19, 43, 87, 131, 211 };
+    const rt_before = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec.ctx.dev.runtimeCompileCount() else 0;
+
+    var plain_out: [10]u32 = undefined;
+    {
+        exec.resetSlotState(0);
+        var tel: qwen4.call_telemetry.CallTelemetry = .{};
+        _ = try exec.runForwardStep(0, &prompt, .prefill, true, null, &tel);
+        var cur = argmaxF32Slice(@as([*]const f32, @ptrCast(@alignCast(exec.logitsRowPtr(0, 0).?)))[0..512]);
+        plain_out[0] = cur;
+        for (1..plain_out.len) |i| {
+            const one = [_]u32{cur};
+            _ = try exec.runForwardStep(0, &one, .decode_batch, true, null, &tel);
+            cur = argmaxF32Slice(@as([*]const f32, @ptrCast(@alignCast(exec.logitsRowPtr(0, 0).?)))[0..512]);
+            plain_out[i] = cur;
+        }
+    }
+
+    var run_outs: [2][10]u32 = undefined;
+    var run_drafts: [2][16]u32 = .{ @splat(9999), @splat(9999) };
+    for (0..2) |ri| {
+        exec.resetSlotState(0);
+        var tel: qwen4.call_telemetry.CallTelemetry = .{};
+        _ = try exec.runForwardStep(0, &prompt, .prefill, true, null, &tel);
+        var cur = argmaxF32Slice(@as([*]const f32, @ptrCast(@alignCast(exec.logitsRowPtr(0, 0).?)))[0..512]);
+        run_outs[ri][0] = cur;
+        var emitted: usize = 1;
+        var d_pos: usize = 0;
+
+        const qd_sess = try qwen4.spec_decode.QuickDraftSession.createMtp(
+            alloc,
+            @intCast(prompt.len),
+            @intCast(run_outs[ri].len - emitted),
+            cur,
+            2,
+        );
+        defer qd_sess.destroy();
+
+        while (emitted < run_outs[ri].len) {
+            const rem = run_outs[ri].len - emitted;
+            if (rem == 1) {
+                const one = [_]u32{cur};
+                _ = try exec.runForwardStep(0, &one, .decode_batch, true, null, &tel);
+                cur = argmaxF32Slice(@as([*]const f32, @ptrCast(@alignCast(exec.logitsRowPtr(0, 0).?)))[0..512]);
+                run_outs[ri][emitted] = cur;
+                emitted += 1;
+                break;
+            }
+            const d_lim: u32 = @min(@as(u32, 2), @as(u32, @intCast(rem - 1)));
+            var sep_d: [2]u32 = @splat(0);
+            var sep_am: [3]u32 = @splat(0);
+            const nd_sep = try exec.draftStep(0, cur, d_lim, &sep_d);
+            _ = try exec.verifyLinearChain(0, cur, sep_d[0..nd_sep], null, &tel);
+            for (0..1 + nd_sep) |vi| {
+                sep_am[vi] = argmaxF32Slice(@as([*]const f32, @ptrCast(@alignCast(exec.logitsRowPtr(0, vi).?)))[0..512]);
+            }
+
+            var dbuf: [2]u32 = @splat(0);
+            var target_am: [3]u32 = @splat(0);
+            const ch_res = try exec.runGreedySpeculativeRound(0, cur, d_lim, &dbuf, &target_am, null, &tel);
+            try std.testing.expectEqual(@as(u32, 1), ch_res.receipt.?.command_buffers);
+            try std.testing.expectEqual(nd_sep, ch_res.n_draft);
+            try std.testing.expectEqualSlices(u32, sep_d[0..nd_sep], dbuf[0..ch_res.n_draft]);
+            try std.testing.expectEqualSlices(u32, sep_am[0 .. 1 + nd_sep], target_am[0 .. 1 + ch_res.n_draft]);
+
+            for (0..ch_res.n_draft) |di| {
+                if (d_pos < run_drafts[ri].len) {
+                    run_drafts[ri][d_pos] = dbuf[di];
+                    d_pos += 1;
+                }
+            }
+            const packed_round = try qd_sess.packLinearRound(cur, dbuf[0..ch_res.n_draft]);
+            const verdict = try qd_sess.verifyGreedy(&packed_round, target_am[0..packed_round.len], &.{}, rem);
+            try exec.commitSpeculativeRound(0, verdict.accepted, packed_round.tokens_u32[0..verdict.k_commit], null, &tel);
+            _ = try qd_sess.commitRound(packed_round.round, &verdict, ch_res.n_draft);
+            for (0..verdict.emitted_len) |ei| {
+                if (emitted < run_outs[ri].len) {
+                    run_outs[ri][emitted] = verdict.emitted[ei];
+                    emitted += 1;
+                }
+            }
+            cur = verdict.bonus_token;
+        }
+    }
+
+    try std.testing.expectEqualSlices(u32, &plain_out, &run_outs[0]);
+    try std.testing.expectEqualSlices(u32, &run_outs[0], &run_outs[1]);
+    try std.testing.expectEqualSlices(u32, &run_drafts[0], &run_drafts[1]);
+
+    const rt_after = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec.ctx.dev.runtimeCompileCount() else 0;
+    try std.testing.expectEqual(rt_before, rt_after);
+    std.debug.print("[qwen4 D1+D3 BF16->Q4-G64 MTP SafeTensors E2E] PASS: all Q4-G64, pending=0, 0-ULP vs plain & separate, 2x repeatable, cmd_bufs=1, rt_jit=0!\n", .{});
 }

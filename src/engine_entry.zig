@@ -505,6 +505,14 @@ const Qwen4EngineRuntime = struct {
         return self.isEos(req, tok);
     }
 
+    fn isPureGreedy(sampling: Sampling) bool {
+        return sampling.temperature <= 0.0 and
+            sampling.repeat_penalty == 1.0 and
+            sampling.frequency_penalty == 0.0 and
+            sampling.presence_penalty == 0.0 and
+            sampling.logit_bias.len == 0;
+    }
+
     fn sampleNextToken(logits: vtable_mod.QsLogitsView, sampling: Sampling, rng: *std.Random.DefaultPrng) u32 {
         if (logits.ptr == null or logits.len == 0) return 0;
         const n: usize = @intCast(logits.len);
@@ -694,8 +702,10 @@ const Qwen4EngineRuntime = struct {
                     var acc_hist: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
                     var tot_draft_ns: u64 = 0;
                     var tot_verify_ns: u64 = 0;
+                    var tot_chain_ns: u64 = 0;
                     var tot_commit_ns: u64 = 0;
                     var spec_rounds: u64 = 0;
+                    const use_chained_greedy = isPureGreedy(req.sampling);
                     while (emitted < req.max_tokens) {
                         if (req.cancelled.load(.acquire)) {
                             finish_reason = .cancelled;
@@ -731,69 +741,125 @@ const Qwen4EngineRuntime = struct {
                         // Drafter-agnostic speculative round (`2..MAX_VERIFY_TOKENS` rows) coordinated by `quickdraft`.
                         const d_lim: u32 = @min(self.model_info.max_draft_tokens, @min(spec_decode.MAX_DRAFT_TOKENS, rem - 1));
                         var draft_buf: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0);
+                        var target_argmax: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
                         var n_draft: u32 = 0;
-                        const t_dr0 = nowNs();
-                        const dr_v = vtable_mod.vtable.draft_step.?(self.model_handle, slot, cur_root, d_lim, &draft_buf, null, &n_draft);
-                        tot_draft_ns += nowNs() -| t_dr0;
-                        if (!dr_v.isOk()) {
-                            const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = dr_v };
-                            _ = req.sink.event(req.sink.ctx, req.id, &ev);
-                            return;
-                        }
-                        if (n_draft == 0) {
-                            stats.rounds += 1;
-                            const slots = [_]u32{slot};
-                            const toks = [_]u32{cur_root};
-                            var d_logits = [_]vtable_mod.QsLogitsView{.{}};
-                            const dv = vtable_mod.vtable.decode_step(self.model_handle, Span(u32).of(&slots), Span(u32).of(&toks), &d_logits);
-                            if (!dv.isOk()) {
-                                const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = dv };
+                        var packed_round: spec_decode.PackedRound = undefined;
+
+                        if (use_chained_greedy) {
+                            // D3: 1-CB chained GPU-argmax draft -> verify -> finite check (0 mid-round readbacks!).
+                            const t_ch0 = nowNs();
+                            const ch_v = vtable_mod.runGreedySpeculativeRound(
+                                self.model_handle,
+                                slot,
+                                cur_root,
+                                d_lim,
+                                &draft_buf,
+                                &target_argmax,
+                                &n_draft,
+                            );
+                            const ch_dt = nowNs() -| t_ch0;
+                            tot_chain_ns += ch_dt;
+                            tot_verify_ns += ch_dt;
+                            if (!ch_v.isOk()) {
+                                const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = ch_v };
                                 _ = req.sink.event(req.sink.ctx, req.id, &ev);
                                 return;
                             }
-                            const t1 = sampleNextToken(d_logits[0], req.sampling, &rng);
-                            if (self.shouldStopBeforeEmit(req, t1)) {
-                                finish_reason = .stop;
-                                break;
+                            if (n_draft == 0) {
+                                stats.rounds += 1;
+                                const slots = [_]u32{slot};
+                                const toks = [_]u32{cur_root};
+                                var d_logits = [_]vtable_mod.QsLogitsView{.{}};
+                                const dv = vtable_mod.vtable.decode_step(self.model_handle, Span(u32).of(&slots), Span(u32).of(&toks), &d_logits);
+                                if (!dv.isOk()) {
+                                    const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = dv };
+                                    _ = req.sink.event(req.sink.ctx, req.id, &ev);
+                                    return;
+                                }
+                                const t1 = sampleNextToken(d_logits[0], req.sampling, &rng);
+                                if (self.shouldStopBeforeEmit(req, t1)) {
+                                    finish_reason = .stop;
+                                    break;
+                                }
+                                const ta1 = [_]u32{t1};
+                                const tev: Event = .{ .kind = .tokens, .tokens = Span(u32).of(&ta1) };
+                                const act = req.sink.event(req.sink.ctx, req.id, &tev);
+                                emitted += 1;
+                                cur_root = t1;
+                                if (act == .stop) {
+                                    finish_reason = .stop;
+                                    break;
+                                }
+                                continue;
                             }
-                            const ta1 = [_]u32{t1};
-                            const tev: Event = .{ .kind = .tokens, .tokens = Span(u32).of(&ta1) };
-                            const act = req.sink.event(req.sink.ctx, req.id, &tev);
-                            emitted += 1;
-                            cur_root = t1;
-                            if (act == .stop) {
-                                finish_reason = .stop;
-                                break;
+                            packed_round = qd_sess.packLinearRound(cur_root, draft_buf[0..n_draft]) catch {
+                                const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = Verdict.refuse(.failed, "quickdraft packTrees failed") };
+                                _ = req.sink.event(req.sink.ctx, req.id, &ev);
+                                return;
+                            };
+                        } else {
+                            const t_dr0 = nowNs();
+                            const dr_v = vtable_mod.vtable.draft_step.?(self.model_handle, slot, cur_root, d_lim, &draft_buf, null, &n_draft);
+                            tot_draft_ns += nowNs() -| t_dr0;
+                            if (!dr_v.isOk()) {
+                                const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = dr_v };
+                                _ = req.sink.event(req.sink.ctx, req.id, &ev);
+                                return;
                             }
-                            continue;
-                        }
+                            if (n_draft == 0) {
+                                stats.rounds += 1;
+                                const slots = [_]u32{slot};
+                                const toks = [_]u32{cur_root};
+                                var d_logits = [_]vtable_mod.QsLogitsView{.{}};
+                                const dv = vtable_mod.vtable.decode_step(self.model_handle, Span(u32).of(&slots), Span(u32).of(&toks), &d_logits);
+                                if (!dv.isOk()) {
+                                    const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = dv };
+                                    _ = req.sink.event(req.sink.ctx, req.id, &ev);
+                                    return;
+                                }
+                                const t1 = sampleNextToken(d_logits[0], req.sampling, &rng);
+                                if (self.shouldStopBeforeEmit(req, t1)) {
+                                    finish_reason = .stop;
+                                    break;
+                                }
+                                const ta1 = [_]u32{t1};
+                                const tev: Event = .{ .kind = .tokens, .tokens = Span(u32).of(&ta1) };
+                                const act = req.sink.event(req.sink.ctx, req.id, &tev);
+                                emitted += 1;
+                                cur_root = t1;
+                                if (act == .stop) {
+                                    finish_reason = .stop;
+                                    break;
+                                }
+                                continue;
+                            }
 
-                        const packed_round = qd_sess.packLinearRound(cur_root, draft_buf[0..n_draft]) catch {
-                            const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = Verdict.refuse(.failed, "quickdraft packTrees failed") };
-                            _ = req.sink.event(req.sink.ctx, req.id, &ev);
-                            return;
-                        };
+                            packed_round = qd_sess.packLinearRound(cur_root, draft_buf[0..n_draft]) catch {
+                                const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = Verdict.refuse(.failed, "quickdraft packTrees failed") };
+                                _ = req.sink.event(req.sink.ctx, req.id, &ev);
+                                return;
+                            };
 
-                        var v_logits: [spec_decode.MAX_VERIFY_TOKENS]vtable_mod.QsLogitsView = @splat(.{});
-                        const t_vr0 = nowNs();
-                        const vv = vtable_mod.vtable.verify_step.?(
-                            self.model_handle,
-                            slot,
-                            cur_root,
-                            Span(u32).of(draft_buf[0..n_draft]),
-                            &v_logits,
-                        );
-                        tot_verify_ns += nowNs() -| t_vr0;
-                        if (!vv.isOk()) {
-                            qd_sess.abortRound(packed_round.round);
-                            const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = vv };
-                            _ = req.sink.event(req.sink.ctx, req.id, &ev);
-                            return;
-                        }
+                            var v_logits: [spec_decode.MAX_VERIFY_TOKENS]vtable_mod.QsLogitsView = @splat(.{});
+                            const t_vr0 = nowNs();
+                            const vv = vtable_mod.vtable.verify_step.?(
+                                self.model_handle,
+                                slot,
+                                cur_root,
+                                Span(u32).of(draft_buf[0..n_draft]),
+                                &v_logits,
+                            );
+                            tot_verify_ns += nowNs() -| t_vr0;
+                            if (!vv.isOk()) {
+                                qd_sess.abortRound(packed_round.round);
+                                const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = vv };
+                                _ = req.sink.event(req.sink.ctx, req.id, &ev);
+                                return;
+                            }
 
-                        var target_argmax: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
-                        for (0..packed_round.len) |vi| {
-                            target_argmax[vi] = sampleNextToken(v_logits[vi], req.sampling, &rng);
+                            for (0..packed_round.len) |vi| {
+                                target_argmax[vi] = sampleNextToken(v_logits[vi], req.sampling, &rng);
+                            }
                         }
                         const verdict = qd_sess.verifyGreedy(&packed_round, target_argmax[0..packed_round.len], eos_all[0..n_eos], rem) catch {
                             qd_sess.abortRound(packed_round.round);
@@ -853,9 +919,10 @@ const Qwen4EngineRuntime = struct {
                         const denom: f64 = @floatFromInt(@max(spec_rounds, 1));
                         const avg_draft_ms = @as(f64, @floatFromInt(tot_draft_ns)) / 1.0e6 / denom;
                         const avg_verify_ms = @as(f64, @floatFromInt(tot_verify_ns)) / 1.0e6 / denom;
+                        const avg_chain_ms = @as(f64, @floatFromInt(tot_chain_ns)) / 1.0e6 / denom;
                         const avg_commit_ms = @as(f64, @floatFromInt(tot_commit_ns)) / 1.0e6 / denom;
                         std.debug.print(
-                            "qwen4[spec_summary]: mode={s} rounds={d} drafted={d} accepted={d} hit_pct={d:.2} avg_draft_ms={d:.2} avg_verify_ms={d:.2} avg_commit_ms={d:.2} avg_round_ms={d:.2} acc_hist=[{d},{d},{d},{d},{d},{d},{d},{d}]\n",
+                            "qwen4[spec_summary]: mode={s} rounds={d} drafted={d} accepted={d} hit_pct={d:.2} avg_draft_ms={d:.2} avg_verify_ms={d:.2} avg_chain_ms={d:.2} avg_commit_ms={d:.2} avg_round_ms={d:.2} acc_hist=[{d},{d},{d},{d},{d},{d},{d},{d}]\n",
                             .{
                                 stats.spec_mode.slice(),
                                 stats.rounds,
@@ -864,6 +931,7 @@ const Qwen4EngineRuntime = struct {
                                 hit_pct,
                                 avg_draft_ms,
                                 avg_verify_ms,
+                                avg_chain_ms,
                                 avg_commit_ms,
                                 avg_draft_ms + avg_verify_ms + avg_commit_ms,
                                 acc_hist[0],

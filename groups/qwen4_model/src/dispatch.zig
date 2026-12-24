@@ -765,3 +765,369 @@ pub fn encodeGpuPrefaultPages(
     try enc.dispatchThreadgroups(grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
+
+fn isRowContiguous(t: qs.Tensor) bool {
+    if (t.ndim == 0 or t.ndim > 8) return false;
+    var expected: i64 = 1;
+    var di: usize = t.ndim;
+    while (di > 0) {
+        di -= 1;
+        if (t.shape[di] <= 0) return false;
+        if (t.shape[di] > 1 and t.strides[di] != expected) return false;
+        expected = std.math.mul(i64, expected, t.shape[di]) catch return false;
+    }
+    return true;
+}
+
+// ── 10. Load-Time BF16 -> Affine Q4-G64 Quantizer ────────────────────────────
+
+pub const QuantBf16ToQ4G64Spec = struct {
+    /// Contiguous 2D `[rows, K]` or 3D `[E, N, K]` bfloat16 (`K >= 64`, `K % 64 == 0`).
+    x_in: qs.Tensor,
+    /// Output packed Q4 weights `[rows, K/8]` or `[E, N, K/8]` uint32.
+    w_q: qs.Tensor,
+    /// Output group scales `[rows, K/64]` or `[E, N, K/64]` bfloat16.
+    scales: qs.Tensor,
+    /// Output group biases `[rows, K/64]` or `[E, N, K/64]` bfloat16.
+    biases: qs.Tensor,
+};
+
+pub fn encodeQuantBf16ToQ4G64(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: QuantBf16ToQ4G64Spec,
+) DispatchError!DispatchResult {
+    if (spec.x_in.dtype != .bfloat16 or spec.w_q.dtype != .uint32 or
+        spec.scales.dtype != .bfloat16 or spec.biases.dtype != .bfloat16)
+        return error.InvalidDType;
+    if (!isRowContiguous(spec.x_in) or !isRowContiguous(spec.w_q) or
+        !isRowContiguous(spec.scales) or !isRowContiguous(spec.biases))
+        return error.InvalidShape;
+    if (spec.x_in.ndim != 2 and spec.x_in.ndim != 3) return error.InvalidShape;
+    if (spec.w_q.ndim != spec.x_in.ndim or spec.scales.ndim != spec.x_in.ndim or spec.biases.ndim != spec.x_in.ndim)
+        return error.InvalidShape;
+
+    const last: usize = spec.x_in.ndim - 1;
+    var rows_u64: u64 = 1;
+    for (0..last) |d| {
+        const dim = spec.x_in.shape[d];
+        if (dim <= 0) return error.InvalidShape;
+        if (spec.w_q.shape[d] != dim or spec.scales.shape[d] != dim or spec.biases.shape[d] != dim)
+            return error.InvalidShape;
+        rows_u64 = std.math.mul(u64, rows_u64, @intCast(dim)) catch return error.InvalidShape;
+    }
+    const k_i32 = spec.x_in.shape[last];
+    if (k_i32 < 64 or @rem(k_i32, 64) != 0) return error.InvalidShape;
+    const k_u64: u64 = @intCast(k_i32);
+    if (@as(u64, @intCast(spec.w_q.shape[last])) != k_u64 / 8 or
+        @as(u64, @intCast(spec.scales.shape[last])) != k_u64 / 64 or
+        @as(u64, @intCast(spec.biases.shape[last])) != k_u64 / 64)
+        return error.InvalidShape;
+
+    const total_groups_u64 = std.math.mul(u64, rows_u64, k_u64 / 64) catch return error.InvalidShape;
+    const total_groups: u32 = std.math.cast(u32, total_groups_u64) orelse return error.InvalidShape;
+    if (total_groups == 0) return error.InvalidShape;
+
+    const root = graphs.graph_qwen4_quant_bf16_to_q4_g64.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_quant_bf16_to_q4_g64_metal_fn,
+        .msl_source = fusion_gen.qwen4_quant_bf16_to_q4_g64_metal_msl,
+        .math_mode = fusion_gen.qwen4_quant_bf16_to_q4_g64_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 128) return error.OccupancyFloorViolated;
+
+    const p: graphs.QuantBf16ToQ4G64Params = .{ .total_groups = total_groups };
+    const grid = [3]u32{ ceilDiv(total_groups, 4), 1, 1 };
+    const tg = [3]u32{ 128, 1, 1 };
+    enc.setPipeline(pso);
+    try enc.setTensorReadOnly(spec.x_in, comptime bufSlot(root, "x_in"));
+    try enc.setTensor(spec.w_q, comptime bufSlot(root, "w_q"));
+    try enc.setTensor(spec.scales, comptime bufSlot(root, "scales"));
+    try enc.setTensor(spec.biases, comptime bufSlot(root, "biases"));
+    try enc.setValue(graphs.QuantBf16ToQ4G64Params, &p, comptime paramsSlot(root));
+    try enc.dispatchThreadgroups(grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
+// ── 11. Affine Q4-G64 M=1 MoE Decode (Stage 1 SwiGLU & Stage 2 Sum+Shared) ──
+
+pub const Q4G64MoeDecodeS1SwigluSpec = struct {
+    /// Input activation `[1, H]` bfloat16.
+    x_in: qs.Tensor,
+    /// Packed gate+up weights `[E, 2*I, H/8]` uint32.
+    w_q: qs.Tensor,
+    /// Group scales `[E, 2*I, H/64]` bfloat16.
+    scales: qs.Tensor,
+    /// Group biases `[E, 2*I, H/64]` bfloat16.
+    biases: qs.Tensor,
+    /// Selected expert indices `[topk]` (or `[1, topk]`) uint32.
+    inds: qs.Tensor,
+    /// Output SwiGLU activations `[topk, I]` bfloat16.
+    act_out: qs.Tensor,
+};
+
+pub fn encodeQ4G64MoeDecodeS1Swiglu(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Q4G64MoeDecodeS1SwigluSpec,
+) DispatchError!DispatchResult {
+    if (spec.x_in.dtype != .bfloat16 or spec.w_q.dtype != .uint32 or
+        spec.scales.dtype != .bfloat16 or spec.biases.dtype != .bfloat16 or
+        spec.inds.dtype != .uint32 or spec.act_out.dtype != .bfloat16)
+        return error.InvalidDType;
+    if (!isRowContiguous(spec.x_in) or !isRowContiguous(spec.w_q) or
+        !isRowContiguous(spec.scales) or !isRowContiguous(spec.biases) or
+        !isRowContiguous(spec.inds) or !isRowContiguous(spec.act_out))
+        return error.InvalidShape;
+
+    if (spec.x_in.ndim != 2 or spec.x_in.shape[0] != 1) return error.InvalidShape;
+    if (spec.w_q.ndim != 3 or spec.scales.ndim != 3 or spec.biases.ndim != 3) return error.InvalidShape;
+    if (spec.act_out.ndim != 2) return error.InvalidShape;
+
+    const h_i32 = spec.x_in.shape[1];
+    if (h_i32 < 64 or @rem(h_i32, 64) != 0) return error.InvalidShape;
+    const e_i32 = spec.w_q.shape[0];
+    const two_i = spec.w_q.shape[1];
+    const topk_i32 = spec.act_out.shape[0];
+    const i_i32 = spec.act_out.shape[1];
+    if (e_i32 <= 0 or i_i32 <= 0 or topk_i32 <= 0) return error.InvalidShape;
+    if (two_i != i_i32 * 2) return error.InvalidShape;
+    if (spec.w_q.shape[2] != @divExact(h_i32, 8)) return error.InvalidShape;
+    if (spec.scales.shape[0] != e_i32 or spec.scales.shape[1] != two_i or spec.scales.shape[2] != @divExact(h_i32, 64))
+        return error.InvalidShape;
+    if (spec.biases.shape[0] != e_i32 or spec.biases.shape[1] != two_i or spec.biases.shape[2] != @divExact(h_i32, 64))
+        return error.InvalidShape;
+    const inds_ok = (spec.inds.ndim == 1 and spec.inds.shape[0] == topk_i32) or
+        (spec.inds.ndim == 2 and spec.inds.shape[0] == 1 and spec.inds.shape[1] == topk_i32);
+    if (!inds_ok) return error.InvalidShape;
+
+    const e_dim: u32 = @intCast(e_i32);
+    const i_dim: u32 = @intCast(i_i32);
+    const h_dim: u32 = @intCast(h_i32);
+    const topk: u32 = @intCast(topk_i32);
+
+    const root = graphs.graph_qwen4_q4_g64_moe_decode_s1_swiglu.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_q4_g64_moe_decode_s1_swiglu_metal_fn,
+        .msl_source = fusion_gen.qwen4_q4_g64_moe_decode_s1_swiglu_metal_msl,
+        .math_mode = fusion_gen.qwen4_q4_g64_moe_decode_s1_swiglu_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
+
+    const p: graphs.Q4G64MoeDecodeS1Params = .{
+        .e_dim = e_dim,
+        .i_dim = i_dim,
+        .h_dim = h_dim,
+        .topk = topk,
+    };
+    const grid = [3]u32{ ceilDiv(i_dim, 8), topk, 1 };
+    const tg = [3]u32{ 64, 1, 1 };
+    enc.setPipeline(pso);
+    try enc.setTensorReadOnly(spec.w_q, comptime bufSlot(root, "w_q"));
+    try enc.setTensorReadOnly(spec.x_in, comptime bufSlot(root, "x_in"));
+    try enc.setTensorReadOnly(spec.scales, comptime bufSlot(root, "scales"));
+    try enc.setTensorReadOnly(spec.biases, comptime bufSlot(root, "biases"));
+    try enc.setTensorReadOnly(spec.inds, comptime bufSlot(root, "inds"));
+    try enc.setTensor(spec.act_out, comptime bufSlot(root, "act_out"));
+    try enc.setValue(graphs.Q4G64MoeDecodeS1Params, &p, comptime paramsSlot(root));
+    try enc.dispatchThreadgroups(grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
+pub const Q4G64MoeDecodeS2SumSharedSpec = struct {
+    /// Input SwiGLU activations `[topk, I]` bfloat16.
+    act_in: qs.Tensor,
+    /// Packed down weights `[E, H, I/8]` uint32.
+    w_q: qs.Tensor,
+    /// Group scales `[E, H, I/64]` bfloat16.
+    scales: qs.Tensor,
+    /// Group biases `[E, H, I/64]` bfloat16.
+    biases: qs.Tensor,
+    /// Selected expert indices `[topk]` (or `[1, topk]`) uint32.
+    inds: qs.Tensor,
+    /// Routing scores `[topk]` (or `[1, topk]`) bfloat16.
+    scores: qs.Tensor,
+    /// Shared expert down projection output `[1, H]` bfloat16.
+    sh_down: qs.Tensor,
+    /// Shared expert gate scalar logit `[1]` (or `[1, 1]`) bfloat16.
+    sg_logit: qs.Tensor,
+    /// Combined MoE + shared output `[1, H]` bfloat16.
+    y_out: qs.Tensor,
+};
+
+pub fn encodeQ4G64MoeDecodeS2SumShared(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: Q4G64MoeDecodeS2SumSharedSpec,
+) DispatchError!DispatchResult {
+    if (spec.act_in.dtype != .bfloat16 or spec.w_q.dtype != .uint32 or
+        spec.scales.dtype != .bfloat16 or spec.biases.dtype != .bfloat16 or
+        spec.inds.dtype != .uint32 or spec.scores.dtype != .bfloat16 or
+        spec.sh_down.dtype != .bfloat16 or spec.sg_logit.dtype != .bfloat16 or
+        spec.y_out.dtype != .bfloat16)
+        return error.InvalidDType;
+    if (!isRowContiguous(spec.act_in) or !isRowContiguous(spec.w_q) or
+        !isRowContiguous(spec.scales) or !isRowContiguous(spec.biases) or
+        !isRowContiguous(spec.inds) or !isRowContiguous(spec.scores) or
+        !isRowContiguous(spec.sh_down) or !isRowContiguous(spec.sg_logit) or
+        !isRowContiguous(spec.y_out))
+        return error.InvalidShape;
+
+    if (spec.act_in.ndim != 2) return error.InvalidShape;
+    if (spec.w_q.ndim != 3 or spec.scales.ndim != 3 or spec.biases.ndim != 3) return error.InvalidShape;
+    if (spec.y_out.ndim != 2 or spec.y_out.shape[0] != 1) return error.InvalidShape;
+
+    const topk_i32 = spec.act_in.shape[0];
+    const i_i32 = spec.act_in.shape[1];
+    const e_i32 = spec.w_q.shape[0];
+    const h_i32 = spec.w_q.shape[1];
+    if (e_i32 <= 0 or h_i32 <= 0 or topk_i32 <= 0) return error.InvalidShape;
+    if (i_i32 < 64 or @rem(i_i32, 64) != 0) return error.InvalidShape;
+    if (spec.w_q.shape[2] != @divExact(i_i32, 8)) return error.InvalidShape;
+    if (spec.scales.shape[0] != e_i32 or spec.scales.shape[1] != h_i32 or spec.scales.shape[2] != @divExact(i_i32, 64))
+        return error.InvalidShape;
+    if (spec.biases.shape[0] != e_i32 or spec.biases.shape[1] != h_i32 or spec.biases.shape[2] != @divExact(i_i32, 64))
+        return error.InvalidShape;
+    if (spec.y_out.shape[1] != h_i32) return error.InvalidShape;
+    const inds_ok = (spec.inds.ndim == 1 and spec.inds.shape[0] == topk_i32) or
+        (spec.inds.ndim == 2 and spec.inds.shape[0] == 1 and spec.inds.shape[1] == topk_i32);
+    const scores_ok = (spec.scores.ndim == 1 and spec.scores.shape[0] == topk_i32) or
+        (spec.scores.ndim == 2 and spec.scores.shape[0] == 1 and spec.scores.shape[1] == topk_i32);
+    const sh_ok = (spec.sh_down.ndim == 2 and spec.sh_down.shape[0] == 1 and spec.sh_down.shape[1] == h_i32) or
+        (spec.sh_down.ndim == 1 and spec.sh_down.shape[0] == h_i32);
+    if (!inds_ok or !scores_ok or !sh_ok or spec.sg_logit.elemCount() != 1) return error.InvalidShape;
+
+    const e_dim: u32 = @intCast(e_i32);
+    const h_dim: u32 = @intCast(h_i32);
+    const i_dim: u32 = @intCast(i_i32);
+    const topk: u32 = @intCast(topk_i32);
+
+    const root = graphs.graph_qwen4_q4_g64_moe_decode_s2_sum_shared.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_q4_g64_moe_decode_s2_sum_shared_metal_fn,
+        .msl_source = fusion_gen.qwen4_q4_g64_moe_decode_s2_sum_shared_metal_msl,
+        .math_mode = fusion_gen.qwen4_q4_g64_moe_decode_s2_sum_shared_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
+
+    const p: graphs.Q4G64MoeDecodeS2Params = .{
+        .e_dim = e_dim,
+        .h_dim = h_dim,
+        .i_dim = i_dim,
+        .topk = topk,
+    };
+    const grid = [3]u32{ ceilDiv(h_dim, 8), 1, 1 };
+    const tg = [3]u32{ 64, 1, 1 };
+    enc.setPipeline(pso);
+    try enc.setTensorReadOnly(spec.w_q, comptime bufSlot(root, "w_q"));
+    try enc.setTensorReadOnly(spec.act_in, comptime bufSlot(root, "act_in"));
+    try enc.setTensorReadOnly(spec.scales, comptime bufSlot(root, "scales"));
+    try enc.setTensorReadOnly(spec.biases, comptime bufSlot(root, "biases"));
+    try enc.setTensorReadOnly(spec.inds, comptime bufSlot(root, "inds"));
+    try enc.setTensorReadOnly(spec.scores, comptime bufSlot(root, "scores"));
+    try enc.setTensorReadOnly(spec.sh_down, comptime bufSlot(root, "sh_down"));
+    try enc.setTensorReadOnly(spec.sg_logit, comptime bufSlot(root, "sg_logit"));
+    try enc.setTensor(spec.y_out, comptime bufSlot(root, "y_out"));
+    try enc.setValue(graphs.Q4G64MoeDecodeS2Params, &p, comptime paramsSlot(root));
+    try enc.dispatchThreadgroups(grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
+// ── 12. Two-Stage Deterministic F32 Argmax + Non-Finite Detector ─────────────
+
+pub const ArgmaxFiniteF32Spec = struct {
+    /// Input logits `[M, V]` float32.
+    logits: qs.Tensor,
+    /// Scratch partial max values `[>= M, 64]` float32.
+    part_val: qs.Tensor,
+    /// Scratch partial max indices `[>= M, 64]` int32.
+    part_idx: qs.Tensor,
+    /// Output token IDs `[>= dst_offset + M]` int32.
+    out_ids: qs.Tensor,
+    /// Monotone non-finite flag `[>= 1]` uint32 (set to `1u` on any NaN / +/-Inf; never cleared).
+    nonfinite_flag: qs.Tensor,
+    /// Element offset into `out_ids` where `row 0..M-1` are written.
+    dst_offset: u32 = 0,
+};
+
+pub fn encodeArgmaxFiniteF32(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: ArgmaxFiniteF32Spec,
+) DispatchError!DispatchResult {
+    if (spec.logits.dtype != .float32 or spec.part_val.dtype != .float32 or
+        spec.part_idx.dtype != .int32 or spec.out_ids.dtype != .int32 or
+        spec.nonfinite_flag.dtype != .uint32)
+        return error.InvalidDType;
+    if (!isRowContiguous(spec.logits) or !isRowContiguous(spec.part_val) or
+        !isRowContiguous(spec.part_idx) or !isRowContiguous(spec.out_ids) or
+        !isRowContiguous(spec.nonfinite_flag))
+        return error.InvalidShape;
+    if (spec.logits.ndim != 2) return error.InvalidShape;
+
+    const m_i32 = spec.logits.shape[0];
+    const v_i32 = spec.logits.shape[1];
+    if (m_i32 <= 0 or v_i32 <= 0) return error.InvalidShape;
+    const m_rows: u32 = @intCast(m_i32);
+    const vocab: u32 = @intCast(v_i32);
+
+    const pv_ok = (spec.part_val.ndim == 2 and spec.part_val.shape[0] >= m_i32 and spec.part_val.shape[1] == 64) or
+        (spec.part_val.ndim == 1 and spec.part_val.elemCount() >= @as(u64, m_rows) * 64);
+    const pi_ok = (spec.part_idx.ndim == 2 and spec.part_idx.shape[0] >= m_i32 and spec.part_idx.shape[1] == 64) or
+        (spec.part_idx.ndim == 1 and spec.part_idx.elemCount() >= @as(u64, m_rows) * 64);
+    if (!pv_ok or !pi_ok) return error.InvalidShape;
+    const out_need = std.math.add(u64, spec.dst_offset, m_rows) catch return error.InvalidShape;
+    if (spec.out_ids.elemCount() < out_need) return error.InvalidShape;
+    if (spec.nonfinite_flag.elemCount() < 1) return error.InvalidShape;
+
+    // Stage 1: per-block argmax + raw IEEE-754 non-finite detection
+    const root1 = graphs.graph_qwen4_argmax_finite_f32_stage1.single;
+    const pso1 = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_argmax_finite_f32_stage1_metal_fn,
+        .msl_source = fusion_gen.qwen4_argmax_finite_f32_stage1_metal_msl,
+        .math_mode = fusion_gen.qwen4_argmax_finite_f32_stage1_metal_math_mode,
+    });
+    if (pso1.max_tg_threads < 256) return error.OccupancyFloorViolated;
+    const p1: graphs.ArgmaxFiniteF32Stage1Params = .{
+        .m_rows = m_rows,
+        .vocab = vocab,
+    };
+    const grid1 = [3]u32{ 64, m_rows, 1 };
+    const tg1 = [3]u32{ 256, 1, 1 };
+    enc.setPipeline(pso1);
+    try enc.setTensorReadOnly(spec.logits, comptime bufSlot(root1, "logits"));
+    try enc.setTensor(spec.part_val, comptime bufSlot(root1, "part_val"));
+    try enc.setTensor(spec.part_idx, comptime bufSlot(root1, "part_idx"));
+    try enc.setTensor(spec.nonfinite_flag, comptime bufSlot(root1, "nonfinite_flag"));
+    try enc.setValue(graphs.ArgmaxFiniteF32Stage1Params, &p1, comptime paramsSlot(root1));
+    try enc.dispatchThreadgroups(grid1, tg1);
+
+    enc.memoryBarrierBuffers();
+
+    // Stage 2: reduce 64 partials per row -> out_ids[dst_offset + row]
+    const root2 = graphs.graph_qwen4_argmax_finite_f32_stage2.single;
+    const pso2 = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_argmax_finite_f32_stage2_metal_fn,
+        .msl_source = fusion_gen.qwen4_argmax_finite_f32_stage2_metal_msl,
+        .math_mode = fusion_gen.qwen4_argmax_finite_f32_stage2_metal_math_mode,
+    });
+    if (pso2.max_tg_threads < 64) return error.OccupancyFloorViolated;
+    const p2: graphs.ArgmaxFiniteF32Stage2Params = .{
+        .m_rows = m_rows,
+        .dst_offset = spec.dst_offset,
+    };
+    const grid2 = [3]u32{ m_rows, 1, 1 };
+    const tg2 = [3]u32{ 64, 1, 1 };
+    enc.setPipeline(pso2);
+    try enc.setTensorReadOnly(spec.part_val, comptime bufSlot(root2, "part_val"));
+    try enc.setTensorReadOnly(spec.part_idx, comptime bufSlot(root2, "part_idx"));
+    try enc.setTensor(spec.out_ids, comptime bufSlot(root2, "out_ids"));
+    try enc.setValue(graphs.ArgmaxFiniteF32Stage2Params, &p2, comptime paramsSlot(root2));
+    try enc.dispatchThreadgroups(grid2, tg2);
+
+    return .{ .grid = grid2, .tg = tg2, .max_tg_threads = @min(pso1.max_tg_threads, pso2.max_tg_threads) };
+}

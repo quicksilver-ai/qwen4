@@ -575,6 +575,47 @@ fn cVerifyStep(
     return Verdict.ok;
 }
 
+/// 1-CB chained greedy speculative round (`draft_chain -> tree_verify -> GPU argmax+finite`).
+/// Strictly READ-ONLY on live slot state; caller follows with `commitSpeculative`.
+pub fn runGreedySpeculativeRound(
+    model: *anyopaque,
+    slot: u32,
+    root_token: u32,
+    max_draft: u32,
+    out_draft_tokens: []u32,
+    out_verify_argmax: []u32,
+    out_n_draft: *u32,
+) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
+        return Verdict.refuse(.failed, "invalid qwen4 slot");
+    }
+    const gpu = if (h.gpu) |*g| g else {
+        out_n_draft.* = 0;
+        return Verdict.ok;
+    };
+    const cap = @min(max_draft, gpu.maxDraftTokens());
+    if (cap == 0) {
+        out_n_draft.* = 0;
+        return Verdict.ok;
+    }
+    const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
+    const res = gpu.runGreedySpeculativeRound(
+        slot,
+        root_token,
+        cap,
+        out_draft_tokens,
+        out_verify_argmax,
+        ple_ptr,
+        &h.engine.telemetry,
+    ) catch |err| {
+        std.log.err("qwen4 metal runGreedySpeculativeRound failed: {s}", .{@errorName(err)});
+        return .{ .code = .failed, .why = Str.of(@errorName(err)) };
+    };
+    out_n_draft.* = res.n_draft;
+    return Verdict.ok;
+}
+
 /// Single-owner atomic 4-subsystem speculative round commit (`GDN + Full-Attn/QSA + PLE + Drafter`).
 pub fn commitSpeculative(
     model: *anyopaque,

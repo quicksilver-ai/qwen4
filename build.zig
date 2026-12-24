@@ -18,6 +18,9 @@ const qwen4_model_kernel_units = [_][]const u8{
     "groups/qwen4_model/kernels/qkvi_split.qkh.hpp",
     "groups/qwen4_model/kernels/hint4l_unpack_g16_u64.qkh.hpp",
     "groups/qwen4_model/kernels/gpu_prefault_pages.qkh.hpp",
+    "groups/qwen4_model/kernels/quant_bf16_to_q4_g64.qkh.hpp",
+    "groups/qwen4_model/kernels/q4_g64_moe_decode.qkh.hpp",
+    "groups/qwen4_model/kernels/argmax_finite_f32.qkh.hpp",
 };
 
 pub fn build(b: *std.Build) void {

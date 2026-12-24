@@ -11,11 +11,11 @@ pub const graphs = @import("graphs.zig");
 pub const dispatch = @import("dispatch.zig");
 pub const fusion_generated = @import("qwen4_fusion_generated");
 
-test "qwen4_model: all 20 composable graphs validate comptime and emit Metal 4.0 MSL" {
-    try std.testing.expectEqual(@as(usize, 20), graphs.GRAPHS.len);
+test "qwen4_model: all 25 composable graphs validate comptime and emit Metal 4.0 MSL" {
+    try std.testing.expectEqual(@as(usize, 25), graphs.GRAPHS.len);
     inline for (graphs.GRAPHS) |entry| {
         const abi = comptime fusion.params.deriveRootAbiLayout(entry.graph.single, .metal);
-        try std.testing.expect(abi.buffers.len >= 2 and abi.buffers.len <= 8);
+        try std.testing.expect(abi.buffers.len >= 2 and abi.buffers.len <= 10);
     }
     inline for (.{
         fusion_generated.qwen4_ple_gather_host_bf16_metal_msl,
@@ -38,6 +38,11 @@ test "qwen4_model: all 20 composable graphs validate comptime and emit Metal 4.0
         fusion_generated.qwen4_qkvi_split_bf16_metal_msl,
         fusion_generated.qwen4_hint4l_unpack_g16_u64_metal_msl,
         fusion_generated.qwen4_gpu_prefault_pages_u32_metal_msl,
+        fusion_generated.qwen4_quant_bf16_to_q4_g64_metal_msl,
+        fusion_generated.qwen4_q4_g64_moe_decode_s1_swiglu_metal_msl,
+        fusion_generated.qwen4_q4_g64_moe_decode_s2_sum_shared_metal_msl,
+        fusion_generated.qwen4_argmax_finite_f32_stage1_metal_msl,
+        fusion_generated.qwen4_argmax_finite_f32_stage2_metal_msl,
     }) |msl| {
         try std.testing.expect(msl.len > 1024);
         try std.testing.expect(std.mem.indexOf(u8, msl, "mlx/") == null);
