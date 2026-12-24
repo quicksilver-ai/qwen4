@@ -896,6 +896,10 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
     var hint8_kv_len: usize = 0;
     hint8_kv_positions_buf[hint8_kv_len] = 0;
     hint8_kv_len += 1;
+    // Dense continuation `kv_pos=1, m=64` captures the 4th causal `.full_nax_stock`
+    // `(fc[200]=true, fc[201]=false)` specialization (`SQ%64==0, SK%32!=0`) so `rt_jit == 0`.
+    hint8_kv_positions_buf[hint8_kv_len] = 1;
+    hint8_kv_len += 1;
     for (0..blk_sz) |rem| {
         hint8_kv_positions_buf[hint8_kv_len] = min_sparse_pos + @as(u32, @intCast(rem));
         hint8_kv_len += 1;
@@ -903,7 +907,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
     hint8_kv_positions_buf[hint8_kv_len] = d11_kv_pos;
     hint8_kv_len += 1;
     const hint8_kv_positions = hint8_kv_positions_buf[0..hint8_kv_len];
-    const sparse_pair_kv_positions = [_]u32{ 0, min_sparse_pos, min_sparse_pos + 1 };
+    const sparse_pair_kv_positions = [_]u32{ 0, 1, min_sparse_pos, min_sparse_pos + 1 };
 
     const variants = [_]SyntheticVariant{
         // Primary served `routes/hint8` (real Qwen4-35B-A3B PLE K=4/D=3/emb=1024 on L1 with deferred_write=true -> L311,
@@ -974,7 +978,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .ple_format = .q4_g32,
             .ple_k4 = false,
             .ple_emb_dim = 2048,
-            .ms = &.{ 1, 16, 64, 512 },
+            .ms = &.{ 1, 16, 32, 64, 512 },
             .kv_positions = &sparse_pair_kv_positions,
         },
         .{
@@ -1073,6 +1077,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     if (m != 1 and m != 2 and m != 16 and m != 65 and m != 512 and m != 2048) continue;
                 } else if (kv_pos == d11_kv_pos) {
                     if (m != 1 and m != 512) continue;
+                } else if (kv_pos == 1) {
+                    if (m != 64) continue;
                 } else if (kv_pos > 0) {
                     if (m != 1) continue;
                 }

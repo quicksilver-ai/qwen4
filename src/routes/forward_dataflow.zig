@@ -5068,6 +5068,27 @@ pub fn encodeForwardStepIntoEncoder(
                         });
                     }
                 }
+            } else if (m_u32 >= 9 and dev.info.supportsNax() and
+                (hd == 64 or hd == 96 or hd == 128 or hd == 256 or hd == 512) and
+                total_kv >= m)
+            {
+                // Match Stock MLX `stockSdpaChoice` (`qL > 8` -> `.full_nax` -> `.full_nax_stock`
+                // `steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskbfloat16`):
+                // both 2x faster than `qs_dense_sdpa_mlx_bf16` and 0-ULP exact with served plugin.
+                try qs.ops.sdpaMlxBf16(
+                    dev,
+                    pcache,
+                    enc,
+                    .full_nax_stock,
+                    attn_q_rot.?,
+                    kv_k_act,
+                    kv_v_act,
+                    .{ null, null, null },
+                    attn_sdpa,
+                    sdpa_scale,
+                    true,
+                    .mlx,
+                );
             } else {
                 try qs.ops.sdpa(
                     dev,
