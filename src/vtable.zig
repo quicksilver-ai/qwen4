@@ -400,7 +400,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
                     var msg_buf: [512]u8 = undefined;
                     const msg = std.fmt.bufPrint(&msg_buf, "qwen4 MetalExecutor.init failed (ctx={d} chunk={d}): {s}", .{ e.context_window, e.prefill_chunk, why }) catch "qwen4 MetalExecutor.init failed";
                     self.o.host.log(self.o.host.ctx, 2, Str.of(msg));
-                    std.log.err("{s}", .{msg});
+                    if (err != error.VerifyUnsupported) std.log.err("{s}", .{msg});
                     self.out_verdict.* = if (err == error.MemoryBudgetExceeded or err == error.ArenaOutOfMemory)
                         .{ .code = .too_large, .why = Str.of(why) }
                     else if (err == error.VerifyUnsupported)

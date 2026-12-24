@@ -711,6 +711,8 @@ pub const FastWeightCaps = struct {
     /// `mlp.shared_expert_gate` is quantized in at least one layer (real oQ4e packs: Q8-G64).
     quantized_shared_gate: bool = false,
     ple_scale: bool = false,
+    /// MTP head has non-HINT8 HC weights (e.g. BF16/Q4-G64), requiring `mtp_ones_lr`/`mtp_two_s`.
+    mtp_legacy_hc: bool = false,
 
     pub const all_fast: FastWeightCaps = .{
         .joined_hc = true,
@@ -740,6 +742,12 @@ pub const FastWeightCaps = struct {
             .nax_qsa = supports_nax,
             .affine_embed = weights.embed_tokens == .affine,
             .ple_scale = weights.ple_scale != null,
+            .mtp_legacy_hc = if (weights.mtp) |mw_mtp|
+                (mw_mtp.hc_attn.down != .hint8 or mw_mtp.hc_attn.up != .hint8 or
+                    mw_mtp.hc_mlp.down != .hint8 or mw_mtp.hc_mlp.up != .hint8 or
+                    mw_mtp.mixer.down != .hint8 or mw_mtp.mixer.up != .hint8)
+            else
+                false,
         };
         for (weights.layers) |lw| {
             const hc_ok = lw.hc_attn.down == .hint8 and lw.hc_attn.up == .hint8 and
@@ -1650,7 +1658,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const mtp_tok_ids = plan.addInPhase("mtp_tok_ids", &.{m}, .int32, true, PHASE_PERSISTENT) catch unreachable;
     const mtp_qsa_offs_len: i32 = @intCast(@max((spec.tokens_in_step + qsa_blk_sz) / qsa_blk_sz, 1));
     const mtp_qsa_offs = plan.addInPhase("mtp_qsa_offs", &.{mtp_qsa_offs_len}, .int32, true, PHASE_PERSISTENT) catch unreachable;
-    const mtp_need_hc_const = !has_tnx_hc;
+    const mtp_need_hc_const = !has_tnx_hc or spec.fast_caps.mtp_legacy_hc;
     const mtp_ones_lr = plan.addInPhase("mtp_ones_lr", &.{ @min(m, 1024), lr }, .bfloat16, mtp_need_hc_const, PHASE_PERSISTENT) catch unreachable;
     const mtp_two_s = plan.addInPhase("mtp_two_s", &.{1}, .bfloat16, mtp_need_hc_const, PHASE_PERSISTENT) catch unreachable;
     const embed_tok_u32 = plan.addInPhase("embed_tok_u32", &.{m}, .uint32, spec.fast_caps.affine_embed, PHASE_PERSISTENT) catch unreachable;
