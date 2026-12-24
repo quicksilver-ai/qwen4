@@ -278,8 +278,108 @@ pub const LoadModelError = mw.LoadTensorError || wval.ValidationError || config.
     UnsupportedLinearLayout,
     InvalidPleHashOverride,
     PleHashReadFailed,
+    MissingPleTable,
+    UnexpectedPleTensors,
     OutOfMemory,
 };
+
+/// Options resolved once in `planOpen` and passed identically to plan and load (P21, P22).
+pub const LoadOptions = struct {
+    lm_head_q2_enabled: ?bool = null,
+    mtp_q4_enabled: ?bool = null,
+    norm_convention_override: ?config.NormConvention = null,
+};
+
+/// Resolves `.unknown` norm convention from `layers.0.attn_hyper_connection.hc_norm.weight`
+/// with a single 4 KiB read (P21). Returns `cfg.norm_convention` directly when already known.
+pub fn resolveNormConvention(
+    idx: *const ckpt.CheckpointIndex,
+    prefix: []const u8,
+    cfg: config.Config,
+) config.NormConvention {
+    if (cfg.norm_convention != .unknown) return cfg.norm_convention;
+    var nb: [320]u8 = undefined;
+    if (std.fmt.bufPrint(&nb, "{s}.layers.0.attn_hyper_connection.hc_norm.weight", .{prefix})) |probe_k| {
+        if (idx.get(probe_k)) |rec| {
+            if (rec.shard_index < idx.shard_paths.len) {
+                const probe_bytes = @min(@as(usize, @intCast(rec.entry.byteLen())), 4096);
+                var tmp_b: [4096]u8 = undefined;
+                const io = std.Io.Threaded.global_single_threaded.io();
+                const cwd = std.Io.Dir.cwd();
+                if (cwd.openFile(io, idx.shard_paths[rec.shard_index], .{})) |f| {
+                    defer f.close(io);
+                    var rdr = f.reader(io, &.{});
+                    if (rdr.seekTo(rec.file_offset)) |_| {
+                        if (rdr.interface.readSliceAll(tmp_b[0..probe_bytes])) |_| {
+                            var sum: f64 = 0.0;
+                            var n_el: usize = 0;
+                            if (std.mem.eql(u8, rec.entry.dtype, "BF16")) {
+                                n_el = probe_bytes / 2;
+                                for (0..n_el) |k| {
+                                    const bits = std.mem.readInt(u16, tmp_b[k * 2 ..][0..2], .little);
+                                    sum += @as(f64, bf16ToF32(bits));
+                                }
+                            } else if (std.mem.eql(u8, rec.entry.dtype, "F32")) {
+                                n_el = probe_bytes / 4;
+                                for (0..n_el) |k| {
+                                    const bits = std.mem.readInt(u32, tmp_b[k * 4 ..][0..4], .little);
+                                    sum += @as(f64, @as(f32, @bitCast(bits)));
+                                }
+                            }
+                            if (n_el > 0) {
+                                const det = config.detectNormConventionFromMean(sum / @as(f64, @floatFromInt(n_el)));
+                                if (det != .unknown) return det;
+                            }
+                        } else |_| {}
+                    } else |_| {}
+                } else |_| {}
+            }
+        }
+    } else |_| {}
+    return .delta;
+}
+
+/// Returns the first PLE tensor key found in `idx` under `prefix`, or `null` if none exist (P32).
+pub fn findAnyPleTensor(idx: *const ckpt.CheckpointIndex, prefix: []const u8) ?[]const u8 {
+    var it = idx.tensors.keyIterator();
+    while (it.next()) |kp| {
+        const key = kp.*;
+        if (std.mem.startsWith(u8, key, prefix) and std.mem.indexOf(u8, key, ".ple.") != null) {
+            return key;
+        }
+    }
+    return null;
+}
+
+/// Validates checkpoint PLE hash override tensor headers (`dtype == I64`, sufficient byte length)
+/// without reading any weight bytes (P08).
+pub fn validatePleHashOverride(
+    idx: *const ckpt.CheckpointIndex,
+    layer_base: []const u8,
+    ngram_size: u32,
+    n_heads: u32,
+) LoadModelError!void {
+    const fields = .{
+        .{ ".ple.ple_embedding.layer_multipliers", @as(u64, ngram_size) },
+        .{ ".ple.ple_embedding.ngram_heads_offsets", @as(u64, n_heads) },
+        .{ ".ple.ple_embedding.ngram_heads_vocab_sizes", @as(u64, n_heads) },
+    };
+    inline for (fields) |f| {
+        var kb: [320]u8 = undefined;
+        const key = std.fmt.bufPrint(&kb, "{s}{s}", .{ layer_base, f[0] }) catch return error.InvalidPleHashOverride;
+        if (idx.get(key)) |rec| {
+            if (!std.mem.eql(u8, rec.entry.dtype, "I64") or rec.entry.byteLen() < f[1] * 8) {
+                setRefusalFmt("{s}: invalid PLE hash override header (dtype={s} bytes={d}, expected I64 >= {d} bytes)", .{
+                    key,
+                    rec.entry.dtype,
+                    rec.entry.byteLen(),
+                    f[1] * 8,
+                });
+                return error.InvalidPleHashOverride;
+            }
+        }
+    }
+}
 
 pub fn probeModelPrefix(idx: *const ckpt.CheckpointIndex) ?[]const u8 {
     for ([_][]const u8{ "model.language_model", "language_model.model", "model" }) |pfx| {
@@ -591,6 +691,7 @@ pub const WeightSink = union(enum) {
 fn maybeTransposeRouterEkToKe(sink: *WeightSink, lin: LinearTensor, cfg: config.Config) LoadModelError!LinearTensor {
     switch (lin) {
         .bf16 => |w| {
+            if (w.dtype != .bfloat16) return error.UnsupportedSafetensorsDType;
             if (w.ndim == 2 and w.shape[0] == @as(i32, @intCast(cfg.num_experts)) and w.shape[1] == @as(i32, @intCast(cfg.hidden_size)) and cfg.num_experts != cfg.hidden_size) {
                 const e_cnt: usize = @intCast(cfg.num_experts);
                 const k_dim: usize = @intCast(cfg.hidden_size);
@@ -824,7 +925,8 @@ pub fn loadLinearTensorWithQuant(
     }
 
     const w = sink.loadTensor(idx, w_name) catch |err| {
-        std.log.err("qwen4: failed loading linear weight {s}: {s}", .{ w_name, @errorName(err) });
+        setRefusalFmt("{s}: failed loading linear weight ({s})", .{ w_name, @errorName(err) });
+        if (!sink.isPlan()) std.log.err("qwen4: failed loading linear weight {s}: {s}", .{ w_name, @errorName(err) });
         return err;
     };
     count_out.* += 1;
@@ -834,7 +936,8 @@ pub fn loadLinearTensorWithQuant(
         if (active_route != .hint8) return error.UnsupportedRouteWeightDtype;
         const s_name = std.fmt.bufPrint(&sb, "{s}.scales", .{base}) catch return error.MissingRequiredWeight;
         var s = sink.loadTensor(idx, s_name) catch |err| {
-            std.log.err("qwen4: failed loading hint8 scales {s}: {s}", .{ s_name, @errorName(err) });
+            setRefusalFmt("{s}: failed loading hint8 scales ({s})", .{ s_name, @errorName(err) });
+            if (!sink.isPlan()) std.log.err("qwen4: failed loading hint8 scales {s}: {s}", .{ s_name, @errorName(err) });
             return err;
         };
         count_out.* += 1;
@@ -864,6 +967,10 @@ pub fn loadLinearTensorWithQuant(
 
     var w_bf = w;
     coerceF16ToBf16InPlace(&w_bf);
+    if (w_bf.dtype != .bfloat16) {
+        setRefusalFmt("{s}: unsupported plain linear dtype {s} (expected BF16 or F16)", .{ w_name, @tagName(w.dtype) });
+        return error.UnsupportedSafetensorsDType;
+    }
     return .{ .bf16 = w_bf };
 }
 
@@ -902,6 +1009,7 @@ pub fn joinLinearPair(
         },
         .bf16 => |ab| {
             const bb = b.bf16;
+            if (ab.dtype != .bfloat16 or bb.dtype != .bfloat16) return error.UnsupportedSafetensorsDType;
             if (ab.shape[1] != bb.shape[1]) return null;
             const n1: usize = @intCast(ab.shape[0]);
             const n2: usize = @intCast(bb.shape[0]);
@@ -999,6 +1107,7 @@ fn joinHint8Four(
 }
 
 fn transposeBf162dToKN(sink: *WeightSink, src: qs.Tensor, bytes_out: *u64) LoadModelError!quickweights.WeightKN {
+    if (src.dtype != .bfloat16) return error.UnsupportedSafetensorsDType;
     const n: usize = @intCast(src.shape[0]);
     const k: usize = @intCast(src.shape[1]);
     const dst = try sink.allocTensor(&.{ @intCast(k), @intCast(n) }, .bfloat16);
@@ -1038,6 +1147,9 @@ fn loadNormBf16(
         }
         bytes_out.* += dst.nbytes();
         return dst;
+    } else if (raw.dtype != .bfloat16) {
+        setRefusalFmt("{s}: unsupported norm dtype {s} (expected BF16, F16, or F32)", .{ name, @tagName(raw.dtype) });
+        return error.UnsupportedSafetensorsDType;
     }
     if (delta) applyDeltaPlusOneInplace(raw);
     return raw;
@@ -1054,20 +1166,20 @@ fn loadFloat32Vec(
     count_out.* += 1;
     bytes_out.* += raw.nbytes();
     if (raw.dtype == .float32) return raw;
+    if (raw.dtype != .bfloat16 and raw.dtype != .float16) {
+        setRefusalFmt("{s}: unsupported f32 vector dtype {s} (expected F32, BF16, or F16)", .{ name, @tagName(raw.dtype) });
+        return error.UnsupportedSafetensorsDType;
+    }
     const dst = try sink.allocTensor(raw.shape[0..raw.ndim], .float32);
     if (!sink.isPlan()) {
         const dst_s = dst.hostSlice(f32) orelse return error.HostSliceUnavailable;
         if (raw.dtype == .bfloat16) {
             const src = raw.hostSlice(u16) orelse return error.HostSliceUnavailable;
             for (src, dst_s) |sv, *dv| dv.* = bf16ToF32(sv);
-        } else if (raw.dtype == .float16) {
+        } else {
             const src = raw.hostSlice(u16) orelse return error.HostSliceUnavailable;
             for (src, dst_s) |sv, *dv| dv.* = @floatCast(@as(f16, @bitCast(sv)));
-        } else {
-            return error.UnsupportedSafetensorsDType;
         }
-    } else if (raw.dtype != .bfloat16 and raw.dtype != .float16) {
-        return error.UnsupportedSafetensorsDType;
     }
     bytes_out.* += dst.nbytes();
     return dst;
@@ -1103,6 +1215,9 @@ fn loadConv1d2dBf16(
         }
         bytes_out.* += dst.nbytes();
         return dst;
+    } else if (raw.dtype != .bfloat16) {
+        setRefusalFmt("{s}: unsupported conv1d dtype {s} (expected BF16, F16, or F32)", .{ name, @tagName(raw.dtype) });
+        return error.UnsupportedSafetensorsDType;
     }
     var squeezed = try qs.Tensor.initContiguous(raw.mtlBuf(), raw.byteOffset(), raw.hostPtr(), &dims2, .bfloat16);
     squeezed.owner = raw.owner;
@@ -1362,6 +1477,13 @@ pub const PendingMtpQ4Sink = struct {
         self.len.* += 1;
     }
 
+    /// Advances the job count identically in `.plan` mode so plan and load see the exact same
+    /// queue occupancy (P02).
+    pub fn reservePlan(self: PendingMtpQ4Sink, count: u32) void {
+        std.debug.assert(self.len.* + count <= self.jobs.len);
+        self.len.* += count;
+    }
+
     pub fn hasSpace(self: PendingMtpQ4Sink, need: u32) bool {
         return self.len.* + need <= self.jobs.len;
     }
@@ -1419,6 +1541,8 @@ pub fn loadLinearTensorOptQ4WithQuant(
                                     .dst_scales = scales,
                                     .dst_biases = biases,
                                 });
+                            } else {
+                                pq.reservePlan(1);
                             }
                             return .{ .q4_g64 = .{ .w_q = w_q, .scales = scales, .biases = biases } };
                         }
@@ -1533,6 +1657,8 @@ pub fn tryLoadJoinedBf16OptQ4Group(
                 .dst_scales = part_sc,
                 .dst_biases = part_bi,
             });
+        } else {
+            pending_q4.reservePlan(1);
         }
         parts[i] = .{ .q4_g64 = .{ .w_q = part_wq, .scales = part_sc, .biases = part_bi } };
         row_off += ni_u;
@@ -1791,6 +1917,8 @@ fn loadRoutedExperts(
                                     .dst_scales = dn_s2,
                                     .dst_biases = dn_b2,
                                 });
+                            } else {
+                                pq.reservePlan(2);
                             }
                             return .{ .q4_g64 = .{ .gu_w = gu_w, .gu_s = gu_s, .gu_b = gu_b, .dn_w = dn_w, .dn_s = dn_s, .dn_b = dn_b } };
                         }
@@ -2063,6 +2191,7 @@ fn loadMtpBlock(
     resolved_cfg: config.Config,
     active_route: route.ActiveRoute,
     quant_map: ?*const config.QuantMap,
+    use_mtp_q4: bool,
     pending_q4_jobs: *[16]PendingMtpQ4Job,
     pending_q4_len: *u32,
     count: *u32,
@@ -2070,7 +2199,7 @@ fn loadMtpBlock(
 ) LoadModelError!?MtpTensorBlock {
     const pfx = probeMtpPrefix(idx) orelse return null;
     const delta = resolved_cfg.norm_convention == .delta;
-    const pending_q4: ?PendingMtpQ4Sink = if (mtpQ4Enabled()) .{ .jobs = pending_q4_jobs, .len = pending_q4_len } else null;
+    const pending_q4: ?PendingMtpQ4Sink = if (use_mtp_q4) .{ .jobs = pending_q4_jobs, .len = pending_q4_len } else null;
     var nb: [320]u8 = undefined;
     var lb: [320]u8 = undefined;
     var hb: [320]u8 = undefined;
@@ -2129,7 +2258,7 @@ pub fn planWeightsArenaBytesWithQuant(
     quant_map: ?*const config.QuantMap,
 ) LoadModelError!u64 {
     var sink: WeightSink = .{ .plan = .{} };
-    var planned = try loadModelWeightsWithSink(allocator, &sink, idx, cfg, active_route, quant_map);
+    var planned = try loadModelWeightsWithSink(allocator, &sink, idx, cfg, active_route, quant_map, .{});
     planned.deinit();
     return sink.plan.offset;
 }
@@ -2139,6 +2268,15 @@ pub const ServeLimits = struct {
     profile: turbonax_nax_bf16.affine_matmul.DeviceProfile,
     /// Most rows one trunk step encodes (prefill chunk or verify step).
     max_rows: u32,
+};
+
+pub const PlannedWeights = struct {
+    planned_bytes: u64,
+    weights: LoadedQwen4Weights,
+
+    pub fn deinit(self: *PlannedWeights) void {
+        self.weights.deinit();
+    }
 };
 
 /// `planWeightsArenaBytesWithQuant` that also refuses, before any weight byte is read, a pack with a
@@ -2151,11 +2289,43 @@ pub fn planServableWeights(
     quant_map: ?*const config.QuantMap,
     limits: ServeLimits,
 ) LoadModelError!u64 {
+    return planServableWeightsWithOptions(allocator, idx, cfg, active_route, quant_map, limits, .{});
+}
+
+pub fn planServableWeightsWithOptions(
+    allocator: Allocator,
+    idx: *const ckpt.CheckpointIndex,
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    quant_map: ?*const config.QuantMap,
+    limits: ServeLimits,
+    opts: LoadOptions,
+) LoadModelError!u64 {
+    var res = try planServableWeightsDetailed(allocator, idx, cfg, active_route, quant_map, limits, opts);
+    defer res.deinit();
+    return res.planned_bytes;
+}
+
+/// Same as `planServableWeightsWithOptions`, returning the planned metadata-only `LoadedQwen4Weights`
+/// so `planOpen` can inspect geometry, `FastWeightCaps`, `verifyReady`, `ple_table`, and `mtp`
+/// without a second pass or any weight read.
+pub fn planServableWeightsDetailed(
+    allocator: Allocator,
+    idx: *const ckpt.CheckpointIndex,
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    quant_map: ?*const config.QuantMap,
+    limits: ServeLimits,
+    opts: LoadOptions,
+) LoadModelError!PlannedWeights {
     var sink: WeightSink = .{ .plan = .{} };
-    var planned = try loadModelWeightsWithSink(allocator, &sink, idx, cfg, active_route, quant_map);
-    defer planned.deinit();
+    var planned = try loadModelWeightsWithSink(allocator, &sink, idx, cfg, active_route, quant_map, opts);
+    errdefer planned.deinit();
     try checkServable(&planned, cfg, limits);
-    return sink.plan.offset;
+    return .{
+        .planned_bytes = sink.plan.offset,
+        .weights = planned,
+    };
 }
 
 threadlocal var refusal_buf: [320]u8 = undefined;
@@ -2328,17 +2498,37 @@ fn checkServable(w: *const LoadedQwen4Weights, cfg: config.Config, limits: Serve
         if (l.ple) |*p| try trunk.checkBlock(PleLayerTensors, p, base);
     }
     if (w.mtp) |*t| {
+        const base = try joinName(&lb, t.prefix, ".layers.0");
+        const mixer_name = try joinName(&nb, t.prefix, ".hyper_connection_mixer");
+        var hc_attn_nb: [320]u8 = undefined;
+        var hc_mlp_nb: [320]u8 = undefined;
+        const hc_attn_name = try joinName(&hc_attn_nb, base, ".attn_hyper_connection");
+        const hc_mlp_name = try joinName(&hc_mlp_nb, base, ".mlp_hyper_connection");
+
+        // 1. MTP observe steps (pass `MTP_SPLITK_FLOATS` split-K scratch).
         var mtp = trunk;
         mtp.rows = @min(limits.max_rows, drafter_mtp.MAX_OBSERVE_ROWS);
         mtp.splitk_floats = linear_dispatch.MTP_SPLITK_FLOATS;
         mtp.seen_len = 0;
         try mtp.checkBlock(MtpTensorBlock, t, t.prefix);
-        try mtp.checkBlock(HcTensorBlock, &t.mixer, try joinName(&nb, t.prefix, ".hyper_connection_mixer"));
-        const base = try joinName(&lb, t.prefix, ".layers.0");
-        try mtp.checkBlock(HcTensorBlock, &t.hc_attn, try joinName(&nb, base, ".attn_hyper_connection"));
-        try mtp.checkBlock(HcTensorBlock, &t.hc_mlp, try joinName(&nb, base, ".mlp_hyper_connection"));
+        try mtp.checkBlock(HcTensorBlock, &t.mixer, mixer_name);
+        try mtp.checkBlock(HcTensorBlock, &t.hc_attn, hc_attn_name);
+        try mtp.checkBlock(HcTensorBlock, &t.hc_mlp, hc_mlp_name);
         try mtp.checkBlock(FullAttnTensorBlock, &t.self_attn, base);
         try mtp.checkBlock(MoeTensorBlock, &t.moe, base);
+
+        // 2. MTP draft steps (`encodeMtpDraftChain` passes zero split-K scratch for 1..hc rows; P30).
+        var mtp_draft = trunk;
+        mtp_draft.rows = hc;
+        mtp_draft.hc = 1;
+        mtp_draft.splitk_floats = 0;
+        mtp_draft.seen_len = 0;
+        try mtp_draft.checkBlock(MtpTensorBlock, t, t.prefix);
+        try mtp_draft.checkBlock(HcTensorBlock, &t.mixer, mixer_name);
+        try mtp_draft.checkBlock(HcTensorBlock, &t.hc_attn, hc_attn_name);
+        try mtp_draft.checkBlock(HcTensorBlock, &t.hc_mlp, hc_mlp_name);
+        try mtp_draft.checkBlock(FullAttnTensorBlock, &t.self_attn, base);
+        try mtp_draft.checkBlock(MoeTensorBlock, &t.moe, base);
     }
 }
 
@@ -2366,8 +2556,20 @@ pub fn loadModelWeightsWithQuant(
     active_route: route.ActiveRoute,
     quant_map: ?*const config.QuantMap,
 ) LoadModelError!LoadedQwen4Weights {
+    return loadModelWeightsWithOptions(allocator, arena, idx, cfg, active_route, quant_map, .{});
+}
+
+pub fn loadModelWeightsWithOptions(
+    allocator: Allocator,
+    arena: *qs.Arena,
+    idx: *const ckpt.CheckpointIndex,
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    quant_map: ?*const config.QuantMap,
+    opts: LoadOptions,
+) LoadModelError!LoadedQwen4Weights {
     var sink: WeightSink = .{ .load = arena };
-    return loadModelWeightsWithSink(allocator, &sink, idx, cfg, active_route, quant_map);
+    return loadModelWeightsWithSink(allocator, &sink, idx, cfg, active_route, quant_map, opts);
 }
 
 /// Loads `embed_tokens`:
@@ -2382,6 +2584,7 @@ fn loadEmbedTokens(
     sink: *WeightSink,
     idx: *const ckpt.CheckpointIndex,
     prefix: []const u8,
+    vocab_size: u32,
     hidden_size: u32,
     quant_map: ?*const config.QuantMap,
     default_affine: config.AffineQuant,
@@ -2394,11 +2597,33 @@ fn loadEmbedTokens(
     const w_name = std.fmt.bufPrint(&wb, "{s}.weight", .{embed_base}) catch return error.MissingRequiredWeight;
     const w_rec = idx.get(w_name) orelse return error.TensorNotFound;
     if (w_rec.entry.ndim != 2) return error.InvalidDimensions;
+    if (vocab_size > 0 and w_rec.entry.shape[0] != @as(u64, vocab_size)) {
+        setRefusalFmt("{s}: expected vocab_size={d}, got shape=[{d},{d}]", .{
+            w_name,
+            vocab_size,
+            w_rec.entry.shape[0],
+            w_rec.entry.shape[1],
+        });
+        return error.InvalidDimensions;
+    }
 
     if (!std.mem.eql(u8, w_rec.entry.dtype, "U32")) {
+        if (w_rec.entry.shape[1] != @as(u64, hidden_size)) {
+            setRefusalFmt("{s}: expected shape=[{d},{d}], got [{d},{d}]", .{
+                w_name,
+                vocab_size,
+                hidden_size,
+                w_rec.entry.shape[0],
+                w_rec.entry.shape[1],
+            });
+            return error.InvalidDimensions;
+        }
         var emb = try sink.loadTensor(idx, w_name);
-        if (!sink.isPlan()) coerceF16ToBf16InPlace(&emb);
-        if (emb.dtype != .bfloat16) return error.UnsupportedSafetensorsDType;
+        coerceF16ToBf16InPlace(&emb);
+        if (emb.dtype != .bfloat16) {
+            setRefusalFmt("{s}: unsupported embed_tokens dtype {s} (expected BF16, F16, or U32)", .{ w_name, @tagName(emb.dtype) });
+            return error.UnsupportedSafetensorsDType;
+        }
         count_out.* += 1;
         bytes_out.* += emb.nbytes();
         return .{ .bf16 = emb };
@@ -2585,8 +2810,15 @@ fn loadModelWeightsWithSink(
     cfg: config.Config,
     active_route: route.ActiveRoute,
     quant_map_override: ?*const config.QuantMap,
+    opts: LoadOptions,
 ) LoadModelError!LoadedQwen4Weights {
     const prefix = probeModelPrefix(idx) orelse return error.MissingModelPrefix;
+    if (!cfg.has_ple) {
+        if (findAnyPleTensor(idx, prefix)) |ple_key| {
+            setRefusalFmt("checkpoint contains PLE tensor {s} but config.json has no ple_layer_ids", .{ple_key});
+            return error.UnexpectedPleTensors;
+        }
+    }
     var count: u32 = 0;
     var bytes: u64 = 0;
     var nb: [320]u8 = undefined;
@@ -2603,51 +2835,17 @@ fn loadModelWeightsWithSink(
         break :blk_qm null;
     } else null;
 
-    // Resolve `.unknown` norm convention from `layers.0.attn_hyper_connection.hc_norm.weight`
-    // mean weight (real Qwen4 packs default to `.delta`; synthetic 1.0 fixtures resolve `.folded`).
     var resolved_cfg = cfg;
-    if (resolved_cfg.norm_convention == .unknown) {
-        if (!sink.isPlan()) {
-            if (std.fmt.bufPrint(&nb, "{s}.layers.0.attn_hyper_connection.hc_norm.weight", .{prefix})) |probe_k| {
-                if (idx.get(probe_k)) |rec| {
-                    const probe_bytes = @min(@as(usize, @intCast(rec.entry.byteLen())), 4096);
-                    var tmp_b: [4096]u8 = undefined;
-                    const io = std.Io.Threaded.global_single_threaded.io();
-                    const cwd = std.Io.Dir.cwd();
-                    if (cwd.openFile(io, idx.shard_paths[rec.shard_index], .{})) |f| {
-                        defer f.close(io);
-                        var rdr = f.reader(io, &.{});
-                        if (rdr.seekTo(rec.file_offset)) |_| {
-                            if (rdr.interface.readSliceAll(tmp_b[0..probe_bytes])) |_| {
-                                var sum: f64 = 0.0;
-                                var n_el: usize = 0;
-                                if (std.mem.eql(u8, rec.entry.dtype, "BF16")) {
-                                    n_el = probe_bytes / 2;
-                                    for (0..n_el) |k| {
-                                        const bits = std.mem.readInt(u16, tmp_b[k * 2 ..][0..2], .little);
-                                        sum += @as(f64, bf16ToF32(bits));
-                                    }
-                                } else if (std.mem.eql(u8, rec.entry.dtype, "F32")) {
-                                    n_el = probe_bytes / 4;
-                                    for (0..n_el) |k| {
-                                        const bits = std.mem.readInt(u32, tmp_b[k * 4 ..][0..4], .little);
-                                        sum += @as(f64, @as(f32, @bitCast(bits)));
-                                    }
-                                }
-                                if (n_el > 0) {
-                                    const det = config.detectNormConventionFromMean(sum / @as(f64, @floatFromInt(n_el)));
-                                    resolved_cfg.norm_convention = if (det != .unknown) det else .delta;
-                                }
-                            } else |_| {}
-                        } else |_| {}
-                    } else |_| {}
-                }
-            } else |_| {}
-        }
-        if (resolved_cfg.norm_convention == .unknown) resolved_cfg.norm_convention = .delta;
+    if (opts.norm_convention_override) |nc| {
+        resolved_cfg.norm_convention = nc;
+    } else if (resolved_cfg.norm_convention == .unknown) {
+        resolved_cfg.norm_convention = if (!sink.isPlan())
+            resolveNormConvention(idx, prefix, cfg)
+        else
+            .delta;
     }
 
-    const embed_loaded = try loadEmbedTokens(allocator, sink, idx, prefix, cfg.hidden_size, quant_map, resolved_cfg.affine, &count, &bytes);
+    const embed_loaded = try loadEmbedTokens(allocator, sink, idx, prefix, cfg.vocab_size, cfg.hidden_size, quant_map, resolved_cfg.affine, &count, &bytes);
 
     const lm_head = blk: {
         for ([_][]const u8{ "lm_head", "language_model.lm_head" }) |hbase| {
@@ -2665,7 +2863,8 @@ fn loadModelWeightsWithSink(
     };
 
     var lm_head_q2_opt: ?LmHeadQ2 = null;
-    if (q2LmHeadEnabled() and lm_head == .hint8) {
+    const use_q2_lm_head = opts.lm_head_q2_enabled orelse q2LmHeadEnabled();
+    if (use_q2_lm_head and lm_head == .hint8) {
         const h8 = lm_head.hint8;
         const vocab_u32: u32 = @intCast(h8.w_q.shape[0]);
         const k_u32: u32 = @intCast(h8.w_q.shape[1]);
@@ -2787,7 +2986,8 @@ fn loadModelWeightsWithSink(
     const final_mixer = try loadHcBlock(sink, idx, std.fmt.bufPrint(&nb, "{s}.hyper_connection_mixer", .{prefix}) catch return error.MissingRequiredWeight, false, resolved_cfg, active_route, quant_map, &count, &bytes);
     var pending_mtp_q4: [16]PendingMtpQ4Job = undefined;
     var pending_mtp_q4_len: u32 = 0;
-    const mtp_block = try loadMtpBlock(allocator, sink, idx, cfg, resolved_cfg, active_route, quant_map, &pending_mtp_q4, &pending_mtp_q4_len, &count, &bytes);
+    const use_mtp_q4 = opts.mtp_q4_enabled orelse mtpQ4Enabled();
+    const mtp_block = try loadMtpBlock(allocator, sink, idx, cfg, resolved_cfg, active_route, quant_map, use_mtp_q4, &pending_mtp_q4, &pending_mtp_q4_len, &count, &bytes);
 
     var sigtab_opt: ?qs.Tensor = null;
     if (active_route == .oq4e) {
@@ -2854,6 +3054,7 @@ fn loadModelWeightsWithSink(
 /// `ngram_heads_vocab_sizes`) if present in the SafeTensors index.
 /// Missing override keys are allowed; present keys with wrong dtype/size or I/O errors fail closed.
 pub fn maybeOverridePleHash(idx: *const ckpt.CheckpointIndex, layer_base: []const u8, hash: *ple_hash.NgramHash) LoadModelError!void {
+    try validatePleHashOverride(idx, layer_base, hash.ngram_size, hash.n_heads);
     const io = std.Io.Threaded.global_single_threaded.io();
     const cwd = std.Io.Dir.cwd();
     const fields = .{
@@ -2865,9 +3066,6 @@ pub fn maybeOverridePleHash(idx: *const ckpt.CheckpointIndex, layer_base: []cons
         var kb: [320]u8 = undefined;
         const key = std.fmt.bufPrint(&kb, "{s}{s}", .{ layer_base, f[0] }) catch return error.InvalidPleHashOverride;
         if (idx.get(key)) |rec| {
-            if (!std.mem.eql(u8, rec.entry.dtype, "I64") or rec.entry.byteLen() < f[1].len * 8) {
-                return error.InvalidPleHashOverride;
-            }
             const file = cwd.openFile(io, idx.shard_paths[rec.shard_index], .{}) catch return error.PleHashReadFailed;
             defer file.close(io);
             var rdr = file.reader(io, &.{});

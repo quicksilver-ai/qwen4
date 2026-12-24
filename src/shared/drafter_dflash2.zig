@@ -608,6 +608,97 @@ pub fn loadWeightsWithSink(
     };
 }
 
+/// Required Q4 job queue capacity for `cfg` (`1` for `fc` + `9` per layer: `qkv_proj`, `kv_proj`,
+/// `o_proj`, `gate_up_proj`, `mlp_down`, plus headroom for any future layer projections).
+pub fn q4JobCapacity(cfg: DFlash2Config) usize {
+    return 1 + 9 * @as(usize, @max(cfg.num_hidden_layers, 1));
+}
+
+pub const DFlash2OpenPlan = struct {
+    config: DFlash2Config,
+    exact_bytes: u64,
+    arena_bytes: u64,
+    q4_job_count: u32,
+    has_selector: bool,
+    all_q4: bool,
+};
+
+/// Validates DFlash2 geometry against the served `turbonax_dflash2` kernels before any target
+/// weight bytes are read (P12).
+pub fn validateGeometry(cfg: DFlash2Config) DFlash2Error!void {
+    if (cfg.hidden_size != 2048 or cfg.num_attention_heads != 16 or
+        cfg.num_key_value_heads != 2 or cfg.head_dim != 128 or
+        cfg.intermediate_size != 6144 or !cfg.is_causal)
+    {
+        model_weights.setRefusalFmt(
+            "dflash2 unsupported geometry: hidden={d} hq={d} hkv={d} hd={d} inter={d} causal={} (expected 2048/16/2/128/6144/true)",
+            .{ cfg.hidden_size, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.intermediate_size, cfg.is_causal },
+        );
+        return error.UnsupportedDFlash2Geometry;
+    }
+}
+
+/// Validates config, geometry, trunk layer ids, and every required DFlash2 SafeTensors header,
+/// returning the exact GPU arena size with zero weight reads (P02, P09, P12).
+pub fn planFromDir(
+    allocator: Allocator,
+    dir_path: []const u8,
+    active_route: route.ActiveRoute,
+    quantize_to_q4: bool,
+    trunk_layers: u32,
+    layer_shift: i32,
+) DFlash2Error!DFlash2OpenPlan {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch return error.DFlash2DirNotFound;
+    defer dir.close(io);
+
+    const cfg_bytes = dir.readFileAlloc(io, "config.json", allocator, .limited(1 << 20)) catch return error.DFlash2ConfigNotFound;
+    defer allocator.free(cfg_bytes);
+    const cfg = try DFlash2Config.parseFromJson(allocator, cfg_bytes);
+    try cfg.validateTrunkLayers(trunk_layers, layer_shift);
+    try validateGeometry(cfg);
+
+    var idx = ckpt.indexCheckpointDir(allocator, dir_path) catch return error.DFlash2WeightsNotFound;
+    defer idx.deinit();
+
+    return planWeightsMeta(allocator, &idx, cfg, active_route, quantize_to_q4);
+}
+
+pub fn planWeightsMeta(
+    allocator: Allocator,
+    idx: *const ckpt.CheckpointIndex,
+    cfg: DFlash2Config,
+    active_route: route.ActiveRoute,
+    quantize_to_q4: bool,
+) DFlash2Error!DFlash2OpenPlan {
+    try validateGeometry(cfg);
+    const q4_buf = try allocator.alloc(model_weights.PendingMtpQ4Job, q4JobCapacity(cfg));
+    defer allocator.free(q4_buf);
+    var q4_len: u32 = 0;
+    const pq: ?model_weights.PendingMtpQ4Sink = if (quantize_to_q4) .{ .jobs = q4_buf, .len = &q4_len } else null;
+    var sink: model_weights.WeightSink = .{ .plan = .{} };
+    var planned = try loadWeightsWithSink(allocator, &sink, idx, cfg, active_route, pq);
+    defer planned.deinit();
+    var all_q4 = planned.fc == .q4_g64;
+    for (planned.layers) |lw| {
+        if (lw.qkv_proj != .q4_g64 or lw.kv_proj != .q4_g64 or lw.o_proj != .q4_g64 or
+            lw.gate_up_proj != .q4_g64 or lw.mlp_down != .q4_g64)
+        {
+            all_q4 = false;
+        }
+    }
+    const exact_bytes = sink.plan.offset;
+    const arena_bytes: u64 = std.mem.alignForward(u64, @max(exact_bytes, 64 * 1024), 4096);
+    return .{
+        .config = cfg,
+        .exact_bytes = exact_bytes,
+        .arena_bytes = arena_bytes,
+        .q4_job_count = q4_len,
+        .has_selector = planned.selector != null,
+        .all_q4 = all_q4,
+    };
+}
+
 /// Exact `qs.Arena` byte requirement for DFlash2 weights (computed via `.plan`, zero disk I/O).
 pub fn planWeightsArenaBytes(
     allocator: Allocator,
@@ -616,13 +707,70 @@ pub fn planWeightsArenaBytes(
     active_route: route.ActiveRoute,
     quantize_to_q4: bool,
 ) DFlash2Error!u64 {
-    var q4_dummy: [128]model_weights.PendingMtpQ4Job = undefined;
-    var q4_len: u32 = 0;
-    const pq: ?model_weights.PendingMtpQ4Sink = if (quantize_to_q4) .{ .jobs = &q4_dummy, .len = &q4_len } else null;
-    var sink: model_weights.WeightSink = .{ .plan = .{} };
-    var planned = try loadWeightsWithSink(allocator, &sink, idx, cfg, active_route, pq);
-    defer planned.deinit();
-    return sink.plan.offset;
+    const meta = try planWeightsMeta(allocator, idx, cfg, active_route, quantize_to_q4);
+    return meta.exact_bytes;
+}
+
+/// Exact upper-bound scratch bytes needed by `encodeAppendContext` for `max_rows` (P27).
+pub fn maxAppendScratchBytes(cfg: DFlash2Config, active_route: route.ActiveRoute, max_rows: u32) u64 {
+    const keep_in: u64 = @min(max_rows, cfg.sliding_window);
+    if (keep_in == 0) return 0;
+    const a256 = struct {
+        fn f(n: u64) u64 {
+            return std.mem.alignForward(u64, n, 256);
+        }
+    }.f;
+    const h: u64 = cfg.hidden_size;
+    const cat_cols: u64 = @as(u64, cfg.num_target_layers) * h;
+    const hkv: u64 = cfg.num_key_value_heads;
+    const d: u64 = cfg.head_dim;
+    const kv_dim: u64 = 2 * hkv * d;
+    const n_layers: u64 = @max(cfg.num_hidden_layers, 1);
+
+    var total: u64 = a256(8); // host pos_arr[2] i32
+    total += a256(keep_in * cat_cols * 2); // cat_buf
+    total += a256(keep_in * h * 2) * 2; // fc_out, ctx_hid
+    if (active_route == .hint8) {
+        total += a256(keep_in * cat_cols * 2) + a256(keep_in * cat_cols) + a256((cat_cols / 256) * keep_in * 4);
+        total += a256(keep_in * h * 2) + a256(keep_in * h) + a256((h / 256) * keep_in * 4);
+    }
+    const per_layer = a256(keep_in * kv_dim * 2) + 2 * a256(hkv * keep_in * d * 2);
+    // `encodeAppendContext` runs up to 16 layers horizontally when scratch allows, else 1 layer.
+    total += per_layer * @min(n_layers, 16);
+    return std.mem.alignForward(u64, total, 4096);
+}
+
+/// Exact upper-bound scratch bytes needed by `encodeDraftBlock` for `max_q_len` (`<= MAX_BLOCK_SIZE`, P27).
+pub fn maxDraftScratchBytes(cfg: DFlash2Config, active_route: route.ActiveRoute, max_q_len: u32) u64 {
+    const m: u64 = @min(@max(max_q_len, 2), MAX_BLOCK_SIZE);
+    const a256 = struct {
+        fn f(n: u64) u64 {
+            return std.mem.alignForward(u64, n, 256);
+        }
+    }.f;
+    const h: u64 = cfg.hidden_size;
+    const hq: u64 = cfg.num_attention_heads;
+    const hkv: u64 = cfg.num_key_value_heads;
+    const d: u64 = cfg.head_dim;
+    const inter: u64 = cfg.intermediate_size;
+    const qkv_dim: u64 = (hq + 2 * hkv) * d;
+    const conv_groups: u64 = if (cfg.conv_group_size > 0) h / cfg.conv_group_size else 0;
+    const dyn_cols: u64 = 2 * @as(u64, cfg.conv_kernel_size) * conv_groups;
+    const max_splits: u64 = 32;
+
+    var total: u64 = a256(4) + a256(20) + a256(m * h * 2); // host q_pos, attn_meta, normed_out
+    total += a256(m * h * 2) * 5; // x_cur, x_nxt, conv_y0, attn_out, o_out
+    if (dyn_cols > 0) total += a256(m * dyn_cols * 2);
+    total += a256(m * qkv_dim * 2) + a256(hq * m * d * 2) + 2 * a256(hkv * m * d * 2);
+    total += a256(max_splits * m * hq * d * 4) + a256(max_splits * m * hq * 2 * 4);
+    total += a256(m * 2 * inter * 2) + a256(m * inter * 2);
+    if (active_route == .hint8) {
+        total += a256(m * h * 2) + a256(m * h) + a256((h / 256) * m * 4);
+        total += a256(m * inter * 2) + a256(m * inter) + a256((inter / 256) * m * 4);
+    }
+    // LM-head / Q2 rerank / selector buffers (upper-bounded for max_q_len <= 8).
+    total += a256(m * @as(u64, cfg.vocab_size) * 4);
+    return std.mem.alignForward(u64, total, 4096);
 }
 
 /// Executes queued load-time BF16 -> Q4-G64 quantization jobs for DFlash2 weights on GPU.
@@ -711,6 +859,7 @@ pub fn loadFromDir(
     const cfg_bytes = dir.readFileAlloc(io, "config.json", allocator, .limited(1 << 20)) catch return error.DFlash2ConfigNotFound;
     defer allocator.free(cfg_bytes);
     const cfg = try DFlash2Config.parseFromJson(allocator, cfg_bytes);
+    try validateGeometry(cfg);
 
     var idx = ckpt.indexCheckpointDir(allocator, dir_path) catch return error.DFlash2WeightsNotFound;
     defer idx.deinit();
@@ -719,9 +868,10 @@ pub fn loadFromDir(
     const arena_cap: usize = std.mem.alignForward(usize, @max(@as(usize, @intCast(exact_bytes)), 64 * 1024), 4096);
     const arena = try ctx.createArena(arena_cap);
 
-    var q4_jobs: [128]model_weights.PendingMtpQ4Job = undefined;
+    const q4_jobs = try allocator.alloc(model_weights.PendingMtpQ4Job, q4JobCapacity(cfg));
+    defer allocator.free(q4_jobs);
     var q4_len: u32 = 0;
-    const pq: ?model_weights.PendingMtpQ4Sink = if (quantize_to_q4) .{ .jobs = &q4_jobs, .len = &q4_len } else null;
+    const pq: ?model_weights.PendingMtpQ4Sink = if (quantize_to_q4) .{ .jobs = q4_jobs, .len = &q4_len } else null;
 
     const LoadCtx = struct {
         allocator: Allocator,
@@ -763,7 +913,7 @@ pub fn loadFromDir(
             .ctx = ctx,
             .scratch = scratch,
             .idx = &idx,
-            .jobs = &q4_jobs,
+            .jobs = q4_jobs,
             .len = &q4_len,
         },
     );
