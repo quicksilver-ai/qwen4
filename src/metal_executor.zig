@@ -708,7 +708,11 @@ pub const MetalExecutor = struct {
         // `.plan` mode so every weight, join (`in_proj_qkvz`, `joined_qkvi`, `shared_gate_up`,
         // `ple.joined_kv`), transpose (`hc_jhs`, `inject_t`, `in_proj_ab_t`, `router`), scale clone
         // (`gu_s_enb`, `dn_s_enb`), and cast is accounted for byte-for-byte.
-        const planned_w_bytes = try model_weights.planWeightsArenaBytes(allocator, &idx, cfg, active_route);
+        // The same pass refuses a pack with a matrix no kernel can run, before any weight is read.
+        const planned_w_bytes = try model_weights.planServableWeights(allocator, &idx, cfg, active_route, null, .{
+            .profile = .fromDevice(&ctx.dev),
+            .max_rows = @max(resolved_chunk, MAX_STEP_TOKENS),
+        });
         const w_arena_bytes = alignUp(planned_w_bytes, 4096);
 
         var weights_arena = try ctx.createArena(@intCast(w_arena_bytes));

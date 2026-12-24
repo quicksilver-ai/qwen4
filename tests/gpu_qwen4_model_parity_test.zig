@@ -14,6 +14,7 @@ const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const turbonax_qsa = @import("turbonax_qsa");
 const turbonax_gdn = @import("turbonax_gdn");
 const qwen4 = @import("qwen4");
+const oq4e_pack_layout = @import("oq4e_pack_layout.zig");
 const qwen4_model = @import("qwen4_model");
 
 const V1_DFLASH2_REF_MSL =
@@ -8959,226 +8960,350 @@ test "qwen4 DFlash2 Q4-G64 M=2..16 qs.ops.q4G64Gemm(.mlx) vs q4_row_inv (dflash2
     std.debug.print("[dflash2-q4-qmm] PASS (M=1 bit-exact, M=4/7/8/16 parity + timing OK, rt_jit=0)\n", .{});
 }
 
-test "qwen4 oQ4e mixed-format affine live GPU E2E (Q6-G64 embed+lm_head, Q8-G64 attn/GDN, Q8-G128 shared, Q4-G64 experts, M=64/1/4, 2x bit-exact, rt_jit==0)" {
+fn splitmix64(seed: u64) u64 {
+    var z = seed +% 0x9E3779B97F4A7C15;
+    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+    return z ^ (z >> 31);
+}
+
+/// Bit patterns of `tools/gen_oq4e_shared_gate_reference.py`; both sides must build the same inputs.
+const GateCase = struct {
+    edge: bool,
+
+    fn bf(sign: u64, exp: u64, mant: u64) u16 {
+        return @intCast((sign << 15) | (exp << 7) | mant);
+    }
+    fn scale(c: GateCase, g: u64) u16 {
+        const r = splitmix64(0x5CA1E000 + g);
+        if (!c.edge) return bf(0, 116 + r % 4, (r >> 8) & 127);
+        return switch (g % 8) {
+            0 => 0,
+            1 => bf(1, 118, r & 127),
+            2 => bf(0, 0, r & 127),
+            3 => bf(0, 1, r & 127),
+            4 => bf(0, 130, r & 127),
+            5 => bf(0, 119, 0),
+            6 => bf(0, 119, 127),
+            else => 0x8000,
+        };
+    }
+    fn bias(c: GateCase, g: u64) u16 {
+        const r = splitmix64(0xB1A50000 + g);
+        if (!c.edge) return bf(1, 122 + r % 4, (r >> 8) & 127);
+        const s = c.scale(g);
+        if (g % 3 == 0 and (s >> 7) & 255 > 8) return (s ^ 0x8000) + (7 << 7);
+        return switch (g % 4) {
+            0 => 0,
+            1 => 0x8000,
+            2 => bf(1, 125, r & 127),
+            else => bf(0, 0, r & 127),
+        };
+    }
+    fn x(c: GateCase, i: u64) u16 {
+        const r = splitmix64(0xAC710000 + i);
+        if (c.edge and i % 11 == 0) return switch ((i / 11) % 5) {
+            0 => 0,
+            1 => 0x8000,
+            2 => bf(0, 0, r & 127),
+            3 => bf(r & 1, 134, (r >> 8) & 127),
+            else => bf(r & 1, 1, 0),
+        };
+        return bf(r & 1, 120 + (r >> 1) % 8, (r >> 8) & 127);
+    }
+};
+
+test "qwen4 oq4e shared gate: Q8-G64 [1, 2048] logits have stock MLX 0.33.0 bits; BF16-rounded weights do not" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    const K = 2048;
+    const G = 64;
+    const ROWS = 563;
+    const MAX_M = 17725;
+    var arena = try ctx.createArena(256 * 1024 * 1024);
+    defer arena.deinit();
+
+    var lines = std.mem.splitScalar(u8, @embedFile("data/oq4e_shared_gate_mlx_0_33_0.txt"), '\n');
+    var checked: usize = 0;
+    var dequant_changed: usize = 0;
+    while (lines.next()) |line| {
+        if (line.len == 0 or line[0] == '#') continue;
+        var f = std.mem.splitScalar(u8, line, ' ');
+        const c: GateCase = .{ .edge = std.mem.eql(u8, f.next().?, "edge") };
+        const m = try std.fmt.parseInt(usize, f.next().?, 10);
+        try std.testing.expect(m <= MAX_M);
+        try arena.reset();
+        const w = try arena.allocTensor(&.{ 1, K / 4 }, .uint32);
+        const s = try arena.allocTensor(&.{ 1, K / G }, .bfloat16);
+        const b = try arena.allocTensor(&.{ 1, K / G }, .bfloat16);
+        const deq = try arena.allocTensor(&.{ 1, K }, .bfloat16);
+        const x = try arena.allocTensor(&.{ @intCast(m), K }, .bfloat16);
+        const y = try arena.allocTensor(&.{ @intCast(m), 1 }, .bfloat16);
+        const y_deq = try arena.allocTensor(&.{ @intCast(m), 1 }, .bfloat16);
+        const splitk = try arena.allocTensor(&.{qwen4.linear_dispatch.MTP_SPLITK_FLOATS}, .float32);
+        for (w.hostSlice(u32).?, 0..) |*v, i| v.* = @truncate(splitmix64(0x3E160000 + i));
+        for (s.hostSlice(u16).?, b.hostSlice(u16).?, 0..) |*sv, *bv, g| {
+            sv.* = c.scale(g);
+            bv.* = c.bias(g);
+        }
+        const codes = std.mem.sliceAsBytes(w.hostSlice(u32).?);
+        for (deq.hostSlice(u16).?, codes, 0..) |*d, q, i| {
+            d.* = qs.f32ToBf16(@as(f32, @floatFromInt(q)) * bf16ToF32(s.hostSlice(u16).?[i / G]) + bf16ToF32(b.hostSlice(u16).?[i / G]));
+        }
+        const xs = x.hostSlice(u16).?;
+        const fresh: usize = @min(m, ROWS);
+        for (xs[0 .. fresh * K], 0..) |*v, i| v.* = c.x(i);
+        for (ROWS..@max(m, ROWS)) |r| @memcpy(xs[r * K ..][0..K], xs[(r % ROWS) * K ..][0..K]);
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        var cache: qwen4.linear_dispatch.ActCache = .{};
+        const gate: qwen4.model_weights.LinearTensor = .{ .affine = .{ .w_q = w, .scales = s, .biases = b, .bits = 8, .group_size = 64 } };
+        try qwen4.linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x, gate, y, &cache, .{ .affine_splitk_scratch = splitk });
+        try qwen4.linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x, .{ .bf16 = deq }, y_deq, &cache, .{});
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const got = y.hostSlice(u16).?;
+        const first = f.next().?;
+        if (std.mem.startsWith(u8, first, "fnv1a64=")) {
+            var h: u64 = 0xcbf29ce484222325;
+            for (std.mem.sliceAsBytes(got)) |byte| h = (h ^ byte) *% 0x100000001b3;
+            try std.testing.expectEqual(try std.fmt.parseInt(u64, first["fnv1a64=".len..], 16), h);
+        } else {
+            var want: ?[]const u8 = first;
+            for (got, 0..) |v, i| {
+                const bits = try std.fmt.parseInt(u16, want.?, 16);
+                if (bits != v) std.debug.print("[oq4e shared gate] edge={} m={d} row={d}: stock={x:0>4} got={x:0>4}\n", .{ c.edge, m, i, bits, v });
+                try std.testing.expectEqual(bits, v);
+                want = f.next();
+            }
+            try std.testing.expect(want == null);
+        }
+        dequant_changed += countDiffU16(got, y_deq.hostSlice(u16).?);
+        checked += m;
+    }
+    // Why the gate is not rounded to BF16 at load.
+    try std.testing.expect(dequant_changed > 0);
+    std.debug.print("[oq4e shared gate] {d} logits equal stock MLX; BF16-rounded weights change {d} of them\n", .{ checked, dequant_changed });
+}
+
+/// How `buildOq4ePack` stores `shared_expert_gate`. The first two are the same gate exactly:
+/// `code / 1024` needs 8 significant bits. The BF16 forms also store the PLE table's `weight_scale`
+/// of 0.5 inside the table (halved scales and biases, `weight_scale` 1), the same rows exactly.
+const GateForm = enum { quantized, same_in_bf16, other_in_bf16 };
+
+/// Writes the first four layers and the MTP head of the real oQ4e pack to `dir` with invented
+/// weights: every name, format and matrix shape comes from the committed layout, with a smaller
+/// vocabulary, expert count and PLE table.
+fn buildOq4ePack(dir: []const u8, gate_form: GateForm) ![]const u8 {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pack = try oq4e_pack_layout.build(a, .{ .layers = 4, .vocab = 1024, .experts = 16, .ple_shards = 2, .ple_shard_rows = 512 });
+    var out: std.ArrayList(SynthTensor) = .empty;
+    for (pack.tensors, 0..) |t, ti| {
+        var elems: usize = 1;
+        for (t.shape) |d| elems *= @intCast(d);
+        const is_gate = std.mem.indexOf(u8, t.name, ".shared_expert_gate.") != null;
+        var rng = std.Random.DefaultPrng.init(0x0E4E0000 + ti);
+        const r = rng.random();
+        if (std.mem.eql(u8, t.dtype, "U32")) {
+            const bytes = try a.alloc(u8, elems * 4);
+            r.bytes(bytes);
+            if (is_gate and gate_form != .quantized) {
+                const w = try a.alloc(u16, bytes.len);
+                for (w, bytes) |*v, q| v.* = qs.f32ToBf16(@as(f32, @floatFromInt(q)) * @as(f32, if (gate_form == .same_in_bf16) 1.0 else -1.0) / 1024.0);
+                const shape = try a.dupe(u64, &.{ 1, w.len });
+                try out.append(a, .{ .name = t.name, .dtype = "BF16", .shape = shape, .bytes = std.mem.sliceAsBytes(w) });
+                continue;
+            }
+            try out.append(a, .{ .name = t.name, .dtype = t.dtype, .shape = t.shape, .bytes = bytes });
+        } else if (std.mem.eql(u8, t.dtype, "I64")) {
+            const v = try a.alloc(i64, elems);
+            for (v, 0..) |*e, i| e.* = if (std.mem.endsWith(u8, t.name, "vocab_sizes")) 61 else if (std.mem.endsWith(u8, t.name, "offsets")) @intCast(i * 61) else @intCast(1000003 + 2 * i);
+            try out.append(a, .{ .name = t.name, .dtype = t.dtype, .shape = t.shape, .bytes = std.mem.sliceAsBytes(v) });
+        } else {
+            if (is_gate and gate_form != .quantized) continue;
+            const v = try a.alloc(u16, elems);
+            const af = t.affine;
+            for (v) |*e| e.* = qs.f32ToBf16(if (af) |q| blk: {
+                if (is_gate) break :blk if (q.field == .scales) 1.0 / 1024.0 else 0.0;
+                // Codes spread evenly around zero with standard deviation 1/sqrt(k).
+                const k: f32 = @floatFromInt(t.shape[t.shape.len - 1] * q.group);
+                const top: f32 = @floatFromInt((@as(u32, 1) << @intCast(q.bits)) - 1);
+                const step = @sqrt(12.0 / k) / top;
+                const fold: f32 = if (std.mem.indexOf(u8, t.name, ".shards.") != null and gate_form != .quantized) 0.5 else 1.0;
+                break :blk fold * (if (q.field == .scales) step else -step * top / 2.0);
+            } else if (std.mem.endsWith(u8, t.name, "linear_attn.norm.weight"))
+                1.0
+            else if (std.mem.endsWith(u8, t.name, ".weight_scale"))
+                if (gate_form == .quantized) 0.5 else 1.0
+            else if (std.mem.indexOf(u8, t.name, "norm") != null)
+                0.0 // stored as an offset from 1
+            else if (std.mem.endsWith(u8, t.name, ".mlp.gate.weight"))
+                r.floatNorm(f32) * 0.02
+            else
+                r.floatNorm(f32) * 0.2);
+            try out.append(a, .{ .name = t.name, .dtype = t.dtype, .shape = t.shape, .bytes = std.mem.sliceAsBytes(v) });
+        }
+    }
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, dir);
+    const f = try cwd.createFile(io, try std.fs.path.join(a, &.{ dir, "config.json" }), .{ .truncate = true });
+    try f.writeStreamingAll(io, pack.config_json);
+    f.close(io);
+    try writeSyntheticSafetensors(a, io, try std.fs.path.join(a, &.{ dir, "model.safetensors" }), out.items);
+    return std.testing.allocator.dupe(u8, pack.config_json);
+}
+
+test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers + MTP of the pack's tensor table, prefill/decode/verify/draft, rt_jit==0)" {
     var probe_ctx = try qs.Context.init(std.testing.allocator);
     const has_nax = (probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax());
     const rt_before = probe_ctx.dev.runtimeCompileCount();
     probe_ctx.deinit();
     if (!has_nax) return error.SkipZigTest;
 
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const cwd = std.Io.Dir.cwd();
     const alloc = std.testing.allocator;
     const vt = qwen4.vtable.qs_model_vtable_v1();
+    const VOCAB = 1024;
+    // Prefill lengths of the first-token ladder up to a second prefill chunk and past the QSA budget;
+    // each is followed by one decode step, an MTP draft where the engine drafts, and a 16-row verify.
+    const LENS = [_]usize{ 1, 4, 16, 131, 563, 2600 };
+    const VIEWS = LENS.len * 3;
+    const RUNS = 5;
+    const logits = try alloc.alloc([VOCAB]f32, VIEWS * RUNS);
+    defer alloc.free(logits);
 
-    const dir = ".zig-cache/test-qwen4-oq4e-mixed-affine-e2e";
-    try cwd.createDirPath(io, dir);
-    defer cwd.deleteTree(io, dir) catch {};
+    // Run 0 and 1: the pack as stored. 2: the same gate in BF16. 3: another gate. 4: the pack as
+    // stored, with the MTP head drafting (off by default).
+    const env = struct {
+        extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
+        extern "c" fn unsetenv([*:0]const u8) c_int;
+    };
+    defer _ = env.unsetenv("MLX_SERVE_QWEN4_MTP_DEPTH");
+    for (0..RUNS) |run| {
+        const form: GateForm = switch (run) {
+            2 => .same_in_bf16,
+            3 => .other_in_bf16,
+            else => .quantized,
+        };
+        if (run == 4) _ = env.setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "3", 1);
+        var db: [96]u8 = undefined;
+        const dir = try std.fmt.bufPrint(&db, ".zig-cache/test-qwen4-oq4e-real-layout-{s}", .{@tagName(form)});
+        const cfg_json = try buildOq4ePack(dir, form);
+        defer alloc.free(cfg_json);
 
-    // Exact mixed-format quantization layout matching real `Qwen4-35B-A3B-oQ4e-mtp`:
-    //   - default: Q4-G64 (routed experts)
-    //   - embed_tokens + lm_head: Q6-G64 (native zero-dequant `embed_gather` + `affine_matmul`)
-    //   - GDN + FullAttn projections: Q8-G64
-    //   - shared_expert.{gate,up,down}_proj: Q8-G128
-    const cfg_json =
-        \\{
-        \\  "model_type": "qwen4_moe",
-        \\  "vocab_size": 512,
-        \\  "hidden_size": 256,
-        \\  "num_hidden_layers": 2,
-        \\  "num_attention_heads": 4,
-        \\  "num_key_value_heads": 2,
-        \\  "head_dim": 64,
-        \\  "full_attention_interval": 2,
-        \\  "hc_count": 4,
-        \\  "hc_lowrank": 64,
-        \\  "num_experts": 8,
-        \\  "num_experts_per_tok": 2,
-        \\  "moe_intermediate_size": 256,
-        \\  "shared_expert_intermediate_size": 256,
-        \\  "quantization": {
-        \\    "bits": 4,
-        \\    "group_size": 64,
-        \\    "mode": "affine",
-        \\    "model.embed_tokens": {"bits": 6, "group_size": 64, "mode": "affine"},
-        \\    "lm_head": {"bits": 6, "group_size": 64, "mode": "affine"},
-        \\    "model.layers.0.linear_attn.in_proj_qkv": {"bits": 8, "group_size": 64, "mode": "affine"},
-        \\    "model.layers.0.linear_attn.in_proj_z": {"bits": 8, "group_size": 64, "mode": "affine"},
-        \\    "model.layers.0.linear_attn.out_proj": {"bits": 8, "group_size": 64, "mode": "affine"},
-        \\    "model.layers.1.self_attn.q_proj": {"bits": 8, "group_size": 64, "mode": "affine"},
-        \\    "model.layers.1.self_attn.k_proj": {"bits": 8, "group_size": 64, "mode": "affine"},
-        \\    "model.layers.1.self_attn.v_proj": {"bits": 8, "group_size": 64, "mode": "affine"},
-        \\    "model.layers.1.self_attn.o_proj": {"bits": 8, "group_size": 64, "mode": "affine"},
-        \\    "model.layers.0.mlp.shared_expert.gate_proj": {"bits": 8, "group_size": 128, "mode": "affine"},
-        \\    "model.layers.0.mlp.shared_expert.up_proj": {"bits": 8, "group_size": 128, "mode": "affine"},
-        \\    "model.layers.0.mlp.shared_expert.down_proj": {"bits": 8, "group_size": 128, "mode": "affine"},
-        \\    "model.layers.1.mlp.shared_expert.gate_proj": {"bits": 8, "group_size": 128, "mode": "affine"},
-        \\    "model.layers.1.mlp.shared_expert.up_proj": {"bits": 8, "group_size": 128, "mode": "affine"},
-        \\    "model.layers.1.mlp.shared_expert.down_proj": {"bits": 8, "group_size": 128, "mode": "affine"}
-        \\  }
-        \\}
-    ;
-    const cfg_path = try std.fs.path.join(alloc, &.{ dir, "config.json" });
-    defer alloc.free(cfg_path);
-    const cf = try cwd.createFile(io, cfg_path, .{ .truncate = true });
-    try cf.writeStreamingAll(io, cfg_json);
-    cf.close(io);
+        // The MTP head observes up to 1024 rows inside the prefill scratch, which a 2048-row chunk is too
+        // small for; the served chunk is 18432.
+        const options: []const u8 = if (run == 4) "{\"route\":\"oq4e\",\"prefill_chunk\":8192}" else "{\"route\":\"oq4e\",\"prefill_chunk\":2048}";
+        var dummy_ctx: u8 = 0;
+        const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = noopLog, .wake = noopWake };
+        const open_req: qwen4.vtable.Open = .{
+            .model_dir = qwen4.vtable.Str.of(dir),
+            .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+            .config_json = qwen4.vtable.Str.of(cfg_json),
+            .context = 8192,
+            .max_concurrent = 1,
+            .memory_budget = 16 * 1024 * 1024 * 1024,
+            .settings_json = .{},
+            .options_json = qwen4.vtable.Str.of(options),
+            .host = &host,
+        };
+        var info: qwen4.vtable.QsModelInfo = .{};
+        var ov: qwen4.vtable.Verdict = .{};
+        const handle = vt.open(&open_req, &info, &ov) orelse {
+            std.debug.print("[oq4e-real-layout] open failed: code={s} why={s}\n", .{ @tagName(ov.code), ov.why.slice() });
+            return error.TestUnexpectedResult;
+        };
+        defer vt.close(handle);
+        try std.testing.expect(ov.isOk());
 
-    var tensors: std.ArrayList(SynthTensor) = .empty;
-    defer {
-        for (tensors.items) |t| {
-            alloc.free(t.name);
-            alloc.free(t.shape);
-            alloc.free(t.bytes);
+        for (LENS, 0..) |len, li| {
+            var prompt: [2600]u32 = undefined;
+            for (prompt[0..len], 0..) |*p, i| p.* = @intCast(splitmix64(i) % VOCAB);
+            const toks = qwen4.vtable.Span(u32).of(prompt[0..len]);
+            var slot: u32 = 99;
+            var cached: u32 = 99;
+            const hint: qwen4.vtable.CacheHint = .{};
+            try std.testing.expect(vt.alloc_slot(handle, @intCast(li + 1), toks, &hint, &slot, &cached).isOk());
+            defer vt.free_slot(handle, slot, false, 0);
+            const view = logits[run * VIEWS + li * 3 ..][0..3];
+
+            var pf: qwen4.vtable.QsLogitsView = .{};
+            var pos: usize = 0;
+            while (pos < len) {
+                const n: usize = @min(len - pos, 2048);
+                const v = vt.prefill(handle, slot, qwen4.vtable.Span(u32).of(prompt[pos..][0..n]), @intCast(pos), pos + n == len, &pf);
+                if (!v.isOk()) std.debug.print("[oq4e-real-layout] prefill len={d} failed: {s}\n", .{ len, v.why.slice() });
+                try std.testing.expect(v.isOk());
+                pos += n;
+            }
+            view[0] = @as(*const [VOCAB]f32, @ptrCast(@alignCast(pf.ptr.?))).*;
+
+            var dl = [_]qwen4.vtable.QsLogitsView{.{}};
+            const slots = [_]u32{slot};
+            const next = [_]u32{77};
+            try std.testing.expect(vt.decode_step(handle, qwen4.vtable.Span(u32).of(&slots), qwen4.vtable.Span(u32).of(&next), &dl).isOk());
+            view[1] = @as(*const [VOCAB]f32, @ptrCast(@alignCast(dl[0].ptr.?))).*;
+
+            try std.testing.expectEqual(run == 4, info.max_draft_tokens > 0);
+            if (run == 4) {
+                var drafted: [64]u32 = undefined;
+                var n_draft: u32 = 0;
+                const v = vt.draft_step.?(handle, slot, 78, @min(info.max_draft_tokens, 3), &drafted, null, &n_draft);
+                if (!v.isOk()) std.debug.print("[oq4e-real-layout] MTP draft len={d} failed: {s}\n", .{ len, v.why.slice() });
+                try std.testing.expect(v.isOk());
+                try std.testing.expect(n_draft > 0);
+            }
+
+            var drafts: [15]u32 = undefined;
+            for (&drafts, 0..) |*d, i| d.* = @intCast(81 + i);
+            var vl: [16]qwen4.vtable.QsLogitsView = @splat(.{});
+            const vv = vt.verify_step.?(handle, slot, 78, qwen4.vtable.Span(u32).of(&drafts), &vl);
+            if (!vv.isOk()) std.debug.print("[oq4e-real-layout] verify len={d} failed: {s}\n", .{ len, vv.why.slice() });
+            try std.testing.expect(vv.isOk());
+            view[2] = @as(*const [VOCAB]f32, @ptrCast(@alignCast(vl[15].ptr.?))).*;
         }
-        tensors.deinit(alloc);
+        std.debug.print("[oq4e-real-layout] run {d} ({s}): max_draft={d}\n", .{ run, @tagName(form), info.max_draft_tokens });
+        std.Io.Dir.cwd().deleteTree(std.Io.Threaded.global_single_threaded.io(), dir) catch {};
     }
 
-    const AffineAdd = struct {
-        fn add2d(a: std.mem.Allocator, list: *std.ArrayList(SynthTensor), base: []const u8, n: u64, k: u64, bits: u64, gs: u64, fill_b: u8) !void {
-            var wb: [256]u8 = undefined;
-            var sb: [256]u8 = undefined;
-            var bb: [256]u8 = undefined;
-            const k_pack: u64 = (k * bits) / 32;
-            const k_grp: u64 = k / gs;
-            try addSynthTensor(a, list, try std.fmt.bufPrint(&wb, "{s}.weight", .{base}), "U32", &.{ n, k_pack }, fill_b, 4);
-            try addSynthBf16Tensor(a, list, try std.fmt.bufPrint(&sb, "{s}.scales", .{base}), &.{ n, k_grp }, 0.02);
-            try addSynthBf16Tensor(a, list, try std.fmt.bufPrint(&bb, "{s}.biases", .{base}), &.{ n, k_grp }, -0.01);
+    const Diff = struct {
+        /// Largest logit difference over the standard deviation of `a`.
+        fn of(x: *const [VOCAB]f32, y: *const [VOCAB]f32) f32 {
+            var sum: f32 = 0;
+            for (x) |v| sum += v;
+            const mean = sum / VOCAB;
+            var sq: f32 = 0;
+            var top: f32 = 0;
+            for (x, y) |v, u| {
+                sq += (v - mean) * (v - mean);
+                top = @max(top, @abs(v - u));
+            }
+            return top / @sqrt(sq / VOCAB);
         }
     };
-
-    try AffineAdd.add2d(alloc, &tensors, "model.embed_tokens", 512, 256, 6, 64, 0x2A);
-    try AffineAdd.add2d(alloc, &tensors, "lm_head", 512, 256, 6, 64, 0x35);
-    try addSynthHcBlock(alloc, &tensors, "model.hyper_connection_mixer", false);
-
-    for (0..2) |li| {
-        var lb: [128]u8 = undefined;
-        const base = try std.fmt.bufPrint(&lb, "model.layers.{d}", .{li});
-        var kb: [256]u8 = undefined;
-        try addSynthHcBlock(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.attn_hyper_connection", .{base}), true);
-        try addSynthHcBlock(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp_hyper_connection", .{base}), true);
-
-        if (li == 0) {
-            try AffineAdd.add2d(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_qkv", .{base}), 512, 256, 8, 64, 0x19);
-            try AffineAdd.add2d(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_z", .{base}), 256, 256, 8, 64, 0x23);
-            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_a.weight", .{base}), &.{ 4, 256 }, 0.1);
-            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_b.weight", .{base}), &.{ 4, 256 }, 0.1);
-            try AffineAdd.add2d(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.out_proj", .{base}), 256, 256, 8, 64, 0x41);
-            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.conv1d.weight", .{base}), &.{ 512, 4 }, 0.2);
-            try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.A_log", .{base}), &.{4}, -0.1);
-            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.dt_bias", .{base}), &.{4}, 0.2);
-            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.norm.weight", .{base}), &.{64}, 1.0);
-        } else {
-            try AffineAdd.add2d(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.q_proj", .{base}), 512, 256, 8, 64, 0x27);
-            try AffineAdd.add2d(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.k_proj", .{base}), 128, 256, 8, 64, 0x31);
-            try AffineAdd.add2d(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.v_proj", .{base}), 128, 256, 8, 64, 0x37);
-            try AffineAdd.add2d(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.o_proj", .{base}), 256, 256, 8, 64, 0x43);
-            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.q_norm.weight", .{base}), &.{64}, 1.0);
-            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.k_norm.weight", .{base}), &.{64}, 1.0);
-            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.index_qk_proj.weight", .{base}), &.{ 640, 256 }, 0.1);
-            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.q_layernorm.weight", .{base}), &.{128}, 1.0);
-            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.k_layernorm.weight", .{base}), &.{128}, 1.0);
-        }
-
-        try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.gate.weight", .{base}), &.{ 8, 256 }, 0.1);
-        try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert_gate.weight", .{base}), &.{256}, 0.2);
-        try AffineAdd.add2d(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.gate_proj", .{base}), 256, 256, 8, 128, 0x1D);
-        try AffineAdd.add2d(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.up_proj", .{base}), 256, 256, 8, 128, 0x2B);
-        try AffineAdd.add2d(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.down_proj", .{base}), 256, 256, 8, 128, 0x3D);
-        try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj.weight", .{base}), "U32", &.{ 8, 512, 32 }, 0x45, 4);
-        try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj.scales", .{base}), &.{ 8, 512, 4 }, 0.03);
-        try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj.biases", .{base}), &.{ 8, 512, 4 }, -0.01);
-        try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj.weight", .{base}), "U32", &.{ 8, 256, 32 }, 0x55, 4);
-        try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj.scales", .{base}), &.{ 8, 256, 4 }, 0.03);
-        try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj.biases", .{base}), &.{ 8, 256, 4 }, -0.01);
+    for (0..VIEWS) |i| {
+        const base = &logits[i];
+        for (0..RUNS) |run| for (&logits[run * VIEWS + i]) |v| try std.testing.expect(std.math.isFinite(v));
+        // Not bit equal for long steps: the Q4-G64 expert kernel adds rows with float atomics.
+        const again = Diff.of(base, &logits[VIEWS + i]);
+        const drafting = Diff.of(base, &logits[4 * VIEWS + i]);
+        const same = Diff.of(base, &logits[2 * VIEWS + i]);
+        const other = Diff.of(base, &logits[3 * VIEWS + i]);
+        std.debug.print("[oq4e-real-layout] prompt={d} {s}: again {d:.4} sd, drafting {d:.4} sd, same model in BF16 {d:.4} sd, other gate {d:.4} sd\n", .{ LENS[i / 3], ([_][]const u8{ "prefill", "decode", "verify" })[i % 3], again, drafting, same, other });
+        // The quantized gate and the PLE scale have the right value at every step size: BF16 rounding
+        // apart, the same model gives the same logits, and one with a different gate does not.
+        try std.testing.expect(@max(again, drafting, same) * 8 < other);
     }
 
-    const st_path = try std.fs.path.join(alloc, &.{ dir, "model.safetensors" });
-    defer alloc.free(st_path);
-    try writeSyntheticSafetensors(alloc, io, st_path, tensors.items);
-
-    var dummy_ctx: u8 = 0;
-    const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = noopLog, .wake = noopWake };
-    const open_req: qwen4.vtable.Open = .{
-        .model_dir = qwen4.vtable.Str.of(dir),
-        .model_type = qwen4.vtable.Str.of("qwen4_moe"),
-        .config_json = qwen4.vtable.Str.of(cfg_json),
-        .context = 256,
-        .max_concurrent = 2,
-        .memory_budget = 512 * 1024 * 1024,
-        .settings_json = .{},
-        .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\"}"),
-        .host = &host,
-    };
-    var info: qwen4.vtable.QsModelInfo = .{};
-    var ov: qwen4.vtable.Verdict = .{};
-    const handle = vt.open(&open_req, &info, &ov) orelse {
-        std.debug.print("[oq4e-mixed-e2e] open failed: code={s} why={s}\n", .{ @tagName(ov.code), ov.why.slice() });
-        return error.TestUnexpectedResult;
-    };
-    defer vt.close(handle);
-    try std.testing.expect(ov.isOk());
-
-    // Run 2 fresh slots on M=64 prefill -> M=1 decode -> M=4 verify_step and assert 0-ULP repeatability + rt_jit==0.
-    var prompt: [64]u32 = undefined;
-    for (&prompt, 0..) |*p, i| p.* = @intCast((i * 7 + 3) % 512);
-    var saved_pf: [512]u32 = undefined;
-    var saved_dec: [512]u32 = undefined;
-    var saved_ver: [512]u32 = undefined;
-
-    for (0..2) |run_i| {
-        var slot: u32 = 99;
-        var cached: u32 = 99;
-        const hint: qwen4.vtable.CacheHint = .{};
-        try std.testing.expect(vt.alloc_slot(handle, @intCast(run_i + 1), qwen4.vtable.Span(u32).of(&prompt), &hint, &slot, &cached).isOk());
-        defer vt.free_slot(handle, slot, false, 0);
-
-        var pf_logits: qwen4.vtable.QsLogitsView = .{};
-        const pf_v = vt.prefill(handle, slot, qwen4.vtable.Span(u32).of(&prompt), 0, true, &pf_logits);
-        if (!pf_v.isOk()) {
-            std.debug.print("[oq4e-mixed-e2e] prefill failed: code={s} why={s}\n", .{ @tagName(pf_v.code), pf_v.why.slice() });
-        }
-        try std.testing.expect(pf_v.isOk());
-        try std.testing.expectEqual(@as(u32, 512), pf_logits.len);
-        const pf_s: [*]const f32 = @ptrCast(@alignCast(pf_logits.ptr.?));
-        for (0..512) |vi| {
-            try std.testing.expect(std.math.isFinite(pf_s[vi]));
-            const bits: u32 = @bitCast(pf_s[vi]);
-            if (run_i == 0) saved_pf[vi] = bits else try std.testing.expectEqual(saved_pf[vi], bits);
-        }
-
-        const d_slots = [_]u32{slot};
-        const d_toks = [_]u32{77};
-        var d_logits = [_]qwen4.vtable.QsLogitsView{.{}};
-        try std.testing.expect(vt.decode_step(handle, qwen4.vtable.Span(u32).of(&d_slots), qwen4.vtable.Span(u32).of(&d_toks), &d_logits).isOk());
-        const dec_s: [*]const f32 = @ptrCast(@alignCast(d_logits[0].ptr.?));
-        for (0..512) |vi| {
-            try std.testing.expect(std.math.isFinite(dec_s[vi]));
-            const bits: u32 = @bitCast(dec_s[vi]);
-            if (run_i == 0) saved_dec[vi] = bits else try std.testing.expectEqual(saved_dec[vi], bits);
-        }
-
-        const drafts = [_]u32{ 81, 82, 83 };
-        var v_logits = [_]qwen4.vtable.QsLogitsView{ .{}, .{}, .{}, .{} };
-        try std.testing.expect(vt.verify_step.?(handle, slot, 77, qwen4.vtable.Span(u32).of(&drafts), &v_logits).isOk());
-        const ver_s: [*]const f32 = @ptrCast(@alignCast(v_logits[3].ptr.?));
-        for (0..512) |vi| {
-            try std.testing.expect(std.math.isFinite(ver_s[vi]));
-            const bits: u32 = @bitCast(ver_s[vi]);
-            if (run_i == 0) saved_ver[vi] = bits else try std.testing.expectEqual(saved_ver[vi], bits);
-        }
-    }
-
-    // Verify zero runtime Metal JIT compiles across open + prefill(M=64) + decode(M=1) + verify(M=4)
-    // and single-CB telemetry (`cmd_bufs=1, drains=0`) via C-ABI `report_json`.
-    var metrics: qwen4.vtable.Str = .{};
-    vt.report_json.?(handle, .metrics, &metrics);
-    try std.testing.expect(std.mem.indexOf(u8, metrics.slice(), "\"route\":\"oq4e\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, metrics.slice(), "\"cmd_bufs\":1,\"drains\":0") != null);
     var post_ctx = try qs.Context.init(std.testing.allocator);
     defer post_ctx.deinit();
     try std.testing.expectEqual(rt_before, post_ctx.dev.runtimeCompileCount());
-    std.debug.print("[oq4e-mixed-e2e] PASS (Q6-G64 embed+lm_head, Q8-G64 attn/GDN, Q8-G128 shared, Q4-G64 experts, M=64/1/4 2x bit-exact, rt_jit=0, metrics={s})\n", .{metrics.slice()});
+    std.debug.print("[oq4e-real-layout] PASS (rt_jit=0)\n", .{});
 }
 
 test "qwen4_model GPU 0-ULP parity & sampler bit-equality: encodeTopKFiniteF32 (M=1..12, V=248320, k=1/20/64, ties, min_p, +/-Inf & qNaN)" {

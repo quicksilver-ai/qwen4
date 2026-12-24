@@ -424,6 +424,8 @@ const SyntheticVariant = struct {
     active_route: route.ActiveRoute,
     expert_kind: enum { hint4l, hint8, q4_g64, bf16 },
     joined: bool,
+    /// Q8-G64 `shared_expert_gate` and a PLE `weight_scale`, as in the real oQ4e pack.
+    quant_gate: bool = false,
     ple_format: mw.WrappedPleFormat,
     ple_k4: bool = true,
     ple_emb_dim: i32 = 1024,
@@ -551,7 +553,13 @@ fn buildSyntheticWeights(
         .shared_up = try makeLin(arena, v.active_route, SH, H),
         .shared_gate_up = if (v.active_route == .hint8 and v.joined) try allocHint8Linear(arena, 2 * SH, H) else null,
         .shared_down = try makeLin(arena, v.active_route, H, SH),
-        .shared_expert_gate = try allocBf16Linear(arena, 1, H),
+        .shared_expert_gate = if (v.quant_gate) .{ .affine = .{
+            .w_q = try arena.allocTensor(&.{ 1, @divExact(H, 4) }, .uint32),
+            .scales = try arena.allocTensor(&.{ 1, @divExact(H, 64) }, .bfloat16),
+            .biases = try arena.allocTensor(&.{ 1, @divExact(H, 64) }, .bfloat16),
+            .bits = 8,
+            .group_size = 64,
+        } } else try allocBf16Linear(arena, 1, H),
     };
 
     const ple_k_sz: i32 = @intCast(cfg.ple_conv_kernel);
@@ -593,6 +601,7 @@ fn buildSyntheticWeights(
         .gdn_k_scale_bf16 = try arena.allocTensor(&.{1}, .bfloat16),
         .ple_table = try arena.allocTensor(&.{ 256, 512 }, .uint64),
         .ple_format = v.ple_format,
+        .ple_scale = if (v.quant_gate) try arena.allocTensor(&.{ 1, 1 }, .bfloat16) else null,
         .ple_row_bytes = ple_row_bytes,
     };
 }
@@ -997,6 +1006,18 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .ple_k4 = false,
             .ple_emb_dim = 2048,
             .ms = &.{ 1, 16, 32, 64, 512 },
+            .kv_positions = &sparse_pair_kv_positions,
+        },
+        // Real oQ4e pack: quantized shared-expert gate and PLE K=4/D=3 with emb=2048.
+        .{
+            .active_route = .oq4e,
+            .expert_kind = .q4_g64,
+            .joined = true,
+            .quant_gate = true,
+            .ple_format = .q4_g32,
+            .ple_k4 = true,
+            .ple_emb_dim = 2048,
+            .ms = &.{ 1, 4, 16, 64, 512 },
             .kv_positions = &sparse_pair_kv_positions,
         },
         .{

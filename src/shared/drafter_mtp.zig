@@ -39,6 +39,9 @@ pub const MtpError = forward_dataflow.DataflowError || error{
 /// Unlike `qs.Arena.restore()` (which enforces cross-CB `waitForReuse()` and returns `Error.Busy`
 /// while an encoder is open), `ScratchCursor.rewind()` safely reuses scratch across sequential
 /// chunks inside ONE CommandBuffer after `enc.memoryBarrierBuffers()`.
+/// Rows one MTP observe step covers; the next step takes the rest.
+pub const MAX_OBSERVE_ROWS: u32 = 1024;
+
 pub const ScratchCursor = struct {
     arena: *const qs.Arena,
     offset: usize,
@@ -316,6 +319,7 @@ fn encodeMtpInputMix(
     stream_prev: qs.Tensor, // [m, hc * h] bf16
     tok_ids_host: qs.Tensor, // [m] u32 (pre-filled in non-overlaid host scratch)
     h_out: qs.Tensor, // [m, hc, h] bf16
+    mtp_splitk: ?qs.Tensor,
 ) MtpError!void {
     const m: i32 = tok_ids_host.shape[0];
     const hc: i32 = @intCast(@max(cfg.hc_count, 1));
@@ -336,10 +340,6 @@ fn encodeMtpInputMix(
     try qs.ops.rmsNorm(dev, pcache, enc, try viewAs(stream_prev, &.{ m, kh }, .bfloat16), mtp_w.pre_norm_hid, hn, cfg.rms_norm_eps, .fast_lossless);
     enc.memoryBarrierBuffers();
 
-    const mtp_splitk: ?qs.Tensor = if (weights.active_route == .oq4e)
-        try scratch.allocTensor(&.{ 2 * 1024 * 1024 }, .float32)
-    else
-        null;
     const lin_sc_h: linear_dispatch.LinearScratch = .{
         .rot_bf16 = try scratch.allocTensor(&.{ m, h }, .bfloat16),
         .quant_i8 = try scratch.allocTensor(&.{ m, h }, .int8),
@@ -402,6 +402,7 @@ fn allocHcScratch(
     lr: i32,
     ones_lr_host: ?qs.Tensor,
     two_s_host: ?qs.Tensor,
+    mtp_splitk: ?qs.Tensor,
 ) qs.Error!forward_dataflow.HcScratch {
     const kh = hc * h;
     const n_blks_kh = @max(@divTrunc(kh, 256), 1);
@@ -430,11 +431,13 @@ fn allocHcScratch(
             .rot_bf16 = try scratch.allocTensor(&.{ m, kh }, .bfloat16),
             .quant_i8 = try scratch.allocTensor(&.{ m, kh }, .int8),
             .quant_s = try scratch.allocTensor(&.{ n_blks_kh, m }, .float32),
+            .affine_splitk_scratch = mtp_splitk,
         },
         .lin_scratch_lr = .{
             .rot_bf16 = try scratch.allocTensor(&.{ m, lr }, .bfloat16),
             .quant_i8 = try scratch.allocTensor(&.{ m, lr }, .int8),
             .quant_s = try scratch.allocTensor(&.{ n_blks_lr, m }, .float32),
+            .affine_splitk_scratch = mtp_splitk,
         },
         .down_part_f32 = if (use_dec_fused) try scratch.allocTensor(&.{ dec_m, 4, 256 }, .float32) else null,
         .inj_part_f32 = if (use_dec_fused) try scratch.allocTensor(&.{ dec_m, 4, 4 }, .float32) else null,
@@ -489,10 +492,15 @@ pub fn encodeMtpObservePairs(
     if (@as(i64, abs_pos_offset) != expect_pos) return error.MtpPositionGap;
 
     const h_cur = try scratch.allocTensor(&.{ s_i32, hc, h }, .bfloat16);
-    try encodeMtpInputMix(dev, pcache, enc, scratch, weights, mtp_w, cfg, stream_prev, tok_ids_host, h_cur);
+    // Every matrix of this step can split K, so all of them get the scratch.
+    const mtp_splitk: ?qs.Tensor = if (weights.active_route == .oq4e)
+        try scratch.allocTensor(&.{linear_dispatch.MTP_SPLITK_FLOATS}, .float32)
+    else
+        null;
+    try encodeMtpInputMix(dev, pcache, enc, scratch, weights, mtp_w, cfg, stream_prev, tok_ids_host, h_cur, mtp_splitk);
 
     const mixed = try scratch.allocTensor(&.{ s_i32, h }, .bfloat16);
-    const hc_sc = try allocHcScratch(scratch, s_i32, hc, h, lr, ones_lr_host, two_s_host);
+    const hc_sc = try allocHcScratch(scratch, s_i32, hc, h, lr, ones_lr_host, two_s_host, mtp_splitk);
     _ = try forward_dataflow.encodeHcReadFused(dev, pcache, enc, h_cur, mtp_w.hc_attn, cfg.rms_norm_eps, mixed, null, null, hc_sc, null);
 
     // Project ONLY K, V, and idx_qk (sharing one ActCache — skips Q completely!).
@@ -507,6 +515,7 @@ pub fn encodeMtpObservePairs(
         .rot_bf16 = try scratch.allocTensor(&.{ s_i32, h }, .bfloat16),
         .quant_i8 = try scratch.allocTensor(&.{ s_i32, h }, .int8),
         .quant_s = try scratch.allocTensor(&.{ n_blks_h, s_i32 }, .float32),
+        .affine_splitk_scratch = mtp_splitk,
     };
     var ac: linear_dispatch.ActCache = .{};
     try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, mtp_w.self_attn.k_proj, try viewAs(k_raw, &.{ s_i32, kv_tot }, .bfloat16), &ac, lin_sc_h);
@@ -579,7 +588,7 @@ pub fn encodeObserveTrunk(
     if (pos_offset == 0) mtp_st.reset();
 
     const obs_mark = scratch.save();
-    const max_obs_chunk: usize = 1024;
+    const max_obs_chunk: usize = MAX_OBSERVE_ROWS;
     var qsa_offs_cursor: usize = 0;
     if (pos_offset > 0 and mtp_st.has_last_stream and mtp_st.last_pos + 1 == pos_offset) {
         if (m_u32 == 1) {
@@ -804,13 +813,14 @@ pub fn encodeMtpDraftChain(
 
         var h_cur = try scratch.allocTensor(&.{ 1, hc, h }, .bfloat16);
         var h_nxt = try scratch.allocTensor(&.{ 1, hc, h }, .bfloat16);
-        try encodeMtpInputMix(dev, pcache, enc, scratch, weights, mtp_w, cfg, stream_in, tok_id_t, h_cur);
+        // One token: at most `hc` rows, which never split K, so no split-K scratch.
+        try encodeMtpInputMix(dev, pcache, enc, scratch, weights, mtp_w, cfg, stream_in, tok_id_t, h_cur, null);
 
         const mixed = try scratch.allocTensor(&.{ 1, h }, .bfloat16);
         const br_out = try scratch.allocTensor(&.{ 1, h }, .bfloat16);
         const inj_a = try scratch.allocTensor(&.{ 1, hc }, .bfloat16);
         const inj_m = try scratch.allocTensor(&.{ 1, hc }, .bfloat16);
-        const hc_sc = try allocHcScratch(scratch, 1, hc, h, lr, host.ones_lr, host.two_s);
+        const hc_sc = try allocHcScratch(scratch, 1, hc, h, lr, host.ones_lr, host.two_s, null);
         const lin_sc_h: linear_dispatch.LinearScratch = .{
             .rot_bf16 = try scratch.allocTensor(&.{ 1, h }, .bfloat16),
             .quant_i8 = try scratch.allocTensor(&.{ 1, h }, .int8),

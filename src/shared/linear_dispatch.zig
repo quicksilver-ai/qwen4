@@ -31,6 +31,33 @@ pub const DispatchError = qs.Error ||
         MissingActScratch,
     } || fallback_guard.GuardError;
 
+/// Split-K accumulator scratch `encodeLinear` gets on `routes/oq4e`, in f32 elements.
+pub const TRUNK_SPLITK_FLOATS: i32 = 8 * 1024 * 1024;
+pub const MTP_SPLITK_FLOATS: i32 = 2 * 1024 * 1024;
+
+/// Refuses an affine matrix `[n, k]` unless `encodeLinear` has a kernel, and enough split-K scratch,
+/// for every row count `1..max_rows`. It asks the planner the encoder itself uses, so load and
+/// request time cannot disagree. Returns the first row count without a kernel, or null.
+pub fn firstUnservedRows(
+    prof: turbonax_nax_bf16.affine_matmul.DeviceProfile,
+    bits: u8,
+    group_size: u16,
+    n: u32,
+    k: u32,
+    max_rows: u32,
+    splitk_floats: i32,
+) ?u32 {
+    const fmt: turbonax_nax_bf16.AffineFormat = .{ .bits = bits, .group_size = group_size };
+    const scratch_bytes = @as(usize, @intCast(splitk_floats)) * @sizeOf(f32);
+    var m: u32 = 1;
+    while (m <= max_rows) : (m += 1) {
+        // Weights and activations start 16-byte aligned: arena tensors, sliced by whole rows only.
+        const plan = turbonax_nax_bf16.affine_matmul.planAffineMatmul(prof, fmt, m, n, k, 0, 0) catch return m;
+        if (plan.scratch_bytes > scratch_bytes) return m;
+    }
+    return null;
+}
+
 pub const ActCache = struct {
     /// Pre-rotated `[M, K]` bf16 activation (reused by `M <= 12` HINT8 GEMV).
     x_rot_bf16: ?qs.Tensor = null,

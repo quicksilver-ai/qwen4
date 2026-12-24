@@ -11,6 +11,7 @@ const route_mod = @import("route.zig");
 const config_mod = @import("config.zig");
 const routes_mod = @import("routes/root.zig");
 const metal_exec = @import("metal_executor.zig");
+const model_weights = @import("shared/model_weights.zig");
 const spec_tree = @import("shared/spec_tree.zig");
 
 pub const model_abi_version: u32 = 1;
@@ -394,14 +395,15 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
             ) catch |err| switch (err) {
                 error.MetalNaxUnavailable => null,
                 else => {
-                    var msg_buf: [192]u8 = undefined;
-                    const msg = std.fmt.bufPrint(&msg_buf, "qwen4 MetalExecutor.init failed (ctx={d} chunk={d}): {s}", .{ e.context_window, e.prefill_chunk, @errorName(err) }) catch "qwen4 MetalExecutor.init failed";
+                    const why = if (err == error.UnsupportedLinearLayout) model_weights.refusal() else @errorName(err);
+                    var msg_buf: [512]u8 = undefined;
+                    const msg = std.fmt.bufPrint(&msg_buf, "qwen4 MetalExecutor.init failed (ctx={d} chunk={d}): {s}", .{ e.context_window, e.prefill_chunk, why }) catch "qwen4 MetalExecutor.init failed";
                     self.o.host.log(self.o.host.ctx, 2, Str.of(msg));
                     std.log.err("{s}", .{msg});
                     self.out_verdict.* = if (err == error.MemoryBudgetExceeded or err == error.ArenaOutOfMemory)
-                        .{ .code = .too_large, .why = Str.of(@errorName(err)) }
+                        .{ .code = .too_large, .why = Str.of(why) }
                     else
-                        .{ .code = .failed, .why = Str.of(@errorName(err)) };
+                        .{ .code = .failed, .why = Str.of(why) };
                     return err;
                 },
             };

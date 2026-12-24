@@ -267,6 +267,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "qwen4-spec-ple-test", .path = "tests/spec_ple_test.zig", .needs_qwen4 = true },
         .{ .name = "qwen4-checkpoint-loader-test", .path = "tests/checkpoint_loader_test.zig", .needs_qwen4 = true },
         .{ .name = "qwen4-forward-plan-test", .path = "tests/forward_plan_test.zig", .needs_qwen4 = true },
+        .{ .name = "qwen4-oq4e-pack-layout-test", .path = "tests/oq4e_pack_layout_test.zig", .needs_qwen4 = true },
     };
     for (host_test_files) |ht| {
         const imports: []const std.Build.Module.Import = if (ht.needs_qwen4 and ht.needs_qs)
@@ -340,6 +341,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "turbonax_hc", .module = turbonax_hc_mod },
                 .{ .name = "turbonax_quant", .module = turbonax_quant_mod },
                 .{ .name = "turbonax_dflash2", .module = turbonax_dflash2_mod },
+                .{ .name = "turbonax_nax_bf16", .module = turbonax_nax_bf16_mod },
                 .{ .name = "qwen4", .module = qwen4_mod },
                 .{ .name = "qwen4_model", .module = qwen4_model_mod },
             },

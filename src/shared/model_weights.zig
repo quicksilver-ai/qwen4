@@ -19,6 +19,9 @@ const mw = @import("metal_weights.zig");
 const wval = @import("../routes/weights.zig");
 const ple_hash = @import("ple_hash.zig");
 const quickweights = @import("quickweights.zig");
+const turbonax_nax_bf16 = @import("turbonax_nax_bf16");
+const linear_dispatch = @import("linear_dispatch.zig");
+const drafter_mtp = @import("drafter_mtp.zig");
 
 pub const AffineLinear = struct {
     w_q: qs.Tensor,
@@ -255,6 +258,9 @@ pub const LoadedQwen4Weights = struct {
     ple_table: ?qs.Tensor = null,
     ple_format: mw.WrappedPleFormat = .bf16,
     ple_row_bytes: u64 = 0,
+    /// `[1, 1]` bf16 `ngram_embedding.weight_scale` of an MLX affine PLE table: stock multiplies every
+    /// decoded row by it. Null when the pack has none or it is 1.
+    ple_scale: ?qs.Tensor = null,
     loaded_tensors: u32 = 0,
     resident_bytes: u64 = 0,
 
@@ -269,6 +275,7 @@ pub const LoadModelError = mw.LoadTensorError || wval.ValidationError || config.
     MissingRequiredWeight,
     UnsupportedRouteWeightDtype,
     UnsupportedAffineQuantFormat,
+    UnsupportedLinearLayout,
     InvalidPleHashOverride,
     PleHashReadFailed,
     OutOfMemory,
@@ -2127,6 +2134,213 @@ pub fn planWeightsArenaBytesWithQuant(
     return sink.plan.offset;
 }
 
+/// What the engine will ask of the loaded matrices.
+pub const ServeLimits = struct {
+    profile: turbonax_nax_bf16.affine_matmul.DeviceProfile,
+    /// Most rows one trunk step encodes (prefill chunk or verify step).
+    max_rows: u32,
+};
+
+/// `planWeightsArenaBytesWithQuant` that also refuses, before any weight byte is read, a pack with a
+/// matrix no kernel can run (`error.UnsupportedLinearLayout`; `refusal()` names the tensor).
+pub fn planServableWeights(
+    allocator: Allocator,
+    idx: *const ckpt.CheckpointIndex,
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    quant_map: ?*const config.QuantMap,
+    limits: ServeLimits,
+) LoadModelError!u64 {
+    var sink: WeightSink = .{ .plan = .{} };
+    var planned = try loadModelWeightsWithSink(allocator, &sink, idx, cfg, active_route, quant_map);
+    defer planned.deinit();
+    try checkServable(&planned, cfg, limits);
+    return sink.plan.offset;
+}
+
+threadlocal var refusal_buf: [320]u8 = undefined;
+threadlocal var refusal_len: usize = 0;
+
+/// Text of this thread's last `error.UnsupportedLinearLayout`: tensor, bits, group size, shape, reason.
+pub fn refusal() []const u8 {
+    return refusal_buf[0..refusal_len];
+}
+
+fn refuse(base: []const u8, suffix: []const u8, lt: LinearTensor, comptime why: []const u8, args: anytype) LoadModelError {
+    const w: qs.Tensor = switch (lt) {
+        .bf16 => |t| t,
+        .hint8 => |h8| h8.w_q,
+        .q4_g64 => |q4| q4.w_q,
+        .affine => |af| af.w_q,
+    };
+    const bits: u32, const group: u32 = switch (lt) {
+        .bf16 => .{ 16, 0 },
+        .hint8 => .{ 8, 256 },
+        .q4_g64 => .{ 4, 64 },
+        .affine => |af| .{ af.bits, af.group_size },
+    };
+    const text = std.fmt.bufPrint(&refusal_buf, "{s}{s}: {s} bits={d} group_size={d} shape=[{d},{d}]: " ++ why, .{ base, suffix, @tagName(lt), bits, group, w.shape[0], linearInCols(lt) } ++ args) catch &refusal_buf;
+    refusal_len = text.len;
+    return error.UnsupportedLinearLayout;
+}
+
+const LinearUse = enum {
+    /// `linear_dispatch.encodeLinear`.
+    dense,
+    /// `encodeLinear` on MTP streams: `hc` rows per token.
+    per_stream,
+    /// Operand of the fused router kernels: bf16 only.
+    router,
+    /// Fused into the router when bf16, else `encodeLinear`; HINT8 kernels need bf16.
+    shared_gate,
+};
+
+const LinearSite = struct { field: []const u8, suffix: []const u8, use: LinearUse = .dense };
+
+/// Checkpoint name and kernel of every matrix field. `checkBlock` does not compile when a block has a
+/// `LinearTensor` field that is missing here, so a new matrix cannot load unchecked.
+fn linearSites(comptime Block: type) []const LinearSite {
+    return switch (Block) {
+        HcTensorBlock => &.{
+            .{ .field = "down", .suffix = ".input_mix_weight_down" },
+            .{ .field = "up", .suffix = ".input_mix_weight_up" },
+            .{ .field = "inject", .suffix = ".block_inject_weight" },
+        },
+        GdnTensorBlock => &.{
+            .{ .field = "in_proj_qkv", .suffix = ".linear_attn.in_proj_qkv" },
+            .{ .field = "in_proj_z", .suffix = ".linear_attn.in_proj_z" },
+            .{ .field = "in_proj_a", .suffix = ".linear_attn.in_proj_a" },
+            .{ .field = "in_proj_b", .suffix = ".linear_attn.in_proj_b" },
+            .{ .field = "in_proj_qkvz", .suffix = ".linear_attn.in_proj_{qkv,z}" },
+            .{ .field = "in_proj_ab", .suffix = ".linear_attn.in_proj_{a,b}" },
+            .{ .field = "out_proj", .suffix = ".linear_attn.out_proj" },
+        },
+        FullAttnTensorBlock => &.{
+            .{ .field = "q_proj", .suffix = ".self_attn.q_proj" },
+            .{ .field = "k_proj", .suffix = ".self_attn.k_proj" },
+            .{ .field = "v_proj", .suffix = ".self_attn.v_proj" },
+            .{ .field = "o_proj", .suffix = ".self_attn.o_proj" },
+            .{ .field = "idx_qk", .suffix = ".self_attn.indexer.index_qk_proj" },
+            .{ .field = "joined_qkvi", .suffix = ".self_attn.{q,k,v,index_qk}_proj" },
+        },
+        MoeTensorBlock => &.{
+            .{ .field = "router", .suffix = ".mlp.gate", .use = .router },
+            .{ .field = "shared_gate", .suffix = ".mlp.shared_expert.gate_proj" },
+            .{ .field = "shared_up", .suffix = ".mlp.shared_expert.up_proj" },
+            .{ .field = "shared_gate_up", .suffix = ".mlp.shared_expert.{gate,up}_proj" },
+            .{ .field = "shared_down", .suffix = ".mlp.shared_expert.down_proj" },
+            .{ .field = "shared_expert_gate", .suffix = ".mlp.shared_expert_gate", .use = .shared_gate },
+        },
+        PleLayerTensors => &.{
+            .{ .field = "key_proj", .suffix = ".ple.key_proj" },
+            .{ .field = "value_proj", .suffix = ".ple.value_proj" },
+            .{ .field = "joined_kv", .suffix = ".ple.{key,value}_proj" },
+        },
+        MtpTensorBlock => &.{
+            .{ .field = "fc_emb", .suffix = ".fc_embedding" },
+            .{ .field = "fc_hid", .suffix = ".fc_hidden", .use = .per_stream },
+        },
+        LoadedQwen4Weights => &.{
+            .{ .field = "lm_head", .suffix = "lm_head" },
+        },
+        LayerTensors => &.{},
+        else => @compileError("no linear sites for " ++ @typeName(Block)),
+    };
+}
+
+const ServeCheck = struct {
+    active_route: route.ActiveRoute,
+    profile: turbonax_nax_bf16.affine_matmul.DeviceProfile,
+    rows: u32,
+    hc: u32,
+    splitk_floats: i32,
+    /// Shapes already accepted: a pack repeats about 15 of them over 40 layers.
+    seen: [64][5]u32 = undefined,
+    seen_len: usize = 0,
+
+    fn checkBlock(self: *ServeCheck, comptime Block: type, block: *const Block, base: []const u8) LoadModelError!void {
+        const sites = comptime linearSites(Block);
+        const info = @typeInfo(Block).@"struct";
+        inline for (info.field_names, info.field_types) |name, T| {
+            if (T != LinearTensor and T != ?LinearTensor) continue;
+            const site = comptime for (sites) |s| {
+                if (std.mem.eql(u8, s.field, name)) break s;
+            } else @compileError("add " ++ @typeName(Block) ++ "." ++ name ++ " to linearSites");
+            const lt: ?LinearTensor = @field(block, name);
+            if (lt) |l| try self.checkLinear(base, site, l);
+        }
+    }
+
+    fn checkLinear(self: *ServeCheck, base: []const u8, site: LinearSite, lt: LinearTensor) LoadModelError!void {
+        switch (site.use) {
+            .router => if (lt != .bf16) return refuse(base, site.suffix, lt, "the router kernels read bf16 only", .{}),
+            .shared_gate => if (lt == .hint8 or (lt != .bf16 and self.active_route != .oq4e))
+                return refuse(base, site.suffix, lt, "no gate kernel on route {s}", .{@tagName(self.active_route)}),
+            .dense, .per_stream => {},
+        }
+        const af = switch (lt) {
+            .affine => |a| a,
+            // bf16, q4_g64 and hint8 kernels take any row count.
+            .bf16, .q4_g64, .hint8 => return,
+        };
+        const rows = if (site.use == .per_stream) self.rows * self.hc else self.rows;
+        const n: u32 = @intCast(af.w_q.shape[0]);
+        const key: [5]u32 = .{ af.bits, af.group_size, n, linearInCols(lt), rows };
+        for (self.seen[0..self.seen_len]) |s| if (std.mem.eql(u32, &s, &key)) return;
+        if (linear_dispatch.firstUnservedRows(self.profile, af.bits, af.group_size, n, linearInCols(lt), rows, self.splitk_floats)) |m| {
+            return refuse(base, site.suffix, lt, "no kernel for {d} rows", .{m});
+        }
+        if (self.seen_len < self.seen.len) {
+            self.seen[self.seen_len] = key;
+            self.seen_len += 1;
+        }
+    }
+};
+
+fn checkServable(w: *const LoadedQwen4Weights, cfg: config.Config, limits: ServeLimits) LoadModelError!void {
+    var nb: [320]u8 = undefined;
+    var lb: [256]u8 = undefined;
+    const hc = @max(cfg.hc_count, 1);
+    var trunk: ServeCheck = .{
+        .active_route = w.active_route,
+        .profile = limits.profile,
+        .rows = limits.max_rows,
+        .hc = hc,
+        .splitk_floats = linear_dispatch.TRUNK_SPLITK_FLOATS,
+    };
+    try trunk.checkBlock(LoadedQwen4Weights, w, "");
+    try trunk.checkBlock(HcTensorBlock, &w.final_mixer, try joinName(&nb, w.prefix, ".hyper_connection_mixer"));
+    for (w.layers, 0..) |*l, li| {
+        const base = std.fmt.bufPrint(&lb, "{s}.layers.{d}", .{ w.prefix, li }) catch return error.MissingRequiredWeight;
+        try trunk.checkBlock(LayerTensors, l, base);
+        try trunk.checkBlock(HcTensorBlock, &l.hc_attn, try joinName(&nb, base, ".attn_hyper_connection"));
+        try trunk.checkBlock(HcTensorBlock, &l.hc_mlp, try joinName(&nb, base, ".mlp_hyper_connection"));
+        switch (l.attn) {
+            .linear => |*g| try trunk.checkBlock(GdnTensorBlock, g, base),
+            .full => |*f| try trunk.checkBlock(FullAttnTensorBlock, f, base),
+        }
+        try trunk.checkBlock(MoeTensorBlock, &l.moe, base);
+        if (l.ple) |*p| try trunk.checkBlock(PleLayerTensors, p, base);
+    }
+    if (w.mtp) |*t| {
+        var mtp = trunk;
+        mtp.rows = @min(limits.max_rows, drafter_mtp.MAX_OBSERVE_ROWS);
+        mtp.splitk_floats = linear_dispatch.MTP_SPLITK_FLOATS;
+        mtp.seen_len = 0;
+        try mtp.checkBlock(MtpTensorBlock, t, t.prefix);
+        try mtp.checkBlock(HcTensorBlock, &t.mixer, try joinName(&nb, t.prefix, ".hyper_connection_mixer"));
+        const base = try joinName(&lb, t.prefix, ".layers.0");
+        try mtp.checkBlock(HcTensorBlock, &t.hc_attn, try joinName(&nb, base, ".attn_hyper_connection"));
+        try mtp.checkBlock(HcTensorBlock, &t.hc_mlp, try joinName(&nb, base, ".mlp_hyper_connection"));
+        try mtp.checkBlock(FullAttnTensorBlock, &t.self_attn, base);
+        try mtp.checkBlock(MoeTensorBlock, &t.moe, base);
+    }
+}
+
+fn joinName(buf: []u8, base: []const u8, suffix: []const u8) LoadModelError![]const u8 {
+    return std.fmt.bufPrint(buf, "{s}{s}", .{ base, suffix }) catch error.MissingRequiredWeight;
+}
+
 /// Loads and validates a complete Qwen4 checkpoint (either `routes/hint8` or `routes/oq4e`)
 /// directly from indexed SafeTensors shards into `arena` with zero MLX calls.
 pub fn loadModelWeights(
@@ -2339,6 +2553,24 @@ fn loadEmbedTokens(
         r0 += take;
     }
     return .{ .bf16 = dst };
+}
+
+fn loadPleScale(sink: *WeightSink, idx: *const ckpt.CheckpointIndex, layer_base: []const u8, count: *u32, bytes: *u64) LoadModelError!?qs.Tensor {
+    var nb: [320]u8 = undefined;
+    const name = try joinName(&nb, layer_base, ".ple.ple_embedding.ngram_embedding.weight_scale");
+    if (idx.get(name) == null) return null;
+    var t = try sink.loadTensor(idx, name);
+    if (t.dtype != .bfloat16) return error.UnsupportedSafetensorsDType;
+    if (t.elemCount() != 1) return error.InvalidDimensions;
+    count.* += 1;
+    bytes.* += t.nbytes();
+    if (t.hostSlice(u16)) |s| if (bf16ToF32(s[0]) == 1.0) return null;
+    t.ndim = 2;
+    t.shape[0] = 1;
+    t.shape[1] = 1;
+    t.strides[0] = 1;
+    t.strides[1] = 1;
+    return t;
 }
 
 fn loadModelWeightsWithSink(
@@ -2573,6 +2805,7 @@ fn loadModelWeightsWithSink(
     var ple_table_opt: ?qs.Tensor = null;
     var ple_fmt: mw.WrappedPleFormat = .bf16;
     var ple_rb: u64 = 0;
+    var ple_scale_opt: ?qs.Tensor = null;
     if (cfg.has_ple) {
         const ple_li: u32 = cfg.ple_layer_idx orelse 1;
         var pb: [320]u8 = undefined;
@@ -2583,6 +2816,7 @@ fn loadModelWeightsWithSink(
                 ple_rb = res.row_bytes;
                 count += res.shard_count;
                 bytes += res.table.nbytes();
+                if (res.format == .q4_g32) ple_scale_opt = try loadPleScale(sink, idx, lbase, &count, &bytes);
             }
         } else |_| {}
     }
@@ -2605,6 +2839,7 @@ fn loadModelWeightsWithSink(
         .ple_table = ple_table_opt,
         .ple_format = ple_fmt,
         .ple_row_bytes = ple_rb,
+        .ple_scale = ple_scale_opt,
         .loaded_tensors = count,
         .resident_bytes = bytes,
     };
