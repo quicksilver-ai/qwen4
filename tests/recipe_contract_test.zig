@@ -114,6 +114,31 @@ test "recipe_contract: all 7 Metal schema-2 recipes pass inheritance, feature, a
     }
 }
 
+fn parsePrefillChunkFromRecipeYaml(bytes: []const u8) !u32 {
+    const key = "prefill_chunk:";
+    const idx = std.mem.indexOf(u8, bytes, key) orelse return error.MissingExpectedPrefillChunk;
+    const rest = std.mem.trimStart(u8, bytes[idx + key.len ..], " \t");
+    const end = std.mem.indexOfAny(u8, rest, "\r\n# ") orelse rest.len;
+    return try std.fmt.parseInt(u32, rest[0..end], 10);
+}
+
+test "recipe_contract: all three M5 Ultra 512 recipes agree dynamically on prefill_chunk" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+    const base_bytes = try cwd.readFileAlloc(io, "recipes/metal/apple10-m5-ultra-512.yaml", testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(base_bytes);
+    const hint8_bytes = try cwd.readFileAlloc(io, "recipes/metal/apple10-m5-ultra-512@hint8.yaml", testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(hint8_bytes);
+    const oq4e_bytes = try cwd.readFileAlloc(io, "recipes/metal/apple10-m5-ultra-512@oq4e.yaml", testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(oq4e_bytes);
+
+    const base_chunk = try parsePrefillChunkFromRecipeYaml(base_bytes);
+    const hint8_chunk = try parsePrefillChunkFromRecipeYaml(hint8_bytes);
+    const oq4e_chunk = try parsePrefillChunkFromRecipeYaml(oq4e_bytes);
+    try testing.expectEqual(base_chunk, hint8_chunk);
+    try testing.expectEqual(base_chunk, oq4e_chunk);
+}
+
 test "recipe_contract: red-first mutants reject math_order, min_memory_gb, and missing parent predicates" {
     const mut_math =
         \\recipe:

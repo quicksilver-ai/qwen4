@@ -750,6 +750,10 @@ pub const DFlash2SlotState = struct {
     head: u32 = 0,
     ctx_len: u32 = 0,
     base_pos: u32 = 0,
+    /// Deferred prefill target-layer rows staged in `prefill_taps[0..pending_append_rows]`,
+    /// flushed inside Round 0's first draft CB instead of blocking TTFT during prefill.
+    pending_append_rows: u32 = 0,
+    pending_append_first_pos: u32 = 0,
 
     pub fn deinitSlices(self: *DFlash2SlotState, allocator: Allocator) void {
         if (self.k_rings.len > 0) allocator.free(self.k_rings);
@@ -764,11 +768,21 @@ pub const DFlash2SlotState = struct {
         self.head = 0;
         self.ctx_len = 0;
         self.base_pos = 0;
+        self.pending_append_rows = 0;
+        self.pending_append_first_pos = 0;
     }
 
     /// Absolute sequence position of the next token to be appended (`base_pos + ctx_len`).
     pub fn absLen(self: *const DFlash2SlotState) u32 {
         return self.base_pos + self.ctx_len;
+    }
+
+    /// Absolute sequence position including any deferred prefill rows not yet flushed into rings.
+    pub fn effectiveAbsLen(self: *const DFlash2SlotState) u32 {
+        if (self.pending_append_rows > 0) {
+            return self.pending_append_first_pos + self.pending_append_rows;
+        }
+        return self.absLen();
     }
 
     pub const RingWritePlan = struct {
@@ -923,9 +937,9 @@ pub fn encodeAppendContext(
     enc.memoryBarrierBuffers();
 
     // 3. Per-layer kv_proj -> turbonax_dflash2.kv_norm_rope -> circular ring write.
-    const kv_raw = try sc.allocTensor(&.{ m, kv_dim }, .bfloat16);
-    const k_out = try sc.allocTensor(&.{ hkv, m, d }, .bfloat16);
-    const v_out = try sc.allocTensor(&.{ hkv, m, d }, .bfloat16);
+    //    All `L` layers read the exact same `ctx_hid` and write disjoint rings `k_rings[li]` /
+    //    `v_rings[li]`, so when scratch headroom allows (`L <= 16`) we execute all `L` layers
+    //    horizontally in 3 concurrent waves (3 barriers total instead of `3 * L` = 15, 0-ULP exact).
     const kv_lin_sc: linear_dispatch.LinearScratch = if (w.layers[0].kv_proj == .hint8) .{
         .rot_bf16 = try sc.allocTensor(&.{ m, h }, .bfloat16),
         .quant_i8 = try sc.allocTensor(&.{ m, h }, .int8),
@@ -938,53 +952,138 @@ pub fn encodeAppendContext(
     const d_usize: usize = @intCast(cfg.head_dim);
     const hkv_usize: usize = @intCast(cfg.num_key_value_heads);
 
-    for (w.layers, 0..) |lw, li| {
-        try linear_dispatch.encodeLinear(dev, pcache, enc, ctx_hid, lw.kv_proj, kv_raw, &ctx_cache, kv_lin_sc);
-        enc.memoryBarrierBuffers();
+    const n_layers = w.layers.len;
+    const per_layer_bytes: usize =
+        std.mem.alignForward(usize, @as(usize, keep_in) * @as(usize, @intCast(kv_dim)) * 2, 256) +
+        2 * std.mem.alignForward(usize, hkv_usize * @as(usize, keep_in) * d_usize * 2, 256) + 1024;
+    const can_parallel_layers = n_layers > 1 and n_layers <= 16 and
+        (sc.arena.capacity() -| sc.offset) >= per_layer_bytes * n_layers;
 
-        try turbonax_dflash2.encodeKvNormRopeWithPso(
-            enc,
-            kv_rope_pso,
-            .{ .b_len = keep_in, .eps = cfg.rms_norm_eps, .rope_theta = cfg.rope_theta },
-            kv_raw,
-            lw.k_norm,
-            host_pos_arr,
-            k_out,
-            v_out,
-        );
-        enc.memoryBarrierBuffers();
+    if (can_parallel_layers) {
+        var kv_raws: [16]qs.Tensor = undefined;
+        var k_outs: [16]qs.Tensor = undefined;
+        var v_outs: [16]qs.Tensor = undefined;
+        for (0..n_layers) |li| {
+            kv_raws[li] = try sc.allocTensor(&.{ m, kv_dim }, .bfloat16);
+            k_outs[li] = try sc.allocTensor(&.{ hkv, m, d }, .bfloat16);
+            v_outs[li] = try sc.allocTensor(&.{ hkv, m, d }, .bfloat16);
+        }
 
-        // Copy first contiguous segment `[0..first_len]` into ring `[write_start .. write_start + first_len]`,
-        // and wrap segment `[first_len..keep_in]` into ring `[0..wrap_len]` across both KV heads.
-        const k_ring = slot.k_rings[li];
-        const v_ring = slot.v_rings[li];
-        for (0..hkv_usize) |hi| {
-            const src_head_b = hi * @as(usize, keep_in) * d_usize * 2;
-            const dst_head_b = hi * cap_usize * d_usize * 2;
-
-            if (plan.first_len > 0) {
-                const fl_i32: i32 = @intCast(plan.first_len);
-                const src_k1 = try viewAs(try k_out.advanceBytes(src_head_b), &.{ fl_i32, d }, .bfloat16);
-                const dst_k1 = try viewAs(try k_ring.advanceBytes(dst_head_b + @as(usize, plan.write_start) * d_usize * 2), &.{ fl_i32, d }, .bfloat16);
-                try qs.ops.copyStrided(dev, pcache, enc, src_k1, dst_k1);
-
-                const src_v1 = try viewAs(try v_out.advanceBytes(src_head_b), &.{ fl_i32, d }, .bfloat16);
-                const dst_v1 = try viewAs(try v_ring.advanceBytes(dst_head_b + @as(usize, plan.write_start) * d_usize * 2), &.{ fl_i32, d }, .bfloat16);
-                try qs.ops.copyStrided(dev, pcache, enc, src_v1, dst_v1);
+        // Wave 3a: all `L` `kv_proj` GEMMs concurrently (for `.hint8`, layer 0 populates `ctx_cache` first).
+        if (w.layers[0].kv_proj == .hint8) {
+            try linear_dispatch.encodeLinear(dev, pcache, enc, ctx_hid, w.layers[0].kv_proj, kv_raws[0], &ctx_cache, kv_lin_sc);
+            for (1..n_layers) |li| {
+                try linear_dispatch.encodeLinear(dev, pcache, enc, ctx_hid, w.layers[li].kv_proj, kv_raws[li], &ctx_cache, kv_lin_sc);
             }
-            if (plan.wrap_len > 0) {
-                const wl_i32: i32 = @intCast(plan.wrap_len);
-                const wrap_src_b = src_head_b + @as(usize, plan.first_len) * d_usize * 2;
-                const src_k2 = try viewAs(try k_out.advanceBytes(wrap_src_b), &.{ wl_i32, d }, .bfloat16);
-                const dst_k2 = try viewAs(try k_ring.advanceBytes(dst_head_b), &.{ wl_i32, d }, .bfloat16);
-                try qs.ops.copyStrided(dev, pcache, enc, src_k2, dst_k2);
-
-                const src_v2 = try viewAs(try v_out.advanceBytes(wrap_src_b), &.{ wl_i32, d }, .bfloat16);
-                const dst_v2 = try viewAs(try v_ring.advanceBytes(dst_head_b), &.{ wl_i32, d }, .bfloat16);
-                try qs.ops.copyStrided(dev, pcache, enc, src_v2, dst_v2);
+        } else {
+            for (w.layers, 0..) |lw, li| {
+                try linear_dispatch.encodeLinear(dev, pcache, enc, ctx_hid, lw.kv_proj, kv_raws[li], &ctx_cache, kv_lin_sc);
             }
         }
         enc.memoryBarrierBuffers();
+
+        // Wave 3b: all `L` `kv_norm_rope` dispatches concurrently.
+        for (w.layers, 0..) |lw, li| {
+            try turbonax_dflash2.encodeKvNormRopeWithPso(
+                enc,
+                kv_rope_pso,
+                .{ .b_len = keep_in, .eps = cfg.rms_norm_eps, .rope_theta = cfg.rope_theta },
+                kv_raws[li],
+                lw.k_norm,
+                host_pos_arr,
+                k_outs[li],
+                v_outs[li],
+            );
+        }
+        enc.memoryBarrierBuffers();
+
+        // Wave 3c: all `L` circular ring writes concurrently.
+        for (0..n_layers) |li| {
+            const k_ring = slot.k_rings[li];
+            const v_ring = slot.v_rings[li];
+            const k_out = k_outs[li];
+            const v_out = v_outs[li];
+            for (0..hkv_usize) |hi| {
+                const src_head_b = hi * @as(usize, keep_in) * d_usize * 2;
+                const dst_head_b = hi * cap_usize * d_usize * 2;
+
+                if (plan.first_len > 0) {
+                    const fl_i32: i32 = @intCast(plan.first_len);
+                    const src_k1 = try viewAs(try k_out.advanceBytes(src_head_b), &.{ fl_i32, d }, .bfloat16);
+                    const dst_k1 = try viewAs(try k_ring.advanceBytes(dst_head_b + @as(usize, plan.write_start) * d_usize * 2), &.{ fl_i32, d }, .bfloat16);
+                    try qs.ops.copyStrided(dev, pcache, enc, src_k1, dst_k1);
+
+                    const src_v1 = try viewAs(try v_out.advanceBytes(src_head_b), &.{ fl_i32, d }, .bfloat16);
+                    const dst_v1 = try viewAs(try v_ring.advanceBytes(dst_head_b + @as(usize, plan.write_start) * d_usize * 2), &.{ fl_i32, d }, .bfloat16);
+                    try qs.ops.copyStrided(dev, pcache, enc, src_v1, dst_v1);
+                }
+                if (plan.wrap_len > 0) {
+                    const wl_i32: i32 = @intCast(plan.wrap_len);
+                    const wrap_src_b = src_head_b + @as(usize, plan.first_len) * d_usize * 2;
+                    const src_k2 = try viewAs(try k_out.advanceBytes(wrap_src_b), &.{ wl_i32, d }, .bfloat16);
+                    const dst_k2 = try viewAs(try k_ring.advanceBytes(dst_head_b), &.{ wl_i32, d }, .bfloat16);
+                    try qs.ops.copyStrided(dev, pcache, enc, src_k2, dst_k2);
+
+                    const src_v2 = try viewAs(try v_out.advanceBytes(wrap_src_b), &.{ wl_i32, d }, .bfloat16);
+                    const dst_v2 = try viewAs(try v_ring.advanceBytes(dst_head_b), &.{ wl_i32, d }, .bfloat16);
+                    try qs.ops.copyStrided(dev, pcache, enc, src_v2, dst_v2);
+                }
+            }
+        }
+        enc.memoryBarrierBuffers();
+    } else {
+        const kv_raw = try sc.allocTensor(&.{ m, kv_dim }, .bfloat16);
+        const k_out = try sc.allocTensor(&.{ hkv, m, d }, .bfloat16);
+        const v_out = try sc.allocTensor(&.{ hkv, m, d }, .bfloat16);
+
+        for (w.layers, 0..) |lw, li| {
+            try linear_dispatch.encodeLinear(dev, pcache, enc, ctx_hid, lw.kv_proj, kv_raw, &ctx_cache, kv_lin_sc);
+            enc.memoryBarrierBuffers();
+
+            try turbonax_dflash2.encodeKvNormRopeWithPso(
+                enc,
+                kv_rope_pso,
+                .{ .b_len = keep_in, .eps = cfg.rms_norm_eps, .rope_theta = cfg.rope_theta },
+                kv_raw,
+                lw.k_norm,
+                host_pos_arr,
+                k_out,
+                v_out,
+            );
+            enc.memoryBarrierBuffers();
+
+            // Copy first contiguous segment `[0..first_len]` into ring `[write_start .. write_start + first_len]`,
+            // and wrap segment `[first_len..keep_in]` into ring `[0..wrap_len]` across both KV heads.
+            const k_ring = slot.k_rings[li];
+            const v_ring = slot.v_rings[li];
+            for (0..hkv_usize) |hi| {
+                const src_head_b = hi * @as(usize, keep_in) * d_usize * 2;
+                const dst_head_b = hi * cap_usize * d_usize * 2;
+
+                if (plan.first_len > 0) {
+                    const fl_i32: i32 = @intCast(plan.first_len);
+                    const src_k1 = try viewAs(try k_out.advanceBytes(src_head_b), &.{ fl_i32, d }, .bfloat16);
+                    const dst_k1 = try viewAs(try k_ring.advanceBytes(dst_head_b + @as(usize, plan.write_start) * d_usize * 2), &.{ fl_i32, d }, .bfloat16);
+                    try qs.ops.copyStrided(dev, pcache, enc, src_k1, dst_k1);
+
+                    const src_v1 = try viewAs(try v_out.advanceBytes(src_head_b), &.{ fl_i32, d }, .bfloat16);
+                    const dst_v1 = try viewAs(try v_ring.advanceBytes(dst_head_b + @as(usize, plan.write_start) * d_usize * 2), &.{ fl_i32, d }, .bfloat16);
+                    try qs.ops.copyStrided(dev, pcache, enc, src_v1, dst_v1);
+                }
+                if (plan.wrap_len > 0) {
+                    const wl_i32: i32 = @intCast(plan.wrap_len);
+                    const wrap_src_b = src_head_b + @as(usize, plan.first_len) * d_usize * 2;
+                    const src_k2 = try viewAs(try k_out.advanceBytes(wrap_src_b), &.{ wl_i32, d }, .bfloat16);
+                    const dst_k2 = try viewAs(try k_ring.advanceBytes(dst_head_b), &.{ wl_i32, d }, .bfloat16);
+                    try qs.ops.copyStrided(dev, pcache, enc, src_k2, dst_k2);
+
+                    const src_v2 = try viewAs(try v_out.advanceBytes(wrap_src_b), &.{ wl_i32, d }, .bfloat16);
+                    const dst_v2 = try viewAs(try v_ring.advanceBytes(dst_head_b), &.{ wl_i32, d }, .bfloat16);
+                    try qs.ops.copyStrided(dev, pcache, enc, src_v2, dst_v2);
+                }
+            }
+            enc.memoryBarrierBuffers();
+        }
     }
 
     return plan;

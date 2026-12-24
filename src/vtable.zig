@@ -597,6 +597,21 @@ pub fn usesDFlash2SelectorTree(model: *anyopaque) bool {
     return gpu.usesDFlash2SelectorTree();
 }
 
+/// Gates DFlash2 target-layer tap capture & append work on `slot` (disable for non-speculative
+/// requests and leading prefill chunks evicted by subsequent chunks).
+pub fn setSlotDFlash2TapEnabled(model: *anyopaque, slot: u32, enabled: bool) void {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const gpu = if (h.gpu) |*g| g else return;
+    gpu.setSlotDFlash2TapEnabled(slot, enabled);
+}
+
+/// Returns DFlash2's sliding window length (`0` when DFlash2 is not loaded).
+pub fn dflash2SlidingWindow(model: *anyopaque) u32 {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const gpu = if (h.gpu) |*g| g else return 0;
+    return gpu.dflash2SlidingWindow();
+}
+
 /// Standalone Round-0 DFlash2 selector tree draft (1 CB, strictly READ-ONLY on live slot state).
 pub fn draftSpeculativeTree(
     model: *anyopaque,

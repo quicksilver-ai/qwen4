@@ -3051,6 +3051,125 @@ pub const graph_qwen4_kv_path_gather_append_bf16: tree.Graph = .{
     },
 };
 
+// ── Fused QSA Pooled-Key Preparation KGDAG (`QsaPoolKPrepCore`) ──────────────
+
+pub const node_qsa_raw_k_block_mean_loader: tree.KernelNode = tree.KernelNode.init(
+    "qsa_raw_k_block_mean_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "k_cat", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "ratio", .spec = .scalar_u32, .required = true },
+        },
+        .needs_context = CTX_ROW_COL_LEN,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "RawKBlockMeanLoader",
+        .cpp_header = "qwen4_model/qsa_pool_k_prep.qkh.hpp",
+    },
+    makeRefFn("qsa_raw_k_block_mean_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_qsa_pool_k_store: tree.KernelNode = tree.KernelNode.init(
+    "qsa_pool_k_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "k_pool", .spec = .{ .buffer_rw = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "nb_cached", .spec = .scalar_u32, .required = true },
+        },
+        .needs_context = CTX_ROW_COL_LEN,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "PoolKStore",
+        .cpp_header = "qwen4_model/qsa_pool_k_prep.qkh.hpp",
+    },
+    makeRefFn("qsa_pool_k_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const QSA_POOL_K_PREP_ROOT_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "norm_w", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .col } }, .required = true },
+    .{ .name = "n_blocks", .spec = .scalar_u32, .required = true },
+    .{ .name = "rope_dims", .spec = .scalar_u32, .required = true },
+    .{ .name = "pos_base", .spec = .scalar_u32, .required = true },
+    .{ .name = "eps_bits", .spec = .scalar_u32, .required = true },
+    .{ .name = "log2_base_bits", .spec = .scalar_u32, .required = true },
+};
+
+pub const graph_qwen4_qsa_pool_k_prep_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_qsa_pool_k_prep_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &QSA_POOL_K_PREP_ROOT_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "PoolKPrepCore",
+                .cpp_header = "qwen4_model/qsa_pool_k_prep.qkh.hpp",
+            },
+            CONSTRAINTS_8,
+            0,
+            makeRefFn("qsa_pool_k_prep_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_qsa_raw_k_block_mean_loader, .store = &node_qsa_pool_k_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
 // ── Derived Host ABI Params Structs ──────────────────────────────────────────
 
 pub const Dflash2DynConvParams = params.HostParamsType(graph_qwen4_dflash2_dyn_conv_stage0.single);
@@ -3074,8 +3193,9 @@ pub const Hint8MoeDecodeS1Params = params.HostParamsType(graph_qwen4_hint8_moe_d
 pub const Hint8MoeDecodeS2Params = params.HostParamsType(graph_qwen4_hint8_moe_decode_s2_wsum_shared.single);
 pub const RowGatherBf16Params = params.HostParamsType(graph_qwen4_row_gather_bf16.single);
 pub const KvPathGatherAppendParams = params.HostParamsType(graph_qwen4_kv_path_gather_append_bf16.single);
+pub const QsaPoolKPrepParams = params.HostParamsType(graph_qwen4_qsa_pool_k_prep_bf16.single);
 
-// ── Complete Graph Catalog (35 Composable Qwen4-Model Graphs) ────────────────
+// ── Complete Graph Catalog (36 Composable Qwen4-Model Graphs) ────────────────
 
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_ple_gather_host_bf16 },
@@ -3113,6 +3233,7 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_hint8_moe_decode_s2_wsum_shared },
     .{ .graph = graph_qwen4_row_gather_bf16 },
     .{ .graph = graph_qwen4_kv_path_gather_append_bf16 },
+    .{ .graph = graph_qwen4_qsa_pool_k_prep_bf16, .math_mode = "mlx_safe" },
 };
 
 comptime {
@@ -3140,4 +3261,5 @@ comptime {
     if (@sizeOf(Hint8MoeDecodeS2Params) != 16) @compileError("Hint8MoeDecodeS2Params must be 4 u32 words (16 bytes)");
     if (@sizeOf(RowGatherBf16Params) != 8) @compileError("RowGatherBf16Params must be 2 u32 words (8 bytes)");
     if (@sizeOf(KvPathGatherAppendParams) != 28) @compileError("KvPathGatherAppendParams must be 7 u32 words (28 bytes)");
+    if (@sizeOf(QsaPoolKPrepParams) != 28) @compileError("QsaPoolKPrepParams must be 7 u32 words (28 bytes)");
 }

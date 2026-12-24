@@ -115,6 +115,9 @@ pub const SlotDataflowState = struct {
     dflash2_tap: ?spec_decode.DFlash2TapSpec = null,
     /// Number of tail rows captured into `dflash2_tap.out_taps` by the most recent forward step.
     dflash2_tap_captured_rows: u32 = 0,
+    /// Per-request gate: false on non-speculative requests (`no_drafts`, `temperature > 0`,
+    /// `logprobs > 0`) or overwritten leading prefill chunks so DFlash2 incurs zero tap/append work.
+    dflash2_tap_enabled: bool = true,
 };
 
 fn encodeHcGroupNorm(
@@ -4903,44 +4906,61 @@ pub fn encodeForwardStepIntoEncoder(
                 enc.memoryBarrierBuffers();
             }
 
-            // Pool newly completed blocks: mean_f32 -> bf16 -> idx_k_norm -> RoPE(scale=ratio, offset=nb_cached)
+            // Pool newly completed blocks: fused 1-dispatch KGDAG (`QsaPoolKPrepCore`, 0-ULP exact)
+            // replaces 6 stock ops + 6 barriers (`cast -> reduce -> cast -> rmsNorm -> rope -> copy`).
             if (n_new_clamped > 0) {
-                const full_k_3d = try viewAs(cat_k_view, &.{ @intCast(n_new_clamped), @intCast(qsa_blk_sz), @intCast(qsa_hd) }, .bfloat16);
-                const pool_in_f32 = try viewAs(qsa_pool_in_f32, &.{ @intCast(n_new_clamped), @intCast(qsa_blk_sz), @intCast(qsa_hd) }, .float32);
-                const pool_mean_f32 = try viewAs(qsa_pool_mean_f32, &.{ @intCast(n_new_clamped), @intCast(qsa_hd) }, .float32);
-                const pool_mean_bf16 = try viewAs(qsa_pool_mean_bf16, &.{ @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16);
-                const pool_norm_bf16 = try viewAs(qsa_pool_norm_bf16, &.{ @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16);
-                const pool_rot_bf16 = try viewAs(qsa_pool_rot_bf16, &.{ 1, 1, @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16);
+                if (qsa_hd == 128 and (qsa_rope_dim == 0 or qsa_rope_dim == 64 or qsa_rope_dim == 128)) {
+                    _ = try qwen4_model.dispatch.encodeQsaPoolKPrep(dev, pcache, enc, .{
+                        .k_cat = cat_k_view,
+                        .norm_w = f.idx_k_norm,
+                        .k_pool = slot_state.qsa_k_pools[full_idx],
+                        .n_blocks = n_new_clamped,
+                        .ratio = qsa_blk_sz,
+                        .nb_cached = nb_cached,
+                        .rope_dims = qsa_rope_dim,
+                        .pos_base = 0,
+                        .eps = cfg.rms_norm_eps,
+                        .rope_theta = cfg.rope_theta,
+                    });
+                    enc.memoryBarrierBuffers();
+                } else {
+                    const full_k_3d = try viewAs(cat_k_view, &.{ @intCast(n_new_clamped), @intCast(qsa_blk_sz), @intCast(qsa_hd) }, .bfloat16);
+                    const pool_in_f32 = try viewAs(qsa_pool_in_f32, &.{ @intCast(n_new_clamped), @intCast(qsa_blk_sz), @intCast(qsa_hd) }, .float32);
+                    const pool_mean_f32 = try viewAs(qsa_pool_mean_f32, &.{ @intCast(n_new_clamped), @intCast(qsa_hd) }, .float32);
+                    const pool_mean_bf16 = try viewAs(qsa_pool_mean_bf16, &.{ @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16);
+                    const pool_norm_bf16 = try viewAs(qsa_pool_norm_bf16, &.{ @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16);
+                    const pool_rot_bf16 = try viewAs(qsa_pool_rot_bf16, &.{ 1, 1, @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16);
 
-                try qs.ops.cast(dev, pcache, enc, full_k_3d, pool_in_f32);
-                enc.memoryBarrierBuffers();
-                try qs.ops.reduceAxis(dev, pcache, enc, pool_in_f32, pool_mean_f32, 1, .mean, .mlx);
-                enc.memoryBarrierBuffers();
-                try qs.ops.cast(dev, pcache, enc, pool_mean_f32, pool_mean_bf16);
-                enc.memoryBarrierBuffers();
-                // `.fast_lossless` matches plugin `cmm.rmsNorm` -> `qs.mlx.mlx_fast_rms_norm` (`bf16((x * inv) * w)`) 0-ULP!
-                try qs.ops.rmsNorm(dev, pcache, enc, pool_mean_bf16, f.idx_k_norm, pool_norm_bf16, cfg.rms_norm_eps, .fast_lossless);
-                enc.memoryBarrierBuffers();
-                try qs.ops.rope(
-                    dev,
-                    pcache,
-                    enc,
-                    try viewAs(pool_norm_bf16, &.{ 1, 1, @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16),
-                    pool_rot_bf16,
-                    qsa_rope_dim,
-                    false,
-                    cfg.rope_theta,
-                    @as(f32, @floatFromInt(qsa_blk_sz)),
-                    @intCast(nb_cached),
-                    .mlx,
-                );
-                enc.memoryBarrierBuffers();
+                    try qs.ops.cast(dev, pcache, enc, full_k_3d, pool_in_f32);
+                    enc.memoryBarrierBuffers();
+                    try qs.ops.reduceAxis(dev, pcache, enc, pool_in_f32, pool_mean_f32, 1, .mean, .mlx);
+                    enc.memoryBarrierBuffers();
+                    try qs.ops.cast(dev, pcache, enc, pool_mean_f32, pool_mean_bf16);
+                    enc.memoryBarrierBuffers();
+                    // `.fast_lossless` matches plugin `cmm.rmsNorm` -> `qs.mlx.mlx_fast_rms_norm` (`bf16((x * inv) * w)`) 0-ULP!
+                    try qs.ops.rmsNorm(dev, pcache, enc, pool_mean_bf16, f.idx_k_norm, pool_norm_bf16, cfg.rms_norm_eps, .fast_lossless);
+                    enc.memoryBarrierBuffers();
+                    try qs.ops.rope(
+                        dev,
+                        pcache,
+                        enc,
+                        try viewAs(pool_norm_bf16, &.{ 1, 1, @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16),
+                        pool_rot_bf16,
+                        qsa_rope_dim,
+                        false,
+                        cfg.rope_theta,
+                        @as(f32, @floatFromInt(qsa_blk_sz)),
+                        @intCast(nb_cached),
+                        .mlx,
+                    );
+                    enc.memoryBarrierBuffers();
 
-                const k_pool_t = slot_state.qsa_k_pools[full_idx];
-                const dst_off_b: usize = @as(usize, nb_cached) * @as(usize, qsa_hd) * 2;
-                const dst_slice = try viewAs(try k_pool_t.advanceBytes(dst_off_b), &.{ @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16);
-                try qs.ops.copyStrided(dev, pcache, enc, try viewAs(pool_rot_bf16, &.{ @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16), dst_slice);
-                enc.memoryBarrierBuffers();
+                    const k_pool_t = slot_state.qsa_k_pools[full_idx];
+                    const dst_off_b: usize = @as(usize, nb_cached) * @as(usize, qsa_hd) * 2;
+                    const dst_slice = try viewAs(try k_pool_t.advanceBytes(dst_off_b), &.{ @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16);
+                    try qs.ops.copyStrided(dev, pcache, enc, try viewAs(pool_rot_bf16, &.{ @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16), dst_slice);
+                    enc.memoryBarrierBuffers();
+                }
             }
 
             // Save remaining unpooled tail rows (`rem = cat_len % qsa_blk_sz`) into persistent `qsa_k_raw_tails[full_idx]`
@@ -5106,6 +5126,7 @@ pub fn encodeForwardStepIntoEncoder(
                         });
                     }
                 } else {
+                    try guardSlowFallback(.qsa_sparse_fallback, cfg, li, m_u32, active_route, "qsa_non_tnx_sparse_fallback");
                     if (!did_prep_idx_q) {
                         const qsa_q_raw_t = qsa_q_raw.?;
                         const qsa_q_norm_t = qsa_q_norm.?;
@@ -5942,10 +5963,10 @@ pub fn encodeForwardStepIntoEncoder(
                     .q_out = sc.moe_h4l_dn_i8.?,
                 });
             }
-            telemetry.record(.moe_stage1);
-            enc.memoryBarrierBuffers();
-
-            // Mid quantization (`#49` moe_fast2) runs concurrently with DET5 accumulator/table zeroing.
+            // Hoist DET5 accumulator & table zeroing (`moe_y2_acc`, 145 MiB at 17.7K) into the
+            // Stage-1 concurrent wave: every tensor lives in a disjoint `PHASE_MOE` slot untouched
+            // by Stage 1, `shared_down`, or `dn_unpack`, hiding the zero-fill behind compute-bound
+            // Stage 1 instead of stalling `quant_b256(.moe_fast2)` in the next wave (0-ULP identical).
             const det5_ovf_idx = sc.det5_ovf_idx.?;
             const det5_ovf_val = sc.det5_ovf_val.?;
             const det5_ovf_cnt = sc.det5_ovf_cnt.?;
@@ -5954,12 +5975,6 @@ pub fn encodeForwardStepIntoEncoder(
             const det5_ovf_bloom = sc.det5_ovf_bloom.?;
             const det5_ht_stat = sc.det5_ht_stat.?;
 
-            _ = try turbonax_quant.encodeQuantB256(dev, pcache, enc, .{
-                .x = moe_mid,
-                .q = moe_mid_q,
-                .s = moe_mid_s,
-                .variant = .moe_fast2,
-            });
             try qs.ops.fillU32(dev, pcache, enc, try viewAs(moe_y2_acc, &.{m * h}, .uint32), 0);
             // `det5_ovf_idx` & `det5_ovf_val` are strictly append-only up to `det5_ovf_cnt[0]`;
             // zeroing `det5_ovf_cnt` suffices and saves 80 x 2 MiB fills per prefill.
@@ -5968,6 +5983,16 @@ pub fn encodeForwardStepIntoEncoder(
             try qs.ops.fillU32(dev, pcache, enc, try viewAs(det5_ht_val, &.{det5_ht_val.shape[0]}, .uint32), 0);
             try qs.ops.fillU32(dev, pcache, enc, det5_ovf_bloom, 0);
             try qs.ops.fillU32(dev, pcache, enc, det5_ht_stat, 0);
+            telemetry.record(.moe_stage1);
+            enc.memoryBarrierBuffers();
+
+            // Mid quantization (`#49` moe_fast2) now runs uncontested without `moe_y2_acc` zero traffic.
+            _ = try turbonax_quant.encodeQuantB256(dev, pcache, enc, .{
+                .x = moe_mid,
+                .q = moe_mid_q,
+                .s = moe_mid_s,
+                .variant = .moe_fast2,
+            });
             enc.memoryBarrierBuffers();
 
             _ = try turbonax_nax_int8.encodeMoeCoopStage2Det5B256(dev, pcache, enc, .{

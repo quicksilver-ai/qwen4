@@ -96,6 +96,9 @@ pub fn encodeLinear(
                     // `qmv_wide` for M=2..3) — loads weights ONCE across all M rows instead of M times.
                     try qs.ops.q4G64Gemm(dev, cache, enc, x, q4.w_q, q4.scales, q4.biases, y_out, .mlx);
                 } else {
+                    if (!scratch.q4_force_row_inv) {
+                        try fallback_guard.guardSlowFallbackRaw(.q4_g64_row_inv_fallback, @max(n_u32, k_u32) >= 2048, null, m_u32, "q4_g64", "q4_row_inv_unaligned");
+                    }
                     _ = try turbonax.nax_bf16.q4_row_inv.encode(dev, cache, enc, .{
                         .x_in = x,
                         .w_q = q4.w_q,
@@ -135,6 +138,7 @@ pub fn encodeLinear(
                             .x_rot = dst,
                         });
                     } else {
+                        try fallback_guard.guardSlowFallbackRaw(.linear_staging_h256_rot, k_u32 == 2048, null, m_u32, "hint8", "tnx_staging_h256_rot");
                         _ = try turbonax.qwen4.int8.encodeH256Rot(dev, cache, enc, .{
                             .x_in = x,
                             .x_rot_out = dst,

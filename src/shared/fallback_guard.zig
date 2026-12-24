@@ -32,6 +32,9 @@ pub const FallbackSite = enum(u5) {
     dflash2_lm_head_no_q2 = 8,
     linear_staging_gemv = 9,
     linear_staging_dense = 10,
+    q4_g64_row_inv_fallback = 11,
+    linear_staging_h256_rot = 12,
+    qsa_sparse_fallback = 13,
 };
 
 pub const GuardError = error{SlowFallbackRefused};

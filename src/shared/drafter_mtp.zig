@@ -197,80 +197,97 @@ pub fn encodeQsaAppendRawKeys(
     }
 
     if (n_new_clamped > 0) {
-        const nn: i32 = @intCast(n_new_clamped);
-        const full_k_3d = try viewAs(cat_k_view, &.{ nn, @intCast(ratio), @intCast(qsa_hd) }, .bfloat16);
-        const in_f32 = try scratch.allocTensor(&.{ nn, @intCast(ratio), @intCast(qsa_hd) }, .float32);
-        const mean_f32 = try scratch.allocTensor(&.{ nn, @intCast(qsa_hd) }, .float32);
-        const mean_bf16 = try scratch.allocTensor(&.{ nn, @intCast(qsa_hd) }, .bfloat16);
-        const norm_bf16 = try scratch.allocTensor(&.{ nn, @intCast(qsa_hd) }, .bfloat16);
-        const rot_bf16 = try scratch.allocTensor(&.{ nn, @intCast(qsa_hd) }, .bfloat16);
-
-        try qs.ops.cast(dev, pcache, enc, full_k_3d, in_f32);
-        enc.memoryBarrierBuffers();
-        try qs.ops.reduceAxis(dev, pcache, enc, in_f32, mean_f32, 1, .mean, .mlx);
-        enc.memoryBarrierBuffers();
-        try qs.ops.cast(dev, pcache, enc, mean_f32, mean_bf16);
-        enc.memoryBarrierBuffers();
-        try qs.ops.rmsNorm(dev, pcache, enc, mean_bf16, idx_k_norm, norm_bf16, cfg.rms_norm_eps, .fast_lossless);
-        enc.memoryBarrierBuffers();
-
-        if (pos_base == 0) {
-            try qs.ops.rope(
-                dev,
-                pcache,
-                enc,
-                try viewAs(norm_bf16, &.{ 1, 1, nn, @intCast(qsa_hd) }, .bfloat16),
-                try viewAs(rot_bf16, &.{ 1, 1, nn, @intCast(qsa_hd) }, .bfloat16),
-                qsa_rope_dim,
-                false,
-                cfg.rope_theta,
-                @floatFromInt(ratio),
-                @intCast(nb_cached.*),
-                .mlx,
-            );
-        } else if (n_new_clamped == 1) {
-            const abs_blk: i32 = @intCast(pos_base + nb_cached.* * ratio);
-            try qs.ops.rope(
-                dev,
-                pcache,
-                enc,
-                try viewAs(norm_bf16, &.{ 1, 1, 1, @intCast(qsa_hd) }, .bfloat16),
-                try viewAs(rot_bf16, &.{ 1, 1, 1, @intCast(qsa_hd) }, .bfloat16),
-                qsa_rope_dim,
-                false,
-                cfg.rope_theta,
-                1.0,
-                abs_blk,
-                .mlx,
-            );
+        if (qsa_hd == 128 and (qsa_rope_dim == 0 or qsa_rope_dim == 64 or qsa_rope_dim == 128)) {
+            _ = try qwen4_model.dispatch.encodeQsaPoolKPrep(dev, pcache, enc, .{
+                .k_cat = cat_k_view,
+                .norm_w = idx_k_norm,
+                .k_pool = k_pool,
+                .n_blocks = n_new_clamped,
+                .ratio = ratio,
+                .nb_cached = nb_cached.*,
+                .rope_dims = qsa_rope_dim,
+                .pos_base = pos_base,
+                .eps = cfg.rms_norm_eps,
+                .rope_theta = cfg.rope_theta,
+            });
+            enc.memoryBarrierBuffers();
+            nb_cached.* += n_new_clamped;
         } else {
-            const offs_base = offs_host orelse return error.InvalidShape;
-            const offs = try viewAs(offs_base, &.{nn}, .int32);
-            const os = offs.hostSlice(i32) orelse return error.InvalidShape;
-            for (0..n_new_clamped) |bi| {
-                os[bi] = @intCast(pos_base + (nb_cached.* + @as(u32, @intCast(bi))) * ratio);
-            }
-            try qs.ops.ropeDynamic(
-                dev,
-                pcache,
-                enc,
-                try viewAs(norm_bf16, &.{ nn, 1, 1, @intCast(qsa_hd) }, .bfloat16),
-                offs,
-                try viewAs(rot_bf16, &.{ nn, 1, 1, @intCast(qsa_hd) }, .bfloat16),
-                qsa_rope_dim,
-                false,
-                cfg.rope_theta,
-                1.0,
-                .mlx,
-            );
-        }
-        enc.memoryBarrierBuffers();
+            const nn: i32 = @intCast(n_new_clamped);
+            const full_k_3d = try viewAs(cat_k_view, &.{ nn, @intCast(ratio), @intCast(qsa_hd) }, .bfloat16);
+            const in_f32 = try scratch.allocTensor(&.{ nn, @intCast(ratio), @intCast(qsa_hd) }, .float32);
+            const mean_f32 = try scratch.allocTensor(&.{ nn, @intCast(qsa_hd) }, .float32);
+            const mean_bf16 = try scratch.allocTensor(&.{ nn, @intCast(qsa_hd) }, .bfloat16);
+            const norm_bf16 = try scratch.allocTensor(&.{ nn, @intCast(qsa_hd) }, .bfloat16);
+            const rot_bf16 = try scratch.allocTensor(&.{ nn, @intCast(qsa_hd) }, .bfloat16);
 
-        const dst_off_b: usize = @as(usize, nb_cached.*) * @as(usize, qsa_hd) * 2;
-        const dst_slice = try viewAs(try k_pool.advanceBytes(dst_off_b), &.{ nn, @intCast(qsa_hd) }, .bfloat16);
-        try qs.ops.copyStrided(dev, pcache, enc, rot_bf16, dst_slice);
-        enc.memoryBarrierBuffers();
-        nb_cached.* += n_new_clamped;
+            try qs.ops.cast(dev, pcache, enc, full_k_3d, in_f32);
+            enc.memoryBarrierBuffers();
+            try qs.ops.reduceAxis(dev, pcache, enc, in_f32, mean_f32, 1, .mean, .mlx);
+            enc.memoryBarrierBuffers();
+            try qs.ops.cast(dev, pcache, enc, mean_f32, mean_bf16);
+            enc.memoryBarrierBuffers();
+            try qs.ops.rmsNorm(dev, pcache, enc, mean_bf16, idx_k_norm, norm_bf16, cfg.rms_norm_eps, .fast_lossless);
+            enc.memoryBarrierBuffers();
+
+            if (pos_base == 0) {
+                try qs.ops.rope(
+                    dev,
+                    pcache,
+                    enc,
+                    try viewAs(norm_bf16, &.{ 1, 1, nn, @intCast(qsa_hd) }, .bfloat16),
+                    try viewAs(rot_bf16, &.{ 1, 1, nn, @intCast(qsa_hd) }, .bfloat16),
+                    qsa_rope_dim,
+                    false,
+                    cfg.rope_theta,
+                    @floatFromInt(ratio),
+                    @intCast(nb_cached.*),
+                    .mlx,
+                );
+            } else if (n_new_clamped == 1) {
+                const abs_blk: i32 = @intCast(pos_base + nb_cached.* * ratio);
+                try qs.ops.rope(
+                    dev,
+                    pcache,
+                    enc,
+                    try viewAs(norm_bf16, &.{ 1, 1, 1, @intCast(qsa_hd) }, .bfloat16),
+                    try viewAs(rot_bf16, &.{ 1, 1, 1, @intCast(qsa_hd) }, .bfloat16),
+                    qsa_rope_dim,
+                    false,
+                    cfg.rope_theta,
+                    1.0,
+                    abs_blk,
+                    .mlx,
+                );
+            } else {
+                const offs_base = offs_host orelse return error.InvalidShape;
+                const offs = try viewAs(offs_base, &.{nn}, .int32);
+                const os = offs.hostSlice(i32) orelse return error.InvalidShape;
+                for (0..n_new_clamped) |bi| {
+                    os[bi] = @intCast(pos_base + (nb_cached.* + @as(u32, @intCast(bi))) * ratio);
+                }
+                try qs.ops.ropeDynamic(
+                    dev,
+                    pcache,
+                    enc,
+                    try viewAs(norm_bf16, &.{ nn, 1, 1, @intCast(qsa_hd) }, .bfloat16),
+                    offs,
+                    try viewAs(rot_bf16, &.{ nn, 1, 1, @intCast(qsa_hd) }, .bfloat16),
+                    qsa_rope_dim,
+                    false,
+                    cfg.rope_theta,
+                    1.0,
+                    .mlx,
+                );
+            }
+            enc.memoryBarrierBuffers();
+
+            const dst_off_b: usize = @as(usize, nb_cached.*) * @as(usize, qsa_hd) * 2;
+            const dst_slice = try viewAs(try k_pool.advanceBytes(dst_off_b), &.{ nn, @intCast(qsa_hd) }, .bfloat16);
+            try qs.ops.copyStrided(dev, pcache, enc, rot_bf16, dst_slice);
+            enc.memoryBarrierBuffers();
+            nb_cached.* += n_new_clamped;
+        }
     }
 
     if (rem > 0) {

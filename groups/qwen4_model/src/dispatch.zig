@@ -1653,3 +1653,160 @@ pub fn encodeKvPathGatherAppend(
     try dispatchWithHook(enc, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
+
+// ── 15. Fused QSA Pooled-Key Preparation KGDAG ───────────────────────────────
+
+pub const QsaPoolKPrepArgs = struct {
+    /// Raw concatenated keys `[>= n_blocks * ratio, 128]` BF16, row-contiguous.
+    k_cat: qs.Tensor,
+    /// `idx_k_norm` RMSNorm weight `[128]` BF16, row-contiguous.
+    norm_w: qs.Tensor,
+    /// Destination QSA K pool `[>= nb_cached + n_blocks, 128]` BF16, row-contiguous.
+    k_pool: qs.Tensor,
+    n_blocks: u32,
+    ratio: u32,
+    nb_cached: u32,
+    rope_dims: u32,
+    pos_base: u32 = 0,
+    eps: f32,
+    rope_theta: f32,
+};
+
+pub fn encodeQsaPoolKPrep(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    args: QsaPoolKPrepArgs,
+) DispatchError!DispatchResult {
+    if (args.n_blocks == 0 or args.ratio == 0) return error.InvalidShape;
+    if (args.rope_dims != 0 and args.rope_dims != 64 and args.rope_dims != 128) return error.InvalidShape;
+    if (!std.math.isFinite(args.eps) or !std.math.isFinite(args.rope_theta) or args.rope_theta <= 0.0) {
+        return error.InvalidShape;
+    }
+    if (args.k_cat.dtype != .bfloat16 or args.norm_w.dtype != .bfloat16 or args.k_pool.dtype != .bfloat16) {
+        return error.InvalidDType;
+    }
+    if (!isRowContiguous(args.k_cat) or !isRowContiguous(args.norm_w) or !isRowContiguous(args.k_pool)) {
+        return error.InvalidShape;
+    }
+    const need_in: u64 = @as(u64, args.n_blocks) * @as(u64, args.ratio) * 128;
+    const end_blk: u64 = @as(u64, args.nb_cached) + @as(u64, args.n_blocks);
+    const need_out: u64 = end_blk * 128;
+    if (args.k_cat.elemCount() < need_in or args.norm_w.elemCount() != 128 or args.k_pool.elemCount() < need_out) {
+        return error.InvalidShape;
+    }
+
+    const root = graphs.graph_qwen4_qsa_pool_k_prep_bf16.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_qsa_pool_k_prep_bf16_metal_fn,
+        .msl_source = fusion_gen.qwen4_qsa_pool_k_prep_bf16_metal_msl,
+        .math_mode = fusion_gen.qwen4_qsa_pool_k_prep_bf16_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
+
+    const log2_base: f32 = std.math.log2(args.rope_theta);
+    const p: graphs.QsaPoolKPrepParams = .{
+        .n_blocks = args.n_blocks,
+        .rope_dims = args.rope_dims,
+        .pos_base = args.pos_base,
+        .eps_bits = @bitCast(args.eps),
+        .log2_base_bits = @bitCast(log2_base),
+        .ratio = args.ratio,
+        .nb_cached = args.nb_cached,
+    };
+    const grid = [3]u32{ ceilDiv(args.n_blocks, 8), 1, 1 };
+    const tg = [3]u32{ 256, 1, 1 };
+    enc.setPipeline(pso);
+    try enc.setTensorReadOnly(args.norm_w, comptime bufSlot(root, "norm_w"));
+    try enc.setTensorReadOnly(args.k_cat, comptime bufSlot(root, "k_cat"));
+    try enc.setTensor(args.k_pool, comptime bufSlot(root, "k_pool"));
+    try enc.setValue(graphs.QsaPoolKPrepParams, &p, comptime paramsSlot(root));
+    try dispatchWithHook(enc, root.map.id, grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
+test "qwen4_model: encodeQsaPoolKPrep matches 6-op stock chain 0-ULP on Metal GPU" {
+    var ctx = qs.Context.init(std.testing.allocator) catch return;
+    defer ctx.deinit();
+    var arena = try ctx.createArena(4 * 1024 * 1024);
+    defer arena.deinit();
+
+    const Cases = [_]struct { n_blocks: u32, nb_cached: u32, rope_dims: u32, pos_base: u32 }{
+        .{ .n_blocks = 1, .nb_cached = 0, .rope_dims = 64, .pos_base = 0 },
+        .{ .n_blocks = 19, .nb_cached = 7, .rope_dims = 64, .pos_base = 0 },
+        .{ .n_blocks = 9, .nb_cached = 3, .rope_dims = 128, .pos_base = 0 },
+    };
+    const ratio: u32 = 4;
+    const eps: f32 = 1e-6;
+    const theta: f32 = 10_000_000.0;
+
+    for (Cases) |tc| {
+        try arena.reset();
+        const k_cat = try arena.allocTensor(&.{ @intCast(tc.n_blocks * ratio), 128 }, .bfloat16);
+        const norm_w = try arena.allocTensor(&.{128}, .bfloat16);
+        const k_pool_ref = try arena.allocTensor(&.{ @intCast(tc.nb_cached + tc.n_blocks), 128 }, .bfloat16);
+        const k_pool_fus = try arena.allocTensor(&.{ @intCast(tc.nb_cached + tc.n_blocks), 128 }, .bfloat16);
+        const in_f32 = try arena.allocTensor(&.{ @intCast(tc.n_blocks), @intCast(ratio), 128 }, .float32);
+        const mean_f32 = try arena.allocTensor(&.{ @intCast(tc.n_blocks), 128 }, .float32);
+        const mean_bf16 = try arena.allocTensor(&.{ @intCast(tc.n_blocks), 128 }, .bfloat16);
+        const norm_bf16 = try arena.allocTensor(&.{ @intCast(tc.n_blocks), 128 }, .bfloat16);
+        const rot_bf16 = try arena.allocTensor(&.{ 1, 1, @intCast(tc.n_blocks), 128 }, .bfloat16);
+
+        var prng = std.Random.DefaultPrng.init(0x95a00001 ^ tc.n_blocks ^ tc.rope_dims);
+        for (k_cat.hostSlice(u16).?) |*dst| {
+            const fv: f32 = (prng.random().float(f32) - 0.5) * 4.0;
+            dst.* = @truncate(@as(u32, @bitCast(fv)) >> 16);
+        }
+        for (norm_w.hostSlice(u16).?) |*dst| {
+            const fv: f32 = 0.5 + prng.random().float(f32);
+            dst.* = @truncate(@as(u32, @bitCast(fv)) >> 16);
+        }
+        @memset(k_pool_ref.hostSlice(u16).?, 0x3c00);
+        @memset(k_pool_fus.hostSlice(u16).?, 0x3c00);
+
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+
+        // Reference 6-op chain
+        var k_3d = try qs.Tensor.initContiguous(k_cat.mtlBuf(), k_cat.byteOffset(), k_cat.hostPtr(), &.{ @intCast(tc.n_blocks), @intCast(ratio), 128 }, .bfloat16);
+        k_3d.owner = k_cat.owner;
+        try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, k_3d, in_f32);
+        enc.memoryBarrierBuffers();
+        try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_f32, mean_f32, 1, .mean, .mlx);
+        enc.memoryBarrierBuffers();
+        try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, mean_f32, mean_bf16);
+        enc.memoryBarrierBuffers();
+        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, mean_bf16, norm_w, norm_bf16, eps, .fast_lossless);
+        enc.memoryBarrierBuffers();
+        var norm_4d = try qs.Tensor.initContiguous(norm_bf16.mtlBuf(), norm_bf16.byteOffset(), norm_bf16.hostPtr(), &.{ 1, 1, @intCast(tc.n_blocks), 128 }, .bfloat16);
+        norm_4d.owner = norm_bf16.owner;
+        try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, norm_4d, rot_bf16, tc.rope_dims, false, theta, @floatFromInt(ratio), @intCast(tc.nb_cached), .mlx);
+        enc.memoryBarrierBuffers();
+        const dst_off_b: usize = @as(usize, tc.nb_cached) * 128 * 2;
+        const dst_ref_adv = try k_pool_ref.advanceBytes(dst_off_b);
+        var dst_ref = try qs.Tensor.initContiguous(dst_ref_adv.mtlBuf(), dst_ref_adv.byteOffset(), dst_ref_adv.hostPtr(), &.{ @intCast(tc.n_blocks), 128 }, .bfloat16);
+        dst_ref.owner = dst_ref_adv.owner;
+        var rot_2d = try qs.Tensor.initContiguous(rot_bf16.mtlBuf(), rot_bf16.byteOffset(), rot_bf16.hostPtr(), &.{ @intCast(tc.n_blocks), 128 }, .bfloat16);
+        rot_2d.owner = rot_bf16.owner;
+        try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, rot_2d, dst_ref);
+
+        // Fused 1-dispatch KGDAG
+        _ = try encodeQsaPoolKPrep(ctx.dev, &ctx.pipelines, &enc, .{
+            .k_cat = k_cat,
+            .norm_w = norm_w,
+            .k_pool = k_pool_fus,
+            .n_blocks = tc.n_blocks,
+            .ratio = ratio,
+            .nb_cached = tc.nb_cached,
+            .rope_dims = tc.rope_dims,
+            .pos_base = tc.pos_base,
+            .eps = eps,
+            .rope_theta = theta,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqualSlices(u16, k_pool_ref.hostSlice(u16).?, k_pool_fus.hostSlice(u16).?);
+    }
+}

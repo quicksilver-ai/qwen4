@@ -1653,8 +1653,7 @@ test "qwen4_model live GPU parity: MoeRouteSortCore (bf16 & f32) + GdnPrepCore (
             // Match served plugin `gdn.zig:3235` (`.g_dtype = .float32`): `apd = bf16(a + dt_bias)`,
             // exact F32 log-decay `g = -exp(a_log) * softplus(apd)`.
             const apd = @as(f64, qs.bf16ToF32(qs.f32ToBf16(@floatCast(av + dtv))));
-            const dec_bf16 = @as(f64, qs.bf16ToF32(qs.f32ToBf16(@floatCast(@exp(-@exp(al) * qwen4.qwen4_math_ref.softplusF64(apd))))));
-            const want_g: f64 = if (dec_bf16 > 0.0) @log(dec_bf16) else -88.0;
+            const want_g: f64 = -@exp(al) * qwen4.qwen4_math_ref.softplusF64(apd);
             // Exact MLX Metal `Sigmoid<bfloat16_t>` rounding (matches `gdn_prework.metal` / `sigtab[bv]`).
             const bx = qs.bf16ToF32(b_in.hostSlice(u16).?[idx]);
             const bex = qs.bf16ToF32(qs.f32ToBf16(@exp(@abs(bx))));

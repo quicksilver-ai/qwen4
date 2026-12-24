@@ -75,6 +75,8 @@ const EXPECTED_SHADERS = [_]ShaderSpec{
     // Speculative-tree commit gather KGDAGs (2 graphs)
     .{ .graph_id = "qwen4_row_gather_bf16" },
     .{ .graph_id = "qwen4_kv_path_gather_append_bf16" },
+    // Fused QSA pooled-key prep KGDAG (1 graph)
+    .{ .graph_id = "qwen4_qsa_pool_k_prep_bf16" },
 };
 
 const MetalToolchain = struct {

@@ -1449,6 +1449,24 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 std.debug.print("served_capture: encodeRowGatherBf16 failed: {s}\n", .{@errorName(err)});
                 return err;
             };
+            const qsa_prep_in = try sc_arena.allocTensor(&.{ 8, 128 }, .bfloat16);
+            const qsa_prep_nw = try sc_arena.allocTensor(&.{128}, .bfloat16);
+            const qsa_prep_pool = try sc_arena.allocTensor(&.{ 8, 128 }, .bfloat16);
+            _ = qwen4_model.dispatch.encodeQsaPoolKPrep(ctx.dev, &ctx.pipelines, &c_enc, .{
+                .k_cat = qsa_prep_in,
+                .norm_w = qsa_prep_nw,
+                .k_pool = qsa_prep_pool,
+                .n_blocks = 2,
+                .ratio = 4,
+                .nb_cached = 0,
+                .rope_dims = 64,
+                .pos_base = 0,
+                .eps = cfg.rms_norm_eps,
+                .rope_theta = cfg.rope_theta,
+            }) catch |err| {
+                std.debug.print("served_capture: encodeQsaPoolKPrep failed: {s}\n", .{@errorName(err)});
+                return err;
+            };
             var mtp_obs = mtp_st;
             mtp_obs.reset();
             const mtp_cap_host_small: drafter_mtp.MtpHostScratch = .{
