@@ -8672,3 +8672,290 @@ test "qwen4 DFlash2 candidate_selector + expandBestFirstTree GPU E2E (2x bit-exa
         .{ attn_plan.splits, tree.len, tree.max_depth },
     );
 }
+
+test "qwen4 DFlash2 Q4-G64 M=2..16 qs.ops.q4G64Gemm(.mlx) vs q4_row_inv (dflash2-q4-qmm: M=1,4,7,8,16 parity + draft-step timing, rt_jit==0)" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    // Register AOT `qwen4_served.metallib` and warm all served PSOs first so `rt_jit == 0` is verified.
+    try qwen4.metal_executor.registerServedMetallib(ctx.dev);
+    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8);
+    const rt_before = ctx.dev.runtimeCompileCount();
+
+    const H: i32 = 2048;
+    const INTER: i32 = 6144;
+    const QKV_N: i32 = 2560;
+    const GU_N: i32 = 2 * INTER;
+    const NUM_LAYERS: usize = 5;
+    const RING_CAP: u32 = 2048;
+    const CTX_LEN: u32 = 1024;
+    const VOCAB: i32 = 2048;
+
+    var w_arena = try ctx.createArena(768 * 1024 * 1024);
+    defer w_arena.deinit();
+    var sc_arena = try ctx.createArena(256 * 1024 * 1024);
+    defer sc_arena.deinit();
+
+    const Q4Helper = struct {
+        fn makeQ4(arena: *qs.Arena, n_rows: i32, k_cols: i32, seed: u64) !qwen4.model_weights.LinearTensor {
+            const wq = try arena.allocTensor(&.{ n_rows, @divExact(k_cols, 8) }, .uint32);
+            const sc = try arena.allocTensor(&.{ n_rows, @divExact(k_cols, 64) }, .bfloat16);
+            const bi = try arena.allocTensor(&.{ n_rows, @divExact(k_cols, 64) }, .bfloat16);
+            var rng = std.Random.DefaultPrng.init(seed);
+            const r = rng.random();
+            for (wq.hostSlice(u32).?) |*v| v.* = r.int(u32);
+            const sc_s = sc.hostSlice(u16).?;
+            const bi_s = bi.hostSlice(u16).?;
+            for (sc_s, bi_s) |*sv, *bv| {
+                const s_val: f32 = (r.float(f32) * 0.004) + 0.0005;
+                sv.* = qs.f32ToBf16(s_val);
+                // Realistic zero-mean affine Q4 weights (`q in [0..15]`, center at 7.5).
+                bv.* = qs.f32ToBf16(-7.5 * s_val);
+            }
+            return .{ .q4_g64 = .{ .w_q = wq, .scales = sc, .biases = bi } };
+        }
+
+        fn compareBf16(ref: []const u16, got: []const u16) struct { max_abs: f32, rel_l2: f64, ref_non_finite: usize, non_finite: usize } {
+            var max_abs: f32 = 0.0;
+            var diff_sq: f64 = 0.0;
+            var ref_sq: f64 = 0.0;
+            var ref_non_finite: usize = 0;
+            var non_finite: usize = 0;
+            for (ref, got) |rb, gb| {
+                const rv = bf16ToF32(rb);
+                const gv = bf16ToF32(gb);
+                if (!std.math.isFinite(rv)) ref_non_finite += 1;
+                if (!std.math.isFinite(gv)) non_finite += 1;
+                const d = @abs(rv - gv);
+                if (d > max_abs) max_abs = d;
+                diff_sq += @as(f64, d) * @as(f64, d);
+                ref_sq += @as(f64, rv) * @as(f64, rv);
+            }
+            const rel = if (ref_sq > 0.0) @sqrt(diff_sq / ref_sq) else @sqrt(diff_sq);
+            return .{ .max_abs = max_abs, .rel_l2 = rel, .ref_non_finite = ref_non_finite, .non_finite = non_finite };
+        }
+
+        fn median5(vals: [5]f64) f64 {
+            var s = vals;
+            std.mem.sort(f64, &s, {}, std.sort.asc(f64));
+            return s[2];
+        }
+    };
+
+    // Allocate 5 independent Q4-G64 DFlash2 layers (exact Qwen4-35B-A3B-Dflash2 geometry = 118 MB Q4).
+    var layers: [NUM_LAYERS]qwen4.drafter_dflash2.DFlash2LayerWeights = undefined;
+    var k_rings: [NUM_LAYERS]qs.Tensor = undefined;
+    var v_rings: [NUM_LAYERS]qs.Tensor = undefined;
+    const conv_base = try w_arena.allocTensor(&.{ 2, 2, H }, .bfloat16);
+    fillBf16(conv_base.hostSlice(u16).?, 0xC001, 0.05);
+    const conv_proj_w = try w_arena.allocTensor(&.{ 64, H }, .bfloat16);
+    fillBf16(conv_proj_w.hostSlice(u16).?, 0xC002, 0.02);
+    const ln_w = try w_arena.allocTensor(&.{H}, .bfloat16);
+    for (ln_w.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(1.0);
+    const qk_norm_w = try w_arena.allocTensor(&.{128}, .bfloat16);
+    for (qk_norm_w.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(1.0);
+
+    for (0..NUM_LAYERS) |li| {
+        const sbase: u64 = 0xD4F00000 + @as(u64, li) * 16;
+        layers[li] = .{
+            .input_layernorm = ln_w,
+            .post_attention_layernorm = ln_w,
+            .qkv_proj = try Q4Helper.makeQ4(&w_arena, QKV_N, H, sbase + 1),
+            .kv_proj = try Q4Helper.makeQ4(&w_arena, 512, H, sbase + 2),
+            .o_proj = try Q4Helper.makeQ4(&w_arena, H, H, sbase + 3),
+            .q_norm = qk_norm_w,
+            .k_norm = qk_norm_w,
+            .attention_conv = .{ .base_kernel = conv_base, .kernel_projection = .{ .bf16 = conv_proj_w } },
+            .gate_up_proj = try Q4Helper.makeQ4(&w_arena, GU_N, H, sbase + 4),
+            .mlp_down = try Q4Helper.makeQ4(&w_arena, H, INTER, sbase + 5),
+            .mlp_conv = .{ .base_kernel = conv_base, .kernel_projection = .{ .bf16 = conv_proj_w } },
+        };
+        k_rings[li] = try w_arena.allocTensor(&.{ 2, @intCast(RING_CAP), 128 }, .bfloat16);
+        v_rings[li] = try w_arena.allocTensor(&.{ 2, @intCast(RING_CAP), 128 }, .bfloat16);
+        fillBf16(k_rings[li].hostSlice(u16).?, sbase + 6, 0.05);
+        fillBf16(v_rings[li].hostSlice(u16).?, sbase + 7, 0.05);
+    }
+
+    const embed_w = try w_arena.allocTensor(&.{ VOCAB, H }, .bfloat16);
+    fillBf16(embed_w.hostSlice(u16).?, 0xE8B1, 0.08);
+    const trunk_weights: qwen4.model_weights.LoadedQwen4Weights = .{
+        .allocator = alloc,
+        .prefix = "model",
+        .active_route = .hint8,
+        .embed_tokens = embed_w,
+        .lm_head = .{ .bf16 = embed_w },
+        .final_mixer = undefined,
+        .layers = &.{},
+    };
+    const df2_cfg: qwen4.drafter_dflash2.DFlash2Config = .{
+        .hidden_size = @intCast(H),
+        .vocab_size = @intCast(VOCAB),
+        .num_hidden_layers = NUM_LAYERS,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 128,
+        .intermediate_size = @intCast(INTER),
+        .sliding_window = RING_CAP,
+        .block_size = 8,
+        .mask_token_id = 17,
+        .num_target_layers = 5,
+        .conv_kernel_size = 2,
+        .conv_group_size = 16,
+    };
+    const df2_w: qwen4.drafter_dflash2.DFlash2Weights = .{
+        .allocator = alloc,
+        .config = df2_cfg,
+        .quantized_q4 = true,
+        .fc = layers[0].o_proj,
+        .hidden_norm = ln_w,
+        .norm = ln_w,
+        .layers = &layers,
+        .selector = null,
+    };
+
+    // Part A: All 20 5-layer DFlash2 Q4-G64 linears in 1 CB across M in {1, 4, 7, 8, 16}.
+    // Verifies M=1 stays 0-ULP identical on q4_row_inv, and measures M=4, 7, 8, 16 parity + GPU ms.
+    std.debug.print("\n=== DFLASH2 20x Q4-G64 LINEARS (5 layers = 118 MB Q4): q4_row_inv vs qs.ops.q4G64Gemm(.mlx) ===\n", .{});
+    for ([_]i32{ 1, 4, 7, 8, 16 }) |m_rows| {
+        try sc_arena.reset();
+        const x_h = try sc_arena.allocTensor(&.{ m_rows, H }, .bfloat16);
+        const x_i = try sc_arena.allocTensor(&.{ m_rows, INTER }, .bfloat16);
+        fillBf16(x_h.hostSlice(u16).?, 0xA100 + @as(u64, @intCast(m_rows)), 0.15);
+        fillBf16(x_i.hostSlice(u16).?, 0xA200 + @as(u64, @intCast(m_rows)), 0.15);
+        const y_qkv = try sc_arena.allocTensor(&.{ m_rows, QKV_N }, .bfloat16);
+        const y_o = try sc_arena.allocTensor(&.{ m_rows, H }, .bfloat16);
+        const y_gu = try sc_arena.allocTensor(&.{ m_rows, GU_N }, .bfloat16);
+        const y_dn = try sc_arena.allocTensor(&.{ m_rows, H }, .bfloat16);
+
+        const ref_dn = try alloc.alloc(u16, @intCast(m_rows * H));
+        defer alloc.free(ref_dn);
+        const got_dn = try alloc.alloc(u16, @intCast(m_rows * H));
+        defer alloc.free(got_dn);
+
+        var old_ms: [5]f64 = undefined;
+        var new_ms: [5]f64 = undefined;
+        for ([_]bool{ true, false }) |force_old| {
+            for (0..7) |rep| {
+                var cb = try ctx.beginCommandBuffer(false);
+                errdefer cb.release();
+                var enc = try cb.beginComputeConcurrent();
+                var ac: qwen4.linear_dispatch.ActCache = .{};
+                const lsc: qwen4.linear_dispatch.LinearScratch = .{ .q4_force_row_inv = force_old };
+                for (layers) |lw| {
+                    try qwen4.linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x_h, lw.qkv_proj, y_qkv, &ac, lsc);
+                    try qwen4.linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x_h, lw.o_proj, y_o, &ac, lsc);
+                    try qwen4.linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x_h, lw.gate_up_proj, y_gu, &ac, lsc);
+                    try qwen4.linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x_i, lw.mlp_down, y_dn, &ac, lsc);
+                    enc.memoryBarrierBuffers();
+                }
+                enc.end();
+                const tm = try cb.commitAndWait();
+                if (rep >= 2) {
+                    if (force_old) old_ms[rep - 2] = tm.elapsedMs() else new_ms[rep - 2] = tm.elapsedMs();
+                }
+            }
+            if (force_old) @memcpy(ref_dn, y_dn.hostSlice(u16).?) else @memcpy(got_dn, y_dn.hostSlice(u16).?);
+        }
+
+        const cmp = Q4Helper.compareBf16(ref_dn, got_dn);
+        try std.testing.expectEqual(@as(usize, 0), cmp.non_finite);
+        if (m_rows == 1) {
+            try std.testing.expectEqualSlices(u16, ref_dn, got_dn);
+        } else {
+            try std.testing.expect(cmp.max_abs <= 0.125 and cmp.rel_l2 < 1e-2);
+        }
+        const o_med = Q4Helper.median5(old_ms);
+        const n_med = Q4Helper.median5(new_ms);
+        std.debug.print(
+            "  [20x_q4_linears] M={d:2}: old(q4_row_inv)={d:.3} ms | new(q4G64Gemm.mlx)={d:.3} ms | speedup={d:.2}x | max_abs={d:.5} rel_l2={d:.6}\n",
+            .{ m_rows, o_med, n_med, if (n_med > 0.0) o_med / n_med else 0.0, cmp.max_abs, cmp.rel_l2 },
+        );
+    }
+
+    // Part B: Complete 5-layer DFlash2 `encodeDraftHidden` (embed + RMSNorm + DynConv + QkvNormRope +
+    // Split-K Attn @ ctx=1024 + SwiGLU + 20x Q4-G64 linears) across M in {4, 7, 8}.
+    std.debug.print("=== DFLASH2 FULL 5-LAYER encodeDraftHidden (ctx=1024): q4_row_inv vs qs.ops.q4G64Gemm(.mlx) ===\n", .{});
+    for ([_]u32{ 4, 7, 8 }) |q_len| {
+        const q_i32: i32 = @intCast(q_len);
+        const slot: qwen4.drafter_dflash2.DFlash2SlotState = .{
+            .k_rings = &k_rings,
+            .v_rings = &v_rings,
+            .prefill_taps = &.{},
+            .ring_cap = RING_CAP,
+            .sliding_window = RING_CAP,
+            .head = 0,
+            .ctx_len = CTX_LEN,
+            .base_pos = 0,
+        };
+        const attn_plan = try qwen4.drafter_dflash2.planDraftAttn(&slot, CTX_LEN, q_len, RING_CAP);
+
+        try sc_arena.reset();
+        const draft_ids = try sc_arena.allocTensor(&.{q_i32}, .int32);
+        draft_ids.hostSlice(i32).?[0] = 42;
+        for (1..q_len) |di| draft_ids.hostSlice(i32).?[di] = 17;
+        const q_pos = try sc_arena.allocTensor(&.{1}, .int32);
+        q_pos.hostSlice(i32).?[0] = @intCast(CTX_LEN);
+        const meta_t = try sc_arena.allocTensor(&.{5}, .int32);
+        for (0..5) |mi| meta_t.hostSlice(i32).?[mi] = attn_plan.meta[mi];
+        const normed_out = try sc_arena.allocTensor(&.{ q_i32, H }, .bfloat16);
+        const sc_base_off = sc_arena.offset;
+
+        const n_out_elems: usize = @intCast((q_len - 1) * @as(u32, @intCast(H)));
+        const ref_h = try alloc.alloc(u16, n_out_elems);
+        defer alloc.free(ref_h);
+        const got_h = try alloc.alloc(u16, n_out_elems);
+        defer alloc.free(got_h);
+
+        var old_ms: [5]f64 = undefined;
+        var new_ms: [5]f64 = undefined;
+        for ([_]bool{ true, false }) |force_old| {
+            for (0..7) |rep| {
+                sc_arena.offset = sc_base_off;
+                var sc_cur = qwen4.drafter_dflash2.ScratchCursor.fromArena(&sc_arena);
+                var cb = try ctx.beginCommandBuffer(false);
+                errdefer cb.release();
+                var enc = try cb.beginComputeConcurrent();
+                _ = try qwen4.drafter_dflash2.encodeDraftHiddenWithQ4Mode(
+                    ctx.dev,
+                    &ctx.pipelines,
+                    &enc,
+                    &sc_cur,
+                    q_pos,
+                    meta_t,
+                    attn_plan,
+                    &trunk_weights,
+                    &df2_w,
+                    &slot,
+                    draft_ids,
+                    q_len,
+                    normed_out,
+                    force_old,
+                );
+                enc.end();
+                const tm = try cb.commitAndWait();
+                if (rep >= 2) {
+                    if (force_old) old_ms[rep - 2] = tm.elapsedMs() else new_ms[rep - 2] = tm.elapsedMs();
+                }
+            }
+            const dst = if (force_old) ref_h else got_h;
+            @memcpy(dst, normed_out.hostSlice(u16).?[@intCast(H) .. @intCast(q_len * @as(u32, @intCast(H)))]);
+        }
+
+        const cmp = Q4Helper.compareBf16(ref_h, got_h);
+        const o_med = Q4Helper.median5(old_ms);
+        const n_med = Q4Helper.median5(new_ms);
+        std.debug.print(
+            "  [draft_5l_step]  M={d:2}: old(q4_row_inv)={d:.3} ms (nf={d}) | new(q4G64Gemm.mlx)={d:.3} ms (nf={d}) | speedup={d:.2}x | max_abs={d:.5} rel_l2={d:.6}\n",
+            .{ q_len, o_med, cmp.ref_non_finite, n_med, cmp.non_finite, if (n_med > 0.0) o_med / n_med else 0.0, cmp.max_abs, cmp.rel_l2 },
+        );
+        try std.testing.expectEqual(@as(usize, 0), cmp.ref_non_finite);
+        try std.testing.expectEqual(@as(usize, 0), cmp.non_finite);
+        try std.testing.expect(cmp.rel_l2 < 5e-2);
+    }
+
+    const rt_after = ctx.dev.runtimeCompileCount();
+    try std.testing.expectEqual(rt_before, rt_after);
+    std.debug.print("[dflash2-q4-qmm] PASS (M=1 bit-exact, M=4/7/8/16 parity + timing OK, rt_jit=0)\n", .{});
+}

@@ -1042,6 +1042,42 @@ pub fn encodeDraftHidden(
     q_len: u32,
     normed_out: qs.Tensor,
 ) DFlash2Error!qs.Tensor {
+    return encodeDraftHiddenWithQ4Mode(
+        dev,
+        pcache,
+        enc,
+        sc,
+        host_q_pos,
+        host_attn_meta,
+        attn_plan,
+        weights,
+        w,
+        slot,
+        draft_ids_gpu,
+        q_len,
+        normed_out,
+        false,
+    );
+}
+
+/// Same as `encodeDraftHidden`, with a test/benchmark-only `force_q4_row_inv` flag for controlled
+/// A/B parity & GPU timing of `q4_row_inv` vs `qs.ops.q4G64Gemm(..., .mlx)` across `q_len = 2..8`.
+pub fn encodeDraftHiddenWithQ4Mode(
+    dev: qs.Device,
+    pcache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    sc: *ScratchCursor,
+    host_q_pos: qs.Tensor,
+    host_attn_meta: qs.Tensor,
+    attn_plan: DraftAttnPlan,
+    weights: *const model_weights.LoadedQwen4Weights,
+    w: *const DFlash2Weights,
+    slot: *const DFlash2SlotState,
+    draft_ids_gpu: qs.Tensor,
+    q_len: u32,
+    normed_out: qs.Tensor,
+    force_q4_row_inv: bool,
+) DFlash2Error!qs.Tensor {
     const cfg = &w.config;
     if (cfg.hidden_size != 2048 or cfg.num_attention_heads != 16 or
         cfg.num_key_value_heads != 2 or cfg.head_dim != 128 or
@@ -1092,12 +1128,14 @@ pub fn encodeDraftHidden(
         .rot_bf16 = try sc.allocTensor(&.{ m, h }, .bfloat16),
         .quant_i8 = try sc.allocTensor(&.{ m, h }, .int8),
         .quant_s = try sc.allocTensor(&.{ @divExact(h, 256), m }, .float32),
-    } else .{};
+        .q4_force_row_inv = force_q4_row_inv,
+    } else .{ .q4_force_row_inv = force_q4_row_inv };
     const lin_sc_i: linear_dispatch.LinearScratch = if (w.layers[0].mlp_down == .hint8) .{
         .rot_bf16 = try sc.allocTensor(&.{ m, inter }, .bfloat16),
         .quant_i8 = try sc.allocTensor(&.{ m, inter }, .int8),
         .quant_s = try sc.allocTensor(&.{ @divExact(inter, 256), m }, .float32),
-    } else .{};
+        .q4_force_row_inv = force_q4_row_inv,
+    } else .{ .q4_force_row_inv = force_q4_row_inv };
 
     // Resolve all AOT-compiled `turbonax_dflash2` PSOs once before the 5-layer loop.
     const qkv_rope_pso = try pcache.getOrCompileBundle(dev, turbonax_dflash2.qkv_norm_rope_bundle);

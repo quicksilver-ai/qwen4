@@ -29,6 +29,7 @@ const config = @import("../config.zig");
 const route = @import("../route.zig");
 const mw = @import("metal_weights.zig");
 const model_weights = @import("model_weights.zig");
+const linear_dispatch = @import("linear_dispatch.zig");
 const forward_plan = @import("../routes/forward_plan.zig");
 const forward_dataflow = @import("../routes/forward_dataflow.zig");
 const telemetry_mod = @import("call_telemetry.zig");
@@ -2043,6 +2044,36 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                         };
                         df2_enc.end();
                         _ = try df2_cb.commitAndWait();
+                    }
+                }
+
+                // 4. Explicitly capture `qs.ops.q4G64Gemm(..., .mlx)` across `M in {1, 2, 3, 4, 7, 8, 16}`
+                //    over all DFlash2 Q4-G64 shapes so `qs_q4_g64_mlx_qmv_nax` (M=4..16) and
+                //    `qs_q4_g64_mlx_qmv_wide` (M=2..3) are AOT-captured into `qwen4_served.metallib` (`rt_jit == 0`).
+                {
+                    const q4_weights = [_]model_weights.LinearTensor{
+                        df2_q4_layer.kv_proj,
+                        df2_q4_layer.qkv_proj,
+                        df2_q4_layer.o_proj,
+                        df2_q4_layer.gate_up_proj,
+                        df2_q4_layer.mlp_down,
+                        df2_w_q4.fc,
+                    };
+                    for ([_]i32{ 1, 2, 3, 4, 7, 8, 16 }) |m_cap| {
+                        try sc_arena.reset();
+                        var df2_q4_cb = try ctx.beginCommandBuffer(false);
+                        errdefer df2_q4_cb.release();
+                        var df2_q4_enc = try df2_q4_cb.beginComputeConcurrent();
+                        for (q4_weights) |w_q4| {
+                            const n_i: i32 = w_q4.q4_g64.w_q.shape[0];
+                            const k_i: i32 = w_q4.q4_g64.w_q.shape[1] * 8;
+                            const x_t = try sc_arena.allocTensor(&.{ m_cap, k_i }, .bfloat16);
+                            const y_t = try sc_arena.allocTensor(&.{ m_cap, n_i }, .bfloat16);
+                            var ac_q4: linear_dispatch.ActCache = .{};
+                            try linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &df2_q4_enc, x_t, w_q4, y_t, &ac_q4, .{});
+                        }
+                        df2_q4_enc.end();
+                        _ = try df2_q4_cb.commitAndWait();
                     }
                 }
             }

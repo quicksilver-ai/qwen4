@@ -42,6 +42,8 @@ pub const LinearScratch = struct {
     /// Optional scratch `[M, K]` int8 + `[K/256, M]` f32 for on-demand H256 rotation+quant (`M >= 13`).
     quant_i8: ?qs.Tensor = null,
     quant_s: ?qs.Tensor = null,
+    /// Test/benchmark-only flag to force `q4_row_inv` on `M = 2..16` for controlled A/B parity & timing.
+    q4_force_row_inv: bool = false,
 };
 
 /// Encodes `y_out = x @ weight^T` (`[M, K] -> [M, N]`) into `enc` without committing or draining.
@@ -64,7 +66,7 @@ pub fn encodeLinear(
             try qs.ops.bf16GemmNt(dev, cache, enc, x, w, y_out, .mlx);
         },
         .q4_g64 => |q4| {
-            if (m <= 16) {
+            if (m == 1) {
                 _ = try turbonax.nax_bf16.q4_row_inv.encode(dev, cache, enc, .{
                     .x_in = x,
                     .w_q = q4.w_q,
@@ -72,6 +74,36 @@ pub fn encodeLinear(
                     .biases = q4.biases,
                     .y_out = y_out,
                 });
+            } else if (m <= 16) {
+                const m_u32: u32 = @intCast(m);
+                const n_u32: u32 = @intCast(q4.w_q.shape[0]);
+                const k_u32: u32 = @intCast(@as(u64, @intCast(q4.w_q.shape[1])) * 8);
+                const can_mlx_qmm = !scratch.q4_force_row_inv and
+                    x.dtype == .bfloat16 and y_out.dtype == .bfloat16 and
+                    q4.scales.dtype == .bfloat16 and q4.biases.dtype == .bfloat16 and
+                    qs.mlx_nax_qmm.scratchBytesNeeded(
+                        dev,
+                        m_u32,
+                        n_u32,
+                        k_u32,
+                        4,
+                        x.byteOffset(),
+                        q4.w_q.byteOffset(),
+                        q4.scales.byteOffset(),
+                    ) == 0;
+                if (can_mlx_qmm) {
+                    // Row-reusing MLX Q4-G64 GEMM (`affine_qmv_nax` for M=4..16, N>=512, K>=1024;
+                    // `qmv_wide` for M=2..3) — loads weights ONCE across all M rows instead of M times.
+                    try qs.ops.q4G64Gemm(dev, cache, enc, x, q4.w_q, q4.scales, q4.biases, y_out, .mlx);
+                } else {
+                    _ = try turbonax.nax_bf16.q4_row_inv.encode(dev, cache, enc, .{
+                        .x_in = x,
+                        .w_q = q4.w_q,
+                        .scales = q4.scales,
+                        .biases = q4.biases,
+                        .y_out = y_out,
+                    });
+                }
             } else {
                 _ = try turbonax.nax_bf16.dispatch.encode(
                     dev,
