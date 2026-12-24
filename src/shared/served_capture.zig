@@ -922,7 +922,10 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .ple_format = .hint4xl_g16_m8,
             .ple_k4 = true,
             .ple_emb_dim = 1024,
-            .ms = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16, 32, 62, 64, 65, 512, 1024, 2048, 4096 },
+            // Include M=4160 (>4096) alongside 512..4096 so BOTH `encodeMoeCoopStage1Hint4lB256`
+            // (inline 4-bit, M=512..4096) AND `encodeMoeCoopStage1DirectB256` (unpacked INT8, M>4096)
+            // + `Stage2 DET5 BM=64` are AOT-captured into `qwen4_served.metallib` (`rt_jit == 0`).
+            .ms = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16, 32, 62, 64, 65, 512, 1024, 2048, 4096, 4160 },
             .kv_positions = hint8_kv_positions,
         },
         // Served PLE K=4/D=3 with emb=2048 AND deferred_write=false (`ple_on_l0=true` -> captures L753 + 10240x2048):
@@ -957,7 +960,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .ple_format = .hint4xl_g16_m8,
             .ple_k4 = true,
             .ple_emb_dim = 1024,
-            .ms = &.{ 1, 16, 32, 62, 64 },
+            .ms = &.{ 1, 16, 32, 62, 64, 512 },
             .kv_positions = &.{0},
         },
         // Unjoined fallback paths (`joined=false`, `.bf16` PLE) so synthetic/test fixtures also hit 0 JIT:
@@ -994,7 +997,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         },
     };
 
-    var tok_buf: [4096]u32 = undefined;
+    var tok_buf: [4160]u32 = undefined;
     for (&tok_buf, 0..) |*t, i| t.* = @intCast((i * 17 + 3) % 1024);
 
     for (variants) |v| {
@@ -2154,4 +2157,19 @@ pub fn warmServedPipelines(
     }
     try driveAllServedRegimes(allocator, &mc.ctx, active_route);
     return state.warm_count;
+}
+
+test "served_capture: captures both inline 4-bit (512..4096) and unpacked INT8 (>4096) Coop Stage-1 kernels" {
+    if (comptime builtin.os.tag != .macos) return;
+    const alloc = std.testing.allocator;
+    var captured = try collectServedKernels(alloc);
+    defer freeCaptured(alloc, &captured);
+    var saw_inline_h4l = false;
+    var saw_direct_i8 = false;
+    for (captured.items) |it| {
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_moe_coop_stage1_direct_b256_hint4l_bf16")) saw_inline_h4l = true;
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_moe_coop_stage1_direct_b256_bf16")) saw_direct_i8 = true;
+    }
+    try std.testing.expect(saw_inline_h4l);
+    try std.testing.expect(saw_direct_i8);
 }

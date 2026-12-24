@@ -688,6 +688,31 @@ pub fn configuredUnpackMinM() u32 {
     return std.fmt.parseInt(u32, s, 10) catch HINT4L_UNPACK_MIN_M;
 }
 
+/// Maximum token count for bit-identical inline 4-bit HINT4L-G16 Coop Stage-1 (`turbonax` #67 `f1`,
+/// `512..4096`), eliminating the 512 MiB/layer transient `gate_up` unpack pass while keeping
+/// `dn` unpack overlapped with Stage 1 and existing Stage-2 DET5 0-ULP bit-identical.
+pub const HINT4L_INLINE_S1_MAX_M: u32 = turbonax_nax_int8.STAGE1_HINT4L_DOMAIN.max_m;
+
+pub fn configuredInlineS1MaxM() u32 {
+    const raw = std.c.getenv("MLX_SERVE_QWEN4_H4L_INLINE_S1_MAX_M") orelse return HINT4L_INLINE_S1_MAX_M;
+    const s = std.mem.sliceTo(raw, 0);
+    if (s.len == 0) return HINT4L_INLINE_S1_MAX_M;
+    const parsed = std.fmt.parseInt(u32, s, 10) catch return HINT4L_INLINE_S1_MAX_M;
+    return @min(parsed, turbonax_nax_int8.STAGE1_HINT4L_DOMAIN.max_m);
+}
+
+pub fn shouldUseInlineHint4lStage1(m_u32: u32, cfg: config.Config, inline_max_m: u32) bool {
+    const dom = turbonax_nax_int8.STAGE1_HINT4L_DOMAIN;
+    const eff_max = @min(inline_max_m, dom.max_m);
+    return m_u32 >= dom.min_m and
+        m_u32 <= eff_max and
+        cfg.hidden_size == dom.k_dim and
+        cfg.moe_intermediate_size == dom.inter and
+        cfg.num_experts_per_tok == 8 and
+        cfg.num_experts >= dom.min_e and
+        cfg.num_experts <= dom.max_e;
+}
+
 fn hasCoopB256Moe(active_route: route.ActiveRoute, tokens_in_step: u32, cfg: config.Config) bool {
     return active_route == .hint8 and
         tokens_in_step > turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
@@ -3766,12 +3791,17 @@ pub fn encodeForwardStepIntoEncoder(
         // Determine whether this layer uses transient per-layer HINT4L -> INT8 unpack
         // (`M >= HINT4L_UNPACK_MIN_M=512`), hoisted before Attention/GDN so split-2 `gu0`
         // unpack overlaps `o_proj` (+0 GiB, bit-identical) fail-closed.
+        // For `M in 512..configuredInlineS1MaxM()` (default `4096`), bit-identical inline 4-bit
+        // Coop Stage-1 (`turbonax#67`) reads packed 4-bit `gu_w/gu_m` directly with ZERO `gu`
+        // unpack dispatches while keeping `dn` unpack overlapped with Stage 1 + Stage-2 DET5.
         const unpack_min_m = configuredUnpackMinM();
+        const inline_s1_eligible = shouldUseInlineHint4lStage1(m_u32, cfg, configuredInlineS1MaxM());
         const transient_h4l = switch (lw.moe.experts) {
             .hint4l => |e| if ((e.gu_w_i8 == null or e.dn_w_i8 == null) and
                 m_u32 >= unpack_min_m and
                 e.gu_s_enb != null and e.dn_s_enb != null and
-                sc.moe_h4l_gu_i8 != null and sc.moe_h4l_dn_i8 != null and
+                sc.moe_h4l_dn_i8 != null and
+                ((inline_s1_eligible and e.gu_w_i8 == null) or sc.moe_h4l_gu_i8 != null) and
                 sc.coop_tiles != null and hasCoopB256Moe(active_route, m_u32, cfg) and
                 r_scores.dtype == .bfloat16 and r_sg.dtype == .bfloat16 and
                 lin_sc_h.quant_i8 != null and lin_sc_h.quant_s != null)
@@ -3780,8 +3810,15 @@ pub fn encodeForwardStepIntoEncoder(
                 null,
             else => null,
         };
+        const use_inline_h4l_s1 = if (transient_h4l) |e|
+            (e.gu_w_i8 == null and inline_s1_eligible)
+        else
+            false;
         const gu_unpack_opt: ?OverlapHint4lUnpack = if (transient_h4l) |e|
-            .{ .w_pack = e.gu_w, .m_scales = e.gu_m, .q_out = sc.moe_h4l_gu_i8.? }
+            if (!use_inline_h4l_s1 and e.gu_w_i8 == null and sc.moe_h4l_gu_i8 != null)
+                .{ .w_pack = e.gu_w, .m_scales = e.gu_m, .q_out = sc.moe_h4l_gu_i8.? }
+            else
+                null
         else
             null;
         var gu_half0_unpacked = false;
@@ -5770,7 +5807,7 @@ pub fn encodeForwardStepIntoEncoder(
             telemetry.record(.moe_stage2);
         } else {
         // Check if this layer can execute the fused `#45`/`#52`/`#50` Coop B256 prefill MoE path.
-        const coop_weights: ?struct { w_gu: qs.Tensor, ws_gu: qs.Tensor, w_dn: qs.Tensor, ws_dn: qs.Tensor } = if (sc.coop_tiles != null and
+        const coop_weights: ?struct { w_gu: ?qs.Tensor, ws_gu: qs.Tensor, w_dn: qs.Tensor, ws_dn: qs.Tensor } = if (sc.coop_tiles != null and
             hasCoopB256Moe(active_route, m_u32, cfg) and
             r_scores.dtype == .bfloat16 and r_sg.dtype == .bfloat16 and
             lin_sc_h.quant_i8 != null and lin_sc_h.quant_s != null)
@@ -5788,7 +5825,7 @@ pub fn encodeForwardStepIntoEncoder(
                     }
                     if (transient_h4l != null) {
                         break :blk_cw .{
-                            .w_gu = sc.moe_h4l_gu_i8.?,
+                            .w_gu = if (use_inline_h4l_s1) null else sc.moe_h4l_gu_i8.?,
                             .ws_gu = e.gu_s_enb.?,
                             .w_dn = sc.moe_h4l_dn_i8.?,
                             .ws_dn = e.dn_s_enb.?,
@@ -5872,18 +5909,33 @@ pub fn encodeForwardStepIntoEncoder(
                 try linear_dispatch.encodeLinear(dev, pcache, enc, sh_act.?, lw.moe.shared_down, sh_down, &sh_cache, lin_sc_sh);
             }
 
-            _ = try turbonax_nax_int8.encodeMoeCoopStage1DirectB256(dev, pcache, enc, .{
-                .xq = xq,
-                .w_gu = cw.w_gu,
-                .xs = xs,
-                .ws_gu = cw.ws_gu,
-                .tiles = tiles_2d,
-                .tcount = tcount,
-                .rmap = rmap,
-                .act_sw = moe_mid,
-            });
+            if (use_inline_h4l_s1) {
+                const e = transient_h4l.?;
+                _ = try turbonax_nax_int8.encodeMoeCoopStage1Hint4lB256(dev, pcache, enc, .{
+                    .xq = xq,
+                    .w_gu_pack = e.gu_w,
+                    .ms_gu = e.gu_m,
+                    .xs = xs,
+                    .ws_gu = e.gu_s_enb.?,
+                    .tiles = tiles_2d,
+                    .tcount = tcount,
+                    .rmap = rmap,
+                    .act_sw = moe_mid,
+                });
+            } else {
+                _ = try turbonax_nax_int8.encodeMoeCoopStage1DirectB256(dev, pcache, enc, .{
+                    .xq = xq,
+                    .w_gu = cw.w_gu.?,
+                    .xs = xs,
+                    .ws_gu = cw.ws_gu,
+                    .tiles = tiles_2d,
+                    .tcount = tcount,
+                    .rmap = rmap,
+                    .act_sw = moe_mid,
+                });
+            }
             if (transient_h4l) |e| {
-                // Overlap HINT4L down_proj unpack (256 MiB) with Coop Stage 1 (disjoint from w_gu).
+                // Overlap HINT4L down_proj unpack (256 MiB) with Coop Stage 1 (disjoint from w_gu / w_gu_pack).
                 try encodeHint4lUnpackFull(dev, pcache, enc, .{
                     .w_pack = e.dn_w,
                     .m_scales = e.dn_m,
@@ -6729,6 +6781,37 @@ test "forward_dataflow: o_proj unpack overlap (Step A, +0 GiB) BufferPlan non-al
         try testing.expect(gu_off >= att_q_end);
         try testing.expect(gu_off >= att_s_end);
     }
+}
+
+test "forward_dataflow: shouldUseInlineHint4lStage1 bounds (512..4096)" {
+    const testing = std.testing;
+    const cfg: config.Config = .{
+        .vocab_size = 248320,
+        .hidden_size = 2048,
+        .num_hidden_layers = 40,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .full_attention_interval = 4,
+        .hc_count = 4,
+        .hc_lowrank = 256,
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+    };
+    try testing.expect(!shouldUseInlineHint4lStage1(511, cfg, HINT4L_INLINE_S1_MAX_M));
+    try testing.expect(shouldUseInlineHint4lStage1(512, cfg, HINT4L_INLINE_S1_MAX_M));
+    try testing.expect(shouldUseInlineHint4lStage1(1004, cfg, HINT4L_INLINE_S1_MAX_M));
+    try testing.expect(shouldUseInlineHint4lStage1(2048, cfg, HINT4L_INLINE_S1_MAX_M));
+    try testing.expect(shouldUseInlineHint4lStage1(4096, cfg, HINT4L_INLINE_S1_MAX_M));
+    try testing.expect(!shouldUseInlineHint4lStage1(4097, cfg, HINT4L_INLINE_S1_MAX_M));
+    try testing.expect(!shouldUseInlineHint4lStage1(17725, cfg, HINT4L_INLINE_S1_MAX_M));
+    // Override cap clamps cleanly and 0 disables inline Stage 1.
+    try testing.expect(!shouldUseInlineHint4lStage1(512, cfg, 0));
+    try testing.expect(shouldUseInlineHint4lStage1(3072, cfg, 3072));
+    try testing.expect(!shouldUseInlineHint4lStage1(4096, cfg, 3072));
+    try testing.expect(!shouldUseInlineHint4lStage1(4097, cfg, 8192));
 }
 
 test "forward_dataflow: compiles cleanly against quicksilver ops, turbonax, and qwen4_model" {
