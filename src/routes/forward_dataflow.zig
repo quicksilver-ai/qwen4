@@ -6394,11 +6394,13 @@ pub fn encodeForwardStepIntoEncoder(
         deferred_write = true;
         telemetry.record(.hc_mix);
 
-        // Stage 3 async CB pipelining on single-token decode (flushing L0 + every 3 layers -> 15 CBs/tok)
-        // so the GPU starts executing early layers while the CPU finishes encoding remaining layers.
+        // Async CB pipelining:
+        // - M=1 decode: Stage 3 (L0 + every 3 layers -> 15 CBs/tok).
+        // - Prefill (M>=64, >=8L): 2-CB encoding overlap (flush after L3 so GPU starts Layer 0
+        //   while CPU encodes Layers 4..39 concurrently; 0-ULP bit-exact, 0 drains, 0 extra RAM).
         if (step_opt) |stp| {
             if (ctx_opt) |ctx_p| {
-                if (m_u32 == 1 and weights.layers.len >= 8 and (li == 0 or ((li % 3) == 0 and li + 1 < weights.layers.len))) {
+                if (shouldFlushLayerAsync(regime, m_u32, weights.layers.len, li)) {
                     try stp.flushAsync(ctx_p);
                 }
             }
@@ -6613,6 +6615,19 @@ pub const TopKOutSpec = struct {
     out_vals: []f32,
     out_ids: []i32,
 };
+
+/// Returns true if layer `li` should flush the active CommandBuffer asynchronously to overlap
+/// CPU command encoding of remaining layers behind GPU execution (0-ULP bit-exact, 0 drains).
+pub fn shouldFlushLayerAsync(regime: forward_plan.ExecRegime, m_u32: u32, num_layers: usize, li: usize) bool {
+    if (num_layers < 8 or li + 1 >= num_layers) return false;
+    if (m_u32 == 1) {
+        return li == 0 or (li % 3) == 0;
+    }
+    if (regime == .prefill and m_u32 >= 64) {
+        return li == 3;
+    }
+    return false;
+}
 
 pub fn executeForwardStep(
     ctx: *qs.Context,
@@ -7141,6 +7156,36 @@ test "forward_dataflow: shouldUseInlineHint4lStage1/2 bounds (S1 512..4608, S2 5
     try testing.expectEqual(turbonax_nax_int8.moe_coop_b256.Stage2BmVariant.bm32, selectInlineHint4lStage2Variant(1004));
     try testing.expectEqual(turbonax_nax_int8.moe_coop_b256.Stage2BmVariant.bm64, selectInlineHint4lStage2Variant(1005));
     try testing.expectEqual(turbonax_nax_int8.moe_coop_b256.Stage2BmVariant.bm64, selectInlineHint4lStage2Variant(7168));
+}
+
+test "forward_dataflow: shouldFlushLayerAsync covers M=1 decode pipelining and 2-CB prefill encoding overlap" {
+    const testing = std.testing;
+    // Tiny test models (< 8 layers) stay strictly 1-CB.
+    try testing.expect(!shouldFlushLayerAsync(.decode_batch, 1, 4, 0));
+    try testing.expect(!shouldFlushLayerAsync(.prefill, 17724, 4, 3));
+
+    // Real 40-layer M=1 decode: L0 + multiples of 3 (< 39) -> 13 flushes (14 CBs/tok).
+    var dec_flushes: usize = 0;
+    for (0..40) |li| {
+        if (shouldFlushLayerAsync(.decode_batch, 1, 40, li)) dec_flushes += 1;
+    }
+    try testing.expectEqual(@as(usize, 13), dec_flushes);
+
+    // Real 40-layer prefill (M >= 64): single flush after L3 -> 2 CBs total.
+    for ([_]u32{ 64, 130, 562, 1779, 3401, 17724 }) |m| {
+        var pf_flushes: usize = 0;
+        for (0..40) |li| {
+            const f = shouldFlushLayerAsync(.prefill, m, 40, li);
+            try testing.expectEqual(li == 3, f);
+            if (f) pf_flushes += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), pf_flushes);
+    }
+
+    // Small prefill (M < 64) and tree_verify stay strictly 1-CB.
+    try testing.expect(!shouldFlushLayerAsync(.prefill, 32, 40, 3));
+    try testing.expect(!shouldFlushLayerAsync(.tree_verify, 8, 40, 3));
+    try testing.expect(!shouldFlushLayerAsync(.decode_batch, 8, 40, 3));
 }
 
 test "forward_dataflow: compiles cleanly against quicksilver ops, turbonax, and qwen4_model" {
