@@ -336,8 +336,7 @@ pub const HC_DEC_MAX_M: u32 = 64;
 
 /// Optional HINT4L gate_up unpack (`[E, N, K]` int8) overlapped in two halves (`0..E/2`, `E/2..E`)
 /// with `encodeHcPrefillDown` (Wave 1) and `encodeHcUpMixPrefillFromH` (Wave 3) inside `HC_MLP`.
-/// Caller guarantees `q_out.byteOffset() >= sc.hc_phase_end` (or `< sc.persistent_end`) so `PHASE_HC`
-/// and `q_out` are strictly disjoint.
+/// Caller guarantees `q_out.byteOffset() >= sc.hc_phase_end` so `PHASE_HC` and `q_out` are strictly disjoint.
 pub const OverlapHint4lUnpack = struct {
     w_pack: qs.Tensor,
     m_scales: qs.Tensor,
@@ -649,7 +648,6 @@ pub const StepScratchSpec = struct {
     ple_ngram_size: u32,
     emit_logits: bool,
     fast_caps: FastWeightCaps = .{},
-    unpack_schedule: ?UnpackOverlapSchedule = null,
 };
 
 fn alignUp4096(v: u64) u64 {
@@ -688,30 +686,6 @@ pub fn configuredUnpackMinM() u32 {
     const s = std.mem.sliceTo(raw, 0);
     if (s.len == 0) return HINT4L_UNPACK_MIN_M;
     return std.fmt.parseInt(u32, s, 10) catch HINT4L_UNPACK_MIN_M;
-}
-
-/// Transient per-layer HINT4L -> INT8 unpack overlap schedule (`MLX_SERVE_QWEN4_UNPACK_SCHEDULE`):
-/// - `.hc_mlp`   : legacy overlap (gu0/gu1 on HC_MLP Wave 1/3, dn on MoE Stage 1; +0 GiB)
-/// - `.oproj`    : Step A (+0 GiB): move gu0 onto compute-bound `o_proj` (GDN & Full-Attn),
-///                 gu1 stays on HC_MLP Wave 3, dn stays on MoE Stage 1.
-/// - `.attn_gdn` : Step B (+0.75 GiB `PHASE_PERSISTENT` unpack slabs, statically disjoint from
-///                 all layer phases): overlap gu0/gu1/dn onto compute-bound/low-BW attention & GDN
-///                 waves (`qsa_prefill`/`qkvi_proj`/`o_proj` on Full-Attn; `in_proj_qkvz`/
-///                 `gdn_wy_state_out`/`o_proj` on GDN), leaving `HC_MLP` & `MoE Stage 1` clean.
-pub const UnpackOverlapSchedule = enum {
-    hc_mlp,
-    oproj,
-    attn_gdn,
-};
-
-pub fn configuredUnpackSchedule() UnpackOverlapSchedule {
-    const raw = std.c.getenv("MLX_SERVE_QWEN4_UNPACK_SCHEDULE") orelse return .oproj;
-    const s = std.mem.trim(u8, std.mem.sliceTo(raw, 0), " \t\r\n");
-    if (s.len == 0) return .oproj;
-    if (std.ascii.eqlIgnoreCase(s, "hc_mlp") or std.ascii.eqlIgnoreCase(s, "legacy")) return .hc_mlp;
-    if (std.ascii.eqlIgnoreCase(s, "oproj") or std.ascii.eqlIgnoreCase(s, "a")) return .oproj;
-    if (std.ascii.eqlIgnoreCase(s, "attn_gdn") or std.ascii.eqlIgnoreCase(s, "b")) return .attn_gdn;
-    return .oproj;
 }
 
 fn hasCoopB256Moe(active_route: route.ActiveRoute, tokens_in_step: u32, cfg: config.Config) bool {
@@ -1629,15 +1603,11 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const coop_tg_base = plan.addInPhase("coop_tg_base", &.{@intCast(turbonax_nax_int8.prefill_route_sort.B256_NTG * turbonax_nax_int8.prefill_route_sort.E_DIM)}, .uint32, has_coop_multi, PHASE_MOE) catch unreachable;
     const coop_sg_off = plan.addInPhase("coop_sg_off", &.{@intCast(turbonax_nax_int8.prefill_route_sort.B256_NTG * turbonax_nax_int8.prefill_route_sort.B256_NSG * turbonax_nax_int8.prefill_route_sort.E_DIM)}, .uint32, has_coop_multi, PHASE_MOE) catch unreachable;
     const need_transient_h4l = has_coop and spec.fast_caps.transient_hint4l_unpack;
-    const unpack_sched = spec.unpack_schedule orelse configuredUnpackSchedule();
-    const unpack_phase: u8 = if (unpack_sched == .attn_gdn) PHASE_PERSISTENT else PHASE_MOE;
-    // In `.hc_mlp`/`.oproj` (`unpack_phase == PHASE_MOE`), placing `moe_h4l_dn_i8` (256 MiB) +
-    // `det5_*` + `sh_*` BEFORE `moe_h4l_gu_i8` (512 MiB) guarantees `moe_h4l_gu_i8.byteOffset()`
-    // sits strictly past both `hc_phase_end` (~42 MiB) and `lin_gdn`/`lin_attn` (~77 MiB), allowing
-    // split-2 `gu0` unpack to overlap `o_proj` (Step A) or `HC_MLP` with 0 extra scratch bytes.
-    // In `.attn_gdn` (Step B), both slabs live in `PHASE_PERSISTENT` (+0.75 GiB), statically
-    // disjoint from every layer phase so all 3 unpacks can overlap Attention/GDN waves.
-    const moe_h4l_dn_i8 = plan.addInPhase("moe_h4l_dn_i8", &.{ @intCast(spec.cfg.num_experts), h, i_moe }, .int8, need_transient_h4l, unpack_phase) catch unreachable;
+    // Placing `moe_h4l_dn_i8` (256 MiB) + `det5_*` + `sh_*` BEFORE `moe_h4l_gu_i8` (512 MiB) inside
+    // `PHASE_MOE` guarantees `moe_h4l_gu_i8.byteOffset()` sits strictly past both `hc_phase_end`
+    // (~42 MiB) and `lin_gdn`/`lin_attn` (~77 MiB), allowing split-2 `gu0` unpack to overlap `o_proj`
+    // and `gu1` to overlap `HC_MLP` Wave 3 with +0 bytes of extra scratch.
+    const moe_h4l_dn_i8 = plan.addInPhase("moe_h4l_dn_i8", &.{ @intCast(spec.cfg.num_experts), h, i_moe }, .int8, need_transient_h4l, PHASE_MOE) catch unreachable;
     const det5_ovf_idx = plan.addInPhase("det5_ovf_idx", &.{@intCast(turbonax_nax_int8.moe_det5_finalize.DET5_MAX_OVF)}, .uint32, has_coop, PHASE_MOE) catch unreachable;
     const det5_ovf_val = plan.addInPhase("det5_ovf_val", &.{@intCast(turbonax_nax_int8.moe_det5_finalize.DET5_MAX_OVF)}, .int32, has_coop, PHASE_MOE) catch unreachable;
     const det5_ovf_cnt = plan.addInPhase("det5_ovf_cnt", &.{1}, .uint32, has_coop, PHASE_MOE) catch unreachable;
@@ -1652,7 +1622,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const sg_sig_bf16 = plan.addInPhase("sg_sig_bf16", &.{m}, .bfloat16, need_legacy_moe, PHASE_MOE) catch unreachable;
     const sg_sig_f32 = plan.addInPhase("sg_sig_f32", &.{m}, .float32, need_legacy_moe, PHASE_MOE) catch unreachable;
     const sh_gated = plan.addInPhase("sh_gated", &.{ m, h }, .bfloat16, need_legacy_moe, PHASE_MOE) catch unreachable;
-    const moe_h4l_gu_i8 = plan.addInPhase("moe_h4l_gu_i8", &.{ @intCast(spec.cfg.num_experts), i_moe * 2, h }, .int8, need_transient_h4l, unpack_phase) catch unreachable;
+    const moe_h4l_gu_i8 = plan.addInPhase("moe_h4l_gu_i8", &.{ @intCast(spec.cfg.num_experts), i_moe * 2, h }, .int8, need_transient_h4l, PHASE_MOE) catch unreachable;
 
     // ── PHASE_LM_HEAD (6): Q2-G64 LM-Head + Top-16 HINT8 Rerank (V1 greedy verify) ──
     const has_q2_lm_head = spec.emit_logits and
@@ -2843,7 +2813,6 @@ pub const PreparedForwardStep = struct {
     tree_qsa_tail_len: u32 = 0,
     tree_qsa_n_new: u32 = 0,
     tree_dense_mask: ?qs.Tensor = null,
-    unpack_schedule: UnpackOverlapSchedule = .oproj,
 };
 
 /// Metadata returned by `encodeForwardStepIntoEncoder` so callers (`executeForwardStep` or
@@ -2984,7 +2953,6 @@ pub fn prepareForwardStepTree(
     const ple_ngram_sz_u32: u32 = if (ple_ngram) |nh| @max(nh.ngram_size, 2) else @max(cfg.ple.ngram_size, 2);
 
     // ── Single-owner scratch allocation via `quickweights.BufferPlan` ────────
-    const unpack_sched = configuredUnpackSchedule();
     const step_scratch_plan = buildScratchBufferPlan(.{
         .cfg = cfg,
         .active_route = active_route,
@@ -3002,7 +2970,6 @@ pub fn prepareForwardStepTree(
         .ple_ngram_size = ple_ngram_sz_u32,
         .emit_logits = emit_logits,
         .fast_caps = FastWeightCaps.fromWeights(weights, dev.info.supportsNax()),
-        .unpack_schedule = unpack_sched,
     });
     const sc = try step_scratch_plan.allocTensors(scratch);
 
@@ -3240,7 +3207,6 @@ pub fn prepareForwardStepTree(
         .tree_qsa_tail_len = tree_qsa_tail_len,
         .tree_qsa_n_new = tree_qsa_n_new,
         .tree_dense_mask = tree_dense_mask,
-        .unpack_schedule = unpack_sched,
     };
 }
 
@@ -3798,9 +3764,8 @@ pub fn encodeForwardStepIntoEncoder(
         }
 
         // Determine whether this layer uses transient per-layer HINT4L -> INT8 unpack
-        // (`M >= HINT4L_UNPACK_MIN_M=512`), hoisted before Attention/GDN so compute-bound/low-BW
-        // waves can overlap unpacks (`Step A: .oproj` / `Step B: .attn_gdn`) fail-closed.
-        const unpack_sched = prep.unpack_schedule;
+        // (`M >= HINT4L_UNPACK_MIN_M=512`), hoisted before Attention/GDN so split-2 `gu0`
+        // unpack overlaps `o_proj` (+0 GiB, bit-identical) fail-closed.
         const unpack_min_m = configuredUnpackMinM();
         const transient_h4l = switch (lw.moe.experts) {
             .hint4l => |e| if ((e.gu_w_i8 == null or e.dn_w_i8 == null) and
@@ -3819,21 +3784,8 @@ pub fn encodeForwardStepIntoEncoder(
             .{ .w_pack = e.gu_w, .m_scales = e.gu_m, .q_out = sc.moe_h4l_gu_i8.? }
         else
             null;
-        const dn_unpack_opt: ?OverlapHint4lUnpack = if (transient_h4l) |e|
-            .{ .w_pack = e.dn_w, .m_scales = e.dn_m, .q_out = sc.moe_h4l_dn_i8.? }
-        else
-            null;
-        const gu_persistent_disjoint = if (gu_unpack_opt) |gu|
-            (gu.q_out.byteOffset() + gu.q_out.nbytes() <= sc.persistent_end)
-        else
-            false;
-        const dn_persistent_disjoint = if (dn_unpack_opt) |dn|
-            (dn.q_out.byteOffset() + dn.q_out.nbytes() <= sc.persistent_end)
-        else
-            false;
         var gu_half0_unpacked = false;
         var gu_half1_unpacked = false;
-        var dn_unpacked = false;
 
         // 2. Attention (GDN or Full-Attn + QSA)
         var attn_cache: linear_dispatch.ActCache = .{};
@@ -3963,12 +3915,6 @@ pub fn encodeForwardStepIntoEncoder(
                 } else {
                     try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, g.in_proj_ab.?, gdn_ab.?, &attn_cache, lin_sc_h);
                 }
-                if (unpack_sched == .attn_gdn and gu_persistent_disjoint and !gu_half0_unpacked) {
-                    if (gu_unpack_opt) |gu| if (canSplitHint4lHalf(gu.w_pack, gu.m_scales)) {
-                        try encodeHint4lUnpackHalf(dev, pcache, enc, gu, 0);
-                        gu_half0_unpacked = true;
-                    };
-                }
                 enc.memoryBarrierBuffers();
 
                 const qkvz_3d = try viewAs(gdn_qkvz.?, &.{ 1, m, 12288 }, .bfloat16);
@@ -4019,12 +3965,6 @@ pub fn encodeForwardStepIntoEncoder(
                     .y = gdn_y,
                     .state_out = state_out_dst,
                 });
-                if (unpack_sched == .attn_gdn and gu_persistent_disjoint and !gu_half1_unpacked) {
-                    if (gu_unpack_opt) |gu| if (canSplitHint4lHalf(gu.w_pack, gu.m_scales)) {
-                        try encodeHint4lUnpackHalf(dev, pcache, enc, gu, 1);
-                        gu_half1_unpacked = true;
-                    };
-                }
                 telemetry.record(.gdn_step);
                 enc.memoryBarrierBuffers();
 
@@ -4066,7 +4006,7 @@ pub fn encodeForwardStepIntoEncoder(
                             .i8_b256f = .{ .w_q = g.out_proj.hint8.w_q, .w_s = g.out_proj.hint8.w_s },
                         }, .none, br_out);
                     }
-                    if (unpack_sched == .oproj and !gu_half0_unpacked) {
+                    if (!gu_half0_unpacked) {
                         if (gu_unpack_opt) |gu| if (canSplitHint4lHalf(gu.w_pack, gu.m_scales) and
                             gu.q_out.byteOffset() >= sc.hc_phase_end and
                             tensorsDisjoint(gu.q_out, yq) and
@@ -4076,11 +4016,6 @@ pub fn encodeForwardStepIntoEncoder(
                             try encodeHint4lUnpackHalf(dev, pcache, enc, gu, 0);
                             gu_half0_unpacked = true;
                         };
-                    } else if (unpack_sched == .attn_gdn and dn_persistent_disjoint and !dn_unpacked) {
-                        if (dn_unpack_opt) |dn| {
-                            try encodeHint4lUnpackFull(dev, pcache, enc, dn);
-                            dn_unpacked = true;
-                        }
                     }
                 } else {
                     enc.memoryBarrierBuffers();
@@ -4830,12 +4765,6 @@ pub fn encodeForwardStepIntoEncoder(
                 // Fuses Q/K norm+RoPE + direct KV cache write + Q INT8 quantization in 1 dispatch!
                 const qkvi_buf = sc.attn_qkvi.?;
                 try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.joined_qkvi.?, qkvi_buf, &attn_cache, lin_sc_h);
-                if (unpack_sched == .attn_gdn and gu_persistent_disjoint and !gu_half0_unpacked) {
-                    if (gu_unpack_opt) |gu| if (canSplitHint4lHalf(gu.w_pack, gu.m_scales)) {
-                        try encodeHint4lUnpackHalf(dev, pcache, enc, gu, 0);
-                        gu_half0_unpacked = true;
-                    };
-                }
                 enc.memoryBarrierBuffers();
                 _ = try turbonax_qsa.encodeAttnPrefillQkvPrepQuant(dev, pcache, enc, .{
                     .q_proj = qkvi_buf,
@@ -4871,12 +4800,6 @@ pub fn encodeForwardStepIntoEncoder(
                 if (use_joined_qkvi) {
                     const qkvi_buf = sc.attn_qkvi.?;
                     try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.joined_qkvi.?, qkvi_buf, &attn_cache, lin_sc_h);
-                    if (unpack_sched == .attn_gdn and gu_persistent_disjoint and !gu_half0_unpacked) {
-                        if (gu_unpack_opt) |gu| if (canSplitHint4lHalf(gu.w_pack, gu.m_scales)) {
-                            try encodeHint4lUnpackHalf(dev, pcache, enc, gu, 0);
-                            gu_half0_unpacked = true;
-                        };
-                    }
                     enc.memoryBarrierBuffers();
                     _ = try qwen4_model.dispatch.encodeQkviSplit(dev, pcache, enc, .{
                         .qkvi = qkvi_buf,
@@ -5123,20 +5046,6 @@ pub fn encodeForwardStepIntoEncoder(
                             .k_len = total_kv_u32,
                             .scale = sdpa_scale,
                         });
-                        if (unpack_sched == .attn_gdn) {
-                            if (gu_persistent_disjoint and !gu_half1_unpacked) {
-                                if (gu_unpack_opt) |gu| if (canSplitHint4lHalf(gu.w_pack, gu.m_scales)) {
-                                    try encodeHint4lUnpackHalf(dev, pcache, enc, gu, 1);
-                                    gu_half1_unpacked = true;
-                                };
-                            }
-                            if (dn_persistent_disjoint and !dn_unpacked) {
-                                if (dn_unpack_opt) |dn| {
-                                    try encodeHint4lUnpackFull(dev, pcache, enc, dn);
-                                    dn_unpacked = true;
-                                }
-                            }
-                        }
                     } else {
                         const dec_plan = try turbonax_qsa.QsaDecodeSplitPlan.init(total_kv_u32, 512, 4);
                         const pacc_act = try viewAs(qsa_pacc, &.{ 16, @intCast(dec_plan.n_splits), 256 }, .float32);
@@ -5246,12 +5155,6 @@ pub fn encodeForwardStepIntoEncoder(
                     true,
                     .mlx,
                 );
-                if (unpack_sched == .attn_gdn and gu_persistent_disjoint and !gu_half1_unpacked) {
-                    if (gu_unpack_opt) |gu| if (canSplitHint4lHalf(gu.w_pack, gu.m_scales)) {
-                        try encodeHint4lUnpackHalf(dev, pcache, enc, gu, 1);
-                        gu_half1_unpacked = true;
-                    };
-                }
             } else {
                 try qs.ops.sdpa(
                     dev,
@@ -5315,7 +5218,7 @@ pub fn encodeForwardStepIntoEncoder(
                     .y = br_out,
                     .schedule = .auto,
                 });
-                if (unpack_sched == .oproj and !gu_half0_unpacked) {
+                if (!gu_half0_unpacked) {
                     if (gu_unpack_opt) |gu| if (canSplitHint4lHalf(gu.w_pack, gu.m_scales) and
                         gu.q_out.byteOffset() >= sc.hc_phase_end and
                         tensorsDisjoint(gu.q_out, xq_o) and
@@ -5325,11 +5228,6 @@ pub fn encodeForwardStepIntoEncoder(
                         try encodeHint4lUnpackHalf(dev, pcache, enc, gu, 0);
                         gu_half0_unpacked = true;
                     };
-                } else if (unpack_sched == .attn_gdn and dn_persistent_disjoint and !dn_unpacked) {
-                    if (dn_unpack_opt) |dn| {
-                        try encodeHint4lUnpackFull(dev, pcache, enc, dn);
-                        dn_unpacked = true;
-                    }
                 }
             } else {
                 // Generic fallback (`routes/oq4e` or non-16x256 synthetic geometry).
@@ -5372,8 +5270,7 @@ pub fn encodeForwardStepIntoEncoder(
         }
 
         const hc_overlap_gu: ?OverlapHint4lUnpack = if (gu_unpack_opt) |gu|
-            if ((!gu_half0_unpacked or !gu_half1_unpacked) and
-                (gu_persistent_disjoint or gu.q_out.byteOffset() >= sc.hc_phase_end))
+            if ((!gu_half0_unpacked or !gu_half1_unpacked) and gu.q_out.byteOffset() >= sc.hc_phase_end)
                 .{
                     .w_pack = gu.w_pack,
                     .m_scales = gu.m_scales,
@@ -5985,12 +5882,13 @@ pub fn encodeForwardStepIntoEncoder(
                 .rmap = rmap,
                 .act_sw = moe_mid,
             });
-            if (dn_unpack_opt) |dn| {
-                if (!dn_unpacked) {
-                    // Fallback/Step-A/legacy overlap: HINT4L down_proj unpack (256 MiB) with Coop Stage 1.
-                    try encodeHint4lUnpackFull(dev, pcache, enc, dn);
-                    dn_unpacked = true;
-                }
+            if (transient_h4l) |e| {
+                // Overlap HINT4L down_proj unpack (256 MiB) with Coop Stage 1 (disjoint from w_gu).
+                try encodeHint4lUnpackFull(dev, pcache, enc, .{
+                    .w_pack = e.dn_w,
+                    .m_scales = e.dn_m,
+                    .q_out = sc.moe_h4l_dn_i8.?,
+                });
             }
             telemetry.record(.moe_stage1);
             enc.memoryBarrierBuffers();
@@ -6741,7 +6639,7 @@ test "forward_dataflow: fallback debug mode (strict fails closed, warn logs once
     try guardSlowFallback(.moe_m1_generic, real_cfg, null, 1, .hint8, "hint8");
 }
 
-test "forward_dataflow: unpack overlap schedules (hc_mlp vs oproj +0 GiB vs attn_gdn +0.75 GiB) BufferPlan non-aliasing" {
+test "forward_dataflow: o_proj unpack overlap (Step A, +0 GiB) BufferPlan non-aliasing" {
     const testing = std.testing;
     const cfg: config.Config = .{
         .vocab_size = 248320,
@@ -6765,7 +6663,7 @@ test "forward_dataflow: unpack overlap schedules (hc_mlp vs oproj +0 GiB vs attn
 
     const test_ms = [_]u32{ 512, 1024, 4096, 17725, 18432 };
     for (test_ms) |m_val| {
-        const base_spec: StepScratchSpec = .{
+        const sp = buildScratchBufferPlan(.{
             .cfg = cfg,
             .active_route = .hint8,
             .regime = .prefill,
@@ -6782,26 +6680,11 @@ test "forward_dataflow: unpack overlap schedules (hc_mlp vs oproj +0 GiB vs attn
             .ple_ngram_size = 5,
             .emit_logits = true,
             .fast_caps = caps,
-            .unpack_schedule = .hc_mlp,
-        };
-        var oproj_spec = base_spec;
-        oproj_spec.unpack_schedule = .oproj;
-        var attn_spec = base_spec;
-        attn_spec.unpack_schedule = .attn_gdn;
+        });
 
-        const sp_base = buildScratchBufferPlan(base_spec);
-        const sp_a = buildScratchBufferPlan(oproj_spec);
-        const sp_b = buildScratchBufferPlan(attn_spec);
-
-        const bytes_base = sp_base.plan.exactBytes(4096);
-        const bytes_a = sp_a.plan.exactBytes(4096);
-        const bytes_b = sp_b.plan.exactBytes(4096);
-
-        // Step A (`.oproj`) MUST add literally 0 bytes of scratch memory!
-        try testing.expectEqual(bytes_base, bytes_a);
-        // Step B (`.attn_gdn`) MUST add at most 768 MiB (+0.75 GiB) of scratch memory!
-        try testing.expect(bytes_b >= bytes_base);
-        try testing.expect(bytes_b - bytes_base <= 768 * 1024 * 1024 + 8192);
+        // Both unpack slabs stay in PHASE_MOE (+0 extra scratch bytes).
+        try testing.expectEqual(@as(u8, PHASE_MOE), sp.plan.slots[sp.moe_h4l_gu_i8].phase);
+        try testing.expectEqual(@as(u8, PHASE_MOE), sp.plan.slots[sp.moe_h4l_dn_i8].phase);
 
         // Simulate `allocAll` offsets at 4096-byte alignment to prove exact byte-range disjointness.
         const simOffsets = struct {
@@ -6832,31 +6715,19 @@ test "forward_dataflow: unpack overlap schedules (hc_mlp vs oproj +0 GiB vs attn
             }
         }.compute;
 
-        // Prove Step A `.oproj` non-aliasing: `moe_h4l_gu_i8` offset sits strictly past
-        // `hc_phase_end`, `lin_gdn.{quant_i8, quant_s}`, and `lin_attn.{quant_i8, quant_s}`!
-        const a_layout = simOffsets(&sp_a.plan);
-        const a_gu_off = a_layout.offsets[sp_a.moe_h4l_gu_i8];
-        try testing.expect(a_gu_off >= a_layout.phase_ends[PHASE_HC]);
-        const gdn_q_end = a_layout.offsets[sp_a.lin_gdn.q] + sp_a.plan.slots[sp_a.lin_gdn.q].elemBytes();
-        const gdn_s_end = a_layout.offsets[sp_a.lin_gdn.s] + sp_a.plan.slots[sp_a.lin_gdn.s].elemBytes();
-        const att_q_end = a_layout.offsets[sp_a.lin_attn.q] + sp_a.plan.slots[sp_a.lin_attn.q].elemBytes();
-        const att_s_end = a_layout.offsets[sp_a.lin_attn.s] + sp_a.plan.slots[sp_a.lin_attn.s].elemBytes();
-        try testing.expect(a_gu_off >= gdn_q_end);
-        try testing.expect(a_gu_off >= gdn_s_end);
-        try testing.expect(a_gu_off >= att_q_end);
-        try testing.expect(a_gu_off >= att_s_end);
-
-        // Prove Step B `.attn_gdn` static disjointness: BOTH `moe_h4l_gu_i8` AND `moe_h4l_dn_i8`
-        // live strictly `< persistent_end`, while every phase buffer is `>= persistent_end`!
-        const b_layout = simOffsets(&sp_b.plan);
-        const b_pers_end = b_layout.phase_ends[PHASE_PERSISTENT];
-        try testing.expectEqual(@as(u8, PHASE_PERSISTENT), sp_b.plan.slots[sp_b.moe_h4l_gu_i8].phase);
-        try testing.expectEqual(@as(u8, PHASE_PERSISTENT), sp_b.plan.slots[sp_b.moe_h4l_dn_i8].phase);
-        try testing.expect(b_layout.offsets[sp_b.moe_h4l_gu_i8] + sp_b.plan.slots[sp_b.moe_h4l_gu_i8].elemBytes() <= b_pers_end);
-        try testing.expect(b_layout.offsets[sp_b.moe_h4l_dn_i8] + sp_b.plan.slots[sp_b.moe_h4l_dn_i8].elemBytes() <= b_pers_end);
-        try testing.expect(b_layout.offsets[sp_b.gdn_qkvz] >= b_pers_end);
-        try testing.expect(b_layout.offsets[sp_b.attn_qkvi] >= b_pers_end);
-        try testing.expect(b_layout.offsets[sp_b.moe_mid] >= b_pers_end);
+        // Prove Step A non-aliasing: `moe_h4l_gu_i8` offset sits strictly past
+        // `hc_phase_end`, `lin_gdn.{q, s}`, and `lin_attn.{q, s}`.
+        const layout = simOffsets(&sp.plan);
+        const gu_off = layout.offsets[sp.moe_h4l_gu_i8];
+        try testing.expect(gu_off >= layout.phase_ends[PHASE_HC]);
+        const gdn_q_end = layout.offsets[sp.lin_gdn.q] + sp.plan.slots[sp.lin_gdn.q].elemBytes();
+        const gdn_s_end = layout.offsets[sp.lin_gdn.s] + sp.plan.slots[sp.lin_gdn.s].elemBytes();
+        const att_q_end = layout.offsets[sp.lin_attn.q] + sp.plan.slots[sp.lin_attn.q].elemBytes();
+        const att_s_end = layout.offsets[sp.lin_attn.s] + sp.plan.slots[sp.lin_attn.s].elemBytes();
+        try testing.expect(gu_off >= gdn_q_end);
+        try testing.expect(gu_off >= gdn_s_end);
+        try testing.expect(gu_off >= att_q_end);
+        try testing.expect(gu_off >= att_s_end);
     }
 }
 
