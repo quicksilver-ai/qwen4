@@ -18,6 +18,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const qs = @import("quicksilver");
+const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const turbonax_hc = @import("turbonax_hc");
 const turbonax_gdn = @import("turbonax_gdn");
 const turbonax_quant = @import("turbonax_quant");
@@ -648,6 +649,94 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         });
         enc.end();
         _ = try cb.commitAndWait();
+
+        // Capture Q2-G64 LM-Head + Top-16 HINT8 Rerank (D2 + V1):
+        //   - `hint8_to_q2_g64`
+        //   - `quant_hint8_rot_f16` (K=2048) & `qwen4_int8_h256_rot_f16` (non-2048 fallback)
+        //   - `q2_g64_gemv_top32_bm{1,2,3}_lse0_f16`
+        //   - `q2_g64_nax_smallm_lse0_f16` (`M=4, 8`)
+        //   - `q2_top32_rerank_blk_nolse_k16_f16`
+        var q2_arena = try ctx.createArena(16 * 1024 * 1024);
+        defer q2_arena.deinit();
+        const q2_vocab: u32 = 2048;
+        const q2_k: u32 = 2048;
+        const q2_wq = try q2_arena.allocTensor(&.{ @intCast(q2_vocab), @intCast(q2_k) }, .int8);
+        const q2_ws = try q2_arena.allocTensor(&.{ @intCast(q2_k / 256), @intCast(q2_vocab) }, .float32);
+        const q2_wq2 = try q2_arena.allocTensor(&.{ @intCast(q2_vocab), @intCast(q2_k / 4) }, .uint8);
+        const q2_ws2 = try q2_arena.allocTensor(&.{ @intCast(q2_vocab), @intCast(q2_k / 64) }, .float16);
+        const q2_wb2 = try q2_arena.allocTensor(&.{ @intCast(q2_vocab), @intCast(q2_k / 64) }, .float16);
+        const q2_mask = try q2_arena.allocTensor(&.{1}, .uint8);
+        const q2_x_bf16 = try q2_arena.allocTensor(&.{ 8, @intCast(q2_k) }, .bfloat16);
+        const q2_x_f16 = try q2_arena.allocTensor(&.{ 8, @intCast(q2_k) }, .float16);
+        const q2_max_tgs: i32 = @intCast(turbonax_nax_int8.q2_lm_head.numTgsForNaxSmallM(q2_vocab));
+        const q2_ov = try q2_arena.allocTensor(&.{ 8, q2_max_tgs, 4 }, .float32);
+        const q2_oi = try q2_arena.allocTensor(&.{ 8, q2_max_tgs, 4 }, .int32);
+        const q2_pv = try q2_arena.allocTensor(&.{ 1, 64 }, .float32);
+        const q2_pi = try q2_arena.allocTensor(&.{ 1, 64 }, .int32);
+        const q2_ids = try q2_arena.allocTensor(&.{8}, .int32);
+        const q2_nf = try q2_arena.allocTensor(&.{1}, .uint32);
+        const lm_q2: model_weights.LmHeadQ2 = .{
+            .wq_q2 = q2_wq2,
+            .ws_q2 = q2_ws2,
+            .wb_q2 = q2_wb2,
+            .dummy_mask = q2_mask,
+            .vocab = q2_vocab,
+            .k_dim = q2_k,
+        };
+        var q2_cb = try ctx.beginCommandBuffer(false);
+        defer q2_cb.release();
+        var q2_enc = try q2_cb.beginComputeConcurrent();
+        const pso_h8_to_q2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_nax_int8.q2_lm_head.hint8_to_q2_bundle);
+        try turbonax_nax_int8.q2_lm_head.encodeHint8ToQ2WithPso(
+            &q2_enc,
+            pso_h8_to_q2,
+            .{ .n_rows = q2_vocab, .k_dim = q2_k },
+            q2_wq,
+            q2_ws,
+            q2_wq2,
+            q2_ws2,
+            q2_wb2,
+        );
+        // Also capture `qwen4_int8_h256_rot_f16` (for non-2048 K fallback).
+        {
+            var xv256 = try qs.Tensor.initContiguous(q2_x_bf16.mtlBuf(), q2_x_bf16.byteOffset(), q2_x_bf16.hostPtr(), &.{ 1, 256 }, .bfloat16);
+            xv256.owner = q2_x_bf16.owner;
+            var xf256 = try qs.Tensor.initContiguous(q2_x_f16.mtlBuf(), q2_x_f16.byteOffset(), q2_x_f16.hostPtr(), &.{ 1, 256 }, .float16);
+            xf256.owner = q2_x_f16.owner;
+            _ = try @import("turbonax").qwen4.int8.encodeH256Rot(ctx.dev, &ctx.pipelines, &q2_enc, .{
+                .x_in = xv256,
+                .x_rot_out = xf256,
+            });
+        }
+        q2_enc.memoryBarrierBuffers();
+        for ([_]i32{ 1, 2, 3, 4, 8 }) |cm| {
+            var xv = try qs.Tensor.initContiguous(q2_x_bf16.mtlBuf(), q2_x_bf16.byteOffset(), q2_x_bf16.hostPtr(), &.{ cm, @intCast(q2_k) }, .bfloat16);
+            xv.owner = q2_x_bf16.owner;
+            var xf = try qs.Tensor.initContiguous(q2_x_f16.mtlBuf(), q2_x_f16.byteOffset(), q2_x_f16.hostPtr(), &.{ cm, @intCast(q2_k) }, .float16);
+            xf.owner = q2_x_f16.owner;
+            var idv = try qs.Tensor.initContiguous(q2_ids.mtlBuf(), q2_ids.byteOffset(), q2_ids.hostPtr(), &.{cm}, .int32);
+            idv.owner = q2_ids.owner;
+            try forward_dataflow.encodeQ2LmHeadGreedyArgmax(
+                ctx.dev,
+                &ctx.pipelines,
+                &q2_enc,
+                xv,
+                .{ .w_q = q2_wq, .w_s = q2_ws },
+                lm_q2,
+                idv,
+                q2_nf,
+                .{
+                    .x_rot_f16 = xf,
+                    .out_v = q2_ov,
+                    .out_i = q2_oi,
+                    .part_val = q2_pv,
+                    .part_idx = q2_pi,
+                },
+            );
+            q2_enc.memoryBarrierBuffers();
+        }
+        q2_enc.end();
+        _ = try q2_cb.commitAndWait();
     }
     // Load-time all-arena GPU page-table prefault (`encodeGpuPrefaultPages`, both routes).
     {

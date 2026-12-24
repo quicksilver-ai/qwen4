@@ -41,6 +41,7 @@ pub const DataflowError = qs.Error ||
     turbonax.nax_int8.moe_router.DispatchError ||
     turbonax.nax_int8.moe_det_i32.DispatchError ||
     turbonax_nax_int8.DispatchError ||
+    turbonax_nax_int8.q2_lm_head.Error ||
     turbonax.nax_bf16.sigtab_gates.DispatchError ||
     turbonax.attn.bf16.DispatchError ||
     turbonax.attn.int8.DispatchError ||
@@ -648,7 +649,7 @@ fn hasCoopB256Moe(active_route: route.ActiveRoute, tokens_in_step: u32, cfg: con
         cfg.num_experts_per_tok == turbonax_nax_int8.moe_coop_b256.TOPK;
 }
 
-const SCRATCH_PLAN_CAP: usize = 216;
+const SCRATCH_PLAN_CAP: usize = 224;
 
 const PHASE_PERSISTENT: u8 = 0;
 const PHASE_HC: u8 = 1;
@@ -656,6 +657,7 @@ const PHASE_GDN: u8 = 2;
 const PHASE_ATTN: u8 = 3;
 const PHASE_PLE: u8 = 4;
 const PHASE_MOE: u8 = 5;
+const PHASE_LM_HEAD: u8 = 6;
 
 const LinearScratchIds = struct {
     rot: usize,
@@ -828,6 +830,11 @@ pub const StepScratchTensors = struct {
     ple_gate_sum: ?qs.Tensor,
     ple_g_sig: ?qs.Tensor,
     logits_bf16: ?qs.Tensor,
+    q2_x_rot_f16: ?qs.Tensor,
+    q2_out_v: ?qs.Tensor,
+    q2_out_i: ?qs.Tensor,
+    q2_part_val: ?qs.Tensor,
+    q2_part_idx: ?qs.Tensor,
     mtp_tok_ids: qs.Tensor,
     mtp_qsa_offs: qs.Tensor,
     mtp_ones_lr: ?qs.Tensor,
@@ -990,6 +997,11 @@ pub const StepScratchPlan = struct {
     ple_gate_sum: usize,
     ple_g_sig: usize,
     logits_bf16: usize,
+    q2_x_rot_f16: usize,
+    q2_out_v: usize,
+    q2_out_i: usize,
+    q2_part_val: usize,
+    q2_part_idx: usize,
     mtp_tok_ids: usize,
     mtp_qsa_offs: usize,
     mtp_ones_lr: usize,
@@ -1196,6 +1208,11 @@ pub const StepScratchPlan = struct {
             .ple_gate_sum = slots[self.ple_gate_sum],
             .ple_g_sig = slots[self.ple_g_sig],
             .logits_bf16 = slots[self.logits_bf16],
+            .q2_x_rot_f16 = slots[self.q2_x_rot_f16],
+            .q2_out_v = slots[self.q2_out_v],
+            .q2_out_i = slots[self.q2_out_i],
+            .q2_part_val = slots[self.q2_part_val],
+            .q2_part_idx = slots[self.q2_part_idx],
             .mtp_tok_ids = slots[self.mtp_tok_ids].?,
             .mtp_qsa_offs = slots[self.mtp_qsa_offs].?,
             .mtp_ones_lr = slots[self.mtp_ones_lr],
@@ -1500,6 +1517,22 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const sh_gated = plan.addInPhase("sh_gated", &.{ m, h }, .bfloat16, need_legacy_moe, PHASE_MOE) catch unreachable;
     const moe_h4l_gu_i8 = plan.addInPhase("moe_h4l_gu_i8", &.{ @intCast(spec.cfg.num_experts), i_moe * 2, h }, .int8, need_transient_h4l, PHASE_MOE) catch unreachable;
 
+    // ── PHASE_LM_HEAD (6): Q2-G64 LM-Head + Top-16 HINT8 Rerank (V1 greedy verify) ──
+    const has_q2_lm_head = spec.emit_logits and
+        spec.active_route == .hint8 and
+        lm_rows >= 1 and lm_rows <= 16 and
+        spec.cfg.hidden_size >= 256 and spec.cfg.hidden_size % 256 == 0 and
+        turbonax_nax_int8.q2_lm_head.numTgsForGemv(spec.cfg.vocab_size) >= turbonax_nax_int8.q2_lm_head.MIN_NUM_TGS;
+    const q2_num_tgs: i32 = if (lm_rows <= 3 and spec.cfg.hidden_size <= 2048)
+        @intCast(turbonax_nax_int8.q2_lm_head.numTgsForGemv(spec.cfg.vocab_size))
+    else
+        @intCast(turbonax_nax_int8.q2_lm_head.numTgsForNaxSmallM(spec.cfg.vocab_size));
+    const q2_x_rot_f16 = plan.addInPhase("q2_x_rot_f16", &.{ lm_rows, h }, .float16, has_q2_lm_head, PHASE_LM_HEAD) catch unreachable;
+    const q2_out_v = plan.addInPhase("q2_out_v", &.{ lm_rows, q2_num_tgs, 4 }, .float32, has_q2_lm_head, PHASE_LM_HEAD) catch unreachable;
+    const q2_out_i = plan.addInPhase("q2_out_i", &.{ lm_rows, q2_num_tgs, 4 }, .int32, has_q2_lm_head, PHASE_LM_HEAD) catch unreachable;
+    const q2_part_val = plan.addInPhase("q2_part_val", &.{ 1, 64 }, .float32, has_q2_lm_head, PHASE_LM_HEAD) catch unreachable;
+    const q2_part_idx = plan.addInPhase("q2_part_idx", &.{ 1, 64 }, .int32, has_q2_lm_head, PHASE_LM_HEAD) catch unreachable;
+
     return .{
         .plan = plan,
         .m = m,
@@ -1656,6 +1689,11 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .ple_gate_sum = ple_gate_sum,
         .ple_g_sig = ple_g_sig,
         .logits_bf16 = logits_bf16,
+        .q2_x_rot_f16 = q2_x_rot_f16,
+        .q2_out_v = q2_out_v,
+        .q2_out_i = q2_out_i,
+        .q2_part_val = q2_part_val,
+        .q2_part_idx = q2_part_idx,
         .mtp_tok_ids = mtp_tok_ids,
         .mtp_qsa_offs = mtp_qsa_offs,
         .mtp_ones_lr = mtp_ones_lr,
@@ -2154,6 +2192,148 @@ fn encodeMoeM1Impl(
     }
 }
 
+/// Scratch buffers for `encodeQ2LmHeadGreedyArgmax` (allocated in `PHASE_LM_HEAD` or
+/// `drafter_mtp.ScratchCursor` — zero allocations inside open CommandBuffers).
+pub const Q2LmHeadScratch = struct {
+    /// `[m, k_dim]` float16, 16-byte aligned.
+    x_rot_f16: qs.Tensor,
+    /// `[m, num_tgs, 4]` float32, 4-byte aligned.
+    out_v: qs.Tensor,
+    /// `[m, num_tgs, 4]` int32, 4-byte aligned.
+    out_i: qs.Tensor,
+    /// `[>= 1, 64]` float32 — scratch for concurrent Stage-1 non-finite scan on `out_v`.
+    part_val: qs.Tensor,
+    /// `[>= 1, 64]` int32 — scratch for concurrent Stage-1 non-finite scan on `out_v`.
+    part_idx: qs.Tensor,
+};
+
+/// Shared zero-drain Q2-G64 LM-Head + Top-16 HINT8 Rerank greedy argmax (`D2 + V1`):
+/// Supports `m in 1..16`, `k_dim >= 256` (`k_dim % 256 == 0`), `numTgsForGemv(vocab) >= MIN_NUM_TGS`:
+///   1. Single-pass H=256 FWHT rotation directly into `x_rot_f16` (`quant_hint8_rot_f16` at `K=2048`,
+///      or `qwen4_int8_h256_rot_f16` for non-2048 `K`).
+///   2. Pass 1 (`lse=0`, `has_mask=false`):
+///      - `m <= 3` and `k_dim <= 2048`: `encodeQ2GemvTop32WithPso` (`BM=1..3`, `BN=128`)
+///      - `4 <= m <= 16` (or `k_dim > 2048`): `encodeQ2NaxSmallMWithPso` (`BN=64`)
+///   3. Pass 2 (`need_lse=false`, `topk=1`):
+///      - `encodeQ2RerankBlkWithPso` (`q2_rerank_blk_nolse_k16_bundle`) -> exact HINT8-reranked
+///        greedy argmax IDs written directly to `dst_top_ids [m]` `.int32` (must NOT alias inputs).
+///      - Concurrently in the same wave (zero critical-path latency): scans `out_v` via
+///        `qwen4_model.dispatch.encodeArgmaxFiniteF32Stage1` into `nonfinite_flag`.
+pub fn encodeQ2LmHeadGreedyArgmax(
+    dev: qs.Device,
+    pcache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    x_bf16: qs.Tensor,
+    lm_head_h8: @FieldType(model_weights.LinearTensor, "hint8"),
+    q2: model_weights.LmHeadQ2,
+    dst_top_ids: qs.Tensor,
+    nonfinite_flag: ?qs.Tensor,
+    sc: Q2LmHeadScratch,
+) DataflowError!void {
+    const q2m = turbonax_nax_int8.q2_lm_head;
+    if (x_bf16.ndim != 2 or x_bf16.dtype != .bfloat16) return error.InvalidShape;
+    const m_i32: i32 = x_bf16.shape[0];
+    if (m_i32 < 1 or m_i32 > 16) return error.InvalidShape;
+    const m_u32: u32 = @intCast(m_i32);
+    const k_u32: u32 = q2.k_dim;
+    const vocab: u32 = q2.vocab;
+    if (x_bf16.shape[1] != @as(i32, @intCast(k_u32)) or k_u32 < 256 or (k_u32 % 256) != 0) {
+        return error.InvalidShape;
+    }
+
+    const x_rot_f16 = try viewAs(sc.x_rot_f16, &.{ m_i32, @intCast(k_u32) }, .float16);
+    if (k_u32 == 2048 and turbonax_quant.hint8_rot.Domain.accepts(m_u32, k_u32)) {
+        _ = try turbonax_quant.encodeHint8Rot(dev, pcache, enc, .{
+            .x = x_bf16,
+            .x_rot = x_rot_f16,
+        });
+    } else {
+        _ = try turbonax.qwen4.int8.encodeH256Rot(dev, pcache, enc, .{
+            .x_in = x_bf16,
+            .x_rot_out = x_rot_f16,
+        });
+    }
+    enc.memoryBarrierBuffers();
+
+    const use_gemv = m_u32 <= 3 and k_u32 <= 2048;
+    const bn: u32 = if (use_gemv) 128 else 64;
+    const num_tgs: u32 = if (use_gemv) q2m.numTgsForGemv(vocab) else q2m.numTgsForNaxSmallM(vocab);
+    if (num_tgs < q2m.MIN_NUM_TGS) return error.InvalidShape;
+
+    const out_v = try viewAs(sc.out_v, &.{ m_i32, @intCast(num_tgs), 4 }, .float32);
+    const out_i = try viewAs(sc.out_i, &.{ m_i32, @intCast(num_tgs), 4 }, .int32);
+    const p1_spec: q2m.Q2Pass1Spec = .{
+        .m_rows = m_u32,
+        .k_dim = k_u32,
+        .n_tot = vocab,
+        .vocab = vocab,
+        .has_mask = false,
+        .need_lse = false,
+    };
+    if (use_gemv) {
+        const bundle = try q2m.q2GemvBundleFor(m_u32, false);
+        const pso = try pcache.getOrCompileBundle(dev, bundle);
+        try q2m.encodeQ2GemvTop32WithPso(enc, pso, p1_spec, x_rot_f16, q2.wq_q2, q2.ws_q2, q2.wb_q2, q2.dummy_mask, out_v, out_i, null, null);
+    } else {
+        const pso = try pcache.getOrCompileBundle(dev, q2m.q2_nax_smallm_lse0_bundle);
+        try q2m.encodeQ2NaxSmallMWithPso(enc, pso, p1_spec, x_rot_f16, q2.wq_q2, q2.ws_q2, q2.wb_q2, q2.dummy_mask, out_v, out_i, null, null);
+    }
+    enc.memoryBarrierBuffers();
+
+    // Pass 2: Top-16 HINT8 rerank -> exact greedy argmax token IDs into `dst_top_ids [m]`
+    const rerank_pso = try pcache.getOrCompileBundle(dev, q2m.q2_rerank_blk_nolse_k16_bundle);
+    try q2m.encodeQ2RerankBlkWithPso(
+        enc,
+        rerank_pso,
+        .{
+            .m_rows = m_u32,
+            .k_dim = k_u32,
+            .n_tot = vocab,
+            .vocab = vocab,
+            .num_tgs = num_tgs,
+            .topk = 1,
+            .need_lse = false,
+        },
+        x_rot_f16,
+        lm_head_h8.w_q,
+        lm_head_h8.w_s,
+        out_v,
+        out_i,
+        null,
+        null,
+        dst_top_ids,
+        null,
+    );
+
+    // Concurrently in the same wave (zero critical-path latency): scan `out_v` for NaN/Inf.
+    if (nonfinite_flag) |nf| {
+        const rem = vocab % bn;
+        if (rem == 0 or rem >= 4) {
+            const flat_elems: i32 = @intCast(@as(u64, m_u32) * @as(u64, num_tgs) * 4);
+            const out_v_flat = try viewAs(out_v, &.{ 1, flat_elems }, .float32);
+            _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32Stage1(dev, pcache, enc, .{
+                .logits = out_v_flat,
+                .part_val = sc.part_val,
+                .part_idx = sc.part_idx,
+                .nonfinite_flag = nf,
+            });
+        } else {
+            // Skip the `4 - rem` sentinel `-Inf` padding slots in the tail TG of each row.
+            const valid_per_row: i32 = @intCast((@as(u64, num_tgs) - 1) * 4 + rem);
+            const row_stride_b: usize = @as(usize, num_tgs) * 4 * 4;
+            for (0..m_u32) |r| {
+                const row_v = try viewAs(try out_v.advanceBytes(r * row_stride_b), &.{ 1, valid_per_row }, .float32);
+                _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32Stage1(dev, pcache, enc, .{
+                    .logits = row_v,
+                    .part_val = sc.part_val,
+                    .part_idx = sc.part_idx,
+                    .nonfinite_flag = nf,
+                });
+            }
+        }
+    }
+}
+
 /// Optional GPU-resident token IDs input for 1-CB chained speculative draft -> verify
 /// (`encodeForwardStepIntoEncoder` with zero CPU-side token readback between draft and verify).
 pub const DeviceVerifyInput = struct {
@@ -2161,6 +2341,13 @@ pub const DeviceVerifyInput = struct {
     ids_i32: qs.Tensor,
     /// Optional `[1, ngram_sz - 1] u32` host-staged prior tokens for `encodePleGatherDevice`.
     ple_prev_hist: ?qs.Tensor = null,
+    /// Optional `[m] i32` GPU output for V1 Q2-G64 + HINT8 top-16 rerank greedy LM-head.
+    /// When non-null and `weights.lm_head == .hint8` with `weights.lm_head_q2 != null` (`1 <= m <= 16`),
+    /// `encodeForwardStepIntoEncoder` writes exact HINT8-reranked greedy argmax IDs directly here
+    /// and skips full HINT8 `lm_head` + F32 cast.
+    q2_greedy_ids_out: ?qs.Tensor = null,
+    /// Optional `[>= 1] u32` monotone non-finite flag checked concurrently during V1 Q2 rerank.
+    q2_nonfinite_flag: ?qs.Tensor = null,
 };
 
 /// Pre-allocated and host-staged forward step scratch ready for zero-CPU-write encoding into
@@ -2197,6 +2384,7 @@ pub const EncodedForwardMeta = struct {
     pending_qsa_rem: [128]u32,
     full_idx: usize,
     lm_rows: i32,
+    used_q2_greedy_lm_head: bool = false,
 };
 
 /// Allocates `StepScratchPlan` tensors at the current `scratch.offset` (WITHOUT resetting
@@ -2861,7 +3049,7 @@ pub fn encodeForwardStepIntoEncoder(
             else
                 null;
             const use_gdn_1disp = has_tnx_gdn_dec_1disp and
-                (gdn_st_in.dtype == .float32 or gdn_st_in.dtype == .bfloat16) and
+                gdn_st_in.dtype == .bfloat16 and
                 gdn_qkvz != null and
                 g.in_proj_ab_t != null and g.in_proj_qkvz != null and
                 g.a_log_bf16 != null and
@@ -4904,6 +5092,7 @@ pub fn encodeForwardStepIntoEncoder(
     // 7. Final Hyper-Connection Mixer + LM Head (`emit_logits == true`)
     // For prefill (`m > 1`), slice only the final token row `m - 1` (`[1, hc, h]`) so we never waste
     // `M - 1` rows of `[vocab]` compute or scratch; decode/verify emits all `m` rows (`0..m-1`).
+    var used_q2_greedy_lm_head = false;
     if (emit_logits) {
         var h_final = h_cur;
         var h_final_nxt = h_nxt;
@@ -4967,19 +5156,56 @@ pub fn encodeForwardStepIntoEncoder(
                 try qs.ops.copyStrided(dev, pcache, enc, try viewAs(post_h, &.{ m, kh }, .bfloat16), try viewAs(vc.verify_h_stream, &.{ m, kh }, .bfloat16));
             }
         }
-        var lm_cache: linear_dispatch.ActCache = .{};
-        const dst_logits = try viewAs(slot_state.logits_f32, &.{ lm_rows, vocab }, .float32);
-        // Match plugin `h8l.matmul(head_in, &m.lm_head, null, s)` BF16 logit rounding for M=1 (`L219` -> cast F32).
-        const lm_direct_f32 = lm_rows > 1 and
-            weights.lm_head == .hint8 and
-            lm_rows <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_COMPILED_BM)) and
-            turbonax_nax_int8.dispatch.isServedLmHeadShape(@intCast(vocab), h_u32);
-        if (lm_direct_f32) {
-            try linear_dispatch.encodeLinear(dev, pcache, enc, mix_final, weights.lm_head, dst_logits, &lm_cache, lin_final);
+        const use_q2_greedy = blk_q2: {
+            if (prep.device_ids_opt) |din| {
+                if (din.q2_greedy_ids_out != null and
+                    weights.lm_head == .hint8 and
+                    weights.lm_head_q2 != null and
+                    lm_rows >= 1 and lm_rows <= 16 and
+                    sc.q2_x_rot_f16 != null and sc.q2_out_v != null and sc.q2_out_i != null and
+                    sc.q2_part_val != null and sc.q2_part_idx != null)
+                {
+                    break :blk_q2 true;
+                }
+            }
+            break :blk_q2 false;
+        };
+        if (use_q2_greedy) {
+            const din = prep.device_ids_opt.?;
+            const q2 = weights.lm_head_q2.?;
+            try encodeQ2LmHeadGreedyArgmax(
+                dev,
+                pcache,
+                enc,
+                mix_final,
+                weights.lm_head.hint8,
+                q2,
+                din.q2_greedy_ids_out.?,
+                din.q2_nonfinite_flag,
+                .{
+                    .x_rot_f16 = sc.q2_x_rot_f16.?,
+                    .out_v = sc.q2_out_v.?,
+                    .out_i = sc.q2_out_i.?,
+                    .part_val = sc.q2_part_val.?,
+                    .part_idx = sc.q2_part_idx.?,
+                },
+            );
+            used_q2_greedy_lm_head = true;
         } else {
-            try linear_dispatch.encodeLinear(dev, pcache, enc, mix_final, weights.lm_head, logits_bf16.?, &lm_cache, lin_final);
-            enc.memoryBarrierBuffers();
-            try qs.ops.cast(dev, pcache, enc, logits_bf16.?, dst_logits);
+            var lm_cache: linear_dispatch.ActCache = .{};
+            const dst_logits = try viewAs(slot_state.logits_f32, &.{ lm_rows, vocab }, .float32);
+            // Match plugin `h8l.matmul(head_in, &m.lm_head, null, s)` BF16 logit rounding for M=1 (`L219` -> cast F32).
+            const lm_direct_f32 = lm_rows > 1 and
+                weights.lm_head == .hint8 and
+                lm_rows <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_COMPILED_BM)) and
+                turbonax_nax_int8.dispatch.isServedLmHeadShape(@intCast(vocab), h_u32);
+            if (lm_direct_f32) {
+                try linear_dispatch.encodeLinear(dev, pcache, enc, mix_final, weights.lm_head, dst_logits, &lm_cache, lin_final);
+            } else {
+                try linear_dispatch.encodeLinear(dev, pcache, enc, mix_final, weights.lm_head, logits_bf16.?, &lm_cache, lin_final);
+                enc.memoryBarrierBuffers();
+                try qs.ops.cast(dev, pcache, enc, logits_bf16.?, dst_logits);
+            }
         }
         telemetry.record(.lm_head);
     }
@@ -5037,6 +5263,7 @@ pub fn encodeForwardStepIntoEncoder(
         .pending_qsa_rem = pending_qsa_rem,
         .full_idx = full_idx,
         .lm_rows = lm_rows,
+        .used_q2_greedy_lm_head = used_q2_greedy_lm_head,
     };
 }
 

@@ -3565,8 +3565,8 @@ test "qwen4 live GPU: turbonax#55 decode_1disp (TL=1 & TL=8, joined QKVZ, BF16 p
         const conv_in = try arena.allocTensor(&.{ 3, 8192 }, .bfloat16);
         const conv_out_fast = try arena.allocTensor(&.{ 3, 8192 }, .bfloat16);
         const conv_io_ref = try arena.allocTensor(&.{ 3, 8192 }, .bfloat16);
-        const st_in_f32 = try arena.allocTensor(&.{ 1, 32, 128, 128 }, .float32);
-        const st_out_f32 = try arena.allocTensor(&.{ 1, 32, 128, 128 }, .float32);
+        const st_in_bf16 = try arena.allocTensor(&.{ 1, 32, 128, 128 }, .bfloat16);
+        const st_out_bf16 = try arena.allocTensor(&.{ 1, 32, 128, 128 }, .bfloat16);
         const st_io_f32 = try arena.allocTensor(&.{ 1, 32, 128, 128 }, .float32);
         const conv_w = try arena.allocTensor(&.{ 8192, 4 }, .bfloat16);
         const a_log_f32 = try arena.allocTensor(&.{32}, .float32);
@@ -3606,10 +3606,10 @@ test "qwen4 live GPU: turbonax#55 decode_1disp (TL=1 & TL=8, joined QKVZ, BF16 p
             a_v.* = bv;
             b_v.* = bv;
         }
-        for (st_in_f32.hostSlice(f32).?, st_io_f32.hostSlice(f32).?) |*a_v, *b_v| {
-            const fv = (r.float(f32) - 0.5) * 0.3;
-            a_v.* = fv;
-            b_v.* = fv;
+        for (st_in_bf16.hostSlice(u16).?, st_io_f32.hostSlice(f32).?) |*a_v, *b_v| {
+            const bv = qs.f32ToBf16((r.float(f32) - 0.5) * 0.3);
+            a_v.* = bv;
+            b_v.* = qs.bf16ToF32(bv);
         }
         for (conv_w.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.4);
         for (a_log_f32.hostSlice(f32).?, a_log_bf16.hostSlice(u16).?) |*af, *ab| {
@@ -3631,7 +3631,7 @@ test "qwen4 live GPU: turbonax#55 decode_1disp (TL=1 & TL=8, joined QKVZ, BF16 p
             .a_in = a_in,
             .b_in = b_in,
             .conv_state = conv_in,
-            .state_in = st_in_f32,
+            .state_in = st_in_bf16,
             .conv_w = conv_w,
             .a_log = a_log_bf16,
             .dt_bias = dt_bias,
@@ -3641,7 +3641,7 @@ test "qwen4 live GPU: turbonax#55 decode_1disp (TL=1 & TL=8, joined QKVZ, BF16 p
             .norm_w = norm_w,
             .x_rot = x_rot_fast,
             .conv_out = conv_out_fast,
-            .state_out = st_out_f32,
+            .state_out = st_out_bf16,
             .a_off = 0,
             .b_off = 0,
             .z_off = 8192,
@@ -3700,15 +3700,15 @@ test "qwen4 live GPU: turbonax#55 decode_1disp (TL=1 & TL=8, joined QKVZ, BF16 p
             if (d > max_xr) max_xr = d;
         }
         var max_st: f32 = 0.0;
-        for (st_out_f32.hostSlice(f32).?, st_io_f32.hostSlice(f32).?) |a_v, b_v| {
-            const d = @abs(a_v - b_v);
+        for (st_out_bf16.hostSlice(u16).?, st_io_f32.hostSlice(f32).?) |a_v, b_v| {
+            const d = @abs(qs.bf16ToF32(a_v) - b_v);
             if (d > max_st) max_st = d;
         }
         var conv_bad: usize = 0;
         for (conv_out_fast.hostSlice(u16).?, conv_io_ref.hostSlice(u16).?) |a_v, b_v| {
             if (a_v != b_v) conv_bad += 1;
         }
-        std.debug.print("[qwen4 GDN decode_1disp F32 state TL={d}] PASS max_xrot={d:.5} max_st={d:.5} conv_bad={d}\n", .{ tl, max_xr, max_st, conv_bad });
+        std.debug.print("[qwen4 GDN decode_1disp BF16 state TL={d}] PASS max_xrot={d:.5} max_st={d:.5} conv_bad={d}\n", .{ tl, max_xr, max_st, conv_bad });
         try std.testing.expect(max_xr < 5e-2);
         try std.testing.expect(max_st < 2e-2);
         try std.testing.expectEqual(@as(usize, 0), conv_bad);
@@ -6022,4 +6022,513 @@ test "qwen4 D1+D3 GPU E2E: load-time BF16 -> Q4-G64 MTP SafeTensors + 1-CB chain
     const rt_after = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec.ctx.dev.runtimeCompileCount() else 0;
     try std.testing.expectEqual(rt_before, rt_after);
     std.debug.print("[qwen4 D1+D3 BF16->Q4-G64 MTP SafeTensors E2E] PASS: all Q4-G64, pending=0, 0-ULP vs plain & separate, 2x repeatable, cmd_bufs=1, rt_jit=0!\n", .{});
+}
+
+test "qwen4 D2+V1 GPU parity: encodeHint8ToQ2WithPso + encodeQ2LmHeadGreedyArgmax (V=2048, K=2048, M=1,2,3,8 + NaN guard)" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    try qwen4.metal_executor.registerServedMetallib(ctx.dev);
+
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const vocab: u32 = 2048;
+    const k_dim: u32 = 2048;
+    const max_m: u32 = 8;
+    const q2m = turbonax_nax_int8.q2_lm_head;
+    const max_tgs: u32 = q2m.numTgsForNaxSmallM(vocab);
+
+    const wq = try arena.allocTensor(&.{ @intCast(vocab), @intCast(k_dim) }, .int8);
+    const ws = try arena.allocTensor(&.{ @intCast(k_dim / 256), @intCast(vocab) }, .float32);
+    const wq_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(k_dim / 4) }, .uint8);
+    const ws_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(k_dim / 64) }, .float16);
+    const wb_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(k_dim / 64) }, .float16);
+    const dummy_mask = try arena.allocTensor(&.{1}, .uint8);
+    dummy_mask.hostSlice(u8).?[0] = 0;
+
+    const x_all = try arena.allocTensor(&.{ @intCast(max_m), @intCast(k_dim) }, .bfloat16);
+    const x_rot_f32_ref = try arena.allocTensor(&.{ @intCast(max_m), @intCast(k_dim) }, .float32);
+    const x_rot_f16 = try arena.allocTensor(&.{ @intCast(max_m), @intCast(k_dim) }, .float16);
+    const out_v = try arena.allocTensor(&.{ @intCast(max_m), @intCast(max_tgs), 4 }, .float32);
+    const out_i = try arena.allocTensor(&.{ @intCast(max_m), @intCast(max_tgs), 4 }, .int32);
+    const part_val = try arena.allocTensor(&.{ 1, 64 }, .float32);
+    const part_idx = try arena.allocTensor(&.{ 1, 64 }, .int32);
+    const dst_ids = try arena.allocTensor(&.{@intCast(max_m)}, .int32);
+    const nf_flag = try arena.allocTensor(&.{1}, .uint32);
+
+    // Scratch for full-vocab HINT8 reference
+    const ref_rot_bf16 = try arena.allocTensor(&.{ @intCast(max_m), @intCast(k_dim) }, .bfloat16);
+    const ref_q_i8 = try arena.allocTensor(&.{ @intCast(max_m), @intCast(k_dim) }, .int8);
+    const ref_s_f32 = try arena.allocTensor(&.{ @intCast(k_dim / 256), @intCast(max_m) }, .float32);
+    const ref_logits_bf16 = try arena.allocTensor(&.{ @intCast(max_m), @intCast(vocab) }, .bfloat16);
+    const ref_logits_f32 = try arena.allocTensor(&.{ @intCast(max_m), @intCast(vocab) }, .float32);
+
+    fillBf16(x_all.hostSlice(u16).?, 0xD201_0001, 0.5);
+    {
+        var s: u64 = 0xD201_0002;
+        for (wq.hostSlice(i8).?) |*v| {
+            s = s *% 6364136223846793005 +% 1442695040888963407;
+            v.* = @intCast(@as(i32, @intCast((s >> 58) & 63)) - 32);
+        }
+        for (ws.hostSlice(f32).?, 0..) |*v, i| {
+            v.* = 0.004 + 0.0005 * @as(f32, @floatFromInt(i % 7));
+        }
+    }
+
+    // Rotate x_all -> F32 first so we can plant distinct well-separated top-1 winners per row.
+    const targets = [_]u32{ 17, 513, 1024, 1537, 2047, 88, 777, 1999 };
+    {
+        var cb0 = try ctx.beginCommandBuffer(false);
+        var enc0 = try cb0.beginCompute();
+        _ = try @import("turbonax_quant").encodeHint8Rot(ctx.dev, &ctx.pipelines, &enc0, .{
+            .x = x_all,
+            .x_rot = x_rot_f32_ref,
+        });
+        enc0.end();
+        _ = try cb0.commitAndWait();
+
+        const xr = x_rot_f32_ref.hostSlice(f32).?;
+        const wqs = wq.hostSlice(i8).?;
+        for (targets, 0..) |tok, r| {
+            for (0..k_dim) |k| {
+                wqs[@as(usize, tok) * k_dim + k] = if (xr[r * k_dim + k] >= 0.0) 96 else -96;
+            }
+        }
+    }
+
+    // Quantize HINT8 -> Q2-G64 once on GPU.
+    {
+        const pso_q = try ctx.pipelines.getOrCompileBundle(ctx.dev, q2m.hint8_to_q2_bundle);
+        var cbq = try ctx.beginCommandBuffer(false);
+        var encq = try cbq.beginCompute();
+        try q2m.encodeHint8ToQ2WithPso(&encq, pso_q, .{ .n_rows = vocab, .k_dim = k_dim }, wq, ws, wq_q2, ws_q2, wb_q2);
+        encq.end();
+        _ = try cbq.commitAndWait();
+    }
+
+    const q2_struct: qwen4.model_weights.LmHeadQ2 = .{
+        .wq_q2 = wq_q2,
+        .ws_q2 = ws_q2,
+        .wb_q2 = wb_q2,
+        .dummy_mask = dummy_mask,
+        .vocab = vocab,
+        .k_dim = k_dim,
+    };
+    const h8_lin: qwen4.model_weights.LinearTensor = .{ .hint8 = .{ .w_q = wq, .w_s = ws } };
+
+    // Verify exact greedy argmax parity against full-vocab HINT8 lm_head for M = 1, 2, 3, 8.
+    for ([_]u32{ 1, 2, 3, 8 }) |m| {
+        const mi: i32 = @intCast(m);
+        var xv = try qs.Tensor.initContiguous(x_all.mtlBuf(), x_all.byteOffset(), x_all.hostPtr(), &.{ mi, @intCast(k_dim) }, .bfloat16);
+        xv.owner = x_all.owner;
+        var dst_v = try qs.Tensor.initContiguous(dst_ids.mtlBuf(), dst_ids.byteOffset(), dst_ids.hostPtr(), &.{mi}, .int32);
+        dst_v.owner = dst_ids.owner;
+        var rl_bf16 = try qs.Tensor.initContiguous(ref_logits_bf16.mtlBuf(), ref_logits_bf16.byteOffset(), ref_logits_bf16.hostPtr(), &.{ mi, @intCast(vocab) }, .bfloat16);
+        rl_bf16.owner = ref_logits_bf16.owner;
+        var rl_f32 = try qs.Tensor.initContiguous(ref_logits_f32.mtlBuf(), ref_logits_f32.byteOffset(), ref_logits_f32.hostPtr(), &.{ mi, @intCast(vocab) }, .float32);
+        rl_f32.owner = ref_logits_f32.owner;
+        var r_rot = try qs.Tensor.initContiguous(ref_rot_bf16.mtlBuf(), ref_rot_bf16.byteOffset(), ref_rot_bf16.hostPtr(), &.{ mi, @intCast(k_dim) }, .bfloat16);
+        r_rot.owner = ref_rot_bf16.owner;
+        var r_q = try qs.Tensor.initContiguous(ref_q_i8.mtlBuf(), ref_q_i8.byteOffset(), ref_q_i8.hostPtr(), &.{ mi, @intCast(k_dim) }, .int8);
+        r_q.owner = ref_q_i8.owner;
+        var r_s = try qs.Tensor.initContiguous(ref_s_f32.mtlBuf(), ref_s_f32.byteOffset(), ref_s_f32.hostPtr(), &.{ @intCast(k_dim / 256), mi }, .float32);
+        r_s.owner = ref_s_f32.owner;
+
+        @memset(dst_ids.hostSlice(i32).?, -1);
+        nf_flag.hostSlice(u32).?[0] = 0;
+
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginComputeConcurrent();
+        // Full-vocab HINT8 reference
+        var ac: qwen4.linear_dispatch.ActCache = .{};
+        try qwen4.linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, xv, h8_lin, rl_bf16, &ac, .{
+            .rot_bf16 = r_rot,
+            .quant_i8 = r_q,
+            .quant_s = r_s,
+        });
+        enc.memoryBarrierBuffers();
+        try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, rl_bf16, rl_f32);
+        enc.memoryBarrierBuffers();
+        // Q2-G64 + Top-16 HINT8 rerank + concurrent Stage-1 finite guard
+        try qwen4.routes.forward_dataflow.encodeQ2LmHeadGreedyArgmax(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            xv,
+            h8_lin.hint8,
+            q2_struct,
+            dst_v,
+            nf_flag,
+            .{
+                .x_rot_f16 = x_rot_f16,
+                .out_v = out_v,
+                .out_i = out_i,
+                .part_val = part_val,
+                .part_idx = part_idx,
+            },
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqual(@as(u32, 0), nf_flag.hostSlice(u32).?[0]);
+        const rl_s = rl_f32.hostSlice(f32).?;
+        const got_s = dst_ids.hostSlice(i32).?;
+        for (0..m) |r| {
+            const ref_id = argmaxF32Slice(rl_s[r * vocab .. (r + 1) * vocab]);
+            try std.testing.expectEqual(targets[r], ref_id);
+            try std.testing.expectEqual(@as(i32, @intCast(ref_id)), got_s[r]);
+        }
+    }
+
+    // NaN injection guard check for BOTH GEMV (`M=1`) and NAX Small-M (`M=8`).
+    for ([_]u32{ 1, 8 }) |m| {
+        const mi: i32 = @intCast(m);
+        const xs = x_all.hostSlice(u16).?;
+        const saved = xs[(m - 1) * k_dim + 7];
+        xs[(m - 1) * k_dim + 7] = 0x7FC0; // BF16 qNaN
+        defer xs[(m - 1) * k_dim + 7] = saved;
+
+        var xv = try qs.Tensor.initContiguous(x_all.mtlBuf(), x_all.byteOffset(), x_all.hostPtr(), &.{ mi, @intCast(k_dim) }, .bfloat16);
+        xv.owner = x_all.owner;
+        var dst_v = try qs.Tensor.initContiguous(dst_ids.mtlBuf(), dst_ids.byteOffset(), dst_ids.hostPtr(), &.{mi}, .int32);
+        dst_v.owner = dst_ids.owner;
+        nf_flag.hostSlice(u32).?[0] = 0;
+
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginComputeConcurrent();
+        try qwen4.routes.forward_dataflow.encodeQ2LmHeadGreedyArgmax(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            xv,
+            h8_lin.hint8,
+            q2_struct,
+            dst_v,
+            nf_flag,
+            .{
+                .x_rot_f16 = x_rot_f16,
+                .out_v = out_v,
+                .out_i = out_i,
+                .part_val = part_val,
+                .part_idx = part_idx,
+            },
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+        try std.testing.expectEqual(@as(u32, 1), nf_flag.hostSlice(u32).?[0]);
+    }
+    std.debug.print("[qwen4 D2+V1 Q2-G64 LM-Head GPU parity] PASS: V=2048 K=2048 M=1/2/3/8 100% exact argmax + NaN guard (GEMV & NAX)\n", .{});
+}
+
+test "qwen4 D2+V1 GPU E2E: 1-CB runGreedySpeculativeRound with lm_head_q2 (V=2048, cmd_bufs=1, rt_jit=0, 2x repeatable)" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+
+    var prev_depth_buf: [64:0]u8 = @splat(0);
+    const has_prev_depth = if (std.c.getenv("MLX_SERVE_QWEN4_MTP_DEPTH")) |p| blk_d: {
+        const s = std.mem.sliceTo(p, 0);
+        const n = @min(s.len, prev_depth_buf.len);
+        @memcpy(prev_depth_buf[0..n], s[0..n]);
+        prev_depth_buf[n] = 0;
+        break :blk_d true;
+    } else false;
+    defer {
+        if (has_prev_depth) {
+            _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", &prev_depth_buf, 1);
+        } else {
+            _ = unsetenv("MLX_SERVE_QWEN4_MTP_DEPTH");
+        }
+    }
+    var prev_q2_buf: [64:0]u8 = @splat(0);
+    const has_prev_q2 = if (std.c.getenv("MLX_SERVE_QWEN4_Q2_LM_HEAD")) |p| blk_q2: {
+        const s = std.mem.sliceTo(p, 0);
+        const n = @min(s.len, prev_q2_buf.len);
+        @memcpy(prev_q2_buf[0..n], s[0..n]);
+        prev_q2_buf[n] = 0;
+        break :blk_q2 true;
+    } else false;
+    defer {
+        if (has_prev_q2) {
+            _ = setenv("MLX_SERVE_QWEN4_Q2_LM_HEAD", &prev_q2_buf, 1);
+        } else {
+            _ = unsetenv("MLX_SERVE_QWEN4_Q2_LM_HEAD");
+        }
+    }
+    _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "2", 1);
+    _ = setenv("MLX_SERVE_QWEN4_Q2_LM_HEAD", "1", 1);
+
+    const dir = "/tmp/qwen4_test_mtp_q2_head_e2e";
+    cwd.createDirPath(io, dir) catch {};
+    defer cwd.deleteTree(io, dir) catch {};
+
+    const VOCAB: usize = 2048;
+    const cfg_json =
+        \\{"model_type":"qwen4_moe","vocab_size":2048,"hidden_size":256,"num_hidden_layers":2,
+        \\"num_attention_heads":4,"num_key_value_heads":2,"head_dim":64,"max_position_embeddings":256,
+        \\"full_attention_interval":2,"hc_count":4,"hc_lowrank":64,"has_ple":false,
+        \\"num_experts":8,"num_experts_per_tok":2,"moe_intermediate_size":256,"shared_expert_intermediate_size":256,
+        \\"indexer_n_heads":4,"indexer_head_dim":128,"indexer_budget":64,"indexer_compress_ratio":4,
+        \\"hint4l_quant":{"expert_format":"hint8","trunk_format":"hint8","block_size":256,"hadamard":256}}
+    ;
+    const cfg_path = try std.fs.path.join(alloc, &.{ dir, "config.json" });
+    defer alloc.free(cfg_path);
+    try cwd.writeFile(io, .{ .sub_path = cfg_path, .data = cfg_json });
+
+    var tensors: std.ArrayList(SynthTensor) = .empty;
+    defer {
+        for (tensors.items) |t| {
+            alloc.free(t.name);
+            alloc.free(t.shape);
+            alloc.free(t.bytes);
+        }
+        tensors.deinit(alloc);
+    }
+
+    const addRandBf16 = struct {
+        fn go(a: std.mem.Allocator, list: *std.ArrayList(SynthTensor), name: []const u8, shape: []const u64, seed: u64, scale: f32) !void {
+            var elems: usize = 1;
+            for (shape) |d| elems *= @intCast(d);
+            const raw = try a.alloc(u8, elems * 2);
+            const u16s: []u16 = @alignCast(std.mem.bytesAsSlice(u16, raw));
+            fillBf16(u16s, seed, scale);
+            try list.append(a, .{
+                .name = try a.dupe(u8, name),
+                .dtype = "BF16",
+                .shape = try a.dupe(u64, shape),
+                .bytes = raw,
+            });
+        }
+    }.go;
+
+    // Non-degenerate HINT8 lm_head [2048, 256] with 64 distinct structured anchor clusters
+    // (both + and - polarity per subspace) so top-1 logits are well-separated for every hidden vector.
+    try addRandBf16(alloc, &tensors, "model.embed_tokens.weight", &.{ VOCAB, 256 }, 0x8001, 0.35);
+    {
+        const w_bytes = try alloc.alloc(u8, VOCAB * 256);
+        var s: u64 = 0x8002;
+        for (w_bytes, 0..) |*b, idx| {
+            s = s *% 6364136223846793005 +% 1442695040888963407;
+            const row = idx / 256;
+            const col = idx % 256;
+            const base_v: i32 = @as(i32, @intCast((s >> 59) & 31)) - 16;
+            var val: i32 = base_v;
+            if (row % 32 == 5) {
+                const cluster = row / 32; // 0..63
+                const band = (cluster / 2) * 8; // 0..248
+                const sign: i32 = if ((cluster & 1) == 0) 112 else -112;
+                if (col >= band and col < band + 8) {
+                    val = sign;
+                }
+            }
+            const clamped: i8 = @intCast(std.math.clamp(val, -120, 120));
+            b.* = @bitCast(clamped);
+        }
+        try tensors.append(alloc, .{
+            .name = try alloc.dupe(u8, "lm_head.weight"),
+            .dtype = "I8",
+            .shape = try alloc.dupe(u64, &.{ VOCAB, 256 }),
+            .bytes = w_bytes,
+        });
+        const s_bytes = try alloc.alloc(u8, VOCAB * 4);
+        const sf: []f32 = @alignCast(std.mem.bytesAsSlice(f32, s_bytes));
+        for (sf, 0..) |*v, row| {
+            if (row % 32 == 5) {
+                const cluster: f32 = @floatFromInt(row / 32);
+                v.* = 0.025 + 0.0007 * cluster;
+            } else {
+                v.* = 0.004;
+            }
+        }
+        try tensors.append(alloc, .{
+            .name = try alloc.dupe(u8, "lm_head.scales"),
+            .dtype = "F32",
+            .shape = try alloc.dupe(u64, &.{ 1, VOCAB }),
+            .bytes = s_bytes,
+        });
+    }
+    try addSynthHcBlock(alloc, &tensors, "model.hyper_connection_mixer", false);
+
+    for (0..2) |li| {
+        var lb: [128]u8 = undefined;
+        const base = try std.fmt.bufPrint(&lb, "model.layers.{d}", .{li});
+        var kb: [256]u8 = undefined;
+        try addSynthHcBlock(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.attn_hyper_connection", .{base}), true);
+        try addSynthHcBlock(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp_hyper_connection", .{base}), true);
+        if (li == 0) {
+            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_qkv.weight", .{base}), &.{ 512, 256 }, 0x8101, 0.1);
+            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_z.weight", .{base}), &.{ 256, 256 }, 0x8102, 0.1);
+            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_a.weight", .{base}), &.{ 4, 256 }, 0x8103, 0.1);
+            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_b.weight", .{base}), &.{ 4, 256 }, 0x8104, 0.1);
+            try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.out_proj.weight", .{base}), "I8", &.{ 256, 256 }, 3, 1);
+            try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.out_proj.scales", .{base}), &.{ 1, 256 }, 0.01);
+            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.conv1d.weight", .{base}), &.{ 512, 4 }, 0x8105, 0.15);
+            try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.A_log", .{base}), &.{4}, -0.1);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.dt_bias", .{base}), &.{4}, 0.2);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.norm.weight", .{base}), &.{64}, 1.0);
+        } else {
+            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.q_proj.weight", .{base}), &.{ 512, 256 }, 0x8201, 0.1);
+            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.k_proj.weight", .{base}), &.{ 128, 256 }, 0x8202, 0.1);
+            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.v_proj.weight", .{base}), &.{ 128, 256 }, 0x8203, 0.1);
+            try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.o_proj.weight", .{base}), "I8", &.{ 256, 256 }, 3, 1);
+            try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.o_proj.scales", .{base}), &.{ 1, 256 }, 0.01);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.q_norm.weight", .{base}), &.{64}, 1.0);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.k_norm.weight", .{base}), &.{64}, 1.0);
+            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.index_qk_proj.weight", .{base}), &.{ 640, 256 }, 0x8204, 0.1);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.q_layernorm.weight", .{base}), &.{128}, 1.0);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.k_layernorm.weight", .{base}), &.{128}, 1.0);
+        }
+        try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.gate.weight", .{base}), &.{ 8, 256 }, 0x8301 + li, 0.1);
+        try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert_gate.weight", .{base}), &.{256}, 0x8311 + li, 0.15);
+        try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.gate_proj.weight", .{base}), &.{ 256, 256 }, 0x8321 + li, 0.1);
+        try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.up_proj.weight", .{base}), &.{ 256, 256 }, 0x8331 + li, 0.1);
+        try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.down_proj.weight", .{base}), &.{ 256, 256 }, 0x8341 + li, 0.1);
+        try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj.weight", .{base}), "I8", &.{ 8, 512, 256 }, 3, 1);
+        try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj.scales", .{base}), &.{ 8, 1, 512 }, 0.01);
+        try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj.weight", .{base}), "I8", &.{ 8, 256, 256 }, 3, 1);
+        try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj.scales", .{base}), &.{ 8, 1, 256 }, 0.01);
+    }
+
+    // BF16 `mtp.*` block
+    try addSynthBf16Tensor(alloc, &tensors, "mtp.pre_fc_norm_embedding.weight", &.{256}, 1.0);
+    try addSynthBf16Tensor(alloc, &tensors, "mtp.pre_fc_norm_hidden.weight", &.{1024}, 1.0);
+    try addRandBf16(alloc, &tensors, "mtp.fc_embedding.weight", &.{ 256, 256 }, 0x9001, 0.12);
+    try addRandBf16(alloc, &tensors, "mtp.fc_hidden.weight", &.{ 256, 256 }, 0x9002, 0.12);
+    try addSynthHcBlock(alloc, &tensors, "mtp.layers.0.attn_hyper_connection", true);
+    try addSynthHcBlock(alloc, &tensors, "mtp.layers.0.mlp_hyper_connection", true);
+    try addSynthHcBlock(alloc, &tensors, "mtp.hyper_connection_mixer", false);
+    try addRandBf16(alloc, &tensors, "mtp.layers.0.self_attn.q_proj.weight", &.{ 512, 256 }, 0x9101, 0.1);
+    try addRandBf16(alloc, &tensors, "mtp.layers.0.self_attn.k_proj.weight", &.{ 128, 256 }, 0x9102, 0.1);
+    try addRandBf16(alloc, &tensors, "mtp.layers.0.self_attn.v_proj.weight", &.{ 128, 256 }, 0x9103, 0.1);
+    try addRandBf16(alloc, &tensors, "mtp.layers.0.self_attn.indexer.index_qk_proj.weight", &.{ 640, 256 }, 0x9104, 0.1);
+    try addRandBf16(alloc, &tensors, "mtp.layers.0.self_attn.o_proj.weight", &.{ 256, 256 }, 0x9105, 0.1);
+    try addSynthBf16Tensor(alloc, &tensors, "mtp.layers.0.self_attn.q_norm.weight", &.{64}, 1.0);
+    try addSynthBf16Tensor(alloc, &tensors, "mtp.layers.0.self_attn.k_norm.weight", &.{64}, 1.0);
+    try addSynthBf16Tensor(alloc, &tensors, "mtp.layers.0.self_attn.indexer.q_layernorm.weight", &.{128}, 1.0);
+    try addSynthBf16Tensor(alloc, &tensors, "mtp.layers.0.self_attn.indexer.k_layernorm.weight", &.{128}, 1.0);
+    try addRandBf16(alloc, &tensors, "mtp.layers.0.mlp.gate.weight", &.{ 8, 256 }, 0x9201, 0.1);
+    try addRandBf16(alloc, &tensors, "mtp.layers.0.mlp.shared_expert_gate.weight", &.{256}, 0x9202, 0.15);
+    try addRandBf16(alloc, &tensors, "mtp.layers.0.mlp.shared_expert.gate_proj.weight", &.{ 256, 256 }, 0x9203, 0.1);
+    try addRandBf16(alloc, &tensors, "mtp.layers.0.mlp.shared_expert.up_proj.weight", &.{ 256, 256 }, 0x9204, 0.1);
+    try addRandBf16(alloc, &tensors, "mtp.layers.0.mlp.shared_expert.down_proj.weight", &.{ 256, 256 }, 0x9205, 0.1);
+    try addRandBf16(alloc, &tensors, "mtp.layers.0.mlp.experts.gate_up_proj.weight", &.{ 8, 512, 256 }, 0x9206, 0.1);
+    try addRandBf16(alloc, &tensors, "mtp.layers.0.mlp.experts.down_proj.weight", &.{ 8, 256, 256 }, 0x9207, 0.1);
+
+    const st_path = try std.fs.path.join(alloc, &.{ dir, "model.safetensors" });
+    defer alloc.free(st_path);
+    try writeSyntheticSafetensors(alloc, io, st_path, tensors.items);
+
+    const cfg = try qwen4.config.parseConfigJson(alloc, cfg_json);
+    var exec = try qwen4.metal_executor.MetalExecutor.init(
+        alloc,
+        dir,
+        cfg,
+        .hint8,
+        256,
+        64,
+        1,
+        512 * 1024 * 1024,
+        null,
+    );
+    defer exec.deinit();
+
+    // Verify load-time Q2-G64 LM-head was allocated & quantized.
+    try std.testing.expect(exec.weights.lm_head_q2 != null);
+    try std.testing.expectEqual(@as(u32, VOCAB), exec.weights.lm_head_q2.?.vocab);
+    try std.testing.expectEqual(@as(u32, 256), exec.weights.lm_head_q2.?.k_dim);
+
+    const prompt = [_]u32{ 13, 110, 207, 401, 789, 1371 };
+    const rt_before = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec.ctx.dev.runtimeCompileCount() else 0;
+
+    var plain_out: [10]u32 = undefined;
+    {
+        exec.resetSlotState(0);
+        var tel: qwen4.call_telemetry.CallTelemetry = .{};
+        _ = try exec.runForwardStep(0, &prompt, .prefill, true, null, &tel);
+        var cur = argmaxF32Slice(@as([*]const f32, @ptrCast(@alignCast(exec.logitsRowPtr(0, 0).?)))[0..VOCAB]);
+        plain_out[0] = cur;
+        for (1..plain_out.len) |i| {
+            const one = [_]u32{cur};
+            _ = try exec.runForwardStep(0, &one, .decode_batch, true, null, &tel);
+            cur = argmaxF32Slice(@as([*]const f32, @ptrCast(@alignCast(exec.logitsRowPtr(0, 0).?)))[0..VOCAB]);
+            plain_out[i] = cur;
+        }
+    }
+
+    var run_outs: [2][10]u32 = undefined;
+    var run_drafts: [2][16]u32 = .{ @splat(9999), @splat(9999) };
+    for (0..2) |ri| {
+        exec.resetSlotState(0);
+        var tel: qwen4.call_telemetry.CallTelemetry = .{};
+        _ = try exec.runForwardStep(0, &prompt, .prefill, true, null, &tel);
+        var cur = argmaxF32Slice(@as([*]const f32, @ptrCast(@alignCast(exec.logitsRowPtr(0, 0).?)))[0..VOCAB]);
+        run_outs[ri][0] = cur;
+        var emitted: usize = 1;
+        var d_pos: usize = 0;
+
+        const qd_sess = try qwen4.spec_decode.QuickDraftSession.createMtp(
+            alloc,
+            @intCast(prompt.len),
+            @intCast(run_outs[ri].len - emitted),
+            cur,
+            2,
+        );
+        defer qd_sess.destroy();
+
+        while (emitted < run_outs[ri].len) {
+            const rem = run_outs[ri].len - emitted;
+            if (rem == 1) {
+                const one = [_]u32{cur};
+                _ = try exec.runForwardStep(0, &one, .decode_batch, true, null, &tel);
+                cur = argmaxF32Slice(@as([*]const f32, @ptrCast(@alignCast(exec.logitsRowPtr(0, 0).?)))[0..VOCAB]);
+                run_outs[ri][emitted] = cur;
+                emitted += 1;
+                break;
+            }
+            const d_lim: u32 = @min(@as(u32, 2), @as(u32, @intCast(rem - 1)));
+            var sep_d: [2]u32 = @splat(0);
+            var sep_am: [3]u32 = @splat(0);
+            const nd_sep = try exec.draftStep(0, cur, d_lim, &sep_d);
+            _ = try exec.verifyLinearChain(0, cur, sep_d[0..nd_sep], null, &tel);
+            for (0..1 + nd_sep) |vi| {
+                sep_am[vi] = argmaxF32Slice(@as([*]const f32, @ptrCast(@alignCast(exec.logitsRowPtr(0, vi).?)))[0..VOCAB]);
+            }
+
+            var dbuf: [2]u32 = @splat(0);
+            var target_am: [3]u32 = @splat(0);
+            const ch_res = try exec.runGreedySpeculativeRound(0, cur, d_lim, &dbuf, &target_am, null, &tel);
+            try std.testing.expectEqual(@as(u32, 1), ch_res.receipt.?.command_buffers);
+            try std.testing.expectEqual(nd_sep, ch_res.n_draft);
+            try std.testing.expectEqualSlices(u32, sep_d[0..nd_sep], dbuf[0..ch_res.n_draft]);
+            try std.testing.expectEqualSlices(u32, sep_am[0 .. 1 + nd_sep], target_am[0 .. 1 + ch_res.n_draft]);
+
+            for (0..ch_res.n_draft) |di| {
+                if (d_pos < run_drafts[ri].len) {
+                    run_drafts[ri][d_pos] = dbuf[di];
+                    d_pos += 1;
+                }
+            }
+            const packed_round = try qd_sess.packLinearRound(cur, dbuf[0..ch_res.n_draft]);
+            const verdict = try qd_sess.verifyGreedy(&packed_round, target_am[0..packed_round.len], &.{}, rem);
+            try exec.commitSpeculativeRound(0, verdict.accepted, packed_round.tokens_u32[0..verdict.k_commit], null, &tel);
+            _ = try qd_sess.commitRound(packed_round.round, &verdict, ch_res.n_draft);
+            for (0..verdict.emitted_len) |ei| {
+                if (emitted < run_outs[ri].len) {
+                    run_outs[ri][emitted] = verdict.emitted[ei];
+                    emitted += 1;
+                }
+            }
+            cur = verdict.bonus_token;
+        }
+    }
+
+    try std.testing.expectEqualSlices(u32, &plain_out, &run_outs[0]);
+    try std.testing.expectEqualSlices(u32, &run_outs[0], &run_outs[1]);
+    try std.testing.expectEqualSlices(u32, &run_drafts[0], &run_drafts[1]);
+
+    const rt_after = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec.ctx.dev.runtimeCompileCount() else 0;
+    try std.testing.expectEqual(rt_before, rt_after);
+    std.debug.print("[qwen4 D2+V1 Q2-G64 LM-Head E2E] PASS: V=2048 lm_head_q2 active, 100% parity vs separate & plain, 2x repeatable, cmd_bufs=1, rt_jit=0!\n", .{});
 }

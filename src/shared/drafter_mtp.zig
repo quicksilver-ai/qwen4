@@ -1090,30 +1090,56 @@ pub fn encodeMtpDraftChain(
         // Save next stream `[1, hc*h]` into `mtp_st.draft_stream` for step `d_idx + 1`.
         try qs.ops.copyStrided(dev, pcache, enc, try viewAs(h_nxt, &.{ 1, kh }, .bfloat16), mtp_st.draft_stream);
 
-        // 6. Shared trunk LM head -> `logits_f32_row0 [1, vocab]`
-        var lm_cache: linear_dispatch.ActCache = .{};
-        const lm_direct_f32 = weights.lm_head == .hint8 and
-            turbonax_nax_int8.dispatch.isServedLmHeadShape(@intCast(vocab), h_u32);
-        if (lm_direct_f32) {
-            try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, weights.lm_head, logits_f32_row0, &lm_cache, lin_sc_h);
-        } else {
-            const logits_bf16 = try scratch.allocTensor(&.{ 1, vocab }, .bfloat16);
-            try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, weights.lm_head, logits_bf16, &lm_cache, lin_sc_h);
+        // 6 & 7. Shared trunk LM head + greedy argmax -> writes drafted token directly to `draft_ids_gpu[d_idx + 1]`!
+        if (weights.lm_head == .hint8 and weights.lm_head_q2 != null) {
+            const q2 = weights.lm_head_q2.?;
+            const num_tgs: i32 = @intCast(if (q2.k_dim <= 2048)
+                turbonax_nax_int8.q2_lm_head.numTgsForGemv(q2.vocab)
+            else
+                turbonax_nax_int8.q2_lm_head.numTgsForNaxSmallM(q2.vocab));
+            const dst_id = try viewAs(try host.draft_ids_gpu.advanceBytes((di + 1) * 4), &.{1}, .int32);
+            try forward_dataflow.encodeQ2LmHeadGreedyArgmax(
+                dev,
+                pcache,
+                enc,
+                mixed,
+                weights.lm_head.hint8,
+                q2,
+                dst_id,
+                host.nonfinite_flag,
+                .{
+                    .x_rot_f16 = try scratch.allocTensor(&.{ 1, @intCast(q2.k_dim) }, .float16),
+                    .out_v = try scratch.allocTensor(&.{ 1, num_tgs, 4 }, .float32),
+                    .out_i = try scratch.allocTensor(&.{ 1, num_tgs, 4 }, .int32),
+                    .part_val = host.part_val,
+                    .part_idx = host.part_idx,
+                },
+            );
             enc.memoryBarrierBuffers();
-            try qs.ops.cast(dev, pcache, enc, logits_bf16, logits_f32_row0);
-        }
-        enc.memoryBarrierBuffers();
+        } else {
+            var lm_cache: linear_dispatch.ActCache = .{};
+            const lm_direct_f32 = weights.lm_head == .hint8 and
+                turbonax_nax_int8.dispatch.isServedLmHeadShape(@intCast(vocab), h_u32);
+            if (lm_direct_f32) {
+                try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, weights.lm_head, logits_f32_row0, &lm_cache, lin_sc_h);
+            } else {
+                const logits_bf16 = try scratch.allocTensor(&.{ 1, vocab }, .bfloat16);
+                try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, weights.lm_head, logits_bf16, &lm_cache, lin_sc_h);
+                enc.memoryBarrierBuffers();
+                try qs.ops.cast(dev, pcache, enc, logits_bf16, logits_f32_row0);
+            }
+            enc.memoryBarrierBuffers();
 
-        // 7. GPU Argmax + NaN/Inf detector -> writes drafted token directly to `draft_ids_gpu[d_idx + 1]`!
-        _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(dev, pcache, enc, .{
-            .logits = logits_f32_row0,
-            .part_val = host.part_val,
-            .part_idx = host.part_idx,
-            .out_ids = host.draft_ids_gpu,
-            .nonfinite_flag = host.nonfinite_flag,
-            .dst_offset = d_idx + 1,
-        });
-        enc.memoryBarrierBuffers();
+            _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(dev, pcache, enc, .{
+                .logits = logits_f32_row0,
+                .part_val = host.part_val,
+                .part_idx = host.part_idx,
+                .out_ids = host.draft_ids_gpu,
+                .nonfinite_flag = host.nonfinite_flag,
+                .dst_offset = d_idx + 1,
+            });
+            enc.memoryBarrierBuffers();
+        }
         scratch.rewind(step_mark);
     }
 }

@@ -1038,6 +1038,67 @@ pub fn encodeQ4G64MoeDecodeS2SumShared(
 
 // ── 12. Two-Stage Deterministic F32 Argmax + Non-Finite Detector ─────────────
 
+pub const ArgmaxFiniteF32Stage1Spec = struct {
+    /// Input logits `[M, V]` float32.
+    logits: qs.Tensor,
+    /// Scratch partial max values `[>= M, 64]` float32.
+    part_val: qs.Tensor,
+    /// Scratch partial max indices `[>= M, 64]` int32.
+    part_idx: qs.Tensor,
+    /// Monotone non-finite flag `[>= 1]` uint32 (set to `1u` on any NaN / +/-Inf; never cleared).
+    nonfinite_flag: qs.Tensor,
+};
+
+pub fn encodeArgmaxFiniteF32Stage1(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: ArgmaxFiniteF32Stage1Spec,
+) DispatchError!DispatchResult {
+    if (spec.logits.dtype != .float32 or spec.part_val.dtype != .float32 or
+        spec.part_idx.dtype != .int32 or spec.nonfinite_flag.dtype != .uint32)
+        return error.InvalidDType;
+    if (!isRowContiguous(spec.logits) or !isRowContiguous(spec.part_val) or
+        !isRowContiguous(spec.part_idx) or !isRowContiguous(spec.nonfinite_flag))
+        return error.InvalidShape;
+    if (spec.logits.ndim != 2) return error.InvalidShape;
+
+    const m_i32 = spec.logits.shape[0];
+    const v_i32 = spec.logits.shape[1];
+    if (m_i32 <= 0 or v_i32 <= 0) return error.InvalidShape;
+    const m_rows: u32 = @intCast(m_i32);
+    const vocab: u32 = @intCast(v_i32);
+
+    const pv_ok = (spec.part_val.ndim == 2 and spec.part_val.shape[0] >= m_i32 and spec.part_val.shape[1] == 64) or
+        (spec.part_val.ndim == 1 and spec.part_val.elemCount() >= @as(u64, m_rows) * 64);
+    const pi_ok = (spec.part_idx.ndim == 2 and spec.part_idx.shape[0] >= m_i32 and spec.part_idx.shape[1] == 64) or
+        (spec.part_idx.ndim == 1 and spec.part_idx.elemCount() >= @as(u64, m_rows) * 64);
+    if (!pv_ok or !pi_ok) return error.InvalidShape;
+    if (spec.nonfinite_flag.elemCount() < 1) return error.InvalidShape;
+
+    const root1 = graphs.graph_qwen4_argmax_finite_f32_stage1.single;
+    const pso1 = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_argmax_finite_f32_stage1_metal_fn,
+        .msl_source = fusion_gen.qwen4_argmax_finite_f32_stage1_metal_msl,
+        .math_mode = fusion_gen.qwen4_argmax_finite_f32_stage1_metal_math_mode,
+    });
+    if (pso1.max_tg_threads < 256) return error.OccupancyFloorViolated;
+    const p1: graphs.ArgmaxFiniteF32Stage1Params = .{
+        .m_rows = m_rows,
+        .vocab = vocab,
+    };
+    const grid1 = [3]u32{ 64, m_rows, 1 };
+    const tg1 = [3]u32{ 256, 1, 1 };
+    enc.setPipeline(pso1);
+    try enc.setTensorReadOnly(spec.logits, comptime bufSlot(root1, "logits"));
+    try enc.setTensor(spec.part_val, comptime bufSlot(root1, "part_val"));
+    try enc.setTensor(spec.part_idx, comptime bufSlot(root1, "part_idx"));
+    try enc.setTensor(spec.nonfinite_flag, comptime bufSlot(root1, "nonfinite_flag"));
+    try enc.setValue(graphs.ArgmaxFiniteF32Stage1Params, &p1, comptime paramsSlot(root1));
+    try enc.dispatchThreadgroups(grid1, tg1);
+    return .{ .grid = grid1, .tg = tg1, .max_tg_threads = pso1.max_tg_threads };
+}
+
 pub const ArgmaxFiniteF32Spec = struct {
     /// Input logits `[M, V]` float32.
     logits: qs.Tensor,
@@ -1059,52 +1120,19 @@ pub fn encodeArgmaxFiniteF32(
     enc: *qs.Encoder,
     spec: ArgmaxFiniteF32Spec,
 ) DispatchError!DispatchResult {
-    if (spec.logits.dtype != .float32 or spec.part_val.dtype != .float32 or
-        spec.part_idx.dtype != .int32 or spec.out_ids.dtype != .int32 or
-        spec.nonfinite_flag.dtype != .uint32)
-        return error.InvalidDType;
-    if (!isRowContiguous(spec.logits) or !isRowContiguous(spec.part_val) or
-        !isRowContiguous(spec.part_idx) or !isRowContiguous(spec.out_ids) or
-        !isRowContiguous(spec.nonfinite_flag))
-        return error.InvalidShape;
-    if (spec.logits.ndim != 2) return error.InvalidShape;
-
-    const m_i32 = spec.logits.shape[0];
-    const v_i32 = spec.logits.shape[1];
-    if (m_i32 <= 0 or v_i32 <= 0) return error.InvalidShape;
-    const m_rows: u32 = @intCast(m_i32);
-    const vocab: u32 = @intCast(v_i32);
-
-    const pv_ok = (spec.part_val.ndim == 2 and spec.part_val.shape[0] >= m_i32 and spec.part_val.shape[1] == 64) or
-        (spec.part_val.ndim == 1 and spec.part_val.elemCount() >= @as(u64, m_rows) * 64);
-    const pi_ok = (spec.part_idx.ndim == 2 and spec.part_idx.shape[0] >= m_i32 and spec.part_idx.shape[1] == 64) or
-        (spec.part_idx.ndim == 1 and spec.part_idx.elemCount() >= @as(u64, m_rows) * 64);
-    if (!pv_ok or !pi_ok) return error.InvalidShape;
+    if (spec.out_ids.dtype != .int32) return error.InvalidDType;
+    if (!isRowContiguous(spec.out_ids)) return error.InvalidShape;
+    if (spec.logits.ndim != 2 or spec.logits.shape[0] <= 0) return error.InvalidShape;
+    const m_rows: u32 = @intCast(spec.logits.shape[0]);
     const out_need = std.math.add(u64, spec.dst_offset, m_rows) catch return error.InvalidShape;
     if (spec.out_ids.elemCount() < out_need) return error.InvalidShape;
-    if (spec.nonfinite_flag.elemCount() < 1) return error.InvalidShape;
 
-    // Stage 1: per-block argmax + raw IEEE-754 non-finite detection
-    const root1 = graphs.graph_qwen4_argmax_finite_f32_stage1.single;
-    const pso1 = try cache.getOrCompileBundle(dev, .{
-        .fn_name_z = fusion_gen.qwen4_argmax_finite_f32_stage1_metal_fn,
-        .msl_source = fusion_gen.qwen4_argmax_finite_f32_stage1_metal_msl,
-        .math_mode = fusion_gen.qwen4_argmax_finite_f32_stage1_metal_math_mode,
+    const r1 = try encodeArgmaxFiniteF32Stage1(dev, cache, enc, .{
+        .logits = spec.logits,
+        .part_val = spec.part_val,
+        .part_idx = spec.part_idx,
+        .nonfinite_flag = spec.nonfinite_flag,
     });
-    if (pso1.max_tg_threads < 256) return error.OccupancyFloorViolated;
-    const p1: graphs.ArgmaxFiniteF32Stage1Params = .{
-        .m_rows = m_rows,
-        .vocab = vocab,
-    };
-    const grid1 = [3]u32{ 64, m_rows, 1 };
-    const tg1 = [3]u32{ 256, 1, 1 };
-    enc.setPipeline(pso1);
-    try enc.setTensorReadOnly(spec.logits, comptime bufSlot(root1, "logits"));
-    try enc.setTensor(spec.part_val, comptime bufSlot(root1, "part_val"));
-    try enc.setTensor(spec.part_idx, comptime bufSlot(root1, "part_idx"));
-    try enc.setTensor(spec.nonfinite_flag, comptime bufSlot(root1, "nonfinite_flag"));
-    try enc.setValue(graphs.ArgmaxFiniteF32Stage1Params, &p1, comptime paramsSlot(root1));
-    try enc.dispatchThreadgroups(grid1, tg1);
 
     enc.memoryBarrierBuffers();
 
@@ -1129,5 +1157,5 @@ pub fn encodeArgmaxFiniteF32(
     try enc.setValue(graphs.ArgmaxFiniteF32Stage2Params, &p2, comptime paramsSlot(root2));
     try enc.dispatchThreadgroups(grid2, tg2);
 
-    return .{ .grid = grid2, .tg = tg2, .max_tg_threads = @min(pso1.max_tg_threads, pso2.max_tg_threads) };
+    return .{ .grid = grid2, .tg = tg2, .max_tg_threads = @min(r1.max_tg_threads, pso2.max_tg_threads) };
 }

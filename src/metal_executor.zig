@@ -14,6 +14,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const qs = @import("quicksilver");
 const turbonax = @import("turbonax");
+const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const turbonax_gdn = @import("turbonax_gdn");
 const turbonax_quant = @import("turbonax_quant");
 const qwen4_model = @import("qwen4_model");
@@ -495,6 +496,33 @@ pub fn executePendingMtpQ4Jobs(
     weights.pending_mtp_q4_len = 0;
 }
 
+/// Quantizes resident HINT8 `lm_head` once at load time into the pre-allocated Q2-G64
+/// buffers (`weights.lm_head_q2`) on GPU (`hint8_to_q2_g64`, ~152 MiB, ~1 ms).
+pub fn executeLmHeadQ2Quant(
+    ctx: *qs.Context,
+    weights: *const model_weights.LoadedQwen4Weights,
+) ExecutorError!void {
+    const q2 = weights.lm_head_q2 orelse return;
+    if (weights.lm_head != .hint8) return;
+    const h8 = weights.lm_head.hint8;
+    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_nax_int8.q2_lm_head.hint8_to_q2_bundle);
+    var cb = try ctx.beginCommandBuffer(false);
+    errdefer cb.release();
+    var enc = try cb.beginCompute();
+    try turbonax_nax_int8.q2_lm_head.encodeHint8ToQ2WithPso(
+        &enc,
+        pso,
+        .{ .n_rows = q2.vocab, .k_dim = q2.k_dim },
+        h8.w_q,
+        h8.w_s,
+        q2.wq_q2,
+        q2.ws_q2,
+        q2.wb_q2,
+    );
+    enc.end();
+    _ = try cb.commitAndWait();
+}
+
 pub const GreedySpecRoundResult = struct {
     n_draft: u32,
     receipt: ?gpu_step.StepReceipt = null,
@@ -835,8 +863,10 @@ pub const MetalExecutor = struct {
         _ = try forward_dataflow.dryRunVerifyScratch(&scratch_arena, sub_unpack_spec);
 
         // Execute pending load-time BF16 -> Q4-G64 MTP quantization jobs via `scratch_arena`
-        // BEFORE prefault so all quantized MTP weights are populated and resident in `weights_arena`.
+        // AND load-time HINT8 -> Q2-G64 LM-head quantization BEFORE prefault so all quantized
+        // weights are populated and resident in `weights_arena`.
         try executePendingMtpQ4Jobs(&ctx, &scratch_arena, &idx, &weights);
+        try executeLmHeadQ2Quant(&ctx, &weights);
 
         var state_sink: StateArenaSink = .{ .load = &state_arena };
         const slot_states = try buildSlotStatesWithSink(allocator, &state_sink, state_spec);
@@ -1357,9 +1387,14 @@ pub const MetalExecutor = struct {
 
         // 2. Prepare verify `StepScratchPlan` at `post_stage_off` (all verify `PHASE_PERSISTENT`
         //    buffers allocated & host-staged BEFORE `beginCommandBuffer` -> 0 `Error.Busy`, 0 CPU races!).
+        const use_q2_verify = self.weights.lm_head == .hint8 and
+            self.weights.lm_head_q2 != null and
+            m_verify >= 1 and m_verify <= 16;
         const dev_in: forward_dataflow.DeviceVerifyInput = .{
             .ids_i32 = draft_host.draft_ids_gpu, // exact [1 + cap] i32
             .ple_prev_hist = ple_prev_hist_opt,
+            .q2_greedy_ids_out = if (use_q2_verify) verify_argmax_gpu else null,
+            .q2_nonfinite_flag = if (use_q2_verify) draft_host.nonfinite_flag else null,
         };
         const prep = try forward_dataflow.prepareForwardStep(
             self.ctx.dev,
@@ -1441,25 +1476,28 @@ pub const MetalExecutor = struct {
             true,
             telemetry,
         );
-        enc.memoryBarrierBuffers();
-
         // 3c. GPU Argmax + NaN/Inf check across all `1 + cap` verify logit rows
-        var logits_m = try qs.Tensor.initContiguous(
-            sl.logits_f32.mtlBuf(),
-            sl.logits_f32.byteOffset(),
-            sl.logits_f32.hostPtr(),
-            &.{ @intCast(m_verify), vocab },
-            .float32,
-        );
-        logits_m.owner = sl.logits_f32.owner;
-        _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(self.ctx.dev, &self.ctx.pipelines, enc, .{
-            .logits = logits_m,
-            .part_val = draft_host.part_val,
-            .part_idx = draft_host.part_idx,
-            .out_ids = verify_argmax_gpu,
-            .nonfinite_flag = draft_host.nonfinite_flag,
-            .dst_offset = 0,
-        });
+        //     (skipped when V1 Q2-G64 + Top-16 HINT8 rerank already wrote `verify_argmax_gpu`
+        //      and checked `nonfinite_flag` inside `encodeForwardStepIntoEncoder`!)
+        if (!meta.used_q2_greedy_lm_head) {
+            enc.memoryBarrierBuffers();
+            var logits_m = try qs.Tensor.initContiguous(
+                sl.logits_f32.mtlBuf(),
+                sl.logits_f32.byteOffset(),
+                sl.logits_f32.hostPtr(),
+                &.{ @intCast(m_verify), vocab },
+                .float32,
+            );
+            logits_m.owner = sl.logits_f32.owner;
+            _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                .logits = logits_m,
+                .part_val = draft_host.part_val,
+                .part_idx = draft_host.part_idx,
+                .out_ids = verify_argmax_gpu,
+                .nonfinite_flag = draft_host.nonfinite_flag,
+                .dst_offset = 0,
+            });
+        }
 
         // 4. ONE `commitAndWait()` for the entire draft + verify + argmax chain!
         const t_before_commit_ns = gpu_step.monotonicNowNs();
@@ -2078,11 +2116,13 @@ test "metal_executor: real 40-layer Qwen4-35B-A3B-HINT4L arena plan (weights + s
 
     // 1. Weights arena plan: with zero-copy joined HINT8 `w_q` views (`in_proj_qkvz` -720MiB,
     //    `joined_qkvi` -192.5MiB, `shared_gate_up` -80MiB, `ple.joined_kv` -20MiB = -1,012.5MiB),
-    //    derived overhead drops from ~1,750 MiB to ~740 MiB (`moe_enb 480MiB + hc_jhs 173MiB + router/scales ~88MiB`).
+    //    derived overhead is ~740 MiB (`moe_enb 480MiB + hc_jhs 173MiB + router/scales ~88MiB`)
+    //    plus ~152 MiB for load-time Q2-G64 LM-head (`lm_head_q2`) when enabled.
     const raw_bytes = idx.totalTensorBytes();
     const planned_w = try model_weights.planWeightsArenaBytes(alloc, &idx, cfg, .hint8);
-    try testing.expect(planned_w > raw_bytes + 600 * 1024 * 1024);
-    try testing.expect(planned_w < raw_bytes + 850 * 1024 * 1024);
+    const q2_extra: u64 = if (model_weights.q2LmHeadEnabled()) 152 * 1024 * 1024 else 0;
+    try testing.expect(planned_w > raw_bytes + 600 * 1024 * 1024 + q2_extra);
+    try testing.expect(planned_w < raw_bytes + 850 * 1024 * 1024 + q2_extra + 16 * 1024 * 1024);
 
     // 2. State arena plan for real ctx=32768, chunk=18432, max_concurrent=1:
     //    verify exact byte-for-byte match against real `qs.Arena` allocation.

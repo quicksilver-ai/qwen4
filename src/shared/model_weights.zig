@@ -11,6 +11,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const qs = @import("quicksilver");
 const turbonax = @import("turbonax");
+const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const config = @import("../config.zig");
 const route = @import("../route.zig");
 const ckpt = @import("checkpoint_loader.zig");
@@ -188,12 +189,37 @@ pub fn mtpQ4Enabled() bool {
     return true;
 }
 
+/// Reads `MLX_SERVE_QWEN4_Q2_LM_HEAD` (default `true`; `"0"`, `"false"`, `"no"`, `"off"` disables it).
+pub fn q2LmHeadEnabled() bool {
+    if (std.c.getenv("MLX_SERVE_QWEN4_Q2_LM_HEAD")) |raw| {
+        const s = std.mem.trim(u8, std.mem.sliceTo(raw, 0), " \t\r\n");
+        if (std.mem.eql(u8, s, "0") or
+            std.ascii.eqlIgnoreCase(s, "false") or
+            std.ascii.eqlIgnoreCase(s, "no") or
+            std.ascii.eqlIgnoreCase(s, "off"))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub const LmHeadQ2 = struct {
+    wq_q2: qs.Tensor,
+    ws_q2: qs.Tensor,
+    wb_q2: qs.Tensor,
+    dummy_mask: qs.Tensor,
+    vocab: u32,
+    k_dim: u32,
+};
+
 pub const LoadedQwen4Weights = struct {
     allocator: Allocator,
     prefix: []const u8,
     active_route: route.ActiveRoute,
     embed_tokens: qs.Tensor,
     lm_head: LinearTensor,
+    lm_head_q2: ?LmHeadQ2 = null,
     final_mixer: HcTensorBlock,
     layers: []LayerTensors,
     /// Optional in-checkpoint MTP draft head (`mtp.*`, `language_model.mtp.*`, `model.language_model.mtp.*`).
@@ -1706,6 +1732,33 @@ fn loadModelWeightsWithSink(
         break :blk try loadLinearTensor(sink, idx, std.fmt.bufPrint(&nb, "{s}.lm_head", .{prefix}) catch return error.MissingRequiredWeight, active_route, &count, &bytes);
     };
 
+    var lm_head_q2_opt: ?LmHeadQ2 = null;
+    if (q2LmHeadEnabled() and lm_head == .hint8) {
+        const h8 = lm_head.hint8;
+        const vocab_u32: u32 = @intCast(h8.w_q.shape[0]);
+        const k_u32: u32 = @intCast(h8.w_q.shape[1]);
+        if (k_u32 >= 256 and k_u32 % 256 == 0 and
+            turbonax_nax_int8.q2_lm_head.numTgsForGemv(vocab_u32) >= turbonax_nax_int8.q2_lm_head.MIN_NUM_TGS)
+        {
+            const wq_q2 = try sink.allocTensor(&.{ @intCast(vocab_u32), @intCast(k_u32 / 4) }, .uint8);
+            const ws_q2 = try sink.allocTensor(&.{ @intCast(vocab_u32), @intCast(k_u32 / 64) }, .float16);
+            const wb_q2 = try sink.allocTensor(&.{ @intCast(vocab_u32), @intCast(k_u32 / 64) }, .float16);
+            const dummy_mask = try sink.allocTensor(&.{1}, .uint8);
+            if (!sink.isPlan()) {
+                if (dummy_mask.hostSlice(u8)) |ms| ms[0] = 0;
+            }
+            bytes += wq_q2.nbytes() + ws_q2.nbytes() + wb_q2.nbytes() + dummy_mask.nbytes();
+            lm_head_q2_opt = .{
+                .wq_q2 = wq_q2,
+                .ws_q2 = ws_q2,
+                .wb_q2 = wb_q2,
+                .dummy_mask = dummy_mask,
+                .vocab = vocab_u32,
+                .k_dim = k_u32,
+            };
+        }
+    }
+
     const layers = try allocator.alloc(LayerTensors, cfg.num_hidden_layers);
     errdefer allocator.free(layers);
 
@@ -1845,6 +1898,7 @@ fn loadModelWeightsWithSink(
         .active_route = active_route,
         .embed_tokens = embed_tokens,
         .lm_head = lm_head,
+        .lm_head_q2 = lm_head_q2_opt,
         .final_mixer = final_mixer,
         .layers = layers,
         .mtp = mtp_block,
