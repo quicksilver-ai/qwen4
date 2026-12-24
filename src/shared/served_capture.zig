@@ -945,10 +945,10 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .ple_format = .hint4xl_g16_m8,
             .ple_k4 = true,
             .ple_emb_dim = 1024,
-            // Include M=4160 (>4096) alongside 512..4096 so BOTH `encodeMoeCoopStage1Hint4lB256`
-            // (inline 4-bit, M=512..4096) AND `encodeMoeCoopStage1DirectB256` (unpacked INT8, M>4096)
-            // + `Stage2 DET5 BM=64` are AOT-captured into `qwen4_served.metallib` (`rt_jit == 0`).
-            .ms = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16, 32, 62, 64, 65, 512, 1024, 2048, 4096, 4160 },
+            // Include M=4672 (>4608 S1 inline cap) and M=7232 (>7168 S2 inline cap) alongside
+            // 512..4096 so BOTH inline 4-bit Stage-1/Stage-2 AND unpacked INT8 Stage-1/Stage-2
+            // (`DET5 BM=64`) are AOT-captured into `qwen4_served.metallib` (`rt_jit == 0`).
+            .ms = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16, 32, 62, 64, 65, 512, 1024, 2048, 4096, 4672, 7232 },
             .kv_positions = hint8_kv_positions,
         },
         // Served PLE K=4/D=3 with emb=2048 AND deferred_write=false (`ple_on_l0=true` -> captures L753 + 10240x2048):
@@ -1032,7 +1032,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         },
     };
 
-    var tok_buf: [4160]u32 = undefined;
+    var tok_buf: [7232]u32 = undefined;
     for (&tok_buf, 0..) |*t, i| t.* = @intCast((i * 17 + 3) % 1024);
 
     for (variants) |v| {

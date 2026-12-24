@@ -1,7 +1,7 @@
 recipe:
   schema: 2
   extends: apple10@oq4e
-  description: "Qwen4 M5 Ultra 512 GiB oq4e BF16 route pin (prefill_chunk=18432; refuses HINT8 packs)"
+  description: "[EXPERIMENTAL] Qwen4 M5 Ultra 512 GiB oq4e route pin (prefill_chunk=18432; refuses HINT8 packs; experimental until text matches stock MLX)"
 
 target:
   vendor: apple
