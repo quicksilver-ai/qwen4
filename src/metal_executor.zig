@@ -1669,7 +1669,8 @@ pub const MetalExecutor = struct {
     }
 
     /// Drafts up to `max_draft` (`1..MAX_DRAFT_TOKENS`) candidate tokens greedily behind the
-    /// active drafter interface (MTP first, DFlash2 next), strictly READ-ONLY on live slot state.
+    /// active drafter interface (MTP first, DFlash2 next); target trunk KV/GDN/QSA/PLE state stays
+    /// read-only (Round-0 DFlash2 flushes any deferred prefill append into its own context ring first).
     pub fn draftStep(
         self: *MetalExecutor,
         slot: u32,

@@ -10,8 +10,9 @@
 //!   2. Supports `2..MAX_VERIFY_TOKENS` (`2..8`) verify rows and any drafter behind
 //!      `quickdraft.DrafterKind` (`.mtp` first, `.dflash2` next). Nothing in the verify
 //!      pass, `quickdraft` session, or atomic commit assumes depth 2.
-//!   3. `draftStep` and `verifyStep` are strictly READ-ONLY on live GPU slot state (GDN,
-//!      Full-Attention KV/QSA, PLE, and drafter state).
+//!   3. `draftStep` and `verifyStep` keep target trunk GPU slot state (GDN, Full-Attention
+//!      KV/QSA, PLE) strictly read-only; Round-0 DFlash2 draft flushes any deferred prefill
+//!      append into DFlash2's own circular context ring in the same CommandBuffer before drafting.
 //!   4. ONE single-owner `commitSpeculativeRound(slot, accepted, verified_tokens)` moves
 //!      ALL 4 GPU subsystems atomically in one CommandBuffer — zero per-subsystem rewind.
 

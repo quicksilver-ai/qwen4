@@ -286,6 +286,21 @@ const Qwen4EngineRuntime = struct {
     decode_tps: f64 = 0.0,
     prefill_tps: f64 = 0.0,
     worker: ?std.Thread = null,
+    sampler_scratch: SamplerScratch = .{},
+
+    pub const SamplerCand = struct {
+        tok: u32,
+        logit: f32,
+        weight: f64,
+    };
+
+    pub const SamplerScratch = struct {
+        cands: std.ArrayList(SamplerCand) = .empty,
+
+        pub fn deinit(self: *SamplerScratch, allocator: std.mem.Allocator) void {
+            self.cands.deinit(allocator);
+        }
+    };
 
     fn open(o: *const Open, out_info: *Info, out_verdict: *Verdict) ?*Qwen4EngineRuntime {
         const alloc = std.heap.smp_allocator;
@@ -346,6 +361,7 @@ const Qwen4EngineRuntime = struct {
         if (self.worker) |t| t.join();
 
         vtable_mod.vtable.close(self.model_handle);
+        self.sampler_scratch.deinit(self.allocator);
         self.queue.deinit(self.allocator);
         self.allocator.destroy(self);
     }
@@ -514,8 +530,47 @@ const Qwen4EngineRuntime = struct {
             sampling.logit_bias.len == 0;
     }
 
+    fn candBetter(_: void, a: SamplerCand, b: SamplerCand) bool {
+        if (a.logit != b.logit) return a.logit > b.logit;
+        return a.tok < b.tok;
+    }
+
+    /// In-place `O(N)` expected-time selection placing the exact top `k` candidates
+    /// (by `candBetter`: logit desc, token id asc) into `items[0..k]` without sorting the tail.
+    fn selectTopK(items: []SamplerCand, k: usize) void {
+        if (k == 0 or k >= items.len) return;
+        var lo: usize = 0;
+        var hi: usize = items.len;
+        while (hi - lo > 1) {
+            const mid = lo + (hi - lo) / 2;
+            const last = hi - 1;
+            // Median-of-3 pivot placed at `last`.
+            if (candBetter({}, items[mid], items[lo])) std.mem.swap(SamplerCand, &items[lo], &items[mid]);
+            if (candBetter({}, items[last], items[lo])) std.mem.swap(SamplerCand, &items[lo], &items[last]);
+            if (candBetter({}, items[mid], items[last])) std.mem.swap(SamplerCand, &items[mid], &items[last]);
+            const pivot = items[last];
+
+            var store: usize = lo;
+            var j: usize = lo;
+            while (j < last) : (j += 1) {
+                if (candBetter({}, items[j], pivot)) {
+                    std.mem.swap(SamplerCand, &items[store], &items[j]);
+                    store += 1;
+                }
+            }
+            std.mem.swap(SamplerCand, &items[store], &items[last]);
+            if (store == k) {
+                return;
+            } else if (store < k) {
+                lo = store + 1;
+            } else {
+                hi = store;
+            }
+        }
+    }
+
     fn sampleNextToken(
-        allocator: std.mem.Allocator,
+        self: *Qwen4EngineRuntime,
         logits: vtable_mod.QsLogitsView,
         sampling: Sampling,
         rng: *std.Random.DefaultPrng,
@@ -523,7 +578,7 @@ const Qwen4EngineRuntime = struct {
         if (logits.ptr == null or logits.len == 0) return 0;
         const n: usize = @intCast(logits.len);
         const f32_ptr: [*]const f32 = @ptrCast(@alignCast(logits.ptr.?));
-        return sampleNextTokenSlice(allocator, f32_ptr[0..n], sampling, rng);
+        return sampleNextTokenSliceWithScratch(self.allocator, &self.sampler_scratch, f32_ptr[0..n], sampling, rng);
     }
 
     fn sampleNextTokenSlice(
@@ -532,10 +587,22 @@ const Qwen4EngineRuntime = struct {
         sampling: Sampling,
         rng: *std.Random.DefaultPrng,
     ) u32 {
+        var scratch: SamplerScratch = .{};
+        defer scratch.deinit(allocator);
+        return sampleNextTokenSliceWithScratch(allocator, &scratch, raw_logits, sampling, rng);
+    }
+
+    fn sampleNextTokenSliceWithScratch(
+        allocator: std.mem.Allocator,
+        scratch: *SamplerScratch,
+        raw_logits: []const f32,
+        sampling: Sampling,
+        rng: *std.Random.DefaultPrng,
+    ) u32 {
         const n = raw_logits.len;
         if (n == 0) return 0;
 
-        // Find finite argmax (used by greedy path and as the guaranteed top-1 floor for filtering).
+        // Find argmax (skipping NaNs, tie-breaking to lowest token id; `+inf` wins as in mlx-serve/quickengine).
         var max_v: f32 = -std.math.inf(f32);
         var best_i: u32 = 0;
         for (raw_logits, 0..) |v, i| {
@@ -544,10 +611,10 @@ const Qwen4EngineRuntime = struct {
                 best_i = @intCast(i);
             }
         }
-        if (!std.math.isFinite(max_v)) return 0;
+        if (max_v == -std.math.inf(f32)) return 0;
 
-        // Greedy path when temperature <= 0 or top_k == 1.
-        if (sampling.temperature <= 0.0 or sampling.top_k == 1) {
+        // Greedy path when temperature <= 0, top_k == 1, min_p >= 1.0, or max logit is +inf.
+        if (sampling.temperature <= 0.0 or sampling.top_k == 1 or sampling.min_p >= 1.0 or std.math.isPositiveInf(max_v)) {
             return best_i;
         }
 
@@ -560,7 +627,7 @@ const Qwen4EngineRuntime = struct {
         if (!has_top_k and !has_top_p and !has_min_p) {
             var sum: f64 = 0.0;
             for (raw_logits) |v| {
-                if (std.math.isNan(v)) continue;
+                if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
                 const scaled = @as(f64, (v - max_v) * inv_t);
                 if (scaled > -80.0) sum += @exp(scaled);
             }
@@ -568,7 +635,7 @@ const Qwen4EngineRuntime = struct {
             const target = rng.random().float(f64) * sum;
             var acc: f64 = 0.0;
             for (raw_logits, 0..) |v, i| {
-                if (std.math.isNan(v)) continue;
+                if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
                 const scaled = @as(f64, (v - max_v) * inv_t);
                 if (scaled > -80.0) {
                     acc += @exp(scaled);
@@ -578,52 +645,102 @@ const Qwen4EngineRuntime = struct {
             return best_i;
         }
 
-        // Filtered sampling (`top_k` -> `min_p` -> `top_p`) on temperature-scaled probabilities.
-        // Tokens with `scaled <= -40.0` have weight `< 4.3e-18` (below f64 epsilon relative to max).
-        const Cand = struct {
-            tok: u32,
-            logit: f32,
-            weight: f64,
-        };
+        // Filtered sampling (`top_k ∩ min_p`, then `top_p`) on temperature-scaled probabilities
+        // reusing `scratch.cands` (zero per-token heap allocation after warmup, zero full-vocab sort).
+        // Tokens with `scaled < -40.0` have weight `< 4.3e-18` (below f64 epsilon relative to max).
         const min_scaled: f64 = if (has_min_p) @max(-40.0, @log(@as(f64, sampling.min_p))) else -40.0;
+        const fast_cut: f64 = @max(min_scaled, -10.0);
 
-        var cands: std.ArrayList(Cand) = .empty;
-        defer cands.deinit(allocator);
+        scratch.cands.clearRetainingCapacity();
+        var full_total_w: f64 = 0.0;
+        var high_w: f64 = 0.0;
+
+        // Pass 1 (fast exact tier): collect only high-weight candidates (`scaled >= max(min_scaled, -10.0)`),
+        // while accumulating exact `full_total_w` across all `scaled >= min_scaled` tokens.
+        // Because every skipped token has strictly lower logit than every kept candidate,
+        // the exact top-k / top-p prefix lies entirely inside `scratch.cands` whenever:
+        //   - `has_top_k` and `cands.len >= k`, OR
+        //   - `!has_top_k and has_top_p` and `high_w >= top_p * full_total_w`, OR
+        //   - `min_scaled >= fast_cut` (all surviving tokens already collected).
         for (raw_logits, 0..) |v, i| {
             if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
             const scaled = @as(f64, (v - max_v) * inv_t);
-            if (scaled < min_scaled and @as(u32, @intCast(i)) != best_i) continue;
-            cands.append(allocator, .{
-                .tok = @intCast(i),
-                .logit = v,
-                .weight = @exp(scaled),
-            }) catch return best_i;
-        }
-        if (cands.items.len <= 1) return best_i;
-
-        std.mem.sort(Cand, cands.items, {}, struct {
-            fn lessThan(_: void, a: Cand, b: Cand) bool {
-                if (a.logit != b.logit) return a.logit > b.logit;
-                return a.tok < b.tok;
+            const is_best = @as(u32, @intCast(i)) == best_i;
+            if (scaled < min_scaled and !is_best) continue;
+            const w = @exp(scaled);
+            full_total_w += w;
+            if (scaled >= fast_cut or is_best) {
+                scratch.cands.append(allocator, .{
+                    .tok = @intCast(i),
+                    .logit = v,
+                    .weight = w,
+                }) catch return best_i;
+                high_w += w;
             }
-        }.lessThan);
-
-        var keep: usize = cands.items.len;
-        if (has_top_k) {
-            keep = @min(keep, @as(usize, @intCast(sampling.top_k)));
         }
-        if (keep == 0) return best_i;
 
+        const k_lim: usize = if (has_top_k) @as(usize, @intCast(sampling.top_k)) else 0;
+        const fast_tier_complete = (min_scaled >= fast_cut) or
+            (has_top_k and scratch.cands.items.len >= k_lim) or
+            (!has_top_k and has_top_p and high_w >= @as(f64, sampling.top_p) * full_total_w);
+
+        if (!fast_tier_complete) {
+            // Exact fallback for ultra-flat / extreme-temperature distributions: collect all `scaled >= min_scaled`.
+            scratch.cands.clearRetainingCapacity();
+            for (raw_logits, 0..) |v, i| {
+                if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
+                const scaled = @as(f64, (v - max_v) * inv_t);
+                const is_best = @as(u32, @intCast(i)) == best_i;
+                if (scaled < min_scaled and !is_best) continue;
+                scratch.cands.append(allocator, .{
+                    .tok = @intCast(i),
+                    .logit = v,
+                    .weight = @exp(scaled),
+                }) catch return best_i;
+            }
+        }
+        if (scratch.cands.items.len <= 1) return best_i;
+
+        var keep: usize = scratch.cands.items.len;
+        if (has_top_k) {
+            keep = @min(keep, k_lim);
+            if (keep == 0) return best_i;
+            if (scratch.cands.items.len > keep) {
+                selectTopK(scratch.cands.items, keep);
+            }
+            std.mem.sort(SamplerCand, scratch.cands.items[0..keep], {}, candBetter);
+        } else if (has_top_p) {
+            std.mem.sort(SamplerCand, scratch.cands.items, {}, candBetter);
+        } else {
+            // min_p only: order does not change multinomial distribution, but sort only when small?
+            // Keep ascending token order (already in ascending `i` order from the scan!) for exact
+            // streaming CDF matching without sorting at all.
+            if (full_total_w <= 0.0) return best_i;
+            const target = rng.random().float(f64) * full_total_w;
+            var acc: f64 = 0.0;
+            for (scratch.cands.items) |c| {
+                acc += c.weight;
+                if (acc >= target) return c.tok;
+            }
+            return scratch.cands.items[scratch.cands.items.len - 1].tok;
+        }
+
+        // Exact denominator: for `!has_top_k` (top_p over all min_p survivors), use `full_total_w`
+        // so the fast-tier nucleus cutoff is 100% identical to full-vocab sorting.
         var total_w: f64 = 0.0;
-        for (cands.items[0..keep]) |c| total_w += c.weight;
-        if (total_w <= 0.0) return cands.items[0].tok;
+        if (has_top_k) {
+            for (scratch.cands.items[0..keep]) |c| total_w += c.weight;
+        } else {
+            total_w = full_total_w;
+        }
+        if (total_w <= 0.0) return scratch.cands.items[0].tok;
 
         var sample_sum: f64 = total_w;
         if (has_top_p) {
             const thresh: f64 = @as(f64, sampling.top_p) * total_w;
             var cum: f64 = 0.0;
             var p_keep: usize = 0;
-            for (cands.items[0..keep], 0..) |c, idx| {
+            for (scratch.cands.items[0..keep], 0..) |c, idx| {
                 cum += c.weight;
                 p_keep = idx + 1;
                 if (cum >= thresh) break;
@@ -634,11 +751,11 @@ const Qwen4EngineRuntime = struct {
 
         const target = rng.random().float(f64) * sample_sum;
         var acc: f64 = 0.0;
-        for (cands.items[0..keep]) |c| {
+        for (scratch.cands.items[0..keep]) |c| {
             acc += c.weight;
             if (acc >= target) return c.tok;
         }
-        return cands.items[keep - 1].tok;
+        return scratch.cands.items[keep - 1].tok;
     }
 
     fn runOneRequest(self: *Qwen4EngineRuntime, req: *QueuedReq) void {
@@ -739,7 +856,7 @@ const Qwen4EngineRuntime = struct {
 
         var rng = std.Random.DefaultPrng.init(if (req.sampling.seeded) req.sampling.seed else (req.id ^ t_pf_end));
         var cur_logits = last_logits;
-        var next_tok = sampleNextToken(self.allocator, cur_logits, req.sampling, &rng);
+        var next_tok = self.sampleNextToken(cur_logits, req.sampling, &rng);
         var top_buf: [255]Bias = undefined;
         var emitted: u32 = 0;
         var finish_reason: Reason = .length;
@@ -864,7 +981,7 @@ const Qwen4EngineRuntime = struct {
                                 _ = req.sink.event(req.sink.ctx, req.id, &ev);
                                 return;
                             }
-                            const last_t = sampleNextToken(self.allocator, d_logits[0], req.sampling, &rng);
+                            const last_t = self.sampleNextToken(d_logits[0], req.sampling, &rng);
                             if (self.shouldStopBeforeEmit(req, last_t)) {
                                 finish_reason = .stop;
                                 break;
@@ -924,7 +1041,7 @@ const Qwen4EngineRuntime = struct {
                                     _ = req.sink.event(req.sink.ctx, req.id, &ev);
                                     return;
                                 }
-                                const t1 = sampleNextToken(self.allocator, d_logits[0], req.sampling, &rng);
+                                const t1 = self.sampleNextToken(d_logits[0], req.sampling, &rng);
                                 if (self.shouldStopBeforeEmit(req, t1)) {
                                     finish_reason = .stop;
                                     break;
@@ -994,7 +1111,7 @@ const Qwen4EngineRuntime = struct {
                                     _ = req.sink.event(req.sink.ctx, req.id, &ev);
                                     return;
                                 }
-                                const t1 = sampleNextToken(self.allocator, d_logits[0], req.sampling, &rng);
+                                const t1 = self.sampleNextToken(d_logits[0], req.sampling, &rng);
                                 if (self.shouldStopBeforeEmit(req, t1)) {
                                     finish_reason = .stop;
                                     break;
@@ -1035,7 +1152,7 @@ const Qwen4EngineRuntime = struct {
                                     _ = req.sink.event(req.sink.ctx, req.id, &ev);
                                     return;
                                 }
-                                const t1 = sampleNextToken(self.allocator, d_logits[0], req.sampling, &rng);
+                                const t1 = self.sampleNextToken(d_logits[0], req.sampling, &rng);
                                 if (self.shouldStopBeforeEmit(req, t1)) {
                                     finish_reason = .stop;
                                     break;
@@ -1076,7 +1193,7 @@ const Qwen4EngineRuntime = struct {
                             }
 
                             for (0..packed_round.len) |vi| {
-                                target_argmax[vi] = sampleNextToken(self.allocator, v_logits[vi], req.sampling, &rng);
+                                target_argmax[vi] = self.sampleNextToken(v_logits[vi], req.sampling, &rng);
                             }
                         }
                         var eval_target = target_argmax;
@@ -1328,7 +1445,7 @@ const Qwen4EngineRuntime = struct {
                 return;
             }
             cur_logits = d_logits[0];
-            next_tok = sampleNextToken(self.allocator, cur_logits, req.sampling, &rng);
+            next_tok = self.sampleNextToken(cur_logits, req.sampling, &rng);
         }
 
         const t_dec1 = nowNs();
@@ -1618,5 +1735,99 @@ test "engine_entry: sampleNextToken enforces top_k, min_p, top_p, and NaN safety
             &rng,
         );
         try std.testing.expect(tok == 1 or tok == 2);
+    }
+
+    // Blocking review #1: min_p == 1.0 returns argmax even at temperature = 2.0 (matches mlx-serve / mlx-lm).
+    for (0..64) |_| {
+        const tok = Qwen4EngineRuntime.sampleNextTokenSlice(
+            std.testing.allocator,
+            &logits,
+            .{ .temperature = 2.0, .min_p = 1.0 },
+            &rng,
+        );
+        try std.testing.expectEqual(@as(u32, 1), tok);
+    }
+
+    // Non-blocking review #8: +inf logits return the lowest-id +inf token (both greedy and T > 0);
+    // all-NaN / all--inf bail to token 0.
+    const pos_inf_logits = [_]f32{ 5.0, std.math.inf(f32), 100.0, std.math.inf(f32) };
+    try std.testing.expectEqual(@as(u32, 1), Qwen4EngineRuntime.sampleNextTokenSlice(std.testing.allocator, &pos_inf_logits, .{ .temperature = 0.0 }, &rng));
+    try std.testing.expectEqual(@as(u32, 1), Qwen4EngineRuntime.sampleNextTokenSlice(std.testing.allocator, &pos_inf_logits, .{ .temperature = 2.0, .top_p = 0.9 }, &rng));
+    const all_bad = [_]f32{ std.math.nan(f32), -std.math.inf(f32) };
+    try std.testing.expectEqual(@as(u32, 0), Qwen4EngineRuntime.sampleNextTokenSlice(std.testing.allocator, &all_bad, .{ .temperature = 1.0 }, &rng));
+
+    // Non-blocking review #9: reusable SamplerScratch + fast two-tier top_p & O(N) top_k QuickSelect
+    // match a brute-force full-sort reference token-for-token across peaked & flat distributions.
+    var scratch: Qwen4EngineRuntime.SamplerScratch = .{};
+    defer scratch.deinit(std.testing.allocator);
+    var big_logits: [2048]f32 = undefined;
+    var gen = std.Random.DefaultPrng.init(0x70991234);
+    for (&big_logits, 0..) |*v, idx| {
+        // Peaked distribution: top 16 within [12, 15], rest spread down to -20.
+        v.* = if (idx < 16) 12.0 + gen.random().float(f32) * 3.0 else -20.0 + gen.random().float(f32) * 20.0;
+    }
+    var flat_logits: [2048]f32 = undefined;
+    for (&flat_logits) |*v| v.* = -0.2 + gen.random().float(f32) * 0.4;
+
+    const bruteForce = struct {
+        fn sample(alloc: std.mem.Allocator, raw: []const f32, s: Sampling, r: *std.Random.DefaultPrng) !u32 {
+            var max_v: f32 = -std.math.inf(f32);
+            var best_i: u32 = 0;
+            for (raw, 0..) |v, i| if (!std.math.isNan(v) and v > max_v) {
+                max_v = v;
+                best_i = @intCast(i);
+            };
+            const inv_t = 1.0 / s.temperature;
+            const min_sc: f64 = if (s.min_p > 0.0 and s.min_p < 1.0) @max(-40.0, @log(@as(f64, s.min_p))) else -40.0;
+            var cs: std.ArrayList(Qwen4EngineRuntime.SamplerCand) = .empty;
+            defer cs.deinit(alloc);
+            for (raw, 0..) |v, i| {
+                const sc = @as(f64, (v - max_v) * inv_t);
+                if (sc < min_sc and @as(u32, @intCast(i)) != best_i) continue;
+                try cs.append(alloc, .{ .tok = @intCast(i), .logit = v, .weight = @exp(sc) });
+            }
+            std.mem.sort(Qwen4EngineRuntime.SamplerCand, cs.items, {}, Qwen4EngineRuntime.candBetter);
+            var keep: usize = cs.items.len;
+            if (s.top_k > 0 and s.top_k < raw.len) keep = @min(keep, @as(usize, @intCast(s.top_k)));
+            var tot: f64 = 0.0;
+            for (cs.items[0..keep]) |c| tot += c.weight;
+            var ssum = tot;
+            if (s.top_p > 0.0 and s.top_p < 1.0) {
+                const th = @as(f64, s.top_p) * tot;
+                var cum: f64 = 0.0;
+                var pk: usize = 0;
+                for (cs.items[0..keep], 0..) |c, idx| {
+                    cum += c.weight;
+                    pk = idx + 1;
+                    if (cum >= th) break;
+                }
+                keep = @max(pk, 1);
+                ssum = cum;
+            }
+            const tgt = r.random().float(f64) * ssum;
+            var acc: f64 = 0.0;
+            for (cs.items[0..keep]) |c| {
+                acc += c.weight;
+                if (acc >= tgt) return c.tok;
+            }
+            return cs.items[keep - 1].tok;
+        }
+    }.sample;
+
+    const cfgs = [_]Sampling{
+        .{ .temperature = 1.0, .top_p = 0.95 },
+        .{ .temperature = 1.0, .top_k = 20 },
+        .{ .temperature = 1.0, .top_k = 40, .top_p = 0.9, .min_p = 0.02 },
+    };
+    for ([_][]const f32{ &big_logits, &flat_logits }) |arr| {
+        for (cfgs) |cfg| {
+            var r_fast = std.Random.DefaultPrng.init(0xc0ffee01);
+            var r_ref = std.Random.DefaultPrng.init(0xc0ffee01);
+            for (0..64) |_| {
+                const got = Qwen4EngineRuntime.sampleNextTokenSliceWithScratch(std.testing.allocator, &scratch, arr, cfg, &r_fast);
+                const exp = try bruteForce(std.testing.allocator, arr, cfg, &r_ref);
+                try std.testing.expectEqual(exp, got);
+            }
+        }
     }
 }

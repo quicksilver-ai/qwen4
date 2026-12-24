@@ -1753,9 +1753,20 @@ test "qwen4_model: encodeQsaPoolKPrep matches 6-op stock chain 0-ULP on Metal GP
         const rot_bf16 = try arena.allocTensor(&.{ 1, 1, @intCast(tc.n_blocks), 128 }, .bfloat16);
 
         var prng = std.Random.DefaultPrng.init(0x95a00001 ^ tc.n_blocks ^ tc.rope_dims);
-        for (k_cat.hostSlice(u16).?) |*dst| {
+        const k_s = k_cat.hostSlice(u16).?;
+        for (k_s) |*dst| {
             const fv: f32 = (prng.random().float(f32) - 0.5) * 4.0;
             dst.* = @truncate(@as(u32, @bitCast(fv)) >> 16);
+        }
+        // Plant adversarial rounding-grouping row in block 0:
+        // x[0] = 1.0 (bf16 0x3f80), x[1] = x[33] = 2^-12 (bf16 0x3980), all other channels 0.
+        // Differentiates qs_rms_norm_bf16 vec8 grouping (ss = 1.0) from naive strided grouping (ss = 1 + 2^-23).
+        for (0..ratio) |r| {
+            const row = k_s[r * 128 .. (r + 1) * 128];
+            @memset(row, 0);
+            row[0] = 0x3f80;
+            row[1] = 0x3980;
+            row[33] = 0x3980;
         }
         for (norm_w.hostSlice(u16).?) |*dst| {
             const fv: f32 = 0.5 + prng.random().float(f32);
@@ -1801,6 +1812,90 @@ test "qwen4_model: encodeQsaPoolKPrep matches 6-op stock chain 0-ULP on Metal GP
             .nb_cached = tc.nb_cached,
             .rope_dims = tc.rope_dims,
             .pos_base = tc.pos_base,
+            .eps = eps,
+            .rope_theta = theta,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqualSlices(u16, k_pool_ref.hostSlice(u16).?, k_pool_fus.hostSlice(u16).?);
+    }
+
+    // Wide-range 100,000-block stress test (12.8M BF16 outputs, exponents across 2^-12..2^2)
+    // run in 10 x 10,000-block batches to verify 0-ULP equivalence under rounding midpoints.
+    var stress_arena = try ctx.createArena(64 * 1024 * 1024);
+    defer stress_arena.deinit();
+    const batch_blocks: u32 = 10_000;
+    const total_batches: u32 = 10;
+    var prng_s = std.Random.DefaultPrng.init(0x57ce5501);
+    for (0..total_batches) |bi| {
+        try stress_arena.reset();
+        const k_cat = try stress_arena.allocTensor(&.{ @intCast(batch_blocks * ratio), 128 }, .bfloat16);
+        const norm_w = try stress_arena.allocTensor(&.{128}, .bfloat16);
+        const k_pool_ref = try stress_arena.allocTensor(&.{ @intCast(batch_blocks), 128 }, .bfloat16);
+        const k_pool_fus = try stress_arena.allocTensor(&.{ @intCast(batch_blocks), 128 }, .bfloat16);
+        const in_f32 = try stress_arena.allocTensor(&.{ @intCast(batch_blocks), @intCast(ratio), 128 }, .float32);
+        const mean_f32 = try stress_arena.allocTensor(&.{ @intCast(batch_blocks), 128 }, .float32);
+        const mean_bf16 = try stress_arena.allocTensor(&.{ @intCast(batch_blocks), 128 }, .bfloat16);
+        const norm_bf16 = try stress_arena.allocTensor(&.{ @intCast(batch_blocks), 128 }, .bfloat16);
+        const rot_bf16 = try stress_arena.allocTensor(&.{ 1, 1, @intCast(batch_blocks), 128 }, .bfloat16);
+
+        const k_s = k_cat.hostSlice(u16).?;
+        for (k_s) |*dst| {
+            const rbits = prng_s.random().int(u32);
+            const sign: u16 = @intCast((rbits & 1) << 15);
+            // Exponent in [115..129] -> 2^-12 .. 2^2 (covers sub-ULP sum collisions & normal scales).
+            const exp_u: u16 = @intCast(115 + ((rbits >> 1) % 15));
+            const mant: u16 = @intCast((rbits >> 8) & 0x7f);
+            dst.* = sign | (exp_u << 7) | mant;
+        }
+        // Re-plant the adversarial row on block 0 of batch 0 with unit weights and near-midpoint weight.
+        if (bi == 0) {
+            for (0..ratio) |r| {
+                const row = k_s[r * 128 .. (r + 1) * 128];
+                @memset(row, 0);
+                row[0] = 0x3f80;
+                row[1] = 0x3980;
+                row[33] = 0x3980;
+            }
+        }
+        for (norm_w.hostSlice(u16).?) |*dst| {
+            const fv: f32 = 0.5 + prng_s.random().float(f32);
+            dst.* = @truncate(@as(u32, @bitCast(fv)) >> 16);
+        }
+
+        const rope_d: u32 = if ((bi & 1) == 0) 64 else 128;
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+
+        var k_3d = try qs.Tensor.initContiguous(k_cat.mtlBuf(), k_cat.byteOffset(), k_cat.hostPtr(), &.{ @intCast(batch_blocks), @intCast(ratio), 128 }, .bfloat16);
+        k_3d.owner = k_cat.owner;
+        try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, k_3d, in_f32);
+        enc.memoryBarrierBuffers();
+        try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_f32, mean_f32, 1, .mean, .mlx);
+        enc.memoryBarrierBuffers();
+        try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, mean_f32, mean_bf16);
+        enc.memoryBarrierBuffers();
+        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, mean_bf16, norm_w, norm_bf16, eps, .fast_lossless);
+        enc.memoryBarrierBuffers();
+        var norm_4d = try qs.Tensor.initContiguous(norm_bf16.mtlBuf(), norm_bf16.byteOffset(), norm_bf16.hostPtr(), &.{ 1, 1, @intCast(batch_blocks), 128 }, .bfloat16);
+        norm_4d.owner = norm_bf16.owner;
+        try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, norm_4d, rot_bf16, rope_d, false, theta, @floatFromInt(ratio), 0, .mlx);
+        enc.memoryBarrierBuffers();
+        var rot_2d = try qs.Tensor.initContiguous(rot_bf16.mtlBuf(), rot_bf16.byteOffset(), rot_bf16.hostPtr(), &.{ @intCast(batch_blocks), 128 }, .bfloat16);
+        rot_2d.owner = rot_bf16.owner;
+        try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, rot_2d, k_pool_ref);
+
+        _ = try encodeQsaPoolKPrep(ctx.dev, &ctx.pipelines, &enc, .{
+            .k_cat = k_cat,
+            .norm_w = norm_w,
+            .k_pool = k_pool_fus,
+            .n_blocks = batch_blocks,
+            .ratio = ratio,
+            .nb_cached = 0,
+            .rope_dims = rope_d,
+            .pos_base = 0,
             .eps = eps,
             .rope_theta = theta,
         });

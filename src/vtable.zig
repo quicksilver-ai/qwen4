@@ -612,7 +612,8 @@ pub fn dflash2SlidingWindow(model: *anyopaque) u32 {
     return gpu.dflash2SlidingWindow();
 }
 
-/// Standalone Round-0 DFlash2 selector tree draft (1 CB, strictly READ-ONLY on live slot state).
+/// Standalone Round-0 DFlash2 selector tree draft (1 CB; flushes any deferred prefill append into
+/// DFlash2's circular context ring before drafting while leaving target trunk KV/GDN/QSA/PLE state read-only).
 pub fn draftSpeculativeTree(
     model: *anyopaque,
     slot: u32,

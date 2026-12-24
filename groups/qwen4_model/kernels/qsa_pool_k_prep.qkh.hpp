@@ -83,10 +83,43 @@ struct PoolKPrepCore {
         float v2 = Binding::eval_in(b, p, c2);
         float v3 = Binding::eval_in(b, p, c3);
 
-        // 2. RMSNorm (`.fast_lossless` -> `bf16((v * inv_rms) * w)`)
+        // 2. RMSNorm (`.fast_lossless` -> exact `qs_rms_norm_bf16` H=128 vec8 grouping):
+        //    In `qs_rms_norm_bf16` (H=128, h_v8=16), lane `t in 0..15` processes 8 contiguous
+        //    channels `x0 = x[8t..8t+3]`, `x1 = x[8t+4..8t+7]` as:
+        //      `float4 sq = metal::fma(x1, x1, x0 * x0);`
+        //      `sum_sq = (sq.x + sq.y) + (sq.z + sq.w);`
+        //    with lanes `16..31` contributing `0.0f`, then `simd_sum(sum_sq)`.
+        //    Lane `l` owns `v0=x[l]`, `v1=x[l+32]`, `v2=x[l+64]`, `v3=x[l+96]`, so every 8-lane
+        //    group `8*g..8*g+7` (`g=0..3`) holds one contiguous 8-channel block in each `v0..v3`
+        //    (`t = g, 4+g, 8+g, 12+g`). Computing the exact per-8-channel tree in-register and
+        //    placing each `sum_sq` on lane `t in 0..15` (`0.0f` on `16..31`) guarantees 0-ULP
+        //    bit-identical `ss` and `inv_rms` against `qs_rms_norm_bf16` for every BF16 input.
+        const float v0_hi = metal::simd_shuffle_down(v0, 4u);
+        const float v1_hi = metal::simd_shuffle_down(v1, 4u);
+        const float v2_hi = metal::simd_shuffle_down(v2, 4u);
+        const float v3_hi = metal::simd_shuffle_down(v3, 4u);
+        float sq0 = metal::fma(v0_hi, v0_hi, v0 * v0);
+        float sq1 = metal::fma(v1_hi, v1_hi, v1 * v1);
+        float sq2 = metal::fma(v2_hi, v2_hi, v2 * v2);
+        float sq3 = metal::fma(v3_hi, v3_hi, v3 * v3);
+        sq0 = sq0 + metal::simd_shuffle_down(sq0, 1u);
+        sq1 = sq1 + metal::simd_shuffle_down(sq1, 1u);
+        sq2 = sq2 + metal::simd_shuffle_down(sq2, 1u);
+        sq3 = sq3 + metal::simd_shuffle_down(sq3, 1u);
+        sq0 = sq0 + metal::simd_shuffle_down(sq0, 2u);
+        sq1 = sq1 + metal::simd_shuffle_down(sq1, 2u);
+        sq2 = sq2 + metal::simd_shuffle_down(sq2, 2u);
+        sq3 = sq3 + metal::simd_shuffle_down(sq3, 2u);
+        const ushort src_lane = (ushort)((lane & 3u) << 3);
+        const float g0 = metal::simd_shuffle(sq0, src_lane);
+        const float g1 = metal::simd_shuffle(sq1, src_lane);
+        const float g2 = metal::simd_shuffle(sq2, src_lane);
+        const float g3 = metal::simd_shuffle(sq3, src_lane);
+        const qs_u32 quad = lane >> 2;
+        const float lane_ss = (quad == 0u) ? g0 : ((quad == 1u) ? g1 : ((quad == 2u) ? g2 : ((quad == 3u) ? g3 : 0.0f)));
         const float eps = as_type<float>(p.qs__op_eps_bits);
-        const float ss = metal::simd_sum(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3);
-        const float inv_rms = metal::rsqrt(ss * (1.0f / 128.0f) + eps);
+        const float ss = metal::simd_sum(lane_ss);
+        const float inv_rms = metal::rsqrt(ss / 128.0f + eps);
         const float w0 = qs_bf16_to_f32(b.qs__op_norm_w[lane]);
         const float w1 = qs_bf16_to_f32(b.qs__op_norm_w[lane + 32u]);
         const float w2 = qs_bf16_to_f32(b.qs__op_norm_w[lane + 64u]);

@@ -969,16 +969,9 @@ pub fn encodeAppendContext(
             v_outs[li] = try sc.allocTensor(&.{ hkv, m, d }, .bfloat16);
         }
 
-        // Wave 3a: all `L` `kv_proj` GEMMs concurrently (for `.hint8`, layer 0 populates `ctx_cache` first).
-        if (w.layers[0].kv_proj == .hint8) {
-            try linear_dispatch.encodeLinear(dev, pcache, enc, ctx_hid, w.layers[0].kv_proj, kv_raws[0], &ctx_cache, kv_lin_sc);
-            for (1..n_layers) |li| {
-                try linear_dispatch.encodeLinear(dev, pcache, enc, ctx_hid, w.layers[li].kv_proj, kv_raws[li], &ctx_cache, kv_lin_sc);
-            }
-        } else {
-            for (w.layers, 0..) |lw, li| {
-                try linear_dispatch.encodeLinear(dev, pcache, enc, ctx_hid, lw.kv_proj, kv_raws[li], &ctx_cache, kv_lin_sc);
-            }
+        // Wave 3a: all `L` `kv_proj` GEMMs concurrently (layer 0 populates `ctx_cache` for `.hint8`, reused by layers `1..L-1`).
+        for (w.layers, 0..) |lw, li| {
+            try linear_dispatch.encodeLinear(dev, pcache, enc, ctx_hid, lw.kv_proj, kv_raws[li], &ctx_cache, kv_lin_sc);
         }
         enc.memoryBarrierBuffers();
 
