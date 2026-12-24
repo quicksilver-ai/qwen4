@@ -17,6 +17,7 @@ const turbonax = @import("turbonax");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const turbonax_gdn = @import("turbonax_gdn");
 const turbonax_quant = @import("turbonax_quant");
+const turbonax_nax_bf16 = @import("turbonax_nax_bf16");
 const qwen4_model = @import("qwen4_model");
 
 const config = @import("config.zig");
@@ -672,6 +673,362 @@ pub const MetalExecutor = struct {
 
     /// Initializes the live Metal 4.0 executor from a real SafeTensors checkpoint directory.
     /// Pre-allocates weight arena, persistent per-slot state arena, and reusable scratch arena once.
+    /// Single-owner open plan computed once from headers and config BEFORE any weight bytes are
+    /// read or GPU arenas allocated (`work/quicksilver-bees/recipes/designs/qwen4-plan-load.md`).
+    pub const OpenPlan = struct {
+        allocator: Allocator,
+        resolved_cfg: config.Config,
+        active_route: route.ActiveRoute,
+        resolved_chunk: u32,
+        prefix: []const u8,
+        load_opts: model_weights.LoadOptions,
+        ext_ple_dir: ?[]u8 = null,
+        ext_ple_prefix: ?[]const u8 = null,
+        ple_arena_bytes: u64 = 0,
+        weights_arena_bytes: u64,
+        gdn_hv: u32,
+        gdn_hk: u32,
+        gdn_dk: u32,
+        gdn_qkv_dim: u32,
+        gdn_conv_k: u32,
+        sh_inter: u32,
+        ple_emb_dim: u32,
+        ple_k_size: u32,
+        has_ple_layer: bool,
+        ple_n_heads: u32,
+        qsa_pool_blocks: u32,
+        fast_caps: forward_dataflow.FastWeightCaps,
+        mtp_depth: u32,
+        df2_path: ?[]u8 = null,
+        df2_q4: bool = true,
+        df2_tap_mode: spec_decode.DFlash2TapMode = .attn_mix,
+        df2_layer_shift: i32 = 1,
+        df2_plan: ?drafter_dflash2.DFlash2OpenPlan = null,
+        dflash2_arena_bytes: u64 = 0,
+        verify_ready: bool,
+        state_spec: SlotStateSpec,
+        state_arena_bytes: u64,
+        scratch_arena_bytes: u64,
+        drafter_standalone_scratch_bytes: u64,
+        drafter_chained_scratch_bytes: u64,
+        total_gpu_bytes: u64,
+
+        pub fn deinit(self: *OpenPlan) void {
+            if (self.ext_ple_dir) |d| self.allocator.free(d);
+            if (self.df2_path) |p| self.allocator.free(p);
+        }
+    };
+
+    /// Single-owner open planner (`planOpen`): reads every setting once (P21, P22), validates
+    /// target/PLE/hash/DFlash2 headers and `verifyReady` before reading weight bytes (P01-P03,
+    /// P06-P08, P12, P14, P30, P32), sums weights + PLE + state + scratch + drafter (P09, P27, P31),
+    /// and enforces `memory_budget_bytes` before any allocation or weight I/O (P10).
+    pub fn planOpen(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        active_route: route.ActiveRoute,
+        context_window: u32,
+        prefill_chunk: u32,
+        max_concurrent: u32,
+        memory_budget_bytes: u64,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        device_profile_opt: ?turbonax_nax_bf16.affine_matmul.DeviceProfile,
+        supports_nax: bool,
+    ) ExecutorError!OpenPlan {
+        const resolved_chunk: u32 = route.resolvePrefillChunk(prefill_chunk, context_window);
+        const profile: turbonax_nax_bf16.affine_matmul.DeviceProfile = device_profile_opt orelse .{ .arch_size = 'd', .gpu_cores = 80 };
+
+        // 1. Read every environment/runtime setting ONCE so plan and load never split (P22).
+        const q2_enabled = model_weights.q2LmHeadEnabled();
+        const mtp_q4_enabled = model_weights.mtpQ4Enabled();
+        const mtp_depth = configuredMtpDepth();
+        const df2_tap_mode = spec_decode.DFlash2TapMode.fromEnv();
+        const df2_layer_shift = spec_decode.DFlash2TapMode.layerShiftFromEnv();
+        const df2_q4 = drafter_dflash2.configuredQ4();
+        const df2_path_owned: ?[]u8 = if (drafter_dflash2.configuredPath()) |p| try allocator.dupe(u8, p) else null;
+        errdefer if (df2_path_owned) |p| allocator.free(p);
+
+        var idx = try ckpt.indexCheckpointDir(allocator, model_dir);
+        defer idx.deinit();
+
+        // 2. Resolve norm convention ONCE with a single 4 KiB read when `.unknown` (P21).
+        const prefix = model_weights.probeModelPrefix(&idx) orelse return error.MissingModelPrefix;
+        var resolved_cfg = cfg;
+        if (resolved_cfg.norm_convention == .unknown) {
+            resolved_cfg.norm_convention = model_weights.resolveNormConvention(&idx, prefix, cfg);
+        }
+        const load_opts: model_weights.LoadOptions = .{
+            .lm_head_q2_enabled = q2_enabled,
+            .mtp_q4_enabled = mtp_q4_enabled,
+            .norm_convention_override = resolved_cfg.norm_convention,
+        };
+
+        // 3. Plan target weights + kernel servability + plain dtypes + embed shape + P30 + P32.
+        var planned_w = try model_weights.planServableWeightsDetailed(allocator, &idx, resolved_cfg, active_route, null, .{
+            .profile = profile,
+            .max_rows = @max(resolved_chunk, MAX_STEP_TOKENS),
+        }, load_opts);
+        defer planned_w.deinit();
+        const weights = &planned_w.weights;
+        const w_arena_bytes = alignUp(planned_w.planned_bytes, 4096);
+
+        // 4. External PLE table planning via `mw.planWrappedPleTableAny` (P06), P07 missing-table
+        //    refusal, and P08 hash override header validation — all BEFORE reading any weights.
+        var ext_ple_dir_owned: ?[]u8 = null;
+        errdefer if (ext_ple_dir_owned) |d| allocator.free(d);
+        var ext_ple_prefix: ?[]const u8 = null;
+        var ple_arena_bytes: u64 = 0;
+        var has_ple_table = (weights.ple_table != null);
+        if (resolved_cfg.has_ple and !has_ple_table) {
+            var sib_buf: [1024]u8 = undefined;
+            const ext_dir_opt: ?[]const u8 = blk_ext: {
+                if (std.c.getenv("MLX_SERVE_QWEN4_NGRAM_TABLE")) |raw| {
+                    const s = std.mem.sliceTo(raw, 0);
+                    if (s.len > 0) break :blk_ext s;
+                }
+                if (resolved_cfg.pleTableDir()) |rel| {
+                    var end = model_dir.len;
+                    while (end > 1 and model_dir[end - 1] == '/') end -= 1;
+                    const parent = if (std.mem.lastIndexOfScalar(u8, model_dir[0..end], '/')) |i|
+                        (if (i == 0) "/" else model_dir[0..i])
+                    else
+                        ".";
+                    if (std.fmt.bufPrint(&sib_buf, "{s}/{s}", .{ parent, rel })) |p| break :blk_ext p else |_| {}
+                }
+                break :blk_ext null;
+            };
+            if (ext_dir_opt) |ext_dir| {
+                if (hasSafetensorsWeights(allocator, ext_dir)) {
+                    var ext_idx = try ckpt.indexCheckpointDir(allocator, ext_dir);
+                    defer ext_idx.deinit();
+                    var lb_ext: [256]u8 = undefined;
+                    const ple_li: u32 = resolved_cfg.ple_layer_idx orelse 1;
+                    const ext_prefixes = [_][]const u8{ weights.prefix, "model.language_model", "language_model.model", "model" };
+                    for (ext_prefixes) |epfx| {
+                        const lbase = std.fmt.bufPrint(&lb_ext, "{s}.layers.{d}", .{ epfx, ple_li }) catch continue;
+                        if (try mw.planWrappedPleTableAny(&ext_idx, lbase)) |res| {
+                            ple_arena_bytes = alignUp(res.table.nbytes(), 4096);
+                            ext_ple_dir_owned = try allocator.dupe(u8, ext_dir);
+                            ext_ple_prefix = epfx;
+                            has_ple_table = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (resolved_cfg.has_ple and !has_ple_table) {
+            model_weights.setRefusalFmt("config has PLE layers (ple_layer_idx={d}) but no PLE ngram embedding table was found", .{resolved_cfg.ple_layer_idx orelse 1});
+            return error.MissingPleTable;
+        }
+        const ple_n_heads: u32 = if (ple_ngram) |nh| nh.n_heads else @max(resolved_cfg.ple.heads_per_ngram * @max(resolved_cfg.ple.ngram_size -| 1, 1), 1);
+        const ple_ngram_size: u32 = if (ple_ngram) |nh| nh.ngram_size else @max(resolved_cfg.ple.ngram_size, 2);
+        if (resolved_cfg.has_ple) {
+            var lb: [256]u8 = undefined;
+            const ple_li: u32 = resolved_cfg.ple_layer_idx orelse 1;
+            const lbase = std.fmt.bufPrint(&lb, "{s}.layers.{d}", .{ weights.prefix, ple_li }) catch return error.InvalidPleHashOverride;
+            try model_weights.validatePleHashOverride(&idx, lbase, ple_ngram_size, ple_n_heads);
+        }
+
+        // 5. Infer exact geometry from planned weight headers (no data read).
+        var gdn_hv: u32 = @max(resolved_cfg.num_attention_heads * 2, 4);
+        var gdn_hk: u32 = @max(gdn_hv / 2, 2);
+        var gdn_dk: u32 = @min(resolved_cfg.head_dim, 128);
+        var gdn_qkv_dim: u32 = (2 * gdn_hk + gdn_hv) * gdn_dk;
+        var gdn_conv_k: u32 = 4;
+        var sh_inter: u32 = @max(resolved_cfg.shared_expert_intermediate_size, resolved_cfg.moe_intermediate_size);
+        var ple_emb_dim: u32 = resolved_cfg.hidden_size;
+        var ple_k_size: u32 = @max(resolved_cfg.ple_conv_kernel, 2);
+        var has_ple_layer = resolved_cfg.has_ple;
+        for (weights.layers) |lw| {
+            sh_inter = linearOutDim(lw.moe.shared_gate);
+            if (lw.ple) |pw| {
+                has_ple_layer = true;
+                ple_k_size = @intCast(pw.conv_w.shape[1]);
+                ple_emb_dim = switch (pw.key_proj) {
+                    .bf16 => |w| @intCast(w.shape[1]),
+                    .hint8 => |h8| @intCast(h8.w_q.shape[1]),
+                    .q4_g64 => |q4| @intCast(q4.w_q.shape[1] * 8),
+                    .affine => |af| @intCast(af.scales.shape[1] * @as(i32, af.group_size)),
+                };
+            }
+            switch (lw.attn) {
+                .linear => |g| {
+                    gdn_hv = linearOutDim(g.in_proj_a);
+                    const z_dim = linearOutDim(g.in_proj_z);
+                    gdn_dk = z_dim / gdn_hv;
+                    gdn_qkv_dim = linearOutDim(g.in_proj_qkv);
+                    gdn_hk = (gdn_qkv_dim - z_dim) / (2 * gdn_dk);
+                    gdn_conv_k = if (g.conv1d_w.ndim >= 2) @intCast(g.conv1d_w.shape[1]) else 4;
+                },
+                .full => {},
+            }
+        }
+
+        const budget = kv_cache.estimateSlotBudget(resolved_cfg, context_window);
+        const kv_cap: u32 = @max(context_window, resolved_chunk);
+        const qsa_blk_sz: u32 = @max(resolved_cfg.qsa.compress_ratio, 1);
+        const qsa_hd: u32 = @max(resolved_cfg.qsa.head_dim, 128);
+        const qsa_pool_blocks: u32 = @max((kv_cap + qsa_blk_sz - 1) / qsa_blk_sz, MIN_QSA_POOL_BLOCKS);
+        const ple_dilation: u32 = @max(resolved_cfg.ple.ngram_size, 1);
+        const ple_state_len: u32 = @max((ple_k_size -| 1) * ple_dilation, 1);
+        const ple_c_tot: u32 = @max(resolved_cfg.hc_count, 1) * resolved_cfg.hidden_size;
+        const use_gdn_pingpong = active_route == .hint8 and gdn_hv == 32 and gdn_dk == 128;
+        const conv_hist: i32 = @intCast(@max(gdn_conv_k -| 1, 1));
+
+        // 6. Plan & validate DFlash2 drafter (geometry + headers + exact arena size, P02/P12)
+        //    and check `verifyReady` (V01-V06, B1/B2) BEFORE reading any target weights.
+        const vr = forward_dataflow.verifyReady(active_route, resolved_cfg, weights, qsa_pool_blocks);
+        const is_verify_ready = (vr == .ready);
+        const has_dflash2_cfg = df2_path_owned != null;
+        var df2_plan_opt: ?drafter_dflash2.DFlash2OpenPlan = null;
+        if (df2_path_owned) |df2_dir| {
+            // Check verifyReady before loading DFlash2 safetensors if trunk route/pack cannot verify
+            // (so e.g. oQ4e + DFlash2 refuses with `VerifyUnsupported` even on a minimal drafter dir),
+            // after validating DFlash2 config.json & trunk layers.
+            if (!is_verify_ready) {
+                const io = std.Io.Threaded.global_single_threaded.io();
+                var d = std.Io.Dir.cwd().openDir(io, df2_dir, .{}) catch return error.DFlash2DirNotFound;
+                defer d.close(io);
+                const cbytes = d.readFileAlloc(io, "config.json", allocator, .limited(1 << 20)) catch return error.DFlash2ConfigNotFound;
+                defer allocator.free(cbytes);
+                const dcfg = try drafter_dflash2.DFlash2Config.parseFromJson(allocator, cbytes);
+                try dcfg.validateTrunkLayers(resolved_cfg.num_hidden_layers, df2_layer_shift);
+                var rbuf: [256]u8 = undefined;
+                const reason = vr.unsupported.formatMessage(&rbuf);
+                model_weights.setRefusalFmt("drafter configured but pack cannot verify: {s}", .{reason});
+                return error.VerifyUnsupported;
+            }
+            df2_plan_opt = try drafter_dflash2.planFromDir(allocator, df2_dir, active_route, df2_q4, resolved_cfg.num_hidden_layers, df2_layer_shift);
+        }
+        const drafter_configured = has_dflash2_cfg or (weights.mtp != null and mtp_depth > 0);
+        if (drafter_configured and !is_verify_ready) {
+            var rbuf: [256]u8 = undefined;
+            const reason = vr.unsupported.formatMessage(&rbuf);
+            model_weights.setRefusalFmt("drafter configured but pack cannot verify: {s}", .{reason});
+            return error.VerifyUnsupported;
+        }
+        const df2_arena_bytes: u64 = if (df2_plan_opt) |dp| dp.arena_bytes else 0;
+
+        // 7. Compute exact state arena + scratch arena (including verify P31 + drafter P27).
+        const state_spec: SlotStateSpec = .{
+            .max_concurrent = max_concurrent,
+            .gdn_layers = budget.gdn_layers,
+            .full_attn_layers = budget.full_attn_layers,
+            .use_gdn_pingpong = use_gdn_pingpong,
+            .gdn_state_f32 = resolved_cfg.gdn_state_f32,
+            .gdn_hv = gdn_hv,
+            .gdn_hk = gdn_hk,
+            .gdn_dk = gdn_dk,
+            .conv_hist = conv_hist,
+            .gdn_qkv_dim = gdn_qkv_dim,
+            .num_key_value_heads = resolved_cfg.num_key_value_heads,
+            .kv_cap = kv_cap,
+            .head_dim = resolved_cfg.head_dim,
+            .qsa_pool_blocks = qsa_pool_blocks,
+            .qsa_hd = qsa_hd,
+            .qsa_blk_sz = qsa_blk_sz,
+            .has_ple_layer = has_ple_layer,
+            .ple_state_len = ple_state_len,
+            .ple_c_tot = ple_c_tot,
+            .vocab_size = resolved_cfg.vocab_size,
+            .has_mtp = !has_dflash2_cfg and weights.mtp != null and mtp_depth > 0,
+            .has_dflash2 = df2_plan_opt != null,
+            .df2_layers = if (df2_plan_opt) |dp| dp.config.num_hidden_layers else 0,
+            .df2_hkv = if (df2_plan_opt) |dp| dp.config.num_key_value_heads else 2,
+            .df2_head_dim = if (df2_plan_opt) |dp| dp.config.head_dim else 128,
+            .df2_ring_cap = if (df2_plan_opt) |dp| dp.config.sliding_window else 0,
+            .df2_sliding_window = if (df2_plan_opt) |dp| dp.config.sliding_window else 0,
+            .df2_num_taps = if (df2_plan_opt) |dp| @intCast(dp.config.num_target_layers) else 0,
+            .hc_count = resolved_cfg.hc_count,
+            .hidden_size = resolved_cfg.hidden_size,
+        };
+        const total_state_bytes = alignUp(try planStateArenaBytes(allocator, state_spec), 4096);
+
+        const fast_caps = forward_dataflow.FastWeightCaps.fromWeights(weights, supports_nax);
+        var drafter_standalone_scratch: u64 = 0;
+        var drafter_chained_scratch: u64 = 0;
+        if (df2_plan_opt) |dp| {
+            const max_append_rows = @min(dp.config.sliding_window, @max(resolved_chunk, MAX_STEP_TOKENS));
+            const app_b = drafter_dflash2.maxAppendScratchBytes(dp.config, active_route, max_append_rows);
+            const drf_b = drafter_dflash2.maxDraftScratchBytes(dp.config, active_route, drafter_dflash2.MAX_BLOCK_SIZE);
+            drafter_standalone_scratch = app_b;
+            drafter_chained_scratch = app_b + drf_b;
+        } else if (state_spec.has_mtp) {
+            const mtp_splitk_b: u64 = if (active_route == .oq4e) 8 * 1024 * 1024 else 0;
+            drafter_chained_scratch = alignUp(16 * 1024 * 1024 + mtp_splitk_b, 4096);
+        }
+
+        const scratch_bytes = forward_dataflow.computeExecutorScratchBytesWithDrafter(
+            resolved_cfg,
+            active_route,
+            context_window,
+            resolved_chunk,
+            MAX_STEP_TOKENS,
+            gdn_hv,
+            gdn_hk,
+            gdn_dk,
+            sh_inter,
+            ple_emb_dim,
+            ple_k_size,
+            has_ple_layer,
+            ple_n_heads,
+            fast_caps,
+            drafter_standalone_scratch,
+            drafter_chained_scratch,
+        );
+
+        // 8. Total memory budget check INCLUDING drafter BEFORE allocating or reading any weights (P09, P10).
+        const total_gpu_bytes: u64 = w_arena_bytes + ple_arena_bytes + total_state_bytes + scratch_bytes + df2_arena_bytes;
+        if (memory_budget_bytes > 0 and total_gpu_bytes > memory_budget_bytes) {
+            model_weights.setRefusalFmt(
+                "memory budget exceeded for ctx={d} chunk={d}: needed={d} (weights={d} ple={d} state={d} scratch={d} drafter={d}) > budget={d}",
+                .{ context_window, resolved_chunk, total_gpu_bytes, w_arena_bytes, ple_arena_bytes, total_state_bytes, scratch_bytes, df2_arena_bytes, memory_budget_bytes },
+            );
+            return error.MemoryBudgetExceeded;
+        }
+
+        return .{
+            .allocator = allocator,
+            .resolved_cfg = resolved_cfg,
+            .active_route = active_route,
+            .resolved_chunk = resolved_chunk,
+            .prefix = prefix,
+            .load_opts = load_opts,
+            .ext_ple_dir = ext_ple_dir_owned,
+            .ext_ple_prefix = ext_ple_prefix,
+            .ple_arena_bytes = ple_arena_bytes,
+            .weights_arena_bytes = w_arena_bytes,
+            .gdn_hv = gdn_hv,
+            .gdn_hk = gdn_hk,
+            .gdn_dk = gdn_dk,
+            .gdn_qkv_dim = gdn_qkv_dim,
+            .gdn_conv_k = gdn_conv_k,
+            .sh_inter = sh_inter,
+            .ple_emb_dim = ple_emb_dim,
+            .ple_k_size = ple_k_size,
+            .has_ple_layer = has_ple_layer,
+            .ple_n_heads = ple_n_heads,
+            .qsa_pool_blocks = qsa_pool_blocks,
+            .fast_caps = fast_caps,
+            .mtp_depth = mtp_depth,
+            .df2_path = df2_path_owned,
+            .df2_q4 = df2_q4,
+            .df2_tap_mode = df2_tap_mode,
+            .df2_layer_shift = df2_layer_shift,
+            .df2_plan = df2_plan_opt,
+            .dflash2_arena_bytes = df2_arena_bytes,
+            .verify_ready = is_verify_ready,
+            .state_spec = state_spec,
+            .state_arena_bytes = total_state_bytes,
+            .scratch_arena_bytes = scratch_bytes,
+            .drafter_standalone_scratch_bytes = drafter_standalone_scratch,
+            .drafter_chained_scratch_bytes = drafter_chained_scratch,
+            .total_gpu_bytes = total_gpu_bytes,
+        };
+    }
+
     pub fn init(
         allocator: Allocator,
         model_dir: []const u8,
@@ -683,12 +1040,30 @@ pub const MetalExecutor = struct {
         memory_budget_bytes: u64,
         ple_ngram_mut: ?*ple_hash.NgramHash,
     ) ExecutorError!MetalExecutor {
-        const resolved_chunk: u32 = route.resolvePrefillChunk(prefill_chunk, context_window);
         var ctx = try qs.Context.init(allocator);
         errdefer ctx.deinit();
         if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) {
             return error.MetalNaxUnavailable;
         }
+
+        // Single-owner open plan BEFORE warming PSOs, allocating arenas, or reading any weight bytes.
+        var open_plan = try planOpen(
+            allocator,
+            model_dir,
+            cfg,
+            active_route,
+            context_window,
+            prefill_chunk,
+            max_concurrent,
+            memory_budget_bytes,
+            if (ple_ngram_mut) |p| p else null,
+            .fromDevice(&ctx.dev),
+            ctx.dev.info.supportsNax(),
+        );
+        defer open_plan.deinit();
+
+        const resolved_chunk = open_plan.resolved_chunk;
+        const resolved_cfg = open_plan.resolved_cfg;
         const t_init_0 = gpu_step.monotonicNowNs();
         try registerServedMetallib(ctx.dev);
         const t_after_metallib = gpu_step.monotonicNowNs();
@@ -705,17 +1080,7 @@ pub const MetalExecutor = struct {
         var idx = try ckpt.indexCheckpointDir(allocator, model_dir);
         defer idx.deinit();
 
-        // Single-owner weights arena sizing: runs the exact `model_weights` loader graph in zero-I/O
-        // `.plan` mode so every weight, join (`in_proj_qkvz`, `joined_qkvi`, `shared_gate_up`,
-        // `ple.joined_kv`), transpose (`hc_jhs`, `inject_t`, `in_proj_ab_t`, `router`), scale clone
-        // (`gu_s_enb`, `dn_s_enb`), and cast is accounted for byte-for-byte.
-        // The same pass refuses a pack with a matrix no kernel can run, before any weight is read.
-        const planned_w_bytes = try model_weights.planServableWeights(allocator, &idx, cfg, active_route, null, .{
-            .profile = .fromDevice(&ctx.dev),
-            .max_rows = @max(resolved_chunk, MAX_STEP_TOKENS),
-        });
-        const w_arena_bytes = alignUp(planned_w_bytes, 4096);
-
+        const w_arena_bytes = open_plan.weights_arena_bytes;
         var weights_arena = try ctx.createArena(@intCast(w_arena_bytes));
         errdefer weights_arena.deinit();
         // Wire weights_arena into MTLResidencySet under MemoryLedger's wired_limit BEFORE the
@@ -723,7 +1088,7 @@ pub const MetalExecutor = struct {
         // report `wired_arenas=N/M` in `qwen4[init_timing]`.
         _ = weights_arena.buf.wire();
 
-        var weights = try model_weights.loadModelWeights(allocator, &weights_arena, &idx, cfg, active_route);
+        var weights = try model_weights.loadModelWeightsWithOptions(allocator, &weights_arena, &idx, resolved_cfg, active_route, null, open_plan.load_opts);
         errdefer weights.deinit();
         const t_after_weights = gpu_step.monotonicNowNs();
 
@@ -774,206 +1139,59 @@ pub const MetalExecutor = struct {
         }
         const t_after_unpack = gpu_step.monotonicNowNs();
 
-        // Optional external PLE table directory (env `MLX_SERVE_QWEN4_NGRAM_TABLE` or sibling `ple_ngram_table.dir`)
+        // Optional external PLE table directory (exact planned size from `open_plan`, P06).
         var ple_arena_opt: ?qs.Arena = null;
         errdefer if (ple_arena_opt) |*pa| pa.deinit();
-        if (cfg.has_ple and weights.ple_table == null) {
-            var sib_buf: [1024]u8 = undefined;
-            const ext_dir_opt: ?[]const u8 = blk_ext: {
-                if (std.c.getenv("MLX_SERVE_QWEN4_NGRAM_TABLE")) |raw| {
-                    const s = std.mem.sliceTo(raw, 0);
-                    if (s.len > 0) break :blk_ext s;
-                }
-                if (cfg.pleTableDir()) |rel| {
-                    var end = model_dir.len;
-                    while (end > 1 and model_dir[end - 1] == '/') end -= 1;
-                    const parent = if (std.mem.lastIndexOfScalar(u8, model_dir[0..end], '/')) |i|
-                        (if (i == 0) "/" else model_dir[0..i])
-                    else
-                        ".";
-                    if (std.fmt.bufPrint(&sib_buf, "{s}/{s}", .{ parent, rel })) |p| break :blk_ext p else |_| {}
-                }
-                break :blk_ext null;
-            };
-            if (ext_dir_opt) |ext_dir| {
-                if (hasSafetensorsWeights(allocator, ext_dir)) {
-                    var ext_idx = try ckpt.indexCheckpointDir(allocator, ext_dir);
-                    defer ext_idx.deinit();
-                    const ext_bytes = alignUp(ext_idx.totalTensorBytes() + 64 * 1024, 4096);
-                    var pa = try ctx.createArena(@intCast(ext_bytes));
-                    errdefer pa.deinit();
-                    var lb_ext: [256]u8 = undefined;
-                    const ple_li: u32 = cfg.ple_layer_idx orelse 1;
-                    const ext_prefixes = [_][]const u8{ weights.prefix, "model.language_model", "language_model.model", "model" };
-                    var loaded_ext = false;
-                    for (ext_prefixes) |epfx| {
-                        const lbase = std.fmt.bufPrint(&lb_ext, "{s}.layers.{d}", .{ epfx, ple_li }) catch continue;
-                        if (try mw.loadWrappedPleTableAny(&pa, &ext_idx, lbase)) |res| {
-                            weights.ple_table = res.table;
-                            weights.ple_format = res.format;
-                            weights.ple_row_bytes = res.row_bytes;
-                            weights.loaded_tensors += res.shard_count;
-                            weights.resident_bytes += res.table.nbytes();
-                            _ = pa.buf.wire();
-                            ple_arena_opt = pa;
-                            loaded_ext = true;
-                            break;
-                        }
-                    }
-                    if (!loaded_ext) pa.deinit();
-                }
-            }
+        if (open_plan.ext_ple_dir) |ext_dir| {
+            var ext_idx = try ckpt.indexCheckpointDir(allocator, ext_dir);
+            defer ext_idx.deinit();
+            var pa = try ctx.createArena(@intCast(open_plan.ple_arena_bytes));
+            errdefer pa.deinit();
+            var lb_ext: [256]u8 = undefined;
+            const ple_li: u32 = resolved_cfg.ple_layer_idx orelse 1;
+            const epfx = open_plan.ext_ple_prefix orelse weights.prefix;
+            const lbase = std.fmt.bufPrint(&lb_ext, "{s}.layers.{d}", .{ epfx, ple_li }) catch return error.MissingPleTable;
+            const res = (try mw.loadWrappedPleTableAny(&pa, &ext_idx, lbase)) orelse return error.MissingPleTable;
+            weights.ple_table = res.table;
+            weights.ple_format = res.format;
+            weights.ple_row_bytes = res.row_bytes;
+            weights.loaded_tensors += res.shard_count;
+            weights.resident_bytes += res.table.nbytes();
+            _ = pa.buf.wire();
+            ple_arena_opt = pa;
         }
 
         if (ple_ngram_mut) |nh| {
-            if (cfg.has_ple) {
+            if (resolved_cfg.has_ple) {
                 var lb: [256]u8 = undefined;
-                const ple_li: u32 = cfg.ple_layer_idx orelse 1;
+                const ple_li: u32 = resolved_cfg.ple_layer_idx orelse 1;
                 const lbase = std.fmt.bufPrint(&lb, "{s}.layers.{d}", .{ weights.prefix, ple_li }) catch return error.InvalidPleHashOverride;
                 try model_weights.maybeOverridePleHash(&idx, lbase, nh);
             }
         }
         const t_after_ple = gpu_step.monotonicNowNs();
 
-        // Infer exact GDN / shared-expert / PLE geometry from loaded weights (supports both 35B and compact synthetic checkpoints)
-        var gdn_hv: u32 = @max(cfg.num_attention_heads * 2, 4);
-        var gdn_hk: u32 = @max(gdn_hv / 2, 2);
-        var gdn_dk: u32 = @min(cfg.head_dim, 128);
-        var gdn_qkv_dim: u32 = (2 * gdn_hk + gdn_hv) * gdn_dk;
-        var gdn_conv_k: u32 = 4;
-        var sh_inter: u32 = @max(cfg.shared_expert_intermediate_size, cfg.moe_intermediate_size);
-        var ple_emb_dim: u32 = cfg.hidden_size;
-        for (weights.layers) |lw| {
-            sh_inter = linearOutDim(lw.moe.shared_gate);
-            if (lw.ple) |pw| {
-                ple_emb_dim = switch (pw.key_proj) {
-                    .bf16 => |w| @intCast(w.shape[1]),
-                    .hint8 => |h8| @intCast(h8.w_q.shape[1]),
-                    .q4_g64 => |q4| @intCast(q4.w_q.shape[1] * 8),
-                    .affine => |af| @intCast(af.scales.shape[1] * @as(i32, af.group_size)),
-                };
-            }
-            switch (lw.attn) {
-                .linear => |g| {
-                    gdn_hv = linearOutDim(g.in_proj_a);
-                    const z_dim = linearOutDim(g.in_proj_z);
-                    gdn_dk = z_dim / gdn_hv;
-                    gdn_qkv_dim = linearOutDim(g.in_proj_qkv);
-                    gdn_hk = (gdn_qkv_dim - z_dim) / (2 * gdn_dk);
-                    gdn_conv_k = if (g.conv1d_w.ndim >= 2) @intCast(g.conv1d_w.shape[1]) else 4;
-                },
-                .full => {},
-            }
-        }
-
-        const budget = kv_cache.estimateSlotBudget(cfg, context_window);
-        const kv_cap: u32 = @max(context_window, resolved_chunk);
-        const qsa_blk_sz: u32 = @max(cfg.qsa.compress_ratio, 1);
-        const qsa_hd: u32 = @max(cfg.qsa.head_dim, 128);
-        const qsa_pool_blocks: u32 = @max((kv_cap + qsa_blk_sz - 1) / qsa_blk_sz, MIN_QSA_POOL_BLOCKS);
-        var ple_k_size: u32 = @max(cfg.ple_conv_kernel, 2);
-        var has_ple_layer = cfg.has_ple;
-        for (weights.layers) |lw| {
-            if (lw.ple) |pw| {
-                has_ple_layer = true;
-                ple_k_size = @intCast(pw.conv_w.shape[1]);
-                break;
-            }
-        }
-        const ple_dilation: u32 = @max(cfg.ple.ngram_size, 1);
-        const ple_state_len: u32 = @max((ple_k_size -| 1) * ple_dilation, 1);
-        const ple_c_tot: u32 = @max(cfg.hc_count, 1) * cfg.hidden_size;
-        const use_gdn_pingpong = active_route == .hint8 and gdn_hv == 32 and gdn_dk == 128;
-        const conv_hist: i32 = @intCast(@max(gdn_conv_k -| 1, 1));
-        const df2_tap_mode = spec_decode.DFlash2TapMode.fromEnv();
-        const df2_layer_shift = spec_decode.DFlash2TapMode.layerShiftFromEnv();
-        const df2_path_opt = drafter_dflash2.configuredPath();
-        var df2_cfg_opt: ?drafter_dflash2.DFlash2Config = null;
-        if (df2_path_opt) |df2_dir| {
-            const io = std.Io.Threaded.global_single_threaded.io();
-            var d = std.Io.Dir.cwd().openDir(io, df2_dir, .{}) catch return error.DFlash2DirNotFound;
-            defer d.close(io);
-            const cbytes = d.readFileAlloc(io, "config.json", allocator, .limited(1 << 20)) catch return error.DFlash2ConfigNotFound;
-            defer allocator.free(cbytes);
-            const dcfg = try drafter_dflash2.DFlash2Config.parseFromJson(allocator, cbytes);
-            try dcfg.validateTrunkLayers(cfg.num_hidden_layers, df2_layer_shift);
-            df2_cfg_opt = dcfg;
-        }
-        const has_dflash2 = df2_cfg_opt != null;
-        const vr = forward_dataflow.verifyReady(active_route, cfg, &weights, qsa_pool_blocks);
-        const is_verify_ready = (vr == .ready);
-        const drafter_configured = has_dflash2 or (weights.mtp != null and configuredMtpDepth() > 0);
-        if (drafter_configured and !is_verify_ready) {
-            var rbuf: [256]u8 = undefined;
-            const reason = vr.unsupported.formatMessage(&rbuf);
-            model_weights.setRefusalFmt("drafter configured but pack cannot verify: {s}", .{reason});
-            return error.VerifyUnsupported;
-        }
-        const state_spec: SlotStateSpec = .{
-            .max_concurrent = max_concurrent,
-            .gdn_layers = budget.gdn_layers,
-            .full_attn_layers = budget.full_attn_layers,
-            .use_gdn_pingpong = use_gdn_pingpong,
-            .gdn_state_f32 = cfg.gdn_state_f32,
-            .gdn_hv = gdn_hv,
-            .gdn_hk = gdn_hk,
-            .gdn_dk = gdn_dk,
-            .conv_hist = conv_hist,
-            .gdn_qkv_dim = gdn_qkv_dim,
-            .num_key_value_heads = cfg.num_key_value_heads,
-            .kv_cap = kv_cap,
-            .head_dim = cfg.head_dim,
-            .qsa_pool_blocks = qsa_pool_blocks,
-            .qsa_hd = qsa_hd,
-            .qsa_blk_sz = qsa_blk_sz,
-            .has_ple_layer = has_ple_layer,
-            .ple_state_len = ple_state_len,
-            .ple_c_tot = ple_c_tot,
-            .vocab_size = cfg.vocab_size,
-            .has_mtp = !has_dflash2 and weights.mtp != null and configuredMtpDepth() > 0,
-            .has_dflash2 = has_dflash2,
-            .df2_layers = if (df2_cfg_opt) |dc| dc.num_hidden_layers else 0,
-            .df2_hkv = if (df2_cfg_opt) |dc| dc.num_key_value_heads else 2,
-            .df2_head_dim = if (df2_cfg_opt) |dc| dc.head_dim else 128,
-            .df2_ring_cap = if (df2_cfg_opt) |dc| dc.sliding_window else 0,
-            .df2_sliding_window = if (df2_cfg_opt) |dc| dc.sliding_window else 0,
-            .df2_num_taps = if (df2_cfg_opt) |dc| @intCast(dc.num_target_layers) else 0,
-            .hc_count = cfg.hc_count,
-            .hidden_size = cfg.hidden_size,
-        };
-        const total_state_bytes = alignUp(try planStateArenaBytes(allocator, state_spec), 4096);
+        const gdn_hv = open_plan.gdn_hv;
+        const gdn_hk = open_plan.gdn_hk;
+        const gdn_dk = open_plan.gdn_dk;
+        const sh_inter = open_plan.sh_inter;
+        const ple_emb_dim = open_plan.ple_emb_dim;
+        const ple_k_size = open_plan.ple_k_size;
+        const has_ple_layer = open_plan.has_ple_layer;
+        const ple_n_heads = open_plan.ple_n_heads;
+        const qsa_pool_blocks = open_plan.qsa_pool_blocks;
+        const df2_tap_mode = open_plan.df2_tap_mode;
+        const df2_layer_shift = open_plan.df2_layer_shift;
+        const is_verify_ready = open_plan.verify_ready;
+        const state_spec = open_plan.state_spec;
+        const total_state_bytes = open_plan.state_arena_bytes;
+        const fast_caps = open_plan.fast_caps;
+        const scratch_bytes = open_plan.scratch_arena_bytes;
 
         var state_arena = try ctx.createArena(@intCast(total_state_bytes));
         errdefer state_arena.deinit();
         _ = state_arena.buf.wire();
 
-        const ple_n_heads: u32 = if (ple_ngram_mut) |nh| nh.n_heads else @max(cfg.ple.heads_per_ngram * @max(cfg.ple.ngram_size -| 1, 1), 1);
-        const fast_caps = forward_dataflow.FastWeightCaps.fromWeights(&weights, ctx.dev.info.supportsNax());
-        const scratch_bytes = forward_dataflow.computeExecutorScratchBytesWithCaps(
-            cfg,
-            active_route,
-            context_window,
-            resolved_chunk,
-            MAX_STEP_TOKENS,
-            gdn_hv,
-            gdn_hk,
-            gdn_dk,
-            sh_inter,
-            ple_emb_dim,
-            ple_k_size,
-            has_ple_layer,
-            ple_n_heads,
-            fast_caps,
-        );
-        const ple_arena_bytes: u64 = if (ple_arena_opt) |pa| pa.capacity() else 0;
-        const total_gpu_bytes: u64 = w_arena_bytes + ple_arena_bytes + total_state_bytes + scratch_bytes;
-        if (memory_budget_bytes > 0 and total_gpu_bytes > memory_budget_bytes) {
-            std.log.err(
-                "qwen4: memory budget exceeded for ctx={d} chunk={d}: needed={d} bytes (weights={d} ple={d} state={d} scratch={d}) > budget={d} bytes",
-                .{ context_window, resolved_chunk, total_gpu_bytes, w_arena_bytes, ple_arena_bytes, total_state_bytes, scratch_bytes, memory_budget_bytes },
-            );
-            return error.MemoryBudgetExceeded;
-        }
         var scratch_arena = ctx.createArena(@intCast(scratch_bytes)) catch |err| {
             std.log.err(
                 "qwen4: scratch arena alloc failed for ctx={d} chunk={d}: requested={d} bytes ({s})",
@@ -985,11 +1203,11 @@ pub const MetalExecutor = struct {
         _ = scratch_arena.buf.wire();
 
         // Startup fail-closed dry-run proof: verify the scratch arena can hold BOTH a full
-        // `resolved_chunk` step at full `context_window` (`qsa_pool_blocks`) AND a full
-        // `MAX_STEP_TOKENS` verify/decode step. Refuses cleanly at load (`ArenaOutOfMemory`)
-        // so OOM can never occur on a request that fits the declared context.
+        // `resolved_chunk` step at full `context_window` (`qsa_pool_blocks`), a full
+        // `MAX_STEP_TOKENS` verify/decode step (including hoisted verify buffers, P31), AND
+        // drafter append/draft scratch after `PHASE_PERSISTENT` (P27).
         const prefill_spec: forward_dataflow.StepScratchSpec = .{
-            .cfg = cfg,
+            .cfg = resolved_cfg,
             .active_route = active_route,
             .regime = .prefill,
             .tokens_in_step = resolved_chunk,
@@ -1002,7 +1220,7 @@ pub const MetalExecutor = struct {
             .ple_k_size = ple_k_size,
             .has_ple = has_ple_layer,
             .ple_n_heads = ple_n_heads,
-            .ple_ngram_size = @max(cfg.ple.ngram_size, 2),
+            .ple_ngram_size = @max(resolved_cfg.ple.ngram_size, 2),
             .emit_logits = true,
             .fast_caps = fast_caps,
         };
@@ -1011,6 +1229,13 @@ pub const MetalExecutor = struct {
         verify_spec.regime = .tree_verify;
         verify_spec.tokens_in_step = MAX_STEP_TOKENS;
         _ = try forward_dataflow.dryRunVerifyScratch(&scratch_arena, verify_spec);
+        var verify8_spec = prefill_spec;
+        verify8_spec.regime = .tree_verify;
+        verify8_spec.tokens_in_step = @min(MAX_STEP_TOKENS, 8);
+        _ = try forward_dataflow.dryRunVerifyScratchWithExtra(&scratch_arena, verify8_spec, open_plan.drafter_chained_scratch_bytes);
+        if (open_plan.drafter_standalone_scratch_bytes > scratch_arena.capacity()) {
+            return error.ArenaOutOfMemory;
+        }
         var decode_spec = prefill_spec;
         decode_spec.regime = .decode_batch;
         decode_spec.tokens_in_step = 1;
@@ -1029,8 +1254,8 @@ pub const MetalExecutor = struct {
         try executeLmHeadQ2Quant(&ctx, &weights);
         const t_after_lm_q2 = gpu_step.monotonicNowNs();
 
-        var dflash2_opt: ?drafter_dflash2.DFlash2Weights = if (df2_path_opt) |df2_dir|
-            try drafter_dflash2.loadFromDir(allocator, &ctx, &scratch_arena, df2_dir, active_route, drafter_dflash2.configuredQ4())
+        var dflash2_opt: ?drafter_dflash2.DFlash2Weights = if (open_plan.df2_path) |df2_dir|
+            try drafter_dflash2.loadFromDir(allocator, &ctx, &scratch_arena, df2_dir, active_route, open_plan.df2_q4)
         else
             null;
         errdefer if (dflash2_opt) |*dw| dw.deinit();

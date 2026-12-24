@@ -217,6 +217,11 @@ fn verdictFromOpenError(err: anyerror) Verdict {
         error.InvalidPrefillChunkValue => Verdict.refuse(.unsupported, "invalid options_json key 'prefill_chunk' (expected integer >= 1)"),
         error.UnknownOptionKey => Verdict.refuse(.unsupported, "unknown key in options_json (allowed: route, prefill_chunk)"),
         error.MemoryBudgetExceeded => Verdict.refuse(.too_large, "qwen4 memory requirement exceeds memory_budget"),
+        error.MissingPleTable => Verdict.refuse(.unsupported, "qwen4 config has PLE layers but no PLE table was found"),
+        error.UnexpectedPleTensors => Verdict.refuse(.unsupported, "qwen4 checkpoint has PLE tensors but config has no ple_layer_ids"),
+        error.InvalidPleHashOverride => Verdict.refuse(.unsupported, "qwen4 PLE hash override tensor has invalid dtype or length"),
+        error.UnsupportedDFlash2Geometry => Verdict.refuse(.unsupported, "qwen4 DFlash2 drafter geometry is unsupported"),
+        error.VerifyUnsupported => Verdict.refuse(.unsupported, "qwen4 drafter configured on pack that cannot verify"),
         error.ConfigFileNotFound => Verdict.refuse(.failed, "config.json not found"),
         error.InvalidJson, error.InvalidOptionsJson, error.MalformedConfig => Verdict.refuse(.failed, "malformed json"),
         else => Verdict.refuse(.failed, "qwen4 open failed"),
@@ -234,10 +239,11 @@ fn cProbe(_: Str, config_json: Str, out: *Verdict) callconv(.c) bool {
 }
 
 fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
-    const cfg = config_mod.parseConfigJson(std.heap.page_allocator, o.config_json.slice()) catch |err| {
+    const alloc = std.heap.page_allocator;
+    const cfg = config_mod.parseConfigJson(alloc, o.config_json.slice()) catch |err| {
         return verdictFromOpenError(err);
     };
-    const opts = route_mod.parseOptionsJson(std.heap.page_allocator, o.options_json.slice()) catch |err| {
+    const opts = route_mod.parseOptionsJson(alloc, o.options_json.slice()) catch |err| {
         return verdictFromOpenError(err);
     };
     const active = route_mod.resolveRoute(opts.route, cfg.pack_format) catch |err| {
@@ -246,6 +252,33 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
     const ctx_win: u32 = if (o.context > 0) o.context else 32768;
     const conc: u32 = if (o.max_concurrent > 0) o.max_concurrent else 1;
     const resolved_chunk = route_mod.resolvePrefillChunk(opts.prefill_chunk, ctx_win);
+    const model_dir = o.model_dir.slice();
+
+    // Single-owner `planOpen` for real checkpoints (P11): exact sum of weights + PLE + state +
+    // scratch + drafter, matching what `open` allocates byte-for-byte.
+    if (model_dir.len > 0 and metal_exec.MetalExecutor.hasSafetensorsWeights(alloc, model_dir)) {
+        var plan = metal_exec.MetalExecutor.planOpen(
+            alloc,
+            model_dir,
+            cfg,
+            active,
+            ctx_win,
+            resolved_chunk,
+            conc,
+            0,
+            null,
+            null,
+            true,
+        ) catch |err| {
+            return verdictFromOpenError(err);
+        };
+        defer plan.deinit();
+        bytes.* = plan.total_gpu_bytes;
+        return Verdict.ok;
+    }
+
+    // Config-only mock directory (no SafeTensors files): compute state + scratch via the same
+    // `SlotStateSpec` and `BufferPlan` owners without a separate formula.
     const summary = routes_mod.validateAndSummarizeRoute(active, cfg, ctx_win, 0) catch |err| {
         return verdictFromOpenError(err);
     };
@@ -254,6 +287,38 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
     const gdn_dk: u32 = @min(cfg.head_dim, 128);
     const sh_inter: u32 = @max(cfg.shared_expert_intermediate_size, cfg.moe_intermediate_size);
     const ple_n_heads: u32 = @max(cfg.ple.heads_per_ngram * @max(cfg.ple.ngram_size -| 1, 1), 1);
+    const kv_cap: u32 = @max(ctx_win, resolved_chunk);
+    const qsa_blk_sz: u32 = @max(cfg.qsa.compress_ratio, 1);
+    const qsa_pool_blocks: u32 = @max((kv_cap + qsa_blk_sz - 1) / qsa_blk_sz, 16);
+    const ple_k_size: u32 = @max(cfg.ple_conv_kernel, 2);
+    const ple_state_len: u32 = @max((ple_k_size -| 1) * @max(cfg.ple.ngram_size, 1), 1);
+    const state_spec: metal_exec.SlotStateSpec = .{
+        .max_concurrent = conc,
+        .gdn_layers = summary.slot_budget.gdn_layers,
+        .full_attn_layers = summary.slot_budget.full_attn_layers,
+        .use_gdn_pingpong = active == .hint8 and gdn_hv == 32 and gdn_dk == 128,
+        .gdn_state_f32 = cfg.gdn_state_f32,
+        .gdn_hv = gdn_hv,
+        .gdn_hk = gdn_hk,
+        .gdn_dk = gdn_dk,
+        .conv_hist = 3,
+        .gdn_qkv_dim = (2 * gdn_hk + gdn_hv) * gdn_dk,
+        .num_key_value_heads = cfg.num_key_value_heads,
+        .kv_cap = kv_cap,
+        .head_dim = cfg.head_dim,
+        .qsa_pool_blocks = qsa_pool_blocks,
+        .qsa_hd = @max(cfg.qsa.head_dim, 128),
+        .qsa_blk_sz = qsa_blk_sz,
+        .has_ple_layer = cfg.has_ple,
+        .ple_state_len = ple_state_len,
+        .ple_c_tot = @max(cfg.hc_count, 1) * cfg.hidden_size,
+        .vocab_size = cfg.vocab_size,
+        .hc_count = cfg.hc_count,
+        .hidden_size = cfg.hidden_size,
+    };
+    const state_bytes = std.mem.alignForward(u64, metal_exec.planStateArenaBytes(alloc, state_spec) catch |err| {
+        return verdictFromOpenError(err);
+    }, 4096);
     const scratch_bytes = routes_mod.forward_dataflow.computeExecutorScratchBytes(
         cfg,
         active,
@@ -265,11 +330,11 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
         gdn_dk,
         sh_inter,
         cfg.hidden_size,
-        @max(cfg.ple_conv_kernel, 2),
+        ple_k_size,
         cfg.has_ple,
         ple_n_heads,
     );
-    bytes.* = summary.slot_budget.totalBytes() * @as(u64, conc) + scratch_bytes;
+    bytes.* = state_bytes + scratch_bytes;
     return Verdict.ok;
 }
 

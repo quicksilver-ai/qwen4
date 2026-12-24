@@ -1132,6 +1132,19 @@ pub const StepScratchTensors = struct {
     mtp_qsa_offs: qs.Tensor,
     mtp_ones_lr: ?qs.Tensor,
     mtp_two_s: ?qs.Tensor,
+    // Pre-planned verify buffers (P31 + SLC Rank #5: reused across all full-attn layers, zero monotonic allocs).
+    verify_tree_rope_angles: ?qs.Tensor,
+    verify_tree_gdn_parents: ?qs.Tensor,
+    verify_tree_ple_taps: ?qs.Tensor,
+    verify_qsa_ancb: ?qs.Tensor,
+    verify_qsa_gids: ?qs.Tensor,
+    verify_qsa_vflags: ?qs.Tensor,
+    verify_dense_mask: ?qs.Tensor,
+    verify_scores_f32: ?qs.Tensor,
+    verify_qsa_pacc: ?qs.Tensor,
+    verify_qsa_pml: ?qs.Tensor,
+    verify_k_cat: ?qs.Tensor,
+    verify_v_cat: ?qs.Tensor,
 };
 
 pub const StepScratchPlan = struct {
@@ -1315,6 +1328,18 @@ pub const StepScratchPlan = struct {
     mtp_two_s: usize,
     embed_tok_u32: usize,
     affine_splitk_scratch: usize,
+    verify_tree_rope_angles: usize,
+    verify_tree_gdn_parents: usize,
+    verify_tree_ple_taps: usize,
+    verify_qsa_ancb: usize,
+    verify_qsa_gids: usize,
+    verify_qsa_vflags: usize,
+    verify_dense_mask: usize,
+    verify_scores_f32: usize,
+    verify_qsa_pacc: usize,
+    verify_qsa_pml: usize,
+    verify_k_cat: usize,
+    verify_v_cat: usize,
 
     pub fn allocTensors(self: *const StepScratchPlan, arena: *qs.Arena) qs.Error!StepScratchTensors {
         var slots: [SCRATCH_PLAN_CAP]?qs.Tensor = @splat(null);
@@ -1543,6 +1568,18 @@ pub const StepScratchPlan = struct {
             .mtp_qsa_offs = slots[self.mtp_qsa_offs].?,
             .mtp_ones_lr = slots[self.mtp_ones_lr],
             .mtp_two_s = slots[self.mtp_two_s],
+            .verify_tree_rope_angles = slots[self.verify_tree_rope_angles],
+            .verify_tree_gdn_parents = slots[self.verify_tree_gdn_parents],
+            .verify_tree_ple_taps = slots[self.verify_tree_ple_taps],
+            .verify_qsa_ancb = slots[self.verify_qsa_ancb],
+            .verify_qsa_gids = slots[self.verify_qsa_gids],
+            .verify_qsa_vflags = slots[self.verify_qsa_vflags],
+            .verify_dense_mask = slots[self.verify_dense_mask],
+            .verify_scores_f32 = slots[self.verify_scores_f32],
+            .verify_qsa_pacc = slots[self.verify_qsa_pacc],
+            .verify_qsa_pml = slots[self.verify_qsa_pml],
+            .verify_k_cat = slots[self.verify_k_cat],
+            .verify_v_cat = slots[self.verify_v_cat],
         };
     }
 };
@@ -1677,6 +1714,18 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const embed_tok_u32 = plan.addInPhase("embed_tok_u32", &.{m}, .uint32, spec.fast_caps.affine_embed, PHASE_PERSISTENT) catch unreachable;
     // 32 MiB split-K F32 accumulator scratch for `turbonax_nax_bf16.affine_matmul` (`routes/oq4e` only; 0 bytes on `routes/hint8`).
     const affine_splitk_scratch = plan.addInPhase("affine_splitk_scratch", &.{linear_dispatch.TRUNK_SPLITK_FLOATS}, .float32, spec.active_route == .oq4e, PHASE_PERSISTENT) catch unreachable;
+    const is_verify_step = spec.regime == .tree_verify and spec.tokens_in_step <= spec_decode.MAX_VERIFY_TOKENS;
+    const verify_dense_max_kv: i32 = @intCast(@min(
+        @as(u32, @intCast(qsa_nb)) * qsa_blk_sz + spec.tokens_in_step,
+        @max(spec.cfg.qsa.budget, qsa_blk_sz) + qsa_blk_sz + spec.tokens_in_step,
+    ));
+    const verify_tree_rope_angles = plan.addInPhase("verify_tree_rope_angles", &.{ m, 64 }, .float32, is_verify_step and has_attn_rope_angles, PHASE_PERSISTENT) catch unreachable;
+    const verify_tree_gdn_parents = plan.addInPhase("verify_tree_gdn_parents", &.{6 * m}, .int32, is_verify_step, PHASE_PERSISTENT) catch unreachable;
+    const verify_tree_ple_taps = plan.addInPhase("verify_tree_ple_taps", &.{m * @as(i32, @intCast(@max(spec.ple_k_size, 2)))}, .int32, is_verify_step and spec.has_ple, PHASE_PERSISTENT) catch unreachable;
+    const verify_qsa_ancb = plan.addInPhase("verify_qsa_ancb", &.{m}, .uint32, is_verify_step, PHASE_PERSISTENT) catch unreachable;
+    const verify_qsa_gids = plan.addInPhase("verify_qsa_gids", &.{8 * m * @as(i32, @intCast(qsa_blk_sz))}, .int32, is_verify_step, PHASE_PERSISTENT) catch unreachable;
+    const verify_qsa_vflags = plan.addInPhase("verify_qsa_vflags", &.{8 * m}, .int32, is_verify_step, PHASE_PERSISTENT) catch unreachable;
+    const verify_dense_mask = plan.addInPhase("verify_dense_mask", &.{ 1, 1, m, verify_dense_max_kv }, .bfloat16, is_verify_step, PHASE_PERSISTENT) catch unreachable;
 
     // ── PHASE_HC (1): Hyper-Connection read/write between sub-layers ──
     const lin_kh = addLinearScratchInPhase(&plan, m, kh, lin_h_rot_rows, need_legacy_hc and (need_lin_rot or spec.emit_logits), need_legacy_hc, PHASE_HC);
@@ -1767,6 +1816,13 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const qsa_kv_ks = plan.addInPhase("qsa_kv_ks", &.{2 * l_pad_cap}, .float32, has_tnx_qsa_pre, PHASE_ATTN) catch unreachable;
     const qsa_attn_qq = plan.addInPhase("qsa_attn_qq", &.{ 1, 16, m, 256 }, .int8, has_tnx_qsa_pre, PHASE_ATTN) catch unreachable;
     const qsa_attn_qs = plan.addInPhase("qsa_attn_qs", &.{16 * m}, .float32, has_tnx_qsa_pre, PHASE_ATTN) catch unreachable;
+    // Hoisted per-layer verify QSA / dense SDPA buffers in `PHASE_ATTN` (P31 + SLC Rank #5):
+    // reused across all 10 full-attention layers instead of 10x monotonic allocations.
+    const verify_scores_f32 = plan.addInPhase("verify_scores_f32", &.{ 1, m, qsa_nb + 8 }, .float32, is_verify_step, PHASE_ATTN) catch unreachable;
+    const verify_qsa_pacc = plan.addInPhase("verify_qsa_pacc", &.{ 16, m, @intCast(turbonax_qsa.verify_tree_sdpa.TREE_SOLO_NS), 256 }, .float32, is_verify_step, PHASE_ATTN) catch unreachable;
+    const verify_qsa_pml = plan.addInPhase("verify_qsa_pml", &.{ 16, m, @intCast(turbonax_qsa.verify_tree_sdpa.TREE_SOLO_NS), 2 }, .float32, is_verify_step, PHASE_ATTN) catch unreachable;
+    const verify_k_cat = plan.addInPhase("verify_k_cat", &.{ 1, hkv, verify_dense_max_kv, hd }, .bfloat16, is_verify_step, PHASE_ATTN) catch unreachable;
+    const verify_v_cat = plan.addInPhase("verify_v_cat", &.{ 1, hkv, verify_dense_max_kv, hd }, .bfloat16, is_verify_step, PHASE_ATTN) catch unreachable;
 
     // ── PHASE_PLE (4): Per-Layer Embedding injection (layer 2 only) ──
     const lin_ple: ?LinearScratchIds = if (spec.has_ple and ple_emb_d != h)
@@ -2070,6 +2126,18 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .mtp_two_s = mtp_two_s,
         .embed_tok_u32 = embed_tok_u32,
         .affine_splitk_scratch = affine_splitk_scratch,
+        .verify_tree_rope_angles = verify_tree_rope_angles,
+        .verify_tree_gdn_parents = verify_tree_gdn_parents,
+        .verify_tree_ple_taps = verify_tree_ple_taps,
+        .verify_qsa_ancb = verify_qsa_ancb,
+        .verify_qsa_gids = verify_qsa_gids,
+        .verify_qsa_vflags = verify_qsa_vflags,
+        .verify_dense_mask = verify_dense_mask,
+        .verify_scores_f32 = verify_scores_f32,
+        .verify_qsa_pacc = verify_qsa_pacc,
+        .verify_qsa_pml = verify_qsa_pml,
+        .verify_k_cat = verify_k_cat,
+        .verify_v_cat = verify_v_cat,
     };
 }
 
@@ -2115,6 +2183,17 @@ pub fn computeExecutorScratchBytes(
     );
 }
 
+pub fn exactStepPersistentBytes(spec: StepScratchSpec) u64 {
+    const sp = buildScratchBufferPlan(spec);
+    var end: u64 = 0;
+    for (sp.plan.slots[0..sp.plan.len]) |s| {
+        if (!s.enabled or s.phase != PHASE_PERSISTENT) continue;
+        end = std.mem.alignForward(u64, end, qs.arena.ARENA_ALIGN);
+        end += s.elemBytes();
+    }
+    return std.mem.alignForward(u64, end, qs.arena.ARENA_ALIGN);
+}
+
 pub fn computeExecutorScratchBytesWithCaps(
     cfg: config.Config,
     active_route: route.ActiveRoute,
@@ -2130,6 +2209,46 @@ pub fn computeExecutorScratchBytesWithCaps(
     has_ple: bool,
     ple_n_heads: u32,
     fast_caps: FastWeightCaps,
+) u64 {
+    return computeExecutorScratchBytesWithDrafter(
+        cfg,
+        active_route,
+        context_window,
+        max_prefill_chunk,
+        max_step_tokens,
+        gdn_hv,
+        gdn_hk,
+        gdn_dk,
+        sh_inter,
+        ple_emb_dim,
+        ple_k_size,
+        has_ple,
+        ple_n_heads,
+        fast_caps,
+        0,
+        0,
+    );
+}
+
+/// Computes the exact executor scratch arena capacity (bytes) including trunk prefill/decode/verify
+/// (`P31`) AND drafter context-append / draft-chain scratch (`P27`).
+pub fn computeExecutorScratchBytesWithDrafter(
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    context_window: u32,
+    max_prefill_chunk: u32,
+    max_step_tokens: u32,
+    gdn_hv: u32,
+    gdn_hk: u32,
+    gdn_dk: u32,
+    sh_inter: u32,
+    ple_emb_dim: u32,
+    ple_k_size: u32,
+    has_ple: bool,
+    ple_n_heads: u32,
+    fast_caps: FastWeightCaps,
+    drafter_standalone_bytes: u64,
+    drafter_chained_bytes: u64,
 ) u64 {
     const kv_cap: u32 = @max(context_window, max_prefill_chunk);
     const qsa_blk_sz: u32 = @max(cfg.qsa.compress_ratio, 1);
@@ -2165,11 +2284,13 @@ pub fn computeExecutorScratchBytesWithCaps(
     verify8_spec.regime = .tree_verify;
     verify8_spec.tokens_in_step = @min(max_step_tokens, 8);
     const verify8_bytes = exactStepScratchBytes(verify8_spec);
+    const verify8_chained_bytes = alignUp4096(exactStepPersistentBytes(verify8_spec) + drafter_chained_bytes);
     var sub_unpack_spec = base_spec;
     sub_unpack_spec.regime = .prefill;
     sub_unpack_spec.tokens_in_step = @min(max_prefill_chunk, HINT4L_UNPACK_MIN_M - 1);
     const sub_unpack_bytes = exactStepScratchBytes(sub_unpack_spec);
-    const peak_bytes = @max(@max(prefill_bytes, verify_bytes), @max(@max(decode_bytes, verify8_bytes), sub_unpack_bytes));
+    const trunk_peak = @max(@max(prefill_bytes, verify_bytes), @max(@max(decode_bytes, verify8_bytes), sub_unpack_bytes));
+    const peak_bytes = @max(trunk_peak, @max(alignUp4096(drafter_standalone_bytes), verify8_chained_bytes));
     return alignUp4096(peak_bytes + 16 * 1024 * 1024);
 }
 
@@ -2177,11 +2298,24 @@ pub fn computeExecutorScratchBytesWithCaps(
 /// and resets `scratch` afterward so `ArenaOutOfMemory` can NEVER happen on a request fitting
 /// the declared `context_window`.
 pub fn dryRunVerifyScratch(scratch: *qs.Arena, spec: StepScratchSpec) qs.Error!u64 {
+    return dryRunVerifyScratchWithExtra(scratch, spec, 0);
+}
+
+/// Same as `dryRunVerifyScratch`, also verifying that `extra_after_persistent` bytes (e.g.
+/// DFlash2 / MTP draft + context-append buffers after `PHASE_PERSISTENT`, P27) fit inside `scratch`.
+pub fn dryRunVerifyScratchWithExtra(scratch: *qs.Arena, spec: StepScratchSpec, extra_after_persistent: u64) qs.Error!u64 {
     const sp = buildScratchBufferPlan(spec);
-    return sp.plan.dryRunVerify(scratch) catch |err| switch (err) {
+    const used = sp.plan.dryRunVerify(scratch) catch |err| switch (err) {
         error.DTypeMismatch, error.RankMismatch, error.ShapeMismatch, error.InvalidAxisPermutation, error.BufferPlanOverflow, error.SlotDisabled => error.InvalidShape,
         else => |qs_err| qs_err,
     };
+    if (extra_after_persistent > 0) {
+        const persist_end = exactStepPersistentBytes(spec);
+        if (persist_end + extra_after_persistent > scratch.capacity()) {
+            return error.ArenaOutOfMemory;
+        }
+    }
+    return used;
 }
 
 /// Standalone single-token (`M=1`) MoE helper shared by the in-checkpoint MTP drafter
@@ -3417,8 +3551,8 @@ pub fn prepareForwardStepTree(
         }
     }
 
-    // Stage all branching-tree verify metadata monotonically into `scratch` BEFORE opening
-    // the Metal CommandBuffer (zero CPU writes inside an open CB).
+    // Stage all verify metadata (branching-tree AND linear-chain) into pre-planned `PHASE_PERSISTENT`
+    // buffers BEFORE opening the Metal CommandBuffer (zero monotonic `scratch.allocTensor` in verify, P31).
     var tree_rope_depth_angles: ?qs.Tensor = null;
     var tree_gdn_parents: ?qs.Tensor = null;
     var tree_ple_taps: ?qs.Tensor = null;
@@ -3428,57 +3562,73 @@ pub fn prepareForwardStepTree(
     var tree_qsa_tail_len: u32 = 0;
     var tree_qsa_n_new: u32 = 0;
     var tree_dense_mask: ?qs.Tensor = null;
-    if (is_branching_tree) {
-        const vt = verify_tree_opt.?;
-        if (sc.attn_rope_angles != null and sc.attn_rope_probe != null) {
-            tree_rope_depth_angles = try scratch.allocTensor(&.{ m, 64 }, .float32);
-        }
-        if (turbonax_gdn.verify_1disp.isServedTreeTl(m_u32)) {
-            const gtp = try scratch.allocTensor(&.{@intCast(6 * m_u32)}, .int32);
-            vt.fillGdnTreeTable(gtp.hostSlice(i32).?);
-            tree_gdn_parents = gtp;
-        }
-        if (has_ple_layer) {
-            const ple_dil: u32 = @max(cfg.ple.ngram_size, 1);
-            const ple_st_len: u32 = if (slot_state.ple_conv_state) |pcs|
-                @intCast(pcs.shape[1])
-            else
-                (ple_k_size_u32 -| 1) * ple_dil;
-            const ptt = try scratch.allocTensor(&.{@intCast(m_u32 * ple_k_size_u32)}, .int32);
-            vt.fillPleConvTaps(ptt.hostSlice(i32).?, ple_st_len, ple_k_size_u32, ple_dil);
-            tree_ple_taps = ptt;
-        }
+    if (regime == .tree_verify and m_u32 <= spec_decode.MAX_VERIFY_TOKENS) {
         const qsa_blk_sz: u32 = @max(cfg.qsa.compress_ratio, 1);
         const nb_cached_0: u32 = if (slot_state.qsa_nb_cached.len > 0) slot_state.qsa_nb_cached[0] else (slot_state.kv_pos / qsa_blk_sz);
         const tail_len_0: u32 = if (slot_state.qsa_k_tail_lens.len > 0) slot_state.qsa_k_tail_lens[0] else (slot_state.kv_pos % qsa_blk_sz);
-        const eff_depth_len: u32 = vt.max_depth + 1;
-        const n_new_tree: u32 = (tail_len_0 + eff_depth_len) / qsa_blk_sz;
-        const nb_after_tree: u32 = nb_cached_0 + n_new_tree;
         tree_qsa_tail_len = tail_len_0;
-        tree_qsa_n_new = n_new_tree;
 
-        const ancb = try scratch.allocTensor(&.{m}, .uint32);
-        @memcpy(ancb.hostSlice(u32).?, vt.anc_masks[0..m_u32]);
-        tree_qsa_ancb = ancb;
+        if (is_branching_tree) {
+            const vt = verify_tree_opt.?;
+            if (sc.attn_rope_angles != null and sc.attn_rope_probe != null) {
+                tree_rope_depth_angles = sc.verify_tree_rope_angles.?;
+            }
+            if (turbonax_gdn.verify_1disp.isServedTreeTl(m_u32)) {
+                const gtp = sc.verify_tree_gdn_parents.?;
+                vt.fillGdnTreeTable(gtp.hostSlice(i32).?);
+                tree_gdn_parents = gtp;
+            }
+            if (has_ple_layer) {
+                const ple_dil: u32 = @max(cfg.ple.ngram_size, 1);
+                const ple_st_len: u32 = if (slot_state.ple_conv_state) |pcs|
+                    @intCast(pcs.shape[1])
+                else
+                    (ple_k_size_u32 -| 1) * ple_dil;
+                const ptt = try viewAs(sc.verify_tree_ple_taps.?, &.{@intCast(m_u32 * ple_k_size_u32)}, .int32);
+                vt.fillPleConvTaps(ptt.hostSlice(i32).?, ple_st_len, ple_k_size_u32, ple_dil);
+                tree_ple_taps = ptt;
+            }
+            const eff_depth_len: u32 = vt.max_depth + 1;
+            const n_new_tree: u32 = (tail_len_0 + eff_depth_len) / qsa_blk_sz;
+            const nb_after_tree: u32 = nb_cached_0 + n_new_tree;
+            tree_qsa_n_new = n_new_tree;
 
-        if (n_new_tree > 0 and n_new_tree <= 8) {
-            const gids = try scratch.allocTensor(&.{@intCast(n_new_tree * m_u32 * qsa_blk_sz)}, .int32);
-            const vflags = try scratch.allocTensor(&.{@intCast(n_new_tree * m_u32)}, .int32);
-            vt.fillQsaScoreExtraTables(gids.hostSlice(i32).?, vflags.hostSlice(i32).?, tail_len_0, n_new_tree, qsa_blk_sz);
-            tree_qsa_gids = gids;
-            tree_qsa_vflags = vflags;
-        }
+            const ancb = sc.verify_qsa_ancb.?;
+            @memcpy(ancb.hostSlice(u32).?, vt.anc_masks[0..m_u32]);
+            tree_qsa_ancb = ancb;
 
-        const qsa_total_kv_tree: u32 = slot_state.kv_pos + eff_depth_len;
-        const will_use_sparse = useSparseQsaForChunk(cfg.qsa.budget, qsa_blk_sz, qsa_total_kv_tree, nb_after_tree) and
-            active_route == .hint8 and cfg.num_attention_heads == 16 and cfg.num_key_value_heads == 2 and
-            cfg.head_dim == 256 and cfg.rotaryDims() == 64 and cfg.qsa.n_heads == 4 and cfg.qsa.head_dim == 128 and
-            qsa_blk_sz == 4 and nb_cached_0 > 0 and n_new_tree <= 8;
-        if (!will_use_sparse) {
-            const total_kv_t: u32 = slot_state.kv_pos + m_u32;
-            const dmask = try scratch.allocTensor(&.{ 1, 1, m, @intCast(total_kv_t) }, .bfloat16);
-            vt.fillDenseSdpaTreeMaskBf16(dmask.hostSlice(u16).?, slot_state.kv_pos);
-            tree_dense_mask = dmask;
+            if (n_new_tree > 0 and n_new_tree <= 8) {
+                const gids = try viewAs(sc.verify_qsa_gids.?, &.{@intCast(n_new_tree * m_u32 * qsa_blk_sz)}, .int32);
+                const vflags = try viewAs(sc.verify_qsa_vflags.?, &.{@intCast(n_new_tree * m_u32)}, .int32);
+                vt.fillQsaScoreExtraTables(gids.hostSlice(i32).?, vflags.hostSlice(i32).?, tail_len_0, n_new_tree, qsa_blk_sz);
+                tree_qsa_gids = gids;
+                tree_qsa_vflags = vflags;
+            }
+
+            const qsa_total_kv_tree: u32 = slot_state.kv_pos + eff_depth_len;
+            const will_use_sparse = useSparseQsaForChunk(cfg.qsa.budget, qsa_blk_sz, qsa_total_kv_tree, nb_after_tree) and
+                active_route == .hint8 and cfg.num_attention_heads == 16 and cfg.num_key_value_heads == 2 and
+                cfg.head_dim == 256 and cfg.rotaryDims() == 64 and cfg.qsa.n_heads == 4 and cfg.qsa.head_dim == 128 and
+                qsa_blk_sz == 4 and nb_cached_0 > 0 and n_new_tree <= 8;
+            if (!will_use_sparse) {
+                const total_kv_t: u32 = slot_state.kv_pos + m_u32;
+                const dmask = try viewAs(sc.verify_dense_mask.?, &.{ 1, 1, m, @intCast(total_kv_t) }, .bfloat16);
+                vt.fillDenseSdpaTreeMaskBf16(dmask.hostSlice(u16).?, slot_state.kv_pos);
+                tree_dense_mask = dmask;
+            }
+        } else {
+            const ancb = sc.verify_qsa_ancb.?;
+            @memset(ancb.hostSlice(u32).?, 0);
+            tree_qsa_ancb = ancb;
+            const n_new_lin: u32 = (tail_len_0 + m_u32) / qsa_blk_sz;
+            tree_qsa_n_new = n_new_lin;
+            if (n_new_lin > 0 and n_new_lin <= 8) {
+                const gids = try viewAs(sc.verify_qsa_gids.?, &.{@intCast(n_new_lin * m_u32 * qsa_blk_sz)}, .int32);
+                const vflags = try viewAs(sc.verify_qsa_vflags.?, &.{@intCast(n_new_lin * m_u32)}, .int32);
+                drafter_mtp.fillLinearScoreExtraTables(gids.hostSlice(i32).?, vflags.hostSlice(i32).?, m_u32, tail_len_0, n_new_lin, qsa_blk_sz);
+                tree_qsa_gids = gids;
+                tree_qsa_vflags = vflags;
+            }
         }
     }
 
@@ -4803,7 +4953,7 @@ pub fn encodeForwardStepIntoEncoder(
                 if (use_sparse_qsa_v) {
                     if (nb_cached == 0 or n_new_v > 8) return error.VerifyUnsupported;
                     const nb_tot: u32 = nb_cached + n_new_v;
-                    const scores_f32 = try scratch.allocTensor(&.{ 1, m, @intCast(nb_tot) }, .float32);
+                    const scores_f32 = try viewAs(sc.verify_scores_f32.?, &.{ 1, m, @intCast(nb_tot) }, .float32);
                     if (n_new_v == 0) {
                         _ = try turbonax_qsa.encodeScoreDecode(dev, pcache, enc, .{
                             .q = qsa_q_rot,
@@ -4811,11 +4961,11 @@ pub fn encodeForwardStepIntoEncoder(
                             .out = scores_f32,
                         });
                     } else {
-                        const gids_v = if (is_branching_tree and prep.tree_qsa_gids != null and tail_len == prep.tree_qsa_tail_len and n_new_v == prep.tree_qsa_n_new)
+                        const gids_v = if (prep.tree_qsa_gids != null and tail_len == prep.tree_qsa_tail_len and n_new_v == prep.tree_qsa_n_new)
                             prep.tree_qsa_gids.?
                         else blk_gv: {
-                            const gids = try scratch.allocTensor(&.{@intCast(n_new_v * m_u32 * qsa_blk_sz)}, .int32);
-                            const vflags_tmp = try scratch.allocTensor(&.{@intCast(n_new_v * m_u32)}, .int32);
+                            const gids = try viewAs(sc.verify_qsa_gids.?, &.{@intCast(n_new_v * m_u32 * qsa_blk_sz)}, .int32);
+                            const vflags_tmp = try viewAs(sc.verify_qsa_vflags.?, &.{@intCast(n_new_v * m_u32)}, .int32);
                             if (is_branching_tree) {
                                 prep.verify_tree.?.fillQsaScoreExtraTables(gids.hostSlice(i32).?, vflags_tmp.hostSlice(i32).?, tail_len, n_new_v, qsa_blk_sz);
                             } else {
@@ -4823,18 +4973,10 @@ pub fn encodeForwardStepIntoEncoder(
                             }
                             break :blk_gv gids;
                         };
-                        const vflags_v = if (is_branching_tree and prep.tree_qsa_vflags != null and tail_len == prep.tree_qsa_tail_len and n_new_v == prep.tree_qsa_n_new)
+                        const vflags_v = if (prep.tree_qsa_vflags != null and tail_len == prep.tree_qsa_tail_len and n_new_v == prep.tree_qsa_n_new)
                             prep.tree_qsa_vflags.?
-                        else blk_vf: {
-                            const gids_tmp = try scratch.allocTensor(&.{@intCast(n_new_v * m_u32 * qsa_blk_sz)}, .int32);
-                            const vflags = try scratch.allocTensor(&.{@intCast(n_new_v * m_u32)}, .int32);
-                            if (is_branching_tree) {
-                                prep.verify_tree.?.fillQsaScoreExtraTables(gids_tmp.hostSlice(i32).?, vflags.hostSlice(i32).?, tail_len, n_new_v, qsa_blk_sz);
-                            } else {
-                                drafter_mtp.fillLinearScoreExtraTables(gids_tmp.hostSlice(i32).?, vflags.hostSlice(i32).?, m_u32, tail_len, n_new_v, qsa_blk_sz);
-                            }
-                            break :blk_vf vflags;
-                        };
+                        else
+                            try viewAs(sc.verify_qsa_vflags.?, &.{@intCast(n_new_v * m_u32)}, .int32);
                         _ = try turbonax_qsa.encodeScoreDecodeExtra(dev, pcache, enc, .{
                             .q = qsa_q_rot,
                             .pool = try viewAs(slot_state.qsa_k_pools[full_idx], &.{ 1, @intCast(nb_cached), 128 }, .bfloat16),
@@ -4868,16 +5010,13 @@ pub fn encodeForwardStepIntoEncoder(
                     });
                     enc.memoryBarrierBuffers();
 
-                    const ancb = if (is_branching_tree) prep.tree_qsa_ancb.? else blk_ab: {
-                        const z = try scratch.allocTensor(&.{m}, .uint32);
-                        @memset(z.hostSlice(u32).?, 0);
-                        break :blk_ab z;
-                    };
+                    const ancb = prep.tree_qsa_ancb.?;
                     const nb_blk_limit: u32 = if (nb_tot > nb_cached) nb_tot else 0;
                     const kb_eff = @min(block_topk_v, nb_tot);
                     const ns_solo = try turbonax_qsa.verify_tree_sdpa.planTreeDecSoloSplits(slot_state.kv_pos, m_u32, m_u32, kb_eff, qsa_blk_sz, nb_blk_limit);
-                    const pacc_v = try scratch.allocTensor(&.{ 16, m, @intCast(ns_solo), 256 }, .float32);
-                    const pml_v = try scratch.allocTensor(&.{ 16, m, @intCast(ns_solo), 2 }, .float32);
+                    if (ns_solo > turbonax_qsa.verify_tree_sdpa.TREE_SOLO_NS) return error.InvalidShape;
+                    const pacc_v = try viewAs(sc.verify_qsa_pacc.?, &.{ 16, m, @intCast(ns_solo), 256 }, .float32);
+                    const pml_v = try viewAs(sc.verify_qsa_pml.?, &.{ 16, m, @intCast(ns_solo), 2 }, .float32);
                     var hk_act = kv_k_dst;
                     hk_act.shape[2] = @intCast(@max(slot_state.kv_pos, 1));
                     var hv_act = kv_v_dst;
@@ -4909,8 +5048,8 @@ pub fn encodeForwardStepIntoEncoder(
                         .out = attn_sdpa,
                     });
                 } else {
-                    const k_cat = try scratch.allocTensor(&.{ 1, @intCast(hkv), total_kv, @intCast(hd) }, .bfloat16);
-                    const v_cat = try scratch.allocTensor(&.{ 1, @intCast(hkv), total_kv, @intCast(hd) }, .bfloat16);
+                    const k_cat = try viewAs(sc.verify_k_cat.?, &.{ 1, @intCast(hkv), total_kv, @intCast(hd) }, .bfloat16);
+                    const v_cat = try viewAs(sc.verify_v_cat.?, &.{ 1, @intCast(hkv), total_kv, @intCast(hd) }, .bfloat16);
                     if (slot_state.kv_pos > 0) {
                         var live_k = kv_k_dst;
                         live_k.shape[2] = @intCast(slot_state.kv_pos);
@@ -4922,7 +5061,7 @@ pub fn encodeForwardStepIntoEncoder(
                     enc.memoryBarrierBuffers();
                     if (is_branching_tree) {
                         const mask_bf16 = prep.tree_dense_mask orelse blk_dm: {
-                            const dm = try scratch.allocTensor(&.{ 1, 1, m, total_kv }, .bfloat16);
+                            const dm = try viewAs(sc.verify_dense_mask.?, &.{ 1, 1, m, total_kv }, .bfloat16);
                             prep.verify_tree.?.fillDenseSdpaTreeMaskBf16(dm.hostSlice(u16).?, slot_state.kv_pos);
                             break :blk_dm dm;
                         };
