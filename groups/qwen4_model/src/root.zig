@@ -12,8 +12,8 @@ pub const dispatch = @import("dispatch.zig");
 pub const kernel_hook = @import("kernel_hook.zig");
 pub const fusion_generated = @import("qwen4_fusion_generated");
 
-test "qwen4_model: all 29 composable graphs validate comptime and emit Metal 4.0 MSL" {
-    try std.testing.expectEqual(@as(usize, 29), graphs.GRAPHS.len);
+test "qwen4_model: all 32 composable graphs validate comptime and emit Metal 4.0 MSL" {
+    try std.testing.expectEqual(@as(usize, 32), graphs.GRAPHS.len);
     inline for (graphs.GRAPHS) |entry| {
         const abi = comptime fusion.params.deriveRootAbiLayout(entry.graph.single, .metal);
         try std.testing.expect(abi.buffers.len >= 2 and abi.buffers.len <= 10);
@@ -38,6 +38,9 @@ test "qwen4_model: all 29 composable graphs validate comptime and emit Metal 4.0
         fusion_generated.qwen4_moe_route_sort_f32_metal_msl,
         fusion_generated.qwen4_gdn_conv_qk_norm_bf16_metal_msl,
         fusion_generated.qwen4_gdn_decay_beta_bf16_metal_msl,
+        fusion_generated.qwen4_gdn_decay_beta_linear_bf16_metal_msl,
+        fusion_generated.qwen4_gdn_stock_bf16_metal_msl,
+        fusion_generated.qwen4_gdn_stock_f32_metal_msl,
         fusion_generated.qwen4_qkvi_split_bf16_metal_msl,
         fusion_generated.qwen4_hint4l_unpack_g16_u64_metal_msl,
         fusion_generated.qwen4_gpu_prefault_pages_u32_metal_msl,

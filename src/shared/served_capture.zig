@@ -942,6 +942,18 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .ms = &.{ 1, 64 },
             .kv_positions = &.{0},
         },
+        // Pure HINT8 served route (F32 GDN SSM state + joined QKVZ/AB/QKVI + Coop MoE):
+        // captures `qwen4_gdn_stock_f32` (`M=16, 32, 62`) & F32-state WY prefill (`M=64`).
+        .{
+            .active_route = .hint8,
+            .expert_kind = .hint8,
+            .joined = true,
+            .ple_format = .hint4xl_g16_m8,
+            .ple_k4 = true,
+            .ple_emb_dim = 1024,
+            .ms = &.{ 1, 16, 32, 62, 64 },
+            .kv_positions = &.{0},
+        },
         // Unjoined fallback paths (`joined=false`, `.bf16` PLE) so synthetic/test fixtures also hit 0 JIT:
         .{
             .active_route = .hint8,
@@ -983,7 +995,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         if (filter_route) |fr| {
             if (v.active_route != fr) continue;
         }
-        const cfg = makeConfig(v.ple_k4);
+        var cfg = makeConfig(v.ple_k4);
+        cfg.gdn_state_f32 = (v.expert_kind != .hint4l);
         const ple_nh = try ple_hash.NgramHash.init(
             cfg.vocab_size,
             cfg.ple.ngram_size,

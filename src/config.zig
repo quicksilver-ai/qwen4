@@ -351,6 +351,9 @@ pub fn parseConfigJson(allocator: Allocator, raw: []const u8) ParseError!Config 
         cfg.pack_format = .hint8;
         cfg.hint8.enabled = true;
         cfg.hint8.is_hint4l_experts = has_hint4l;
+        // Match served plugin presets: HINT4L packs use BF16 GDN SSM state (`MLX_SERVE_GDN_STATE_F32=0`)
+        // while pure HINT8 packs default to F32 SSM state.
+        cfg.gdn_state_f32 = !has_hint4l;
         const hq_val = root.get("hint4l_quant") orelse root.get("hint8_quant") orelse text_obj.get("hint4l_quant") orelse text_obj.get("hint8_quant");
         if (hq_val) |hv| {
             if (hv == .object) {

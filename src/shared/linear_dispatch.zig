@@ -97,7 +97,7 @@ pub fn encodeLinear(
             if (use_main_gemv or m <= 4) {
                 const x_rot = if (act_cache.x_rot_bf16) |xr| xr else blk: {
                     const dst = scratch.rot_bf16 orelse return error.MissingActScratch;
-                    if (k_in == 2048 and turbonax_quant.hint8_rot.Domain.accepts(@intCast(m), @intCast(k_in))) {
+                    if ((k_in == 2048 or k_in == 1024) and dst.dtype == .bfloat16 and turbonax_quant.hint8_rot.Domain.accepts(@intCast(m), @intCast(k_in))) {
                         _ = try turbonax_quant.encodeHint8Rot(dev, cache, enc, .{
                             .x = x,
                             .x_rot = dst,

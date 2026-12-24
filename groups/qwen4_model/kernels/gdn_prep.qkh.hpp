@@ -32,12 +32,29 @@ static QS_DEVICE QS_FORCEINLINE qs_bf16 q4_gdn_f32_to_bf16(float v) {
 static QS_DEVICE QS_FORCEINLINE float q4_gdn_mlx_sigmoid_bf16_f32(qs_bf16 x) {
     const float xf = q4_gdn_bf16_to_f32(x);
 #if defined(__METAL_VERSION__)
-    const float y = (xf < 0.0f)
-        ? (metal::precise::exp(xf) / (1.0f + metal::precise::exp(xf)))
-        : (1.0f / (1.0f + metal::precise::exp(-xf)));
-    return q4_gdn_bf16_to_f32(q4_gdn_f32_to_bf16(y));
+    // Exact MLX Metal `Sigmoid<bfloat16_t>` rounding (matches `gdn_prework.metal` TAB=0/1 &
+    // `native_blocks.zig:bf16SigmoidBits` 65,536/65,536 bit-exact):
+    //   `T y = T(1) / (T(1) + T(exp(abs(x)))); return (x < T(0)) ? y : T(1) - y;`
+    if (metal::isnan(xf)) return xf;
+    const qs_bf16 ex = q4_gdn_f32_to_bf16(metal::precise::exp(metal::fabs(xf)));
+    const qs_bf16 den = q4_gdn_f32_to_bf16(1.0f + q4_gdn_bf16_to_f32(ex));
+    const qs_bf16 y = q4_gdn_f32_to_bf16(1.0f / q4_gdn_bf16_to_f32(den));
+    const qs_bf16 out = (xf < 0.0f) ? y : q4_gdn_f32_to_bf16(1.0f - q4_gdn_bf16_to_f32(y));
+    return q4_gdn_bf16_to_f32(out);
 #else
     return xf;
+#endif
+}
+
+static QS_DEVICE QS_FORCEINLINE float q4_gdn_msv_log1p(float x) {
+#if defined(__METAL_VERSION__)
+    // Exact match to `kernels/gdn/log1p.metal` (`gdn_prework.metal:69`).
+    const float xp1 = 1.0f + x;
+    if (xp1 == metal::numeric_limits<float>::max()) return metal::numeric_limits<float>::max();
+    if (xp1 == 1.0f) return x;
+    return x * (metal::log(xp1) / (xp1 - 1.0f));
+#else
+    return x;
 #endif
 }
 
@@ -84,6 +101,64 @@ struct GdnAbInputLoader {
 #endif
     }
 };
+
+struct GdnAbLinearInputLoader {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
+        const qs_u64 a_idx = (qs_u64)ctx.row_idx * (qs_u64)ctx.row_len + (qs_u64)ctx.col_idx;
+        const float a_val = q4_gdn_bf16_to_f32(ctx.qs__op_a_in[a_idx]);
+        const float dt_val = q4_gdn_bf16_to_f32(ctx.qs__op_dt_bias[ctx.col_idx]);
+        const float alog = ctx.qs__op_a_log[ctx.col_idx];
+        // Match plugin `gdn.zig:3233` (`.g_dtype = .float32`) + `gdn_prework.metal:68-71`:
+        // F32 linear decay `g = exp(-exp(A_log) * msv_log1p(exp(a + dt_bias)))`.
+        const float apd = a_val + dt_val;
+#if defined(__METAL_VERSION__)
+        const float sp = q4_gdn_msv_log1p(metal::precise::exp(apd));
+        const float ea = metal::precise::exp(alog);
+        return metal::precise::exp(-(ea * sp));
+#else
+        return -alog * apd;
+#endif
+    }
+};
+
+struct GdnStockGLoader {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
+        return ctx.qs__op_g_in[ctx.row_idx];
+    }
+};
+
+struct GdnStockYStore {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float v, QS_CONST_REF(CtxT) ctx) {
+        (void)ctx;
+        return q4_gdn_f32_to_bf16(v);
+    }
+};
+
+struct GdnStockStateF32Store {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(CtxT) ctx) {
+        (void)ctx;
+        return v;
+    }
+};
+
+#if defined(__METAL_VERSION__)
+static QS_DEVICE QS_FORCEINLINE float4 q4_gdn_load_st4(const device qs_bf16* ptr, qs_u64 off) {
+    return float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(ptr + off));
+}
+static QS_DEVICE QS_FORCEINLINE float4 q4_gdn_load_st4(const device float* ptr, qs_u64 off) {
+    return *reinterpret_cast<const device float4*>(ptr + off);
+}
+static QS_DEVICE QS_FORCEINLINE void q4_gdn_store_st4(device qs_bf16* ptr, qs_u64 off, float4 v) {
+    *reinterpret_cast<device metal::vec<bfloat, 4>*>(ptr + off) = metal::vec<bfloat, 4>(v);
+}
+static QS_DEVICE QS_FORCEINLINE void q4_gdn_store_st4(device float* ptr, qs_u64 off, float4 v) {
+    *reinterpret_cast<device float4*>(ptr + off) = v;
+}
+#endif
 
 struct GdnDecayBetaStore {
     template <typename CtxT>
@@ -356,6 +431,98 @@ struct GdnDecayBetaCore {
         sc.group_idx = b_off;
         sc.head_idx = hv;
         (void)Binding::eval_store(g_val, b, p, sc);
+#else
+        (void)b;
+        (void)p;
+#endif
+    }
+};
+
+/// Exact served-plugin `.stock` linear-decay GDN recurrence core (`13 <= M <= 63`, `DK == 128`, `DV == 128`).
+/// Mirrors `kernels/gdn/gated_delta.fmt.metal` statement-for-statement (32-lane `simd_sum` over
+/// contiguous 4-channel `s_idx = 4 * lane + i`, scalar SSA `st0..st3` with 0 stack allocas,
+/// 0 bytes SMEM, direct BF16/F32 state read/write via swappable store hook).
+/// Grid: `(1, 32, hv)`, TG: `(128, 1, 1)` (4 simdgroups = 4 `dv` rows per TG).
+struct GdnStockLinearCore {
+    template <typename Binding, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void run(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p
+        QS_METAL_MIN_ATTRS
+    ) {
+#if defined(__METAL_VERSION__)
+        constexpr qs_u32 DK = 128u;
+        constexpr qs_u32 DV = 128u;
+
+        const qs_u32 m_rows = p.qs__op_m_rows;
+        const qs_u32 hk = p.qs__op_hk;
+        const qs_u32 hv = p.qs__op_hv;
+        const qs_u32 lane = QS_HW_LANE_ID();
+        const qs_u32 dv_idx = qs_tgid3.y * 4u + QS_HW_WARP_ID();
+        const qs_u32 hvi = qs_tgid3.z;
+        if (hvi >= hv || dv_idx >= DV) return;
+        const qs_u32 hki = hvi / (hv / hk);
+
+        const qs_u64 k_stride = (qs_u64)hk * (qs_u64)DK;
+        const qs_u64 v_stride = (qs_u64)hv * (qs_u64)DV;
+        const device qs_bf16* q_ptr = b.qs__op_q_in + (qs_u64)hki * (qs_u64)DK + (qs_u64)(lane * 4u);
+        const device qs_bf16* k_ptr = b.qs__op_k_in + (qs_u64)hki * (qs_u64)DK + (qs_u64)(lane * 4u);
+        const device qs_bf16* v_ptr = b.qs__op_v_in + (qs_u64)hvi * (qs_u64)DV + (qs_u64)dv_idx;
+        device qs_bf16* y_ptr = b.qs__op_y_out + (qs_u64)hvi * (qs_u64)DV + (qs_u64)dv_idx;
+
+        const qs_u64 s_off = ((qs_u64)hvi * (qs_u64)DV + (qs_u64)dv_idx) * (qs_u64)DK + (qs_u64)(lane * 4u);
+        const float4 st_init = qs_hooks::q4_gdn_load_st4(b.qs__op_state_io, s_off);
+        float st0 = st_init.x;
+        float st1 = st_init.y;
+        float st2 = st_init.z;
+        float st3 = st_init.w;
+
+        for (qs_u32 t = 0u; t < m_rows; ++t) {
+            const qs_u64 gb_off = (qs_u64)t * (qs_u64)hv + (qs_u64)hvi;
+            typename Binding::Coord lc{};
+            lc.row_idx = (qs_u32)gb_off;
+            const float gc = Binding::eval_in(b, p, lc);
+            const float bc = b.qs__op_beta_in[gb_off];
+            const float vc = qs_hooks::q4_gdn_bf16_to_f32(*v_ptr);
+            const float4 kv = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(k_ptr));
+
+            float kv_mem = 0.0f;
+            st0 = st0 * gc;
+            kv_mem += st0 * kv.x;
+            st1 = st1 * gc;
+            kv_mem += st1 * kv.y;
+            st2 = st2 * gc;
+            kv_mem += st2 * kv.z;
+            st3 = st3 * gc;
+            kv_mem += st3 * kv.w;
+            kv_mem = metal::simd_sum(kv_mem);
+
+            const float delta = (vc - kv_mem) * bc;
+            const float4 qv = float4(*reinterpret_cast<const device metal::vec<bfloat, 4>*>(q_ptr));
+
+            float out = 0.0f;
+            st0 = st0 + kv.x * delta;
+            out += st0 * qv.x;
+            st1 = st1 + kv.y * delta;
+            out += st1 * qv.y;
+            st2 = st2 + kv.z * delta;
+            out += st2 * qv.z;
+            st3 = st3 + kv.w * delta;
+            out += st3 * qv.w;
+            out = metal::simd_sum(out);
+
+            if (lane == 0u) {
+                typename Binding::Coord sc{};
+                *y_ptr = Binding::eval_store(out, b, p, sc);
+            }
+
+            q_ptr += k_stride;
+            k_ptr += k_stride;
+            v_ptr += v_stride;
+            y_ptr += v_stride;
+        }
+
+        qs_hooks::q4_gdn_store_st4(b.qs__op_state_io, s_off, float4(st0, st1, st2, st3));
 #else
         (void)b;
         (void)p;

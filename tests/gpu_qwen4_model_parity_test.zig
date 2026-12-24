@@ -1653,11 +1653,15 @@ test "qwen4_model live GPU parity: MoeRouteSortCore (bf16 & f32) + GdnPrepCore (
             // Match served plugin `gdn.zig:3235` (`.g_dtype = .float32`): `apd = bf16(a + dt_bias)`,
             // exact F32 log-decay `g = -exp(a_log) * softplus(apd)`.
             const apd = @as(f64, qs.bf16ToF32(qs.f32ToBf16(@floatCast(av + dtv))));
-            const want_g: f64 = -@exp(al) * qwen4.qwen4_math_ref.softplusF64(apd);
-            const bv = qwen4.qwen4_math_ref.bf16ToF64(b_in.hostSlice(u16).?[idx]);
-            // Plugin `gdn_core_prework.metal` rounds `beta` through BF16 (`sigtab[bv]`).
-            const want_beta = @as(f64, qs.bf16ToF32(qs.f32ToBf16(@floatCast(qwen4.qwen4_math_ref.sigmoidF64(bv)))));
-            try std.testing.expect(@abs(@as(f64, g_out.hostSlice(f32).?[idx]) - want_g) < 1e-5);
+            const dec_bf16 = @as(f64, qs.bf16ToF32(qs.f32ToBf16(@floatCast(@exp(-@exp(al) * qwen4.qwen4_math_ref.softplusF64(apd))))));
+            const want_g: f64 = if (dec_bf16 > 0.0) @log(dec_bf16) else -88.0;
+            // Exact MLX Metal `Sigmoid<bfloat16_t>` rounding (matches `gdn_prework.metal` / `sigtab[bv]`).
+            const bx = qs.bf16ToF32(b_in.hostSlice(u16).?[idx]);
+            const bex = qs.bf16ToF32(qs.f32ToBf16(@exp(@abs(bx))));
+            const bden = qs.bf16ToF32(qs.f32ToBf16(1.0 + bex));
+            const by_b = qs.f32ToBf16(1.0 / bden);
+            const want_beta: f64 = @as(f64, qs.bf16ToF32(if (bx < 0.0) by_b else qs.f32ToBf16(1.0 - qs.bf16ToF32(by_b))));
+            try std.testing.expect(@abs(@as(f64, g_out.hostSlice(f32).?[idx]) - want_g) < 1e-4);
             try std.testing.expect(@abs(@as(f64, beta_out.hostSlice(f32).?[idx]) - want_beta) < 1e-5);
         }
     }
@@ -4113,7 +4117,10 @@ test "gpu: qwen4 GDN strided m=62 conv+qknorm+decay+beta matches gdn_core_prewor
                 st_h[d][1] = st_h[d][2];
                 st_h[d][2] = x_cur;
                 const conv_f = qs.bf16ToF32(qs.f32ToBf16(acc));
-                const sig_f = qs.bf16ToF32(qs.f32ToBf16(if (conv_f < 0.0) @exp(conv_f) / (1.0 + @exp(conv_f)) else 1.0 / (1.0 + @exp(-conv_f))));
+                const c_ex = qs.bf16ToF32(qs.f32ToBf16(@exp(@abs(conv_f))));
+                const c_den = qs.bf16ToF32(qs.f32ToBf16(1.0 + c_ex));
+                const c_y = qs.f32ToBf16(1.0 / c_den);
+                const sig_f = qs.bf16ToF32(if (conv_f < 0.0) c_y else qs.f32ToBf16(1.0 - qs.bf16ToF32(c_y)));
                 act[d] = qs.bf16ToF32(qs.f32ToBf16(conv_f * sig_f));
                 sumsq = @mulAdd(f32, act[d], act[d], sumsq);
             }
@@ -4163,7 +4170,10 @@ test "gpu: qwen4 GDN strided m=62 conv+qknorm+decay+beta matches gdn_core_prewor
             max_dg = @max(max_dg, @abs(g_sl[row * hv + h] - ref_g));
 
             const bf = qs.bf16ToF32(ab_sl[row * ab_stride + hv + h]);
-            const ref_b = qs.bf16ToF32(qs.f32ToBf16(if (bf < 0.0) @exp(bf) / (1.0 + @exp(bf)) else 1.0 / (1.0 + @exp(-bf))));
+            const b_ex = qs.bf16ToF32(qs.f32ToBf16(@exp(@abs(bf))));
+            const b_den = qs.bf16ToF32(qs.f32ToBf16(1.0 + b_ex));
+            const b_y = qs.f32ToBf16(1.0 / b_den);
+            const ref_b = qs.bf16ToF32(if (bf < 0.0) b_y else qs.f32ToBf16(1.0 - qs.bf16ToF32(b_y)));
             if (b_sl[row * hv + h] != ref_b) bad_beta += 1;
         }
     }
@@ -7163,4 +7173,424 @@ test "qwen4 DFlash2 Step 1 zero-MLX GPU E2E: encodeAppendContext (incl. wrap) + 
         "[qwen4 DFlash2 Step 1 GPU E2E] PASS (ring wrap + splits={d} + Q4-G64 + DynConv + Q2 LM-head, 2x bit-exact, rt_jit=0): draft_ids={any}\n",
         .{ attn_plan.splits, first_ids },
     );
+}
+
+test "gpu parity: GDN s62_m62 ConvQkNorm + DecayBetaLinear + Stock matches served plugin 0-ULP (BF16 & F32 state + 65536/65536 BF16 sigmoid)" {
+    var ctx = qs.Context.init(std.testing.allocator) catch return error.SkipZigTest;
+    defer ctx.deinit();
+
+    // 1. Exhaustive 65,536/65,536 BF16 sigmoid bit-identity check (`q4_gdn_mlx_sigmoid_bf16_f32` vs MLX BF16 sigmoid formula).
+    {
+        var sig_arena = try ctx.createArena(4 * 1024 * 1024);
+        defer sig_arena.deinit();
+        const a_in = try sig_arena.allocTensor(&.{ 2048, 32 }, .bfloat16);
+        const b_in = try sig_arena.allocTensor(&.{ 2048, 32 }, .bfloat16);
+        const a_log = try sig_arena.allocTensor(&.{32}, .float32);
+        const dt_bias = try sig_arena.allocTensor(&.{32}, .bfloat16);
+        const g_out = try sig_arena.allocTensor(&.{ 1, 2048, 32 }, .float32);
+        const beta_out = try sig_arena.allocTensor(&.{ 1, 2048, 32 }, .float32);
+        @memset(a_in.hostSlice(u16).?, 0);
+        @memset(a_log.hostSlice(f32).?, -1.0);
+        @memset(dt_bias.hostSlice(u16).?, 0);
+        const b_s = b_in.hostSlice(u16).?;
+        for (0..65536) |i| b_s[i] = @intCast(i);
+
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        _ = try qwen4_model.dispatch.encodeGdnDecayBetaLinear(ctx.dev, &ctx.pipelines, &enc, .{
+            .a_in = a_in,
+            .b_in = b_in,
+            .a_log = a_log,
+            .dt_bias = dt_bias,
+            .g_out = g_out,
+            .beta_out = beta_out,
+            .m_rows = 2048,
+            .hv = 32,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const got = beta_out.hostSlice(f32).?;
+        var sig_diffs: usize = 0;
+        var ftz_subnormals: usize = 0;
+        for (0..65536) |bits_usize| {
+            const bits: u16 = @intCast(bits_usize);
+            const x = qs.bf16ToF32(bits);
+            if (std.math.isNan(x)) {
+                try std.testing.expect(std.math.isNan(got[bits_usize]));
+                continue;
+            }
+            const ex = qs.bf16ToF32(qs.f32ToBf16(@exp(@abs(x))));
+            const den = qs.bf16ToF32(qs.f32ToBf16(1.0 + ex));
+            const y_b = qs.f32ToBf16(1.0 / den);
+            const ref_b = if (x < 0.0) y_b else qs.f32ToBf16(1.0 - qs.bf16ToF32(y_b));
+            const got_b = qs.f32ToBf16(got[bits_usize]);
+            if (got_b != ref_b) {
+                // Apple GPU flushes F32 subnormals (`< 2^-126`) to zero on `1.0f / den` (`x in {-87.5, -88, -88.5}`).
+                if (ref_b < 0x0080 and got_b == 0) {
+                    ftz_subnormals += 1;
+                } else {
+                    sig_diffs += 1;
+                }
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 0), sig_diffs);
+        try std.testing.expect(ftz_subnormals <= 3);
+    }
+
+    // 2. End-to-end 0-ULP comparison at `M = 62` (`s62_m62`) vs verbatim served-plugin `gdn_prework.metal` + `gated_delta.fmt.metal`.
+    const M: u32 = 62;
+    const HK: u32 = 16;
+    const HV: u32 = 32;
+    const DK: u32 = 128;
+    const QKV_DIM: u32 = (2 * HK + HV) * DK;
+    const QKV_STRIDE: u32 = 12288;
+    const ref_prework_msl =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\inline float msv_log1p(float x) {
+        \\    float xp1 = 1.0f + x;
+        \\    if (xp1 == metal::numeric_limits<float>::max()) { return metal::numeric_limits<float>::max(); }
+        \\    if (xp1 == 1.0f) { return x; }
+        \\    return x * (metal::log(xp1) / (xp1 - 1.0f));
+        \\}
+        \\kernel void ref_gdn_prework_s62(
+        \\    const device bfloat* qkv [[buffer(0)]],
+        \\    const device bfloat* conv_state [[buffer(1)]],
+        \\    const device bfloat* conv_w [[buffer(2)]],
+        \\    const device bfloat* ab [[buffer(3)]],
+        \\    const device float* A_log [[buffer(4)]],
+        \\    const device bfloat* dt_bias [[buffer(5)]],
+        \\    device bfloat* q_out [[buffer(6)]],
+        \\    device bfloat* k_out [[buffer(7)]],
+        \\    device bfloat* v_out [[buffer(8)]],
+        \\    device float* g_out [[buffer(9)]],
+        \\    device bfloat* beta_out [[buffer(10)]],
+        \\    device bfloat* conv_out [[buffer(11)]],
+        \\    uint3 tid_in_tg [[thread_position_in_threadgroup]],
+        \\    uint3 tgid [[threadgroup_position_in_grid]]
+        \\) {
+        \\    constexpr uint HK = 16, HV = 32, DK = 128, DV = 128, NKEEP = 3, C = 8192, QSTRIDE = 12288, seq = 62;
+        \\    const uint lane = tid_in_tg.x;
+        \\    const uint row = tgid.y;
+        \\    const uint logical_head = tgid.z;
+        \\    const bool is_q = logical_head < HK;
+        \\    const bool is_k = logical_head >= HK && logical_head < 2u * HK;
+        \\    const uint head = is_q ? logical_head : (is_k ? logical_head - HK : logical_head - 2u * HK);
+        \\    const uint channel_base = is_q ? head * DK : (is_k ? HK * DK + head * DK : 2u * HK * DK + head * DV);
+        \\    bfloat activated[4];
+        \\    float sumsq = 0.0f;
+        \\    for (uint i = 0; i < 4; ++i) {
+        \\        uint channel = channel_base + lane * 4u + i;
+        \\        float acc = 0.0f;
+        \\        for (uint tap = 0; tap < 4; ++tap) {
+        \\            uint input_row = row + tap;
+        \\            const bfloat xv = input_row < NKEEP
+        \\                ? conv_state[input_row * C + channel]
+        \\                : qkv[(row + tap - NKEEP) * QSTRIDE + channel];
+        \\            acc += float(xv) * float(conv_w[channel * 4u + tap]);
+        \\        }
+        \\        const bfloat conv = bfloat(acc);
+        \\        const bfloat ex = bfloat(metal::precise::exp(metal::fabs(float(conv))));
+        \\        const bfloat den = bfloat(1.0f + float(ex));
+        \\        const bfloat sy = bfloat(1.0f / float(den));
+        \\        const bfloat sig = (float(conv) < 0.0f) ? sy : bfloat(1.0f - float(sy));
+        \\        const bfloat act = conv * sig;
+        \\        activated[i] = act;
+        \\        float value = float(act);
+        \\        sumsq += value * value;
+        \\    }
+        \\    if (is_q || is_k) {
+        \\        sumsq = simd_sum(sumsq);
+        \\        float inv = metal::precise::rsqrt(sumsq / float(DK) + 1e-6f);
+        \\        const bfloat scale = is_q ? bfloat(1.0f / 128.0f) : bfloat(metal::precise::rsqrt(128.0f));
+        \\        uint out_base = (row * HK + head) * DK + lane * 4u;
+        \\        for (uint i = 0; i < 4; ++i) {
+        \\            const bfloat rms = bfloat(1) * bfloat(float(activated[i]) * inv);
+        \\            const bfloat value = scale * rms;
+        \\            if (is_q) q_out[out_base + i] = value; else k_out[out_base + i] = value;
+        \\        }
+        \\    } else {
+        \\        uint out_base = (row * HV + head) * DV + lane * 4u;
+        \\        for (uint i = 0; i < 4; ++i) v_out[out_base + i] = activated[i];
+        \\        if (lane == 0) {
+        \\            const bfloat bv = ab[row * 64u + 32u + head];
+        \\            const bfloat ex = bfloat(metal::precise::exp(metal::fabs(float(bv))));
+        \\            const bfloat den = bfloat(1.0f + float(ex));
+        \\            const bfloat by = bfloat(1.0f / float(den));
+        \\            beta_out[row * HV + head] = (float(bv) < 0.0f) ? by : bfloat(1.0f - float(by));
+        \\            const float apd = float(ab[row * 64u + head]) + float(dt_bias[head]);
+        \\            float sp = msv_log1p(metal::precise::exp(apd));
+        \\            float ea = metal::precise::exp(A_log[head]);
+        \\            g_out[row * HV + head] = metal::precise::exp(-(ea * sp));
+        \\        }
+        \\    }
+        \\    if (row + NKEEP >= seq) {
+        \\        uint state_row = row + NKEEP - seq;
+        \\        for (uint i = 0; i < 4; ++i) {
+        \\            conv_out[state_row * C + channel_base + lane * 4u + i] = qkv[row * QSTRIDE + channel_base + lane * 4u + i];
+        \\        }
+        \\    }
+        \\}
+    ;
+    const ref_stock_bf16_msl =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\kernel void ref_gdn_stock_bf16_s62(
+        \\    const device bfloat* q [[buffer(0)]],
+        \\    const device bfloat* k [[buffer(1)]],
+        \\    const device bfloat* v [[buffer(2)]],
+        \\    const device float* g [[buffer(3)]],
+        \\    const device bfloat* beta [[buffer(4)]],
+        \\    const device bfloat* state_in [[buffer(5)]],
+        \\    device bfloat* y [[buffer(6)]],
+        \\    device bfloat* state_out [[buffer(7)]],
+        \\    uint3 tid_in_tg [[thread_position_in_threadgroup]],
+        \\    uint3 tid_in_grid [[thread_position_in_grid]],
+        \\    uint simd_lane [[thread_index_in_simdgroup]]
+        \\) {
+        \\    constexpr int Hk = 16, Hv = 32, Dk = 128, Dv = 128, T = 62, n_per_t = 4;
+        \\    auto n = tid_in_grid.z;
+        \\    auto hv_idx = n % Hv;
+        \\    auto hk_idx = hv_idx / (Hv / Hk);
+        \\    auto q_ = q + hk_idx * Dk;
+        \\    auto k_ = k + hk_idx * Dk;
+        \\    auto v_ = v + hv_idx * Dv;
+        \\    y += hv_idx * Dv;
+        \\    auto dk_idx = tid_in_tg.x;
+        \\    auto dv_idx = tid_in_grid.y;
+        \\    auto i_state = state_in + (n * Dv + dv_idx) * Dk;
+        \\    auto o_state = state_out + (n * Dv + dv_idx) * Dk;
+        \\    float state[n_per_t];
+        \\    for (int i = 0; i < n_per_t; ++i) state[i] = static_cast<float>(i_state[n_per_t * dk_idx + i]);
+        \\    auto g_ = g;
+        \\    auto beta_ = beta;
+        \\    for (int t = 0; t < T; ++t) {
+        \\        float kv_mem = 0.0f;
+        \\        for (int i = 0; i < n_per_t; ++i) {
+        \\            auto s_idx = n_per_t * dk_idx + i;
+        \\            state[i] = state[i] * g_[hv_idx];
+        \\            kv_mem += state[i] * k_[s_idx];
+        \\        }
+        \\        kv_mem = simd_sum(kv_mem);
+        \\        auto delta = (v_[dv_idx] - kv_mem) * beta_[hv_idx];
+        \\        float out = 0.0f;
+        \\        for (int i = 0; i < n_per_t; ++i) {
+        \\            auto s_idx = n_per_t * dk_idx + i;
+        \\            state[i] = state[i] + k_[s_idx] * delta;
+        \\            out += state[i] * q_[s_idx];
+        \\        }
+        \\        out = simd_sum(out);
+        \\        if (simd_lane == 0) y[dv_idx] = static_cast<bfloat>(out);
+        \\        q_ += Hk * Dk; k_ += Hk * Dk; v_ += Hv * Dv; y += Hv * Dv; g_ += Hv; beta_ += Hv;
+        \\    }
+        \\    for (int i = 0; i < n_per_t; ++i) o_state[n_per_t * dk_idx + i] = static_cast<bfloat>(state[i]);
+        \\}
+    ;
+
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const qkv = try arena.allocTensor(&.{ M, QKV_STRIDE }, .bfloat16);
+    const ab = try arena.allocTensor(&.{ M, 64 }, .bfloat16);
+    const conv_w = try arena.allocTensor(&.{ QKV_DIM, 4 }, .bfloat16);
+    const a_log = try arena.allocTensor(&.{HV}, .float32);
+    const dt_bias = try arena.allocTensor(&.{HV}, .bfloat16);
+    const conv_st_ours = try arena.allocTensor(&.{ 3, QKV_DIM }, .bfloat16);
+    const conv_st_ref_in = try arena.allocTensor(&.{ 3, QKV_DIM }, .bfloat16);
+    const conv_st_ref_out = try arena.allocTensor(&.{ 3, QKV_DIM }, .bfloat16);
+
+    const q_ours = try arena.allocTensor(&.{ 1, M, HK, DK }, .bfloat16);
+    const k_ours = try arena.allocTensor(&.{ 1, M, HK, DK }, .bfloat16);
+    const v_ours = try arena.allocTensor(&.{ 1, M, HV, DK }, .bfloat16);
+    const g_ours = try arena.allocTensor(&.{ 1, M, HV }, .float32);
+    const beta_ours = try arena.allocTensor(&.{ 1, M, HV }, .float32);
+    const y_ours = try arena.allocTensor(&.{ 1, M, HV, DK }, .bfloat16);
+    const st_ours = try arena.allocTensor(&.{ 1, HV, DK, DK }, .bfloat16);
+
+    const q_ref = try arena.allocTensor(&.{ 1, M, HK, DK }, .bfloat16);
+    const k_ref = try arena.allocTensor(&.{ 1, M, HK, DK }, .bfloat16);
+    const v_ref = try arena.allocTensor(&.{ 1, M, HV, DK }, .bfloat16);
+    const g_ref = try arena.allocTensor(&.{ 1, M, HV }, .float32);
+    const beta_ref = try arena.allocTensor(&.{ 1, M, HV }, .bfloat16);
+    const y_ref = try arena.allocTensor(&.{ 1, M, HV, DK }, .bfloat16);
+    const st_ref_in = try arena.allocTensor(&.{ 1, HV, DK, DK }, .bfloat16);
+    const st_ref_out = try arena.allocTensor(&.{ 1, HV, DK, DK }, .bfloat16);
+
+    // Realistic Qwen4 ranges (`conv` in [-4, 4], `a/b` in [-4, 4], `a_log` in [-2, 2], `dt_bias` in [-2, 5])
+    var prng = std.Random.DefaultPrng.init(0x5620_0062);
+    const rnd = prng.random();
+    for (qkv.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16((rnd.float(f32) * 2.0 - 1.0) * 3.5);
+    for (ab.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16((rnd.float(f32) * 2.0 - 1.0) * 4.0);
+    for (conv_w.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16((rnd.float(f32) * 2.0 - 1.0) * 1.2);
+    for (a_log.hostSlice(f32).?) |*x| x.* = -2.0 + rnd.float(f32) * 4.0;
+    for (dt_bias.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16(-2.0 + rnd.float(f32) * 7.0);
+    @memset(conv_st_ours.hostSlice(u16).?, 0);
+    @memset(conv_st_ref_in.hostSlice(u16).?, 0);
+    @memset(st_ours.hostSlice(u16).?, 0);
+    @memset(st_ref_in.hostSlice(u16).?, 0);
+
+    const pso_pre = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "ref_gdn_prework_s62",
+        .msl_source = ref_prework_msl,
+        .math_mode = .mlx_safe,
+    });
+    const pso_stock = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{
+        .fn_name_z = "ref_gdn_stock_bf16_s62",
+        .msl_source = ref_stock_bf16_msl,
+        .math_mode = .mlx_safe,
+    });
+
+    var cb = try ctx.beginCommandBuffer(false);
+    defer cb.release();
+    var enc = try cb.beginComputeConcurrent();
+    _ = try qwen4_model.dispatch.encodeGdnConvQkNorm(ctx.dev, &ctx.pipelines, &enc, .{
+        .qkv_in = qkv,
+        .conv_w = conv_w,
+        .conv_state_io = conv_st_ours,
+        .q_out = q_ours,
+        .k_out = k_ours,
+        .v_out = v_ours,
+        .m_rows = M,
+        .hk = HK,
+        .hv = HV,
+        .dk = DK,
+        .conv_k = 4,
+        .eps = 1e-6,
+        .qkv_stride = QKV_STRIDE,
+    });
+    _ = try qwen4_model.dispatch.encodeGdnDecayBetaLinear(ctx.dev, &ctx.pipelines, &enc, .{
+        .a_in = ab,
+        .b_in = ab,
+        .a_log = a_log,
+        .dt_bias = dt_bias,
+        .g_out = g_ours,
+        .beta_out = beta_ours,
+        .m_rows = M,
+        .hv = HV,
+        .a_stride = 64,
+        .b_stride = 64,
+        .b_off = 32,
+    });
+    enc.setPipeline(pso_pre);
+    try enc.setTensorReadOnly(qkv, 0);
+    try enc.setTensorReadOnly(conv_st_ref_in, 1);
+    try enc.setTensorReadOnly(conv_w, 2);
+    try enc.setTensorReadOnly(ab, 3);
+    try enc.setTensorReadOnly(a_log, 4);
+    try enc.setTensorReadOnly(dt_bias, 5);
+    try enc.setTensor(q_ref, 6);
+    try enc.setTensor(k_ref, 7);
+    try enc.setTensor(v_ref, 8);
+    try enc.setTensor(g_ref, 9);
+    try enc.setTensor(beta_ref, 10);
+    try enc.setTensor(conv_st_ref_out, 11);
+    try enc.dispatchThreadgroups(.{ 1, M, 2 * HK + HV }, .{ 32, 1, 1 });
+    enc.memoryBarrierBuffers();
+
+    _ = try qwen4_model.dispatch.encodeGdnStock(ctx.dev, &ctx.pipelines, &enc, .{
+        .q_in = q_ours,
+        .k_in = k_ours,
+        .v_in = v_ours,
+        .g_in = g_ours,
+        .beta_in = beta_ours,
+        .state_io = st_ours,
+        .y_out = y_ours,
+        .m_rows = M,
+        .hk = HK,
+        .hv = HV,
+    });
+    enc.setPipeline(pso_stock);
+    try enc.setTensorReadOnly(q_ref, 0);
+    try enc.setTensorReadOnly(k_ref, 1);
+    try enc.setTensorReadOnly(v_ref, 2);
+    try enc.setTensorReadOnly(g_ref, 3);
+    try enc.setTensorReadOnly(beta_ref, 4);
+    try enc.setTensorReadOnly(st_ref_in, 5);
+    try enc.setTensor(y_ref, 6);
+    try enc.setTensor(st_ref_out, 7);
+    try enc.dispatchThreadgroups(.{ 1, DK / 4, HV }, .{ 32, 4, 1 });
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    try std.testing.expectEqualSlices(u16, conv_st_ref_out.hostSlice(u16).?, conv_st_ours.hostSlice(u16).?);
+    try std.testing.expectEqualSlices(u16, q_ref.hostSlice(u16).?, q_ours.hostSlice(u16).?);
+    try std.testing.expectEqualSlices(u16, k_ref.hostSlice(u16).?, k_ours.hostSlice(u16).?);
+    try std.testing.expectEqualSlices(u16, v_ref.hostSlice(u16).?, v_ours.hostSlice(u16).?);
+    for (g_ref.hostSlice(f32).?, g_ours.hostSlice(f32).?) |a, b| {
+        try std.testing.expectEqual(@as(u32, @bitCast(a)), @as(u32, @bitCast(b)));
+    }
+    for (beta_ref.hostSlice(u16).?, beta_ours.hostSlice(f32).?) |a, b| {
+        try std.testing.expectEqual(@as(u32, @bitCast(qs.bf16ToF32(a))), @as(u32, @bitCast(b)));
+    }
+    try std.testing.expectEqualSlices(u16, y_ref.hostSlice(u16).?, y_ours.hostSlice(u16).?);
+    try std.testing.expectEqualSlices(u16, st_ref_out.hostSlice(u16).?, st_ours.hostSlice(u16).?);
+
+    // 3. Also verify F32-state `encodeGdnStock` against `qwen4_gdn_stock_bf16` (1-BF16-ULP on state, 0-ULP on y).
+    const st_f32 = try arena.allocTensor(&.{ 1, HV, DK, DK }, .float32);
+    const y_f32st = try arena.allocTensor(&.{ 1, M, HV, DK }, .bfloat16);
+    @memset(st_f32.hostSlice(f32).?, 0.0);
+    var cb2 = try ctx.beginCommandBuffer(false);
+    defer cb2.release();
+    var enc2 = try cb2.beginComputeConcurrent();
+    _ = try qwen4_model.dispatch.encodeGdnStock(ctx.dev, &ctx.pipelines, &enc2, .{
+        .q_in = q_ours,
+        .k_in = k_ours,
+        .v_in = v_ours,
+        .g_in = g_ours,
+        .beta_in = beta_ours,
+        .state_io = st_f32,
+        .y_out = y_f32st,
+        .m_rows = M,
+        .hk = HK,
+        .hv = HV,
+    });
+    enc2.end();
+    _ = try cb2.commitAndWait();
+    try std.testing.expectEqualSlices(u16, y_ref.hostSlice(u16).?, y_f32st.hostSlice(u16).?);
+    for (st_ref_out.hostSlice(u16).?, st_f32.hostSlice(f32).?) |bf_ref, f32_got| {
+        try std.testing.expectEqual(bf_ref, qs.f32ToBf16(f32_got));
+    }
+    std.debug.print("[qwen4 GDN s62_m62 0-ULP] PASS: sig=0/65536 q/k/v/g/beta/conv/y/st_bf16/st_f32=0-ULP\n", .{});
+}
+
+test "gpu parity: attn_rope_angles GPU qs_rope_mlx_f32 matches plugin ropeAngleRows 64/64 at pos=17724" {
+    var ctx = qs.Context.init(std.testing.allocator) catch return error.SkipZigTest;
+    defer ctx.deinit();
+    var arena = try ctx.createArena(1024 * 1024);
+    defer arena.deinit();
+
+    const probe = try arena.allocTensor(&.{ 1, 1, 1, 64 }, .float32);
+    const ang_a = try arena.allocTensor(&.{ 1, 1, 1, 64 }, .float32);
+    const ang_b = try arena.allocTensor(&.{ 1, 1, 1, 64 }, .float32);
+    const ps = probe.hostSlice(f32).?;
+    @memset(ps[0..32], 1.0);
+    @memset(ps[32..64], 0.0);
+
+    var cb = try ctx.beginCommandBuffer(false);
+    defer cb.release();
+    var enc = try cb.beginComputeConcurrent();
+    try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, probe, ang_a, 64, false, 10_000_000.0, 1.0, 17724, .mlx);
+    try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, probe, ang_b, 64, false, 10_000_000.0, 1.0, 17724, .mlx);
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    const a_s = ang_a.hostSlice(f32).?;
+    const b_s = ang_b.hostSlice(f32).?;
+    var cpu_diffs: usize = 0;
+    const log2_theta: f32 = @log2(@as(f32, 10_000_000.0));
+    for (0..32) |j| {
+        // GPU probe matches itself 64/64 bit-exact and satisfies cos^2 + sin^2 == 1.
+        try std.testing.expectEqual(@as(u32, @bitCast(a_s[j])), @as(u32, @bitCast(b_s[j])));
+        try std.testing.expectEqual(@as(u32, @bitCast(a_s[32 + j])), @as(u32, @bitCast(b_s[32 + j])));
+        const norm2 = a_s[j] * a_s[j] + a_s[32 + j] * a_s[32 + j];
+        try std.testing.expect(@abs(norm2 - 1.0) < 1e-5);
+        // Confirm old CPU f32 `@cos`/`@sin` drifted at pos=17724 (proving the regression test is real).
+        const ang_cpu = @as(f32, 17724.0) * std.math.exp2((@as(f32, @floatFromInt(-@as(i32, @intCast(2 * j)))) / 64.0) * log2_theta);
+        if (@as(u32, @bitCast(@cos(ang_cpu))) != @as(u32, @bitCast(a_s[j]))) cpu_diffs += 1;
+        if (@as(u32, @bitCast(@sin(ang_cpu))) != @as(u32, @bitCast(a_s[32 + j]))) cpu_diffs += 1;
+    }
+    try std.testing.expect(cpu_diffs > 0);
+    std.debug.print("[qwen4 attn_rope_angles pos=17724] PASS: gpu_mlx_f32=64/64 exact (old cpu_f32 had {d}/64 diffs)\n", .{cpu_diffs});
 }

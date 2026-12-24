@@ -48,9 +48,12 @@ const EXPECTED_SHADERS = [_]ShaderSpec{
     // Deterministic single-TG MoE routing CSR sort (2 graphs)
     .{ .graph_id = "qwen4_moe_route_sort_bf16" },
     .{ .graph_id = "qwen4_moe_route_sort_f32" },
-    // GDN pre-recurrence preparation (2 graphs)
+    // GDN pre-recurrence preparation & 13..63 linear-decay stock recurrence (5 graphs)
     .{ .graph_id = "qwen4_gdn_conv_qk_norm_bf16" },
     .{ .graph_id = "qwen4_gdn_decay_beta_bf16" },
+    .{ .graph_id = "qwen4_gdn_decay_beta_linear_bf16" },
+    .{ .graph_id = "qwen4_gdn_stock_bf16" },
+    .{ .graph_id = "qwen4_gdn_stock_f32" },
     // Single-pass vectorized joined Q/K/V/IdxQK split (1 graph)
     .{ .graph_id = "qwen4_qkvi_split_bf16" },
     // Load-time HINT4L G16-U64 -> INT8 unpack (1 graph)
