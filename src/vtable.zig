@@ -291,6 +291,25 @@ fn exportedMaxDraftTokens(_: u32) u32 {
     return 0;
 }
 
+pub const SlotPositionSnapshot = struct {
+    seq_len: u32,
+    kv_pos: ?u32,
+    gdn_buf_idx: ?u1,
+};
+
+/// Test-only helper exposing both logical `seq_len` and live GPU `kv_pos` / `gdn_buf_idx`
+/// so V07 refusal tests can assert zero GPU slot mutation.
+pub fn slotPositionSnapshotForTest(model: *anyopaque, slot: u32) SlotPositionSnapshot {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const gpu_kv: ?u32 = if (h.gpu) |*g| g.slot_states[slot].kv_pos else null;
+    const gpu_gdn: ?u1 = if (h.gpu) |*g| g.slot_states[slot].gdn_buf_idx else null;
+    return .{
+        .seq_len = h.engine.slots[slot].seq_len,
+        .kv_pos = gpu_kv,
+        .gdn_buf_idx = gpu_gdn,
+    };
+}
+
 pub fn internalMaxDraftTokens(model: *anyopaque) u32 {
     const h: *Handle = @ptrCast(@alignCast(model));
     return if (h.gpu) |*g| g.maxDraftTokens() else 0;

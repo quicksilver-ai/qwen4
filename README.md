@@ -63,7 +63,7 @@ qsrv --engine ./zig-out/lib/libqwen4.dylib --variant hint8 --model /path/to/Qwen
 qsrv --engine ./zig-out/lib/libqwen4.dylib --variant oq4e  --model /path/to/Qwen4-35B-A3B-oQ4e-mtp
 ```
 
-Enable DFlash2 branching-tree drafting or in-checkpoint MTP drafting:
+Enable DFlash2 branching-tree drafting or in-checkpoint MTP drafting (supported on `routes/hint8` verify-ready HINT4L packs; configuring a drafter on `routes/oq4e` refuses to open with `VerifyUnsupported`):
 
 ```bash
 MLX_SERVE_QWEN4_DFLASH2_PATH=/path/to/Qwen4-35B-A3B-Dflash2 \

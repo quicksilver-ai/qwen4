@@ -1600,12 +1600,18 @@ test "qwen4 C-ABI qs_model_vtable_v1 live GPU E2E over real SafeTensors checkpoi
         try std.testing.expectEqual(@as(u32, 512), d_logits[0].len);
 
         // 3. Exported C-ABI `qs_model_vtable_v1` reports `max_draft_tokens = 0` (N2) and refuses
-        //    `verify_step` fail-closed without mutating slot position (V07).
+        //    `verify_step` fail-closed without mutating slot seq_len, kv_pos, or gdn_buf_idx (V07).
         try std.testing.expectEqual(@as(u32, 0), info.max_draft_tokens);
+        const snap_before = qwen4.vtable.slotPositionSnapshotForTest(handle, slot);
+        try std.testing.expect(snap_before.kv_pos != null);
         const drafts = [_]u32{ 42, 43, 44 };
         var v_logits = [_]qwen4.vtable.QsLogitsView{ .{}, .{}, .{}, .{} };
         const vv = vt.verify_step.?(handle, slot, 41, qwen4.vtable.Span(u32).of(&drafts), &v_logits);
         try std.testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, vv.code);
+        const snap_after = qwen4.vtable.slotPositionSnapshotForTest(handle, slot);
+        try std.testing.expectEqual(snap_before.seq_len, snap_after.seq_len);
+        try std.testing.expectEqual(snap_before.kv_pos, snap_after.kv_pos);
+        try std.testing.expectEqual(snap_before.gdn_buf_idx, snap_after.gdn_buf_idx);
 
         // 4. Rewind + real memory_stats + single-CB telemetry report_json
         try std.testing.expect(vt.rewind_slot(handle, slot, 5).isOk());
@@ -9066,6 +9072,47 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers + MTP of the pack's te
         const cfg_json = try buildOq4ePack(dir, .quantized);
         defer alloc.free(cfg_json);
         defer std.Io.Dir.cwd().deleteTree(std.Io.Threaded.global_single_threaded.io(), dir) catch {};
+        var dummy_ctx: u8 = 0;
+        const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = noopLog, .wake = noopWake };
+        const open_req: qwen4.vtable.Open = .{
+            .model_dir = qwen4.vtable.Str.of(dir),
+            .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+            .config_json = qwen4.vtable.Str.of(cfg_json),
+            .context = 8192,
+            .max_concurrent = 1,
+            .memory_budget = 16 * 1024 * 1024 * 1024,
+            .settings_json = .{},
+            .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":8192}"),
+            .host = &host,
+        };
+        var info: qwen4.vtable.QsModelInfo = .{};
+        var ov: qwen4.vtable.Verdict = .{};
+        try std.testing.expect(vt.open(&open_req, &info, &ov) == null);
+        try std.testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, ov.code);
+        try std.testing.expect(std.mem.indexOf(u8, ov.why.slice(), "oq4e") != null);
+    }
+
+    // V03/V04 refuse-on-open check for DFlash2 on oQ4e: configuring MLX_SERVE_QWEN4_DFLASH2_PATH MUST refuse to open.
+    {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const dir = ".zig-cache/test-qwen4-oq4e-real-layout-refuse-df2";
+        const df2_dir = ".zig-cache/test-qwen4-oq4e-real-layout-dummy-df2";
+        const cfg_json = try buildOq4ePack(dir, .quantized);
+        defer alloc.free(cfg_json);
+        defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+        try std.Io.Dir.cwd().createDirPath(io, df2_dir);
+        defer std.Io.Dir.cwd().deleteTree(io, df2_dir) catch {};
+        const df2_cfg_path = try std.fs.path.join(alloc, &.{ df2_dir, "config.json" });
+        defer alloc.free(df2_cfg_path);
+        const df2_cfg_json =
+            \\{"hidden_size":2048,"vocab_size":512,"num_hidden_layers":1,"num_attention_heads":16,
+            \\"num_key_value_heads":2,"head_dim":128,"intermediate_size":6144,"sliding_window":2048,
+            \\"block_size":8,"mask_token_id":1,"dflash_config":{"target_layer_ids":[0,1,2]}}
+        ;
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = df2_cfg_path, .data = df2_cfg_json });
+
+        _ = env.setenv("MLX_SERVE_QWEN4_DFLASH2_PATH", df2_dir, 1);
+        defer _ = env.unsetenv("MLX_SERVE_QWEN4_DFLASH2_PATH");
         var dummy_ctx: u8 = 0;
         const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = noopLog, .wake = noopWake };
         const open_req: qwen4.vtable.Open = .{

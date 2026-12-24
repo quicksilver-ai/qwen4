@@ -900,7 +900,7 @@ pub const MetalExecutor = struct {
             df2_cfg_opt = dcfg;
         }
         const has_dflash2 = df2_cfg_opt != null;
-        const vr = forward_dataflow.verifyReady(active_route, cfg, &weights);
+        const vr = forward_dataflow.verifyReady(active_route, cfg, &weights, qsa_pool_blocks);
         const is_verify_ready = (vr == .ready);
         const drafter_configured = has_dflash2 or (weights.mtp != null and configuredMtpDepth() > 0);
         if (drafter_configured and !is_verify_ready) {

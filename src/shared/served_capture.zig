@@ -1108,7 +1108,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         for (v.kv_positions) |kv_pos| {
             for (v.ms) |m| {
                 // At sparse `kv_pos == min_sparse_pos`: run `M=1` (decode QSA NS=64 + GDN), `M=2,16`
-                // (verify sparse QSA `f16_t128_k512_d8`), `M=65` (GDN `tail_init`), and `M=512, 2048`
+                // (decode-batch sparse QSA `f16_t128_k512_d8`), `M=65` (GDN `tail_init`), and `M=512, 2048`
                 // (sparse QSA prefill `f16_t512_k512_d8` + GDN `aligned_init`).
                 // At other sparse `kv_pos` (`min_sparse_pos + 1..3` for NS=65 & tail remainders, and
                 // `d11_kv_pos` for `f16_t512_k512_d11`): run `M=1` (plus `M=512` at `d11_kv_pos`).

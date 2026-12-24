@@ -71,6 +71,7 @@ pub const VerifyRefusalKind = enum {
     unsupported_gdn_geometry,
     missing_gdn_scales,
     unsupported_full_attn_geometry,
+    unsupported_context_window,
     layer_gdn_not_verify_ready,
     layer_full_attn_not_verify_ready,
 };
@@ -96,11 +97,14 @@ pub const VerifyCheck = union(enum) {
     unsupported: VerifyRefusal,
 };
 
-fn hasVerifyGdnGeometry(cfg: config.Config) bool {
-    const gdn_hv: u32 = @max(cfg.num_attention_heads * 2, 4);
-    const gdn_hk: u32 = @max(gdn_hv / 2, 2);
-    const gdn_dk: u32 = @min(cfg.head_dim, 128);
-    return gdn_hk == 16 and gdn_hv == 32 and gdn_dk == 128 and cfg.hidden_size == 2048;
+fn layerGdnGeometryMatches(cfg: config.Config, g: *const model_weights.GdnTensorBlock) bool {
+    const gdn_hv: i32 = linearOutDim(g.in_proj_a);
+    if (gdn_hv != 32) return false;
+    const z_dim: i32 = linearOutDim(g.in_proj_z);
+    if (z_dim != 32 * 128) return false;
+    const qkv_dim: i32 = linearOutDim(g.in_proj_qkv);
+    if (qkv_dim != (2 * 16 + 32) * 128) return false;
+    return cfg.hidden_size == 2048;
 }
 
 pub fn layerSupportsVerifyGdn(
@@ -111,7 +115,7 @@ pub fn layerSupportsVerifyGdn(
 ) bool {
     return active_route == .hint8 and
         !cfg.gdn_state_f32 and
-        hasVerifyGdnGeometry(cfg) and
+        layerGdnGeometryMatches(cfg, g) and
         weights.gdn_q_scale_bf16 != null and
         weights.gdn_k_scale_bf16 != null and
         g.in_proj_qkvz != null and
@@ -121,6 +125,8 @@ pub fn layerSupportsVerifyGdn(
         g.out_proj.hint8.w_q.shape[0] <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N)) and
         @mod(g.out_proj.hint8.w_q.shape[1], 256) == 0;
 }
+
+pub const VERIFY_SERVED_QSA_BUDGET: u32 = turbonax_qsa.graphs.PREFILL_TOPK_CAP * turbonax_qsa.verify_tree_sdpa.RATIO_SERVED;
 
 pub fn layerSupportsVerifyFullAttn(
     active_route: route.ActiveRoute,
@@ -135,17 +141,20 @@ pub fn layerSupportsVerifyFullAttn(
         cfg.qsa.n_heads == 4 and
         cfg.qsa.head_dim == 128 and
         cfg.qsa.compress_ratio == 4 and
+        cfg.qsa.budget == VERIFY_SERVED_QSA_BUDGET and
         f.joined_qkvi != null and
         f.o_proj == .hint8;
 }
 
 /// Single-owner verify readiness check run once at open (and enforced per layer during verify).
 /// Returns `.ready` iff every layer can verify with the same function as plain decoding
-/// (same attention selection, same BF16 GDN state precision) without any fallback path.
+/// (same attention selection, same BF16 GDN state precision, same BF16 QSA scoring range)
+/// without any fallback path.
 pub fn verifyReady(
     active_route: route.ActiveRoute,
     cfg: config.Config,
     weights: *const model_weights.LoadedQwen4Weights,
+    max_qsa_blocks: u32,
 ) VerifyCheck {
     if (active_route != .hint8) {
         return .{ .unsupported = .{ .kind = .unsupported_route, .detail = @tagName(active_route) } };
@@ -156,21 +165,25 @@ pub fn verifyReady(
     if (weights.layers.len == 0) {
         return .{ .unsupported = .{ .kind = .missing_layers, .detail = "no layers loaded" } };
     }
-    if (!hasVerifyGdnGeometry(cfg)) {
-        return .{ .unsupported = .{ .kind = .unsupported_gdn_geometry, .detail = "GDN geometry requires hv=32, hk=16, dk=128, h=2048" } };
-    }
     if (weights.gdn_q_scale_bf16 == null or weights.gdn_k_scale_bf16 == null) {
         return .{ .unsupported = .{ .kind = .missing_gdn_scales, .detail = "missing gdn_q_scale_bf16 or gdn_k_scale_bf16" } };
     }
     if (cfg.num_attention_heads != 16 or cfg.num_key_value_heads != 2 or cfg.head_dim != 256 or
-        cfg.rotaryDims() != 64 or cfg.qsa.n_heads != 4 or cfg.qsa.head_dim != 128 or cfg.qsa.compress_ratio != 4)
+        cfg.rotaryDims() != 64 or cfg.qsa.n_heads != 4 or cfg.qsa.head_dim != 128 or
+        cfg.qsa.compress_ratio != 4 or cfg.qsa.budget != VERIFY_SERVED_QSA_BUDGET)
     {
-        return .{ .unsupported = .{ .kind = .unsupported_full_attn_geometry, .detail = "full attention requires hq=16, hkv=2, hd=256, rope=64, qsa=4x128/4" } };
+        return .{ .unsupported = .{ .kind = .unsupported_full_attn_geometry, .detail = "full attention requires hq=16, hkv=2, hd=256, rope=64, qsa=4x128/4 budget=2048" } };
+    }
+    if (max_qsa_blocks > turbonax_qsa.verify_score_decode.MAX_NB_HIST) {
+        return .{ .unsupported = .{ .kind = .unsupported_context_window, .detail = "QSA history blocks exceed BF16 verify_score_decode MAX_NB_HIST (65536 blocks / 262144 tokens)" } };
     }
     for (weights.layers, 0..) |lw, li| {
         const li_u32: u32 = @intCast(li);
         switch (lw.attn) {
             .linear => |g| {
+                if (!layerGdnGeometryMatches(cfg, &g)) {
+                    return .{ .unsupported = .{ .kind = .unsupported_gdn_geometry, .layer = li_u32, .detail = "GDN weight geometry requires hv=32, hk=16, dk=128, h=2048" } };
+                }
                 if (!layerSupportsVerifyGdn(active_route, cfg, weights, &g)) {
                     const detail: []const u8 = if (g.in_proj_qkvz == null)
                         "missing in_proj_qkvz"
@@ -3727,7 +3740,7 @@ pub fn encodeForwardStepIntoEncoder(
         if (m_u32 < 2 or m_u32 > spec_decode.MAX_VERIFY_TOKENS or slot_state.verify_capture == null) {
             return error.VerifyUnsupported;
         }
-        if (verifyReady(active_route, cfg, weights) != .ready) {
+        if (verifyReady(active_route, cfg, weights, @intCast(@max(qsa_nb, 0))) != .ready) {
             return error.VerifyUnsupported;
         }
     }
@@ -5029,7 +5042,7 @@ pub fn encodeForwardStepIntoEncoder(
                     enc.memoryBarrierBuffers();
                 } else {
                     if (active_route == .hint8) {
-                        try guardSlowFallback(.attn_unfused_prep, cfg, li, m_u32, active_route, "verify_unfused_qkvi");
+                        try guardSlowFallback(.attn_unfused_prep, cfg, li, m_u32, active_route, "unfused_qkvi");
                     }
                     const attn_q_full_t = attn_q_full.?;
                     try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.q_proj, attn_q_full_t, &attn_cache, lin_sc_h);
@@ -7341,14 +7354,43 @@ test "forward_dataflow: [verify-ready] V01-V06 single-owner verifyReady accepts 
     };
     defer alloc.free(base_w.layers);
 
-    // Baseline: shipped HINT4L pack is verify-ready.
-    try testing.expect(verifyReady(.hint8, base_cfg, &base_w) == .ready);
+    // Baseline: shipped HINT4L pack is verify-ready up to MAX_NB_HIST blocks (262,144 tokens).
+    try testing.expect(verifyReady(.hint8, base_cfg, &base_w, turbonax_qsa.verify_score_decode.MAX_NB_HIST) == .ready);
+
+    // B1: QSA indexer budget != 2048 -> refused naming unsupported_full_attn_geometry.
+    {
+        var cfg_b1 = base_cfg;
+        cfg_b1.qsa.budget = 1024;
+        const r = verifyReady(.hint8, cfg_b1, &base_w, 8192);
+        try testing.expect(r == .unsupported);
+        try testing.expectEqual(VerifyRefusalKind.unsupported_full_attn_geometry, r.unsupported.kind);
+    }
+
+    // B2: Context window exceeding BF16 verify_score_decode MAX_NB_HIST -> refused naming unsupported_context_window.
+    {
+        const r = verifyReady(.hint8, base_cfg, &base_w, turbonax_qsa.verify_score_decode.MAX_NB_HIST + 1);
+        try testing.expect(r == .unsupported);
+        try testing.expectEqual(VerifyRefusalKind.unsupported_context_window, r.unsupported.kind);
+    }
+
+    // Weight-derived GDN geometry mismatch (non-blocking 1): non-32 in_proj_a -> refused even if cfg has hq=16.
+    {
+        var w_gdn_geom = base_w;
+        const layers_g = try makeValidLayers.build(alloc);
+        defer alloc.free(layers_g);
+        layers_g[2].attn.linear.in_proj_a = dummyHint8.makeBf16(16, 2048);
+        w_gdn_geom.layers = layers_g;
+        const r = verifyReady(.hint8, base_cfg, &w_gdn_geom, 8192);
+        try testing.expect(r == .unsupported);
+        try testing.expectEqual(VerifyRefusalKind.unsupported_gdn_geometry, r.unsupported.kind);
+        try testing.expectEqual(@as(?u32, 2), r.unsupported.layer);
+    }
 
     // V01: Pure HINT8 pack with F32 GDN state -> refused naming f32_gdn_state.
     {
         var cfg_v01 = base_cfg;
         cfg_v01.gdn_state_f32 = true;
-        const r = verifyReady(.hint8, cfg_v01, &base_w);
+        const r = verifyReady(.hint8, cfg_v01, &base_w, 8192);
         try testing.expect(r == .unsupported);
         try testing.expectEqual(VerifyRefusalKind.f32_gdn_state, r.unsupported.kind);
     }
@@ -7360,7 +7402,7 @@ test "forward_dataflow: [verify-ready] V01-V06 single-owner verifyReady accepts 
         defer alloc.free(layers_v02);
         layers_v02[1].attn.linear.in_proj_ab_t = null;
         w_v02.layers = layers_v02;
-        const r = verifyReady(.hint8, base_cfg, &w_v02);
+        const r = verifyReady(.hint8, base_cfg, &w_v02, 8192);
         try testing.expect(r == .unsupported);
         try testing.expectEqual(VerifyRefusalKind.layer_gdn_not_verify_ready, r.unsupported.kind);
         try testing.expectEqual(@as(?u32, 1), r.unsupported.layer);
@@ -7371,7 +7413,7 @@ test "forward_dataflow: [verify-ready] V01-V06 single-owner verifyReady accepts 
         defer alloc.free(layers_out);
         layers_out[0].attn.linear.out_proj = dummyHint8.makeBf16(2048, 4096);
         w_out.layers = layers_out;
-        const r = verifyReady(.hint8, base_cfg, &w_out);
+        const r = verifyReady(.hint8, base_cfg, &w_out, 8192);
         try testing.expect(r == .unsupported);
         try testing.expectEqual(VerifyRefusalKind.layer_gdn_not_verify_ready, r.unsupported.kind);
         try testing.expectEqual(@as(?u32, 0), r.unsupported.layer);
@@ -7379,7 +7421,7 @@ test "forward_dataflow: [verify-ready] V01-V06 single-owner verifyReady accepts 
 
     // V03 / V04: route oq4e -> refused naming unsupported_route.
     {
-        const r = verifyReady(.oq4e, base_cfg, &base_w);
+        const r = verifyReady(.oq4e, base_cfg, &base_w, 8192);
         try testing.expect(r == .unsupported);
         try testing.expectEqual(VerifyRefusalKind.unsupported_route, r.unsupported.kind);
     }
@@ -7391,7 +7433,7 @@ test "forward_dataflow: [verify-ready] V01-V06 single-owner verifyReady accepts 
         defer alloc.free(layers_v05);
         layers_v05[3].attn.full.joined_qkvi = null;
         w_v05.layers = layers_v05;
-        const r = verifyReady(.hint8, base_cfg, &w_v05);
+        const r = verifyReady(.hint8, base_cfg, &w_v05, 8192);
         try testing.expect(r == .unsupported);
         try testing.expectEqual(VerifyRefusalKind.layer_full_attn_not_verify_ready, r.unsupported.kind);
         try testing.expectEqual(@as(?u32, 3), r.unsupported.layer);
@@ -7399,7 +7441,7 @@ test "forward_dataflow: [verify-ready] V01-V06 single-owner verifyReady accepts 
     {
         var cfg_v05g = base_cfg;
         cfg_v05g.head_dim = 128;
-        const r = verifyReady(.hint8, cfg_v05g, &base_w);
+        const r = verifyReady(.hint8, cfg_v05g, &base_w, 8192);
         try testing.expect(r == .unsupported);
         try testing.expectEqual(VerifyRefusalKind.unsupported_full_attn_geometry, r.unsupported.kind);
     }
