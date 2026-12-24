@@ -13,8 +13,12 @@ const std = @import("std");
 const route = @import("route.zig");
 const ple_hash = @import("shared/ple_hash.zig");
 const qsa_geom = @import("shared/qsa_geom.zig");
+const wval = @import("routes/weights.zig");
 
 const Allocator = std.mem.Allocator;
+
+pub const AffineQuantMode = wval.AffineQuantMode;
+pub const AffineQuantSpec = wval.AffineQuantSpec;
 
 pub const supported_model_types = [_][]const u8{
     "qwen4",
@@ -33,7 +37,105 @@ pub const AffineQuant = struct {
     enabled: bool = false,
     bits: u32 = 4,
     group_size: u32 = 64,
+    mode: AffineQuantMode = .affine,
+
+    pub fn defaultSpec(self: AffineQuant) AffineQuantSpec {
+        return .{
+            .bits = self.bits,
+            .group_size = self.group_size,
+            .mode = self.mode,
+        };
+    }
 };
+
+/// Pack-driven per-tensor quantization map parsed from `config.json`'s `"quantization"`
+/// and/or `"quantization_config"` sections. Kept separate from value-copied `Config` so
+/// `Config` remains 100% copy-safe with zero heap ownership.
+pub const QuantMap = struct {
+    allocator: Allocator,
+    enabled: bool = false,
+    default_spec: AffineQuantSpec = .{},
+    overrides: std.StringHashMapUnmanaged(AffineQuantSpec) = .empty,
+
+    pub fn initDefault(allocator: Allocator, spec: AffineQuantSpec, enabled: bool) QuantMap {
+        return .{
+            .allocator = allocator,
+            .enabled = enabled,
+            .default_spec = spec,
+            .overrides = .empty,
+        };
+    }
+
+    pub fn deinit(self: *QuantMap) void {
+        var it = self.overrides.keyIterator();
+        while (it.next()) |k| self.allocator.free(k.*);
+        self.overrides.deinit(self.allocator);
+        self.overrides = .empty;
+    }
+
+    pub fn putOverride(self: *QuantMap, key: []const u8, spec: AffineQuantSpec) Allocator.Error!void {
+        if (self.overrides.getPtr(key)) |existing| {
+            existing.* = spec;
+            return;
+        }
+        const duped = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(duped);
+        try self.overrides.put(self.allocator, duped, spec);
+    }
+
+    pub fn overrideCount(self: *const QuantMap) usize {
+        return self.overrides.count();
+    }
+
+    /// Resolves `(bits, group_size, mode)` for tensor `base` (without `.weight`/`.scales`/`.biases`),
+    /// checking exact match first, then `language_model.` / `model.language_model.` prefix variants,
+    /// and finally falling back to the pack default spec.
+    pub fn resolveTensorQuant(self: *const QuantMap, base: []const u8) AffineQuantSpec {
+        if (self.overrides.get(base)) |spec| return spec;
+        if (self.overrides.count() == 0) return self.default_spec;
+
+        var buf: [384]u8 = undefined;
+        if (std.mem.startsWith(u8, base, "language_model.model.")) {
+            const rest = base["language_model.model.".len..];
+            if (std.fmt.bufPrint(&buf, "model.{s}", .{rest})) |cand| {
+                if (self.overrides.get(cand)) |spec| return spec;
+            } else |_| {}
+            if (std.fmt.bufPrint(&buf, "model.language_model.{s}", .{rest})) |cand| {
+                if (self.overrides.get(cand)) |spec| return spec;
+            } else |_| {}
+            if (std.fmt.bufPrint(&buf, "language_model.{s}", .{rest})) |cand| {
+                if (self.overrides.get(cand)) |spec| return spec;
+            } else |_| {}
+        } else if (std.mem.startsWith(u8, base, "model.language_model.")) {
+            const rest = base["model.language_model.".len..];
+            if (std.fmt.bufPrint(&buf, "language_model.model.{s}", .{rest})) |cand| {
+                if (self.overrides.get(cand)) |spec| return spec;
+            } else |_| {}
+            if (std.fmt.bufPrint(&buf, "model.{s}", .{rest})) |cand| {
+                if (self.overrides.get(cand)) |spec| return spec;
+            } else |_| {}
+            if (std.fmt.bufPrint(&buf, "language_model.{s}", .{rest})) |cand| {
+                if (self.overrides.get(cand)) |spec| return spec;
+            } else |_| {}
+        } else if (std.mem.startsWith(u8, base, "language_model.")) {
+            const rest = base["language_model.".len..];
+            if (self.overrides.get(rest)) |spec| return spec;
+        } else {
+            if (std.fmt.bufPrint(&buf, "language_model.{s}", .{base})) |cand| {
+                if (self.overrides.get(cand)) |spec| return spec;
+            } else |_| {}
+            if (std.mem.startsWith(u8, base, "model.")) {
+                const rest = base["model.".len..];
+                if (std.fmt.bufPrint(&buf, "model.language_model.{s}", .{rest})) |cand| {
+                    if (self.overrides.get(cand)) |spec| return spec;
+                } else |_| {}
+            }
+        }
+        return self.default_spec;
+    }
+};
+
+pub const QuantConfig = QuantMap;
 
 pub const Hint8Quant = struct {
     enabled: bool = false,
@@ -149,6 +251,7 @@ pub const ParseError = error{
     UnsupportedModelType,
     MissingRequiredField,
     InvalidGeometry,
+    UnsupportedQuantMode,
     OutOfMemory,
 };
 
@@ -188,6 +291,122 @@ fn getF32(obj: std.json.ObjectMap, key: []const u8) ?f32 {
         .integer => |i| @floatFromInt(i),
         else => null,
     };
+}
+
+fn parseQuantMode(obj: std.json.ObjectMap, fallback: AffineQuantMode) ParseError!AffineQuantMode {
+    const mv = obj.get("mode") orelse return fallback;
+    if (mv != .string) return error.UnsupportedQuantMode;
+    if (std.mem.eql(u8, mv.string, "affine")) return .affine;
+    return error.UnsupportedQuantMode;
+}
+
+fn ingestQuantObject(qm: *QuantMap, qobj: std.json.ObjectMap, is_primary: bool) ParseError!void {
+    if (is_primary or !qm.enabled) {
+        qm.enabled = true;
+        if (qobj.get("bits") != null) {
+            qm.default_spec.bits = getU32(qobj, "bits") orelse return error.InvalidGeometry;
+        }
+        if (qobj.get("group_size") != null) {
+            qm.default_spec.group_size = getU32(qobj, "group_size") orelse return error.InvalidGeometry;
+        }
+        qm.default_spec.mode = try parseQuantMode(qobj, qm.default_spec.mode);
+    }
+
+    var it = qobj.iterator();
+    while (it.next()) |kv| {
+        const k = kv.key_ptr.*;
+        const v = kv.value_ptr.*;
+        if (std.mem.eql(u8, k, "bits") or std.mem.eql(u8, k, "group_size") or std.mem.eql(u8, k, "mode")) {
+            continue;
+        }
+        if (v != .object) continue;
+        const has_b = v.object.get("bits") != null;
+        const has_gs = v.object.get("group_size") != null;
+        const has_mode = v.object.get("mode") != null;
+        if (!has_b and !has_gs and !has_mode) continue;
+
+        if (!is_primary and qm.overrides.contains(k)) continue;
+        const bits: u32 = if (has_b)
+            (getU32(v.object, "bits") orelse return error.InvalidGeometry)
+        else
+            qm.default_spec.bits;
+        const group_size: u32 = if (has_gs)
+            (getU32(v.object, "group_size") orelse return error.InvalidGeometry)
+        else
+            qm.default_spec.group_size;
+        const mode = try parseQuantMode(v.object, qm.default_spec.mode);
+        try qm.putOverride(k, .{ .bits = bits, .group_size = group_size, .mode = mode });
+    }
+}
+
+/// Parses pack default and per-tensor affine quantization overrides from `config.json`.
+/// Supports BOTH `"quantization"` and `"quantization_config"` (at root or under `"text_config"`).
+/// Caller owns the returned `QuantMap` and must call `deinit()`.
+pub fn parseQuantConfig(allocator: Allocator, raw: []const u8) ParseError!QuantMap {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidJson,
+    };
+    defer parsed.deinit();
+
+    if (parsed.value != .object) return error.InvalidJson;
+    const root = parsed.value.object;
+    const text_obj: ?std.json.ObjectMap = if (root.get("text_config")) |tc|
+        (if (tc == .object) tc.object else null)
+    else
+        null;
+
+    var qm = QuantMap.initDefault(allocator, .{}, false);
+    errdefer qm.deinit();
+
+    var has_primary = false;
+    if (root.get("quantization")) |qv| {
+        if (qv == .object) {
+            try ingestQuantObject(&qm, qv.object, true);
+            has_primary = true;
+        }
+    }
+    if (text_obj) |to| {
+        if (to.get("quantization")) |qv| {
+            if (qv == .object) {
+                try ingestQuantObject(&qm, qv.object, !has_primary);
+                has_primary = true;
+            }
+        }
+    }
+    if (root.get("quantization_config")) |qv| {
+        if (qv == .object) {
+            try ingestQuantObject(&qm, qv.object, !has_primary);
+            has_primary = true;
+        }
+    }
+    if (text_obj) |to| {
+        if (to.get("quantization_config")) |qv| {
+            if (qv == .object) {
+                try ingestQuantObject(&qm, qv.object, !has_primary);
+            }
+        }
+    }
+    return qm;
+}
+
+pub const parseQuantMap = parseQuantConfig;
+
+/// Loads `<model_dir>/config.json` and parses its `QuantMap` if present.
+/// Returns `null` if `config.json` does not exist in `model_dir`; fails closed on invalid JSON.
+pub fn loadQuantConfigFromDir(allocator: Allocator, model_dir: []const u8) ParseError!?QuantMap {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+    const cfg_path = try std.fs.path.join(allocator, &.{ model_dir, "config.json" });
+    defer allocator.free(cfg_path);
+
+    const raw = cwd.readFileAlloc(io, cfg_path, allocator, .limited(32 * 1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer allocator.free(raw);
+    return try parseQuantConfig(allocator, raw);
 }
 
 /// Parses Qwen4 `config.json` and determines pack format (`hint8` vs `oq4e`).
@@ -361,12 +580,13 @@ pub fn parseConfigJson(allocator: Allocator, raw: []const u8) ParseError!Config 
                 if (getU32(hv.object, "hadamard")) |h| cfg.hint8.hadamard = h;
             }
         }
-    } else if (root.get("quantization") orelse text_obj.get("quantization") orelse root.get("quantization_config")) |qv| {
+    } else if (root.get("quantization") orelse text_obj.get("quantization") orelse root.get("quantization_config") orelse text_obj.get("quantization_config")) |qv| {
         if (qv == .object) {
             cfg.pack_format = .oq4e;
             cfg.affine.enabled = true;
             if (getU32(qv.object, "bits")) |b| cfg.affine.bits = b;
             if (getU32(qv.object, "group_size")) |gs| cfg.affine.group_size = gs;
+            cfg.affine.mode = try parseQuantMode(qv.object, cfg.affine.mode);
         } else {
             cfg.pack_format = .unknown;
         }

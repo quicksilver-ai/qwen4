@@ -137,3 +137,121 @@ test "model_weights: maybeOverridePleHash allows absent keys and fails closed on
         qwen4.model_weights.maybeOverridePleHash(&idx_trunc, "model.layers.2", &nh),
     );
 }
+
+test "model_weights: pack-driven quant reader validates Q4/Q6/Q8, returns UnsupportedAffineQuantFormat for Q6/Q8, and fails closed on shape mismatch" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cfg_json =
+        \\{
+        \\  "model_type": "qwen4_moe",
+        \\  "text_config": {
+        \\    "vocab_size": 64,
+        \\    "hidden_size": 2048,
+        \\    "num_hidden_layers": 1,
+        \\    "num_attention_heads": 16,
+        \\    "num_key_value_heads": 2,
+        \\    "head_dim": 128
+        \\  },
+        \\  "quantization": {
+        \\    "group_size": 64,
+        \\    "bits": 4,
+        \\    "mode": "affine",
+        \\    "language_model.lm_head": {"bits": 6, "group_size": 64, "mode": "affine"},
+        \\    "language_model.model.layers.0.linear_attn.in_proj_qkv": {"bits": 8, "group_size": 64, "mode": "affine"},
+        \\    "language_model.model.layers.0.mlp.shared_expert.down_proj": {"bits": 8, "group_size": 128, "mode": "affine"},
+        \\    "language_model.model.layers.0.bad_spec_proj": {"bits": 6, "group_size": 64, "mode": "affine"}
+        \\  }
+        \\}
+    ;
+
+    // Header-only synthetic SafeTensors matching real oQ4e shapes (tested via `.plan` sink — zero payload I/O).
+    const shard_hdr =
+        \\{"language_model.model.layers.0.ok_q4.weight":{"dtype":"U32","shape":[64,256],"data_offsets":[0,65536]},
+        \\"language_model.model.layers.0.ok_q4.scales":{"dtype":"BF16","shape":[64,32],"data_offsets":[65536,69632]},
+        \\"language_model.model.layers.0.ok_q4.biases":{"dtype":"BF16","shape":[64,32],"data_offsets":[69632,73728]},
+        \\"language_model.lm_head.weight":{"dtype":"U32","shape":[64,384],"data_offsets":[73728,172032]},
+        \\"language_model.lm_head.scales":{"dtype":"BF16","shape":[64,32],"data_offsets":[172032,176128]},
+        \\"language_model.lm_head.biases":{"dtype":"BF16","shape":[64,32],"data_offsets":[176128,180224]},
+        \\"language_model.model.layers.0.linear_attn.in_proj_qkv.weight":{"dtype":"U32","shape":[64,512],"data_offsets":[180224,311296]},
+        \\"language_model.model.layers.0.linear_attn.in_proj_qkv.scales":{"dtype":"BF16","shape":[64,32],"data_offsets":[311296,315392]},
+        \\"language_model.model.layers.0.linear_attn.in_proj_qkv.biases":{"dtype":"BF16","shape":[64,32],"data_offsets":[315392,319488]},
+        \\"language_model.model.layers.0.mlp.shared_expert.down_proj.weight":{"dtype":"U32","shape":[64,128],"data_offsets":[319488,352256]},
+        \\"language_model.model.layers.0.mlp.shared_expert.down_proj.scales":{"dtype":"BF16","shape":[64,4],"data_offsets":[352256,352768]},
+        \\"language_model.model.layers.0.mlp.shared_expert.down_proj.biases":{"dtype":"BF16","shape":[64,4],"data_offsets":[352768,353280]},
+        \\"language_model.model.layers.0.bad_spec_proj.weight":{"dtype":"U32","shape":[64,256],"data_offsets":[353280,418816]},
+        \\"language_model.model.layers.0.bad_spec_proj.scales":{"dtype":"BF16","shape":[64,32],"data_offsets":[418816,422912]},
+        \\"language_model.model.layers.0.bad_spec_proj.biases":{"dtype":"BF16","shape":[64,32],"data_offsets":[422912,427008]},
+        \\"language_model.model.layers.0.bad_bias.weight":{"dtype":"U32","shape":[64,256],"data_offsets":[427008,492544]},
+        \\"language_model.model.layers.0.bad_bias.scales":{"dtype":"BF16","shape":[64,32],"data_offsets":[492544,496640]},
+        \\"language_model.model.layers.0.bad_bias.biases":{"dtype":"BF16","shape":[64,16],"data_offsets":[496640,498688]}}
+    ;
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+    try writeSyntheticShard(tmp.dir, io, "model.safetensors", shard_hdr, 0);
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(dir_path);
+
+    const cfg = try qwen4.config.parseConfigJson(testing.allocator, cfg_json);
+    var qm = (try qwen4.config.loadQuantConfigFromDir(testing.allocator, dir_path)).?;
+    defer qm.deinit();
+
+    var idx = try loader.indexCheckpointDir(testing.allocator, dir_path);
+    defer idx.deinit();
+
+    var sink: qwen4.model_weights.WeightSink = .{ .plan = .{} };
+    var count: u32 = 0;
+    var bytes: u64 = 0;
+
+    // 1. Default Q4-G64 tensor validates and loads cleanly.
+    const ok_lin = try qwen4.model_weights.loadLinearTensorWithQuant(
+        &sink,
+        &idx,
+        "language_model.model.layers.0.ok_q4",
+        .oq4e,
+        &qm,
+        cfg.affine,
+        &count,
+        &bytes,
+    );
+    try testing.expect(ok_lin == .q4_g64);
+    try testing.expectEqual(@as(u32, 3), count);
+
+    // 2. Valid Q6-G64 (lm_head), Q8-G64 (in_proj_qkv), and Q8-G128 (shared_expert.down_proj)
+    //    pass shape validation and return distinct UnsupportedAffineQuantFormat (not ScaleShapeMismatch).
+    try testing.expectError(
+        error.UnsupportedAffineQuantFormat,
+        qwen4.model_weights.loadLinearTensorWithQuant(&sink, &idx, "language_model.lm_head", .oq4e, &qm, cfg.affine, &count, &bytes),
+    );
+    try testing.expectError(
+        error.UnsupportedAffineQuantFormat,
+        qwen4.model_weights.loadLinearTensorWithQuant(&sink, &idx, "language_model.model.layers.0.linear_attn.in_proj_qkv", .oq4e, &qm, cfg.affine, &count, &bytes),
+    );
+    try testing.expectError(
+        error.UnsupportedAffineQuantFormat,
+        qwen4.model_weights.loadLinearTensorWithQuant(&sink, &idx, "language_model.model.layers.0.mlp.shared_expert.down_proj", .oq4e, &qm, cfg.affine, &count, &bytes),
+    );
+
+    // 3. Config-vs-SafeTensors mismatch (config says Q6-G64, SafeTensors has Q4-G64 shapes)
+    //    MUST still fail closed with ScaleShapeMismatch.
+    try testing.expectError(
+        error.ScaleShapeMismatch,
+        qwen4.model_weights.loadLinearTensorWithQuant(&sink, &idx, "language_model.model.layers.0.bad_spec_proj", .oq4e, &qm, cfg.affine, &count, &bytes),
+    );
+
+    // 4. Mismatched biases shape fails closed with BiasShapeMismatch.
+    try testing.expectError(
+        error.BiasShapeMismatch,
+        qwen4.model_weights.loadLinearTensorWithQuant(&sink, &idx, "language_model.model.layers.0.bad_bias", .oq4e, &qm, cfg.affine, &count, &bytes),
+    );
+
+    // 5. Directory without config.json returns null cleanly from loadQuantConfigFromDir.
+    var empty_tmp = testing.tmpDir(.{});
+    defer empty_tmp.cleanup();
+    const empty_dir = try empty_tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(empty_dir);
+    const empty_qm = try qwen4.config.loadQuantConfigFromDir(testing.allocator, empty_dir);
+    try testing.expect(empty_qm == null);
+}
