@@ -83,6 +83,45 @@ pub fn loadTensor(
     return t;
 }
 
+/// Streams one named tensor from `idx` directly into a caller-provided contiguous `dst` tensor
+/// (e.g. a zero-copy row slice of a joined HINT8 `w_q` buffer). Fail-closed on dtype, rank,
+/// shape, contiguity, or byte-length mismatch.
+pub fn loadTensorInto(
+    dst: qs.Tensor,
+    idx: *const ckpt.CheckpointIndex,
+    name: []const u8,
+) LoadTensorError!void {
+    const rec = idx.get(name) orelse return error.TensorNotFound;
+    const dtype = try safetensorsDTypeToQs(rec.entry.dtype);
+    if (dtype != dst.dtype) return error.UnsupportedSafetensorsDType;
+    if (rec.entry.ndim != dst.ndim) return error.DimOutOfRange;
+    var expected_stride: i64 = 1;
+    var di: usize = dst.ndim;
+    while (di > 0) {
+        di -= 1;
+        if (rec.entry.shape[di] != @as(u64, @intCast(dst.shape[di]))) return error.DimOutOfRange;
+        if (dst.strides[di] != expected_stride) return error.DimOutOfRange;
+        expected_stride *= dst.shape[di];
+    }
+
+    const dst_bytes: []u8 = switch (dtype) {
+        .float32 => std.mem.sliceAsBytes(dst.hostSlice(f32) orelse return error.HostSliceUnavailable),
+        .bfloat16, .float16 => std.mem.sliceAsBytes(dst.hostSlice(u16) orelse return error.HostSliceUnavailable),
+        .int8 => std.mem.sliceAsBytes(dst.hostSlice(i8) orelse return error.HostSliceUnavailable),
+        .uint8 => dst.hostSlice(u8) orelse return error.HostSliceUnavailable,
+        .int32 => std.mem.sliceAsBytes(dst.hostSlice(i32) orelse return error.HostSliceUnavailable),
+        .uint32 => std.mem.sliceAsBytes(dst.hostSlice(u32) orelse return error.HostSliceUnavailable),
+        .int64 => std.mem.sliceAsBytes(dst.hostSlice(i64) orelse return error.HostSliceUnavailable),
+        .uint64 => std.mem.sliceAsBytes(dst.hostSlice(u64) orelse return error.HostSliceUnavailable),
+        else => return error.UnsupportedSafetensorsDType,
+    };
+    const want_bytes = rec.entry.byteLen();
+    if (dst_bytes.len != want_bytes) return error.ByteLengthMismatch;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try readExactAt(io, idx.shard_paths[rec.shard_index], rec.file_offset, dst_bytes);
+}
+
 /// Loads a large PLE table tensor (up to 32 GiB) wrapped as `uint64 [pages, 512]` (4096 B/page)
 /// so it stays strictly below Quicksilver's `maxInt(u32)` element index cap.
 pub fn loadWrappedPleTable(

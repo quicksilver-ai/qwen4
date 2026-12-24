@@ -17,6 +17,7 @@ const qwen4_model_kernel_units = [_][]const u8{
     "groups/qwen4_model/kernels/gdn_prep.qkh.hpp",
     "groups/qwen4_model/kernels/qkvi_split.qkh.hpp",
     "groups/qwen4_model/kernels/hint4l_unpack_g16_u64.qkh.hpp",
+    "groups/qwen4_model/kernels/gpu_prefault_pages.qkh.hpp",
 };
 
 pub fn build(b: *std.Build) void {
@@ -36,6 +37,7 @@ pub fn build(b: *std.Build) void {
         .@"precompile-metal" = precompile_metal,
     });
     const qs_mod = qs_dep.module("quicksilver");
+    const quickdraft_mod = qs_dep.module("quickdraft");
     const fusion_mod = qs_dep.module("quickgroup_fusion");
 
     const turbonax_dep = b.dependency("turbonax", .{
@@ -124,6 +126,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseFast,
         .imports = if (capture_native) &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickdraft", .module = quickdraft_mod },
             .{ .name = "turbonax", .module = turbonax_mod },
             .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
             .{ .name = "turbonax_dense_int8", .module = turbonax_dense_int8_mod },
@@ -165,6 +168,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickdraft", .module = quickdraft_mod },
             .{ .name = "turbonax", .module = turbonax_mod },
             .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
             .{ .name = "turbonax_dense_int8", .module = turbonax_dense_int8_mod },
@@ -270,6 +274,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "quickdraft", .module = quickdraft_mod },
                 .{ .name = "turbonax", .module = turbonax_mod },
                 .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
                 .{ .name = "turbonax_dense_int8", .module = turbonax_dense_int8_mod },

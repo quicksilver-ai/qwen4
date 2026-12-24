@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const vtable_mod = @import("vtable.zig");
+const spec_decode = @import("shared/spec_decode.zig");
 
 pub const engine_abi_version: u32 = 1;
 pub const no_token: u32 = 0xffff_ffff;
@@ -262,6 +263,7 @@ const QueuedReq = struct {
     eos: []u32,
     max_tokens: u32,
     logprobs: u8 = 0,
+    no_drafts: bool = false,
     sampling: Sampling,
     cache: CacheHint,
     cancelled: std.atomic.Value(bool) = .init(false),
@@ -378,6 +380,7 @@ const Qwen4EngineRuntime = struct {
             .eos = eos_dup,
             .max_tokens = r.max_tokens,
             .logprobs = r.logprobs,
+            .no_drafts = r.no_drafts,
             .sampling = r.sampling,
             .cache = r.cache,
         };
@@ -635,7 +638,248 @@ const Qwen4EngineRuntime = struct {
         var finish_reason: Reason = .length;
         const t_dec0 = nowNs();
 
-        while (emitted < req.max_tokens) {
+        const use_spec = !req.no_drafts and
+            self.caps.drafts and
+            self.model_info.max_draft_tokens > 0 and
+            req.sampling.temperature <= 0.0 and
+            req.logprobs == 0 and
+            vtable_mod.vtable.draft_step != null and
+            vtable_mod.vtable.verify_step != null;
+
+        if (use_spec) {
+            stats.spec_mode = Str.of("mtp");
+            // Emit first prefill-sampled token immediately so TTFT adds ZERO drafting latency.
+            if (self.shouldStopBeforeEmit(req, next_tok)) {
+                finish_reason = .stop;
+            } else {
+                const first_arr = [_]u32{next_tok};
+                const first_ev: Event = .{ .kind = .tokens, .tokens = Span(u32).of(&first_arr) };
+                const first_act = req.sink.event(req.sink.ctx, req.id, &first_ev);
+                emitted += 1;
+                if (first_act == .stop) {
+                    finish_reason = .stop;
+                } else {
+                    // Own per-request speculative round lifecycle through `quickdraft`
+                    // (`BatchDraftPool` + `MtpController` + `TreeDraft` + `verifyGreedyWithOptions` + `AcceptanceTracker`).
+                    const qd_sess = spec_decode.QuickDraftSession.createMtp(
+                        self.allocator,
+                        @intCast(req.prompt.len),
+                        req.max_tokens -| emitted,
+                        next_tok,
+                        self.model_info.max_draft_tokens,
+                    ) catch {
+                        const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = Verdict.refuse(.failed, "quickdraft session init failed") };
+                        _ = req.sink.event(req.sink.ctx, req.id, &ev);
+                        return;
+                    };
+                    defer qd_sess.destroy();
+
+                    // Build combined EOS list (request EOS + model default EOS) for `quickdraft.verifyGreedyWithOptions`.
+                    var eos_all: [64]u32 = @splat(0);
+                    var n_eos: usize = 0;
+                    for (req.eos) |et| {
+                        if (n_eos < eos_all.len) {
+                            eos_all[n_eos] = et;
+                            n_eos += 1;
+                        }
+                    }
+                    for (self.model_info.eos.slice()) |et| {
+                        if (n_eos < eos_all.len) {
+                            eos_all[n_eos] = et;
+                            n_eos += 1;
+                        }
+                    }
+
+                    var cur_root = next_tok;
+                    var acc_hist: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
+                    var tot_draft_ns: u64 = 0;
+                    var tot_verify_ns: u64 = 0;
+                    var tot_commit_ns: u64 = 0;
+                    var spec_rounds: u64 = 0;
+                    while (emitted < req.max_tokens) {
+                        if (req.cancelled.load(.acquire)) {
+                            finish_reason = .cancelled;
+                            break;
+                        }
+                        const rem = req.max_tokens - emitted;
+                        if (rem <= 1) {
+                            // Final single token: plain decode_step (never draft past max_tokens).
+                            stats.rounds += 1;
+                            const slots = [_]u32{slot};
+                            const toks = [_]u32{cur_root};
+                            var d_logits = [_]vtable_mod.QsLogitsView{.{}};
+                            const dv = vtable_mod.vtable.decode_step(self.model_handle, Span(u32).of(&slots), Span(u32).of(&toks), &d_logits);
+                            if (!dv.isOk()) {
+                                const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = dv };
+                                _ = req.sink.event(req.sink.ctx, req.id, &ev);
+                                return;
+                            }
+                            const last_t = sampleNextToken(d_logits[0], req.sampling, &rng);
+                            if (self.shouldStopBeforeEmit(req, last_t)) {
+                                finish_reason = .stop;
+                                break;
+                            }
+                            const ta_one = [_]u32{last_t};
+                            const tev: Event = .{ .kind = .tokens, .tokens = Span(u32).of(&ta_one) };
+                            if (req.sink.event(req.sink.ctx, req.id, &tev) == .stop) {
+                                finish_reason = .stop;
+                            }
+                            emitted += 1;
+                            break;
+                        }
+
+                        // Drafter-agnostic speculative round (`2..MAX_VERIFY_TOKENS` rows) coordinated by `quickdraft`.
+                        const d_lim: u32 = @min(self.model_info.max_draft_tokens, @min(spec_decode.MAX_DRAFT_TOKENS, rem - 1));
+                        var draft_buf: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0);
+                        var n_draft: u32 = 0;
+                        const t_dr0 = nowNs();
+                        const dr_v = vtable_mod.vtable.draft_step.?(self.model_handle, slot, cur_root, d_lim, &draft_buf, null, &n_draft);
+                        tot_draft_ns += nowNs() -| t_dr0;
+                        if (!dr_v.isOk()) {
+                            const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = dr_v };
+                            _ = req.sink.event(req.sink.ctx, req.id, &ev);
+                            return;
+                        }
+                        if (n_draft == 0) {
+                            stats.rounds += 1;
+                            const slots = [_]u32{slot};
+                            const toks = [_]u32{cur_root};
+                            var d_logits = [_]vtable_mod.QsLogitsView{.{}};
+                            const dv = vtable_mod.vtable.decode_step(self.model_handle, Span(u32).of(&slots), Span(u32).of(&toks), &d_logits);
+                            if (!dv.isOk()) {
+                                const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = dv };
+                                _ = req.sink.event(req.sink.ctx, req.id, &ev);
+                                return;
+                            }
+                            const t1 = sampleNextToken(d_logits[0], req.sampling, &rng);
+                            if (self.shouldStopBeforeEmit(req, t1)) {
+                                finish_reason = .stop;
+                                break;
+                            }
+                            const ta1 = [_]u32{t1};
+                            const tev: Event = .{ .kind = .tokens, .tokens = Span(u32).of(&ta1) };
+                            const act = req.sink.event(req.sink.ctx, req.id, &tev);
+                            emitted += 1;
+                            cur_root = t1;
+                            if (act == .stop) {
+                                finish_reason = .stop;
+                                break;
+                            }
+                            continue;
+                        }
+
+                        const packed_round = qd_sess.packLinearRound(cur_root, draft_buf[0..n_draft]) catch {
+                            const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = Verdict.refuse(.failed, "quickdraft packTrees failed") };
+                            _ = req.sink.event(req.sink.ctx, req.id, &ev);
+                            return;
+                        };
+
+                        var v_logits: [spec_decode.MAX_VERIFY_TOKENS]vtable_mod.QsLogitsView = @splat(.{});
+                        const t_vr0 = nowNs();
+                        const vv = vtable_mod.vtable.verify_step.?(
+                            self.model_handle,
+                            slot,
+                            cur_root,
+                            Span(u32).of(draft_buf[0..n_draft]),
+                            &v_logits,
+                        );
+                        tot_verify_ns += nowNs() -| t_vr0;
+                        if (!vv.isOk()) {
+                            qd_sess.abortRound(packed_round.round);
+                            const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = vv };
+                            _ = req.sink.event(req.sink.ctx, req.id, &ev);
+                            return;
+                        }
+
+                        var target_argmax: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
+                        for (0..packed_round.len) |vi| {
+                            target_argmax[vi] = sampleNextToken(v_logits[vi], req.sampling, &rng);
+                        }
+                        const verdict = qd_sess.verifyGreedy(&packed_round, target_argmax[0..packed_round.len], eos_all[0..n_eos], rem) catch {
+                            qd_sess.abortRound(packed_round.round);
+                            const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = Verdict.refuse(.failed, "quickdraft verifyGreedyWithOptions failed") };
+                            _ = req.sink.event(req.sink.ctx, req.id, &ev);
+                            return;
+                        };
+
+                        // Commit GPU 4 subsystems atomically first, then commit `quickdraft.BatchDraftPool`.
+                        const t_cm0 = nowNs();
+                        const cv = vtable_mod.commitSpeculative(self.model_handle, slot, verdict.accepted, packed_round.tokens_u32[0..verdict.k_commit]);
+                        tot_commit_ns += nowNs() -| t_cm0;
+                        if (!cv.isOk()) {
+                            qd_sess.abortRound(packed_round.round);
+                            const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = cv };
+                            _ = req.sink.event(req.sink.ctx, req.id, &ev);
+                            return;
+                        }
+                        _ = qd_sess.commitRound(packed_round.round, &verdict, n_draft) catch {
+                            const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = Verdict.refuse(.failed, "quickdraft commitSingleSlot failed") };
+                            _ = req.sink.event(req.sink.ctx, req.id, &ev);
+                            return;
+                        };
+
+                        stats.rounds += 1;
+                        spec_rounds += 1;
+                        stats.drafted += n_draft;
+                        stats.accepted += verdict.accepted;
+                        acc_hist[@min(verdict.accepted, spec_decode.MAX_VERIFY_TOKENS - 1)] += 1;
+
+                        // Never emit EOS tokens (matching `quickengine` and `mlx-serve`).
+                        const emit_cnt: usize = if (verdict.stopped_on_eos)
+                            (if (verdict.emitted_len > 0) verdict.emitted_len - 1 else 0)
+                        else
+                            @min(verdict.emitted_len, @as(usize, req.max_tokens - emitted));
+
+                        if (emit_cnt > 0) {
+                            const tok_ev: Event = .{
+                                .kind = .tokens,
+                                .tokens = Span(u32).of(verdict.emitted[0..emit_cnt]),
+                            };
+                            const act = req.sink.event(req.sink.ctx, req.id, &tok_ev);
+                            emitted += @intCast(emit_cnt);
+                            if (act == .stop) {
+                                finish_reason = .stop;
+                                break;
+                            }
+                        }
+                        if (verdict.stopped_on_eos) {
+                            finish_reason = .stop;
+                            break;
+                        }
+                        cur_root = verdict.bonus_token;
+                    }
+                    if (stats.drafted > 0) {
+                        const hit_pct = 100.0 * @as(f64, @floatFromInt(stats.accepted)) / @as(f64, @floatFromInt(stats.drafted));
+                        const denom: f64 = @floatFromInt(@max(spec_rounds, 1));
+                        const avg_draft_ms = @as(f64, @floatFromInt(tot_draft_ns)) / 1.0e6 / denom;
+                        const avg_verify_ms = @as(f64, @floatFromInt(tot_verify_ns)) / 1.0e6 / denom;
+                        const avg_commit_ms = @as(f64, @floatFromInt(tot_commit_ns)) / 1.0e6 / denom;
+                        std.debug.print(
+                            "qwen4[spec_summary]: mode={s} rounds={d} drafted={d} accepted={d} hit_pct={d:.2} avg_draft_ms={d:.2} avg_verify_ms={d:.2} avg_commit_ms={d:.2} avg_round_ms={d:.2} acc_hist=[{d},{d},{d},{d},{d},{d},{d},{d}]\n",
+                            .{
+                                stats.spec_mode.slice(),
+                                stats.rounds,
+                                stats.drafted,
+                                stats.accepted,
+                                hit_pct,
+                                avg_draft_ms,
+                                avg_verify_ms,
+                                avg_commit_ms,
+                                avg_draft_ms + avg_verify_ms + avg_commit_ms,
+                                acc_hist[0],
+                                acc_hist[1],
+                                acc_hist[2],
+                                acc_hist[3],
+                                acc_hist[4],
+                                acc_hist[5],
+                                acc_hist[6],
+                                acc_hist[7],
+                            },
+                        );
+                    }
+                }
+            }
+        } else while (emitted < req.max_tokens) {
             if (req.cancelled.load(.acquire)) {
                 finish_reason = .cancelled;
                 break;

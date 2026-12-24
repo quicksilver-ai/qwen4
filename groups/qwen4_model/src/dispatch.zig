@@ -698,7 +698,7 @@ pub fn encodeHint4lUnpackG16U64(
         spec.m_scales.elemCount() != rows_u64 * (k_u64 / 256) or
         spec.q_out.elemCount() != rows_u64 * k_u64)
         return error.InvalidShape;
-    if ((spec.w_pack.byteOffset() & 7) != 0 or (spec.q_out.byteOffset() & 15) != 0) return error.InvalidShape;
+    if ((spec.w_pack.byteOffset() & 7) != 0 or (spec.m_scales.byteOffset() & 7) != 0 or (spec.q_out.byteOffset() & 15) != 0) return error.InvalidShape;
 
     const root = graphs.graph_qwen4_hint4l_unpack_g16_u64.single;
     const pso = try cache.getOrCompileBundle(dev, .{
@@ -712,7 +712,8 @@ pub fn encodeHint4lUnpackG16U64(
         .k_dim = spec.k_dim,
     };
     const total_chunks16: u64 = rows_u64 * (k_u64 / 16);
-    const grid_x: u32 = std.math.cast(u32, (total_chunks16 + 255) / 256) orelse return error.InvalidShape;
+    const chunks_per_tg: u64 = 256 * 32;
+    const grid_x: u32 = std.math.cast(u32, (total_chunks16 + chunks_per_tg - 1) / chunks_per_tg) orelse return error.InvalidShape;
     const grid = [3]u32{ grid_x, 1, 1 };
     const tg = [3]u32{ 256, 1, 1 };
     enc.setPipeline(pso);
@@ -720,6 +721,47 @@ pub fn encodeHint4lUnpackG16U64(
     try enc.setTensorReadOnly(spec.m_scales, comptime bufSlot(root, "m_scales"));
     try enc.setTensor(spec.q_out, comptime bufSlot(root, "q_out"));
     try enc.setValue(graphs.Hint4lUnpackG16U64Params, &p, comptime paramsSlot(root));
+    try enc.dispatchThreadgroups(grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
+// ── 9. GPU 16 KiB Page-Table Prefault ────────────────────────────────────────
+
+pub const GpuPrefaultPagesSpec = struct {
+    /// Read-only view over the arena buffer to prefault (`num_pages` 16 KiB pages, 4-byte aligned).
+    src_u32: qs.Tensor,
+    /// Scratch sink `[grid_x * 8] uint32` (`>= ceil(num_pages / 256) * 8` u32s).
+    out_sink: qs.Tensor,
+    /// Number of 16 KiB pages to touch (`>= 1`).
+    num_pages: u32,
+};
+
+pub fn encodeGpuPrefaultPages(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: GpuPrefaultPagesSpec,
+) DispatchError!DispatchResult {
+    if (spec.num_pages == 0) return error.InvalidShape;
+    if (spec.src_u32.dtype != .uint32 or spec.out_sink.dtype != .uint32) return error.InvalidShape;
+    if ((spec.src_u32.byteOffset() & 3) != 0 or (spec.out_sink.byteOffset() & 3) != 0) return error.InvalidShape;
+    const grid_x: u32 = (spec.num_pages + 255) / 256;
+    if (spec.out_sink.elemCount() < @as(u64, grid_x) * 8) return error.InvalidShape;
+
+    const root = graphs.graph_qwen4_gpu_prefault_pages_u32.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_gpu_prefault_pages_u32_metal_fn,
+        .msl_source = fusion_gen.qwen4_gpu_prefault_pages_u32_metal_msl,
+        .math_mode = fusion_gen.qwen4_gpu_prefault_pages_u32_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
+    const p: graphs.GpuPrefaultPagesParams = .{ .num_pages = spec.num_pages };
+    const grid = [3]u32{ grid_x, 1, 1 };
+    const tg = [3]u32{ 256, 1, 1 };
+    enc.setPipeline(pso);
+    try enc.setTensorReadOnly(spec.src_u32, comptime bufSlot(root, "src_u32"));
+    try enc.setTensor(spec.out_sink, comptime bufSlot(root, "out_sink"));
+    try enc.setValue(graphs.GpuPrefaultPagesParams, &p, comptime paramsSlot(root));
     try enc.dispatchThreadgroups(grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
