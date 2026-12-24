@@ -8939,7 +8939,18 @@ fn buildOq4ePack(dir: []const u8, gate_form: GateForm) ![]const u8 {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const pack = try oq4e_pack_layout.build(a, .{ .layers = 4, .vocab = 1024, .experts = 16, .ple_shards = 2, .ple_shard_rows = 512 });
+    const VOCAB = 1024;
+    const PLE_BASE = 61;
+    // The hash constants the config implies, as in the real pack.
+    const hash = try qwen4.ple_hash.NgramHash.init(VOCAB, 3, 8, PLE_BASE, 512, (qwen4.ple_hash.PleConfig{}).seed, 0, 248044);
+    const pack = try oq4e_pack_layout.build(a, .{
+        .layers = 4,
+        .vocab = VOCAB,
+        .experts = 16,
+        .ple_shards = 2,
+        .ple_shard_rows = @divExact(hash.total_rows, 2),
+        .ple_base = PLE_BASE,
+    });
     var out: std.ArrayList(SynthTensor) = .empty;
     for (pack.tensors, 0..) |t, ti| {
         var elems: usize = 1;
@@ -8960,7 +8971,8 @@ fn buildOq4ePack(dir: []const u8, gate_form: GateForm) ![]const u8 {
             try out.append(a, .{ .name = t.name, .dtype = t.dtype, .shape = t.shape, .bytes = bytes });
         } else if (std.mem.eql(u8, t.dtype, "I64")) {
             const v = try a.alloc(i64, elems);
-            for (v, 0..) |*e, i| e.* = if (std.mem.endsWith(u8, t.name, "vocab_sizes")) 61 else if (std.mem.endsWith(u8, t.name, "offsets")) @intCast(i * 61) else @intCast(1000003 + 2 * i);
+            const from: []const i64 = if (std.mem.endsWith(u8, t.name, "vocab_sizes")) &hash.vocab else if (std.mem.endsWith(u8, t.name, "offsets")) &hash.offsets else &hash.multipliers;
+            @memcpy(v, from[0..v.len]);
             try out.append(a, .{ .name = t.name, .dtype = t.dtype, .shape = t.shape, .bytes = std.mem.sliceAsBytes(v) });
         } else {
             if (is_gate and gate_form != .quantized) continue;
@@ -8997,7 +9009,13 @@ fn buildOq4ePack(dir: []const u8, gate_form: GateForm) ![]const u8 {
     return std.testing.allocator.dupe(u8, pack.config_json);
 }
 
-test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers + MTP of the pack's tensor table, prefill/decode/verify/draft, rt_jit==0)" {
+test "qwen4 oQ4e reference pack: write it to QWEN4_OQ4E_PACK_OUT for tools/gen_oq4e_model_reference.py" {
+    const out = std.c.getenv("QWEN4_OQ4E_PACK_OUT") orelse return error.SkipZigTest;
+    const cfg_json = try buildOq4ePack(std.mem.span(out), .quantized);
+    std.testing.allocator.free(cfg_json);
+}
+
+test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor table, prefill/decode against stock MLX, rt_jit==0)" {
     var probe_ctx = try qs.Context.init(std.testing.allocator);
     const has_nax = (probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax());
     const rt_before = probe_ctx.dev.runtimeCompileCount();
@@ -9008,10 +9026,14 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers + MTP of the pack's te
     const vt = qwen4.vtable.qs_model_vtable_v1();
     const VOCAB = 1024;
     // Prefill lengths of the first-token ladder up to a second prefill chunk and past the QSA budget;
-    // each is followed by one decode step, an MTP draft where the engine drafts, and a 16-row verify.
-    const LENS = [_]usize{ 1, 4, 16, 131, 563, 2600 };
-    const VIEWS = LENS.len * 2;
+    // each is followed by 17 decode steps; the first and the last are compared.
+    const LENS = [_]usize{ 1, 4, 16, 65, 131, 563, 2600 };
+    const VIEWS = LENS.len * 3;
     const RUNS = 4;
+    // Stock MLX 0.33.0 running oMLX's Qwen4 on the same pack (tools/gen_oq4e_model_reference.py).
+    const REFERENCE = @embedFile("data/oq4e_model_reference.bin");
+    const REF_LEN = 3 * VOCAB * 4;
+    comptime std.debug.assert(REFERENCE.len == 32 + LENS.len * REF_LEN);
     const logits = try alloc.alloc([VOCAB]f32, VIEWS * RUNS);
     defer alloc.free(logits);
 
@@ -9033,6 +9055,16 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers + MTP of the pack's te
         const dir = try std.fmt.bufPrint(&db, ".zig-cache/test-qwen4-oq4e-real-layout-{s}", .{@tagName(form)});
         const cfg_json = try buildOq4ePack(dir, form);
         defer alloc.free(cfg_json);
+        if (run == 0) {
+            // The reference belongs to exactly these weights.
+            const st_path = try std.fs.path.join(alloc, &.{ dir, "model.safetensors" });
+            defer alloc.free(st_path);
+            const pack_bytes = try std.Io.Dir.cwd().readFileAlloc(std.Io.Threaded.global_single_threaded.io(), st_path, alloc, .limited(1 << 30));
+            defer alloc.free(pack_bytes);
+            var sha: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(pack_bytes, &sha, .{});
+            try std.testing.expectEqualSlices(u8, REFERENCE[0..32], &sha);
+        }
 
         const options: []const u8 = "{\"route\":\"oq4e\",\"prefill_chunk\":2048}";
         var dummy_ctx: u8 = 0;
@@ -9067,7 +9099,7 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers + MTP of the pack's te
             const hint: qwen4.vtable.CacheHint = .{};
             try std.testing.expect(vt.alloc_slot(handle, @intCast(li + 1), toks, &hint, &slot, &cached).isOk());
             defer vt.free_slot(handle, slot, false, 0);
-            const view = logits[run * VIEWS + li * 2 ..][0..2];
+            const view = logits[run * VIEWS + li * 3 ..][0..3];
 
             var pf: qwen4.vtable.QsLogitsView = .{};
             var pos: usize = 0;
@@ -9092,8 +9124,13 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers + MTP of the pack's te
             var vl: [16]qwen4.vtable.QsLogitsView = @splat(.{});
             const vv = vt.verify_step.?(handle, slot, 78, qwen4.vtable.Span(u32).of(&drafts), &vl);
             try std.testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, vv.code);
+            for ([_]u32{ 78, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95 }) |tok| {
+                const one = [_]u32{tok};
+                try std.testing.expect(vt.decode_step(handle, qwen4.vtable.Span(u32).of(&slots), qwen4.vtable.Span(u32).of(&one), &dl).isOk());
+            }
+            view[2] = @as(*const [VOCAB]f32, @ptrCast(@alignCast(dl[0].ptr.?))).*;
         }
-        std.debug.print("[oq4e-real-layout] run {d} ({s}): max_draft={d}\n", .{ run, @tagName(form), info.max_draft_tokens });
+        std.debug.print("[oq4e-real-layout] run {d} ({s})\n", .{ run, @tagName(form) });
         std.Io.Dir.cwd().deleteTree(std.Io.Threaded.global_single_threaded.io(), dir) catch {};
     }
 
@@ -9187,12 +9224,17 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers + MTP of the pack's te
         // Bit-exact across repeats at every prompt length (`turbonax` #77 DET_I32=2 scatter, zero float atomics).
         const again = Diff.of(base, &logits[VIEWS + i]);
         const same = Diff.of(base, &logits[2 * VIEWS + i]);
+        var ref: [VOCAB]f32 = undefined;
+        @memcpy(std.mem.asBytes(&ref), REFERENCE[32 + (i / 3) * REF_LEN + (i % 3) * VOCAB * 4 ..][0 .. VOCAB * 4]);
+        const stock = Diff.of(&ref, base);
         const other = Diff.of(base, &logits[3 * VIEWS + i]);
-        std.debug.print("[oq4e-real-layout] prompt={d} {s}: again {d:.4} sd, same model in BF16 {d:.4} sd, other gate {d:.4} sd\n", .{ LENS[i / 2], ([_][]const u8{ "prefill", "decode" })[i % 2], again, same, other });
+        std.debug.print("[oq4e-real-layout] prompt={d} {s}: stock {d:.4} sd, again {d:.4} sd, same model in BF16 {d:.4} sd, other gate {d:.4} sd\n", .{ LENS[i / 3], ([_][]const u8{ "prefill", "decode", "17th decode" })[i % 3], stock, again, same, other });
         try std.testing.expectEqual(@as(f32, 0.0), again);
         // The quantized gate and the PLE scale have the right value at every step size: BF16 rounding
         // apart, the same model gives the same logits, and one with a different gate does not.
         try std.testing.expect(@max(again, same) * 8 < other);
+        // Not bit equal: most steps round differently from stock's, by one unit in the last place.
+        try std.testing.expect(stock * 4 < other);
     }
 
     var post_ctx = try qs.Context.init(std.testing.allocator);

@@ -1017,7 +1017,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .ple_format = .q4_g32,
             .ple_k4 = true,
             .ple_emb_dim = 2048,
-            .ms = &.{ 1, 4, 16, 64, 512 },
+            .ms = &.{ 1, 4, 16, 64, 65, 512 },
             .kv_positions = &sparse_pair_kv_positions,
         },
         .{

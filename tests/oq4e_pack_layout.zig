@@ -25,6 +25,8 @@ pub const Size = struct {
     experts: u64 = 256,
     ple_shards: u64 = 128,
     ple_shard_rows: u64 = 1250028,
+    /// `ngram_vocab_size_base`: each PLE head hashes into about this many rows.
+    ple_base: u64 = 10000000,
 };
 
 pub const Pack = struct {
@@ -101,18 +103,20 @@ pub fn build(a: std.mem.Allocator, size: Size) !Pack {
     }
     // Fields of the pack's config.json that the engine reads.
     const config_json = try std.fmt.allocPrint(a,
-        \\{{"model_type":"qwen4_moe","text_config":{{"model_type":"qwen4_moe_text","vocab_size":{d},
+        \\{{"model_type":"qwen4_moe","text_config":{{"model_type":"qwen4_moe_text","vocab_size":{d},"eos_token_id":248044,
         \\"hidden_size":2048,"num_hidden_layers":{d},"num_attention_heads":16,"num_key_value_heads":2,
         \\"head_dim":256,"max_position_embeddings":1048576,"full_attention_interval":4,"hc_count":4,
         \\"hc_lowrank":256,"linear_conv_kernel_dim":4,"linear_key_head_dim":128,"linear_num_key_heads":16,
         \\"linear_num_value_heads":32,"linear_value_head_dim":128,"mamba_ssm_dtype":"float32",
         \\"indexer_n_heads":4,"indexer_head_dim":128,"indexer_budget":2048,"indexer_compress_ratio":4,
         \\"indexer_kv_heads":1,"ple_layer_ids":[2],"ple_embed_dim":2048,"ple_conv_kernel_size":4,
-        \\"ngram_size":3,"heads_per_ngram":8,"ngram_vocab_size_base":10000000,"split_ngram_parts":{d},
+        \\"ngram_size":3,"heads_per_ngram":8,"ngram_vocab_size_base":{d},"split_ngram_parts":{d},
         \\"make_ngram_vocab_size_divisible_by":512,"num_experts":{d},"num_experts_per_tok":8,
         \\"moe_intermediate_size":512,"shared_expert_intermediate_size":512,"mtp_num_hidden_layers":1,
-        \\"rms_norm_eps":1e-06,"rope_parameters":{{"rope_theta":10000000,"partial_rotary_factor":0.25,"type":"default"}}}},
+        \\"rms_norm_eps":1e-06,"output_gate_type":"sigmoid","hidden_act":"silu","rope_parameters":{{
+        \\"mrope_interleaved":true,"mrope_section":[11,11,10],"rope_theta":10000000,
+        \\"partial_rotary_factor":0.25,"type":"default"}}}},
         \\"quantization":{{"group_size":64,"bits":4,"mode":"affine"{s}}}}}
-    , .{ size.vocab, size.layers, size.ple_shards, size.experts, quant.items });
+    , .{ size.vocab, size.layers, size.ple_base, size.ple_shards, size.experts, quant.items });
     return .{ .tensors = tensors.items, .config_json = config_json };
 }

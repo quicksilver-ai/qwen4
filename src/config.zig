@@ -563,6 +563,9 @@ pub fn parseConfigJson(allocator: Allocator, raw: []const u8) ParseError!Config 
         }
     }
 
+    // Stock MLX keeps the recurrent state in F32. Only the HINT4L preset below rounds it to BF16.
+    cfg.gdn_state_f32 = true;
+
     // Detect pack format (`hint8` vs `oq4e`).
     const has_hint4l = root.get("hint4l_quant") != null or text_obj.get("hint4l_quant") != null;
     const has_hint8 = root.get("hint8_quant") != null or text_obj.get("hint8_quant") != null;
