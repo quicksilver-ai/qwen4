@@ -1171,6 +1171,9 @@ const Qwen4EngineRuntime = struct {
                     var acc_hist: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
                     var tot_draft_ns: u64 = 0;
                     var tot_verify_ns: u64 = 0;
+                    var tot_verify_gpu_ns: u64 = 0;
+                    var tot_verify_cpu_ns: u64 = 0;
+                    var tot_vis_rows: u64 = 0;
                     var tot_chain_ns: u64 = 0;
                     var tot_commit_ns: u64 = 0;
                     var fused_commit_draft_rounds: u64 = 0;
@@ -1326,7 +1329,9 @@ const Qwen4EngineRuntime = struct {
                                     &cur_tree,
                                     &target_argmax,
                                 );
-                            tot_verify_ns += nowNs() -| t_vr0;
+                            const vr_dt = nowNs() -| t_vr0;
+                            tot_verify_ns += vr_dt;
+                            tot_verify_gpu_ns += vr_dt;
                             if (!vv.isOk()) {
                                 qd_sess.abortRound(packed_round.round);
                                 const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = vv };
@@ -1493,13 +1498,21 @@ const Qwen4EngineRuntime = struct {
                                 rem,
                                 0.0,
                             );
-                            tot_verify_ns += nowNs() -| t_sv0;
+                            const sv_dt = nowNs() -| t_sv0;
+                            tot_verify_ns += sv_dt;
+                            tot_verify_cpu_ns += sv_dt;
+                            tot_vis_rows += v.k_commit;
                             break :blk_sv v;
-                        } else qd_sess.verifyGreedy(&packed_round, eval_target[0..packed_round.len], eos_all[0..n_eos], rem) catch {
-                            qd_sess.abortRound(packed_round.round);
-                            const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = Verdict.refuse(.failed, "quickdraft verifyGreedyWithOptions failed") };
-                            _ = req.sink.event(req.sink.ctx, req.id, &ev);
-                            return;
+                        } else blk_gv: {
+                            const t_gv0 = nowNs();
+                            const v = qd_sess.verifyGreedy(&packed_round, eval_target[0..packed_round.len], eos_all[0..n_eos], rem) catch {
+                                qd_sess.abortRound(packed_round.round);
+                                const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = Verdict.refuse(.failed, "quickdraft verifyGreedyWithOptions failed") };
+                                _ = req.sink.event(req.sink.ctx, req.id, &ev);
+                                return;
+                            };
+                            tot_verify_cpu_ns += nowNs() -| t_gv0;
+                            break :blk_gv v;
                         };
                         if (trace_rounds) {
                             if (packed_round.len > 3 or (has_cur_tree and !cur_tree.isLinearChain())) {
@@ -1634,10 +1647,13 @@ const Qwen4EngineRuntime = struct {
                         const denom: f64 = @floatFromInt(@max(spec_rounds, 1));
                         const avg_draft_ms = @as(f64, @floatFromInt(tot_draft_ns)) / 1.0e6 / denom;
                         const avg_verify_ms = @as(f64, @floatFromInt(tot_verify_ns)) / 1.0e6 / denom;
+                        const avg_ver_gpu_ms = @as(f64, @floatFromInt(tot_verify_gpu_ns)) / 1.0e6 / denom;
+                        const avg_ver_cpu_ms = @as(f64, @floatFromInt(tot_verify_cpu_ns)) / 1.0e6 / denom;
+                        const avg_vis_rows = @as(f64, @floatFromInt(tot_vis_rows)) / denom;
                         const avg_chain_ms = @as(f64, @floatFromInt(tot_chain_ns)) / 1.0e6 / denom;
                         const avg_commit_ms = @as(f64, @floatFromInt(tot_commit_ns)) / 1.0e6 / denom;
                         std.debug.print(
-                            "qwen4[spec_summary]: mode={s} rounds={d} drafted={d} accepted={d} hit_pct={d:.2} avg_draft_ms={d:.2} avg_verify_ms={d:.2} avg_chain_ms={d:.2} avg_commit_ms={d:.2} fused_cd={d} avg_round_ms={d:.2} acc_hist=[{d},{d},{d},{d},{d},{d},{d},{d}]\n",
+                            "qwen4[spec_summary]: mode={s} rounds={d} drafted={d} accepted={d} hit_pct={d:.2} avg_draft_ms={d:.2} avg_verify_ms={d:.2} avg_ver_gpu_ms={d:.2} avg_ver_cpu_ms={d:.2} avg_vis_rows={d:.2} avg_chain_ms={d:.2} avg_commit_ms={d:.2} fused_cd={d} avg_round_ms={d:.2} acc_hist=[{d},{d},{d},{d},{d},{d},{d},{d}]\n",
                             .{
                                 stats.spec_mode.slice(),
                                 stats.rounds,
@@ -1646,6 +1662,9 @@ const Qwen4EngineRuntime = struct {
                                 hit_pct,
                                 avg_draft_ms,
                                 avg_verify_ms,
+                                avg_ver_gpu_ms,
+                                avg_ver_cpu_ms,
+                                avg_vis_rows,
                                 avg_chain_ms,
                                 avg_commit_ms,
                                 fused_commit_draft_rounds,
@@ -1663,57 +1682,76 @@ const Qwen4EngineRuntime = struct {
                     }
                 }
             }
-        } else while (emitted < req.max_tokens) {
-            if (req.cancelled.load(.acquire)) {
-                finish_reason = .cancelled;
-                break;
-            }
-            stats.rounds += 1;
-            // Match `quickengine/src/runtime.zig:commitTokens` and `mlx-serve`: never emit EOS
-            // tokens in `.tokens` events or count them in `completion_tokens`.
-            if (self.shouldStopBeforeEmit(req, next_tok)) {
-                finish_reason = .stop;
-                break;
-            }
-            const tok_arr = [_]u32{next_tok};
-            var lp_arr: [1]Logprob = undefined;
-            const lp_span: Span(Logprob) = if (req.logprobs > 0) blk_lp: {
-                lp_arr[0] = computeLogprobFromView(cur_logits, next_tok, top_buf[0..req.logprobs]);
-                break :blk_lp Span(Logprob).of(&lp_arr);
-            } else .{};
-            const tok_ev: Event = .{
-                .kind = .tokens,
-                .tokens = Span(u32).of(&tok_arr),
-                .logprobs = lp_span,
-            };
-            const act = req.sink.event(req.sink.ctx, req.id, &tok_ev);
-            emitted += 1;
+        } else {
+            var plain_dec_gpu_ns: u64 = 0;
+            var plain_sample_cpu_ns: u64 = 0;
+            var plain_steps: u64 = 0;
+            while (emitted < req.max_tokens) {
+                if (req.cancelled.load(.acquire)) {
+                    finish_reason = .cancelled;
+                    break;
+                }
+                stats.rounds += 1;
+                // Match `quickengine/src/runtime.zig:commitTokens` and `mlx-serve`: never emit EOS
+                // tokens in `.tokens` events or count them in `completion_tokens`.
+                if (self.shouldStopBeforeEmit(req, next_tok)) {
+                    finish_reason = .stop;
+                    break;
+                }
+                const tok_arr = [_]u32{next_tok};
+                var lp_arr: [1]Logprob = undefined;
+                const lp_span: Span(Logprob) = if (req.logprobs > 0) blk_lp: {
+                    lp_arr[0] = computeLogprobFromView(cur_logits, next_tok, top_buf[0..req.logprobs]);
+                    break :blk_lp Span(Logprob).of(&lp_arr);
+                } else .{};
+                const tok_ev: Event = .{
+                    .kind = .tokens,
+                    .tokens = Span(u32).of(&tok_arr),
+                    .logprobs = lp_span,
+                };
+                const act = req.sink.event(req.sink.ctx, req.id, &tok_ev);
+                emitted += 1;
 
-            if (act == .stop) {
-                finish_reason = .stop;
-                break;
-            }
-            if (emitted >= req.max_tokens) {
-                finish_reason = .length;
-                break;
-            }
+                if (act == .stop) {
+                    finish_reason = .stop;
+                    break;
+                }
+                if (emitted >= req.max_tokens) {
+                    finish_reason = .length;
+                    break;
+                }
 
-            const slots = [_]u32{slot};
-            const toks = [_]u32{next_tok};
-            var d_logits = [_]vtable_mod.QsLogitsView{.{}};
-            const dv = vtable_mod.vtable.decode_step(
-                self.model_handle,
-                Span(u32).of(&slots),
-                Span(u32).of(&toks),
-                &d_logits,
-            );
-            if (!dv.isOk()) {
-                const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = dv };
-                _ = req.sink.event(req.sink.ctx, req.id, &ev);
-                return;
+                const slots = [_]u32{slot};
+                const toks = [_]u32{next_tok};
+                var d_logits = [_]vtable_mod.QsLogitsView{.{}};
+                const t_dg0 = nowNs();
+                const dv = vtable_mod.vtable.decode_step(
+                    self.model_handle,
+                    Span(u32).of(&slots),
+                    Span(u32).of(&toks),
+                    &d_logits,
+                );
+                plain_dec_gpu_ns += nowNs() -| t_dg0;
+                if (!dv.isOk()) {
+                    const ev: Event = .{ .kind = .finished, .reason = .failed, .stats = &stats, .verdict = dv };
+                    _ = req.sink.event(req.sink.ctx, req.id, &ev);
+                    return;
+                }
+                cur_logits = d_logits[0];
+                const t_sc0 = nowNs();
+                next_tok = self.sampleNextToken(cur_logits, req.sampling, &rng);
+                plain_sample_cpu_ns += nowNs() -| t_sc0;
+                plain_steps += 1;
             }
-            cur_logits = d_logits[0];
-            next_tok = self.sampleNextToken(cur_logits, req.sampling, &rng);
+            if (plain_steps > 0 and req.sampling.temperature > 0.0) {
+                const d_s: f64 = @floatFromInt(plain_steps);
+                const ag = @as(f64, @floatFromInt(plain_dec_gpu_ns)) / 1.0e6 / d_s;
+                const ac = @as(f64, @floatFromInt(plain_sample_cpu_ns)) / 1.0e6 / d_s;
+                std.debug.print(
+                    "qwen4[plain_sample_summary]: steps={d} avg_gpu_ms={d:.3} avg_cpu_ms={d:.3} avg_tot_ms={d:.3}\n",
+                    .{ plain_steps, ag, ac, ag + ac },
+                );
+            }
         }
 
         const t_dec1 = nowNs();

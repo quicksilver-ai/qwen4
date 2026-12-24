@@ -655,6 +655,7 @@ pub const MetalExecutor = struct {
     last_receipt: ?gpu_step.StepReceipt = null,
     last_runtime_compile_count: u64 = 0,
     step_log_count: u32 = 0,
+    verify_profile_calls: u32 = 0,
 
     /// Returns true if `model_dir` contains either `model.safetensors` or `model.safetensors.index.json`.
     pub fn hasSafetensorsWeights(allocator: Allocator, model_dir: []const u8) bool {
@@ -2396,16 +2397,25 @@ pub const MetalExecutor = struct {
             ple_ngram,
         );
 
+        const do_verify_prof = blk_vp: {
+            const raw = std.c.getenv("MLX_SERVE_QWEN4_VERIFY_PROFILE") orelse break :blk_vp false;
+            const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+            if (s.len == 0 or std.mem.eql(u8, s, "0")) break :blk_vp false;
+            const c = self.verify_profile_calls;
+            self.verify_profile_calls +%= 1;
+            break :blk_vp (c >= 3 and c < 13);
+        };
+
         var step = try gpu_step.StepScope.begin(&self.ctx, &self.scratch_arena);
         errdefer step.abort();
-        const enc = &step.enc;
+        var enc = &step.enc;
 
         const meta = try forward_dataflow.encodeForwardStepIntoEncoder(
             self.ctx.dev,
             &self.ctx.pipelines,
             enc,
-            null,
-            null,
+            if (do_verify_prof) &self.ctx else null,
+            if (do_verify_prof) &step else null,
             &self.scratch_arena,
             &prep,
             &self.weights,
@@ -2417,9 +2427,10 @@ pub const MetalExecutor = struct {
             true,
             telemetry,
         );
+        if (meta.prof_split_active) enc = &step.enc;
 
         if (!meta.used_q2_greedy_lm_head) {
-            enc.memoryBarrierBuffers();
+            if (!meta.prof_split_active) enc.memoryBarrierBuffers();
             var logits_m = try qs.Tensor.initContiguous(
                 sl.logits_f32.mtlBuf(),
                 sl.logits_f32.byteOffset(),
@@ -2443,6 +2454,45 @@ pub const MetalExecutor = struct {
         const t_after_commit_ns = gpu_step.monotonicNowNs();
 
         if (nonfinite_flag.hostSlice(u32).?[0] != 0) return error.NonFiniteLogits;
+
+        if (meta.prof_split_active) {
+            var rb1_ms: f64 = 0.0;
+            var rbm_ms: f64 = 0.0;
+            if (want_full_logits) {
+                const v_len: usize = @intCast(self.cfg.vocab_size);
+                const t_rb0 = gpu_step.monotonicNowNs();
+                var acc: f32 = 0.0;
+                if (sliceRowF32(sl.logits_f32, 0, v_len)) |r0| {
+                    var k: usize = 0;
+                    while (k < r0.len) : (k += 16) acc += r0[k];
+                }
+                const t_rb1 = gpu_step.monotonicNowNs();
+                for (1..m_verify) |vi| {
+                    if (sliceRowF32(sl.logits_f32, vi, v_len)) |ri| {
+                        var k: usize = 0;
+                        while (k < ri.len) : (k += 16) acc += ri[k];
+                    }
+                }
+                const t_rbm = gpu_step.monotonicNowNs();
+                std.mem.doNotOptimizeAway(acc);
+                rb1_ms = gpu_step.elapsedMs(t_rb0, t_rb1);
+                rbm_ms = gpu_step.elapsedMs(t_rb0, t_rbm);
+            }
+            std.debug.print(
+                "qwen4[verify_split]: call={d} mode={s} m={d} trunk_gpu_ms={d:.3} lm_gpu_ms={d:.3} finite_gpu_ms={d:.3} rb_1row_ms={d:.3} rb_m_ms={d:.3} lm_direct_f32={}\n",
+                .{
+                    self.verify_profile_calls - 1,
+                    if (want_full_logits) "sampled" else "greedy",
+                    m_verify,
+                    meta.prof_trunk_gpu_ms,
+                    meta.prof_lm_gpu_ms,
+                    if (meta.used_q2_greedy_lm_head) 0.0 else tm.elapsedMs(),
+                    rb1_ms,
+                    rbm_ms,
+                    meta.prof_lm_direct_f32,
+                },
+            );
+        }
 
         if (out_verify_argmax) |oa| {
             const vam_s = verify_argmax_gpu.hostSlice(i32) orelse return error.InvalidShape;

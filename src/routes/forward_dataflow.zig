@@ -2906,6 +2906,10 @@ pub const EncodedForwardMeta = struct {
     full_idx: usize,
     lm_rows: i32,
     used_q2_greedy_lm_head: bool = false,
+    prof_split_active: bool = false,
+    prof_trunk_gpu_ms: f64 = 0.0,
+    prof_lm_gpu_ms: f64 = 0.0,
+    prof_lm_direct_f32: bool = false,
 };
 
 /// Allocates `StepScratchPlan` tensors at the current `scratch.offset` (WITHOUT resetting
@@ -6337,6 +6341,10 @@ pub fn encodeForwardStepIntoEncoder(
     // For prefill (`m > 1`), slice only the final token row `m - 1` (`[1, hc, h]`) so we never waste
     // `M - 1` rows of `[vocab]` compute or scratch; decode/verify emits all `m` rows (`0..m-1`).
     var used_q2_greedy_lm_head = false;
+    var prof_split_active = false;
+    var prof_trunk_gpu_ms: f64 = 0.0;
+    var prof_lm_gpu_ms: f64 = 0.0;
+    var prof_lm_direct_f32 = false;
     if (emit_logits) {
         var h_final = h_cur;
         var h_final_nxt = h_nxt;
@@ -6400,6 +6408,15 @@ pub fn encodeForwardStepIntoEncoder(
                 try qs.ops.copyStrided(dev, pcache, enc, try viewAs(post_h, &.{ m, kh }, .bfloat16), try viewAs(vc.verify_h_stream, &.{ m, kh }, .bfloat16));
             }
         }
+        const do_lm_split = is_readonly_verify and ctx_opt != null and step_opt != null;
+        var lm_enc: *qs.Encoder = enc;
+        if (do_lm_split) {
+            const tm_trunk = try step_opt.?.commitAndWait();
+            prof_trunk_gpu_ms = tm_trunk.elapsedMs();
+            step_opt.?.* = try gpu_step.StepScope.begin(ctx_opt.?, null);
+            lm_enc = &step_opt.?.enc;
+            prof_split_active = true;
+        }
         const use_q2_greedy = prep.q2_greedy_ids_out != null and
             weights.lm_head == .hint8 and
             weights.lm_head_q2 != null and
@@ -6411,7 +6428,7 @@ pub fn encodeForwardStepIntoEncoder(
             try encodeQ2LmHeadGreedyArgmax(
                 dev,
                 pcache,
-                enc,
+                lm_enc,
                 mix_final,
                 weights.lm_head.hint8,
                 q2,
@@ -6440,13 +6457,19 @@ pub fn encodeForwardStepIntoEncoder(
                 weights.lm_head == .hint8 and
                 lm_rows <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_COMPILED_BM)) and
                 turbonax_nax_int8.dispatch.isServedLmHeadShape(@intCast(vocab), h_u32);
+            prof_lm_direct_f32 = lm_direct_f32;
             if (lm_direct_f32) {
-                try linear_dispatch.encodeLinear(dev, pcache, enc, mix_final, weights.lm_head, dst_logits, &lm_cache, lin_final);
+                try linear_dispatch.encodeLinear(dev, pcache, lm_enc, mix_final, weights.lm_head, dst_logits, &lm_cache, lin_final);
             } else {
-                try linear_dispatch.encodeLinear(dev, pcache, enc, mix_final, weights.lm_head, logits_bf16.?, &lm_cache, lin_final);
-                enc.memoryBarrierBuffers();
-                try qs.ops.cast(dev, pcache, enc, logits_bf16.?, dst_logits);
+                try linear_dispatch.encodeLinear(dev, pcache, lm_enc, mix_final, weights.lm_head, logits_bf16.?, &lm_cache, lin_final);
+                lm_enc.memoryBarrierBuffers();
+                try qs.ops.cast(dev, pcache, lm_enc, logits_bf16.?, dst_logits);
             }
+        }
+        if (do_lm_split) {
+            const tm_lm = try step_opt.?.commitAndWait();
+            prof_lm_gpu_ms = tm_lm.elapsedMs();
+            step_opt.?.* = try gpu_step.StepScope.begin(ctx_opt.?, null);
         }
         telemetry.record(.lm_head);
     }
@@ -6506,6 +6529,10 @@ pub fn encodeForwardStepIntoEncoder(
         .full_idx = full_idx,
         .lm_rows = lm_rows,
         .used_q2_greedy_lm_head = used_q2_greedy_lm_head,
+        .prof_split_active = prof_split_active,
+        .prof_trunk_gpu_ms = prof_trunk_gpu_ms,
+        .prof_lm_gpu_ms = prof_lm_gpu_ms,
+        .prof_lm_direct_f32 = prof_lm_direct_f32,
     };
 }
 
