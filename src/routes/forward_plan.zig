@@ -38,7 +38,7 @@ pub const ExpectedCallFloor = struct {
         if (self.moe_stage2 > 0) try t.requireAtLeast(.moe_stage2, self.moe_stage2);
         if (self.lm_head > 0) try t.requireAtLeast(.lm_head, self.lm_head);
         if (self.sigtab_gate > 0) try t.requireAtLeast(.sigtab_gate, self.sigtab_gate);
-        if (self.q4_row_inv > 0) try t.requireAtLeast(.q4_row_inv, self.q4_row_inv);
+        if (self.q4_row_inv > 0) try t.requireCombinedAtLeast(.q4_row_inv, .affine_small_m, self.q4_row_inv);
     }
 };
 

@@ -28,6 +28,12 @@ pub const AffineLinear = struct {
     group_size: u16,
 };
 
+/// Tagged embedding table representation so packed U32 MLX affine weights can never be read as BF16.
+pub const EmbedTokens = union(enum) {
+    bf16: qs.Tensor,
+    affine: AffineLinear,
+};
+
 pub const LinearTensor = union(enum) {
     bf16: qs.Tensor,
     hint8: struct { w_q: qs.Tensor, w_s: qs.Tensor },
@@ -228,10 +234,9 @@ pub const LoadedQwen4Weights = struct {
     allocator: Allocator,
     prefix: []const u8,
     active_route: route.ActiveRoute,
-    embed_tokens: qs.Tensor,
-    /// Optional natively quantized MLX affine embedding table (`Q8-G64`, `Q8-G128`, `Q6-G64`, `Q4-G32`),
-    /// gathered directly on GPU via `turbonax_nax_bf16.embed_gather` with zero load-time BF16 dequant.
-    embed_tokens_affine: ?AffineLinear = null,
+    /// Token embedding table: plain BF16 (`qs.Tensor`) or natively quantized MLX affine
+    /// (`Q8-G64`, `Q8-G128`, `Q6-G64`, `Q4-G32`), gathered directly on GPU via `embed_gather`.
+    embed_tokens: EmbedTokens,
     lm_head: LinearTensor,
     lm_head_q2: ?LmHeadQ2 = null,
     final_mixer: HcTensorBlock,
@@ -2146,11 +2151,6 @@ pub fn loadModelWeightsWithQuant(
     return loadModelWeightsWithSink(allocator, &sink, idx, cfg, active_route, quant_map);
 }
 
-const LoadedEmbedTokens = struct {
-    bf16: qs.Tensor,
-    affine: ?AffineLinear = null,
-};
-
 /// Loads `embed_tokens`:
 ///   - `BF16`: zero-copy direct stream into arena
 ///   - `F16`: stream + in-place `f16 -> bf16` coercion
@@ -2168,7 +2168,7 @@ fn loadEmbedTokens(
     default_affine: config.AffineQuant,
     count_out: *u32,
     bytes_out: *u64,
-) LoadModelError!LoadedEmbedTokens {
+) LoadModelError!EmbedTokens {
     var eb: [320]u8 = undefined;
     var wb: [320]u8 = undefined;
     const embed_base = std.fmt.bufPrint(&eb, "{s}.embed_tokens", .{prefix}) catch return error.MissingRequiredWeight;
@@ -2268,16 +2268,13 @@ fn loadEmbedTokens(
         bytes_out.* += w.nbytes() + s.nbytes() + b.nbytes();
         coerceF16ToBf16InPlace(&s);
         coerceF16ToBf16InPlace(&b);
-        return .{
-            .bf16 = w,
-            .affine = .{
-                .w_q = w,
-                .scales = s,
-                .biases = b,
-                .bits = @intCast(spec.bits),
-                .group_size = @intCast(spec.group_size),
-            },
-        };
+        return .{ .affine = .{
+            .w_q = w,
+            .scales = s,
+            .biases = b,
+            .bits = @intCast(spec.bits),
+            .group_size = @intCast(spec.group_size),
+        } };
     }
 
     if (!spec.isQ4G64()) {
@@ -2594,8 +2591,7 @@ fn loadModelWeightsWithSink(
         .allocator = allocator,
         .prefix = prefix,
         .active_route = active_route,
-        .embed_tokens = embed_loaded.bf16,
-        .embed_tokens_affine = embed_loaded.affine,
+        .embed_tokens = embed_loaded,
         .lm_head = lm_head,
         .lm_head_q2 = lm_head_q2_opt,
         .final_mixer = final_mixer,

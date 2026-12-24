@@ -599,7 +599,7 @@ pub const FastWeightCaps = struct {
             .coop_moe = weights.layers.len > 0,
             .transient_hint4l_unpack = false,
             .nax_qsa = supports_nax,
-            .affine_embed = weights.embed_tokens_affine != null,
+            .affine_embed = weights.embed_tokens == .affine,
         };
         for (weights.layers) |lw| {
             const hc_ok = lw.hc_attn.down == .hint8 and lw.hc_attn.up == .hint8 and
@@ -3050,28 +3050,31 @@ pub fn prepareForwardStepTree(
     const sc = try step_scratch_plan.allocTensors(scratch);
 
     // Populate initial HC stream from `embed_tokens` on host when host tokens are provided
-    // (or stage token IDs into `embed_tok_u32` for GPU `turbonax_nax_bf16.embed_gather` when `embed_tokens_affine` is active).
+    // (or stage token IDs into `embed_tok_u32` for GPU `turbonax_nax_bf16.embed_gather` when `.affine`).
     // When `device_ids_opt` is set, `encodeForwardStepIntoEncoder` gathers directly on GPU.
     if (device_ids_opt == null) {
         const tokens = eff_tokens_opt orelse return error.InvalidShape;
         const v_u: usize = @intCast(vocab);
-        if (weights.embed_tokens_affine != null) {
-            const dst_toks = sc.embed_tok_u32.?.hostSlice(u32).?;
-            for (tokens, 0..) |raw_tok, r| {
-                dst_toks[r] = @intCast(raw_tok % v_u);
-            }
-        } else {
-            const emb_s = weights.embed_tokens.hostSlice(u16).?;
-            const ha_s = sc.h_a.hostSlice(u16).?;
-            const h_u: usize = @intCast(h_u32);
-            for (tokens, 0..) |raw_tok, r| {
-                const tid: usize = @intCast(raw_tok % v_u);
-                const src_row = emb_s[tid * h_u .. (tid + 1) * h_u];
-                for (0..hc_u32) |si| {
-                    const dst_off = (r * hc_u32 + si) * h_u;
-                    @memcpy(ha_s[dst_off .. dst_off + h_u], src_row);
+        switch (weights.embed_tokens) {
+            .affine => {
+                const dst_toks = sc.embed_tok_u32.?.hostSlice(u32).?;
+                for (tokens, 0..) |raw_tok, r| {
+                    dst_toks[r] = @intCast(raw_tok % v_u);
                 }
-            }
+            },
+            .bf16 => |emb_t| {
+                const emb_s = emb_t.hostSlice(u16).?;
+                const ha_s = sc.h_a.hostSlice(u16).?;
+                const h_u: usize = @intCast(h_u32);
+                for (tokens, 0..) |raw_tok, r| {
+                    const tid: usize = @intCast(raw_tok % v_u);
+                    const src_row = emb_s[tid * h_u .. (tid + 1) * h_u];
+                    for (0..hc_u32) |si| {
+                        const dst_off = (r * hc_u32 + si) * h_u;
+                        @memcpy(ha_s[dst_off .. dst_off + h_u], src_row);
+                    }
+                }
+            },
         }
     }
 
@@ -3470,11 +3473,11 @@ pub fn encodeForwardStepIntoEncoder(
     const logits_bf16 = sc.logits_bf16;
 
     // GPU embedding gather + HC stream replication when token IDs were produced on GPU in this CB
-    // OR when `weights.embed_tokens_affine` is active (`turbonax_nax_bf16.embed_gather`).
+    // OR when `weights.embed_tokens` is `.affine` (`turbonax_nax_bf16.embed_gather`).
     if (prep.device_ids_opt) |dev_in| {
         try linear_dispatch.encodeEmbedTakeTile(dev, pcache, enc, weights, dev_in.ids_i32, h_a, hc_u32, mixed);
         enc.memoryBarrierBuffers();
-    } else if (weights.embed_tokens_affine != null) {
+    } else if (weights.embed_tokens == .affine) {
         try linear_dispatch.encodeEmbedTakeTile(dev, pcache, enc, weights, sc.embed_tok_u32.?, h_a, hc_u32, mixed);
         enc.memoryBarrierBuffers();
     }
@@ -4478,7 +4481,9 @@ pub fn encodeForwardStepIntoEncoder(
                     enc.memoryBarrierBuffers();
                     var out_cache: linear_dispatch.ActCache = .{};
                     try linear_dispatch.encodeLinear(dev, pcache, enc, gdn_gated_t, g.out_proj, br_out, &out_cache, lin_sc_gdn);
-                    if (active_route == .oq4e and (g.out_proj == .q4_g64 or g.out_proj == .affine) and m_u32 <= 16) telemetry.record(.q4_row_inv);
+                    if (active_route == .oq4e and m_u32 <= 16) {
+                        if (g.out_proj == .q4_g64) telemetry.record(.q4_row_inv) else if (g.out_proj == .affine) telemetry.record(.affine_small_m);
+                    }
                 }
                 enc.memoryBarrierBuffers();
                 }
@@ -4835,7 +4840,9 @@ pub fn encodeForwardStepIntoEncoder(
                     enc.memoryBarrierBuffers();
                     var o_cache: linear_dispatch.ActCache = .{};
                     try linear_dispatch.encodeLinear(dev, pcache, enc, attn_gated_t, f.o_proj, br_out, &o_cache, lin_sc_attn);
-                    if (active_route == .oq4e and (f.o_proj == .q4_g64 or f.o_proj == .affine) and m_u32 <= 16) telemetry.record(.q4_row_inv);
+                    if (active_route == .oq4e and m_u32 <= 16) {
+                        if (f.o_proj == .q4_g64) telemetry.record(.q4_row_inv) else if (f.o_proj == .affine) telemetry.record(.affine_small_m);
+                    }
                 }
                 enc.memoryBarrierBuffers();
                 full_idx += 1;
@@ -5378,7 +5385,9 @@ pub fn encodeForwardStepIntoEncoder(
                     enc.memoryBarrierBuffers();
                     var o_cache: linear_dispatch.ActCache = .{};
                     try linear_dispatch.encodeLinear(dev, pcache, enc, attn_gated_t, f.o_proj, br_out, &o_cache, lin_sc_attn);
-                    if ((f.o_proj == .q4_g64 or f.o_proj == .affine) and m_u32 <= 16) telemetry.record(.q4_row_inv);
+                    if (m_u32 <= 16) {
+                        if (f.o_proj == .q4_g64) telemetry.record(.q4_row_inv) else if (f.o_proj == .affine) telemetry.record(.affine_small_m);
+                    }
                 } else {
                     const attn_sig_g_t = attn_sig_g.?;
                     try qs.ops.sigmoid(dev, pcache, enc, gate_2d, attn_sig_g_t, .mlx);

@@ -584,7 +584,7 @@ fn buildSyntheticWeights(
         .allocator = allocator,
         .prefix = "model.language_model",
         .active_route = v.active_route,
-        .embed_tokens = try arena.allocTensor(&.{ VOCAB, H }, .bfloat16),
+        .embed_tokens = .{ .bf16 = try arena.allocTensor(&.{ VOCAB, H }, .bfloat16) },
         .lm_head = try makeLin(arena, v.active_route, VOCAB, H),
         .final_mixer = final_mixer,
         .layers = layers,

@@ -52,8 +52,8 @@ pub const LinearScratch = struct {
 };
 
 /// Single-owner GPU token embedding gather (`[M] -> [M, H] BF16`), supporting both plain BF16
-/// `embed_tokens` and natively quantized MLX affine `embed_tokens_affine` (`Q8-G64`, `Q8-G128`,
-/// `Q6-G64`, `Q4-G32`) via `turbonax_nax_bf16.embed_gather` with zero load-time dequantization.
+/// and natively quantized MLX affine `embed_tokens` (`Q8-G64`, `Q8-G128`, `Q6-G64`, `Q4-G32`)
+/// via `turbonax_nax_bf16.embed_gather` with zero load-time dequantization.
 pub fn encodeEmbedTake(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -62,44 +62,9 @@ pub fn encodeEmbedTake(
     tok_ids: qs.Tensor,
     out_2d: qs.Tensor,
 ) DispatchError!void {
-    if (weights.embed_tokens_affine) |af| {
-        const fmt: turbonax_nax_bf16.AffineFormat = .{ .bits = af.bits, .group_size = af.group_size };
-        _ = try turbonax_nax_bf16.embed_gather.encodeAffineEmbedGather(
-            &dev,
-            cache,
-            enc,
-            fmt,
-            tok_ids,
-            af.w_q,
-            af.scales,
-            af.biases,
-            out_2d,
-        );
-    } else {
-        try qs.ops.embedTake(dev, cache, enc, weights.embed_tokens, tok_ids, out_2d);
-    }
-}
-
-/// Single-owner GPU token embedding gather + HC stream replication (`[M] -> [M, HC, H] BF16`).
-/// When `weights.embed_tokens_affine` is active, gathers into `tmp_2d [M, H]` and broadcasts
-/// into `out_3d [M, HC, H]` via zero-copy strided copy (or gathers directly when `hc_cnt == 1`).
-pub fn encodeEmbedTakeTile(
-    dev: qs.Device,
-    cache: *qs.PipelineCache,
-    enc: *qs.Encoder,
-    weights: *const model_weights.LoadedQwen4Weights,
-    tok_ids: qs.Tensor,
-    out_3d: qs.Tensor,
-    hc_cnt: u32,
-    tmp_2d: ?qs.Tensor,
-) DispatchError!void {
-    if (weights.embed_tokens_affine) |af| {
-        const m: i32 = tok_ids.shape[0];
-        const h: i32 = out_3d.shape[2];
-        const fmt: turbonax_nax_bf16.AffineFormat = .{ .bits = af.bits, .group_size = af.group_size };
-        if (hc_cnt == 1) {
-            var out_2d = try qs.Tensor.initContiguous(out_3d.mtlBuf(), out_3d.byteOffset(), out_3d.hostPtr(), &.{ m, h }, .bfloat16);
-            out_2d.owner = out_3d.owner;
+    switch (weights.embed_tokens) {
+        .affine => |af| {
+            const fmt: turbonax_nax_bf16.AffineFormat = .{ .bits = af.bits, .group_size = af.group_size };
             _ = try turbonax_nax_bf16.embed_gather.encodeAffineEmbedGather(
                 &dev,
                 cache,
@@ -111,28 +76,69 @@ pub fn encodeEmbedTakeTile(
                 af.biases,
                 out_2d,
             );
-            return;
-        }
-        const g_out = tmp_2d orelse return error.MissingActScratch;
-        _ = try turbonax_nax_bf16.embed_gather.encodeAffineEmbedGather(
-            &dev,
-            cache,
-            enc,
-            fmt,
-            tok_ids,
-            af.w_q,
-            af.scales,
-            af.biases,
-            g_out,
-        );
-        enc.memoryBarrierBuffers();
-        var bcast = g_out;
-        bcast.ndim = 3;
-        bcast.shape = .{ m, @intCast(hc_cnt), h, 0, 0, 0, 0, 0 };
-        bcast.strides = .{ @as(i64, h), 0, 1, 0, 0, 0, 0, 0 };
-        try qs.ops.copyStrided(dev, cache, enc, bcast, out_3d);
-    } else {
-        try qs.ops.embedTakeTile(dev, cache, enc, weights.embed_tokens, tok_ids, out_3d, hc_cnt);
+        },
+        .bf16 => |emb| {
+            try qs.ops.embedTake(dev, cache, enc, emb, tok_ids, out_2d);
+        },
+    }
+}
+
+/// Single-owner GPU token embedding gather + HC stream replication (`[M] -> [M, HC, H] BF16`).
+/// When `weights.embed_tokens` is `.affine`, gathers into `tmp_2d [M, H]` and broadcasts
+/// into `out_3d [M, HC, H]` via zero-copy strided copy (or gathers directly when `hc_cnt == 1`).
+pub fn encodeEmbedTakeTile(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    weights: *const model_weights.LoadedQwen4Weights,
+    tok_ids: qs.Tensor,
+    out_3d: qs.Tensor,
+    hc_cnt: u32,
+    tmp_2d: ?qs.Tensor,
+) DispatchError!void {
+    switch (weights.embed_tokens) {
+        .affine => |af| {
+            const m: i32 = tok_ids.shape[0];
+            const h: i32 = out_3d.shape[2];
+            const fmt: turbonax_nax_bf16.AffineFormat = .{ .bits = af.bits, .group_size = af.group_size };
+            if (hc_cnt == 1) {
+                var out_2d = try qs.Tensor.initContiguous(out_3d.mtlBuf(), out_3d.byteOffset(), out_3d.hostPtr(), &.{ m, h }, .bfloat16);
+                out_2d.owner = out_3d.owner;
+                _ = try turbonax_nax_bf16.embed_gather.encodeAffineEmbedGather(
+                    &dev,
+                    cache,
+                    enc,
+                    fmt,
+                    tok_ids,
+                    af.w_q,
+                    af.scales,
+                    af.biases,
+                    out_2d,
+                );
+                return;
+            }
+            const g_out = tmp_2d orelse return error.MissingActScratch;
+            _ = try turbonax_nax_bf16.embed_gather.encodeAffineEmbedGather(
+                &dev,
+                cache,
+                enc,
+                fmt,
+                tok_ids,
+                af.w_q,
+                af.scales,
+                af.biases,
+                g_out,
+            );
+            enc.memoryBarrierBuffers();
+            var bcast = g_out;
+            bcast.ndim = 3;
+            bcast.shape = .{ m, @intCast(hc_cnt), h, 0, 0, 0, 0, 0 };
+            bcast.strides = .{ @as(i64, h), 0, 1, 0, 0, 0, 0, 0 };
+            try qs.ops.copyStrided(dev, cache, enc, bcast, out_3d);
+        },
+        .bf16 => |emb| {
+            try qs.ops.embedTakeTile(dev, cache, enc, emb, tok_ids, out_3d, hc_cnt);
+        },
     }
 }
 
