@@ -29,6 +29,8 @@ const RECIPE_SPECS = [_]struct {
     .{ .stem = "apple10-m5-ultra-512", .path = "recipes/metal/apple10-m5-ultra-512.yaml", .parent = "apple10", .expected_route = null, .expected_prefill_chunk = 18432 },
     .{ .stem = "apple10@hint8", .path = "recipes/metal/apple10@hint8.yaml", .parent = "apple10", .expected_route = "hint8", .expected_prefill_chunk = null },
     .{ .stem = "apple10@oq4e", .path = "recipes/metal/apple10@oq4e.yaml", .parent = "apple10", .expected_route = "oq4e", .expected_prefill_chunk = null },
+    .{ .stem = "apple10-m5-ultra-512@hint8", .path = "recipes/metal/apple10-m5-ultra-512@hint8.yaml", .parent = "apple10@hint8", .expected_route = "hint8", .expected_prefill_chunk = 18432 },
+    .{ .stem = "apple10-m5-ultra-512@oq4e", .path = "recipes/metal/apple10-m5-ultra-512@oq4e.yaml", .parent = "apple10@oq4e", .expected_route = "oq4e", .expected_prefill_chunk = 18432 },
 };
 
 const FORBIDDEN_TOKENS = [_][]const u8{
@@ -65,8 +67,8 @@ fn validateRecipeBytes(
         {
             return error.ChildViolatesParent;
         }
-        // Every child of apple10 must repeat gpu_family: apple10 and required NAX features.
-        if (std.mem.eql(u8, par, "apple10")) {
+        // Every child of apple10 (or apple10@*) must repeat gpu_family: apple10 and required NAX features.
+        if (std.mem.startsWith(u8, par, "apple10")) {
             if (std.mem.indexOf(u8, bytes, "gpu_family: apple10") == null or
                 std.mem.indexOf(u8, bytes, "nax_int8") == null or
                 std.mem.indexOf(u8, bytes, "nax_bf16") == null)
@@ -102,7 +104,7 @@ fn validateRecipeBytes(
     }
 }
 
-test "recipe_contract: all 5 Metal schema-2 recipes pass inheritance, feature, and route checks" {
+test "recipe_contract: all 7 Metal schema-2 recipes pass inheritance, feature, and route checks" {
     const io = std.Io.Threaded.global_single_threaded.io();
     const cwd = std.Io.Dir.cwd();
     for (RECIPE_SPECS) |spec| {
@@ -162,8 +164,8 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
     var set = try qd.recipes.loadRecipes(testing.allocator, io, &.{"recipes"}, "serve", &conflict);
     defer set.deinit(testing.allocator);
 
-    // Exact 5 Metal recipes sealed with zero skipped entries and zero conflicts.
-    try testing.expectEqual(@as(usize, 5), set.recipes.len);
+    // Exact 7 Metal recipes sealed with zero skipped entries and zero conflicts.
+    try testing.expectEqual(@as(usize, 7), set.recipes.len);
     try testing.expectEqual(@as(usize, 0), set.skipped.len);
 
     // 1. M5 Ultra 512 GiB (apple10 + metal4 + nax_int8 + nax_bf16 + simdgroup_matrix):
@@ -191,24 +193,57 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
         try testing.expectEqualStrings("metal/apple10-m5-ultra-512", set.recipes[sel.chain[2]].name);
     }
 
-    // Variant `hint8`: default -> apple10 -> apple10@hint8
+    // Variant `hint8` on M5 Ultra 512 GiB selects `apple10-m5-ultra-512@hint8` (`prefill_chunk: 18432` + `route: hint8`)!
     {
         var diag: qd.recipes.SelectDiagnostic = .{};
         var sel = try qd.recipes.selectChain(testing.allocator, &set, &m5_ultra, "metal", null, "hint8", &diag);
         defer sel.deinit(testing.allocator);
-        try testing.expectEqual(@as(usize, 3), sel.chain.len);
+        try testing.expectEqual(@as(usize, 4), sel.chain.len);
         try testing.expectEqualStrings("metal/apple10@hint8", set.recipes[sel.chain[2]].name);
-        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[2]].payload_raw, "route: hint8") != null);
+        try testing.expectEqualStrings("metal/apple10-m5-ultra-512@hint8", set.recipes[sel.chain[3]].name);
+        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[3]].payload_raw, "prefill_chunk: 18432") != null);
+        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[3]].payload_raw, "route: hint8") != null);
     }
 
-    // Variant `oq4e`: default -> apple10 -> apple10@oq4e
+    // Variant `oq4e` on M5 Ultra 512 GiB selects `apple10-m5-ultra-512@oq4e` (`prefill_chunk: 18432` + `route: oq4e`)!
     {
         var diag: qd.recipes.SelectDiagnostic = .{};
         var sel = try qd.recipes.selectChain(testing.allocator, &set, &m5_ultra, "metal", null, "oq4e", &diag);
         defer sel.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 4), sel.chain.len);
+        try testing.expectEqualStrings("metal/apple10@oq4e", set.recipes[sel.chain[2]].name);
+        try testing.expectEqualStrings("metal/apple10-m5-ultra-512@oq4e", set.recipes[sel.chain[3]].name);
+        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[3]].payload_raw, "prefill_chunk: 18432") != null);
+        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[3]].payload_raw, "route: oq4e") != null);
+    }
+
+    // 1b. Non-512 Apple10 (M5 Max 128 GiB): variants resolve to `apple10@hint8` / `apple10@oq4e`.
+    var m5_max = try qd.testProfile(testing.allocator, .{
+        .vendor = qd.Vendor.apple,
+        .os = qd.Os.macos,
+        .arch = qd.Arch.arm64,
+        .gpu_family = "apple10",
+        .vram_gb = 128,
+        .total_memory_bytes = @as(u64, 128) * 1024 * 1024 * 1024,
+        .unified_memory = true,
+        .endpoints = &[_][]const u8{"metal"},
+        .features = &[_][]const u8{ "metal4", "nax_int8", "nax_bf16", "simdgroup_matrix" },
+    }, .metal);
+    defer m5_max.deinit(testing.allocator);
+
+    {
+        var diag: qd.recipes.SelectDiagnostic = .{};
+        var sel = try qd.recipes.selectChain(testing.allocator, &set, &m5_max, "metal", null, "hint8", &diag);
+        defer sel.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 3), sel.chain.len);
+        try testing.expectEqualStrings("metal/apple10@hint8", set.recipes[sel.chain[2]].name);
+    }
+    {
+        var diag: qd.recipes.SelectDiagnostic = .{};
+        var sel = try qd.recipes.selectChain(testing.allocator, &set, &m5_max, "metal", null, "oq4e", &diag);
+        defer sel.deinit(testing.allocator);
         try testing.expectEqual(@as(usize, 3), sel.chain.len);
         try testing.expectEqualStrings("metal/apple10@oq4e", set.recipes[sel.chain[2]].name);
-        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[2]].payload_raw, "route: oq4e") != null);
     }
 
     // 2. Non-Apple10 Apple Silicon (M3 Max 64 GiB, no NAX):

@@ -32,9 +32,11 @@ Recipes are purely declarative serving manifests (`target:` predicates + `serve:
 ```
 recipes/metal/default.yaml                      (Apple Silicon base: context=16384, max_concurrent=1; route=auto)
  └── recipes/metal/apple10.yaml                 (extends: default — M5 Metal 4 NAX: context=32768)
-      ├── recipes/metal/apple10-m5-ultra-512.yaml  (extends: apple10 — M5 Ultra 512 GiB, prefill_chunk: 18432)
-      ├── recipes/metal/apple10@hint8.yaml         (extends: apple10 — --variant hint8, pins route: hint8)
-      └── recipes/metal/apple10@oq4e.yaml          (extends: apple10 — --variant oq4e, pins route: oq4e)
+      ├── recipes/metal/apple10-m5-ultra-512.yaml         (extends: apple10 — M5 Ultra 512 GiB, prefill_chunk: 18432)
+      ├── recipes/metal/apple10@hint8.yaml                (extends: apple10 — --variant hint8, pins route: hint8)
+      │    └── recipes/metal/apple10-m5-ultra-512@hint8.yaml (extends: apple10@hint8 — M5 Ultra 512: prefill_chunk=18432 + route=hint8)
+      └── recipes/metal/apple10@oq4e.yaml                 (extends: apple10 — --variant oq4e, pins route: oq4e)
+           └── recipes/metal/apple10-m5-ultra-512@oq4e.yaml  (extends: apple10@oq4e — M5 Ultra 512: prefill_chunk=18432 + route=oq4e)
 ```
 
 ### Engine Options (`serve.engine_options` / `--engine-options`)

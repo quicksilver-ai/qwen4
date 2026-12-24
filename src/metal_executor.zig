@@ -1074,9 +1074,10 @@ pub const MetalExecutor = struct {
         else
             "off";
         std.debug.print(
-            "qwen4[route_audit]: route={s} trunk_moe={s} mtp_moe={s} dflash2={s} lm_head={s} q2_lm_head={s} fallback_debug={s} rt_jit={d}\n",
+            "qwen4[route_audit]: route={s} prefill_chunk={d} trunk_moe={s} mtp_moe={s} dflash2={s} lm_head={s} q2_lm_head={s} fallback_debug={s} rt_jit={d}\n",
             .{
                 @tagName(active_route),
+                resolved_chunk,
                 trunk_moe_tag,
                 mtp_moe_tag,
                 df2_tag,
