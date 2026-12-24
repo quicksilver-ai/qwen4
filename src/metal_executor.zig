@@ -523,6 +523,7 @@ fn linearOutDim(lin: model_weights.LinearTensor) u32 {
         .bf16 => |w| @intCast(w.shape[0]),
         .hint8 => |h8| @intCast(h8.w_q.shape[0]),
         .q4_g64 => |q4| @intCast(q4.w_q.shape[0]),
+        .affine => |af| @intCast(af.w_q.shape[0]),
     };
 }
 
@@ -843,6 +844,7 @@ pub const MetalExecutor = struct {
                     .bf16 => |w| @intCast(w.shape[1]),
                     .hint8 => |h8| @intCast(h8.w_q.shape[1]),
                     .q4_g64 => |q4| @intCast(q4.w_q.shape[1] * 8),
+                    .affine => |af| @intCast(af.scales.shape[1] * @as(i32, af.group_size)),
                 };
             }
             switch (lw.attn) {

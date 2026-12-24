@@ -116,13 +116,27 @@ test "routes/oq4e: validates oQ4e BF16 affine pack, binds BF16/sigtab/row-inv KG
     try testing.expectEqualStrings("nax_prefill_bf16_dk256_wn2", l3_pre.attn_or_gdn_graph);
     try testing.expectEqualStrings("nax_bf16_sigtab_strided_sigmoid_gate_mul_bf16", l3_pre.epilogue_graph);
 
+    // Real oQ4e packs mix Q4-G64, Q4-G32, Q6-G64, Q8-G64, and Q8-G128 overrides.
+    for ([_]struct { b: u32, gs: u32 }{
+        .{ .b = 4, .gs = 32 },
+        .{ .b = 6, .gs = 64 },
+        .{ .b = 8, .gs = 64 },
+        .{ .b = 8, .gs = 128 },
+    }) |ok_spec| {
+        var ok_cfg = cfg;
+        ok_cfg.affine.bits = ok_spec.b;
+        ok_cfg.affine.group_size = ok_spec.gs;
+        const ok_sum = try qwen4.routes.oq4e.validateAndSummarize(ok_cfg, 16384, 0);
+        try testing.expectEqual(qwen4.route.ActiveRoute.oq4e, ok_sum.active_route);
+    }
+
     // Fail-closed refusals
     try testing.expectError(error.RoutePackMismatch, qwen4.routes.oq4e.validateAndSummarize(makeHint8Config(), 16384, 0));
     var bad_bits = cfg;
     bad_bits.affine.bits = 3;
     try testing.expectError(error.UnsupportedQuantBits, qwen4.routes.oq4e.validateAndSummarize(bad_bits, 16384, 0));
     var bad_gs = cfg;
-    bad_gs.affine.group_size = 32;
+    bad_gs.affine.group_size = 16;
     try testing.expectError(error.UnsupportedGroupSize, qwen4.routes.oq4e.validateAndSummarize(bad_gs, 16384, 0));
     try testing.expectError(error.MemoryBudgetExceeded, qwen4.routes.oq4e.validateAndSummarize(cfg, 16384, 1024));
 }

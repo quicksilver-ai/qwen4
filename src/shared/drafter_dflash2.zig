@@ -1244,7 +1244,7 @@ pub fn encodeDraftHiddenWithQ4Mode(
     else
         null;
 
-    try qs.ops.embedTakeTile(dev, pcache, enc, weights.embed_tokens, try viewAs(draft_ids_gpu, &.{m}, .int32), try viewAs(x_cur, &.{ m, 1, h }, .bfloat16), 1);
+    try linear_dispatch.encodeEmbedTakeTile(dev, pcache, enc, weights, try viewAs(draft_ids_gpu, &.{m}, .int32), try viewAs(x_cur, &.{ m, 1, h }, .bfloat16), 1, null);
     enc.memoryBarrierBuffers();
 
     // 2. Run 5 DFlash2 sliding-window GQA + DynConv + SwiGLU layers.

@@ -712,9 +712,8 @@ const Qwen4EngineRuntime = struct {
         } else if (has_top_p) {
             std.mem.sort(SamplerCand, scratch.cands.items, {}, candBetter);
         } else {
-            // min_p only: order does not change multinomial distribution, but sort only when small?
-            // Keep ascending token order (already in ascending `i` order from the scan!) for exact
-            // streaming CDF matching without sorting at all.
+            // min_p only: ascending token order from the scan preserves the exact multinomial
+            // distribution without sorting.
             if (full_total_w <= 0.0) return best_i;
             const target = rng.random().float(f64) * full_total_w;
             var acc: f64 = 0.0;

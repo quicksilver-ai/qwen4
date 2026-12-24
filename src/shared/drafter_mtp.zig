@@ -310,7 +310,7 @@ fn encodeMtpInputMix(
     pcache: *qs.PipelineCache,
     enc: *qs.Encoder,
     scratch: *ScratchCursor,
-    embed_tokens: qs.Tensor,
+    weights: *const model_weights.LoadedQwen4Weights,
     mtp_w: *const model_weights.MtpTensorBlock,
     cfg: config.Config,
     stream_prev: qs.Tensor, // [m, hc * h] bf16
@@ -329,17 +329,22 @@ fn encodeMtpInputMix(
     const ep = try scratch.allocTensor(&.{ m, h }, .bfloat16);
     const hn = try scratch.allocTensor(&.{ m, kh }, .bfloat16);
 
-    try qs.ops.embedTake(dev, pcache, enc, embed_tokens, tok_ids_host, emb_raw);
+    try linear_dispatch.encodeEmbedTake(dev, pcache, enc, weights, tok_ids_host, emb_raw);
     enc.memoryBarrierBuffers();
 
     try qs.ops.rmsNorm(dev, pcache, enc, emb_raw, mtp_w.pre_norm_emb, en, cfg.rms_norm_eps, .fast_lossless);
     try qs.ops.rmsNorm(dev, pcache, enc, try viewAs(stream_prev, &.{ m, kh }, .bfloat16), mtp_w.pre_norm_hid, hn, cfg.rms_norm_eps, .fast_lossless);
     enc.memoryBarrierBuffers();
 
+    const mtp_splitk: ?qs.Tensor = if (weights.active_route == .oq4e)
+        try scratch.allocTensor(&.{ 2 * 1024 * 1024 }, .float32)
+    else
+        null;
     const lin_sc_h: linear_dispatch.LinearScratch = .{
         .rot_bf16 = try scratch.allocTensor(&.{ m, h }, .bfloat16),
         .quant_i8 = try scratch.allocTensor(&.{ m, h }, .int8),
         .quant_s = try scratch.allocTensor(&.{ n_blks_h, m }, .float32),
+        .affine_splitk_scratch = mtp_splitk,
     };
     var emb_cache: linear_dispatch.ActCache = .{};
     var hid_cache: linear_dispatch.ActCache = .{};
@@ -351,6 +356,7 @@ fn encodeMtpInputMix(
             .rot_bf16 = try scratch.allocTensor(&.{ m, kh }, .bfloat16),
             .quant_i8 = try scratch.allocTensor(&.{ m, kh }, .int8),
             .quant_s = try scratch.allocTensor(&.{ n_blks_kh, m }, .float32),
+            .affine_splitk_scratch = mtp_splitk,
         };
         // Disjoint inputs (`en` vs `hn`), outputs (`ep` vs `hp_flat`), and scratch -> run concurrently!
         try linear_dispatch.encodeLinear(dev, pcache, enc, en, mtp_w.fc_emb, ep, &emb_cache, lin_sc_h);
@@ -369,6 +375,7 @@ fn encodeMtpInputMix(
             .rot_bf16 = try scratch.allocTensor(&.{ m_hc, h }, .bfloat16),
             .quant_i8 = try scratch.allocTensor(&.{ m_hc, h }, .int8),
             .quant_s = try scratch.allocTensor(&.{ n_blks_h, m_hc }, .float32),
+            .affine_splitk_scratch = mtp_splitk,
         };
         // Disjoint inputs (`en` vs `hn`), outputs (`ep` vs `hp`), and scratch -> run concurrently!
         try linear_dispatch.encodeLinear(dev, pcache, enc, en, mtp_w.fc_emb, ep, &emb_cache, lin_sc_h);
@@ -482,7 +489,7 @@ pub fn encodeMtpObservePairs(
     if (@as(i64, abs_pos_offset) != expect_pos) return error.MtpPositionGap;
 
     const h_cur = try scratch.allocTensor(&.{ s_i32, hc, h }, .bfloat16);
-    try encodeMtpInputMix(dev, pcache, enc, scratch, weights.embed_tokens, mtp_w, cfg, stream_prev, tok_ids_host, h_cur);
+    try encodeMtpInputMix(dev, pcache, enc, scratch, weights, mtp_w, cfg, stream_prev, tok_ids_host, h_cur);
 
     const mixed = try scratch.allocTensor(&.{ s_i32, h }, .bfloat16);
     const hc_sc = try allocHcScratch(scratch, s_i32, hc, h, lr, ones_lr_host, two_s_host);
@@ -797,7 +804,7 @@ pub fn encodeMtpDraftChain(
 
         var h_cur = try scratch.allocTensor(&.{ 1, hc, h }, .bfloat16);
         var h_nxt = try scratch.allocTensor(&.{ 1, hc, h }, .bfloat16);
-        try encodeMtpInputMix(dev, pcache, enc, scratch, weights.embed_tokens, mtp_w, cfg, stream_in, tok_id_t, h_cur);
+        try encodeMtpInputMix(dev, pcache, enc, scratch, weights, mtp_w, cfg, stream_in, tok_id_t, h_cur);
 
         const mixed = try scratch.allocTensor(&.{ 1, h }, .bfloat16);
         const br_out = try scratch.allocTensor(&.{ 1, h }, .bfloat16);

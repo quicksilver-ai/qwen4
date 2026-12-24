@@ -51,14 +51,15 @@ fn compileOneAir(
     const cwd = std.Io.Dir.cwd();
     try cwd.writeFile(io, .{ .sub_path = msl_path, .data = unit.source });
 
-    const co = qs.math_mode.metalCompileOptions(unit.math_mode, .metal4_0);
+    const unit_std = qs.metal_units.declaredMetalStd(unit.source) orelse .metal4_0;
+    const co = qs.math_mode.metalCompileOptions(unit.math_mode, unit_std);
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(allocator);
-    // Compile at `-O2` targeting Metal 4.0 / macOS 26.2+ (the NAX cooperative tensor load
-    // intrinsics for INT8 QSA require `-mmacosx-version-min=26.2`; runs natively on macOS 26.2+ and 27+).
+    // Compile at `-O2` targeting the unit's declared Metal std (default Metal 4.0 / macOS 26.2+;
+    // NAX cooperative tensor load intrinsics require `-mmacosx-version-min=26.2`; runs natively on 26.2+ and 27+).
     try argv.appendSlice(allocator, &.{
         metal_bin,
-        qs.math_mode.MetalStd.metal4_0.stdFlag(),
+        unit_std.stdFlag(),
         "-mmacosx-version-min=26.2",
         "-O2",
     });
@@ -277,15 +278,23 @@ pub fn main(init: std.process.Init) !void {
         \\
     , .{units.items.len});
 
-    // Emit manifest entries for BOTH Metal 4.0 (0x00040000, macOS 26 / m512-1) and
-    // Metal 4.1 (0x00040001, macOS 27) pointing at the SAME single Metal 4.0 `.metallib`
-    // archive (Metal 4.0 AIR is forward-compatible across Metal 4.x; zero duplicate bytes).
-    const lang_vers = [_]u32{ qs.math_mode.MetalStd.metal4_0.langVer(), (4 << 16) | 1 };
+    // Emit manifest entries matching the exact `lang_ver` queried by `PipelineCache`:
+    // - Cataloged `qs.metal_units` with a declared std (e.g. `qs_mlx_nax_splitk_accum` = `.metal3_2`)
+    //   use `declaredMetalStd(source).langVer()`.
+    // - All other Metal 4.0 units emit BOTH Metal 4.0 (0x00040000, macOS 26 / m512-1) and
+    //   Metal 4.1 (0x00040001, macOS 27) pointing at the SAME single `.metallib` archive.
+    const default_lang_vers = [_]u32{ qs.math_mode.MetalStd.metal4_0.langVer(), (4 << 16) | 1 };
     for (0..num_buckets) |bi| {
         try w.print("const manifest_{d} = [_]Entry{{\n", .{bi});
         for (units.items, unit_bucket.items) |u, ub| {
             if (ub != bi) continue;
-            for (lang_vers) |lv| {
+            var single_lv: [1]u32 = undefined;
+            const unit_lvs: []const u32 = if (qs.metal_units.declaredMetalStd(u.source)) |ds| blk_lv: {
+                if (ds == .metal4_0) break :blk_lv &default_lang_vers;
+                single_lv[0] = ds.langVer();
+                break :blk_lv &single_lv;
+            } else &default_lang_vers;
+            for (unit_lvs) |lv| {
                 try w.writeAll("    .{ .source_sha256 = .{");
                 for (u.sha256, 0..) |b, byte_i| {
                     if (byte_i > 0) try w.writeAll(",");

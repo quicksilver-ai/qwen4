@@ -23,6 +23,7 @@ const turbonax_hc = @import("turbonax_hc");
 const turbonax_gdn = @import("turbonax_gdn");
 const turbonax_quant = @import("turbonax_quant");
 const turbonax_dflash2 = @import("turbonax_dflash2");
+const turbonax_nax_bf16 = @import("turbonax_nax_bf16");
 const qwen4_model = @import("qwen4_model");
 
 const config = @import("../config.zig");
@@ -2100,6 +2101,17 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             }
 
             weights.mtp = null;
+        }
+    }
+
+    // 5. Capture & warm EVERY served `turbonax_nax_bf16` bundle (Q8-G64, Q8-G128, Q6-G64, Q4-G32
+    //    affine matmul + KGDAG embed_gather + splitk_accum) so `routes/oq4e` runs with `rt_jit == 0`.
+    if (filter_route == null or filter_route.? == .oq4e) {
+        for (turbonax_nax_bf16.allServedBundles()) |bundle| {
+            _ = ctx.pipelines.getOrCompileBundle(ctx.dev, bundle) catch |err| {
+                std.debug.print("served_capture: turbonax_nax_bf16 bundle {s} failed: {s}\n", .{ bundle.fn_name_z, @errorName(err) });
+                return err;
+            };
         }
     }
 }

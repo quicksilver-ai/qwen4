@@ -38,13 +38,13 @@ pub fn validateAndSummarize(
         return error.RoutePackMismatch;
     }
     if (cfg.affine.enabled) {
-        if (cfg.affine.bits != 4 and cfg.affine.bits != 8 and cfg.affine.bits != 2) {
+        if (cfg.affine.bits != 4 and cfg.affine.bits != 6 and cfg.affine.bits != 8 and cfg.affine.bits != 2) {
             return error.UnsupportedQuantBits;
         }
-        if (cfg.affine.group_size != 64) {
+        if (cfg.affine.group_size != 32 and cfg.affine.group_size != 64 and cfg.affine.group_size != 128) {
             return error.UnsupportedGroupSize;
         }
-        if (cfg.hidden_size == 0 or (cfg.hidden_size % 64) != 0) {
+        if (cfg.hidden_size == 0 or (cfg.hidden_size % cfg.affine.group_size) != 0) {
             return error.InvalidLayerGeometry;
         }
     } else {

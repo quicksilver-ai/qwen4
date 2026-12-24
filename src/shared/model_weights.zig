@@ -20,10 +20,21 @@ const wval = @import("../routes/weights.zig");
 const ple_hash = @import("ple_hash.zig");
 const quickweights = @import("quickweights.zig");
 
+pub const AffineLinear = struct {
+    w_q: qs.Tensor,
+    scales: qs.Tensor,
+    biases: qs.Tensor,
+    bits: u8,
+    group_size: u16,
+};
+
 pub const LinearTensor = union(enum) {
     bf16: qs.Tensor,
     hint8: struct { w_q: qs.Tensor, w_s: qs.Tensor },
     q4_g64: struct { w_q: qs.Tensor, scales: qs.Tensor, biases: qs.Tensor },
+    /// General MLX affine quantized linear (`Q8-G64`, `Q8-G128`, `Q6-G64`, `Q4-G32`)
+    /// dispatched via `turbonax_nax_bf16.affine_matmul`.
+    affine: AffineLinear,
 };
 
 pub const HcTensorBlock = struct {
@@ -218,6 +229,9 @@ pub const LoadedQwen4Weights = struct {
     prefix: []const u8,
     active_route: route.ActiveRoute,
     embed_tokens: qs.Tensor,
+    /// Optional natively quantized MLX affine embedding table (`Q8-G64`, `Q8-G128`, `Q6-G64`, `Q4-G32`),
+    /// gathered directly on GPU via `turbonax_nax_bf16.embed_gather` with zero load-time BF16 dequant.
+    embed_tokens_affine: ?AffineLinear = null,
     lm_head: LinearTensor,
     lm_head_q2: ?LmHeadQ2 = null,
     final_mixer: HcTensorBlock,
@@ -280,7 +294,16 @@ fn linearInCols(lt: LinearTensor) u32 {
         .bf16 => |w| @intCast(w.shape[1]),
         .hint8 => |h8| @intCast(h8.w_q.shape[1]),
         .q4_g64 => |q4| @intCast(q4.w_q.shape[1] * 8),
+        .affine => |af| @intCast(af.scales.shape[1] * @as(i32, af.group_size)),
     };
+}
+
+fn isSupportedNaxBf16Affine(spec: wval.AffineQuantSpec) bool {
+    if (spec.mode != .affine) return false;
+    return (spec.bits == 8 and spec.group_size == 64) or
+        (spec.bits == 8 and spec.group_size == 128) or
+        (spec.bits == 6 and spec.group_size == 64) or
+        (spec.bits == 4 and spec.group_size == 32);
 }
 
 fn qsDTypeToValTag(dt: qs.DType) LoadModelError!wval.DTypeTag {
@@ -463,6 +486,10 @@ fn scaleLinearInplace(lin: LinearTensor, factor: f32) void {
         .q4_g64 => |q4| {
             scaleTensorInplace(q4.scales, factor);
             scaleTensorInplace(q4.biases, factor);
+        },
+        .affine => |af| {
+            scaleTensorInplace(af.scales, factor);
+            scaleTensorInplace(af.biases, factor);
         },
     }
 }
@@ -753,9 +780,9 @@ pub fn loadLinearTensorWithQuant(
                 return err;
             };
 
-            if (!spec.isQ4G64()) {
+            if (!spec.isQ4G64() and !isSupportedNaxBf16Affine(spec)) {
                 std.debug.print(
-                    "qwen4[weight_validate]: tensor={s} validated as affine bits={d} group_size={d} (K={d}) — awaiting turbonax nax_bf16 kernel support\n",
+                    "qwen4[weight_validate]: tensor={s} validated as affine bits={d} group_size={d} (K={d}) — unsupported affine quant format\n",
                     .{ base, spec.bits, spec.group_size, k_dim },
                 );
                 return error.UnsupportedAffineQuantFormat;
@@ -767,11 +794,20 @@ pub fn loadLinearTensorWithQuant(
             var b = try sink.loadTensor(idx, b_name);
             count_out.* += 3;
             bytes_out.* += w.nbytes() + s.nbytes() + b.nbytes();
-            // Normalize f16 Q4-G64 scales/biases to bf16 in-place so `q4_g64_row_inv` / `gemm_q4_g64`
+            // Normalize f16 scales/biases to bf16 in-place so `q4_g64` and `turbonax_nax_bf16`
             // match bf16 activations without extra GPU memory.
             coerceF16ToBf16InPlace(&s);
             coerceF16ToBf16InPlace(&b);
-            return .{ .q4_g64 = .{ .w_q = w, .scales = s, .biases = b } };
+            if (spec.isQ4G64()) {
+                return .{ .q4_g64 = .{ .w_q = w, .scales = s, .biases = b } };
+            }
+            return .{ .affine = .{
+                .w_q = w,
+                .scales = s,
+                .biases = b,
+                .bits = @intCast(spec.bits),
+                .group_size = @intCast(spec.group_size),
+            } };
         }
     }
 
@@ -887,6 +923,28 @@ pub fn joinLinearPair(
             }
             bytes_out.* += wq.nbytes() + sc.nbytes() + bi.nbytes();
             return .{ .q4_g64 = .{ .w_q = wq, .scales = sc, .biases = bi } };
+        },
+        .affine => |aq| {
+            const bq = b.affine;
+            if (aq.bits != bq.bits or aq.group_size != bq.group_size) return null;
+            if (aq.w_q.shape[1] != bq.w_q.shape[1] or aq.scales.shape[1] != bq.scales.shape[1]) return null;
+            const n1: usize = @intCast(aq.w_q.shape[0]);
+            const n2: usize = @intCast(bq.w_q.shape[0]);
+            const kp: usize = @intCast(aq.w_q.shape[1]);
+            const kg: usize = @intCast(aq.scales.shape[1]);
+            const wq = try sink.allocTensor(&.{ @intCast(n1 + n2), @intCast(kp) }, .uint32);
+            const sc = try sink.allocTensor(&.{ @intCast(n1 + n2), @intCast(kg) }, .bfloat16);
+            const bi = try sink.allocTensor(&.{ @intCast(n1 + n2), @intCast(kg) }, .bfloat16);
+            if (!sink.isPlan()) {
+                @memcpy(wq.hostSlice(u32).?[0 .. n1 * kp], aq.w_q.hostSlice(u32).?);
+                @memcpy(wq.hostSlice(u32).?[n1 * kp .. (n1 + n2) * kp], bq.w_q.hostSlice(u32).?);
+                @memcpy(sc.hostSlice(u16).?[0 .. n1 * kg], aq.scales.hostSlice(u16).?);
+                @memcpy(sc.hostSlice(u16).?[n1 * kg .. (n1 + n2) * kg], bq.scales.hostSlice(u16).?);
+                @memcpy(bi.hostSlice(u16).?[0 .. n1 * kg], aq.biases.hostSlice(u16).?);
+                @memcpy(bi.hostSlice(u16).?[n1 * kg .. (n1 + n2) * kg], bq.biases.hostSlice(u16).?);
+            }
+            bytes_out.* += wq.nbytes() + sc.nbytes() + bi.nbytes();
+            return .{ .affine = .{ .w_q = wq, .scales = sc, .biases = bi, .bits = aq.bits, .group_size = aq.group_size } };
         },
     }
 }
@@ -2088,14 +2146,19 @@ pub fn loadModelWeightsWithQuant(
     return loadModelWeightsWithSink(allocator, &sink, idx, cfg, active_route, quant_map);
 }
 
-/// Loads `embed_tokens` as `[vocab, hidden] BF16`:
+const LoadedEmbedTokens = struct {
+    bf16: qs.Tensor,
+    affine: ?AffineLinear = null,
+};
+
+/// Loads `embed_tokens`:
 ///   - `BF16`: zero-copy direct stream into arena
 ///   - `F16`: stream + in-place `f16 -> bf16` coercion
 ///   - `U32` (+ `embed_tokens.{scales,biases}`): validated fail-closed via `resolveTensorQuant` +
-///     `validateAffineQuant`; 4-bit / 8-bit MLX affine (G32/G64/G128) is streamed and dequantized
-///     into `[vocab, hidden] BF16` at load time, while unsupported affine formats fail closed with
-///     `error.UnsupportedAffineQuantFormat`.
-fn loadEmbedTokensBf16(
+///     `validateAffineQuant`; supported `turbonax_nax_bf16` formats (`Q8-G64`, `Q8-G128`, `Q6-G64`,
+///     `Q4-G32`) stay natively quantized for zero-dequant GPU `embed_gather`; `Q4-G64` falls back
+///     to streaming BF16 dequant; unsupported affine formats fail closed.
+fn loadEmbedTokens(
     allocator: Allocator,
     sink: *WeightSink,
     idx: *const ckpt.CheckpointIndex,
@@ -2105,7 +2168,7 @@ fn loadEmbedTokensBf16(
     default_affine: config.AffineQuant,
     count_out: *u32,
     bytes_out: *u64,
-) LoadModelError!qs.Tensor {
+) LoadModelError!LoadedEmbedTokens {
     var eb: [320]u8 = undefined;
     var wb: [320]u8 = undefined;
     const embed_base = std.fmt.bufPrint(&eb, "{s}.embed_tokens", .{prefix}) catch return error.MissingRequiredWeight;
@@ -2119,11 +2182,10 @@ fn loadEmbedTokensBf16(
         if (emb.dtype != .bfloat16) return error.UnsupportedSafetensorsDType;
         count_out.* += 1;
         bytes_out.* += emb.nbytes();
-        return emb;
+        return .{ .bf16 = emb };
     }
 
-    // MLX affine quantized embedding table (`U32` + `scales` + `biases`) -> validate fail-closed
-    // against pack quant config, then dequantize supported 4-bit/8-bit formats to BF16.
+    // MLX affine quantized embedding table (`U32` + `scales` + `biases`) -> validate fail-closed.
     var sb: [320]u8 = undefined;
     var bb: [320]u8 = undefined;
     const s_name = std.fmt.bufPrint(&sb, "{s}.scales", .{embed_base}) catch return error.MissingRequiredWeight;
@@ -2195,9 +2257,32 @@ fn loadEmbedTokensBf16(
         return err;
     };
 
-    if ((spec.bits != 4 and spec.bits != 8) or (s_dt != .bf16 and s_dt != .f16)) {
+    if (s_dt != .bf16 and s_dt != .f16) return error.ScaleDtypeMismatch;
+
+    // Native zero-dequant GPU `turbonax_nax_bf16.embed_gather` path for Q8-G64, Q8-G128, Q6-G64, Q4-G32.
+    if (isSupportedNaxBf16Affine(spec)) {
+        const w = try sink.loadTensor(idx, w_name);
+        var s = try sink.loadTensor(idx, s_name);
+        var b = try sink.loadTensor(idx, b_name);
+        count_out.* += 3;
+        bytes_out.* += w.nbytes() + s.nbytes() + b.nbytes();
+        coerceF16ToBf16InPlace(&s);
+        coerceF16ToBf16InPlace(&b);
+        return .{
+            .bf16 = w,
+            .affine = .{
+                .w_q = w,
+                .scales = s,
+                .biases = b,
+                .bits = @intCast(spec.bits),
+                .group_size = @intCast(spec.group_size),
+            },
+        };
+    }
+
+    if (!spec.isQ4G64()) {
         std.debug.print(
-            "qwen4[weight_validate]: tensor={s} validated as affine bits={d} group_size={d} (K={d}) — awaiting turbonax nax_bf16 kernel support\n",
+            "qwen4[weight_validate]: tensor={s} validated as affine bits={d} group_size={d} (K={d}) — unsupported affine quant format\n",
             .{ embed_base, spec.bits, spec.group_size, h_u64 },
         );
         return error.UnsupportedAffineQuantFormat;
@@ -2212,7 +2297,7 @@ fn loadEmbedTokensBf16(
     const dst = try sink.allocTensor(&.{ @intCast(vocab_u64), @intCast(h_u64) }, .bfloat16);
     count_out.* += 3;
     bytes_out.* += dst.nbytes();
-    if (sink.isPlan()) return dst;
+    if (sink.isPlan()) return .{ .bf16 = dst };
 
     const io = std.Io.Threaded.global_single_threaded.io();
     const rows_u: usize = @intCast(vocab_u64);
@@ -2256,7 +2341,7 @@ fn loadEmbedTokensBf16(
         }
         r0 += take;
     }
-    return dst;
+    return .{ .bf16 = dst };
 }
 
 fn loadModelWeightsWithSink(
@@ -2328,7 +2413,7 @@ fn loadModelWeightsWithSink(
         if (resolved_cfg.norm_convention == .unknown) resolved_cfg.norm_convention = .delta;
     }
 
-    const embed_tokens = try loadEmbedTokensBf16(allocator, sink, idx, prefix, cfg.hidden_size, quant_map, resolved_cfg.affine, &count, &bytes);
+    const embed_loaded = try loadEmbedTokens(allocator, sink, idx, prefix, cfg.hidden_size, quant_map, resolved_cfg.affine, &count, &bytes);
 
     const lm_head = blk: {
         for ([_][]const u8{ "lm_head", "language_model.lm_head" }) |hbase| {
@@ -2509,7 +2594,8 @@ fn loadModelWeightsWithSink(
         .allocator = allocator,
         .prefix = prefix,
         .active_route = active_route,
-        .embed_tokens = embed_tokens,
+        .embed_tokens = embed_loaded.bf16,
+        .embed_tokens_affine = embed_loaded.affine,
         .lm_head = lm_head,
         .lm_head_q2 = lm_head_q2_opt,
         .final_mixer = final_mixer,

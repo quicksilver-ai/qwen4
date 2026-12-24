@@ -192,6 +192,7 @@ fn linearOutDim(lin: model_weights.LinearTensor) i32 {
         .bf16 => |w| w.shape[0],
         .hint8 => |h8| h8.w_q.shape[0],
         .q4_g64 => |q4| q4.w_q.shape[0],
+        .affine => |af| af.w_q.shape[0],
     };
 }
 
@@ -200,6 +201,7 @@ fn linearInDim(lin: model_weights.LinearTensor) i32 {
         .bf16 => |w| w.shape[1],
         .hint8 => |h8| h8.w_q.shape[1],
         .q4_g64 => |q4| q4.w_q.shape[1] * 8,
+        .affine => |af| af.scales.shape[1] * @as(i32, af.group_size),
     };
 }
 
@@ -569,6 +571,7 @@ pub const FastWeightCaps = struct {
     coop_moe: bool = false,
     transient_hint4l_unpack: bool = false,
     nax_qsa: bool = false,
+    affine_embed: bool = false,
 
     pub const all_fast: FastWeightCaps = .{
         .joined_hc = true,
@@ -579,6 +582,7 @@ pub const FastWeightCaps = struct {
         .coop_moe = true,
         .transient_hint4l_unpack = false,
         .nax_qsa = true,
+        .affine_embed = false,
     };
 
     pub fn fromWeights(weights: *const model_weights.LoadedQwen4Weights, supports_nax: bool) FastWeightCaps {
@@ -595,6 +599,7 @@ pub const FastWeightCaps = struct {
             .coop_moe = weights.layers.len > 0,
             .transient_hint4l_unpack = false,
             .nax_qsa = supports_nax,
+            .affine_embed = weights.embed_tokens_affine != null,
         };
         for (weights.layers) |lw| {
             const hc_ok = lw.hc_attn.down == .hint8 and lw.hc_attn.up == .hint8 and
@@ -788,11 +793,12 @@ fn addLinearScratchInPhase(
     };
 }
 
-fn bindLinearScratch(slots: []const ?qs.Tensor, ids: LinearScratchIds) linear_dispatch.LinearScratch {
+fn bindLinearScratch(slots: []const ?qs.Tensor, ids: LinearScratchIds, splitk_scratch: ?qs.Tensor) linear_dispatch.LinearScratch {
     return .{
         .rot_bf16 = slots[ids.rot],
         .quant_i8 = slots[ids.q],
         .quant_s = slots[ids.s],
+        .affine_splitk_scratch = splitk_scratch,
     };
 }
 
@@ -803,6 +809,8 @@ pub const StepScratchTensors = struct {
     inj: qs.Tensor,
     inj_b: qs.Tensor,
     br_out: qs.Tensor,
+    embed_tok_u32: ?qs.Tensor,
+    affine_splitk_scratch: ?qs.Tensor,
     lin_sc_h: linear_dispatch.LinearScratch,
     lin_sc_kh: linear_dispatch.LinearScratch,
     lin_sc_lr: linear_dispatch.LinearScratch,
@@ -1137,6 +1145,8 @@ pub const StepScratchPlan = struct {
     mtp_qsa_offs: usize,
     mtp_ones_lr: usize,
     mtp_two_s: usize,
+    embed_tok_u32: usize,
+    affine_splitk_scratch: usize,
 
     pub fn allocTensors(self: *const StepScratchPlan, arena: *qs.Arena) qs.Error!StepScratchTensors {
         var slots: [SCRATCH_PLAN_CAP]?qs.Tensor = @splat(null);
@@ -1144,10 +1154,11 @@ pub const StepScratchPlan = struct {
             error.DTypeMismatch, error.RankMismatch, error.ShapeMismatch, error.InvalidAxisPermutation, error.BufferPlanOverflow, error.SlotDisabled => return error.InvalidShape,
             else => |qs_err| return qs_err,
         };
-        const lin_h = bindLinearScratch(&slots, self.lin_h);
-        const lin_kh = bindLinearScratch(&slots, self.lin_kh);
-        const lin_lr = bindLinearScratch(&slots, self.lin_lr);
-        const lin_ple = if (self.lin_ple) |lp| bindLinearScratch(&slots, lp) else lin_h;
+        const splitk_sc = slots[self.affine_splitk_scratch];
+        const lin_h = bindLinearScratch(&slots, self.lin_h, splitk_sc);
+        const lin_kh = bindLinearScratch(&slots, self.lin_kh, splitk_sc);
+        const lin_lr = bindLinearScratch(&slots, self.lin_lr, splitk_sc);
+        const lin_ple = if (self.lin_ple) |lp| bindLinearScratch(&slots, lp, splitk_sc) else lin_h;
         const ones_lr = slots[self.hc_ones_lr];
         const two_s = slots[self.hc_two_s];
         const attn_q_raw = slots[self.attn_q_raw];
@@ -1183,12 +1194,14 @@ pub const StepScratchPlan = struct {
             .inj = slots[self.inj].?,
             .inj_b = slots[self.inj_b].?,
             .br_out = slots[self.br_out].?,
+            .embed_tok_u32 = slots[self.embed_tok_u32],
+            .affine_splitk_scratch = splitk_sc,
             .lin_sc_h = lin_h,
             .lin_sc_kh = lin_kh,
             .lin_sc_lr = lin_lr,
-            .lin_sc_gdn = bindLinearScratch(&slots, self.lin_gdn),
-            .lin_sc_attn = bindLinearScratch(&slots, self.lin_attn),
-            .lin_sc_sh = bindLinearScratch(&slots, self.lin_sh),
+            .lin_sc_gdn = bindLinearScratch(&slots, self.lin_gdn, splitk_sc),
+            .lin_sc_attn = bindLinearScratch(&slots, self.lin_attn, splitk_sc),
+            .lin_sc_sh = bindLinearScratch(&slots, self.lin_sh, splitk_sc),
             .lin_sc_ple = lin_ple,
             .ones_lr = ones_lr,
             .two_s = two_s,
@@ -1491,6 +1504,9 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const mtp_need_hc_const = !has_tnx_hc;
     const mtp_ones_lr = plan.addInPhase("mtp_ones_lr", &.{ @min(m, 1024), lr }, .bfloat16, mtp_need_hc_const, PHASE_PERSISTENT) catch unreachable;
     const mtp_two_s = plan.addInPhase("mtp_two_s", &.{1}, .bfloat16, mtp_need_hc_const, PHASE_PERSISTENT) catch unreachable;
+    const embed_tok_u32 = plan.addInPhase("embed_tok_u32", &.{m}, .uint32, spec.fast_caps.affine_embed, PHASE_PERSISTENT) catch unreachable;
+    // 32 MiB split-K F32 accumulator scratch for `turbonax_nax_bf16.affine_matmul` (`routes/oq4e` only; 0 bytes on `routes/hint8`).
+    const affine_splitk_scratch = plan.addInPhase("affine_splitk_scratch", &.{ 8 * 1024 * 1024 }, .float32, spec.active_route == .oq4e, PHASE_PERSISTENT) catch unreachable;
 
     // ── PHASE_HC (1): Hyper-Connection read/write between sub-layers ──
     const lin_kh = addLinearScratchInPhase(&plan, m, kh, lin_h_rot_rows, need_legacy_hc and (need_lin_rot or spec.emit_logits), need_legacy_hc, PHASE_HC);
@@ -1878,6 +1894,8 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .mtp_qsa_offs = mtp_qsa_offs,
         .mtp_ones_lr = mtp_ones_lr,
         .mtp_two_s = mtp_two_s,
+        .embed_tok_u32 = embed_tok_u32,
+        .affine_splitk_scratch = affine_splitk_scratch,
     };
 }
 
@@ -3031,20 +3049,28 @@ pub fn prepareForwardStepTree(
     });
     const sc = try step_scratch_plan.allocTensors(scratch);
 
-    // Populate initial HC stream from `embed_tokens` on host when host tokens are provided.
-    // When `device_ids_opt` is set, `encodeForwardStepIntoEncoder` gathers directly on GPU via `embedTakeTile`.
+    // Populate initial HC stream from `embed_tokens` on host when host tokens are provided
+    // (or stage token IDs into `embed_tok_u32` for GPU `turbonax_nax_bf16.embed_gather` when `embed_tokens_affine` is active).
+    // When `device_ids_opt` is set, `encodeForwardStepIntoEncoder` gathers directly on GPU.
     if (device_ids_opt == null) {
         const tokens = eff_tokens_opt orelse return error.InvalidShape;
-        const emb_s = weights.embed_tokens.hostSlice(u16).?;
-        const ha_s = sc.h_a.hostSlice(u16).?;
         const v_u: usize = @intCast(vocab);
-        const h_u: usize = @intCast(h_u32);
-        for (tokens, 0..) |raw_tok, r| {
-            const tid: usize = @intCast(raw_tok % v_u);
-            const src_row = emb_s[tid * h_u .. (tid + 1) * h_u];
-            for (0..hc_u32) |si| {
-                const dst_off = (r * hc_u32 + si) * h_u;
-                @memcpy(ha_s[dst_off .. dst_off + h_u], src_row);
+        if (weights.embed_tokens_affine != null) {
+            const dst_toks = sc.embed_tok_u32.?.hostSlice(u32).?;
+            for (tokens, 0..) |raw_tok, r| {
+                dst_toks[r] = @intCast(raw_tok % v_u);
+            }
+        } else {
+            const emb_s = weights.embed_tokens.hostSlice(u16).?;
+            const ha_s = sc.h_a.hostSlice(u16).?;
+            const h_u: usize = @intCast(h_u32);
+            for (tokens, 0..) |raw_tok, r| {
+                const tid: usize = @intCast(raw_tok % v_u);
+                const src_row = emb_s[tid * h_u .. (tid + 1) * h_u];
+                for (0..hc_u32) |si| {
+                    const dst_off = (r * hc_u32 + si) * h_u;
+                    @memcpy(ha_s[dst_off .. dst_off + h_u], src_row);
+                }
             }
         }
     }
@@ -3443,9 +3469,13 @@ pub fn encodeForwardStepIntoEncoder(
     const lm_rows: i32 = if (regime == .prefill) 1 else m;
     const logits_bf16 = sc.logits_bf16;
 
-    // GPU embedding gather + HC stream replication when token IDs were produced on GPU in this CB!
+    // GPU embedding gather + HC stream replication when token IDs were produced on GPU in this CB
+    // OR when `weights.embed_tokens_affine` is active (`turbonax_nax_bf16.embed_gather`).
     if (prep.device_ids_opt) |dev_in| {
-        try qs.ops.embedTakeTile(dev, pcache, enc, weights.embed_tokens, dev_in.ids_i32, h_a, hc_u32);
+        try linear_dispatch.encodeEmbedTakeTile(dev, pcache, enc, weights, dev_in.ids_i32, h_a, hc_u32, mixed);
+        enc.memoryBarrierBuffers();
+    } else if (weights.embed_tokens_affine != null) {
+        try linear_dispatch.encodeEmbedTakeTile(dev, pcache, enc, weights, sc.embed_tok_u32.?, h_a, hc_u32, mixed);
         enc.memoryBarrierBuffers();
     }
 
@@ -4448,7 +4478,7 @@ pub fn encodeForwardStepIntoEncoder(
                     enc.memoryBarrierBuffers();
                     var out_cache: linear_dispatch.ActCache = .{};
                     try linear_dispatch.encodeLinear(dev, pcache, enc, gdn_gated_t, g.out_proj, br_out, &out_cache, lin_sc_gdn);
-                    if (active_route == .oq4e and g.out_proj == .q4_g64 and m_u32 <= 16) telemetry.record(.q4_row_inv);
+                    if (active_route == .oq4e and (g.out_proj == .q4_g64 or g.out_proj == .affine) and m_u32 <= 16) telemetry.record(.q4_row_inv);
                 }
                 enc.memoryBarrierBuffers();
                 }
@@ -4805,7 +4835,7 @@ pub fn encodeForwardStepIntoEncoder(
                     enc.memoryBarrierBuffers();
                     var o_cache: linear_dispatch.ActCache = .{};
                     try linear_dispatch.encodeLinear(dev, pcache, enc, attn_gated_t, f.o_proj, br_out, &o_cache, lin_sc_attn);
-                    if (active_route == .oq4e and f.o_proj == .q4_g64 and m_u32 <= 16) telemetry.record(.q4_row_inv);
+                    if (active_route == .oq4e and (f.o_proj == .q4_g64 or f.o_proj == .affine) and m_u32 <= 16) telemetry.record(.q4_row_inv);
                 }
                 enc.memoryBarrierBuffers();
                 full_idx += 1;
@@ -5348,7 +5378,7 @@ pub fn encodeForwardStepIntoEncoder(
                     enc.memoryBarrierBuffers();
                     var o_cache: linear_dispatch.ActCache = .{};
                     try linear_dispatch.encodeLinear(dev, pcache, enc, attn_gated_t, f.o_proj, br_out, &o_cache, lin_sc_attn);
-                    if (f.o_proj == .q4_g64 and m_u32 <= 16) telemetry.record(.q4_row_inv);
+                    if ((f.o_proj == .q4_g64 or f.o_proj == .affine) and m_u32 <= 16) telemetry.record(.q4_row_inv);
                 } else {
                     const attn_sig_g_t = attn_sig_g.?;
                     try qs.ops.sigmoid(dev, pcache, enc, gate_2d, attn_sig_g_t, .mlx);

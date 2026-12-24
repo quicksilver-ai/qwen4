@@ -138,7 +138,7 @@ test "model_weights: maybeOverridePleHash allows absent keys and fails closed on
     );
 }
 
-test "model_weights: pack-driven quant reader validates Q4/Q6/Q8, returns UnsupportedAffineQuantFormat for Q6/Q8, and fails closed on shape mismatch" {
+test "model_weights: pack-driven quant reader loads Q4/Q6/Q8 affine formats and fails closed on mismatch or unsupported bits" {
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -159,8 +159,10 @@ test "model_weights: pack-driven quant reader validates Q4/Q6/Q8, returns Unsupp
         \\    "bits": 4,
         \\    "mode": "affine",
         \\    "language_model.lm_head": {"bits": 6, "group_size": 64, "mode": "affine"},
+        \\    "language_model.model.embed_tokens": {"bits": 6, "group_size": 64, "mode": "affine"},
         \\    "language_model.model.layers.0.linear_attn.in_proj_qkv": {"bits": 8, "group_size": 64, "mode": "affine"},
         \\    "language_model.model.layers.0.mlp.shared_expert.down_proj": {"bits": 8, "group_size": 128, "mode": "affine"},
+        \\    "language_model.model.layers.0.unsup_q3": {"bits": 3, "group_size": 64, "mode": "affine"},
         \\    "language_model.model.layers.0.bad_spec_proj": {"bits": 6, "group_size": 64, "mode": "affine"}
         \\  }
         \\}
@@ -174,18 +176,24 @@ test "model_weights: pack-driven quant reader validates Q4/Q6/Q8, returns Unsupp
         \\"language_model.lm_head.weight":{"dtype":"U32","shape":[64,384],"data_offsets":[73728,172032]},
         \\"language_model.lm_head.scales":{"dtype":"BF16","shape":[64,32],"data_offsets":[172032,176128]},
         \\"language_model.lm_head.biases":{"dtype":"BF16","shape":[64,32],"data_offsets":[176128,180224]},
-        \\"language_model.model.layers.0.linear_attn.in_proj_qkv.weight":{"dtype":"U32","shape":[64,512],"data_offsets":[180224,311296]},
-        \\"language_model.model.layers.0.linear_attn.in_proj_qkv.scales":{"dtype":"BF16","shape":[64,32],"data_offsets":[311296,315392]},
-        \\"language_model.model.layers.0.linear_attn.in_proj_qkv.biases":{"dtype":"BF16","shape":[64,32],"data_offsets":[315392,319488]},
-        \\"language_model.model.layers.0.mlp.shared_expert.down_proj.weight":{"dtype":"U32","shape":[64,128],"data_offsets":[319488,352256]},
-        \\"language_model.model.layers.0.mlp.shared_expert.down_proj.scales":{"dtype":"BF16","shape":[64,4],"data_offsets":[352256,352768]},
-        \\"language_model.model.layers.0.mlp.shared_expert.down_proj.biases":{"dtype":"BF16","shape":[64,4],"data_offsets":[352768,353280]},
-        \\"language_model.model.layers.0.bad_spec_proj.weight":{"dtype":"U32","shape":[64,256],"data_offsets":[353280,418816]},
-        \\"language_model.model.layers.0.bad_spec_proj.scales":{"dtype":"BF16","shape":[64,32],"data_offsets":[418816,422912]},
-        \\"language_model.model.layers.0.bad_spec_proj.biases":{"dtype":"BF16","shape":[64,32],"data_offsets":[422912,427008]},
-        \\"language_model.model.layers.0.bad_bias.weight":{"dtype":"U32","shape":[64,256],"data_offsets":[427008,492544]},
-        \\"language_model.model.layers.0.bad_bias.scales":{"dtype":"BF16","shape":[64,32],"data_offsets":[492544,496640]},
-        \\"language_model.model.layers.0.bad_bias.biases":{"dtype":"BF16","shape":[64,16],"data_offsets":[496640,498688]}}
+        \\"language_model.model.embed_tokens.weight":{"dtype":"U32","shape":[64,384],"data_offsets":[180224,278528]},
+        \\"language_model.model.embed_tokens.scales":{"dtype":"BF16","shape":[64,32],"data_offsets":[278528,282624]},
+        \\"language_model.model.embed_tokens.biases":{"dtype":"BF16","shape":[64,32],"data_offsets":[282624,286720]},
+        \\"language_model.model.layers.0.linear_attn.in_proj_qkv.weight":{"dtype":"U32","shape":[64,512],"data_offsets":[286720,417792]},
+        \\"language_model.model.layers.0.linear_attn.in_proj_qkv.scales":{"dtype":"BF16","shape":[64,32],"data_offsets":[417792,421888]},
+        \\"language_model.model.layers.0.linear_attn.in_proj_qkv.biases":{"dtype":"BF16","shape":[64,32],"data_offsets":[421888,425984]},
+        \\"language_model.model.layers.0.mlp.shared_expert.down_proj.weight":{"dtype":"U32","shape":[64,128],"data_offsets":[425984,458752]},
+        \\"language_model.model.layers.0.mlp.shared_expert.down_proj.scales":{"dtype":"BF16","shape":[64,4],"data_offsets":[458752,459264]},
+        \\"language_model.model.layers.0.mlp.shared_expert.down_proj.biases":{"dtype":"BF16","shape":[64,4],"data_offsets":[459264,459776]},
+        \\"language_model.model.layers.0.unsup_q3.weight":{"dtype":"U32","shape":[64,192],"data_offsets":[459776,508928]},
+        \\"language_model.model.layers.0.unsup_q3.scales":{"dtype":"BF16","shape":[64,32],"data_offsets":[508928,513024]},
+        \\"language_model.model.layers.0.unsup_q3.biases":{"dtype":"BF16","shape":[64,32],"data_offsets":[513024,517120]},
+        \\"language_model.model.layers.0.bad_spec_proj.weight":{"dtype":"U32","shape":[64,256],"data_offsets":[517120,582656]},
+        \\"language_model.model.layers.0.bad_spec_proj.scales":{"dtype":"BF16","shape":[64,32],"data_offsets":[582656,586752]},
+        \\"language_model.model.layers.0.bad_spec_proj.biases":{"dtype":"BF16","shape":[64,32],"data_offsets":[586752,590848]},
+        \\"language_model.model.layers.0.bad_bias.weight":{"dtype":"U32","shape":[64,256],"data_offsets":[590848,656384]},
+        \\"language_model.model.layers.0.bad_bias.scales":{"dtype":"BF16","shape":[64,32],"data_offsets":[656384,660480]},
+        \\"language_model.model.layers.0.bad_bias.biases":{"dtype":"BF16","shape":[64,16],"data_offsets":[660480,662528]}}
     ;
 
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
@@ -205,7 +213,7 @@ test "model_weights: pack-driven quant reader validates Q4/Q6/Q8, returns Unsupp
     var count: u32 = 0;
     var bytes: u64 = 0;
 
-    // 1. Default Q4-G64 tensor validates and loads cleanly.
+    // 1. Default Q4-G64 tensor validates and loads cleanly as `.q4_g64`.
     const ok_lin = try qwen4.model_weights.loadLinearTensorWithQuant(
         &sink,
         &idx,
@@ -220,18 +228,31 @@ test "model_weights: pack-driven quant reader validates Q4/Q6/Q8, returns Unsupp
     try testing.expectEqual(@as(u32, 3), count);
 
     // 2. Valid Q6-G64 (lm_head), Q8-G64 (in_proj_qkv), and Q8-G128 (shared_expert.down_proj)
-    //    pass shape validation and return distinct UnsupportedAffineQuantFormat (not ScaleShapeMismatch).
+    //    validate and load cleanly as `.affine` via `turbonax_nax_bf16`.
+    const lm_lin = try qwen4.model_weights.loadLinearTensorWithQuant(&sink, &idx, "language_model.lm_head", .oq4e, &qm, cfg.affine, &count, &bytes);
+    try testing.expect(lm_lin == .affine);
+    try testing.expectEqual(@as(u8, 6), lm_lin.affine.bits);
+    try testing.expectEqual(@as(u16, 64), lm_lin.affine.group_size);
+
+    const emb_lin = try qwen4.model_weights.loadLinearTensorWithQuant(&sink, &idx, "language_model.model.embed_tokens", .oq4e, &qm, cfg.affine, &count, &bytes);
+    try testing.expect(emb_lin == .affine);
+    try testing.expectEqual(@as(u8, 6), emb_lin.affine.bits);
+    try testing.expectEqual(@as(u16, 64), emb_lin.affine.group_size);
+
+    const qkv_lin = try qwen4.model_weights.loadLinearTensorWithQuant(&sink, &idx, "language_model.model.layers.0.linear_attn.in_proj_qkv", .oq4e, &qm, cfg.affine, &count, &bytes);
+    try testing.expect(qkv_lin == .affine);
+    try testing.expectEqual(@as(u8, 8), qkv_lin.affine.bits);
+    try testing.expectEqual(@as(u16, 64), qkv_lin.affine.group_size);
+
+    const sh_lin = try qwen4.model_weights.loadLinearTensorWithQuant(&sink, &idx, "language_model.model.layers.0.mlp.shared_expert.down_proj", .oq4e, &qm, cfg.affine, &count, &bytes);
+    try testing.expect(sh_lin == .affine);
+    try testing.expectEqual(@as(u8, 8), sh_lin.affine.bits);
+    try testing.expectEqual(@as(u16, 128), sh_lin.affine.group_size);
+
+    // 2b. Unsupported bit-width (3-bit) still fails closed with UnsupportedAffineQuantFormat.
     try testing.expectError(
         error.UnsupportedAffineQuantFormat,
-        qwen4.model_weights.loadLinearTensorWithQuant(&sink, &idx, "language_model.lm_head", .oq4e, &qm, cfg.affine, &count, &bytes),
-    );
-    try testing.expectError(
-        error.UnsupportedAffineQuantFormat,
-        qwen4.model_weights.loadLinearTensorWithQuant(&sink, &idx, "language_model.model.layers.0.linear_attn.in_proj_qkv", .oq4e, &qm, cfg.affine, &count, &bytes),
-    );
-    try testing.expectError(
-        error.UnsupportedAffineQuantFormat,
-        qwen4.model_weights.loadLinearTensorWithQuant(&sink, &idx, "language_model.model.layers.0.mlp.shared_expert.down_proj", .oq4e, &qm, cfg.affine, &count, &bytes),
+        qwen4.model_weights.loadLinearTensorWithQuant(&sink, &idx, "language_model.model.layers.0.unsup_q3", .oq4e, &qm, cfg.affine, &count, &bytes),
     );
 
     // 3. Config-vs-SafeTensors mismatch (config says Q6-G64, SafeTensors has Q4-G64 shapes)

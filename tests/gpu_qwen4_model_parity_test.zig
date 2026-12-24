@@ -8958,3 +8958,225 @@ test "qwen4 DFlash2 Q4-G64 M=2..16 qs.ops.q4G64Gemm(.mlx) vs q4_row_inv (dflash2
     try std.testing.expectEqual(rt_before, rt_after);
     std.debug.print("[dflash2-q4-qmm] PASS (M=1 bit-exact, M=4/7/8/16 parity + timing OK, rt_jit=0)\n", .{});
 }
+
+test "qwen4 oQ4e mixed-format affine live GPU E2E (Q6-G64 embed+lm_head, Q8-G64 attn/GDN, Q8-G128 shared, Q4-G64 experts, M=64/1/4, 2x bit-exact, rt_jit==0)" {
+    var probe_ctx = try qs.Context.init(std.testing.allocator);
+    const has_nax = (probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax());
+    const rt_before = probe_ctx.dev.runtimeCompileCount();
+    probe_ctx.deinit();
+    if (!has_nax) return error.SkipZigTest;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+    const alloc = std.testing.allocator;
+    const vt = qwen4.vtable.qs_model_vtable_v1();
+
+    const dir = ".zig-cache/test-qwen4-oq4e-mixed-affine-e2e";
+    try cwd.createDirPath(io, dir);
+    defer cwd.deleteTree(io, dir) catch {};
+
+    // Exact mixed-format quantization layout matching real `Qwen4-35B-A3B-oQ4e-mtp`:
+    //   - default: Q4-G64 (routed experts)
+    //   - embed_tokens + lm_head: Q6-G64 (native zero-dequant `embed_gather` + `affine_matmul`)
+    //   - GDN + FullAttn projections: Q8-G64
+    //   - shared_expert.{gate,up,down}_proj: Q8-G128
+    const cfg_json =
+        \\{
+        \\  "model_type": "qwen4_moe",
+        \\  "vocab_size": 512,
+        \\  "hidden_size": 256,
+        \\  "num_hidden_layers": 2,
+        \\  "num_attention_heads": 4,
+        \\  "num_key_value_heads": 2,
+        \\  "head_dim": 64,
+        \\  "full_attention_interval": 2,
+        \\  "hc_count": 4,
+        \\  "hc_lowrank": 64,
+        \\  "num_experts": 8,
+        \\  "num_experts_per_tok": 2,
+        \\  "moe_intermediate_size": 256,
+        \\  "shared_expert_intermediate_size": 256,
+        \\  "quantization": {
+        \\    "bits": 4,
+        \\    "group_size": 64,
+        \\    "mode": "affine",
+        \\    "model.embed_tokens": {"bits": 6, "group_size": 64, "mode": "affine"},
+        \\    "lm_head": {"bits": 6, "group_size": 64, "mode": "affine"},
+        \\    "model.layers.0.linear_attn.in_proj_qkv": {"bits": 8, "group_size": 64, "mode": "affine"},
+        \\    "model.layers.0.linear_attn.in_proj_z": {"bits": 8, "group_size": 64, "mode": "affine"},
+        \\    "model.layers.0.linear_attn.out_proj": {"bits": 8, "group_size": 64, "mode": "affine"},
+        \\    "model.layers.1.self_attn.q_proj": {"bits": 8, "group_size": 64, "mode": "affine"},
+        \\    "model.layers.1.self_attn.k_proj": {"bits": 8, "group_size": 64, "mode": "affine"},
+        \\    "model.layers.1.self_attn.v_proj": {"bits": 8, "group_size": 64, "mode": "affine"},
+        \\    "model.layers.1.self_attn.o_proj": {"bits": 8, "group_size": 64, "mode": "affine"},
+        \\    "model.layers.0.mlp.shared_expert.gate_proj": {"bits": 8, "group_size": 128, "mode": "affine"},
+        \\    "model.layers.0.mlp.shared_expert.up_proj": {"bits": 8, "group_size": 128, "mode": "affine"},
+        \\    "model.layers.0.mlp.shared_expert.down_proj": {"bits": 8, "group_size": 128, "mode": "affine"},
+        \\    "model.layers.1.mlp.shared_expert.gate_proj": {"bits": 8, "group_size": 128, "mode": "affine"},
+        \\    "model.layers.1.mlp.shared_expert.up_proj": {"bits": 8, "group_size": 128, "mode": "affine"},
+        \\    "model.layers.1.mlp.shared_expert.down_proj": {"bits": 8, "group_size": 128, "mode": "affine"}
+        \\  }
+        \\}
+    ;
+    const cfg_path = try std.fs.path.join(alloc, &.{ dir, "config.json" });
+    defer alloc.free(cfg_path);
+    const cf = try cwd.createFile(io, cfg_path, .{ .truncate = true });
+    try cf.writeStreamingAll(io, cfg_json);
+    cf.close(io);
+
+    var tensors: std.ArrayList(SynthTensor) = .empty;
+    defer {
+        for (tensors.items) |t| {
+            alloc.free(t.name);
+            alloc.free(t.shape);
+            alloc.free(t.bytes);
+        }
+        tensors.deinit(alloc);
+    }
+
+    const AffineAdd = struct {
+        fn add2d(a: std.mem.Allocator, list: *std.ArrayList(SynthTensor), base: []const u8, n: u64, k: u64, bits: u64, gs: u64, fill_b: u8) !void {
+            var wb: [256]u8 = undefined;
+            var sb: [256]u8 = undefined;
+            var bb: [256]u8 = undefined;
+            const k_pack: u64 = (k * bits) / 32;
+            const k_grp: u64 = k / gs;
+            try addSynthTensor(a, list, try std.fmt.bufPrint(&wb, "{s}.weight", .{base}), "U32", &.{ n, k_pack }, fill_b, 4);
+            try addSynthBf16Tensor(a, list, try std.fmt.bufPrint(&sb, "{s}.scales", .{base}), &.{ n, k_grp }, 0.02);
+            try addSynthBf16Tensor(a, list, try std.fmt.bufPrint(&bb, "{s}.biases", .{base}), &.{ n, k_grp }, -0.01);
+        }
+    };
+
+    try AffineAdd.add2d(alloc, &tensors, "model.embed_tokens", 512, 256, 6, 64, 0x2A);
+    try AffineAdd.add2d(alloc, &tensors, "lm_head", 512, 256, 6, 64, 0x35);
+    try addSynthHcBlock(alloc, &tensors, "model.hyper_connection_mixer", false);
+
+    for (0..2) |li| {
+        var lb: [128]u8 = undefined;
+        const base = try std.fmt.bufPrint(&lb, "model.layers.{d}", .{li});
+        var kb: [256]u8 = undefined;
+        try addSynthHcBlock(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.attn_hyper_connection", .{base}), true);
+        try addSynthHcBlock(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp_hyper_connection", .{base}), true);
+
+        if (li == 0) {
+            try AffineAdd.add2d(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_qkv", .{base}), 512, 256, 8, 64, 0x19);
+            try AffineAdd.add2d(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_z", .{base}), 256, 256, 8, 64, 0x23);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_a.weight", .{base}), &.{ 4, 256 }, 0.1);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_b.weight", .{base}), &.{ 4, 256 }, 0.1);
+            try AffineAdd.add2d(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.out_proj", .{base}), 256, 256, 8, 64, 0x41);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.conv1d.weight", .{base}), &.{ 512, 4 }, 0.2);
+            try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.A_log", .{base}), &.{4}, -0.1);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.dt_bias", .{base}), &.{4}, 0.2);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.norm.weight", .{base}), &.{64}, 1.0);
+        } else {
+            try AffineAdd.add2d(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.q_proj", .{base}), 512, 256, 8, 64, 0x27);
+            try AffineAdd.add2d(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.k_proj", .{base}), 128, 256, 8, 64, 0x31);
+            try AffineAdd.add2d(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.v_proj", .{base}), 128, 256, 8, 64, 0x37);
+            try AffineAdd.add2d(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.o_proj", .{base}), 256, 256, 8, 64, 0x43);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.q_norm.weight", .{base}), &.{64}, 1.0);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.k_norm.weight", .{base}), &.{64}, 1.0);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.index_qk_proj.weight", .{base}), &.{ 640, 256 }, 0.1);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.q_layernorm.weight", .{base}), &.{128}, 1.0);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.k_layernorm.weight", .{base}), &.{128}, 1.0);
+        }
+
+        try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.gate.weight", .{base}), &.{ 8, 256 }, 0.1);
+        try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert_gate.weight", .{base}), &.{256}, 0.2);
+        try AffineAdd.add2d(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.gate_proj", .{base}), 256, 256, 8, 128, 0x1D);
+        try AffineAdd.add2d(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.up_proj", .{base}), 256, 256, 8, 128, 0x2B);
+        try AffineAdd.add2d(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.down_proj", .{base}), 256, 256, 8, 128, 0x3D);
+        try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj.weight", .{base}), "U32", &.{ 8, 512, 32 }, 0x45, 4);
+        try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj.scales", .{base}), &.{ 8, 512, 4 }, 0.03);
+        try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj.biases", .{base}), &.{ 8, 512, 4 }, -0.01);
+        try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj.weight", .{base}), "U32", &.{ 8, 256, 32 }, 0x55, 4);
+        try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj.scales", .{base}), &.{ 8, 256, 4 }, 0.03);
+        try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj.biases", .{base}), &.{ 8, 256, 4 }, -0.01);
+    }
+
+    const st_path = try std.fs.path.join(alloc, &.{ dir, "model.safetensors" });
+    defer alloc.free(st_path);
+    try writeSyntheticSafetensors(alloc, io, st_path, tensors.items);
+
+    var dummy_ctx: u8 = 0;
+    const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = noopLog, .wake = noopWake };
+    const open_req: qwen4.vtable.Open = .{
+        .model_dir = qwen4.vtable.Str.of(dir),
+        .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+        .config_json = qwen4.vtable.Str.of(cfg_json),
+        .context = 256,
+        .max_concurrent = 2,
+        .memory_budget = 512 * 1024 * 1024,
+        .settings_json = .{},
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\"}"),
+        .host = &host,
+    };
+    var info: qwen4.vtable.QsModelInfo = .{};
+    var ov: qwen4.vtable.Verdict = .{};
+    const handle = vt.open(&open_req, &info, &ov) orelse {
+        std.debug.print("[oq4e-mixed-e2e] open failed: code={s} why={s}\n", .{ @tagName(ov.code), ov.why.slice() });
+        return error.TestUnexpectedResult;
+    };
+    defer vt.close(handle);
+    try std.testing.expect(ov.isOk());
+
+    // Run 2 fresh slots on M=64 prefill -> M=1 decode -> M=4 verify_step and assert 0-ULP repeatability + rt_jit==0.
+    var prompt: [64]u32 = undefined;
+    for (&prompt, 0..) |*p, i| p.* = @intCast((i * 7 + 3) % 512);
+    var saved_pf: [512]u32 = undefined;
+    var saved_dec: [512]u32 = undefined;
+    var saved_ver: [512]u32 = undefined;
+
+    for (0..2) |run_i| {
+        var slot: u32 = 99;
+        var cached: u32 = 99;
+        const hint: qwen4.vtable.CacheHint = .{};
+        try std.testing.expect(vt.alloc_slot(handle, @intCast(run_i + 1), qwen4.vtable.Span(u32).of(&prompt), &hint, &slot, &cached).isOk());
+        defer vt.free_slot(handle, slot, false, 0);
+
+        var pf_logits: qwen4.vtable.QsLogitsView = .{};
+        const pf_v = vt.prefill(handle, slot, qwen4.vtable.Span(u32).of(&prompt), 0, true, &pf_logits);
+        if (!pf_v.isOk()) {
+            std.debug.print("[oq4e-mixed-e2e] prefill failed: code={s} why={s}\n", .{ @tagName(pf_v.code), pf_v.why.slice() });
+        }
+        try std.testing.expect(pf_v.isOk());
+        try std.testing.expectEqual(@as(u32, 512), pf_logits.len);
+        const pf_s: [*]const f32 = @ptrCast(@alignCast(pf_logits.ptr.?));
+        for (0..512) |vi| {
+            try std.testing.expect(std.math.isFinite(pf_s[vi]));
+            const bits: u32 = @bitCast(pf_s[vi]);
+            if (run_i == 0) saved_pf[vi] = bits else try std.testing.expectEqual(saved_pf[vi], bits);
+        }
+
+        const d_slots = [_]u32{slot};
+        const d_toks = [_]u32{77};
+        var d_logits = [_]qwen4.vtable.QsLogitsView{.{}};
+        try std.testing.expect(vt.decode_step(handle, qwen4.vtable.Span(u32).of(&d_slots), qwen4.vtable.Span(u32).of(&d_toks), &d_logits).isOk());
+        const dec_s: [*]const f32 = @ptrCast(@alignCast(d_logits[0].ptr.?));
+        for (0..512) |vi| {
+            try std.testing.expect(std.math.isFinite(dec_s[vi]));
+            const bits: u32 = @bitCast(dec_s[vi]);
+            if (run_i == 0) saved_dec[vi] = bits else try std.testing.expectEqual(saved_dec[vi], bits);
+        }
+
+        const drafts = [_]u32{ 81, 82, 83 };
+        var v_logits = [_]qwen4.vtable.QsLogitsView{ .{}, .{}, .{}, .{} };
+        try std.testing.expect(vt.verify_step.?(handle, slot, 77, qwen4.vtable.Span(u32).of(&drafts), &v_logits).isOk());
+        const ver_s: [*]const f32 = @ptrCast(@alignCast(v_logits[3].ptr.?));
+        for (0..512) |vi| {
+            try std.testing.expect(std.math.isFinite(ver_s[vi]));
+            const bits: u32 = @bitCast(ver_s[vi]);
+            if (run_i == 0) saved_ver[vi] = bits else try std.testing.expectEqual(saved_ver[vi], bits);
+        }
+    }
+
+    // Verify zero runtime Metal JIT compiles across open + prefill(M=64) + decode(M=1) + verify(M=4)
+    // and single-CB telemetry (`cmd_bufs=1, drains=0`) via C-ABI `report_json`.
+    var metrics: qwen4.vtable.Str = .{};
+    vt.report_json.?(handle, .metrics, &metrics);
+    try std.testing.expect(std.mem.indexOf(u8, metrics.slice(), "\"route\":\"oq4e\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, metrics.slice(), "\"cmd_bufs\":1,\"drains\":0") != null);
+    var post_ctx = try qs.Context.init(std.testing.allocator);
+    defer post_ctx.deinit();
+    try std.testing.expectEqual(rt_before, post_ctx.dev.runtimeCompileCount());
+    std.debug.print("[oq4e-mixed-e2e] PASS (Q6-G64 embed+lm_head, Q8-G64 attn/GDN, Q8-G128 shared, Q4-G64 experts, M=64/1/4 2x bit-exact, rt_jit=0, metrics={s})\n", .{metrics.slice()});
+}
