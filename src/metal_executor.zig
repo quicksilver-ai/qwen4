@@ -1833,6 +1833,7 @@ pub const MetalExecutor = struct {
         vc.active_tokens[0] = root_token;
         @memcpy(vc.active_tokens[1 .. 1 + cap], out_draft_tokens[0..cap]);
         vc.gdn_full_accept_valid = meta.vc_gdn_full_accept;
+        vc.gdn_replay_valid = meta.vc_gdn_replay_valid;
 
         try prep.plan.expected_calls.verify(telemetry);
         const rcpt: gpu_step.StepReceipt = .{
@@ -1849,14 +1850,155 @@ pub const MetalExecutor = struct {
         return .{ .n_draft = cap, .receipt = rcpt };
     }
 
+    /// Strictly READ-ONLY single-CB branching-tree target verify (`2..MAX_VERIFY_TOKENS` nodes)
+    /// for ANY valid `SpecTree` (linear or branching), using Q2-G64 + Top-32 HINT8 rerank greedy
+    /// argmax when available (else full LM-head + GPU argmax+finite). Caller follows with
+    /// `commitSpeculativeRoundPath`.
+    pub fn runVerifyTreeStep(
+        self: *MetalExecutor,
+        slot: u32,
+        tree: *const spec_tree.SpecTree,
+        out_verify_argmax: []u32,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        telemetry: *telemetry_mod.CallTelemetry,
+    ) ExecutorError!gpu_step.StepReceipt {
+        if (slot >= self.slot_states.len) return error.InvalidSlot;
+        const sl = &self.slot_states[slot];
+        const m_verify = tree.len;
+        if (m_verify < 2 or m_verify > spec_decode.MAX_VERIFY_TOKENS or out_verify_argmax.len < m_verify) {
+            return error.InvalidShape;
+        }
+        if (sl.verify_capture == null) return error.NoActiveVerifyCapture;
+
+        const t_start_ns = gpu_step.monotonicNowNs();
+        const kv0 = sl.kv_pos;
+        const rt0 = runtimeCompileCount(self.ctx.dev);
+        const vocab: i32 = @intCast(self.cfg.vocab_size);
+
+        try self.scratch_arena.reset();
+        const verify_argmax_gpu = try self.scratch_arena.allocTensor(&.{@intCast(m_verify)}, .int32);
+        const nonfinite_flag = try self.scratch_arena.allocTensor(&.{1}, .uint32);
+        nonfinite_flag.hostSlice(u32).?[0] = 0;
+        const part_val = try self.scratch_arena.allocTensor(&.{ @intCast(m_verify), 64 }, .float32);
+        const part_idx = try self.scratch_arena.allocTensor(&.{ @intCast(m_verify), 64 }, .int32);
+
+        const use_q2_verify = self.active_route == .hint8 and
+            self.weights.lm_head == .hint8 and
+            self.weights.lm_head_q2 != null and
+            m_verify <= 16;
+
+        const prep = try forward_dataflow.prepareForwardStepTree(
+            self.ctx.dev,
+            &self.scratch_arena,
+            &self.weights,
+            self.cfg,
+            self.active_route,
+            .tree_verify,
+            tree.tokens[0..m_verify],
+            null,
+            tree,
+            if (use_q2_verify) verify_argmax_gpu else null,
+            if (use_q2_verify) nonfinite_flag else null,
+            sl,
+            true,
+            null,
+            ple_ngram,
+        );
+
+        var step = try gpu_step.StepScope.begin(&self.ctx, &self.scratch_arena);
+        errdefer step.abort();
+        const enc = &step.enc;
+
+        const meta = try forward_dataflow.encodeForwardStepIntoEncoder(
+            self.ctx.dev,
+            &self.ctx.pipelines,
+            enc,
+            null,
+            null,
+            &self.scratch_arena,
+            &prep,
+            &self.weights,
+            self.cfg,
+            self.active_route,
+            .tree_verify,
+            tree.tokens[0..m_verify],
+            sl,
+            true,
+            telemetry,
+        );
+
+        if (!meta.used_q2_greedy_lm_head) {
+            enc.memoryBarrierBuffers();
+            var logits_m = try qs.Tensor.initContiguous(
+                sl.logits_f32.mtlBuf(),
+                sl.logits_f32.byteOffset(),
+                sl.logits_f32.hostPtr(),
+                &.{ @intCast(m_verify), vocab },
+                .float32,
+            );
+            logits_m.owner = sl.logits_f32.owner;
+            _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                .logits = logits_m,
+                .part_val = part_val,
+                .part_idx = part_idx,
+                .out_ids = verify_argmax_gpu,
+                .nonfinite_flag = nonfinite_flag,
+                .dst_offset = 0,
+            });
+        }
+
+        const t_before_commit_ns = gpu_step.monotonicNowNs();
+        const tm = try step.commitAndWait();
+        const t_after_commit_ns = gpu_step.monotonicNowNs();
+
+        if (nonfinite_flag.hostSlice(u32).?[0] != 0) return error.NonFiniteLogits;
+
+        const vam_s = verify_argmax_gpu.hostSlice(i32) orelse return error.InvalidShape;
+        for (0..m_verify) |vi| out_verify_argmax[vi] = @intCast(vam_s[vi]);
+
+        const vc = &sl.verify_capture.?;
+        vc.active_len = m_verify;
+        vc.active_kv_pos = sl.kv_pos;
+        @memcpy(vc.active_tokens[0..m_verify], tree.tokenSlice());
+        vc.gdn_full_accept_valid = meta.vc_gdn_full_accept;
+        vc.gdn_replay_valid = meta.vc_gdn_replay_valid;
+
+        try prep.plan.expected_calls.verify(telemetry);
+        const rcpt: gpu_step.StepReceipt = .{
+            .active_route = self.active_route,
+            .command_buffers = step.total_cbs,
+            .host_sync_drains = 0,
+            .gpu_elapsed_ms = tm.elapsedMs(),
+            .encode_elapsed_ms = gpu_step.elapsedMs(t_start_ns, t_before_commit_ns),
+            .wall_elapsed_ms = gpu_step.elapsedMs(t_start_ns, t_after_commit_ns),
+            .total_kernel_calls = telemetry.total(),
+        };
+        self.last_receipt = rcpt;
+        self.logStepTiming(if (prep.is_branching_tree) "verify_tree" else "verify_lin", m_verify, kv0, true, rcpt, rt0);
+        return rcpt;
+    }
+
     /// ONE single-owner atomic commit moving ALL 4 subsystems (GDN, Full-Attention KV/QSA,
     /// PLE, and active drafter) forward by `k_commit = accepted + 1` positions (`1..MAX_VERIFY_TOKENS`)
-    /// in ONE CommandBuffer. Zero per-subsystem rollback/rewind paths; works for ANY draft depth.
+    /// in ONE CommandBuffer. Zero per-subsystem rollback/rewind paths; works for ANY draft depth
+    /// and ANY branching tree path.
     pub fn commitSpeculativeRound(
         self: *MetalExecutor,
         slot: u32,
         accepted: u32,
         verified_tokens: []const u32,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        telemetry: *telemetry_mod.CallTelemetry,
+    ) ExecutorError!void {
+        return self.commitSpeculativeRoundPath(slot, accepted, verified_tokens, null, ple_ngram, telemetry);
+    }
+
+    pub fn commitSpeculativeRoundPath(
+        self: *MetalExecutor,
+        slot: u32,
+        accepted: u32,
+        verified_tokens: []const u32,
+        accepted_path_opt: ?[]const u32,
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!void {
@@ -1869,11 +2011,22 @@ pub const MetalExecutor = struct {
         }
         if (vc.active_kv_pos != sl.kv_pos) return error.NoActiveVerifyCapture;
 
-        // Generic fallback when `verifyStep` did not run `encodeVerify1Disp` (e.g. compact synthetic
-        // geometry with `hv != 32` or `M = 4..8` before `TL=4..8`): commit atomically by forwarding
-        // the `k_commit` verified tokens as a clean `.decode_batch` step (0 rewind!).
-        if (!vc.gdn_full_accept_valid) {
-            try forward_dataflow.guardSlowFallback(.spec_commit_replay_fallback, self.cfg, null, k_commit, self.active_route, "gdn_full_accept_invalid");
+        var default_path: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
+        for (0..k_commit) |pi| default_path[pi] = @intCast(pi);
+        const path: []const u32 = if (accepted_path_opt) |ap| blk_ap: {
+            if (ap.len != k_commit) return error.InvalidAcceptedCount;
+            for (ap) |node| {
+                if (node >= vc.active_len) return error.InvalidAcceptedCount;
+            }
+            break :blk_ap ap;
+        } else default_path[0..k_commit];
+        const is_seq_prefix = spec_decode.isSequentialPrefix(path);
+
+        // Generic fallback when `verifyStep` did not run `encodeVerify1Disp`/`encodeVerify1DispTree`
+        // (e.g. compact synthetic geometry with `hv != 32` or `routes/oq4e`): commit atomically by
+        // forwarding the `k_commit` verified tokens as clean `.decode_batch` steps (0 rewind!).
+        if (!vc.gdn_replay_valid) {
+            try forward_dataflow.guardSlowFallback(.spec_commit_replay_fallback, self.cfg, null, k_commit, self.active_route, "gdn_replay_invalid");
             vc.clearActive();
             for (verified_tokens) |tok| {
                 const one = [_]u32{tok};
@@ -1902,22 +2055,25 @@ pub const MetalExecutor = struct {
         var enc = try cb.beginComputeConcurrent();
 
         // 1. GDN (30 layers):
-        //    - Full accept (`k_commit == active_len`): ZERO GPU work! `gdn_states_alt`/`gdn_conv_states_alt`
-        //      already hold the exact final state from `encodeVerify1Disp`; flip `gdn_buf_idx` after commit.
-        //    - Partial accept (`k_commit < active_len`): replay exact `k_commit` steps from `(pk, pv, pg, conv_in)`.
+        //    - Full sequential accept on linear verify (`vc.gdn_full_accept_valid and is_seq_prefix and k_commit == active_len`):
+        //      ZERO GPU work! `gdn_states_alt`/`gdn_conv_states_alt` already hold the exact final state; flip `gdn_buf_idx`.
+        //    - Partial accept or branching tree path: replay exact `path[0..k_commit]` from `(pk, pv, pg, conv_in)`
+        //      with exact `conv_rows` matching `plugins/mtp.zig:7418`.
         const gdn_alt = sl.gdn_states_alt orelse return error.NoActiveVerifyCapture;
         const conv_alt = sl.gdn_conv_states_alt orelse return error.NoActiveVerifyCapture;
-        if (k_commit < active_len) {
+        const need_gdn_replay = !vc.gdn_full_accept_valid or !is_seq_prefix or k_commit < active_len;
+        if (need_gdn_replay) {
             const path_t = try scratch.allocTensor(&.{@intCast(k_commit)}, .int32);
             const ps = path_t.hostSlice(i32).?;
-            for (0..k_commit) |pi| ps[pi] = @intCast(pi);
+            for (0..k_commit) |pi| ps[pi] = @intCast(path[pi]);
             const n_path_t = try scratch.allocTensor(&.{1}, .int32);
             n_path_t.hostSlice(i32).?[0] = @intCast(k_commit);
             const conv_rows_t = try scratch.allocTensor(&.{3}, .int32);
             const crs = conv_rows_t.hostSlice(i32).?;
-            crs[0] = @intCast(k_commit);
-            crs[1] = @intCast(k_commit + 1);
-            crs[2] = @intCast(k_commit + 2);
+            for (0..3) |ci| {
+                const idx = k_commit + @as(u32, @intCast(ci));
+                crs[ci] = if (idx < 3) @intCast(idx) else @intCast(3 + path[idx - 3]);
+            }
 
             const t_i32: i32 = @intCast(active_len);
             for (0..sl.gdn_states.len) |gi| {
@@ -1982,6 +2138,7 @@ pub const MetalExecutor = struct {
         var full_layers: [128]*const model_weights.FullAttnTensorBlock = undefined;
         var ck_list: [128]qs.Tensor = undefined;
         var cv_list: [128]qs.Tensor = undefined;
+        var kraw_list: [128]qs.Tensor = undefined;
         var qsa_cat_list: [128]qs.Tensor = undefined;
         var qsa_nnew_list: [128]u32 = @splat(0);
         var qsa_rem_list: [128]u32 = @splat(0);
@@ -1994,6 +2151,7 @@ pub const MetalExecutor = struct {
         const qsa_hd: u32 = @max(self.cfg.qsa.head_dim, 128);
         const qsa_rope_dim: u32 = @min(self.cfg.rotaryDims(), qsa_hd);
         var fi: usize = 0;
+        var wave_a_ran = false;
         for (self.weights.layers) |*lw| {
             if (lw.attn != .full) continue;
             full_layers[fi] = &lw.attn.full;
@@ -2001,7 +2159,40 @@ pub const MetalExecutor = struct {
             ck.owner = vc.attn_cand_k[fi].owner;
             var cv = try qs.Tensor.initContiguous(vc.attn_cand_v[fi].mtlBuf(), vc.attn_cand_v[fi].byteOffset(), vc.attn_cand_v[fi].hostPtr(), &.{ 1, hkv, active_i, hd }, .bfloat16);
             cv.owner = vc.attn_cand_v[fi].owner;
-            if (k_commit < vc.active_len) {
+            var kraw_v = try qs.Tensor.initContiguous(vc.attn_cand_kraw[fi].mtlBuf(), vc.attn_cand_kraw[fi].byteOffset(), vc.attn_cand_kraw[fi].hostPtr(), &.{ k_i, @intCast(qsa_hd) }, .bfloat16);
+            kraw_v.owner = vc.attn_cand_kraw[fi].owner;
+
+            if (!is_seq_prefix) {
+                const ck_contig = try sc_cur.allocTensor(&.{ 1, hkv, k_i, hd }, .bfloat16);
+                const cv_contig = try sc_cur.allocTensor(&.{ 1, hkv, k_i, hd }, .bfloat16);
+                const kraw_contig = try sc_cur.allocTensor(&.{ k_i, @intCast(qsa_hd) }, .bfloat16);
+                const row_kraw_bytes: usize = @as(usize, qsa_hd) * 2;
+                for (path, 0..) |node, pi| {
+                    var ck_src = try ck.advanceBytes(@as(usize, node) * @as(usize, @intCast(ck.strides[2])) * 2);
+                    ck_src.shape[2] = 1;
+                    var ck_dst = try ck_contig.advanceBytes(pi * @as(usize, @intCast(ck_contig.strides[2])) * 2);
+                    ck_dst.shape[2] = 1;
+                    try qs.ops.copyStrided(dev, pcache, &enc, ck_src, ck_dst);
+
+                    var cv_src = try cv.advanceBytes(@as(usize, node) * @as(usize, @intCast(cv.strides[2])) * 2);
+                    cv_src.shape[2] = 1;
+                    var cv_dst = try cv_contig.advanceBytes(pi * @as(usize, @intCast(cv_contig.strides[2])) * 2);
+                    cv_dst.shape[2] = 1;
+                    try qs.ops.copyStrided(dev, pcache, &enc, cv_src, cv_dst);
+
+                    const kr_src_off = @as(usize, node) * row_kraw_bytes;
+                    const kr_dst_off = pi * row_kraw_bytes;
+                    var kr_src = try qs.Tensor.initContiguous(vc.attn_cand_kraw[fi].mtlBuf(), vc.attn_cand_kraw[fi].byteOffset() + kr_src_off, if (vc.attn_cand_kraw[fi].hostPtr()) |p| p + kr_src_off else null, &.{ 1, @intCast(qsa_hd) }, .bfloat16);
+                    kr_src.owner = vc.attn_cand_kraw[fi].owner;
+                    var kr_dst = try qs.Tensor.initContiguous(kraw_contig.mtlBuf(), kraw_contig.byteOffset() + kr_dst_off, if (kraw_contig.hostPtr()) |p| p + kr_dst_off else null, &.{ 1, @intCast(qsa_hd) }, .bfloat16);
+                    kr_dst.owner = kraw_contig.owner;
+                    try qs.ops.copyStrided(dev, pcache, &enc, kr_src, kr_dst);
+                }
+                ck = ck_contig;
+                cv = cv_contig;
+                kraw_v = kraw_contig;
+                wave_a_ran = true;
+            } else if (k_commit < vc.active_len) {
                 var ck_v = ck;
                 ck_v.shape[2] = k_i;
                 var cv_v = cv;
@@ -2012,15 +2203,59 @@ pub const MetalExecutor = struct {
                 try qs.ops.copyStrided(dev, pcache, &enc, cv_v, cv_contig);
                 ck = ck_contig;
                 cv = cv_contig;
+                wave_a_ran = true;
             }
             ck_list[fi] = ck;
             cv_list[fi] = cv;
+            kraw_list[fi] = kraw_v;
             fi += 1;
         }
         const n_full: usize = fi;
 
-        // Wave A -> B barrier only needed when partial-accept compacted `ck/cv` above.
-        if (k_commit < vc.active_len and n_full > 0) enc.memoryBarrierBuffers();
+        // Also gather non-sequential rows of `verify_h_stream` / `dflash2_taps` concurrently in Wave A!
+        var mtp_h_stream_use: qs.Tensor = vc.verify_h_stream;
+        if (!is_seq_prefix and mtp_host != null and vc.has_verify_h_stream) {
+            const kh: i32 = @intCast(@max(self.cfg.hc_count, 1) * self.cfg.hidden_size);
+            const row_b: usize = @as(usize, @intCast(kh)) * 2;
+            const gathered_h = try sc_cur.allocTensor(&.{ k_i, kh }, .bfloat16);
+            for (path, 0..) |node, pi| {
+                const s_off = @as(usize, node) * row_b;
+                const d_off = pi * row_b;
+                var hs_src = try qs.Tensor.initContiguous(vc.verify_h_stream.mtlBuf(), vc.verify_h_stream.byteOffset() + s_off, if (vc.verify_h_stream.hostPtr()) |p| p + s_off else null, &.{ 1, kh }, .bfloat16);
+                hs_src.owner = vc.verify_h_stream.owner;
+                var hs_dst = try qs.Tensor.initContiguous(gathered_h.mtlBuf(), gathered_h.byteOffset() + d_off, if (gathered_h.hostPtr()) |p| p + d_off else null, &.{ 1, kh }, .bfloat16);
+                hs_dst.owner = gathered_h.owner;
+                try qs.ops.copyStrided(dev, pcache, &enc, hs_src, hs_dst);
+            }
+            mtp_h_stream_use = gathered_h;
+            wave_a_ran = true;
+        }
+        var df2_taps_gathered: [spec_decode.MAX_DFLASH2_TAPS]qs.Tensor = undefined;
+        var df2_taps_use: []const qs.Tensor = vc.dflash2_taps[0..vc.dflash2_num_taps];
+        if (!is_seq_prefix and df2_ctx_pos_opt != null) {
+            const dw = &self.dflash2.?;
+            const h_dim: i32 = @intCast(dw.config.hidden_size);
+            const row_b: usize = @as(usize, dw.config.hidden_size) * 2;
+            for (0..dw.config.num_target_layers) |ti| {
+                const g_tap = try sc_cur.allocTensor(&.{ k_i, h_dim }, .bfloat16);
+                const src_tap = vc.dflash2_taps[ti];
+                for (path, 0..) |node, pi| {
+                    const s_off = @as(usize, node) * row_b;
+                    const d_off = pi * row_b;
+                    var ts_src = try qs.Tensor.initContiguous(src_tap.mtlBuf(), src_tap.byteOffset() + s_off, if (src_tap.hostPtr()) |p| p + s_off else null, &.{ 1, h_dim }, .bfloat16);
+                    ts_src.owner = src_tap.owner;
+                    var ts_dst = try qs.Tensor.initContiguous(g_tap.mtlBuf(), g_tap.byteOffset() + d_off, if (g_tap.hostPtr()) |p| p + d_off else null, &.{ 1, h_dim }, .bfloat16);
+                    ts_dst.owner = g_tap.owner;
+                    try qs.ops.copyStrided(dev, pcache, &enc, ts_src, ts_dst);
+                }
+                df2_taps_gathered[ti] = g_tap;
+            }
+            df2_taps_use = df2_taps_gathered[0..dw.config.num_target_layers];
+            wave_a_ran = true;
+        }
+
+        // Wave A -> B barrier only needed when partial-accept or non-sequential path compacted tensors above.
+        if (wave_a_ran) enc.memoryBarrierBuffers();
 
         // Wave B (concurrent): all Full-Attn KV appends + PLE rolling conv copy + QSA tail concat.
         var any_qsa_concat = false;
@@ -2043,8 +2278,7 @@ pub const MetalExecutor = struct {
             if (n_new_clamped > 0) any_qsa_new = true;
             if (rem > 0) any_qsa_rem = true;
 
-            var k_raw_v = try qs.Tensor.initContiguous(vc.attn_cand_kraw[idx_f].mtlBuf(), vc.attn_cand_kraw[idx_f].byteOffset(), vc.attn_cand_kraw[idx_f].hostPtr(), &.{ k_i, @intCast(qsa_hd) }, .bfloat16);
-            k_raw_v.owner = vc.attn_cand_kraw[idx_f].owner;
+            const k_raw_v = kraw_list[idx_f];
             if (t_len > 0) {
                 var tail_src = try qs.Tensor.initContiguous(sl.qsa_k_raw_tails[idx_f].mtlBuf(), sl.qsa_k_raw_tails[idx_f].byteOffset(), sl.qsa_k_raw_tails[idx_f].hostPtr(), &.{ @intCast(t_len), @intCast(qsa_hd) }, .bfloat16);
                 tail_src.owner = sl.qsa_k_raw_tails[idx_f].owner;
@@ -2056,16 +2290,50 @@ pub const MetalExecutor = struct {
                 qsa_cat_list[idx_f] = k_raw_v;
             }
         }
-        // 3. PLE rolling conv state (Layer 1) concurrently in Wave B.
+        // 3. PLE rolling conv state (Layer 1) concurrently in Wave B (handles BOTH linear & branching paths!).
         var ple_conv_committed = false;
         if (sl.ple_conv_state) |pcs| {
             if (vc.ple_conv_cat) |pcat| {
                 const state_len: usize = @intCast(pcs.shape[1]);
                 const c_tot: usize = @intCast(pcs.shape[2]);
-                const src_off_b: usize = @as(usize, k_commit) * c_tot * 2;
-                var src_sl = try qs.Tensor.initContiguous(pcat.mtlBuf(), pcat.byteOffset() + src_off_b, if (pcat.hostPtr()) |p| p + src_off_b else null, &.{ 1, @intCast(state_len), @intCast(c_tot) }, .bfloat16);
-                src_sl.owner = pcat.owner;
-                try qs.ops.copyStrided(dev, pcache, &enc, src_sl, pcs);
+                const row_b: usize = c_tot * 2;
+                if (is_seq_prefix) {
+                    const src_off_b: usize = @as(usize, k_commit) * row_b;
+                    var src_sl = try qs.Tensor.initContiguous(pcat.mtlBuf(), pcat.byteOffset() + src_off_b, if (pcat.hostPtr()) |p| p + src_off_b else null, &.{ 1, @intCast(state_len), @intCast(c_tot) }, .bfloat16);
+                    src_sl.owner = pcat.owner;
+                    try qs.ops.copyStrided(dev, pcache, &enc, src_sl, pcs);
+                } else {
+                    const kc_u: usize = @intCast(k_commit);
+                    if (kc_u < state_len) {
+                        const keep_old: usize = state_len - kc_u;
+                        const old_src_off = kc_u * row_b;
+                        var old_src = try qs.Tensor.initContiguous(pcat.mtlBuf(), pcat.byteOffset() + old_src_off, if (pcat.hostPtr()) |p| p + old_src_off else null, &.{ 1, @intCast(keep_old), @intCast(c_tot) }, .bfloat16);
+                        old_src.owner = pcat.owner;
+                        var old_dst = try qs.Tensor.initContiguous(pcs.mtlBuf(), pcs.byteOffset(), pcs.hostPtr(), &.{ 1, @intCast(keep_old), @intCast(c_tot) }, .bfloat16);
+                        old_dst.owner = pcs.owner;
+                        try qs.ops.copyStrided(dev, pcache, &enc, old_src, old_dst);
+                        for (path, 0..) |node, pi| {
+                            const s_off = (state_len + @as(usize, node)) * row_b;
+                            const d_off = (keep_old + pi) * row_b;
+                            var r_src = try qs.Tensor.initContiguous(pcat.mtlBuf(), pcat.byteOffset() + s_off, if (pcat.hostPtr()) |p| p + s_off else null, &.{ 1, 1, @intCast(c_tot) }, .bfloat16);
+                            r_src.owner = pcat.owner;
+                            var r_dst = try qs.Tensor.initContiguous(pcs.mtlBuf(), pcs.byteOffset() + d_off, if (pcs.hostPtr()) |p| p + d_off else null, &.{ 1, 1, @intCast(c_tot) }, .bfloat16);
+                            r_dst.owner = pcs.owner;
+                            try qs.ops.copyStrided(dev, pcache, &enc, r_src, r_dst);
+                        }
+                    } else {
+                        for (0..state_len) |dst_r| {
+                            const node = path[kc_u - state_len + dst_r];
+                            const s_off = (state_len + @as(usize, node)) * row_b;
+                            const d_off = dst_r * row_b;
+                            var r_src = try qs.Tensor.initContiguous(pcat.mtlBuf(), pcat.byteOffset() + s_off, if (pcat.hostPtr()) |p| p + s_off else null, &.{ 1, 1, @intCast(c_tot) }, .bfloat16);
+                            r_src.owner = pcat.owner;
+                            var r_dst = try qs.Tensor.initContiguous(pcs.mtlBuf(), pcs.byteOffset() + d_off, if (pcs.hostPtr()) |p| p + d_off else null, &.{ 1, 1, @intCast(c_tot) }, .bfloat16);
+                            r_dst.owner = pcs.owner;
+                            try qs.ops.copyStrided(dev, pcache, &enc, r_src, r_dst);
+                        }
+                    }
+                }
                 ple_conv_committed = true;
             }
         }
@@ -2161,7 +2429,7 @@ pub const MetalExecutor = struct {
                 &sl.mtp.?,
                 accepted,
                 verified_tokens,
-                vc.verify_h_stream,
+                mtp_h_stream_use,
                 base_pos,
             );
         }
@@ -2177,7 +2445,7 @@ pub const MetalExecutor = struct {
                 df2_pos,
                 dw,
                 ds,
-                vc.dflash2_taps[0..dw.config.num_target_layers],
+                df2_taps_use,
                 k_commit,
             );
         }

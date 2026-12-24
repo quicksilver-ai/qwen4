@@ -77,6 +77,14 @@ pub const DFlash2TapSpec = struct {
     }
 };
 
+/// Returns `true` iff `path` is the contiguous sequential prefix `[0, 1, ..., path.len - 1]`.
+pub fn isSequentialPrefix(path: []const u32) bool {
+    for (path, 0..) |node, i| {
+        if (node != @as(u32, @intCast(i))) return false;
+    }
+    return true;
+}
+
 /// Read-only capture buffers written during `verifyStep` (`2..MAX_VERIFY_TOKENS` rows)
 /// and consumed exclusively by `commitSpeculativeRound`.
 pub const VerifyCaptureState = struct {
@@ -89,6 +97,10 @@ pub const VerifyCaptureState = struct {
     /// `slot.gdn_states_alt` / `slot.gdn_conv_states_alt` (via `encodeVerify1Disp`),
     /// allowing `k_commit == active_len` to commit GDN via a zero-cost ping-pong flip.
     gdn_full_accept_valid: bool = false,
+    /// True iff `verifyStep` populated per-layer GDN replay prework (`pk, pv, pg, conv_in`)
+    /// via `encodeVerify1Disp` (linear) or `encodeVerify1DispTree` (branching tree), allowing
+    /// single-CB `encodeDecodeReplay` commit along any accepted tree path.
+    gdn_replay_valid: bool = false,
 
     /// Per-GDN-layer replay prework written by `encodeVerify1Disp`:
     ///   `pk`: `[MAX_VERIFY_TOKENS, hk(16), dk(128)] f32`
@@ -142,6 +154,7 @@ pub const VerifyCaptureState = struct {
         self.attn_cand_kraw = &.{};
         self.active_len = 0;
         self.gdn_full_accept_valid = false;
+        self.gdn_replay_valid = false;
         self.dflash2_num_taps = 0;
         self.dflash2_captured_rows = 0;
     }
@@ -151,6 +164,7 @@ pub const VerifyCaptureState = struct {
         self.active_kv_pos = 0;
         self.active_tokens = @splat(0);
         self.gdn_full_accept_valid = false;
+        self.gdn_replay_valid = false;
         self.dflash2_captured_rows = 0;
     }
 };

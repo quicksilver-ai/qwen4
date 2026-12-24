@@ -28,6 +28,7 @@ const model_weights = @import("../shared/model_weights.zig");
 const linear_dispatch = @import("../shared/linear_dispatch.zig");
 const quickweights = @import("../shared/quickweights.zig");
 const ple_hash = @import("../shared/ple_hash.zig");
+const spec_tree = @import("../shared/spec_tree.zig");
 const spec_decode = @import("../shared/spec_decode.zig");
 const drafter_mtp = @import("../shared/drafter_mtp.zig");
 const forward_plan = @import("forward_plan.zig");
@@ -1339,7 +1340,9 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         (spec.active_route == .hint8 and spec.tokens_in_step < HINT4L_UNPACK_MIN_M);
     const has_tnx_gdn_dec_1disp = spec.active_route == .hint8 and
         (turbonax_gdn.decode_1disp.isServedTl(@intCast(spec.tokens_in_step)) or
-            (spec.regime == .tree_verify and turbonax_gdn.verify_1disp.isServedTl(@intCast(spec.tokens_in_step)))) and
+            (spec.regime == .tree_verify and
+                (turbonax_gdn.verify_1disp.isServedTl(@intCast(spec.tokens_in_step)) or
+                    turbonax_gdn.verify_1disp.isServedTreeTl(@intCast(spec.tokens_in_step))))) and
         spec.cfg.hidden_size == 2048 and
         spec.gdn_hk == 16 and spec.gdn_hv == 32 and spec.gdn_dk == 128;
     const has_tnx_gdn_small_pre = spec.active_route == .hint8 and
@@ -2605,6 +2608,128 @@ pub fn encodeQ2LmHeadGreedyArgmaxWithK(
     }
 }
 
+/// Shared zero-drain Q2-G64 LM-Head + Exact HINT8 Top-K (`top_k in 1..32`, `need_lse=true`)
+/// returning exact top-K token IDs (`dst_top_ids [m, top_k] i32`) and exact logprobs
+/// (`dst_top_lps [m, top_k] f32`) for DFlash2 `candidate_selector`.
+pub fn encodeQ2LmHeadTopK(
+    dev: qs.Device,
+    pcache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    x_bf16: qs.Tensor,
+    lm_head_h8: @FieldType(model_weights.LinearTensor, "hint8"),
+    q2: model_weights.LmHeadQ2,
+    top_k: u32,
+    dst_top_ids: qs.Tensor,
+    dst_top_lps: qs.Tensor,
+    nonfinite_flag: ?qs.Tensor,
+    sc: Q2LmHeadScratch,
+) DataflowError!void {
+    const q2m = turbonax_nax_int8.q2_lm_head;
+    if (x_bf16.ndim != 2 or x_bf16.dtype != .bfloat16) return error.InvalidShape;
+    const m_i32: i32 = x_bf16.shape[0];
+    if (m_i32 < 1 or m_i32 > 16 or top_k == 0 or top_k > 32) return error.InvalidShape;
+    const m_u32: u32 = @intCast(m_i32);
+    const k_u32: u32 = q2.k_dim;
+    const vocab: u32 = q2.vocab;
+    if (x_bf16.shape[1] != @as(i32, @intCast(k_u32)) or k_u32 < 256 or (k_u32 % 256) != 0) {
+        return error.InvalidShape;
+    }
+
+    const x_rot_f16 = try viewAs(sc.x_rot_f16, &.{ m_i32, @intCast(k_u32) }, .float16);
+    if (k_u32 == 2048 and turbonax_quant.hint8_rot.Domain.accepts(m_u32, k_u32)) {
+        _ = try turbonax_quant.encodeHint8Rot(dev, pcache, enc, .{
+            .x = x_bf16,
+            .x_rot = x_rot_f16,
+        });
+    } else {
+        _ = try turbonax.qwen4.int8.encodeH256Rot(dev, pcache, enc, .{
+            .x_in = x_bf16,
+            .x_rot_out = x_rot_f16,
+        });
+    }
+    enc.memoryBarrierBuffers();
+
+    const use_gemv = m_u32 <= 3 and k_u32 <= 2048;
+    const bn: u32 = if (use_gemv) 128 else 64;
+    const num_tgs: u32 = if (use_gemv) q2m.numTgsForGemv(vocab) else q2m.numTgsForNaxSmallM(vocab);
+    if (num_tgs < q2m.MIN_NUM_TGS) return error.InvalidShape;
+
+    const out_v = try viewAs(sc.out_v, &.{ m_i32, @intCast(num_tgs), 4 }, .float32);
+    const out_i = try viewAs(sc.out_i, &.{ m_i32, @intCast(num_tgs), 4 }, .int32);
+    const out_max = try viewAs(sc.out_max orelse return error.InvalidShape, &.{ m_i32, @intCast(num_tgs) }, .float32);
+    const out_sum = try viewAs(sc.out_sum orelse return error.InvalidShape, &.{ m_i32, @intCast(num_tgs) }, .float32);
+
+    const p1_spec: q2m.Q2Pass1Spec = .{
+        .m_rows = m_u32,
+        .k_dim = k_u32,
+        .n_tot = vocab,
+        .vocab = vocab,
+        .has_mask = false,
+        .need_lse = true,
+    };
+    if (use_gemv) {
+        qwen4_model.kernel_hook.emit(.{ .kernel = "q2_g64_gemv_top32_lse1+rerank_topk", .stage = "lm_head", .m_rows = m_u32 });
+        const bundle = try q2m.q2GemvBundleFor(m_u32, true);
+        const pso = try pcache.getOrCompileBundle(dev, bundle);
+        try q2m.encodeQ2GemvTop32WithPso(enc, pso, p1_spec, x_rot_f16, q2.wq_q2, q2.ws_q2, q2.wb_q2, q2.dummy_mask, out_v, out_i, out_max, out_sum);
+    } else {
+        qwen4_model.kernel_hook.emit(.{ .kernel = "q2_g64_nax_smallm_lse1+rerank_topk", .stage = "lm_head", .m_rows = m_u32 });
+        const pso = try pcache.getOrCompileBundle(dev, q2m.q2_nax_smallm_lse1_bundle);
+        try q2m.encodeQ2NaxSmallMWithPso(enc, pso, p1_spec, x_rot_f16, q2.wq_q2, q2.ws_q2, q2.wb_q2, q2.dummy_mask, out_v, out_i, out_max, out_sum);
+    }
+    enc.memoryBarrierBuffers();
+
+    const rerank_pso = try pcache.getOrCompileBundle(dev, q2m.q2_rerank_blk_lse_bundle);
+    try q2m.encodeQ2RerankBlkWithPso(
+        enc,
+        rerank_pso,
+        .{
+            .m_rows = m_u32,
+            .k_dim = k_u32,
+            .n_tot = vocab,
+            .vocab = vocab,
+            .num_tgs = num_tgs,
+            .topk = top_k,
+            .need_lse = true,
+        },
+        x_rot_f16,
+        lm_head_h8.w_q,
+        lm_head_h8.w_s,
+        out_v,
+        out_i,
+        out_max,
+        out_sum,
+        dst_top_ids,
+        dst_top_lps,
+    );
+
+    if (nonfinite_flag) |nf| {
+        const rem = vocab % bn;
+        if (rem == 0 or rem >= 4) {
+            const flat_elems: i32 = @intCast(@as(u64, m_u32) * @as(u64, num_tgs) * 4);
+            const out_v_flat = try viewAs(out_v, &.{ 1, flat_elems }, .float32);
+            _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32Stage1(dev, pcache, enc, .{
+                .logits = out_v_flat,
+                .part_val = sc.part_val,
+                .part_idx = sc.part_idx,
+                .nonfinite_flag = nf,
+            });
+        } else {
+            const valid_per_row: i32 = @intCast((@as(u64, num_tgs) - 1) * 4 + rem);
+            const row_stride_b: usize = @as(usize, num_tgs) * 4 * 4;
+            for (0..m_u32) |r| {
+                const row_v = try viewAs(try out_v.advanceBytes(r * row_stride_b), &.{ 1, valid_per_row }, .float32);
+                _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32Stage1(dev, pcache, enc, .{
+                    .logits = row_v,
+                    .part_val = sc.part_val,
+                    .part_idx = sc.part_idx,
+                    .nonfinite_flag = nf,
+                });
+            }
+        }
+    }
+}
+
 /// Optional GPU-resident token IDs input for 1-CB chained speculative draft -> verify
 /// (`encodeForwardStepIntoEncoder` with zero CPU-side token readback between draft and verify).
 pub const DeviceVerifyInput = struct {
@@ -2640,6 +2765,23 @@ pub const PreparedForwardStep = struct {
     ple_next_prev_toks: [8]u32,
     ple_zero_state_hoisted: ?qs.Tensor,
     device_ids_opt: ?DeviceVerifyInput,
+    /// Optional GPU Q2-G64 + HINT8 rerank greedy output sink (usable for BOTH device-staged
+    /// 1-CB chains and host-staged branching-tree verify steps!).
+    q2_greedy_ids_out: ?qs.Tensor = null,
+    q2_nonfinite_flag: ?qs.Tensor = null,
+    /// Optional host-staged branching-tree verify metadata (all buffers allocated BEFORE
+    /// `StepScope.begin`, zero CPU writes inside an open Metal CommandBuffer).
+    verify_tree: ?spec_tree.SpecTree = null,
+    is_branching_tree: bool = false,
+    tree_rope_depth_angles: ?qs.Tensor = null,
+    tree_gdn_parents: ?qs.Tensor = null,
+    tree_ple_taps: ?qs.Tensor = null,
+    tree_qsa_ancb: ?qs.Tensor = null,
+    tree_qsa_gids: ?qs.Tensor = null,
+    tree_qsa_vflags: ?qs.Tensor = null,
+    tree_qsa_tail_len: u32 = 0,
+    tree_qsa_n_new: u32 = 0,
+    tree_dense_mask: ?qs.Tensor = null,
 };
 
 /// Metadata returned by `encodeForwardStepIntoEncoder` so callers (`executeForwardStep` or
@@ -2647,6 +2789,7 @@ pub const PreparedForwardStep = struct {
 pub const EncodedForwardMeta = struct {
     is_readonly_verify: bool,
     vc_gdn_full_accept: bool,
+    vc_gdn_replay_valid: bool,
     gdn_wrote_alt: bool,
     ple_conv_updated: bool,
     ple_prev_updated: bool,
@@ -2676,12 +2819,56 @@ pub fn prepareForwardStep(
     ple_opt: ?gpu_step.PleStepBinding,
     ple_ngram: ?*const ple_hash.NgramHash,
 ) DataflowError!PreparedForwardStep {
-    const m_u32: u32 = if (tokens_opt) |toks|
+    return prepareForwardStepTree(
+        dev,
+        scratch,
+        weights,
+        cfg,
+        active_route,
+        regime,
+        tokens_opt,
+        device_ids_opt,
+        null,
+        null,
+        null,
+        slot_state,
+        emit_logits,
+        ple_opt,
+        ple_ngram,
+    );
+}
+
+pub fn prepareForwardStepTree(
+    dev: qs.Device,
+    scratch: *qs.Arena,
+    weights: *const model_weights.LoadedQwen4Weights,
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    regime: forward_plan.ExecRegime,
+    tokens_opt: ?[]const u32,
+    device_ids_opt: ?DeviceVerifyInput,
+    verify_tree_opt: ?*const spec_tree.SpecTree,
+    q2_greedy_ids_out_opt: ?qs.Tensor,
+    q2_nonfinite_flag_opt: ?qs.Tensor,
+    slot_state: *const SlotDataflowState,
+    emit_logits: bool,
+    ple_opt: ?gpu_step.PleStepBinding,
+    ple_ngram: ?*const ple_hash.NgramHash,
+) DataflowError!PreparedForwardStep {
+    const m_u32: u32 = if (verify_tree_opt) |vt|
+        vt.len
+    else if (tokens_opt) |toks|
         @intCast(toks.len)
     else if (device_ids_opt) |din|
         @intCast(din.ids_i32.shape[0])
     else
         return error.InvalidShape;
+    const is_branching_tree: bool = if (verify_tree_opt) |vt|
+        (regime == .tree_verify and vt.len >= 2 and !vt.isLinearChain())
+    else
+        false;
+    if (is_branching_tree and device_ids_opt != null) return error.InvalidShape;
+    const eff_tokens_opt: ?[]const u32 = if (verify_tree_opt) |vt| vt.tokens[0..vt.len] else tokens_opt;
     const m: i32 = @intCast(m_u32);
     const h_u32: u32 = cfg.hidden_size;
     const h: i32 = @intCast(h_u32);
@@ -2758,7 +2945,7 @@ pub fn prepareForwardStep(
     // Populate initial HC stream from `embed_tokens` on host when host tokens are provided.
     // When `device_ids_opt` is set, `encodeForwardStepIntoEncoder` gathers directly on GPU via `embedTakeTile`.
     if (device_ids_opt == null) {
-        const tokens = tokens_opt orelse return error.InvalidShape;
+        const tokens = eff_tokens_opt orelse return error.InvalidShape;
         const emb_s = weights.embed_tokens.hostSlice(u16).?;
         const ha_s = sc.h_a.hostSlice(u16).?;
         const v_u: usize = @intCast(vocab);
@@ -2800,28 +2987,52 @@ pub fn prepareForwardStep(
             const ple_out = sc.ple_out.?;
 
             if (device_ids_opt == null) {
-                const tokens = tokens_opt orelse return error.InvalidShape;
+                const tokens = eff_tokens_opt orelse return error.InvalidShape;
                 const ctx_len: usize = @intCast(nsz - 1);
                 var prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32 = @splat(nh.eos);
                 if (slot_state.ple_prev_valid) {
                     for (0..ctx_len) |k| prev_ctx[k] = slot_state.ple_prev_toks[k];
                 }
                 const toks_s = ple_toks.hostSlice(u32).?;
-                for (0..tokens.len) |ti| {
-                    const base_w = ti * @as(usize, @intCast(nsz));
-                    toks_s[base_w] = tokens[ti];
-                    for (1..@as(usize, @intCast(nsz))) |pos| {
-                        toks_s[base_w + pos] = if (ti >= pos)
-                            tokens[ti - pos]
-                        else
-                            prev_ctx[ctx_len + ti - pos];
+                if (is_branching_tree) {
+                    // Branching tree PLE n-gram tokens: walk `tree.parents` per node `ti`,
+                    // mirroring `plugins/plugins/qwen4_hint8/src/ple.zig:231`.
+                    const vt = verify_tree_opt.?;
+                    for (0..tokens.len) |ti| {
+                        const base_w = ti * @as(usize, @intCast(nsz));
+                        var cur_node: i32 = @intCast(ti);
+                        var back_hist: usize = 0;
+                        for (0..@as(usize, @intCast(nsz))) |pos| {
+                            if (cur_node >= 0) {
+                                const cu: usize = @intCast(cur_node);
+                                toks_s[base_w + pos] = vt.tokens[cu];
+                                cur_node = vt.parents[cu];
+                            } else {
+                                toks_s[base_w + pos] = if (back_hist < ctx_len)
+                                    prev_ctx[ctx_len - 1 - back_hist]
+                                else
+                                    nh.eos;
+                                back_hist += 1;
+                            }
+                        }
                     }
+                } else {
+                    for (0..tokens.len) |ti| {
+                        const base_w = ti * @as(usize, @intCast(nsz));
+                        toks_s[base_w] = tokens[ti];
+                        for (1..@as(usize, @intCast(nsz))) |pos| {
+                            toks_s[base_w + pos] = if (ti >= pos)
+                                tokens[ti - pos]
+                            else
+                                prev_ctx[ctx_len + ti - pos];
+                        }
+                    }
+                    for (0..ctx_len) |k| {
+                        const idx_seq = tokens.len + k;
+                        ple_next_prev_toks[k] = if (idx_seq < ctx_len) prev_ctx[idx_seq] else tokens[idx_seq - ctx_len];
+                    }
+                    ple_prev_updated = true;
                 }
-                for (0..ctx_len) |k| {
-                    const idx_seq = tokens.len + k;
-                    ple_next_prev_toks[k] = if (idx_seq < ctx_len) prev_ctx[idx_seq] else tokens[idx_seq - ctx_len];
-                }
-                ple_prev_updated = true;
             }
 
             const ple_fmt: qwen4_model.dispatch.PleRowFormat = @enumFromInt(@intFromEnum(weights.ple_format));
@@ -2867,6 +3078,74 @@ pub fn prepareForwardStep(
         }
     }
 
+    // Stage all branching-tree verify metadata monotonically into `scratch` BEFORE opening
+    // the Metal CommandBuffer (zero CPU writes inside an open CB).
+    var tree_rope_depth_angles: ?qs.Tensor = null;
+    var tree_gdn_parents: ?qs.Tensor = null;
+    var tree_ple_taps: ?qs.Tensor = null;
+    var tree_qsa_ancb: ?qs.Tensor = null;
+    var tree_qsa_gids: ?qs.Tensor = null;
+    var tree_qsa_vflags: ?qs.Tensor = null;
+    var tree_qsa_tail_len: u32 = 0;
+    var tree_qsa_n_new: u32 = 0;
+    var tree_dense_mask: ?qs.Tensor = null;
+    if (is_branching_tree) {
+        const vt = verify_tree_opt.?;
+        if (sc.attn_rope_angles != null and sc.attn_rope_probe != null) {
+            tree_rope_depth_angles = try scratch.allocTensor(&.{ m, 64 }, .float32);
+        }
+        if (turbonax_gdn.verify_1disp.isServedTreeTl(m_u32)) {
+            const gtp = try scratch.allocTensor(&.{@intCast(6 * m_u32)}, .int32);
+            vt.fillGdnTreeTable(gtp.hostSlice(i32).?);
+            tree_gdn_parents = gtp;
+        }
+        if (has_ple_layer) {
+            const ple_dil: u32 = @max(cfg.ple.ngram_size, 1);
+            const ple_st_len: u32 = if (slot_state.ple_conv_state) |pcs|
+                @intCast(pcs.shape[1])
+            else
+                (ple_k_size_u32 -| 1) * ple_dil;
+            const ptt = try scratch.allocTensor(&.{@intCast(m_u32 * ple_k_size_u32)}, .int32);
+            vt.fillPleConvTaps(ptt.hostSlice(i32).?, ple_st_len, ple_k_size_u32, ple_dil);
+            tree_ple_taps = ptt;
+        }
+        const qsa_blk_sz: u32 = @max(cfg.qsa.compress_ratio, 1);
+        const nb_cached_0: u32 = if (slot_state.qsa_nb_cached.len > 0) slot_state.qsa_nb_cached[0] else (slot_state.kv_pos / qsa_blk_sz);
+        const tail_len_0: u32 = if (slot_state.qsa_k_tail_lens.len > 0) slot_state.qsa_k_tail_lens[0] else (slot_state.kv_pos % qsa_blk_sz);
+        const eff_depth_len: u32 = vt.max_depth + 1;
+        const n_new_tree: u32 = (tail_len_0 + eff_depth_len) / qsa_blk_sz;
+        const nb_after_tree: u32 = nb_cached_0 + n_new_tree;
+        tree_qsa_tail_len = tail_len_0;
+        tree_qsa_n_new = n_new_tree;
+
+        const ancb = try scratch.allocTensor(&.{m}, .uint32);
+        @memcpy(ancb.hostSlice(u32).?, vt.anc_masks[0..m_u32]);
+        tree_qsa_ancb = ancb;
+
+        if (n_new_tree > 0 and n_new_tree <= 8) {
+            const gids = try scratch.allocTensor(&.{@intCast(n_new_tree * m_u32 * qsa_blk_sz)}, .int32);
+            const vflags = try scratch.allocTensor(&.{@intCast(n_new_tree * m_u32)}, .int32);
+            vt.fillQsaScoreExtraTables(gids.hostSlice(i32).?, vflags.hostSlice(i32).?, tail_len_0, n_new_tree, qsa_blk_sz);
+            tree_qsa_gids = gids;
+            tree_qsa_vflags = vflags;
+        }
+
+        const qsa_total_kv_tree: u32 = slot_state.kv_pos + eff_depth_len;
+        const will_use_sparse = useSparseQsaForChunk(cfg.qsa.budget, qsa_blk_sz, qsa_total_kv_tree, nb_after_tree) and
+            active_route == .hint8 and cfg.num_attention_heads == 16 and cfg.num_key_value_heads == 2 and
+            cfg.head_dim == 256 and cfg.rotaryDims() == 64 and cfg.qsa.n_heads == 4 and cfg.qsa.head_dim == 128 and
+            qsa_blk_sz == 4 and nb_cached_0 > 0 and n_new_tree <= 8;
+        if (!will_use_sparse) {
+            const total_kv_t: u32 = slot_state.kv_pos + m_u32;
+            const dmask = try scratch.allocTensor(&.{ 1, 1, m, @intCast(total_kv_t) }, .bfloat16);
+            vt.fillDenseSdpaTreeMaskBf16(dmask.hostSlice(u16).?, slot_state.kv_pos);
+            tree_dense_mask = dmask;
+        }
+    }
+
+    const eff_q2_ids_out: ?qs.Tensor = q2_greedy_ids_out_opt orelse if (device_ids_opt) |din| din.q2_greedy_ids_out else null;
+    const eff_q2_nf: ?qs.Tensor = q2_nonfinite_flag_opt orelse if (device_ids_opt) |din| din.q2_nonfinite_flag else null;
+
     return .{
         .m_u32 = m_u32,
         .gdn_hv = gdn_hv,
@@ -2884,6 +3163,19 @@ pub fn prepareForwardStep(
         .ple_next_prev_toks = ple_next_prev_toks,
         .ple_zero_state_hoisted = ple_zero_state_hoisted,
         .device_ids_opt = device_ids_opt,
+        .q2_greedy_ids_out = eff_q2_ids_out,
+        .q2_nonfinite_flag = eff_q2_nf,
+        .verify_tree = if (verify_tree_opt) |vt| vt.* else null,
+        .is_branching_tree = is_branching_tree,
+        .tree_rope_depth_angles = tree_rope_depth_angles,
+        .tree_gdn_parents = tree_gdn_parents,
+        .tree_ple_taps = tree_ple_taps,
+        .tree_qsa_ancb = tree_qsa_ancb,
+        .tree_qsa_gids = tree_qsa_gids,
+        .tree_qsa_vflags = tree_qsa_vflags,
+        .tree_qsa_tail_len = tree_qsa_tail_len,
+        .tree_qsa_n_new = tree_qsa_n_new,
+        .tree_dense_mask = tree_dense_mask,
     };
 }
 
@@ -3070,10 +3362,27 @@ pub fn encodeForwardStepIntoEncoder(
 
     // Compute exact F32 `[cos(32), sin(32)]` RoPE angle table on GPU via `qs_rope_mlx_f32` (`.mlx`),
     // 64/64 bit-exact with plugin `qk_norm_rope.ropeAngleRows` at every `kv_pos`.
+    // For branching trees, compute contiguous depth rows `[kv_pos .. kv_pos + max_depth]` on GPU
+    // and gather row `tree.depths[r]` into `ang_t[r]` (preserving 64/64 GPU bit-identity).
+    const is_branching_tree = prep.is_branching_tree and prep.verify_tree != null;
     if (sc.attn_rope_angles) |ang_t| {
         if (sc.attn_rope_probe) |probe_t| {
-            try qs.ops.rope(dev, pcache, enc, probe_t, try viewAs(ang_t, &.{ 1, 1, m, 64 }, .float32), 64, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos), .mlx);
-            enc.memoryBarrierBuffers();
+            if (is_branching_tree) {
+                const depth_ang = prep.tree_rope_depth_angles.?;
+                const vt = &prep.verify_tree.?;
+                try qs.ops.rope(dev, pcache, enc, probe_t, try viewAs(depth_ang, &.{ 1, 1, m, 64 }, .float32), 64, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos), .mlx);
+                enc.memoryBarrierBuffers();
+                for (0..@as(usize, @intCast(m_u32))) |r| {
+                    const d_idx: usize = @intCast(vt.depths[r]);
+                    const src_row = try viewAs(try depth_ang.advanceBytes(d_idx * 64 * 4), &.{ 1, 64 }, .float32);
+                    const dst_row = try viewAs(try ang_t.advanceBytes(r * 64 * 4), &.{ 1, 64 }, .float32);
+                    try qs.ops.copyStrided(dev, pcache, enc, src_row, dst_row);
+                }
+                enc.memoryBarrierBuffers();
+            } else {
+                try qs.ops.rope(dev, pcache, enc, probe_t, try viewAs(ang_t, &.{ 1, 1, m, 64 }, .float32), 64, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos), .mlx);
+                enc.memoryBarrierBuffers();
+            }
         }
     }
 
@@ -3084,7 +3393,8 @@ pub fn encodeForwardStepIntoEncoder(
     var deferred_write = false;
     var gdn_wrote_alt = false;
     const is_readonly_verify = (regime == .tree_verify and slot_state.verify_capture != null and m_u32 >= 2 and m_u32 <= spec_decode.MAX_VERIFY_TOKENS);
-    var vc_gdn_full_accept = is_readonly_verify;
+    var vc_gdn_full_accept = is_readonly_verify and !is_branching_tree;
+    var vc_gdn_replay_valid = is_readonly_verify;
     var gdn_idx: usize = 0;
     var full_idx: usize = 0;
     var pending_qsa_nb: [128]u32 = @splat(0);
@@ -3142,7 +3452,8 @@ pub fn encodeForwardStepIntoEncoder(
                 const can_ple_joined = ple_geom_ok and !can_ple_v2 and
                     m_u32 >= turbonax_hc.ple.JOINED_MIN_M and m_u32 <= turbonax_hc.ple.JOINED_MAX_M;
 
-                if (can_ple_v2) {
+                var ple_conv_cat_built = false;
+                if (can_ple_v2 and !is_branching_tree) {
                     // Plugin-exact `L311` (deferred_write fused) / `L753` (`encodePleGateNormConvAddV2`, M >= 64, !has_prev).
                     const pkv = sc.ple_kv.?;
                     try linear_dispatch.encodeLinear(dev, pcache, enc, ple_emb, pw.joined_kv.?, pkv, &ple_emb_cache, lin_sc_ple);
@@ -3164,7 +3475,8 @@ pub fn encodeForwardStepIntoEncoder(
                     std.mem.swap(qs.Tensor, &h_cur, &h_nxt);
                     deferred_write = false;
                 } else if (can_ple_joined) {
-                    // Plugin-exact `L103` (`encodePleGateNormJoined`) + `L110`/`L296` (`encodePleDilatedConvAdd`), 1 <= M <= 64.
+                    // Plugin-exact `L103` (`encodePleGateNormJoined`) + `L110`/`L296` (linear) or
+                    // `qwen4_model.encodePleTreeConvAdd` (branching tree), 1 <= M <= 64.
                     if (deferred_write) {
                         try encodeHcWrite(dev, pcache, enc, h_cur, br_out, inj_cur, h_nxt, ple_tmp_a);
                         std.mem.swap(qs.Tensor, &h_cur, &h_nxt);
@@ -3184,15 +3496,51 @@ pub fn encodeForwardStepIntoEncoder(
                         .eps = cfg.rms_norm_eps,
                     });
                     enc.memoryBarrierBuffers();
-                    _ = try turbonax_hc.encodePleDilatedConvAdd(dev, pcache, enc, .{
-                        .prev_state = if (has_prev) slot_state.ple_conv_state.? else null,
-                        .gvn = ple_tmp_c,
-                        .gv = ple_tmp_a,
-                        .stream_in = h_cur,
-                        .conv_w = pw.conv_w,
-                        .out = h_nxt,
-                        .new_state = ple_conv_next,
-                    });
+                    if (is_readonly_verify and is_branching_tree) {
+                        const ple_prev_state_cap: qs.Tensor = if (slot_state.ple_conv_state) |pcs|
+                            pcs
+                        else
+                            ple_zero_state_hoisted.?;
+                        const state_len: u32 = @intCast(ple_prev_state_cap.shape[1]);
+                        const pcat_raw = if (slot_state.verify_capture.?.ple_conv_cat) |pcat|
+                            pcat
+                        else
+                            try scratch.allocTensor(&.{ 1, @as(i32, @intCast(state_len)) + m, kh }, .bfloat16);
+                        const pcat_2d = try viewAs(pcat_raw, &.{ @as(i32, @intCast(state_len)) + m, kh }, .bfloat16);
+                        const prev_2d = try viewAs(ple_prev_state_cap, &.{ @intCast(state_len), kh }, .bfloat16);
+                        const gvn_2d = try viewAs(ple_tmp_c, &.{ m, kh }, .bfloat16);
+                        if (!has_prev) {
+                            const prev_zeros = try scratch.allocTensor(&.{ @intCast(state_len), kh }, .bfloat16);
+                            try qs.ops.fillU32(dev, pcache, enc, try viewAs(prev_zeros, &.{@divExact(@as(i32, @intCast(prev_zeros.nbytes())), 4)}, .uint32), 0);
+                            enc.memoryBarrierBuffers();
+                            try qs.ops.concatAxis2(dev, pcache, enc, prev_zeros, gvn_2d, pcat_2d, 1, state_len, m_u32, @intCast(kh));
+                        } else {
+                            try qs.ops.concatAxis2(dev, pcache, enc, prev_2d, gvn_2d, pcat_2d, 1, state_len, m_u32, @intCast(kh));
+                        }
+                        ple_conv_cat_built = true;
+                        enc.memoryBarrierBuffers();
+                        _ = try qwen4_model.dispatch.encodePleTreeConvAdd(dev, pcache, enc, .{
+                            .conv_cat = pcat_2d,
+                            .conv_w = pw.conv_w,
+                            .tap_idx = prep.tree_ple_taps.?,
+                            .gv = try viewAs(ple_tmp_a, &.{ m, kh }, .bfloat16),
+                            .stream_in = try viewAs(h_cur, &.{ m, kh }, .bfloat16),
+                            .out = try viewAs(h_nxt, &.{ m, kh }, .bfloat16),
+                            .w_nodes = m_u32,
+                            .ch = @intCast(kh),
+                            .k_size = ple_k_size_u32,
+                        });
+                    } else {
+                        _ = try turbonax_hc.encodePleDilatedConvAdd(dev, pcache, enc, .{
+                            .prev_state = if (has_prev) slot_state.ple_conv_state.? else null,
+                            .gvn = ple_tmp_c,
+                            .gv = ple_tmp_a,
+                            .stream_in = h_cur,
+                            .conv_w = pw.conv_w,
+                            .out = h_nxt,
+                            .new_state = ple_conv_next,
+                        });
+                    }
                     enc.memoryBarrierBuffers();
                     std.mem.swap(qs.Tensor, &h_cur, &h_nxt);
                 } else {
@@ -3249,21 +3597,53 @@ pub fn encodeForwardStepIntoEncoder(
                     else
                         ple_zero_state_hoisted.?;
 
-                    _ = try turbonax.qwen4.shared.encodePleConv(dev, pcache, enc, .{
-                        .gvn_in = try viewAs(ple_tmp_c, &.{ 1, m, kh }, .bfloat16),
-                        .prev_state = ple_prev_state_fb,
-                        .conv_w = pw.conv_w,
-                        .gv_in = try viewAs(ple_tmp_a, &.{ 1, m, kh }, .bfloat16),
-                        .stream_in = try viewAs(h_cur, &.{ 1, m, kh }, .bfloat16),
-                        .out = try viewAs(h_nxt, &.{ 1, m, kh }, .bfloat16),
-                        .next_state = ple_conv_next,
-                        .dilation = ple_dilation,
-                        .has_prev = has_prev,
-                    });
+                    if (is_readonly_verify and is_branching_tree) {
+                        const state_len: u32 = @intCast(ple_prev_state_fb.shape[1]);
+                        const pcat_raw = if (slot_state.verify_capture.?.ple_conv_cat) |pcat|
+                            pcat
+                        else
+                            try scratch.allocTensor(&.{ 1, @as(i32, @intCast(state_len)) + m, kh }, .bfloat16);
+                        const pcat_2d = try viewAs(pcat_raw, &.{ @as(i32, @intCast(state_len)) + m, kh }, .bfloat16);
+                        const prev_2d = try viewAs(ple_prev_state_fb, &.{ @intCast(state_len), kh }, .bfloat16);
+                        const gvn_2d = try viewAs(ple_tmp_c, &.{ m, kh }, .bfloat16);
+                        if (!has_prev) {
+                            const prev_zeros = try scratch.allocTensor(&.{ @intCast(state_len), kh }, .bfloat16);
+                            try qs.ops.fillU32(dev, pcache, enc, try viewAs(prev_zeros, &.{@divExact(@as(i32, @intCast(prev_zeros.nbytes())), 4)}, .uint32), 0);
+                            enc.memoryBarrierBuffers();
+                            try qs.ops.concatAxis2(dev, pcache, enc, prev_zeros, gvn_2d, pcat_2d, 1, state_len, m_u32, @intCast(kh));
+                        } else {
+                            try qs.ops.concatAxis2(dev, pcache, enc, prev_2d, gvn_2d, pcat_2d, 1, state_len, m_u32, @intCast(kh));
+                        }
+                        ple_conv_cat_built = true;
+                        enc.memoryBarrierBuffers();
+                        _ = try qwen4_model.dispatch.encodePleTreeConvAdd(dev, pcache, enc, .{
+                            .conv_cat = pcat_2d,
+                            .conv_w = pw.conv_w,
+                            .tap_idx = prep.tree_ple_taps.?,
+                            .gv = try viewAs(ple_tmp_a, &.{ m, kh }, .bfloat16),
+                            .stream_in = try viewAs(h_cur, &.{ m, kh }, .bfloat16),
+                            .out = try viewAs(h_nxt, &.{ m, kh }, .bfloat16),
+                            .w_nodes = m_u32,
+                            .ch = @intCast(kh),
+                            .k_size = ple_k_size_u32,
+                        });
+                    } else {
+                        _ = try turbonax.qwen4.shared.encodePleConv(dev, pcache, enc, .{
+                            .gvn_in = try viewAs(ple_tmp_c, &.{ 1, m, kh }, .bfloat16),
+                            .prev_state = ple_prev_state_fb,
+                            .conv_w = pw.conv_w,
+                            .gv_in = try viewAs(ple_tmp_a, &.{ 1, m, kh }, .bfloat16),
+                            .stream_in = try viewAs(h_cur, &.{ 1, m, kh }, .bfloat16),
+                            .out = try viewAs(h_nxt, &.{ 1, m, kh }, .bfloat16),
+                            .next_state = ple_conv_next,
+                            .dilation = ple_dilation,
+                            .has_prev = has_prev,
+                        });
+                    }
                     enc.memoryBarrierBuffers();
                     std.mem.swap(qs.Tensor, &h_cur, &h_nxt);
                 }
-                if (is_readonly_verify) {
+                if (is_readonly_verify and !ple_conv_cat_built) {
                     if (slot_state.verify_capture.?.ple_conv_cat) |pcat| {
                         const ple_prev_state_cap: qs.Tensor = if (slot_state.ple_conv_state) |pcs|
                             pcs
@@ -3384,7 +3764,10 @@ pub fn encodeForwardStepIntoEncoder(
 
             const use_gdn_verify_1disp = is_readonly_verify and
                 active_route == .hint8 and
-                turbonax_gdn.verify_1disp.isServedTl(m_u32) and
+                (if (is_branching_tree)
+                    (turbonax_gdn.verify_1disp.isServedTreeTl(m_u32) and prep.tree_gdn_parents != null)
+                else
+                    turbonax_gdn.verify_1disp.isServedTl(m_u32)) and
                 gdn_st_in.dtype == .bfloat16 and
                 gdn_qkvz != null and
                 g.in_proj_ab_t != null and g.in_proj_qkvz != null and
@@ -3396,9 +3779,9 @@ pub fn encodeForwardStepIntoEncoder(
                 @mod(g.out_proj.hint8.w_q.shape[1], 256) == 0;
 
             if (use_gdn_verify_1disp) {
-                // Strictly READ-ONLY speculative verify GDN (`turbonax#59` `encodeVerify1Disp`, TL=2..3/4):
-                // Live `gdn_conv_in` and `gdn_st_in` are never mutated. Emits replay prework into
-                // `vc.gdn_{pk,pv,pg,conv_in}` and full-accept final state into `gdn_conv_alt_opt` / `gdn_st_alt_opt`.
+                // Strictly READ-ONLY speculative verify GDN (`encodeVerify1Disp` linear TL=2..8 or
+                // `encodeVerify1DispTree` branching tree TL=3..8): live `gdn_conv_in`/`gdn_st_in`
+                // are never mutated. Emits replay prework into `vc.gdn_{pk,pv,pg,conv_in}`.
                 const vc = &slot_state.verify_capture.?;
                 try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, g.in_proj_qkvz.?, gdn_qkvz.?, &attn_cache, lin_sc_h);
                 enc.memoryBarrierBuffers();
@@ -3408,29 +3791,55 @@ pub fn encodeForwardStepIntoEncoder(
                 const pv_v = try viewAs(vc.gdn_pv[gdn_idx], &.{ m, 32, 128 }, .float32);
                 const pg_v = try viewAs(vc.gdn_pg[gdn_idx], &.{ m, 32, 2 }, .float32);
                 const ci_v = try viewAs(vc.gdn_conv_in[gdn_idx], &.{ 3 + m, 8192 }, .bfloat16);
-                _ = try turbonax_gdn.encodeVerify1Disp(dev, pcache, enc, .{
-                    .qkv = gdn_qkvz.?,
-                    .x_in = mixed,
-                    .w_ab = g.in_proj_ab_t.?.raw,
-                    .conv_state = gdn_conv_in,
-                    .state_in = gdn_st_in,
-                    .conv_w = g.conv1d_w,
-                    .a_log = g.a_log_bf16.?,
-                    .dt_bias = g.dt_bias,
-                    .q_scale = weights.gdn_q_scale_bf16.?,
-                    .k_scale = weights.gdn_k_scale_bf16.?,
-                    .z_buf = gdn_qkvz.?,
-                    .norm_w = g.norm_w,
-                    .x_rot = y_rot,
-                    .pk = pk_v,
-                    .pv = pv_v,
-                    .pg = pg_v,
-                    .conv_in = ci_v,
-                    .conv_out = gdn_conv_alt_opt.?,
-                    .state_out = gdn_st_alt_opt.?,
-                    .z_off = 8192,
-                    .eps = cfg.rms_norm_eps,
-                });
+                if (is_branching_tree) {
+                    _ = try turbonax_gdn.encodeVerify1DispTree(dev, pcache, enc, .{
+                        .qkv = gdn_qkvz.?,
+                        .x_in = mixed,
+                        .w_ab = g.in_proj_ab_t.?.raw,
+                        .conv_state = gdn_conv_in,
+                        .state_in = gdn_st_in,
+                        .conv_w = g.conv1d_w,
+                        .a_log = g.a_log_bf16.?,
+                        .dt_bias = g.dt_bias,
+                        .q_scale = weights.gdn_q_scale_bf16.?,
+                        .k_scale = weights.gdn_k_scale_bf16.?,
+                        .parents = prep.tree_gdn_parents.?,
+                        .z_buf = gdn_qkvz.?,
+                        .norm_w = g.norm_w,
+                        .x_rot = y_rot,
+                        .pk = pk_v,
+                        .pv = pv_v,
+                        .pg = pg_v,
+                        .conv_in = ci_v,
+                        .z_off = 8192,
+                        .eps = cfg.rms_norm_eps,
+                    });
+                    vc_gdn_full_accept = false;
+                } else {
+                    _ = try turbonax_gdn.encodeVerify1Disp(dev, pcache, enc, .{
+                        .qkv = gdn_qkvz.?,
+                        .x_in = mixed,
+                        .w_ab = g.in_proj_ab_t.?.raw,
+                        .conv_state = gdn_conv_in,
+                        .state_in = gdn_st_in,
+                        .conv_w = g.conv1d_w,
+                        .a_log = g.a_log_bf16.?,
+                        .dt_bias = g.dt_bias,
+                        .q_scale = weights.gdn_q_scale_bf16.?,
+                        .k_scale = weights.gdn_k_scale_bf16.?,
+                        .z_buf = gdn_qkvz.?,
+                        .norm_w = g.norm_w,
+                        .x_rot = y_rot,
+                        .pk = pk_v,
+                        .pv = pv_v,
+                        .pg = pg_v,
+                        .conv_in = ci_v,
+                        .conv_out = gdn_conv_alt_opt.?,
+                        .state_out = gdn_st_alt_opt.?,
+                        .z_off = 8192,
+                        .eps = cfg.rms_norm_eps,
+                    });
+                }
                 telemetry.record(.gdn_step);
                 enc.memoryBarrierBuffers();
                 _ = try turbonax_nax_int8.encodeGemv(dev, pcache, enc, .{
@@ -3767,7 +4176,10 @@ pub fn encodeForwardStepIntoEncoder(
                     enc.memoryBarrierBuffers();
                 }
 
-                if (is_readonly_verify) vc_gdn_full_accept = false;
+                if (is_readonly_verify) {
+                    vc_gdn_full_accept = false;
+                    vc_gdn_replay_valid = false;
+                }
                 if (active_route == .hint8) {
                     try guardSlowFallback(.gdn_scalar_fallback, cfg, li, m_u32, active_route, if (is_readonly_verify) "verify_scalar_gdn" else "decode_prefill_scalar_gdn");
                 }
@@ -4012,38 +4424,94 @@ pub fn encodeForwardStepIntoEncoder(
                     try qs.ops.rmsNorm(dev, pcache, enc, try viewAs(attn_k_raw_t, &.{ m * @as(i32, @intCast(hkv)), @intCast(hd) }, .bfloat16), f.k_norm, try viewAs(attn_k_norm_t, &.{ m * @as(i32, @intCast(hkv)), @intCast(hd) }, .bfloat16), cfg.rms_norm_eps, .fast_lossless);
                     enc.memoryBarrierBuffers();
 
-                    try qs.ops.rope(dev, pcache, enc, viewBhsdFromMhd(attn_q_norm_t, m, @intCast(hq), @intCast(hd)), q_rot_v, rotary_dim, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos), .mlx);
-                    try qs.ops.rope(dev, pcache, enc, viewBhsdFromMhd(attn_k_norm_t, m, @intCast(hkv), @intCast(hd)), cand_k, rotary_dim, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos), .mlx);
+                    if (is_branching_tree) {
+                        const vt = &prep.verify_tree.?;
+                        const q_bhsd = viewBhsdFromMhd(attn_q_norm_t, m, @intCast(hq), @intCast(hd));
+                        const k_bhsd = viewBhsdFromMhd(attn_k_norm_t, m, @intCast(hkv), @intCast(hd));
+                        for (0..@as(usize, @intCast(m_u32))) |ri| {
+                            const pos_r: i32 = @intCast(slot_state.kv_pos + vt.depths[ri]);
+                            const q_in_r = try scratch.allocTensor(&.{ 1, @intCast(hq), 1, @intCast(hd) }, .bfloat16);
+                            const q_out_r = try scratch.allocTensor(&.{ 1, @intCast(hq), 1, @intCast(hd) }, .bfloat16);
+                            const k_in_r = try scratch.allocTensor(&.{ 1, @intCast(hkv), 1, @intCast(hd) }, .bfloat16);
+                            const k_out_r = try scratch.allocTensor(&.{ 1, @intCast(hkv), 1, @intCast(hd) }, .bfloat16);
+                            var q_sl = try q_bhsd.advanceBytes(ri * @as(usize, @intCast(q_bhsd.strides[2])) * 2);
+                            q_sl.shape[2] = 1;
+                            var k_sl = try k_bhsd.advanceBytes(ri * @as(usize, @intCast(k_bhsd.strides[2])) * 2);
+                            k_sl.shape[2] = 1;
+                            try qs.ops.copyStrided(dev, pcache, enc, q_sl, q_in_r);
+                            try qs.ops.copyStrided(dev, pcache, enc, k_sl, k_in_r);
+                            enc.memoryBarrierBuffers();
+                            try qs.ops.rope(dev, pcache, enc, q_in_r, q_out_r, rotary_dim, false, cfg.rope_theta, 1.0, pos_r, .mlx);
+                            try qs.ops.rope(dev, pcache, enc, k_in_r, k_out_r, rotary_dim, false, cfg.rope_theta, 1.0, pos_r, .mlx);
+                            enc.memoryBarrierBuffers();
+                            var q_dst_r = try q_rot_v.advanceBytes(ri * @as(usize, @intCast(q_rot_v.strides[2])) * 2);
+                            q_dst_r.shape[2] = 1;
+                            var k_dst_r = try cand_k.advanceBytes(ri * @as(usize, @intCast(cand_k.strides[2])) * 2);
+                            k_dst_r.shape[2] = 1;
+                            try qs.ops.copyStrided(dev, pcache, enc, q_out_r, q_dst_r);
+                            try qs.ops.copyStrided(dev, pcache, enc, k_out_r, k_dst_r);
+                        }
+                    } else {
+                        try qs.ops.rope(dev, pcache, enc, viewBhsdFromMhd(attn_q_norm_t, m, @intCast(hq), @intCast(hd)), q_rot_v, rotary_dim, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos), .mlx);
+                        try qs.ops.rope(dev, pcache, enc, viewBhsdFromMhd(attn_k_norm_t, m, @intCast(hkv), @intCast(hd)), cand_k, rotary_dim, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos), .mlx);
+                    }
                     try qs.ops.copyStrided(dev, pcache, enc, viewBhsdFromMhd(attn_v_raw_t, m, @intCast(hkv), @intCast(hd)), cand_v);
                     telemetry.record(.kv_append);
                     enc.memoryBarrierBuffers();
                 }
 
-                const use_sparse_verify = use_sparse_qsa and can_joined_prep and qsa_blk_sz == 4 and nb_cached > 0 and n_new <= 8;
+                const qsa_eff_len: u32 = if (is_branching_tree) (prep.verify_tree.?.max_depth + 1) else m_u32;
+                const qsa_total_kv_v: u32 = slot_state.kv_pos + qsa_eff_len;
+                const n_new_v: u32 = (tail_len + qsa_eff_len) / qsa_blk_sz;
+                const nb_after_v: u32 = nb_cached + n_new_v;
+                const use_sparse_qsa_v = useSparseQsaForChunk(cfg.qsa.budget, qsa_blk_sz, qsa_total_kv_v, nb_after_v);
+                const block_topk_v: u32 = if (use_sparse_qsa_v) @min(@max(cfg.qsa.budget / qsa_blk_sz, 1), nb_after_v) else 0;
+                const use_sparse_verify = use_sparse_qsa_v and can_joined_prep and qsa_blk_sz == 4 and nb_cached > 0 and n_new_v <= 8;
                 if (use_sparse_verify) {
-                    const nb_tot: u32 = nb_cached + n_new;
+                    const nb_tot: u32 = nb_cached + n_new_v;
                     const scores_f32 = try scratch.allocTensor(&.{ 1, m, @intCast(nb_tot) }, .float32);
-                    if (n_new == 0) {
+                    if (n_new_v == 0) {
                         _ = try turbonax_qsa.encodeScoreDecode(dev, pcache, enc, .{
                             .q = qsa_q_rot,
                             .pool = try viewAs(slot_state.qsa_k_pools[full_idx], &.{ 1, @intCast(nb_cached), 128 }, .bfloat16),
                             .out = scores_f32,
                         });
                     } else {
-                        const gids = try scratch.allocTensor(&.{@intCast(n_new * m_u32 * qsa_blk_sz)}, .int32);
-                        const vflags = try scratch.allocTensor(&.{@intCast(n_new * m_u32)}, .int32);
-                        drafter_mtp.fillLinearScoreExtraTables(gids.hostSlice(i32).?, vflags.hostSlice(i32).?, m_u32, tail_len, n_new, qsa_blk_sz);
+                        const gids_v = if (is_branching_tree and prep.tree_qsa_gids != null and tail_len == prep.tree_qsa_tail_len and n_new_v == prep.tree_qsa_n_new)
+                            prep.tree_qsa_gids.?
+                        else blk_gv: {
+                            const gids = try scratch.allocTensor(&.{@intCast(n_new_v * m_u32 * qsa_blk_sz)}, .int32);
+                            const vflags_tmp = try scratch.allocTensor(&.{@intCast(n_new_v * m_u32)}, .int32);
+                            if (is_branching_tree) {
+                                prep.verify_tree.?.fillQsaScoreExtraTables(gids.hostSlice(i32).?, vflags_tmp.hostSlice(i32).?, tail_len, n_new_v, qsa_blk_sz);
+                            } else {
+                                drafter_mtp.fillLinearScoreExtraTables(gids.hostSlice(i32).?, vflags_tmp.hostSlice(i32).?, m_u32, tail_len, n_new_v, qsa_blk_sz);
+                            }
+                            break :blk_gv gids;
+                        };
+                        const vflags_v = if (is_branching_tree and prep.tree_qsa_vflags != null and tail_len == prep.tree_qsa_tail_len and n_new_v == prep.tree_qsa_n_new)
+                            prep.tree_qsa_vflags.?
+                        else blk_vf: {
+                            const gids_tmp = try scratch.allocTensor(&.{@intCast(n_new_v * m_u32 * qsa_blk_sz)}, .int32);
+                            const vflags = try scratch.allocTensor(&.{@intCast(n_new_v * m_u32)}, .int32);
+                            if (is_branching_tree) {
+                                prep.verify_tree.?.fillQsaScoreExtraTables(gids_tmp.hostSlice(i32).?, vflags.hostSlice(i32).?, tail_len, n_new_v, qsa_blk_sz);
+                            } else {
+                                drafter_mtp.fillLinearScoreExtraTables(gids_tmp.hostSlice(i32).?, vflags.hostSlice(i32).?, m_u32, tail_len, n_new_v, qsa_blk_sz);
+                            }
+                            break :blk_vf vflags;
+                        };
                         _ = try turbonax_qsa.encodeScoreDecodeExtra(dev, pcache, enc, .{
                             .q = qsa_q_rot,
                             .pool = try viewAs(slot_state.qsa_k_pools[full_idx], &.{ 1, @intCast(nb_cached), 128 }, .bfloat16),
                             .tail = try viewAs(slot_state.qsa_k_raw_tails[full_idx], &.{ 1, @intCast(@max(tail_len, 1)), 128 }, .bfloat16),
                             .kraw = try viewAs(cand_kraw, &.{ 1, m, 128 }, .bfloat16),
                             .knorm = f.idx_k_norm,
-                            .gids = gids,
-                            .vflags = vflags,
+                            .gids = gids_v,
+                            .vflags = vflags_v,
                             .out = scores_f32,
                             .nb_hist = nb_cached,
-                            .n_extra = n_new,
+                            .n_extra = n_new_v,
                             .ratio = qsa_blk_sz,
                             .n_htail = tail_len,
                             .rope_dims = 64,
@@ -4054,20 +4522,26 @@ pub fn encodeForwardStepIntoEncoder(
                     }
                     enc.memoryBarrierBuffers();
 
-                    const ids_3d = try viewAs(qsa_ids, &.{ 1, m, @intCast(block_topk) }, .int32);
+                    const ids_3d = try viewAs(qsa_ids, &.{ 1, m, @intCast(block_topk_v) }, .int32);
                     _ = try turbonax_qsa.encodeSelectPacked(dev, pcache, enc, .{
                         .scores = scores_f32,
                         .ids = ids_3d,
-                        .q_offset = @intCast(slot_state.kv_pos),
+                        // Mirror `plugins/mtp.zig:3651,3752`: all `nb_tot` blocks are eligible;
+                        // uncompleted extra blocks are already masked `-inf` via `vflags`.
+                        .q_offset = @intCast(nb_tot * qsa_blk_sz),
                         .ratio = qsa_blk_sz,
                         .policy = .f32_t512_k512_d11,
                     });
                     enc.memoryBarrierBuffers();
 
-                    const ancb = try scratch.allocTensor(&.{m}, .uint32);
-                    @memset(ancb.hostSlice(u32).?, 0);
-                    const kb_eff = @min(block_topk, nb_tot);
-                    const ns_solo = try turbonax_qsa.verify_tree_sdpa.planTreeDecSoloSplits(slot_state.kv_pos, m_u32, m_u32, kb_eff, qsa_blk_sz, 0);
+                    const ancb = if (is_branching_tree) prep.tree_qsa_ancb.? else blk_ab: {
+                        const z = try scratch.allocTensor(&.{m}, .uint32);
+                        @memset(z.hostSlice(u32).?, 0);
+                        break :blk_ab z;
+                    };
+                    const nb_blk_limit: u32 = if (nb_tot > nb_cached) nb_tot else 0;
+                    const kb_eff = @min(block_topk_v, nb_tot);
+                    const ns_solo = try turbonax_qsa.verify_tree_sdpa.planTreeDecSoloSplits(slot_state.kv_pos, m_u32, m_u32, kb_eff, qsa_blk_sz, nb_blk_limit);
                     const pacc_v = try scratch.allocTensor(&.{ 16, m, @intCast(ns_solo), 256 }, .float32);
                     const pml_v = try scratch.allocTensor(&.{ 16, m, @intCast(ns_solo), 2 }, .float32);
                     var hk_act = kv_k_dst;
@@ -4089,8 +4563,9 @@ pub fn encodeForwardStepIntoEncoder(
                         .m_chunk = m_u32,
                         .q_len = m_u32,
                         .p0 = slot_state.kv_pos,
+                        .nb_blk_limit = nb_blk_limit,
                         .nk_len = m_u32,
-                        .tree_mode = false,
+                        .tree_mode = is_branching_tree,
                         .kb = kb_eff,
                     });
                     enc.memoryBarrierBuffers();
@@ -4111,7 +4586,31 @@ pub fn encodeForwardStepIntoEncoder(
                     }
                     try qs.ops.kvAppendPairBf16(dev, pcache, enc, cand_k, cand_v, k_cat, v_cat, slot_state.kv_pos);
                     enc.memoryBarrierBuffers();
-                    try qs.ops.sdpa(dev, pcache, enc, q_rot_v, k_cat, v_cat, attn_sdpa, sdpa_scale, true, slot_state.kv_pos, .fast_lossless);
+                    if (is_branching_tree) {
+                        const mask_bf16 = prep.tree_dense_mask orelse blk_dm: {
+                            const dm = try scratch.allocTensor(&.{ 1, 1, m, total_kv }, .bfloat16);
+                            prep.verify_tree.?.fillDenseSdpaTreeMaskBf16(dm.hostSlice(u16).?, slot_state.kv_pos);
+                            break :blk_dm dm;
+                        };
+                        try qs.ops.sdpaMlxBf16Masked(
+                            dev,
+                            pcache,
+                            enc,
+                            .full_nax_stock,
+                            q_rot_v,
+                            k_cat,
+                            v_cat,
+                            .{ null, null, null },
+                            attn_sdpa,
+                            mask_bf16,
+                            .{ 0, 0, total_kv },
+                            sdpa_scale,
+                            false,
+                            .mlx,
+                        );
+                    } else {
+                        try qs.ops.sdpa(dev, pcache, enc, q_rot_v, k_cat, v_cat, attn_sdpa, sdpa_scale, true, slot_state.kv_pos, .fast_lossless);
+                    }
                 }
                 telemetry.record(.qsa_attn);
                 enc.memoryBarrierBuffers();
@@ -5624,22 +6123,13 @@ pub fn encodeForwardStepIntoEncoder(
                 try qs.ops.copyStrided(dev, pcache, enc, try viewAs(post_h, &.{ m, kh }, .bfloat16), try viewAs(vc.verify_h_stream, &.{ m, kh }, .bfloat16));
             }
         }
-        const use_q2_greedy = blk_q2: {
-            if (prep.device_ids_opt) |din| {
-                if (din.q2_greedy_ids_out != null and
-                    weights.lm_head == .hint8 and
-                    weights.lm_head_q2 != null and
-                    lm_rows >= 1 and lm_rows <= 16 and
-                    sc.q2_x_rot_f16 != null and sc.q2_out_v != null and sc.q2_out_i != null and
-                    sc.q2_part_val != null and sc.q2_part_idx != null)
-                {
-                    break :blk_q2 true;
-                }
-            }
-            break :blk_q2 false;
-        };
+        const use_q2_greedy = prep.q2_greedy_ids_out != null and
+            weights.lm_head == .hint8 and
+            weights.lm_head_q2 != null and
+            lm_rows >= 1 and lm_rows <= 16 and
+            sc.q2_x_rot_f16 != null and sc.q2_out_v != null and sc.q2_out_i != null and
+            sc.q2_part_val != null and sc.q2_part_idx != null;
         if (use_q2_greedy) {
-            const din = prep.device_ids_opt.?;
             const q2 = weights.lm_head_q2.?;
             try encodeQ2LmHeadGreedyArgmax(
                 dev,
@@ -5648,8 +6138,8 @@ pub fn encodeForwardStepIntoEncoder(
                 mix_final,
                 weights.lm_head.hint8,
                 q2,
-                din.q2_greedy_ids_out.?,
-                din.q2_nonfinite_flag,
+                prep.q2_greedy_ids_out.?,
+                prep.q2_nonfinite_flag,
                 .{
                     .x_rot_f16 = sc.q2_x_rot_f16.?,
                     .out_v = sc.q2_out_v.?,
@@ -5729,6 +6219,7 @@ pub fn encodeForwardStepIntoEncoder(
     return .{
         .is_readonly_verify = is_readonly_verify,
         .vc_gdn_full_accept = vc_gdn_full_accept,
+        .vc_gdn_replay_valid = vc_gdn_replay_valid,
         .gdn_wrote_alt = gdn_wrote_alt,
         .ple_conv_updated = ple_conv_updated,
         .ple_prev_updated = prep.ple_prev_updated,
@@ -5759,19 +6250,55 @@ pub fn executeForwardStep(
     ple_ngram: ?*const ple_hash.NgramHash,
     telemetry: *telemetry_mod.CallTelemetry,
 ) DataflowError!gpu_step.StepReceipt {
-    const t_step_start_ns = gpu_step.monotonicNowNs();
-    const m_u32: u32 = @intCast(tokens.len);
-    const vocab: i32 = @intCast(cfg.vocab_size);
-
-    try scratch.reset();
-    const prep = try prepareForwardStep(
-        ctx.dev,
+    return executeForwardStepTree(
+        ctx,
         scratch,
         weights,
         cfg,
         active_route,
         regime,
         tokens,
+        null,
+        slot_state,
+        emit_logits,
+        ple_opt,
+        ple_ngram,
+        telemetry,
+    );
+}
+
+pub fn executeForwardStepTree(
+    ctx: *qs.Context,
+    scratch: *qs.Arena,
+    weights: *const model_weights.LoadedQwen4Weights,
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    regime: forward_plan.ExecRegime,
+    tokens: []const u32,
+    verify_tree_opt: ?*const spec_tree.SpecTree,
+    slot_state: *SlotDataflowState,
+    emit_logits: bool,
+    ple_opt: ?gpu_step.PleStepBinding,
+    ple_ngram: ?*const ple_hash.NgramHash,
+    telemetry: *telemetry_mod.CallTelemetry,
+) DataflowError!gpu_step.StepReceipt {
+    const t_step_start_ns = gpu_step.monotonicNowNs();
+    const eff_tokens: []const u32 = if (verify_tree_opt) |vt| vt.tokens[0..vt.len] else tokens;
+    const m_u32: u32 = @intCast(eff_tokens.len);
+    const vocab: i32 = @intCast(cfg.vocab_size);
+
+    try scratch.reset();
+    const prep = try prepareForwardStepTree(
+        ctx.dev,
+        scratch,
+        weights,
+        cfg,
+        active_route,
+        regime,
+        eff_tokens,
+        null,
+        verify_tree_opt,
+        null,
         null,
         slot_state,
         emit_logits,
@@ -5794,7 +6321,7 @@ pub fn executeForwardStep(
         cfg,
         active_route,
         regime,
-        tokens,
+        eff_tokens,
         slot_state,
         emit_logits,
         telemetry,
@@ -5817,8 +6344,9 @@ pub fn executeForwardStep(
         const vc = &slot_state.verify_capture.?;
         vc.active_len = m_u32;
         vc.active_kv_pos = slot_state.kv_pos;
-        @memcpy(vc.active_tokens[0..tokens.len], tokens);
+        @memcpy(vc.active_tokens[0..eff_tokens.len], eff_tokens);
         vc.gdn_full_accept_valid = meta.vc_gdn_full_accept;
+        vc.gdn_replay_valid = meta.vc_gdn_replay_valid;
     } else {
         // Advance persistent KV, GDN ping-pong, QSA pool/tail, and PLE state cursors AFTER GPU completion
         slot_state.kv_pos += m_u32;
