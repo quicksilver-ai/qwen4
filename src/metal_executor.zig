@@ -711,6 +711,10 @@ pub const MetalExecutor = struct {
 
         var weights_arena = try ctx.createArena(@intCast(w_arena_bytes));
         errdefer weights_arena.deinit();
+        // Wire weights_arena into MTLResidencySet under MemoryLedger's wired_limit BEFORE the
+        // first GPU command buffer (`prep_cb`); if the limit refuses, continue unwired and
+        // report `wired_arenas=N/M` in `qwen4[init_timing]`.
+        _ = weights_arena.buf.wire();
 
         var weights = try model_weights.loadModelWeights(allocator, &weights_arena, &idx, cfg, active_route);
         errdefer weights.deinit();
@@ -803,6 +807,7 @@ pub const MetalExecutor = struct {
                             weights.ple_row_bytes = res.row_bytes;
                             weights.loaded_tensors += res.shard_count;
                             weights.resident_bytes += res.table.nbytes();
+                            _ = pa.buf.wire();
                             ple_arena_opt = pa;
                             loaded_ext = true;
                             break;
@@ -923,6 +928,7 @@ pub const MetalExecutor = struct {
 
         var state_arena = try ctx.createArena(@intCast(total_state_bytes));
         errdefer state_arena.deinit();
+        _ = state_arena.buf.wire();
 
         const ple_n_heads: u32 = if (ple_ngram_mut) |nh| nh.n_heads else @max(cfg.ple.heads_per_ngram * @max(cfg.ple.ngram_size -| 1, 1), 1);
         const fast_caps = forward_dataflow.FastWeightCaps.fromWeights(&weights, ctx.dev.info.supportsNax());
@@ -959,6 +965,7 @@ pub const MetalExecutor = struct {
             return err;
         };
         errdefer scratch_arena.deinit();
+        _ = scratch_arena.buf.wire();
 
         // Startup fail-closed dry-run proof: verify the scratch arena can hold BOTH a full
         // `resolved_chunk` step at full `context_window` (`qsa_pool_blocks`) AND a full
@@ -1010,6 +1017,11 @@ pub const MetalExecutor = struct {
         else
             null;
         errdefer if (dflash2_opt) |*dw| dw.deinit();
+        if (dflash2_opt) |*dw| {
+            if (dw.arena) |*da| {
+                _ = da.buf.wire();
+            }
+        }
         const t_after_dflash2 = gpu_step.monotonicNowNs();
 
         var state_sink: StateArenaSink = .{ .load = &state_arena };
@@ -3773,4 +3785,38 @@ test "metal_executor: real 40-layer Qwen4-35B-A3B-HINT4L arena plan (weights + s
             @as(f64, @floatFromInt(planned_sc)) / (1024.0 * 1024.0),
         },
     );
+}
+
+test "metal_executor: arena residency audit proves empty pre-wire, full wire, and graceful limit refusal" {
+    const testing = std.testing;
+    var ctx = qs.Context.init(testing.allocator) catch return;
+    defer ctx.deinit();
+    if (!ctx.holdContext().hasOwnerResidency()) return;
+
+    var a1 = try ctx.createArena(64 * 1024);
+    defer a1.deinit();
+    var a2 = try ctx.createArena(64 * 1024);
+    defer a2.deinit();
+
+    const arenas = [_]*const qs.Arena{ &a1, &a2 };
+    const before = inspectArenaResidency(&ctx, &arenas);
+    try testing.expectEqual(@as(usize, 0), before.wired_count);
+    try testing.expectEqual(@as(usize, 2), before.total_count);
+    try testing.expectEqual(@as(usize, 0), before.rset_slots);
+    try testing.expectEqual(@as(u64, 0), before.wired_bytes);
+    try testing.expectEqualStrings("unwired", before.statusTag());
+
+    try testing.expect(a1.buf.wire());
+    const partial = inspectArenaResidency(&ctx, &arenas);
+    try testing.expectEqual(@as(usize, 1), partial.wired_count);
+    try testing.expectEqual(@as(usize, 1), partial.rset_slots);
+    try testing.expectEqual(@as(u64, a1.capacity()), partial.wired_bytes);
+    try testing.expectEqualStrings("partial_limit_refused", partial.statusTag());
+
+    try testing.expect(a2.buf.wire());
+    const after = inspectArenaResidency(&ctx, &arenas);
+    try testing.expectEqual(@as(usize, 2), after.wired_count);
+    try testing.expectEqual(@as(usize, 2), after.rset_slots);
+    try testing.expectEqual(@as(u64, a1.capacity() + a2.capacity()), after.wired_bytes);
+    try testing.expectEqualStrings("all_wired", after.statusTag());
 }
