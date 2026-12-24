@@ -49,6 +49,7 @@ const EXPECTED_SHADERS = [_]ShaderSpec{
     // Deterministic single-TG MoE routing CSR sort (2 graphs)
     .{ .graph_id = "qwen4_moe_route_sort_bf16" },
     .{ .graph_id = "qwen4_moe_route_sort_f32" },
+    .{ .graph_id = "qwen4_moe_router_topk_mlx_bf16" },
     // GDN pre-recurrence preparation & 13..63 linear-decay stock recurrence (5 graphs)
     .{ .graph_id = "qwen4_gdn_conv_qk_norm_bf16" },
     .{ .graph_id = "qwen4_gdn_decay_beta_bf16" },

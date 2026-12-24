@@ -186,6 +186,13 @@ pub fn encodeLinear(
 
     switch (weight) {
         .bf16 => |w| {
+            const split_floats = if (dev.info.supportsNax()) qs.mlx_nax_gemm.splitKScratchElemsFor(@intCast(m), @intCast(w.shape[0]), @intCast(w.shape[1]), true) else 0;
+            if (split_floats > 0) if (scratch.affine_splitk_scratch) |sk| {
+                // Stock MLX splits K at these row counts, which rounds differently from one pass.
+                try qs.mlx_nax_gemm.bf16GemmMlxNax(dev, cache, enc, x, w, y_out, sk, true, .mlx);
+                enc.memoryBarrierBuffers();
+                return;
+            };
             try qs.ops.bf16GemmNt(dev, cache, enc, x, w, y_out, .mlx);
         },
         .affine => |af| {

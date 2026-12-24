@@ -2125,7 +2125,8 @@ fn loadMoeBlock(
 ) LoadModelError!MoeTensorBlock {
     var hb: [320]u8 = undefined;
     const router_raw = try loadLinearTensorWithQuant(sink, idx, std.fmt.bufPrint(&hb, "{s}.mlp.gate", .{base}) catch return error.MissingRequiredWeight, active_route, quant_map, resolved_cfg.affine, count, bytes);
-    const router = try maybeTransposeRouterEkToKe(sink, router_raw, cfg);
+    // The HINT8 router kernels read [K, E]; oQ4e runs stock MLX's matmul on the stored [E, K].
+    const router = if (active_route == .oq4e) router_raw else try maybeTransposeRouterEkToKe(sink, router_raw, cfg);
     const experts = try loadRoutedExperts(allocator, sink, idx, base, resolved_cfg, quant_map, pending_q4, count, bytes);
     var shg_b: [320]u8 = undefined;
     var shu_b: [320]u8 = undefined;
@@ -2368,7 +2369,7 @@ const LinearUse = enum {
     dense,
     /// `encodeLinear` on MTP streams: `hc` rows per token.
     per_stream,
-    /// Operand of the fused router kernels: bf16 only.
+    /// The routing owner's matrix: bf16 only.
     router,
     /// Fused into the router when bf16, else `encodeLinear`; HINT8 kernels need bf16.
     shared_gate,
@@ -2452,7 +2453,10 @@ const ServeCheck = struct {
 
     fn checkLinear(self: *ServeCheck, base: []const u8, site: LinearSite, lt: LinearTensor) LoadModelError!void {
         switch (site.use) {
-            .router => if (lt != .bf16) return refuse(base, site.suffix, lt, "the router kernels read bf16 only", .{}),
+            .router => {
+                if (lt != .bf16) return refuse(base, site.suffix, lt, "the router kernels read bf16 only", .{});
+                if (self.active_route == .oq4e and lt.bf16.shape[0] > 256) return refuse(base, site.suffix, lt, "the routing kernel takes up to 256 experts", .{});
+            },
             .shared_gate => if (lt == .hint8 or (lt != .bf16 and self.active_route != .oq4e))
                 return refuse(base, site.suffix, lt, "no gate kernel on route {s}", .{@tagName(self.active_route)}),
             .dense, .per_stream => {},

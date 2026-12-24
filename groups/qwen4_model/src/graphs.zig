@@ -836,6 +836,144 @@ fn makeMoeRouteSortGraph(comptime id: []const u8, comptime in_node: *const tree.
 pub const graph_qwen4_moe_route_sort_bf16 = makeMoeRouteSortGraph("qwen4_moe_route_sort_bf16", &node_moe_score_bf16_loader, VT_BF16);
 pub const graph_qwen4_moe_route_sort_f32 = makeMoeRouteSortGraph("qwen4_moe_route_sort_f32", &node_moe_score_f32_loader, VT_F32);
 
+// ── 4b. MoE routing with stock MLX's softmax, tie order and scores (`MoeRouterTopkMlxCore`) ──
+
+pub const node_moe_router_logits_bf16_loader: tree.KernelNode = tree.KernelNode.init(
+    "moe_router_logits_bf16_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "logits", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "MoeRouterLogitsBf16Loader",
+        .cpp_header = "qwen4_model/moe_router_topk_mlx.qkh.hpp",
+    },
+    makeRefFn("moe_router_logits_bf16_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_moe_router_inds_u32_store: tree.KernelNode = tree.KernelNode.init(
+    "moe_router_inds_u32_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "inds", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "MoeRouterIndsU32Store",
+        .cpp_header = "qwen4_model/moe_router_topk_mlx.qkh.hpp",
+    },
+    makeRefFn("moe_router_inds_u32_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_moe_router_scores_bf16_store: tree.KernelNode = tree.KernelNode.init(
+    "moe_router_scores_bf16_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "scores", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "MoeRouterScoresBf16Store",
+        .cpp_header = "qwen4_model/moe_router_topk_mlx.qkh.hpp",
+    },
+    makeRefFn("moe_router_scores_bf16_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    &node_moe_router_inds_u32_store,
+);
+
+pub const graph_qwen4_moe_router_topk_mlx_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_moe_router_topk_mlx_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &.{
+                    .{ .name = "topk", .spec = .scalar_u32, .required = true },
+                    .{ .name = "num_experts", .spec = .scalar_u32, .required = true },
+                },
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "MoeRouterTopkMlxCore",
+                .cpp_header = "qwen4_model/moe_router_topk_mlx.qkh.hpp",
+            },
+            CONSTRAINTS_8,
+            0,
+            makeRefFn("moe_router_topk_mlx_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_moe_router_logits_bf16_loader, .store = &node_moe_router_scores_bf16_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{ .{ .in = VT_F32, .out = VT_BF16 }, .{ .in = VT_BF16, .out = VT_U32 } },
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
 // ── 5. Fused GDN Pre-Recurrence Prep (`GdnConvQkNormCore` & `GdnDecayBetaCore`) ──
 
 pub const node_gdn_qkv_input_loader: tree.KernelNode = tree.KernelNode.init(
@@ -3431,6 +3569,7 @@ pub const Dflash2DynConvParams = params.HostParamsType(graph_qwen4_dflash2_dyn_c
 pub const Dflash2DynConvRmsNormParams = params.HostParamsType(graph_qwen4_dflash2_dyn_conv_rmsnorm.single);
 pub const Dflash2TargetTapParams = params.HostParamsType(graph_qwen4_dflash2_target_tap_mean.single);
 pub const MoeRouteSortParams = params.HostParamsType(graph_qwen4_moe_route_sort_bf16.single);
+pub const MoeRouterTopkMlxParams = params.HostParamsType(graph_qwen4_moe_router_topk_mlx_bf16.single);
 pub const GdnConvQkNormParams = params.HostParamsType(graph_qwen4_gdn_conv_qk_norm_bf16.single);
 pub const GdnDecayBetaParams = params.HostParamsType(graph_qwen4_gdn_decay_beta_bf16.single);
 pub const GdnStockParams = params.HostParamsType(graph_qwen4_gdn_stock_bf16.single);
@@ -3473,6 +3612,7 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_dflash2_target_tap_stream0 },
     .{ .graph = graph_qwen4_moe_route_sort_bf16 },
     .{ .graph = graph_qwen4_moe_route_sort_f32 },
+    .{ .graph = graph_qwen4_moe_router_topk_mlx_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_qwen4_gdn_conv_qk_norm_bf16 },
     .{ .graph = graph_qwen4_gdn_decay_beta_bf16 },
     .{ .graph = graph_qwen4_gdn_decay_beta_linear_bf16 },
@@ -3504,6 +3644,7 @@ comptime {
     if (@sizeOf(Dflash2DynConvRmsNormParams) != 24) @compileError("Dflash2DynConvRmsNormParams must be 6 u32 words (24 bytes)");
     if (@sizeOf(Dflash2TargetTapParams) != 20) @compileError("Dflash2TargetTapParams must be 5 u32 words (20 bytes)");
     if (@sizeOf(MoeRouteSortParams) != 12) @compileError("MoeRouteSortParams must be 3 u32 words (12 bytes)");
+    if (@sizeOf(MoeRouterTopkMlxParams) != 8) @compileError("MoeRouterTopkMlxParams must be 2 u32 words (8 bytes)");
     if (@sizeOf(GdnConvQkNormParams) != 28) @compileError("GdnConvQkNormParams must be 7 words (28 bytes)");
     if (@sizeOf(GdnDecayBetaParams) != 20) @compileError("GdnDecayBetaParams must be 5 u32 words (20 bytes)");
     if (@sizeOf(GdnStockParams) != 12) @compileError("GdnStockParams must be 3 u32 words (12 bytes)");

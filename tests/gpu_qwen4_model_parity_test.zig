@@ -9009,6 +9009,94 @@ fn buildOq4ePack(dir: []const u8, gate_form: GateForm) ![]const u8 {
     return std.testing.allocator.dupe(u8, pack.config_json);
 }
 
+test "qwen4 oq4e routing: experts, order and scores of stock MLX 0.33.0 (synthetic routers at every step size, rows with ties)" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    const E = 256;
+    const K = 2048;
+    const TOPK = 8;
+    var arena = try ctx.createArena(256 * 1024 * 1024);
+    defer arena.deinit();
+    const fnv = struct {
+        fn f(bytes: []const u8) u64 {
+            var h: u64 = 0xcbf29ce484222325;
+            for (bytes) |b| h = (h ^ b) *% 0x100000001b3;
+            return h;
+        }
+    }.f;
+    const value = struct {
+        /// Multiples of 1/1024 in [-1, 1).
+        fn f(i: u64) u16 {
+            const v: i32 = @intCast(splitmix64(i) % 2048);
+            return qs.f32ToBf16(@as(f32, @floatFromInt(v - 1024)) / 1024.0);
+        }
+    }.f;
+
+    // The whole routing step. Every line: rows, then FNV-1a of stock's logits, experts and scores.
+    var lines = std.mem.tokenizeScalar(u8, @embedFile("data/oq4e_routing_mlx_0_33_0.txt"), '\n');
+    var cases: usize = 0;
+    while (lines.next()) |line| {
+        if (line[0] == '#') continue;
+        var f = std.mem.tokenizeScalar(u8, line, ' ');
+        const m = try std.fmt.parseInt(usize, f.next().?, 10);
+        try arena.reset();
+        const w = try arena.allocTensor(&.{ E, K }, .bfloat16);
+        const x = try arena.allocTensor(&.{ @intCast(m), K }, .bfloat16);
+        for (w.hostSlice(u16).?, 0..) |*v, i| v.* = value(0x40000000 + i);
+        for (x.hostSlice(u16).?, 0..) |*v, i| v.* = value(0x80000000 + i);
+        const gate = try arena.allocTensor(&.{ 1, K }, .bfloat16);
+        @memcpy(gate.hostSlice(u16).?, w.hostSlice(u16).?[0..K]);
+        const logits = try arena.allocTensor(&.{ @intCast(m), E }, .bfloat16);
+        const inds = try arena.allocTensor(&.{@intCast(m * TOPK)}, .uint32);
+        const scores = try arena.allocTensor(&.{@intCast(m * TOPK)}, .bfloat16);
+        const sg = try arena.allocTensor(&.{@intCast(m)}, .bfloat16);
+        var moe: qwen4.model_weights.MoeTensorBlock = undefined;
+        moe.router = .{ .bf16 = w };
+        moe.shared_expert_gate = .{ .bf16 = gate };
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try qwen4.routes.forward_dataflow.encodeStockRouting(ctx.dev, &ctx.pipelines, &enc, x, &moe, logits, inds, scores, sg, TOPK, .{ .affine_splitk_scratch = try arena.allocTensor(&.{qwen4.linear_dispatch.MTP_SPLITK_FLOATS}, .float32) });
+        enc.end();
+        _ = try cb.commitAndWait();
+        for ([_][]const u8{ logits.hostSlice(u8).?[0..logits.nbytes()], inds.hostSlice(u8).?[0..inds.nbytes()], scores.hostSlice(u8).?[0..scores.nbytes()] }, [_][]const u8{ "logits", "experts", "scores" }) |got, what| {
+            const want = try std.fmt.parseInt(u64, f.next().?, 16);
+            if (fnv(got) != want) std.debug.print("[oq4e-routing] {d} rows: {s} differ from stock\n", .{ m, what });
+            try std.testing.expectEqual(want, fnv(got));
+        }
+        cases += 1;
+    }
+    try std.testing.expect(cases >= 10);
+
+    // Rows with equal probabilities: stock's logits in, stock's choice out. Row: 256 logits, 8 experts, 8 scores.
+    const TIES = @embedFile("data/oq4e_routing_ties.bin");
+    const ROW = (E + 2 * TOPK) * 2;
+    const rows = TIES.len / ROW;
+    try std.testing.expect(TIES.len == rows * ROW and rows >= 100);
+    try arena.reset();
+    const logits = try arena.allocTensor(&.{ @intCast(rows), E }, .bfloat16);
+    const inds = try arena.allocTensor(&.{@intCast(rows * TOPK)}, .uint32);
+    const scores = try arena.allocTensor(&.{@intCast(rows * TOPK)}, .bfloat16);
+    for (0..rows) |r| @memcpy(std.mem.sliceAsBytes(logits.hostSlice(u16).?[r * E ..][0..E]), TIES[r * ROW ..][0 .. E * 2]);
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    _ = try qwen4_model.dispatch.encodeMoeRouterTopkMlx(ctx.dev, &ctx.pipelines, &enc, .{ .logits = logits, .inds = inds, .scores = scores, .topk = TOPK });
+    enc.end();
+    _ = try cb.commitAndWait();
+    var wrong: usize = 0;
+    for (0..rows) |r| {
+        var want: [2 * TOPK]u16 = undefined;
+        @memcpy(std.mem.sliceAsBytes(&want), TIES[r * ROW + E * 2 ..][0 .. 4 * TOPK]);
+        var ok = true;
+        for (0..TOPK) |j| {
+            ok = ok and inds.hostSlice(u32).?[r * TOPK + j] == want[j] and scores.hostSlice(u16).?[r * TOPK + j] == want[TOPK + j];
+        }
+        if (!ok) wrong += 1;
+    }
+    std.debug.print("[oq4e-routing] {d} step sizes equal stock; rows with ties wrong: {d} of {d}\n", .{ cases, wrong, rows });
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
 test "qwen4 oQ4e reference pack: write it to QWEN4_OQ4E_PACK_OUT for tools/gen_oq4e_model_reference.py" {
     const out = std.c.getenv("QWEN4_OQ4E_PACK_OUT") orelse return error.SkipZigTest;
     const cfg_json = try buildOq4ePack(std.mem.span(out), .quantized);

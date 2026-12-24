@@ -475,6 +475,54 @@ pub fn encodeMoeRouteSort(
     };
 }
 
+// ── 4b. MoE routing with stock MLX's result ─────────────────────────────────
+
+pub const MoeRouterTopkMlxSpec = struct {
+    /// Router logits `[M, E]` bf16, 1..256 experts.
+    logits: qs.Tensor,
+    /// Chosen experts `[M * topk]` uint32, ascending by (probability, index) as stock returns them.
+    inds: qs.Tensor,
+    /// Their scores `[M * topk]` bf16, normalized over the chosen experts.
+    scores: qs.Tensor,
+    /// 1..16.
+    topk: u32,
+};
+
+/// Softmax, top-k and normalization of the router logits with the bits, choice and order of stock MLX.
+pub fn encodeMoeRouterTopkMlx(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: MoeRouterTopkMlxSpec,
+) DispatchError!DispatchResult {
+    if (spec.logits.dtype != .bfloat16 or spec.inds.dtype != .uint32 or spec.scores.dtype != .bfloat16) return error.InvalidDType;
+    if (!isRowContiguous(spec.logits) or !isRowContiguous(spec.inds) or !isRowContiguous(spec.scores)) return error.InvalidShape;
+    if (spec.logits.ndim != 2) return error.InvalidShape;
+    const m_rows = try op_contract.checkedPosDimU32(spec.logits.shape[0]);
+    const num_e = try op_contract.checkedPosDimU32(spec.logits.shape[1]);
+    if (num_e > 256 or spec.topk == 0 or spec.topk > 16 or spec.topk > num_e) return error.InvalidShape;
+    const pairs = try op_contract.checkedMulU64(m_rows, spec.topk);
+    if (spec.inds.elemCount() != pairs or spec.scores.elemCount() != pairs) return error.InvalidShape;
+
+    const root = graphs.graph_qwen4_moe_router_topk_mlx_bf16.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_moe_router_topk_mlx_bf16_metal_fn,
+        .msl_source = fusion_gen.qwen4_moe_router_topk_mlx_bf16_metal_msl,
+        .math_mode = fusion_gen.qwen4_moe_router_topk_mlx_bf16_metal_math_mode,
+    });
+    if (pso.simd_width != 32) return error.OccupancyFloorViolated;
+    const p: graphs.MoeRouterTopkMlxParams = .{ .topk = spec.topk, .num_experts = num_e };
+    const grid = [3]u32{ 1, m_rows, 1 };
+    const tg = [3]u32{ 32, 1, 1 };
+    enc.setPipeline(pso);
+    try enc.setTensorReadOnly(spec.logits, comptime bufSlot(root, "logits"));
+    try enc.setTensor(spec.inds, comptime bufSlot(root, "inds"));
+    try enc.setTensor(spec.scores, comptime bufSlot(root, "scores"));
+    try enc.setValue(graphs.MoeRouterTopkMlxParams, &p, comptime paramsSlot(root));
+    try dispatchWithHook(enc, root.map.id, grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
 // ── 5. Fused GDN Pre-Recurrence Preparation ──────────────────────────────────
 
 pub const GdnConvQkNormSpec = struct {

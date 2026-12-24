@@ -721,8 +721,6 @@ pub const FastWeightCaps = struct {
     transient_hint4l_unpack: bool = false,
     nax_qsa: bool = false,
     affine_embed: bool = false,
-    /// `mlp.shared_expert_gate` is quantized in at least one layer (real oQ4e packs: Q8-G64).
-    quantized_shared_gate: bool = false,
     ple_scale: bool = false,
     /// MTP head has non-HINT8 HC weights (e.g. BF16/Q4-G64), requiring `mtp_ones_lr`/`mtp_two_s`.
     mtp_legacy_hc: bool = false,
@@ -795,7 +793,6 @@ pub const FastWeightCaps = struct {
                 else => false,
             };
             if (!moe_ok) caps.coop_moe = false;
-            if (lw.moe.shared_expert_gate != .bf16) caps.quantized_shared_gate = true;
         }
         return caps;
     }
@@ -1055,7 +1052,7 @@ pub const StepScratchTensors = struct {
     r_scores: qs.Tensor,
     r_sg: qs.Tensor,
     /// `[m]` bf16 logit of a quantized `shared_expert_gate`; null when every gate is bf16.
-    r_sg_quant: ?qs.Tensor,
+    r_logits_mlx: ?qs.Tensor,
     r_logits_bf16: ?qs.Tensor,
     moe_dec_y1: ?qs.Tensor,
     moe_dec_act: ?qs.Tensor,
@@ -1103,7 +1100,6 @@ pub const StepScratchTensors = struct {
     sh_act: ?qs.Tensor,
     sh_down: qs.Tensor,
     sg_sig_bf16: ?qs.Tensor,
-    sg_sig_f32: ?qs.Tensor,
     sh_gated: ?qs.Tensor,
     ple_toks: ?qs.Tensor,
     ple_params: ?qs.Tensor,
@@ -1249,7 +1245,7 @@ pub const StepScratchPlan = struct {
     r_inds: usize,
     r_scores: usize,
     r_sg: usize,
-    r_sg_quant: usize,
+    r_logits_mlx: usize,
     r_logits_bf16: usize,
     moe_dec_y1: usize,
     moe_dec_act: usize,
@@ -1297,7 +1293,6 @@ pub const StepScratchPlan = struct {
     sh_act: usize,
     sh_down: usize,
     sg_sig_bf16: usize,
-    sg_sig_f32: usize,
     sh_gated: usize,
     ple_toks: usize,
     ple_params: usize,
@@ -1490,7 +1485,7 @@ pub const StepScratchPlan = struct {
             .r_inds = slots[self.r_inds].?,
             .r_scores = slots[self.r_scores].?,
             .r_sg = slots[self.r_sg].?,
-            .r_sg_quant = slots[self.r_sg_quant],
+            .r_logits_mlx = slots[self.r_logits_mlx],
             .r_logits_bf16 = slots[self.r_logits_bf16],
             .moe_dec_y1 = slots[self.moe_dec_y1],
             .moe_dec_act = slots[self.moe_dec_act],
@@ -1538,7 +1533,6 @@ pub const StepScratchPlan = struct {
             .sh_act = slots[self.sh_act],
             .sh_down = slots[self.sh_down].?,
             .sg_sig_bf16 = slots[self.sg_sig_bf16],
-            .sg_sig_f32 = slots[self.sg_sig_f32],
             .sh_gated = slots[self.sh_gated],
             .ple_toks = slots[self.ple_toks],
             .ple_params = slots[self.ple_params],
@@ -1620,7 +1614,6 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const gdn_nc: i32 = @intCast((spec.tokens_in_step + 63) / 64);
     const gdn_sqk: i32 = gdn_nc * 64;
     const l_pad_cap: i32 = qsa_nb * 4;
-    const r_dt: qs.DType = if (spec.active_route == .hint8) .bfloat16 else .float32;
     const nsz: i32 = @intCast(@max(spec.ple_ngram_size, 2));
     const ple_nh: i32 = @intCast(@max(spec.ple_n_heads, 1));
     const ple_emb_d: i32 = @intCast(if (spec.ple_emb_dim > 0) spec.ple_emb_dim else spec.cfg.hidden_size);
@@ -1840,9 +1833,9 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     // ── PHASE_MOE (5): Router + Routed Experts + Shared Expert ──
     const lin_sh = addLinearScratchInPhase(&plan, m, @intCast(spec.sh_inter), m, need_lin_rot, true, PHASE_MOE);
     const r_inds = plan.addInPhase("r_inds", &.{ta}, .uint32, true, PHASE_MOE) catch unreachable;
-    const r_scores = plan.addInPhase("r_scores", &.{ta}, r_dt, true, PHASE_MOE) catch unreachable;
-    const r_sg = plan.addInPhase("r_sg", &.{m}, r_dt, true, PHASE_MOE) catch unreachable;
-    const r_sg_quant = plan.addInPhase("r_sg_quant", &.{m}, .bfloat16, spec.fast_caps.quantized_shared_gate, PHASE_MOE) catch unreachable;
+    const r_scores = plan.addInPhase("r_scores", &.{ta}, .bfloat16, true, PHASE_MOE) catch unreachable;
+    const r_sg = plan.addInPhase("r_sg", &.{m}, .bfloat16, true, PHASE_MOE) catch unreachable;
+    const r_logits_mlx = plan.addInPhase("r_logits_mlx", &.{ m, @intCast(spec.cfg.num_experts) }, .bfloat16, spec.active_route == .oq4e, PHASE_MOE) catch unreachable;
     const has_tnx_router_dec = spec.active_route == .hint8 and
         spec.tokens_in_step <= turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
         spec.cfg.hidden_size == turbonax_nax_int8.moe_route_gate.ROUTER_K_DIM and
@@ -1918,7 +1911,6 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const sh_act = plan.addInPhase("sh_act", &.{ m, @intCast(spec.sh_inter) }, .bfloat16, !fast_shared_s1, PHASE_MOE) catch unreachable;
     const sh_down = plan.addInPhase("sh_down", &.{ m, h }, .bfloat16, true, PHASE_MOE) catch unreachable;
     const sg_sig_bf16 = plan.addInPhase("sg_sig_bf16", &.{m}, .bfloat16, need_legacy_moe, PHASE_MOE) catch unreachable;
-    const sg_sig_f32 = plan.addInPhase("sg_sig_f32", &.{m}, .float32, need_legacy_moe, PHASE_MOE) catch unreachable;
     const sh_gated = plan.addInPhase("sh_gated", &.{ m, h }, .bfloat16, need_legacy_moe, PHASE_MOE) catch unreachable;
     const moe_h4l_gu_i8 = plan.addInPhase("moe_h4l_gu_i8", &.{ @intCast(spec.cfg.num_experts), i_moe * 2, h }, .int8, need_transient_h4l, PHASE_MOE) catch unreachable;
 
@@ -2044,7 +2036,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .r_inds = r_inds,
         .r_scores = r_scores,
         .r_sg = r_sg,
-        .r_sg_quant = r_sg_quant,
+        .r_logits_mlx = r_logits_mlx,
         .r_logits_bf16 = r_logits_bf16,
         .moe_dec_y1 = moe_dec_y1,
         .moe_dec_act = moe_dec_act,
@@ -2092,7 +2084,6 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .sh_act = sh_act,
         .sh_down = sh_down,
         .sg_sig_bf16 = sg_sig_bf16,
-        .sg_sig_f32 = sg_sig_f32,
         .sh_gated = sh_gated,
         .ple_toks = ple_toks,
         .ple_params = ple_params,
@@ -2352,38 +2343,49 @@ pub fn encodeMoeM1Cursor(
     return encodeMoeM1Impl(dev, pcache, enc, scratch, weights, moe, cfg, active_route, mixed, br_out, lin_sc_h, moe_id_toks_host);
 }
 
-/// `w_sg` operand `[h]` for the fused router kernels, which always compute `x @ w_sg` next to the
-/// router logits. A bf16 gate is that operand. A quantized gate has no fused kernel: it runs through
-/// `encodeQuantSharedGate`, the fused kernel reads the first router row instead (resident bf16, never
-/// out of bounds) and its gate logit is not used.
-fn fusedGateOperand(moe: *const model_weights.MoeTensorBlock, wr_t: qs.Tensor, h: i32, active_route: route.ActiveRoute) DataflowError!qs.Tensor {
-    switch (moe.shared_expert_gate) {
-        .bf16 => |t| return viewAs(t, &.{h}, .bfloat16),
-        .affine, .q4_g64 => {
-            // HINT8 routes read the gate logit inside their fused kernels.
-            if (active_route != .oq4e) return error.UnsupportedLinearLayout;
-            return viewAs(wr_t, &.{h}, .bfloat16);
-        },
-        .hint8 => return error.UnsupportedLinearLayout,
-    }
+/// Shared-expert gate as an operand of the fused HINT8 router kernels, which read bf16 only.
+fn fusedGateOperand(moe: *const model_weights.MoeTensorBlock, h: i32) DataflowError!qs.Tensor {
+    return switch (moe.shared_expert_gate) {
+        .bf16 => |t| viewAs(t, &.{h}, .bfloat16),
+        .affine, .q4_g64, .hint8 => error.UnsupportedLinearLayout,
+    };
 }
 
-/// `logit[m] = x[m, h] @ gate[1, h]^T` in bf16 with the kernel stock MLX picks for this shape. The
-/// weight stays quantized: rounding it to bf16 first changes the logit (see the
-/// `oq4e shared gate` GPU test). Split-K row counts put a barrier inside, so encode this first in
-/// its wave.
-fn encodeQuantSharedGate(
+/// Routing on oQ4e: experts, scores and shared-gate logit with stock MLX's bits for `x [m, h]`.
+/// Every matrix runs the kernel stock picks for `m` rows, and a quantized gate stays quantized:
+/// rounding it to bf16 changes the logit (see the `oq4e shared gate` GPU test). Split-K row counts
+/// put barriers inside, so call this first in its wave. `inds` and `scores` are written in
+/// the wave after `logits` and `sg_logit`.
+pub fn encodeStockRouting(
     dev: qs.Device,
     pcache: *qs.PipelineCache,
     enc: *qs.Encoder,
     x: qs.Tensor,
-    gate: model_weights.LinearTensor,
-    logit: qs.Tensor,
+    moe: *const model_weights.MoeTensorBlock,
+    logits: qs.Tensor, // [m, experts] bf16 scratch
+    inds: qs.Tensor, // [m * topk] uint32
+    scores: qs.Tensor, // [m * topk] bf16
+    sg_logit: qs.Tensor, // [m] bf16
+    topk: u32,
     scratch: linear_dispatch.LinearScratch,
 ) DataflowError!void {
+    const w = switch (moe.router) {
+        .bf16 => |t| t,
+        else => return error.UnsupportedLinearLayout,
+    };
+    // Without scratch `encodeLinear` would take another kernel, and with it other experts.
+    if (scratch.affine_splitk_scratch == null and
+        qs.mlx_nax_gemm.splitKScratchElemsFor(@intCast(x.shape[0]), @intCast(w.shape[0]), @intCast(w.shape[1]), true) > 0) return error.MissingActScratch;
+    // A bf16 gate may be stored as a plain vector.
+    const gate: model_weights.LinearTensor = switch (moe.shared_expert_gate) {
+        .bf16 => |t| .{ .bf16 = try viewAs(t, &.{ 1, x.shape[1] }, .bfloat16) },
+        else => |t| t,
+    };
     var cache: linear_dispatch.ActCache = .{};
-    const m = x.shape[0];
-    try linear_dispatch.encodeLinear(dev, pcache, enc, x, gate, try viewAs(logit, &.{ m, 1 }, .bfloat16), &cache, scratch);
+    try linear_dispatch.encodeLinear(dev, pcache, enc, x, gate, try viewAs(sg_logit, &.{ x.shape[0], 1 }, .bfloat16), &cache, scratch);
+    try linear_dispatch.encodeLinear(dev, pcache, enc, x, moe.router, logits, &cache, scratch);
+    enc.memoryBarrierBuffers();
+    _ = try qwen4_model.dispatch.encodeMoeRouterTopkMlx(dev, pcache, enc, .{ .logits = logits, .inds = inds, .scores = scores, .topk = topk });
 }
 
 fn encodeMoeM1Impl(
@@ -2411,8 +2413,8 @@ fn encodeMoeM1Impl(
         .bf16 => |t| t,
         else => return error.UnsupportedLinearLayout,
     };
-    const wsg_t = try fusedGateOperand(moe, wr_t, h, active_route);
-    const gate_is_quant = moe.shared_expert_gate != .bf16;
+    const stock_routing = active_route == .oq4e;
+    const wsg_t: ?qs.Tensor = if (stock_routing) null else try fusedGateOperand(moe, h);
 
     const use_hint4l_dec = active_route == .hint8 and
         h_u32 == turbonax_nax_int8.hint4l_moe_decode.S1_K and
@@ -2454,7 +2456,7 @@ fn encodeMoeM1Impl(
         _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGate(dev, pcache, enc, .{
             .x_in = mixed,
             .w_r = wr_t,
-            .w_sg = wsg_t,
+            .w_sg = wsg_t.?,
             .x_rot = x_rot,
             .r_logits = r_logits,
             .sg_logit = r_sg,
@@ -2508,17 +2510,20 @@ fn encodeMoeM1Impl(
 
         // Wave 1 (concurrent): router + shared gate/up
         var moe_cache: linear_dispatch.ActCache = .{};
-        if (gate_is_quant) try encodeQuantSharedGate(dev, pcache, enc, mixed, moe.shared_expert_gate, r_sg, lin_sc_h);
-        _ = try turbonax.nax_int8.moe_router.encodeMoeRouterDecode(dev, pcache, enc, .{
-            .x_in = mixed,
-            .w_r = wr_t,
-            .w_sg = wsg_t,
-            .inds = r_inds,
-            .scores = r_scores,
-            // Unused logit of a quantized gate: `sh_down` is written two waves later.
-            .sg_logit = if (gate_is_quant) try viewAs(sh_down, &.{1}, .bfloat16) else r_sg,
-            .topk = topk,
-        });
+        if (stock_routing) {
+            const r_logits = try scratch.allocTensor(&.{ 1, @intCast(num_e) }, .bfloat16);
+            try encodeStockRouting(dev, pcache, enc, mixed, moe, r_logits, r_inds, r_scores, r_sg, topk, lin_sc_h);
+        } else {
+            _ = try turbonax.nax_int8.moe_router.encodeMoeRouterDecode(dev, pcache, enc, .{
+                .x_in = mixed,
+                .w_r = wr_t,
+                .w_sg = wsg_t.?,
+                .inds = r_inds,
+                .scores = r_scores,
+                .sg_logit = r_sg,
+                .topk = topk,
+            });
+        }
         var sh_g_v: qs.Tensor = undefined;
         var sh_u_v: qs.Tensor = undefined;
         if (moe.shared_gate_up) |sgu| {
@@ -2598,7 +2603,7 @@ fn encodeMoeM1Impl(
             _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGate(dev, pcache, enc, .{
                 .x_in = mixed,
                 .w_r = wr_t,
-                .w_sg = wsg_t,
+                .w_sg = wsg_t.?,
                 .x_rot = x_rot,
                 .r_logits = r_logits,
                 .sg_logit = r_sg,
@@ -2617,7 +2622,7 @@ fn encodeMoeM1Impl(
             _ = try turbonax.nax_int8.moe_router.encodeMoeRouterDecode(dev, pcache, enc, .{
                 .x_in = mixed,
                 .w_r = wr_t,
-                .w_sg = wsg_t,
+                .w_sg = wsg_t.?,
                 .inds = r_inds,
                 .scores = r_scores,
                 .sg_logit = r_sg,
@@ -2702,10 +2707,9 @@ fn encodeMoeM1Impl(
 
     // Generic M=1 MoE path (compact synthetic tests, BF16) — refuse in strict mode on real 35B!
     try guardSlowFallback(.moe_m1_generic, cfg, null, 1, active_route, @tagName(moe.experts));
-    const r_dt: qs.DType = if (active_route == .hint8) .bfloat16 else .float32;
     const r_inds = try scratch.allocTensor(&.{ta}, .uint32);
-    const r_scores = try scratch.allocTensor(&.{ta}, r_dt);
-    const r_sg = try scratch.allocTensor(&.{1}, r_dt);
+    const r_scores = try scratch.allocTensor(&.{ta}, .bfloat16);
+    const r_sg = try scratch.allocTensor(&.{1}, .bfloat16);
     const moe_offs = try scratch.allocTensor(&.{@intCast(num_e + 1)}, .uint32);
     const moe_toks = try scratch.allocTensor(&.{ta}, .uint32);
     const moe_rws = try scratch.allocTensor(&.{ta}, .float32);
@@ -2730,20 +2734,20 @@ fn encodeMoeM1Impl(
     };
 
     var moe_cache: linear_dispatch.ActCache = .{};
-    const sg_logit = if (gate_is_quant) blk: {
-        const t = try scratch.allocTensor(&.{1}, .bfloat16);
-        try encodeQuantSharedGate(dev, pcache, enc, mixed, moe.shared_expert_gate, t, lin_sc_h);
-        break :blk t;
-    } else r_sg;
-    _ = try turbonax.nax_int8.moe_router.encodeMoeRouterDecode(dev, pcache, enc, .{
-        .x_in = mixed,
-        .w_r = wr_t,
-        .w_sg = wsg_t,
-        .inds = r_inds,
-        .scores = r_scores,
-        .sg_logit = r_sg,
-        .topk = topk,
-    });
+    if (stock_routing) {
+        const r_logits = try scratch.allocTensor(&.{ 1, @intCast(num_e) }, .bfloat16);
+        try encodeStockRouting(dev, pcache, enc, mixed, moe, r_logits, r_inds, r_scores, r_sg, topk, lin_sc_h);
+    } else {
+        _ = try turbonax.nax_int8.moe_router.encodeMoeRouterDecode(dev, pcache, enc, .{
+            .x_in = mixed,
+            .w_r = wr_t,
+            .w_sg = wsg_t.?,
+            .inds = r_inds,
+            .scores = r_scores,
+            .sg_logit = r_sg,
+            .topk = topk,
+        });
+    }
     try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, moe.shared_gate, sh_g, &moe_cache, lin_sc_h);
     try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, moe.shared_up, sh_u, &moe_cache, lin_sc_h);
     enc.memoryBarrierBuffers();
@@ -2872,11 +2876,11 @@ fn encodeMoeM1Impl(
             });
             const sg_sig_bf16 = try scratch.allocTensor(&.{1}, .bfloat16);
             const sh_gated = try scratch.allocTensor(&.{ 1, h }, .bfloat16);
-            if (gate_is_quant) {
-                try qs.ops.sigmoid(dev, pcache, enc, sg_logit, sg_sig_bf16, .mlx);
+            if (stock_routing) {
+                try qs.ops.sigmoid(dev, pcache, enc, r_sg, sg_sig_bf16, .mlx);
             } else {
                 const sg_sig_f32 = try scratch.allocTensor(&.{1}, .float32);
-                try qs.ops.sigmoid(dev, pcache, enc, sg_logit, sg_sig_f32, .fast_lossless);
+                try qs.ops.sigmoid(dev, pcache, enc, r_sg, sg_sig_f32, .fast_lossless);
                 enc.memoryBarrierBuffers();
                 try qs.ops.cast(dev, pcache, enc, sg_sig_f32, sg_sig_bf16);
             }
@@ -3816,7 +3820,7 @@ pub fn encodeForwardStepIntoEncoder(
     const r_inds = sc.r_inds;
     const r_scores = sc.r_scores;
     const r_sg = sc.r_sg;
-    const r_sg_quant = sc.r_sg_quant;
+    const r_logits_mlx = sc.r_logits_mlx;
     const r_logits_bf16 = sc.r_logits_bf16;
     const moe_dec_y1 = sc.moe_dec_y1;
     const moe_dec_act = sc.moe_dec_act;
@@ -3841,7 +3845,6 @@ pub fn encodeForwardStepIntoEncoder(
     const sh_act = sc.sh_act;
     const sh_down = sc.sh_down;
     const sg_sig_bf16 = sc.sg_sig_bf16;
-    const sg_sig_f32 = sc.sg_sig_f32;
     const sh_gated = sc.sh_gated;
     const lin_sc_sh = sc.lin_sc_sh;
 
@@ -5737,7 +5740,7 @@ pub fn encodeForwardStepIntoEncoder(
             .bf16 => |t| t,
             else => return error.UnsupportedLinearLayout,
         };
-        const wsg_t = try fusedGateOperand(&lw.moe, wr_t, h, active_route);
+        const wsg_t: ?qs.Tensor = if (active_route == .oq4e) null else try fusedGateOperand(&lw.moe, h);
         const use_prefill_router_i8 = m_u32 > turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
             m_u32 <= turbonax_nax_int8.prefill_router_i8.PREFILL_MAX_M and
             h_u32 == turbonax_nax_int8.prefill_router_i8.K_DIM and
@@ -5775,7 +5778,7 @@ pub fn encodeForwardStepIntoEncoder(
             _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGate(dev, pcache, enc, .{
                 .x_in = mixed,
                 .w_r = wr_t,
-                .w_sg = wsg_t,
+                .w_sg = wsg_t.?,
                 .x_rot = x_rot_m,
                 .r_logits = r_logits_bf16.?,
                 .sg_logit = r_sg,
@@ -5868,7 +5871,7 @@ pub fn encodeForwardStepIntoEncoder(
             _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGate(dev, pcache, enc, .{
                 .x_in = mixed,
                 .w_r = wr_t,
-                .w_sg = wsg_t,
+                .w_sg = wsg_t.?,
                 .x_rot = x_rot_m,
                 .r_logits = r_logits_bf16.?,
                 .sg_logit = r_sg,
@@ -5960,18 +5963,19 @@ pub fn encodeForwardStepIntoEncoder(
                 moe_cache.x_s = xs_m;
                 enc.memoryBarrierBuffers();
             }
-            if (lw.moe.shared_expert_gate != .bf16) {
-                try encodeQuantSharedGate(dev, pcache, enc, mixed, lw.moe.shared_expert_gate, r_sg_quant.?, lin_sc_h);
+            if (active_route == .oq4e) {
+                try encodeStockRouting(dev, pcache, enc, mixed, &lw.moe, r_logits_mlx.?, r_inds, r_scores, r_sg, topk, lin_sc_h);
+            } else {
+                _ = try turbonax.nax_int8.moe_router.encodeMoeRouterDecode(dev, pcache, enc, .{
+                    .x_in = mixed,
+                    .w_r = wr_t,
+                    .w_sg = wsg_t.?,
+                    .inds = r_inds,
+                    .scores = r_scores,
+                    .sg_logit = r_sg,
+                    .topk = topk,
+                });
             }
-            _ = try turbonax.nax_int8.moe_router.encodeMoeRouterDecode(dev, pcache, enc, .{
-                .x_in = mixed,
-                .w_r = wr_t,
-                .w_sg = wsg_t,
-                .inds = r_inds,
-                .scores = r_scores,
-                .sg_logit = r_sg,
-                .topk = topk,
-            });
             telemetry.record(.moe_router);
             if (use_hint4l_smallm_w4a16) {
                 _ = try turbonax_quant.encodeHint8Rot(dev, pcache, enc, .{
@@ -6423,7 +6427,6 @@ pub fn encodeForwardStepIntoEncoder(
         const moe_y2_rovf_t = moe_y2_rovf.?;
         const moe_y2_bf16_t = moe_y2_bf16.?;
         const sg_sig_bf16_t = sg_sig_bf16.?;
-        const sg_sig_f32_t = sg_sig_f32.?;
         const sh_gated_t = sh_gated.?;
         // Route sort AND shared-expert (L129 prequant -> `shared_down`, else SiLU*mul) run concurrently (disjoint buffers).
         _ = try qwen4_model.dispatch.encodeMoeRouteSort(dev, pcache, enc, .{
@@ -6589,14 +6592,7 @@ pub fn encodeForwardStepIntoEncoder(
                     .y_row_ovf = moe_y2_rovf_t,
                     .y_out = moe_y2_bf16_t,
                 });
-                const sg_logit = if (lw.moe.shared_expert_gate != .bf16) r_sg_quant.? else r_sg;
-                if (sg_logit.dtype == .float32) {
-                    try qs.ops.sigmoid(dev, pcache, enc, sg_logit, sg_sig_f32_t, .mlx);
-                    enc.memoryBarrierBuffers();
-                    try qs.ops.cast(dev, pcache, enc, sg_sig_f32_t, sg_sig_bf16_t);
-                } else {
-                    try qs.ops.sigmoid(dev, pcache, enc, sg_logit, sg_sig_bf16_t, .mlx);
-                }
+                try qs.ops.sigmoid(dev, pcache, enc, r_sg, sg_sig_bf16_t, .mlx);
                 enc.memoryBarrierBuffers();
                 try qs.ops.elemwiseBroadcast(dev, pcache, enc, sh_down, try viewAs(sg_sig_bf16_t, &.{ m, 1 }, .bfloat16), sh_gated_t, .mul);
                 enc.memoryBarrierBuffers();

@@ -543,7 +543,7 @@ fn buildSyntheticWeights(
     };
 
     const moe_block: model_weights.MoeTensorBlock = .{
-        .router = try allocBf16Linear(arena, H, E),
+        .router = if (v.active_route == .oq4e) try allocBf16Linear(arena, E, H) else try allocBf16Linear(arena, H, E),
         .router_ek = if (v.active_route == .hint8) try arena.allocTensor(&.{ E, H }, .bfloat16) else null,
         .router_q = if (v.active_route == .hint8 and v.joined) try arena.allocTensor(&.{ E, H }, .int8) else null,
         .router_s = if (v.active_route == .hint8 and v.joined) try arena.allocTensor(&.{ @divExact(H, 256), E }, .float32) else null,
