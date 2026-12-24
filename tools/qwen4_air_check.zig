@@ -63,6 +63,9 @@ const EXPECTED_SHADERS = [_]ShaderSpec{
     // Two-stage deterministic F32 argmax + non-finite detector (2 graphs)
     .{ .graph_id = "qwen4_argmax_finite_f32_stage1" },
     .{ .graph_id = "qwen4_argmax_finite_f32_stage2" },
+    // M=1 HINT8 MoE decode Stage 1 + Stage 2 sum+shared (2 graphs)
+    .{ .graph_id = "qwen4_hint8_moe_decode_s1" },
+    .{ .graph_id = "qwen4_hint8_moe_decode_s2_wsum_shared" },
 };
 
 const MetalToolchain = struct {

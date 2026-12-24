@@ -9,10 +9,11 @@ const fusion = @import("quickgroup_fusion");
 
 pub const graphs = @import("graphs.zig");
 pub const dispatch = @import("dispatch.zig");
+pub const kernel_hook = @import("kernel_hook.zig");
 pub const fusion_generated = @import("qwen4_fusion_generated");
 
-test "qwen4_model: all 25 composable graphs validate comptime and emit Metal 4.0 MSL" {
-    try std.testing.expectEqual(@as(usize, 25), graphs.GRAPHS.len);
+test "qwen4_model: all 27 composable graphs validate comptime and emit Metal 4.0 MSL" {
+    try std.testing.expectEqual(@as(usize, 27), graphs.GRAPHS.len);
     inline for (graphs.GRAPHS) |entry| {
         const abi = comptime fusion.params.deriveRootAbiLayout(entry.graph.single, .metal);
         try std.testing.expect(abi.buffers.len >= 2 and abi.buffers.len <= 10);
@@ -43,6 +44,8 @@ test "qwen4_model: all 25 composable graphs validate comptime and emit Metal 4.0
         fusion_generated.qwen4_q4_g64_moe_decode_s2_sum_shared_metal_msl,
         fusion_generated.qwen4_argmax_finite_f32_stage1_metal_msl,
         fusion_generated.qwen4_argmax_finite_f32_stage2_metal_msl,
+        fusion_generated.qwen4_hint8_moe_decode_s1_metal_msl,
+        fusion_generated.qwen4_hint8_moe_decode_s2_wsum_shared_metal_msl,
     }) |msl| {
         try std.testing.expect(msl.len > 1024);
         try std.testing.expect(std.mem.indexOf(u8, msl, "mlx/") == null);
@@ -51,4 +54,5 @@ test "qwen4_model: all 25 composable graphs validate comptime and emit Metal 4.0
 
 test {
     _ = dispatch;
+    _ = kernel_hook;
 }

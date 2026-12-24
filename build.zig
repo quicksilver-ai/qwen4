@@ -21,6 +21,7 @@ const qwen4_model_kernel_units = [_][]const u8{
     "groups/qwen4_model/kernels/quant_bf16_to_q4_g64.qkh.hpp",
     "groups/qwen4_model/kernels/q4_g64_moe_decode.qkh.hpp",
     "groups/qwen4_model/kernels/argmax_finite_f32.qkh.hpp",
+    "groups/qwen4_model/kernels/hint8_moe_decode.qkh.hpp",
 };
 
 pub fn build(b: *std.Build) void {
@@ -31,6 +32,14 @@ pub fn build(b: *std.Build) void {
         "precompile-metal",
         "Build-time AOT Metal precompilation for Quicksilver + qwen4 served kernels (default: true on macOS)",
     ) orelse (target.result.os.tag == .macos);
+    const kernel_debug_hook = b.option(
+        bool,
+        "kernel-debug-hook",
+        "Enable debug-only per-kernel dispatch logging hook (default: true in Debug, false in Release*)",
+    ) orelse (optimize == .debug);
+    const build_opts = b.addOptions();
+    build_opts.addOption(bool, "kernel_debug_hook", kernel_debug_hook);
+    const qwen4_build_opts_mod = build_opts.createModule();
     const only = b.option([]const u8, "filter", "Run only tests whose names contain this text");
     const filters: []const []const u8 = if (only) |f| b.dupeStrings(&.{f}) else &.{};
 
@@ -116,6 +125,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "qwen4_fusion_generated", .module = fusion_gen_mod },
+            .{ .name = "qwen4_build_opts", .module = qwen4_build_opts_mod },
         },
     });
 

@@ -2146,6 +2146,243 @@ pub const graph_qwen4_argmax_finite_f32_stage2: tree.Graph = .{
     },
 };
 
+// ── 13. M=1 HINT8 MoE Decode Stage 1 + Stage 2 Sum+Shared (2 graphs) ───────
+
+pub const node_hint8_moe_s1_loader: tree.KernelNode = tree.KernelNode.init(
+    "hint8_moe_s1_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "x_rot", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "w_s", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+            .{ .name = "inds", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "Hint8MoeS1Loader",
+        .cpp_header = "qwen4_model/hint8_moe_decode.qkh.hpp",
+    },
+    makeRefFn("hint8_moe_s1_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_hint8_moe_s1_store: tree.KernelNode = tree.KernelNode.init(
+    "hint8_moe_s1_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "y_out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "Hint8MoeS1Store",
+        .cpp_header = "qwen4_model/hint8_moe_decode.qkh.hpp",
+    },
+    makeRefFn("hint8_moe_s1_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const HINT8_MOE_S1_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "w_q", .spec = .{ .buffer_ro = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+    .{ .name = "e_dim", .spec = .scalar_u32, .required = true },
+    .{ .name = "n_dim", .spec = .scalar_u32, .required = true },
+    .{ .name = "k_dim", .spec = .scalar_u32, .required = true },
+    .{ .name = "topk", .spec = .scalar_u32, .required = true },
+};
+
+pub const graph_qwen4_hint8_moe_decode_s1: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_hint8_moe_decode_s1",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &HINT8_MOE_S1_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "Hint8MoeDecodeS1Core",
+                .cpp_header = "qwen4_model/hint8_moe_decode.qkh.hpp",
+            },
+            CONSTRAINTS_8,
+            0,
+            makeRefFn("hint8_moe_decode_s1_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_hint8_moe_s1_loader, .store = &node_hint8_moe_s1_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
+pub const node_hint8_moe_s2_loader: tree.KernelNode = tree.KernelNode.init(
+    "hint8_moe_s2_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "act_rot", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "w_s", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+            .{ .name = "inds", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+            .{ .name = "scores", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "Hint8MoeS2Loader",
+        .cpp_header = "qwen4_model/hint8_moe_decode.qkh.hpp",
+    },
+    makeRefFn("hint8_moe_s2_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_hint8_moe_s2_store: tree.KernelNode = tree.KernelNode.init(
+    "hint8_moe_s2_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "sh_down", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "sg_logit", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "y_out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "Hint8MoeS2SharedStore",
+        .cpp_header = "qwen4_model/hint8_moe_decode.qkh.hpp",
+    },
+    makeRefFn("hint8_moe_s2_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const HINT8_MOE_S2_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "w_q", .spec = .{ .buffer_ro = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+    .{ .name = "e_dim", .spec = .scalar_u32, .required = true },
+    .{ .name = "h_dim", .spec = .scalar_u32, .required = true },
+    .{ .name = "i_dim", .spec = .scalar_u32, .required = true },
+    .{ .name = "topk", .spec = .scalar_u32, .required = true },
+};
+
+pub const graph_qwen4_hint8_moe_decode_s2_wsum_shared: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_hint8_moe_decode_s2_wsum_shared",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &HINT8_MOE_S2_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "Hint8MoeDecodeS2WsumSharedCore",
+                .cpp_header = "qwen4_model/hint8_moe_decode.qkh.hpp",
+            },
+            CONSTRAINTS_10,
+            0,
+            makeRefFn("hint8_moe_decode_s2_wsum_shared_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_hint8_moe_s2_loader, .store = &node_hint8_moe_s2_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_10,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_10,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
 // ── Derived Host ABI Params Structs ──────────────────────────────────────────
 
 pub const Dflash2DynConvParams = params.HostParamsType(graph_qwen4_dflash2_dyn_conv_stage0.single);
@@ -2163,8 +2400,10 @@ pub const Q4G64MoeDecodeS1Params = params.HostParamsType(graph_qwen4_q4_g64_moe_
 pub const Q4G64MoeDecodeS2Params = params.HostParamsType(graph_qwen4_q4_g64_moe_decode_s2_sum_shared.single);
 pub const ArgmaxFiniteF32Stage1Params = params.HostParamsType(graph_qwen4_argmax_finite_f32_stage1.single);
 pub const ArgmaxFiniteF32Stage2Params = params.HostParamsType(graph_qwen4_argmax_finite_f32_stage2.single);
+pub const Hint8MoeDecodeS1Params = params.HostParamsType(graph_qwen4_hint8_moe_decode_s1.single);
+pub const Hint8MoeDecodeS2Params = params.HostParamsType(graph_qwen4_hint8_moe_decode_s2_wsum_shared.single);
 
-// ── Complete Graph Catalog (25 Composable Qwen4-Model Graphs) ────────────────
+// ── Complete Graph Catalog (27 Composable Qwen4-Model Graphs) ────────────────
 
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_ple_gather_host_bf16 },
@@ -2192,6 +2431,8 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_q4_g64_moe_decode_s2_sum_shared },
     .{ .graph = graph_qwen4_argmax_finite_f32_stage1, .math_mode = "precise" },
     .{ .graph = graph_qwen4_argmax_finite_f32_stage2, .math_mode = "precise" },
+    .{ .graph = graph_qwen4_hint8_moe_decode_s1 },
+    .{ .graph = graph_qwen4_hint8_moe_decode_s2_wsum_shared },
 };
 
 comptime {
@@ -2214,4 +2455,6 @@ comptime {
     if (@sizeOf(Q4G64MoeDecodeS2Params) != 16) @compileError("Q4G64MoeDecodeS2Params must be 4 u32 words (16 bytes)");
     if (@sizeOf(ArgmaxFiniteF32Stage1Params) != 8) @compileError("ArgmaxFiniteF32Stage1Params must be 2 u32 words (8 bytes)");
     if (@sizeOf(ArgmaxFiniteF32Stage2Params) != 8) @compileError("ArgmaxFiniteF32Stage2Params must be 2 u32 words (8 bytes)");
+    if (@sizeOf(Hint8MoeDecodeS1Params) != 16) @compileError("Hint8MoeDecodeS1Params must be 4 u32 words (16 bytes)");
+    if (@sizeOf(Hint8MoeDecodeS2Params) != 16) @compileError("Hint8MoeDecodeS2Params must be 4 u32 words (16 bytes)");
 }

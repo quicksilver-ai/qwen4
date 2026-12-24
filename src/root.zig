@@ -14,6 +14,7 @@ pub const rope = @import("shared/rope.zig");
 pub const suppress = @import("shared/suppress.zig");
 pub const safetensors_manifest = @import("shared/safetensors_manifest.zig");
 pub const call_telemetry = @import("shared/call_telemetry.zig");
+pub const kernel_hook = @import("qwen4_model").kernel_hook;
 pub const spec_tree = @import("shared/spec_tree.zig");
 pub const spec_decode = @import("shared/spec_decode.zig");
 pub const drafter_mtp = @import("shared/drafter_mtp.zig");

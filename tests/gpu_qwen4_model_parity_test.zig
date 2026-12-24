@@ -6532,3 +6532,194 @@ test "qwen4 D2+V1 GPU E2E: 1-CB runGreedySpeculativeRound with lm_head_q2 (V=204
     try std.testing.expectEqual(rt_before, rt_after);
     std.debug.print("[qwen4 D2+V1 Q2-G64 LM-Head E2E] PASS: V=2048 lm_head_q2 active, 100% parity vs separate & plain, 2x repeatable, cmd_bufs=1, rt_jit=0!\n", .{});
 }
+
+test "gpu-parity: M=1 HINT8 MoE decode Stage 1 + Stage 2 sum+shared vs f64 CPU oracle (256 & 2048/512) + fail-closed" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+
+    const ShapeCase = struct { e: i32, h: i32, i: i32, topk: i32 };
+    const cases = [_]ShapeCase{
+        .{ .e = 4, .h = 256, .i = 256, .topk = 2 },
+        .{ .e = 16, .h = 2048, .i = 512, .topk = 8 },
+    };
+
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    for (cases, 0..) |c, ci| {
+        try arena.reset();
+        const e_u: usize = @intCast(c.e);
+        const h_u: usize = @intCast(c.h);
+        const i_u: usize = @intCast(c.i);
+        const n1_u: usize = 2 * i_u;
+        const topk_u: usize = @intCast(c.topk);
+        const nb_h: usize = h_u / 256;
+        const nb_i: usize = i_u / 256;
+
+        const x_rot = try arena.allocTensor(&.{ 1, c.h }, .bfloat16);
+        const gu_w = try arena.allocTensor(&.{ c.e, c.i * 2, c.h }, .int8);
+        const gu_s = try arena.allocTensor(&.{ c.e, @intCast(nb_h), c.i * 2 }, .float32);
+        const dn_w = try arena.allocTensor(&.{ c.e, c.h, c.i }, .int8);
+        const dn_s = try arena.allocTensor(&.{ c.e, @intCast(nb_i), c.h }, .float32);
+        const inds = try arena.allocTensor(&.{c.topk}, .uint32);
+        const scores = try arena.allocTensor(&.{c.topk}, .bfloat16);
+        const y1_gpu = try arena.allocTensor(&.{ c.topk, c.i * 2 }, .bfloat16);
+        const act_rot = try arena.allocTensor(&.{ c.topk, c.i }, .bfloat16);
+        const sh_down = try arena.allocTensor(&.{ 1, c.h }, .bfloat16);
+        const sg_logit = try arena.allocTensor(&.{1}, .bfloat16);
+        const y2_gpu = try arena.allocTensor(&.{ 1, c.h }, .bfloat16);
+
+        fillBf16(x_rot.hostSlice(u16).?, 0xA100 + ci * 17, 0.35);
+        fillBf16(act_rot.hostSlice(u16).?, 0xA200 + ci * 17, 0.30);
+        fillBf16(sh_down.hostSlice(u16).?, 0xA300 + ci * 17, 0.25);
+        sg_logit.hostSlice(u16).?[0] = qs.f32ToBf16(0.42);
+
+        var st: u64 = 0x5EED_CAFE + ci * 997;
+        for (gu_w.hostSlice(i8).?) |*v| {
+            st = st *% 6364136223846793005 +% 1442695040888963407;
+            v.* = @intCast(@as(i32, @intCast((st >> 56) & 127)) - 64);
+        }
+        for (gu_s.hostSlice(f32).?) |*v| {
+            st = st *% 6364136223846793005 +% 1442695040888963407;
+            v.* = 0.001 + 0.004 * @as(f32, @floatFromInt((st >> 52) & 255)) / 255.0;
+        }
+        for (dn_w.hostSlice(i8).?) |*v| {
+            st = st *% 6364136223846793005 +% 1442695040888963407;
+            v.* = @intCast(@as(i32, @intCast((st >> 56) & 127)) - 64);
+        }
+        for (dn_s.hostSlice(f32).?) |*v| {
+            st = st *% 6364136223846793005 +% 1442695040888963407;
+            v.* = 0.001 + 0.004 * @as(f32, @floatFromInt((st >> 52) & 255)) / 255.0;
+        }
+        for (0..topk_u) |ti| {
+            inds.hostSlice(u32).?[ti] = @intCast((ti * 3 + 1) % e_u);
+            scores.hostSlice(u16).?[ti] = qs.f32ToBf16(0.05 + 0.03 * @as(f32, @floatFromInt(ti)));
+        }
+
+        // Negative fail-closed contracts (non-256 K & bad dtype).
+        {
+            var cb_bad = try ctx.beginCommandBuffer(false);
+            defer cb_bad.release();
+            var enc_bad = try cb_bad.beginCompute();
+            try std.testing.expectError(error.InvalidDType, qwen4_model.dispatch.encodeHint8MoeDecodeS1(ctx.dev, &ctx.pipelines, &enc_bad, .{
+                .x_rot = x_rot,
+                .w_q = y1_gpu, // wrong dtype
+                .w_s = gu_s,
+                .inds = inds,
+                .y_out = y1_gpu,
+            }));
+            try std.testing.expectError(error.InvalidDType, qwen4_model.dispatch.encodeHint8MoeDecodeS2WsumShared(ctx.dev, &ctx.pipelines, &enc_bad, .{
+                .act_rot = act_rot,
+                .w_q = y2_gpu, // wrong dtype
+                .w_s = dn_s,
+                .inds = inds,
+                .scores = scores,
+                .sh_down = sh_down,
+                .sg_logit = sg_logit,
+                .y_out = y2_gpu,
+            }));
+            enc_bad.end();
+        }
+
+        // Live GPU execution of S1 + S2
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            _ = try qwen4_model.dispatch.encodeHint8MoeDecodeS1(ctx.dev, &ctx.pipelines, &enc, .{
+                .x_rot = x_rot,
+                .w_q = gu_w,
+                .w_s = gu_s,
+                .inds = inds,
+                .y_out = y1_gpu,
+            });
+            _ = try qwen4_model.dispatch.encodeHint8MoeDecodeS2WsumShared(ctx.dev, &ctx.pipelines, &enc, .{
+                .act_rot = act_rot,
+                .w_q = dn_w,
+                .w_s = dn_s,
+                .inds = inds,
+                .scores = scores,
+                .sh_down = sh_down,
+                .sg_logit = sg_logit,
+                .y_out = y2_gpu,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
+        // Exact f64 CPU oracle check for S1
+        const xr_s = x_rot.hostSlice(u16).?;
+        const guw_s = gu_w.hostSlice(i8).?;
+        const gus_s = gu_s.hostSlice(f32).?;
+        const ind_s = inds.hostSlice(u32).?;
+        const y1_s = y1_gpu.hostSlice(u16).?;
+        var s1_max_ulp: u32 = 0;
+        var s1_max_abs: f32 = 0.0;
+        for (0..topk_u) |slot| {
+            const eid: usize = ind_s[slot];
+            for (0..n1_u) |row| {
+                const grow = eid * n1_u + row;
+                var acc: f64 = 0.0;
+                for (0..nb_h) |blk| {
+                    var dp: f64 = 0.0;
+                    for (0..256) |j| {
+                        const k = blk * 256 + j;
+                        dp += @as(f64, qs.bf16ToF32(xr_s[k])) * @as(f64, @floatFromInt(guw_s[grow * h_u + k]));
+                    }
+                    acc += dp * @as(f64, gus_s[(eid * nb_h + blk) * n1_u + row]);
+                }
+                const ref_u16 = qs.f32ToBf16(@floatCast(acc));
+                const got_u16 = y1_s[slot * n1_u + row];
+                const ord_r: u32 = if ((ref_u16 & 0x8000) != 0) @as(u32, ~ref_u16) else @as(u32, ref_u16 ^ 0x8000);
+                const ord_g: u32 = if ((got_u16 & 0x8000) != 0) @as(u32, ~got_u16) else @as(u32, got_u16 ^ 0x8000);
+                const d_u: u32 = if (ord_g >= ord_r) ord_g - ord_r else ord_r - ord_g;
+                if (d_u > s1_max_ulp) s1_max_ulp = d_u;
+                const d_abs = @abs(qs.bf16ToF32(got_u16) - @as(f32, @floatCast(acc)));
+                if (d_abs > s1_max_abs) s1_max_abs = d_abs;
+            }
+        }
+        try std.testing.expect(s1_max_ulp <= 1 or s1_max_abs <= 1e-3);
+
+        // Exact f64 CPU oracle check for S2 + shared gate
+        const ar_s = act_rot.hostSlice(u16).?;
+        const dnw_s = dn_w.hostSlice(i8).?;
+        const dns_s = dn_s.hostSlice(f32).?;
+        const sc_s = scores.hostSlice(u16).?;
+        const sh_s = sh_down.hostSlice(u16).?;
+        const y2_s = y2_gpu.hostSlice(u16).?;
+        const sg_l: f64 = qs.bf16ToF32(sg_logit.hostSlice(u16).?[0]);
+        const sg_w: f64 = 1.0 / (1.0 + @exp(-sg_l));
+        var s2_max_ulp: u32 = 0;
+        var s2_max_abs: f32 = 0.0;
+        for (0..h_u) |col| {
+            var total: f64 = 0.0;
+            for (0..topk_u) |slot| {
+                const eid: usize = ind_s[slot];
+                const sc_f: f64 = qs.bf16ToF32(sc_s[slot]);
+                const grow = eid * h_u + col;
+                var acc: f64 = 0.0;
+                for (0..nb_i) |blk| {
+                    var dp: f64 = 0.0;
+                    for (0..256) |j| {
+                        const k = blk * 256 + j;
+                        dp += @as(f64, qs.bf16ToF32(ar_s[slot * i_u + k])) * @as(f64, @floatFromInt(dnw_s[grow * i_u + k]));
+                    }
+                    acc += dp * @as(f64, dns_s[(eid * nb_i + blk) * h_u + col]);
+                }
+                total += sc_f * acc;
+            }
+            const ref_f: f32 = @floatCast(total + sg_w * @as(f64, qs.bf16ToF32(sh_s[col])));
+            const ref_u16 = qs.f32ToBf16(ref_f);
+            const got_u16 = y2_s[col];
+            const ord_r: u32 = if ((ref_u16 & 0x8000) != 0) @as(u32, ~ref_u16) else @as(u32, ref_u16 ^ 0x8000);
+            const ord_g: u32 = if ((got_u16 & 0x8000) != 0) @as(u32, ~got_u16) else @as(u32, got_u16 ^ 0x8000);
+            const d_u: u32 = if (ord_g >= ord_r) ord_g - ord_r else ord_r - ord_g;
+            if (d_u > s2_max_ulp) s2_max_ulp = d_u;
+            const d_abs = @abs(qs.bf16ToF32(got_u16) - ref_f);
+            if (d_abs > s2_max_abs) s2_max_abs = d_abs;
+        }
+        try std.testing.expect(s2_max_ulp <= 1 or s2_max_abs <= 1e-3);
+        std.debug.print("[qwen4 HINT8 MoE M=1 decode] PASS (E={d} H={d} I={d} topk={d}): s1_max_ulp={d} s1_max_abs={d:.6} s2_max_ulp={d} s2_max_abs={d:.6}\n", .{ c.e, c.h, c.i, c.topk, s1_max_ulp, s1_max_abs, s2_max_ulp, s2_max_abs });
+    }
+}

@@ -671,6 +671,9 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         const q2_max_tgs: i32 = @intCast(turbonax_nax_int8.q2_lm_head.numTgsForNaxSmallM(q2_vocab));
         const q2_ov = try q2_arena.allocTensor(&.{ 8, q2_max_tgs, 4 }, .float32);
         const q2_oi = try q2_arena.allocTensor(&.{ 8, q2_max_tgs, 4 }, .int32);
+        const q2_omax = try q2_arena.allocTensor(&.{ 8, q2_max_tgs }, .float32);
+        const q2_osum = try q2_arena.allocTensor(&.{ 8, q2_max_tgs }, .float32);
+        const q2_tlps = try q2_arena.allocTensor(&.{8}, .float32);
         const q2_pv = try q2_arena.allocTensor(&.{ 1, 64 }, .float32);
         const q2_pi = try q2_arena.allocTensor(&.{ 1, 64 }, .int32);
         const q2_ids = try q2_arena.allocTensor(&.{8}, .int32);
@@ -716,24 +719,30 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             xf.owner = q2_x_f16.owner;
             var idv = try qs.Tensor.initContiguous(q2_ids.mtlBuf(), q2_ids.byteOffset(), q2_ids.hostPtr(), &.{cm}, .int32);
             idv.owner = q2_ids.owner;
-            try forward_dataflow.encodeQ2LmHeadGreedyArgmax(
-                ctx.dev,
-                &ctx.pipelines,
-                &q2_enc,
-                xv,
-                .{ .w_q = q2_wq, .w_s = q2_ws },
-                lm_q2,
-                idv,
-                q2_nf,
-                .{
-                    .x_rot_f16 = xf,
-                    .out_v = q2_ov,
-                    .out_i = q2_oi,
-                    .part_val = q2_pv,
-                    .part_idx = q2_pi,
-                },
-            );
-            q2_enc.memoryBarrierBuffers();
+            for ([_]bool{ true, false }) |use_k32| {
+                try forward_dataflow.encodeQ2LmHeadGreedyArgmaxWithK(
+                    ctx.dev,
+                    &ctx.pipelines,
+                    &q2_enc,
+                    xv,
+                    .{ .w_q = q2_wq, .w_s = q2_ws },
+                    lm_q2,
+                    idv,
+                    q2_nf,
+                    .{
+                        .x_rot_f16 = xf,
+                        .out_v = q2_ov,
+                        .out_i = q2_oi,
+                        .out_max = q2_omax,
+                        .out_sum = q2_osum,
+                        .top_lps = q2_tlps,
+                        .part_val = q2_pv,
+                        .part_idx = q2_pi,
+                    },
+                    use_k32,
+                );
+                q2_enc.memoryBarrierBuffers();
+            }
         }
         q2_enc.end();
         _ = try q2_cb.commitAndWait();
@@ -800,6 +809,34 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .sh_down = moe_sh,
             .sg_logit = moe_sg,
             .y_out = moe_y,
+        });
+        // Capture M=1 HINT8 MoE decode Stage 1 + Stage 2 sum+shared (MTP draft experts).
+        const h8m_x = try pf_arena.allocTensor(&.{ 1, 256 }, .bfloat16);
+        const h8m_gu_w = try pf_arena.allocTensor(&.{ 4, 512, 256 }, .int8);
+        const h8m_gu_s = try pf_arena.allocTensor(&.{ 4, 1, 512 }, .float32);
+        const h8m_y1 = try pf_arena.allocTensor(&.{ 2, 512 }, .bfloat16);
+        const h8m_act = try pf_arena.allocTensor(&.{ 2, 256 }, .bfloat16);
+        const h8m_dn_w = try pf_arena.allocTensor(&.{ 4, 256, 256 }, .int8);
+        const h8m_dn_s = try pf_arena.allocTensor(&.{ 4, 1, 256 }, .float32);
+        const h8m_sh = try pf_arena.allocTensor(&.{ 1, 256 }, .bfloat16);
+        const h8m_y2 = try pf_arena.allocTensor(&.{ 1, 256 }, .bfloat16);
+        _ = try qwen4_model.dispatch.encodeHint8MoeDecodeS1(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_rot = h8m_x,
+            .w_q = h8m_gu_w,
+            .w_s = h8m_gu_s,
+            .inds = moe_inds,
+            .y_out = h8m_y1,
+        });
+        enc.memoryBarrierBuffers();
+        _ = try qwen4_model.dispatch.encodeHint8MoeDecodeS2WsumShared(ctx.dev, &ctx.pipelines, &enc, .{
+            .act_rot = h8m_act,
+            .w_q = h8m_dn_w,
+            .w_s = h8m_dn_s,
+            .inds = moe_inds,
+            .scores = moe_scores,
+            .sh_down = h8m_sh,
+            .sg_logit = moe_sg,
+            .y_out = h8m_y2,
         });
         const am_logits = try pf_arena.allocTensor(&.{ 1, 256 }, .float32);
         const am_pv = try pf_arena.allocTensor(&.{ 1, 64 }, .float32);
@@ -1460,6 +1497,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
 pub fn collectServedKernels(allocator: Allocator) !std.ArrayList(CapturedKernel) {
     _ = std.c.pthread_mutex_lock(&g_state_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_state_mu);
+    forward_dataflow.setFallbackDebugModeForTest(.off);
+    defer forward_dataflow.setFallbackDebugModeForTest(null);
 
     var list: std.ArrayList(CapturedKernel) = .empty;
     errdefer freeCaptured(allocator, &list);

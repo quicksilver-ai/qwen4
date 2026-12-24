@@ -926,6 +926,17 @@ pub const MetalExecutor = struct {
 
         const rt_after_init = logRuntimeCompiles(ctx.dev, rt_after_load, "init");
         const t_init_done = gpu_step.monotonicNowNs();
+        const trunk_moe_tag: []const u8 = if (weights.layers.len > 0) @tagName(weights.layers[0].moe.experts) else "none";
+        const mtp_moe_tag: []const u8 = if (weights.mtp) |mw_b| switch (mw_b.moe.experts) {
+            .hint4l => "hint4l_fast_dec",
+            .q4_g64 => "q4_g64_fast_dec",
+            .hint8 => "hint8_fast_dec",
+            .bf16 => "bf16_generic_SLOW",
+        } else "none";
+        const q2_tag: []const u8 = if (weights.lm_head_q2 != null)
+            (if (forward_dataflow.q2RerankK32Enabled()) "on(k=32)" else "on(k=16)")
+        else
+            "off";
         std.debug.print(
             "qwen4[init_timing]: metallib_ms={d:.2} warm_pso_ms={d:.2} warmed={d} weights_ms={d:.2} unpack_ms={d:.2} state_scratch_ms={d:.2} prefault_ms={d:.2} total_ms={d:.2} scratch_mb={d:.1} rt_jit={d}\n",
             .{
@@ -938,6 +949,18 @@ pub const MetalExecutor = struct {
                 gpu_step.elapsedMs(t_before_prefault, t_after_prefault),
                 gpu_step.elapsedMs(t_init_0, t_init_done),
                 @as(f64, @floatFromInt(scratch_bytes)) / (1024.0 * 1024.0),
+                rt_after_init -| rt_before_load,
+            },
+        );
+        std.debug.print(
+            "qwen4[route_audit]: route={s} trunk_moe={s} mtp_moe={s} lm_head={s} q2_lm_head={s} fallback_debug={s} rt_jit={d}\n",
+            .{
+                @tagName(active_route),
+                trunk_moe_tag,
+                mtp_moe_tag,
+                @tagName(weights.lm_head),
+                q2_tag,
+                @tagName(forward_dataflow.fallbackDebugMode()),
                 rt_after_init -| rt_before_load,
             },
         );
@@ -1663,19 +1686,30 @@ pub const MetalExecutor = struct {
             };
         } else null;
 
-        // 2. Full-Attention KV + QSA pool/tail (10 layers):
-        // Note: `forward_dataflow` wrote `attn_cand_k/v[fi]` contiguously with shape `[1, hkv, vc.active_len, hd]`.
+        // 2. Full-Attention KV + QSA pool/tail (10 layers) + PLE rolling conv state:
+        //    Batched in horizontal concurrent waves across all independent Full-Attention layers
+        //    (eliminating ~65 serial per-layer barriers inside commit!).
         var sc_cur = drafter_mtp.ScratchCursor.fromArena(scratch);
         var pending_nb: [128]u32 = @splat(0);
         var pending_tl: [128]u32 = @splat(0);
+        var full_layers: [128]*const model_weights.FullAttnTensorBlock = undefined;
+        var ck_list: [128]qs.Tensor = undefined;
+        var cv_list: [128]qs.Tensor = undefined;
+        var qsa_cat_list: [128]qs.Tensor = undefined;
+        var qsa_nnew_list: [128]u32 = @splat(0);
+        var qsa_rem_list: [128]u32 = @splat(0);
+        var qsa_tlen_list: [128]u32 = @splat(0);
         const hkv: i32 = @intCast(self.cfg.num_key_value_heads);
         const hd: i32 = @intCast(self.cfg.head_dim);
         const active_i: i32 = @intCast(vc.active_len);
         const k_i: i32 = @intCast(k_commit);
+        const ratio: u32 = @max(self.cfg.qsa.compress_ratio, 1);
+        const qsa_hd: u32 = @max(self.cfg.qsa.head_dim, 128);
+        const qsa_rope_dim: u32 = @min(self.cfg.rotaryDims(), qsa_hd);
         var fi: usize = 0;
-        for (self.weights.layers) |lw| {
+        for (self.weights.layers) |*lw| {
             if (lw.attn != .full) continue;
-            const f = lw.attn.full;
+            full_layers[fi] = &lw.attn.full;
             var ck = try qs.Tensor.initContiguous(vc.attn_cand_k[fi].mtlBuf(), vc.attn_cand_k[fi].byteOffset(), vc.attn_cand_k[fi].hostPtr(), &.{ 1, hkv, active_i, hd }, .bfloat16);
             ck.owner = vc.attn_cand_k[fi].owner;
             var cv = try qs.Tensor.initContiguous(vc.attn_cand_v[fi].mtlBuf(), vc.attn_cand_v[fi].byteOffset(), vc.attn_cand_v[fi].hostPtr(), &.{ 1, hkv, active_i, hd }, .bfloat16);
@@ -1689,37 +1723,53 @@ pub const MetalExecutor = struct {
                 const cv_contig = try sc_cur.allocTensor(&.{ 1, hkv, k_i, hd }, .bfloat16);
                 try qs.ops.copyStrided(dev, pcache, &enc, ck_v, ck_contig);
                 try qs.ops.copyStrided(dev, pcache, &enc, cv_v, cv_contig);
-                enc.memoryBarrierBuffers();
                 ck = ck_contig;
                 cv = cv_contig;
             }
-            try qs.ops.kvAppendPairBf16(dev, pcache, &enc, ck, cv, sl.kv_k_caches[fi], sl.kv_v_caches[fi], base_pos);
-
-            var nb_c = sl.qsa_nb_cached[fi];
-            var tl_c = sl.qsa_k_tail_lens[fi];
-            try drafter_mtp.encodeQsaAppendRawKeys(
-                dev,
-                pcache,
-                &enc,
-                &sc_cur,
-                f.idx_k_norm,
-                vc.attn_cand_kraw[fi],
-                sl.qsa_k_pools[fi],
-                sl.qsa_k_raw_tails[fi],
-                &nb_c,
-                &tl_c,
-                k_commit,
-                0,
-                self.cfg,
-                null,
-            );
-            enc.memoryBarrierBuffers();
-            pending_nb[fi] = nb_c;
-            pending_tl[fi] = tl_c;
+            ck_list[fi] = ck;
+            cv_list[fi] = cv;
             fi += 1;
         }
+        const n_full: usize = fi;
 
-        // 3. PLE rolling conv state (Layer 1): slice `ple_conv_cat[k_commit .. k_commit + state_len]` -> live `ple_conv_state`.
+        // Wave A -> B barrier only needed when partial-accept compacted `ck/cv` above.
+        if (k_commit < vc.active_len and n_full > 0) enc.memoryBarrierBuffers();
+
+        // Wave B (concurrent): all Full-Attn KV appends + PLE rolling conv copy + QSA tail concat.
+        var any_qsa_concat = false;
+        var any_qsa_new = false;
+        var any_qsa_rem = false;
+        for (0..n_full) |idx_f| {
+            try qs.ops.kvAppendPairBf16(dev, pcache, &enc, ck_list[idx_f], cv_list[idx_f], sl.kv_k_caches[idx_f], sl.kv_v_caches[idx_f], base_pos);
+
+            const t_len = sl.qsa_k_tail_lens[idx_f];
+            const cat_len = t_len + k_commit;
+            const n_new = cat_len / ratio;
+            const rem = cat_len % ratio;
+            const pool_cap: u32 = @intCast(sl.qsa_k_pools[idx_f].shape[0]);
+            const n_new_clamped: u32 = if (sl.qsa_nb_cached[idx_f] < pool_cap) @min(n_new, pool_cap - sl.qsa_nb_cached[idx_f]) else 0;
+            qsa_tlen_list[idx_f] = t_len;
+            qsa_nnew_list[idx_f] = n_new_clamped;
+            qsa_rem_list[idx_f] = rem;
+            pending_nb[idx_f] = sl.qsa_nb_cached[idx_f] + n_new_clamped;
+            pending_tl[idx_f] = rem;
+            if (n_new_clamped > 0) any_qsa_new = true;
+            if (rem > 0) any_qsa_rem = true;
+
+            var k_raw_v = try qs.Tensor.initContiguous(vc.attn_cand_kraw[idx_f].mtlBuf(), vc.attn_cand_kraw[idx_f].byteOffset(), vc.attn_cand_kraw[idx_f].hostPtr(), &.{ k_i, @intCast(qsa_hd) }, .bfloat16);
+            k_raw_v.owner = vc.attn_cand_kraw[idx_f].owner;
+            if (t_len > 0) {
+                var tail_src = try qs.Tensor.initContiguous(sl.qsa_k_raw_tails[idx_f].mtlBuf(), sl.qsa_k_raw_tails[idx_f].byteOffset(), sl.qsa_k_raw_tails[idx_f].hostPtr(), &.{ @intCast(t_len), @intCast(qsa_hd) }, .bfloat16);
+                tail_src.owner = sl.qsa_k_raw_tails[idx_f].owner;
+                const cat_buf = try sc_cur.allocTensor(&.{ @intCast(cat_len), @intCast(qsa_hd) }, .bfloat16);
+                try qs.ops.concatAxis2(dev, pcache, &enc, tail_src, k_raw_v, cat_buf, 1, t_len, k_commit, qsa_hd);
+                qsa_cat_list[idx_f] = cat_buf;
+                any_qsa_concat = true;
+            } else {
+                qsa_cat_list[idx_f] = k_raw_v;
+            }
+        }
+        // 3. PLE rolling conv state (Layer 1) concurrently in Wave B.
         var ple_conv_committed = false;
         if (sl.ple_conv_state) |pcs| {
             if (vc.ple_conv_cat) |pcat| {
@@ -1732,6 +1782,83 @@ pub const MetalExecutor = struct {
                 ple_conv_committed = true;
             }
         }
+        if (any_qsa_concat) enc.memoryBarrierBuffers();
+
+        // Wave C (horizontal concurrent across all Full-Attn layers): QSA block compression + RoPE + pool write.
+        if (any_qsa_new) {
+            var in_f32_list: [128]qs.Tensor = undefined;
+            var mean_f32_list: [128]qs.Tensor = undefined;
+            var mean_bf16_list: [128]qs.Tensor = undefined;
+            var norm_bf16_list: [128]qs.Tensor = undefined;
+            var rot_bf16_list: [128]qs.Tensor = undefined;
+
+            for (0..n_full) |idx_f| {
+                const nn_u = qsa_nnew_list[idx_f];
+                if (nn_u == 0) continue;
+                const nn: i32 = @intCast(nn_u);
+                var full_k_3d = try qs.Tensor.initContiguous(qsa_cat_list[idx_f].mtlBuf(), qsa_cat_list[idx_f].byteOffset(), qsa_cat_list[idx_f].hostPtr(), &.{ nn, @intCast(ratio), @intCast(qsa_hd) }, .bfloat16);
+                full_k_3d.owner = qsa_cat_list[idx_f].owner;
+                in_f32_list[idx_f] = try sc_cur.allocTensor(&.{ nn, @intCast(ratio), @intCast(qsa_hd) }, .float32);
+                mean_f32_list[idx_f] = try sc_cur.allocTensor(&.{ nn, @intCast(qsa_hd) }, .float32);
+                mean_bf16_list[idx_f] = try sc_cur.allocTensor(&.{ nn, @intCast(qsa_hd) }, .bfloat16);
+                norm_bf16_list[idx_f] = try sc_cur.allocTensor(&.{ nn, @intCast(qsa_hd) }, .bfloat16);
+                rot_bf16_list[idx_f] = try sc_cur.allocTensor(&.{ nn, @intCast(qsa_hd) }, .bfloat16);
+                try qs.ops.cast(dev, pcache, &enc, full_k_3d, in_f32_list[idx_f]);
+            }
+            enc.memoryBarrierBuffers();
+            for (0..n_full) |idx_f| {
+                if (qsa_nnew_list[idx_f] == 0) continue;
+                try qs.ops.reduceAxis(dev, pcache, &enc, in_f32_list[idx_f], mean_f32_list[idx_f], 1, .mean, .fast_lossless);
+            }
+            enc.memoryBarrierBuffers();
+            for (0..n_full) |idx_f| {
+                if (qsa_nnew_list[idx_f] == 0) continue;
+                try qs.ops.cast(dev, pcache, &enc, mean_f32_list[idx_f], mean_bf16_list[idx_f]);
+            }
+            enc.memoryBarrierBuffers();
+            for (0..n_full) |idx_f| {
+                if (qsa_nnew_list[idx_f] == 0) continue;
+                try qs.ops.rmsNorm(dev, pcache, &enc, mean_bf16_list[idx_f], full_layers[idx_f].idx_k_norm, norm_bf16_list[idx_f], self.cfg.rms_norm_eps, .fast_lossless);
+            }
+            enc.memoryBarrierBuffers();
+            for (0..n_full) |idx_f| {
+                const nn_u = qsa_nnew_list[idx_f];
+                if (nn_u == 0) continue;
+                const nn: i32 = @intCast(nn_u);
+                var n4 = try qs.Tensor.initContiguous(norm_bf16_list[idx_f].mtlBuf(), norm_bf16_list[idx_f].byteOffset(), norm_bf16_list[idx_f].hostPtr(), &.{ 1, 1, nn, @intCast(qsa_hd) }, .bfloat16);
+                n4.owner = norm_bf16_list[idx_f].owner;
+                var r4 = try qs.Tensor.initContiguous(rot_bf16_list[idx_f].mtlBuf(), rot_bf16_list[idx_f].byteOffset(), rot_bf16_list[idx_f].hostPtr(), &.{ 1, 1, nn, @intCast(qsa_hd) }, .bfloat16);
+                r4.owner = rot_bf16_list[idx_f].owner;
+                try qs.ops.rope(dev, pcache, &enc, n4, r4, qsa_rope_dim, false, self.cfg.rope_theta, @floatFromInt(ratio), @intCast(sl.qsa_nb_cached[idx_f]), .mlx);
+            }
+            enc.memoryBarrierBuffers();
+            for (0..n_full) |idx_f| {
+                const nn_u = qsa_nnew_list[idx_f];
+                if (nn_u == 0) continue;
+                const nn: i32 = @intCast(nn_u);
+                const pool_off_b: usize = @as(usize, sl.qsa_nb_cached[idx_f]) * @as(usize, qsa_hd) * 2;
+                const dst_pool = try sl.qsa_k_pools[idx_f].advanceBytes(pool_off_b);
+                var dst_v = try qs.Tensor.initContiguous(dst_pool.mtlBuf(), dst_pool.byteOffset(), dst_pool.hostPtr(), &.{ nn, @intCast(qsa_hd) }, .bfloat16);
+                dst_v.owner = dst_pool.owner;
+                try qs.ops.copyStrided(dev, pcache, &enc, rot_bf16_list[idx_f], dst_v);
+            }
+        }
+        // Wave D (concurrent with Wave C final copy): update unpooled QSA raw tails.
+        if (any_qsa_rem) {
+            for (0..n_full) |idx_f| {
+                const rem = qsa_rem_list[idx_f];
+                if (rem == 0) continue;
+                const cat_len = qsa_tlen_list[idx_f] + k_commit;
+                const rem_off_b: usize = @as(usize, (cat_len / ratio) * ratio) * @as(usize, qsa_hd) * 2;
+                const rem_src_raw = try qsa_cat_list[idx_f].advanceBytes(rem_off_b);
+                var rem_src = try qs.Tensor.initContiguous(rem_src_raw.mtlBuf(), rem_src_raw.byteOffset(), rem_src_raw.hostPtr(), &.{ @intCast(rem), @intCast(qsa_hd) }, .bfloat16);
+                rem_src.owner = rem_src_raw.owner;
+                var rem_dst = try qs.Tensor.initContiguous(sl.qsa_k_raw_tails[idx_f].mtlBuf(), sl.qsa_k_raw_tails[idx_f].byteOffset(), sl.qsa_k_raw_tails[idx_f].hostPtr(), &.{ @intCast(rem), @intCast(qsa_hd) }, .bfloat16);
+                rem_dst.owner = sl.qsa_k_raw_tails[idx_f].owner;
+                try qs.ops.copyStrided(dev, pcache, &enc, rem_src, rem_dst);
+            }
+        }
+        if (any_qsa_new or any_qsa_rem or n_full > 0 or ple_conv_committed) enc.memoryBarrierBuffers();
 
         // 4. Active drafter commit (MTP head): reuses `draft_k0/v0/kraw0` for pos 0, observes `1..accepted`, saves `last_stream`.
         if (mtp_host) |mh| {

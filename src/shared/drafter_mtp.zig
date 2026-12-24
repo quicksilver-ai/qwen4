@@ -1111,12 +1111,18 @@ pub fn encodeMtpDraftChain(
                     .x_rot_f16 = try scratch.allocTensor(&.{ 1, @intCast(q2.k_dim) }, .float16),
                     .out_v = try scratch.allocTensor(&.{ 1, num_tgs, 4 }, .float32),
                     .out_i = try scratch.allocTensor(&.{ 1, num_tgs, 4 }, .int32),
+                    .out_max = try scratch.allocTensor(&.{ 1, num_tgs }, .float32),
+                    .out_sum = try scratch.allocTensor(&.{ 1, num_tgs }, .float32),
+                    .top_lps = try scratch.allocTensor(&.{1}, .float32),
                     .part_val = host.part_val,
                     .part_idx = host.part_idx,
                 },
             );
             enc.memoryBarrierBuffers();
         } else {
+            if (active_route == .hint8 and weights.lm_head == .hint8) {
+                try forward_dataflow.guardSlowFallback(.lm_head_spec_no_q2, cfg, null, 1, active_route, "draft_full_hint8_lm_head");
+            }
             var lm_cache: linear_dispatch.ActCache = .{};
             const lm_direct_f32 = weights.lm_head == .hint8 and
                 turbonax_nax_int8.dispatch.isServedLmHeadShape(@intCast(vocab), h_u32);

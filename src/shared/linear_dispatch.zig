@@ -12,6 +12,7 @@ const turbonax = @import("turbonax");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const turbonax_dense_int8 = @import("turbonax_dense_int8");
 const turbonax_quant = @import("turbonax_quant");
+const qwen4_model = @import("qwen4_model");
 const model_weights = @import("model_weights.zig");
 
 pub const DispatchError = qs.Error ||
@@ -111,6 +112,7 @@ pub fn encodeLinear(
                     break :blk dst;
                 };
                 if (use_main_gemv) {
+                    qwen4_model.kernel_hook.emit(.{ .kernel = "tnx_nax_int8_gemv", .stage = "linear", .m_rows = m_u32 });
                     _ = try turbonax_nax_int8.encodeGemv(dev, cache, enc, .{
                         .x_in = x_rot,
                         .w_q = h8.w_q,
@@ -118,6 +120,7 @@ pub fn encodeLinear(
                         .y_out = y_out,
                     });
                 } else {
+                    qwen4_model.kernel_hook.emit(.{ .kernel = "tnx_staging_int8_gemv", .stage = "linear", .m_rows = m_u32, .is_fallback = true, .detail = "staging_gemv" });
                     _ = try turbonax.nax_int8.dispatch.encodeGemv(
                         dev,
                         cache,
