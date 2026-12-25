@@ -57,54 +57,15 @@ pub fn build(b: *std.Build) void {
     const qs_mod = qs_dep.module("quicksilver");
     const fusion_mod = qs_dep.module("quickgroup_fusion");
 
-    // Standalone `quickdraft` from PR #1491 (`be4e7d19`, zero dependency on `quicksilver` runtime
-    // so `quicksilver` stays 100% module-identical across `turbonax` and `qwen4`).
-    const qs_qd_dep = b.dependency("quicksilver_quickdraft", .{});
-    const qd_qsgate_mod = b.createModule(.{
-        .root_source_file = qs_qd_dep.path("packages/qsgate/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const qd_lifecycle_mod = b.createModule(.{
-        .root_source_file = qs_qd_dep.path("packages/qslifecycle/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const qd_cabi_error_mod = b.createModule(.{
-        .root_source_file = qs_qd_dep.path("packages/quickdevice/src/cabi_error.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{.{ .name = "qsgate", .module = qd_qsgate_mod }},
-    });
-    const quickdraft_mod = b.createModule(.{
-        .root_source_file = qs_qd_dep.path("packages/quickdraft/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "qslifecycle", .module = qd_lifecycle_mod },
-            .{ .name = "cabi_error", .module = qd_cabi_error_mod },
-        },
-    });
-
-    // Single-source-of-truth copy-out Engine ABI v2 + Model ABI v3 from Quicksilver (#896).
-    const qs_abi_dep = b.dependency("quicksilver_abi", .{});
-    const abi_fsopen_mod = b.createModule(.{
-        .root_source_file = qs_abi_dep.path("packages/fsopen/src/fsopen.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    const abi_pb_mod = b.createModule(.{
-        .root_source_file = qs_abi_dep.path("packages/fsopen/src/plugin_boundary.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{.{ .name = "fsopen", .module = abi_fsopen_mod }},
-    });
+    // Shared support modules from the unified `quicksilver` pin (reusing `qs_dep`'s exact
+    // `quickdraft`, `qslifecycle` [including KillableRef.release UAF fix 3eff3b084], and
+    // `plugin_boundary` module instances for single-copy module identity).
+    const quickdraft_mod = qs_dep.module("quickdraft");
+    const qslifecycle_mod = quickdraft_mod.import_table.get("qslifecycle").?;
+    const abi_pb_mod = qs_mod.import_table.get("plugin_boundary").?;
     const abi_wf = b.addWriteFiles();
-    _ = abi_wf.addCopyFile(qs_abi_dep.path("packages/quickengine/src/engine_abi.zig"), "engine_abi.zig");
-    _ = abi_wf.addCopyFile(qs_abi_dep.path("packages/quickengine/src/model_vtable.zig"), "model_vtable.zig");
+    _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/engine_abi.zig"), "engine_abi.zig");
+    _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/model_vtable.zig"), "model_vtable.zig");
     const abi_root = abi_wf.add(
         "abi_root.zig",
         \\pub const engine_abi = @import("engine_abi.zig");
@@ -117,11 +78,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{.{ .name = "plugin_boundary", .module = abi_pb_mod }},
-    });
-    const engine_lifecycle_mod = b.createModule(.{
-        .root_source_file = qs_abi_dep.path("packages/qslifecycle/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
     });
 
     const turbonax_dep = b.dependency("turbonax", .{
@@ -271,7 +227,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickdraft", .module = quickdraft_mod },
-            .{ .name = "qslifecycle", .module = engine_lifecycle_mod },
+            .{ .name = "qslifecycle", .module = qslifecycle_mod },
             .{ .name = "quickengine_abi", .module = quickengine_abi_mod },
             .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
             .{ .name = "turbonax_dense_int8", .module = turbonax_dense_int8_mod },
@@ -415,6 +371,8 @@ pub fn build(b: *std.Build) void {
     });
     const scan_qpk_opts = b.addOptions();
     scan_qpk_opts.addOption([]const u8, "host_metal_backend_rev", "main");
+    scan_qpk_opts.addOption([]const u8, "required_zig_version", "0.17.1");
+    const scan_qpk_opts_mod = scan_qpk_opts.createModule();
     const qpk_scanner_mod = b.createModule(.{
         .root_source_file = qs_host_dep.path("packages/quickpack/src/scanner.zig"),
         .target = host_target,
@@ -426,7 +384,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "fsopen", .module = scan_fsopen_mod },
             .{ .name = "qsenv", .module = scan_qsenv_mod },
             .{ .name = "qsyaml", .module = scan_qsyaml_mod },
-            .{ .name = "qpk_build_opts", .module = scan_qpk_opts.createModule() },
+            .{ .name = "qpk_build_opts", .module = scan_qpk_opts_mod },
         },
     });
     const qpk_scan_exe = b.addExecutable(.{
@@ -448,46 +406,14 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_qpk_scan.step);
 
     // ── Quickpack lock freshness check (exact `quickpack_lookup.checkLock` used by `qsrv`) ──
-    const lock_qsgate_mod = b.createModule(.{
-        .root_source_file = qs_abi_dep.path("packages/qsgate/src/root.zig"),
-        .target = host_target,
-        .optimize = .ReleaseFast,
-    });
-    const lock_backend_catalog_mod = b.createModule(.{
-        .root_source_file = qs_abi_dep.path("packages/quickdevice/src/backend_catalog.zig"),
-        .target = host_target,
-        .optimize = .ReleaseFast,
-        .imports = &.{.{ .name = "qsgate", .module = lock_qsgate_mod }},
-    });
-    const lock_fsopen_mod = b.createModule(.{
-        .root_source_file = qs_abi_dep.path("packages/fsopen/src/fsopen.zig"),
-        .target = host_target,
-        .optimize = .ReleaseFast,
-        .link_libc = true,
-    });
-    const lock_qsenv_mod = b.createModule(.{
-        .root_source_file = qs_abi_dep.path("packages/qsenv/src/qsenv.zig"),
-        .target = host_target,
-        .optimize = .ReleaseFast,
-        .link_libc = true,
-    });
-    const lock_qsyaml_mod = b.createModule(.{
-        .root_source_file = qs_abi_dep.path("packages/qsyaml/src/qsyaml.zig"),
-        .target = host_target,
-        .optimize = .ReleaseFast,
-        .imports = &.{.{ .name = "qsgate", .module = lock_qsgate_mod }},
-    });
-    const lock_qpk_opts = b.addOptions();
-    lock_qpk_opts.addOption([]const u8, "host_metal_backend_rev", "main");
-    lock_qpk_opts.addOption([]const u8, "required_zig_version", "0.17.1");
     const lock_devmatch_mod = b.createModule(.{
-        .root_source_file = qs_abi_dep.path("packages/quickdevice/src/devmatch.zig"),
+        .root_source_file = qs_host_dep.path("packages/quickdevice/src/devmatch.zig"),
         .target = host_target,
         .optimize = .ReleaseFast,
         .imports = &.{
-            .{ .name = "qsyaml", .module = lock_qsyaml_mod },
-            .{ .name = "backend_catalog", .module = lock_backend_catalog_mod },
-            .{ .name = "qsenv", .module = lock_qsenv_mod },
+            .{ .name = "qsyaml", .module = scan_qsyaml_mod },
+            .{ .name = "backend_catalog", .module = scan_backend_catalog_mod },
+            .{ .name = "qsenv", .module = scan_qsenv_mod },
         },
     });
     const lock_qd_wf = b.addWriteFiles();
@@ -503,22 +429,22 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "devmatch", .module = lock_devmatch_mod }},
     });
     const qpk_lookup_mod = b.createModule(.{
-        .root_source_file = qs_abi_dep.path("packages/quickpack/src/lookup.zig"),
+        .root_source_file = qs_host_dep.path("packages/quickpack/src/lookup.zig"),
         .target = host_target,
         .optimize = .ReleaseFast,
         .link_libc = true,
         .imports = &.{
             .{ .name = "quickdevice", .module = lock_quickdevice_mod },
-            .{ .name = "qsgate", .module = lock_qsgate_mod },
-            .{ .name = "backend_catalog", .module = lock_backend_catalog_mod },
-            .{ .name = "fsopen", .module = lock_fsopen_mod },
-            .{ .name = "qsenv", .module = lock_qsenv_mod },
-            .{ .name = "qsyaml", .module = lock_qsyaml_mod },
-            .{ .name = "qpk_build_opts", .module = lock_qpk_opts.createModule() },
+            .{ .name = "qsgate", .module = scan_qsgate_mod },
+            .{ .name = "backend_catalog", .module = scan_backend_catalog_mod },
+            .{ .name = "fsopen", .module = scan_fsopen_mod },
+            .{ .name = "qsenv", .module = scan_qsenv_mod },
+            .{ .name = "qsyaml", .module = scan_qsyaml_mod },
+            .{ .name = "qpk_build_opts", .module = scan_qpk_opts_mod },
         },
     });
     qpk_lookup_mod.addAnonymousImport("qpk_paths_tsv", .{
-        .root_source_file = qs_abi_dep.path("scripts/qpk-paths.tsv"),
+        .root_source_file = qs_host_dep.path("scripts/qpk-paths.tsv"),
     });
     const qpk_lock_check_exe = b.addExecutable(.{
         .name = "qwen4-qpk-lock-check",

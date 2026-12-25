@@ -1334,7 +1334,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
 
             // Capture branching-tree verify across ALL widths `W = 3..8`, BOTH dense (`kl_rem == 0`
             // via `kv_pos = 32 - W` -> `total_kv = 32` AND `kl_rem != 0` via `kv_pos = 16` ->
-            // `total_kv = 16 + W` so `sdpaMlxBf16Masked(.full_nax_stock)` captures BOTH `fc[201]`
+            // `total_kv = 16 + W` so `mlx_sdpa_stock.dispatchFull` captures BOTH `fc[201]`
             // variants) AND sparse QSA (`kv_pos = 2060, 2062, 2063` hitting `n_new = 0, 1, 2`),
             // PLUS both `ple_conv_valid = false` (`has_prev = false`) and `true` (`has_prev = true`)
             // so `encodeVerify1DispTree` (TL=3..8), `encodeTreeDecSoloMultiq(tree_mode=true)` (W=3..8),
