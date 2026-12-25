@@ -97,14 +97,22 @@ test "engine: opens hint8 and oq4e model dirs, enforces fail-closed pins/budgets
         .options_json = "{\"route\":\"hint8\"}",
     }));
 
-    // 4. Slot lifecycle (alloc up to max_concurrent=2, reject 3rd, advance, rewind, free & reuse)
+    // 4. Slot lifecycle (alloc up to max_concurrent=2, reject 3rd, advance, refuse partial rewind, reset to 0, free & reuse)
     const s0 = try eng_h8.allocSlot(101);
     const s1 = try eng_h8.allocSlot(102);
     try testing.expect(s0 != s1);
     try testing.expectError(error.NoFreeSlots, eng_h8.allocSlot(103));
     try testing.expectEqual(@as(u32, 64), try eng_h8.advanceSlot(s0, 64));
-    try eng_h8.rewindSlot(s0, 32);
-    try testing.expectError(error.InvalidRewindLength, eng_h8.rewindSlot(s0, 48));
+    // Partial rewind (0 < new_len < seq_len) is refused fail-closed without moving seq_len (qwen4#14).
+    try testing.expectError(error.InvalidRewindLength, eng_h8.rewindSlot(s0, 32));
+    try testing.expectEqual(@as(u32, 64), eng_h8.slots[s0].seq_len);
+    // Rewind to current position is a no-op; rewind past seq_len is refused; rewind to 0 resets.
+    try eng_h8.rewindSlot(s0, 64);
+    try testing.expectEqual(@as(u32, 64), eng_h8.slots[s0].seq_len);
+    try testing.expectError(error.InvalidRewindLength, eng_h8.rewindSlot(s0, 80));
+    try eng_h8.rewindSlot(s0, 0);
+    try testing.expectEqual(@as(u32, 0), eng_h8.slots[s0].seq_len);
+    try testing.expect(eng_h8.slots[s0].usable);
     try eng_h8.freeSlot(s0);
     const s2 = try eng_h8.allocSlot(104);
     try testing.expectEqual(s0, s2);

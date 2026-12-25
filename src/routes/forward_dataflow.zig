@@ -238,8 +238,9 @@ pub const SlotDataflowState = struct {
     /// Optional ping-pong alternate GDN recurrent & conv states (zero-copy double buffering).
     gdn_states_alt: ?[]quickweights.GdnStateDvDk = null,
     gdn_conv_states_alt: ?[]qs.Tensor = null,
-    /// Active ping-pong buffer index (`0` = primary, `1` = alt); flips only after GPU commit succeeds.
-    gdn_buf_idx: u1 = 0,
+    /// Active ping-pong buffer index per GDN layer (`0` = primary, `1` = alt); flips per layer
+    /// only after GPU commit succeeds so mixed packs with heterogeneous GDN paths stay coherent.
+    gdn_buf_idx: [128]u1 = @splat(0),
     /// Persistent Full-Attention KV caches per full-attention layer (`[1, hkv, cap, head_dim] bf16`).
     kv_k_caches: []qs.Tensor,
     kv_v_caches: []qs.Tensor,
@@ -278,6 +279,10 @@ pub const SlotDataflowState = struct {
     /// Per-request gate: false on non-speculative requests (`no_drafts`, `temperature > 0`,
     /// `logprobs > 0`) or overwritten leading prefill chunks so DFlash2 incurs zero tap/append work.
     dflash2_tap_enabled: bool = true,
+
+    pub fn gdnBufIdx(self: *const SlotDataflowState, gdn_layer_idx: usize) u1 {
+        return if (gdn_layer_idx < self.gdn_buf_idx.len) self.gdn_buf_idx[gdn_layer_idx] else 0;
+    }
 };
 
 fn encodeHcGroupNorm(
@@ -4139,7 +4144,8 @@ pub const EncodedForwardMeta = struct {
     is_readonly_verify: bool,
     vc_gdn_full_accept: bool,
     vc_gdn_replay_valid: bool,
-    gdn_wrote_alt: bool,
+    gdn_wrote_alt: [128]bool,
+    gdn_idx: usize,
     ple_conv_updated: bool,
     ple_prev_updated: bool,
     ple_next_prev_toks: [8]u32,
@@ -4775,7 +4781,7 @@ pub fn encodeForwardStepIntoEncoder(
     var inj_cur = sc.inj;
     var inj_nxt = sc.inj_b;
     var deferred_write = false;
-    var gdn_wrote_alt = false;
+    var gdn_wrote_alt: [128]bool = @splat(false);
     if (regime == .tree_verify) {
         if (m_u32 < 2 or m_u32 > spec_decode.MAX_VERIFY_TOKENS or slot_state.verify_capture == null) {
             return error.VerifyUnsupported;
@@ -5180,20 +5186,21 @@ pub fn encodeForwardStepIntoEncoder(
         var attn_cache: linear_dispatch.ActCache = .{};
         if (!is_full) {
             const g = lw.attn.linear;
-            const gdn_st_in = if (slot_state.gdn_buf_idx == 1 and slot_state.gdn_states_alt != null)
+            const layer_buf_idx = slot_state.gdnBufIdx(gdn_idx);
+            const gdn_st_in = if (layer_buf_idx == 1 and slot_state.gdn_states_alt != null)
                 slot_state.gdn_states_alt.?[gdn_idx].raw
             else
                 slot_state.gdn_states[gdn_idx].raw;
-            const gdn_conv_in = if (slot_state.gdn_buf_idx == 1 and slot_state.gdn_conv_states_alt != null)
+            const gdn_conv_in = if (layer_buf_idx == 1 and slot_state.gdn_conv_states_alt != null)
                 slot_state.gdn_conv_states_alt.?[gdn_idx]
             else
                 slot_state.gdn_conv_states[gdn_idx];
             const gdn_st_alt_opt: ?qs.Tensor = if (slot_state.gdn_states_alt) |alt|
-                (if (slot_state.gdn_buf_idx == 0) alt[gdn_idx].raw else slot_state.gdn_states[gdn_idx].raw)
+                (if (layer_buf_idx == 0) alt[gdn_idx].raw else slot_state.gdn_states[gdn_idx].raw)
             else
                 null;
             const gdn_conv_alt_opt: ?qs.Tensor = if (slot_state.gdn_conv_states_alt) |alt|
-                (if (slot_state.gdn_buf_idx == 0) alt[gdn_idx] else slot_state.gdn_conv_states[gdn_idx])
+                (if (layer_buf_idx == 0) alt[gdn_idx] else slot_state.gdn_conv_states[gdn_idx])
             else
                 null;
             const use_gdn_1disp = has_tnx_gdn_dec_1disp and
@@ -5355,7 +5362,7 @@ pub fn encodeForwardStepIntoEncoder(
                 enc.memoryBarrierBuffers();
 
                 if (gdn_st_alt_opt != null and gdn_conv_alt_opt != null) {
-                    gdn_wrote_alt = true;
+                    if (gdn_idx < gdn_wrote_alt.len) gdn_wrote_alt[gdn_idx] = true;
                 } else {
                     try qs.ops.copyStrided(dev, pcache, enc, try viewAs(gdn_conv_next.?, &.{ 3, 8192 }, .bfloat16), gdn_conv_in);
                     try qs.ops.copyStrided(dev, pcache, enc, state_out_dst, gdn_st_in);
@@ -5467,7 +5474,7 @@ pub fn encodeForwardStepIntoEncoder(
                 enc.memoryBarrierBuffers();
 
                 if (gdn_st_alt_opt != null and gdn_conv_alt_opt != null) {
-                    gdn_wrote_alt = true;
+                    if (gdn_idx < gdn_wrote_alt.len) gdn_wrote_alt[gdn_idx] = true;
                 } else {
                     try qs.ops.copyStrided(dev, pcache, enc, conv_out_dst, gdn_conv_in);
                     try qs.ops.copyStrided(dev, pcache, enc, state_out_dst, gdn_st_in);
@@ -7861,6 +7868,7 @@ pub fn encodeForwardStepIntoEncoder(
         .vc_gdn_full_accept = vc_gdn_full_accept,
         .vc_gdn_replay_valid = vc_gdn_replay_valid,
         .gdn_wrote_alt = gdn_wrote_alt,
+        .gdn_idx = gdn_idx,
         .ple_conv_updated = ple_conv_updated,
         .ple_prev_updated = prep.ple_prev_updated,
         .ple_next_prev_toks = prep.ple_next_prev_toks,
@@ -8094,9 +8102,11 @@ pub fn executeForwardStepTreeWithTopK(
         vc.gdn_full_accept_valid = meta.vc_gdn_full_accept;
         vc.gdn_replay_valid = meta.vc_gdn_replay_valid;
     } else {
-        // Advance persistent KV, GDN ping-pong, QSA pool/tail, and PLE state cursors AFTER GPU completion
+        // Advance persistent KV, per-layer GDN ping-pong, QSA pool/tail, and PLE state cursors AFTER GPU completion
         slot_state.kv_pos += m_u32;
-        if (meta.gdn_wrote_alt) slot_state.gdn_buf_idx ^= 1;
+        for (0..@min(meta.gdn_idx, slot_state.gdn_buf_idx.len)) |gi| {
+            if (meta.gdn_wrote_alt[gi]) slot_state.gdn_buf_idx[gi] ^= 1;
+        }
         for (0..meta.full_idx) |fi| {
             if (fi < slot_state.qsa_nb_cached.len) slot_state.qsa_nb_cached[fi] = meta.pending_qsa_nb[fi];
             if (fi < slot_state.qsa_k_tail_lens.len) slot_state.qsa_k_tail_lens[fi] = meta.pending_qsa_rem[fi];
