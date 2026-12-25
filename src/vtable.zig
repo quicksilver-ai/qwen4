@@ -500,16 +500,22 @@ fn cFreeSlot(model: *anyopaque, seq: u64, _: u32, _: u64) callconv(.c) void {
 fn cRewindSlot(model: *anyopaque, seq: u64, new_len: u32) callconv(.c) Verdict {
     const slot = slotFromSeq(seq) orelse return Verdict.refuse(.failed, "invalid qwen4 slot");
     const h: *Handle = @ptrCast(@alignCast(model));
-    h.engine.rewindSlot(slot, new_len) catch |err| switch (err) {
-        error.InvalidSlot => return Verdict.refuse(.failed, "invalid qwen4 slot"),
-        error.InvalidRewindLength => return Verdict.refuse(.failed, "rewind length exceeds slot seq_len"),
-        else => return Verdict.refuse(.failed, "rewind failed"),
-    };
+    if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
+        return Verdict.refuse(.failed, "invalid qwen4 slot");
+    }
+    if (new_len > h.engine.slots[slot].seq_len) {
+        return Verdict.refuse(.failed, "rewind length exceeds slot seq_len");
+    }
     if (h.rdna_gpu) |*r| {
         r.rewindSlot(slot, new_len) catch |err| {
             return Verdict.named(.failed, @errorName(err));
         };
     }
+    h.engine.rewindSlot(slot, new_len) catch |err| switch (err) {
+        error.InvalidSlot => return Verdict.refuse(.failed, "invalid qwen4 slot"),
+        error.InvalidRewindLength => return Verdict.refuse(.failed, "rewind length exceeds slot seq_len"),
+        else => return Verdict.refuse(.failed, "rewind failed"),
+    };
     if (h.gpu) |*g| g.rewindSlotState(slot, new_len);
     return Verdict.ok;
 }
