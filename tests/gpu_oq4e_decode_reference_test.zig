@@ -150,7 +150,7 @@ test "oq4e decode reference: hyper-connection step has stock's bits, 1 to 16 row
         const pending: ?flow.DeferredHcWrite = if (write) .{ .prev_out = firstRows(branch, m), .prev_inj = firstRows(gate, m), .h_next = firstRows(next, m) } else null;
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        _ = try flow.encodeHcReadFused(ctx.dev, &ctx.pipelines, &enc, firstRows(stream, m), hc, fx.EPS, firstRows(mixed, m), firstRows(inject, m), pending, s, null);
+        try flow.encodeHcReadFused(ctx.dev, &ctx.pipelines, &enc, firstRows(stream, m), hc, fx.EPS, firstRows(mixed, m), firstRows(inject, m), pending, s);
         enc.end();
         _ = try cb.commitAndWait();
         const n: usize = @intCast(m);
