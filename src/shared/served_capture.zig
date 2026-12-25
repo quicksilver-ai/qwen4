@@ -2256,6 +2256,44 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         }
         hc_enc.end();
         _ = try hc_cb.commitAndWait();
+
+        // Capture `.qmm_dq_thin` (turbonax#89: transient Q8 dequant + stock thin NAX BF16 GEMM
+        // for `M >= 4096, N <= 32`) on both aligned (`M=4096`) and unaligned (`M=4097`) row counts
+        // across all three thin oQ4e shapes (`in_proj_ab` 32x2048, `hc_block_inject` 4x8192,
+        // `shared_expert_gate` 1x2048) so `rt_jit == 0` on 4K and 17.7K prompts.
+        var thin_arena = try ctx.createArena(96 * 1024 * 1024);
+        defer thin_arena.deinit();
+        const thin_shapes = [_]struct { n: i32, k: i32 }{
+            .{ .n = 32, .k = 2048 },
+            .{ .n = 4, .k = 8192 },
+            .{ .n = 1, .k = 2048 },
+        };
+        for (thin_shapes) |sh| {
+            for ([_]i32{ 4096, 4097 }) |m_thin| {
+                try thin_arena.reset();
+                const thin_scratch = try thin_arena.allocTensor(&.{ 256 * 1024 }, .float32);
+                const w_af = try allocAffineQ8G64Linear(&thin_arena, sh.n, sh.k);
+                const x_t = try thin_arena.allocTensor(&.{ m_thin, sh.k }, .bfloat16);
+                const y_t = try thin_arena.allocTensor(&.{ m_thin, sh.n }, .bfloat16);
+                var thin_cb = try ctx.beginCommandBuffer(false);
+                defer thin_cb.release();
+                var thin_enc = try thin_cb.beginComputeConcurrent();
+                _ = try turbonax_nax_bf16.affine_matmul.encodeAffineMatmul(
+                    &ctx.dev,
+                    &ctx.pipelines,
+                    &thin_enc,
+                    .{ .bits = 8, .group_size = 64 },
+                    x_t,
+                    w_af.affine.w_q,
+                    w_af.affine.scales,
+                    w_af.affine.biases,
+                    y_t,
+                    thin_scratch,
+                );
+                thin_enc.end();
+                _ = try thin_cb.commitAndWait();
+            }
+        }
     }
 }
 
@@ -2676,4 +2714,40 @@ test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under
             ),
         );
     }
+}
+
+test "served_capture: oq4e_compact_moe captures compact MoE prefill bundles and qmm_dq_thin dequant + thin BF16 NAX GEMM" {
+    if (comptime builtin.os.tag != .macos) return;
+    const alloc = std.testing.allocator;
+    var captured = try collectServedKernels(alloc);
+    defer freeCaptured(alloc, &captured);
+    var saw_route_hist = false;
+    var saw_route_scan = false;
+    var saw_route_scatter = false;
+    var saw_compact_gu = false;
+    var saw_compact_dn = false;
+    var saw_gather_shared = false;
+    var saw_dequant_q8_g64 = false;
+    var saw_thin_sn1 = false;
+    var saw_thin_sn2_ank = false;
+    for (captured.items) |it| {
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_bf16_moe_prefill_route_hist")) saw_route_hist = true;
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_bf16_moe_prefill_route_scan_tiles")) saw_route_scan = true;
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_bf16_moe_prefill_route_scatter")) saw_route_scatter = true;
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_bf16_moe_compact_q4_g64_gateup_swiglu")) saw_compact_gu = true;
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_bf16_moe_compact_q4_g64_down")) saw_compact_dn = true;
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_bf16_moe_gather_reduce_shared_bf16")) saw_gather_shared = true;
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_bf16_affine_dequant_q8_g64")) saw_dequant_q8_g64 = true;
+        if (std.mem.eql(u8, it.fn_name, "qs_mlx_gemm_thin_nax_nt_sn1_bf16")) saw_thin_sn1 = true;
+        if (std.mem.eql(u8, it.fn_name, "qs_mlx_gemm_thin_nax_nt_sn2_ank_bf16")) saw_thin_sn2_ank = true;
+    }
+    try std.testing.expect(saw_route_hist);
+    try std.testing.expect(saw_route_scan);
+    try std.testing.expect(saw_route_scatter);
+    try std.testing.expect(saw_compact_gu);
+    try std.testing.expect(saw_compact_dn);
+    try std.testing.expect(saw_gather_shared);
+    try std.testing.expect(saw_dequant_q8_g64);
+    try std.testing.expect(saw_thin_sn1);
+    try std.testing.expect(saw_thin_sn2_ank);
 }

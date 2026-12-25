@@ -37,10 +37,10 @@
             .url = "git+https://github.com/quicksilver-ai/quicksilver.git#947d90f3a034058376bea63fd076dfdbbe960166",
             .hash = "quicksilver-0.1.0-v3PSM5q1vgIn9-ty6IpQDra-UfBnPU4jAPkyFjcM2PVQ",
         },
-        // Single pinned TurboNAX main (all Qwen4 KGDAG kernel families unified on main).
+        // Single pinned TurboNAX main (520cc1f8: includes #85 affine HC prefill, #109 compact Q4-G64 MoE prefill, #101, #100).
         .turbonax = .{
-            .url = "git+https://github.com/davidtai/turbonax.git#f509461016512ab5a7fcf97e78a4c15b1a700819",
-            .hash = "turbonax-0.1.0-1X9VxJFDaQEnBxsN14sJn9srmknsm7__trrzWZOXY80C",
+            .url = "git+https://github.com/davidtai/turbonax.git#520cc1f83b2a9e561903d7b9b47997ce702cf349",
+            .hash = "turbonax-0.1.0-1X9VxLGocQFhkXE_RVtzmPxCLtwZRDYgY5bpS4YSO-7Y",
         },
     },
 }
