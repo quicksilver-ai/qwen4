@@ -172,3 +172,200 @@ test "engine: prefill_chunk defaults to 512, respects recipe option, clamps to c
         .options_json = "{\"prefill_chunk\":\"8192\"}",
     }));
 }
+
+test "engine: #42 generational handle retirement, double-close idempotency, concurrent close/readers, and vtable snapshot coherence" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = HINT8_CONFIG_JSON });
+
+    const dir_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer testing.allocator.free(dir_path);
+
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const qwen4.vtable.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    const DummySink = struct {
+        fn event(_: *anyopaque, _: u64, _: *const qwen4.engine_entry.Event) callconv(.c) qwen4.engine_entry.Action {
+            return .go;
+        }
+    };
+    var dummy_ctx: u8 = 0;
+    const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = DummyHost.log, .wake = DummyHost.wake };
+    const sink: qwen4.engine_entry.Sink = .{ .ctx = @ptrCast(&dummy_ctx), .event = DummySink.event };
+    const open_req: qwen4.vtable.Open = .{
+        .model_dir = qwen4.vtable.Str.of(dir_path),
+        .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+        .config_json = qwen4.vtable.Str.of(HINT8_CONFIG_JSON),
+        .context = 1024,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\"}"),
+        .host = &host,
+    };
+
+    const eng = qwen4.engine_entry.loadEngineV2();
+    const prompt = [_]u32{ 1, 2, 3, 4 };
+
+    // 1. Open h1, verify live queries, close h1, open h2, verify stale h1 refuses & double-close never affects h2.
+    var info1: qwen4.engine_entry.Info = .{};
+    var v1: qwen4.engine_entry.Verdict = .{};
+    const h1 = eng.open.?(&open_req, &info1, &v1) orelse return error.TestUnexpectedResult;
+    try testing.expect(v1.isOk());
+
+    var mem1: qwen4.engine_entry.Memory = .{};
+    eng.memory.?(h1, &mem1);
+    try testing.expect(mem1.peak > 0);
+    try testing.expectEqual(mem1.peak, mem1.active + mem1.cache);
+
+    var rbuf: [1024]u8 = undefined;
+    const rlen1 = eng.report_json.?(h1, .metrics, &rbuf, rbuf.len);
+    try testing.expect(rlen1 > 0);
+    try testing.expect(std.mem.indexOf(u8, rbuf[0..rlen1], "\"active_slots\":0") != null);
+
+    eng.close.?(h1);
+
+    var info2: qwen4.engine_entry.Info = .{};
+    var v2: qwen4.engine_entry.Verdict = .{};
+    const h2 = eng.open.?(&open_req, &info2, &v2) orelse return error.TestUnexpectedResult;
+    defer eng.close.?(h2);
+    try testing.expect(v2.isOk());
+
+    // Stale h1 must be retired across generation reuse: double-close is a no-op and all queries fail closed.
+    eng.close.?(h1);
+    const v_stale = eng.submit.?(h1, 1, &.{ .prompt = qwen4.vtable.Span(u32).of(&prompt), .max_tokens = 2 }, sink);
+    try testing.expectEqual(qwen4.engine_entry.Verdict.Code.failed, v_stale.code);
+    eng.cancel.?(h1, 1);
+
+    var st_stale: qwen4.engine_entry.Status = .{ .running = 9, .waiting = 9 };
+    eng.status.?(h1, &st_stale);
+    try testing.expectEqual(@as(u32, 0), st_stale.running);
+    try testing.expectEqual(@as(u32, 0), st_stale.waiting);
+
+    var mem_stale: qwen4.engine_entry.Memory = .{ .active = 9, .cache = 9, .peak = 9 };
+    eng.memory.?(h1, &mem_stale);
+    try testing.expectEqual(@as(u64, 0), mem_stale.peak);
+    try testing.expectEqual(@as(usize, 0), eng.report_json.?(h1, .props, &rbuf, rbuf.len));
+
+    // h2 must remain live and intact.
+    var mem2: qwen4.engine_entry.Memory = .{};
+    eng.memory.?(h2, &mem2);
+    try testing.expect(mem2.peak > 0);
+    try testing.expect(eng.report_json.?(h2, .props, &rbuf, rbuf.len) > 0);
+
+    // 2. Concurrent readers + competing closers stress across 12 open/close generations.
+    const ReaderCtx = struct {
+        eng: qwen4.engine_entry.Engine,
+        handle: *anyopaque,
+        sink: qwen4.engine_entry.Sink,
+        prompt: []const u32,
+        stop: *std.atomic.Value(bool),
+        bad_snap: *std.atomic.Value(u32),
+        tid: u64,
+        fn run(ctx: @This()) void {
+            var iter: u64 = 1;
+            var jbuf: [1024]u8 = undefined;
+            while (!ctx.stop.load(.acquire)) : (iter += 1) {
+                var st: qwen4.engine_entry.Status = .{};
+                ctx.eng.status.?(ctx.handle, &st);
+                var mem: qwen4.engine_entry.Memory = .{};
+                ctx.eng.memory.?(ctx.handle, &mem);
+                if (mem.peak != 0 and mem.active + mem.cache != mem.peak) {
+                    _ = ctx.bad_snap.fetchAdd(1, .acq_rel);
+                }
+                const n = ctx.eng.report_json.?(ctx.handle, .metrics, &jbuf, jbuf.len);
+                if (n > 0 and n <= jbuf.len) {
+                    if (std.mem.indexOf(u8, jbuf[0..n], "\"active_slots\":") == null) {
+                        _ = ctx.bad_snap.fetchAdd(1, .acq_rel);
+                    }
+                }
+                if ((iter & 7) == 0) {
+                    const req_id = (ctx.tid << 32) | iter;
+                    _ = ctx.eng.submit.?(ctx.handle, req_id, &.{
+                        .prompt = qwen4.vtable.Span(u32).of(ctx.prompt),
+                        .max_tokens = 1,
+                    }, ctx.sink);
+                    ctx.eng.cancel.?(ctx.handle, req_id);
+                }
+            }
+        }
+    };
+
+    var bad_snap: std.atomic.Value(u32) = .init(0);
+    for (0..12) |_| {
+        var inf: qwen4.engine_entry.Info = .{};
+        var ov: qwen4.engine_entry.Verdict = .{};
+        const h = eng.open.?(&open_req, &inf, &ov) orelse return error.TestUnexpectedResult;
+        try testing.expect(ov.isOk());
+
+        var stop_flag: std.atomic.Value(bool) = .init(false);
+        var readers: [4]std.Thread = undefined;
+        for (&readers, 0..) |*th, idx| {
+            th.* = try std.Thread.spawn(.{}, ReaderCtx.run, .{ReaderCtx{
+                .eng = eng,
+                .handle = h,
+                .sink = sink,
+                .prompt = &prompt,
+                .stop = &stop_flag,
+                .bad_snap = &bad_snap,
+                .tid = @intCast(idx + 1),
+            }});
+        }
+
+        // Competing concurrent close calls on the same handle while readers hammer it.
+        const c2 = try std.Thread.spawn(.{}, struct {
+            fn closeFn(e: qwen4.engine_entry.Engine, handle: *anyopaque) void {
+                e.close.?(handle);
+            }
+        }.closeFn, .{ eng, h });
+        eng.close.?(h);
+        c2.join();
+
+        stop_flag.store(true, .release);
+        for (&readers) |th| th.join();
+    }
+    try testing.expectEqual(@as(u32, 0), bad_snap.load(.acquire));
+
+    // 3. Direct QsModelVtable snapshot coherence under concurrent alloc_slot/free_slot churn.
+    const vt = qwen4.vtable.loadVtableV3();
+    var minfo: qwen4.vtable.QsModelInfo = .{};
+    var mv: qwen4.vtable.Verdict = .{};
+    const mh = vt.open.?(&open_req, &minfo, &mv) orelse return error.TestUnexpectedResult;
+    defer vt.close.?(mh);
+    try testing.expect(mv.isOk());
+
+    var vt_stop: std.atomic.Value(bool) = .init(false);
+    var vt_bad: std.atomic.Value(u32) = .init(0);
+    const vt_reader = try std.Thread.spawn(.{}, struct {
+        fn run(vtable: qwen4.vtable.QsModelVtable, handle: *anyopaque, stop: *std.atomic.Value(bool), bad: *std.atomic.Value(u32)) void {
+            var jbuf: [1024]u8 = undefined;
+            while (!stop.load(.acquire)) {
+                var mem: qwen4.vtable.Memory = .{};
+                vtable.memory_stats.?(handle, &mem);
+                if (mem.peak == 0 or mem.active + mem.cache != mem.peak) {
+                    _ = bad.fetchAdd(1, .acq_rel);
+                }
+                const n = vtable.report_json.?(handle, .metrics, &jbuf, jbuf.len);
+                if (n == 0 or n > jbuf.len or
+                    (std.mem.indexOf(u8, jbuf[0..n], "\"active_slots\":0") == null and
+                        std.mem.indexOf(u8, jbuf[0..n], "\"active_slots\":1") == null))
+                {
+                    _ = bad.fetchAdd(1, .acq_rel);
+                }
+            }
+        }
+    }.run, .{ vt, mh, &vt_stop, &vt_bad });
+
+    const cache_hint: qwen4.vtable.CacheHint = .{};
+    for (0..2000) |i| {
+        var seq: u64 = 0;
+        var cached: u32 = 0;
+        try testing.expect(vt.alloc_slot.?(mh, @intCast(i + 1), qwen4.vtable.Span(u32).of(&prompt), &cache_hint, &seq, &cached).isOk());
+        vt.free_slot.?(mh, seq, 0, 0);
+    }
+    vt_stop.store(true, .release);
+    vt_reader.join();
+    try testing.expectEqual(@as(u32, 0), vt_bad.load(.acquire));
+}
