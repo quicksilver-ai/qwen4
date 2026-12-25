@@ -182,6 +182,18 @@ test "routes/rdna: validates RDNA GGUF pack, binds Qwen4 RDNA HSACO kernels, and
         .moe_gu = .q4_k,
         .moe_dn = .q5_k,
     }));
+    // B1: shared-expert gate/up and down formats are checked fail-closed on BOTH MoE and dense layers.
+    try testing.expectError(error.UnsupportedTensorFormat, qwen4.routes.rdna.layerPlanForFormats(cfg, 0, true, .{
+        .shexp_dn = .q6_k,
+    }));
+    try testing.expectError(error.UnsupportedTensorFormat, qwen4.routes.rdna.layerPlanForFormats(cfg, 0, true, .{
+        .shexp_gu = .q8_0,
+    }));
+    var cfg_dense = cfg;
+    cfg_dense.num_experts = 0;
+    try testing.expectError(error.UnsupportedTensorFormat, qwen4.routes.rdna.layerPlanForFormats(cfg_dense, 0, true, .{
+        .shexp_dn = .q6_k,
+    }));
     try testing.expect(qwen4.routes.rdna.resolveRoleKernel(.lm_head, .q6_k) == null);
     try testing.expect(qwen4.routes.rdna.resolveRoleKernel(.gdn_ba, .bf16) == null);
     try testing.expectEqualStrings("k_gemv_q8_b8_fast", qwen4.routes.rdna.resolveRoleKernel(.gdn_ba, .q8_0).?.decode);

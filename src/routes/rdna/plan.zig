@@ -198,13 +198,16 @@ pub fn layerPlanForFormats(
         return error.UnsupportedTensorFormat;
     const out_pair = resolveRoleKernel(if (is_full) .qsa_out else .gdn_out, fmts.out_proj) orelse
         return error.UnsupportedTensorFormat;
-    const mlp_pair = if (is_moe)
-        (resolveRoleKernel(.moe_gu, fmts.moe_gu) orelse return error.UnsupportedTensorFormat)
-    else
-        (resolveRoleKernel(.shexp_gu, fmts.shexp_gu) orelse return error.UnsupportedTensorFormat);
-    if (is_moe) {
+    // Validate shared-expert tensors on both dense and MoE layers (Qwen4 MoE always carries shared experts).
+    const shexp_gu_pair = resolveRoleKernel(.shexp_gu, fmts.shexp_gu) orelse
+        return error.UnsupportedTensorFormat;
+    _ = resolveRoleKernel(.shexp_dn, fmts.shexp_dn) orelse
+        return error.UnsupportedTensorFormat;
+    const mlp_pair = if (is_moe) blk: {
+        const gu = resolveRoleKernel(.moe_gu, fmts.moe_gu) orelse return error.UnsupportedTensorFormat;
         _ = resolveRoleKernel(.moe_dn, fmts.moe_dn) orelse return error.UnsupportedTensorFormat;
-    }
+        break :blk gu;
+    } else shexp_gu_pair;
 
     return .{
         .layer_idx = layer_idx,
