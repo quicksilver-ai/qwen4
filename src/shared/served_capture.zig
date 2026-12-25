@@ -592,6 +592,7 @@ fn buildSyntheticWeights(
     };
 
     const layers = try allocator.alloc(model_weights.LayerTensors, 4);
+    errdefer allocator.free(layers);
     layers[0] = .{ .hc_attn = hc_attn, .hc_mlp = hc_mlp, .attn = .{ .linear = gdn_block }, .moe = moe_block, .ple = if (v.ple_on_l0) ple_block else null };
     layers[1] = .{ .hc_attn = hc_attn, .hc_mlp = hc_mlp, .attn = .{ .linear = gdn_block }, .moe = moe_block, .ple = if (!v.ple_on_l0 and v.ple_k4) ple_block else null };
     layers[2] = .{ .hc_attn = hc_attn, .hc_mlp = hc_mlp, .attn = .{ .linear = gdn_block }, .moe = moe_block, .ple = if (!v.ple_on_l0 and !v.ple_k4) ple_block else null };
@@ -2282,7 +2283,9 @@ pub fn warmServedPipelines(
     g_state = &state;
     defer g_state = null;
 
-    var mc = try makeMockContext(allocator, real_ctx.dev.facts);
+    // Use an isolated synthetic MemoryLedger (`null`) so demand-paged mock capture arenas
+    // (~6.5-7 GiB virtual) never debit the process's real `DeviceFacts.ledger` (#35).
+    var mc = try makeMockContext(allocator, null);
     defer {
         mc.ctx.deinit();
         if (mc.owned_facts) |of| {

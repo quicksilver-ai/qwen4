@@ -209,6 +209,7 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
 }
 
 fn cContextFor(o: *const Open, out: *u32) callconv(.c) Verdict {
+    model_weights.clearRefusal();
     const cfg = config_mod.parseConfigJson(std.heap.page_allocator, o.config_json.slice()) catch |err| {
         return verdictFromOpenError(err);
     };
@@ -1460,4 +1461,33 @@ test "vtable: [verify-ready] V07 verify_step refuses 0/8/63 drafts, no drafter, 
         try testing.expectEqual(@as(usize, 0), v_len);
         try testing.expectEqual(seq_before, h.engine.slots[@intCast(slot)].seq_len);
     }
+}
+
+test "vtable (#35): cContextFor clears stale threadlocal refusal from prior failed load" {
+    const testing = std.testing;
+    model_weights.setRefusalFmt("stale prior model load failure", .{});
+    defer model_weights.clearRefusal();
+
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy_ctx: u8 = 0;
+    const host: Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = DummyHost.log, .wake = DummyHost.wake };
+    const bad_open: Open = .{
+        .model_dir = Str.of("/tmp/none"),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = Str.of("{bad json"),
+        .context = 512,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+    var out_ctx: u32 = 0;
+    const vt = loadVtableV3();
+    const v = vt.context_for.?(&bad_open, &out_ctx);
+    try testing.expect(!v.isOk());
+    try testing.expect(std.mem.indexOf(u8, v.whySlice(), "stale prior model load failure") == null);
 }
