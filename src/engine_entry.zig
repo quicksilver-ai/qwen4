@@ -21,6 +21,8 @@ pub const MAX_SPEC_MODE_BYTES = engine_abi.MAX_SPEC_MODE_BYTES;
 pub const MAX_TELEMETRY_JSON_BYTES = engine_abi.MAX_TELEMETRY_JSON_BYTES;
 pub const MAX_EVENT_TOKENS = engine_abi.MAX_EVENT_TOKENS;
 pub const MAX_FINISH_DETAILS_BYTES = engine_abi.MAX_FINISH_DETAILS_BYTES;
+pub const MAX_INFO_STARTUP_BYTES = engine_abi.MAX_INFO_STARTUP_BYTES;
+pub const MAX_WAITING_REQUESTS: u32 = 16;
 
 pub const Span = engine_abi.Span;
 pub const Str = engine_abi.Str;
@@ -98,6 +100,10 @@ pub const Qwen4EngineRuntime = struct {
     prefill_tps: f64 = 0.0,
     worker: ?std.Thread = null,
     sampler_scratch: SamplerScratch = .{},
+    test_before_commit_hook: ?TestBeforeCommitHook = null,
+    test_before_commit_ctx: ?*anyopaque = null,
+
+    pub const TestBeforeCommitHook = *const fn (ctx: ?*anyopaque, req_id: u64) void;
 
     pub const SamplerCand = struct {
         tok: u32,
@@ -113,10 +119,24 @@ pub const Qwen4EngineRuntime = struct {
         }
     };
 
+    pub fn formatSingleStreamStartup(base: []const u8, requested_conc: u32) [MAX_INFO_STARTUP_BYTES]u8 {
+        if (requested_conc <= 1) return encodeStrTrunc(MAX_INFO_STARTUP_BYTES, base);
+        var buf: [MAX_INFO_STARTUP_BYTES]u8 = undefined;
+        const combined = std.fmt.bufPrint(
+            &buf,
+            "{s} (requested max_concurrent={d}: this engine runs 1 request at a time and queues up to {d})",
+            .{ base, requested_conc, MAX_WAITING_REQUESTS },
+        ) catch "qwen4: this engine runs 1 request at a time and queues up to 16";
+        return encodeStrTrunc(MAX_INFO_STARTUP_BYTES, combined);
+    }
+
     fn open(o: *const Open, out_info: *Info, out_verdict: *Verdict) ?*Qwen4EngineRuntime {
         const alloc = std.heap.smp_allocator;
+        const requested_conc = o.max_concurrent;
+        var open_eff = o.*;
+        open_eff.max_concurrent = 1;
         var minfo: vtable_mod.QsModelInfo = .{};
-        const mh = vtable_mod.vtable.open.?(o, &minfo, out_verdict) orelse return null;
+        const mh = vtable_mod.vtable.open.?(&open_eff, &minfo, out_verdict) orelse return null;
 
         const rt = alloc.create(Qwen4EngineRuntime) catch {
             vtable_mod.vtable.close.?(mh);
@@ -126,7 +146,7 @@ pub const Qwen4EngineRuntime = struct {
         const internal_max_draft = vtable_mod.internalMaxDraftTokens(mh);
         const caps: Caps = .{
             .logprobs = true,
-            .batches = minfo.max_concurrent > 1,
+            .batches = false,
             .drafts = internal_max_draft > 0,
             .prefix_cache = minfo.hasPrefixCache(),
             .owns_tokenizer = minfo.ownsTokenizer(),
@@ -141,12 +161,32 @@ pub const Qwen4EngineRuntime = struct {
             .host = o.host.*,
             .caps = caps,
         };
+        rt.queue.ensureTotalCapacity(alloc, MAX_WAITING_REQUESTS) catch {
+            vtable_mod.vtable.close.?(mh);
+            alloc.destroy(rt);
+            out_verdict.* = Verdict.refuse(.failed, "out of memory");
+            return null;
+        };
         rt.worker = std.Thread.spawn(.{}, workerMain, .{rt}) catch {
+            rt.queue.deinit(alloc);
             vtable_mod.vtable.close.?(mh);
             alloc.destroy(rt);
             out_verdict.* = Verdict.refuse(.failed, "failed to spawn qwen4 worker thread");
             return null;
         };
+
+        var startup_bytes = minfo.startup;
+        if (requested_conc > 1) {
+            var warn_buf: [MAX_INFO_STARTUP_BYTES]u8 = undefined;
+            const warn_msg = std.fmt.bufPrint(
+                &warn_buf,
+                "qwen4: requested max_concurrent={d}; this engine runs 1 request at a time and queues up to {d}",
+                .{ requested_conc, MAX_WAITING_REQUESTS },
+            ) catch "qwen4: this engine runs 1 request at a time and queues up to 16";
+            const log_msg = LogMsg.from(1, warn_msg);
+            o.host.log(o.host.ctx, &log_msg);
+            startup_bytes = formatSingleStreamStartup(std.mem.sliceTo(&minfo.startup, 0), requested_conc);
+        }
 
         out_info.* = .{
             .size = @sizeOf(Info),
@@ -154,11 +194,11 @@ pub const Qwen4EngineRuntime = struct {
             .caps = caps,
             .threading = .own_thread,
             .context_window = minfo.context_window,
-            .max_concurrent = minfo.max_concurrent,
+            .max_concurrent = 1,
             .embedding_dims = minfo.embedding_dims,
             .name = minfo.name,
             .version = minfo.version,
-            .startup = minfo.startup,
+            .startup = startup_bytes,
         };
         out_info.setEos(minfo.eosSlice());
         out_verdict.* = Verdict.ok;
@@ -170,12 +210,40 @@ pub const Qwen4EngineRuntime = struct {
         for (self.queue.items) |req| req.cancelled.store(true, .release);
     }
 
+    fn hasActiveIdLocked(self: *const Qwen4EngineRuntime, id: u64) bool {
+        if (self.running_req) |req| {
+            if (req.id == id) return true;
+        }
+        for (self.queue.items) |req| {
+            if (req.id == id) return true;
+        }
+        return false;
+    }
+
+    fn drainQueuedLocked(self: *Qwen4EngineRuntime) std.ArrayListUnmanaged(*QueuedReq) {
+        const drained = self.queue;
+        self.queue = .empty;
+        return drained;
+    }
+
+    fn finishDrainedCancelled(self: *Qwen4EngineRuntime, drained: *std.ArrayListUnmanaged(*QueuedReq)) void {
+        const zero_stats: Stats = .{};
+        for (drained.items) |req| {
+            emitFinished(req.sink, req.id, .cancelled, &zero_stats, Verdict.ok);
+            self.freeReq(req);
+        }
+        drained.deinit(self.allocator);
+    }
+
     fn close(self: *Qwen4EngineRuntime) void {
         self.mu.lockUncancelable(io);
         self.closing = true;
-        self.cancelAllLocked();
+        if (self.running_req) |req| req.cancelled.store(true, .release);
+        var drained = self.drainQueuedLocked();
         self.cond.broadcast(io);
         self.mu.unlock(io);
+
+        self.finishDrainedCancelled(&drained);
 
         if (self.worker) |t| t.join();
 
@@ -232,42 +300,58 @@ pub const Qwen4EngineRuntime = struct {
             .cache = r.cache,
         };
 
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        if (self.closing) {
-            self.freeReq(req);
-            return Verdict.refuse(.busy, "engine is closing");
+        var reject_v: ?Verdict = null;
+        {
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            if (self.closing) {
+                reject_v = Verdict.refuse(.busy, "engine is closing");
+            } else if (self.hasActiveIdLocked(id)) {
+                reject_v = Verdict.refuse(.unsupported, "duplicate active request id");
+            } else if (self.queue.items.len >= MAX_WAITING_REQUESTS) {
+                reject_v = Verdict.refuse(.busy, "the engine's queue is full");
+            } else {
+                self.queue.append(self.allocator, req) catch {
+                    reject_v = Verdict.refuse(.failed, "out of memory");
+                };
+                if (reject_v == null) self.cond.broadcast(io);
+            }
         }
-        self.queue.append(self.allocator, req) catch {
+        if (reject_v) |rv| {
             self.freeReq(req);
-            return Verdict.refuse(.failed, "out of memory");
-        };
-        self.cond.broadcast(io);
+            return rv;
+        }
         return Verdict.ok;
     }
 
     fn cancel(self: *Qwen4EngineRuntime, id: u64) void {
+        var removed: ?*QueuedReq = null;
         self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
         if (self.running_req) |req| {
             if (req.id == id) req.cancelled.store(true, .release);
         }
-        for (self.queue.items) |req| {
-            if (req.id == id) req.cancelled.store(true, .release);
+        for (self.queue.items, 0..) |req, idx| {
+            if (req.id == id) {
+                removed = self.queue.orderedRemove(idx);
+                break;
+            }
+        }
+        self.mu.unlock(io);
+
+        if (removed) |req| {
+            const zero_stats: Stats = .{};
+            emitFinished(req.sink, req.id, .cancelled, &zero_stats, Verdict.ok);
+            self.freeReq(req);
         }
     }
 
     fn status(self: *Qwen4EngineRuntime, out: *Status) void {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
-        var waiting: u32 = 0;
-        for (self.queue.items) |req| {
-            if (!req.running) waiting += 1;
-        }
         out.* = .{
             .size = @sizeOf(Status),
             .running = self.running_cnt,
-            .waiting = waiting,
+            .waiting = @intCast(self.queue.items.len),
             .decode_tps = self.decode_tps,
             .prefill_tps = self.prefill_tps,
         };
@@ -1134,11 +1218,13 @@ pub const Qwen4EngineRuntime = struct {
         kv_pos: *u32,
         emitted: *u32,
     ) SpecFallbackOutcome {
+        if (req.cancelled.load(.acquire)) return .{ .stopped = .cancelled };
         stats.rounds += 1;
         var d_logits: ?[]const f32 = null;
         const dv = vtable_mod.decodeStepSlice(self.model_handle, slot, cur_root, &d_logits);
         if (!dv.isOk()) return .{ .failed = dv };
         kv_pos.* += 1;
+        if (req.cancelled.load(.acquire)) return .{ .stopped = .cancelled };
         const t1 = self.sampleNextToken(d_logits, req.sampling, rng);
         _ = qd_sess.advancePlainStep(cur_root, t1, eos_tokens, rem) catch {
             return .{ .failed = Verdict.refuse(.failed, "quickdraft advancePlainStep failed") };
@@ -1150,7 +1236,7 @@ pub const Qwen4EngineRuntime = struct {
         const act = emitTokens(req.sink, req.id, &ta1, &.{});
         emitted.* += 1;
         if (act == .stop) {
-            return .{ .stopped = .stop };
+            return .{ .stopped = if (req.cancelled.load(.acquire)) .cancelled else .stop };
         }
         return .{ .continued = t1 };
     }
@@ -1176,7 +1262,12 @@ pub const Qwen4EngineRuntime = struct {
             emitFinished(req.sink, req.id, .failed, &stats, alloc_v);
             return;
         }
-        defer vtable_mod.vtable.free_slot.?(self.model_handle, seq, if (req.cache.keep) 1 else 0, req.cache.key);
+        var slot_open = true;
+        var keep_slot_cache = false;
+        defer if (slot_open) {
+            const keep: u32 = if (keep_slot_cache and req.cache.keep) 1 else 0;
+            vtable_mod.vtable.free_slot.?(self.model_handle, seq, keep, req.cache.key);
+        };
         const slot: u32 = @intCast(seq);
 
         const has_df2_tree = vtable_mod.usesDFlash2SelectorTree(self.model_handle);
@@ -1241,11 +1332,18 @@ pub const Qwen4EngineRuntime = struct {
             .prompt_tokens = @intCast(req.prompt.len),
         };
         if (req.sink.event(req.sink.ctx, req.id, &pf_ev) == .stop) {
-            emitFinished(req.sink, req.id, .stop, &stats, Verdict.ok);
+            const rsn: Reason = if (req.cancelled.load(.acquire)) .cancelled else .stop;
+            keep_slot_cache = (rsn == .stop);
+            slot_open = false;
+            vtable_mod.vtable.free_slot.?(self.model_handle, seq, if (keep_slot_cache and req.cache.keep) 1 else 0, req.cache.key);
+            emitFinished(req.sink, req.id, rsn, &stats, Verdict.ok);
             return;
         }
 
         if (req.max_tokens == 0) {
+            keep_slot_cache = true;
+            slot_open = false;
+            vtable_mod.vtable.free_slot.?(self.model_handle, seq, if (req.cache.keep) 1 else 0, req.cache.key);
             emitFinished(req.sink, req.id, .length, &stats, Verdict.ok);
             return;
         }
@@ -1265,14 +1363,16 @@ pub const Qwen4EngineRuntime = struct {
             const drafter_kind = vtable_mod.activeDrafterKind(self.model_handle) orelse .mtp;
             stats.spec_mode = encodeStrTrunc(MAX_SPEC_MODE_BYTES, if (drafter_kind == .dflash2) "dflash2" else "mtp");
             // Emit first prefill-sampled token immediately so TTFT adds ZERO drafting latency.
-            if (self.shouldStopBeforeEmit(req, next_tok)) {
+            if (req.cancelled.load(.acquire)) {
+                finish_reason = .cancelled;
+            } else if (self.shouldStopBeforeEmit(req, next_tok)) {
                 finish_reason = .stop;
             } else {
                 const first_arr = [_]u32{next_tok};
                 const first_act = emitTokens(req.sink, req.id, &first_arr, &.{});
                 emitted += 1;
                 if (first_act == .stop) {
-                    finish_reason = .stop;
+                    finish_reason = if (req.cancelled.load(.acquire)) .cancelled else .stop;
                 } else {
                     // Own per-request speculative round lifecycle through `quickdraft`
                     // (`BatchDraftPool` + `MtpController`/`DFlash2Controller` + `TreeDraft` + `verifyGreedyWithOptions` + `AcceptanceTracker`).
@@ -1384,6 +1484,10 @@ pub const Qwen4EngineRuntime = struct {
                                 return;
                             }
                             kv_pos += 1;
+                            if (req.cancelled.load(.acquire)) {
+                                finish_reason = .cancelled;
+                                break;
+                            }
                             const last_t = self.sampleNextToken(d_logits, req.sampling, &rng);
                             if (self.shouldStopBeforeEmit(req, last_t)) {
                                 finish_reason = .stop;
@@ -1391,7 +1495,7 @@ pub const Qwen4EngineRuntime = struct {
                             }
                             const ta_one = [_]u32{last_t};
                             if (emitTokens(req.sink, req.id, &ta_one, &.{}) == .stop) {
-                                finish_reason = .stop;
+                                finish_reason = if (req.cancelled.load(.acquire)) .cancelled else .stop;
                             }
                             emitted += 1;
                             break;
@@ -1430,6 +1534,10 @@ pub const Qwen4EngineRuntime = struct {
                                 if (!dr_v.isOk()) {
                                     emitFinished(req.sink, req.id, .failed, &stats, dr_v);
                                     return;
+                                }
+                                if (req.cancelled.load(.acquire)) {
+                                    finish_reason = .cancelled;
+                                    break;
                                 }
                             }
                             has_cur_tree = true;
@@ -1490,6 +1598,11 @@ pub const Qwen4EngineRuntime = struct {
                                 emitFinished(req.sink, req.id, .failed, &stats, vv);
                                 return;
                             }
+                            if (req.cancelled.load(.acquire)) {
+                                qd_sess.abortRound(packed_round.round);
+                                finish_reason = .cancelled;
+                                break;
+                            }
                         } else if (use_chained_greedy) {
                             // D3: 1-CB chained GPU-argmax draft -> verify -> finite check (0 mid-round readbacks!).
                             const t_ch0 = nowNs();
@@ -1508,6 +1621,10 @@ pub const Qwen4EngineRuntime = struct {
                             if (!ch_v.isOk()) {
                                 emitFinished(req.sink, req.id, .failed, &stats, ch_v);
                                 return;
+                            }
+                            if (req.cancelled.load(.acquire)) {
+                                finish_reason = .cancelled;
+                                break;
                             }
                             if (n_draft == 0) {
                                 switch (self.runSpecPlainFallback(req, slot, qd_sess, cur_root, eos_all[0..n_eos], rem, &rng, &stats, &kv_pos, &emitted)) {
@@ -1536,6 +1653,10 @@ pub const Qwen4EngineRuntime = struct {
                             if (!dr_v.isOk()) {
                                 emitFinished(req.sink, req.id, .failed, &stats, dr_v);
                                 return;
+                            }
+                            if (req.cancelled.load(.acquire)) {
+                                finish_reason = .cancelled;
+                                break;
                             }
                             if (n_draft == 0) {
                                 switch (self.runSpecPlainFallback(req, slot, qd_sess, cur_root, eos_all[0..n_eos], rem, &rng, &stats, &kv_pos, &emitted)) {
@@ -1573,6 +1694,11 @@ pub const Qwen4EngineRuntime = struct {
                                 qd_sess.abortRound(packed_round.round);
                                 emitFinished(req.sink, req.id, .failed, &stats, vv);
                                 return;
+                            }
+                            if (req.cancelled.load(.acquire)) {
+                                qd_sess.abortRound(packed_round.round);
+                                finish_reason = .cancelled;
+                                break;
                             }
 
                             for (0..packed_round.len) |vi| {
@@ -1712,6 +1838,20 @@ pub const Qwen4EngineRuntime = struct {
                             !req.cancelled.load(.acquire) and
                             forced_toks.items.len == 0;
 
+                        if (comptime @import("builtin").is_test) {
+                            self.mu.lockUncancelable(io);
+                            const hook = self.test_before_commit_hook;
+                            const hctx = self.test_before_commit_ctx;
+                            self.mu.unlock(io);
+                            if (hook) |fn_ptr| fn_ptr(hctx, req.id);
+                        }
+                        if (req.cancelled.load(.acquire)) {
+                            qd_sess.abortRound(packed_round.round);
+                            next_tree_opt = null;
+                            finish_reason = .cancelled;
+                            break;
+                        }
+
                         // Commit GPU 4 subsystems atomically first (fusing Round N+1 selector draft when continuing),
                         // then commit `quickdraft.BatchDraftPool`.
                         const t_cm0 = nowNs();
@@ -1765,7 +1905,7 @@ pub const Qwen4EngineRuntime = struct {
                             const act = emitTokens(req.sink, req.id, verdict.emitted[0..emit_cnt], &.{});
                             emitted += @intCast(emit_cnt);
                             if (act == .stop) {
-                                finish_reason = .stop;
+                                finish_reason = if (req.cancelled.load(.acquire)) .cancelled else .stop;
                                 break;
                             }
                         }
@@ -1842,11 +1982,15 @@ pub const Qwen4EngineRuntime = struct {
                 emitted += 1;
 
                 if (act == .stop) {
-                    finish_reason = .stop;
+                    finish_reason = if (req.cancelled.load(.acquire)) .cancelled else .stop;
                     break;
                 }
                 if (emitted >= req.max_tokens or kv_pos >= ctx_win) {
                     finish_reason = .length;
+                    break;
+                }
+                if (req.cancelled.load(.acquire)) {
+                    finish_reason = .cancelled;
                     break;
                 }
 
@@ -1923,6 +2067,9 @@ pub const Qwen4EngineRuntime = struct {
             self.mu.unlock(io);
         }
 
+        keep_slot_cache = (finish_reason == .stop or finish_reason == .length);
+        slot_open = false;
+        vtable_mod.vtable.free_slot.?(self.model_handle, seq, if (keep_slot_cache and req.cache.keep) 1 else 0, req.cache.key);
         emitFinished(req.sink, req.id, finish_reason, &stats, Verdict.ok);
     }
 
@@ -1987,7 +2134,23 @@ fn cProbe(model_dir: Str, config_json: Str, out: *Verdict) callconv(.c) bool {
 }
 
 fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
-    return vtable_mod.vtable.load_bytes.?(o, bytes);
+    var open_eff = o.*;
+    open_eff.max_concurrent = 1;
+    return vtable_mod.vtable.load_bytes.?(&open_eff, bytes);
+}
+
+/// Test-only hook invoked inside a speculative round right after verify and right before
+/// the pre-commit cancellation gate (`builtin.is_test` only).
+pub fn setTestBeforeCommitHook(
+    handle: *anyopaque,
+    hook: ?Qwen4EngineRuntime.TestBeforeCommitHook,
+    ctx: ?*anyopaque,
+) void {
+    const rt = castRt(handle);
+    rt.mu.lockUncancelable(io);
+    defer rt.mu.unlock(io);
+    rt.test_before_commit_hook = hook;
+    rt.test_before_commit_ctx = ctx;
 }
 
 fn cContextFor(o: *const Open, out: *u32) callconv(.c) Verdict {
@@ -2913,4 +3076,103 @@ test "engine_entry: #33 stepTokenBudget and nextSpecDraftLimit stop cleanly at c
     // When max_tokens is tighter than context_window, max_tokens caps both.
     try testing.expectEqual(@as(u32, 2), Qwen4EngineRuntime.stepTokenBudget(6, 8, 10, 64));
     try testing.expectEqual(@as(u32, 1), Qwen4EngineRuntime.nextSpecDraftLimit(6, 8, 10, 64, 7));
+}
+
+test "engine_entry: #34 bounded queue (max 16 -> busy), duplicate id refusal, and immediate queued cancel" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    const Rec = struct {
+        finished: u32 = 0,
+        last_id: u64 = 0,
+        last_reason: Reason = .length,
+        fn onEvent(ctx_ptr: *anyopaque, id: u64, ev: *const Event) callconv(.c) Action {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            if (ev.kind == .finished) {
+                self.finished += 1;
+                self.last_id = id;
+                self.last_reason = ev.reason;
+            }
+            return .go;
+        }
+    };
+    var dummy_ctx: u8 = 0;
+    var dummy_handle: u8 = 0;
+    var rt: Qwen4EngineRuntime = .{
+        .allocator = alloc,
+        .model_handle = @ptrCast(&dummy_handle),
+        .model_info = .{ .context_window = 32 },
+        .host = .{
+            .ctx = @ptrCast(&dummy_ctx),
+            .log = DummyHost.log,
+            .wake = DummyHost.wake,
+        },
+        .caps = .{ .logprobs = true },
+    };
+    defer {
+        for (rt.queue.items) |q| rt.freeReq(q);
+        rt.queue.deinit(alloc);
+    }
+
+    var rec: Rec = .{};
+    const sink: Sink = .{ .ctx = @ptrCast(&rec), .event = Rec.onEvent };
+    const prompt = [_]u32{ 1, 2, 3, 4 };
+
+    // 1. Fill waiting queue to 16 entries -> all accepted; 17th refused with .busy (HTTP 429).
+    for (1..17) |i| {
+        const v = rt.submit(@intCast(i), &.{ .prompt = Span(u32).of(&prompt), .max_tokens = 2 }, sink);
+        try testing.expect(v.isOk());
+    }
+    try testing.expectEqual(@as(usize, 16), rt.queue.items.len);
+
+    // Duplicate active id refused before queue-full or alongside it.
+    const v_dup = rt.submit(5, &.{ .prompt = Span(u32).of(&prompt), .max_tokens = 2 }, sink);
+    try testing.expectEqual(Verdict.Code.unsupported, v_dup.code);
+
+    // 17th waiting request refused with .busy.
+    const v_full = rt.submit(17, &.{ .prompt = Span(u32).of(&prompt), .max_tokens = 2 }, sink);
+    try testing.expectEqual(Verdict.Code.busy, v_full.code);
+
+    // 2. Cancelling a queued request removes it immediately and delivers .finished(.cancelled)
+    //    exactly once without waiting for any running request.
+    rt.cancel(5);
+    try testing.expectEqual(@as(u32, 1), rec.finished);
+    try testing.expectEqual(@as(u64, 5), rec.last_id);
+    try testing.expectEqual(Reason.cancelled, rec.last_reason);
+    try testing.expectEqual(@as(usize, 15), rt.queue.items.len);
+
+    // Second cancel of the same id is an idempotent no-op (no double-emit / double-free).
+    rt.cancel(5);
+    try testing.expectEqual(@as(u32, 1), rec.finished);
+
+    // Freed slot allows submitting a new request immediately.
+    const v_after = rt.submit(18, &.{ .prompt = Span(u32).of(&prompt), .max_tokens = 2 }, sink);
+    try testing.expect(v_after.isOk());
+    try testing.expectEqual(@as(usize, 16), rt.queue.items.len);
+
+    // 3. Draining queued requests on close emits .finished(.cancelled) for every waiting item.
+    rt.mu.lockUncancelable(io);
+    rt.closing = true;
+    var drained = rt.drainQueuedLocked();
+    rt.mu.unlock(io);
+    rt.finishDrainedCancelled(&drained);
+    try testing.expectEqual(@as(usize, 0), rt.queue.items.len);
+    try testing.expectEqual(@as(u32, 17), rec.finished);
+    try testing.expectEqual(Reason.cancelled, rec.last_reason);
+
+    // Submitting while closing is refused with .busy.
+    const v_closing = rt.submit(19, &.{ .prompt = Span(u32).of(&prompt), .max_tokens = 2 }, sink);
+    try testing.expectEqual(Verdict.Code.busy, v_closing.code);
+
+    // 4. Startup line clearly explains single-stream + queue limit when max_concurrent > 1.
+    const s1 = Qwen4EngineRuntime.formatSingleStreamStartup("qwen4 conc=1", 1);
+    try testing.expectEqualStrings("qwen4 conc=1", std.mem.sliceTo(&s1, 0));
+    const s4 = Qwen4EngineRuntime.formatSingleStreamStartup("qwen4 conc=1", 4);
+    const s4_slice = std.mem.sliceTo(&s4, 0);
+    try testing.expect(std.mem.indexOf(u8, s4_slice, "max_concurrent=4") != null);
+    try testing.expect(std.mem.indexOf(u8, s4_slice, "1 request at a time") != null);
+    try testing.expect(std.mem.indexOf(u8, s4_slice, "queues up to 16") != null);
 }
