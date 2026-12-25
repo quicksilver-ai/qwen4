@@ -1465,18 +1465,18 @@ pub fn encodeTopKFiniteF32(
     return .{ .grid = grid2, .tg = tg2, .max_tg_threads = @min(pso1.max_tg_threads, pso2.max_tg_threads) };
 }
 
-// ── 13. M=1 HINT8 MoE Decode (Stage 1 & Stage 2 Weighted Sum + Shared) ──────
+// ── 13. Small-M (M >= 1) HINT8 MoE Decode (Stage 1 & Stage 2 Weighted Sum + Shared) ──
 
 pub const Hint8MoeDecodeS1Spec = struct {
-    /// Pre-rotated input activation `[1, K]` bfloat16 (`K >= 256`, `K % 256 == 0`).
+    /// Pre-rotated input activation `[M, K]` bfloat16 (`M >= 1`, `K >= 256`, `K % 256 == 0`).
     x_rot: qs.Tensor,
     /// Block-256 rotated INT8 gate+up weights `[E, N, K]` int8.
     w_q: qs.Tensor,
     /// Per-block scales `[E, K/256, N]` float32 (`EBN` layout, matching `model_weights.zig`).
     w_s: qs.Tensor,
-    /// Selected expert indices `[topk]` (or `[1, topk]`) uint32.
+    /// Selected expert indices `[M * topk]` (or `[M, topk]`) uint32.
     inds: qs.Tensor,
-    /// Output gate+up pre-activations `[topk, N]` bfloat16.
+    /// Output gate+up pre-activations `[M * topk, N]` bfloat16.
     y_out: qs.Tensor,
 };
 
@@ -1494,20 +1494,23 @@ pub fn encodeHint8MoeDecodeS1(
         !isRowContiguous(spec.w_s) or !isRowContiguous(spec.inds) or
         !isRowContiguous(spec.y_out))
         return error.InvalidShape;
-    if (spec.x_rot.ndim != 2 or spec.x_rot.shape[0] != 1) return error.InvalidShape;
+    if (spec.x_rot.ndim != 2 or spec.x_rot.shape[0] <= 0) return error.InvalidShape;
     if (spec.w_q.ndim != 3 or spec.w_s.ndim != 3 or spec.y_out.ndim != 2) return error.InvalidShape;
 
+    const m_i32 = spec.x_rot.shape[0];
     const k_i32 = spec.x_rot.shape[1];
     if (k_i32 < 256 or @rem(k_i32, 256) != 0) return error.InvalidShape;
     const e_i32 = spec.w_q.shape[0];
     const n_i32 = spec.w_q.shape[1];
-    const topk_i32 = spec.y_out.shape[0];
-    if (e_i32 <= 0 or n_i32 <= 0 or topk_i32 <= 0) return error.InvalidShape;
+    const total_pairs = spec.y_out.shape[0];
+    if (e_i32 <= 0 or n_i32 <= 0 or total_pairs <= 0 or @rem(total_pairs, m_i32) != 0) return error.InvalidShape;
+    const topk_i32 = @divExact(total_pairs, m_i32);
+    if (topk_i32 <= 0) return error.InvalidShape;
     if (spec.w_q.shape[2] != k_i32 or spec.y_out.shape[1] != n_i32) return error.InvalidShape;
     if (spec.w_s.shape[0] != e_i32 or spec.w_s.shape[1] != @divExact(k_i32, 256) or spec.w_s.shape[2] != n_i32)
         return error.InvalidShape;
-    const inds_ok = (spec.inds.ndim == 1 and spec.inds.shape[0] == topk_i32) or
-        (spec.inds.ndim == 2 and spec.inds.shape[0] == 1 and spec.inds.shape[1] == topk_i32);
+    const inds_ok = (spec.inds.ndim == 1 and spec.inds.shape[0] == total_pairs) or
+        (spec.inds.ndim == 2 and spec.inds.shape[0] == m_i32 and spec.inds.shape[1] == topk_i32);
     if (!inds_ok) return error.InvalidShape;
     if ((spec.x_rot.byteOffset() & 15) != 0 or (spec.w_q.byteOffset() & 15) != 0) return error.InvalidShape;
 
@@ -1525,7 +1528,7 @@ pub fn encodeHint8MoeDecodeS1(
         .k_dim = @intCast(k_i32),
         .topk = @intCast(topk_i32),
     };
-    const grid = [3]u32{ ceilDiv(@intCast(n_i32), 8), @intCast(topk_i32), 1 };
+    const grid = [3]u32{ ceilDiv(@intCast(n_i32), 8), @intCast(topk_i32), @intCast(m_i32) };
     const tg = [3]u32{ 64, 1, 1 };
     enc.setPipeline(pso);
     try enc.setTensorReadOnly(spec.w_q, comptime bufSlot(root, "w_q"));
@@ -1539,21 +1542,21 @@ pub fn encodeHint8MoeDecodeS1(
 }
 
 pub const Hint8MoeDecodeS2WsumSharedSpec = struct {
-    /// Pre-rotated SwiGLU activations `[topk, I]` bfloat16 (`I >= 256`, `I % 256 == 0`).
+    /// Pre-rotated SwiGLU activations `[M * topk, I]` bfloat16 (`M >= 1`, `I >= 256`, `I % 256 == 0`).
     act_rot: qs.Tensor,
     /// Block-256 rotated INT8 down weights `[E, H, I]` int8.
     w_q: qs.Tensor,
     /// Per-block scales `[E, I/256, H]` float32 (`EBN` layout, matching `model_weights.zig`).
     w_s: qs.Tensor,
-    /// Selected expert indices `[topk]` (or `[1, topk]`) uint32.
+    /// Selected expert indices `[M * topk]` (or `[M, topk]`) uint32.
     inds: qs.Tensor,
-    /// Routing scores `[topk]` (or `[1, topk]`) bfloat16.
+    /// Routing scores `[M * topk]` (or `[M, topk]`) bfloat16.
     scores: qs.Tensor,
-    /// Shared expert down projection output `[1, H]` bfloat16.
+    /// Shared expert down projection output `[M, H]` (or `[H]` when `M == 1`) bfloat16.
     sh_down: qs.Tensor,
-    /// Shared expert gate scalar logit `[1]` (or `[1, 1]`) bfloat16.
+    /// Shared expert gate logits `[M]` (or `[M, 1]`) bfloat16.
     sg_logit: qs.Tensor,
-    /// Combined MoE + shared output `[1, H]` bfloat16.
+    /// Combined MoE + shared output `[M, H]` bfloat16.
     y_out: qs.Tensor,
 };
 
@@ -1574,24 +1577,27 @@ pub fn encodeHint8MoeDecodeS2WsumShared(
         !isRowContiguous(spec.sg_logit) or !isRowContiguous(spec.y_out))
         return error.InvalidShape;
     if (spec.act_rot.ndim != 2 or spec.w_q.ndim != 3 or spec.w_s.ndim != 3) return error.InvalidShape;
-    if (spec.y_out.ndim != 2 or spec.y_out.shape[0] != 1) return error.InvalidShape;
+    if (spec.y_out.ndim != 2 or spec.y_out.shape[0] <= 0) return error.InvalidShape;
 
-    const topk_i32 = spec.act_rot.shape[0];
+    const m_i32 = spec.y_out.shape[0];
+    const total_pairs = spec.act_rot.shape[0];
     const i_i32 = spec.act_rot.shape[1];
     const e_i32 = spec.w_q.shape[0];
     const h_i32 = spec.w_q.shape[1];
-    if (e_i32 <= 0 or h_i32 <= 0 or topk_i32 <= 0) return error.InvalidShape;
+    if (e_i32 <= 0 or h_i32 <= 0 or total_pairs <= 0 or @rem(total_pairs, m_i32) != 0) return error.InvalidShape;
+    const topk_i32 = @divExact(total_pairs, m_i32);
+    if (topk_i32 <= 0) return error.InvalidShape;
     if (i_i32 < 256 or @rem(i_i32, 256) != 0) return error.InvalidShape;
     if (spec.w_q.shape[2] != i_i32 or spec.y_out.shape[1] != h_i32) return error.InvalidShape;
     if (spec.w_s.shape[0] != e_i32 or spec.w_s.shape[1] != @divExact(i_i32, 256) or spec.w_s.shape[2] != h_i32)
         return error.InvalidShape;
-    const inds_ok = (spec.inds.ndim == 1 and spec.inds.shape[0] == topk_i32) or
-        (spec.inds.ndim == 2 and spec.inds.shape[0] == 1 and spec.inds.shape[1] == topk_i32);
-    const scores_ok = (spec.scores.ndim == 1 and spec.scores.shape[0] == topk_i32) or
-        (spec.scores.ndim == 2 and spec.scores.shape[0] == 1 and spec.scores.shape[1] == topk_i32);
-    const sh_ok = (spec.sh_down.ndim == 1 and spec.sh_down.shape[0] == h_i32) or
-        (spec.sh_down.ndim == 2 and spec.sh_down.shape[0] == 1 and spec.sh_down.shape[1] == h_i32);
-    const sg_ok = spec.sg_logit.elemCount() == 1;
+    const inds_ok = (spec.inds.ndim == 1 and spec.inds.shape[0] == total_pairs) or
+        (spec.inds.ndim == 2 and spec.inds.shape[0] == m_i32 and spec.inds.shape[1] == topk_i32);
+    const scores_ok = (spec.scores.ndim == 1 and spec.scores.shape[0] == total_pairs) or
+        (spec.scores.ndim == 2 and spec.scores.shape[0] == m_i32 and spec.scores.shape[1] == topk_i32);
+    const sh_ok = (m_i32 == 1 and spec.sh_down.ndim == 1 and spec.sh_down.shape[0] == h_i32) or
+        (spec.sh_down.ndim == 2 and spec.sh_down.shape[0] == m_i32 and spec.sh_down.shape[1] == h_i32);
+    const sg_ok = spec.sg_logit.elemCount() == @as(usize, @intCast(m_i32));
     if (!inds_ok or !scores_ok or !sh_ok or !sg_ok) return error.InvalidShape;
     if ((spec.act_rot.byteOffset() & 15) != 0 or (spec.w_q.byteOffset() & 15) != 0) return error.InvalidShape;
 
@@ -1609,7 +1615,7 @@ pub fn encodeHint8MoeDecodeS2WsumShared(
         .i_dim = @intCast(i_i32),
         .topk = @intCast(topk_i32),
     };
-    const grid = [3]u32{ ceilDiv(@intCast(h_i32), 4), 1, 1 };
+    const grid = [3]u32{ ceilDiv(@intCast(h_i32), 4), @intCast(m_i32), 1 };
     const tg = [3]u32{ 32, 1, 1 };
     enc.setPipeline(pso);
     try enc.setTensorReadOnly(spec.w_q, comptime bufSlot(root, "w_q"));
@@ -2072,5 +2078,356 @@ test "qwen4_model: encodeQsaPoolKPrep matches 6-op stock chain 0-ULP on Metal GP
         _ = try cb.commitAndWait();
 
         try std.testing.expectEqualSlices(u16, k_pool_ref.hostSlice(u16).?, k_pool_fus.hostSlice(u16).?);
+    }
+}
+
+// ── 17. Tree-Aware Exact Dense GQA SDPA (D=256, 0-ULP vs M=1 qs.ops.sdpa) ───
+
+pub const DenseSdpaTreeD256Args = struct {
+    /// Query `[1, HQ, SQ, 256]` bf16 contiguous (`1 <= SQ <= 16`).
+    q: qs.Tensor,
+    /// Persistent history KV `[1, HKV, hist_kv_cap, 256]` bf16 contiguous.
+    k_hist: qs.Tensor,
+    v_hist: qs.Tensor,
+    /// Candidate KV `[1, HKV, cand_kv_cap, 256]` bf16 contiguous (`cand_kv_cap >= SQ`).
+    k_cand: qs.Tensor,
+    v_cand: qs.Tensor,
+    /// Per-node ancestor bitmask `[>= SQ]` uint32 (`0` -> linear causal `0..sq`).
+    anc_masks: qs.Tensor,
+    /// Output `[1, HQ, SQ, 256]` bf16 contiguous.
+    out: qs.Tensor,
+    /// Number of valid history positions in `k_hist`/`v_hist`.
+    kv_pos: u32,
+    /// Attention scale (`1 / sqrt(256)`).
+    scale: f32,
+};
+
+pub fn encodeDenseSdpaTreeD256(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    args: DenseSdpaTreeD256Args,
+) DispatchError!DispatchResult {
+    if (!std.math.isFinite(args.scale)) return error.InvalidShape;
+    if (args.q.dtype != .bfloat16 or args.k_hist.dtype != .bfloat16 or args.v_hist.dtype != .bfloat16 or
+        args.k_cand.dtype != .bfloat16 or args.v_cand.dtype != .bfloat16 or args.out.dtype != .bfloat16 or
+        args.anc_masks.dtype != .uint32)
+    {
+        return error.InvalidDType;
+    }
+    if (!isRowContiguous(args.q) or !isRowContiguous(args.k_hist) or !isRowContiguous(args.v_hist) or
+        !isRowContiguous(args.k_cand) or !isRowContiguous(args.v_cand) or !isRowContiguous(args.out) or
+        !isRowContiguous(args.anc_masks))
+    {
+        return error.InvalidShape;
+    }
+    if (args.q.ndim != 4 or args.k_hist.ndim != 4 or args.v_hist.ndim != 4 or
+        args.k_cand.ndim != 4 or args.v_cand.ndim != 4 or args.out.ndim != 4)
+    {
+        return error.InvalidShape;
+    }
+    if (args.q.shape[0] != 1 or args.k_hist.shape[0] != 1 or args.v_hist.shape[0] != 1 or
+        args.k_cand.shape[0] != 1 or args.v_cand.shape[0] != 1 or args.out.shape[0] != 1)
+    {
+        return error.InvalidShape;
+    }
+    if (args.q.shape[3] != 256 or args.k_hist.shape[3] != 256 or args.v_hist.shape[3] != 256 or
+        args.k_cand.shape[3] != 256 or args.v_cand.shape[3] != 256 or args.out.shape[3] != 256)
+    {
+        return error.InvalidShape;
+    }
+    if (args.q.shape[1] <= 0 or args.q.shape[2] <= 0 or args.q.shape[2] > 16) return error.InvalidShape;
+    if (args.k_hist.shape[1] <= 0 or args.k_hist.shape[1] != args.v_hist.shape[1] or
+        args.k_cand.shape[1] != args.k_hist.shape[1] or args.v_cand.shape[1] != args.k_hist.shape[1])
+    {
+        return error.InvalidShape;
+    }
+    if (args.k_hist.shape[2] != args.v_hist.shape[2] or args.k_cand.shape[2] != args.v_cand.shape[2]) {
+        return error.InvalidShape;
+    }
+    if (args.out.shape[1] != args.q.shape[1] or args.out.shape[2] != args.q.shape[2]) return error.InvalidShape;
+
+    const hq: u32 = @intCast(args.q.shape[1]);
+    const hkv: u32 = @intCast(args.k_hist.shape[1]);
+    const sq_len: u32 = @intCast(args.q.shape[2]);
+    const hist_kv_cap: u32 = @intCast(args.k_hist.shape[2]);
+    const cand_kv_cap: u32 = @intCast(args.k_cand.shape[2]);
+    if ((hq % hkv) != 0 or args.kv_pos > hist_kv_cap or sq_len > cand_kv_cap) return error.InvalidShape;
+    if (args.anc_masks.elemCount() < sq_len) return error.InvalidShape;
+
+    const root = graphs.graph_qwen4_dense_sdpa_tree_d256_bf16.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_dense_sdpa_tree_d256_bf16_metal_fn,
+        .msl_source = fusion_gen.qwen4_dense_sdpa_tree_d256_bf16_metal_msl,
+        .math_mode = fusion_gen.qwen4_dense_sdpa_tree_d256_bf16_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 1024) return error.OccupancyFloorViolated;
+
+    const p: graphs.DenseSdpaTreeD256Params = .{
+        .hq = hq,
+        .hkv = hkv,
+        .sq_len = sq_len,
+        .kv_pos = args.kv_pos,
+        .hist_kv_cap = hist_kv_cap,
+        .cand_kv_cap = cand_kv_cap,
+        .scale_bits = @bitCast(args.scale),
+    };
+    const grid = [3]u32{ sq_len, hq, 1 };
+    const tg = [3]u32{ 1024, 1, 1 };
+    enc.setPipeline(pso);
+    try enc.setTensorReadOnly(args.q, comptime bufSlot(root, "q"));
+    try enc.setTensorReadOnly(args.k_hist, comptime bufSlot(root, "k_hist"));
+    try enc.setTensorReadOnly(args.v_hist, comptime bufSlot(root, "v_hist"));
+    try enc.setTensorReadOnly(args.k_cand, comptime bufSlot(root, "k_cand"));
+    try enc.setTensorReadOnly(args.v_cand, comptime bufSlot(root, "v_cand"));
+    try enc.setTensorReadOnly(args.anc_masks, comptime bufSlot(root, "anc_masks"));
+    try enc.setTensor(args.out, comptime bufSlot(root, "out"));
+    try enc.setValue(graphs.DenseSdpaTreeD256Params, &p, comptime paramsSlot(root));
+    try dispatchWithHook(enc, root.map.id, grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
+test "qwen4_model: encodeDenseSdpaTreeD256 matches sequential M=1 qs.ops.sdpa 0-ULP on linear & branching trees" {
+    var ctx = qs.Context.init(std.testing.allocator) catch return;
+    defer ctx.deinit();
+    var arena = try ctx.createArena(8 * 1024 * 1024);
+    defer arena.deinit();
+
+    const hq: u32 = 16;
+    const hkv: u32 = 2;
+    const sq_len: u32 = 8;
+    const kv_pos: u32 = 67;
+    const hist_cap: u32 = 128;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, 256.0));
+
+    // Branching 8-node tree:
+    //   0 (root) -> 1 -> 2 -> 5
+    //            -> 3 -> 4 -> 7
+    //                 -> 6
+    const anc_branch = [8]u32{
+        0b0000_0001, // node 0: [0]
+        0b0000_0011, // node 1: [0, 1]
+        0b0000_0111, // node 2: [0, 1, 2]
+        0b0000_1001, // node 3: [0, 3]
+        0b0001_1001, // node 4: [0, 3, 4]
+        0b0010_0111, // node 5: [0, 1, 2, 5]
+        0b0100_1001, // node 6: [0, 3, 6]
+        0b1001_1001, // node 7: [0, 3, 4, 7]
+    };
+    const anc_zero_linear = [8]u32{ 0, 0, 0, 0, 0, 0, 0, 0 };
+
+    for ([_][8]u32{ anc_branch, anc_zero_linear }, 0..) |masks, mode_i| {
+        try arena.reset();
+        const q = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(sq_len), 256 }, .bfloat16);
+        const k_hist = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(hist_cap), 256 }, .bfloat16);
+        const v_hist = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(hist_cap), 256 }, .bfloat16);
+        const k_cand = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(sq_len), 256 }, .bfloat16);
+        const v_cand = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(sq_len), 256 }, .bfloat16);
+        const anc_t = try arena.allocTensor(&.{@intCast(sq_len)}, .uint32);
+        const out_tree = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(sq_len), 256 }, .bfloat16);
+
+        var prng = std.Random.DefaultPrng.init(0x5d9a_7eee ^ @as(u64, mode_i));
+        for ([_]qs.Tensor{ q, k_hist, v_hist, k_cand, v_cand }) |t| {
+            for (t.hostSlice(u16).?) |*dst| {
+                const fv: f32 = (prng.random().float(f32) - 0.5) * 2.0;
+                dst.* = @truncate(@as(u32, @bitCast(fv)) >> 16);
+            }
+        }
+        @memcpy(anc_t.hostSlice(u32).?, &masks);
+        @memset(out_tree.hostSlice(u16).?, 0x3c00);
+
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            _ = try encodeDenseSdpaTreeD256(ctx.dev, &ctx.pipelines, &enc, .{
+                .q = q,
+                .k_hist = k_hist,
+                .v_hist = v_hist,
+                .k_cand = k_cand,
+                .v_cand = v_cand,
+                .anc_masks = anc_t,
+                .out = out_tree,
+                .kv_pos = kv_pos,
+                .scale = scale,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
+        // Reference: for each node `sq`, assemble its exact sequential root..sq KV path and run M=1 `qs.ops.sdpa`.
+        const q_s = q.hostSlice(u16).?;
+        const kh_s = k_hist.hostSlice(u16).?;
+        const vh_s = v_hist.hostSlice(u16).?;
+        const kc_s = k_cand.hostSlice(u16).?;
+        const vc_s = v_cand.hostSlice(u16).?;
+        const out_s = out_tree.hostSlice(u16).?;
+
+        const q_one = try arena.allocTensor(&.{ 1, @intCast(hq), 1, 256 }, .bfloat16);
+        const k_seq = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(kv_pos + sq_len), 256 }, .bfloat16);
+        const v_seq = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(kv_pos + sq_len), 256 }, .bfloat16);
+        const o_one = try arena.allocTensor(&.{ 1, @intCast(hq), 1, 256 }, .bfloat16);
+
+        for (0..sq_len) |sq| {
+            const eff_mask: u32 = if (masks[sq] != 0) masks[sq] else ((@as(u32, 1) << @intCast(sq + 1)) - 1);
+            var path: [8]usize = undefined;
+            var path_len: usize = 0;
+            for (0..sq_len) |bit| {
+                if (((eff_mask >> @intCast(bit)) & 1) != 0) {
+                    path[path_len] = bit;
+                    path_len += 1;
+                }
+            }
+            const total_k: usize = kv_pos + path_len;
+            for (0..hq) |h| {
+                const src_off = (h * sq_len + sq) * 256;
+                @memcpy(q_one.hostSlice(u16).?[h * 256 .. (h + 1) * 256], q_s[src_off .. src_off + 256]);
+            }
+            for (0..hkv) |hk| {
+                const h_dst_base = hk * total_k * 256;
+                const h_src_base = hk * hist_cap * 256;
+                @memcpy(k_seq.hostSlice(u16).?[h_dst_base .. h_dst_base + kv_pos * 256], kh_s[h_src_base .. h_src_base + kv_pos * 256]);
+                @memcpy(v_seq.hostSlice(u16).?[h_dst_base .. h_dst_base + kv_pos * 256], vh_s[h_src_base .. h_src_base + kv_pos * 256]);
+                for (0..path_len) |pi| {
+                    const c_idx = path[pi];
+                    const dst_row = h_dst_base + (kv_pos + pi) * 256;
+                    const src_row = (hk * sq_len + c_idx) * 256;
+                    @memcpy(k_seq.hostSlice(u16).?[dst_row .. dst_row + 256], kc_s[src_row .. src_row + 256]);
+                    @memcpy(v_seq.hostSlice(u16).?[dst_row .. dst_row + 256], vc_s[src_row .. src_row + 256]);
+                }
+            }
+            var k_view = try qs.Tensor.initContiguous(k_seq.mtlBuf(), k_seq.byteOffset(), k_seq.hostPtr(), &.{ 1, @intCast(hkv), @intCast(total_k), 256 }, .bfloat16);
+            k_view.owner = k_seq.owner;
+            var v_view = try qs.Tensor.initContiguous(v_seq.mtlBuf(), v_seq.byteOffset(), v_seq.hostPtr(), &.{ 1, @intCast(hkv), @intCast(total_k), 256 }, .bfloat16);
+            v_view.owner = v_seq.owner;
+
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q_one, k_view, v_view, o_one, scale, true, @intCast(total_k - 1), .mlx);
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            for (0..hq) |h| {
+                const got = out_s[(h * sq_len + sq) * 256 .. (h * sq_len + sq + 1) * 256];
+                const exp = o_one.hostSlice(u16).?[h * 256 .. (h + 1) * 256];
+                try std.testing.expectEqualSlices(u16, exp, got);
+            }
+        }
+    }
+}
+
+test "qwen4_model: encodeHint8MoeDecodeS1+S2 M=2,4,8 matches M=1 0-ULP on Metal GPU" {
+    if (comptime @import("builtin").os.tag != .macos) return;
+    const alloc = std.testing.allocator;
+    var ctx = qs.Context.init(alloc) catch return;
+    defer ctx.deinit();
+
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const e_dim: u32 = 16;
+    const h_dim: u32 = 512;
+    const i_dim: u32 = 256;
+    const n_dim: u32 = i_dim * 2;
+    const topk: u32 = 8;
+
+    const w_gu = try arena.allocTensor(&.{ @intCast(e_dim), @intCast(n_dim), @intCast(h_dim) }, .int8);
+    const s_gu = try arena.allocTensor(&.{ @intCast(e_dim), @intCast(h_dim / 256), @intCast(n_dim) }, .float32);
+    const w_dn = try arena.allocTensor(&.{ @intCast(e_dim), @intCast(h_dim), @intCast(i_dim) }, .int8);
+    const s_dn = try arena.allocTensor(&.{ @intCast(e_dim), @intCast(i_dim / 256), @intCast(h_dim) }, .float32);
+
+    var prng = std.Random.DefaultPrng.init(0x38_8888_1234);
+    for (w_gu.hostSlice(i8).?) |*v| v.* = @intCast(prng.random().intRangeAtMost(i32, -120, 120));
+    for (w_dn.hostSlice(i8).?) |*v| v.* = @intCast(prng.random().intRangeAtMost(i32, -120, 120));
+    for (s_gu.hostSlice(f32).?) |*v| v.* = prng.random().float(f32) * 0.02 + 0.001;
+    for (s_dn.hostSlice(f32).?) |*v| v.* = prng.random().float(f32) * 0.02 + 0.001;
+
+    for ([_]u32{ 2, 4, 8 }) |m| {
+        const x_rot = try arena.allocTensor(&.{ @intCast(m), @intCast(h_dim) }, .bfloat16);
+        const inds = try arena.allocTensor(&.{@intCast(m * topk)}, .uint32);
+        const scores = try arena.allocTensor(&.{@intCast(m * topk)}, .bfloat16);
+        const act_rot = try arena.allocTensor(&.{ @intCast(m * topk), @intCast(i_dim) }, .bfloat16);
+        const sh_down = try arena.allocTensor(&.{ @intCast(m), @intCast(h_dim) }, .bfloat16);
+        const sg_logit = try arena.allocTensor(&.{@intCast(m)}, .bfloat16);
+        const y1_m = try arena.allocTensor(&.{ @intCast(m * topk), @intCast(n_dim) }, .bfloat16);
+        const y2_m = try arena.allocTensor(&.{ @intCast(m), @intCast(h_dim) }, .bfloat16);
+
+        for ([_]qs.Tensor{ x_rot, scores, act_rot, sh_down, sg_logit }) |t| {
+            for (t.hostSlice(u16).?) |*dst| {
+                const fv: f32 = (prng.random().float(f32) - 0.5) * 2.0;
+                dst.* = @truncate(@as(u32, @bitCast(fv)) >> 16);
+            }
+        }
+        for (inds.hostSlice(u32).?) |*v| v.* = prng.random().uintLessThan(u32, e_dim);
+
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            _ = try encodeHint8MoeDecodeS1(ctx.dev, &ctx.pipelines, &enc, .{
+                .x_rot = x_rot,
+                .w_q = w_gu,
+                .w_s = s_gu,
+                .inds = inds,
+                .y_out = y1_m,
+            });
+            _ = try encodeHint8MoeDecodeS2WsumShared(ctx.dev, &ctx.pipelines, &enc, .{
+                .act_rot = act_rot,
+                .w_q = w_dn,
+                .w_s = s_dn,
+                .inds = inds,
+                .scores = scores,
+                .sh_down = sh_down,
+                .sg_logit = sg_logit,
+                .y_out = y2_m,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
+        const x1 = try arena.allocTensor(&.{ 1, @intCast(h_dim) }, .bfloat16);
+        const inds1 = try arena.allocTensor(&.{@intCast(topk)}, .uint32);
+        const sc1 = try arena.allocTensor(&.{@intCast(topk)}, .bfloat16);
+        const a1 = try arena.allocTensor(&.{ @intCast(topk), @intCast(i_dim) }, .bfloat16);
+        const sh1 = try arena.allocTensor(&.{ 1, @intCast(h_dim) }, .bfloat16);
+        const sg1 = try arena.allocTensor(&.{1}, .bfloat16);
+        const y1_1 = try arena.allocTensor(&.{ @intCast(topk), @intCast(n_dim) }, .bfloat16);
+        const y2_1 = try arena.allocTensor(&.{ 1, @intCast(h_dim) }, .bfloat16);
+
+        for (0..m) |tok| {
+            @memcpy(x1.hostSlice(u16).?, x_rot.hostSlice(u16).?[tok * h_dim .. (tok + 1) * h_dim]);
+            @memcpy(inds1.hostSlice(u32).?, inds.hostSlice(u32).?[tok * topk .. (tok + 1) * topk]);
+            @memcpy(sc1.hostSlice(u16).?, scores.hostSlice(u16).?[tok * topk .. (tok + 1) * topk]);
+            @memcpy(a1.hostSlice(u16).?, act_rot.hostSlice(u16).?[tok * topk * i_dim .. (tok + 1) * topk * i_dim]);
+            @memcpy(sh1.hostSlice(u16).?, sh_down.hostSlice(u16).?[tok * h_dim .. (tok + 1) * h_dim]);
+            sg1.hostSlice(u16).?[0] = sg_logit.hostSlice(u16).?[tok];
+
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            _ = try encodeHint8MoeDecodeS1(ctx.dev, &ctx.pipelines, &enc, .{
+                .x_rot = x1,
+                .w_q = w_gu,
+                .w_s = s_gu,
+                .inds = inds1,
+                .y_out = y1_1,
+            });
+            _ = try encodeHint8MoeDecodeS2WsumShared(ctx.dev, &ctx.pipelines, &enc, .{
+                .act_rot = a1,
+                .w_q = w_dn,
+                .w_s = s_dn,
+                .inds = inds1,
+                .scores = sc1,
+                .sh_down = sh1,
+                .sg_logit = sg1,
+                .y_out = y2_1,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            try std.testing.expectEqualSlices(u16, y1_1.hostSlice(u16).?, y1_m.hostSlice(u16).?[tok * topk * n_dim .. (tok + 1) * topk * n_dim]);
+            try std.testing.expectEqualSlices(u16, y2_1.hostSlice(u16).?, y2_m.hostSlice(u16).?[tok * h_dim .. (tok + 1) * h_dim]);
+        }
     }
 }

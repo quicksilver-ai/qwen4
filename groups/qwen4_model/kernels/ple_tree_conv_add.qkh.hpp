@@ -41,15 +41,13 @@ struct PleBf16SiluActHook {
         (void)ctx;
         const float conv_bf = qs_bf16_to_f32(qs_f32_to_bf16_rne(sum_f));
 #if defined(__METAL_VERSION__)
-        const float sig = (conv_bf >= 0.0f)
-            ? (1.0f / (1.0f + metal::precise::exp(-conv_bf)))
-            : (metal::precise::exp(conv_bf) / (1.0f + metal::precise::exp(conv_bf)));
+        // Match linear `PleDilatedConvAddCore` (`ple_core.qkh.hpp:375-376`) bit-for-bit:
+        // BF16-rounded sigmoid `bfloat(1 / (1 + metal::exp(-conv_bf)))` before `conv_bf * float(sig_bf)`.
+        const float sig_bf = float(bfloat(1.0f / (1.0f + metal::exp(-conv_bf))));
 #else
-        const float sig = (conv_bf >= 0.0f)
-            ? (1.0f / (1.0f + expf(-conv_bf)))
-            : (expf(conv_bf) / (1.0f + expf(conv_bf)));
+        const float sig_bf = qs_bf16_to_f32(qs_f32_to_bf16_rne(1.0f / (1.0f + expf(-conv_bf))));
 #endif
-        return qs_bf16_to_f32(qs_f32_to_bf16_rne(conv_bf * sig));
+        return qs_bf16_to_f32(qs_f32_to_bf16_rne(conv_bf * sig_bf));
     }
 };
 

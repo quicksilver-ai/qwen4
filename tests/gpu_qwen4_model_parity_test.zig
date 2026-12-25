@@ -5430,6 +5430,73 @@ test "qwen4 35B-geometry MTP repeatability + dense/sparse verify parity (Bug #3/
     try std.testing.expectEqualSlices(u32, &s66_d3, &s66_d4);
     try std.testing.expectEqualSlices(u32, &s66_d1, &s66_d_ch);
 
+    // Issue #38 strict draft-verify gate: compare verifyLinearChain(M=2..8) exact f32 logits
+    // against sequential M=1 decode_batch logits on BOTH dense (s66=67t, strict 0-ULP on every row)
+    // and sparse QSA (p_long=2100t, strict 0 argmax diffs across all M=2..8; QsaTreeDecSoloMultiqCore
+    // NS=40 vs QsaDecodePartsCore NS=65 split-KV online-softmax reduction can cross 1 BF16 half-ULP
+    // midpoint on an isolated row).
+    for ([_]struct { name: []const u8, prompt: []const u32, strict_zero_ulp: bool }{
+        .{ .name = "dense_s66(67t)", .prompt = &s66, .strict_zero_ulp = true },
+        .{ .name = "sparse_qsa(2100t)", .prompt = &p_long, .strict_zero_ulp = false },
+    }) |case| {
+        exec.resetSlotState(0);
+        var tel_p: qwen4.call_telemetry.CallTelemetry = .{};
+        _ = try exec.runForwardStep(0, case.prompt, .prefill, true, &ple_nh, &tel_p);
+        var seq_toks: [8]u32 = undefined;
+        var seq_logits: [8][512]f32 = undefined;
+        seq_toks[0] = argmaxF32Slice(@as([*]const f32, @ptrCast(@alignCast(exec.logitsRowPtr(0, 0).?)))[0..512]);
+        for (0..8) |step_i| {
+            const one = [_]u32{seq_toks[step_i]};
+            _ = try exec.runForwardStep(0, &one, .decode_batch, true, &ple_nh, &tel_p);
+            const row_p = @as([*]const f32, @ptrCast(@alignCast(exec.logitsRowPtr(0, 0).?)))[0..512];
+            @memcpy(&seq_logits[step_i], row_p);
+            if (step_i + 1 < 8) seq_toks[step_i + 1] = argmaxF32Slice(row_p);
+        }
+        var case_nonzero_total: usize = 0;
+        var case_argmax_total: usize = 0;
+        var case_worst_abs: f32 = 0.0;
+        for ([_]usize{ 2, 3, 4, 5, 6, 7, 8 }) |m_ver| {
+            exec.resetSlotState(0);
+            _ = try exec.runForwardStep(0, case.prompt, .prefill, true, &ple_nh, &tel_p);
+            _ = try exec.verifyLinearChain(0, seq_toks[0], seq_toks[1..m_ver], &ple_nh, &tel_p);
+            var worst_abs: f32 = 0.0;
+            var nonzero_rows: usize = 0;
+            var argmax_diffs: usize = 0;
+            for (0..m_ver) |ri| {
+                const vrow = @as([*]const f32, @ptrCast(@alignCast(exec.logitsRowPtr(0, ri).?)))[0..512];
+                var rmax: f32 = 0.0;
+                var wvi: usize = 0;
+                for (0..512) |vi| {
+                    const d = @abs(vrow[vi] - seq_logits[ri][vi]);
+                    if (d > rmax) {
+                        rmax = d;
+                        wvi = vi;
+                    }
+                }
+                if (rmax > 0.0) {
+                    nonzero_rows += 1;
+                    std.debug.print("    [ISSUE38_ROW_DIFF] {s} M={d} row={d} worst_vi={d} ver={d:.6} seq={d:.6} diff={d:.6}\n", .{
+                        case.name, m_ver, ri, wvi, vrow[wvi], seq_logits[ri][wvi], rmax,
+                    });
+                }
+                if (rmax > worst_abs) worst_abs = rmax;
+                if (argmaxF32Slice(vrow) != argmaxF32Slice(&seq_logits[ri])) argmax_diffs += 1;
+            }
+            std.debug.print("  [ISSUE38_DRAFT_PARITY] {s} M={d}: worst_abs={d:.6}, nonzero_rows={d}/{d}, argmax_diffs={d}\n", .{
+                case.name, m_ver, worst_abs, nonzero_rows, m_ver, argmax_diffs,
+            });
+            case_nonzero_total += nonzero_rows;
+            case_argmax_total += argmax_diffs;
+            if (worst_abs > case_worst_abs) case_worst_abs = worst_abs;
+        }
+        try std.testing.expectEqual(@as(usize, 0), case_argmax_total);
+        if (case.strict_zero_ulp) {
+            try std.testing.expectEqual(@as(usize, 0), case_nonzero_total);
+        } else {
+            try std.testing.expect(case_worst_abs <= 0.125);
+        }
+    }
+
     const rt_after_all = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec.ctx.dev.runtimeCompileCount() else 0;
     try std.testing.expectEqual(rt_before_all, rt_after_all);
     std.debug.print("[35B-geom MTP gate + D3 1-CB chained] P_long(x4) + S66(x5) alternating: 0-ULP bit-exact vs plain & separate, cmd_bufs=1, gdn_fa=true, rt_jit=0!\n", .{});
@@ -7945,11 +8012,8 @@ test "qwen4 branching-tree verify + 4-subsystem path-gather commit matches seque
                     acc += qs.bf16ToF32(cat_s[row_i * ch + c]) * qs.bf16ToF32(cw_s[c * k_size + k]);
                 }
                 const conv_bf: f32 = qs.bf16ToF32(qs.f32ToBf16(acc));
-                const sig: f32 = if (conv_bf >= 0.0)
-                    (1.0 / (1.0 + @exp(-conv_bf)))
-                else
-                    (@exp(conv_bf) / (1.0 + @exp(conv_bf)));
-                const conv_act: f32 = qs.bf16ToF32(qs.f32ToBf16(conv_bf * sig));
+                const sig_bf: f32 = qs.bf16ToF32(qs.f32ToBf16(1.0 / (1.0 + @exp(-conv_bf))));
+                const conv_act: f32 = qs.bf16ToF32(qs.f32ToBf16(conv_bf * sig_bf));
                 const flat = r * ch + c;
                 const addend: f32 = qs.bf16ToF32(qs.f32ToBf16(qs.bf16ToF32(gv_s[flat]) + conv_act));
                 const ref_u16: u16 = qs.f32ToBf16(qs.bf16ToF32(st_s[flat]) + addend);

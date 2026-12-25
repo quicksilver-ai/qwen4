@@ -37,10 +37,10 @@
             .url = "git+https://github.com/quicksilver-ai/quicksilver.git#947d90f3a034058376bea63fd076dfdbbe960166",
             .hash = "quicksilver-0.1.0-v3PSM5q1vgIn9-ty6IpQDra-UfBnPU4jAPkyFjcM2PVQ",
         },
-        // Single pinned TurboNAX main (all Qwen4 KGDAG kernel families unified on main).
+        // Single pinned TurboNAX PR #86 (`a82aebb9`: #38 0-ULP draft-verify parity rebased on main acfa69f7).
         .turbonax = .{
-            .url = "git+https://github.com/davidtai/turbonax.git#f509461016512ab5a7fcf97e78a4c15b1a700819",
-            .hash = "turbonax-0.1.0-1X9VxJFDaQEnBxsN14sJn9srmknsm7__trrzWZOXY80C",
+            .url = "git+https://github.com/davidtai/turbonax.git#a82aebb918bbf0d9b6b6738ab2369ea89ba404d2",
+            .hash = "turbonax-0.1.0-1X9VxIblbAENmN9DuWI3ciRiB4QzNlKTPJMvCpXk1jG2",
         },
     },
 }

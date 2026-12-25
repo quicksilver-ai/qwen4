@@ -193,6 +193,9 @@ pub const Qwen4EngineRuntime = struct {
         if (r.prompt_logprobs and !self.caps.prompt_logprobs) return Verdict.refuse(.unsupported, "Caps.prompt_logprobs is not declared");
         if (r.media.len > 0) return Verdict.refuse(.unsupported, "multimodal media is not declared");
         if (r.sampling.logit_bias.len > 0 and !self.caps.logit_bias) return Verdict.refuse(.unsupported, "Caps.logit_bias is not declared");
+        if ((r.sampling.repeat_penalty != 1.0 or r.sampling.frequency_penalty != 0.0 or r.sampling.presence_penalty != 0.0) and !self.caps.penalties) {
+            return Verdict.refuse(.unsupported, "Caps.penalties is not declared");
+        }
 
         const p_slice = r.prompt.slice();
         if (p_slice.len == 0) return Verdict.refuse(.unsupported, "empty prompt is not supported");
@@ -1247,6 +1250,7 @@ pub const Qwen4EngineRuntime = struct {
 
                     var cur_root = next_tok;
                     var acc_hist: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
+                    var m_hist: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
                     var tot_draft_ns: u64 = 0;
                     var tot_verify_ns: u64 = 0;
                     var tot_verify_gpu_ns: u64 = 0;
@@ -1298,6 +1302,7 @@ pub const Qwen4EngineRuntime = struct {
                         if (rem <= 1) {
                             // Final single token: plain decode_step (never draft past max_tokens).
                             stats.rounds += 1;
+                            m_hist[0] += 1;
                             var d_logits: ?[]const f32 = null;
                             const dv = vtable_mod.decodeStepSlice(self.model_handle, slot, cur_root, &d_logits);
                             if (!dv.isOk()) {
@@ -1356,6 +1361,7 @@ pub const Qwen4EngineRuntime = struct {
                             n_draft = @intCast(cur_tree.len -| 1);
                             if (n_draft == 0) {
                                 stats.rounds += 1;
+                                m_hist[0] += 1;
                                 var d_logits: ?[]const f32 = null;
                                 const dv = vtable_mod.decodeStepSlice(self.model_handle, slot, cur_root, &d_logits);
                                 if (!dv.isOk()) {
@@ -1438,6 +1444,7 @@ pub const Qwen4EngineRuntime = struct {
                             }
                             if (n_draft == 0) {
                                 stats.rounds += 1;
+                                m_hist[0] += 1;
                                 var d_logits: ?[]const f32 = null;
                                 const dv = vtable_mod.decodeStepSlice(self.model_handle, slot, cur_root, &d_logits);
                                 if (!dv.isOk()) {
@@ -1473,6 +1480,7 @@ pub const Qwen4EngineRuntime = struct {
                             }
                             if (n_draft == 0) {
                                 stats.rounds += 1;
+                                m_hist[0] += 1;
                                 var d_logits: ?[]const f32 = null;
                                 const dv = vtable_mod.decodeStepSlice(self.model_handle, slot, cur_root, &d_logits);
                                 if (!dv.isOk()) {
@@ -1696,6 +1704,7 @@ pub const Qwen4EngineRuntime = struct {
                         stats.drafted += n_draft;
                         stats.accepted += verdict.accepted;
                         acc_hist[@min(verdict.accepted, spec_decode.MAX_VERIFY_TOKENS - 1)] += 1;
+                        m_hist[@min(n_draft, spec_decode.MAX_VERIFY_TOKENS - 1)] += 1;
 
                         if (emit_cnt > 0) {
                             const act = emitTokens(req.sink, req.id, verdict.emitted[0..emit_cnt], &.{});
@@ -1722,7 +1731,7 @@ pub const Qwen4EngineRuntime = struct {
                         const avg_chain_ms = @as(f64, @floatFromInt(tot_chain_ns)) / 1.0e6 / denom;
                         const avg_commit_ms = @as(f64, @floatFromInt(tot_commit_ns)) / 1.0e6 / denom;
                         std.debug.print(
-                            "qwen4[spec_summary]: mode={s} rounds={d} drafted={d} accepted={d} hit_pct={d:.2} avg_draft_ms={d:.2} avg_verify_ms={d:.2} avg_ver_gpu_ms={d:.2} avg_ver_cpu_ms={d:.2} avg_vis_rows={d:.2} avg_chain_ms={d:.2} avg_commit_ms={d:.2} fused_cd={d} avg_round_ms={d:.2} acc_hist=[{d},{d},{d},{d},{d},{d},{d},{d}]\n",
+                            "qwen4[spec_summary]: mode={s} rounds={d} drafted={d} accepted={d} hit_pct={d:.2} avg_draft_ms={d:.2} avg_verify_ms={d:.2} avg_ver_gpu_ms={d:.2} avg_ver_cpu_ms={d:.2} avg_vis_rows={d:.2} avg_chain_ms={d:.2} avg_commit_ms={d:.2} fused_cd={d} avg_round_ms={d:.2} acc_hist=[{d},{d},{d},{d},{d},{d},{d},{d}] m_hist=[{d},{d},{d},{d},{d},{d},{d},{d}]\n",
                             .{
                                 stats.specModeSlice(),
                                 stats.rounds,
@@ -1746,6 +1755,14 @@ pub const Qwen4EngineRuntime = struct {
                                 acc_hist[5],
                                 acc_hist[6],
                                 acc_hist[7],
+                                m_hist[0],
+                                m_hist[1],
+                                m_hist[2],
+                                m_hist[3],
+                                m_hist[4],
+                                m_hist[5],
+                                m_hist[6],
+                                m_hist[7],
                             },
                         );
                     }
@@ -2076,6 +2093,27 @@ test "engine_entry: EOS token stops generation before emitting .tokens (matches 
     try std.testing.expect(dummy_rt.shouldStopBeforeEmit(&dummy_req, 248046));
     try std.testing.expect(dummy_rt.shouldStopBeforeEmit(&dummy_req, 248044));
     try std.testing.expect(!dummy_rt.shouldStopBeforeEmit(&dummy_req, 12345));
+}
+
+test "engine_entry: submit fails closed on undeclared Caps.penalties" {
+    var dummy_rt: Qwen4EngineRuntime = .{
+        .allocator = std.testing.allocator,
+        .model_handle = undefined,
+        .model_info = .{ .context_window = 1024 },
+        .host = undefined,
+        .caps = .{},
+    };
+    const prompt = [_]u32{ 1, 2, 3 };
+    const sink: Sink = .{ .ctx = undefined, .event = undefined };
+
+    var r_rep: Request = .{ .prompt = Span(u32).of(&prompt), .max_tokens = 8, .sampling = .{ .repeat_penalty = 1.1 } };
+    try std.testing.expectEqual(Verdict.Code.unsupported, dummy_rt.submit(1, &r_rep, sink).code);
+
+    var r_freq: Request = .{ .prompt = Span(u32).of(&prompt), .max_tokens = 8, .sampling = .{ .frequency_penalty = 0.5 } };
+    try std.testing.expectEqual(Verdict.Code.unsupported, dummy_rt.submit(2, &r_freq, sink).code);
+
+    var r_pres: Request = .{ .prompt = Span(u32).of(&prompt), .max_tokens = 8, .sampling = .{ .presence_penalty = 0.25 } };
+    try std.testing.expectEqual(Verdict.Code.unsupported, dummy_rt.submit(3, &r_pres, sink).code);
 }
 
 test "engine_entry: computeLogprob returns exact log-softmax top-K logprobs matching quickengine" {
