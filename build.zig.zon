@@ -30,10 +30,10 @@
             .url = "git+https://github.com/quicksilver-ai/quicksilver.git#be4e7d1924cf9d2b402da6c71e458aca7d392ee9",
             .hash = "quicksilver-0.1.0-v3PSM1-iAAJoZboEl1avQR23OF6SSap7LrL8S2WS6Ory",
         },
-        // Pinned TurboNAX main (`fbd17b86`: #82-#84, #87-#89, #92 — all oQ4e decode + 1M QSA + qmm_dq_thin kernels).
+        // Pinned TurboNAX main (`ef59636d`: #95, every expert router gives equal scores to the highest index, as stock MLX).
         .turbonax = .{
-            .url = "git+https://github.com/davidtai/turbonax.git#fbd17b8663c87b177b5561f8453dca6eedf75cd1",
-            .hash = "turbonax-0.1.0-1X9VxKgNXgEbZLBBeOP61wL0yY9z8INGB-Rmit9rP0uV",
+            .url = "git+https://github.com/davidtai/turbonax.git#ef59636d39f543652fb341f5cf59af9d9e6cc208",
+            .hash = "turbonax-0.1.0-1X9VxNyZaAGm1x7Lk4nE9Dd56S2K8toIPrsFpgwuQYqy",
         },
         // Staging branch (aligned to quicksilver 7f02a5b5 + #77 deterministic DET_I32=2 BF16 MoE scatter)
         // ONLY for not-yet-split families.

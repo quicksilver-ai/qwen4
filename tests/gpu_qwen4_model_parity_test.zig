@@ -745,7 +745,7 @@ test "qwen4 single-CommandBuffer E2E GPU step: BOTH routes/hint8 AND routes/oq4e
     const r_sg = try arena.allocTensor(&.{@as(i32, M)}, .float32);
     fillBf16(r_wr.hostSlice(u16).?, 0xE2E0_0030, 0.3);
     fillBf16(r_wsg.hostSlice(u16).?, 0xE2E0_0031, 0.3);
-    const router_spec: turbonax.nax_int8.moe_router.DecodeRouterSpec = .{
+    const router_spec: turbonax_nax_int8.moe_router.DecodeRouterSpec = .{
         .x_in = mixed_out,
         .w_r = r_wr,
         .w_sg = r_wsg,
@@ -810,7 +810,7 @@ test "qwen4 single-CommandBuffer E2E GPU step: BOTH routes/hint8 AND routes/oq4e
 
         const r_sg_bf = try arena.allocTensor(&.{@as(i32, M)}, .bfloat16);
         const r_sc_bf = try arena.allocTensor(&.{@as(i32, M * TOPK)}, .bfloat16);
-        const h8_router: turbonax.nax_int8.moe_router.DecodeRouterSpec = .{
+        const h8_router: turbonax_nax_int8.moe_router.DecodeRouterSpec = .{
             .x_in = mixed_out,
             .w_r = r_wr,
             .w_sg = r_wsg,
@@ -9101,6 +9101,88 @@ test "qwen4 oq4e routing: experts, order and scores of stock MLX 0.33.0 (synthet
     }
     std.debug.print("[oq4e-routing] {d} step sizes equal stock; rows with ties wrong: {d} of {d}\n", .{ cases, wrong, rows });
     try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "qwen4 hint routing: experts of stock MLX 0.33.0 on rows with ties (both decode routers)" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal) return error.SkipZigTest;
+    const E = 256;
+    const K = 2048;
+    const TOPK = 8;
+    // Row: 256 BF16 logits, stock's 8 experts, 8 scores. Stock ranks BF16 probabilities, these routers BF16 logits.
+    // On `ROUNDED` synthetic rows the rounding makes unequal logits equal; they are only counted. Rows captured
+    // from the oQ4e pack had none (0 of 28,440).
+    const ROUNDED = 29;
+    const TIES_RAW align(4) = @embedFile("data/oq4e_routing_ties.safetensors").*;
+    const TIES = comptime @import("oq4e_decode_fixture.zig").safetensorsPayload(&TIES_RAW);
+    const ROW = (E + 2 * TOPK) * 2;
+    const rows = TIES.len / ROW;
+    try std.testing.expect(TIES.len == rows * ROW and rows >= 100 and rows <= K);
+    var arena = try ctx.createArena(8 << 20);
+    defer arena.deinit();
+
+    // The fused router multiplies: row r of the weights holds the logits of row r, and x picks it.
+    const w_r = try arena.allocTensor(&.{ K, E }, .bfloat16);
+    const w_sg = try arena.allocTensor(&.{K}, .bfloat16);
+    @memset(w_r.hostSlice(u16).?, 0);
+    @memset(w_sg.hostSlice(u16).?, 0);
+    for (0..rows) |r| @memcpy(std.mem.sliceAsBytes(w_r.hostSlice(u16).?[r * E ..][0..E]), TIES[r * ROW ..][0 .. E * 2]);
+    const M = 16;
+    const x = try arena.allocTensor(&.{ M, K }, .bfloat16);
+    const logits = try arena.allocTensor(&.{ M, E }, .bfloat16);
+    const inds = [2]qs.Tensor{ try arena.allocTensor(&.{ M, TOPK }, .uint32), try arena.allocTensor(&.{M * TOPK}, .uint32) };
+    const scores = [2]qs.Tensor{ try arena.allocTensor(&.{ M, TOPK }, .bfloat16), try arena.allocTensor(&.{M * TOPK}, .bfloat16) };
+    const sg = try arena.allocTensor(&.{M}, .bfloat16);
+
+    // The experts of the rule itself: equal logits go to the highest index.
+    const stock = try alloc.alloc([E]bool, rows);
+    defer alloc.free(stock);
+    const comparable = try alloc.alloc(bool, rows);
+    defer alloc.free(comparable);
+    var rounded: usize = 0;
+    for (0..rows) |r| {
+        stock[r] = @splat(false);
+        for (0..TOPK) |j| stock[r][std.mem.readInt(u16, TIES[r * ROW + 2 * (E + j) ..][0..2], .little)] = true;
+        var row: [E]f64 = undefined;
+        for (&row, w_r.hostSlice(u16).?[r * E ..][0..E]) |*v, bits| v.* = qwen4.qwen4_math_ref.bf16ToF64(bits);
+        var top: [TOPK]u32 = undefined;
+        var weights: [TOPK]f64 = undefined;
+        qwen4.qwen4_math_ref.moeRouterRowRef(&row, TOPK, &top, &weights);
+        var ranked: [E]bool = @splat(false);
+        for (top) |e| ranked[e] = true;
+        comparable[r] = std.mem.eql(bool, &ranked, &stock[r]);
+        if (!comparable[r]) rounded += 1;
+    }
+    try std.testing.expectEqual(@as(usize, ROUNDED), rounded);
+
+    var wrong = [2]usize{ 0, 0 };
+    var at: usize = 0;
+    while (at < rows) : (at += M) {
+        @memset(x.hostSlice(u16).?, 0);
+        for (0..M) |m| {
+            const r: usize = @min(at + m, rows - 1);
+            x.hostSlice(u16).?[m * K + r] = 0x3F80;
+            @memcpy(logits.hostSlice(u16).?[m * E ..][0..E], w_r.hostSlice(u16).?[r * E ..][0..E]);
+        }
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRouterSoftmax(ctx.dev, &ctx.pipelines, &enc, .{ .logits = logits, .inds = inds[0], .scores = scores[0] });
+        _ = try turbonax_nax_int8.moe_router.encodeMoeRouterDecode(ctx.dev, &ctx.pipelines, &enc, .{ .x_in = x, .w_r = w_r, .w_sg = w_sg, .inds = inds[1], .scores = scores[1], .sg_logit = sg, .topk = TOPK });
+        enc.end();
+        _ = try cb.commitAndWait();
+        for (inds, &wrong) |got, *bad| {
+            const here: usize = @min(M, rows - at);
+            for (0..here) |m| {
+                var picked: [E]bool = @splat(false);
+                for (got.hostSlice(u32).?[m * TOPK ..][0..TOPK]) |e| picked[e] = true;
+                if (comparable[at + m] and !std.mem.eql(bool, &picked, &stock[at + m])) bad.* += 1;
+            }
+        }
+    }
+    std.debug.print("[hint-routing] rows with other experts than stock: softmax router {d}, fused router {d}, of {d}\n", .{ wrong[0], wrong[1], rows - rounded });
+    try std.testing.expectEqual([2]usize{ 0, 0 }, wrong);
 }
 
 test "qwen4 oQ4e reference pack: write it to QWEN4_OQ4E_PACK_OUT for tools/gen_oq4e_model_reference.py" {
