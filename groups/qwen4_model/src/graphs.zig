@@ -3679,6 +3679,129 @@ pub const graph_qwen4_rope_inv_freq_f32: tree.Graph = .{
     },
 };
 
+// ── 17. Tree-Aware Dense GQA SDPA (`DenseSdpaTreeD256Core`, D=256, 1 graph) ──
+
+pub const node_dense_sdpa_tree_loader: tree.KernelNode = tree.KernelNode.init(
+    "dense_sdpa_tree_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "q", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "k_hist", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "v_hist", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "k_cand", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "v_cand", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "anc_masks", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "DenseSdpaTreeLoader",
+        .cpp_header = "qwen4_model/dense_sdpa_tree.qkh.hpp",
+    },
+    makeRefFn("dense_sdpa_tree_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_dense_sdpa_tree_store: tree.KernelNode = tree.KernelNode.init(
+    "dense_sdpa_tree_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "DenseSdpaTreeStore",
+        .cpp_header = "qwen4_model/dense_sdpa_tree.qkh.hpp",
+    },
+    makeRefFn("dense_sdpa_tree_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const DENSE_SDPA_TREE_D256_ROOT_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "hq", .spec = .scalar_u32, .required = true },
+    .{ .name = "hkv", .spec = .scalar_u32, .required = true },
+    .{ .name = "sq_len", .spec = .scalar_u32, .required = true },
+    .{ .name = "kv_pos", .spec = .scalar_u32, .required = true },
+    .{ .name = "hist_kv_cap", .spec = .scalar_u32, .required = true },
+    .{ .name = "cand_kv_cap", .spec = .scalar_u32, .required = true },
+    .{ .name = "scale_bits", .spec = .scalar_u32, .required = true },
+};
+
+pub const graph_qwen4_dense_sdpa_tree_d256_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_dense_sdpa_tree_d256_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &DENSE_SDPA_TREE_D256_ROOT_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "DenseSdpaTreeD256Core",
+                .cpp_header = "qwen4_model/dense_sdpa_tree.qkh.hpp",
+            },
+            CONSTRAINTS_8,
+            4352, // outputs[32*32] (4096 B) + max_scores[32] (128 B) + sum_exp_scores[32] (128 B)
+            makeRefFn("dense_sdpa_tree_d256_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_dense_sdpa_tree_loader, .store = &node_dense_sdpa_tree_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
 // ── Derived Host ABI Params Structs ──────────────────────────────────────────
 
 pub const Dflash2DynConvParams = params.HostParamsType(graph_qwen4_dflash2_dyn_conv_stage0.single);
@@ -3707,6 +3830,7 @@ pub const RowGatherBf16Params = params.HostParamsType(graph_qwen4_row_gather_bf1
 pub const KvPathGatherAppendParams = params.HostParamsType(graph_qwen4_kv_path_gather_append_bf16.single);
 pub const QsaPoolKPrepParams = params.HostParamsType(graph_qwen4_qsa_pool_k_prep_bf16.single);
 pub const RopeInvFreqF32Params = params.HostParamsType(graph_qwen4_rope_inv_freq_f32.single);
+pub const DenseSdpaTreeD256Params = params.HostParamsType(graph_qwen4_dense_sdpa_tree_d256_bf16.single);
 
 // ── Complete Graph Catalog (36 Composable Qwen4-Model Graphs) ────────────────
 
@@ -3751,6 +3875,7 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_kv_path_gather_append_bf16 },
     .{ .graph = graph_qwen4_qsa_pool_k_prep_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_qwen4_rope_inv_freq_f32, .math_mode = "precise" },
+    .{ .graph = graph_qwen4_dense_sdpa_tree_d256_bf16, .math_mode = "mlx_safe" },
 };
 
 comptime {
@@ -3783,4 +3908,5 @@ comptime {
     if (@sizeOf(KvPathGatherAppendParams) != 28) @compileError("KvPathGatherAppendParams must be 7 u32 words (28 bytes)");
     if (@sizeOf(QsaPoolKPrepParams) != 28) @compileError("QsaPoolKPrepParams must be 7 u32 words (28 bytes)");
     if (@sizeOf(RopeInvFreqF32Params) != 8) @compileError("RopeInvFreqF32Params must be 2 u32 words (8 bytes)");
+    if (@sizeOf(DenseSdpaTreeD256Params) != 28) @compileError("DenseSdpaTreeD256Params must be 7 u32 words (28 bytes)");
 }

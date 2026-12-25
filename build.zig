@@ -28,6 +28,7 @@ const qwen4_model_kernel_units = [_][]const u8{
     "groups/qwen4_model/kernels/spec_commit_gather.qkh.hpp",
     "groups/qwen4_model/kernels/qsa_pool_k_prep.qkh.hpp",
     "groups/qwen4_model/kernels/rope_inv_freq_f32.qkh.hpp",
+    "groups/qwen4_model/kernels/dense_sdpa_tree.qkh.hpp",
 };
 
 pub fn build(b: *std.Build) void {
@@ -529,10 +530,38 @@ pub fn build(b: *std.Build) void {
     run_oq4e_gdn_attn_lm.setCwd(b.path("."));
     gpu_step.dependOn(&run_oq4e_gdn_attn_lm.step);
 
+    // #114 + #86 0-ULP draft-verify parity (dense + sparse QSA NS=65 tree/linear + 2051/2052 boundary).
+    const qsa_tree_draft_parity_test = b.addTest(.{
+        .name = "qwen4-gpu-qsa-tree-draft-parity-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_qsa_tree_draft_parity_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
+                .{ .name = "turbonax_qsa", .module = turbonax_qsa_mod },
+                .{ .name = "turbonax_gdn", .module = turbonax_gdn_mod },
+                .{ .name = "turbonax_quant", .module = turbonax_quant_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+                .{ .name = "qwen4_model", .module = qwen4_model_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_qsa_tree_draft_parity = b.addRunArtifact(qsa_tree_draft_parity_test);
+    run_qsa_tree_draft_parity.setCwd(b.path("."));
+    gpu_step.dependOn(&run_qsa_tree_draft_parity.step);
+    const gpu_qsa_tree_draft_compile_step = b.step("gpu-qsa-tree-draft-compile", "Compile #114+#86 0-ULP dense+sparse QSA tree/linear draft-verify parity test without touching GPU");
+    gpu_qsa_tree_draft_compile_step.dependOn(&b.addInstallArtifact(qsa_tree_draft_parity_test, .{}).step);
+    const gpu_qsa_tree_draft_parity_step = b.step("gpu-qsa-tree-draft-parity", "Run #114+#86 0-ULP dense+sparse QSA tree/linear draft-verify parity test");
+    gpu_qsa_tree_draft_parity_step.dependOn(&run_qsa_tree_draft_parity.step);
+
     const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
     gpu_compile_step.dependOn(&b.addInstallArtifact(gpu_parity_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_decode_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_gdn_attn_lm_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(qsa_tree_draft_parity_test, .{}).step);
 
     // ── Standalone Paired ABBA Microbenchmark: QsaPoolKPrepCore vs 6-op chain ─
     const pool_k_bench_exe = b.addExecutable(.{

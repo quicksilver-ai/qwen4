@@ -2276,3 +2276,240 @@ test "qwen4_model: encodeHint8MoeDecodeS1+S2 M=2,4,8,16 matches M=1 0-ULP on Met
         }
     }
 }
+
+// ── 17. Tree-Aware Exact Dense GQA SDPA (D=256, 0-ULP vs M=1 qs.ops.sdpa) ───
+
+pub const DenseSdpaTreeD256Args = struct {
+    /// Query `[1, HQ, SQ, 256]` bf16 contiguous (`1 <= SQ <= 16`).
+    q: qs.Tensor,
+    /// Persistent history KV `[1, HKV, hist_kv_cap, 256]` bf16 contiguous.
+    k_hist: qs.Tensor,
+    v_hist: qs.Tensor,
+    /// Candidate KV `[1, HKV, cand_kv_cap, 256]` bf16 contiguous (`cand_kv_cap >= SQ`).
+    k_cand: qs.Tensor,
+    v_cand: qs.Tensor,
+    /// Per-node ancestor bitmask `[>= SQ]` uint32 (`0` -> linear causal `0..sq`).
+    anc_masks: qs.Tensor,
+    /// Output `[1, HQ, SQ, 256]` bf16 contiguous.
+    out: qs.Tensor,
+    /// Number of valid history positions in `k_hist`/`v_hist`.
+    kv_pos: u32,
+    /// Attention scale (`1 / sqrt(256)`).
+    scale: f32,
+};
+
+pub fn encodeDenseSdpaTreeD256(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    args: DenseSdpaTreeD256Args,
+) DispatchError!DispatchResult {
+    if (!std.math.isFinite(args.scale)) return error.InvalidShape;
+    if (args.q.dtype != .bfloat16 or args.k_hist.dtype != .bfloat16 or args.v_hist.dtype != .bfloat16 or
+        args.k_cand.dtype != .bfloat16 or args.v_cand.dtype != .bfloat16 or args.out.dtype != .bfloat16 or
+        args.anc_masks.dtype != .uint32)
+    {
+        return error.InvalidDType;
+    }
+    if (!isRowContiguous(args.q) or !isRowContiguous(args.k_hist) or !isRowContiguous(args.v_hist) or
+        !isRowContiguous(args.k_cand) or !isRowContiguous(args.v_cand) or !isRowContiguous(args.out) or
+        !isRowContiguous(args.anc_masks))
+    {
+        return error.InvalidShape;
+    }
+    if (args.q.ndim != 4 or args.k_hist.ndim != 4 or args.v_hist.ndim != 4 or
+        args.k_cand.ndim != 4 or args.v_cand.ndim != 4 or args.out.ndim != 4)
+    {
+        return error.InvalidShape;
+    }
+    if (args.q.shape[0] != 1 or args.k_hist.shape[0] != 1 or args.v_hist.shape[0] != 1 or
+        args.k_cand.shape[0] != 1 or args.v_cand.shape[0] != 1 or args.out.shape[0] != 1)
+    {
+        return error.InvalidShape;
+    }
+    if (args.q.shape[3] != 256 or args.k_hist.shape[3] != 256 or args.v_hist.shape[3] != 256 or
+        args.k_cand.shape[3] != 256 or args.v_cand.shape[3] != 256 or args.out.shape[3] != 256)
+    {
+        return error.InvalidShape;
+    }
+    if (args.q.shape[1] <= 0 or args.q.shape[2] <= 0 or args.q.shape[2] > 16) return error.InvalidShape;
+    if (args.k_hist.shape[1] <= 0 or args.k_hist.shape[1] != args.v_hist.shape[1] or
+        args.k_cand.shape[1] != args.k_hist.shape[1] or args.v_cand.shape[1] != args.k_hist.shape[1])
+    {
+        return error.InvalidShape;
+    }
+    if (args.k_hist.shape[2] != args.v_hist.shape[2] or args.k_cand.shape[2] != args.v_cand.shape[2]) {
+        return error.InvalidShape;
+    }
+    if (args.out.shape[1] != args.q.shape[1] or args.out.shape[2] != args.q.shape[2]) return error.InvalidShape;
+
+    const hq: u32 = @intCast(args.q.shape[1]);
+    const hkv: u32 = @intCast(args.k_hist.shape[1]);
+    const sq_len: u32 = @intCast(args.q.shape[2]);
+    const hist_kv_cap: u32 = @intCast(args.k_hist.shape[2]);
+    const cand_kv_cap: u32 = @intCast(args.k_cand.shape[2]);
+    if ((hq % hkv) != 0 or args.kv_pos > hist_kv_cap or sq_len > cand_kv_cap) return error.InvalidShape;
+    if (args.anc_masks.elemCount() < sq_len) return error.InvalidShape;
+
+    const root = graphs.graph_qwen4_dense_sdpa_tree_d256_bf16.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_dense_sdpa_tree_d256_bf16_metal_fn,
+        .msl_source = fusion_gen.qwen4_dense_sdpa_tree_d256_bf16_metal_msl,
+        .math_mode = fusion_gen.qwen4_dense_sdpa_tree_d256_bf16_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 1024) return error.OccupancyFloorViolated;
+
+    const p: graphs.DenseSdpaTreeD256Params = .{
+        .hq = hq,
+        .hkv = hkv,
+        .sq_len = sq_len,
+        .kv_pos = args.kv_pos,
+        .hist_kv_cap = hist_kv_cap,
+        .cand_kv_cap = cand_kv_cap,
+        .scale_bits = @bitCast(args.scale),
+    };
+    const grid = [3]u32{ sq_len, hq, 1 };
+    const tg = [3]u32{ 1024, 1, 1 };
+    const ticket = comptime bundleTicket(fusion_gen.qwen4_dense_sdpa_tree_d256_bf16_metal_fn);
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(args.q, comptime bufSlot(root, "q"));
+    try enc.setTensorReadOnly(args.k_hist, comptime bufSlot(root, "k_hist"));
+    try enc.setTensorReadOnly(args.v_hist, comptime bufSlot(root, "v_hist"));
+    try enc.setTensorReadOnly(args.k_cand, comptime bufSlot(root, "k_cand"));
+    try enc.setTensorReadOnly(args.v_cand, comptime bufSlot(root, "v_cand"));
+    try enc.setTensorReadOnly(args.anc_masks, comptime bufSlot(root, "anc_masks"));
+    try enc.setTensor(args.out, comptime bufSlot(root, "out"));
+    try enc.setValue(graphs.DenseSdpaTreeD256Params, &p, comptime paramsSlot(root));
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
+test "qwen4_model: encodeDenseSdpaTreeD256 matches sequential M=1 qs.ops.sdpa 0-ULP on linear & branching trees" {
+    var ctx = qs.Context.init(std.testing.allocator) catch return;
+    defer ctx.deinit();
+    var arena = try ctx.createArena(8 * 1024 * 1024);
+    defer arena.deinit();
+
+    const hq: u32 = 16;
+    const hkv: u32 = 2;
+    const sq_len: u32 = 8;
+    const kv_pos: u32 = 67;
+    const hist_cap: u32 = 128;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, 256.0));
+
+    // Branching 8-node tree:
+    //   0 (root) -> 1 -> 2 -> 5
+    //            -> 3 -> 4 -> 7
+    //                 -> 6
+    const anc_branch = [8]u32{
+        0b0000_0001, // node 0: [0]
+        0b0000_0011, // node 1: [0, 1]
+        0b0000_0111, // node 2: [0, 1, 2]
+        0b0000_1001, // node 3: [0, 3]
+        0b0001_1001, // node 4: [0, 3, 4]
+        0b0010_0111, // node 5: [0, 1, 2, 5]
+        0b0100_1001, // node 6: [0, 3, 6]
+        0b1001_1001, // node 7: [0, 3, 4, 7]
+    };
+    const anc_zero_linear = [8]u32{ 0, 0, 0, 0, 0, 0, 0, 0 };
+
+    for ([_][8]u32{ anc_branch, anc_zero_linear }, 0..) |masks, mode_i| {
+        try arena.reset();
+        const q = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(sq_len), 256 }, .bfloat16);
+        const k_hist = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(hist_cap), 256 }, .bfloat16);
+        const v_hist = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(hist_cap), 256 }, .bfloat16);
+        const k_cand = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(sq_len), 256 }, .bfloat16);
+        const v_cand = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(sq_len), 256 }, .bfloat16);
+        const anc_t = try arena.allocTensor(&.{@intCast(sq_len)}, .uint32);
+        const out_tree = try arena.allocTensor(&.{ 1, @intCast(hq), @intCast(sq_len), 256 }, .bfloat16);
+
+        var prng = std.Random.DefaultPrng.init(0x5d9a_7eee ^ @as(u64, mode_i));
+        for ([_]qs.Tensor{ q, k_hist, v_hist, k_cand, v_cand }) |t| {
+            for (t.hostSlice(u16).?) |*dst| {
+                const fv: f32 = (prng.random().float(f32) - 0.5) * 2.0;
+                dst.* = @truncate(@as(u32, @bitCast(fv)) >> 16);
+            }
+        }
+        @memcpy(anc_t.hostSlice(u32).?, &masks);
+        @memset(out_tree.hostSlice(u16).?, 0x3c00);
+
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            _ = try encodeDenseSdpaTreeD256(ctx.dev, &ctx.pipelines, &enc, .{
+                .q = q,
+                .k_hist = k_hist,
+                .v_hist = v_hist,
+                .k_cand = k_cand,
+                .v_cand = v_cand,
+                .anc_masks = anc_t,
+                .out = out_tree,
+                .kv_pos = kv_pos,
+                .scale = scale,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
+        // Reference: for each node `sq`, assemble its exact sequential root..sq KV path and run M=1 `qs.ops.sdpa`.
+        const q_s = q.hostSlice(u16).?;
+        const kh_s = k_hist.hostSlice(u16).?;
+        const vh_s = v_hist.hostSlice(u16).?;
+        const kc_s = k_cand.hostSlice(u16).?;
+        const vc_s = v_cand.hostSlice(u16).?;
+        const out_s = out_tree.hostSlice(u16).?;
+
+        const q_one = try arena.allocTensor(&.{ 1, @intCast(hq), 1, 256 }, .bfloat16);
+        const k_seq = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(kv_pos + sq_len), 256 }, .bfloat16);
+        const v_seq = try arena.allocTensor(&.{ 1, @intCast(hkv), @intCast(kv_pos + sq_len), 256 }, .bfloat16);
+        const o_one = try arena.allocTensor(&.{ 1, @intCast(hq), 1, 256 }, .bfloat16);
+
+        for (0..sq_len) |sq| {
+            const eff_mask: u32 = if (masks[sq] != 0) masks[sq] else ((@as(u32, 1) << @intCast(sq + 1)) - 1);
+            var path: [8]usize = undefined;
+            var path_len: usize = 0;
+            for (0..sq_len) |bit| {
+                if (((eff_mask >> @intCast(bit)) & 1) != 0) {
+                    path[path_len] = bit;
+                    path_len += 1;
+                }
+            }
+            const total_k: usize = kv_pos + path_len;
+            for (0..hq) |h| {
+                const src_off = (h * sq_len + sq) * 256;
+                @memcpy(q_one.hostSlice(u16).?[h * 256 .. (h + 1) * 256], q_s[src_off .. src_off + 256]);
+            }
+            for (0..hkv) |hk| {
+                const h_dst_base = hk * total_k * 256;
+                const h_src_base = hk * hist_cap * 256;
+                @memcpy(k_seq.hostSlice(u16).?[h_dst_base .. h_dst_base + kv_pos * 256], kh_s[h_src_base .. h_src_base + kv_pos * 256]);
+                @memcpy(v_seq.hostSlice(u16).?[h_dst_base .. h_dst_base + kv_pos * 256], vh_s[h_src_base .. h_src_base + kv_pos * 256]);
+                for (0..path_len) |pi| {
+                    const c_idx = path[pi];
+                    const dst_row = h_dst_base + (kv_pos + pi) * 256;
+                    const src_row = (hk * sq_len + c_idx) * 256;
+                    @memcpy(k_seq.hostSlice(u16).?[dst_row .. dst_row + 256], kc_s[src_row .. src_row + 256]);
+                    @memcpy(v_seq.hostSlice(u16).?[dst_row .. dst_row + 256], vc_s[src_row .. src_row + 256]);
+                }
+            }
+            var k_view = try qs.Tensor.initContiguous(k_seq.mtlBuf(), k_seq.byteOffset(), k_seq.hostPtr(), &.{ 1, @intCast(hkv), @intCast(total_k), 256 }, .bfloat16);
+            k_view.owner = k_seq.owner;
+            var v_view = try qs.Tensor.initContiguous(v_seq.mtlBuf(), v_seq.byteOffset(), v_seq.hostPtr(), &.{ 1, @intCast(hkv), @intCast(total_k), 256 }, .bfloat16);
+            v_view.owner = v_seq.owner;
+
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q_one, k_view, v_view, o_one, scale, true, @intCast(total_k - 1), .mlx);
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            for (0..hq) |h| {
+                const got = out_s[(h * sq_len + sq) * 256 .. (h * sq_len + sq + 1) * 256];
+                const exp = o_one.hostSlice(u16).?[h * 256 .. (h + 1) * 256];
+                try std.testing.expectEqualSlices(u16, exp, got);
+            }
+        }
+    }
+}

@@ -2180,6 +2180,20 @@ pub const MetalExecutor = struct {
             self.weights.lm_head_q2 != null;
     }
 
+    /// Caps speculative draft length so a verify batch NEVER straddles the dense<->sparse QSA
+    /// boundary (`total_kv == budget + compress_ratio - 1`, i.e. 2051 for 2048/4).
+    /// - `kv_pos >= dense_max_kv`: every verify row is strictly sparse QSA -> unchanged `max_draft`.
+    /// - `kv_pos < dense_max_kv`: caps draft count to `(dense_max_kv - 1) -| kv_pos` so every
+    ///   verify row stays strictly dense SDPA; at the single boundary position `kv_pos == dense_max_kv - 1`
+    ///   returns `0`, triggering one plain `M=1` dense step before sparse QSA begins at `dense_max_kv`.
+    pub fn clampDraftForQsaBoundary(cfg: config.Config, kv_pos: u32, max_draft: u32) u32 {
+        if (cfg.qsa.budget == 0 or cfg.qsa.compress_ratio == 0) return max_draft;
+        const dense_max_kv: u32 = cfg.qsa.budget + cfg.qsa.compress_ratio - 1;
+        if (kv_pos >= dense_max_kv) return max_draft;
+        const remaining_dense_draft: u32 = (dense_max_kv - 1) -| kv_pos;
+        return @min(max_draft, remaining_dense_draft);
+    }
+
     /// Drafts up to `max_draft` (`1..MAX_DRAFT_TOKENS`) candidate tokens greedily behind the
     /// active drafter interface (MTP first, DFlash2 next); target trunk KV/GDN/QSA/PLE state stays
     /// read-only (Round-0 DFlash2 flushes any deferred prefill append into its own context ring first).
@@ -2193,7 +2207,7 @@ pub const MetalExecutor = struct {
         if (slot >= self.slot_states.len) return error.InvalidSlot;
         const sl = &self.slot_states[slot];
         if (self.weights.mtp == null or sl.mtp == null) return 0;
-        const cap = @min(max_draft, spec_decode.MAX_DRAFT_TOKENS);
+        const cap = clampDraftForQsaBoundary(self.cfg, sl.kv_pos, @min(max_draft, spec_decode.MAX_DRAFT_TOKENS));
         if (cap == 0 or out_draft_tokens.len == 0) return 0;
         if (@as(u64, sl.kv_pos) + 1 + @as(u64, cap) > @as(u64, self.context_window)) {
             const avail = self.context_window -| (sl.kv_pos + 1);
@@ -2258,9 +2272,10 @@ pub const MetalExecutor = struct {
             return .{ .n_draft = 0, .receipt = null };
         }
         const avail_draft: u32 = self.context_window -| (sl.kv_pos + 1);
-        const cap: u32 = @min(
-            max_draft,
-            @min(spec_decode.MAX_DRAFT_TOKENS, @min(@as(u32, @intCast(out_draft_tokens.len)), avail_draft)),
+        const cap: u32 = clampDraftForQsaBoundary(
+            self.cfg,
+            sl.kv_pos,
+            @min(max_draft, @min(spec_decode.MAX_DRAFT_TOKENS, @min(@as(u32, @intCast(out_draft_tokens.len)), avail_draft))),
         );
         if (cap == 0) return .{ .n_draft = 0, .receipt = null };
         const m_verify: u32 = 1 + cap;
@@ -2587,7 +2602,11 @@ pub const MetalExecutor = struct {
         const ds = &self.dflash2_slots[slot];
 
         const avail_draft: u32 = self.context_window -| (sl.kv_pos + 1);
-        const max_draft_clamped: u32 = @min(max_draft, @min(spec_decode.MAX_DRAFT_TOKENS, avail_draft));
+        const max_draft_clamped: u32 = clampDraftForQsaBoundary(
+            self.cfg,
+            sl.kv_pos,
+            @min(max_draft, @min(spec_decode.MAX_DRAFT_TOKENS, avail_draft)),
+        );
         const draft_cap: u32 = @min(max_draft_clamped, dw.config.draftCount());
         if (draft_cap == 0) {
             return spec_tree.SpecTree.fromLinearChain(root_token, &.{}) catch unreachable;
@@ -3290,7 +3309,11 @@ pub const MetalExecutor = struct {
             const ds = &self.dflash2_slots[slot];
             const next_kv_pos: u32 = base_pos + k_commit;
             const avail_next_draft: u32 = self.context_window -| (next_kv_pos + 1);
-            const max_draft_clamped: u32 = @min(nd.max_draft, @min(spec_decode.MAX_DRAFT_TOKENS, avail_next_draft));
+            const max_draft_clamped: u32 = clampDraftForQsaBoundary(
+                self.cfg,
+                next_kv_pos,
+                @min(nd.max_draft, @min(spec_decode.MAX_DRAFT_TOKENS, avail_next_draft)),
+            );
             const draft_cap: u32 = @min(max_draft_clamped, dw.config.draftCount());
             if (draft_cap > 0) {
                 const q_len: u32 = draft_cap + 1;
@@ -4376,6 +4399,24 @@ test "metal_executor: arena residency audit proves empty pre-wire, full wire, an
     try testing.expectEqual(@as(usize, 2), after.rset_slots);
     try testing.expectEqual(@as(u64, a1.capacity() + a2.capacity()), after.wired_bytes);
     try testing.expectEqualStrings("all_wired", after.statusTag());
+}
+
+test "metal_executor: clampDraftForQsaBoundary prevents dense-sparse verify straddling at 2051" {
+    const testing = std.testing;
+    var cfg = std.mem.zeroes(config.Config);
+    cfg.qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 };
+    // Dense max total_kv = 2048 + 4 - 1 = 2051; single boundary step is kv_pos = 2050.
+    try testing.expectEqual(@as(u32, 7), MetalExecutor.clampDraftForQsaBoundary(cfg, 2040, 7));
+    try testing.expectEqual(@as(u32, 7), MetalExecutor.clampDraftForQsaBoundary(cfg, 2043, 7));
+    try testing.expectEqual(@as(u32, 6), MetalExecutor.clampDraftForQsaBoundary(cfg, 2044, 7));
+    try testing.expectEqual(@as(u32, 3), MetalExecutor.clampDraftForQsaBoundary(cfg, 2047, 7));
+    try testing.expectEqual(@as(u32, 1), MetalExecutor.clampDraftForQsaBoundary(cfg, 2049, 7));
+    try testing.expectEqual(@as(u32, 0), MetalExecutor.clampDraftForQsaBoundary(cfg, 2050, 7));
+    try testing.expectEqual(@as(u32, 7), MetalExecutor.clampDraftForQsaBoundary(cfg, 2051, 7));
+    try testing.expectEqual(@as(u32, 7), MetalExecutor.clampDraftForQsaBoundary(cfg, 4096, 7));
+    // Disabled QSA budget leaves draft count untouched.
+    cfg.qsa.budget = 0;
+    try testing.expectEqual(@as(u32, 7), MetalExecutor.clampDraftForQsaBoundary(cfg, 2050, 7));
 }
 
 test "metal_executor: rewindSlotState(new_len=0) performs full reset including GDN states, buf idx, and DFlash2 ring" {
