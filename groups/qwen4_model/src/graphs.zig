@@ -1919,6 +1919,7 @@ pub const node_hint4l_unpack_g16_u64_store: tree.KernelNode = tree.KernelNode.in
 const HINT4L_UNPACK_G16_U64_OPERANDS = [_]c.OperandDecl{
     .{ .name = "total_rows", .spec = .scalar_u32, .required = true },
     .{ .name = "k_dim", .spec = .scalar_u32, .required = true },
+    .{ .name = "grid_blocks", .spec = .scalar_u32, .required = true },
 };
 
 pub const graph_qwen4_hint4l_unpack_g16_u64: tree.Graph = .{
@@ -3650,7 +3651,7 @@ comptime {
     if (@sizeOf(GdnStockParams) != 12) @compileError("GdnStockParams must be 3 u32 words (12 bytes)");
     if (@sizeOf(PleGateSigParams) != 8) @compileError("PleGateSigParams must be 2 words (8 bytes)");
     if (@sizeOf(QkviSplitParams) != 4) @compileError("QkviSplitParams must be 1 u32 word (4 bytes)");
-    if (@sizeOf(Hint4lUnpackG16U64Params) != 8) @compileError("Hint4lUnpackG16U64Params must be 2 u32 words (8 bytes)");
+    if (@sizeOf(Hint4lUnpackG16U64Params) != 12) @compileError("Hint4lUnpackG16U64Params must be 3 u32 words (12 bytes)");
     if (@sizeOf(GpuPrefaultPagesParams) != 4) @compileError("GpuPrefaultPagesParams must be 1 u32 word (4 bytes)");
     if (@sizeOf(QuantBf16ToQ4G64Params) != 4) @compileError("QuantBf16ToQ4G64Params must be 1 u32 word (4 bytes)");
     if (@sizeOf(Q4G64MoeDecodeS1Params) != 16) @compileError("Q4G64MoeDecodeS1Params must be 4 u32 words (16 bytes)");

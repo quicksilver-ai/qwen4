@@ -866,6 +866,8 @@ pub const Hint4lUnpackG16U64Spec = struct {
     q_out: qs.Tensor,
     total_rows: u32,
     k_dim: u32,
+    /// Optional cap on launched threadgroups for persistent grid-stride co-scheduling (`0` = full grid).
+    max_tgs: u32 = 0,
 };
 
 pub fn encodeHint4lUnpackG16U64(
@@ -891,13 +893,15 @@ pub fn encodeHint4lUnpackG16U64(
         .math_mode = fusion_gen.qwen4_hint4l_unpack_g16_u64_metal_math_mode,
     });
     if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
+    const total_chunks16: u64 = rows_u64 * (k_u64 / 16);
+    const chunks_per_tg: u64 = 256 * 32;
+    const total_blocks: u32 = std.math.cast(u32, (total_chunks16 + chunks_per_tg - 1) / chunks_per_tg) orelse return error.InvalidShape;
+    const grid_x: u32 = if (spec.max_tgs > 0) @min(total_blocks, spec.max_tgs) else total_blocks;
     const p: graphs.Hint4lUnpackG16U64Params = .{
         .total_rows = spec.total_rows,
         .k_dim = spec.k_dim,
+        .grid_blocks = grid_x,
     };
-    const total_chunks16: u64 = rows_u64 * (k_u64 / 16);
-    const chunks_per_tg: u64 = 256 * 32;
-    const grid_x: u32 = std.math.cast(u32, (total_chunks16 + chunks_per_tg - 1) / chunks_per_tg) orelse return error.InvalidShape;
     const grid = [3]u32{ grid_x, 1, 1 };
     const tg = [3]u32{ 256, 1, 1 };
     enc.setPipeline(pso);
