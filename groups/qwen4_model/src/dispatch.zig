@@ -1235,6 +1235,8 @@ pub const ArgmaxFiniteF32Stage1Spec = struct {
     part_idx: qs.Tensor,
     /// Monotone non-finite flag `[>= 1]` uint32 (set to `1u` on any NaN / +/-Inf; never cleared).
     nonfinite_flag: qs.Tensor,
+    /// Optional `[>= V]` uint8/bool_ suppression mask (`!= 0` = suppressed, skipped from argmax & finite check).
+    suppress_mask: ?qs.Tensor = null,
 };
 
 pub fn encodeArgmaxFiniteF32Stage1(
@@ -1257,6 +1259,11 @@ pub fn encodeArgmaxFiniteF32Stage1(
     const m_rows: u32 = @intCast(m_i32);
     const vocab: u32 = @intCast(v_i32);
 
+    if (spec.suppress_mask) |sm| {
+        if (sm.dtype != .uint8 and sm.dtype != .bool_) return error.InvalidDType;
+        if (!isRowContiguous(sm) or sm.elemCount() < vocab) return error.InvalidShape;
+    }
+
     const pv_ok = (spec.part_val.ndim == 2 and spec.part_val.shape[0] >= m_i32 and spec.part_val.shape[1] == 64) or
         (spec.part_val.ndim == 1 and spec.part_val.elemCount() >= @as(u64, m_rows) * 64);
     const pi_ok = (spec.part_idx.ndim == 2 and spec.part_idx.shape[0] >= m_i32 and spec.part_idx.shape[1] == 64) or
@@ -1274,11 +1281,13 @@ pub fn encodeArgmaxFiniteF32Stage1(
     const p1: graphs.ArgmaxFiniteF32Stage1Params = .{
         .m_rows = m_rows,
         .vocab = vocab,
+        .has_mask = if (spec.suppress_mask != null) 1 else 0,
     };
     const grid1 = [3]u32{ 64, m_rows, 1 };
     const tg1 = [3]u32{ 256, 1, 1 };
     enc.setPipeline(pso1);
     try enc.setTensorReadOnly(spec.logits, comptime bufSlot(root1, "logits"));
+    try enc.setTensorReadOnly(spec.suppress_mask orelse spec.logits, comptime bufSlot(root1, "mask"));
     try enc.setTensor(spec.part_val, comptime bufSlot(root1, "part_val"));
     try enc.setTensor(spec.part_idx, comptime bufSlot(root1, "part_idx"));
     try enc.setTensor(spec.nonfinite_flag, comptime bufSlot(root1, "nonfinite_flag"));
@@ -1300,6 +1309,8 @@ pub const ArgmaxFiniteF32Spec = struct {
     nonfinite_flag: qs.Tensor,
     /// Element offset into `out_ids` where `row 0..M-1` are written.
     dst_offset: u32 = 0,
+    /// Optional `[>= V]` uint8/bool_ suppression mask (`!= 0` = suppressed).
+    suppress_mask: ?qs.Tensor = null,
 };
 
 pub fn encodeArgmaxFiniteF32(
@@ -1320,6 +1331,7 @@ pub fn encodeArgmaxFiniteF32(
         .part_val = spec.part_val,
         .part_idx = spec.part_idx,
         .nonfinite_flag = spec.nonfinite_flag,
+        .suppress_mask = spec.suppress_mask,
     });
 
     enc.memoryBarrierBuffers();
@@ -1367,6 +1379,8 @@ pub const TopKFiniteF32Spec = struct {
     nonfinite_flag: qs.Tensor,
     /// Requested top-K count (`1..64`).
     k_req: u32,
+    /// Optional `[>= V]` uint8/bool_ suppression mask (`!= 0` = suppressed).
+    suppress_mask: ?qs.Tensor = null,
 };
 
 pub fn encodeTopKFiniteF32(
@@ -1391,6 +1405,10 @@ pub fn encodeTopKFiniteF32(
     if (m_i32 <= 0 or v_i32 <= 0) return error.InvalidShape;
     const m_rows: u32 = @intCast(m_i32);
     const vocab: u32 = @intCast(v_i32);
+    if (spec.suppress_mask) |sm| {
+        if (sm.dtype != .uint8 and sm.dtype != .bool_) return error.InvalidDType;
+        if (!isRowContiguous(sm) or sm.elemCount() < vocab) return error.InvalidShape;
+    }
     const part_need = @as(u64, m_rows) * 64 * @as(u64, spec.k_req);
     const out_need = @as(u64, m_rows) * @as(u64, spec.k_req);
     if (spec.part_val.elemCount() < part_need or spec.part_idx.elemCount() < part_need) return error.InvalidShape;
@@ -1408,11 +1426,13 @@ pub fn encodeTopKFiniteF32(
         .m_rows = m_rows,
         .vocab = vocab,
         .k_req = spec.k_req,
+        .has_mask = if (spec.suppress_mask != null) 1 else 0,
     };
     const grid1 = [3]u32{ 64, m_rows, 1 };
     const tg1 = [3]u32{ 256, 1, 1 };
     enc.setPipeline(pso1);
     try enc.setTensorReadOnly(spec.logits, comptime bufSlot(root1, "logits"));
+    try enc.setTensorReadOnly(spec.suppress_mask orelse spec.logits, comptime bufSlot(root1, "mask"));
     try enc.setTensor(spec.part_val, comptime bufSlot(root1, "part_val"));
     try enc.setTensor(spec.part_idx, comptime bufSlot(root1, "part_idx"));
     try enc.setTensor(spec.nonfinite_flag, comptime bufSlot(root1, "nonfinite_flag"));

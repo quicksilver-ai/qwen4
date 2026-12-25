@@ -32,6 +32,11 @@ struct TopKFiniteF32Stage1Loader {
     static QS_DEVICE QS_FORCEINLINE float loadLogit(QS_CONST_REF(Bindings) b, size_t idx) {
         return reinterpret_cast<const device float*>(b.qs__op_logits)[idx];
     }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE uchar loadMask(QS_CONST_REF(Bindings) b, size_t idx) {
+        return reinterpret_cast<const device uchar*>(b.qs__op_mask)[idx];
+    }
 #endif
 };
 
@@ -177,6 +182,7 @@ struct TopKFiniteF32Stage1Core {
         const uint lane = QS_HW_LANE_ID();
         const uint tid = sgi * 32u + lane;
         const uint vocab = p.qs__op_vocab;
+        const uint has_mask = p.qs__op_has_mask;
         const size_t row_base = size_t(row) * size_t(vocab);
 
         threadgroup float* s_sort_v = reinterpret_cast<threadgroup float*>(smem);
@@ -205,7 +211,7 @@ struct TopKFiniteF32Stage1Core {
             float v = -INFINITY;
             uint elem_i = 0x7FFFFFFFu;
             bool qual = false;
-            if (idx < vocab) {
+            if (idx < vocab && (has_mask == 0u || Loader::loadMask(b, size_t(idx)) == 0u)) {
                 const float raw = Loader::loadLogit(b, row_base + size_t(idx));
                 const uint bits = as_type<uint>(raw);
                 if ((bits & 0x7F800000u) == 0x7F800000u) {

@@ -30,6 +30,11 @@ struct ArgmaxFiniteF32Stage1Loader {
     static QS_DEVICE QS_FORCEINLINE float loadLogit(QS_CONST_REF(Bindings) b, size_t idx) {
         return reinterpret_cast<const device float*>(b.qs__op_logits)[idx];
     }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE uchar loadMask(QS_CONST_REF(Bindings) b, size_t idx) {
+        return reinterpret_cast<const device uchar*>(b.qs__op_mask)[idx];
+    }
 #endif
 };
 
@@ -136,6 +141,7 @@ struct ArgmaxFiniteF32Stage1Core {
         const uint lane = QS_HW_LANE_ID();
         const uint tid = sgi * 32u + lane;
         const uint vocab = p.qs__op_vocab;
+        const uint has_mask = p.qs__op_has_mask;
         const size_t row_base = size_t(row) * size_t(vocab);
 
         float best_v = -INFINITY;
@@ -143,6 +149,7 @@ struct ArgmaxFiniteF32Stage1Core {
         bool bad = false;
 
         for (uint idx = block_x * 256u + tid; idx < vocab; idx += 16384u) {
+            if (has_mask != 0u && Loader::loadMask(b, size_t(idx)) != 0u) continue;
             const float v = Loader::loadLogit(b, row_base + size_t(idx));
             const uint bits = as_type<uint>(v);
             if ((bits & 0x7F800000u) == 0x7F800000u) {

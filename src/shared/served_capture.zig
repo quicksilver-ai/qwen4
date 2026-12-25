@@ -714,7 +714,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .wq_q2 = q2_wq2,
             .ws_q2 = q2_ws2,
             .wb_q2 = q2_wb2,
-            .dummy_mask = q2_mask,
+            .suppress_mask = q2_mask,
             .vocab = q2_vocab,
             .k_dim = q2_k,
         };
@@ -1877,7 +1877,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     .wq_q2 = try df2_arena.allocTensor(&.{ @intCast(cfg.vocab_size), 512 }, .uint8),
                     .ws_q2 = try df2_arena.allocTensor(&.{ @intCast(cfg.vocab_size), 32 }, .float16),
                     .wb_q2 = try df2_arena.allocTensor(&.{ @intCast(cfg.vocab_size), 32 }, .float16),
-                    .dummy_mask = try df2_arena.allocTensor(&.{1}, .uint8),
+                    .suppress_mask = try df2_arena.allocTensor(&.{1}, .uint8),
                     .vocab = cfg.vocab_size,
                     .k_dim = 2048,
                 } else null;

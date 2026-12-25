@@ -2480,6 +2480,7 @@ pub const node_argmax_finite_f32_s1_loader: tree.KernelNode = tree.KernelNode.in
         .output_transform = .none,
         .operands = &.{
             .{ .name = "logits", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "mask", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .col } }, .required = true },
         },
         .needs_context = CTX_COL_ONLY,
         .load_schedule = .default,
@@ -2552,6 +2553,7 @@ const ARGMAX_FINITE_S1_OPERANDS = [_]c.OperandDecl{
     .{ .name = "part_val", .spec = .{ .buffer_wo = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
     .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
     .{ .name = "vocab", .spec = .scalar_u32, .required = true },
+    .{ .name = "has_mask", .spec = .scalar_u32, .required = true },
 };
 
 pub const graph_qwen4_argmax_finite_f32_stage1: tree.Graph = .{
@@ -2733,6 +2735,7 @@ pub const node_topk_finite_f32_s1_loader: tree.KernelNode = tree.KernelNode.init
         .output_transform = .none,
         .operands = &.{
             .{ .name = "logits", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "mask", .spec = .{ .buffer_ro = .{ .value_type = VT_U8, .addr_space = .device_global, .index_domain = .col } }, .required = true },
         },
         .needs_context = CTX_COL_ONLY,
         .load_schedule = .default,
@@ -2806,6 +2809,7 @@ const TOPK_FINITE_S1_OPERANDS = [_]c.OperandDecl{
     .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
     .{ .name = "vocab", .spec = .scalar_u32, .required = true },
     .{ .name = "k_req", .spec = .scalar_u32, .required = true },
+    .{ .name = "has_mask", .spec = .scalar_u32, .required = true },
 };
 
 pub const graph_qwen4_topk_finite_f32_stage1: tree.Graph = .{
@@ -3656,9 +3660,9 @@ comptime {
     if (@sizeOf(QuantBf16ToQ4G64Params) != 4) @compileError("QuantBf16ToQ4G64Params must be 1 u32 word (4 bytes)");
     if (@sizeOf(Q4G64MoeDecodeS1Params) != 16) @compileError("Q4G64MoeDecodeS1Params must be 4 u32 words (16 bytes)");
     if (@sizeOf(Q4G64MoeDecodeS2Params) != 16) @compileError("Q4G64MoeDecodeS2Params must be 4 u32 words (16 bytes)");
-    if (@sizeOf(ArgmaxFiniteF32Stage1Params) != 8) @compileError("ArgmaxFiniteF32Stage1Params must be 2 u32 words (8 bytes)");
+    if (@sizeOf(ArgmaxFiniteF32Stage1Params) != 12) @compileError("ArgmaxFiniteF32Stage1Params must be 3 u32 words (12 bytes)");
     if (@sizeOf(ArgmaxFiniteF32Stage2Params) != 8) @compileError("ArgmaxFiniteF32Stage2Params must be 2 u32 words (8 bytes)");
-    if (@sizeOf(TopKFiniteF32Stage1Params) != 12) @compileError("TopKFiniteF32Stage1Params must be 3 u32 words (12 bytes)");
+    if (@sizeOf(TopKFiniteF32Stage1Params) != 16) @compileError("TopKFiniteF32Stage1Params must be 4 u32 words (16 bytes)");
     if (@sizeOf(TopKFiniteF32Stage2Params) != 8) @compileError("TopKFiniteF32Stage2Params must be 2 u32 words (8 bytes)");
     if (@sizeOf(Hint8MoeDecodeS1Params) != 16) @compileError("Hint8MoeDecodeS1Params must be 4 u32 words (16 bytes)");
     if (@sizeOf(Hint8MoeDecodeS2Params) != 16) @compileError("Hint8MoeDecodeS2Params must be 4 u32 words (16 bytes)");

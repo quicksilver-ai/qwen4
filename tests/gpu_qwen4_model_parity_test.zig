@@ -6288,7 +6288,7 @@ test "qwen4 D2+V1 GPU parity: encodeHint8ToQ2WithPso + encodeQ2LmHeadGreedyArgma
         .wq_q2 = wq_q2,
         .ws_q2 = ws_q2,
         .wb_q2 = wb_q2,
-        .dummy_mask = dummy_mask,
+        .suppress_mask = dummy_mask,
         .vocab = vocab,
         .k_dim = k_dim,
     };
@@ -6823,7 +6823,7 @@ test "qwen4 DFlash2 Step 1 zero-MLX GPU E2E: encodeAppendContext (incl. wrap) + 
             .wq_q2 = lm_q2_wq,
             .ws_q2 = lm_q2_ws,
             .wb_q2 = lm_q2_wb,
-            .dummy_mask = lm_q2_mask,
+            .suppress_mask = lm_q2_mask,
             .vocab = @intCast(vocab),
             .k_dim = @intCast(h),
         },
@@ -7020,6 +7020,64 @@ test "qwen4 DFlash2 Step 1 zero-MLX GPU E2E: encodeAppendContext (incl. wrap) + 
         "[qwen4 DFlash2 Step 1 GPU E2E] PASS (ring wrap + splits={d} + Q4-G64 + DynConv + Q2 LM-head, 2x bit-exact, rt_jit=0): draft_ids={any}\n",
         .{ attn_plan.splits, first_ids },
     );
+
+    // Red-first wiring check for DFlash2 non-Q2 full-vocab fallback (`drafter_dflash2.zig:encodeDraftBlock`):
+    // mask all previously drafted tokens `first_ids[1..8]` + padding tail `[1900..vocab)` via `setSuppressMask`.
+    {
+        var df2_mask_bool: [2048]bool = @splat(false);
+        for (1..8) |di| {
+            const tid: usize = @intCast(first_ids[di]);
+            if (tid < df2_mask_bool.len) df2_mask_bool[tid] = true;
+        }
+        for (1900..2048) |pi| df2_mask_bool[pi] = true;
+        const sm_gpu = try w_arena.allocTensor(&.{vocab}, .uint8);
+        var tw_no_q2 = trunk_weights;
+        tw_no_q2.lm_head_q2 = null;
+        tw_no_q2.suppress_mask_gpu = sm_gpu;
+        tw_no_q2.setSuppressMask(&df2_mask_bool, null);
+        try std.testing.expect(tw_no_q2.has_suppress_mask);
+        try std.testing.expect(tw_no_q2.suppressMaskGpuOpt() != null);
+
+        try sc_arena.reset();
+        const q_pos = try sc_arena.allocTensor(&.{1}, .int32);
+        q_pos.hostSlice(i32).?[0] = @intCast(slot.absLen());
+        const meta_t = try sc_arena.allocTensor(&.{5}, .int32);
+        for (0..5) |mi| meta_t.hostSlice(i32).?[mi] = attn_plan.meta[mi];
+        const draft_ids = try sc_arena.allocTensor(&.{8}, .int32);
+        draft_ids.hostSlice(i32).?[0] = 42;
+        for (1..8) |di| draft_ids.hostSlice(i32).?[di] = 777;
+        const nf = try sc_arena.allocTensor(&.{1}, .uint32);
+        nf.hostSlice(u32).?[0] = 0;
+
+        var sc_cur = qwen4.drafter_dflash2.ScratchCursor.fromArena(&sc_arena);
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        try qwen4.drafter_dflash2.encodeDraftBlock(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            &sc_cur,
+            q_pos,
+            meta_t,
+            attn_plan,
+            &tw_no_q2,
+            &df2_w_q4,
+            trunk_cfg,
+            &slot,
+            draft_ids,
+            8,
+            nf,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+        try std.testing.expectEqual(@as(u32, 0), nf.hostSlice(u32).?[0]);
+        for (1..8) |di| {
+            const got_id = draft_ids.hostSlice(i32).?[di];
+            try std.testing.expect(got_id >= 0 and got_id < vocab);
+            try std.testing.expect(!df2_mask_bool[@intCast(got_id)]);
+        }
+    }
 }
 
 test "gpu parity: GDN s62_m62 ConvQkNorm + DecayBetaLinear + Stock matches served plugin 0-ULP (BF16 & F32 state + 65536/65536 BF16 sigmoid)" {
@@ -8273,7 +8331,7 @@ test "qwen4 DFlash2 candidate_selector + expandBestFirstTree GPU E2E (2x bit-exa
             .wq_q2 = lm_q2_wq,
             .ws_q2 = lm_q2_ws,
             .wb_q2 = lm_q2_wb,
-            .dummy_mask = lm_q2_mask,
+            .suppress_mask = lm_q2_mask,
             .vocab = @intCast(vocab),
             .k_dim = @intCast(h),
         },
@@ -10165,4 +10223,704 @@ test "qwen4-1m: tiled QSA score+select bit-exact vs untiled on NAX INT8 and BF16
         }
     }
     std.debug.print("[qsa-1m-tiled-loops] PASS (M=192 & M=150, 64-row forced tiling 0-ULP bit-exact vs untiled on NAX INT8 and BF16 fallback)\n", .{});
+}
+
+test "qwen4 #19 GPU red-first suppress mask: Q2 greedy, Q2 Top-K, full-vocab Argmax/TopK, padding tail TGs, and host mask union" {
+    const alloc = std.testing.allocator;
+    var ctx = qs.Context.init(alloc) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    try qwen4.metal_executor.registerServedMetallib(ctx.dev);
+
+    const q2m = @import("turbonax_nax_int8").q2_lm_head;
+    const suppress = qwen4.suppress;
+
+    // Small invented vocabulary: V = 2048, K = 2048.
+    //   defined_vocab = 1900 -> padding rows [1900..2047] (148 rows -> tail TGs 100% masked for BOTH BN=64 & BN=128!).
+    //   reserved special = 513, media placeholder = 1024, host constrained-out = 777, jointly allowed = 88 & 17.
+    const vocab: u32 = 2048;
+    const k_dim: u32 = 2048;
+    const defined_vocab: usize = 1900;
+    const tok_reserved: u32 = 513;
+    const tok_media: u32 = 1024;
+    const tok_pad: u32 = 2040;
+    const tok_host_forbid: u32 = 777;
+    const tok_valid_1: u32 = 88;
+    const tok_valid_2: u32 = 17;
+
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    const wq = try arena.allocTensor(&.{ @intCast(vocab), @intCast(k_dim) }, .int8);
+    const ws = try arena.allocTensor(&.{ @intCast(k_dim / 256), @intCast(vocab) }, .float32);
+    const wq_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(k_dim / 4) }, .uint8);
+    const ws_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(k_dim / 64) }, .float16);
+    const wb_q2 = try arena.allocTensor(&.{ @intCast(vocab), @intCast(k_dim / 64) }, .float16);
+    const mask_gpu = try arena.allocTensor(&.{@intCast(vocab)}, .uint8);
+    const n_tgs_gemv = q2m.numTgsForGemv(vocab);
+    const n_tgs_nax = q2m.numTgsForNaxSmallM(vocab);
+    const ov_mask_gemv = try arena.allocTensor(&.{@intCast(n_tgs_gemv * 4)}, .uint8);
+    const ov_mask_nax = try arena.allocTensor(&.{@intCast(n_tgs_nax * 4)}, .uint8);
+
+    const x_all = try arena.allocTensor(&.{ 4, @intCast(k_dim) }, .bfloat16);
+    const x_rot_f32 = try arena.allocTensor(&.{ 4, @intCast(k_dim) }, .float32);
+    const x_rot_f16 = try arena.allocTensor(&.{ 4, @intCast(k_dim) }, .float16);
+    const out_v = try arena.allocTensor(&.{ 4, @intCast(n_tgs_nax), 4 }, .float32);
+    const out_i = try arena.allocTensor(&.{ 4, @intCast(n_tgs_nax), 4 }, .int32);
+    const out_max = try arena.allocTensor(&.{ 4, @intCast(n_tgs_nax) }, .float32);
+    const out_sum = try arena.allocTensor(&.{ 4, @intCast(n_tgs_nax) }, .float32);
+    const top_lps = try arena.allocTensor(&.{ 4, 8 }, .float32);
+    const dst_ids = try arena.allocTensor(&.{ 4, 8 }, .int32);
+    const am_part_val = try arena.allocTensor(&.{ 4, 64 }, .float32);
+    const am_part_idx = try arena.allocTensor(&.{ 4, 64 }, .int32);
+    const part_val = try arena.allocTensor(&.{ 4, 64 * 8 }, .float32);
+    const part_idx = try arena.allocTensor(&.{ 4, 64 * 8 }, .int32);
+    const nf_flag = try arena.allocTensor(&.{1}, .uint32);
+
+    // Deterministic weights + rotated activations.
+    var prng = std.Random.DefaultPrng.init(0x19_f17e_0019);
+    const rnd = prng.random();
+    for (wq.hostSlice(i8).?) |*v| v.* = @intCast(rnd.intRangeAtMost(i32, -8, 8));
+    for (ws.hostSlice(f32).?) |*v| v.* = 0.01;
+    for (x_all.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((rnd.float(f32) - 0.5) * 0.5);
+
+    {
+        var cb0 = try ctx.beginCommandBuffer(false);
+        var enc0 = try cb0.beginCompute();
+        _ = try @import("turbonax_quant").encodeHint8Rot(ctx.dev, &ctx.pipelines, &enc0, .{
+            .x = x_all,
+            .x_rot = x_rot_f32,
+        });
+        enc0.end();
+        _ = try cb0.commitAndWait();
+
+        // Plant strict descending scores along rotated direction of row 0..3:
+        //   row 0,2: reserved (513) > padding (2040) > host_forbid (777) > valid_1 (88) > valid_2 (17)
+        //   row 1,3: padding (2040) > media (1024) > host_forbid (777) > valid_2 (17) > valid_1 (88)
+        const xr = x_rot_f32.hostSlice(f32).?;
+        const wqs = wq.hostSlice(i8).?;
+        // Make all 4 rows share row 0's sign pattern so every row ranks cleanly.
+        for (1..4) |r| {
+            @memcpy(x_all.hostSlice(u16).?[r * k_dim .. (r + 1) * k_dim], x_all.hostSlice(u16).?[0..k_dim]);
+        }
+        const plantRow = struct {
+            fn set(w: []i8, dir: []const f32, tok: u32, mag: i8, kd: usize) void {
+                for (0..kd) |k| {
+                    w[@as(usize, tok) * kd + k] = if (dir[k] >= 0.0) mag else -mag;
+                }
+            }
+        }.set;
+        const dir0 = xr[0..k_dim];
+        plantRow(wqs, dir0, tok_reserved, 120, k_dim);
+        plantRow(wqs, dir0, tok_pad, 108, k_dim);
+        plantRow(wqs, dir0, tok_media, 96, k_dim);
+        plantRow(wqs, dir0, tok_host_forbid, 84, k_dim);
+        plantRow(wqs, dir0, tok_valid_1, 64, k_dim);
+        plantRow(wqs, dir0, tok_valid_2, 48, k_dim);
+    }
+
+    // Quantize HINT8 -> Q2-G64 once on GPU.
+    {
+        const pso_q = try ctx.pipelines.getOrCompileBundle(ctx.dev, q2m.hint8_to_q2_bundle);
+        var cbq = try ctx.beginCommandBuffer(false);
+        var encq = try cbq.beginCompute();
+        try q2m.encodeHint8ToQ2WithPso(&encq, pso_q, .{ .n_rows = vocab, .k_dim = k_dim }, wq, ws, wq_q2, ws_q2, wb_q2);
+        encq.end();
+        _ = try cbq.commitAndWait();
+    }
+
+    // Build model mask (reserved + media + padding rows 1900..2047) AND host constrained-output mask (forbids 777).
+    var model_mask_bool: [vocab]bool = undefined;
+    const reserved = [_]u32{ tok_reserved, tok_media };
+    suppress.fillSuppressMask(&model_mask_bool, &reserved, defined_vocab);
+    var host_mask_u8: [vocab]u8 = @splat(0);
+    host_mask_u8[tok_host_forbid] = 1;
+
+    const h8_lm = @FieldType(qwen4.model_weights.LinearTensor, "hint8"){ .w_q = wq, .w_s = ws };
+
+    // ── A. Q2 LM-Head Greedy (M=1 GEMV & M=4 NAX) + Q2 LM-Head Top-K (DFlash2 selector) ──
+    const q2_unmasked: qwen4.model_weights.LmHeadQ2 = .{
+        .wq_q2 = wq_q2,
+        .ws_q2 = ws_q2,
+        .wb_q2 = wb_q2,
+        .suppress_mask = mask_gpu,
+        .has_suppress_mask = false,
+        .out_v_mask_gemv = ov_mask_gemv,
+        .out_v_mask_nax = ov_mask_nax,
+        .vocab = vocab,
+        .k_dim = k_dim,
+    };
+
+    // Helper to populate combined GPU mask + Q2 out_v masks.
+    const stageMask = struct {
+        fn run(m_gpu: qs.Tensor, ovg: qs.Tensor, ovn: qs.Tensor, mm: ?[]const bool, hm: ?[]const u8) void {
+            const ms = m_gpu.hostSlice(u8).?;
+            suppress.combineMasksU8(ms, mm, hm);
+            suppress.fillQ2OutVMask(ovg.hostSlice(u8).?, ms, vocab, 128);
+            suppress.fillQ2OutVMask(ovn.hostSlice(u8).?, ms, vocab, 64);
+        }
+    }.run;
+
+    for ([_]u32{ 1, 4 }) |m| {
+        const mi: i32 = @intCast(m);
+        var xv = try qs.Tensor.initContiguous(x_all.mtlBuf(), x_all.byteOffset(), x_all.hostPtr(), &.{ mi, @intCast(k_dim) }, .bfloat16);
+        xv.owner = x_all.owner;
+        var dst_greedy = try qs.Tensor.initContiguous(dst_ids.mtlBuf(), dst_ids.byteOffset(), dst_ids.hostPtr(), &.{mi}, .int32);
+        dst_greedy.owner = dst_ids.owner;
+        var dst_topk_i = try qs.Tensor.initContiguous(dst_ids.mtlBuf(), dst_ids.byteOffset(), dst_ids.hostPtr(), &.{ mi, 8 }, .int32);
+        dst_topk_i.owner = dst_ids.owner;
+        var dst_topk_lp = try qs.Tensor.initContiguous(top_lps.mtlBuf(), top_lps.byteOffset(), top_lps.hostPtr(), &.{ mi, 8 }, .float32);
+        dst_topk_lp.owner = top_lps.owner;
+        const q2_sc: qwen4.routes.forward_dataflow.Q2LmHeadScratch = .{
+            .x_rot_f16 = x_rot_f16,
+            .out_v = out_v,
+            .out_i = out_i,
+            .out_max = out_max,
+            .out_sum = out_sum,
+            .top_lps = top_lps,
+            .part_val = am_part_val,
+            .part_idx = am_part_idx,
+        };
+
+        // 1. Red-first unmasked: reserved token 513 wins greedy & appears first in top-K.
+        @memset(mask_gpu.hostSlice(u8).?, 0);
+        nf_flag.hostSlice(u32).?[0] = 0;
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginComputeConcurrent();
+            try qwen4.routes.forward_dataflow.encodeQ2LmHeadGreedyArgmax(ctx.dev, &ctx.pipelines, &enc, xv, h8_lm, q2_unmasked, dst_greedy, nf_flag, q2_sc);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try std.testing.expectEqual(@as(u32, 0), nf_flag.hostSlice(u32).?[0]);
+        for (0..m) |r| try std.testing.expectEqual(@as(i32, @intCast(tok_reserved)), dst_ids.hostSlice(i32).?[r]);
+
+        // 2. Model mask ONLY: reserved (513), padding (2040), media (1024) blocked -> host_forbid (777) wins!
+        //    Tail TGs are 100% masked padding rows -> nonfinite_flag MUST stay 0!
+        stageMask(mask_gpu, ov_mask_gemv, ov_mask_nax, &model_mask_bool, null);
+        var q2_masked = q2_unmasked;
+        q2_masked.has_suppress_mask = true;
+        nf_flag.hostSlice(u32).?[0] = 0;
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginComputeConcurrent();
+            try qwen4.routes.forward_dataflow.encodeQ2LmHeadGreedyArgmax(ctx.dev, &ctx.pipelines, &enc, xv, h8_lm, q2_masked, dst_greedy, nf_flag, q2_sc);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try std.testing.expectEqual(@as(u32, 0), nf_flag.hostSlice(u32).?[0]);
+        for (0..m) |r| try std.testing.expectEqual(@as(i32, @intCast(tok_host_forbid)), dst_ids.hostSlice(i32).?[r]);
+
+        // 3. Combined (model || host): reserved, padding, media, AND host-forbid (777) ALL blocked -> valid_1 (88) wins!
+        stageMask(mask_gpu, ov_mask_gemv, ov_mask_nax, &model_mask_bool, &host_mask_u8);
+        nf_flag.hostSlice(u32).?[0] = 0;
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginComputeConcurrent();
+            try qwen4.routes.forward_dataflow.encodeQ2LmHeadGreedyArgmax(ctx.dev, &ctx.pipelines, &enc, xv, h8_lm, q2_masked, dst_greedy, nf_flag, q2_sc);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try std.testing.expectEqual(@as(u32, 0), nf_flag.hostSlice(u32).?[0]);
+        for (0..m) |r| try std.testing.expectEqual(@as(i32, @intCast(tok_valid_1)), dst_ids.hostSlice(i32).?[r]);
+
+        // 4. Q2 LM-Head Top-K (DFlash2 selector path): top-8 candidates MUST contain valid_1 (88), valid_2 (17),
+        //    and ZERO masked tokens (neither model-masked nor host-masked)!
+        nf_flag.hostSlice(u32).?[0] = 0;
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginComputeConcurrent();
+            try qwen4.routes.forward_dataflow.encodeQ2LmHeadTopK(ctx.dev, &ctx.pipelines, &enc, xv, h8_lm, q2_masked, 8, dst_topk_i, dst_topk_lp, nf_flag, q2_sc);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try std.testing.expectEqual(@as(u32, 0), nf_flag.hostSlice(u32).?[0]);
+        const ms_u8 = mask_gpu.hostSlice(u8).?;
+        for (0..m) |r| {
+            const row_ids = dst_ids.hostSlice(i32).?[r * 8 .. (r + 1) * 8];
+            try std.testing.expectEqual(@as(i32, @intCast(tok_valid_1)), row_ids[0]);
+            try std.testing.expectEqual(@as(i32, @intCast(tok_valid_2)), row_ids[1]);
+            for (row_ids) |cid| {
+                try std.testing.expect(cid >= 0 and cid < @as(i32, @intCast(vocab)));
+                try std.testing.expectEqual(@as(u8, 0), ms_u8[@intCast(cid)]);
+            }
+        }
+
+        // 5. NaN injection under active mask MUST still trip nonfinite_flag == 1!
+        const xs = x_all.hostSlice(u16).?;
+        const saved_x = xs[(m - 1) * k_dim + 3];
+        xs[(m - 1) * k_dim + 3] = 0x7FC0;
+        defer xs[(m - 1) * k_dim + 3] = saved_x;
+        nf_flag.hostSlice(u32).?[0] = 0;
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginComputeConcurrent();
+            try qwen4.routes.forward_dataflow.encodeQ2LmHeadGreedyArgmax(ctx.dev, &ctx.pipelines, &enc, xv, h8_lm, q2_masked, dst_greedy, nf_flag, q2_sc);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try std.testing.expectEqual(@as(u32, 1), nf_flag.hostSlice(u32).?[0]);
+    }
+
+    // ── B. Full-Vocabulary GPU Fallback: encodeArgmaxFiniteF32 & encodeTopKFiniteF32 ──
+    const f32_logits = try arena.allocTensor(&.{ 2, @intCast(vocab) }, .float32);
+    const f32_out_ids = try arena.allocTensor(&.{2}, .int32);
+    const tk_out_val = try arena.allocTensor(&.{ 2, 8 }, .float32);
+    const tk_out_idx = try arena.allocTensor(&.{ 2, 8 }, .int32);
+    const lp = f32_logits.hostSlice(f32).?;
+    @memset(lp, -10.0);
+    for (0..2) |r| {
+        const row = lp[r * vocab .. (r + 1) * vocab];
+        row[tok_reserved] = 100.0;
+        row[tok_pad] = 99.0;
+        row[tok_media] = 98.0;
+        row[tok_host_forbid] = 97.0;
+        row[tok_valid_1] = 12.0;
+        row[tok_valid_2] = 11.0;
+    }
+
+    // Red-first unmasked full-vocab GPU argmax & top-K select reserved token 513.
+    nf_flag.hostSlice(u32).?[0] = 0;
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginComputeConcurrent();
+        _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(ctx.dev, &ctx.pipelines, &enc, .{
+            .logits = f32_logits,
+            .part_val = am_part_val,
+            .part_idx = am_part_idx,
+            .out_ids = f32_out_ids,
+            .nonfinite_flag = nf_flag,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    try std.testing.expectEqual(@as(i32, @intCast(tok_reserved)), f32_out_ids.hostSlice(i32).?[0]);
+
+    // Combined (model || host) masked full-vocab GPU argmax & top-K select valid_1 (88) & valid_2 (17)
+    // and ZERO masked tokens appear anywhere in top-8; raw `f32_logits` stays untouched!
+    stageMask(mask_gpu, ov_mask_gemv, ov_mask_nax, &model_mask_bool, &host_mask_u8);
+    nf_flag.hostSlice(u32).?[0] = 0;
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginComputeConcurrent();
+        _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(ctx.dev, &ctx.pipelines, &enc, .{
+            .logits = f32_logits,
+            .part_val = am_part_val,
+            .part_idx = am_part_idx,
+            .out_ids = f32_out_ids,
+            .nonfinite_flag = nf_flag,
+            .suppress_mask = mask_gpu,
+        });
+        enc.memoryBarrierBuffers();
+        _ = try qwen4_model.dispatch.encodeTopKFiniteF32(ctx.dev, &ctx.pipelines, &enc, .{
+            .logits = f32_logits,
+            .part_val = part_val,
+            .part_idx = part_idx,
+            .out_val = tk_out_val,
+            .out_idx = tk_out_idx,
+            .nonfinite_flag = nf_flag,
+            .k_req = 8,
+            .suppress_mask = mask_gpu,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    try std.testing.expectEqual(@as(u32, 0), nf_flag.hostSlice(u32).?[0]);
+    const ms_u8 = mask_gpu.hostSlice(u8).?;
+    for (0..2) |r| {
+        try std.testing.expectEqual(@as(i32, @intCast(tok_valid_1)), f32_out_ids.hostSlice(i32).?[r]);
+        const row_tk = tk_out_idx.hostSlice(i32).?[r * 8 .. (r + 1) * 8];
+        try std.testing.expectEqual(@as(i32, @intCast(tok_valid_1)), row_tk[0]);
+        try std.testing.expectEqual(@as(i32, @intCast(tok_valid_2)), row_tk[1]);
+        for (row_tk) |cid| try std.testing.expectEqual(@as(u8, 0), ms_u8[@intCast(cid)]);
+        // Raw logits buffer MUST NOT be mutated!
+        try std.testing.expectEqual(@as(f32, 100.0), lp[r * vocab + tok_reserved]);
+    }
+    std.debug.print("[qwen4 #19 GPU suppress mask] PASS: Q2 greedy (M=1,4) + Q2 TopK + full-vocab Argmax/TopK + padding TGs + host union + NaN guard\n", .{});
+}
+
+test "qwen4 #19 GPU E2E wiring: vtable/qs_engine_v1/MetalExecutor.initWithSuppressMask suppress reserved & padding tokens on every served path" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+
+    var probe_ctx = qs.Context.init(alloc) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    const ok_nax = probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax();
+    probe_ctx.deinit();
+    if (!ok_nax) return error.SkipZigTest;
+
+    var prev_depth_buf: [64:0]u8 = @splat(0);
+    const has_prev_depth = if (std.c.getenv("MLX_SERVE_QWEN4_MTP_DEPTH")) |p| blk_d: {
+        const s = std.mem.sliceTo(p, 0);
+        const n = @min(s.len, prev_depth_buf.len);
+        @memcpy(prev_depth_buf[0..n], s[0..n]);
+        prev_depth_buf[n] = 0;
+        break :blk_d true;
+    } else false;
+    defer {
+        if (has_prev_depth) {
+            _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", &prev_depth_buf, 1);
+        } else {
+            _ = unsetenv("MLX_SERVE_QWEN4_MTP_DEPTH");
+        }
+    }
+    var prev_q2_buf: [64:0]u8 = @splat(0);
+    const has_prev_q2 = if (std.c.getenv("MLX_SERVE_QWEN4_Q2_LM_HEAD")) |p| blk_q2: {
+        const s = std.mem.sliceTo(p, 0);
+        const n = @min(s.len, prev_q2_buf.len);
+        @memcpy(prev_q2_buf[0..n], s[0..n]);
+        prev_q2_buf[n] = 0;
+        break :blk_q2 true;
+    } else false;
+    defer {
+        if (has_prev_q2) {
+            _ = setenv("MLX_SERVE_QWEN4_Q2_LM_HEAD", &prev_q2_buf, 1);
+        } else {
+            _ = unsetenv("MLX_SERVE_QWEN4_Q2_LM_HEAD");
+        }
+    }
+    _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "2", 1);
+    _ = setenv("MLX_SERVE_QWEN4_Q2_LM_HEAD", "1", 1);
+
+    const dir = "/tmp/qwen4_test_suppress_wiring_e2e";
+    defer cwd.deleteTree(io, dir) catch {};
+
+    const VOCAB: usize = 2048;
+    const DEFINED_VOCAB: usize = 1900; // 148 padding rows [1900..2047] (100% masked tail TGs)
+    const cfg_json = try writeVerifyReady2LayerMtpPack(alloc, io, dir, VOCAB, true, 0x8000);
+    defer alloc.free(cfg_json);
+    const cfg = try qwen4.config.parseConfigJson(alloc, cfg_json);
+
+    const prompt = [_]u32{ 13, 110, 207, 401 };
+    const safe_root: u32 = 42;
+    const tree_toks = [_]u32{ safe_root, 55, 66 };
+    const tree_parents = [_]i16{ -1, 0, 1 };
+    const verify_tree = try qwen4.spec_tree.SpecTree.fromNodes(&tree_toks, &tree_parents);
+
+    // 1. Red-first unmasked baseline: record the exact raw winners produced by EVERY served path
+    //    when no suppression mask is present.
+    var raw_winners: [16]u32 = @splat(0);
+    var n_raw: usize = 0;
+    const addWinner = struct {
+        fn add(arr: *[16]u32, cnt: *usize, tok: u32) void {
+            if (tok >= VOCAB) return;
+            for (arr[0..cnt.*]) |x| if (x == tok) return;
+            if (cnt.* < arr.len) {
+                arr[cnt.*] = tok;
+                cnt.* += 1;
+            }
+        }
+    }.add;
+
+    var raw_pf: u32 = 0;
+    {
+        var exec_raw = try qwen4.metal_executor.MetalExecutor.init(
+            alloc,
+            dir,
+            cfg,
+            .hint8,
+            256,
+            64,
+            1,
+            2 * 1024 * 1024 * 1024,
+            null,
+        );
+        defer exec_raw.deinit();
+        try std.testing.expect(!exec_raw.weights.has_suppress_mask);
+
+        var tel: qwen4.call_telemetry.CallTelemetry = .{};
+        exec_raw.resetSlotState(0);
+        _ = try exec_raw.runForwardStep(0, &prompt, .prefill, true, null, &tel);
+        raw_pf = argmaxF32Slice(@as([*]const f32, @ptrCast(@alignCast(exec_raw.logitsRowPtr(0, 0).?)))[0..VOCAB]);
+        addWinner(&raw_winners, &n_raw, raw_pf);
+
+        // Unmasked verifySpeculativeTree (Q2 ON + Q2 OFF) and verifySpeculativeTreeTopK.
+        var am_q2: [3]u32 = @splat(0);
+        _ = try exec_raw.verifySpeculativeTree(0, &verify_tree, &am_q2, null, &tel);
+        addWinner(&raw_winners, &n_raw, am_q2[0]);
+
+        var tk_v: [3 * 8]f32 = undefined;
+        var tk_i: [3 * 8]i32 = undefined;
+        _ = try exec_raw.verifySpeculativeTreeTopK(0, &verify_tree, 8, &tk_v, &tk_i, null, &tel);
+        addWinner(&raw_winners, &n_raw, @intCast(tk_i[0]));
+
+        // Unmasked runGreedySpeculativeRound (Q2 ON + Q2 OFF).
+        var dr_q2: [2]u32 = @splat(0);
+        var vr_q2: [3]u32 = @splat(0);
+        _ = try exec_raw.runGreedySpeculativeRound(0, safe_root, 2, &dr_q2, &vr_q2, null, &tel);
+        addWinner(&raw_winners, &n_raw, dr_q2[0]);
+        addWinner(&raw_winners, &n_raw, vr_q2[0]);
+
+        const saved_q2 = exec_raw.weights.lm_head_q2;
+        exec_raw.weights.lm_head_q2 = null;
+        var am_full: [3]u32 = @splat(0);
+        _ = try exec_raw.verifySpeculativeTree(0, &verify_tree, &am_full, null, &tel);
+        addWinner(&raw_winners, &n_raw, am_full[0]);
+        var dr_full: [2]u32 = @splat(0);
+        var vr_full: [3]u32 = @splat(0);
+        _ = try exec_raw.runGreedySpeculativeRound(0, safe_root, 2, &dr_full, &vr_full, null, &tel);
+        addWinner(&raw_winners, &n_raw, dr_full[0]);
+        addWinner(&raw_winners, &n_raw, vr_full[0]);
+        exec_raw.weights.lm_head_q2 = saved_q2;
+
+        // Unmasked runDecodeStepTopK.
+        var dtk_v: [8]f32 = undefined;
+        var dtk_i: [8]i32 = undefined;
+        _ = try exec_raw.runDecodeStepTopK(0, safe_root, 8, &dtk_v, &dtk_i, null, &tel);
+        addWinner(&raw_winners, &n_raw, @intCast(dtk_i[0]));
+    }
+    try std.testing.expect(n_raw > 0);
+
+    // 2. Write an invented tokenizer.json + chat_template.jinja into `dir` marking every recorded
+    //    raw winner (< DEFINED_VOCAB) as an unused `"special": true` token and [DEFINED_VOCAB..VOCAB)
+    //    as padding rows. Pick exempt EOS/template IDs disjoint from `raw_winners`.
+    var eos_id: u32 = 10;
+    while (std.mem.indexOfScalar(u32, raw_winners[0..n_raw], eos_id) != null) eos_id += 1;
+    var tpl_id: u32 = eos_id + 1;
+    while (std.mem.indexOfScalar(u32, raw_winners[0..n_raw], tpl_id) != null) tpl_id += 1;
+
+    var tok_buf: std.ArrayList(u8) = .empty;
+    defer tok_buf.deinit(alloc);
+    try tok_buf.appendSlice(alloc, "{\"model\":{\"vocab\":{\"base_0\":0,\"last_def\":");
+    var nbuf: [32]u8 = undefined;
+    try tok_buf.appendSlice(alloc, try std.fmt.bufPrint(&nbuf, "{d}", .{DEFINED_VOCAB - 1}));
+    try tok_buf.appendSlice(alloc, "}},\"added_tokens\":[");
+    try tok_buf.appendSlice(alloc, try std.fmt.bufPrint(&nbuf, "{{\"id\":{d},", .{eos_id}));
+    try tok_buf.appendSlice(alloc, "\"content\":\"<|stop|>\",\"special\":true},");
+    try tok_buf.appendSlice(alloc, try std.fmt.bufPrint(&nbuf, "{{\"id\":{d},", .{tpl_id}));
+    try tok_buf.appendSlice(alloc, "\"content\":\"<|turn|>\",\"special\":true}");
+    for (raw_winners[0..n_raw], 0..) |wid, wi| {
+        if (wid >= DEFINED_VOCAB) continue;
+        var entry_buf: [96]u8 = undefined;
+        const entry = try std.fmt.bufPrint(&entry_buf, ",{{\"id\":{d},\"content\":\"<|unused_{d}|>\",\"special\":true}}", .{ wid, wi });
+        try tok_buf.appendSlice(alloc, entry);
+    }
+    try tok_buf.appendSlice(alloc, "]}");
+
+    const tok_path = try std.fs.path.join(alloc, &.{ dir, "tokenizer.json" });
+    defer alloc.free(tok_path);
+    const tpl_path = try std.fs.path.join(alloc, &.{ dir, "chat_template.jinja" });
+    defer alloc.free(tpl_path);
+    const tc_path = try std.fs.path.join(alloc, &.{ dir, "tokenizer_config.json" });
+    defer alloc.free(tc_path);
+    try cwd.writeFile(io, .{ .sub_path = tok_path, .data = tok_buf.items });
+    try cwd.writeFile(io, .{ .sub_path = tpl_path, .data = "<|turn|>hello<|stop|>" });
+    try cwd.writeFile(io, .{ .sub_path = tc_path, .data = "{\"eos_token\":\"<|stop|>\"}" });
+
+    // 3. Open through `loadVtableV3().open` -> proves `Engine.openFromDir` -> `vtable.modelSuppressMask`
+    //    -> `MetalExecutor.initWithSuppressMask` wiring.
+    const vt = qwen4.vtable.loadVtableV3();
+    var dummy_ctx: u8 = 0;
+    const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = noopLog, .wake = noopWake };
+    const open_req: qwen4.vtable.Open = .{
+        .model_dir = qwen4.vtable.Str.of(dir),
+        .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+        .config_json = qwen4.vtable.Str.of(cfg_json),
+        .context = 256,
+        .max_concurrent = 1,
+        .memory_budget = 2 * 1024 * 1024 * 1024,
+        .settings_json = .{},
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\"}"),
+        .host = &host,
+    };
+    var minfo: qwen4.vtable.QsModelInfo = .{};
+    var mv: qwen4.vtable.Verdict = .{};
+    const mh = vt.open.?(&open_req, &minfo, &mv) orelse return error.TestUnexpectedResult;
+    defer vt.close.?(mh);
+    try std.testing.expect(mv.isOk());
+    const v_mask = qwen4.vtable.modelSuppressMask(mh) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(VOCAB, v_mask.len);
+    try std.testing.expect(!v_mask[eos_id]);
+    try std.testing.expect(!v_mask[tpl_id]);
+    for (raw_winners[0..n_raw]) |wid| try std.testing.expect(v_mask[wid]);
+    for (DEFINED_VOCAB..VOCAB) |pi| try std.testing.expect(v_mask[pi]);
+
+    // 4. Open through `MetalExecutor.initWithSuppressMask` directly and verify EVERY GPU output path!
+    {
+        var eng_dir = try qwen4.engine.Engine.openFromDir(alloc, .{
+            .model_dir = dir,
+            .options_json = "{\"route\":\"hint8\"}",
+            .context_window = 256,
+            .max_concurrent = 1,
+            .memory_budget_bytes = 2 * 1024 * 1024 * 1024,
+        });
+        defer eng_dir.close();
+        const host_mask = eng_dir.suppress_mask orelse return error.TestUnexpectedResult;
+
+        var exec = try qwen4.metal_executor.MetalExecutor.initWithSuppressMask(
+            alloc,
+            dir,
+            eng_dir.cfg,
+            .hint8,
+            256,
+            64,
+            1,
+            2 * 1024 * 1024 * 1024,
+            null,
+            host_mask,
+        );
+        defer exec.deinit();
+
+        // Exact GPU mask + Q2 mask wiring assertions.
+        try std.testing.expect(exec.weights.has_suppress_mask);
+        try std.testing.expect(exec.weights.suppressMaskGpuOpt() != null);
+        try std.testing.expect(exec.weights.lm_head_q2 != null);
+        try std.testing.expect(exec.weights.lm_head_q2.?.has_suppress_mask);
+        const gpu_mask_s = exec.weights.suppress_mask_gpu.?.hostSlice(u8).?;
+        for (0..VOCAB) |i| {
+            try std.testing.expectEqual(@as(u8, if (host_mask[i]) 1 else 0), gpu_mask_s[i]);
+        }
+
+        var tel: qwen4.call_telemetry.CallTelemetry = .{};
+        exec.resetSlotState(0);
+        _ = try exec.runForwardStep(0, &prompt, .prefill, true, null, &tel);
+        // Raw logits MUST still have the suppressed raw_pf at the top (red-first proof!).
+        const raw_top_after = argmaxF32Slice(@as([*]const f32, @ptrCast(@alignCast(exec.logitsRowPtr(0, 0).?)))[0..VOCAB]);
+        try std.testing.expectEqual(raw_pf, raw_top_after);
+        try std.testing.expect(host_mask[raw_top_after]);
+
+        // 4a. Q2 greedy verifySpeculativeTree -> zero suppressed tokens.
+        var am_q2: [3]u32 = @splat(0);
+        _ = try exec.verifySpeculativeTree(0, &verify_tree, &am_q2, null, &tel);
+        for (am_q2) |tid| try std.testing.expect(!host_mask[tid]);
+
+        // 4b. verifySpeculativeTreeTopK (`metal_executor.zig:2896`) -> zero suppressed tokens across all 3*8 slots.
+        var tk_v: [3 * 8]f32 = undefined;
+        var tk_i: [3 * 8]i32 = undefined;
+        _ = try exec.verifySpeculativeTreeTopK(0, &verify_tree, 8, &tk_v, &tk_i, null, &tel);
+        for (tk_i) |tid| {
+            try std.testing.expect(tid >= 0 and tid < @as(i32, @intCast(VOCAB)));
+            try std.testing.expect(!host_mask[@intCast(tid)]);
+        }
+
+        // 4c. Q2 runGreedySpeculativeRound (MTP draft + verify) -> zero suppressed draft or verify tokens.
+        var dr_q2: [2]u32 = @splat(0);
+        var vr_q2: [3]u32 = @splat(0);
+        _ = try exec.runGreedySpeculativeRound(0, safe_root, 2, &dr_q2, &vr_q2, null, &tel);
+        for (dr_q2) |tid| try std.testing.expect(!host_mask[tid]);
+        for (vr_q2) |tid| try std.testing.expect(!host_mask[tid]);
+
+        // 4d. Non-Q2 full-vocab fallback for verifySpeculativeTree (`metal_executor.zig:2906`) AND
+        //     runGreedySpeculativeRound (`drafter_mtp.zig:1185` + `metal_executor.zig:2501`).
+        const saved_q2 = exec.weights.lm_head_q2;
+        exec.weights.lm_head_q2 = null;
+        var am_full: [3]u32 = @splat(0);
+        _ = try exec.verifySpeculativeTree(0, &verify_tree, &am_full, null, &tel);
+        for (am_full) |tid| try std.testing.expect(!host_mask[tid]);
+
+        var dr_full: [2]u32 = @splat(0);
+        var vr_full: [3]u32 = @splat(0);
+        _ = try exec.runGreedySpeculativeRound(0, safe_root, 2, &dr_full, &vr_full, null, &tel);
+        for (dr_full) |tid| try std.testing.expect(!host_mask[tid]);
+        for (vr_full) |tid| try std.testing.expect(!host_mask[tid]);
+        exec.weights.lm_head_q2 = saved_q2;
+
+        // 4e. runDecodeStepTopK (`forward_dataflow.zig:7129`) -> zero suppressed top-K tokens.
+        var dtk_v: [8]f32 = undefined;
+        var dtk_i: [8]i32 = undefined;
+        _ = try exec.runDecodeStepTopK(0, safe_root, 8, &dtk_v, &dtk_i, null, &tel);
+        for (dtk_i) |tid| {
+            try std.testing.expect(tid >= 0 and tid < @as(i32, @intCast(VOCAB)));
+            try std.testing.expect(!host_mask[@intCast(tid)]);
+        }
+    }
+
+    // 5. Full `qs_engine_plugin_init_v2` E2E serving wiring (`engine_entry.zig` + `vtable.zig`):
+    //    plain greedy, plain GPU Top-K sampled, AND speculative greedy MUST NEVER emit suppressed tokens!
+    {
+        const eng_vt = qwen4.engine_entry.loadEngineV2();
+        var e_info: qwen4.engine_entry.Info = .{};
+        var e_v: qwen4.engine_entry.Verdict = .{};
+        const eh = eng_vt.open.?(&open_req, &e_info, &e_v) orelse return error.TestUnexpectedResult;
+        defer eng_vt.close.?(eh);
+        try std.testing.expect(e_v.isOk());
+
+        const SyncCol = struct {
+            mu: std.Io.Mutex = .init,
+            cond: std.Io.Condition = .init,
+            done: bool = false,
+            reason: qwen4.engine_entry.Reason = .failed,
+            toks: [16]u32 = @splat(0),
+            len: usize = 0,
+            fn onEvent(ctx_ptr: *anyopaque, _: u64, ev: *const qwen4.engine_entry.Event) callconv(.c) qwen4.engine_entry.Action {
+                const st: *@This() = @ptrCast(@alignCast(ctx_ptr));
+                const t_io = std.Io.Threaded.global_single_threaded.io();
+                st.mu.lockUncancelable(t_io);
+                defer st.mu.unlock(t_io);
+                switch (ev.kind) {
+                    .tokens => {
+                        for (ev.tokensSlice()) |tk| {
+                            if (st.len < st.toks.len) {
+                                st.toks[st.len] = tk;
+                                st.len += 1;
+                            }
+                        }
+                    },
+                    .finished => {
+                        st.done = true;
+                        st.reason = ev.reason;
+                        st.cond.broadcast(t_io);
+                    },
+                    else => {},
+                }
+                return .go;
+            }
+        };
+
+        // 5a. Plain greedy (`sampleNextToken` wiring).
+        var c_greedy: SyncCol = .{};
+        const r_greedy: qwen4.engine_entry.Request = .{
+            .prompt = qwen4.vtable.Span(u32).of(&prompt),
+            .max_tokens = 4,
+            .no_drafts = true,
+            .sampling = .{ .temperature = 0.0, .seed = 7, .seeded = true },
+        };
+        try std.testing.expect(eng_vt.submit.?(eh, 1, &r_greedy, .{ .ctx = @ptrCast(&c_greedy), .event = SyncCol.onEvent }).isOk());
+        c_greedy.mu.lockUncancelable(io);
+        while (!c_greedy.done) c_greedy.cond.waitUncancelable(io, &c_greedy.mu);
+        c_greedy.mu.unlock(io);
+        try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c_greedy.reason);
+        try std.testing.expectEqual(@as(usize, 4), c_greedy.len);
+        try std.testing.expect(c_greedy.toks[0] != raw_pf);
+        for (c_greedy.toks[0..c_greedy.len]) |tk| try std.testing.expect(!v_mask[tk]);
+
+        // 5b. Plain GPU Top-K sampled (`decodeStepTopK` + `sampleNextTokenTopKWithMasks` wiring).
+        var c_topk: SyncCol = .{};
+        const r_topk: qwen4.engine_entry.Request = .{
+            .prompt = qwen4.vtable.Span(u32).of(&prompt),
+            .max_tokens = 4,
+            .no_drafts = true,
+            .sampling = .{ .temperature = 1.0, .top_k = 8, .seed = 42, .seeded = true },
+        };
+        try std.testing.expect(eng_vt.submit.?(eh, 2, &r_topk, .{ .ctx = @ptrCast(&c_topk), .event = SyncCol.onEvent }).isOk());
+        c_topk.mu.lockUncancelable(io);
+        while (!c_topk.done) c_topk.cond.waitUncancelable(io, &c_topk.mu);
+        c_topk.mu.unlock(io);
+        try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c_topk.reason);
+        try std.testing.expectEqual(@as(usize, 4), c_topk.len);
+        for (c_topk.toks[0..c_topk.len]) |tk| try std.testing.expect(!v_mask[tk]);
+
+        // 5c. Speculative greedy (`runGreedySpeculativeRound` Q2 MTP draft+verify): exact match vs plain greedy & 0 suppressed!
+        var c_spec: SyncCol = .{};
+        const r_spec: qwen4.engine_entry.Request = .{
+            .prompt = qwen4.vtable.Span(u32).of(&prompt),
+            .max_tokens = 4,
+            .no_drafts = false,
+            .sampling = .{ .temperature = 0.0, .seed = 7, .seeded = true },
+        };
+        try std.testing.expect(eng_vt.submit.?(eh, 3, &r_spec, .{ .ctx = @ptrCast(&c_spec), .event = SyncCol.onEvent }).isOk());
+        c_spec.mu.lockUncancelable(io);
+        while (!c_spec.done) c_spec.cond.waitUncancelable(io, &c_spec.mu);
+        c_spec.mu.unlock(io);
+        try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c_spec.reason);
+        try std.testing.expectEqualSlices(u32, c_greedy.toks[0..4], c_spec.toks[0..4]);
+    }
+
+    std.debug.print("[qwen4 #19 E2E wiring] PASS: vtable v3 + engine v2 + MetalExecutor.initWithSuppressMask (Q2/full/TopK/MTP) all suppress {d} planted raw winners + 148 padding rows\n", .{n_raw});
 }
