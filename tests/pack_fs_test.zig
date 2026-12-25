@@ -183,6 +183,21 @@ test "#45: an unreadable file is refused, not treated as missing" {
     try testing.expectError(error.WeightsUnreadable, qwen4.gguf_weights.probeGgufWeights(a, f.model_dir));
 }
 
+test "#45: a link whose target is gone is refused, not treated as missing" {
+    for ([_][]const u8{ "model.safetensors", "model.safetensors.index.json" }) |name| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        const link = try std.fs.path.join(a, &.{ "model", name });
+        defer a.free(link);
+        try f.tmp.dir.symLink(io, "../blobs/gone", link, .{});
+        var pack = try pack_fs.ModelPack.open(a, f.model_dir);
+        defer pack.deinit();
+        try testing.expectError(error.NotRegular, pack.exists(name));
+        try testing.expectError(error.NotRegular, pack.readOptional(a, name, 64));
+        try testing.expectError(error.WeightsUnreadable, loader.probeSafetensorsWeights(a, f.model_dir));
+    }
+}
+
 const RAW_FILE_CALLS = [_][]const u8{
     "Dir.cwd()",
     "openFile(",
@@ -194,6 +209,11 @@ const RAW_FILE_CALLS = [_][]const u8{
     "std.c.open",
     "std.posix.open",
     "std.c.fopen",
+    "std.os.linux.open",
+    "extern \"c\" fn open",
+    "statFile(",
+    "fstatat",
+    "@cImport",
     "@import(\"fsopen\")",
 };
 
@@ -206,6 +226,13 @@ fn findRawFileCall(source: []const u8) ?[]const u8 {
 
 test "only src/shared/pack_fs.zig opens files" {
     try testing.expect(findRawFileCall("const f = std.Io.Dir.cwd().openFile(io, p, .{});") != null);
+    for ([_][]const u8{
+        "_ = try dir.statFile(io, p, .{});",
+        "_ = std.c.fstatat(fd, p, &st, 0);",
+        "extern \"c\" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;",
+        "const fd = std.os.linux.open(p, .{}, 0);",
+        "const c = @cImport(@cInclude(\"stdio.h\"));",
+    }) |line| try testing.expect(findRawFileCall(line) != null);
     try testing.expect(findRawFileCall("var shard = try idx.openShard(0);") == null);
 
     var src = try std.Io.Dir.cwd().openDir(io, "src", .{ .iterate = true });

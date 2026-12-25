@@ -72,17 +72,29 @@ pub const ModelPack = struct {
         const file = fsopen.openFile(self.allocator, self.dir.fd, name, .{
             .source = .entry,
             .max_bytes = std.math.maxInt(usize),
-        }) catch |err| return report(self.path, name, err);
+        }) catch |err| {
+            if (err == error.NotFound) try self.refuseDanglingLink(name);
+            return report(self.path, name, err);
+        };
         return .{ .file = file, .dir_path = self.path, .name = name };
     }
 
-    /// Returns null only if the file does not exist. The caller owns the bytes.
+    /// Returns null only if there is no such name. The caller owns the bytes.
     pub fn readOptional(self: *const ModelPack, allocator: Allocator, name: []const u8, max_bytes: usize) Error!?[]u8 {
-        return fsopen.readOptional(allocator, self.dir.fd, name, .{ .source = .entry, .max_bytes = max_bytes }) catch |err|
+        const bytes = fsopen.readOptional(allocator, self.dir.fd, name, .{ .source = .entry, .max_bytes = max_bytes }) catch |err|
             return report(self.path, name, err);
+        if (bytes == null) try self.refuseDanglingLink(name);
+        return bytes;
     }
 
-    /// False only if the file does not exist. Opens the file, so an unreadable one is an error.
+    /// Call when `name` was not found. A link whose target is gone is a broken pack, not a missing file.
+    fn refuseDanglingLink(self: *const ModelPack, name: []const u8) Error!void {
+        const link = fsopen.statAnyOptional(self.allocator, self.dir.fd, name, .{ .source = .entry, .max_bytes = 0 }) catch |err|
+            return report(self.path, name, err);
+        if (link != null) return report(self.path, name, error.NotRegular);
+    }
+
+    /// False only if there is no such name. Opens the file, so an unreadable one is an error.
     pub fn exists(self: *const ModelPack, name: []const u8) Error!bool {
         var shard = self.openShard(name) catch |err| switch (err) {
             error.NotFound => return false,
