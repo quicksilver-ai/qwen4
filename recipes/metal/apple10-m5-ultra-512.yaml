@@ -17,3 +17,4 @@ serve:
   max_concurrent: 1
   engine_options:
     prefill_chunk: 18432
+    draft_model: ../Qwen4-35B-A3B-Dflash2

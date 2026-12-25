@@ -16,3 +16,4 @@ serve:
   engine_options:
     route: hint8
     prefill_chunk: 18432
+    draft_model: ../Qwen4-35B-A3B-Dflash2
