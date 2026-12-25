@@ -883,6 +883,34 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .sg_logit = moe_sg,
             .y_out = h8m_y2,
         });
+        // Capture M=1..8 dedup + inline-shared HINT8 MoE decode Stage 1 + Stage 2 KGDAGs.
+        const h8d_sgu_w = try pf_arena.allocTensor(&.{ 512, 256 }, .int8);
+        const h8d_sgu_s = try pf_arena.allocTensor(&.{ 1, 512 }, .float32);
+        const h8d_sdn_w = try pf_arena.allocTensor(&.{ 256, 256 }, .int8);
+        const h8d_sdn_s = try pf_arena.allocTensor(&.{ 1, 256 }, .float32);
+        const h8d_y1 = try pf_arena.allocTensor(&.{ 3, 512 }, .bfloat16);
+        const h8d_act = try pf_arena.allocTensor(&.{ 3, 256 }, .bfloat16);
+        _ = try qwen4_model.dispatch.encodeHint8MoeDecodeS1DedupShared(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_rot = h8m_x,
+            .w_q = h8m_gu_w,
+            .w_s = h8m_gu_s,
+            .inds = moe_inds,
+            .w_sgu = h8d_sgu_w,
+            .ws_sgu = h8d_sgu_s,
+            .y_out = h8d_y1,
+        });
+        enc.memoryBarrierBuffers();
+        _ = try qwen4_model.dispatch.encodeHint8MoeDecodeS2DedupInlineShared(ctx.dev, &ctx.pipelines, &enc, .{
+            .act_rot = h8d_act,
+            .w_q = h8m_dn_w,
+            .w_s = h8m_dn_s,
+            .inds = moe_inds,
+            .scores = moe_scores,
+            .w_sdn = h8d_sdn_w,
+            .ws_sdn = h8d_sdn_s,
+            .sg_logit = moe_sg,
+            .y_out = h8m_y2,
+        });
         const am_logits = try pf_arena.allocTensor(&.{ 1, 256 }, .float32);
         const am_pv = try pf_arena.allocTensor(&.{ 1, 64 }, .float32);
         const am_pi = try pf_arena.allocTensor(&.{ 1, 64 }, .int32);

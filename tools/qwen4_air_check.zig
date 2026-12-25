@@ -73,9 +73,11 @@ const EXPECTED_SHADERS = [_]ShaderSpec{
     // Two-stage deterministic F32 Top-K (K <= 64) + non-finite detector (2 graphs)
     .{ .graph_id = "qwen4_topk_finite_f32_stage1" },
     .{ .graph_id = "qwen4_topk_finite_f32_stage2" },
-    // M=1 HINT8 MoE decode Stage 1 + Stage 2 sum+shared (2 graphs)
+    // Small-M HINT8 MoE decode Stage 1 + Stage 2 sum+shared + dedup/inline-shared (4 graphs)
     .{ .graph_id = "qwen4_hint8_moe_decode_s1" },
     .{ .graph_id = "qwen4_hint8_moe_decode_s2_wsum_shared" },
+    .{ .graph_id = "qwen4_hint8_moe_decode_s1_dedup_shared" },
+    .{ .graph_id = "qwen4_hint8_moe_decode_s2_dedup_inline_shared" },
     // Speculative-tree commit gather KGDAGs (2 graphs)
     .{ .graph_id = "qwen4_row_gather_bf16" },
     .{ .graph_id = "qwen4_kv_path_gather_append_bf16" },

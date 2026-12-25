@@ -3214,6 +3214,219 @@ pub const graph_qwen4_hint8_moe_decode_s2_wsum_shared: tree.Graph = .{
     },
 };
 
+pub const node_hint8_moe_s1_dedup_shared_loader: tree.KernelNode = tree.KernelNode.init(
+    "hint8_moe_s1_dedup_shared_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "x_rot", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "w_s", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+            .{ .name = "inds", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+            .{ .name = "w_sgu", .spec = .{ .buffer_ro = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "ws_sgu", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "Hint8MoeS1DedupSharedLoader",
+        .cpp_header = "qwen4_model/hint8_moe_decode.qkh.hpp",
+    },
+    makeRefFn("hint8_moe_s1_dedup_shared_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const HINT8_MOE_S1_DEDUP_SHARED_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "w_q", .spec = .{ .buffer_ro = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+    .{ .name = "e_dim", .spec = .scalar_u32, .required = true },
+    .{ .name = "n_dim", .spec = .scalar_u32, .required = true },
+    .{ .name = "k_dim", .spec = .scalar_u32, .required = true },
+    .{ .name = "topk", .spec = .scalar_u32, .required = true },
+    .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
+};
+
+pub const graph_qwen4_hint8_moe_decode_s1_dedup_shared: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_hint8_moe_decode_s1_dedup_shared",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &HINT8_MOE_S1_DEDUP_SHARED_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "Hint8MoeDecodeS1Core",
+                .cpp_header = "qwen4_model/hint8_moe_decode.qkh.hpp",
+            },
+            CONSTRAINTS_8,
+            0,
+            makeRefFn("hint8_moe_decode_s1_dedup_shared_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_hint8_moe_s1_dedup_shared_loader, .store = &node_hint8_moe_s1_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
+pub const node_hint8_moe_s2_dedup_inline_shared_loader: tree.KernelNode = tree.KernelNode.init(
+    "hint8_moe_s2_dedup_inline_shared_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "act_rot", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "w_s", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+            .{ .name = "inds", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+            .{ .name = "scores", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+            .{ .name = "w_sdn", .spec = .{ .buffer_ro = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "ws_sdn", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .group } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "Hint8MoeS2DedupInlineSharedLoader",
+        .cpp_header = "qwen4_model/hint8_moe_decode.qkh.hpp",
+    },
+    makeRefFn("hint8_moe_s2_dedup_inline_shared_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_hint8_moe_s2_inline_shared_store: tree.KernelNode = tree.KernelNode.init(
+    "hint8_moe_s2_inline_shared_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "sg_logit", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "y_out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "Hint8MoeS2InlineSharedStore",
+        .cpp_header = "qwen4_model/hint8_moe_decode.qkh.hpp",
+    },
+    makeRefFn("hint8_moe_s2_inline_shared_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const HINT8_MOE_S2_DEDUP_INLINE_SHARED_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "w_q", .spec = .{ .buffer_ro = .{ .value_type = VT_I8, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+    .{ .name = "e_dim", .spec = .scalar_u32, .required = true },
+    .{ .name = "h_dim", .spec = .scalar_u32, .required = true },
+    .{ .name = "i_dim", .spec = .scalar_u32, .required = true },
+    .{ .name = "topk", .spec = .scalar_u32, .required = true },
+    .{ .name = "m_rows", .spec = .scalar_u32, .required = true },
+};
+
+pub const graph_qwen4_hint8_moe_decode_s2_dedup_inline_shared: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_hint8_moe_decode_s2_dedup_inline_shared",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &HINT8_MOE_S2_DEDUP_INLINE_SHARED_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "Hint8MoeDecodeS2WsumSharedCore",
+                .cpp_header = "qwen4_model/hint8_moe_decode.qkh.hpp",
+            },
+            CONSTRAINTS_10,
+            2464, // tg_inds[64] + tg_scores[64] + u_exp[64] + u_off[65](pad 272) + u_pair[64] + u_cnt(16) + tg_slot_dot[4][64] + tg_sh_dot[4][8]
+            makeRefFn("hint8_moe_decode_s2_dedup_inline_shared_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_hint8_moe_s2_dedup_inline_shared_loader, .store = &node_hint8_moe_s2_inline_shared_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_10,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_10,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
 // ── 14. Speculative-Tree Commit Gather KGDAGs (2 graphs) ───────────────────
 
 pub const node_indexed_row_bf16_loader: tree.KernelNode = tree.KernelNode.init(
@@ -3703,6 +3916,8 @@ pub const TopKFiniteF32Stage1Params = params.HostParamsType(graph_qwen4_topk_fin
 pub const TopKFiniteF32Stage2Params = params.HostParamsType(graph_qwen4_topk_finite_f32_stage2.single);
 pub const Hint8MoeDecodeS1Params = params.HostParamsType(graph_qwen4_hint8_moe_decode_s1.single);
 pub const Hint8MoeDecodeS2Params = params.HostParamsType(graph_qwen4_hint8_moe_decode_s2_wsum_shared.single);
+pub const Hint8MoeDecodeS1DedupSharedParams = params.HostParamsType(graph_qwen4_hint8_moe_decode_s1_dedup_shared.single);
+pub const Hint8MoeDecodeS2DedupInlineSharedParams = params.HostParamsType(graph_qwen4_hint8_moe_decode_s2_dedup_inline_shared.single);
 pub const RowGatherBf16Params = params.HostParamsType(graph_qwen4_row_gather_bf16.single);
 pub const KvPathGatherAppendParams = params.HostParamsType(graph_qwen4_kv_path_gather_append_bf16.single);
 pub const QsaPoolKPrepParams = params.HostParamsType(graph_qwen4_qsa_pool_k_prep_bf16.single);
@@ -3747,6 +3962,8 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_topk_finite_f32_stage2, .math_mode = "precise" },
     .{ .graph = graph_qwen4_hint8_moe_decode_s1 },
     .{ .graph = graph_qwen4_hint8_moe_decode_s2_wsum_shared },
+    .{ .graph = graph_qwen4_hint8_moe_decode_s1_dedup_shared },
+    .{ .graph = graph_qwen4_hint8_moe_decode_s2_dedup_inline_shared },
     .{ .graph = graph_qwen4_row_gather_bf16 },
     .{ .graph = graph_qwen4_kv_path_gather_append_bf16 },
     .{ .graph = graph_qwen4_qsa_pool_k_prep_bf16, .math_mode = "mlx_safe" },
@@ -3779,6 +3996,8 @@ comptime {
     if (@sizeOf(TopKFiniteF32Stage2Params) != 8) @compileError("TopKFiniteF32Stage2Params must be 2 u32 words (8 bytes)");
     if (@sizeOf(Hint8MoeDecodeS1Params) != 16) @compileError("Hint8MoeDecodeS1Params must be 4 u32 words (16 bytes)");
     if (@sizeOf(Hint8MoeDecodeS2Params) != 16) @compileError("Hint8MoeDecodeS2Params must be 4 u32 words (16 bytes)");
+    if (@sizeOf(Hint8MoeDecodeS1DedupSharedParams) != 20) @compileError("Hint8MoeDecodeS1DedupSharedParams must be 5 u32 words (20 bytes)");
+    if (@sizeOf(Hint8MoeDecodeS2DedupInlineSharedParams) != 20) @compileError("Hint8MoeDecodeS2DedupInlineSharedParams must be 5 u32 words (20 bytes)");
     if (@sizeOf(RowGatherBf16Params) != 8) @compileError("RowGatherBf16Params must be 2 u32 words (8 bytes)");
     if (@sizeOf(KvPathGatherAppendParams) != 28) @compileError("KvPathGatherAppendParams must be 7 u32 words (28 bytes)");
     if (@sizeOf(QsaPoolKPrepParams) != 28) @compileError("QsaPoolKPrepParams must be 7 u32 words (28 bytes)");

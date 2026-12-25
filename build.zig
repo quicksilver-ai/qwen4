@@ -603,10 +603,34 @@ pub fn build(b: *std.Build) void {
     run_oq4e_gdn_attn_lm.setCwd(b.path("."));
     gpu_step.dependOn(&run_oq4e_gdn_attn_lm.step);
 
+    const hint8_moe_dedup_test = b.addTest(.{
+        .name = "qwen4-gpu-hint8-moe-dedup-parity-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_hint8_moe_dedup_parity_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+                .{ .name = "qwen4_model", .module = qwen4_model_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_hint8_moe_dedup = b.addRunArtifact(hint8_moe_dedup_test);
+    run_hint8_moe_dedup.setCwd(b.path("."));
+    gpu_step.dependOn(&run_hint8_moe_dedup.step);
+    const gpu_hint8_moe_dedup_compile_step = b.step("gpu-hint8-moe-dedup-compile", "Compile-check HINT8 MoE dedup+inline-shared GPU parity test without touching GPU");
+    gpu_hint8_moe_dedup_compile_step.dependOn(&b.addInstallArtifact(hint8_moe_dedup_test, .{}).step);
+    const gpu_hint8_moe_dedup_parity_step = b.step("gpu-hint8-moe-dedup-parity", "Run live GPU 0-ULP parity + contract tests for HINT8 MoE dedup+inline-shared KGDAGs");
+    gpu_hint8_moe_dedup_parity_step.dependOn(&run_hint8_moe_dedup.step);
+
     const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
     gpu_compile_step.dependOn(&b.addInstallArtifact(gpu_parity_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_decode_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_gdn_attn_lm_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(hint8_moe_dedup_test, .{}).step);
 
     // ── Standalone Paired ABBA Microbenchmark: QsaPoolKPrepCore vs 6-op chain ─
     const pool_k_bench_exe = b.addExecutable(.{
