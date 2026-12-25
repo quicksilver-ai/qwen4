@@ -14,6 +14,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const qwen4 = @import("qwen4");
+const turbonax_qsa = @import("turbonax_qsa");
 const turbonax_quant = @import("turbonax_quant");
 
 fn fillBf16(dst: []u16, seed: u64, scale: f32) void {
@@ -463,6 +464,9 @@ test "qwen4 #114+#86: dense & sparse QSA (all 4 tail residues) linear & branchin
     const kvk = try alloc.alloc(qs.Tensor, 1);
     const kvv = try alloc.alloc(qs.Tensor, 1);
     const qkp = try alloc.alloc(qs.Tensor, 1);
+    const qkpq = try alloc.alloc(qs.Tensor, 1);
+    const qkps = try alloc.alloc(qs.Tensor, 1);
+    const qkpql = try alloc.alloc(u32, 1);
     const qkt = try alloc.alloc(qs.Tensor, 1);
     const qtl = try alloc.alloc(u32, 1);
     const qnb = try alloc.alloc(u32, 1);
@@ -472,6 +476,9 @@ test "qwen4 #114+#86: dense & sparse QSA (all 4 tail residues) linear & branchin
     kvk[0] = try state_arena.allocTensor(&.{ 1, 2, @intCast(ctx_win), 256 }, .bfloat16);
     kvv[0] = try state_arena.allocTensor(&.{ 1, 2, @intCast(ctx_win), 256 }, .bfloat16);
     qkp[0] = try state_arena.allocTensor(&.{ @intCast(ctx_win / 4), 128 }, .bfloat16);
+    qkpq[0] = try state_arena.allocTensor(&.{ @intCast(ctx_win / 4), 128 }, .int8);
+    qkps[0] = try state_arena.allocTensor(&.{@intCast(ctx_win / 4)}, .float32);
+    qkpql[0] = 0;
     qkt[0] = try state_arena.allocTensor(&.{ 4, 128 }, .bfloat16);
     qtl[0] = 0;
     qnb[0] = 0;
@@ -493,6 +500,9 @@ test "qwen4 #114+#86: dense & sparse QSA (all 4 tail residues) linear & branchin
         .kv_k_caches = kvk,
         .kv_v_caches = kvv,
         .qsa_k_pools = qkp,
+        .qsa_k_pool_q = qkpq,
+        .qsa_k_pool_s = qkps,
+        .qsa_k_pool_q_len = qkpql,
         .qsa_k_raw_tails = qkt,
         .qsa_k_tail_lens = qtl,
         .qsa_nb_cached = qnb,
@@ -545,7 +555,7 @@ test "qwen4 #114+#86: dense & sparse QSA (all 4 tail residues) linear & branchin
     };
     defer exec.deinit();
 
-    var prompt_buf: [2104]u32 = undefined;
+    var prompt_buf: [2204]u32 = undefined;
     for (&prompt_buf, 0..) |*t, i| t.* = @intCast((i * 31 + 11) % 512);
 
     // 1. Linear verify M=2..8 vs sequential M=1: strict 0-ULP on dense (67) AND sparse QSA (all 4 tail residues 2100..2103).
@@ -713,7 +723,84 @@ test "qwen4 #114+#86: dense & sparse QSA (all 4 tail residues) linear & branchin
     }
     try std.testing.expectEqualSlices(u32, &plain_out, &spec_out);
 
+    // 4. Multi-chunk sparse prefill (2100 + 100 tokens -> chunk 1 quantizes 0..525, chunk 2
+    //    incrementally quantizes ONLY 525..550 in persistent `qsa_k_pool_{q,s}`) matches full
+    //    transient re-quantization (`qsa_k_pool_q = &.{}`) over the exact same chunks at 0-ULP!
+    {
+        const p2201 = prompt_buf[0..2201];
+        var tel_inc: qwen4.call_telemetry.CallTelemetry = .{};
+        exec.resetSlotState(0);
+        try std.testing.expectEqual(@as(u32, 0), exec.slot_states[0].qsa_k_pool_q_len[0]);
+        exec.prefill_chunk = 2100;
+        _ = try exec.runForwardStep(0, p2201, .prefill, true, &ple_nh, &tel_inc);
+        try std.testing.expectEqual(@as(u32, 2200 / 4), exec.slot_states[0].qsa_k_pool_q_len[0]);
+        var inc_logits: [512]f32 = undefined;
+        @memcpy(&inc_logits, @as([*]const f32, @ptrCast(@alignCast(exec.logitsRowPtr(0, 0).?)))[0..512]);
+
+        // Disable persistent pool_q slices temporarily to force full transient 0..550 re-quantization.
+        const saved_pq = exec.slot_states[0].qsa_k_pool_q;
+        const saved_ps = exec.slot_states[0].qsa_k_pool_s;
+        const saved_ql = exec.slot_states[0].qsa_k_pool_q_len;
+        defer {
+            exec.slot_states[0].qsa_k_pool_q = saved_pq;
+            exec.slot_states[0].qsa_k_pool_s = saved_ps;
+            exec.slot_states[0].qsa_k_pool_q_len = saved_ql;
+            exec.prefill_chunk = 4096;
+        }
+        exec.slot_states[0].qsa_k_pool_q = &.{};
+        exec.slot_states[0].qsa_k_pool_s = &.{};
+        exec.slot_states[0].qsa_k_pool_q_len = &.{};
+        var tel_full: qwen4.call_telemetry.CallTelemetry = .{};
+        exec.resetSlotState(0);
+        _ = try exec.runForwardStep(0, p2201, .prefill, true, &ple_nh, &tel_full);
+        const full_logits = @as([*]const f32, @ptrCast(@alignCast(exec.logitsRowPtr(0, 0).?)))[0..512];
+        for (0..512) |vi| {
+            try std.testing.expectEqual(@as(u32, @bitCast(full_logits[vi])), @as(u32, @bitCast(inc_logits[vi])));
+        }
+    }
+
+    // 5. #119 + #130 16-way split QSA top-K select at 64K crossover (`nb = 16_384`, `M = 1` & `M = 4`)
+    //    matches served single-TG `encodeSelectPacked` 0-ULP (and `nb = 16_383` stays single-TG).
+    {
+        var sel_arena = try exec.ctx.createArena(8 * 1024 * 1024);
+        defer sel_arena.deinit();
+        const nb_64k: u32 = turbonax_qsa.SELECT_SPLIT_MIN_NB;
+        try std.testing.expectEqual(@as(u32, 16_384), nb_64k);
+        try std.testing.expect(!turbonax_qsa.shouldUseSplitSelect(.float32, 1, nb_64k - 1, 512));
+        try std.testing.expect(turbonax_qsa.shouldUseSplitSelect(.float32, 1, nb_64k, 512));
+        try std.testing.expect(turbonax_qsa.shouldUseSplitSelect(.float32, 4, nb_64k, 512));
+
+        const sc_t = try sel_arena.allocTensor(&.{ 1, 4, @intCast(nb_64k) }, .float32);
+        const loc_t = try sel_arena.allocTensor(&.{ 1, 4, @intCast(turbonax_qsa.SELECT_SPLIT_G * turbonax_qsa.SELECT_SPLIT_TOPK) }, .int32);
+        const ids_auto = try sel_arena.allocTensor(&.{ 1, 4, 512 }, .int32);
+        const ids_ref = try sel_arena.allocTensor(&.{ 1, 4, 512 }, .int32);
+        var rng = std.Random.DefaultPrng.init(0x64C0_16384);
+        for (sc_t.hostSlice(f32).?) |*v| v.* = rng.random().float(f32) * 16.0 - 8.0;
+
+        var cb = try exec.ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        const auto_res = try turbonax_qsa.encodeSelectAuto(exec.ctx.dev, &exec.ctx.pipelines, &enc, .{
+            .scores = sc_t,
+            .ids = ids_auto,
+            .local_ids = loc_t,
+            .q_offset = @intCast(nb_64k * 4),
+            .ratio = 4,
+            .policy = .f32_t512_k512_d11,
+        });
+        try std.testing.expect(auto_res.used_split);
+        _ = try turbonax_qsa.encodeSelectPacked(exec.ctx.dev, &exec.ctx.pipelines, &enc, .{
+            .scores = sc_t,
+            .ids = ids_ref,
+            .q_offset = @intCast(nb_64k * 4),
+            .ratio = 4,
+            .policy = .f32_t512_k512_d11,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+        try std.testing.expectEqualSlices(i32, ids_ref.hostSlice(i32).?, ids_auto.hostSlice(i32).?);
+    }
+
     const rt_after_all = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec.ctx.dev.runtimeCompileCount() else 0;
     try std.testing.expectEqual(rt_before_all, rt_after_all);
-    std.debug.print("[#114+#86 qwen4 parity] dense(67) + sparse_qsa(2100..2103) linear(M=2,3,4,8) & branching-tree(W=8) + boundary(2046..2056): 0-ULP bit-exact vs M=1, rt_jit=0!\n", .{});
+    std.debug.print("[#114+#86+#119+#71 qwen4 parity] dense(67) + sparse_qsa(2100..2103) linear/tree + boundary + multi-chunk O(N) pool_q + 64K split-select: 0-ULP bit-exact, rt_jit=0!\n", .{});
 }

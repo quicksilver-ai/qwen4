@@ -25,10 +25,10 @@
             .url = "git+https://github.com/quicksilver-ai/quicksilver.git#1260a1a039e54f0488d9c7b339cd4097f30fa34f",
             .hash = "quicksilver-0.1.0-v3PSMwuX7AL-aovlOakuRxOIZcERc-sY_9FJ4QGSKcQ2",
         },
-        // Single pinned TurboNAX main (aligned with the unified quicksilver 1260a1a0 pin + #114 + #86).
+        // Single pinned TurboNAX main (aligned with unified quicksilver 1260a1a0 + #114 + #86 + #119 + #125 + #129 + #130).
         .turbonax = .{
-            .url = "git+https://github.com/davidtai/turbonax.git#091049b96a480f9c3196ab41b829daa0a0f309cb",
-            .hash = "turbonax-0.1.0-1X9VxBPudAF9olhQCGOoPEfwfRR4qDL2OLEKrNPWGtSn",
+            .url = "git+https://github.com/davidtai/turbonax.git#0c8022cb5a8328dbd3ca2434ebff20852b02b8ea",
+            .hash = "turbonax-0.1.0-1X9VxFLZbAHbm0yU4LDvqD8k6go5sVTFx-vRZ3UkdLkM",
         },
     },
 }

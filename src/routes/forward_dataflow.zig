@@ -245,6 +245,13 @@ pub const SlotDataflowState = struct {
     kv_v_caches: []qs.Tensor,
     /// Persistent QSA pooled-K buffers per full-attention layer (`[nb_cap, idx_dim] bf16`).
     qsa_k_pools: []qs.Tensor,
+    /// Optional persistent INT8-quantized QSA pooled-K buffers per full-attention layer (`[nb_cap, idx_dim] i8`).
+    /// Eliminates O(N_chunks^2) re-quantization across multi-chunk prefill (`qwen4#71`).
+    qsa_k_pool_q: []qs.Tensor = &.{},
+    /// Optional persistent F32 scales for `qsa_k_pool_q` per full-attention layer (`[nb_cap] f32`).
+    qsa_k_pool_s: []qs.Tensor = &.{},
+    /// Number of leading blocks in `qsa_k_pool_{q,s}` already quantized per full-attention layer.
+    qsa_k_pool_q_len: []u32 = &.{},
     /// Persistent QSA raw (pre-norm, pre-RoPE) unpooled tail keys per full-attention layer (`[ratio, idx_dim] bf16`).
     qsa_k_raw_tails: []qs.Tensor = &.{},
     /// Number of valid unpooled tail rows (`0..ratio-1`) per full-attention layer.
@@ -1076,6 +1083,7 @@ pub const StepScratchSpec = struct {
     ple_ngram_size: u32,
     emit_logits: bool,
     fast_caps: FastWeightCaps = .{},
+    has_persistent_qsa_pool_q: bool = false,
 };
 
 fn alignUp4096(v: u64) u64 {
@@ -1104,9 +1112,15 @@ fn selectQsaPackedPolicy(m: u32, nb: u32) turbonax_qsa.SelectPackedPolicy {
     return .f16_t512_k512_d11;
 }
 
-/// Hard cap on `qsa_scores` scratch allocation (`2 GiB`), keeping total `PHASE_ATTN` scratch
-/// bounded up to 1M context (`262,144` QSA blocks) and preventing signed 32-bit element overflow.
-pub const QSA_SCORE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// SLC-resident cap on `qsa_scores` scratch allocation (`48 MiB`, ~0.5-0.6x usable SLC),
+/// keeping `ScoreI8 -> SelectPacked` SLC-resident (32 MiB at 1M alongside 32 MiB `pool_q`),
+/// eliminating ~1.95 GiB peak scratch bloat, and preventing signed 32-bit element overflow.
+pub const QSA_SCORE_MAX_BYTES: u64 = 48 * 1024 * 1024;
+
+/// Minimum step row count where BF16 `embed_tokens` gathers on GPU via `qs.ops.embedTakeTile`
+/// instead of host `@memcpy` (eliminating multi-hundred-MiB CPU stalls on prefill while keeping
+/// tiny 16-128 KiB decode/verify gathers zero-dispatch on CPU).
+pub const GPU_EMBED_TAKE_MIN_M: u32 = 64;
 
 /// Computes the query sub-chunk row count `tile_rows <= m` for `qsa_scores` allocation so that
 /// `tile_rows * qsa_nb * elem_bytes <= QSA_SCORE_MAX_BYTES` and `tile_rows * qsa_nb <= maxInt(i32)`.
@@ -1391,6 +1405,7 @@ pub const StepScratchTensors = struct {
     inj_b: qs.Tensor,
     br_out: qs.Tensor,
     embed_tok_u32: ?qs.Tensor,
+    embed_tok_i32: ?qs.Tensor,
     affine_splitk_scratch: ?qs.Tensor,
     lin_sc_h: linear_dispatch.LinearScratch,
     lin_sc_kh: linear_dispatch.LinearScratch,
@@ -1452,13 +1467,14 @@ pub const StepScratchTensors = struct {
     qsa_q_rot: qs.Tensor,
     qsa_k_raw: qs.Tensor,
     qsa_cat_k: qs.Tensor,
-    qsa_pool_in_f32: qs.Tensor,
-    qsa_pool_mean_f32: qs.Tensor,
-    qsa_pool_mean_bf16: qs.Tensor,
-    qsa_pool_norm_bf16: qs.Tensor,
-    qsa_pool_rot_bf16: qs.Tensor,
+    qsa_pool_in_f32: ?qs.Tensor,
+    qsa_pool_mean_f32: ?qs.Tensor,
+    qsa_pool_mean_bf16: ?qs.Tensor,
+    qsa_pool_norm_bf16: ?qs.Tensor,
+    qsa_pool_rot_bf16: ?qs.Tensor,
     qsa_scores: qs.Tensor,
     qsa_ids: qs.Tensor,
+    qsa_select_split_local: ?qs.Tensor,
     qsa_pacc: qs.Tensor,
     qsa_pml: qs.Tensor,
     qsa_pos_i32: ?qs.Tensor,
@@ -1659,6 +1675,7 @@ pub const StepScratchPlan = struct {
     qsa_pool_rot_bf16: usize,
     qsa_scores: usize,
     qsa_ids: usize,
+    qsa_select_split_local: usize,
     qsa_pacc: usize,
     qsa_pml: usize,
     qsa_pos_i32: usize,
@@ -1754,6 +1771,7 @@ pub const StepScratchPlan = struct {
     mtp_ones_lr: usize,
     mtp_two_s: usize,
     embed_tok_u32: usize,
+    embed_tok_i32: usize,
     affine_splitk_scratch: usize,
     verify_tree_rope_angles: usize,
     verify_tree_gdn_parents: usize,
@@ -1820,6 +1838,7 @@ pub const StepScratchPlan = struct {
             .inj_b = slots[self.inj_b].?,
             .br_out = slots[self.br_out].?,
             .embed_tok_u32 = slots[self.embed_tok_u32],
+            .embed_tok_i32 = slots[self.embed_tok_i32],
             .affine_splitk_scratch = splitk_sc,
             .lin_sc_h = lin_h,
             .lin_sc_kh = lin_kh,
@@ -1904,13 +1923,14 @@ pub const StepScratchPlan = struct {
             .qsa_q_rot = slots[self.qsa_q_rot].?,
             .qsa_k_raw = slots[self.qsa_k_raw].?,
             .qsa_cat_k = slots[self.qsa_cat_k].?,
-            .qsa_pool_in_f32 = slots[self.qsa_pool_in_f32].?,
-            .qsa_pool_mean_f32 = slots[self.qsa_pool_mean_f32].?,
-            .qsa_pool_mean_bf16 = slots[self.qsa_pool_mean_bf16].?,
-            .qsa_pool_norm_bf16 = slots[self.qsa_pool_norm_bf16].?,
-            .qsa_pool_rot_bf16 = slots[self.qsa_pool_rot_bf16].?,
+            .qsa_pool_in_f32 = slots[self.qsa_pool_in_f32],
+            .qsa_pool_mean_f32 = slots[self.qsa_pool_mean_f32],
+            .qsa_pool_mean_bf16 = slots[self.qsa_pool_mean_bf16],
+            .qsa_pool_norm_bf16 = slots[self.qsa_pool_norm_bf16],
+            .qsa_pool_rot_bf16 = slots[self.qsa_pool_rot_bf16],
             .qsa_scores = slots[self.qsa_scores].?,
             .qsa_ids = slots[self.qsa_ids].?,
+            .qsa_select_split_local = slots[self.qsa_select_split_local],
             .qsa_pacc = slots[self.qsa_pacc].?,
             .qsa_pml = slots[self.qsa_pml].?,
             .qsa_pos_i32 = slots[self.qsa_pos_i32],
@@ -2152,6 +2172,8 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const mtp_ones_lr = plan.addInPhase("mtp_ones_lr", &.{ @min(m, 1024), lr }, .bfloat16, mtp_need_hc_const, PHASE_PERSISTENT) catch unreachable;
     const mtp_two_s = plan.addInPhase("mtp_two_s", &.{1}, .bfloat16, mtp_need_hc_const, PHASE_PERSISTENT) catch unreachable;
     const embed_tok_u32 = plan.addInPhase("embed_tok_u32", &.{m}, .uint32, spec.fast_caps.affine_embed, PHASE_PERSISTENT) catch unreachable;
+    const use_gpu_bf16_embed = !spec.fast_caps.affine_embed and spec.tokens_in_step >= GPU_EMBED_TAKE_MIN_M;
+    const embed_tok_i32 = plan.addInPhase("embed_tok_i32", &.{m}, .int32, use_gpu_bf16_embed, PHASE_PERSISTENT) catch unreachable;
     // 32 MiB split-K F32 accumulator scratch for `turbonax_nax_bf16.affine_matmul` (`routes/oq4e` only; 0 bytes on `routes/hint8`).
     const affine_splitk_scratch = plan.addInPhase("affine_splitk_scratch", &.{linear_dispatch.TRUNK_SPLITK_FLOATS}, .float32, spec.active_route == .oq4e, PHASE_PERSISTENT) catch unreachable;
     const is_verify_step = spec.regime == .tree_verify and spec.tokens_in_step <= spec_decode.MAX_VERIFY_TOKENS;
@@ -2247,21 +2269,33 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const qsa_q_rot = plan.addInPhase("qsa_q_rot", &.{ 1, @intCast(qsa_nh), m, @intCast(qsa_hd) }, .bfloat16, true, PHASE_ATTN) catch unreachable;
     const qsa_k_raw = plan.addInPhase("qsa_k_raw", &.{ m, @intCast(qsa_hd) }, .bfloat16, true, PHASE_ATTN) catch unreachable;
     const qsa_cat_k = plan.addInPhase("qsa_cat_k", &.{ @intCast(qsa_max_cat), @intCast(qsa_hd) }, .bfloat16, true, PHASE_ATTN) catch unreachable;
-    const qsa_pool_in_f32 = plan.addInPhase("qsa_pool_in_f32", &.{ @intCast(qsa_max_new), @intCast(qsa_blk_sz), @intCast(qsa_hd) }, .float32, true, PHASE_ATTN) catch unreachable;
-    const qsa_pool_mean_f32 = plan.addInPhase("qsa_pool_mean_f32", &.{ @intCast(qsa_max_new), @intCast(qsa_hd) }, .float32, true, PHASE_ATTN) catch unreachable;
-    const qsa_pool_mean_bf16 = plan.addInPhase("qsa_pool_mean_bf16", &.{ @intCast(qsa_max_new), @intCast(qsa_hd) }, .bfloat16, true, PHASE_ATTN) catch unreachable;
-    const qsa_pool_norm_bf16 = plan.addInPhase("qsa_pool_norm_bf16", &.{ @intCast(qsa_max_new), @intCast(qsa_hd) }, .bfloat16, true, PHASE_ATTN) catch unreachable;
-    const qsa_pool_rot_bf16 = plan.addInPhase("qsa_pool_rot_bf16", &.{ 1, 1, @intCast(qsa_max_new), @intCast(qsa_hd) }, .bfloat16, true, PHASE_ATTN) catch unreachable;
+    const qsa_rope_dim_plan: u32 = @min(qsa_hd, spec.cfg.rotaryDims());
+    const need_legacy_qsa_pool = !(qsa_hd == 128 and (qsa_rope_dim_plan == 0 or qsa_rope_dim_plan == 64 or qsa_rope_dim_plan == 128));
+    const qsa_pool_in_f32 = plan.addInPhase("qsa_pool_in_f32", &.{ @intCast(qsa_max_new), @intCast(qsa_blk_sz), @intCast(qsa_hd) }, .float32, need_legacy_qsa_pool, PHASE_ATTN) catch unreachable;
+    const qsa_pool_mean_f32 = plan.addInPhase("qsa_pool_mean_f32", &.{ @intCast(qsa_max_new), @intCast(qsa_hd) }, .float32, need_legacy_qsa_pool, PHASE_ATTN) catch unreachable;
+    const qsa_pool_mean_bf16 = plan.addInPhase("qsa_pool_mean_bf16", &.{ @intCast(qsa_max_new), @intCast(qsa_hd) }, .bfloat16, need_legacy_qsa_pool, PHASE_ATTN) catch unreachable;
+    const qsa_pool_norm_bf16 = plan.addInPhase("qsa_pool_norm_bf16", &.{ @intCast(qsa_max_new), @intCast(qsa_hd) }, .bfloat16, need_legacy_qsa_pool, PHASE_ATTN) catch unreachable;
+    const qsa_pool_rot_bf16 = plan.addInPhase("qsa_pool_rot_bf16", &.{ 1, 1, @intCast(qsa_max_new), @intCast(qsa_hd) }, .bfloat16, need_legacy_qsa_pool, PHASE_ATTN) catch unreachable;
     const qsa_scores_dt: qs.DType = if (use_tnx_qsa_scores_f16) .float16 else .float32;
     const qsa_score_tile_m: i32 = @intCast(computeQsaScoreTileRows(@intCast(m), @intCast(qsa_nb), qsa_scores_dt));
     const qsa_scores = plan.addInPhase("qsa_scores", &.{ qsa_score_tile_m, qsa_nb }, qsa_scores_dt, true, PHASE_ATTN) catch unreachable;
     const qsa_ids = plan.addInPhase("qsa_ids", &.{ m, qsa_k_sel }, .int32, true, PHASE_ATTN) catch unreachable;
+    const need_qsa_select_split = has_tnx_qsa and
+        spec.tokens_in_step <= turbonax_qsa.SELECT_SPLIT_MAX_ROWS and
+        (@as(u32, @intCast(qsa_nb)) + 8) >= turbonax_qsa.SELECT_SPLIT_MIN_NB;
+    const qsa_select_split_local = plan.addInPhase(
+        "qsa_select_split_local",
+        &.{ 1, m, @intCast(turbonax_qsa.SELECT_SPLIT_G * turbonax_qsa.SELECT_SPLIT_TOPK) },
+        .int32,
+        need_qsa_select_split,
+        PHASE_ATTN,
+    ) catch unreachable;
     const qsa_pacc = plan.addInPhase("qsa_pacc", &.{ hq, @intCast(qsa_splits), hd }, .float32, true, PHASE_ATTN) catch unreachable;
     const qsa_pml = plan.addInPhase("qsa_pml", &.{ hq, @intCast(qsa_splits), 2 }, .float32, true, PHASE_ATTN) catch unreachable;
     const qsa_q_q = plan.addInPhase("qsa_q_q", &.{ 1, 4, m, 128 }, .int8, has_tnx_qsa, PHASE_ATTN) catch unreachable;
     const qsa_q_s = plan.addInPhase("qsa_q_s", &.{4 * m}, .float32, has_tnx_qsa, PHASE_ATTN) catch unreachable;
-    const qsa_k_pool_q = plan.addInPhase("qsa_k_pool_q", &.{ 1, qsa_nb, 128 }, .int8, has_tnx_qsa, PHASE_ATTN) catch unreachable;
-    const qsa_k_pool_s = plan.addInPhase("qsa_k_pool_s", &.{qsa_nb}, .float32, has_tnx_qsa, PHASE_ATTN) catch unreachable;
+    const qsa_k_pool_q = plan.addInPhase("qsa_k_pool_q", &.{ 1, qsa_nb, 128 }, .int8, has_tnx_qsa and !spec.has_persistent_qsa_pool_q, PHASE_ATTN) catch unreachable;
+    const qsa_k_pool_s = plan.addInPhase("qsa_k_pool_s", &.{qsa_nb}, .float32, has_tnx_qsa and !spec.has_persistent_qsa_pool_q, PHASE_ATTN) catch unreachable;
     const qsa_kv_part = plan.addInPhase("qsa_kv_part", &.{ 2, 2, 64, 256 }, .float32, has_tnx_qsa_pre, PHASE_ATTN) catch unreachable;
     const qsa_k_mu = plan.addInPhase("qsa_k_mu", &.{ 1, 2, 256 }, .float32, has_tnx_qsa_pre, PHASE_ATTN) catch unreachable;
     const qsa_vm = plan.addInPhase("qsa_vm", &.{ 1, 2, 256 }, .float32, has_tnx_qsa_pre, PHASE_ATTN) catch unreachable;
@@ -2504,6 +2538,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .qsa_pool_rot_bf16 = qsa_pool_rot_bf16,
         .qsa_scores = qsa_scores,
         .qsa_ids = qsa_ids,
+        .qsa_select_split_local = qsa_select_split_local,
         .qsa_pacc = qsa_pacc,
         .qsa_pml = qsa_pml,
         .qsa_pos_i32 = qsa_pos_i32,
@@ -2599,6 +2634,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .mtp_ones_lr = mtp_ones_lr,
         .mtp_two_s = mtp_two_s,
         .embed_tok_u32 = embed_tok_u32,
+        .embed_tok_i32 = embed_tok_i32,
         .affine_splitk_scratch = affine_splitk_scratch,
         .verify_tree_rope_angles = verify_tree_rope_angles,
         .verify_tree_gdn_parents = verify_tree_gdn_parents,
@@ -4181,6 +4217,7 @@ pub const EncodedForwardMeta = struct {
     ple_next_prev_toks: [8]u32,
     pending_qsa_nb: [128]u32,
     pending_qsa_rem: [128]u32,
+    pending_qsa_q_len: [128]u32 = @splat(0),
     full_idx: usize,
     lm_rows: i32,
     used_q2_greedy_lm_head: bool = false,
@@ -4328,11 +4365,12 @@ pub fn prepareForwardStepTree(
         .ple_ngram_size = ple_ngram_sz_u32,
         .emit_logits = emit_logits,
         .fast_caps = FastWeightCaps.fromWeights(weights, dev.info.supportsNax()),
+        .has_persistent_qsa_pool_q = slot_state.qsa_k_pool_q.len > 0 and slot_state.qsa_k_pool_s.len > 0 and slot_state.qsa_k_pool_q_len.len > 0,
     });
     const sc = try step_scratch_plan.allocTensors(scratch);
 
     // Populate initial HC stream from `embed_tokens` on host when host tokens are provided
-    // (or stage token IDs into `embed_tok_u32` for GPU `turbonax_nax_bf16.embed_gather` when `.affine`).
+    // (or stage token IDs for GPU gather when `.affine` or `.bf16` prefill `m >= GPU_EMBED_TAKE_MIN_M`).
     // When `device_ids_opt` is set, `encodeForwardStepIntoEncoder` gathers directly on GPU.
     if (device_ids_opt == null) {
         const tokens = eff_tokens_opt orelse return error.InvalidShape;
@@ -4345,15 +4383,22 @@ pub fn prepareForwardStepTree(
                 }
             },
             .bf16 => |emb_t| {
-                const emb_s = emb_t.hostSlice(u16).?;
-                const ha_s = sc.h_a.hostSlice(u16).?;
-                const h_u: usize = @intCast(h_u32);
-                for (tokens, 0..) |raw_tok, r| {
-                    const tid: usize = @intCast(raw_tok % v_u);
-                    const src_row = emb_s[tid * h_u .. (tid + 1) * h_u];
-                    for (0..hc_u32) |si| {
-                        const dst_off = (r * hc_u32 + si) * h_u;
-                        @memcpy(ha_s[dst_off .. dst_off + h_u], src_row);
+                if (sc.embed_tok_i32) |tok_i32| {
+                    const dst_ids = tok_i32.hostSlice(i32).?;
+                    for (tokens, 0..) |raw_tok, r| {
+                        dst_ids[r] = @intCast(raw_tok % v_u);
+                    }
+                } else {
+                    const emb_s = emb_t.hostSlice(u16).?;
+                    const ha_s = sc.h_a.hostSlice(u16).?;
+                    const h_u: usize = @intCast(h_u32);
+                    for (tokens, 0..) |raw_tok, r| {
+                        const tid: usize = @intCast(raw_tok % v_u);
+                        const src_row = emb_s[tid * h_u .. (tid + 1) * h_u];
+                        for (0..hc_u32) |si| {
+                            const dst_off = (r * hc_u32 + si) * h_u;
+                            @memcpy(ha_s[dst_off .. dst_off + h_u], src_row);
+                        }
                     }
                 }
             },
@@ -4778,6 +4823,9 @@ pub fn encodeForwardStepIntoEncoder(
     } else if (weights.embed_tokens == .affine) {
         try linear_dispatch.encodeEmbedTakeTile(dev, pcache, enc, weights, sc.embed_tok_u32.?, h_a, hc_u32, mixed);
         enc.memoryBarrierBuffers();
+    } else if (weights.embed_tokens == .bf16 and sc.embed_tok_i32 != null) {
+        try linear_dispatch.encodeEmbedTakeTile(dev, pcache, enc, weights, sc.embed_tok_i32.?, h_a, hc_u32, null);
+        enc.memoryBarrierBuffers();
     }
 
     // Compute exact F32 `[cos(32), sin(32)]` RoPE angle table on GPU via `qs_rope_mlx_f32` (`.mlx`),
@@ -4830,6 +4878,7 @@ pub fn encodeForwardStepIntoEncoder(
     var fallback_dense_total_kv: ?i32 = null;
     var pending_qsa_nb: [128]u32 = @splat(0);
     var pending_qsa_rem: [128]u32 = @splat(0);
+    var pending_qsa_q_len: [128]u32 = @splat(0);
     var ple_conv_updated = false;
     const total_kv: i32 = @intCast(slot_state.kv_pos + m_u32);
     const sdpa_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
@@ -5827,6 +5876,9 @@ pub fn encodeForwardStepIntoEncoder(
             if (full_idx < pending_qsa_nb.len) {
                 pending_qsa_nb[full_idx] = nb_after;
                 pending_qsa_rem[full_idx] = rem;
+                if (full_idx < slot_state.qsa_k_pool_q_len.len) {
+                    pending_qsa_q_len[full_idx] = @min(slot_state.qsa_k_pool_q_len[full_idx], nb_cached);
+                }
             }
             const use_sparse_qsa = useSparseQsaForChunk(cfg.qsa.budget, qsa_blk_sz, @intCast(total_kv), nb_after);
             const block_topk: u32 = if (use_sparse_qsa) @min(@max(cfg.qsa.budget / qsa_blk_sz, 1), nb_after) else 0;
@@ -5960,9 +6012,14 @@ pub fn encodeForwardStepIntoEncoder(
                     enc.memoryBarrierBuffers();
 
                     const ids_3d = try viewAs(qsa_ids, &.{ 1, m, @intCast(block_topk_v) }, .int32);
-                    _ = try turbonax_qsa.encodeSelectPacked(dev, pcache, enc, .{
+                    const split_local_v: ?qs.Tensor = if (turbonax_qsa.shouldUseSplitSelect(.float32, m_u32, nb_tot, block_topk_v))
+                        sc.qsa_select_split_local
+                    else
+                        null;
+                    _ = try turbonax_qsa.encodeSelectAuto(dev, pcache, enc, .{
                         .scores = scores_f32,
                         .ids = ids_3d,
+                        .local_ids = split_local_v,
                         // Mirror `plugins/mtp.zig:3651,3752`: all `nb_tot` blocks are eligible;
                         // uncompleted extra blocks are already masked `-inf` via `vflags`.
                         .q_offset = @intCast(nb_tot * qsa_blk_sz),
@@ -6174,8 +6231,10 @@ pub fn encodeForwardStepIntoEncoder(
                     .sdpa_p1_outs = sc.oq4e_sdpa_p1_outs orelse oq4e_out_2d,
                     .sdpa_p2_partials = sc.oq4e_sdpa_p2_partials orelse oq4e_out_2d,
                 });
-                if (qsa_q_raw) |qqr| {
-                    try qs.ops.stridedSliceCopyBf16(dev, pcache, enc, qsa_qk_raw, try viewAs(qqr, &.{ m, qsa_q_dim }, .bfloat16), m_u32, qsa_nh + 1, 0, qsa_nh, qsa_hd);
+                if (use_sparse_qsa and !use_tnx_qsa_fast) {
+                    if (qsa_q_raw) |qqr| {
+                        try qs.ops.stridedSliceCopyBf16(dev, pcache, enc, qsa_qk_raw, try viewAs(qqr, &.{ m, qsa_q_dim }, .bfloat16), m_u32, qsa_nh + 1, 0, qsa_nh, qsa_hd);
+                    }
                 }
                 try qs.ops.stridedSliceCopyBf16(dev, pcache, enc, qsa_qk_raw, qsa_k_raw, m_u32, qsa_nh + 1, qsa_nh, 1, qsa_hd);
                 telemetry.record(.kv_append);
@@ -6268,11 +6327,20 @@ pub fn encodeForwardStepIntoEncoder(
                     try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.q_proj, attn_q_full_t, &attn_cache, lin_sc_h);
                     try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.k_proj, try viewAs(attn_k_raw_t, &.{ m, kv_tot }, .bfloat16), &attn_cache, lin_sc_h);
                     try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.v_proj, try viewAs(attn_v_raw_t, &.{ m, kv_tot }, .bfloat16), &attn_cache, lin_sc_h);
+                    // Hoist `idx_qk` into Wave 1 alongside Q/K/V (disjoint output, shared `attn_cache`).
+                    try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.idx_qk, qsa_qk_raw, &attn_cache, lin_sc_h);
                     enc.memoryBarrierBuffers();
 
                     // Split interleaved [M*HQ, 2, D] -> q_raw [M, HQ, D] and q_gate [M, HQ, D]
+                    // concurrently with `idx_qk` tail/query slices.
                     try qs.ops.stridedSliceCopyBf16(dev, pcache, enc, attn_q_full_t, attn_q_raw_t, m_u32 * hq, 2, 0, 1, hd);
                     try qs.ops.stridedSliceCopyBf16(dev, pcache, enc, attn_q_full_t, attn_q_gate_t, m_u32 * hq, 2, 1, 1, hd);
+                    if (use_sparse_qsa and !use_tnx_qsa_fast) {
+                        if (qsa_q_raw) |qqr| {
+                            try qs.ops.stridedSliceCopyBf16(dev, pcache, enc, qsa_qk_raw, try viewAs(qqr, &.{ m, qsa_q_dim }, .bfloat16), m_u32, qsa_nh + 1, 0, qsa_nh, qsa_hd);
+                        }
+                    }
+                    try qs.ops.stridedSliceCopyBf16(dev, pcache, enc, qsa_qk_raw, qsa_k_raw, m_u32, qsa_nh + 1, qsa_nh, 1, qsa_hd);
                     enc.memoryBarrierBuffers();
                 }
 
@@ -6295,89 +6363,93 @@ pub fn encodeForwardStepIntoEncoder(
                 enc.memoryBarrierBuffers();
             }
 
-            if (!use_joined_qkvi and !did_oq4e_prep_qk) {
-                try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.idx_qk, qsa_qk_raw, &attn_cache, lin_sc_h);
-                enc.memoryBarrierBuffers();
-                if (qsa_q_raw) |qqr| {
-                    try qs.ops.stridedSliceCopyBf16(dev, pcache, enc, qsa_qk_raw, try viewAs(qqr, &.{ m, qsa_q_dim }, .bfloat16), m_u32, qsa_nh + 1, 0, qsa_nh, qsa_hd);
+            // Pool newly completed QSA blocks and maintain persistent raw tail (`qsa_k_raw_tails[full_idx]`):
+            // - When `n_new == 0` (75% of M=1 decode steps), append `qsa_k_raw` directly into
+            //   `qsa_k_raw_tails[full_idx]` at row offset `tail_len` (0 `concatAxis2`, 0 extra barrier).
+            // - When `n_new > 0`, concatenate `tail[0..tail_len] + qsa_k_raw` once, then run
+            //   `QsaPoolKPrepCore` and the `rem > 0` tail copy concurrently (disjoint outputs;
+            //   barrier before SDPA only when `use_sparse_qsa` reads `qsa_k_pools`).
+            if (n_new == 0) {
+                if (rem > 0 and full_idx < slot_state.qsa_k_raw_tails.len) {
+                    const tail_off_b: usize = @as(usize, tail_len) * @as(usize, qsa_hd) * 2;
+                    const tail_dst = try viewAs(try slot_state.qsa_k_raw_tails[full_idx].advanceBytes(tail_off_b), &.{ m, @intCast(qsa_hd) }, .bfloat16);
+                    try qs.ops.copyStrided(dev, pcache, enc, qsa_k_raw, tail_dst);
                 }
-                try qs.ops.stridedSliceCopyBf16(dev, pcache, enc, qsa_qk_raw, qsa_k_raw, m_u32, qsa_nh + 1, qsa_nh, 1, qsa_hd);
-                enc.memoryBarrierBuffers();
-            }
-
-            // Concatenate raw_tail[0..tail_len] + qsa_k_raw[0..m] BEFORE norm/RoPE
-            var cat_k_view = qsa_k_raw;
-            if (tail_len > 0 and full_idx < slot_state.qsa_k_raw_tails.len) {
-                const tail_src = try viewAs(slot_state.qsa_k_raw_tails[full_idx], &.{ @intCast(tail_len), @intCast(qsa_hd) }, .bfloat16);
-                cat_k_view = try viewAs(qsa_cat_k, &.{ @intCast(cat_len), @intCast(qsa_hd) }, .bfloat16);
-                try qs.ops.concatAxis2(dev, pcache, enc, tail_src, qsa_k_raw, cat_k_view, 1, tail_len, m_u32, qsa_hd);
-                enc.memoryBarrierBuffers();
-            }
-
-            // Pool newly completed blocks: fused 1-dispatch KGDAG (`QsaPoolKPrepCore`, 0-ULP exact)
-            // replaces 6 stock ops + 6 barriers (`cast -> reduce -> cast -> rmsNorm -> rope -> copy`).
-            if (n_new_clamped > 0) {
-                if (qsa_hd == 128 and (qsa_rope_dim == 0 or qsa_rope_dim == 64 or qsa_rope_dim == 128)) {
-                    _ = try qwen4_model.dispatch.encodeQsaPoolKPrep(dev, pcache, enc, .{
-                        .k_cat = cat_k_view,
-                        .norm_w = f.idx_k_norm,
-                        .k_pool = slot_state.qsa_k_pools[full_idx],
-                        .n_blocks = n_new_clamped,
-                        .ratio = qsa_blk_sz,
-                        .nb_cached = nb_cached,
-                        .rope_dims = qsa_rope_dim,
-                        .pos_base = 0,
-                        .eps = cfg.rms_norm_eps,
-                        .rope_theta = cfg.rope_theta,
-                    });
-                    enc.memoryBarrierBuffers();
-                } else {
-                    const full_k_3d = try viewAs(cat_k_view, &.{ @intCast(n_new_clamped), @intCast(qsa_blk_sz), @intCast(qsa_hd) }, .bfloat16);
-                    const pool_in_f32 = try viewAs(qsa_pool_in_f32, &.{ @intCast(n_new_clamped), @intCast(qsa_blk_sz), @intCast(qsa_hd) }, .float32);
-                    const pool_mean_f32 = try viewAs(qsa_pool_mean_f32, &.{ @intCast(n_new_clamped), @intCast(qsa_hd) }, .float32);
-                    const pool_mean_bf16 = try viewAs(qsa_pool_mean_bf16, &.{ @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16);
-                    const pool_norm_bf16 = try viewAs(qsa_pool_norm_bf16, &.{ @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16);
-                    const pool_rot_bf16 = try viewAs(qsa_pool_rot_bf16, &.{ 1, 1, @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16);
-
-                    try qs.ops.cast(dev, pcache, enc, full_k_3d, pool_in_f32);
-                    enc.memoryBarrierBuffers();
-                    try qs.ops.reduceAxis(dev, pcache, enc, pool_in_f32, pool_mean_f32, 1, .mean, .mlx);
-                    enc.memoryBarrierBuffers();
-                    try qs.ops.cast(dev, pcache, enc, pool_mean_f32, pool_mean_bf16);
-                    enc.memoryBarrierBuffers();
-                    // `.fast_lossless` matches plugin `cmm.rmsNorm` -> `qs.mlx.mlx_fast_rms_norm` (`bf16((x * inv) * w)`) 0-ULP!
-                    try qs.ops.rmsNorm(dev, pcache, enc, pool_mean_bf16, f.idx_k_norm, pool_norm_bf16, cfg.rms_norm_eps, .fast_lossless);
-                    enc.memoryBarrierBuffers();
-                    try qs.ops.rope(
-                        dev,
-                        pcache,
-                        enc,
-                        try viewAs(pool_norm_bf16, &.{ 1, 1, @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16),
-                        pool_rot_bf16,
-                        qsa_rope_dim,
-                        false,
-                        cfg.rope_theta,
-                        @as(f32, @floatFromInt(qsa_blk_sz)),
-                        @intCast(nb_cached),
-                        .mlx,
-                    );
-                    enc.memoryBarrierBuffers();
-
-                    const k_pool_t = slot_state.qsa_k_pools[full_idx];
-                    const dst_off_b: usize = @as(usize, nb_cached) * @as(usize, qsa_hd) * 2;
-                    const dst_slice = try viewAs(try k_pool_t.advanceBytes(dst_off_b), &.{ @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16);
-                    try qs.ops.copyStrided(dev, pcache, enc, try viewAs(pool_rot_bf16, &.{ @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16), dst_slice);
+            } else {
+                var cat_k_view = qsa_k_raw;
+                if (tail_len > 0 and full_idx < slot_state.qsa_k_raw_tails.len) {
+                    const tail_src = try viewAs(slot_state.qsa_k_raw_tails[full_idx], &.{ @intCast(tail_len), @intCast(qsa_hd) }, .bfloat16);
+                    cat_k_view = try viewAs(qsa_cat_k, &.{ @intCast(cat_len), @intCast(qsa_hd) }, .bfloat16);
+                    try qs.ops.concatAxis2(dev, pcache, enc, tail_src, qsa_k_raw, cat_k_view, 1, tail_len, m_u32, qsa_hd);
                     enc.memoryBarrierBuffers();
                 }
-            }
 
-            // Save remaining unpooled tail rows (`rem = cat_len % qsa_blk_sz`) into persistent `qsa_k_raw_tails[full_idx]`
-            if (rem > 0 and full_idx < slot_state.qsa_k_raw_tails.len) {
-                const src_off_b: usize = @as(usize, n_new * qsa_blk_sz) * @as(usize, qsa_hd) * 2;
-                const rem_src = try viewAs(try cat_k_view.advanceBytes(src_off_b), &.{ @intCast(rem), @intCast(qsa_hd) }, .bfloat16);
-                const tail_dst = try viewAs(slot_state.qsa_k_raw_tails[full_idx], &.{ @intCast(rem), @intCast(qsa_hd) }, .bfloat16);
-                try qs.ops.copyStrided(dev, pcache, enc, rem_src, tail_dst);
-                enc.memoryBarrierBuffers();
+                if (n_new_clamped > 0) {
+                    if (qsa_hd == 128 and (qsa_rope_dim == 0 or qsa_rope_dim == 64 or qsa_rope_dim == 128)) {
+                        _ = try qwen4_model.dispatch.encodeQsaPoolKPrep(dev, pcache, enc, .{
+                            .k_cat = cat_k_view,
+                            .norm_w = f.idx_k_norm,
+                            .k_pool = slot_state.qsa_k_pools[full_idx],
+                            .n_blocks = n_new_clamped,
+                            .ratio = qsa_blk_sz,
+                            .nb_cached = nb_cached,
+                            .rope_dims = qsa_rope_dim,
+                            .pos_base = 0,
+                            .eps = cfg.rms_norm_eps,
+                            .rope_theta = cfg.rope_theta,
+                        });
+                    } else {
+                        const full_k_3d = try viewAs(cat_k_view, &.{ @intCast(n_new_clamped), @intCast(qsa_blk_sz), @intCast(qsa_hd) }, .bfloat16);
+                        const pool_in_f32 = try viewAs(qsa_pool_in_f32.?, &.{ @intCast(n_new_clamped), @intCast(qsa_blk_sz), @intCast(qsa_hd) }, .float32);
+                        const pool_mean_f32 = try viewAs(qsa_pool_mean_f32.?, &.{ @intCast(n_new_clamped), @intCast(qsa_hd) }, .float32);
+                        const pool_mean_bf16 = try viewAs(qsa_pool_mean_bf16.?, &.{ @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16);
+                        const pool_norm_bf16 = try viewAs(qsa_pool_norm_bf16.?, &.{ @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16);
+                        const pool_rot_bf16 = try viewAs(qsa_pool_rot_bf16.?, &.{ 1, 1, @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16);
+
+                        try qs.ops.cast(dev, pcache, enc, full_k_3d, pool_in_f32);
+                        enc.memoryBarrierBuffers();
+                        try qs.ops.reduceAxis(dev, pcache, enc, pool_in_f32, pool_mean_f32, 1, .mean, .mlx);
+                        enc.memoryBarrierBuffers();
+                        try qs.ops.cast(dev, pcache, enc, pool_mean_f32, pool_mean_bf16);
+                        enc.memoryBarrierBuffers();
+                        // `.fast_lossless` matches plugin `cmm.rmsNorm` -> `qs.mlx.mlx_fast_rms_norm` (`bf16((x * inv) * w)`) 0-ULP!
+                        try qs.ops.rmsNorm(dev, pcache, enc, pool_mean_bf16, f.idx_k_norm, pool_norm_bf16, cfg.rms_norm_eps, .fast_lossless);
+                        enc.memoryBarrierBuffers();
+                        try qs.ops.rope(
+                            dev,
+                            pcache,
+                            enc,
+                            try viewAs(pool_norm_bf16, &.{ 1, 1, @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16),
+                            pool_rot_bf16,
+                            qsa_rope_dim,
+                            false,
+                            cfg.rope_theta,
+                            @as(f32, @floatFromInt(qsa_blk_sz)),
+                            @intCast(nb_cached),
+                            .mlx,
+                        );
+                        enc.memoryBarrierBuffers();
+
+                        const k_pool_t = slot_state.qsa_k_pools[full_idx];
+                        const dst_off_b: usize = @as(usize, nb_cached) * @as(usize, qsa_hd) * 2;
+                        const dst_slice = try viewAs(try k_pool_t.advanceBytes(dst_off_b), &.{ @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16);
+                        try qs.ops.copyStrided(dev, pcache, enc, try viewAs(pool_rot_bf16, &.{ @intCast(n_new_clamped), @intCast(qsa_hd) }, .bfloat16), dst_slice);
+                    }
+                }
+
+                // Save remaining unpooled tail rows (`rem = cat_len % qsa_blk_sz`) concurrently with `QsaPoolKPrep`.
+                if (rem > 0 and full_idx < slot_state.qsa_k_raw_tails.len) {
+                    const src_off_b: usize = @as(usize, n_new * qsa_blk_sz) * @as(usize, qsa_hd) * 2;
+                    const rem_src = try viewAs(try cat_k_view.advanceBytes(src_off_b), &.{ @intCast(rem), @intCast(qsa_hd) }, .bfloat16);
+                    const tail_dst = try viewAs(slot_state.qsa_k_raw_tails[full_idx], &.{ @intCast(rem), @intCast(qsa_hd) }, .bfloat16);
+                    try qs.ops.copyStrided(dev, pcache, enc, rem_src, tail_dst);
+                }
+
+                // Barrier before SDPA only when sparse QSA reads the newly pooled blocks; in dense
+                // mode neither `qsa_k_pools` nor `qsa_k_raw_tails` is read until a future step.
+                if (use_sparse_qsa and n_new_clamped > 0) {
+                    enc.memoryBarrierBuffers();
+                }
             }
 
             const kv_k_act = sliceKvActive(kv_k_dst, total_kv);
@@ -6430,7 +6502,8 @@ pub fn encodeForwardStepIntoEncoder(
                     }
 
                     if (m_u32 == 1 and nb_after <= turbonax_qsa.verify_score_decode.MAX_NB_HIST) {
-                        // Plugin-exact BF16 decode scoring (`encodeScoreDecode` + `.f32_t512_k512_d11`) for S=1 decode!
+                        // Plugin-exact BF16 decode scoring (`encodeScoreDecode` + single-owner
+                        // `encodeSelectAuto`: single-TG < 64K, 16-way split >= 64K / nb >= 16384).
                         const scores_f32 = try viewAs(qsa_scores, &.{ 1, m, @intCast(nb_after) }, .float32);
                         _ = try turbonax_qsa.encodeScoreDecode(dev, pcache, enc, .{
                             .q = qsa_q_rot,
@@ -6438,9 +6511,14 @@ pub fn encodeForwardStepIntoEncoder(
                             .out = scores_f32,
                         });
                         enc.memoryBarrierBuffers();
-                        _ = try turbonax_qsa.encodeSelectPacked(dev, pcache, enc, .{
+                        const split_local_d: ?qs.Tensor = if (turbonax_qsa.shouldUseSplitSelect(.float32, m_u32, nb_after, block_topk))
+                            sc.qsa_select_split_local
+                        else
+                            null;
+                        _ = try turbonax_qsa.encodeSelectAuto(dev, pcache, enc, .{
                             .scores = scores_f32,
                             .ids = ids_3d,
+                            .local_ids = split_local_d,
                             .q_offset = @intCast(slot_state.kv_pos),
                             .ratio = 4,
                             .policy = .f32_t512_k512_d11,
@@ -6448,18 +6526,42 @@ pub fn encodeForwardStepIntoEncoder(
                         enc.memoryBarrierBuffers();
                     } else {
                         // Fast composable `turbonax_qsa` NAX INT8 score/select (`#43`).
-                        const pool_q_act = try viewAs(qsa_k_pool_q.?, &.{ 1, @intCast(nb_after), 128 }, .int8);
-                        const pool_s_act = try viewAs(qsa_k_pool_s.?, &.{@intCast(nb_after)}, .float32);
+                        // When persistent `qsa_k_pool_{q,s}` are present on `slot_state`, quantize ONLY
+                        // newly pooled blocks `[q_done .. nb_after]` (O(N) across chunked prefill instead
+                        // of O(N_chunks^2), 0-ULP bit-identical because `encodeInt8RowQuant` is pure row-wise).
+                        const has_persist_q = full_idx < slot_state.qsa_k_pool_q.len and
+                            full_idx < slot_state.qsa_k_pool_s.len and
+                            full_idx < slot_state.qsa_k_pool_q_len.len;
+                        const pool_q_base = if (has_persist_q) slot_state.qsa_k_pool_q[full_idx] else qsa_k_pool_q.?;
+                        const pool_s_base = if (has_persist_q) slot_state.qsa_k_pool_s[full_idx] else qsa_k_pool_s.?;
+                        const pool_q_act = try viewAs(pool_q_base, &.{ 1, @intCast(nb_after), 128 }, .int8);
+                        const pool_s_act = try viewAs(pool_s_base, &.{@intCast(nb_after)}, .float32);
                         _ = try turbonax_qsa.int8.encodeInt8RowQuant(dev, pcache, enc, .{
                             .src = qsa_q_rot,
                             .q_out = qsa_q_q.?,
                             .s_out = qsa_q_s.?,
                         });
-                        _ = try turbonax_qsa.int8.encodeInt8RowQuant(dev, pcache, enc, .{
-                            .src = k_pool_active_3d,
-                            .q_out = pool_q_act,
-                            .s_out = pool_s_act,
-                        });
+                        if (has_persist_q) {
+                            const q_done: u32 = @min(slot_state.qsa_k_pool_q_len[full_idx], nb_cached);
+                            if (q_done < nb_after) {
+                                const delta_nb: u32 = nb_after - q_done;
+                                const src_delta = try viewAs(try slot_state.qsa_k_pools[full_idx].advanceBytes(@as(usize, q_done) * 128 * 2), &.{ 1, @intCast(delta_nb), 128 }, .bfloat16);
+                                const q_delta = try viewAs(try pool_q_base.advanceBytes(@as(usize, q_done) * 128), &.{ 1, @intCast(delta_nb), 128 }, .int8);
+                                const s_delta = try viewAs(try pool_s_base.advanceBytes(@as(usize, q_done) * 4), &.{@intCast(delta_nb)}, .float32);
+                                _ = try turbonax_qsa.int8.encodeInt8RowQuant(dev, pcache, enc, .{
+                                    .src = src_delta,
+                                    .q_out = q_delta,
+                                    .s_out = s_delta,
+                                });
+                            }
+                            if (full_idx < pending_qsa_q_len.len) pending_qsa_q_len[full_idx] = nb_after;
+                        } else {
+                            _ = try turbonax_qsa.int8.encodeInt8RowQuant(dev, pcache, enc, .{
+                                .src = k_pool_active_3d,
+                                .q_out = pool_q_act,
+                                .s_out = pool_s_act,
+                            });
+                        }
                         enc.memoryBarrierBuffers();
 
                         try encodeQsaScoreSelectTiledNax(
@@ -7292,16 +7394,19 @@ pub fn encodeForwardStepIntoEncoder(
                     .hot_tiles = hyb_ht,
                     .hot_meta = hyb_hm,
                 });
+                if (!sh_prequant) {
+                    try qs.ops.elemwiseBf16(dev, pcache, enc, sh_g.?, sh_u.?, sh_act.?, .silu_mul);
+                }
+                enc.memoryBarrierBuffers();
+                // Overlap `shared_down` concurrently with `ColdS1 + HotS1` (disjoint inputs/outputs;
+                // `sh_down` is not read until `encodeSumTopkSharedInv`).
                 if (sh_prequant) {
                     var sh_cache: linear_dispatch.ActCache = .{
                         .x_q = lin_sc_sh.quant_i8.?,
                         .x_s = lin_sc_sh.quant_s.?,
                     };
-                    try linear_dispatch.encodeLinear(dev, pcache, enc, sh_down, lw.moe.shared_down, sh_down, &sh_cache, lin_sc_sh);
-                    enc.memoryBarrierBuffers();
+                    try linear_dispatch.encodeLinear(dev, pcache, enc, lin_sc_sh.quant_i8.?, lw.moe.shared_down, sh_down, &sh_cache, lin_sc_sh);
                 } else {
-                    try qs.ops.elemwiseBf16(dev, pcache, enc, sh_g.?, sh_u.?, sh_act.?, .silu_mul);
-                    enc.memoryBarrierBuffers();
                     var sh_cache: linear_dispatch.ActCache = .{};
                     try linear_dispatch.encodeLinear(dev, pcache, enc, sh_act.?, lw.moe.shared_down, sh_down, &sh_cache, lin_sc_sh);
                 }
@@ -8021,6 +8126,7 @@ pub fn encodeForwardStepIntoEncoder(
         .ple_next_prev_toks = prep.ple_next_prev_toks,
         .pending_qsa_nb = pending_qsa_nb,
         .pending_qsa_rem = pending_qsa_rem,
+        .pending_qsa_q_len = pending_qsa_q_len,
         .full_idx = full_idx,
         .lm_rows = lm_rows,
         .used_q2_greedy_lm_head = used_q2_greedy_lm_head,
@@ -8255,6 +8361,7 @@ pub fn executeForwardStepTreeWithTopK(
         for (0..meta.full_idx) |fi| {
             if (fi < slot_state.qsa_nb_cached.len) slot_state.qsa_nb_cached[fi] = meta.pending_qsa_nb[fi];
             if (fi < slot_state.qsa_k_tail_lens.len) slot_state.qsa_k_tail_lens[fi] = meta.pending_qsa_rem[fi];
+            if (fi < slot_state.qsa_k_pool_q_len.len) slot_state.qsa_k_pool_q_len[fi] = meta.pending_qsa_q_len[fi];
         }
         if (meta.ple_conv_updated) slot_state.ple_conv_valid = true;
         if (meta.ple_prev_updated) {
@@ -8839,27 +8946,32 @@ test "forward_dataflow: [verify-ready] V01-V06 single-owner verifyReady accepts 
     }
 }
 
-test "forward_dataflow: QSA score sub-chunk tiling bounds scratch <= 2 GiB and prevents i32 overflow up to 1M" {
+test "forward_dataflow: QSA score sub-chunk tiling bounds scratch <= 48 MiB SLC cap and prevents i32 overflow up to 1M" {
     const testing = std.testing;
-    // <= 128K (nb=32768) with prefill_chunk=18432: 18432 * 32768 * 2B = 1.125 GiB -> single tile (zero extra launches).
-    try testing.expectEqual(@as(u32, 18432), computeQsaScoreTileRows(18432, 32768, .float16));
-    // 256K (nb=65536): 18432 * 65536 * 2B = 2.25 GiB -> tiled to 16384 rows (2.00 GiB exact, 64-aligned).
-    try testing.expectEqual(@as(u32, 16384), computeQsaScoreTileRows(18432, 65536, .float16));
-    // 512K (nb=131072): tiled to 8192 rows (2.00 GiB exact).
-    try testing.expectEqual(@as(u32, 8192), computeQsaScoreTileRows(18432, 131072, .float16));
-    // 1M (nb=262144): untiled 18432 * 262144 = 4.83e9 (overflows i32, 9.00 GiB); tiled to 4096 rows (2.00 GiB exact, 2^30 elems < maxInt(i32)).
+    // 16K (nb=4096) with chunk 4096: 4096 * 4096 * 2B = 32 MiB <= 48 MiB -> single tile (zero extra launches).
+    try testing.expectEqual(@as(u32, 4096), computeQsaScoreTileRows(4096, 4096, .float16));
+    // 64K (nb=16384): 48 MiB / (16384 * 2) = 1536 rows (exact 64-aligned SLC tile).
+    try testing.expectEqual(@as(u32, 1536), computeQsaScoreTileRows(18432, 16384, .float16));
+    // 128K (nb=32768): 48 MiB / (32768 * 2) = 768 rows (exact 64-aligned).
+    try testing.expectEqual(@as(u32, 768), computeQsaScoreTileRows(18432, 32768, .float16));
+    // 256K (nb=65536): 384 rows (48 MiB exact).
+    try testing.expectEqual(@as(u32, 384), computeQsaScoreTileRows(18432, 65536, .float16));
+    // 512K (nb=131072): 192 rows (48 MiB exact).
+    try testing.expectEqual(@as(u32, 192), computeQsaScoreTileRows(18432, 131072, .float16));
+    // 1M (nb=262144): floor64(48 MiB / (262144 * 2)) = 64 rows (32 MiB, fits in SLC alongside 32 MiB pool_q!).
     const tile_1m = computeQsaScoreTileRows(18432, 262144, .float16);
-    try testing.expectEqual(@as(u32, 4096), tile_1m);
+    try testing.expectEqual(@as(u32, 64), tile_1m);
     try testing.expectEqual(@as(u32, 0), tile_1m % 64);
     try testing.expect(@as(u64, tile_1m) * 262144 <= @as(u64, std.math.maxInt(i32)));
     try testing.expect(@as(u64, tile_1m) * 262144 * 2 <= QSA_SCORE_MAX_BYTES);
 
-    // Runtime tiling inside a 1M-sized buffer (`4096 * 262144` elems): early chunks (<= 58254 blocks) stay single-tile!
+    // Runtime tiling inside a 1M-sized buffer (`64 * 262144` = 16,777,216 elems = 32 MiB):
+    // at 128K (nb=32768) yields 512 rows (32 MiB); at 1M yields 64 rows.
     const buf_elems_1m: usize = @as(usize, tile_1m) * 262144;
-    try testing.expectEqual(@as(u32, 18432), computeQsaScoreRuntimeTileRows(18432, 32768, buf_elems_1m));
-    try testing.expectEqual(@as(u32, 4096), computeQsaScoreRuntimeTileRows(18432, 262144, buf_elems_1m));
+    try testing.expectEqual(@as(u32, 512), computeQsaScoreRuntimeTileRows(18432, 32768, buf_elems_1m));
+    try testing.expectEqual(@as(u32, 64), computeQsaScoreRuntimeTileRows(18432, 262144, buf_elems_1m));
 
-    // Full 35B scratch arena sizing at 1M context stays bounded well below the untiled ~11.4 GiB spike.
+    // Full 35B scratch arena sizing at 1M context stays bounded well below the old 2 GiB+ score spike.
     const cfg_35b: config.Config = .{
         .vocab_size = 248320,
         .hidden_size = 2048,
@@ -8893,7 +9005,7 @@ test "forward_dataflow: QSA score sub-chunk tiling bounds scratch <= 2 GiB and p
         4,
         .{ .nax_qsa = true, .joined_qkvi = true, .hint8_o_proj = true, .joined_hc = true, .joined_gdn = true, .joined_shared_gu = true, .coop_moe = true },
     );
-    try testing.expect(scratch_1m < 5 * 1024 * 1024 * 1024);
+    try testing.expect(scratch_1m < 3 * 1024 * 1024 * 1024);
 }
 
 test "forward_dataflow: compiles cleanly against quicksilver ops, turbonax, and qwen4_model" {
