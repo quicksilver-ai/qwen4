@@ -213,4 +213,9 @@ test "routes/rdna: validates RDNA GGUF pack, binds Qwen4 RDNA HSACO kernels, and
     var bad_exp = cfg;
     bad_exp.num_experts = 64;
     try testing.expectError(error.InvalidLayerGeometry, qwen4.routes.rdna.validateAndSummarize(bad_exp, 16384, 0));
+    // #69 B3: ple_conv_kernel != 4 must fail closed when has_ple is true.
+    var bad_ple_k = cfg;
+    bad_ple_k.has_ple = true;
+    bad_ple_k.ple_conv_kernel = 6;
+    try testing.expectError(error.InvalidLayerGeometry, qwen4.routes.rdna.validateAndSummarize(bad_ple_k, 16384, 0));
 }

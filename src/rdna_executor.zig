@@ -32,24 +32,24 @@ const route_types = @import("routes/types.zig");
 const gguf = @import("shared/gguf_weights.zig");
 const rdna_plan = @import("routes/rdna/plan.zig");
 
-pub const MAX_PREFILL_CHUNK: u32 = 512;
-pub const MAX_DECODE_BATCH: u32 = 8; // verify chain capacity (`k_delta128_b8_fast`)
+pub const MAX_PREFILL_CHUNK: u32 = rdna_plan.MAX_PREFILL_CHUNK;
+pub const MAX_DECODE_BATCH: u32 = rdna_plan.MAX_DECODE_BATCH; // verify chain capacity (`k_delta128_b8_fast`)
 pub const MAX_CB_DECODE_SLOTS: u32 = 4; // independent continuous-batching slots (`k_delta128_cb` `s_slot[4]`)
 pub const MAX_DFLASH2_DRAFT: u32 = 7;
-pub const QSA_POOL_STRIDE: u32 = 4;
+pub const QSA_POOL_STRIDE: u32 = rdna_plan.QSA_POOL_STRIDE;
 pub const QSA_KEEP_BLOCKS: u32 = 512;
 pub const QSA_SPLIT_CHUNKS: u32 = 33;
-pub const GDN_V_HEADS: u32 = 32;
-pub const GDN_HEAD_DIM: u32 = 128;
-pub const GDN_CONV_HISTORY: u32 = 3;
-pub const GDN_CONV_CHANNELS: u32 = 8192;
+pub const GDN_V_HEADS: u32 = rdna_plan.GDN_V_HEADS;
+pub const GDN_HEAD_DIM: u32 = rdna_plan.GDN_HEAD_DIM;
+pub const GDN_CONV_HISTORY: u32 = rdna_plan.GDN_CONV_HISTORY;
+pub const GDN_CONV_CHANNELS: u32 = rdna_plan.GDN_CONV_CHANNELS;
 pub const GDN_QKVZ_ROW_ELEMS: u32 = 12288; // [8192 QKV | 4096 Z]
 pub const GDN_QKVZ_ROW_BYTES: u64 = GDN_QKVZ_ROW_ELEMS * @sizeOf(f32); // 49,152 B
 pub const GDN_Z_OFFSET_BYTES: u64 = GDN_CONV_CHANNELS * @sizeOf(f32); // 32,768 B
-pub const PLE_CONV_HISTORY: u32 = 9;
+pub const PLE_CONV_HISTORY: u32 = rdna_plan.PLE_CONV_HISTORY;
 pub const PLE_CONV_MAX_B: u32 = 8; // `qs_fusion_ple_conv_add_f32` hard contract `1 <= B <= 8`
-pub const MOE_EXPERTS: u32 = 256;
-pub const MOE_TOPK: u32 = 8;
+pub const MOE_EXPERTS: u32 = rdna_plan.SUPPORTED_MOE_EXPERTS;
+pub const MOE_TOPK: u32 = rdna_plan.SUPPORTED_MOE_TOPK;
 pub const EINFO_BYTES: u64 = 65_536;
 /// Exact `einfo` sub-region offsets read by `pf_gemm_moe_{gu,dn}_*_c512` (`E3`).
 pub const EINFO_TILE_COUNTS_OFF: u64 = 0x800; // `tile_counts[0]` at +0x800, `tile_counts[1]` at +0x804
@@ -60,10 +60,10 @@ pub const INDEXER_ROW_ELEMS: u32 = 640;
 pub const INDEXER_K_BYTE_OFF: u64 = 512 * @sizeOf(f32); // +2048 B inside each [640] row
 pub const Q8_1_BLOCK_ELEMS: u32 = 32;
 pub const Q8_1_BLOCK_BYTES: u32 = 40;
-pub const DFLASH2_WINDOW: u32 = 2048;
-pub const DFLASH2_KV_HEADS: u32 = 2;
-pub const DFLASH2_HEAD_DIM: u32 = 128;
-pub const DFLASH2_TAPS: u32 = 5;
+pub const DFLASH2_WINDOW: u32 = rdna_plan.DFLASH2_WINDOW;
+pub const DFLASH2_KV_HEADS: u32 = rdna_plan.DFLASH2_KV_HEADS;
+pub const DFLASH2_HEAD_DIM: u32 = rdna_plan.DFLASH2_HEAD_DIM;
+pub const DFLASH2_TAPS: u32 = rdna_plan.DFLASH2_TAPS;
 pub const ROPE_THETA_QWEN4: f32 = 10_000_000.0;
 pub const RMS_EPS_QWEN4: f32 = 1e-6;
 pub const QSA_ATTN_SCALE: f32 = 0.0625; // 1 / sqrt(256)
@@ -258,35 +258,21 @@ pub fn computeRdnaMemoryPlan(
     const ctx: u64 = @max(context_window, 1);
     const hidden: u64 = @max(cfg.hidden_size, 256);
     const vocab: u64 = @max(cfg.vocab_size, 1);
-    const kv_heads: u64 = @max(cfg.num_key_value_heads, 1);
     const head_dim: u64 = @max(cfg.head_dim, 128);
-
-    var n_full: u64 = 0;
-    var n_gdn: u64 = 0;
-    var n_ple: u64 = 0;
-    for (0..cfg.num_hidden_layers) |l| {
-        if (cfg.isFullAttnLayer(@intCast(l))) n_full += 1 else n_gdn += 1;
-        if (cfg.isPleLayer(@intCast(l))) n_ple += 1;
-    }
-
-    const per_slot_kv = alignUp(n_full * 2 * ctx * kv_heads * head_dim * @sizeOf(f32), 4096);
     const n_blocks = (ctx + QSA_POOL_STRIDE - 1) / QSA_POOL_STRIDE;
-    const per_slot_qsa_ik = alignUp(n_full * ctx * 128 * @sizeOf(f32), 4096);
-    const per_slot_qsa_idx = alignUp(n_full * n_blocks * 128 * @sizeOf(u16), 4096);
-    const one_gdn_state = @as(u64, GDN_V_HEADS) * GDN_HEAD_DIM * GDN_HEAD_DIM * @sizeOf(f32);
-    const per_slot_gdn_state = alignUp(n_gdn * one_gdn_state, 4096);
-    const per_slot_gdn_ckpt = alignUp(n_gdn * (1 + MAX_DECODE_BATCH) * one_gdn_state, 4096);
-    const per_slot_conv = alignUp(n_gdn * GDN_CONV_HISTORY * GDN_CONV_CHANNELS * @sizeOf(f32), 4096);
-    const per_slot_conv_ckpt = alignUp(n_gdn * (1 + MAX_DECODE_BATCH) * GDN_CONV_HISTORY * GDN_CONV_CHANNELS * @sizeOf(f32), 4096);
-    const one_ple_state = @as(u64, PLE_CONV_HISTORY) * (4 * hidden) * @sizeOf(f32);
-    const per_slot_ple = alignUp(n_ple * one_ple_state, 4096);
-    const per_slot_ple_ckpt = alignUp(n_ple * (1 + MAX_DECODE_BATCH) * one_ple_state, 4096);
-    const per_slot_df = alignUp(5 * 2 * DFLASH2_WINDOW * DFLASH2_KV_HEADS * DFLASH2_HEAD_DIM * @sizeOf(f32) +
-        MAX_DECODE_BATCH * DFLASH2_TAPS * hidden * @sizeOf(f32), 4096);
 
-    const per_slot_total = per_slot_kv + per_slot_qsa_ik + per_slot_qsa_idx +
-        per_slot_gdn_state + per_slot_gdn_ckpt + per_slot_conv + per_slot_conv_ckpt +
-        per_slot_ple + per_slot_ple_ckpt + per_slot_df;
+    const slot = rdna_plan.computeRdnaSlotLayout(cfg, context_window);
+    const per_slot_kv = slot.kv_bytes;
+    const per_slot_qsa_ik = slot.qsa_ik_bytes;
+    const per_slot_qsa_idx = slot.qsa_idx_bytes;
+    const per_slot_gdn_state = slot.gdn_state_bytes;
+    const per_slot_gdn_ckpt = slot.gdn_ckpt_bytes;
+    const per_slot_conv = slot.conv_bytes;
+    const per_slot_conv_ckpt = slot.conv_ckpt_bytes;
+    const per_slot_ple = slot.ple_bytes;
+    const per_slot_ple_ckpt = slot.ple_ckpt_bytes;
+    const per_slot_df = slot.dflash2_bytes;
+    const per_slot_total = slot.total_bytes;
 
     const padded_chunk = alignUp(chunk, 16);
     var cur: u64 = 0;
@@ -915,6 +901,31 @@ pub const RdnaExecutor = struct {
         return @max(@as(usize, resolved_chunk), @as(usize, MAX_DECODE_BATCH)) * @as(usize, hidden_size);
     }
 
+    /// Single-owner load sizing shared between `planLoadBytes` and `init` (#69 B1).
+    pub const RdnaLoadSizing = struct {
+        plan: RdnaMemoryPlan,
+        weight_bytes: u64,
+        total_bytes: u64,
+    };
+
+    pub fn computeLoadSizing(
+        idx: *const gguf.GgufIndex,
+        cfg: config.Config,
+        context_window: u32,
+        resolved_chunk: u32,
+        conc: u32,
+    ) RdnaExecutorError!RdnaLoadSizing {
+        const plan = computeRdnaMemoryPlan(cfg, context_window, resolved_chunk, conc);
+        const aligned_weights = try idx.alignedDeviceWeightBytes(256);
+        const weight_bytes = alignUp(@max(aligned_weights, 65_536), 65_536);
+        const total_bytes = std.math.add(u64, weight_bytes, plan.totalNonWeightBytes(conc)) catch return error.IntegerOverflow;
+        return .{
+            .plan = plan,
+            .weight_bytes = weight_bytes,
+            .total_bytes = total_bytes,
+        };
+    }
+
     /// Single-owner load-time byte planner matching `RdnaExecutor.init` (#69 P0-3).
     pub fn planLoadBytes(
         allocator: Allocator,
@@ -932,10 +943,7 @@ pub const RdnaExecutor = struct {
         defer idx.deinit();
         try gguf.validateQwen4GgufIndex(&idx, cfg);
 
-        const plan = computeRdnaMemoryPlan(cfg, context_window, resolved_chunk, conc);
-        const aligned_weights = try idx.alignedDeviceWeightBytes(256);
-        const weight_bytes = alignUp(@max(aligned_weights, 65_536), 65_536);
-        return std.math.add(u64, weight_bytes, plan.totalNonWeightBytes(conc)) catch return error.IntegerOverflow;
+        return (try computeLoadSizing(&idx, cfg, context_window, resolved_chunk, conc)).total_bytes;
     }
 
     pub fn init(
@@ -964,11 +972,10 @@ pub const RdnaExecutor = struct {
         errdefer idx.deinit();
         try gguf.validateQwen4GgufIndex(&idx, cfg);
 
-        const plan = computeRdnaMemoryPlan(cfg, context_window, resolved_chunk, conc);
-        const aligned_weights = try idx.alignedDeviceWeightBytes(256);
-        const weight_bytes = alignUp(@max(aligned_weights, 65_536), 65_536);
-        const total_bytes = std.math.add(u64, weight_bytes, plan.totalNonWeightBytes(conc)) catch return error.IntegerOverflow;
-        if (memory_budget_bytes > 0 and total_bytes > memory_budget_bytes) {
+        const sizing = try computeLoadSizing(&idx, cfg, context_window, resolved_chunk, conc);
+        const plan = sizing.plan;
+        const weight_bytes = sizing.weight_bytes;
+        if (memory_budget_bytes > 0 and sizing.total_bytes > memory_budget_bytes) {
             return error.MemoryBudgetExceeded;
         }
 
@@ -1014,8 +1021,7 @@ pub const RdnaExecutor = struct {
             const sf = std.Io.Dir.cwd().openFile(io, idx.shard_paths[si], .{}) catch return error.ShardReadFailed;
             defer sf.close(io);
             for (manifest.tensors) |t| {
-                if (std.mem.eql(u8, t.name, "per_layer_token_embd.weight") or
-                    std.mem.eql(u8, t.name, "token_embd.weight")) continue;
+                if (gguf.isHostResidentTensor(t.name)) continue;
                 upload_cur = alignUp(upload_cur, 256);
                 if (upload_cur + t.byte_len > weights_arena.capacity()) return error.MemoryBudgetExceeded;
                 var rem: u64 = t.byte_len;
@@ -1341,10 +1347,6 @@ pub const RdnaExecutor = struct {
             self.mem_plan.logits_host_bytes;
     }
 
-    pub fn activeMemoryBytes(self: *const RdnaExecutor) u64 {
-        return self.nonSlotMemoryBytes() + @as(u64, self.state_arena.capacity());
-    }
-
     pub fn logitsRow(self: *const RdnaExecutor, row: usize) ?[]const f32 {
         const v: usize = @intCast(self.cfg.vocab_size);
         const off = row * v;
@@ -1371,6 +1373,7 @@ pub const RdnaExecutor = struct {
         var off: usize = 0;
         var total_dispatches: u32 = 0;
         var total_cmd_bufs: u32 = 0;
+        var total_drains: u32 = 0;
         while (off < tokens.len) {
             const step = prefillSubChunkLen(tokens.len - off, self.prefill_chunk);
             const emit = is_last_chunk and (off + step == tokens.len);
@@ -1385,12 +1388,13 @@ pub const RdnaExecutor = struct {
             if (self.last_receipt) |rc| {
                 total_dispatches += rc.dispatches;
                 total_cmd_bufs += rc.cmd_bufs;
+                total_drains += rc.host_sync_drains;
             }
             off += step;
         }
         self.last_receipt = .{
             .cmd_bufs = total_cmd_bufs,
-            .host_sync_drains = 0,
+            .host_sync_drains = total_drains,
             .rt_jit = 0,
             .dispatches = total_dispatches,
             .tokens_processed = @intCast(tokens.len),
