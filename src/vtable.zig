@@ -250,6 +250,7 @@ fn cProbe(_: Str, config_json: Str, out: *Verdict) callconv(.c) bool {
 }
 
 fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
+    model_weights.clearRefusal();
     const alloc = std.heap.page_allocator;
     const cfg = config_mod.parseConfigJson(alloc, o.config_json.slice()) catch |err| {
         return verdictFromOpenError(err);
@@ -451,6 +452,7 @@ fn cOpen(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) callconv
 }
 
 fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) !*Handle {
+    model_weights.clearRefusal();
     if (std.mem.trim(u8, o.settings_json.slice(), " \t\r\n").len > 0) {
         out_verdict.* = Verdict.refuse(.unsupported, "qwen4: reserved settings_json must be empty");
         return error.UnsupportedSettings;

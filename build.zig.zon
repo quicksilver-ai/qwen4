@@ -33,10 +33,11 @@
             .url = "git+https://github.com/davidtai/turbonax.git#b75cf2040feb40f4fb9b013ce0012fa74bc177ca",
             .hash = "turbonax-0.1.0-1X9VxAY-DgExz3nlwbB9EM0fwopbT2is9vKWvZxWifTQ",
         },
-        // Staging branch (aligned to quicksilver 7f02a5b5) ONLY for not-yet-split families.
+        // Staging branch (aligned to quicksilver 7f02a5b5 + #77 deterministic DET_I32=2 BF16 MoE scatter)
+        // ONLY for not-yet-split families.
         .turbonax_staging = .{
-            .url = "git+https://github.com/davidtai/turbonax.git#769f7eea208a74c272f77cacb673edaaff381bf3",
-            .hash = "turbonax-0.2.0-1X9VxNq0MACbsDK2EvGO18Lah-wg_CatorkJGWLjGlzG",
+            .url = "git+https://github.com/davidtai/turbonax.git#b07cbc0f47c7dad7194370dc3d5b8eb1d34dd2c8",
+            .hash = "turbonax-0.2.0-1X9VxDiAMQDQfFX8THIl1OFMEPtinH9UwOGlaWG_VKZC",
         },
     },
 }

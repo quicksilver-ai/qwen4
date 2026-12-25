@@ -743,6 +743,7 @@ pub const MetalExecutor = struct {
         device_profile_opt: ?turbonax_nax_bf16.affine_matmul.DeviceProfile,
         supports_nax: bool,
     ) ExecutorError!OpenPlan {
+        model_weights.clearRefusal();
         const resolved_chunk: u32 = route.resolvePrefillChunk(prefill_chunk, context_window);
         const profile: turbonax_nax_bf16.affine_matmul.DeviceProfile = device_profile_opt orelse .{ .arch_size = 'd', .gpu_cores = 80 };
 

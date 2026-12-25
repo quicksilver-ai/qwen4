@@ -2336,6 +2336,10 @@ pub fn refusal() []const u8 {
     return refusal_buf[0..refusal_len];
 }
 
+pub fn clearRefusal() void {
+    refusal_len = 0;
+}
+
 pub fn setRefusalFmt(comptime fmt: []const u8, args: anytype) void {
     const text = std.fmt.bufPrint(&refusal_buf, fmt, args) catch &refusal_buf;
     refusal_len = text.len;

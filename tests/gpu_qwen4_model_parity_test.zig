@@ -9184,11 +9184,12 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers + MTP of the pack's te
     for (0..VIEWS) |i| {
         const base = &logits[i];
         for (0..RUNS) |run| for (&logits[run * VIEWS + i]) |v| try std.testing.expect(std.math.isFinite(v));
-        // Not bit equal for long steps: the Q4-G64 expert kernel adds rows with float atomics.
+        // Bit-exact across repeats at every prompt length (`turbonax` #77 DET_I32=2 scatter, zero float atomics).
         const again = Diff.of(base, &logits[VIEWS + i]);
         const same = Diff.of(base, &logits[2 * VIEWS + i]);
         const other = Diff.of(base, &logits[3 * VIEWS + i]);
         std.debug.print("[oq4e-real-layout] prompt={d} {s}: again {d:.4} sd, same model in BF16 {d:.4} sd, other gate {d:.4} sd\n", .{ LENS[i / 2], ([_][]const u8{ "prefill", "decode" })[i % 2], again, same, other });
+        try std.testing.expectEqual(@as(f32, 0.0), again);
         // The quantized gate and the PLE scale have the right value at every step size: BF16 rounding
         // apart, the same model gives the same logits, and one with a different gate does not.
         try std.testing.expect(@max(again, same) * 8 < other);

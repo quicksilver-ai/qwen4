@@ -1081,7 +1081,6 @@ pub const StepScratchTensors = struct {
     moe_y2_hi: ?qs.Tensor,
     moe_y2_ovf: ?qs.Tensor,
     moe_y2_rovf: ?qs.Tensor,
-    moe_y2_f32: ?qs.Tensor,
     moe_y2_bf16: ?qs.Tensor,
     coop_tiles: ?qs.Tensor,
     coop_tcount: ?qs.Tensor,
@@ -1276,7 +1275,6 @@ pub const StepScratchPlan = struct {
     moe_y2_hi: usize,
     moe_y2_ovf: usize,
     moe_y2_rovf: usize,
-    moe_y2_f32: usize,
     moe_y2_bf16: usize,
     coop_tiles: usize,
     coop_tcount: usize,
@@ -1518,7 +1516,6 @@ pub const StepScratchPlan = struct {
             .moe_y2_hi = slots[self.moe_y2_hi],
             .moe_y2_ovf = slots[self.moe_y2_ovf],
             .moe_y2_rovf = slots[self.moe_y2_rovf],
-            .moe_y2_f32 = slots[self.moe_y2_f32],
             .moe_y2_bf16 = slots[self.moe_y2_bf16],
             .coop_tiles = slots[self.coop_tiles],
             .coop_tcount = slots[self.coop_tcount],
@@ -1892,7 +1889,6 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const moe_y2_hi = plan.addInPhase("moe_y2_hi", &.{ m, h }, .int32, need_legacy_moe, PHASE_MOE) catch unreachable;
     const moe_y2_ovf = plan.addInPhase("moe_y2_ovf", &.{1}, .uint32, need_legacy_moe, PHASE_MOE) catch unreachable;
     const moe_y2_rovf = plan.addInPhase("moe_y2_rovf", &.{@intCast((spec.tokens_in_step + 31) / 32)}, .uint32, need_legacy_moe, PHASE_MOE) catch unreachable;
-    const moe_y2_f32 = plan.addInPhase("moe_y2_f32", &.{ m, h }, .float32, need_legacy_moe, PHASE_MOE) catch unreachable;
     const moe_y2_bf16 = plan.addInPhase("moe_y2_bf16", &.{ m, h }, .bfloat16, need_legacy_moe, PHASE_MOE) catch unreachable;
     const ta_u32: u32 = @intCast(ta);
     const coop_max_tiles: i32 = @intCast(turbonax_nax_int8.prefill_route_sort.b256MaxTiles(ta_u32));
@@ -2074,7 +2070,6 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .moe_y2_hi = moe_y2_hi,
         .moe_y2_ovf = moe_y2_ovf,
         .moe_y2_rovf = moe_y2_rovf,
-        .moe_y2_f32 = moe_y2_f32,
         .moe_y2_bf16 = moe_y2_bf16,
         .coop_tiles = coop_tiles,
         .coop_tcount = coop_tcount,
@@ -2850,16 +2845,31 @@ fn encodeMoeM1Impl(
                 enc.memoryBarrierBuffers();
                 try qs.ops.elemwiseBf16(dev, pcache, enc, moe_g, moe_u, moe_mid, .silu_mul);
             }
-            const y2_f32 = try scratch.allocTensor(&.{ 1, h }, .float32);
+            const y2_acc = try scratch.allocTensor(&.{ 1, h }, .int32);
+            const y2_hi = try scratch.allocTensor(&.{ 1, h }, .int32);
+            const y2_ovf = try scratch.allocTensor(&.{1}, .uint32);
+            const y2_rovf = try scratch.allocTensor(&.{1}, .uint32);
             const y2_bf16 = try scratch.allocTensor(&.{ 1, h }, .bfloat16);
-            try qs.ops.fillU32(dev, pcache, enc, try viewAs(y2_f32, &.{h}, .uint32), 0);
+            try qs.ops.fillU32(dev, pcache, enc, try viewAs(y2_acc, &.{h}, .uint32), 0);
+            try qs.ops.fillU32(dev, pcache, enc, try viewAs(y2_hi, &.{h}, .uint32), 0);
+            try qs.ops.fillU32(dev, pcache, enc, y2_ovf, 0);
+            try qs.ops.fillU32(dev, pcache, enc, y2_rovf, 0);
             enc.memoryBarrierBuffers();
-            _ = try turbonax.nax_bf16.moe_dispatch.encodeMoe(dev, pcache, enc, .{ .expert_offsets = moe_offs, .token_indices = moe_id_toks }, moe_mid, w2_bf, .{ .weighted_scatter_f32 = .{
+            _ = try turbonax.nax_bf16.moe_dispatch.encodeMoe(dev, pcache, enc, .{ .expert_offsets = moe_offs, .token_indices = moe_id_toks }, moe_mid, w2_bf, .{ .det_i32_scatter = .{
                 .scatter_indices = moe_toks,
                 .route_weights = moe_rws,
-            } }, y2_f32, max_m_tiles);
+                .y_hi = y2_hi,
+                .y_ovf = y2_ovf,
+                .y_row_ovf = y2_rovf,
+            } }, y2_acc, max_m_tiles);
             enc.memoryBarrierBuffers();
-            try qs.ops.cast(dev, pcache, enc, y2_f32, y2_bf16);
+            _ = try turbonax.nax_int8.moe_det_i32.encodeDetI32FinalizePlain(dev, pcache, enc, .{
+                .y_acc = y2_acc,
+                .y_hi = y2_hi,
+                .y_ovf = y2_ovf,
+                .y_row_ovf = y2_rovf,
+                .y_out = y2_bf16,
+            });
             const sg_sig_bf16 = try scratch.allocTensor(&.{1}, .bfloat16);
             const sh_gated = try scratch.allocTensor(&.{ 1, h }, .bfloat16);
             if (gate_is_quant) {
@@ -3824,7 +3834,6 @@ pub fn encodeForwardStepIntoEncoder(
     const moe_y2_hi = sc.moe_y2_hi;
     const moe_y2_ovf = sc.moe_y2_ovf;
     const moe_y2_rovf = sc.moe_y2_rovf;
-    const moe_y2_f32 = sc.moe_y2_f32;
     const moe_y2_bf16 = sc.moe_y2_bf16;
 
     const sh_g = sc.sh_g;
@@ -6412,7 +6421,6 @@ pub fn encodeForwardStepIntoEncoder(
         const moe_y2_hi_t = moe_y2_hi.?;
         const moe_y2_ovf_t = moe_y2_ovf.?;
         const moe_y2_rovf_t = moe_y2_rovf.?;
-        const moe_y2_f32_t = moe_y2_f32.?;
         const moe_y2_bf16_t = moe_y2_bf16.?;
         const sg_sig_bf16_t = sg_sig_bf16.?;
         const sg_sig_f32_t = sg_sig_f32.?;
@@ -6557,17 +6565,30 @@ pub fn encodeForwardStepIntoEncoder(
                     enc.memoryBarrierBuffers();
                     try qs.ops.elemwiseBf16(dev, pcache, enc, moe_g_t, moe_u_t, moe_mid, .silu_mul);
                 }
-                try qs.ops.fillF32(dev, pcache, enc, try viewAs(moe_y2_f32_t, &.{m * h}, .float32), 0.0);
+                // Unbounded deterministic DET_I32=2 scatter + finalize (`turbonax` #77; zero float atomics).
+                try qs.ops.fillU32(dev, pcache, enc, try viewAs(moe_y2_acc, &.{m * h}, .uint32), 0);
+                try qs.ops.fillU32(dev, pcache, enc, try viewAs(moe_y2_hi_t, &.{m * h}, .uint32), 0);
+                try qs.ops.fillU32(dev, pcache, enc, moe_y2_ovf_t, 0);
+                try qs.ops.fillU32(dev, pcache, enc, moe_y2_rovf_t, 0);
                 enc.memoryBarrierBuffers();
 
-                _ = try turbonax.nax_bf16.moe_dispatch.encodeMoe(dev, pcache, enc, .{ .expert_offsets = moe_offs_t, .token_indices = moe_id_toks_t }, moe_mid, w2_bf, .{ .weighted_scatter_f32 = .{
+                _ = try turbonax.nax_bf16.moe_dispatch.encodeMoe(dev, pcache, enc, .{ .expert_offsets = moe_offs_t, .token_indices = moe_id_toks_t }, moe_mid, w2_bf, .{ .det_i32_scatter = .{
                     .scatter_indices = moe_toks_t,
                     .route_weights = moe_rws_t,
-                } }, moe_y2_f32_t, max_m_tiles);
+                    .y_hi = moe_y2_hi_t,
+                    .y_ovf = moe_y2_ovf_t,
+                    .y_row_ovf = moe_y2_rovf_t,
+                } }, moe_y2_acc, max_m_tiles);
                 telemetry.record(.moe_stage2);
                 enc.memoryBarrierBuffers();
 
-                try qs.ops.cast(dev, pcache, enc, moe_y2_f32_t, moe_y2_bf16_t);
+                _ = try turbonax.nax_int8.moe_det_i32.encodeDetI32FinalizePlain(dev, pcache, enc, .{
+                    .y_acc = moe_y2_acc,
+                    .y_hi = moe_y2_hi_t,
+                    .y_ovf = moe_y2_ovf_t,
+                    .y_row_ovf = moe_y2_rovf_t,
+                    .y_out = moe_y2_bf16_t,
+                });
                 const sg_logit = if (lw.moe.shared_expert_gate != .bf16) r_sg_quant.? else r_sg;
                 if (sg_logit.dtype == .float32) {
                     try qs.ops.sigmoid(dev, pcache, enc, sg_logit, sg_sig_f32_t, .mlx);

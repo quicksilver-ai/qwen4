@@ -763,5 +763,18 @@ test "planOpen P02: PendingMtpQ4Sink reservePlan matches push job count" {
     try testing.expectEqual(plan_len, load_len);
 }
 
+test "planOpen refusal hygiene: stale threadlocal refusal never leaks across cLoadBytes calls" {
+    mw.setRefusalFmt("stale pack-A linear layout error", .{});
+    try testing.expect(mw.refusal().len > 0);
+    const vt = qwen4.vtable.qs_model_vtable_v1();
+    var out_bytes: u64 = 0;
+    var open: qwen4.vtable.Open = std.mem.zeroes(qwen4.vtable.Open);
+    open.config_json = qwen4.vtable.Str.of("{invalid json");
+    const v = vt.load_bytes(&open, &out_bytes);
+    try testing.expect(v.code != .ok);
+    try testing.expect(std.mem.indexOf(u8, v.why.slice(), "stale pack-A") == null);
+    try testing.expectEqual(@as(usize, 0), mw.refusal().len);
+}
+
 
 
