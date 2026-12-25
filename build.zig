@@ -370,7 +370,9 @@ pub fn build(b: *std.Build) void {
     _ = run_air_check.addOutputFileArg("qwen4_air_check.ok");
     const air_check_step = b.step("air-check", "Compile and lint Metal 4.0 LLVM AIR (0 allocas, 0 outlined helpers) for all 16 qwen4_model shaders");
     air_check_step.dependOn(&run_air_check.step);
-    test_step.dependOn(&run_air_check.step);
+    if (host_target.result.os.tag == .macos) {
+        test_step.dependOn(&run_air_check.step);
+    }
 
     // ── Quickpack (`qpk scan`) supply-chain & fixture hygiene check ──────────
     // Runs Quickpack's real `scanner.zig` (`ScanMode.package`) across every tracked

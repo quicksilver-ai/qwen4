@@ -27,7 +27,9 @@ pub const model_weights = @import("shared/model_weights.zig");
 pub const linear_dispatch = @import("shared/linear_dispatch.zig");
 pub const quickweights = @import("shared/quickweights.zig");
 pub const qwen4_math_ref = @import("shared/qwen4_math_ref.zig");
+pub const gguf_weights = @import("shared/gguf_weights.zig");
 pub const metal_executor = @import("metal_executor.zig");
+pub const rdna_executor = @import("rdna_executor.zig");
 pub const served_capture = @import("shared/served_capture.zig");
 
 comptime {
@@ -61,5 +63,7 @@ test {
     _ = linear_dispatch;
     _ = quickweights;
     _ = qwen4_math_ref;
+    _ = gguf_weights;
     _ = metal_executor;
+    _ = rdna_executor;
 }
