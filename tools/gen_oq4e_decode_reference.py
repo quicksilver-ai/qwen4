@@ -4,7 +4,7 @@
 
     python -B gen_oq4e_decode_reference.py <oMLX source tree> tests/data
 
-Writes oq4e_decode_hc.bin (hyper-connection step) and oq4e_decode_moe.bin (router, routed experts and
+Writes oq4e_decode_hc.safetensors (hyper-connection step) and oq4e_decode_moe.safetensors (router, routed experts and
 shared expert). Weights and inputs are invented; tests/oq4e_decode_fixture.zig builds the same ones.
 
 16 rows. A row has the same reference at every row count from 1 to 16.
@@ -14,8 +14,16 @@ shared expert). Weights and inputs are invented; tests/oq4e_decode_fixture.zig b
 All values are little-endian bf16 bits, except the experts (uint16), in the order written below. The
 last 8 bytes are a checksum of the inputs.
 """
+import json
 import os
+import struct
 import sys
+
+
+def pack_safetensors(raw: bytes) -> bytes:
+    hdr = json.dumps({"data": {"dtype": "U8", "shape": [len(raw)], "data_offsets": [0, len(raw)]}}, separators=(",", ":")).encode("utf-8")
+    hdr += b" " * ((-len(hdr)) % 8)
+    return struct.pack("<Q", len(hdr)) + hdr + raw
 
 sys.path.insert(0, sys.argv[1])
 import mlx.core as mx
@@ -153,10 +161,11 @@ def hyper_connection(out):
     for i, name in enumerate(("mixed", "inject")):
         print(f"{name}: relative error to float64: fused {err(plain[i], want[i]):.2e}, unfused {err(unfused[i], want[i]):.2e};",
               f"values with equal bits {(raw(plain[i]) == raw(unfused[i])).mean():.0%}")
-    (Path(out) / "oq4e_decode_hc.bin").write_bytes(
-        b"".join(raw(x).tobytes() for x in (*plain, *written))
-        + checksum(*parts_of(m.input_mix_weight_down), *parts_of(m.input_mix_weight_up), *parts_of(m.block_inject_weight),
-                   m.hc_norm.weight, stream, branch, gate))
+    (Path(out) / "oq4e_decode_hc.safetensors").write_bytes(
+        pack_safetensors(
+            b"".join(raw(x).tobytes() for x in (*plain, *written))
+            + checksum(*parts_of(m.input_mix_weight_down), *parts_of(m.input_mix_weight_up), *parts_of(m.block_inject_weight),
+                       m.hc_norm.weight, stream, branch, gate)))
 
 
 def experts(out):
@@ -215,10 +224,11 @@ def experts(out):
             y = routed.routed_window(plan, x[:rows], inds[:rows], scores[:rows])
         print(f"experts, oMLX fused {rows:2d} rows: equal to stock one row at a time:", same(y.reshape(rows, -1), ref[5][:rows]))
     parts = [np.array(ref[0]).astype("<u2")] + [raw(r) for r in ref[1:]]
-    (Path(out) / "oq4e_decode_moe.bin").write_bytes(
-        b"".join(p.tobytes() for p in parts)
-        + checksum(*gate_up, *down, *parts_of(m.shared_expert.gate_proj), *parts_of(m.shared_expert.up_proj),
-                   *parts_of(m.shared_expert.down_proj), *parts_of(m.shared_expert_gate), m.gate.weight, x))
+    (Path(out) / "oq4e_decode_moe.safetensors").write_bytes(
+        pack_safetensors(
+            b"".join(p.tobytes() for p in parts)
+            + checksum(*gate_up, *down, *parts_of(m.shared_expert.gate_proj), *parts_of(m.shared_expert.up_proj),
+                       *parts_of(m.shared_expert.down_proj), *parts_of(m.shared_expert_gate), m.gate.weight, x)))
     print("spread of the output:", float(mx.std(ref[5].astype(mx.float32))), "experts used:", len(np.unique(parts[0])))
 
 

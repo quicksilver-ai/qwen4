@@ -4,7 +4,7 @@
 //! instead of 256). Weights and inputs are invented. tools/gen_oq4e_decode_reference.py builds the
 //! same ones and writes the references.
 //!
-//! Uses only std, so that a kernel repository can copy this file and the two .bin files.
+//! Uses only std, so that a kernel repository can copy this file and the two .safetensors files.
 //! The result of a row must not depend on the number of rows in the step.
 
 const std = @import("std");
@@ -70,17 +70,18 @@ pub const hyper = struct {
         signed(4, 1024, 0x1p-10, 1, gate);
     }
 
-    const data align(4) = @embedFile("data/oq4e_decode_hc.bin").*;
+    const raw align(4) = @embedFile("data/oq4e_decode_hc.safetensors").*;
+    const data: []align(4) const u8 = safetensorsPayload(&raw);
     const MIXED = ROWS * H;
     const INJECT = ROWS * HC;
     const STREAM = ROWS * HC * H;
     /// Without a pending write.
-    pub const plain = .{ .mixed = part(&data, 0, MIXED), .inject = part(&data, MIXED, INJECT) };
+    pub const plain = .{ .mixed = part(data, 0, MIXED), .inject = part(data, MIXED, INJECT) };
     /// With the pending write. `stream` is the written stream.
     pub const written = .{
-        .stream = part(&data, MIXED + INJECT, STREAM),
-        .mixed = part(&data, MIXED + INJECT + STREAM, MIXED),
-        .inject = part(&data, 2 * MIXED + INJECT + STREAM, INJECT),
+        .stream = part(data, MIXED + INJECT, STREAM),
+        .mixed = part(data, MIXED + INJECT + STREAM, MIXED),
+        .inject = part(data, 2 * MIXED + INJECT + STREAM, INJECT),
     };
     comptime {
         std.debug.assert(data.len == 2 * (2 * MIXED + 2 * INJECT + STREAM) + 8);
@@ -109,19 +110,20 @@ pub const moe = struct {
         signed(5, 4096, 0x1p-10, 0, out);
     }
 
-    const data align(4) = @embedFile("data/oq4e_decode_moe.bin").*;
+    const raw align(4) = @embedFile("data/oq4e_decode_moe.safetensors").*;
+    const data: []align(4) const u8 = safetensorsPayload(&raw);
     const PAIRS = ROWS * TOPK;
     /// Chosen experts [ROWS, TOPK], in stock's order.
-    pub const experts = part(&data, 0, PAIRS);
-    pub const scores = part(&data, PAIRS, PAIRS);
+    pub const experts = part(data, 0, PAIRS);
+    pub const scores = part(data, PAIRS, PAIRS);
     /// silu(gate) * up of the routed experts, [ROWS, TOPK, I].
-    pub const routed_act = part(&data, 2 * PAIRS, PAIRS * I);
+    pub const routed_act = part(data, 2 * PAIRS, PAIRS * I);
     /// silu(gate) * up of the shared expert, [ROWS, I].
-    pub const shared_act = part(&data, 2 * PAIRS + PAIRS * I, ROWS * I);
+    pub const shared_act = part(data, 2 * PAIRS + PAIRS * I, ROWS * I);
     /// Shared-expert gate before the sigmoid, [ROWS].
-    pub const gate_logit = part(&data, 2 * PAIRS + PAIRS * I + ROWS * I, ROWS);
+    pub const gate_logit = part(data, 2 * PAIRS + PAIRS * I + ROWS * I, ROWS);
     /// Output of the whole step, [ROWS, H].
-    pub const output = part(&data, 2 * PAIRS + PAIRS * I + ROWS * I + ROWS, ROWS * H);
+    pub const output = part(data, 2 * PAIRS + PAIRS * I + ROWS * I + ROWS, ROWS * H);
     comptime {
         std.debug.assert(data.len == 2 * (2 * PAIRS + PAIRS * I + ROWS * I + ROWS + ROWS * H) + 8);
     }
@@ -134,6 +136,20 @@ pub fn differing(got: []const u16, want: []const u16) usize {
     var n: usize = 0;
     for (got, want) |a, b| n += @intFromBool(a != b);
     return n;
+}
+
+/// Extract the 4-byte-aligned raw payload from a single-tensor `.safetensors` fixture.
+pub fn safetensorsPayload(comptime raw: []align(4) const u8) []align(4) const u8 {
+    const start: usize = comptime blk: {
+        std.debug.assert(raw.len >= 16);
+        const hdr_len = std.mem.readInt(u64, raw[0..8], .little);
+        std.debug.assert(hdr_len >= 2 and hdr_len % 8 == 0);
+        const s: usize = 8 + @as(usize, @intCast(hdr_len));
+        std.debug.assert(s <= raw.len);
+        std.debug.assert(raw[8] == '{' and (raw[s - 1] == '}' or raw[s - 1] == ' '));
+        break :blk s;
+    };
+    return @alignCast(raw[start..]);
 }
 
 fn part(comptime data: []align(4) const u8, comptime at: usize, comptime n: usize) *const [n]u16 {
