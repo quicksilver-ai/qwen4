@@ -703,6 +703,11 @@ pub const MetalExecutor = struct {
         ext_ple_prefix: ?[]const u8 = null,
         ple_arena_bytes: u64 = 0,
         ple_table_bytes: u64 = 0,
+        ple_total_rows: u64 = 0,
+        ple_raw_bytes: u64 = 0,
+        ple_cache_mb: u32 = 0,
+        ple_cache_budget_bytes: u64 = 0,
+        ple_cache_bytes: u64 = 0,
         weights_arena_bytes: u64,
         gdn_hv: u32,
         gdn_hk: u32,
@@ -794,6 +799,42 @@ pub const MetalExecutor = struct {
         draft_model_path: ?[]const u8,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!OpenPlan {
+        return planOpenWithPleOptions(
+            allocator,
+            model_dir,
+            cfg,
+            active_route,
+            ple_mode_opt,
+            null,
+            context_window,
+            prefill_chunk,
+            max_concurrent,
+            memory_budget_bytes,
+            ple_ngram,
+            device_profile_opt,
+            supports_nax,
+            draft_model_path,
+            refusal_out,
+        );
+    }
+
+    pub fn planOpenWithPleOptions(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        active_route: route.ActiveRoute,
+        ple_mode_opt: ?ple_storage.PleMode,
+        ple_cache_mb_opt: ?u32,
+        context_window: u32,
+        prefill_chunk: u32,
+        max_concurrent: u32,
+        memory_budget_bytes: u64,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        device_profile_opt: ?turbonax_nax_bf16.affine_matmul.DeviceProfile,
+        supports_nax: bool,
+        draft_model_path: ?[]const u8,
+        refusal_out: ?*model_weights.Refusal,
+    ) ExecutorError!OpenPlan {
         const resolved_chunk: u32 = route.resolvePrefillChunk(prefill_chunk, context_window);
         const resolved_ple_mode = try ple_storage.resolvePleMode(ple_mode_opt, active_route);
         const profile: turbonax_nax_bf16.affine_matmul.DeviceProfile = device_profile_opt orelse .{ .arch_size = 'd', .gpu_cores = 80 };
@@ -846,6 +887,10 @@ pub const MetalExecutor = struct {
         var ext_ple_prefix: ?[]const u8 = null;
         var ple_arena_bytes: u64 = 0;
         var ple_table_bytes: u64 = weights.ple_table_bytes;
+        var ple_total_rows: u64 = weights.ple_total_rows;
+        var ple_raw_bytes: u64 = weights.ple_raw_bytes;
+        var ple_format: mw.WrappedPleFormat = weights.ple_format;
+        var ple_row_bytes: u64 = weights.ple_row_bytes;
         var has_ple_table = weights.ple_has_table;
         if (resolved_cfg.has_ple and !has_ple_table) {
             var sib_buf: [1024]u8 = undefined;
@@ -876,6 +921,10 @@ pub const MetalExecutor = struct {
                         const lbase = std.fmt.bufPrint(&lb_ext, "{s}.layers.{d}", .{ epfx, ple_li }) catch continue;
                         if (try mw.planWrappedPleTableAny(&ext_idx, lbase)) |res| {
                             ple_table_bytes = res.table.nbytes();
+                            ple_total_rows = res.total_rows;
+                            ple_raw_bytes = res.raw_bytes;
+                            ple_format = res.format;
+                            ple_row_bytes = res.row_bytes;
                             ple_arena_bytes = if (resolved_ple_mode == .resident) alignArenaCapacity(res.table.nbytes()) else 0;
                             ext_ple_dir_owned = try allocator.dupe(u8, ext_dir);
                             ext_ple_prefix = epfx;
@@ -886,6 +935,13 @@ pub const MetalExecutor = struct {
                 }
             }
         }
+        const effective_ple_cache_mb: u32 = if (resolved_ple_mode == .cached and resolved_cfg.has_ple and has_ple_table)
+            (ple_cache_mb_opt orelse ple_storage.DEFAULT_PLE_CACHE_MB)
+        else
+            0;
+        const ple_cache_head_dim: usize = if (ple_format == .bf16) @intCast(@max(ple_row_bytes / 2, 1)) else 128;
+        const ple_cache_budget_bytes: u64 = ple_storage.PleRowCache.effectiveBudgetBytes(effective_ple_cache_mb, ple_raw_bytes);
+        const ple_cache_bytes: u64 = ple_storage.PleRowCache.planForBytes(ple_cache_budget_bytes, ple_total_rows, ple_cache_head_dim).allocated_bytes;
         if (resolved_cfg.has_ple and !has_ple_table) {
             model_weights.Refusal.setOpt(refusal_out, "config has PLE layers (ple_layer_idx={d}) but no PLE ngram embedding table was found", .{resolved_cfg.ple_layer_idx orelse 1});
             return error.MissingPleTable;
@@ -1157,6 +1213,11 @@ pub const MetalExecutor = struct {
             .ext_ple_prefix = ext_ple_prefix,
             .ple_arena_bytes = ple_arena_bytes,
             .ple_table_bytes = ple_table_bytes,
+            .ple_total_rows = ple_total_rows,
+            .ple_raw_bytes = ple_raw_bytes,
+            .ple_cache_mb = effective_ple_cache_mb,
+            .ple_cache_budget_bytes = ple_cache_budget_bytes,
+            .ple_cache_bytes = ple_cache_bytes,
             .weights_arena_bytes = w_arena_bytes,
             .gdn_hv = gdn_hv,
             .gdn_hk = gdn_hk,
@@ -1263,6 +1324,40 @@ pub const MetalExecutor = struct {
         draft_model_path: ?[]const u8,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!MetalExecutor {
+        return initWithPleOptions(
+            allocator,
+            model_dir,
+            cfg,
+            active_route,
+            ple_mode_opt,
+            null,
+            context_window,
+            prefill_chunk,
+            max_concurrent,
+            memory_budget_bytes,
+            ple_ngram_mut,
+            suppress_mask_host,
+            draft_model_path,
+            refusal_out,
+        );
+    }
+
+    pub fn initWithPleOptions(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        active_route: route.ActiveRoute,
+        ple_mode_opt: ?ple_storage.PleMode,
+        ple_cache_mb_opt: ?u32,
+        context_window: u32,
+        prefill_chunk: u32,
+        max_concurrent: u32,
+        memory_budget_bytes: u64,
+        ple_ngram_mut: ?*ple_hash.NgramHash,
+        suppress_mask_host: ?[]const bool,
+        draft_model_path: ?[]const u8,
+        refusal_out: ?*model_weights.Refusal,
+    ) ExecutorError!MetalExecutor {
         var ctx = try qs.Context.init(allocator);
         errdefer ctx.deinit();
         if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) {
@@ -1270,12 +1365,13 @@ pub const MetalExecutor = struct {
         }
 
         // Single-owner open plan BEFORE warming PSOs, allocating arenas, or reading any weight bytes.
-        var open_plan = try planOpenWithPleMode(
+        var open_plan = try planOpenWithPleOptions(
             allocator,
             model_dir,
             cfg,
             active_route,
             ple_mode_opt,
+            ple_cache_mb_opt,
             context_window,
             prefill_chunk,
             max_concurrent,
@@ -1414,12 +1510,13 @@ pub const MetalExecutor = struct {
                 defer ext_idx.deinit();
                 const epfx = open_plan.ext_ple_prefix orelse weights.prefix;
                 const lbase = std.fmt.bufPrint(&lb_ple, "{s}.layers.{d}", .{ epfx, ple_li }) catch return error.MissingPleTable;
-                ple_disk_opt = try ple_storage.PleDiskTable.create(allocator, &ext_idx, lbase, null);
+                ple_disk_opt = try ple_storage.PleDiskTable.createWithCacheBytes(allocator, &ext_idx, lbase, null, open_plan.ple_cache_budget_bytes);
             } else {
                 const lbase = std.fmt.bufPrint(&lb_ple, "{s}.layers.{d}", .{ weights.prefix, ple_li }) catch return error.MissingPleTable;
-                ple_disk_opt = try ple_storage.PleDiskTable.create(allocator, &idx, lbase, null);
+                ple_disk_opt = try ple_storage.PleDiskTable.createWithCacheBytes(allocator, &idx, lbase, null, open_plan.ple_cache_budget_bytes);
             }
             const pd = ple_disk_opt.?;
+            std.debug.assert(pd.cacheBytes() == open_plan.ple_cache_bytes);
             weights.ple_table = null;
             weights.ple_has_table = true;
             weights.ple_table_bytes = open_plan.ple_table_bytes;
@@ -1679,11 +1776,9 @@ pub const MetalExecutor = struct {
         else
             "off";
         std.debug.print(
-            "qwen4[route_audit]: route={s} ple_mode={s} ple_table_gib={d:.2} prefill_chunk={d} trunk_moe={s} mtp_moe={s} dflash2={s} lm_head={s} q2_lm_head={s} fallback_debug={s} rt_jit={d}\n",
+            "qwen4[route_audit]: route={s} prefill_chunk={d} trunk_moe={s} mtp_moe={s} dflash2={s} lm_head={s} q2_lm_head={s} fallback_debug={s} rt_jit={d} ple_mode={s} ple_table_gib={d:.2} ple_cache_mb={d:.1}\n",
             .{
                 @tagName(active_route),
-                open_plan.resolved_ple_mode.name(),
-                @as(f64, @floatFromInt(open_plan.ple_table_bytes)) / gib_div,
                 resolved_chunk,
                 trunk_moe_tag,
                 mtp_moe_tag,
@@ -1692,6 +1787,9 @@ pub const MetalExecutor = struct {
                 q2_tag,
                 @tagName(forward_dataflow.fallbackDebugMode()),
                 rt_after_init -| rt_before_load,
+                open_plan.resolved_ple_mode.name(),
+                @as(f64, @floatFromInt(open_plan.ple_table_bytes)) / gib_div,
+                @as(f64, @floatFromInt(open_plan.ple_cache_bytes)) / (1024.0 * 1024.0),
             },
         );
 
@@ -1735,6 +1833,16 @@ pub const MetalExecutor = struct {
 
     pub fn usesCachedPle(self: *const MetalExecutor) bool {
         return self.ple_disk != null;
+    }
+
+    pub fn pleCacheStats(self: *const MetalExecutor) ple_storage.PleCacheStats {
+        if (self.ple_disk) |pd| return pd.cacheStats();
+        return .{};
+    }
+
+    pub fn pleCacheBytes(self: *const MetalExecutor) u64 {
+        if (self.ple_disk) |pd| return pd.cacheBytes();
+        return 0;
     }
 
     /// Total GPU arena bytes actually allocated by `init` across weights, external PLE, slot state,

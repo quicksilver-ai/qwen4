@@ -134,12 +134,13 @@ const Handle = struct {
     fn publishSnapshots(self: *Handle) void {
         const per_slot = self.engine.summary.slot_budget.totalBytes();
         const w_bytes: u64 = if (self.gpu) |*g| g.weightsResidentBytes() else if (self.rdna_gpu) |*r| r.activeMemoryBytes() else 0;
+        const ple_cache_b: u64 = if (self.gpu) |*g| g.pleCacheBytes() else 0;
         var active_slots: u64 = 0;
         for (self.engine.slots) |sl| {
             if (sl.in_use) active_slots += 1;
         }
-        const active = w_bytes +| (per_slot * active_slots);
-        const cap = w_bytes +| (per_slot * @as(u64, self.engine.slots.len));
+        const active = w_bytes +| ple_cache_b +| (per_slot * active_slots);
+        const cap = w_bytes +| ple_cache_b +| (per_slot * @as(u64, self.engine.slots.len));
         self.mem_snap.publish(active, cap - active, cap);
 
         const total_calls: u64 = self.engine.telemetry.total();
@@ -179,9 +180,10 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.InvalidRouteValue => withDetail(.unsupported, "invalid options_json key 'route' (expected auto|hint8|oq4e|rdna_gguf)", detail),
         error.InvalidPrefillChunkValue => withDetail(.unsupported, "invalid options_json key 'prefill_chunk' (expected integer >= 1)", detail),
         error.InvalidPleModeValue => withDetail(.unsupported, "invalid options_json key 'ple_mode' (expected cached|resident)", detail),
+        error.InvalidPleCacheMbValue => withDetail(.unsupported, "invalid options_json key 'ple_cache_mb' (expected integer >= 0)", detail),
         error.UnsupportedPleModeForRoute => withDetail(.unsupported, "ple_mode='cached' is not supported on route 'rdna_gguf'", detail),
         error.InvalidDraftModelValue => withDetail(.unsupported, "invalid options_json key 'draft_model' (expected string)", detail),
-        error.UnknownOptionKey => withDetail(.unsupported, "unknown key in options_json (allowed: route, prefill_chunk, ple_mode, draft_model)", detail),
+        error.UnknownOptionKey => withDetail(.unsupported, "unknown key in options_json (allowed: route, prefill_chunk, ple_mode, ple_cache_mb, draft_model)", detail),
         error.MemoryBudgetExceeded, error.ArenaOutOfMemory => withDetail(.too_large, "qwen4 memory requirement exceeds memory_budget", detail),
         error.MissingPleTable => withDetail(.unsupported, "qwen4 config has PLE layers but no PLE table was found", detail),
         error.UnexpectedPleTensors => withDetail(.unsupported, "qwen4 checkpoint has PLE tensors but config has no ple_layer_ids", detail),
@@ -251,12 +253,13 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
             dev_profile = .fromDevice(&dev);
             supports_nax = dev.info.supportsNax();
         } else |_| {}
-        var plan = metal_exec.MetalExecutor.planOpenWithPleMode(
+        var plan = metal_exec.MetalExecutor.planOpenWithPleOptions(
             alloc,
             model_dir,
             cfg,
             active,
             resolved_ple_mode,
+            opts.ple_cache_mb,
             ctx_win,
             resolved_chunk,
             conc,
@@ -390,6 +393,11 @@ pub fn usesCachedPle(model: *anyopaque) bool {
     return if (h.gpu) |*g| g.usesCachedPle() else false;
 }
 
+pub fn pleCacheStats(model: *anyopaque) ple_storage.PleCacheStats {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    return if (h.gpu) |*g| g.pleCacheStats() else .{};
+}
+
 /// Borrowed read-only `[vocab_size]bool` model suppression mask built once at load time
 /// (`true` = suppressed reserved/placeholder/padding token). Valid until `close`.
 pub fn modelSuppressMask(model: *anyopaque) ?[]const bool {
@@ -490,12 +498,13 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
             if (e.active_route == .rdna_gguf) return null;
             if (!metal_exec.MetalExecutor.hasSafetensorsWeights(self.alloc, self.o.model_dir.slice())) return null;
             const ple_mut = if (e.ple_ngram) |*p| p else null;
-            return metal_exec.MetalExecutor.initWithOptions(
+            return metal_exec.MetalExecutor.initWithPleOptions(
                 self.alloc,
                 self.o.model_dir.slice(),
                 e.cfg,
                 e.active_route,
                 e.ple_mode,
+                e.ple_cache_mb,
                 e.context_window,
                 e.prefill_chunk,
                 @intCast(e.slots.len),
@@ -573,13 +582,16 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
 
     var startup_buf: [MAX_INFO_STARTUP_BYTES]u8 = @splat(0);
     const max_startup_len: usize = MAX_INFO_STARTUP_BYTES - 1;
+    const ple_cache_mb_disp: f64 = if (handle.gpu) |*g|
+        @as(f64, @floatFromInt(g.pleCacheBytes())) / (1024.0 * 1024.0)
+    else
+        @as(f64, @floatFromInt(handle.engine.ple_cache_mb));
     const prefix = std.fmt.bufPrint(
         startup_buf[0..max_startup_len],
-        "qwen4 route={s} pack={s} ple_mode={s} layers={d} ctx={d} chunk={d} conc={d} gpu={s} drafter=",
+        "qwen4 route={s} pack={s} layers={d} ctx={d} chunk={d} conc={d} gpu={s} drafter=",
         .{
             @tagName(handle.engine.active_route),
             @tagName(handle.engine.cfg.pack_format),
-            handle.engine.ple_mode.name(),
             handle.engine.cfg.num_hidden_layers,
             handle.engine.context_window,
             handle.engine.prefill_chunk,
@@ -692,7 +704,16 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         @memcpy(rem_slice[0..n], none_s[0..n]);
         break :blk_dr rem_slice[0..n];
     };
-    const startup = startup_buf[0 .. prefix.len + drafter_desc.len];
+    var startup_len: usize = prefix.len + drafter_desc.len;
+    if (startup_len < max_startup_len) {
+        const ple_tail = std.fmt.bufPrint(
+            startup_buf[startup_len..max_startup_len],
+            " ple_mode={s} ple_cache_mb={d:.1}",
+            .{ handle.engine.ple_mode.name(), ple_cache_mb_disp },
+        ) catch "";
+        startup_len += ple_tail.len;
+    }
+    const startup = startup_buf[0..startup_len];
 
     out_info.* = .{
         .name = encodeStrTrunc(MAX_INFO_NAME_BYTES, qwen4_name),
@@ -1449,14 +1470,17 @@ fn cMemoryStats(model: *anyopaque, out: *Memory) callconv(.c) void {
 fn cReportJson(model: *anyopaque, what: Report, out_buf: ?[*]u8, cap: usize) callconv(.c) usize {
     const h: *Handle = @ptrCast(@alignCast(model));
     var tmp: [1024]u8 = undefined;
+    const ple_st = if (h.gpu) |*g| g.pleCacheStats() else ple_storage.PleCacheStats{};
     const s = switch (what) {
         .props => std.fmt.bufPrint(
             &tmp,
-            "{{\"engine\":\"qwen4\",\"version\":\"{s}\",\"route\":\"{s}\",\"pack\":\"{s}\",\"layers\":{d},\"context_window\":{d},\"gpu_bound\":{any}}}",
+            "{{\"engine\":\"qwen4\",\"version\":\"{s}\",\"route\":\"{s}\",\"pack\":\"{s}\",\"ple_mode\":\"{s}\",\"ple_cache_bytes\":{d},\"layers\":{d},\"context_window\":{d},\"gpu_bound\":{any}}}",
             .{
                 qwen4_version,
                 @tagName(h.engine.active_route),
                 @tagName(h.engine.cfg.pack_format),
+                h.engine.ple_mode.name(),
+                ple_st.allocated_bytes,
                 h.engine.cfg.num_hidden_layers,
                 h.engine.context_window,
                 h.gpu != null or h.rdna_gpu != null,
@@ -1466,13 +1490,17 @@ fn cReportJson(model: *anyopaque, what: Report, out_buf: ?[*]u8, cap: usize) cal
             const snap = h.metrics_snap.read();
             break :blk_m std.fmt.bufPrint(
                 &tmp,
-                "{{\"route\":\"{s}\",\"total_kernel_calls\":{d},\"cmd_bufs\":{d},\"drains\":{d},\"active_slots\":{d}}}",
+                "{{\"route\":\"{s}\",\"total_kernel_calls\":{d},\"cmd_bufs\":{d},\"drains\":{d},\"active_slots\":{d},\"ple_cache_bytes\":{d},\"ple_cache_hits\":{d},\"ple_cache_misses\":{d},\"ple_cache_evictions\":{d}}}",
                 .{
                     @tagName(h.engine.active_route),
                     snap[0],
                     snap[1],
                     snap[2],
                     snap[3],
+                    ple_st.allocated_bytes,
+                    ple_st.hits,
+                    ple_st.misses,
+                    ple_st.evictions,
                 },
             ) catch "";
         },

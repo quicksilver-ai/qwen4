@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Single-owner PLE storage policy (`cached` vs `resident`), isolated OS file-cache shard store
-//! (`PleFileStore` — single seam for `#44`), parallel on-demand row gather/decoder (`PleDiskTable`),
-//! and speculative partial-accept rewind state (`PleHistoryTracker`).
+//! (`PleFileStore` — single seam for `#44`), bounded fixed-at-load sharded CLOCK hot-row cache
+//! (`PleRowCache`), parallel on-demand row gather/decoder (`PleDiskTable`), and speculative
+//! partial-accept rewind state (`PleHistoryTracker`).
 //!
 //! Design (`quicksilver-ai/qwen4#53`):
-//! - Default when `ple_mode` is omitted: `.cached` on `.hint8` / `.rdna_gguf`, `.resident` on `.oq4e`.
-//! - `.cached` leaves the PLE table out of wired GPU memory (0 bytes in `weights_arena` / `ple_arena`)
-//!   and reads touched rows directly through the OS page cache via parallel `pread` (no custom LRU).
+//! - Default when `ple_mode` is omitted: `.cached` on `.hint8`, `.resident` on `.oq4e` / `.rdna_gguf`.
+//! - `.cached` leaves the PLE table out of wired GPU memory (0 bytes in `weights_arena` / `ple_arena`),
+//!   fronts `PleFileStore` reads with a fixed-at-load sharded CLOCK cache of decoded BF16 rows
+//!   (default `ple_cache_mb = 256`, capped to table size, `0` = no in-process cache), and falls back
+//!   to parallel `pread` + 0-ULP decode on cache miss (zero locks on the GPU path).
 //! - Decodes all 4 table formats (`.bf16`, `.hint4l_g16`, `.hint4xl_g16_m8`, `.q4_g32`) bit-exact
 //!   (0-ULP) against `groups/qwen4_model/kernels/ple_gather.qkh.hpp`, consuming the single-owner
 //!   HINT4 LUTs emitted from `davidtai/turbonax` via `qwen4_model.fusion_generated`.
 //! - Fails closed (`error.PleDiskReadFailed` / `error.PleRowOutOfBounds`) on any short read, EOF,
-//!   bad file descriptor, or out-of-range row — never silently returns zeros.
+//!   bad file descriptor, or out-of-range row — failed reads never enter `PleRowCache`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -23,6 +26,16 @@ const mw = @import("metal_weights.zig");
 
 const qs_hint4_lut_g16 = qwen4_model.fusion_generated.qs_hint4_lut_g16;
 const qs_hint4_lut_g16_m8 = qwen4_model.fusion_generated.qs_hint4_lut_g16_m8;
+
+pub const DEFAULT_PLE_CACHE_MB: u32 = 256;
+
+pub const PleCacheStats = struct {
+    hits: u64 = 0,
+    misses: u64 = 0,
+    evictions: u64 = 0,
+    allocated_bytes: u64 = 0,
+    capacity: usize = 0,
+};
 
 pub const PleMode = enum(u8) {
     cached,
@@ -219,9 +232,325 @@ pub fn decodePleRowBf16(
     }
 }
 
-/// Parallel OS-page-cache PLE table reader (`PleMode.cached`).
-/// Zero custom row cache, zero wired GPU bytes; owns a persistent worker thread pool for
-/// parallel `pread` + 0-ULP decode and supports asynchronous lookahead overlap across prefill chunks.
+/// Bounded, fixed-at-load, sharded CLOCK cache of decoded BF16 PLE rows.
+///
+/// Guarantees:
+/// - Total allocated bytes (including `PleRowCache`, shard metadata, keys, open-addressing hash
+///   table, CLOCK ref bits, and decoded BF16 row storage) is strictly `<= budget_bytes`.
+/// - Zero heap allocations after `init` (`put` and `get` never allocate).
+/// - Sharded per-partition mutexes are held only for O(1) lookup/copy (~15 ns), never across
+///   file I/O or decode; zero locks on the GPU path.
+/// - Open-addressing hash index uses Knuth Algorithm R backward-shift deletion on eviction so
+///   probe lengths stay O(1) with zero tombstones across unlimited evictions.
+pub const PleRowCache = struct {
+    pub const MAX_SHARDS: usize = 32;
+    const EMPTY_SLOT: u32 = std.math.maxInt(u32);
+
+    pub const Plan = struct {
+        num_shards: usize = 0,
+        cap_per_shard: usize = 0,
+        ht_len_per_shard: usize = 0,
+        total_capacity: usize = 0,
+        allocated_bytes: u64 = 0,
+    };
+
+    const Shard = struct {
+        mu: std.Io.Mutex = .init,
+        data: []u16,
+        keys: []u64,
+        ref_bits: []u8,
+        ht: []u32,
+        count: usize = 0,
+        hand: usize = 0,
+        cap: usize = 0,
+        head_dim: usize = 0,
+    };
+
+    shards: []Shard,
+    head_dim: usize,
+    total_capacity: usize,
+    allocated_bytes: u64,
+    hits: std.atomic.Value(u64) = .init(0),
+    misses: std.atomic.Value(u64) = .init(0),
+    evictions: std.atomic.Value(u64) = .init(0),
+
+    inline fn mix64(x_in: u64) u64 {
+        var x = x_in +% 0x9e3779b97f4a7c15;
+        x = (x ^ (x >> 30)) *% 0xbf58476d1ce4e5b9;
+        x = (x ^ (x >> 27)) *% 0x94d049bb133111eb;
+        return x ^ (x >> 31);
+    }
+
+    fn nextPow2AtLeast(n: usize) ?usize {
+        if (n <= 2) return 2;
+        return std.math.ceilPowerOfTwo(usize, n) catch null;
+    }
+
+    fn totalBytesFor(num_shards: usize, cap: usize, ht_len: usize, head_dim: usize) u64 {
+        if (num_shards == 0 or cap == 0 or ht_len == 0 or head_dim == 0) return 0;
+        const per_slot: u64 = @as(u64, head_dim) * @sizeOf(u16) + @sizeOf(u64) + @sizeOf(u8);
+        const per_shard: u64 = @as(u64, @sizeOf(Shard)) + @as(u64, cap) * per_slot + @as(u64, ht_len) * @sizeOf(u32);
+        return @as(u64, @sizeOf(PleRowCache)) + @as(u64, num_shards) * per_shard;
+    }
+
+    /// Computes the effective byte ceiling from `requested_mb`, capped to `table_raw_bytes`.
+    pub fn effectiveBudgetBytes(requested_mb: u32, table_raw_bytes: u64) u64 {
+        if (requested_mb == 0 or table_raw_bytes == 0) return 0;
+        const req_bytes: u64 = @as(u64, requested_mb) * 1024 * 1024;
+        return @min(req_bytes, table_raw_bytes);
+    }
+
+    /// Single-owner sizing planner used by both `planOpen` and `PleRowCache.init`.
+    /// Guarantees `plan.allocated_bytes <= budget_bytes` and `plan.total_capacity <= total_rows`.
+    pub fn planForBytes(budget_bytes: u64, total_rows: u64, head_dim: usize) Plan {
+        if (budget_bytes == 0 or total_rows == 0 or head_dim == 0) return .{};
+
+        var chosen_shards: usize = 0;
+        var s: usize = MAX_SHARDS;
+        while (s >= 1) : (s >>= 1) {
+            const min_cap: usize = if (s > 1) 2 else 1;
+            const min_ht: usize = if (s > 1) 4 else 2;
+            if (total_rows >= @as(u64, s) * @as(u64, min_cap) and
+                totalBytesFor(s, min_cap, min_ht, head_dim) <= budget_bytes)
+            {
+                chosen_shards = s;
+                break;
+            }
+            if (s == 1) break;
+        }
+        if (chosen_shards == 0) return .{};
+
+        const per_slot_min: u64 = @as(u64, head_dim) * @sizeOf(u16) + @sizeOf(u64) + @sizeOf(u8);
+        const max_u32_slots: u64 = std.math.maxInt(u32) - 1;
+        const max_by_rows: u64 = @min(total_rows / @as(u64, chosen_shards), max_u32_slots);
+        const max_by_mem: u64 = @min(budget_bytes / (@as(u64, chosen_shards) * per_slot_min), max_u32_slots);
+        var lo: usize = 1;
+        var hi: usize = @intCast(@min(max_by_rows, max_by_mem));
+        var best_cap: usize = 0;
+        var best_ht: usize = 0;
+        var best_bytes: u64 = 0;
+
+        while (lo <= hi) {
+            const mid = lo + (hi - lo) / 2;
+            const ht_need = std.math.mul(usize, mid, 2) catch {
+                if (mid == 0) break;
+                hi = mid - 1;
+                continue;
+            };
+            const ht_len = nextPow2AtLeast(ht_need) orelse {
+                if (mid == 0) break;
+                hi = mid - 1;
+                continue;
+            };
+            const bytes = totalBytesFor(chosen_shards, mid, ht_len, head_dim);
+            if (bytes <= budget_bytes) {
+                best_cap = mid;
+                best_ht = ht_len;
+                best_bytes = bytes;
+                lo = mid + 1;
+            } else {
+                if (mid == 0) break;
+                hi = mid - 1;
+            }
+        }
+        if (best_cap == 0) return .{};
+        return .{
+            .num_shards = chosen_shards,
+            .cap_per_shard = best_cap,
+            .ht_len_per_shard = best_ht,
+            .total_capacity = chosen_shards * best_cap,
+            .allocated_bytes = best_bytes,
+        };
+    }
+
+    pub fn planForMb(requested_mb: u32, table_raw_bytes: u64, total_rows: u64, head_dim: usize) Plan {
+        return planForBytes(effectiveBudgetBytes(requested_mb, table_raw_bytes), total_rows, head_dim);
+    }
+
+    pub fn init(allocator: std.mem.Allocator, plan: Plan, head_dim: usize) error{OutOfMemory}!?PleRowCache {
+        if (plan.total_capacity == 0 or plan.num_shards == 0 or plan.cap_per_shard == 0) return null;
+        std.debug.assert(std.math.isPowerOfTwo(plan.num_shards));
+        std.debug.assert(std.math.isPowerOfTwo(plan.ht_len_per_shard));
+        std.debug.assert(plan.ht_len_per_shard >= plan.cap_per_shard * 2);
+
+        const shards = try allocator.alloc(Shard, plan.num_shards);
+        var built: usize = 0;
+        errdefer {
+            for (shards[0..built]) |*sh| {
+                allocator.free(sh.ht);
+                allocator.free(sh.ref_bits);
+                allocator.free(sh.keys);
+                allocator.free(sh.data);
+            }
+            allocator.free(shards);
+        }
+
+        for (shards) |*sh| {
+            const data = try allocator.alloc(u16, plan.cap_per_shard * head_dim);
+            errdefer allocator.free(data);
+            const keys = try allocator.alloc(u64, plan.cap_per_shard);
+            errdefer allocator.free(keys);
+            const ref_bits = try allocator.alloc(u8, plan.cap_per_shard);
+            errdefer allocator.free(ref_bits);
+            const ht = try allocator.alloc(u32, plan.ht_len_per_shard);
+            @memset(ref_bits, 0);
+            @memset(ht, EMPTY_SLOT);
+            sh.* = .{
+                .data = data,
+                .keys = keys,
+                .ref_bits = ref_bits,
+                .ht = ht,
+                .cap = plan.cap_per_shard,
+                .head_dim = head_dim,
+            };
+            built += 1;
+        }
+
+        return .{
+            .shards = shards,
+            .head_dim = head_dim,
+            .total_capacity = plan.total_capacity,
+            .allocated_bytes = plan.allocated_bytes,
+        };
+    }
+
+    pub fn deinit(self: *PleRowCache, allocator: std.mem.Allocator) void {
+        for (self.shards) |*sh| {
+            allocator.free(sh.ht);
+            allocator.free(sh.ref_bits);
+            allocator.free(sh.keys);
+            allocator.free(sh.data);
+        }
+        allocator.free(self.shards);
+        self.shards = &.{};
+        self.total_capacity = 0;
+        self.allocated_bytes = 0;
+    }
+
+    inline fn htFind(sh: *const Shard, h: u64, row_id: u64) ?u32 {
+        const mask = sh.ht.len - 1;
+        var pos: usize = @intCast((h >> 8) & mask);
+        while (true) {
+            const slot = sh.ht[pos];
+            if (slot == EMPTY_SLOT) return null;
+            if (sh.keys[slot] == row_id) return slot;
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    inline fn htInsert(sh: *Shard, h: u64, slot: u32) void {
+        const mask = sh.ht.len - 1;
+        var pos: usize = @intCast((h >> 8) & mask);
+        while (sh.ht[pos] != EMPTY_SLOT) {
+            pos = (pos + 1) & mask;
+        }
+        sh.ht[pos] = slot;
+    }
+
+    /// Knuth Algorithm R backward-shift deletion: zero tombstones, O(1) probes forever.
+    fn htDelete(sh: *Shard, row_id: u64) void {
+        const mask = sh.ht.len - 1;
+        var pos: usize = @intCast((mix64(row_id) >> 8) & mask);
+        while (true) {
+            const slot = sh.ht[pos];
+            std.debug.assert(slot != EMPTY_SLOT);
+            if (sh.keys[slot] == row_id) break;
+            pos = (pos + 1) & mask;
+        }
+        var hole = pos;
+        var cur = (hole + 1) & mask;
+        while (sh.ht[cur] != EMPTY_SLOT) {
+            const cur_slot = sh.ht[cur];
+            const cur_home: usize = @intCast((mix64(sh.keys[cur_slot]) >> 8) & mask);
+            const dist_hole = (hole -% cur_home) & mask;
+            const dist_cur = (cur -% cur_home) & mask;
+            if (dist_hole < dist_cur) {
+                sh.ht[hole] = cur_slot;
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+        sh.ht[hole] = EMPTY_SLOT;
+    }
+
+    pub fn get(self: *PleRowCache, row_id: u64, out_bf16: []u16) bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const h = mix64(row_id);
+        const sh = &self.shards[@intCast(h & (self.shards.len - 1))];
+        sh.mu.lockUncancelable(io);
+        if (htFind(sh, h, row_id)) |slot| {
+            sh.ref_bits[slot] = 1;
+            const off = @as(usize, slot) * sh.head_dim;
+            @memcpy(out_bf16, sh.data[off .. off + sh.head_dim]);
+            sh.mu.unlock(io);
+            _ = self.hits.fetchAdd(1, .monotonic);
+            return true;
+        }
+        sh.mu.unlock(io);
+        _ = self.misses.fetchAdd(1, .monotonic);
+        return false;
+    }
+
+    pub fn put(self: *PleRowCache, row_id: u64, row_bf16: []const u16) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const h = mix64(row_id);
+        const sh = &self.shards[@intCast(h & (self.shards.len - 1))];
+        sh.mu.lockUncancelable(io);
+        defer sh.mu.unlock(io);
+
+        // Deduplicate races (same row twice in one batch or two threads on the same cold row).
+        if (htFind(sh, h, row_id)) |existing| {
+            sh.ref_bits[existing] = 1;
+            return;
+        }
+
+        if (sh.count < sh.cap) {
+            const slot: u32 = @intCast(sh.count);
+            sh.count += 1;
+            sh.keys[slot] = row_id;
+            sh.ref_bits[slot] = 1;
+            const off = @as(usize, slot) * sh.head_dim;
+            @memcpy(sh.data[off .. off + sh.head_dim], row_bf16);
+            htInsert(sh, h, slot);
+            return;
+        }
+
+        // CLOCK eviction sweep.
+        while (true) {
+            const slot = sh.hand;
+            sh.hand += 1;
+            if (sh.hand == sh.cap) sh.hand = 0;
+            if (sh.ref_bits[slot] != 0) {
+                sh.ref_bits[slot] = 0;
+                continue;
+            }
+            htDelete(sh, sh.keys[slot]);
+            sh.keys[slot] = row_id;
+            sh.ref_bits[slot] = 1;
+            const off = slot * sh.head_dim;
+            @memcpy(sh.data[off .. off + sh.head_dim], row_bf16);
+            htInsert(sh, h, @intCast(slot));
+            _ = self.evictions.fetchAdd(1, .monotonic);
+            return;
+        }
+    }
+
+    pub fn stats(self: *const PleRowCache) PleCacheStats {
+        return .{
+            .hits = self.hits.load(.monotonic),
+            .misses = self.misses.load(.monotonic),
+            .evictions = self.evictions.load(.monotonic),
+            .allocated_bytes = self.allocated_bytes,
+            .capacity = self.total_capacity,
+        };
+    }
+};
+
+/// Parallel PLE table reader (`PleMode.cached`) with an optional bounded fixed-at-load
+/// `PleRowCache` in front of `PleFileStore`.
+/// Zero wired GPU bytes; owns a persistent worker thread pool for parallel `pread` + 0-ULP decode,
+/// supports asynchronous lookahead overlap across prefill chunks, and safely serves concurrent
+/// callers on the same table instance.
 ///
 /// NOTE: Must live at a stable heap address (allocate with `allocator.create(PleDiskTable)`)
 /// because worker threads retain a pointer to `self`.
@@ -266,9 +595,11 @@ pub const PleDiskTable = struct {
 
     allocator: std.mem.Allocator,
     store: PleFileStore,
+    cache: ?PleRowCache = null,
     format: mw.WrappedPleFormat,
     row_bytes: u64,
     total_rows: u64,
+    head_dim: usize,
     shards: []ShardEntry,
 
     // Persistent worker pool state (protected by `mu` + `work_cond`/`done_cond`).
@@ -280,20 +611,39 @@ pub const PleDiskTable = struct {
     shutdown: bool = false,
     job_gen: u64 = 0,
     active_workers: usize = 0,
-    in_flight: bool = false,
+    pool_busy: bool = false,
+    async_pending: bool = false,
     job: ActiveJob = .{},
     next_item: std.atomic.Value(usize) = .init(0),
     err_code: std.atomic.Value(u8) = .init(0),
 
-    /// Heap-allocates and initializes a `PleDiskTable` at a stable address.
+    /// Heap-allocates and initializes a `PleDiskTable` at a stable address with no in-process
+    /// row cache (`cache_budget_bytes = 0`).
     pub fn create(
         allocator: std.mem.Allocator,
         idx: *const ckpt.CheckpointIndex,
         layer_base: []const u8,
         max_workers_opt: ?usize,
     ) PleDiskOpenError!*PleDiskTable {
+        return createWithCacheBytes(allocator, idx, layer_base, max_workers_opt, 0);
+    }
+
+    /// Heap-allocates and initializes a `PleDiskTable` at a stable address with a fixed-at-load
+    /// `PleRowCache` bounded strictly to `<= cache_budget_bytes` (0 disables the in-process cache).
+    pub fn createWithCacheBytes(
+        allocator: std.mem.Allocator,
+        idx: *const ckpt.CheckpointIndex,
+        layer_base: []const u8,
+        max_workers_opt: ?usize,
+        cache_budget_bytes: u64,
+    ) PleDiskOpenError!*PleDiskTable {
         var layout = (try mw.collectPleDiskLayout(allocator, idx, layer_base)) orelse return error.MissingPleTable;
         defer layout.deinit();
+
+        const inferred_head_dim: usize = if (layout.format == .bf16) @intCast(layout.row_bytes / 2) else 128;
+        const table_raw_bytes: u64 = layout.total_rows * layout.row_bytes;
+        const capped_budget: u64 = @min(cache_budget_bytes, table_raw_bytes);
+        const cache_plan = PleRowCache.planForBytes(capped_budget, layout.total_rows, inferred_head_dim);
 
         // Deduplicate ONLY the shard files referenced by PLE tensors so we don't open unrelated shards.
         var path_list: std.ArrayList([]const u8) = .empty;
@@ -345,6 +695,9 @@ pub const PleDiskTable = struct {
         var store = try PleFileStore.open(allocator, path_list.items);
         errdefer store.close();
 
+        var row_cache = try PleRowCache.init(allocator, cache_plan, inferred_head_dim);
+        errdefer if (row_cache) |*rc| rc.deinit(allocator);
+
         const self = try allocator.create(PleDiskTable);
         errdefer allocator.destroy(self);
 
@@ -354,9 +707,11 @@ pub const PleDiskTable = struct {
         self.* = .{
             .allocator = allocator,
             .store = store,
+            .cache = row_cache,
             .format = layout.format,
             .row_bytes = layout.row_bytes,
             .total_rows = layout.total_rows,
+            .head_dim = inferred_head_dim,
             .shards = entries,
             .num_workers = 0,
         };
@@ -369,10 +724,20 @@ pub const PleDiskTable = struct {
         return self;
     }
 
+    pub fn cacheStats(self: *const PleDiskTable) PleCacheStats {
+        if (self.cache) |*c| return c.stats();
+        return .{};
+    }
+
+    pub fn cacheBytes(self: *const PleDiskTable) u64 {
+        if (self.cache) |*c| return c.allocated_bytes;
+        return 0;
+    }
+
     fn stopWorkers(self: *PleDiskTable) void {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
-        while (self.in_flight) {
+        while (self.pool_busy or self.active_workers > 0) {
             self.done_cond.waitUncancelable(io, &self.mu);
         }
         self.shutdown = true;
@@ -391,6 +756,10 @@ pub const PleDiskTable = struct {
     pub fn destroy(self: *PleDiskTable) void {
         const alloc = self.allocator;
         self.stopWorkers();
+        if (self.cache) |*rc| {
+            rc.deinit(alloc);
+            self.cache = null;
+        }
         self.store.close();
         alloc.free(self.shards);
         self.shards = &.{};
@@ -415,9 +784,7 @@ pub const PleDiskTable = struct {
         return error.PleRowOutOfBounds;
     }
 
-    fn readAndDecodeRow(self: *const PleDiskTable, row_id_i64: i64, out_bf16: []u16) PleReadError!void {
-        if (row_id_i64 < 0) return error.PleRowOutOfBounds;
-        const row_id: u64 = @intCast(row_id_i64);
+    fn readAndDecodeRowUncached(self: *const PleDiskTable, row_id: u64, out_bf16: []u16) PleReadError!void {
         const sh = try self.findShard(row_id);
         const local_row: u64 = row_id - sh.row_start;
 
@@ -441,6 +808,21 @@ pub const PleDiskTable = struct {
                 try self.store.preadExact(sh.b_file_idx, sh.b_file_offset + local_row * sb_bytes, raw_b_buf[0..sb_bytes]);
                 try decodePleRowBf16(.q4_g32, raw_w_buf[0..64], raw_s_buf[0..sb_bytes], raw_b_buf[0..sb_bytes], sh.q4_g_cols, sh.q4_is_f16, out_bf16);
             },
+        }
+    }
+
+    fn readAndDecodeRow(self: *PleDiskTable, row_id_i64: i64, out_bf16: []u16) PleReadError!void {
+        if (row_id_i64 < 0) return error.PleRowOutOfBounds;
+        const row_id: u64 = @intCast(row_id_i64);
+        if (row_id >= self.total_rows) return error.PleRowOutOfBounds;
+
+        if (self.cache) |*c| {
+            if (out_bf16.len == c.head_dim and c.get(row_id, out_bf16)) return;
+        }
+        // Failed reads exit via `try` before `put`, so broken I/O never enters the cache.
+        try self.readAndDecodeRowUncached(row_id, out_bf16);
+        if (self.cache) |*c| {
+            if (out_bf16.len == c.head_dim) c.put(row_id, out_bf16);
         }
     }
 
@@ -469,17 +851,7 @@ pub const PleDiskTable = struct {
         };
     }
 
-    fn waitIdle(self: *PleDiskTable) void {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        self.mu.lockUncancelable(io);
-        while (self.in_flight) {
-            self.done_cond.waitUncancelable(io, &self.mu);
-        }
-        self.mu.unlock(io);
-    }
-
-    fn executeOneItem(self: *PleDiskTable, item_idx: usize) void {
-        const j = &self.job;
+    fn executeOneItemForJob(self: *PleDiskTable, j: *const ActiveJob, item_idx: usize) PleReadError!void {
         const n_heads: usize = j.nh.n_heads;
         const nsz: usize = j.nh.ngram_size;
         const ti: usize = item_idx / n_heads;
@@ -498,9 +870,19 @@ pub const PleDiskTable = struct {
         const row_id: i64 = j.nh.rowIdForHead(win, h);
 
         const out_off = item_idx * j.head_dim;
-        self.readAndDecodeRow(row_id, j.out_bf16[out_off .. out_off + j.head_dim]) catch |err| {
+        return self.readAndDecodeRow(row_id, j.out_bf16[out_off .. out_off + j.head_dim]);
+    }
+
+    fn executeOneItem(self: *PleDiskTable, item_idx: usize) void {
+        self.executeOneItemForJob(&self.job, item_idx) catch |err| {
             self.recordErr(err);
         };
+    }
+
+    fn drainJobDirect(self: *PleDiskTable, j: *const ActiveJob, total_items: usize) PleReadError!void {
+        for (0..total_items) |item_idx| {
+            try self.executeOneItemForJob(j, item_idx);
+        }
     }
 
     fn drainWorkItems(self: *PleDiskTable, total_items: usize) void {
@@ -540,7 +922,6 @@ pub const PleDiskTable = struct {
             self.mu.lockUncancelable(io);
             self.active_workers -= 1;
             if (self.active_workers == 0) {
-                self.in_flight = false;
                 self.done_cond.broadcast(io);
             }
             self.mu.unlock(io);
@@ -553,31 +934,39 @@ pub const PleDiskTable = struct {
         const need_u16 = total_items * job.head_dim;
         if (job.out_bf16.len < need_u16) return error.PleDiskReadFailed;
 
-        // Wait for any prior async job to go idle without leaking its `err_code` into this sync job.
-        self.waitIdle();
-
-        self.job = job;
-        self.next_item.store(0, .monotonic);
-        self.err_code.store(0, .release);
-
         if (self.num_workers == 0 or total_items < PARALLEL_MIN_ROWS) {
-            self.drainWorkItems(total_items);
-            return self.takeErr();
+            return self.drainJobDirect(&job, total_items);
         }
 
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
+        if (self.pool_busy) {
+            // Another request or async lookahead owns the worker pool: execute directly on the
+            // calling thread without touching `self.job` or `self.err_code` (safe concurrent calls).
+            self.mu.unlock(io);
+            return self.drainJobDirect(&job, total_items);
+        }
+        self.pool_busy = true;
+        self.job = job;
+        self.next_item.store(0, .monotonic);
+        self.err_code.store(0, .release);
         self.active_workers = self.num_workers;
-        self.in_flight = true;
         self.job_gen += 1;
         self.work_cond.broadcast(io);
         self.mu.unlock(io);
 
-        // Calling thread participates in draining items too, then waits for all workers to finish.
+        // Calling thread participates in draining items too, then waits for workers and releases pool.
         self.drainWorkItems(total_items);
-        self.waitIdle();
 
-        return self.takeErr();
+        self.mu.lockUncancelable(io);
+        while (self.active_workers > 0) {
+            self.done_cond.waitUncancelable(io, &self.mu);
+        }
+        const res = self.takeErr();
+        self.pool_busy = false;
+        self.done_cond.broadcast(io);
+        self.mu.unlock(io);
+        return res;
     }
 
     /// Synchronous gather from unpacked `[m, nh.ngram_size]` token windows (linear or branching tree).
@@ -621,7 +1010,7 @@ pub const PleDiskTable = struct {
     }
 
     /// Submits an asynchronous linear gather to the persistent worker pool so chunk `i + 1`
-    /// PLE rows are read & decoded from the OS file cache while chunk `i` runs on the GPU.
+    /// PLE rows are read & decoded while chunk `i` runs on the GPU.
     /// Caller MUST guarantee `tokens` and `out_bf16` stay valid until `waitGatherAsync()` returns.
     pub fn submitGatherLinearAsync(
         self: *PleDiskTable,
@@ -633,10 +1022,12 @@ pub const PleDiskTable = struct {
     ) void {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
-        while (self.in_flight) {
+        while (self.pool_busy or self.active_workers > 0) {
             self.done_cond.waitUncancelable(io, &self.mu);
         }
         const total_items = tokens.len * @as(usize, nh.n_heads);
+        self.pool_busy = true;
+        self.async_pending = true;
         self.job = .{
             .kind = .linear,
             .nh = nh.*,
@@ -650,21 +1041,23 @@ pub const PleDiskTable = struct {
         self.err_code.store(0, .release);
 
         if (total_items == 0) {
+            self.active_workers = 0;
             self.mu.unlock(io);
             return;
         }
         if (out_bf16.len < total_items * head_dim) {
             self.recordErr(error.PleDiskReadFailed);
+            self.active_workers = 0;
             self.mu.unlock(io);
             return;
         }
         if (self.num_workers == 0) {
+            self.active_workers = 0;
             self.mu.unlock(io);
             self.drainWorkItems(total_items);
             return;
         }
         self.active_workers = self.num_workers;
-        self.in_flight = true;
         self.job_gen += 1;
         self.work_cond.broadcast(io);
         self.mu.unlock(io);
@@ -674,8 +1067,19 @@ pub const PleDiskTable = struct {
     /// `PleReadError` (`error.PleDiskReadFailed` / `error.PleRowOutOfBounds`) fail-closed,
     /// clearing the consumed error state so subsequent requests recover cleanly.
     pub fn waitGatherAsync(self: *PleDiskTable) PleReadError!void {
-        self.waitIdle();
-        return self.takeErr();
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        while (self.active_workers > 0) {
+            self.done_cond.waitUncancelable(io, &self.mu);
+        }
+        const res = self.takeErr();
+        if (self.async_pending) {
+            self.async_pending = false;
+            self.pool_busy = false;
+            self.done_cond.broadcast(io);
+        }
+        self.mu.unlock(io);
+        return res;
     }
 };
 

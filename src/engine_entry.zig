@@ -1290,6 +1290,8 @@ pub const Qwen4EngineRuntime = struct {
         vtable_mod.setSlotDFlash2TapEnabled(self.model_handle, slot, use_spec);
 
         // Chunked prefill
+        const ple_before = vtable_mod.pleCacheStats(self.model_handle);
+        var logged_ple_summary = false;
         const t0 = nowNs();
         const chunk_sz: usize = @max(@as(usize, self.model_info.prefill_chunk_size), 1);
         var pos: usize = cached;
@@ -1935,8 +1937,9 @@ pub const Qwen4EngineRuntime = struct {
                         const avg_vis_rows = @as(f64, @floatFromInt(tot_vis_rows)) / denom;
                         const avg_chain_ms = @as(f64, @floatFromInt(tot_chain_ns)) / 1.0e6 / denom;
                         const avg_commit_ms = @as(f64, @floatFromInt(tot_commit_ns)) / 1.0e6 / denom;
+                        const ple_now = vtable_mod.pleCacheStats(self.model_handle);
                         std.debug.print(
-                            "qwen4[spec_summary]: mode={s} rounds={d} drafted={d} accepted={d} hit_pct={d:.2} avg_draft_ms={d:.2} avg_verify_ms={d:.2} avg_ver_gpu_ms={d:.2} avg_ver_cpu_ms={d:.2} avg_vis_rows={d:.2} avg_chain_ms={d:.2} avg_commit_ms={d:.2} fused_cd={d} avg_round_ms={d:.2} acc_hist=[{d},{d},{d},{d},{d},{d},{d},{d}]\n",
+                            "qwen4[spec_summary]: mode={s} rounds={d} drafted={d} accepted={d} hit_pct={d:.2} avg_draft_ms={d:.2} avg_verify_ms={d:.2} avg_ver_gpu_ms={d:.2} avg_ver_cpu_ms={d:.2} avg_vis_rows={d:.2} avg_chain_ms={d:.2} avg_commit_ms={d:.2} fused_cd={d} avg_round_ms={d:.2} acc_hist=[{d},{d},{d},{d},{d},{d},{d},{d}] ple_hits={d} ple_misses={d}\n",
                             .{
                                 stats.specModeSlice(),
                                 stats.rounds,
@@ -1960,8 +1963,11 @@ pub const Qwen4EngineRuntime = struct {
                                 acc_hist[5],
                                 acc_hist[6],
                                 acc_hist[7],
+                                ple_now.hits -| ple_before.hits,
+                                ple_now.misses -| ple_before.misses,
                             },
                         );
+                        logged_ple_summary = true;
                     }
                 }
             }
@@ -2061,10 +2067,12 @@ pub const Qwen4EngineRuntime = struct {
                 const d_s: f64 = @floatFromInt(plain_steps);
                 const ag = @as(f64, @floatFromInt(plain_dec_gpu_ns)) / 1.0e6 / d_s;
                 const ac = @as(f64, @floatFromInt(plain_sample_cpu_ns)) / 1.0e6 / d_s;
+                const ple_now = vtable_mod.pleCacheStats(self.model_handle);
                 std.debug.print(
-                    "qwen4[plain_sample_summary]: steps={d} avg_gpu_ms={d:.3} avg_cpu_ms={d:.3} avg_tot_ms={d:.3}\n",
-                    .{ plain_steps, ag, ac, ag + ac },
+                    "qwen4[plain_sample_summary]: steps={d} avg_gpu_ms={d:.3} avg_cpu_ms={d:.3} avg_tot_ms={d:.3} ple_hits={d} ple_misses={d}\n",
+                    .{ plain_steps, ag, ac, ag + ac, ple_now.hits -| ple_before.hits, ple_now.misses -| ple_before.misses },
                 );
+                logged_ple_summary = true;
             }
         }
 
@@ -2075,6 +2083,26 @@ pub const Qwen4EngineRuntime = struct {
             self.mu.lockUncancelable(io);
             self.decode_tps = dtps;
             self.mu.unlock(io);
+        }
+
+        if (!logged_ple_summary and vtable_mod.usesCachedPle(self.model_handle)) {
+            const ple_now = vtable_mod.pleCacheStats(self.model_handle);
+            const dh = ple_now.hits -| ple_before.hits;
+            const dm = ple_now.misses -| ple_before.misses;
+            if (dh + dm > 0) {
+                std.debug.print(
+                    "qwen4[req_summary]: req={d} prompt={d} gen={d} prefill_ms={d:.2} decode_ms={d:.2} ple_hits={d} ple_misses={d}\n",
+                    .{
+                        req.id,
+                        req.prompt.len,
+                        emitted,
+                        @as(f64, @floatFromInt(stats.prefill_ns)) / 1.0e6,
+                        @as(f64, @floatFromInt(stats.decode_ns)) / 1.0e6,
+                        dh,
+                        dm,
+                    },
+                );
+            }
         }
 
         keep_slot_cache = (finish_reason == .stop or finish_reason == .length);

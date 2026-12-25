@@ -293,6 +293,8 @@ pub const LoadedQwen4Weights = struct {
     ple_table: ?qs.Tensor = null,
     ple_has_table: bool = false,
     ple_table_bytes: u64 = 0,
+    ple_total_rows: u64 = 0,
+    ple_raw_bytes: u64 = 0,
     ple_format: mw.WrappedPleFormat = .bf16,
     ple_row_bytes: u64 = 0,
     /// `[1, 1]` bf16 `ngram_embedding.weight_scale` of an MLX affine PLE table: stock multiplies every
@@ -3208,6 +3210,8 @@ fn loadModelWeightsWithSink(
     var ple_table_opt: ?qs.Tensor = null;
     var ple_has_table: bool = false;
     var ple_table_bytes: u64 = 0;
+    var ple_total_rows: u64 = 0;
+    var ple_raw_bytes: u64 = 0;
     var ple_fmt: mw.WrappedPleFormat = .bf16;
     var ple_rb: u64 = 0;
     var ple_scale_opt: ?qs.Tensor = null;
@@ -3220,6 +3224,8 @@ fn loadModelWeightsWithSink(
                     ple_table_opt = res.table;
                     ple_has_table = true;
                     ple_table_bytes = res.table.nbytes();
+                    ple_total_rows = res.total_rows;
+                    ple_raw_bytes = res.raw_bytes;
                     ple_fmt = res.format;
                     ple_rb = res.row_bytes;
                     count += res.shard_count;
@@ -3232,6 +3238,8 @@ fn loadModelWeightsWithSink(
                 if (try mw.planWrappedPleTableAny(idx, lbase)) |res| {
                     ple_has_table = true;
                     ple_table_bytes = res.table.nbytes();
+                    ple_total_rows = res.total_rows;
+                    ple_raw_bytes = res.raw_bytes;
                     ple_fmt = res.format;
                     ple_rb = res.row_bytes;
                     if (res.format == .q4_g32) ple_scale_opt = try loadPleScale(sink, idx, lbase, &count, &bytes);
@@ -3261,6 +3269,8 @@ fn loadModelWeightsWithSink(
         .ple_table = ple_table_opt,
         .ple_has_table = ple_has_table,
         .ple_table_bytes = ple_table_bytes,
+        .ple_total_rows = ple_total_rows,
+        .ple_raw_bytes = ple_raw_bytes,
         .ple_format = ple_fmt,
         .ple_row_bytes = ple_rb,
         .ple_scale = ple_scale_opt,

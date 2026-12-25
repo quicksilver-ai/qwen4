@@ -156,6 +156,8 @@ pub const WrappedPleResult = struct {
     format: WrappedPleFormat,
     row_bytes: u64,
     shard_count: u32,
+    total_rows: u64 = 0,
+    raw_bytes: u64 = 0,
 };
 
 fn detectPleFormat(dtype: []const u8, shape1: u64) LoadTensorError!struct { fmt: WrappedPleFormat, row_bytes: u64 } {
@@ -393,7 +395,7 @@ fn loadOrPlanQuantizedPle(
 
         if (arena_opt == null) {
             const t = try qs.Tensor.initContiguous(null, 0, null, &.{ @as(i32, @intCast(pages_u64)), 512 }, .uint64);
-            return .{ .table = t, .format = .q4_g32, .row_bytes = 80, .shard_count = n_shards };
+            return .{ .table = t, .format = .q4_g32, .row_bytes = 80, .shard_count = n_shards, .total_rows = total_rows, .raw_bytes = total_bytes };
         }
 
         const t = try arena_opt.?.allocTensor(&.{ @as(i32, @intCast(pages_u64)), 512 }, .uint64);
@@ -446,7 +448,7 @@ fn loadOrPlanQuantizedPle(
                 r0 += take;
             }
         }
-        return .{ .table = t, .format = .q4_g32, .row_bytes = 80, .shard_count = n_shards };
+        return .{ .table = t, .format = .q4_g32, .row_bytes = 80, .shard_count = n_shards, .total_rows = total_rows, .raw_bytes = total_bytes };
     }
     return null;
 }
@@ -472,6 +474,7 @@ pub fn loadWrappedPleTableAny(
         if (rec0.entry.ndim != 2) return error.RankTooHigh;
         const det = try detectPleFormat(rec0.entry.dtype, rec0.entry.shape[1]);
         var total_bytes: u64 = 0;
+        var total_rows: u64 = 0;
         var n_shards: u32 = 0;
         while (n_shards < 4096) : (n_shards += 1) {
             const sk = std.fmt.bufPrint(&kb, "{s}.ple.ple_embedding.ngram_embedding.shard_{d}.weight", .{ layer_base, n_shards }) catch break;
@@ -480,6 +483,7 @@ pub fn loadWrappedPleTableAny(
                 return error.ByteLengthMismatch;
             }
             total_bytes += rec.entry.byteLen();
+            total_rows += rec.entry.shape[0];
         }
         if (total_bytes == 0) return error.ByteLengthMismatch;
         const pages_u64 = (total_bytes + 4095) / 4096;
@@ -495,7 +499,7 @@ pub fn loadWrappedPleTableAny(
             try readExactAt(io, idx.shard_paths[rec.shard_index], rec.file_offset, dst_all[off .. off + len]);
             off += len;
         }
-        return .{ .table = t, .format = det.fmt, .row_bytes = det.row_bytes, .shard_count = n_shards };
+        return .{ .table = t, .format = det.fmt, .row_bytes = det.row_bytes, .shard_count = n_shards, .total_rows = total_rows, .raw_bytes = total_bytes };
     }
 
     // 2. Fallback: single `ple_embedding.weight` or `ple_embedding.weight_q`
@@ -505,7 +509,7 @@ pub fn loadWrappedPleTableAny(
             if (rec.entry.ndim != 2) return error.RankTooHigh;
             const det = try detectPleFormat(rec.entry.dtype, rec.entry.shape[1]);
             const t = try loadWrappedPleTable(arena, idx, k);
-            return .{ .table = t, .format = det.fmt, .row_bytes = det.row_bytes, .shard_count = 1 };
+            return .{ .table = t, .format = det.fmt, .row_bytes = det.row_bytes, .shard_count = 1, .total_rows = rec.entry.shape[0], .raw_bytes = rec.entry.byteLen() };
         }
     }
     return null;
@@ -525,6 +529,7 @@ pub fn planWrappedPleTableAny(
         if (rec0.entry.ndim != 2) return error.RankTooHigh;
         const det = try detectPleFormat(rec0.entry.dtype, rec0.entry.shape[1]);
         var total_bytes: u64 = 0;
+        var total_rows: u64 = 0;
         var n_shards: u32 = 0;
         while (n_shards < 4096) : (n_shards += 1) {
             const sk = std.fmt.bufPrint(&kb, "{s}.ple.ple_embedding.ngram_embedding.shard_{d}.weight", .{ layer_base, n_shards }) catch break;
@@ -533,12 +538,13 @@ pub fn planWrappedPleTableAny(
                 return error.ByteLengthMismatch;
             }
             total_bytes += rec.entry.byteLen();
+            total_rows += rec.entry.shape[0];
         }
         if (total_bytes == 0) return error.ByteLengthMismatch;
         const pages_u64 = (total_bytes + 4095) / 4096;
         if (pages_u64 > std.math.maxInt(i32)) return error.DimOutOfRange;
         const t = try qs.Tensor.initContiguous(null, 0, null, &.{ @as(i32, @intCast(pages_u64)), 512 }, .uint64);
-        return .{ .table = t, .format = det.fmt, .row_bytes = det.row_bytes, .shard_count = n_shards };
+        return .{ .table = t, .format = det.fmt, .row_bytes = det.row_bytes, .shard_count = n_shards, .total_rows = total_rows, .raw_bytes = total_bytes };
     }
 
     for ([_][]const u8{ "weight", "weight_q" }) |sfx| {
@@ -551,7 +557,7 @@ pub fn planWrappedPleTableAny(
             const pages_u64 = (raw_len + 4095) / 4096;
             if (pages_u64 > std.math.maxInt(i32)) return error.DimOutOfRange;
             const t = try qs.Tensor.initContiguous(null, 0, null, &.{ @as(i32, @intCast(pages_u64)), 512 }, .uint64);
-            return .{ .table = t, .format = det.fmt, .row_bytes = det.row_bytes, .shard_count = 1 };
+            return .{ .table = t, .format = det.fmt, .row_bytes = det.row_bytes, .shard_count = 1, .total_rows = rec.entry.shape[0], .raw_bytes = raw_len };
         }
     }
     return null;

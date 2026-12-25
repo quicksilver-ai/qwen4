@@ -951,7 +951,26 @@ test "planOpen (#53): ple_mode defaults cached on hint8 / resident on oq4e, omit
         try testing.expect(plan_res.weights_arena_bytes > plan_default.weights_arena_bytes);
         try testing.expectEqual(@as(u64, 0), plan_default.ple_arena_bytes);
 
-        // vtable load_bytes must match both default (.cached) and explicit ("resident"), and reject invalid ple_mode!
+        // Hot-row cache sizing: default (.cached) allocates > 0 and <= table raw bytes;
+        // ple_cache_mb=0 and .resident allocate 0; oversized ple_cache_mb is capped to table size.
+        try testing.expect(plan_default.ple_cache_bytes > 0);
+        try testing.expect(plan_default.ple_cache_bytes <= plan_default.ple_raw_bytes);
+        try testing.expectEqual(@as(u64, 0), plan_res.ple_cache_bytes);
+
+        var plan_zero_cache = try exec_mod.MetalExecutor.planOpenWithPleOptions(testing.allocator, model_dir, cfg, .hint8, .cached, 0, 8192, 512, 1, 0, null, null, true, null, null);
+        defer plan_zero_cache.deinit();
+        try testing.expectEqual(@as(u64, 0), plan_zero_cache.ple_cache_bytes);
+
+        var plan_huge_cache = try exec_mod.MetalExecutor.planOpenWithPleOptions(testing.allocator, model_dir, cfg, .hint8, .cached, 999_999, 8192, 512, 1, 0, null, null, true, null, null);
+        defer plan_huge_cache.deinit();
+        try testing.expect(plan_huge_cache.ple_cache_bytes > 0);
+        try testing.expect(plan_huge_cache.ple_cache_bytes <= plan_huge_cache.ple_raw_bytes);
+
+        var plan_res_with_mb = try exec_mod.MetalExecutor.planOpenWithPleOptions(testing.allocator, model_dir, cfg, .hint8, .resident, 256, 8192, 512, 1, 0, null, null, true, null, null);
+        defer plan_res_with_mb.deinit();
+        try testing.expectEqual(@as(u64, 0), plan_res_with_mb.ple_cache_bytes);
+
+        // vtable load_bytes must match both default (.cached) and explicit ("resident"), and reject invalid ple_mode / ple_cache_mb!
         const DummyHost = struct {
             fn log(_: *anyopaque, _: *const vt_mod.LogMsg) callconv(.c) void {}
             fn wake(_: *anyopaque) callconv(.c) void {}
@@ -985,6 +1004,12 @@ test "planOpen (#53): ple_mode defaults cached on hint8 / resident on oq4e, omit
         o_bad.options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"ple_mode\":\"mmap\"}");
         const v_bad = vt.load_bytes.?(&o_bad, &lb_bad);
         try testing.expectEqual(vt_mod.Verdict.Code.unsupported, v_bad.code);
+
+        var lb_bad_mb: u64 = 0;
+        var o_bad_mb = o_def;
+        o_bad_mb.options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"ple_cache_mb\":-1}");
+        const v_bad_mb = vt.load_bytes.?(&o_bad_mb, &lb_bad_mb);
+        try testing.expectEqual(vt_mod.Verdict.Code.unsupported, v_bad_mb.code);
     }
 
     // 2. oq4e default resolves to .resident; explicit .cached drops external ple_arena_bytes to 0

@@ -59,6 +59,7 @@ pub const Engine = struct {
     cfg: config.Config,
     active_route: route.ActiveRoute,
     ple_mode: ple_storage.PleMode = .cached,
+    ple_cache_mb: u32 = ple_storage.DEFAULT_PLE_CACHE_MB,
     summary: routes.types.RouteManifestSummary,
     context_window: u32,
     prefill_chunk: u32,
@@ -120,6 +121,7 @@ pub const Engine = struct {
 
         const active_route = try route.resolveRoute(opts.route, cfg.pack_format);
         const ple_mode = try ple_storage.resolvePleMode(opts.ple_mode, active_route);
+        const ple_cache_mb: u32 = if (ple_mode == .cached) (opts.ple_cache_mb orelse ple_storage.DEFAULT_PLE_CACHE_MB) else 0;
         const resolved_chunk = route.resolvePrefillChunk(opts.prefill_chunk, params.context_window);
 
         // Enforce memory budget across ALL concurrent slots, not just 1 slot!
@@ -161,6 +163,7 @@ pub const Engine = struct {
             .cfg = cfg,
             .active_route = active_route,
             .ple_mode = ple_mode,
+            .ple_cache_mb = ple_cache_mb,
             .summary = summary,
             .context_window = params.context_window,
             .prefill_chunk = resolved_chunk,

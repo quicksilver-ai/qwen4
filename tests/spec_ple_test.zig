@@ -427,3 +427,310 @@ test "ple_storage: PleDiskTable fails closed on truncated shard, closed fd, and 
         try testing.expectEqualSlices(u16, out_ref, out_after);
     }
 }
+
+test "ple_storage: PleRowCache ceiling, hit/miss, eviction, duplicate batch, read error, and zero-alloc" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    // 1. Byte ceiling & sizing proofs (0 -> 0 bytes, oversized -> capped to table size, 256 MiB -> strictly <= 256 MiB).
+    {
+        const p_zero = ple_storage.PleRowCache.planForMb(0, 1024 * 1024, 4096, 128);
+        try testing.expectEqual(@as(u64, 0), p_zero.allocated_bytes);
+        try testing.expectEqual(@as(usize, 0), p_zero.total_capacity);
+
+        const small_table_bytes: u64 = 65536;
+        const small_rows: u64 = 256;
+        const p_capped = ple_storage.PleRowCache.planForMb(999_999, small_table_bytes, small_rows, 128);
+        try testing.expect(p_capped.allocated_bytes > 0);
+        try testing.expect(p_capped.allocated_bytes <= small_table_bytes);
+        try testing.expect(p_capped.total_capacity <= small_rows);
+
+        const budget_256m: u64 = 256 * 1024 * 1024;
+        const p_256 = ple_storage.PleRowCache.planForMb(256, 16 * 1024 * 1024 * 1024, 200_000_000, 128);
+        try testing.expectEqual(@as(usize, ple_storage.PleRowCache.MAX_SHARDS), p_256.num_shards);
+        try testing.expect(p_256.allocated_bytes <= budget_256m);
+        try testing.expect(p_256.total_capacity > 900_000);
+
+        // Verify exact allocation tracking with a counting allocator: init bytes == plan, and 0 allocs during get/put/evict.
+        const CountingAlloc = struct {
+            parent: std.mem.Allocator,
+            live_bytes: usize = 0,
+            alloc_calls: usize = 0,
+
+            fn allocator(self: *@This()) std.mem.Allocator {
+                return .{
+                    .ptr = self,
+                    .vtable = &.{
+                        .alloc = allocFn,
+                        .resize = resizeFn,
+                        .remap = remapFn,
+                        .free = freeFn,
+                    },
+                };
+            }
+            fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                const p = self.parent.rawAlloc(len, alignment, ret_addr) orelse return null;
+                self.live_bytes += len;
+                self.alloc_calls += 1;
+                return p;
+            }
+            fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                if (!self.parent.rawResize(memory, alignment, new_len, ret_addr)) return false;
+                self.live_bytes = self.live_bytes - memory.len + new_len;
+                return true;
+            }
+            fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                const p = self.parent.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+                self.live_bytes = self.live_bytes - memory.len + new_len;
+                return p;
+            }
+            fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.live_bytes -= memory.len;
+                self.parent.rawFree(memory, alignment, ret_addr);
+            }
+        };
+        var ca: CountingAlloc = .{ .parent = a };
+        const budget: u64 = 8192;
+        const plan = ple_storage.PleRowCache.planForBytes(budget, 512, 128);
+        try testing.expect(plan.allocated_bytes > 0 and plan.allocated_bytes <= budget);
+        var cache = (try ple_storage.PleRowCache.init(ca.allocator(), plan, 128)).?;
+        defer cache.deinit(ca.allocator());
+        try testing.expectEqual(plan.allocated_bytes, @as(u64, ca.live_bytes + @sizeOf(ple_storage.PleRowCache)));
+        const calls_after_init = ca.alloc_calls;
+
+        var row: [128]u16 = undefined;
+        var out_row: [128]u16 = undefined;
+        for (0..128) |r| {
+            @memset(&row, @intCast(r + 1));
+            cache.put(r, &row);
+            try testing.expect(cache.get(r, &out_row));
+            try testing.expectEqualSlices(u16, &row, &out_row);
+        }
+        try testing.expectEqual(calls_after_init, ca.alloc_calls); // zero allocations after init!
+        try testing.expect(cache.stats().evictions > 0);
+    }
+
+    // 2. End-to-end PleDiskTable with cache: hit, miss, eviction, duplicate batch, and read error recovery.
+    const eos: u32 = 151645;
+    const nh = try ple_hash.NgramHash.init(248320, 3, 2, 128, 16, 4242, 0, eos);
+    const total_rows: usize = @intCast(nh.total_rows);
+    const dim: usize = 128;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const payload = try a.alloc(u8, total_rows * dim * 2);
+    defer a.free(payload);
+    for (0..total_rows) |ri| {
+        for (0..dim) |ci| {
+            const bits: u16 = ple_hash.bf16Rne(@as(f32, @floatFromInt(@as(i32, @intCast((ri * 29 + ci * 13) % 211)) - 105)) * 0.03125);
+            std.mem.writeInt(u16, payload[(ri * dim + ci) * 2 ..][0..2], bits, .little);
+        }
+    }
+    try writeRealSafetensorsFile(a, tmp.dir, io, "model.safetensors", &.{
+        .{ .name = "model.layers.1.ple.ple_embedding.weight", .dtype = "BF16", .shape = &.{ total_rows, dim }, .payload = payload },
+    });
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+    var idx = try ckpt.indexCheckpointDir(a, dir_path);
+    defer idx.deinit();
+
+    const pd_nocache = try ple_storage.PleDiskTable.createWithCacheBytes(a, &idx, "model.layers.1", 4, 0);
+    defer pd_nocache.destroy();
+    try testing.expectEqual(@as(u64, 0), pd_nocache.cacheBytes());
+
+    // Generous cache (fits entire table up to table_raw_bytes).
+    const pd_big = try ple_storage.PleDiskTable.createWithCacheBytes(a, &idx, "model.layers.1", 4, 16 * 1024 * 1024);
+    defer pd_big.destroy();
+    try testing.expect(pd_big.cacheBytes() > 0);
+    try testing.expect(pd_big.cacheBytes() <= @as(u64, total_rows) * dim * 2);
+
+    // Tiny cache (4096 bytes) to force CLOCK evictions and hash-table backward-shift deletions.
+    const pd_evict = try ple_storage.PleDiskTable.createWithCacheBytes(a, &idx, "model.layers.1", 4, 4096);
+    defer pd_evict.destroy();
+    try testing.expect(pd_evict.cacheBytes() > 0 and pd_evict.cacheBytes() <= 4096);
+
+    const prev = [ple_hash.MAX_NGRAM_SIZE]u32{ eos, eos, 0, 0, 0, 0, 0, 0 };
+    const batch_toks = [_]u32{ 11, 22, 33, 44, 55, 66, 77, 88 };
+    const n_u16 = batch_toks.len * nh.n_heads * dim;
+    const ref_out = try a.alloc(u16, n_u16);
+    defer a.free(ref_out);
+    const big_out = try a.alloc(u16, n_u16);
+    defer a.free(big_out);
+    try pd_nocache.gatherLinear(&nh, prev, &batch_toks, dim, ref_out);
+
+    // Cold gather -> all misses; repeat gather -> 100% hits, 0 new misses, bit-exact!
+    try pd_big.gatherLinear(&nh, prev, &batch_toks, dim, big_out);
+    try testing.expectEqualSlices(u16, ref_out, big_out);
+    const st1 = pd_big.cacheStats();
+    try testing.expect(st1.misses > 0);
+
+    @memset(big_out, 0);
+    try pd_big.gatherLinear(&nh, prev, &batch_toks, dim, big_out);
+    try testing.expectEqualSlices(u16, ref_out, big_out);
+    const st2 = pd_big.cacheStats();
+    try testing.expectEqual(st1.misses, st2.misses);
+    try testing.expectEqual(st1.hits + batch_toks.len * nh.n_heads, st2.hits);
+
+    // Same row twice (and 4x) in a single batch via gatherWindows -> bit-exact, zero duplicate corruption!
+    const dup_wins = [_]u32{
+        501, 502, 503,
+        501, 502, 503,
+        601, 602, 603,
+        501, 502, 503,
+        601, 602, 603,
+        501, 502, 503,
+    };
+    const dup_m: usize = 6;
+    const dup_ref = try a.alloc(u16, dup_m * nh.n_heads * dim);
+    defer a.free(dup_ref);
+    const dup_got = try a.alloc(u16, dup_m * nh.n_heads * dim);
+    defer a.free(dup_got);
+    try pd_nocache.gatherWindows(&nh, &dup_wins, dup_m, dim, dup_ref);
+    try pd_big.gatherWindows(&nh, &dup_wins, dup_m, dim, dup_got);
+    try testing.expectEqualSlices(u16, dup_ref, dup_got);
+    @memset(dup_got, 0);
+    try pd_big.gatherWindows(&nh, &dup_wins, dup_m, dim, dup_got);
+    try testing.expectEqualSlices(u16, dup_ref, dup_got);
+
+    // Eviction stress on `pd_evict`: gather 64 distinct tokens (> capacity), then re-gather -> evictions > 0 & bit-exact!
+    var many_toks: [64]u32 = undefined;
+    for (&many_toks, 0..) |*t, i| t.* = @intCast(1000 + i * 37);
+    const many_ref = try a.alloc(u16, many_toks.len * nh.n_heads * dim);
+    defer a.free(many_ref);
+    const many_got = try a.alloc(u16, many_toks.len * nh.n_heads * dim);
+    defer a.free(many_got);
+    try pd_nocache.gatherLinear(&nh, prev, &many_toks, dim, many_ref);
+    try pd_evict.gatherLinear(&nh, prev, &many_toks, dim, many_got);
+    try testing.expectEqualSlices(u16, many_ref, many_got);
+    try testing.expect(pd_evict.cacheStats().evictions > 0);
+    @memset(many_got, 0);
+    try pd_evict.gatherLinear(&nh, prev, &many_toks, dim, many_got);
+    try testing.expectEqualSlices(u16, many_ref, many_got);
+
+    // Failed read MUST NEVER enter the cache, and recovery MUST succeed bit-exact.
+    const cold_win = [_]u32{ 99991, 99992, 99993 };
+    const cold_ref = try a.alloc(u16, nh.n_heads * dim);
+    defer a.free(cold_ref);
+    const cold_got = try a.alloc(u16, nh.n_heads * dim);
+    defer a.free(cold_got);
+    try pd_nocache.gatherWindows(&nh, &cold_win, 1, dim, cold_ref);
+
+    // Fresh cache so `cold_win` is guaranteed uncached.
+    const pd_err = try ple_storage.PleDiskTable.createWithCacheBytes(a, &idx, "model.layers.1", 4, 16384);
+    defer pd_err.destroy();
+    const saved_fd = pd_err.store.fds[0];
+    pd_err.store.fds[0] = -1;
+    try testing.expectError(error.PleDiskReadFailed, pd_err.gatherWindows(&nh, &cold_win, 1, dim, cold_got));
+    pd_err.store.fds[0] = saved_fd;
+
+    const hits_after_err = pd_err.cacheStats().hits;
+    try testing.expectEqual(@as(u64, 0), hits_after_err);
+    try pd_err.gatherWindows(&nh, &cold_win, 1, dim, cold_got);
+    try testing.expectEqualSlices(u16, cold_ref, cold_got);
+    // Still 0 hits on the first good read (proving failed read did NOT enter cache).
+    try testing.expectEqual(@as(u64, 0), pd_err.cacheStats().hits);
+    // Second good read hits every head!
+    @memset(cold_got, 0);
+    try pd_err.gatherWindows(&nh, &cold_win, 1, dim, cold_got);
+    try testing.expectEqualSlices(u16, cold_ref, cold_got);
+    try testing.expectEqual(@as(u64, nh.n_heads), pd_err.cacheStats().hits);
+}
+
+test "ple_storage: PleDiskTable serves two concurrent requests safely with PleRowCache" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const eos: u32 = 151645;
+    const nh = try ple_hash.NgramHash.init(248320, 3, 2, 128, 16, 7777, 0, eos);
+    const total_rows: usize = @intCast(nh.total_rows);
+    const dim: usize = 128;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const payload = try a.alloc(u8, total_rows * dim * 2);
+    defer a.free(payload);
+    for (0..total_rows) |ri| {
+        for (0..dim) |ci| {
+            const bits: u16 = ple_hash.bf16Rne(@as(f32, @floatFromInt(@as(i32, @intCast((ri * 41 + ci * 17) % 199)) - 99)) * 0.03125);
+            std.mem.writeInt(u16, payload[(ri * dim + ci) * 2 ..][0..2], bits, .little);
+        }
+    }
+    try writeRealSafetensorsFile(a, tmp.dir, io, "model.safetensors", &.{
+        .{ .name = "model.layers.1.ple.ple_embedding.weight", .dtype = "BF16", .shape = &.{ total_rows, dim }, .payload = payload },
+    });
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+    var idx = try ckpt.indexCheckpointDir(a, dir_path);
+    defer idx.deinit();
+
+    // Reference uncached outputs for two distinct request streams (32 tokens each -> 128 rows >= PARALLEL_MIN_ROWS).
+    const pd_ref = try ple_storage.PleDiskTable.createWithCacheBytes(a, &idx, "model.layers.1", 2, 0);
+    defer pd_ref.destroy();
+
+    const m: usize = 32;
+    const prev = [ple_hash.MAX_NGRAM_SIZE]u32{ eos, eos, 0, 0, 0, 0, 0, 0 };
+    var toks_a: [m]u32 = undefined;
+    var toks_b: [m]u32 = undefined;
+    for (0..m) |i| {
+        toks_a[i] = @intCast(200 + i * 13);
+        toks_b[i] = @intCast(200 + ((i + 7) % m) * 19);
+    }
+    const ref_a = try a.alloc(u16, m * nh.n_heads * dim);
+    defer a.free(ref_a);
+    const ref_b = try a.alloc(u16, m * nh.n_heads * dim);
+    defer a.free(ref_b);
+    try pd_ref.gatherLinear(&nh, prev, &toks_a, dim, ref_a);
+    try pd_ref.gatherLinear(&nh, prev, &toks_b, dim, ref_b);
+
+    // Shared `PleDiskTable` with an eviction-forcing 8 KiB cache + 4 worker threads.
+    const pd_shared = try ple_storage.PleDiskTable.createWithCacheBytes(a, &idx, "model.layers.1", 4, 8192);
+    defer pd_shared.destroy();
+
+    const WorkerCtx = struct {
+        pd: *ple_storage.PleDiskTable,
+        nh: *const ple_hash.NgramHash,
+        prev: [ple_hash.MAX_NGRAM_SIZE]u32,
+        toks: []const u32,
+        ref: []const u16,
+        out: []u16,
+        failed: std.atomic.Value(bool) = .init(false),
+
+        fn run(ctx: *@This()) void {
+            for (0..64) |_| {
+                @memset(ctx.out, 0);
+                ctx.pd.gatherLinear(ctx.nh, ctx.prev, ctx.toks, 128, ctx.out) catch {
+                    ctx.failed.store(true, .release);
+                    return;
+                };
+                if (!std.mem.eql(u16, ctx.ref, ctx.out)) {
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+            }
+        }
+    };
+
+    const out_a = try a.alloc(u16, ref_a.len);
+    defer a.free(out_a);
+    const out_b = try a.alloc(u16, ref_b.len);
+    defer a.free(out_b);
+
+    var ctx_a: WorkerCtx = .{ .pd = pd_shared, .nh = &nh, .prev = prev, .toks = &toks_a, .ref = ref_a, .out = out_a };
+    var ctx_b: WorkerCtx = .{ .pd = pd_shared, .nh = &nh, .prev = prev, .toks = &toks_b, .ref = ref_b, .out = out_b };
+
+    const t_a = try std.Thread.spawn(.{}, WorkerCtx.run, .{&ctx_a});
+    const t_b = try std.Thread.spawn(.{}, WorkerCtx.run, .{&ctx_b});
+    t_a.join();
+    t_b.join();
+
+    try testing.expect(!ctx_a.failed.load(.acquire));
+    try testing.expect(!ctx_b.failed.load(.acquire));
+    const st = pd_shared.cacheStats();
+    try testing.expect(st.hits > 0);
+    try testing.expect(st.misses > 0);
+    try testing.expect(st.evictions > 0);
+    try testing.expect(st.allocated_bytes <= 8192);
+}

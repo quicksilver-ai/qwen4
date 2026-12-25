@@ -71,6 +71,8 @@ pub const EngineOptions = struct {
     /// Optional PLE storage mode (`"cached"` or `"resident"`).
     /// When `null`, resolves via `ple_storage.resolvePleMode` (`.cached` on `hint8`, `.resident` on `oq4e` and `rdna_gguf`).
     ple_mode: ?ple_storage.PleMode = null,
+    /// Optional in-process PLE hot-row cache ceiling in MiB (`0` disables the cache; default `256` MiB in `.cached` mode).
+    ple_cache_mb: ?u32 = null,
     /// Optional DFlash2 draft model directory from `serve.engine_options.draft_model` / `--engine-options`.
     /// Relative paths resolve against the model folder (`model_dir`). Empty string `""` or `null`
     /// disables DFlash2. Owned by `allocator` when non-null; release with `deinit`.
@@ -88,6 +90,7 @@ pub const ParseError = error{
     InvalidRouteValue,
     InvalidPrefillChunkValue,
     InvalidPleModeValue,
+    InvalidPleCacheMbValue,
     InvalidDraftModelValue,
     OutOfMemory,
 };
@@ -179,6 +182,15 @@ pub fn parseOptionsJsonDetailed(
                 recordBadKey(k, bad_key_out, bad_key_len_out);
                 return error.InvalidPleModeValue;
             };
+        } else if (std.mem.eql(u8, k, "ple_cache_mb")) {
+            if (v != .integer or v.integer < 0) {
+                recordBadKey(k, bad_key_out, bad_key_len_out);
+                return error.InvalidPleCacheMbValue;
+            }
+            opts.ple_cache_mb = std.math.cast(u32, v.integer) orelse {
+                recordBadKey(k, bad_key_out, bad_key_len_out);
+                return error.InvalidPleCacheMbValue;
+            };
         } else if (std.mem.eql(u8, k, "draft_model")) {
             if (v != .string) {
                 recordBadKey(k, bad_key_out, bad_key_len_out);
@@ -266,10 +278,13 @@ test "route: parseOptionsJson accepts empty, empty object, auto, hint8, oq4e, an
     try testing.expectEqual(RequestedRoute.hint8, (try parseOptionsJson(testing.allocator, "{\"route\":\"hint8\"}")).route);
     try testing.expectEqual(RequestedRoute.oq4e, (try parseOptionsJson(testing.allocator, "{\"route\":\"oq4e\"}")).route);
 
-    const both = try parseOptionsJson(testing.allocator, "{\"route\":\"hint8\",\"prefill_chunk\":18432,\"ple_mode\":\"cached\"}");
+    const both = try parseOptionsJson(testing.allocator, "{\"route\":\"hint8\",\"prefill_chunk\":18432,\"ple_mode\":\"cached\",\"ple_cache_mb\":64}");
     try testing.expectEqual(RequestedRoute.hint8, both.route);
     try testing.expectEqual(@as(?u32, 18432), both.prefill_chunk);
     try testing.expectEqual(@as(?ple_storage.PleMode, .cached), both.ple_mode);
+    try testing.expectEqual(@as(?u32, 64), both.ple_cache_mb);
+    try testing.expectEqual(@as(?u32, 0), (try parseOptionsJson(testing.allocator, "{\"ple_cache_mb\":0}")).ple_cache_mb);
+    try testing.expectEqual(@as(?u32, null), (try parseOptionsJson(testing.allocator, "{}")).ple_cache_mb);
     try testing.expectEqual(@as(?ple_storage.PleMode, .resident), (try parseOptionsJson(testing.allocator, "{\"ple_mode\":\"resident\"}")).ple_mode);
     try testing.expectEqual(@as(?ple_storage.PleMode, null), (try parseOptionsJson(testing.allocator, "{}")).ple_mode);
     try testing.expectEqual(@as(u32, DEFAULT_PREFILL_CHUNK), resolvePrefillChunk(null, 32768));
@@ -290,6 +305,11 @@ test "route: parseOptionsJson fails closed on unknown keys, bad types, bad value
     try testing.expectEqualStrings("ple_mode", bad_key[0..bad_len]);
     try testing.expectError(error.InvalidPleModeValue, parseOptionsJson(testing.allocator, "{\"ple_mode\":\"auto\"}"));
     try testing.expectError(error.InvalidPleModeValue, parseOptionsJson(testing.allocator, "{\"ple_mode\":true}"));
+    try testing.expectError(error.InvalidPleCacheMbValue, parseOptionsJsonDetailed(testing.allocator, "{\"ple_cache_mb\":-1}", &bad_key, &bad_len));
+    try testing.expectEqualStrings("ple_cache_mb", bad_key[0..bad_len]);
+    try testing.expectError(error.InvalidPleCacheMbValue, parseOptionsJson(testing.allocator, "{\"ple_cache_mb\":\"256\"}"));
+    try testing.expectError(error.InvalidPleCacheMbValue, parseOptionsJson(testing.allocator, "{\"ple_cache_mb\":12.5}"));
+    try testing.expectError(error.InvalidPleCacheMbValue, parseOptionsJson(testing.allocator, "{\"ple_cache_mb\":true}"));
     try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJsonDetailed(testing.allocator, "{\"prefill_chunk\":0}", &bad_key, &bad_len));
     try testing.expectEqualStrings("prefill_chunk", bad_key[0..bad_len]);
     try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJson(testing.allocator, "{\"prefill_chunk\":-16}"));

@@ -12142,86 +12142,169 @@ test "qwen4 #53 GPU E2E: MetalExecutor cached default vs resident is 0-ULP bit-e
     defer alloc.free(st_path);
     try writeSyntheticSafetensors(alloc, io, st_path, tensors.items);
 
-    // Default HINT8 (`ple_mode = null`) resolves to `.cached`; compare against explicit `.resident`.
+    // Default HINT8 (`ple_mode = null`) resolves to `.cached` with default hot-row cache;
+    // compare against `.cached` with `ple_cache_mb = 0` AND explicit `.resident`.
+    var nh_nocache = nh_res;
     var exec_cached = try qwen4.metal_executor.MetalExecutor.initWithOptions(
         alloc, dir_path, cfg, .hint8, null, 256, 8, 1, 0, &nh_cached, null, null, null,
     );
     defer exec_cached.deinit();
+    var exec_nocache = try qwen4.metal_executor.MetalExecutor.initWithPleOptions(
+        alloc, dir_path, cfg, .hint8, .cached, 0, 256, 8, 1, 0, &nh_nocache, null, null, null,
+    );
+    defer exec_nocache.deinit();
     var exec_res = try qwen4.metal_executor.MetalExecutor.initWithOptions(
         alloc, dir_path, cfg, .hint8, .resident, 256, 8, 1, 0, &nh_res, null, null, null,
     );
     defer exec_res.deinit();
 
     try std.testing.expectEqual(qwen4.ple_storage.PleMode.cached, exec_cached.ple_mode);
+    try std.testing.expectEqual(qwen4.ple_storage.PleMode.cached, exec_nocache.ple_mode);
     try std.testing.expectEqual(qwen4.ple_storage.PleMode.resident, exec_res.ple_mode);
     try std.testing.expect(exec_cached.usesCachedPle());
+    try std.testing.expect(exec_nocache.usesCachedPle());
     try std.testing.expect(!exec_res.usesCachedPle());
+    try std.testing.expect(exec_cached.pleCacheBytes() > 0);
+    try std.testing.expect(exec_cached.pleCacheBytes() <= exec_cached.ple_table_bytes);
+    try std.testing.expectEqual(@as(u64, 0), exec_nocache.pleCacheBytes());
+    try std.testing.expectEqual(@as(u64, 0), exec_res.pleCacheBytes());
     try std.testing.expect(exec_cached.weights.ple_table == null);
     try std.testing.expect(exec_res.weights.ple_table != null);
     try std.testing.expect(exec_cached.allocatedGpuArenaBytes() < exec_res.allocatedGpuArenaBytes());
 
     // 1. Phase 1A/1B split prefill (25 tokens with chunk=8 -> 3 Phase 1A chunks + Phase 1B tail token
-    //    = 3 lookahead prefetches) followed by 3 decode steps -> 0-ULP bit-exact vs `.resident`!
+    //    = 3 lookahead prefetches) followed by 3 decode steps -> 0-ULP bit-exact across cached, nocache, and resident!
     var prompt: [25]u32 = undefined;
     for (&prompt, 0..) |*tk, i| tk.* = @intCast((i * 19 + 7) % 500);
     var tel_c: qwen4.call_telemetry.CallTelemetry = .{};
+    var tel_nc: qwen4.call_telemetry.CallTelemetry = .{};
     var tel_r: qwen4.call_telemetry.CallTelemetry = .{};
     exec_cached.resetSlotState(0);
+    exec_nocache.resetSlotState(0);
     exec_res.resetSlotState(0);
     const hits_before_split = exec_cached.ple_prefetch_hits;
     _ = try exec_cached.runForwardStep(0, &prompt, .prefill, true, &nh_cached, &tel_c);
+    _ = try exec_nocache.runForwardStep(0, &prompt, .prefill, true, &nh_nocache, &tel_nc);
     _ = try exec_res.runForwardStep(0, &prompt, .prefill, true, &nh_res, &tel_r);
     try std.testing.expectEqual(hits_before_split + 3, exec_cached.ple_prefetch_hits);
 
     const vocab: usize = cfg.vocab_size;
     const lc0 = @as([*]const u32, @ptrCast(@alignCast(exec_cached.logitsRowPtr(0, 0).?)))[0..vocab];
+    const lnc0 = @as([*]const u32, @ptrCast(@alignCast(exec_nocache.logitsRowPtr(0, 0).?)))[0..vocab];
     const lr0 = @as([*]const u32, @ptrCast(@alignCast(exec_res.logitsRowPtr(0, 0).?)))[0..vocab];
     try std.testing.expectEqualSlices(u32, lr0, lc0);
+    try std.testing.expectEqualSlices(u32, lr0, lnc0);
 
     for ([_]u32{ 42, 137, 299 }) |dtok| {
         const one = [_]u32{dtok};
         _ = try exec_cached.runForwardStep(0, &one, .decode_batch, true, &nh_cached, &tel_c);
+        _ = try exec_nocache.runForwardStep(0, &one, .decode_batch, true, &nh_nocache, &tel_nc);
         _ = try exec_res.runForwardStep(0, &one, .decode_batch, true, &nh_res, &tel_r);
         const lcd = @as([*]const u32, @ptrCast(@alignCast(exec_cached.logitsRowPtr(0, 0).?)))[0..vocab];
+        const lncd = @as([*]const u32, @ptrCast(@alignCast(exec_nocache.logitsRowPtr(0, 0).?)))[0..vocab];
         const lrd = @as([*]const u32, @ptrCast(@alignCast(exec_res.logitsRowPtr(0, 0).?)))[0..vocab];
         try std.testing.expectEqualSlices(u32, lrd, lcd);
+        try std.testing.expectEqualSlices(u32, lrd, lncd);
     }
 
-    // 2. B1 fail-closed & clean recovery: closing shard fd MUST return error.PleDiskReadFailed,
-    //    and restoring the fd MUST recover cleanly on the very next decode step (0-ULP vs resident).
+    // 2. B1 fail-closed & clean recovery: closing shard fd MUST return error.PleDiskReadFailed on uncached
+    //    reads, and restoring the fd MUST recover cleanly on the very next decode step (0-ULP vs resident).
     {
-        const pd = exec_cached.ple_disk.?;
-        const saved_fd = pd.store.fds[0];
-        pd.store.fds[0] = -1;
+        const pd_nc = exec_nocache.ple_disk.?;
+        const saved_fd = pd_nc.store.fds[0];
+        pd_nc.store.fds[0] = -1;
         const fail_tok = [_]u32{77};
         try std.testing.expectError(
             error.PleDiskReadFailed,
-            exec_cached.runForwardStep(0, &fail_tok, .decode_batch, true, &nh_cached, &tel_c),
+            exec_nocache.runForwardStep(0, &fail_tok, .decode_batch, true, &nh_nocache, &tel_nc),
         );
-        pd.store.fds[0] = saved_fd;
+        pd_nc.store.fds[0] = saved_fd;
+        _ = try exec_nocache.runForwardStep(0, &fail_tok, .decode_batch, true, &nh_nocache, &tel_nc);
         _ = try exec_cached.runForwardStep(0, &fail_tok, .decode_batch, true, &nh_cached, &tel_c);
         _ = try exec_res.runForwardStep(0, &fail_tok, .decode_batch, true, &nh_res, &tel_r);
         const lcr = @as([*]const u32, @ptrCast(@alignCast(exec_cached.logitsRowPtr(0, 0).?)))[0..vocab];
+        const lncr = @as([*]const u32, @ptrCast(@alignCast(exec_nocache.logitsRowPtr(0, 0).?)))[0..vocab];
         const lrr = @as([*]const u32, @ptrCast(@alignCast(exec_res.logitsRowPtr(0, 0).?)))[0..vocab];
         try std.testing.expectEqualSlices(u32, lrr, lcr);
+        try std.testing.expectEqualSlices(u32, lrr, lncr);
     }
 
     // 3. T2 non-split multi-chunk `.prefill` loop (`emit_logits = false`, 24 tokens with chunk=8
-    //    -> 3 chunks = 2 lookahead prefetches), followed by decode (`emit_logits = true`) -> 0-ULP!
+    //    -> 3 chunks = 2 lookahead prefetches), followed by decode (`emit_logits = true`) -> 0-ULP + cache hits > 0!
     {
+        const cache_hits_before = exec_cached.pleCacheStats().hits;
         exec_cached.resetSlotState(0);
+        exec_nocache.resetSlotState(0);
         exec_res.resetSlotState(0);
         const hits_before_nonsplit = exec_cached.ple_prefetch_hits;
         _ = try exec_cached.runForwardStep(0, prompt[0..24], .prefill, false, &nh_cached, &tel_c);
+        _ = try exec_nocache.runForwardStep(0, prompt[0..24], .prefill, false, &nh_nocache, &tel_nc);
         _ = try exec_res.runForwardStep(0, prompt[0..24], .prefill, false, &nh_res, &tel_r);
         try std.testing.expectEqual(hits_before_nonsplit + 2, exec_cached.ple_prefetch_hits);
+        try std.testing.expect(exec_cached.pleCacheStats().hits > cache_hits_before);
 
         const tail_one = [_]u32{prompt[24]};
         _ = try exec_cached.runForwardStep(0, &tail_one, .decode_batch, true, &nh_cached, &tel_c);
+        _ = try exec_nocache.runForwardStep(0, &tail_one, .decode_batch, true, &nh_nocache, &tel_nc);
         _ = try exec_res.runForwardStep(0, &tail_one, .decode_batch, true, &nh_res, &tel_r);
         const lcn = @as([*]const u32, @ptrCast(@alignCast(exec_cached.logitsRowPtr(0, 0).?)))[0..vocab];
+        const lncn = @as([*]const u32, @ptrCast(@alignCast(exec_nocache.logitsRowPtr(0, 0).?)))[0..vocab];
         const lrn = @as([*]const u32, @ptrCast(@alignCast(exec_res.logitsRowPtr(0, 0).?)))[0..vocab];
         try std.testing.expectEqualSlices(u32, lrn, lcn);
+        try std.testing.expectEqualSlices(u32, lrn, lncn);
     }
-    std.debug.print("[qwen4 #53 GPU E2E] PASS: cached vs resident 0-ULP bit-exact (split+non-split lookahead prefill, decode, fail-closed + B1 recovery)\n", .{});
+
+    // 4. Vtable startup banner + memory_stats + report_json expose `ple_cache_mb`, `ple_cache_bytes`, hits/misses.
+    {
+        const DummyHost = struct {
+            fn log(_: *anyopaque, _: *const qwen4.vtable.LogMsg) callconv(.c) void {}
+            fn wake(_: *anyopaque) callconv(.c) void {}
+        };
+        var dummy: u8 = 0;
+        const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy), .log = DummyHost.log, .wake = DummyHost.wake };
+        const vt = qwen4.vtable.loadVtableV3();
+        var open_req: qwen4.vtable.Open = .{
+            .model_dir = qwen4.vtable.Str.of(dir_path),
+            .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+            .config_json = qwen4.vtable.Str.of(cfg_json),
+            .context = 256,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\"}"),
+            .host = &host,
+        };
+        var info_c: qwen4.vtable.QsModelInfo = .{};
+        var ov_c: qwen4.vtable.Verdict = .{};
+        const h_c = vt.open.?(&open_req, &info_c, &ov_c) orelse return error.TestUnexpectedResult;
+        defer vt.close.?(h_c);
+        try std.testing.expect(ov_c.isOk());
+        try std.testing.expect(std.mem.indexOf(u8, info_c.startupSlice(), "ple_cache_mb=") != null);
+
+        open_req.options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\",\"ple_cache_mb\":0}");
+        var info_0: qwen4.vtable.QsModelInfo = .{};
+        var ov_0: qwen4.vtable.Verdict = .{};
+        const h_0 = vt.open.?(&open_req, &info_0, &ov_0) orelse return error.TestUnexpectedResult;
+        defer vt.close.?(h_0);
+        try std.testing.expect(ov_0.isOk());
+        try std.testing.expect(std.mem.indexOf(u8, info_0.startupSlice(), "ple_cache_mb=0.0") != null);
+
+        var mem_c: qwen4.vtable.Memory = .{};
+        var mem_0: qwen4.vtable.Memory = .{};
+        vt.memory_stats.?(h_c, &mem_c);
+        vt.memory_stats.?(h_0, &mem_0);
+        const ple_c_bytes = qwen4.vtable.pleCacheStats(h_c).allocated_bytes;
+        try std.testing.expect(ple_c_bytes > 0);
+        try std.testing.expectEqual(@as(u64, 0), qwen4.vtable.pleCacheStats(h_0).allocated_bytes);
+        try std.testing.expectEqual(mem_0.active + ple_c_bytes, mem_c.active);
+        try std.testing.expectEqual(mem_0.peak + ple_c_bytes, mem_c.peak);
+
+        var jbuf: [1024]u8 = undefined;
+        const pn = vt.report_json.?(h_c, .props, &jbuf, jbuf.len);
+        try std.testing.expect(std.mem.indexOf(u8, jbuf[0..pn], "\"ple_cache_bytes\":") != null);
+        const mn = vt.report_json.?(h_c, .metrics, &jbuf, jbuf.len);
+        try std.testing.expect(std.mem.indexOf(u8, jbuf[0..mn], "\"ple_cache_hits\":") != null);
+        try std.testing.expect(std.mem.indexOf(u8, jbuf[0..mn], "\"ple_cache_misses\":") != null);
+    }
+    std.debug.print("[qwen4 #53 GPU E2E] PASS: cached(CLOCK) vs cached(0MB) vs resident 0-ULP bit-exact (split+non-split lookahead prefill, decode, fail-closed + B1 recovery, vtable memory/report)\n", .{});
 }
