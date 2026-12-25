@@ -21,6 +21,7 @@ const qs = @import("quicksilver");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const turbonax_hc = @import("turbonax_hc");
 const turbonax_gdn = @import("turbonax_gdn");
+const turbonax_qsa = @import("turbonax_qsa");
 const turbonax_quant = @import("turbonax_quant");
 const turbonax_dflash2 = @import("turbonax_dflash2");
 const turbonax_nax_bf16 = @import("turbonax_nax_bf16");
@@ -385,6 +386,13 @@ fn allocAffineQ8G64Linear(arena: *qs.Arena, out_dim: i32, in_dim: i32) !model_we
     return .{ .affine = .{ .w_q = wq, .scales = sc, .biases = bi, .bits = 8, .group_size = 64 } };
 }
 
+fn allocAffineQ6G64Linear(arena: *qs.Arena, out_dim: i32, in_dim: i32) !model_weights.LinearTensor {
+    const wq = try arena.allocTensor(&.{ out_dim, @divExact(in_dim * 6, 32) }, .uint32);
+    const sc = try arena.allocTensor(&.{ out_dim, @divExact(in_dim, 64) }, .bfloat16);
+    const bi = try arena.allocTensor(&.{ out_dim, @divExact(in_dim, 64) }, .bfloat16);
+    return .{ .affine = .{ .w_q = wq, .scales = sc, .biases = bi, .bits = 6, .group_size = 64 } };
+}
+
 fn makeConfig(ple_k4: bool) config.Config {
     return .{
         .vocab_size = 248320,
@@ -495,15 +503,16 @@ fn buildSyntheticWeights(
     const hc_mlp = try makeHc(arena, v.active_route, v.joined, true);
     const final_mixer = try makeHc(arena, v.active_route, v.joined, false);
 
+    const oq4e_real_q8 = (v.active_route == .oq4e and v.quant_gate);
     const gdn_block: model_weights.GdnTensorBlock = .{
-        .in_proj_qkv = try makeLin(arena, v.active_route, 8192, H),
-        .in_proj_z = try makeLin(arena, v.active_route, 4096, H),
-        .in_proj_a = try allocBf16Linear(arena, 32, H),
-        .in_proj_b = try allocBf16Linear(arena, 32, H),
-        .in_proj_qkvz = if (v.joined) try makeLin(arena, v.active_route, 12288, H) else null,
-        .in_proj_ab = if (v.joined) try allocBf16Linear(arena, 64, H) else null,
-        .in_proj_ab_t = if (v.joined) .{ .raw = try arena.allocTensor(&.{ H, 64 }, .bfloat16) } else null,
-        .out_proj = try makeLin(arena, v.active_route, H, 4096),
+        .in_proj_qkv = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 8192, H) else try makeLin(arena, v.active_route, 8192, H),
+        .in_proj_z = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 4096, H) else try makeLin(arena, v.active_route, 4096, H),
+        .in_proj_a = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 32, H) else try allocBf16Linear(arena, 32, H),
+        .in_proj_b = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 32, H) else try allocBf16Linear(arena, 32, H),
+        .in_proj_qkvz = if (v.joined) (if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 12288, H) else try makeLin(arena, v.active_route, 12288, H)) else null,
+        .in_proj_ab = if (v.joined) (if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 64, H) else try allocBf16Linear(arena, 64, H)) else null,
+        .in_proj_ab_t = if (v.joined and !oq4e_real_q8) .{ .raw = try arena.allocTensor(&.{ H, 64 }, .bfloat16) } else null,
+        .out_proj = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, H, 4096) else try makeLin(arena, v.active_route, H, 4096),
         .conv1d_w = try arena.allocTensor(&.{ 8192, 4 }, .bfloat16),
         .a_log = try arena.allocTensor(&.{32}, .float32),
         .a_log_bf16 = try arena.allocTensor(&.{32}, .bfloat16),
@@ -512,13 +521,15 @@ fn buildSyntheticWeights(
     };
 
     const full_block: model_weights.FullAttnTensorBlock = .{
-        .q_proj = try makeLin(arena, v.active_route, 8192, H),
-        .k_proj = try makeLin(arena, v.active_route, 512, H),
-        .v_proj = try makeLin(arena, v.active_route, 512, H),
-        .o_proj = try makeLin(arena, v.active_route, H, 4096),
+        .q_proj = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 8192, H) else try makeLin(arena, v.active_route, 8192, H),
+        .k_proj = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 512, H) else try makeLin(arena, v.active_route, 512, H),
+        .v_proj = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 512, H) else try makeLin(arena, v.active_route, 512, H),
+        .o_proj = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, H, 4096) else try makeLin(arena, v.active_route, H, 4096),
         .q_norm = try arena.allocTensor(&.{256}, .bfloat16),
         .k_norm = try arena.allocTensor(&.{256}, .bfloat16),
-        .idx_qk = try makeLin(arena, v.active_route, 640, H),
+        .q_norm_f32 = if (v.active_route == .oq4e) try arena.allocTensor(&.{256}, .float32) else null,
+        .k_norm_f32 = if (v.active_route == .oq4e) try arena.allocTensor(&.{256}, .float32) else null,
+        .idx_qk = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 640, H) else try makeLin(arena, v.active_route, 640, H),
         .idx_q_norm = try arena.allocTensor(&.{128}, .bfloat16),
         .idx_k_norm = try arena.allocTensor(&.{128}, .bfloat16),
         .joined_qkvi = if (v.active_route == .hint8 and v.joined) try allocHint8Linear(arena, 9856, H) else null,
@@ -611,10 +622,11 @@ fn buildSyntheticWeights(
         .prefix = "model.language_model",
         .active_route = v.active_route,
         .embed_tokens = .{ .bf16 = try arena.allocTensor(&.{ VOCAB, H }, .bfloat16) },
-        .lm_head = try makeLin(arena, v.active_route, VOCAB, H),
+        .lm_head = if (oq4e_real_q8) try allocAffineQ6G64Linear(arena, VOCAB, H) else try makeLin(arena, v.active_route, VOCAB, H),
         .final_mixer = final_mixer,
         .layers = layers,
         .sigtab_bf16 = if (v.active_route == .oq4e) try arena.allocTensor(&.{65536}, .bfloat16) else null,
+        .attn_rope_inv_freq_f32 = if (v.active_route == .oq4e) try arena.allocTensor(&.{32}, .float32) else null,
         .gdn_q_scale_bf16 = try arena.allocTensor(&.{1}, .bfloat16),
         .gdn_k_scale_bf16 = try arena.allocTensor(&.{1}, .bfloat16),
         .ple_table = try arena.allocTensor(&.{ 256, 512 }, .uint64),
@@ -2163,6 +2175,31 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 std.debug.print("served_capture: turbonax_nax_bf16 bundle {s} failed: {s}\n", .{ bundle.fn_name_z, @errorName(err) });
                 return err;
             };
+        }
+        for (turbonax_gdn.oq4e_decode_step.allServedBundles()) |bundle| {
+            _ = ctx.pipelines.getOrCompileBundle(ctx.dev, bundle) catch |err| {
+                std.debug.print("served_capture: turbonax_gdn oq4e bundle {s} failed: {s}\n", .{ bundle.fn_name_z, @errorName(err) });
+                return err;
+            };
+        }
+        for (turbonax_qsa.oq4e_attn_decode.allServedBundles()) |bundle| {
+            _ = ctx.pipelines.getOrCompileBundle(ctx.dev, bundle) catch |err| {
+                std.debug.print("served_capture: turbonax_qsa oq4e bundle {s} failed: {s}\n", .{ bundle.fn_name_z, @errorName(err) });
+                return err;
+            };
+        }
+        {
+            var rf_arena = try ctx.createArena(64 * 1024);
+            defer rf_arena.deinit();
+            const rf_out = try rf_arena.allocTensor(&.{32}, .float32);
+            var rf_cb = try ctx.beginCommandBuffer(false);
+            defer rf_cb.release();
+            var rf_enc = try rf_cb.beginComputeConcurrent();
+            _ = try qwen4_model.dispatch.encodeRopeInvFreqF32(ctx.dev, &ctx.pipelines, &rf_enc, .{
+                .out_f32 = rf_out,
+                .theta = 10_000_000.0,
+            });
+            rf_enc.end();
         }
         var hc_arena = try ctx.createArena(16 * 1024 * 1024);
         defer hc_arena.deinit();

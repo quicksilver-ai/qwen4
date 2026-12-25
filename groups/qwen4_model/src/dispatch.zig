@@ -954,6 +954,44 @@ pub fn encodeGpuPrefaultPages(
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
+pub const RopeInvFreqF32Spec = struct {
+    /// Output `[half_dim] float32` (`half_dim >= 1`).
+    out_f32: qs.Tensor,
+    /// RoPE base theta (e.g. `10_000_000.0`).
+    theta: f32,
+};
+
+/// Populates `inv_freq[i] = 1.0f / precise::pow(theta, (2*i)/(2*half_dim))` on GPU
+/// (bit-identical to Stock MLX 0.33.0's `1.0 / (base ** (mx.arange(0, dim, 2, float32) / dim))`).
+pub fn encodeRopeInvFreqF32(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: RopeInvFreqF32Spec,
+) DispatchError!DispatchResult {
+    if (spec.out_f32.dtype != .float32 or spec.out_f32.ndim != 1 or spec.out_f32.shape[0] <= 0) return error.InvalidShape;
+    if (!isRowContiguous(spec.out_f32)) return error.InvalidShape;
+    const half_dim: u32 = @intCast(spec.out_f32.shape[0]);
+    const root = graphs.graph_qwen4_rope_inv_freq_f32.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_rope_inv_freq_f32_metal_fn,
+        .msl_source = fusion_gen.qwen4_rope_inv_freq_f32_metal_msl,
+        .math_mode = fusion_gen.qwen4_rope_inv_freq_f32_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 32) return error.OccupancyFloorViolated;
+    const p: graphs.RopeInvFreqF32Params = .{
+        .half_dim = half_dim,
+        .theta_bits = @bitCast(spec.theta),
+    };
+    const grid = [3]u32{ (half_dim + 31) / 32, 1, 1 };
+    const tg = [3]u32{ 32, 1, 1 };
+    enc.setPipeline(pso);
+    try enc.setTensor(spec.out_f32, comptime bufSlot(root, "out_f32"));
+    try enc.setValue(graphs.RopeInvFreqF32Params, &p, comptime paramsSlot(root));
+    try dispatchWithHook(enc, root.map.id, grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
 fn isRowContiguous(t: qs.Tensor) bool {
     if (t.ndim == 0 or t.ndim > 8) return false;
     var expected: i64 = 1;

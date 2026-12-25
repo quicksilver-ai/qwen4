@@ -58,6 +58,12 @@ const Handle = struct {
     eos_len: usize,
 };
 
+/// Test-only read access to the loaded `LoadedQwen4Weights` inside an opened vtable handle.
+pub fn debugModelWeights(model: *anyopaque) ?*const model_weights.LoadedQwen4Weights {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return if (h.gpu) |*g| &g.weights else null;
+}
+
 fn verdictFromOpenError(err: anyerror) Verdict {
     const detail = model_weights.refusal();
     const withDetail = struct {
