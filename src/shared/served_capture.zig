@@ -738,9 +738,9 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             xv256.owner = q2_x_bf16.owner;
             var xf256 = try qs.Tensor.initContiguous(q2_x_f16.mtlBuf(), q2_x_f16.byteOffset(), q2_x_f16.hostPtr(), &.{ 1, 256 }, .float16);
             xf256.owner = q2_x_f16.owner;
-            _ = try @import("turbonax").qwen4.int8.encodeH256Rot(ctx.dev, &ctx.pipelines, &q2_enc, .{
-                .x_in = xv256,
-                .x_rot_out = xf256,
+            _ = try @import("turbonax_quant").encodeHint8Rot(ctx.dev, &ctx.pipelines, &q2_enc, .{
+                .x = xv256,
+                .x_rot = xf256,
             });
         }
         q2_enc.memoryBarrierBuffers();

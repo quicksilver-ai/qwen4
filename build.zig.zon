@@ -19,7 +19,7 @@
     },
     .dependencies = .{
         // Pinned Quicksilver runtime + op_contract + quickgroup_fusion (#1444 AOT .metallib manifest,
-        // aligned 1:1 with turbonax and turbonax_staging for single-copy module identity).
+        // aligned 1:1 with turbonax for single-copy module identity).
         .quicksilver = .{
             .url = "git+https://github.com/quicksilver-ai/quicksilver.git#7f02a5b5f8ea54867d22a4982feb53fc8728dfa7",
             .hash = "quicksilver-0.1.0-v3PSMxch1gFYRpIDFyFPP8jDx65_7-KAf2mf09DYFIVu",
@@ -37,16 +37,10 @@
             .url = "git+https://github.com/quicksilver-ai/quicksilver.git#947d90f3a034058376bea63fd076dfdbbe960166",
             .hash = "quicksilver-0.1.0-v3PSM5q1vgIn9-ty6IpQDra-UfBnPU4jAPkyFjcM2PVQ",
         },
-        // Pinned TurboNAX main (`ef59636d`: #95, every expert router gives equal scores to the highest index, as stock MLX).
+        // Single pinned TurboNAX main (all Qwen4 KGDAG kernel families unified on main).
         .turbonax = .{
-            .url = "git+https://github.com/davidtai/turbonax.git#ef59636d39f543652fb341f5cf59af9d9e6cc208",
-            .hash = "turbonax-0.1.0-1X9VxNyZaAGm1x7Lk4nE9Dd56S2K8toIPrsFpgwuQYqy",
-        },
-        // Staging branch (aligned to quicksilver 7f02a5b5 + #77 deterministic DET_I32=2 BF16 MoE scatter)
-        // ONLY for not-yet-split families.
-        .turbonax_staging = .{
-            .url = "git+https://github.com/davidtai/turbonax.git#b07cbc0f47c7dad7194370dc3d5b8eb1d34dd2c8",
-            .hash = "turbonax-0.2.0-1X9VxDiAMQDQfFX8THIl1OFMEPtinH9UwOGlaWG_VKZC",
+            .url = "git+https://github.com/davidtai/turbonax.git#f509461016512ab5a7fcf97e78a4c15b1a700819",
+            .hash = "turbonax-0.1.0-1X9VxJFDaQEnBxsN14sJn9srmknsm7__trrzWZOXY80C",
         },
     },
 }

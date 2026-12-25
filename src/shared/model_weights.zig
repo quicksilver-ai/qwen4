@@ -10,7 +10,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const qs = @import("quicksilver");
-const turbonax = @import("turbonax");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const config = @import("../config.zig");
 const route = @import("../route.zig");
@@ -3092,7 +3091,7 @@ fn loadModelWeightsWithSink(
     if (active_route == .oq4e) {
         const st = try sink.allocTensor(&.{65536}, .bfloat16);
         if (!sink.isPlan()) {
-            turbonax.nax_bf16.sigtab_gates.buildSigtabHostBf16(st.hostSlice(u16).?[0..65536]);
+            turbonax_nax_bf16.sigtab_gates.buildSigtabHostBf16(st.hostSlice(u16).?[0..65536]);
         }
         sigtab_opt = st;
         bytes += st.nbytes();

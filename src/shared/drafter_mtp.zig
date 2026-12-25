@@ -15,8 +15,8 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
-const turbonax = @import("turbonax");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
+const turbonax_nax_bf16 = @import("turbonax_nax_bf16");
 const turbonax_qsa = @import("turbonax_qsa");
 const turbonax_hc = @import("turbonax_hc");
 const turbonax_quant = @import("turbonax_quant");
@@ -1073,7 +1073,7 @@ pub fn encodeMtpDraftChain(
             const attn_2d = try viewAs(attn_mhd, &.{ 1, q_tot }, .bfloat16);
             const gate_2d = try viewAs(q_gate, &.{ 1, q_tot }, .bfloat16);
             if (active_route == .oq4e and weights.sigtab_bf16 != null) {
-                _ = try turbonax.nax_bf16.sigtab_gates.encodeSigmoidGateMul(dev, pcache, enc, .{
+                _ = try turbonax_nax_bf16.sigtab_gates.encodeSigmoidGateMul(dev, pcache, enc, .{
                     .x = attn_2d,
                     .gate = gate_2d,
                     .sigtab = weights.sigtab_bf16.?,

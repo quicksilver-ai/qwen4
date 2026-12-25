@@ -57,7 +57,7 @@ pub fn build(b: *std.Build) void {
     const fusion_mod = qs_dep.module("quickgroup_fusion");
 
     // Standalone `quickdraft` from PR #1491 (`be4e7d19`, zero dependency on `quicksilver` runtime
-    // so `quicksilver` stays 100% module-identical across `turbonax` and `turbonax_staging`).
+    // so `quicksilver` stays 100% module-identical across `turbonax` and `qwen4`).
     const qs_qd_dep = b.dependency("quicksilver_quickdraft", .{});
     const qd_qsgate_mod = b.createModule(.{
         .root_source_file = qs_qd_dep.path("packages/qsgate/src/root.zig"),
@@ -132,13 +132,6 @@ pub fn build(b: *std.Build) void {
     const turbonax_dflash2_mod = turbonax_dep.module("turbonax_dflash2");
     const turbonax_nax_bf16_mod = turbonax_dep.module("turbonax_nax_bf16");
 
-    const turbonax_staging_dep = b.dependency("turbonax_staging", .{
-        .target = target,
-        .optimize = optimize,
-        .@"precompile-metal" = precompile_metal,
-    });
-    const turbonax_mod = turbonax_staging_dep.module("turbonax");
-
     // Host build-time DAG -> Metal 4.0 shader generator for `groups/qwen4_model/` (12 graphs).
     const host_target = b.graph.host;
     const qs_host_dep = b.dependency("quicksilver", .{
@@ -172,7 +165,7 @@ pub fn build(b: *std.Build) void {
     gen_cmd.setName("qwen4-fusion-gen");
     const gen_out_dir = gen_cmd.addOutputDirectoryArg("qwen4_fusion_generated");
     gen_cmd.addFileArg(qs_dep.path("packages/groups/common/include/qs_kernel.h"));
-    gen_cmd.addFileArg(turbonax_staging_dep.path("groups/nax_int8/kernels/nax_int8_luts.qkh.hpp"));
+    gen_cmd.addFileArg(turbonax_dep.path("groups/nax_int8/kernels/nax_int8_luts.qkh.hpp"));
     for (qwen4_model_kernel_units) |rel| gen_cmd.addFileArg(b.path(rel));
 
     const fusion_gen_mod = b.createModule(.{
@@ -198,7 +191,7 @@ pub fn build(b: *std.Build) void {
 
     // ── Single-source build-time AOT `.metallib` covering ALL served qwen4 + turbonax kernels ──
     // Reuse the exact target modules on native macOS hosts so there is zero duplicate dependency
-    // graph and 100% module identity across quicksilver, turbonax, turbonax_staging, and qwen4_model.
+    // graph and 100% module identity across quicksilver, turbonax, and qwen4_model.
     // Non-macOS / cross-compiled targets (e.g. Linux RDNA `x86_64-linux-gnu`) emit the exact empty
     // stub module without compiling macOS Metal tooling.
     const aot_enabled = precompile_metal and target.query.isNative() and target.result.os.tag == .macos;
@@ -211,7 +204,6 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
                 .{ .name = "quickdraft", .module = quickdraft_mod },
-                .{ .name = "turbonax", .module = turbonax_mod },
                 .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
                 .{ .name = "turbonax_dense_int8", .module = turbonax_dense_int8_mod },
                 .{ .name = "turbonax_qsa", .module = turbonax_qsa_mod },
@@ -274,7 +266,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickdraft", .module = quickdraft_mod },
             .{ .name = "quickengine_abi", .module = quickengine_abi_mod },
-            .{ .name = "turbonax", .module = turbonax_mod },
             .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
             .{ .name = "turbonax_dense_int8", .module = turbonax_dense_int8_mod },
             .{ .name = "turbonax_qsa", .module = turbonax_qsa_mod },
@@ -458,7 +449,6 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
                 .{ .name = "quickdraft", .module = quickdraft_mod },
-                .{ .name = "turbonax", .module = turbonax_mod },
                 .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
                 .{ .name = "turbonax_dense_int8", .module = turbonax_dense_int8_mod },
                 .{ .name = "turbonax_qsa", .module = turbonax_qsa_mod },
