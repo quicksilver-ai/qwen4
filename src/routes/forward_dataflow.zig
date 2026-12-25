@@ -513,11 +513,17 @@ fn tensorsDisjoint(a: qs.Tensor, b: qs.Tensor) bool {
     return a1 <= b0 or b1 <= a0;
 }
 
+/// Persistent grid-stride threadgroup cap for co-scheduled prefill HINT4L expert unpack
+/// (`cosched40`): bounds concurrent unpack TGs so DRAM unpack overlaps NAX GEMMs
+/// (`o_proj`, `router|shared_s1`, `moe_s1`) without starving compute waves (+0 B RAM).
+pub const HINT4L_PREFILL_UNPACK_COSCHED_TGS: u32 = 40;
+
 fn encodeHint4lUnpackFull(
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
     u: OverlapHint4lUnpack,
+    max_tgs: u32,
 ) DataflowError!void {
     _ = try qwen4_model.dispatch.encodeHint4lUnpackG16U64(dev, cache, enc, .{
         .w_pack = u.w_pack,
@@ -525,6 +531,7 @@ fn encodeHint4lUnpackFull(
         .q_out = u.q_out,
         .total_rows = @intCast(@as(i64, u.w_pack.shape[0]) * @as(i64, u.w_pack.shape[1])),
         .k_dim = @intCast(u.w_pack.shape[2] * 2),
+        .max_tgs = max_tgs,
     });
 }
 
@@ -534,6 +541,7 @@ fn encodeHint4lUnpackHalf(
     enc: *qs.Encoder,
     u: OverlapHint4lUnpack,
     half: u32,
+    max_tgs: u32,
 ) DataflowError!void {
     const e_tot: i32 = u.w_pack.shape[0];
     const half_e: i32 = @divExact(e_tot, 2);
@@ -553,6 +561,7 @@ fn encodeHint4lUnpackHalf(
         .q_out = q_slice,
         .total_rows = @intCast(@as(i64, half_e) * @as(i64, n_dim)),
         .k_dim = k_dim,
+        .max_tgs = max_tgs,
     });
 }
 
@@ -717,7 +726,7 @@ pub fn encodeHcReadFused(
             .down_part = sc.down_part_f16.?,
             .inj_part = if (inj_out != null) sc.inj_part_pf_f32.? else null,
         });
-        if (do_split_gu and overlap_gu.?.run_half0) try encodeHint4lUnpackHalf(dev, cache, enc, overlap_gu.?, 0);
+        if (do_split_gu and overlap_gu.?.run_half0) try encodeHint4lUnpackHalf(dev, cache, enc, overlap_gu.?, 0, 0);
         enc.memoryBarrierBuffers();
         _ = try turbonax_hc.encodeHcSiluQuantRfPart(dev, cache, enc, .{
             .down_part = sc.down_part_f16.?,
@@ -738,7 +747,7 @@ pub fn encodeHcReadFused(
             .mixed = mixed_out,
             .variant = if (m_u32 >= 64) .bn128_swz1 else .bn32_swz0,
         });
-        if (do_split_gu and overlap_gu.?.run_half1) try encodeHint4lUnpackHalf(dev, cache, enc, overlap_gu.?, 1);
+        if (do_split_gu and overlap_gu.?.run_half1) try encodeHint4lUnpackHalf(dev, cache, enc, overlap_gu.?, 1, 0);
         enc.memoryBarrierBuffers();
         return do_split_gu;
     }
@@ -902,9 +911,9 @@ pub fn configuredUnpackMinM() u32 {
     return std.fmt.parseInt(u32, s, 10) catch HINT4L_UNPACK_MIN_M;
 }
 
-/// Maximum token count for bit-identical inline 4-bit HINT4L-G16 Coop Stage-1 (`turbonax` #75 `f1` dual-`wb`,
-/// `512..4608`), eliminating the 512 MiB/layer transient `gate_up` unpack pass while keeping
-/// `dn` unpack overlapped with Stage 1 and existing Stage-2 DET5 0-ULP bit-identical.
+/// Maximum token count for bit-identical inline 4-bit HINT4L-G16 Coop Stage-1 (`turbonax` #82 K-outer
+/// `ko32_f2 <= 2048`, `ko64_f1 2049..5120`), eliminating the 512 MiB/layer transient `gate_up` unpack pass
+/// while keeping `dn` unpack overlapped with Stage 1 and existing Stage-2 DET5 0-ULP bit-identical.
 pub const HINT4L_INLINE_S1_MAX_M: u32 = turbonax_nax_int8.STAGE1_HINT4L_DOMAIN.max_m;
 
 pub fn configuredInlineS1MaxM() u32 {
@@ -4549,6 +4558,17 @@ pub fn encodeForwardStepIntoEncoder(
                         .xs = ys,
                     });
                     enc.memoryBarrierBuffers();
+                    if (!gu_half0_unpacked) {
+                        if (gu_unpack_opt) |gu| if (canSplitHint4lHalf(gu.w_pack, gu.m_scales) and
+                            gu.q_out.byteOffset() >= sc.hc_phase_end and
+                            tensorsDisjoint(gu.q_out, yq) and
+                            tensorsDisjoint(gu.q_out, ys) and
+                            tensorsDisjoint(gu.q_out, br_out))
+                        {
+                            try encodeHint4lUnpackHalf(dev, pcache, enc, gu, 0, HINT4L_PREFILL_UNPACK_COSCHED_TGS);
+                            gu_half0_unpacked = true;
+                        };
+                    }
                     const out_n: u32 = @intCast(g.out_proj.hint8.w_q.shape[0]);
                     const out_k: u32 = @intCast(g.out_proj.hint8.w_q.shape[1]);
                     if (dev.info.supportsNax() and
@@ -4568,17 +4588,6 @@ pub fn encodeForwardStepIntoEncoder(
                         _ = try turbonax.nax_int8.dispatch.encodeDense(dev, pcache, enc, .dense_bm64, .{ .x_q = yq, .x_scales = ys }, .{
                             .i8_b256f = .{ .w_q = g.out_proj.hint8.w_q, .w_s = g.out_proj.hint8.w_s },
                         }, .none, br_out);
-                    }
-                    if (!gu_half0_unpacked) {
-                        if (gu_unpack_opt) |gu| if (canSplitHint4lHalf(gu.w_pack, gu.m_scales) and
-                            gu.q_out.byteOffset() >= sc.hc_phase_end and
-                            tensorsDisjoint(gu.q_out, yq) and
-                            tensorsDisjoint(gu.q_out, ys) and
-                            tensorsDisjoint(gu.q_out, br_out))
-                        {
-                            try encodeHint4lUnpackHalf(dev, pcache, enc, gu, 0);
-                            gu_half0_unpacked = true;
-                        };
                     }
                 } else {
                     enc.memoryBarrierBuffers();
@@ -5678,6 +5687,17 @@ pub fn encodeForwardStepIntoEncoder(
                     .xs = xs_o,
                 });
                 enc.memoryBarrierBuffers();
+                if (!gu_half0_unpacked) {
+                    if (gu_unpack_opt) |gu| if (canSplitHint4lHalf(gu.w_pack, gu.m_scales) and
+                        gu.q_out.byteOffset() >= sc.hc_phase_end and
+                        tensorsDisjoint(gu.q_out, xq_o) and
+                        tensorsDisjoint(gu.q_out, xs_o) and
+                        tensorsDisjoint(gu.q_out, br_out))
+                    {
+                        try encodeHint4lUnpackHalf(dev, pcache, enc, gu, 0, HINT4L_PREFILL_UNPACK_COSCHED_TGS);
+                        gu_half0_unpacked = true;
+                    };
+                }
                 _ = try turbonax_dense_int8.encodeDenseFold(dev, pcache, enc, .{
                     .x = xq_o,
                     .w = f.o_proj.hint8.w_q,
@@ -5686,17 +5706,6 @@ pub fn encodeForwardStepIntoEncoder(
                     .y = br_out,
                     .schedule = .auto,
                 });
-                if (!gu_half0_unpacked) {
-                    if (gu_unpack_opt) |gu| if (canSplitHint4lHalf(gu.w_pack, gu.m_scales) and
-                        gu.q_out.byteOffset() >= sc.hc_phase_end and
-                        tensorsDisjoint(gu.q_out, xq_o) and
-                        tensorsDisjoint(gu.q_out, xs_o) and
-                        tensorsDisjoint(gu.q_out, br_out))
-                    {
-                        try encodeHint4lUnpackHalf(dev, pcache, enc, gu, 0);
-                        gu_half0_unpacked = true;
-                    };
-                }
             } else {
                 // Generic fallback (`routes/oq4e` or non-16x256 synthetic geometry).
                 if (active_route == .hint8 and f.o_proj == .hint8) {
@@ -5739,27 +5748,14 @@ pub fn encodeForwardStepIntoEncoder(
             }
         }
 
-        const hc_overlap_gu: ?OverlapHint4lUnpack = if (gu_unpack_opt) |gu|
-            if ((!gu_half0_unpacked or !gu_half1_unpacked) and gu.q_out.byteOffset() >= sc.hc_phase_end)
-                .{
-                    .w_pack = gu.w_pack,
-                    .m_scales = gu.m_scales,
-                    .q_out = gu.q_out,
-                    .run_half0 = !gu_half0_unpacked,
-                    .run_half1 = !gu_half1_unpacked,
-                }
-            else
-                null
-        else
-            null;
-
-        // 3 & 4. Fused post-attention HC write + pre-MLP HC read (`turbonax_hc` deferred write),
-        // overlapping any remaining split-2 `V4=3` HINT4L `gate_up` unpack halves.
+        // 3 & 4. Fused post-attention HC write + pre-MLP HC read (`turbonax_hc` deferred write).
+        // Skip overlapping `gate_up` unpack with DRAM-bound `hc_up_mix`; co-schedule remaining
+        // `gate_up` unpack with compute-bound `router | shared_s1` below (`cosched40`).
         const gu_unpacked_in_hc = try encodeHcReadFused(dev, pcache, enc, h_cur, lw.hc_mlp, cfg.rms_norm_eps, mixed, inj_nxt, .{
             .prev_out = br_out,
             .prev_inj = inj_cur,
             .h_next = h_nxt,
-        }, hc_sc, hc_overlap_gu);
+        }, hc_sc, null);
         if (gu_unpacked_in_hc) {
             gu_half0_unpacked = true;
             gu_half1_unpacked = true;
@@ -5964,6 +5960,19 @@ pub fn encodeForwardStepIntoEncoder(
                 });
             }
             enc.memoryBarrierBuffers();
+            if (gu_unpack_opt) |gu| {
+                if (!gu_half0_unpacked and !gu_half1_unpacked) {
+                    try encodeHint4lUnpackFull(dev, pcache, enc, gu, HINT4L_PREFILL_UNPACK_COSCHED_TGS);
+                    gu_half0_unpacked = true;
+                    gu_half1_unpacked = true;
+                } else if (!gu_half0_unpacked and canSplitHint4lHalf(gu.w_pack, gu.m_scales)) {
+                    try encodeHint4lUnpackHalf(dev, pcache, enc, gu, 0, HINT4L_PREFILL_UNPACK_COSCHED_TGS);
+                    gu_half0_unpacked = true;
+                } else if (!gu_half1_unpacked and canSplitHint4lHalf(gu.w_pack, gu.m_scales)) {
+                    try encodeHint4lUnpackHalf(dev, pcache, enc, gu, 1, HINT4L_PREFILL_UNPACK_COSCHED_TGS);
+                    gu_half1_unpacked = true;
+                }
+            }
             _ = try turbonax_nax_int8.encodeMoeRouterTopkGatePrefillI8(dev, pcache, enc, .{
                 .xq = xq_m,
                 .xs = xs_m,
@@ -5989,19 +5998,6 @@ pub fn encodeForwardStepIntoEncoder(
             } else {
                 try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, lw.moe.shared_gate, sh_g.?, &moe_cache, lin_sc_h);
                 try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, lw.moe.shared_up, sh_u.?, &moe_cache, lin_sc_h);
-            }
-            if (gu_unpack_opt) |gu| {
-                if (!gu_half0_unpacked and !gu_half1_unpacked) {
-                    try encodeHint4lUnpackFull(dev, pcache, enc, gu);
-                    gu_half0_unpacked = true;
-                    gu_half1_unpacked = true;
-                } else if (!gu_half0_unpacked and canSplitHint4lHalf(gu.w_pack, gu.m_scales)) {
-                    try encodeHint4lUnpackHalf(dev, pcache, enc, gu, 0);
-                    gu_half0_unpacked = true;
-                } else if (!gu_half1_unpacked and canSplitHint4lHalf(gu.w_pack, gu.m_scales)) {
-                    try encodeHint4lUnpackHalf(dev, pcache, enc, gu, 1);
-                    gu_half1_unpacked = true;
-                }
             }
             enc.memoryBarrierBuffers();
         } else {
@@ -6332,6 +6328,18 @@ pub fn encodeForwardStepIntoEncoder(
                 enc.memoryBarrierBuffers();
             }
 
+            // Pre-enqueue persistent `dn_unpack` (`cosched40`) before `shared_down` + `moe_s1` so DRAM unpack
+            // co-executes with NAX Stage-1 math instead of queuing behind Stage-1.
+            if (transient_h4l) |e| {
+                if (!use_inline_h4l_s2 and e.dn_w_i8 == null) {
+                    try encodeHint4lUnpackFull(dev, pcache, enc, .{
+                        .w_pack = e.dn_w,
+                        .m_scales = e.dn_m,
+                        .q_out = sc.moe_h4l_dn_i8.?,
+                    }, HINT4L_PREFILL_UNPACK_COSCHED_TGS);
+                }
+            }
+
             // Shared-down GEMM and Coop Stage-1 read disjoint buffers; when `sh_prequant` (`L129`),
             // `(act_q, act_s)` are already ready so `shared_down` GEMM overlaps cleanly with Coop Stage-1
             // with zero extra quant dispatch or barrier.
@@ -6367,16 +6375,6 @@ pub fn encodeForwardStepIntoEncoder(
                     .rmap = rmap,
                     .act_sw = moe_mid,
                 });
-            }
-            if (transient_h4l) |e| {
-                if (!use_inline_h4l_s2 and e.dn_w_i8 == null) {
-                    // Overlap HINT4L down_proj unpack (256 MiB) with Coop Stage 1 (M > 4096 or inline S2 disabled).
-                    try encodeHint4lUnpackFull(dev, pcache, enc, .{
-                        .w_pack = e.dn_w,
-                        .m_scales = e.dn_m,
-                        .q_out = sc.moe_h4l_dn_i8.?,
-                    });
-                }
             }
             // Hoist DET5 accumulator & table zeroing (`moe_y2_acc`, 145 MiB at 17.7K) into the
             // Stage-1 concurrent wave: every tensor lives in a disjoint `PHASE_MOE` slot untouched
@@ -7375,7 +7373,7 @@ test "forward_dataflow: o_proj unpack overlap (Step A, +0 GiB) BufferPlan non-al
     }
 }
 
-test "forward_dataflow: shouldUseInlineHint4lStage1/2 bounds (S1 512..4608, S2 512..7168)" {
+test "forward_dataflow: shouldUseInlineHint4lStage1/2 bounds (S1 512..5120, S2 512..7168)" {
     const testing = std.testing;
     const cfg: config.Config = .{
         .vocab_size = 248320,
@@ -7392,22 +7390,22 @@ test "forward_dataflow: shouldUseInlineHint4lStage1/2 bounds (S1 512..4608, S2 5
         .moe_intermediate_size = 512,
         .shared_expert_intermediate_size = 512,
     };
-    try testing.expectEqual(@as(u32, 4608), HINT4L_INLINE_S1_MAX_M);
+    try testing.expectEqual(@as(u32, 5120), HINT4L_INLINE_S1_MAX_M);
     try testing.expectEqual(@as(u32, 7168), HINT4L_INLINE_S2_MAX_M);
     try testing.expect(!shouldUseInlineHint4lStage1(511, cfg, HINT4L_INLINE_S1_MAX_M));
     try testing.expect(shouldUseInlineHint4lStage1(512, cfg, HINT4L_INLINE_S1_MAX_M));
     try testing.expect(shouldUseInlineHint4lStage1(1004, cfg, HINT4L_INLINE_S1_MAX_M));
     try testing.expect(shouldUseInlineHint4lStage1(2048, cfg, HINT4L_INLINE_S1_MAX_M));
     try testing.expect(shouldUseInlineHint4lStage1(4096, cfg, HINT4L_INLINE_S1_MAX_M));
-    try testing.expect(shouldUseInlineHint4lStage1(4608, cfg, HINT4L_INLINE_S1_MAX_M));
-    try testing.expect(!shouldUseInlineHint4lStage1(4609, cfg, HINT4L_INLINE_S1_MAX_M));
-    try testing.expect(!shouldUseInlineHint4lStage1(5120, cfg, HINT4L_INLINE_S1_MAX_M));
+    try testing.expect(shouldUseInlineHint4lStage1(5120, cfg, HINT4L_INLINE_S1_MAX_M));
+    try testing.expect(!shouldUseInlineHint4lStage1(5121, cfg, HINT4L_INLINE_S1_MAX_M));
+    try testing.expect(!shouldUseInlineHint4lStage1(5632, cfg, HINT4L_INLINE_S1_MAX_M));
     try testing.expect(!shouldUseInlineHint4lStage1(17725, cfg, HINT4L_INLINE_S1_MAX_M));
     // Override cap clamps cleanly and 0 disables inline Stage 1.
     try testing.expect(!shouldUseInlineHint4lStage1(512, cfg, 0));
     try testing.expect(shouldUseInlineHint4lStage1(3072, cfg, 3072));
     try testing.expect(!shouldUseInlineHint4lStage1(4096, cfg, 3072));
-    try testing.expect(!shouldUseInlineHint4lStage1(4609, cfg, 8192));
+    try testing.expect(!shouldUseInlineHint4lStage1(5121, cfg, 8192));
 
     // Inline Stage-2 DET5 bounds (512..7168) and variant switch (bm32 <= 1004, bm64 > 1004).
     try testing.expect(!shouldUseInlineHint4lStage2(511, cfg, HINT4L_INLINE_S2_MAX_M));

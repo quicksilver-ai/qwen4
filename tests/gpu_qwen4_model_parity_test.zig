@@ -9711,3 +9711,65 @@ test "qwen4_model GPU 0-ULP parity & sampler bit-equality: encodeTopKFiniteF32 (
 
     std.debug.print("[topk-finite-f32] PASS (M=1..12, V=248320+13, k=1/20/64, ties, min_p, plain+tree bit-exact vs CPU, NaN/+Inf/-Inf fail-closed)\n", .{});
 }
+
+test "qwen4 GPU parity: persistent grid-stride Hint4lUnpackG16U64 (max_tgs in 1..160) matches full grid 0-ULP" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    var arena = try ctx.createArena(32 * 1024 * 1024);
+    defer arena.deinit();
+    const Cases = [_]struct { rows: u32, k: u32 }{
+        .{ .rows = 37, .k = 512 },   // tail-only
+        .{ .rows = 263, .k = 512 },  // fast_full + partial tail
+        .{ .rows = 512, .k = 2048 }, // 8 full blocks (exercises multi-stride for max_tgs=1,3)
+        .{ .rows = 769, .k = 2048 }, // 12 full blocks + partial tail
+    };
+    for (Cases) |tc| {
+        try arena.reset();
+        const w_pack = try arena.allocTensor(&.{ @intCast(tc.rows), @intCast(tc.k / 2) }, .uint8);
+        const m_scales = try arena.allocTensor(&.{ @intCast(tc.rows), @intCast(tc.k / 256) }, .uint64);
+        const q_ref = try arena.allocTensor(&.{ @intCast(tc.rows), @intCast(tc.k) }, .int8);
+        const q_got = try arena.allocTensor(&.{ @intCast(tc.rows), @intCast(tc.k) }, .int8);
+
+        var rng = std.Random.DefaultPrng.init(0xC100_0001 + tc.rows * 13 + tc.k);
+        const r = rng.random();
+        for (w_pack.hostSlice(u8).?) |*b| b.* = r.int(u8);
+        for (m_scales.hostSlice(u64).?) |*m| m.* = r.int(u64);
+        @memset(q_ref.hostSlice(i8).?, 0);
+
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginComputeConcurrent();
+            _ = try qwen4_model.dispatch.encodeHint4lUnpackG16U64(ctx.dev, &ctx.pipelines, &enc, .{
+                .w_pack = w_pack,
+                .m_scales = m_scales,
+                .q_out = q_ref,
+                .total_rows = tc.rows,
+                .k_dim = tc.k,
+                .max_tgs = 0,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
+        for ([_]u32{ 1, 3, 40, 80, 160 }) |mt| {
+            @memset(q_got.hostSlice(i8).?, 0x5A);
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginComputeConcurrent();
+            const res = try qwen4_model.dispatch.encodeHint4lUnpackG16U64(ctx.dev, &ctx.pipelines, &enc, .{
+                .w_pack = w_pack,
+                .m_scales = m_scales,
+                .q_out = q_got,
+                .total_rows = tc.rows,
+                .k_dim = tc.k,
+                .max_tgs = mt,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+            try std.testing.expect(res.grid[0] <= mt);
+            try std.testing.expectEqualSlices(i8, q_ref.hostSlice(i8).?, q_got.hostSlice(i8).?);
+        }
+    }
+    std.debug.print("[qwen4 persistent Hint4lUnpackG16U64 0-ULP GPU parity] PASS\n", .{});
+}

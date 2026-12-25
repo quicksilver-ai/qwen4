@@ -28,10 +28,10 @@
             .url = "git+https://github.com/quicksilver-ai/quicksilver.git#be4e7d1924cf9d2b402da6c71e458aca7d392ee9",
             .hash = "quicksilver-0.1.0-v3PSM1-iAAJoZboEl1avQR23OF6SSap7LrL8S2WS6Ory",
         },
-        // Pinned TurboNAX (`29772705`: main merge of #83, 2-launch affine Q8-G64 decode HC cores).
+        // Pinned TurboNAX main (`53aca63d`: PR #82 K-outer inline 4-bit Coop S1 ko32_f2 <= 2048, ko64_f1 <= 5120, and S2 up to 7168).
         .turbonax = .{
-            .url = "git+https://github.com/davidtai/turbonax.git#297727054ce4e121548ac7d9a0328b58c413ef12",
-            .hash = "turbonax-0.1.0-1X9VxIe9JAH44ewZgXEdwTsQ0TsMlegpldl04giXUkik",
+            .url = "git+https://github.com/davidtai/turbonax.git#53aca63d10288cf1da783420fb2965b541ad2d75",
+            .hash = "turbonax-0.1.0-1X9VxNP_JAGHbIE6H1WONLMoE2UwvUB5NzLOo_pqaF0i",
         },
         // Staging branch (aligned to quicksilver 7f02a5b5 + #77 deterministic DET_I32=2 BF16 MoE scatter)
         // ONLY for not-yet-split families.
