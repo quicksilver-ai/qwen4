@@ -10870,6 +10870,7 @@ test "qwen4 #19 GPU E2E wiring: vtable/qs_engine_v1/MetalExecutor.initWithSuppre
             2 * 1024 * 1024 * 1024,
             null,
             host_mask,
+            null,
         );
         defer exec.deinit();
 
@@ -11499,6 +11500,8 @@ test "qwen4 #34 GPU E2E: single-stream clamp + startup log, 16-queue busy cap, i
     try std.testing.expectEqualSlices(u32, c_fresh.toks[0..10], c_replay.toks[0..10]);
 
     std.debug.print("[qwen4 #34 GPU E2E] PASS: single-stream clamp+log, 16-queue busy cap, immediate queued cancel, mid-verify-commit cancel + fresh-session parity\n", .{});
+}
+
 test "qwen4 HINT8 small-M trunk MoE: M=1 matches encodeMoeM1 & M=2..8,12,13,16 match M=1 at 0 ULP" {
     const alloc = std.testing.allocator;
     var ctx = qs.Context.init(alloc) catch |err| switch (err) {

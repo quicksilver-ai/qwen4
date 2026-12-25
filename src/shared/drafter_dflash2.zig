@@ -625,12 +625,13 @@ pub const DFlash2OpenPlan = struct {
 
 /// Validates DFlash2 geometry against the served `turbonax_dflash2` kernels before any target
 /// weight bytes are read (P12).
-pub fn validateGeometry(cfg: DFlash2Config) DFlash2Error!void {
+pub fn validateGeometry(cfg: DFlash2Config, refusal_out: ?*model_weights.Refusal) DFlash2Error!void {
     if (cfg.hidden_size != 2048 or cfg.num_attention_heads != 16 or
         cfg.num_key_value_heads != 2 or cfg.head_dim != 128 or
         cfg.intermediate_size != 6144 or !cfg.is_causal)
     {
-        model_weights.setRefusalFmt(
+        model_weights.Refusal.setOpt(
+            refusal_out,
             "dflash2 unsupported geometry: hidden={d} hq={d} hkv={d} hd={d} inter={d} causal={} (expected 2048/16/2/128/6144/true)",
             .{ cfg.hidden_size, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.intermediate_size, cfg.is_causal },
         );
@@ -647,6 +648,7 @@ pub fn planFromDir(
     quantize_to_q4: bool,
     trunk_layers: u32,
     layer_shift: i32,
+    refusal_out: ?*model_weights.Refusal,
 ) DFlash2Error!DFlash2OpenPlan {
     const io = std.Io.Threaded.global_single_threaded.io();
     var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch return error.DFlash2DirNotFound;
@@ -656,12 +658,12 @@ pub fn planFromDir(
     defer allocator.free(cfg_bytes);
     const cfg = try DFlash2Config.parseFromJson(allocator, cfg_bytes);
     try cfg.validateTrunkLayers(trunk_layers, layer_shift);
-    try validateGeometry(cfg);
+    try validateGeometry(cfg, refusal_out);
 
     var idx = ckpt.indexCheckpointDir(allocator, dir_path) catch return error.DFlash2WeightsNotFound;
     defer idx.deinit();
 
-    return planWeightsMeta(allocator, &idx, cfg, active_route, quantize_to_q4);
+    return planWeightsMeta(allocator, &idx, cfg, active_route, quantize_to_q4, refusal_out);
 }
 
 pub fn planWeightsMeta(
@@ -670,13 +672,14 @@ pub fn planWeightsMeta(
     cfg: DFlash2Config,
     active_route: route.ActiveRoute,
     quantize_to_q4: bool,
+    refusal_out: ?*model_weights.Refusal,
 ) DFlash2Error!DFlash2OpenPlan {
-    try validateGeometry(cfg);
+    try validateGeometry(cfg, refusal_out);
     const q4_buf = try allocator.alloc(model_weights.PendingMtpQ4Job, q4JobCapacity(cfg));
     defer allocator.free(q4_buf);
     var q4_len: u32 = 0;
     const pq: ?model_weights.PendingMtpQ4Sink = if (quantize_to_q4) .{ .jobs = q4_buf, .len = &q4_len } else null;
-    var sink: model_weights.WeightSink = .{ .plan = .{} };
+    var sink = model_weights.WeightSink.forPlan(refusal_out);
     var planned = try loadWeightsWithSink(allocator, &sink, idx, cfg, active_route, pq);
     defer planned.deinit();
     var all_q4 = planned.fc == .q4_g64;
@@ -687,7 +690,7 @@ pub fn planWeightsMeta(
             all_q4 = false;
         }
     }
-    const exact_bytes = sink.plan.offset;
+    const exact_bytes = sink.planOffset();
     const arena_bytes: u64 = std.mem.alignForward(u64, @max(exact_bytes, 64 * 1024), qs.types.APPLE_PAGE_SIZE);
     return .{
         .config = cfg,
@@ -707,7 +710,7 @@ pub fn planWeightsArenaBytes(
     active_route: route.ActiveRoute,
     quantize_to_q4: bool,
 ) DFlash2Error!u64 {
-    const meta = try planWeightsMeta(allocator, idx, cfg, active_route, quantize_to_q4);
+    const meta = try planWeightsMeta(allocator, idx, cfg, active_route, quantize_to_q4, null);
     return meta.exact_bytes;
 }
 
@@ -876,7 +879,7 @@ pub fn loadFromDirWithPlan(
         pq: ?model_weights.PendingMtpQ4Sink,
 
         fn run(self: @This(), a: *qs.Arena) !DFlash2Weights {
-            var sink: model_weights.WeightSink = .{ .load = a };
+            var sink = model_weights.WeightSink.forLoad(a, null);
             return loadWeightsWithSink(self.allocator, &sink, self.idx, self.cfg, self.active_route, self.pq);
         }
     };
@@ -923,7 +926,7 @@ pub fn loadFromDir(
     active_route: route.ActiveRoute,
     quantize_to_q4: bool,
 ) DFlash2Error!DFlash2Weights {
-    const plan = try planFromDir(allocator, dir_path, active_route, quantize_to_q4, 0, 0);
+    const plan = try planFromDir(allocator, dir_path, active_route, quantize_to_q4, 0, 0, null);
     return loadFromDirWithPlan(allocator, ctx, scratch, dir_path, active_route, quantize_to_q4, plan);
 }
 
