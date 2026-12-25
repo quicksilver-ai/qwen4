@@ -149,7 +149,7 @@ pub fn main(init: std.process.Init) !void {
 
     // Deduplicate to unique `(source_sha256, math_mode)` units NOT already precompiled by Quicksilver's own `metal_units`.
     // Partition into minimal symbol-disjoint archive buckets (normally 1 single `qwen4_served.metallib`;
-    // a secondary bucket is only created if temporary `turbonax_staging` exports a colliding symbol name).
+    // a secondary bucket is only created if two kernels export a colliding symbol name).
     var units: std.ArrayList(CompileUnit) = .empty;
     defer units.deinit(allocator);
     var unit_bucket: std.ArrayList(usize) = .empty;

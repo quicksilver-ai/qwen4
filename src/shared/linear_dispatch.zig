@@ -8,7 +8,6 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
-const turbonax = @import("turbonax");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const turbonax_dense_int8 = @import("turbonax_dense_int8");
 const turbonax_quant = @import("turbonax_quant");
@@ -18,15 +17,14 @@ const model_weights = @import("model_weights.zig");
 const fallback_guard = @import("fallback_guard.zig");
 
 pub const DispatchError = qs.Error ||
-    turbonax.nax_bf16.dispatch.DispatchError ||
-    turbonax.nax_bf16.q4_row_inv.DispatchError ||
+    turbonax_nax_bf16.dispatch.DispatchError ||
+    turbonax_nax_bf16.q4_row_inv.DispatchError ||
     turbonax_nax_bf16.affine_matmul.Error ||
     turbonax_nax_bf16.embed_gather.Error ||
-    turbonax.nax_int8.dispatch.DispatchError ||
+    turbonax_nax_int8.generic_dispatch.DispatchError ||
     turbonax_nax_int8.DispatchError ||
     turbonax_dense_int8.common.DispatchError ||
     turbonax_quant.common.DispatchError ||
-    turbonax.qwen4.int8.DispatchError ||
     error{
         MissingActScratch,
     } || fallback_guard.GuardError;
@@ -214,7 +212,7 @@ pub fn encodeLinear(
         },
         .q4_g64 => |q4| {
             if (m == 1) {
-                _ = try turbonax.nax_bf16.q4_row_inv.encode(dev, cache, enc, .{
+                _ = try turbonax_nax_bf16.q4_row_inv.encode(dev, cache, enc, .{
                     .x_in = x,
                     .w_q = q4.w_q,
                     .scales = q4.scales,
@@ -246,7 +244,7 @@ pub fn encodeLinear(
                     if (!scratch.q4_force_row_inv) {
                         try fallback_guard.guardSlowFallbackRaw(.q4_g64_row_inv_fallback, @max(n_u32, k_u32) >= 2048, null, m_u32, "q4_g64", "q4_row_inv_unaligned");
                     }
-                    _ = try turbonax.nax_bf16.q4_row_inv.encode(dev, cache, enc, .{
+                    _ = try turbonax_nax_bf16.q4_row_inv.encode(dev, cache, enc, .{
                         .x_in = x,
                         .w_q = q4.w_q,
                         .scales = q4.scales,
@@ -255,7 +253,7 @@ pub fn encodeLinear(
                     });
                 }
             } else {
-                _ = try turbonax.nax_bf16.dispatch.encode(
+                _ = try turbonax_nax_bf16.dispatch.encode(
                     dev,
                     cache,
                     enc,
@@ -286,9 +284,9 @@ pub fn encodeLinear(
                         });
                     } else {
                         try fallback_guard.guardSlowFallbackRaw(.linear_staging_h256_rot, k_u32 == 2048, null, m_u32, "hint8", "tnx_staging_h256_rot");
-                        _ = try turbonax.qwen4.int8.encodeH256Rot(dev, cache, enc, .{
-                            .x_in = x,
-                            .x_rot_out = dst,
+                        _ = try turbonax_quant.encodeHint8Rot(dev, cache, enc, .{
+                            .x = x,
+                            .x_rot = dst,
                         });
                     }
                     enc.memoryBarrierBuffers();
@@ -305,7 +303,7 @@ pub fn encodeLinear(
                     });
                 } else {
                     try fallback_guard.guardSlowFallbackRaw(.linear_staging_gemv, @max(n_u32, k_u32) >= 2048, null, m_u32, "hint8", "tnx_staging_int8_gemv");
-                    _ = try turbonax.nax_int8.dispatch.encodeGemv(
+                    _ = try turbonax_nax_int8.generic_dispatch.encodeGemv(
                         dev,
                         cache,
                         enc,
@@ -316,7 +314,7 @@ pub fn encodeLinear(
                     );
                 }
             } else {
-                const act: turbonax.nax_int8.dispatch.Int8ActSpec = if (act_cache.x_q != null and act_cache.x_s != null)
+                const act: turbonax_nax_int8.generic_dispatch.Int8ActSpec = if (act_cache.x_q != null and act_cache.x_s != null)
                     .{ .x_q = act_cache.x_q.?, .x_scales = act_cache.x_s.? }
                 else blk: {
                     const dst_q = scratch.quant_i8 orelse return error.MissingActScratch;
@@ -331,10 +329,11 @@ pub fn encodeLinear(
                             .variant = if (k_u32 == 512) .moe_fast2 else .auto,
                         });
                     } else {
-                        _ = try turbonax.qwen4.int8.encodeH256RotQuant(dev, cache, enc, .{
-                            .x_in = x,
-                            .q_out = dst_q,
-                            .s_out = dst_s,
+                        _ = try turbonax_quant.encodeQuantB256(dev, cache, enc, .{
+                            .x = x,
+                            .q = dst_q,
+                            .s = dst_s,
+                            .variant = .auto,
                             .floor_s = 1e-20,
                         });
                     }
@@ -371,8 +370,8 @@ pub fn encodeLinear(
                     });
                 } else {
                     try fallback_guard.guardSlowFallbackRaw(.linear_staging_dense, @max(n_u32, k_u32) >= 2048, null, m_u32, "hint8", "tnx_staging_int8_dense");
-                    const core: turbonax.nax_int8.dispatch.CoreKind = if (m <= 16) .narrow_m16_bn64 else .dense_bm64;
-                    _ = try turbonax.nax_int8.dispatch.encodeDense(
+                    const core: turbonax_nax_int8.generic_dispatch.CoreKind = if (m <= 16) .narrow_m16_bn64 else .dense_bm64;
+                    _ = try turbonax_nax_int8.generic_dispatch.encodeDense(
                         dev,
                         cache,
                         enc,

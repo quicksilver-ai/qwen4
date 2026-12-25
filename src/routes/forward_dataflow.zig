@@ -13,14 +13,13 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
-const turbonax = @import("turbonax");
-const turbonax_nax_bf16 = @import("turbonax_nax_bf16");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const turbonax_dense_int8 = @import("turbonax_dense_int8");
 const turbonax_qsa = @import("turbonax_qsa");
 const turbonax_gdn = @import("turbonax_gdn");
 const turbonax_hc = @import("turbonax_hc");
 const turbonax_quant = @import("turbonax_quant");
+const turbonax_nax_bf16 = @import("turbonax_nax_bf16");
 const qwen4_model = @import("qwen4_model");
 
 const config = @import("../config.zig");
@@ -39,19 +38,18 @@ const fallback_guard = @import("../shared/fallback_guard.zig");
 
 pub const DataflowError = qs.Error ||
     linear_dispatch.DispatchError ||
-    turbonax.qwen4.shared.DispatchError ||
-    turbonax.qwen4.bf16.DispatchError ||
     turbonax_nax_int8.moe_router.DispatchError ||
-    turbonax.nax_int8.moe_det_i32.DispatchError ||
+    turbonax_nax_int8.moe_det_i32.DispatchError ||
     turbonax_nax_int8.DispatchError ||
     turbonax_nax_int8.q2_lm_head.Error ||
     turbonax_nax_bf16.moe_decode.DispatchError ||
-    turbonax.nax_bf16.sigtab_gates.DispatchError ||
-    turbonax.attn.bf16.DispatchError ||
-    turbonax.attn.int8.DispatchError ||
+    turbonax_nax_bf16.sigtab_gates.DispatchError ||
+    turbonax_qsa.bf16.DispatchError ||
+    turbonax_qsa.int8.DispatchError ||
     turbonax_qsa.prep.DispatchError ||
     turbonax_gdn.DispatchError ||
     turbonax_hc.common.DispatchError ||
+    turbonax_quant.DispatchError ||
     qwen4_model.dispatch.DispatchError ||
     error{
         InvalidShape,
@@ -1039,13 +1037,13 @@ pub fn encodeQsaScoreSelectTiledBf16Fallback(
             enc.memoryBarrierBuffers();
             break :blk_qt qt;
         };
-        _ = try turbonax.attn.bf16.encodeQsaScore(dev, pcache, enc, .{
+        _ = try turbonax_qsa.bf16.encodeQsaScore(dev, pcache, enc, .{
             .q_idx = q_tile,
             .k_pool = k_pool_active,
             .scores = scores_tile,
         }, .{ .blk_size = qsa_blk_sz, .q_offset = kv_pos + fb_r0, .is_causal = true });
         enc.memoryBarrierBuffers();
-        _ = try turbonax.attn.bf16.encodeQsaSelectTopK(dev, pcache, enc, .{
+        _ = try turbonax_qsa.bf16.encodeQsaSelectTopK(dev, pcache, enc, .{
             .scores = scores_tile,
             .ids = ids_tile,
         }, .{ .q_offset = @intCast(kv_pos + fb_r0), .ratio = qsa_blk_sz });
@@ -1819,7 +1817,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const qsa_max_cat: u32 = qsa_blk_sz + spec.tokens_in_step;
     const qsa_max_new: u32 = @max(qsa_max_cat / qsa_blk_sz, 1);
     const qsa_k_sel: i32 = @intCast(@min(@max(spec.cfg.qsa.budget / qsa_blk_sz, 1), @as(u32, @intCast(qsa_nb))));
-    const qsa_splits: u32 = @max(turbonax.attn.bf16.QSA_DECODE_MERGE_NS, turbonax_qsa.graphs.DECODE_NS_65);
+    const qsa_splits: u32 = @max(turbonax_qsa.bf16.QSA_DECODE_MERGE_NS, turbonax_qsa.graphs.DECODE_NS_65);
     const has_tnx_gdn = hasTurbonaxGdnPrefill(spec.tokens_in_step, spec.gdn_hk, spec.gdn_hv, spec.gdn_dk);
     const has_tnx_qsa = hasTurbonaxQsa(spec.cfg);
     const has_tnx_qsa_pre = has_tnx_qsa and spec.tokens_in_step > 1;
@@ -3008,9 +3006,9 @@ fn encodeMoeM1Impl(
                 .sg_logit = r_sg,
                 .topk = topk,
             });
-            _ = try turbonax.qwen4.int8.encodeH256Rot(dev, pcache, enc, .{
-                .x_in = mixed,
-                .x_rot_out = x_rot,
+            _ = try turbonax_quant.encodeHint8Rot(dev, pcache, enc, .{
+                .x = mixed,
+                .x_rot = x_rot,
             });
             enc.memoryBarrierBuffers();
             moe_cache.x_rot_bf16 = x_rot;
@@ -3064,9 +3062,9 @@ fn encodeMoeM1Impl(
             enc.memoryBarrierBuffers();
             try qs.ops.elemwiseBf16(dev, pcache, enc, dec_g, dec_u, dec_sw, .silu_mul);
             enc.memoryBarrierBuffers();
-            _ = try turbonax.qwen4.int8.encodeH256Rot(dev, pcache, enc, .{
-                .x_in = dec_sw,
-                .x_rot_out = dec_act,
+            _ = try turbonax_quant.encodeHint8Rot(dev, pcache, enc, .{
+                .x = dec_sw,
+                .x_rot = dec_act,
             });
         }
         enc.memoryBarrierBuffers();
@@ -3158,19 +3156,19 @@ fn encodeMoeM1Impl(
         .hint8, .hint4l => {
             const xq = lin_sc_h.quant_i8.?;
             const xs = lin_sc_h.quant_s.?;
-            _ = try turbonax.qwen4.int8.encodeH256RotQuant(dev, pcache, enc, .{ .x_in = mixed, .q_out = xq, .s_out = xs, .floor_s = 1e-20 });
+            _ = try turbonax_quant.encodeQuantB256(dev, pcache, enc, .{ .x = mixed, .q = xq, .s = xs, .variant = .auto, .floor_s = 1e-20 });
             enc.memoryBarrierBuffers();
-            const w1_spec: turbonax.nax_int8.dispatch.WeightSpec = switch (moe.experts) {
+            const w1_spec: turbonax_nax_int8.generic_dispatch.WeightSpec = switch (moe.experts) {
                 .hint8 => |e| .{ .i8_b256f = .{ .w_q = try flatten3dTo2d(e.gu_w), .w_s = try flattenScales3dTo2d(e.gu_s) } },
                 .hint4l => |e| .{ .hint4l_g16 = .{ .w_packed = try flatten3dTo2d(e.gu_w), .mscales = try flatten3dTo2d(e.gu_m), .w_s = try flattenScales3dTo2d(e.gu_s) } },
                 else => unreachable,
             };
-            const w2_spec: turbonax.nax_int8.dispatch.WeightSpec = switch (moe.experts) {
+            const w2_spec: turbonax_nax_int8.generic_dispatch.WeightSpec = switch (moe.experts) {
                 .hint8 => |e| .{ .i8_b256f = .{ .w_q = try flatten3dTo2d(e.dn_w), .w_s = try flattenScales3dTo2d(e.dn_s) } },
                 .hint4l => |e| .{ .hint4l_g16 = .{ .w_packed = try flatten3dTo2d(e.dn_w), .mscales = try flatten3dTo2d(e.dn_m), .w_s = try flattenScales3dTo2d(e.dn_s) } },
                 else => unreachable,
             };
-            _ = try turbonax.nax_int8.dispatch.encodeMoe(dev, pcache, enc, .{ .expert_offsets = moe_offs, .token_indices = moe_toks }, .{ .x_q = xq, .x_scales = xs }, w1_spec, .grouped_bf16, moe_y1, max_m_tiles);
+            _ = try turbonax_nax_int8.generic_dispatch.encodeMoe(dev, pcache, enc, .{ .expert_offsets = moe_offs, .token_indices = moe_toks }, .{ .x_q = xq, .x_scales = xs }, w1_spec, .grouped_bf16, moe_y1, max_m_tiles);
             enc.memoryBarrierBuffers();
             try qs.ops.stridedSliceCopyBf16(dev, pcache, enc, moe_y1, moe_g, @intCast(ta), 2, 0, 1, @intCast(i_moe));
             try qs.ops.stridedSliceCopyBf16(dev, pcache, enc, moe_y1, moe_u, @intCast(ta), 2, 1, 1, @intCast(i_moe));
@@ -3180,7 +3178,7 @@ fn encodeMoeM1Impl(
             const n_blks_i: i32 = @max(@divTrunc(i_moe, 256), 1);
             const mid_q = try scratch.allocTensor(&.{ ta, i_moe }, .int8);
             const mid_s = try scratch.allocTensor(&.{ n_blks_i, ta }, .float32);
-            _ = try turbonax.qwen4.int8.encodeH256RotQuant(dev, pcache, enc, .{ .x_in = moe_mid, .q_out = mid_q, .s_out = mid_s, .floor_s = 1e-20 });
+            _ = try turbonax_quant.encodeQuantB256(dev, pcache, enc, .{ .x = moe_mid, .q = mid_q, .s = mid_s, .variant = .auto, .floor_s = 1e-20 });
             const y2_acc = try scratch.allocTensor(&.{ 1, h }, .int32);
             const y2_hi = try scratch.allocTensor(&.{ 1, h }, .int32);
             const y2_ovf = try scratch.allocTensor(&.{1}, .uint32);
@@ -3190,7 +3188,7 @@ fn encodeMoeM1Impl(
             try qs.ops.fillU32(dev, pcache, enc, y2_ovf, 0);
             try qs.ops.fillU32(dev, pcache, enc, y2_rovf, 0);
             enc.memoryBarrierBuffers();
-            _ = try turbonax.nax_int8.dispatch.encodeMoe(dev, pcache, enc, .{ .expert_offsets = moe_offs, .token_indices = moe_id_toks }, .{ .x_q = mid_q, .x_scales = mid_s }, w2_spec, .{ .det_i32_scatter = .{
+            _ = try turbonax_nax_int8.generic_dispatch.encodeMoe(dev, pcache, enc, .{ .expert_offsets = moe_offs, .token_indices = moe_id_toks }, .{ .x_q = mid_q, .x_scales = mid_s }, w2_spec, .{ .det_i32_scatter = .{
                 .scatter_indices = moe_toks,
                 .route_weights = moe_rws,
                 .y_hi = y2_hi,
@@ -3198,7 +3196,7 @@ fn encodeMoeM1Impl(
                 .y_row_ovf = y2_rovf,
             } }, y2_acc, max_m_tiles);
             enc.memoryBarrierBuffers();
-            _ = try turbonax.nax_int8.moe_det_i32.encodeDetI32FinalizeShared(dev, pcache, enc, .{
+            _ = try turbonax_nax_int8.moe_det_i32.encodeDetI32FinalizeShared(dev, pcache, enc, .{
                 .y_acc = y2_acc,
                 .y_hi = y2_hi,
                 .y_ovf = y2_ovf,
@@ -3209,20 +3207,20 @@ fn encodeMoeM1Impl(
             });
         },
         .bf16, .q4_g64 => {
-            const w1_bf: turbonax.nax_bf16.moe_dispatch.MoeWeightSpec = switch (moe.experts) {
+            const w1_bf: turbonax_nax_bf16.moe_dispatch.MoeWeightSpec = switch (moe.experts) {
                 .bf16 => |e| .{ .dense_bf16_nt = .{ .weight = try flatten3dTo2d(e.gu_w) } },
                 .q4_g64 => |e| .{ .mlx_q4_g64 = .{ .qweight = try flatten3dTo2d(e.gu_w), .scales = try flatten3dTo2d(e.gu_s), .biases = try flatten3dTo2d(e.gu_b) } },
                 else => unreachable,
             };
-            const w2_bf: turbonax.nax_bf16.moe_dispatch.MoeWeightSpec = switch (moe.experts) {
+            const w2_bf: turbonax_nax_bf16.moe_dispatch.MoeWeightSpec = switch (moe.experts) {
                 .bf16 => |e| .{ .dense_bf16_nt = .{ .weight = try flatten3dTo2d(e.dn_w) } },
                 .q4_g64 => |e| .{ .mlx_q4_g64 = .{ .qweight = try flatten3dTo2d(e.dn_w), .scales = try flatten3dTo2d(e.dn_s), .biases = try flatten3dTo2d(e.dn_b) } },
                 else => unreachable,
             };
-            _ = try turbonax.nax_bf16.moe_dispatch.encodeMoe(dev, pcache, enc, .{ .expert_offsets = moe_offs, .token_indices = moe_toks }, mixed, w1_bf, .grouped_bf16, moe_y1, max_m_tiles);
+            _ = try turbonax_nax_bf16.moe_dispatch.encodeMoe(dev, pcache, enc, .{ .expert_offsets = moe_offs, .token_indices = moe_toks }, mixed, w1_bf, .grouped_bf16, moe_y1, max_m_tiles);
             enc.memoryBarrierBuffers();
             if (weights.sigtab_bf16) |st| {
-                _ = try turbonax.nax_bf16.sigtab_gates.encodeSwigluJoined(dev, pcache, enc, .{ .both = moe_y1, .sigtab = st, .y_out = moe_mid });
+                _ = try turbonax_nax_bf16.sigtab_gates.encodeSwigluJoined(dev, pcache, enc, .{ .both = moe_y1, .sigtab = st, .y_out = moe_mid });
             } else {
                 try qs.ops.stridedSliceCopyBf16(dev, pcache, enc, moe_y1, moe_g, @intCast(ta), 2, 0, 1, @intCast(i_moe));
                 try qs.ops.stridedSliceCopyBf16(dev, pcache, enc, moe_y1, moe_u, @intCast(ta), 2, 1, 1, @intCast(i_moe));
@@ -3239,7 +3237,7 @@ fn encodeMoeM1Impl(
             try qs.ops.fillU32(dev, pcache, enc, y2_ovf, 0);
             try qs.ops.fillU32(dev, pcache, enc, y2_rovf, 0);
             enc.memoryBarrierBuffers();
-            _ = try turbonax.nax_bf16.moe_dispatch.encodeMoe(dev, pcache, enc, .{ .expert_offsets = moe_offs, .token_indices = moe_id_toks }, moe_mid, w2_bf, .{ .det_i32_scatter = .{
+            _ = try turbonax_nax_bf16.moe_dispatch.encodeMoe(dev, pcache, enc, .{ .expert_offsets = moe_offs, .token_indices = moe_id_toks }, moe_mid, w2_bf, .{ .det_i32_scatter = .{
                 .scatter_indices = moe_toks,
                 .route_weights = moe_rws,
                 .y_hi = y2_hi,
@@ -3247,7 +3245,7 @@ fn encodeMoeM1Impl(
                 .y_row_ovf = y2_rovf,
             } }, y2_acc, max_m_tiles);
             enc.memoryBarrierBuffers();
-            _ = try turbonax.nax_int8.moe_det_i32.encodeDetI32FinalizePlain(dev, pcache, enc, .{
+            _ = try turbonax_nax_int8.moe_det_i32.encodeDetI32FinalizePlain(dev, pcache, enc, .{
                 .y_acc = y2_acc,
                 .y_hi = y2_hi,
                 .y_ovf = y2_ovf,
@@ -3365,9 +3363,9 @@ pub fn encodeQ2LmHeadGreedyArgmaxWithK(
             .x_rot = x_rot_f16,
         });
     } else {
-        _ = try turbonax.qwen4.int8.encodeH256Rot(dev, pcache, enc, .{
-            .x_in = x_bf16,
-            .x_rot_out = x_rot_f16,
+        _ = try turbonax_quant.encodeHint8Rot(dev, pcache, enc, .{
+            .x = x_bf16,
+            .x_rot = x_rot_f16,
         });
     }
     enc.memoryBarrierBuffers();
@@ -3526,9 +3524,9 @@ pub fn encodeQ2LmHeadTopK(
             .x_rot = x_rot_f16,
         });
     } else {
-        _ = try turbonax.qwen4.int8.encodeH256Rot(dev, pcache, enc, .{
-            .x_in = x_bf16,
-            .x_rot_out = x_rot_f16,
+        _ = try turbonax_quant.encodeHint8Rot(dev, pcache, enc, .{
+            .x = x_bf16,
+            .x_rot = x_rot_f16,
         });
     }
     enc.memoryBarrierBuffers();
@@ -4596,7 +4594,7 @@ pub fn encodeForwardStepIntoEncoder(
                             .k_size = ple_k_size_u32,
                         });
                     } else {
-                        _ = try turbonax.qwen4.shared.encodePleConv(dev, pcache, enc, .{
+                        _ = try turbonax_hc.encodePleConv(dev, pcache, enc, .{
                             .gvn_in = try viewAs(ple_tmp_c, &.{ 1, m, kh }, .bfloat16),
                             .prev_state = ple_prev_state_fb,
                             .conv_w = pw.conv_w,
@@ -4966,7 +4964,7 @@ pub fn encodeForwardStepIntoEncoder(
                             .schedule = .auto,
                         });
                     } else {
-                        _ = try turbonax.nax_int8.dispatch.encodeDense(dev, pcache, enc, .dense_bm64, .{ .x_q = yq, .x_scales = ys }, .{
+                        _ = try turbonax_nax_int8.generic_dispatch.encodeDense(dev, pcache, enc, .dense_bm64, .{ .x_q = yq, .x_scales = ys }, .{
                             .i8_b256f = .{ .w_q = g.out_proj.hint8.w_q, .w_s = g.out_proj.hint8.w_s },
                         }, .none, br_out);
                     }
@@ -4977,7 +4975,7 @@ pub fn encodeForwardStepIntoEncoder(
                     const gdn_y_3d = try viewAs(gdn_y, &.{ m, @intCast(gdn_hv), @intCast(gdn_dk) }, .bfloat16);
                     const gdn_z_3d = try viewAs(gdn_z.?, &.{ m, @intCast(gdn_hv), @intCast(gdn_dk) }, .bfloat16);
                     const gdn_gated_3d = try viewAs(gdn_gated.?, &.{ m, @intCast(gdn_hv), @intCast(gdn_dk) }, .bfloat16);
-                    _ = try turbonax.qwen4.bf16.encodeBf16GdnNormGate(dev, pcache, enc, .{
+                    _ = try turbonax_gdn.encodeBf16GdnNormGate(dev, pcache, enc, .{
                         .y_in = gdn_y_3d,
                         .z_in = gdn_z_3d,
                         .norm_w = g.norm_w,
@@ -5156,8 +5154,8 @@ pub fn encodeForwardStepIntoEncoder(
                             .schedule = .auto,
                         });
                     } else {
-                        const core: turbonax.nax_int8.dispatch.CoreKind = if (m_u32 <= 16) .narrow_m16_bn64 else .dense_bm64;
-                        _ = try turbonax.nax_int8.dispatch.encodeDense(dev, pcache, enc, core, .{ .x_q = yq, .x_scales = ys }, .{
+                        const core: turbonax_nax_int8.generic_dispatch.CoreKind = if (m_u32 <= 16) .narrow_m16_bn64 else .dense_bm64;
+                        _ = try turbonax_nax_int8.generic_dispatch.encodeDense(dev, pcache, enc, core, .{ .x_q = yq, .x_scales = ys }, .{
                             .i8_b256f = .{ .w_q = g.out_proj.hint8.w_q, .w_s = g.out_proj.hint8.w_s },
                         }, .none, br_out);
                     }
@@ -5229,7 +5227,7 @@ pub fn encodeForwardStepIntoEncoder(
                 } else gdn_st_in;
                 enc.memoryBarrierBuffers();
 
-                _ = try turbonax.qwen4.shared.encodeGdnChunk(dev, pcache, enc, .{
+                _ = try turbonax_gdn.encodeGdnChunk(dev, pcache, enc, .{
                     .q_in = gdn_q_t,
                     .k_in = gdn_k_t,
                     .v_in = gdn_v_t,
@@ -5262,7 +5260,7 @@ pub fn encodeForwardStepIntoEncoder(
                             .eps = cfg.rms_norm_eps,
                         });
                     } else {
-                        _ = try turbonax.qwen4.int8.encodeGdnNormGateRot(dev, pcache, enc, .{
+                        _ = try turbonax_gdn.encodeNormGateRotGeneric(dev, pcache, enc, .{
                             .y_in = gdn_y_3d,
                             .z_buf = gdn_z_t,
                             .norm_w = g.norm_w,
@@ -5281,7 +5279,7 @@ pub fn encodeForwardStepIntoEncoder(
                 } else if (g.out_proj == .hint8 and gdn_dk == 128) {
                     const yq = lin_sc_gdn.quant_i8.?;
                     const ys = lin_sc_gdn.quant_s.?;
-                    _ = try turbonax.qwen4.int8.encodeGdnNormGateQuant(dev, pcache, enc, .{
+                    _ = try turbonax_gdn.encodeNormGateQuant(dev, pcache, enc, .{
                         .y_in = gdn_y_3d,
                         .z_buf = gdn_z_t,
                         .norm_w = g.norm_w,
@@ -5292,14 +5290,14 @@ pub fn encodeForwardStepIntoEncoder(
                         .floor_s = 1e-20,
                     });
                     enc.memoryBarrierBuffers();
-                    const core: turbonax.nax_int8.dispatch.CoreKind = if (m_u32 <= 16) .narrow_m16_bn64 else .dense_bm64;
-                    _ = try turbonax.nax_int8.dispatch.encodeDense(dev, pcache, enc, core, .{ .x_q = yq, .x_scales = ys }, .{
+                    const core: turbonax_nax_int8.generic_dispatch.CoreKind = if (m_u32 <= 16) .narrow_m16_bn64 else .dense_bm64;
+                    _ = try turbonax_nax_int8.generic_dispatch.encodeDense(dev, pcache, enc, core, .{ .x_q = yq, .x_scales = ys }, .{
                         .i8_b256f = .{ .w_q = g.out_proj.hint8.w_q, .w_s = g.out_proj.hint8.w_s },
                     }, .none, br_out);
                 } else {
                     const gdn_z_3d = try viewAs(gdn_z_t, &.{ m, @intCast(gdn_hv), @intCast(gdn_dk) }, .bfloat16);
                     const gdn_gated_3d = try viewAs(gdn_gated_t, &.{ m, @intCast(gdn_hv), @intCast(gdn_dk) }, .bfloat16);
-                    _ = try turbonax.qwen4.bf16.encodeBf16GdnNormGate(dev, pcache, enc, .{
+                    _ = try turbonax_gdn.encodeBf16GdnNormGate(dev, pcache, enc, .{
                         .y_in = gdn_y_3d,
                         .z_in = gdn_z_3d,
                         .norm_w = g.norm_w,
@@ -5816,12 +5814,12 @@ pub fn encodeForwardStepIntoEncoder(
                         // Fast composable `turbonax_qsa` NAX INT8 score/select (`#43`).
                         const pool_q_act = try viewAs(qsa_k_pool_q.?, &.{ 1, @intCast(nb_after), 128 }, .int8);
                         const pool_s_act = try viewAs(qsa_k_pool_s.?, &.{@intCast(nb_after)}, .float32);
-                        _ = try turbonax.attn.int8.encodeInt8RowQuant(dev, pcache, enc, .{
+                        _ = try turbonax_qsa.int8.encodeInt8RowQuant(dev, pcache, enc, .{
                             .src = qsa_q_rot,
                             .q_out = qsa_q_q.?,
                             .s_out = qsa_q_s.?,
                         });
-                        _ = try turbonax.attn.int8.encodeInt8RowQuant(dev, pcache, enc, .{
+                        _ = try turbonax_qsa.int8.encodeInt8RowQuant(dev, pcache, enc, .{
                             .src = k_pool_active_3d,
                             .q_out = pool_q_act,
                             .s_out = pool_s_act,
@@ -5859,7 +5857,7 @@ pub fn encodeForwardStepIntoEncoder(
                             .part = part_act,
                         });
                         if (!did_prequant_q) {
-                            _ = try turbonax.attn.int8.encodeInt8RowQuantD256(dev, pcache, enc, .{
+                            _ = try turbonax_qsa.int8.encodeInt8RowQuantD256(dev, pcache, enc, .{
                                 .src = attn_q_rot.?,
                                 .q_out = qsa_attn_qq.?,
                                 .s_out = qsa_attn_qs.?,
@@ -5958,7 +5956,7 @@ pub fn encodeForwardStepIntoEncoder(
                     );
 
                     if (m_u32 > 1) {
-                        _ = try turbonax.attn.bf16.encodeQsaGatherPrefill(dev, pcache, enc, .{
+                        _ = try turbonax_qsa.bf16.encodeQsaGatherPrefill(dev, pcache, enc, .{
                             .q = attn_q_rot.?,
                             .k = kv_k_act,
                             .v = kv_v_act,
@@ -5971,10 +5969,10 @@ pub fn encodeForwardStepIntoEncoder(
                             .scale = sdpa_scale,
                         });
                     } else {
-                        const fb_ns: i32 = @intCast(turbonax.attn.bf16.QSA_DECODE_MERGE_NS);
+                        const fb_ns: i32 = @intCast(turbonax_qsa.bf16.QSA_DECODE_MERGE_NS);
                         const fb_pacc = try viewAs(qsa_pacc, &.{ @intCast(hq), fb_ns, @intCast(hd) }, .float32);
                         const fb_pml = try viewAs(qsa_pml, &.{ @intCast(hq), fb_ns, 2 }, .float32);
-                        _ = try turbonax.attn.bf16.encodeQsaGatherDecodePartial(dev, pcache, enc, .{
+                        _ = try turbonax_qsa.bf16.encodeQsaGatherDecodePartial(dev, pcache, enc, .{
                             .q = attn_q_rot.?,
                             .k = kv_k_act,
                             .v = kv_v_act,
@@ -5984,11 +5982,11 @@ pub fn encodeForwardStepIntoEncoder(
                         }, .{
                             .ratio = qsa_blk_sz,
                             .k_len = @intCast(total_kv),
-                            .n_splits = turbonax.attn.bf16.QSA_DECODE_MERGE_NS,
+                            .n_splits = turbonax_qsa.bf16.QSA_DECODE_MERGE_NS,
                             .scale = sdpa_scale,
                         });
                         enc.memoryBarrierBuffers();
-                        _ = try turbonax.attn.bf16.encodeQsaGatherDecodeMerge(dev, pcache, enc, .{
+                        _ = try turbonax_qsa.bf16.encodeQsaGatherDecodeMerge(dev, pcache, enc, .{
                             .pacc = fb_pacc,
                             .pml = fb_pml,
                             .out = attn_sdpa,
@@ -6103,7 +6101,7 @@ pub fn encodeForwardStepIntoEncoder(
                 const attn_2d = try viewAs(attn_mhd_t, &.{ m, q_tot }, .bfloat16);
                 const gate_2d = try viewAs(attn_q_gate.?, &.{ m, q_tot }, .bfloat16);
                 if (active_route == .oq4e and weights.sigtab_bf16 != null) {
-                    _ = try turbonax.nax_bf16.sigtab_gates.encodeSigmoidGateMul(dev, pcache, enc, .{
+                    _ = try turbonax_nax_bf16.sigtab_gates.encodeSigmoidGateMul(dev, pcache, enc, .{
                         .x = attn_2d,
                         .gate = gate_2d,
                         .sigtab = weights.sigtab_bf16.?,
@@ -6932,26 +6930,27 @@ pub fn encodeForwardStepIntoEncoder(
                             .variant = .auto,
                         });
                     } else {
-                        _ = try turbonax.qwen4.int8.encodeH256RotQuant(dev, pcache, enc, .{
-                            .x_in = mixed,
-                            .q_out = xq,
-                            .s_out = xs,
+                        _ = try turbonax_quant.encodeQuantB256(dev, pcache, enc, .{
+                            .x = mixed,
+                            .q = xq,
+                            .s = xs,
+                            .variant = .auto,
                             .floor_s = 1e-20,
                         });
                     }
                     enc.memoryBarrierBuffers();
                 }
-                const w1_spec: turbonax.nax_int8.dispatch.WeightSpec = switch (lw.moe.experts) {
+                const w1_spec: turbonax_nax_int8.generic_dispatch.WeightSpec = switch (lw.moe.experts) {
                     .hint8 => |e| .{ .i8_b256f = .{ .w_q = try flatten3dTo2d(e.gu_w), .w_s = try flattenScales3dTo2d(e.gu_s) } },
                     .hint4l => |e| .{ .hint4l_g16 = .{ .w_packed = try flatten3dTo2d(e.gu_w), .mscales = try flatten3dTo2d(e.gu_m), .w_s = try flattenScales3dTo2d(e.gu_s) } },
                     else => unreachable,
                 };
-                const w2_spec: turbonax.nax_int8.dispatch.WeightSpec = switch (lw.moe.experts) {
+                const w2_spec: turbonax_nax_int8.generic_dispatch.WeightSpec = switch (lw.moe.experts) {
                     .hint8 => |e| .{ .i8_b256f = .{ .w_q = try flatten3dTo2d(e.dn_w), .w_s = try flattenScales3dTo2d(e.dn_s) } },
                     .hint4l => |e| .{ .hint4l_g16 = .{ .w_packed = try flatten3dTo2d(e.dn_w), .mscales = try flatten3dTo2d(e.dn_m), .w_s = try flattenScales3dTo2d(e.dn_s) } },
                     else => unreachable,
                 };
-                _ = try turbonax.nax_int8.dispatch.encodeMoe(dev, pcache, enc, .{ .expert_offsets = moe_offs_t, .token_indices = moe_toks_t }, .{ .x_q = xq, .x_scales = xs }, w1_spec, .grouped_bf16, moe_y1_t, max_m_tiles);
+                _ = try turbonax_nax_int8.generic_dispatch.encodeMoe(dev, pcache, enc, .{ .expert_offsets = moe_offs_t, .token_indices = moe_toks_t }, .{ .x_q = xq, .x_scales = xs }, w1_spec, .grouped_bf16, moe_y1_t, max_m_tiles);
                 telemetry.record(.moe_stage1);
                 enc.memoryBarrierBuffers();
 
@@ -6968,10 +6967,11 @@ pub fn encodeForwardStepIntoEncoder(
                         .variant = .moe_fast2,
                     });
                 } else {
-                    _ = try turbonax.qwen4.int8.encodeH256RotQuant(dev, pcache, enc, .{
-                        .x_in = moe_mid,
-                        .q_out = moe_mid_q,
-                        .s_out = moe_mid_s,
+                    _ = try turbonax_quant.encodeQuantB256(dev, pcache, enc, .{
+                        .x = moe_mid,
+                        .q = moe_mid_q,
+                        .s = moe_mid_s,
+                        .variant = .auto,
                         .floor_s = 1e-20,
                     });
                 }
@@ -6983,7 +6983,7 @@ pub fn encodeForwardStepIntoEncoder(
                 try qs.ops.fillU32(dev, pcache, enc, moe_y2_rovf_t, 0);
                 enc.memoryBarrierBuffers();
 
-                _ = try turbonax.nax_int8.dispatch.encodeMoe(dev, pcache, enc, .{ .expert_offsets = moe_offs_t, .token_indices = moe_id_toks_t }, .{ .x_q = moe_mid_q, .x_scales = moe_mid_s }, w2_spec, .{ .det_i32_scatter = .{
+                _ = try turbonax_nax_int8.generic_dispatch.encodeMoe(dev, pcache, enc, .{ .expert_offsets = moe_offs_t, .token_indices = moe_id_toks_t }, .{ .x_q = moe_mid_q, .x_scales = moe_mid_s }, w2_spec, .{ .det_i32_scatter = .{
                     .scatter_indices = moe_toks_t,
                     .route_weights = moe_rws_t,
                     .y_hi = moe_y2_hi_t,
@@ -6992,7 +6992,7 @@ pub fn encodeForwardStepIntoEncoder(
                 } }, moe_y2_acc, max_m_tiles);
                 enc.memoryBarrierBuffers();
 
-                _ = try turbonax.nax_int8.moe_det_i32.encodeDetI32FinalizeShared(dev, pcache, enc, .{
+                _ = try turbonax_nax_int8.moe_det_i32.encodeDetI32FinalizeShared(dev, pcache, enc, .{
                     .y_acc = moe_y2_acc,
                     .y_hi = moe_y2_hi_t,
                     .y_ovf = moe_y2_ovf_t,
@@ -7004,22 +7004,22 @@ pub fn encodeForwardStepIntoEncoder(
                 telemetry.record(.moe_stage2);
             },
             .bf16, .q4_g64 => {
-                const w1_bf: turbonax.nax_bf16.moe_dispatch.MoeWeightSpec = switch (lw.moe.experts) {
+                const w1_bf: turbonax_nax_bf16.moe_dispatch.MoeWeightSpec = switch (lw.moe.experts) {
                     .bf16 => |e| .{ .dense_bf16_nt = .{ .weight = try flatten3dTo2d(e.gu_w) } },
                     .q4_g64 => |e| .{ .mlx_q4_g64 = .{ .qweight = try flatten3dTo2d(e.gu_w), .scales = try flatten3dTo2d(e.gu_s), .biases = try flatten3dTo2d(e.gu_b) } },
                     else => unreachable,
                 };
-                const w2_bf: turbonax.nax_bf16.moe_dispatch.MoeWeightSpec = switch (lw.moe.experts) {
+                const w2_bf: turbonax_nax_bf16.moe_dispatch.MoeWeightSpec = switch (lw.moe.experts) {
                     .bf16 => |e| .{ .dense_bf16_nt = .{ .weight = try flatten3dTo2d(e.dn_w) } },
                     .q4_g64 => |e| .{ .mlx_q4_g64 = .{ .qweight = try flatten3dTo2d(e.dn_w), .scales = try flatten3dTo2d(e.dn_s), .biases = try flatten3dTo2d(e.dn_b) } },
                     else => unreachable,
                 };
-                _ = try turbonax.nax_bf16.moe_dispatch.encodeMoe(dev, pcache, enc, .{ .expert_offsets = moe_offs_t, .token_indices = moe_toks_t }, mixed, w1_bf, .grouped_bf16, moe_y1_t, max_m_tiles);
+                _ = try turbonax_nax_bf16.moe_dispatch.encodeMoe(dev, pcache, enc, .{ .expert_offsets = moe_offs_t, .token_indices = moe_toks_t }, mixed, w1_bf, .grouped_bf16, moe_y1_t, max_m_tiles);
                 telemetry.record(.moe_stage1);
                 enc.memoryBarrierBuffers();
 
                 if (weights.sigtab_bf16) |st| {
-                    _ = try turbonax.nax_bf16.sigtab_gates.encodeSwigluJoined(dev, pcache, enc, .{
+                    _ = try turbonax_nax_bf16.sigtab_gates.encodeSwigluJoined(dev, pcache, enc, .{
                         .both = moe_y1_t,
                         .sigtab = st,
                         .y_out = moe_mid,
@@ -7037,7 +7037,7 @@ pub fn encodeForwardStepIntoEncoder(
                 try qs.ops.fillU32(dev, pcache, enc, moe_y2_rovf_t, 0);
                 enc.memoryBarrierBuffers();
 
-                _ = try turbonax.nax_bf16.moe_dispatch.encodeMoe(dev, pcache, enc, .{ .expert_offsets = moe_offs_t, .token_indices = moe_id_toks_t }, moe_mid, w2_bf, .{ .det_i32_scatter = .{
+                _ = try turbonax_nax_bf16.moe_dispatch.encodeMoe(dev, pcache, enc, .{ .expert_offsets = moe_offs_t, .token_indices = moe_id_toks_t }, moe_mid, w2_bf, .{ .det_i32_scatter = .{
                     .scatter_indices = moe_toks_t,
                     .route_weights = moe_rws_t,
                     .y_hi = moe_y2_hi_t,
@@ -7047,7 +7047,7 @@ pub fn encodeForwardStepIntoEncoder(
                 telemetry.record(.moe_stage2);
                 enc.memoryBarrierBuffers();
 
-                _ = try turbonax.nax_int8.moe_det_i32.encodeDetI32FinalizePlain(dev, pcache, enc, .{
+                _ = try turbonax_nax_int8.moe_det_i32.encodeDetI32FinalizePlain(dev, pcache, enc, .{
                     .y_acc = moe_y2_acc,
                     .y_hi = moe_y2_hi_t,
                     .y_ovf = moe_y2_ovf_t,

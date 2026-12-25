@@ -9,10 +9,11 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
-const turbonax = @import("turbonax");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const turbonax_qsa = @import("turbonax_qsa");
 const turbonax_gdn = @import("turbonax_gdn");
+const turbonax_quant = @import("turbonax_quant");
+const turbonax_nax_bf16 = @import("turbonax_nax_bf16");
 const qwen4 = @import("qwen4");
 const oq4e_pack_layout = @import("oq4e_pack_layout.zig");
 const qwen4_model = @import("qwen4_model");
@@ -733,7 +734,7 @@ test "qwen4 single-CommandBuffer E2E GPU step: BOTH routes/hint8 AND routes/oq4e
     const qsa_q = try arena.allocTensor(&.{ 4, @as(i32, M), 128 }, .bfloat16);
     const qsa_k = try arena.allocTensor(&.{ 16, 128 }, .bfloat16);
     const qsa_sc = try arena.allocTensor(&.{ @as(i32, M), 16 }, .float32);
-    const qsa_ids = try arena.allocTensor(&.{ @as(i32, M), @as(i32, turbonax.attn.bf16.QSA_SELECT_K) }, .int32);
+    const qsa_ids = try arena.allocTensor(&.{ @as(i32, M), @as(i32, turbonax_qsa.bf16.QSA_SELECT_K) }, .int32);
     fillBf16(qsa_q.hostSlice(u16).?, 0xE2E0_0020, 0.4);
     fillBf16(qsa_k.hostSlice(u16).?, 0xE2E0_0021, 0.4);
 
@@ -943,7 +944,7 @@ test "qwen4 single-CommandBuffer E2E GPU step: BOTH routes/hint8 AND routes/oq4e
     // 2. Live single-CommandBuffer `routes/oq4e` step
     {
         const sigtab = try arena.allocTensor(&.{65536}, .bfloat16);
-        turbonax.nax_bf16.sigtab_gates.buildSigtabHostBf16(sigtab.hostSlice(u16).?[0..65536]);
+        turbonax_nax_bf16.sigtab_gates.buildSigtabHostBf16(sigtab.hostSlice(u16).?[0..65536]);
 
         const q4_w = try arena.allocTensor(&.{ @as(i32, H), @as(i32, H / 8) }, .uint32);
         const q4_s = try arena.allocTensor(&.{ @as(i32, H), @as(i32, H / 64) }, .bfloat16);
@@ -2667,7 +2668,7 @@ test "qwen4 Step 3 live GPU: turbonax_gdn WY prefill (S=70) -> encodeGdnChunk de
     });
     const y_fast_3d = try qs.Tensor.initContiguous(y_fast.mtlBuf(), y_fast.byteOffset(), y_fast.hostPtr(), &.{ s_pre, 32, 128 }, .bfloat16);
     const qkvz_2d = try qs.Tensor.initContiguous(qkvz.mtlBuf(), qkvz.byteOffset(), qkvz.hostPtr(), &.{ s_pre, 12288 }, .bfloat16);
-    _ = try turbonax.qwen4.int8.encodeGdnNormGateQuant(ctx.dev, &ctx.pipelines, &enc, .{
+    _ = try turbonax_gdn.encodeNormGateQuant(ctx.dev, &ctx.pipelines, &enc, .{
         .y_in = y_fast_3d,
         .z_buf = qkvz_2d,
         .norm_w = norm_w,
@@ -2704,7 +2705,7 @@ test "qwen4 Step 3 live GPU: turbonax_gdn WY prefill (S=70) -> encodeGdnChunk de
         .hv = 32,
     });
     enc.memoryBarrierBuffers();
-    _ = try turbonax.qwen4.shared.encodeGdnChunk(ctx.dev, &ctx.pipelines, &enc, .{
+    _ = try turbonax_gdn.encodeGdnChunk(ctx.dev, &ctx.pipelines, &enc, .{
         .q_in = q_ref,
         .k_in = k_ref,
         .v_in = v_ref,
@@ -2742,7 +2743,7 @@ test "qwen4 Step 3 live GPU: turbonax_gdn WY prefill (S=70) -> encodeGdnChunk de
         .hv = 32,
     });
     enc.memoryBarrierBuffers();
-    _ = try turbonax.qwen4.shared.encodeGdnChunk(ctx.dev, &ctx.pipelines, &enc, .{
+    _ = try turbonax_gdn.encodeGdnChunk(ctx.dev, &ctx.pipelines, &enc, .{
         .q_in = dec_q,
         .k_in = dec_k,
         .v_in = dec_v,
@@ -2769,7 +2770,7 @@ test "qwen4 Step 3 live GPU: turbonax_gdn WY prefill (S=70) -> encodeGdnChunk de
         .eps = 1e-6,
     });
     enc.memoryBarrierBuffers();
-    _ = try turbonax.qwen4.shared.encodeGdnChunk(ctx.dev, &ctx.pipelines, &enc, .{
+    _ = try turbonax_gdn.encodeGdnChunk(ctx.dev, &ctx.pipelines, &enc, .{
         .q_in = dec_q,
         .k_in = dec_k,
         .v_in = dec_v,
@@ -2901,12 +2902,12 @@ test "qwen4 Step 3 live GPU: turbonax_qsa NAX INT8 prefill + split-KV decode (NS
         .offset = q_offset,
     });
     enc.memoryBarrierBuffers();
-    _ = try turbonax.attn.int8.encodeInt8RowQuant(ctx.dev, &ctx.pipelines, &enc, .{
+    _ = try turbonax_qsa.int8.encodeInt8RowQuant(ctx.dev, &ctx.pipelines, &enc, .{
         .src = qsa_q_rot,
         .q_out = q_q,
         .s_out = q_s,
     });
-    _ = try turbonax.attn.int8.encodeInt8RowQuant(ctx.dev, &ctx.pipelines, &enc, .{
+    _ = try turbonax_qsa.int8.encodeInt8RowQuant(ctx.dev, &ctx.pipelines, &enc, .{
         .src = k_pool,
         .q_out = pool_q,
         .s_out = pool_s,
@@ -2936,7 +2937,7 @@ test "qwen4 Step 3 live GPU: turbonax_qsa NAX INT8 prefill + split-KV decode (NS
         .v = kv_v_act,
         .part = kv_part,
     });
-    _ = try turbonax.attn.int8.encodeInt8RowQuantD256(ctx.dev, &ctx.pipelines, &enc, .{
+    _ = try turbonax_qsa.int8.encodeInt8RowQuantD256(ctx.dev, &ctx.pipelines, &enc, .{
         .src = attn_q,
         .q_out = attn_qq,
         .s_out = attn_qs,
@@ -2975,7 +2976,7 @@ test "qwen4 Step 3 live GPU: turbonax_qsa NAX INT8 prefill + split-KV decode (NS
     });
     // Reference BF16 prefill on the exact same selected block IDs
     const ids_2d = try qs.Tensor.initContiguous(ids_fast.mtlBuf(), ids_fast.byteOffset(), ids_fast.hostPtr(), &.{ m_pre, 512 }, .int32);
-    _ = try turbonax.attn.bf16.encodeQsaGatherPrefill(ctx.dev, &ctx.pipelines, &enc, .{
+    _ = try turbonax_qsa.bf16.encodeQsaGatherPrefill(ctx.dev, &ctx.pipelines, &enc, .{
         .q = attn_q,
         .k = kv_k_act,
         .v = kv_v_act,
@@ -3011,11 +3012,11 @@ test "qwen4 Step 3 live GPU: turbonax_qsa NAX INT8 prefill + split-KV decode (NS
     enc.memoryBarrierBuffers();
 
     // BF16 decode reference (uses QSA_DECODE_MERGE_NS)
-    const fb_ns: i32 = @intCast(turbonax.attn.bf16.QSA_DECODE_MERGE_NS);
+    const fb_ns: i32 = @intCast(turbonax_qsa.bf16.QSA_DECODE_MERGE_NS);
     const fb_pacc = try qs.Tensor.initContiguous(pacc65.mtlBuf(), pacc65.byteOffset(), pacc65.hostPtr(), &.{ 16, fb_ns, 256 }, .float32);
     const fb_pml = try qs.Tensor.initContiguous(pml65.mtlBuf(), pml65.byteOffset(), pml65.hostPtr(), &.{ 16, fb_ns, 2 }, .float32);
     const dec_ids_2d = try qs.Tensor.initContiguous(dec_ids.mtlBuf(), dec_ids.byteOffset(), dec_ids.hostPtr(), &.{ 1, 512 }, .int32);
-    _ = try turbonax.attn.bf16.encodeQsaGatherDecodePartial(ctx.dev, &ctx.pipelines, &enc, .{
+    _ = try turbonax_qsa.bf16.encodeQsaGatherDecodePartial(ctx.dev, &ctx.pipelines, &enc, .{
         .q = dec_q,
         .k = kv_k_act,
         .v = kv_v_act,
@@ -3025,11 +3026,11 @@ test "qwen4 Step 3 live GPU: turbonax_qsa NAX INT8 prefill + split-KV decode (NS
     }, .{
         .ratio = 4,
         .k_len = total_kv_65,
-        .n_splits = turbonax.attn.bf16.QSA_DECODE_MERGE_NS,
+        .n_splits = turbonax_qsa.bf16.QSA_DECODE_MERGE_NS,
         .scale = scale,
     });
     enc.memoryBarrierBuffers();
-    _ = try turbonax.attn.bf16.encodeQsaGatherDecodeMerge(ctx.dev, &ctx.pipelines, &enc, .{
+    _ = try turbonax_qsa.bf16.encodeQsaGatherDecodeMerge(ctx.dev, &ctx.pipelines, &enc, .{
         .pacc = fb_pacc,
         .pml = fb_pml,
         .out = out_dec65_ref,
@@ -3178,9 +3179,9 @@ test "qwen4 Step 4 live GPU parity: linear_dispatch hint8 uses turbonax_nax_int8
         try qwen4.linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x, lin, y_got, &act_cache, lin_sc);
         enc.memoryBarrierBuffers();
         // Direct turbonax_nax_int8.encodeGemv reference on the same H256-rotated activation
-        _ = try turbonax.qwen4.int8.encodeH256Rot(ctx.dev, &ctx.pipelines, &enc, .{
-            .x_in = x,
-            .x_rot_out = x_rot_ref,
+        _ = try turbonax_quant.encodeHint8Rot(ctx.dev, &ctx.pipelines, &enc, .{
+            .x = x,
+            .x_rot = x_rot_ref,
         });
         enc.memoryBarrierBuffers();
         _ = try turbonax_nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &enc, .{
@@ -3265,13 +3266,13 @@ test "qwen4 MoE Stage-2 DET_I32=2 vs bounded det5 overflow: >262144 Q22 overflow
     @memset(y_ovf_d2.hostSlice(u32).?, 0);
     @memset(y_rovf_d2.hostSlice(u32).?, 0);
 
-    const w_spec: turbonax.nax_int8.dispatch.WeightSpec = .{ .i8_b256f = .{ .w_q = w_q, .w_s = w_s } };
+    const w_spec: turbonax_nax_int8.generic_dispatch.WeightSpec = .{ .i8_b256f = .{ .w_q = w_q, .w_s = w_s } };
     const max_m_tiles: u32 = @intCast(@divExact(M, 32));
 
     var cb = try ctx.beginCommandBuffer(false);
     var enc = try cb.beginCompute();
     // 1) Bounded det5: overflows 262,144-entry log -> ht_stat bit 1 -> NaN poison
-    _ = try turbonax.nax_int8.dispatch.encodeMoe(ctx.dev, &ctx.pipelines, &enc, .{ .expert_offsets = offs, .token_indices = toks }, .{ .x_q = x_q, .x_scales = x_s }, w_spec, .{ .det5_scatter = .{
+    _ = try turbonax_nax_int8.generic_dispatch.encodeMoe(ctx.dev, &ctx.pipelines, &enc, .{ .expert_offsets = offs, .token_indices = toks }, .{ .x_q = x_q, .x_scales = x_s }, w_spec, .{ .det5_scatter = .{
         .scatter_indices = toks,
         .route_weights = rws,
         .ovf_idx = d5_ovf_idx,
@@ -3279,7 +3280,7 @@ test "qwen4 MoE Stage-2 DET_I32=2 vs bounded det5 overflow: >262144 Q22 overflow
         .ovf_cnt = d5_ovf_cnt,
     } }, y_acc_d5, max_m_tiles);
     enc.memoryBarrierBuffers();
-    _ = try turbonax.nax_int8.moe_det_i32.encodeDet5HashBuild(ctx.dev, &ctx.pipelines, &enc, .{
+    _ = try turbonax_nax_int8.moe_det_i32.encodeDet5HashBuild(ctx.dev, &ctx.pipelines, &enc, .{
         .ovf_idx = d5_ovf_idx,
         .ovf_val = d5_ovf_val,
         .ovf_cnt = d5_ovf_cnt,
@@ -3289,7 +3290,7 @@ test "qwen4 MoE Stage-2 DET_I32=2 vs bounded det5 overflow: >262144 Q22 overflow
         .ht_stat = d5_ht_stat,
     });
     enc.memoryBarrierBuffers();
-    _ = try turbonax.nax_int8.moe_det_i32.encodeDet5FinalizeShared(ctx.dev, &ctx.pipelines, &enc, .{
+    _ = try turbonax_nax_int8.moe_det_i32.encodeDet5FinalizeShared(ctx.dev, &ctx.pipelines, &enc, .{
         .y_acc = y_acc_d5,
         .ht_key = d5_ht_key,
         .ht_val = d5_ht_val,
@@ -3301,7 +3302,7 @@ test "qwen4 MoE Stage-2 DET_I32=2 vs bounded det5 overflow: >262144 Q22 overflow
     });
 
     // 2) Unbounded DET_I32=2: exact finite output with zero fixed-table limit
-    _ = try turbonax.nax_int8.dispatch.encodeMoe(ctx.dev, &ctx.pipelines, &enc, .{ .expert_offsets = offs, .token_indices = toks }, .{ .x_q = x_q, .x_scales = x_s }, w_spec, .{ .det_i32_scatter = .{
+    _ = try turbonax_nax_int8.generic_dispatch.encodeMoe(ctx.dev, &ctx.pipelines, &enc, .{ .expert_offsets = offs, .token_indices = toks }, .{ .x_q = x_q, .x_scales = x_s }, w_spec, .{ .det_i32_scatter = .{
         .scatter_indices = toks,
         .route_weights = rws,
         .y_hi = y_hi_d2,
@@ -3309,7 +3310,7 @@ test "qwen4 MoE Stage-2 DET_I32=2 vs bounded det5 overflow: >262144 Q22 overflow
         .y_row_ovf = y_rovf_d2,
     } }, y_acc_d2, max_m_tiles);
     enc.memoryBarrierBuffers();
-    _ = try turbonax.nax_int8.moe_det_i32.encodeDetI32FinalizeShared(ctx.dev, &ctx.pipelines, &enc, .{
+    _ = try turbonax_nax_int8.moe_det_i32.encodeDetI32FinalizeShared(ctx.dev, &ctx.pipelines, &enc, .{
         .y_acc = y_acc_d2,
         .y_hi = y_hi_d2,
         .y_ovf = y_ovf_d2,
@@ -3883,8 +3884,8 @@ test "qwen4 Stage 3 + #54 Decode MoE live GPU: StepScope.flushAsync + HINT4L-G16
         var s = try qwen4.routes.gpu_step.StepScope.begin(&ctx, null);
         errdefer s.abort();
         const enc = &s.enc;
-        _ = try turbonax.qwen4.int8.encodeH256Rot(ctx.dev, &ctx.pipelines, enc, .{ .x_in = x_in, .x_rot_out = x_rot });
-        _ = try turbonax.qwen4.int8.encodeH256RotQuant(ctx.dev, &ctx.pipelines, enc, .{ .x_in = x_in, .q_out = x_q, .s_out = x_s, .floor_s = 1e-20 });
+        _ = try turbonax_quant.encodeHint8Rot(ctx.dev, &ctx.pipelines, enc, .{ .x = x_in, .x_rot = x_rot });
+        _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, enc, .{ .x = x_in, .q = x_q, .s = x_s, .variant = .auto, .floor_s = 1e-20 });
         enc.memoryBarrierBuffers();
 
         _ = try turbonax_nax_int8.hint4l_moe_decode.encodeHint4lMoeDecodeS1SharedFast(ctx.dev, &ctx.pipelines, enc, .{
@@ -3908,33 +3909,33 @@ test "qwen4 Stage 3 + #54 Decode MoE live GPU: StepScope.flushAsync + HINT4L-G16
         _ = try turbonax_nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, enc, .{ .x_in = x_rot, .w_q = sg_w, .w_s = sg_s, .y_out = sh_g });
         _ = try turbonax_nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, enc, .{ .x_in = x_rot, .w_q = su_w, .w_s = su_s, .y_out = sh_u });
         enc.memoryBarrierBuffers();
-        const w1_spec: turbonax.nax_int8.dispatch.WeightSpec = .{ .hint4l_g16 = .{
+        const w1_spec: turbonax_nax_int8.generic_dispatch.WeightSpec = .{ .hint4l_g16 = .{
             .w_packed = try qs.Tensor.initContiguous(gu_w.mtlBuf(), gu_w.byteOffset(), gu_w.hostPtr(), &.{ e_cnt * n_gu, h / 2 }, .uint8),
             .mscales = try qs.Tensor.initContiguous(gu_m.mtlBuf(), gu_m.byteOffset(), gu_m.hostPtr(), &.{ e_cnt * n_gu, nb_k }, .uint64),
             .w_s = try qs.Tensor.initContiguous(gu_s_ebn.mtlBuf(), gu_s_ebn.byteOffset(), gu_s_ebn.hostPtr(), &.{ e_cnt * nb_k, n_gu }, .float32),
         } };
-        const w2_spec: turbonax.nax_int8.dispatch.WeightSpec = .{ .hint4l_g16 = .{
+        const w2_spec: turbonax_nax_int8.generic_dispatch.WeightSpec = .{ .hint4l_g16 = .{
             .w_packed = try qs.Tensor.initContiguous(dn_w.mtlBuf(), dn_w.byteOffset(), dn_w.hostPtr(), &.{ e_cnt * h, inter / 2 }, .uint8),
             .mscales = try qs.Tensor.initContiguous(dn_m.mtlBuf(), dn_m.byteOffset(), dn_m.hostPtr(), &.{ e_cnt * h, nb_i }, .uint64),
             .w_s = try qs.Tensor.initContiguous(dn_s_ebn.mtlBuf(), dn_s_ebn.byteOffset(), dn_s_ebn.hostPtr(), &.{ e_cnt * nb_i, h }, .float32),
         } };
-        _ = try turbonax.nax_int8.dispatch.encodeMoe(ctx.dev, &ctx.pipelines, enc, .{ .expert_offsets = moe_offs, .token_indices = moe_toks }, .{ .x_q = x_q, .x_scales = x_s }, w1_spec, .grouped_bf16, moe_y1, 1);
+        _ = try turbonax_nax_int8.generic_dispatch.encodeMoe(ctx.dev, &ctx.pipelines, enc, .{ .expert_offsets = moe_offs, .token_indices = moe_toks }, .{ .x_q = x_q, .x_scales = x_s }, w1_spec, .grouped_bf16, moe_y1, 1);
         try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, enc, sh_g, sh_u, sh_act, .silu_mul);
         enc.memoryBarrierBuffers();
         try qs.ops.stridedSliceCopyBf16(ctx.dev, &ctx.pipelines, enc, moe_y1, moe_g, @intCast(ta), 2, 0, 1, @intCast(inter));
         try qs.ops.stridedSliceCopyBf16(ctx.dev, &ctx.pipelines, enc, moe_y1, moe_u, @intCast(ta), 2, 1, 1, @intCast(inter));
-        _ = try turbonax.qwen4.int8.encodeH256Rot(ctx.dev, &ctx.pipelines, enc, .{ .x_in = sh_act, .x_rot_out = sh_rot });
+        _ = try turbonax_quant.encodeHint8Rot(ctx.dev, &ctx.pipelines, enc, .{ .x = sh_act, .x_rot = sh_rot });
         enc.memoryBarrierBuffers();
         try qs.ops.elemwiseBf16(ctx.dev, &ctx.pipelines, enc, moe_g, moe_u, moe_mid, .silu_mul);
         _ = try turbonax_nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, enc, .{ .x_in = sh_rot, .w_q = sdn_w, .w_s = sdn_s, .y_out = sh_down });
         enc.memoryBarrierBuffers();
-        _ = try turbonax.qwen4.int8.encodeH256RotQuant(ctx.dev, &ctx.pipelines, enc, .{ .x_in = moe_mid, .q_out = moe_mid_q, .s_out = moe_mid_s, .floor_s = 1e-20 });
+        _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, enc, .{ .x = moe_mid, .q = moe_mid_q, .s = moe_mid_s, .variant = .auto, .floor_s = 1e-20 });
         enc.memoryBarrierBuffers();
-        _ = try turbonax.nax_int8.dispatch.encodeMoe(ctx.dev, &ctx.pipelines, enc, .{ .expert_offsets = moe_offs, .token_indices = moe_id_toks }, .{ .x_q = moe_mid_q, .x_scales = moe_mid_s }, w2_spec, .{ .det_i32_scatter = .{
+        _ = try turbonax_nax_int8.generic_dispatch.encodeMoe(ctx.dev, &ctx.pipelines, enc, .{ .expert_offsets = moe_offs, .token_indices = moe_id_toks }, .{ .x_q = moe_mid_q, .x_scales = moe_mid_s }, w2_spec, .{ .det_i32_scatter = .{
             .scatter_indices = moe_toks, .route_weights = moe_rws, .y_hi = moe_y2_hi, .y_ovf = moe_y2_ovf, .y_row_ovf = moe_y2_rovf,
         } }, moe_y2_acc, 1);
         enc.memoryBarrierBuffers();
-        _ = try turbonax.nax_int8.moe_det_i32.encodeDetI32FinalizeShared(ctx.dev, &ctx.pipelines, enc, .{
+        _ = try turbonax_nax_int8.moe_det_i32.encodeDetI32FinalizeShared(ctx.dev, &ctx.pipelines, enc, .{
             .y_acc = moe_y2_acc, .y_hi = moe_y2_hi, .y_ovf = moe_y2_ovf, .y_row_ovf = moe_y2_rovf, .shared = sh_down, .gate = gate, .y_out = out_ref,
         });
         _ = try s.commitAndWait();
@@ -4085,7 +4086,7 @@ test "qwen4 live GPU: turbonax#55 decode_1disp (TL=1 & TL=8, joined QKVZ, BF16 p
             .hv = 32,
         });
         enc.memoryBarrierBuffers();
-        _ = try turbonax.qwen4.shared.encodeGdnChunk(ctx.dev, &ctx.pipelines, enc, .{
+        _ = try turbonax_gdn.encodeGdnChunk(ctx.dev, &ctx.pipelines, enc, .{
             .q_in = gdn_q,
             .k_in = gdn_k,
             .v_in = gdn_v,
@@ -5590,7 +5591,7 @@ test "qwen4_model GPU 0-ULP parity: encodeQuantBf16ToQ4G64 + turbonax q4_row_inv
         try std.testing.expectEqual(@as(usize, 0), bi_bad);
     }
 
-    // Part C: `turbonax.nax_bf16.q4_row_inv.encode` on GPU-quantized weights matches BF16 matmul
+    // Part C: `turbonax_nax_bf16.q4_row_inv.encode` on GPU-quantized weights matches BF16 matmul
     {
         try arena.reset();
         const m: usize = 4;
@@ -5615,7 +5616,7 @@ test "qwen4_model GPU 0-ULP parity: encodeQuantBf16ToQ4G64 + turbonax q4_row_inv
             .biases = bi_t,
         });
         enc.memoryBarrierBuffers();
-        _ = try turbonax.nax_bf16.q4_row_inv.encode(ctx.dev, &ctx.pipelines, &enc, .{
+        _ = try turbonax_nax_bf16.q4_row_inv.encode(ctx.dev, &ctx.pipelines, &enc, .{
             .x_in = x_t,
             .w_q = wq_t,
             .scales = sc_t,
@@ -10160,12 +10161,12 @@ test "qwen4-1m: tiled QSA score+select bit-exact vs untiled on NAX INT8 and BF16
 
             var cb = try ctx.beginCommandBuffer(false);
             var enc = try cb.beginCompute();
-            _ = try turbonax.attn.int8.encodeInt8RowQuant(ctx.dev, &ctx.pipelines, &enc, .{
+            _ = try turbonax_qsa.int8.encodeInt8RowQuant(ctx.dev, &ctx.pipelines, &enc, .{
                 .src = q_rot,
                 .q_out = q_q,
                 .s_out = q_s,
             });
-            _ = try turbonax.attn.int8.encodeInt8RowQuant(ctx.dev, &ctx.pipelines, &enc, .{
+            _ = try turbonax_qsa.int8.encodeInt8RowQuant(ctx.dev, &ctx.pipelines, &enc, .{
                 .src = k_pool_3d,
                 .q_out = pool_q,
                 .s_out = pool_s,
