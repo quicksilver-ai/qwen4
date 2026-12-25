@@ -9058,6 +9058,8 @@ fn buildOq4ePack(dir: []const u8, gate_form: GateForm) ![]const u8 {
                 1.0
             else if (std.mem.endsWith(u8, t.name, ".weight_scale"))
                 if (gate_form == .quantized) 0.5 else 1.0
+            else if (std.mem.endsWith(u8, t.name, ".self_attn.q_norm.weight") or std.mem.endsWith(u8, t.name, ".self_attn.k_norm.weight"))
+                r.floatNorm(f32) * 0.1
             else if (std.mem.indexOf(u8, t.name, "norm") != null)
                 0.0 // stored as an offset from 1
             else if (std.mem.endsWith(u8, t.name, ".mlp.gate.weight"))
@@ -9254,6 +9256,106 @@ test "qwen4 oQ4e reference pack: write it to QWEN4_OQ4E_PACK_OUT for tools/gen_o
     std.testing.allocator.free(cfg_json);
 }
 
+const OQ4E_LOADER_REF_BYTES: usize = (32 + 256 + 256) * 4;
+
+fn expectOq4eLoaderBitExact(handle: *anyopaque, ref_bytes: []const u8) !void {
+    try std.testing.expectEqual(OQ4E_LOADER_REF_BYTES, ref_bytes.len);
+    const weights = qwen4.vtable.debugModelWeights(handle) orelse return error.TestUnexpectedResult;
+
+    const inv_t = weights.attn_rope_inv_freq_f32 orelse return error.TestUnexpectedResult;
+    const got_inv_f32 = inv_t.hostSlice(f32) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 32), got_inv_f32.len);
+    var want_inv_bits: [32]u32 = undefined;
+    @memcpy(std.mem.asBytes(&want_inv_bits), ref_bytes[0 .. 32 * 4]);
+    const got_inv_bits: *const [32]u32 = @ptrCast(got_inv_f32.ptr);
+    try std.testing.expectEqualSlices(u32, &want_inv_bits, got_inv_bits);
+
+    var found_full = false;
+    for (weights.layers) |lw| {
+        switch (lw.attn) {
+            .full => |full| {
+                const q_t = full.q_norm_f32 orelse return error.TestUnexpectedResult;
+                const k_t = full.k_norm_f32 orelse return error.TestUnexpectedResult;
+                const got_q_f32 = q_t.hostSlice(f32) orelse return error.TestUnexpectedResult;
+                const got_k_f32 = k_t.hostSlice(f32) orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual(@as(usize, 256), got_q_f32.len);
+                try std.testing.expectEqual(@as(usize, 256), got_k_f32.len);
+                var want_q_bits: [256]u32 = undefined;
+                var want_k_bits: [256]u32 = undefined;
+                @memcpy(std.mem.asBytes(&want_q_bits), ref_bytes[32 * 4 .. (32 + 256) * 4]);
+                @memcpy(std.mem.asBytes(&want_k_bits), ref_bytes[(32 + 256) * 4 .. OQ4E_LOADER_REF_BYTES]);
+                const got_q_bits: *const [256]u32 = @ptrCast(got_q_f32.ptr);
+                const got_k_bits: *const [256]u32 = @ptrCast(got_k_f32.ptr);
+                try std.testing.expectEqualSlices(u32, &want_q_bits, got_q_bits);
+                try std.testing.expectEqualSlices(u32, &want_k_bits, got_k_bits);
+                found_full = true;
+                break;
+            },
+            .linear => {},
+        }
+    }
+    try std.testing.expect(found_full);
+}
+
+test "qwen4 oQ4e loader bit-exactness (inv_freq and F32 1+w q/k norms vs stock MLX 0.33.0)" {
+    var probe_ctx = try qs.Context.init(std.testing.allocator);
+    const has_nax = (probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax());
+    probe_ctx.deinit();
+    if (!has_nax) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    const vt = qwen4.vtable.loadVtableV3();
+    const VOCAB = 1024;
+    const LENS_COUNT: usize = 7;
+    const REF_LEN = 3 * VOCAB * 4;
+    const REFERENCE_RAW align(4) = @embedFile("data/oq4e_model_reference.safetensors").*;
+    const REFERENCE = comptime @import("oq4e_decode_fixture.zig").safetensorsPayload(&REFERENCE_RAW);
+    comptime std.debug.assert(REFERENCE.len == 32 + LENS_COUNT * REF_LEN + OQ4E_LOADER_REF_BYTES);
+
+    const env = struct {
+        extern "c" fn unsetenv([*:0]const u8) c_int;
+    };
+    _ = env.unsetenv("MLX_SERVE_QWEN4_MTP_DEPTH");
+    defer _ = env.unsetenv("MLX_SERVE_QWEN4_MTP_DEPTH");
+
+    const dir = ".zig-cache/test-qwen4-oq4e-loader-exact";
+    const cfg_json = try buildOq4ePack(dir, .quantized);
+    defer alloc.free(cfg_json);
+    defer std.Io.Dir.cwd().deleteTree(std.Io.Threaded.global_single_threaded.io(), dir) catch {};
+
+    const st_path = try std.fs.path.join(alloc, &.{ dir, "model.safetensors" });
+    defer alloc.free(st_path);
+    const pack_bytes = try std.Io.Dir.cwd().readFileAlloc(std.Io.Threaded.global_single_threaded.io(), st_path, alloc, .limited(1 << 30));
+    defer alloc.free(pack_bytes);
+    var sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(pack_bytes, &sha, .{});
+    try std.testing.expectEqualSlices(u8, REFERENCE[0..32], &sha);
+
+    var dummy_ctx: u8 = 0;
+    const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = noopLog, .wake = noopWake };
+    const open_req: qwen4.vtable.Open = .{
+        .model_dir = qwen4.vtable.Str.of(dir),
+        .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+        .config_json = qwen4.vtable.Str.of(cfg_json),
+        .context = 8192,
+        .max_concurrent = 1,
+        .memory_budget = 16 * 1024 * 1024 * 1024,
+        .settings_json = .{},
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":2048}"),
+        .host = &host,
+    };
+    var info: qwen4.vtable.QsModelInfo = .{};
+    var ov: qwen4.vtable.Verdict = .{};
+    const handle = vt.open.?(&open_req, &info, &ov) orelse {
+        std.debug.print("[oq4e-loader-exact] open failed: code={s} why={s}\n", .{ @tagName(ov.code), ov.whySlice() });
+        return error.TestUnexpectedResult;
+    };
+    defer vt.close.?(handle);
+    try std.testing.expect(ov.isOk());
+    try expectOq4eLoaderBitExact(handle, REFERENCE[32 + LENS_COUNT * REF_LEN ..]);
+    std.debug.print("[oq4e-loader-exact] PASS (inv_freq 32/32, q_norm_f32 256/256, k_norm_f32 256/256 bit-exact)\n", .{});
+}
+
 test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor table, prefill/decode against stock MLX, rt_jit==0)" {
     var probe_ctx = try qs.Context.init(std.testing.allocator);
     const has_nax = (probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax());
@@ -9273,7 +9375,7 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
     const REFERENCE_RAW align(4) = @embedFile("data/oq4e_model_reference.safetensors").*;
     const REFERENCE = comptime @import("oq4e_decode_fixture.zig").safetensorsPayload(&REFERENCE_RAW);
     const REF_LEN = 3 * VOCAB * 4;
-    comptime std.debug.assert(REFERENCE.len == 32 + LENS.len * REF_LEN);
+    comptime std.debug.assert(REFERENCE.len == 32 + LENS.len * REF_LEN + OQ4E_LOADER_REF_BYTES);
     const logits = try alloc.alloc([VOCAB]f32, VIEWS * RUNS);
     defer alloc.free(logits);
 
@@ -9329,6 +9431,9 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
         defer vt.close.?(handle);
         try std.testing.expect(ov.isOk());
         try std.testing.expectEqual(@as(u32, 0), info.max_draft_tokens);
+        if (run == 0) {
+            try expectOq4eLoaderBitExact(handle, REFERENCE[32 + LENS.len * REF_LEN ..]);
+        }
 
         for (LENS, 0..) |len, li| {
             var prompt: [2600]u32 = undefined;
@@ -10765,6 +10870,7 @@ test "qwen4 #19 GPU E2E wiring: vtable/qs_engine_v1/MetalExecutor.initWithSuppre
             2 * 1024 * 1024 * 1024,
             null,
             host_mask,
+            null,
         );
         defer exec.deinit();
 
@@ -10924,4 +11030,758 @@ test "qwen4 #19 GPU E2E wiring: vtable/qs_engine_v1/MetalExecutor.initWithSuppre
     }
 
     std.debug.print("[qwen4 #19 E2E wiring] PASS: vtable v3 + engine v2 + MetalExecutor.initWithSuppressMask (Q2/full/TopK/MTP) all suppress {d} planted raw winners + 148 padding rows\n", .{n_raw});
+}
+
+test "qwen4 #33 GPU E2E: context_window boundary, subnormal temperature, and submit refusals" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+
+    var probe_ctx = qs.Context.init(alloc) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    const ok_nax = probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax();
+    probe_ctx.deinit();
+    if (!ok_nax) return error.SkipZigTest;
+
+    var prev_depth_buf: [64:0]u8 = @splat(0);
+    const has_prev_depth = if (std.c.getenv("MLX_SERVE_QWEN4_MTP_DEPTH")) |p| blk_d: {
+        const s = std.mem.sliceTo(p, 0);
+        const n = @min(s.len, prev_depth_buf.len);
+        @memcpy(prev_depth_buf[0..n], s[0..n]);
+        prev_depth_buf[n] = 0;
+        break :blk_d true;
+    } else false;
+    defer {
+        if (has_prev_depth) {
+            _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", &prev_depth_buf, 1);
+        } else {
+            _ = unsetenv("MLX_SERVE_QWEN4_MTP_DEPTH");
+        }
+    }
+    _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "2", 1);
+
+    const dir = "/tmp/qwen4_test_issue33_ctx_boundary";
+    defer cwd.deleteTree(io, dir) catch {};
+
+    const cfg_json = try writeVerifyReady2LayerMtpPack(alloc, io, dir, 512, true, 0x3300);
+    defer alloc.free(cfg_json);
+
+    var dummy_ctx: u8 = 0;
+    const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = noopLog, .wake = noopWake };
+    const open_req: qwen4.vtable.Open = .{
+        .model_dir = qwen4.vtable.Str.of(dir),
+        .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+        .config_json = qwen4.vtable.Str.of(cfg_json),
+        .context = 16,
+        .max_concurrent = 1,
+        .memory_budget = 512 * 1024 * 1024,
+        .settings_json = .{},
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\"}"),
+        .host = &host,
+    };
+
+    const eng = qwen4.engine_entry.loadEngineV2();
+    var e_info: qwen4.engine_entry.Info = .{};
+    var e_v: qwen4.engine_entry.Verdict = .{};
+    const eh = eng.open.?(&open_req, &e_info, &e_v) orelse return error.TestUnexpectedResult;
+    defer eng.close.?(eh);
+    try std.testing.expect(e_v.isOk());
+    try std.testing.expectEqual(@as(u32, 16), e_info.context_window);
+    try std.testing.expect(e_info.caps.drafts);
+
+    const SyncCol = struct {
+        mu: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        done: bool = false,
+        reason: qwen4.engine_entry.Reason = .failed,
+        toks: [16]u32 = @splat(0),
+        len: usize = 0,
+        fn onEvent(ctx_ptr: *anyopaque, _: u64, ev: *const qwen4.engine_entry.Event) callconv(.c) qwen4.engine_entry.Action {
+            const st: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            const t_io = std.Io.Threaded.global_single_threaded.io();
+            st.mu.lockUncancelable(t_io);
+            defer st.mu.unlock(t_io);
+            switch (ev.kind) {
+                .tokens => {
+                    for (ev.tokensSlice()) |tk| {
+                        if (st.len < st.toks.len) {
+                            st.toks[st.len] = tk;
+                            st.len += 1;
+                        }
+                    }
+                },
+                .finished => {
+                    st.done = true;
+                    st.reason = ev.reason;
+                    st.cond.broadcast(t_io);
+                },
+                else => {},
+            }
+            return .go;
+        }
+    };
+
+    const p16: [16]u32 = @splat(7);
+    const p15: [15]u32 = @splat(7);
+    const p12 = [_]u32{ 3, 11, 19, 27, 35, 43, 51, 59, 67, 75, 83, 91 };
+
+    // 1. Over-context & invalid submit refusals.
+    var c_unused: SyncCol = .{};
+    const unused_sink: qwen4.engine_entry.Sink = .{ .ctx = @ptrCast(&c_unused), .event = SyncCol.onEvent };
+    try std.testing.expectEqual(
+        qwen4.engine_entry.Verdict.Code.too_large,
+        eng.submit.?(eh, 1, &.{ .prompt = qwen4.vtable.Span(u32).of(&p16), .max_tokens = 1 }, unused_sink).code,
+    );
+    try std.testing.expectEqual(
+        qwen4.engine_entry.Verdict.Code.too_large,
+        eng.submit.?(eh, 2, &.{ .prompt = qwen4.vtable.Span(u32).of(&p12), .max_tokens = 5 }, unused_sink).code,
+    );
+    try std.testing.expectEqual(
+        qwen4.engine_entry.Verdict.Code.unsupported,
+        eng.submit.?(eh, 3, &.{ .prompt = qwen4.vtable.Span(u32).of(&p12), .max_tokens = 2, .sampling = .{ .repeat_penalty = 1.1 } }, unused_sink).code,
+    );
+    try std.testing.expectEqual(
+        qwen4.engine_entry.Verdict.Code.unsupported,
+        eng.submit.?(eh, 4, &.{ .prompt = qwen4.vtable.Span(u32).of(&p12), .max_tokens = 2, .options_json = qwen4.vtable.Str.of("{\"x\":1}") }, unused_sink).code,
+    );
+
+    // 2. Exact context_window boundary (prompt=12 + max_tokens=4 == 16): plain greedy, speculative greedy, and subnormal-T Top-K.
+    var c_plain: SyncCol = .{};
+    try std.testing.expect(eng.submit.?(eh, 10, &.{
+        .prompt = qwen4.vtable.Span(u32).of(&p12),
+        .max_tokens = 4,
+        .no_drafts = true,
+        .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+    }, .{ .ctx = @ptrCast(&c_plain), .event = SyncCol.onEvent }).isOk());
+    c_plain.mu.lockUncancelable(io);
+    while (!c_plain.done) c_plain.cond.waitUncancelable(io, &c_plain.mu);
+    c_plain.mu.unlock(io);
+    try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c_plain.reason);
+    try std.testing.expectEqual(@as(usize, 4), c_plain.len);
+
+    var c_spec: SyncCol = .{};
+    try std.testing.expect(eng.submit.?(eh, 11, &.{
+        .prompt = qwen4.vtable.Span(u32).of(&p12),
+        .max_tokens = 4,
+        .no_drafts = false,
+        .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+    }, .{ .ctx = @ptrCast(&c_spec), .event = SyncCol.onEvent }).isOk());
+    c_spec.mu.lockUncancelable(io);
+    while (!c_spec.done) c_spec.cond.waitUncancelable(io, &c_spec.mu);
+    c_spec.mu.unlock(io);
+    try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c_spec.reason);
+    try std.testing.expectEqual(@as(usize, 4), c_spec.len);
+    try std.testing.expectEqualSlices(u32, c_plain.toks[0..4], c_spec.toks[0..4]);
+
+    var c_sub: SyncCol = .{};
+    try std.testing.expect(eng.submit.?(eh, 12, &.{
+        .prompt = qwen4.vtable.Span(u32).of(&p12),
+        .max_tokens = 4,
+        .no_drafts = true,
+        .sampling = .{ .temperature = 1e-40, .top_k = 4, .top_p = 0.9, .seed = 1, .seeded = true },
+    }, .{ .ctx = @ptrCast(&c_sub), .event = SyncCol.onEvent }).isOk());
+    c_sub.mu.lockUncancelable(io);
+    while (!c_sub.done) c_sub.cond.waitUncancelable(io, &c_sub.mu);
+    c_sub.mu.unlock(io);
+    try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c_sub.reason);
+    try std.testing.expectEqual(@as(usize, 4), c_sub.len);
+    try std.testing.expectEqualSlices(u32, c_plain.toks[0..4], c_sub.toks[0..4]);
+
+    // 3. Exact prompt == context_window - 1 (15 + 1 == 16): clean .length on both plain and speculative.
+    for ([_]bool{ true, false }, 0..) |nd, i| {
+        var c_edge: SyncCol = .{};
+        try std.testing.expect(eng.submit.?(eh, @intCast(20 + i), &.{
+            .prompt = qwen4.vtable.Span(u32).of(&p15),
+            .max_tokens = 1,
+            .no_drafts = nd,
+            .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+        }, .{ .ctx = @ptrCast(&c_edge), .event = SyncCol.onEvent }).isOk());
+        c_edge.mu.lockUncancelable(io);
+        while (!c_edge.done) c_edge.cond.waitUncancelable(io, &c_edge.mu);
+        c_edge.mu.unlock(io);
+        try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c_edge.reason);
+        try std.testing.expectEqual(@as(usize, 1), c_edge.len);
+    }
+
+    std.debug.print("[qwen4 #33 GPU E2E] PASS: context_window=16 boundary (plain+spec 12+4 & 15+1), subnormal T=1e-40 TopK==greedy, submit refusals\n", .{});
+}
+
+test "qwen4 #34 GPU E2E: single-stream clamp + startup log, 16-queue busy cap, immediate queued cancel, and mid-verify-commit cancel replay" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+
+    var probe_ctx = qs.Context.init(alloc) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    const ok_nax = probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax();
+    probe_ctx.deinit();
+    if (!ok_nax) return error.SkipZigTest;
+
+    var prev_depth_buf: [64:0]u8 = @splat(0);
+    const has_prev_depth = if (std.c.getenv("MLX_SERVE_QWEN4_MTP_DEPTH")) |p| blk_d: {
+        const s = std.mem.sliceTo(p, 0);
+        const n = @min(s.len, prev_depth_buf.len);
+        @memcpy(prev_depth_buf[0..n], s[0..n]);
+        prev_depth_buf[n] = 0;
+        break :blk_d true;
+    } else false;
+    defer {
+        if (has_prev_depth) {
+            _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", &prev_depth_buf, 1);
+        } else {
+            _ = unsetenv("MLX_SERVE_QWEN4_MTP_DEPTH");
+        }
+    }
+    _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "2", 1);
+
+    const dir = "/tmp/qwen4_test_issue34_queue_cancel";
+    defer cwd.deleteTree(io, dir) catch {};
+
+    const cfg_json = try writeVerifyReady2LayerMtpPack(alloc, io, dir, 512, true, 0x3400);
+    defer alloc.free(cfg_json);
+
+    const LogCapture = struct {
+        saw_single_stream_warn: bool = false,
+        fn onLog(ctx_ptr: *anyopaque, msg: *const qwen4.vtable.LogMsg) callconv(.c) void {
+            const st: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            const s = msg.textSlice();
+            if (std.mem.indexOf(u8, s, "1 request at a time") != null and
+                std.mem.indexOf(u8, s, "queues up to 16") != null)
+            {
+                st.saw_single_stream_warn = true;
+            }
+        }
+    };
+    var log_cap: LogCapture = .{};
+    const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&log_cap), .log = LogCapture.onLog, .wake = noopWake };
+
+    const open_req_1: qwen4.vtable.Open = .{
+        .model_dir = qwen4.vtable.Str.of(dir),
+        .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+        .config_json = qwen4.vtable.Str.of(cfg_json),
+        .context = 32,
+        .max_concurrent = 1,
+        .memory_budget = 512 * 1024 * 1024,
+        .settings_json = .{},
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\"}"),
+        .host = &host,
+    };
+    var open_req_4 = open_req_1;
+    open_req_4.max_concurrent = 4;
+
+    const eng = qwen4.engine_entry.loadEngineV2();
+
+    // 1. load_bytes clamps max_concurrent to 1 (no 4x slot arena budget).
+    var bytes_1: u64 = 0;
+    var bytes_4: u64 = 0;
+    try std.testing.expect(eng.load_bytes.?(&open_req_1, &bytes_1).isOk());
+    try std.testing.expect(eng.load_bytes.?(&open_req_4, &bytes_4).isOk());
+    try std.testing.expectEqual(bytes_1, bytes_4);
+
+    // 2. open with max_concurrent=4 forces max_concurrent=1, caps.batches=false, and reports it clearly.
+    var e_info: qwen4.engine_entry.Info = .{};
+    var e_v: qwen4.engine_entry.Verdict = .{};
+    const eh = eng.open.?(&open_req_4, &e_info, &e_v) orelse return error.TestUnexpectedResult;
+    defer eng.close.?(eh);
+    try std.testing.expect(e_v.isOk());
+    try std.testing.expectEqual(@as(u32, 1), e_info.max_concurrent);
+    try std.testing.expect(!e_info.caps.batches);
+    try std.testing.expect(e_info.caps.drafts);
+    try std.testing.expect(log_cap.saw_single_stream_warn);
+    const startup_s = e_info.startupSlice();
+    try std.testing.expect(std.mem.indexOf(u8, startup_s, "max_concurrent=4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, startup_s, "1 request at a time") != null);
+    try std.testing.expect(std.mem.indexOf(u8, startup_s, "queues up to 16") != null);
+
+    const SyncCol = struct {
+        mu: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        done: bool = false,
+        finish_count: u32 = 0,
+        reason: qwen4.engine_entry.Reason = .failed,
+        stats: qwen4.engine_entry.Stats = .{},
+        toks: [32]u32 = @splat(0),
+        len: usize = 0,
+        block_on_prefill: bool = false,
+        in_prefill_wait: bool = false,
+        release_prefill: bool = false,
+
+        fn onEvent(ctx_ptr: *anyopaque, _: u64, ev: *const qwen4.engine_entry.Event) callconv(.c) qwen4.engine_entry.Action {
+            const st: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            const t_io = std.Io.Threaded.global_single_threaded.io();
+            st.mu.lockUncancelable(t_io);
+            defer st.mu.unlock(t_io);
+            switch (ev.kind) {
+                .prefilled => {
+                    if (st.block_on_prefill) {
+                        st.in_prefill_wait = true;
+                        st.cond.broadcast(t_io);
+                        while (!st.release_prefill) {
+                            st.cond.waitUncancelable(t_io, &st.mu);
+                        }
+                    }
+                },
+                .tokens => {
+                    for (ev.tokensSlice()) |tk| {
+                        if (st.len < st.toks.len) {
+                            st.toks[st.len] = tk;
+                            st.len += 1;
+                        }
+                    }
+                },
+                .finished => {
+                    st.done = true;
+                    st.finish_count += 1;
+                    st.reason = ev.reason;
+                    if (ev.has_stats != 0) st.stats = ev.stats;
+                    st.cond.broadcast(t_io);
+                },
+                else => {},
+            }
+            return .go;
+        }
+    };
+
+    const prompt = [_]u32{ 5, 13, 21, 29, 37, 45, 53, 61 };
+
+    // 3. Queue bound (16 waiting -> 17th returns .busy) and immediate queued cancel while req 100 runs.
+    var c_run: SyncCol = .{ .block_on_prefill = true };
+    try std.testing.expect(eng.submit.?(eh, 100, &.{
+        .prompt = qwen4.vtable.Span(u32).of(&prompt),
+        .max_tokens = 2,
+        .no_drafts = true,
+        .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+    }, .{ .ctx = @ptrCast(&c_run), .event = SyncCol.onEvent }).isOk());
+
+    // Wait until req 100 is actively holding the worker thread inside .prefilled.
+    c_run.mu.lockUncancelable(io);
+    while (!c_run.in_prefill_wait) c_run.cond.waitUncancelable(io, &c_run.mu);
+    c_run.mu.unlock(io);
+
+    var queued_cols: [17]SyncCol = @splat(.{});
+    for (0..16) |i| {
+        const qv = eng.submit.?(eh, @intCast(101 + i), &.{
+            .prompt = qwen4.vtable.Span(u32).of(&prompt),
+            .max_tokens = 2,
+            .no_drafts = true,
+        }, .{ .ctx = @ptrCast(&queued_cols[i]), .event = SyncCol.onEvent });
+        try std.testing.expect(qv.isOk());
+    }
+
+    var st_full: qwen4.engine_entry.Status = .{};
+    eng.status.?(eh, &st_full);
+    try std.testing.expectEqual(@as(u32, 1), st_full.running);
+    try std.testing.expectEqual(@as(u32, 16), st_full.waiting);
+
+    // 17th waiting request refused with .busy; duplicate active ids refused with .unsupported.
+    try std.testing.expectEqual(
+        qwen4.engine_entry.Verdict.Code.busy,
+        eng.submit.?(eh, 117, &.{ .prompt = qwen4.vtable.Span(u32).of(&prompt), .max_tokens = 2 }, .{ .ctx = @ptrCast(&queued_cols[16]), .event = SyncCol.onEvent }).code,
+    );
+    try std.testing.expectEqual(
+        qwen4.engine_entry.Verdict.Code.unsupported,
+        eng.submit.?(eh, 100, &.{ .prompt = qwen4.vtable.Span(u32).of(&prompt), .max_tokens = 2 }, .{ .ctx = @ptrCast(&queued_cols[16]), .event = SyncCol.onEvent }).code,
+    );
+    try std.testing.expectEqual(
+        qwen4.engine_entry.Verdict.Code.unsupported,
+        eng.submit.?(eh, 105, &.{ .prompt = qwen4.vtable.Span(u32).of(&prompt), .max_tokens = 2 }, .{ .ctx = @ptrCast(&queued_cols[16]), .event = SyncCol.onEvent }).code,
+    );
+
+    // Cancel queued req 105 while req 100 is STILL blocked: must deliver .finished(.cancelled) immediately.
+    eng.cancel.?(eh, 105);
+    try std.testing.expect(queued_cols[4].done);
+    try std.testing.expectEqual(@as(u32, 1), queued_cols[4].finish_count);
+    try std.testing.expectEqual(qwen4.engine_entry.Reason.cancelled, queued_cols[4].reason);
+    eng.cancel.?(eh, 105);
+    try std.testing.expectEqual(@as(u32, 1), queued_cols[4].finish_count);
+
+    // Freed queue slot admits req 118; cancelling all remaining queued requests finishes them immediately.
+    try std.testing.expect(eng.submit.?(eh, 118, &.{
+        .prompt = qwen4.vtable.Span(u32).of(&prompt),
+        .max_tokens = 2,
+        .no_drafts = true,
+    }, .{ .ctx = @ptrCast(&queued_cols[16]), .event = SyncCol.onEvent }).isOk());
+    for (0..16) |i| {
+        if (i == 4) continue;
+        eng.cancel.?(eh, @intCast(101 + i));
+        try std.testing.expect(queued_cols[i].done);
+        try std.testing.expectEqual(@as(u32, 1), queued_cols[i].finish_count);
+        try std.testing.expectEqual(qwen4.engine_entry.Reason.cancelled, queued_cols[i].reason);
+    }
+    eng.cancel.?(eh, 118);
+    try std.testing.expect(queued_cols[16].done);
+    try std.testing.expectEqual(qwen4.engine_entry.Reason.cancelled, queued_cols[16].reason);
+
+    var st_after_cancel: qwen4.engine_entry.Status = .{};
+    eng.status.?(eh, &st_after_cancel);
+    try std.testing.expectEqual(@as(u32, 0), st_after_cancel.waiting);
+
+    // Release req 100 and wait for clean completion.
+    c_run.mu.lockUncancelable(io);
+    c_run.release_prefill = true;
+    c_run.cond.broadcast(io);
+    while (!c_run.done) c_run.cond.waitUncancelable(io, &c_run.mu);
+    c_run.mu.unlock(io);
+    try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c_run.reason);
+
+    // 4. Cancel between verify and commit in a real drafted speculative round, then replay the
+    //    exact same chat prompt on the same engine and assert bit-exact parity with a fresh session.
+    const HookCtx = struct {
+        eng: qwen4.engine_entry.Engine,
+        eh: *anyopaque,
+        fired: std.atomic.Value(u32) = .init(0),
+        fn beforeCommit(ctx_ptr: ?*anyopaque, req_id: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
+            _ = self.fired.fetchAdd(1, .acq_rel);
+            self.eng.cancel.?(self.eh, req_id);
+        }
+    };
+    var hook_ctx: HookCtx = .{ .eng = eng, .eh = eh };
+    qwen4.engine_entry.setTestBeforeCommitHook(eh, HookCtx.beforeCommit, @ptrCast(&hook_ctx));
+    defer qwen4.engine_entry.setTestBeforeCommitHook(eh, null, null);
+
+    var c_cancel: SyncCol = .{};
+    try std.testing.expect(eng.submit.?(eh, 200, &.{
+        .prompt = qwen4.vtable.Span(u32).of(&prompt),
+        .max_tokens = 10,
+        .no_drafts = false,
+        .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+    }, .{ .ctx = @ptrCast(&c_cancel), .event = SyncCol.onEvent }).isOk());
+    c_cancel.mu.lockUncancelable(io);
+    while (!c_cancel.done) c_cancel.cond.waitUncancelable(io, &c_cancel.mu);
+    c_cancel.mu.unlock(io);
+    try std.testing.expectEqual(@as(u32, 1), hook_ctx.fired.load(.acquire));
+    try std.testing.expectEqual(qwen4.engine_entry.Reason.cancelled, c_cancel.reason);
+    try std.testing.expectEqual(@as(u32, 0), c_cancel.stats.rounds);
+    try std.testing.expectEqual(@as(u32, 0), c_cancel.stats.drafted);
+    try std.testing.expectEqual(@as(u32, 0), c_cancel.stats.accepted);
+    try std.testing.expectEqual(@as(usize, 1), c_cancel.len);
+
+    // Clear hook and replay the exact same prompt on the same engine handle.
+    qwen4.engine_entry.setTestBeforeCommitHook(eh, null, null);
+    var c_replay: SyncCol = .{};
+    try std.testing.expect(eng.submit.?(eh, 201, &.{
+        .prompt = qwen4.vtable.Span(u32).of(&prompt),
+        .max_tokens = 10,
+        .no_drafts = false,
+        .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+    }, .{ .ctx = @ptrCast(&c_replay), .event = SyncCol.onEvent }).isOk());
+    c_replay.mu.lockUncancelable(io);
+    while (!c_replay.done) c_replay.cond.waitUncancelable(io, &c_replay.mu);
+    c_replay.mu.unlock(io);
+    try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c_replay.reason);
+    try std.testing.expectEqual(@as(usize, 10), c_replay.len);
+    try std.testing.expect(c_replay.stats.drafted > 0);
+
+    // Fresh session reference on the same model must produce identical tokens bit-for-bit.
+    var fresh_info: qwen4.engine_entry.Info = .{};
+    var fresh_v: qwen4.engine_entry.Verdict = .{};
+    const eh_fresh = eng.open.?(&open_req_1, &fresh_info, &fresh_v) orelse return error.TestUnexpectedResult;
+    defer eng.close.?(eh_fresh);
+    try std.testing.expect(fresh_v.isOk());
+
+    var c_fresh: SyncCol = .{};
+    try std.testing.expect(eng.submit.?(eh_fresh, 301, &.{
+        .prompt = qwen4.vtable.Span(u32).of(&prompt),
+        .max_tokens = 10,
+        .no_drafts = false,
+        .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+    }, .{ .ctx = @ptrCast(&c_fresh), .event = SyncCol.onEvent }).isOk());
+    c_fresh.mu.lockUncancelable(io);
+    while (!c_fresh.done) c_fresh.cond.waitUncancelable(io, &c_fresh.mu);
+    c_fresh.mu.unlock(io);
+    try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c_fresh.reason);
+    try std.testing.expectEqual(@as(usize, 10), c_fresh.len);
+    try std.testing.expect(c_fresh.stats.drafted > 0);
+    try std.testing.expectEqualSlices(u32, c_fresh.toks[0..10], c_replay.toks[0..10]);
+
+    std.debug.print("[qwen4 #34 GPU E2E] PASS: single-stream clamp+log, 16-queue busy cap, immediate queued cancel, mid-verify-commit cancel + fresh-session parity\n", .{});
+}
+
+test "qwen4 HINT8 small-M trunk MoE: M=1 matches encodeMoeM1 & M=2..8,12,13,16 match M=1 at 0 ULP" {
+    const alloc = std.testing.allocator;
+    var ctx = qs.Context.init(alloc) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const cfg: qwen4.config.Config = .{
+        .hidden_size = 2048,
+        .moe_intermediate_size = 512,
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .num_hidden_layers = 40,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .vocab_size = 248320,
+    };
+
+    // 1. Shared predicate boundary + Note 4c (`sh_gu` gated on `joined_shared_gu`).
+    try std.testing.expect(!qwen4.routes.forward_dataflow.isHint8SmallMMoeShape(.hint8, 0, cfg));
+    for (1..17) |m_i| {
+        try std.testing.expect(qwen4.routes.forward_dataflow.isHint8SmallMMoeShape(.hint8, @intCast(m_i), cfg));
+        try std.testing.expect(!qwen4.routes.forward_dataflow.isHint8SmallMMoeShape(.oq4e, @intCast(m_i), cfg));
+    }
+    try std.testing.expect(!qwen4.routes.forward_dataflow.isHint8SmallMMoeShape(.hint8, 17, cfg));
+    {
+        const base_spec: qwen4.routes.forward_dataflow.StepScratchSpec = .{
+            .cfg = cfg,
+            .active_route = .hint8,
+            .regime = .decode_batch,
+            .tokens_in_step = 8,
+            .qsa_nb = 64,
+            .gdn_hv = 32,
+            .gdn_hk = 16,
+            .gdn_dk = 128,
+            .sh_inter = 512,
+            .ple_emb_dim = 0,
+            .ple_k_size = 0,
+            .has_ple = false,
+            .ple_n_heads = 0,
+            .ple_ngram_size = 0,
+            .emit_logits = false,
+            .fast_caps = .{ .joined_shared_gu = true },
+        };
+        const plan_joined = qwen4.routes.forward_dataflow.buildScratchBufferPlan(base_spec);
+        var no_joined = base_spec;
+        no_joined.fast_caps.joined_shared_gu = false;
+        const plan_split = qwen4.routes.forward_dataflow.buildScratchBufferPlan(no_joined);
+        try std.testing.expect(plan_joined.plan.slots[plan_joined.sh_gu].enabled);
+        try std.testing.expect(!plan_split.plan.slots[plan_split.sh_gu].enabled);
+    }
+
+    // 2. Allocate 1 full 35B-geometry HINT8 MoE layer (`H=2048, I=512, E=256, topk=8`) on GPU.
+    var w_arena = try ctx.createArena(1024 * 1024 * 1024);
+    defer w_arena.deinit();
+    var s_arena = try ctx.createArena(64 * 1024 * 1024);
+    defer s_arena.deinit();
+
+    const H: usize = 2048;
+    const INTER: usize = 512;
+    const E: usize = 256;
+    const TOPK: usize = 8;
+    const MAX_M: usize = 16;
+
+    const gu_w = try w_arena.allocTensor(&.{ E, INTER * 2, H }, .int8);
+    const gu_s = try w_arena.allocTensor(&.{ E, H / 256, INTER * 2 }, .float32);
+    const dn_w = try w_arena.allocTensor(&.{ E, H, INTER }, .int8);
+    const dn_s = try w_arena.allocTensor(&.{ E, INTER / 256, H }, .float32);
+    const sgu_w = try w_arena.allocTensor(&.{ INTER * 2, H }, .int8);
+    const sgu_s = try w_arena.allocTensor(&.{ H / 256, INTER * 2 }, .float32);
+    const sdn_w = try w_arena.allocTensor(&.{ H, INTER }, .int8);
+    const sdn_s = try w_arena.allocTensor(&.{ INTER / 256, H }, .float32);
+    const sg_w = try w_arena.allocTensor(&.{ INTER, H }, .int8);
+    const sg_s = try w_arena.allocTensor(&.{ H / 256, INTER }, .float32);
+    const su_w = try w_arena.allocTensor(&.{ INTER, H }, .int8);
+    const su_s = try w_arena.allocTensor(&.{ H / 256, INTER }, .float32);
+    const wr = try w_arena.allocTensor(&.{ H, E }, .bfloat16);
+    const wsg = try w_arena.allocTensor(&.{H}, .bfloat16);
+
+    // Fast deterministic word-wise fill for large INT8 weight buffers (keeps test runtime <2s).
+    const fillI8Fast = struct {
+        fn run(t: qs.Tensor, seed: u64) void {
+            const bytes = t.hostSlice(u8).?;
+            const words: []u64 = @alignCast(std.mem.bytesAsSlice(u64, bytes));
+            var st: u64 = seed;
+            for (words) |*w| {
+                st = st *% 6364136223846793005 +% 1442695040888963407;
+                // Keep signed bytes centered in [-64, +63] via bit-6 sign extension.
+                const raw = st & 0x7f7f7f7f7f7f7f7f;
+                const neg = (raw & 0x4040404040404040) << 1;
+                w.* = raw | neg;
+            }
+        }
+    }.run;
+    const fillF32Scales = struct {
+        fn run(t: qs.Tensor, seed: u64, scale: f32) void {
+            var prng = std.Random.DefaultPrng.init(seed);
+            for (t.hostSlice(f32).?) |*v| v.* = (prng.random().float(f32) * 0.5 + 0.5) * scale;
+        }
+    }.run;
+    const fillBf16Tensor = struct {
+        fn run(t: qs.Tensor, seed: u64, amp: f32) void {
+            var prng = std.Random.DefaultPrng.init(seed);
+            for (t.hostSlice(u16).?) |*v| {
+                const fv: f32 = (prng.random().float(f32) - 0.5) * 2.0 * amp;
+                v.* = @truncate(@as(u32, @bitCast(fv)) >> 16);
+            }
+        }
+    }.run;
+
+    fillI8Fast(gu_w, 0x3801_0001);
+    fillI8Fast(dn_w, 0x3801_0002);
+    fillI8Fast(sgu_w, 0x3801_0003);
+    fillI8Fast(sdn_w, 0x3801_0004);
+    fillI8Fast(sg_w, 0x3801_0005);
+    fillI8Fast(su_w, 0x3801_0006);
+    fillF32Scales(gu_s, 0x3802_0001, 0.004);
+    fillF32Scales(dn_s, 0x3802_0002, 0.004);
+    fillF32Scales(sgu_s, 0x3802_0003, 0.004);
+    fillF32Scales(sdn_s, 0x3802_0004, 0.004);
+    fillF32Scales(sg_s, 0x3802_0005, 0.004);
+    fillF32Scales(su_s, 0x3802_0006, 0.004);
+    fillBf16Tensor(wr, 0x3803_0001, 0.15);
+    fillBf16Tensor(wsg, 0x3803_0002, 0.15);
+
+    const moe_block: qwen4.model_weights.MoeTensorBlock = .{
+        .router = .{ .bf16 = wr },
+        .experts = .{ .hint8 = .{
+            .gu_w = gu_w,
+            .gu_s = gu_s,
+            .dn_w = dn_w,
+            .dn_s = dn_s,
+        } },
+        .shared_gate = .{ .hint8 = .{ .w_q = sg_w, .w_s = sg_s } },
+        .shared_up = .{ .hint8 = .{ .w_q = su_w, .w_s = su_s } },
+        .shared_gate_up = .{ .hint8 = .{ .w_q = sgu_w, .w_s = sgu_s } },
+        .shared_down = .{ .hint8 = .{ .w_q = sdn_w, .w_s = sdn_s } },
+        .shared_expert_gate = .{ .bf16 = wsg },
+    };
+
+    const x_all = try w_arena.allocTensor(&.{ MAX_M, H }, .bfloat16);
+    fillBf16Tensor(x_all, 0x3804_cafe, 0.75);
+    const x_all_u16 = x_all.hostSlice(u16).?;
+
+    // Strict fallback mode: prove ZERO slow fallbacks anywhere across M=1..16!
+    qwen4.routes.forward_dataflow.setFallbackDebugModeForTest(.strict);
+    defer qwen4.routes.forward_dataflow.setFallbackDebugModeForTest(null);
+
+    const runSmallM = struct {
+        fn call(
+            c: *qs.Context,
+            arena: *qs.Arena,
+            moe: *const qwen4.model_weights.MoeTensorBlock,
+            wr_t: qs.Tensor,
+            wsg_t: qs.Tensor,
+            x_src_u16: []const u16,
+            m: usize,
+            out_host: []u16,
+        ) !void {
+            try arena.reset();
+            const m_i32: i32 = @intCast(m);
+            const ta_i32: i32 = @intCast(m * TOPK);
+            const x_in = try arena.allocTensor(&.{ m_i32, H }, .bfloat16);
+            @memcpy(x_in.hostSlice(u16).?, x_src_u16[0 .. m * H]);
+            const br_out = try arena.allocTensor(&.{ m_i32, H }, .bfloat16);
+            const sc: qwen4.routes.forward_dataflow.Hint8SmallMMoeScratch = .{
+                .x_rot_m = try arena.allocTensor(&.{ m_i32, H }, .bfloat16),
+                .r_logits_bf16 = try arena.allocTensor(&.{ m_i32, E }, .bfloat16),
+                .r_inds = try arena.allocTensor(&.{ta_i32}, .uint32),
+                .r_scores = try arena.allocTensor(&.{ta_i32}, .bfloat16),
+                .r_sg = try arena.allocTensor(&.{m_i32}, .bfloat16),
+                .moe_y1 = try arena.allocTensor(&.{ ta_i32, INTER * 2 }, .bfloat16),
+                .moe_mid = try arena.allocTensor(&.{ ta_i32, INTER }, .bfloat16),
+                .sh_gu = try arena.allocTensor(&.{ m_i32, INTER * 2 }, .bfloat16),
+                .sh_g = try arena.allocTensor(&.{ m_i32, INTER }, .bfloat16),
+                .sh_u = try arena.allocTensor(&.{ m_i32, INTER }, .bfloat16),
+                .sh_act = try arena.allocTensor(&.{ m_i32, INTER }, .bfloat16),
+                .sh_down = try arena.allocTensor(&.{ m_i32, H }, .bfloat16),
+                .lin_sc_h = .{
+                    .rot_bf16 = try arena.allocTensor(&.{ m_i32, H }, .bfloat16),
+                    .quant_i8 = try arena.allocTensor(&.{ m_i32, H }, .int8),
+                    .quant_s = try arena.allocTensor(&.{ H / 256, m_i32 }, .float32),
+                },
+                .lin_sc_sh = .{
+                    .rot_bf16 = try arena.allocTensor(&.{ m_i32, INTER }, .bfloat16),
+                    .quant_i8 = try arena.allocTensor(&.{ m_i32, INTER }, .int8),
+                    .quant_s = try arena.allocTensor(&.{ INTER / 256, m_i32 }, .float32),
+                },
+            };
+            var moe_cache: qwen4.linear_dispatch.ActCache = .{};
+            var tel: qwen4.call_telemetry.CallTelemetry = .{};
+            var cb = try c.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            try qwen4.routes.forward_dataflow.encodeHint8SmallMMoe(
+                c.dev,
+                &c.pipelines,
+                &enc,
+                moe,
+                wr_t,
+                wsg_t,
+                x_in,
+                br_out,
+                sc,
+                &moe_cache,
+                &tel,
+            );
+            enc.end();
+            _ = try cb.commitAndWait();
+            try std.testing.expectEqual(@as(u64, 1), tel.get(.moe_router));
+            try std.testing.expectEqual(@as(u64, 1), tel.get(.moe_stage1));
+            try std.testing.expectEqual(@as(u64, 1), tel.get(.moe_stage2));
+            @memcpy(out_host[0 .. m * H], br_out.hostSlice(u16).?);
+        }
+    }.call;
+
+    // 3. Collect M=1 baseline for every row `0..MAX_M-1` AND prove row 0 matches `encodeMoeM1` at 0 ULP!
+    const ref_m1_rows = try alloc.alloc(u16, MAX_M * H);
+    defer alloc.free(ref_m1_rows);
+    for (0..MAX_M) |r| {
+        try runSmallM(&ctx, &s_arena, &moe_block, wr, wsg, x_all_u16[r * H .. (r + 1) * H], 1, ref_m1_rows[r * H .. (r + 1) * H]);
+    }
+    // Sanity: M=1 outputs are finite & non-zero.
+    var any_nz = false;
+    for (ref_m1_rows[0..H]) |bits| {
+        const fv = bf16ToF32(bits);
+        try std.testing.expect(std.math.isFinite(fv));
+        if (@abs(fv) > 1e-4) any_nz = true;
+    }
+    try std.testing.expect(any_nz);
+
+    // Compare `encodeHint8SmallMMoe(M=1)` against `encodeMoeM1(M=1)` (existing W8A16 decode reference): 0 ULP!
+    {
+        try s_arena.reset();
+        const x1 = try s_arena.allocTensor(&.{ 1, H }, .bfloat16);
+        @memcpy(x1.hostSlice(u16).?, x_all_u16[0..H]);
+        const out_m1 = try s_arena.allocTensor(&.{ 1, H }, .bfloat16);
+        const lin_sc_m1: qwen4.linear_dispatch.LinearScratch = .{
+            .rot_bf16 = try s_arena.allocTensor(&.{ 1, H }, .bfloat16),
+            .quant_i8 = try s_arena.allocTensor(&.{ 1, H }, .int8),
+            .quant_s = try s_arena.allocTensor(&.{ H / 256, 1 }, .float32),
+        };
+        const dummy_weights: qwen4.model_weights.LoadedQwen4Weights = undefined;
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        try qwen4.routes.forward_dataflow.encodeMoeM1(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            &s_arena,
+            &dummy_weights,
+            &moe_block,
+            cfg,
+            .hint8,
+            x1,
+            out_m1,
+            lin_sc_m1,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+        try std.testing.expectEqualSlices(u16, out_m1.hostSlice(u16).?, ref_m1_rows[0..H]);
+    }
+
+    // 4. Block-level M=2..8, 12, 13, 16 vs M=1 0-ULP proof across the ENTIRE 5-wave chain
+    // (including 12 + (M-12) chunked W8A16 shared GEMV at M=13, 16 matching plugin max_m=16)!
+    const got_buf = try alloc.alloc(u16, MAX_M * H);
+    defer alloc.free(got_buf);
+    for ([_]usize{ 2, 3, 4, 5, 6, 7, 8, 12, 13, 16 }) |m| {
+        try runSmallM(&ctx, &s_arena, &moe_block, wr, wsg, x_all_u16[0 .. m * H], m, got_buf[0 .. m * H]);
+        for (0..m) |r| {
+            try std.testing.expectEqualSlices(
+                u16,
+                ref_m1_rows[r * H .. (r + 1) * H],
+                got_buf[r * H .. (r + 1) * H],
+            );
+        }
+    }
+    std.debug.print("[qwen4 HINT8 small-M MoE] PASS: M=1 == encodeMoeM1 (0 ULP), M=2..8,12,13,16 == M=1 (0 ULP across all rows)\n", .{});
 }

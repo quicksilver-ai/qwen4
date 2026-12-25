@@ -27,6 +27,7 @@ const qwen4_model_kernel_units = [_][]const u8{
     "groups/qwen4_model/kernels/hint8_moe_decode.qkh.hpp",
     "groups/qwen4_model/kernels/spec_commit_gather.qkh.hpp",
     "groups/qwen4_model/kernels/qsa_pool_k_prep.qkh.hpp",
+    "groups/qwen4_model/kernels/rope_inv_freq_f32.qkh.hpp",
 };
 
 pub fn build(b: *std.Build) void {
@@ -116,6 +117,11 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{.{ .name = "plugin_boundary", .module = abi_pb_mod }},
+    });
+    const engine_lifecycle_mod = b.createModule(.{
+        .root_source_file = qs_abi_dep.path("packages/qslifecycle/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
     });
 
     const turbonax_dep = b.dependency("turbonax", .{
@@ -265,6 +271,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickdraft", .module = quickdraft_mod },
+            .{ .name = "qslifecycle", .module = engine_lifecycle_mod },
             .{ .name = "quickengine_abi", .module = quickengine_abi_mod },
             .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
             .{ .name = "turbonax_dense_int8", .module = turbonax_dense_int8_mod },
@@ -578,9 +585,28 @@ pub fn build(b: *std.Build) void {
     run_oq4e_decode.setCwd(b.path("."));
     gpu_step.dependOn(&run_oq4e_decode.step);
 
+    // Stock's bits for the oQ4e GDN, full attention, and LM head decode blocks (1..16 rows).
+    const oq4e_gdn_attn_lm_test = b.addTest(.{
+        .name = "qwen4-gpu-oq4e-gdn-attn-lm-reference-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_oq4e_gdn_attn_lm_reference_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_oq4e_gdn_attn_lm = b.addRunArtifact(oq4e_gdn_attn_lm_test);
+    run_oq4e_gdn_attn_lm.setCwd(b.path("."));
+    gpu_step.dependOn(&run_oq4e_gdn_attn_lm.step);
+
     const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
-    gpu_compile_step.dependOn(&gpu_parity_test.step);
-    gpu_compile_step.dependOn(&oq4e_decode_test.step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(gpu_parity_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_decode_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_gdn_attn_lm_test, .{}).step);
 
     // ── Standalone Paired ABBA Microbenchmark: QsaPoolKPrepCore vs 6-op chain ─
     const pool_k_bench_exe = b.addExecutable(.{

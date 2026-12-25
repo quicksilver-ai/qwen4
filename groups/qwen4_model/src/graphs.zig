@@ -3568,6 +3568,117 @@ pub const graph_qwen4_qsa_pool_k_prep_bf16: tree.Graph = .{
     },
 };
 
+// ── 17. Load-Time MLX-Exact FP32 RoPE Inverse Frequencies (`RopeInvFreqF32Core`)
+
+pub const node_rope_inv_freq_f32_loader: tree.KernelNode = tree.KernelNode.init(
+    "rope_inv_freq_f32_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{},
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "RopeInvFreqF32Loader",
+        .cpp_header = "qwen4_model/rope_inv_freq_f32.qkh.hpp",
+    },
+    makeRefFn("rope_inv_freq_f32_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_rope_inv_freq_f32_store: tree.KernelNode = tree.KernelNode.init(
+    "rope_inv_freq_f32_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "out_f32", .spec = .{ .buffer_wo = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "RopeInvFreqF32Store",
+        .cpp_header = "qwen4_model/rope_inv_freq_f32.qkh.hpp",
+    },
+    makeRefFn("rope_inv_freq_f32_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const ROPE_INV_FREQ_F32_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "half_dim", .spec = .scalar_u32, .required = true },
+    .{ .name = "theta_bits", .spec = .scalar_u32, .required = true },
+};
+
+pub const graph_qwen4_rope_inv_freq_f32: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_rope_inv_freq_f32",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &ROPE_INV_FREQ_F32_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "RopeInvFreqF32Core",
+                .cpp_header = "qwen4_model/rope_inv_freq_f32.qkh.hpp",
+            },
+            CONSTRAINTS_8,
+            0,
+            makeRefFn("rope_inv_freq_f32_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_rope_inv_freq_f32_loader, .store = &node_rope_inv_freq_f32_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
 // ── Derived Host ABI Params Structs ──────────────────────────────────────────
 
 pub const Dflash2DynConvParams = params.HostParamsType(graph_qwen4_dflash2_dyn_conv_stage0.single);
@@ -3595,6 +3706,7 @@ pub const Hint8MoeDecodeS2Params = params.HostParamsType(graph_qwen4_hint8_moe_d
 pub const RowGatherBf16Params = params.HostParamsType(graph_qwen4_row_gather_bf16.single);
 pub const KvPathGatherAppendParams = params.HostParamsType(graph_qwen4_kv_path_gather_append_bf16.single);
 pub const QsaPoolKPrepParams = params.HostParamsType(graph_qwen4_qsa_pool_k_prep_bf16.single);
+pub const RopeInvFreqF32Params = params.HostParamsType(graph_qwen4_rope_inv_freq_f32.single);
 
 // ── Complete Graph Catalog (36 Composable Qwen4-Model Graphs) ────────────────
 
@@ -3638,6 +3750,7 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_row_gather_bf16 },
     .{ .graph = graph_qwen4_kv_path_gather_append_bf16 },
     .{ .graph = graph_qwen4_qsa_pool_k_prep_bf16, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qwen4_rope_inv_freq_f32, .math_mode = "precise" },
 };
 
 comptime {
@@ -3669,4 +3782,5 @@ comptime {
     if (@sizeOf(RowGatherBf16Params) != 8) @compileError("RowGatherBf16Params must be 2 u32 words (8 bytes)");
     if (@sizeOf(KvPathGatherAppendParams) != 28) @compileError("KvPathGatherAppendParams must be 7 u32 words (28 bytes)");
     if (@sizeOf(QsaPoolKPrepParams) != 28) @compileError("QsaPoolKPrepParams must be 7 u32 words (28 bytes)");
+    if (@sizeOf(RopeInvFreqF32Params) != 8) @compileError("RopeInvFreqF32Params must be 2 u32 words (8 bytes)");
 }
