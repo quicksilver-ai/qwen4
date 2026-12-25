@@ -1290,6 +1290,9 @@ pub const Qwen4EngineRuntime = struct {
         vtable_mod.setSlotDFlash2TapEnabled(self.model_handle, slot, use_spec);
 
         // Chunked prefill
+        // Note (N1): `ple_before` snapshots process-wide atomic counters on `PleRowCache`;
+        // the resulting `ple_hits`/`ple_misses` deltas are exact per request while
+        // `Qwen4EngineRuntime` serializes requests (`max_concurrent = 1`).
         const ple_before = vtable_mod.pleCacheStats(self.model_handle);
         var logged_ple_summary = false;
         const t0 = nowNs();

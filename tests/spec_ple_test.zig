@@ -733,4 +733,23 @@ test "ple_storage: PleDiskTable serves two concurrent requests safely with PleRo
     try testing.expect(st.misses > 0);
     try testing.expect(st.evictions > 0);
     try testing.expect(st.allocated_bytes <= 8192);
+
+    // R1: createWithPlan fails closed at runtime on mismatched cache plan (wrong head_dim or oversized capacity),
+    // and gatherLinear/gatherWindows fail closed with PleRowWidthMismatch if caller width != table width.
+    const bad_plan_width = try ple_storage.PleRowCache.planForTable(.bf16, 128, total_rows, @as(u64, total_rows) * 128, 1);
+    try testing.expectError(
+        error.PleCachePlanMismatch,
+        ple_storage.PleDiskTable.createWithPlan(a, &idx, "model.layers.1", 2, bad_plan_width),
+    );
+    var bad_plan_rows = try ple_storage.PleRowCache.planForTable(.bf16, dim * 2, total_rows, @as(u64, total_rows) * dim * 2, 1);
+    bad_plan_rows.total_capacity = total_rows + 1;
+    try testing.expectError(
+        error.PleCachePlanMismatch,
+        ple_storage.PleDiskTable.createWithPlan(a, &idx, "model.layers.1", 2, bad_plan_rows),
+    );
+    var bad_out: [64 * 4]u16 = undefined;
+    const one_tok = [_]u32{42};
+    try testing.expectError(error.PleRowWidthMismatch, pd_shared.gatherLinear(&nh, prev, &one_tok, 64, &bad_out));
+    const one_win = [_]u32{ 42, eos, eos };
+    try testing.expectError(error.PleRowWidthMismatch, pd_shared.gatherWindows(&nh, &one_win, 1, 64, &bad_out));
 }

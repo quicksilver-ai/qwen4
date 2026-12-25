@@ -77,13 +77,30 @@ pub fn resolvePleMode(requested: ?PleMode, active_route: route.ActiveRoute) Reso
 pub const PleReadError = error{
     PleDiskReadFailed,
     PleRowOutOfBounds,
+    PleRowWidthMismatch,
 };
 
 pub const PleDiskOpenError = mw.LoadTensorError || error{
     MissingPleTable,
     OutOfMemory,
     PleWorkerSpawnFailed,
+    PleCachePlanMismatch,
+    PleRowWidthMismatch,
 };
+
+/// Single-owner decoded BF16 row width (elements per row) for every supported PLE table format.
+/// Shared by `decodePleRowBf16`, `PleRowCache.planForTable`, `PleDiskTable.createWithPlan`, and `planOpen`.
+pub fn rowWidthForFormat(format: mw.WrappedPleFormat, row_bytes: u64) error{PleRowWidthMismatch}!usize {
+    return switch (format) {
+        .bf16 => blk: {
+            if (row_bytes == 0 or (row_bytes & 1) != 0) return error.PleRowWidthMismatch;
+            break :blk @intCast(row_bytes / 2);
+        },
+        .hint4l_g16 => if (row_bytes == 72) 128 else error.PleRowWidthMismatch,
+        .hint4xl_g16_m8 => if (row_bytes == 76) 128 else error.PleRowWidthMismatch,
+        .q4_g32 => if (row_bytes == 80) 128 else error.PleRowWidthMismatch,
+    };
+}
 
 /// Single file-access seam for on-demand PLE shard reads (isolated here so `#44` can swap
 /// file opening in one place). Opens each referenced shard read-only (`O_RDONLY | O_CLOEXEC`)
@@ -165,13 +182,15 @@ pub fn decodePleRowBf16(
     const dim = out_bf16.len;
     switch (format) {
         .bf16 => {
-            if (raw_w.len < dim * 2) return error.PleDiskReadFailed;
+            const expected_dim = try rowWidthForFormat(.bf16, raw_w.len);
+            if (dim != expected_dim) return error.PleRowWidthMismatch;
             for (0..dim) |i| {
                 out_bf16[i] = std.mem.readInt(u16, raw_w[i * 2 ..][0..2], .little);
             }
         },
         .hint4l_g16 => {
-            if (raw_w.len < 72 or dim > 128) return error.PleDiskReadFailed;
+            const expected_dim = try rowWidthForFormat(.hint4l_g16, raw_w.len);
+            if (dim != expected_dim) return error.PleRowWidthMismatch;
             const sel_word = std.mem.readInt(u32, raw_w[64..68], .little);
             const sc: f32 = @bitCast(std.mem.readInt(u32, raw_w[68..72], .little));
             for (0..dim) |i| {
@@ -184,7 +203,8 @@ pub fn decodePleRowBf16(
             }
         },
         .hint4xl_g16_m8 => {
-            if (raw_w.len < 76 or dim > 128) return error.PleDiskReadFailed;
+            const expected_dim = try rowWidthForFormat(.hint4xl_g16_m8, raw_w.len);
+            if (dim != expected_dim) return error.PleRowWidthMismatch;
             const sc: f32 = @bitCast(std.mem.readInt(u32, raw_w[72..76], .little));
             for (0..dim) |i| {
                 const g: usize = i >> 4;
@@ -196,7 +216,9 @@ pub fn decodePleRowBf16(
             }
         },
         .q4_g32 => {
-            if (raw_w.len < 64 or dim > 128) return error.PleDiskReadFailed;
+            const expected_dim = try rowWidthForFormat(.q4_g32, 80);
+            if (raw_w.len < 64) return error.PleDiskReadFailed;
+            if (dim != expected_dim) return error.PleRowWidthMismatch;
             const sb_need: usize = @as(usize, q4_g_cols) * 2;
             if ((q4_g_cols != 4 and q4_g_cols != 2) or raw_s.len < sb_need or raw_b.len < sb_need) {
                 return error.PleDiskReadFailed;
@@ -247,6 +269,7 @@ pub const PleRowCache = struct {
     const EMPTY_SLOT: u32 = std.math.maxInt(u32);
 
     pub const Plan = struct {
+        head_dim: usize = 0,
         num_shards: usize = 0,
         cap_per_shard: usize = 0,
         ht_len_per_shard: usize = 0,
@@ -353,8 +376,9 @@ pub const PleRowCache = struct {
                 hi = mid - 1;
             }
         }
-        if (best_cap == 0) return .{};
+        if (best_cap == 0) return .{ .head_dim = head_dim };
         return .{
+            .head_dim = head_dim,
             .num_shards = chosen_shards,
             .cap_per_shard = best_cap,
             .ht_len_per_shard = best_ht,
@@ -365,6 +389,22 @@ pub const PleRowCache = struct {
 
     pub fn planForMb(requested_mb: u32, table_raw_bytes: u64, total_rows: u64, head_dim: usize) Plan {
         return planForBytes(effectiveBudgetBytes(requested_mb, table_raw_bytes), total_rows, head_dim);
+    }
+
+    /// Single-owner cache planner for a checkpoint PLE table: derives row width from
+    /// `rowWidthForFormat(format, row_bytes)`, caps `requested_mb` to `raw_bytes`, and returns
+    /// the exact `Plan` carried by `OpenPlan` and consumed by `PleDiskTable.createWithPlan`.
+    pub fn planForTable(
+        format: mw.WrappedPleFormat,
+        row_bytes: u64,
+        total_rows: u64,
+        raw_bytes: u64,
+        requested_mb: u32,
+    ) error{PleRowWidthMismatch}!Plan {
+        const width = try rowWidthForFormat(format, row_bytes);
+        var p = planForBytes(effectiveBudgetBytes(requested_mb, raw_bytes), total_rows, width);
+        p.head_dim = width;
+        return p;
     }
 
     pub fn init(allocator: std.mem.Allocator, plan: Plan, head_dim: usize) error{OutOfMemory}!?PleRowCache {
@@ -618,18 +658,19 @@ pub const PleDiskTable = struct {
     err_code: std.atomic.Value(u8) = .init(0),
 
     /// Heap-allocates and initializes a `PleDiskTable` at a stable address with no in-process
-    /// row cache (`cache_budget_bytes = 0`).
+    /// row cache (`Plan{}`).
     pub fn create(
         allocator: std.mem.Allocator,
         idx: *const ckpt.CheckpointIndex,
         layer_base: []const u8,
         max_workers_opt: ?usize,
     ) PleDiskOpenError!*PleDiskTable {
-        return createWithCacheBytes(allocator, idx, layer_base, max_workers_opt, 0);
+        return createWithPlan(allocator, idx, layer_base, max_workers_opt, .{});
     }
 
-    /// Heap-allocates and initializes a `PleDiskTable` at a stable address with a fixed-at-load
-    /// `PleRowCache` bounded strictly to `<= cache_budget_bytes` (0 disables the in-process cache).
+    /// Convenience constructor for tests specifying an exact byte ceiling (`0` disables cache).
+    /// Computes the plan once via `rowWidthForFormat` + `PleRowCache.planForBytes` and delegates
+    /// to `createWithPlan`.
     pub fn createWithCacheBytes(
         allocator: std.mem.Allocator,
         idx: *const ckpt.CheckpointIndex,
@@ -639,11 +680,49 @@ pub const PleDiskTable = struct {
     ) PleDiskOpenError!*PleDiskTable {
         var layout = (try mw.collectPleDiskLayout(allocator, idx, layer_base)) orelse return error.MissingPleTable;
         defer layout.deinit();
-
-        const inferred_head_dim: usize = if (layout.format == .bf16) @intCast(layout.row_bytes / 2) else 128;
+        const width = try rowWidthForFormat(layout.format, layout.row_bytes);
         const table_raw_bytes: u64 = layout.total_rows * layout.row_bytes;
         const capped_budget: u64 = @min(cache_budget_bytes, table_raw_bytes);
-        const cache_plan = PleRowCache.planForBytes(capped_budget, layout.total_rows, inferred_head_dim);
+        var plan = PleRowCache.planForBytes(capped_budget, layout.total_rows, width);
+        plan.head_dim = width;
+        return createWithPlan(allocator, idx, layer_base, max_workers_opt, plan);
+    }
+
+    /// Single-owner constructor consuming the `PleRowCache.Plan` computed by `planOpen`
+    /// (`PleRowCache.planForTable`). Validates `plan` against the on-disk layout at runtime
+    /// and fails closed with `error.PleCachePlanMismatch` on any discrepancy.
+    pub fn createWithPlan(
+        allocator: std.mem.Allocator,
+        idx: *const ckpt.CheckpointIndex,
+        layer_base: []const u8,
+        max_workers_opt: ?usize,
+        plan: PleRowCache.Plan,
+    ) PleDiskOpenError!*PleDiskTable {
+        var layout = (try mw.collectPleDiskLayout(allocator, idx, layer_base)) orelse return error.MissingPleTable;
+        defer layout.deinit();
+
+        const layout_head_dim = try rowWidthForFormat(layout.format, layout.row_bytes);
+        const layout_raw_bytes: u64 = layout.total_rows * layout.row_bytes;
+        if (plan.head_dim != 0 and plan.head_dim != layout_head_dim) return error.PleCachePlanMismatch;
+        if (plan.total_capacity > 0) {
+            if (plan.head_dim != layout_head_dim) return error.PleCachePlanMismatch;
+            if (plan.num_shards == 0 or !std.math.isPowerOfTwo(plan.num_shards) or plan.cap_per_shard == 0) {
+                return error.PleCachePlanMismatch;
+            }
+            const prod = std.math.mul(usize, plan.num_shards, plan.cap_per_shard) catch return error.PleCachePlanMismatch;
+            if (prod != plan.total_capacity or plan.total_capacity > layout.total_rows) {
+                return error.PleCachePlanMismatch;
+            }
+            if (plan.ht_len_per_shard < plan.cap_per_shard * 2 or !std.math.isPowerOfTwo(plan.ht_len_per_shard)) {
+                return error.PleCachePlanMismatch;
+            }
+            const expected_bytes = PleRowCache.totalBytesFor(plan.num_shards, plan.cap_per_shard, plan.ht_len_per_shard, layout_head_dim);
+            if (plan.allocated_bytes != expected_bytes or plan.allocated_bytes > layout_raw_bytes) {
+                return error.PleCachePlanMismatch;
+            }
+        } else if (plan.allocated_bytes != 0 or plan.num_shards != 0 or plan.cap_per_shard != 0) {
+            return error.PleCachePlanMismatch;
+        }
 
         // Deduplicate ONLY the shard files referenced by PLE tensors so we don't open unrelated shards.
         var path_list: std.ArrayList([]const u8) = .empty;
@@ -695,7 +774,7 @@ pub const PleDiskTable = struct {
         var store = try PleFileStore.open(allocator, path_list.items);
         errdefer store.close();
 
-        var row_cache = try PleRowCache.init(allocator, cache_plan, inferred_head_dim);
+        var row_cache = try PleRowCache.init(allocator, plan, layout_head_dim);
         errdefer if (row_cache) |*rc| rc.deinit(allocator);
 
         const self = try allocator.create(PleDiskTable);
@@ -711,7 +790,7 @@ pub const PleDiskTable = struct {
             .format = layout.format,
             .row_bytes = layout.row_bytes,
             .total_rows = layout.total_rows,
-            .head_dim = inferred_head_dim,
+            .head_dim = layout_head_dim,
             .shards = entries,
             .num_workers = 0,
         };
@@ -812,17 +891,18 @@ pub const PleDiskTable = struct {
     }
 
     fn readAndDecodeRow(self: *PleDiskTable, row_id_i64: i64, out_bf16: []u16) PleReadError!void {
+        if (out_bf16.len != self.head_dim) return error.PleRowWidthMismatch;
         if (row_id_i64 < 0) return error.PleRowOutOfBounds;
         const row_id: u64 = @intCast(row_id_i64);
         if (row_id >= self.total_rows) return error.PleRowOutOfBounds;
 
         if (self.cache) |*c| {
-            if (out_bf16.len == c.head_dim and c.get(row_id, out_bf16)) return;
+            if (c.get(row_id, out_bf16)) return;
         }
         // Failed reads exit via `try` before `put`, so broken I/O never enters the cache.
         try self.readAndDecodeRowUncached(row_id, out_bf16);
         if (self.cache) |*c| {
-            if (out_bf16.len == c.head_dim) c.put(row_id, out_bf16);
+            c.put(row_id, out_bf16);
         }
     }
 
@@ -830,6 +910,7 @@ pub const PleDiskTable = struct {
         const code: u8 = switch (err) {
             error.PleDiskReadFailed => 1,
             error.PleRowOutOfBounds => 2,
+            error.PleRowWidthMismatch => 3,
         };
         _ = self.err_code.cmpxchgStrong(0, code, .acq_rel, .acquire);
     }
@@ -847,6 +928,7 @@ pub const PleDiskTable = struct {
             0 => {},
             1 => error.PleDiskReadFailed,
             2 => error.PleRowOutOfBounds,
+            3 => error.PleRowWidthMismatch,
             else => error.PleDiskReadFailed,
         };
     }
@@ -929,6 +1011,7 @@ pub const PleDiskTable = struct {
     }
 
     fn runJobSync(self: *PleDiskTable, job: ActiveJob) PleReadError!void {
+        if (job.head_dim != self.head_dim) return error.PleRowWidthMismatch;
         const total_items = job.m * @as(usize, job.nh.n_heads);
         if (total_items == 0) return;
         const need_u16 = total_items * job.head_dim;
@@ -1040,6 +1123,12 @@ pub const PleDiskTable = struct {
         self.next_item.store(0, .monotonic);
         self.err_code.store(0, .release);
 
+        if (head_dim != self.head_dim) {
+            self.recordErr(error.PleRowWidthMismatch);
+            self.active_workers = 0;
+            self.mu.unlock(io);
+            return;
+        }
         if (total_items == 0) {
             self.active_workers = 0;
             self.mu.unlock(io);
@@ -1064,20 +1153,24 @@ pub const PleDiskTable = struct {
     }
 
     /// Waits for any in-flight `submitGatherLinearAsync` job to finish and propagates any
-    /// `PleReadError` (`error.PleDiskReadFailed` / `error.PleRowOutOfBounds`) fail-closed,
-    /// clearing the consumed error state so subsequent requests recover cleanly.
+    /// `PleReadError` (`error.PleDiskReadFailed` / `error.PleRowOutOfBounds` / `error.PleRowWidthMismatch`)
+    /// fail-closed, clearing the consumed error state so subsequent requests recover cleanly.
+    /// Invariant (R2): only the owner of an in-flight async job (`async_pending == true`) waits
+    /// and consumes `err_code`; calls with no async job pending return ok without touching `err_code`.
     pub fn waitGatherAsync(self: *PleDiskTable) PleReadError!void {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
+        if (!self.async_pending) {
+            self.mu.unlock(io);
+            return;
+        }
         while (self.active_workers > 0) {
             self.done_cond.waitUncancelable(io, &self.mu);
         }
         const res = self.takeErr();
-        if (self.async_pending) {
-            self.async_pending = false;
-            self.pool_busy = false;
-            self.done_cond.broadcast(io);
-        }
+        self.async_pending = false;
+        self.pool_busy = false;
+        self.done_cond.broadcast(io);
         self.mu.unlock(io);
         return res;
     }
@@ -1145,3 +1238,20 @@ pub const PleHistoryTracker = struct {
         self.seq_len += 1;
     }
 };
+
+test "ple_storage: R2 waitGatherAsync with no async job pending leaves err_code intact" {
+    var pd: PleDiskTable = .{
+        .allocator = std.testing.allocator,
+        .store = .{ .allocator = std.testing.allocator, .fds = &.{} },
+        .format = .bf16,
+        .row_bytes = 256,
+        .total_rows = 16,
+        .head_dim = 128,
+        .shards = &.{},
+    };
+    pd.recordErr(error.PleDiskReadFailed);
+    // No async job was submitted (`async_pending == false`): waitGatherAsync must return ok
+    // and must NOT clear `err_code` belonging to a concurrent owner.
+    try pd.waitGatherAsync();
+    try std.testing.expectError(error.PleDiskReadFailed, pd.loadErr());
+}

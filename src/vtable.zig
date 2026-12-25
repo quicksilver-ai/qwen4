@@ -188,6 +188,8 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.MissingPleTable => withDetail(.unsupported, "qwen4 config has PLE layers but no PLE table was found", detail),
         error.UnexpectedPleTensors => withDetail(.unsupported, "qwen4 checkpoint has PLE tensors but config has no ple_layer_ids", detail),
         error.InvalidPleHashOverride => withDetail(.unsupported, "qwen4 PLE hash override tensor has invalid dtype or length", detail),
+        error.PleRowWidthMismatch => withDetail(.unsupported, "qwen4 PLE gather row width does not match PLE table row width", detail),
+        error.PleCachePlanMismatch => withDetail(.failed, "qwen4 PLE row cache plan does not match on-disk PLE table layout", detail),
         error.UnsupportedSafetensorsDType => withDetail(.unsupported, "qwen4 checkpoint contains an unsupported safetensors dtype", detail),
         error.InvalidDimensions => withDetail(.unsupported, "qwen4 checkpoint tensor dimensions do not match config", detail),
         error.UnsupportedLinearLayout => withDetail(.unsupported, "qwen4 checkpoint linear layout is unsupported on this device", detail),
@@ -273,7 +275,7 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
             return verdictFromOpenError(err, &refusal);
         };
         defer plan.deinit();
-        bytes.* = plan.total_gpu_bytes;
+        bytes.* = plan.total_load_bytes;
         return Verdict.ok;
     }
 
@@ -381,6 +383,14 @@ pub fn allocatedGpuArenaBytesForTest(model: *anyopaque) ?u64 {
     const h: *Handle = @ptrCast(@alignCast(model));
     const g = h.gpu orelse return null;
     return g.allocatedGpuArenaBytes();
+}
+
+/// Test-only helper returning total load-time bytes (GPU arenas + fixed host `PleRowCache`),
+/// matching `cLoadBytes` byte-for-byte.
+pub fn allocatedLoadBytesForTest(model: *anyopaque) ?u64 {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const g = h.gpu orelse return null;
+    return g.allocatedLoadBytes();
 }
 
 pub fn internalMaxDraftTokens(model: *anyopaque) u32 {

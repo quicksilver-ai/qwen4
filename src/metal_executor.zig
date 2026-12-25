@@ -706,7 +706,7 @@ pub const MetalExecutor = struct {
         ple_total_rows: u64 = 0,
         ple_raw_bytes: u64 = 0,
         ple_cache_mb: u32 = 0,
-        ple_cache_budget_bytes: u64 = 0,
+        ple_cache_plan: ple_storage.PleRowCache.Plan = .{},
         ple_cache_bytes: u64 = 0,
         weights_arena_bytes: u64,
         gdn_hv: u32,
@@ -737,6 +737,8 @@ pub const MetalExecutor = struct {
         drafter_standalone_scratch_bytes: u64,
         drafter_chained_scratch_bytes: u64,
         total_gpu_bytes: u64,
+        /// Total load-time memory including GPU arenas AND fixed-at-load host PLE row cache (`cLoadBytes` / `memory_budget`).
+        total_load_bytes: u64,
 
         pub fn deinit(self: *OpenPlan) void {
             if (self.ext_ple_dir) |d| self.allocator.free(d);
@@ -935,13 +937,6 @@ pub const MetalExecutor = struct {
                 }
             }
         }
-        const effective_ple_cache_mb: u32 = if (resolved_ple_mode == .cached and resolved_cfg.has_ple and has_ple_table)
-            (ple_cache_mb_opt orelse ple_storage.DEFAULT_PLE_CACHE_MB)
-        else
-            0;
-        const ple_cache_head_dim: usize = if (ple_format == .bf16) @intCast(@max(ple_row_bytes / 2, 1)) else 128;
-        const ple_cache_budget_bytes: u64 = ple_storage.PleRowCache.effectiveBudgetBytes(effective_ple_cache_mb, ple_raw_bytes);
-        const ple_cache_bytes: u64 = ple_storage.PleRowCache.planForBytes(ple_cache_budget_bytes, ple_total_rows, ple_cache_head_dim).allocated_bytes;
         if (resolved_cfg.has_ple and !has_ple_table) {
             model_weights.Refusal.setOpt(refusal_out, "config has PLE layers (ple_layer_idx={d}) but no PLE ngram embedding table was found", .{resolved_cfg.ple_layer_idx orelse 1});
             return error.MissingPleTable;
@@ -991,6 +986,37 @@ pub const MetalExecutor = struct {
         }
 
         const budget = kv_cache.estimateSlotBudget(resolved_cfg, context_window);
+
+        // Single-owner PLE gather width check and cache plan (R1): derive table row width from
+        // `ple_storage.rowWidthForFormat`, fail closed if `ple_emb_dim / ple_n_heads` disagrees,
+        // and compute `ple_cache_plan` once for `OpenPlan` + `PleDiskTable.createWithPlan`.
+        const effective_ple_cache_mb: u32 = if (resolved_ple_mode == .cached and resolved_cfg.has_ple and has_ple_table)
+            (ple_cache_mb_opt orelse ple_storage.DEFAULT_PLE_CACHE_MB)
+        else
+            0;
+        var ple_cache_plan: ple_storage.PleRowCache.Plan = .{};
+        if (resolved_cfg.has_ple and has_ple_table) {
+            const table_head_dim = ple_storage.rowWidthForFormat(ple_format, ple_row_bytes) catch {
+                model_weights.Refusal.setOpt(refusal_out, "PLE table format '{s}' has unsupported row_bytes={d}", .{ @tagName(ple_format), ple_row_bytes });
+                return error.PleRowWidthMismatch;
+            };
+            if (ple_n_heads == 0 or (ple_emb_dim % ple_n_heads) != 0 or (ple_emb_dim / ple_n_heads) != table_head_dim) {
+                model_weights.Refusal.setOpt(
+                    refusal_out,
+                    "PLE gather width ({d}/{d}) does not match PLE table row width ({d})",
+                    .{ ple_emb_dim, ple_n_heads, table_head_dim },
+                );
+                return error.PleRowWidthMismatch;
+            }
+            ple_cache_plan = try ple_storage.PleRowCache.planForTable(
+                ple_format,
+                ple_row_bytes,
+                ple_total_rows,
+                ple_raw_bytes,
+                effective_ple_cache_mb,
+            );
+        }
+        const ple_cache_bytes: u64 = ple_cache_plan.allocated_bytes;
         const kv_cap: u32 = @max(context_window, resolved_chunk);
         const qsa_blk_sz: u32 = @max(resolved_cfg.qsa.compress_ratio, 1);
         const qsa_hd: u32 = @max(resolved_cfg.qsa.head_dim, 128);
@@ -1190,13 +1216,14 @@ pub const MetalExecutor = struct {
             if (scratch_bytes < needed_scratch) return error.ArenaOutOfMemory;
         }
 
-        // 8. Total memory budget check INCLUDING drafter BEFORE allocating or reading any weights (P09, P10).
+        // 8. Total memory budget check INCLUDING drafter and fixed-at-load PLE cache BEFORE allocating or reading any weights (P09, P10, R3).
         const total_gpu_bytes: u64 = w_arena_bytes + ple_arena_bytes + total_state_bytes + scratch_bytes + df2_arena_bytes;
-        if (memory_budget_bytes > 0 and total_gpu_bytes > memory_budget_bytes) {
+        const total_load_bytes: u64 = total_gpu_bytes + ple_cache_bytes;
+        if (memory_budget_bytes > 0 and total_load_bytes > memory_budget_bytes) {
             model_weights.Refusal.setOpt(
                 refusal_out,
-                "memory budget exceeded for ctx={d} chunk={d}: needed={d} (weights={d} ple={d} state={d} scratch={d} drafter={d}) > budget={d}",
-                .{ context_window, resolved_chunk, total_gpu_bytes, w_arena_bytes, ple_arena_bytes, total_state_bytes, scratch_bytes, df2_arena_bytes, memory_budget_bytes },
+                "memory budget exceeded for ctx={d} chunk={d}: needed={d} (weights={d} ple={d} ple_cache={d} state={d} scratch={d} drafter={d}) > budget={d}",
+                .{ context_window, resolved_chunk, total_load_bytes, w_arena_bytes, ple_arena_bytes, ple_cache_bytes, total_state_bytes, scratch_bytes, df2_arena_bytes, memory_budget_bytes },
             );
             return error.MemoryBudgetExceeded;
         }
@@ -1216,7 +1243,7 @@ pub const MetalExecutor = struct {
             .ple_total_rows = ple_total_rows,
             .ple_raw_bytes = ple_raw_bytes,
             .ple_cache_mb = effective_ple_cache_mb,
-            .ple_cache_budget_bytes = ple_cache_budget_bytes,
+            .ple_cache_plan = ple_cache_plan,
             .ple_cache_bytes = ple_cache_bytes,
             .weights_arena_bytes = w_arena_bytes,
             .gdn_hv = gdn_hv,
@@ -1247,6 +1274,7 @@ pub const MetalExecutor = struct {
             .drafter_standalone_scratch_bytes = drafter_standalone_scratch,
             .drafter_chained_scratch_bytes = drafter_chained_scratch,
             .total_gpu_bytes = total_gpu_bytes,
+            .total_load_bytes = total_load_bytes,
         };
     }
 
@@ -1510,13 +1538,13 @@ pub const MetalExecutor = struct {
                 defer ext_idx.deinit();
                 const epfx = open_plan.ext_ple_prefix orelse weights.prefix;
                 const lbase = std.fmt.bufPrint(&lb_ple, "{s}.layers.{d}", .{ epfx, ple_li }) catch return error.MissingPleTable;
-                ple_disk_opt = try ple_storage.PleDiskTable.createWithCacheBytes(allocator, &ext_idx, lbase, null, open_plan.ple_cache_budget_bytes);
+                ple_disk_opt = try ple_storage.PleDiskTable.createWithPlan(allocator, &ext_idx, lbase, null, open_plan.ple_cache_plan);
             } else {
                 const lbase = std.fmt.bufPrint(&lb_ple, "{s}.layers.{d}", .{ weights.prefix, ple_li }) catch return error.MissingPleTable;
-                ple_disk_opt = try ple_storage.PleDiskTable.createWithCacheBytes(allocator, &idx, lbase, null, open_plan.ple_cache_budget_bytes);
+                ple_disk_opt = try ple_storage.PleDiskTable.createWithPlan(allocator, &idx, lbase, null, open_plan.ple_cache_plan);
             }
             const pd = ple_disk_opt.?;
-            std.debug.assert(pd.cacheBytes() == open_plan.ple_cache_bytes);
+            if (pd.cacheBytes() != open_plan.ple_cache_bytes) return error.PleCachePlanMismatch;
             weights.ple_table = null;
             weights.ple_has_table = true;
             weights.ple_table_bytes = open_plan.ple_table_bytes;
@@ -1856,6 +1884,11 @@ pub const MetalExecutor = struct {
             if (dw.arena) |da| total += da.capacity();
         }
         return total;
+    }
+
+    /// Total fixed-at-load memory across GPU arenas AND host `PleRowCache` (matches `OpenPlan.total_load_bytes` / `cLoadBytes`).
+    pub fn allocatedLoadBytes(self: *const MetalExecutor) u64 {
+        return self.allocatedGpuArenaBytes() + self.pleCacheBytes();
     }
 
     pub fn deinit(self: *MetalExecutor) void {

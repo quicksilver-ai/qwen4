@@ -955,11 +955,26 @@ test "planOpen (#53): ple_mode defaults cached on hint8 / resident on oq4e, omit
         // ple_cache_mb=0 and .resident allocate 0; oversized ple_cache_mb is capped to table size.
         try testing.expect(plan_default.ple_cache_bytes > 0);
         try testing.expect(plan_default.ple_cache_bytes <= plan_default.ple_raw_bytes);
+        try testing.expectEqual(plan_default.total_gpu_bytes + plan_default.ple_cache_bytes, plan_default.total_load_bytes);
         try testing.expectEqual(@as(u64, 0), plan_res.ple_cache_bytes);
+        try testing.expectEqual(plan_res.total_gpu_bytes, plan_res.total_load_bytes);
+
+        // R3: memory_budget check MUST count ple_cache_bytes (1 byte below total_load_bytes
+        // is still > total_gpu_bytes, yet MUST refuse with MemoryBudgetExceeded; exact total_load_bytes passes).
+        try testing.expect(plan_default.total_load_bytes - 1 >= plan_default.total_gpu_bytes);
+        var ref_r3: mw.Refusal = .{};
+        try testing.expectError(
+            error.MemoryBudgetExceeded,
+            exec_mod.MetalExecutor.planOpenWithPleOptions(testing.allocator, model_dir, cfg, .hint8, null, null, 8192, 512, 1, plan_default.total_load_bytes - 1, null, null, true, null, &ref_r3),
+        );
+        try testing.expect(std.mem.indexOf(u8, ref_r3.slice(), "ple_cache=") != null);
+        var plan_exact_r3 = try exec_mod.MetalExecutor.planOpenWithPleOptions(testing.allocator, model_dir, cfg, .hint8, null, null, 8192, 512, 1, plan_default.total_load_bytes, null, null, true, null, null);
+        defer plan_exact_r3.deinit();
 
         var plan_zero_cache = try exec_mod.MetalExecutor.planOpenWithPleOptions(testing.allocator, model_dir, cfg, .hint8, .cached, 0, 8192, 512, 1, 0, null, null, true, null, null);
         defer plan_zero_cache.deinit();
         try testing.expectEqual(@as(u64, 0), plan_zero_cache.ple_cache_bytes);
+        try testing.expectEqual(plan_zero_cache.total_gpu_bytes, plan_zero_cache.total_load_bytes);
 
         var plan_huge_cache = try exec_mod.MetalExecutor.planOpenWithPleOptions(testing.allocator, model_dir, cfg, .hint8, .cached, 999_999, 8192, 512, 1, 0, null, null, true, null, null);
         defer plan_huge_cache.deinit();
@@ -970,7 +985,8 @@ test "planOpen (#53): ple_mode defaults cached on hint8 / resident on oq4e, omit
         defer plan_res_with_mb.deinit();
         try testing.expectEqual(@as(u64, 0), plan_res_with_mb.ple_cache_bytes);
 
-        // vtable load_bytes must match both default (.cached) and explicit ("resident"), and reject invalid ple_mode / ple_cache_mb!
+        // vtable load_bytes must include ple_cache_bytes (R3), match both default (.cached) and explicit ("resident"),
+        // and reject invalid ple_mode / ple_cache_mb!
         const DummyHost = struct {
             fn log(_: *anyopaque, _: *const vt_mod.LogMsg) callconv(.c) void {}
             fn wake(_: *anyopaque) callconv(.c) void {}
@@ -991,13 +1007,21 @@ test "planOpen (#53): ple_mode defaults cached on hint8 / resident on oq4e, omit
             .host = &host,
         };
         try testing.expect(vt.load_bytes.?(&o_def, &lb_default).isOk());
-        try testing.expectEqual(plan_default.total_gpu_bytes, lb_default);
+        try testing.expectEqual(plan_default.total_load_bytes, lb_default);
+        try testing.expectEqual(plan_default.total_gpu_bytes + plan_default.ple_cache_bytes, lb_default);
+
+        var lb_zero_cache: u64 = 0;
+        var o_zero_cache = o_def;
+        o_zero_cache.options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"ple_cache_mb\":0}");
+        try testing.expect(vt.load_bytes.?(&o_zero_cache, &lb_zero_cache).isOk());
+        try testing.expectEqual(plan_zero_cache.total_load_bytes, lb_zero_cache);
+        try testing.expectEqual(lb_zero_cache + plan_default.ple_cache_bytes, lb_default);
 
         var lb_res: u64 = 0;
         var o_res = o_def;
         o_res.options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"ple_mode\":\"resident\"}");
         try testing.expect(vt.load_bytes.?(&o_res, &lb_res).isOk());
-        try testing.expectEqual(plan_res.total_gpu_bytes, lb_res);
+        try testing.expectEqual(plan_res.total_load_bytes, lb_res);
 
         var lb_bad: u64 = 0;
         var o_bad = o_def;
@@ -1045,6 +1069,57 @@ test "planOpen (#53): ple_mode defaults cached on hint8 / resident on oq4e, omit
         try testing.expect(plan_oq_def.ple_arena_bytes > 0);
         try testing.expectEqual(@as(u64, 0), plan_oq_cached.ple_arena_bytes);
         try testing.expectEqual(plan_oq_def.ple_table_bytes, plan_oq_cached.ple_table_bytes);
+    }
+
+    // 2b. R1: PLE table whose gather width (`ple_emb_dim / ple_n_heads = 128`) differs from the
+    //     table/cache row width (BF16 `[10000, 64]` -> width 64) MUST fail closed with PleRowWidthMismatch.
+    {
+        var model_tmp = testing.tmpDir(.{});
+        defer model_tmp.cleanup();
+        const cfg_json = try writeOq4eHeaderDir(a, model_tmp.dir, io, .{ .omit_ple_table = true });
+        const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+
+        var ple_tmp = testing.tmpDir(.{});
+        defer ple_tmp.cleanup();
+        const bad_ple_entries = [_]HdrEntry{
+            .{ .name = "language_model.model.layers.1.ple.ple_embedding.weight", .dtype = "BF16", .shape = &.{ 10000, 64 } },
+        };
+        try writeHeaderOnlySafetensors(a, ple_tmp.dir, io, "model.safetensors", &bad_ple_entries);
+        const ple_dir = try ple_tmp.dir.realPathFileAlloc(io, ".", a);
+        const ple_dir_z = try std.fmt.allocPrintSentinel(a, "{s}", .{ple_dir}, 0);
+
+        _ = c_env.setenv("MLX_SERVE_QWEN4_NGRAM_TABLE", ple_dir_z.ptr, 1);
+        defer _ = c_env.unsetenv("MLX_SERVE_QWEN4_NGRAM_TABLE");
+
+        const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+        var ref_r1: mw.Refusal = .{};
+        try testing.expectError(
+            error.PleRowWidthMismatch,
+            exec_mod.MetalExecutor.planOpenWithPleOptions(testing.allocator, model_dir, cfg, .oq4e, .cached, 256, 8192, 512, 1, 0, null, null, true, null, &ref_r1),
+        );
+        try testing.expect(std.mem.indexOf(u8, ref_r1.slice(), "64") != null);
+
+        const DummyHost = struct {
+            fn log(_: *anyopaque, _: *const vt_mod.LogMsg) callconv(.c) void {}
+            fn wake(_: *anyopaque) callconv(.c) void {}
+        };
+        var dummy: u8 = 0;
+        const host: vt_mod.Host = .{ .ctx = @ptrCast(&dummy), .log = DummyHost.log, .wake = DummyHost.wake };
+        const vt = vt_mod.loadVtableV3();
+        var lb_mismatch: u64 = 0;
+        const o_mm: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(model_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(cfg_json),
+            .context = 8192,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of("{\"route\":\"oq4e\",\"ple_mode\":\"cached\"}"),
+            .host = &host,
+        };
+        const v_mm = vt.load_bytes.?(&o_mm, &lb_mismatch);
+        try testing.expectEqual(vt_mod.Verdict.Code.unsupported, v_mm.code);
     }
 
     // 3. B3: rdna_gguf defaults .resident and refuses explicit ple_mode="cached" fail-closed.

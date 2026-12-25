@@ -12276,17 +12276,23 @@ test "qwen4 #53 GPU E2E: MetalExecutor cached default vs resident is 0-ULP bit-e
         };
         var info_c: qwen4.vtable.QsModelInfo = .{};
         var ov_c: qwen4.vtable.Verdict = .{};
+        var lb_c: u64 = 0;
+        try std.testing.expect(vt.load_bytes.?(&open_req, &lb_c).isOk());
         const h_c = vt.open.?(&open_req, &info_c, &ov_c) orelse return error.TestUnexpectedResult;
         defer vt.close.?(h_c);
         try std.testing.expect(ov_c.isOk());
+        try std.testing.expectEqual(lb_c, qwen4.vtable.allocatedLoadBytesForTest(h_c).?);
         try std.testing.expect(std.mem.indexOf(u8, info_c.startupSlice(), "ple_cache_mb=") != null);
 
         open_req.options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\",\"ple_cache_mb\":0}");
+        var lb_0: u64 = 0;
+        try std.testing.expect(vt.load_bytes.?(&open_req, &lb_0).isOk());
         var info_0: qwen4.vtable.QsModelInfo = .{};
         var ov_0: qwen4.vtable.Verdict = .{};
         const h_0 = vt.open.?(&open_req, &info_0, &ov_0) orelse return error.TestUnexpectedResult;
         defer vt.close.?(h_0);
         try std.testing.expect(ov_0.isOk());
+        try std.testing.expectEqual(lb_0, qwen4.vtable.allocatedLoadBytesForTest(h_0).?);
         try std.testing.expect(std.mem.indexOf(u8, info_0.startupSlice(), "ple_cache_mb=0.0") != null);
 
         var mem_c: qwen4.vtable.Memory = .{};
