@@ -150,8 +150,6 @@ test "qwen4_model GPU 0-ULP parity: all 12 composable KGDAG kernels (PLE x6, Dyn
 
     // 1. DFlash2DynConvCore (stage 0 & stage 1) + Dflash2DynConvRmsNormCore vs verbatim 0.2.1 MSL
     {
-        const V1DynConvP = extern struct { B: u32, LB: u32, H: u32, KS: u32, GS: u32, STAGE: u32 };
-        const V1DynConvRmsP = extern struct { B: u32, LB: u32, H: u32, KS: u32, GS: u32, eps_bits: u32 };
         const pso_dc = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_dflash2_dyn_conv", .msl_source = V1_DFLASH2_REF_MSL, .math_mode = .mlx_safe });
         const pso_rms = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_dflash2_dyn_conv_rmsnorm", .msl_source = V1_DFLASH2_REF_MSL, .math_mode = .mlx_safe });
 
@@ -183,14 +181,14 @@ test "qwen4_model GPU 0-ULP parity: all 12 composable KGDAG kernels (PLE x6, Dyn
         inline for (.{ @as(u32, 0), @as(u32, 1) }) |stage| {
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            const dp = V1DynConvP{ .B = B, .LB = LB, .H = H, .KS = KS, .GS = GS, .STAGE = stage };
+            const dp: [6]u32 = .{ B, LB, H, KS, GS, stage };
             enc.setPipeline(pso_dc);
             try enc.setTensorReadOnly(x_in, 0);
             try enc.setTensorReadOnly(base_w, 1);
             try enc.setTensorReadOnly(dyn_flat, 2);
             try enc.setTensorReadOnly(res, 3);
             try enc.setTensor(y_v1, 4);
-            try enc.setValue(V1DynConvP, &dp, 5);
+            try enc.setValue([6]u32, &dp, 5);
             try enc.dispatchThreadgroups(.{ (LB * H + 255) / 256, B, 1 }, .{ 256, 1, 1 });
 
             _ = try qwen4_model.dispatch.encodeDflash2DynConv(ctx.dev, &ctx.pipelines, &enc, .{
@@ -213,7 +211,7 @@ test "qwen4_model GPU 0-ULP parity: all 12 composable KGDAG kernels (PLE x6, Dyn
             const eps: f32 = 1e-6;
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            const rp = V1DynConvRmsP{ .B = B, .LB = LB, .H = H, .KS = KS, .GS = GS, .eps_bits = @bitCast(eps) };
+            const rp: [6]u32 = .{ B, LB, H, KS, GS, @bitCast(eps) };
             enc.setPipeline(pso_rms);
             try enc.setTensorReadOnly(x_in, 0);
             try enc.setTensorReadOnly(base_w, 1);
@@ -222,7 +220,7 @@ test "qwen4_model GPU 0-ULP parity: all 12 composable KGDAG kernels (PLE x6, Dyn
             try enc.setTensorReadOnly(norm_w, 4);
             try enc.setTensor(res_v1, 5);
             try enc.setTensor(norm_v1, 6);
-            try enc.setValue(V1DynConvRmsP, &rp, 7);
+            try enc.setValue([6]u32, &rp, 7);
             try enc.dispatchThreadgroups(.{ 1, LB, B }, .{ H / 4, 1, 1 });
 
             _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNorm(ctx.dev, &ctx.pipelines, &enc, .{
@@ -4203,7 +4201,7 @@ test "qwen4 GPU parity: tiled encodeHcReadFused at M=62 matches 62x M=1 bit-for-
     var s = try qwen4.routes.gpu_step.StepScope.begin(&ctx, null);
     errdefer s.abort();
     const enc = &s.enc;
-    _ = try qwen4.routes.forward_dataflow.encodeHcReadFused(
+    try qwen4.routes.forward_dataflow.encodeHcReadFused(
         ctx.dev,
         &ctx.pipelines,
         enc,
@@ -4214,7 +4212,6 @@ test "qwen4 GPU parity: tiled encodeHcReadFused at M=62 matches 62x M=1 bit-for-
         inj_tiled,
         .{ .prev_out = prev_out, .prev_inj = prev_inj, .h_next = h_next_tiled },
         hc_sc,
-        null,
     );
     for (0..@as(usize, @intCast(m))) |row| {
         const h_row = try qs.Tensor.initContiguous(h_in.mtlBuf(), h_in.byteOffset() + row * 4 * 2048 * 2, null, &.{ 1, 4, 2048 }, .bfloat16);
@@ -4223,7 +4220,7 @@ test "qwen4 GPU parity: tiled encodeHcReadFused at M=62 matches 62x M=1 bit-for-
         const hn_row = try qs.Tensor.initContiguous(h_next_ref.mtlBuf(), h_next_ref.byteOffset() + row * 4 * 2048 * 2, null, &.{ 1, 4, 2048 }, .bfloat16);
         const mx_row = try qs.Tensor.initContiguous(mix_ref.mtlBuf(), mix_ref.byteOffset() + row * 2048 * 2, null, &.{ 1, 2048 }, .bfloat16);
         const ij_row = try qs.Tensor.initContiguous(inj_ref.mtlBuf(), inj_ref.byteOffset() + row * 4 * 2, null, &.{ 1, 4 }, .bfloat16);
-        _ = try qwen4.routes.forward_dataflow.encodeHcReadFused(
+        try qwen4.routes.forward_dataflow.encodeHcReadFused(
             ctx.dev,
             &ctx.pipelines,
             enc,
@@ -4234,7 +4231,6 @@ test "qwen4 GPU parity: tiled encodeHcReadFused at M=62 matches 62x M=1 bit-for-
             ij_row,
             .{ .prev_out = po_row, .prev_inj = pi_row, .h_next = hn_row },
             hc_sc,
-            null,
         );
     }
     _ = try s.commitAndWait();
@@ -9078,7 +9074,8 @@ test "qwen4 oq4e routing: experts, order and scores of stock MLX 0.33.0 (synthet
     try std.testing.expect(cases >= 10);
 
     // Rows with equal probabilities: stock's logits in, stock's choice out. Row: 256 logits, 8 experts, 8 scores.
-    const TIES = @embedFile("data/oq4e_routing_ties.bin");
+    const TIES_RAW align(4) = @embedFile("data/oq4e_routing_ties.safetensors").*;
+    const TIES = comptime @import("oq4e_decode_fixture.zig").safetensorsPayload(&TIES_RAW);
     const ROW = (E + 2 * TOPK) * 2;
     const rows = TIES.len / ROW;
     try std.testing.expect(TIES.len == rows * ROW and rows >= 100);
@@ -9128,7 +9125,8 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
     const VIEWS = LENS.len * 3;
     const RUNS = 4;
     // Stock MLX 0.33.0 running oMLX's Qwen4 on the same pack (tools/gen_oq4e_model_reference.py).
-    const REFERENCE = @embedFile("data/oq4e_model_reference.bin");
+    const REFERENCE_RAW align(4) = @embedFile("data/oq4e_model_reference.safetensors").*;
+    const REFERENCE = comptime @import("oq4e_decode_fixture.zig").safetensorsPayload(&REFERENCE_RAW);
     const REF_LEN = 3 * VOCAB * 4;
     comptime std.debug.assert(REFERENCE.len == 32 + LENS.len * REF_LEN);
     const logits = try alloc.alloc([VOCAB]f32, VIEWS * RUNS);

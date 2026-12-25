@@ -3,7 +3,7 @@
 """References for the `oq4e routing` GPU test, from stock MLX 0.33.0.
 
     python -B gen_oq4e_routing_reference.py synthetic > tests/data/oq4e_routing_mlx_0_33_0.txt
-    python -B gen_oq4e_routing_reference.py ties tests/data/oq4e_routing_ties.bin
+    python -B gen_oq4e_routing_reference.py ties tests/data/oq4e_routing_ties.safetensors
     python -B gen_oq4e_routing_reference.py ties <out file> <*.npz ...>
 
 `ties` writes router rows with stock's choice. Kept: at most 400 rows where ranking the logits, or taking
@@ -11,6 +11,8 @@ the lowest index of equal probabilities, chooses other experts than stock, and 1
 npz files the logits are random. An npz holds rows captured from a pack: `logits` (bf16 bits), and
 stock's `inds` and `scores`. Do not commit captured rows: they are derived from prompts.
 """
+import json
+import struct
 import sys
 
 import mlx.core as mx
@@ -73,7 +75,11 @@ def ties(out, files):
     assert (best(idx, p) == want).all(), "stock does not rank the probabilities with the highest index first"
     take = lambda at, n: at[np.linspace(0, len(at) - 1, min(n, len(at))).astype(int)]
     keep = np.concatenate([take(np.flatnonzero(hard), 400), take(np.flatnonzero(~hard), 100)])
-    np.concatenate([logits, inds, scores], axis=1)[keep].astype("<u2").tofile(out)
+    raw = np.concatenate([logits, inds, scores], axis=1)[keep].astype("<u2").tobytes()
+    hdr = json.dumps({"data": {"dtype": "U8", "shape": [len(raw)], "data_offsets": [0, len(raw)]}}, separators=(",", ":")).encode("utf-8")
+    hdr += b" " * ((-len(hdr)) % 8)
+    with open(out, "wb") as f:
+        f.write(struct.pack("<Q", len(hdr)) + hdr + raw)
     print(f"{len(keep)} rows of {len(p)}; {hard.sum()} rows need stock's exact rule", file=sys.stderr)
 
 

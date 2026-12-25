@@ -162,3 +162,74 @@ test "oq4e decode reference: hyper-connection step has stock's bits, 1 to 16 row
     };
     try std.testing.expectEqual(@as(usize, 0), wrong);
 }
+
+test "oq4e decode reference: routed and shared experts have stock's bits, 1 to 16 rows" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (!nax(&ctx)) return error.SkipZigTest;
+    var arena = try ctx.createArena(160 * 1024 * 1024);
+    defer arena.deinit();
+    var scratch = try ctx.createArena(64 * 1024 * 1024);
+    defer scratch.deinit();
+
+    const router = try arena.allocTensor(&.{ fx.EXPERTS, H }, .bfloat16);
+    fx.moe.router(router.hostSlice(u16).?[0 .. fx.EXPERTS * fx.H]);
+    const gu = (try affine(&arena, fx.moe.gate_up)).affine;
+    const dn = (try affine(&arena, fx.moe.down)).affine;
+    const E: i32 = fx.EXPERTS;
+    const I: i32 = fx.I;
+    const shape3 = struct {
+        fn f(t: qs.Tensor, a: i32, b: i32, c: i32) !qs.Tensor {
+            var v = try qs.Tensor.initContiguous(t.mtlBuf(), t.byteOffset(), t.hostPtr(), &.{ a, b, c }, t.dtype);
+            v.owner = t.owner;
+            return v;
+        }
+    }.f;
+    const moe: weights.MoeTensorBlock = .{
+        .router = .{ .bf16 = router },
+        .experts = .{ .q4_g64 = .{
+            .gu_w = try shape3(gu.w_q, E, 2 * I, @divExact(H, 8)),
+            .gu_s = try shape3(gu.scales, E, 2 * I, @divExact(H, 64)),
+            .gu_b = try shape3(gu.biases, E, 2 * I, @divExact(H, 64)),
+            .dn_w = try shape3(dn.w_q, E, H, @divExact(I, 8)),
+            .dn_s = try shape3(dn.scales, E, H, @divExact(I, 64)),
+            .dn_b = try shape3(dn.biases, E, H, @divExact(I, 64)),
+        } },
+        .shared_gate = try affine(&arena, fx.moe.shared_gate),
+        .shared_up = try affine(&arena, fx.moe.shared_up),
+        .shared_down = try affine(&arena, fx.moe.shared_down),
+        .shared_expert_gate = try affine(&arena, fx.moe.shared_expert_gate),
+    };
+    const input = try arena.allocTensor(&.{ fx.ROWS, H }, .bfloat16);
+    fx.moe.input(input.hostSlice(u16).?[0 .. fx.ROWS * fx.H]);
+    const output = try arena.allocTensor(&.{ fx.ROWS, H }, .bfloat16);
+    const splitk = try arena.allocTensor(&.{qwen4.linear_dispatch.MTP_SPLITK_FLOATS}, .float32);
+
+    var cfg: qwen4.config.Config = .{};
+    cfg.hidden_size = fx.H;
+    cfg.num_experts = fx.EXPERTS;
+    cfg.num_experts_per_tok = fx.TOPK;
+    cfg.moe_intermediate_size = fx.I;
+
+    var wrong: usize = 0;
+    for (ROW_COUNTS) |m| {
+        try scratch.reset();
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try flow.encodeOq4eMoeDecode(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            &scratch,
+            &moe,
+            cfg,
+            firstRows(input, m),
+            firstRows(output, m),
+            .{ .affine_splitk_scratch = splitk },
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+        wrong += differing("experts, output", m, output, fx.moe.output[0 .. @as(usize, @intCast(m)) * fx.H]);
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}

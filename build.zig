@@ -324,6 +324,72 @@ pub fn build(b: *std.Build) void {
     air_check_step.dependOn(&run_air_check.step);
     test_step.dependOn(&run_air_check.step);
 
+    // ── Quickpack (`qpk scan`) supply-chain & fixture hygiene check ──────────
+    // Runs Quickpack's real `scanner.zig` (`ScanMode.package`) across every tracked
+    // source directory and root file so raw binary fixtures cannot break `qpk install`.
+    const scan_qsgate_mod = b.createModule(.{
+        .root_source_file = qs_host_dep.path("packages/qsgate/src/root.zig"),
+        .target = host_target,
+        .optimize = .ReleaseFast,
+    });
+    const scan_backend_catalog_mod = b.createModule(.{
+        .root_source_file = qs_host_dep.path("packages/quickdevice/src/backend_catalog.zig"),
+        .target = host_target,
+        .optimize = .ReleaseFast,
+        .imports = &.{.{ .name = "qsgate", .module = scan_qsgate_mod }},
+    });
+    const scan_fsopen_mod = b.createModule(.{
+        .root_source_file = qs_host_dep.path("packages/fsopen/src/fsopen.zig"),
+        .target = host_target,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+    });
+    const scan_qsenv_mod = b.createModule(.{
+        .root_source_file = qs_host_dep.path("packages/qsenv/src/qsenv.zig"),
+        .target = host_target,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+    });
+    const scan_qsyaml_mod = b.createModule(.{
+        .root_source_file = qs_host_dep.path("packages/qsyaml/src/qsyaml.zig"),
+        .target = host_target,
+        .optimize = .ReleaseFast,
+        .imports = &.{.{ .name = "qsgate", .module = scan_qsgate_mod }},
+    });
+    const scan_qpk_opts = b.addOptions();
+    scan_qpk_opts.addOption([]const u8, "host_metal_backend_rev", "main");
+    const qpk_scanner_mod = b.createModule(.{
+        .root_source_file = qs_host_dep.path("packages/quickpack/src/scanner.zig"),
+        .target = host_target,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "qsgate", .module = scan_qsgate_mod },
+            .{ .name = "backend_catalog", .module = scan_backend_catalog_mod },
+            .{ .name = "fsopen", .module = scan_fsopen_mod },
+            .{ .name = "qsenv", .module = scan_qsenv_mod },
+            .{ .name = "qsyaml", .module = scan_qsyaml_mod },
+            .{ .name = "qpk_build_opts", .module = scan_qpk_opts.createModule() },
+        },
+    });
+    const qpk_scan_exe = b.addExecutable(.{
+        .name = "qwen4-qpk-scan",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/qpk_scan_check.zig"),
+            .target = host_target,
+            .optimize = .ReleaseFast,
+            .imports = &.{.{ .name = "qpk_scanner", .module = qpk_scanner_mod }},
+        }),
+    });
+    const run_qpk_scan = b.addRunArtifact(qpk_scan_exe);
+    run_qpk_scan.setName("qwen4-qpk-scan");
+    run_qpk_scan.setCwd(b.path("."));
+    run_qpk_scan.addArg(".");
+    run_qpk_scan.has_side_effects = true;
+    const qpk_scan_step = b.step("qpk-scan", "Run Quickpack scanner across the repo tree (0 HIGH findings required)");
+    qpk_scan_step.dependOn(&run_qpk_scan.step);
+    test_step.dependOn(&run_qpk_scan.step);
+
     // ── Live Apple10 GPU 0-ULP Parity Test Step ──────────────────────────────
     const gpu_step = b.step("gpu-test", "Run live Apple10 GPU 0-ULP parity tests for all 12 qwen4_model KGDAG graphs");
     const gpu_parity_test = b.addTest(.{
@@ -374,6 +440,7 @@ pub fn build(b: *std.Build) void {
 
     const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
     gpu_compile_step.dependOn(&gpu_parity_test.step);
+    gpu_compile_step.dependOn(&oq4e_decode_test.step);
 
     // ── Standalone Paired ABBA Microbenchmark: QsaPoolKPrepCore vs 6-op chain ─
     const pool_k_bench_exe = b.addExecutable(.{
