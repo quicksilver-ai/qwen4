@@ -4203,7 +4203,7 @@ test "qwen4 GPU parity: tiled encodeHcReadFused at M=62 matches 62x M=1 bit-for-
     var s = try qwen4.routes.gpu_step.StepScope.begin(&ctx, null);
     errdefer s.abort();
     const enc = &s.enc;
-    _ = try qwen4.routes.forward_dataflow.encodeHcReadFused(
+    try qwen4.routes.forward_dataflow.encodeHcReadFused(
         ctx.dev,
         &ctx.pipelines,
         enc,
@@ -4214,7 +4214,6 @@ test "qwen4 GPU parity: tiled encodeHcReadFused at M=62 matches 62x M=1 bit-for-
         inj_tiled,
         .{ .prev_out = prev_out, .prev_inj = prev_inj, .h_next = h_next_tiled },
         hc_sc,
-        null,
     );
     for (0..@as(usize, @intCast(m))) |row| {
         const h_row = try qs.Tensor.initContiguous(h_in.mtlBuf(), h_in.byteOffset() + row * 4 * 2048 * 2, null, &.{ 1, 4, 2048 }, .bfloat16);
@@ -4223,7 +4222,7 @@ test "qwen4 GPU parity: tiled encodeHcReadFused at M=62 matches 62x M=1 bit-for-
         const hn_row = try qs.Tensor.initContiguous(h_next_ref.mtlBuf(), h_next_ref.byteOffset() + row * 4 * 2048 * 2, null, &.{ 1, 4, 2048 }, .bfloat16);
         const mx_row = try qs.Tensor.initContiguous(mix_ref.mtlBuf(), mix_ref.byteOffset() + row * 2048 * 2, null, &.{ 1, 2048 }, .bfloat16);
         const ij_row = try qs.Tensor.initContiguous(inj_ref.mtlBuf(), inj_ref.byteOffset() + row * 4 * 2, null, &.{ 1, 4 }, .bfloat16);
-        _ = try qwen4.routes.forward_dataflow.encodeHcReadFused(
+        try qwen4.routes.forward_dataflow.encodeHcReadFused(
             ctx.dev,
             &ctx.pipelines,
             enc,
@@ -4234,7 +4233,6 @@ test "qwen4 GPU parity: tiled encodeHcReadFused at M=62 matches 62x M=1 bit-for-
             ij_row,
             .{ .prev_out = po_row, .prev_inj = pi_row, .h_next = hn_row },
             hc_sc,
-            null,
         );
     }
     _ = try s.commitAndWait();
