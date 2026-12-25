@@ -18,29 +18,17 @@
         "THIRD-PARTY-MLX.txt",
     },
     .dependencies = .{
-        // Pinned Quicksilver runtime + op_contract + quickgroup_fusion (#1444 AOT .metallib manifest,
+        // Single unified Quicksilver pin (runtime, op_contract, quickgroup_fusion, quickdraft,
+        // qslifecycle with KillableRef.release UAF fix 3eff3b084, quickpack, and Engine/Model ABI;
         // aligned 1:1 with turbonax for single-copy module identity).
         .quicksilver = .{
-            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#7f02a5b5f8ea54867d22a4982feb53fc8728dfa7",
-            .hash = "quicksilver-0.1.0-v3PSMxch1gFYRpIDFyFPP8jDx65_7-KAf2mf09DYFIVu",
+            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#1260a1a039e54f0488d9c7b339cd4097f30fa34f",
+            .hash = "quicksilver-0.1.0-v3PSMwuX7AL-aovlOakuRxOIZcERc-sY_9FJ4QGSKcQ2",
         },
-        // Pinned standalone `packages/quickdraft` (PR #1491: model-agnostic `expandBestFirstTree`,
-        // `TreeBudget`, `EdgeCalibration`, `DFlash2Controller`, `BatchDraftPool`, `verifyGreedyWithOptions`).
-        .quicksilver_quickdraft = .{
-            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#be4e7d1924cf9d2b402da6c71e458aca7d392ee9",
-            .hash = "quicksilver-0.1.0-v3PSM1-iAAJoZboEl1avQR23OF6SSap7LrL8S2WS6Ory",
-        },
-        // Pinned Quicksilver copy-out Engine ABI v2 / Model ABI v3 definitions (#896:
-        // `packages/fsopen` + `packages/quickengine/src/{engine_abi,model_vtable}.zig`, zero
-        // runtime dependency so `quicksilver` stays 100% module-identical with `turbonax`).
-        .quicksilver_abi = .{
-            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#947d90f3a034058376bea63fd076dfdbbe960166",
-            .hash = "quicksilver-0.1.0-v3PSM5q1vgIn9-ty6IpQDra-UfBnPU4jAPkyFjcM2PVQ",
-        },
-        // Single pinned TurboNAX main (all Qwen4 KGDAG kernel families unified on main).
+        // Single pinned TurboNAX main (aligned with the unified quicksilver 1260a1a0 pin + #114).
         .turbonax = .{
-            .url = "git+https://github.com/davidtai/turbonax.git#f509461016512ab5a7fcf97e78a4c15b1a700819",
-            .hash = "turbonax-0.1.0-1X9VxJFDaQEnBxsN14sJn9srmknsm7__trrzWZOXY80C",
+            .url = "git+https://github.com/davidtai/turbonax.git#fc98a957025b285bcc97546761c70304abc6c471",
+            .hash = "turbonax-0.1.0-1X9VxIoNcwF_k9mqpHqh9BRY8SiN1x1nlX-EBw8XTOOr",
         },
     },
 }
