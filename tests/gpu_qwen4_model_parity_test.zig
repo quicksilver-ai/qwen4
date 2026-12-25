@@ -1389,10 +1389,10 @@ fn writeVerifyReady2LayerMtpPack(
     return cfg_json;
 }
 
-fn noopLog(_: *anyopaque, _: u8, _: qwen4.vtable.Str) callconv(.c) void {}
+fn noopLog(_: *anyopaque, _: *const qwen4.vtable.LogMsg) callconv(.c) void {}
 fn noopWake(_: *anyopaque) callconv(.c) void {}
 
-test "qwen4 C-ABI qs_model_vtable_v1 live GPU E2E over real SafeTensors checkpoints (BOTH routes/hint8 AND routes/oq4e)" {
+test "qwen4 C-ABI qs_model_vtable_v3 live GPU E2E over real SafeTensors checkpoints (BOTH routes/hint8 AND routes/oq4e)" {
     var probe_ctx = try qs.Context.init(std.testing.allocator);
     const has_nax = (probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax());
     probe_ctx.deinit();
@@ -1401,7 +1401,7 @@ test "qwen4 C-ABI qs_model_vtable_v1 live GPU E2E over real SafeTensors checkpoi
     const io = std.Io.Threaded.global_single_threaded.io();
     const cwd = std.Io.Dir.cwd();
     const alloc = std.testing.allocator;
-    const vt = qwen4.vtable.qs_model_vtable_v1();
+    const vt = qwen4.vtable.loadVtableV3();
 
     for ([_]struct { is_hint8: bool, dir: []const u8, cfg_json: []const u8, opts_json: []const u8 }{
         .{
@@ -1549,7 +1549,7 @@ test "qwen4 C-ABI qs_model_vtable_v1 live GPU E2E over real SafeTensors checkpoi
         var dummy_ctx: u8 = 0;
         const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = noopLog, .wake = noopWake };
         var probe_v: qwen4.vtable.Verdict = .{};
-        try std.testing.expect(vt.probe(qwen4.vtable.Str.of(case.dir), qwen4.vtable.Str.of(case.cfg_json), &probe_v));
+        try std.testing.expect(vt.probe.?(qwen4.vtable.Str.of(case.dir), qwen4.vtable.Str.of(case.cfg_json), &probe_v));
 
         const open_req: qwen4.vtable.Open = .{
             .model_dir = qwen4.vtable.Str.of(case.dir),
@@ -1563,17 +1563,17 @@ test "qwen4 C-ABI qs_model_vtable_v1 live GPU E2E over real SafeTensors checkpoi
             .host = &host,
         };
         var reported_bytes: u64 = 0;
-        try std.testing.expect(vt.load_bytes(&open_req, &reported_bytes).isOk());
+        try std.testing.expect(vt.load_bytes.?(&open_req, &reported_bytes).isOk());
 
         var info: qwen4.vtable.QsModelInfo = .{};
         var ov: qwen4.vtable.Verdict = .{};
-        const handle = vt.open(&open_req, &info, &ov) orelse {
-            std.debug.print("[qwen4 C-ABI E2E] open failed: code={s} why={s}\n", .{ @tagName(ov.code), ov.why.slice() });
+        const handle = vt.open.?(&open_req, &info, &ov) orelse {
+            std.debug.print("[qwen4 C-ABI E2E] open failed: code={s} why={s}\n", .{ @tagName(ov.code), ov.whySlice() });
             return error.TestUnexpectedResult;
         };
-        defer vt.close(handle);
+        defer vt.close.?(handle);
         try std.testing.expect(ov.isOk());
-        try std.testing.expect(std.mem.indexOf(u8, info.startup.slice(), "gpu=metal4-kgdag") != null);
+        try std.testing.expect(std.mem.indexOf(u8, info.startupSlice(), "gpu=metal4-kgdag") != null);
         // P11 live GPU proof: `load_bytes` equals the exact sum of GPU arena capacities allocated by `open`.
         try std.testing.expectEqual(reported_bytes, qwen4.vtable.allocatedGpuArenaBytesForTest(handle).?);
 
@@ -1595,75 +1595,79 @@ test "qwen4 C-ABI qs_model_vtable_v1 live GPU E2E over real SafeTensors checkpoi
                     .host = &host,
                 };
                 var p11_rep: u64 = 0;
-                try std.testing.expect(vt.load_bytes(&p11_req, &p11_rep).isOk());
+                try std.testing.expect(vt.load_bytes.?(&p11_req, &p11_rep).isOk());
                 var p11_info: qwen4.vtable.QsModelInfo = .{};
                 var p11_ov: qwen4.vtable.Verdict = .{};
-                const p11_h = vt.open(&p11_req, &p11_info, &p11_ov) orelse return error.TestUnexpectedResult;
-                defer vt.close(p11_h);
+                const p11_h = vt.open.?(&p11_req, &p11_info, &p11_ov) orelse return error.TestUnexpectedResult;
+                defer vt.close.?(p11_h);
                 try std.testing.expect(p11_ov.isOk());
                 try std.testing.expectEqual(p11_rep, qwen4.vtable.allocatedGpuArenaBytesForTest(p11_h).?);
             }
         }
 
-        var slot: u32 = 99;
+        var slot: u64 = 99;
         var cached: u32 = 99;
         const prompt = [_]u32{ 10, 20, 30, 40 };
         const hint: qwen4.vtable.CacheHint = .{};
-        try std.testing.expect(vt.alloc_slot(handle, 1, qwen4.vtable.Span(u32).of(&prompt), &hint, &slot, &cached).isOk());
-        defer vt.free_slot(handle, slot, false, 0);
+        try std.testing.expect(vt.alloc_slot.?(handle, 1, qwen4.vtable.Span(u32).of(&prompt), &hint, &slot, &cached).isOk());
+        defer vt.free_slot.?(handle, slot, 0, 0);
 
         // 1. Prefill (4 tokens, single CB)
-        var pf_logits: qwen4.vtable.QsLogitsView = .{};
-        const pf_v = vt.prefill(handle, slot, qwen4.vtable.Span(u32).of(&prompt), 0, true, &pf_logits);
+        var pf_logits: [512]f32 = undefined;
+        var pf_len: usize = 0;
+        const pf_v = vt.prefill.?(handle, slot, qwen4.vtable.Span(u32).of(&prompt), 0, true, &pf_logits, pf_logits.len, &pf_len);
         if (!pf_v.isOk()) {
-            std.debug.print("[qwen4 C-ABI E2E] route={s} prefill failed: code={s} why={s}\n", .{ if (case.is_hint8) "hint8" else "oq4e", @tagName(pf_v.code), pf_v.why.slice() });
+            std.debug.print("[qwen4 C-ABI E2E] route={s} prefill failed: code={s} why={s}\n", .{ if (case.is_hint8) "hint8" else "oq4e", @tagName(pf_v.code), pf_v.whySlice() });
         }
         try std.testing.expect(pf_v.isOk());
-        try std.testing.expectEqual(@as(u32, 512), pf_logits.len);
-        const pf_s: [*]const f32 = @ptrCast(@alignCast(pf_logits.ptr.?));
-        for (0..512) |vi| try std.testing.expect(std.math.isFinite(pf_s[vi]));
+        try std.testing.expectEqual(@as(usize, 512), pf_len);
+        for (0..512) |vi| try std.testing.expect(std.math.isFinite(pf_logits[vi]));
 
         // 2. Decode step (1 token, single CB)
-        const d_slots = [_]u32{slot};
+        const d_slots = [_]u64{slot};
         const d_toks = [_]u32{41};
-        var d_logits = [_]qwen4.vtable.QsLogitsView{.{}};
-        try std.testing.expect(vt.decode_step(handle, qwen4.vtable.Span(u32).of(&d_slots), qwen4.vtable.Span(u32).of(&d_toks), &d_logits).isOk());
-        try std.testing.expectEqual(@as(u32, 512), d_logits[0].len);
+        var d_logits: [512]f32 = undefined;
+        var d_len: usize = 0;
+        try std.testing.expect(vt.decode_step.?(handle, qwen4.vtable.Span(u64).of(&d_slots), qwen4.vtable.Span(u32).of(&d_toks), &d_logits, d_logits.len, &d_len).isOk());
+        try std.testing.expectEqual(@as(usize, 512), d_len);
 
-        // 3. Exported C-ABI `qs_model_vtable_v1` reports `max_draft_tokens = 0` (N2) and refuses
+        // 3. Exported C-ABI `qs_model_vtable_v3` reports `max_draft_tokens = 0` (N2) and refuses
         //    `verify_step` fail-closed without mutating slot seq_len, kv_pos, or gdn_buf_idx (V07).
         try std.testing.expectEqual(@as(u32, 0), info.max_draft_tokens);
-        const snap_before = qwen4.vtable.slotPositionSnapshotForTest(handle, slot);
+        const snap_before = qwen4.vtable.slotPositionSnapshotForTest(handle, @intCast(slot));
         try std.testing.expect(snap_before.kv_pos != null);
         const drafts = [_]u32{ 42, 43, 44 };
-        var v_logits = [_]qwen4.vtable.QsLogitsView{ .{}, .{}, .{}, .{} };
-        const vv = vt.verify_step.?(handle, slot, 41, qwen4.vtable.Span(u32).of(&drafts), &v_logits);
+        var v_logits: [4 * 512]f32 = undefined;
+        var v_len: usize = 0;
+        const vv = vt.verify_step.?(handle, slot, 41, qwen4.vtable.Span(u32).of(&drafts), &v_logits, v_logits.len, &v_len);
         try std.testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, vv.code);
-        const snap_after = qwen4.vtable.slotPositionSnapshotForTest(handle, slot);
+        try std.testing.expectEqual(@as(usize, 0), v_len);
+        const snap_after = qwen4.vtable.slotPositionSnapshotForTest(handle, @intCast(slot));
         try std.testing.expectEqual(snap_before.seq_len, snap_after.seq_len);
         try std.testing.expectEqual(snap_before.kv_pos, snap_after.kv_pos);
         try std.testing.expectEqual(snap_before.gdn_buf_idx, snap_after.gdn_buf_idx);
 
         // 4. Rewind + real memory_stats + single-CB telemetry report_json
-        try std.testing.expect(vt.rewind_slot(handle, slot, 5).isOk());
+        try std.testing.expect(vt.rewind_slot.?(handle, slot, 5).isOk());
         var mem: qwen4.vtable.Memory = .{};
-        vt.memory_stats(handle, &mem);
+        vt.memory_stats.?(handle, &mem);
         try std.testing.expect(mem.active > 0 and mem.peak >= mem.active);
 
-        var metrics: qwen4.vtable.Str = .{};
-        vt.report_json.?(handle, .metrics, &metrics);
-        try std.testing.expect(std.mem.indexOf(u8, metrics.slice(), "\"cmd_bufs\":1,\"drains\":0") != null);
+        var metrics_buf: [1024]u8 = undefined;
+        const metrics_n = vt.report_json.?(handle, .metrics, &metrics_buf, metrics_buf.len);
+        const metrics = metrics_buf[0..@min(metrics_n, metrics_buf.len)];
+        try std.testing.expect(std.mem.indexOf(u8, metrics, "\"cmd_bufs\":1,\"drains\":0") != null);
         std.debug.print("[qwen4 C-ABI SafeTensors GPU E2E] route={s} PASS: active_bytes={d} metrics={s}\n", .{
-            if (case.is_hint8) "hint8" else "oq4e", mem.active, metrics.slice(),
+            if (case.is_hint8) "hint8" else "oq4e", mem.active, metrics,
         });
 
-        // 5. Verify exported `qs_engine_v1` own-thread lifecycle (`qsrv --engine qwen4` ABI)
+        // 5. Verify exported `qs_engine_plugin_init_v2` own-thread lifecycle (`qsrv --engine qwen4` ABI)
         {
-            const eng = qwen4.engine_entry.qs_engine_get_v1();
+            const eng = qwen4.engine_entry.loadEngineV2();
             var e_info: qwen4.engine_entry.Info = .{};
             var e_v: qwen4.engine_entry.Verdict = .{};
-            const eh = eng.open(&open_req, &e_info, &e_v) orelse return error.TestUnexpectedResult;
-            defer eng.close(eh);
+            const eh = eng.open.?(&open_req, &e_info, &e_v) orelse return error.TestUnexpectedResult;
+            defer eng.close.?(eh);
             try std.testing.expect(e_v.isOk());
             try std.testing.expectEqual(@as(u32, 512), e_info.vocab_size);
 
@@ -1681,7 +1685,7 @@ test "qwen4 C-ABI qs_model_vtable_v1 live GPU E2E over real SafeTensors checkpoi
                     defer st.mu.unlock(test_io);
                     switch (ev.kind) {
                         .prefilled => st.got_prefilled = true,
-                        .tokens => st.n_tokens += @intCast(ev.tokens.len),
+                        .tokens => st.n_tokens += @intCast(ev.tokensSlice().len),
                         .finished => {
                             st.got_finished = true;
                             st.finish_reason = ev.reason;
@@ -1698,14 +1702,14 @@ test "qwen4 C-ABI qs_model_vtable_v1 live GPU E2E over real SafeTensors checkpoi
                 .max_tokens = 3,
                 .sampling = .{ .temperature = 0.0, .seed = 42, .seeded = true },
             };
-            try std.testing.expect(eng.submit(eh, 7, &req, .{ .ctx = @ptrCast(&ss), .event = SinkState.onEvent }).isOk());
+            try std.testing.expect(eng.submit.?(eh, 7, &req, .{ .ctx = @ptrCast(&ss), .event = SinkState.onEvent }).isOk());
             ss.mu.lockUncancelable(io);
             while (!ss.got_finished) ss.cond.waitUncancelable(io, &ss.mu);
             ss.mu.unlock(io);
             try std.testing.expect(ss.got_prefilled);
             try std.testing.expectEqual(@as(u32, 3), ss.n_tokens);
             try std.testing.expectEqual(qwen4.engine_entry.Reason.length, ss.finish_reason);
-            std.debug.print("[qwen4 qs_engine_v1 E2E] route={s} PASS: prefilled=true emitted={d}\n", .{
+            std.debug.print("[qwen4 qs_engine_plugin_init_v2 E2E] route={s} PASS: prefilled=true emitted={d}\n", .{
                 if (case.is_hint8) "hint8" else "oq4e", ss.n_tokens,
             });
         }
@@ -4593,7 +4597,7 @@ test "qwen4 live GPU MTP + quickdraft E2E: read-only verify invariance, 0/1/2/3-
         std.debug.print("[qwen4 GPU MTP + quickdraft] PART A+B PASS: read-only 0B mutated, 0/1/2/3-accept exact vs plain decode ({d} tokens)\n", .{cur_idx});
     }
 
-    // ── PART C: Full `qs_engine_v1` E2E (`no_drafts=false` via quickdraft vs `no_drafts=true`) ──
+    // ── PART C: Full `qs_engine_plugin_init_v2` E2E (`no_drafts=false` via quickdraft vs `no_drafts=true`) ──
     {
         var dummy_ctx: u8 = 0;
         const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = noopLog, .wake = noopWake };
@@ -4608,11 +4612,11 @@ test "qwen4 live GPU MTP + quickdraft E2E: read-only verify invariance, 0/1/2/3-
             .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\"}"),
             .host = &host,
         };
-        const eng = qwen4.engine_entry.qs_engine_get_v1();
+        const eng = qwen4.engine_entry.loadEngineV2();
         var e_info: qwen4.engine_entry.Info = .{};
         var e_v: qwen4.engine_entry.Verdict = .{};
-        const eh = eng.open(&open_req, &e_info, &e_v) orelse return error.TestUnexpectedResult;
-        defer eng.close(eh);
+        const eh = eng.open.?(&open_req, &e_info, &e_v) orelse return error.TestUnexpectedResult;
+        defer eng.close.?(eh);
         try std.testing.expect(e_v.isOk());
         try std.testing.expect(e_info.caps.drafts);
 
@@ -4631,7 +4635,7 @@ test "qwen4 live GPU MTP + quickdraft E2E: read-only verify invariance, 0/1/2/3-
                 defer st.mu.unlock(t_io);
                 switch (ev.kind) {
                     .tokens => {
-                        for (ev.tokens.slice()) |tk| {
+                        for (ev.tokensSlice()) |tk| {
                             if (st.len < st.toks.len) {
                                 st.toks[st.len] = tk;
                                 st.len += 1;
@@ -4641,7 +4645,7 @@ test "qwen4 live GPU MTP + quickdraft E2E: read-only verify invariance, 0/1/2/3-
                     .finished => {
                         st.done = true;
                         st.reason = ev.reason;
-                        if (ev.stats) |sp| st.stats = sp.*;
+                        if (ev.hasStats()) st.stats = ev.stats;
                         st.cond.broadcast(t_io);
                     },
                     else => {},
@@ -4657,12 +4661,12 @@ test "qwen4 live GPU MTP + quickdraft E2E: read-only verify invariance, 0/1/2/3-
             .no_drafts = true,
             .sampling = .{ .temperature = 0.0, .seed = 42, .seeded = true },
         };
-        try std.testing.expect(eng.submit(eh, 101, &req_base, .{ .ctx = @ptrCast(&c_base), .event = Collector.onEvent }).isOk());
+        try std.testing.expect(eng.submit.?(eh, 101, &req_base, .{ .ctx = @ptrCast(&c_base), .event = Collector.onEvent }).isOk());
         c_base.mu.lockUncancelable(io);
         while (!c_base.done) c_base.cond.waitUncancelable(io, &c_base.mu);
         c_base.mu.unlock(io);
 
-        // Repeat 3 identical speculative requests in ONE `qs_engine_v1` server to prove 100% repeatability!
+        // Repeat 3 identical speculative requests in ONE `qs_engine_plugin_init_v2` server to prove 100% repeatability!
         var c_specs: [3]Collector = .{ .{}, .{}, .{} };
         for (&c_specs, 0..) |*cs, rep_i| {
             const req_spec: qwen4.engine_entry.Request = .{
@@ -4671,7 +4675,7 @@ test "qwen4 live GPU MTP + quickdraft E2E: read-only verify invariance, 0/1/2/3-
                 .no_drafts = false,
                 .sampling = .{ .temperature = 0.0, .seed = 42, .seeded = true },
             };
-            try std.testing.expect(eng.submit(eh, @intCast(102 + rep_i), &req_spec, .{ .ctx = @ptrCast(cs), .event = Collector.onEvent }).isOk());
+            try std.testing.expect(eng.submit.?(eh, @intCast(102 + rep_i), &req_spec, .{ .ctx = @ptrCast(cs), .event = Collector.onEvent }).isOk());
             cs.mu.lockUncancelable(io);
             while (!cs.done) cs.cond.waitUncancelable(io, &cs.mu);
             cs.mu.unlock(io);
@@ -4681,12 +4685,12 @@ test "qwen4 live GPU MTP + quickdraft E2E: read-only verify invariance, 0/1/2/3-
             try std.testing.expectEqualSlices(u32, c_base.toks[0..14], cs.toks[0..14]);
             try std.testing.expect(cs.stats.drafted > 0);
             try std.testing.expect(cs.stats.rounds > 0);
-            try std.testing.expectEqualStrings("mtp", cs.stats.spec_mode.slice());
+            try std.testing.expectEqualStrings("mtp", cs.stats.specModeSlice());
         }
         try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c_base.reason);
         try std.testing.expectEqual(@as(usize, 14), c_base.len);
         std.debug.print(
-            "[qwen4 qs_engine_v1 MTP + quickdraft E2E] PASS: 3x repeated 14/14 greedy tokens bit-exact! rounds={d} drafted={d} accepted={d}\n",
+            "[qwen4 qs_engine_plugin_init_v2 MTP + quickdraft E2E] PASS: 3x repeated 14/14 greedy tokens bit-exact! rounds={d} drafted={d} accepted={d}\n",
             .{ c_specs[0].stats.rounds, c_specs[0].stats.drafted, c_specs[0].stats.accepted },
         );
     }
@@ -9199,7 +9203,7 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
     if (!has_nax) return error.SkipZigTest;
 
     const alloc = std.testing.allocator;
-    const vt = qwen4.vtable.qs_model_vtable_v1();
+    const vt = qwen4.vtable.loadVtableV3();
     const VOCAB = 1024;
     // Prefill lengths of the first-token ladder up to a second prefill chunk and past the QSA budget;
     // each is followed by 17 decode steps; the first and the last are compared.
@@ -9259,11 +9263,11 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
         };
         var info: qwen4.vtable.QsModelInfo = .{};
         var ov: qwen4.vtable.Verdict = .{};
-        const handle = vt.open(&open_req, &info, &ov) orelse {
-            std.debug.print("[oq4e-real-layout] open failed: code={s} why={s}\n", .{ @tagName(ov.code), ov.why.slice() });
+        const handle = vt.open.?(&open_req, &info, &ov) orelse {
+            std.debug.print("[oq4e-real-layout] open failed: code={s} why={s}\n", .{ @tagName(ov.code), ov.whySlice() });
             return error.TestUnexpectedResult;
         };
-        defer vt.close(handle);
+        defer vt.close.?(handle);
         try std.testing.expect(ov.isOk());
         try std.testing.expectEqual(@as(u32, 0), info.max_draft_tokens);
 
@@ -9271,41 +9275,43 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
             var prompt: [2600]u32 = undefined;
             for (prompt[0..len], 0..) |*p, i| p.* = @intCast(splitmix64(i) % VOCAB);
             const toks = qwen4.vtable.Span(u32).of(prompt[0..len]);
-            var slot: u32 = 99;
+            var slot: u64 = 99;
             var cached: u32 = 99;
             const hint: qwen4.vtable.CacheHint = .{};
-            try std.testing.expect(vt.alloc_slot(handle, @intCast(li + 1), toks, &hint, &slot, &cached).isOk());
-            defer vt.free_slot(handle, slot, false, 0);
+            try std.testing.expect(vt.alloc_slot.?(handle, @intCast(li + 1), toks, &hint, &slot, &cached).isOk());
+            defer vt.free_slot.?(handle, slot, 0, 0);
             const view = logits[run * VIEWS + li * 3 ..][0..3];
 
-            var pf: qwen4.vtable.QsLogitsView = .{};
+            var pf_len: usize = 0;
             var pos: usize = 0;
             while (pos < len) {
                 const n: usize = @min(len - pos, 2048);
-                const v = vt.prefill(handle, slot, qwen4.vtable.Span(u32).of(prompt[pos..][0..n]), @intCast(pos), pos + n == len, &pf);
-                if (!v.isOk()) std.debug.print("[oq4e-real-layout] prefill len={d} failed: {s}\n", .{ len, v.why.slice() });
+                const is_last = pos + n == len;
+                const v = vt.prefill.?(handle, slot, qwen4.vtable.Span(u32).of(prompt[pos..][0..n]), @intCast(pos), is_last, if (is_last) &view[0] else null, if (is_last) VOCAB else 0, &pf_len);
+                if (!v.isOk()) std.debug.print("[oq4e-real-layout] prefill len={d} failed: {s}\n", .{ len, v.whySlice() });
                 try std.testing.expect(v.isOk());
                 pos += n;
             }
-            view[0] = @as(*const [VOCAB]f32, @ptrCast(@alignCast(pf.ptr.?))).*;
+            try std.testing.expectEqual(@as(usize, VOCAB), pf_len);
 
-            var dl = [_]qwen4.vtable.QsLogitsView{.{}};
-            const slots = [_]u32{slot};
+            var dl_len: usize = 0;
+            const slots = [_]u64{slot};
             const next = [_]u32{77};
-            try std.testing.expect(vt.decode_step(handle, qwen4.vtable.Span(u32).of(&slots), qwen4.vtable.Span(u32).of(&next), &dl).isOk());
-            view[1] = @as(*const [VOCAB]f32, @ptrCast(@alignCast(dl[0].ptr.?))).*;
+            try std.testing.expect(vt.decode_step.?(handle, qwen4.vtable.Span(u64).of(&slots), qwen4.vtable.Span(u32).of(&next), &view[1], VOCAB, &dl_len).isOk());
+            try std.testing.expectEqual(@as(usize, VOCAB), dl_len);
 
             // V07 + V03/V04: verify_step on oQ4e (and/or 15 drafts) MUST refuse fail-closed.
             var drafts: [15]u32 = undefined;
             for (&drafts, 0..) |*d, i| d.* = @intCast(81 + i);
-            var vl: [16]qwen4.vtable.QsLogitsView = @splat(.{});
-            const vv = vt.verify_step.?(handle, slot, 78, qwen4.vtable.Span(u32).of(&drafts), &vl);
+            var vl: [16 * VOCAB]f32 = undefined;
+            var vl_len: usize = 0;
+            const vv = vt.verify_step.?(handle, slot, 78, qwen4.vtable.Span(u32).of(&drafts), &vl, vl.len, &vl_len);
             try std.testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, vv.code);
+            try std.testing.expectEqual(@as(usize, 0), vl_len);
             for ([_]u32{ 78, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95 }) |tok| {
                 const one = [_]u32{tok};
-                try std.testing.expect(vt.decode_step(handle, qwen4.vtable.Span(u32).of(&slots), qwen4.vtable.Span(u32).of(&one), &dl).isOk());
+                try std.testing.expect(vt.decode_step.?(handle, qwen4.vtable.Span(u64).of(&slots), qwen4.vtable.Span(u32).of(&one), &view[2], VOCAB, &dl_len).isOk());
             }
-            view[2] = @as(*const [VOCAB]f32, @ptrCast(@alignCast(dl[0].ptr.?))).*;
         }
         std.debug.print("[oq4e-real-layout] run {d} ({s})\n", .{ run, @tagName(form) });
         std.Io.Dir.cwd().deleteTree(std.Io.Threaded.global_single_threaded.io(), dir) catch {};
@@ -9334,9 +9340,9 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
         };
         var info: qwen4.vtable.QsModelInfo = .{};
         var ov: qwen4.vtable.Verdict = .{};
-        try std.testing.expect(vt.open(&open_req, &info, &ov) == null);
+        try std.testing.expect(vt.open.?(&open_req, &info, &ov) == null);
         try std.testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, ov.code);
-        try std.testing.expect(std.mem.indexOf(u8, ov.why.slice(), "oq4e") != null);
+        try std.testing.expect(std.mem.indexOf(u8, ov.whySlice(), "oq4e") != null);
     }
 
     // V03/V04 refuse-on-open check for DFlash2 on oQ4e: configuring MLX_SERVE_QWEN4_DFLASH2_PATH MUST refuse to open.
@@ -9375,9 +9381,9 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
         };
         var info: qwen4.vtable.QsModelInfo = .{};
         var ov: qwen4.vtable.Verdict = .{};
-        try std.testing.expect(vt.open(&open_req, &info, &ov) == null);
+        try std.testing.expect(vt.open.?(&open_req, &info, &ov) == null);
         try std.testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, ov.code);
-        try std.testing.expect(std.mem.indexOf(u8, ov.why.slice(), "oq4e") != null);
+        try std.testing.expect(std.mem.indexOf(u8, ov.whySlice(), "oq4e") != null);
     }
 
     const Diff = struct {
@@ -9678,9 +9684,9 @@ test "qwen4_model GPU 0-ULP parity & sampler bit-equality: encodeTopKFiniteF32 (
         const packed_round = try qd_sess.packTreeRound(&qd_tree);
         defer qd_sess.abortRound(packed_round.round);
 
-        var views: [tree_m]qwen4.vtable.QsLogitsView = undefined;
+        var views: [tree_m]?[]const f32 = undefined;
         for (0..tree_m) |row| {
-            views[row] = .{ .ptr = lp[row * vocab ..].ptr, .len = @intCast(vocab), .dtype = .f32 };
+            views[row] = lp[row * vocab .. (row + 1) * vocab];
         }
         for (0..8) |seed_i| {
             const seed: u64 = 0xD7A5_1000 + seed_i * 131;

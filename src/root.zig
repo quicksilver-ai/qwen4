@@ -31,10 +31,8 @@ pub const metal_executor = @import("metal_executor.zig");
 pub const served_capture = @import("shared/served_capture.zig");
 
 comptime {
-    _ = vtable.qs_model_vtable_v1;
-    _ = engine_entry.qs_engine_v1;
-    _ = engine_entry.mlx_serve_engine_v1;
-    _ = engine_entry.qs_engine_get_v1;
+    _ = vtable.qs_model_vtable_v3;
+    _ = engine_entry.qs_engine_plugin_init_v2;
 }
 
 test {

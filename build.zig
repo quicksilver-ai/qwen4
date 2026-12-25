@@ -86,6 +86,38 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    // Single-source-of-truth copy-out Engine ABI v2 + Model ABI v3 from Quicksilver (#896).
+    const qs_abi_dep = b.dependency("quicksilver_abi", .{});
+    const abi_fsopen_mod = b.createModule(.{
+        .root_source_file = qs_abi_dep.path("packages/fsopen/src/fsopen.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const abi_pb_mod = b.createModule(.{
+        .root_source_file = qs_abi_dep.path("packages/fsopen/src/plugin_boundary.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "fsopen", .module = abi_fsopen_mod }},
+    });
+    const abi_wf = b.addWriteFiles();
+    _ = abi_wf.addCopyFile(qs_abi_dep.path("packages/quickengine/src/engine_abi.zig"), "engine_abi.zig");
+    _ = abi_wf.addCopyFile(qs_abi_dep.path("packages/quickengine/src/model_vtable.zig"), "model_vtable.zig");
+    const abi_root = abi_wf.add(
+        "abi_root.zig",
+        \\pub const engine_abi = @import("engine_abi.zig");
+        \\pub const model_vtable = @import("model_vtable.zig");
+        \\
+    );
+    const quickengine_abi_mod = b.createModule(.{
+        .root_source_file = abi_root,
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "plugin_boundary", .module = abi_pb_mod }},
+    });
+
     const turbonax_dep = b.dependency("turbonax", .{
         .target = target,
         .optimize = optimize,
@@ -220,6 +252,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickdraft", .module = quickdraft_mod },
+            .{ .name = "quickengine_abi", .module = quickengine_abi_mod },
             .{ .name = "turbonax", .module = turbonax_mod },
             .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
             .{ .name = "turbonax_dense_int8", .module = turbonax_dense_int8_mod },

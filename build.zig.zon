@@ -30,6 +30,13 @@
             .url = "git+https://github.com/quicksilver-ai/quicksilver.git#be4e7d1924cf9d2b402da6c71e458aca7d392ee9",
             .hash = "quicksilver-0.1.0-v3PSM1-iAAJoZboEl1avQR23OF6SSap7LrL8S2WS6Ory",
         },
+        // Pinned Quicksilver copy-out Engine ABI v2 / Model ABI v3 definitions (#896:
+        // `packages/fsopen` + `packages/quickengine/src/{engine_abi,model_vtable}.zig`, zero
+        // runtime dependency so `quicksilver` stays 100% module-identical with `turbonax`).
+        .quicksilver_abi = .{
+            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#947d90f3a034058376bea63fd076dfdbbe960166",
+            .hash = "quicksilver-0.1.0-v3PSM5q1vgIn9-ty6IpQDra-UfBnPU4jAPkyFjcM2PVQ",
+        },
         // Pinned TurboNAX main (`ef59636d`: #95, every expert router gives equal scores to the highest index, as stock MLX).
         .turbonax = .{
             .url = "git+https://github.com/davidtai/turbonax.git#ef59636d39f543652fb341f5cf59af9d9e6cc208",

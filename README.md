@@ -4,7 +4,7 @@ Canonical reference implementation of a standalone Quicksilver `qpk` model runne
 
 ## Package Ownership & Zero-Vendoring Architecture
 
-- **Zero MLX:** `libqwen4.dylib` exports `qs_engine_v1` (direct `qsrv` ABI) and `qs_model_vtable_v1` with zero `libmlx` / `libmlxc` symbols.
+- **Zero MLX:** `libqwen4.dylib` exports `qs_engine_plugin_init_v2` (direct `qsrv` copy-out ABI v2) and `qs_model_vtable_v3` with zero `libmlx` / `libmlxc` symbols.
 - **Zero Vendoring:** Quicksilver runtime (`quicksilver`, `quickdraft`, `quickgroup_fusion`) and TurboNAX v2 composable NAX/FWHT/attention/GDN/HC/QSA/DFlash2 cores (`davidtai/turbonax`) are consumed via pinned dependencies (`quickpack.yaml` + `build.zig.zon`).
 - **Build-Time AOT `.metallib` (`rt_jit == 0`):** Every served KGDAG variant is static and build-time AOT-compiled into ONE `qwen4_served.metallib` from a single capture source (`src/shared/served_capture.zig`); all GPU arenas are prefaulted at load (`qwen4_gpu_prefault_pages_u32`).
 - **Two Clean First-Class Execution Routes (Fail-Closed Route-Pack Matching):**

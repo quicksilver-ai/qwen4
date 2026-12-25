@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Pure C-ABI `QsModelVtable` implementation (`qs_model_vtable_v1`) for `quicksilver-ai/qwen4`.
+//! Pure C-ABI `QsModelVtable` implementation (`qs_model_vtable_v3`, #896) for `quicksilver-ai/qwen4`.
 //!
 //! Byte-for-byte ABI compatible with `quicksilver/packages/quickengine/src/model_vtable.zig`
-//! and `engine_abi.zig`, with zero MLX dependency and zero GPU work inside `memory_stats`
-//! or `probe`. Supports both `routes/hint8` and `routes/oq4e` from one binary.
+//! and `engine_abi.zig` (ABI v2 / Model ABI v3), with zero MLX dependency, zero plugin pointers
+//! crossing the C ABI, and zero GPU work inside `memory_stats` or `probe`.
+//! Supports both `routes/hint8` and `routes/oq4e` from one binary.
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qe_abi = @import("quickengine_abi");
+const engine_abi = qe_abi.engine_abi;
+const model_vtable = qe_abi.model_vtable;
 const turbonax_nax_bf16 = @import("turbonax_nax_bf16");
 const engine_mod = @import("engine.zig");
 const route_mod = @import("route.zig");
@@ -17,186 +21,32 @@ const model_weights = @import("shared/model_weights.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const spec_tree = @import("shared/spec_tree.zig");
 
-pub const model_abi_version: u32 = 1;
+pub const model_abi_version = model_vtable.model_abi_version;
 pub const qwen4_version = "0.1.0";
 pub const qwen4_name = "qwen4";
 
-pub fn Span(comptime T: type) type {
-    return extern struct {
-        ptr: ?[*]const T = null,
-        len: usize = 0,
+pub const MAX_VERDICT_WHY_BYTES = engine_abi.MAX_VERDICT_WHY_BYTES;
+pub const MAX_LOG_MSG_BYTES = engine_abi.MAX_LOG_MSG_BYTES;
+pub const MAX_INFO_NAME_BYTES = engine_abi.MAX_INFO_NAME_BYTES;
+pub const MAX_INFO_VERSION_BYTES = engine_abi.MAX_INFO_VERSION_BYTES;
+pub const MAX_INFO_STARTUP_BYTES = engine_abi.MAX_INFO_STARTUP_BYTES;
+pub const MAX_INFO_EOS = engine_abi.MAX_INFO_EOS;
+pub const MAX_MODEL_NAME_BYTES = model_vtable.MAX_MODEL_NAME_BYTES;
+pub const MAX_MODEL_VERSION_BYTES = model_vtable.MAX_MODEL_VERSION_BYTES;
 
-        pub fn of(s: []const T) @This() {
-            return .{ .ptr = if (s.len > 0) s.ptr else null, .len = s.len };
-        }
-
-        pub fn slice(self: @This()) []const T {
-            return if (self.ptr) |p| p[0..self.len] else &.{};
-        }
-    };
-}
-
-pub const Str = Span(u8);
-
-pub const Verdict = extern struct {
-    code: Code = .ok,
-    why: Str = .{},
-
-    pub const Code = enum(u8) { ok, unsupported, too_large, busy, failed };
-    pub const ok: Verdict = .{};
-
-    pub fn refuse(code: Code, comptime why: []const u8) Verdict {
-        return .{ .code = code, .why = Str.of(why) };
-    }
-
-    pub fn isOk(self: Verdict) bool {
-        return self.code == .ok;
-    }
-};
-
-pub const Progress = enum(u8) {
-    load_total,
-    load_done,
-    load_slow,
-    prefill_todo,
-    prefill_done,
-};
-
-pub const Report = enum(u8) { props, metrics };
-
-pub const Host = extern struct {
-    size: u32 = @sizeOf(Host),
-    ctx: *anyopaque,
-    log: *const fn (ctx: *anyopaque, level: u8, msg: Str) callconv(.c) void,
-    wake: *const fn (ctx: *anyopaque) callconv(.c) void,
-    progress: ?*const fn (ctx: *anyopaque, what: Progress, n: i64) callconv(.c) void = null,
-};
-
-pub const Open = extern struct {
-    size: u32 = @sizeOf(Open),
-    model_dir: Str,
-    model_type: Str,
-    config_json: Str,
-    context: u32,
-    max_concurrent: u32,
-    memory_budget: u64,
-    settings_json: Str,
-    options_json: Str,
-    host: *const Host,
-};
-
-pub const CacheHint = extern struct {
-    history_len: u32 = 0,
-    key: u64 = 0,
-    keep: bool = true,
-    cold: bool = false,
-};
-
-pub const Memory = extern struct {
-    size: u32 = @sizeOf(Memory),
-    active: u64 = 0,
-    cache: u64 = 0,
-    peak: u64 = 0,
-};
-
-pub const LogitsDtype = enum(u8) {
-    f32 = 0,
-    f16 = 1,
-};
-
-pub const QsLogitsView = extern struct {
-    ptr: ?*const anyopaque = null,
-    len: u32 = 0,
-    dtype: LogitsDtype = .f32,
-};
-
-pub const QsModelInfo = extern struct {
-    size: u32 = @sizeOf(QsModelInfo),
-    name: Str = .{},
-    version: Str = .{},
-    startup: Str = .{},
-    vocab_size: u32 = 0,
-    context_window: u32 = 0,
-    max_concurrent: u32 = 1,
-    prefill_chunk_size: u32 = 512,
-    max_draft_tokens: u32 = 0,
-    embedding_dims: u32 = 0,
-    eos: Span(u32) = .{},
-    has_prefix_cache: bool = false,
-    owns_tokenizer: bool = false,
-    owns_template: bool = false,
-};
-
-pub const QsModelVtable = extern struct {
-    size: u32 = @sizeOf(QsModelVtable),
-    version: u32 = model_abi_version,
-
-    name: Str = .{},
-    model_version: Str = .{},
-
-    probe: *const fn (model_dir: Str, config_json: Str, out: *Verdict) callconv(.c) bool,
-    load_bytes: *const fn (o: *const Open, bytes: *u64) callconv(.c) Verdict,
-    context_for: ?*const fn (o: *const Open, out: *u32) callconv(.c) Verdict = null,
-    open: *const fn (o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) callconv(.c) ?*anyopaque,
-    close: *const fn (model: *anyopaque) callconv(.c) void,
-
-    alloc_slot: *const fn (
-        model: *anyopaque,
-        req_id: u64,
-        prompt: Span(u32),
-        cache_hint: *const CacheHint,
-        out_slot: *u32,
-        out_cached: *u32,
-    ) callconv(.c) Verdict,
-    free_slot: *const fn (model: *anyopaque, slot: u32, keep_prefix: bool, cache_key: u64) callconv(.c) void,
-    rewind_slot: *const fn (model: *anyopaque, slot: u32, new_len: u32) callconv(.c) Verdict,
-
-    prefill: *const fn (
-        model: *anyopaque,
-        slot: u32,
-        tokens: Span(u32),
-        pos_offset: u32,
-        is_last_chunk: bool,
-        out_logits: *QsLogitsView,
-    ) callconv(.c) Verdict,
-    decode_step: *const fn (
-        model: *anyopaque,
-        slots: Span(u32),
-        tokens: Span(u32),
-        out_logits: [*]QsLogitsView,
-    ) callconv(.c) Verdict,
-
-    draft_step: ?*const fn (
-        model: *anyopaque,
-        slot: u32,
-        last_token: u32,
-        max_draft: u32,
-        out_draft_tokens: [*]u32,
-        out_draft_probs: ?[*]f32,
-        out_n_draft: *u32,
-    ) callconv(.c) Verdict = null,
-    verify_step: ?*const fn (
-        model: *anyopaque,
-        slot: u32,
-        root_token: u32,
-        draft_tokens: Span(u32),
-        out_logits: [*]QsLogitsView,
-    ) callconv(.c) Verdict = null,
-
-    memory_stats: *const fn (model: *anyopaque, out: *Memory) callconv(.c) void,
-    trim: ?*const fn (model: *anyopaque, want_bytes: u64) callconv(.c) u64 = null,
-
-    tokenize: ?*const fn (model: *anyopaque, text: Str, specials: bool, out: [*]u32, cap: usize) callconv(.c) usize = null,
-    token_bytes: ?*const fn (model: *anyopaque, token: u32) callconv(.c) Str = null,
-    chat_template: ?*const fn (model: *anyopaque) callconv(.c) Str = null,
-    report_json: ?*const fn (model: *anyopaque, what: Report, out: *Str) callconv(.c) void = null,
-
-    pub fn validate(self: *const QsModelVtable) bool {
-        return self.size >= @sizeOf(QsModelVtable) and
-            self.version == model_abi_version and
-            self.name.len > 0;
-    }
-};
+pub const encodeStrTrunc = engine_abi.encodeStrTrunc;
+pub const Span = engine_abi.Span;
+pub const Str = engine_abi.Str;
+pub const Verdict = engine_abi.Verdict;
+pub const Progress = engine_abi.Progress;
+pub const Report = engine_abi.Report;
+pub const LogMsg = engine_abi.LogMsg;
+pub const Host = engine_abi.Host;
+pub const Open = engine_abi.Open;
+pub const CacheHint = engine_abi.CacheHint;
+pub const Memory = engine_abi.Memory;
+pub const QsModelInfo = model_vtable.QsModelInfo;
+pub const QsModelVtable = model_vtable.QsModelVtable;
 
 const Handle = struct {
     allocator: std.mem.Allocator,
@@ -204,17 +54,13 @@ const Handle = struct {
     gpu: ?metal_exec.MetalExecutor = null,
     eos_buf: [8]u32,
     eos_len: usize,
-    startup_buf: [256]u8 = @splat(0),
-    startup_len: usize = 0,
-    report_buf: [1024]u8 = @splat(0),
-    report_len: usize = 0,
 };
 
 fn verdictFromOpenError(err: anyerror) Verdict {
     const detail = model_weights.refusal();
     const withDetail = struct {
         fn make(code: Verdict.Code, fallback: []const u8, d: []const u8) Verdict {
-            return .{ .code = code, .why = Str.of(if (d.len > 0) d else fallback) };
+            return Verdict.named(code, if (d.len > 0) d else fallback);
         }
     }.make;
     return switch (err) {
@@ -368,7 +214,7 @@ fn cContextFor(o: *const Open, out: *u32) callconv(.c) Verdict {
     return Verdict.ok;
 }
 
-/// Exported C ABI (`qs_model_vtable_v1`) does not yet expose an explicit commit entry point
+/// Exported C ABI (`qs_model_vtable_v3`) does not yet expose an explicit commit entry point
 /// for read-only verify (`cVerifyStep`), so keep `max_draft_tokens = 0` on the C ABI until
 /// `QsModelVtable` gains commit support (review N2). `engine_entry.zig` queries internal
 /// drafter capacity via `internalMaxDraftTokens`.
@@ -468,7 +314,8 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
             std.fmt.bufPrint(&msg_buf, "qwen4 options_json error ({s}) on key '{s}'", .{ @errorName(err), bad_key_buf[0..bad_key_len] }) catch "qwen4 invalid options_json"
         else
             std.fmt.bufPrint(&msg_buf, "qwen4 options_json error: {s}", .{@errorName(err)}) catch "qwen4 invalid options_json";
-        o.host.log(o.host.ctx, 2, Str.of(msg));
+        const log_msg = LogMsg.from(2, msg);
+        o.host.log(o.host.ctx, &log_msg);
         out_verdict.* = verdictFromOpenError(err);
         return err;
     };
@@ -482,7 +329,8 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
     }) catch |err| {
         var msg_buf: [160]u8 = undefined;
         const msg = std.fmt.bufPrint(&msg_buf, "qwen4 openFromDir failed: {s}", .{@errorName(err)}) catch "qwen4 openFromDir failed";
-        o.host.log(o.host.ctx, 2, Str.of(msg));
+        const log_msg = LogMsg.from(2, msg);
+        o.host.log(o.host.ctx, &log_msg);
         out_verdict.* = verdictFromOpenError(err);
         return err;
     };
@@ -509,10 +357,11 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
                 error.MetalNaxUnavailable => null,
                 else => {
                     const v = verdictFromOpenError(err);
-                    const why = v.why.slice();
+                    const why = v.whySlice();
                     var msg_buf: [512]u8 = undefined;
                     const msg = std.fmt.bufPrint(&msg_buf, "qwen4 MetalExecutor.init failed (ctx={d} chunk={d}): {s}", .{ e.context_window, e.prefill_chunk, why }) catch "qwen4 MetalExecutor.init failed";
-                    self.o.host.log(self.o.host.ctx, 2, Str.of(msg));
+                    const log_msg = LogMsg.from(2, msg);
+                    self.o.host.log(self.o.host.ctx, &log_msg);
                     if (err != error.VerifyUnsupported) std.log.err("{s}", .{msg});
                     self.out_verdict.* = v;
                     return err;
@@ -536,8 +385,9 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         return err;
     };
 
+    var startup_buf: [MAX_INFO_STARTUP_BYTES]u8 = @splat(0);
     const startup = std.fmt.bufPrint(
-        &handle.startup_buf,
+        startup_buf[0 .. MAX_INFO_STARTUP_BYTES - 1],
         "qwen4 route={s} pack={s} layers={d} ctx={d} chunk={d} conc={d} gpu={s}",
         .{
             @tagName(handle.engine.active_route),
@@ -549,23 +399,22 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
             if (handle.gpu != null) "metal4-kgdag" else "config-only",
         },
     ) catch "";
-    handle.startup_len = startup.len;
 
     out_info.* = .{
-        .name = Str.of(qwen4_name),
-        .version = Str.of(qwen4_version),
-        .startup = Str.of(handle.startup_buf[0..handle.startup_len]),
+        .name = encodeStrTrunc(MAX_INFO_NAME_BYTES, qwen4_name),
+        .version = encodeStrTrunc(MAX_INFO_VERSION_BYTES, qwen4_version),
+        .startup = encodeStrTrunc(MAX_INFO_STARTUP_BYTES, startup),
         .vocab_size = handle.engine.cfg.vocab_size,
         .context_window = handle.engine.context_window,
         .max_concurrent = @intCast(handle.engine.slots.len),
         .prefill_chunk_size = handle.engine.prefill_chunk,
         .max_draft_tokens = exportedMaxDraftTokens(if (handle.gpu) |*g| g.maxDraftTokens() else 0),
         .embedding_dims = handle.engine.cfg.hidden_size,
-        .eos = Span(u32).of(handle.eos_buf[0..handle.eos_len]),
-        .has_prefix_cache = false,
-        .owns_tokenizer = false,
-        .owns_template = false,
+        .has_prefix_cache = 0,
+        .owns_tokenizer = 0,
+        .owns_template = 0,
     };
+    out_info.setEos(handle.eos_buf[0..handle.eos_len]);
     out_verdict.* = Verdict.ok;
     return handle;
 }
@@ -578,12 +427,17 @@ fn cClose(model: *anyopaque) callconv(.c) void {
     alloc.destroy(h);
 }
 
+fn slotFromSeq(seq: u64) ?u32 {
+    if (seq > std.math.maxInt(u32)) return null;
+    return @intCast(seq);
+}
+
 fn cAllocSlot(
     model: *anyopaque,
     req_id: u64,
     _: Span(u32),
     _: *const CacheHint,
-    out_slot: *u32,
+    out_slot: *u64,
     out_cached: *u32,
 ) callconv(.c) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
@@ -596,13 +450,15 @@ fn cAllocSlot(
     return Verdict.ok;
 }
 
-fn cFreeSlot(model: *anyopaque, slot: u32, _: bool, _: u64) callconv(.c) void {
+fn cFreeSlot(model: *anyopaque, seq: u64, _: u32, _: u64) callconv(.c) void {
+    const slot = slotFromSeq(seq) orelse return;
     const h: *Handle = @ptrCast(@alignCast(model));
     if (h.gpu) |*g| g.resetSlotState(slot);
     h.engine.freeSlot(slot) catch {};
 }
 
-fn cRewindSlot(model: *anyopaque, slot: u32, new_len: u32) callconv(.c) Verdict {
+fn cRewindSlot(model: *anyopaque, seq: u64, new_len: u32) callconv(.c) Verdict {
+    const slot = slotFromSeq(seq) orelse return Verdict.refuse(.failed, "invalid qwen4 slot");
     const h: *Handle = @ptrCast(@alignCast(model));
     h.engine.rewindSlot(slot, new_len) catch |err| switch (err) {
         error.InvalidSlot => return Verdict.refuse(.failed, "invalid qwen4 slot"),
@@ -613,83 +469,144 @@ fn cRewindSlot(model: *anyopaque, slot: u32, new_len: u32) callconv(.c) Verdict 
     return Verdict.ok;
 }
 
-fn cPrefill(
+fn logitsRowSlice(gpu: *const metal_exec.MetalExecutor, slot: u32, row_idx: usize, vocab: usize) ?[]const f32 {
+    const raw = gpu.logitsRowPtr(slot, row_idx) orelse return null;
+    const f32_ptr: [*]const f32 = @ptrCast(@alignCast(raw));
+    return f32_ptr[0..vocab];
+}
+
+/// Internal zero-copy prefill helper used by in-library `engine_entry.zig`.
+pub fn prefillSlice(
     model: *anyopaque,
     slot: u32,
-    tokens: Span(u32),
-    _: u32,
+    tokens: []const u32,
     is_last_chunk: bool,
-    out_logits: *QsLogitsView,
-) callconv(.c) Verdict {
+    out_row: *?[]const f32,
+) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
     if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
         return Verdict.refuse(.failed, "invalid qwen4 slot");
     }
     if (tokens.len == 0) return Verdict.refuse(.failed, "empty prefill token span");
-    out_logits.* = .{};
+    out_row.* = null;
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
-    _ = gpu.runForwardStep(slot, tokens.slice(), .prefill, is_last_chunk, ple_ptr, &h.engine.telemetry) catch |err| {
+    _ = gpu.runForwardStep(slot, tokens, .prefill, is_last_chunk, ple_ptr, &h.engine.telemetry) catch |err| {
         std.log.err("qwen4 metal prefill failed: {s}", .{@errorName(err)});
-        return .{ .code = .failed, .why = Str.of(@errorName(err)) };
+        return Verdict.named(.failed, @errorName(err));
     };
     _ = h.engine.advanceSlot(slot, @intCast(tokens.len)) catch {
         return Verdict.refuse(.failed, "qwen4 slot context overflow");
     };
     if (is_last_chunk) {
-        out_logits.* = .{
-            .ptr = gpu.logitsRowPtr(slot, 0),
-            .len = h.engine.cfg.vocab_size,
-            .dtype = .f32,
-        };
+        out_row.* = logitsRowSlice(gpu, slot, 0, h.engine.cfg.vocab_size);
     }
+    return Verdict.ok;
+}
+
+fn cPrefill(
+    model: *anyopaque,
+    seq: u64,
+    tokens: Span(u32),
+    _: u32,
+    is_last_chunk: bool,
+    out_logits: ?[*]f32,
+    out_logits_cap: usize,
+    out_logits_len: *usize,
+) callconv(.c) Verdict {
+    out_logits_len.* = 0;
+    const slot = slotFromSeq(seq) orelse return Verdict.refuse(.failed, "invalid qwen4 slot");
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const vocab: usize = h.engine.cfg.vocab_size;
+    if (is_last_chunk) {
+        if (out_logits == null or out_logits_cap < vocab) {
+            return Verdict.refuse(.failed, "prefill out_logits buffer too small");
+        }
+    }
+    var row_opt: ?[]const f32 = null;
+    const v = prefillSlice(model, slot, tokens.slice(), is_last_chunk, &row_opt);
+    if (!v.isOk()) return v;
+    if (is_last_chunk) {
+        const row = row_opt orelse return Verdict.refuse(.failed, "prefill produced no logits on last chunk");
+        if (row.len > out_logits_cap) return Verdict.refuse(.failed, "prefill out_logits buffer too small");
+        @memcpy(out_logits.?[0..row.len], row);
+        out_logits_len.* = row.len;
+    }
+    return Verdict.ok;
+}
+
+/// Internal zero-copy decode helper used by in-library `engine_entry.zig`.
+pub fn decodeStepSlice(
+    model: *anyopaque,
+    slot: u32,
+    token: u32,
+    out_row: *?[]const f32,
+) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
+        return Verdict.refuse(.failed, "invalid qwen4 slot");
+    }
+    out_row.* = null;
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
+    const one = [_]u32{token};
+    _ = gpu.runForwardStep(slot, &one, .decode_batch, true, ple_ptr, &h.engine.telemetry) catch |err| {
+        std.log.err("qwen4 metal decode_step failed: {s}", .{@errorName(err)});
+        return Verdict.named(.failed, @errorName(err));
+    };
+    _ = h.engine.advanceSlot(slot, 1) catch {
+        return Verdict.refuse(.failed, "qwen4 slot context overflow");
+    };
+    out_row.* = logitsRowSlice(gpu, slot, 0, h.engine.cfg.vocab_size);
     return Verdict.ok;
 }
 
 fn cDecodeStep(
     model: *anyopaque,
-    slots: Span(u32),
+    seqs: Span(u64),
     tokens: Span(u32),
-    out_logits: [*]QsLogitsView,
+    out_logits: [*]f32,
+    out_logits_cap: usize,
+    out_logits_len: *usize,
 ) callconv(.c) Verdict {
+    out_logits_len.* = 0;
     const h: *Handle = @ptrCast(@alignCast(model));
-    if (slots.len == 0 or slots.len != tokens.len) {
-        return Verdict.refuse(.failed, "decode_step slots/tokens length mismatch");
+    if (seqs.len == 0 or seqs.len != tokens.len) {
+        return Verdict.refuse(.failed, "decode_step seqs/tokens length mismatch");
     }
-    for (slots.slice()) |sl| {
+    const vocab: usize = h.engine.cfg.vocab_size;
+    const need = seqs.len * vocab;
+    if (out_logits_cap < need) {
+        return Verdict.refuse(.failed, "decode_step out_logits buffer too small");
+    }
+    for (seqs.slice()) |sq| {
+        const sl = slotFromSeq(sq) orelse return Verdict.refuse(.failed, "invalid qwen4 slot");
         if (sl >= h.engine.slots.len or !h.engine.slots[sl].in_use) {
             return Verdict.refuse(.failed, "invalid qwen4 slot");
         }
     }
-    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
-    const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
-    for (slots.slice(), tokens.slice(), 0..) |sl, tok, i| {
-        const one = [_]u32{tok};
-        _ = gpu.runForwardStep(sl, &one, .decode_batch, true, ple_ptr, &h.engine.telemetry) catch |err| {
-            std.log.err("qwen4 metal decode_step failed: {s}", .{@errorName(err)});
-            return .{ .code = .failed, .why = Str.of(@errorName(err)) };
-        };
-        _ = h.engine.advanceSlot(sl, 1) catch {
-            return Verdict.refuse(.failed, "qwen4 slot context overflow");
-        };
-        out_logits[i] = .{
-            .ptr = gpu.logitsRowPtr(sl, 0),
-            .len = h.engine.cfg.vocab_size,
-            .dtype = .f32,
-        };
+    for (seqs.slice(), tokens.slice(), 0..) |sq, tok, i| {
+        const sl = slotFromSeq(sq).?;
+        var row_opt: ?[]const f32 = null;
+        const v = decodeStepSlice(model, sl, tok, &row_opt);
+        if (!v.isOk()) return v;
+        const row = row_opt orelse return Verdict.refuse(.failed, "missing decode logits");
+        @memcpy(out_logits[i * vocab .. (i + 1) * vocab], row);
     }
+    out_logits_len.* = need;
     return Verdict.ok;
 }
 
 fn cDraftStep(
     model: *anyopaque,
-    slot: u32,
+    seq: u64,
     last_token: u32,
     max_draft: u32,
     out_draft_tokens: [*]u32,
     out_draft_probs: ?[*]f32,
     out_n_draft: *u32,
 ) callconv(.c) Verdict {
+    const slot = slotFromSeq(seq) orelse return Verdict.refuse(.failed, "invalid qwen4 slot");
     const h: *Handle = @ptrCast(@alignCast(model));
     if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
         return Verdict.refuse(.failed, "invalid qwen4 slot");
@@ -705,7 +622,7 @@ fn cDraftStep(
     }
     const n = gpu.draftStep(slot, last_token, cap, out_draft_tokens[0..cap]) catch |err| {
         std.log.err("qwen4 metal draft_step failed: {s}", .{@errorName(err)});
-        return .{ .code = .failed, .why = Str.of(@errorName(err)) };
+        return Verdict.named(.failed, @errorName(err));
     };
     if (out_draft_probs) |probs| {
         for (0..n) |i| probs[i] = 1.0;
@@ -744,12 +661,13 @@ pub fn draftLinearStep(
     return cDraftStep(model, slot, last_token, max_draft, out_draft_tokens, out_draft_probs, out_n_draft);
 }
 
-pub fn verifyLinearStep(
+/// Internal zero-copy linear verify helper used by in-library `engine_entry.zig`.
+pub fn verifyLinearSlice(
     model: *anyopaque,
     slot: u32,
     root_token: u32,
     draft_tokens: Span(u32),
-    out_logits: [*]QsLogitsView,
+    out_rows: []?[]const f32,
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
     if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
@@ -760,29 +678,31 @@ pub fn verifyLinearStep(
     if (validateVerifyStepArgs(draft_tokens.len, gpu.verify_ready, max_d, max_d)) |refusal| {
         return refusal;
     }
+    const total = 1 + draft_tokens.len;
+    if (out_rows.len < total) return Verdict.refuse(.failed, "out_rows buffer too small");
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.verifyLinearChain(slot, root_token, draft_tokens.slice(), ple_ptr, &h.engine.telemetry) catch |err| {
-        std.log.err("qwen4 metal verifyLinearStep failed: {s}", .{@errorName(err)});
-        return .{ .code = .failed, .why = Str.of(@errorName(err)) };
+        std.log.err("qwen4 metal verifyLinearSlice failed: {s}", .{@errorName(err)});
+        return Verdict.named(.failed, @errorName(err));
     };
-    const total = 1 + draft_tokens.len;
+    const vocab: usize = h.engine.cfg.vocab_size;
     for (0..total) |i| {
-        out_logits[i] = .{
-            .ptr = gpu.logitsRowPtr(slot, i),
-            .len = h.engine.cfg.vocab_size,
-            .dtype = .f32,
-        };
+        out_rows[i] = logitsRowSlice(gpu, slot, i, vocab);
     }
     return Verdict.ok;
 }
 
 fn cVerifyStep(
     model: *anyopaque,
-    slot: u32,
+    seq: u64,
     root_token: u32,
     draft_tokens: Span(u32),
-    out_logits: [*]QsLogitsView,
+    out_logits: [*]f32,
+    out_logits_cap: usize,
+    out_logits_len: *usize,
 ) callconv(.c) Verdict {
+    out_logits_len.* = 0;
+    const slot = slotFromSeq(seq) orelse return Verdict.refuse(.failed, "invalid qwen4 slot");
     const h: *Handle = @ptrCast(@alignCast(model));
     if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
         return Verdict.refuse(.failed, "invalid qwen4 slot");
@@ -792,7 +712,19 @@ fn cVerifyStep(
     if (validateVerifyStepArgs(draft_tokens.len, gpu.verify_ready, max_d, exportedMaxDraftTokens(max_d))) |refusal| {
         return refusal;
     }
-    return verifyLinearStep(model, slot, root_token, draft_tokens, out_logits);
+    const vocab: usize = h.engine.cfg.vocab_size;
+    const total = 1 + draft_tokens.len;
+    const need = total * vocab;
+    if (out_logits_cap < need) return Verdict.refuse(.failed, "verify_step out_logits buffer too small");
+    var rows: [spec_decode.MAX_VERIFY_TOKENS]?[]const f32 = @splat(null);
+    const v = verifyLinearSlice(model, slot, root_token, draft_tokens, rows[0..total]);
+    if (!v.isOk()) return v;
+    for (0..total) |i| {
+        const row = rows[i] orelse return Verdict.refuse(.failed, "missing verify logits row");
+        @memcpy(out_logits[i * vocab .. (i + 1) * vocab], row);
+    }
+    out_logits_len.* = need;
+    return Verdict.ok;
 }
 
 /// Active speculative drafter kind (`.dflash2`, `.mtp`, or `null` when drafting is off).
@@ -853,7 +785,7 @@ pub fn draftSpeculativeTree(
     }
     out_tree.* = gpu.draftSpeculativeTree(slot, root_token, cap, stop_tokens, &h.engine.telemetry) catch |err| {
         std.log.err("qwen4 metal draftSpeculativeTree failed: {s}", .{@errorName(err)});
-        return .{ .code = .failed, .why = Str.of(@errorName(err)) };
+        return Verdict.named(.failed, @errorName(err));
     };
     return Verdict.ok;
 }
@@ -873,7 +805,7 @@ pub fn verifySpeculativeTree(
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.verifySpeculativeTree(slot, tree, out_verify_argmax, ple_ptr, &h.engine.telemetry) catch |err| {
         std.log.err("qwen4 metal verifySpeculativeTree failed: {s}", .{@errorName(err)});
-        return .{ .code = .failed, .why = Str.of(@errorName(err)) };
+        return Verdict.named(.failed, @errorName(err));
     };
     return Verdict.ok;
 }
@@ -884,7 +816,7 @@ pub fn verifySpeculativeTreeLogits(
     model: *anyopaque,
     slot: u32,
     tree: *const spec_tree.SpecTree,
-    out_verify_logits: []QsLogitsView,
+    out_verify_logits: []?[]const f32,
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
     if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
@@ -892,15 +824,13 @@ pub fn verifySpeculativeTreeLogits(
     }
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     if (out_verify_logits.len < tree.len) return Verdict.refuse(.failed, "out_verify_logits buffer too small");
-    var row_slices: [@import("shared/spec_decode.zig").MAX_VERIFY_TOKENS]?[]const f32 = @splat(null);
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
-    _ = gpu.verifySpeculativeTreeLogits(slot, tree, row_slices[0..tree.len], ple_ptr, &h.engine.telemetry) catch |err| {
+    _ = gpu.verifySpeculativeTreeLogits(slot, tree, out_verify_logits[0..tree.len], ple_ptr, &h.engine.telemetry) catch |err| {
         std.log.err("qwen4 metal verifySpeculativeTreeLogits failed: {s}", .{@errorName(err)});
-        return .{ .code = .failed, .why = Str.of(@errorName(err)) };
+        return Verdict.named(.failed, @errorName(err));
     };
     for (0..tree.len) |vi| {
-        const rs = row_slices[vi] orelse return Verdict.refuse(.failed, "missing verify tree logits row");
-        out_verify_logits[vi] = .{ .ptr = rs.ptr, .len = @intCast(rs.len) };
+        if (out_verify_logits[vi] == null) return Verdict.refuse(.failed, "missing verify tree logits row");
     }
     return Verdict.ok;
 }
@@ -925,7 +855,7 @@ pub fn verifySpeculativeTreeTopK(
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.verifySpeculativeTreeTopK(slot, tree, k_req, out_vals[0..need], out_ids[0..need], ple_ptr, &h.engine.telemetry) catch |err| {
         std.log.err("qwen4 metal verifySpeculativeTreeTopK failed: {s}", .{@errorName(err)});
-        return .{ .code = .failed, .why = Str.of(@errorName(err)) };
+        return Verdict.named(.failed, @errorName(err));
     };
     return Verdict.ok;
 }
@@ -948,7 +878,7 @@ pub fn decodeStepTopK(
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.runDecodeStepTopK(slot, token, k_req, out_vals[0..k_req], out_ids[0..k_req], ple_ptr, &h.engine.telemetry) catch |err| {
         std.log.err("qwen4 metal decodeStepTopK failed: {s}", .{@errorName(err)});
-        return .{ .code = .failed, .why = Str.of(@errorName(err)) };
+        return Verdict.named(.failed, @errorName(err));
     };
     _ = h.engine.advanceSlot(slot, 1) catch {
         return Verdict.refuse(.failed, "qwen4 slot context overflow");
@@ -991,7 +921,7 @@ pub fn runGreedySpeculativeRound(
         &h.engine.telemetry,
     ) catch |err| {
         std.log.err("qwen4 metal runGreedySpeculativeRound failed: {s}", .{@errorName(err)});
-        return .{ .code = .failed, .why = Str.of(@errorName(err)) };
+        return Verdict.named(.failed, @errorName(err));
     };
     out_n_draft.* = res.n_draft;
     return Verdict.ok;
@@ -1012,7 +942,7 @@ pub fn commitSpeculative(
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     gpu.commitSpeculativeRound(slot, accepted, verified_tokens, ple_ptr, &h.engine.telemetry) catch |err| {
         std.log.err("qwen4 metal commitSpeculativeRound failed: {s}", .{@errorName(err)});
-        return .{ .code = .failed, .why = Str.of(@errorName(err)) };
+        return Verdict.named(.failed, @errorName(err));
     };
     _ = h.engine.advanceSlot(slot, @intCast(accepted + 1)) catch {
         return Verdict.refuse(.failed, "qwen4 slot context overflow");
@@ -1036,7 +966,7 @@ pub fn commitSpeculativeTree(
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     gpu.commitSpeculativeTree(slot, accepted, verified_tokens, accepted_path, ple_ptr, &h.engine.telemetry) catch |err| {
         std.log.err("qwen4 metal commitSpeculativeTree failed: {s}", .{@errorName(err)});
-        return .{ .code = .failed, .why = Str.of(@errorName(err)) };
+        return Verdict.named(.failed, @errorName(err));
     };
     _ = h.engine.advanceSlot(slot, @intCast(accepted + 1)) catch {
         return Verdict.refuse(.failed, "qwen4 slot context overflow");
@@ -1075,7 +1005,7 @@ pub fn commitAndDraftNextTree(
         &h.engine.telemetry,
     ) catch |err| {
         std.log.err("qwen4 metal commitAndDraftNextTree failed: {s}", .{@errorName(err)});
-        return .{ .code = .failed, .why = Str.of(@errorName(err)) };
+        return Verdict.named(.failed, @errorName(err));
     };
     _ = h.engine.advanceSlot(slot, @intCast(accepted + 1)) catch {
         return Verdict.refuse(.failed, "qwen4 slot context overflow");
@@ -1100,14 +1030,15 @@ fn cMemoryStats(model: *anyopaque, out: *Memory) callconv(.c) void {
     };
 }
 
-fn cReportJson(model: *anyopaque, what: Report, out: *Str) callconv(.c) void {
+fn cReportJson(model: *anyopaque, what: Report, out_buf: ?[*]u8, cap: usize) callconv(.c) usize {
     const h: *Handle = @ptrCast(@alignCast(model));
     const total_calls = h.engine.telemetry.total();
     const cmd_bufs: u32 = if (h.gpu) |*g| (if (g.last_receipt) |r| r.command_buffers else 0) else 0;
     const drains: u32 = if (h.gpu) |*g| (if (g.last_receipt) |r| r.host_sync_drains else 0) else 0;
+    var tmp: [1024]u8 = undefined;
     const s = switch (what) {
         .props => std.fmt.bufPrint(
-            &h.report_buf,
+            &tmp,
             "{{\"engine\":\"qwen4\",\"version\":\"{s}\",\"route\":\"{s}\",\"pack\":\"{s}\",\"layers\":{d},\"context_window\":{d},\"gpu_bound\":{any}}}",
             .{
                 qwen4_version,
@@ -1119,7 +1050,7 @@ fn cReportJson(model: *anyopaque, what: Report, out: *Str) callconv(.c) void {
             },
         ) catch "",
         .metrics => std.fmt.bufPrint(
-            &h.report_buf,
+            &tmp,
             "{{\"route\":\"{s}\",\"total_kernel_calls\":{d},\"cmd_bufs\":{d},\"drains\":{d},\"active_slots\":{d}}}",
             .{
                 @tagName(h.engine.active_route),
@@ -1136,13 +1067,16 @@ fn cReportJson(model: *anyopaque, what: Report, out: *Str) callconv(.c) void {
             },
         ) catch "",
     };
-    h.report_len = s.len;
-    out.* = Str.of(h.report_buf[0..h.report_len]);
+    if (out_buf) |dst| {
+        const n = @min(s.len, cap);
+        if (n > 0) @memcpy(dst[0..n], s[0..n]);
+    }
+    return s.len;
 }
 
 pub const vtable: QsModelVtable = .{
-    .name = Str.of(qwen4_name),
-    .model_version = Str.of(qwen4_version),
+    .name = encodeStrTrunc(MAX_MODEL_NAME_BYTES, qwen4_name),
+    .model_version = encodeStrTrunc(MAX_MODEL_VERSION_BYTES, qwen4_version),
     .probe = cProbe,
     .load_bytes = cLoadBytes,
     .context_for = cContextFor,
@@ -1159,15 +1093,41 @@ pub const vtable: QsModelVtable = .{
     .report_json = cReportJson,
 };
 
-/// Exported C-ABI entrypoint symbol for `quickengine` dynamic registration.
-pub export fn qs_model_vtable_v1() callconv(.c) *const QsModelVtable {
-    return &vtable;
+/// Copy-out C-ABI entrypoint symbol for `quickengine` dynamic registration (Model ABI v3, #896).
+pub export fn qs_model_vtable_v3(
+    out_table: ?*QsModelVtable,
+    cap: u32,
+    out_written: ?*u32,
+) callconv(.c) c_int {
+    const written = out_written orelse return -1;
+    written.* = 0;
+    const dst = out_table orelse return -1;
+    if (cap < @sizeOf(QsModelVtable)) return -1;
+    dst.* = vtable;
+    written.* = @sizeOf(QsModelVtable);
+    return 0;
 }
 
-test "vtable: [review-fix] exported qs_model_vtable_v1 reports max_draft_tokens = 0 (N2)" {
+/// Convenience helper for in-process Zig tests reading the copy-out `QsModelVtable`.
+pub fn loadVtableV3() QsModelVtable {
+    var out: QsModelVtable = undefined;
+    var written: u32 = 0;
+    const rc = qs_model_vtable_v3(&out, @sizeOf(QsModelVtable), &written);
+    std.debug.assert(rc == 0 and written == @sizeOf(QsModelVtable));
+    return out;
+}
+
+test "vtable: [review-fix] exported qs_model_vtable_v3 reports max_draft_tokens = 0 (N2)" {
     const testing = std.testing;
     try testing.expectEqual(@as(u32, 0), exportedMaxDraftTokens(0));
     try testing.expectEqual(@as(u32, 0), exportedMaxDraftTokens(7));
+    var out: QsModelVtable = undefined;
+    var written: u32 = 0;
+    try testing.expectEqual(@as(c_int, -1), qs_model_vtable_v3(&out, @sizeOf(QsModelVtable) - 8, &written));
+    try testing.expectEqual(@as(u32, 0), written);
+    try testing.expectEqual(@as(c_int, 0), qs_model_vtable_v3(&out, @sizeOf(QsModelVtable), &written));
+    try testing.expectEqual(@as(u32, @sizeOf(QsModelVtable)), written);
+    try testing.expect(out.validate());
 }
 
 test "vtable: [review-fix] failed cOpen cleans up engine without leaks on OOM or init failure (N3)" {
@@ -1189,7 +1149,7 @@ test "vtable: [review-fix] failed cOpen cleans up engine without leaks on OOM or
     const dir_path = path_buf[0..dir_len];
 
     const DummyHost = struct {
-        fn log(_: *anyopaque, _: u8, _: Str) callconv(.c) void {}
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
         fn wake(_: *anyopaque) callconv(.c) void {}
     };
     var dummy_ctx: u8 = 0;
@@ -1307,7 +1267,7 @@ test "vtable: [verify-ready] V07 verify_step refuses 0/8/63 drafts, no drafter, 
         try testing.expect(validateVerifyStepArgs(ok_len, true, 7, 7) == null);
     }
 
-    // 2. End-to-end exported qs_model_vtable_v1().verify_step refusal leaves slot seq_len untouched.
+    // 2. End-to-end exported qs_model_vtable_v3().verify_step refusal leaves slot seq_len untouched.
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const cfg_json =
@@ -1320,7 +1280,7 @@ test "vtable: [verify-ready] V07 verify_step refuses 0/8/63 drafts, no drafter, 
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir_len = try tmp.dir.realPathFile(io, ".", &path_buf);
     const DummyHost = struct {
-        fn log(_: *anyopaque, _: u8, _: Str) callconv(.c) void {}
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
         fn wake(_: *anyopaque) callconv(.c) void {}
     };
     var dummy_ctx: u8 = 0;
@@ -1338,27 +1298,29 @@ test "vtable: [verify-ready] V07 verify_step refuses 0/8/63 drafts, no drafter, 
     };
     var info: QsModelInfo = .{};
     var verdict: Verdict = .{};
-    const vt = qs_model_vtable_v1();
-    const mh = vt.open(&open_args, &info, &verdict) orelse return error.TestUnexpectedResult;
-    defer vt.close(mh);
+    const vt = loadVtableV3();
+    const mh = vt.open.?(&open_args, &info, &verdict) orelse return error.TestUnexpectedResult;
+    defer vt.close.?(mh);
     try testing.expectEqual(@as(u32, 0), info.max_draft_tokens);
 
-    var slot: u32 = 99;
+    var slot: u64 = 99;
     var cached: u32 = 99;
     const prompt = [_]u32{ 1, 2, 3 };
     const hint: CacheHint = .{};
-    try testing.expect(vt.alloc_slot(mh, 1, Span(u32).of(&prompt), &hint, &slot, &cached).isOk());
-    defer vt.free_slot(mh, slot, false, 0);
+    try testing.expect(vt.alloc_slot.?(mh, 1, Span(u32).of(&prompt), &hint, &slot, &cached).isOk());
+    defer vt.free_slot.?(mh, slot, 0, 0);
 
     const h: *Handle = @ptrCast(@alignCast(mh));
-    _ = try h.engine.advanceSlot(slot, 17);
-    const seq_before = h.engine.slots[slot].seq_len;
+    _ = try h.engine.advanceSlot(@intCast(slot), 17);
+    const seq_before = h.engine.slots[@intCast(slot)].seq_len;
 
     var drafts63: [63]u32 = @splat(5);
-    var v_logits: [64]QsLogitsView = @splat(.{});
+    var v_logits: [64]f32 = @splat(0.0);
+    var v_len: usize = 0;
     for ([_]usize{ 0, 3, 8, 63 }) |n_d| {
-        const vv = vt.verify_step.?(mh, slot, 42, Span(u32).of(drafts63[0..n_d]), &v_logits);
+        const vv = vt.verify_step.?(mh, slot, 42, Span(u32).of(drafts63[0..n_d]), &v_logits, v_logits.len, &v_len);
         try testing.expect(!vv.isOk());
-        try testing.expectEqual(seq_before, h.engine.slots[slot].seq_len);
+        try testing.expectEqual(@as(usize, 0), v_len);
+        try testing.expectEqual(seq_before, h.engine.slots[@intCast(slot)].seq_len);
     }
 }
