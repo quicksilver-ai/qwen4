@@ -506,7 +506,7 @@ pub fn encodeMtpObservePairs(
 
     const mixed = try scratch.allocTensor(&.{ s_i32, h }, .bfloat16);
     const hc_sc = try allocHcScratch(scratch, s_i32, hc, h, lr, ones_lr_host, two_s_host, mtp_splitk, weights.active_route == .oq4e);
-    _ = try forward_dataflow.encodeHcReadFused(dev, pcache, enc, h_cur, mtp_w.hc_attn, cfg.rms_norm_eps, mixed, null, null, hc_sc, null);
+    try forward_dataflow.encodeHcReadFused(dev, pcache, enc, h_cur, mtp_w.hc_attn, cfg.rms_norm_eps, mixed, null, null, hc_sc);
 
     // Project ONLY K, V, and idx_qk (sharing one ActCache — skips Q completely!).
     const k_raw = try scratch.allocTensor(&.{ s_i32, @intCast(hkv), @intCast(hd) }, .bfloat16);
@@ -833,7 +833,7 @@ pub fn encodeMtpDraftChain(
         };
 
         // 1. HC_attn
-        _ = try forward_dataflow.encodeHcReadFused(dev, pcache, enc, h_cur, mtp_w.hc_attn, cfg.rms_norm_eps, mixed, inj_a, null, hc_sc, null);
+        try forward_dataflow.encodeHcReadFused(dev, pcache, enc, h_cur, mtp_w.hc_attn, cfg.rms_norm_eps, mixed, inj_a, null, hc_sc);
 
         // 2. Self-attention (READ-ONLY on live mtp_st KV/QSA; writes row `d_idx` to overlay `draft_{k,v,kraw}`)
         const q_rot = try scratch.allocTensor(&.{ 1, @intCast(hq), 1, @intCast(hd) }, .bfloat16);
@@ -1093,7 +1093,7 @@ pub fn encodeMtpDraftChain(
         enc.memoryBarrierBuffers();
 
         // 3. HC_mlp (fuses deferred attn write)
-        _ = try forward_dataflow.encodeHcReadFused(
+        try forward_dataflow.encodeHcReadFused(
             dev,
             pcache,
             enc,
@@ -1104,7 +1104,6 @@ pub fn encodeMtpDraftChain(
             inj_m,
             .{ .prev_out = br_out, .prev_inj = inj_a, .h_next = h_nxt },
             hc_sc,
-            null,
         );
         std.mem.swap(qs.Tensor, &h_cur, &h_nxt);
 
@@ -1113,7 +1112,7 @@ pub fn encodeMtpDraftChain(
         enc.memoryBarrierBuffers();
 
         // 5. Final MTP Mixer (fuses deferred MLP write into `h_nxt` = next MTP head stream!)
-        _ = try forward_dataflow.encodeHcReadFused(
+        try forward_dataflow.encodeHcReadFused(
             dev,
             pcache,
             enc,
@@ -1124,7 +1123,6 @@ pub fn encodeMtpDraftChain(
             null,
             .{ .prev_out = br_out, .prev_inj = inj_m, .h_next = h_nxt },
             hc_sc,
-            null,
         );
         // Save next stream `[1, hc*h]` into `mtp_st.draft_stream` for step `d_idx + 1`.
         try qs.ops.copyStrided(dev, pcache, enc, try viewAs(h_nxt, &.{ 1, kh }, .bfloat16), mtp_st.draft_stream);

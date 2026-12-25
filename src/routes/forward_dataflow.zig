@@ -62,6 +62,7 @@ pub const DataflowError = qs.Error ||
         InvalidDraftDepth,
         SlowFallbackRefused,
         VerifyUnsupported,
+        TransientExpertsNotUnpacked,
     };
 
 pub const VerifyRefusalKind = enum {
@@ -489,16 +490,25 @@ pub const DeferredHcWrite = struct {
 
 pub const HC_DEC_MAX_M: u32 = 64;
 
-/// Optional HINT4L gate_up unpack (`[E, N, K]` int8) overlapped in two halves (`0..E/2`, `E/2..E`)
-/// with `encodeHcPrefillDown` (Wave 1) and `encodeHcUpMixPrefillFromH` (Wave 3) inside `HC_MLP`.
-/// Caller guarantees `q_out.byteOffset() >= sc.hc_phase_end` so `PHASE_HC` and `q_out` are strictly disjoint.
+/// Transient HINT4L gate_up unpack descriptor (`[E, N, K]` int8) co-scheduled with
+/// compute-bound prefill GEMMs (`o_proj`, `router|shared_s1`, `shared_down|moe_s1`).
 pub const OverlapHint4lUnpack = struct {
     w_pack: qs.Tensor,
     m_scales: qs.Tensor,
     q_out: qs.Tensor,
-    run_half0: bool = true,
-    run_half1: bool = true,
 };
+
+/// Fail-closed check before unpacked Coop Stage-1: if transient HINT4L `gate_up` unpack was
+/// required (`!use_inline_h4l_s1` and no cached `gu_w_i8`), both halves must have been unpacked.
+pub fn verifyTransientGuUnpacked(
+    requires_unpacked_gu: bool,
+    half0_unpacked: bool,
+    half1_unpacked: bool,
+) DataflowError!void {
+    if (requires_unpacked_gu and (!half0_unpacked or !half1_unpacked)) {
+        return error.TransientExpertsNotUnpacked;
+    }
+}
 
 fn canSplitHint4lHalf(w_pack: qs.Tensor, m_scales: qs.Tensor) bool {
     return w_pack.ndim == 3 and m_scales.ndim == 3 and w_pack.shape[0] >= 2 and @rem(w_pack.shape[0], 2) == 0;
@@ -569,8 +579,6 @@ fn encodeHint4lUnpackHalf(
 /// - Decode/verify & small prefill (`1 <= M <= 64`, matching plugin `MLX_SERVE_QWEN4_HC_DEC_MAX_M=64`):
 ///   `encodeHcL1Fast` -> `encodeHcL2U2v` tiled in `<= 8`-row slices (0-ULP bit-equal to plugin)
 /// - Large prefill (`M > 64`): `encodeHcPrefillDown` -> `encodeHcSiluQuantRfPart` -> `encodeHcUpMixPrefillFromH` (3 launches)
-///   When `overlap_gu` is supplied on prefill, splits HINT4L `gate_up` unpack across Wave 1 & Wave 3
-///   and returns `true`; otherwise returns `false`.
 /// - Falls back to generic `encodeHcWrite` + `encodeHcRead` for `routes/oq4e` or non-(4, 2048, 256) test geometry.
 pub fn encodeHcReadFused(
     dev: qs.Device,
@@ -583,8 +591,7 @@ pub fn encodeHcReadFused(
     inj_out: ?qs.Tensor,
     deferred: ?DeferredHcWrite,
     sc: HcScratch,
-    overlap_gu: ?OverlapHint4lUnpack,
-) DataflowError!bool {
+) DataflowError!void {
     const m_u32: u32 = @intCast(h_stream.shape[0]);
     const hc_cnt: u32 = @intCast(h_stream.shape[1]);
     const h_dim: u32 = @intCast(h_stream.shape[2]);
@@ -631,7 +638,7 @@ pub fn encodeHcReadFused(
             .inv_hc = 1.0, // `loadHcBlock` already scaled down/inject by 1/HC
         });
         enc.memoryBarrierBuffers();
-        return false;
+        return;
     }
 
     const eps_ok = @as(u32, @bitCast(eps)) == turbonax_hc.graphs.SUPPORTED_EPS_BITS;
@@ -702,17 +709,13 @@ pub fn encodeHcReadFused(
             enc.memoryBarrierBuffers();
             row_off += bm_u32;
         }
-        return false;
+        return;
     }
 
     if (weights_ok and m_u32 > HC_DEC_MAX_M and
         sc.inv_rms_f32 != null and sc.down_part_f16 != null and sc.act_q_i8 != null and sc.act_s_f32 != null and
         (deferred == null or inj_out != null))
     {
-        const do_split_gu = if (overlap_gu) |u|
-            ((u.run_half0 or u.run_half1) and canSplitHint4lHalf(u.w_pack, u.m_scales))
-        else
-            false;
         _ = try turbonax_hc.encodeHcPrefillDown(dev, cache, enc, .{
             .h_in = h_stream,
             .norm_w = hc.hc_norm,
@@ -726,7 +729,6 @@ pub fn encodeHcReadFused(
             .down_part = sc.down_part_f16.?,
             .inj_part = if (inj_out != null) sc.inj_part_pf_f32.? else null,
         });
-        if (do_split_gu and overlap_gu.?.run_half0) try encodeHint4lUnpackHalf(dev, cache, enc, overlap_gu.?, 0, 0);
         enc.memoryBarrierBuffers();
         _ = try turbonax_hc.encodeHcSiluQuantRfPart(dev, cache, enc, .{
             .down_part = sc.down_part_f16.?,
@@ -747,9 +749,8 @@ pub fn encodeHcReadFused(
             .mixed = mixed_out,
             .variant = if (m_u32 >= 64) .bn128_swz1 else .bn32_swz0,
         });
-        if (do_split_gu and overlap_gu.?.run_half1) try encodeHint4lUnpackHalf(dev, cache, enc, overlap_gu.?, 1, 0);
         enc.memoryBarrierBuffers();
-        return do_split_gu;
+        return;
     }
 
     // Generic fallback (`routes/oq4e` or non-(4, 2048, 256) synthetic tests).
@@ -762,7 +763,6 @@ pub fn encodeHcReadFused(
         h_use = d.h_next;
     }
     try encodeHcRead(dev, cache, enc, h_use, hc, eps, mixed_out, inj_out, sc);
-    return false;
 }
 
 /// Fast-path weight/device capabilities inferred from `LoadedQwen4Weights` so `BufferPlan`
@@ -4264,7 +4264,7 @@ pub fn encodeForwardStepIntoEncoder(
             .prev_inj = inj_cur,
             .h_next = h_nxt,
         } else null;
-        _ = try encodeHcReadFused(dev, pcache, enc, h_cur, lw.hc_attn, cfg.rms_norm_eps, mixed, inj_nxt, pre_attn_def, hc_sc, null);
+        try encodeHcReadFused(dev, pcache, enc, h_cur, lw.hc_attn, cfg.rms_norm_eps, mixed, inj_nxt, pre_attn_def, hc_sc);
         if (deferred_write) {
             std.mem.swap(qs.Tensor, &h_cur, &h_nxt);
             deferred_write = false;
@@ -5750,17 +5750,11 @@ pub fn encodeForwardStepIntoEncoder(
         }
 
         // 3 & 4. Fused post-attention HC write + pre-MLP HC read (`turbonax_hc` deferred write).
-        // Skip overlapping `gate_up` unpack with DRAM-bound `hc_up_mix`; co-schedule remaining
-        // `gate_up` unpack with compute-bound `router | shared_s1` below (`cosched40`).
-        const gu_unpacked_in_hc = try encodeHcReadFused(dev, pcache, enc, h_cur, lw.hc_mlp, cfg.rms_norm_eps, mixed, inj_nxt, .{
+        try encodeHcReadFused(dev, pcache, enc, h_cur, lw.hc_mlp, cfg.rms_norm_eps, mixed, inj_nxt, .{
             .prev_out = br_out,
             .prev_inj = inj_cur,
             .h_next = h_nxt,
-        }, hc_sc, null);
-        if (gu_unpacked_in_hc) {
-            gu_half0_unpacked = true;
-            gu_half1_unpacked = true;
-        }
+        }, hc_sc);
         telemetry.record(.hc_mix);
         std.mem.swap(qs.Tensor, &h_cur, &h_nxt);
         std.mem.swap(qs.Tensor, &inj_cur, &inj_nxt);
@@ -6050,15 +6044,17 @@ pub fn encodeForwardStepIntoEncoder(
                 try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, lw.moe.shared_gate, sh_g.?, &moe_cache, lin_sc_h);
                 try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, lw.moe.shared_up, sh_u.?, &moe_cache, lin_sc_h);
             }
-            if (transient_h4l) |e| {
-                if (!gu_unpacked_in_hc) {
-                    _ = try qwen4_model.dispatch.encodeHint4lUnpackG16U64(dev, pcache, enc, .{
-                        .w_pack = e.gu_w,
-                        .m_scales = e.gu_m,
-                        .q_out = sc.moe_h4l_gu_i8.?,
-                        .total_rows = @intCast(@as(i64, e.gu_w.shape[0]) * @as(i64, e.gu_w.shape[1])),
-                        .k_dim = @intCast(e.gu_w.shape[2] * 2),
-                    });
+            if (gu_unpack_opt) |gu| {
+                if (!gu_half0_unpacked and !gu_half1_unpacked) {
+                    try encodeHint4lUnpackFull(dev, pcache, enc, gu, HINT4L_PREFILL_UNPACK_COSCHED_TGS);
+                    gu_half0_unpacked = true;
+                    gu_half1_unpacked = true;
+                } else if (!gu_half0_unpacked and canSplitHint4lHalf(gu.w_pack, gu.m_scales)) {
+                    try encodeHint4lUnpackHalf(dev, pcache, enc, gu, 0, HINT4L_PREFILL_UNPACK_COSCHED_TGS);
+                    gu_half0_unpacked = true;
+                } else if (!gu_half1_unpacked and canSplitHint4lHalf(gu.w_pack, gu.m_scales)) {
+                    try encodeHint4lUnpackHalf(dev, pcache, enc, gu, 1, HINT4L_PREFILL_UNPACK_COSCHED_TGS);
+                    gu_half1_unpacked = true;
                 }
             }
             enc.memoryBarrierBuffers();
@@ -6366,6 +6362,7 @@ pub fn encodeForwardStepIntoEncoder(
                     .act_sw = moe_mid,
                 });
             } else {
+                try verifyTransientGuUnpacked(gu_unpack_opt != null, gu_half0_unpacked, gu_half1_unpacked);
                 _ = try turbonax_nax_int8.encodeMoeCoopStage1DirectB256(dev, pcache, enc, .{
                     .xq = xq,
                     .w_gu = cw.w_gu.?,
@@ -6739,7 +6736,7 @@ pub fn encodeForwardStepIntoEncoder(
             .prev_inj = inj_final,
             .h_next = h_final_nxt,
         } else null;
-        _ = try encodeHcReadFused(dev, pcache, enc, h_final, weights.final_mixer, cfg.rms_norm_eps, mix_final, null, final_def, hc_final, null);
+        try encodeHcReadFused(dev, pcache, enc, h_final, weights.final_mixer, cfg.rms_norm_eps, mix_final, null, final_def, hc_final);
         // Capture post-Layer-39 pre-mixer trunk stream `[m, hc*h]` for read-only verify (`commitSpeculativeRound`)!
         if (is_readonly_verify) {
             const vc = &slot_state.verify_capture.?;
@@ -7372,6 +7369,15 @@ test "forward_dataflow: o_proj unpack overlap (Step A, +0 GiB) BufferPlan non-al
         try testing.expect(gu_off >= att_q_end);
         try testing.expect(gu_off >= att_s_end);
     }
+}
+
+test "forward_dataflow: verifyTransientGuUnpacked fails closed when either half was not unpacked" {
+    const testing = std.testing;
+    try verifyTransientGuUnpacked(false, false, false);
+    try verifyTransientGuUnpacked(true, true, true);
+    try testing.expectError(error.TransientExpertsNotUnpacked, verifyTransientGuUnpacked(true, false, false));
+    try testing.expectError(error.TransientExpertsNotUnpacked, verifyTransientGuUnpacked(true, true, false));
+    try testing.expectError(error.TransientExpertsNotUnpacked, verifyTransientGuUnpacked(true, false, true));
 }
 
 test "forward_dataflow: shouldUseInlineHint4lStage1/2 bounds (S1 512..5120, S2 512..7168)" {
