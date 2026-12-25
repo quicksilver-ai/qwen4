@@ -11,7 +11,9 @@ then run this with a Python that has stock MLX 0.33.0, mlx-vlm and oMLX's requir
     python -B gen_oq4e_model_reference.py <oMLX source tree> <pack> <out file>
 
 Out file, little endian: 32 bytes SHA-256 of model.safetensors; then for each prompt length in LENS
-three rows of 1024 f32 logits: after the prompt, after 1 and after 17 more tokens.
+three rows of 1024 f32 logits: after the prompt, after 1 and after 17 more tokens; then the stock
+full-attention layer's own f32 loader tensors: rotary.inv_freq [32], q_norm._scale() [256], and
+k_norm._scale() [256].
 """
 import hashlib
 import json
@@ -60,6 +62,18 @@ for n in LENS:
     for r in rows:
         blob.append(memoryview(r.astype(mx.float32)).tobytes())
         print(n, "top", int(mx.argmax(r)), "sd", float(mx.std(r.astype(mx.float32))), "finite", bool(mx.all(mx.isfinite(r))))
+
+full_layer = next(l for l in lm.model.layers if hasattr(l, "self_attn"))
+rot_inv_freq = full_layer.self_attn.rotary_emb.inv_freq
+q_scale = full_layer.self_attn.q_norm._scale()
+k_scale = full_layer.self_attn.k_norm._scale()
+mx.eval(rot_inv_freq, q_scale, k_scale)
+assert rot_inv_freq.dtype == mx.float32 and rot_inv_freq.shape == (32,), (rot_inv_freq.dtype, rot_inv_freq.shape)
+assert q_scale.dtype == mx.float32 and q_scale.shape == (256,), (q_scale.dtype, q_scale.shape)
+assert k_scale.dtype == mx.float32 and k_scale.shape == (256,), (k_scale.dtype, k_scale.shape)
+blob.append(memoryview(rot_inv_freq).tobytes())
+blob.append(memoryview(q_scale).tobytes())
+blob.append(memoryview(k_scale).tobytes())
 raw = b"".join(blob)
 hdr = json.dumps({"data": {"dtype": "U8", "shape": [len(raw)], "data_offsets": [0, len(raw)]}}, separators=(",", ":")).encode("utf-8")
 hdr += b" " * ((-len(hdr)) % 8)

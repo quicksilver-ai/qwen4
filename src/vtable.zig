@@ -49,6 +49,77 @@ pub const Memory = engine_abi.Memory;
 pub const QsModelInfo = model_vtable.QsModelInfo;
 pub const QsModelVtable = model_vtable.QsModelVtable;
 
+/// Lock-free coherent 3-word atomic snapshot (seqlock over atomic u64 words) matching
+/// `quickengine`'s `AtomicTriple` so `cMemoryStats` never races with worker slot mutations.
+const AtomicTriple = struct {
+    seq: std.atomic.Value(u64) = .init(0),
+    w0: std.atomic.Value(u64) = .init(0),
+    w1: std.atomic.Value(u64) = .init(0),
+    w2: std.atomic.Value(u64) = .init(0),
+
+    fn publish(self: *AtomicTriple, w0: u64, w1: u64, w2: u64) void {
+        const v = self.seq.load(.monotonic);
+        self.seq.store(v + 1, .release);
+        self.w0.store(w0, .release);
+        self.w1.store(w1, .release);
+        self.w2.store(w2, .release);
+        self.seq.store(v + 2, .release);
+    }
+
+    fn read(self: *const AtomicTriple) [3]u64 {
+        while (true) {
+            const v1 = self.seq.load(.acquire);
+            if ((v1 & 1) != 0) {
+                std.atomic.spinLoopHint();
+                continue;
+            }
+            const w0 = self.w0.load(.acquire);
+            const w1 = self.w1.load(.acquire);
+            const w2 = self.w2.load(.acquire);
+            const v2 = self.seq.load(.acquire);
+            if (v1 == v2) return .{ w0, w1, w2 };
+            std.atomic.spinLoopHint();
+        }
+    }
+};
+
+/// Lock-free coherent 4-word atomic snapshot (seqlock over atomic u64 words) for
+/// `cReportJson(.metrics)` (`total_calls`, `cmd_bufs`, `drains`, `active_slots`).
+const AtomicQuad = struct {
+    seq: std.atomic.Value(u64) = .init(0),
+    w0: std.atomic.Value(u64) = .init(0),
+    w1: std.atomic.Value(u64) = .init(0),
+    w2: std.atomic.Value(u64) = .init(0),
+    w3: std.atomic.Value(u64) = .init(0),
+
+    fn publish(self: *AtomicQuad, w0: u64, w1: u64, w2: u64, w3: u64) void {
+        const v = self.seq.load(.monotonic);
+        self.seq.store(v + 1, .release);
+        self.w0.store(w0, .release);
+        self.w1.store(w1, .release);
+        self.w2.store(w2, .release);
+        self.w3.store(w3, .release);
+        self.seq.store(v + 2, .release);
+    }
+
+    fn read(self: *const AtomicQuad) [4]u64 {
+        while (true) {
+            const v1 = self.seq.load(.acquire);
+            if ((v1 & 1) != 0) {
+                std.atomic.spinLoopHint();
+                continue;
+            }
+            const w0 = self.w0.load(.acquire);
+            const w1 = self.w1.load(.acquire);
+            const w2 = self.w2.load(.acquire);
+            const w3 = self.w3.load(.acquire);
+            const v2 = self.seq.load(.acquire);
+            if (v1 == v2) return .{ w0, w1, w2, w3 };
+            std.atomic.spinLoopHint();
+        }
+    }
+};
+
 const Handle = struct {
     allocator: std.mem.Allocator,
     engine: engine_mod.Engine,
@@ -56,10 +127,45 @@ const Handle = struct {
     rdna_gpu: ?rdna_exec.RdnaExecutor = null,
     eos_buf: [8]u32,
     eos_len: usize,
+    mem_snap: AtomicTriple = .{},
+    metrics_snap: AtomicQuad = .{},
+
+    fn publishSnapshots(self: *Handle) void {
+        const per_slot = self.engine.summary.slot_budget.totalBytes();
+        const w_bytes: u64 = if (self.gpu) |*g| g.weightsResidentBytes() else if (self.rdna_gpu) |*r| r.activeMemoryBytes() else 0;
+        var active_slots: u64 = 0;
+        for (self.engine.slots) |sl| {
+            if (sl.in_use) active_slots += 1;
+        }
+        const active = w_bytes +| (per_slot * active_slots);
+        const cap = w_bytes +| (per_slot * @as(u64, self.engine.slots.len));
+        self.mem_snap.publish(active, cap - active, cap);
+
+        const total_calls: u64 = self.engine.telemetry.total();
+        const cmd_bufs: u64 = if (self.gpu) |*g|
+            (if (g.last_receipt) |r| r.command_buffers else 0)
+        else if (self.rdna_gpu) |*r|
+            (if (r.last_receipt) |rc| rc.cmd_bufs else 0)
+        else
+            0;
+        const drains: u64 = if (self.gpu) |*g|
+            (if (g.last_receipt) |r| r.host_sync_drains else 0)
+        else if (self.rdna_gpu) |*r|
+            (if (r.last_receipt) |rc| rc.host_sync_drains else 0)
+        else
+            0;
+        self.metrics_snap.publish(total_calls, cmd_bufs, drains, active_slots);
+    }
 };
 
-fn verdictFromOpenError(err: anyerror) Verdict {
-    const detail = model_weights.refusal();
+/// Test-only read access to the loaded `LoadedQwen4Weights` inside an opened vtable handle.
+pub fn debugModelWeights(model: *anyopaque) ?*const model_weights.LoadedQwen4Weights {
+    const h: *const Handle = @ptrCast(@alignCast(model));
+    return if (h.gpu) |*g| &g.weights else null;
+}
+
+fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Verdict {
+    const detail = refusal.slice();
     const withDetail = struct {
         fn make(code: Verdict.Code, fallback: []const u8, d: []const u8) Verdict {
             return Verdict.named(code, if (d.len > 0) d else fallback);
@@ -107,24 +213,24 @@ fn cProbe(_: Str, config_json: Str, out: *Verdict) callconv(.c) bool {
 }
 
 fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
-    model_weights.clearRefusal();
+    var refusal: model_weights.Refusal = .{};
     const alloc = std.heap.page_allocator;
     const cfg = config_mod.parseConfigJson(alloc, o.config_json.slice()) catch |err| {
-        return verdictFromOpenError(err);
+        return verdictFromOpenError(err, &refusal);
     };
     var opts = route_mod.parseOptionsJson(alloc, o.options_json.slice()) catch |err| {
-        return verdictFromOpenError(err);
+        return verdictFromOpenError(err, &refusal);
     };
     defer opts.deinit(alloc);
     const active = route_mod.resolveRoute(opts.route, cfg.pack_format) catch |err| {
-        return verdictFromOpenError(err);
+        return verdictFromOpenError(err, &refusal);
     };
     const ctx_win: u32 = if (o.context > 0) o.context else 32768;
     const conc: u32 = if (o.max_concurrent > 0) o.max_concurrent else 1;
     const resolved_chunk = route_mod.resolvePrefillChunk(opts.prefill_chunk, ctx_win);
     const model_dir = o.model_dir.slice();
     const draft_model_path = route_mod.resolveDraftModelPath(alloc, model_dir, opts.draft_model) catch |err| {
-        return verdictFromOpenError(err);
+        return verdictFromOpenError(err, &refusal);
     };
     defer if (draft_model_path) |p| alloc.free(p);
 
@@ -152,8 +258,9 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
             dev_profile,
             supports_nax,
             draft_model_path,
+            &refusal,
         ) catch |err| {
-            return verdictFromOpenError(err);
+            return verdictFromOpenError(err, &refusal);
         };
         defer plan.deinit();
         bytes.* = plan.total_gpu_bytes;
@@ -163,7 +270,7 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
     // Config-only mock directory (no SafeTensors files): compute state + scratch via the same
     // `SlotStateSpec` and `BufferPlan` owners without a separate formula.
     const summary = routes_mod.validateAndSummarizeRoute(active, cfg, ctx_win, 0) catch |err| {
-        return verdictFromOpenError(err);
+        return verdictFromOpenError(err, &refusal);
     };
     const gdn_hv: u32 = @max(cfg.num_attention_heads * 2, 4);
     const gdn_hk: u32 = @max(gdn_hv / 2, 2);
@@ -200,7 +307,7 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
         .hidden_size = cfg.hidden_size,
     };
     const state_bytes = std.mem.alignForward(u64, metal_exec.planStateArenaBytes(alloc, state_spec) catch |err| {
-        return verdictFromOpenError(err);
+        return verdictFromOpenError(err, &refusal);
     }, 4096);
     const scratch_bytes = routes_mod.forward_dataflow.computeExecutorScratchBytes(
         cfg,
@@ -222,9 +329,9 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
 }
 
 fn cContextFor(o: *const Open, out: *u32) callconv(.c) Verdict {
-    model_weights.clearRefusal();
+    const empty_refusal: model_weights.Refusal = .{};
     const cfg = config_mod.parseConfigJson(std.heap.page_allocator, o.config_json.slice()) catch |err| {
-        return verdictFromOpenError(err);
+        return verdictFromOpenError(err, &empty_refusal);
     };
     const max_pos: u32 = if (cfg.max_position_embeddings > 0) cfg.max_position_embeddings else 32768;
     const req: u32 = if (o.context > 0) o.context else 32768;
@@ -323,7 +430,7 @@ fn cOpen(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) callconv
 }
 
 fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) !*Handle {
-    model_weights.clearRefusal();
+    var refusal: model_weights.Refusal = .{};
     if (std.mem.trim(u8, o.settings_json.slice(), " \t\r\n").len > 0) {
         out_verdict.* = Verdict.refuse(.unsupported, "qwen4: reserved settings_json must be empty");
         return error.UnsupportedSettings;
@@ -341,7 +448,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
             std.fmt.bufPrint(&msg_buf, "qwen4 options_json error: {s}", .{@errorName(err)}) catch "qwen4 invalid options_json";
         const log_msg = LogMsg.from(2, msg);
         o.host.log(o.host.ctx, &log_msg);
-        out_verdict.* = verdictFromOpenError(err);
+        out_verdict.* = verdictFromOpenError(err, &refusal);
         return err;
     };
     parsed_opts.deinit(alloc);
@@ -357,7 +464,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         const msg = std.fmt.bufPrint(&msg_buf, "qwen4 openFromDir failed: {s}", .{@errorName(err)}) catch "qwen4 openFromDir failed";
         const log_msg = LogMsg.from(2, msg);
         o.host.log(o.host.ctx, &log_msg);
-        out_verdict.* = verdictFromOpenError(err);
+        out_verdict.* = verdictFromOpenError(err, &refusal);
         return err;
     };
 
@@ -365,6 +472,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         alloc: std.mem.Allocator,
         o: *const Open,
         out_verdict: *Verdict,
+        refusal: *model_weights.Refusal,
 
         fn init(self: @This(), e: *engine_mod.Engine) !?metal_exec.MetalExecutor {
             if (e.active_route == .rdna_gguf) return null;
@@ -382,10 +490,11 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
                 ple_mut,
                 e.suppress_mask,
                 e.draft_model_path,
+                self.refusal,
             ) catch |err| switch (err) {
                 error.MetalNaxUnavailable => null,
                 else => {
-                    const v = verdictFromOpenError(err);
+                    const v = verdictFromOpenError(err, self.refusal);
                     const why = v.whySlice();
                     var msg_buf: [512]u8 = undefined;
                     const msg = std.fmt.bufPrint(&msg_buf, "qwen4 MetalExecutor.init failed (ctx={d} chunk={d}): {s}", .{ e.context_window, e.prefill_chunk, why }) catch "qwen4 MetalExecutor.init failed";
@@ -405,7 +514,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         Handle,
         alloc,
         eng,
-        GpuInitCtx{ .alloc = alloc, .o = o, .out_verdict = out_verdict },
+        GpuInitCtx{ .alloc = alloc, .o = o, .out_verdict = out_verdict, .refusal = &refusal },
         makeRealHandle,
     ) catch |err| {
         if (err == error.OutOfMemory) {
@@ -586,6 +695,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         .owns_template = 0,
     };
     out_info.setEos(handle.eos_buf[0..handle.eos_len]);
+    handle.publishSnapshots();
     out_verdict.* = Verdict.ok;
     return handle;
 }
@@ -619,10 +729,12 @@ fn cAllocSlot(
     if (h.rdna_gpu) |*r| {
         r.resetSlot(slot) catch |err| {
             h.engine.freeSlot(slot) catch {};
+            h.publishSnapshots();
             return Verdict.named(.failed, @errorName(err));
         };
     }
     if (h.gpu) |*g| g.resetSlotState(slot);
+    h.publishSnapshots();
     out_slot.* = slot;
     out_cached.* = 0;
     return Verdict.ok;
@@ -634,6 +746,7 @@ fn cFreeSlot(model: *anyopaque, seq: u64, _: u32, _: u64) callconv(.c) void {
     if (h.rdna_gpu) |*r| r.resetSlot(slot) catch {};
     if (h.gpu) |*g| g.resetSlotState(slot);
     h.engine.freeSlot(slot) catch {};
+    h.publishSnapshots();
 }
 
 fn cRewindSlot(model: *anyopaque, seq: u64, new_len: u32) callconv(.c) Verdict {
@@ -691,20 +804,24 @@ pub fn prefillSlice(
         if (is_last_chunk) {
             out_row.* = logits[0..h.engine.cfg.vocab_size];
         }
+        h.publishSnapshots();
         return Verdict.ok;
     }
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.runForwardStep(slot, tokens, .prefill, is_last_chunk, ple_ptr, &h.engine.telemetry) catch |err| {
         std.log.err("qwen4 metal prefill failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
     _ = h.engine.advanceSlot(slot, @intCast(tokens.len)) catch {
+        h.publishSnapshots();
         return Verdict.refuse(.failed, "qwen4 slot context overflow");
     };
     if (is_last_chunk) {
         out_row.* = logitsRowSlice(gpu, slot, 0, h.engine.cfg.vocab_size);
     }
+    h.publishSnapshots();
     return Verdict.ok;
 }
 
@@ -763,6 +880,7 @@ pub fn decodeStepSlice(
         };
         const row = r.logitsRow(0) orelse return Verdict.refuse(.failed, "rdna logits row out of bounds");
         out_row.* = row[0..h.engine.cfg.vocab_size];
+        h.publishSnapshots();
         return Verdict.ok;
     }
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
@@ -770,12 +888,15 @@ pub fn decodeStepSlice(
     const one = [_]u32{token};
     _ = gpu.runForwardStep(slot, &one, .decode_batch, true, ple_ptr, &h.engine.telemetry) catch |err| {
         std.log.err("qwen4 metal decode_step failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
     _ = h.engine.advanceSlot(slot, 1) catch {
+        h.publishSnapshots();
         return Verdict.refuse(.failed, "qwen4 slot context overflow");
     };
     out_row.* = logitsRowSlice(gpu, slot, 0, h.engine.cfg.vocab_size);
+    h.publishSnapshots();
     return Verdict.ok;
 }
 
@@ -823,6 +944,7 @@ fn cDecodeStep(
             @memcpy(out_logits[i * vocab .. (i + 1) * vocab], row[0..vocab]);
         }
         out_logits_len.* = need;
+        h.publishSnapshots();
         return Verdict.ok;
     }
     for (seqs.slice(), tokens.slice(), 0..) |sq, tok, i| {
@@ -862,12 +984,14 @@ fn cDraftStep(
     }
     const n = gpu.draftStep(slot, last_token, cap, out_draft_tokens[0..cap]) catch |err| {
         std.log.err("qwen4 metal draft_step failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
     if (out_draft_probs) |probs| {
         for (0..n) |i| probs[i] = 1.0;
     }
     out_n_draft.* = n;
+    h.publishSnapshots();
     return Verdict.ok;
 }
 
@@ -923,12 +1047,14 @@ pub fn verifyLinearSlice(
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.verifyLinearChain(slot, root_token, draft_tokens.slice(), ple_ptr, &h.engine.telemetry) catch |err| {
         std.log.err("qwen4 metal verifyLinearSlice failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
     const vocab: usize = h.engine.cfg.vocab_size;
     for (0..total) |i| {
         out_rows[i] = logitsRowSlice(gpu, slot, i, vocab);
     }
+    h.publishSnapshots();
     return Verdict.ok;
 }
 
@@ -965,6 +1091,7 @@ fn cVerifyStep(
             @memcpy(out_logits[i * vocab .. (i + 1) * vocab], row[0..vocab]);
         }
         out_logits_len.* = need;
+        h.publishSnapshots();
         return Verdict.ok;
     }
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "verify_step refused: vtable advertises max_draft_tokens=0 (config-only mode)");
@@ -1045,8 +1172,10 @@ pub fn draftSpeculativeTree(
     }
     out_tree.* = gpu.draftSpeculativeTree(slot, root_token, cap, stop_tokens, &h.engine.telemetry) catch |err| {
         std.log.err("qwen4 metal draftSpeculativeTree failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
+    h.publishSnapshots();
     return Verdict.ok;
 }
 
@@ -1065,8 +1194,10 @@ pub fn verifySpeculativeTree(
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.verifySpeculativeTree(slot, tree, out_verify_argmax, ple_ptr, &h.engine.telemetry) catch |err| {
         std.log.err("qwen4 metal verifySpeculativeTree failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
+    h.publishSnapshots();
     return Verdict.ok;
 }
 
@@ -1087,8 +1218,10 @@ pub fn verifySpeculativeTreeLogits(
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.verifySpeculativeTreeLogits(slot, tree, out_verify_logits[0..tree.len], ple_ptr, &h.engine.telemetry) catch |err| {
         std.log.err("qwen4 metal verifySpeculativeTreeLogits failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
+    h.publishSnapshots();
     for (0..tree.len) |vi| {
         if (out_verify_logits[vi] == null) return Verdict.refuse(.failed, "missing verify tree logits row");
     }
@@ -1115,8 +1248,10 @@ pub fn verifySpeculativeTreeTopK(
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.verifySpeculativeTreeTopK(slot, tree, k_req, out_vals[0..need], out_ids[0..need], ple_ptr, &h.engine.telemetry) catch |err| {
         std.log.err("qwen4 metal verifySpeculativeTreeTopK failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
+    h.publishSnapshots();
     return Verdict.ok;
 }
 
@@ -1138,11 +1273,14 @@ pub fn decodeStepTopK(
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.runDecodeStepTopK(slot, token, k_req, out_vals[0..k_req], out_ids[0..k_req], ple_ptr, &h.engine.telemetry) catch |err| {
         std.log.err("qwen4 metal decodeStepTopK failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
     _ = h.engine.advanceSlot(slot, 1) catch {
+        h.publishSnapshots();
         return Verdict.refuse(.failed, "qwen4 slot context overflow");
     };
+    h.publishSnapshots();
     return Verdict.ok;
 }
 
@@ -1181,9 +1319,11 @@ pub fn runGreedySpeculativeRound(
         &h.engine.telemetry,
     ) catch |err| {
         std.log.err("qwen4 metal runGreedySpeculativeRound failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
     out_n_draft.* = res.n_draft;
+    h.publishSnapshots();
     return Verdict.ok;
 }
 
@@ -1202,11 +1342,14 @@ pub fn commitSpeculative(
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     gpu.commitSpeculativeRound(slot, accepted, verified_tokens, ple_ptr, &h.engine.telemetry) catch |err| {
         std.log.err("qwen4 metal commitSpeculativeRound failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
     _ = h.engine.advanceSlot(slot, @intCast(accepted + 1)) catch {
+        h.publishSnapshots();
         return Verdict.refuse(.failed, "qwen4 slot context overflow");
     };
+    h.publishSnapshots();
     return Verdict.ok;
 }
 
@@ -1226,11 +1369,14 @@ pub fn commitSpeculativeTree(
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     gpu.commitSpeculativeTree(slot, accepted, verified_tokens, accepted_path, ple_ptr, &h.engine.telemetry) catch |err| {
         std.log.err("qwen4 metal commitSpeculativeTree failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
     _ = h.engine.advanceSlot(slot, @intCast(accepted + 1)) catch {
+        h.publishSnapshots();
         return Verdict.refuse(.failed, "qwen4 slot context overflow");
     };
+    h.publishSnapshots();
     return Verdict.ok;
 }
 
@@ -1265,36 +1411,29 @@ pub fn commitAndDraftNextTree(
         &h.engine.telemetry,
     ) catch |err| {
         std.log.err("qwen4 metal commitAndDraftNextTree failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
     _ = h.engine.advanceSlot(slot, @intCast(accepted + 1)) catch {
+        h.publishSnapshots();
         return Verdict.refuse(.failed, "qwen4 slot context overflow");
     };
+    h.publishSnapshots();
     return Verdict.ok;
 }
 
 fn cMemoryStats(model: *anyopaque, out: *Memory) callconv(.c) void {
     const h: *Handle = @ptrCast(@alignCast(model));
-    const per_slot = h.engine.summary.slot_budget.totalBytes();
-    const w_bytes: u64 = if (h.gpu) |*g| g.weightsResidentBytes() else if (h.rdna_gpu) |*r| r.activeMemoryBytes() else 0;
-    var active_slots: u64 = 0;
-    for (h.engine.slots) |sl| {
-        if (sl.in_use) active_slots += 1;
-    }
-    const active = w_bytes +| (per_slot * active_slots);
-    const cap = w_bytes +| (per_slot * @as(u64, h.engine.slots.len));
+    const snap = h.mem_snap.read();
     out.* = .{
-        .active = active,
-        .cache = cap - active,
-        .peak = cap,
+        .active = snap[0],
+        .cache = snap[1],
+        .peak = snap[2],
     };
 }
 
 fn cReportJson(model: *anyopaque, what: Report, out_buf: ?[*]u8, cap: usize) callconv(.c) usize {
     const h: *Handle = @ptrCast(@alignCast(model));
-    const total_calls = h.engine.telemetry.total();
-    const cmd_bufs: u32 = if (h.gpu) |*g| (if (g.last_receipt) |r| r.command_buffers else 0) else if (h.rdna_gpu) |*r| (if (r.last_receipt) |rc| rc.cmd_bufs else 0) else 0;
-    const drains: u32 = if (h.gpu) |*g| (if (g.last_receipt) |r| r.host_sync_drains else 0) else if (h.rdna_gpu) |*r| (if (r.last_receipt) |rc| rc.host_sync_drains else 0) else 0;
     var tmp: [1024]u8 = undefined;
     const s = switch (what) {
         .props => std.fmt.bufPrint(
@@ -1309,23 +1448,20 @@ fn cReportJson(model: *anyopaque, what: Report, out_buf: ?[*]u8, cap: usize) cal
                 h.gpu != null or h.rdna_gpu != null,
             },
         ) catch "",
-        .metrics => std.fmt.bufPrint(
-            &tmp,
-            "{{\"route\":\"{s}\",\"total_kernel_calls\":{d},\"cmd_bufs\":{d},\"drains\":{d},\"active_slots\":{d}}}",
-            .{
-                @tagName(h.engine.active_route),
-                total_calls,
-                cmd_bufs,
-                drains,
-                blk: {
-                    var n: usize = 0;
-                    for (h.engine.slots) |sl| {
-                        if (sl.in_use) n += 1;
-                    }
-                    break :blk n;
+        .metrics => blk_m: {
+            const snap = h.metrics_snap.read();
+            break :blk_m std.fmt.bufPrint(
+                &tmp,
+                "{{\"route\":\"{s}\",\"total_kernel_calls\":{d},\"cmd_bufs\":{d},\"drains\":{d},\"active_slots\":{d}}}",
+                .{
+                    @tagName(h.engine.active_route),
+                    snap[0],
+                    snap[1],
+                    snap[2],
+                    snap[3],
                 },
-            },
-        ) catch "",
+            ) catch "";
+        },
     };
     if (out_buf) |dst| {
         const n = @min(s.len, cap);
@@ -1585,10 +1721,8 @@ test "vtable: [verify-ready] V07 verify_step refuses 0/8/63 drafts, no drafter, 
     }
 }
 
-test "vtable (#35): cContextFor clears stale threadlocal refusal from prior failed load" {
+test "vtable (#40): cContextFor and cLoadBytes own stack refusal with no cross-call leak" {
     const testing = std.testing;
-    model_weights.setRefusalFmt("stale prior model load failure", .{});
-    defer model_weights.clearRefusal();
 
     const DummyHost = struct {
         fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
@@ -1596,7 +1730,27 @@ test "vtable (#35): cContextFor clears stale threadlocal refusal from prior fail
     };
     var dummy_ctx: u8 = 0;
     const host: Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = DummyHost.log, .wake = DummyHost.wake };
-    const bad_open: Open = .{
+    const vt = loadVtableV3();
+
+    // 1. First failure: unknown option key via cLoadBytes.
+    const bad_opt_open: Open = .{
+        .model_dir = Str.of("/tmp/none"),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = Str.of("{\"model_type\":\"qwen4_moe\",\"text_config\":{\"vocab_size\":64,\"hidden_size\":64,\"num_hidden_layers\":2,\"num_attention_heads\":2,\"num_key_value_heads\":1,\"head_dim\":32}}"),
+        .context = 512,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = Str.of("{\"bogus\":1}"),
+        .host = &host,
+    };
+    var out_bytes: u64 = 0;
+    const v1 = vt.load_bytes.?(&bad_opt_open, &out_bytes);
+    try testing.expect(!v1.isOk());
+    try testing.expect(std.mem.indexOf(u8, v1.whySlice(), "unknown key") != null);
+
+    // 2. Second failure: malformed JSON via cContextFor — must report its own reason, never v1's.
+    const bad_json_open: Open = .{
         .model_dir = Str.of("/tmp/none"),
         .model_type = Str.of("qwen4_moe"),
         .config_json = Str.of("{bad json"),
@@ -1608,8 +1762,8 @@ test "vtable (#35): cContextFor clears stale threadlocal refusal from prior fail
         .host = &host,
     };
     var out_ctx: u32 = 0;
-    const vt = loadVtableV3();
-    const v = vt.context_for.?(&bad_open, &out_ctx);
-    try testing.expect(!v.isOk());
-    try testing.expect(std.mem.indexOf(u8, v.whySlice(), "stale prior model load failure") == null);
+    const v2 = vt.context_for.?(&bad_json_open, &out_ctx);
+    try testing.expect(!v2.isOk());
+    try testing.expect(std.mem.indexOf(u8, v2.whySlice(), "malformed json") != null);
+    try testing.expect(std.mem.indexOf(u8, v2.whySlice(), "unknown key") == null);
 }

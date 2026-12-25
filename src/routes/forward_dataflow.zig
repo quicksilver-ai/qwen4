@@ -47,9 +47,11 @@ pub const DataflowError = qs.Error ||
     turbonax_qsa.bf16.DispatchError ||
     turbonax_qsa.int8.DispatchError ||
     turbonax_qsa.prep.DispatchError ||
+    turbonax_qsa.oq4e_attn_decode.DispatchError ||
     turbonax_gdn.DispatchError ||
     turbonax_hc.common.DispatchError ||
     turbonax_quant.DispatchError ||
+    turbonax_nax_bf16.row_exact_qmv.DispatchError ||
     qwen4_model.dispatch.DispatchError ||
     error{
         InvalidShape,
@@ -578,6 +580,201 @@ fn encodeHint4lUnpackHalf(
         .total_rows = @intCast(@as(i64, half_e) * @as(i64, n_dim)),
         .k_dim = k_dim,
         .max_tgs = max_tgs,
+    });
+}
+
+pub const Oq4eGdnDecodeScratch = struct {
+    qkv: qs.Tensor,
+    z: qs.Tensor,
+    b: qs.Tensor,
+    a: qs.Tensor,
+    conv_next: qs.Tensor,
+    gated: qs.Tensor,
+};
+
+/// Fused oQ4e GDN decode block (`1..16` rows), bit-exact with Stock MLX 0.33.0.
+/// At `M = 1`, 4 concurrent Stock MLX `affine_qmv_fast` dispatches match `encodeGroup4Q8G64`
+/// bit-for-bit (0 ULP) while saving ~2.7 us/layer (~0.08 ms/token across 30 GDN layers).
+/// `sc.conv_next` is disjoint from `conv_state_io` (enforced by OpContract to avoid cross-TG read/write
+/// races on shared `hk` channels); copying `conv_next -> conv_state_io` overlaps concurrently with `out_proj`.
+pub fn encodeOq4eGdnDecodeBlock(
+    dev: qs.Device,
+    pcache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    x_in: qs.Tensor,
+    g: model_weights.GdnTensorBlock,
+    conv_state_io: qs.Tensor,
+    state_io: qs.Tensor,
+    sc: Oq4eGdnDecodeScratch,
+    br_out: qs.Tensor,
+    eps: f32,
+) DataflowError!void {
+    if (x_in.shape[0] == 1) {
+        const fmt: turbonax_nax_bf16.AffineFormat = .{ .bits = 8, .group_size = 64 };
+        _ = try turbonax_nax_bf16.affine_matmul.encodeAffineMatmul(&dev, pcache, enc, fmt, x_in, g.in_proj_qkv.affine.w_q, g.in_proj_qkv.affine.scales, g.in_proj_qkv.affine.biases, sc.qkv, null);
+        _ = try turbonax_nax_bf16.affine_matmul.encodeAffineMatmul(&dev, pcache, enc, fmt, x_in, g.in_proj_z.affine.w_q, g.in_proj_z.affine.scales, g.in_proj_z.affine.biases, sc.z, null);
+        _ = try turbonax_nax_bf16.affine_matmul.encodeAffineMatmul(&dev, pcache, enc, fmt, x_in, g.in_proj_b.affine.w_q, g.in_proj_b.affine.scales, g.in_proj_b.affine.biases, sc.b, null);
+        _ = try turbonax_nax_bf16.affine_matmul.encodeAffineMatmul(&dev, pcache, enc, fmt, x_in, g.in_proj_a.affine.w_q, g.in_proj_a.affine.scales, g.in_proj_a.affine.biases, sc.a, null);
+    } else {
+        _ = try turbonax_nax_bf16.row_exact_qmv.encodeGroup4Q8G64(dev, pcache, enc, .{
+            .x_in = x_in,
+            .m0 = .{ .w_q = g.in_proj_qkv.affine.w_q, .scales = g.in_proj_qkv.affine.scales, .biases = g.in_proj_qkv.affine.biases },
+            .m1 = .{ .w_q = g.in_proj_z.affine.w_q, .scales = g.in_proj_z.affine.scales, .biases = g.in_proj_z.affine.biases },
+            .m2 = .{ .w_q = g.in_proj_b.affine.w_q, .scales = g.in_proj_b.affine.scales, .biases = g.in_proj_b.affine.biases },
+            .m3 = .{ .w_q = g.in_proj_a.affine.w_q, .scales = g.in_proj_a.affine.scales, .biases = g.in_proj_a.affine.biases },
+            .y0 = sc.qkv,
+            .y1 = sc.z,
+            .y2 = sc.b,
+            .y3 = sc.a,
+        });
+    }
+    enc.memoryBarrierBuffers();
+
+    _ = try turbonax_gdn.encodeOq4eDecodeStep(dev, pcache, enc, .{
+        .qkv = sc.qkv,
+        .z_in = sc.z,
+        .b_in = sc.b,
+        .a_in = sc.a,
+        .conv_state = conv_state_io,
+        .conv_w = g.conv1d_w,
+        .a_log = g.a_log_bf16.?,
+        .dt_bias = g.dt_bias,
+        .state_in = state_io,
+        .norm_w = g.norm_w,
+        .conv_out = sc.conv_next,
+        .state_out = state_io,
+        .out = sc.gated,
+        .eps = eps,
+    });
+    enc.memoryBarrierBuffers();
+
+    _ = try turbonax_nax_bf16.row_exact_qmv.encodeQ8G64(dev, pcache, enc, .{
+        .x_in = sc.gated,
+        .w_q = g.out_proj.affine.w_q,
+        .scales = g.out_proj.affine.scales,
+        .biases = g.out_proj.affine.biases,
+        .y_out = br_out,
+    });
+    try qs.ops.copyStrided(
+        dev,
+        pcache,
+        enc,
+        try viewAs(sc.conv_next, &.{ 3, 8192 }, .bfloat16),
+        try viewAs(conv_state_io, &.{ 3, 8192 }, .bfloat16),
+    );
+}
+
+pub const Oq4eFullAttnDecodeScratch = struct {
+    q_full: qs.Tensor,
+    k_raw: qs.Tensor,
+    v_raw: qs.Tensor,
+    idx_qk_raw: qs.Tensor,
+    q_rot: qs.Tensor,
+    gate_sig: qs.Tensor,
+    sdpa_out: qs.Tensor,
+    sdpa_maxs: qs.Tensor,
+    sdpa_sums: qs.Tensor,
+    sdpa_p1_outs: qs.Tensor,
+    sdpa_p2_partials: qs.Tensor,
+};
+
+/// Fused oQ4e full-attention Q/K/V/idx_qk projection + F32 `(1+w)` norm + MRoPE + KV append + BF16 gate sigmoid.
+pub fn encodeOq4eFullAttnPrep(
+    dev: qs.Device,
+    pcache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    x_in: qs.Tensor,
+    f: model_weights.FullAttnTensorBlock,
+    inv_freq: qs.Tensor,
+    kv_k_dst: qs.Tensor,
+    kv_v_dst: qs.Tensor,
+    kv_pos: u32,
+    eps: f32,
+    sc: Oq4eFullAttnDecodeScratch,
+) DataflowError!void {
+    _ = try turbonax_nax_bf16.row_exact_qmv.encodeGroup4Q8G64(dev, pcache, enc, .{
+        .x_in = x_in,
+        .m0 = .{ .w_q = f.q_proj.affine.w_q, .scales = f.q_proj.affine.scales, .biases = f.q_proj.affine.biases },
+        .m1 = .{ .w_q = f.k_proj.affine.w_q, .scales = f.k_proj.affine.scales, .biases = f.k_proj.affine.biases },
+        .m2 = .{ .w_q = f.v_proj.affine.w_q, .scales = f.v_proj.affine.scales, .biases = f.v_proj.affine.biases },
+        .m3 = .{ .w_q = f.idx_qk.affine.w_q, .scales = f.idx_qk.affine.scales, .biases = f.idx_qk.affine.biases },
+        .y0 = sc.q_full,
+        .y1 = sc.k_raw,
+        .y2 = sc.v_raw,
+        .y3 = sc.idx_qk_raw,
+    });
+    enc.memoryBarrierBuffers();
+
+    _ = try turbonax_qsa.encodeOq4ePrepQk(dev, pcache, enc, .{
+        .q_proj = sc.q_full,
+        .k_proj = sc.k_raw,
+        .v_proj = sc.v_raw,
+        .q_scale = f.q_norm_f32.?,
+        .k_scale = f.k_norm_f32.?,
+        .inv_freq = inv_freq,
+        .queries = sc.q_rot,
+        .kv_k_cache = kv_k_dst,
+        .kv_v_cache = kv_v_dst,
+        .gate_sig = sc.gate_sig,
+        .kv_pos = kv_pos,
+        .eps = eps,
+    });
+}
+
+/// Fused oQ4e dense full-attention SDPA + gate multiply + row-exact `o_proj` (`1..16` rows, Plan 1 or Plan 2).
+pub fn encodeOq4eFullAttnDenseSdpaAndOProj(
+    dev: qs.Device,
+    pcache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    f: model_weights.FullAttnTensorBlock,
+    kv_k_dst: qs.Tensor,
+    kv_v_dst: qs.Tensor,
+    n_keys: u32,
+    sdpa_scale: f32,
+    sc: Oq4eFullAttnDecodeScratch,
+    br_out: qs.Tensor,
+) DataflowError!void {
+    _ = try turbonax_qsa.encodeOq4eDenseSdpaGate(dev, pcache, enc, .{
+        .queries = sc.q_rot,
+        .kv_k_cache = kv_k_dst,
+        .kv_v_cache = kv_v_dst,
+        .gate_sig = sc.gate_sig,
+        .out = sc.sdpa_out,
+        .n_keys = n_keys,
+        .scale = sdpa_scale,
+        .scratch = .{
+            .maxs = sc.sdpa_maxs,
+            .sums = sc.sdpa_sums,
+            .p1_outs = sc.sdpa_p1_outs,
+            .p2_partials = sc.sdpa_p2_partials,
+        },
+    });
+    enc.memoryBarrierBuffers();
+
+    _ = try turbonax_nax_bf16.row_exact_qmv.encodeQ8G64(dev, pcache, enc, .{
+        .x_in = sc.sdpa_out,
+        .w_q = f.o_proj.affine.w_q,
+        .scales = f.o_proj.affine.scales,
+        .biases = f.o_proj.affine.biases,
+        .y_out = br_out,
+    });
+}
+
+/// Fused oQ4e Q6-G64 LM head (`1..16` rows) directly emitting BF16-rounded FP32 logits.
+pub fn encodeOq4eLmHeadDecode(
+    dev: qs.Device,
+    pcache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    x_in: qs.Tensor,
+    lm_head: model_weights.LinearTensor,
+    dst_logits_f32: qs.Tensor,
+) DataflowError!void {
+    _ = try turbonax_nax_bf16.row_exact_qmv.encodeQ6G64(dev, pcache, enc, .{
+        .x_in = x_in,
+        .w_q = lm_head.affine.w_q,
+        .scales = lm_head.affine.scales,
+        .biases = lm_head.affine.biases,
+        .y_out = dst_logits_f32,
     });
 }
 
@@ -1129,6 +1326,20 @@ fn hasCoopB256Moe(active_route: route.ActiveRoute, tokens_in_step: u32, cfg: con
         cfg.num_experts_per_tok == turbonax_nax_int8.moe_coop_b256.TOPK;
 }
 
+/// Shared shape predicate for the 5-wave small-M (`1 <= M <= ROUTER_MAX_M`) HINT8 trunk MoE path.
+/// Matches the served HINT8 plugin's activation precision 1:1 across `1 <= M <= 16`: W8A16 routed
+/// experts (`qwen4_hint8_moe_decode_s1/s2`) and W8A16 shared expert (`encodeGemv` chunked in
+/// `<= MAX_COMPILED_BM = 12`-row slices when `13 <= M <= 16`); `M >= 17` routes to `hasCoopB256Moe`.
+pub fn isHint8SmallMMoeShape(active_route: route.ActiveRoute, tokens_in_step: u32, cfg: config.Config) bool {
+    return active_route == .hint8 and
+        tokens_in_step >= 1 and
+        tokens_in_step <= turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
+        cfg.hidden_size == qwen4_model.dispatch.HINT8_DEC_K and
+        cfg.moe_intermediate_size == qwen4_model.dispatch.HINT8_DEC_INTER and
+        cfg.num_experts == qwen4_model.dispatch.HINT8_DEC_E and
+        cfg.num_experts_per_tok == qwen4_model.dispatch.HINT8_DEC_TOPK;
+}
+
 const SCRATCH_PLAN_CAP: usize = 240;
 
 const PHASE_PERSISTENT: u8 = 0;
@@ -1229,6 +1440,10 @@ pub const StepScratchTensors = struct {
     attn_mhd: ?qs.Tensor,
     attn_gated: ?qs.Tensor,
     attn_sig_g: ?qs.Tensor,
+    oq4e_sdpa_maxs: ?qs.Tensor,
+    oq4e_sdpa_sums: ?qs.Tensor,
+    oq4e_sdpa_p1_outs: ?qs.Tensor,
+    oq4e_sdpa_p2_partials: ?qs.Tensor,
     qsa_qk_raw: qs.Tensor,
     qsa_q_raw: ?qs.Tensor,
     qsa_q_norm: ?qs.Tensor,
@@ -1307,6 +1522,7 @@ pub const StepScratchTensors = struct {
     det5_ht_stat: ?qs.Tensor,
     sh_g: ?qs.Tensor,
     sh_u: ?qs.Tensor,
+    sh_gu: ?qs.Tensor,
     sh_act: ?qs.Tensor,
     sh_down: qs.Tensor,
     sg_sig_bf16: ?qs.Tensor,
@@ -1425,6 +1641,9 @@ pub const StepScratchPlan = struct {
     attn_k_rot: usize,
     attn_v_raw: usize,
     attn_sdpa_dedicated: usize,
+    oq4e_sdpa_maxs: usize,
+    oq4e_sdpa_sums: usize,
+    oq4e_sdpa_third: usize,
     qsa_qk_raw: usize,
     qsa_q_raw: usize,
     qsa_q_norm: usize,
@@ -1502,6 +1721,7 @@ pub const StepScratchPlan = struct {
     det5_ht_stat: usize,
     sh_g: usize,
     sh_u: usize,
+    sh_gu: usize,
     sh_act: usize,
     sh_down: usize,
     sg_sig_bf16: usize,
@@ -1574,6 +1794,11 @@ pub const StepScratchPlan = struct {
         const attn_mhd: ?qs.Tensor = attn_q_norm;
         const attn_sig_g: ?qs.Tensor = if (attn_q_raw) |qr| try viewAs(qr, &.{ self.m, q_tot }, .bfloat16) else null;
         const attn_gated: ?qs.Tensor = if (attn_q_rot) |qt| try viewAs(qt, &.{ self.m, q_tot }, .bfloat16) else null;
+        const oq4e_sdpa_third = slots[self.oq4e_sdpa_third];
+        const oq4e_sdpa_p1_outs: ?qs.Tensor = if (oq4e_sdpa_third) |t|
+            try viewAs(t, &.{ self.m, 16, 32, 256 }, .float32)
+        else
+            null;
         var hc_phase_end: usize = 0;
         var persistent_end: usize = 0;
         for (self.plan.slots[0..self.plan.len], 0..) |spec_s, idx_s| {
@@ -1667,6 +1892,10 @@ pub const StepScratchPlan = struct {
             .attn_mhd = attn_mhd,
             .attn_gated = attn_gated,
             .attn_sig_g = attn_sig_g,
+            .oq4e_sdpa_maxs = slots[self.oq4e_sdpa_maxs],
+            .oq4e_sdpa_sums = slots[self.oq4e_sdpa_sums],
+            .oq4e_sdpa_p1_outs = oq4e_sdpa_p1_outs,
+            .oq4e_sdpa_p2_partials = oq4e_sdpa_third,
             .qsa_qk_raw = slots[self.qsa_qk_raw].?,
             .qsa_q_raw = slots[self.qsa_q_raw],
             .qsa_q_norm = slots[self.qsa_q_norm],
@@ -1744,6 +1973,7 @@ pub const StepScratchPlan = struct {
             .det5_ht_stat = slots[self.det5_ht_stat],
             .sh_g = slots[self.sh_g],
             .sh_u = slots[self.sh_u],
+            .sh_gu = slots[self.sh_gu],
             .sh_act = slots[self.sh_act],
             .sh_down = slots[self.sh_down].?,
             .sg_sig_bf16 = slots[self.sg_sig_bf16],
@@ -1979,7 +2209,10 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const gdn_wy_gcum = plan.addInPhase("gdn_wy_gcum", &.{ 1, 32, gdn_nc, 64 }, .float32, has_tnx_gdn, PHASE_GDN) catch unreachable;
     const gdn_wy_q = plan.addInPhase("gdn_wy_q", &.{ 1, gdn_sqk, 16, 128 }, .bfloat16, has_tnx_gdn, PHASE_GDN) catch unreachable;
     const gdn_wy_k = plan.addInPhase("gdn_wy_k", &.{ 1, gdn_sqk, 16, 128 }, .bfloat16, has_tnx_gdn, PHASE_GDN) catch unreachable;
-    const gdn_conv_next = plan.addInPhase("gdn_conv_next", &.{ 1, 3, 8192 }, .bfloat16, has_tnx_gdn or has_tnx_gdn_dec_1disp, PHASE_GDN) catch unreachable;
+    const has_oq4e_gdn_dec = spec.active_route == .oq4e and
+        spec.tokens_in_step <= 16 and
+        spec.gdn_hk == 16 and spec.gdn_hv == 32 and spec.gdn_dk == 128;
+    const gdn_conv_next = plan.addInPhase("gdn_conv_next", &.{ 1, 3, 8192 }, .bfloat16, has_tnx_gdn or has_tnx_gdn_dec_1disp or has_oq4e_gdn_dec, PHASE_GDN) catch unreachable;
     const gdn_state_next = plan.addInPhase("gdn_state_next", &.{ 1, @intCast(spec.gdn_hv), @intCast(spec.gdn_dk), @intCast(spec.gdn_dk) }, .float32, !spec.cfg.gdn_state_f32 or has_tnx_gdn or (spec.gdn_hv == 32 and spec.gdn_dk == 128), PHASE_GDN) catch unreachable;
     const gdn_state_next_bf16 = plan.addInPhase("gdn_state_next_bf16", &.{ 1, 32, 128, 128 }, .bfloat16, has_tnx_gdn or has_tnx_gdn_dec_1disp, PHASE_GDN) catch unreachable;
 
@@ -1996,6 +2229,15 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const attn_k_rot = plan.addInPhase("attn_k_rot", &.{ 1, hkv, m, hd }, .bfloat16, need_legacy_attn_qkv, PHASE_ATTN) catch unreachable;
     const attn_v_raw = plan.addInPhase("attn_v_raw", &.{ m, hkv, hd }, .bfloat16, need_legacy_attn_qkv, PHASE_ATTN) catch unreachable;
     const attn_sdpa_dedicated = plan.addInPhase("attn_sdpa", &.{ 1, hq, m, hd }, .bfloat16, fast_l267_qkv_prep, PHASE_ATTN) catch unreachable;
+    const has_oq4e_attn_dec = spec.active_route == .oq4e and
+        spec.tokens_in_step <= 16 and
+        spec.cfg.num_attention_heads == turbonax_qsa.oq4e_attn_decode.HQ and
+        spec.cfg.num_key_value_heads == turbonax_qsa.oq4e_attn_decode.KH and
+        spec.cfg.head_dim == turbonax_qsa.oq4e_attn_decode.HEAD_DIM;
+    const oq4e_attn_m: i32 = if (has_oq4e_attn_dec) m else 1;
+    const oq4e_sdpa_maxs = plan.addInPhase("oq4e_sdpa_maxs", &.{ oq4e_attn_m, 16, 128 }, .float32, has_oq4e_attn_dec, PHASE_ATTN) catch unreachable;
+    const oq4e_sdpa_sums = plan.addInPhase("oq4e_sdpa_sums", &.{ oq4e_attn_m, 16, 128 }, .float32, has_oq4e_attn_dec, PHASE_ATTN) catch unreachable;
+    const oq4e_sdpa_third = plan.addInPhase("oq4e_sdpa_third", &.{ oq4e_attn_m, 16, 128, 256 }, .bfloat16, has_oq4e_attn_dec, PHASE_ATTN) catch unreachable;
 
     const qsa_qk_raw = plan.addInPhase("qsa_qk_raw", &.{ m, @intCast((qsa_nh + 1) * qsa_hd) }, .bfloat16, true, PHASE_ATTN) catch unreachable;
     const qsa_q_raw = plan.addInPhase("qsa_q_raw", &.{ m, @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16, !use_tnx_qsa_scores_f16, PHASE_ATTN) catch unreachable;
@@ -2099,11 +2341,12 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const hyb_inv_pair = plan.addInPhase("hyb_inv_pair", &.{@intCast(hyb_ta_u32)}, .uint32, has_hint4l_smallm_moe, PHASE_MOE) catch unreachable;
     const hyb_hot_tiles = plan.addInPhase("hyb_hot_tiles", &.{ hyb_max_ht, 4 }, .uint32, has_hint4l_smallm_moe, PHASE_MOE) catch unreachable;
     const hyb_hot_meta = plan.addInPhase("hyb_hot_meta", &.{2}, .uint32, has_hint4l_smallm_moe, PHASE_MOE) catch unreachable;
+    const has_hint8_dec_moe = isHint8SmallMMoeShape(spec.active_route, spec.tokens_in_step, spec.cfg);
     const hyb_y2 = plan.addInPhase("hyb_y2", &.{ @intCast(hyb_ta_u32), h }, .bfloat16, has_hint4l_smallm_moe, PHASE_MOE) catch unreachable;
     const moe_offs = plan.addInPhase("moe_offs", &.{@intCast(spec.cfg.num_experts + 1)}, .uint32, need_legacy_moe, PHASE_MOE) catch unreachable;
     const moe_toks = plan.addInPhase("moe_toks", &.{ta}, .uint32, need_legacy_moe, PHASE_MOE) catch unreachable;
     const moe_rws = plan.addInPhase("moe_rws", &.{ta}, .float32, need_legacy_moe, PHASE_MOE) catch unreachable;
-    const moe_y1 = plan.addInPhase("moe_y1", &.{ ta, i_moe * 2 }, .bfloat16, need_legacy_moe or has_hint4l_smallm_moe, PHASE_MOE) catch unreachable;
+    const moe_y1 = plan.addInPhase("moe_y1", &.{ ta, i_moe * 2 }, .bfloat16, need_legacy_moe or has_hint4l_smallm_moe or has_hint8_dec_moe, PHASE_MOE) catch unreachable;
     const moe_g = plan.addInPhase("moe_g", &.{ ta, i_moe }, .bfloat16, need_legacy_moe, PHASE_MOE) catch unreachable;
     const moe_u = plan.addInPhase("moe_u", &.{ ta, i_moe }, .bfloat16, need_legacy_moe, PHASE_MOE) catch unreachable;
     const moe_mid = plan.addInPhase("moe_mid", &.{ ta, i_moe }, .bfloat16, true, PHASE_MOE) catch unreachable;
@@ -2137,9 +2380,10 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const det5_ht_val = plan.addInPhase("det5_ht_val", &.{@intCast(turbonax_nax_int8.moe_det5_finalize.DET5_HT_SIZE)}, .int32, has_coop, PHASE_MOE) catch unreachable;
     const det5_ovf_bloom = plan.addInPhase("det5_ovf_bloom", &.{@intCast(turbonax_nax_int8.moe_det5_finalize.DET5_BLOOM_WORDS)}, .uint32, has_coop, PHASE_MOE) catch unreachable;
     const det5_ht_stat = plan.addInPhase("det5_ht_stat", &.{1}, .uint32, has_coop, PHASE_MOE) catch unreachable;
-    const sh_g = plan.addInPhase("sh_g", &.{ m, @intCast(spec.sh_inter) }, .bfloat16, !fast_shared_s1, PHASE_MOE) catch unreachable;
-    const sh_u = plan.addInPhase("sh_u", &.{ m, @intCast(spec.sh_inter) }, .bfloat16, !fast_shared_s1, PHASE_MOE) catch unreachable;
-    const sh_act = plan.addInPhase("sh_act", &.{ m, @intCast(spec.sh_inter) }, .bfloat16, !fast_shared_s1, PHASE_MOE) catch unreachable;
+    const sh_g = plan.addInPhase("sh_g", &.{ m, @intCast(spec.sh_inter) }, .bfloat16, !fast_shared_s1 or has_hint8_dec_moe, PHASE_MOE) catch unreachable;
+    const sh_u = plan.addInPhase("sh_u", &.{ m, @intCast(spec.sh_inter) }, .bfloat16, !fast_shared_s1 or has_hint8_dec_moe, PHASE_MOE) catch unreachable;
+    const sh_gu = plan.addInPhase("sh_gu", &.{ m, @intCast(spec.sh_inter * 2) }, .bfloat16, has_hint8_dec_moe and spec.fast_caps.joined_shared_gu, PHASE_MOE) catch unreachable;
+    const sh_act = plan.addInPhase("sh_act", &.{ m, @intCast(spec.sh_inter) }, .bfloat16, !fast_shared_s1 or has_hint8_dec_moe, PHASE_MOE) catch unreachable;
     const sh_down = plan.addInPhase("sh_down", &.{ m, h }, .bfloat16, true, PHASE_MOE) catch unreachable;
     const sg_sig_bf16 = plan.addInPhase("sg_sig_bf16", &.{m}, .bfloat16, need_legacy_moe, PHASE_MOE) catch unreachable;
     const sh_gated = plan.addInPhase("sh_gated", &.{ m, h }, .bfloat16, need_legacy_moe, PHASE_MOE) catch unreachable;
@@ -2237,6 +2481,9 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .attn_k_rot = attn_k_rot,
         .attn_v_raw = attn_v_raw,
         .attn_sdpa_dedicated = attn_sdpa_dedicated,
+        .oq4e_sdpa_maxs = oq4e_sdpa_maxs,
+        .oq4e_sdpa_sums = oq4e_sdpa_sums,
+        .oq4e_sdpa_third = oq4e_sdpa_third,
         .qsa_qk_raw = qsa_qk_raw,
         .qsa_q_raw = qsa_q_raw,
         .qsa_q_norm = qsa_q_norm,
@@ -2314,6 +2561,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .det5_ht_stat = det5_ht_stat,
         .sh_g = sh_g,
         .sh_u = sh_u,
+        .sh_gu = sh_gu,
         .sh_act = sh_act,
         .sh_down = sh_down,
         .sg_sig_bf16 = sg_sig_bf16,
@@ -2760,6 +3008,159 @@ pub fn encodeOq4eMoeDecode(
     try encodeOq4eMoeDecodeFolded(dev, pcache, enc, x, moe, cfg, r_logits, r_inds, r_scores, moe_h, br_out, lin_sc_h);
 }
 
+pub const Hint8SmallMMoeScratch = struct {
+    x_rot_m: qs.Tensor,
+    r_logits_bf16: qs.Tensor,
+    r_inds: qs.Tensor,
+    r_scores: qs.Tensor,
+    r_sg: qs.Tensor,
+    moe_y1: qs.Tensor,
+    moe_mid: qs.Tensor,
+    sh_gu: ?qs.Tensor,
+    sh_g: qs.Tensor,
+    sh_u: qs.Tensor,
+    sh_act: qs.Tensor,
+    sh_down: qs.Tensor,
+    lin_sc_h: linear_dispatch.LinearScratch,
+    lin_sc_sh: linear_dispatch.LinearScratch,
+};
+
+/// Encodes W8A16 `turbonax_nax_int8.encodeGemv` across any `1 <= M <= ROUTER_MAX_M`, splitting
+/// rows `> MAX_COMPILED_BM` (`12`) into consecutive row slices (`0..12`, `12..M`) so `13 <= M <= 16`
+/// preserves exact 0-ULP W8A16 per-row math matching the served HINT8 plugin (`max_m = 16`).
+fn encodeGemvChunked(
+    dev: qs.Device,
+    pcache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    x_in: qs.Tensor,
+    w_q: qs.Tensor,
+    w_s: qs.Tensor,
+    y_out: qs.Tensor,
+) DataflowError!void {
+    const max_bm: usize = turbonax_nax_int8.dispatch.MAX_COMPILED_BM;
+    const m_total: usize = @intCast(x_in.shape[0]);
+    const k_dim: i32 = x_in.shape[1];
+    const n_dim: i32 = y_out.shape[1];
+    var row: usize = 0;
+    while (row < m_total) {
+        const bm: usize = @min(max_bm, m_total - row);
+        const x_slice = if (row == 0 and bm == m_total) x_in else try viewAs(
+            try x_in.advanceBytes(row * @as(usize, @intCast(k_dim)) * 2),
+            &.{ @intCast(bm), k_dim },
+            .bfloat16,
+        );
+        const y_slice = if (row == 0 and bm == m_total) y_out else try viewAs(
+            try y_out.advanceBytes(row * @as(usize, @intCast(n_dim)) * 2),
+            &.{ @intCast(bm), n_dim },
+            .bfloat16,
+        );
+        _ = try turbonax_nax_int8.encodeGemv(dev, pcache, enc, .{
+            .x_in = x_slice,
+            .w_q = w_q,
+            .w_s = w_s,
+            .y_out = y_slice,
+        });
+        row += bm;
+    }
+}
+
+/// Single-owner 5-wave small-M (`1 <= M <= ROUTER_MAX_M`) HINT8 MoE trunk encoder.
+/// Shared by `encodeForwardStepIntoEncoder` and block-level GPU parity tests so test
+/// coverage exercises the exact production wave sequence (router -> shared+S1 -> SwiGLU+Rot
+/// -> shared_down -> S2 weighted sum + shared).
+/// Across the entire `1 <= M <= 16` range (plain decode, speculative verify, and short prefill),
+/// both routed experts and shared expert run W8A16 (`encodeGemvChunked` splits `13..16` into
+/// `12 + (M-12)` rows), giving 0-ULP bit-exact per-row parity with `M = 1` `encodeMoeM1Impl`
+/// and matching the served HINT8 plugin (`hint8_moe.zig:1733-1781, 3255-3273`; `max_m = 16`).
+pub fn encodeHint8SmallMMoe(
+    dev: qs.Device,
+    pcache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    moe: *const model_weights.MoeTensorBlock,
+    wr_t: qs.Tensor,
+    wsg_t: qs.Tensor,
+    mixed: qs.Tensor,
+    br_out: qs.Tensor,
+    sc: Hint8SmallMMoeScratch,
+    moe_cache: *linear_dispatch.ActCache,
+    telemetry: *telemetry_mod.CallTelemetry,
+) DataflowError!void {
+    const m: i32 = mixed.shape[0];
+    const ta: i32 = m * @as(i32, @intCast(qwen4_model.dispatch.HINT8_DEC_TOPK));
+    const e8 = moe.experts.hint8;
+    const sdn = moe.shared_down.hint8;
+    const has_sgu_h8 = moe.shared_gate_up != null and moe.shared_gate_up.? == .hint8;
+    const use_sh_gemv = has_sgu_h8 and sc.sh_gu != null;
+
+    _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGate(dev, pcache, enc, .{
+        .x_in = mixed,
+        .w_r = wr_t,
+        .w_sg = wsg_t,
+        .x_rot = sc.x_rot_m,
+        .r_logits = sc.r_logits_bf16,
+        .sg_logit = sc.r_sg,
+    });
+    moe_cache.x_rot_bf16 = sc.x_rot_m;
+    enc.memoryBarrierBuffers();
+
+    _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRouterSoftmax(dev, pcache, enc, .{
+        .logits = sc.r_logits_bf16,
+        .inds = try viewAs(sc.r_inds, &.{ m, @intCast(qwen4_model.dispatch.HINT8_DEC_TOPK) }, .uint32),
+        .scores = try viewAs(sc.r_scores, &.{ m, @intCast(qwen4_model.dispatch.HINT8_DEC_TOPK) }, .bfloat16),
+    });
+    if (use_sh_gemv) {
+        const sgu = moe.shared_gate_up.?.hint8;
+        try encodeGemvChunked(dev, pcache, enc, sc.x_rot_m, sgu.w_q, sgu.w_s, sc.sh_gu.?);
+    } else {
+        try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, moe.shared_gate, sc.sh_g, moe_cache, sc.lin_sc_h);
+        try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, moe.shared_up, sc.sh_u, moe_cache, sc.lin_sc_h);
+    }
+    telemetry.record(.moe_router);
+    enc.memoryBarrierBuffers();
+
+    _ = try qwen4_model.dispatch.encodeHint8MoeDecodeS1(dev, pcache, enc, .{
+        .x_rot = sc.x_rot_m,
+        .w_q = e8.gu_w,
+        .w_s = e8.gu_s,
+        .inds = try viewAs(sc.r_inds, &.{ta}, .uint32),
+        .y_out = sc.moe_y1,
+    });
+    if (use_sh_gemv) {
+        _ = try turbonax_nax_int8.swiglu_rot.encodeSwigluRot(dev, pcache, enc, .{
+            .y1 = sc.sh_gu.?,
+            .act_rot = sc.sh_act,
+        });
+    } else {
+        try qs.ops.elemwiseBf16(dev, pcache, enc, sc.sh_g, sc.sh_u, sc.sh_act, .silu_mul);
+    }
+    telemetry.record(.moe_stage1);
+    enc.memoryBarrierBuffers();
+
+    _ = try turbonax_nax_int8.swiglu_rot.encodeSwigluRot(dev, pcache, enc, .{
+        .y1 = sc.moe_y1,
+        .act_rot = sc.moe_mid,
+    });
+    if (use_sh_gemv) {
+        try encodeGemvChunked(dev, pcache, enc, sc.sh_act, sdn.w_q, sdn.w_s, sc.sh_down);
+    } else {
+        var sh_cache: linear_dispatch.ActCache = .{};
+        try linear_dispatch.encodeLinear(dev, pcache, enc, sc.sh_act, moe.shared_down, sc.sh_down, &sh_cache, sc.lin_sc_sh);
+    }
+    enc.memoryBarrierBuffers();
+
+    _ = try qwen4_model.dispatch.encodeHint8MoeDecodeS2WsumShared(dev, pcache, enc, .{
+        .act_rot = sc.moe_mid,
+        .w_q = e8.dn_w,
+        .w_s = e8.dn_s,
+        .inds = try viewAs(sc.r_inds, &.{ta}, .uint32),
+        .scores = try viewAs(sc.r_scores, &.{ta}, .bfloat16),
+        .sh_down = sc.sh_down,
+        .sg_logit = try viewAs(sc.r_sg, &.{m}, .bfloat16),
+        .y_out = br_out,
+    });
+    telemetry.record(.moe_stage2);
+}
+
 fn encodeMoeM1Impl(
     dev: qs.Device,
     pcache: *qs.PipelineCache,
@@ -2967,11 +3368,16 @@ fn encodeMoeM1Impl(
         const sh_act = try scratch.allocTensor(&.{ 1, sh_inter }, .bfloat16);
         const sh_down = try scratch.allocTensor(&.{ 1, h }, .bfloat16);
 
-        const use_fused_rot_router = h_u32 == turbonax_nax_int8.hint4l_moe_decode.S1_K and
-            num_e == turbonax_nax_int8.moe_route_gate.ROUTER_E_DIM and
-            topk == turbonax_nax_int8.hint4l_moe_decode.S1_TOPK;
+        const use_fused_rot_router = h_u32 == qwen4_model.dispatch.HINT8_DEC_K and
+            num_e == qwen4_model.dispatch.HINT8_DEC_E and
+            topk == qwen4_model.dispatch.HINT8_DEC_TOPK;
+        const use_fused_sh_swiglu_rot = use_fused_rot_router and
+            sh_inter == @as(i32, @intCast(turbonax_nax_int8.swiglu_rot.SUPPORTED_INTER)) and
+            moe.shared_gate_up != null and moe.shared_gate_up.? == .hint8 and
+            moe.shared_down == .hint8;
 
         var moe_cache: linear_dispatch.ActCache = .{};
+        var sh_gu_opt: ?qs.Tensor = null;
         var sh_g_v: qs.Tensor = undefined;
         var sh_u_v: qs.Tensor = undefined;
 
@@ -3014,7 +3420,17 @@ fn encodeMoeM1Impl(
             moe_cache.x_rot_bf16 = x_rot;
         }
 
-        if (moe.shared_gate_up) |sgu| {
+        if (use_fused_sh_swiglu_rot) {
+            const sgu = moe.shared_gate_up.?.hint8;
+            const sh_gu = try scratch.allocTensor(&.{ 1, sh_inter * 2 }, .bfloat16);
+            _ = try turbonax_nax_int8.encodeGemv(dev, pcache, enc, .{
+                .x_in = x_rot,
+                .w_q = sgu.w_q,
+                .w_s = sgu.w_s,
+                .y_out = sh_gu,
+            });
+            sh_gu_opt = sh_gu;
+        } else if (moe.shared_gate_up) |sgu| {
             const sh_gu = try scratch.allocTensor(&.{ 1, sh_inter * 2 }, .bfloat16);
             try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, sgu, sh_gu, &moe_cache, lin_sc_h);
             sh_g_v = try viewAs(sh_gu, &.{ 1, sh_inter }, .bfloat16);
@@ -3027,7 +3443,7 @@ fn encodeMoeM1Impl(
         }
         enc.memoryBarrierBuffers();
 
-        // Wave 3 (concurrent): routed HINT8 M=1 Stage 1 + shared SwiGLU!
+        // Wave 3 (concurrent): routed HINT8 Stage 1 + shared SwiGLU(+Rot when 35B shape)!
         _ = try qwen4_model.dispatch.encodeHint8MoeDecodeS1(dev, pcache, enc, .{
             .x_rot = x_rot,
             .w_q = e8.gu_w,
@@ -3035,18 +3451,35 @@ fn encodeMoeM1Impl(
             .inds = r_inds,
             .y_out = dec_y1,
         });
-        try qs.ops.elemwiseBf16(dev, pcache, enc, sh_g_v, sh_u_v, sh_act, .silu_mul);
+        if (use_fused_sh_swiglu_rot) {
+            _ = try turbonax_nax_int8.swiglu_rot.encodeSwigluRot(dev, pcache, enc, .{
+                .y1 = sh_gu_opt.?,
+                .act_rot = sh_act,
+            });
+        } else {
+            try qs.ops.elemwiseBf16(dev, pcache, enc, sh_g_v, sh_u_v, sh_act, .silu_mul);
+        }
         enc.memoryBarrierBuffers();
 
         // Wave 4 (concurrent): routed SwiGLU + FWHT256 rotation + shared down projection!
-        const n_blks_sh: i32 = @max(@divTrunc(sh_inter, 256), 1);
-        const lin_sc_sh: linear_dispatch.LinearScratch = if (moe.shared_down == .hint8) .{
-            .rot_bf16 = try scratch.allocTensor(&.{ 1, sh_inter }, .bfloat16),
-            .quant_i8 = try scratch.allocTensor(&.{ 1, sh_inter }, .int8),
-            .quant_s = try scratch.allocTensor(&.{ n_blks_sh, 1 }, .float32),
-        } else .{};
-        var sh_cache: linear_dispatch.ActCache = .{};
-        try linear_dispatch.encodeLinear(dev, pcache, enc, sh_act, moe.shared_down, sh_down, &sh_cache, lin_sc_sh);
+        if (use_fused_sh_swiglu_rot) {
+            const sdn = moe.shared_down.hint8;
+            _ = try turbonax_nax_int8.encodeGemv(dev, pcache, enc, .{
+                .x_in = sh_act,
+                .w_q = sdn.w_q,
+                .w_s = sdn.w_s,
+                .y_out = sh_down,
+            });
+        } else {
+            const n_blks_sh: i32 = @max(@divTrunc(sh_inter, 256), 1);
+            const lin_sc_sh: linear_dispatch.LinearScratch = if (moe.shared_down == .hint8) .{
+                .rot_bf16 = try scratch.allocTensor(&.{ 1, sh_inter }, .bfloat16),
+                .quant_i8 = try scratch.allocTensor(&.{ 1, sh_inter }, .int8),
+                .quant_s = try scratch.allocTensor(&.{ n_blks_sh, 1 }, .float32),
+            } else .{};
+            var sh_cache: linear_dispatch.ActCache = .{};
+            try linear_dispatch.encodeLinear(dev, pcache, enc, sh_act, moe.shared_down, sh_down, &sh_cache, lin_sc_sh);
+        }
 
         if (i_moe == @as(i32, @intCast(turbonax_nax_int8.swiglu_rot.SUPPORTED_INTER))) {
             _ = try turbonax_nax_int8.swiglu_rot.encodeSwigluRot(dev, pcache, enc, .{
@@ -5160,6 +5593,30 @@ pub fn encodeForwardStepIntoEncoder(
                         }, .none, br_out);
                     }
                     enc.memoryBarrierBuffers();
+                } else if (!is_readonly_verify and active_route == .oq4e and
+                    m_u32 >= 1 and m_u32 <= 16 and
+                    gdn_st_in.dtype == .float32 and
+                    gdn_hk == 16 and gdn_hv == 32 and gdn_dk == 128 and h_u32 == 2048 and
+                    g.a_log_bf16 != null and sc.gdn_conv_next != null and
+                    model_weights.isAffineQ8G64(g.in_proj_qkv) and
+                    model_weights.isAffineQ8G64(g.in_proj_z) and
+                    model_weights.isAffineQ8G64(g.in_proj_b) and
+                    model_weights.isAffineQ8G64(g.in_proj_a) and
+                    model_weights.isAffineQ8G64(g.out_proj))
+                {
+                    // Fused oQ4e GDN decode (1..16 rows): 3 dispatches / 3 barriers, bit-exact with Stock MLX 0.33.0.
+                    try encodeOq4eGdnDecodeBlock(dev, pcache, enc, mixed, g, gdn_conv_in, gdn_st_in, .{
+                        .qkv = gdn_qkv.?,
+                        .z = gdn_z.?,
+                        .b = gdn_b.?,
+                        .a = gdn_a.?,
+                        .conv_next = sc.gdn_conv_next.?,
+                        .gated = gdn_gated.?,
+                    }, br_out, cfg.rms_norm_eps);
+                    telemetry.record(.gdn_step);
+                    telemetry.record(.sigtab_gate);
+                    telemetry.record(.affine_small_m);
+                    enc.memoryBarrierBuffers();
                 } else {
                 const gdn_qkv_t = gdn_qkv.?;
                 const gdn_z_t = gdn_z.?;
@@ -5571,7 +6028,55 @@ pub fn encodeForwardStepIntoEncoder(
                 enc.memoryBarrierBuffers();
                 full_idx += 1;
             } else {
-            if (use_decode_joined_prep) {
+            const use_oq4e_attn_dec = active_route == .oq4e and
+                m_u32 >= 1 and m_u32 <= 16 and
+                hq == turbonax_qsa.oq4e_attn_decode.HQ and
+                hkv == turbonax_qsa.oq4e_attn_decode.KH and
+                hd == turbonax_qsa.oq4e_attn_decode.HEAD_DIM and
+                rotary_dim == turbonax_qsa.oq4e_attn_decode.ROTARY_DIM and
+                h_u32 == 2048 and
+                f.q_norm_f32 != null and f.k_norm_f32 != null and
+                weights.attn_rope_inv_freq_f32 != null and
+                attn_q_full != null and attn_k_raw != null and attn_v_raw != null and
+                attn_q_rot != null and attn_q_gate != null and attn_mhd != null and
+                model_weights.isAffineQ8G64(f.q_proj) and
+                model_weights.isAffineQ8G64(f.k_proj) and
+                model_weights.isAffineQ8G64(f.v_proj) and
+                model_weights.isAffineQ8G64(f.idx_qk) and
+                model_weights.isAffineQ8G64(f.o_proj);
+            var did_oq4e_prep_qk = false;
+            var did_oq4e_dense_sdpa = false;
+
+            if (use_oq4e_attn_dec) {
+                // Fused oQ4e full-attention decode (1..16 rows):
+                // 1) Group4 Q8-G64 (`q/k/v/idx_qk` in 1 launch),
+                // 2) `encodeOq4ePrepQk` (F32 (1+w) Q/K norm + MRoPE + KV append + BF16 gate sigmoid)
+                //    overlapped with `idx_qk` split for QSA pool maintenance.
+                const k_raw_2d = try viewAs(attn_k_raw.?, &.{ m, kv_tot }, .bfloat16);
+                const v_raw_2d = try viewAs(attn_v_raw.?, &.{ m, kv_tot }, .bfloat16);
+                const gate_sig_2d = try viewAs(attn_q_gate.?, &.{ m, q_tot }, .bfloat16);
+                const oq4e_out_2d = try viewAs(attn_mhd.?, &.{ m, q_tot }, .bfloat16);
+                try encodeOq4eFullAttnPrep(dev, pcache, enc, mixed, f, weights.attn_rope_inv_freq_f32.?, kv_k_dst, kv_v_dst, slot_state.kv_pos, cfg.rms_norm_eps, .{
+                    .q_full = attn_q_full.?,
+                    .k_raw = k_raw_2d,
+                    .v_raw = v_raw_2d,
+                    .idx_qk_raw = qsa_qk_raw,
+                    .q_rot = attn_q_rot.?,
+                    .gate_sig = gate_sig_2d,
+                    .sdpa_out = oq4e_out_2d,
+                    .sdpa_maxs = sc.oq4e_sdpa_maxs orelse oq4e_out_2d,
+                    .sdpa_sums = sc.oq4e_sdpa_sums orelse oq4e_out_2d,
+                    .sdpa_p1_outs = sc.oq4e_sdpa_p1_outs orelse oq4e_out_2d,
+                    .sdpa_p2_partials = sc.oq4e_sdpa_p2_partials orelse oq4e_out_2d,
+                });
+                if (qsa_q_raw) |qqr| {
+                    try qs.ops.stridedSliceCopyBf16(dev, pcache, enc, qsa_qk_raw, try viewAs(qqr, &.{ m, qsa_q_dim }, .bfloat16), m_u32, qsa_nh + 1, 0, qsa_nh, qsa_hd);
+                }
+                try qs.ops.stridedSliceCopyBf16(dev, pcache, enc, qsa_qk_raw, qsa_k_raw, m_u32, qsa_nh + 1, qsa_nh, 1, qsa_hd);
+                telemetry.record(.kv_append);
+                enc.memoryBarrierBuffers();
+                did_oq4e_prep_qk = true;
+            } else if (use_decode_joined_prep) {
                 // Plugin-exact `L50` (`encodeAttnPrepJoinedKrawIdxQ`, S=1..32):
                 // 1 dispatch for Q/K norm+RoPE + V transpose + raw idx_k + idx_q norm+RoPE!
                 const qkvi_buf = sc.attn_qkvi.?;
@@ -5685,7 +6190,7 @@ pub fn encodeForwardStepIntoEncoder(
                 enc.memoryBarrierBuffers();
             }
 
-            if (!use_joined_qkvi) {
+            if (!use_joined_qkvi and !did_oq4e_prep_qk) {
                 try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.idx_qk, qsa_qk_raw, &attn_cache, lin_sc_h);
                 enc.memoryBarrierBuffers();
                 if (qsa_q_raw) |qqr| {
@@ -5772,7 +6277,33 @@ pub fn encodeForwardStepIntoEncoder(
 
             const kv_k_act = sliceKvActive(kv_k_dst, total_kv);
             const kv_v_act = sliceKvActive(kv_v_dst, total_kv);
-            if (use_sparse_qsa) {
+            const oq4e_sdpa_plan = if (did_oq4e_prep_qk and !use_sparse_qsa)
+                turbonax_qsa.selectDenseSdpaPlan(slot_state.kv_pos + 1, total_kv_u32)
+            else
+                null;
+            if (did_oq4e_prep_qk and !use_sparse_qsa and oq4e_sdpa_plan != null and
+                sc.oq4e_sdpa_maxs != null and sc.oq4e_sdpa_sums != null and
+                sc.oq4e_sdpa_p1_outs != null and sc.oq4e_sdpa_p2_partials != null)
+            {
+                const k_raw_2d = try viewAs(attn_k_raw.?, &.{ m, kv_tot }, .bfloat16);
+                const v_raw_2d = try viewAs(attn_v_raw.?, &.{ m, kv_tot }, .bfloat16);
+                const gate_sig_2d = try viewAs(attn_q_gate.?, &.{ m, q_tot }, .bfloat16);
+                const oq4e_out_2d = try viewAs(attn_mhd.?, &.{ m, q_tot }, .bfloat16);
+                try encodeOq4eFullAttnDenseSdpaAndOProj(dev, pcache, enc, f, kv_k_dst, kv_v_dst, total_kv_u32, sdpa_scale, .{
+                    .q_full = attn_q_full.?,
+                    .k_raw = k_raw_2d,
+                    .v_raw = v_raw_2d,
+                    .idx_qk_raw = qsa_qk_raw,
+                    .q_rot = attn_q_rot.?,
+                    .gate_sig = gate_sig_2d,
+                    .sdpa_out = oq4e_out_2d,
+                    .sdpa_maxs = sc.oq4e_sdpa_maxs.?,
+                    .sdpa_sums = sc.oq4e_sdpa_sums.?,
+                    .sdpa_p1_outs = sc.oq4e_sdpa_p1_outs.?,
+                    .sdpa_p2_partials = sc.oq4e_sdpa_p2_partials.?,
+                }, br_out);
+                did_oq4e_dense_sdpa = true;
+            } else if (use_sparse_qsa) {
                 if (use_tnx_qsa_fast) {
                     const k_pool_active_3d = try viewAs(slot_state.qsa_k_pools[full_idx], &.{ 1, @intCast(nb_after), 128 }, .bfloat16);
                     const ids_3d = try viewAs(qsa_ids, &.{ 1, m, @intCast(block_topk) }, .int32);
@@ -6034,7 +6565,34 @@ pub fn encodeForwardStepIntoEncoder(
 
             // Output gate * attn_out -> o_proj (plugin-exact fused `L33` decode / `L215`/`L729` prefill on HINT8)
             const has_gate_src = (use_joined_qkvi and sc.attn_qkvi != null) or (!use_joined_qkvi and attn_q_full != null);
-            if (active_route == .hint8 and f.o_proj == .hint8 and hq == 16 and hd == 256 and has_gate_src and
+            if (did_oq4e_dense_sdpa) {
+                telemetry.record(.sigtab_gate);
+                telemetry.record(.affine_small_m);
+            } else if (did_oq4e_prep_qk) {
+                // Sparse QSA (or >= 16384-key dense fallback) on oQ4e decode: `attn_q_gate` already holds
+                // `sigmoid(gate)` from `encodeOq4ePrepQk`, so multiply directly and run row-exact `o_proj`.
+                const attn_gated_t = attn_gated.?;
+                const attn_2d = if (m == 1)
+                    try viewAs(attn_sdpa, &.{ 1, q_tot }, .bfloat16)
+                else blk_tr: {
+                    const attn_mhd_t = attn_mhd.?;
+                    try qs.ops.copyStrided(dev, pcache, enc, viewMhdFromBhsd(attn_sdpa, m, @intCast(hq), @intCast(hd)), attn_mhd_t);
+                    enc.memoryBarrierBuffers();
+                    break :blk_tr try viewAs(attn_mhd_t, &.{ m, q_tot }, .bfloat16);
+                };
+                const gate_sig_2d = try viewAs(attn_q_gate.?, &.{ m, q_tot }, .bfloat16);
+                try qs.ops.elemwiseBf16(dev, pcache, enc, attn_2d, gate_sig_2d, attn_gated_t, .mul);
+                telemetry.record(.sigtab_gate);
+                enc.memoryBarrierBuffers();
+                _ = try turbonax_nax_bf16.row_exact_qmv.encodeQ8G64(dev, pcache, enc, .{
+                    .x_in = attn_gated_t,
+                    .w_q = f.o_proj.affine.w_q,
+                    .scales = f.o_proj.affine.scales,
+                    .biases = f.o_proj.affine.biases,
+                    .y_out = br_out,
+                });
+                telemetry.record(.affine_small_m);
+            } else if (active_route == .hint8 and f.o_proj == .hint8 and hq == 16 and hd == 256 and has_gate_src and
                 m_u32 <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM and
                 lin_sc_attn.rot_bf16 != null)
             {
@@ -6252,6 +6810,32 @@ pub fn encodeForwardStepIntoEncoder(
                 .out = br_out,
             });
             telemetry.record(.moe_stage2);
+        } else if (isHint8SmallMMoeShape(active_route, m_u32, cfg) and
+            r_logits_bf16 != null and
+            moe_y1 != null and sh_act != null and
+            sh_g != null and sh_u != null and
+            sh_inter == @as(i32, @intCast(turbonax_nax_int8.swiglu_rot.SUPPORTED_INTER)) and
+            r_scores.dtype == .bfloat16 and r_sg.dtype == .bfloat16 and
+            lin_sc_h.rot_bf16 != null and
+            lw.moe.experts == .hint8 and
+            lw.moe.shared_down == .hint8)
+        {
+            try encodeHint8SmallMMoe(dev, pcache, enc, &lw.moe, wr_t, wsg_t.?, mixed, br_out, .{
+                .x_rot_m = lin_sc_h.rot_bf16.?,
+                .r_logits_bf16 = r_logits_bf16.?,
+                .r_inds = r_inds,
+                .r_scores = r_scores,
+                .r_sg = r_sg,
+                .moe_y1 = moe_y1.?,
+                .moe_mid = moe_mid,
+                .sh_gu = sc.sh_gu,
+                .sh_g = sh_g.?,
+                .sh_u = sh_u.?,
+                .sh_act = sh_act.?,
+                .sh_down = sh_down,
+                .lin_sc_h = lin_sc_h,
+                .lin_sc_sh = lin_sc_sh,
+            }, &moe_cache, telemetry);
         } else if (active_route == .oq4e and
             r_logits_mlx != null and
             oq4e_moe_h != null and
@@ -7205,8 +7789,14 @@ pub fn encodeForwardStepIntoEncoder(
                 weights.lm_head == .hint8 and
                 lm_rows <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_COMPILED_BM)) and
                 turbonax_nax_int8.dispatch.isServedLmHeadShape(@intCast(vocab), h_u32);
-            prof_lm_direct_f32 = lm_direct_f32;
-            if (lm_direct_f32) {
+            const oq4e_q6_direct_f32 = active_route == .oq4e and
+                lm_rows >= 1 and lm_rows <= 16 and
+                model_weights.isAffineQ6G64(weights.lm_head) and
+                h_u32 >= 256 and @mod(h_u32, 256) == 0;
+            prof_lm_direct_f32 = lm_direct_f32 or oq4e_q6_direct_f32;
+            if (oq4e_q6_direct_f32) {
+                try encodeOq4eLmHeadDecode(dev, pcache, lm_enc, mix_final, weights.lm_head, dst_logits);
+            } else if (lm_direct_f32) {
                 try linear_dispatch.encodeLinear(dev, pcache, lm_enc, mix_final, weights.lm_head, dst_logits, &lm_cache, lin_final);
             } else {
                 try linear_dispatch.encodeLinear(dev, pcache, lm_enc, mix_final, weights.lm_head, logits_bf16.?, &lm_cache, lin_final);

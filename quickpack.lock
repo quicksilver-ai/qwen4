@@ -7,6 +7,17 @@ sections:
     arch: arm64
     provided_backends:
       - metal
+      - rdna4
     build_mode: no-build
-    resolution: "0735aec953fca7606cac2d30f7a0604e5e224eaf3626a59a5f006a16a03fd5f3"
+    resolution: "b96bf03eac8b9f8346fec464ba53f39230efb8c9ec94df825e7579b8fe48b52f"
+    packages: {}
+  rdna4/linux/x86_64:
+    backend: rdna4
+    os: linux
+    arch: x86_64
+    provided_backends:
+      - metal
+      - rdna4
+    build_mode: no-build
+    resolution: "1468a166ef78c3d7ef862ba7fe0f1e7cca01ffe7cdc66b8419b0f4c7c3275438"
     packages: {}

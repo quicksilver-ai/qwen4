@@ -27,6 +27,7 @@ const qwen4_model_kernel_units = [_][]const u8{
     "groups/qwen4_model/kernels/hint8_moe_decode.qkh.hpp",
     "groups/qwen4_model/kernels/spec_commit_gather.qkh.hpp",
     "groups/qwen4_model/kernels/qsa_pool_k_prep.qkh.hpp",
+    "groups/qwen4_model/kernels/rope_inv_freq_f32.qkh.hpp",
 };
 
 pub fn build(b: *std.Build) void {
@@ -116,6 +117,11 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{.{ .name = "plugin_boundary", .module = abi_pb_mod }},
+    });
+    const engine_lifecycle_mod = b.createModule(.{
+        .root_source_file = qs_abi_dep.path("packages/qslifecycle/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
     });
 
     const turbonax_dep = b.dependency("turbonax", .{
@@ -265,6 +271,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickdraft", .module = quickdraft_mod },
+            .{ .name = "qslifecycle", .module = engine_lifecycle_mod },
             .{ .name = "quickengine_abi", .module = quickengine_abi_mod },
             .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
             .{ .name = "turbonax_dense_int8", .module = turbonax_dense_int8_mod },
@@ -440,6 +447,97 @@ pub fn build(b: *std.Build) void {
     qpk_scan_step.dependOn(&run_qpk_scan.step);
     test_step.dependOn(&run_qpk_scan.step);
 
+    // ── Quickpack lock freshness check (exact `quickpack_lookup.checkLock` used by `qsrv`) ──
+    const lock_qsgate_mod = b.createModule(.{
+        .root_source_file = qs_abi_dep.path("packages/qsgate/src/root.zig"),
+        .target = host_target,
+        .optimize = .ReleaseFast,
+    });
+    const lock_backend_catalog_mod = b.createModule(.{
+        .root_source_file = qs_abi_dep.path("packages/quickdevice/src/backend_catalog.zig"),
+        .target = host_target,
+        .optimize = .ReleaseFast,
+        .imports = &.{.{ .name = "qsgate", .module = lock_qsgate_mod }},
+    });
+    const lock_fsopen_mod = b.createModule(.{
+        .root_source_file = qs_abi_dep.path("packages/fsopen/src/fsopen.zig"),
+        .target = host_target,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+    });
+    const lock_qsenv_mod = b.createModule(.{
+        .root_source_file = qs_abi_dep.path("packages/qsenv/src/qsenv.zig"),
+        .target = host_target,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+    });
+    const lock_qsyaml_mod = b.createModule(.{
+        .root_source_file = qs_abi_dep.path("packages/qsyaml/src/qsyaml.zig"),
+        .target = host_target,
+        .optimize = .ReleaseFast,
+        .imports = &.{.{ .name = "qsgate", .module = lock_qsgate_mod }},
+    });
+    const lock_qpk_opts = b.addOptions();
+    lock_qpk_opts.addOption([]const u8, "host_metal_backend_rev", "main");
+    lock_qpk_opts.addOption([]const u8, "required_zig_version", "0.17.1");
+    const lock_devmatch_mod = b.createModule(.{
+        .root_source_file = qs_abi_dep.path("packages/quickdevice/src/devmatch.zig"),
+        .target = host_target,
+        .optimize = .ReleaseFast,
+        .imports = &.{
+            .{ .name = "qsyaml", .module = lock_qsyaml_mod },
+            .{ .name = "backend_catalog", .module = lock_backend_catalog_mod },
+            .{ .name = "qsenv", .module = lock_qsenv_mod },
+        },
+    });
+    const lock_qd_wf = b.addWriteFiles();
+    const lock_qd_root = lock_qd_wf.add(
+        "quickdevice_devmatch.zig",
+        \\pub const devmatch = @import("devmatch");
+        \\
+    );
+    const lock_quickdevice_mod = b.createModule(.{
+        .root_source_file = lock_qd_root,
+        .target = host_target,
+        .optimize = .ReleaseFast,
+        .imports = &.{.{ .name = "devmatch", .module = lock_devmatch_mod }},
+    });
+    const qpk_lookup_mod = b.createModule(.{
+        .root_source_file = qs_abi_dep.path("packages/quickpack/src/lookup.zig"),
+        .target = host_target,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "quickdevice", .module = lock_quickdevice_mod },
+            .{ .name = "qsgate", .module = lock_qsgate_mod },
+            .{ .name = "backend_catalog", .module = lock_backend_catalog_mod },
+            .{ .name = "fsopen", .module = lock_fsopen_mod },
+            .{ .name = "qsenv", .module = lock_qsenv_mod },
+            .{ .name = "qsyaml", .module = lock_qsyaml_mod },
+            .{ .name = "qpk_build_opts", .module = lock_qpk_opts.createModule() },
+        },
+    });
+    qpk_lookup_mod.addAnonymousImport("qpk_paths_tsv", .{
+        .root_source_file = qs_abi_dep.path("scripts/qpk-paths.tsv"),
+    });
+    const qpk_lock_check_exe = b.addExecutable(.{
+        .name = "qwen4-qpk-lock-check",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/qpk_lock_check.zig"),
+            .target = host_target,
+            .optimize = .ReleaseFast,
+            .imports = &.{.{ .name = "quickpack_lookup", .module = qpk_lookup_mod }},
+        }),
+    });
+    const run_qpk_lock_check = b.addRunArtifact(qpk_lock_check_exe);
+    run_qpk_lock_check.setName("qwen4-qpk-lock-check");
+    run_qpk_lock_check.setCwd(b.path("."));
+    run_qpk_lock_check.addArg(".");
+    run_qpk_lock_check.has_side_effects = true;
+    const qpk_lock_check_step = b.step("qpk-lock-check", "Verify quickpack.lock matches quickpack.yaml via quickpack_lookup.checkLock");
+    qpk_lock_check_step.dependOn(&run_qpk_lock_check.step);
+    test_step.dependOn(&run_qpk_lock_check.step);
+
     // ── Live Apple10 GPU 0-ULP Parity Test Step ──────────────────────────────
     const gpu_step = b.step("gpu-test", "Run live Apple10 GPU 0-ULP parity tests for all 12 qwen4_model KGDAG graphs");
     const gpu_parity_test = b.addTest(.{
@@ -487,9 +585,28 @@ pub fn build(b: *std.Build) void {
     run_oq4e_decode.setCwd(b.path("."));
     gpu_step.dependOn(&run_oq4e_decode.step);
 
+    // Stock's bits for the oQ4e GDN, full attention, and LM head decode blocks (1..16 rows).
+    const oq4e_gdn_attn_lm_test = b.addTest(.{
+        .name = "qwen4-gpu-oq4e-gdn-attn-lm-reference-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_oq4e_gdn_attn_lm_reference_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_oq4e_gdn_attn_lm = b.addRunArtifact(oq4e_gdn_attn_lm_test);
+    run_oq4e_gdn_attn_lm.setCwd(b.path("."));
+    gpu_step.dependOn(&run_oq4e_gdn_attn_lm.step);
+
     const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
-    gpu_compile_step.dependOn(&gpu_parity_test.step);
-    gpu_compile_step.dependOn(&oq4e_decode_test.step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(gpu_parity_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_decode_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_gdn_attn_lm_test, .{}).step);
 
     // ── Standalone Paired ABBA Microbenchmark: QsaPoolKPrepCore vs 6-op chain ─
     const pool_k_bench_exe = b.addExecutable(.{
