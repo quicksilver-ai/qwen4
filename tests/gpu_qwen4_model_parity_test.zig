@@ -2492,6 +2492,236 @@ test "qwen4 forward_dataflow live GPU: executePrefillAllLogits matches serving p
     try std.testing.expect(worst_diff < 0.05);
 }
 
+test "qwen4 forward_dataflow live GPU: executePrefillAllLogits served-shape 0-ULP parity (HINT8 248320 + oQ4e Q6/Q8)" {
+    var probe_ctx = try qs.Context.init(std.testing.allocator);
+    const has_nax = (probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax());
+    probe_ctx.deinit();
+    if (!has_nax) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+    const prompt = [_]u32{ 11, 29, 7, 13 };
+
+    const CollectCtx = struct {
+        dst: []f32,
+        vocab: usize,
+        rows_seen: usize = 0,
+        fn onRows(raw: *anyopaque, row_start: usize, n_rows: usize, logits_f32: []const f32) anyerror!void {
+            const c: *@This() = @ptrCast(@alignCast(raw));
+            const off = row_start * c.vocab;
+            @memcpy(c.dst[off .. off + n_rows * c.vocab], logits_f32);
+            c.rows_seen += n_rows;
+        }
+    };
+
+    // 1. HINT8 served shape: H=2048, hc=4, vocab=248320 (isServedLmHeadShape == true).
+    //    Must match M=1 serving prefill 0-ULP (including BF16 logit rounding) on every k=1..4
+    //    and every row of m=4 (fails on tiled lm_direct_f32 paths).
+    {
+        const vocab: usize = 248320;
+        const dir = ".zig-cache/test-qwen4-prompt-logits-hint8-served";
+        defer cwd.deleteTree(io, dir) catch {};
+        const cfg_json = try writeVerifyReady2LayerMtpPack(alloc, io, dir, vocab, false, 0x7800_0001);
+        defer alloc.free(cfg_json);
+
+        const cfg = try qwen4.config.parseConfigJson(alloc, cfg_json);
+        try std.testing.expectEqual(@as(u32, 2048), cfg.hidden_size);
+        try std.testing.expectEqual(@as(u32, 4), cfg.hc_count);
+        try std.testing.expect(turbonax_nax_int8.dispatch.isServedLmHeadShape(cfg.vocab_size, cfg.hidden_size));
+
+        var exec = try qwen4.metal_executor.MetalExecutor.init(
+            alloc,
+            dir,
+            cfg,
+            .hint8,
+            64,
+            8,
+            1,
+            8 * 1024 * 1024 * 1024,
+            null,
+            null,
+        );
+        defer exec.deinit();
+        try std.testing.expect(exec.weights.lm_head == .hint8);
+        try std.testing.expect(exec.weights.final_mixer.down == .hint8);
+
+        const all_buf = try alloc.alloc(f32, prompt.len * vocab);
+        defer alloc.free(all_buf);
+        const ref_rows = try alloc.alloc(f32, prompt.len * vocab);
+        defer alloc.free(ref_rows);
+
+        // Compare executePrefillAllLogits(prompt[0..k]) row k-1 0-ULP against plain serving prefill
+        // executeForwardStep(prompt[0..k], .prefill, emit_logits=true) for k=1..4.
+        for (1..prompt.len + 1) |k| {
+            const sub = prompt[0..k];
+            exec.resetSlotState(0);
+            var tel_ref: qwen4.call_telemetry.CallTelemetry = .{};
+            _ = try qwen4.routes.forward_dataflow.executeForwardStep(
+                &exec.ctx,
+                &exec.scratch_arena,
+                &exec.weights,
+                exec.cfg,
+                .hint8,
+                .prefill,
+                sub,
+                &exec.slot_states[0],
+                true,
+                null,
+                null,
+                &tel_ref,
+            );
+            const ref_slice = ref_rows[(k - 1) * vocab .. k * vocab];
+            @memcpy(ref_slice, exec.slot_states[0].logits_f32.hostSlice(f32).?[0..vocab]);
+
+            exec.resetSlotState(0);
+            @memset(all_buf[0 .. k * vocab], std.math.nan(f32));
+            var cctx: CollectCtx = .{ .dst = all_buf[0 .. k * vocab], .vocab = vocab };
+            var tel_all: qwen4.call_telemetry.CallTelemetry = .{};
+            _ = try qwen4.routes.forward_dataflow.executePrefillAllLogits(
+                &exec.ctx,
+                &exec.scratch_arena,
+                &exec.weights,
+                exec.cfg,
+                .hint8,
+                sub,
+                &exec.slot_states[0],
+                null,
+                null,
+                &tel_all,
+                .{ .ctx = @ptrCast(&cctx), .on_rows = CollectCtx.onRows },
+            );
+            try std.testing.expectEqual(k, cctx.rows_seen);
+
+            // Row k-1 must be 0-ULP bit-equal to plain serving prefill ending at k-1.
+            const got_last = all_buf[(k - 1) * vocab .. k * vocab];
+            for (got_last, ref_slice) |g, w| {
+                try std.testing.expectEqual(@as(u32, @bitCast(w)), @as(u32, @bitCast(g)));
+            }
+        }
+
+        // For the m=4 call still in `all_buf`, verify EVERY row j in 0..4 has exact M=1 BF16
+        // logit rounding (`(bits & 0xFFFF) == 0`) and matches plain serving prefill of prompt[0..j+1].
+        var worst_causal_diff: f32 = 0.0;
+        for (0..prompt.len) |j| {
+            const got_row = all_buf[j * vocab .. (j + 1) * vocab];
+            const ref_row = ref_rows[j * vocab .. (j + 1) * vocab];
+            for (got_row, ref_row) |g, w| {
+                try std.testing.expect(std.math.isFinite(g));
+                try std.testing.expectEqual(@as(u32, 0), @as(u32, @bitCast(g)) & 0xFFFF);
+                const d = @abs(g - w);
+                if (d > worst_causal_diff) worst_causal_diff = d;
+            }
+        }
+        try std.testing.expect(worst_causal_diff < 0.05);
+        std.debug.print("[qwen4 executePrefillAllLogits served HINT8 248320] PASS: k=1..4 0-ULP bit-exact, all 4 rows BF16-rounded, worst_causal_diff={d:.6}\n", .{worst_causal_diff});
+    }
+
+    // 2. oQ4e served shape: H=2048, hc=4, real-layout Q6-G64 lm_head + Q8-G64 final_mixer.
+    {
+        const dir = ".zig-cache/test-qwen4-prompt-logits-oq4e-served";
+        defer cwd.deleteTree(io, dir) catch {};
+        const cfg_json = try buildOq4ePack(dir, .quantized);
+        defer alloc.free(cfg_json);
+
+        const cfg = try qwen4.config.parseConfigJson(alloc, cfg_json);
+        const vocab: usize = cfg.vocab_size;
+        try std.testing.expectEqual(@as(u32, 2048), cfg.hidden_size);
+        try std.testing.expectEqual(@as(u32, 4), cfg.hc_count);
+
+        var ple_ngram = try qwen4.ple_hash.NgramHash.init(
+            cfg.vocab_size,
+            3,
+            8,
+            61,
+            512,
+            (qwen4.ple_hash.PleConfig{}).seed,
+            0,
+            248044,
+        );
+        var exec = try qwen4.metal_executor.MetalExecutor.init(
+            alloc,
+            dir,
+            cfg,
+            .oq4e,
+            64,
+            8,
+            1,
+            8 * 1024 * 1024 * 1024,
+            &ple_ngram,
+            null,
+        );
+        defer exec.deinit();
+        try std.testing.expect(qwen4.model_weights.isAffineQ6G64(exec.weights.lm_head));
+        try std.testing.expect(qwen4.model_weights.isAffineQ8G64(exec.weights.final_mixer.down));
+        try std.testing.expect(qwen4.model_weights.isAffineQ8G64(exec.weights.final_mixer.up));
+
+        const all_buf = try alloc.alloc(f32, prompt.len * vocab);
+        defer alloc.free(all_buf);
+        const ref_rows = try alloc.alloc(f32, prompt.len * vocab);
+        defer alloc.free(ref_rows);
+
+        for (1..prompt.len + 1) |k| {
+            const sub = prompt[0..k];
+            exec.resetSlotState(0);
+            var tel_ref: qwen4.call_telemetry.CallTelemetry = .{};
+            _ = try qwen4.routes.forward_dataflow.executeForwardStep(
+                &exec.ctx,
+                &exec.scratch_arena,
+                &exec.weights,
+                exec.cfg,
+                .oq4e,
+                .prefill,
+                sub,
+                &exec.slot_states[0],
+                true,
+                null,
+                &ple_ngram,
+                &tel_ref,
+            );
+            const ref_slice = ref_rows[(k - 1) * vocab .. k * vocab];
+            @memcpy(ref_slice, exec.slot_states[0].logits_f32.hostSlice(f32).?[0..vocab]);
+
+            exec.resetSlotState(0);
+            @memset(all_buf[0 .. k * vocab], std.math.nan(f32));
+            var cctx: CollectCtx = .{ .dst = all_buf[0 .. k * vocab], .vocab = vocab };
+            var tel_all: qwen4.call_telemetry.CallTelemetry = .{};
+            _ = try qwen4.routes.forward_dataflow.executePrefillAllLogits(
+                &exec.ctx,
+                &exec.scratch_arena,
+                &exec.weights,
+                exec.cfg,
+                .oq4e,
+                sub,
+                &exec.slot_states[0],
+                null,
+                &ple_ngram,
+                &tel_all,
+                .{ .ctx = @ptrCast(&cctx), .on_rows = CollectCtx.onRows },
+            );
+            try std.testing.expectEqual(k, cctx.rows_seen);
+
+            const got_last = all_buf[(k - 1) * vocab .. k * vocab];
+            for (got_last, ref_slice) |g, w| {
+                try std.testing.expectEqual(@as(u32, @bitCast(w)), @as(u32, @bitCast(g)));
+            }
+        }
+
+        var worst_causal_diff: f32 = 0.0;
+        for (0..prompt.len) |j| {
+            const got_row = all_buf[j * vocab .. (j + 1) * vocab];
+            const ref_row = ref_rows[j * vocab .. (j + 1) * vocab];
+            for (got_row, ref_row) |g, w| {
+                try std.testing.expect(std.math.isFinite(g));
+                const d = @abs(g - w);
+                if (d > worst_causal_diff) worst_causal_diff = d;
+            }
+        }
+        try std.testing.expect(worst_causal_diff < 0.05);
+        std.debug.print("[qwen4 executePrefillAllLogits served oQ4e Q6/Q8] PASS: k=1..4 0-ULP bit-exact, worst_causal_diff={d:.6}\n", .{worst_causal_diff});
+    }
+}
+
 test "qwen4_model live GPU: PleGateSigCore 0-ULP bit-exact vs CPU reference" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();

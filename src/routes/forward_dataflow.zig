@@ -7897,10 +7897,11 @@ pub const PromptLogitsSink = struct {
 /// Diagnostic all-rows prefill for KLD prompt-logits dumping:
 /// 1. Runs the exact same trunk forward pass (`layers 0..L-1`) as normal serving prefill into
 ///    `PHASE_PERSISTENT` (`h_cur`, `br_out`, `inj_cur`, `h_nxt`).
-/// 2. Projects `final_mixer` + `lm_head` across all `tokens.len` rows in small tiles reusing
-///    `slot_state.logits_f32` (zero extra GPU arena allocation), checking finiteness and streaming
-///    each tile `[row_start .. row_start + tile_m]` to `row_sink`.
-/// 3. Advances persistent slot state only after all tiles and sink writes succeed.
+/// 2. Projects `final_mixer` + `lm_head` one row at a time (`tile_cap = 1`) through the exact
+///    same 1-row serving Section 7 path (`hc_sc` 1-row mixer + `M = 1` LM head including HINT8
+///    BF16 logit rounding and oQ4e Q6 direct F32), reusing `slot_state.logits_f32` (zero extra
+///    GPU arena allocation), checking finiteness, and streaming each row to `row_sink`.
+/// 3. Advances persistent slot state only after all rows and sink writes succeed.
 pub fn executePrefillAllLogits(
     ctx: *qs.Context,
     scratch: *qs.Arena,
@@ -7969,162 +7970,91 @@ pub fn executePrefillAllLogits(
     const tm = try step.commitAndWait();
     var total_cbs: u32 = step.total_cbs;
 
-    // 2. Choose the largest served AOT LM-head tile that fits in `slot_state.logits_f32` and
-    //    reusable scratch past `prep.sc.persistent_end` (falling back to 1-row tile using `prep.sc`).
-    const max_logits_rows: u32 = @intCast(@max(slot_state.logits_f32.shape[0], 1));
-    const eps_ok = @as(u32, @bitCast(cfg.rms_norm_eps)) == turbonax_hc.graphs.SUPPORTED_EPS_BITS;
-    const hint8_fast_tile_ok = hc_u32 == 4 and h_u32 == 2048 and eps_ok and
-        weights.final_mixer.down == .hint8 and weights.final_mixer.up == .hint8 and
-        weights.final_mixer.up_jhs_q != null and weights.final_mixer.up_jhs_s != null and
-        weights.lm_head == .hint8 and
-        turbonax_nax_int8.dispatch.isServedLmHeadShape(vocab_u32, h_u32);
-    const oq4e_fast_tile_ok = active_route == .oq4e and hc_u32 == 4 and h_u32 == 2048 and
-        model_weights.isAffineQ8G64(weights.final_mixer.down) and model_weights.isAffineQ8G64(weights.final_mixer.up) and
-        model_weights.isAffineQ6G64(weights.lm_head) and h_u32 >= 256 and @mod(h_u32, 256) == 0;
-
-    const tile_cap_cand: u32 = if (hint8_fast_tile_ok)
-        @min(max_logits_rows, @as(u32, @intCast(turbonax_nax_int8.dispatch.MAX_COMPILED_BM)), turbonax_hc.graphs.SUPPORTED_L2_MAX_BM)
-    else if (oq4e_fast_tile_ok)
-        @min(max_logits_rows, turbonax_hc.graphs.AFFINE_Q8G64_MAX_M, @as(u32, 16))
-    else
-        1;
-
-    // Verify fast-tile scratch fits past `prep.sc.persistent_end` before using `tile_cap > 1`.
-    var tile_cap: u32 = 1;
-    if (tile_cap_cand > 1) {
-        var probe_cur = drafter_mtp.ScratchCursor.fromArenaAt(scratch, prep.sc.persistent_end);
-        const cap_i: i32 = @intCast(tile_cap_cand);
-        const fits = blk_fit: {
-            _ = probe_cur.allocTensor(&.{ cap_i, 4, 2048 }, .bfloat16) catch break :blk_fit false;
-            if (hint8_fast_tile_ok) {
-                _ = probe_cur.allocTensor(&.{ cap_i, 4, 256 }, .float32) catch break :blk_fit false;
-                _ = probe_cur.allocTensor(&.{ cap_i, 4, 4 }, .float32) catch break :blk_fit false;
-                _ = probe_cur.allocTensor(&.{ cap_i, 2048 }, .bfloat16) catch break :blk_fit false;
-            } else {
-                _ = probe_cur.allocTensor(&.{ cap_i, 4, turbonax_hc.graphs.AFFINE_Q8G64_PARTS_COLS }, .float32) catch break :blk_fit false;
-            }
-            break :blk_fit true;
-        };
-        if (fits) tile_cap = tile_cap_cand;
-    }
-
+    // 2. Project each prompt row (`0..m_u32-1`) strictly 1 row at a time (`tile_cap = 1`),
+    //    using the exact same 1-row `final_mixer` (`hc_sc`) and `M = 1` `lm_head` path that
+    //    serving Section 7 uses for the last row of a prefill (including HINT8 BF16 rounding
+    //    and oQ4e Q6 direct F32).
     const sc = prep.sc;
     const row_h_bytes: usize = @as(usize, @intCast(hc * h)) * 2;
     const row_br_bytes: usize = @as(usize, @intCast(h)) * 2;
     const row_inj_bytes: usize = @as(usize, @intCast(hc)) * 2;
     const lp_all = slot_state.logits_f32.hostSlice(f32) orelse return error.InvalidShape;
 
-    var row_start: u32 = 0;
-    while (row_start < m_u32) {
-        const tile_m_u32: u32 = @min(m_u32 - row_start, tile_cap);
-        const tile_m: i32 = @intCast(tile_m_u32);
-        const h_off_b: usize = @as(usize, row_start) * row_h_bytes;
-        const br_off_b: usize = @as(usize, row_start) * row_br_bytes;
-        const inj_off_b: usize = @as(usize, row_start) * row_inj_bytes;
+    const mix_one = try viewAs(sc.mixed, &.{ 1, h }, .bfloat16);
+    const dst_logits = try viewAs(slot_state.logits_f32, &.{ 1, vocab }, .float32);
+    const hc_one: HcScratch = .{
+        .n4_unit = if (sc.hc_sc.n4_unit) |t| try viewAs(t, &.{ 1, hc, h }, .bfloat16) else null,
+        .n4 = if (sc.hc_sc.n4) |t| try viewAs(t, &.{ 1, hc, h }, .bfloat16) else null,
+        .down = if (sc.hc_sc.down) |t| try viewAs(t, &.{ 1, lr }, .bfloat16) else null,
+        .act = if (sc.hc_sc.act) |t| try viewAs(t, &.{ 1, lr }, .bfloat16) else null,
+        .ones_lr = if (sc.hc_sc.ones_lr) |t| try viewAs(t, &.{ 1, lr }, .bfloat16) else null,
+        .up = if (sc.hc_sc.up) |t| try viewAs(t, &.{ 1, kh }, .bfloat16) else null,
+        .mix = if (sc.hc_sc.mix) |t| try viewAs(t, &.{ 1, hc, h }, .bfloat16) else null,
+        .prod = if (sc.hc_sc.prod) |t| try viewAs(t, &.{ 1, hc, h }, .bfloat16) else null,
+        .raw_inj = if (sc.hc_sc.raw_inj) |t| try viewAs(t, &.{ 1, hc }, .bfloat16) else null,
+        .sig_inj = if (sc.hc_sc.sig_inj) |t| try viewAs(t, &.{ 1, hc }, .bfloat16) else null,
+        .two_s = sc.hc_sc.two_s,
+        .add4 = if (sc.hc_sc.add4) |t| try viewAs(t, &.{ 1, hc, h }, .bfloat16) else null,
+        .lin_scratch_kh = .{
+            .rot_bf16 = if (sc.lin_sc_kh.rot_bf16) |t| try viewAs(t, &.{ 1, kh }, .bfloat16) else null,
+            .quant_i8 = if (sc.lin_sc_kh.quant_i8) |t| try viewAs(t, &.{ 1, kh }, .int8) else null,
+            .quant_s = if (sc.lin_sc_kh.quant_s) |t| try viewAs(t, &.{ @max(@divTrunc(kh, 256), 1), 1 }, .float32) else null,
+        },
+        .lin_scratch_lr = .{
+            .rot_bf16 = if (sc.lin_sc_lr.rot_bf16) |t| try viewAs(t, &.{ 1, lr }, .bfloat16) else null,
+            .quant_i8 = if (sc.lin_sc_lr.quant_i8) |t| try viewAs(t, &.{ 1, lr }, .int8) else null,
+            .quant_s = if (sc.lin_sc_lr.quant_s) |t| try viewAs(t, &.{ @max(@divTrunc(lr, 256), 1), 1 }, .float32) else null,
+        },
+        .down_part_f32 = sc.hc_sc.down_part_f32,
+        .inj_part_f32 = sc.hc_sc.inj_part_f32,
+        .affine_parts_f32 = sc.hc_sc.affine_parts_f32,
+    };
+    const lin_one: linear_dispatch.LinearScratch = .{
+        .rot_bf16 = if (sc.lin_sc_h.rot_bf16) |t| try viewAs(t, &.{ 1, h }, .bfloat16) else null,
+        .quant_i8 = if (sc.lin_sc_h.quant_i8) |t| try viewAs(t, &.{ 1, h }, .int8) else null,
+        .quant_s = if (sc.lin_sc_h.quant_s) |t| try viewAs(t, &.{ @max(@divTrunc(h, 256), 1), 1 }, .float32) else null,
+    };
+    const oq4e_q6_direct_f32 = active_route == .oq4e and
+        model_weights.isAffineQ6G64(weights.lm_head) and
+        h_u32 >= 256 and @mod(h_u32, 256) == 0;
 
-        const h_tile = try viewAs(try meta.post_h_cur.advanceBytes(h_off_b), &.{ tile_m, hc, h }, .bfloat16);
-        const h_nxt_tile = try viewAs(try meta.post_h_nxt.advanceBytes(h_off_b), &.{ tile_m, hc, h }, .bfloat16);
-        const br_tile = try viewAs(try meta.post_br_out.advanceBytes(br_off_b), &.{ tile_m, h }, .bfloat16);
-        const inj_tile = try viewAs(try meta.post_inj_cur.advanceBytes(inj_off_b), &.{ tile_m, hc }, .bfloat16);
-        const mix_tile = try viewAs(sc.mixed, &.{ tile_m, h }, .bfloat16);
+    var row_idx: u32 = 0;
+    while (row_idx < m_u32) : (row_idx += 1) {
+        const h_off_b: usize = @as(usize, row_idx) * row_h_bytes;
+        const br_off_b: usize = @as(usize, row_idx) * row_br_bytes;
+        const inj_off_b: usize = @as(usize, row_idx) * row_inj_bytes;
 
-        var hc_tile: HcScratch = undefined;
-        var lin_tile: linear_dispatch.LinearScratch = undefined;
-        if (tile_m_u32 > 1) {
-            var tcur = drafter_mtp.ScratchCursor.fromArenaAt(scratch, sc.persistent_end);
-            const n4_t = try tcur.allocTensor(&.{ tile_m, 4, 2048 }, .bfloat16);
-            if (hint8_fast_tile_ok) {
-                const dp_t = try tcur.allocTensor(&.{ tile_m, 4, 256 }, .float32);
-                const ip_t = try tcur.allocTensor(&.{ tile_m, 4, 4 }, .float32);
-                const rot_t = try tcur.allocTensor(&.{ tile_m, 2048 }, .bfloat16);
-                hc_tile = .{
-                    .n4 = n4_t,
-                    .down_part_f32 = dp_t,
-                    .inj_part_f32 = ip_t,
-                };
-                lin_tile = .{ .rot_bf16 = rot_t };
-            } else {
-                const af_parts_t = try tcur.allocTensor(&.{ tile_m, 4, turbonax_hc.graphs.AFFINE_Q8G64_PARTS_COLS }, .float32);
-                hc_tile = .{
-                    .n4 = n4_t,
-                    .affine_parts_f32 = af_parts_t,
-                };
-                lin_tile = .{};
-            }
-        } else {
-            hc_tile = .{
-                .n4_unit = if (sc.hc_sc.n4_unit) |t| try viewAs(t, &.{ 1, hc, h }, .bfloat16) else null,
-                .n4 = if (sc.hc_sc.n4) |t| try viewAs(t, &.{ 1, hc, h }, .bfloat16) else null,
-                .down = if (sc.hc_sc.down) |t| try viewAs(t, &.{ 1, lr }, .bfloat16) else null,
-                .act = if (sc.hc_sc.act) |t| try viewAs(t, &.{ 1, lr }, .bfloat16) else null,
-                .ones_lr = if (sc.hc_sc.ones_lr) |t| try viewAs(t, &.{ 1, lr }, .bfloat16) else null,
-                .up = if (sc.hc_sc.up) |t| try viewAs(t, &.{ 1, kh }, .bfloat16) else null,
-                .mix = if (sc.hc_sc.mix) |t| try viewAs(t, &.{ 1, hc, h }, .bfloat16) else null,
-                .prod = if (sc.hc_sc.prod) |t| try viewAs(t, &.{ 1, hc, h }, .bfloat16) else null,
-                .raw_inj = if (sc.hc_sc.raw_inj) |t| try viewAs(t, &.{ 1, hc }, .bfloat16) else null,
-                .sig_inj = if (sc.hc_sc.sig_inj) |t| try viewAs(t, &.{ 1, hc }, .bfloat16) else null,
-                .two_s = sc.hc_sc.two_s,
-                .add4 = if (sc.hc_sc.add4) |t| try viewAs(t, &.{ 1, hc, h }, .bfloat16) else null,
-                .lin_scratch_kh = .{
-                    .rot_bf16 = if (sc.lin_sc_kh.rot_bf16) |t| try viewAs(t, &.{ 1, kh }, .bfloat16) else null,
-                    .quant_i8 = if (sc.lin_sc_kh.quant_i8) |t| try viewAs(t, &.{ 1, kh }, .int8) else null,
-                    .quant_s = if (sc.lin_sc_kh.quant_s) |t| try viewAs(t, &.{ @max(@divTrunc(kh, 256), 1), 1 }, .float32) else null,
-                },
-                .lin_scratch_lr = .{
-                    .rot_bf16 = if (sc.lin_sc_lr.rot_bf16) |t| try viewAs(t, &.{ 1, lr }, .bfloat16) else null,
-                    .quant_i8 = if (sc.lin_sc_lr.quant_i8) |t| try viewAs(t, &.{ 1, lr }, .int8) else null,
-                    .quant_s = if (sc.lin_sc_lr.quant_s) |t| try viewAs(t, &.{ @max(@divTrunc(lr, 256), 1), 1 }, .float32) else null,
-                },
-                .down_part_f32 = sc.hc_sc.down_part_f32,
-                .inj_part_f32 = sc.hc_sc.inj_part_f32,
-                .affine_parts_f32 = sc.hc_sc.affine_parts_f32,
-            };
-            lin_tile = .{
-                .rot_bf16 = if (sc.lin_sc_h.rot_bf16) |t| try viewAs(t, &.{ 1, h }, .bfloat16) else null,
-                .quant_i8 = if (sc.lin_sc_h.quant_i8) |t| try viewAs(t, &.{ 1, h }, .int8) else null,
-                .quant_s = if (sc.lin_sc_h.quant_s) |t| try viewAs(t, &.{ @max(@divTrunc(h, 256), 1), 1 }, .float32) else null,
-                .affine_splitk_scratch = sc.lin_sc_h.affine_splitk_scratch,
-            };
-        }
+        const h_one = try viewAs(try meta.post_h_cur.advanceBytes(h_off_b), &.{ 1, hc, h }, .bfloat16);
+        const h_nxt_one = try viewAs(try meta.post_h_nxt.advanceBytes(h_off_b), &.{ 1, hc, h }, .bfloat16);
+        const br_one = try viewAs(try meta.post_br_out.advanceBytes(br_off_b), &.{ 1, h }, .bfloat16);
+        const inj_one = try viewAs(try meta.post_inj_cur.advanceBytes(inj_off_b), &.{ 1, hc }, .bfloat16);
 
         const final_def: ?DeferredHcWrite = if (meta.post_deferred_write) .{
-            .prev_out = br_tile,
-            .prev_inj = inj_tile,
-            .h_next = h_nxt_tile,
+            .prev_out = br_one,
+            .prev_inj = inj_one,
+            .h_next = h_nxt_one,
         } else null;
 
         var lm_step = try gpu_step.StepScope.begin(ctx, null);
         errdefer lm_step.abort();
-        try encodeHcReadFused(ctx.dev, &ctx.pipelines, &lm_step.enc, h_tile, weights.final_mixer, cfg.rms_norm_eps, mix_tile, null, final_def, hc_tile);
+        try encodeHcReadFused(ctx.dev, &ctx.pipelines, &lm_step.enc, h_one, weights.final_mixer, cfg.rms_norm_eps, mix_one, null, final_def, hc_one);
 
         var lm_cache: linear_dispatch.ActCache = .{};
-        const dst_logits = try viewAs(slot_state.logits_f32, &.{ tile_m, vocab }, .float32);
-        const lm_direct_f32 = tile_m > 1 and
-            weights.lm_head == .hint8 and
-            tile_m <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_COMPILED_BM)) and
-            turbonax_nax_int8.dispatch.isServedLmHeadShape(vocab_u32, h_u32);
-        const oq4e_q6_direct_f32 = active_route == .oq4e and
-            tile_m >= 1 and tile_m <= 16 and
-            model_weights.isAffineQ6G64(weights.lm_head) and
-            h_u32 >= 256 and @mod(h_u32, 256) == 0;
         if (oq4e_q6_direct_f32) {
-            try encodeOq4eLmHeadDecode(ctx.dev, &ctx.pipelines, &lm_step.enc, mix_tile, weights.lm_head, dst_logits);
-        } else if (lm_direct_f32) {
-            try linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &lm_step.enc, mix_tile, weights.lm_head, dst_logits, &lm_cache, lin_tile);
+            try encodeOq4eLmHeadDecode(ctx.dev, &ctx.pipelines, &lm_step.enc, mix_one, weights.lm_head, dst_logits);
         } else {
-            try linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &lm_step.enc, mix_tile, weights.lm_head, sc.logits_bf16.?, &lm_cache, lin_tile);
+            try linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &lm_step.enc, mix_one, weights.lm_head, sc.logits_bf16.?, &lm_cache, lin_one);
             lm_step.enc.memoryBarrierBuffers();
             try qs.ops.cast(ctx.dev, &ctx.pipelines, &lm_step.enc, sc.logits_bf16.?, dst_logits);
         }
         _ = try lm_step.commitAndWait();
         total_cbs += lm_step.total_cbs;
 
-        const n_emitted: usize = @as(usize, tile_m_u32) * @as(usize, vocab_u32);
-        try verifyFiniteLogits(lp_all[0..n_emitted]);
-        row_sink.on_rows(row_sink.ctx, row_start, tile_m_u32, lp_all[0..n_emitted]) catch {
+        const row_logits = lp_all[0..@as(usize, vocab_u32)];
+        try verifyFiniteLogits(row_logits);
+        row_sink.on_rows(row_sink.ctx, row_idx, 1, row_logits) catch {
             return error.PromptLogitsSinkFailed;
         };
-        row_start += tile_m_u32;
     }
 
     telemetry.record(.lm_head);
