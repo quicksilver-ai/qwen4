@@ -117,7 +117,11 @@ pub const Engine = struct {
         }
 
         const active_route = try route.resolveRoute(opts.route, cfg.pack_format);
-        const resolved_chunk = route.resolvePrefillChunk(opts.prefill_chunk, params.context_window);
+        const raw_chunk = route.resolvePrefillChunk(opts.prefill_chunk, params.context_window);
+        const resolved_chunk = if (active_route == .rdna_gguf)
+            @min(raw_chunk, routes.rdna.MAX_PREFILL_CHUNK)
+        else
+            raw_chunk;
 
         // Enforce memory budget across ALL concurrent slots, not just 1 slot!
         const per_slot_budget: u64 = if (params.memory_budget_bytes == 0)

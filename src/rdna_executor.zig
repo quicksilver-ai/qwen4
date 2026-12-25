@@ -28,6 +28,7 @@ const qs = @import("quicksilver");
 
 const config = @import("config.zig");
 const route = @import("route.zig");
+const route_types = @import("routes/types.zig");
 const gguf = @import("shared/gguf_weights.zig");
 const rdna_plan = @import("routes/rdna/plan.zig");
 
@@ -85,7 +86,7 @@ pub const PrefillLaunchSpec = struct {
     pub const moe_combine_wg: u32 = 256; // 256 threads x 8 floats = 2048 hidden dims (`E2`)
 };
 
-pub const RdnaExecutorError = qs.Error || gguf.ParseError || error{
+pub const RdnaExecutorError = qs.Error || gguf.ParseError || route_types.ValidationError || error{
     RdnaHsaUnavailable,
     UnsupportedTargetChip,
     InvalidRoute,
@@ -93,7 +94,6 @@ pub const RdnaExecutorError = qs.Error || gguf.ParseError || error{
     InvalidTokenCount,
     BatchTooLarge,
     RewindOutOfVerifyWindow,
-    MemoryBudgetExceeded,
     HsacoBundleMissing,
     KernelSymbolMissing,
     TensorAddressMissing,
@@ -909,6 +909,35 @@ pub const RdnaExecutor = struct {
         return gguf.hasGgufWeights(allocator, model_dir);
     }
 
+    /// Minimum element capacity for `emb_stage_buf`: must accommodate BOTH prefill chunks
+    /// (`resolved_chunk`) and decode/verify batches (`MAX_DECODE_BATCH`, #69 P0-1).
+    pub fn embStageBufElems(resolved_chunk: u32, hidden_size: u32) usize {
+        return @max(@as(usize, resolved_chunk), @as(usize, MAX_DECODE_BATCH)) * @as(usize, hidden_size);
+    }
+
+    /// Single-owner load-time byte planner matching `RdnaExecutor.init` (#69 P0-3).
+    pub fn planLoadBytes(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        context_window: u32,
+        prefill_chunk: u32,
+        max_concurrent: u32,
+    ) RdnaExecutorError!u64 {
+        _ = try rdna_plan.validateAndSummarize(cfg, context_window, 0);
+        const resolved_chunk = @min(route.resolvePrefillChunk(prefill_chunk, context_window), MAX_PREFILL_CHUNK);
+        const conc: u32 = try validateConcurrency(max_concurrent);
+
+        var idx = try gguf.indexGgufDir(allocator, model_dir);
+        defer idx.deinit();
+        try gguf.validateQwen4GgufIndex(&idx, cfg);
+
+        const plan = computeRdnaMemoryPlan(cfg, context_window, resolved_chunk, conc);
+        const aligned_weights = try idx.alignedDeviceWeightBytes(256);
+        const weight_bytes = alignUp(@max(aligned_weights, 65_536), 65_536);
+        return std.math.add(u64, weight_bytes, plan.totalNonWeightBytes(conc)) catch return error.IntegerOverflow;
+    }
+
     pub fn init(
         allocator: Allocator,
         model_dir: []const u8,
@@ -920,6 +949,7 @@ pub const RdnaExecutor = struct {
         memory_budget_bytes: u64,
     ) RdnaExecutorError!RdnaExecutor {
         if (active_route != .rdna_gguf) return error.InvalidRoute;
+        _ = try rdna_plan.validateAndSummarize(cfg, context_window, 0);
         const resolved_chunk = @min(route.resolvePrefillChunk(prefill_chunk, context_window), MAX_PREFILL_CHUNK);
         const conc: u32 = try validateConcurrency(max_concurrent);
 
@@ -935,8 +965,9 @@ pub const RdnaExecutor = struct {
         try gguf.validateQwen4GgufIndex(&idx, cfg);
 
         const plan = computeRdnaMemoryPlan(cfg, context_window, resolved_chunk, conc);
-        const weight_bytes = alignUp(idx.activeDeviceWeightBytes() + 65_536 * 16, 65_536);
-        const total_bytes = weight_bytes + plan.totalNonWeightBytes(conc);
+        const aligned_weights = try idx.alignedDeviceWeightBytes(256);
+        const weight_bytes = alignUp(@max(aligned_weights, 65_536), 65_536);
+        const total_bytes = std.math.add(u64, weight_bytes, plan.totalNonWeightBytes(conc)) catch return error.IntegerOverflow;
         if (memory_budget_bytes > 0 and total_bytes > memory_budget_bytes) {
             return error.MemoryBudgetExceeded;
         }
@@ -957,9 +988,10 @@ pub const RdnaExecutor = struct {
             pipelines.deinit(allocator);
         }
         for (REQUIRED_HSACO_KERNELS) |kname| {
-            const p = ctx.dev.compileKernel(.hsaco, hsaco_bytes, kname, .fast) catch {
+            var p = ctx.dev.compileKernel(.hsaco, hsaco_bytes, kname, .fast) catch {
                 return error.KernelSymbolMissing;
             };
+            errdefer p.deinit();
             try pipelines.put(allocator, kname, p);
         }
 
@@ -1008,7 +1040,7 @@ pub const RdnaExecutor = struct {
         errdefer allocator.free(logits_buf);
         @memset(logits_buf, 0.0);
 
-        const emb_stage_buf = try allocator.alloc(f32, @as(usize, resolved_chunk) * @as(usize, cfg.hidden_size));
+        const emb_stage_buf = try allocator.alloc(f32, embStageBufElems(resolved_chunk, cfg.hidden_size));
         errdefer allocator.free(emb_stage_buf);
 
         const bindings = try allocator.alloc(LayerKernelBinding, cfg.num_hidden_layers);
@@ -1142,6 +1174,7 @@ pub const RdnaExecutor = struct {
     fn uploadTokenEmbeddings(self: *RdnaExecutor, tokens: []const u32) RdnaExecutorError!void {
         const h: usize = @intCast(self.cfg.hidden_size);
         const total = tokens.len * h;
+        if (total > self.emb_stage_buf.len) return error.InvalidTokenCount;
         try gguf.readTokenRowsF32(self.allocator, &self.gguf_index, "token_embd.weight", tokens, h, self.emb_stage_buf[0..total]);
         try self.scratch_arena.buf.copyFromHost(
             self.ctx.queue,
@@ -1177,10 +1210,17 @@ pub const RdnaExecutor = struct {
         exec: *const RdnaExecutor,
         cb: *qs.CommandBuffer,
         dispatches: *u32,
+        active_enc: ?qs.Encoder = null,
+
+        pub fn deinit(self: *LiveHsaSink) void {
+            if (self.active_enc) |*e| {
+                e.end();
+                self.active_enc = null;
+            }
+        }
 
         const Enc = struct {
             sink: *LiveHsaSink,
-            enc: qs.Encoder,
 
             pub fn setBuf(self: *Enc, kind: BufKind, off: usize, slot: u32) RdnaExecutorError!void {
                 const raw_buf = switch (kind) {
@@ -1188,20 +1228,24 @@ pub const RdnaExecutor = struct {
                     .state => self.sink.exec.state_arena.buf.raw,
                     .scratch => self.sink.exec.scratch_arena.buf.raw,
                 };
-                try self.enc.setBuffer(raw_buf, off, slot);
+                try self.sink.active_enc.?.setBuffer(raw_buf, off, slot);
             }
 
             pub fn setVal(self: *Enc, comptime T: type, ptr: *const T, slot: u32) RdnaExecutorError!void {
-                try self.enc.setValue(T, ptr, slot);
+                try self.sink.active_enc.?.setValue(T, ptr, slot);
             }
 
             pub fn launch(self: *Enc, name: []const u8, grid_x: u32, wg_x: u32) RdnaExecutorError!void {
-                try RdnaExecutor.finishDispatch(&self.enc, try self.sink.exec.pipeline(name), grid_x, wg_x, self.sink.dispatches);
+                const p = try self.sink.exec.pipeline(name);
+                try RdnaExecutor.finishDispatch(&self.sink.active_enc.?, p, grid_x, wg_x, self.sink.dispatches);
+                self.sink.active_enc = null;
             }
         };
 
         pub fn begin(self: *LiveHsaSink) RdnaExecutorError!Enc {
-            return .{ .sink = self, .enc = try self.cb.beginCompute() };
+            self.deinit();
+            self.active_enc = try self.cb.beginCompute();
+            return .{ .sink = self };
         }
     };
 
@@ -1291,11 +1335,14 @@ pub const RdnaExecutor = struct {
         sl.pos = new_len;
     }
 
-    pub fn activeMemoryBytes(self: *const RdnaExecutor) u64 {
+    pub fn nonSlotMemoryBytes(self: *const RdnaExecutor) u64 {
         return @as(u64, self.weights_arena.capacity()) +
-            @as(u64, self.state_arena.capacity()) +
             @as(u64, self.scratch_arena.capacity()) +
             self.mem_plan.logits_host_bytes;
+    }
+
+    pub fn activeMemoryBytes(self: *const RdnaExecutor) u64 {
+        return self.nonSlotMemoryBytes() + @as(u64, self.state_arena.capacity());
     }
 
     pub fn logitsRow(self: *const RdnaExecutor, row: usize) ?[]const f32 {
@@ -1305,6 +1352,11 @@ pub const RdnaExecutor = struct {
         return self.logits_buf[off .. off + v];
     }
 
+    pub fn prefillSubChunkLen(remaining: usize, max_chunk: u32) usize {
+        const cap: usize = @max(@min(max_chunk, MAX_PREFILL_CHUNK), 1);
+        return @min(remaining, cap);
+    }
+
     pub fn prefill(
         self: *RdnaExecutor,
         slot: u32,
@@ -1312,7 +1364,37 @@ pub const RdnaExecutor = struct {
         pos_offset: u32,
         is_last_chunk: bool,
     ) RdnaExecutorError![]const f32 {
-        try self.runChunkedForward(slot, tokens, pos_offset, is_last_chunk, false, 0);
+        if (slot >= self.slots.len) return error.InvalidSlot;
+        if (tokens.len == 0) return error.InvalidTokenCount;
+        if (@as(u64, pos_offset) + tokens.len > self.context_window) return error.InvalidTokenCount;
+
+        var off: usize = 0;
+        var total_dispatches: u32 = 0;
+        var total_cmd_bufs: u32 = 0;
+        while (off < tokens.len) {
+            const step = prefillSubChunkLen(tokens.len - off, self.prefill_chunk);
+            const emit = is_last_chunk and (off + step == tokens.len);
+            try self.runChunkedForward(
+                slot,
+                tokens[off .. off + step],
+                pos_offset + @as(u32, @intCast(off)),
+                emit,
+                false,
+                0,
+            );
+            if (self.last_receipt) |rc| {
+                total_dispatches += rc.dispatches;
+                total_cmd_bufs += rc.cmd_bufs;
+            }
+            off += step;
+        }
+        self.last_receipt = .{
+            .cmd_bufs = total_cmd_bufs,
+            .host_sync_drains = 0,
+            .rt_jit = 0,
+            .dispatches = total_dispatches,
+            .tokens_processed = @intCast(tokens.len),
+        };
         return self.logitsRow(0) orelse return error.InvalidTokenCount;
     }
 
@@ -1402,6 +1484,7 @@ pub const RdnaExecutor = struct {
         defer cb.release();
         var dispatches: u32 = 0;
         var sink: LiveHsaSink = .{ .exec = self, .cb = &cb, .dispatches = &dispatches };
+        defer sink.deinit();
         const dctx = self.dispatchContext();
         try encodeChunkedForwardWith(&dctx, &sink, slot, c, pos_offset, emit_logits, is_verify);
 
@@ -1458,6 +1541,7 @@ pub const RdnaExecutor = struct {
         defer cb.release();
         var dispatches: u32 = 0;
         var sink: LiveHsaSink = .{ .exec = self, .cb = &cb, .dispatches = &dispatches };
+        defer sink.deinit();
         const dctx = self.dispatchContext();
         try encodeDecodeStepWith(&dctx, &sink, slot_ids);
 
@@ -2698,7 +2782,7 @@ pub fn encodeDecodeStepWith(
                 try enc.setBuf(.scratch, @intCast(mp.scratch_moe_meta_off + 512), 3);
                 try enc.setBuf(.scratch, @intCast(mp.scratch_moe_meta_off + 768), 4);
                 try enc.setVal(MoeDedupParams, &p_dd, 5);
-                try enc.launch("qs_fusion_moe_dedup_u32", 1, 256);
+                try enc.launch("qs_fusion_moe_dedup_u32", 1, 32);
             }
 
             var name_buf: [64]u8 = undefined;
@@ -3079,6 +3163,21 @@ test "rdna_executor: memory plan, 68-kernel closure, and fail-closed E1-E11/N1/X
     try std.testing.expectEqual(@as(usize, 68), REQUIRED_HSACO_KERNELS.len);
     const plan = computeRdnaMemoryPlan(cfg, 32768, 512, 2);
 
+    // #69 P0-1: embStageBufElems must accommodate MAX_DECODE_BATCH=8 even when prefill_chunk < 8.
+    try std.testing.expectEqual(@as(usize, MAX_DECODE_BATCH) * 2048, RdnaExecutor.embStageBufElems(1, 2048));
+    try std.testing.expectEqual(@as(usize, MAX_DECODE_BATCH) * 2048, RdnaExecutor.embStageBufElems(4, 2048));
+    try std.testing.expectEqual(@as(usize, 512) * 2048, RdnaExecutor.embStageBufElems(512, 2048));
+
+    // #69 P0-2: prefillSubChunkLen clamps to MAX_PREFILL_CHUNK and slices >512 cleanly.
+    try std.testing.expectEqual(@as(usize, 512), RdnaExecutor.prefillSubChunkLen(1100, 2048));
+    try std.testing.expectEqual(@as(usize, 512), RdnaExecutor.prefillSubChunkLen(588, 2048));
+    try std.testing.expectEqual(@as(usize, 76), RdnaExecutor.prefillSubChunkLen(76, 2048));
+
+    // #69 P0-3: single-owner slot budget in routes/rdna/plan.zig matches computeRdnaMemoryPlan exactly.
+    const route_budget = rdna_plan.estimateRdnaSlotBudget(cfg, 32768);
+    try std.testing.expectEqual(plan.per_slot_total_bytes, route_budget.totalBytes());
+    try std.testing.expectEqual(plan.per_slot_kv_bytes, route_budget.kv_cache_bytes);
+
     // X1: concurrency cap matches MAX_DECODE_BATCH = 8 (refuses > 8 at open).
     try std.testing.expectEqual(@as(u32, 1), try validateConcurrency(0));
     try std.testing.expectEqual(@as(u32, 8), try validateConcurrency(8));
@@ -3288,6 +3387,7 @@ test "rdna_executor: X4 recording encoder proves real prefill c=3, PLE c=12 micr
         var saw_ba_q8 = false;
         var saw_shexp_dn = false;
         var saw_cb = false;
+        var saw_dedup = false;
         for (sink.records.items) |*r| {
             if (std.mem.eql(u8, r.kernel, "qs_fusion_qsa_qk_rope_f32")) {
                 if (n_qsa_rope == 0) rope_kv0 = r.buf_slots[5].?.off else rope_kv1 = r.buf_slots[5].?.off;
@@ -3308,6 +3408,11 @@ test "rdna_executor: X4 recording encoder proves real prefill c=3, PLE c=12 micr
                 try std.testing.expectEqual(@as(u32, 1024), r.grid_x);
                 try std.testing.expectEqual(@as(u32, 32), r.wg_x);
             }
+            if (std.mem.eql(u8, r.kernel, "qs_fusion_moe_dedup_u32")) {
+                saw_dedup = true;
+                try std.testing.expectEqual(@as(u32, 1), r.grid_x);
+                try std.testing.expectEqual(@as(u32, 32), r.wg_x);
+            }
             if (std.mem.eql(u8, r.kernel, "k_delta128_cb")) {
                 saw_cb = true;
                 try std.testing.expectEqual(@as(u32, 2 * 256), r.grid_x);
@@ -3322,6 +3427,7 @@ test "rdna_executor: X4 recording encoder proves real prefill c=3, PLE c=12 micr
         try std.testing.expect(conv_st0 != conv_st1);
         try std.testing.expect(saw_ba_q8);
         try std.testing.expect(saw_shexp_dn);
+        try std.testing.expect(saw_dedup);
         try std.testing.expect(saw_cb);
 
         // Duplicate slot_ids MUST be refused fail-closed.
