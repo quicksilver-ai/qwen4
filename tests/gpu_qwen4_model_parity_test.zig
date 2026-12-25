@@ -10885,6 +10885,7 @@ test "qwen4 #19 GPU E2E wiring: vtable/qs_engine_v1/MetalExecutor.initWithSuppre
             2 * 1024 * 1024 * 1024,
             null,
             host_mask,
+            null,
         );
         defer exec.deinit();
 
@@ -11764,4 +11765,288 @@ test "qwen4 #18 step 5 GPU: verify early async CB flush is 0-ULP bit-exact and z
     ));
 
     std.debug.print("[qwen4 #18 step 5 GPU] PASS: 8L linear+branching tree_verify (M=4) & greedy spec round (M=3) 0-ULP bit-exact, 4 CBs, 0 drains, prof_split=false\n", .{});
+}
+
+test "qwen4 HINT8 small-M trunk MoE: M=1 matches encodeMoeM1 & M=2..8,12,13,16 match M=1 at 0 ULP" {
+    const alloc = std.testing.allocator;
+    var ctx = qs.Context.init(alloc) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const cfg: qwen4.config.Config = .{
+        .hidden_size = 2048,
+        .moe_intermediate_size = 512,
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .num_hidden_layers = 40,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .vocab_size = 248320,
+    };
+
+    // 1. Shared predicate boundary + Note 4c (`sh_gu` gated on `joined_shared_gu`).
+    try std.testing.expect(!qwen4.routes.forward_dataflow.isHint8SmallMMoeShape(.hint8, 0, cfg));
+    for (1..17) |m_i| {
+        try std.testing.expect(qwen4.routes.forward_dataflow.isHint8SmallMMoeShape(.hint8, @intCast(m_i), cfg));
+        try std.testing.expect(!qwen4.routes.forward_dataflow.isHint8SmallMMoeShape(.oq4e, @intCast(m_i), cfg));
+    }
+    try std.testing.expect(!qwen4.routes.forward_dataflow.isHint8SmallMMoeShape(.hint8, 17, cfg));
+    {
+        const base_spec: qwen4.routes.forward_dataflow.StepScratchSpec = .{
+            .cfg = cfg,
+            .active_route = .hint8,
+            .regime = .decode_batch,
+            .tokens_in_step = 8,
+            .qsa_nb = 64,
+            .gdn_hv = 32,
+            .gdn_hk = 16,
+            .gdn_dk = 128,
+            .sh_inter = 512,
+            .ple_emb_dim = 0,
+            .ple_k_size = 0,
+            .has_ple = false,
+            .ple_n_heads = 0,
+            .ple_ngram_size = 0,
+            .emit_logits = false,
+            .fast_caps = .{ .joined_shared_gu = true },
+        };
+        const plan_joined = qwen4.routes.forward_dataflow.buildScratchBufferPlan(base_spec);
+        var no_joined = base_spec;
+        no_joined.fast_caps.joined_shared_gu = false;
+        const plan_split = qwen4.routes.forward_dataflow.buildScratchBufferPlan(no_joined);
+        try std.testing.expect(plan_joined.plan.slots[plan_joined.sh_gu].enabled);
+        try std.testing.expect(!plan_split.plan.slots[plan_split.sh_gu].enabled);
+    }
+
+    // 2. Allocate 1 full 35B-geometry HINT8 MoE layer (`H=2048, I=512, E=256, topk=8`) on GPU.
+    var w_arena = try ctx.createArena(1024 * 1024 * 1024);
+    defer w_arena.deinit();
+    var s_arena = try ctx.createArena(64 * 1024 * 1024);
+    defer s_arena.deinit();
+
+    const H: usize = 2048;
+    const INTER: usize = 512;
+    const E: usize = 256;
+    const TOPK: usize = 8;
+    const MAX_M: usize = 16;
+
+    const gu_w = try w_arena.allocTensor(&.{ E, INTER * 2, H }, .int8);
+    const gu_s = try w_arena.allocTensor(&.{ E, H / 256, INTER * 2 }, .float32);
+    const dn_w = try w_arena.allocTensor(&.{ E, H, INTER }, .int8);
+    const dn_s = try w_arena.allocTensor(&.{ E, INTER / 256, H }, .float32);
+    const sgu_w = try w_arena.allocTensor(&.{ INTER * 2, H }, .int8);
+    const sgu_s = try w_arena.allocTensor(&.{ H / 256, INTER * 2 }, .float32);
+    const sdn_w = try w_arena.allocTensor(&.{ H, INTER }, .int8);
+    const sdn_s = try w_arena.allocTensor(&.{ INTER / 256, H }, .float32);
+    const sg_w = try w_arena.allocTensor(&.{ INTER, H }, .int8);
+    const sg_s = try w_arena.allocTensor(&.{ H / 256, INTER }, .float32);
+    const su_w = try w_arena.allocTensor(&.{ INTER, H }, .int8);
+    const su_s = try w_arena.allocTensor(&.{ H / 256, INTER }, .float32);
+    const wr = try w_arena.allocTensor(&.{ H, E }, .bfloat16);
+    const wsg = try w_arena.allocTensor(&.{H}, .bfloat16);
+
+    // Fast deterministic word-wise fill for large INT8 weight buffers (keeps test runtime <2s).
+    const fillI8Fast = struct {
+        fn run(t: qs.Tensor, seed: u64) void {
+            const bytes = t.hostSlice(u8).?;
+            const words: []u64 = @alignCast(std.mem.bytesAsSlice(u64, bytes));
+            var st: u64 = seed;
+            for (words) |*w| {
+                st = st *% 6364136223846793005 +% 1442695040888963407;
+                // Keep signed bytes centered in [-64, +63] via bit-6 sign extension.
+                const raw = st & 0x7f7f7f7f7f7f7f7f;
+                const neg = (raw & 0x4040404040404040) << 1;
+                w.* = raw | neg;
+            }
+        }
+    }.run;
+    const fillF32Scales = struct {
+        fn run(t: qs.Tensor, seed: u64, scale: f32) void {
+            var prng = std.Random.DefaultPrng.init(seed);
+            for (t.hostSlice(f32).?) |*v| v.* = (prng.random().float(f32) * 0.5 + 0.5) * scale;
+        }
+    }.run;
+    const fillBf16Tensor = struct {
+        fn run(t: qs.Tensor, seed: u64, amp: f32) void {
+            var prng = std.Random.DefaultPrng.init(seed);
+            for (t.hostSlice(u16).?) |*v| {
+                const fv: f32 = (prng.random().float(f32) - 0.5) * 2.0 * amp;
+                v.* = @truncate(@as(u32, @bitCast(fv)) >> 16);
+            }
+        }
+    }.run;
+
+    fillI8Fast(gu_w, 0x3801_0001);
+    fillI8Fast(dn_w, 0x3801_0002);
+    fillI8Fast(sgu_w, 0x3801_0003);
+    fillI8Fast(sdn_w, 0x3801_0004);
+    fillI8Fast(sg_w, 0x3801_0005);
+    fillI8Fast(su_w, 0x3801_0006);
+    fillF32Scales(gu_s, 0x3802_0001, 0.004);
+    fillF32Scales(dn_s, 0x3802_0002, 0.004);
+    fillF32Scales(sgu_s, 0x3802_0003, 0.004);
+    fillF32Scales(sdn_s, 0x3802_0004, 0.004);
+    fillF32Scales(sg_s, 0x3802_0005, 0.004);
+    fillF32Scales(su_s, 0x3802_0006, 0.004);
+    fillBf16Tensor(wr, 0x3803_0001, 0.15);
+    fillBf16Tensor(wsg, 0x3803_0002, 0.15);
+
+    const moe_block: qwen4.model_weights.MoeTensorBlock = .{
+        .router = .{ .bf16 = wr },
+        .experts = .{ .hint8 = .{
+            .gu_w = gu_w,
+            .gu_s = gu_s,
+            .dn_w = dn_w,
+            .dn_s = dn_s,
+        } },
+        .shared_gate = .{ .hint8 = .{ .w_q = sg_w, .w_s = sg_s } },
+        .shared_up = .{ .hint8 = .{ .w_q = su_w, .w_s = su_s } },
+        .shared_gate_up = .{ .hint8 = .{ .w_q = sgu_w, .w_s = sgu_s } },
+        .shared_down = .{ .hint8 = .{ .w_q = sdn_w, .w_s = sdn_s } },
+        .shared_expert_gate = .{ .bf16 = wsg },
+    };
+
+    const x_all = try w_arena.allocTensor(&.{ MAX_M, H }, .bfloat16);
+    fillBf16Tensor(x_all, 0x3804_cafe, 0.75);
+    const x_all_u16 = x_all.hostSlice(u16).?;
+
+    // Strict fallback mode: prove ZERO slow fallbacks anywhere across M=1..16!
+    qwen4.routes.forward_dataflow.setFallbackDebugModeForTest(.strict);
+    defer qwen4.routes.forward_dataflow.setFallbackDebugModeForTest(null);
+
+    const runSmallM = struct {
+        fn call(
+            c: *qs.Context,
+            arena: *qs.Arena,
+            moe: *const qwen4.model_weights.MoeTensorBlock,
+            wr_t: qs.Tensor,
+            wsg_t: qs.Tensor,
+            x_src_u16: []const u16,
+            m: usize,
+            out_host: []u16,
+        ) !void {
+            try arena.reset();
+            const m_i32: i32 = @intCast(m);
+            const ta_i32: i32 = @intCast(m * TOPK);
+            const x_in = try arena.allocTensor(&.{ m_i32, H }, .bfloat16);
+            @memcpy(x_in.hostSlice(u16).?, x_src_u16[0 .. m * H]);
+            const br_out = try arena.allocTensor(&.{ m_i32, H }, .bfloat16);
+            const sc: qwen4.routes.forward_dataflow.Hint8SmallMMoeScratch = .{
+                .x_rot_m = try arena.allocTensor(&.{ m_i32, H }, .bfloat16),
+                .r_logits_bf16 = try arena.allocTensor(&.{ m_i32, E }, .bfloat16),
+                .r_inds = try arena.allocTensor(&.{ta_i32}, .uint32),
+                .r_scores = try arena.allocTensor(&.{ta_i32}, .bfloat16),
+                .r_sg = try arena.allocTensor(&.{m_i32}, .bfloat16),
+                .moe_y1 = try arena.allocTensor(&.{ ta_i32, INTER * 2 }, .bfloat16),
+                .moe_mid = try arena.allocTensor(&.{ ta_i32, INTER }, .bfloat16),
+                .sh_gu = try arena.allocTensor(&.{ m_i32, INTER * 2 }, .bfloat16),
+                .sh_g = try arena.allocTensor(&.{ m_i32, INTER }, .bfloat16),
+                .sh_u = try arena.allocTensor(&.{ m_i32, INTER }, .bfloat16),
+                .sh_act = try arena.allocTensor(&.{ m_i32, INTER }, .bfloat16),
+                .sh_down = try arena.allocTensor(&.{ m_i32, H }, .bfloat16),
+                .lin_sc_h = .{
+                    .rot_bf16 = try arena.allocTensor(&.{ m_i32, H }, .bfloat16),
+                    .quant_i8 = try arena.allocTensor(&.{ m_i32, H }, .int8),
+                    .quant_s = try arena.allocTensor(&.{ H / 256, m_i32 }, .float32),
+                },
+                .lin_sc_sh = .{
+                    .rot_bf16 = try arena.allocTensor(&.{ m_i32, INTER }, .bfloat16),
+                    .quant_i8 = try arena.allocTensor(&.{ m_i32, INTER }, .int8),
+                    .quant_s = try arena.allocTensor(&.{ INTER / 256, m_i32 }, .float32),
+                },
+            };
+            var moe_cache: qwen4.linear_dispatch.ActCache = .{};
+            var tel: qwen4.call_telemetry.CallTelemetry = .{};
+            var cb = try c.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            try qwen4.routes.forward_dataflow.encodeHint8SmallMMoe(
+                c.dev,
+                &c.pipelines,
+                &enc,
+                moe,
+                wr_t,
+                wsg_t,
+                x_in,
+                br_out,
+                sc,
+                &moe_cache,
+                &tel,
+            );
+            enc.end();
+            _ = try cb.commitAndWait();
+            try std.testing.expectEqual(@as(u64, 1), tel.get(.moe_router));
+            try std.testing.expectEqual(@as(u64, 1), tel.get(.moe_stage1));
+            try std.testing.expectEqual(@as(u64, 1), tel.get(.moe_stage2));
+            @memcpy(out_host[0 .. m * H], br_out.hostSlice(u16).?);
+        }
+    }.call;
+
+    // 3. Collect M=1 baseline for every row `0..MAX_M-1` AND prove row 0 matches `encodeMoeM1` at 0 ULP!
+    const ref_m1_rows = try alloc.alloc(u16, MAX_M * H);
+    defer alloc.free(ref_m1_rows);
+    for (0..MAX_M) |r| {
+        try runSmallM(&ctx, &s_arena, &moe_block, wr, wsg, x_all_u16[r * H .. (r + 1) * H], 1, ref_m1_rows[r * H .. (r + 1) * H]);
+    }
+    // Sanity: M=1 outputs are finite & non-zero.
+    var any_nz = false;
+    for (ref_m1_rows[0..H]) |bits| {
+        const fv = bf16ToF32(bits);
+        try std.testing.expect(std.math.isFinite(fv));
+        if (@abs(fv) > 1e-4) any_nz = true;
+    }
+    try std.testing.expect(any_nz);
+
+    // Compare `encodeHint8SmallMMoe(M=1)` against `encodeMoeM1(M=1)` (existing W8A16 decode reference): 0 ULP!
+    {
+        try s_arena.reset();
+        const x1 = try s_arena.allocTensor(&.{ 1, H }, .bfloat16);
+        @memcpy(x1.hostSlice(u16).?, x_all_u16[0..H]);
+        const out_m1 = try s_arena.allocTensor(&.{ 1, H }, .bfloat16);
+        const lin_sc_m1: qwen4.linear_dispatch.LinearScratch = .{
+            .rot_bf16 = try s_arena.allocTensor(&.{ 1, H }, .bfloat16),
+            .quant_i8 = try s_arena.allocTensor(&.{ 1, H }, .int8),
+            .quant_s = try s_arena.allocTensor(&.{ H / 256, 1 }, .float32),
+        };
+        const dummy_weights: qwen4.model_weights.LoadedQwen4Weights = undefined;
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        try qwen4.routes.forward_dataflow.encodeMoeM1(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            &s_arena,
+            &dummy_weights,
+            &moe_block,
+            cfg,
+            .hint8,
+            x1,
+            out_m1,
+            lin_sc_m1,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+        try std.testing.expectEqualSlices(u16, out_m1.hostSlice(u16).?, ref_m1_rows[0..H]);
+    }
+
+    // 4. Block-level M=2..8, 12, 13, 16 vs M=1 0-ULP proof across the ENTIRE 5-wave chain
+    // (including 12 + (M-12) chunked W8A16 shared GEMV at M=13, 16 matching plugin max_m=16)!
+    const got_buf = try alloc.alloc(u16, MAX_M * H);
+    defer alloc.free(got_buf);
+    for ([_]usize{ 2, 3, 4, 5, 6, 7, 8, 12, 13, 16 }) |m| {
+        try runSmallM(&ctx, &s_arena, &moe_block, wr, wsg, x_all_u16[0 .. m * H], m, got_buf[0 .. m * H]);
+        for (0..m) |r| {
+            try std.testing.expectEqualSlices(
+                u16,
+                ref_m1_rows[r * H .. (r + 1) * H],
+                got_buf[r * H .. (r + 1) * H],
+            );
+        }
+    }
+    std.debug.print("[qwen4 HINT8 small-M MoE] PASS: M=1 == encodeMoeM1 (0 ULP), M=2..8,12,13,16 == M=1 (0 ULP across all rows)\n", .{});
 }

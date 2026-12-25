@@ -118,6 +118,11 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "plugin_boundary", .module = abi_pb_mod }},
     });
+    const engine_lifecycle_mod = b.createModule(.{
+        .root_source_file = qs_abi_dep.path("packages/qslifecycle/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
 
     const turbonax_dep = b.dependency("turbonax", .{
         .target = target,
@@ -266,6 +271,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickdraft", .module = quickdraft_mod },
+            .{ .name = "qslifecycle", .module = engine_lifecycle_mod },
             .{ .name = "quickengine_abi", .module = quickengine_abi_mod },
             .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
             .{ .name = "turbonax_dense_int8", .module = turbonax_dense_int8_mod },

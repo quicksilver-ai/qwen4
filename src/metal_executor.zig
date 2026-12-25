@@ -741,8 +741,8 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         device_profile_opt: ?turbonax_nax_bf16.affine_matmul.DeviceProfile,
         supports_nax: bool,
+        refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!OpenPlan {
-        model_weights.clearRefusal();
         const resolved_chunk: u32 = route.resolvePrefillChunk(prefill_chunk, context_window);
         const profile: turbonax_nax_bf16.affine_matmul.DeviceProfile = device_profile_opt orelse .{ .arch_size = 'd', .gpu_cores = 80 };
 
@@ -770,12 +770,14 @@ pub const MetalExecutor = struct {
             .mtp_q4_enabled = mtp_q4_enabled,
             .norm_convention_override = resolved_cfg.norm_convention,
         };
+        var plan_load_opts = load_opts;
+        plan_load_opts.refusal = refusal_out;
 
         // 3. Plan target weights + kernel servability + plain dtypes + embed shape + P30 + P32.
         var planned_w = try model_weights.planServableWeightsDetailed(allocator, &idx, resolved_cfg, active_route, null, .{
             .profile = profile,
             .max_rows = @max(resolved_chunk, MAX_STEP_TOKENS),
-        }, load_opts);
+        }, plan_load_opts);
         defer planned_w.deinit();
         const weights = &planned_w.weights;
         const w_arena_bytes = alignArenaCapacity(planned_w.planned_bytes);
@@ -826,7 +828,7 @@ pub const MetalExecutor = struct {
             }
         }
         if (resolved_cfg.has_ple and !has_ple_table) {
-            model_weights.setRefusalFmt("config has PLE layers (ple_layer_idx={d}) but no PLE ngram embedding table was found", .{resolved_cfg.ple_layer_idx orelse 1});
+            model_weights.Refusal.setOpt(refusal_out, "config has PLE layers (ple_layer_idx={d}) but no PLE ngram embedding table was found", .{resolved_cfg.ple_layer_idx orelse 1});
             return error.MissingPleTable;
         }
         const ple_n_heads: u32 = if (ple_ngram) |nh| nh.n_heads else @max(resolved_cfg.ple.heads_per_ngram * @max(resolved_cfg.ple.ngram_size -| 1, 1), 1);
@@ -835,7 +837,7 @@ pub const MetalExecutor = struct {
             var lb: [256]u8 = undefined;
             const ple_li: u32 = resolved_cfg.ple_layer_idx orelse 1;
             const lbase = std.fmt.bufPrint(&lb, "{s}.layers.{d}", .{ weights.prefix, ple_li }) catch return error.InvalidPleHashOverride;
-            try model_weights.validatePleHashOverride(&idx, lbase, ple_ngram_size, ple_n_heads);
+            try model_weights.validatePleHashOverride(&idx, lbase, ple_ngram_size, ple_n_heads, refusal_out);
         }
 
         // 5. Infer exact geometry from planned weight headers (no data read).
@@ -904,16 +906,16 @@ pub const MetalExecutor = struct {
                 try dcfg.validateTrunkLayers(resolved_cfg.num_hidden_layers, df2_layer_shift);
                 var rbuf: [256]u8 = undefined;
                 const reason = vr.unsupported.formatMessage(&rbuf);
-                model_weights.setRefusalFmt("drafter configured but pack cannot verify: {s}", .{reason});
+                model_weights.Refusal.setOpt(refusal_out, "drafter configured but pack cannot verify: {s}", .{reason});
                 return error.VerifyUnsupported;
             }
-            df2_plan_opt = try drafter_dflash2.planFromDir(allocator, df2_dir, active_route, df2_q4, resolved_cfg.num_hidden_layers, df2_layer_shift);
+            df2_plan_opt = try drafter_dflash2.planFromDir(allocator, df2_dir, active_route, df2_q4, resolved_cfg.num_hidden_layers, df2_layer_shift, refusal_out);
         }
         const drafter_configured = has_dflash2_cfg or (weights.mtp != null and mtp_depth > 0);
         if (drafter_configured and !is_verify_ready) {
             var rbuf: [256]u8 = undefined;
             const reason = vr.unsupported.formatMessage(&rbuf);
-            model_weights.setRefusalFmt("drafter configured but pack cannot verify: {s}", .{reason});
+            model_weights.Refusal.setOpt(refusal_out, "drafter configured but pack cannot verify: {s}", .{reason});
             return error.VerifyUnsupported;
         }
         const df2_arena_bytes: u64 = if (df2_plan_opt) |dp| dp.arena_bytes else 0;
@@ -1038,7 +1040,8 @@ pub const MetalExecutor = struct {
         // 8. Total memory budget check INCLUDING drafter BEFORE allocating or reading any weights (P09, P10).
         const total_gpu_bytes: u64 = w_arena_bytes + ple_arena_bytes + total_state_bytes + scratch_bytes + df2_arena_bytes;
         if (memory_budget_bytes > 0 and total_gpu_bytes > memory_budget_bytes) {
-            model_weights.setRefusalFmt(
+            model_weights.Refusal.setOpt(
+                refusal_out,
                 "memory budget exceeded for ctx={d} chunk={d}: needed={d} (weights={d} ple={d} state={d} scratch={d} drafter={d}) > budget={d}",
                 .{ context_window, resolved_chunk, total_gpu_bytes, w_arena_bytes, ple_arena_bytes, total_state_bytes, scratch_bytes, df2_arena_bytes, memory_budget_bytes },
             );
@@ -1107,6 +1110,7 @@ pub const MetalExecutor = struct {
             memory_budget_bytes,
             ple_ngram_mut,
             null,
+            null,
         );
     }
 
@@ -1121,6 +1125,7 @@ pub const MetalExecutor = struct {
         memory_budget_bytes: u64,
         ple_ngram_mut: ?*ple_hash.NgramHash,
         suppress_mask_host: ?[]const bool,
+        refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!MetalExecutor {
         var ctx = try qs.Context.init(allocator);
         errdefer ctx.deinit();
@@ -1141,6 +1146,7 @@ pub const MetalExecutor = struct {
             if (ple_ngram_mut) |p| p else null,
             .fromDevice(&ctx.dev),
             ctx.dev.info.supportsNax(),
+            refusal_out,
         );
         defer open_plan.deinit();
 
@@ -1170,7 +1176,9 @@ pub const MetalExecutor = struct {
         // report `wired_arenas=N/M` in `qwen4[init_timing]`.
         _ = weights_arena.buf.wire();
 
-        var weights = try model_weights.loadModelWeightsWithOptions(allocator, &weights_arena, &idx, resolved_cfg, active_route, null, open_plan.load_opts);
+        var real_load_opts = open_plan.load_opts;
+        real_load_opts.refusal = refusal_out;
+        var weights = try model_weights.loadModelWeightsWithOptions(allocator, &weights_arena, &idx, resolved_cfg, active_route, null, real_load_opts);
         errdefer weights.deinit();
         weights.setSuppressMask(suppress_mask_host, null);
         const t_after_weights = gpu_step.monotonicNowNs();
@@ -1255,7 +1263,7 @@ pub const MetalExecutor = struct {
                 var lb: [256]u8 = undefined;
                 const ple_li: u32 = resolved_cfg.ple_layer_idx orelse 1;
                 const lbase = std.fmt.bufPrint(&lb, "{s}.layers.{d}", .{ weights.prefix, ple_li }) catch return error.InvalidPleHashOverride;
-                try model_weights.maybeOverridePleHash(&idx, lbase, nh);
+                try model_weights.maybeOverridePleHash(&idx, lbase, nh, refusal_out);
             }
         }
         const t_after_ple = gpu_step.monotonicNowNs();
