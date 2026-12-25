@@ -174,7 +174,7 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
     return switch (err) {
         error.RoutePackMismatch => withDetail(.unsupported, "qwen4 route does not match model pack format", detail),
         error.UnsupportedModelType => withDetail(.unsupported, "unsupported model_type for qwen4", detail),
-        error.UnknownPackFormat => withDetail(.unsupported, "unknown qwen4 pack format", detail),
+        error.UnsupportedPackFormat => withDetail(.unsupported, "unsupported qwen4 pack format", detail),
         error.InvalidRouteValue => withDetail(.unsupported, "invalid options_json key 'route' (expected auto|hint8|oq4e|rdna_gguf)", detail),
         error.InvalidPrefillChunkValue => withDetail(.unsupported, "invalid options_json key 'prefill_chunk' (expected integer >= 1)", detail),
         error.InvalidDraftModelValue => withDetail(.unsupported, "invalid options_json key 'draft_model' (expected string)", detail),
@@ -1766,4 +1766,12 @@ test "vtable (#40): cContextFor and cLoadBytes own stack refusal with no cross-c
     try testing.expect(!v2.isOk());
     try testing.expect(std.mem.indexOf(u8, v2.whySlice(), "malformed json") != null);
     try testing.expect(std.mem.indexOf(u8, v2.whySlice(), "unknown key") == null);
+}
+
+test "vtable: verdictFromOpenError maps UnsupportedPackFormat to .unsupported (#68 item 7c)" {
+    const testing = std.testing;
+    var refusal: model_weights.Refusal = .{};
+    const v = verdictFromOpenError(error.UnsupportedPackFormat, &refusal);
+    try testing.expectEqual(Verdict.Code.unsupported, v.code);
+    try testing.expect(std.mem.indexOf(u8, v.whySlice(), "pack format") != null);
 }
