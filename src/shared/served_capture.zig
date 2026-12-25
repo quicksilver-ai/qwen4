@@ -2227,8 +2227,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
 pub fn collectServedKernels(allocator: Allocator) !std.ArrayList(CapturedKernel) {
     _ = std.c.pthread_mutex_lock(&g_state_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_state_mu);
-    forward_dataflow.setFallbackDebugModeForTest(.off);
-    defer forward_dataflow.setFallbackDebugModeForTest(null);
+    const fb_scope = forward_dataflow.pushScopedFallbackDebugMode(.off);
+    defer fb_scope.restore();
 
     var list: std.ArrayList(CapturedKernel) = .empty;
     errdefer freeCaptured(allocator, &list);
@@ -2272,8 +2272,8 @@ pub fn warmServedPipelines(
     if (comptime builtin.os.tag != .macos) return 0;
     _ = std.c.pthread_mutex_lock(&g_state_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_state_mu);
-    forward_dataflow.setFallbackDebugModeForTest(.off);
-    defer forward_dataflow.setFallbackDebugModeForTest(null);
+    const fb_scope = forward_dataflow.pushScopedFallbackDebugMode(.off);
+    defer fb_scope.restore();
 
     var state: CaptureState = .{
         .allocator = allocator,
@@ -2325,4 +2325,93 @@ test "served_capture: captures both inline 4-bit (ko32_f2 <=2048, ko64_f1 <=5120
     try std.testing.expect(saw_s2_inline_bm64);
     try std.testing.expect(saw_s2_direct_bm32);
     try std.testing.expect(saw_s2_direct_bm64);
+}
+
+test "served_capture: warmServedPipelines does not mutate process-global fallback_debug_mode for concurrent live model (#43)" {
+    if (comptime builtin.os.tag != .macos) return;
+    const alloc = std.testing.allocator;
+
+    const prev_mode = forward_dataflow.fallbackDebugMode();
+    defer forward_dataflow.setFallbackDebugModeForTest(prev_mode);
+    forward_dataflow.setFallbackDebugModeForTest(.strict);
+
+    // Build a minimal non-recursive mock real_ctx so warmServedPipelines exercises its full
+    // pipeline-warming path on CPU without touching a Metal device or global DeviceFacts.ledger.
+    const NoopWarm = struct {
+        fn compile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
+            return .{
+                .raw = @ptrCast(&g_dummy_kernel_tok),
+                .max_threads_per_block = 1024,
+                .warp_size = 32,
+                .static_tg_memory_bytes = 0,
+                .written_slots = null,
+            };
+        }
+        fn compileFc(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode, _: *const qs.FnConstants) qs.Error!qs.backend.CompiledKernel {
+            return .{
+                .raw = @ptrCast(&g_dummy_kernel_tok),
+                .max_threads_per_block = 1024,
+                .warp_size = 32,
+                .static_tg_memory_bytes = 0,
+                .written_slots = null,
+            };
+        }
+    };
+    var noop_vtable = mock_vtable;
+    noop_vtable.kernelCompile = NoopWarm.compile;
+    noop_vtable.kernelCompileFc = NoopWarm.compileFc;
+
+    var warm_mc = try makeMockContext(alloc, null);
+    defer {
+        warm_mc.ctx.deinit();
+        if (warm_mc.owned_facts) |of| {
+            of.ledger.deinit();
+            alloc.destroy(of);
+        }
+    }
+    warm_mc.ctx.dev.vt = &noop_vtable;
+
+    const Shared = struct {
+        ready: std.atomic.Value(bool) = .init(false),
+        stop: std.atomic.Value(bool) = .init(false),
+        mode_violations: std.atomic.Value(usize) = .init(0),
+        guard_violations: std.atomic.Value(usize) = .init(0),
+        checks: std.atomic.Value(usize) = .init(0),
+    };
+    var shared: Shared = .{};
+    const live_model_thread = try std.Thread.spawn(.{}, struct {
+        fn run(s: *Shared) void {
+            s.ready.store(true, .release);
+            var iter: usize = 0;
+            while (!s.stop.load(.acquire)) {
+                if (forward_dataflow.fallbackDebugMode() != .strict) {
+                    _ = s.mode_violations.fetchAdd(1, .monotonic);
+                }
+                if (iter % 1000 == 0) {
+                    const res = forward_dataflow.guardSlowFallbackRaw(.moe_trunk_generic, true, 0, 1, "hint8", "concurrent_live_model");
+                    if (res != error.SlowFallbackRefused) {
+                        _ = s.guard_violations.fetchAdd(1, .monotonic);
+                    }
+                }
+                iter += 1;
+                _ = s.checks.fetchAdd(1, .monotonic);
+                std.Thread.yield() catch {};
+            }
+        }
+    }.run, .{&shared});
+    defer {
+        shared.stop.store(true, .release);
+        live_model_thread.join();
+    }
+    while (!shared.ready.load(.acquire)) std.Thread.yield() catch {};
+
+    const warmed = try warmServedPipelines(alloc, &warm_mc.ctx, .hint8);
+    shared.stop.store(true, .release);
+
+    try std.testing.expect(warmed > 0);
+    try std.testing.expect(shared.checks.load(.monotonic) > 0);
+    try std.testing.expectEqual(@as(usize, 0), shared.mode_violations.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), shared.guard_violations.load(.monotonic));
+    // Process-global strict mode must also remain intact on the caller thread after warming returns.
+    try std.testing.expectEqual(forward_dataflow.FallbackDebugMode.strict, forward_dataflow.fallbackDebugMode());
 }

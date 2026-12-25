@@ -221,7 +221,9 @@ pub fn verifyReady(
 
 pub const FallbackDebugMode = fallback_guard.FallbackDebugMode;
 pub const FallbackSite = fallback_guard.FallbackSite;
+pub const ScopedFallbackDebugMode = fallback_guard.ScopedFallbackDebugMode;
 pub const fallbackDebugMode = fallback_guard.fallbackDebugMode;
+pub const pushScopedFallbackDebugMode = fallback_guard.pushScopedFallbackDebugMode;
 pub const setFallbackDebugModeForTest = fallback_guard.setFallbackDebugModeForTest;
 pub const guardSlowFallback = fallback_guard.guardSlowFallback;
 pub const guardSlowFallbackRaw = fallback_guard.guardSlowFallbackRaw;
