@@ -62,6 +62,7 @@ pub const Engine = struct {
     summary: routes.types.RouteManifestSummary,
     context_window: u32,
     prefill_chunk: u32,
+    draft_model_path: ?[]u8 = null,
     slots: []SlotState,
     ple_ngram: ?ple_hash.NgramHash,
     suppress_mask: ?[]bool = null,
@@ -85,7 +86,10 @@ pub const Engine = struct {
         if (params.max_concurrent == 0) return error.InvalidConcurrency;
         if (params.context_window == 0) return error.InvalidContextWindow;
 
-        const opts = try route.parseOptionsJson(allocator, params.options_json);
+        var opts = try route.parseOptionsJson(allocator, params.options_json);
+        defer opts.deinit(allocator);
+        const draft_model_path = try route.resolveDraftModelPath(allocator, params.model_dir, opts.draft_model);
+        errdefer if (draft_model_path) |p| allocator.free(p);
 
         const cfg_path = try std.fs.path.join(allocator, &.{ params.model_dir, "config.json" });
         defer allocator.free(cfg_path);
@@ -160,6 +164,7 @@ pub const Engine = struct {
             .summary = summary,
             .context_window = params.context_window,
             .prefill_chunk = resolved_chunk,
+            .draft_model_path = draft_model_path,
             .slots = slots,
             .ple_ngram = ple_ng,
             .suppress_mask = if (suppress_built) |sb| sb.mask else null,
@@ -170,6 +175,10 @@ pub const Engine = struct {
         if (self.suppress_mask) |sm| {
             self.allocator.free(sm);
             self.suppress_mask = null;
+        }
+        if (self.draft_model_path) |p| {
+            self.allocator.free(p);
+            self.draft_model_path = null;
         }
         self.allocator.free(self.slots);
         self.slots = &.{};

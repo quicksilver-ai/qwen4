@@ -662,6 +662,9 @@ pub const MetalExecutor = struct {
     scratch_arena: qs.Arena,
     weights: model_weights.LoadedQwen4Weights,
     dflash2: ?drafter_dflash2.DFlash2Weights = null,
+    dflash2_path: ?[]u8 = null,
+    dflash2_missing_path: ?[]u8 = null,
+    dflash2_unsupported_reason: ?[]u8 = null,
     dflash2_slots: []drafter_dflash2.DFlash2SlotState = &.{},
     dflash2_tap_mode: spec_decode.DFlash2TapMode = .attn_mix,
     dflash2_layer_shift: i32 = 1,
@@ -715,6 +718,8 @@ pub const MetalExecutor = struct {
         fast_caps: forward_dataflow.FastWeightCaps,
         mtp_depth: u32,
         df2_path: ?[]u8 = null,
+        df2_missing_path: ?[]u8 = null,
+        df2_unsupported_reason: ?[]u8 = null,
         df2_q4: bool = true,
         df2_tap_mode: spec_decode.DFlash2TapMode = .attn_mix,
         df2_layer_shift: i32 = 1,
@@ -731,6 +736,8 @@ pub const MetalExecutor = struct {
         pub fn deinit(self: *OpenPlan) void {
             if (self.ext_ple_dir) |d| self.allocator.free(d);
             if (self.df2_path) |p| self.allocator.free(p);
+            if (self.df2_missing_path) |p| self.allocator.free(p);
+            if (self.df2_unsupported_reason) |r| self.allocator.free(r);
         }
     };
 
@@ -750,6 +757,7 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         device_profile_opt: ?turbonax_nax_bf16.affine_matmul.DeviceProfile,
         supports_nax: bool,
+        draft_model_path: ?[]const u8,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!OpenPlan {
         return planOpenWithPleMode(
@@ -765,6 +773,7 @@ pub const MetalExecutor = struct {
             ple_ngram,
             device_profile_opt,
             supports_nax,
+            draft_model_path,
             refusal_out,
         );
     }
@@ -782,6 +791,7 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         device_profile_opt: ?turbonax_nax_bf16.affine_matmul.DeviceProfile,
         supports_nax: bool,
+        draft_model_path: ?[]const u8,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!OpenPlan {
         const resolved_chunk: u32 = route.resolvePrefillChunk(prefill_chunk, context_window);
@@ -795,8 +805,12 @@ pub const MetalExecutor = struct {
         const df2_tap_mode = spec_decode.DFlash2TapMode.fromEnv();
         const df2_layer_shift = spec_decode.DFlash2TapMode.layerShiftFromEnv();
         const df2_q4 = drafter_dflash2.configuredQ4();
-        const df2_path_owned: ?[]u8 = if (drafter_dflash2.configuredPath()) |p| try allocator.dupe(u8, p) else null;
+        var df2_path_owned: ?[]u8 = try route.resolveDraftModelPath(allocator, model_dir, draft_model_path);
         errdefer if (df2_path_owned) |p| allocator.free(p);
+        var df2_missing_path_owned: ?[]u8 = null;
+        errdefer if (df2_missing_path_owned) |p| allocator.free(p);
+        var df2_unsupported_reason_owned: ?[]u8 = null;
+        errdefer if (df2_unsupported_reason_owned) |r| allocator.free(r);
 
         var idx = try ckpt.indexCheckpointDir(allocator, model_dir);
         defer idx.deinit();
@@ -933,29 +947,67 @@ pub const MetalExecutor = struct {
 
         // 6. Plan & validate DFlash2 drafter (geometry + headers + exact arena size, P02/P12)
         //    and check `verifyReady` (V01-V06, B1/B2) BEFORE reading any target weights.
+        //    Policy for `serve.engine_options.draft_model`:
+        //    - Missing folder (`FileNotFound`): start without DFlash2 and report
+        //      `drafter=<active> (draft_model not found: <path>)` in the startup line.
+        //    - Unreadable folder, non-directory path, or broken config/weights: refuse at load,
+        //      naming `<path>` (for both verifiable and non-verifiable formats).
+        //    - Valid folder on a pack/route that cannot verify (e.g. `oQ4e` with the shared recipe):
+        //      start without DFlash2 (`dflash2_arena_bytes = 0`) and report the reason in the
+        //      startup line (`drafter=<active> (dflash2: <reason>)`).
         const vr = forward_dataflow.verifyReady(active_route, resolved_cfg, weights, qsa_pool_blocks);
         const is_verify_ready = (vr == .ready);
-        const has_dflash2_cfg = df2_path_owned != null;
         var df2_plan_opt: ?drafter_dflash2.DFlash2OpenPlan = null;
         if (df2_path_owned) |df2_dir| {
-            // Check verifyReady before loading DFlash2 safetensors if trunk route/pack cannot verify
-            // (so e.g. oQ4e + DFlash2 refuses with `VerifyUnsupported` even on a minimal drafter dir),
-            // after validating DFlash2 config.json & trunk layers.
-            if (!is_verify_ready) {
-                const io = std.Io.Threaded.global_single_threaded.io();
-                var d = std.Io.Dir.cwd().openDir(io, df2_dir, .{}) catch return error.DFlash2DirNotFound;
+            const io = std.Io.Threaded.global_single_threaded.io();
+            if (std.Io.Dir.cwd().openDir(io, df2_dir, .{})) |opened_dir| {
+                var d = opened_dir;
                 defer d.close(io);
-                const cbytes = d.readFileAlloc(io, "config.json", allocator, .limited(1 << 20)) catch return error.DFlash2ConfigNotFound;
-                defer allocator.free(cbytes);
-                const dcfg = try drafter_dflash2.DFlash2Config.parseFromJson(allocator, cbytes);
-                try dcfg.validateTrunkLayers(resolved_cfg.num_hidden_layers, df2_layer_shift);
-                var rbuf: [256]u8 = undefined;
-                const reason = vr.unsupported.formatMessage(&rbuf);
-                model_weights.Refusal.setOpt(refusal_out, "drafter configured but pack cannot verify: {s}", .{reason});
-                return error.VerifyUnsupported;
+                if (!is_verify_ready) {
+                    const cbytes = d.readFileAlloc(io, "config.json", allocator, .limited(1 << 20)) catch |err| {
+                        model_weights.Refusal.setOpt(refusal_out, "qwen4 draft_model '{s}': failed to read config.json ({s})", .{ df2_dir, @errorName(err) });
+                        return error.DFlash2ConfigNotFound;
+                    };
+                    defer allocator.free(cbytes);
+                    const dcfg = drafter_dflash2.DFlash2Config.parseFromJson(allocator, cbytes) catch |err| {
+                        model_weights.Refusal.setOpt(refusal_out, "qwen4 draft_model '{s}': invalid config.json ({s})", .{ df2_dir, @errorName(err) });
+                        return err;
+                    };
+                    dcfg.validateTrunkLayers(resolved_cfg.num_hidden_layers, df2_layer_shift) catch |err| {
+                        model_weights.Refusal.setOpt(refusal_out, "qwen4 draft_model '{s}': invalid target_layer_ids ({s})", .{ df2_dir, @errorName(err) });
+                        return err;
+                    };
+                    var rbuf: [256]u8 = undefined;
+                    const reason = vr.unsupported.formatMessage(&rbuf);
+                    df2_unsupported_reason_owned = try allocator.dupe(u8, reason);
+                    allocator.free(df2_dir);
+                    df2_path_owned = null;
+                } else {
+                    df2_plan_opt = drafter_dflash2.planFromDir(allocator, df2_dir, active_route, df2_q4, resolved_cfg.num_hidden_layers, df2_layer_shift, refusal_out) catch |err| {
+                        const prev = if (refusal_out) |r| r.slice() else "";
+                        if (prev.len == 0) {
+                            model_weights.Refusal.setOpt(refusal_out, "qwen4 draft_model '{s}' failed to load: {s}", .{ df2_dir, @errorName(err) });
+                        } else if (std.mem.indexOf(u8, prev, df2_dir) == null) {
+                            var prev_copy: [256]u8 = undefined;
+                            const n = @min(prev.len, prev_copy.len);
+                            @memcpy(prev_copy[0..n], prev[0..n]);
+                            model_weights.Refusal.setOpt(refusal_out, "qwen4 draft_model '{s}': {s}", .{ df2_dir, prev_copy[0..n] });
+                        }
+                        return err;
+                    };
+                }
+            } else |err| switch (err) {
+                error.FileNotFound => {
+                    df2_missing_path_owned = df2_dir;
+                    df2_path_owned = null;
+                },
+                else => {
+                    model_weights.Refusal.setOpt(refusal_out, "qwen4 draft_model '{s}' is not a readable directory ({s})", .{ df2_dir, @errorName(err) });
+                    return error.DFlash2DirNotFound;
+                },
             }
-            df2_plan_opt = try drafter_dflash2.planFromDir(allocator, df2_dir, active_route, df2_q4, resolved_cfg.num_hidden_layers, df2_layer_shift, refusal_out);
         }
+        const has_dflash2_cfg = df2_path_owned != null;
         const drafter_configured = has_dflash2_cfg or (weights.mtp != null and mtp_depth > 0);
         if (drafter_configured and !is_verify_ready) {
             var rbuf: [256]u8 = undefined;
@@ -1120,6 +1172,8 @@ pub const MetalExecutor = struct {
             .fast_caps = fast_caps,
             .mtp_depth = mtp_depth,
             .df2_path = df2_path_owned,
+            .df2_missing_path = df2_missing_path_owned,
+            .df2_unsupported_reason = df2_unsupported_reason_owned,
             .df2_q4 = df2_q4,
             .df2_tap_mode = df2_tap_mode,
             .df2_layer_shift = df2_layer_shift,
@@ -1145,6 +1199,7 @@ pub const MetalExecutor = struct {
         max_concurrent: u32,
         memory_budget_bytes: u64,
         ple_ngram_mut: ?*ple_hash.NgramHash,
+        draft_model_path: ?[]const u8,
     ) ExecutorError!MetalExecutor {
         return initWithSuppressMask(
             allocator,
@@ -1157,6 +1212,7 @@ pub const MetalExecutor = struct {
             memory_budget_bytes,
             ple_ngram_mut,
             null,
+            draft_model_path,
             null,
         );
     }
@@ -1172,6 +1228,7 @@ pub const MetalExecutor = struct {
         memory_budget_bytes: u64,
         ple_ngram_mut: ?*ple_hash.NgramHash,
         suppress_mask_host: ?[]const bool,
+        draft_model_path: ?[]const u8,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!MetalExecutor {
         return initWithOptions(
@@ -1186,6 +1243,7 @@ pub const MetalExecutor = struct {
             memory_budget_bytes,
             ple_ngram_mut,
             suppress_mask_host,
+            draft_model_path,
             refusal_out,
         );
     }
@@ -1202,6 +1260,7 @@ pub const MetalExecutor = struct {
         memory_budget_bytes: u64,
         ple_ngram_mut: ?*ple_hash.NgramHash,
         suppress_mask_host: ?[]const bool,
+        draft_model_path: ?[]const u8,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!MetalExecutor {
         var ctx = try qs.Context.init(allocator);
@@ -1224,6 +1283,7 @@ pub const MetalExecutor = struct {
             if (ple_ngram_mut) |p| p else null,
             .fromDevice(&ctx.dev),
             ctx.dev.info.supportsNax(),
+            draft_model_path,
             refusal_out,
         );
         defer open_plan.deinit();
@@ -1635,6 +1695,13 @@ pub const MetalExecutor = struct {
             },
         );
 
+        const dflash2_path_owned: ?[]u8 = if (open_plan.df2_path) |p| try allocator.dupe(u8, p) else null;
+        errdefer if (dflash2_path_owned) |p| allocator.free(p);
+        const dflash2_missing_owned: ?[]u8 = if (open_plan.df2_missing_path) |p| try allocator.dupe(u8, p) else null;
+        errdefer if (dflash2_missing_owned) |p| allocator.free(p);
+        const dflash2_unsupported_owned: ?[]u8 = if (open_plan.df2_unsupported_reason) |r| try allocator.dupe(u8, r) else null;
+        errdefer if (dflash2_unsupported_owned) |r| allocator.free(r);
+
         return .{
             .allocator = allocator,
             .cfg = cfg,
@@ -1654,6 +1721,9 @@ pub const MetalExecutor = struct {
             .scratch_arena = scratch_arena,
             .weights = weights,
             .dflash2 = dflash2_opt,
+            .dflash2_path = dflash2_path_owned,
+            .dflash2_missing_path = dflash2_missing_owned,
+            .dflash2_unsupported_reason = dflash2_unsupported_owned,
             .dflash2_slots = dflash2_slots,
             .dflash2_tap_mode = df2_tap_mode,
             .dflash2_layer_shift = df2_layer_shift,
@@ -1689,6 +1759,9 @@ pub const MetalExecutor = struct {
             self.allocator.free(self.ple_prefetch_buf);
             self.ple_prefetch_buf = &.{};
         }
+        if (self.dflash2_path) |p| self.allocator.free(p);
+        if (self.dflash2_missing_path) |p| self.allocator.free(p);
+        if (self.dflash2_unsupported_reason) |r| self.allocator.free(r);
         for (self.dflash2_slots) |*ds| ds.deinitSlices(self.allocator);
         if (self.dflash2_slots.len > 0) self.allocator.free(self.dflash2_slots);
         if (self.dflash2) |*dw| dw.deinit();
@@ -2442,7 +2515,7 @@ pub const MetalExecutor = struct {
     }
 
     /// Configured speculative draft depth (`0` = OFF by default until verified exact & faster
-    /// than plain decode; opt-in via `MLX_SERVE_QWEN4_DFLASH2_PATH` or `MLX_SERVE_QWEN4_MTP_DEPTH`).
+    /// than plain decode; opt-in via `serve.engine_options.draft_model` or `MLX_SERVE_QWEN4_MTP_DEPTH`).
     pub fn maxDraftTokens(self: *const MetalExecutor) u32 {
         if (!self.verify_ready) return 0;
         if (self.dflash2) |dw| return drafter_dflash2.configuredMaxDraft(dw.config.draftCount());

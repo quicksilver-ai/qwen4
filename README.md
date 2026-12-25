@@ -63,12 +63,12 @@ qsrv --engine ./zig-out/lib/libqwen4.dylib --variant hint8 --model /path/to/Qwen
 qsrv --engine ./zig-out/lib/libqwen4.dylib --variant oq4e  --model /path/to/Qwen4-35B-A3B-oQ4e-mtp
 ```
 
-Enable DFlash2 branching-tree drafting or in-checkpoint MTP drafting (supported on `routes/hint8` verify-ready HINT4L packs; configuring a drafter on `routes/oq4e` refuses to open with `VerifyUnsupported`):
+Enable DFlash2 branching-tree drafting or in-checkpoint MTP drafting (supported on `routes/hint8` verify-ready packs; on formats that cannot verify such as `routes/oq4e`, a valid `draft_model` folder opens cleanly without DFlash2 and reports the reason in the startup line, while broken or unreadable draft folders still refuse naming the path). Relative `draft_model` paths are resolved lexically against `model_dir` (through a symlinked model directory, `../` refers to the sibling beside the symlink, not its target):
 
 ```bash
-MLX_SERVE_QWEN4_DFLASH2_PATH=/path/to/Qwen4-35B-A3B-Dflash2 \
-  MLX_SERVE_QWEN4_FALLBACK_DEBUG=warn \
-  qsrv --engine ./zig-out/lib/libqwen4.dylib --variant hint8 --model /path/to/Qwen4-35B-A3B-HINT4L
+qsrv --engine ./zig-out/lib/libqwen4.dylib --variant hint8 \
+  --model /path/to/Qwen4-35B-A3B-HINT4L \
+  --engine-options '{"draft_model":"/path/to/Qwen4-35B-A3B-Dflash2"}'
 
 MLX_SERVE_QWEN4_MTP_DEPTH=2 \
   qsrv --engine ./zig-out/lib/libqwen4.dylib --variant hint8 --model /path/to/Qwen4-35B-A3B-HINT4L

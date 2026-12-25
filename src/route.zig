@@ -69,8 +69,17 @@ pub const EngineOptions = struct {
     /// When `null`, the engine uses `DEFAULT_PREFILL_CHUNK` (`512`).
     prefill_chunk: ?u32 = null,
     /// Optional PLE storage mode (`"cached"` or `"resident"`).
-    /// When `null`, resolves via `ple_storage.resolvePleMode` (`.cached` on `hint8`, `.resident` on `oq4e`).
+    /// When `null`, resolves via `ple_storage.resolvePleMode` (`.cached` on `hint8`, `.resident` on `oq4e` and `rdna_gguf`).
     ple_mode: ?ple_storage.PleMode = null,
+    /// Optional DFlash2 draft model directory from `serve.engine_options.draft_model` / `--engine-options`.
+    /// Relative paths resolve against the model folder (`model_dir`). Empty string `""` or `null`
+    /// disables DFlash2. Owned by `allocator` when non-null; release with `deinit`.
+    draft_model: ?[]u8 = null,
+
+    pub fn deinit(self: *EngineOptions, allocator: Allocator) void {
+        if (self.draft_model) |dm| allocator.free(dm);
+        self.draft_model = null;
+    }
 };
 
 pub const ParseError = error{
@@ -79,6 +88,7 @@ pub const ParseError = error{
     InvalidRouteValue,
     InvalidPrefillChunkValue,
     InvalidPleModeValue,
+    InvalidDraftModelValue,
     OutOfMemory,
 };
 
@@ -96,8 +106,26 @@ pub fn resolvePrefillChunk(requested: ?u32, context_window: u32) u32 {
     return @min(raw, ctx);
 }
 
+/// Resolves an optional `draft_model` option string against `model_dir`.
+/// Empty/whitespace-only strings return `null` (no DFlash2). Absolute paths are normalized as-is;
+/// relative paths resolve against `model_dir` (never the recipe directory or CWD).
+pub fn resolveDraftModelPath(
+    allocator: Allocator,
+    model_dir: []const u8,
+    raw_draft_model: ?[]const u8,
+) Allocator.Error!?[]u8 {
+    const raw = raw_draft_model orelse return null;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    if (std.fs.path.isAbsolute(trimmed)) {
+        return try std.fs.path.resolve(allocator, &.{trimmed});
+    }
+    return try std.fs.path.resolve(allocator, &.{ model_dir, trimmed });
+}
+
 /// Parses `Open.options_json` strictly (fail-closed on malformed JSON, non-object JSON,
-/// unknown keys, invalid `"route"` values, or non-positive/non-integer `"prefill_chunk"`).
+/// unknown keys, invalid `"route"` values, non-positive/non-integer `"prefill_chunk"`, or
+/// non-string `"draft_model"`).
 /// When `bad_key_out` is provided, writes the offending key name into it on key/value errors.
 pub fn parseOptionsJsonDetailed(
     allocator: Allocator,
@@ -119,6 +147,7 @@ pub fn parseOptionsJsonDetailed(
     const obj = parsed.value.object;
 
     var opts: EngineOptions = .{};
+    errdefer opts.deinit(allocator);
     var it = obj.iterator();
     while (it.next()) |entry| {
         const k = entry.key_ptr.*;
@@ -150,6 +179,19 @@ pub fn parseOptionsJsonDetailed(
                 recordBadKey(k, bad_key_out, bad_key_len_out);
                 return error.InvalidPleModeValue;
             };
+        } else if (std.mem.eql(u8, k, "draft_model")) {
+            if (v != .string) {
+                recordBadKey(k, bad_key_out, bad_key_len_out);
+                return error.InvalidDraftModelValue;
+            }
+            if (opts.draft_model) |old| {
+                allocator.free(old);
+                opts.draft_model = null;
+            }
+            const dm_trim = std.mem.trim(u8, v.string, " \t\r\n");
+            if (dm_trim.len > 0) {
+                opts.draft_model = try allocator.dupe(u8, dm_trim);
+            }
         } else {
             recordBadKey(k, bad_key_out, bad_key_len_out);
             return error.UnknownOptionKey;
@@ -254,8 +296,42 @@ test "route: parseOptionsJson fails closed on unknown keys, bad types, bad value
     try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJson(testing.allocator, "{\"prefill_chunk\":\"8192\"}"));
     try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJson(testing.allocator, "{\"prefill_chunk\":8192.5}"));
     try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJson(testing.allocator, "{\"prefill_chunk\":true}"));
+    try testing.expectError(error.InvalidDraftModelValue, parseOptionsJsonDetailed(testing.allocator, "{\"draft_model\":123}", &bad_key, &bad_len));
+    try testing.expectEqualStrings("draft_model", bad_key[0..bad_len]);
+    try testing.expectError(error.InvalidDraftModelValue, parseOptionsJsonDetailed(testing.allocator, "{\"draft_model\":true}", &bad_key, &bad_len));
+    try testing.expectEqualStrings("draft_model", bad_key[0..bad_len]);
+    try testing.expectError(error.InvalidDraftModelValue, parseOptionsJsonDetailed(testing.allocator, "{\"draft_model\":null}", &bad_key, &bad_len));
+    try testing.expectEqualStrings("draft_model", bad_key[0..bad_len]);
+    try testing.expectError(error.InvalidDraftModelValue, parseOptionsJson(testing.allocator, "{\"draft_model\":[]}"));
     try testing.expectError(error.InvalidOptionsJson, parseOptionsJson(testing.allocator, "[]"));
     try testing.expectError(error.InvalidOptionsJson, parseOptionsJson(testing.allocator, "{broken"));
+}
+
+test "route: draft_model parses string and empty string and resolves relative to model_dir" {
+    const testing = std.testing;
+
+    var empty_opt = try parseOptionsJson(testing.allocator, "{\"draft_model\":\"\"}");
+    defer empty_opt.deinit(testing.allocator);
+    try testing.expectEqual(@as(?[]u8, null), empty_opt.draft_model);
+
+    var ws_opt = try parseOptionsJson(testing.allocator, "{\"draft_model\":\"   \"}");
+    defer ws_opt.deinit(testing.allocator);
+    try testing.expectEqual(@as(?[]u8, null), ws_opt.draft_model);
+
+    var rel_opt = try parseOptionsJson(testing.allocator, "{\"route\":\"hint8\",\"prefill_chunk\":18432,\"draft_model\":\"../Qwen4-35B-A3B-Dflash2\"}");
+    defer rel_opt.deinit(testing.allocator);
+    try testing.expectEqualStrings("../Qwen4-35B-A3B-Dflash2", rel_opt.draft_model.?);
+
+    const resolved_rel = (try resolveDraftModelPath(testing.allocator, "/srv/models/Qwen4-35B-A3B-HINT4L", rel_opt.draft_model)).?;
+    defer testing.allocator.free(resolved_rel);
+    try testing.expectEqualStrings("/srv/models/Qwen4-35B-A3B-Dflash2", resolved_rel);
+
+    const resolved_abs = (try resolveDraftModelPath(testing.allocator, "/srv/models/Qwen4-35B-A3B-HINT4L", "/opt/drafters/df2")).?;
+    defer testing.allocator.free(resolved_abs);
+    try testing.expectEqualStrings("/opt/drafters/df2", resolved_abs);
+
+    try testing.expectEqual(@as(?[]u8, null), try resolveDraftModelPath(testing.allocator, "/srv/models/Qwen4-35B-A3B-HINT4L", ""));
+    try testing.expectEqual(@as(?[]u8, null), try resolveDraftModelPath(testing.allocator, "/srv/models/Qwen4-35B-A3B-HINT4L", null));
 }
 
 test "route: resolveRoute enforces auto selection and fail-closed cross-route mismatch refusal" {
