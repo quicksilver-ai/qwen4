@@ -3689,14 +3689,7 @@ fn encodeMoeM1Impl(
             });
             const sg_sig_bf16 = try scratch.allocTensor(&.{1}, .bfloat16);
             const sh_gated = try scratch.allocTensor(&.{ 1, h }, .bfloat16);
-            if (stock_routing) {
-                try qs.ops.sigmoid(dev, pcache, enc, r_sg, sg_sig_bf16, .mlx);
-            } else {
-                const sg_sig_f32 = try scratch.allocTensor(&.{1}, .float32);
-                try qs.ops.sigmoid(dev, pcache, enc, r_sg, sg_sig_f32, .fast_lossless);
-                enc.memoryBarrierBuffers();
-                try qs.ops.cast(dev, pcache, enc, sg_sig_f32, sg_sig_bf16);
-            }
+            try qs.ops.sigmoid(dev, pcache, enc, r_sg, sg_sig_bf16, if (stock_routing) .mlx else .fast_lossless);
             enc.memoryBarrierBuffers();
             try qs.ops.elemwiseBroadcast(dev, pcache, enc, sh_down, try viewAs(sg_sig_bf16, &.{ 1, 1 }, .bfloat16), sh_gated, .mul);
             enc.memoryBarrierBuffers();
