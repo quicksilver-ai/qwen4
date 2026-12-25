@@ -625,6 +625,18 @@ pub fn build(b: *std.Build) void {
     run_gdn_prep_parity.setCwd(b.path("."));
     gpu_gdn_prep_parity_step.dependOn(&run_gdn_prep_parity.step);
 
+    const prompt_logits_parity_test = b.addTest(.{
+        .name = "qwen4-gpu-prompt-logits-parity-test",
+        .root_module = gpu_parity_test.root_module,
+        .filters = &.{"executePrefillAllLogits"},
+    });
+    const gpu_prompt_logits_compile_step = b.step("gpu-prompt-logits-compile", "Compile focused executePrefillAllLogits GPU parity test binary");
+    gpu_prompt_logits_compile_step.dependOn(&b.addInstallArtifact(prompt_logits_parity_test, .{}).step);
+    const gpu_prompt_logits_parity_step = b.step("gpu-prompt-logits-parity", "Run focused executePrefillAllLogits GPU parity test");
+    const run_prompt_logits_parity = b.addRunArtifact(prompt_logits_parity_test);
+    run_prompt_logits_parity.setCwd(b.path("."));
+    gpu_prompt_logits_parity_step.dependOn(&run_prompt_logits_parity.step);
+
     // ── Standalone Paired ABBA Microbenchmark: QsaPoolKPrepCore vs 6-op chain ─
     const pool_k_bench_exe = b.addExecutable(.{
         .name = "qwen4-pool-k-prep-bench",
