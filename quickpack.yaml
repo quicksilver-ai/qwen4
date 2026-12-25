@@ -6,19 +6,7 @@ package:
   language: zig
   description: "Standalone Quicksilver Qwen4 (35B-A3B / Qwen4-MoE) qs_engine_v1 runner: HINT8 (INT8 NAX) and oq4e (BF16 affine) routes"
 
-toolchain:
-  quicksilver: main
-  repo: https://github.com/quicksilver-ai/quicksilver
-
 entrypoints:
-  default:
-    library: zig-out/lib/libqwen4.dylib
-    symbol: qs_engine_v1
-    build: zig build -Doptimize=ReleaseFast
-  macos-arm64:
-    library: zig-out/lib/libqwen4.dylib
-    symbol: qs_engine_v1
-    build: zig build -Doptimize=ReleaseFast
   metal:
     library: zig-out/lib/libqwen4.dylib
     symbol: qs_engine_v1
