@@ -372,6 +372,7 @@ pub const HcScratch = struct {
     // Composable `turbonax_hc` fused scratch (non-null on HINT8 HC=4, H=2048, LR=256).
     down_part_f32: ?qs.Tensor = null, // [M_dec, 4, 256] f32
     inj_part_f32: ?qs.Tensor = null, // [M_dec, 4, 4] f32
+    affine_parts_f32: ?qs.Tensor = null, // [M_dec, 4, 260] f32 (affine Q8-G64 decode L1/L2)
     inv_rms_f32: ?qs.Tensor = null, // [M, 4] f32 (prefill)
     down_part_f16: ?qs.Tensor = null, // [4, M, 256] f16 (prefill)
     inj_part_pf_f32: ?qs.Tensor = null, // [4, M, 4] f32 (prefill)
@@ -578,6 +579,52 @@ pub fn encodeHcReadFused(
     const m_u32: u32 = @intCast(h_stream.shape[0]);
     const hc_cnt: u32 = @intCast(h_stream.shape[1]);
     const h_dim: u32 = @intCast(h_stream.shape[2]);
+
+    // Affine Q8-G64 2-launch fused decode path (`routes/oq4e`, 1 <= M <= 16):
+    // bit-exact match to Stock MLX 0.33.0 / oMLX 2-launch HC kernels.
+    const affine_q8_ok = hc_cnt == 4 and h_dim == 2048 and
+        model_weights.isAffineQ8G64(hc.down) and model_weights.isAffineQ8G64(hc.up) and
+        (inj_out == null or (hc.inject != null and model_weights.isAffineQ8G64(hc.inject.?)));
+    if (affine_q8_ok and m_u32 >= 1 and m_u32 <= turbonax_hc.graphs.AFFINE_Q8G64_MAX_M and
+        sc.n4 != null and sc.affine_parts_f32 != null)
+    {
+        const mi: i32 = @intCast(m_u32);
+        const n4_v = try viewAs(sc.n4.?, &.{ mi, 4, 2048 }, .bfloat16);
+        const parts_v = try viewAs(sc.affine_parts_f32.?, &.{ mi, 4, turbonax_hc.graphs.AFFINE_Q8G64_PARTS_COLS }, .float32);
+        const norm_w = hc.hc_norm_raw orelse hc.hc_norm;
+        const norm_add: f32 = if (hc.hc_norm_raw != null) 1.0 else 0.0;
+        _ = try turbonax_hc.encodeHcAffineQ8G64L1(dev, cache, enc, .{
+            .h_in = h_stream,
+            .norm_w = norm_w,
+            .down_w = hc.down.affine.w_q,
+            .down_s = hc.down.affine.scales,
+            .down_b = hc.down.affine.biases,
+            .inject_w = if (inj_out != null) hc.inject.?.affine.w_q else null,
+            .inject_s = if (inj_out != null) hc.inject.?.affine.scales else null,
+            .inject_b = if (inj_out != null) hc.inject.?.affine.biases else null,
+            .prev_out = if (deferred) |d| d.prev_out else null,
+            .prev_inj = if (deferred) |d| d.prev_inj else null,
+            .h_next = if (deferred) |d| d.h_next else null,
+            .xn = n4_v,
+            .parts = parts_v,
+            .eps = eps,
+            .norm_add = norm_add,
+        });
+        enc.memoryBarrierBuffers();
+        _ = try turbonax_hc.encodeHcAffineQ8G64L2(dev, cache, enc, .{
+            .xn = n4_v,
+            .parts = parts_v,
+            .up_w = hc.up.affine.w_q,
+            .up_s = hc.up.affine.scales,
+            .up_b = hc.up.affine.biases,
+            .mixed = mixed_out,
+            .inj = inj_out,
+            .inv_hc = 1.0, // `loadHcBlock` already scaled down/inject by 1/HC
+        });
+        enc.memoryBarrierBuffers();
+        return false;
+    }
+
     const eps_ok = @as(u32, @bitCast(eps)) == turbonax_hc.graphs.SUPPORTED_EPS_BITS;
     const weights_ok = hc_cnt == 4 and h_dim == 2048 and eps_ok and
         hc.down == .hint8 and hc.up == .hint8 and
@@ -1174,6 +1221,7 @@ pub const StepScratchPlan = struct {
     hc_add4: usize,
     hc_down_part_f32: usize,
     hc_inj_part_f32: usize,
+    hc_affine_parts_f32: usize,
     hc_inv_rms_f32: usize,
     hc_down_part_f16: usize,
     hc_inj_part_pf_f32: usize,
@@ -1408,6 +1456,7 @@ pub const StepScratchPlan = struct {
                 .lin_scratch_lr = lin_lr,
                 .down_part_f32 = slots[self.hc_down_part_f32],
                 .inj_part_f32 = slots[self.hc_inj_part_f32],
+                .affine_parts_f32 = slots[self.hc_affine_parts_f32],
                 .inv_rms_f32 = slots[self.hc_inv_rms_f32],
                 .down_part_f16 = slots[self.hc_down_part_f16],
                 .inj_part_pf_f32 = slots[self.hc_inj_part_pf_f32],
@@ -1630,6 +1679,10 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const need_legacy_hc = !fast_hc or final_mixer_needs_legacy_hc;
     const has_tnx_hc_dec = has_tnx_hc and (spec.tokens_in_step <= HC_DEC_MAX_M or spec.emit_logits);
     const has_tnx_hc_pre = has_tnx_hc and spec.tokens_in_step > HC_DEC_MAX_M;
+    const has_affine_hc_dec = spec.active_route == .oq4e and
+        spec.cfg.hc_count == 4 and spec.cfg.hidden_size == 2048 and spec.cfg.hc_lowrank == 256 and
+        (spec.tokens_in_step <= turbonax_hc.graphs.AFFINE_Q8G64_MAX_M or spec.emit_logits);
+    const hc_affine_m_dec: i32 = if (spec.tokens_in_step <= turbonax_hc.graphs.AFFINE_Q8G64_MAX_M) m else 1;
     const hc_m_dec: i32 = if (spec.tokens_in_step <= HC_DEC_MAX_M)
         @intCast(@min(spec.tokens_in_step, turbonax_hc.graphs.SUPPORTED_L2_MAX_BM))
     else
@@ -1733,6 +1786,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const hc_add4 = plan.addInPhase("hc_add4", &.{ m, hc, h }, .bfloat16, need_legacy_hc, PHASE_HC) catch unreachable;
     const hc_down_part_f32 = plan.addInPhase("hc_down_part_f32", &.{ hc_m_dec, 4, 256 }, .float32, has_tnx_hc_dec, PHASE_HC) catch unreachable;
     const hc_inj_part_f32 = plan.addInPhase("hc_inj_part_f32", &.{ hc_m_dec, 4, 4 }, .float32, has_tnx_hc_dec, PHASE_HC) catch unreachable;
+    const hc_affine_parts_f32 = plan.addInPhase("hc_affine_parts_f32", &.{ hc_affine_m_dec, 4, turbonax_hc.graphs.AFFINE_Q8G64_PARTS_COLS }, .float32, has_affine_hc_dec, PHASE_HC) catch unreachable;
     const hc_inv_rms_f32 = plan.addInPhase("hc_inv_rms_f32", &.{ m, 4 }, .float32, has_tnx_hc_pre, PHASE_HC) catch unreachable;
     const hc_down_part_f16 = plan.addInPhase("hc_down_part_f16", &.{ 4, m, 256 }, .float16, has_tnx_hc_pre, PHASE_HC) catch unreachable;
     const hc_inj_part_pf_f32 = plan.addInPhase("hc_inj_part_pf_f32", &.{ 4, m, 4 }, .float32, has_tnx_hc_pre, PHASE_HC) catch unreachable;
@@ -1965,6 +2019,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .hc_add4 = hc_add4,
         .hc_down_part_f32 = hc_down_part_f32,
         .hc_inj_part_f32 = hc_inj_part_f32,
+        .hc_affine_parts_f32 = hc_affine_parts_f32,
         .hc_inv_rms_f32 = hc_inv_rms_f32,
         .hc_down_part_f16 = hc_down_part_f16,
         .hc_inj_part_pf_f32 = hc_inj_part_pf_f32,
@@ -6672,6 +6727,7 @@ pub fn encodeForwardStepIntoEncoder(
                 },
                 .down_part_f32 = hc_sc.down_part_f32,
                 .inj_part_f32 = hc_sc.inj_part_f32,
+                .affine_parts_f32 = hc_sc.affine_parts_f32,
             };
             lin_final = .{
                 .rot_bf16 = if (lin_sc_h.rot_bf16) |t| try viewAs(t, &.{ 1, h }, .bfloat16) else null,

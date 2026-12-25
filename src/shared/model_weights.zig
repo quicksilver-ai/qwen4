@@ -46,8 +46,19 @@ pub const LinearTensor = union(enum) {
     affine: AffineLinear,
 };
 
+pub fn isAffineQ8G64(lin: LinearTensor) bool {
+    return switch (lin) {
+        .affine => |af| af.bits == 8 and af.group_size == 64,
+        else => false,
+    };
+}
+
 pub const HcTensorBlock = struct {
     hc_norm: qs.Tensor,
+    /// Unshifted raw delta `hc_norm` weight (`[8192]` BF16, before `+1.0` mutation) when loaded from a
+    /// `.delta` affine Q8-G64 checkpoint so `encodeHcAffineQ8G64L1` computes `1.0f + float(w)` in FP32
+    /// matching Stock MLX 0.33.0 bit-for-bit without changing `hc_norm` for prefill.
+    hc_norm_raw: ?qs.Tensor = null,
     down: LinearTensor,
     up: LinearTensor,
     inject: ?LinearTensor = null,
@@ -1456,8 +1467,25 @@ fn loadHcBlock(
         else => null,
     } else null;
 
+    var hc_norm_raw: ?qs.Tensor = null;
+    if (cfg.hc_count == 4 and cfg.hidden_size == 2048 and cfg.hc_lowrank == 256 and
+        cfg.norm_convention == .delta and isAffineQ8G64(down) and isAffineQ8G64(up) and
+        (inject == null or isAffineQ8G64(inject.?)))
+    {
+        var raw_cnt: u32 = 0;
+        hc_norm_raw = try loadNormBf16(
+            sink,
+            idx,
+            std.fmt.bufPrint(&nb, "{s}.hc_norm.weight", .{base}) catch return error.MissingRequiredWeight,
+            false,
+            &raw_cnt,
+            bytes_out,
+        );
+    }
+
     return .{
         .hc_norm = norm,
+        .hc_norm_raw = hc_norm_raw,
         .down = down,
         .up = up,
         .inject = inject,

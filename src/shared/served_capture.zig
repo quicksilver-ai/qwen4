@@ -378,6 +378,13 @@ fn allocQ4G64Linear(arena: *qs.Arena, out_dim: i32, in_dim: i32) !model_weights.
     return .{ .q4_g64 = .{ .w_q = wq, .scales = sc, .biases = bi } };
 }
 
+fn allocAffineQ8G64Linear(arena: *qs.Arena, out_dim: i32, in_dim: i32) !model_weights.LinearTensor {
+    const wq = try arena.allocTensor(&.{ out_dim, @divExact(in_dim, 4) }, .uint32);
+    const sc = try arena.allocTensor(&.{ out_dim, @divExact(in_dim, 64) }, .bfloat16);
+    const bi = try arena.allocTensor(&.{ out_dim, @divExact(in_dim, 64) }, .bfloat16);
+    return .{ .affine = .{ .w_q = wq, .scales = sc, .biases = bi, .bits = 8, .group_size = 64 } };
+}
+
 fn makeConfig(ple_k4: bool) config.Config {
     return .{
         .vocab_size = 248320,
@@ -461,6 +468,15 @@ fn buildSyntheticWeights(
     const makeHc = struct {
         fn f(a: *qs.Arena, r: route.ActiveRoute, joined: bool, with_inj: bool) !model_weights.HcTensorBlock {
             const norm = try a.allocTensor(&.{ 4, 2048 }, .bfloat16);
+            if (r == .oq4e) {
+                return .{
+                    .hc_norm = norm,
+                    .hc_norm_raw = norm,
+                    .down = try allocAffineQ8G64Linear(a, 256, 8192),
+                    .up = try allocAffineQ8G64Linear(a, 8192, 256),
+                    .inject = if (with_inj) try allocAffineQ8G64Linear(a, 4, 8192) else null,
+                };
+            }
             return .{
                 .hc_norm = norm,
                 .down = try makeLin(a, r, 256, 8192),
@@ -2137,7 +2153,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
     }
 
     // 5. Capture & warm EVERY served `turbonax_nax_bf16` bundle (Q8-G64, Q8-G128, Q6-G64, Q4-G32
-    //    affine matmul + KGDAG embed_gather + splitk_accum) so `routes/oq4e` runs with `rt_jit == 0`.
+    //    affine matmul + KGDAG embed_gather + splitk_accum) AND all 18 affine Q8-G64 2-launch HC
+    //    bundles so `routes/oq4e` runs with `rt_jit == 0` across every decode/verify width M=1..16.
     if (filter_route == null or filter_route.? == .oq4e) {
         for (turbonax_nax_bf16.allServedBundles()) |bundle| {
             _ = ctx.pipelines.getOrCompileBundle(ctx.dev, bundle) catch |err| {
@@ -2145,6 +2162,61 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 return err;
             };
         }
+        var hc_arena = try ctx.createArena(16 * 1024 * 1024);
+        defer hc_arena.deinit();
+        const hc_h = try hc_arena.allocTensor(&.{ 1, 4, 2048 }, .bfloat16);
+        const hc_hn = try hc_arena.allocTensor(&.{ 1, 4, 2048 }, .bfloat16);
+        const hc_xn = try hc_arena.allocTensor(&.{ 1, 4, 2048 }, .bfloat16);
+        const hc_nw = try hc_arena.allocTensor(&.{ 4, 2048 }, .bfloat16);
+        const hc_po = try hc_arena.allocTensor(&.{ 1, 2048 }, .bfloat16);
+        const hc_pi = try hc_arena.allocTensor(&.{ 1, 4 }, .bfloat16);
+        const hc_parts = try hc_arena.allocTensor(&.{ 1, 4, turbonax_hc.graphs.AFFINE_Q8G64_PARTS_COLS }, .float32);
+        const hc_mix = try hc_arena.allocTensor(&.{ 1, 2048 }, .bfloat16);
+        const hc_ij = try hc_arena.allocTensor(&.{ 1, 4 }, .bfloat16);
+        const hc_down = try allocAffineQ8G64Linear(&hc_arena, 256, 8192);
+        const hc_up = try allocAffineQ8G64Linear(&hc_arena, 8192, 256);
+        const hc_inj = try allocAffineQ8G64Linear(&hc_arena, 4, 8192);
+        var hc_cb = try ctx.beginCommandBuffer(false);
+        defer hc_cb.release();
+        var hc_enc = try hc_cb.beginComputeConcurrent();
+        for ([_]bool{ false, true }) |with_wr| {
+            for ([_]bool{ false, true }) |with_ij| {
+                for ([_]u32{ 1, 2, 4 }) |rps| {
+                    _ = try turbonax_hc.encodeHcAffineQ8G64L1(ctx.dev, &ctx.pipelines, &hc_enc, .{
+                        .h_in = hc_h,
+                        .norm_w = hc_nw,
+                        .down_w = hc_down.affine.w_q,
+                        .down_s = hc_down.affine.scales,
+                        .down_b = hc_down.affine.biases,
+                        .inject_w = if (with_ij) hc_inj.affine.w_q else null,
+                        .inject_s = if (with_ij) hc_inj.affine.scales else null,
+                        .inject_b = if (with_ij) hc_inj.affine.biases else null,
+                        .prev_out = if (with_wr) hc_po else null,
+                        .prev_inj = if (with_wr) hc_pi else null,
+                        .h_next = if (with_wr) hc_hn else null,
+                        .xn = hc_xn,
+                        .parts = hc_parts,
+                        .rps_override = rps,
+                    });
+                }
+            }
+        }
+        for ([_]bool{ false, true }) |with_ij| {
+            for ([_]u32{ 32, 64, 128 }) |no| {
+                _ = try turbonax_hc.encodeHcAffineQ8G64L2(ctx.dev, &ctx.pipelines, &hc_enc, .{
+                    .xn = hc_xn,
+                    .parts = hc_parts,
+                    .up_w = hc_up.affine.w_q,
+                    .up_s = hc_up.affine.scales,
+                    .up_b = hc_up.affine.biases,
+                    .mixed = hc_mix,
+                    .inj = if (with_ij) hc_ij else null,
+                    .no_override = no,
+                });
+            }
+        }
+        hc_enc.end();
+        _ = try hc_cb.commitAndWait();
     }
 }
 
