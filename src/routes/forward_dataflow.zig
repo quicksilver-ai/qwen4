@@ -383,6 +383,7 @@ pub const HcScratch = struct {
     down_part_f32: ?qs.Tensor = null, // [M_dec, 4, 256] f32
     inj_part_f32: ?qs.Tensor = null, // [M_dec, 4, 4] f32
     affine_parts_f32: ?qs.Tensor = null, // [M_dec, 4, 260] f32 (affine Q8-G64 decode L1/L2)
+    sigtab_bf16: ?qs.Tensor = null, // [65536] bf16 (affine Q8-G64 prefill Norm+UpMix)
     inv_rms_f32: ?qs.Tensor = null, // [M, 4] f32 (prefill)
     down_part_f16: ?qs.Tensor = null, // [4, M, 256] f16 (prefill)
     inj_part_pf_f32: ?qs.Tensor = null, // [4, M, 4] f32 (prefill)
@@ -845,6 +846,55 @@ pub fn encodeHcReadFused(
         return;
     }
 
+    // Affine Q8-G64 4-launch fused prefill path (`routes/oq4e`, M > 16):
+    //   1. `encodeHcAffineQ8G64PrefillNorm` (optional deferred write + per-stream BF16 RMSNorm + optional inline Q8-G64 inject)
+    //   2. `linear_dispatch.encodeLinear(down)` (`[M, 8192] x [256, 8192]^T -> [M, 256]`)
+    //   3. `elemwiseBf16(.silu_mul)` (`silu(down) * ones_lr -> [M, 256]`)
+    //   4. `encodeHcAffineQ8G64PrefillUpMix` (NAX affine Q8-G64 up + `sigtab` + `* xn` + 4-stream BF16 mean -> `[M, 2048]`)
+    // Drops 9 unfused launches and avoids materializing `[M, 8192]` `n4_unit`, `up`, `mix`, `prod`, and `add4`.
+    if (affine_q8_ok and m_u32 > turbonax_hc.graphs.AFFINE_Q8G64_MAX_M and
+        sc.n4 != null and sc.down != null and sc.act != null and sc.ones_lr != null and sc.sigtab_bf16 != null)
+    {
+        const mi: i32 = @intCast(m_u32);
+        const n4_v = try viewAs(sc.n4.?, &.{ mi, 4, 2048 }, .bfloat16);
+        const n_flat = try viewAs(sc.n4.?, &.{ mi, 8192 }, .bfloat16);
+        const down_v = try viewAs(sc.down.?, &.{ mi, 256 }, .bfloat16);
+        const act_v = try viewAs(sc.act.?, &.{ mi, 256 }, .bfloat16);
+        const ones_v = try viewAs(sc.ones_lr.?, &.{ mi, 256 }, .bfloat16);
+        const sigtab = sc.sigtab_bf16.?;
+        _ = try turbonax_hc.encodeHcAffineQ8G64PrefillNorm(dev, cache, enc, .{
+            .h_in = h_stream,
+            .norm_w = hc.hc_norm,
+            .inject_w = if (inj_out != null) hc.inject.?.affine.w_q else null,
+            .inject_s = if (inj_out != null) hc.inject.?.affine.scales else null,
+            .inject_b = if (inj_out != null) hc.inject.?.affine.biases else null,
+            .sigtab = if (inj_out != null) sigtab else null,
+            .prev_out = if (deferred) |d| d.prev_out else null,
+            .prev_inj = if (deferred) |d| d.prev_inj else null,
+            .xn = n4_v,
+            .h_next = if (deferred) |d| d.h_next else null,
+            .inj = inj_out,
+            .eps = eps,
+        });
+        enc.memoryBarrierBuffers();
+        var n_cache: linear_dispatch.ActCache = .{};
+        try linear_dispatch.encodeLinear(dev, cache, enc, n_flat, hc.down, down_v, &n_cache, sc.lin_scratch_kh);
+        enc.memoryBarrierBuffers();
+        try qs.ops.elemwiseBf16(dev, cache, enc, down_v, ones_v, act_v, .silu_mul);
+        enc.memoryBarrierBuffers();
+        _ = try turbonax_hc.encodeHcAffineQ8G64PrefillUpMix(dev, cache, enc, .{
+            .act = act_v,
+            .up_w = hc.up.affine.w_q,
+            .up_s = hc.up.affine.scales,
+            .up_b = hc.up.affine.biases,
+            .xn = n4_v,
+            .sigtab = sigtab,
+            .mixed = mixed_out,
+        });
+        enc.memoryBarrierBuffers();
+        return;
+    }
+
     const eps_ok = @as(u32, @bitCast(eps)) == turbonax_hc.graphs.SUPPORTED_EPS_BITS;
     const weights_ok = hc_cnt == 4 and h_dim == 2048 and eps_ok and
         hc.down == .hint8 and hc.up == .hint8 and
@@ -982,6 +1032,7 @@ pub const FastWeightCaps = struct {
     transient_hint4l_unpack: bool = false,
     nax_qsa: bool = false,
     affine_embed: bool = false,
+    affine_q8_hc: bool = false,
     ple_scale: bool = false,
     /// MTP head has non-HINT8 HC weights (e.g. BF16/Q4-G64), requiring `mtp_ones_lr`/`mtp_two_s`.
     mtp_legacy_hc: bool = false,
@@ -1014,6 +1065,9 @@ pub const FastWeightCaps = struct {
             .transient_hint4l_unpack = false,
             .nax_qsa = supports_nax,
             .affine_embed = weights.embed_tokens == .affine,
+            .affine_q8_hc = weights.layers.len > 0 and weights.sigtab_bf16 != null and
+                model_weights.isAffineQ8G64(weights.final_mixer.down) and
+                model_weights.isAffineQ8G64(weights.final_mixer.up),
             .ple_scale = weights.ple_scale != null,
             .mtp_legacy_hc = if (weights.mtp) |mw_mtp|
                 (mw_mtp.hc_attn.down != .hint8 or mw_mtp.hc_attn.up != .hint8 or
@@ -1028,6 +1082,14 @@ pub const FastWeightCaps = struct {
                 lw.hc_mlp.down == .hint8 and lw.hc_mlp.up == .hint8 and
                 lw.hc_mlp.inject_t != null and lw.hc_mlp.up_jhs_q != null and lw.hc_mlp.up_jhs_s != null;
             if (!hc_ok) caps.joined_hc = false;
+
+            const affine_hc_ok = model_weights.isAffineQ8G64(lw.hc_attn.down) and
+                model_weights.isAffineQ8G64(lw.hc_attn.up) and
+                (lw.hc_attn.inject != null and model_weights.isAffineQ8G64(lw.hc_attn.inject.?)) and
+                model_weights.isAffineQ8G64(lw.hc_mlp.down) and
+                model_weights.isAffineQ8G64(lw.hc_mlp.up) and
+                (lw.hc_mlp.inject != null and model_weights.isAffineQ8G64(lw.hc_mlp.inject.?));
+            if (!affine_hc_ok) caps.affine_q8_hc = false;
 
             switch (lw.attn) {
                 .linear => |g| {
@@ -2114,12 +2176,16 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     // `final_mixer` at `emit_logits` with `regime != .prefill` and `m > HC_DEC_MAX_M`
     // has `deferred != null` and `inj_out == null`, which falls back to `encodeHcWrite + encodeHcRead`.
     const final_mixer_needs_legacy_hc = spec.emit_logits and spec.regime != .prefill and spec.tokens_in_step > HC_DEC_MAX_M;
-    const need_legacy_hc = !fast_hc or final_mixer_needs_legacy_hc;
+    const has_affine_hc_geom = spec.active_route == .oq4e and
+        spec.cfg.hc_count == 4 and spec.cfg.hidden_size == 2048 and spec.cfg.hc_lowrank == 256;
+    const fast_affine_hc = has_affine_hc_geom and spec.fast_caps.affine_q8_hc;
+    const need_legacy_hc = (!fast_hc and !fast_affine_hc) or (fast_hc and final_mixer_needs_legacy_hc);
     const has_tnx_hc_dec = has_tnx_hc and (spec.tokens_in_step <= HC_DEC_MAX_M or spec.emit_logits);
     const has_tnx_hc_pre = has_tnx_hc and spec.tokens_in_step > HC_DEC_MAX_M;
-    const has_affine_hc_dec = spec.active_route == .oq4e and
-        spec.cfg.hc_count == 4 and spec.cfg.hidden_size == 2048 and spec.cfg.hc_lowrank == 256 and
+    const has_affine_hc_dec = has_affine_hc_geom and
         (spec.tokens_in_step <= turbonax_hc.graphs.AFFINE_Q8G64_MAX_M or spec.emit_logits);
+    const has_affine_hc_pre = has_affine_hc_geom and
+        spec.tokens_in_step > turbonax_hc.graphs.AFFINE_Q8G64_MAX_M;
     const hc_affine_m_dec: i32 = if (spec.tokens_in_step <= turbonax_hc.graphs.AFFINE_Q8G64_MAX_M) m else 1;
     const hc_m_dec: i32 = if (spec.tokens_in_step <= HC_DEC_MAX_M)
         @intCast(@min(spec.tokens_in_step, turbonax_hc.graphs.SUPPORTED_L2_MAX_BM))
@@ -2176,7 +2242,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const br_out = plan.addInPhase("br_out", &.{ m, h }, .bfloat16, true, PHASE_PERSISTENT) catch unreachable;
     const lin_h_rot_rows: i32 = if (need_lin_rot) m else lm_rows;
     const lin_h = addLinearScratchInPhase(&plan, m, h, lin_h_rot_rows, need_lin_rot or spec.emit_logits, true, PHASE_PERSISTENT);
-    const hc_ones_lr = plan.addInPhase("ones_lr", &.{ m, lr }, .bfloat16, need_legacy_hc, PHASE_PERSISTENT) catch unreachable;
+    const hc_ones_lr = plan.addInPhase("ones_lr", &.{ m, lr }, .bfloat16, need_legacy_hc or has_affine_hc_pre, PHASE_PERSISTENT) catch unreachable;
     const hc_two_s = plan.addInPhase("two_s", &.{1}, .bfloat16, need_legacy_hc, PHASE_PERSISTENT) catch unreachable;
     const qsa_pos_i32 = plan.addInPhase("qsa_pos_i32", &.{1}, .int32, has_tnx_qsa, PHASE_PERSISTENT) catch unreachable;
     const attn_rope_angles = plan.addInPhase("attn_rope_angles", &.{ m, 64 }, .float32, has_attn_rope_angles, PHASE_PERSISTENT) catch unreachable;
@@ -2213,11 +2279,11 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     // ── PHASE_HC (1): Hyper-Connection read/write between sub-layers ──
     const lin_kh = addLinearScratchInPhase(&plan, m, kh, lin_h_rot_rows, need_legacy_hc and (need_lin_rot or spec.emit_logits), need_legacy_hc, PHASE_HC);
     const lin_lr = addLinearScratchInPhase(&plan, m, lr, lin_h_rot_rows, need_legacy_hc and (need_lin_rot or spec.emit_logits), need_legacy_hc, PHASE_HC);
-    const hc_n4_rows: i32 = if (need_legacy_hc) m else hc_m_dec;
+    const hc_n4_rows: i32 = if (need_legacy_hc or has_affine_hc_pre) m else if (has_affine_hc_dec) hc_affine_m_dec else hc_m_dec;
     const hc_n4_unit = plan.addInPhase("hc_n4_unit", &.{ m, hc, h }, .bfloat16, need_legacy_hc, PHASE_HC) catch unreachable;
-    const hc_n4 = plan.addInPhase("hc_n4", &.{ hc_n4_rows, hc, h }, .bfloat16, need_legacy_hc or has_tnx_hc_dec, PHASE_HC) catch unreachable;
-    const hc_down = plan.addInPhase("hc_down", &.{ m, lr }, .bfloat16, need_legacy_hc, PHASE_HC) catch unreachable;
-    const hc_act = plan.addInPhase("hc_act", &.{ m, lr }, .bfloat16, need_legacy_hc, PHASE_HC) catch unreachable;
+    const hc_n4 = plan.addInPhase("hc_n4", &.{ hc_n4_rows, hc, h }, .bfloat16, need_legacy_hc or has_tnx_hc_dec or has_affine_hc_dec or has_affine_hc_pre, PHASE_HC) catch unreachable;
+    const hc_down = plan.addInPhase("hc_down", &.{ m, lr }, .bfloat16, need_legacy_hc or has_affine_hc_pre, PHASE_HC) catch unreachable;
+    const hc_act = plan.addInPhase("hc_act", &.{ m, lr }, .bfloat16, need_legacy_hc or has_affine_hc_pre, PHASE_HC) catch unreachable;
     const hc_up = plan.addInPhase("hc_up", &.{ m, kh }, .bfloat16, need_legacy_hc, PHASE_HC) catch unreachable;
     const hc_mix = plan.addInPhase("hc_mix", &.{ m, hc, h }, .bfloat16, need_legacy_hc, PHASE_HC) catch unreachable;
     const hc_prod = plan.addInPhase("hc_prod", &.{ m, hc, h }, .bfloat16, need_legacy_hc, PHASE_HC) catch unreachable;
@@ -4671,7 +4737,8 @@ pub fn encodeForwardStepIntoEncoder(
     const lin_sc_h = sc.lin_sc_h;
     const lin_sc_kh = sc.lin_sc_kh;
     const lin_sc_lr = sc.lin_sc_lr;
-    const hc_sc = sc.hc_sc;
+    var hc_sc = sc.hc_sc;
+    hc_sc.sigtab_bf16 = weights.sigtab_bf16;
 
     const gdn_qkv = sc.gdn_qkv;
     const gdn_z = sc.gdn_z;
@@ -7851,15 +7918,18 @@ pub fn encodeForwardStepIntoEncoder(
                     .rot_bf16 = if (lin_sc_kh.rot_bf16) |t| try viewAs(t, &.{ 1, kh }, .bfloat16) else null,
                     .quant_i8 = if (lin_sc_kh.quant_i8) |t| try viewAs(t, &.{ 1, kh }, .int8) else null,
                     .quant_s = if (lin_sc_kh.quant_s) |t| try viewAs(t, &.{ @max(@divTrunc(kh, 256), 1), 1 }, .float32) else null,
+                    .affine_splitk_scratch = lin_sc_kh.affine_splitk_scratch,
                 },
                 .lin_scratch_lr = .{
                     .rot_bf16 = if (lin_sc_lr.rot_bf16) |t| try viewAs(t, &.{ 1, lr }, .bfloat16) else null,
                     .quant_i8 = if (lin_sc_lr.quant_i8) |t| try viewAs(t, &.{ 1, lr }, .int8) else null,
                     .quant_s = if (lin_sc_lr.quant_s) |t| try viewAs(t, &.{ @max(@divTrunc(lr, 256), 1), 1 }, .float32) else null,
+                    .affine_splitk_scratch = lin_sc_lr.affine_splitk_scratch,
                 },
                 .down_part_f32 = hc_sc.down_part_f32,
                 .inj_part_f32 = hc_sc.inj_part_f32,
                 .affine_parts_f32 = hc_sc.affine_parts_f32,
+                .sigtab_bf16 = hc_sc.sigtab_bf16,
             };
             lin_final = .{
                 .rot_bf16 = if (lin_sc_h.rot_bf16) |t| try viewAs(t, &.{ 1, h }, .bfloat16) else null,

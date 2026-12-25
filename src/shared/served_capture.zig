@@ -2254,6 +2254,34 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 });
             }
         }
+        const hc_sigtab = try hc_arena.allocTensor(&.{65536}, .bfloat16);
+        const hc_act = try hc_arena.allocTensor(&.{ 1, 256 }, .bfloat16);
+        for ([_]bool{ false, true }) |with_wr| {
+            for ([_]bool{ false, true }) |with_ij| {
+                _ = try turbonax_hc.encodeHcAffineQ8G64PrefillNorm(ctx.dev, &ctx.pipelines, &hc_enc, .{
+                    .h_in = hc_h,
+                    .norm_w = hc_nw,
+                    .inject_w = if (with_ij) hc_inj.affine.w_q else null,
+                    .inject_s = if (with_ij) hc_inj.affine.scales else null,
+                    .inject_b = if (with_ij) hc_inj.affine.biases else null,
+                    .sigtab = if (with_ij) hc_sigtab else null,
+                    .prev_out = if (with_wr) hc_po else null,
+                    .prev_inj = if (with_wr) hc_pi else null,
+                    .xn = hc_xn,
+                    .h_next = if (with_wr) hc_hn else null,
+                    .inj = if (with_ij) hc_ij else null,
+                });
+            }
+        }
+        _ = try turbonax_hc.encodeHcAffineQ8G64PrefillUpMix(ctx.dev, &ctx.pipelines, &hc_enc, .{
+            .act = hc_act,
+            .up_w = hc_up.affine.w_q,
+            .up_s = hc_up.affine.scales,
+            .up_b = hc_up.affine.biases,
+            .xn = hc_xn,
+            .sigtab = hc_sigtab,
+            .mixed = hc_mix,
+        });
         hc_enc.end();
         _ = try hc_cb.commitAndWait();
 
