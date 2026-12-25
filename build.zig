@@ -440,6 +440,7 @@ pub fn build(b: *std.Build) void {
 
     const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
     gpu_compile_step.dependOn(&gpu_parity_test.step);
+    gpu_compile_step.dependOn(&oq4e_decode_test.step);
 
     // ── Standalone Paired ABBA Microbenchmark: QsaPoolKPrepCore vs 6-op chain ─
     const pool_k_bench_exe = b.addExecutable(.{
