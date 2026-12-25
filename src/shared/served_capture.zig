@@ -806,6 +806,11 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .out_sink = pf_sink,
             .num_pages = 4,
         });
+        enc.memoryBarrierBuffers();
+        _ = try qwen4_model.dispatch.encodeGpuWriteTouchPages(ctx.dev, &ctx.pipelines, &enc, .{
+            .dst_u32 = pf_src,
+            .num_pages = 4,
+        });
         // Capture the 5 fast MTP & DFlash2 speculative decoding `qwen4_model` graphs into the
         // ONE `qwen4_served.metallib` (`rt_jit == 0`):
         //   - `qwen4_quant_bf16_to_q4_g64`

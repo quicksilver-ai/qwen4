@@ -24,6 +24,7 @@ const qwen4_model = @import("qwen4_model");
 const config = @import("../config.zig");
 const route = @import("../route.zig");
 const ckpt = @import("checkpoint_loader.zig");
+const mw = @import("metal_weights.zig");
 const model_weights = @import("model_weights.zig");
 const linear_dispatch = @import("linear_dispatch.zig");
 const spec_tree = @import("spec_tree.zig");
@@ -463,6 +464,8 @@ pub fn loadWeightsWithSink(
                 const v_lin = try model_weights.loadLinearTensor(sink, idx, v_base, active_route, &loaded_tensors, &resident_bytes);
                 break :blk_kv (try model_weights.joinLinearPair(sink, k_lin, v_lin, &resident_bytes)) orelse return error.InvalidDimensions;
             }
+        else if (try model_weights.tryLoadJoinedLinearGroup(2, sink, idx, .{ k_base, v_base }, null, .{}, &loaded_tensors, &resident_bytes)) |grp|
+            grp.joined
         else blk_kv2: {
             const k_lin = try model_weights.loadLinearTensor(sink, idx, k_base, active_route, &loaded_tensors, &resident_bytes);
             const v_lin = try model_weights.loadLinearTensor(sink, idx, v_base, active_route, &loaded_tensors, &resident_bytes);
@@ -476,6 +479,8 @@ pub fn loadWeightsWithSink(
                 const q_lin = try model_weights.loadLinearTensor(sink, idx, q_base, active_route, &loaded_tensors, &resident_bytes);
                 break :blk_qkv (try model_weights.joinLinearPair(sink, q_lin, kv_proj, &resident_bytes)) orelse return error.InvalidDimensions;
             }
+        else if (try model_weights.tryLoadJoinedLinearGroup(3, sink, idx, .{ q_base, k_base, v_base }, null, .{}, &loaded_tensors, &resident_bytes)) |grp|
+            grp.joined
         else blk_qkv2: {
             const q_lin = try model_weights.loadLinearTensor(sink, idx, q_base, active_route, &loaded_tensors, &resident_bytes);
             break :blk_qkv2 (try model_weights.joinLinearPair(sink, q_lin, kv_proj, &resident_bytes)) orelse return error.InvalidDimensions;
@@ -515,6 +520,8 @@ pub fn loadWeightsWithSink(
                 const up_lin = try model_weights.loadLinearTensor(sink, idx, up_base, active_route, &loaded_tensors, &resident_bytes);
                 break :blk_gu (try model_weights.joinLinearPair(sink, gate_lin, up_lin, &resident_bytes)) orelse return error.InvalidDimensions;
             }
+        else if (try model_weights.tryLoadJoinedLinearGroup(2, sink, idx, .{ gate_base, up_base }, null, .{}, &loaded_tensors, &resident_bytes)) |grp|
+            grp.joined
         else blk_gu2: {
             const gate_lin = try model_weights.loadLinearTensor(sink, idx, gate_base, active_route, &loaded_tensors, &resident_bytes);
             const up_lin = try model_weights.loadLinearTensor(sink, idx, up_base, active_route, &loaded_tensors, &resident_bytes);
@@ -778,7 +785,8 @@ fn executePendingQ4Jobs(
 ) DFlash2Error!void {
     if (jobs.len == 0) return;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const cwd = std.Io.Dir.cwd();
+    var shard_cache = try mw.ShardFileCache.init(idx.allocator, io, idx.shard_paths);
+    defer shard_cache.deinit();
 
     for (jobs) |job| {
         const total_rows: usize = @intCast(job.rows);
@@ -795,10 +803,6 @@ fn executePendingQ4Jobs(
         const max_stage_bytes: usize = @max(scratch.capacity() / 2, row_bytes);
         const chunk_rows: usize = @min(total_rows, @max(max_stage_bytes / row_bytes, 1));
 
-        const file = cwd.openFile(io, idx.shard_paths[job.shard_index], .{}) catch return error.ShardOpenFailed;
-        defer file.close(io);
-        var rdr = file.reader(io, &.{});
-
         var row_off: usize = 0;
         while (row_off < total_rows) {
             const this_rows = @min(chunk_rows, total_rows - row_off);
@@ -807,8 +811,7 @@ fn executePendingQ4Jobs(
             const stage_bf16 = try scratch.allocTensor(&.{ this_i32, job.k_dim }, .bfloat16);
             const dst_bytes = stage_bf16.hostSlice(u8) orelse return error.HostSliceUnavailable;
             const read_len = this_rows * row_bytes;
-            rdr.seekTo(job.file_offset + @as(u64, row_off) * @as(u64, row_bytes)) catch return error.ShardReadFailed;
-            rdr.interface.readSliceAll(dst_bytes[0..read_len]) catch return error.ShardReadFailed;
+            try shard_cache.readExactAt(job.shard_index, job.file_offset + @as(u64, row_off) * @as(u64, row_bytes), dst_bytes[0..read_len]);
 
             const wq_adv = try job.dst_w_q.advanceBytes(row_off * wq_row_b);
             var dst_wq_sl = try qs.Tensor.initContiguous(wq_adv.mtlBuf(), wq_adv.byteOffset(), wq_adv.hostPtr(), &.{ this_i32, kp }, .uint32);
@@ -872,7 +875,9 @@ pub fn loadFromDirWithPlan(
         pq: ?model_weights.PendingMtpQ4Sink,
 
         fn run(self: @This(), a: *qs.Arena) !DFlash2Weights {
-            var sink = model_weights.WeightSink.forLoad(a, null);
+            var shard_cache = try mw.ShardFileCache.init(self.allocator, std.Io.Threaded.global_single_threaded.io(), self.idx.shard_paths);
+            defer shard_cache.deinit();
+            var sink = model_weights.WeightSink.forLoadWithShards(a, &shard_cache, null);
             return loadWeightsWithSink(self.allocator, &sink, self.idx, self.cfg, self.active_route, self.pq);
         }
     };

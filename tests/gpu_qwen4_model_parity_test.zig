@@ -12007,3 +12007,37 @@ test "gpu parity: gdn_prep_ple_nan — PleGateSigCore propagates NaN and stays 0
     try std.testing.expect(std.math.isNan(qs.bf16ToF32(out_one.hostSlice(u16).?[0])));
     std.debug.print("[qwen4 issue66 PleGateSigCore NaN propagation] PASS: 254/254 finite 0-ULP, +/-INF exact, 5/5 NaN propagated\n", .{});
 }
+
+test "gpu parity: #72 encodeGpuWriteTouchPages touches 1 word per 16 KiB page with zero interior overwrite" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const num_pages: usize = 5;
+    var arena = try ctx.createArena(num_pages * 16384 + 65536);
+    defer arena.deinit();
+
+    const buf = try arena.allocTensor(&.{@intCast(num_pages * 4096)}, .uint32);
+    const words = buf.hostSlice(u32).?;
+    const SENTINEL: u32 = 0xDEAD_BEEF;
+    @memset(words, SENTINEL);
+
+    var cb = try ctx.beginCommandBuffer(false);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    _ = try qwen4_model.dispatch.encodeGpuWriteTouchPages(ctx.dev, &ctx.pipelines, &enc, .{
+        .dst_u32 = buf,
+        .num_pages = @intCast(num_pages),
+    });
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    for (0..num_pages) |p| {
+        const base = p * 4096;
+        try std.testing.expectEqual(@as(u32, 0), words[base]);
+        try std.testing.expectEqual(SENTINEL, words[base + 1]);
+        try std.testing.expectEqual(SENTINEL, words[base + 2048]);
+        try std.testing.expectEqual(SENTINEL, words[base + 4095]);
+    }
+    std.debug.print("[qwen4 #72 GpuWriteTouchPages] PASS: {d} 16KiB pages write-touched at stride 4096 u32, interior untouched\n", .{num_pages});
+}
