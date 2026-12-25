@@ -1004,8 +1004,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .ms = &.{ 1, 64 },
             .kv_positions = &.{0},
         },
-        // Pure HINT8 served route (F32 GDN SSM state + joined QKVZ/AB/QKVI + Coop MoE):
-        // captures `qwen4_gdn_stock_f32` (`M=16, 32, 62`) & F32-state WY prefill (`M=64`).
+        // Pure HINT8 served route (F32 GDN SSM state + joined QKVZ/AB/QKVI + Small-M Decode & Coop MoE):
+        // captures `qwen4_hint8_moe_decode_s1/s2` at M=1..16, `qwen4_gdn_stock_f32` (`M=16, 32, 62`) & F32-state WY prefill (`M=64`).
         .{
             .active_route = .hint8,
             .expert_kind = .hint8,
@@ -1013,7 +1013,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .ple_format = .hint4xl_g16_m8,
             .ple_k4 = true,
             .ple_emb_dim = 1024,
-            .ms = &.{ 1, 16, 32, 62, 64, 512 },
+            .ms = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 32, 62, 64, 512 },
             .kv_positions = &.{0},
         },
         // Unjoined fallback paths (`joined=false`, `.bf16` PLE) so synthetic/test fixtures also hit 0 JIT:
@@ -2362,4 +2362,318 @@ test "served_capture: captures both inline 4-bit (ko32_f2 <=2048, ko64_f1 <=5120
     try std.testing.expect(saw_s2_inline_bm64);
     try std.testing.expect(saw_s2_direct_bm32);
     try std.testing.expect(saw_s2_direct_bm64);
+}
+
+test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under strict mode" {
+    if (comptime builtin.os.tag != .macos) return;
+    const alloc = std.testing.allocator;
+    _ = std.c.pthread_mutex_lock(&g_state_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_state_mu);
+
+    forward_dataflow.setFallbackDebugModeForTest(.strict);
+    defer forward_dataflow.setFallbackDebugModeForTest(null);
+
+    var list: std.ArrayList(CapturedKernel) = .empty;
+    defer freeCaptured(alloc, &list);
+    var state: CaptureState = .{ .allocator = alloc, .captured = &list };
+    defer state.allocs.deinit(alloc);
+    g_state = &state;
+    defer g_state = null;
+
+    var mc = try makeMockContext(alloc, null);
+    defer {
+        mc.ctx.deinit();
+        if (mc.owned_facts) |of| {
+            of.ledger.deinit();
+            alloc.destroy(of);
+        }
+    }
+
+    const v: SyntheticVariant = .{
+        .active_route = .hint8,
+        .expert_kind = .hint8,
+        .joined = true,
+        .ple_format = .hint4xl_g16_m8,
+        .ple_k4 = true,
+        .ple_emb_dim = 1024,
+        .ms = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 },
+        .kv_positions = &.{0},
+    };
+    var cfg = makeConfig(v.ple_k4);
+    // Match served HINT8+DFlash2 BF16 GDN state so `M=1` uses `use_gdn_1disp` and `M=13..16`
+    // uses `use_gdn_small_pre` with zero GDN fallback; below we also sweep ALL `M=1..16` on
+    // full-attention layers so every integer `1 <= M <= 16` is proven zero-fallback through MoE.
+    cfg.gdn_state_f32 = false;
+    const ple_nh = try ple_hash.NgramHash.init(
+        cfg.vocab_size,
+        cfg.ple.ngram_size,
+        cfg.ple.heads_per_ngram,
+        cfg.ple.ngram_vocab_size_base,
+        cfg.ple.divisible_by,
+        cfg.ple.seed,
+        0,
+        cfg.ngram_eos,
+    );
+    const ctx_win: u32 = 8192;
+    var w_arena = try mc.ctx.createArena(4 * 1024 * 1024 * 1024);
+    defer w_arena.deinit();
+    var s_arena = try mc.ctx.createArena(1024 * 1024 * 1024);
+    defer s_arena.deinit();
+
+    var weights = try buildSyntheticWeights(alloc, &w_arena, cfg, v);
+    defer weights.deinit();
+    const scratch_bytes = forward_dataflow.computeExecutorScratchBytesWithCaps(
+        cfg,
+        v.active_route,
+        ctx_win,
+        16,
+        64,
+        32,
+        16,
+        128,
+        cfg.shared_expert_intermediate_size,
+        @intCast(v.ple_emb_dim),
+        cfg.ple_conv_kernel,
+        true,
+        ple_nh.n_heads,
+        forward_dataflow.FastWeightCaps.fromWeights(&weights, true),
+    );
+    var sc_arena = try mc.ctx.createArena(@intCast(scratch_bytes));
+    defer sc_arena.deinit();
+
+    var gdn_states: [3]quickweights.GdnStateDvDk = undefined;
+    var gdn_convs: [3]qs.Tensor = undefined;
+    var gdn_states_alt: [3]quickweights.GdnStateDvDk = undefined;
+    var gdn_convs_alt: [3]qs.Tensor = undefined;
+    for (0..3) |i| {
+        gdn_states[i] = .{ .raw = try s_arena.allocTensor(&.{ 1, 32, 128, 128 }, .bfloat16) };
+        gdn_convs[i] = try s_arena.allocTensor(&.{ 3, 8192 }, .bfloat16);
+        gdn_states_alt[i] = .{ .raw = try s_arena.allocTensor(&.{ 1, 32, 128, 128 }, .bfloat16) };
+        gdn_convs_alt[i] = try s_arena.allocTensor(&.{ 3, 8192 }, .bfloat16);
+    }
+    var kvk = [_]qs.Tensor{try s_arena.allocTensor(&.{ 1, 2, @intCast(ctx_win), 256 }, .bfloat16)};
+    var kvv = [_]qs.Tensor{try s_arena.allocTensor(&.{ 1, 2, @intCast(ctx_win), 256 }, .bfloat16)};
+    var qsa_kp = [_]qs.Tensor{try s_arena.allocTensor(&.{ @intCast(ctx_win / 4), 128 }, .bfloat16)};
+    var qsa_kt = [_]qs.Tensor{try s_arena.allocTensor(&.{ 4, 128 }, .bfloat16)};
+    var qsa_tl = [_]u32{0};
+    var qsa_nb = [_]u32{0};
+    const ple_st_len: i32 = @intCast((cfg.ple_conv_kernel - 1) * cfg.ple.ngram_size);
+    const ple_cs = try s_arena.allocTensor(&.{ 1, ple_st_len, 8192 }, .bfloat16);
+    const logits = try s_arena.allocTensor(&.{ 64, @intCast(cfg.vocab_size) }, .float32);
+
+    var gdn_pk = [_]qs.Tensor{
+        try s_arena.allocTensor(&.{ 8, 16, 128 }, .float32),
+        try s_arena.allocTensor(&.{ 8, 16, 128 }, .float32),
+        try s_arena.allocTensor(&.{ 8, 16, 128 }, .float32),
+    };
+    var gdn_pv = [_]qs.Tensor{
+        try s_arena.allocTensor(&.{ 8, 32, 128 }, .float32),
+        try s_arena.allocTensor(&.{ 8, 32, 128 }, .float32),
+        try s_arena.allocTensor(&.{ 8, 32, 128 }, .float32),
+    };
+    var gdn_pg = [_]qs.Tensor{
+        try s_arena.allocTensor(&.{ 8, 32, 2 }, .float32),
+        try s_arena.allocTensor(&.{ 8, 32, 2 }, .float32),
+        try s_arena.allocTensor(&.{ 8, 32, 2 }, .float32),
+    };
+    var gdn_ci = [_]qs.Tensor{
+        try s_arena.allocTensor(&.{ 11, 8192 }, .bfloat16),
+        try s_arena.allocTensor(&.{ 11, 8192 }, .bfloat16),
+        try s_arena.allocTensor(&.{ 11, 8192 }, .bfloat16),
+    };
+    var cand_k = [_]qs.Tensor{try s_arena.allocTensor(&.{ 1, 2, 8, 256 }, .bfloat16)};
+    var cand_v = [_]qs.Tensor{try s_arena.allocTensor(&.{ 1, 2, 8, 256 }, .bfloat16)};
+    var cand_kr = [_]qs.Tensor{try s_arena.allocTensor(&.{ 8, 128 }, .bfloat16)};
+    const ple_cat = try s_arena.allocTensor(&.{ 1, 33, 8192 }, .bfloat16);
+    const vh_stream = try s_arena.allocTensor(&.{ 66, 8192 }, .bfloat16);
+
+    const tok_ids = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    // 1. Real hybrid (3 GDN + 1 FullAttn) HINT8 trunk: plain decode (M=1), read-only verify (M=2..8),
+    //    and short prefill (M=13..16) all execute with zero SLOW_FALLBACK under `.strict` mode.
+    for ([_]usize{ 1, 13, 14, 15, 16 }) |m| {
+        var slot: forward_dataflow.SlotDataflowState = .{
+            .gdn_states = &gdn_states,
+            .gdn_conv_states = &gdn_convs,
+            .gdn_states_alt = &gdn_states_alt,
+            .gdn_conv_states_alt = &gdn_convs_alt,
+            .gdn_buf_idx = 0,
+            .kv_k_caches = &kvk,
+            .kv_v_caches = &kvv,
+            .qsa_k_pools = &qsa_kp,
+            .qsa_k_raw_tails = &qsa_kt,
+            .qsa_k_tail_lens = &qsa_tl,
+            .qsa_nb_cached = &qsa_nb,
+            .ple_conv_state = ple_cs,
+            .ple_conv_valid = false,
+            .ple_prev_toks = @splat(1),
+            .ple_prev_valid = false,
+            .kv_pos = 0,
+            .logits_f32 = logits,
+        };
+        var tel: telemetry_mod.CallTelemetry = .{};
+        _ = try forward_dataflow.executeForwardStep(
+            &mc.ctx,
+            &sc_arena,
+            &weights,
+            cfg,
+            .hint8,
+            .decode_batch,
+            tok_ids[0..m],
+            &slot,
+            m <= 12,
+            null,
+            &ple_nh,
+            &tel,
+        );
+    }
+    for ([_]usize{ 2, 3, 4, 5, 6, 7, 8 }) |m| {
+        var slot_v: forward_dataflow.SlotDataflowState = .{
+            .gdn_states = &gdn_states,
+            .gdn_conv_states = &gdn_convs,
+            .gdn_states_alt = &gdn_states_alt,
+            .gdn_conv_states_alt = &gdn_convs_alt,
+            .gdn_buf_idx = 0,
+            .kv_k_caches = &kvk,
+            .kv_v_caches = &kvv,
+            .qsa_k_pools = &qsa_kp,
+            .qsa_k_raw_tails = &qsa_kt,
+            .qsa_k_tail_lens = &qsa_tl,
+            .qsa_nb_cached = &qsa_nb,
+            .ple_conv_state = ple_cs,
+            .ple_conv_valid = true,
+            .ple_prev_toks = @splat(1),
+            .ple_prev_valid = true,
+            .kv_pos = 16,
+            .logits_f32 = logits,
+            .verify_capture = .{
+                .gdn_pk = &gdn_pk,
+                .gdn_pv = &gdn_pv,
+                .gdn_pg = &gdn_pg,
+                .gdn_conv_in = &gdn_ci,
+                .attn_cand_k = &cand_k,
+                .attn_cand_v = &cand_v,
+                .attn_cand_kraw = &cand_kr,
+                .ple_conv_cat = ple_cat,
+                .verify_h_stream = vh_stream,
+                .has_verify_h_stream = true,
+            },
+        };
+        qsa_nb[0] = 4;
+        qsa_tl[0] = 0;
+        var tel_v: telemetry_mod.CallTelemetry = .{};
+        _ = try forward_dataflow.executeForwardStep(
+            &mc.ctx,
+            &sc_arena,
+            &weights,
+            cfg,
+            .hint8,
+            .tree_verify,
+            tok_ids[0..m],
+            &slot_v,
+            true,
+            null,
+            &ple_nh,
+            &tel_v,
+        );
+    }
+    // 2. Also prove every single M=1..16 (including M=9..12) takes the fused HINT8 small-M MoE path
+    //    with zero SLOW_FALLBACK on a 35B-geometry full-attention layer.
+    var fa_cfg = cfg;
+    fa_cfg.num_hidden_layers = 1;
+    fa_cfg.full_attention_interval = 1;
+    fa_cfg.has_ple = false;
+    var fa_weights = weights;
+    fa_weights.layers = weights.layers[3..4];
+    for (v.ms) |m| {
+        var slot_fa: forward_dataflow.SlotDataflowState = .{
+            .gdn_states = &gdn_states,
+            .gdn_conv_states = &gdn_convs,
+            .gdn_states_alt = &gdn_states_alt,
+            .gdn_conv_states_alt = &gdn_convs_alt,
+            .gdn_buf_idx = 0,
+            .kv_k_caches = &kvk,
+            .kv_v_caches = &kvv,
+            .qsa_k_pools = &qsa_kp,
+            .qsa_k_raw_tails = &qsa_kt,
+            .qsa_k_tail_lens = &qsa_tl,
+            .qsa_nb_cached = &qsa_nb,
+            .ple_conv_state = ple_cs,
+            .ple_conv_valid = false,
+            .ple_prev_toks = @splat(1),
+            .ple_prev_valid = false,
+            .kv_pos = 0,
+            .logits_f32 = logits,
+        };
+        qsa_nb[0] = 0;
+        qsa_tl[0] = 0;
+        var tel_fa: telemetry_mod.CallTelemetry = .{};
+        _ = try forward_dataflow.executeForwardStep(
+            &mc.ctx,
+            &sc_arena,
+            &fa_weights,
+            fa_cfg,
+            .hint8,
+            .decode_batch,
+            tok_ids[0..m],
+            &slot_fa,
+            m <= 12,
+            null,
+            null,
+            &tel_fa,
+        );
+    }
+
+    var saw_s1 = false;
+    var saw_s2 = false;
+    for (list.items) |it| {
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__qwen4_hint8_moe_decode_s1")) saw_s1 = true;
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__qwen4_hint8_moe_decode_s2_wsum_shared")) saw_s2 = true;
+    }
+    try std.testing.expect(saw_s1);
+    try std.testing.expect(saw_s2);
+
+    // 3. Negative check: disconnecting the fast HINT8 small-M path (non-HINT8 shared_down)
+    //    must hit `moe_trunk_generic` and be refused under `.strict` mode at M=1, M=8, and M=16.
+    const saved_sdn = weights.layers[3].moe.shared_down;
+    defer weights.layers[3].moe.shared_down = saved_sdn;
+    weights.layers[3].moe.shared_down = .{ .bf16 = try w_arena.allocTensor(&.{ 2048, 512 }, .bfloat16) };
+    for ([_]usize{ 1, 8, 16 }) |neg_m| {
+        var slot_neg: forward_dataflow.SlotDataflowState = .{
+            .gdn_states = &gdn_states,
+            .gdn_conv_states = &gdn_convs,
+            .gdn_states_alt = &gdn_states_alt,
+            .gdn_conv_states_alt = &gdn_convs_alt,
+            .gdn_buf_idx = 0,
+            .kv_k_caches = &kvk,
+            .kv_v_caches = &kvv,
+            .qsa_k_pools = &qsa_kp,
+            .qsa_k_raw_tails = &qsa_kt,
+            .qsa_k_tail_lens = &qsa_tl,
+            .qsa_nb_cached = &qsa_nb,
+            .ple_conv_state = ple_cs,
+            .ple_conv_valid = false,
+            .ple_prev_toks = @splat(1),
+            .ple_prev_valid = false,
+            .kv_pos = 0,
+            .logits_f32 = logits,
+        };
+        var tel_neg: telemetry_mod.CallTelemetry = .{};
+        try std.testing.expectError(
+            error.SlowFallbackRefused,
+            forward_dataflow.executeForwardStep(
+                &mc.ctx,
+                &sc_arena,
+                &fa_weights,
+                fa_cfg,
+                .hint8,
+                .decode_batch,
+                tok_ids[0..neg_m],
+                &slot_neg,
+                neg_m <= 12,
+                null,
+                null,
+                &tel_neg,
+            ),
+        );
+    }
 }
