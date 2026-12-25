@@ -65,12 +65,14 @@ test "ple_storage: single-owner PleMode policy and exact speculative snapshot/re
     try testing.expectEqual(@as(?ple_storage.PleMode, null), ple_storage.PleMode.parse("ssd_mmap"));
     try testing.expectEqual(@as(?ple_storage.PleMode, null), ple_storage.PleMode.parse("CACHED"));
 
-    // Defaults: .cached on hint8 & rdna_gguf, .resident on oq4e; explicit overrides honored everywhere.
-    try testing.expectEqual(ple_storage.PleMode.cached, ple_storage.resolvePleMode(null, .hint8));
-    try testing.expectEqual(ple_storage.PleMode.resident, ple_storage.resolvePleMode(null, .oq4e));
-    try testing.expectEqual(ple_storage.PleMode.cached, ple_storage.resolvePleMode(null, .rdna_gguf));
-    try testing.expectEqual(ple_storage.PleMode.resident, ple_storage.resolvePleMode(.resident, .hint8));
-    try testing.expectEqual(ple_storage.PleMode.cached, ple_storage.resolvePleMode(.cached, .oq4e));
+    // Defaults: .cached on hint8, .resident on oq4e & rdna_gguf; explicit cached refused on rdna_gguf.
+    try testing.expectEqual(ple_storage.PleMode.cached, try ple_storage.resolvePleMode(null, .hint8));
+    try testing.expectEqual(ple_storage.PleMode.resident, try ple_storage.resolvePleMode(null, .oq4e));
+    try testing.expectEqual(ple_storage.PleMode.resident, try ple_storage.resolvePleMode(null, .rdna_gguf));
+    try testing.expectEqual(ple_storage.PleMode.resident, try ple_storage.resolvePleMode(.resident, .hint8));
+    try testing.expectEqual(ple_storage.PleMode.cached, try ple_storage.resolvePleMode(.cached, .oq4e));
+    try testing.expectEqual(ple_storage.PleMode.resident, try ple_storage.resolvePleMode(.resident, .rdna_gguf));
+    try testing.expectError(error.UnsupportedPleModeForRoute, ple_storage.resolvePleMode(.cached, .rdna_gguf));
 
     // Exact speculative history snapshot & restore
     var tracker = ple_storage.PleHistoryTracker.init(4, 151645);
@@ -375,5 +377,53 @@ test "ple_storage: PleDiskTable fails closed on truncated shard, closed fd, and 
         const prev = [ple_hash.MAX_NGRAM_SIZE]u32{ eos, eos, 0, 0, 0, 0, 0, 0 };
         const toks = [_]u32{12345};
         try testing.expectError(error.PleRowOutOfBounds, pd.gatherLinear(&nh, prev, &toks, dim, out));
+    }
+
+    // 3. B1 recovery: a failed gather (bad fd) must NOT poison subsequent gathers once fd is valid again.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const payload = try a.alloc(u8, total_rows * dim * 2);
+        defer a.free(payload);
+        for (0..total_rows * dim) |i| {
+            std.mem.writeInt(u16, payload[i * 2 ..][0..2], ple_hash.bf16Rne(@as(f32, @floatFromInt(i % 97)) * 0.125), .little);
+        }
+        try writeRealSafetensorsFile(a, tmp.dir, io, "model.safetensors", &.{
+            .{ .name = "model.layers.1.ple.ple_embedding.weight", .dtype = "BF16", .shape = &.{ total_rows, dim }, .payload = payload },
+        });
+        const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(dir_path);
+        var idx = try ckpt.indexCheckpointDir(a, dir_path);
+        defer idx.deinit();
+
+        const pd = try ple_storage.PleDiskTable.create(a, &idx, "model.layers.1", 4);
+        defer pd.destroy();
+
+        const out_ref = try a.alloc(u16, 4 * nh.n_heads * dim);
+        defer a.free(out_ref);
+        const out_after = try a.alloc(u16, 4 * nh.n_heads * dim);
+        defer a.free(out_after);
+        const prev = [ple_hash.MAX_NGRAM_SIZE]u32{ eos, eos, 0, 0, 0, 0, 0, 0 };
+        const toks = [_]u32{ 10, 20, 30, 40 };
+
+        try pd.gatherLinear(&nh, prev, &toks, dim, out_ref);
+
+        // Fail sync gather with invalid fd, restore fd, then sync gather again -> MUST succeed!
+        const saved_fd = pd.store.fds[0];
+        pd.store.fds[0] = -1;
+        try testing.expectError(error.PleDiskReadFailed, pd.gatherLinear(&nh, prev, &toks, dim, out_after));
+        pd.store.fds[0] = saved_fd;
+        @memset(out_after, 0);
+        try pd.gatherLinear(&nh, prev, &toks, dim, out_after);
+        try testing.expectEqualSlices(u16, out_ref, out_after);
+
+        // Fail async gather (swallowed like errdefer), restore fd, then sync gather -> MUST succeed!
+        pd.store.fds[0] = -1;
+        pd.submitGatherLinearAsync(&nh, prev, &toks, dim, out_after);
+        pd.waitGatherAsync() catch {};
+        pd.store.fds[0] = saved_fd;
+        @memset(out_after, 0);
+        try pd.gatherLinear(&nh, prev, &toks, dim, out_after);
+        try testing.expectEqualSlices(u16, out_ref, out_after);
     }
 }

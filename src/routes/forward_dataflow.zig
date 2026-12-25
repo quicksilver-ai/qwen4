@@ -67,6 +67,7 @@ pub const DataflowError = qs.Error ||
         SlowFallbackRefused,
         VerifyUnsupported,
         TransientExpertsNotUnpacked,
+        PlePrefetchMismatch,
     };
 
 pub const VerifyRefusalKind = enum {
@@ -4193,12 +4194,21 @@ pub fn prepareForwardStep(
     );
 }
 
+/// Verified pre-gathered BF16 PLE rows from an overlapped lookahead prefetch (`#53`).
+/// Carries the exact `prev_ctx` and `tokens` used during prefetch so `prepareForwardStepTreeWithCachedPle`
+/// fails closed (`error.PlePrefetchMismatch`) if live slot history or tokens ever diverge.
+pub const PreGatheredPle = struct {
+    bf16: []const u16,
+    prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32,
+    tokens: []const u32,
+};
+
 /// Host-side cached PLE gather input for `PleMode.cached` (`#53`).
 pub const PleCachedStepInput = struct {
     ple_disk: *ple_storage.PleDiskTable,
     /// Optional pre-gathered `[m * ple_emb_dim] u16` BF16 rows produced by the previous chunk's
     /// overlapped `PostCommitPlePrefetch` (caller has already awaited `waitGatherAsync()`).
-    pregathered_bf16: ?[]const u16 = null,
+    pregathered: ?PreGatheredPle = null,
 };
 
 /// Post-commit asynchronous lookahead PLE gather spec for multi-chunk prefill overlap (`#53`).
@@ -4408,15 +4418,15 @@ pub fn prepareForwardStepTreeWithCachedPle(
             const ple_params = sc.ple_params.?;
             const ple_out = sc.ple_out.?;
             const use_cached_ple = (weights.ple_table == null and cached_ple_opt != null);
-            const pregathered_opt: ?[]const u16 = if (use_cached_ple) cached_ple_opt.?.pregathered_bf16 else null;
+            const pregathered_opt: ?PreGatheredPle = if (use_cached_ple) cached_ple_opt.?.pregathered else null;
+            const ctx_len: usize = @intCast(nsz - 1);
+            var prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32 = @splat(nh.eos);
+            if (slot_state.ple_prev_valid) {
+                for (0..ctx_len) |k| prev_ctx[k] = slot_state.ple_prev_toks[k];
+            }
 
             if (device_ids_opt == null) {
                 const tokens = eff_tokens_opt orelse return error.InvalidShape;
-                const ctx_len: usize = @intCast(nsz - 1);
-                var prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32 = @splat(nh.eos);
-                if (slot_state.ple_prev_valid) {
-                    for (0..ctx_len) |k| prev_ctx[k] = slot_state.ple_prev_toks[k];
-                }
                 const toks_s = ple_toks.hostSlice(u32).?;
                 if (is_branching_tree) {
                     // Branching tree PLE n-gram tokens: walk `tree.parents` per node `ti`,
@@ -4444,19 +4454,10 @@ pub fn prepareForwardStepTreeWithCachedPle(
                     if (pregathered_opt == null) {
                         for (0..tokens.len) |ti| {
                             const base_w = ti * @as(usize, @intCast(nsz));
-                            toks_s[base_w] = tokens[ti];
-                            for (1..@as(usize, @intCast(nsz))) |pos| {
-                                toks_s[base_w + pos] = if (ti >= pos)
-                                    tokens[ti - pos]
-                                else
-                                    prev_ctx[ctx_len + ti - pos];
-                            }
+                            ple_hash.buildLinearWindow(prev_ctx[0..ctx_len], tokens, ti, toks_s[base_w .. base_w + @as(usize, @intCast(nsz))]);
                         }
                     }
-                    for (0..ctx_len) |k| {
-                        const idx_seq = tokens.len + k;
-                        ple_next_prev_toks[k] = if (idx_seq < ctx_len) prev_ctx[idx_seq] else tokens[idx_seq - ctx_len];
-                    }
+                    ple_hash.advancePrevCtx(prev_ctx[0..ctx_len], tokens, ple_next_prev_toks[0..ctx_len]);
                     ple_prev_updated = true;
                 }
             }
@@ -4467,9 +4468,17 @@ pub fn prepareForwardStepTreeWithCachedPle(
                 const ple_out_s = ple_out.hostSlice(u16) orelse return error.InvalidShape;
                 const need_u16: usize = @as(usize, m_u32) * @as(usize, n_heads) * @as(usize, ple_head_dim);
                 if (ple_out_s.len < need_u16) return error.InvalidShape;
-                if (pregathered_opt) |pre_s| {
-                    if (pre_s.len < need_u16) return error.InvalidShape;
-                    @memcpy(ple_out_s[0..need_u16], pre_s[0..need_u16]);
+                if (pregathered_opt) |pre| {
+                    if (is_branching_tree) return error.PlePrefetchMismatch;
+                    const tokens = eff_tokens_opt orelse return error.InvalidShape;
+                    if (pre.bf16.len < need_u16) return error.InvalidShape;
+                    if (pre.tokens.len != tokens.len or !std.mem.eql(u32, pre.tokens, tokens)) {
+                        return error.PlePrefetchMismatch;
+                    }
+                    if (!std.mem.eql(u32, pre.prev_ctx[0..ctx_len], prev_ctx[0..ctx_len])) {
+                        return error.PlePrefetchMismatch;
+                    }
+                    @memcpy(ple_out_s[0..need_u16], pre.bf16[0..need_u16]);
                 } else {
                     const toks_s = ple_toks.hostSlice(u32).?;
                     try cached_ple_opt.?.ple_disk.gatherWindows(

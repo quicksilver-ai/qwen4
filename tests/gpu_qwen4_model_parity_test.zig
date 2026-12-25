@@ -12156,16 +12156,18 @@ test "qwen4 #53 GPU E2E: MetalExecutor cached default vs resident is 0-ULP bit-e
     try std.testing.expect(exec_res.weights.ple_table != null);
     try std.testing.expect(exec_cached.allocatedGpuArenaBytes() < exec_res.allocatedGpuArenaBytes());
 
-    // Multi-chunk prefill (25 tokens with chunk=8 -> 3 Phase 1A chunks + Phase 1B tail token with lookahead overlap)
-    // followed by 3 decode steps -> MUST be 0-ULP bit-exact identical to `.resident`!
+    // 1. Phase 1A/1B split prefill (25 tokens with chunk=8 -> 3 Phase 1A chunks + Phase 1B tail token
+    //    = 3 lookahead prefetches) followed by 3 decode steps -> 0-ULP bit-exact vs `.resident`!
     var prompt: [25]u32 = undefined;
     for (&prompt, 0..) |*tk, i| tk.* = @intCast((i * 19 + 7) % 500);
     var tel_c: qwen4.call_telemetry.CallTelemetry = .{};
     var tel_r: qwen4.call_telemetry.CallTelemetry = .{};
     exec_cached.resetSlotState(0);
     exec_res.resetSlotState(0);
+    const hits_before_split = exec_cached.ple_prefetch_hits;
     _ = try exec_cached.runForwardStep(0, &prompt, .prefill, true, &nh_cached, &tel_c);
     _ = try exec_res.runForwardStep(0, &prompt, .prefill, true, &nh_res, &tel_r);
+    try std.testing.expectEqual(hits_before_split + 3, exec_cached.ple_prefetch_hits);
 
     const vocab: usize = cfg.vocab_size;
     const lc0 = @as([*]const u32, @ptrCast(@alignCast(exec_cached.logitsRowPtr(0, 0).?)))[0..vocab];
@@ -12181,15 +12183,41 @@ test "qwen4 #53 GPU E2E: MetalExecutor cached default vs resident is 0-ULP bit-e
         try std.testing.expectEqualSlices(u32, lrd, lcd);
     }
 
-    // Fail-closed read error during a request: closing shard fd MUST return error.PleDiskReadFailed!
-    const pd = exec_cached.ple_disk.?;
-    const saved_fd = pd.store.fds[0];
-    pd.store.fds[0] = -1;
-    defer pd.store.fds[0] = saved_fd;
-    const fail_tok = [_]u32{77};
-    try std.testing.expectError(
-        error.PleDiskReadFailed,
-        exec_cached.runForwardStep(0, &fail_tok, .decode_batch, true, &nh_cached, &tel_c),
-    );
-    std.debug.print("[qwen4 #53 GPU E2E] PASS: cached vs resident 0-ULP bit-exact (prefill lookahead + decode) and fail-closed on read error\n", .{});
+    // 2. B1 fail-closed & clean recovery: closing shard fd MUST return error.PleDiskReadFailed,
+    //    and restoring the fd MUST recover cleanly on the very next decode step (0-ULP vs resident).
+    {
+        const pd = exec_cached.ple_disk.?;
+        const saved_fd = pd.store.fds[0];
+        pd.store.fds[0] = -1;
+        const fail_tok = [_]u32{77};
+        try std.testing.expectError(
+            error.PleDiskReadFailed,
+            exec_cached.runForwardStep(0, &fail_tok, .decode_batch, true, &nh_cached, &tel_c),
+        );
+        pd.store.fds[0] = saved_fd;
+        _ = try exec_cached.runForwardStep(0, &fail_tok, .decode_batch, true, &nh_cached, &tel_c);
+        _ = try exec_res.runForwardStep(0, &fail_tok, .decode_batch, true, &nh_res, &tel_r);
+        const lcr = @as([*]const u32, @ptrCast(@alignCast(exec_cached.logitsRowPtr(0, 0).?)))[0..vocab];
+        const lrr = @as([*]const u32, @ptrCast(@alignCast(exec_res.logitsRowPtr(0, 0).?)))[0..vocab];
+        try std.testing.expectEqualSlices(u32, lrr, lcr);
+    }
+
+    // 3. T2 non-split multi-chunk `.prefill` loop (`emit_logits = false`, 24 tokens with chunk=8
+    //    -> 3 chunks = 2 lookahead prefetches), followed by decode (`emit_logits = true`) -> 0-ULP!
+    {
+        exec_cached.resetSlotState(0);
+        exec_res.resetSlotState(0);
+        const hits_before_nonsplit = exec_cached.ple_prefetch_hits;
+        _ = try exec_cached.runForwardStep(0, prompt[0..24], .prefill, false, &nh_cached, &tel_c);
+        _ = try exec_res.runForwardStep(0, prompt[0..24], .prefill, false, &nh_res, &tel_r);
+        try std.testing.expectEqual(hits_before_nonsplit + 2, exec_cached.ple_prefetch_hits);
+
+        const tail_one = [_]u32{prompt[24]};
+        _ = try exec_cached.runForwardStep(0, &tail_one, .decode_batch, true, &nh_cached, &tel_c);
+        _ = try exec_res.runForwardStep(0, &tail_one, .decode_batch, true, &nh_res, &tel_r);
+        const lcn = @as([*]const u32, @ptrCast(@alignCast(exec_cached.logitsRowPtr(0, 0).?)))[0..vocab];
+        const lrn = @as([*]const u32, @ptrCast(@alignCast(exec_res.logitsRowPtr(0, 0).?)))[0..vocab];
+        try std.testing.expectEqualSlices(u32, lrn, lcn);
+    }
+    std.debug.print("[qwen4 #53 GPU E2E] PASS: cached vs resident 0-ULP bit-exact (split+non-split lookahead prefill, decode, fail-closed + B1 recovery)\n", .{});
 }

@@ -42,14 +42,22 @@ pub const PleMode = enum(u8) {
     }
 };
 
+pub const ResolveModeError = error{
+    UnsupportedPleModeForRoute,
+};
+
 /// Single owner for PLE mode resolution across `planOpen`, `open`, and `Engine`:
-/// - Explicit `"cached"` / `"resident"` is always honored on every route.
-/// - Default (`requested == null`): `.cached` on `.hint8` and `.rdna_gguf`, `.resident` on `.oq4e`.
-pub fn resolvePleMode(requested: ?PleMode, active_route: route.ActiveRoute) PleMode {
-    if (requested) |m| return m;
+/// - `hint8`: default `.cached`; explicit `"cached"` / `"resident"` both supported.
+/// - `oq4e`: default `.resident`; explicit `"cached"` / `"resident"` both supported.
+/// - `rdna_gguf`: default `.resident`; explicit `"cached"` refused fail-closed until RDNA implements it.
+pub fn resolvePleMode(requested: ?PleMode, active_route: route.ActiveRoute) ResolveModeError!PleMode {
     return switch (active_route) {
-        .hint8, .rdna_gguf => .cached,
-        .oq4e => .resident,
+        .hint8 => requested orelse .cached,
+        .oq4e => requested orelse .resident,
+        .rdna_gguf => switch (requested orelse .resident) {
+            .resident => .resident,
+            .cached => error.UnsupportedPleModeForRoute,
+        },
     };
 }
 
@@ -445,12 +453,29 @@ pub const PleDiskTable = struct {
     }
 
     fn loadErr(self: *const PleDiskTable) PleReadError!void {
-        return switch (self.err_code.load(.acquire)) {
+        return errFromCode(self.err_code.load(.acquire));
+    }
+
+    fn takeErr(self: *PleDiskTable) PleReadError!void {
+        return errFromCode(self.err_code.swap(0, .acq_rel));
+    }
+
+    fn errFromCode(code: u8) PleReadError!void {
+        return switch (code) {
             0 => {},
             1 => error.PleDiskReadFailed,
             2 => error.PleRowOutOfBounds,
             else => error.PleDiskReadFailed,
         };
+    }
+
+    fn waitIdle(self: *PleDiskTable) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        while (self.in_flight) {
+            self.done_cond.waitUncancelable(io, &self.mu);
+        }
+        self.mu.unlock(io);
     }
 
     fn executeOneItem(self: *PleDiskTable, item_idx: usize) void {
@@ -464,32 +489,13 @@ pub const PleDiskTable = struct {
         const win: []const u32 = switch (j.kind) {
             .windows => j.windows[ti * nsz ..][0..nsz],
             .linear => blk: {
-                const ctx_len: usize = nsz - 1;
-                win_buf[0] = j.tokens[ti];
-                for (1..nsz) |pos| {
-                    win_buf[pos] = if (ti >= pos)
-                        j.tokens[ti - pos]
-                    else
-                        j.prev_ctx[ctx_len + ti - pos];
-                }
+                ple_hash.buildLinearWindow(j.prev_ctx[0 .. nsz - 1], j.tokens, ti, win_buf[0..nsz]);
                 break :blk win_buf[0..nsz];
             },
             .none => return,
         };
 
-        const order: usize = 2 + h / j.nh.heads_per_ngram;
-        var mixed: u64 = @as(u64, win[0]) *% @as(u64, @bitCast(j.nh.multipliers[0]));
-        var cut = false;
-        for (1..order) |pos| {
-            const ptok = win[pos];
-            cut = cut or (ptok == j.nh.eos);
-            const eff: u64 = if (cut) j.nh.eos else ptok;
-            mixed ^= eff *% @as(u64, @bitCast(j.nh.multipliers[pos]));
-        }
-        const signed_mixed: i64 = @bitCast(mixed);
-        var r: i64 = @rem(signed_mixed, j.nh.vocab[h]);
-        if (r < 0) r += j.nh.vocab[h];
-        const row_id: i64 = r + j.nh.offsets[h];
+        const row_id: i64 = j.nh.rowIdForHead(win, h);
 
         const out_off = item_idx * j.head_dim;
         self.readAndDecodeRow(row_id, j.out_bf16[out_off .. out_off + j.head_dim]) catch |err| {
@@ -547,8 +553,8 @@ pub const PleDiskTable = struct {
         const need_u16 = total_items * job.head_dim;
         if (job.out_bf16.len < need_u16) return error.PleDiskReadFailed;
 
-        // If an async job were somehow still active, wait for it before reusing `self.job`.
-        try self.waitGatherAsync();
+        // Wait for any prior async job to go idle without leaking its `err_code` into this sync job.
+        self.waitIdle();
 
         self.job = job;
         self.next_item.store(0, .monotonic);
@@ -556,7 +562,7 @@ pub const PleDiskTable = struct {
 
         if (self.num_workers == 0 or total_items < PARALLEL_MIN_ROWS) {
             self.drainWorkItems(total_items);
-            return self.loadErr();
+            return self.takeErr();
         }
 
         const io = std.Io.Threaded.global_single_threaded.io();
@@ -569,14 +575,9 @@ pub const PleDiskTable = struct {
 
         // Calling thread participates in draining items too, then waits for all workers to finish.
         self.drainWorkItems(total_items);
+        self.waitIdle();
 
-        self.mu.lockUncancelable(io);
-        while (self.in_flight) {
-            self.done_cond.waitUncancelable(io, &self.mu);
-        }
-        self.mu.unlock(io);
-
-        return self.loadErr();
+        return self.takeErr();
     }
 
     /// Synchronous gather from unpacked `[m, nh.ngram_size]` token windows (linear or branching tree).
@@ -670,15 +671,11 @@ pub const PleDiskTable = struct {
     }
 
     /// Waits for any in-flight `submitGatherLinearAsync` job to finish and propagates any
-    /// `PleReadError` (`error.PleDiskReadFailed` / `error.PleRowOutOfBounds`) fail-closed.
+    /// `PleReadError` (`error.PleDiskReadFailed` / `error.PleRowOutOfBounds`) fail-closed,
+    /// clearing the consumed error state so subsequent requests recover cleanly.
     pub fn waitGatherAsync(self: *PleDiskTable) PleReadError!void {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        self.mu.lockUncancelable(io);
-        while (self.in_flight) {
-            self.done_cond.waitUncancelable(io, &self.mu);
-        }
-        self.mu.unlock(io);
-        return self.loadErr();
+        self.waitIdle();
+        return self.takeErr();
     }
 };
 

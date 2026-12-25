@@ -202,28 +202,63 @@ pub const NgramHash = struct {
         }
     }
 
+    /// Computes the exact PLE table row ID for a single head `h` given an unpacked
+    /// `[ngram_size]` token window (`window[0]` = current token, `window[1]` = parent, ...).
+    /// Single owner shared by `rowIdsFromWindow` and `PleDiskTable` (0-ULP vs Metal kernel).
+    pub fn rowIdForHead(self: *const NgramHash, window: []const u32, h: usize) i64 {
+        std.debug.assert(window.len == self.ngram_size and h < self.n_heads);
+        const order: usize = 2 + h / self.heads_per_ngram;
+        var mixed: u64 = @as(u64, window[0]) *% @as(u64, @bitCast(self.multipliers[0]));
+        var cut = false;
+        for (1..order) |pos| {
+            const ptok = window[pos];
+            cut = cut or (ptok == self.eos);
+            const eff: u64 = if (cut) self.eos else ptok;
+            mixed ^= eff *% @as(u64, @bitCast(self.multipliers[pos]));
+        }
+        const signed_mixed: i64 = @bitCast(mixed);
+        var r: i64 = @rem(signed_mixed, self.vocab[h]);
+        if (r < 0) r += self.vocab[h];
+        return r + self.offsets[h];
+    }
+
     /// Computes exact per-head row IDs matching the Metal `PLE_GPU_GATHER` kernel directly from
     /// an unpacked `[total_tokens, ngram_size]` token window (where `win[0]` is current token,
     /// `win[1]` is parent, `win[2]` is grandparent, etc.).
     pub fn rowIdsFromWindow(self: *const NgramHash, window: []const u32, out_heads: []i64) void {
         std.debug.assert(window.len == self.ngram_size and out_heads.len == self.n_heads);
         for (0..self.n_heads) |h| {
-            const order: usize = 2 + h / self.heads_per_ngram;
-            var mixed: u64 = @as(u64, window[0]) *% @as(u64, @bitCast(self.multipliers[0]));
-            var cut = false;
-            for (1..order) |pos| {
-                const ptok = window[pos];
-                cut = cut or (ptok == self.eos);
-                const eff: u64 = if (cut) self.eos else ptok;
-                mixed ^= eff *% @as(u64, @bitCast(self.multipliers[pos]));
-            }
-            const signed_mixed: i64 = @bitCast(mixed);
-            var r: i64 = @rem(signed_mixed, self.vocab[h]);
-            if (r < 0) r += self.vocab[h];
-            out_heads[h] = r + self.offsets[h];
+            out_heads[h] = self.rowIdForHead(window, h);
         }
     }
 };
+
+/// Builds the exact `[ngram_size]` linear n-gram window for token `ti` in `tokens` given the
+/// preceding `ctx_len = ngram_size - 1` tokens `prev_ctx` (oldest -> newest).
+/// Single owner shared by `forward_dataflow` GPU prep and `PleDiskTable` CPU gather.
+pub fn buildLinearWindow(prev_ctx: []const u32, tokens: []const u32, ti: usize, out_window: []u32) void {
+    const nsz = out_window.len;
+    const ctx_len = prev_ctx.len;
+    std.debug.assert(nsz >= 2 and ctx_len == nsz - 1 and ti < tokens.len);
+    out_window[0] = tokens[ti];
+    for (1..nsz) |pos| {
+        out_window[pos] = if (ti >= pos)
+            tokens[ti - pos]
+        else
+            prev_ctx[ctx_len + ti - pos];
+    }
+}
+
+/// Advances the `ctx_len = ngram_size - 1` sliding token history `prev_ctx` across `tokens`.
+/// Single owner shared by `forward_dataflow` step preparation and `MetalExecutor` prefill lookahead.
+pub fn advancePrevCtx(prev_ctx: []const u32, tokens: []const u32, out_next: []u32) void {
+    const ctx_len = prev_ctx.len;
+    std.debug.assert(out_next.len == ctx_len);
+    for (0..ctx_len) |k| {
+        const idx_seq = tokens.len + k;
+        out_next[k] = if (idx_seq < ctx_len) prev_ctx[idx_seq] else tokens[idx_seq - ctx_len];
+    }
+}
 
 test "ple_hash: exact 0.2.1 NgramHash linear rowIds == GPU-form rowIdsFromWindow + EOS cut" {
     const testing = std.testing;

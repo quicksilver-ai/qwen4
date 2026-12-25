@@ -1025,6 +1025,58 @@ test "planOpen (#53): ple_mode defaults cached on hint8 / resident on oq4e, omit
         try testing.expectEqual(@as(u64, 0), plan_oq_cached.ple_arena_bytes);
         try testing.expectEqual(plan_oq_def.ple_table_bytes, plan_oq_cached.ple_table_bytes);
     }
+
+    // 3. B3: rdna_gguf defaults .resident and refuses explicit ple_mode="cached" fail-closed.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const gguf_cfg_json =
+            \\{"model_type":"qwen4_moe","rdna_gguf":true,"text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+            \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"full_attention_interval":4,"hc_count":4,
+            \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512}}
+        ;
+        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = gguf_cfg_json });
+        const gguf_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+
+        var eng_rdna = try qwen4.engine.Engine.openFromDir(testing.allocator, .{
+            .model_dir = gguf_dir,
+            .options_json = "{\"route\":\"rdna_gguf\"}",
+            .context_window = 8192,
+            .max_concurrent = 1,
+            .memory_budget_bytes = 0,
+        });
+        defer eng_rdna.close();
+        try testing.expectEqual(qwen4.ple_storage.PleMode.resident, eng_rdna.ple_mode);
+
+        try testing.expectError(error.UnsupportedPleModeForRoute, qwen4.engine.Engine.openFromDir(testing.allocator, .{
+            .model_dir = gguf_dir,
+            .options_json = "{\"route\":\"rdna_gguf\",\"ple_mode\":\"cached\"}",
+            .context_window = 8192,
+            .max_concurrent = 1,
+            .memory_budget_bytes = 0,
+        }));
+
+        const DummyHost = struct {
+            fn log(_: *anyopaque, _: *const vt_mod.LogMsg) callconv(.c) void {}
+            fn wake(_: *anyopaque) callconv(.c) void {}
+        };
+        var dummy: u8 = 0;
+        const host: vt_mod.Host = .{ .ctx = @ptrCast(&dummy), .log = DummyHost.log, .wake = DummyHost.wake };
+        const vt = vt_mod.loadVtableV3();
+        var lb_rdna: u64 = 0;
+        const o_rdna_bad: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(gguf_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(gguf_cfg_json),
+            .context = 8192,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of("{\"route\":\"rdna_gguf\",\"ple_mode\":\"cached\"}"),
+            .host = &host,
+        };
+        try testing.expectEqual(vt_mod.Verdict.Code.unsupported, vt.load_bytes.?(&o_rdna_bad, &lb_rdna).code);
+    }
 }
 
 

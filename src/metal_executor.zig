@@ -77,7 +77,7 @@ pub fn registerServedMetallib(dev: qs.Device) qs.Error!void {
 
 pub const SlotGpuState = forward_dataflow.SlotDataflowState;
 
-pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadModelError || forward_dataflow.DataflowError || drafter_mtp.MtpError || drafter_dflash2.DFlash2Error || ple_storage.PleDiskOpenError || error{
+pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadModelError || forward_dataflow.DataflowError || drafter_mtp.MtpError || drafter_dflash2.DFlash2Error || ple_storage.PleDiskOpenError || ple_storage.ResolveModeError || error{
     MetalNaxUnavailable,
     InvalidSlot,
     InvalidTokenSpan,
@@ -655,6 +655,7 @@ pub const MetalExecutor = struct {
     ple_mode: ple_storage.PleMode = .cached,
     ple_disk: ?*ple_storage.PleDiskTable = null,
     ple_prefetch_buf: []u16 = &.{},
+    ple_prefetch_hits: u64 = 0,
     ple_emb_dim: u32 = 0,
     ple_table_bytes: u64 = 0,
     state_arena: qs.Arena,
@@ -784,7 +785,7 @@ pub const MetalExecutor = struct {
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!OpenPlan {
         const resolved_chunk: u32 = route.resolvePrefillChunk(prefill_chunk, context_window);
-        const resolved_ple_mode = ple_storage.resolvePleMode(ple_mode_opt, active_route);
+        const resolved_ple_mode = try ple_storage.resolvePleMode(ple_mode_opt, active_route);
         const profile: turbonax_nax_bf16.affine_matmul.DeviceProfile = device_profile_opt orelse .{ .arch_size = 'd', .gpu_cores = 80 };
 
         // 1. Read every environment/runtime setting ONCE so plan and load never split (P22).
@@ -1967,7 +1968,7 @@ pub const MetalExecutor = struct {
         tokens: []const u32,
         regime: forward_plan.ExecRegime,
         emit_logits: bool,
-        pregathered_ple_bf16: ?[]const u16,
+        pregathered_ple: ?forward_dataflow.PreGatheredPle,
         post_commit_prefetch: ?forward_dataflow.PostCommitPlePrefetch,
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
@@ -1979,7 +1980,7 @@ pub const MetalExecutor = struct {
             regime,
             emit_logits,
             null,
-            pregathered_ple_bf16,
+            pregathered_ple,
             post_commit_prefetch,
             ple_ngram,
             telemetry,
@@ -2019,7 +2020,7 @@ pub const MetalExecutor = struct {
         regime: forward_plan.ExecRegime,
         emit_logits: bool,
         topk_out_opt: ?forward_dataflow.TopKOutSpec,
-        pregathered_ple_bf16: ?[]const u16,
+        pregathered_ple: ?forward_dataflow.PreGatheredPle,
         post_commit_prefetch: ?forward_dataflow.PostCommitPlePrefetch,
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
@@ -2067,7 +2068,7 @@ pub const MetalExecutor = struct {
 
         const cached_ple_opt: ?forward_dataflow.PleCachedStepInput = if (self.ple_disk) |pd| .{
             .ple_disk = pd,
-            .pregathered_bf16 = pregathered_ple_bf16,
+            .pregathered = pregathered_ple,
         } else null;
 
         const rcpt = try forward_dataflow.executeForwardStepTreeWithTopKAndCachedPle(
@@ -2142,19 +2143,6 @@ pub const MetalExecutor = struct {
     /// forward pass for `tokens` on `slot`, updating persistent GDN/conv/KV/QSA state,
     /// recording `telemetry`, verifying fail-closed hot-path call floors, and populating
     /// `slot_states[slot].logits_f32`.
-    fn advancePlePrevCtx(
-        prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32,
-        ctx_len: usize,
-        chunk: []const u32,
-    ) [ple_hash.MAX_NGRAM_SIZE]u32 {
-        var next_ctx = prev_ctx;
-        for (0..ctx_len) |k| {
-            const idx_seq = chunk.len + k;
-            next_ctx[k] = if (idx_seq < ctx_len) prev_ctx[idx_seq] else chunk[idx_seq - ctx_len];
-        }
-        return next_ctx;
-    }
-
     fn buildNextChunkPlePrefetch(
         self: *MetalExecutor,
         nh_opt: ?*const ple_hash.NgramHash,
@@ -2209,7 +2197,7 @@ pub const MetalExecutor = struct {
             if (ple_ngram != null and self.slot_states[slot].ple_prev_valid) {
                 for (0..ple_ctx_len) |k| cur_prev_ctx[k] = self.slot_states[slot].ple_prev_toks[k];
             }
-            var has_prefetched = false;
+            var pending_pf: ?forward_dataflow.PreGatheredPle = null;
             var pos: usize = 0;
             while (pos < prefix.len) {
                 const end = @min(pos + self.prefill_chunk, prefix.len);
@@ -2228,20 +2216,27 @@ pub const MetalExecutor = struct {
                 else
                     .{};
 
-                var pregathered: ?[]const u16 = null;
-                if (has_prefetched) {
+                var pregathered: ?forward_dataflow.PreGatheredPle = null;
+                if (pending_pf) |pf| {
                     try self.ple_disk.?.waitGatherAsync();
-                    pregathered = self.ple_prefetch_buf[0 .. cur_chunk.len * @as(usize, self.ple_emb_dim)];
-                    has_prefetched = false;
+                    pregathered = pf;
+                    pending_pf = null;
                 }
 
-                const next_prev_ctx = advancePlePrevCtx(cur_prev_ctx, ple_ctx_len, cur_chunk);
+                var next_prev_ctx = cur_prev_ctx;
+                if (ple_ctx_len > 0) ple_hash.advancePrevCtx(cur_prev_ctx[0..ple_ctx_len], cur_chunk, next_prev_ctx[0..ple_ctx_len]);
                 const next_slice: []const u32 = if (end < prefix.len)
                     prefix[end..@min(end + self.prefill_chunk, prefix.len)]
                 else
                     tokens[tokens.len - 1 .. tokens.len];
                 const next_pf = self.buildNextChunkPlePrefetch(ple_ngram, next_prev_ctx, next_slice);
-                if (next_pf != null) has_prefetched = true;
+                if (next_pf) |np| {
+                    pending_pf = .{
+                        .bf16 = np.out_bf16,
+                        .prev_ctx = np.prev_ctx,
+                        .tokens = np.next_tokens,
+                    };
+                }
 
                 const kv0 = self.slot_states[slot].kv_pos;
                 const rt0 = self.last_runtime_compile_count;
@@ -2256,15 +2251,17 @@ pub const MetalExecutor = struct {
                     telemetry,
                     tap_policy,
                 );
+                if (pregathered != null) self.ple_prefetch_hits += 1;
                 self.logStepTiming("prefill_1a", end - pos, kv0, false, chunk_rcpt, rt0);
                 cur_prev_ctx = next_prev_ctx;
                 pos = end;
             }
             // Phase 1B: forward final prompt token alone (`m = 1`, `.decode_batch`, `emit_logits = true`).
-            var tail_pregathered: ?[]const u16 = null;
-            if (has_prefetched) {
+            var tail_pregathered: ?forward_dataflow.PreGatheredPle = null;
+            if (pending_pf) |pf| {
                 try self.ple_disk.?.waitGatherAsync();
-                tail_pregathered = self.ple_prefetch_buf[0..@as(usize, self.ple_emb_dim)];
+                tail_pregathered = pf;
+                pending_pf = null;
             }
             const ds_pending: u32 = if (slot < self.dflash2_slots.len) self.dflash2_slots[slot].pending_append_rows else 0;
             const tail_policy: DFlash2TapPolicy = if (df2_win > 0 and ds_pending < df2_win)
@@ -2289,6 +2286,7 @@ pub const MetalExecutor = struct {
                 telemetry,
                 tail_policy,
             );
+            if (tail_pregathered != null) self.ple_prefetch_hits += 1;
             self.last_receipt = rcpt;
             self.logStepTiming("prefill_1b", 1, kv1, true, rcpt, rt1);
             return rcpt;
@@ -2300,7 +2298,7 @@ pub const MetalExecutor = struct {
             if (ple_ngram != null and self.slot_states[slot].ple_prev_valid) {
                 for (0..ple_ctx_len) |k| cur_prev_ctx[k] = self.slot_states[slot].ple_prev_toks[k];
             }
-            var has_prefetched = false;
+            var pending_pf: ?forward_dataflow.PreGatheredPle = null;
             var pos: usize = 0;
             var last_rcpt: gpu_step.StepReceipt = undefined;
             while (pos < tokens.len) {
@@ -2313,19 +2311,26 @@ pub const MetalExecutor = struct {
                 else
                     .{};
 
-                var pregathered: ?[]const u16 = null;
-                if (has_prefetched) {
+                var pregathered: ?forward_dataflow.PreGatheredPle = null;
+                if (pending_pf) |pf| {
                     try self.ple_disk.?.waitGatherAsync();
-                    pregathered = self.ple_prefetch_buf[0 .. cur_chunk.len * @as(usize, self.ple_emb_dim)];
-                    has_prefetched = false;
+                    pregathered = pf;
+                    pending_pf = null;
                 }
 
-                const next_prev_ctx = advancePlePrevCtx(cur_prev_ctx, ple_ctx_len, cur_chunk);
+                var next_prev_ctx = cur_prev_ctx;
+                if (ple_ctx_len > 0) ple_hash.advancePrevCtx(cur_prev_ctx[0..ple_ctx_len], cur_chunk, next_prev_ctx[0..ple_ctx_len]);
                 const next_pf = if (end < tokens.len)
                     self.buildNextChunkPlePrefetch(ple_ngram, next_prev_ctx, tokens[end..@min(end + self.prefill_chunk, tokens.len)])
                 else
                     null;
-                if (next_pf != null) has_prefetched = true;
+                if (next_pf) |np| {
+                    pending_pf = .{
+                        .bf16 = np.out_bf16,
+                        .prev_ctx = np.prev_ctx,
+                        .tokens = np.next_tokens,
+                    };
+                }
 
                 const kv0 = self.slot_states[slot].kv_pos;
                 const rt0 = self.last_runtime_compile_count;
@@ -2340,6 +2345,7 @@ pub const MetalExecutor = struct {
                     telemetry,
                     tap_policy,
                 );
+                if (pregathered != null) self.ple_prefetch_hits += 1;
                 self.logStepTiming("prefill", end - pos, kv0, chunk_emit, last_rcpt, rt0);
                 cur_prev_ctx = next_prev_ctx;
                 pos = end;
@@ -2530,6 +2536,11 @@ pub const MetalExecutor = struct {
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!GreedySpecRoundResult {
         if (!self.verify_ready) return error.VerifyUnsupported;
+        if (self.cfg.has_ple and self.weights.ple_table == null and self.ple_disk != null) {
+            // Chained GPU-only draft->verify requires resident GPU PLE; cached PLE uses host-token
+            // verify (`verifySpeculativeTree*`) so draft tokens are already on host.
+            return error.VerifyUnsupported;
+        }
         if (slot >= self.slot_states.len) return error.InvalidSlot;
         const sl = &self.slot_states[slot];
         const drafter_kind: spec_decode.DrafterKind = self.activeDrafterKind() orelse blk_dk: {
@@ -2619,11 +2630,6 @@ pub const MetalExecutor = struct {
 
         const verify_argmax_gpu = try self.scratch_arena.allocTensor(&.{@intCast(m_verify)}, .int32);
         var ple_prev_hist_opt: ?qs.Tensor = null;
-        if (self.cfg.has_ple and self.weights.ple_table == null and self.ple_disk != null) {
-            // Chained GPU-only draft->verify requires resident GPU PLE; cached PLE uses host-token
-            // verify (`verifySpeculativeTree*`) so draft tokens are already on host.
-            return error.VerifyUnsupported;
-        }
         if (self.cfg.has_ple and self.weights.ple_table != null) {
             if (ple_ngram) |nh| {
                 if (nh.n_heads > 0 and nh.ngram_size >= 2 and nh.ngram_size <= ple_hash.MAX_NGRAM_SIZE) {
@@ -3131,7 +3137,7 @@ pub const MetalExecutor = struct {
 
         const cached_ple_opt: ?forward_dataflow.PleCachedStepInput = if (self.ple_disk) |pd| .{
             .ple_disk = pd,
-            .pregathered_bf16 = null,
+            .pregathered = null,
         } else null;
 
         const prep = try forward_dataflow.prepareForwardStepTreeWithCachedPle(

@@ -178,6 +178,7 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.InvalidRouteValue => withDetail(.unsupported, "invalid options_json key 'route' (expected auto|hint8|oq4e|rdna_gguf)", detail),
         error.InvalidPrefillChunkValue => withDetail(.unsupported, "invalid options_json key 'prefill_chunk' (expected integer >= 1)", detail),
         error.InvalidPleModeValue => withDetail(.unsupported, "invalid options_json key 'ple_mode' (expected cached|resident)", detail),
+        error.UnsupportedPleModeForRoute => withDetail(.unsupported, "ple_mode='cached' is not supported on route 'rdna_gguf'", detail),
         error.UnknownOptionKey => withDetail(.unsupported, "unknown key in options_json (allowed: route, prefill_chunk, ple_mode)", detail),
         error.MemoryBudgetExceeded, error.ArenaOutOfMemory => withDetail(.too_large, "qwen4 memory requirement exceeds memory_budget", detail),
         error.MissingPleTable => withDetail(.unsupported, "qwen4 config has PLE layers but no PLE table was found", detail),
@@ -218,6 +219,9 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
     const active = route_mod.resolveRoute(opts.route, cfg.pack_format) catch |err| {
         return verdictFromOpenError(err, &refusal);
     };
+    const resolved_ple_mode = @import("shared/ple_storage.zig").resolvePleMode(opts.ple_mode, active) catch |err| {
+        return verdictFromOpenError(err, &refusal);
+    };
     const ctx_win: u32 = if (o.context > 0) o.context else 32768;
     const conc: u32 = if (o.max_concurrent > 0) o.max_concurrent else 1;
     const resolved_chunk = route_mod.resolvePrefillChunk(opts.prefill_chunk, ctx_win);
@@ -239,7 +243,7 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
             model_dir,
             cfg,
             active,
-            opts.ple_mode,
+            resolved_ple_mode,
             ctx_win,
             resolved_chunk,
             conc,
@@ -558,7 +562,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         .{
             @tagName(handle.engine.active_route),
             @tagName(handle.engine.cfg.pack_format),
-            handle.engine.resolved_ple_mode.name(),
+            handle.engine.ple_mode.name(),
             handle.engine.cfg.num_hidden_layers,
             handle.engine.context_window,
             handle.engine.prefill_chunk,

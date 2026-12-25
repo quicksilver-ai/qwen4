@@ -38,7 +38,7 @@ pub const ProbeResult = struct {
     model_type: []const u8,
 };
 
-pub const OpenError = config.ParseError || route.ParseError || route.ResolveError || routes.types.ValidationError || suppress.SuppressMaskError || error{
+pub const OpenError = config.ParseError || route.ParseError || route.ResolveError || ple_storage.ResolveModeError || routes.types.ValidationError || suppress.SuppressMaskError || error{
     ConfigFileNotFound,
     ConfigReadFailed,
     InvalidConcurrency,
@@ -58,8 +58,7 @@ pub const Engine = struct {
     allocator: Allocator,
     cfg: config.Config,
     active_route: route.ActiveRoute,
-    ple_mode: ?ple_storage.PleMode = null,
-    resolved_ple_mode: ple_storage.PleMode = .cached,
+    ple_mode: ple_storage.PleMode = .cached,
     summary: routes.types.RouteManifestSummary,
     context_window: u32,
     prefill_chunk: u32,
@@ -116,7 +115,7 @@ pub const Engine = struct {
         }
 
         const active_route = try route.resolveRoute(opts.route, cfg.pack_format);
-        const resolved_ple_mode = ple_storage.resolvePleMode(opts.ple_mode, active_route);
+        const ple_mode = try ple_storage.resolvePleMode(opts.ple_mode, active_route);
         const resolved_chunk = route.resolvePrefillChunk(opts.prefill_chunk, params.context_window);
 
         // Enforce memory budget across ALL concurrent slots, not just 1 slot!
@@ -157,8 +156,7 @@ pub const Engine = struct {
             .allocator = allocator,
             .cfg = cfg,
             .active_route = active_route,
-            .ple_mode = opts.ple_mode,
-            .resolved_ple_mode = resolved_ple_mode,
+            .ple_mode = ple_mode,
             .summary = summary,
             .context_window = params.context_window,
             .prefill_chunk = resolved_chunk,
