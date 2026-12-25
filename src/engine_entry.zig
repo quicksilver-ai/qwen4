@@ -1468,9 +1468,10 @@ pub const Qwen4EngineRuntime = struct {
                         }
                         cur_root = forced_toks.items[0];
                     }
-                    const use_chained_greedy = isPureGreedy(req.sampling);
+                    const is_pure_greedy = isPureGreedy(req.sampling);
+                    const use_chained_greedy = is_pure_greedy and !vtable_mod.usesCachedPle(self.model_handle);
                     const use_selector_tree = noSamplingPenalties(req.sampling) and has_df2_tree;
-                    const is_stochastic_spec = use_selector_tree and !use_chained_greedy;
+                    const is_stochastic_spec = use_selector_tree and !is_pure_greedy;
                     const use_gpu_topk_spec = is_stochastic_spec and usesGpuTopK(req.sampling, self.model_info.vocab_size);
                     var next_tree_opt: ?spec_tree.SpecTree = null;
                     while (emitted < req.max_tokens) {

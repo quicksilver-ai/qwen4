@@ -11785,3 +11785,411 @@ test "qwen4 HINT8 small-M trunk MoE: M=1 matches encodeMoeM1 & M=2..8,12,13,16 m
     }
     std.debug.print("[qwen4 HINT8 small-M MoE] PASS: M=1 == encodeMoeM1 (0 ULP), M=2..8,12,13,16 == M=1 (0 ULP across all rows)\n", .{});
 }
+
+test "qwen4 #53 GPU 0-ULP parity: PleDiskTable (.cached) matches encodePleGatherHost (.resident) across all 4 formats" {
+    const alloc = std.testing.allocator;
+    var ctx = qs.Context.init(alloc) catch return;
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const eos: u32 = 151645;
+    const NGRAM_SZ: usize = 3;
+    const HPN: usize = 4;
+    const N_HEADS: usize = (NGRAM_SZ - 1) * HPN;
+    const DIM: usize = 128;
+    const M: usize = 24;
+    const nh = try qwen4.ple_hash.NgramHash.init(248320, NGRAM_SZ, HPN, 64, 16, 1234, 0, eos);
+    const total_rows: usize = @intCast(nh.total_rows);
+
+    var prev_ctx: [qwen4.ple_hash.MAX_NGRAM_SIZE]u32 = @splat(eos);
+    prev_ctx[0] = 42;
+    prev_ctx[1] = 99;
+    var tokens: [M]u32 = undefined;
+    for (0..M) |i| tokens[i] = if (i == 9) eos else @intCast(1000 + i * 37);
+
+    var arena = try ctx.createArena(16 * 1024 * 1024);
+    defer arena.deinit();
+
+    const toks_t = try arena.allocTensor(&.{ @intCast(M), @intCast(NGRAM_SZ) }, .uint32);
+    const toks_s = toks_t.hostSlice(u32).?;
+    for (0..M) |ti| {
+        toks_s[ti * NGRAM_SZ + 0] = tokens[ti];
+        toks_s[ti * NGRAM_SZ + 1] = if (ti >= 1) tokens[ti - 1] else prev_ctx[1];
+        toks_s[ti * NGRAM_SZ + 2] = if (ti >= 2) tokens[ti - 2] else if (ti == 1) prev_ctx[1] else prev_ctx[0];
+    }
+    const params_t = try arena.allocTensor(&.{81}, .int64);
+    const out_gpu_t = try arena.allocTensor(&.{ @intCast(M), @intCast(N_HEADS), @intCast(DIM) }, .bfloat16);
+
+    const out_disk_lin = try alloc.alloc(u16, M * N_HEADS * DIM);
+    defer alloc.free(out_disk_lin);
+    const out_disk_win = try alloc.alloc(u16, M * N_HEADS * DIM);
+    defer alloc.free(out_disk_win);
+    const out_disk_async = try alloc.alloc(u16, M * N_HEADS * DIM);
+    defer alloc.free(out_disk_async);
+
+    const formats = [_]struct {
+        mw_fmt: qwen4.metal_weights.WrappedPleFormat,
+        gpu_fmt: qwen4_model.dispatch.PleRowFormat,
+        row_bytes: usize,
+    }{
+        .{ .mw_fmt = .bf16, .gpu_fmt = .bf16, .row_bytes = DIM * 2 },
+        .{ .mw_fmt = .hint4l_g16, .gpu_fmt = .hint4l_g16, .row_bytes = 72 },
+        .{ .mw_fmt = .hint4xl_g16_m8, .gpu_fmt = .hint4xl_g16_m8, .row_bytes = 76 },
+        .{ .mw_fmt = .q4_g32, .gpu_fmt = .q4_g32, .row_bytes = 80 },
+    };
+
+    for (formats) |fspec| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const r0 = total_rows / 2;
+        const r1 = total_rows - r0;
+
+        var rng = std.Random.DefaultPrng.init(@as(u64, 0x53_0000) + @as(u64, @intFromEnum(fspec.mw_fmt)));
+        const r = rng.random();
+
+        const raw_bytes = try alloc.alignedAlloc(u8, .@"2", total_rows * fspec.row_bytes);
+        defer alloc.free(raw_bytes);
+        if (fspec.mw_fmt == .bf16) {
+            fillBf16(std.mem.bytesAsSlice(u16, raw_bytes), 0x53_BF16, 1.5);
+        } else {
+            for (0..total_rows) |ri| {
+                const row = raw_bytes[ri * fspec.row_bytes ..][0..fspec.row_bytes];
+                for (row[0..64]) |*b| b.* = r.int(u8);
+                switch (fspec.mw_fmt) {
+                    .hint4l_g16 => {
+                        std.mem.writeInt(u32, row[64..68], r.int(u32), .little);
+                        const sc: f32 = 0.01 + r.float(f32) * 0.05;
+                        std.mem.writeInt(u32, row[68..72], @bitCast(sc), .little);
+                    },
+                    .hint4xl_g16_m8 => {
+                        for (row[64..72]) |*m| m.* = r.int(u8);
+                        const sc: f32 = 0.01 + r.float(f32) * 0.05;
+                        std.mem.writeInt(u32, row[72..76], @bitCast(sc), .little);
+                    },
+                    .q4_g32 => {
+                        for (0..4) |g| {
+                            const sc: f32 = 0.01 + r.float(f32) * 0.2;
+                            const bi: f32 = (r.float(f32) - 0.5) * 0.4;
+                            std.mem.writeInt(u16, row[64 + g * 2 ..][0..2], qs.f32ToBf16(sc), .little);
+                            std.mem.writeInt(u16, row[72 + g * 2 ..][0..2], qs.f32ToBf16(bi), .little);
+                        }
+                    },
+                    .bf16 => unreachable,
+                }
+            }
+        }
+
+        // Write a real multi-shard SafeTensors file for this format.
+        var hdr: std.ArrayList(u8) = .empty;
+        defer hdr.deinit(alloc);
+        var payload_all: std.ArrayList(u8) = .empty;
+        defer payload_all.deinit(alloc);
+        const appendEntry = struct {
+            fn call(a: std.mem.Allocator, h: *std.ArrayList(u8), p: *std.ArrayList(u8), first: bool, name: []const u8, dtype: []const u8, d0: u64, d1: u64, bytes: []const u8) !void {
+                if (!first) try h.append(a, ',');
+                const off0 = p.items.len;
+                try p.appendSlice(a, bytes);
+                const off1 = p.items.len;
+                const entry = try std.fmt.allocPrint(a, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ name, dtype, d0, d1, off0, off1 });
+                defer a.free(entry);
+                try h.appendSlice(a, entry);
+            }
+        }.call;
+
+        try hdr.append(alloc, '{');
+        if (fspec.mw_fmt == .q4_g32) {
+            const w0 = try alloc.alloc(u8, r0 * 64);
+            defer alloc.free(w0);
+            const s0 = try alloc.alloc(u8, r0 * 8);
+            defer alloc.free(s0);
+            const b0 = try alloc.alloc(u8, r0 * 8);
+            defer alloc.free(b0);
+            const w1 = try alloc.alloc(u8, r1 * 64);
+            defer alloc.free(w1);
+            const s1 = try alloc.alloc(u8, r1 * 8);
+            defer alloc.free(s1);
+            const b1 = try alloc.alloc(u8, r1 * 8);
+            defer alloc.free(b1);
+            for (0..r0) |ri| {
+                const row = raw_bytes[ri * 80 ..][0..80];
+                @memcpy(w0[ri * 64 ..][0..64], row[0..64]);
+                @memcpy(s0[ri * 8 ..][0..8], row[64..72]);
+                @memcpy(b0[ri * 8 ..][0..8], row[72..80]);
+            }
+            for (0..r1) |ri| {
+                const row = raw_bytes[(r0 + ri) * 80 ..][0..80];
+                @memcpy(w1[ri * 64 ..][0..64], row[0..64]);
+                @memcpy(s1[ri * 8 ..][0..8], row[64..72]);
+                @memcpy(b1[ri * 8 ..][0..8], row[72..80]);
+            }
+            try appendEntry(alloc, &hdr, &payload_all, true, "model.layers.1.ple.ple_embedding.ngram_embedding.shards.0.weight", "U32", r0, 16, w0);
+            try appendEntry(alloc, &hdr, &payload_all, false, "model.layers.1.ple.ple_embedding.ngram_embedding.shards.0.scales", "BF16", r0, 4, s0);
+            try appendEntry(alloc, &hdr, &payload_all, false, "model.layers.1.ple.ple_embedding.ngram_embedding.shards.0.biases", "BF16", r0, 4, b0);
+            try appendEntry(alloc, &hdr, &payload_all, false, "model.layers.1.ple.ple_embedding.ngram_embedding.shards.1.weight", "U32", r1, 16, w1);
+            try appendEntry(alloc, &hdr, &payload_all, false, "model.layers.1.ple.ple_embedding.ngram_embedding.shards.1.scales", "BF16", r1, 4, s1);
+            try appendEntry(alloc, &hdr, &payload_all, false, "model.layers.1.ple.ple_embedding.ngram_embedding.shards.1.biases", "BF16", r1, 4, b1);
+        } else {
+            const dt_s: []const u8 = if (fspec.mw_fmt == .bf16) "BF16" else "U8";
+            const d1: u64 = if (fspec.mw_fmt == .bf16) DIM else fspec.row_bytes;
+            try appendEntry(alloc, &hdr, &payload_all, true, "model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight", dt_s, r0, d1, raw_bytes[0 .. r0 * fspec.row_bytes]);
+            try appendEntry(alloc, &hdr, &payload_all, false, "model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight", dt_s, r1, d1, raw_bytes[r0 * fspec.row_bytes ..]);
+        }
+        try hdr.append(alloc, '}');
+        while ((hdr.items.len % 8) != 0) try hdr.append(alloc, ' ');
+
+        var st_file: std.ArrayList(u8) = .empty;
+        defer st_file.deinit(alloc);
+        var hlen: [8]u8 = undefined;
+        std.mem.writeInt(u64, &hlen, hdr.items.len, .little);
+        try st_file.appendSlice(alloc, &hlen);
+        try st_file.appendSlice(alloc, hdr.items);
+        try st_file.appendSlice(alloc, payload_all.items);
+        try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = st_file.items });
+
+        const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+        defer alloc.free(dir_path);
+        var idx = try qwen4.checkpoint_loader.indexCheckpointDir(alloc, dir_path);
+        defer idx.deinit();
+
+        // 1. Resident GPU load + encodePleGatherHost
+        var tbl_arena = try ctx.createArena(4 * 1024 * 1024);
+        defer tbl_arena.deinit();
+        const loaded = (try qwen4.metal_weights.loadWrappedPleTableAny(&tbl_arena, &idx, "model.layers.1")).?;
+
+        const ps = params_t.hostSlice(i64).?;
+        @memset(ps, 0);
+        ps[0] = M;
+        ps[1] = N_HEADS;
+        ps[2] = HPN;
+        ps[3] = NGRAM_SZ;
+        ps[4] = eos;
+        ps[5] = DIM;
+        ps[6] = @intCast(loaded.row_bytes);
+        ps[7] = @intFromEnum(fspec.gpu_fmt);
+        for (0..NGRAM_SZ) |k| ps[8 + k] = nh.multipliers[k];
+        for (0..N_HEADS) |h| {
+            ps[16 + h] = nh.vocab[h];
+            ps[48 + h] = nh.offsets[h];
+        }
+        @memset(out_gpu_t.hostSlice(u16).?, 0xDEAD);
+
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try qwen4_model.dispatch.encodePleGatherHost(ctx.dev, &ctx.pipelines, &enc, .{
+            .table = loaded.table,
+            .toks = toks_t,
+            .params_i64 = params_t,
+            .out = out_gpu_t,
+        }, .{ .total_tokens = M, .n_heads = N_HEADS, .format = fspec.gpu_fmt });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        // 2. Cached OS-page-cache PleDiskTable (sync linear + sync windows + async lookahead)
+        const pd = try qwen4.ple_storage.PleDiskTable.create(alloc, &idx, "model.layers.1", 4);
+        defer pd.destroy();
+
+        try pd.gatherLinear(&nh, prev_ctx, &tokens, DIM, out_disk_lin);
+        try pd.gatherWindows(&nh, toks_s[0 .. M * NGRAM_SZ], M, DIM, out_disk_win);
+        pd.submitGatherLinearAsync(&nh, prev_ctx, &tokens, DIM, out_disk_async);
+        try pd.waitGatherAsync();
+
+        const gpu_s = out_gpu_t.hostSlice(u16).?;
+        const diff_lin = countDiffU16(gpu_s, out_disk_lin);
+        const diff_win = countDiffU16(gpu_s, out_disk_win);
+        const diff_async = countDiffU16(gpu_s, out_disk_async);
+        std.debug.print("[qwen4 #53 0-ULP] PleDiskTable vs GPU encodePleGatherHost ({s}): diff_lin={d} diff_win={d} diff_async={d}\n", .{
+            @tagName(fspec.mw_fmt), diff_lin, diff_win, diff_async,
+        });
+        try std.testing.expectEqual(@as(usize, 0), diff_lin);
+        try std.testing.expectEqual(@as(usize, 0), diff_win);
+        try std.testing.expectEqual(@as(usize, 0), diff_async);
+    }
+}
+
+test "qwen4 #53 GPU E2E: MetalExecutor cached default vs resident is 0-ULP bit-exact across multi-chunk lookahead prefill + decode and fails closed on read error" {
+    var probe_ctx = qs.Context.init(std.testing.allocator) catch return;
+    const has_nax = (probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax());
+    probe_ctx.deinit();
+    if (!has_nax) return;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cfg_json =
+        \\{
+        \\  "model_type": "qwen4_moe",
+        \\  "vocab_size": 512,
+        \\  "hidden_size": 256,
+        \\  "num_hidden_layers": 2,
+        \\  "num_attention_heads": 4,
+        \\  "num_key_value_heads": 2,
+        \\  "head_dim": 64,
+        \\  "full_attention_interval": 2,
+        \\  "hc_count": 4,
+        \\  "hc_lowrank": 64,
+        \\  "num_experts": 8,
+        \\  "num_experts_per_tok": 2,
+        \\  "moe_intermediate_size": 256,
+        \\  "shared_expert_intermediate_size": 256,
+        \\  "ple_layer_ids": [2],
+        \\  "ngram_size": 3,
+        \\  "heads_per_ngram": 1,
+        \\  "ngram_vocab_size_base": 64,
+        \\  "hint8_quant": { "block_size": 256, "hadamard": 256 }
+        \\}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+    const cfg = try qwen4.config.parseConfigJson(alloc, cfg_json);
+    var nh_cached = try qwen4.ple_hash.NgramHash.init(
+        cfg.vocab_size,
+        cfg.ple.ngram_size,
+        cfg.ple.heads_per_ngram,
+        cfg.ple.ngram_vocab_size_base,
+        cfg.ple.divisible_by,
+        cfg.ple.seed,
+        0,
+        cfg.ngram_eos,
+    );
+    var nh_res = nh_cached;
+
+    var tensors: std.ArrayList(SynthTensor) = .empty;
+    defer {
+        for (tensors.items) |t| {
+            alloc.free(t.name);
+            alloc.free(t.shape);
+            alloc.free(t.bytes);
+        }
+        tensors.deinit(alloc);
+    }
+
+    try addSynthBf16Tensor(alloc, &tensors, "model.embed_tokens.weight", &.{ 512, 256 }, 0.25);
+    try addSynthTensor(alloc, &tensors, "lm_head.weight", "I8", &.{ 512, 256 }, 5, 1);
+    try addSynthF32Tensor(alloc, &tensors, "lm_head.scales", &.{ 1, 512 }, 0.01);
+    try addSynthHcBlock(alloc, &tensors, "model.hyper_connection_mixer", false);
+
+    for (0..2) |li| {
+        var lb: [128]u8 = undefined;
+        const base = try std.fmt.bufPrint(&lb, "model.layers.{d}", .{li});
+        var kb: [256]u8 = undefined;
+        try addSynthHcBlock(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.attn_hyper_connection", .{base}), true);
+        try addSynthHcBlock(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp_hyper_connection", .{base}), true);
+
+        if (li == 0) {
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_qkv.weight", .{base}), &.{ 512, 256 }, 0.1);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_z.weight", .{base}), &.{ 256, 256 }, 0.1);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_a.weight", .{base}), &.{ 4, 256 }, 0.1);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_b.weight", .{base}), &.{ 4, 256 }, 0.1);
+            try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.out_proj.weight", .{base}), "I8", &.{ 256, 256 }, 3, 1);
+            try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.out_proj.scales", .{base}), &.{ 1, 256 }, 0.01);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.conv1d.weight", .{base}), &.{ 512, 4 }, 0.2);
+            try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.A_log", .{base}), &.{4}, -0.1);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.dt_bias", .{base}), &.{4}, 0.2);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.norm.weight", .{base}), &.{64}, 1.0);
+        } else {
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.q_proj.weight", .{base}), &.{ 512, 256 }, 0.1);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.k_proj.weight", .{base}), &.{ 128, 256 }, 0.1);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.v_proj.weight", .{base}), &.{ 128, 256 }, 0.1);
+            try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.o_proj.weight", .{base}), "I8", &.{ 256, 256 }, 3, 1);
+            try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.o_proj.scales", .{base}), &.{ 1, 256 }, 0.01);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.q_norm.weight", .{base}), &.{64}, 1.0);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.k_norm.weight", .{base}), &.{64}, 1.0);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.index_qk_proj.weight", .{base}), &.{ 640, 256 }, 0.1);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.q_layernorm.weight", .{base}), &.{128}, 1.0);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.k_layernorm.weight", .{base}), &.{128}, 1.0);
+
+            // Layer 1 PLE weights + non-uniform BF16 PLE table (`total_rows x 128`).
+            const ple_rows: usize = @intCast(nh_cached.total_rows);
+            const ple_u16 = try alloc.alloc(u16, ple_rows * 128);
+            defer alloc.free(ple_u16);
+            fillBf16(ple_u16, 0x53_E2E_01, 0.5);
+            const ple_raw = try alloc.alloc(u8, ple_rows * 128 * 2);
+            @memcpy(ple_raw, std.mem.sliceAsBytes(ple_u16));
+            try tensors.append(alloc, .{
+                .name = try alloc.dupe(u8, try std.fmt.bufPrint(&kb, "{s}.ple.ple_embedding.weight", .{base})),
+                .dtype = "BF16",
+                .shape = try alloc.dupe(u64, &.{ ple_rows, 128 }),
+                .bytes = ple_raw,
+            });
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.key_proj.weight", .{base}), &.{ 1024, 256 }, 0.1);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.value_proj.weight", .{base}), &.{ 256, 256 }, 0.1);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.norm_key.weight", .{base}), &.{256}, 1.0);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.norm_query.weight", .{base}), &.{256}, 1.0);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.norm_conv.weight", .{base}), &.{256}, 1.0);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.conv1d.weight", .{base}), &.{ 1024, 2 }, 0.15);
+        }
+
+        try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.gate.weight", .{base}), &.{ 8, 256 }, 0.1);
+        try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert_gate.weight", .{base}), &.{256}, 0.2);
+        try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.gate_proj.weight", .{base}), &.{ 256, 256 }, 0.1);
+        try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.up_proj.weight", .{base}), &.{ 256, 256 }, 0.1);
+        try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.down_proj.weight", .{base}), &.{ 256, 256 }, 0.1);
+        try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj.weight", .{base}), "I8", &.{ 8, 512, 256 }, 3, 1);
+        try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj.scales", .{base}), &.{ 8, 1, 512 }, 0.01);
+        try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj.weight", .{base}), "I8", &.{ 8, 256, 256 }, 3, 1);
+        try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj.scales", .{base}), &.{ 8, 1, 256 }, 0.01);
+    }
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir_path);
+    const st_path = try std.fs.path.join(alloc, &.{ dir_path, "model.safetensors" });
+    defer alloc.free(st_path);
+    try writeSyntheticSafetensors(alloc, io, st_path, tensors.items);
+
+    // Default HINT8 (`ple_mode = null`) resolves to `.cached`; compare against explicit `.resident`.
+    var exec_cached = try qwen4.metal_executor.MetalExecutor.initWithOptions(
+        alloc, dir_path, cfg, .hint8, null, 256, 8, 1, 0, &nh_cached, null, null,
+    );
+    defer exec_cached.deinit();
+    var exec_res = try qwen4.metal_executor.MetalExecutor.initWithOptions(
+        alloc, dir_path, cfg, .hint8, .resident, 256, 8, 1, 0, &nh_res, null, null,
+    );
+    defer exec_res.deinit();
+
+    try std.testing.expectEqual(qwen4.ple_storage.PleMode.cached, exec_cached.ple_mode);
+    try std.testing.expectEqual(qwen4.ple_storage.PleMode.resident, exec_res.ple_mode);
+    try std.testing.expect(exec_cached.usesCachedPle());
+    try std.testing.expect(!exec_res.usesCachedPle());
+    try std.testing.expect(exec_cached.weights.ple_table == null);
+    try std.testing.expect(exec_res.weights.ple_table != null);
+    try std.testing.expect(exec_cached.allocatedGpuArenaBytes() < exec_res.allocatedGpuArenaBytes());
+
+    // Multi-chunk prefill (25 tokens with chunk=8 -> 3 Phase 1A chunks + Phase 1B tail token with lookahead overlap)
+    // followed by 3 decode steps -> MUST be 0-ULP bit-exact identical to `.resident`!
+    var prompt: [25]u32 = undefined;
+    for (&prompt, 0..) |*tk, i| tk.* = @intCast((i * 19 + 7) % 500);
+    var tel_c: qwen4.call_telemetry.CallTelemetry = .{};
+    var tel_r: qwen4.call_telemetry.CallTelemetry = .{};
+    exec_cached.resetSlotState(0);
+    exec_res.resetSlotState(0);
+    _ = try exec_cached.runForwardStep(0, &prompt, .prefill, true, &nh_cached, &tel_c);
+    _ = try exec_res.runForwardStep(0, &prompt, .prefill, true, &nh_res, &tel_r);
+
+    const vocab: usize = cfg.vocab_size;
+    const lc0 = @as([*]const u32, @ptrCast(@alignCast(exec_cached.logitsRowPtr(0, 0).?)))[0..vocab];
+    const lr0 = @as([*]const u32, @ptrCast(@alignCast(exec_res.logitsRowPtr(0, 0).?)))[0..vocab];
+    try std.testing.expectEqualSlices(u32, lr0, lc0);
+
+    for ([_]u32{ 42, 137, 299 }) |dtok| {
+        const one = [_]u32{dtok};
+        _ = try exec_cached.runForwardStep(0, &one, .decode_batch, true, &nh_cached, &tel_c);
+        _ = try exec_res.runForwardStep(0, &one, .decode_batch, true, &nh_res, &tel_r);
+        const lcd = @as([*]const u32, @ptrCast(@alignCast(exec_cached.logitsRowPtr(0, 0).?)))[0..vocab];
+        const lrd = @as([*]const u32, @ptrCast(@alignCast(exec_res.logitsRowPtr(0, 0).?)))[0..vocab];
+        try std.testing.expectEqualSlices(u32, lrd, lcd);
+    }
+
+    // Fail-closed read error during a request: closing shard fd MUST return error.PleDiskReadFailed!
+    const pd = exec_cached.ple_disk.?;
+    const saved_fd = pd.store.fds[0];
+    pd.store.fds[0] = -1;
+    defer pd.store.fds[0] = saved_fd;
+    const fail_tok = [_]u32{77};
+    try std.testing.expectError(
+        error.PleDiskReadFailed,
+        exec_cached.runForwardStep(0, &fail_tok, .decode_batch, true, &nh_cached, &tel_c),
+    );
+    std.debug.print("[qwen4 #53 GPU E2E] PASS: cached vs resident 0-ULP bit-exact (prefill lookahead + decode) and fail-closed on read error\n", .{});
+}

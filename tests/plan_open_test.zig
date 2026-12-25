@@ -326,7 +326,22 @@ fn appendHcHint8(a: std.mem.Allocator, entries: *std.ArrayList(HdrEntry), base: 
 }
 
 fn writeVerifyReadyHint4lHeaderDir(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io) ![]const u8 {
-    const cfg_json =
+    return writeVerifyReadyHint4lHeaderDirOpts(a, dir, io, false);
+}
+
+fn writeVerifyReadyHint4lHeaderDirOpts(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, with_ple: bool) ![]const u8 {
+    const cfg_json = if (with_ple)
+        \\{"model_type":"qwen4_moe","text_config":{"model_type":"qwen4_moe_text","vocab_size":512,
+        \\"hidden_size":2048,"num_hidden_layers":4,"num_attention_heads":16,"num_key_value_heads":2,
+        \\"head_dim":256,"max_position_embeddings":32768,"full_attention_interval":4,"hc_count":4,
+        \\"hc_lowrank":256,"linear_conv_kernel_dim":4,"linear_key_head_dim":128,"linear_num_key_heads":16,
+        \\"linear_num_value_heads":32,"linear_value_head_dim":128,"indexer_n_heads":4,"indexer_head_dim":128,
+        \\"indexer_budget":2048,"indexer_compress_ratio":4,"indexer_kv_heads":1,"num_experts":8,
+        \\"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        \\"rms_norm_eps":1e-06,"rope_parameters":{"rope_theta":10000000,"partial_rotary_factor":0.25},
+        \\"ple_layer_ids":[2],"ngram_size":3,"heads_per_ngram":8,"ngram_vocab_size_base":1024},
+        \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
+    else
         \\{"model_type":"qwen4_moe","text_config":{"model_type":"qwen4_moe_text","vocab_size":512,
         \\"hidden_size":2048,"num_hidden_layers":4,"num_attention_heads":16,"num_key_value_heads":2,
         \\"head_dim":256,"max_position_embeddings":32768,"full_attention_interval":4,"hc_count":4,
@@ -376,6 +391,15 @@ fn writeVerifyReadyHint4lHeaderDir(a: std.mem.Allocator, dir: std.Io.Dir, io: st
         try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.mlp.shared_expert.up_proj", .{lb}), 512, 2048);
         try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.mlp.shared_expert.down_proj", .{lb}), 2048, 512);
         try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.mlp.shared_expert_gate.weight", .{lb}), .dtype = "BF16", .shape = &.{ 1, 2048 } });
+        if (with_ple and li == 1) {
+            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.ple_embedding.weight", .{lb}), .dtype = "BF16", .shape = &.{ 10000, 128 } });
+            try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.ple.key_proj", .{lb}), 8192, 2048);
+            try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.ple.value_proj", .{lb}), 2048, 2048);
+            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.norm_key.weight", .{lb}), .dtype = "BF16", .shape = &.{2048} });
+            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.norm_query.weight", .{lb}), .dtype = "BF16", .shape = &.{2048} });
+            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.norm_conv.weight", .{lb}), .dtype = "BF16", .shape = &.{2048} });
+            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.conv1d.weight", .{lb}), .dtype = "BF16", .shape = &.{ 8192, 2 } });
+        }
     }
     try dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
     try writeHeaderOnlySafetensors(a, dir, io, "model.safetensors", entries.items);
@@ -903,6 +927,106 @@ test "planOpen (#40): caller-owned stack Refusal isolates sequential and concurr
     t2.join();
     try testing.expectEqual(@as(u32, 0), wctx.failed.load(.monotonic));
 }
+
+test "planOpen (#53): ple_mode defaults cached on hint8 / resident on oq4e, omits wired PLE bytes, and fails closed on invalid value" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    // 1. HINT8 default (ple_mode=null) resolves to .cached (0 PLE bytes in weights_arena);
+    //    explicit .resident includes the full in-checkpoint PLE table in weights_arena.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const cfg_json = try writeVerifyReadyHint4lHeaderDirOpts(a, tmp.dir, io, true);
+        const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+        const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+
+        var plan_default = try exec_mod.MetalExecutor.planOpenWithPleMode(testing.allocator, model_dir, cfg, .hint8, null, 8192, 512, 1, 0, null, null, true, null);
+        defer plan_default.deinit();
+        var plan_res = try exec_mod.MetalExecutor.planOpenWithPleMode(testing.allocator, model_dir, cfg, .hint8, .resident, 8192, 512, 1, 0, null, null, true, null);
+        defer plan_res.deinit();
+
+        try testing.expectEqual(qwen4.ple_storage.PleMode.cached, plan_default.resolved_ple_mode);
+        try testing.expectEqual(qwen4.ple_storage.PleMode.resident, plan_res.resolved_ple_mode);
+        try testing.expect(plan_default.ple_table_bytes > 0);
+        try testing.expectEqual(plan_default.ple_table_bytes, plan_res.ple_table_bytes);
+        try testing.expect(plan_res.weights_arena_bytes > plan_default.weights_arena_bytes);
+        try testing.expectEqual(@as(u64, 0), plan_default.ple_arena_bytes);
+
+        // vtable load_bytes must match both default (.cached) and explicit ("resident"), and reject invalid ple_mode!
+        const DummyHost = struct {
+            fn log(_: *anyopaque, _: *const vt_mod.LogMsg) callconv(.c) void {}
+            fn wake(_: *anyopaque) callconv(.c) void {}
+        };
+        var dummy: u8 = 0;
+        const host: vt_mod.Host = .{ .ctx = @ptrCast(&dummy), .log = DummyHost.log, .wake = DummyHost.wake };
+        const vt = vt_mod.loadVtableV3();
+        var lb_default: u64 = 0;
+        const o_def: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(model_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(cfg_json),
+            .context = 8192,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of("{\"route\":\"hint8\"}"),
+            .host = &host,
+        };
+        try testing.expect(vt.load_bytes.?(&o_def, &lb_default).isOk());
+        try testing.expectEqual(plan_default.total_gpu_bytes, lb_default);
+
+        var lb_res: u64 = 0;
+        var o_res = o_def;
+        o_res.options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"ple_mode\":\"resident\"}");
+        try testing.expect(vt.load_bytes.?(&o_res, &lb_res).isOk());
+        try testing.expectEqual(plan_res.total_gpu_bytes, lb_res);
+
+        var lb_bad: u64 = 0;
+        var o_bad = o_def;
+        o_bad.options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"ple_mode\":\"mmap\"}");
+        const v_bad = vt.load_bytes.?(&o_bad, &lb_bad);
+        try testing.expectEqual(vt_mod.Verdict.Code.unsupported, v_bad.code);
+    }
+
+    // 2. oq4e default resolves to .resident; explicit .cached drops external ple_arena_bytes to 0
+    //    while still validating the external PLE table and recording ple_table_bytes > 0.
+    {
+        var model_tmp = testing.tmpDir(.{});
+        defer model_tmp.cleanup();
+        const cfg_json = try writeOq4eHeaderDir(a, model_tmp.dir, io, .{ .omit_ple_table = true });
+        const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+
+        var ple_tmp = testing.tmpDir(.{});
+        defer ple_tmp.cleanup();
+        const ple_entries = [_]HdrEntry{
+            .{ .name = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.0.weight", .dtype = "U32", .shape = &.{ 10000, 16 } },
+            .{ .name = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.0.scales", .dtype = "BF16", .shape = &.{ 10000, 2 } },
+            .{ .name = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.0.biases", .dtype = "BF16", .shape = &.{ 10000, 2 } },
+        };
+        try writeHeaderOnlySafetensors(a, ple_tmp.dir, io, "model.safetensors", &ple_entries);
+        const ple_dir = try ple_tmp.dir.realPathFileAlloc(io, ".", a);
+        const ple_dir_z = try std.fmt.allocPrintSentinel(a, "{s}", .{ple_dir}, 0);
+
+        _ = c_env.setenv("MLX_SERVE_QWEN4_NGRAM_TABLE", ple_dir_z.ptr, 1);
+        defer _ = c_env.unsetenv("MLX_SERVE_QWEN4_NGRAM_TABLE");
+
+        const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+        var plan_oq_def = try exec_mod.MetalExecutor.planOpenWithPleMode(testing.allocator, model_dir, cfg, .oq4e, null, 8192, 512, 1, 0, null, null, true, null);
+        defer plan_oq_def.deinit();
+        var plan_oq_cached = try exec_mod.MetalExecutor.planOpenWithPleMode(testing.allocator, model_dir, cfg, .oq4e, .cached, 8192, 512, 1, 0, null, null, true, null);
+        defer plan_oq_cached.deinit();
+
+        try testing.expectEqual(qwen4.ple_storage.PleMode.resident, plan_oq_def.resolved_ple_mode);
+        try testing.expectEqual(qwen4.ple_storage.PleMode.cached, plan_oq_cached.resolved_ple_mode);
+        try testing.expect(plan_oq_def.ple_arena_bytes > 0);
+        try testing.expectEqual(@as(u64, 0), plan_oq_cached.ple_arena_bytes);
+        try testing.expectEqual(plan_oq_def.ple_table_bytes, plan_oq_cached.ple_table_bytes);
+    }
+}
+
 
 
 

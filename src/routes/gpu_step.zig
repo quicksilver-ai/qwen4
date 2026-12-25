@@ -121,16 +121,65 @@ pub const StepScope = struct {
         if (first_err) |e| return e;
         return final_tm;
     }
+
+    /// Ends the active compute encoder and submits the final command buffer asynchronously
+    /// so the host can overlap next-chunk PLE disk reads while the GPU executes this step.
+    /// Must be followed by `waitSubmitted()` (or `abort()` on error).
+    pub fn commitAsyncFinal(self: *StepScope) qs.Error!void {
+        if (self.enc_open) {
+            self.enc.end();
+            self.enc_open = false;
+        }
+        try self.cb.commitAsync();
+        if (self.pending_count < MAX_PENDING_CBS) {
+            self.pending_cbs[self.pending_count] = self.cb;
+            self.pending_count += 1;
+            self.cb.raw = null;
+        }
+    }
+
+    /// Waits for all command buffers submitted via `flushAsync` / `commitAsyncFinal`.
+    pub fn waitSubmitted(self: *StepScope) qs.Error!qs.GpuTiming {
+        var merged_tm: qs.GpuTiming = .{};
+        var first_err: ?qs.Error = null;
+        for (self.pending_cbs[0..self.pending_count], 0..) |*pcb, idx| {
+            if (pcb.wait()) |ptm| {
+                if (idx == 0 and ptm.start_s > 0.0) {
+                    merged_tm.start_s = ptm.start_s;
+                }
+                if (ptm.end_s > merged_tm.end_s) {
+                    merged_tm.end_s = ptm.end_s;
+                }
+            } else |err| {
+                if (first_err == null) first_err = err;
+            }
+        }
+        self.pending_count = 0;
+        if (self.cb.raw != null) {
+            if (self.cb.wait()) |ftm| {
+                if (merged_tm.start_s == 0.0 and ftm.start_s > 0.0) merged_tm.start_s = ftm.start_s;
+                if (ftm.end_s > merged_tm.end_s) merged_tm.end_s = ftm.end_s;
+            } else |err| {
+                if (first_err == null) first_err = err;
+            }
+        }
+        if (first_err) |e| return e;
+        return merged_tm;
+    }
 };
 
 pub const PleStepBinding = struct {
-    table: qs.Tensor,
+    table: ?qs.Tensor = null,
     toks: qs.Tensor,
     params_i64: qs.Tensor,
     out: qs.Tensor,
     total_tokens: u32,
     n_heads: u32,
     format: qwen4_model.dispatch.PleRowFormat,
+    /// When `true`, `out` was already populated on host by `PleDiskTable` (`.cached` mode),
+    /// so `encodeForwardStepIntoEncoder` skips the GPU `ple_gather` dispatch while still
+    /// recording telemetry and feeding `out` directly into downstream PLE layers.
+    pregathered_host: bool = false,
 };
 
 pub const HcMixStepBinding = struct {
@@ -220,12 +269,14 @@ pub fn executeHint8SingleCmdBufStep(
     const enc = &step.enc;
 
     if (ple) |p| {
-        _ = try qwen4_model.dispatch.encodePleGatherHost(ctx.dev, &ctx.pipelines, enc, .{
-            .table = p.table,
-            .toks = p.toks,
-            .params_i64 = p.params_i64,
-            .out = p.out,
-        }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .format = p.format });
+        if (!p.pregathered_host) {
+            _ = try qwen4_model.dispatch.encodePleGatherHost(ctx.dev, &ctx.pipelines, enc, .{
+                .table = p.table.?,
+                .toks = p.toks,
+                .params_i64 = p.params_i64,
+                .out = p.out,
+            }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .format = p.format });
+        }
         telemetry.record(.ple_gather);
         enc.memoryBarrierBuffers();
     }
@@ -459,12 +510,14 @@ pub fn executeOq4eSingleCmdBufStep(
     const enc = &step.enc;
 
     if (ple) |p| {
-        _ = try qwen4_model.dispatch.encodePleGatherHost(ctx.dev, &ctx.pipelines, enc, .{
-            .table = p.table,
-            .toks = p.toks,
-            .params_i64 = p.params_i64,
-            .out = p.out,
-        }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .format = p.format });
+        if (!p.pregathered_host) {
+            _ = try qwen4_model.dispatch.encodePleGatherHost(ctx.dev, &ctx.pipelines, enc, .{
+                .table = p.table.?,
+                .toks = p.toks,
+                .params_i64 = p.params_i64,
+                .out = p.out,
+            }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .format = p.format });
+        }
         telemetry.record(.ple_gather);
         enc.memoryBarrierBuffers();
     }

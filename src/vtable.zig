@@ -177,7 +177,8 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.UnknownPackFormat => withDetail(.unsupported, "unknown qwen4 pack format", detail),
         error.InvalidRouteValue => withDetail(.unsupported, "invalid options_json key 'route' (expected auto|hint8|oq4e|rdna_gguf)", detail),
         error.InvalidPrefillChunkValue => withDetail(.unsupported, "invalid options_json key 'prefill_chunk' (expected integer >= 1)", detail),
-        error.UnknownOptionKey => withDetail(.unsupported, "unknown key in options_json (allowed: route, prefill_chunk)", detail),
+        error.InvalidPleModeValue => withDetail(.unsupported, "invalid options_json key 'ple_mode' (expected cached|resident)", detail),
+        error.UnknownOptionKey => withDetail(.unsupported, "unknown key in options_json (allowed: route, prefill_chunk, ple_mode)", detail),
         error.MemoryBudgetExceeded, error.ArenaOutOfMemory => withDetail(.too_large, "qwen4 memory requirement exceeds memory_budget", detail),
         error.MissingPleTable => withDetail(.unsupported, "qwen4 config has PLE layers but no PLE table was found", detail),
         error.UnexpectedPleTensors => withDetail(.unsupported, "qwen4 checkpoint has PLE tensors but config has no ple_layer_ids", detail),
@@ -233,11 +234,12 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
             dev_profile = .fromDevice(&dev);
             supports_nax = dev.info.supportsNax();
         } else |_| {}
-        var plan = metal_exec.MetalExecutor.planOpen(
+        var plan = metal_exec.MetalExecutor.planOpenWithPleMode(
             alloc,
             model_dir,
             cfg,
             active,
+            opts.ple_mode,
             ctx_win,
             resolved_chunk,
             conc,
@@ -365,6 +367,11 @@ pub fn internalMaxDraftTokens(model: *anyopaque) u32 {
     return if (h.gpu) |*g| g.maxDraftTokens() else 0;
 }
 
+pub fn usesCachedPle(model: *anyopaque) bool {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    return if (h.gpu) |*g| g.usesCachedPle() else false;
+}
+
 /// Borrowed read-only `[vocab_size]bool` model suppression mask built once at load time
 /// (`true` = suppressed reserved/placeholder/padding token). Valid until `close`.
 pub fn modelSuppressMask(model: *anyopaque) ?[]const bool {
@@ -464,11 +471,12 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
             if (e.active_route == .rdna_gguf) return null;
             if (!metal_exec.MetalExecutor.hasSafetensorsWeights(self.alloc, self.o.model_dir.slice())) return null;
             const ple_mut = if (e.ple_ngram) |*p| p else null;
-            return metal_exec.MetalExecutor.initWithSuppressMask(
+            return metal_exec.MetalExecutor.initWithOptions(
                 self.alloc,
                 self.o.model_dir.slice(),
                 e.cfg,
                 e.active_route,
+                e.ple_mode,
                 e.context_window,
                 e.prefill_chunk,
                 @intCast(e.slots.len),
@@ -546,10 +554,11 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
     var startup_buf: [MAX_INFO_STARTUP_BYTES]u8 = @splat(0);
     const startup = std.fmt.bufPrint(
         startup_buf[0 .. MAX_INFO_STARTUP_BYTES - 1],
-        "qwen4 route={s} pack={s} layers={d} ctx={d} chunk={d} conc={d} gpu={s}",
+        "qwen4 route={s} pack={s} ple_mode={s} layers={d} ctx={d} chunk={d} conc={d} gpu={s}",
         .{
             @tagName(handle.engine.active_route),
             @tagName(handle.engine.cfg.pack_format),
+            handle.engine.resolved_ple_mode.name(),
             handle.engine.cfg.num_hidden_layers,
             handle.engine.context_window,
             handle.engine.prefill_chunk,

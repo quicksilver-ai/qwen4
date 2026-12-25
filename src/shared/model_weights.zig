@@ -289,8 +289,10 @@ pub const LoadedQwen4Weights = struct {
     /// Resident `[1]` BF16 `1/dk` (`1/128`) and `1/sqrt(dk)` (`1/sqrt(128)`) scalars for `turbonax_gdn.encodeWyPrepV6`.
     gdn_q_scale_bf16: ?qs.Tensor = null,
     gdn_k_scale_bf16: ?qs.Tensor = null,
-    /// Resident `uint64 [pages, 512]` wrapped PLE table when present.
+    /// Resident `uint64 [pages, 512]` wrapped PLE table when loaded in `.resident` mode (`null` in `.cached` mode).
     ple_table: ?qs.Tensor = null,
+    ple_has_table: bool = false,
+    ple_table_bytes: u64 = 0,
     ple_format: mw.WrappedPleFormat = .bf16,
     ple_row_bytes: u64 = 0,
     /// `[1, 1]` bf16 `ngram_embedding.weight_scale` of an MLX affine PLE table: stock multiplies every
@@ -378,6 +380,7 @@ pub const Refusal = struct {
 pub const LoadOptions = struct {
     lm_head_q2_enabled: ?bool = null,
     mtp_q4_enabled: ?bool = null,
+    load_ple_table_resident: bool = true,
     norm_convention_override: ?config.NormConvention = null,
     refusal: ?*Refusal = null,
 };
@@ -3203,6 +3206,8 @@ fn loadModelWeightsWithSink(
     bytes += gdn_q_scale.nbytes() + gdn_k_scale.nbytes();
 
     var ple_table_opt: ?qs.Tensor = null;
+    var ple_has_table: bool = false;
+    var ple_table_bytes: u64 = 0;
     var ple_fmt: mw.WrappedPleFormat = .bf16;
     var ple_rb: u64 = 0;
     var ple_scale_opt: ?qs.Tensor = null;
@@ -3210,13 +3215,27 @@ fn loadModelWeightsWithSink(
         const ple_li: u32 = cfg.ple_layer_idx orelse 1;
         var pb: [320]u8 = undefined;
         if (std.fmt.bufPrint(&pb, "{s}.layers.{d}", .{ prefix, ple_li })) |lbase| {
-            if (try sink.loadWrappedPleTableAny(idx, lbase)) |res| {
-                ple_table_opt = res.table;
-                ple_fmt = res.format;
-                ple_rb = res.row_bytes;
-                count += res.shard_count;
-                bytes += res.table.nbytes();
-                if (res.format == .q4_g32) ple_scale_opt = try loadPleScale(sink, idx, lbase, &count, &bytes);
+            if (opts.load_ple_table_resident) {
+                if (try sink.loadWrappedPleTableAny(idx, lbase)) |res| {
+                    ple_table_opt = res.table;
+                    ple_has_table = true;
+                    ple_table_bytes = res.table.nbytes();
+                    ple_fmt = res.format;
+                    ple_rb = res.row_bytes;
+                    count += res.shard_count;
+                    bytes += res.table.nbytes();
+                    if (res.format == .q4_g32) ple_scale_opt = try loadPleScale(sink, idx, lbase, &count, &bytes);
+                }
+            } else {
+                // `.cached` mode (#53): validate PLE table metadata fail-closed without allocating
+                // wired GPU bytes in `weights_arena`; keep tiny 2-byte `ple_scale` when present.
+                if (try mw.planWrappedPleTableAny(idx, lbase)) |res| {
+                    ple_has_table = true;
+                    ple_table_bytes = res.table.nbytes();
+                    ple_fmt = res.format;
+                    ple_rb = res.row_bytes;
+                    if (res.format == .q4_g32) ple_scale_opt = try loadPleScale(sink, idx, lbase, &count, &bytes);
+                }
             }
         } else |_| {}
     }
@@ -3240,6 +3259,8 @@ fn loadModelWeightsWithSink(
         .gdn_q_scale_bf16 = gdn_q_scale,
         .gdn_k_scale_bf16 = gdn_k_scale,
         .ple_table = ple_table_opt,
+        .ple_has_table = ple_has_table,
+        .ple_table_bytes = ple_table_bytes,
         .ple_format = ple_fmt,
         .ple_row_bytes = ple_rb,
         .ple_scale = ple_scale_opt,

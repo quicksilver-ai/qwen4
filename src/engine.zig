@@ -13,6 +13,7 @@ const route = @import("route.zig");
 const kv_cache = @import("kv_cache.zig");
 const routes = @import("routes/root.zig");
 const ple_hash = @import("shared/ple_hash.zig");
+const ple_storage = @import("shared/ple_storage.zig");
 const suppress = @import("shared/suppress.zig");
 const call_telemetry = @import("shared/call_telemetry.zig");
 
@@ -57,6 +58,8 @@ pub const Engine = struct {
     allocator: Allocator,
     cfg: config.Config,
     active_route: route.ActiveRoute,
+    ple_mode: ?ple_storage.PleMode = null,
+    resolved_ple_mode: ple_storage.PleMode = .cached,
     summary: routes.types.RouteManifestSummary,
     context_window: u32,
     prefill_chunk: u32,
@@ -113,6 +116,7 @@ pub const Engine = struct {
         }
 
         const active_route = try route.resolveRoute(opts.route, cfg.pack_format);
+        const resolved_ple_mode = ple_storage.resolvePleMode(opts.ple_mode, active_route);
         const resolved_chunk = route.resolvePrefillChunk(opts.prefill_chunk, params.context_window);
 
         // Enforce memory budget across ALL concurrent slots, not just 1 slot!
@@ -153,6 +157,8 @@ pub const Engine = struct {
             .allocator = allocator,
             .cfg = cfg,
             .active_route = active_route,
+            .ple_mode = opts.ple_mode,
+            .resolved_ple_mode = resolved_ple_mode,
             .summary = summary,
             .context_window = params.context_window,
             .prefill_chunk = resolved_chunk,
