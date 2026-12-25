@@ -621,7 +621,7 @@ struct Hint8MoeDecodeS1Core {
 ///   - `Hint8MoeS2Loader` + `Hint8MoeS2SharedStore` (`smem == 0`): generic `M >= 1`, reads precomputed `sh_down`.
 ///   - `Hint8MoeS2DedupInlineSharedLoader` + `Hint8MoeS2InlineSharedStore` (`smem == 2464 B`):
 ///     32-lane 1-load-per-row (`I == 512`), double-buffered software prefetch, 64-bit bitmask dedup
-///     (0 stack allocas!), bank-conflict-free `tg_slot_dot[4][65]` (Wait: fits in 2464 B? Check exact offset!),
+///     (0 stack allocas), `tg_slot_dot[4][64]` + `tg_sh_dot[4][8]` SMEM layout (2,464 B total),
 ///     inline weight-shared `shared_down` (`W_SDN` read ONCE across all `M` tokens), and exact
 ///     `s = 0..topk-1` slot-ordered weighted sum (0-ULP bit-identical across `M = 1..8`).
 ///     Grid `(ceilDiv(H, 4), 1, 1)`, TG `(32, 4, 1)` (`512 TGs` @ `H = 2048` -> `91.4% wave_eff` on 80c).

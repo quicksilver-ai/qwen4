@@ -3118,13 +3118,13 @@ pub fn encodeHint8SmallMMoe(
     enc.memoryBarrierBuffers();
 
     if (use_dedup_inline) {
-        // 5-dispatch hyper-optimized HINT8 small-M MoE (M=1..8):
+        // 5-dispatch HINT8 small-M MoE path (M=1..8):
         //   Wave 2: router top-k softmax
         //   Wave 3: 16-lane coalesced + double-buffered prefetch + expert-dedup S1 + inline weight-shared shared_gate_up
         //   Wave 4: single unified SwiGLU + FWHT256 rotation on [M*(topk+1), 1024 -> 512]
         //   Wave 5: 32-lane 1-load-per-row + prefetch + 64-bit bitmask dedup S2 + inline weight-shared shared_down
-        // Eliminates 3 separate shared-expert dispatches/layer (120 dispatches/round) and 35-50% routed DRAM reads at M=4..8,
-        // while preserving 100% 0-ULP bit-exact parity across M=1..8 via exact s=0..topk-1 slot-ordered reduction.
+        // Fuses the 3 separate shared-expert dispatches per layer into S1/SwiGLU/S2 and deduplicates
+        // colliding routed expert loads across tokens, keeping exact s=0..topk-1 slot-ordered reduction (0-ULP across M=1..8).
         const sgu = moe.shared_gate_up.?.hint8;
         _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRouterSoftmax(dev, pcache, enc, .{
             .logits = sc.r_logits_bf16,
