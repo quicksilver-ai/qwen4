@@ -14,6 +14,8 @@ Out file, little endian: 32 bytes SHA-256 of model.safetensors; then for each pr
 three rows of 1024 f32 logits: after the prompt, after 1 and after 17 more tokens.
 """
 import hashlib
+import json
+import struct
 import sys
 
 sys.path.insert(0, sys.argv[1])
@@ -58,4 +60,7 @@ for n in LENS:
     for r in rows:
         blob.append(memoryview(r.astype(mx.float32)).tobytes())
         print(n, "top", int(mx.argmax(r)), "sd", float(mx.std(r.astype(mx.float32))), "finite", bool(mx.all(mx.isfinite(r))))
-Path(sys.argv[3]).write_bytes(b"".join(blob))
+raw = b"".join(blob)
+hdr = json.dumps({"data": {"dtype": "U8", "shape": [len(raw)], "data_offsets": [0, len(raw)]}}, separators=(",", ":")).encode("utf-8")
+hdr += b" " * ((-len(hdr)) % 8)
+Path(sys.argv[3]).write_bytes(struct.pack("<Q", len(hdr)) + hdr + raw)

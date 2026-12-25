@@ -9076,7 +9076,8 @@ test "qwen4 oq4e routing: experts, order and scores of stock MLX 0.33.0 (synthet
     try std.testing.expect(cases >= 10);
 
     // Rows with equal probabilities: stock's logits in, stock's choice out. Row: 256 logits, 8 experts, 8 scores.
-    const TIES = @embedFile("data/oq4e_routing_ties.bin");
+    const TIES_RAW align(4) = @embedFile("data/oq4e_routing_ties.safetensors").*;
+    const TIES = comptime @import("oq4e_decode_fixture.zig").safetensorsPayload(&TIES_RAW);
     const ROW = (E + 2 * TOPK) * 2;
     const rows = TIES.len / ROW;
     try std.testing.expect(TIES.len == rows * ROW and rows >= 100);
@@ -9126,7 +9127,8 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
     const VIEWS = LENS.len * 3;
     const RUNS = 4;
     // Stock MLX 0.33.0 running oMLX's Qwen4 on the same pack (tools/gen_oq4e_model_reference.py).
-    const REFERENCE = @embedFile("data/oq4e_model_reference.bin");
+    const REFERENCE_RAW align(4) = @embedFile("data/oq4e_model_reference.safetensors").*;
+    const REFERENCE = comptime @import("oq4e_decode_fixture.zig").safetensorsPayload(&REFERENCE_RAW);
     const REF_LEN = 3 * VOCAB * 4;
     comptime std.debug.assert(REFERENCE.len == 32 + LENS.len * REF_LEN);
     const logits = try alloc.alloc([VOCAB]f32, VIEWS * RUNS);
