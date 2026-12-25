@@ -443,7 +443,7 @@ test "planOpen P06: external Q4-G64 PLE table with 10000 rows uses exact planWra
     defer _ = c_env.unsetenv("MLX_SERVE_QWEN4_NGRAM_TABLE");
 
     const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
-    var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 8192, 512, 1, 0, null, null, true, null);
+    var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 8192, 512, 1, 0, null, null, true, null, null);
     defer plan.deinit();
 
     const expected_pages = (10000 * 80 + 4095) / 4096;
@@ -467,7 +467,7 @@ test "planOpen P07: pack with PLE layers and no PLE table is refused at open pla
     const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
     try testing.expectError(
         error.MissingPleTable,
-        exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 8192, 512, 1, 0, null, null, true, null),
+        exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 8192, 512, 1, 0, null, null, true, null, null),
     );
 }
 
@@ -486,7 +486,7 @@ test "planOpen P08 & P10: bad PLE hash override and tight memory budget refuse B
         const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
         try testing.expectError(
             error.InvalidPleHashOverride,
-            exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 8192, 512, 1, 0, null, null, true, null),
+            exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 8192, 512, 1, 0, null, null, true, null, null),
         );
     }
 
@@ -499,7 +499,7 @@ test "planOpen P08 & P10: bad PLE hash override and tight memory budget refuse B
         const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
         try testing.expectError(
             error.MemoryBudgetExceeded,
-            exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 8192, 512, 1, 1024, null, null, true, null),
+            exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 8192, 512, 1, 1024, null, null, true, null, null),
         );
     }
 }
@@ -521,12 +521,8 @@ test "planOpen P09 & P12: memory budget includes DFlash2 drafter and wrong DFlas
     defer df2_tmp.cleanup();
     try writeDFlash2HeaderDir(a, df2_tmp.dir, io, 2048, 2, null);
     const df2_dir = try df2_tmp.dir.realPathFileAlloc(io, ".", a);
-    const df2_dir_z = try std.fmt.allocPrintSentinel(a, "{s}", .{df2_dir}, 0);
 
-    _ = c_env.setenv("MLX_SERVE_QWEN4_DFLASH2_PATH", df2_dir_z.ptr, 1);
-    defer _ = c_env.unsetenv("MLX_SERVE_QWEN4_DFLASH2_PATH");
-
-    var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, 0, null, null, true, null);
+    var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, 0, null, null, true, df2_dir, null);
     defer plan.deinit();
     try testing.expect(plan.dflash2_arena_bytes > 0);
     try testing.expectEqual(
@@ -538,38 +534,38 @@ test "planOpen P09 & P12: memory budget includes DFlash2 drafter and wrong DFlas
     try testing.expect(plan.total_gpu_bytes - 1 > plan.total_gpu_bytes - plan.dflash2_arena_bytes);
     try testing.expectError(
         error.MemoryBudgetExceeded,
-        exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, plan.total_gpu_bytes - 1, null, null, true, null),
+        exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, plan.total_gpu_bytes - 1, null, null, true, df2_dir, null),
     );
     // Exact budget succeeds
-    var exact_plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, plan.total_gpu_bytes, null, null, true, null);
+    var exact_plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, plan.total_gpu_bytes, null, null, true, df2_dir, null);
     defer exact_plan.deinit();
 
-    // P12 via planOpen: hidden_size=1024 refused before reading target weights
+    // P12 via planOpen: hidden_size=1024 refused before reading target weights (naming path)
     {
         var bad_geom_tmp = testing.tmpDir(.{});
         defer bad_geom_tmp.cleanup();
         try writeDFlash2HeaderDir(a, bad_geom_tmp.dir, io, 1024, 2, null);
         const bg_dir = try bad_geom_tmp.dir.realPathFileAlloc(io, ".", a);
-        const bg_z = try std.fmt.allocPrintSentinel(a, "{s}", .{bg_dir}, 0);
-        _ = c_env.setenv("MLX_SERVE_QWEN4_DFLASH2_PATH", bg_z.ptr, 1);
+        var ref_bg: mw.Refusal = .{};
         try testing.expectError(
             error.UnsupportedDFlash2Geometry,
-            exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, 0, null, null, true, null),
+            exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, 0, null, null, true, bg_dir, &ref_bg),
         );
+        try testing.expect(std.mem.indexOf(u8, ref_bg.slice(), bg_dir) != null);
     }
 
-    // P12 via planOpen: missing tensor refused before reading target weights
+    // P12 via planOpen: missing tensor refused before reading target weights (naming path)
     {
         var bad_miss_tmp = testing.tmpDir(.{});
         defer bad_miss_tmp.cleanup();
         try writeDFlash2HeaderDir(a, bad_miss_tmp.dir, io, 2048, 2, "layers.1.mlp.down_proj.weight");
         const bm_dir = try bad_miss_tmp.dir.realPathFileAlloc(io, ".", a);
-        const bm_z = try std.fmt.allocPrintSentinel(a, "{s}", .{bm_dir}, 0);
-        _ = c_env.setenv("MLX_SERVE_QWEN4_DFLASH2_PATH", bm_z.ptr, 1);
+        var ref_bm: mw.Refusal = .{};
         try testing.expectError(
             error.TensorNotFound,
-            exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, 0, null, null, true, null),
+            exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, 0, null, null, true, bm_dir, &ref_bm),
         );
+        try testing.expect(std.mem.indexOf(u8, ref_bm.slice(), bm_dir) != null);
     }
 }
 
@@ -612,7 +608,7 @@ test "planOpen P11: vtable load_bytes equals exact planOpen total bytes for chun
         const v = vt.load_bytes.?(&open_args, &reported);
         try testing.expect(v.isOk());
 
-        var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 32768, tc.chunk, 1, 0, null, null, true, null);
+        var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 32768, tc.chunk, 1, 0, null, null, true, null, null);
         defer plan.deinit();
         try testing.expectEqual(plan.total_gpu_bytes, reported);
         try testing.expect(reported > plan.weights_arena_bytes);
@@ -713,14 +709,14 @@ test "planOpen P21/P22: planOpen resolves norm_convention once and snapshots Loa
     }
     _ = c_env.setenv("MLX_SERVE_QWEN4_Q2_LM_HEAD", "0", 1);
 
-    var plan0 = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, 0, null, null, true, null);
+    var plan0 = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, 0, null, null, true, null, null);
     defer plan0.deinit();
     try testing.expect(plan0.resolved_cfg.norm_convention != .unknown);
     try testing.expectEqual(plan0.resolved_cfg.norm_convention, plan0.load_opts.norm_convention_override);
     try testing.expect(!plan0.load_opts.lm_head_q2_enabled.?);
 
     _ = c_env.setenv("MLX_SERVE_QWEN4_Q2_LM_HEAD", "1", 1);
-    var plan1 = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, 0, null, null, true, null);
+    var plan1 = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, 0, null, null, true, null, null);
     defer plan1.deinit();
     try testing.expect(plan1.load_opts.lm_head_q2_enabled.?);
     try testing.expect(plan1.weights_arena_bytes >= plan0.weights_arena_bytes);
@@ -902,6 +898,332 @@ test "planOpen (#40): caller-owned stack Refusal isolates sequential and concurr
     t1.join();
     t2.join();
     try testing.expectEqual(@as(u32, 0), wctx.failed.load(.monotonic));
+}
+
+test "draft_model option: relative to model_dir, empty gives none, missing starts cleanly, broken/non-string/unverifiable refuse" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    // Parent directory holding sibling folders:
+    //   <root>/model-hint8/      (verify-ready HINT4L header pack)
+    //   <root>/model-oq4e/       (non-verifiable oQ4e header pack)
+    //   <root>/model-cfg-only/   (config.json only, for vtable.open startup-line check)
+    //   <root>/sib-df2/          (valid DFlash2 header dir)
+    //   <root>/broken-df2/       (existing dir with invalid config.json)
+    //   <root>/empty-df2/        (existing dir with missing config.json)
+    //   <root>/file-not-dir      (regular file)
+    var root_tmp = testing.tmpDir(.{});
+    defer root_tmp.cleanup();
+    const root_dir = try root_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    try root_tmp.dir.createDirPath(io, "model-hint8");
+    var m_h8_dir = try root_tmp.dir.openDir(io, "model-hint8", .{});
+    defer m_h8_dir.close(io);
+    const h8_cfg_json = try writeVerifyReadyHint4lHeaderDir(a, m_h8_dir, io);
+    const h8_model_dir = try std.fs.path.join(a, &.{ root_dir, "model-hint8" });
+    const h8_cfg = try qwen4.config.parseConfigJson(a, h8_cfg_json);
+
+    try root_tmp.dir.createDirPath(io, "model-oq4e");
+    var m_oq_dir = try root_tmp.dir.openDir(io, "model-oq4e", .{});
+    defer m_oq_dir.close(io);
+    const oq_cfg_json = try writeOq4eHeaderDir(a, m_oq_dir, io, .{});
+    const oq_model_dir = try std.fs.path.join(a, &.{ root_dir, "model-oq4e" });
+    const oq_cfg = try qwen4.config.parseConfigJson(a, oq_cfg_json);
+
+    try root_tmp.dir.createDirPath(io, "model-cfg-only");
+    var m_cfg_dir = try root_tmp.dir.openDir(io, "model-cfg-only", .{});
+    defer m_cfg_dir.close(io);
+    try m_cfg_dir.writeFile(io, .{ .sub_path = "config.json", .data = h8_cfg_json });
+    const cfg_only_dir = try std.fs.path.join(a, &.{ root_dir, "model-cfg-only" });
+
+    try root_tmp.dir.createDirPath(io, "sib-df2");
+    var sib_df2_dir = try root_tmp.dir.openDir(io, "sib-df2", .{});
+    defer sib_df2_dir.close(io);
+    try writeDFlash2HeaderDir(a, sib_df2_dir, io, 2048, 2, null);
+    const expected_sib_df2 = try std.fs.path.join(a, &.{ root_dir, "sib-df2" });
+
+    try root_tmp.dir.createDirPath(io, "broken-df2");
+    var broken_dir = try root_tmp.dir.openDir(io, "broken-df2", .{});
+    defer broken_dir.close(io);
+    try broken_dir.writeFile(io, .{ .sub_path = "config.json", .data = "{not valid json" });
+    const expected_broken_df2 = try std.fs.path.join(a, &.{ root_dir, "broken-df2" });
+
+    try root_tmp.dir.createDirPath(io, "empty-df2");
+    const expected_empty_df2 = try std.fs.path.join(a, &.{ root_dir, "empty-df2" });
+
+    try root_tmp.dir.writeFile(io, .{ .sub_path = "file-not-dir", .data = "not a directory" });
+    const expected_file_not_dir = try std.fs.path.join(a, &.{ root_dir, "file-not-dir" });
+    const expected_missing_df2 = try std.fs.path.join(a, &.{ root_dir, "does-not-exist-df2" });
+
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const vt_mod.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy: u8 = 0;
+    const host: vt_mod.Host = .{ .ctx = @ptrCast(&dummy), .log = DummyHost.log, .wake = DummyHost.wake };
+    const vt = vt_mod.loadVtableV3();
+
+    // 1. Relative path resolves against `model_dir` (NOT CWD or recipe dir).
+    {
+        var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, h8_model_dir, h8_cfg, .hint8, 8192, 512, 1, 0, null, null, true, "../sib-df2", null);
+        defer plan.deinit();
+        try testing.expect(plan.dflash2_arena_bytes > 0);
+        try testing.expectEqualStrings(expected_sib_df2, plan.df2_path.?);
+        try testing.expectEqual(@as(?[]u8, null), plan.df2_missing_path);
+
+        // Also via vtable.load_bytes with options_json.
+        const open_req: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(h8_model_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(h8_cfg_json),
+            .context = 8192,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"draft_model\":\"../sib-df2\"}"),
+            .host = &host,
+        };
+        var reported: u64 = 0;
+        const v = vt.load_bytes.?(&open_req, &reported);
+        try testing.expect(v.isOk());
+        try testing.expectEqual(plan.total_gpu_bytes, reported);
+    }
+
+    // 2. Empty string `""` gives no DFlash2 (`drafter=none`) with 0 DFlash2 arena bytes.
+    {
+        var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, h8_model_dir, h8_cfg, .hint8, 8192, 512, 1, 0, null, null, true, "", null);
+        defer plan.deinit();
+        try testing.expectEqual(@as(u64, 0), plan.dflash2_arena_bytes);
+        try testing.expectEqual(@as(?[]u8, null), plan.df2_path);
+        try testing.expectEqual(@as(?[]u8, null), plan.df2_missing_path);
+
+        const open_req: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(cfg_only_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(h8_cfg_json),
+            .context = 8192,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"draft_model\":\"\"}"),
+            .host = &host,
+        };
+        var info: vt_mod.QsModelInfo = .{};
+        var ov: vt_mod.Verdict = .{};
+        const h = vt.open.?(&open_req, &info, &ov) orelse return error.TestUnexpectedResult;
+        defer vt.close.?(h);
+        try testing.expect(std.mem.indexOf(u8, info.startupSlice(), "drafter=none") != null);
+        try testing.expect(std.mem.indexOf(u8, info.startupSlice(), "not found") == null);
+    }
+
+    // 3. Missing folder starts cleanly without DFlash2 and reports `drafter=none (draft_model not found: <path>)`.
+    {
+        var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, h8_model_dir, h8_cfg, .hint8, 8192, 512, 1, 0, null, null, true, "../does-not-exist-df2", null);
+        defer plan.deinit();
+        try testing.expectEqual(@as(u64, 0), plan.dflash2_arena_bytes);
+        try testing.expectEqual(@as(?[]u8, null), plan.df2_path);
+        try testing.expectEqualStrings(expected_missing_df2, plan.df2_missing_path.?);
+
+        // Missing folder also allows non-verifiable pack (oQ4e) to open without DFlash2.
+        var oq_plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, oq_model_dir, oq_cfg, .oq4e, 8192, 512, 1, 0, null, null, true, "../does-not-exist-df2", null);
+        defer oq_plan.deinit();
+        try testing.expectEqual(@as(u64, 0), oq_plan.dflash2_arena_bytes);
+        try testing.expectEqualStrings(expected_missing_df2, oq_plan.df2_missing_path.?);
+
+        // Config-only vtable.open reports the exact required startup line with resolved path.
+        const open_req: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(cfg_only_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(h8_cfg_json),
+            .context = 8192,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"draft_model\":\"../does-not-exist-df2\"}"),
+            .host = &host,
+        };
+        var info: vt_mod.QsModelInfo = .{};
+        var ov: vt_mod.Verdict = .{};
+        const h = vt.open.?(&open_req, &info, &ov) orelse return error.TestUnexpectedResult;
+        defer vt.close.?(h);
+        const want_tag = try std.fmt.allocPrint(a, "drafter=none (draft_model not found: {s})", .{expected_missing_df2});
+        try testing.expect(std.mem.indexOf(u8, info.startupSlice(), want_tag) != null);
+    }
+
+    // 4. Broken folder (invalid config, missing config, or regular file) refuses at load naming `<path>`.
+    for ([_]struct { rel: []const u8, resolved: []const u8 }{
+        .{ .rel = "../broken-df2", .resolved = expected_broken_df2 },
+        .{ .rel = "../empty-df2", .resolved = expected_empty_df2 },
+        .{ .rel = "../file-not-dir", .resolved = expected_file_not_dir },
+    }) |tc| {
+        const opts_json = try std.fmt.allocPrint(a, "{{\"route\":\"hint8\",\"draft_model\":\"{s}\"}}", .{tc.rel});
+        const open_req: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(h8_model_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(h8_cfg_json),
+            .context = 8192,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of(opts_json),
+            .host = &host,
+        };
+        var reported: u64 = 0;
+        const v = vt.load_bytes.?(&open_req, &reported);
+        try testing.expect(!v.isOk());
+        try testing.expect(std.mem.indexOf(u8, v.whySlice(), tc.resolved) != null);
+    }
+
+    // 5. Existing valid drafter folder on a pack that cannot verify (oQ4e) opens cleanly
+    //    without DFlash2 (`dflash2_arena_bytes == 0`) and records `df2_unsupported_reason`,
+    //    while a broken/empty/file draft_model on oQ4e STILL refuses naming `<path>`.
+    {
+        var oq_plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, oq_model_dir, oq_cfg, .oq4e, 8192, 512, 1, 0, null, null, true, "../sib-df2", null);
+        defer oq_plan.deinit();
+        try testing.expectEqual(@as(u64, 0), oq_plan.dflash2_arena_bytes);
+        try testing.expectEqual(@as(?[]u8, null), oq_plan.df2_path);
+        try testing.expectEqual(@as(?[]u8, null), oq_plan.df2_missing_path);
+        try testing.expect(oq_plan.df2_unsupported_reason != null);
+        try testing.expect(std.mem.indexOf(u8, oq_plan.df2_unsupported_reason.?, "oq4e") != null);
+
+        const open_req: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(oq_model_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(oq_cfg_json),
+            .context = 8192,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of("{\"route\":\"oq4e\",\"draft_model\":\"../sib-df2\"}"),
+            .host = &host,
+        };
+        var reported: u64 = 0;
+        const v = vt.load_bytes.?(&open_req, &reported);
+        try testing.expect(v.isOk());
+        try testing.expectEqual(oq_plan.total_gpu_bytes, reported);
+
+        // Broken drafter folder on oQ4e MUST still refuse naming `<path>`.
+        const broken_req: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(oq_model_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(oq_cfg_json),
+            .context = 8192,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of("{\"route\":\"oq4e\",\"draft_model\":\"../broken-df2\"}"),
+            .host = &host,
+        };
+        var broken_rep: u64 = 0;
+        const bv = vt.load_bytes.?(&broken_req, &broken_rep);
+        try testing.expect(!bv.isOk());
+        try testing.expect(std.mem.indexOf(u8, bv.whySlice(), expected_broken_df2) != null);
+    }
+
+    // 6. Non-string `draft_model` refuses naming key `draft_model`.
+    for ([_][]const u8{
+        "{\"draft_model\":123}",
+        "{\"draft_model\":true}",
+        "{\"draft_model\":null}",
+        "{\"draft_model\":[\"../sib-df2\"]}",
+    }) |bad_opts| {
+        const open_req: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(cfg_only_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(h8_cfg_json),
+            .context = 8192,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of(bad_opts),
+            .host = &host,
+        };
+        var info: vt_mod.QsModelInfo = .{};
+        var ov: vt_mod.Verdict = .{};
+        try testing.expect(vt.open.?(&open_req, &info, &ov) == null);
+        try testing.expectEqual(vt_mod.Verdict.Code.unsupported, ov.code);
+        try testing.expect(std.mem.indexOf(u8, ov.whySlice(), "draft_model") != null);
+    }
+
+    // 7. Unreadable folder (`chmod 000`) is NOT treated as missing (`FileNotFound`):
+    //    must refuse naming `<path>` (skipped only when running as root).
+    if (@import("builtin").os.tag != .windows and std.c.geteuid() != 0) {
+        try root_tmp.dir.createDirPath(io, "unreadable-parent/child-df2");
+        const parent_path = try std.fs.path.joinZ(a, &.{ root_dir, "unreadable-parent" });
+        const child_path = try std.fs.path.join(a, &.{ root_dir, "unreadable-parent", "child-df2" });
+        try testing.expectEqual(@as(c_int, 0), std.c.chmod(parent_path, 0o000));
+        defer _ = std.c.chmod(parent_path, 0o755);
+
+        try testing.expectError(
+            error.DFlash2DirNotFound,
+            exec_mod.MetalExecutor.planOpen(testing.allocator, h8_model_dir, h8_cfg, .hint8, 8192, 512, 1, 0, null, null, true, "../unreadable-parent/child-df2", null),
+        );
+        const open_req: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(h8_model_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(h8_cfg_json),
+            .context = 8192,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"draft_model\":\"../unreadable-parent/child-df2\"}"),
+            .host = &host,
+        };
+        var rep: u64 = 0;
+        const uv = vt.load_bytes.?(&open_req, &rep);
+        try testing.expect(!uv.isOk());
+        try testing.expect(std.mem.indexOf(u8, uv.whySlice(), child_path) != null);
+    }
+
+    // 8. Long (200+ byte) missing `draft_model` path MUST NOT wipe the startup line:
+    //    keeps `drafter=none (draft_model not found: ...<tail>)` within MAX_INFO_STARTUP_BYTES.
+    {
+        const long_seg = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        const long_rel = try std.fmt.allocPrint(a, "../{s}/{s}/{s}/missing-dflash2-tail", .{ long_seg, long_seg, long_seg });
+        try testing.expect(long_rel.len >= 200);
+        const opts_json = try std.fmt.allocPrint(a, "{{\"route\":\"hint8\",\"draft_model\":\"{s}\"}}", .{long_rel});
+        const open_req: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(cfg_only_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(h8_cfg_json),
+            .context = 8192,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of(opts_json),
+            .host = &host,
+        };
+        var info: vt_mod.QsModelInfo = .{};
+        var ov: vt_mod.Verdict = .{};
+        const h = vt.open.?(&open_req, &info, &ov) orelse return error.TestUnexpectedResult;
+        defer vt.close.?(h);
+        const st = info.startupSlice();
+        try testing.expect(st.len > 0 and st.len < vt_mod.MAX_INFO_STARTUP_BYTES);
+        try testing.expect(std.mem.indexOf(u8, st, "drafter=none (draft_model not found: ...") != null);
+        try testing.expect(std.mem.endsWith(u8, st, "missing-dflash2-tail)"));
+    }
+
+    // 9. Config-only / no-GPU open with existing draft folder explains why drafter is off.
+    {
+        const open_req: vt_mod.Open = .{
+            .model_dir = vt_mod.Str.of(cfg_only_dir),
+            .model_type = vt_mod.Str.of("qwen4_moe"),
+            .config_json = vt_mod.Str.of(h8_cfg_json),
+            .context = 8192,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = vt_mod.Str.of("{\"route\":\"hint8\",\"draft_model\":\"../sib-df2\"}"),
+            .host = &host,
+        };
+        var info: vt_mod.QsModelInfo = .{};
+        var ov: vt_mod.Verdict = .{};
+        const h = vt.open.?(&open_req, &info, &ov) orelse return error.TestUnexpectedResult;
+        defer vt.close.?(h);
+        try testing.expect(std.mem.indexOf(u8, info.startupSlice(), "drafter=none (draft_model ignored: no Metal NAX)") != null);
+    }
 }
 
 

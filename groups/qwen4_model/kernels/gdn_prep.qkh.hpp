@@ -48,8 +48,10 @@ static QS_DEVICE QS_FORCEINLINE float q4_gdn_mlx_sigmoid_bf16_f32(qs_bf16 x) {
 
 static QS_DEVICE QS_FORCEINLINE float q4_gdn_msv_log1p(float x) {
 #if defined(__METAL_VERSION__)
-    // Exact match to `kernels/gdn/log1p.metal` (`gdn_prework.metal:69`).
+    // Exact match to `kernels/gdn/log1p.metal` (`gdn_prework.metal:69`) on finite inputs;
+    // guard non-finite `1.0f + x` so `+INF / +INF` never produces `NaN`.
     const float xp1 = 1.0f + x;
+    if (!metal::isfinite(xp1)) return x;
     if (xp1 == metal::numeric_limits<float>::max()) return metal::numeric_limits<float>::max();
     if (xp1 == 1.0f) return x;
     return x * (metal::log(xp1) / (xp1 - 1.0f));
@@ -110,10 +112,12 @@ struct GdnAbLinearInputLoader {
         const float dt_val = q4_gdn_bf16_to_f32(ctx.qs__op_dt_bias[ctx.col_idx]);
         const float alog = ctx.qs__op_a_log[ctx.col_idx];
         // Match plugin `gdn.zig:3233` (`.g_dtype = .float32`) + `gdn_prework.metal:68-71`:
-        // F32 linear decay `g = exp(-exp(A_log) * msv_log1p(exp(a + dt_bias)))`.
+        // F32 linear decay `g = exp(-exp(A_log) * msv_log1p(exp(a + dt_bias)))`,
+        // clamping softplus to `apd` for `apd > 20.0f` (matching `GdnAbInputLoader` and
+        // `GdnDecode1DispCore`) so `exp(apd)` never overflows to `+INF -> NaN`.
         const float apd = a_val + dt_val;
 #if defined(__METAL_VERSION__)
-        const float sp = q4_gdn_msv_log1p(metal::precise::exp(apd));
+        const float sp = (apd > 20.0f) ? apd : q4_gdn_msv_log1p(metal::precise::exp(apd));
         const float ea = metal::precise::exp(alog);
         return metal::precise::exp(-(ea * sp));
 #else
