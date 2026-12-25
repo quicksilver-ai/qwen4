@@ -1683,8 +1683,8 @@ pub fn encodeDraftBlock(
             .out_max = try sc.allocTensor(&.{ n_draft_i32, max_tgs }, .float32),
             .out_sum = try sc.allocTensor(&.{ n_draft_i32, max_tgs }, .float32),
             .top_lps = try sc.allocTensor(&.{n_draft_i32}, .float32),
-            .part_val = try sc.allocTensor(&.{ 1, 64 }, .float32),
-            .part_idx = try sc.allocTensor(&.{ 1, 64 }, .int32),
+            .part_val = try sc.allocTensor(&.{ n_draft_i32, 64 }, .float32),
+            .part_idx = try sc.allocTensor(&.{ n_draft_i32, 64 }, .int32),
         };
         try forward_dataflow.encodeQ2LmHeadGreedyArgmax(
             dev,
@@ -1723,6 +1723,7 @@ pub fn encodeDraftBlock(
             .out_ids = dst_ids,
             .nonfinite_flag = nf,
             .dst_offset = 0,
+            .suppress_mask = weights.suppressMaskGpuOpt(),
         });
     }
     enc.memoryBarrierBuffers();
@@ -1793,8 +1794,8 @@ pub fn encodeDraftSelectorHead(
         .out_max = try sc.allocTensor(&.{ n_draft_i32, max_tgs }, .float32),
         .out_sum = try sc.allocTensor(&.{ n_draft_i32, max_tgs }, .float32),
         .top_lps = null,
-        .part_val = try sc.allocTensor(&.{ 1, 64 }, .float32),
-        .part_idx = try sc.allocTensor(&.{ 1, 64 }, .int32),
+        .part_val = try sc.allocTensor(&.{ n_draft_i32, 64 }, .float32),
+        .part_idx = try sc.allocTensor(&.{ n_draft_i32, 64 }, .int32),
     };
 
     // Concurrent wave: both `hidden_projection` and 248K Q2-G64 Top-K LM-Head read `h_draft`

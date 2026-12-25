@@ -1097,6 +1097,32 @@ pub const MetalExecutor = struct {
         memory_budget_bytes: u64,
         ple_ngram_mut: ?*ple_hash.NgramHash,
     ) ExecutorError!MetalExecutor {
+        return initWithSuppressMask(
+            allocator,
+            model_dir,
+            cfg,
+            active_route,
+            context_window,
+            prefill_chunk,
+            max_concurrent,
+            memory_budget_bytes,
+            ple_ngram_mut,
+            null,
+        );
+    }
+
+    pub fn initWithSuppressMask(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        active_route: route.ActiveRoute,
+        context_window: u32,
+        prefill_chunk: u32,
+        max_concurrent: u32,
+        memory_budget_bytes: u64,
+        ple_ngram_mut: ?*ple_hash.NgramHash,
+        suppress_mask_host: ?[]const bool,
+    ) ExecutorError!MetalExecutor {
         var ctx = try qs.Context.init(allocator);
         errdefer ctx.deinit();
         if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) {
@@ -1147,6 +1173,7 @@ pub const MetalExecutor = struct {
 
         var weights = try model_weights.loadModelWeightsWithOptions(allocator, &weights_arena, &idx, resolved_cfg, active_route, null, open_plan.load_opts);
         errdefer weights.deinit();
+        weights.setSuppressMask(suppress_mask_host, null);
         const t_after_weights = gpu_step.monotonicNowNs();
 
         // Load-time GPU pre-quantization of MoE routers & H=256 rotation of shared_expert_gate
@@ -2471,6 +2498,7 @@ pub const MetalExecutor = struct {
                 .out_ids = verify_argmax_gpu,
                 .nonfinite_flag = nonfinite_flag,
                 .dst_offset = 0,
+                .suppress_mask = self.weights.suppressMaskGpuOpt(),
             });
         }
 
@@ -2865,6 +2893,7 @@ pub const MetalExecutor = struct {
                     .out_idx = tk_out_idx.?,
                     .nonfinite_flag = nonfinite_flag,
                     .k_req = tk.k_req,
+                    .suppress_mask = self.weights.suppressMaskGpuOpt(),
                 });
             } else {
                 _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(self.ctx.dev, &self.ctx.pipelines, enc, .{
@@ -2874,6 +2903,7 @@ pub const MetalExecutor = struct {
                     .out_ids = verify_argmax_gpu.?,
                     .nonfinite_flag = nonfinite_flag,
                     .dst_offset = 0,
+                    .suppress_mask = self.weights.suppressMaskGpuOpt(),
                 });
             }
         }

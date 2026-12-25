@@ -12,6 +12,7 @@ const engine_abi = @import("quickengine_abi").engine_abi;
 const vtable_mod = @import("vtable.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const spec_tree = @import("shared/spec_tree.zig");
+const suppress = @import("shared/suppress.zig");
 
 pub const engine_abi_version = engine_abi.version;
 pub const no_token = engine_abi.no_token;
@@ -82,6 +83,7 @@ pub const Qwen4EngineRuntime = struct {
     allocator: std.mem.Allocator,
     model_handle: *anyopaque,
     model_info: vtable_mod.QsModelInfo,
+    model_suppress_mask: ?[]const bool = null,
     internal_max_draft_tokens: u32 = 0,
     host: Host,
     caps: Caps,
@@ -134,6 +136,7 @@ pub const Qwen4EngineRuntime = struct {
             .allocator = alloc,
             .model_handle = mh,
             .model_info = minfo,
+            .model_suppress_mask = vtable_mod.modelSuppressMask(mh),
             .internal_max_draft_tokens = internal_max_draft,
             .host = o.host.*,
             .caps = caps,
@@ -410,6 +413,7 @@ pub const Qwen4EngineRuntime = struct {
             inv_t: f32,
             total_w: f64,
             best_i: u32,
+            masks: suppress.SuppressMaskPair = .{},
         },
 
         fn probOf(self: *const FilteredRowDist, tok: u32) f64 {
@@ -424,6 +428,7 @@ pub const Qwen4EngineRuntime = struct {
                 },
                 .unfiltered => |uf| {
                     if (uf.total_w <= 0.0 or tok >= uf.logits.len) return 0.0;
+                    if (uf.masks.isSuppressed(tok)) return 0.0;
                     const v = uf.logits[tok];
                     if (std.math.isNan(v) or !std.math.isFinite(v)) return 0.0;
                     const scaled = @as(f64, (v - uf.max_v) * uf.inv_t);
@@ -465,6 +470,7 @@ pub const Qwen4EngineRuntime = struct {
                     var last_valid: u32 = uf.best_i;
                     for (uf.logits, 0..) |v, i| {
                         const ti: u32 = @intCast(i);
+                        if (uf.masks.isSuppressed(ti)) continue;
                         if (sliceContainsU32(rejected, ti)) continue;
                         if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
                         const scaled = @as(f64, (v - uf.max_v) * uf.inv_t);
@@ -491,16 +497,29 @@ pub const Qwen4EngineRuntime = struct {
         raw_logits: []const f32,
         sampling: Sampling,
     ) FilteredRowDist {
+        return buildFilteredRowDistWithMasks(allocator, scratch, raw_logits, sampling, .{});
+    }
+
+    pub fn buildFilteredRowDistWithMasks(
+        allocator: std.mem.Allocator,
+        scratch: *SamplerScratch,
+        raw_logits: []const f32,
+        sampling: Sampling,
+        masks: suppress.SuppressMaskPair,
+    ) FilteredRowDist {
         const n = raw_logits.len;
         if (n == 0) return .{ .greedy = 0 };
 
-        // Find argmax (skipping NaNs, tie-breaking to lowest token id; `+inf` wins as in mlx-serve/quickengine).
+        // Find argmax (skipping suppressed tokens and NaNs, tie-breaking to lowest token id;
+        // `+inf` wins as in mlx-serve/quickengine).
         var max_v: f32 = -std.math.inf(f32);
         var best_i: u32 = 0;
         for (raw_logits, 0..) |v, i| {
+            const ti: u32 = @intCast(i);
+            if (masks.isSuppressed(ti)) continue;
             if (!std.math.isNan(v) and v > max_v) {
                 max_v = v;
-                best_i = @intCast(i);
+                best_i = ti;
             }
         }
         if (max_v == -std.math.inf(f32)) return .{ .greedy = 0 };
@@ -518,7 +537,8 @@ pub const Qwen4EngineRuntime = struct {
         // Fast zero-allocation streaming softmax when no top_k / top_p / min_p filter is active.
         if (!has_top_k and !has_top_p and !has_min_p) {
             var sum: f64 = 0.0;
-            for (raw_logits) |v| {
+            for (raw_logits, 0..) |v, i| {
+                if (masks.isSuppressed(@intCast(i))) continue;
                 if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
                 const scaled = @as(f64, (v - max_v) * inv_t);
                 if (scaled > -80.0) sum += @exp(scaled);
@@ -530,6 +550,7 @@ pub const Qwen4EngineRuntime = struct {
                 .inv_t = inv_t,
                 .total_w = sum,
                 .best_i = best_i,
+                .masks = masks,
             } };
         }
 
@@ -543,15 +564,17 @@ pub const Qwen4EngineRuntime = struct {
         var high_w: f64 = 0.0;
 
         for (raw_logits, 0..) |v, i| {
+            const ti: u32 = @intCast(i);
+            if (masks.isSuppressed(ti)) continue;
             if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
             const scaled = @as(f64, (v - max_v) * inv_t);
-            const is_best = @as(u32, @intCast(i)) == best_i;
+            const is_best = ti == best_i;
             if (scaled < min_scaled and !is_best) continue;
             const w = @exp(scaled);
             full_total_w += w;
             if (scaled >= fast_cut or is_best) {
                 scratch.cands.append(allocator, .{
-                    .tok = @intCast(i),
+                    .tok = ti,
                     .logit = v,
                     .weight = w,
                 }) catch return .{ .greedy = best_i };
@@ -567,12 +590,14 @@ pub const Qwen4EngineRuntime = struct {
         if (!fast_tier_complete) {
             scratch.cands.clearRetainingCapacity();
             for (raw_logits, 0..) |v, i| {
+                const ti: u32 = @intCast(i);
+                if (masks.isSuppressed(ti)) continue;
                 if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
                 const scaled = @as(f64, (v - max_v) * inv_t);
-                const is_best = @as(u32, @intCast(i)) == best_i;
+                const is_best = ti == best_i;
                 if (scaled < min_scaled and !is_best) continue;
                 scratch.cands.append(allocator, .{
-                    .tok = @intCast(i),
+                    .tok = ti,
                     .logit = v,
                     .weight = @exp(scaled),
                 }) catch return .{ .greedy = best_i };
@@ -641,12 +666,35 @@ pub const Qwen4EngineRuntime = struct {
         ids: []const i32,
         sampling: Sampling,
     ) FilteredRowDist {
+        return buildFilteredRowDistFromTopKWithMasks(allocator, scratch, vals, ids, sampling, .{});
+    }
+
+    pub fn buildFilteredRowDistFromTopKWithMasks(
+        allocator: std.mem.Allocator,
+        scratch: *SamplerScratch,
+        vals: []const f32,
+        ids: []const i32,
+        sampling: Sampling,
+        masks: suppress.SuppressMaskPair,
+    ) FilteredRowDist {
         const k = @min(vals.len, ids.len);
         if (k == 0) return .{ .greedy = 0 };
-        if (ids[0] < 0 or ids[0] == std.math.maxInt(i32)) return .{ .greedy = 0 };
-        const max_v = vals[0];
-        const best_i: u32 = @intCast(ids[0]);
-        if (std.math.isNan(max_v) or max_v == -std.math.inf(f32)) return .{ .greedy = 0 };
+
+        // Locate the highest-scoring non-suppressed candidate in the sorted top-K list.
+        var first_valid: ?usize = null;
+        for (0..k) |idx| {
+            const raw_id = ids[idx];
+            if (raw_id < 0 or raw_id == std.math.maxInt(i32)) break;
+            const tok: u32 = @intCast(raw_id);
+            if (masks.isSuppressed(tok)) continue;
+            const v = vals[idx];
+            if (std.math.isNan(v) or v == -std.math.inf(f32)) continue;
+            first_valid = idx;
+            break;
+        }
+        const fv = first_valid orelse return .{ .greedy = 0 };
+        const max_v = vals[fv];
+        const best_i: u32 = @intCast(ids[fv]);
         if (sampling.temperature <= 0.0 or sampling.top_k == 1 or sampling.min_p >= 1.0 or std.math.isPositiveInf(max_v)) {
             return .{ .greedy = best_i };
         }
@@ -657,12 +705,13 @@ pub const Qwen4EngineRuntime = struct {
         const min_scaled: f64 = if (has_min_p) @max(-40.0, @log(@as(f64, sampling.min_p))) else -40.0;
 
         scratch.cands.clearRetainingCapacity();
-        for (0..k) |idx| {
+        for (fv..k) |idx| {
             const raw_id = ids[idx];
             if (raw_id < 0 or raw_id == std.math.maxInt(i32)) break;
+            const tok: u32 = @intCast(raw_id);
+            if (masks.isSuppressed(tok)) continue;
             const v = vals[idx];
             if (std.math.isNan(v) or !std.math.isFinite(v)) continue;
-            const tok: u32 = @intCast(raw_id);
             const scaled = @as(f64, (v - max_v) * inv_t);
             const is_best = (tok == best_i);
             if (scaled < min_scaled and !is_best) continue;
@@ -706,7 +755,19 @@ pub const Qwen4EngineRuntime = struct {
         sampling: Sampling,
         rng: *std.Random.DefaultPrng,
     ) u32 {
-        const dist = buildFilteredRowDistFromTopK(allocator, scratch, vals, ids, sampling);
+        return sampleNextTokenTopKWithMasks(allocator, scratch, vals, ids, sampling, .{}, rng);
+    }
+
+    pub fn sampleNextTokenTopKWithMasks(
+        allocator: std.mem.Allocator,
+        scratch: *SamplerScratch,
+        vals: []const f32,
+        ids: []const i32,
+        sampling: Sampling,
+        masks: suppress.SuppressMaskPair,
+        rng: *std.Random.DefaultPrng,
+    ) u32 {
+        const dist = buildFilteredRowDistFromTopKWithMasks(allocator, scratch, vals, ids, sampling, masks);
         return dist.sampleResidual(&.{}, 1.0, rng.random().float(f64));
     }
 
@@ -759,6 +820,32 @@ pub const Qwen4EngineRuntime = struct {
         max_emit_tokens: ?usize,
         bias_mutant_delta: f64,
     ) spec_decode.VerifiedRound {
+        return verifyTreeStochasticLazyFromSourceWithMasks(
+            allocator,
+            scratch,
+            packed_round,
+            source,
+            sampling,
+            .{},
+            request_seed,
+            eos_tokens,
+            max_emit_tokens,
+            bias_mutant_delta,
+        );
+    }
+
+    pub fn verifyTreeStochasticLazyFromSourceWithMasks(
+        allocator: std.mem.Allocator,
+        scratch: *SamplerScratch,
+        packed_round: *const spec_decode.PackedRound,
+        source: RowLogitSource,
+        sampling: Sampling,
+        masks: suppress.SuppressMaskPair,
+        request_seed: u64,
+        eos_tokens: []const u32,
+        max_emit_tokens: ?usize,
+        bias_mutant_delta: f64,
+    ) spec_decode.VerifiedRound {
         var raw: spec_decode.quickdraft.VerifyResult = .{};
         raw.accepted_nodes[0] = 0;
         raw.accepted_nodes_len = 1;
@@ -778,16 +865,17 @@ pub const Qwen4EngineRuntime = struct {
                 const dist = switch (source) {
                     .full => |rows| blk_f: {
                         const raw_slice: []const f32 = rows[cur] orelse &.{};
-                        break :blk_f buildFilteredRowDist(allocator, scratch, raw_slice, sampling);
+                        break :blk_f buildFilteredRowDistWithMasks(allocator, scratch, raw_slice, sampling, masks);
                     },
                     .topk => |tk| blk_t: {
                         const base = @as(usize, cur) * tk.k;
-                        break :blk_t buildFilteredRowDistFromTopK(
+                        break :blk_t buildFilteredRowDistFromTopKWithMasks(
                             allocator,
                             scratch,
                             tk.vals[base .. base + tk.k],
                             tk.ids[base .. base + tk.k],
                             sampling,
+                            masks,
                         );
                     },
                 };
@@ -924,7 +1012,14 @@ pub const Qwen4EngineRuntime = struct {
     ) u32 {
         const raw = logits_opt orelse return 0;
         if (raw.len == 0) return 0;
-        return sampleNextTokenSliceWithScratch(self.allocator, &self.sampler_scratch, raw, sampling, rng);
+        return sampleNextTokenSliceWithMasks(
+            self.allocator,
+            &self.sampler_scratch,
+            raw,
+            sampling,
+            .{ .model = self.model_suppress_mask },
+            rng,
+        );
     }
 
     fn emitFinished(sink: Sink, id: u64, reason: Reason, stats: *const Stats, verdict: Verdict) void {
@@ -962,7 +1057,7 @@ pub const Qwen4EngineRuntime = struct {
     ) u32 {
         var scratch: SamplerScratch = .{};
         defer scratch.deinit(allocator);
-        return sampleNextTokenSliceWithScratch(allocator, &scratch, raw_logits, sampling, rng);
+        return sampleNextTokenSliceWithMasks(allocator, &scratch, raw_logits, sampling, .{}, rng);
     }
 
     pub fn sampleNextTokenSliceWithScratch(
@@ -972,7 +1067,18 @@ pub const Qwen4EngineRuntime = struct {
         sampling: Sampling,
         rng: *std.Random.DefaultPrng,
     ) u32 {
-        const dist = buildFilteredRowDist(allocator, scratch, raw_logits, sampling);
+        return sampleNextTokenSliceWithMasks(allocator, scratch, raw_logits, sampling, .{}, rng);
+    }
+
+    pub fn sampleNextTokenSliceWithMasks(
+        allocator: std.mem.Allocator,
+        scratch: *SamplerScratch,
+        raw_logits: []const f32,
+        sampling: Sampling,
+        masks: suppress.SuppressMaskPair,
+        rng: *std.Random.DefaultPrng,
+    ) u32 {
+        const dist = buildFilteredRowDistWithMasks(allocator, scratch, raw_logits, sampling, masks);
         return dist.sampleResidual(&.{}, 1.0, rng.random().float(f64));
     }
 
@@ -1456,12 +1562,13 @@ pub const Qwen4EngineRuntime = struct {
                             } else .{
                                 .full = stoch_v_logits[0..packed_round.len],
                             };
-                            const v = verifyTreeStochasticLazyFromSource(
+                            const v = verifyTreeStochasticLazyFromSourceWithMasks(
                                 self.allocator,
                                 &self.sampler_scratch,
                                 &packed_round,
                                 src,
                                 req.sampling,
+                                .{ .model = self.model_suppress_mask },
                                 req_seed,
                                 eos_all[0..n_eos],
                                 rem,
@@ -1698,12 +1805,13 @@ pub const Qwen4EngineRuntime = struct {
                         return;
                     }
                     const t_sc0 = nowNs();
-                    next_tok = sampleNextTokenTopKWithScratch(
+                    next_tok = sampleNextTokenTopKWithMasks(
                         self.allocator,
                         &self.sampler_scratch,
                         tk_vals[0..k_req],
                         tk_ids[0..k_req],
                         req.sampling,
+                        .{ .model = self.model_suppress_mask },
                         &rng,
                     );
                     plain_sample_cpu_ns += nowNs() -| t_sc0;
@@ -2358,4 +2466,202 @@ test "engine_entry: [review-fix] cancel and close signal a running request poppe
     rt.mu.unlock(io);
     try testing.expect(running_req.cancelled.load(.acquire));
     try testing.expect(queued_req.cancelled.load(.acquire));
+}
+
+test "engine_entry: red-first suppress mask blocks reserved & padding rows and combines with host mask on every host path" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var scratch: Qwen4EngineRuntime.SamplerScratch = .{};
+    defer scratch.deinit(alloc);
+
+    // Small invented 24-token vocabulary:
+    //   12 = reserved special, 14 = media placeholder, 20..23 = padding rows,
+    //   3 = host-disallowed (constrained output), 5 = jointly allowed valid token, 6 = 2nd valid token.
+    var model_mask: [24]bool = @splat(false);
+    model_mask[12] = true;
+    model_mask[14] = true;
+    for (20..24) |p| model_mask[p] = true;
+
+    var host_mask: [24]bool = @splat(false);
+    host_mask[3] = true;
+
+    var logits: [24]f32 = @splat(-20.0);
+    logits[12] = 100.0; // reserved special gets highest score
+    logits[23] = 99.0; // padding row gets 2nd highest score
+    logits[3] = 98.0; // host constrained-out token gets 3rd highest score
+    logits[5] = 4.0; // valid allowed token
+    logits[6] = 3.5; // 2nd valid allowed token
+
+    var rng = std.Random.DefaultPrng.init(0x19a5c0de);
+
+    // 1. Red-first baseline: WITHOUT masks, reserved token 12 wins greedy & sampled.
+    try testing.expectEqual(@as(u32, 12), Qwen4EngineRuntime.sampleNextTokenSliceWithMasks(
+        alloc,
+        &scratch,
+        &logits,
+        .{ .temperature = 0.0 },
+        .{},
+        &rng,
+    ));
+
+    // 2. Model mask alone blocks reserved (12) and padding (23) -> host-disallowed token 3 wins.
+    const model_only: suppress.SuppressMaskPair = .{ .model = &model_mask };
+    try testing.expectEqual(@as(u32, 3), Qwen4EngineRuntime.sampleNextTokenSliceWithMasks(
+        alloc,
+        &scratch,
+        &logits,
+        .{ .temperature = 0.0 },
+        model_only,
+        &rng,
+    ));
+
+    // 3. Combined (model || host) blocks 12, 23, AND 3 -> ONLY {5, 6} can ever emerge across ALL host modes!
+    const combined: suppress.SuppressMaskPair = .{ .model = &model_mask, .host = &host_mask };
+    try testing.expectEqual(@as(u32, 5), Qwen4EngineRuntime.sampleNextTokenSliceWithMasks(
+        alloc,
+        &scratch,
+        &logits,
+        .{ .temperature = 0.0 },
+        combined,
+        &rng,
+    ));
+    const sampled_cfgs = [_]Sampling{
+        .{ .temperature = 2.0 }, // unfiltered high-T
+        .{ .temperature = 2.0, .top_k = 4 },
+        .{ .temperature = 2.0, .top_p = 0.99 },
+        .{ .temperature = 2.0, .top_k = 8, .top_p = 0.95, .min_p = 0.01 },
+    };
+    for (sampled_cfgs) |scfg| {
+        for (0..128) |_| {
+            const tok = Qwen4EngineRuntime.sampleNextTokenSliceWithMasks(alloc, &scratch, &logits, scfg, combined, &rng);
+            try testing.expect(!model_mask[tok] and !host_mask[tok]);
+            try testing.expect(tok == 5 or tok == 6);
+        }
+    }
+
+    // 4. Host TopK sampler (`sampleNextTokenTopKWithMasks`): even if raw top-K input contains
+    //    reserved/padding/host-disallowed tokens at the front, NONE of them may be selected.
+    const tk_vals = [_]f32{ 100.0, 99.0, 98.0, 4.0, 3.5 };
+    const tk_ids = [_]i32{ 12, 23, 3, 5, 6 };
+    try testing.expectEqual(@as(u32, 12), Qwen4EngineRuntime.sampleNextTokenTopKWithMasks(
+        alloc,
+        &scratch,
+        &tk_vals,
+        &tk_ids,
+        .{ .temperature = 0.0 },
+        .{},
+        &rng,
+    ));
+    for (0..128) |_| {
+        const tok = Qwen4EngineRuntime.sampleNextTokenTopKWithMasks(
+            alloc,
+            &scratch,
+            &tk_vals,
+            &tk_ids,
+            .{ .temperature = 2.0, .top_k = 5, .top_p = 0.99 },
+            combined,
+            &rng,
+        );
+        try testing.expect(!model_mask[tok] and !host_mask[tok]);
+        try testing.expect(tok == 5 or tok == 6);
+    }
+
+    // 5. Stochastic speculative tree verify (`.full` AND `.topk`): drafted reserved/padding/host-disallowed
+    //    children MUST have prob 0 (never accepted!) and bonus token MUST be jointly allowed ({5, 6}).
+    var pr: spec_decode.PackedRound = .{ .round = 1, .tree = .{}, .len = 4 };
+    pr.tree.len = 4;
+    pr.tree.nodes[0] = .{ .token_id = 1, .parent = null, .depth = 0 };
+    pr.tree.nodes[1] = .{ .token_id = 12, .parent = 0, .depth = 1 }; // reserved
+    pr.tree.nodes[2] = .{ .token_id = 23, .parent = 0, .depth = 1 }; // padding
+    pr.tree.nodes[3] = .{ .token_id = 3, .parent = 0, .depth = 1 }; // host-disallowed
+    pr.tokens_u32[0] = 1;
+    pr.tokens_u32[1] = 12;
+    pr.tokens_u32[2] = 23;
+    pr.tokens_u32[3] = 3;
+
+    const full_views = [_]?[]const f32{
+        &logits,
+        &logits,
+        &logits,
+        &logits,
+    };
+    const tk_rows_v = [_]f32{
+        100.0, 99.0, 98.0, 4.0, 3.5,
+        100.0, 99.0, 98.0, 4.0, 3.5,
+        100.0, 99.0, 98.0, 4.0, 3.5,
+        100.0, 99.0, 98.0, 4.0, 3.5,
+    };
+    const tk_rows_i = [_]i32{
+        12, 23, 3, 5, 6,
+        12, 23, 3, 5, 6,
+        12, 23, 3, 5, 6,
+        12, 23, 3, 5, 6,
+    };
+
+    // Red-first: without masks, a suppressed reserved (12) or padding (23) child is accepted immediately.
+    const vr_red = Qwen4EngineRuntime.verifyTreeStochasticLazyFromSourceWithMasks(
+        alloc,
+        &scratch,
+        &pr,
+        .{ .full = &full_views },
+        .{ .temperature = 1.0 },
+        .{},
+        0x5eed,
+        &.{},
+        8,
+        0.0,
+    );
+    try testing.expect(model_mask[vr_red.emitted[0]]);
+
+    for (1..65) |ri| {
+        pr.round = @intCast(ri);
+        const vf = Qwen4EngineRuntime.verifyTreeStochasticLazyFromSourceWithMasks(
+            alloc,
+            &scratch,
+            &pr,
+            .{ .full = &full_views },
+            .{ .temperature = 2.0 },
+            combined,
+            0x5eed,
+            &.{},
+            8,
+            0.0,
+        );
+        try testing.expectEqual(@as(u32, 0), vf.accepted);
+        try testing.expect(vf.bonus_token == 5 or vf.bonus_token == 6);
+
+        const vt = Qwen4EngineRuntime.verifyTreeStochasticLazyFromSourceWithMasks(
+            alloc,
+            &scratch,
+            &pr,
+            .{ .topk = .{ .k = 5, .vals = &tk_rows_v, .ids = &tk_rows_i } },
+            .{ .temperature = 2.0, .top_k = 5 },
+            combined,
+            0x5eed,
+            &.{},
+            8,
+            0.0,
+        );
+        try testing.expectEqual(@as(u32, 0), vt.accepted);
+        try testing.expect(vt.bonus_token == 5 or vt.bonus_token == 6);
+    }
+
+    // 6. Raw logits MUST stay untouched for `computeLogprob` (never mutated in-place).
+    var top_buf: [2]Bias = undefined;
+    const lp = Qwen4EngineRuntime.computeLogprob(&logits, 5, &top_buf);
+    try testing.expectEqual(@as(u32, 12), lp.topSlice()[0].token);
+    try testing.expectEqual(@as(f32, 100.0), logits[12]);
+
+    // 7. Runtime `sampleNextToken` wiring MUST apply `rt.model_suppress_mask`.
+    var dummy_rt: Qwen4EngineRuntime = .{
+        .allocator = alloc,
+        .model_handle = undefined,
+        .model_info = .{},
+        .model_suppress_mask = &model_mask,
+        .host = undefined,
+        .caps = .{},
+    };
+    defer dummy_rt.sampler_scratch.deinit(alloc);
+    const rt_tok = dummy_rt.sampleNextToken(&logits, .{ .temperature = 0.0 }, &rng);
+    try testing.expectEqual(@as(u32, 3), rt_tok);
 }

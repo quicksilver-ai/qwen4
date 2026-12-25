@@ -37,7 +37,7 @@ pub const ProbeResult = struct {
     model_type: []const u8,
 };
 
-pub const OpenError = config.ParseError || route.ParseError || route.ResolveError || routes.types.ValidationError || error{
+pub const OpenError = config.ParseError || route.ParseError || route.ResolveError || routes.types.ValidationError || suppress.SuppressMaskError || error{
     ConfigFileNotFound,
     ConfigReadFailed,
     InvalidConcurrency,
@@ -62,6 +62,7 @@ pub const Engine = struct {
     prefill_chunk: u32,
     slots: []SlotState,
     ple_ngram: ?ple_hash.NgramHash,
+    suppress_mask: ?[]bool = null,
     telemetry: call_telemetry.CallTelemetry = .{},
 
     /// Lightweight discovery probe matching `QsModelVtable.probe`.
@@ -135,6 +136,16 @@ pub const Engine = struct {
             );
         }
 
+        var suppress_built = try suppress.buildSuppressMaskFromModelDir(
+            allocator,
+            params.model_dir,
+            cfg_bytes,
+            cfg.eos_token_ids[0..cfg.num_eos_tokens],
+            cfg.vocab_size,
+            false,
+        );
+        errdefer if (suppress_built) |*sb| sb.deinit(allocator);
+
         const slots = try allocator.alloc(SlotState, params.max_concurrent);
         @memset(slots, .{});
 
@@ -147,10 +158,15 @@ pub const Engine = struct {
             .prefill_chunk = resolved_chunk,
             .slots = slots,
             .ple_ngram = ple_ng,
+            .suppress_mask = if (suppress_built) |sb| sb.mask else null,
         };
     }
 
     pub fn close(self: *Engine) void {
+        if (self.suppress_mask) |sm| {
+            self.allocator.free(sm);
+            self.suppress_mask = null;
+        }
         self.allocator.free(self.slots);
         self.slots = &.{};
     }
@@ -189,7 +205,7 @@ pub const Engine = struct {
     }
 
     pub fn isTokenSuppressed(self: *const Engine, token_id: u32) bool {
-        return suppress.isSuppressedOutputToken(token_id, self.cfg.vocab_size);
+        return suppress.isSuppressedOutputToken(token_id, self.cfg.vocab_size, self.suppress_mask);
     }
 };
 
@@ -229,4 +245,6 @@ test "engine: openFromDir loads generation_config.json EOS stop id while keeping
     // PLE n-gram EOS MUST remain 248044 (from text_config), NEVER overwritten by generation_config.json!
     try testing.expectEqual(@as(u32, 248044), eng.cfg.ngram_eos);
     try testing.expectEqual(@as(u32, 248044), eng.ple_ngram.?.eos);
+    try testing.expect(!eng.isTokenSuppressed(10));
+    try testing.expect(eng.isTokenSuppressed(eng.cfg.vocab_size));
 }

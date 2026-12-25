@@ -22,6 +22,7 @@ const quickweights = @import("quickweights.zig");
 const turbonax_nax_bf16 = @import("turbonax_nax_bf16");
 const linear_dispatch = @import("linear_dispatch.zig");
 const drafter_mtp = @import("drafter_mtp.zig");
+const suppress = @import("suppress.zig");
 
 pub const AffineLinear = struct {
     w_q: qs.Tensor,
@@ -239,7 +240,14 @@ pub const LmHeadQ2 = struct {
     wq_q2: qs.Tensor,
     ws_q2: qs.Tensor,
     wb_q2: qs.Tensor,
-    dummy_mask: qs.Tensor,
+    /// Single-owner `[vocab] u8` suppression mask (`1` = suppressed, `0` = allowed; aliases
+    /// `LoadedQwen4Weights.suppress_mask_gpu` on loaded models).
+    suppress_mask: qs.Tensor,
+    has_suppress_mask: bool = false,
+    /// Per-TG top-4 sentinel masks for Q2 Pass-1 `out_v` non-finite scanning (`[num_tgs * 4] u8`,
+    /// `1` on sentinel slots in TGs with `< 4` unmasked rows).
+    out_v_mask_gemv: ?qs.Tensor = null,
+    out_v_mask_nax: ?qs.Tensor = null,
     vocab: u32,
     k_dim: u32,
 };
@@ -253,6 +261,10 @@ pub const LoadedQwen4Weights = struct {
     embed_tokens: EmbedTokens,
     lm_head: LinearTensor,
     lm_head_q2: ?LmHeadQ2 = null,
+    /// Single-owner load-time GPU `[vocab_size] u8` suppression mask (`1` = suppressed, `0` = allowed),
+    /// shared across Q2 greedy, Q2 top-K, full-vocab GPU argmax, and full-vocab GPU top-K.
+    suppress_mask_gpu: ?qs.Tensor = null,
+    has_suppress_mask: bool = false,
     final_mixer: HcTensorBlock,
     layers: []LayerTensors,
     /// Optional in-checkpoint MTP draft head (`mtp.*`, `language_model.mtp.*`, `model.language_model.mtp.*`).
@@ -274,6 +286,42 @@ pub const LoadedQwen4Weights = struct {
     ple_scale: ?qs.Tensor = null,
     loaded_tensors: u32 = 0,
     resident_bytes: u64 = 0,
+
+    pub fn suppressMaskGpuOpt(self: *const LoadedQwen4Weights) ?qs.Tensor {
+        return if (self.has_suppress_mask) self.suppress_mask_gpu else null;
+    }
+
+    /// Populates the single load-time GPU suppression mask and Q2 Pass-1 sentinel masks from
+    /// `model_mask` and optional host constrained-output `host_mask`, combined via logical OR.
+    pub fn setSuppressMask(self: *LoadedQwen4Weights, model_mask: ?[]const bool, host_mask: ?[]const u8) void {
+        const sm = self.suppress_mask_gpu orelse {
+            self.has_suppress_mask = false;
+            return;
+        };
+        const ms = sm.hostSlice(u8) orelse {
+            self.has_suppress_mask = false;
+            return;
+        };
+        suppress.combineMasksU8(ms, model_mask, host_mask);
+        var any_sup = false;
+        for (ms) |b| {
+            if (b != 0) {
+                any_sup = true;
+                break;
+            }
+        }
+        self.has_suppress_mask = any_sup;
+        if (self.lm_head_q2) |*q2| {
+            q2.suppress_mask = sm;
+            q2.has_suppress_mask = any_sup;
+            if (q2.out_v_mask_gemv) |ovg| {
+                if (ovg.hostSlice(u8)) |s| suppress.fillQ2OutVMask(s, ms, q2.vocab, 128);
+            }
+            if (q2.out_v_mask_nax) |ovn| {
+                if (ovn.hostSlice(u8)) |s| suppress.fillQ2OutVMask(s, ms, q2.vocab, 64);
+            }
+        }
+    }
 
     pub fn deinit(self: *LoadedQwen4Weights) void {
         self.allocator.free(self.layers);
@@ -2898,6 +2946,12 @@ fn loadModelWeightsWithSink(
         break :blk try loadLinearTensorWithQuant(sink, idx, std.fmt.bufPrint(&nb, "{s}.lm_head", .{prefix}) catch return error.MissingRequiredWeight, active_route, quant_map, resolved_cfg.affine, &count, &bytes);
     };
 
+    const suppress_mask_gpu = try sink.allocTensor(&.{@intCast(cfg.vocab_size)}, .uint8);
+    if (!sink.isPlan()) {
+        if (suppress_mask_gpu.hostSlice(u8)) |ms| @memset(ms, 0);
+    }
+    bytes += suppress_mask_gpu.nbytes();
+
     var lm_head_q2_opt: ?LmHeadQ2 = null;
     const use_q2_lm_head = opts.lm_head_q2_enabled orelse q2LmHeadEnabled();
     if (use_q2_lm_head and lm_head == .hint8) {
@@ -2910,16 +2964,25 @@ fn loadModelWeightsWithSink(
             const wq_q2 = try sink.allocTensor(&.{ @intCast(vocab_u32), @intCast(k_u32 / 4) }, .uint8);
             const ws_q2 = try sink.allocTensor(&.{ @intCast(vocab_u32), @intCast(k_u32 / 64) }, .float16);
             const wb_q2 = try sink.allocTensor(&.{ @intCast(vocab_u32), @intCast(k_u32 / 64) }, .float16);
-            const dummy_mask = try sink.allocTensor(&.{1}, .uint8);
+            const n_tgs_gemv = turbonax_nax_int8.q2_lm_head.numTgsForGemv(vocab_u32);
+            const n_tgs_nax = turbonax_nax_int8.q2_lm_head.numTgsForNaxSmallM(vocab_u32);
+            const out_v_mask_gemv = try sink.allocTensor(&.{@intCast(n_tgs_gemv * 4)}, .uint8);
+            const out_v_mask_nax = try sink.allocTensor(&.{@intCast(n_tgs_nax * 4)}, .uint8);
             if (!sink.isPlan()) {
-                if (dummy_mask.hostSlice(u8)) |ms| ms[0] = 0;
+                if (suppress_mask_gpu.hostSlice(u8)) |ms| {
+                    if (out_v_mask_gemv.hostSlice(u8)) |s| suppress.fillQ2OutVMask(s, ms, vocab_u32, 128);
+                    if (out_v_mask_nax.hostSlice(u8)) |s| suppress.fillQ2OutVMask(s, ms, vocab_u32, 64);
+                }
             }
-            bytes += wq_q2.nbytes() + ws_q2.nbytes() + wb_q2.nbytes() + dummy_mask.nbytes();
+            bytes += wq_q2.nbytes() + ws_q2.nbytes() + wb_q2.nbytes() + out_v_mask_gemv.nbytes() + out_v_mask_nax.nbytes();
             lm_head_q2_opt = .{
                 .wq_q2 = wq_q2,
                 .ws_q2 = ws_q2,
                 .wb_q2 = wb_q2,
-                .dummy_mask = dummy_mask,
+                .suppress_mask = suppress_mask_gpu,
+                .has_suppress_mask = false,
+                .out_v_mask_gemv = out_v_mask_gemv,
+                .out_v_mask_nax = out_v_mask_nax,
                 .vocab = vocab_u32,
                 .k_dim = k_u32,
             };
@@ -3069,6 +3132,8 @@ fn loadModelWeightsWithSink(
         .embed_tokens = embed_loaded,
         .lm_head = lm_head,
         .lm_head_q2 = lm_head_q2_opt,
+        .suppress_mask_gpu = suppress_mask_gpu,
+        .has_suppress_mask = false,
         .final_mixer = final_mixer,
         .layers = layers,
         .mtp = mtp_block,

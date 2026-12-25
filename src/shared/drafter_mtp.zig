@@ -1180,6 +1180,7 @@ pub fn encodeMtpDraftChain(
                 .out_ids = host.draft_ids_gpu,
                 .nonfinite_flag = host.nonfinite_flag,
                 .dst_offset = d_idx + 1,
+                .suppress_mask = weights.suppressMaskGpuOpt(),
             });
             enc.memoryBarrierBuffers();
         }

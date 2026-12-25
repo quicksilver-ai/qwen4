@@ -80,7 +80,9 @@ fn verdictFromOpenError(err: anyerror) Verdict {
         error.UnsupportedDFlash2Geometry => withDetail(.unsupported, "qwen4 DFlash2 drafter geometry is unsupported", detail),
         error.VerifyUnsupported => withDetail(.unsupported, "qwen4 drafter configured on pack that cannot verify", detail),
         error.ConfigFileNotFound => withDetail(.failed, "config.json not found", detail),
-        error.InvalidJson, error.InvalidOptionsJson, error.MalformedConfig => withDetail(.failed, "malformed json", detail),
+        error.TokenizerFileNotFound => withDetail(.failed, "tokenizer.json not found", detail),
+        error.TokenizerReadFailed, error.TokenizerConfigReadFailed, error.ChatTemplateReadFailed => withDetail(.failed, "failed to read tokenizer/template metadata", detail),
+        error.InvalidJson, error.InvalidOptionsJson, error.MalformedConfig, error.InvalidTokenizerJson, error.InvalidTokenizerConfigJson, error.InvalidConfigJson => withDetail(.failed, "malformed json", detail),
         else => withDetail(.failed, @errorName(err), detail),
     };
 }
@@ -253,6 +255,13 @@ pub fn internalMaxDraftTokens(model: *anyopaque) u32 {
     return if (h.gpu) |*g| g.maxDraftTokens() else 0;
 }
 
+/// Borrowed read-only `[vocab_size]bool` model suppression mask built once at load time
+/// (`true` = suppressed reserved/placeholder/padding token). Valid until `close`.
+pub fn modelSuppressMask(model: *anyopaque) ?[]const bool {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    return h.engine.suppress_mask;
+}
+
 fn assembleHandle(
     comptime EngineT: type,
     comptime GpuT: type,
@@ -343,7 +352,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         fn init(self: @This(), e: *engine_mod.Engine) !?metal_exec.MetalExecutor {
             if (!metal_exec.MetalExecutor.hasSafetensorsWeights(self.alloc, self.o.model_dir.slice())) return null;
             const ple_mut = if (e.ple_ngram) |*p| p else null;
-            return metal_exec.MetalExecutor.init(
+            return metal_exec.MetalExecutor.initWithSuppressMask(
                 self.alloc,
                 self.o.model_dir.slice(),
                 e.cfg,
@@ -353,6 +362,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
                 @intCast(e.slots.len),
                 self.o.memory_budget,
                 ple_mut,
+                e.suppress_mask,
             ) catch |err| switch (err) {
                 error.MetalNaxUnavailable => null,
                 else => {

@@ -2163,8 +2163,8 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const q2_out_max = plan.addInPhase("q2_out_max", &.{ lm_rows, q2_num_tgs }, .float32, has_q2_lm_head, PHASE_LM_HEAD) catch unreachable;
     const q2_out_sum = plan.addInPhase("q2_out_sum", &.{ lm_rows, q2_num_tgs }, .float32, has_q2_lm_head, PHASE_LM_HEAD) catch unreachable;
     const q2_top_lps = plan.addInPhase("q2_top_lps", &.{lm_rows}, .float32, has_q2_lm_head, PHASE_LM_HEAD) catch unreachable;
-    const q2_part_val = plan.addInPhase("q2_part_val", &.{ 1, 64 }, .float32, has_q2_lm_head, PHASE_LM_HEAD) catch unreachable;
-    const q2_part_idx = plan.addInPhase("q2_part_idx", &.{ 1, 64 }, .int32, has_q2_lm_head, PHASE_LM_HEAD) catch unreachable;
+    const q2_part_val = plan.addInPhase("q2_part_val", &.{ lm_rows, 64 }, .float32, has_q2_lm_head, PHASE_LM_HEAD) catch unreachable;
+    const q2_part_idx = plan.addInPhase("q2_part_idx", &.{ lm_rows, 64 }, .int32, has_q2_lm_head, PHASE_LM_HEAD) catch unreachable;
 
     return .{
         .plan = plan,
@@ -3389,19 +3389,19 @@ pub fn encodeQ2LmHeadGreedyArgmaxWithK(
         .k_dim = k_u32,
         .n_tot = vocab,
         .vocab = vocab,
-        .has_mask = false,
+        .has_mask = q2.has_suppress_mask,
         .need_lse = need_lse,
     };
     if (use_gemv) {
         qwen4_model.kernel_hook.emit(.{ .kernel = if (need_lse) "q2_g64_gemv_top32_lse1+rerank_k32" else "q2_g64_gemv_top32_lse0+rerank_k16", .stage = "lm_head", .m_rows = m_u32 });
         const bundle = try q2m.q2GemvBundleFor(m_u32, need_lse);
         const pso = try pcache.getOrCompileBundle(dev, bundle);
-        try q2m.encodeQ2GemvTop32WithPso(enc, pso, p1_spec, x_rot_f16, q2.wq_q2, q2.ws_q2, q2.wb_q2, q2.dummy_mask, out_v, out_i, out_max_opt, out_sum_opt);
+        try q2m.encodeQ2GemvTop32WithPso(enc, pso, p1_spec, x_rot_f16, q2.wq_q2, q2.ws_q2, q2.wb_q2, q2.suppress_mask, out_v, out_i, out_max_opt, out_sum_opt);
     } else {
         qwen4_model.kernel_hook.emit(.{ .kernel = if (need_lse) "q2_g64_nax_smallm_lse1+rerank_k32" else "q2_g64_nax_smallm_lse0+rerank_k16", .stage = "lm_head", .m_rows = m_u32 });
         const bundle = if (need_lse) q2m.q2_nax_smallm_lse1_bundle else q2m.q2_nax_smallm_lse0_bundle;
         const pso = try pcache.getOrCompileBundle(dev, bundle);
-        try q2m.encodeQ2NaxSmallMWithPso(enc, pso, p1_spec, x_rot_f16, q2.wq_q2, q2.ws_q2, q2.wb_q2, q2.dummy_mask, out_v, out_i, out_max_opt, out_sum_opt);
+        try q2m.encodeQ2NaxSmallMWithPso(enc, pso, p1_spec, x_rot_f16, q2.wq_q2, q2.ws_q2, q2.wb_q2, q2.suppress_mask, out_v, out_i, out_max_opt, out_sum_opt);
     }
     enc.memoryBarrierBuffers();
 
@@ -3433,28 +3433,60 @@ pub fn encodeQ2LmHeadGreedyArgmaxWithK(
 
     // Concurrently in the same wave (zero critical-path latency): scan `out_v` for NaN/Inf.
     if (nonfinite_flag) |nf| {
-        const rem = vocab % bn;
-        if (rem == 0 or rem >= 4) {
-            const flat_elems: i32 = @intCast(@as(u64, m_u32) * @as(u64, num_tgs) * 4);
-            const out_v_flat = try viewAs(out_v, &.{ 1, flat_elems }, .float32);
-            _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32Stage1(dev, pcache, enc, .{
-                .logits = out_v_flat,
-                .part_val = sc.part_val,
-                .part_idx = sc.part_idx,
-                .nonfinite_flag = nf,
-            });
-        } else {
-            // Skip the `4 - rem` sentinel `-Inf` padding slots in the tail TG of each row.
-            const valid_per_row: i32 = @intCast((@as(u64, num_tgs) - 1) * 4 + rem);
-            const row_stride_b: usize = @as(usize, num_tgs) * 4 * 4;
-            for (0..m_u32) |r| {
-                const row_v = try viewAs(try out_v.advanceBytes(r * row_stride_b), &.{ 1, valid_per_row }, .float32);
+        const ov_mask_opt: ?qs.Tensor = if (q2.has_suppress_mask)
+            (if (use_gemv) q2.out_v_mask_gemv else q2.out_v_mask_nax)
+        else
+            null;
+        if (ov_mask_opt) |ov_mask| {
+            const per_row: i32 = @intCast(@as(u64, num_tgs) * 4);
+            if (sc.part_val.elemCount() >= @as(u64, m_u32) * 64 and sc.part_idx.elemCount() >= @as(u64, m_u32) * 64) {
+                const out_v_2d = try viewAs(out_v, &.{ m_i32, per_row }, .float32);
                 _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32Stage1(dev, pcache, enc, .{
-                    .logits = row_v,
+                    .logits = out_v_2d,
+                    .part_val = sc.part_val,
+                    .part_idx = sc.part_idx,
+                    .nonfinite_flag = nf,
+                    .suppress_mask = ov_mask,
+                });
+            } else {
+                const row_stride_b: usize = @as(usize, num_tgs) * 4 * 4;
+                for (0..m_u32) |r| {
+                    if (r > 0) enc.memoryBarrierBuffers();
+                    const row_v = try viewAs(try out_v.advanceBytes(r * row_stride_b), &.{ 1, per_row }, .float32);
+                    _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32Stage1(dev, pcache, enc, .{
+                        .logits = row_v,
+                        .part_val = sc.part_val,
+                        .part_idx = sc.part_idx,
+                        .nonfinite_flag = nf,
+                        .suppress_mask = ov_mask,
+                    });
+                }
+            }
+        } else {
+            const rem = vocab % bn;
+            if (rem == 0 or rem >= 4) {
+                const flat_elems: i32 = @intCast(@as(u64, m_u32) * @as(u64, num_tgs) * 4);
+                const out_v_flat = try viewAs(out_v, &.{ 1, flat_elems }, .float32);
+                _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32Stage1(dev, pcache, enc, .{
+                    .logits = out_v_flat,
                     .part_val = sc.part_val,
                     .part_idx = sc.part_idx,
                     .nonfinite_flag = nf,
                 });
+            } else {
+                // Skip the `4 - rem` sentinel `-Inf` padding slots in the tail TG of each row.
+                const valid_per_row: i32 = @intCast((@as(u64, num_tgs) - 1) * 4 + rem);
+                const row_stride_b: usize = @as(usize, num_tgs) * 4 * 4;
+                for (0..m_u32) |r| {
+                    if (r > 0) enc.memoryBarrierBuffers();
+                    const row_v = try viewAs(try out_v.advanceBytes(r * row_stride_b), &.{ 1, valid_per_row }, .float32);
+                    _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32Stage1(dev, pcache, enc, .{
+                        .logits = row_v,
+                        .part_val = sc.part_val,
+                        .part_idx = sc.part_idx,
+                        .nonfinite_flag = nf,
+                    });
+                }
             }
         }
     }
@@ -3516,18 +3548,18 @@ pub fn encodeQ2LmHeadTopK(
         .k_dim = k_u32,
         .n_tot = vocab,
         .vocab = vocab,
-        .has_mask = false,
+        .has_mask = q2.has_suppress_mask,
         .need_lse = true,
     };
     if (use_gemv) {
         qwen4_model.kernel_hook.emit(.{ .kernel = "q2_g64_gemv_top32_lse1+rerank_topk", .stage = "lm_head", .m_rows = m_u32 });
         const bundle = try q2m.q2GemvBundleFor(m_u32, true);
         const pso = try pcache.getOrCompileBundle(dev, bundle);
-        try q2m.encodeQ2GemvTop32WithPso(enc, pso, p1_spec, x_rot_f16, q2.wq_q2, q2.ws_q2, q2.wb_q2, q2.dummy_mask, out_v, out_i, out_max, out_sum);
+        try q2m.encodeQ2GemvTop32WithPso(enc, pso, p1_spec, x_rot_f16, q2.wq_q2, q2.ws_q2, q2.wb_q2, q2.suppress_mask, out_v, out_i, out_max, out_sum);
     } else {
         qwen4_model.kernel_hook.emit(.{ .kernel = "q2_g64_nax_smallm_lse1+rerank_topk", .stage = "lm_head", .m_rows = m_u32 });
         const pso = try pcache.getOrCompileBundle(dev, q2m.q2_nax_smallm_lse1_bundle);
-        try q2m.encodeQ2NaxSmallMWithPso(enc, pso, p1_spec, x_rot_f16, q2.wq_q2, q2.ws_q2, q2.wb_q2, q2.dummy_mask, out_v, out_i, out_max, out_sum);
+        try q2m.encodeQ2NaxSmallMWithPso(enc, pso, p1_spec, x_rot_f16, q2.wq_q2, q2.ws_q2, q2.wb_q2, q2.suppress_mask, out_v, out_i, out_max, out_sum);
     }
     enc.memoryBarrierBuffers();
 
@@ -3556,27 +3588,59 @@ pub fn encodeQ2LmHeadTopK(
     );
 
     if (nonfinite_flag) |nf| {
-        const rem = vocab % bn;
-        if (rem == 0 or rem >= 4) {
-            const flat_elems: i32 = @intCast(@as(u64, m_u32) * @as(u64, num_tgs) * 4);
-            const out_v_flat = try viewAs(out_v, &.{ 1, flat_elems }, .float32);
-            _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32Stage1(dev, pcache, enc, .{
-                .logits = out_v_flat,
-                .part_val = sc.part_val,
-                .part_idx = sc.part_idx,
-                .nonfinite_flag = nf,
-            });
-        } else {
-            const valid_per_row: i32 = @intCast((@as(u64, num_tgs) - 1) * 4 + rem);
-            const row_stride_b: usize = @as(usize, num_tgs) * 4 * 4;
-            for (0..m_u32) |r| {
-                const row_v = try viewAs(try out_v.advanceBytes(r * row_stride_b), &.{ 1, valid_per_row }, .float32);
+        const ov_mask_opt: ?qs.Tensor = if (q2.has_suppress_mask)
+            (if (use_gemv) q2.out_v_mask_gemv else q2.out_v_mask_nax)
+        else
+            null;
+        if (ov_mask_opt) |ov_mask| {
+            const per_row: i32 = @intCast(@as(u64, num_tgs) * 4);
+            if (sc.part_val.elemCount() >= @as(u64, m_u32) * 64 and sc.part_idx.elemCount() >= @as(u64, m_u32) * 64) {
+                const out_v_2d = try viewAs(out_v, &.{ m_i32, per_row }, .float32);
                 _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32Stage1(dev, pcache, enc, .{
-                    .logits = row_v,
+                    .logits = out_v_2d,
+                    .part_val = sc.part_val,
+                    .part_idx = sc.part_idx,
+                    .nonfinite_flag = nf,
+                    .suppress_mask = ov_mask,
+                });
+            } else {
+                const row_stride_b: usize = @as(usize, num_tgs) * 4 * 4;
+                for (0..m_u32) |r| {
+                    if (r > 0) enc.memoryBarrierBuffers();
+                    const row_v = try viewAs(try out_v.advanceBytes(r * row_stride_b), &.{ 1, per_row }, .float32);
+                    _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32Stage1(dev, pcache, enc, .{
+                        .logits = row_v,
+                        .part_val = sc.part_val,
+                        .part_idx = sc.part_idx,
+                        .nonfinite_flag = nf,
+                        .suppress_mask = ov_mask,
+                    });
+                }
+            }
+        } else {
+            const rem = vocab % bn;
+            if (rem == 0 or rem >= 4) {
+                const flat_elems: i32 = @intCast(@as(u64, m_u32) * @as(u64, num_tgs) * 4);
+                const out_v_flat = try viewAs(out_v, &.{ 1, flat_elems }, .float32);
+                _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32Stage1(dev, pcache, enc, .{
+                    .logits = out_v_flat,
                     .part_val = sc.part_val,
                     .part_idx = sc.part_idx,
                     .nonfinite_flag = nf,
                 });
+            } else {
+                const valid_per_row: i32 = @intCast((@as(u64, num_tgs) - 1) * 4 + rem);
+                const row_stride_b: usize = @as(usize, num_tgs) * 4 * 4;
+                for (0..m_u32) |r| {
+                    if (r > 0) enc.memoryBarrierBuffers();
+                    const row_v = try viewAs(try out_v.advanceBytes(r * row_stride_b), &.{ 1, valid_per_row }, .float32);
+                    _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32Stage1(dev, pcache, enc, .{
+                        .logits = row_v,
+                        .part_val = sc.part_val,
+                        .part_idx = sc.part_idx,
+                        .nonfinite_flag = nf,
+                    });
+                }
             }
         }
     }
@@ -7406,6 +7470,7 @@ pub fn executeForwardStepTreeWithTopK(
             .out_idx = tk_out_idx.?,
             .nonfinite_flag = tk_nonfinite.?,
             .k_req = tk.k_req,
+            .suppress_mask = weights.suppressMaskGpuOpt(),
         });
     }
 
