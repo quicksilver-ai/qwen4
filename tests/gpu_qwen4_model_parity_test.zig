@@ -4477,6 +4477,7 @@ test "qwen4 live GPU MTP + quickdraft E2E: read-only verify invariance, 0/1/2/3-
             2,
             2 * 1024 * 1024 * 1024,
             null,
+            null,
         );
         defer exec.deinit();
         try std.testing.expect(exec.weights.mtp != null);
@@ -6090,6 +6091,7 @@ test "qwen4 D1+D3 GPU E2E: load-time BF16 -> Q4-G64 MTP SafeTensors + 1-CB chain
         1,
         2 * 1024 * 1024 * 1024,
         null,
+        null,
     );
     defer exec.deinit();
 
@@ -6454,6 +6456,7 @@ test "qwen4 D2+V1 GPU E2E: 1-CB runGreedySpeculativeRound with lm_head_q2 (V=204
         64,
         1,
         2 * 1024 * 1024 * 1024,
+        null,
         null,
     );
     defer exec.deinit();
@@ -9509,7 +9512,8 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
         try std.testing.expect(std.mem.indexOf(u8, ov.whySlice(), "oq4e") != null);
     }
 
-    // V03/V04 refuse-on-open check for DFlash2 on oQ4e: configuring MLX_SERVE_QWEN4_DFLASH2_PATH MUST refuse to open.
+    // V03/V04 refuse-on-open check for DFlash2 on oQ4e: configuring draft_model pointing at an
+    // existing DFlash2 directory MUST refuse to open with VerifyUnsupported.
     {
         const io = std.Io.Threaded.global_single_threaded.io();
         const dir = ".zig-cache/test-qwen4-oq4e-real-layout-refuse-df2";
@@ -9528,8 +9532,6 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
         ;
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = df2_cfg_path, .data = df2_cfg_json });
 
-        _ = env.setenv("MLX_SERVE_QWEN4_DFLASH2_PATH", df2_dir, 1);
-        defer _ = env.unsetenv("MLX_SERVE_QWEN4_DFLASH2_PATH");
         var dummy_ctx: u8 = 0;
         const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = noopLog, .wake = noopWake };
         const open_req: qwen4.vtable.Open = .{
@@ -9540,7 +9542,7 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
             .max_concurrent = 1,
             .memory_budget = 16 * 1024 * 1024 * 1024,
             .settings_json = .{},
-            .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":8192}"),
+            .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":8192,\"draft_model\":\"../test-qwen4-oq4e-real-layout-dummy-df2\"}"),
             .host = &host,
         };
         var info: qwen4.vtable.QsModelInfo = .{};
@@ -10736,6 +10738,7 @@ test "qwen4 #19 GPU E2E wiring: vtable/qs_engine_v1/MetalExecutor.initWithSuppre
             1,
             2 * 1024 * 1024 * 1024,
             null,
+            null,
         );
         defer exec_raw.deinit();
         try std.testing.expect(!exec_raw.weights.has_suppress_mask);
@@ -10870,6 +10873,7 @@ test "qwen4 #19 GPU E2E wiring: vtable/qs_engine_v1/MetalExecutor.initWithSuppre
             2 * 1024 * 1024 * 1024,
             null,
             host_mask,
+            null,
             null,
         );
         defer exec.deinit();

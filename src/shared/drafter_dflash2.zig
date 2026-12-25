@@ -51,13 +51,6 @@ pub const DFlash2Error = model_weights.LoadModelError || ckpt.LoadIndexError || 
     UnsupportedDFlash2Geometry,
 };
 
-pub fn configuredPath() ?[]const u8 {
-    const raw = std.c.getenv("MLX_SERVE_QWEN4_DFLASH2_PATH") orelse return null;
-    const trimmed = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-    if (trimmed.len == 0) return null;
-    return trimmed;
-}
-
 /// Configured load-time Q4-G64 quantization for DFlash2 heavy projections (`MLX_SERVE_QWEN4_DFLASH2_BITS=4|16`).
 /// Defaults to `true` (`4`-bit Q4-G64, matching `qwen4_hint4l.env` `MLX_SERVE_QWEN4_DFLASH2_BITS=4`).
 pub fn configuredQ4() bool {
