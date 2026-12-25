@@ -240,6 +240,9 @@ pub fn build(b: *std.Build) void {
         .root_module = qwen4_mod,
     });
     b.installArtifact(lib);
+    b.getInstallStep().dependOn(&b.addInstallFile(b.path("LICENSE"), "LICENSE").step);
+    b.getInstallStep().dependOn(&b.addInstallFile(b.path("NOTICE"), "NOTICE").step);
+    b.getInstallStep().dependOn(&b.addInstallFile(b.path("THIRD-PARTY-MLX.txt"), "THIRD-PARTY-MLX.txt").step);
 
     // ── Host unit + KGDAG contract test step (0 GPU calls — CI safe) ─────────
     const test_step = b.step("test", "Run host unit, recipe, ABI, and 12-graph KGDAG tests for qwen4");
