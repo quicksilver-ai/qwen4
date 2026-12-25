@@ -578,12 +578,12 @@ test "planOpen P11: vtable load_bytes equals exact planOpen total bytes for chun
     const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
 
     const DummyHost = struct {
-        fn log(_: *anyopaque, _: u8, _: vt_mod.Str) callconv(.c) void {}
+        fn log(_: *anyopaque, _: *const vt_mod.LogMsg) callconv(.c) void {}
         fn wake(_: *anyopaque) callconv(.c) void {}
     };
     var dummy: u8 = 0;
     const host: vt_mod.Host = .{ .ctx = @ptrCast(&dummy), .log = DummyHost.log, .wake = DummyHost.wake };
-    const vt = vt_mod.qs_model_vtable_v1();
+    const vt = vt_mod.loadVtableV3();
 
     for ([_]struct { chunk: u32, opts: []const u8 }{
         .{ .chunk = 512, .opts = "{\"route\":\"hint8\",\"prefill_chunk\":512}" },
@@ -601,7 +601,7 @@ test "planOpen P11: vtable load_bytes equals exact planOpen total bytes for chun
             .host = &host,
         };
         var reported: u64 = 0;
-        const v = vt.load_bytes(&open_args, &reported);
+        const v = vt.load_bytes.?(&open_args, &reported);
         try testing.expect(v.isOk());
 
         var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 32768, tc.chunk, 1, 0, null, null, true);
@@ -766,13 +766,13 @@ test "planOpen P02: PendingMtpQ4Sink reservePlan matches push job count" {
 test "planOpen refusal hygiene: stale threadlocal refusal never leaks across cLoadBytes calls" {
     mw.setRefusalFmt("stale pack-A linear layout error", .{});
     try testing.expect(mw.refusal().len > 0);
-    const vt = qwen4.vtable.qs_model_vtable_v1();
+    const vt = qwen4.vtable.loadVtableV3();
     var out_bytes: u64 = 0;
     var open: qwen4.vtable.Open = std.mem.zeroes(qwen4.vtable.Open);
     open.config_json = qwen4.vtable.Str.of("{invalid json");
-    const v = vt.load_bytes(&open, &out_bytes);
+    const v = vt.load_bytes.?(&open, &out_bytes);
     try testing.expect(v.code != .ok);
-    try testing.expect(std.mem.indexOf(u8, v.why.slice(), "stale pack-A") == null);
+    try testing.expect(std.mem.indexOf(u8, v.whySlice(), "stale pack-A") == null);
     try testing.expectEqual(@as(usize, 0), mw.refusal().len);
 }
 

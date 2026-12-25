@@ -8,5 +8,5 @@ sections:
     provided_backends:
       - metal
     build_mode: no-build
-    resolution: "24ffdb031ed84a478faabe45a13bd4c1c2063dbb7abd2939014b0788d93b8cf5"
+    resolution: "0735aec953fca7606cac2d30f7a0604e5e224eaf3626a59a5f006a16a03fd5f3"
     packages: {}

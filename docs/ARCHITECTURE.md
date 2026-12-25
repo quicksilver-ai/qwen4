@@ -5,7 +5,7 @@ This repository is the canonical reference implementation for standalone Quicksi
 ## Design Principles
 
 1. **Zero MLX, Zero Vendoring**
-   - `libqwen4.dylib` exports `qs_engine_v1` (direct `qsrv --engine qwen4` ABI) and `qs_model_vtable_v1` with zero `libmlx` / `libmlxc` symbols.
+   - `libqwen4.dylib` exports `qs_engine_plugin_init_v2` (direct `qsrv --engine qwen4` copy-out ABI v2) and `qs_model_vtable_v3` with zero `libmlx` / `libmlxc` symbols.
    - All shared runtime libraries (`quicksilver`, `quickdraft`, `quickgroup_fusion`) and generic composable NAX/FWHT/attention/GDN/HC/QSA/DFlash2 kernel groups (`davidtai/turbonax`) are consumed via pinned package dependencies (`quickpack.yaml` + `build.zig.zon`).
    - Model-specific kernels live strictly in `groups/qwen4_model/kernels/*.qkh.hpp` as 100% composable `quickgroup_fusion` cores (`PleGatherCore` with `PleDecodeQ4G32Store`, `PleGateSigCore`, `PleTreeConvAddCore`, `Dflash2DynConvCore`, `Dflash2DynConvRmsNormCore`, `Dflash2TargetTapCore`, `MoeRouteSortCore`, `GdnConvQkNormCore`, `GdnDecayBetaCore`, `QkviSplitCore`, `Hint4lUnpackG16U64Core`, `Hint8MoeDecode`, `Q4G64MoeDecode`, `QuantBf16ToQ4G64`, `ArgmaxFiniteF32`, `GpuPrefaultPagesCore`).
    - All **33** generated `qwen4_model` Metal 4.0 KGDAG shaders are audited via LLVM Metal 4.0 AIR checks (`tools/qwen4_air_check.zig`: **0 stack allocas, 0 outlined helpers**) and the anti-stub-hook audit (`tests/model_kernel_audit_test.zig`).
@@ -73,7 +73,7 @@ recipes/metal/default.yaml                  (Apple Silicon base: context=16384, 
 
 ```
 qwen4/
-├── quickpack.yaml                     # Package manifest & qpk entrypoints (`qs_engine_v1`)
+├── quickpack.yaml                     # Package manifest & qpk entrypoints (`qs_engine_plugin_init_v2`)
 ├── build.zig                          # Builds libqwen4.dylib, AOT .metallib, AIR lint, host & GPU tests
 ├── recipes/metal/*.yaml               # Purely declarative Schema-2 serving recipes & fail-closed route pins
 ├── tools/
@@ -106,9 +106,9 @@ qwen4/
 │   ├── config.zig                     # Dual-pack config.json parser
 │   ├── route.zig                      # Fail-closed route resolver (auto / hint8 / oq4e)
 │   ├── engine.zig                     # Engine lifecycle, slot pool & memory budget enforcement
-│   ├── engine_entry.zig               # Exported `qs_engine_v1` own-thread runtime + quickdraft loop
+│   ├── engine_entry.zig               # Exported `qs_engine_plugin_init_v2` own-thread runtime + quickdraft loop
 │   ├── metal_executor.zig             # Single-CB live Metal 4.0 executor, prefault & atomic 4-subsystem commit
-│   ├── vtable.zig                     # Exported C-ABI QsModelVtable (`qs_model_vtable_v1`)
+│   ├── vtable.zig                     # Exported copy-out C-ABI QsModelVtable (`qs_model_vtable_v3`)
 │   ├── kv_cache.zig                   # Exact per-slot KV / GDN / QSA byte accounting
 │   ├── routes/
 │   │   ├── hint8/plan.zig             # HINT8 / HINT4L composable KGDAG layer bindings
