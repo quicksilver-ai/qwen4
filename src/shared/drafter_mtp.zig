@@ -40,7 +40,9 @@ pub const MtpError = forward_dataflow.DataflowError || error{
 /// while an encoder is open), `ScratchCursor.rewind()` safely reuses scratch across sequential
 /// chunks inside ONE CommandBuffer after `enc.memoryBarrierBuffers()`.
 /// Rows one MTP observe step covers; the next step takes the rest.
+/// HINT8 keeps 1024; oQ4e uses 256 to fit inside its 64 MiB chained scratch budget.
 pub const MAX_OBSERVE_ROWS: u32 = 1024;
+pub const MAX_OBSERVE_ROWS_OQ4E: u32 = 256;
 
 pub const ScratchCursor = struct {
     arena: *const qs.Arena,
@@ -571,6 +573,7 @@ pub fn encodeObserveTrunk(
     weights: *const model_weights.LoadedQwen4Weights,
     mtp_w: *const model_weights.MtpTensorBlock,
     cfg: config.Config,
+    active_route: route.ActiveRoute,
     mtp_st: *spec_decode.MtpSlotState,
     h_stream: qs.Tensor, // [m, hc * h] bf16
     tokens: []const u32,
@@ -593,7 +596,7 @@ pub fn encodeObserveTrunk(
     if (pos_offset == 0) mtp_st.reset();
 
     const obs_mark = scratch.save();
-    const max_obs_chunk: usize = MAX_OBSERVE_ROWS;
+    const max_obs_chunk: usize = if (active_route == .oq4e) MAX_OBSERVE_ROWS_OQ4E else MAX_OBSERVE_ROWS;
     var qsa_offs_cursor: usize = 0;
     if (pos_offset > 0 and mtp_st.has_last_stream and mtp_st.last_pos + 1 == pos_offset) {
         if (m_u32 == 1) {
@@ -877,10 +880,30 @@ pub fn encodeMtpDraftChain(
             const qsa_q_raw = try scratch.allocTensor(&.{ 1, qsa_q_dim }, .bfloat16);
             const qsa_q_norm = try scratch.allocTensor(&.{ 1, qsa_q_dim }, .bfloat16);
 
-            try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.q_proj, q_full, &attn_cache, lin_sc_h);
-            try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.k_proj, try viewAs(k_raw, &.{ 1, kv_tot }, .bfloat16), &attn_cache, lin_sc_h);
-            try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.v_proj, try viewAs(v_raw, &.{ 1, kv_tot }, .bfloat16), &attn_cache, lin_sc_h);
-            try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.idx_qk, qsa_qk, &attn_cache, lin_sc_h);
+            const use_oq4e_g4 = active_route == .oq4e and
+                h_u32 >= 256 and (h_u32 % 256) == 0 and
+                model_weights.isAffineQ8G64(f.q_proj) and
+                model_weights.isAffineQ8G64(f.k_proj) and
+                model_weights.isAffineQ8G64(f.v_proj) and
+                model_weights.isAffineQ8G64(f.idx_qk);
+            if (use_oq4e_g4) {
+                _ = try turbonax_nax_bf16.row_exact_qmv.encodeGroup4Q8G64(dev, pcache, enc, .{
+                    .x_in = mixed,
+                    .m0 = .{ .w_q = f.q_proj.affine.w_q, .scales = f.q_proj.affine.scales, .biases = f.q_proj.affine.biases },
+                    .m1 = .{ .w_q = f.k_proj.affine.w_q, .scales = f.k_proj.affine.scales, .biases = f.k_proj.affine.biases },
+                    .m2 = .{ .w_q = f.v_proj.affine.w_q, .scales = f.v_proj.affine.scales, .biases = f.v_proj.affine.biases },
+                    .m3 = .{ .w_q = f.idx_qk.affine.w_q, .scales = f.idx_qk.affine.scales, .biases = f.idx_qk.affine.biases },
+                    .y0 = q_full,
+                    .y1 = try viewAs(k_raw, &.{ 1, kv_tot }, .bfloat16),
+                    .y2 = try viewAs(v_raw, &.{ 1, kv_tot }, .bfloat16),
+                    .y3 = qsa_qk,
+                });
+            } else {
+                try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.q_proj, q_full, &attn_cache, lin_sc_h);
+                try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.k_proj, try viewAs(k_raw, &.{ 1, kv_tot }, .bfloat16), &attn_cache, lin_sc_h);
+                try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.v_proj, try viewAs(v_raw, &.{ 1, kv_tot }, .bfloat16), &attn_cache, lin_sc_h);
+                try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.idx_qk, qsa_qk, &attn_cache, lin_sc_h);
+            }
             enc.memoryBarrierBuffers();
 
             try qs.ops.stridedSliceCopyBf16(dev, pcache, enc, q_full, q_raw, hq, 2, 0, 1, hd);
@@ -913,7 +936,7 @@ pub fn encodeMtpDraftChain(
         const n_extra_blk: u32 = cat_tail_len / qsa_blk_sz;
         const nb_after: u32 = mtp_st.qsa_nb_cached + n_extra_blk;
         const use_sparse = forward_dataflow.useSparseQsaForChunk(cfg.qsa.budget, qsa_blk_sz, total_kv, nb_after) and
-            active_route == .hint8 and hq == 16 and hkv == 2 and hd == 256 and qsa_blk_sz == 4 and mtp_st.qsa_nb_cached > 0;
+            (active_route == .hint8 or active_route == .oq4e) and hq == 16 and hkv == 2 and hd == 256 and qsa_blk_sz == 4 and mtp_st.qsa_nb_cached > 0;
 
         const attn_sdpa = try scratch.allocTensor(&.{ 1, @intCast(hq), 1, @intCast(hd) }, .bfloat16);
         if (use_sparse) {
@@ -1087,8 +1110,18 @@ pub fn encodeMtpDraftChain(
                 try qs.ops.elemwiseBf16(dev, pcache, enc, attn_2d, sig_g, attn_gated, .mul);
             }
             enc.memoryBarrierBuffers();
-            var o_cache: linear_dispatch.ActCache = .{};
-            try linear_dispatch.encodeLinear(dev, pcache, enc, attn_gated, f.o_proj, br_out, &o_cache, lin_sc_attn);
+            if (active_route == .oq4e and model_weights.isAffineQ8G64(f.o_proj) and q_tot >= 256 and @mod(q_tot, 256) == 0) {
+                _ = try turbonax_nax_bf16.row_exact_qmv.encodeQ8G64(dev, pcache, enc, .{
+                    .x_in = attn_gated,
+                    .w_q = f.o_proj.affine.w_q,
+                    .scales = f.o_proj.affine.scales,
+                    .biases = f.o_proj.affine.biases,
+                    .y_out = br_out,
+                });
+            } else {
+                var o_cache: linear_dispatch.ActCache = .{};
+                try linear_dispatch.encodeLinear(dev, pcache, enc, attn_gated, f.o_proj, br_out, &o_cache, lin_sc_attn);
+            }
         }
         enc.memoryBarrierBuffers();
 
@@ -1161,9 +1194,14 @@ pub fn encodeMtpDraftChain(
                 try forward_dataflow.guardSlowFallback(.lm_head_spec_no_q2, cfg, null, 1, active_route, "draft_full_hint8_lm_head");
             }
             var lm_cache: linear_dispatch.ActCache = .{};
+            const oq4e_q6_direct_f32 = active_route == .oq4e and
+                model_weights.isAffineQ6G64(weights.lm_head) and
+                h_u32 >= 256 and @mod(h_u32, 256) == 0;
             const lm_direct_f32 = weights.lm_head == .hint8 and
                 turbonax_nax_int8.dispatch.isServedLmHeadShape(@intCast(vocab), h_u32);
-            if (lm_direct_f32) {
+            if (oq4e_q6_direct_f32) {
+                try forward_dataflow.encodeOq4eLmHeadDecode(dev, pcache, enc, mixed, weights.lm_head, logits_f32_row0);
+            } else if (lm_direct_f32) {
                 try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, weights.lm_head, logits_f32_row0, &lm_cache, lin_sc_h);
             } else {
                 const logits_bf16 = try scratch.allocTensor(&.{ 1, vocab }, .bfloat16);
