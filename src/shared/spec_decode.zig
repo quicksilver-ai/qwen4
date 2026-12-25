@@ -552,6 +552,23 @@ pub const QuickDraftSession = struct {
         self.tracker.observeRound(self.handle, drafted_len, verified.accepted);
         return kv_op;
     }
+
+    /// Advances `BatchDraftPool` and its attached controller (`MtpController` / `DFlash2Controller`)
+    /// by one plain decoded token (`n_draft == 0` fallback) so `kv_pos`, `emitted_total`,
+    /// `anchor_token`, and DFlash2's sliding window stay synchronized with the trunk KV cache.
+    pub fn advancePlainStep(
+        self: *QuickDraftSession,
+        root_token: u32,
+        next_token: u32,
+        eos_tokens: []const u32,
+        max_emit_tokens: ?usize,
+    ) !quickdraft.SlotKvOp {
+        const tree = quickdraft.TreeDraft.initRoot(@intCast(root_token));
+        const pr = try self.packPreparedTree(&tree);
+        errdefer self.abortRound(pr.round);
+        const vr = try self.verifyGreedy(&pr, &.{next_token}, eos_tokens, max_emit_tokens);
+        return self.commitRound(pr.round, &vr, 0);
+    }
 };
 
 test "spec_decode: QuickDraftSession drives quickdraft BatchDraftPool + MtpController + verifyGreedyWithOptions across 0..7 accepted" {
@@ -725,4 +742,69 @@ test "spec_decode: QuickDraftSession drives quickdraft DFlash2Controller (mask b
     const op_tree = try sess.commitRound(r_tree.round, &v_tree, r_tree.len - 1);
     try testing.expectEqual(@as(u32, 18 + v_tree.k_commit), op_tree.kv_new_pos);
     try testing.expectEqual(@as(u32, 16), op_tree.cond_window_len);
+}
+
+test "spec_decode: #33 advancePlainStep keeps MTP and DFlash2 QuickDraftSession synced across n_draft == 0 fallbacks" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // 1. MTP session: n_draft == 0 plain fallback followed by normal linear round.
+    {
+        const sess = try QuickDraftSession.createMtp(alloc, 10, 6, 100, 2);
+        defer sess.destroy();
+
+        const op_plain = try sess.advancePlainStep(100, 200, &.{999}, 6);
+        try testing.expectEqual(@as(u32, 11), op_plain.kv_new_pos);
+        try testing.expectEqual(@as(u16, 0), op_plain.accepted_drafts);
+        try testing.expectEqual(@as(u16, 1), op_plain.emitted_len);
+        const st1 = sess.pool.slotState(sess.handle).?;
+        try testing.expectEqual(@as(u32, 11), st1.kv_pos);
+        try testing.expectEqual(@as(u32, 1), st1.emitted_total);
+        try testing.expectEqual(@as(i32, 200), st1.anchor_token);
+        try testing.expectEqual(quickdraft.SlotState.ready, st1.state);
+
+        const r_next = try sess.packLinearRound(200, &.{ 201, 202 });
+        try testing.expectEqual(@as(i32, 11), r_next.positions[0]);
+        const v_next = try sess.verifyGreedy(&r_next, &.{ 201, 202, 203 }, &.{999}, 5);
+        const op_next = try sess.commitRound(r_next.round, &v_next, 2);
+        try testing.expectEqual(@as(u32, 14), op_next.kv_new_pos);
+
+        // Plain fallback hitting EOS transitions slot cleanly to .finished.
+        const op_eos = try sess.advancePlainStep(203, 999, &.{999}, 2);
+        try testing.expect(op_eos.finished);
+        try testing.expectEqual(quickdraft.SlotState.finished, sess.pool.slotState(sess.handle).?.state);
+    }
+
+    // 2. DFlash2 session: n_draft == 0 plain fallback advances kv_pos, anchor, and sliding cond window.
+    {
+        const sess = try QuickDraftSession.createDFlash2(alloc, 15, 8, 500, .{
+            .block_size = 8,
+            .mask_token_id = 248077,
+            .sliding_window = 16,
+            .is_causal = false,
+            .selector_top_k = 2,
+            .max_tree_nodes = 8,
+        });
+        defer sess.destroy();
+
+        const op_p1 = try sess.advancePlainStep(500, 501, &.{}, 8);
+        try testing.expectEqual(@as(u32, 16), op_p1.kv_new_pos);
+        try testing.expectEqual(@as(u32, 16), op_p1.cond_window_len);
+        try testing.expectEqual(@as(u32, 0), op_p1.cond_evicted_this_round);
+
+        const op_p2 = try sess.advancePlainStep(501, 502, &.{}, 7);
+        try testing.expectEqual(@as(u32, 17), op_p2.kv_new_pos);
+        try testing.expectEqual(@as(u32, 16), op_p2.cond_window_len);
+        try testing.expectEqual(@as(u32, 1), op_p2.cond_evicted_this_round);
+
+        // Subsequent tree round packs at exact kv_pos=17 and anchor=502 without InvalidState.
+        var qd_tree = quickdraft.TreeDraft.initRoot(502);
+        _ = try qd_tree.addChild(0, 503, 0.9);
+        const r_tree = try sess.packTreeRound(&qd_tree);
+        try testing.expectEqual(@as(i32, 17), r_tree.positions[0]);
+        const v_tree = try sess.verifyGreedy(&r_tree, &.{ 503, 504 }, &.{}, 6);
+        const op_tree = try sess.commitRound(r_tree.round, &v_tree, 1);
+        try testing.expectEqual(@as(u32, 19), op_tree.kv_new_pos);
+        try testing.expectEqual(@as(u32, 2), op_tree.cond_evicted_this_round);
+    }
 }

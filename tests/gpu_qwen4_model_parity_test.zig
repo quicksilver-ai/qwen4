@@ -10925,3 +10925,179 @@ test "qwen4 #19 GPU E2E wiring: vtable/qs_engine_v1/MetalExecutor.initWithSuppre
 
     std.debug.print("[qwen4 #19 E2E wiring] PASS: vtable v3 + engine v2 + MetalExecutor.initWithSuppressMask (Q2/full/TopK/MTP) all suppress {d} planted raw winners + 148 padding rows\n", .{n_raw});
 }
+
+test "qwen4 #33 GPU E2E: context_window boundary, subnormal temperature, and submit refusals" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+
+    var probe_ctx = qs.Context.init(alloc) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    const ok_nax = probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax();
+    probe_ctx.deinit();
+    if (!ok_nax) return error.SkipZigTest;
+
+    var prev_depth_buf: [64:0]u8 = @splat(0);
+    const has_prev_depth = if (std.c.getenv("MLX_SERVE_QWEN4_MTP_DEPTH")) |p| blk_d: {
+        const s = std.mem.sliceTo(p, 0);
+        const n = @min(s.len, prev_depth_buf.len);
+        @memcpy(prev_depth_buf[0..n], s[0..n]);
+        prev_depth_buf[n] = 0;
+        break :blk_d true;
+    } else false;
+    defer {
+        if (has_prev_depth) {
+            _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", &prev_depth_buf, 1);
+        } else {
+            _ = unsetenv("MLX_SERVE_QWEN4_MTP_DEPTH");
+        }
+    }
+    _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "2", 1);
+
+    const dir = "/tmp/qwen4_test_issue33_ctx_boundary";
+    defer cwd.deleteTree(io, dir) catch {};
+
+    const cfg_json = try writeVerifyReady2LayerMtpPack(alloc, io, dir, 512, true, 0x3300);
+    defer alloc.free(cfg_json);
+
+    var dummy_ctx: u8 = 0;
+    const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = noopLog, .wake = noopWake };
+    const open_req: qwen4.vtable.Open = .{
+        .model_dir = qwen4.vtable.Str.of(dir),
+        .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+        .config_json = qwen4.vtable.Str.of(cfg_json),
+        .context = 16,
+        .max_concurrent = 1,
+        .memory_budget = 512 * 1024 * 1024,
+        .settings_json = .{},
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\"}"),
+        .host = &host,
+    };
+
+    const eng = qwen4.engine_entry.loadEngineV2();
+    var e_info: qwen4.engine_entry.Info = .{};
+    var e_v: qwen4.engine_entry.Verdict = .{};
+    const eh = eng.open.?(&open_req, &e_info, &e_v) orelse return error.TestUnexpectedResult;
+    defer eng.close.?(eh);
+    try std.testing.expect(e_v.isOk());
+    try std.testing.expectEqual(@as(u32, 16), e_info.context_window);
+    try std.testing.expect(e_info.caps.drafts);
+
+    const SyncCol = struct {
+        mu: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        done: bool = false,
+        reason: qwen4.engine_entry.Reason = .failed,
+        toks: [16]u32 = @splat(0),
+        len: usize = 0,
+        fn onEvent(ctx_ptr: *anyopaque, _: u64, ev: *const qwen4.engine_entry.Event) callconv(.c) qwen4.engine_entry.Action {
+            const st: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            const t_io = std.Io.Threaded.global_single_threaded.io();
+            st.mu.lockUncancelable(t_io);
+            defer st.mu.unlock(t_io);
+            switch (ev.kind) {
+                .tokens => {
+                    for (ev.tokensSlice()) |tk| {
+                        if (st.len < st.toks.len) {
+                            st.toks[st.len] = tk;
+                            st.len += 1;
+                        }
+                    }
+                },
+                .finished => {
+                    st.done = true;
+                    st.reason = ev.reason;
+                    st.cond.broadcast(t_io);
+                },
+                else => {},
+            }
+            return .go;
+        }
+    };
+
+    const p16: [16]u32 = @splat(7);
+    const p15: [15]u32 = @splat(7);
+    const p12 = [_]u32{ 3, 11, 19, 27, 35, 43, 51, 59, 67, 75, 83, 91 };
+
+    // 1. Over-context & invalid submit refusals.
+    var c_unused: SyncCol = .{};
+    const unused_sink: qwen4.engine_entry.Sink = .{ .ctx = @ptrCast(&c_unused), .event = SyncCol.onEvent };
+    try std.testing.expectEqual(
+        qwen4.engine_entry.Verdict.Code.too_large,
+        eng.submit.?(eh, 1, &.{ .prompt = qwen4.vtable.Span(u32).of(&p16), .max_tokens = 1 }, unused_sink).code,
+    );
+    try std.testing.expectEqual(
+        qwen4.engine_entry.Verdict.Code.too_large,
+        eng.submit.?(eh, 2, &.{ .prompt = qwen4.vtable.Span(u32).of(&p12), .max_tokens = 5 }, unused_sink).code,
+    );
+    try std.testing.expectEqual(
+        qwen4.engine_entry.Verdict.Code.unsupported,
+        eng.submit.?(eh, 3, &.{ .prompt = qwen4.vtable.Span(u32).of(&p12), .max_tokens = 2, .sampling = .{ .repeat_penalty = 1.1 } }, unused_sink).code,
+    );
+    try std.testing.expectEqual(
+        qwen4.engine_entry.Verdict.Code.unsupported,
+        eng.submit.?(eh, 4, &.{ .prompt = qwen4.vtable.Span(u32).of(&p12), .max_tokens = 2, .options_json = qwen4.vtable.Str.of("{\"x\":1}") }, unused_sink).code,
+    );
+
+    // 2. Exact context_window boundary (prompt=12 + max_tokens=4 == 16): plain greedy, speculative greedy, and subnormal-T Top-K.
+    var c_plain: SyncCol = .{};
+    try std.testing.expect(eng.submit.?(eh, 10, &.{
+        .prompt = qwen4.vtable.Span(u32).of(&p12),
+        .max_tokens = 4,
+        .no_drafts = true,
+        .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+    }, .{ .ctx = @ptrCast(&c_plain), .event = SyncCol.onEvent }).isOk());
+    c_plain.mu.lockUncancelable(io);
+    while (!c_plain.done) c_plain.cond.waitUncancelable(io, &c_plain.mu);
+    c_plain.mu.unlock(io);
+    try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c_plain.reason);
+    try std.testing.expectEqual(@as(usize, 4), c_plain.len);
+
+    var c_spec: SyncCol = .{};
+    try std.testing.expect(eng.submit.?(eh, 11, &.{
+        .prompt = qwen4.vtable.Span(u32).of(&p12),
+        .max_tokens = 4,
+        .no_drafts = false,
+        .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+    }, .{ .ctx = @ptrCast(&c_spec), .event = SyncCol.onEvent }).isOk());
+    c_spec.mu.lockUncancelable(io);
+    while (!c_spec.done) c_spec.cond.waitUncancelable(io, &c_spec.mu);
+    c_spec.mu.unlock(io);
+    try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c_spec.reason);
+    try std.testing.expectEqual(@as(usize, 4), c_spec.len);
+    try std.testing.expectEqualSlices(u32, c_plain.toks[0..4], c_spec.toks[0..4]);
+
+    var c_sub: SyncCol = .{};
+    try std.testing.expect(eng.submit.?(eh, 12, &.{
+        .prompt = qwen4.vtable.Span(u32).of(&p12),
+        .max_tokens = 4,
+        .no_drafts = true,
+        .sampling = .{ .temperature = 1e-40, .top_k = 4, .top_p = 0.9, .seed = 1, .seeded = true },
+    }, .{ .ctx = @ptrCast(&c_sub), .event = SyncCol.onEvent }).isOk());
+    c_sub.mu.lockUncancelable(io);
+    while (!c_sub.done) c_sub.cond.waitUncancelable(io, &c_sub.mu);
+    c_sub.mu.unlock(io);
+    try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c_sub.reason);
+    try std.testing.expectEqual(@as(usize, 4), c_sub.len);
+    try std.testing.expectEqualSlices(u32, c_plain.toks[0..4], c_sub.toks[0..4]);
+
+    // 3. Exact prompt == context_window - 1 (15 + 1 == 16): clean .length on both plain and speculative.
+    for ([_]bool{ true, false }, 0..) |nd, i| {
+        var c_edge: SyncCol = .{};
+        try std.testing.expect(eng.submit.?(eh, @intCast(20 + i), &.{
+            .prompt = qwen4.vtable.Span(u32).of(&p15),
+            .max_tokens = 1,
+            .no_drafts = nd,
+            .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+        }, .{ .ctx = @ptrCast(&c_edge), .event = SyncCol.onEvent }).isOk());
+        c_edge.mu.lockUncancelable(io);
+        while (!c_edge.done) c_edge.cond.waitUncancelable(io, &c_edge.mu);
+        c_edge.mu.unlock(io);
+        try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c_edge.reason);
+        try std.testing.expectEqual(@as(usize, 1), c_edge.len);
+    }
+
+    std.debug.print("[qwen4 #33 GPU E2E] PASS: context_window=16 boundary (plain+spec 12+4 & 15+1), subnormal T=1e-40 TopK==greedy, submit refusals\n", .{});
+}
