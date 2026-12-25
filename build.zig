@@ -354,6 +354,24 @@ pub fn build(b: *std.Build) void {
     run_gpu.setCwd(b.path("."));
     gpu_step.dependOn(&run_gpu.step);
 
+    // Stock's bits for the oQ4e decode steps (invented weights, no checkpoint).
+    const oq4e_decode_test = b.addTest(.{
+        .name = "qwen4-gpu-oq4e-decode-reference-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_oq4e_decode_reference_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_oq4e_decode = b.addRunArtifact(oq4e_decode_test);
+    run_oq4e_decode.setCwd(b.path("."));
+    gpu_step.dependOn(&run_oq4e_decode.step);
+
     const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
     gpu_compile_step.dependOn(&gpu_parity_test.step);
 
