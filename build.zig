@@ -105,10 +105,12 @@ pub fn build(b: *std.Build) void {
     const abi_wf = b.addWriteFiles();
     _ = abi_wf.addCopyFile(qs_abi_dep.path("packages/quickengine/src/engine_abi.zig"), "engine_abi.zig");
     _ = abi_wf.addCopyFile(qs_abi_dep.path("packages/quickengine/src/model_vtable.zig"), "model_vtable.zig");
+    _ = abi_wf.addCopyFile(qs_abi_dep.path("packages/quickengine/src/logits_dump.zig"), "logits_dump.zig");
     const abi_root = abi_wf.add(
         "abi_root.zig",
         \\pub const engine_abi = @import("engine_abi.zig");
         \\pub const model_vtable = @import("model_vtable.zig");
+        \\pub const logits_dump = @import("logits_dump.zig");
         \\
     );
     const quickengine_abi_mod = b.createModule(.{
@@ -116,7 +118,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "plugin_boundary", .module = abi_pb_mod }},
+        .imports = &.{
+            .{ .name = "fsopen", .module = abi_fsopen_mod },
+            .{ .name = "plugin_boundary", .module = abi_pb_mod },
+        },
     });
     const engine_lifecycle_mod = b.createModule(.{
         .root_source_file = qs_abi_dep.path("packages/qslifecycle/src/root.zig"),

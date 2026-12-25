@@ -71,10 +71,15 @@ pub const EngineOptions = struct {
     /// Relative paths resolve against the model folder (`model_dir`). Empty string `""` or `null`
     /// disables DFlash2. Owned by `allocator` when non-null; release with `deinit`.
     draft_model: ?[]u8 = null,
+    /// Diagnostic: optional output path for `MSLGT001` prompt-logits dump (`qsrv --prompt-logits-dump`).
+    /// Owned by `allocator` when non-null; release with `deinit`.
+    prompt_logits_dump: ?[]u8 = null,
 
     pub fn deinit(self: *EngineOptions, allocator: Allocator) void {
         if (self.draft_model) |dm| allocator.free(dm);
         self.draft_model = null;
+        if (self.prompt_logits_dump) |dp| allocator.free(dp);
+        self.prompt_logits_dump = null;
     }
 };
 
@@ -84,6 +89,7 @@ pub const ParseError = error{
     InvalidRouteValue,
     InvalidPrefillChunkValue,
     InvalidDraftModelValue,
+    InvalidPromptLogitsDumpValue,
     OutOfMemory,
 };
 
@@ -178,6 +184,16 @@ pub fn parseOptionsJsonDetailed(
             if (dm_trim.len > 0) {
                 opts.draft_model = try allocator.dupe(u8, dm_trim);
             }
+        } else if (std.mem.eql(u8, k, "prompt_logits_dump")) {
+            if (v != .string or v.string.len == 0) {
+                recordBadKey(k, bad_key_out, bad_key_len_out);
+                return error.InvalidPromptLogitsDumpValue;
+            }
+            if (opts.prompt_logits_dump) |old| {
+                allocator.free(old);
+                opts.prompt_logits_dump = null;
+            }
+            opts.prompt_logits_dump = try allocator.dupe(u8, v.string);
         } else {
             recordBadKey(k, bad_key_out, bad_key_len_out);
             return error.UnknownOptionKey;
@@ -282,6 +298,13 @@ test "route: parseOptionsJson fails closed on unknown keys, bad types, bad value
     try testing.expectError(error.InvalidDraftModelValue, parseOptionsJsonDetailed(testing.allocator, "{\"draft_model\":null}", &bad_key, &bad_len));
     try testing.expectEqualStrings("draft_model", bad_key[0..bad_len]);
     try testing.expectError(error.InvalidDraftModelValue, parseOptionsJson(testing.allocator, "{\"draft_model\":[]}"));
+    try testing.expectError(error.InvalidPromptLogitsDumpValue, parseOptionsJsonDetailed(testing.allocator, "{\"prompt_logits_dump\":\"\"}", &bad_key, &bad_len));
+    try testing.expectEqualStrings("prompt_logits_dump", bad_key[0..bad_len]);
+    try testing.expectError(error.InvalidPromptLogitsDumpValue, parseOptionsJson(testing.allocator, "{\"prompt_logits_dump\":123}"));
+    try testing.expectError(error.InvalidPromptLogitsDumpValue, parseOptionsJson(testing.allocator, "{\"prompt_logits_dump\":null}"));
+    var dump_opt = try parseOptionsJson(testing.allocator, "{\"route\":\"oq4e\",\"prompt_logits_dump\":\"/tmp/kld.bin\"}");
+    defer dump_opt.deinit(testing.allocator);
+    try testing.expectEqualStrings("/tmp/kld.bin", dump_opt.prompt_logits_dump.?);
     try testing.expectError(error.InvalidOptionsJson, parseOptionsJson(testing.allocator, "[]"));
     try testing.expectError(error.InvalidOptionsJson, parseOptionsJson(testing.allocator, "{broken"));
 }

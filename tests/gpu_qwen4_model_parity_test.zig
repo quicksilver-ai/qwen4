@@ -2398,6 +2398,100 @@ test "qwen4 forward_dataflow live GPU: multi-chunk prefill crossing QSA sparse t
     std.debug.print("[qwen4 multi-chunk sparse QSA + uneven tail + decode] PASS kv_pos={d} top={d}\n", .{ fx.slot.kv_pos, fx.argmaxLastLogits(512) });
 }
 
+test "qwen4 forward_dataflow live GPU: executePrefillAllLogits matches serving prefill 0-ULP on last row and causal decode on every row" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    const prompt = [_]u32{ 3, 17, 5, 29, 11, 41, 7, 53, 2, 19 };
+    const vocab: usize = 512;
+
+    // 1. Multi-chunk executePrefillAllLogits (chunks [0..6) and [6..10)) captures all 10 rows.
+    var fx_all = try TinyQwen4Fixture.init(&ctx, alloc);
+    defer fx_all.deinit(alloc);
+    const all_rows = try alloc.alloc(f32, prompt.len * vocab);
+    defer alloc.free(all_rows);
+    @memset(all_rows, std.math.nan(f32));
+
+    const CollectCtx = struct {
+        dst: []f32,
+        base_row: usize,
+        rows_seen: usize = 0,
+
+        fn onRows(raw: *anyopaque, row_start: usize, n_rows: usize, logits_f32: []const f32) anyerror!void {
+            const c: *@This() = @ptrCast(@alignCast(raw));
+            const off = (c.base_row + row_start) * vocab;
+            @memcpy(c.dst[off .. off + n_rows * vocab], logits_f32);
+            c.rows_seen += n_rows;
+        }
+    };
+
+    var tel_all: qwen4.call_telemetry.CallTelemetry = .{};
+    var c1: CollectCtx = .{ .dst = all_rows, .base_row = 0 };
+    _ = try qwen4.routes.forward_dataflow.executePrefillAllLogits(
+        &ctx,
+        &fx_all.scratch_arena,
+        &fx_all.weights,
+        fx_all.cfg,
+        .hint8,
+        prompt[0..6],
+        &fx_all.slot,
+        null,
+        null,
+        &tel_all,
+        .{ .ctx = @ptrCast(&c1), .on_rows = CollectCtx.onRows },
+    );
+    try std.testing.expectEqual(@as(usize, 6), c1.rows_seen);
+
+    var c2: CollectCtx = .{ .dst = all_rows, .base_row = 6 };
+    _ = try qwen4.routes.forward_dataflow.executePrefillAllLogits(
+        &ctx,
+        &fx_all.scratch_arena,
+        &fx_all.weights,
+        fx_all.cfg,
+        .hint8,
+        prompt[6..10],
+        &fx_all.slot,
+        null,
+        null,
+        &tel_all,
+        .{ .ctx = @ptrCast(&c2), .on_rows = CollectCtx.onRows },
+    );
+    try std.testing.expectEqual(@as(usize, 4), c2.rows_seen);
+    try std.testing.expectEqual(@as(u32, @intCast(prompt.len)), fx_all.slot.kv_pos);
+
+    // 2. Normal serving executeForwardStep prefill on the same chunks must match row 9 bit-for-bit (0-ULP).
+    var fx_ref = try TinyQwen4Fixture.init(&ctx, alloc);
+    defer fx_ref.deinit(alloc);
+    var tel_ref: qwen4.call_telemetry.CallTelemetry = .{};
+    _ = try qwen4.routes.forward_dataflow.executeForwardStep(&ctx, &fx_ref.scratch_arena, &fx_ref.weights, fx_ref.cfg, .hint8, .prefill, prompt[0..6], &fx_ref.slot, false, null, null, &tel_ref);
+    _ = try qwen4.routes.forward_dataflow.executeForwardStep(&ctx, &fx_ref.scratch_arena, &fx_ref.weights, fx_ref.cfg, .hint8, .prefill, prompt[6..10], &fx_ref.slot, true, null, null, &tel_ref);
+    const ref_last = fx_ref.slot.logits_f32.hostSlice(f32).?[0..vocab];
+    const all_last = all_rows[9 * vocab .. 10 * vocab];
+    for (all_last, ref_last) |g, w| {
+        try std.testing.expectEqual(@as(u32, @bitCast(w)), @as(u32, @bitCast(g)));
+    }
+
+    // 3. Token-by-token causal decode must closely match every row 0..9 (proving causal intermediate rows).
+    var fx_step = try TinyQwen4Fixture.init(&ctx, alloc);
+    defer fx_step.deinit(alloc);
+    var tel_step: qwen4.call_telemetry.CallTelemetry = .{};
+    var worst_diff: f32 = 0.0;
+    for (prompt, 0..) |tok, pos| {
+        const one = [_]u32{tok};
+        _ = try qwen4.routes.forward_dataflow.executeForwardStep(&ctx, &fx_step.scratch_arena, &fx_step.weights, fx_step.cfg, .hint8, .decode_batch, &one, &fx_step.slot, true, null, null, &tel_step);
+        const step_row = fx_step.slot.logits_f32.hostSlice(f32).?[0..vocab];
+        const all_row = all_rows[pos * vocab .. (pos + 1) * vocab];
+        for (all_row, step_row) |g, w| {
+            try std.testing.expect(std.math.isFinite(g));
+            const d = @abs(g - w);
+            if (d > worst_diff) worst_diff = d;
+        }
+    }
+    try std.testing.expect(worst_diff < 0.05);
+}
+
 test "qwen4_model live GPU: PleGateSigCore 0-ULP bit-exact vs CPU reference" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();

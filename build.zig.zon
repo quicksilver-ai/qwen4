@@ -30,12 +30,12 @@
             .url = "git+https://github.com/quicksilver-ai/quicksilver.git#be4e7d1924cf9d2b402da6c71e458aca7d392ee9",
             .hash = "quicksilver-0.1.0-v3PSM1-iAAJoZboEl1avQR23OF6SSap7LrL8S2WS6Ory",
         },
-        // Pinned Quicksilver copy-out Engine ABI v2 / Model ABI v3 definitions (#896:
-        // `packages/fsopen` + `packages/quickengine/src/{engine_abi,model_vtable}.zig`, zero
-        // runtime dependency so `quicksilver` stays 100% module-identical with `turbonax`).
+        // Pinned Quicksilver copy-out Engine ABI v2 / Model ABI v3 + single-owner MSLGT001
+        // logits_dump writer (`packages/fsopen` + `packages/quickengine/src/{engine_abi,model_vtable,logits_dump}.zig`,
+        // zero runtime dependency so `quicksilver` stays 100% module-identical with `turbonax`).
         .quicksilver_abi = .{
-            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#947d90f3a034058376bea63fd076dfdbbe960166",
-            .hash = "quicksilver-0.1.0-v3PSM5q1vgIn9-ty6IpQDra-UfBnPU4jAPkyFjcM2PVQ",
+            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#0a476f21fdcd469df28ff3467e9a37a7fc50255c",
+            .hash = "quicksilver-0.1.0-v3PSM53q9wLSQdd_sqAm3EnTUSm_VEY2ZNX_MandN1vQ",
         },
         // Single pinned TurboNAX main (all Qwen4 KGDAG kernel families unified on main).
         .turbonax = .{
