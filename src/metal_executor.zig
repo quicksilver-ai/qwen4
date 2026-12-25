@@ -1600,6 +1600,10 @@ pub const MetalExecutor = struct {
 
     pub fn rewindSlotState(self: *MetalExecutor, slot: u32, new_len: u32) void {
         if (slot >= self.slot_states.len) return;
+        if (new_len == 0) {
+            self.resetSlotState(slot);
+            return;
+        }
         const sl = &self.slot_states[slot];
         if (new_len <= sl.kv_pos) {
             sl.kv_pos = new_len;
@@ -1613,12 +1617,6 @@ pub const MetalExecutor = struct {
                 } else if (keep_nb == nb.* and keep_rem < tl.*) {
                     tl.* = keep_rem;
                 }
-            }
-            if (new_len == 0) {
-                if (sl.ple_conv_state) |pcs| @memset(pcs.hostSlice(u16).?, 0);
-                sl.ple_conv_valid = false;
-                sl.ple_prev_toks = @splat(0);
-                sl.ple_prev_valid = false;
             }
         }
     }
@@ -4335,4 +4333,88 @@ test "metal_executor: arena residency audit proves empty pre-wire, full wire, an
     try testing.expectEqual(@as(usize, 2), after.rset_slots);
     try testing.expectEqual(@as(u64, a1.capacity() + a2.capacity()), after.wired_bytes);
     try testing.expectEqualStrings("all_wired", after.statusTag());
+}
+
+test "metal_executor: rewindSlotState(new_len=0) performs full reset including GDN states, buf idx, and DFlash2 ring" {
+    const testing = std.testing;
+    var logits_storage = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+    var logits_t = try qs.Tensor.initContiguous(
+        @ptrCast(&logits_storage),
+        0,
+        @ptrCast(&logits_storage),
+        &.{4},
+        .float32,
+    );
+    var gdn_rec_storage = [_]f32{ 1.25, -2.5, 3.75, -4.0 };
+    var gdn_rec_raw = try qs.Tensor.initContiguous(
+        @ptrCast(&gdn_rec_storage),
+        0,
+        @ptrCast(&gdn_rec_storage),
+        &.{ 1, 1, 2, 2 },
+        .float32,
+    );
+    var gdn_states = [_]quickweights.GdnStateDvDk{.{
+        .raw = gdn_rec_raw,
+    }};
+    var gdn_conv_storage = [_]u16{ 0x3f80, 0x4000, 0x4040, 0x4080 };
+    var gdn_conv_states = [_]qs.Tensor{try qs.Tensor.initContiguous(
+        @ptrCast(&gdn_conv_storage),
+        0,
+        @ptrCast(&gdn_conv_storage),
+        &.{ 1, 2, 2 },
+        .bfloat16,
+    )};
+    var qsa_nb = [_]u32{512};
+    var qsa_tl = [_]u32{3};
+    var slots = [_]forward_dataflow.SlotDataflowState{.{
+        .gdn_states = &gdn_states,
+        .gdn_conv_states = &gdn_conv_states,
+        .gdn_buf_idx = 1,
+        .kv_k_caches = &.{},
+        .kv_v_caches = &.{},
+        .qsa_k_pools = &.{},
+        .qsa_k_raw_tails = &.{},
+        .qsa_k_tail_lens = &qsa_tl,
+        .qsa_nb_cached = &qsa_nb,
+        .ple_conv_state = null,
+        .ple_conv_valid = true,
+        .ple_prev_toks = .{ 11, 22, 33, 44, 0, 0, 0, 0 },
+        .ple_prev_valid = true,
+        .kv_pos = 2051,
+        .dirty = true,
+        .logits_f32 = logits_t,
+    }};
+    var df2_slots = [_]drafter_dflash2.DFlash2SlotState{.{
+        .ring_cap = 2048,
+        .sliding_window = 2048,
+        .head = 7,
+        .ctx_len = 512,
+        .base_pos = 1539,
+        .pending_append_rows = 12,
+        .pending_append_first_pos = 2051,
+    }};
+    var exec: MetalExecutor = undefined;
+    exec.cfg = std.mem.zeroes(config.Config);
+    exec.cfg.qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 };
+    exec.slot_states = &slots;
+    exec.dflash2_slots = &df2_slots;
+
+    exec.rewindSlotState(0, 0);
+
+    try testing.expectEqual(@as(u32, 0), slots[0].kv_pos);
+    try testing.expect(!slots[0].dirty);
+    try testing.expectEqual(@as(u1, 0), slots[0].gdn_buf_idx);
+    for (gdn_rec_storage) |v| try testing.expectEqual(@as(f32, 0.0), v);
+    for (gdn_conv_storage) |v| try testing.expectEqual(@as(u16, 0), v);
+    try testing.expectEqual(@as(u32, 0), qsa_nb[0]);
+    try testing.expectEqual(@as(u32, 0), qsa_tl[0]);
+    try testing.expect(!slots[0].ple_conv_valid);
+    try testing.expect(!slots[0].ple_prev_valid);
+    try testing.expectEqual(@as(f32, 0.0), logits_storage[0]);
+    try testing.expectEqual(@as(u32, 0), df2_slots[0].head);
+    try testing.expectEqual(@as(u32, 0), df2_slots[0].ctx_len);
+    try testing.expectEqual(@as(u32, 0), df2_slots[0].base_pos);
+    try testing.expectEqual(@as(u32, 0), df2_slots[0].pending_append_rows);
+    _ = &logits_t;
+    _ = &gdn_rec_raw;
 }
