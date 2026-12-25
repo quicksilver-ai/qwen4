@@ -150,8 +150,6 @@ test "qwen4_model GPU 0-ULP parity: all 12 composable KGDAG kernels (PLE x6, Dyn
 
     // 1. DFlash2DynConvCore (stage 0 & stage 1) + Dflash2DynConvRmsNormCore vs verbatim 0.2.1 MSL
     {
-        const V1DynConvP = extern struct { B: u32, LB: u32, H: u32, KS: u32, GS: u32, STAGE: u32 };
-        const V1DynConvRmsP = extern struct { B: u32, LB: u32, H: u32, KS: u32, GS: u32, eps_bits: u32 };
         const pso_dc = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_dflash2_dyn_conv", .msl_source = V1_DFLASH2_REF_MSL, .math_mode = .mlx_safe });
         const pso_rms = try ctx.pipelines.getOrCompileBundle(ctx.dev, .{ .fn_name_z = "v1_dflash2_dyn_conv_rmsnorm", .msl_source = V1_DFLASH2_REF_MSL, .math_mode = .mlx_safe });
 
@@ -183,14 +181,14 @@ test "qwen4_model GPU 0-ULP parity: all 12 composable KGDAG kernels (PLE x6, Dyn
         inline for (.{ @as(u32, 0), @as(u32, 1) }) |stage| {
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            const dp = V1DynConvP{ .B = B, .LB = LB, .H = H, .KS = KS, .GS = GS, .STAGE = stage };
+            const dp: [6]u32 = .{ B, LB, H, KS, GS, stage };
             enc.setPipeline(pso_dc);
             try enc.setTensorReadOnly(x_in, 0);
             try enc.setTensorReadOnly(base_w, 1);
             try enc.setTensorReadOnly(dyn_flat, 2);
             try enc.setTensorReadOnly(res, 3);
             try enc.setTensor(y_v1, 4);
-            try enc.setValue(V1DynConvP, &dp, 5);
+            try enc.setValue([6]u32, &dp, 5);
             try enc.dispatchThreadgroups(.{ (LB * H + 255) / 256, B, 1 }, .{ 256, 1, 1 });
 
             _ = try qwen4_model.dispatch.encodeDflash2DynConv(ctx.dev, &ctx.pipelines, &enc, .{
@@ -213,7 +211,7 @@ test "qwen4_model GPU 0-ULP parity: all 12 composable KGDAG kernels (PLE x6, Dyn
             const eps: f32 = 1e-6;
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
-            const rp = V1DynConvRmsP{ .B = B, .LB = LB, .H = H, .KS = KS, .GS = GS, .eps_bits = @bitCast(eps) };
+            const rp: [6]u32 = .{ B, LB, H, KS, GS, @bitCast(eps) };
             enc.setPipeline(pso_rms);
             try enc.setTensorReadOnly(x_in, 0);
             try enc.setTensorReadOnly(base_w, 1);
@@ -222,7 +220,7 @@ test "qwen4_model GPU 0-ULP parity: all 12 composable KGDAG kernels (PLE x6, Dyn
             try enc.setTensorReadOnly(norm_w, 4);
             try enc.setTensor(res_v1, 5);
             try enc.setTensor(norm_v1, 6);
-            try enc.setValue(V1DynConvRmsP, &rp, 7);
+            try enc.setValue([6]u32, &rp, 7);
             try enc.dispatchThreadgroups(.{ 1, LB, B }, .{ H / 4, 1, 1 });
 
             _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNorm(ctx.dev, &ctx.pipelines, &enc, .{
