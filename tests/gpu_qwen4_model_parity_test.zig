@@ -9888,3 +9888,193 @@ test "qwen4 #11 regression (RED on pre-fix): oQ4e M=1 decode past 2051 tokens us
     // Sanity control: at least one sign selects `13..524` vs `0..511` and visibly moves final logits.
     try std.testing.expect(max_control_diff > 1e-3);
 }
+
+test "qwen4-1m: tiled QSA score+select bit-exact vs untiled on NAX INT8 and BF16 fallback paths" {
+    const testing = std.testing;
+    const fd = qwen4.routes.forward_dataflow;
+    var ctx = try qs.Context.init(testing.allocator);
+    defer ctx.deinit();
+
+    // Exercise both exact multiple-of-64 (192 = 64+64+64) and partial tail tile (150 = 64+64+22)
+    // with kv_pos cutting cleanly across causal block boundaries (nb_after = 1024 -> 4096 tokens).
+    const test_ms = [_]u32{ 192, 150 };
+    const nb_after: u32 = 1024;
+    const block_topk: u32 = 512;
+    const qsa_nh: u32 = 4;
+    const qsa_hd: u32 = 128;
+    const qsa_blk_sz: u32 = 4;
+    const kv_pos: u32 = 3800; // cuts causally inside nb_after=1024 across all 3 tiles
+
+    for (test_ms) |m_u32| {
+        const m_i: i32 = @intCast(m_u32);
+        var arena = try ctx.createArena(64 * 1024 * 1024);
+        defer arena.deinit();
+
+        const q_rot = try arena.allocTensor(&.{ 1, @intCast(qsa_nh), m_i, @intCast(qsa_hd) }, .bfloat16);
+        const q_staging = try arena.allocTensor(&.{ m_i, @intCast(qsa_nh), @intCast(qsa_hd) }, .bfloat16);
+        const k_pool_3d = try arena.allocTensor(&.{ 1, @intCast(nb_after), @intCast(qsa_hd) }, .bfloat16);
+        var k_pool_2d = try qs.Tensor.initContiguous(k_pool_3d.mtlBuf(), k_pool_3d.byteOffset(), k_pool_3d.hostPtr(), &.{ @intCast(nb_after), @intCast(qsa_hd) }, .bfloat16);
+        k_pool_2d.owner = k_pool_3d.owner;
+
+        fillBf16(q_rot.hostSlice(u16).?, 0x1048576_1 ^ m_u32, 0.5);
+        fillBf16(k_pool_3d.hostSlice(u16).?, 0x1048576_2 ^ m_u32, 0.5);
+
+        // 1. BF16 fallback path: untiled ([m, nb] F32) vs forced 64-row tiled ([64, nb] F32)
+        //    exercises per-head copyStrided staging into qsa_q_norm, advanceBytes on qsa_ids,
+        //    and per-tile q_offset = kv_pos + fb_r0.
+        const fb_scores_full = try arena.allocTensor(&.{ m_i, @intCast(nb_after) }, .float32);
+        const fb_scores_tile = try arena.allocTensor(&.{ 64, @intCast(nb_after) }, .float32);
+        const fb_ids_full = try arena.allocTensor(&.{ m_i, @intCast(block_topk) }, .int32);
+        const fb_ids_tiled = try arena.allocTensor(&.{ m_i, @intCast(block_topk) }, .int32);
+        @memset(fb_ids_full.hostSlice(i32).?, -777);
+        @memset(fb_ids_tiled.hostSlice(i32).?, -888);
+
+        try testing.expectEqual(m_u32, fd.computeQsaScoreRuntimeTileRows(m_u32, nb_after, fb_scores_full.elemCount()));
+        try testing.expectEqual(@as(u32, 64), fd.computeQsaScoreRuntimeTileRows(m_u32, nb_after, fb_scores_tile.elemCount()));
+
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            try fd.encodeQsaScoreSelectTiledBf16Fallback(
+                ctx.dev,
+                &ctx.pipelines,
+                &enc,
+                q_rot,
+                q_staging,
+                k_pool_2d,
+                fb_scores_full,
+                fb_ids_full,
+                fb_ids_full,
+                qsa_nh,
+                qsa_hd,
+                qsa_blk_sz,
+                m_u32,
+                nb_after,
+                block_topk,
+                kv_pos,
+            );
+            try fd.encodeQsaScoreSelectTiledBf16Fallback(
+                ctx.dev,
+                &ctx.pipelines,
+                &enc,
+                q_rot,
+                q_staging,
+                k_pool_2d,
+                fb_scores_tile,
+                fb_ids_tiled,
+                fb_ids_tiled,
+                qsa_nh,
+                qsa_hd,
+                qsa_blk_sz,
+                m_u32,
+                nb_after,
+                block_topk,
+                kv_pos,
+            );
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try testing.expectEqualSlices(i32, fb_ids_full.hostSlice(i32).?, fb_ids_tiled.hostSlice(i32).?);
+        // Verify causal bound and non-trivial selection on every row across all tiles.
+        const fb_out = fb_ids_tiled.hostSlice(i32).?;
+        for (0..m_u32) |r| {
+            const max_valid_blk: i32 = @intCast((kv_pos + @as(u32, @intCast(r)) + 1) / qsa_blk_sz);
+            var valid_cnt: usize = 0;
+            for (0..block_topk) |k| {
+                const bid = fb_out[r * block_topk + k];
+                if (bid != 0x7fffffff) {
+                    try testing.expect(bid >= 0 and bid < max_valid_blk);
+                    valid_cnt += 1;
+                }
+            }
+            try testing.expectEqual(@as(usize, block_topk), valid_cnt);
+        }
+
+        // 2. NAX INT8 path: untiled ([m, nb] FP16) vs forced 64-row tiled ([64, nb] FP16)
+        //    exercises q_row_off = r0, advanceBytes on qsa_ids, causal_off = kv_pos + r0,
+        //    and encodeSelectPacked q_offset = kv_pos + r0.
+        if (ctx.dev.info.supportsNax()) {
+            const q_q = try arena.allocTensor(&.{ 1, @intCast(qsa_nh), m_i, @intCast(qsa_hd) }, .int8);
+            const q_s = try arena.allocTensor(&.{@intCast(qsa_nh * m_u32)}, .float32);
+            const pool_q = try arena.allocTensor(&.{ 1, @intCast(nb_after), @intCast(qsa_hd) }, .int8);
+            const pool_s = try arena.allocTensor(&.{@intCast(nb_after)}, .float32);
+            const nax_scores_full = try arena.allocTensor(&.{ m_i, @intCast(nb_after) }, .float16);
+            const nax_scores_tile = try arena.allocTensor(&.{ 64, @intCast(nb_after) }, .float16);
+            const nax_ids_full = try arena.allocTensor(&.{ m_i, @intCast(block_topk) }, .int32);
+            const nax_ids_tiled = try arena.allocTensor(&.{ m_i, @intCast(block_topk) }, .int32);
+            var nax_ids_full_3d = try qs.Tensor.initContiguous(nax_ids_full.mtlBuf(), nax_ids_full.byteOffset(), nax_ids_full.hostPtr(), &.{ 1, m_i, @intCast(block_topk) }, .int32);
+            nax_ids_full_3d.owner = nax_ids_full.owner;
+            var nax_ids_tiled_3d = try qs.Tensor.initContiguous(nax_ids_tiled.mtlBuf(), nax_ids_tiled.byteOffset(), nax_ids_tiled.hostPtr(), &.{ 1, m_i, @intCast(block_topk) }, .int32);
+            nax_ids_tiled_3d.owner = nax_ids_tiled.owner;
+            @memset(nax_ids_full.hostSlice(i32).?, -777);
+            @memset(nax_ids_tiled.hostSlice(i32).?, -888);
+
+            try testing.expectEqual(m_u32, fd.computeQsaScoreRuntimeTileRows(m_u32, nb_after, nax_scores_full.elemCount()));
+            try testing.expectEqual(@as(u32, 64), fd.computeQsaScoreRuntimeTileRows(m_u32, nb_after, nax_scores_tile.elemCount()));
+
+            var cb = try ctx.beginCommandBuffer(false);
+            var enc = try cb.beginCompute();
+            _ = try turbonax.attn.int8.encodeInt8RowQuant(ctx.dev, &ctx.pipelines, &enc, .{
+                .src = q_rot,
+                .q_out = q_q,
+                .s_out = q_s,
+            });
+            _ = try turbonax.attn.int8.encodeInt8RowQuant(ctx.dev, &ctx.pipelines, &enc, .{
+                .src = k_pool_3d,
+                .q_out = pool_q,
+                .s_out = pool_s,
+            });
+            enc.memoryBarrierBuffers();
+            try fd.encodeQsaScoreSelectTiledNax(
+                ctx.dev,
+                &ctx.pipelines,
+                &enc,
+                q_q,
+                q_s,
+                pool_q,
+                pool_s,
+                nax_scores_full,
+                nax_ids_full,
+                nax_ids_full_3d,
+                m_u32,
+                nb_after,
+                block_topk,
+                kv_pos,
+            );
+            try fd.encodeQsaScoreSelectTiledNax(
+                ctx.dev,
+                &ctx.pipelines,
+                &enc,
+                q_q,
+                q_s,
+                pool_q,
+                pool_s,
+                nax_scores_tile,
+                nax_ids_tiled,
+                nax_ids_tiled_3d,
+                m_u32,
+                nb_after,
+                block_topk,
+                kv_pos,
+            );
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            try testing.expectEqualSlices(i32, nax_ids_full.hostSlice(i32).?, nax_ids_tiled.hostSlice(i32).?);
+            const nax_out = nax_ids_tiled.hostSlice(i32).?;
+            for (0..m_u32) |r| {
+                const max_valid_blk: i32 = @intCast((kv_pos + @as(u32, @intCast(r)) + 1) / qsa_blk_sz);
+                var valid_cnt: usize = 0;
+                for (0..block_topk) |k| {
+                    const bid = nax_out[r * block_topk + k];
+                    if (bid != 0x7fffffff) {
+                        try testing.expect(bid >= 0 and bid < max_valid_blk);
+                        valid_cnt += 1;
+                    }
+                }
+                try testing.expectEqual(@as(usize, block_topk), valid_cnt);
+            }
+        }
+    }
+    std.debug.print("[qsa-1m-tiled-loops] PASS (M=192 & M=150, 64-row forced tiling 0-ULP bit-exact vs untiled on NAX INT8 and BF16 fallback)\n", .{});
+}

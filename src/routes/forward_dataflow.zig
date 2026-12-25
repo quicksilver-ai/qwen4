@@ -178,7 +178,13 @@ pub fn verifyReady(
         return .{ .unsupported = .{ .kind = .unsupported_full_attn_geometry, .detail = "full attention requires hq=16, hkv=2, hd=256, rope=64, qsa=4x128/4 budget=2048" } };
     }
     if (max_qsa_blocks > turbonax_qsa.verify_score_decode.MAX_NB_HIST) {
-        return .{ .unsupported = .{ .kind = .unsupported_context_window, .detail = "QSA history blocks exceed BF16 verify_score_decode MAX_NB_HIST (65536 blocks / 262144 tokens)" } };
+        return .{ .unsupported = .{
+            .kind = .unsupported_context_window,
+            .detail = comptime std.fmt.comptimePrint(
+                "QSA history blocks exceed BF16 verify_score_decode MAX_NB_HIST ({d} blocks / {d} tokens)",
+                .{ turbonax_qsa.verify_score_decode.MAX_NB_HIST, turbonax_qsa.verify_score_decode.MAX_NB_HIST * 4 },
+            ),
+        } };
     }
     for (weights.layers, 0..) |lw, li| {
         const li_u32: u32 = @intCast(li);
@@ -899,6 +905,153 @@ fn selectQsaPackedPolicy(m: u32, nb: u32) turbonax_qsa.SelectPackedPolicy {
     if (nb <= 4096 and m <= 256) return .f16_t128_k512_d8;
     if (nb <= 8192) return .f16_t512_k512_d8;
     return .f16_t512_k512_d11;
+}
+
+/// Hard cap on `qsa_scores` scratch allocation (`2 GiB`), keeping total `PHASE_ATTN` scratch
+/// bounded up to 1M context (`262,144` QSA blocks) and preventing signed 32-bit element overflow.
+pub const QSA_SCORE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Computes the query sub-chunk row count `tile_rows <= m` for `qsa_scores` allocation so that
+/// `tile_rows * qsa_nb * elem_bytes <= QSA_SCORE_MAX_BYTES` and `tile_rows * qsa_nb <= maxInt(i32)`.
+/// Whenever tiling is required (`tile_rows < m`), aligns `tile_rows` down to a multiple of 64
+/// (min 64) so every sub-chunk matches `QsaScoreI8NaxCore`'s 64-row threadgroup boundaries
+/// for 0-ULP bit-exact equivalence with untiled execution.
+pub fn computeQsaScoreTileRows(m: u32, qsa_nb: u32, dtype: qs.DType) u32 {
+    if (m <= 1 or qsa_nb == 0) return @max(m, 1);
+    const elem_bytes: u64 = @max(dtype.byteSize(), 1);
+    const max_elems: u64 = @min(QSA_SCORE_MAX_BYTES / elem_bytes, @as(u64, std.math.maxInt(i32)));
+    if (@as(u64, m) * @as(u64, qsa_nb) <= max_elems) return m;
+    const raw_rows: u64 = max_elems / @as(u64, qsa_nb);
+    const aligned: u64 = (raw_rows / 64) * 64;
+    return @intCast(@max(aligned, @min(@as(u64, m), 64)));
+}
+
+/// Runtime sub-chunk row count for a step with `nb_after <= qsa_nb` active history blocks inside
+/// an allocated `qsa_scores` buffer of `buf_elems` elements.
+pub fn computeQsaScoreRuntimeTileRows(m: u32, nb_after: u32, buf_elems: usize) u32 {
+    if (m <= 1 or nb_after == 0) return @max(m, 1);
+    const max_elems: u64 = @min(@as(u64, buf_elems), @as(u64, std.math.maxInt(i32)));
+    if (@as(u64, m) * @as(u64, nb_after) <= max_elems) return m;
+    const raw_rows: u64 = max_elems / @as(u64, nb_after);
+    const aligned: u64 = (raw_rows / 64) * 64;
+    return @intCast(@max(aligned, @min(@as(u64, m), 64)));
+}
+
+/// Tiles NAX INT8 QSA scoring (`encodeScoreI8` with `q_row_off = r0`) and top-K block selection
+/// (`encodeSelectPacked`) across query sub-chunks bounded by `qsa_scores.elemCount()`.
+/// Executes in a single launch pair whenever `m * nb_after <= qsa_scores.elemCount()`.
+pub fn encodeQsaScoreSelectTiledNax(
+    dev: qs.Device,
+    pcache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    qsa_q_q: qs.Tensor,
+    qsa_q_s: qs.Tensor,
+    pool_q_act: qs.Tensor,
+    pool_s_act: qs.Tensor,
+    qsa_scores: qs.Tensor,
+    qsa_ids: qs.Tensor,
+    ids_3d: qs.Tensor,
+    m_u32: u32,
+    nb_after: u32,
+    block_topk: u32,
+    kv_pos: u32,
+) DataflowError!void {
+    const tile_cap: u32 = computeQsaScoreRuntimeTileRows(m_u32, nb_after, qsa_scores.elemCount());
+    const sel_policy = selectQsaPackedPolicy(m_u32, nb_after);
+    var r0: u32 = 0;
+    while (r0 < m_u32) {
+        const tile_rows: u32 = @min(tile_cap, m_u32 - r0);
+        const scores_f16 = try viewAs(qsa_scores, &.{ 1, @intCast(tile_rows), @intCast(nb_after) }, .float16);
+        const ids_tile_3d = if (r0 == 0 and tile_rows == m_u32)
+            ids_3d
+        else
+            try viewAs(try qsa_ids.advanceBytes(@as(usize, r0) * @as(usize, block_topk) * 4), &.{ 1, @intCast(tile_rows), @intCast(block_topk) }, .int32);
+        _ = try turbonax_qsa.encodeScoreI8(dev, pcache, enc, .{
+            .q_q = qsa_q_q,
+            .q_s = qsa_q_s,
+            .pool_q = pool_q_act,
+            .pool_s = pool_s_act,
+            .out = scores_f16,
+            .q_row_off = r0,
+            .causal_off = @intCast(kv_pos + r0),
+            .causal_ratio = 4,
+        });
+        enc.memoryBarrierBuffers();
+
+        _ = try turbonax_qsa.encodeSelectPacked(dev, pcache, enc, .{
+            .scores = scores_f16,
+            .ids = ids_tile_3d,
+            .q_offset = @intCast(kv_pos + r0),
+            .ratio = 4,
+            .policy = sel_policy,
+        });
+        enc.memoryBarrierBuffers();
+        r0 += tile_rows;
+    }
+}
+
+/// Tiles BF16 fallback QSA scoring (`encodeQsaScore` F32) and top-K block selection
+/// (`encodeQsaSelectTopK`) across query sub-chunks bounded by `qsa_scores.elemCount()`,
+/// staging per-head query slices into `qsa_q_staging` only when `tile_cap < m_u32`.
+pub fn encodeQsaScoreSelectTiledBf16Fallback(
+    dev: qs.Device,
+    pcache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    qsa_q_rot: qs.Tensor,
+    qsa_q_staging: ?qs.Tensor,
+    k_pool_active: qs.Tensor,
+    qsa_scores: qs.Tensor,
+    qsa_ids: qs.Tensor,
+    ids_active: qs.Tensor,
+    qsa_nh: u32,
+    qsa_hd: u32,
+    qsa_blk_sz: u32,
+    m_u32: u32,
+    nb_after: u32,
+    block_topk: u32,
+    kv_pos: u32,
+) DataflowError!void {
+    const m: i32 = @intCast(m_u32);
+    const fb_tile_cap: u32 = computeQsaScoreRuntimeTileRows(m_u32, nb_after, qsa_scores.elemCount());
+    var fb_r0: u32 = 0;
+    while (fb_r0 < m_u32) {
+        const tile_rows: u32 = @min(fb_tile_cap, m_u32 - fb_r0);
+        const scores_tile = try viewAs(qsa_scores, &.{ @intCast(tile_rows), @intCast(nb_after) }, .float32);
+        const ids_tile = if (fb_r0 == 0 and tile_rows == m_u32)
+            ids_active
+        else
+            try viewAs(try qsa_ids.advanceBytes(@as(usize, fb_r0) * @as(usize, block_topk) * 4), &.{ @intCast(tile_rows), @intCast(block_topk) }, .int32);
+        const q_tile = if (fb_r0 == 0 and tile_rows == m_u32)
+            try viewAs(qsa_q_rot, &.{ @intCast(qsa_nh), m, @intCast(qsa_hd) }, .bfloat16)
+        else blk_qt: {
+            const qt = try viewAs(qsa_q_staging.?, &.{ @intCast(qsa_nh), @intCast(tile_rows), @intCast(qsa_hd) }, .bfloat16);
+            for (0..qsa_nh) |nh_i| {
+                const src_off = (@as(usize, nh_i) * @as(usize, m_u32) + @as(usize, fb_r0)) * @as(usize, qsa_hd) * 2;
+                const dst_off = (@as(usize, nh_i) * @as(usize, tile_rows)) * @as(usize, qsa_hd) * 2;
+                try qs.ops.copyStrided(
+                    dev,
+                    pcache,
+                    enc,
+                    try viewAs(try qsa_q_rot.advanceBytes(src_off), &.{ @intCast(tile_rows), @intCast(qsa_hd) }, .bfloat16),
+                    try viewAs(try qt.advanceBytes(dst_off), &.{ @intCast(tile_rows), @intCast(qsa_hd) }, .bfloat16),
+                );
+            }
+            enc.memoryBarrierBuffers();
+            break :blk_qt qt;
+        };
+        _ = try turbonax.attn.bf16.encodeQsaScore(dev, pcache, enc, .{
+            .q_idx = q_tile,
+            .k_pool = k_pool_active,
+            .scores = scores_tile,
+        }, .{ .blk_size = qsa_blk_sz, .q_offset = kv_pos + fb_r0, .is_causal = true });
+        enc.memoryBarrierBuffers();
+        _ = try turbonax.attn.bf16.encodeQsaSelectTopK(dev, pcache, enc, .{
+            .scores = scores_tile,
+            .ids = ids_tile,
+        }, .{ .q_offset = @intCast(kv_pos + fb_r0), .ratio = qsa_blk_sz });
+        enc.memoryBarrierBuffers();
+        fb_r0 += tile_rows;
+    }
 }
 
 /// Minimum token count for transient per-layer HINT4L -> INT8 unpack (`MLX_SERVE_QWEN4_H4L_UNPACK_MIN_M=512`).
@@ -1858,7 +2011,8 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const qsa_pool_norm_bf16 = plan.addInPhase("qsa_pool_norm_bf16", &.{ @intCast(qsa_max_new), @intCast(qsa_hd) }, .bfloat16, true, PHASE_ATTN) catch unreachable;
     const qsa_pool_rot_bf16 = plan.addInPhase("qsa_pool_rot_bf16", &.{ 1, 1, @intCast(qsa_max_new), @intCast(qsa_hd) }, .bfloat16, true, PHASE_ATTN) catch unreachable;
     const qsa_scores_dt: qs.DType = if (use_tnx_qsa_scores_f16) .float16 else .float32;
-    const qsa_scores = plan.addInPhase("qsa_scores", &.{ m, qsa_nb }, qsa_scores_dt, true, PHASE_ATTN) catch unreachable;
+    const qsa_score_tile_m: i32 = @intCast(computeQsaScoreTileRows(@intCast(m), @intCast(qsa_nb), qsa_scores_dt));
+    const qsa_scores = plan.addInPhase("qsa_scores", &.{ qsa_score_tile_m, qsa_nb }, qsa_scores_dt, true, PHASE_ATTN) catch unreachable;
     const qsa_ids = plan.addInPhase("qsa_ids", &.{ m, qsa_k_sel }, .int32, true, PHASE_ATTN) catch unreachable;
     const qsa_pacc = plan.addInPhase("qsa_pacc", &.{ hq, @intCast(qsa_splits), hd }, .float32, true, PHASE_ATTN) catch unreachable;
     const qsa_pml = plan.addInPhase("qsa_pml", &.{ hq, @intCast(qsa_splits), 2 }, .float32, true, PHASE_ATTN) catch unreachable;
@@ -5610,26 +5764,22 @@ pub fn encodeForwardStepIntoEncoder(
                         });
                         enc.memoryBarrierBuffers();
 
-                        const scores_f16 = try viewAs(qsa_scores, &.{ 1, m, @intCast(nb_after) }, .float16);
-                        _ = try turbonax_qsa.encodeScoreI8(dev, pcache, enc, .{
-                            .q_q = qsa_q_q.?,
-                            .q_s = qsa_q_s.?,
-                            .pool_q = pool_q_act,
-                            .pool_s = pool_s_act,
-                            .out = scores_f16,
-                            .causal_off = @intCast(slot_state.kv_pos),
-                            .causal_ratio = 4,
-                        });
-                        enc.memoryBarrierBuffers();
-
-                        _ = try turbonax_qsa.encodeSelectPacked(dev, pcache, enc, .{
-                            .scores = scores_f16,
-                            .ids = ids_3d,
-                            .q_offset = @intCast(slot_state.kv_pos),
-                            .ratio = 4,
-                            .policy = selectQsaPackedPolicy(m_u32, nb_after),
-                        });
-                        enc.memoryBarrierBuffers();
+                        try encodeQsaScoreSelectTiledNax(
+                            dev,
+                            pcache,
+                            enc,
+                            qsa_q_q.?,
+                            qsa_q_s.?,
+                            pool_q_act,
+                            pool_s_act,
+                            qsa_scores,
+                            qsa_ids,
+                            ids_3d,
+                            m_u32,
+                            nb_after,
+                            block_topk,
+                            slot_state.kv_pos,
+                        );
                     }
 
                     if (m_u32 > 1) {
@@ -5723,19 +5873,25 @@ pub fn encodeForwardStepIntoEncoder(
                         enc.memoryBarrierBuffers();
                     }
                     const k_pool_active = try viewAs(slot_state.qsa_k_pools[full_idx], &.{ @intCast(nb_after), @intCast(qsa_hd) }, .bfloat16);
-                    const scores_active = try viewAs(qsa_scores, &.{ m, @intCast(nb_after) }, .float32);
                     const ids_active = try viewAs(qsa_ids, &.{ m, @intCast(block_topk) }, .int32);
-                    _ = try turbonax.attn.bf16.encodeQsaScore(dev, pcache, enc, .{
-                        .q_idx = try viewAs(qsa_q_rot, &.{ @intCast(qsa_nh), m, @intCast(qsa_hd) }, .bfloat16),
-                        .k_pool = k_pool_active,
-                        .scores = scores_active,
-                    }, .{ .blk_size = qsa_blk_sz, .q_offset = slot_state.kv_pos, .is_causal = true });
-                    enc.memoryBarrierBuffers();
-                    _ = try turbonax.attn.bf16.encodeQsaSelectTopK(dev, pcache, enc, .{
-                        .scores = scores_active,
-                        .ids = ids_active,
-                    }, .{ .q_offset = @intCast(slot_state.kv_pos), .ratio = qsa_blk_sz });
-                    enc.memoryBarrierBuffers();
+                    try encodeQsaScoreSelectTiledBf16Fallback(
+                        dev,
+                        pcache,
+                        enc,
+                        qsa_q_rot,
+                        qsa_q_norm,
+                        k_pool_active,
+                        qsa_scores,
+                        qsa_ids,
+                        ids_active,
+                        qsa_nh,
+                        qsa_hd,
+                        qsa_blk_sz,
+                        m_u32,
+                        nb_after,
+                        block_topk,
+                        slot_state.kv_pos,
+                    );
 
                     if (m_u32 > 1) {
                         _ = try turbonax.attn.bf16.encodeQsaGatherPrefill(dev, pcache, enc, .{
@@ -7869,6 +8025,63 @@ test "forward_dataflow: [verify-ready] V01-V06 single-owner verifyReady accepts 
         try testing.expect(r == .unsupported);
         try testing.expectEqual(VerifyRefusalKind.unsupported_full_attn_geometry, r.unsupported.kind);
     }
+}
+
+test "forward_dataflow: QSA score sub-chunk tiling bounds scratch <= 2 GiB and prevents i32 overflow up to 1M" {
+    const testing = std.testing;
+    // <= 128K (nb=32768) with prefill_chunk=18432: 18432 * 32768 * 2B = 1.125 GiB -> single tile (zero extra launches).
+    try testing.expectEqual(@as(u32, 18432), computeQsaScoreTileRows(18432, 32768, .float16));
+    // 256K (nb=65536): 18432 * 65536 * 2B = 2.25 GiB -> tiled to 16384 rows (2.00 GiB exact, 64-aligned).
+    try testing.expectEqual(@as(u32, 16384), computeQsaScoreTileRows(18432, 65536, .float16));
+    // 512K (nb=131072): tiled to 8192 rows (2.00 GiB exact).
+    try testing.expectEqual(@as(u32, 8192), computeQsaScoreTileRows(18432, 131072, .float16));
+    // 1M (nb=262144): untiled 18432 * 262144 = 4.83e9 (overflows i32, 9.00 GiB); tiled to 4096 rows (2.00 GiB exact, 2^30 elems < maxInt(i32)).
+    const tile_1m = computeQsaScoreTileRows(18432, 262144, .float16);
+    try testing.expectEqual(@as(u32, 4096), tile_1m);
+    try testing.expectEqual(@as(u32, 0), tile_1m % 64);
+    try testing.expect(@as(u64, tile_1m) * 262144 <= @as(u64, std.math.maxInt(i32)));
+    try testing.expect(@as(u64, tile_1m) * 262144 * 2 <= QSA_SCORE_MAX_BYTES);
+
+    // Runtime tiling inside a 1M-sized buffer (`4096 * 262144` elems): early chunks (<= 58254 blocks) stay single-tile!
+    const buf_elems_1m: usize = @as(usize, tile_1m) * 262144;
+    try testing.expectEqual(@as(u32, 18432), computeQsaScoreRuntimeTileRows(18432, 32768, buf_elems_1m));
+    try testing.expectEqual(@as(u32, 4096), computeQsaScoreRuntimeTileRows(18432, 262144, buf_elems_1m));
+
+    // Full 35B scratch arena sizing at 1M context stays bounded well below the untiled ~11.4 GiB spike.
+    const cfg_35b: config.Config = .{
+        .vocab_size = 248320,
+        .hidden_size = 2048,
+        .num_hidden_layers = 40,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .full_attention_interval = 4,
+        .hc_count = 4,
+        .hc_lowrank = 256,
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+        .qsa = .{ .n_heads = 4, .head_dim = 128, .compress_ratio = 4, .budget = 2048 },
+        .has_ple = true,
+    };
+    const scratch_1m = computeExecutorScratchBytesWithCaps(
+        cfg_35b,
+        .hint8,
+        1_048_576,
+        18_432,
+        8,
+        32,
+        16,
+        128,
+        512,
+        2048,
+        4,
+        true,
+        4,
+        .{ .nax_qsa = true, .joined_qkvi = true, .hint8_o_proj = true, .joined_hc = true, .joined_gdn = true, .joined_shared_gu = true, .coop_moe = true },
+    );
+    try testing.expect(scratch_1m < 5 * 1024 * 1024 * 1024);
 }
 
 test "forward_dataflow: compiles cleanly against quicksilver ops, turbonax, and qwen4_model" {
