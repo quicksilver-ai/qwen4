@@ -49,6 +49,77 @@ pub const Memory = engine_abi.Memory;
 pub const QsModelInfo = model_vtable.QsModelInfo;
 pub const QsModelVtable = model_vtable.QsModelVtable;
 
+/// Lock-free coherent 3-word atomic snapshot (seqlock over atomic u64 words) matching
+/// `quickengine`'s `AtomicTriple` so `cMemoryStats` never races with worker slot mutations.
+const AtomicTriple = struct {
+    seq: std.atomic.Value(u64) = .init(0),
+    w0: std.atomic.Value(u64) = .init(0),
+    w1: std.atomic.Value(u64) = .init(0),
+    w2: std.atomic.Value(u64) = .init(0),
+
+    fn publish(self: *AtomicTriple, w0: u64, w1: u64, w2: u64) void {
+        const v = self.seq.load(.monotonic);
+        self.seq.store(v + 1, .release);
+        self.w0.store(w0, .release);
+        self.w1.store(w1, .release);
+        self.w2.store(w2, .release);
+        self.seq.store(v + 2, .release);
+    }
+
+    fn read(self: *const AtomicTriple) [3]u64 {
+        while (true) {
+            const v1 = self.seq.load(.acquire);
+            if ((v1 & 1) != 0) {
+                std.atomic.spinLoopHint();
+                continue;
+            }
+            const w0 = self.w0.load(.acquire);
+            const w1 = self.w1.load(.acquire);
+            const w2 = self.w2.load(.acquire);
+            const v2 = self.seq.load(.acquire);
+            if (v1 == v2) return .{ w0, w1, w2 };
+            std.atomic.spinLoopHint();
+        }
+    }
+};
+
+/// Lock-free coherent 4-word atomic snapshot (seqlock over atomic u64 words) for
+/// `cReportJson(.metrics)` (`total_calls`, `cmd_bufs`, `drains`, `active_slots`).
+const AtomicQuad = struct {
+    seq: std.atomic.Value(u64) = .init(0),
+    w0: std.atomic.Value(u64) = .init(0),
+    w1: std.atomic.Value(u64) = .init(0),
+    w2: std.atomic.Value(u64) = .init(0),
+    w3: std.atomic.Value(u64) = .init(0),
+
+    fn publish(self: *AtomicQuad, w0: u64, w1: u64, w2: u64, w3: u64) void {
+        const v = self.seq.load(.monotonic);
+        self.seq.store(v + 1, .release);
+        self.w0.store(w0, .release);
+        self.w1.store(w1, .release);
+        self.w2.store(w2, .release);
+        self.w3.store(w3, .release);
+        self.seq.store(v + 2, .release);
+    }
+
+    fn read(self: *const AtomicQuad) [4]u64 {
+        while (true) {
+            const v1 = self.seq.load(.acquire);
+            if ((v1 & 1) != 0) {
+                std.atomic.spinLoopHint();
+                continue;
+            }
+            const w0 = self.w0.load(.acquire);
+            const w1 = self.w1.load(.acquire);
+            const w2 = self.w2.load(.acquire);
+            const w3 = self.w3.load(.acquire);
+            const v2 = self.seq.load(.acquire);
+            if (v1 == v2) return .{ w0, w1, w2, w3 };
+            std.atomic.spinLoopHint();
+        }
+    }
+};
+
 const Handle = struct {
     allocator: std.mem.Allocator,
     engine: engine_mod.Engine,
@@ -56,6 +127,35 @@ const Handle = struct {
     rdna_gpu: ?rdna_exec.RdnaExecutor = null,
     eos_buf: [8]u32,
     eos_len: usize,
+    mem_snap: AtomicTriple = .{},
+    metrics_snap: AtomicQuad = .{},
+
+    fn publishSnapshots(self: *Handle) void {
+        const per_slot = self.engine.summary.slot_budget.totalBytes();
+        const w_bytes: u64 = if (self.gpu) |*g| g.weightsResidentBytes() else if (self.rdna_gpu) |*r| r.activeMemoryBytes() else 0;
+        var active_slots: u64 = 0;
+        for (self.engine.slots) |sl| {
+            if (sl.in_use) active_slots += 1;
+        }
+        const active = w_bytes +| (per_slot * active_slots);
+        const cap = w_bytes +| (per_slot * @as(u64, self.engine.slots.len));
+        self.mem_snap.publish(active, cap - active, cap);
+
+        const total_calls: u64 = self.engine.telemetry.total();
+        const cmd_bufs: u64 = if (self.gpu) |*g|
+            (if (g.last_receipt) |r| r.command_buffers else 0)
+        else if (self.rdna_gpu) |*r|
+            (if (r.last_receipt) |rc| rc.cmd_bufs else 0)
+        else
+            0;
+        const drains: u64 = if (self.gpu) |*g|
+            (if (g.last_receipt) |r| r.host_sync_drains else 0)
+        else if (self.rdna_gpu) |*r|
+            (if (r.last_receipt) |rc| rc.host_sync_drains else 0)
+        else
+            0;
+        self.metrics_snap.publish(total_calls, cmd_bufs, drains, active_slots);
+    }
 };
 
 /// Test-only read access to the loaded `LoadedQwen4Weights` inside an opened vtable handle.
@@ -473,6 +573,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         .owns_template = 0,
     };
     out_info.setEos(handle.eos_buf[0..handle.eos_len]);
+    handle.publishSnapshots();
     out_verdict.* = Verdict.ok;
     return handle;
 }
@@ -506,10 +607,12 @@ fn cAllocSlot(
     if (h.rdna_gpu) |*r| {
         r.resetSlot(slot) catch |err| {
             h.engine.freeSlot(slot) catch {};
+            h.publishSnapshots();
             return Verdict.named(.failed, @errorName(err));
         };
     }
     if (h.gpu) |*g| g.resetSlotState(slot);
+    h.publishSnapshots();
     out_slot.* = slot;
     out_cached.* = 0;
     return Verdict.ok;
@@ -521,6 +624,7 @@ fn cFreeSlot(model: *anyopaque, seq: u64, _: u32, _: u64) callconv(.c) void {
     if (h.rdna_gpu) |*r| r.resetSlot(slot) catch {};
     if (h.gpu) |*g| g.resetSlotState(slot);
     h.engine.freeSlot(slot) catch {};
+    h.publishSnapshots();
 }
 
 fn cRewindSlot(model: *anyopaque, seq: u64, new_len: u32) callconv(.c) Verdict {
@@ -578,20 +682,24 @@ pub fn prefillSlice(
         if (is_last_chunk) {
             out_row.* = logits[0..h.engine.cfg.vocab_size];
         }
+        h.publishSnapshots();
         return Verdict.ok;
     }
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.runForwardStep(slot, tokens, .prefill, is_last_chunk, ple_ptr, &h.engine.telemetry) catch |err| {
         std.log.err("qwen4 metal prefill failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
     _ = h.engine.advanceSlot(slot, @intCast(tokens.len)) catch {
+        h.publishSnapshots();
         return Verdict.refuse(.failed, "qwen4 slot context overflow");
     };
     if (is_last_chunk) {
         out_row.* = logitsRowSlice(gpu, slot, 0, h.engine.cfg.vocab_size);
     }
+    h.publishSnapshots();
     return Verdict.ok;
 }
 
@@ -650,6 +758,7 @@ pub fn decodeStepSlice(
         };
         const row = r.logitsRow(0) orelse return Verdict.refuse(.failed, "rdna logits row out of bounds");
         out_row.* = row[0..h.engine.cfg.vocab_size];
+        h.publishSnapshots();
         return Verdict.ok;
     }
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
@@ -657,12 +766,15 @@ pub fn decodeStepSlice(
     const one = [_]u32{token};
     _ = gpu.runForwardStep(slot, &one, .decode_batch, true, ple_ptr, &h.engine.telemetry) catch |err| {
         std.log.err("qwen4 metal decode_step failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
     _ = h.engine.advanceSlot(slot, 1) catch {
+        h.publishSnapshots();
         return Verdict.refuse(.failed, "qwen4 slot context overflow");
     };
     out_row.* = logitsRowSlice(gpu, slot, 0, h.engine.cfg.vocab_size);
+    h.publishSnapshots();
     return Verdict.ok;
 }
 
@@ -710,6 +822,7 @@ fn cDecodeStep(
             @memcpy(out_logits[i * vocab .. (i + 1) * vocab], row[0..vocab]);
         }
         out_logits_len.* = need;
+        h.publishSnapshots();
         return Verdict.ok;
     }
     for (seqs.slice(), tokens.slice(), 0..) |sq, tok, i| {
@@ -749,12 +862,14 @@ fn cDraftStep(
     }
     const n = gpu.draftStep(slot, last_token, cap, out_draft_tokens[0..cap]) catch |err| {
         std.log.err("qwen4 metal draft_step failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
     if (out_draft_probs) |probs| {
         for (0..n) |i| probs[i] = 1.0;
     }
     out_n_draft.* = n;
+    h.publishSnapshots();
     return Verdict.ok;
 }
 
@@ -810,12 +925,14 @@ pub fn verifyLinearSlice(
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.verifyLinearChain(slot, root_token, draft_tokens.slice(), ple_ptr, &h.engine.telemetry) catch |err| {
         std.log.err("qwen4 metal verifyLinearSlice failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
     const vocab: usize = h.engine.cfg.vocab_size;
     for (0..total) |i| {
         out_rows[i] = logitsRowSlice(gpu, slot, i, vocab);
     }
+    h.publishSnapshots();
     return Verdict.ok;
 }
 
@@ -852,6 +969,7 @@ fn cVerifyStep(
             @memcpy(out_logits[i * vocab .. (i + 1) * vocab], row[0..vocab]);
         }
         out_logits_len.* = need;
+        h.publishSnapshots();
         return Verdict.ok;
     }
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "verify_step refused: vtable advertises max_draft_tokens=0 (config-only mode)");
@@ -932,8 +1050,10 @@ pub fn draftSpeculativeTree(
     }
     out_tree.* = gpu.draftSpeculativeTree(slot, root_token, cap, stop_tokens, &h.engine.telemetry) catch |err| {
         std.log.err("qwen4 metal draftSpeculativeTree failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
+    h.publishSnapshots();
     return Verdict.ok;
 }
 
@@ -952,8 +1072,10 @@ pub fn verifySpeculativeTree(
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.verifySpeculativeTree(slot, tree, out_verify_argmax, ple_ptr, &h.engine.telemetry) catch |err| {
         std.log.err("qwen4 metal verifySpeculativeTree failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
+    h.publishSnapshots();
     return Verdict.ok;
 }
 
@@ -974,8 +1096,10 @@ pub fn verifySpeculativeTreeLogits(
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.verifySpeculativeTreeLogits(slot, tree, out_verify_logits[0..tree.len], ple_ptr, &h.engine.telemetry) catch |err| {
         std.log.err("qwen4 metal verifySpeculativeTreeLogits failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
+    h.publishSnapshots();
     for (0..tree.len) |vi| {
         if (out_verify_logits[vi] == null) return Verdict.refuse(.failed, "missing verify tree logits row");
     }
@@ -1002,8 +1126,10 @@ pub fn verifySpeculativeTreeTopK(
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.verifySpeculativeTreeTopK(slot, tree, k_req, out_vals[0..need], out_ids[0..need], ple_ptr, &h.engine.telemetry) catch |err| {
         std.log.err("qwen4 metal verifySpeculativeTreeTopK failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
+    h.publishSnapshots();
     return Verdict.ok;
 }
 
@@ -1025,11 +1151,14 @@ pub fn decodeStepTopK(
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.runDecodeStepTopK(slot, token, k_req, out_vals[0..k_req], out_ids[0..k_req], ple_ptr, &h.engine.telemetry) catch |err| {
         std.log.err("qwen4 metal decodeStepTopK failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
     _ = h.engine.advanceSlot(slot, 1) catch {
+        h.publishSnapshots();
         return Verdict.refuse(.failed, "qwen4 slot context overflow");
     };
+    h.publishSnapshots();
     return Verdict.ok;
 }
 
@@ -1068,9 +1197,11 @@ pub fn runGreedySpeculativeRound(
         &h.engine.telemetry,
     ) catch |err| {
         std.log.err("qwen4 metal runGreedySpeculativeRound failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
     out_n_draft.* = res.n_draft;
+    h.publishSnapshots();
     return Verdict.ok;
 }
 
@@ -1089,11 +1220,14 @@ pub fn commitSpeculative(
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     gpu.commitSpeculativeRound(slot, accepted, verified_tokens, ple_ptr, &h.engine.telemetry) catch |err| {
         std.log.err("qwen4 metal commitSpeculativeRound failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
     _ = h.engine.advanceSlot(slot, @intCast(accepted + 1)) catch {
+        h.publishSnapshots();
         return Verdict.refuse(.failed, "qwen4 slot context overflow");
     };
+    h.publishSnapshots();
     return Verdict.ok;
 }
 
@@ -1113,11 +1247,14 @@ pub fn commitSpeculativeTree(
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     gpu.commitSpeculativeTree(slot, accepted, verified_tokens, accepted_path, ple_ptr, &h.engine.telemetry) catch |err| {
         std.log.err("qwen4 metal commitSpeculativeTree failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
     _ = h.engine.advanceSlot(slot, @intCast(accepted + 1)) catch {
+        h.publishSnapshots();
         return Verdict.refuse(.failed, "qwen4 slot context overflow");
     };
+    h.publishSnapshots();
     return Verdict.ok;
 }
 
@@ -1152,36 +1289,29 @@ pub fn commitAndDraftNextTree(
         &h.engine.telemetry,
     ) catch |err| {
         std.log.err("qwen4 metal commitAndDraftNextTree failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
     _ = h.engine.advanceSlot(slot, @intCast(accepted + 1)) catch {
+        h.publishSnapshots();
         return Verdict.refuse(.failed, "qwen4 slot context overflow");
     };
+    h.publishSnapshots();
     return Verdict.ok;
 }
 
 fn cMemoryStats(model: *anyopaque, out: *Memory) callconv(.c) void {
     const h: *Handle = @ptrCast(@alignCast(model));
-    const per_slot = h.engine.summary.slot_budget.totalBytes();
-    const w_bytes: u64 = if (h.gpu) |*g| g.weightsResidentBytes() else if (h.rdna_gpu) |*r| r.activeMemoryBytes() else 0;
-    var active_slots: u64 = 0;
-    for (h.engine.slots) |sl| {
-        if (sl.in_use) active_slots += 1;
-    }
-    const active = w_bytes +| (per_slot * active_slots);
-    const cap = w_bytes +| (per_slot * @as(u64, h.engine.slots.len));
+    const snap = h.mem_snap.read();
     out.* = .{
-        .active = active,
-        .cache = cap - active,
-        .peak = cap,
+        .active = snap[0],
+        .cache = snap[1],
+        .peak = snap[2],
     };
 }
 
 fn cReportJson(model: *anyopaque, what: Report, out_buf: ?[*]u8, cap: usize) callconv(.c) usize {
     const h: *Handle = @ptrCast(@alignCast(model));
-    const total_calls = h.engine.telemetry.total();
-    const cmd_bufs: u32 = if (h.gpu) |*g| (if (g.last_receipt) |r| r.command_buffers else 0) else if (h.rdna_gpu) |*r| (if (r.last_receipt) |rc| rc.cmd_bufs else 0) else 0;
-    const drains: u32 = if (h.gpu) |*g| (if (g.last_receipt) |r| r.host_sync_drains else 0) else if (h.rdna_gpu) |*r| (if (r.last_receipt) |rc| rc.host_sync_drains else 0) else 0;
     var tmp: [1024]u8 = undefined;
     const s = switch (what) {
         .props => std.fmt.bufPrint(
@@ -1196,23 +1326,20 @@ fn cReportJson(model: *anyopaque, what: Report, out_buf: ?[*]u8, cap: usize) cal
                 h.gpu != null or h.rdna_gpu != null,
             },
         ) catch "",
-        .metrics => std.fmt.bufPrint(
-            &tmp,
-            "{{\"route\":\"{s}\",\"total_kernel_calls\":{d},\"cmd_bufs\":{d},\"drains\":{d},\"active_slots\":{d}}}",
-            .{
-                @tagName(h.engine.active_route),
-                total_calls,
-                cmd_bufs,
-                drains,
-                blk: {
-                    var n: usize = 0;
-                    for (h.engine.slots) |sl| {
-                        if (sl.in_use) n += 1;
-                    }
-                    break :blk n;
+        .metrics => blk_m: {
+            const snap = h.metrics_snap.read();
+            break :blk_m std.fmt.bufPrint(
+                &tmp,
+                "{{\"route\":\"{s}\",\"total_kernel_calls\":{d},\"cmd_bufs\":{d},\"drains\":{d},\"active_slots\":{d}}}",
+                .{
+                    @tagName(h.engine.active_route),
+                    snap[0],
+                    snap[1],
+                    snap[2],
+                    snap[3],
                 },
-            },
-        ) catch "",
+            ) catch "";
+        },
     };
     if (out_buf) |dst| {
         const n = @min(s.len, cap);

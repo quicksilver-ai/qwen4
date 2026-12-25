@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const engine_abi = @import("quickengine_abi").engine_abi;
+const lifecycle = @import("qslifecycle");
 const vtable_mod = @import("vtable.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const spec_tree = @import("shared/spec_tree.zig");
@@ -99,6 +100,8 @@ pub const Qwen4EngineRuntime = struct {
     decode_tps: f64 = 0.0,
     prefill_tps: f64 = 0.0,
     worker: ?std.Thread = null,
+    worker_tid: std.atomic.Value(u64) = .init(0),
+    gate: lifecycle.KillableRef = .{},
     sampler_scratch: SamplerScratch = .{},
     test_before_commit_hook: ?TestBeforeCommitHook = null,
     test_before_commit_ctx: ?*anyopaque = null,
@@ -235,7 +238,7 @@ pub const Qwen4EngineRuntime = struct {
         drained.deinit(self.allocator);
     }
 
-    fn close(self: *Qwen4EngineRuntime) void {
+    fn beginShutdownAndDrain(self: *Qwen4EngineRuntime) void {
         self.mu.lockUncancelable(io);
         self.closing = true;
         if (self.running_req) |req| req.cancelled.store(true, .release);
@@ -244,13 +247,19 @@ pub const Qwen4EngineRuntime = struct {
         self.mu.unlock(io);
 
         self.finishDrainedCancelled(&drained);
+    }
 
-        if (self.worker) |t| t.join();
-
+    fn destroyAfterDrain(self: *Qwen4EngineRuntime) void {
         vtable_mod.vtable.close.?(self.model_handle);
         self.sampler_scratch.deinit(self.allocator);
         self.queue.deinit(self.allocator);
         self.allocator.destroy(self);
+    }
+
+    fn close(self: *Qwen4EngineRuntime) void {
+        self.beginShutdownAndDrain();
+        if (self.worker) |t| t.join();
+        self.destroyAfterDrain();
     }
 
     fn submit(self: *Qwen4EngineRuntime, id: u64, r: *const Request, sink: Sink) Verdict {
@@ -2074,6 +2083,7 @@ pub const Qwen4EngineRuntime = struct {
     }
 
     fn workerMain(self: *Qwen4EngineRuntime) void {
+        self.worker_tid.store(@intCast(std.Thread.getCurrentId()), .release);
         while (true) {
             self.mu.lockUncancelable(io);
             while (self.queue.items.len == 0 and !self.closing) {
@@ -2125,9 +2135,56 @@ fn fmtSliceI16(buf: []u8, vals: []const i16) []const u8 {
     return buf[0..pos];
 }
 
-fn castRt(e: *anyopaque) *Qwen4EngineRuntime {
-    return @ptrCast(@alignCast(e));
-}
+/// Single owner of live C-ABI engine handles (#42):
+/// maps opaque `*anyopaque` handles through `qslifecycle.SlotTable` (generation-checked)
+/// and gates every concurrent entry on `Qwen4EngineRuntime.gate` (`qslifecycle.KillableRef`).
+const EngineHandles = struct {
+    var table: lifecycle.SlotTable(*Qwen4EngineRuntime) = .{};
+
+    fn register(rt: *Qwen4EngineRuntime) error{OutOfMemory}!*anyopaque {
+        const h = try table.acquire(std.heap.smp_allocator, rt);
+        std.debug.assert(h.toU64() != 0);
+        return @ptrFromInt(h.toU64());
+    }
+
+    fn decode(e: *anyopaque) lifecycle.Handle {
+        return lifecycle.Handle.fromU64(@intFromPtr(e));
+    }
+
+    fn acquireCb(slot_rt: **Qwen4EngineRuntime, _: void) ?*Qwen4EngineRuntime {
+        const rt = slot_rt.*;
+        return if (rt.gate.tryAcquire()) rt else null;
+    }
+
+    fn acquireLive(e: *anyopaque) ?*Qwen4EngineRuntime {
+        return table.withLocked(decode(e), {}, acquireCb) orelse return null;
+    }
+
+    fn releaseLive(rt: *Qwen4EngineRuntime) void {
+        rt.gate.release(io);
+    }
+
+    fn beginCloseCb(slot_rt: **Qwen4EngineRuntime, _: void) ?*Qwen4EngineRuntime {
+        const rt = slot_rt.*;
+        const cur_tid: u64 = @intCast(std.Thread.getCurrentId());
+        const w_tid = rt.worker_tid.load(.acquire);
+        if (w_tid != 0 and cur_tid == w_tid) {
+            std.debug.assert(false);
+            return null;
+        }
+        return if (rt.gate.beginClose()) rt else null;
+    }
+
+    fn closeHandle(e: *anyopaque) void {
+        const h = decode(e);
+        const rt = (table.withLocked(h, {}, beginCloseCb) orelse return) orelse return;
+        rt.beginShutdownAndDrain();
+        if (rt.worker) |t| t.join();
+        rt.gate.waitDrained(io);
+        _ = table.retire(h);
+        rt.destroyAfterDrain();
+    }
+};
 
 fn cProbe(model_dir: Str, config_json: Str, out: *Verdict) callconv(.c) bool {
     return vtable_mod.vtable.probe.?(model_dir, config_json, out);
@@ -2146,7 +2203,8 @@ pub fn setTestBeforeCommitHook(
     hook: ?Qwen4EngineRuntime.TestBeforeCommitHook,
     ctx: ?*anyopaque,
 ) void {
-    const rt = castRt(handle);
+    const rt = EngineHandles.acquireLive(handle) orelse return;
+    defer EngineHandles.releaseLive(rt);
     rt.mu.lockUncancelable(io);
     defer rt.mu.unlock(io);
     rt.test_before_commit_hook = hook;
@@ -2160,32 +2218,53 @@ fn cContextFor(o: *const Open, out: *u32) callconv(.c) Verdict {
 }
 
 fn cOpen(o: *const Open, info: *Info, out: *Verdict) callconv(.c) ?*anyopaque {
-    return @ptrCast(Qwen4EngineRuntime.open(o, info, out) orelse return null);
+    const rt = Qwen4EngineRuntime.open(o, info, out) orelse return null;
+    return EngineHandles.register(rt) catch {
+        rt.close();
+        out.* = Verdict.refuse(.failed, "out of memory");
+        return null;
+    };
 }
 
 fn cClose(e: *anyopaque) callconv(.c) void {
-    castRt(e).close();
+    EngineHandles.closeHandle(e);
 }
 
 fn cSubmit(e: *anyopaque, id: u64, r: *const Request, sink: Sink) callconv(.c) Verdict {
-    return castRt(e).submit(id, r, sink);
+    const rt = EngineHandles.acquireLive(e) orelse return Verdict.refuse(.failed, "the engine is closed");
+    defer EngineHandles.releaseLive(rt);
+    return rt.submit(id, r, sink);
 }
 
 fn cCancel(e: *anyopaque, id: u64) callconv(.c) void {
-    castRt(e).cancel(id);
+    const rt = EngineHandles.acquireLive(e) orelse return;
+    defer EngineHandles.releaseLive(rt);
+    rt.cancel(id);
 }
 
 fn cStatus(e: *anyopaque, out: *Status) callconv(.c) void {
-    castRt(e).status(out);
+    const rt = EngineHandles.acquireLive(e) orelse {
+        out.* = .{};
+        return;
+    };
+    defer EngineHandles.releaseLive(rt);
+    rt.status(out);
 }
 
 fn cMemory(e: *anyopaque, out: *Memory) callconv(.c) void {
-    vtable_mod.vtable.memory_stats.?(castRt(e).model_handle, out);
+    const rt = EngineHandles.acquireLive(e) orelse {
+        out.* = .{};
+        return;
+    };
+    defer EngineHandles.releaseLive(rt);
+    vtable_mod.vtable.memory_stats.?(rt.model_handle, out);
 }
 
 fn cReportJson(e: *anyopaque, what: Report, out_buf: ?[*]u8, cap: usize) callconv(.c) usize {
+    const rt = EngineHandles.acquireLive(e) orelse return 0;
+    defer EngineHandles.releaseLive(rt);
     if (vtable_mod.vtable.report_json) |rj| {
-        return rj(castRt(e).model_handle, what, out_buf, cap);
+        return rj(rt.model_handle, what, out_buf, cap);
     }
     return 0;
 }
