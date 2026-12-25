@@ -1,0 +1,20 @@
+recipe:
+  schema: 2
+  extends: default
+  description: "Qwen4 AMD Radeon R9700 (gfx1201, RDNA 4, 32 GiB discrete) Direct-ROCr HSA serving recipe"
+
+target:
+  vendor: amd
+  os: linux
+  arch: x86_64
+  gpu_family: gfx1201
+  memory_gb: 32
+  unified_memory: false
+  required_features: [rdna4, wmma_bf16, wmma_int8, wave32]
+
+serve:
+  context: 16384
+  max_concurrent: 1
+  engine_options:
+    route: rdna_gguf
+    prefill_chunk: 512

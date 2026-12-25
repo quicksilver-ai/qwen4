@@ -566,9 +566,11 @@ pub fn parseConfigJson(allocator: Allocator, raw: []const u8) ParseError!Config 
     // Stock MLX keeps the recurrent state in F32. Only the HINT4L preset below rounds it to BF16.
     cfg.gdn_state_f32 = true;
 
-    // Detect pack format (`hint8` vs `oq4e`).
+    // Detect pack format (`hint8`, `rdna_gguf`, or `oq4e`).
     const has_hint4l = root.get("hint4l_quant") != null or text_obj.get("hint4l_quant") != null;
     const has_hint8 = root.get("hint8_quant") != null or text_obj.get("hint8_quant") != null;
+    const has_gguf = root.get("gguf_quant") != null or text_obj.get("gguf_quant") != null or
+        root.get("rdna_gguf") != null or text_obj.get("rdna_gguf") != null;
     if (has_hint4l or has_hint8) {
         cfg.pack_format = .hint8;
         cfg.hint8.enabled = true;
@@ -583,6 +585,8 @@ pub fn parseConfigJson(allocator: Allocator, raw: []const u8) ParseError!Config 
                 if (getU32(hv.object, "hadamard")) |h| cfg.hint8.hadamard = h;
             }
         }
+    } else if (has_gguf) {
+        cfg.pack_format = .rdna_gguf;
     } else if (root.get("quantization") orelse text_obj.get("quantization") orelse root.get("quantization_config") orelse text_obj.get("quantization_config")) |qv| {
         if (qv == .object) {
             cfg.pack_format = .oq4e;

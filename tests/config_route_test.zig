@@ -14,9 +14,12 @@ const recipe_files = [_][]const u8{
     "recipes/metal/apple10-m5-ultra-512.yaml",
     "recipes/metal/apple10@hint8.yaml",
     "recipes/metal/apple10@oq4e.yaml",
+    "recipes/rdna4/default.yaml",
+    "recipes/rdna4/gfx1151-strix-halo.yaml",
+    "recipes/rdna4/gfx1201-r9700.yaml",
 };
 
-test "recipes: all 5 schema-2 Metal recipes exist, declare schema: 2, omit math_order and min_*/max_*" {
+test "recipes: all 8 schema-2 Metal and RDNA recipes exist, declare schema: 2, omit math_order and min_*/max_*" {
     const io = std.Io.Threaded.global_single_threaded.io();
     const cwd = std.Io.Dir.cwd();
     for (recipe_files) |rel| {
@@ -45,17 +48,31 @@ test "routes x packs: end-to-end auto selection and fail-closed cross-route pin 
         \\"quantization":{"bits":4,"group_size":64}}
     );
 
+    const rdna_cfg = try config.parseConfigJson(testing.allocator,
+        \\{"model_type":"qwen4_moe","vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,
+        \\"rdna_gguf":{"weights":"q4_0_q5k_iq4xs"}}
+    );
+
     const opt_auto = try route.parseOptionsJson(testing.allocator, "");
     const opt_hint8 = try route.parseOptionsJson(testing.allocator, "{\"route\":\"hint8\"}");
     const opt_oq4e = try route.parseOptionsJson(testing.allocator, "{\"route\":\"oq4e\"}");
+    const opt_rdna = try route.parseOptionsJson(testing.allocator, "{\"route\":\"rdna_gguf\"}");
 
     try testing.expectEqual(route.ActiveRoute.hint8, try route.resolveRoute(opt_auto.route, hint8_cfg.pack_format));
     try testing.expectEqual(route.ActiveRoute.hint8, try route.resolveRoute(opt_hint8.route, hint8_cfg.pack_format));
     try testing.expectError(error.RoutePackMismatch, route.resolveRoute(opt_oq4e.route, hint8_cfg.pack_format));
+    try testing.expectError(error.RoutePackMismatch, route.resolveRoute(opt_rdna.route, hint8_cfg.pack_format));
 
     try testing.expectEqual(route.ActiveRoute.oq4e, try route.resolveRoute(opt_auto.route, oq4e_cfg.pack_format));
     try testing.expectEqual(route.ActiveRoute.oq4e, try route.resolveRoute(opt_oq4e.route, oq4e_cfg.pack_format));
     try testing.expectError(error.RoutePackMismatch, route.resolveRoute(opt_hint8.route, oq4e_cfg.pack_format));
+    try testing.expectError(error.RoutePackMismatch, route.resolveRoute(opt_rdna.route, oq4e_cfg.pack_format));
+
+    try testing.expectEqual(route.ActiveRoute.rdna_gguf, try route.resolveRoute(opt_auto.route, rdna_cfg.pack_format));
+    try testing.expectEqual(route.ActiveRoute.rdna_gguf, try route.resolveRoute(opt_rdna.route, rdna_cfg.pack_format));
+    try testing.expectError(error.RoutePackMismatch, route.resolveRoute(opt_hint8.route, rdna_cfg.pack_format));
+    try testing.expectError(error.RoutePackMismatch, route.resolveRoute(opt_oq4e.route, rdna_cfg.pack_format));
 }
 
 test "config: parses realistic Qwen4-35B-A3B-oQ4e-mtp quantization block with per-tensor overrides & prefix resolution" {

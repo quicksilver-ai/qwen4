@@ -67,7 +67,7 @@ fn verdictFromOpenError(err: anyerror) Verdict {
         error.RoutePackMismatch => withDetail(.unsupported, "qwen4 route does not match model pack format", detail),
         error.UnsupportedModelType => withDetail(.unsupported, "unsupported model_type for qwen4", detail),
         error.UnknownPackFormat => withDetail(.unsupported, "unknown qwen4 pack format", detail),
-        error.InvalidRouteValue => withDetail(.unsupported, "invalid options_json key 'route' (expected auto|hint8|oq4e)", detail),
+        error.InvalidRouteValue => withDetail(.unsupported, "invalid options_json key 'route' (expected auto|hint8|oq4e|rdna_gguf)", detail),
         error.InvalidPrefillChunkValue => withDetail(.unsupported, "invalid options_json key 'prefill_chunk' (expected integer >= 1)", detail),
         error.UnknownOptionKey => withDetail(.unsupported, "unknown key in options_json (allowed: route, prefill_chunk)", detail),
         error.MemoryBudgetExceeded, error.ArenaOutOfMemory => withDetail(.too_large, "qwen4 memory requirement exceeds memory_budget", detail),
