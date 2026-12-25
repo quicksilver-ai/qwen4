@@ -9,6 +9,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const turbonax = @import("turbonax");
+const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const qwen4_model = @import("qwen4_model");
 
 const config = @import("../config.zig");
@@ -174,7 +175,7 @@ pub const Hint8LayerExecution = struct {
     // Pre-MLP HC
     pre_mlp_hc: HcMixStepBinding,
     // 1-launch fused MoE Router (`MODE 27` decode)
-    router: turbonax.nax_int8.moe_router.DecodeRouterSpec,
+    router: turbonax_nax_int8.moe_router.DecodeRouterSpec,
     // MoE Stage-1 (grouped BF16) + Stage-2 (`DET_I32=2` or served `DET_I32=5` + shared-gate finalize)
     moe_routing: turbonax.nax_int8.dispatch.MoeRoutingSpec,
     moe_act: turbonax.nax_int8.dispatch.Int8ActSpec,
@@ -282,7 +283,7 @@ pub fn executeHint8SingleCmdBufStep(
         enc.memoryBarrierBuffers();
 
         // 4. 1-launch fused MoE Router (strict F32 logits + softmax + top-K + renorm + SG_LOGIT)
-        _ = try turbonax.nax_int8.moe_router.encodeMoeRouterDecode(ctx.dev, &ctx.pipelines, enc, layer.router);
+        _ = try turbonax_nax_int8.moe_router.encodeMoeRouterDecode(ctx.dev, &ctx.pipelines, enc, layer.router);
         telemetry.record(.moe_router);
         enc.memoryBarrierBuffers();
 
@@ -421,7 +422,7 @@ pub const Oq4eLayerExecution = struct {
     // Pre-MLP HC
     pre_mlp_hc: HcMixStepBinding,
     // 1-launch BF16 Router + BF16/Affine MoE Stage-1 -> sigtab_swiglu -> Stage-2
-    router: turbonax.nax_int8.moe_router.DecodeRouterSpec,
+    router: turbonax_nax_int8.moe_router.DecodeRouterSpec,
     swiglu: turbonax.nax_bf16.sigtab_gates.SwigluSpec,
     moe_x: qs.Tensor,
     moe_w1: qs.Tensor,
@@ -530,7 +531,7 @@ pub fn executeOq4eSingleCmdBufStep(
         enc.memoryBarrierBuffers();
 
         // 5. BF16 Router + BF16 Stage-1 + exact `sigtab[65536]` SwiGLU + Stage-2
-        _ = try turbonax.nax_int8.moe_router.encodeMoeRouterDecode(ctx.dev, &ctx.pipelines, enc, layer.router);
+        _ = try turbonax_nax_int8.moe_router.encodeMoeRouterDecode(ctx.dev, &ctx.pipelines, enc, layer.router);
         telemetry.record(.moe_router);
         enc.memoryBarrierBuffers();
 

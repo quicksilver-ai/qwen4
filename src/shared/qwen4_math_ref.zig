@@ -199,7 +199,7 @@ pub fn gdnSingleTokenStepRef(
     }
 }
 
-/// Exact strict-F32/F64 MoE router top-K + softmax + renorm with lowest-index tie break.
+/// Exact strict-F32/F64 MoE router top-K + softmax + renorm; equal logits go to the highest index, as in stock MLX.
 pub fn moeRouterRowRef(
     logits: []const f64,
     topk: usize,
@@ -220,7 +220,7 @@ pub fn moeRouterRowRef(
         var best_v: f64 = -std.math.inf(f64);
         var best_i: usize = 0;
         for (0..e_cnt) |e| {
-            if (!used[e] and logits[e] > best_v) {
+            if (!used[e] and logits[e] >= best_v) {
                 best_v = logits[e];
                 best_i = e;
             }
@@ -285,12 +285,12 @@ test "qwen4_math_ref: HC read/write + GDN step + MoE router exactness" {
     hcWriteRowRef(&stream, &mixed, &inj, hc, h);
     try std.testing.expectApproxEqAbs(before0 + mixed[0] * inj[0], stream[0], 1e-12);
 
-    // MoE router tie-break: equal logits pick lowest expert index first
+    // MoE router tie-break: equal logits pick the highest expert index first
     const logits = [_]f64{ 1.0, 2.0, 2.0, 0.5, 2.0, 0.1 };
     var inds: [2]u32 = undefined;
     var wts: [2]f64 = undefined;
     moeRouterRowRef(&logits, 2, &inds, &wts);
-    try std.testing.expectEqual(@as(u32, 1), inds[0]);
+    try std.testing.expectEqual(@as(u32, 4), inds[0]);
     try std.testing.expectEqual(@as(u32, 2), inds[1]);
     try std.testing.expectApproxEqAbs(0.5, wts[0], 1e-12);
     try std.testing.expectApproxEqAbs(0.5, wts[1], 1e-12);

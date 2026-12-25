@@ -41,7 +41,7 @@ pub const DataflowError = qs.Error ||
     linear_dispatch.DispatchError ||
     turbonax.qwen4.shared.DispatchError ||
     turbonax.qwen4.bf16.DispatchError ||
-    turbonax.nax_int8.moe_router.DispatchError ||
+    turbonax_nax_int8.moe_router.DispatchError ||
     turbonax.nax_int8.moe_det_i32.DispatchError ||
     turbonax_nax_int8.DispatchError ||
     turbonax_nax_int8.q2_lm_head.Error ||
@@ -2894,7 +2894,7 @@ fn encodeMoeM1Impl(
             const r_logits = try scratch.allocTensor(&.{ 1, @intCast(num_e) }, .bfloat16);
             try encodeStockRouting(dev, pcache, enc, mixed, moe, r_logits, r_inds, r_scores, r_sg, topk, lin_sc_h);
         } else {
-            _ = try turbonax.nax_int8.moe_router.encodeMoeRouterDecode(dev, pcache, enc, .{
+            _ = try turbonax_nax_int8.moe_router.encodeMoeRouterDecode(dev, pcache, enc, .{
                 .x_in = mixed,
                 .w_r = wr_t,
                 .w_sg = wsg_t.?,
@@ -2999,7 +2999,7 @@ fn encodeMoeM1Impl(
             });
         } else {
             // Generic shapes (e.g. compact synthetic GPU parity tests): router + H256 rot concurrently.
-            _ = try turbonax.nax_int8.moe_router.encodeMoeRouterDecode(dev, pcache, enc, .{
+            _ = try turbonax_nax_int8.moe_router.encodeMoeRouterDecode(dev, pcache, enc, .{
                 .x_in = mixed,
                 .w_r = wr_t,
                 .w_sg = wsg_t.?,
@@ -3118,7 +3118,7 @@ fn encodeMoeM1Impl(
         const r_logits = try scratch.allocTensor(&.{ 1, @intCast(num_e) }, .bfloat16);
         try encodeStockRouting(dev, pcache, enc, mixed, moe, r_logits, r_inds, r_scores, r_sg, topk, lin_sc_h);
     } else {
-        _ = try turbonax.nax_int8.moe_router.encodeMoeRouterDecode(dev, pcache, enc, .{
+        _ = try turbonax_nax_int8.moe_router.encodeMoeRouterDecode(dev, pcache, enc, .{
             .x_in = mixed,
             .w_r = wr_t,
             .w_sg = wsg_t.?,
@@ -6359,7 +6359,7 @@ pub fn encodeForwardStepIntoEncoder(
             if (active_route == .oq4e) {
                 try encodeStockRouting(dev, pcache, enc, mixed, &lw.moe, r_logits_mlx.?, r_inds, r_scores, r_sg, topk, lin_sc_h);
             } else {
-                _ = try turbonax.nax_int8.moe_router.encodeMoeRouterDecode(dev, pcache, enc, .{
+                _ = try turbonax_nax_int8.moe_router.encodeMoeRouterDecode(dev, pcache, enc, .{
                     .x_in = mixed,
                     .w_r = wr_t,
                     .w_sg = wsg_t.?,
