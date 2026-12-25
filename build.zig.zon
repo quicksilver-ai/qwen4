@@ -14,6 +14,8 @@
         "tools",
         "tests",
         "LICENSE",
+        "NOTICE",
+        "THIRD-PARTY-MLX.txt",
     },
     .dependencies = .{
         // Pinned Quicksilver runtime + op_contract + quickgroup_fusion (#1444 AOT .metallib manifest,

@@ -8,5 +8,9 @@ Attributions:
   https://github.com/quicksilver-ai/quicksilver (Apache-2.0)
 - TurboNAX v2 Composable Metal 4.0 NAX Kernel Groups:
   https://github.com/davidtai/turbonax (Apache-2.0)
+- MLX Metal kernels and headers (transitive via Quicksilver precompiled Metal
+  libraries and TurboNAX):
+  https://github.com/ml-explore/mlx (MIT, Copyright © 2023-2026 Apple Inc.,
+  see THIRD-PARTY-MLX.txt)
 - Qwen4 architectural references (HINT8/HINT4L route and oQ4e BF16 affine route):
   CommunityServe/plugins (qwen4_hint8) and ddalcu/mlx-serve (qwen4_exp).
