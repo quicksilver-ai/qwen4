@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: Apache-2.0
+//! `src/shared/pack_fs.zig` is the only owner of file access (#44, #45): names stay inside the model
+//! folder, "missing" is never confused with "cannot be read", and no other file opens files.
+
+const std = @import("std");
+const testing = std.testing;
+const qwen4 = @import("qwen4");
+const pack_fs = qwen4.pack_fs;
+const loader = qwen4.checkpoint_loader;
+
+const a = testing.allocator;
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern "c" fn chmod(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+extern "c" fn geteuid() std.c.uid_t;
+
+const EMPTY_HEADER = "{\"x\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}";
+
+fn writeShard(dir: std.Io.Dir, name: []const u8) !void {
+    var bytes: [8 + EMPTY_HEADER.len + 4]u8 = @splat(0);
+    std.mem.writeInt(u64, bytes[0..8], EMPTY_HEADER.len, .little);
+    @memcpy(bytes[8..][0..EMPTY_HEADER.len], EMPTY_HEADER);
+    try dir.writeFile(io, .{ .sub_path = name, .data = &bytes });
+}
+
+/// A folder with a `model` folder in it, so that a test can also use the folder beside the model.
+const Fixture = struct {
+    tmp: testing.TmpDir,
+    model_dir: []u8,
+
+    fn init() !Fixture {
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "model");
+        const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(root);
+        return .{ .tmp = tmp, .model_dir = try std.fs.path.join(a, &.{ root, "model" }) };
+    }
+
+    fn deinit(self: *Fixture) void {
+        a.free(self.model_dir);
+        self.tmp.cleanup();
+    }
+
+    fn write(self: *Fixture, sub_path: []const u8, data: []const u8) !void {
+        try self.tmp.dir.writeFile(io, .{ .sub_path = sub_path, .data = data });
+    }
+
+    fn setMode(self: *Fixture, sub_path: []const u8, mode: std.c.mode_t) !void {
+        const root = std.fs.path.dirname(self.model_dir).?;
+        const path = try std.fs.path.joinZ(a, &.{ root, sub_path });
+        defer a.free(path);
+        try testing.expectEqual(@as(c_int, 0), chmod(path.ptr, mode));
+    }
+};
+
+fn expectPleTable(model_dir: []const u8, name: []const u8, want_marker: ?[]const u8) !void {
+    var pack = (try pack_fs.openPleTable(a, model_dir, name)) orelse {
+        return testing.expect(want_marker == null);
+    };
+    defer pack.deinit();
+    const marker = (try pack.readOptional(a, "marker", 64)).?;
+    defer a.free(marker);
+    try testing.expectEqualStrings(want_marker orelse return error.TestUnexpectedResult, marker);
+}
+
+test "pack_fs: the PLE table folder is found inside the model folder first, then beside it" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try expectPleTable(f.model_dir, "TABLE", null);
+
+    try f.tmp.dir.createDirPath(io, "TABLE");
+    try f.write("TABLE/marker", "beside");
+    try expectPleTable(f.model_dir, "TABLE", "beside");
+    const with_slash = try std.fmt.allocPrint(a, "{s}/", .{f.model_dir});
+    defer a.free(with_slash);
+    try expectPleTable(with_slash, "TABLE", "beside");
+    const with_dot = try std.fmt.allocPrint(a, "{s}/.", .{f.model_dir});
+    defer a.free(with_dot);
+    try expectPleTable(with_dot, "TABLE", "beside");
+
+    try f.tmp.dir.createDirPath(io, "model/TABLE");
+    try f.write("model/TABLE/marker", "inside");
+    try expectPleTable(f.model_dir, "TABLE", "inside");
+}
+
+test "pack_fs: a linked PLE table folder is followed beside the model and refused inside it" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.tmp.dir.createDirPath(io, "disk2/real");
+    try f.write("disk2/real/marker", "linked");
+
+    try f.tmp.dir.symLink(io, "disk2/real", "TABLE", .{});
+    try expectPleTable(f.model_dir, "TABLE", "linked");
+
+    try f.tmp.dir.symLink(io, "disk2/gone", "DANGLING", .{});
+    try testing.expectError(error.NotDir, pack_fs.openPleTable(a, f.model_dir, "DANGLING"));
+
+    try f.tmp.dir.symLink(io, "../disk2/real", "model/TABLE", .{});
+    try testing.expectError(error.IsSymlink, pack_fs.openPleTable(a, f.model_dir, "TABLE"));
+}
+
+test "pack_fs: a name that is not one plain name is refused everywhere" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.write("secret", "outside");
+    var pack = try pack_fs.ModelPack.open(a, f.model_dir);
+    defer pack.deinit();
+
+    for ([_][]const u8{ "../secret", "/etc/hosts", "a/b", "a\\b", "..", ".", "" }) |name| {
+        try testing.expectError(error.PathEscape, pack.readOptional(a, name, 64));
+        try testing.expectError(error.PathEscape, pack_fs.openPleTable(a, f.model_dir, name));
+
+        const cfg = try std.fmt.allocPrint(a,
+            \\{{"model_type":"qwen4_moe","vocab_size":8,"hidden_size":8,"num_hidden_layers":1,"num_attention_heads":1,
+            \\"ple_ngram_table":{{"dir":{f}}}}}
+        , .{std.json.fmt(name, .{})});
+        defer a.free(cfg);
+        if (name.len == 0) {
+            _ = try qwen4.config.parseConfigJson(a, cfg);
+        } else {
+            try testing.expectError(error.InvalidPleTableDir, qwen4.config.parseConfigJson(a, cfg));
+        }
+    }
+
+    try f.write("model/model.safetensors.index.json", "{\"weight_map\":{\"x\":\"../secret\"}}");
+    try testing.expectError(error.UnsafeShardName, loader.indexCheckpointDir(a, f.model_dir));
+}
+
+test "pack_fs: a shard may be a link, as in a Hugging Face snapshot" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.tmp.dir.createDirPath(io, "blobs");
+    try writeShard(f.tmp.dir, "blobs/abc");
+    try f.tmp.dir.symLink(io, "../blobs/abc", "model/model.safetensors", .{});
+
+    try testing.expect(try loader.probeSafetensorsWeights(a, f.model_dir));
+    var idx = try loader.indexCheckpointDir(a, f.model_dir);
+    defer idx.deinit();
+    var value: [4]u8 = undefined;
+    const rec = idx.get("x").?;
+    try idx.readShard(rec.shard_index, rec.file_offset, &value);
+    try testing.expectError(error.ShardReadFailed, idx.readShard(rec.shard_index, rec.file_offset + 1, &value));
+    try testing.expectError(error.ShardOpenFailed, idx.readShard(1, 0, &value));
+}
+
+test "#45: an unreadable file is refused, not treated as missing" {
+    if (geteuid() == 0) return error.SkipZigTest; // root reads everything
+    var f = try Fixture.init();
+    defer f.deinit();
+    const norm_cfg: qwen4.config.Config = .{ .norm_convention = .unknown };
+
+    // Missing files are still "missing".
+    try testing.expect(!try loader.probeSafetensorsWeights(a, f.model_dir));
+    try testing.expect(!try qwen4.gguf_weights.probeGgufWeights(a, f.model_dir));
+    try testing.expect((try qwen4.config.loadQuantConfigFromDir(a, f.model_dir)) == null);
+    try testing.expectError(error.NoSafetensorsFound, loader.indexCheckpointDir(a, f.model_dir));
+
+    try f.write("model/config.json", "{}");
+    try f.setMode("model/config.json", 0);
+    try testing.expectError(error.ConfigReadFailed, qwen4.config.loadQuantConfigFromDir(a, f.model_dir));
+
+    try writeShard(f.tmp.dir, "model/model.safetensors");
+    try f.write("model/model.safetensors.index.json", "{\"weight_map\":{\"x\":\"model.safetensors\"}}");
+    try f.setMode("model/model.safetensors.index.json", 0);
+    try testing.expectError(error.WeightsUnreadable, loader.probeSafetensorsWeights(a, f.model_dir));
+    try testing.expectError(error.IndexFileReadFailed, loader.indexCheckpointDir(a, f.model_dir));
+    try f.setMode("model/model.safetensors.index.json", 0o644);
+
+    // The norm probe reads the shard after the index was built.
+    var idx = try loader.indexCheckpointDir(a, f.model_dir);
+    defer idx.deinit();
+    const norm_name = "m.layers.0.attn_hyper_connection.hc_norm.weight";
+    try idx.tensors.put(a, norm_name, idx.get("x").?);
+    try testing.expectEqual(qwen4.config.NormConvention.delta, try qwen4.model_weights.resolveNormConvention(&idx, "m", norm_cfg));
+    try f.setMode("model/model.safetensors", 0);
+    try testing.expectError(error.ShardOpenFailed, qwen4.model_weights.resolveNormConvention(&idx, "m", norm_cfg));
+    try testing.expectError(error.ShardReadFailed, loader.indexCheckpointDir(a, f.model_dir));
+
+    try f.setMode("model", 0);
+    defer f.setMode("model", 0o755) catch {};
+    try testing.expectError(error.WeightsUnreadable, loader.probeSafetensorsWeights(a, f.model_dir));
+    try testing.expectError(error.WeightsUnreadable, qwen4.gguf_weights.probeGgufWeights(a, f.model_dir));
+}
+
+const RAW_FILE_CALLS = [_][]const u8{
+    "Dir.cwd()",
+    "openFile(",
+    "openDir(",
+    "openFileAbsolute(",
+    "openDirAbsolute(",
+    "readFileAlloc(",
+    ".access(",
+    "std.c.open",
+    "std.posix.open",
+    "std.c.fopen",
+    "@import(\"fsopen\")",
+};
+
+fn findRawFileCall(source: []const u8) ?[]const u8 {
+    for (RAW_FILE_CALLS) |call| {
+        if (std.mem.indexOf(u8, source, call) != null) return call;
+    }
+    return null;
+}
+
+test "only src/shared/pack_fs.zig opens files" {
+    try testing.expect(findRawFileCall("const f = std.Io.Dir.cwd().openFile(io, p, .{});") != null);
+    try testing.expect(findRawFileCall("var shard = try idx.openShard(0);") == null);
+
+    var src = try std.Io.Dir.cwd().openDir(io, "src", .{ .iterate = true });
+    defer src.close(io);
+    var walker = try src.walk(a);
+    defer walker.deinit();
+    var checked: usize = 0;
+    var owner_seen = false;
+    var bad: usize = 0;
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
+        const source = try src.readFileAlloc(io, entry.path, a, .limited(16 * 1024 * 1024));
+        defer a.free(source);
+        const call = findRawFileCall(source);
+        if (std.mem.eql(u8, entry.path, "shared/pack_fs.zig")) {
+            owner_seen = call != null;
+            continue;
+        }
+        checked += 1;
+        if (call) |c| {
+            std.debug.print("src/{s} uses '{s}'. Open files through src/shared/pack_fs.zig.\n", .{ entry.path, c });
+            bad += 1;
+        }
+    }
+    try testing.expect(owner_seen);
+    try testing.expect(checked > 20);
+    try testing.expectEqual(@as(usize, 0), bad);
+}

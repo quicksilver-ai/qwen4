@@ -19,6 +19,8 @@ const routes_mod = @import("routes/root.zig");
 const metal_exec = @import("metal_executor.zig");
 const rdna_exec = @import("rdna_executor.zig");
 const model_weights = @import("shared/model_weights.zig");
+const checkpoint_loader = @import("shared/checkpoint_loader.zig");
+const gguf_weights = @import("shared/gguf_weights.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const spec_tree = @import("shared/spec_tree.zig");
 
@@ -188,6 +190,10 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.UnsupportedDFlash2Geometry => withDetail(.unsupported, "qwen4 DFlash2 drafter geometry is unsupported", detail),
         error.VerifyUnsupported => withDetail(.unsupported, "qwen4 drafter configured on pack that cannot verify", detail),
         error.ConfigFileNotFound => withDetail(.failed, "config.json not found", detail),
+        error.ConfigReadFailed => withDetail(.failed, "config.json or generation_config.json exists but cannot be read", detail),
+        error.InvalidPleTableDir => withDetail(.unsupported, "config.json: ple_ngram_table.dir must be one plain folder name", detail),
+        error.WeightsUnreadable => withDetail(.failed, "the model weights exist but cannot be read", detail),
+        error.UnsafeShardName => withDetail(.unsupported, "model.safetensors.index.json names a shard outside the model folder", detail),
         error.TokenizerFileNotFound => withDetail(.failed, "tokenizer.json not found", detail),
         error.TokenizerReadFailed, error.TokenizerConfigReadFailed, error.ChatTemplateReadFailed => withDetail(.failed, "failed to read tokenizer/template metadata", detail),
         error.InvalidJson, error.InvalidOptionsJson, error.MalformedConfig, error.InvalidTokenizerJson, error.InvalidTokenizerConfigJson, error.InvalidConfigJson => withDetail(.failed, "malformed json", detail),
@@ -224,7 +230,10 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
 
     // Single-owner `planOpen` for real checkpoints (P11): query the real device profile + NAX
     // capability (B1) so `load_bytes` and `open` never disagree on servability or arena bytes.
-    if (model_dir.len > 0 and metal_exec.MetalExecutor.hasSafetensorsWeights(alloc, model_dir)) {
+    const has_weights = model_dir.len > 0 and (checkpoint_loader.probeSafetensorsWeights(alloc, model_dir) catch |err| {
+        return verdictFromOpenError(err, &refusal);
+    });
+    if (has_weights) {
         var dev_profile: ?turbonax_nax_bf16.affine_matmul.DeviceProfile = null;
         var supports_nax = true;
         if (qs.Device.initDefault()) |dev_val| {
@@ -462,7 +471,11 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
 
         fn init(self: @This(), e: *engine_mod.Engine) !?metal_exec.MetalExecutor {
             if (e.active_route == .rdna_gguf) return null;
-            if (!metal_exec.MetalExecutor.hasSafetensorsWeights(self.alloc, self.o.model_dir.slice())) return null;
+            const has_weights = checkpoint_loader.probeSafetensorsWeights(self.alloc, self.o.model_dir.slice()) catch |err| {
+                self.out_verdict.* = verdictFromOpenError(err, self.refusal);
+                return err;
+            };
+            if (!has_weights) return null;
             const ple_mut = if (e.ple_ngram) |*p| p else null;
             return metal_exec.MetalExecutor.initWithSuppressMask(
                 self.alloc,
@@ -514,9 +527,12 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         alloc.destroy(handle);
     }
 
-    if (handle.engine.active_route == .rdna_gguf and
-        rdna_exec.RdnaExecutor.hasGgufWeights(alloc, o.model_dir.slice()))
-    {
+    const has_gguf = handle.engine.active_route == .rdna_gguf and
+        (gguf_weights.probeGgufWeights(alloc, o.model_dir.slice()) catch |err| {
+            out_verdict.* = verdictFromOpenError(err, &refusal);
+            return err;
+        });
+    if (has_gguf) {
         handle.rdna_gpu = rdna_exec.RdnaExecutor.init(
             alloc,
             o.model_dir.slice(),

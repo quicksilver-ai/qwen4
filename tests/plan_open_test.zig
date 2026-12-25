@@ -56,7 +56,7 @@ fn buildSmallIndex(a: std.mem.Allocator) !struct { idx: ckpt.CheckpointIndex, cf
     const pack = try layout.build(a, SMALL_SIZE);
     var idx: ckpt.CheckpointIndex = .{
         .allocator = a,
-        .shard_paths = &.{},
+        .shard_names = &.{},
         .manifests = &.{},
         .tensors = .empty,
         .ple_shard_count = 0,
@@ -159,7 +159,7 @@ fn buildDFlash2Index(a: std.mem.Allocator, num_layers: u32, omit_key: ?[]const u
     _ = &cfg;
     var idx: ckpt.CheckpointIndex = .{
         .allocator = a,
-        .shard_paths = &.{},
+        .shard_names = &.{},
         .manifests = &.{},
         .tensors = .empty,
         .ple_shard_count = 0,
@@ -306,9 +306,13 @@ fn writeOq4eHeaderDir(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, opts: s
         }
         try entries.append(a, .{ .name = t.name, .dtype = t.dtype, .shape = t.shape });
     }
-    try dir.writeFile(io, .{ .sub_path = "config.json", .data = pack.config_json });
+    // The norm convention is given, because the header-only shard has no norm weights to read.
+    const model_type = "{\"model_type\":\"qwen4_moe\",";
+    try testing.expect(std.mem.startsWith(u8, pack.config_json, model_type));
+    const cfg_json = try std.mem.concat(a, u8, &.{ model_type, "\"norm_convention\":\"delta\",", pack.config_json[model_type.len..] });
+    try dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
     try writeHeaderOnlySafetensors(a, dir, io, "model.safetensors", entries.items);
-    return pack.config_json;
+    return cfg_json;
 }
 
 fn appendHint8Mat(a: std.mem.Allocator, entries: *std.ArrayList(HdrEntry), base: []const u8, n: u64, k: u64) !void {
@@ -326,8 +330,9 @@ fn appendHcHint8(a: std.mem.Allocator, entries: *std.ArrayList(HdrEntry), base: 
 }
 
 fn writeVerifyReadyHint4lHeaderDir(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io) ![]const u8 {
+    // The norm convention is given, because the header-only shard has no norm weights to read.
     const cfg_json =
-        \\{"model_type":"qwen4_moe","text_config":{"model_type":"qwen4_moe_text","vocab_size":512,
+        \\{"model_type":"qwen4_moe","norm_convention":"delta","text_config":{"model_type":"qwen4_moe_text","vocab_size":512,
         \\"hidden_size":2048,"num_hidden_layers":4,"num_attention_heads":16,"num_key_value_heads":2,
         \\"head_dim":256,"max_position_embeddings":32768,"full_attention_interval":4,"hc_count":4,
         \\"hc_lowrank":256,"linear_conv_kernel_dim":4,"linear_key_head_dim":128,"linear_num_key_heads":16,
@@ -469,6 +474,96 @@ test "planOpen P07: pack with PLE layers and no PLE table is refused at open pla
         error.MissingPleTable,
         exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 8192, 512, 1, 0, null, null, true, null),
     );
+}
+
+test "planOpen (#44): the PLE table that config.json names is loaded from the folder beside the model" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    _ = c_env.unsetenv("MLX_SERVE_QWEN4_NGRAM_TABLE");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "model");
+    try tmp.dir.createDirPath(io, "NGRAM-TABLE");
+    var model = try tmp.dir.openDir(io, "model", .{});
+    defer model.close(io);
+    var table = try tmp.dir.openDir(io, "NGRAM-TABLE", .{});
+    defer table.close(io);
+    const base_json = try writeOq4eHeaderDir(a, model, io, .{ .omit_ple_table = true });
+    const model_dir = try model.realPathFileAlloc(io, ".", a);
+    const cfg_json = try std.mem.concat(a, u8, &.{ "{\"ple_ngram_table\":{\"repo\":\"org/NGRAM-TABLE\",\"dir\":\"NGRAM-TABLE\"},", base_json[1..] });
+    const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+
+    const planOpen = struct {
+        fn run(dir: []const u8, c: qwen4.config.Config, r: *mw.Refusal) !u64 {
+            var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, dir, c, .oq4e, 8192, 512, 1, 0, null, null, true, r);
+            defer plan.deinit();
+            return plan.ple_arena_bytes;
+        }
+    }.run;
+    var r: mw.Refusal = .{};
+    try testing.expectError(error.MissingPleTable, planOpen(model_dir, cfg, &r)); // the folder is still empty
+
+    try writeHeaderOnlySafetensors(a, table, io, "model.safetensors", &.{
+        .{ .name = "model.layers.1.ple.ple_embedding.weight", .dtype = "U8", .shape = &.{ 1000, 76 } },
+    });
+    try testing.expect(try planOpen(model_dir, cfg, &r) >= 1000 * 76);
+
+    try table.writeFile(io, .{ .sub_path = "model.safetensors", .data = "short" });
+    r = .{};
+    try testing.expectError(error.PleTableUnreadable, planOpen(model_dir, cfg, &r));
+    try testing.expect(std.mem.indexOf(u8, r.slice(), "NGRAM-TABLE") != null);
+
+    _ = c_env.setenv("MLX_SERVE_QWEN4_NGRAM_TABLE", "/nonexistent-ple-table", 1);
+    defer _ = c_env.unsetenv("MLX_SERVE_QWEN4_NGRAM_TABLE");
+    r = .{};
+    try testing.expectError(error.PleTableUnreadable, planOpen(model_dir, cfg, &r));
+    try testing.expect(std.mem.indexOf(u8, r.slice(), "/nonexistent-ple-table") != null);
+}
+
+test "vtable (#45): weights that cannot be read refuse load_bytes and open, instead of a start without weights" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg_json = try writeVerifyReadyHint4lHeaderDir(a, tmp.dir, io);
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    // A folder in place of the file cannot be read by any user, also not by root.
+    try tmp.dir.deleteFile(io, "model.safetensors");
+    try tmp.dir.createDirPath(io, "model.safetensors");
+
+    const Host = struct {
+        fn log(_: *anyopaque, _: *const vt_mod.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy: u8 = 0;
+    const host: vt_mod.Host = .{ .ctx = @ptrCast(&dummy), .log = Host.log, .wake = Host.wake };
+    const open_args: vt_mod.Open = .{
+        .model_dir = vt_mod.Str.of(model_dir),
+        .model_type = vt_mod.Str.of("qwen4_moe"),
+        .config_json = vt_mod.Str.of(cfg_json),
+        .context = 8192,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+    const vt = vt_mod.loadVtableV3();
+    var bytes: u64 = 0;
+    const loaded = vt.load_bytes.?(&open_args, &bytes);
+    try testing.expectEqual(vt_mod.Verdict.Code.failed, loaded.code);
+    try testing.expect(std.mem.indexOf(u8, loaded.whySlice(), "cannot be read") != null);
+
+    var info: vt_mod.QsModelInfo = undefined;
+    var verdict: vt_mod.Verdict = .{};
+    try testing.expect(vt.open.?(&open_args, &info, &verdict) == null);
+    try testing.expectEqual(vt_mod.Verdict.Code.failed, verdict.code);
+    try testing.expect(std.mem.indexOf(u8, verdict.whySlice(), "cannot be read") != null);
 }
 
 test "planOpen P08 & P10: bad PLE hash override and tight memory budget refuse BEFORE any weight read" {
@@ -707,6 +802,18 @@ test "planOpen P21/P22: planOpen resolves norm_convention once and snapshots Loa
     var cfg = try qwen4.config.parseConfigJson(a, cfg_json);
     cfg.norm_convention = .unknown;
 
+    // The norm weights are missing from the shard, so the convention cannot be read (#45).
+    try testing.expectError(
+        error.ShardReadFailed,
+        exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, 0, null, null, true, null),
+    );
+    {
+        // Give the shard its full length; the hole reads as zeros, which is `delta`.
+        const shard = try model_tmp.dir.openFile(io, "model.safetensors", .{ .mode = .read_write });
+        defer shard.close(io);
+        try shard.setLength(io, 1 << 32);
+    }
+
     const prev_q2 = std.c.getenv("MLX_SERVE_QWEN4_Q2_LM_HEAD");
     defer {
         if (prev_q2) |v| _ = c_env.setenv("MLX_SERVE_QWEN4_Q2_LM_HEAD", v, 1) else _ = c_env.unsetenv("MLX_SERVE_QWEN4_Q2_LM_HEAD");
@@ -790,7 +897,7 @@ test "planOpen (#40): caller-owned stack Refusal isolates sequential and concurr
     // Second failure (`MissingModelPrefix`, no custom detail): r2 stays empty and r1 stays intact.
     var empty_idx: ckpt.CheckpointIndex = .{
         .allocator = a,
-        .shard_paths = &.{},
+        .shard_names = &.{},
         .manifests = &.{},
         .tensors = .empty,
         .ple_shard_count = 0,
