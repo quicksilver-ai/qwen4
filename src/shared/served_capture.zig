@@ -2845,8 +2845,10 @@ test "served_capture: oq4e_compact_moe captures compact MoE prefill bundles and 
     var saw_compact_dn = false;
     var saw_gather_shared = false;
     var saw_dequant_q8_g64 = false;
-    var saw_thin_sn1 = false;
-    var saw_thin_sn2_ank = false;
+    var saw_dequant_q8_g128 = false;
+    var saw_thin_sn2 = false;
+    const dq_q8_g64_fn = turbonax_nax_bf16.affine_dequant.dequant_q8_g64_bundle.fn_name_z;
+    const dq_q8_g128_fn = turbonax_nax_bf16.affine_dequant.dequant_q8_g128_bundle.fn_name_z;
     for (captured.items) |it| {
         if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_bf16_moe_prefill_route_hist")) saw_route_hist = true;
         if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_bf16_moe_prefill_route_scan_tiles")) saw_route_scan = true;
@@ -2854,9 +2856,9 @@ test "served_capture: oq4e_compact_moe captures compact MoE prefill bundles and 
         if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_bf16_moe_compact_q4_g64_gateup_swiglu")) saw_compact_gu = true;
         if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_bf16_moe_compact_q4_g64_down")) saw_compact_dn = true;
         if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_bf16_moe_gather_reduce_shared_bf16")) saw_gather_shared = true;
-        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_bf16_affine_dequant_q8_g64")) saw_dequant_q8_g64 = true;
-        if (std.mem.eql(u8, it.fn_name, "qs_mlx_gemm_thin_nax_nt_sn1_bf16")) saw_thin_sn1 = true;
-        if (std.mem.eql(u8, it.fn_name, "qs_mlx_gemm_thin_nax_nt_sn2_ank_bf16")) saw_thin_sn2_ank = true;
+        if (std.mem.eql(u8, it.fn_name, dq_q8_g64_fn)) saw_dequant_q8_g64 = true;
+        if (std.mem.eql(u8, it.fn_name, dq_q8_g128_fn)) saw_dequant_q8_g128 = true;
+        if (std.mem.eql(u8, it.fn_name, "qs_mlx_gemm_thin_nax_nt_sn2_bf16")) saw_thin_sn2 = true;
     }
     try std.testing.expect(saw_route_hist);
     try std.testing.expect(saw_route_scan);
@@ -2865,6 +2867,6 @@ test "served_capture: oq4e_compact_moe captures compact MoE prefill bundles and 
     try std.testing.expect(saw_compact_dn);
     try std.testing.expect(saw_gather_shared);
     try std.testing.expect(saw_dequant_q8_g64);
-    try std.testing.expect(saw_thin_sn1);
-    try std.testing.expect(saw_thin_sn2_ank);
+    try std.testing.expect(saw_dequant_q8_g128);
+    try std.testing.expect(saw_thin_sn2);
 }
