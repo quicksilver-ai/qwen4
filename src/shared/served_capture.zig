@@ -461,6 +461,7 @@ fn buildSyntheticWeights(
             return switch (r) {
                 .hint8 => allocHint8Linear(a, n, k),
                 .oq4e => allocQ4G64Linear(a, n, k),
+                .rdna_gguf => error.UnsupportedRoute,
             };
         }
     }.f;

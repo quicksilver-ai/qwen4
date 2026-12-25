@@ -199,48 +199,69 @@ pub fn build(b: *std.Build) void {
     // ── Single-source build-time AOT `.metallib` covering ALL served qwen4 + turbonax kernels ──
     // Reuse the exact target modules on native macOS hosts so there is zero duplicate dependency
     // graph and 100% module identity across quicksilver, turbonax, turbonax_staging, and qwen4_model.
+    // Non-macOS / cross-compiled targets (e.g. Linux RDNA `x86_64-linux-gnu`) emit the exact empty
+    // stub module without compiling macOS Metal tooling.
     const aot_enabled = precompile_metal and target.query.isNative() and target.result.os.tag == .macos;
     const capture_native = target.query.isNative() and target.result.os.tag == .macos;
-    const served_capture_mod = b.createModule(.{
-        .root_source_file = b.path("src/served_capture_entry.zig"),
-        .target = if (capture_native) target else host_target,
-        .optimize = .ReleaseFast,
-        .imports = if (capture_native) &.{
-            .{ .name = "quicksilver", .module = qs_mod },
-            .{ .name = "quickdraft", .module = quickdraft_mod },
-            .{ .name = "turbonax", .module = turbonax_mod },
-            .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
-            .{ .name = "turbonax_dense_int8", .module = turbonax_dense_int8_mod },
-            .{ .name = "turbonax_qsa", .module = turbonax_qsa_mod },
-            .{ .name = "turbonax_gdn", .module = turbonax_gdn_mod },
-            .{ .name = "turbonax_hc", .module = turbonax_hc_mod },
-            .{ .name = "turbonax_quant", .module = turbonax_quant_mod },
-            .{ .name = "turbonax_dflash2", .module = turbonax_dflash2_mod },
-            .{ .name = "turbonax_nax_bf16", .module = turbonax_nax_bf16_mod },
-            .{ .name = "qwen4_model", .module = qwen4_model_mod },
-        } else &.{},
-    });
-    const aot_metallib_exe = b.addExecutable(.{
-        .name = "qwen4-aot-metallib",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/qwen4_aot_metallib.zig"),
-            .target = if (capture_native) target else host_target,
+    const served_metallib_src: std.Build.LazyPath = if (capture_native) blk: {
+        const served_capture_mod = b.createModule(.{
+            .root_source_file = b.path("src/served_capture_entry.zig"),
+            .target = target,
             .optimize = .ReleaseFast,
-            .imports = if (capture_native) &.{
+            .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
-                .{ .name = "served_capture", .module = served_capture_mod },
-            } else &.{
-                .{ .name = "quicksilver", .module = qs_host_dep.module("quicksilver") },
+                .{ .name = "quickdraft", .module = quickdraft_mod },
+                .{ .name = "turbonax", .module = turbonax_mod },
+                .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
+                .{ .name = "turbonax_dense_int8", .module = turbonax_dense_int8_mod },
+                .{ .name = "turbonax_qsa", .module = turbonax_qsa_mod },
+                .{ .name = "turbonax_gdn", .module = turbonax_gdn_mod },
+                .{ .name = "turbonax_hc", .module = turbonax_hc_mod },
+                .{ .name = "turbonax_quant", .module = turbonax_quant_mod },
+                .{ .name = "turbonax_dflash2", .module = turbonax_dflash2_mod },
+                .{ .name = "turbonax_nax_bf16", .module = turbonax_nax_bf16_mod },
+                .{ .name = "qwen4_model", .module = qwen4_model_mod },
             },
-        }),
-    });
-    const aot_cmd = b.addRunArtifact(aot_metallib_exe);
-    aot_cmd.setName("qwen4-aot-metallib");
-    const aot_out_dir = aot_cmd.addOutputDirectoryArg("qwen4_served_metallib");
-    if (!aot_enabled) aot_cmd.addArg("--disable");
+        });
+        const aot_metallib_exe = b.addExecutable(.{
+            .name = "qwen4-aot-metallib",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tools/qwen4_aot_metallib.zig"),
+                .target = target,
+                .optimize = .ReleaseFast,
+                .imports = &.{
+                    .{ .name = "quicksilver", .module = qs_mod },
+                    .{ .name = "served_capture", .module = served_capture_mod },
+                },
+            }),
+        });
+        const aot_cmd = b.addRunArtifact(aot_metallib_exe);
+        aot_cmd.setName("qwen4-aot-metallib");
+        const aot_out_dir = aot_cmd.addOutputDirectoryArg("qwen4_served_metallib");
+        if (!aot_enabled) aot_cmd.addArg("--disable");
+        break :blk aot_out_dir.path(b, "qwen4_served_metallib.zig");
+    } else blk: {
+        const stub_wf = b.addWriteFiles();
+        break :blk stub_wf.add("qwen4_served_metallib.zig",
+            \\// SPDX-License-Identifier: Apache-2.0
+            \\pub const Entry = extern struct {
+            \\    source_sha256: [32]u8,
+            \\    lang_ver: u32,
+            \\    math_mode: i32,
+            \\};
+            \\pub const Archive = struct {
+            \\    metallib: []const u8,
+            \\    manifest: []const Entry,
+            \\};
+            \\pub const enabled: bool = false;
+            \\pub const unit_count: usize = 0;
+            \\pub const archives = [_]Archive{};
+            \\
+        );
+    };
 
     const served_metallib_mod = b.createModule(.{
-        .root_source_file = aot_out_dir.path(b, "qwen4_served_metallib.zig"),
+        .root_source_file = served_metallib_src,
         .target = target,
         .optimize = optimize,
     });

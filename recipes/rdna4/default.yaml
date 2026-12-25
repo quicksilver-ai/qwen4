@@ -1,0 +1,16 @@
+recipe:
+  schema: 2
+  description: "Qwen4 base AMD RDNA Direct-ROCr HSA serving recipe"
+
+target:
+  vendor: amd
+  os: linux
+  arch: x86_64
+  required_features: [wave32]
+
+serve:
+  context: 16384
+  max_concurrent: 1
+  engine_options:
+    route: rdna_gguf
+    prefill_chunk: 512

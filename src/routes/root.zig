@@ -8,6 +8,7 @@ pub const forward_dataflow = @import("forward_dataflow.zig");
 pub const gpu_step = @import("gpu_step.zig");
 pub const hint8 = @import("hint8/plan.zig");
 pub const oq4e = @import("oq4e/plan.zig");
+pub const rdna = @import("rdna/plan.zig");
 
 const config = @import("../config.zig");
 const route = @import("../route.zig");
@@ -21,6 +22,7 @@ pub fn validateAndSummarizeRoute(
     return switch (active) {
         .hint8 => hint8.validateAndSummarize(cfg, context_window, memory_budget_bytes),
         .oq4e => oq4e.validateAndSummarize(cfg, context_window, memory_budget_bytes),
+        .rdna_gguf => rdna.validateAndSummarize(cfg, context_window, memory_budget_bytes),
     };
 }
 
@@ -33,6 +35,7 @@ pub fn layerPlanForRoute(
     return switch (active) {
         .hint8 => hint8.layerPlan(cfg, layer_idx, is_prefill),
         .oq4e => oq4e.layerPlan(cfg, layer_idx, is_prefill),
+        .rdna_gguf => rdna.layerPlan(cfg, layer_idx, is_prefill),
     };
 }
 

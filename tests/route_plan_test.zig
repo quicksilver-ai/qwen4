@@ -140,3 +140,65 @@ test "routes/oq4e: validates oQ4e BF16 affine pack, binds BF16/sigtab/row-inv KG
     try testing.expectError(error.UnsupportedGroupSize, qwen4.routes.oq4e.validateAndSummarize(bad_gs, 16384, 0));
     try testing.expectError(error.MemoryBudgetExceeded, qwen4.routes.oq4e.validateAndSummarize(cfg, 16384, 1024));
 }
+
+test "routes/rdna: validates RDNA GGUF pack, binds Qwen4 RDNA HSACO kernels, and refuses Metal packs" {
+    var cfg = makeOq4eConfig();
+    cfg.pack_format = .rdna_gguf;
+    cfg.affine.enabled = false;
+
+    const sum = try qwen4.routes.rdna.validateAndSummarize(cfg, 16384, 0);
+    try testing.expectEqual(qwen4.route.ActiveRoute.rdna_gguf, sum.active_route);
+    try testing.expectEqual(@as(u32, 40), sum.num_layers);
+    try testing.expectEqual(@as(u32, 10), sum.full_attn_layers);
+    try testing.expectEqual(@as(u32, 30), sum.gdn_layers);
+    try testing.expect(sum.uses_int8_activations);
+    try testing.expect(!sum.uses_fwht256);
+
+    const l1_pre = qwen4.routes.rdna.layerPlan(cfg, 1, true);
+    try testing.expect(l1_pre.has_ple);
+    try testing.expectEqualStrings("pf_gemm_gdn_in_c512", l1_pre.qkv_graph);
+    try testing.expectEqualStrings("pf_gdn_scan", l1_pre.attn_or_gdn_graph);
+    try testing.expectEqualStrings("pf_gemm_moe_gu_iq4xs_c512", l1_pre.mlp_or_moe_graph);
+
+    const l3_pre = qwen4.routes.rdna.layerPlan(cfg, 3, true);
+    try testing.expectEqualStrings("pf_gemm_qsa_in_c512", l3_pre.qkv_graph);
+    try testing.expectEqualStrings("k_qsa_attn_pf", l3_pre.attn_or_gdn_graph);
+    try testing.expectEqualStrings("k_qsa_combine", l3_pre.epilogue_graph);
+
+    const l9_pre = qwen4.routes.rdna.layerPlan(cfg, 9, true);
+    try testing.expectEqualStrings("pf_gemm_moe_gu_q4k_c512", l9_pre.mlp_or_moe_graph);
+
+    // R2: format-driven binding follows actual GGUF tensor types and fails closed on unsupported types.
+    const q5k_moe = try qwen4.routes.rdna.layerPlanForFormats(cfg, 0, false, .{
+        .in_proj = .q4_0,
+        .out_proj = .q4_0,
+        .moe_gu = .q5_k,
+        .moe_dn = .q6_k,
+    });
+    try testing.expectEqualStrings("k_moe_gu_q5k_b8_sr_q8", q5k_moe.mlp_or_moe_graph);
+    try testing.expectError(error.UnsupportedTensorFormat, qwen4.routes.rdna.layerPlanForFormats(cfg, 0, true, .{
+        .in_proj = .q5_k,
+        .out_proj = .q4_0,
+        .moe_gu = .q4_k,
+        .moe_dn = .q5_k,
+    }));
+    // B1: shared-expert gate/up and down formats are checked fail-closed on BOTH MoE and dense layers.
+    try testing.expectError(error.UnsupportedTensorFormat, qwen4.routes.rdna.layerPlanForFormats(cfg, 0, true, .{
+        .shexp_dn = .q6_k,
+    }));
+    try testing.expectError(error.UnsupportedTensorFormat, qwen4.routes.rdna.layerPlanForFormats(cfg, 0, true, .{
+        .shexp_gu = .q8_0,
+    }));
+    var cfg_dense = cfg;
+    cfg_dense.num_experts = 0;
+    try testing.expectError(error.UnsupportedTensorFormat, qwen4.routes.rdna.layerPlanForFormats(cfg_dense, 0, true, .{
+        .shexp_dn = .q6_k,
+    }));
+    try testing.expect(qwen4.routes.rdna.resolveRoleKernel(.lm_head, .q6_k) == null);
+    try testing.expect(qwen4.routes.rdna.resolveRoleKernel(.gdn_ba, .bf16) == null);
+    try testing.expectEqualStrings("k_gemv_q8_b8_fast", qwen4.routes.rdna.resolveRoleKernel(.gdn_ba, .q8_0).?.decode);
+
+    try testing.expectError(error.RoutePackMismatch, qwen4.routes.rdna.validateAndSummarize(makeHint8Config(), 16384, 0));
+    try testing.expectError(error.RoutePackMismatch, qwen4.routes.rdna.validateAndSummarize(makeOq4eConfig(), 16384, 0));
+    try testing.expectError(error.MemoryBudgetExceeded, qwen4.routes.rdna.validateAndSummarize(cfg, 16384, 1024));
+}

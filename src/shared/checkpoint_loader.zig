@@ -250,5 +250,10 @@ pub fn validateLinearProjection(
                 if (w_ent.shape[0] != n_dim or w_ent.shape[1] != k_dim) return error.InvalidDimensions;
             }
         },
+        .rdna_gguf => {
+            // RDNA GGUF checkpoints store quantized blocks in GGUF container tensors (Q4_0/Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS),
+            // validated through `quickformats.GgufFile` rather than Safetensors float/affine layouts.
+            return error.WeightDtypeMismatch;
+        },
     }
 }

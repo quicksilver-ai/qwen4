@@ -19,11 +19,13 @@ pub const RequestedRoute = enum {
     auto,
     hint8,
     oq4e,
+    rdna_gguf,
 
     pub fn parse(s: []const u8) ?RequestedRoute {
         if (std.mem.eql(u8, s, "auto")) return .auto;
         if (std.mem.eql(u8, s, "hint8")) return .hint8;
         if (std.mem.eql(u8, s, "oq4e")) return .oq4e;
+        if (std.mem.eql(u8, s, "rdna_gguf")) return .rdna_gguf;
         return null;
     }
 
@@ -32,6 +34,7 @@ pub const RequestedRoute = enum {
             .auto => "auto",
             .hint8 => "hint8",
             .oq4e => "oq4e",
+            .rdna_gguf => "rdna_gguf",
         };
     }
 };
@@ -39,11 +42,13 @@ pub const RequestedRoute = enum {
 pub const ActiveRoute = enum {
     hint8,
     oq4e,
+    rdna_gguf,
 
     pub fn name(self: ActiveRoute) []const u8 {
         return switch (self) {
             .hint8 => "hint8",
             .oq4e => "oq4e",
+            .rdna_gguf => "rdna_gguf",
         };
     }
 };
@@ -51,6 +56,7 @@ pub const ActiveRoute = enum {
 pub const PackFormat = enum {
     hint8,
     oq4e,
+    rdna_gguf,
     unknown,
 };
 
@@ -158,11 +164,15 @@ pub fn resolveRoute(requested: RequestedRoute, pack: PackFormat) ResolveError!Ac
     return switch (pack) {
         .hint8 => switch (requested) {
             .auto, .hint8 => .hint8,
-            .oq4e => error.RoutePackMismatch,
+            .oq4e, .rdna_gguf => error.RoutePackMismatch,
         },
         .oq4e => switch (requested) {
             .auto, .oq4e => .oq4e,
-            .hint8 => error.RoutePackMismatch,
+            .hint8, .rdna_gguf => error.RoutePackMismatch,
+        },
+        .rdna_gguf => switch (requested) {
+            .auto, .rdna_gguf => .rdna_gguf,
+            .hint8, .oq4e => error.RoutePackMismatch,
         },
         .unknown => error.UnsupportedPackFormat,
     };
@@ -173,10 +183,17 @@ pub fn mismatchReason(requested: RequestedRoute, pack: PackFormat) []const u8 {
     return switch (pack) {
         .hint8 => switch (requested) {
             .oq4e => "qwen4: route=oq4e refused HINT8/HINT4L pack (use route=hint8 or route=auto)",
+            .rdna_gguf => "qwen4: route=rdna_gguf refused HINT8/HINT4L pack (requires GGUF pack)",
             else => "qwen4: unexpected route resolution error",
         },
         .oq4e => switch (requested) {
             .hint8 => "qwen4: route=hint8 refused non-HINT8 affine/BF16 pack (use route=oq4e or route=auto)",
+            .rdna_gguf => "qwen4: route=rdna_gguf refused MLX affine/BF16 pack (requires GGUF pack)",
+            else => "qwen4: unexpected route resolution error",
+        },
+        .rdna_gguf => switch (requested) {
+            .hint8 => "qwen4: route=hint8 refused RDNA GGUF pack (use route=rdna_gguf or route=auto)",
+            .oq4e => "qwen4: route=oq4e refused RDNA GGUF pack (use route=rdna_gguf or route=auto)",
             else => "qwen4: unexpected route resolution error",
         },
         .unknown => "qwen4: pack has neither HINT8/HINT4L nor supported affine/BF16 Qwen4 markers",

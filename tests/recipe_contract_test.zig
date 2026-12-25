@@ -33,6 +33,18 @@ const RECIPE_SPECS = [_]struct {
     .{ .stem = "apple10-m5-ultra-512@oq4e", .path = "recipes/metal/apple10-m5-ultra-512@oq4e.yaml", .parent = "apple10@oq4e", .expected_route = "oq4e", .expected_prefill_chunk = 18432 },
 };
 
+const RDNA_RECIPE_SPECS = [_]struct {
+    stem: []const u8,
+    path: []const u8,
+    parent: ?[]const u8,
+    expected_route: ?[]const u8,
+    expected_prefill_chunk: ?u32,
+}{
+    .{ .stem = "default", .path = "recipes/rdna4/default.yaml", .parent = null, .expected_route = "rdna_gguf", .expected_prefill_chunk = 512 },
+    .{ .stem = "gfx1151-strix-halo", .path = "recipes/rdna4/gfx1151-strix-halo.yaml", .parent = "default", .expected_route = "rdna_gguf", .expected_prefill_chunk = 512 },
+    .{ .stem = "gfx1201-r9700", .path = "recipes/rdna4/gfx1201-r9700.yaml", .parent = "default", .expected_route = "rdna_gguf", .expected_prefill_chunk = 512 },
+};
+
 const FORBIDDEN_TOKENS = [_][]const u8{
     "math_order",
     "min_memory_gb",
@@ -60,12 +72,22 @@ fn validateRecipeBytes(
         var needle_buf: [128]u8 = undefined;
         const needle = std.fmt.bufPrint(&needle_buf, "extends: {s}", .{par}) catch unreachable;
         if (std.mem.indexOf(u8, bytes, needle) == null) return error.MissingExpectedParent;
-        // Every child of default must repeat apple/macos/arm64 predicates.
-        if (std.mem.indexOf(u8, bytes, "vendor: apple") == null or
-            std.mem.indexOf(u8, bytes, "os: macos") == null or
-            std.mem.indexOf(u8, bytes, "arch: arm64") == null)
-        {
-            return error.ChildViolatesParent;
+        // Every child of a Metal parent repeats apple/macos/arm64; every child of an RDNA parent repeats amd/linux/x86_64/wave32.
+        const is_rdna = std.mem.indexOf(u8, bytes, "vendor: amd") != null;
+        if (is_rdna) {
+            if (std.mem.indexOf(u8, bytes, "os: linux") == null or
+                std.mem.indexOf(u8, bytes, "arch: x86_64") == null or
+                std.mem.indexOf(u8, bytes, "wave32") == null)
+            {
+                return error.ChildViolatesParent;
+            }
+        } else {
+            if (std.mem.indexOf(u8, bytes, "vendor: apple") == null or
+                std.mem.indexOf(u8, bytes, "os: macos") == null or
+                std.mem.indexOf(u8, bytes, "arch: arm64") == null)
+            {
+                return error.ChildViolatesParent;
+            }
         }
         // Every child of apple10 (or apple10@*) must repeat gpu_family: apple10 and required NAX features.
         if (std.mem.startsWith(u8, par, "apple10")) {
@@ -139,6 +161,16 @@ test "recipe_contract: all three M5 Ultra 512 recipes agree dynamically on prefi
     try testing.expectEqual(base_chunk, oq4e_chunk);
 }
 
+test "recipe_contract: all 3 AMD RDNA schema-2 recipes pass inheritance, feature, and route checks" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+    for (RDNA_RECIPE_SPECS) |spec| {
+        const bytes = try cwd.readFileAlloc(io, spec.path, testing.allocator, .limited(64 * 1024));
+        defer testing.allocator.free(bytes);
+        try validateRecipeBytes(bytes, spec.parent, spec.expected_route, spec.expected_prefill_chunk);
+    }
+}
+
 test "recipe_contract: red-first mutants reject math_order, min_memory_gb, and missing parent predicates" {
     const mut_math =
         \\recipe:
@@ -189,8 +221,8 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
     var set = try qd.recipes.loadRecipes(testing.allocator, io, &.{"recipes"}, "serve", &conflict);
     defer set.deinit(testing.allocator);
 
-    // Exact 7 Metal recipes sealed with zero skipped entries and zero conflicts.
-    try testing.expectEqual(@as(usize, 7), set.recipes.len);
+    // Exact 10 recipes (7 Metal + 3 RDNA4) sealed with zero skipped entries and zero conflicts.
+    try testing.expectEqual(@as(usize, 10), set.recipes.len);
     try testing.expectEqual(@as(usize, 0), set.skipped.len);
 
     // 1. M5 Ultra 512 GiB (apple10 + metal4 + nax_int8 + nax_bf16 + simdgroup_matrix):
@@ -299,5 +331,53 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
             error.AttestedFeatureNotObserved,
             qd.recipes.selectChain(testing.allocator, &set, &m3_max, "metal", "metal/apple10@hint8", null, &diag),
         );
+    }
+
+    // 3. AMD Strix Halo (gfx1151, RDNA 3.5, 128 GiB unified, Linux x86_64):
+    //    default chain resolves to `rdna4/default -> rdna4/gfx1151-strix-halo`.
+    var strix_halo = try qd.testProfile(testing.allocator, .{
+        .vendor = qd.Vendor.amd,
+        .os = qd.Os.linux,
+        .arch = qd.Arch.x86_64,
+        .gpu_family = "gfx1151",
+        .vram_gb = 128,
+        .total_memory_bytes = @as(u64, 128) * 1024 * 1024 * 1024,
+        .unified_memory = true,
+        .endpoints = &[_][]const u8{"rdna4"},
+        .features = &[_][]const u8{ "rdna35", "wmma_bf16", "wmma_int8", "wave32" },
+    }, .host);
+    defer strix_halo.deinit(testing.allocator);
+
+    {
+        var diag: qd.recipes.SelectDiagnostic = .{};
+        var sel = try qd.recipes.selectChain(testing.allocator, &set, &strix_halo, "rdna4", null, null, &diag);
+        defer sel.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 2), sel.chain.len);
+        try testing.expectEqualStrings("rdna4/default", set.recipes[sel.chain[0]].name);
+        try testing.expectEqualStrings("rdna4/gfx1151-strix-halo", set.recipes[sel.chain[1]].name);
+    }
+
+    // 4. AMD Radeon R9700 (gfx1201, RDNA 4, 32 GiB discrete, Linux x86_64):
+    //    default chain resolves to `rdna4/default -> rdna4/gfx1201-r9700`.
+    var r9700 = try qd.testProfile(testing.allocator, .{
+        .vendor = qd.Vendor.amd,
+        .os = qd.Os.linux,
+        .arch = qd.Arch.x86_64,
+        .gpu_family = "gfx1201",
+        .vram_gb = 32,
+        .total_memory_bytes = @as(u64, 32) * 1024 * 1024 * 1024,
+        .unified_memory = false,
+        .endpoints = &[_][]const u8{"rdna4"},
+        .features = &[_][]const u8{ "rdna4", "wmma_bf16", "wmma_int8", "wave32" },
+    }, .host);
+    defer r9700.deinit(testing.allocator);
+
+    {
+        var diag: qd.recipes.SelectDiagnostic = .{};
+        var sel = try qd.recipes.selectChain(testing.allocator, &set, &r9700, "rdna4", null, null, &diag);
+        defer sel.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 2), sel.chain.len);
+        try testing.expectEqualStrings("rdna4/default", set.recipes[sel.chain[0]].name);
+        try testing.expectEqualStrings("rdna4/gfx1201-r9700", set.recipes[sel.chain[1]].name);
     }
 }
