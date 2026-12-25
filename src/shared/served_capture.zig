@@ -961,10 +961,10 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .ple_format = .hint4xl_g16_m8,
             .ple_k4 = true,
             .ple_emb_dim = 1024,
-            // Include M=4672 (>4608 S1 inline cap) and M=7232 (>7168 S2 inline cap) alongside
-            // 512..4096 so BOTH inline 4-bit Stage-1/Stage-2 AND unpacked INT8 Stage-1/Stage-2
-            // (`DET5 BM=64`) are AOT-captured into `qwen4_served.metallib` (`rt_jit == 0`).
-            .ms = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16, 32, 62, 64, 65, 512, 1024, 2048, 4096, 4672, 7232 },
+            // Include M=5184 (>5120 S1 inline cap) and M=7232 (>7168 S2 inline cap) alongside
+            // 512..2048 (`ko32_f2`) and 4096 (`ko64_f1`) so BOTH inline 4-bit Stage-1/Stage-2 AND
+            // unpacked INT8 Stage-1/Stage-2 (`DET5 BM=64`) are AOT-captured into `qwen4_served.metallib` (`rt_jit == 0`).
+            .ms = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16, 32, 62, 64, 65, 512, 1024, 2048, 4096, 5184, 7232 },
             .kv_positions = hint8_kv_positions,
         },
         // Served PLE K=4/D=3 with emb=2048 AND deferred_write=false (`ple_on_l0=true` -> captures L753 + 10240x2048):
@@ -2293,26 +2293,29 @@ pub fn warmServedPipelines(
     return state.warm_count;
 }
 
-test "served_capture: captures both inline 4-bit (512..4096) and unpacked INT8 (>4096) Coop Stage-1 & Stage-2 kernels" {
+test "served_capture: captures both inline 4-bit (ko32_f2 <=2048, ko64_f1 <=5120) and unpacked INT8 (>5120) Coop Stage-1 & Stage-2 kernels" {
     if (comptime builtin.os.tag != .macos) return;
     const alloc = std.testing.allocator;
     var captured = try collectServedKernels(alloc);
     defer freeCaptured(alloc, &captured);
-    var saw_s1_inline_h4l = false;
+    var saw_s1_inline_ko32 = false;
+    var saw_s1_inline_ko64 = false;
     var saw_s1_direct_i8 = false;
     var saw_s2_inline_bm32 = false;
     var saw_s2_inline_bm64 = false;
     var saw_s2_direct_bm32 = false;
     var saw_s2_direct_bm64 = false;
     for (captured.items) |it| {
-        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_moe_coop_stage1_direct_b256_hint4l_bf16")) saw_s1_inline_h4l = true;
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_moe_coop_stage1_hint4l_ko32_f2_b256_bf16")) saw_s1_inline_ko32 = true;
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_moe_coop_stage1_hint4l_ko64_f1_b256_bf16")) saw_s1_inline_ko64 = true;
         if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_moe_coop_stage1_direct_b256_bf16")) saw_s1_direct_i8 = true;
         if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm32")) saw_s2_inline_bm32 = true;
         if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_moe_coop_stage2_det5_rc_b256_hint4l_bm64")) saw_s2_inline_bm64 = true;
         if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_moe_coop_stage2_det5_rc_b256_bm32")) saw_s2_direct_bm32 = true;
         if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_moe_coop_stage2_det5_rc_b256_bm64")) saw_s2_direct_bm64 = true;
     }
-    try std.testing.expect(saw_s1_inline_h4l);
+    try std.testing.expect(saw_s1_inline_ko32);
+    try std.testing.expect(saw_s1_inline_ko64);
     try std.testing.expect(saw_s1_direct_i8);
     try std.testing.expect(saw_s2_inline_bm32);
     try std.testing.expect(saw_s2_inline_bm64);
