@@ -9512,8 +9512,8 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
         try std.testing.expect(std.mem.indexOf(u8, ov.whySlice(), "oq4e") != null);
     }
 
-    // V03/V04 refuse-on-open check for DFlash2 on oQ4e: configuring draft_model pointing at an
-    // existing DFlash2 directory MUST refuse to open with VerifyUnsupported.
+    // A valid draft_model on oQ4e, which cannot verify drafts: the pack opens without DFlash2, the
+    // startup line says why, and the logits are those of run 0 (compared with stock MLX below).
     {
         const io = std.Io.Threaded.global_single_threaded.io();
         const dir = ".zig-cache/test-qwen4-oq4e-real-layout-refuse-df2";
@@ -9542,14 +9542,39 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
             .max_concurrent = 1,
             .memory_budget = 16 * 1024 * 1024 * 1024,
             .settings_json = .{},
-            .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":8192,\"draft_model\":\"../test-qwen4-oq4e-real-layout-dummy-df2\"}"),
+            .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":2048,\"draft_model\":\"../test-qwen4-oq4e-real-layout-dummy-df2\"}"),
             .host = &host,
         };
         var info: qwen4.vtable.QsModelInfo = .{};
         var ov: qwen4.vtable.Verdict = .{};
-        try std.testing.expect(vt.open.?(&open_req, &info, &ov) == null);
-        try std.testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, ov.code);
-        try std.testing.expect(std.mem.indexOf(u8, ov.whySlice(), "oq4e") != null);
+        const handle = vt.open.?(&open_req, &info, &ov) orelse {
+            std.debug.print("[oq4e-real-layout] open with draft_model failed: {s}\n", .{ov.whySlice()});
+            return error.TestUnexpectedResult;
+        };
+        defer vt.close.?(handle);
+        try std.testing.expect(ov.isOk());
+        try std.testing.expectEqual(@as(u32, 0), info.max_draft_tokens);
+        try std.testing.expect(std.mem.indexOf(u8, info.startupSlice(), "drafter=none (dflash2: ") != null);
+
+        const li = 2;
+        const len = LENS[li];
+        var prompt: [len]u32 = undefined;
+        for (&prompt, 0..) |*p, i| p.* = @intCast(splitmix64(i) % VOCAB);
+        const toks = qwen4.vtable.Span(u32).of(&prompt);
+        var slot: u64 = 99;
+        var cached: u32 = 99;
+        const hint: qwen4.vtable.CacheHint = .{};
+        try std.testing.expect(vt.alloc_slot.?(handle, 1, toks, &hint, &slot, &cached).isOk());
+        defer vt.free_slot.?(handle, slot, 0, 0);
+        var got: [VOCAB]f32 = undefined;
+        var got_len: usize = 0;
+        try std.testing.expect(vt.prefill.?(handle, slot, toks, 0, true, &got, VOCAB, &got_len).isOk());
+        try std.testing.expectEqual(@as(usize, VOCAB), got_len);
+        try std.testing.expectEqualSlices(u8, std.mem.asBytes(&logits[li * 3]), std.mem.asBytes(&got));
+        const slots = [_]u64{slot};
+        const next = [_]u32{77};
+        try std.testing.expect(vt.decode_step.?(handle, qwen4.vtable.Span(u64).of(&slots), qwen4.vtable.Span(u32).of(&next), &got, VOCAB, &got_len).isOk());
+        try std.testing.expectEqualSlices(u8, std.mem.asBytes(&logits[li * 3 + 1]), std.mem.asBytes(&got));
     }
 
     const Diff = struct {
