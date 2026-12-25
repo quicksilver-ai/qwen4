@@ -10870,6 +10870,7 @@ test "qwen4 #19 GPU E2E wiring: vtable/qs_engine_v1/MetalExecutor.initWithSuppre
             2 * 1024 * 1024 * 1024,
             null,
             host_mask,
+            null,
         );
         defer exec.deinit();
 

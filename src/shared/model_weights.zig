@@ -354,11 +354,32 @@ pub const LoadModelError = mw.LoadTensorError || wval.ValidationError || config.
     OutOfMemory,
 };
 
+/// Caller-owned stack buffer for load/plan refusal diagnostics (`#40`).
+/// Each load or plan call owns its own `Refusal` on the stack — zero thread-local or shared state.
+pub const Refusal = struct {
+    buf: [320]u8 = undefined,
+    len: usize = 0,
+
+    pub fn slice(self: *const Refusal) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    pub fn setFmt(self: *Refusal, comptime fmt: []const u8, args: anytype) void {
+        const text = std.fmt.bufPrint(&self.buf, fmt, args) catch &self.buf;
+        self.len = text.len;
+    }
+
+    pub fn setOpt(opt: ?*Refusal, comptime fmt: []const u8, args: anytype) void {
+        if (opt) |r| r.setFmt(fmt, args);
+    }
+};
+
 /// Options resolved once in `planOpen` and passed identically to plan and load (P21, P22).
 pub const LoadOptions = struct {
     lm_head_q2_enabled: ?bool = null,
     mtp_q4_enabled: ?bool = null,
     norm_convention_override: ?config.NormConvention = null,
+    refusal: ?*Refusal = null,
 };
 
 /// Resolves `.unknown` norm convention from `layers.0.attn_hyper_connection.hc_norm.weight`
@@ -429,6 +450,7 @@ pub fn validatePleHashOverride(
     layer_base: []const u8,
     ngram_size: u32,
     n_heads: u32,
+    refusal_out: ?*Refusal,
 ) LoadModelError!void {
     const fields = .{
         .{ ".ple.ple_embedding.layer_multipliers", @as(u64, ngram_size) },
@@ -440,7 +462,7 @@ pub fn validatePleHashOverride(
         const key = std.fmt.bufPrint(&kb, "{s}{s}", .{ layer_base, f[0] }) catch return error.InvalidPleHashOverride;
         if (idx.get(key)) |rec| {
             if (!std.mem.eql(u8, rec.entry.dtype, "I64") or rec.entry.byteLen() < f[1] * 8) {
-                setRefusalFmt("{s}: invalid PLE hash override header (dtype={s} bytes={d}, expected I64 >= {d} bytes)", .{
+                Refusal.setOpt(refusal_out, "{s}: invalid PLE hash override header (dtype={s} bytes={d}, expected I64 >= {d} bytes)", .{
                     key,
                     rec.entry.dtype,
                     rec.entry.byteLen(),
@@ -682,19 +704,38 @@ fn scaleLinearInplace(lin: LinearTensor, factor: f32) void {
 ///   allocation, computing the exact byte-for-byte `qs.Arena` offset using `qs.Arena.ARENA_ALIGN`.
 /// - `.load` streams tensors and derived weights into the real `qs.Arena`.
 /// Because sizing and allocation share ONE code path, `weights_arena` can never under-allocate.
-pub const WeightSink = union(enum) {
-    load: *qs.Arena,
-    plan: struct {
-        offset: u64 = 0,
-        tensor_count: u32 = 0,
+pub const WeightSink = struct {
+    mode: union(enum) {
+        load: *qs.Arena,
+        plan: struct {
+            offset: u64 = 0,
+            tensor_count: u32 = 0,
+        },
     },
+    refusal: ?*Refusal = null,
+
+    pub fn forPlan(refusal_out: ?*Refusal) WeightSink {
+        return .{ .mode = .{ .plan = .{} }, .refusal = refusal_out };
+    }
+
+    pub fn forLoad(arena: *qs.Arena, refusal_out: ?*Refusal) WeightSink {
+        return .{ .mode = .{ .load = arena }, .refusal = refusal_out };
+    }
 
     pub fn isPlan(self: *const WeightSink) bool {
-        return self.* == .plan;
+        return self.mode == .plan;
+    }
+
+    pub fn planOffset(self: *const WeightSink) u64 {
+        return self.mode.plan.offset;
+    }
+
+    pub fn setRefusalFmt(self: *const WeightSink, comptime fmt: []const u8, args: anytype) void {
+        Refusal.setOpt(self.refusal, fmt, args);
     }
 
     pub fn allocTensor(self: *WeightSink, dims: []const i32, dtype: qs.DType) qs.Error!qs.Tensor {
-        switch (self.*) {
+        switch (self.mode) {
             .load => |arena| return arena.allocTensor(dims, dtype),
             .plan => |*p| {
                 const t = try qs.Tensor.initContiguous(null, 0, null, dims, dtype);
@@ -707,7 +748,7 @@ pub const WeightSink = union(enum) {
     }
 
     pub fn loadTensor(self: *WeightSink, idx: *const ckpt.CheckpointIndex, name: []const u8) mw.LoadTensorError!qs.Tensor {
-        switch (self.*) {
+        switch (self.mode) {
             .load => |arena| return mw.loadTensor(arena, idx, name),
             .plan => |*p| {
                 const rec = idx.get(name) orelse return error.TensorNotFound;
@@ -730,7 +771,7 @@ pub const WeightSink = union(enum) {
     }
 
     pub fn loadTensorInto(self: *WeightSink, dst: qs.Tensor, idx: *const ckpt.CheckpointIndex, name: []const u8) mw.LoadTensorError!void {
-        switch (self.*) {
+        switch (self.mode) {
             .load => return mw.loadTensorInto(dst, idx, name),
             .plan => {
                 const rec = idx.get(name) orelse return error.TensorNotFound;
@@ -746,7 +787,7 @@ pub const WeightSink = union(enum) {
     }
 
     pub fn loadWrappedPleTableAny(self: *WeightSink, idx: *const ckpt.CheckpointIndex, layer_base: []const u8) mw.LoadTensorError!?mw.WrappedPleResult {
-        switch (self.*) {
+        switch (self.mode) {
             .load => |arena| return mw.loadWrappedPleTableAny(arena, idx, layer_base),
             .plan => |*p| {
                 const res = try mw.planWrappedPleTableAny(idx, layer_base) orelse return null;
@@ -996,7 +1037,7 @@ pub fn loadLinearTensorWithQuant(
     }
 
     const w = sink.loadTensor(idx, w_name) catch |err| {
-        setRefusalFmt("{s}: failed loading linear weight ({s})", .{ w_name, @errorName(err) });
+        sink.setRefusalFmt("{s}: failed loading linear weight ({s})", .{ w_name, @errorName(err) });
         if (!sink.isPlan()) std.log.err("qwen4: failed loading linear weight {s}: {s}", .{ w_name, @errorName(err) });
         return err;
     };
@@ -1007,7 +1048,7 @@ pub fn loadLinearTensorWithQuant(
         if (active_route != .hint8) return error.UnsupportedRouteWeightDtype;
         const s_name = std.fmt.bufPrint(&sb, "{s}.scales", .{base}) catch return error.MissingRequiredWeight;
         var s = sink.loadTensor(idx, s_name) catch |err| {
-            setRefusalFmt("{s}: failed loading hint8 scales ({s})", .{ s_name, @errorName(err) });
+            sink.setRefusalFmt("{s}: failed loading hint8 scales ({s})", .{ s_name, @errorName(err) });
             if (!sink.isPlan()) std.log.err("qwen4: failed loading hint8 scales {s}: {s}", .{ s_name, @errorName(err) });
             return err;
         };
@@ -1039,7 +1080,7 @@ pub fn loadLinearTensorWithQuant(
     var w_bf = w;
     coerceF16ToBf16InPlace(&w_bf);
     if (w_bf.dtype != .bfloat16) {
-        setRefusalFmt("{s}: unsupported plain linear dtype {s} (expected BF16 or F16)", .{ w_name, @tagName(w.dtype) });
+        sink.setRefusalFmt("{s}: unsupported plain linear dtype {s} (expected BF16 or F16)", .{ w_name, @tagName(w.dtype) });
         return error.UnsupportedSafetensorsDType;
     }
     return .{ .bf16 = w_bf };
@@ -1250,7 +1291,7 @@ fn loadNormBf16WithOptF32(
         bytes_out.* += dst.nbytes();
         return .{ .bf16 = dst, .f32_scale = f32_opt };
     } else if (raw.dtype != .bfloat16) {
-        setRefusalFmt("{s}: unsupported norm dtype {s} (expected BF16, F16, or F32)", .{ name, @tagName(raw.dtype) });
+        sink.setRefusalFmt("{s}: unsupported norm dtype {s} (expected BF16, F16, or F32)", .{ name, @tagName(raw.dtype) });
         return error.UnsupportedSafetensorsDType;
     }
     if (delta) applyDeltaPlusOneInplace(raw);
@@ -1280,7 +1321,7 @@ fn loadFloat32Vec(
     bytes_out.* += raw.nbytes();
     if (raw.dtype == .float32) return raw;
     if (raw.dtype != .bfloat16 and raw.dtype != .float16) {
-        setRefusalFmt("{s}: unsupported f32 vector dtype {s} (expected F32, BF16, or F16)", .{ name, @tagName(raw.dtype) });
+        sink.setRefusalFmt("{s}: unsupported f32 vector dtype {s} (expected F32, BF16, or F16)", .{ name, @tagName(raw.dtype) });
         return error.UnsupportedSafetensorsDType;
     }
     const dst = try sink.allocTensor(raw.shape[0..raw.ndim], .float32);
@@ -1329,7 +1370,7 @@ fn loadConv1d2dBf16(
         bytes_out.* += dst.nbytes();
         return dst;
     } else if (raw.dtype != .bfloat16) {
-        setRefusalFmt("{s}: unsupported conv1d dtype {s} (expected BF16, F16, or F32)", .{ name, @tagName(raw.dtype) });
+        sink.setRefusalFmt("{s}: unsupported conv1d dtype {s} (expected BF16, F16, or F32)", .{ name, @tagName(raw.dtype) });
         return error.UnsupportedSafetensorsDType;
     }
     var squeezed = try qs.Tensor.initContiguous(raw.mtlBuf(), raw.byteOffset(), raw.hostPtr(), &dims2, .bfloat16);
@@ -2393,10 +2434,10 @@ pub fn planWeightsArenaBytesWithQuant(
     active_route: route.ActiveRoute,
     quant_map: ?*const config.QuantMap,
 ) LoadModelError!u64 {
-    var sink: WeightSink = .{ .plan = .{} };
+    var sink = WeightSink.forPlan(null);
     var planned = try loadModelWeightsWithSink(allocator, &sink, idx, cfg, active_route, quant_map, .{});
     planned.deinit();
-    return sink.plan.offset;
+    return sink.planOffset();
 }
 
 /// What the engine will ask of the loaded matrices.
@@ -2416,7 +2457,7 @@ pub const PlannedWeights = struct {
 };
 
 /// `planWeightsArenaBytesWithQuant` that also refuses, before any weight byte is read, a pack with a
-/// matrix no kernel can run (`error.UnsupportedLinearLayout`; `refusal()` names the tensor).
+/// matrix no kernel can run (`error.UnsupportedLinearLayout`; `refusal_out` names the tensor).
 pub fn planServableWeights(
     allocator: Allocator,
     idx: *const ckpt.CheckpointIndex,
@@ -2424,8 +2465,9 @@ pub fn planServableWeights(
     active_route: route.ActiveRoute,
     quant_map: ?*const config.QuantMap,
     limits: ServeLimits,
+    refusal_out: ?*Refusal,
 ) LoadModelError!u64 {
-    return planServableWeightsWithOptions(allocator, idx, cfg, active_route, quant_map, limits, .{});
+    return planServableWeightsWithOptions(allocator, idx, cfg, active_route, quant_map, limits, .{ .refusal = refusal_out });
 }
 
 pub fn planServableWeightsWithOptions(
@@ -2454,34 +2496,17 @@ pub fn planServableWeightsDetailed(
     limits: ServeLimits,
     opts: LoadOptions,
 ) LoadModelError!PlannedWeights {
-    var sink: WeightSink = .{ .plan = .{} };
+    var sink = WeightSink.forPlan(opts.refusal);
     var planned = try loadModelWeightsWithSink(allocator, &sink, idx, cfg, active_route, quant_map, opts);
     errdefer planned.deinit();
-    try checkServable(&planned, cfg, limits);
+    try checkServable(&planned, cfg, limits, opts.refusal);
     return .{
-        .planned_bytes = sink.plan.offset,
+        .planned_bytes = sink.planOffset(),
         .weights = planned,
     };
 }
 
-threadlocal var refusal_buf: [320]u8 = undefined;
-threadlocal var refusal_len: usize = 0;
-
-/// Text of this thread's last load/verify refusal (e.g. `UnsupportedLinearLayout`, `VerifyUnsupported`).
-pub fn refusal() []const u8 {
-    return refusal_buf[0..refusal_len];
-}
-
-pub fn clearRefusal() void {
-    refusal_len = 0;
-}
-
-pub fn setRefusalFmt(comptime fmt: []const u8, args: anytype) void {
-    const text = std.fmt.bufPrint(&refusal_buf, fmt, args) catch &refusal_buf;
-    refusal_len = text.len;
-}
-
-fn refuse(base: []const u8, suffix: []const u8, lt: LinearTensor, comptime why: []const u8, args: anytype) LoadModelError {
+fn refuse(refusal_out: ?*Refusal, base: []const u8, suffix: []const u8, lt: LinearTensor, comptime why: []const u8, args: anytype) LoadModelError {
     const w: qs.Tensor = switch (lt) {
         .bf16 => |t| t,
         .hint8 => |h8| h8.w_q,
@@ -2494,8 +2519,7 @@ fn refuse(base: []const u8, suffix: []const u8, lt: LinearTensor, comptime why: 
         .q4_g64 => .{ 4, 64 },
         .affine => |af| .{ af.bits, af.group_size },
     };
-    const text = std.fmt.bufPrint(&refusal_buf, "{s}{s}: {s} bits={d} group_size={d} shape=[{d},{d}]: " ++ why, .{ base, suffix, @tagName(lt), bits, group, w.shape[0], linearInCols(lt) } ++ args) catch &refusal_buf;
-    refusal_len = text.len;
+    Refusal.setOpt(refusal_out, "{s}{s}: {s} bits={d} group_size={d} shape=[{d},{d}]: " ++ why, .{ base, suffix, @tagName(lt), bits, group, w.shape[0], linearInCols(lt) } ++ args);
     return error.UnsupportedLinearLayout;
 }
 
@@ -2569,6 +2593,7 @@ const ServeCheck = struct {
     rows: u32,
     hc: u32,
     splitk_floats: i32,
+    refusal: ?*Refusal = null,
     /// Shapes already accepted: a pack repeats about 15 of them over 40 layers.
     seen: [64][5]u32 = undefined,
     seen_len: usize = 0,
@@ -2589,11 +2614,11 @@ const ServeCheck = struct {
     fn checkLinear(self: *ServeCheck, base: []const u8, site: LinearSite, lt: LinearTensor) LoadModelError!void {
         switch (site.use) {
             .router => {
-                if (lt != .bf16) return refuse(base, site.suffix, lt, "the router kernels read bf16 only", .{});
-                if (self.active_route == .oq4e and lt.bf16.shape[0] > 256) return refuse(base, site.suffix, lt, "the routing kernel takes up to 256 experts", .{});
+                if (lt != .bf16) return refuse(self.refusal, base, site.suffix, lt, "the router kernels read bf16 only", .{});
+                if (self.active_route == .oq4e and lt.bf16.shape[0] > 256) return refuse(self.refusal, base, site.suffix, lt, "the routing kernel takes up to 256 experts", .{});
             },
             .shared_gate => if (lt == .hint8 or (lt != .bf16 and self.active_route != .oq4e))
-                return refuse(base, site.suffix, lt, "no gate kernel on route {s}", .{@tagName(self.active_route)}),
+                return refuse(self.refusal, base, site.suffix, lt, "no gate kernel on route {s}", .{@tagName(self.active_route)}),
             .dense, .per_stream => {},
         }
         const af = switch (lt) {
@@ -2606,7 +2631,7 @@ const ServeCheck = struct {
         const key: [5]u32 = .{ af.bits, af.group_size, n, linearInCols(lt), rows };
         for (self.seen[0..self.seen_len]) |s| if (std.mem.eql(u32, &s, &key)) return;
         if (linear_dispatch.firstUnservedRows(self.profile, af.bits, af.group_size, n, linearInCols(lt), rows, self.splitk_floats)) |m| {
-            return refuse(base, site.suffix, lt, "no kernel for {d} rows", .{m});
+            return refuse(self.refusal, base, site.suffix, lt, "no kernel for {d} rows", .{m});
         }
         if (self.seen_len < self.seen.len) {
             self.seen[self.seen_len] = key;
@@ -2615,7 +2640,7 @@ const ServeCheck = struct {
     }
 };
 
-fn checkServable(w: *const LoadedQwen4Weights, cfg: config.Config, limits: ServeLimits) LoadModelError!void {
+fn checkServable(w: *const LoadedQwen4Weights, cfg: config.Config, limits: ServeLimits, refusal_out: ?*Refusal) LoadModelError!void {
     var nb: [320]u8 = undefined;
     var lb: [256]u8 = undefined;
     const hc = @max(cfg.hc_count, 1);
@@ -2625,6 +2650,7 @@ fn checkServable(w: *const LoadedQwen4Weights, cfg: config.Config, limits: Serve
         .rows = limits.max_rows,
         .hc = hc,
         .splitk_floats = linear_dispatch.TRUNK_SPLITK_FLOATS,
+        .refusal = refusal_out,
     };
     try trunk.checkBlock(LoadedQwen4Weights, w, "");
     try trunk.checkBlock(HcTensorBlock, &w.final_mixer, try joinName(&nb, w.prefix, ".hyper_connection_mixer"));
@@ -2711,7 +2737,7 @@ pub fn loadModelWeightsWithOptions(
     quant_map: ?*const config.QuantMap,
     opts: LoadOptions,
 ) LoadModelError!LoadedQwen4Weights {
-    var sink: WeightSink = .{ .load = arena };
+    var sink = WeightSink.forLoad(arena, opts.refusal);
     return loadModelWeightsWithSink(allocator, &sink, idx, cfg, active_route, quant_map, opts);
 }
 
@@ -2741,7 +2767,7 @@ fn loadEmbedTokens(
     const w_rec = idx.get(w_name) orelse return error.TensorNotFound;
     if (w_rec.entry.ndim != 2) return error.InvalidDimensions;
     if (vocab_size > 0 and w_rec.entry.shape[0] < @as(u64, vocab_size)) {
-        setRefusalFmt("{s}: expected rows >= vocab_size={d}, got shape=[{d},{d}]", .{
+        sink.setRefusalFmt("{s}: expected rows >= vocab_size={d}, got shape=[{d},{d}]", .{
             w_name,
             vocab_size,
             w_rec.entry.shape[0],
@@ -2752,7 +2778,7 @@ fn loadEmbedTokens(
 
     if (!std.mem.eql(u8, w_rec.entry.dtype, "U32")) {
         if (w_rec.entry.shape[1] != @as(u64, hidden_size)) {
-            setRefusalFmt("{s}: expected shape=[{d},{d}], got [{d},{d}]", .{
+            sink.setRefusalFmt("{s}: expected shape=[{d},{d}], got [{d},{d}]", .{
                 w_name,
                 vocab_size,
                 hidden_size,
@@ -2764,7 +2790,7 @@ fn loadEmbedTokens(
         var emb = try sink.loadTensor(idx, w_name);
         coerceF16ToBf16InPlace(&emb);
         if (emb.dtype != .bfloat16) {
-            setRefusalFmt("{s}: unsupported embed_tokens dtype {s} (expected BF16, F16, or U32)", .{ w_name, @tagName(emb.dtype) });
+            sink.setRefusalFmt("{s}: unsupported embed_tokens dtype {s} (expected BF16, F16, or U32)", .{ w_name, @tagName(emb.dtype) });
             return error.UnsupportedSafetensorsDType;
         }
         count_out.* += 1;
@@ -2958,7 +2984,7 @@ fn loadModelWeightsWithSink(
     const prefix = probeModelPrefix(idx) orelse return error.MissingModelPrefix;
     if (!cfg.has_ple) {
         if (findAnyPleTensor(idx, prefix)) |ple_key| {
-            setRefusalFmt("checkpoint contains PLE tensor {s} but config.json has no ple_layer_ids", .{ple_key});
+            sink.setRefusalFmt("checkpoint contains PLE tensor {s} but config.json has no ple_layer_ids", .{ple_key});
             return error.UnexpectedPleTensors;
         }
     }
@@ -3225,8 +3251,8 @@ fn loadModelWeightsWithSink(
 /// Applies checkpoint PLE hash table overrides (`layer_multipliers`, `ngram_heads_offsets`,
 /// `ngram_heads_vocab_sizes`) if present in the SafeTensors index.
 /// Missing override keys are allowed; present keys with wrong dtype/size or I/O errors fail closed.
-pub fn maybeOverridePleHash(idx: *const ckpt.CheckpointIndex, layer_base: []const u8, hash: *ple_hash.NgramHash) LoadModelError!void {
-    try validatePleHashOverride(idx, layer_base, hash.ngram_size, hash.n_heads);
+pub fn maybeOverridePleHash(idx: *const ckpt.CheckpointIndex, layer_base: []const u8, hash: *ple_hash.NgramHash, refusal_out: ?*Refusal) LoadModelError!void {
+    try validatePleHashOverride(idx, layer_base, hash.ngram_size, hash.n_heads, refusal_out);
     const io = std.Io.Threaded.global_single_threaded.io();
     const cwd = std.Io.Dir.cwd();
     const fields = .{

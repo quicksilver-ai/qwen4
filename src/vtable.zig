@@ -64,8 +64,8 @@ pub fn debugModelWeights(model: *anyopaque) ?*const model_weights.LoadedQwen4Wei
     return if (h.gpu) |*g| &g.weights else null;
 }
 
-fn verdictFromOpenError(err: anyerror) Verdict {
-    const detail = model_weights.refusal();
+fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Verdict {
+    const detail = refusal.slice();
     const withDetail = struct {
         fn make(code: Verdict.Code, fallback: []const u8, d: []const u8) Verdict {
             return Verdict.named(code, if (d.len > 0) d else fallback);
@@ -106,16 +106,16 @@ fn cProbe(_: Str, config_json: Str, out: *Verdict) callconv(.c) bool {
 }
 
 fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
-    model_weights.clearRefusal();
+    var refusal: model_weights.Refusal = .{};
     const alloc = std.heap.page_allocator;
     const cfg = config_mod.parseConfigJson(alloc, o.config_json.slice()) catch |err| {
-        return verdictFromOpenError(err);
+        return verdictFromOpenError(err, &refusal);
     };
     const opts = route_mod.parseOptionsJson(alloc, o.options_json.slice()) catch |err| {
-        return verdictFromOpenError(err);
+        return verdictFromOpenError(err, &refusal);
     };
     const active = route_mod.resolveRoute(opts.route, cfg.pack_format) catch |err| {
-        return verdictFromOpenError(err);
+        return verdictFromOpenError(err, &refusal);
     };
     const ctx_win: u32 = if (o.context > 0) o.context else 32768;
     const conc: u32 = if (o.max_concurrent > 0) o.max_concurrent else 1;
@@ -145,8 +145,9 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
             null,
             dev_profile,
             supports_nax,
+            &refusal,
         ) catch |err| {
-            return verdictFromOpenError(err);
+            return verdictFromOpenError(err, &refusal);
         };
         defer plan.deinit();
         bytes.* = plan.total_gpu_bytes;
@@ -156,7 +157,7 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
     // Config-only mock directory (no SafeTensors files): compute state + scratch via the same
     // `SlotStateSpec` and `BufferPlan` owners without a separate formula.
     const summary = routes_mod.validateAndSummarizeRoute(active, cfg, ctx_win, 0) catch |err| {
-        return verdictFromOpenError(err);
+        return verdictFromOpenError(err, &refusal);
     };
     const gdn_hv: u32 = @max(cfg.num_attention_heads * 2, 4);
     const gdn_hk: u32 = @max(gdn_hv / 2, 2);
@@ -193,7 +194,7 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
         .hidden_size = cfg.hidden_size,
     };
     const state_bytes = std.mem.alignForward(u64, metal_exec.planStateArenaBytes(alloc, state_spec) catch |err| {
-        return verdictFromOpenError(err);
+        return verdictFromOpenError(err, &refusal);
     }, 4096);
     const scratch_bytes = routes_mod.forward_dataflow.computeExecutorScratchBytes(
         cfg,
@@ -215,9 +216,9 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
 }
 
 fn cContextFor(o: *const Open, out: *u32) callconv(.c) Verdict {
-    model_weights.clearRefusal();
+    const empty_refusal: model_weights.Refusal = .{};
     const cfg = config_mod.parseConfigJson(std.heap.page_allocator, o.config_json.slice()) catch |err| {
-        return verdictFromOpenError(err);
+        return verdictFromOpenError(err, &empty_refusal);
     };
     const max_pos: u32 = if (cfg.max_position_embeddings > 0) cfg.max_position_embeddings else 32768;
     const req: u32 = if (o.context > 0) o.context else 32768;
@@ -316,7 +317,7 @@ fn cOpen(o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) callconv
 }
 
 fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *QsModelInfo, out_verdict: *Verdict) !*Handle {
-    model_weights.clearRefusal();
+    var refusal: model_weights.Refusal = .{};
     if (std.mem.trim(u8, o.settings_json.slice(), " \t\r\n").len > 0) {
         out_verdict.* = Verdict.refuse(.unsupported, "qwen4: reserved settings_json must be empty");
         return error.UnsupportedSettings;
@@ -334,7 +335,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
             std.fmt.bufPrint(&msg_buf, "qwen4 options_json error: {s}", .{@errorName(err)}) catch "qwen4 invalid options_json";
         const log_msg = LogMsg.from(2, msg);
         o.host.log(o.host.ctx, &log_msg);
-        out_verdict.* = verdictFromOpenError(err);
+        out_verdict.* = verdictFromOpenError(err, &refusal);
         return err;
     };
 
@@ -349,7 +350,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         const msg = std.fmt.bufPrint(&msg_buf, "qwen4 openFromDir failed: {s}", .{@errorName(err)}) catch "qwen4 openFromDir failed";
         const log_msg = LogMsg.from(2, msg);
         o.host.log(o.host.ctx, &log_msg);
-        out_verdict.* = verdictFromOpenError(err);
+        out_verdict.* = verdictFromOpenError(err, &refusal);
         return err;
     };
 
@@ -357,6 +358,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         alloc: std.mem.Allocator,
         o: *const Open,
         out_verdict: *Verdict,
+        refusal: *model_weights.Refusal,
 
         fn init(self: @This(), e: *engine_mod.Engine) !?metal_exec.MetalExecutor {
             if (e.active_route == .rdna_gguf) return null;
@@ -373,10 +375,11 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
                 self.o.memory_budget,
                 ple_mut,
                 e.suppress_mask,
+                self.refusal,
             ) catch |err| switch (err) {
                 error.MetalNaxUnavailable => null,
                 else => {
-                    const v = verdictFromOpenError(err);
+                    const v = verdictFromOpenError(err, self.refusal);
                     const why = v.whySlice();
                     var msg_buf: [512]u8 = undefined;
                     const msg = std.fmt.bufPrint(&msg_buf, "qwen4 MetalExecutor.init failed (ctx={d} chunk={d}): {s}", .{ e.context_window, e.prefill_chunk, why }) catch "qwen4 MetalExecutor.init failed";
@@ -396,7 +399,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         Handle,
         alloc,
         eng,
-        GpuInitCtx{ .alloc = alloc, .o = o, .out_verdict = out_verdict },
+        GpuInitCtx{ .alloc = alloc, .o = o, .out_verdict = out_verdict, .refusal = &refusal },
         makeRealHandle,
     ) catch |err| {
         if (err == error.OutOfMemory) {
@@ -1469,10 +1472,8 @@ test "vtable: [verify-ready] V07 verify_step refuses 0/8/63 drafts, no drafter, 
     }
 }
 
-test "vtable (#35): cContextFor clears stale threadlocal refusal from prior failed load" {
+test "vtable (#40): cContextFor and cLoadBytes own stack refusal with no cross-call leak" {
     const testing = std.testing;
-    model_weights.setRefusalFmt("stale prior model load failure", .{});
-    defer model_weights.clearRefusal();
 
     const DummyHost = struct {
         fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
@@ -1480,7 +1481,27 @@ test "vtable (#35): cContextFor clears stale threadlocal refusal from prior fail
     };
     var dummy_ctx: u8 = 0;
     const host: Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = DummyHost.log, .wake = DummyHost.wake };
-    const bad_open: Open = .{
+    const vt = loadVtableV3();
+
+    // 1. First failure: unknown option key via cLoadBytes.
+    const bad_opt_open: Open = .{
+        .model_dir = Str.of("/tmp/none"),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = Str.of("{\"model_type\":\"qwen4_moe\",\"text_config\":{\"vocab_size\":64,\"hidden_size\":64,\"num_hidden_layers\":2,\"num_attention_heads\":2,\"num_key_value_heads\":1,\"head_dim\":32}}"),
+        .context = 512,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = Str.of("{\"bogus\":1}"),
+        .host = &host,
+    };
+    var out_bytes: u64 = 0;
+    const v1 = vt.load_bytes.?(&bad_opt_open, &out_bytes);
+    try testing.expect(!v1.isOk());
+    try testing.expect(std.mem.indexOf(u8, v1.whySlice(), "unknown key") != null);
+
+    // 2. Second failure: malformed JSON via cContextFor — must report its own reason, never v1's.
+    const bad_json_open: Open = .{
         .model_dir = Str.of("/tmp/none"),
         .model_type = Str.of("qwen4_moe"),
         .config_json = Str.of("{bad json"),
@@ -1492,8 +1513,8 @@ test "vtable (#35): cContextFor clears stale threadlocal refusal from prior fail
         .host = &host,
     };
     var out_ctx: u32 = 0;
-    const vt = loadVtableV3();
-    const v = vt.context_for.?(&bad_open, &out_ctx);
-    try testing.expect(!v.isOk());
-    try testing.expect(std.mem.indexOf(u8, v.whySlice(), "stale prior model load failure") == null);
+    const v2 = vt.context_for.?(&bad_json_open, &out_ctx);
+    try testing.expect(!v2.isOk());
+    try testing.expect(std.mem.indexOf(u8, v2.whySlice(), "malformed json") != null);
+    try testing.expect(std.mem.indexOf(u8, v2.whySlice(), "unknown key") == null);
 }
