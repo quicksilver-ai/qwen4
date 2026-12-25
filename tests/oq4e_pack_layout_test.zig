@@ -14,7 +14,7 @@ const M5_MAX: mw.ServeLimits = .{ .profile = .{ .arch_size = 's', .gpu_cores = 4
 const Change = struct { base: []const u8, bits: u64, group: u64 };
 
 /// Runs the loader's plan pass on the pack, with one matrix stored in another format if asked.
-fn planPack(limits: mw.ServeLimits, change: ?Change) !u64 {
+fn planPack(limits: mw.ServeLimits, change: ?Change, refusal_out: ?*mw.Refusal) !u64 {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -65,7 +65,7 @@ fn planPack(limits: mw.ServeLimits, change: ?Change) !u64 {
     const cfg = try qwen4.config.parseConfigJson(a, config_json);
     var qm = try qwen4.config.parseQuantConfig(testing.allocator, config_json);
     defer qm.deinit();
-    return mw.planServableWeights(testing.allocator, &idx, cfg, .oq4e, &qm, limits);
+    return mw.planServableWeights(testing.allocator, &idx, cfg, .oq4e, &qm, limits, refusal_out);
 }
 
 fn put(idx: *qwen4.checkpoint_loader.CheckpointIndex, a: std.mem.Allocator, name: []const u8, dtype: []const u8, shape: [8]u64, ndim: usize) !void {
@@ -86,20 +86,23 @@ test "oq4e pack layout: 2927 tensors, and every matrix is served at 1..18432 row
     defer arena.deinit();
     // 3260 in the pack; the other 333 are the vision tower.
     try testing.expectEqual(@as(usize, 2927), (try layout.build(arena.allocator(), .{})).tensors.len);
-    _ = try planPack(M5_ULTRA, null);
-    _ = try planPack(M5_MAX, null);
+    _ = try planPack(M5_ULTRA, null, null);
+    _ = try planPack(M5_MAX, null, null);
 }
 
 test "oq4e pack layout: a matrix without a kernel is refused at load with name, format and shape" {
     const gate = "language_model.model.layers.7.mlp.shared_expert_gate";
-    try testing.expectError(error.UnsupportedLinearLayout, planPack(M5_ULTRA, .{ .base = gate, .bits = 4, .group = 32 }));
-    try testing.expectEqualStrings(gate ++ ": affine bits=4 group_size=32 shape=[1,2048]: no kernel for 2 rows", mw.refusal());
+    var r_gate: mw.Refusal = .{};
+    try testing.expectError(error.UnsupportedLinearLayout, planPack(M5_ULTRA, .{ .base = gate, .bits = 4, .group = 32 }, &r_gate));
+    try testing.expectEqualStrings(gate ++ ": affine bits=4 group_size=32 shape=[1,2048]: no kernel for 2 rows", r_gate.slice());
 
     const router = "language_model.model.layers.0.mlp.gate";
-    try testing.expectError(error.UnsupportedLinearLayout, planPack(M5_ULTRA, .{ .base = router, .bits = 8, .group = 64 }));
-    try testing.expectEqualStrings(router ++ ": affine bits=8 group_size=64 shape=[256,2048]: the router kernels read bf16 only", mw.refusal());
+    var r_router: mw.Refusal = .{};
+    try testing.expectError(error.UnsupportedLinearLayout, planPack(M5_ULTRA, .{ .base = router, .bits = 8, .group = 64 }, &r_router));
+    try testing.expectEqualStrings(router ++ ": affine bits=8 group_size=64 shape=[256,2048]: the router kernels read bf16 only", r_router.slice());
 
     const mtp = "mtp.fc_hidden";
-    try testing.expectError(error.UnsupportedLinearLayout, planPack(M5_MAX, .{ .base = mtp, .bits = 4, .group = 32 }));
-    try testing.expect(std.mem.startsWith(u8, mw.refusal(), mtp ++ ": affine bits=4 group_size=32"));
+    var r_mtp: mw.Refusal = .{};
+    try testing.expectError(error.UnsupportedLinearLayout, planPack(M5_MAX, .{ .base = mtp, .bits = 4, .group = 32 }, &r_mtp));
+    try testing.expect(std.mem.startsWith(u8, r_mtp.slice(), mtp ++ ": affine bits=4 group_size=32"));
 }

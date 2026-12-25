@@ -113,11 +113,11 @@ test "model_weights: maybeOverridePleHash allows absent keys and fails closed on
 
     var nh = try qwen4.ple_hash.NgramHash.init(248320, 3, 4, 1000, 512, 42, 0, 151645);
     // Absent layer prefix succeeds cleanly (no-op)
-    try qwen4.model_weights.maybeOverridePleHash(&idx_bad_dt, "model.layers.9", &nh);
+    try qwen4.model_weights.maybeOverridePleHash(&idx_bad_dt, "model.layers.9", &nh, null);
     // Present key with wrong dtype fails closed
     try testing.expectError(
         error.InvalidPleHashOverride,
-        qwen4.model_weights.maybeOverridePleHash(&idx_bad_dt, "model.layers.2", &nh),
+        qwen4.model_weights.maybeOverridePleHash(&idx_bad_dt, "model.layers.2", &nh, null),
     );
 
     // 2. Truncated shard payload for I64 override must return PleHashReadFailed
@@ -134,7 +134,7 @@ test "model_weights: maybeOverridePleHash allows absent keys and fails closed on
     defer idx_trunc.deinit();
     try testing.expectError(
         error.PleHashReadFailed,
-        qwen4.model_weights.maybeOverridePleHash(&idx_trunc, "model.layers.2", &nh),
+        qwen4.model_weights.maybeOverridePleHash(&idx_trunc, "model.layers.2", &nh, null),
     );
 }
 
@@ -209,7 +209,7 @@ test "model_weights: pack-driven quant reader loads Q4/Q6/Q8 affine formats and 
     var idx = try loader.indexCheckpointDir(testing.allocator, dir_path);
     defer idx.deinit();
 
-    var sink: qwen4.model_weights.WeightSink = .{ .plan = .{} };
+    var sink = qwen4.model_weights.WeightSink.forPlan(null);
     var count: u32 = 0;
     var bytes: u64 = 0;
 
