@@ -608,6 +608,18 @@ pub fn build(b: *std.Build) void {
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_decode_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_gdn_attn_lm_test, .{}).step);
 
+    const gdn_prep_parity_test = b.addTest(.{
+        .name = "qwen4-gpu-gdn-prep-parity-test",
+        .root_module = gpu_parity_test.root_module,
+        .filters = &.{ "gdn_prep_ple_nan", "GDN s62_m62", "PleGateSigCore 0-ULP" },
+    });
+    const gpu_gdn_prep_compile_step = b.step("gpu-gdn-prep-compile", "Compile focused GDN prep + PLE gate GPU parity test binary");
+    gpu_gdn_prep_compile_step.dependOn(&b.addInstallArtifact(gdn_prep_parity_test, .{}).step);
+    const gpu_gdn_prep_parity_step = b.step("gpu-gdn-prep-parity", "Run focused GDN prep + PLE gate GPU parity tests");
+    const run_gdn_prep_parity = b.addRunArtifact(gdn_prep_parity_test);
+    run_gdn_prep_parity.setCwd(b.path("."));
+    gpu_gdn_prep_parity_step.dependOn(&run_gdn_prep_parity.step);
+
     // ── Standalone Paired ABBA Microbenchmark: QsaPoolKPrepCore vs 6-op chain ─
     const pool_k_bench_exe = b.addExecutable(.{
         .name = "qwen4-pool-k-prep-bench",
