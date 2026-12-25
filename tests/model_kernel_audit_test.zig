@@ -84,3 +84,42 @@ test "qwen4_model: red-first mutant catches stub core omitting Binding::" {
     ;
     try testing.expectError(error.StubHookCoreDetected, auditCoresInSource(stub));
 }
+
+fn checkLicensePackaging(zon_bytes: []const u8, notice_bytes: []const u8, mlx_bytes: []const u8) !void {
+    for ([_][]const u8{ "\"LICENSE\"", "\"NOTICE\"", "\"THIRD-PARTY-MLX.txt\"" }) |entry| {
+        if (std.mem.indexOf(u8, zon_bytes, entry) == null) return error.MissingZonLicensePath;
+    }
+    if (std.mem.indexOf(u8, notice_bytes, "Apple Inc.") == null or
+        std.mem.indexOf(u8, notice_bytes, "THIRD-PARTY-MLX.txt") == null)
+    {
+        return error.MissingNoticeMlxAttribution;
+    }
+    if (std.mem.indexOf(u8, mlx_bytes, "Apple Inc.") == null or
+        std.mem.indexOf(u8, mlx_bytes, "Permission is hereby granted, free of charge") == null)
+    {
+        return error.InvalidThirdPartyMlxLicense;
+    }
+}
+
+test "qwen4: ships LICENSE, NOTICE, and THIRD-PARTY-MLX.txt in build.zig.zon" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+    const zon = try cwd.readFileAlloc(io, "build.zig.zon", testing.allocator, .limited(256 * 1024));
+    defer testing.allocator.free(zon);
+    const notice = try cwd.readFileAlloc(io, "NOTICE", testing.allocator, .limited(256 * 1024));
+    defer testing.allocator.free(notice);
+    const mlx_txt = try cwd.readFileAlloc(io, "THIRD-PARTY-MLX.txt", testing.allocator, .limited(256 * 1024));
+    defer testing.allocator.free(mlx_txt);
+    const lic = try cwd.readFileAlloc(io, "LICENSE", testing.allocator, .limited(256 * 1024));
+    defer testing.allocator.free(lic);
+    try testing.expect(lic.len > 0);
+
+    try checkLicensePackaging(zon, notice, mlx_txt);
+
+    // Red-first mutant: dropping THIRD-PARTY-MLX.txt from build.zig.zon fails closed.
+    try testing.expectError(error.MissingZonLicensePath, checkLicensePackaging(
+        ".{ .paths = .{ \"LICENSE\", \"NOTICE\" } }",
+        notice,
+        mlx_txt,
+    ));
+}
