@@ -186,17 +186,28 @@ pub const Qwen4EngineRuntime = struct {
     }
 
     fn submit(self: *Qwen4EngineRuntime, id: u64, r: *const Request, sink: Sink) Verdict {
-        if (r.grammar != null and !self.caps.grammar) return Verdict.refuse(.unsupported, "Caps.grammar is not declared");
-        if (r.think != null and !self.caps.think_budget) return Verdict.refuse(.unsupported, "Caps.think_budget is not declared");
-        if (r.tool_gate != null and !self.caps.tool_gate) return Verdict.refuse(.unsupported, "Caps.tool_gate is not declared");
-        if (r.logprobs > 0 and !self.caps.logprobs) return Verdict.refuse(.unsupported, "Caps.logprobs is not declared");
-        if (r.prompt_logprobs and !self.caps.prompt_logprobs) return Verdict.refuse(.unsupported, "Caps.prompt_logprobs is not declared");
+        const sv = r.sampling.validate();
+        if (!sv.isOk()) return sv;
+
+        if (r.prompt.len > 0 and r.prompt.ptr == null) return Verdict.refuse(.unsupported, "prompt has non-zero len with null ptr");
+        if (r.eos.len > 0 and r.eos.ptr == null) return Verdict.refuse(.unsupported, "eos has non-zero len with null ptr");
+        if (r.media.len > 0 and r.media.ptr == null) return Verdict.refuse(.unsupported, "media has non-zero len with null ptr");
         if (r.media.len > 0) return Verdict.refuse(.unsupported, "multimodal media is not declared");
-        if (r.sampling.logit_bias.len > 0 and !self.caps.logit_bias) return Verdict.refuse(.unsupported, "Caps.logit_bias is not declared");
+        if (r.options_json.len > 0 and r.options_json.ptr == null) return Verdict.refuse(.unsupported, "options_json has non-zero len with null ptr");
+        if (r.options_json.len > 0) {
+            const opts_trim = std.mem.trim(u8, r.options_json.slice(), " \t\r\n");
+            if (opts_trim.len > 0 and !std.mem.eql(u8, opts_trim, "{}")) {
+                return Verdict.refuse(.unsupported, "per-request options_json is not supported");
+            }
+        }
+        if (engine_abi.refusal(self.caps, engine_abi.needs(r))) |v| return v;
 
         const p_slice = r.prompt.slice();
         if (p_slice.len == 0) return Verdict.refuse(.unsupported, "empty prompt is not supported");
-        if (p_slice.len > self.model_info.context_window) return Verdict.refuse(.too_large, "prompt exceeds context_window");
+        if (p_slice.len >= self.model_info.context_window) return Verdict.refuse(.too_large, "prompt exceeds or fills context_window");
+        if (@as(u64, p_slice.len) + @as(u64, r.max_tokens) > @as(u64, self.model_info.context_window)) {
+            return Verdict.refuse(.too_large, "prompt + max_tokens exceeds context_window");
+        }
 
         const req = self.allocator.create(QueuedReq) catch return Verdict.refuse(.failed, "out of memory");
         const prompt_dup = self.allocator.dupe(u32, p_slice) catch {
@@ -530,6 +541,9 @@ pub const Qwen4EngineRuntime = struct {
         }
 
         const inv_t: f32 = 1.0 / sampling.temperature;
+        if (!std.math.isFinite(inv_t)) {
+            return .{ .greedy = best_i };
+        }
         const has_top_k = sampling.top_k > 0 and sampling.top_k < n;
         const has_top_p = sampling.top_p > 0.0 and sampling.top_p < 1.0;
         const has_min_p = sampling.min_p > 0.0 and sampling.min_p < 1.0;
@@ -700,6 +714,9 @@ pub const Qwen4EngineRuntime = struct {
         }
 
         const inv_t: f32 = 1.0 / sampling.temperature;
+        if (!std.math.isFinite(inv_t)) {
+            return .{ .greedy = best_i };
+        }
         const has_top_p = sampling.top_p > 0.0 and sampling.top_p < 1.0;
         const has_min_p = sampling.min_p > 0.0 and sampling.min_p < 1.0;
         const min_scaled: f64 = if (has_min_p) @max(-40.0, @log(@as(f64, sampling.min_p))) else -40.0;
@@ -1082,6 +1099,62 @@ pub const Qwen4EngineRuntime = struct {
         return dist.sampleResidual(&.{}, 1.0, rng.random().float(f64));
     }
 
+    /// Remaining tokens that may still be generated without exceeding either `max_tokens` or
+    /// `context_window` (`kv_pos` is the number of tokens already committed in the KV cache).
+    pub fn stepTokenBudget(emitted: u32, max_tokens: u32, kv_pos: u32, context_window: u32) u32 {
+        return @min(max_tokens -| emitted, context_window -| kv_pos);
+    }
+
+    /// Maximum draft tokens for the next speculative round so `kv_pos + 1 + d_lim <= context_window`
+    /// and `emitted + 1 + d_lim <= max_tokens`.
+    pub fn nextSpecDraftLimit(emitted: u32, max_tokens: u32, kv_pos: u32, context_window: u32, max_draft: u32) u32 {
+        const rem = stepTokenBudget(emitted, max_tokens, kv_pos, context_window);
+        if (rem <= 1) return 0;
+        return @min(max_draft, @min(spec_decode.MAX_DRAFT_TOKENS, rem - 1));
+    }
+
+    const SpecFallbackOutcome = union(enum) {
+        continued: u32,
+        stopped: Reason,
+        failed: Verdict,
+    };
+
+    /// Single-owner `n_draft == 0` fallback: runs one plain `decodeStepSlice`, keeps both
+    /// `kv_pos` and `qd_sess` synchronized, and emits the resulting token (or stops on EOS/sink).
+    fn runSpecPlainFallback(
+        self: *Qwen4EngineRuntime,
+        req: *const QueuedReq,
+        slot: u32,
+        qd_sess: *spec_decode.QuickDraftSession,
+        cur_root: u32,
+        eos_tokens: []const u32,
+        rem: u32,
+        rng: *std.Random.DefaultPrng,
+        stats: *Stats,
+        kv_pos: *u32,
+        emitted: *u32,
+    ) SpecFallbackOutcome {
+        stats.rounds += 1;
+        var d_logits: ?[]const f32 = null;
+        const dv = vtable_mod.decodeStepSlice(self.model_handle, slot, cur_root, &d_logits);
+        if (!dv.isOk()) return .{ .failed = dv };
+        kv_pos.* += 1;
+        const t1 = self.sampleNextToken(d_logits, req.sampling, rng);
+        _ = qd_sess.advancePlainStep(cur_root, t1, eos_tokens, rem) catch {
+            return .{ .failed = Verdict.refuse(.failed, "quickdraft advancePlainStep failed") };
+        };
+        if (self.shouldStopBeforeEmit(req, t1)) {
+            return .{ .stopped = .stop };
+        }
+        const ta1 = [_]u32{t1};
+        const act = emitTokens(req.sink, req.id, &ta1, &.{});
+        emitted.* += 1;
+        if (act == .stop) {
+            return .{ .stopped = .stop };
+        }
+        return .{ .continued = t1 };
+    }
+
     fn runOneRequest(self: *Qwen4EngineRuntime, req: *QueuedReq) void {
         var stats: Stats = .{};
         if (req.cancelled.load(.acquire)) {
@@ -1183,6 +1256,8 @@ pub const Qwen4EngineRuntime = struct {
         var next_tok = self.sampleNextToken(cur_logits, req.sampling, &rng);
         var top_buf: [MAX_TOP_LOGPROBS]Bias = undefined;
         var emitted: u32 = 0;
+        const ctx_win: u32 = self.model_info.context_window;
+        var kv_pos: u32 = @intCast(req.prompt.len);
         var finish_reason: Reason = .length;
         const t_dec0 = nowNs();
 
@@ -1294,9 +1369,13 @@ pub const Qwen4EngineRuntime = struct {
                             finish_reason = .cancelled;
                             break;
                         }
-                        const rem = req.max_tokens - emitted;
+                        const rem = stepTokenBudget(emitted, req.max_tokens, kv_pos, ctx_win);
+                        if (rem == 0) {
+                            finish_reason = .length;
+                            break;
+                        }
                         if (rem <= 1) {
-                            // Final single token: plain decode_step (never draft past max_tokens).
+                            // Final single token: plain decode_step (never draft past max_tokens or context_window).
                             stats.rounds += 1;
                             var d_logits: ?[]const f32 = null;
                             const dv = vtable_mod.decodeStepSlice(self.model_handle, slot, cur_root, &d_logits);
@@ -1304,6 +1383,7 @@ pub const Qwen4EngineRuntime = struct {
                                 emitFinished(req.sink, req.id, .failed, &stats, dv);
                                 return;
                             }
+                            kv_pos += 1;
                             const last_t = self.sampleNextToken(d_logits, req.sampling, &rng);
                             if (self.shouldStopBeforeEmit(req, last_t)) {
                                 finish_reason = .stop;
@@ -1318,7 +1398,7 @@ pub const Qwen4EngineRuntime = struct {
                         }
 
                         // Drafter-agnostic speculative round (`2..MAX_VERIFY_TOKENS` rows) coordinated by `quickdraft`.
-                        const d_lim: u32 = @min(self.internal_max_draft_tokens, @min(spec_decode.MAX_DRAFT_TOKENS, rem - 1));
+                        const d_lim: u32 = nextSpecDraftLimit(emitted, req.max_tokens, kv_pos, ctx_win, self.internal_max_draft_tokens);
                         var draft_buf: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0);
                         var target_argmax: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
                         var n_draft: u32 = 0;
@@ -1355,27 +1435,20 @@ pub const Qwen4EngineRuntime = struct {
                             has_cur_tree = true;
                             n_draft = @intCast(cur_tree.len -| 1);
                             if (n_draft == 0) {
-                                stats.rounds += 1;
-                                var d_logits: ?[]const f32 = null;
-                                const dv = vtable_mod.decodeStepSlice(self.model_handle, slot, cur_root, &d_logits);
-                                if (!dv.isOk()) {
-                                    emitFinished(req.sink, req.id, .failed, &stats, dv);
-                                    return;
+                                switch (self.runSpecPlainFallback(req, slot, qd_sess, cur_root, eos_all[0..n_eos], rem, &rng, &stats, &kv_pos, &emitted)) {
+                                    .continued => |t1| {
+                                        cur_root = t1;
+                                        continue;
+                                    },
+                                    .stopped => |r_stop| {
+                                        finish_reason = r_stop;
+                                        break;
+                                    },
+                                    .failed => |fv| {
+                                        emitFinished(req.sink, req.id, .failed, &stats, fv);
+                                        return;
+                                    },
                                 }
-                                const t1 = self.sampleNextToken(d_logits, req.sampling, &rng);
-                                if (self.shouldStopBeforeEmit(req, t1)) {
-                                    finish_reason = .stop;
-                                    break;
-                                }
-                                const ta1 = [_]u32{t1};
-                                const act = emitTokens(req.sink, req.id, &ta1, &.{});
-                                emitted += 1;
-                                cur_root = t1;
-                                if (act == .stop) {
-                                    finish_reason = .stop;
-                                    break;
-                                }
-                                continue;
                             }
                             for (0..@min(@as(usize, n_draft), draft_buf.len)) |di| {
                                 draft_buf[di] = cur_tree.tokens[1 + di];
@@ -1437,27 +1510,20 @@ pub const Qwen4EngineRuntime = struct {
                                 return;
                             }
                             if (n_draft == 0) {
-                                stats.rounds += 1;
-                                var d_logits: ?[]const f32 = null;
-                                const dv = vtable_mod.decodeStepSlice(self.model_handle, slot, cur_root, &d_logits);
-                                if (!dv.isOk()) {
-                                    emitFinished(req.sink, req.id, .failed, &stats, dv);
-                                    return;
+                                switch (self.runSpecPlainFallback(req, slot, qd_sess, cur_root, eos_all[0..n_eos], rem, &rng, &stats, &kv_pos, &emitted)) {
+                                    .continued => |t1| {
+                                        cur_root = t1;
+                                        continue;
+                                    },
+                                    .stopped => |r_stop| {
+                                        finish_reason = r_stop;
+                                        break;
+                                    },
+                                    .failed => |fv| {
+                                        emitFinished(req.sink, req.id, .failed, &stats, fv);
+                                        return;
+                                    },
                                 }
-                                const t1 = self.sampleNextToken(d_logits, req.sampling, &rng);
-                                if (self.shouldStopBeforeEmit(req, t1)) {
-                                    finish_reason = .stop;
-                                    break;
-                                }
-                                const ta1 = [_]u32{t1};
-                                const act = emitTokens(req.sink, req.id, &ta1, &.{});
-                                emitted += 1;
-                                cur_root = t1;
-                                if (act == .stop) {
-                                    finish_reason = .stop;
-                                    break;
-                                }
-                                continue;
                             }
                             packed_round = qd_sess.packLinearRound(cur_root, draft_buf[0..n_draft]) catch {
                                 emitFinished(req.sink, req.id, .failed, &stats, Verdict.refuse(.failed, "quickdraft packTrees failed"));
@@ -1472,27 +1538,20 @@ pub const Qwen4EngineRuntime = struct {
                                 return;
                             }
                             if (n_draft == 0) {
-                                stats.rounds += 1;
-                                var d_logits: ?[]const f32 = null;
-                                const dv = vtable_mod.decodeStepSlice(self.model_handle, slot, cur_root, &d_logits);
-                                if (!dv.isOk()) {
-                                    emitFinished(req.sink, req.id, .failed, &stats, dv);
-                                    return;
+                                switch (self.runSpecPlainFallback(req, slot, qd_sess, cur_root, eos_all[0..n_eos], rem, &rng, &stats, &kv_pos, &emitted)) {
+                                    .continued => |t1| {
+                                        cur_root = t1;
+                                        continue;
+                                    },
+                                    .stopped => |r_stop| {
+                                        finish_reason = r_stop;
+                                        break;
+                                    },
+                                    .failed => |fv| {
+                                        emitFinished(req.sink, req.id, .failed, &stats, fv);
+                                        return;
+                                    },
                                 }
-                                const t1 = self.sampleNextToken(d_logits, req.sampling, &rng);
-                                if (self.shouldStopBeforeEmit(req, t1)) {
-                                    finish_reason = .stop;
-                                    break;
-                                }
-                                const ta1 = [_]u32{t1};
-                                const act = emitTokens(req.sink, req.id, &ta1, &.{});
-                                emitted += 1;
-                                cur_root = t1;
-                                if (act == .stop) {
-                                    finish_reason = .stop;
-                                    break;
-                                }
-                                continue;
                             }
 
                             packed_round = qd_sess.packLinearRound(cur_root, draft_buf[0..n_draft]) catch {
@@ -1638,9 +1697,18 @@ pub const Qwen4EngineRuntime = struct {
                             @min(verdict.emitted_len, @as(usize, req.max_tokens - emitted));
 
                         const next_root = verdict.bonus_token;
+                        const next_kv_pos: u32 = kv_pos + verdict.k_commit;
+                        const next_emitted: u32 = emitted + @as(u32, @intCast(emit_cnt));
+                        const next_d_lim: u32 = nextSpecDraftLimit(
+                            next_emitted,
+                            req.max_tokens,
+                            next_kv_pos,
+                            ctx_win,
+                            self.internal_max_draft_tokens,
+                        );
                         const will_continue = use_selector_tree and
                             !verdict.stopped_on_eos and
-                            (emitted + @as(u32, @intCast(emit_cnt)) + 1 < req.max_tokens) and
+                            next_d_lim > 0 and
                             !req.cancelled.load(.acquire) and
                             forced_toks.items.len == 0;
 
@@ -1648,11 +1716,6 @@ pub const Qwen4EngineRuntime = struct {
                         // then commit `quickdraft.BatchDraftPool`.
                         const t_cm0 = nowNs();
                         const cv = if (will_continue) blk_cm: {
-                            const next_rem: u32 = req.max_tokens - (emitted + @as(u32, @intCast(emit_cnt)));
-                            const next_d_lim: u32 = @min(
-                                self.internal_max_draft_tokens,
-                                @min(spec_decode.MAX_DRAFT_TOKENS, next_rem - 1),
-                            );
                             var next_tree: spec_tree.SpecTree = undefined;
                             const v = vtable_mod.commitAndDraftNextTree(
                                 self.model_handle,
@@ -1686,6 +1749,7 @@ pub const Qwen4EngineRuntime = struct {
                             emitFinished(req.sink, req.id, .failed, &stats, cv);
                             return;
                         }
+                        kv_pos = next_kv_pos;
                         _ = qd_sess.commitRound(packed_round.round, &verdict, n_draft) catch {
                             emitFinished(req.sink, req.id, .failed, &stats, Verdict.refuse(.failed, "quickdraft commitSingleSlot failed"));
                             return;
@@ -1781,7 +1845,7 @@ pub const Qwen4EngineRuntime = struct {
                     finish_reason = .stop;
                     break;
                 }
-                if (emitted >= req.max_tokens) {
+                if (emitted >= req.max_tokens or kv_pos >= ctx_win) {
                     finish_reason = .length;
                     break;
                 }
@@ -1804,6 +1868,7 @@ pub const Qwen4EngineRuntime = struct {
                         emitFinished(req.sink, req.id, .failed, &stats, dv);
                         return;
                     }
+                    kv_pos += 1;
                     const t_sc0 = nowNs();
                     next_tok = sampleNextTokenTopKWithMasks(
                         self.allocator,
@@ -1830,6 +1895,7 @@ pub const Qwen4EngineRuntime = struct {
                         emitFinished(req.sink, req.id, .failed, &stats, dv);
                         return;
                     }
+                    kv_pos += 1;
                     cur_logits = d_logits;
                     const t_sc0 = nowNs();
                     next_tok = self.sampleNextToken(cur_logits, req.sampling, &rng);
@@ -2664,4 +2730,187 @@ test "engine_entry: red-first suppress mask blocks reserved & padding rows and c
     defer dummy_rt.sampler_scratch.deinit(alloc);
     const rt_tok = dummy_rt.sampleNextToken(&logits, .{ .temperature = 0.0 }, &rng);
     try testing.expectEqual(@as(u32, 3), rt_tok);
+}
+
+test "engine_entry: #33 subnormal positive temperature never injects NaN in full or top-K samplers" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var scratch: Qwen4EngineRuntime.SamplerScratch = .{};
+    defer scratch.deinit(alloc);
+
+    // Tied argmax (tokens 1 and 2 both == 5.0) + distinct runner-ups so `0.0 * (+inf) = NaN`
+    // corrupts both `probOf` and `sampleResidual` if `1.0 / temperature` overflows to `+inf`.
+    const logits = [_]f32{ 1.0, 5.0, 5.0, 2.0, 0.0 };
+    const tk_vals = [_]f32{ 5.0, 5.0, 2.0, 1.0 };
+    const tk_ids = [_]i32{ 1, 2, 3, 0 };
+
+    const subnormal_temps = [_]f32{ 1e-40, std.math.floatTrueMin(f32), 2.0e-39 };
+    const cfgs = [_]Sampling{
+        .{ .temperature = 1e-40 }, // unfiltered
+        .{ .temperature = 1e-40, .top_k = 3 },
+        .{ .temperature = 1e-40, .top_p = 0.9 },
+        .{ .temperature = 1e-40, .top_k = 4, .top_p = 0.9, .min_p = 0.05 },
+    };
+
+    for (subnormal_temps) |temp| {
+        for (cfgs) |base_cfg| {
+            var cfg = base_cfg;
+            cfg.temperature = temp;
+
+            const dist_full = Qwen4EngineRuntime.buildFilteredRowDist(alloc, &scratch, &logits, cfg);
+            const p1 = dist_full.probOf(1);
+            try testing.expect(std.math.isFinite(p1));
+            try testing.expectEqual(@as(f64, 1.0), p1);
+            try testing.expectEqual(@as(f64, 0.0), dist_full.probOf(2));
+            try testing.expectEqual(@as(u32, 1), dist_full.sampleResidual(&.{}, 1.0, 0.5));
+
+            var rng = std.Random.DefaultPrng.init(0x33a1);
+            try testing.expectEqual(@as(u32, 1), Qwen4EngineRuntime.sampleNextTokenSliceWithScratch(alloc, &scratch, &logits, cfg, &rng));
+
+            if (cfg.top_k > 0) {
+                const dist_tk = Qwen4EngineRuntime.buildFilteredRowDistFromTopK(alloc, &scratch, &tk_vals, &tk_ids, cfg);
+                const p1_tk = dist_tk.probOf(1);
+                try testing.expect(std.math.isFinite(p1_tk));
+                try testing.expectEqual(@as(f64, 1.0), p1_tk);
+                try testing.expectEqual(@as(u32, 1), dist_tk.sampleResidual(&.{}, 1.0, 0.5));
+                try testing.expectEqual(@as(u32, 1), Qwen4EngineRuntime.sampleNextTokenTopKWithScratch(alloc, &scratch, &tk_vals, &tk_ids, cfg, &rng));
+            }
+        }
+    }
+
+    // Stochastic speculative tree verify (both full and top-K) with subnormal temperature must stay finite and greedy.
+    var pr: spec_decode.PackedRound = .{ .round = 1, .tree = .{}, .len = 2 };
+    pr.tree.len = 2;
+    pr.tree.nodes[0] = .{ .token_id = 0, .parent = null, .depth = 0 };
+    pr.tree.nodes[1] = .{ .token_id = 1, .parent = 0, .depth = 1 };
+    pr.tokens_u32[0] = 0;
+    pr.tokens_u32[1] = 1;
+    const views = [_]?[]const f32{ &logits, &logits };
+    const sub_cfg: Sampling = .{ .temperature = 1e-40, .top_k = 3, .top_p = 0.9, .min_p = 0.05 };
+    const vf = Qwen4EngineRuntime.verifyTreeStochasticLazyFromSourceWithMasks(
+        alloc,
+        &scratch,
+        &pr,
+        .{ .full = &views },
+        sub_cfg,
+        .{},
+        0x33,
+        &.{},
+        8,
+        0.0,
+    );
+    try testing.expectEqual(@as(u32, 1), vf.accepted);
+    try testing.expectEqual(@as(u32, 1), vf.bonus_token);
+
+    const tk_rows_v = [_]f32{ 5.0, 5.0, 2.0, 5.0, 5.0, 2.0 };
+    const tk_rows_i = [_]i32{ 1, 2, 3, 1, 2, 3 };
+    const vt = Qwen4EngineRuntime.verifyTreeStochasticLazyFromSourceWithMasks(
+        alloc,
+        &scratch,
+        &pr,
+        .{ .topk = .{ .k = 3, .vals = &tk_rows_v, .ids = &tk_rows_i } },
+        sub_cfg,
+        .{},
+        0x33,
+        &.{},
+        8,
+        0.0,
+    );
+    try testing.expectEqual(@as(u32, 1), vt.accepted);
+    try testing.expectEqual(@as(u32, 1), vt.bonus_token);
+}
+
+test "engine_entry: #33 submit validates context bounds, Caps.penalties, sampling.validate, and options_json" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    const DummySink = struct {
+        fn event(_: *anyopaque, _: u64, _: *const Event) callconv(.c) Action {
+            return .go;
+        }
+    };
+    var dummy_ctx: u8 = 0;
+    var dummy_handle: u8 = 0;
+    var rt: Qwen4EngineRuntime = .{
+        .allocator = alloc,
+        .model_handle = @ptrCast(&dummy_handle),
+        .model_info = .{ .context_window = 16 },
+        .host = .{
+            .ctx = @ptrCast(&dummy_ctx),
+            .log = DummyHost.log,
+            .wake = DummyHost.wake,
+        },
+        .caps = .{ .logprobs = true },
+    };
+    defer {
+        for (rt.queue.items) |q| rt.freeReq(q);
+        rt.queue.deinit(alloc);
+    }
+
+    const sink: Sink = .{ .ctx = @ptrCast(&dummy_ctx), .event = DummySink.event };
+    const p16: [16]u32 = @splat(1);
+    const p12: [12]u32 = @splat(1);
+
+    // 1. prompt.len == context_window must be refused with .too_large.
+    const v_eq = rt.submit(1, &.{ .prompt = Span(u32).of(&p16), .max_tokens = 1 }, sink);
+    try testing.expectEqual(Verdict.Code.too_large, v_eq.code);
+
+    // 2. prompt.len + max_tokens > context_window must be refused with .too_large.
+    const v_sum = rt.submit(2, &.{ .prompt = Span(u32).of(&p12), .max_tokens = 5 }, sink);
+    try testing.expectEqual(Verdict.Code.too_large, v_sum.code);
+
+    // 3. Caps.penalties not declared -> repeat/frequency/presence penalties refused with .unsupported.
+    const v_rp = rt.submit(3, &.{ .prompt = Span(u32).of(&p12), .max_tokens = 2, .sampling = .{ .repeat_penalty = 1.1 } }, sink);
+    try testing.expectEqual(Verdict.Code.unsupported, v_rp.code);
+    const v_fp = rt.submit(4, &.{ .prompt = Span(u32).of(&p12), .max_tokens = 2, .sampling = .{ .frequency_penalty = 0.2 } }, sink);
+    try testing.expectEqual(Verdict.Code.unsupported, v_fp.code);
+    const v_pp = rt.submit(5, &.{ .prompt = Span(u32).of(&p12), .max_tokens = 2, .sampling = .{ .presence_penalty = 0.2 } }, sink);
+    try testing.expectEqual(Verdict.Code.unsupported, v_pp.code);
+
+    // 4. Invalid sampling parameters refused via sampling.validate().
+    const v_neg_t = rt.submit(6, &.{ .prompt = Span(u32).of(&p12), .max_tokens = 2, .sampling = .{ .temperature = -0.5 } }, sink);
+    try testing.expectEqual(Verdict.Code.unsupported, v_neg_t.code);
+    const v_nan_t = rt.submit(7, &.{ .prompt = Span(u32).of(&p12), .max_tokens = 2, .sampling = .{ .temperature = std.math.nan(f32) } }, sink);
+    try testing.expectEqual(Verdict.Code.unsupported, v_nan_t.code);
+    const v_bad_p = rt.submit(8, &.{ .prompt = Span(u32).of(&p12), .max_tokens = 2, .sampling = .{ .top_p = 0.0 } }, sink);
+    try testing.expectEqual(Verdict.Code.unsupported, v_bad_p.code);
+    const v_bad_minp = rt.submit(9, &.{ .prompt = Span(u32).of(&p12), .max_tokens = 2, .sampling = .{ .min_p = 1.5 } }, sink);
+    try testing.expectEqual(Verdict.Code.unsupported, v_bad_minp.code);
+
+    // 5. Non-empty per-request options_json refused with .unsupported; "" and "{}" accepted.
+    const v_opts = rt.submit(10, &.{
+        .prompt = Span(u32).of(&p12),
+        .max_tokens = 2,
+        .options_json = Str.of("{\"detect_repetition_loop\":true}"),
+    }, sink);
+    try testing.expectEqual(Verdict.Code.unsupported, v_opts.code);
+
+    // 6. Valid boundary: prompt.len + max_tokens == context_window with empty / "{}" options_json is accepted.
+    const v_ok1 = rt.submit(11, &.{ .prompt = Span(u32).of(&p12), .max_tokens = 4, .options_json = Str.of("") }, sink);
+    try testing.expect(v_ok1.isOk());
+    const v_ok2 = rt.submit(12, &.{ .prompt = Span(u32).of(&p12), .max_tokens = 4, .options_json = Str.of(" {} ") }, sink);
+    try testing.expect(v_ok2.isOk());
+    try testing.expectEqual(@as(usize, 2), rt.queue.items.len);
+}
+
+test "engine_entry: #33 stepTokenBudget and nextSpecDraftLimit stop cleanly at context_window" {
+    const testing = std.testing;
+    // At kv_pos == context_window, both remaining budget and draft limit must be 0.
+    try testing.expectEqual(@as(u32, 0), Qwen4EngineRuntime.stepTokenBudget(1, 8, 16, 16));
+    try testing.expectEqual(@as(u32, 0), Qwen4EngineRuntime.nextSpecDraftLimit(1, 8, 16, 16, 7));
+
+    // At kv_pos == context_window - 1, exactly 1 plain decode step remains and 0 drafts may be proposed.
+    try testing.expectEqual(@as(u32, 1), Qwen4EngineRuntime.stepTokenBudget(1, 8, 15, 16));
+    try testing.expectEqual(@as(u32, 0), Qwen4EngineRuntime.nextSpecDraftLimit(1, 8, 15, 16, 7));
+
+    // At kv_pos == context_window - 3 with max_tokens still large, at most 2 draft tokens fit (kv_pos + 1 + 2 == 16).
+    try testing.expectEqual(@as(u32, 3), Qwen4EngineRuntime.stepTokenBudget(1, 10, 13, 16));
+    try testing.expectEqual(@as(u32, 2), Qwen4EngineRuntime.nextSpecDraftLimit(1, 10, 13, 16, 7));
+
+    // When max_tokens is tighter than context_window, max_tokens caps both.
+    try testing.expectEqual(@as(u32, 2), Qwen4EngineRuntime.stepTokenBudget(6, 8, 10, 64));
+    try testing.expectEqual(@as(u32, 1), Qwen4EngineRuntime.nextSpecDraftLimit(6, 8, 10, 64, 7));
 }
