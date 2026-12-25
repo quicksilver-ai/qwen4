@@ -386,8 +386,10 @@ pub fn validateQwen4GgufIndex(idx: *const GgufIndex, cfg: config.Config) ParseEr
     // Host-resident token embedding table (any supported lossless host decoder).
     const emb = idx.get("token_embd.weight") orelse return error.MissingRequiredTensor;
     if (!emb.ggml_type.isRdnaNativeSupported()) return error.UnsupportedGgmlType;
+    if (emb.dims[0] != cfg.hidden_size) return error.InvalidTensorDims;
     if (idx.get("per_layer_token_embd.weight")) |ple_emb| {
         if (!ple_emb.ggml_type.isRdnaNativeSupported()) return error.UnsupportedGgmlType;
+        if (ple_emb.dims[0] != cfg.hidden_size) return error.InvalidTensorDims;
     }
 
     // Final Output HC Mix + LM Head.

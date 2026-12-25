@@ -411,7 +411,8 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
             else => {
                 var msg_buf: [192]u8 = undefined;
                 const msg = std.fmt.bufPrint(&msg_buf, "qwen4 RdnaExecutor.init failed (ctx={d} chunk={d}): {s}", .{ handle.engine.context_window, handle.engine.prefill_chunk, @errorName(err) }) catch "qwen4 RdnaExecutor.init failed";
-                o.host.log(o.host.ctx, 2, Str.of(msg));
+                const log_msg = LogMsg.from(2, msg);
+                o.host.log(o.host.ctx, &log_msg);
                 std.log.err("{s}", .{msg});
                 out_verdict.* = if (err == error.MemoryBudgetExceeded)
                     Verdict.named(.too_large, @errorName(err))
@@ -482,7 +483,12 @@ fn cAllocSlot(
     const slot = h.engine.allocSlot(req_id) catch {
         return Verdict.refuse(.busy, "no free qwen4 slots");
     };
-    if (h.rdna_gpu) |*r| r.resetSlot(slot);
+    if (h.rdna_gpu) |*r| {
+        r.resetSlot(slot) catch |err| {
+            h.engine.freeSlot(slot) catch {};
+            return Verdict.named(.failed, @errorName(err));
+        };
+    }
     if (h.gpu) |*g| g.resetSlotState(slot);
     out_slot.* = slot;
     out_cached.* = 0;
@@ -492,7 +498,7 @@ fn cAllocSlot(
 fn cFreeSlot(model: *anyopaque, seq: u64, _: u32, _: u64) callconv(.c) void {
     const slot = slotFromSeq(seq) orelse return;
     const h: *Handle = @ptrCast(@alignCast(model));
-    if (h.rdna_gpu) |*r| r.resetSlot(slot);
+    if (h.rdna_gpu) |*r| r.resetSlot(slot) catch {};
     if (h.gpu) |*g| g.resetSlotState(slot);
     h.engine.freeSlot(slot) catch {};
 }
