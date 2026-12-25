@@ -628,15 +628,12 @@ pub const Qwen4EngineRuntime = struct {
         }
         if (max_v == -std.math.inf(f32)) return .{ .greedy = 0 };
 
-        // Greedy path when temperature <= 0, top_k == 1, min_p >= 1.0, or max logit is +inf.
-        if (sampling.temperature <= 0.0 or sampling.top_k == 1 or sampling.min_p >= 1.0 or std.math.isPositiveInf(max_v)) {
+        // Greedy path when `isGreedySampling` holds or max logit is `+inf`.
+        if (isGreedySampling(sampling) or std.math.isPositiveInf(max_v)) {
             return .{ .greedy = best_i };
         }
 
         const inv_t: f32 = 1.0 / sampling.temperature;
-        if (!std.math.isFinite(inv_t)) {
-            return .{ .greedy = best_i };
-        }
         const has_top_k = sampling.top_k > 0 and sampling.top_k < n;
         const has_top_p = sampling.top_p > 0.0 and sampling.top_p < 1.0;
         const has_min_p = sampling.min_p > 0.0 and sampling.min_p < 1.0;
@@ -753,6 +750,11 @@ pub const Qwen4EngineRuntime = struct {
 
     const MAX_GPU_TOPK: u32 = 64;
 
+    fn isGreedySampling(sampling: Sampling) bool {
+        if (sampling.temperature <= 0.0 or sampling.top_k == 1 or sampling.min_p >= 1.0) return true;
+        return !std.math.isFinite(1.0 / sampling.temperature);
+    }
+
     fn usesGpuTopK(sampling: Sampling, vocab_size: u32) bool {
         return sampling.temperature > 0.0 and
             sampling.top_k >= 1 and
@@ -760,6 +762,19 @@ pub const Qwen4EngineRuntime = struct {
             sampling.top_k < vocab_size and
             sampling.min_p < 1.0 and
             noSamplingPenalties(sampling);
+    }
+
+    /// Single-owner plain-decode GPU Top-K / argmax selector (`k_req in 1..64`):
+    /// - Returns `1` for greedy decode (routes through `decodeStepTopK(..., k_req=1)` in the
+    ///   final command buffer so neither `verifyFiniteLogits` nor CPU argmax scans `V` logits).
+    /// - Returns `sampling.top_k` for stochastic GPU Top-K (`1 <= top_k <= 64`).
+    /// - Returns `null` when `logprobs > 0`, any penalty/logit_bias is active, `vocab_size == 0`,
+    ///   or stochastic sampling needs full-vocab softmax (`top_k == 0` or `top_k > 64`).
+    pub fn gpuTopKRequest(sampling: Sampling, logprobs: u32, vocab_size: u32) ?u32 {
+        if (logprobs != 0 or vocab_size == 0 or !noSamplingPenalties(sampling)) return null;
+        if (isGreedySampling(sampling)) return 1;
+        if (usesGpuTopK(sampling, vocab_size)) return sampling.top_k;
+        return null;
     }
 
     /// Exact filtered per-row target distribution built directly from GPU-sorted Top-K pairs
@@ -802,14 +817,11 @@ pub const Qwen4EngineRuntime = struct {
         const fv = first_valid orelse return .{ .greedy = 0 };
         const max_v = vals[fv];
         const best_i: u32 = @intCast(ids[fv]);
-        if (sampling.temperature <= 0.0 or sampling.top_k == 1 or sampling.min_p >= 1.0 or std.math.isPositiveInf(max_v)) {
+        if (isGreedySampling(sampling) or std.math.isPositiveInf(max_v)) {
             return .{ .greedy = best_i };
         }
 
         const inv_t: f32 = 1.0 / sampling.temperature;
-        if (!std.math.isFinite(inv_t)) {
-            return .{ .greedy = best_i };
-        }
         const has_top_p = sampling.top_p > 0.0 and sampling.top_p < 1.0;
         const has_min_p = sampling.min_p > 0.0 and sampling.min_p < 1.0;
         const min_scaled: f64 = if (has_min_p) @max(-40.0, @log(@as(f64, sampling.min_p))) else -40.0;
@@ -2003,10 +2015,9 @@ pub const Qwen4EngineRuntime = struct {
                     break;
                 }
 
-                if (usesGpuTopK(req.sampling, self.model_info.vocab_size)) {
+                if (gpuTopKRequest(req.sampling, req.logprobs, self.model_info.vocab_size)) |k_req| {
                     var tk_vals: [MAX_GPU_TOPK]f32 = undefined;
                     var tk_ids: [MAX_GPU_TOPK]i32 = undefined;
-                    const k_req = req.sampling.top_k;
                     const t_dg0 = nowNs();
                     const dv = vtable_mod.decodeStepTopK(
                         self.model_handle,
@@ -3254,4 +3265,40 @@ test "engine_entry: #34 bounded queue (max 16 -> busy), duplicate id refusal, an
     try testing.expect(std.mem.indexOf(u8, s4_slice, "max_concurrent=4") != null);
     try testing.expect(std.mem.indexOf(u8, s4_slice, "1 request at a time") != null);
     try testing.expect(std.mem.indexOf(u8, s4_slice, "queues up to 16") != null);
+}
+
+test "engine_entry: #18 gpuTopKRequest routes plain greedy to k=1 and keeps logprobs/penalties on CPU" {
+    const testing = std.testing;
+    const vocab: u32 = 248320;
+
+    // 1. Greedy variants route through GPU Top-K with k=1.
+    try testing.expectEqual(@as(?u32, 1), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.0 }, 0, vocab));
+    try testing.expectEqual(@as(?u32, 1), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = -1.0 }, 0, vocab));
+    try testing.expectEqual(@as(?u32, 1), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 1e-40, .top_k = 20 }, 0, vocab));
+    try testing.expectEqual(@as(?u32, 1), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.8, .top_k = 1 }, 0, vocab));
+    try testing.expectEqual(@as(?u32, 1), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.8, .top_k = 20, .min_p = 1.0 }, 0, vocab));
+    try testing.expectEqual(@as(?u32, 1), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.0 }, 0, 1));
+
+    // 2. Stochastic Top-K (1..64) routes with exact k.
+    try testing.expectEqual(@as(?u32, 20), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.7, .top_k = 20, .min_p = 0.05 }, 0, vocab));
+    try testing.expectEqual(@as(?u32, 64), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.7, .top_k = 64 }, 0, vocab));
+
+    // 3. Logprobs > 0 always stays on full-vocab CPU path (both greedy and stochastic).
+    try testing.expectEqual(@as(?u32, null), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.0 }, 1, vocab));
+    try testing.expectEqual(@as(?u32, null), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.7, .top_k = 20 }, 5, vocab));
+
+    // 4. Penalties and logit_bias stay on full-vocab CPU path.
+    try testing.expectEqual(@as(?u32, null), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.0, .repeat_penalty = 1.1 }, 0, vocab));
+    try testing.expectEqual(@as(?u32, null), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.0, .frequency_penalty = 0.2 }, 0, vocab));
+    try testing.expectEqual(@as(?u32, null), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.0, .presence_penalty = 0.2 }, 0, vocab));
+    const bias = [_]engine_abi.Bias{.{ .token = 7, .bias = -2.0 }};
+    try testing.expectEqual(@as(?u32, null), Qwen4EngineRuntime.gpuTopKRequest(.{
+        .temperature = 0.0,
+        .logit_bias = Span(engine_abi.Bias).of(&bias),
+    }, 0, vocab));
+
+    // 5. Unfiltered / wide top_k stochastic sampling and empty vocab stay on full-vocab CPU path.
+    try testing.expectEqual(@as(?u32, null), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.7, .top_k = 0 }, 0, vocab));
+    try testing.expectEqual(@as(?u32, null), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.7, .top_k = 65 }, 0, vocab));
+    try testing.expectEqual(@as(?u32, null), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.0 }, 0, 0));
 }
