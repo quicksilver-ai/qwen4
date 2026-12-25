@@ -5192,6 +5192,14 @@ test "qwen4 35B-geometry MTP repeatability + dense/sparse verify parity (Bug #3/
         },
     };
 
+    const verify_check = qwen4.routes.forward_dataflow.verifyReady(
+        .hint8,
+        cfg,
+        &weights,
+        @divExact(ctx_win, @max(cfg.qsa.compress_ratio, 1)),
+    );
+    try std.testing.expect(verify_check == .ready);
+
     var exec: qwen4.metal_executor.MetalExecutor = .{
         .allocator = alloc,
         .cfg = cfg,
@@ -5206,6 +5214,7 @@ test "qwen4 35B-geometry MTP repeatability + dense/sparse verify parity (Bug #3/
         .scratch_arena = scratch_arena,
         .weights = weights,
         .slot_states = slot_states,
+        .verify_ready = true,
         .last_runtime_compile_count = rt_before_all,
     };
     defer exec.deinit();
