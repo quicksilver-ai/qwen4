@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/quicksilver-ai/style-guide/main/marks/qwen4-on-dark.png">
+    <img src="https://raw.githubusercontent.com/quicksilver-ai/style-guide/main/marks/qwen4-on-light.png" width="320" alt="Qwen + Quicksilver">
+  </picture>
+</p>
+
 # `quicksilver-ai/qwen4` — Reference QuickPack (`qpk`) Model Runner
 
 Canonical reference implementation of a standalone Quicksilver `qpk` model runner repository for **Qwen4 (`qwen4_moe`, `qwen4_moe_text`, `qwen4_dense`)** on Apple Silicon Metal 4 (NAX).
