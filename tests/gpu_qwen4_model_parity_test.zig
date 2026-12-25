@@ -9058,6 +9058,8 @@ fn buildOq4ePack(dir: []const u8, gate_form: GateForm) ![]const u8 {
                 1.0
             else if (std.mem.endsWith(u8, t.name, ".weight_scale"))
                 if (gate_form == .quantized) 0.5 else 1.0
+            else if (std.mem.endsWith(u8, t.name, ".self_attn.q_norm.weight") or std.mem.endsWith(u8, t.name, ".self_attn.k_norm.weight"))
+                r.floatNorm(f32) * 0.1
             else if (std.mem.indexOf(u8, t.name, "norm") != null)
                 0.0 // stored as an offset from 1
             else if (std.mem.endsWith(u8, t.name, ".mlp.gate.weight"))
@@ -9254,6 +9256,106 @@ test "qwen4 oQ4e reference pack: write it to QWEN4_OQ4E_PACK_OUT for tools/gen_o
     std.testing.allocator.free(cfg_json);
 }
 
+const OQ4E_LOADER_REF_BYTES: usize = (32 + 256 + 256) * 4;
+
+fn expectOq4eLoaderBitExact(handle: *anyopaque, ref_bytes: []const u8) !void {
+    try std.testing.expectEqual(OQ4E_LOADER_REF_BYTES, ref_bytes.len);
+    const weights = qwen4.vtable.debugModelWeights(handle) orelse return error.TestUnexpectedResult;
+
+    const inv_t = weights.attn_rope_inv_freq_f32 orelse return error.TestUnexpectedResult;
+    const got_inv_f32 = inv_t.hostSlice(f32) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 32), got_inv_f32.len);
+    var want_inv_bits: [32]u32 = undefined;
+    @memcpy(std.mem.asBytes(&want_inv_bits), ref_bytes[0 .. 32 * 4]);
+    const got_inv_bits: *const [32]u32 = @ptrCast(got_inv_f32.ptr);
+    try std.testing.expectEqualSlices(u32, &want_inv_bits, got_inv_bits);
+
+    var found_full = false;
+    for (weights.layers) |lw| {
+        switch (lw.attn) {
+            .full => |full| {
+                const q_t = full.q_norm_f32 orelse return error.TestUnexpectedResult;
+                const k_t = full.k_norm_f32 orelse return error.TestUnexpectedResult;
+                const got_q_f32 = q_t.hostSlice(f32) orelse return error.TestUnexpectedResult;
+                const got_k_f32 = k_t.hostSlice(f32) orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual(@as(usize, 256), got_q_f32.len);
+                try std.testing.expectEqual(@as(usize, 256), got_k_f32.len);
+                var want_q_bits: [256]u32 = undefined;
+                var want_k_bits: [256]u32 = undefined;
+                @memcpy(std.mem.asBytes(&want_q_bits), ref_bytes[32 * 4 .. (32 + 256) * 4]);
+                @memcpy(std.mem.asBytes(&want_k_bits), ref_bytes[(32 + 256) * 4 .. OQ4E_LOADER_REF_BYTES]);
+                const got_q_bits: *const [256]u32 = @ptrCast(got_q_f32.ptr);
+                const got_k_bits: *const [256]u32 = @ptrCast(got_k_f32.ptr);
+                try std.testing.expectEqualSlices(u32, &want_q_bits, got_q_bits);
+                try std.testing.expectEqualSlices(u32, &want_k_bits, got_k_bits);
+                found_full = true;
+                break;
+            },
+            .linear => {},
+        }
+    }
+    try std.testing.expect(found_full);
+}
+
+test "qwen4 oQ4e loader bit-exactness (inv_freq and F32 1+w q/k norms vs stock MLX 0.33.0)" {
+    var probe_ctx = try qs.Context.init(std.testing.allocator);
+    const has_nax = (probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax());
+    probe_ctx.deinit();
+    if (!has_nax) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    const vt = qwen4.vtable.loadVtableV3();
+    const VOCAB = 1024;
+    const LENS_COUNT: usize = 7;
+    const REF_LEN = 3 * VOCAB * 4;
+    const REFERENCE_RAW align(4) = @embedFile("data/oq4e_model_reference.safetensors").*;
+    const REFERENCE = comptime @import("oq4e_decode_fixture.zig").safetensorsPayload(&REFERENCE_RAW);
+    comptime std.debug.assert(REFERENCE.len == 32 + LENS_COUNT * REF_LEN + OQ4E_LOADER_REF_BYTES);
+
+    const env = struct {
+        extern "c" fn unsetenv([*:0]const u8) c_int;
+    };
+    _ = env.unsetenv("MLX_SERVE_QWEN4_MTP_DEPTH");
+    defer _ = env.unsetenv("MLX_SERVE_QWEN4_MTP_DEPTH");
+
+    const dir = ".zig-cache/test-qwen4-oq4e-loader-exact";
+    const cfg_json = try buildOq4ePack(dir, .quantized);
+    defer alloc.free(cfg_json);
+    defer std.Io.Dir.cwd().deleteTree(std.Io.Threaded.global_single_threaded.io(), dir) catch {};
+
+    const st_path = try std.fs.path.join(alloc, &.{ dir, "model.safetensors" });
+    defer alloc.free(st_path);
+    const pack_bytes = try std.Io.Dir.cwd().readFileAlloc(std.Io.Threaded.global_single_threaded.io(), st_path, alloc, .limited(1 << 30));
+    defer alloc.free(pack_bytes);
+    var sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(pack_bytes, &sha, .{});
+    try std.testing.expectEqualSlices(u8, REFERENCE[0..32], &sha);
+
+    var dummy_ctx: u8 = 0;
+    const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = noopLog, .wake = noopWake };
+    const open_req: qwen4.vtable.Open = .{
+        .model_dir = qwen4.vtable.Str.of(dir),
+        .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+        .config_json = qwen4.vtable.Str.of(cfg_json),
+        .context = 8192,
+        .max_concurrent = 1,
+        .memory_budget = 16 * 1024 * 1024 * 1024,
+        .settings_json = .{},
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":2048}"),
+        .host = &host,
+    };
+    var info: qwen4.vtable.QsModelInfo = .{};
+    var ov: qwen4.vtable.Verdict = .{};
+    const handle = vt.open.?(&open_req, &info, &ov) orelse {
+        std.debug.print("[oq4e-loader-exact] open failed: code={s} why={s}\n", .{ @tagName(ov.code), ov.whySlice() });
+        return error.TestUnexpectedResult;
+    };
+    defer vt.close.?(handle);
+    try std.testing.expect(ov.isOk());
+    try expectOq4eLoaderBitExact(handle, REFERENCE[32 + LENS_COUNT * REF_LEN ..]);
+    std.debug.print("[oq4e-loader-exact] PASS (inv_freq 32/32, q_norm_f32 256/256, k_norm_f32 256/256 bit-exact)\n", .{});
+}
+
 test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor table, prefill/decode against stock MLX, rt_jit==0)" {
     var probe_ctx = try qs.Context.init(std.testing.allocator);
     const has_nax = (probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax());
@@ -9273,7 +9375,7 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
     const REFERENCE_RAW align(4) = @embedFile("data/oq4e_model_reference.safetensors").*;
     const REFERENCE = comptime @import("oq4e_decode_fixture.zig").safetensorsPayload(&REFERENCE_RAW);
     const REF_LEN = 3 * VOCAB * 4;
-    comptime std.debug.assert(REFERENCE.len == 32 + LENS.len * REF_LEN);
+    comptime std.debug.assert(REFERENCE.len == 32 + LENS.len * REF_LEN + OQ4E_LOADER_REF_BYTES);
     const logits = try alloc.alloc([VOCAB]f32, VIEWS * RUNS);
     defer alloc.free(logits);
 
@@ -9329,6 +9431,9 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
         defer vt.close.?(handle);
         try std.testing.expect(ov.isOk());
         try std.testing.expectEqual(@as(u32, 0), info.max_draft_tokens);
+        if (run == 0) {
+            try expectOq4eLoaderBitExact(handle, REFERENCE[32 + LENS.len * REF_LEN ..]);
+        }
 
         for (LENS, 0..) |len, li| {
             var prompt: [2600]u32 = undefined;

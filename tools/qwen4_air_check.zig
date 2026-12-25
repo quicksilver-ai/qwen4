@@ -81,6 +81,8 @@ const EXPECTED_SHADERS = [_]ShaderSpec{
     .{ .graph_id = "qwen4_kv_path_gather_append_bf16" },
     // Fused QSA pooled-key prep KGDAG (1 graph)
     .{ .graph_id = "qwen4_qsa_pool_k_prep_bf16" },
+    // Load-time MLX-exact FP32 RoPE inverse frequencies (1 graph)
+    .{ .graph_id = "qwen4_rope_inv_freq_f32" },
 };
 
 const MetalToolchain = struct {

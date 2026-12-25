@@ -53,6 +53,13 @@ pub fn isAffineQ8G64(lin: LinearTensor) bool {
     };
 }
 
+pub fn isAffineQ6G64(lin: LinearTensor) bool {
+    return switch (lin) {
+        .affine => |af| af.bits == 6 and af.group_size == 64,
+        else => false,
+    };
+}
+
 pub const HcTensorBlock = struct {
     hc_norm: qs.Tensor,
     /// Unshifted raw delta `hc_norm` weight (`[8192]` BF16, before `+1.0` mutation) when loaded from a
@@ -97,6 +104,10 @@ pub const FullAttnTensorBlock = struct {
     o_proj: LinearTensor,
     q_norm: qs.Tensor,
     k_norm: qs.Tensor,
+    /// Exact FP32 `(1 + delta)` Q/K RMSNorm scales (`[256] f32`) for `turbonax_qsa.encodeOq4ePrepQk`
+    /// (`routes/oq4e` decode, matching Stock MLX 0.33.0 bit-for-bit without changing prefill BF16).
+    q_norm_f32: ?qs.Tensor = null,
+    k_norm_f32: ?qs.Tensor = null,
     idx_qk: LinearTensor,
     idx_q_norm: qs.Tensor,
     idx_k_norm: qs.Tensor,
@@ -273,6 +284,8 @@ pub const LoadedQwen4Weights = struct {
     pending_mtp_q4_len: u32 = 0,
     /// Exact MLX `Sigmoid<bfloat>` `sigtab[65536]` table resident on Metal (`routes/oq4e`).
     sigtab_bf16: ?qs.Tensor = null,
+    /// Resident `[32] f32` MRoPE inverse frequencies (`1 / theta^(2i/64)`) for `turbonax_qsa.encodeOq4ePrepQk`.
+    attn_rope_inv_freq_f32: ?qs.Tensor = null,
     /// Resident `[1]` BF16 `1/dk` (`1/128`) and `1/sqrt(dk)` (`1/sqrt(128)`) scalars for `turbonax_gdn.encodeWyPrepV6`.
     gdn_q_scale_bf16: ?qs.Tensor = null,
     gdn_k_scale_bf16: ?qs.Tensor = null,
@@ -1182,17 +1195,48 @@ fn transposeBf162dToKN(sink: *WeightSink, src: qs.Tensor, bytes_out: *u64) LoadM
     return .{ .raw = dst };
 }
 
-fn loadNormBf16(
+const NormWithOptF32 = struct {
+    bf16: qs.Tensor,
+    f32_scale: ?qs.Tensor = null,
+};
+
+fn loadNormBf16WithOptF32(
     sink: *WeightSink,
     idx: *const ckpt.CheckpointIndex,
     name: []const u8,
     delta: bool,
+    want_f32: bool,
     count_out: *u32,
     bytes_out: *u64,
-) LoadModelError!qs.Tensor {
+) LoadModelError!NormWithOptF32 {
     var raw = try sink.loadTensor(idx, name);
     count_out.* += 1;
     bytes_out.* += raw.nbytes();
+    var f32_opt: ?qs.Tensor = null;
+    if (want_f32 and (raw.dtype == .bfloat16 or raw.dtype == .float16 or raw.dtype == .float32)) {
+        const f32_t = try sink.allocTensor(raw.shape[0..raw.ndim], .float32);
+        if (!sink.isPlan()) {
+            const dst = f32_t.hostSlice(f32) orelse return error.HostSliceUnavailable;
+            const add_v: f32 = if (delta) 1.0 else 0.0;
+            switch (raw.dtype) {
+                .bfloat16 => {
+                    const src = raw.hostSlice(u16) orelse return error.HostSliceUnavailable;
+                    for (src, dst) |sv, *dv| dv.* = add_v + bf16ToF32(sv);
+                },
+                .float16 => {
+                    const src = raw.hostSlice(u16) orelse return error.HostSliceUnavailable;
+                    for (src, dst) |sv, *dv| dv.* = add_v + @as(f32, @floatCast(@as(f16, @bitCast(sv))));
+                },
+                .float32 => {
+                    const src = raw.hostSlice(f32) orelse return error.HostSliceUnavailable;
+                    for (src, dst) |sv, *dv| dv.* = add_v + sv;
+                },
+                else => unreachable,
+            }
+        }
+        bytes_out.* += f32_t.nbytes();
+        f32_opt = f32_t;
+    }
     if (raw.dtype == .float16) {
         coerceF16ToBf16InPlace(&raw);
     } else if (raw.dtype == .float32) {
@@ -1204,13 +1248,24 @@ fn loadNormBf16(
             for (src, dst_s) |sv, *dv| dv.* = qs.f32ToBf16(sv + add_v);
         }
         bytes_out.* += dst.nbytes();
-        return dst;
+        return .{ .bf16 = dst, .f32_scale = f32_opt };
     } else if (raw.dtype != .bfloat16) {
         setRefusalFmt("{s}: unsupported norm dtype {s} (expected BF16, F16, or F32)", .{ name, @tagName(raw.dtype) });
         return error.UnsupportedSafetensorsDType;
     }
     if (delta) applyDeltaPlusOneInplace(raw);
-    return raw;
+    return .{ .bf16 = raw, .f32_scale = f32_opt };
+}
+
+fn loadNormBf16(
+    sink: *WeightSink,
+    idx: *const ckpt.CheckpointIndex,
+    name: []const u8,
+    delta: bool,
+    count_out: *u32,
+    bytes_out: *u64,
+) LoadModelError!qs.Tensor {
+    return (try loadNormBf16WithOptF32(sink, idx, name, delta, false, count_out, bytes_out)).bf16;
 }
 
 fn loadFloat32Vec(
@@ -2135,8 +2190,11 @@ fn loadFullAttnBlock(
     bytes: *u64,
 ) LoadModelError!FullAttnTensorBlock {
     var hb: [320]u8 = undefined;
-    const q_norm = try loadNormBf16(sink, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.q_norm.weight", .{base}) catch return error.MissingRequiredWeight, delta, count, bytes);
-    const k_norm = try loadNormBf16(sink, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.k_norm.weight", .{base}) catch return error.MissingRequiredWeight, delta, count, bytes);
+    const want_oq4e_norm_f32 = active_route == .oq4e;
+    const q_norm_res = try loadNormBf16WithOptF32(sink, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.q_norm.weight", .{base}) catch return error.MissingRequiredWeight, delta, want_oq4e_norm_f32, count, bytes);
+    const k_norm_res = try loadNormBf16WithOptF32(sink, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.k_norm.weight", .{base}) catch return error.MissingRequiredWeight, delta, want_oq4e_norm_f32, count, bytes);
+    const q_norm = q_norm_res.bf16;
+    const k_norm = k_norm_res.bf16;
     const idx_q_norm = try loadNormBf16(sink, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.indexer.q_layernorm.weight", .{base}) catch return error.MissingRequiredWeight, delta, count, bytes);
     const idx_k_norm = try loadNormBf16(sink, idx, std.fmt.bufPrint(&hb, "{s}.self_attn.indexer.k_layernorm.weight", .{base}) catch return error.MissingRequiredWeight, delta, count, bytes);
     var qb: [320]u8 = undefined;
@@ -2178,6 +2236,8 @@ fn loadFullAttnBlock(
         .o_proj = o_proj,
         .q_norm = q_norm,
         .k_norm = k_norm,
+        .q_norm_f32 = q_norm_res.f32_scale,
+        .k_norm_f32 = k_norm_res.f32_scale,
         .idx_qk = idx_qk,
         .idx_q_norm = idx_q_norm,
         .idx_k_norm = idx_k_norm,
@@ -3088,6 +3148,7 @@ fn loadModelWeightsWithSink(
     const mtp_block = try loadMtpBlock(allocator, sink, idx, cfg, resolved_cfg, active_route, quant_map, use_mtp_q4, &pending_mtp_q4, &pending_mtp_q4_len, &count, &bytes);
 
     var sigtab_opt: ?qs.Tensor = null;
+    var attn_rope_inv_freq_opt: ?qs.Tensor = null;
     if (active_route == .oq4e) {
         const st = try sink.allocTensor(&.{65536}, .bfloat16);
         if (!sink.isPlan()) {
@@ -3095,6 +3156,16 @@ fn loadModelWeightsWithSink(
         }
         sigtab_opt = st;
         bytes += st.nbytes();
+        if (resolved_cfg.rotaryDims() == 64) {
+            const inv = try sink.allocTensor(&.{32}, .float32);
+            if (!sink.isPlan()) {
+                // Populated bit-exact at open time by `qwen4_model.dispatch.encodeRopeInvFreqF32`
+                // (`metal::precise::divide(1.0f, metal::precise::pow(theta, exp))`, matching MLX GPU).
+                @memset(inv.hostSlice(f32).?, 0.0);
+            }
+            attn_rope_inv_freq_opt = inv;
+            bytes += inv.nbytes();
+        }
     }
 
     const gdn_q_scale = try sink.allocTensor(&.{1}, .bfloat16);
@@ -3139,6 +3210,7 @@ fn loadModelWeightsWithSink(
         .pending_mtp_q4 = pending_mtp_q4,
         .pending_mtp_q4_len = pending_mtp_q4_len,
         .sigtab_bf16 = sigtab_opt,
+        .attn_rope_inv_freq_f32 = attn_rope_inv_freq_opt,
         .gdn_q_scale_bf16 = gdn_q_scale,
         .gdn_k_scale_bf16 = gdn_k_scale,
         .ple_table = ple_table_opt,

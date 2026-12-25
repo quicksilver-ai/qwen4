@@ -1180,7 +1180,7 @@ pub const MetalExecutor = struct {
         const pre_first_cb_rset_slots = countActiveResidencySlots(&ctx);
         const pre_first_cb_wired_bytes = ctx.holdContext().wiredBytes();
         {
-            var has_prep = false;
+            var has_prep = weights.attn_rope_inv_freq_f32 != null;
             for (weights.layers) |lw| {
                 if (lw.moe.router_ek != null and lw.moe.router_q != null and lw.moe.router_s != null and lw.moe.sg_rot_f32 != null) {
                     has_prep = true;
@@ -1191,6 +1191,12 @@ pub const MetalExecutor = struct {
                 var prep_cb = try ctx.beginCommandBuffer(false);
                 errdefer prep_cb.release();
                 var prep_enc = try prep_cb.beginComputeConcurrent();
+                if (weights.attn_rope_inv_freq_f32) |inv_f32| {
+                    _ = try qwen4_model.dispatch.encodeRopeInvFreqF32(ctx.dev, &ctx.pipelines, &prep_enc, .{
+                        .out_f32 = inv_f32,
+                        .theta = resolved_cfg.rope_theta,
+                    });
+                }
                 for (weights.layers) |lw| {
                     if (lw.moe.router_ek) |rek| {
                         const rq = lw.moe.router_q orelse continue;
