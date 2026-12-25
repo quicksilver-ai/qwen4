@@ -1216,17 +1216,30 @@ fn writeVerifyReady2LayerMtpPack(
     structured_lm_head: bool,
     seed_base: u64,
 ) ![]u8 {
+    return writeVerifyReadyNLayerMtpPack(alloc, io, dir, vocab, 2, structured_lm_head, seed_base);
+}
+
+fn writeVerifyReadyNLayerMtpPack(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    dir: []const u8,
+    vocab: usize,
+    num_layers: usize,
+    structured_lm_head: bool,
+    seed_base: u64,
+) ![]u8 {
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, dir);
+    const full_interval: usize = if (num_layers >= 4) 4 else 2;
     const cfg_json = try std.fmt.allocPrint(
         alloc,
-        "{{\"model_type\":\"qwen4_moe\",\"vocab_size\":{d},\"hidden_size\":2048,\"num_hidden_layers\":2," ++
+        "{{\"model_type\":\"qwen4_moe\",\"vocab_size\":{d},\"hidden_size\":2048,\"num_hidden_layers\":{d}," ++
             "\"num_attention_heads\":16,\"num_key_value_heads\":2,\"head_dim\":256,\"max_position_embeddings\":4096," ++
-            "\"full_attention_interval\":2,\"hc_count\":4,\"hc_lowrank\":256,\"has_ple\":false," ++
+            "\"full_attention_interval\":{d},\"hc_count\":4,\"hc_lowrank\":256,\"has_ple\":false," ++
             "\"num_experts\":8,\"num_experts_per_tok\":2,\"moe_intermediate_size\":512,\"shared_expert_intermediate_size\":512," ++
             "\"indexer_n_heads\":4,\"indexer_head_dim\":128,\"indexer_budget\":2048,\"indexer_compress_ratio\":4," ++
             "\"hint4l_quant\":{{\"expert_format\":\"hint8\",\"trunk_format\":\"hint8\",\"block_size\":256,\"hadamard\":256}}}}",
-        .{vocab},
+        .{ vocab, num_layers, full_interval },
     );
     errdefer alloc.free(cfg_json);
     const cfg_path = try std.fs.path.join(alloc, &.{ dir, "config.json" });
@@ -1321,38 +1334,40 @@ fn writeVerifyReady2LayerMtpPack(
     }
     try addSynthHcBlock2048(alloc, &tensors, "model.hyper_connection_mixer", false, true);
 
-    for (0..2) |li| {
+    for (0..num_layers) |li| {
         var lb: [128]u8 = undefined;
         const base = try std.fmt.bufPrint(&lb, "model.layers.{d}", .{li});
         var kb: [256]u8 = undefined;
+        const lseed = seed_base + @as(u64, @intCast(li)) * 0x1000;
         try addSynthHcBlock2048(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.attn_hyper_connection", .{base}), true, true);
         try addSynthHcBlock2048(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp_hyper_connection", .{base}), true, true);
-        if (li == 0) {
-            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_qkv", .{base}), 8192, 2048, seed_base + 0x101, 0.008);
-            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_z", .{base}), 4096, 2048, seed_base + 0x102, 0.008);
-            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_a.weight", .{base}), &.{ 32, 2048 }, seed_base + 0x103, 0.05);
-            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_b.weight", .{base}), &.{ 32, 2048 }, seed_base + 0x104, 0.05);
-            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.out_proj", .{base}), 2048, 4096, seed_base + 0x105, 0.008);
-            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.conv1d.weight", .{base}), &.{ 8192, 4 }, seed_base + 0x106, 0.15);
+        const is_full = ((li + 1) % full_interval) == 0;
+        if (!is_full) {
+            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_qkv", .{base}), 8192, 2048, lseed + 0x101, 0.008);
+            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_z", .{base}), 4096, 2048, lseed + 0x102, 0.008);
+            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_a.weight", .{base}), &.{ 32, 2048 }, lseed + 0x103, 0.05);
+            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_b.weight", .{base}), &.{ 32, 2048 }, lseed + 0x104, 0.05);
+            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.out_proj", .{base}), 2048, 4096, lseed + 0x105, 0.008);
+            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.conv1d.weight", .{base}), &.{ 8192, 4 }, lseed + 0x106, 0.15);
             try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.A_log", .{base}), &.{32}, -0.15);
             try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.dt_bias", .{base}), &.{32}, 0.2);
             try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.norm.weight", .{base}), &.{128}, 1.0);
         } else {
-            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.q_proj", .{base}), 8192, 2048, seed_base + 0x201, 0.008);
-            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.k_proj", .{base}), 512, 2048, seed_base + 0x202, 0.008);
-            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.v_proj", .{base}), 512, 2048, seed_base + 0x203, 0.008);
-            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.index_qk_proj", .{base}), 640, 2048, seed_base + 0x204, 0.008);
-            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.o_proj", .{base}), 2048, 4096, seed_base + 0x205, 0.008);
+            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.q_proj", .{base}), 8192, 2048, lseed + 0x201, 0.008);
+            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.k_proj", .{base}), 512, 2048, lseed + 0x202, 0.008);
+            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.v_proj", .{base}), 512, 2048, lseed + 0x203, 0.008);
+            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.index_qk_proj", .{base}), 640, 2048, lseed + 0x204, 0.008);
+            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.o_proj", .{base}), 2048, 4096, lseed + 0x205, 0.008);
             try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.q_norm.weight", .{base}), &.{256}, 1.0);
             try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.k_norm.weight", .{base}), &.{256}, 1.0);
             try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.q_layernorm.weight", .{base}), &.{128}, 1.0);
             try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.k_layernorm.weight", .{base}), &.{128}, 1.0);
         }
-        try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.gate.weight", .{base}), &.{ 8, 2048 }, seed_base + 0x301 + li, 0.08);
-        try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert_gate.weight", .{base}), &.{2048}, seed_base + 0x311 + li, 0.12);
-        try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.gate_proj", .{base}), 512, 2048, seed_base + 0x321 + li, 0.008);
-        try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.up_proj", .{base}), 512, 2048, seed_base + 0x331 + li, 0.008);
-        try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.down_proj", .{base}), 2048, 512, seed_base + 0x341 + li, 0.008);
+        try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.gate.weight", .{base}), &.{ 8, 2048 }, lseed + 0x301, 0.08);
+        try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert_gate.weight", .{base}), &.{2048}, lseed + 0x311, 0.12);
+        try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.gate_proj", .{base}), 512, 2048, lseed + 0x321, 0.008);
+        try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.up_proj", .{base}), 512, 2048, lseed + 0x331, 0.008);
+        try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.down_proj", .{base}), 2048, 512, lseed + 0x341, 0.008);
         try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj.weight", .{base}), "I8", &.{ 8, 1024, 2048 }, 3, 1);
         try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj.scales", .{base}), &.{ 8, 8, 1024 }, 0.008);
         try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj.weight", .{base}), "I8", &.{ 8, 2048, 512 }, 3, 1);
@@ -11499,4 +11514,254 @@ test "qwen4 #34 GPU E2E: single-stream clamp + startup log, 16-queue busy cap, i
     try std.testing.expectEqualSlices(u32, c_fresh.toks[0..10], c_replay.toks[0..10]);
 
     std.debug.print("[qwen4 #34 GPU E2E] PASS: single-stream clamp+log, 16-queue busy cap, immediate queued cancel, mid-verify-commit cancel + fresh-session parity\n", .{});
+}
+
+test "qwen4 #18 step 5 GPU: verify early async CB flush is 0-ULP bit-exact and zero-drain" {
+    var probe_ctx = try qs.Context.init(std.testing.allocator);
+    const has_nax = (probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax());
+    probe_ctx.deinit();
+    if (!has_nax) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+
+    var prev_depth_buf: [64:0]u8 = @splat(0);
+    const has_prev_depth = if (std.c.getenv("MLX_SERVE_QWEN4_MTP_DEPTH")) |p| blk_d: {
+        const s = std.mem.sliceTo(p, 0);
+        const n = @min(s.len, prev_depth_buf.len);
+        @memcpy(prev_depth_buf[0..n], s[0..n]);
+        prev_depth_buf[n] = 0;
+        break :blk_d true;
+    } else false;
+    defer {
+        if (has_prev_depth) {
+            _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", &prev_depth_buf, 1);
+        } else {
+            _ = unsetenv("MLX_SERVE_QWEN4_MTP_DEPTH");
+        }
+    }
+    _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "2", 1);
+
+    const dir = "/tmp/qwen4_test_issue18_verify_flush_8l";
+    defer cwd.deleteTree(io, dir) catch {};
+
+    const VOCAB: usize = 512;
+    const cfg_json = try writeVerifyReadyNLayerMtpPack(alloc, io, dir, VOCAB, 8, true, 0x1805);
+    defer alloc.free(cfg_json);
+    const cfg = try qwen4.config.parseConfigJson(alloc, cfg_json);
+
+    var exec = try qwen4.metal_executor.MetalExecutor.init(
+        alloc,
+        dir,
+        cfg,
+        .hint8,
+        256,
+        64,
+        1,
+        2 * 1024 * 1024 * 1024,
+        null,
+    );
+    defer exec.deinit();
+
+    const prompt = [_]u32{ 5, 17, 29, 41 };
+    var tel: qwen4.call_telemetry.CallTelemetry = .{};
+    exec.resetSlotState(0);
+    _ = try exec.runForwardStep(0, &prompt, .prefill, true, null, &tel);
+
+    // 1. Direct multi-CB async flush (prof_lm_split=false) vs single-CB reference (step_opt=null):
+    //    both linear (M=4) and branching tree (M=4) verify must be 0-ULP bit-exact across ALL M*VOCAB
+    //    logits, emit 4 CBs on an 8-layer model (flushes at L0, L3, L6), and NEVER trigger blocking
+    //    LM-split profiling drains (`prof_split_active == false`, `host_sync_drains == 0`).
+    const lin_tree = try qwen4.spec_tree.SpecTree.fromLinearChain(11, &.{ 23, 37, 53 });
+    var branch_tree: qwen4.spec_tree.SpecTree = .{
+        .len = 4,
+        .tokens = @splat(0),
+        .parents = @splat(-1),
+        .depths = @splat(0),
+    };
+    branch_tree.tokens[0] = 11;
+    branch_tree.tokens[1] = 23;
+    branch_tree.tokens[2] = 37;
+    branch_tree.tokens[3] = 53;
+    branch_tree.parents[1] = 0;
+    branch_tree.parents[2] = 0;
+    branch_tree.parents[3] = 1;
+    branch_tree.depths[1] = 1;
+    branch_tree.depths[2] = 1;
+    branch_tree.depths[3] = 2;
+
+    const sl = &exec.slot_states[0];
+    const ref_logits = try alloc.alloc(f32, 4 * VOCAB);
+    defer alloc.free(ref_logits);
+
+    for ([_]qwen4.spec_tree.SpecTree{ lin_tree, branch_tree }) |tree| {
+        // 1a. Single-CB reference (`ctx_opt = null, step_opt = null, prof_lm_split = false`).
+        try exec.scratch_arena.reset();
+        const prep_ref = try qwen4.routes.forward_dataflow.prepareForwardStepTree(
+            exec.ctx.dev,
+            &exec.scratch_arena,
+            &exec.weights,
+            exec.cfg,
+            exec.active_route,
+            .tree_verify,
+            tree.tokens[0..tree.len],
+            null,
+            &tree,
+            null,
+            null,
+            sl,
+            true,
+            null,
+            null,
+        );
+        var step_ref = try qwen4.routes.gpu_step.StepScope.begin(&exec.ctx, &exec.scratch_arena);
+        errdefer step_ref.abort();
+        var tel_ref: qwen4.call_telemetry.CallTelemetry = .{};
+        const meta_ref = try qwen4.routes.forward_dataflow.encodeForwardStepIntoEncoder(
+            exec.ctx.dev,
+            &exec.ctx.pipelines,
+            &step_ref.enc,
+            null,
+            null,
+            false,
+            &exec.scratch_arena,
+            &prep_ref,
+            &exec.weights,
+            exec.cfg,
+            exec.active_route,
+            .tree_verify,
+            tree.tokens[0..tree.len],
+            sl,
+            true,
+            &tel_ref,
+        );
+        _ = try step_ref.commitAndWait();
+        try std.testing.expectEqual(@as(u32, 1), step_ref.total_cbs);
+        try std.testing.expect(!meta_ref.prof_split_active);
+        @memcpy(ref_logits, sl.logits_f32.hostSlice(f32).?[0 .. 4 * VOCAB]);
+
+        // 1b. Multi-CB async flush across strides {0, 2, 3, 4} (`prof_lm_split = false`).
+        for ([_]struct { stride: ?u32, want_cbs: u32 }{
+            .{ .stride = null, .want_cbs = 4 }, // default stride=3 -> L0, L3, L6
+            .{ .stride = 0, .want_cbs = 1 }, // disabled
+            .{ .stride = 2, .want_cbs = 5 }, // L0, L2, L4, L6
+            .{ .stride = 4, .want_cbs = 3 }, // L0, L4
+        }) |sc_tc| {
+            try exec.scratch_arena.reset();
+            const prep_fl = try qwen4.routes.forward_dataflow.prepareForwardStepTree(
+                exec.ctx.dev,
+                &exec.scratch_arena,
+                &exec.weights,
+                exec.cfg,
+                exec.active_route,
+                .tree_verify,
+                tree.tokens[0..tree.len],
+                null,
+                &tree,
+                null,
+                null,
+                sl,
+                true,
+                null,
+                null,
+            );
+            var step_fl = try qwen4.routes.gpu_step.StepScope.begin(&exec.ctx, &exec.scratch_arena);
+            errdefer step_fl.abort();
+            step_fl.verify_flush_stride = sc_tc.stride;
+            var tel_fl: qwen4.call_telemetry.CallTelemetry = .{};
+            const meta_fl = try qwen4.routes.forward_dataflow.encodeForwardStepIntoEncoder(
+                exec.ctx.dev,
+                &exec.ctx.pipelines,
+                &step_fl.enc,
+                &exec.ctx,
+                &step_fl,
+                false,
+                &exec.scratch_arena,
+                &prep_fl,
+                &exec.weights,
+                exec.cfg,
+                exec.active_route,
+                .tree_verify,
+                tree.tokens[0..tree.len],
+                sl,
+                true,
+                &tel_fl,
+            );
+            _ = try step_fl.commitAndWait();
+            try std.testing.expectEqual(sc_tc.want_cbs, step_fl.total_cbs);
+            try std.testing.expect(!meta_fl.prof_split_active);
+            try std.testing.expectEqual(@as(f64, 0.0), meta_fl.prof_trunk_gpu_ms);
+            try std.testing.expectEqual(@as(f64, 0.0), meta_fl.prof_lm_gpu_ms);
+
+            const fl_logits = sl.logits_f32.hostSlice(f32).?[0 .. 4 * VOCAB];
+            for (ref_logits, fl_logits) |rv, fv| {
+                try std.testing.expectEqual(@as(u32, @bitCast(rv)), @as(u32, @bitCast(fv)));
+            }
+        }
+
+        // 1c. Executor `verifySpeculativeTree` path exercises multi-CB async flush with zero drains
+        //     and matches ref argmax across all 4 rows.
+        var am_out: [4]u32 = @splat(0);
+        const rcpt = try exec.verifySpeculativeTree(0, &tree, &am_out, null, &tel);
+        try std.testing.expectEqual(@as(u32, 4), rcpt.command_buffers);
+        try std.testing.expectEqual(@as(u32, 0), rcpt.host_sync_drains);
+        for (0..4) |r| {
+            const want_am = argmaxF32Slice(ref_logits[r * VOCAB .. (r + 1) * VOCAB]);
+            try std.testing.expectEqual(want_am, am_out[r]);
+        }
+    }
+
+    // 2. Executor `runGreedySpeculativeRound` (M=3) also uses async CB flush (`command_buffers == 4`,
+    //    `host_sync_drains == 0`) with zero stale-encoder errors.
+    var draft_out: [2]u32 = @splat(0);
+    var verify_out: [3]u32 = @splat(0);
+    const gr = try exec.runGreedySpeculativeRound(0, 11, 2, &draft_out, &verify_out, null, &tel);
+    try std.testing.expectEqual(@as(u32, 4), gr.receipt.?.command_buffers);
+    try std.testing.expectEqual(@as(u32, 0), gr.receipt.?.host_sync_drains);
+
+    // 3. Negative contract: passing a non-aliasing `enc != &step.enc` alongside `step_opt != null`
+    //    must fail closed with `error.InvalidShape`.
+    try exec.scratch_arena.reset();
+    const prep_neg = try qwen4.routes.forward_dataflow.prepareForwardStepTree(
+        exec.ctx.dev,
+        &exec.scratch_arena,
+        &exec.weights,
+        exec.cfg,
+        exec.active_route,
+        .tree_verify,
+        lin_tree.tokens[0..lin_tree.len],
+        null,
+        &lin_tree,
+        null,
+        null,
+        sl,
+        true,
+        null,
+        null,
+    );
+    var step_neg = try qwen4.routes.gpu_step.StepScope.begin(&exec.ctx, &exec.scratch_arena);
+    defer step_neg.abort();
+    var copy_enc = step_neg.enc;
+    var tel_neg: qwen4.call_telemetry.CallTelemetry = .{};
+    try std.testing.expectError(error.InvalidShape, qwen4.routes.forward_dataflow.encodeForwardStepIntoEncoder(
+        exec.ctx.dev,
+        &exec.ctx.pipelines,
+        &copy_enc,
+        &exec.ctx,
+        &step_neg,
+        false,
+        &exec.scratch_arena,
+        &prep_neg,
+        &exec.weights,
+        exec.cfg,
+        exec.active_route,
+        .tree_verify,
+        lin_tree.tokens[0..lin_tree.len],
+        sl,
+        true,
+        &tel_neg,
+    ));
+
+    std.debug.print("[qwen4 #18 step 5 GPU] PASS: 8L linear+branching tree_verify (M=4) & greedy spec round (M=3) 0-ULP bit-exact, 4 CBs, 0 drains, prof_split=false\n", .{});
 }
