@@ -97,6 +97,13 @@ fn alignUp(v: u64, a: u64) u64 {
     return (v + a - 1) & ~(a - 1);
 }
 
+/// Exact GPU arena capacity rounded to `qs.Arena.init`'s page quantum (`qs.APPLE_PAGE_SIZE`, 16 KiB)
+/// so `planOpen.total_gpu_bytes` (`cLoadBytes`) matches `allocatedGpuArenaBytes()` byte-for-byte (P11).
+fn alignArenaCapacity(n: u64) u64 {
+    const page: u64 = qs.types.APPLE_PAGE_SIZE;
+    return alignUp(@max(n, page), page);
+}
+
 pub const SlotStateSpec = struct {
     max_concurrent: u32,
     gdn_layers: usize,
@@ -771,7 +778,7 @@ pub const MetalExecutor = struct {
         }, load_opts);
         defer planned_w.deinit();
         const weights = &planned_w.weights;
-        const w_arena_bytes = alignUp(planned_w.planned_bytes, 4096);
+        const w_arena_bytes = alignArenaCapacity(planned_w.planned_bytes);
 
         // 4. External PLE table planning via `mw.planWrappedPleTableAny` (P06), P07 missing-table
         //    refusal, and P08 hash override header validation — all BEFORE reading any weights.
@@ -808,7 +815,7 @@ pub const MetalExecutor = struct {
                     for (ext_prefixes) |epfx| {
                         const lbase = std.fmt.bufPrint(&lb_ext, "{s}.layers.{d}", .{ epfx, ple_li }) catch continue;
                         if (try mw.planWrappedPleTableAny(&ext_idx, lbase)) |res| {
-                            ple_arena_bytes = alignUp(res.table.nbytes(), 4096);
+                            ple_arena_bytes = alignArenaCapacity(res.table.nbytes());
                             ext_ple_dir_owned = try allocator.dupe(u8, ext_dir);
                             ext_ple_prefix = epfx;
                             has_ple_table = true;
@@ -944,7 +951,7 @@ pub const MetalExecutor = struct {
             .hc_count = resolved_cfg.hc_count,
             .hidden_size = resolved_cfg.hidden_size,
         };
-        const total_state_bytes = alignUp(try planStateArenaBytes(allocator, state_spec), 4096);
+        const total_state_bytes = alignArenaCapacity(try planStateArenaBytes(allocator, state_spec));
 
         const fast_caps = forward_dataflow.FastWeightCaps.fromWeights(weights, supports_nax);
         var drafter_standalone_scratch: u64 = 0;
@@ -960,7 +967,7 @@ pub const MetalExecutor = struct {
             drafter_chained_scratch = alignUp(16 * 1024 * 1024 + mtp_splitk_b, 4096);
         }
 
-        const scratch_bytes = forward_dataflow.computeExecutorScratchBytesWithDrafter(
+        const scratch_bytes = alignArenaCapacity(forward_dataflow.computeExecutorScratchBytesWithDrafter(
             resolved_cfg,
             active_route,
             context_window,
@@ -977,7 +984,56 @@ pub const MetalExecutor = struct {
             fast_caps,
             drafter_standalone_scratch,
             drafter_chained_scratch,
-        );
+        ));
+
+        // Prove inside `planOpen` (before allocating or reading weights) that `scratch_bytes`
+        // covers every step regime AND drafter standalone/chained scratch (P27, P31, NB3).
+        {
+            const prefill_spec: forward_dataflow.StepScratchSpec = .{
+                .cfg = resolved_cfg,
+                .active_route = active_route,
+                .regime = .prefill,
+                .tokens_in_step = resolved_chunk,
+                .qsa_nb = qsa_pool_blocks,
+                .gdn_hv = gdn_hv,
+                .gdn_hk = gdn_hk,
+                .gdn_dk = gdn_dk,
+                .sh_inter = sh_inter,
+                .ple_emb_dim = ple_emb_dim,
+                .ple_k_size = ple_k_size,
+                .has_ple = has_ple_layer,
+                .ple_n_heads = ple_n_heads,
+                .ple_ngram_size = @max(resolved_cfg.ple.ngram_size, 2),
+                .emit_logits = true,
+                .fast_caps = fast_caps,
+            };
+            var verify_spec = prefill_spec;
+            verify_spec.regime = .tree_verify;
+            verify_spec.tokens_in_step = MAX_STEP_TOKENS;
+            var verify8_spec = prefill_spec;
+            verify8_spec.regime = .tree_verify;
+            verify8_spec.tokens_in_step = @min(MAX_STEP_TOKENS, 8);
+            var decode_spec = prefill_spec;
+            decode_spec.regime = .decode_batch;
+            decode_spec.tokens_in_step = 1;
+            var sub_unpack_spec = prefill_spec;
+            sub_unpack_spec.regime = .prefill;
+            sub_unpack_spec.tokens_in_step = @min(resolved_chunk, forward_dataflow.HINT4L_UNPACK_MIN_M - 1);
+
+            const verify8_chained = alignUp(
+                forward_dataflow.exactStepPersistentBytes(verify8_spec) + drafter_chained_scratch,
+                4096,
+            );
+            const needed_scratch = @max(
+                @max(forward_dataflow.exactStepScratchBytes(prefill_spec), forward_dataflow.exactStepScratchBytes(verify_spec)),
+                @max(
+                    @max(forward_dataflow.exactStepScratchBytes(decode_spec), forward_dataflow.exactStepScratchBytes(sub_unpack_spec)),
+                    @max(verify8_chained, alignUp(drafter_standalone_scratch, 4096)),
+                ),
+            );
+            std.debug.assert(scratch_bytes >= needed_scratch);
+            if (scratch_bytes < needed_scratch) return error.ArenaOutOfMemory;
+        }
 
         // 8. Total memory budget check INCLUDING drafter BEFORE allocating or reading any weights (P09, P10).
         const total_gpu_bytes: u64 = w_arena_bytes + ple_arena_bytes + total_state_bytes + scratch_bytes + df2_arena_bytes;
@@ -1202,10 +1258,8 @@ pub const MetalExecutor = struct {
         errdefer scratch_arena.deinit();
         _ = scratch_arena.buf.wire();
 
-        // Startup fail-closed dry-run proof: verify the scratch arena can hold BOTH a full
-        // `resolved_chunk` step at full `context_window` (`qsa_pool_blocks`), a full
-        // `MAX_STEP_TOKENS` verify/decode step (including hoisted verify buffers, P31), AND
-        // drafter append/draft scratch after `PHASE_PERSISTENT` (P27).
+        // Startup invariant check: `planOpen` already proved `scratch_bytes` covers every regime
+        // and drafter scratch before weights were read; dry-run assert on the live arena.
         const prefill_spec: forward_dataflow.StepScratchSpec = .{
             .cfg = resolved_cfg,
             .active_route = active_route,
@@ -1224,26 +1278,24 @@ pub const MetalExecutor = struct {
             .emit_logits = true,
             .fast_caps = fast_caps,
         };
-        _ = try forward_dataflow.dryRunVerifyScratch(&scratch_arena, prefill_spec);
+        _ = forward_dataflow.dryRunVerifyScratch(&scratch_arena, prefill_spec) catch unreachable;
         var verify_spec = prefill_spec;
         verify_spec.regime = .tree_verify;
         verify_spec.tokens_in_step = MAX_STEP_TOKENS;
-        _ = try forward_dataflow.dryRunVerifyScratch(&scratch_arena, verify_spec);
+        _ = forward_dataflow.dryRunVerifyScratch(&scratch_arena, verify_spec) catch unreachable;
         var verify8_spec = prefill_spec;
         verify8_spec.regime = .tree_verify;
         verify8_spec.tokens_in_step = @min(MAX_STEP_TOKENS, 8);
-        _ = try forward_dataflow.dryRunVerifyScratchWithExtra(&scratch_arena, verify8_spec, open_plan.drafter_chained_scratch_bytes);
-        if (open_plan.drafter_standalone_scratch_bytes > scratch_arena.capacity()) {
-            return error.ArenaOutOfMemory;
-        }
+        _ = forward_dataflow.dryRunVerifyScratchWithExtra(&scratch_arena, verify8_spec, open_plan.drafter_chained_scratch_bytes) catch unreachable;
+        std.debug.assert(open_plan.drafter_standalone_scratch_bytes <= scratch_arena.capacity());
         var decode_spec = prefill_spec;
         decode_spec.regime = .decode_batch;
         decode_spec.tokens_in_step = 1;
-        _ = try forward_dataflow.dryRunVerifyScratch(&scratch_arena, decode_spec);
+        _ = forward_dataflow.dryRunVerifyScratch(&scratch_arena, decode_spec) catch unreachable;
         var sub_unpack_spec = prefill_spec;
         sub_unpack_spec.regime = .prefill;
         sub_unpack_spec.tokens_in_step = @min(resolved_chunk, forward_dataflow.HINT4L_UNPACK_MIN_M - 1);
-        _ = try forward_dataflow.dryRunVerifyScratch(&scratch_arena, sub_unpack_spec);
+        _ = forward_dataflow.dryRunVerifyScratch(&scratch_arena, sub_unpack_spec) catch unreachable;
         const t_after_alloc = gpu_step.monotonicNowNs();
 
         // Execute pending load-time BF16 -> Q4-G64 MTP quantization jobs via `scratch_arena`
@@ -1255,7 +1307,7 @@ pub const MetalExecutor = struct {
         const t_after_lm_q2 = gpu_step.monotonicNowNs();
 
         var dflash2_opt: ?drafter_dflash2.DFlash2Weights = if (open_plan.df2_path) |df2_dir|
-            try drafter_dflash2.loadFromDir(allocator, &ctx, &scratch_arena, df2_dir, active_route, open_plan.df2_q4)
+            try drafter_dflash2.loadFromDirWithPlan(allocator, &ctx, &scratch_arena, df2_dir, active_route, open_plan.df2_q4, open_plan.df2_plan.?)
         else
             null;
         errdefer if (dflash2_opt) |*dw| dw.deinit();
@@ -1448,6 +1500,19 @@ pub const MetalExecutor = struct {
             .last_runtime_compile_count = rt_after_init,
             .verify_ready = is_verify_ready,
         };
+    }
+
+    /// Total GPU arena bytes actually allocated by `init` across weights, external PLE, slot state,
+    /// scratch, and optional DFlash2 drafter (matches `planOpen.total_gpu_bytes` / `cLoadBytes`, P11).
+    pub fn allocatedGpuArenaBytes(self: *const MetalExecutor) u64 {
+        var total: u64 = self.weights_arena.capacity() +
+            self.state_arena.capacity() +
+            self.scratch_arena.capacity();
+        if (self.ple_arena) |pa| total += pa.capacity();
+        if (self.dflash2) |dw| {
+            if (dw.arena) |da| total += da.capacity();
+        }
+        return total;
     }
 
     pub fn deinit(self: *MetalExecutor) void {

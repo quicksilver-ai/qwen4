@@ -1564,6 +1564,9 @@ test "qwen4 C-ABI qs_model_vtable_v1 live GPU E2E over real SafeTensors checkpoi
             .options_json = qwen4.vtable.Str.of(case.opts_json),
             .host = &host,
         };
+        var reported_bytes: u64 = 0;
+        try std.testing.expect(vt.load_bytes(&open_req, &reported_bytes).isOk());
+
         var info: qwen4.vtable.QsModelInfo = .{};
         var ov: qwen4.vtable.Verdict = .{};
         const handle = vt.open(&open_req, &info, &ov) orelse {
@@ -1573,6 +1576,36 @@ test "qwen4 C-ABI qs_model_vtable_v1 live GPU E2E over real SafeTensors checkpoi
         defer vt.close(handle);
         try std.testing.expect(ov.isOk());
         try std.testing.expect(std.mem.indexOf(u8, info.startup.slice(), "gpu=metal4-kgdag") != null);
+        // P11 live GPU proof: `load_bytes` equals the exact sum of GPU arena capacities allocated by `open`.
+        try std.testing.expectEqual(reported_bytes, qwen4.vtable.allocatedGpuArenaBytesForTest(handle).?);
+
+        // P11 live GPU proof at production chunk sizes (512 and 18432) on routes/hint8.
+        if (case.is_hint8) {
+            for ([_]struct { ctx: u32, opts: []const u8 }{
+                .{ .ctx = 1024, .opts = "{\"route\":\"hint8\",\"prefill_chunk\":512}" },
+                .{ .ctx = 18432, .opts = "{\"route\":\"hint8\",\"prefill_chunk\":18432}" },
+            }) |p11| {
+                const p11_req: qwen4.vtable.Open = .{
+                    .model_dir = qwen4.vtable.Str.of(case.dir),
+                    .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+                    .config_json = qwen4.vtable.Str.of(case.cfg_json),
+                    .context = p11.ctx,
+                    .max_concurrent = 1,
+                    .memory_budget = 2 * 1024 * 1024 * 1024,
+                    .settings_json = .{},
+                    .options_json = qwen4.vtable.Str.of(p11.opts),
+                    .host = &host,
+                };
+                var p11_rep: u64 = 0;
+                try std.testing.expect(vt.load_bytes(&p11_req, &p11_rep).isOk());
+                var p11_info: qwen4.vtable.QsModelInfo = .{};
+                var p11_ov: qwen4.vtable.Verdict = .{};
+                const p11_h = vt.open(&p11_req, &p11_info, &p11_ov) orelse return error.TestUnexpectedResult;
+                defer vt.close(p11_h);
+                try std.testing.expect(p11_ov.isOk());
+                try std.testing.expectEqual(p11_rep, qwen4.vtable.allocatedGpuArenaBytesForTest(p11_h).?);
+            }
+        }
 
         var slot: u32 = 99;
         var cached: u32 = 99;

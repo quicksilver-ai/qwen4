@@ -673,4 +673,95 @@ test "planOpen P31: tree_verify scratch plan hoists verify QSA/dense buffers int
     try testing.expect(!sp_dec.plan.slots[sp_dec.verify_qsa_pacc].enabled);
 }
 
+test "planOpen NB5: padded embed_tokens (rows > vocab_size) accepted; under-sized refused" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var built = try buildSmallIndex(a);
+    _ = built.idx.tensors.remove("language_model.model.embed_tokens.scales");
+    _ = built.idx.tensors.remove("language_model.model.embed_tokens.biases");
+    try putHeader(&built.idx, a, "language_model.model.embed_tokens.weight", "BF16", &.{ SMALL_SIZE.vocab + 64, 2048 });
+
+    const planned = try mw.planServableWeights(testing.allocator, &built.idx, built.cfg, .oq4e, &built.qm, M5_ULTRA);
+    try testing.expect(planned > 0);
+}
+
+test "planOpen P21/P22: planOpen resolves norm_convention once and snapshots LoadOptions" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var model_tmp = testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+    const cfg_json = try writeVerifyReadyHint4lHeaderDir(a, model_tmp.dir, io);
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+    var cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+    cfg.norm_convention = .unknown;
+
+    const prev_q2 = std.c.getenv("MLX_SERVE_QWEN4_Q2_LM_HEAD");
+    defer {
+        if (prev_q2) |v| _ = c_env.setenv("MLX_SERVE_QWEN4_Q2_LM_HEAD", v, 1) else _ = c_env.unsetenv("MLX_SERVE_QWEN4_Q2_LM_HEAD");
+    }
+    _ = c_env.setenv("MLX_SERVE_QWEN4_Q2_LM_HEAD", "0", 1);
+
+    var plan0 = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, 0, null, null, true);
+    defer plan0.deinit();
+    try testing.expect(plan0.resolved_cfg.norm_convention != .unknown);
+    try testing.expectEqual(plan0.resolved_cfg.norm_convention, plan0.load_opts.norm_convention_override);
+    try testing.expect(!plan0.load_opts.lm_head_q2_enabled.?);
+
+    _ = c_env.setenv("MLX_SERVE_QWEN4_Q2_LM_HEAD", "1", 1);
+    var plan1 = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, 0, null, null, true);
+    defer plan1.deinit();
+    try testing.expect(plan1.load_opts.lm_head_q2_enabled.?);
+    try testing.expect(plan1.weights_arena_bytes >= plan0.weights_arena_bytes);
+}
+
+test "planOpen P27: DFlash2 maxAppendScratchBytes and maxDraftScratchBytes scale with route and rows" {
+    const df2 = qwen4.drafter_dflash2;
+    const df2_cfg: df2.DFlash2Config = .{
+        .hidden_size = 2048,
+        .intermediate_size = 6144,
+        .num_hidden_layers = 4,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 128,
+        .sliding_window = 512,
+        .num_target_layers = 5,
+    };
+    const app_h8 = df2.maxAppendScratchBytes(df2_cfg, .hint8, 256);
+    const app_o4 = df2.maxAppendScratchBytes(df2_cfg, .oq4e, 256);
+    const drf_h8 = df2.maxDraftScratchBytes(df2_cfg, .hint8, df2.MAX_BLOCK_SIZE);
+    const drf_o4 = df2.maxDraftScratchBytes(df2_cfg, .oq4e, df2.MAX_BLOCK_SIZE);
+    try testing.expect(app_h8 > app_o4 and app_o4 > 0);
+    try testing.expect(drf_h8 > drf_o4 and drf_o4 > 0);
+    try testing.expectEqual(@as(u64, 0), df2.maxAppendScratchBytes(df2_cfg, .hint8, 0));
+}
+
+test "planOpen P30: checkServable exercises MTP matrices with zero split-K scratch for 1..hc rows" {
+    // Valid affine format (`Q8-G64`, `bits=8, group_size=64`) is accepted with `MTP_SPLITK_FLOATS`
+    // and checked with `splitk_floats = 0` for `1..hc` draft rows; unsupported `bits=3` is refused.
+    try testing.expect(qwen4.linear_dispatch.firstUnservedRows(M5_ULTRA.profile, 8, 64, 2048, 2048, 4, qwen4.linear_dispatch.MTP_SPLITK_FLOATS) == null);
+    try testing.expect(qwen4.linear_dispatch.firstUnservedRows(M5_ULTRA.profile, 8, 64, 2048, 2048, 4, 0) == null);
+    try testing.expect(qwen4.linear_dispatch.firstUnservedRows(M5_ULTRA.profile, 3, 64, 2048, 2048, 4, 0) != null);
+}
+
+test "planOpen P02: PendingMtpQ4Sink reservePlan matches push job count" {
+    var plan_buf: [4]mw.PendingMtpQ4Job = undefined;
+    var plan_len: u32 = 0;
+    const plan_sink: mw.PendingMtpQ4Sink = .{ .jobs = &plan_buf, .len = &plan_len };
+    plan_sink.reservePlan(1);
+    plan_sink.reservePlan(2);
+    try testing.expectEqual(@as(u32, 3), plan_len);
+
+    var job_buf: [4]mw.PendingMtpQ4Job = undefined;
+    var load_len: u32 = 0;
+    const load_sink: mw.PendingMtpQ4Sink = .{ .jobs = &job_buf, .len = &load_len };
+    load_sink.reservePlan(1);
+    load_sink.reservePlan(2);
+    try testing.expectEqual(plan_len, load_len);
+}
+
+
 

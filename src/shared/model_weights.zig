@@ -2597,8 +2597,8 @@ fn loadEmbedTokens(
     const w_name = std.fmt.bufPrint(&wb, "{s}.weight", .{embed_base}) catch return error.MissingRequiredWeight;
     const w_rec = idx.get(w_name) orelse return error.TensorNotFound;
     if (w_rec.entry.ndim != 2) return error.InvalidDimensions;
-    if (vocab_size > 0 and w_rec.entry.shape[0] != @as(u64, vocab_size)) {
-        setRefusalFmt("{s}: expected vocab_size={d}, got shape=[{d},{d}]", .{
+    if (vocab_size > 0 and w_rec.entry.shape[0] < @as(u64, vocab_size)) {
+        setRefusalFmt("{s}: expected rows >= vocab_size={d}, got shape=[{d},{d}]", .{
             w_name,
             vocab_size,
             w_rec.entry.shape[0],

@@ -688,7 +688,7 @@ pub fn planWeightsMeta(
         }
     }
     const exact_bytes = sink.plan.offset;
-    const arena_bytes: u64 = std.mem.alignForward(u64, @max(exact_bytes, 64 * 1024), 4096);
+    const arena_bytes: u64 = std.mem.alignForward(u64, @max(exact_bytes, 64 * 1024), qs.types.APPLE_PAGE_SIZE);
     return .{
         .config = cfg,
         .exact_bytes = exact_bytes,
@@ -843,35 +843,30 @@ fn executePendingQ4Jobs(
     }
 }
 
-/// Loads a DFlash2 drafter directory (`config.json` + `model.safetensors`) into its own GPU `qs.Arena`.
-pub fn loadFromDir(
+/// Loads a DFlash2 drafter directory using a pre-validated `DFlash2OpenPlan` from `planOpen`
+/// (single decider: does not re-parse `config.json` or re-plan the arena, and allocates `q4_jobs`
+/// before creating the GPU arena so `arena` can never leak on OOM).
+pub fn loadFromDirWithPlan(
     allocator: Allocator,
     ctx: *qs.Context,
     scratch: *qs.Arena,
     dir_path: []const u8,
     active_route: route.ActiveRoute,
     quantize_to_q4: bool,
+    plan: DFlash2OpenPlan,
 ) DFlash2Error!DFlash2Weights {
-    const io = std.Io.Threaded.global_single_threaded.io();
-    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch return error.DFlash2DirNotFound;
-    defer dir.close(io);
-
-    const cfg_bytes = dir.readFileAlloc(io, "config.json", allocator, .limited(1 << 20)) catch return error.DFlash2ConfigNotFound;
-    defer allocator.free(cfg_bytes);
-    const cfg = try DFlash2Config.parseFromJson(allocator, cfg_bytes);
-    try validateGeometry(cfg);
-
+    const cfg = plan.config;
     var idx = ckpt.indexCheckpointDir(allocator, dir_path) catch return error.DFlash2WeightsNotFound;
     defer idx.deinit();
 
-    const exact_bytes = try planWeightsArenaBytes(allocator, &idx, cfg, active_route, quantize_to_q4);
-    const arena_cap: usize = std.mem.alignForward(usize, @max(@as(usize, @intCast(exact_bytes)), 64 * 1024), 4096);
-    const arena = try ctx.createArena(arena_cap);
-
+    // Allocate host job slice BEFORE creating the GPU arena so an allocator OOM cannot leak `arena` (B2).
     const q4_jobs = try allocator.alloc(model_weights.PendingMtpQ4Job, q4JobCapacity(cfg));
     defer allocator.free(q4_jobs);
     var q4_len: u32 = 0;
     const pq: ?model_weights.PendingMtpQ4Sink = if (quantize_to_q4) .{ .jobs = q4_jobs, .len = &q4_len } else null;
+
+    const arena_cap: usize = @intCast(plan.arena_bytes);
+    const arena = try ctx.createArena(arena_cap);
 
     const LoadCtx = struct {
         allocator: Allocator,
@@ -917,6 +912,19 @@ pub fn loadFromDir(
             .len = &q4_len,
         },
     );
+}
+
+/// Loads a DFlash2 drafter directory (`config.json` + `model.safetensors`) into its own GPU `qs.Arena`.
+pub fn loadFromDir(
+    allocator: Allocator,
+    ctx: *qs.Context,
+    scratch: *qs.Arena,
+    dir_path: []const u8,
+    active_route: route.ActiveRoute,
+    quantize_to_q4: bool,
+) DFlash2Error!DFlash2Weights {
+    const plan = try planFromDir(allocator, dir_path, active_route, quantize_to_q4, 0, 0);
+    return loadFromDirWithPlan(allocator, ctx, scratch, dir_path, active_route, quantize_to_q4, plan);
 }
 
 fn finalizeArenaLoad(

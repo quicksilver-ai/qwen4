@@ -3899,6 +3899,9 @@ pub fn encodeForwardStepIntoEncoder(
     const vc_gdn_replay_valid = is_readonly_verify;
     var gdn_idx: usize = 0;
     var full_idx: usize = 0;
+    var fallback_qsa_tail_len: ?u32 = null;
+    var fallback_qsa_n_new: ?u32 = null;
+    var fallback_dense_total_kv: ?i32 = null;
     var pending_qsa_nb: [128]u32 = @splat(0);
     var pending_qsa_rem: [128]u32 = @splat(0);
     var ple_conv_updated = false;
@@ -4964,14 +4967,22 @@ pub fn encodeForwardStepIntoEncoder(
                         const gids_v = if (prep.tree_qsa_gids != null and tail_len == prep.tree_qsa_tail_len and n_new_v == prep.tree_qsa_n_new)
                             prep.tree_qsa_gids.?
                         else blk_gv: {
-                            const gids = try viewAs(sc.verify_qsa_gids.?, &.{@intCast(n_new_v * m_u32 * qsa_blk_sz)}, .int32);
-                            const vflags_tmp = try viewAs(sc.verify_qsa_vflags.?, &.{@intCast(n_new_v * m_u32)}, .int32);
-                            if (is_branching_tree) {
-                                prep.verify_tree.?.fillQsaScoreExtraTables(gids.hostSlice(i32).?, vflags_tmp.hostSlice(i32).?, tail_len, n_new_v, qsa_blk_sz);
+                            // Hoisted always-live fallback buffers are safe across layers only when
+                            // every full-attention layer in the step shares identical (tail_len, n_new_v).
+                            if (fallback_qsa_tail_len) |prev_tl| {
+                                std.debug.assert(prev_tl == tail_len and fallback_qsa_n_new.? == n_new_v);
                             } else {
-                                drafter_mtp.fillLinearScoreExtraTables(gids.hostSlice(i32).?, vflags_tmp.hostSlice(i32).?, m_u32, tail_len, n_new_v, qsa_blk_sz);
+                                const gids_init = try viewAs(sc.verify_qsa_gids.?, &.{@intCast(n_new_v * m_u32 * qsa_blk_sz)}, .int32);
+                                const vflags_tmp = try viewAs(sc.verify_qsa_vflags.?, &.{@intCast(n_new_v * m_u32)}, .int32);
+                                if (is_branching_tree) {
+                                    prep.verify_tree.?.fillQsaScoreExtraTables(gids_init.hostSlice(i32).?, vflags_tmp.hostSlice(i32).?, tail_len, n_new_v, qsa_blk_sz);
+                                } else {
+                                    drafter_mtp.fillLinearScoreExtraTables(gids_init.hostSlice(i32).?, vflags_tmp.hostSlice(i32).?, m_u32, tail_len, n_new_v, qsa_blk_sz);
+                                }
+                                fallback_qsa_tail_len = tail_len;
+                                fallback_qsa_n_new = n_new_v;
                             }
-                            break :blk_gv gids;
+                            break :blk_gv try viewAs(sc.verify_qsa_gids.?, &.{@intCast(n_new_v * m_u32 * qsa_blk_sz)}, .int32);
                         };
                         const vflags_v = if (prep.tree_qsa_vflags != null and tail_len == prep.tree_qsa_tail_len and n_new_v == prep.tree_qsa_n_new)
                             prep.tree_qsa_vflags.?
@@ -5062,7 +5073,12 @@ pub fn encodeForwardStepIntoEncoder(
                     if (is_branching_tree) {
                         const mask_bf16 = prep.tree_dense_mask orelse blk_dm: {
                             const dm = try viewAs(sc.verify_dense_mask.?, &.{ 1, 1, m, total_kv }, .bfloat16);
-                            prep.verify_tree.?.fillDenseSdpaTreeMaskBf16(dm.hostSlice(u16).?, slot_state.kv_pos);
+                            if (fallback_dense_total_kv) |prev_tkv| {
+                                std.debug.assert(prev_tkv == total_kv);
+                            } else {
+                                prep.verify_tree.?.fillDenseSdpaTreeMaskBf16(dm.hostSlice(u16).?, slot_state.kv_pos);
+                                fallback_dense_total_kv = total_kv;
+                            }
                             break :blk_dm dm;
                         };
                         try qs.ops.sdpaMlxBf16Masked(

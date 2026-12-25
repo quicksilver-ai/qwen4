@@ -281,7 +281,7 @@ pub fn main(init: std.process.Init) !void {
     // Emit manifest entries matching the exact `lang_ver` queried by `PipelineCache`:
     // - Cataloged `qs.metal_units` with a declared std (e.g. `qs_mlx_nax_splitk_accum` = `.metal3_2`)
     //   use `declaredMetalStd(source).langVer()`.
-    // - All other Metal 4.0 units emit BOTH Metal 4.0 (0x00040000, macOS 26 / m512-1) and
+    // - All other Metal 4.0 units emit BOTH Metal 4.0 (0x00040000, macOS 26 / M5 Ultra) and
     //   Metal 4.1 (0x00040001, macOS 27) pointing at the SAME single `.metallib` archive.
     const default_lang_vers = [_]u32{ qs.math_mode.MetalStd.metal4_0.langVer(), (4 << 16) | 1 };
     for (0..num_buckets) |bi| {

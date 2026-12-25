@@ -1536,7 +1536,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             // Also capture D1 load-time Q4-G64 MTP (`fc_emb`, `fc_hid`, `joined_qkvi`, `o_proj`,
             // `shared_gate_up`, `shared_down`, `experts = .q4_g64`) AND D3 1-CB chained verify
             // (`encodeForwardStepIntoEncoder` with `DeviceVerifyInput` + `encodePleGatherDevice`)
-            // so real `m512-1` checkpoints with `MLX_SERVE_QWEN4_MTP_Q4=1` hit `rt_jit == 0`!
+            // so real M5 Ultra checkpoints with `MLX_SERVE_QWEN4_MTP_Q4=1` hit `rt_jit == 0`!
             var q4_mtp_arena = try ctx.createArena(512 * 1024 * 1024);
             defer q4_mtp_arena.deinit();
             var mtp_self_q4 = weights.layers[3].attn.full;

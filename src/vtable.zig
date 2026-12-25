@@ -6,6 +6,8 @@
 //! or `probe`. Supports both `routes/hint8` and `routes/oq4e` from one binary.
 
 const std = @import("std");
+const qs = @import("quicksilver");
+const turbonax_nax_bf16 = @import("turbonax_nax_bf16");
 const engine_mod = @import("engine.zig");
 const route_mod = @import("route.zig");
 const config_mod = @import("config.zig");
@@ -209,22 +211,31 @@ const Handle = struct {
 };
 
 fn verdictFromOpenError(err: anyerror) Verdict {
+    const detail = model_weights.refusal();
+    const withDetail = struct {
+        fn make(code: Verdict.Code, fallback: []const u8, d: []const u8) Verdict {
+            return .{ .code = code, .why = Str.of(if (d.len > 0) d else fallback) };
+        }
+    }.make;
     return switch (err) {
-        error.RoutePackMismatch => Verdict.refuse(.unsupported, "qwen4 route does not match model pack format"),
-        error.UnsupportedModelType => Verdict.refuse(.unsupported, "unsupported model_type for qwen4"),
-        error.UnknownPackFormat => Verdict.refuse(.unsupported, "unknown qwen4 pack format"),
-        error.InvalidRouteValue => Verdict.refuse(.unsupported, "invalid options_json key 'route' (expected auto|hint8|oq4e)"),
-        error.InvalidPrefillChunkValue => Verdict.refuse(.unsupported, "invalid options_json key 'prefill_chunk' (expected integer >= 1)"),
-        error.UnknownOptionKey => Verdict.refuse(.unsupported, "unknown key in options_json (allowed: route, prefill_chunk)"),
-        error.MemoryBudgetExceeded => Verdict.refuse(.too_large, "qwen4 memory requirement exceeds memory_budget"),
-        error.MissingPleTable => Verdict.refuse(.unsupported, "qwen4 config has PLE layers but no PLE table was found"),
-        error.UnexpectedPleTensors => Verdict.refuse(.unsupported, "qwen4 checkpoint has PLE tensors but config has no ple_layer_ids"),
-        error.InvalidPleHashOverride => Verdict.refuse(.unsupported, "qwen4 PLE hash override tensor has invalid dtype or length"),
-        error.UnsupportedDFlash2Geometry => Verdict.refuse(.unsupported, "qwen4 DFlash2 drafter geometry is unsupported"),
-        error.VerifyUnsupported => Verdict.refuse(.unsupported, "qwen4 drafter configured on pack that cannot verify"),
-        error.ConfigFileNotFound => Verdict.refuse(.failed, "config.json not found"),
-        error.InvalidJson, error.InvalidOptionsJson, error.MalformedConfig => Verdict.refuse(.failed, "malformed json"),
-        else => Verdict.refuse(.failed, "qwen4 open failed"),
+        error.RoutePackMismatch => withDetail(.unsupported, "qwen4 route does not match model pack format", detail),
+        error.UnsupportedModelType => withDetail(.unsupported, "unsupported model_type for qwen4", detail),
+        error.UnknownPackFormat => withDetail(.unsupported, "unknown qwen4 pack format", detail),
+        error.InvalidRouteValue => withDetail(.unsupported, "invalid options_json key 'route' (expected auto|hint8|oq4e)", detail),
+        error.InvalidPrefillChunkValue => withDetail(.unsupported, "invalid options_json key 'prefill_chunk' (expected integer >= 1)", detail),
+        error.UnknownOptionKey => withDetail(.unsupported, "unknown key in options_json (allowed: route, prefill_chunk)", detail),
+        error.MemoryBudgetExceeded, error.ArenaOutOfMemory => withDetail(.too_large, "qwen4 memory requirement exceeds memory_budget", detail),
+        error.MissingPleTable => withDetail(.unsupported, "qwen4 config has PLE layers but no PLE table was found", detail),
+        error.UnexpectedPleTensors => withDetail(.unsupported, "qwen4 checkpoint has PLE tensors but config has no ple_layer_ids", detail),
+        error.InvalidPleHashOverride => withDetail(.unsupported, "qwen4 PLE hash override tensor has invalid dtype or length", detail),
+        error.UnsupportedSafetensorsDType => withDetail(.unsupported, "qwen4 checkpoint contains an unsupported safetensors dtype", detail),
+        error.InvalidDimensions => withDetail(.unsupported, "qwen4 checkpoint tensor dimensions do not match config", detail),
+        error.UnsupportedLinearLayout => withDetail(.unsupported, "qwen4 checkpoint linear layout is unsupported on this device", detail),
+        error.UnsupportedDFlash2Geometry => withDetail(.unsupported, "qwen4 DFlash2 drafter geometry is unsupported", detail),
+        error.VerifyUnsupported => withDetail(.unsupported, "qwen4 drafter configured on pack that cannot verify", detail),
+        error.ConfigFileNotFound => withDetail(.failed, "config.json not found", detail),
+        error.InvalidJson, error.InvalidOptionsJson, error.MalformedConfig => withDetail(.failed, "malformed json", detail),
+        else => withDetail(.failed, @errorName(err), detail),
     };
 }
 
@@ -254,9 +265,17 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
     const resolved_chunk = route_mod.resolvePrefillChunk(opts.prefill_chunk, ctx_win);
     const model_dir = o.model_dir.slice();
 
-    // Single-owner `planOpen` for real checkpoints (P11): exact sum of weights + PLE + state +
-    // scratch + drafter, matching what `open` allocates byte-for-byte.
+    // Single-owner `planOpen` for real checkpoints (P11): query the real device profile + NAX
+    // capability (B1) so `load_bytes` and `open` never disagree on servability or arena bytes.
     if (model_dir.len > 0 and metal_exec.MetalExecutor.hasSafetensorsWeights(alloc, model_dir)) {
+        var dev_profile: ?turbonax_nax_bf16.affine_matmul.DeviceProfile = null;
+        var supports_nax = true;
+        if (qs.Device.initDefault()) |dev_val| {
+            var dev = dev_val;
+            defer dev.deinit();
+            dev_profile = .fromDevice(&dev);
+            supports_nax = dev.info.supportsNax();
+        } else |_| {}
         var plan = metal_exec.MetalExecutor.planOpen(
             alloc,
             model_dir,
@@ -267,8 +286,8 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
             conc,
             0,
             null,
-            null,
-            true,
+            dev_profile,
+            supports_nax,
         ) catch |err| {
             return verdictFromOpenError(err);
         };
@@ -373,6 +392,13 @@ pub fn slotPositionSnapshotForTest(model: *anyopaque, slot: u32) SlotPositionSna
         .kv_pos = gpu_kv,
         .gdn_buf_idx = gpu_gdn,
     };
+}
+
+/// Test-only helper returning the exact sum of GPU arena capacities allocated by `open` (P11).
+pub fn allocatedGpuArenaBytesForTest(model: *anyopaque) ?u64 {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const g = h.gpu orelse return null;
+    return g.allocatedGpuArenaBytes();
 }
 
 pub fn internalMaxDraftTokens(model: *anyopaque) u32 {
@@ -480,17 +506,13 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
             ) catch |err| switch (err) {
                 error.MetalNaxUnavailable => null,
                 else => {
-                    const why = if (err == error.UnsupportedLinearLayout or err == error.VerifyUnsupported) model_weights.refusal() else @errorName(err);
+                    const v = verdictFromOpenError(err);
+                    const why = v.why.slice();
                     var msg_buf: [512]u8 = undefined;
                     const msg = std.fmt.bufPrint(&msg_buf, "qwen4 MetalExecutor.init failed (ctx={d} chunk={d}): {s}", .{ e.context_window, e.prefill_chunk, why }) catch "qwen4 MetalExecutor.init failed";
                     self.o.host.log(self.o.host.ctx, 2, Str.of(msg));
                     if (err != error.VerifyUnsupported) std.log.err("{s}", .{msg});
-                    self.out_verdict.* = if (err == error.MemoryBudgetExceeded or err == error.ArenaOutOfMemory)
-                        .{ .code = .too_large, .why = Str.of(why) }
-                    else if (err == error.VerifyUnsupported)
-                        .{ .code = .unsupported, .why = Str.of(why) }
-                    else
-                        .{ .code = .failed, .why = Str.of(why) };
+                    self.out_verdict.* = v;
                     return err;
                 },
             };
