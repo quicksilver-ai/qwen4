@@ -14,6 +14,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const turbonax = @import("turbonax");
+const turbonax_nax_bf16 = @import("turbonax_nax_bf16");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const turbonax_dense_int8 = @import("turbonax_dense_int8");
 const turbonax_qsa = @import("turbonax_qsa");
@@ -44,6 +45,7 @@ pub const DataflowError = qs.Error ||
     turbonax.nax_int8.moe_det_i32.DispatchError ||
     turbonax_nax_int8.DispatchError ||
     turbonax_nax_int8.q2_lm_head.Error ||
+    turbonax_nax_bf16.moe_decode.DispatchError ||
     turbonax.nax_bf16.sigtab_gates.DispatchError ||
     turbonax.attn.bf16.DispatchError ||
     turbonax.attn.int8.DispatchError ||
@@ -1112,6 +1114,7 @@ pub const StepScratchTensors = struct {
     r_logits_bf16: ?qs.Tensor,
     moe_dec_y1: ?qs.Tensor,
     moe_dec_act: ?qs.Tensor,
+    oq4e_moe_h: ?qs.Tensor,
     hyb_active_exp: ?qs.Tensor,
     hyb_exp_off: ?qs.Tensor,
     hyb_num_active: ?qs.Tensor,
@@ -1306,6 +1309,7 @@ pub const StepScratchPlan = struct {
     r_logits_bf16: usize,
     moe_dec_y1: usize,
     moe_dec_act: usize,
+    oq4e_moe_h: usize,
     hyb_active_exp: usize,
     hyb_exp_off: usize,
     hyb_num_active: usize,
@@ -1547,6 +1551,7 @@ pub const StepScratchPlan = struct {
             .r_logits_bf16 = slots[self.r_logits_bf16],
             .moe_dec_y1 = slots[self.moe_dec_y1],
             .moe_dec_act = slots[self.moe_dec_act],
+            .oq4e_moe_h = slots[self.oq4e_moe_h],
             .hyb_active_exp = slots[self.hyb_active_exp],
             .hyb_exp_off = slots[self.hyb_exp_off],
             .hyb_num_active = slots[self.hyb_num_active],
@@ -1914,6 +1919,17 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const moe_dec_m: i32 = @intCast(@min(spec.tokens_in_step, turbonax_nax_int8.hint4l_moe_decode.HINT4L_DECODE_S1_DOMAIN.max_m));
     const moe_dec_y1 = plan.addInPhase("moe_dec_y1", &.{ moe_dec_m * 9, 1024 }, .bfloat16, has_hint4l_dec_moe, PHASE_MOE) catch unreachable;
     const moe_dec_act = plan.addInPhase("moe_dec_act", &.{ moe_dec_m * 9, 512 }, .bfloat16, has_hint4l_dec_moe, PHASE_MOE) catch unreachable;
+    const has_oq4e_dec_moe = spec.active_route == .oq4e and
+        spec.tokens_in_step >= 1 and
+        spec.tokens_in_step <= turbonax_nax_bf16.moe_decode.MAX_ROWS and
+        spec.cfg.num_experts_per_tok == turbonax_nax_bf16.moe_decode.SUPPORTED_TOPK;
+    const oq4e_moe_stride: i32 = @intCast(turbonax_nax_bf16.moe_decode.scratchStride(
+        spec.cfg.num_experts_per_tok,
+        spec.cfg.moe_intermediate_size,
+        @max(spec.sh_inter, 1),
+        true,
+    ));
+    const oq4e_moe_h = plan.addInPhase("oq4e_moe_h", &.{ m, oq4e_moe_stride }, .bfloat16, has_oq4e_dec_moe, PHASE_MOE) catch unreachable;
     const has_hint4l_smallm_moe = spec.active_route == .hint8 and
         spec.tokens_in_step > turbonax_nax_int8.hint4l_moe_decode.HINT4L_DECODE_S1_DOMAIN.max_m and
         spec.tokens_in_step <= turbonax_nax_int8.hint4l_moe_hybrid.HYBRID_MAX_M and
@@ -2104,6 +2120,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .r_logits_bf16 = r_logits_bf16,
         .moe_dec_y1 = moe_dec_y1,
         .moe_dec_act = moe_dec_act,
+        .oq4e_moe_h = oq4e_moe_h,
         .hyb_active_exp = hyb_active_exp,
         .hyb_exp_off = hyb_exp_off,
         .hyb_num_active = hyb_num_active,
@@ -2452,6 +2469,145 @@ pub fn encodeStockRouting(
     _ = try qwen4_model.dispatch.encodeMoeRouterTopkMlx(dev, pcache, enc, .{ .logits = logits, .inds = inds, .scores = scores, .topk = topk });
 }
 
+fn canUseOq4eMoeDecodeFolded(
+    moe: *const model_weights.MoeTensorBlock,
+    cfg: config.Config,
+    m_u32: u32,
+    sh_inter: i32,
+) bool {
+    if (m_u32 == 0 or m_u32 > turbonax_nax_bf16.moe_decode.MAX_ROWS) return false;
+    if (cfg.num_experts_per_tok != turbonax_nax_bf16.moe_decode.SUPPORTED_TOPK) return false;
+    if (cfg.hidden_size < 512 or (cfg.hidden_size % 512) != 0) return false;
+    if (cfg.moe_intermediate_size < 64 or (cfg.moe_intermediate_size % 64) != 0) return false;
+    if (sh_inter < 256 or @rem(sh_inter, 256) != 0) return false;
+    if (moe.router != .bf16 or moe.experts != .q4_g64) return false;
+    if (moe.shared_gate != .affine or moe.shared_gate.affine.bits != 8 or moe.shared_gate.affine.group_size != 128) return false;
+    if (moe.shared_up != .affine or moe.shared_up.affine.bits != 8 or moe.shared_up.affine.group_size != 128) return false;
+    if (moe.shared_down != .affine or moe.shared_down.affine.bits != 8 or moe.shared_down.affine.group_size != 128) return false;
+    return switch (moe.shared_expert_gate) {
+        .affine => |a| a.bits == 8 and a.group_size == 64,
+        .bf16 => (cfg.hidden_size % 1024) == 0,
+        else => false,
+    };
+}
+
+/// MLX-exact 4-launch oQ4e MoE decode (`1 <= M <= 16`):
+///   1. Stock BF16 router linear (`encodeLinear(router)`)
+///   2. Exact MLX top-8 ascending router (`encodeMoeRouterTopkMlx`)
+///   3. Launch 1 (`turbonax_nax_bf16.moe_decode.encodeGateUp`): routed Q4-G64 gate+up+SwiGLU +
+///      folded shared Q8-G128 gate+up+SwiGLU + folded `shared_expert_gate` (Q8-G64 or BF16 split-8)
+///   4. Launch 2 (`turbonax_nax_bf16.moe_decode.encodeDownCombine`): routed Q4-G64 down +
+///      folded shared Q8-G128 down + exact MLX `col_reduce_small` + `sigmoid(gate) * shared`
+pub fn encodeOq4eMoeDecodeFolded(
+    dev: qs.Device,
+    pcache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    x: qs.Tensor, // [m, h] bf16
+    moe: *const model_weights.MoeTensorBlock,
+    cfg: config.Config,
+    r_logits: qs.Tensor, // [m, experts] bf16
+    r_inds: qs.Tensor, // [m * topk] uint32
+    r_scores: qs.Tensor, // [m * topk] bf16
+    moe_h: qs.Tensor, // [m, topk * ni + ns + 1] bf16
+    br_out: qs.Tensor, // [m, h] bf16
+    lin_sc_h: linear_dispatch.LinearScratch,
+) DataflowError!void {
+    const w_r = switch (moe.router) {
+        .bf16 => |t| t,
+        else => return error.UnsupportedLinearLayout,
+    };
+    if (lin_sc_h.affine_splitk_scratch == null and
+        qs.mlx_nax_gemm.splitKScratchElemsFor(@intCast(x.shape[0]), @intCast(w_r.shape[0]), @intCast(w_r.shape[1]), true) > 0) return error.MissingActScratch;
+
+    const q4 = moe.experts.q4_g64;
+    const sg = moe.shared_gate.affine;
+    const su = moe.shared_up.affine;
+    const sd = moe.shared_down.affine;
+    const sh_inter: u32 = @intCast(linearOutDim(moe.shared_gate));
+    const h: i32 = @intCast(cfg.hidden_size);
+
+    var r_cache: linear_dispatch.ActCache = .{};
+    try linear_dispatch.encodeLinear(dev, pcache, enc, x, moe.router, r_logits, &r_cache, lin_sc_h);
+    enc.memoryBarrierBuffers();
+    _ = try qwen4_model.dispatch.encodeMoeRouterTopkMlx(dev, pcache, enc, .{
+        .logits = r_logits,
+        .inds = r_inds,
+        .scores = r_scores,
+        .topk = cfg.num_experts_per_tok,
+    });
+    enc.memoryBarrierBuffers();
+
+    const shared_gu: turbonax_nax_bf16.moe_decode.SharedGateUpSpec = switch (moe.shared_expert_gate) {
+        .affine => |g| .{ .folded_q8g128_gate_q8g64 = .{
+            .shared_gate = .{ .w_q = sg.w_q, .scales = sg.scales, .biases = sg.biases },
+            .shared_up = .{ .w_q = su.w_q, .scales = su.scales, .biases = su.biases },
+            .shared_expert_gate = .{ .w_q = g.w_q, .scales = g.scales, .biases = g.biases },
+        } },
+        .bf16 => |g_w| .{ .folded_q8g128_gate_bf16 = .{
+            .shared_gate = .{ .w_q = sg.w_q, .scales = sg.scales, .biases = sg.biases },
+            .shared_up = .{ .w_q = su.w_q, .scales = su.scales, .biases = su.biases },
+            .shared_expert_gate_bf16 = try viewAs(g_w, &.{ 1, h }, .bfloat16),
+        } },
+        else => return error.UnsupportedLinearLayout,
+    };
+
+    _ = try turbonax_nax_bf16.moe_decode.encodeGateUp(dev, pcache, enc, .{
+        .x_in = x,
+        .rhs = r_inds,
+        .routed_gu = .{ .w_q = q4.gu_w, .scales = q4.gu_s, .biases = q4.gu_b },
+        .shared = shared_gu,
+        .y_out = moe_h,
+        .num_experts = cfg.num_experts,
+        .ni_dim = cfg.moe_intermediate_size,
+        .ns_dim = sh_inter,
+        .topk = cfg.num_experts_per_tok,
+    });
+    enc.memoryBarrierBuffers();
+
+    _ = try turbonax_nax_bf16.moe_decode.encodeDownCombine(dev, pcache, enc, .{
+        .x_in = moe_h,
+        .rhs = r_inds,
+        .scores = r_scores,
+        .routed_dn = .{ .w_q = q4.dn_w, .scales = q4.dn_s, .biases = q4.dn_b },
+        .shared = .{ .folded_q8g128 = .{ .w_q = sd.w_q, .scales = sd.scales, .biases = sd.biases } },
+        .y_out = br_out,
+        .num_experts = cfg.num_experts,
+        .ni_dim = cfg.moe_intermediate_size,
+        .ns_dim = sh_inter,
+        .topk = cfg.num_experts_per_tok,
+    });
+}
+
+/// Batched (`1 <= M <= 16`) oQ4e MoE decode entrypoint allocating scratch from `scratch`.
+pub fn encodeOq4eMoeDecode(
+    dev: qs.Device,
+    pcache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    scratch: anytype,
+    moe: *const model_weights.MoeTensorBlock,
+    cfg: config.Config,
+    x: qs.Tensor, // [m, h] bf16
+    br_out: qs.Tensor, // [m, h] bf16
+    lin_sc_h: linear_dispatch.LinearScratch,
+) DataflowError!void {
+    const m: i32 = x.shape[0];
+    const m_u32: u32 = @intCast(m);
+    const sh_inter: i32 = linearOutDim(moe.shared_gate);
+    if (!canUseOq4eMoeDecodeFolded(moe, cfg, m_u32, sh_inter)) return error.UnsupportedLinearLayout;
+    const ta: i32 = m * @as(i32, @intCast(cfg.num_experts_per_tok));
+    const stride: i32 = @intCast(turbonax_nax_bf16.moe_decode.scratchStride(
+        cfg.num_experts_per_tok,
+        cfg.moe_intermediate_size,
+        @intCast(sh_inter),
+        true,
+    ));
+    const r_logits = try scratch.allocTensor(&.{ m, @intCast(cfg.num_experts) }, .bfloat16);
+    const r_inds = try scratch.allocTensor(&.{ta}, .uint32);
+    const r_scores = try scratch.allocTensor(&.{ta}, .bfloat16);
+    const moe_h = try scratch.allocTensor(&.{ m, stride }, .bfloat16);
+    try encodeOq4eMoeDecodeFolded(dev, pcache, enc, x, moe, cfg, r_logits, r_inds, r_scores, moe_h, br_out, lin_sc_h);
+}
+
 fn encodeMoeM1Impl(
     dev: qs.Device,
     pcache: *qs.PipelineCache,
@@ -2503,6 +2659,12 @@ fn encodeMoeM1Impl(
         i_moe >= 256 and @rem(i_moe, 256) == 0 and
         topk >= 1 and topk <= 16 and
         lin_sc_h.rot_bf16 != null;
+
+    if (active_route == .oq4e and canUseOq4eMoeDecodeFolded(moe, cfg, 1, sh_inter)) {
+        qwen4_model.kernel_hook.emit(.{ .kernel = "nax_bf16_moe_decode_s1+s2", .stage = "moe_m1", .m_rows = 1, .detail = "oq4e_mlx_exact" });
+        try encodeOq4eMoeDecode(dev, pcache, enc, scratch, moe, cfg, mixed, br_out, lin_sc_h);
+        return;
+    }
 
     if (use_hint4l_dec) {
         qwen4_model.kernel_hook.emit(.{ .kernel = "hint4l_moe_decode_s1+s2", .stage = "moe_m1", .m_rows = 1, .detail = "hint4l_fast" });
@@ -3888,6 +4050,7 @@ pub fn encodeForwardStepIntoEncoder(
     const r_logits_bf16 = sc.r_logits_bf16;
     const moe_dec_y1 = sc.moe_dec_y1;
     const moe_dec_act = sc.moe_dec_act;
+    const oq4e_moe_h = sc.oq4e_moe_h;
     const moe_offs = sc.moe_offs;
     const moe_toks = sc.moe_toks;
     const moe_id_toks = sc.moe_id_toks;
@@ -5876,6 +6039,34 @@ pub fn encodeForwardStepIntoEncoder(
                 .gate = try viewAs(r_sg, &.{m}, .bfloat16),
                 .out = br_out,
             });
+            telemetry.record(.moe_stage2);
+        } else if (active_route == .oq4e and
+            r_logits_mlx != null and
+            oq4e_moe_h != null and
+            canUseOq4eMoeDecodeFolded(&lw.moe, cfg, m_u32, sh_inter))
+        {
+            const stride_i: i32 = @intCast(turbonax_nax_bf16.moe_decode.scratchStride(
+                topk,
+                cfg.moe_intermediate_size,
+                @intCast(sh_inter),
+                true,
+            ));
+            try encodeOq4eMoeDecodeFolded(
+                dev,
+                pcache,
+                enc,
+                mixed,
+                &lw.moe,
+                cfg,
+                r_logits_mlx.?,
+                r_inds,
+                r_scores,
+                try viewAs(oq4e_moe_h.?, &.{ m, stride_i }, .bfloat16),
+                br_out,
+                lin_sc_h,
+            );
+            telemetry.record(.moe_router);
+            telemetry.record(.moe_stage1);
             telemetry.record(.moe_stage2);
         } else {
         const use_hint4l_smallm_w4a16 = active_route == .hint8 and
