@@ -105,10 +105,11 @@ pub fn parseSafetensorsHeader(allocator: Allocator, bytes: []const u8) ParseErro
             return error.InvalidOffsets;
         }
 
+        try strings.ensureUnusedCapacity(allocator, 2);
         const name_copy = try allocator.dupe(u8, key);
-        try strings.append(allocator, name_copy);
+        strings.appendAssumeCapacity(name_copy);
         const dt_copy = try allocator.dupe(u8, dt_val.string);
-        try strings.append(allocator, dt_copy);
+        strings.appendAssumeCapacity(dt_copy);
 
         try entries.append(allocator, .{
             .name = name_copy,
@@ -120,11 +121,15 @@ pub fn parseSafetensorsHeader(allocator: Allocator, bytes: []const u8) ParseErro
         });
     }
 
+    const owned_entries = try entries.toOwnedSlice(allocator);
+    errdefer allocator.free(owned_entries);
+    const owned_strings = try strings.toOwnedSlice(allocator);
+
     return .{
         .allocator = allocator,
         .data_base_offset = 8 + hdr_len,
-        .entries = try entries.toOwnedSlice(allocator),
-        .backing_strings = try strings.toOwnedSlice(allocator),
+        .entries = owned_entries,
+        .backing_strings = owned_strings,
     };
 }
 
@@ -199,4 +204,20 @@ test "safetensors_manifest: parses binary header, validates offsets, and classif
     std.mem.writeInt(u64, bad_buf[0..8], bad_json.len, .little);
     @memcpy(bad_buf[8..], bad_json);
     try testing.expectError(error.InvalidOffsets, parseSafetensorsHeader(testing.allocator, &bad_buf));
+}
+
+test "safetensors_manifest (#35): parseSafetensorsHeader leaks zero bytes on any OOM" {
+    const testing = std.testing;
+    const json = "{\"w\":{\"dtype\":\"BF16\",\"shape\":[2,2],\"data_offsets\":[0,8]}}";
+    var buf: [8 + json.len]u8 = undefined;
+    std.mem.writeInt(u64, buf[0..8], json.len, .little);
+    @memcpy(buf[8..], json);
+
+    const Case = struct {
+        fn run(alloc: std.mem.Allocator, data: []const u8) !void {
+            var mf = try parseSafetensorsHeader(alloc, data);
+            mf.deinit();
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Case.run, .{&buf});
 }
