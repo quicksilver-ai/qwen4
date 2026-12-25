@@ -5398,7 +5398,23 @@ pub fn encodeForwardStepIntoEncoder(
                     const k_pool_active_3d = try viewAs(slot_state.qsa_k_pools[full_idx], &.{ 1, @intCast(nb_after), 128 }, .bfloat16);
                     const ids_3d = try viewAs(qsa_ids, &.{ 1, m, @intCast(block_topk) }, .int32);
 
-                    if (m_u32 == 1 and did_prep_idx_q and nb_after <= turbonax_qsa.verify_score_decode.MAX_NB_HIST) {
+                    if (!did_prep_idx_q) {
+                        _ = try turbonax_qsa.encodePrepIdxQ(dev, pcache, enc, .{
+                            .qk = try viewAs(qsa_qk_raw, &.{ 1, m, qsa_qk_dim }, .bfloat16),
+                            .q_norm = f.idx_q_norm,
+                            .pos = qsa_pos_i32.?,
+                            .out = qsa_q_rot,
+                            .rope_dims = 64,
+                            .rope_theta = cfg.rope_theta,
+                            .eps = cfg.rms_norm_eps,
+                            .use_offset = true,
+                            .offset = @intCast(slot_state.kv_pos),
+                        });
+                        enc.memoryBarrierBuffers();
+                        did_prep_idx_q = true;
+                    }
+
+                    if (m_u32 == 1 and nb_after <= turbonax_qsa.verify_score_decode.MAX_NB_HIST) {
                         // Plugin-exact BF16 decode scoring (`encodeScoreDecode` + `.f32_t512_k512_d11`) for S=1 decode!
                         const scores_f32 = try viewAs(qsa_scores, &.{ 1, m, @intCast(nb_after) }, .float32);
                         _ = try turbonax_qsa.encodeScoreDecode(dev, pcache, enc, .{
@@ -5417,21 +5433,6 @@ pub fn encodeForwardStepIntoEncoder(
                         enc.memoryBarrierBuffers();
                     } else {
                         // Fast composable `turbonax_qsa` NAX INT8 score/select (`#43`).
-                        if (!did_prep_idx_q) {
-                            _ = try turbonax_qsa.encodePrepIdxQ(dev, pcache, enc, .{
-                                .qk = try viewAs(qsa_qk_raw, &.{ 1, m, qsa_qk_dim }, .bfloat16),
-                                .q_norm = f.idx_q_norm,
-                                .pos = qsa_pos_i32.?,
-                                .out = qsa_q_rot,
-                                .rope_dims = 64,
-                                .rope_theta = cfg.rope_theta,
-                                .eps = cfg.rms_norm_eps,
-                                .use_offset = true,
-                                .offset = @intCast(slot_state.kv_pos),
-                            });
-                            enc.memoryBarrierBuffers();
-                        }
-
                         const pool_q_act = try viewAs(qsa_k_pool_q.?, &.{ 1, @intCast(nb_after), 128 }, .int8);
                         const pool_s_act = try viewAs(qsa_k_pool_s.?, &.{@intCast(nb_after)}, .float32);
                         _ = try turbonax.attn.int8.encodeInt8RowQuant(dev, pcache, enc, .{

@@ -9773,3 +9773,120 @@ test "qwen4 GPU parity: persistent grid-stride Hint4lUnpackG16U64 (max_tgs in 1.
     }
     std.debug.print("[qwen4 persistent Hint4lUnpackG16U64 0-ULP GPU parity] PASS\n", .{});
 }
+
+test "qwen4 #11 regression (RED on pre-fix): oQ4e M=1 decode past 2051 tokens uses exact BF16 QSA scoring (no INT8 k_pool quantization drift)" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    // Three identical oQ4e-routed (`joined_qkvi == null`) fixtures at `kv_pos = 2100` (`nb_after = 525 > 512`):
+    // - `fx_clean`: `k_pool[b, 64] = 0.0`, `k_pool[b, 65] = +0.40` for `b in 13..524`, `0.0` for `b in 0..12`.
+    // - `fx_outlier`: identical to `fx_clean`, except `k_pool[b, 64] = 128.0` for every block `b`.
+    // - `fx_allzero`: `k_pool[b, :] = 0.0` (tie-breaks to blocks `0..511`, proving block choice moves logits).
+    // Because `idx_qk` zeros dim 64 on all 4 QSA query heads and `rope_dims = 64` leaves dim >= 64 unrotated,
+    // `q_rot[h, 64] == 0.0` strictly, so `k_pool[b, 64] = 128.0` is mathematically orthogonal to `q_rot`
+    // (`0.0 * 128.0 == 0.0`). Exact BF16 `encodeScoreDecode` + `.f32_t512_k512_d11` MUST give 0-ULP
+    // identical logits between `fx_clean` and `fx_outlier` (selecting blocks `13..524`), whereas pre-fix
+    // `encodeInt8RowQuant` + `encodeScoreI8` scales `k_pool` by `128/127`, rounds `0.40 -> 0`, and
+    // selects blocks `0..511` instead.
+    const kv_pos: u32 = 2100;
+    const nb_cached: u32 = 525; // 2100 / 4, > 512 sparse QSA budget
+    const h: usize = 256;
+    const qsa_hd: usize = 128;
+
+    var max_control_diff: f32 = 0.0;
+    for ([_]f32{ 0.40, -0.40 }) |sig| {
+        var fx_clean = try TinyQwen4Fixture.init(&ctx, alloc);
+        defer fx_clean.deinit(alloc);
+        var fx_outlier = try TinyQwen4Fixture.init(&ctx, alloc);
+        defer fx_outlier.deinit(alloc);
+        var fx_allzero = try TinyQwen4Fixture.init(&ctx, alloc);
+        defer fx_allzero.deinit(alloc);
+
+        const fixtures = [_]*TinyQwen4Fixture{ &fx_clean, &fx_outlier, &fx_allzero };
+        for (fixtures, 0..) |fx, fi| {
+            // Layer 1 is the full-attention QSA layer (`full_attention_interval = 2`) with `joined_qkvi == null`,
+            // entering the exact same `did_prep_idx_q == false` M=1 sparse QSA path as oQ4e.
+            const full = &fx.weights.layers[1].attn.full;
+            try std.testing.expect(full.joined_qkvi == null);
+            // Zero `idx_qk` weight rows for dim 64 on all 4 Q heads, and make dim 65 non-zero
+            // so `q_rot[h, 64] == 0.0` strictly and `q_rot[h, 65] != 0.0`.
+            const idx_w = full.idx_qk.bf16.hostSlice(u16).?;
+            @memset(idx_w, 0);
+            for (0..4) |qh| {
+                const row65 = (qh * qsa_hd + 65) * h;
+                for (0..h) |c| idx_w[row65 + c] = qs.f32ToBf16(0.25);
+            }
+            for (full.idx_q_norm.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(1.0);
+            fx.slot.kv_pos = kv_pos;
+            fx.slot.qsa_nb_cached[0] = nb_cached;
+            fx.slot.qsa_k_tail_lens[0] = 0;
+
+            // Sharp V contrast between blocks `0..12` (tokens `0..51`, V=+4.0) and `13..524` (V=-1.0).
+            const kv_k = fx.slot.kv_k_caches[0].hostSlice(u16).?;
+            const kv_v = fx.slot.kv_v_caches[0].hostSlice(u16).?;
+            @memset(kv_k, qs.f32ToBf16(0.1));
+            const kv_cap: usize = @intCast(fx.slot.kv_v_caches[0].shape[2]);
+            for (0..2) |kh| {
+                for (0..kv_pos) |t| {
+                    const v_val: u16 = if (t < 13 * 4) qs.f32ToBf16(4.0) else qs.f32ToBf16(-1.0);
+                    const base = (kh * kv_cap + t) * 256;
+                    @memset(kv_v[base .. base + 256], v_val);
+                }
+            }
+
+            // Populate `qsa_k_pools[0]` (`[nb_cached, 128]` BF16).
+            const kp = fx.slot.qsa_k_pools[0].hostSlice(u16).?;
+            @memset(kp, 0);
+            for (0..nb_cached) |b| {
+                if (fi == 1) kp[b * qsa_hd + 64] = qs.f32ToBf16(128.0);
+                if (fi != 2 and b >= 13) kp[b * qsa_hd + 65] = qs.f32ToBf16(sig);
+            }
+        }
+
+        const tok = [_]u32{7};
+        var tel: qwen4.call_telemetry.CallTelemetry = .{};
+        for (fixtures) |fx| {
+            _ = try qwen4.routes.forward_dataflow.executeForwardStep(
+                &ctx,
+                &fx.scratch_arena,
+                &fx.weights,
+                fx.cfg,
+                .hint8,
+                .decode_batch,
+                &tok,
+                &fx.slot,
+                true,
+                null,
+                null,
+                &tel,
+            );
+        }
+
+        const l_clean = fx_clean.slot.logits_f32.hostSlice(f32).?[0..512];
+        const l_outlier = fx_outlier.slot.logits_f32.hostSlice(f32).?[0..512];
+        const l_allzero = fx_allzero.slot.logits_f32.hostSlice(f32).?[0..512];
+
+        var max_clean_vs_outlier: f32 = 0.0;
+        var max_clean_vs_allzero: f32 = 0.0;
+        for (l_clean, l_outlier, l_allzero) |a, b, c| {
+            try std.testing.expect(std.math.isFinite(a));
+            try std.testing.expect(std.math.isFinite(b));
+            try std.testing.expect(std.math.isFinite(c));
+            max_clean_vs_outlier = @max(max_clean_vs_outlier, @abs(a - b));
+            max_clean_vs_allzero = @max(max_clean_vs_allzero, @abs(a - c));
+        }
+        max_control_diff = @max(max_control_diff, max_clean_vs_allzero);
+        std.debug.print(
+            "[#11 oq4e-qsa-m1-2100 sig={d:.2}] max|clean - outlier|={d:.6}, max|clean - allzero|={d:.6}\n",
+            .{ sig, max_clean_vs_outlier, max_clean_vs_allzero },
+        );
+        // Exact BF16 invariance: orthogonal channel `k_pool[:, 64] = 128.0` MUST NOT alter scores or logits (0-ULP).
+        for (l_clean, l_outlier) |a, b| {
+            try std.testing.expectEqual(@as(u32, @bitCast(a)), @as(u32, @bitCast(b)));
+        }
+    }
+    // Sanity control: at least one sign selects `13..524` vs `0..511` and visibly moves final logits.
+    try std.testing.expect(max_control_diff > 1e-3);
+}
