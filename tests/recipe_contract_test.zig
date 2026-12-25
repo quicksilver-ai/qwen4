@@ -27,10 +27,10 @@ const RECIPE_SPECS = [_]struct {
 }{
     .{ .stem = "default", .path = "recipes/metal/default.yaml", .parent = null, .expected_route = null, .expected_prefill_chunk = null, .expected_draft_model = null },
     .{ .stem = "apple10", .path = "recipes/metal/apple10.yaml", .parent = "default", .expected_route = null, .expected_prefill_chunk = null, .expected_draft_model = null },
-    .{ .stem = "apple10-m5-ultra-512", .path = "recipes/metal/apple10-m5-ultra-512.yaml", .parent = "apple10", .expected_route = null, .expected_prefill_chunk = 18432, .expected_draft_model = "../Qwen4-35B-A3B-Dflash2" },
+    .{ .stem = "apple10-m5-ultra-512", .path = "recipes/metal/apple10-m5-ultra-512.yaml", .parent = "apple10", .expected_route = null, .expected_prefill_chunk = 18432, .expected_draft_model = null },
     .{ .stem = "apple10@hint8", .path = "recipes/metal/apple10@hint8.yaml", .parent = "apple10", .expected_route = "hint8", .expected_prefill_chunk = null, .expected_draft_model = null },
     .{ .stem = "apple10@oq4e", .path = "recipes/metal/apple10@oq4e.yaml", .parent = "apple10", .expected_route = "oq4e", .expected_prefill_chunk = null, .expected_draft_model = null },
-    .{ .stem = "apple10-m5-ultra-512@hint8", .path = "recipes/metal/apple10-m5-ultra-512@hint8.yaml", .parent = "apple10@hint8", .expected_route = "hint8", .expected_prefill_chunk = 18432, .expected_draft_model = "../Qwen4-35B-A3B-Dflash2" },
+    .{ .stem = "apple10-m5-ultra-512@hint8", .path = "recipes/metal/apple10-m5-ultra-512@hint8.yaml", .parent = "apple10@hint8", .expected_route = "hint8", .expected_prefill_chunk = 18432, .expected_draft_model = null },
     .{ .stem = "apple10-m5-ultra-512@oq4e", .path = "recipes/metal/apple10-m5-ultra-512@oq4e.yaml", .parent = "apple10@oq4e", .expected_route = "oq4e", .expected_prefill_chunk = 18432, .expected_draft_model = null },
 };
 
@@ -263,7 +263,7 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
         try testing.expectEqualStrings("metal/default", set.recipes[sel.chain[0]].name);
         try testing.expectEqualStrings("metal/apple10", set.recipes[sel.chain[1]].name);
         try testing.expectEqualStrings("metal/apple10-m5-ultra-512", set.recipes[sel.chain[2]].name);
-        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[2]].payload_raw, "draft_model: ../Qwen4-35B-A3B-Dflash2") != null);
+        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[2]].payload_raw, "draft_model:") == null);
     }
 
     // Variant `hint8` on M5 Ultra 512 GiB selects `apple10-m5-ultra-512@hint8` (`prefill_chunk: 18432` + `route: hint8` + `draft_model`)!
@@ -276,7 +276,7 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
         try testing.expectEqualStrings("metal/apple10-m5-ultra-512@hint8", set.recipes[sel.chain[3]].name);
         try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[3]].payload_raw, "prefill_chunk: 18432") != null);
         try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[3]].payload_raw, "route: hint8") != null);
-        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[3]].payload_raw, "draft_model: ../Qwen4-35B-A3B-Dflash2") != null);
+        try testing.expect(std.mem.indexOf(u8, set.recipes[sel.chain[3]].payload_raw, "draft_model:") == null);
     }
 
     // Variant `oq4e` on M5 Ultra 512 GiB selects `apple10-m5-ultra-512@oq4e` (`prefill_chunk: 18432` + `route: oq4e`, NO `draft_model`)!
