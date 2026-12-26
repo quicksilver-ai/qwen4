@@ -87,6 +87,7 @@ pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadM
     InvalidAcceptedCount,
     UnsupportedPartialRewind,
     InvalidRewindLength,
+    TooManyGdnLayers,
     OutOfMemory,
 };
 
@@ -178,6 +179,9 @@ fn buildSlotStatesWithSink(
     sink: *StateArenaSink,
     spec: SlotStateSpec,
 ) ExecutorError![]SlotGpuState {
+    if (spec.gdn_layers > forward_dataflow.SlotDataflowState.MAX_GDN_LAYERS) {
+        return error.TooManyGdnLayers;
+    }
     const slot_states = try allocator.alloc(SlotGpuState, spec.max_concurrent);
     var init_slots: usize = 0;
     errdefer {
@@ -890,6 +894,14 @@ pub const MetalExecutor = struct {
         }
 
         const budget = kv_cache.estimateSlotBudget(resolved_cfg, context_window);
+        if (budget.gdn_layers > forward_dataflow.SlotDataflowState.MAX_GDN_LAYERS) {
+            model_weights.Refusal.setOpt(
+                refusal_out,
+                "qwen4 checkpoint has {d} GDN layers (maximum supported: {d})",
+                .{ budget.gdn_layers, forward_dataflow.SlotDataflowState.MAX_GDN_LAYERS },
+            );
+            return error.TooManyGdnLayers;
+        }
         const kv_cap: u32 = @max(context_window, resolved_chunk);
         const qsa_blk_sz: u32 = @max(resolved_cfg.qsa.compress_ratio, 1);
         const qsa_hd: u32 = @max(resolved_cfg.qsa.head_dim, 128);
@@ -3872,9 +3884,8 @@ pub const MetalExecutor = struct {
             self.dflash2_slots[slot].commitAppendPlan(df2_plan);
         }
         sl.kv_pos = base_pos + k_commit;
-        for (0..@min(sl.gdn_states.len, sl.gdn_buf_idx.len)) |gi| {
-            sl.gdn_buf_idx[gi] ^= 1;
-        }
+        var all_alt: [forward_dataflow.SlotDataflowState.MAX_GDN_LAYERS]bool = @splat(true);
+        sl.applyGdnPingPongFlip(all_alt[0..@min(sl.gdn_states.len, all_alt.len)]);
         for (0..n_full) |idx_f| {
             sl.qsa_nb_cached[idx_f] = pending_nb[idx_f];
             sl.qsa_k_tail_lens[idx_f] = pending_tl[idx_f];

@@ -94,7 +94,7 @@ test "issue14 P1: engine.rewindSlot refuses 0 < new_len < seq_len without moving
     try testing.expect(eng.slots[s0].usable);
 }
 
-test "issue14 P2: vtable.rewind_slot refuses partial rewind and leaves slot intact" {
+test "issue14 P2: vtable.rewind_slot refuses partial rewind at non-zero seq_len and leaves slot intact" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const opened = try openMockVtable(&tmp, 512, 2);
@@ -107,10 +107,30 @@ test "issue14 P2: vtable.rewind_slot refuses partial rewind and leaves slot inta
     try testing.expect(opened.vt.alloc_slot.?(opened.handle, 1, qwen4.vtable.Span(u32).of(&prompt), &hint, &slot, &cached).isOk());
     defer opened.vt.free_slot.?(opened.handle, slot, 0, 0);
 
-    // Simulate a slot at position 0: rewind(0) OK, rewind(1) refused.
+    // Advance slot to seq_len = 8 through the single-owner engine transition so partial rewind
+    // exercises the real `0 < new_len < seq_len` refusal path (trunk returned `.ok` and mutated
+    // seq_len to 4!).
+    try testing.expectEqual(@as(u32, 8), try qwen4.vtable.advanceSlotForTest(opened.handle, @intCast(slot), 8));
+
+    const rw_mid = opened.vt.rewind_slot.?(opened.handle, slot, 4);
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, rw_mid.code);
+    try testing.expect(std.mem.indexOf(u8, rw_mid.whySlice(), "partial rewind") != null);
+    const snap_mid = qwen4.vtable.slotPositionSnapshotForTest(opened.handle, @intCast(slot));
+    try testing.expectEqual(@as(u32, 8), snap_mid.seq_len);
+    try testing.expect(snap_mid.usable);
+
+    // Rewind past seq_len is refused with `.failed` and leaves seq_len unchanged.
+    const rw_past = opened.vt.rewind_slot.?(opened.handle, slot, 9);
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.failed, rw_past.code);
+    const snap_past = qwen4.vtable.slotPositionSnapshotForTest(opened.handle, @intCast(slot));
+    try testing.expectEqual(@as(u32, 8), snap_past.seq_len);
+    try testing.expect(snap_past.usable);
+
+    // Rewind to current position (8) is a no-op; rewind to 0 resets cleanly to 0.
+    try testing.expect(opened.vt.rewind_slot.?(opened.handle, slot, 8).isOk());
+    try testing.expectEqual(@as(u32, 8), qwen4.vtable.slotPositionSnapshotForTest(opened.handle, @intCast(slot)).seq_len);
+
     try testing.expect(opened.vt.rewind_slot.?(opened.handle, slot, 0).isOk());
-    const rw_past = opened.vt.rewind_slot.?(opened.handle, slot, 1);
-    try testing.expect(!rw_past.isOk());
     const snap0 = qwen4.vtable.slotPositionSnapshotForTest(opened.handle, @intCast(slot));
     try testing.expectEqual(@as(u32, 0), snap0.seq_len);
     try testing.expect(snap0.usable);
@@ -359,7 +379,7 @@ test "issue14 P7: upfront context overflow refusal leaves slot healthy; batch de
     try testing.expect(qwen4.vtable.slotPositionSnapshotForTest(opened.handle, @intCast(sl0)).usable);
 }
 
-test "issue14 P8: per-layer gdn_buf_idx tracks heterogeneous ping-pong vs in-place GDN layers independently" {
+test "issue14 P8: SlotDataflowState.applyGdnPingPongFlip tracks heterogeneous ping-pong vs in-place GDN layers independently" {
     var dummy_f32 = [_]f32{0.0};
     const dummy_t = try qs.Tensor.initContiguous(@ptrCast(&dummy_f32), 0, @ptrCast(&dummy_f32), &.{1}, .float32);
     var slot_state: qwen4.routes.forward_dataflow.SlotDataflowState = .{
@@ -371,28 +391,40 @@ test "issue14 P8: per-layer gdn_buf_idx tracks heterogeneous ping-pong vs in-pla
         .logits_f32 = dummy_t,
     };
 
-    // Simulate a mixed pack with 3 GDN layers: layers 0 and 2 write alt, layer 1 updates in-place.
-    var wrote_alt: [128]bool = @splat(false);
-    wrote_alt[0] = true;
-    wrote_alt[1] = false;
-    wrote_alt[2] = true;
-    for (0..3) |gi| {
-        if (wrote_alt[gi]) slot_state.gdn_buf_idx[gi] ^= 1;
-    }
+    // Step 1: mixed pack with 3 GDN layers — layers 0 and 2 wrote alt, layer 1 updated in place.
+    // Exercise the real production `EncodedForwardMeta.markGdnWroteAlt` + `gdnWroteAltSlice` +
+    // `SlotDataflowState.applyGdnPingPongFlip` + `SlotDataflowState.gdnBufIdx` helpers.
+    var meta1: qwen4.routes.forward_dataflow.EncodedForwardMeta = .{ .gdn_idx = 3 };
+    meta1.markGdnWroteAlt(0);
+    meta1.markGdnWroteAlt(2);
+    slot_state.applyGdnPingPongFlip(meta1.gdnWroteAltSlice());
 
+    // A global scalar `u1` flip (trunk) would have flipped layer 1 to `1`, corrupting its next read!
     try testing.expectEqual(@as(u1, 1), slot_state.gdnBufIdx(0));
     try testing.expectEqual(@as(u1, 0), slot_state.gdnBufIdx(1));
     try testing.expectEqual(@as(u1, 1), slot_state.gdnBufIdx(2));
+    try testing.expectEqual(@as(u1, 0), slot_state.gdnBufIdx(3));
 
-    // Second step: only layer 1 now writes alt; layers 0 and 2 stay at 1 while layer 1 flips to 1.
-    wrote_alt = @splat(false);
-    wrote_alt[1] = true;
-    for (0..3) |gi| {
-        if (wrote_alt[gi]) slot_state.gdn_buf_idx[gi] ^= 1;
-    }
+    // Step 2: only layer 1 writes alt; layers 0 and 2 update in place and stay at `1`, while
+    // layer 1 flips `0 -> 1`.
+    var meta2: qwen4.routes.forward_dataflow.EncodedForwardMeta = .{ .gdn_idx = 3 };
+    meta2.markGdnWroteAlt(1);
+    slot_state.applyGdnPingPongFlip(meta2.gdnWroteAltSlice());
+
     try testing.expectEqual(@as(u1, 1), slot_state.gdnBufIdx(0));
     try testing.expectEqual(@as(u1, 1), slot_state.gdnBufIdx(1));
     try testing.expectEqual(@as(u1, 1), slot_state.gdnBufIdx(2));
+
+    // Step 3: all 3 layers write alt -> all 3 wrap cleanly back to `0`.
+    var meta3: qwen4.routes.forward_dataflow.EncodedForwardMeta = .{ .gdn_idx = 3 };
+    meta3.markGdnWroteAlt(0);
+    meta3.markGdnWroteAlt(1);
+    meta3.markGdnWroteAlt(2);
+    slot_state.applyGdnPingPongFlip(meta3.gdnWroteAltSlice());
+
+    try testing.expectEqual(@as(u1, 0), slot_state.gdnBufIdx(0));
+    try testing.expectEqual(@as(u1, 0), slot_state.gdnBufIdx(1));
+    try testing.expectEqual(@as(u1, 0), slot_state.gdnBufIdx(2));
 }
 
 test "issue14 P9: single-owner state machine refuses rewind(pos) when slot is unusable after failed step" {
@@ -433,4 +465,161 @@ test "issue14 P9: single-owner state machine refuses rewind(pos) when slot is un
     try eng.beginStep(s0, 0, 12);
     try testing.expectEqual(@as(u32, 12), try eng.commitStep(s0, 12));
     try testing.expect(eng.slots[s0].usable);
+}
+
+test "issue14 N3: >128 GDN layers refused fail-closed at engine open, vtable open, and MetalExecutor state planning" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    // 172 layers with full_attention_interval=4 => 43 full-attention + 129 GDN layers (> 128).
+    const OVER_GDN_CONFIG_JSON =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":172,
+        \\"full_attention_interval":4,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,
+        \\"eos_token_id":248044},
+        \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
+    ;
+    // Exact boundary: 170 layers with full_attention_interval=4 => 42 full-attention + 128 GDN layers (== 128).
+    const EXACT_128_GDN_CONFIG_JSON =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":170,
+        \\"full_attention_interval":4,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,
+        \\"eos_token_id":248044},
+        \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
+    ;
+
+    var tmp_over = testing.tmpDir(.{});
+    defer tmp_over.cleanup();
+    try tmp_over.dir.writeFile(io, .{ .sub_path = "config.json", .data = OVER_GDN_CONFIG_JSON });
+    var over_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const over_dir_len = try tmp_over.dir.realPathFile(io, ".", &over_path_buf);
+
+    try testing.expectError(error.TooManyGdnLayers, qwen4.engine.Engine.openFromDir(testing.allocator, .{
+        .model_dir = over_path_buf[0..over_dir_len],
+        .context_window = 512,
+        .max_concurrent = 1,
+    }));
+
+    var dummy_ctx: u8 = 0;
+    const host: qwen4.vtable.Host = .{
+        .ctx = @ptrCast(&dummy_ctx),
+        .log = DummyHost.log,
+        .wake = DummyHost.wake,
+    };
+    const open_args: qwen4.vtable.Open = .{
+        .model_dir = qwen4.vtable.Str.of(over_path_buf[0..over_dir_len]),
+        .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+        .config_json = qwen4.vtable.Str.of(OVER_GDN_CONFIG_JSON),
+        .context = 512,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+    const vt = qwen4.vtable.loadVtableV3();
+    var info: qwen4.vtable.QsModelInfo = .{};
+    var verdict: qwen4.vtable.Verdict = .{};
+    try testing.expect(vt.open.?(&open_args, &info, &verdict) == null);
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, verdict.code);
+    try testing.expect(std.mem.indexOf(u8, verdict.whySlice(), "GDN layers") != null);
+
+    // MetalExecutor state planning also refuses >128 GDN layers directly.
+    const bad_spec: qwen4.metal_executor.SlotStateSpec = .{
+        .max_concurrent = 1,
+        .gdn_layers = qwen4.routes.forward_dataflow.SlotDataflowState.MAX_GDN_LAYERS + 1,
+        .full_attn_layers = 1,
+        .use_gdn_pingpong = true,
+        .gdn_hv = 32,
+        .gdn_dk = 128,
+        .conv_hist = 3,
+        .gdn_qkv_dim = 8192,
+        .num_key_value_heads = 2,
+        .kv_cap = 512,
+        .head_dim = 256,
+        .qsa_pool_blocks = 128,
+        .qsa_hd = 128,
+        .qsa_blk_sz = 4,
+        .has_ple_layer = false,
+        .ple_state_len = 1,
+        .ple_c_tot = 2048,
+        .vocab_size = 248320,
+    };
+    try testing.expectError(error.TooManyGdnLayers, qwen4.metal_executor.planStateArenaBytes(testing.allocator, bad_spec));
+
+    // Exact 128 GDN layers succeeds.
+    var tmp_ok = testing.tmpDir(.{});
+    defer tmp_ok.cleanup();
+    try tmp_ok.dir.writeFile(io, .{ .sub_path = "config.json", .data = EXACT_128_GDN_CONFIG_JSON });
+    var ok_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const ok_dir_len = try tmp_ok.dir.realPathFile(io, ".", &ok_path_buf);
+    var eng_ok = try qwen4.engine.Engine.openFromDir(testing.allocator, .{
+        .model_dir = ok_path_buf[0..ok_dir_len],
+        .context_window = 512,
+        .max_concurrent = 1,
+    });
+    defer eng_ok.close();
+    try testing.expectEqual(@as(u32, 128), eng_ok.summary.gdn_layers);
+}
+
+test "issue14 N4: vtable.decode_step refuses duplicate slots in same batch upfront without poisoning slot" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const opened = try openMockVtable(&tmp, 512, 2);
+    defer opened.vt.close.?(opened.handle);
+
+    var sl0: u64 = 99;
+    var cached: u32 = 99;
+    const prompt = [_]u32{ 1, 2, 3 };
+    const hint: qwen4.vtable.CacheHint = .{};
+    try testing.expect(opened.vt.alloc_slot.?(opened.handle, 1, qwen4.vtable.Span(u32).of(&prompt), &hint, &sl0, &cached).isOk());
+    defer opened.vt.free_slot.?(opened.handle, sl0, 0, 0);
+
+    try testing.expectEqual(@as(u32, 5), try qwen4.vtable.advanceSlotForTest(opened.handle, @intCast(sl0), 5));
+
+    const dup_seqs = [_]u64{ sl0, sl0 };
+    const dup_toks = [_]u32{ 7, 8 };
+    const logits_buf = try testing.allocator.alloc(f32, 2 * opened.info.vocab_size);
+    defer testing.allocator.free(logits_buf);
+    var out_len: usize = 999;
+
+    const v_dup = opened.vt.decode_step.?(opened.handle, qwen4.vtable.Span(u64).of(&dup_seqs), qwen4.vtable.Span(u32).of(&dup_toks), logits_buf.ptr, logits_buf.len, &out_len);
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.failed, v_dup.code);
+    try testing.expect(std.mem.indexOf(u8, v_dup.whySlice(), "duplicate slot") != null);
+    try testing.expectEqual(@as(usize, 0), out_len);
+
+    // Slot MUST remain usable at its original seq_len (no poisoning or mutation!).
+    const snap = qwen4.vtable.slotPositionSnapshotForTest(opened.handle, @intCast(sl0));
+    try testing.expectEqual(@as(u32, 5), snap.seq_len);
+    try testing.expect(snap.usable);
+}
+
+test "issue14 N5: poisoned slot recovered via free_slot -> alloc_slot is usable at seq_len == 0" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const opened = try openMockVtable(&tmp, 512, 1);
+    defer opened.vt.close.?(opened.handle);
+
+    var sl0: u64 = 99;
+    var cached: u32 = 99;
+    const prompt = [_]u32{ 10, 20, 30 };
+    const hint: qwen4.vtable.CacheHint = .{};
+    try testing.expect(opened.vt.alloc_slot.?(opened.handle, 1, qwen4.vtable.Span(u32).of(&prompt), &hint, &sl0, &cached).isOk());
+
+    // Advance slot and poison it via an aborted mid-step failure.
+    try testing.expectEqual(@as(u32, 12), try qwen4.vtable.advanceSlotForTest(opened.handle, @intCast(sl0), 12));
+    try qwen4.vtable.poisonSlotForTest(opened.handle, @intCast(sl0));
+    const snap_poisoned = qwen4.vtable.slotPositionSnapshotForTest(opened.handle, @intCast(sl0));
+    try testing.expect(!snap_poisoned.usable);
+    try testing.expectEqual(@as(u32, 12), snap_poisoned.seq_len);
+
+    // Free poisoned slot and re-allocate: MUST return a clean, usable slot at seq_len == 0!
+    opened.vt.free_slot.?(opened.handle, sl0, 0, 0);
+
+    var sl_re: u64 = 99;
+    var cached_re: u32 = 99;
+    try testing.expect(opened.vt.alloc_slot.?(opened.handle, 2, qwen4.vtable.Span(u32).of(&prompt), &hint, &sl_re, &cached_re).isOk());
+    defer opened.vt.free_slot.?(opened.handle, sl_re, 0, 0);
+    try testing.expectEqual(sl0, sl_re);
+    try testing.expectEqual(@as(u32, 0), cached_re);
+
+    const snap_re = qwen4.vtable.slotPositionSnapshotForTest(opened.handle, @intCast(sl_re));
+    try testing.expect(snap_re.usable);
+    try testing.expectEqual(@as(u32, 0), snap_re.seq_len);
 }

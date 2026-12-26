@@ -186,6 +186,7 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.UnsupportedSafetensorsDType => withDetail(.unsupported, "qwen4 checkpoint contains an unsupported safetensors dtype", detail),
         error.InvalidDimensions => withDetail(.unsupported, "qwen4 checkpoint tensor dimensions do not match config", detail),
         error.UnsupportedLinearLayout => withDetail(.unsupported, "qwen4 checkpoint linear layout is unsupported on this device", detail),
+        error.TooManyGdnLayers => withDetail(.unsupported, "qwen4 checkpoint exceeds maximum supported GDN layers (128)", detail),
         error.DFlash2DirNotFound => withDetail(.failed, "qwen4 draft_model directory is not readable", detail),
         error.DFlash2ConfigNotFound => withDetail(.failed, "qwen4 draft_model config.json not found", detail),
         error.DFlash2WeightsNotFound => withDetail(.failed, "qwen4 draft_model safetensors weights not found", detail),
@@ -373,6 +374,14 @@ pub fn slotPositionSnapshotForTest(model: *anyopaque, slot: u32) SlotPositionSna
 pub fn poisonSlotForTest(model: *anyopaque, slot: u32) engine_mod.SlotError!void {
     const h: *Handle = @ptrCast(@alignCast(model));
     try h.engine.beginStep(slot, null, 0);
+}
+
+/// Test-only helper that advances a config-only slot by `delta` tokens through the single-owner
+/// `beginStep` + `commitStep` transition so tests can exercise `rewind_slot` on a non-zero slot.
+pub fn advanceSlotForTest(model: *anyopaque, slot: u32, delta: u32) engine_mod.SlotError!u32 {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    try h.engine.beginStep(slot, null, delta);
+    return h.engine.commitStep(slot, delta);
 }
 
 fn verdictFromSlotError(err: engine_mod.SlotError) Verdict {
@@ -770,7 +779,13 @@ fn cFreeSlot(model: *anyopaque, seq: u64, _: u32, _: u64) callconv(.c) void {
     const slot = slotFromSeq(seq) orelse return;
     const h: *Handle = @ptrCast(@alignCast(model));
     if (h.rdna_gpu) |*r| r.resetSlot(slot) catch {};
-    if (h.gpu) |*g| g.resetSlotState(slot);
+    if (h.gpu) |*g| {
+        if (slot < h.engine.slots.len and !h.engine.slots[slot].usable) {
+            g.resetSlotStateForce(slot);
+        } else {
+            g.resetSlotState(slot);
+        }
+    }
     h.engine.freeSlot(slot) catch {};
     h.publishSnapshots();
 }
@@ -1003,18 +1018,19 @@ fn cDecodeStep(
         return Verdict.refuse(.failed, "decode_step out_logits buffer too small");
     }
     // Pre-validate every slot in the batch BEFORE executing any slot (checks in_use, usable,
-    // lockstep executor position, and cumulative context window for repeated slot IDs).
+    // no duplicate slots in the same batch, context window, and lockstep executor position).
     for (seqs.slice(), 0..) |sq, idx| {
         const sl = slotFromSeq(sq) orelse return Verdict.refuse(.failed, "invalid qwen4 slot");
         if (sl >= h.engine.slots.len or !h.engine.slots[sl].in_use) {
             return Verdict.refuse(.failed, "invalid qwen4 slot");
         }
         if (!h.engine.slots[sl].usable) return verdictFromSlotError(error.SlotUnusable);
-        var dup_count: u64 = 1;
         for (seqs.slice()[0..idx]) |prev_sq| {
-            if (prev_sq == sq) dup_count += 1;
+            if (prev_sq == sq) {
+                return Verdict.refuse(.failed, "decode_step duplicate slot in batch");
+            }
         }
-        if (@as(u64, h.engine.slots[sl].seq_len) + dup_count > @as(u64, h.engine.context_window)) {
+        if (@as(u64, h.engine.slots[sl].seq_len) + 1 > @as(u64, h.engine.context_window)) {
             return verdictFromSlotError(error.ContextOverflow);
         }
         if (executorSlotPos(h, sl)) |exec_pos| {
