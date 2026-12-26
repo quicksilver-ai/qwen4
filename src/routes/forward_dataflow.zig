@@ -1923,12 +1923,9 @@ pub const StepScratchTensors = struct {
     verify_qsa_ancb: ?qs.Tensor,
     verify_qsa_gids: ?qs.Tensor,
     verify_qsa_vflags: ?qs.Tensor,
-    verify_dense_mask: ?qs.Tensor,
     verify_scores_f32: ?qs.Tensor,
     verify_qsa_pacc: ?qs.Tensor,
     verify_qsa_pml: ?qs.Tensor,
-    verify_k_cat: ?qs.Tensor,
-    verify_v_cat: ?qs.Tensor,
 };
 
 pub const StepScratchPlan = struct {
@@ -2122,12 +2119,9 @@ pub const StepScratchPlan = struct {
     verify_qsa_ancb: usize,
     verify_qsa_gids: usize,
     verify_qsa_vflags: usize,
-    verify_dense_mask: usize,
     verify_scores_f32: usize,
     verify_qsa_pacc: usize,
     verify_qsa_pml: usize,
-    verify_k_cat: usize,
-    verify_v_cat: usize,
 
     pub fn allocTensors(self: *const StepScratchPlan, arena: *qs.Arena) qs.Error!StepScratchTensors {
         var slots: [SCRATCH_PLAN_CAP]?qs.Tensor = @splat(null);
@@ -2372,12 +2366,9 @@ pub const StepScratchPlan = struct {
             .verify_qsa_ancb = slots[self.verify_qsa_ancb],
             .verify_qsa_gids = slots[self.verify_qsa_gids],
             .verify_qsa_vflags = slots[self.verify_qsa_vflags],
-            .verify_dense_mask = slots[self.verify_dense_mask],
             .verify_scores_f32 = slots[self.verify_scores_f32],
             .verify_qsa_pacc = slots[self.verify_qsa_pacc],
             .verify_qsa_pml = slots[self.verify_qsa_pml],
-            .verify_k_cat = slots[self.verify_k_cat],
-            .verify_v_cat = slots[self.verify_v_cat],
         };
     }
 };
@@ -2522,17 +2513,12 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     // 32 MiB split-K F32 accumulator scratch for `turbonax_nax_bf16.affine_matmul` (`routes/oq4e` only; 0 bytes on `routes/hint8`).
     const affine_splitk_scratch = plan.addInPhase("affine_splitk_scratch", &.{linear_dispatch.TRUNK_SPLITK_FLOATS}, .float32, spec.active_route == .oq4e, PHASE_PERSISTENT) catch unreachable;
     const is_verify_step = spec.regime == .tree_verify and spec.tokens_in_step <= spec_decode.MAX_VERIFY_TOKENS;
-    const verify_dense_max_kv: i32 = @intCast(@min(
-        @as(u32, @intCast(qsa_nb)) * qsa_blk_sz + spec.tokens_in_step,
-        @max(spec.cfg.qsa.budget, qsa_blk_sz) + qsa_blk_sz + spec.tokens_in_step,
-    ));
     const verify_tree_rope_angles = plan.addInPhase("verify_tree_rope_angles", &.{ m, 64 }, .float32, is_verify_step and has_attn_rope_angles, PHASE_PERSISTENT) catch unreachable;
     const verify_tree_gdn_parents = plan.addInPhase("verify_tree_gdn_parents", &.{6 * m}, .int32, is_verify_step, PHASE_PERSISTENT) catch unreachable;
     const verify_tree_ple_taps = plan.addInPhase("verify_tree_ple_taps", &.{m * @as(i32, @intCast(@max(spec.ple_k_size, 2)))}, .int32, is_verify_step and spec.has_ple, PHASE_PERSISTENT) catch unreachable;
     const verify_qsa_ancb = plan.addInPhase("verify_qsa_ancb", &.{m}, .uint32, is_verify_step, PHASE_PERSISTENT) catch unreachable;
     const verify_qsa_gids = plan.addInPhase("verify_qsa_gids", &.{8 * m * @as(i32, @intCast(qsa_blk_sz))}, .int32, is_verify_step, PHASE_PERSISTENT) catch unreachable;
     const verify_qsa_vflags = plan.addInPhase("verify_qsa_vflags", &.{8 * m}, .int32, is_verify_step, PHASE_PERSISTENT) catch unreachable;
-    const verify_dense_mask = plan.addInPhase("verify_dense_mask", &.{ 1, 1, m, verify_dense_max_kv }, .bfloat16, is_verify_step, PHASE_PERSISTENT) catch unreachable;
 
     // ── PHASE_HC (1): Hyper-Connection read/write between sub-layers ──
     const lin_kh = addLinearScratchInPhase(&plan, m, kh, lin_h_rot_rows, need_legacy_hc and (need_lin_rot or spec.emit_logits), need_legacy_hc, PHASE_HC);
@@ -2642,8 +2628,6 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const verify_scores_f32 = plan.addInPhase("verify_scores_f32", &.{ 1, m, qsa_nb + 8 }, .float32, is_verify_step, PHASE_ATTN) catch unreachable;
     const verify_qsa_pacc = plan.addInPhase("verify_qsa_pacc", &.{ m, 16, @intCast(turbonax_qsa.graphs.DECODE_NS_65), 256 }, .float32, is_verify_step, PHASE_ATTN) catch unreachable;
     const verify_qsa_pml = plan.addInPhase("verify_qsa_pml", &.{ m, 16, @intCast(turbonax_qsa.graphs.DECODE_NS_65), 2 }, .float32, is_verify_step, PHASE_ATTN) catch unreachable;
-    const verify_k_cat = plan.addInPhase("verify_k_cat", &.{ 1, hkv, verify_dense_max_kv, hd }, .bfloat16, is_verify_step, PHASE_ATTN) catch unreachable;
-    const verify_v_cat = plan.addInPhase("verify_v_cat", &.{ 1, hkv, verify_dense_max_kv, hd }, .bfloat16, is_verify_step, PHASE_ATTN) catch unreachable;
 
     // ── PHASE_PLE (4): Per-Layer Embedding injection (layer 2 only) ──
     const lin_ple: ?LinearScratchIds = if (spec.has_ple and ple_emb_d != h)
@@ -2965,12 +2949,9 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .verify_qsa_ancb = verify_qsa_ancb,
         .verify_qsa_gids = verify_qsa_gids,
         .verify_qsa_vflags = verify_qsa_vflags,
-        .verify_dense_mask = verify_dense_mask,
         .verify_scores_f32 = verify_scores_f32,
         .verify_qsa_pacc = verify_qsa_pacc,
         .verify_qsa_pml = verify_qsa_pml,
-        .verify_k_cat = verify_k_cat,
-        .verify_v_cat = verify_v_cat,
     };
 }
 
@@ -4581,7 +4562,6 @@ pub const PreparedForwardStep = struct {
     tree_qsa_vflags: ?qs.Tensor = null,
     tree_qsa_tail_len: u32 = 0,
     tree_qsa_n_new: u32 = 0,
-    tree_dense_mask: ?qs.Tensor = null,
 };
 
 /// Metadata returned by `encodeForwardStepIntoEncoder` so callers (`executeForwardStep` or
@@ -4906,10 +4886,8 @@ pub fn prepareForwardStepTree(
     var tree_qsa_vflags: ?qs.Tensor = null;
     var tree_qsa_tail_len: u32 = 0;
     var tree_qsa_n_new: u32 = 0;
-    var tree_dense_mask: ?qs.Tensor = null;
     if (regime == .tree_verify and m_u32 <= spec_decode.MAX_VERIFY_TOKENS) {
         const qsa_blk_sz: u32 = @max(cfg.qsa.compress_ratio, 1);
-        const nb_cached_0: u32 = if (slot_state.qsa_nb_cached.len > 0) slot_state.qsa_nb_cached[0] else (slot_state.kv_pos / qsa_blk_sz);
         const tail_len_0: u32 = if (slot_state.qsa_k_tail_lens.len > 0) slot_state.qsa_k_tail_lens[0] else (slot_state.kv_pos % qsa_blk_sz);
         tree_qsa_tail_len = tail_len_0;
 
@@ -4935,7 +4913,6 @@ pub fn prepareForwardStepTree(
             }
             const eff_depth_len: u32 = vt.max_depth + 1;
             const n_new_tree: u32 = (tail_len_0 + eff_depth_len) / qsa_blk_sz;
-            const nb_after_tree: u32 = nb_cached_0 + n_new_tree;
             tree_qsa_n_new = n_new_tree;
 
             const ancb = sc.verify_qsa_ancb.?;
@@ -4948,18 +4925,6 @@ pub fn prepareForwardStepTree(
                 vt.fillQsaScoreExtraTables(gids.hostSlice(i32).?, vflags.hostSlice(i32).?, tail_len_0, n_new_tree, qsa_blk_sz);
                 tree_qsa_gids = gids;
                 tree_qsa_vflags = vflags;
-            }
-
-            const qsa_total_kv_tree: u32 = slot_state.kv_pos + eff_depth_len;
-            const will_use_sparse = useSparseQsaForChunk(cfg.qsa.budget, qsa_blk_sz, qsa_total_kv_tree, nb_after_tree) and
-                active_route == .hint8 and cfg.num_attention_heads == 16 and cfg.num_key_value_heads == 2 and
-                cfg.head_dim == 256 and cfg.rotaryDims() == 64 and cfg.qsa.n_heads == 4 and cfg.qsa.head_dim == 128 and
-                qsa_blk_sz == 4 and nb_cached_0 > 0 and n_new_tree <= 8;
-            if (!will_use_sparse) {
-                const total_kv_t: u32 = slot_state.kv_pos + m_u32;
-                const dmask = try viewAs(sc.verify_dense_mask.?, &.{ 1, 1, m, @intCast(total_kv_t) }, .bfloat16);
-                vt.fillDenseSdpaTreeMaskBf16(dmask.hostSlice(u16).?, slot_state.kv_pos);
-                tree_dense_mask = dmask;
             }
         } else {
             const ancb = sc.verify_qsa_ancb.?;
@@ -5004,7 +4969,6 @@ pub fn prepareForwardStepTree(
         .tree_qsa_vflags = tree_qsa_vflags,
         .tree_qsa_tail_len = tree_qsa_tail_len,
         .tree_qsa_n_new = tree_qsa_n_new,
-        .tree_dense_mask = tree_dense_mask,
     };
 }
 
@@ -5257,7 +5221,6 @@ pub fn encodeForwardStepIntoEncoder(
     var full_idx: usize = 0;
     var fallback_qsa_tail_len: ?u32 = null;
     var fallback_qsa_n_new: ?u32 = null;
-    var fallback_dense_total_kv: ?i32 = null;
     var pending_qsa_nb: [128]u32 = @splat(0);
     var pending_qsa_rem: [128]u32 = @splat(0);
     var ple_conv_updated = false;
@@ -6557,11 +6520,10 @@ pub fn encodeForwardStepIntoEncoder(
                         .out = attn_sdpa,
                         .plan = tree_plan,
                     });
-                } else if (hd == 256 and m_u32 <= 16 and prep.tree_qsa_ancb != null) {
-                    // Exact tree-aware dense GQA SDPA (`DenseSdpaTreeD256Core`):
-                    // 0-ULP bit-identical to sequential M=1 `qs.ops.sdpa` for both branching trees
-                    // and linear chains, reading `kv_k_dst`/`kv_v_dst` + `cand_k`/`cand_v` directly
-                    // with zero `k_cat`/`v_cat` history copies and zero `[1,1,M,total_kv]` mask staging.
+                } else {
+                    // Every row has the bits of plain decode's `qs.ops.sdpa` over its own path. History and new
+                    // tokens are read where they are, without a copy.
+                    if (check_kernels.?.dense != .sdpa_tree) return error.VerifyUnsupported;
                     _ = try qwen4_model.dispatch.encodeDenseSdpaTreeD256(dev, pcache, enc, .{
                         .q = q_rot_v,
                         .k_hist = kv_k_dst,
@@ -6573,54 +6535,6 @@ pub fn encodeForwardStepIntoEncoder(
                         .kv_pos = slot_state.kv_pos,
                         .scale = sdpa_scale,
                     });
-                } else {
-                    const k_cat = try viewAs(sc.verify_k_cat.?, &.{ 1, @intCast(hkv), total_kv, @intCast(hd) }, .bfloat16);
-                    const v_cat = try viewAs(sc.verify_v_cat.?, &.{ 1, @intCast(hkv), total_kv, @intCast(hd) }, .bfloat16);
-                    if (slot_state.kv_pos > 0) {
-                        var live_k = kv_k_dst;
-                        live_k.shape[2] = @intCast(slot_state.kv_pos);
-                        var live_v = kv_v_dst;
-                        live_v.shape[2] = @intCast(slot_state.kv_pos);
-                        try qs.ops.kvAppendPairBf16(dev, pcache, enc, live_k, live_v, k_cat, v_cat, 0);
-                    }
-                    try qs.ops.kvAppendPairBf16(dev, pcache, enc, cand_k, cand_v, k_cat, v_cat, slot_state.kv_pos);
-                    enc.memoryBarrierBuffers();
-                    if (check_kernels.?.dense == .sdpa_masked) {
-                        const mask_bf16 = prep.tree_dense_mask orelse blk_dm: {
-                            const dm = try viewAs(sc.verify_dense_mask.?, &.{ 1, 1, m, total_kv }, .bfloat16);
-                            if (fallback_dense_total_kv) |prev_tkv| {
-                                std.debug.assert(prev_tkv == total_kv);
-                            } else {
-                                prep.verify_tree.?.fillDenseSdpaTreeMaskBf16(dm.hostSlice(u16).?, slot_state.kv_pos);
-                                fallback_dense_total_kv = total_kv;
-                            }
-                            break :blk_dm dm;
-                        };
-                        const fnax = try planFullNaxSdpa(dev.info, hq, hkv, m_u32, @intCast(total_kv), hd, false, true);
-                        try qs.mlx_sdpa_stock.dispatchFull(
-                            dev,
-                            pcache,
-                            enc,
-                            q_rot_v,
-                            k_cat,
-                            v_cat,
-                            mask_bf16,
-                            .{ 0, 0, @intCast(total_kv) },
-                            null,
-                            attn_sdpa,
-                            sdpa_scale,
-                            false,
-                            -1,
-                            true,
-                            fnax.bq,
-                            fnax.bk,
-                            fnax.wm,
-                            fnax.wn,
-                            .mlx_abi,
-                        );
-                    } else {
-                        try qs.ops.sdpa(dev, pcache, enc, q_rot_v, k_cat, v_cat, attn_sdpa, sdpa_scale, true, slot_state.kv_pos, .fast_lossless);
-                    }
                 }
                 telemetry.record(.qsa_attn);
                 enc.memoryBarrierBuffers();

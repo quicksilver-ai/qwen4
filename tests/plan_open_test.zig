@@ -813,7 +813,7 @@ test "planOpen (#21): INT8 router copy allocated at load ONLY when prefill_route
     }
 }
 
-test "planOpen P31: tree_verify scratch plan hoists verify QSA/dense buffers into BufferPlan" {
+test "planOpen P31: tree_verify scratch plan hoists verify QSA buffers into BufferPlan" {
     var cfg: qwen4.config.Config = .{};
     cfg.hidden_size = 2048;
     cfg.num_attention_heads = 16;
@@ -848,12 +848,9 @@ test "planOpen P31: tree_verify scratch plan hoists verify QSA/dense buffers int
     try testing.expect(sp.plan.slots[sp.verify_scores_f32].enabled);
     try testing.expect(sp.plan.slots[sp.verify_qsa_pacc].enabled);
     try testing.expect(sp.plan.slots[sp.verify_qsa_pml].enabled);
-    try testing.expect(sp.plan.slots[sp.verify_k_cat].enabled);
-    try testing.expect(sp.plan.slots[sp.verify_v_cat].enabled);
     try testing.expect(sp.plan.slots[sp.verify_qsa_ancb].enabled);
     try testing.expect(sp.plan.slots[sp.verify_qsa_gids].enabled);
     try testing.expect(sp.plan.slots[sp.verify_qsa_vflags].enabled);
-    try testing.expect(sp.plan.slots[sp.verify_dense_mask].enabled);
     // And disabled for decode_batch m=1 so decode scratch is unaffected.
     const sp_dec = qwen4.routes.forward_dataflow.buildScratchBufferPlan(.{
         .cfg = cfg,

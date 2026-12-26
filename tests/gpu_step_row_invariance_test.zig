@@ -324,14 +324,15 @@ const RUNS = 10;
 const SPARSE_FROM = 2052;
 
 /// True if the step uses a kernel that is known not to have decode's bits.
-fn isOpen(kind: Experts, v: Variant, shape: step_kernels.Shape, rows: u32) bool {
+/// `depth`: the tokens on the longest path of the draft.
+fn isOpen(kind: Experts, v: Variant, shape: step_kernels.Shape, rows: u32, depth: u32) bool {
     const k = step_kernels.choose(if (kind == .hint8) .hint8 else .hint4l, shape, rows).?;
     const dense = v.layers > 1 and v.pos + 1 < SPARSE_FROM;
     if (!k.experts.equalsDecode()) return true;
     if (v.ple and !k.ple.equalsDecode()) return true;
     if (dense and !k.dense.equalsDecode()) return true;
     // One kind of attention for the whole step, although decode changes over inside it.
-    return dense and v.pos + rows >= SPARSE_FROM;
+    return dense and v.pos + depth >= SPARSE_FROM;
 }
 
 const tokens = [_]u32{ 101, 201, 202, 301, 302, 303, 401, 402 };
@@ -485,7 +486,7 @@ fn runAll(kind: Experts) !void {
                 for (path, 0..) |node, i| {
                     if (node < n) try c.add(&alone[i], first[node * VOCAB ..][0..VOCAB]);
                 }
-                const open = isOpen(kind, v, shape, @intCast(n));
+                const open = isOpen(kind, v, shape, @intCast(n), tree.max_depth + 1);
                 if (changed > 0 or (c.bad > 0 and !open)) failed = true;
                 if (changed > 0 or c.bad > 0) std.debug.print("[step row invariance] {s} {s}, {s}, {d} rows: {d} of {d} logits differ, largest {d}, {d} of {d} repeats changed{s}\n", .{
                     @tagName(kind), v.name, @tagName(shape), n, c.bad, c.total, c.max_abs, changed, RUNS - 1, if (open) " (known, #84)" else "",
