@@ -743,11 +743,18 @@ test "planOpen (#21): INT8 router copy allocated at load ONLY when prefill_route
     var plan_i8 = try exec_mod.MetalExecutor.planOpenWithRouter(testing.allocator, model_dir, cfg, .hint8, 32768, 512, .int8, 1, 0, null, null, true, null, null);
     defer plan_i8.deinit();
 
-    // Default matches bf16 byte-for-byte; int8 adds the per-layer INT8 router copy in weights_arena.
+    // Default matches bf16 byte-for-byte.
+    // Under #72 + #21, prefill_router=bf16 retains router_ek ([256, 2048] bf16) for BF16 prefill
+    // routing and allocates zero INT8 router copies; prefill_router=int8 omits router_ek (zero
+    // orphaned [E, K] bytes in weights_arena) and allocates the per-layer INT8 router copy instead.
     try testing.expectEqual(plan_def.weights_arena_bytes, plan_bf.weights_arena_bytes);
     try testing.expectEqual(plan_def.total_gpu_bytes, plan_bf.total_gpu_bytes);
+    const router_ek_bytes: u64 = 256 * 2048 * @sizeOf(u16);
     const router_copy_bytes: u64 = 256 * 2048 + 8 * 256 * @sizeOf(f32) + 2048 * @sizeOf(f32);
-    try testing.expect(plan_i8.weights_arena_bytes >= plan_bf.weights_arena_bytes + 4 * router_copy_bytes);
+    try testing.expectEqual(
+        plan_bf.weights_arena_bytes + 4 * router_copy_bytes,
+        plan_i8.weights_arena_bytes + 4 * router_ek_bytes,
+    );
 
     for ([_]struct { opts: []const u8, expect_bytes: u64 }{
         .{ .opts = "{\"route\":\"hint8\",\"prefill_chunk\":512}", .expect_bytes = plan_bf.total_gpu_bytes },
