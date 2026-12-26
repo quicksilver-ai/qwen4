@@ -171,15 +171,16 @@ pub fn build(b: *std.Build) void {
         target.result.os.tag == .macos and
         target.result.cpu.arch == b.graph.host.result.cpu.arch;
     const aot_enabled = precompile_metal and host_can_run_metal_aot;
-    const capture_native = host_can_run_metal_aot;
     const aot_outputs: struct {
         zig_src: std.Build.LazyPath,
         identity_json: std.Build.LazyPath,
-    } = if (capture_native) blk: {
+    } = if (aot_enabled) blk: {
+        // Debug: every program with the engine waits for this tool. It runs once per build, and building plus running it
+        // takes 25% less processor time than with ReleaseFast. The metallib is the same, byte for byte.
         const served_capture_mod = b.createModule(.{
             .root_source_file = b.path("src/served_capture_entry.zig"),
             .target = target,
-            .optimize = .ReleaseFast,
+            .optimize = .Debug,
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
                 .{ .name = "fsopen", .module = fsopen_mod },
@@ -201,7 +202,7 @@ pub fn build(b: *std.Build) void {
             .root_module = b.createModule(.{
                 .root_source_file = b.path("tools/qwen4_aot_metallib.zig"),
                 .target = target,
-                .optimize = .ReleaseFast,
+                .optimize = .Debug,
                 .imports = &.{
                     .{ .name = "quicksilver", .module = qs_mod },
                     .{ .name = "served_capture", .module = served_capture_mod },
@@ -212,18 +213,16 @@ pub fn build(b: *std.Build) void {
         const aot_cmd = b.addRunArtifact(aot_metallib_exe);
         aot_cmd.setName("qwen4-aot-metallib");
         const aot_out_dir = aot_cmd.addOutputDirectoryArg("qwen4_served_metallib");
-        if (!aot_enabled) {
-            aot_cmd.addArg("--disable");
-        } else {
-            aot_cmd.addArg("--fetch-pinned");
-            aot_cmd.addFileArg(qs_dep.path("scripts/ci/fetch-pinned.sh"));
-            aot_cmd.addFileInput(qs_dep.path("scripts/ci/pins.tsv"));
-        }
+        aot_cmd.addArg("--fetch-pinned");
+        aot_cmd.addFileArg(qs_dep.path("scripts/ci/fetch-pinned.sh"));
+        aot_cmd.addFileInput(qs_dep.path("scripts/ci/pins.tsv"));
         break :blk .{
             .zig_src = aot_out_dir.path(b, "qwen4_served_metallib.zig"),
             .identity_json = aot_out_dir.path(b, "qwen4_aot_identity.json"),
         };
     } else blk: {
+        // Without precompiled Metal the capture tool is not built at all: every program with the engine would wait for
+        // it. `scripts/package-qwen4.sh` refuses this placeholder (`enabled` is false).
         const stub_wf = b.addWriteFiles();
         break :blk .{
             .zig_src = stub_wf.add("qwen4_served_metallib.zig",
