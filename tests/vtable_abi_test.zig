@@ -239,8 +239,12 @@ test "routes/weights: native NT/col-major detection, full Q4/HINT8/HINT4L shape 
         ),
     );
 
-    // Resident PLE uint64 [pages, 512] zero-copy wrap (up to 32 GiB)
+    // Resident PLE uint64 [pages, 512] zero-copy wrap (single-owner qs.Tensor.shape[0]: i32 page limit, #127)
+    try testing.expectEqual(weights.MAX_PLE_WRAP_PAGES, qwen4.metal_weights.MAX_PLE_WRAP_PAGES);
     try testing.expectEqual(@as(u64, 2800000), try weights.validatePleTableWrap(2800000 * 4096));
+    // Real HINT8 BF16 table (160,003,584 rows x 256 B = 38.15 GiB = 10,000,224 pages) accepted.
+    try testing.expectEqual(@as(u64, 10_000_224), try weights.validatePleTableWrap(160_003_584 * 256));
+    try testing.expectEqual(weights.MAX_PLE_WRAP_PAGES, try weights.validatePleTableWrap(weights.MAX_PLE_WRAP_BYTES));
     try testing.expectError(error.PleTablePageAlignment, weights.validatePleTableWrap(4097));
-    try testing.expectError(error.PleTableExceedsU32IndexLimit, weights.validatePleTableWrap(33 * 1024 * 1024 * 1024));
+    try testing.expectError(error.PleTableExceedsPageIndexLimit, weights.validatePleTableWrap(weights.MAX_PLE_WRAP_BYTES + weights.PLE_WRAP_PAGE_BYTES));
 }
