@@ -7886,7 +7886,7 @@ test "qwen4 branching-tree verify + 4-subsystem path-gather commit matches seque
         .num_experts_per_tok = 8,
         .moe_intermediate_size = 512,
         .shared_expert_intermediate_size = 512,
-        .gdn_state_f32 = false,
+        .gdn_state_f32 = qwen4.config.gdnStateF32ForTrunk(.hint8),
         .qsa = .{
             .n_heads = 4,
             .head_dim = 128,
