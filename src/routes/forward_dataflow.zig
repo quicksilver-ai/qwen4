@@ -4779,6 +4779,8 @@ pub fn prepareForwardStepTree(
                 .out = ple_out,
                 .total_tokens = m_u32,
                 .n_heads = n_heads,
+                .dim = ple_head_dim,
+                .ngram_sz = nsz,
                 .format = ple_fmt,
             };
         }
@@ -5187,14 +5189,14 @@ pub fn encodeForwardStepIntoEncoder(
                         .prev_hist = prev_hist,
                         .params_i64 = p.params_i64,
                         .out = p.out,
-                    }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .format = p.format });
+                    }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .dim = p.dim, .ngram_sz = p.ngram_sz, .w_len = p.total_tokens, .format = p.format });
                 } else {
                     _ = try qwen4_model.dispatch.encodePleGatherHost(dev, pcache, enc, .{
                         .table = p.table,
                         .toks = p.toks,
                         .params_i64 = p.params_i64,
                         .out = p.out,
-                    }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .format = p.format });
+                    }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .dim = p.dim, .ngram_sz = p.ngram_sz, .format = p.format });
                 }
                 telemetry.record(.ple_gather);
                 enc.memoryBarrierBuffers();

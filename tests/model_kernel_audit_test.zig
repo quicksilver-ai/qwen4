@@ -136,16 +136,49 @@ const ForbiddenDispatchPattern = struct {
     err: anyerror,
 };
 
-const FORBIDDEN_PROD_DISPATCH_PATTERNS = [_]ForbiddenDispatchPattern{
+/// Unconditionally forbidden across every production file in `src/` and `groups/`.
+const FORBIDDEN_ALWAYS_PATTERNS = [_]ForbiddenDispatchPattern{
     .{ .needle = "dispatch_ticket_kernels", .err = error.HandMadeDispatchTicketDetected },
     .{ .needle = "mintMlxCompatTicket", .err = error.ExemptionTicketMintDetected },
     .{ .needle = "mintReplayTicket", .err = error.ExemptionTicketMintDetected },
     .{ .needle = "mintTestTicket", .err = error.ExemptionTicketMintDetected },
-    .{ .needle = ".encSetKernel(", .err = error.RawVtableDispatchDetected },
-    .{ .needle = ".encLaunchBlocks(", .err = error.RawVtableDispatchDetected },
-    .{ .needle = ".encLaunchThreads(", .err = error.RawVtableDispatchDetected },
     .{ .needle = ".setBytes(", .err = error.RawSetBytesDetected },
 };
+
+/// Bare backend vtable launch/bytes names: catches both direct calls (`enc.vt.encLaunchBlocks(...)`),
+/// function-pointer aliases (`const f = enc.vt.encLaunchBlocks`), and `@call(..., enc.vt.encSetKernel, ...)`.
+/// Allowlisted ONLY for the host capture `MockVTable` (`src/shared/served_capture.zig`) and the
+/// trailing unit-test mock VTables in `src/metal_executor.zig` / `src/routes/gpu_step.zig`.
+const FORBIDDEN_VTABLE_DISPATCH_NAMES = [_]ForbiddenDispatchPattern{
+    .{ .needle = "encSetKernel", .err = error.RawVtableDispatchDetected },
+    .{ .needle = "encLaunchBlocks", .err = error.RawVtableDispatchDetected },
+    .{ .needle = "encLaunchThreads", .err = error.RawVtableDispatchDetected },
+    .{ .needle = "encSetBytes", .err = error.RawVtableDispatchDetected },
+    .{ .needle = "encReplayBatch", .err = error.RawVtableDispatchDetected },
+};
+
+fn isMockVtableFile(rel_path: []const u8) bool {
+    return std.mem.eql(u8, rel_path, "src/shared/served_capture.zig");
+}
+
+fn isTrailingTestMockFile(rel_path: []const u8) bool {
+    return std.mem.eql(u8, rel_path, "src/metal_executor.zig") or
+        std.mem.eql(u8, rel_path, "src/routes/gpu_step.zig");
+}
+
+fn isAllowedDispatchTicketParamFile(rel_path: []const u8) bool {
+    return std.mem.eql(u8, rel_path, "groups/qwen4_model/src/dispatch.zig");
+}
+
+fn countOccurrences(haystack: []const u8, needle: []const u8) usize {
+    var count: usize = 0;
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, haystack, pos, needle)) |idx| {
+        count += 1;
+        pos = idx + needle.len;
+    }
+    return count;
+}
 
 fn stripZigLineComments(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -161,12 +194,40 @@ fn stripZigLineComments(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
-fn auditProdDispatchSource(allocator: std.mem.Allocator, src: []const u8) !void {
+fn prodPrefixForTrailingTestFile(code: []const u8) []const u8 {
+    if (std.mem.indexOf(u8, code, "\ntest \"")) |idx| {
+        return code[0..idx];
+    }
+    return code;
+}
+
+fn auditProdDispatchSource(allocator: std.mem.Allocator, rel_path: []const u8, src: []const u8) !void {
     const code = try stripZigLineComments(allocator, src);
     defer allocator.free(code);
-    for (FORBIDDEN_PROD_DISPATCH_PATTERNS) |pat| {
+
+    for (FORBIDDEN_ALWAYS_PATTERNS) |pat| {
         if (std.mem.indexOf(u8, code, pat.needle) != null) {
             return pat.err;
+        }
+    }
+
+    // Refuse any direct `DispatchTicket` reference (blocks `std.mem.zeroes(op_contract.DispatchTicket)`,
+    // forged literals, etc.) everywhere except the single `dispatchWithHook` parameter in `dispatch.zig`.
+    const dt_count = countOccurrences(code, "DispatchTicket");
+    if (isAllowedDispatchTicketParamFile(rel_path)) {
+        if (dt_count > 1 or (dt_count == 1 and std.mem.indexOf(u8, code, "ticket: op_contract.DispatchTicket,") == null)) {
+            return error.DirectDispatchTicketRefDetected;
+        }
+    } else if (dt_count > 0) {
+        return error.DirectDispatchTicketRefDetected;
+    }
+
+    if (!isMockVtableFile(rel_path)) {
+        const vtable_scope = if (isTrailingTestMockFile(rel_path)) prodPrefixForTrailingTestFile(code) else code;
+        for (FORBIDDEN_VTABLE_DISPATCH_NAMES) |pat| {
+            if (std.mem.indexOf(u8, vtable_scope, pat.needle) != null) {
+                return pat.err;
+            }
         }
     }
 }
@@ -187,7 +248,7 @@ test "qwen4 #90: production src/ and groups/ contain zero hand-made tickets, raw
             defer testing.allocator.free(rel);
             const bytes = try cwd.readFileAlloc(io, rel, testing.allocator, .limited(4 * 1024 * 1024));
             defer testing.allocator.free(bytes);
-            auditProdDispatchSource(testing.allocator, bytes) catch |err| {
+            auditProdDispatchSource(testing.allocator, rel, bytes) catch |err| {
                 std.debug.print("[qwen4-audit] FAIL in {s}: {s}\n", .{ rel, @errorName(err) });
                 return err;
             };
@@ -197,29 +258,72 @@ test "qwen4 #90: production src/ and groups/ contain zero hand-made tickets, raw
     try testing.expect(scanned >= 20);
 }
 
-test "qwen4 #90: red-first mutants catch hand-made tickets, exemption mints, raw vtable launches, and setBytes" {
+test "qwen4 #90: red-first mutants catch hand-made/zeroed tickets, exemption mints, aliased/bare raw vtable launches, and setBytes" {
+    const p = "src/zz_audit_probe.zig";
+    // 1. Hand-made ticket literal and zero-initialized DispatchTicket (blocks #1747 / #566 bypass)
     try testing.expectError(
         error.HandMadeDispatchTicketDetected,
-        auditProdDispatchSource(testing.allocator, "const t: op_contract.DispatchTicket = .{ .dispatch_ticket_kernels = &ids };"),
+        auditProdDispatchSource(testing.allocator, p, "const t = .{ .dispatch_ticket_kernels = &ids };"),
+    );
+    try testing.expectError(
+        error.DirectDispatchTicketRefDetected,
+        auditProdDispatchSource(testing.allocator, p, "const t = std.mem.zeroes(op_contract.DispatchTicket); try enc.bindPipeline(t, pso);"),
+    );
+    // Even inside the allowlisted dispatch.zig, a second DispatchTicket (e.g. zeroes) MUST fail closed.
+    try testing.expectError(
+        error.DirectDispatchTicketRefDetected,
+        auditProdDispatchSource(
+            testing.allocator,
+            "groups/qwen4_model/src/dispatch.zig",
+            "fn dispatchWithHook(ticket: op_contract.DispatchTicket,) void {}\nconst bad = std.mem.zeroes(op_contract.DispatchTicket);",
+        ),
+    );
+    // 2. Public exemption mints
+    try testing.expectError(
+        error.ExemptionTicketMintDetected,
+        auditProdDispatchSource(testing.allocator, p, "const t = op_contract.mintTestTicket();"),
     );
     try testing.expectError(
         error.ExemptionTicketMintDetected,
-        auditProdDispatchSource(testing.allocator, "const t = op_contract.mintTestTicket();"),
+        auditProdDispatchSource(testing.allocator, p, "const t = op_contract.mintMlxCompatTicket();"),
     );
     try testing.expectError(
         error.ExemptionTicketMintDetected,
-        auditProdDispatchSource(testing.allocator, "const t = op_contract.mintMlxCompatTicket();"),
+        auditProdDispatchSource(testing.allocator, p, "const t = op_contract.mintReplayTicket();"),
+    );
+    // 3. Bare & aliased vtable dispatch names (direct call, function-pointer alias, @call, encSetBytes, encReplayBatch)
+    try testing.expectError(
+        error.RawVtableDispatchDetected,
+        auditProdDispatchSource(testing.allocator, p, "const launch = enc.vt.encLaunchBlocks; launch(raw, g, t);"),
     );
     try testing.expectError(
         error.RawVtableDispatchDetected,
-        auditProdDispatchSource(testing.allocator, "enc.vt.encSetKernel(raw, p.raw);"),
+        auditProdDispatchSource(testing.allocator, p, "@call(.auto, enc.vt.encSetKernel, .{ raw, p.raw });"),
     );
     try testing.expectError(
         error.RawVtableDispatchDetected,
-        auditProdDispatchSource(testing.allocator, "enc.vt.encLaunchBlocks(raw, g, t);"),
+        auditProdDispatchSource(testing.allocator, p, "enc.vt.encLaunchThreads(raw, g, t);"),
     );
+    try testing.expectError(
+        error.RawVtableDispatchDetected,
+        auditProdDispatchSource(testing.allocator, p, "enc.vt.encSetBytes(raw, ptr, len, 0);"),
+    );
+    try testing.expectError(
+        error.RawVtableDispatchDetected,
+        auditProdDispatchSource(testing.allocator, p, "if (enc.vt.encReplayBatch) |f| f(raw, batch);"),
+    );
+    // Production code before `test "` in trailing-test-mock files MUST still fail closed.
+    try testing.expectError(
+        error.RawVtableDispatchDetected,
+        auditProdDispatchSource(
+            testing.allocator,
+            "src/metal_executor.zig",
+            "fn bad(enc: *qs.Encoder) void { const f = enc.vt.encLaunchBlocks; _ = f; }\ntest \"x\" {}",
+        ),
+    );
+    // 4. Raw Encoder.setBytes
     try testing.expectError(
         error.RawSetBytesDetected,
-        auditProdDispatchSource(testing.allocator, "try self.enc.setBytes(@ptrCast(ptr), @sizeOf(T), slot);"),
+        auditProdDispatchSource(testing.allocator, p, "try self.enc.setBytes(@ptrCast(ptr), @sizeOf(T), slot);"),
     );
 }

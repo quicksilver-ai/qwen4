@@ -112,8 +112,35 @@ pub const PleGatherDeviceBuffers = struct {
 pub const PleGatherOptions = struct {
     total_tokens: u32,
     n_heads: u32,
+    dim: u32,
+    ngram_sz: u32,
+    w_len: u32 = 0,
     format: PleRowFormat,
 };
+
+pub fn verifyPleParamsMatch(
+    params_i64: qs.Tensor,
+    total_tokens: u32,
+    n_heads: u32,
+    ngram_sz: u32,
+    dim: u32,
+    w_len_opt: ?u32,
+) DispatchError!void {
+    const need_len: usize = if (w_len_opt != null) 81 else 80;
+    const ps = params_i64.hostSlice(i64) orelse return error.InvalidShape;
+    if (ps.len < need_len) return error.InvalidShape;
+    if (ps[0] != @as(i64, total_tokens)) return error.InvalidShape;
+    if (ps[1] != @as(i64, n_heads)) return error.InvalidShape;
+    const hpn = ps[2];
+    if (hpn <= 0) return error.InvalidShape;
+    if (ps[3] != @as(i64, ngram_sz)) return error.InvalidShape;
+    if (ps[5] != @as(i64, dim)) return error.InvalidShape;
+    const max_order: i64 = 2 + @divTrunc(@as(i64, n_heads) - 1, hpn);
+    if (max_order > @as(i64, ngram_sz)) return error.InvalidShape;
+    if (w_len_opt) |w_len| {
+        if (ps[80] != @as(i64, w_len)) return error.InvalidShape;
+    }
+}
 
 fn encodePleHostGraph(
     comptime g: fusion.tree.Graph,
@@ -123,8 +150,7 @@ fn encodePleHostGraph(
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
     bufs: PleGatherHostBuffers,
-    total_tokens: u32,
-    n_heads: u32,
+    opts: PleGatherOptions,
 ) DispatchError!DispatchResult {
     const facts: op_contract.Facts(contracts.PleGatherHostArg) = .init(.{
         .table = bufs.table.facts(),
@@ -133,9 +159,12 @@ fn encodePleHostGraph(
         .out = bufs.out.facts(),
     });
     const val = try op_contract.validate(&contracts.PLE_GATHER_HOST_CONTRACT, ple_route, &facts, .{
-        .total_tokens = total_tokens,
-        .n_heads = n_heads,
+        .total_tokens = opts.total_tokens,
+        .n_heads = opts.n_heads,
+        .ngram_sz = opts.ngram_sz,
+        .dim = opts.dim,
     });
+    try verifyPleParamsMatch(bufs.params_i64, opts.total_tokens, opts.n_heads, opts.ngram_sz, opts.dim, null);
     const pso = try cache.getOrCompileBundle(dev, bundle);
     if (pso.max_tg_threads < 128) return error.OccupancyFloorViolated;
     const root = g.single;
@@ -159,8 +188,7 @@ fn encodePleDeviceGraph(
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
     bufs: PleGatherDeviceBuffers,
-    total_tokens: u32,
-    n_heads: u32,
+    opts: PleGatherOptions,
 ) DispatchError!DispatchResult {
     const facts: op_contract.Facts(contracts.PleGatherDeviceArg) = .init(.{
         .table = bufs.table.facts(),
@@ -170,9 +198,13 @@ fn encodePleDeviceGraph(
         .out = bufs.out.facts(),
     });
     const val = try op_contract.validate(&contracts.PLE_GATHER_DEVICE_CONTRACT, ple_route, &facts, .{
-        .total_tokens = total_tokens,
-        .n_heads = n_heads,
+        .total_tokens = opts.total_tokens,
+        .n_heads = opts.n_heads,
+        .ngram_sz = opts.ngram_sz,
+        .dim = opts.dim,
+        .w_len = opts.w_len,
     });
+    try verifyPleParamsMatch(bufs.params_i64, opts.total_tokens, opts.n_heads, opts.ngram_sz, opts.dim, opts.w_len);
     const pso = try cache.getOrCompileBundle(dev, bundle);
     if (pso.max_tg_threads < 128) return error.OccupancyFloorViolated;
     const root = g.single;
@@ -197,10 +229,10 @@ pub fn encodePleGatherHost(
     opts: PleGatherOptions,
 ) DispatchError!DispatchResult {
     return switch (opts.format) {
-        .bf16 => encodePleHostGraph(graphs.graph_qwen4_ple_gather_host_bf16, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_host_bf16_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_host_bf16_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_host_bf16_metal_math_mode }, .bf16, dev, cache, enc, bufs, opts.total_tokens, opts.n_heads),
-        .hint4l_g16 => encodePleHostGraph(graphs.graph_qwen4_ple_gather_host_hint4l, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_host_hint4l_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_host_hint4l_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_host_hint4l_metal_math_mode }, .hint4l_g16, dev, cache, enc, bufs, opts.total_tokens, opts.n_heads),
-        .hint4xl_g16_m8 => encodePleHostGraph(graphs.graph_qwen4_ple_gather_host_hint4xl, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_host_hint4xl_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_host_hint4xl_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_host_hint4xl_metal_math_mode }, .hint4xl_g16_m8, dev, cache, enc, bufs, opts.total_tokens, opts.n_heads),
-        .q4_g32 => encodePleHostGraph(graphs.graph_qwen4_ple_gather_host_q4_g32, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_host_q4_g32_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_host_q4_g32_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_host_q4_g32_metal_math_mode }, .q4_g32, dev, cache, enc, bufs, opts.total_tokens, opts.n_heads),
+        .bf16 => encodePleHostGraph(graphs.graph_qwen4_ple_gather_host_bf16, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_host_bf16_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_host_bf16_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_host_bf16_metal_math_mode }, .bf16, dev, cache, enc, bufs, opts),
+        .hint4l_g16 => encodePleHostGraph(graphs.graph_qwen4_ple_gather_host_hint4l, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_host_hint4l_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_host_hint4l_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_host_hint4l_metal_math_mode }, .hint4l_g16, dev, cache, enc, bufs, opts),
+        .hint4xl_g16_m8 => encodePleHostGraph(graphs.graph_qwen4_ple_gather_host_hint4xl, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_host_hint4xl_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_host_hint4xl_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_host_hint4xl_metal_math_mode }, .hint4xl_g16_m8, dev, cache, enc, bufs, opts),
+        .q4_g32 => encodePleHostGraph(graphs.graph_qwen4_ple_gather_host_q4_g32, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_host_q4_g32_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_host_q4_g32_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_host_q4_g32_metal_math_mode }, .q4_g32, dev, cache, enc, bufs, opts),
     };
 }
 
@@ -212,10 +244,10 @@ pub fn encodePleGatherDevice(
     opts: PleGatherOptions,
 ) DispatchError!DispatchResult {
     return switch (opts.format) {
-        .bf16 => encodePleDeviceGraph(graphs.graph_qwen4_ple_gather_dev_bf16, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_dev_bf16_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_dev_bf16_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_dev_bf16_metal_math_mode }, .bf16, dev, cache, enc, bufs, opts.total_tokens, opts.n_heads),
-        .hint4l_g16 => encodePleDeviceGraph(graphs.graph_qwen4_ple_gather_dev_hint4l, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_dev_hint4l_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_dev_hint4l_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_dev_hint4l_metal_math_mode }, .hint4l_g16, dev, cache, enc, bufs, opts.total_tokens, opts.n_heads),
-        .hint4xl_g16_m8 => encodePleDeviceGraph(graphs.graph_qwen4_ple_gather_dev_hint4xl, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_dev_hint4xl_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_dev_hint4xl_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_dev_hint4xl_metal_math_mode }, .hint4xl_g16_m8, dev, cache, enc, bufs, opts.total_tokens, opts.n_heads),
-        .q4_g32 => encodePleDeviceGraph(graphs.graph_qwen4_ple_gather_dev_q4_g32, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_dev_q4_g32_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_dev_q4_g32_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_dev_q4_g32_metal_math_mode }, .q4_g32, dev, cache, enc, bufs, opts.total_tokens, opts.n_heads),
+        .bf16 => encodePleDeviceGraph(graphs.graph_qwen4_ple_gather_dev_bf16, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_dev_bf16_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_dev_bf16_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_dev_bf16_metal_math_mode }, .bf16, dev, cache, enc, bufs, opts),
+        .hint4l_g16 => encodePleDeviceGraph(graphs.graph_qwen4_ple_gather_dev_hint4l, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_dev_hint4l_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_dev_hint4l_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_dev_hint4l_metal_math_mode }, .hint4l_g16, dev, cache, enc, bufs, opts),
+        .hint4xl_g16_m8 => encodePleDeviceGraph(graphs.graph_qwen4_ple_gather_dev_hint4xl, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_dev_hint4xl_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_dev_hint4xl_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_dev_hint4xl_metal_math_mode }, .hint4xl_g16_m8, dev, cache, enc, bufs, opts),
+        .q4_g32 => encodePleDeviceGraph(graphs.graph_qwen4_ple_gather_dev_q4_g32, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_dev_q4_g32_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_dev_q4_g32_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_dev_q4_g32_metal_math_mode }, .q4_g32, dev, cache, enc, bufs, opts),
     };
 }
 
@@ -2186,4 +2218,36 @@ test "qwen4_model: encodeHint8MoeDecodeS1+S2 M=2,4,8,16 matches M=1 0-ULP on Met
             try std.testing.expectEqualSlices(u16, y2_1.hostSlice(u16).?, y2_m.hostSlice(u16).?[tok * h_dim .. (tok + 1) * h_dim]);
         }
     }
+}
+
+test "qwen4_model dispatch: verifyPleParamsMatch refuses mismatched params_i64 scalars (#102 item 2)" {
+    var ps_buf: [81]i64 = @splat(0);
+    ps_buf[0] = 15; // total_tokens
+    ps_buf[1] = 8; // n_heads
+    ps_buf[2] = 4; // heads_per_ngram
+    ps_buf[3] = 3; // ngram_sz
+    ps_buf[5] = 128; // dim
+    ps_buf[80] = 5; // w_len
+    const t = try qs.Tensor.initContiguous(
+        @ptrCast(&ps_buf),
+        0,
+        @ptrCast(&ps_buf),
+        &.{81},
+        .int64,
+    );
+    try verifyPleParamsMatch(t, 15, 8, 3, 128, null);
+    try verifyPleParamsMatch(t, 15, 8, 3, 128, 5);
+
+    // Mismatched total_tokens, n_heads, ngram_sz, dim, w_len -> all refused fail-closed
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 16, 8, 3, 128, null));
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 4, 3, 128, null));
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 2, 128, null));
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 64, null));
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, 3));
+
+    // hpn == 0 or max_order > ngram_sz -> refused fail-closed
+    ps_buf[2] = 0;
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, null));
+    ps_buf[2] = 2; // 2 + (8-1)/2 = 5 > 3
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, null));
 }

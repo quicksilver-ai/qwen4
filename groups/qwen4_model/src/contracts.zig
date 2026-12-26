@@ -116,27 +116,30 @@ pub const PleRoute = enum(u8) {
 };
 
 pub const PleGatherHostArg = enum(u8) { table, toks, params_i64, out };
-pub const PleGatherScalars = struct { total_tokens: u32, n_heads: u32 };
+pub const PleGatherHostScalars = struct { total_tokens: u32, n_heads: u32, ngram_sz: u32, dim: u32 };
+pub const PleGatherDeviceScalars = struct { total_tokens: u32, n_heads: u32, ngram_sz: u32, dim: u32, w_len: u32 };
 pub const PleGatherDims = struct { total_rows: u32 };
 
 fn validatePleGatherHostDims(
     _: *const op_contract.Facts(PleGatherHostArg),
-    s: PleGatherScalars,
+    s: PleGatherHostScalars,
 ) op_contract.Error!op_contract.Need(PleGatherHostArg, PleGatherDims) {
-    if (s.total_tokens == 0 or s.n_heads == 0) return error.InvalidShape;
+    if (s.total_tokens == 0 or s.n_heads == 0 or s.n_heads > 32 or s.ngram_sz == 0 or s.ngram_sz > 8 or s.dim == 0) {
+        return error.InvalidShape;
+    }
     const total_rows = std.math.mul(u32, s.total_tokens, s.n_heads) catch return error.InvalidShape;
     return .{
         .dims = .{ .total_rows = total_rows },
         .elems = .init(.{
             .table = 1,
-            .toks = s.total_tokens,
+            .toks = try op_contract.checkedMulU64(s.total_tokens, s.ngram_sz),
             .params_i64 = 80,
-            .out = total_rows,
+            .out = try op_contract.checkedMulU64(total_rows, s.dim),
         }),
     };
 }
 
-pub const PLE_GATHER_HOST_CONTRACT: op_contract.OpContract(PleGatherHostArg, PleRoute, PleGatherScalars, PleGatherDims) = .{
+pub const PLE_GATHER_HOST_CONTRACT: op_contract.OpContract(PleGatherHostArg, PleRoute, PleGatherHostScalars, PleGatherDims) = .{
     .args = .init(.{
         .table = roArg(PleRoute, Rank.range(1, 4), DT_U64, .at_least),
         .toks = roArg(PleRoute, Rank.range(1, 4), DT_U32, .at_least),
@@ -157,23 +160,26 @@ pub const PleGatherDeviceArg = enum(u8) { table, ids_2d, prev_hist, params_i64, 
 
 fn validatePleGatherDeviceDims(
     _: *const op_contract.Facts(PleGatherDeviceArg),
-    s: PleGatherScalars,
+    s: PleGatherDeviceScalars,
 ) op_contract.Error!op_contract.Need(PleGatherDeviceArg, PleGatherDims) {
-    if (s.total_tokens == 0 or s.n_heads == 0) return error.InvalidShape;
+    if (s.total_tokens == 0 or s.n_heads == 0 or s.n_heads > 32 or s.ngram_sz < 2 or s.ngram_sz > 8 or s.dim == 0 or s.w_len == 0 or (s.total_tokens % s.w_len) != 0) {
+        return error.InvalidShape;
+    }
+    const b_dim: u64 = s.total_tokens / s.w_len;
     const total_rows = std.math.mul(u32, s.total_tokens, s.n_heads) catch return error.InvalidShape;
     return .{
         .dims = .{ .total_rows = total_rows },
         .elems = .init(.{
             .table = 1,
             .ids_2d = s.total_tokens,
-            .prev_hist = 1,
+            .prev_hist = try op_contract.checkedMulU64(b_dim, s.ngram_sz - 1),
             .params_i64 = 81,
-            .out = total_rows,
+            .out = try op_contract.checkedMulU64(total_rows, s.dim),
         }),
     };
 }
 
-pub const PLE_GATHER_DEVICE_CONTRACT: op_contract.OpContract(PleGatherDeviceArg, PleRoute, PleGatherScalars, PleGatherDims) = .{
+pub const PLE_GATHER_DEVICE_CONTRACT: op_contract.OpContract(PleGatherDeviceArg, PleRoute, PleGatherDeviceScalars, PleGatherDims) = .{
     .args = .init(.{
         .table = roArg(PleRoute, Rank.range(1, 4), DT_U64, .at_least),
         .ids_2d = roArg(PleRoute, Rank.range(1, 4), DT_I32, .at_least),
@@ -296,11 +302,12 @@ fn validateTargetTapDims(
     if (s.m_rows == 0 or s.hc_count == 0 or s.h_dim == 0 or s.num_taps == 0 or s.tap_idx >= s.num_taps) return error.InvalidShape;
     const total = std.math.mul(u32, s.m_rows, s.h_dim) catch return error.InvalidShape;
     const in_elems = try op_contract.checkedMulU64(total, s.hc_count);
+    const out_elems = try op_contract.checkedMulU64(total, s.num_taps);
     return .{
         .dims = .{ .total = total },
         .elems = .init(.{
             .h_streams = in_elems,
-            .tap_out = total,
+            .tap_out = out_elems,
         }),
     };
 }
@@ -678,10 +685,14 @@ fn validateGpuPrefaultDims(
     const of = facts.get(.out_sink) orelse return error.InvalidShape;
     if ((sf.byte_offset & 3) != 0 or (of.byte_offset & 3) != 0) return error.InvalidShape;
     const grid_x: u32 = (s.num_pages + 255) / 256;
+    const src_elems = try op_contract.checkedAddU64(
+        try op_contract.checkedMulU64(@as(u64, s.num_pages - 1), 4096),
+        1,
+    );
     return .{
         .dims = .{ .grid_x = grid_x },
         .elems = .init(.{
-            .src_u32 = 1,
+            .src_u32 = src_elems,
             .out_sink = @as(u64, grid_x) * 8,
         }),
     };
@@ -1362,7 +1373,7 @@ fn fakeFacts(comptime dims: []const i32, dt: DType, buf_id: usize) op_contract.A
 test "qwen4_model contracts: valid facts mint exact kernel tickets and refuse wrong kernels, dtypes, and aliasing" {
     const wrong_kid = op_contract.pipelineKernelId("qs_fus__wrong_kernel_name");
 
-    // 1. PleGatherHost (including > 2^32 u64 index rule via .i64)
+    // 1. PleGatherHost (including > 2^32 u64 index rule via .i64, dim/ngram_sz extents, and n_heads <= 32)
     {
         const facts: op_contract.Facts(PleGatherHostArg) = .init(.{
             .table = fakeFacts(&.{ 16, 512 }, .uint64, 1),
@@ -1370,7 +1381,8 @@ test "qwen4_model contracts: valid facts mint exact kernel tickets and refuse wr
             .params_i64 = fakeFacts(&.{80}, .int64, 3),
             .out = fakeFacts(&.{ 4, 8, 128 }, .bfloat16, 4),
         });
-        const v = try op_contract.validate(&PLE_GATHER_HOST_CONTRACT, .hint4xl_g16_m8, &facts, .{ .total_tokens = 4, .n_heads = 8 });
+        const sc: PleGatherHostScalars = .{ .total_tokens = 4, .n_heads = 8, .ngram_sz = 3, .dim = 128 };
+        const v = try op_contract.validate(&PLE_GATHER_HOST_CONTRACT, .hint4xl_g16_m8, &facts, sc);
         try op_contract.checkBind(v.ticket(), op_contract.pipelineKernelId(fusion_gen.qwen4_ple_gather_host_hint4xl_metal_fn));
         try std.testing.expectError(error.UnvalidatedDispatch, op_contract.checkBind(v.ticket(), op_contract.pipelineKernelId(fusion_gen.qwen4_ple_gather_host_bf16_metal_fn)));
         try std.testing.expectError(error.UnvalidatedDispatch, op_contract.checkBind(v.ticket(), wrong_kid));
@@ -1378,7 +1390,47 @@ test "qwen4_model contracts: valid facts mint exact kernel tickets and refuse wr
         // Negative: wrong dtype
         var bad_dt = facts;
         bad_dt.set(.out, fakeFacts(&.{ 4, 8, 128 }, .float32, 4));
-        try std.testing.expectError(error.InvalidDType, op_contract.validate(&PLE_GATHER_HOST_CONTRACT, .hint4xl_g16_m8, &bad_dt, .{ .total_tokens = 4, .n_heads = 8 }));
+        try std.testing.expectError(error.InvalidDType, op_contract.validate(&PLE_GATHER_HOST_CONTRACT, .hint4xl_g16_m8, &bad_dt, sc));
+
+        // Red-first (#102 item 2): undersized out (< total_tokens * n_heads * dim) MUST fail closed
+        var small_out = facts;
+        small_out.set(.out, fakeFacts(&.{ 4, 8, 64 }, .bfloat16, 4));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&PLE_GATHER_HOST_CONTRACT, .hint4xl_g16_m8, &small_out, sc));
+
+        // Red-first (#102 item 2): undersized toks (< total_tokens * ngram_sz) MUST fail closed
+        var small_toks = facts;
+        small_toks.set(.toks, fakeFacts(&.{ 4, 2 }, .uint32, 2));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&PLE_GATHER_HOST_CONTRACT, .hint4xl_g16_m8, &small_toks, sc));
+
+        // Red-first (#102 item 2): n_heads > 32 reads past params_i64[48+h] -> MUST fail closed
+        var big_out = facts;
+        big_out.set(.out, fakeFacts(&.{ 4, 33, 128 }, .bfloat16, 4));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&PLE_GATHER_HOST_CONTRACT, .hint4xl_g16_m8, &big_out, .{ .total_tokens = 4, .n_heads = 33, .ngram_sz = 3, .dim = 128 }));
+    }
+
+    // 1b. PleGatherDevice (red-first #102 item 2: prev_hist, out, n_heads <= 32, w_len divisibility)
+    {
+        const facts: op_contract.Facts(PleGatherDeviceArg) = .init(.{
+            .table = fakeFacts(&.{ 16, 512 }, .uint64, 1),
+            .ids_2d = fakeFacts(&.{ 3, 5 }, .int32, 2),
+            .prev_hist = fakeFacts(&.{ 3, 2 }, .uint32, 3),
+            .params_i64 = fakeFacts(&.{81}, .int64, 4),
+            .out = fakeFacts(&.{ 15, 8, 128 }, .bfloat16, 5),
+        });
+        const sc: PleGatherDeviceScalars = .{ .total_tokens = 15, .n_heads = 8, .ngram_sz = 3, .dim = 128, .w_len = 5 };
+        const v = try op_contract.validate(&PLE_GATHER_DEVICE_CONTRACT, .bf16, &facts, sc);
+        try op_contract.checkBind(v.ticket(), op_contract.pipelineKernelId(fusion_gen.qwen4_ple_gather_dev_bf16_metal_fn));
+
+        var small_prev = facts;
+        small_prev.set(.prev_hist, fakeFacts(&.{ 1, 2 }, .uint32, 3));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&PLE_GATHER_DEVICE_CONTRACT, .bf16, &small_prev, sc));
+
+        var small_out = facts;
+        small_out.set(.out, fakeFacts(&.{ 15, 8, 1 }, .bfloat16, 5));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&PLE_GATHER_DEVICE_CONTRACT, .bf16, &small_out, sc));
+
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&PLE_GATHER_DEVICE_CONTRACT, .bf16, &facts, .{ .total_tokens = 15, .n_heads = 33, .ngram_sz = 3, .dim = 128, .w_len = 5 }));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&PLE_GATHER_DEVICE_CONTRACT, .bf16, &facts, .{ .total_tokens = 15, .n_heads = 8, .ngram_sz = 3, .dim = 128, .w_len = 4 }));
     }
 
     // 2. MoeRouterTopkMlx: refuses wrong kernel, wrong dtype, bad topk, and output aliasing input
@@ -1541,5 +1593,373 @@ test "qwen4_model contracts: every graph in graphs.GRAPHS is declared by a contr
             std.debug.print("Missing op_contract kernel entry for graph {s} ({s})\n", .{ graph_id, fn_name });
         }
         try std.testing.expect(found);
+    }
+}
+
+test "qwen4_model contracts: refusal coverage for all 28 contracts, bounds, alignments, and #102 extent fixes" {
+    // 1. DFLASH2_DYN_CONV_CONTRACT: stage=1 requires res; stage > 1 refused
+    {
+        const facts_s0: op_contract.Facts(DynConvArg) = .init(.{
+            .x_in = fakeFacts(&.{ 1, 4, 64 }, .bfloat16, 1),
+            .base_w = fakeFacts(&.{ 6, 64 }, .bfloat16, 2),
+            .dyn_flat = fakeFacts(&.{ 1, 4, 6, 4 }, .bfloat16, 3),
+            .res = null,
+            .y_out = fakeFacts(&.{ 1, 4, 64 }, .bfloat16, 4),
+        });
+        _ = try op_contract.validate(&DFLASH2_DYN_CONV_CONTRACT, .stage0, &facts_s0, .{ .b_dim = 1, .lb_dim = 4, .h_dim = 64, .ks_dim = 3, .gs_dim = 16, .stage = 0 });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&DFLASH2_DYN_CONV_CONTRACT, .stage1, &facts_s0, .{ .b_dim = 1, .lb_dim = 4, .h_dim = 64, .ks_dim = 3, .gs_dim = 16, .stage = 1 }));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&DFLASH2_DYN_CONV_CONTRACT, .stage1, &facts_s0, .{ .b_dim = 1, .lb_dim = 4, .h_dim = 64, .ks_dim = 3, .gs_dim = 16, .stage = 2 }));
+    }
+
+    // 2. DFLASH2_DYN_CONV_RMSNORM_CONTRACT: h_dim > 4096 refused
+    {
+        const facts_ok: op_contract.Facts(DynConvRmsNormArg) = .init(.{
+            .x_in = fakeFacts(&.{ 1, 2, 64 }, .bfloat16, 1),
+            .base_w = fakeFacts(&.{ 6, 64 }, .bfloat16, 2),
+            .dyn_flat = fakeFacts(&.{ 1, 2, 6, 4 }, .bfloat16, 3),
+            .res = fakeFacts(&.{ 1, 2, 64 }, .bfloat16, 4),
+            .norm_w = fakeFacts(&.{64}, .bfloat16, 5),
+            .res_out = fakeFacts(&.{ 1, 2, 64 }, .bfloat16, 6),
+            .norm_out = fakeFacts(&.{ 1, 2, 64 }, .bfloat16, 7),
+        });
+        _ = try op_contract.validate(&DFLASH2_DYN_CONV_RMSNORM_CONTRACT, .metal, &facts_ok, .{ .b_dim = 1, .lb_dim = 2, .h_dim = 64, .ks_dim = 3, .gs_dim = 16 });
+        const facts_big: op_contract.Facts(DynConvRmsNormArg) = .init(.{
+            .x_in = fakeFacts(&.{ 1, 1, 4160 }, .bfloat16, 1),
+            .base_w = fakeFacts(&.{ 6, 4160 }, .bfloat16, 2),
+            .dyn_flat = fakeFacts(&.{ 1, 1, 6, 65 }, .bfloat16, 3),
+            .res = fakeFacts(&.{ 1, 1, 4160 }, .bfloat16, 4),
+            .norm_w = fakeFacts(&.{4160}, .bfloat16, 5),
+            .res_out = fakeFacts(&.{ 1, 1, 4160 }, .bfloat16, 6),
+            .norm_out = fakeFacts(&.{ 1, 1, 4160 }, .bfloat16, 7),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&DFLASH2_DYN_CONV_RMSNORM_CONTRACT, .metal, &facts_big, .{ .b_dim = 1, .lb_dim = 1, .h_dim = 4160, .ks_dim = 3, .gs_dim = 64 }));
+    }
+
+    // 3. DFLASH2_TARGET_TAP_CONTRACT: red-first (#102 item 2) tap_out missing *num_taps + tap_idx >= num_taps
+    {
+        const facts_ok: op_contract.Facts(TargetTapArg) = .init(.{
+            .h_streams = fakeFacts(&.{ 4, 4, 64 }, .bfloat16, 1),
+            .tap_out = fakeFacts(&.{ 4, 5, 64 }, .bfloat16, 2),
+        });
+        _ = try op_contract.validate(&DFLASH2_TARGET_TAP_CONTRACT, .mean, &facts_ok, .{ .m_rows = 4, .hc_count = 4, .h_dim = 64, .num_taps = 5, .tap_idx = 4 });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&DFLASH2_TARGET_TAP_CONTRACT, .mean, &facts_ok, .{ .m_rows = 4, .hc_count = 4, .h_dim = 64, .num_taps = 5, .tap_idx = 5 }));
+
+        var small_tap = facts_ok;
+        small_tap.set(.tap_out, fakeFacts(&.{ 4, 64 }, .bfloat16, 2));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&DFLASH2_TARGET_TAP_CONTRACT, .mean, &small_tap, .{ .m_rows = 4, .hc_count = 4, .h_dim = 64, .num_taps = 5, .tap_idx = 4 }));
+    }
+
+    // 4. MOE_ROUTE_SORT_CONTRACT: num_experts > 512 refused
+    {
+        const facts_ok: op_contract.Facts(MoeRouteSortArg) = .init(.{
+            .r_inds = fakeFacts(&.{16}, .uint32, 1),
+            .r_scores = fakeFacts(&.{16}, .bfloat16, 2),
+            .expert_offsets = fakeFacts(&.{257}, .uint32, 3),
+            .token_indices = fakeFacts(&.{16}, .uint32, 4),
+            .sorted_weights = fakeFacts(&.{16}, .float32, 5),
+        });
+        _ = try op_contract.validate(&MOE_ROUTE_SORT_CONTRACT, .bf16, &facts_ok, .{ .m_tokens = 2, .topk = 8, .num_experts = 256 });
+        var big_e = facts_ok;
+        big_e.set(.expert_offsets, fakeFacts(&.{514}, .uint32, 3));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&MOE_ROUTE_SORT_CONTRACT, .bf16, &big_e, .{ .m_tokens = 2, .topk = 8, .num_experts = 513 }));
+    }
+
+    // 5. GDN_CONV_QK_NORM_CONTRACT: dk > 128 and conv_k > 4 refused
+    {
+        const facts_ok: op_contract.Facts(GdnConvQkNormArg) = .init(.{
+            .qkv_in = fakeFacts(&.{ 2, 1024 }, .bfloat16, 1),
+            .conv_w = fakeFacts(&.{ 1024, 4 }, .bfloat16, 2),
+            .conv_state_io = fakeFacts(&.{ 3, 1024 }, .bfloat16, 3),
+            .q_out = fakeFacts(&.{ 2, 2, 128 }, .bfloat16, 4),
+            .k_out = fakeFacts(&.{ 2, 2, 128 }, .bfloat16, 5),
+            .v_out = fakeFacts(&.{ 2, 4, 128 }, .bfloat16, 6),
+        });
+        _ = try op_contract.validate(&GDN_CONV_QK_NORM_CONTRACT, .metal, &facts_ok, .{ .m_rows = 2, .hk = 2, .hv = 4, .dk = 128, .conv_k = 4, .qkv_stride = 0 });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&GDN_CONV_QK_NORM_CONTRACT, .metal, &facts_ok, .{ .m_rows = 2, .hk = 2, .hv = 4, .dk = 129, .conv_k = 4, .qkv_stride = 0 }));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&GDN_CONV_QK_NORM_CONTRACT, .metal, &facts_ok, .{ .m_rows = 2, .hk = 2, .hv = 4, .dk = 128, .conv_k = 5, .qkv_stride = 0 }));
+    }
+
+    // 6. GDN_STOCK_CONTRACT: hv % hk != 0 refused
+    {
+        const facts_ok: op_contract.Facts(GdnStockArg) = .init(.{
+            .q_in = fakeFacts(&.{ 1, 2, 128 }, .bfloat16, 1),
+            .k_in = fakeFacts(&.{ 1, 2, 128 }, .bfloat16, 2),
+            .v_in = fakeFacts(&.{ 1, 4, 128 }, .bfloat16, 3),
+            .g_in = fakeFacts(&.{ 1, 4 }, .float32, 4),
+            .beta_in = fakeFacts(&.{ 1, 4 }, .float32, 5),
+            .state_io = fakeFacts(&.{ 4, 128, 128 }, .bfloat16, 6),
+            .y_out = fakeFacts(&.{ 1, 4, 128 }, .bfloat16, 7),
+        });
+        _ = try op_contract.validate(&GDN_STOCK_CONTRACT, .bf16, &facts_ok, .{ .m_rows = 1, .hk = 2, .hv = 4 });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&GDN_STOCK_CONTRACT, .bf16, &facts_ok, .{ .m_rows = 1, .hk = 3, .hv = 4 }));
+    }
+
+    // 7. PLE_GATE_SIG_CONTRACT: mismatched output element count refused
+    {
+        const facts_ok: op_contract.Facts(PleGateSigArg) = .init(.{
+            .gate_sum = fakeFacts(&.{ 4, 256 }, .bfloat16, 1),
+            .g_sig_out = fakeFacts(&.{ 4, 256 }, .bfloat16, 2),
+        });
+        _ = try op_contract.validate(&PLE_GATE_SIG_CONTRACT, .metal, &facts_ok, {});
+        var bad = facts_ok;
+        bad.set(.g_sig_out, fakeFacts(&.{ 4, 128 }, .bfloat16, 2));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&PLE_GATE_SIG_CONTRACT, .metal, &bad, {}));
+    }
+
+    // 8. HINT4L_UNPACK_G16_U64_CONTRACT: alignment checks (w_pack & 7, m_scales & 7, q_out & 15) and k_dim % 256
+    {
+        const facts_ok: op_contract.Facts(Hint4lUnpackArg) = .init(.{
+            .w_pack = fakeFacts(&.{ 4, 128 }, .uint8, 1),
+            .m_scales = fakeFacts(&.{ 4, 1 }, .uint64, 2),
+            .q_out = fakeFacts(&.{ 4, 256 }, .int8, 3),
+        });
+        _ = try op_contract.validate(&HINT4L_UNPACK_G16_U64_CONTRACT, .metal, &facts_ok, .{ .total_rows = 4, .k_dim = 256 });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_UNPACK_G16_U64_CONTRACT, .metal, &facts_ok, .{ .total_rows = 4, .k_dim = 128 }));
+
+        var bad_w = facts_ok;
+        var fw = fakeFacts(&.{ 4, 128 }, .uint8, 1);
+        fw.byte_offset = 4;
+        bad_w.set(.w_pack, fw);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_UNPACK_G16_U64_CONTRACT, .metal, &bad_w, .{ .total_rows = 4, .k_dim = 256 }));
+
+        var bad_m = facts_ok;
+        var fm = fakeFacts(&.{ 4, 1 }, .uint64, 2);
+        fm.byte_offset = 4;
+        bad_m.set(.m_scales, fm);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_UNPACK_G16_U64_CONTRACT, .metal, &bad_m, .{ .total_rows = 4, .k_dim = 256 }));
+
+        var bad_q = facts_ok;
+        var fq = fakeFacts(&.{ 4, 256 }, .int8, 3);
+        fq.byte_offset = 8;
+        bad_q.set(.q_out, fq);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT4L_UNPACK_G16_U64_CONTRACT, .metal, &bad_q, .{ .total_rows = 4, .k_dim = 256 }));
+    }
+
+    // 9. GPU_PREFAULT_PAGES_CONTRACT: red-first (#102 item 2) src_u32 extent (num_pages-1)*4096+1 + alignment
+    {
+        const facts_ok: op_contract.Facts(GpuPrefaultArg) = .init(.{
+            .src_u32 = fakeFacts(&.{ 4, 4096 }, .uint32, 1),
+            .out_sink = fakeFacts(&.{8}, .uint32, 2),
+        });
+        _ = try op_contract.validate(&GPU_PREFAULT_PAGES_CONTRACT, .metal, &facts_ok, .{ .num_pages = 4 });
+
+        // Red-first: 3*4096 = 12288 < (4-1)*4096 + 1 = 12289 -> MUST fail closed
+        var small_src = facts_ok;
+        small_src.set(.src_u32, fakeFacts(&.{ 3, 4096 }, .uint32, 1));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&GPU_PREFAULT_PAGES_CONTRACT, .metal, &small_src, .{ .num_pages = 4 }));
+
+        var bad_src_align = facts_ok;
+        var fs = fakeFacts(&.{ 4, 4096 }, .uint32, 1);
+        fs.byte_offset = 2;
+        bad_src_align.set(.src_u32, fs);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&GPU_PREFAULT_PAGES_CONTRACT, .metal, &bad_src_align, .{ .num_pages = 4 }));
+
+        var bad_sink_align = facts_ok;
+        var fo = fakeFacts(&.{8}, .uint32, 2);
+        fo.byte_offset = 2;
+        bad_sink_align.set(.out_sink, fo);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&GPU_PREFAULT_PAGES_CONTRACT, .metal, &bad_sink_align, .{ .num_pages = 4 }));
+    }
+
+    // 10. ROPE_INV_FREQ_F32_CONTRACT: wrong dtype refused
+    {
+        const facts_ok: op_contract.Facts(RopeInvFreqArg) = .init(.{ .out_f32 = fakeFacts(&.{64}, .float32, 1) });
+        _ = try op_contract.validate(&ROPE_INV_FREQ_F32_CONTRACT, .metal, &facts_ok, {});
+        const bad: op_contract.Facts(RopeInvFreqArg) = .init(.{ .out_f32 = fakeFacts(&.{64}, .bfloat16, 1) });
+        try std.testing.expectError(error.InvalidDType, op_contract.validate(&ROPE_INV_FREQ_F32_CONTRACT, .metal, &bad, {}));
+    }
+
+    // 11. QUANT_BF16_TO_Q4_G64_CONTRACT: k % 64 != 0 refused
+    {
+        const facts_ok: op_contract.Facts(QuantBf16ToQ4G64Arg) = .init(.{
+            .x_in = fakeFacts(&.{ 4, 128 }, .bfloat16, 1),
+            .w_q = fakeFacts(&.{ 4, 16 }, .uint32, 2),
+            .scales = fakeFacts(&.{ 4, 2 }, .bfloat16, 3),
+            .biases = fakeFacts(&.{ 4, 2 }, .bfloat16, 4),
+        });
+        _ = try op_contract.validate(&QUANT_BF16_TO_Q4_G64_CONTRACT, .metal, &facts_ok, {});
+        const bad: op_contract.Facts(QuantBf16ToQ4G64Arg) = .init(.{
+            .x_in = fakeFacts(&.{ 4, 96 }, .bfloat16, 1),
+            .w_q = fakeFacts(&.{ 4, 12 }, .uint32, 2),
+            .scales = fakeFacts(&.{ 4, 1 }, .bfloat16, 3),
+            .biases = fakeFacts(&.{ 4, 1 }, .bfloat16, 4),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&QUANT_BF16_TO_Q4_G64_CONTRACT, .metal, &bad, {}));
+    }
+
+    // 12. Q4_G64_MOE_DECODE_S1_CONTRACT & S2_CONTRACT: m != 1 and i % 64 != 0 refused
+    {
+        const s1_ok: op_contract.Facts(Q4G64MoeS1Arg) = .init(.{
+            .x_in = fakeFacts(&.{ 1, 128 }, .bfloat16, 1),
+            .w_q = fakeFacts(&.{ 4, 256, 16 }, .uint32, 2),
+            .scales = fakeFacts(&.{ 4, 256, 2 }, .bfloat16, 3),
+            .biases = fakeFacts(&.{ 4, 256, 2 }, .bfloat16, 4),
+            .inds = fakeFacts(&.{8}, .uint32, 5),
+            .act_out = fakeFacts(&.{ 8, 128 }, .bfloat16, 6),
+        });
+        _ = try op_contract.validate(&Q4_G64_MOE_DECODE_S1_CONTRACT, .metal, &s1_ok, {});
+        var s1_m2 = s1_ok;
+        s1_m2.set(.x_in, fakeFacts(&.{ 2, 128 }, .bfloat16, 1));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&Q4_G64_MOE_DECODE_S1_CONTRACT, .metal, &s1_m2, {}));
+
+        const s2_ok: op_contract.Facts(Q4G64MoeS2Arg) = .init(.{
+            .act_in = fakeFacts(&.{ 8, 128 }, .bfloat16, 1),
+            .w_q = fakeFacts(&.{ 4, 128, 16 }, .uint32, 2),
+            .scales = fakeFacts(&.{ 4, 128, 2 }, .bfloat16, 3),
+            .biases = fakeFacts(&.{ 4, 128, 2 }, .bfloat16, 4),
+            .inds = fakeFacts(&.{8}, .uint32, 5),
+            .scores = fakeFacts(&.{8}, .bfloat16, 6),
+            .sh_down = fakeFacts(&.{ 1, 128 }, .bfloat16, 7),
+            .sg_logit = fakeFacts(&.{1}, .bfloat16, 8),
+            .y_out = fakeFacts(&.{ 1, 128 }, .bfloat16, 9),
+        });
+        _ = try op_contract.validate(&Q4_G64_MOE_DECODE_S2_CONTRACT, .metal, &s2_ok, {});
+        var s2_bad_i = s2_ok;
+        s2_bad_i.set(.act_in, fakeFacts(&.{ 8, 96 }, .bfloat16, 1));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&Q4_G64_MOE_DECODE_S2_CONTRACT, .metal, &s2_bad_i, {}));
+    }
+
+    // 13. ARGMAX_FINITE_F32_STAGE2_CONTRACT & TOPK_FINITE_F32_STAGE1/2: k_req > 64 and dst_offset overflow refused
+    {
+        const am2_ok: op_contract.Facts(ArgmaxStage2Arg) = .init(.{
+            .part_val = fakeFacts(&.{ 2, 64 }, .float32, 1),
+            .part_idx = fakeFacts(&.{ 2, 64 }, .int32, 2),
+            .out_ids = fakeFacts(&.{4}, .int32, 3),
+        });
+        _ = try op_contract.validate(&ARGMAX_FINITE_F32_STAGE2_CONTRACT, .metal, &am2_ok, .{ .m_rows = 2, .dst_offset = 2 });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&ARGMAX_FINITE_F32_STAGE2_CONTRACT, .metal, &am2_ok, .{ .m_rows = 2, .dst_offset = 3 }));
+
+        const tk1_ok: op_contract.Facts(TopKStage1Arg) = .init(.{
+            .logits = fakeFacts(&.{ 2, 1024 }, .float32, 1),
+            .mask = null,
+            .part_val = fakeFacts(&.{ 2, 64 * 64 }, .float32, 2),
+            .part_idx = fakeFacts(&.{ 2, 64 * 64 }, .int32, 3),
+            .nonfinite_flag = fakeFacts(&.{1}, .uint32, 4),
+        });
+        _ = try op_contract.validate(&TOPK_FINITE_F32_STAGE1_CONTRACT, .metal, &tk1_ok, .{ .k_req = 64 });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&TOPK_FINITE_F32_STAGE1_CONTRACT, .metal, &tk1_ok, .{ .k_req = 65 }));
+
+        const tk2_ok: op_contract.Facts(TopKStage2Arg) = .init(.{
+            .part_val = fakeFacts(&.{ 2, 64 * 64 }, .float32, 1),
+            .part_idx = fakeFacts(&.{ 2, 64 * 64 }, .int32, 2),
+            .out_val = fakeFacts(&.{ 2, 64 }, .float32, 3),
+            .out_idx = fakeFacts(&.{ 2, 64 }, .int32, 4),
+        });
+        _ = try op_contract.validate(&TOPK_FINITE_F32_STAGE2_CONTRACT, .metal, &tk2_ok, .{ .m_rows = 2, .k_req = 64 });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&TOPK_FINITE_F32_STAGE2_CONTRACT, .metal, &tk2_ok, .{ .m_rows = 2, .k_req = 65 }));
+    }
+
+    // 14. HINT8_MOE_DECODE_S1 & S2: 16-byte alignment checks refused
+    {
+        const s1_ok: op_contract.Facts(Hint8MoeS1Arg) = .init(.{
+            .x_rot = fakeFacts(&.{ 2, 256 }, .bfloat16, 1),
+            .w_q = fakeFacts(&.{ 4, 512, 256 }, .int8, 2),
+            .w_s = fakeFacts(&.{ 4, 1, 512 }, .float32, 3),
+            .inds = fakeFacts(&.{16}, .uint32, 4),
+            .y_out = fakeFacts(&.{ 16, 512 }, .bfloat16, 5),
+        });
+        var s1_bad_x = s1_ok;
+        var fx = fakeFacts(&.{ 2, 256 }, .bfloat16, 1);
+        fx.byte_offset = 8;
+        s1_bad_x.set(.x_rot, fx);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT8_MOE_DECODE_S1_CONTRACT, .metal, &s1_bad_x, {}));
+
+        var s1_bad_w = s1_ok;
+        var fw = fakeFacts(&.{ 4, 512, 256 }, .int8, 2);
+        fw.byte_offset = 4;
+        s1_bad_w.set(.w_q, fw);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT8_MOE_DECODE_S1_CONTRACT, .metal, &s1_bad_w, {}));
+
+        const s2_ok: op_contract.Facts(Hint8MoeS2Arg) = .init(.{
+            .act_rot = fakeFacts(&.{ 16, 256 }, .bfloat16, 1),
+            .w_q = fakeFacts(&.{ 4, 512, 256 }, .int8, 2),
+            .w_s = fakeFacts(&.{ 4, 1, 512 }, .float32, 3),
+            .inds = fakeFacts(&.{16}, .uint32, 4),
+            .scores = fakeFacts(&.{16}, .bfloat16, 5),
+            .sh_down = fakeFacts(&.{ 2, 512 }, .bfloat16, 6),
+            .sg_logit = fakeFacts(&.{2}, .bfloat16, 7),
+            .y_out = fakeFacts(&.{ 2, 512 }, .bfloat16, 8),
+        });
+        _ = try op_contract.validate(&HINT8_MOE_DECODE_S2_CONTRACT, .metal, &s2_ok, {});
+        var s2_bad_a = s2_ok;
+        var fa = fakeFacts(&.{ 16, 256 }, .bfloat16, 1);
+        fa.byte_offset = 2;
+        s2_bad_a.set(.act_rot, fa);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT8_MOE_DECODE_S2_CONTRACT, .metal, &s2_bad_a, {}));
+        var s2_bad_w = s2_ok;
+        var fw2 = fakeFacts(&.{ 4, 512, 256 }, .int8, 2);
+        fw2.byte_offset = 8;
+        s2_bad_w.set(.w_q, fw2);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&HINT8_MOE_DECODE_S2_CONTRACT, .metal, &s2_bad_w, {}));
+    }
+
+    // 15. PLE_TREE_CONV_ADD_CONTRACT: k_size > 8 refused
+    {
+        const facts_ok: op_contract.Facts(PleTreeConvAddArg) = .init(.{
+            .conv_cat = fakeFacts(&.{ 12, 64 }, .bfloat16, 1),
+            .conv_w = fakeFacts(&.{ 64, 4 }, .bfloat16, 2),
+            .tap_idx = fakeFacts(&.{ 4, 4 }, .int32, 3),
+            .gv = fakeFacts(&.{ 4, 64 }, .bfloat16, 4),
+            .stream_in = fakeFacts(&.{ 4, 64 }, .bfloat16, 5),
+            .out = fakeFacts(&.{ 4, 64 }, .bfloat16, 6),
+        });
+        _ = try op_contract.validate(&PLE_TREE_CONV_ADD_CONTRACT, .metal, &facts_ok, .{ .w_nodes = 4, .ch = 64, .k_size = 4 });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&PLE_TREE_CONV_ADD_CONTRACT, .metal, &facts_ok, .{ .w_nodes = 4, .ch = 64, .k_size = 9 }));
+    }
+
+    // 16. ROW_GATHER_BF16_CONTRACT & KV_PATH_GATHER_APPEND_CONTRACT: undersized dst / ctx overflow refused
+    {
+        const rg_ok: op_contract.Facts(RowGatherBf16Arg) = .init(.{
+            .src = fakeFacts(&.{ 8, 64 }, .bfloat16, 1),
+            .row_idx = fakeFacts(&.{4}, .int32, 2),
+            .dst = fakeFacts(&.{ 4, 64 }, .bfloat16, 3),
+        });
+        _ = try op_contract.validate(&ROW_GATHER_BF16_CONTRACT, .metal, &rg_ok, .{ .n_rows = 4, .width = 64 });
+        var rg_small = rg_ok;
+        rg_small.set(.dst, fakeFacts(&.{ 3, 64 }, .bfloat16, 3));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&ROW_GATHER_BF16_CONTRACT, .metal, &rg_small, .{ .n_rows = 4, .width = 64 }));
+
+        const kv_ok: op_contract.Facts(KvPathGatherAppendArg) = .init(.{
+            .cand_k = fakeFacts(&.{ 2, 8, 64 }, .bfloat16, 1),
+            .cand_v = fakeFacts(&.{ 2, 8, 64 }, .bfloat16, 2),
+            .cand_kraw = fakeFacts(&.{ 8, 128 }, .bfloat16, 3),
+            .path = fakeFacts(&.{4}, .int32, 4),
+            .kv_k_dst = fakeFacts(&.{ 2, 16, 64 }, .bfloat16, 5),
+            .kv_v_dst = fakeFacts(&.{ 2, 16, 64 }, .bfloat16, 6),
+            .kraw_dst = fakeFacts(&.{ 4, 128 }, .bfloat16, 7),
+        });
+        _ = try op_contract.validate(&KV_PATH_GATHER_APPEND_CONTRACT, .metal, &kv_ok, .{ .k_commit = 4, .hkv = 2, .hd = 64, .qsa_hd = 128, .active_len = 8, .ctx_win = 16, .base_pos = 12 });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&KV_PATH_GATHER_APPEND_CONTRACT, .metal, &kv_ok, .{ .k_commit = 4, .hkv = 2, .hd = 64, .qsa_hd = 128, .active_len = 8, .ctx_win = 16, .base_pos = 13 }));
+    }
+
+    // 17. QSA_POOL_K_PREP_CONTRACT: bad rope_dims, non-finite eps, non-finite/non-positive rope_theta refused
+    {
+        const facts_ok: op_contract.Facts(QsaPoolKPrepArg) = .init(.{
+            .k_cat = fakeFacts(&.{ 8, 128 }, .bfloat16, 1),
+            .norm_w = fakeFacts(&.{128}, .bfloat16, 2),
+            .k_pool = fakeFacts(&.{ 4, 128 }, .bfloat16, 3),
+        });
+        const base_s: QsaPoolKPrepScalars = .{ .n_blocks = 2, .ratio = 4, .nb_cached = 2, .rope_dims = 64, .eps = 1e-6, .rope_theta = 10_000_000.0 };
+        _ = try op_contract.validate(&QSA_POOL_K_PREP_CONTRACT, .metal, &facts_ok, base_s);
+
+        var bad_rd = base_s;
+        bad_rd.rope_dims = 32;
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&QSA_POOL_K_PREP_CONTRACT, .metal, &facts_ok, bad_rd));
+
+        var bad_eps_nan = base_s;
+        bad_eps_nan.eps = std.math.nan(f32);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&QSA_POOL_K_PREP_CONTRACT, .metal, &facts_ok, bad_eps_nan));
+
+        var bad_eps_inf = base_s;
+        bad_eps_inf.eps = std.math.inf(f32);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&QSA_POOL_K_PREP_CONTRACT, .metal, &facts_ok, bad_eps_inf));
+
+        var bad_th_nan = base_s;
+        bad_th_nan.rope_theta = std.math.nan(f32);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&QSA_POOL_K_PREP_CONTRACT, .metal, &facts_ok, bad_th_nan));
+
+        var bad_th_zero = base_s;
+        bad_th_zero.rope_theta = 0.0;
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&QSA_POOL_K_PREP_CONTRACT, .metal, &facts_ok, bad_th_zero));
     }
 }
