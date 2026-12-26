@@ -1711,7 +1711,6 @@ const PHASE_GDN: u8 = 2;
 const PHASE_ATTN: u8 = 3;
 const PHASE_PLE: u8 = 4;
 const PHASE_MOE: u8 = 5;
-const PHASE_LM_HEAD: u8 = 6;
 
 const LinearScratchIds = struct {
     rot: usize,
@@ -1912,14 +1911,6 @@ pub const StepScratchTensors = struct {
     /// PLE rows times the table's `weight_scale` (`weights.ple_scale`).
     ple_scaled: ?qs.Tensor,
     logits_bf16: ?qs.Tensor,
-    q2_x_rot_f16: ?qs.Tensor,
-    q2_out_v: ?qs.Tensor,
-    q2_out_i: ?qs.Tensor,
-    q2_out_max: ?qs.Tensor,
-    q2_out_sum: ?qs.Tensor,
-    q2_top_lps: ?qs.Tensor,
-    q2_part_val: ?qs.Tensor,
-    q2_part_idx: ?qs.Tensor,
     mtp_tok_ids: qs.Tensor,
     mtp_qsa_offs: qs.Tensor,
     mtp_ones_lr: ?qs.Tensor,
@@ -2118,14 +2109,6 @@ pub const StepScratchPlan = struct {
     ple_g_sig: usize,
     ple_scaled: usize,
     logits_bf16: usize,
-    q2_x_rot_f16: usize,
-    q2_out_v: usize,
-    q2_out_i: usize,
-    q2_out_max: usize,
-    q2_out_sum: usize,
-    q2_top_lps: usize,
-    q2_part_val: usize,
-    q2_part_idx: usize,
     mtp_tok_ids: usize,
     mtp_qsa_offs: usize,
     mtp_ones_lr: usize,
@@ -2378,14 +2361,6 @@ pub const StepScratchPlan = struct {
             .ple_g_sig = slots[self.ple_g_sig],
             .ple_scaled = slots[self.ple_scaled],
             .logits_bf16 = slots[self.logits_bf16],
-            .q2_x_rot_f16 = slots[self.q2_x_rot_f16],
-            .q2_out_v = slots[self.q2_out_v],
-            .q2_out_i = slots[self.q2_out_i],
-            .q2_out_max = slots[self.q2_out_max],
-            .q2_out_sum = slots[self.q2_out_sum],
-            .q2_top_lps = slots[self.q2_top_lps],
-            .q2_part_val = slots[self.q2_part_val],
-            .q2_part_idx = slots[self.q2_part_idx],
             .mtp_tok_ids = slots[self.mtp_tok_ids].?,
             .mtp_qsa_offs = slots[self.mtp_qsa_offs].?,
             .mtp_ones_lr = slots[self.mtp_ones_lr],
@@ -2798,25 +2773,6 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const sh_gated = plan.addInPhase("sh_gated", &.{ m, h }, .bfloat16, need_legacy_moe, PHASE_MOE) catch unreachable;
     const moe_h4l_gu_i8 = plan.addInPhase("moe_h4l_gu_i8", &.{ @intCast(spec.cfg.num_experts), i_moe * 2, h }, .int8, need_transient_h4l, PHASE_MOE) catch unreachable;
 
-    // ── PHASE_LM_HEAD (6): Q2-G64 LM-Head + Top-16 HINT8 Rerank (V1 greedy verify) ──
-    const has_q2_lm_head = spec.emit_logits and
-        spec.active_route == .hint8 and
-        lm_rows >= 1 and lm_rows <= 16 and
-        spec.cfg.hidden_size >= 256 and spec.cfg.hidden_size % 256 == 0 and
-        turbonax_nax_int8.q2_lm_head.numTgsForGemv(spec.cfg.vocab_size) >= turbonax_nax_int8.q2_lm_head.MIN_NUM_TGS;
-    const q2_num_tgs: i32 = if (lm_rows <= 3 and spec.cfg.hidden_size <= 2048)
-        @intCast(turbonax_nax_int8.q2_lm_head.numTgsForGemv(spec.cfg.vocab_size))
-    else
-        @intCast(turbonax_nax_int8.q2_lm_head.numTgsForNaxSmallM(spec.cfg.vocab_size));
-    const q2_x_rot_f16 = plan.addInPhase("q2_x_rot_f16", &.{ lm_rows, h }, .float16, has_q2_lm_head, PHASE_LM_HEAD) catch unreachable;
-    const q2_out_v = plan.addInPhase("q2_out_v", &.{ lm_rows, q2_num_tgs, 4 }, .float32, has_q2_lm_head, PHASE_LM_HEAD) catch unreachable;
-    const q2_out_i = plan.addInPhase("q2_out_i", &.{ lm_rows, q2_num_tgs, 4 }, .int32, has_q2_lm_head, PHASE_LM_HEAD) catch unreachable;
-    const q2_out_max = plan.addInPhase("q2_out_max", &.{ lm_rows, q2_num_tgs }, .float32, has_q2_lm_head, PHASE_LM_HEAD) catch unreachable;
-    const q2_out_sum = plan.addInPhase("q2_out_sum", &.{ lm_rows, q2_num_tgs }, .float32, has_q2_lm_head, PHASE_LM_HEAD) catch unreachable;
-    const q2_top_lps = plan.addInPhase("q2_top_lps", &.{lm_rows}, .float32, has_q2_lm_head, PHASE_LM_HEAD) catch unreachable;
-    const q2_part_val = plan.addInPhase("q2_part_val", &.{ lm_rows, 64 }, .float32, has_q2_lm_head, PHASE_LM_HEAD) catch unreachable;
-    const q2_part_idx = plan.addInPhase("q2_part_idx", &.{ lm_rows, 64 }, .int32, has_q2_lm_head, PHASE_LM_HEAD) catch unreachable;
-
     return .{
         .plan = plan,
         .m = m,
@@ -2996,14 +2952,6 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .ple_g_sig = ple_g_sig,
         .ple_scaled = ple_scaled,
         .logits_bf16 = logits_bf16,
-        .q2_x_rot_f16 = q2_x_rot_f16,
-        .q2_out_v = q2_out_v,
-        .q2_out_i = q2_out_i,
-        .q2_out_max = q2_out_max,
-        .q2_out_sum = q2_out_sum,
-        .q2_top_lps = q2_top_lps,
-        .q2_part_val = q2_part_val,
-        .q2_part_idx = q2_part_idx,
         .mtp_tok_ids = mtp_tok_ids,
         .mtp_qsa_offs = mtp_qsa_offs,
         .mtp_ones_lr = mtp_ones_lr,
@@ -4197,8 +4145,8 @@ fn encodeMoeM1Impl(
     }
 }
 
-/// Scratch buffers for `encodeQ2LmHeadGreedyArgmax` (allocated in `PHASE_LM_HEAD` or
-/// `drafter_mtp.ScratchCursor` — zero allocations inside open CommandBuffers).
+/// Scratch buffers for `encodeQ2LmHeadGreedyArgmax` (allocated in `drafter_dflash2.ScratchCursor`
+/// or `drafter_mtp.ScratchCursor` — zero allocations inside open CommandBuffers).
 pub const Q2LmHeadScratch = struct {
     /// `[m, k_dim]` float16, 16-byte aligned.
     x_rot_f16: qs.Tensor,
@@ -4571,6 +4519,27 @@ pub fn encodeQ2LmHeadTopK(
     }
 }
 
+/// Encodes the served HINT8 direct-F32 LM head (`lm_rows > 1`) with BF16 logit rounding
+/// (`f32 -> bf16 -> f32`) so `M >= 2` matches `M = 1` plain decode (`bf16 -> f32`) bit-for-bit
+/// under one rounding rule across all row counts (`#84`).
+pub fn encodeHint8LmHeadDirectF32Rounded(
+    dev: qs.Device,
+    pcache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    x: qs.Tensor,
+    lm_head: model_weights.LinearTensor,
+    dst_logits: qs.Tensor,
+    logits_bf16: qs.Tensor,
+    act_cache: *linear_dispatch.ActCache,
+    lin_ctx: linear_dispatch.LinearScratch,
+) DataflowError!void {
+    try linear_dispatch.encodeLinear(dev, pcache, enc, x, lm_head, dst_logits, act_cache, lin_ctx);
+    enc.memoryBarrierBuffers();
+    try qs.ops.cast(dev, pcache, enc, dst_logits, logits_bf16);
+    enc.memoryBarrierBuffers();
+    try qs.ops.cast(dev, pcache, enc, logits_bf16, dst_logits);
+}
+
 /// Optional GPU-resident token IDs input for 1-CB chained speculative draft -> verify
 /// (`encodeForwardStepIntoEncoder` with zero CPU-side token readback between draft and verify).
 pub const DeviceVerifyInput = struct {
@@ -4578,13 +4547,6 @@ pub const DeviceVerifyInput = struct {
     ids_i32: qs.Tensor,
     /// Optional `[1, ngram_sz - 1] u32` host-staged prior tokens for `encodePleGatherDevice`.
     ple_prev_hist: ?qs.Tensor = null,
-    /// Optional `[m] i32` GPU output for V1 Q2-G64 + HINT8 top-16 rerank greedy LM-head.
-    /// When non-null and `weights.lm_head == .hint8` with `weights.lm_head_q2 != null` (`1 <= m <= 16`),
-    /// `encodeForwardStepIntoEncoder` writes exact HINT8-reranked greedy argmax IDs directly here
-    /// and skips full HINT8 `lm_head` + F32 cast.
-    q2_greedy_ids_out: ?qs.Tensor = null,
-    /// Optional `[>= 1] u32` monotone non-finite flag checked concurrently during V1 Q2 rerank.
-    q2_nonfinite_flag: ?qs.Tensor = null,
 };
 
 /// Pre-allocated and host-staged forward step scratch ready for zero-CPU-write encoding into
@@ -4606,10 +4568,6 @@ pub const PreparedForwardStep = struct {
     ple_next_prev_toks: [8]u32,
     ple_zero_state_hoisted: ?qs.Tensor,
     device_ids_opt: ?DeviceVerifyInput,
-    /// Optional GPU Q2-G64 + HINT8 rerank greedy output sink (usable for BOTH device-staged
-    /// 1-CB chains and host-staged branching-tree verify steps!).
-    q2_greedy_ids_out: ?qs.Tensor = null,
-    q2_nonfinite_flag: ?qs.Tensor = null,
     /// Optional host-staged branching-tree verify metadata (all buffers allocated BEFORE
     /// `StepScope.begin`, zero CPU writes inside an open Metal CommandBuffer).
     verify_tree: ?spec_tree.SpecTree = null,
@@ -4639,7 +4597,6 @@ pub const EncodedForwardMeta = struct {
     pending_qsa_rem: [128]u32,
     full_idx: usize,
     lm_rows: i32,
-    used_q2_greedy_lm_head: bool = false,
     prof_split_active: bool = false,
     prof_trunk_gpu_ms: f64 = 0.0,
     prof_lm_gpu_ms: f64 = 0.0,
@@ -4679,8 +4636,6 @@ pub fn prepareForwardStep(
         tokens_opt,
         device_ids_opt,
         null,
-        null,
-        null,
         slot_state,
         emit_logits,
         ple_opt,
@@ -4698,8 +4653,6 @@ pub fn prepareForwardStepTree(
     tokens_opt: ?[]const u32,
     device_ids_opt: ?DeviceVerifyInput,
     verify_tree_opt: ?*const spec_tree.SpecTree,
-    q2_greedy_ids_out_opt: ?qs.Tensor,
-    q2_nonfinite_flag_opt: ?qs.Tensor,
     slot_state: *const SlotDataflowState,
     emit_logits: bool,
     ple_opt: ?gpu_step.PleStepBinding,
@@ -5023,9 +4976,6 @@ pub fn prepareForwardStepTree(
         }
     }
 
-    const eff_q2_ids_out: ?qs.Tensor = q2_greedy_ids_out_opt orelse if (device_ids_opt) |din| din.q2_greedy_ids_out else null;
-    const eff_q2_nf: ?qs.Tensor = q2_nonfinite_flag_opt orelse if (device_ids_opt) |din| din.q2_nonfinite_flag else null;
-
     return .{
         .m_u32 = m_u32,
         .gdn_hv = gdn_hv,
@@ -5043,8 +4993,6 @@ pub fn prepareForwardStepTree(
         .ple_next_prev_toks = ple_next_prev_toks,
         .ple_zero_state_hoisted = ple_zero_state_hoisted,
         .device_ids_opt = device_ids_opt,
-        .q2_greedy_ids_out = eff_q2_ids_out,
-        .q2_nonfinite_flag = eff_q2_nf,
         .verify_tree = if (verify_tree_opt) |vt| vt.* else null,
         .is_branching_tree = is_branching_tree,
         .tree_rope_depth_angles = tree_rope_depth_angles,
@@ -8480,7 +8428,6 @@ pub fn encodeForwardStepIntoEncoder(
     // 7. Final Hyper-Connection Mixer + LM Head (`emit_logits == true`)
     // For prefill (`m > 1`), slice only the final token row `m - 1` (`[1, hc, h]`) so we never waste
     // `M - 1` rows of `[vocab]` compute or scratch; decode/verify emits all `m` rows (`0..m-1`).
-    var used_q2_greedy_lm_head = false;
     var prof_split_active = false;
     var prof_trunk_gpu_ms: f64 = 0.0;
     var prof_lm_gpu_ms: f64 = 0.0;
@@ -8560,42 +8507,11 @@ pub fn encodeForwardStepIntoEncoder(
             lm_enc = &step_opt.?.enc;
             prof_split_active = true;
         }
-        const use_q2_greedy = prep.q2_greedy_ids_out != null and
-            weights.lm_head == .hint8 and
-            weights.lm_head_q2 != null and
-            lm_rows >= 1 and lm_rows <= 16 and
-            sc.q2_x_rot_f16 != null and sc.q2_out_v != null and sc.q2_out_i != null and
-            sc.q2_part_val != null and sc.q2_part_idx != null;
-        if (use_q2_greedy) {
-            const q2 = weights.lm_head_q2.?;
-            try encodeQ2LmHeadGreedyArgmax(
-                dev,
-                pcache,
-                lm_enc,
-                mix_final,
-                weights.lm_head.hint8,
-                q2,
-                prep.q2_greedy_ids_out.?,
-                prep.q2_nonfinite_flag,
-                .{
-                    .x_rot_f16 = sc.q2_x_rot_f16.?,
-                    .out_v = sc.q2_out_v.?,
-                    .out_i = sc.q2_out_i.?,
-                    .out_max = sc.q2_out_max,
-                    .out_sum = sc.q2_out_sum,
-                    .top_lps = sc.q2_top_lps,
-                    .part_val = sc.q2_part_val.?,
-                    .part_idx = sc.q2_part_idx.?,
-                },
-            );
-            used_q2_greedy_lm_head = true;
-        } else {
-            if (is_readonly_verify and prep.q2_greedy_ids_out != null and active_route == .hint8 and weights.lm_head == .hint8) {
-                try guardSlowFallback(.lm_head_spec_no_q2, cfg, null, m_u32, active_route, "verify_full_hint8_lm_head");
-            }
+        {
             var lm_cache: linear_dispatch.ActCache = .{};
             const dst_logits = try viewAs(slot_state.logits_f32, &.{ lm_rows, vocab }, .float32);
-            // Match plugin `h8l.matmul(head_in, &m.lm_head, null, s)` BF16 logit rounding for M=1 (`L219` -> cast F32).
+            // Match `M = 1` BF16 logit rounding across every `M >= 2` step (`#84`): direct F32
+            // served HINT8 LM-head rounds through `bfloat16` (`f32 -> bf16 -> f32`) with no Q2 path.
             const lm_direct_f32 = lm_rows > 1 and
                 weights.lm_head == .hint8 and
                 lm_rows <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_COMPILED_BM)) and
@@ -8608,7 +8524,7 @@ pub fn encodeForwardStepIntoEncoder(
             if (oq4e_q6_direct_f32) {
                 try encodeOq4eLmHeadDecode(dev, pcache, lm_enc, mix_final, weights.lm_head, dst_logits);
             } else if (lm_direct_f32) {
-                try linear_dispatch.encodeLinear(dev, pcache, lm_enc, mix_final, weights.lm_head, dst_logits, &lm_cache, lin_final);
+                try encodeHint8LmHeadDirectF32Rounded(dev, pcache, lm_enc, mix_final, weights.lm_head, dst_logits, logits_bf16.?, &lm_cache, lin_final);
             } else {
                 try linear_dispatch.encodeLinear(dev, pcache, lm_enc, mix_final, weights.lm_head, logits_bf16.?, &lm_cache, lin_final);
                 lm_enc.memoryBarrierBuffers();
@@ -8677,7 +8593,6 @@ pub fn encodeForwardStepIntoEncoder(
         .pending_qsa_rem = pending_qsa_rem,
         .full_idx = full_idx,
         .lm_rows = lm_rows,
-        .used_q2_greedy_lm_head = used_q2_greedy_lm_head,
         .prof_split_active = prof_split_active,
         .prof_trunk_gpu_ms = prof_trunk_gpu_ms,
         .prof_lm_gpu_ms = prof_lm_gpu_ms,
@@ -8738,8 +8653,6 @@ pub fn executePrefillAllLogits(
         active_route,
         .prefill,
         tokens,
-        null,
-        null,
         null,
         null,
         slot_state,
@@ -9043,8 +8956,6 @@ pub fn executeForwardStepTreeWithTopK(
         eff_tokens,
         null,
         verify_tree_opt,
-        null,
-        null,
         slot_state,
         emit_logits,
         ple_opt,
