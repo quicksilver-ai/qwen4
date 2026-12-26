@@ -14,12 +14,7 @@ fn writeSyntheticShard(dir: std.Io.Dir, io: std.Io, name: []const u8, json_hdr: 
     std.mem.writeInt(u64, &hdr_len_bytes, json_hdr.len, .little);
     try f.writeStreamingAll(io, &hdr_len_bytes);
     try f.writeStreamingAll(io, json_hdr);
-    if (payload_bytes > 0) {
-        const zeros = try testing.allocator.alloc(u8, payload_bytes);
-        defer testing.allocator.free(zeros);
-        @memset(zeros, 0);
-        try f.writeStreamingAll(io, zeros);
-    }
+    try f.setLength(io, 8 + json_hdr.len + payload_bytes);
 }
 
 test "checkpoint_loader: multi-shard index, vision skip, PLE/MTP detection, and hint8 vs oq4e validation" {
@@ -52,8 +47,8 @@ test "checkpoint_loader: multi-shard index, vision skip, PLE/MTP detection, and 
         \\}}
     ;
 
-    try writeSyntheticShard(tmp.dir, io, "model-00001-of-00002.safetensors", shard0_hdr, 0);
-    try writeSyntheticShard(tmp.dir, io, "model-00002-of-00002.safetensors", shard1_hdr, 0);
+    try writeSyntheticShard(tmp.dir, io, "model-00001-of-00002.safetensors", shard0_hdr, 8520192);
+    try writeSyntheticShard(tmp.dir, io, "model-00002-of-00002.safetensors", shard1_hdr, 19141376);
     try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = index_json });
 
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
@@ -120,18 +115,19 @@ test "model_weights: maybeOverridePleHash allows absent keys and fails closed on
         qwen4.model_weights.maybeOverridePleHash(&idx_bad_dt, "model.layers.2", &nh, null),
     );
 
-    // 2. Truncated shard payload for I64 override must return PleHashReadFailed
+    // 2. A shard that is cut after it was indexed must return PleHashReadFailed
     var tmp_trunc = testing.tmpDir(.{});
     defer tmp_trunc.cleanup();
     const trunc_hdr =
         \\{"model.layers.2.ple.ple_embedding.layer_multipliers":{"dtype":"I64","shape":[3],"data_offsets":[0,24]}}
     ;
-    try writeSyntheticShard(tmp_trunc.dir, io, "model.safetensors", trunc_hdr, 4);
+    try writeSyntheticShard(tmp_trunc.dir, io, "model.safetensors", trunc_hdr, 24);
     const trunc_dir = try tmp_trunc.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(trunc_dir);
 
     var idx_trunc = try loader.indexCheckpointDir(testing.allocator, trunc_dir);
     defer idx_trunc.deinit();
+    try writeSyntheticShard(tmp_trunc.dir, io, "model.safetensors", trunc_hdr, 4);
     try testing.expectError(
         error.PleHashReadFailed,
         qwen4.model_weights.maybeOverridePleHash(&idx_trunc, "model.layers.2", &nh, null),
@@ -197,7 +193,7 @@ test "model_weights: pack-driven quant reader loads Q4/Q6/Q8 affine formats and 
     ;
 
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
-    try writeSyntheticShard(tmp.dir, io, "model.safetensors", shard_hdr, 0);
+    try writeSyntheticShard(tmp.dir, io, "model.safetensors", shard_hdr, 662528);
 
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);

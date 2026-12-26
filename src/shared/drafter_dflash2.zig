@@ -284,6 +284,16 @@ pub const DFlash2Config = struct {
         {
             return error.InvalidDFlash2Config;
         }
+        // Far above every published drafter, and low enough that products of two sizes stay in range.
+        if (cfg.num_hidden_layers > 128 or cfg.block_size > 1024 or cfg.sliding_window > 1 << 20 or
+            cfg.selector_rank > 1 << 16 or cfg.conv_kernel_size > 64)
+        {
+            return error.InvalidDFlash2Config;
+        }
+        for ([_]f32{ cfg.rms_norm_eps, cfg.rope_theta, cfg.output_multiplier }) |v| {
+            if (!std.math.isFinite(v) or v <= 0.0) return error.InvalidDFlash2Config;
+        }
+        if (!std.math.isFinite(cfg.logit_softcap) or cfg.logit_softcap < 0.0) return error.InvalidDFlash2Config;
         return cfg;
     }
 };
@@ -635,6 +645,65 @@ pub fn validateGeometry(cfg: DFlash2Config, refusal_out: ?*model_weights.Refusal
     }
 }
 
+/// Refuses `name` if its header shape is not `dims`. An absent tensor is left to the loader, which
+/// knows the alternative names. The columns of an affine weight are packed, so only its rows count.
+fn requireShape(idx: *const ckpt.CheckpointIndex, name: []const u8, dims: []const u64, refusal_out: ?*model_weights.Refusal) DFlash2Error!void {
+    const entry = (idx.get(name) orelse return).entry;
+    const got = entry.shape[0..entry.ndim];
+    if (std.mem.eql(u64, got, dims)) return;
+    if (dims.len == 2 and got.len == 2 and got[0] == dims[0] and std.mem.endsWith(u8, name, ".weight")) {
+        var buf: [256]u8 = undefined;
+        const biases = std.fmt.bufPrint(&buf, "{s}.biases", .{name[0 .. name.len - ".weight".len]}) catch return error.MissingRequiredWeight;
+        if (idx.get(biases) != null) return;
+    }
+    model_weights.Refusal.setOpt(refusal_out, "dflash2 tensor '{s}' has shape {any}, but config.json needs {any}", .{ name, got, dims });
+    return error.UnsupportedDFlash2Geometry;
+}
+
+/// Compares the tensor headers with `cfg`, because the kernels take their sizes from `cfg`.
+fn validateTensorShapes(idx: *const ckpt.CheckpointIndex, cfg: DFlash2Config, refusal_out: ?*model_weights.Refusal) DFlash2Error!void {
+    const h: u64 = cfg.hidden_size;
+    const hd: u64 = cfg.head_dim;
+    const q = cfg.num_attention_heads * hd;
+    const kv = cfg.num_key_value_heads * hd;
+    const inter: u64 = cfg.intermediate_size;
+
+    try requireShape(idx, "fc.weight", &.{ h, h * cfg.num_target_layers }, refusal_out);
+    try requireShape(idx, "hidden_norm.weight", &.{h}, refusal_out);
+    try requireShape(idx, "norm.weight", &.{h}, refusal_out);
+    for (0..cfg.num_hidden_layers) |li| {
+        const tensors = [_]struct { []const u8, []const u64 }{
+            .{ "input_layernorm.weight", &.{h} },
+            .{ "post_attention_layernorm.weight", &.{h} },
+            .{ "self_attn.q_proj.weight", &.{ q, h } },
+            .{ "self_attn.k_proj.weight", &.{ kv, h } },
+            .{ "self_attn.v_proj.weight", &.{ kv, h } },
+            .{ "self_attn.o_proj.weight", &.{ h, q } },
+            .{ "self_attn.q_norm.weight", &.{hd} },
+            .{ "self_attn.k_norm.weight", &.{hd} },
+            .{ "mlp.gate_proj.weight", &.{ inter, h } },
+            .{ "mlp.up_proj.weight", &.{ inter, h } },
+            .{ "mlp.down_proj.weight", &.{ h, inter } },
+        };
+        var buf: [128]u8 = undefined;
+        for (tensors) |t| {
+            const name = std.fmt.bufPrint(&buf, "layers.{d}.{s}", .{ li, t[0] }) catch return error.MissingRequiredWeight;
+            try requireShape(idx, name, t[1], refusal_out);
+        }
+        if (cfg.conv_kernel_size == 0) continue;
+        const groups: u64 = if (cfg.conv_group_size > 0) h / cfg.conv_group_size else 0;
+        for ([_][]const u8{ "attention_conv", "mlp_conv" }) |conv| {
+            const base = std.fmt.bufPrint(&buf, "layers.{d}.{s}.base_kernel", .{ li, conv }) catch return error.MissingRequiredWeight;
+            try requireShape(idx, base, &.{ 2, cfg.conv_kernel_size, h }, refusal_out);
+            const proj = std.fmt.bufPrint(&buf, "layers.{d}.{s}.kernel_projection.weight", .{ li, conv }) catch return error.MissingRequiredWeight;
+            try requireShape(idx, proj, &.{ 2 * @as(u64, cfg.conv_kernel_size) * groups, h }, refusal_out);
+        }
+    }
+    if (cfg.selector_rank > 0) {
+        try requireShape(idx, "candidate_selector.hidden_projection.weight", &.{ cfg.selector_rank, h }, refusal_out);
+    }
+}
+
 pub fn openDrafterPack(allocator: Allocator, dir_path: []const u8, refusal_out: ?*model_weights.Refusal) DFlash2Error!pack_fs.ModelPack {
     return pack_fs.ModelPack.open(allocator, dir_path) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -700,6 +769,7 @@ pub fn planWeightsMeta(
     refusal_out: ?*model_weights.Refusal,
 ) DFlash2Error!DFlash2OpenPlan {
     try validateGeometry(cfg, refusal_out);
+    try validateTensorShapes(idx, cfg, refusal_out);
     const q4_buf = try allocator.alloc(model_weights.PendingMtpQ4Job, q4JobCapacity(cfg));
     defer allocator.free(q4_buf);
     var q4_len: u32 = 0;

@@ -83,6 +83,8 @@ pub const LoadIndexError = st.ParseError || weights.ValidationError || error{
     UnsafeShardName,
     /// The model folder or a weight file exists but cannot be read.
     WeightsUnreadable,
+    /// A header places a tensor past the end of its shard, for example after a broken download.
+    TensorOutsideFile,
 };
 
 /// True if the folder holds `model.safetensors` or `model.safetensors.index.json`. False only if
@@ -110,6 +112,13 @@ fn readSafetensorsHeader(allocator: Allocator, pack: *const pack_fs.ModelPack, n
         else => error.ShardReadFailed,
     };
     defer shard.close();
+    return parseShardHeader(allocator, &shard) catch |err| {
+        if (err != error.OutOfMemory) std.log.warn("qwen4: '{s}/{s}' is not a valid SafeTensors file: {s}", .{ pack.path, name, @errorName(err) });
+        return err;
+    };
+}
+
+fn parseShardHeader(allocator: Allocator, shard: *const pack_fs.Shard) LoadIndexError!st.HeaderManifest {
     if (shard.size() < 8) return error.TruncatedHeader;
 
     var len_buf: [8]u8 = undefined;
@@ -122,7 +131,12 @@ fn readSafetensorsHeader(allocator: Allocator, pack: *const pack_fs.ModelPack, n
     defer allocator.free(full_buf);
     shard.readAt(0, full_buf) catch return error.ShardReadFailed;
 
-    return st.parseSafetensorsHeader(allocator, full_buf);
+    var manifest = try st.parseSafetensorsHeader(allocator, full_buf);
+    if (!manifest.fitsInFile(shard.size())) {
+        manifest.deinit();
+        return error.TensorOutsideFile;
+    }
+    return manifest;
 }
 
 fn collectShardNames(allocator: Allocator, pack: *const pack_fs.ModelPack) LoadIndexError![][]u8 {

@@ -769,6 +769,25 @@ pub const MetalExecutor = struct {
         };
     }
 
+    /// Head counts and sizes of a linear attention layer. Every layer shares one slot state, so all
+    /// layers must have the same.
+    const GdnDims = struct {
+        hv: u32,
+        hk: u32,
+        dk: u32,
+        qkv: u32,
+        conv_k: u32,
+
+        /// Null if the output sizes of the projections do not fit together.
+        fn fromProjections(a: u32, z: u32, qkv: u32, conv_k: u32) ?GdnDims {
+            if (a == 0 or z == 0 or z % a != 0 or qkv <= z or conv_k == 0) return null;
+            const dk = z / a;
+            const qk = qkv - z;
+            if (dk > qk / 2 or qk % (2 * dk) != 0) return null;
+            return .{ .hv = a, .hk = qk / (2 * dk), .dk = dk, .qkv = qkv, .conv_k = conv_k };
+        }
+    };
+
     /// Single-owner open planner (`planOpen`): reads every setting once (P21, P22), validates
     /// target/PLE/hash/DFlash2 headers and `verifyReady` before reading weight bytes (P01-P03,
     /// P06-P08, P12, P14, P30, P32), sums weights + PLE + state + scratch + drafter (P09, P27, P31),
@@ -878,7 +897,8 @@ pub const MetalExecutor = struct {
         var ple_emb_dim: u32 = resolved_cfg.hidden_size;
         var ple_k_size: u32 = @max(resolved_cfg.ple_conv_kernel, 2);
         var has_ple_layer = resolved_cfg.has_ple;
-        for (weights.layers) |lw| {
+        var gdn_dims: ?GdnDims = null;
+        for (weights.layers, 0..) |lw, li| {
             sh_inter = linearOutDim(lw.moe.shared_gate);
             if (lw.ple) |pw| {
                 has_ple_layer = true;
@@ -892,15 +912,30 @@ pub const MetalExecutor = struct {
             }
             switch (lw.attn) {
                 .linear => |g| {
-                    gdn_hv = linearOutDim(g.in_proj_a);
-                    const z_dim = linearOutDim(g.in_proj_z);
-                    gdn_dk = z_dim / gdn_hv;
-                    gdn_qkv_dim = linearOutDim(g.in_proj_qkv);
-                    gdn_hk = (gdn_qkv_dim - z_dim) / (2 * gdn_dk);
-                    gdn_conv_k = if (g.conv1d_w.ndim >= 2) @intCast(g.conv1d_w.shape[1]) else 4;
+                    const dims = GdnDims.fromProjections(
+                        linearOutDim(g.in_proj_a),
+                        linearOutDim(g.in_proj_z),
+                        linearOutDim(g.in_proj_qkv),
+                        if (g.conv1d_w.ndim >= 2) @intCast(g.conv1d_w.shape[1]) else 4,
+                    ) orelse {
+                        model_weights.Refusal.setOpt(refusal_out, "layer {d}: the sizes of the linear attention projections do not fit together", .{li});
+                        return error.InvalidGeometry;
+                    };
+                    if (gdn_dims) |first| if (!std.meta.eql(first, dims)) {
+                        model_weights.Refusal.setOpt(refusal_out, "layer {d}: the linear attention sizes differ from the layers before it", .{li});
+                        return error.InvalidGeometry;
+                    };
+                    gdn_dims = dims;
                 },
                 .full => {},
             }
+        }
+        if (gdn_dims) |d| {
+            gdn_hv = d.hv;
+            gdn_hk = d.hk;
+            gdn_dk = d.dk;
+            gdn_qkv_dim = d.qkv;
+            gdn_conv_k = d.conv_k;
         }
 
         const budget = kv_cache.estimateSlotBudget(resolved_cfg, context_window);

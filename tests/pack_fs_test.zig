@@ -144,6 +144,32 @@ test "pack_fs: a shard may be a link, as in a Hugging Face snapshot" {
     try testing.expectError(error.ShardOpenFailed, idx.readShard(1, 0, &value));
 }
 
+test "#44: a shard that is shorter than its header says is refused at index time" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const cases = [_]struct { len: u64, want: ?anyerror }{
+        .{ .len = 8 + EMPTY_HEADER.len + 4, .want = null },
+        .{ .len = 8 + EMPTY_HEADER.len + 3, .want = error.TensorOutsideFile },
+        .{ .len = 8 + EMPTY_HEADER.len, .want = error.TensorOutsideFile },
+        .{ .len = 8 + EMPTY_HEADER.len - 1, .want = error.TruncatedHeader },
+        .{ .len = 7, .want = error.TruncatedHeader },
+        .{ .len = 0, .want = error.TruncatedHeader },
+    };
+    for (cases) |c| {
+        try writeShard(f.tmp.dir, "model/model.safetensors");
+        var file = try f.tmp.dir.openFile(io, "model/model.safetensors", .{ .mode = .read_write });
+        try file.setLength(io, c.len);
+        file.close(io);
+        errdefer std.debug.print("length {d}\n", .{c.len});
+        if (c.want) |want| {
+            try testing.expectError(want, loader.indexCheckpointDir(a, f.model_dir));
+        } else {
+            var idx = try loader.indexCheckpointDir(a, f.model_dir);
+            idx.deinit();
+        }
+    }
+}
+
 test "#45: an unreadable file is refused, not treated as missing" {
     if (geteuid() == 0) return error.SkipZigTest; // root reads everything
     var f = try Fixture.init();
