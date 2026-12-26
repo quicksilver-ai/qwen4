@@ -200,6 +200,8 @@ pub const PleStepBinding = struct {
     out: qs.Tensor,
     total_tokens: u32,
     n_heads: u32,
+    dim: u32,
+    ngram_sz: u32,
     format: qwen4_model.dispatch.PleRowFormat,
     /// When `true`, `out` was already populated on host by `PleDiskTable` (`.cached` mode),
     /// so `encodeForwardStepIntoEncoder` skips the GPU `ple_gather` dispatch while still
@@ -300,7 +302,7 @@ pub fn executeHint8SingleCmdBufStep(
                 .toks = p.toks,
                 .params_i64 = p.params_i64,
                 .out = p.out,
-            }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .format = p.format });
+            }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .dim = p.dim, .ngram_sz = p.ngram_sz, .format = p.format });
         }
         telemetry.record(.ple_gather);
         enc.memoryBarrierBuffers();
@@ -541,7 +543,7 @@ pub fn executeOq4eSingleCmdBufStep(
                 .toks = p.toks,
                 .params_i64 = p.params_i64,
                 .out = p.out,
-            }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .format = p.format });
+            }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .dim = p.dim, .ngram_sz = p.ngram_sz, .format = p.format });
         }
         telemetry.record(.ple_gather);
         enc.memoryBarrierBuffers();

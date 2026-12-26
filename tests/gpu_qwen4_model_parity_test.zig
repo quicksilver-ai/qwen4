@@ -424,14 +424,14 @@ test "qwen4_model GPU 0-ULP parity: all 12 composable KGDAG kernels (PLE x6, Dyn
                 .toks = toks_t,
                 .params_i64 = params_t,
                 .out = out_host_t,
-            }, .{ .total_tokens = TOTAL_TOKS, .n_heads = N_HEADS, .format = fspec.fmt });
+            }, .{ .total_tokens = TOTAL_TOKS, .n_heads = N_HEADS, .dim = DIM, .ngram_sz = NGRAM_SZ, .format = fspec.fmt });
             _ = try qwen4_model.dispatch.encodePleGatherDevice(ctx.dev, &ctx.pipelines, &enc, .{
                 .table = table_t,
                 .ids_2d = ids_2d_t,
                 .prev_hist = prev_hist_t,
                 .params_i64 = params_t,
                 .out = out_dev_t,
-            }, .{ .total_tokens = TOTAL_TOKS, .n_heads = N_HEADS, .format = fspec.fmt });
+            }, .{ .total_tokens = TOTAL_TOKS, .n_heads = N_HEADS, .dim = DIM, .ngram_sz = NGRAM_SZ, .w_len = W, .format = fspec.fmt });
             enc.end();
             _ = try cb.commitAndWait();
 
@@ -589,7 +589,7 @@ test "qwen4_model GPU 0-ULP parity: all 12 composable KGDAG kernels (PLE x6, Dyn
                 .toks = toks_t,
                 .params_i64 = params_t,
                 .out = out_host_t,
-            }, .{ .total_tokens = TOTAL_TOKS, .n_heads = N_HEADS, .format = .q4_g32 });
+            }, .{ .total_tokens = TOTAL_TOKS, .n_heads = N_HEADS, .dim = DIM, .ngram_sz = NGRAM_SZ, .format = .q4_g32 });
             enc.end();
             _ = try cb.commitAndWait();
 
@@ -765,6 +765,8 @@ test "qwen4 single-CommandBuffer E2E GPU step: BOTH routes/hint8 AND routes/oq4e
         .out = ple_out,
         .total_tokens = M,
         .n_heads = N_HEADS,
+        .dim = PLE_DIM,
+        .ngram_sz = NGRAM_SZ,
         .format = .bf16,
     };
 
@@ -12951,7 +12953,7 @@ test "qwen4 #53 GPU 0-ULP parity: PleDiskTable (.cached) matches encodePleGather
             .toks = toks_t,
             .params_i64 = params_t,
             .out = out_gpu_t,
-        }, .{ .total_tokens = M, .n_heads = N_HEADS, .format = fspec.gpu_fmt });
+        }, .{ .total_tokens = M, .n_heads = N_HEADS, .dim = DIM, .ngram_sz = NGRAM_SZ, .format = fspec.gpu_fmt });
         enc.end();
         _ = try cb.commitAndWait();
 
