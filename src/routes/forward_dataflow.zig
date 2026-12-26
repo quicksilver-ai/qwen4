@@ -986,6 +986,9 @@ pub const FastWeightCaps = struct {
     nax_qsa: bool = false,
     affine_embed: bool = false,
     ple_scale: bool = false,
+    /// The host writes `ple_out` before the step (`PleMode.cached`), so the rows must outlive the
+    /// layers that run before the PLE layer. Set by `planOpen` and per step, not by `fromWeights`.
+    ple_host_rows: bool = false,
     /// MTP head has non-HINT8 HC weights (e.g. BF16/Q4-G64), requiring `mtp_ones_lr`/`mtp_two_s`.
     mtp_legacy_hc: bool = false,
 
@@ -2286,7 +2289,8 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         addLinearScratchInPhase(&plan, m, ple_emb_d, m, need_lin_rot, true, PHASE_PLE)
     else
         null;
-    const ple_out = plan.addInPhase("ple_out", &.{ m, ple_nh, ple_hd }, .bfloat16, spec.has_ple, PHASE_PLE) catch unreachable;
+    const ple_out_phase: u8 = if (spec.fast_caps.ple_host_rows) PHASE_PERSISTENT else PHASE_PLE;
+    const ple_out = plan.addInPhase("ple_out", &.{ m, ple_nh, ple_hd }, .bfloat16, spec.has_ple, ple_out_phase) catch unreachable;
     const ple_conv_next = plan.addInPhase("ple_conv_next", &.{ 1, ple_st_len, kh }, .bfloat16, spec.has_ple, PHASE_PLE) catch unreachable;
     const has_ple_kv = spec.has_ple and spec.active_route == .hint8 and kh == 8192 and h == 2048;
     const ple_kv = plan.addInPhase("ple_kv", &.{ m, 10240 }, .bfloat16, has_ple_kv, PHASE_PLE) catch unreachable;
@@ -4342,6 +4346,10 @@ pub fn prepareForwardStepTreeWithCachedPle(
     const ple_n_heads_u32: u32 = if (ple_ngram) |nh| @max(nh.n_heads, 1) else 1;
     const ple_ngram_sz_u32: u32 = if (ple_ngram) |nh| @max(nh.ngram_size, 2) else @max(cfg.ple.ngram_size, 2);
 
+    const use_cached_ple = weights.ple_table == null and cached_ple_opt != null;
+    var fast_caps = FastWeightCaps.fromWeights(weights, dev.info.supportsNax());
+    fast_caps.ple_host_rows = use_cached_ple;
+
     // ── Single-owner scratch allocation via `quickweights.BufferPlan` ────────
     const step_scratch_plan = buildScratchBufferPlan(.{
         .cfg = cfg,
@@ -4359,7 +4367,7 @@ pub fn prepareForwardStepTreeWithCachedPle(
         .ple_n_heads = ple_n_heads_u32,
         .ple_ngram_size = ple_ngram_sz_u32,
         .emit_logits = emit_logits,
-        .fast_caps = FastWeightCaps.fromWeights(weights, dev.info.supportsNax()),
+        .fast_caps = fast_caps,
     });
     const sc = try step_scratch_plan.allocTensors(scratch);
 
@@ -4417,7 +4425,6 @@ pub fn prepareForwardStepTreeWithCachedPle(
             const ple_toks = sc.ple_toks.?;
             const ple_params = sc.ple_params.?;
             const ple_out = sc.ple_out.?;
-            const use_cached_ple = (weights.ple_table == null and cached_ple_opt != null);
             const pregathered_opt: ?PreGatheredPle = if (use_cached_ple) cached_ple_opt.?.pregathered else null;
             const ctx_len: usize = @intCast(nsz - 1);
             var prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32 = @splat(nh.eos);
@@ -4905,7 +4912,7 @@ pub fn encodeForwardStepIntoEncoder(
         const is_full = cfg.isFullAttnLayer(@intCast(li));
 
         // 0. Exact Layer-`ple_layer_idx` PLE injection (zero-MLX, single-CB) right BEFORE pre-attention HC read.
-        // Uses strictly dedicated `PHASE_PLE` scratch (`ple_out`, `ple_kv`, `ple_tmp_{a,b,c}`, `ple_gate_sum`, `ple_g_sig`).
+        // Uses `PHASE_PLE` scratch (`ple_out` unless the host wrote it, `ple_kv`, `ple_tmp_{a,b,c}`, `ple_gate_sum`, `ple_g_sig`).
         if (lw.ple) |pw| {
             if (active_ple_bind) |p| {
                 const ple_tmp_a = sc.ple_tmp_a.?;
@@ -8400,6 +8407,15 @@ test "forward_dataflow: verifyFiniteLogits rejects NaN/Inf and BufferPlan uses u
     try testing.expect(!fast_sp.plan.slots[fast_sp.attn_q_full].enabled);
     try testing.expect(!fast_sp.plan.slots[fast_sp.moe_y1].enabled);
     try testing.expectEqual(qs.DType.float16, fast_sp.plan.slots[fast_sp.qsa_scores].dtype);
+
+    // Rows the host writes before the step must not share memory with the layers before the PLE layer.
+    try testing.expectEqual(PHASE_PLE, fast_sp.plan.slots[fast_sp.ple_out].phase);
+    var host_rows_spec = fast_spec;
+    host_rows_spec.fast_caps.ple_host_rows = true;
+    const host_rows_sp = buildScratchBufferPlan(host_rows_spec);
+    const host_rows_slot = host_rows_sp.plan.slots[host_rows_sp.ple_out];
+    try testing.expectEqual(PHASE_PERSISTENT, host_rows_slot.phase);
+    try testing.expect(host_rows_sp.plan.exactBytes(4096) <= fast_bytes + host_rows_slot.elemBytes() + 4096);
 }
 
 test "forward_dataflow: fallback debug mode (strict fails closed, warn logs once, off & synthetic skip)" {

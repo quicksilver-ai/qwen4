@@ -1134,7 +1134,8 @@ pub const MetalExecutor = struct {
         };
         const total_state_bytes = alignArenaCapacity(try planStateArenaBytes(allocator, state_spec));
 
-        const fast_caps = forward_dataflow.FastWeightCaps.fromWeights(weights, supports_nax);
+        var fast_caps = forward_dataflow.FastWeightCaps.fromWeights(weights, supports_nax);
+        fast_caps.ple_host_rows = resolved_ple_mode == .cached and has_ple_layer;
         var drafter_standalone_scratch: u64 = 0;
         var drafter_chained_scratch: u64 = 0;
         if (df2_plan_opt) |dp| {
