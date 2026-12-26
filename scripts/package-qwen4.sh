@@ -7,6 +7,7 @@
 #
 # Usage:
 #   scripts/package-qwen4.sh [--out-dir <dir>] [--target-triple <zig-triple>] [darwin-arm64-metal-apple10]
+#   scripts/package-qwen4.sh --list-files    print the paths in the archive and build nothing
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -17,9 +18,10 @@ out_dir="$repo_root/zig-out/packages"
 target="darwin-arm64-metal-apple10"
 target_set=0
 triple_override=""
+list_files=0
 
 usage() {
-  echo "usage: scripts/package-qwen4.sh [--out-dir <dir>] [--target-triple <zig-triple>] [darwin-arm64-metal-apple10]" >&2
+  echo "usage: scripts/package-qwen4.sh [--list-files] [--out-dir <dir>] [--target-triple <zig-triple>] [darwin-arm64-metal-apple10]" >&2
   exit 2
 }
 
@@ -41,6 +43,10 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 && -n "$2" ]] || usage
       triple_override="$2"
       shift 2
+      ;;
+    --list-files)
+      list_files=1
+      shift
       ;;
     -h|--help)
       usage
@@ -101,8 +107,20 @@ fi
 lib_basename="$(basename "$lib_rel")"
 expected_id="@rpath/${lib_basename}"
 
-for req_file in LICENSE NOTICE THIRD-PARTY-MLX.txt; do
-  [[ -f "$req_file" ]] || { echo "package-qwen4: missing required license/notice file: $req_file" >&2; exit 1; }
+# The files of the archive, besides the library: copies from this repository, and the notices of the
+# linked packages, which the build installs into share/qwen4. qsrv reads recipes/ of an installed
+# package, and starts without any recipe if the folder is missing.
+[[ -f recipes/metal/default.yaml ]] || { echo "package-qwen4: no recipes in recipes/metal" >&2; exit 1; }
+repo_files=(LICENSE NOTICE THIRD-PARTY-MLX.txt "$manifest_path" recipes/*/*.yaml)
+linked_files=(LICENSE-MIT THIRD-PARTY-ATTN-NOTICE.txt THIRD-PARTY-TURBONAX-NOTICE.txt)
+archive_files="$(printf '%s\n' "${repo_files[@]}" "${linked_files[@]}" "$lib_rel" | LC_ALL=C sort)"
+if [[ "$list_files" -eq 1 ]]; then
+  printf '%s\n' "$archive_files"
+  exit 0
+fi
+
+for req_file in "${repo_files[@]}"; do
+  [[ -f "$req_file" ]] || { echo "package-qwen4: missing required file: $req_file" >&2; exit 1; }
 done
 if ! grep -Fq "TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION" LICENSE; then
   echo "package-qwen4: LICENSE must contain the full Apache-2.0 text (not a short header)" >&2
@@ -138,12 +156,9 @@ aot_identity_json="$build_out/share/qwen4/aot-identity.json"
   echo "package-qwen4: build did not produce $aot_identity_json" >&2
   exit 1
 }
-attn_notice="$build_out/share/qwen4/THIRD-PARTY-ATTN-NOTICE.txt"
-turbonax_notice="$build_out/share/qwen4/THIRD-PARTY-TURBONAX-NOTICE.txt"
-turbonax_mit="$build_out/share/qwen4/LICENSE-MIT"
-for linked_notice in "$attn_notice" "$turbonax_notice" "$turbonax_mit"; do
-  [[ -s "$linked_notice" ]] || {
-    echo "package-qwen4: build did not install linked third-party notice $linked_notice" >&2
+for linked_notice in "${linked_files[@]}"; do
+  [[ -s "$build_out/share/qwen4/$linked_notice" ]] || {
+    echo "package-qwen4: build did not install linked third-party notice $build_out/share/qwen4/$linked_notice" >&2
     exit 1
   }
 done
@@ -184,22 +199,14 @@ fi
 pkg_root="$stage/pkg"
 staged_dylib="$pkg_root/$lib_rel"
 mkdir -p "$(dirname "$staged_dylib")"
-cp "$manifest_path" "$pkg_root/quickpack.yaml"
-cp LICENSE "$pkg_root/LICENSE"
-cp "$turbonax_mit" "$pkg_root/LICENSE-MIT"
-cp NOTICE "$pkg_root/NOTICE"
-cp "$attn_notice" "$pkg_root/THIRD-PARTY-ATTN-NOTICE.txt"
-cp THIRD-PARTY-MLX.txt "$pkg_root/THIRD-PARTY-MLX.txt"
-cp "$turbonax_notice" "$pkg_root/THIRD-PARTY-TURBONAX-NOTICE.txt"
+stage_file() {
+  mkdir -p "$(dirname "$pkg_root/$2")"
+  cp "$1" "$pkg_root/$2"
+  chmod 0644 "$pkg_root/$2"
+}
+for f in "${repo_files[@]}"; do stage_file "$f" "$f"; done
+for f in "${linked_files[@]}"; do stage_file "$build_out/share/qwen4/$f" "$f"; done
 cp "$built_dylib" "$staged_dylib"
-chmod 0644 \
-  "$pkg_root/quickpack.yaml" \
-  "$pkg_root/LICENSE" \
-  "$pkg_root/LICENSE-MIT" \
-  "$pkg_root/NOTICE" \
-  "$pkg_root/THIRD-PARTY-ATTN-NOTICE.txt" \
-  "$pkg_root/THIRD-PARTY-MLX.txt" \
-  "$pkg_root/THIRD-PARTY-TURBONAX-NOTICE.txt"
 chmod 0755 "$staged_dylib"
 
 # 1. Verify Mach-O 64-bit arm64 MH_DYLIB header (magic=cffaedfe, cputype=0c000001, filetype=06000000).
@@ -349,11 +356,11 @@ PY
 extracted="$stage/extracted"
 mkdir -p "$extracted"
 tar -xzf "$stage/$archive" -C "$extracted"
-python3 - "$pkg_root" "$extracted" LICENSE LICENSE-MIT NOTICE THIRD-PARTY-ATTN-NOTICE.txt THIRD-PARTY-MLX.txt THIRD-PARTY-TURBONAX-NOTICE.txt quickpack.yaml "$lib_rel" <<'PY'
+python3 - "$pkg_root" "$extracted" "$archive_files" <<'PY'
 import filecmp, os, stat, sys
 
 pkg_root, extracted = sys.argv[1], sys.argv[2]
-expected = sorted(sys.argv[3:])
+expected = sys.argv[3].splitlines()
 found = []
 for dirpath, dirnames, filenames in os.walk(extracted):
     dirnames.sort()
