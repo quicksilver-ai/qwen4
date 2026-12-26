@@ -4650,7 +4650,7 @@ pub fn prepareForwardStepTree(
     var active_ple_bind: ?gpu_step.PleStepBinding = ple_opt;
     var ple_prev_updated = false;
     var ple_next_prev_toks: [8]u32 = slot_state.ple_prev_toks;
-    const ple_zero_state_hoisted: ?qs.Tensor = if (has_ple_layer and slot_state.ple_conv_state == null) blk_pz: {
+    const ple_zero_state_hoisted: ?qs.Tensor = if (has_ple_layer and (slot_state.ple_conv_state == null or !slot_state.ple_conv_valid)) blk_pz: {
         const z = sc.ple_zero_state.?;
         @memset(z.hostSlice(u16).?, 0);
         break :blk_pz z;
@@ -4873,6 +4873,24 @@ pub fn prepareForwardStepTree(
         .tree_qsa_n_new = tree_qsa_n_new,
         .tree_dense_mask = tree_dense_mask,
     };
+}
+
+/// Returns the `[state_len, kh]` BF16 previous-state view for PLE `concatAxis2` without
+/// unplanned arena allocations inside an open CommandBuffer: warm steps read `prev_2d`, while
+/// cold-PLE steps (`!has_prev`) reuse the pre-zeroed `PHASE_PERSISTENT` `ple_zero_state_hoisted`.
+pub fn resolveColdPlePrev2d(
+    ple_zero_state_hoisted: ?qs.Tensor,
+    prev_2d: qs.Tensor,
+    has_prev: bool,
+    state_len: u32,
+    kh: i32,
+) DataflowError!qs.Tensor {
+    if (has_prev) return prev_2d;
+    const z = ple_zero_state_hoisted orelse return error.InvalidShape;
+    if (z.ndim != 3 or z.shape[0] != 1 or z.shape[1] != @as(i32, @intCast(state_len)) or z.shape[2] != kh) {
+        return error.InvalidShape;
+    }
+    return viewAs(z, &.{ @intCast(state_len), kh }, .bfloat16);
 }
 
 /// Encodes a prepared Qwen4 forward step directly into an already-open `qs.Encoder`
@@ -5221,14 +5239,8 @@ pub fn encodeForwardStepIntoEncoder(
                         const pcat_2d = try viewAs(pcat_raw, &.{ @as(i32, @intCast(state_len)) + m, kh }, .bfloat16);
                         const prev_2d = try viewAs(ple_prev_state_cap, &.{ @intCast(state_len), kh }, .bfloat16);
                         const gvn_2d = try viewAs(ple_tmp_c, &.{ m, kh }, .bfloat16);
-                        if (!has_prev) {
-                            const prev_zeros = try scratch.allocTensor(&.{ @intCast(state_len), kh }, .bfloat16);
-                            try qs.ops.fillU32(dev, pcache, enc, try viewAs(prev_zeros, &.{@divExact(@as(i32, @intCast(prev_zeros.nbytes())), 4)}, .uint32), 0);
-                            enc.memoryBarrierBuffers();
-                            try qs.ops.concatAxis2(dev, pcache, enc, prev_zeros, gvn_2d, pcat_2d, 1, state_len, m_u32, @intCast(kh));
-                        } else {
-                            try qs.ops.concatAxis2(dev, pcache, enc, prev_2d, gvn_2d, pcat_2d, 1, state_len, m_u32, @intCast(kh));
-                        }
+                        const prev_src_2d = try resolveColdPlePrev2d(ple_zero_state_hoisted, prev_2d, has_prev, state_len, kh);
+                        try qs.ops.concatAxis2(dev, pcache, enc, prev_src_2d, gvn_2d, pcat_2d, 1, state_len, m_u32, @intCast(kh));
                         ple_conv_cat_built = true;
                         enc.memoryBarrierBuffers();
                         _ = try qwen4_model.dispatch.encodePleTreeConvAdd(dev, pcache, enc, .{
@@ -5318,14 +5330,8 @@ pub fn encodeForwardStepIntoEncoder(
                         const pcat_2d = try viewAs(pcat_raw, &.{ @as(i32, @intCast(state_len)) + m, kh }, .bfloat16);
                         const prev_2d = try viewAs(ple_prev_state_fb, &.{ @intCast(state_len), kh }, .bfloat16);
                         const gvn_2d = try viewAs(ple_tmp_c, &.{ m, kh }, .bfloat16);
-                        if (!has_prev) {
-                            const prev_zeros = try scratch.allocTensor(&.{ @intCast(state_len), kh }, .bfloat16);
-                            try qs.ops.fillU32(dev, pcache, enc, try viewAs(prev_zeros, &.{@divExact(@as(i32, @intCast(prev_zeros.nbytes())), 4)}, .uint32), 0);
-                            enc.memoryBarrierBuffers();
-                            try qs.ops.concatAxis2(dev, pcache, enc, prev_zeros, gvn_2d, pcat_2d, 1, state_len, m_u32, @intCast(kh));
-                        } else {
-                            try qs.ops.concatAxis2(dev, pcache, enc, prev_2d, gvn_2d, pcat_2d, 1, state_len, m_u32, @intCast(kh));
-                        }
+                        const prev_src_2d = try resolveColdPlePrev2d(ple_zero_state_hoisted, prev_2d, has_prev, state_len, kh);
+                        try qs.ops.concatAxis2(dev, pcache, enc, prev_src_2d, gvn_2d, pcat_2d, 1, state_len, m_u32, @intCast(kh));
                         ple_conv_cat_built = true;
                         enc.memoryBarrierBuffers();
                         _ = try qwen4_model.dispatch.encodePleTreeConvAdd(dev, pcache, enc, .{
@@ -5366,14 +5372,8 @@ pub fn encodeForwardStepIntoEncoder(
                             const pcat_2d = try viewAs(pcat, &.{ @as(i32, @intCast(state_len)) + m, kh }, .bfloat16);
                             const prev_2d = try viewAs(ple_prev_state_cap, &.{ @intCast(state_len), kh }, .bfloat16);
                             const gvn_2d = try viewAs(ple_tmp_c, &.{ m, kh }, .bfloat16);
-                            if (!has_prev) {
-                                const prev_zeros = try scratch.allocTensor(&.{ @intCast(state_len), kh }, .bfloat16);
-                                try qs.ops.fillU32(dev, pcache, enc, try viewAs(prev_zeros, &.{@divExact(@as(i32, @intCast(prev_zeros.nbytes())), 4)}, .uint32), 0);
-                                enc.memoryBarrierBuffers();
-                                try qs.ops.concatAxis2(dev, pcache, enc, prev_zeros, gvn_2d, pcat_2d, 1, state_len, m_u32, @intCast(kh));
-                            } else {
-                                try qs.ops.concatAxis2(dev, pcache, enc, prev_2d, gvn_2d, pcat_2d, 1, state_len, m_u32, @intCast(kh));
-                            }
+                            const prev_src_2d = try resolveColdPlePrev2d(ple_zero_state_hoisted, prev_2d, has_prev, state_len, kh);
+                            try qs.ops.concatAxis2(dev, pcache, enc, prev_src_2d, gvn_2d, pcat_2d, 1, state_len, m_u32, @intCast(kh));
                             enc.memoryBarrierBuffers();
                         }
                     }
@@ -8238,9 +8238,8 @@ pub fn encodeForwardStepIntoEncoder(
         const do_lm_split = prof_lm_split and is_readonly_verify and ctx_opt != null and step_opt != null;
         var lm_enc: *qs.Encoder = enc;
         if (do_lm_split) {
-            const tm_trunk = try step_opt.?.commitAndWait();
+            const tm_trunk = try step_opt.?.commitAndReopen(ctx_opt.?);
             prof_trunk_gpu_ms = tm_trunk.elapsedMs();
-            step_opt.?.* = try gpu_step.StepScope.begin(ctx_opt.?, null);
             lm_enc = &step_opt.?.enc;
             prof_split_active = true;
         }
@@ -8300,9 +8299,8 @@ pub fn encodeForwardStepIntoEncoder(
             }
         }
         if (do_lm_split) {
-            const tm_lm = try step_opt.?.commitAndWait();
+            const tm_lm = try step_opt.?.commitAndReopen(ctx_opt.?);
             prof_lm_gpu_ms = tm_lm.elapsedMs();
-            step_opt.?.* = try gpu_step.StepScope.begin(ctx_opt.?, null);
         }
         telemetry.record(.lm_head);
     }
@@ -9664,6 +9662,65 @@ test "forward_dataflow: oq4e_compact_moe scratch plan enables compact slots, dro
     try testing.expect(sp_dec.plan.slots[sp_dec.oq4e_moe_h].enabled);
     try testing.expect(sp_dec.plan.slots[sp_dec.moe_y2_acc].enabled);
     try testing.expect(sp_dec.plan.slots[sp_dec.moe_id_toks].enabled);
+}
+
+test "forward_dataflow: cold-PLE verify reuses hoisted PHASE_PERSISTENT ple_zero_state without scratch alloc (#68 item 3)" {
+    const testing = std.testing;
+    const dummy_zero_buf: ?*anyopaque = @ptrFromInt(0x200000);
+    const dummy_prev_buf: ?*anyopaque = @ptrFromInt(0x300000);
+    const hoisted_zero = try qs.Tensor.initContiguous(dummy_zero_buf, 0, null, &.{ 1, 9, 8192 }, .bfloat16);
+    const warm_prev = try qs.Tensor.initContiguous(dummy_prev_buf, 0, null, &.{ 9, 8192 }, .bfloat16);
+
+    // Cold PLE (!has_prev): zero-copy view of pre-planned hoisted zero state, zero arena allocation.
+    const cold_v = try resolveColdPlePrev2d(hoisted_zero, warm_prev, false, 9, 8192);
+    try testing.expectEqual(dummy_zero_buf, cold_v.mtlBuf());
+    try testing.expectEqualSlices(i32, &.{ 9, 8192 }, cold_v.shape[0..2]);
+
+    // Warm PLE (has_prev): returns live prev_2d directly even when hoisted zero is null.
+    const warm_v = try resolveColdPlePrev2d(null, warm_prev, true, 9, 8192);
+    try testing.expectEqual(dummy_prev_buf, warm_v.mtlBuf());
+
+    // Fail-closed when hoisted zero is missing or shape mismatches on cold PLE.
+    try testing.expectError(error.InvalidShape, resolveColdPlePrev2d(null, warm_prev, false, 9, 8192));
+    try testing.expectError(error.InvalidShape, resolveColdPlePrev2d(hoisted_zero, warm_prev, false, 10, 8192));
+
+    // Confirm StepScratchPlan always plans `ple_zero_state` in PHASE_PERSISTENT for tree_verify with PLE.
+    const cfg: config.Config = .{
+        .vocab_size = 248320,
+        .hidden_size = 2048,
+        .num_hidden_layers = 40,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .full_attention_interval = 4,
+        .hc_count = 4,
+        .hc_lowrank = 256,
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+        .has_ple = true,
+    };
+    const sp = buildScratchBufferPlan(.{
+        .cfg = cfg,
+        .active_route = .hint8,
+        .regime = .tree_verify,
+        .tokens_in_step = 8,
+        .qsa_nb = 128,
+        .gdn_hv = 32,
+        .gdn_hk = 16,
+        .gdn_dk = 128,
+        .sh_inter = 512,
+        .ple_emb_dim = 1024,
+        .ple_k_size = 4,
+        .has_ple = true,
+        .ple_n_heads = 16,
+        .ple_ngram_size = 3,
+        .emit_logits = true,
+        .fast_caps = FastWeightCaps.all_fast,
+    });
+    try testing.expect(sp.plan.slots[sp.ple_zero_state].enabled);
+    try testing.expectEqual(PHASE_PERSISTENT, sp.plan.slots[sp.ple_zero_state].phase);
 }
 
 test "forward_dataflow: plan-vs-encoder mismatch fails closed with VerifyUnsupported" {
