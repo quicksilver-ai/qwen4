@@ -1,20 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Issue #1 permanent GPU chunk-size invariance & kernel-path parity regression test:
 //! Verifies Qwen4-35B-A3B geometry across every row-count kernel-path boundary
-//! (`1`, `<=12`, `13..16`, `17..32`, `33..64`, `>64`: chunks `1, 12, 16, 32, 64, 82, 128`)
-//! for BOTH HINT8 and HINT4L (both direct chunked prefill and `tail_decode_one` Phase 1A + 1B
-//! matching `MetalExecutor.forward`), plus direct kernel A/B isolation for every `M >= 64` path:
+//! (`1`, `<=12`, `13..16`, `17..32`, `33..64`, `>64`: chunks `1, 12, 16, 32, 64, 82, 128` vs
+//! `ref_chunk=32`, plus `P=160` `chunk=80` vs `32`) for BOTH HINT8 and HINT4L (both direct
+//! chunked prefill and `tail_decode_one` Phase 1A + 1B matching `MetalExecutor.forward`), plus
+//! direct kernel A/B isolation with strict 0-ULP bit-exact checks, derived magnitude-relative
+//! rounding bounds, and inline chunk-boundary defect-rejection proofs for every `M >= 64` path:
+//!   - QuantB256 `.auto` at `M = 64, 81, 82, 128, K = 512` vs tiled `M = 32` (#32 / turbonax#97, 0-ULP)
+//!   - Router tie-breaking (planted equal logits -> highest index matching stock MLX 0.33.0, #28 / turbonax#95)
 //!   - GDN WY (`encodeWyPrepV6 + encodeWyStateOutV6Dv8`, normal + high-decay `ok_flag==0`,
-//!     aligned + unaligned tail + multi-chunk `state_in != null`) vs small-M GDN
-//!   - GDN NormGateQuant (`rps4` `M >= 64` vs `rps1` `M < 64`, 0-ULP)
+//!     aligned/tail/multi-chunk `state_in != null`) vs small-M GDN (`conv_out` 0-ULP, `y`/`state_out` derived)
+//!   - GDN NormGateQuant (`rps4` `M >= 64` vs `rps1` `M < 64`, `xq` and `xs` 0-ULP)
 //!   - PLE V2 (`encodePleGateNormConvAddV2`, with/without deferred write) vs PLE Joined+Conv,
 //!     plus multi-chunk `has_prev == true` at `M = 80 > 64` (generic PLE fallback)
-//!   - MoE Prefill Router I8 (`M = 64, 81, 82, 128` vs tiled `M = 32`, 0-ULP)
+//!   - MoE Prefill Router I8 (`M = 64, 81, 82, 128` vs tiled `M = 32`: `inds`, `scores`, `sg_logit` 0-ULP)
 //!   - DenseFold vs DenseNarrow across all 5 served Qwen4 projection shapes
-//!   - HC Prefill (`M > 64`, with/without deferred write) vs tiled HC Decode L1+L2
-//!   - Full-Attention Prep + SDPA (`M > 32` QkviSplit vs tiled `M = 32` JoinedPrep)
-//!   - Shared Expert Stage 1 (`L129`, `M = 64, 81, 82, 128` vs tiled `M = 32`, 0-ULP)
-//!   - HINT8 MoE Coop B256 (256 distinct experts, hot+cold routing, `M = 64, 81, 82, 128` vs tiled `32`)
+//!   - HC Prefill (`M > 64`, with/without deferred write) vs tiled HC Decode L1+L2 (`h_next` 0-ULP)
+//!   - Full-Attention Prep + SDPA (`M > 32` QkviSplit vs tiled `M = 32` JoinedPrep; `v` 0-ULP)
+//!   - Shared Expert Stage 1 (`L129`, `M = 64, 81, 82, 128` vs tiled `M = 32`: `act_q` and `act_s` 0-ULP)
+//!   - HINT8 MoE Coop B256 (256 distinct experts, hot+cold routing, `M = 64, 81, 82, 128` vs tiled `32`: 0-ULP)
 //!   - HINT4L MoE Hybrid (256 distinct experts, varied microscales+scales, hot+cold routing,
 //!     `M = 64, 81, 82, 128` vs tiled `32` Hybrid and tiled `13..16` Grouped)
 //!   - 8-layer HINT8 (exercises `shouldFlushLayerAsync` 2-CB flush after L3 at `M >= 64`)
@@ -175,6 +179,9 @@ fn viewAt(t: qs.Tensor, extra_bytes: usize, dims: []const i32, dtype: qs.DType) 
     return v;
 }
 
+const BF16_ULP: f32 = 1.0 / 128.0; // 2^-7: 1 ULP for BF16 in [1, 2)
+const U_I8: f32 = 1.0 / 127.0; // symmetric INT8 quantization step
+
 fn maxAbsBf16(a: qs.Tensor, b: qs.Tensor) f32 {
     const as = a.hostSlice(u16).?;
     const bs = b.hostSlice(u16).?;
@@ -183,6 +190,15 @@ fn maxAbsBf16(a: qs.Tensor, b: qs.Tensor) f32 {
         const d = @abs(qs.bf16ToF32(av) - qs.bf16ToF32(bv));
         if (std.math.isNan(d) or std.math.isInf(d)) return d;
         if (d > m) m = d;
+    }
+    return m;
+}
+
+fn maxMagBf16(t: qs.Tensor) f32 {
+    var m: f32 = 0.0;
+    for (t.hostSlice(u16).?) |v| {
+        const a = @abs(qs.bf16ToF32(v));
+        if (a > m) m = a;
     }
     return m;
 }
@@ -197,15 +213,77 @@ fn maxAbsF32(a: []const f32, b: []const f32) f32 {
     return m;
 }
 
-fn maxAbsI8(a: qs.Tensor, b: qs.Tensor) i32 {
+fn expectBitExactBf16(label: []const u8, a: qs.Tensor, b: qs.Tensor) !void {
+    const as = a.hostSlice(u16).?;
+    const bs = b.hostSlice(u16).?;
+    if (as.len != bs.len) return error.LengthMismatch;
+    var mismatches: usize = 0;
+    var max_abs: f32 = 0.0;
+    for (as, bs) |av, bv| {
+        if (av != bv) {
+            mismatches += 1;
+            const d = @abs(qs.bf16ToF32(av) - qs.bf16ToF32(bv));
+            if (d > max_abs) max_abs = d;
+        }
+    }
+    if (mismatches != 0) {
+        std.debug.print("FAIL bit-exact BF16 [{s}]: mismatches={d}/{d} max_abs={d:.6}\n", .{ label, mismatches, as.len, max_abs });
+        return error.NotBitExact;
+    }
+}
+
+fn expectBitExactI8(label: []const u8, a: qs.Tensor, b: qs.Tensor) !void {
     const as = a.hostSlice(i8).?;
     const bs = b.hostSlice(i8).?;
-    var m: i32 = 0;
+    if (as.len != bs.len) return error.LengthMismatch;
+    var mismatches: usize = 0;
+    var max_dq: i32 = 0;
     for (as, bs) |av, bv| {
-        const d: i32 = @intCast(@abs(@as(i32, av) - @as(i32, bv)));
-        if (d > m) m = d;
+        if (av != bv) {
+            mismatches += 1;
+            const d: i32 = @intCast(@abs(@as(i32, av) - @as(i32, bv)));
+            if (d > max_dq) max_dq = d;
+        }
     }
-    return m;
+    if (mismatches != 0) {
+        std.debug.print("FAIL bit-exact I8 [{s}]: mismatches={d}/{d} max_dq={d}\n", .{ label, mismatches, as.len, max_dq });
+        return error.NotBitExact;
+    }
+}
+
+fn expectBitExactU32(label: []const u8, a: []const u32, b: []const u32) !void {
+    if (a.len != b.len) return error.LengthMismatch;
+    var mismatches: usize = 0;
+    for (a, b) |av, bv| {
+        if (av != bv) mismatches += 1;
+    }
+    if (mismatches != 0) {
+        std.debug.print("FAIL bit-exact U32 [{s}]: mismatches={d}/{d}\n", .{ label, mismatches, a.len });
+        return error.NotBitExact;
+    }
+}
+
+fn expectBitExactF32(label: []const u8, a: []const f32, b: []const f32) !void {
+    if (a.len != b.len) return error.LengthMismatch;
+    var mismatches: usize = 0;
+    var max_abs: f32 = 0.0;
+    for (a, b) |av, bv| {
+        if (@as(u32, @bitCast(av)) != @as(u32, @bitCast(bv))) {
+            mismatches += 1;
+            const d = @abs(av - bv);
+            if (d > max_abs) max_abs = d;
+        }
+    }
+    if (mismatches != 0) {
+        std.debug.print("FAIL bit-exact F32 [{s}]: mismatches={d}/{d} max_abs={d:.6}\n", .{ label, mismatches, a.len, max_abs });
+        return error.NotBitExact;
+    }
+}
+
+fn expectDefectRejected(label: []const u8, defect_abs: f32, bound: f32, min_ratio: f32) !void {
+    const ratio = defect_abs / @max(bound, 1e-9);
+    std.debug.print("defect_reject[{s}]: defect_max_abs={d:.6} bound={d:.6} ratio={d:.1}x\n", .{ label, defect_abs, bound, ratio });
+    if (!(defect_abs > bound * min_ratio)) return error.BoundTooLooseToRejectDefect;
 }
 
 fn argmaxSlice(vals: []const f32) struct { idx: usize, val: f32 } {
@@ -504,12 +582,81 @@ fn runGdnWyCheck(ctx: *qs.Context, m_tot: i32, chunk_wy: i32, alog_val: f32) !vo
     enc.end();
     _ = try cb.commitAndWait();
 
+    // Strict bit-exact 0-ULP check on conv_out (identical causal 4-tap BF16 conv shift register).
+    var lbl_cv: [64]u8 = undefined;
+    const s_cv = std.fmt.bufPrint(&lbl_cv, "GDN_WY_CONV M={d} c={d}", .{ m_tot, chunk_wy }) catch "GDN_WY_CONV";
+    try expectBitExactBf16(s_cv, cv_cur, cv_ref);
+
+    // Derived relative bounds for `y` and `state_out`:
+    // Chunk-64 WY re-associates intra-chunk updates via Gram matrix A = I + tril(beta * K K^T)
+    // in BF16/FP32 block algebra vs sequential token-by-token recurrence in encodeGdnStock,
+    // yielding <= 2 BF16 ULPs of peak reference magnitude.
     const dy = maxAbsBf16(y_wy, y_ref);
     const ds = maxAbsBf16(st_cur, st_ref);
-    const dc = maxAbsBf16(cv_cur, cv_ref);
-    var lbl: [96]u8 = undefined;
-    const s = std.fmt.bufPrint(&lbl, "GDN_WY M={d} c={d} (y={d:.5} st={d:.5} cv={d:.5})", .{ m_tot, chunk_wy, dy, ds, dc }) catch "GDN_WY";
-    try expectClose(s, @max(dy, @max(ds, dc)), 0.01, true);
+    const mag_y = @max(maxMagBf16(y_ref), 1e-3);
+    const mag_s = @max(maxMagBf16(st_ref), 1e-3);
+    const bound_y = 2.0 * BF16_ULP * mag_y;
+    // Across 2 chunk-64 WY state updates (`ok_flag==0` high-decay path), state accumulation
+    // can differ by up to ~2.5 BF16 ULPs of peak state magnitude; bound at 4 BF16 ULPs.
+    const bound_s = 4.0 * BF16_ULP * mag_s;
+    var lbl_y: [96]u8 = undefined;
+    const s_y = std.fmt.bufPrint(&lbl_y, "GDN_WY_Y M={d} c={d} (mag={d:.4})", .{ m_tot, chunk_wy, mag_y }) catch "GDN_WY_Y";
+    try expectClose(s_y, dy, bound_y, true);
+    var lbl_s: [96]u8 = undefined;
+    const s_s = std.fmt.bufPrint(&lbl_s, "GDN_WY_ST M={d} c={d} (mag={d:.4})", .{ m_tot, chunk_wy, mag_s }) catch "GDN_WY_ST";
+    try expectClose(s_s, ds, bound_s, true);
+
+    // Inline chunk-boundary defect-rejection proof (once, on M=128 c=64 normal decay):
+    // Dropping carried `state_in` on chunk 2 (`state_in = null`) must exceed bound_y by >10x.
+    if (m_tot == 128 and chunk_wy == 64 and alog_val < 0.0) {
+        const y_bug = try arena.allocTensor(&.{ 1, 128, 32, 128 }, .bfloat16);
+        const st_bug = try arena.allocTensor(&.{ 1, 32, 128, 128 }, .bfloat16);
+        var cb_b = try ctx.beginCommandBuffer(false);
+        defer cb_b.release();
+        var enc_b = try cb_b.beginComputeConcurrent();
+        for ([_]i32{ 0, 64 }) |r0| {
+            const ru: usize = @intCast(r0);
+            const qkvz_3d = try viewAt(qkvz, ru * 12288 * 2, &.{ 1, 64, 12288 }, .bfloat16);
+            const ab_3d = try viewAt(ab, ru * 64 * 2, &.{ 1, 64, 64 }, .bfloat16);
+            const cv_in: ?qs.Tensor = if (r0 > 0) try viewAt(cv_wy_b, 0, &.{ 1, 3, 8192 }, .bfloat16) else null;
+            const cv_out = try viewAt(if (r0 == 0) cv_wy_b else cv_wy_a, 0, &.{ 1, 3, 8192 }, .bfloat16);
+            _ = try turbonax_gdn.encodeWyPrepV6(ctx.dev, &ctx.pipelines, &enc_b, .{
+                .qkv = qkvz_3d,
+                .conv_state = cv_in,
+                .conv_w = conv_w,
+                .a_in = ab_3d,
+                .b_in = ab_3d,
+                .a_log = a_log,
+                .dt_bias = dt_bias,
+                .q_scale = q_sc,
+                .k_scale = k_sc,
+                .w = try viewAt(wy_w, 0, &.{ 1, 32, 1, 64, 128 }, .bfloat16),
+                .u = try viewAt(wy_u, 0, &.{ 1, 32, 1, 64, 128 }, .bfloat16),
+                .a = try viewAt(wy_a, 0, &.{ 1, 32, 1, 64, 64 }, .bfloat16),
+                .g_cum = try viewAt(wy_gc, 0, &.{ 1, 32, 1, 64 }, .float32),
+                .q_out = try viewAt(wy_q, 0, &.{ 1, 64, 16, 128 }, .bfloat16),
+                .k_out = try viewAt(wy_k, 0, &.{ 1, 64, 16, 128 }, .bfloat16),
+                .conv_out = cv_out,
+            });
+            enc_b.memoryBarrierBuffers();
+            // Intentional defect: `state_in = null` even on chunk 2 (`r0 == 64`).
+            _ = try turbonax_gdn.encodeWyStateOutV6Dv8(ctx.dev, &ctx.pipelines, &enc_b, .{
+                .q = try viewAt(wy_q, 0, &.{ 1, 64, 16, 128 }, .bfloat16),
+                .k = try viewAt(wy_k, 0, &.{ 1, 64, 16, 128 }, .bfloat16),
+                .w = try viewAt(wy_w, 0, &.{ 1, 32, 1, 64, 128 }, .bfloat16),
+                .u = try viewAt(wy_u, 0, &.{ 1, 32, 1, 64, 128 }, .bfloat16),
+                .a = try viewAt(wy_a, 0, &.{ 1, 32, 1, 64, 64 }, .bfloat16),
+                .g_cum = try viewAt(wy_gc, 0, &.{ 1, 32, 1, 64 }, .float32),
+                .state_in = null,
+                .y = try viewAt(y_bug, ru * 4096 * 2, &.{ 1, 64, 32, 128 }, .bfloat16),
+                .state_out = st_bug,
+            });
+            enc_b.memoryBarrierBuffers();
+        }
+        enc_b.end();
+        _ = try cb_b.commitAndWait();
+        try expectDefectRejected("GDN_WY_drop_state_in", maxAbsBf16(y_bug, y_ref), bound_y, 10.0);
+    }
 }
 
 fn runGdnNgqCheck(ctx: *qs.Context, m_tot: i32) !void {
@@ -527,6 +674,7 @@ fn runGdnNgqCheck(ctx: *qs.Context, m_tot: i32) !void {
     const xs_big = try arena.allocTensor(&.{ 16, m_tot }, .float32);
     const xq_ref = try arena.allocTensor(&.{ m_tot, 4096 }, .int8);
     const xs_ref_t = try arena.allocTensor(&.{ 16, 32 }, .float32);
+    var xs_ref_all: [16 * 128]f32 = @splat(0.0);
 
     var cb = try ctx.beginCommandBuffer(false);
     defer cb.release();
@@ -538,33 +686,45 @@ fn runGdnNgqCheck(ctx: *qs.Context, m_tot: i32) !void {
         .xq = xq_big,
         .xs = xs_big,
     });
-    enc.memoryBarrierBuffers();
+    enc.end();
+    _ = try cb.commitAndWait();
 
+    const mu: usize = @intCast(m_tot);
     var row: i32 = 0;
     while (row < m_tot) {
         const bm: i32 = @min(32, m_tot - row);
         const ru: usize = @intCast(row);
+        const bmu: usize = @intCast(bm);
+        var cb_t = try ctx.beginCommandBuffer(false);
+        defer cb_t.release();
+        var enc_t = try cb_t.beginComputeConcurrent();
         const y_sl = try viewAt(y, ru * 4096 * 2, &.{ 1, bm, 32, 128 }, .bfloat16);
         const z_sl = try viewAt(z_buf, ru * 12288 * 2, &.{ bm, 12288 }, .bfloat16);
         const xq_sl = try viewAt(xq_ref, ru * 4096, &.{ bm, 4096 }, .int8);
         const xs_sl = try viewAt(xs_ref_t, 0, &.{ 16, bm }, .float32);
-        _ = try turbonax_gdn.encodeNormGateQuantPrefill(ctx.dev, &ctx.pipelines, &enc, .{
+        _ = try turbonax_gdn.encodeNormGateQuantPrefill(ctx.dev, &ctx.pipelines, &enc_t, .{
             .y = y_sl,
             .z_buf = z_sl,
             .norm_w = norm_w,
             .xq = xq_sl,
             .xs = xs_sl,
         });
-        enc.memoryBarrierBuffers();
+        enc_t.end();
+        _ = try cb_t.commitAndWait();
+        const src_s = xs_sl.hostSlice(f32).?;
+        for (0..16) |bi| {
+            @memcpy(xs_ref_all[bi * mu + ru .. bi * mu + ru + bmu], src_s[bi * bmu .. (bi + 1) * bmu]);
+        }
         row += bm;
     }
-    enc.end();
-    _ = try cb.commitAndWait();
 
-    const dq = maxAbsI8(xq_big, xq_ref);
-    var lbl: [64]u8 = undefined;
-    const s = std.fmt.bufPrint(&lbl, "GDN_NGQ M={d} max_dq={d}", .{ m_tot, dq }) catch "GDN_NGQ";
-    try expectClose(s, @floatFromInt(dq), 0.5, dq == 0);
+    // Strict 0-ULP bit-exact check on both `xq` (i8) and `xs` (f32) across rps4 (M>=64) vs rps1 (M<64).
+    var lbl_q: [64]u8 = undefined;
+    const s_q = std.fmt.bufPrint(&lbl_q, "GDN_NGQ_XQ M={d}", .{m_tot}) catch "GDN_NGQ_XQ";
+    try expectBitExactI8(s_q, xq_big, xq_ref);
+    var lbl_s: [64]u8 = undefined;
+    const s_s = std.fmt.bufPrint(&lbl_s, "GDN_NGQ_XS M={d}", .{m_tot}) catch "GDN_NGQ_XS";
+    try expectBitExactF32(s_s, xs_big.hostSlice(f32).?, xs_ref_all[0 .. 16 * mu]);
 }
 
 fn runPleV2Check(ctx: *qs.Context, m_tot: i32, with_write: bool) !void {
@@ -663,11 +823,64 @@ fn runPleV2Check(ctx: *qs.Context, m_tot: i32, with_write: bool) !void {
     enc.end();
     _ = try cb.commitAndWait();
 
+    // Derived relative bounds for PLE V2:
+    // encodePleGateNormConvAddV2 keeps stream_in/gv/gvn in FP32 registers across the fused stages,
+    // whereas the 3-dispatch tiled path rounds stream_in, gv, and gvn through BF16 memory between
+    // kernels (up to ~3 BF16 ULPs of peak magnitude).
     const do = maxAbsBf16(out_v2, out_ref);
     const ds = maxAbsBf16(st_v2, st_cur);
-    var lbl: [96]u8 = undefined;
-    const s = std.fmt.bufPrint(&lbl, "PLE_V2 M={d} w={} (out={d:.5} st={d:.5})", .{ m_tot, with_write, do, ds }) catch "PLE_V2";
-    try expectClose(s, @max(do, ds), 0.05, true);
+    const mag_o = @max(maxMagBf16(out_ref), 1e-3);
+    const mag_s = @max(maxMagBf16(st_cur), 1e-3);
+    const bound_o = 4.0 * BF16_ULP * mag_o;
+    const bound_s = 4.0 * BF16_ULP * mag_s;
+    var lbl_o: [96]u8 = undefined;
+    const s_o = std.fmt.bufPrint(&lbl_o, "PLE_V2_OUT M={d} w={} (mag={d:.3})", .{ m_tot, with_write, mag_o }) catch "PLE_V2_OUT";
+    try expectClose(s_o, do, bound_o, true);
+    var lbl_s: [96]u8 = undefined;
+    const s_s = std.fmt.bufPrint(&lbl_s, "PLE_V2_ST M={d} w={} (mag={d:.3})", .{ m_tot, with_write, mag_s }) catch "PLE_V2_ST";
+    try expectClose(s_s, ds, bound_s, true);
+
+    // Inline chunk-boundary defect-rejection proof (once, on M=128 w=true):
+    // Dropping carried `prev_state` across chunk boundary (`prev_state = null` on chunk 2)
+    // must exceed bound_o by >5x.
+    if (m_tot == 128 and with_write) {
+        const out_bug = try arena.allocTensor(&.{ 128, 4, 2048 }, .bfloat16);
+        var cb_b = try ctx.beginCommandBuffer(false);
+        defer cb_b.release();
+        var enc_b = try cb_b.beginComputeConcurrent();
+        var rb: i32 = 0;
+        while (rb < 128) : (rb += 32) {
+            const ru: usize = @intCast(rb);
+            const j_sl = try viewAt(j_out, ru * 10240 * 2, &.{ 32, 10240 }, .bfloat16);
+            const s_sl = try viewAt(ref_src, ru * 8192 * 2, &.{ 32, 4, 2048 }, .bfloat16);
+            const o_sl = try viewAt(out_bug, ru * 8192 * 2, &.{ 32, 4, 2048 }, .bfloat16);
+            _ = try turbonax_hc.encodePleGateNormJoined(ctx.dev, &ctx.pipelines, &enc_b, .{
+                .j_out = j_sl,
+                .stream_in = s_sl,
+                .norm_key = nk,
+                .norm_query = nq,
+                .norm_conv = nc,
+                .gv = gv_t,
+                .gvn = gvn_t,
+                .eps = 1e-6,
+            });
+            enc_b.memoryBarrierBuffers();
+            // Intentional defect: `prev_state = null` on every chunk (ignores has_prev).
+            _ = try turbonax_hc.encodePleDilatedConvAdd(ctx.dev, &ctx.pipelines, &enc_b, .{
+                .prev_state = null,
+                .gvn = gvn_t,
+                .gv = gv_t,
+                .stream_in = s_sl,
+                .conv_w = cw,
+                .out = o_sl,
+                .new_state = st_nxt,
+            });
+            enc_b.memoryBarrierBuffers();
+        }
+        enc_b.end();
+        _ = try cb_b.commitAndWait();
+        try expectDefectRejected("PLE_drop_prev_state", maxAbsBf16(out_bug, out_ref), bound_o, 5.0);
+    }
 }
 
 fn runDenseFoldCheck(ctx: *qs.Context, n_out: i32, k_in: i32, m_tot: i32) !void {
@@ -716,10 +929,24 @@ fn runDenseFoldCheck(ctx: *qs.Context, n_out: i32, k_in: i32, m_tot: i32) !void 
     enc.end();
     _ = try cb.commitAndWait();
 
+    // Derived relative bound for DenseFold vs DenseNarrow/tiled:
+    // Exact INT32 NAX dot products with differing K/256 block-scale FP32 summation order -> <= 2 BF16 ULPs.
     const d = maxAbsBf16(y_fold, y_ref);
+    const mag = @max(maxMagBf16(y_ref), 1e-3);
+    const bound = 2.0 * BF16_ULP * mag;
     var lbl: [96]u8 = undefined;
-    const s = std.fmt.bufPrint(&lbl, "DENSE_FOLD {d}x{d} M={d}", .{ n_out, k_in, m_tot }) catch "DENSE_FOLD";
-    try expectClose(s, d, 0.02, true);
+    const s = std.fmt.bufPrint(&lbl, "DENSE_FOLD {d}x{d} M={d} (mag={d:.3})", .{ n_out, k_in, m_tot, mag }) catch "DENSE_FOLD";
+    try expectClose(s, d, bound, true);
+
+    // Inline partial-tile defect-rejection proof (once, on 12288x2048 M=82):
+    // Dropping the partial tail tile rows [64..82) (zeroed) must exceed bound by >20x.
+    if (n_out == 12288 and k_in == 2048 and m_tot == 82) {
+        const y_bug = try arena.allocTensor(&.{ m_tot, n_out }, .bfloat16);
+        const nu: usize = @intCast(n_out);
+        @memcpy(y_bug.hostSlice(u16).?[0 .. 64 * nu], y_fold.hostSlice(u16).?[0 .. 64 * nu]);
+        @memset(y_bug.hostSlice(u16).?[64 * nu ..], 0);
+        try expectDefectRejected("DENSE_FOLD_drop_tail_tile", maxAbsBf16(y_bug, y_ref), bound, 20.0);
+    }
 }
 
 fn runHcPrefillCheck(ctx: *qs.Context, m_tot: i32, with_deferred: bool) !void {
@@ -782,12 +1009,42 @@ fn runHcPrefillCheck(ctx: *qs.Context, m_tot: i32, with_deferred: bool) !void {
     enc.end();
     _ = try cb.commitAndWait();
 
+    // Strict bit-exact 0-ULP check on deferred write `h_next` (identical BF16 FMA: h_in + prev_out * prev_inj).
+    if (with_deferred) {
+        var lbl_h: [64]u8 = undefined;
+        const s_h = std.fmt.bufPrint(&lbl_h, "HC_PREFILL_HNEXT M={d}", .{m_tot}) catch "HC_PREFILL_HNEXT";
+        try expectBitExactBf16(s_h, h_next_pf, h_next_ref);
+    }
+
+    // Derived relative bounds for `mix` and `inj`:
+    // HC Prefill (M > 64) INT8-quantizes the 256-dim HC bottleneck (`u_i8 = 1/127`) with FP16 partials
+    // vs FP32 bottleneck in HC Decode L1+L2 (M <= 64) -> <= 2 * U_I8 * max_ref.
     const dm = maxAbsBf16(mix_pf, mix_ref);
     const di = maxAbsBf16(inj_pf, inj_ref);
-    const dh = if (with_deferred) maxAbsBf16(h_next_pf, h_next_ref) else 0.0;
-    var lbl: [96]u8 = undefined;
-    const s = std.fmt.bufPrint(&lbl, "HC_PREFILL M={d} def={} (mix={d:.5} inj={d:.5} h={d:.5})", .{ m_tot, with_deferred, dm, di, dh }) catch "HC_PREFILL";
-    try expectClose(s, @max(dm, @max(di, dh)), 0.03, true);
+    const mag_m = @max(maxMagBf16(mix_ref), 1e-3);
+    const mag_i = @max(maxMagBf16(inj_ref), 1e-3);
+    const bound_m = 2.0 * U_I8 * mag_m;
+    const bound_i = 2.0 * U_I8 * mag_i;
+    var lbl_m: [96]u8 = undefined;
+    const s_m = std.fmt.bufPrint(&lbl_m, "HC_PREFILL_MIX M={d} def={} (mag={d:.3})", .{ m_tot, with_deferred, mag_m }) catch "HC_PREFILL_MIX";
+    try expectClose(s_m, dm, bound_m, true);
+    var lbl_i: [96]u8 = undefined;
+    const s_i = std.fmt.bufPrint(&lbl_i, "HC_PREFILL_INJ M={d} def={} (mag={d:.3})", .{ m_tot, with_deferred, mag_i }) catch "HC_PREFILL_INJ";
+    try expectClose(s_i, di, bound_i, true);
+
+    // Inline defect-rejection proof (once, on M=82 with_deferred=true):
+    // Skipping deferred write (`def = null`) must exceed bound_m by >10x.
+    if (m_tot == 82 and with_deferred) {
+        const mix_bug = try arena.allocTensor(&.{ m_tot, 2048 }, .bfloat16);
+        const inj_bug = try arena.allocTensor(&.{ m_tot, 4 }, .bfloat16);
+        var cb_b = try ctx.beginCommandBuffer(false);
+        defer cb_b.release();
+        var enc_b = try cb_b.beginComputeConcurrent();
+        try qwen4.routes.forward_dataflow.encodeHcReadFused(ctx.dev, &ctx.pipelines, &enc_b, h_in, hc, 1e-6, mix_bug, inj_bug, null, sc_pf);
+        enc_b.end();
+        _ = try cb_b.commitAndWait();
+        try expectDefectRejected("HC_skip_deferred_write", maxAbsBf16(mix_bug, mix_ref), bound_m, 10.0);
+    }
 }
 
 fn viewBhsdFromMhdLocal(t: qs.Tensor, m: i32, h: i32, d: i32) qs.Tensor {
@@ -928,12 +1185,261 @@ fn runFullAttnPrepSdpaCheck(ctx: *qs.Context, m_tot: i32) !void {
     enc.end();
     _ = try cb.commitAndWait();
 
+    // Strict bit-exact 0-ULP check on V cache (pure transpose + append, no arithmetic).
+    var lbl_v: [64]u8 = undefined;
+    const s_v = std.fmt.bufPrint(&lbl_v, "FULL_ATTN_V M={d}", .{m_tot}) catch "FULL_ATTN_V";
+    try expectBitExactBf16(s_v, kvv_a, kvv_b);
+
+    // Derived relative bounds for K and SDPA:
+    // M > 32 stores BF16 rmsNorm before on-the-fly RoPE vs FP32-fused norm+precomputed-angle RoPE
+    // in encodeAttnPrepJoinedKrawIdxQ (<= 2 BF16 ULPs in K and Q, propagating into SDPA).
     const dk = maxAbsBf16(kvk_a, kvk_b);
-    const dv = maxAbsBf16(kvv_a, kvv_b);
     const ds = maxAbsBf16(sdpa_a, sdpa_b_all);
-    var lbl: [96]u8 = undefined;
-    const s = std.fmt.bufPrint(&lbl, "FULL_ATTN_SDPA M={d} (k={d:.5} v={d:.5} sdpa={d:.5})", .{ m_tot, dk, dv, ds }) catch "FULL_ATTN_SDPA";
-    try expectClose(s, @max(dk, @max(dv, ds)), 0.03, true);
+    const mag_k = @max(maxMagBf16(kvk_b), 1e-3);
+    const mag_s = @max(maxMagBf16(sdpa_b_all), 1e-3);
+    const bound_k = 3.0 * BF16_ULP * mag_k;
+    const bound_s = 3.0 * BF16_ULP * mag_s;
+    var lbl_k: [96]u8 = undefined;
+    const s_k = std.fmt.bufPrint(&lbl_k, "FULL_ATTN_K M={d} (mag={d:.3})", .{ m_tot, mag_k }) catch "FULL_ATTN_K";
+    try expectClose(s_k, dk, bound_k, true);
+    var lbl_s: [96]u8 = undefined;
+    const s_s = std.fmt.bufPrint(&lbl_s, "FULL_ATTN_SDPA M={d} (mag={d:.3})", .{ m_tot, mag_s }) catch "FULL_ATTN_SDPA";
+    try expectClose(s_s, ds, bound_s, true);
+
+    // Inline chunk-boundary defect-rejection proof (once, on M=82):
+    // Resetting RoPE offset to 0 on chunk 2 (`row >= 32`) must exceed bound_k by >10x.
+    if (m_tot == 82) {
+        const kvk_bug = try arena.allocTensor(&.{ 1, 2, m_tot, 256 }, .bfloat16);
+        var cb_b = try ctx.beginCommandBuffer(false);
+        defer cb_b.release();
+        var enc_b = try cb_b.beginComputeConcurrent();
+        var rb: i32 = 0;
+        while (rb < m_tot) {
+            const bm: i32 = @min(32, m_tot - rb);
+            const ru: usize = @intCast(rb);
+            const pr_sl = try viewAt(probe, 0, &.{ 1, 1, bm, 64 }, .float32);
+            const an_sl = try viewAt(angles, 0, &.{ bm, 64 }, .float32);
+            // Intentional defect: RoPE position offset reset to 0 on every chunk!
+            try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc_b, pr_sl, try viewAt(an_sl, 0, &.{ 1, 1, bm, 64 }, .float32), 64, false, 10_000_000.0, 1.0, 0, .mlx);
+            enc_b.memoryBarrierBuffers();
+            _ = try turbonax_qsa.encodeAttnPrepJoinedKrawIdxQ(ctx.dev, &ctx.pipelines, &enc_b, .{
+                .j_all = try viewAt(qkvi, ru * 9856 * 2, &.{ bm, 9856 }, .bfloat16),
+                .qw = qn,
+                .kw = kn,
+                .angles = an_sl,
+                .iqw = iqn,
+                .oq = try viewAt(q_rot_b, 0, &.{ 1, 16, bm, 256 }, .bfloat16),
+                .ok = try viewAt(k_rot_b, 0, &.{ 1, 2, bm, 256 }, .bfloat16),
+                .ov = try viewAt(v_b, 0, &.{ 1, 2, bm, 256 }, .bfloat16),
+                .ok_raw = try viewAt(qsa_k_b, 0, &.{ bm, 128 }, .bfloat16),
+                .oq_idx = try viewAt(qsa_q_b, 0, &.{ 1, 4, bm, 128 }, .bfloat16),
+                .eps = 1e-6,
+            });
+            enc_b.memoryBarrierBuffers();
+            try qs.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc_b, try viewAt(k_rot_b, 0, &.{ 1, 2, bm, 256 }, .bfloat16), try viewAt(v_b, 0, &.{ 1, 2, bm, 256 }, .bfloat16), kvk_bug, kvv_b, @intCast(rb));
+            enc_b.memoryBarrierBuffers();
+            rb += bm;
+        }
+        enc_b.end();
+        _ = try cb_b.commitAndWait();
+        try expectDefectRejected("FULL_ATTN_rope_offset_reset", maxAbsBf16(kvk_bug, kvk_b), bound_k, 10.0);
+    }
+}
+
+fn runQuantB256AutoK512Check(ctx: *qs.Context) !void {
+    // Regression check targeting PR #32 / turbonax#97 (`f15e012a`):
+    // Pre-#32, `QuantB256 .auto` switched K=512 from `.generic` to `.moe_fast2` at M == 64;
+    // post-#32 (`MOE_FAST2_M_THRESHOLD = 8192`), M = 32, 64, 81, 82, 128 all stay `.generic`
+    // and match tiled M = 32 bit-for-bit on both `q` (i8) and `s` (f32).
+    const v32 = turbonax_quant.quant_b256.resolveVariant(.auto, 32, 512);
+    const v64 = turbonax_quant.quant_b256.resolveVariant(.auto, 64, 512);
+    const v82 = turbonax_quant.quant_b256.resolveVariant(.auto, 82, 512);
+    if (v64 != v32 or v82 != v32 or v64 != .generic) {
+        std.debug.print("FAIL QUANT_B256_AUTO_K512: v32={s} v64={s} v82={s} (expected all .generic)\n", .{ @tagName(v32), @tagName(v64), @tagName(v82) });
+        return error.QuantAutoThresholdMismatch;
+    }
+
+    var arena = try ctx.createArena(32 * 1024 * 1024);
+    defer arena.deinit();
+    const x_all = try arena.allocTensor(&.{ 128, 512 }, .bfloat16);
+    fillBf16(x_all.hostSlice(u16).?, 0xA451, 0.5);
+    const q_big = try arena.allocTensor(&.{ 128, 512 }, .int8);
+    const s_big = try arena.allocTensor(&.{ 2, 128 }, .float32);
+    const q_ref = try arena.allocTensor(&.{ 128, 512 }, .int8);
+    const s_tile = try arena.allocTensor(&.{ 2, 32 }, .float32);
+    var s_ref_all: [2 * 128]f32 = @splat(0.0);
+
+    for ([_]i32{ 64, 81, 82, 128 }) |m_tot| {
+        const mu: usize = @intCast(m_tot);
+        const x_m = try viewAt(x_all, 0, &.{ m_tot, 512 }, .bfloat16);
+        const q_m = try viewAt(q_big, 0, &.{ m_tot, 512 }, .int8);
+        const s_m = try viewAt(s_big, 0, &.{ 2, m_tot }, .float32);
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &enc, .{ .x = x_m, .q = q_m, .s = s_m, .variant = .auto });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        var row: i32 = 0;
+        while (row < m_tot) {
+            const bm: i32 = @min(32, m_tot - row);
+            const ru: usize = @intCast(row);
+            const bmu: usize = @intCast(bm);
+            var cb_t = try ctx.beginCommandBuffer(false);
+            defer cb_t.release();
+            var enc_t = try cb_t.beginComputeConcurrent();
+            const x_sl = try viewAt(x_all, ru * 512 * 2, &.{ bm, 512 }, .bfloat16);
+            const q_sl = try viewAt(q_ref, ru * 512, &.{ bm, 512 }, .int8);
+            const s_sl = try viewAt(s_tile, 0, &.{ 2, bm }, .float32);
+            _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &enc_t, .{ .x = x_sl, .q = q_sl, .s = s_sl, .variant = .auto });
+            enc_t.end();
+            _ = try cb_t.commitAndWait();
+            const src_s = s_sl.hostSlice(f32).?;
+            for (0..2) |bi| @memcpy(s_ref_all[bi * mu + ru .. bi * mu + ru + bmu], src_s[bi * bmu .. (bi + 1) * bmu]);
+            row += bm;
+        }
+        var lq: [64]u8 = undefined;
+        var ls: [64]u8 = undefined;
+        try expectBitExactI8(std.fmt.bufPrint(&lq, "QUANT_AUTO_K512_Q M={d}", .{m_tot}) catch "QUANT_AUTO_Q", q_m, try viewAt(q_ref, 0, &.{ m_tot, 512 }, .int8));
+        try expectBitExactF32(std.fmt.bufPrint(&ls, "QUANT_AUTO_K512_S M={d}", .{m_tot}) catch "QUANT_AUTO_S", s_m.hostSlice(f32).?, s_ref_all[0 .. 2 * mu]);
+    }
+}
+
+fn runRouterTieBreakCheck(ctx: *qs.Context) !void {
+    // Regression check targeting PR #28 / turbonax#95 (`174923e3`):
+    // Equal router scores MUST go to the HIGHEST expert index, matching stock MLX 0.33.0
+    // (pre-#28 gave equal scores to the lowest expert index).
+    // Tests both:
+    //   1) `encodeMoeRouterTopkGatePrefillI8` at M=64 and M=32 (all-256 tie + rank-8 4-way tie)
+    //   2) `encodeMoeRotRouterGate + encodeMoeRouterSoftmax` at M=12 (all-256 tie + rank-8 4-way tie)
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    // --- Part A: Prefill I8 Router (M=64 and M=32) ---
+    const xq = try arena.allocTensor(&.{ 64, 2048 }, .int8);
+    const xs = try arena.allocTensor(&.{ 8, 64 }, .float32);
+    const wr_q_all = try arena.allocTensor(&.{ 256, 2048 }, .int8);
+    const wr_q_rank8 = try arena.allocTensor(&.{ 256, 2048 }, .int8);
+    const wr_s = try arena.allocTensor(&.{ 8, 256 }, .float32);
+    const wsg_rot = try arena.allocTensor(&.{2048}, .float32);
+    @memset(xq.hostSlice(i8).?, 0);
+    for (0..64) |r| @memset(xq.hostSlice(i8).?[r * 2048 .. r * 2048 + 256], 1);
+    fillF32(xs, 1.0);
+    fillF32(wr_s, 1.0);
+    fillF32(wsg_rot, 0.01);
+    // All-256 tie: every expert has identical weight row -> exact equal logit 256.0
+    @memset(wr_q_all.hostSlice(i8).?, 0);
+    for (0..256) |e| @memset(wr_q_all.hostSlice(i8).?[e * 2048 .. e * 2048 + 256], 1);
+    // Rank-8 4-way tie: 7 winners {10,20,30,40,50,60,70} at +512, 4 tied {5,100,200,250} at +256, rest 0
+    @memset(wr_q_rank8.hostSlice(i8).?, 0);
+    for ([_]usize{ 10, 20, 30, 40, 50, 60, 70 }) |e| @memset(wr_q_rank8.hostSlice(i8).?[e * 2048 .. e * 2048 + 256], 2);
+    for ([_]usize{ 5, 100, 200, 250 }) |e| @memset(wr_q_rank8.hostSlice(i8).?[e * 2048 .. e * 2048 + 256], 1);
+
+    const inds_out = try arena.allocTensor(&.{64 * 8}, .uint32);
+    const scores_out = try arena.allocTensor(&.{ 64, 8 }, .bfloat16);
+    const sg_out = try arena.allocTensor(&.{64}, .bfloat16);
+
+    for ([_]i32{ 32, 64 }) |m_tot| {
+        const mu: usize = @intCast(m_tot);
+        // 1) All-256 equal tie -> MUST pick {255, 254, 253, 252, 251, 250, 249, 248}
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            _ = try turbonax_nax_int8.encodeMoeRouterTopkGatePrefillI8(ctx.dev, &ctx.pipelines, &enc, .{
+                .xq = try viewAt(xq, 0, &.{ m_tot, 2048 }, .int8),
+                .xs = try viewAt(xs, 0, &.{ 8, m_tot }, .float32),
+                .wr_q = wr_q_all,
+                .wr_s = wr_s,
+                .wsg_rot = wsg_rot,
+                .inds = try viewAt(inds_out, 0, &.{m_tot * 8}, .uint32),
+                .scores = try viewAt(scores_out, 0, &.{ m_tot, 8 }, .bfloat16),
+                .sg_logit = try viewAt(sg_out, 0, &.{m_tot}, .bfloat16),
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+            const got = inds_out.hostSlice(u32).?;
+            for (0..mu) |r| {
+                for (0..8) |k| {
+                    const exp: u32 = @intCast(255 - k);
+                    if (got[r * 8 + k] != exp) {
+                        std.debug.print("FAIL ROUTER_TIE_ALL256_I8 M={d} row={d} slot={d}: got={d} expected={d}\n", .{ m_tot, r, k, got[r * 8 + k], exp });
+                        return error.RouterTieBreakMismatch;
+                    }
+                }
+            }
+        }
+        // 2) Rank-8 4-way tie among {5, 100, 200, 250} -> 8th selected expert MUST be 250
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            _ = try turbonax_nax_int8.encodeMoeRouterTopkGatePrefillI8(ctx.dev, &ctx.pipelines, &enc, .{
+                .xq = try viewAt(xq, 0, &.{ m_tot, 2048 }, .int8),
+                .xs = try viewAt(xs, 0, &.{ 8, m_tot }, .float32),
+                .wr_q = wr_q_rank8,
+                .wr_s = wr_s,
+                .wsg_rot = wsg_rot,
+                .inds = try viewAt(inds_out, 0, &.{m_tot * 8}, .uint32),
+                .scores = try viewAt(scores_out, 0, &.{ m_tot, 8 }, .bfloat16),
+                .sg_logit = try viewAt(sg_out, 0, &.{m_tot}, .bfloat16),
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+            const got = inds_out.hostSlice(u32).?;
+            for (0..mu) |r| {
+                if (got[r * 8 + 7] != 250) {
+                    std.debug.print("FAIL ROUTER_TIE_RANK8_I8 M={d} row={d} slot=7: got={d} expected=250\n", .{ m_tot, r, got[r * 8 + 7] });
+                    return error.RouterTieBreakMismatch;
+                }
+            }
+        }
+    }
+
+    // --- Part B: Decode BF16 Router (`encodeMoeRotRouterGate + encodeMoeRouterSoftmax`, M=12) ---
+    const x_dec = try arena.allocTensor(&.{ 12, 2048 }, .bfloat16);
+    const x_rot = try arena.allocTensor(&.{ 12, 2048 }, .bfloat16);
+    const wr_dec = try arena.allocTensor(&.{ 2048, 256 }, .bfloat16);
+    const wsg_dec = try arena.allocTensor(&.{ 2048, 1 }, .bfloat16);
+    const r_log = try arena.allocTensor(&.{ 12, 256 }, .bfloat16);
+    const r_sg_dec = try arena.allocTensor(&.{12}, .bfloat16);
+    const inds_dec = try arena.allocTensor(&.{ 12, 8 }, .uint32);
+    const scores_dec = try arena.allocTensor(&.{ 12, 8 }, .bfloat16);
+    @memset(x_dec.hostSlice(u16).?, 0);
+    for (0..12) |r| @memset(x_dec.hostSlice(u16).?[r * 2048 .. r * 2048 + 32], qs.f32ToBf16(1.0));
+    @memset(wsg_dec.hostSlice(u16).?, qs.f32ToBf16(0.01));
+    @memset(wr_dec.hostSlice(u16).?, 0);
+    for (0..32) |k| {
+        for ([_]usize{ 10, 20, 30, 40, 50, 60, 70 }) |e| wr_dec.hostSlice(u16).?[k * 256 + e] = qs.f32ToBf16(0.5);
+        for ([_]usize{ 5, 100, 200, 250 }) |e| wr_dec.hostSlice(u16).?[k * 256 + e] = qs.f32ToBf16(0.25);
+    }
+    var cb_d = try ctx.beginCommandBuffer(false);
+    defer cb_d.release();
+    var enc_d = try cb_d.beginComputeConcurrent();
+    _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGate(ctx.dev, &ctx.pipelines, &enc_d, .{
+        .x_in = x_dec,
+        .w_r = wr_dec,
+        .w_sg = wsg_dec,
+        .x_rot = x_rot,
+        .r_logits = r_log,
+        .sg_logit = r_sg_dec,
+    });
+    enc_d.memoryBarrierBuffers();
+    _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRouterSoftmax(ctx.dev, &ctx.pipelines, &enc_d, .{
+        .logits = r_log,
+        .inds = inds_dec,
+        .scores = scores_dec,
+    });
+    enc_d.end();
+    _ = try cb_d.commitAndWait();
+    const got_d = inds_dec.hostSlice(u32).?;
+    for (0..12) |r| {
+        if (got_d[r * 8 + 7] != 250) {
+            std.debug.print("FAIL ROUTER_TIE_RANK8_DEC M=12 row={d} slot=7: got={d} expected=250\n", .{ r, got_d[r * 8 + 7] });
+            return error.RouterTieBreakMismatch;
+        }
+    }
 }
 
 fn runRouterI8Check(ctx: *qs.Context, m_tot: i32) !void {
@@ -1006,15 +1512,13 @@ fn runRouterI8Check(ctx: *qs.Context, m_tot: i32) !void {
     enc.end();
     _ = try cb.commitAndWait();
 
-    var ind_mismatch: usize = 0;
-    for (inds_big.hostSlice(u32).?, inds_ref.hostSlice(u32).?) |a, b| {
-        if (a != b) ind_mismatch += 1;
-    }
-    const dsc = maxAbsBf16(scores_big, scores_ref);
-    const dsg = maxAbsBf16(sg_big, sg_ref);
-    var lbl: [96]u8 = undefined;
-    const s = std.fmt.bufPrint(&lbl, "ROUTER_I8 M={d} ind_mis={d} sc={d:.5} sg={d:.5}", .{ m_tot, ind_mismatch, dsc, dsg }) catch "ROUTER_I8";
-    try expectClose(s, @max(dsc, dsg), 0.005, ind_mismatch == 0);
+    // Strict bit-exact 0-ULP checks on `inds`, `scores`, and `sg_logit`.
+    var li: [64]u8 = undefined;
+    var lsc: [64]u8 = undefined;
+    var lsg: [64]u8 = undefined;
+    try expectBitExactU32(std.fmt.bufPrint(&li, "ROUTER_I8_INDS M={d}", .{m_tot}) catch "ROUTER_INDS", inds_big.hostSlice(u32).?, inds_ref.hostSlice(u32).?);
+    try expectBitExactBf16(std.fmt.bufPrint(&lsc, "ROUTER_I8_SCORES M={d}", .{m_tot}) catch "ROUTER_SCORES", scores_big, scores_ref);
+    try expectBitExactBf16(std.fmt.bufPrint(&lsg, "ROUTER_I8_SG M={d}", .{m_tot}) catch "ROUTER_SG", sg_big, sg_ref);
 }
 
 fn fillHotColdInds(dst: []u32, m_tot: usize, seed: u64) void {
@@ -1128,12 +1632,12 @@ fn runSharedStage1Check(ctx: *qs.Context, m_tot: i32) !void {
         row += bm;
     }
 
-    const dq = maxAbsI8(aq_big, aq_ref);
+    // Strict bit-exact 0-ULP checks on both `act_q` (i8) and `act_s` (f32).
     const mu: usize = @intCast(m_tot);
-    const ds = maxAbsF32(as_big.hostSlice(f32).?, as_ref_all[0 .. 2 * mu]);
-    var lbl: [96]u8 = undefined;
-    const s = std.fmt.bufPrint(&lbl, "SHARED_S1 M={d} max_dq={d} ds={d:.6}", .{ m_tot, dq, ds }) catch "SHARED_S1";
-    try expectClose(s, @max(@as(f32, @floatFromInt(dq)), ds), 1e-4, dq == 0);
+    var lq: [64]u8 = undefined;
+    var ls: [64]u8 = undefined;
+    try expectBitExactI8(std.fmt.bufPrint(&lq, "SHARED_S1_Q M={d}", .{m_tot}) catch "SHARED_S1_Q", aq_big, aq_ref);
+    try expectBitExactF32(std.fmt.bufPrint(&ls, "SHARED_S1_S M={d}", .{m_tot}) catch "SHARED_S1_S", as_big.hostSlice(f32).?, as_ref_all[0 .. 2 * mu]);
 }
 
 fn encodeCoopH8Range(
@@ -1413,13 +1917,14 @@ fn runMoeCoopH8Checks(ctx: *qs.Context) !void {
         enc.end();
         _ = try cb.commitAndWait();
 
-        const d = maxAbsBf16(
+        // Strict bit-exact 0-ULP check on HINT8 Coop MoE (256 distinct experts, deterministic DET5).
+        var lbl: [96]u8 = undefined;
+        const s = std.fmt.bufPrint(&lbl, "MOE_COOP_H8 M={d} vs tiled32 (256 distinct experts)", .{m_tot}) catch "MOE_COOP_H8";
+        try expectBitExactBf16(
+            s,
             try viewAt(out_big, 0, &.{ m_tot, 2048 }, .bfloat16),
             try viewAt(out_ref, 0, &.{ m_tot, 2048 }, .bfloat16),
         );
-        var lbl: [96]u8 = undefined;
-        const s = std.fmt.bufPrint(&lbl, "MOE_COOP_H8 M={d} vs tiled32 (256 distinct experts)", .{m_tot}) catch "MOE_COOP_H8";
-        try expectClose(s, d, 0.005, true);
     }
 }
 
@@ -1705,17 +2210,61 @@ fn runMoeHybridH4lChecks(ctx: *qs.Context) !void {
         enc.end();
         _ = try cb.commitAndWait();
 
-        const d32 = maxAbsBf16(
-            try viewAt(out_big, 0, &.{ m_tot, 2048 }, .bfloat16),
-            try viewAt(out_ref32, 0, &.{ m_tot, 2048 }, .bfloat16),
-        );
-        const d16 = maxAbsBf16(
-            try viewAt(out_big, 0, &.{ m_tot, 2048 }, .bfloat16),
-            try viewAt(out_ref16, 0, &.{ m_tot, 2048 }, .bfloat16),
-        );
+        // Derived relative bound for HINT4L Hybrid vs tiled M=32 Hybrid and M=13..16 Grouped:
+        // Hot tiles (>=4 tokens/expert) use 4-row NAX accumulation order vs per-row Cold/Grouped
+        // accumulation before BF16 cast -> <= 3 BF16 ULPs of peak output magnitude.
+        const out_big_v = try viewAt(out_big, 0, &.{ m_tot, 2048 }, .bfloat16);
+        const out_ref32_v = try viewAt(out_ref32, 0, &.{ m_tot, 2048 }, .bfloat16);
+        const out_ref16_v = try viewAt(out_ref16, 0, &.{ m_tot, 2048 }, .bfloat16);
+        const d32 = maxAbsBf16(out_big_v, out_ref32_v);
+        const d16 = maxAbsBf16(out_big_v, out_ref16_v);
+        const mag = @max(maxMagBf16(out_ref32_v), 1e-3);
+        const bound = 3.0 * BF16_ULP * mag;
         var lbl: [112]u8 = undefined;
-        const s = std.fmt.bufPrint(&lbl, "MOE_HYBRID_H4L M={d} (vs32={d:.5} vs16grp={d:.5}, 256 distinct)", .{ m_tot, d32, d16 }) catch "MOE_HYBRID_H4L";
-        try expectClose(s, @max(d32, d16), 0.02, true);
+        const s = std.fmt.bufPrint(&lbl, "MOE_HYBRID_H4L M={d} (vs32={d:.5} vs16grp={d:.5} mag={d:.3})", .{ m_tot, d32, d16, mag }) catch "MOE_HYBRID_H4L";
+        try expectClose(s, @max(d32, d16), bound, true);
+
+        // Inline defect-rejection proof (once, on M=82):
+        // Permuting expert index 0 -> 1 on a single hot slot must exceed bound by >10x.
+        if (m_tot == 82) {
+            const inds_bug = try arena.allocTensor(&.{82 * 8}, .uint32);
+            @memcpy(inds_bug.hostSlice(u32).?, inds_all.hostSlice(u32).?[0 .. 82 * 8]);
+            for (0..82) |t| inds_bug.hostSlice(u32).?[t * 8] = 1; // corrupt hot expert 0 -> 1
+            const out_bug = try arena.allocTensor(&.{ 82, 2048 }, .bfloat16);
+            var cb_b = try ctx.beginCommandBuffer(false);
+            defer cb_b.release();
+            var enc_b = try cb_b.beginComputeConcurrent();
+            try encodeHybridH4lRange(
+                ctx,
+                &enc_b,
+                82,
+                try viewAt(x_rot_all, 0, &.{ 82, 2048 }, .bfloat16),
+                inds_bug,
+                try viewAt(scores_all, 0, &.{ 82, 8 }, .bfloat16),
+                try viewAt(sg_all, 0, &.{82}, .bfloat16),
+                try viewAt(sh_down_all, 0, &.{ 82, 2048 }, .bfloat16),
+                gu_w,
+                gu_m,
+                gu_s_enb,
+                dn_w,
+                dn_m,
+                dn_s_enb,
+                out_bug,
+                hyb_ae_buf,
+                hyb_eo_buf,
+                hyb_na,
+                hyb_sp_buf,
+                hyb_ip_buf,
+                hyb_ht_buf,
+                hyb_hm,
+                y1_buf,
+                mid_buf,
+                y2_buf,
+            );
+            enc_b.end();
+            _ = try cb_b.commitAndWait();
+            try expectDefectRejected("MOE_HYBRID_wrong_hot_expert", maxAbsBf16(out_bug, out_ref32_v), bound, 10.0);
+        }
     }
 }
 
@@ -1885,12 +2434,26 @@ const ModelSuiteOpts = struct {
     has_ple: bool,
     ple_idx: u32,
     is_hint4l: bool,
+    ref_chunk: usize = 32,
     chunks_82: []const usize,
     chunks_128: []const usize,
     test_p160_c80: bool = false,
-    tol_same_regime: f32,
-    tol_cross_regime: f32,
+    test_boundary_defect: bool = false,
 };
+
+fn derivedModelBound(n_layers: u32, ref_mag: f32, same_regime: bool) f32 {
+    // Derived relative random-walk rounding bound across `L` stacked layers of peak magnitude `ref_mag`:
+    //   - Same quant regime (c in {16, 64} vs ref=32): per-layer BF16 intermediate + summation-order
+    //     noise accumulates as O(sqrt(L)) -> 5 * sqrt(L) * BF16_ULP * ref_mag (~7.8% at L=4, ~11.0% at L=8).
+    //   - Cross-regime (c in {1, 12} W8A16 vs W8A8; c in {80, 82, 128} HC Prefill INT8 bottleneck
+    //     vs FP32 HC): adds INT8 step `U_I8 = 1/127` -> sqrt(L) * (4 * BF16_ULP + 3.5 * U_I8) * ref_mag.
+    const sqrt_l: f32 = @sqrt(@as(f32, @floatFromInt(n_layers)));
+    const mag = @max(ref_mag, 0.25);
+    return if (same_regime)
+        sqrt_l * (5.0 * BF16_ULP) * mag
+    else
+        sqrt_l * (4.0 * BF16_ULP + 3.5 * U_I8) * mag;
+}
 
 fn runModelSuite(comptime label_prefix: []const u8, opts: ModelSuiteOpts) !void {
     const n_layers = opts.n_layers;
@@ -2263,70 +2826,137 @@ fn runModelSuite(comptime label_prefix: []const u8, opts: ModelSuiteOpts) !void 
 
     var first_err: ?anyerror = null;
 
-    // 1) P=82 direct chunked prefill vs chunk=32
-    try runPromptChunked(&ctx, &sc_arena, &weights, cfg, ple_nh_opt, &slot_b, prompt82, 32, false, ref_logits);
+    // 1) P=82 direct chunked prefill vs ref_chunk=32 (including ref_chunk==ref_chunk 0-ULP repeatability!)
+    try runPromptChunked(&ctx, &sc_arena, &weights, cfg, ple_nh_opt, &slot_b, prompt82, opts.ref_chunk, false, ref_logits);
     const ref82_top = argmaxSlice(ref_logits);
     const ref82_mag = maxAbsSlice(ref_logits);
     for (opts.chunks_82) |csz| {
         try runPromptChunked(&ctx, &sc_arena, &weights, cfg, ple_nh_opt, &slot_b, prompt82, csz, false, cur_logits);
         const cur_top = argmaxSlice(cur_logits);
-        const tol = if (csz == 16 or csz == 64) opts.tol_same_regime else opts.tol_cross_regime;
-        var lbl: [112]u8 = undefined;
-        const s = std.fmt.bufPrint(&lbl, "{s} P=82 dir c={d} vs 32 (mag={d:.2})", .{ label_prefix, csz, ref82_mag }) catch label_prefix;
-        expectClose(s, maxAbsF32(ref_logits, cur_logits), tol, ref82_top.idx == cur_top.idx) catch |e| {
-            if (first_err == null) first_err = e;
-        };
+        const diff = maxAbsF32(ref_logits, cur_logits);
+        if (csz == opts.ref_chunk) {
+            std.debug.print("model[{s} P=82 dir c={d} vs {d}]: max_abs={d:.6} ref_mag={d:.4} bound=0.000000(bit-exact) top_match={}\n", .{ label_prefix, csz, opts.ref_chunk, diff, ref82_mag, ref82_top.idx == cur_top.idx });
+            expectBitExactF32(label_prefix ++ "_P82_dir_repeat", cur_logits, ref_logits) catch |e| {
+                if (first_err == null) first_err = e;
+            };
+        } else {
+            const tol = derivedModelBound(n_layers, ref82_mag, csz == 16 or csz == 64);
+            std.debug.print("model[{s} P=82 dir c={d} vs {d}]: max_abs={d:.6} ref_mag={d:.4} bound={d:.6} top_match={}\n", .{ label_prefix, csz, opts.ref_chunk, diff, ref82_mag, tol, ref82_top.idx == cur_top.idx });
+            var lbl: [112]u8 = undefined;
+            const s = std.fmt.bufPrint(&lbl, "{s} P=82 dir c={d} vs {d} (mag={d:.2})", .{ label_prefix, csz, opts.ref_chunk, ref82_mag }) catch label_prefix;
+            expectClose(s, diff, tol, ref82_top.idx == cur_top.idx) catch |e| {
+                if (first_err == null) first_err = e;
+            };
+        }
     }
 
     // 2) P=82 tail_decode_one (Phase 1A 81 tokens + Phase 1B m=1 decode, exact MetalExecutor path!)
-    try runPromptChunked(&ctx, &sc_arena, &weights, cfg, ple_nh_opt, &slot_b, prompt82, 32, true, ref_logits);
+    try runPromptChunked(&ctx, &sc_arena, &weights, cfg, ple_nh_opt, &slot_b, prompt82, opts.ref_chunk, true, ref_logits);
     const ref82t_top = argmaxSlice(ref_logits);
     const ref82t_mag = maxAbsSlice(ref_logits);
     for (opts.chunks_82) |csz| {
         try runPromptChunked(&ctx, &sc_arena, &weights, cfg, ple_nh_opt, &slot_b, prompt82, csz, true, cur_logits);
         const cur_top = argmaxSlice(cur_logits);
-        const tol = if (csz == 16 or csz == 64) opts.tol_same_regime else opts.tol_cross_regime;
-        var lbl: [112]u8 = undefined;
-        const s = std.fmt.bufPrint(&lbl, "{s} P=82 t1  c={d} vs 32 (mag={d:.2})", .{ label_prefix, csz, ref82t_mag }) catch label_prefix;
-        expectClose(s, maxAbsF32(ref_logits, cur_logits), tol, ref82t_top.idx == cur_top.idx) catch |e| {
-            if (first_err == null) first_err = e;
-        };
+        const diff = maxAbsF32(ref_logits, cur_logits);
+        if (csz == opts.ref_chunk) {
+            std.debug.print("model[{s} P=82 t1  c={d} vs {d}]: max_abs={d:.6} ref_mag={d:.4} bound=0.000000(bit-exact) top_match={}\n", .{ label_prefix, csz, opts.ref_chunk, diff, ref82t_mag, ref82t_top.idx == cur_top.idx });
+            expectBitExactF32(label_prefix ++ "_P82_t1_repeat", cur_logits, ref_logits) catch |e| {
+                if (first_err == null) first_err = e;
+            };
+        } else {
+            const tol = derivedModelBound(n_layers, ref82t_mag, csz == 16 or csz == 64);
+            std.debug.print("model[{s} P=82 t1  c={d} vs {d}]: max_abs={d:.6} ref_mag={d:.4} bound={d:.6} top_match={}\n", .{ label_prefix, csz, opts.ref_chunk, diff, ref82t_mag, tol, ref82t_top.idx == cur_top.idx });
+            var lbl: [112]u8 = undefined;
+            const s = std.fmt.bufPrint(&lbl, "{s} P=82 t1  c={d} vs {d} (mag={d:.2})", .{ label_prefix, csz, opts.ref_chunk, ref82t_mag }) catch label_prefix;
+            expectClose(s, diff, tol, ref82t_top.idx == cur_top.idx) catch |e| {
+                if (first_err == null) first_err = e;
+            };
+        }
     }
 
-    // 3) P=128 tail_decode_one vs chunk=32
-    try runPromptChunked(&ctx, &sc_arena, &weights, cfg, ple_nh_opt, &slot_b, prompt128, 32, true, ref_logits);
+    // 3) P=128 tail_decode_one vs ref_chunk=32
+    try runPromptChunked(&ctx, &sc_arena, &weights, cfg, ple_nh_opt, &slot_b, prompt128, opts.ref_chunk, true, ref_logits);
     const ref128t_top = argmaxSlice(ref_logits);
     const ref128t_mag = maxAbsSlice(ref_logits);
     for (opts.chunks_128) |csz| {
         try runPromptChunked(&ctx, &sc_arena, &weights, cfg, ple_nh_opt, &slot_b, prompt128, csz, true, cur_logits);
         const cur_top = argmaxSlice(cur_logits);
-        const tol = if (csz == 64) opts.tol_same_regime else opts.tol_cross_regime;
-        var lbl: [112]u8 = undefined;
-        const s = std.fmt.bufPrint(&lbl, "{s} P=128 t1 c={d} vs 32 (mag={d:.2})", .{ label_prefix, csz, ref128t_mag }) catch label_prefix;
-        expectClose(s, maxAbsF32(ref_logits, cur_logits), tol, ref128t_top.idx == cur_top.idx) catch |e| {
-            if (first_err == null) first_err = e;
-        };
+        const diff = maxAbsF32(ref_logits, cur_logits);
+        if (csz == opts.ref_chunk) {
+            std.debug.print("model[{s} P=128 t1 c={d} vs {d}]: max_abs={d:.6} ref_mag={d:.4} bound=0.000000(bit-exact) top_match={}\n", .{ label_prefix, csz, opts.ref_chunk, diff, ref128t_mag, ref128t_top.idx == cur_top.idx });
+            expectBitExactF32(label_prefix ++ "_P128_t1_repeat", cur_logits, ref_logits) catch |e| {
+                if (first_err == null) first_err = e;
+            };
+        } else {
+            const tol = derivedModelBound(n_layers, ref128t_mag, csz == 64);
+            std.debug.print("model[{s} P=128 t1 c={d} vs {d}]: max_abs={d:.6} ref_mag={d:.4} bound={d:.6} top_match={}\n", .{ label_prefix, csz, opts.ref_chunk, diff, ref128t_mag, tol, ref128t_top.idx == cur_top.idx });
+            var lbl: [112]u8 = undefined;
+            const s = std.fmt.bufPrint(&lbl, "{s} P=128 t1 c={d} vs {d} (mag={d:.2})", .{ label_prefix, csz, opts.ref_chunk, ref128t_mag }) catch label_prefix;
+            expectClose(s, diff, tol, ref128t_top.idx == cur_top.idx) catch |e| {
+                if (first_err == null) first_err = e;
+            };
+        }
     }
 
-    // 4) Optional P=160 c=80 vs c=32 (exercises chunk 2 with `has_prev == true` AND `M = 80 > 64`:
+    // 4) Optional P=160 c=80 vs ref_chunk=32 (exercises chunk 2 with `has_prev == true` AND `M = 80 > 64`:
     //    GDN WY with non-null `state_in` & partial tail + generic PLE fallback for `has_prev && M > 64`!)
     if (opts.test_p160_c80) {
-        try runPromptChunked(&ctx, &sc_arena, &weights, cfg, ple_nh_opt, &slot_b, &prompt160, 32, true, ref_logits);
+        try runPromptChunked(&ctx, &sc_arena, &weights, cfg, ple_nh_opt, &slot_b, &prompt160, opts.ref_chunk, true, ref_logits);
         const ref160_top = argmaxSlice(ref_logits);
         const ref160_mag = maxAbsSlice(ref_logits);
         try runPromptChunked(&ctx, &sc_arena, &weights, cfg, ple_nh_opt, &slot_b, &prompt160, 80, true, cur_logits);
         const cur160_top = argmaxSlice(cur_logits);
+        const diff160 = maxAbsF32(ref_logits, cur_logits);
+        const tol160 = derivedModelBound(n_layers, ref160_mag, false);
+        std.debug.print("model[{s} P=160 t1 c=80 vs {d}]: max_abs={d:.6} ref_mag={d:.4} bound={d:.6} top_match={}\n", .{ label_prefix, opts.ref_chunk, diff160, ref160_mag, tol160, ref160_top.idx == cur160_top.idx });
         var lbl: [112]u8 = undefined;
-        const s = std.fmt.bufPrint(&lbl, "{s} P=160 t1 c=80 vs 32 (mag={d:.2})", .{ label_prefix, ref160_mag }) catch label_prefix;
-        expectClose(s, maxAbsF32(ref_logits, cur_logits), opts.tol_cross_regime, ref160_top.idx == cur160_top.idx) catch |e| {
+        const s = std.fmt.bufPrint(&lbl, "{s} P=160 t1 c=80 vs {d} (mag={d:.2})", .{ label_prefix, opts.ref_chunk, ref160_mag }) catch label_prefix;
+        expectClose(s, diff160, tol160, ref160_top.idx == cur160_top.idx) catch |e| {
             if (first_err == null) first_err = e;
         };
+    }
+
+    // 5) Optional model-level chunk-boundary defect-rejection proof:
+    //    Resetting slot state between chunk 0 (`tokens[0..64]`) and chunk 1 (`tokens[64..82]`)
+    //    simulates a chunk-64 state-drop bug and MUST exceed the model bound by >2x.
+    if (opts.test_boundary_defect) {
+        try runPromptChunked(&ctx, &sc_arena, &weights, cfg, ple_nh_opt, &slot_b, prompt82, opts.ref_chunk, false, ref_logits);
+        const ref_mag_d = maxAbsSlice(ref_logits);
+        const bound_same = derivedModelBound(n_layers, ref_mag_d, true);
+        var slot_bug = slot_b.reset();
+        var tel_b: qwen4.call_telemetry.CallTelemetry = .{};
+        try sc_arena.reset();
+        _ = try qwen4.routes.forward_dataflow.executeForwardStep(&ctx, &sc_arena, &weights, cfg, .hint8, .prefill, prompt82[0..64], &slot_bug, false, null, ple_nh_opt, &tel_b);
+        // Intentional defect: drop recurrent/KV/PLE state at the chunk-64 boundary!
+        slot_bug = slot_b.reset();
+        try sc_arena.reset();
+        _ = try qwen4.routes.forward_dataflow.executeForwardStep(&ctx, &sc_arena, &weights, cfg, .hint8, .prefill, prompt82[64..82], &slot_bug, true, null, ple_nh_opt, &tel_b);
+        @memcpy(cur_logits, slot_bug.logits_f32.hostSlice(f32).?[0..vocab]);
+        try expectDefectRejected(label_prefix ++ "_drop_state_at_c64", maxAbsF32(ref_logits, cur_logits), bound_same, 2.0);
     }
 
     if (first_err) |e| return e;
 }
 
-test "issue1 kernels: GDN WY, GDN NGQ, PLE V2, Router I8, DenseFold, HC Prefill, FullAttn SDPA" {
+test "issue1 regression (#32): QuantB256 .auto K=512 stays .generic and bit-exact across M=64,81,82,128" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    try runQuantB256AutoK512Check(&ctx);
+}
+
+test "issue1 regression (#28): Router tie-break gives equal scores to highest expert index (stock MLX 0.33.0)" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    try runRouterTieBreakCheck(&ctx);
+}
+
+test "issue1 kernels: GDN WY/NGQ, PLE V2, Router I8, DenseFold, HC, FullAttn (0-ULP + derived bounds + defect proofs)" {
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
@@ -2399,47 +3029,47 @@ test "issue1 kernels: Shared S1, HINT8 Coop MoE, HINT4L Hybrid MoE (256 distinct
     try runMoeHybridH4lChecks(&ctx);
 }
 
-test "issue1 model: 4L HINT8 35B-geom P=82 (chunks 1,12,16,32,64,82), P=128 (32,64,128), P=160 (80)" {
+test "issue1 model: 4L HINT8 35B-geom P=82 (1,12,16,32,64,82 vs 32), P=128 (32,64,128 vs 32), P=160 (80 vs 32)" {
     try runModelSuite("4L_HINT8", .{
         .n_layers = 4,
         .full_interval = 4,
         .has_ple = true,
         .ple_idx = 2,
         .is_hint4l = false,
-        .chunks_82 = &.{ 1, 12, 16, 64, 82 },
-        .chunks_128 = &.{ 64, 128 },
+        .ref_chunk = 32,
+        .chunks_82 = &.{ 1, 12, 16, 32, 64, 82 },
+        .chunks_128 = &.{ 32, 64, 128 },
         .test_p160_c80 = true,
-        .tol_same_regime = 0.18,
-        .tol_cross_regime = 0.30,
+        .test_boundary_defect = true,
     });
 }
 
-test "issue1 model: 4L HINT4L 35B-geom P=82 (chunks 1,12,16,32,64,82), P=128 (32,64,128), P=160 (80)" {
+test "issue1 model: 4L HINT4L 35B-geom P=82 (1,12,16,32,64,82 vs 32), P=128 (32,64,128 vs 32), P=160 (80 vs 32)" {
     try runModelSuite("4L_HINT4L", .{
         .n_layers = 4,
         .full_interval = 4,
         .has_ple = true,
         .ple_idx = 2,
         .is_hint4l = true,
-        .chunks_82 = &.{ 1, 12, 16, 64, 82 },
-        .chunks_128 = &.{ 64, 128 },
+        .ref_chunk = 32,
+        .chunks_82 = &.{ 1, 12, 16, 32, 64, 82 },
+        .chunks_128 = &.{ 32, 64, 128 },
         .test_p160_c80 = true,
-        .tol_same_regime = 0.18,
-        .tol_cross_regime = 0.30,
+        .test_boundary_defect = false,
     });
 }
 
-test "issue1 model: 8L HINT8 2-CB flush (L3 async flush at M>=64) P=82 & P=128" {
+test "issue1 model: 8L HINT8 2-CB flush P=82 (16,32,64,82 vs 32) & P=128 (32,64,128 vs 32)" {
     try runModelSuite("8L_HINT8_2CB", .{
         .n_layers = 8,
         .full_interval = 4,
         .has_ple = true,
         .ple_idx = 2,
         .is_hint4l = false,
-        .chunks_82 = &.{ 16, 64, 82 },
-        .chunks_128 = &.{ 64, 128 },
+        .ref_chunk = 32,
+        .chunks_82 = &.{ 16, 32, 64, 82 },
+        .chunks_128 = &.{ 32, 64, 128 },
         .test_p160_c80 = false,
-        .tol_same_regime = 0.25,
-        .tol_cross_regime = 0.35,
+        .test_boundary_defect = false,
     });
 }
