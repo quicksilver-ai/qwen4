@@ -843,8 +843,6 @@ test "row invariance: read-only branching-tree verify keeps slot_state.ple_conv_
         tree.tokens[0..tree.len],
         null,
         &tree,
-        null,
-        null,
         &slot,
         true,
         null,
