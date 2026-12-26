@@ -7,6 +7,8 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const qwen4 = @import("qwen4");
+const turbonax_nax_int8 = @import("turbonax_nax_int8");
+const turbonax_qsa = @import("turbonax_qsa");
 const turbonax_quant = @import("turbonax_quant");
 
 const fd = qwen4.routes.forward_dataflow;
@@ -451,6 +453,8 @@ fn runAll(kind: Experts) !void {
             var st = work.state(&pristine, v.pos, v.ple, false);
             for (tokens, &alone) |t, *o| try Run.plain(&ctx, &sc, &weights, cfg, &st, nh_opt, t, o);
         }
+        // Compared by hand between two versions of the engine: a change here moves plain decode itself.
+        std.debug.print("[step row invariance] {s} {s}, plain decode hash {x}\n", .{ @tagName(kind), v.name, std.hash.Wyhash.hash(0, std.mem.asBytes(&alone)) });
         for (2..tokens.len + 1) |n| {
             const tree = try qwen4.spec_tree.SpecTree.fromNodes(tokens[0..n], chain[0..n]);
             var st = work.state(&pristine, v.pos, v.ple, true);
@@ -505,4 +509,217 @@ test "step row invariance: verify step against plain decode, HINT8 experts" {
 
 test "step row invariance: verify step against plain decode, HINT4L experts" {
     try runAll(.hint4l);
+}
+
+const h4l = turbonax_nax_int8.hint4l_moe_decode;
+
+/// The HINT4L experts of 8 rows, `slice` rows per launch, with decode's kernels or with the exact ones.
+const ExpertRun = struct {
+    moe: mw.MoeTensorBlock,
+    x_rot: qs.Tensor,
+    inds: qs.Tensor,
+    scores: qs.Tensor,
+    gate: qs.Tensor,
+    y: qs.Tensor,
+    act: qs.Tensor,
+    out: qs.Tensor,
+
+    fn run(self: ExpertRun, ctx: *qs.Context, slice: usize, exact: bool, dst: []u16) !void {
+        const e = self.moe.experts.hint4l;
+        const sgu = self.moe.shared_gate_up.?.hint8;
+        const sdn = self.moe.shared_down.hint8;
+        var r0: usize = 0;
+        while (r0 < 8) {
+            const rows = @min(slice, 8 - r0);
+            const m: i32 = @intCast(rows);
+            const y = try view(self.y, 0, &.{ m * 9, 1024 }, .bfloat16);
+            const act = try view(self.act, 0, &.{ m * 9, 512 }, .bfloat16);
+            const inds = try view(self.inds, r0 * 8 * 4, &.{m * 8}, .uint32);
+            const s1: h4l.Hint4lDecodeS1Spec = .{
+                .x_rot = try view(self.x_rot, r0 * 2048 * 2, &.{ m, 2048 }, .bfloat16),
+                .w = e.gu_w,
+                .ms = e.gu_m,
+                .ws = e.gu_s_enb.?,
+                .inds = inds,
+                .w_sgu = sgu.w_q,
+                .ws_sgu = sgu.w_s,
+                .y = y,
+            };
+            const s2: h4l.Hint4lDecodeS2Spec = .{
+                .act_rot = act,
+                .w_dn = e.dn_w,
+                .ms_dn = e.dn_m,
+                .ws_dn = e.dn_s_enb.?,
+                .inds = inds,
+                .scores = try view(self.scores, r0 * 8 * 2, &.{m * 8}, .bfloat16),
+                .w_sdn = sdn.w_q,
+                .ws_sdn = sdn.w_s,
+                .gate = try view(self.gate, r0 * 2, &.{m}, .bfloat16),
+                .out = try view(self.out, r0 * 2048 * 2, &.{ m, 2048 }, .bfloat16),
+            };
+            var s = try qwen4.routes.gpu_step.StepScope.begin(ctx, null);
+            errdefer s.abort();
+            if (exact) {
+                _ = try h4l.encodeHint4lMoeDecodeS1Exact(ctx.dev, &ctx.pipelines, &s.enc, s1);
+            } else {
+                _ = try h4l.encodeHint4lMoeDecodeS1SharedFast(ctx.dev, &ctx.pipelines, &s.enc, s1);
+            }
+            s.enc.memoryBarrierBuffers();
+            _ = try turbonax_nax_int8.swiglu_rot.encodeSwigluRot(ctx.dev, &ctx.pipelines, &s.enc, .{ .y1 = y, .act_rot = act });
+            s.enc.memoryBarrierBuffers();
+            if (exact) {
+                _ = try h4l.encodeHint4lMoeDecodeS2Exact(ctx.dev, &ctx.pipelines, &s.enc, s2);
+            } else {
+                _ = try h4l.encodeHint4lMoeDecodeS2WsumInlineShared(ctx.dev, &ctx.pipelines, &s.enc, s2);
+            }
+            _ = try s.commitAndWait();
+            r0 += rows;
+        }
+        @memcpy(dst, self.out.hostSlice(u16).?);
+    }
+};
+
+test "HINT4L experts: decode's kernels in slices of 3 rows, and the exact kernels, against 1 row" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    try qwen4.metal_executor.registerServedMetallib(ctx.dev);
+    var arena = try ctx.createArena(700 * 1024 * 1024);
+    defer arena.deinit();
+    var prng = std.Random.DefaultPrng.init(0x84_2000);
+    const m: Model = .{ .a = &arena, .r = prng.random() };
+
+    const inds = try arena.allocTensor(&.{64}, .uint32);
+    for (inds.hostSlice(u32).?, 0..) |*v, i| v.* = @intCast((i % 8) * 32 + m.r.uintLessThan(usize, 32));
+    const t: ExpertRun = .{
+        .moe = try m.moe(&ctx, .hint4l),
+        .x_rot = try m.bf16(&.{ 8, 2048 }, 0, 4),
+        .inds = inds,
+        .scores = try m.bf16(&.{64}, 0.125, 0.1),
+        .gate = try m.bf16(&.{8}, 0, 2),
+        .y = try arena.allocTensor(&.{ 27, 1024 }, .bfloat16),
+        .act = try arena.allocTensor(&.{ 27, 512 }, .bfloat16),
+        .out = try arena.allocTensor(&.{ 8, 2048 }, .bfloat16),
+    };
+    const Case = struct { name: []const u8, slice: usize, exact: bool };
+    const cases = [_]Case{
+        .{ .name = "decode kernels, 3 + 3 + 2 rows", .slice = 3, .exact = false },
+        .{ .name = "decode kernels, 2 + 2 + 2 + 2 rows", .slice = 2, .exact = false },
+        .{ .name = "exact kernels, 1 row", .slice = 1, .exact = true },
+        .{ .name = "exact kernels, 3 + 3 + 2 rows", .slice = 3, .exact = true },
+    };
+    const want = try alloc.alloc(u16, 8 * 2048);
+    defer alloc.free(want);
+    const got = try alloc.alloc(u16, 8 * 2048);
+    defer alloc.free(got);
+    try t.run(&ctx, 1, false, want);
+    var slices_bad: usize = 0;
+    for (cases) |c| {
+        try t.run(&ctx, c.slice, c.exact, got);
+        var n: Count = .{};
+        for (want, got, 0..) |a, b, i| {
+            try std.testing.expect(std.math.isFinite(qs.bf16ToF32(a)));
+            if (a == b) continue;
+            n.bad += 1;
+            n.rows |= @as(u8, 1) << @intCast(i / 2048);
+            n.max_abs = @max(n.max_abs, @abs(qs.bf16ToF32(a) - qs.bf16ToF32(b)));
+        }
+        std.debug.print("[HINT4L experts] {s} against decode's 1 row: {d} of {d} values differ, largest {d}, rows {b:0>8}\n", .{ c.name, n.bad, want.len, n.max_abs, n.rows });
+        if (!c.exact) slices_bad += n.bad;
+    }
+    try std.testing.expectEqual(@as(usize, 0), slices_bad);
+}
+
+test "sparse attention partials: 200 runs of the same input give the same bits" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    try qwen4.metal_executor.registerServedMetallib(ctx.dev);
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+    var prng = std.Random.DefaultPrng.init(0x84_3000);
+    const m: Model = .{ .a = &arena, .r = prng.random() };
+
+    const P0 = 4096;
+    const NB = P0 / 4;
+    const hk = try m.bf16(&.{ 1, 2, P0, 256 }, 0, 0.3);
+    const hv = try m.bf16(&.{ 1, 2, P0, 256 }, 0, 0.3);
+    const ancb = try arena.allocTensor(&.{8}, .uint32);
+    @memset(ancb.hostSlice(u32).?, 0);
+
+    var failed = false;
+    for ([_]u32{ 7, 8 }) |rows| {
+        const n: i32 = @intCast(rows);
+        const q = try m.bf16(&.{ 1, 16, n, 256 }, 0, 2);
+        const nk = try m.bf16(&.{ 1, 2, n, 256 }, 0, 0.3);
+        const nv = try m.bf16(&.{ 1, 2, n, 256 }, 0, 0.3);
+        // Every row selects its own 512 of the 1024 blocks, in ascending order.
+        const blocks = try arena.allocTensor(&.{ 1, n, 512 }, .int32);
+        const ids = blocks.hostSlice(i32).?;
+        for (0..rows) |r| {
+            var k: usize = 0;
+            for (0..NB) |b| {
+                if (m.r.uintLessThan(usize, NB - b) >= 512 - k) continue;
+                ids[r * 512 + k] = @intCast(b);
+                k += 1;
+            }
+        }
+        const ns: i32 = @intCast(try turbonax_qsa.planTreeDecSoloSplits(P0, rows, rows, 512, 4, 0));
+        const plan = try turbonax_qsa.QsaDecodeTreeSplitPlan.init(P0, rows, rows, NB, false, 512, 4);
+        const ns_tree: i32 = @intCast(plan.n_splits);
+        for ([_]bool{ false, true }) |tree_kernel| {
+            const pacc = try arena.allocTensor(if (tree_kernel) &.{ n, 16, ns_tree, 256 } else &.{ 16, n, ns, 256 }, .float32);
+            const pml = try arena.allocTensor(if (tree_kernel) &.{ n, 16, ns_tree, 2 } else &.{ 16, n, ns, 2 }, .float32);
+            var first: ?[]u8 = null;
+            defer if (first) |f| alloc.free(f);
+            var changed: usize = 0;
+            for (0..200) |_| {
+                var s = try qwen4.routes.gpu_step.StepScope.begin(&ctx, null);
+                errdefer s.abort();
+                if (tree_kernel) {
+                    _ = try turbonax_qsa.encodeDecodePartsTree(ctx.dev, &ctx.pipelines, &s.enc, .{
+                        .q = q,
+                        .k = hk,
+                        .v = hv,
+                        .nk = nk,
+                        .nv = nv,
+                        .blocks = blocks,
+                        .ancb = ancb,
+                        .pacc = pacc,
+                        .pml = pml,
+                        .scale = 1.0 / 16.0,
+                        .plan = plan,
+                    });
+                } else {
+                    _ = try turbonax_qsa.encodeTreeDecSoloMultiq(ctx.dev, &ctx.pipelines, &s.enc, .{
+                        .qb = q,
+                        .nkb = nk,
+                        .nvb = nv,
+                        .blkb = blocks,
+                        .ancb = ancb,
+                        .hk0 = hk,
+                        .hv0 = hv,
+                        .pacc = pacc,
+                        .pml = pml,
+                        .scale = 1.0 / 16.0,
+                        .m_chunk = rows,
+                        .q_len = rows,
+                        .p0 = P0,
+                        .nk_len = rows,
+                        .kb = 512,
+                    });
+                }
+                _ = try s.commitAndWait();
+                const now = std.mem.sliceAsBytes(pacc.hostSlice(f32).?);
+                if (first) |f| {
+                    if (!std.mem.eql(u8, f, now)) changed += 1;
+                } else first = try alloc.dupe(u8, now);
+            }
+            std.debug.print("[sparse partials] {s}, {d} rows: {d} of 199 repeats give other bits\n", .{ if (tree_kernel) "encodeDecodePartsTree" else "encodeTreeDecSoloMultiq", rows, changed });
+            if (changed > 0) failed = true;
+        }
+    }
+    try std.testing.expect(!failed);
 }
