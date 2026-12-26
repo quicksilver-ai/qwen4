@@ -68,11 +68,13 @@ pub fn build(b: *std.Build) void {
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/engine_abi.zig"), "engine_abi.zig");
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/model_vtable.zig"), "model_vtable.zig");
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/logits_dump.zig"), "logits_dump.zig");
+    _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/options_schema.zig"), "options_schema.zig");
     const abi_root = abi_wf.add(
         "abi_root.zig",
         \\pub const engine_abi = @import("engine_abi.zig");
         \\pub const model_vtable = @import("model_vtable.zig");
         \\pub const logits_dump = @import("logits_dump.zig");
+        \\pub const options_schema = @import("options_schema.zig");
         \\
     );
     const quickengine_abi_mod = b.createModule(.{
@@ -562,6 +564,34 @@ pub fn build(b: *std.Build) void {
     gpu_step.dependOn(&run_row_invariance.step);
     b.step("gpu-row-invariance", "One row alone against the same row in a verify step + branching-tree PLE slot state immutability").dependOn(&run_row_invariance.step);
 
+    // Issue #1: chunk-size invariance across 1, 12, 16, 32, 64, 82, 128 on full-geometry HINT4L/HINT8.
+    const issue1_chunk_test = b.addTest(.{
+        .name = "qwen4-gpu-issue1-chunk-parity-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_issue1_chunk_parity_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "turbonax_quant", .module = turbonax_quant_mod },
+                .{ .name = "turbonax_gdn", .module = turbonax_gdn_mod },
+                .{ .name = "turbonax_hc", .module = turbonax_hc_mod },
+                .{ .name = "turbonax_qsa", .module = turbonax_qsa_mod },
+                .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
+                .{ .name = "qwen4_model", .module = qwen4_model_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_issue1_chunk = b.addRunArtifact(issue1_chunk_test);
+    run_issue1_chunk.setCwd(b.path("."));
+    gpu_step.dependOn(&run_issue1_chunk.step);
+    const gpu_issue1_parity_step = b.step("gpu-issue1-parity", "Run Issue #1 chunk-size invariance GPU parity test");
+    gpu_issue1_parity_step.dependOn(&run_issue1_chunk.step);
+    const gpu_issue1_compile_step = b.step("gpu-issue1-compile", "Compile-check Issue #1 chunk-size invariance GPU test");
+    gpu_issue1_compile_step.dependOn(&b.addInstallArtifact(issue1_chunk_test, .{}).step);
+
     // Issue #51: Q2 LM-head x_rot_f16/Pass-1 check + encodeMoeM1 generic .hint8 and .bf16 branches.
     const issue51_coverage_test = b.addTest(.{
         .name = "qwen4-gpu-issue51-coverage-test",
@@ -606,6 +636,25 @@ pub fn build(b: *std.Build) void {
     gpu_step.dependOn(&run_prefill_router.step);
     b.step("gpu-prefill-router-parity", "Run the prefill_router GPU parity tests").dependOn(&run_prefill_router.step);
 
+    // Focused GPU numerics parity test (GDN linear prefill apd bf16 round).
+    const gpu_numerics_apd_router_ple_test = b.addTest(.{
+        .name = "qwen4-gpu-numerics-apd-router-ple-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_numerics_apd_router_ple_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4_model", .module = qwen4_model_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_gpu_numerics_apd_router_ple = b.addRunArtifact(gpu_numerics_apd_router_ple_test);
+    run_gpu_numerics_apd_router_ple.setCwd(b.path("."));
+    gpu_step.dependOn(&run_gpu_numerics_apd_router_ple.step);
+    b.step("gpu-numerics-apd-router-ple-parity", "Run focused GPU numerics parity test (GDN linear prefill apd bf16 round)").dependOn(&run_gpu_numerics_apd_router_ple.step);
+
     const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
     b.step("gpu-model-compile", "Build gpu-model-parity without running it").dependOn(&b.addInstallArtifact(gpu_parity_test, .{}).step);
     b.step("gpu-prefill-router-compile", "Build gpu-prefill-router-parity without running it").dependOn(&b.addInstallArtifact(prefill_router_test, .{}).step);
@@ -614,7 +663,9 @@ pub fn build(b: *std.Build) void {
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_decode_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_gdn_attn_lm_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(row_invariance_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(issue1_chunk_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue51_coverage_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(gpu_numerics_apd_router_ple_test, .{}).step);
 
     const gdn_prep_parity_test = b.addTest(.{
         .name = "qwen4-gpu-gdn-prep-parity-test",
@@ -639,20 +690,4 @@ pub fn build(b: *std.Build) void {
     const run_prompt_logits_parity = b.addRunArtifact(prompt_logits_parity_test);
     run_prompt_logits_parity.setCwd(b.path("."));
     gpu_prompt_logits_parity_step.dependOn(&run_prompt_logits_parity.step);
-
-    // ── Standalone Paired ABBA Microbenchmark: QsaPoolKPrepCore vs 6-op chain ─
-    const pool_k_bench_exe = b.addExecutable(.{
-        .name = "qwen4-pool-k-prep-bench",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/qsa_pool_k_prep_bench.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "quicksilver", .module = qs_mod },
-                .{ .name = "qwen4_model", .module = qwen4_model_mod },
-            },
-        }),
-    });
-    const bench_pool_compile_step = b.step("bench-pool-k-prep-compile", "Compile QsaPoolKPrepCore vs 6-op chain microbenchmark");
-    bench_pool_compile_step.dependOn(&b.addInstallArtifact(pool_k_bench_exe, .{}).step);
 }
