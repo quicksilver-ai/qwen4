@@ -621,6 +621,7 @@ pub fn build(b: *std.Build) void {
     });
     const run_issue51_coverage = b.addRunArtifact(issue51_coverage_test);
     run_issue51_coverage.setCwd(b.path("."));
+    gpu_step.dependOn(&run_issue51_coverage.step);
     const gpu_issue51_parity_step = b.step("gpu-issue51-parity", "Run Issue #51 missing-path GPU coverage tests");
     gpu_issue51_parity_step.dependOn(&run_issue51_coverage.step);
     const gpu_issue51_compile_step = b.step("gpu-issue51-compile", "Compile-check Issue #51 missing-path GPU coverage tests");

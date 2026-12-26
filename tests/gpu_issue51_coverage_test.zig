@@ -22,8 +22,14 @@ fn fillBf16(dst: []u16, seed: u64, scale: f32) void {
     for (dst) |*v| v.* = qs.f32ToBf16((r.float(f32) * 2.0 - 1.0) * scale);
 }
 
-fn f16BitsToF32(bits: u16) f32 {
-    return @floatCast(@as(f16, @bitCast(bits)));
+/// Exact BF16 1-ULP spacing at `|x|`: BF16 has 7 mantissa bits, so for any normal IEEE-754 f64
+/// value with binary exponent `e`, `1 ULP_bf16 = 2^(e - 7)`.
+fn bf16UlpF64(x: f64) f64 {
+    const ax = @abs(x);
+    if (ax < 1.1754943508222875e-38) return 9.183549615799121e-41; // 2^-133 (BF16 min subnormal)
+    const bits: u64 = @bitCast(ax);
+    const exp_biased: u64 = (bits >> 52) & 0x7FF;
+    return @bitCast((exp_biased - 7) << 52);
 }
 
 fn siluF64(x: f64) f64 {
@@ -153,11 +159,30 @@ test "qwen4 #51 GPU: encodeQ2LmHeadGreedyArgmaxWithK checks x_rot_f16 bit-for-bi
         const got_rot_u16 = x_rot_f16_got.hostSlice(u16).?[0 .. @as(usize, m) * k_dim];
         try std.testing.expectEqualSlices(u16, ref_rot_u16[0 .. @as(usize, m) * k_dim], got_rot_u16);
 
-        // 2. Verify Pass-1 `out_v` matches CPU exact Q2 dequant dot product at each emitted `out_i`.
+        // 2. Verify Pass-1 `out_v` against BOTH:
+        //    (a) a kernel-precision CPU oracle mirroring the exact Pass-1 GPU rounding points
+        //        (`q2_lm_head_core.qkh.hpp`: `M<=3` `Q2G64GemvTop32Core` does 8-step `half4` FMA
+        //        per 32-element half-group -> FP32 scale/bias/sum -> final `float(bfloat(acc))`;
+        //        `M>=4` `Q2G64NaxSmallMCore` does FP16 `fma(q2, qs, qb)` weight dequant ->
+        //        `matmul2d` FP32 accumulate -> final `float(bfloat(acc))`), and
+        //    (b) an exact F64 Q2 dequant reference.
+        //
+        //    Derived per-element bound for (a):
+        //      - Final `float(bfloat(acc))` cast contributes at most `0.5 * bf16Ulp(acc_k)`.
+        //      - Pre-cast FP32 summation-order differences (8-lane `simd_shuffle_xor` for M<=3 or
+        //        NAX `matmul2d` K-chunking for M>=4) contribute at most `1e-4 * L1(x * w)`.
+        //      - By triangle inequality: `|ov - acc_k| <= 0.5 * bf16Ulp(acc_k) + 1e-4 * L1(x * w)`.
+        //    Derived per-element bound for (b) (exact F64):
+        //      - Adds the FP16 pre-accumulation error `|acc_k - acc_f64|`, which itself is bounded
+        //        by `8 * 2^-11 * L1(x * w)` (worst-case 8-step FP16 FMA in GEMV, or 1-step FP16
+        //        dequant in NAX SmallM).
         const num_tgs: usize = if (m <= 3) q2m.numTgsForGemv(vocab) else q2m.numTgsForNaxSmallM(vocab);
         const ov = out_v.hostSlice(f32).?;
         const oi = out_i.hostSlice(i32).?;
-        var max_err: f64 = 0.0;
+        var max_kernel_err: f64 = 0.0;
+        var max_kernel_bound: f64 = 0.0;
+        var max_f64_err: f64 = 0.0;
+        var max_f64_bound: f64 = 0.0;
         for (0..m) |r| {
             const x_row = ref_rot_u16[r * k_dim .. (r + 1) * k_dim];
             for (0..num_tgs) |tg| {
@@ -166,27 +191,87 @@ test "qwen4 #51 GPU: encodeQ2LmHeadGreedyArgmaxWithK checks x_rot_f16 bit-for-bi
                     const idx = oi[flat];
                     try std.testing.expect(idx >= 0 and idx < @as(i32, @intCast(vocab)));
                     const v_u: usize = @intCast(idx);
-                    var acc: f64 = 0.0;
+                    var acc_f64: f64 = 0.0;
+                    var l1_xw: f64 = 0.0;
+                    var acc_k: f32 = 0.0;
                     for (0..k_dim / 64) |g| {
-                        const sc_f: f64 = @floatCast(f16BitsToF32(q2_sc[v_u * (k_dim / 64) + g]));
-                        const bi_f: f64 = @floatCast(f16BitsToF32(q2_bi[v_u * (k_dim / 64) + g]));
-                        for (0..16) |byte_j| {
-                            const b = q2_bytes[v_u * (k_dim / 4) + g * 16 + byte_j];
-                            inline for (0..4) |sub| {
-                                const q2v: f64 = @floatFromInt((b >> @intCast(sub * 2)) & 3);
-                                const k_idx = g * 64 + byte_j * 4 + sub;
-                                const xv_f: f64 = @floatCast(f16BitsToF32(x_row[k_idx]));
-                                acc += xv_f * (q2v * sc_f + bi_f);
+                        const sc_h: f16 = @bitCast(q2_sc[v_u * (k_dim / 64) + g]);
+                        const bi_h: f16 = @bitCast(q2_bi[v_u * (k_dim / 64) + g]);
+                        const sc_f32: f32 = @floatCast(sc_h);
+                        const bi_f32: f32 = @floatCast(bi_h);
+                        const sc_f: f64 = @floatCast(sc_f32);
+                        const bi_f: f64 = @floatCast(bi_f32);
+                        if (m <= 3) {
+                            // Mirror `Q2G64GemvTop32Core`: 8-step `half4` FMA for low-32 and
+                            // high-32 sub-groups, plus FP32 `x_sum64 * qb_f`.
+                            var ha_lo: [4]f16 = @splat(@as(f16, 0.0));
+                            var ha_hi: [4]f16 = @splat(@as(f16, 0.0));
+                            var x_sum64: f32 = 0.0;
+                            for (0..16) |byte_j| {
+                                const b = q2_bytes[v_u * (k_dim / 4) + g * 16 + byte_j];
+                                inline for (0..4) |sub| {
+                                    const q2_u: u8 = (b >> @intCast(sub * 2)) & 3;
+                                    const q2_h: f16 = @floatFromInt(q2_u);
+                                    const k_idx = g * 64 + byte_j * 4 + sub;
+                                    const x_h: f16 = @bitCast(x_row[k_idx]);
+                                    const x_f32: f32 = @floatCast(x_h);
+                                    x_sum64 += x_f32;
+                                    if (byte_j < 8) {
+                                        ha_lo[sub] = @mulAdd(f16, q2_h, x_h, ha_lo[sub]);
+                                    } else {
+                                        ha_hi[sub] = @mulAdd(f16, q2_h, x_h, ha_hi[sub]);
+                                    }
+                                    const term = @as(f64, x_f32) * (@as(f64, @floatFromInt(q2_u)) * sc_f + bi_f);
+                                    acc_f64 += term;
+                                    l1_xw += @abs(term);
+                                }
+                            }
+                            const d_lo: f32 = (@as(f32, @floatCast(ha_lo[0])) + @as(f32, @floatCast(ha_lo[1]))) +
+                                (@as(f32, @floatCast(ha_lo[2])) + @as(f32, @floatCast(ha_lo[3])));
+                            const d_hi: f32 = (@as(f32, @floatCast(ha_hi[0])) + @as(f32, @floatCast(ha_hi[1]))) +
+                                (@as(f32, @floatCast(ha_hi[2])) + @as(f32, @floatCast(ha_hi[3])));
+                            acc_k = @mulAdd(f32, d_lo + d_hi, sc_f32, @mulAdd(f32, x_sum64, bi_f32, acc_k));
+                        } else {
+                            // Mirror `Q2G64NaxSmallMCore`: FP16 `fma(q2, qs, qb)` weight dequant
+                            // into SMEM followed by FP32 `matmul2d` accumulation.
+                            for (0..16) |byte_j| {
+                                const b = q2_bytes[v_u * (k_dim / 4) + g * 16 + byte_j];
+                                inline for (0..4) |sub| {
+                                    const q2_u: u8 = (b >> @intCast(sub * 2)) & 3;
+                                    const q2_h: f16 = @floatFromInt(q2_u);
+                                    const k_idx = g * 64 + byte_j * 4 + sub;
+                                    const x_h: f16 = @bitCast(x_row[k_idx]);
+                                    const w_h: f16 = @mulAdd(f16, q2_h, sc_h, bi_h);
+                                    acc_k += @as(f32, @floatCast(x_h)) * @as(f32, @floatCast(w_h));
+                                    const term = @as(f64, @floatCast(x_h)) * (@as(f64, @floatFromInt(q2_u)) * sc_f + bi_f);
+                                    acc_f64 += term;
+                                    l1_xw += @abs(term);
+                                }
                             }
                         }
                     }
-                    const err = @abs(@as(f64, ov[flat]) - acc);
-                    if (err > max_err) max_err = err;
+                    const got_f64: f64 = @floatCast(ov[flat]);
+                    const k_err = @abs(got_f64 - @as(f64, acc_k));
+                    const k_bound = 0.5 * bf16UlpF64(@as(f64, acc_k)) + 1.0e-4 * l1_xw;
+                    try std.testing.expect(k_err <= k_bound);
+                    if (k_err > max_kernel_err) max_kernel_err = k_err;
+                    if (k_bound > max_kernel_bound) max_kernel_bound = k_bound;
+
+                    const f64_err = @abs(got_f64 - acc_f64);
+                    // FP16 half-ULP is 2^-11; GEMV performs up to 8 FP16 FMAs per sub-group,
+                    // NAX performs 1 FP16 weight dequant.
+                    const f16_steps: f64 = if (m <= 3) 8.0 else 1.0;
+                    const f64_bound = 0.5 * bf16UlpF64(acc_f64) + f16_steps * (1.0 / 2048.0) * l1_xw;
+                    try std.testing.expect(f64_err <= f64_bound);
+                    if (f64_err > max_f64_err) max_f64_err = f64_err;
+                    if (f64_bound > max_f64_bound) max_f64_bound = f64_bound;
                 }
             }
         }
-        try std.testing.expect(max_err < 0.05);
-        std.debug.print("[issue51 q2 x_rot+pass1] M={d} x_rot_f16=0-ULP-exact pass1_max_err={d:.6}\n", .{ m, max_err });
+        std.debug.print(
+            "[issue51 q2 x_rot+pass1] M={d} x_rot_f16=0-ULP-exact kernel_max_err={d:.6} (bound<={d:.6}) f64_max_err={d:.6} (bound<={d:.6})\n",
+            .{ m, max_kernel_err, max_kernel_bound, max_f64_err, max_f64_bound },
+        );
     }
 }
 
@@ -201,8 +286,11 @@ fn runMoeM1GenericOracleCheck(is_hint8_experts: bool) !void {
     var sc_arena = try ctx.createArena(32 * 1024 * 1024);
     defer sc_arena.deinit();
 
+    // Synthetic dimensions (`E=128, topk=2, h=256, i_moe=256, sh_inter=256`) test branch wiring
+    // and numerical parity of `encodeMoeM1`'s generic `.hint8` and `.bf16` fallback paths (not
+    // served 35B production shapes). `e_cnt=128` keeps `encodeMoeRouterDecode` on `nsg=8`
+    // (`tg=256 <= max_tg_threads`).
     const h: i32 = 256;
-    // `e_cnt >= 128` keeps `encodeMoeRouterDecode` on `nsg=8` (`tg=256 <= max_tg_threads`).
     const e_cnt: i32 = 128;
     const topk: i32 = 2;
     const i_moe: i32 = 256;
@@ -392,15 +480,15 @@ fn runMoeM1GenericOracleCheck(is_hint8_experts: bool) !void {
 
     const gu_s_bf = gu_bf.hostSlice(u16).?;
     const dn_s_bf = dn_bf.hostSlice(u16).?;
-    var ref_out: [256]f64 = @splat(0.0);
+    var sh_out: [256]f64 = @splat(0.0);
     for (0..256) |o| {
         var sh_acc: f64 = 0.0;
         for (0..256) |j| sh_acc += sh_mid[j] * @as(f64, qs.bf16ToF32(shd[o * 256 + j]));
-        ref_out[o] = sg_sig * sh_acc;
+        sh_out[o] = sh_acc;
     }
+    var exp_out: [2][256]f64 = .{ @splat(0.0), @splat(0.0) };
     for (0..2) |ti| {
         const e: usize = top_idx[ti];
-        const w_sc = top_w[ti];
         var e_mid: [256]f64 = undefined;
         for (0..256) |j| {
             var g_acc: f64 = 0.0;
@@ -415,29 +503,80 @@ fn runMoeM1GenericOracleCheck(is_hint8_experts: bool) !void {
         for (0..256) |o| {
             var dn_acc: f64 = 0.0;
             for (0..256) |j| dn_acc += e_mid[j] * @as(f64, qs.bf16ToF32(dn_s_bf[(e * 256 + o) * 256 + j]));
-            ref_out[o] += w_sc * dn_acc;
+            exp_out[ti][o] = dn_acc;
         }
+    }
+
+    var ref_out: [256]f64 = undefined;
+    for (0..256) |o| {
+        ref_out[o] = sg_sig * sh_out[o] + top_w[0] * exp_out[0][o] + top_w[1] * exp_out[1][o];
     }
 
     const got = br_out.hostSlice(u16).?;
     var max_abs: f64 = 0.0;
     var max_ref: f64 = 0.0;
+    var mut_no_sigmoid: f64 = 0.0;
+    var mut_swap_rw: f64 = 0.0;
+    var mut_drop_shared: f64 = 0.0;
     for (0..256) |o| {
         const g_f: f64 = qs.bf16ToF32(got[o]);
         try std.testing.expect(std.math.isFinite(g_f));
         const err = @abs(g_f - ref_out[o]);
         if (err > max_abs) max_abs = err;
         if (@abs(ref_out[o]) > max_ref) max_ref = @abs(ref_out[o]);
+
+        // Mutant (a): shared-gate sigmoid replaced by 1.0 (ungated shared expert).
+        const ref_no_sig = 1.0 * sh_out[o] + top_w[0] * exp_out[0][o] + top_w[1] * exp_out[1][o];
+        const err_no_sig = @abs(g_f - ref_no_sig);
+        if (err_no_sig > mut_no_sigmoid) mut_no_sigmoid = err_no_sig;
+
+        // Mutant (b): top-2 routing weights swapped (`top_w[0] <-> top_w[1]`).
+        const ref_swap_rw = sg_sig * sh_out[o] + top_w[1] * exp_out[0][o] + top_w[0] * exp_out[1][o];
+        const err_swap_rw = @abs(g_f - ref_swap_rw);
+        if (err_swap_rw > mut_swap_rw) mut_swap_rw = err_swap_rw;
+
+        // Mutant (c): shared-expert contribution dropped (0.0).
+        const ref_drop_sh = top_w[0] * exp_out[0][o] + top_w[1] * exp_out[1][o];
+        const err_drop_sh = @abs(g_f - ref_drop_sh);
+        if (err_drop_sh > mut_drop_shared) mut_drop_shared = err_drop_sh;
     }
     try std.testing.expect(max_ref > 0.05);
-    const tol: f64 = if (is_hint8_experts) 0.03 else 0.01;
+
+    // Derived tolerance from actual GPU rounding points (normalized to `max_ref`):
+    //   - `u_bf16 = 2^-8` (0.00390625): BF16 round-to-nearest-even unit roundoff.
+    //   - `u_i8   = 0.5 / 127` (0.00393701): symmetric B256 INT8 max quantization half-step.
+    //   - `.bf16` branch rounds `r_scores`, `r_sg`, `sh_g/u`, `sh_act`, `sh_down`, `sg_sig_bf16`,
+    //     `sh_gated`, `moe_y1`, `moe_mid`, `y2_bf16`, and `br_out` to BF16 (`det_i32` Q31.22 adds
+    //     only `2^-22`, negligible): 3x `u_bf16` relative propagation + final BF16 half-ULP ->
+    //     `~1.2%` of `max_ref`.
+    //   - `.hint8` branch adds 4 B256 symmetric INT8 quantizations (`mixed`, `gu_w`, `moe_mid`,
+    //     `dn_w`) on top of the BF16 intermediates: `(3 * u_bf16 + 4 * u_i8) * max_ref` + final
+    //     BF16 half-ULP -> `~2.7%` of `max_ref`.
+    const u_bf16: f64 = 1.0 / 256.0;
+    const u_i8: f64 = 0.5 / 127.0;
+    const tol: f64 = if (is_hint8_experts)
+        (3.0 * u_bf16 + 4.0 * u_i8) * max_ref + 0.5 * bf16UlpF64(max_ref)
+    else
+        3.0 * u_bf16 * max_ref + 0.5 * bf16UlpF64(max_ref);
     try std.testing.expect(max_abs < tol);
-    std.debug.print("[issue51 encodeMoeM1 {s}] PASS max_abs={d:.6} max_ref={d:.6} (tol={d:.3})\n", .{
-        if (is_hint8_experts) "generic_hint8" else "generic_bf16",
-        max_abs,
-        max_ref,
-        tol,
-    });
+
+    // Mutant-rejection proofs: verify `tol` strictly rejects all 3 wiring/gating defects.
+    try std.testing.expect(mut_no_sigmoid > tol);
+    try std.testing.expect(mut_swap_rw > tol);
+    try std.testing.expect(mut_drop_shared > tol);
+
+    std.debug.print(
+        "[issue51 encodeMoeM1 {s}] PASS max_abs={d:.6} max_ref={d:.6} tol={d:.6} | mutants: no_sigmoid={d:.6} swap_rw={d:.6} drop_shared={d:.6}\n",
+        .{
+            if (is_hint8_experts) "generic_hint8" else "generic_bf16",
+            max_abs,
+            max_ref,
+            tol,
+            mut_no_sigmoid,
+            mut_swap_rw,
+            mut_drop_shared,
+        },
+    );
 }
 
 test "qwen4 #51 GPU: encodeMoeM1 generic .hint8 branch matches F64 CPU oracle" {
