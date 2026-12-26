@@ -251,7 +251,8 @@ pub const Config = struct {
         for ([_]f32{ self.rms_norm_eps, self.rope_theta }) |v| {
             if (!std.math.isFinite(v) or v <= 0.0) return error.InvalidGeometry;
         }
-        // Row widths of tensors, which have `i32` dimensions. The queries carry a gate, so twice the width.
+        // Row widths of tensors, which have `i32` dimensions. The limit leaves room for small factors in
+        // later code, for example for the gate that is stored with the queries.
         const widths = [_][2]u32{
             .{ @max(self.hc_count, 1), self.hidden_size },
             .{ self.num_attention_heads, self.head_dim },

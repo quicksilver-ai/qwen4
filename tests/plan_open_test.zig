@@ -280,6 +280,28 @@ test "DFlash2 (#44): a tensor whose shape does not match config.json is refused 
         try testing.expect(std.mem.indexOf(u8, r.slice(), c.name) != null);
     }
 
+    // Both spellings of the convolution tensors are loaded, so both are checked.
+    for ([_][2][]const u8{
+        .{ "base_kernel", "kernel_projection.weight" },
+        .{ "weight", "gate_proj.weight" },
+    }) |names| {
+        for ([_]struct { base: []const u64, proj: []const u64, ok: bool }{
+            .{ .base = &.{ 2, 2, 2048 }, .proj = &.{ 512, 2048 }, .ok = true },
+            .{ .base = &.{ 2, 3, 2048 }, .proj = &.{ 512, 2048 }, .ok = false },
+            .{ .base = &.{ 2, 2, 2048 }, .proj = &.{ 64, 2048 }, .ok = false },
+        }) |c| {
+            var built = try buildDFlash2Index(a, 1, null);
+            built.cfg.conv_kernel_size = 2;
+            for ([_][]const u8{ "attention_conv", "mlp_conv" }) |conv| {
+                try putHeader(&built.idx, a, try std.fmt.allocPrint(a, "layers.0.{s}.{s}", .{ conv, names[0] }), "BF16", c.base);
+                try putHeader(&built.idx, a, try std.fmt.allocPrint(a, "layers.0.{s}.{s}", .{ conv, names[1] }), "BF16", c.proj);
+            }
+            errdefer std.debug.print("{s} {any} {any}\n", .{ names[0], c.base, c.proj });
+            const result = qwen4.drafter_dflash2.planWeightsMeta(testing.allocator, &built.idx, built.cfg, .hint8, true, null);
+            if (c.ok) _ = try result else try testing.expectError(error.UnsupportedDFlash2Geometry, result);
+        }
+    }
+
     const base = "{\"hidden_size\":2048,\"num_attention_heads\":16,\"num_key_value_heads\":2,\"head_dim\":128";
     for ([_][]const u8{
         ",\"num_hidden_layers\":4294967295",
@@ -840,11 +862,18 @@ test "planOpen (#21): INT8 router copy allocated at load ONLY when prefill_route
     var plan_i8 = try exec_mod.MetalExecutor.planOpenWithRouter(testing.allocator, model_dir, cfg, .hint8, 32768, 512, .int8, 1, 0, null, null, true, null, null);
     defer plan_i8.deinit();
 
-    // Default matches bf16 byte-for-byte; int8 adds the per-layer INT8 router copy in weights_arena.
+    // Default matches bf16 byte-for-byte.
+    // Under #72 + #21, prefill_router=bf16 retains router_ek ([256, 2048] bf16) for BF16 prefill
+    // routing and allocates zero INT8 router copies; prefill_router=int8 omits router_ek (zero
+    // orphaned [E, K] bytes in weights_arena) and allocates the per-layer INT8 router copy instead.
     try testing.expectEqual(plan_def.weights_arena_bytes, plan_bf.weights_arena_bytes);
     try testing.expectEqual(plan_def.total_gpu_bytes, plan_bf.total_gpu_bytes);
+    const router_ek_bytes: u64 = 256 * 2048 * @sizeOf(u16);
     const router_copy_bytes: u64 = 256 * 2048 + 8 * 256 * @sizeOf(f32) + 2048 * @sizeOf(f32);
-    try testing.expect(plan_i8.weights_arena_bytes >= plan_bf.weights_arena_bytes + 4 * router_copy_bytes);
+    try testing.expectEqual(
+        plan_bf.weights_arena_bytes + 4 * router_copy_bytes,
+        plan_i8.weights_arena_bytes + 4 * router_ek_bytes,
+    );
 
     for ([_]struct { opts: []const u8, expect_bytes: u64 }{
         .{ .opts = "{\"route\":\"hint8\",\"prefill_chunk\":512}", .expect_bytes = plan_bf.total_gpu_bytes },
@@ -1504,6 +1533,100 @@ test "draft_model option: relative to model_dir, empty gives none, missing start
         const h = vt.open.?(&open_req, &info, &ov) orelse return error.TestUnexpectedResult;
         defer vt.close.?(h);
         try testing.expect(std.mem.indexOf(u8, info.startupSlice(), "drafter=none (draft_model ignored: no Metal NAX)") != null);
+    }
+}
+
+test "planOpen (#72): zero-copy oQ4e joined projections, zero-orphan BF16 scales & router_ek, and cached OpenPlan.idx" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    // 1. oQ4e: tryLoadJoinedLinearGroup loads in_proj_qkv+in_proj_z and shared_gate+shared_up
+    //    without duplicating them in weights_arena, and OpenPlan keeps the indexed shard manifest.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const cfg_json = try writeOq4eHeaderDir(a, tmp.dir, io, .{});
+        const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+        const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+
+        var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 8192, 512, 1, 0, null, null, true, null, null);
+        defer plan.deinit();
+        try testing.expect(plan.idx.shard_names.len > 0);
+        try testing.expect(plan.idx.tensors.count() > 0);
+
+        var pw = try mw.planServableWeightsDetailed(testing.allocator, &plan.idx, cfg, .oq4e, null, M5_ULTRA, .{});
+        defer pw.deinit();
+        // Verify joined projections are active and planned bytes did NOT pay for 2x copies of QKVZ + shared_gate_up.
+        var dup_bytes_saved: u64 = 0;
+        for (pw.weights.layers) |lw| {
+            try testing.expect(lw.moe.shared_gate_up != null);
+            const sg_bytes: u64 = switch (lw.moe.shared_gate_up.?) {
+                .bf16 => |t| t.nbytes(),
+                .q4_g64 => |q| q.w_q.nbytes() + q.scales.nbytes() + q.biases.nbytes(),
+                .affine => |af| af.w_q.nbytes() + af.scales.nbytes() + af.biases.nbytes(),
+                .hint8 => |h8| h8.w_q.nbytes() + h8.w_s.nbytes(),
+            };
+            dup_bytes_saved += sg_bytes;
+            switch (lw.attn) {
+                .linear => |g| {
+                    try testing.expect(g.in_proj_qkvz != null);
+                    const qkvz_b: u64 = switch (g.in_proj_qkvz.?) {
+                        .bf16 => |t| t.nbytes(),
+                        .q4_g64 => |q| q.w_q.nbytes() + q.scales.nbytes() + q.biases.nbytes(),
+                        .affine => |af| af.w_q.nbytes() + af.scales.nbytes() + af.biases.nbytes(),
+                        .hint8 => |h8| h8.w_q.nbytes() + h8.w_s.nbytes(),
+                    };
+                    dup_bytes_saved += qkvz_b;
+                },
+                .full => {},
+            }
+        }
+        try testing.expect(dup_bytes_saved > 0);
+        // `resident_bytes` counts each joined projection ONCE, matching `planned_bytes` closely (within alignment padding).
+        const pad_budget: u64 = @as(u64, pw.weights.loaded_tensors + 64) * 512;
+        try testing.expect(pw.planned_bytes <= pw.weights.resident_bytes + pad_budget);
+    }
+
+    // 2. hint8: BF16 MoE scales produce the EXACT same weights_arena_bytes as F32 MoE scales
+    //    (zero orphaned raw BF16 scales in weights_arena), and `router_ek` is never permanently
+    //    allocated in weights_arena (`router_ek == null`).
+    {
+        var tmp_f32 = testing.tmpDir(.{});
+        defer tmp_f32.cleanup();
+        const cfg_json = try writeVerifyReadyHint4lHeaderDir(a, tmp_f32.dir, io);
+        const dir_f32 = try tmp_f32.dir.realPathFileAlloc(io, ".", a);
+        const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+
+        var plan_f32 = try exec_mod.MetalExecutor.planOpen(testing.allocator, dir_f32, cfg, .hint8, 8192, 512, 1, 0, null, null, true, null, null);
+        defer plan_f32.deinit();
+
+        // Build an identical HINT8 header index where MoE scales are stored as BF16 instead of F32.
+        var idx_bf16 = try ckpt.indexCheckpointDir(a, dir_f32);
+        var it = idx_bf16.tensors.iterator();
+        while (it.next()) |ent| {
+            if (std.mem.endsWith(u8, ent.key_ptr.*, ".experts.gate_up_proj.scales") or
+                std.mem.endsWith(u8, ent.key_ptr.*, ".experts.down_proj.scales"))
+            {
+                ent.value_ptr.entry.dtype = "BF16";
+                ent.value_ptr.entry.data_end = ent.value_ptr.entry.data_start + (ent.value_ptr.entry.byteLen() / 2);
+            }
+        }
+
+        var pw_f32 = try mw.planServableWeightsDetailed(testing.allocator, &plan_f32.idx, cfg, .hint8, null, M5_ULTRA, .{});
+        defer pw_f32.deinit();
+        var pw_bf16 = try mw.planServableWeightsDetailed(testing.allocator, &idx_bf16, cfg, .hint8, null, M5_ULTRA, .{});
+        defer pw_bf16.deinit();
+
+        // Zero orphaned BF16 scale bytes: arena plan is byte-for-byte identical!
+        try testing.expectEqual(pw_f32.planned_bytes, pw_bf16.planned_bytes);
+        // Zero orphaned `router_ek`: every layer's router is transposed directly to `[K, E]`.
+        for (pw_f32.weights.layers) |lw| {
+            try testing.expect(lw.moe.router_ek == null);
+            try testing.expectEqual(@as(i32, @intCast(cfg.hidden_size)), lw.moe.router.bf16.shape[0]);
+            try testing.expectEqual(@as(i32, @intCast(cfg.num_experts)), lw.moe.router.bf16.shape[1]);
+        }
     }
 }
 

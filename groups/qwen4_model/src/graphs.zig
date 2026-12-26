@@ -2086,6 +2086,110 @@ pub const graph_qwen4_gpu_prefault_pages_u32: tree.Graph = .{
     },
 };
 
+pub const node_gpu_write_touch_pages_loader: tree.KernelNode = tree.KernelNode.init(
+    "gpu_write_touch_pages_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{},
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "GpuWriteTouchPagesLoader",
+        .cpp_header = "qwen4_model/gpu_prefault_pages.qkh.hpp",
+    },
+    makeRefFn("gpu_write_touch_pages_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_gpu_write_touch_pages_store: tree.KernelNode = tree.KernelNode.init(
+    "gpu_write_touch_pages_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "dst_u32", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "GpuWriteTouchPagesStore",
+        .cpp_header = "qwen4_model/gpu_prefault_pages.qkh.hpp",
+    },
+    makeRefFn("gpu_write_touch_pages_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const graph_qwen4_gpu_write_touch_pages_u32: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_gpu_write_touch_pages_u32",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &GPU_PREFAULT_PAGES_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "GpuWriteTouchPagesCore",
+                .cpp_header = "qwen4_model/gpu_prefault_pages.qkh.hpp",
+            },
+            CONSTRAINTS_8,
+            0,
+            makeRefFn("gpu_write_touch_pages_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_gpu_write_touch_pages_loader, .store = &node_gpu_write_touch_pages_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
 // ── 10. Load-Time BF16 -> Affine Q4-G64 Quantizer (`QuantBf16ToQ4G64Core`) ──
 
 pub const node_quant_bf16_to_q4_g64_loader: tree.KernelNode = tree.KernelNode.init(
@@ -3694,6 +3798,7 @@ pub const PleTreeConvAddParams = params.HostParamsType(graph_qwen4_ple_tree_conv
 pub const QkviSplitParams = params.HostParamsType(graph_qwen4_qkvi_split_bf16.single);
 pub const Hint4lUnpackG16U64Params = params.HostParamsType(graph_qwen4_hint4l_unpack_g16_u64.single);
 pub const GpuPrefaultPagesParams = params.HostParamsType(graph_qwen4_gpu_prefault_pages_u32.single);
+pub const GpuWriteTouchPagesParams = params.HostParamsType(graph_qwen4_gpu_write_touch_pages_u32.single);
 pub const QuantBf16ToQ4G64Params = params.HostParamsType(graph_qwen4_quant_bf16_to_q4_g64.single);
 pub const Q4G64MoeDecodeS1Params = params.HostParamsType(graph_qwen4_q4_g64_moe_decode_s1_swiglu.single);
 pub const Q4G64MoeDecodeS2Params = params.HostParamsType(graph_qwen4_q4_g64_moe_decode_s2_sum_shared.single);
@@ -3738,6 +3843,7 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_qkvi_split_bf16 },
     .{ .graph = graph_qwen4_hint4l_unpack_g16_u64 },
     .{ .graph = graph_qwen4_gpu_prefault_pages_u32 },
+    .{ .graph = graph_qwen4_gpu_write_touch_pages_u32 },
     .{ .graph = graph_qwen4_quant_bf16_to_q4_g64 },
     .{ .graph = graph_qwen4_q4_g64_moe_decode_s1_swiglu },
     .{ .graph = graph_qwen4_q4_g64_moe_decode_s2_sum_shared },
@@ -3770,6 +3876,7 @@ comptime {
     if (@sizeOf(QkviSplitParams) != 4) @compileError("QkviSplitParams must be 1 u32 word (4 bytes)");
     if (@sizeOf(Hint4lUnpackG16U64Params) != 12) @compileError("Hint4lUnpackG16U64Params must be 3 u32 words (12 bytes)");
     if (@sizeOf(GpuPrefaultPagesParams) != 4) @compileError("GpuPrefaultPagesParams must be 1 u32 word (4 bytes)");
+    if (@sizeOf(GpuWriteTouchPagesParams) != 4) @compileError("GpuWriteTouchPagesParams must be 1 u32 word (4 bytes)");
     if (@sizeOf(QuantBf16ToQ4G64Params) != 4) @compileError("QuantBf16ToQ4G64Params must be 1 u32 word (4 bytes)");
     if (@sizeOf(Q4G64MoeDecodeS1Params) != 16) @compileError("Q4G64MoeDecodeS1Params must be 4 u32 words (16 bytes)");
     if (@sizeOf(Q4G64MoeDecodeS2Params) != 16) @compileError("Q4G64MoeDecodeS2Params must be 4 u32 words (16 bytes)");
