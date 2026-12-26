@@ -14,6 +14,10 @@ const types = @import("../types.zig");
 pub const MAX_PREFILL_CHUNK: u32 = 512;
 pub const MAX_DECODE_BATCH: u32 = 8;
 pub const QSA_POOL_STRIDE: u32 = 4;
+/// Maximum QSA sparse token budget supported by the compiled 33-chunk split-KV kernels
+/// (`k_qsa_attn` / `k_qsa_combine`: 512 top-k blocks * 4 tokens/block = 2048 -> `n_cells <= 2051`
+/// -> `n_chunks = ceil(2051 / 64) = 33`; budget > 2048 would overflow the 33-entry stride).
+pub const MAX_QSA_SPARSE_BUDGET: u32 = 2048;
 pub const GDN_V_HEADS: u32 = 32;
 pub const GDN_HEAD_DIM: u32 = 128;
 pub const GDN_CONV_HISTORY: u32 = 3;
@@ -54,6 +58,7 @@ pub fn isSupportedGeometry(cfg: config.Config) bool {
         cfg.num_experts == SUPPORTED_MOE_EXPERTS and
         cfg.num_experts_per_tok == SUPPORTED_MOE_TOPK and
         cfg.moe_intermediate_size == SUPPORTED_MOE_INTER and
+        cfg.qsa.budget <= MAX_QSA_SPARSE_BUDGET and
         (!cfg.has_ple or cfg.ple_conv_kernel == SUPPORTED_PLE_CONV_KERNEL);
 }
 
@@ -207,6 +212,19 @@ pub const MoeTileList = enum(u8) {
     tiles_16 = 16,
     tiles_32 = 32,
 };
+
+/// Single-owner safe upper-bound tile count for `c * SUPPORTED_MOE_TOPK` routed slots grouped
+/// into the tile list walked by the chosen prefill MoE kernel (`tiles_16` vs `tiles_32`, #120/#108).
+pub fn pfMoeMaxTiles(c: u32, tile_list: MoeTileList) u32 {
+    const n_slots: u32 = c * SUPPORTED_MOE_TOPK;
+    if (n_slots == 0) return 0;
+    const tile_rows: u32 = switch (tile_list) {
+        .tiles_16 => 16,
+        .tiles_32 => 32,
+        .none => unreachable,
+    };
+    return @min(n_slots, SUPPORTED_MOE_EXPERTS + (n_slots - 1) / tile_rows);
+}
 
 pub const RoleKernelPair = struct {
     prefill: [:0]const u8,
@@ -387,4 +405,28 @@ pub fn layerPlan(cfg: config.Config, layer_idx: u32, is_prefill: bool) types.Lay
         .shexp_gu = .q4_0,
         .shexp_dn = .q4_0,
     }) catch unreachable;
+}
+
+test "routes/rdna/plan (#108): sparse budget <= 2048 accepted, > 2048 refused before open" {
+    var cfg: config.Config = .{
+        .pack_format = .rdna_gguf,
+        .hidden_size = 2048,
+        .num_hidden_layers = 4,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .vocab_size = 248_320,
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+        .full_attention_interval = 4,
+        .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = MAX_QSA_SPARSE_BUDGET, .compress_ratio = 4 },
+    };
+    try std.testing.expect(isSupportedGeometry(cfg));
+    _ = try validateAndSummarize(cfg, 4096, 0);
+
+    cfg.qsa.budget = MAX_QSA_SPARSE_BUDGET + 1;
+    try std.testing.expect(!isSupportedGeometry(cfg));
+    try std.testing.expectError(error.InvalidLayerGeometry, validateAndSummarize(cfg, 4096, 0));
 }

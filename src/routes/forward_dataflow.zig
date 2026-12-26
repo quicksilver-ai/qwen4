@@ -1948,12 +1948,9 @@ pub const StepScratchTensors = struct {
     verify_qsa_ancb: ?qs.Tensor,
     verify_qsa_gids: ?qs.Tensor,
     verify_qsa_vflags: ?qs.Tensor,
-    verify_dense_mask: ?qs.Tensor,
     verify_scores_f32: ?qs.Tensor,
     verify_qsa_pacc: ?qs.Tensor,
     verify_qsa_pml: ?qs.Tensor,
-    verify_k_cat: ?qs.Tensor,
-    verify_v_cat: ?qs.Tensor,
 };
 
 pub const StepScratchPlan = struct {
@@ -2147,12 +2144,9 @@ pub const StepScratchPlan = struct {
     verify_qsa_ancb: usize,
     verify_qsa_gids: usize,
     verify_qsa_vflags: usize,
-    verify_dense_mask: usize,
     verify_scores_f32: usize,
     verify_qsa_pacc: usize,
     verify_qsa_pml: usize,
-    verify_k_cat: usize,
-    verify_v_cat: usize,
 
     pub fn allocTensors(self: *const StepScratchPlan, arena: *qs.Arena) qs.Error!StepScratchTensors {
         var slots: [SCRATCH_PLAN_CAP]?qs.Tensor = @splat(null);
@@ -2397,12 +2391,9 @@ pub const StepScratchPlan = struct {
             .verify_qsa_ancb = slots[self.verify_qsa_ancb],
             .verify_qsa_gids = slots[self.verify_qsa_gids],
             .verify_qsa_vflags = slots[self.verify_qsa_vflags],
-            .verify_dense_mask = slots[self.verify_dense_mask],
             .verify_scores_f32 = slots[self.verify_scores_f32],
             .verify_qsa_pacc = slots[self.verify_qsa_pacc],
             .verify_qsa_pml = slots[self.verify_qsa_pml],
-            .verify_k_cat = slots[self.verify_k_cat],
-            .verify_v_cat = slots[self.verify_v_cat],
         };
     }
 };
@@ -2547,17 +2538,12 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     // 32 MiB split-K F32 accumulator scratch for `turbonax_nax_bf16.affine_matmul` (`routes/oq4e` only; 0 bytes on `routes/hint8`).
     const affine_splitk_scratch = plan.addInPhase("affine_splitk_scratch", &.{linear_dispatch.TRUNK_SPLITK_FLOATS}, .float32, spec.active_route == .oq4e, PHASE_PERSISTENT) catch unreachable;
     const is_verify_step = spec.regime == .tree_verify and spec.tokens_in_step <= spec_decode.MAX_VERIFY_TOKENS;
-    const verify_dense_max_kv: i32 = @intCast(@min(
-        @as(u32, @intCast(qsa_nb)) * qsa_blk_sz + spec.tokens_in_step,
-        @max(spec.cfg.qsa.budget, qsa_blk_sz) + qsa_blk_sz + spec.tokens_in_step,
-    ));
     const verify_tree_rope_angles = plan.addInPhase("verify_tree_rope_angles", &.{ m, 64 }, .float32, is_verify_step and has_attn_rope_angles, PHASE_PERSISTENT) catch unreachable;
     const verify_tree_gdn_parents = plan.addInPhase("verify_tree_gdn_parents", &.{6 * m}, .int32, is_verify_step, PHASE_PERSISTENT) catch unreachable;
     const verify_tree_ple_taps = plan.addInPhase("verify_tree_ple_taps", &.{m * @as(i32, @intCast(@max(spec.ple_k_size, 2)))}, .int32, is_verify_step and spec.has_ple, PHASE_PERSISTENT) catch unreachable;
     const verify_qsa_ancb = plan.addInPhase("verify_qsa_ancb", &.{m}, .uint32, is_verify_step, PHASE_PERSISTENT) catch unreachable;
     const verify_qsa_gids = plan.addInPhase("verify_qsa_gids", &.{8 * m * @as(i32, @intCast(qsa_blk_sz))}, .int32, is_verify_step, PHASE_PERSISTENT) catch unreachable;
     const verify_qsa_vflags = plan.addInPhase("verify_qsa_vflags", &.{8 * m}, .int32, is_verify_step, PHASE_PERSISTENT) catch unreachable;
-    const verify_dense_mask = plan.addInPhase("verify_dense_mask", &.{ 1, 1, m, verify_dense_max_kv }, .bfloat16, is_verify_step, PHASE_PERSISTENT) catch unreachable;
 
     // ── PHASE_HC (1): Hyper-Connection read/write between sub-layers ──
     const lin_kh = addLinearScratchInPhase(&plan, m, kh, lin_h_rot_rows, need_legacy_hc and (need_lin_rot or spec.emit_logits), need_legacy_hc, PHASE_HC);
@@ -2667,8 +2653,6 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const verify_scores_f32 = plan.addInPhase("verify_scores_f32", &.{ 1, m, qsa_nb + 8 }, .float32, is_verify_step, PHASE_ATTN) catch unreachable;
     const verify_qsa_pacc = plan.addInPhase("verify_qsa_pacc", &.{ m, 16, @intCast(turbonax_qsa.graphs.DECODE_NS_65), 256 }, .float32, is_verify_step, PHASE_ATTN) catch unreachable;
     const verify_qsa_pml = plan.addInPhase("verify_qsa_pml", &.{ m, 16, @intCast(turbonax_qsa.graphs.DECODE_NS_65), 2 }, .float32, is_verify_step, PHASE_ATTN) catch unreachable;
-    const verify_k_cat = plan.addInPhase("verify_k_cat", &.{ 1, hkv, verify_dense_max_kv, hd }, .bfloat16, is_verify_step, PHASE_ATTN) catch unreachable;
-    const verify_v_cat = plan.addInPhase("verify_v_cat", &.{ 1, hkv, verify_dense_max_kv, hd }, .bfloat16, is_verify_step, PHASE_ATTN) catch unreachable;
 
     // ── PHASE_PLE (4): Per-Layer Embedding injection (layer 2 only) ──
     const lin_ple: ?LinearScratchIds = if (spec.has_ple and ple_emb_d != h)
@@ -2990,12 +2974,9 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .verify_qsa_ancb = verify_qsa_ancb,
         .verify_qsa_gids = verify_qsa_gids,
         .verify_qsa_vflags = verify_qsa_vflags,
-        .verify_dense_mask = verify_dense_mask,
         .verify_scores_f32 = verify_scores_f32,
         .verify_qsa_pacc = verify_qsa_pacc,
         .verify_qsa_pml = verify_qsa_pml,
-        .verify_k_cat = verify_k_cat,
-        .verify_v_cat = verify_v_cat,
     };
 }
 
@@ -4606,7 +4587,6 @@ pub const PreparedForwardStep = struct {
     tree_qsa_vflags: ?qs.Tensor = null,
     tree_qsa_tail_len: u32 = 0,
     tree_qsa_n_new: u32 = 0,
-    tree_dense_mask: ?qs.Tensor = null,
 };
 
 /// Metadata returned by `encodeForwardStepIntoEncoder` so callers (`executeForwardStep` or
@@ -4633,6 +4613,7 @@ pub const EncodedForwardMeta = struct {
     post_br_out: qs.Tensor = undefined,
     post_inj_cur: qs.Tensor = undefined,
     post_deferred_write: bool = false,
+    pending_mtp_cursor: ?spec_decode.MtpCursorState = null,
 
     pub fn markGdnWroteAlt(self: *EncodedForwardMeta, gdn_layer_idx: usize) void {
         forward_dataflow_markGdnWroteAlt(&self.gdn_wrote_alt, gdn_layer_idx);
@@ -4942,10 +4923,8 @@ pub fn prepareForwardStepTree(
     var tree_qsa_vflags: ?qs.Tensor = null;
     var tree_qsa_tail_len: u32 = 0;
     var tree_qsa_n_new: u32 = 0;
-    var tree_dense_mask: ?qs.Tensor = null;
     if (regime == .tree_verify and m_u32 <= spec_decode.MAX_VERIFY_TOKENS) {
         const qsa_blk_sz: u32 = @max(cfg.qsa.compress_ratio, 1);
-        const nb_cached_0: u32 = if (slot_state.qsa_nb_cached.len > 0) slot_state.qsa_nb_cached[0] else (slot_state.kv_pos / qsa_blk_sz);
         const tail_len_0: u32 = if (slot_state.qsa_k_tail_lens.len > 0) slot_state.qsa_k_tail_lens[0] else (slot_state.kv_pos % qsa_blk_sz);
         tree_qsa_tail_len = tail_len_0;
 
@@ -4971,7 +4950,6 @@ pub fn prepareForwardStepTree(
             }
             const eff_depth_len: u32 = vt.max_depth + 1;
             const n_new_tree: u32 = (tail_len_0 + eff_depth_len) / qsa_blk_sz;
-            const nb_after_tree: u32 = nb_cached_0 + n_new_tree;
             tree_qsa_n_new = n_new_tree;
 
             const ancb = sc.verify_qsa_ancb.?;
@@ -4984,18 +4962,6 @@ pub fn prepareForwardStepTree(
                 vt.fillQsaScoreExtraTables(gids.hostSlice(i32).?, vflags.hostSlice(i32).?, tail_len_0, n_new_tree, qsa_blk_sz);
                 tree_qsa_gids = gids;
                 tree_qsa_vflags = vflags;
-            }
-
-            const qsa_total_kv_tree: u32 = slot_state.kv_pos + eff_depth_len;
-            const will_use_sparse = useSparseQsaForChunk(cfg.qsa.budget, qsa_blk_sz, qsa_total_kv_tree, nb_after_tree) and
-                active_route == .hint8 and cfg.num_attention_heads == 16 and cfg.num_key_value_heads == 2 and
-                cfg.head_dim == 256 and cfg.rotaryDims() == 64 and cfg.qsa.n_heads == 4 and cfg.qsa.head_dim == 128 and
-                qsa_blk_sz == 4 and nb_cached_0 > 0 and n_new_tree <= 8;
-            if (!will_use_sparse) {
-                const total_kv_t: u32 = slot_state.kv_pos + m_u32;
-                const dmask = try viewAs(sc.verify_dense_mask.?, &.{ 1, 1, m, @intCast(total_kv_t) }, .bfloat16);
-                vt.fillDenseSdpaTreeMaskBf16(dmask.hostSlice(u16).?, slot_state.kv_pos);
-                tree_dense_mask = dmask;
             }
         } else {
             const ancb = sc.verify_qsa_ancb.?;
@@ -5040,7 +5006,6 @@ pub fn prepareForwardStepTree(
         .tree_qsa_vflags = tree_qsa_vflags,
         .tree_qsa_tail_len = tree_qsa_tail_len,
         .tree_qsa_n_new = tree_qsa_n_new,
-        .tree_dense_mask = tree_dense_mask,
     };
 }
 
@@ -5293,7 +5258,6 @@ pub fn encodeForwardStepIntoEncoder(
     var full_idx: usize = 0;
     var fallback_qsa_tail_len: ?u32 = null;
     var fallback_qsa_n_new: ?u32 = null;
-    var fallback_dense_total_kv: ?i32 = null;
     var pending_qsa_nb: [128]u32 = @splat(0);
     var pending_qsa_rem: [128]u32 = @splat(0);
     var ple_conv_updated = false;
@@ -6597,53 +6561,20 @@ pub fn encodeForwardStepIntoEncoder(
                         .plan = tree_plan,
                     });
                 } else {
-                    const k_cat = try viewAs(sc.verify_k_cat.?, &.{ 1, @intCast(hkv), total_kv, @intCast(hd) }, .bfloat16);
-                    const v_cat = try viewAs(sc.verify_v_cat.?, &.{ 1, @intCast(hkv), total_kv, @intCast(hd) }, .bfloat16);
-                    if (slot_state.kv_pos > 0) {
-                        var live_k = kv_k_dst;
-                        live_k.shape[2] = @intCast(slot_state.kv_pos);
-                        var live_v = kv_v_dst;
-                        live_v.shape[2] = @intCast(slot_state.kv_pos);
-                        try qs.ops.kvAppendPairBf16(dev, pcache, enc, live_k, live_v, k_cat, v_cat, 0);
-                    }
-                    try qs.ops.kvAppendPairBf16(dev, pcache, enc, cand_k, cand_v, k_cat, v_cat, slot_state.kv_pos);
-                    enc.memoryBarrierBuffers();
-                    if (check_kernels.?.dense == .sdpa_masked) {
-                        const mask_bf16 = prep.tree_dense_mask orelse blk_dm: {
-                            const dm = try viewAs(sc.verify_dense_mask.?, &.{ 1, 1, m, total_kv }, .bfloat16);
-                            if (fallback_dense_total_kv) |prev_tkv| {
-                                std.debug.assert(prev_tkv == total_kv);
-                            } else {
-                                prep.verify_tree.?.fillDenseSdpaTreeMaskBf16(dm.hostSlice(u16).?, slot_state.kv_pos);
-                                fallback_dense_total_kv = total_kv;
-                            }
-                            break :blk_dm dm;
-                        };
-                        const fnax = try planFullNaxSdpa(dev.info, hq, hkv, m_u32, @intCast(total_kv), hd, false, true);
-                        try qs.mlx_sdpa_stock.dispatchFull(
-                            dev,
-                            pcache,
-                            enc,
-                            q_rot_v,
-                            k_cat,
-                            v_cat,
-                            mask_bf16,
-                            .{ 0, 0, @intCast(total_kv) },
-                            null,
-                            attn_sdpa,
-                            sdpa_scale,
-                            false,
-                            -1,
-                            true,
-                            fnax.bq,
-                            fnax.bk,
-                            fnax.wm,
-                            fnax.wn,
-                            .mlx_abi,
-                        );
-                    } else {
-                        try qs.ops.sdpa(dev, pcache, enc, q_rot_v, k_cat, v_cat, attn_sdpa, sdpa_scale, true, slot_state.kv_pos, .fast_lossless);
-                    }
+                    // Every row has the bits of plain decode's `qs.ops.sdpa` over its own path. History and new
+                    // tokens are read where they are, without a copy.
+                    if (check_kernels.?.dense != .sdpa_tree) return error.VerifyUnsupported;
+                    _ = try qwen4_model.dispatch.encodeDenseSdpaTreeD256(dev, pcache, enc, .{
+                        .q = q_rot_v,
+                        .k_hist = kv_k_dst,
+                        .v_hist = kv_v_dst,
+                        .k_cand = cand_k,
+                        .v_cand = cand_v,
+                        .anc_masks = prep.tree_qsa_ancb.?,
+                        .out = attn_sdpa,
+                        .kv_pos = slot_state.kv_pos,
+                        .scale = sdpa_scale,
+                    });
                 }
                 telemetry.record(.qsa_attn);
                 enc.memoryBarrierBuffers();
@@ -8438,19 +8369,16 @@ pub fn encodeForwardStepIntoEncoder(
         telemetry.record(.hc_mix);
 
         // Async CB pipelining:
-        // - M=1 decode & speculative verify (`tree_verify`, 2 <= M <= 16, >=8L): L0 + every 3 layers
-        //   (13 flushes -> 14 CBs on 40L) so the GPU starts Layer 0 immediately instead of idling
-        //   behind 40-layer CPU command encoding (0-ULP bit-exact, 0 drains, 0 extra RAM).
+        // - M=1 decode & speculative verify (`tree_verify`, 2 <= M <= 16, >=8L): L0 + mid-trunk
+        //   (`num_layers / 2 - 1`, i.e. L0 + L19 on 40L -> 2 flushes, 3 CBs total, strictly below
+        //   `HoldContext.MAX_INFLIGHT_CBS = 10`) so the GPU starts Layer 0 immediately without
+        //   stalling in `waitForCapacity` (0-ULP bit-exact, 0 drains, 0 extra RAM).
         // - Prefill (M>=64, >=8L): 2-CB encoding overlap (flush after L3 so GPU starts Layer 0
         //   while CPU encodes Layers 4..39 concurrently; 0-ULP bit-exact, 0 drains, 0 extra RAM).
         if (!prof_lm_split) {
             if (step_opt) |stp| {
                 if (ctx_opt) |ctx_p| {
-                    const do_flush = if (stp.verify_flush_stride) |stride|
-                        shouldFlushLayerAsyncWithVerifyStride(regime, m_u32, weights.layers.len, li, stride)
-                    else
-                        shouldFlushLayerAsync(regime, m_u32, weights.layers.len, li);
-                    if (do_flush) {
+                    if (shouldFlushLayerAsyncWithVerifyStride(regime, m_u32, weights.layers.len, li, stp.verify_flush_stride)) {
                         try stp.flushAsync(ctx_p);
                     }
                 }
@@ -8575,6 +8503,7 @@ pub fn encodeForwardStepIntoEncoder(
     // Uses `ScratchCursor.fromArenaAt(scratch, sc.persistent_end)` so overlaid phase scratch
     // (1.44 GiB on 35B) is reused inside the SAME CommandBuffer at 0 extra memory while
     // `h_cur`/`h_nxt` in `PHASE_PERSISTENT` stay live.
+    var pending_mtp_cursor: ?spec_decode.MtpCursorState = null;
     if (!is_readonly_verify and slot_state.mtp_observe_enabled and slot_state.mtp != null and weights.mtp != null) {
         const tokens = tokens_opt orelse return error.InvalidShape;
         const mtp_w = &weights.mtp.?;
@@ -8592,7 +8521,7 @@ pub fn encodeForwardStepIntoEncoder(
             mtp_sc.rewind(sc.persistent_end);
             break :blk_ph h_nxt;
         } else h_cur;
-        try drafter_mtp.encodeObserveTrunk(
+        pending_mtp_cursor = try drafter_mtp.encodeObserveTrunk(
             dev,
             pcache,
             enc,
@@ -8636,6 +8565,7 @@ pub fn encodeForwardStepIntoEncoder(
         .post_br_out = br_out,
         .post_inj_cur = inj_cur,
         .post_deferred_write = deferred_write,
+        .pending_mtp_cursor = pending_mtp_cursor,
     };
 }
 
@@ -8822,6 +8752,9 @@ pub fn executePrefillAllLogits(
         slot_state.ple_prev_toks = meta.ple_next_prev_toks;
         slot_state.ple_prev_valid = true;
     }
+    if (meta.pending_mtp_cursor) |mc| {
+        if (slot_state.mtp) |*m_st| m_st.applyCursorState(mc);
+    }
 
     try prep.plan.expected_calls.verify(telemetry);
     return .{
@@ -8845,24 +8778,32 @@ pub const TopKOutSpec = struct {
     out_ids: []i32,
 };
 
-pub const DEFAULT_VERIFY_FLUSH_STRIDE: u32 = 3;
-
 /// Returns true if layer `li` should flush the active CommandBuffer asynchronously to overlap
 /// CPU command encoding of remaining layers behind GPU execution (0-ULP bit-exact, 0 drains).
+///
+/// Default (`verify_stride == null`) for both `M = 1` decode and speculative `tree_verify`
+/// (`2 <= M <= 16`) when `num_layers >= 8`: flush after L0 (immediate GPU kick) and mid-trunk
+/// (`num_layers / 2 - 1`, i.e. L19 on 40L and L3 on 8L) -> 2 flushes, 3 CBs total, staying
+/// strictly below `HoldContext.MAX_INFLIGHT_CBS = 10`.
+/// Explicit `verify_stride` overrides `tree_verify` (`0` = off, `>0` = L0 + multiples of stride).
 pub fn shouldFlushLayerAsyncWithVerifyStride(
     regime: forward_plan.ExecRegime,
     m_u32: u32,
     num_layers: usize,
     li: usize,
-    verify_stride: u32,
+    verify_stride: ?u32,
 ) bool {
     if (num_layers < 8 or li + 1 >= num_layers) return false;
+    const mid_li = (num_layers / 2) - 1;
     if (m_u32 == 1) {
-        return li == 0 or (li % 3) == 0;
+        return li == 0 or li == mid_li;
     }
     if (regime == .tree_verify and m_u32 >= 2 and m_u32 <= 16) {
-        if (verify_stride == 0) return false;
-        return li == 0 or (li % verify_stride) == 0;
+        if (verify_stride) |stride| {
+            if (stride == 0) return false;
+            return li == 0 or (li % stride) == 0;
+        }
+        return li == 0 or li == mid_li;
     }
     if (regime == .prefill and m_u32 >= 64) {
         return li == 3;
@@ -8871,7 +8812,7 @@ pub fn shouldFlushLayerAsyncWithVerifyStride(
 }
 
 pub fn shouldFlushLayerAsync(regime: forward_plan.ExecRegime, m_u32: u32, num_layers: usize, li: usize) bool {
-    return shouldFlushLayerAsyncWithVerifyStride(regime, m_u32, num_layers, li, DEFAULT_VERIFY_FLUSH_STRIDE);
+    return shouldFlushLayerAsyncWithVerifyStride(regime, m_u32, num_layers, li, null);
 }
 
 pub fn executeForwardStep(
@@ -8903,6 +8844,7 @@ pub fn executeForwardStep(
         ple_opt,
         ple_ngram,
         telemetry,
+        false,
     );
 }
 
@@ -8936,6 +8878,7 @@ pub fn executeForwardStepTree(
         ple_opt,
         ple_ngram,
         telemetry,
+        false,
     );
 }
 
@@ -8954,6 +8897,7 @@ pub fn executeForwardStepTreeWithTopK(
     ple_opt: ?gpu_step.PleStepBinding,
     ple_ngram: ?*const ple_hash.NgramHash,
     telemetry: *telemetry_mod.CallTelemetry,
+    track_inflight: bool,
 ) DataflowError!gpu_step.StepReceipt {
     const t_step_start_ns = gpu_step.monotonicNowNs();
     const eff_tokens: []const u32 = if (verify_tree_opt) |vt| vt.tokens[0..vt.len] else tokens;
@@ -8998,6 +8942,7 @@ pub fn executeForwardStepTreeWithTopK(
 
     // ── Encode ENTIRE forward pass into ONE single CommandBuffer (0 drains!) ─
     var step = try gpu_step.StepScope.begin(ctx, scratch);
+    step.track_inflight = track_inflight;
     errdefer step.abort();
     const meta = try encodeForwardStepIntoEncoder(
         ctx.dev,
@@ -9080,6 +9025,9 @@ pub fn executeForwardStepTreeWithTopK(
             slot_state.ple_prev_toks = meta.ple_next_prev_toks;
             slot_state.ple_prev_valid = true;
         }
+        if (meta.pending_mtp_cursor) |mc| {
+            if (slot_state.mtp) |*m_st| m_st.applyCursorState(mc);
+        }
     }
 
     try prep.plan.expected_calls.verify(telemetry);
@@ -9091,6 +9039,8 @@ pub fn executeForwardStepTreeWithTopK(
         .encode_elapsed_ms = gpu_step.elapsedMs(t_step_start_ns, t_before_commit_ns),
         .wall_elapsed_ms = gpu_step.elapsedMs(t_step_start_ns, t_after_commit_ns),
         .total_kernel_calls = telemetry.total(),
+        .max_inflight = step.max_inflight,
+        .cap_waits = step.cap_waits,
     };
 }
 
@@ -9414,35 +9364,56 @@ test "forward_dataflow: shouldUseInlineHint4lStage1/2 bounds (S1 512..5120, S2 5
 
 test "forward_dataflow: shouldFlushLayerAsync covers M=1 decode, speculative verify, and 2-CB prefill encoding overlap" {
     const testing = std.testing;
-    // Tiny test models (< 8 layers) stay strictly 1-CB.
-    try testing.expect(!shouldFlushLayerAsync(.decode_batch, 1, 4, 0));
-    try testing.expect(!shouldFlushLayerAsync(.tree_verify, 4, 4, 0));
-    try testing.expect(!shouldFlushLayerAsync(.prefill, 17724, 4, 3));
+    // Tiny test models (< 8 layers, e.g. 4L) stay strictly 1-CB (0 flushes).
+    for (0..4) |li| {
+        try testing.expect(!shouldFlushLayerAsync(.decode_batch, 1, 4, li));
+        try testing.expect(!shouldFlushLayerAsync(.tree_verify, 4, 4, li));
+        try testing.expect(!shouldFlushLayerAsync(.prefill, 17724, 4, li));
+    }
 
-    // Real 40-layer M=1 decode: L0 + multiples of 3 (< 39) -> 13 flushes (14 CBs/tok).
+    // 8-layer model: L0 and L3 (8/2 - 1) -> 2 flushes (3 CBs) for both M=1 and tree_verify M=2..16.
+    var dec8_flushes: usize = 0;
+    for (0..8) |li| {
+        const f = shouldFlushLayerAsync(.decode_batch, 1, 8, li);
+        try testing.expectEqual(li == 0 or li == 3, f);
+        if (f) dec8_flushes += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), dec8_flushes);
+    for (2..17) |m_us| {
+        const m: u32 = @intCast(m_us);
+        var ver8_flushes: usize = 0;
+        for (0..8) |li| {
+            const f = shouldFlushLayerAsync(.tree_verify, m, 8, li);
+            try testing.expectEqual(li == 0 or li == 3, f);
+            if (f) ver8_flushes += 1;
+        }
+        try testing.expectEqual(@as(usize, 2), ver8_flushes);
+    }
+
+    // Real 40-layer M=1 decode: L0 and L19 (40/2 - 1) -> 2 flushes (3 CBs/tok, < MAX_INFLIGHT_CBS=10).
     var dec_flushes: usize = 0;
     for (0..40) |li| {
-        if (shouldFlushLayerAsync(.decode_batch, 1, 40, li)) dec_flushes += 1;
+        const f = shouldFlushLayerAsync(.decode_batch, 1, 40, li);
+        try testing.expectEqual(li == 0 or li == 19, f);
+        if (f) dec_flushes += 1;
     }
-    try testing.expectEqual(@as(usize, 13), dec_flushes);
+    try testing.expectEqual(@as(usize, 2), dec_flushes);
+    try testing.expect(1 + dec_flushes <= 3);
+    try testing.expect(1 + dec_flushes < qs.HoldContext.MAX_INFLIGHT_CBS);
 
-    // Real 40-layer speculative verify (2 <= M <= 16): L0 + multiples of 3 (< 39) -> 13 flushes (14 CBs).
-    for ([_]u32{ 2, 3, 4, 8, 12, 16 }) |m| {
+    // Real 40-layer speculative verify (2 <= M <= 16): L0 and L19 -> 2 flushes (3 CBs, < MAX_INFLIGHT_CBS=10).
+    for (2..17) |m_us| {
+        const m: u32 = @intCast(m_us);
         var ver_flushes: usize = 0;
         for (0..40) |li| {
-            const want = (li < 39) and (li == 0 or (li % 3) == 0);
             const f = shouldFlushLayerAsync(.tree_verify, m, 40, li);
-            try testing.expectEqual(want, f);
+            try testing.expectEqual(li == 0 or li == 19, f);
             if (f) ver_flushes += 1;
         }
-        try testing.expectEqual(@as(usize, 13), ver_flushes);
+        try testing.expectEqual(@as(usize, 2), ver_flushes);
+        try testing.expect(1 + ver_flushes <= 3);
+        try testing.expect(1 + ver_flushes < qs.HoldContext.MAX_INFLIGHT_CBS);
     }
-    // 8-layer minimum model for tree_verify flushes at L0, L3, L6 -> 3 flushes (4 CBs).
-    var ver8_flushes: usize = 0;
-    for (0..8) |li| {
-        if (shouldFlushLayerAsync(.tree_verify, 4, 8, li)) ver8_flushes += 1;
-    }
-    try testing.expectEqual(@as(usize, 3), ver8_flushes);
 
     // Real 40-layer prefill (M >= 64): single flush after L3 -> 2 CBs total.
     for ([_]u32{ 64, 130, 562, 1779, 3401, 17724 }) |m| {
@@ -9455,8 +9426,10 @@ test "forward_dataflow: shouldFlushLayerAsync covers M=1 decode, speculative ver
         try testing.expectEqual(@as(usize, 1), pf_flushes);
     }
 
-    // Verify flush stride parameterisation (0 = off, 2 = 20 flushes, 3 = 13 flushes, 4 = 10 flushes on 40L).
-    for ([_]struct { stride: u32, want: usize }{
+    // Verify flush stride parameterisation (null = default L0+L19 = 2 flushes, 0 = off,
+    // 2 = 20 flushes, 3 = 13 flushes, 4 = 10 flushes on 40L).
+    for ([_]struct { stride: ?u32, want: usize }{
+        .{ .stride = null, .want = 2 },
         .{ .stride = 0, .want = 0 },
         .{ .stride = 2, .want = 20 },
         .{ .stride = 3, .want = 13 },
@@ -9472,8 +9445,8 @@ test "forward_dataflow: shouldFlushLayerAsync covers M=1 decode, speculative ver
     // Small prefill (M < 64), out-of-range verify (M > 16), and multi-row decode_batch stay strictly 1-CB.
     try testing.expect(!shouldFlushLayerAsync(.prefill, 32, 40, 3));
     try testing.expect(!shouldFlushLayerAsync(.tree_verify, 17, 40, 0));
-    try testing.expect(!shouldFlushLayerAsync(.tree_verify, 17, 40, 3));
-    try testing.expect(!shouldFlushLayerAsync(.decode_batch, 8, 40, 3));
+    try testing.expect(!shouldFlushLayerAsync(.tree_verify, 17, 40, 19));
+    try testing.expect(!shouldFlushLayerAsync(.decode_batch, 8, 40, 19));
 }
 
 test "forward_dataflow: [verify-ready] V01-V06 single-owner verifyReady accepts HINT4L and refuses every failing TSV path" {

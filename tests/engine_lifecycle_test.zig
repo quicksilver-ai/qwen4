@@ -262,6 +262,7 @@ test "engine: #42 generational handle retirement, double-close idempotency, conc
     eng.memory.?(h2, &mem2);
     try testing.expect(mem2.peak > 0);
     try testing.expect(eng.report_json.?(h2, .props, &rbuf, rbuf.len) > 0);
+    eng.close.?(h2);
 
     // 2. Concurrent readers + competing closers stress across 12 open/close generations.
     const ReaderCtx = struct {
@@ -376,6 +377,73 @@ test "engine: #42 generational handle retirement, double-close idempotency, conc
     vt_stop.store(true, .release);
     vt_reader.join();
     try testing.expectEqual(@as(u32, 0), vt_bad.load(.acquire));
+}
+
+test "engine_entry quicksilver#1627: a second open is refused while a model is open, and a failed open or a close allows the next" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = HINT8_CONFIG_JSON });
+
+    const dir_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer testing.allocator.free(dir_path);
+
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const qwen4.vtable.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy_ctx: u8 = 0;
+    const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = DummyHost.log, .wake = DummyHost.wake };
+    const good_req: qwen4.vtable.Open = .{
+        .model_dir = qwen4.vtable.Str.of(dir_path),
+        .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+        .config_json = qwen4.vtable.Str.of(HINT8_CONFIG_JSON),
+        .context = 1024,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\"}"),
+        .host = &host,
+    };
+    var bad_req = good_req;
+    bad_req.options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\"}");
+    var next_req = good_req;
+    next_req.context = 2048;
+
+    const eng = qwen4.engine_entry.loadEngineV2();
+    var info: qwen4.engine_entry.Info = .{};
+    var v: qwen4.engine_entry.Verdict = .{};
+
+    // The open that fails inside the model gives its place back.
+    try testing.expect(eng.open.?(&bad_req, &info, &v) == null);
+    try testing.expect(std.mem.indexOf(u8, v.whySlice(), "already runs a model") == null);
+
+    const first = eng.open.?(&good_req, &info, &v) orelse return error.TestUnexpectedResult;
+    defer eng.close.?(first);
+    try testing.expectEqual(@as(u32, 1024), info.context_window);
+
+    // The refusal comes before the options are read, and the open model keeps running.
+    for ([_]*const qwen4.vtable.Open{ &next_req, &bad_req }) |req| {
+        v = .{};
+        if (eng.open.?(req, &info, &v)) |second| {
+            eng.close.?(second);
+            return error.SecondModelOpened;
+        }
+        try testing.expectEqual(qwen4.engine_entry.Verdict.Code.failed, v.code);
+        try testing.expectEqualStrings("this process already runs a model; start another process for the second one", v.whySlice());
+    }
+    var mem: qwen4.engine_entry.Memory = .{};
+    eng.memory.?(first, &mem);
+    try testing.expect(mem.peak > 0);
+
+    eng.close.?(first);
+    const next = eng.open.?(&next_req, &info, &v) orelse return error.TestUnexpectedResult;
+    defer eng.close.?(next);
+    try testing.expectEqual(@as(u32, 2048), info.context_window);
+
+    // A late second close of the first model does not free the place of the next one.
+    eng.close.?(first);
+    try testing.expect(eng.open.?(&good_req, &info, &v) == null);
 }
 
 test "engine_entry #51: submit refuses prompt of exact context_window tokens even when max_tokens == 0" {

@@ -518,7 +518,7 @@ fn prefaultArenaPages(
 ) ExecutorError!void {
     const cap = arena_to_touch.capacity();
     const num_pages_u64 = cap / 16384;
-    if (num_pages_u64 == 0 or num_pages_u64 > std.math.maxInt(u32)) return;
+    if (num_pages_u64 == 0 or num_pages_u64 > std.math.maxInt(i32)) return;
     const num_pages: u32 = @intCast(num_pages_u64);
     const grid_x: u32 = (num_pages + 255) / 256;
     const sink_elems: i32 = @intCast(@as(u64, grid_x) * 8);
@@ -1039,7 +1039,7 @@ pub const MetalExecutor = struct {
                 const ext_prefixes = [_][]const u8{ weights.prefix, "model.language_model", "language_model.model", "model" };
                 for (ext_prefixes) |epfx| {
                     const lbase = std.fmt.bufPrint(&lb_ext, "{s}.layers.{d}", .{ epfx, ple_li }) catch continue;
-                    if (try mw.planWrappedPleTableAny(ext_idx, lbase)) |res| {
+                    if (try mw.planWrappedPleTableAnyWithRefusal(ext_idx, lbase, refusal_out)) |res| {
                         ple_arena_bytes = alignArenaCapacity(res.table.nbytes());
                         ext_ple_prefix = epfx;
                         has_ple_table = true;
@@ -1524,7 +1524,7 @@ pub const MetalExecutor = struct {
             const ple_li: u32 = resolved_cfg.ple_layer_idx orelse 1;
             const epfx = open_plan.ext_ple_prefix orelse weights.prefix;
             const lbase = std.fmt.bufPrint(&lb_ext, "{s}.layers.{d}", .{ epfx, ple_li }) catch return error.MissingPleTable;
-            const res = (try mw.loadWrappedPleTableAny(&pa, ext_idx, lbase)) orelse return error.MissingPleTable;
+            const res = (try mw.loadWrappedPleTableAnyWithRefusal(&pa, ext_idx, lbase, refusal_out)) orelse return error.MissingPleTable;
             weights.ple_table = res.table;
             weights.ple_format = res.format;
             weights.ple_row_bytes = res.row_bytes;
@@ -2144,6 +2144,10 @@ pub const MetalExecutor = struct {
         };
     }
 
+    fn willLogStepTiming(self: *const MetalExecutor, m: usize) bool {
+        return self.step_log_count < 16 or m >= 512;
+    }
+
     fn logStepTiming(
         self: *MetalExecutor,
         phase: []const u8,
@@ -2162,13 +2166,16 @@ pub const MetalExecutor = struct {
             const commit_wait_ms = rcpt.wall_elapsed_ms - rcpt.encode_elapsed_ms;
             const host_overhead_ms = commit_wait_ms - rcpt.gpu_elapsed_ms;
             std.debug.print(
-                "qwen4[step_timing]: call={d} phase={s} m={d} kv_pos={d} emit={} encode_ms={d:.2} gpu_ms={d:.2} wall_ms={d:.2} commit_wait_ms={d:.2} host_overhead_ms={d:.2} rt_jit_delta={d}\n",
+                "qwen4[step_timing]: call={d} phase={s} m={d} kv_pos={d} emit={} cbs={d} max_inflight={d} cap_waits={d} encode_ms={d:.2} gpu_ms={d:.2} wall_ms={d:.2} commit_wait_ms={d:.2} host_overhead_ms={d:.2} rt_jit_delta={d}\n",
                 .{
                     call_idx,
                     phase,
                     m,
                     kv_pos_before,
                     emit_logits,
+                    rcpt.command_buffers,
+                    rcpt.max_inflight,
+                    rcpt.cap_waits,
                     rcpt.encode_elapsed_ms,
                     rcpt.gpu_elapsed_ms,
                     rcpt.wall_elapsed_ms,
@@ -2351,6 +2358,7 @@ pub const MetalExecutor = struct {
             null,
             ple_ngram,
             telemetry,
+            self.willLogStepTiming(tokens.len),
         );
 
         if (do_df2_tap and sl.dflash2_tap_captured_rows > 0) {
@@ -3086,6 +3094,7 @@ pub const MetalExecutor = struct {
 
         // 3. Encode ENTIRE draft -> verify -> GPU argmax+finite chain into ONE CommandBuffer!
         var step = try gpu_step.StepScope.begin(&self.ctx, &self.scratch_arena);
+        step.track_inflight = self.willLogStepTiming(m_verify);
         errdefer step.abort();
         const enc = &step.enc;
         const vocab: i32 = @intCast(self.cfg.vocab_size);
@@ -3169,8 +3178,8 @@ pub const MetalExecutor = struct {
 
         // 3b. Read-only target verify (`[1 + cap]` rows) directly consuming `draft_ids_gpu` on GPU!
         // Passes `&self.ctx, &step` (with `prof_lm_split = false`) so `shouldFlushLayerAsync`
-        // kicks the GPU asynchronously after L0 and every 3 layers instead of stalling behind
-        // 40-layer CPU command encoding (0 drains, 0-ULP bit-exact).
+        // kicks the GPU asynchronously after L0 and mid-trunk (L19 on 40L -> 3 CBs total,
+        // strictly below `HoldContext.MAX_INFLIGHT_CBS = 10`, 0 drains, 0-ULP bit-exact).
         const meta = try forward_dataflow.encodeForwardStepIntoEncoder(
             self.ctx.dev,
             &self.ctx.pipelines,
@@ -3254,6 +3263,8 @@ pub const MetalExecutor = struct {
             .encode_elapsed_ms = gpu_step.elapsedMs(t_start_ns, t_before_commit_ns),
             .wall_elapsed_ms = gpu_step.elapsedMs(t_start_ns, t_after_commit_ns),
             .total_kernel_calls = telemetry.total(),
+            .max_inflight = step.max_inflight,
+            .cap_waits = step.cap_waits,
         };
         self.last_receipt = rcpt;
         self.logStepTiming("spec_chain", m_verify, kv0, true, rcpt, rt0);
@@ -3578,6 +3589,7 @@ pub const MetalExecutor = struct {
         };
 
         var step = try gpu_step.StepScope.begin(&self.ctx, &self.scratch_arena);
+        step.track_inflight = self.willLogStepTiming(m_verify);
         errdefer step.abort();
         var enc = &step.enc;
 
@@ -3718,6 +3730,8 @@ pub const MetalExecutor = struct {
             .encode_elapsed_ms = gpu_step.elapsedMs(t_start_ns, t_before_commit_ns),
             .wall_elapsed_ms = gpu_step.elapsedMs(t_start_ns, t_after_commit_ns),
             .total_kernel_calls = telemetry.total(),
+            .max_inflight = step.max_inflight,
+            .cap_waits = step.cap_waits,
         };
         self.last_receipt = rcpt;
         self.logStepTiming(if (prep.is_branching_tree) "verify_tree" else "verify_lin", m_verify, kv0, true, rcpt, rt0);
@@ -4452,8 +4466,9 @@ pub const MetalExecutor = struct {
         } else if (mtp_host != null and (any_qsa_new or any_qsa_rem)) {
             enc.memoryBarrierBuffers();
         }
+        var mtp_commit_cursor_opt: ?spec_decode.MtpCursorState = null;
         if (mtp_host) |mh| {
-            try drafter_mtp.encodeMtpCommit(
+            mtp_commit_cursor_opt = try drafter_mtp.encodeMtpCommit(
                 dev,
                 pcache,
                 enc,
@@ -4580,6 +4595,7 @@ pub const MetalExecutor = struct {
         try finalizeCommitSlotCursors(
             sl,
             vc,
+            mtp_commit_cursor_opt,
             if (slot < self.dflash2_slots.len) &self.dflash2_slots[slot] else null,
             df2_commit_plan_opt,
             base_pos,
@@ -4670,6 +4686,7 @@ pub const MetalExecutor = struct {
     pub fn finalizeCommitSlotCursors(
         sl: *forward_dataflow.SlotDataflowState,
         vc: *spec_decode.VerifyCaptureState,
+        mtp_commit_cursor_opt: ?spec_decode.MtpCursorState,
         df2_slot_opt: ?*drafter_dflash2.DFlash2SlotState,
         df2_commit_plan_opt: ?drafter_dflash2.DFlash2SlotState.RingWritePlan,
         base_pos: u32,
@@ -4686,6 +4703,9 @@ pub const MetalExecutor = struct {
             vc.clearActive();
             sl.dirty = true;
             return error.NonFiniteLogits;
+        }
+        if (mtp_commit_cursor_opt) |mc| {
+            if (sl.mtp) |*ms| ms.applyCursorState(mc);
         }
         if (df2_commit_plan_opt) |df2_plan| {
             if (df2_slot_opt) |ds| ds.commitAppendPlan(df2_plan);
@@ -5335,11 +5355,27 @@ test "metal_executor: finalizeCommitSlotCursors keeps GPU slot state unchanged o
     const pending_tl = [_]u32{1};
 
     // Non-finite draft: must fail closed BEFORE advancing any cursor, clear vc.active_len, and set sl.dirty.
+    const mtp_next: spec_decode.MtpCursorState = .{ .head_seq_offset = 45, .last_pos = 44, .has_last_stream = true };
+    sl.mtp = .{
+        .k_cache = logits_t,
+        .v_cache = logits_t,
+        .qsa_k_pool = logits_t,
+        .qsa_k_raw_tail = logits_t,
+        .last_stream = logits_t,
+        .draft_k = logits_t,
+        .draft_v = logits_t,
+        .draft_kraw = logits_t,
+        .draft_stream = logits_t,
+        .head_seq_offset = 42,
+        .last_pos = 41,
+        .has_last_stream = true,
+    };
     try testing.expectError(
         error.NonFiniteLogits,
-        MetalExecutor.finalizeCommitSlotCursors(&sl, &vc, &df2_slot, df2_plan, 42, 3, 1, &pending_nb, &pending_tl, true, null, &.{ 1, 2, 3 }, true),
+        MetalExecutor.finalizeCommitSlotCursors(&sl, &vc, mtp_next, &df2_slot, df2_plan, 42, 3, 1, &pending_nb, &pending_tl, true, null, &.{ 1, 2, 3 }, true),
     );
     try testing.expectEqual(@as(u32, 42), sl.kv_pos);
+    try testing.expectEqual(@as(u32, 42), sl.mtp.?.head_seq_offset);
     try testing.expectEqual(@as(u1, 0), sl.gdnBufIdx(0));
     try testing.expectEqual(@as(u32, 10), qsa_nb[0]);
     try testing.expectEqual(@as(u32, 2), qsa_tl[0]);
@@ -5350,8 +5386,9 @@ test "metal_executor: finalizeCommitSlotCursors keeps GPU slot state unchanged o
 
     // Finite draft: advances all cursors atomically.
     vc.active_len = 4;
-    try MetalExecutor.finalizeCommitSlotCursors(&sl, &vc, &df2_slot, df2_plan, 42, 3, 1, &pending_nb, &pending_tl, true, null, &.{ 1, 2, 3 }, false);
+    try MetalExecutor.finalizeCommitSlotCursors(&sl, &vc, mtp_next, &df2_slot, df2_plan, 42, 3, 1, &pending_nb, &pending_tl, true, null, &.{ 1, 2, 3 }, false);
     try testing.expectEqual(@as(u32, 45), sl.kv_pos);
+    try testing.expectEqual(@as(u32, 45), sl.mtp.?.head_seq_offset);
     try testing.expectEqual(@as(u1, 1), sl.gdnBufIdx(0));
     try testing.expectEqual(@as(u32, 11), qsa_nb[0]);
     try testing.expectEqual(@as(u32, 1), qsa_tl[0]);

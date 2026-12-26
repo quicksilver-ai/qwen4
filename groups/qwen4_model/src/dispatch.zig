@@ -2009,6 +2009,126 @@ pub fn encodeQsaPoolKPrep(
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
+// ── 17. Tree-Aware Dense GQA SDPA (`DenseSdpaTreeD256Core`, D=256) ──────────
+
+pub const DenseSdpaTreeD256Args = struct {
+    /// Query `[1, hq, sq_len, 256]` bf16 (`1 <= sq_len <= 16`).
+    q: qs.Tensor,
+    /// Persistent KV history `[1, hkv, hist_kv_cap, 256]` bf16 (`kv_pos <= hist_kv_cap`).
+    k_hist: qs.Tensor,
+    v_hist: qs.Tensor,
+    /// Candidate KV `[1, hkv, cand_kv_cap, 256]` bf16 (`sq_len <= cand_kv_cap`).
+    k_cand: qs.Tensor,
+    v_cand: qs.Tensor,
+    /// Per-node ancestor bitmask `[>= sq_len]` u32 (0 => linear causal `0..sq`; otherwise bit `sq`
+    /// must be set and no bit above `sq` may be set).
+    anc_masks: qs.Tensor,
+    /// Output `[1, hq, sq_len, 256]` bf16.
+    out: qs.Tensor,
+    kv_pos: u32,
+    scale: f32,
+};
+
+pub fn validateDenseSdpaTreeAncMasks(anc_masks: qs.Tensor, sq_len: u32) DispatchError!void {
+    if (sq_len == 0 or sq_len > 16) return error.InvalidShape;
+    const anc_host = anc_masks.hostSlice(u32) orelse return error.InvalidShape;
+    if (anc_host.len < sq_len) return error.InvalidShape;
+    for (0..sq_len) |sq| {
+        const mask = anc_host[sq];
+        if (mask != 0) {
+            const self_bit: u32 = @as(u32, 1) << @intCast(sq);
+            const allowed: u32 = (@as(u32, 1) << @as(u5, @intCast(sq + 1))) - 1;
+            if ((mask & self_bit) == 0 or (mask & ~allowed) != 0) return error.InvalidShape;
+        }
+    }
+}
+
+pub fn encodeDenseSdpaTreeD256(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    args: DenseSdpaTreeD256Args,
+) DispatchError!DispatchResult {
+    const facts: op_contract.Facts(contracts.DenseSdpaTreeD256Arg) = .init(.{
+        .q = args.q.facts(),
+        .k_hist = args.k_hist.facts(),
+        .v_hist = args.v_hist.facts(),
+        .k_cand = args.k_cand.facts(),
+        .v_cand = args.v_cand.facts(),
+        .anc_masks = args.anc_masks.facts(),
+        .out = args.out.facts(),
+    });
+    const val = try op_contract.validate(&contracts.DENSE_SDPA_TREE_D256_CONTRACT, .metal, &facts, .{
+        .kv_pos = args.kv_pos,
+        .scale = args.scale,
+    });
+    const d = val.dims;
+    try validateDenseSdpaTreeAncMasks(args.anc_masks, d.sq_len);
+
+    const root = graphs.graph_qwen4_dense_sdpa_tree_d256_bf16.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_dense_sdpa_tree_d256_bf16_metal_fn,
+        .msl_source = fusion_gen.qwen4_dense_sdpa_tree_d256_bf16_metal_msl,
+        .math_mode = fusion_gen.qwen4_dense_sdpa_tree_d256_bf16_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 1024) return error.OccupancyFloorViolated;
+
+    const p: graphs.DenseSdpaTreeD256Params = .{
+        .hq = d.hq,
+        .hkv = d.hkv,
+        .sq_len = d.sq_len,
+        .kv_pos = args.kv_pos,
+        .hist_kv_cap = d.hist_kv_cap,
+        .cand_kv_cap = d.cand_kv_cap,
+        .scale_bits = @bitCast(args.scale),
+    };
+    const grid = [3]u32{ d.sq_len, d.hq, 1 };
+    const tg = [3]u32{ 1024, 1, 1 };
+    const ticket = val.ticket();
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(args.q, comptime bufSlot(root, "q"));
+    try enc.setTensorReadOnly(args.k_hist, comptime bufSlot(root, "k_hist"));
+    try enc.setTensorReadOnly(args.v_hist, comptime bufSlot(root, "v_hist"));
+    try enc.setTensorReadOnly(args.k_cand, comptime bufSlot(root, "k_cand"));
+    try enc.setTensorReadOnly(args.v_cand, comptime bufSlot(root, "v_cand"));
+    try enc.setTensorReadOnly(args.anc_masks, comptime bufSlot(root, "anc_masks"));
+    try enc.setTensor(args.out, comptime bufSlot(root, "out"));
+    try enc.setValue(graphs.DenseSdpaTreeD256Params, &p, comptime paramsSlot(root));
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
+test "qwen4_model dispatch: validateDenseSdpaTreeAncMasks accepts valid trees and refuses all 4 malformed cases" {
+    // Valid: all-zero linear fallback + valid 4-node branching tree (0 <- 1, 0 <- 2 <- 3).
+    var ok_zero = [_]u32{ 0, 0, 0, 0 };
+    const t_zero = try qs.Tensor.initContiguous(@ptrCast(&ok_zero), 0, @ptrCast(&ok_zero), &.{4}, .uint32);
+    try validateDenseSdpaTreeAncMasks(t_zero, 4);
+
+    var ok_tree = [_]u32{ 0b0001, 0b0011, 0b0101, 0b1101 };
+    const t_tree = try qs.Tensor.initContiguous(@ptrCast(&ok_tree), 0, @ptrCast(&ok_tree), &.{4}, .uint32);
+    try validateDenseSdpaTreeAncMasks(t_tree, 4);
+
+    // 1. Missing self-bit on node 2 (mask=0b0001 lacks bit 2)
+    var bad_self = [_]u32{ 0b0001, 0b0011, 0b0001, 0b1101 };
+    const t_self = try qs.Tensor.initContiguous(@ptrCast(&bad_self), 0, @ptrCast(&bad_self), &.{4}, .uint32);
+    try std.testing.expectError(error.InvalidShape, validateDenseSdpaTreeAncMasks(t_self, 4));
+
+    // 2. Bit above sq on node 1 (bit 2 set on sq=1)
+    var bad_above_sq = [_]u32{ 0b0001, 0b0111, 0b0101, 0b1101 };
+    const t_above_sq = try qs.Tensor.initContiguous(@ptrCast(&bad_above_sq), 0, @ptrCast(&bad_above_sq), &.{4}, .uint32);
+    try std.testing.expectError(error.InvalidShape, validateDenseSdpaTreeAncMasks(t_above_sq, 4));
+
+    // 3. Bit >= sq_len (bit 4 set on sq=3 with sq_len=4)
+    var bad_ge_sqlen = [_]u32{ 0b0001, 0b0011, 0b0101, 0b11101 };
+    const t_ge_sqlen = try qs.Tensor.initContiguous(@ptrCast(&bad_ge_sqlen), 0, @ptrCast(&bad_ge_sqlen), &.{4}, .uint32);
+    try std.testing.expectError(error.InvalidShape, validateDenseSdpaTreeAncMasks(t_ge_sqlen, 4));
+
+    // 4. Bit >= 16 (bit 16 set on sq=3)
+    var bad_ge_16 = [_]u32{ 0b0001, 0b0011, 0b0101, (1 << 16) | 0b1101 };
+    const t_ge_16 = try qs.Tensor.initContiguous(@ptrCast(&bad_ge_16), 0, @ptrCast(&bad_ge_16), &.{4}, .uint32);
+    try std.testing.expectError(error.InvalidShape, validateDenseSdpaTreeAncMasks(t_ge_16, 4));
+}
+
 test "qwen4_model dispatch: verifyPleParamsMatch & verifyIndexBounds refuse mismatched/OOB inputs (#102/#109)" {
     var ps_buf: [81]i64 = @splat(0);
     ps_buf[0] = 15; // total_tokens
