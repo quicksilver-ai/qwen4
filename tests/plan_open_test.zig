@@ -2250,8 +2250,10 @@ test "planOpen (#139): single-owner MTP scratch covers HINT8/oQ4e prefill observ
         .{ .label = "hint8_real_256e_c256_32k", .route = .hint8, .experts = 256, .topk = 8, .vocab = 248320, .chunk = 256, .ctx = 32768, .has_ple = true, .fast_caps = all_fast },
         .{ .label = "hint8_real_256e_c512_32k", .route = .hint8, .experts = 256, .topk = 8, .vocab = 248320, .chunk = 512, .ctx = 32768, .has_ple = true, .fast_caps = all_fast },
         .{ .label = "hint8_real_256e_c2048_32k", .route = .hint8, .experts = 256, .topk = 8, .vocab = 248320, .chunk = 2048, .ctx = 32768, .has_ple = true, .fast_caps = all_fast },
+        .{ .label = "hint8_real_256e_c2048_64k_split", .route = .hint8, .experts = 256, .topk = 8, .vocab = 248320, .chunk = 2048, .ctx = 65536, .has_ple = true, .fast_caps = all_fast },
         .{ .label = "hint8_real_256e_c18432_32k", .route = .hint8, .experts = 256, .topk = 8, .vocab = 248320, .chunk = 18432, .ctx = 32768, .has_ple = true, .fast_caps = all_fast },
         .{ .label = "oq4e_real_256e_c2048_32k", .route = .oq4e, .experts = 256, .topk = 8, .vocab = 248320, .chunk = 2048, .ctx = 32768, .has_ple = true, .fast_caps = oq4e_fast },
+        .{ .label = "oq4e_real_256e_c2048_64k_split", .route = .oq4e, .experts = 256, .topk = 8, .vocab = 248320, .chunk = 2048, .ctx = 65536, .has_ple = true, .fast_caps = oq4e_fast },
     };
 
     for (cases) |tc| {

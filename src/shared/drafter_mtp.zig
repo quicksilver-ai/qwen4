@@ -1033,6 +1033,7 @@ const DraftStepScratch = struct {
     const SparseAttn = struct {
         scores_f32: qs.Tensor,
         ids_1: qs.Tensor,
+        split_local_m: ?qs.Tensor,
         pacc: qs.Tensor,
         pml: qs.Tensor,
     };
@@ -1165,6 +1166,10 @@ fn allocDraftStepScratch(
     const sparse_attn: ?DraftStepScratch.SparseAttn = if (sc_cfg.use_sparse) .{
         .scores_f32 = try scratch.allocTensor(&.{ 1, 1, @intCast(@max(sc_cfg.nb_tot, 1)) }, .float32),
         .ids_1 = try scratch.allocTensor(&.{ 1, 1, @intCast(block_topk) }, .int32),
+        .split_local_m = if (turbonax_qsa.shouldUseSplitSelect(.float32, 1, sc_cfg.nb_tot, block_topk))
+            try scratch.allocTensor(&.{ 1, 1, @intCast(turbonax_qsa.SELECT_SPLIT_G * turbonax_qsa.SELECT_SPLIT_TOPK) }, .int32)
+        else
+            null,
         .pacc = try scratch.allocTensor(&.{ 1, 16, @intCast(sc_cfg.sparse_n_splits), 256 }, .float32),
         .pml = try scratch.allocTensor(&.{ 1, 16, @intCast(sc_cfg.sparse_n_splits), 2 }, .float32),
     } else null;
@@ -1618,9 +1623,10 @@ pub fn encodeMtpDraftChain(
             enc.memoryBarrierBuffers();
 
             const ids_1 = sp.ids_1;
-            _ = try turbonax_qsa.encodeSelectPacked(dev, pcache, enc, .{
+            _ = try turbonax_qsa.encodeSelectAuto(dev, pcache, enc, .{
                 .scores = scores_f32,
                 .ids = ids_1,
+                .local_ids = sp.split_local_m,
                 .q_offset = @intCast(total_kv - 1),
                 .ratio = qsa_blk_sz,
                 .policy = .f32_t512_k512_d11,
@@ -2263,4 +2269,86 @@ test "drafter_mtp: requiredChainedScratchBytes is single-owner zero-drift upper 
         try testing.expect(dcur.high_water + forward_dataflow.maxMoeM1ScratchBytes(dense_cfg, 512) <= dense_32k);
     }
     try testing.expect(dense_32k > 64 * 1024 * 1024);
+
+    // #96 + #139: 64K+ context (`nb >= 16384 = SELECT_SPLIT_MIN_NB`) activates split-select
+    // `split_local_m` inside `allocDraftStepScratch`, and `requiredChainedScratchBytes` strictly
+    // bounds the runtime high-water (`observed <= planned`) for both `ctx=65536` and `ctx=131072`.
+    const nb_split: u32 = turbonax_qsa.SELECT_SPLIT_MIN_NB;
+    try testing.expect(!turbonax_qsa.shouldUseSplitSelect(.float32, 1, nb_split - 1, 512));
+    try testing.expect(turbonax_qsa.shouldUseSplitSelect(.float32, 1, nb_split, 512));
+
+    var below_cur = ScratchCursor.initPlan();
+    const ds_below = try allocDraftStepScratch(&below_cur, .{
+        .cfg = cfg,
+        .is_oq4e = false,
+        .fc_hid_flat = false,
+        .can_joined_prep = true,
+        .use_sparse = true,
+        .nb_tot = nb_split - 1,
+        .sparse_n_splits = turbonax_qsa.graphs.DECODE_NS_65,
+        .total_kv = 2058,
+        .o_proj_hint8 = true,
+        .use_sigtab_gate = false,
+        .use_q2_lm_head = false,
+        .q2_k_dim = cfg.hidden_size,
+        .q2_vocab = cfg.vocab_size,
+        .lm_direct_f32 = false,
+    }, null, null, null);
+    try testing.expect(ds_below.sparse_attn.?.split_local_m == null);
+
+    var at_cur = ScratchCursor.initPlan();
+    const ds_at = try allocDraftStepScratch(&at_cur, .{
+        .cfg = cfg,
+        .is_oq4e = false,
+        .fc_hid_flat = false,
+        .can_joined_prep = true,
+        .use_sparse = true,
+        .nb_tot = nb_split,
+        .sparse_n_splits = turbonax_qsa.graphs.DECODE_NS_65,
+        .total_kv = 2058,
+        .o_proj_hint8 = true,
+        .use_sigtab_gate = false,
+        .use_q2_lm_head = false,
+        .q2_k_dim = cfg.hidden_size,
+        .q2_vocab = cfg.vocab_size,
+        .lm_direct_f32 = false,
+    }, null, null, null);
+    try testing.expect(ds_at.sparse_attn.?.split_local_m != null);
+    const expected_split_bytes: u64 = @as(u64, turbonax_qsa.SELECT_SPLIT_G) * @as(u64, turbonax_qsa.SELECT_SPLIT_TOPK) * 4;
+    try testing.expect(at_cur.high_water >= below_cur.high_water + expected_split_bytes);
+
+    for ([_]u32{ 65536, 131072 }) |ctx_big| {
+        const planned_c1 = requiredChainedScratchBytes(.{
+            .cfg = cfg,
+            .active_route = .hint8,
+            .max_prefill_chunk = 1,
+            .context_window = ctx_big,
+            .sh_inter = 512,
+        });
+        var host_cur = ScratchCursor.initPlan();
+        _ = try allocDraftChainHostTensors(&host_cur, cfg, spec_decode.MAX_DRAFT_TOKENS, spec_decode.MAX_VERIFY_TOKENS);
+        _ = try host_cur.allocTensor(&.{@intCast(spec_decode.MAX_VERIFY_TOKENS)}, .int32);
+        _ = try host_cur.allocTensor(&.{ 1, @intCast(@max(cfg.ple.ngram_size, 2)) }, .uint32);
+        var step_cur = ScratchCursor.initPlan();
+        const nb_big: u32 = ctx_big / 4 + 2;
+        const ds_big = try allocDraftStepScratch(&step_cur, .{
+            .cfg = cfg,
+            .is_oq4e = false,
+            .fc_hid_flat = false,
+            .can_joined_prep = false,
+            .use_sparse = true,
+            .nb_tot = nb_big,
+            .sparse_n_splits = turbonax_qsa.graphs.DECODE_NS_65,
+            .total_kv = 2058,
+            .o_proj_hint8 = false,
+            .use_sigtab_gate = false,
+            .use_q2_lm_head = true,
+            .q2_k_dim = cfg.hidden_size,
+            .q2_vocab = cfg.vocab_size,
+            .lm_direct_f32 = false,
+        }, null, null, null);
+        try testing.expect(ds_big.sparse_attn.?.split_local_m != null);
+        const observed_big = host_cur.high_water + step_cur.high_water + forward_dataflow.maxMoeM1ScratchBytes(cfg, 512);
+        try testing.expect(observed_big <= planned_c1);
+    }
 }
