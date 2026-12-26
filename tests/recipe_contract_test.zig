@@ -377,8 +377,33 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
         try testing.expectEqualStrings("rdna4/gfx1151-strix-halo", set.recipes[sel.chain[1]].name);
     }
 
+    // 3b. Real-silicon Strix Halo where Linux MemTotal exposes 125 GiB after BIOS carveout:
+    //     MUST still auto-select `rdna4/default -> rdna4/gfx1151-strix-halo`.
+    var strix_halo_125g = try qd.testProfile(testing.allocator, .{
+        .vendor = qd.Vendor.amd,
+        .os = qd.Os.linux,
+        .arch = qd.Arch.x86_64,
+        .gpu_family = "gfx1151",
+        .vram_gb = 125,
+        .total_memory_bytes = @as(u64, 125) * 1024 * 1024 * 1024,
+        .unified_memory = true,
+        .endpoints = &[_][]const u8{"rdna4"},
+        .features = &[_][]const u8{ "rdna35", "wmma_bf16", "wmma_int8", "wave32" },
+    }, .host);
+    defer strix_halo_125g.deinit(testing.allocator);
+
+    {
+        var diag: qd.recipes.SelectDiagnostic = .{};
+        var sel = try qd.recipes.selectChain(testing.allocator, &set, &strix_halo_125g, "rdna4", null, null, &diag);
+        defer sel.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 2), sel.chain.len);
+        try testing.expectEqualStrings("rdna4/default", set.recipes[sel.chain[0]].name);
+        try testing.expectEqualStrings("rdna4/gfx1151-strix-halo", set.recipes[sel.chain[1]].name);
+    }
+
     // 4. AMD Radeon R9700 (gfx1201, RDNA 4, 32 GiB discrete, Linux x86_64):
     //    default chain resolves to `rdna4/default -> rdna4/gfx1201-r9700`.
+    //    Features match `quickdevice/src/probe.zig` (`rdna4`, `wmma_bf16`, `wmma_fp8`, `wave32`).
     var r9700 = try qd.testProfile(testing.allocator, .{
         .vendor = qd.Vendor.amd,
         .os = qd.Os.linux,
@@ -388,7 +413,7 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
         .total_memory_bytes = @as(u64, 32) * 1024 * 1024 * 1024,
         .unified_memory = false,
         .endpoints = &[_][]const u8{"rdna4"},
-        .features = &[_][]const u8{ "rdna4", "wmma_bf16", "wmma_int8", "wave32" },
+        .features = &[_][]const u8{ "rdna4", "wmma_bf16", "wmma_fp8", "wave32" },
     }, .host);
     defer r9700.deinit(testing.allocator);
 
@@ -399,5 +424,27 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
         try testing.expectEqual(@as(usize, 2), sel.chain.len);
         try testing.expectEqualStrings("rdna4/default", set.recipes[sel.chain[0]].name);
         try testing.expectEqualStrings("rdna4/gfx1201-r9700", set.recipes[sel.chain[1]].name);
+    }
+
+    // 4b. 16 GiB gfx1201 (RX 9070 / 9070 XT) MUST NOT select the 32 GiB R9700 recipe (`memory_gb: 32`).
+    var rx9070 = try qd.testProfile(testing.allocator, .{
+        .vendor = qd.Vendor.amd,
+        .os = qd.Os.linux,
+        .arch = qd.Arch.x86_64,
+        .gpu_family = "gfx1201",
+        .vram_gb = 16,
+        .total_memory_bytes = @as(u64, 16) * 1024 * 1024 * 1024,
+        .unified_memory = false,
+        .endpoints = &[_][]const u8{"rdna4"},
+        .features = &[_][]const u8{ "rdna4", "wmma_bf16", "wmma_fp8", "wave32" },
+    }, .host);
+    defer rx9070.deinit(testing.allocator);
+
+    {
+        var diag: qd.recipes.SelectDiagnostic = .{};
+        var sel = try qd.recipes.selectChain(testing.allocator, &set, &rx9070, "rdna4", null, null, &diag);
+        defer sel.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 1), sel.chain.len);
+        try testing.expectEqualStrings("rdna4/default", set.recipes[sel.chain[0]].name);
     }
 }

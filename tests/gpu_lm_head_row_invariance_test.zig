@@ -194,6 +194,8 @@ test "LM-head #84: direct HINT8 M=2,3,4,8 BF16-rounded logits match M=1 plain de
 
     // 1. Reference: M=1 plain decode (`encodeLinear(..., logits_bf16)` -> `cast(bf16 -> f32)`).
     var ref_ids: [ROWS]i32 = undefined;
+    const ref_logits_bf16 = try alloc.alloc(u16, ROWS * V_SERVED);
+    defer alloc.free(ref_logits_bf16);
     for (0..ROWS) |r| {
         const xr = try sliceRows(x_all, r, 1, K_SERVED, .bfloat16);
         const lb1 = try sliceRows(logits_bf16, 0, 1, V_SERVED, .bfloat16);
@@ -224,7 +226,14 @@ test "LM-head #84: direct HINT8 M=2,3,4,8 BF16-rounded logits match M=1 plain de
         _ = try cb.commitAndWait();
 
         try std.testing.expectEqual(@as(u32, 0), nf_flag.hostSlice(u32).?[0]);
-        const cpu_id = argmaxLowestF32(lf1.hostSlice(f32).?);
+        const row_f32 = lf1.hostSlice(f32).?;
+        const dst_ref = ref_logits_bf16[r * V_SERVED .. (r + 1) * V_SERVED];
+        for (row_f32, 0..) |v, j| {
+            const b16 = qs.f32ToBf16(v);
+            try std.testing.expectEqual(@as(u32, @bitCast(v)), @as(u32, @bitCast(qs.bf16ToF32(b16))));
+            dst_ref[j] = b16;
+        }
+        const cpu_id = argmaxLowestF32(row_f32);
         const gpu_id = am_out.hostSlice(i32).?[0];
         try std.testing.expectEqual(cpu_id, gpu_id);
         ref_ids[r] = cpu_id;
@@ -236,6 +245,11 @@ test "LM-head #84: direct HINT8 M=2,3,4,8 BF16-rounded logits match M=1 plain de
         var diffs_argmax: usize = 0;
         var diffs_topk1: usize = 0;
         var non_exact_bf16: usize = 0;
+        var bit_diffs: usize = 0;
+        var first_diff_row: usize = 0;
+        var first_diff_col: usize = 0;
+        var first_ref_bits: u32 = 0;
+        var first_got_bits: u32 = 0;
 
         var base: usize = 0;
         while (base + m <= ROWS) : (base += m) {
@@ -280,8 +294,20 @@ test "LM-head #84: direct HINT8 M=2,3,4,8 BF16-rounded logits match M=1 plain de
             const tk_s = tk_oi.hostSlice(i32).?;
             for (0..m) |r| {
                 const row_f32 = lf_s[r * V_SERVED .. (r + 1) * V_SERVED];
-                for (row_f32) |v| {
+                const ref_row = ref_logits_bf16[(base + r) * V_SERVED .. (base + r + 1) * V_SERVED];
+                for (row_f32, 0..) |v, j| {
                     if (!isExactBf16(v)) non_exact_bf16 += 1;
+                    const got_bits: u32 = @bitCast(v);
+                    const ref_bits: u32 = @bitCast(qs.bf16ToF32(ref_row[j]));
+                    if (got_bits != ref_bits) {
+                        if (bit_diffs == 0) {
+                            first_diff_row = base + r;
+                            first_diff_col = j;
+                            first_ref_bits = ref_bits;
+                            first_got_bits = got_bits;
+                        }
+                        bit_diffs += 1;
+                    }
                 }
                 const want = ref_ids[base + r];
                 if (argmaxLowestF32(row_f32) != want) diffs_cpu += 1;
@@ -289,7 +315,23 @@ test "LM-head #84: direct HINT8 M=2,3,4,8 BF16-rounded logits match M=1 plain de
                 if (tk_s[r] != want) diffs_topk1 += 1;
             }
         }
+        if (bit_diffs > 0) {
+            std.debug.print(
+                "FAIL direct HINT8 M={d}: bit_diffs={d} (first row={d} vocab={d} ref=0x{x:0>8} ({d}) got=0x{x:0>8} ({d}))\n",
+                .{
+                    m,
+                    bit_diffs,
+                    first_diff_row,
+                    first_diff_col,
+                    first_ref_bits,
+                    @as(f32, @bitCast(first_ref_bits)),
+                    first_got_bits,
+                    @as(f32, @bitCast(first_got_bits)),
+                },
+            );
+        }
         try std.testing.expectEqual(@as(usize, 0), non_exact_bf16);
+        try std.testing.expectEqual(@as(usize, 0), bit_diffs);
         try std.testing.expectEqual(@as(usize, 0), diffs_cpu);
         try std.testing.expectEqual(@as(usize, 0), diffs_argmax);
         try std.testing.expectEqual(@as(usize, 0), diffs_topk1);
@@ -602,6 +644,8 @@ test "LM-head #84: served verify path (M=2,3,4,8) matches M=1 plain decode 0 dif
 
     // 1. Plain decode reference (`M=1`, `.decode_batch`) through the served forward path.
     var ref_ids: [N_TOKS]i32 = undefined;
+    const ref_logits_bf16 = try alloc.alloc(u16, N_TOKS * V_SERVED);
+    defer alloc.free(ref_logits_bf16);
     var non_zero_count: usize = 0;
     for (0..N_TOKS) |ti| {
         try sc_arena.reset();
@@ -658,20 +702,32 @@ test "LM-head #84: served verify path (M=2,3,4,8) matches M=1 plain decode 0 dif
         _ = try cb.commitAndWait();
 
         try std.testing.expectEqual(@as(u32, 0), nf_flag.hostSlice(u32).?[0]);
+        const row_f32 = lf1.hostSlice(f32).?;
+        const dst_ref = ref_logits_bf16[ti * V_SERVED .. (ti + 1) * V_SERVED];
+        for (row_f32, 0..) |v, j| {
+            const b16 = qs.f32ToBf16(v);
+            try std.testing.expectEqual(@as(u32, @bitCast(v)), @as(u32, @bitCast(qs.bf16ToF32(b16))));
+            dst_ref[j] = b16;
+        }
         const id = am_out.hostSlice(i32).?[0];
-        try std.testing.expectEqual(argmaxLowestF32(lf1.hostSlice(f32).?), id);
+        try std.testing.expectEqual(argmaxLowestF32(row_f32), id);
         if (id != 0) non_zero_count += 1;
         ref_ids[ti] = id;
     }
     try std.testing.expect(non_zero_count >= N_TOKS - 1);
 
     // 2. Served verify path (`.tree_verify`) at M=2, 3, 4, 8: must match M=1 plain decode with
-    //    0 differing tokens, take `prof_lm_direct_f32 == true`, emit exact BF16 logits, and
-    //    never touch the corrupted `weights.lm_head_q2`.
+    //    0 bit differences across all logits and 0 differing tokens, take `prof_lm_direct_f32 == true`,
+    //    emit exact BF16 logits, and never touch the corrupted `weights.lm_head_q2`.
     for ([_]usize{ 2, 3, 4, 8 }) |m| {
         var diffs_argmax: usize = 0;
         var diffs_topk1: usize = 0;
         var non_exact_bf16: usize = 0;
+        var bit_diffs: usize = 0;
+        var first_diff_row: usize = 0;
+        var first_diff_col: usize = 0;
+        var first_ref_bits: u32 = 0;
+        var first_got_bits: u32 = 0;
 
         var base: usize = 0;
         while (base + m <= N_TOKS) : (base += m) {
@@ -748,15 +804,43 @@ test "LM-head #84: served verify path (M=2,3,4,8) matches M=1 plain decode 0 dif
             const tk_s = tk_oi.hostSlice(i32).?;
             for (0..m) |r| {
                 const row_f32 = lf_s[r * V_SERVED .. (r + 1) * V_SERVED];
-                for (row_f32) |v| {
+                const ref_row = ref_logits_bf16[(base + r) * V_SERVED .. (base + r + 1) * V_SERVED];
+                for (row_f32, 0..) |v, j| {
                     if (!isExactBf16(v)) non_exact_bf16 += 1;
+                    const got_bits: u32 = @bitCast(v);
+                    const ref_bits: u32 = @bitCast(qs.bf16ToF32(ref_row[j]));
+                    if (got_bits != ref_bits) {
+                        if (bit_diffs == 0) {
+                            first_diff_row = base + r;
+                            first_diff_col = j;
+                            first_ref_bits = ref_bits;
+                            first_got_bits = got_bits;
+                        }
+                        bit_diffs += 1;
+                    }
                 }
                 const want = ref_ids[base + r];
                 if (am_s[r] != want) diffs_argmax += 1;
                 if (tk_s[r] != want) diffs_topk1 += 1;
             }
         }
+        if (bit_diffs > 0) {
+            std.debug.print(
+                "FAIL served verify M={d}: bit_diffs={d} (first row={d} vocab={d} ref=0x{x:0>8} ({d}) got=0x{x:0>8} ({d}))\n",
+                .{
+                    m,
+                    bit_diffs,
+                    first_diff_row,
+                    first_diff_col,
+                    first_ref_bits,
+                    @as(f32, @bitCast(first_ref_bits)),
+                    first_got_bits,
+                    @as(f32, @bitCast(first_got_bits)),
+                },
+            );
+        }
         try std.testing.expectEqual(@as(usize, 0), non_exact_bf16);
+        try std.testing.expectEqual(@as(usize, 0), bit_diffs);
         try std.testing.expectEqual(@as(usize, 0), diffs_argmax);
         try std.testing.expectEqual(@as(usize, 0), diffs_topk1);
     }
