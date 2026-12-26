@@ -8,6 +8,7 @@
 //! is a different error, and is logged here with its path.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const fsopen = @import("fsopen");
 const logits_dump = @import("quickengine_abi").logits_dump;
 
@@ -37,6 +38,12 @@ pub const Shard = struct {
 
     pub fn size(self: *const Shard) u64 {
         return self.file.size;
+    }
+
+    /// Turns readahead off (macOS), for a file that is read in small pieces at random offsets.
+    pub fn disableReadahead(self: *const Shard) void {
+        const F_RDAHEAD: c_int = 45; // <sys/fcntl.h>
+        if (comptime builtin.os.tag == .macos) _ = std.c.fcntl(self.file.fd, F_RDAHEAD, @as(c_int, 0));
     }
 
     /// Fills `dst` from `offset`. A file that ends earlier is an error.

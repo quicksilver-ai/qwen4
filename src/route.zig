@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const ple_storage = @import("shared/ple_storage.zig");
 pub const options_schema = @import("quickengine_abi").options_schema;
 
 fn enumChoiceNames(comptime E: type) []const []const u8 {
@@ -52,6 +53,23 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .choices = enumChoiceNames(PrefillRouter),
         .applies_to = &.{"hint8"},
         .help = "Expert selection scores while reading the prompt. int8 is faster with several requests; bf16 is closer to the unquantized model.",
+    },
+    .{
+        .name = "ple_mode",
+        .kind = .choice,
+        .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(ple_storage.PleMode.cached)}),
+        .choices = enumChoiceNames(ple_storage.PleMode),
+        .applies_to = &.{ "hint8", "oq4e" },
+        .help = "Where the per-layer embedding table lives: cached reads rows from disk, resident loads all of it into GPU memory. The default is cached on route hint8 and resident on the other routes.",
+    },
+    .{
+        .name = "ple_cache_mb",
+        .kind = .integer,
+        .default_json = std.fmt.comptimePrint("{d}", .{ple_storage.DEFAULT_PLE_CACHE_MB}),
+        .min_int = 0,
+        .max_int = std.math.maxInt(u32),
+        .applies_to = &.{ "hint8", "oq4e" },
+        .help = "Most memory in MiB for per-layer embedding rows kept with ple_mode cached (0 keeps none).",
     },
     .{
         .name = "draft_model",
@@ -140,6 +158,11 @@ pub const EngineOptions = struct {
     /// Optional prefill chunk size from `serve.engine_options.prefill_chunk` / `--engine-options`.
     /// When `null`, the engine uses `DEFAULT_PREFILL_CHUNK` (`512`).
     prefill_chunk: ?u32 = null,
+    /// Optional PLE storage mode (`"cached"` or `"resident"`).
+    /// When `null`, resolves via `ple_storage.resolvePleMode` (`.cached` on `hint8`, `.resident` on `oq4e` and `rdna_gguf`).
+    ple_mode: ?ple_storage.PleMode = null,
+    /// Optional in-process PLE hot-row cache ceiling in MiB (`0` disables the cache; default `256` MiB in `.cached` mode).
+    ple_cache_mb: ?u32 = null,
     /// Optional prefill router precision from `serve.engine_options.prefill_router` / `--engine-options`.
     /// Applies to `routes/hint8` (HINT8 and HINT4L packs); defaults to `bf16` (`int8` is the override).
     prefill_router: ?PrefillRouter = null,
@@ -168,6 +191,8 @@ pub const ParseError = error{
     UnknownOptionKey,
     InvalidRouteValue,
     InvalidPrefillChunkValue,
+    InvalidPleModeValue,
+    InvalidPleCacheMbValue,
     InvalidDraftModelValue,
     InvalidPromptLogitsDumpValue,
     InvalidPrefillRouterValue,
@@ -251,6 +276,8 @@ pub fn parseOptionsJsonWithDiag(
             if (std.mem.eql(u8, bad_key, "route")) return error.InvalidRouteValue;
             if (std.mem.eql(u8, bad_key, "prefill_chunk")) return error.InvalidPrefillChunkValue;
             if (std.mem.eql(u8, bad_key, "prefill_router")) return error.InvalidPrefillRouterValue;
+            if (std.mem.eql(u8, bad_key, "ple_mode")) return error.InvalidPleModeValue;
+            if (std.mem.eql(u8, bad_key, "ple_cache_mb")) return error.InvalidPleCacheMbValue;
             if (std.mem.eql(u8, bad_key, "draft_model")) return error.InvalidDraftModelValue;
             if (std.mem.eql(u8, bad_key, "prompt_logits_dump")) return error.InvalidPromptLogitsDumpValue;
             return error.UnknownOptionKey;
@@ -274,6 +301,10 @@ pub fn parseOptionsJsonWithDiag(
             opts.route = RequestedRoute.parse(v.string) orelse return error.InvalidRouteValue;
         } else if (std.mem.eql(u8, k, "prefill_chunk")) {
             opts.prefill_chunk = std.math.cast(u32, v.integer) orelse return error.InvalidPrefillChunkValue;
+        } else if (std.mem.eql(u8, k, "ple_mode")) {
+            opts.ple_mode = ple_storage.PleMode.parse(v.string) orelse return error.InvalidPleModeValue;
+        } else if (std.mem.eql(u8, k, "ple_cache_mb")) {
+            opts.ple_cache_mb = std.math.cast(u32, v.integer) orelse return error.InvalidPleCacheMbValue;
         } else if (std.mem.eql(u8, k, "prefill_router")) {
             opts.prefill_router = PrefillRouter.parse(v.string) orelse return error.InvalidPrefillRouterValue;
         } else if (std.mem.eql(u8, k, "draft_model")) {
@@ -360,9 +391,15 @@ test "route: parseOptionsJson accepts empty, empty object, auto, hint8, oq4e, an
     try testing.expectEqual(RequestedRoute.hint8, (try parseOptionsJson(testing.allocator, "{\"route\":\"hint8\"}")).route);
     try testing.expectEqual(RequestedRoute.oq4e, (try parseOptionsJson(testing.allocator, "{\"route\":\"oq4e\"}")).route);
 
-    const both = try parseOptionsJson(testing.allocator, "{\"route\":\"hint8\",\"prefill_chunk\":18432}");
+    const both = try parseOptionsJson(testing.allocator, "{\"route\":\"hint8\",\"prefill_chunk\":18432,\"ple_mode\":\"cached\",\"ple_cache_mb\":64}");
     try testing.expectEqual(RequestedRoute.hint8, both.route);
     try testing.expectEqual(@as(?u32, 18432), both.prefill_chunk);
+    try testing.expectEqual(@as(?ple_storage.PleMode, .cached), both.ple_mode);
+    try testing.expectEqual(@as(?u32, 64), both.ple_cache_mb);
+    try testing.expectEqual(@as(?u32, 0), (try parseOptionsJson(testing.allocator, "{\"ple_cache_mb\":0}")).ple_cache_mb);
+    try testing.expectEqual(@as(?u32, null), (try parseOptionsJson(testing.allocator, "{}")).ple_cache_mb);
+    try testing.expectEqual(@as(?ple_storage.PleMode, .resident), (try parseOptionsJson(testing.allocator, "{\"ple_mode\":\"resident\"}")).ple_mode);
+    try testing.expectEqual(@as(?ple_storage.PleMode, null), (try parseOptionsJson(testing.allocator, "{}")).ple_mode);
     try testing.expectEqual(@as(u32, DEFAULT_PREFILL_CHUNK), resolvePrefillChunk(null, 32768));
     try testing.expectEqual(@as(u32, 18432), resolvePrefillChunk(18432, 32768));
     try testing.expectEqual(@as(u32, 4096), resolvePrefillChunk(18432, 4096));
@@ -376,6 +413,15 @@ test "route: parseOptionsJson fails closed on unknown keys, bad types, bad value
     try testing.expectError(error.UnknownOptionKey, parseOptionsJson(testing.allocator, "{\"route\":\"hint8\",\"extra\":1}"));
     try testing.expectError(error.InvalidRouteValue, parseOptionsJson(testing.allocator, "{\"route\":\"bf16\"}"));
     try testing.expectError(error.InvalidRouteValue, parseOptionsJson(testing.allocator, "{\"route\":123}"));
+    try testing.expectError(error.InvalidPleModeValue, parseOptionsJsonWithDiag(testing.allocator, "{\"ple_mode\":\"mmap\"}", &diag));
+    try testing.expectEqualStrings("ple_mode", diag.key());
+    try testing.expectError(error.InvalidPleModeValue, parseOptionsJson(testing.allocator, "{\"ple_mode\":\"auto\"}"));
+    try testing.expectError(error.InvalidPleModeValue, parseOptionsJson(testing.allocator, "{\"ple_mode\":true}"));
+    try testing.expectError(error.InvalidPleCacheMbValue, parseOptionsJsonWithDiag(testing.allocator, "{\"ple_cache_mb\":-1}", &diag));
+    try testing.expectEqualStrings("ple_cache_mb", diag.key());
+    try testing.expectError(error.InvalidPleCacheMbValue, parseOptionsJson(testing.allocator, "{\"ple_cache_mb\":\"256\"}"));
+    try testing.expectError(error.InvalidPleCacheMbValue, parseOptionsJson(testing.allocator, "{\"ple_cache_mb\":12.5}"));
+    try testing.expectError(error.InvalidPleCacheMbValue, parseOptionsJson(testing.allocator, "{\"ple_cache_mb\":true}"));
     try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prefill_chunk\":0}", &diag));
     try testing.expectEqualStrings("prefill_chunk", diag.key());
     try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJson(testing.allocator, "{\"prefill_chunk\":-16}"));

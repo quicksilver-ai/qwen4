@@ -13,6 +13,7 @@ const route = @import("route.zig");
 const kv_cache = @import("kv_cache.zig");
 const routes = @import("routes/root.zig");
 const ple_hash = @import("shared/ple_hash.zig");
+const ple_storage = @import("shared/ple_storage.zig");
 const suppress = @import("shared/suppress.zig");
 const pack_fs = @import("shared/pack_fs.zig");
 const call_telemetry = @import("shared/call_telemetry.zig");
@@ -38,7 +39,7 @@ pub const ProbeResult = struct {
     model_type: []const u8,
 };
 
-pub const OpenError = config.ParseError || route.ParseError || route.ResolveError || routes.types.ValidationError || suppress.SuppressMaskError || error{
+pub const OpenError = config.ParseError || route.ParseError || route.ResolveError || ple_storage.ResolveModeError || routes.types.ValidationError || suppress.SuppressMaskError || error{
     ConfigFileNotFound,
     InvalidConcurrency,
     InvalidContextWindow,
@@ -57,6 +58,8 @@ pub const Engine = struct {
     allocator: Allocator,
     cfg: config.Config,
     active_route: route.ActiveRoute,
+    ple_mode: ple_storage.PleMode = .cached,
+    ple_cache_mb: u32 = ple_storage.DEFAULT_PLE_CACHE_MB,
     summary: routes.types.RouteManifestSummary,
     context_window: u32,
     prefill_chunk: u32,
@@ -118,6 +121,8 @@ pub const Engine = struct {
         }
 
         const active_route = try route.resolveRoute(opts.route, cfg.pack_format);
+        const ple_mode = try ple_storage.resolvePleMode(opts.ple_mode, active_route);
+        const ple_cache_mb: u32 = if (ple_mode == .cached) (opts.ple_cache_mb orelse ple_storage.DEFAULT_PLE_CACHE_MB) else 0;
         const raw_chunk = route.resolvePrefillChunk(opts.prefill_chunk, params.context_window);
         const resolved_chunk = if (active_route == .rdna_gguf)
             @min(raw_chunk, routes.rdna.MAX_PREFILL_CHUNK)
@@ -165,6 +170,8 @@ pub const Engine = struct {
             .allocator = allocator,
             .cfg = cfg,
             .active_route = active_route,
+            .ple_mode = ple_mode,
+            .ple_cache_mb = ple_cache_mb,
             .summary = summary,
             .context_window = params.context_window,
             .prefill_chunk = resolved_chunk,

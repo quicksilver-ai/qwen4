@@ -19,6 +19,7 @@ const routes_mod = @import("routes/root.zig");
 const metal_exec = @import("metal_executor.zig");
 const rdna_exec = @import("rdna_executor.zig");
 const model_weights = @import("shared/model_weights.zig");
+const ple_storage = @import("shared/ple_storage.zig");
 const checkpoint_loader = @import("shared/checkpoint_loader.zig");
 const gguf_weights = @import("shared/gguf_weights.zig");
 const pack_fs = @import("shared/pack_fs.zig");
@@ -134,6 +135,7 @@ const Handle = struct {
     metrics_snap: AtomicQuad = .{},
 
     fn publishSnapshots(self: *Handle) void {
+        const ple_cache_b: u64 = if (self.gpu) |*g| g.pleCacheBytes() else 0;
         const per_slot: u64 = if (self.rdna_gpu) |*r|
             r.mem_plan.per_slot_total_bytes
         else
@@ -148,8 +150,8 @@ const Handle = struct {
         for (self.engine.slots) |sl| {
             if (sl.in_use) active_slots += 1;
         }
-        const active = w_bytes +| (per_slot * active_slots);
-        const cap = w_bytes +| (per_slot * @as(u64, self.engine.slots.len));
+        const active = w_bytes +| ple_cache_b +| (per_slot * active_slots);
+        const cap = w_bytes +| ple_cache_b +| (per_slot * @as(u64, self.engine.slots.len));
         self.mem_snap.publish(active, cap - active, cap);
 
         const total_calls: u64 = self.engine.telemetry.total();
@@ -188,6 +190,9 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.UnsupportedPackFormat => withDetail(.unsupported, "unsupported qwen4 pack format", detail),
         error.InvalidRouteValue => withDetail(.unsupported, "invalid options_json value for 'route'", detail),
         error.InvalidPrefillChunkValue => withDetail(.unsupported, "invalid options_json value for 'prefill_chunk'", detail),
+        error.InvalidPleModeValue => withDetail(.unsupported, "invalid options_json value for 'ple_mode'", detail),
+        error.InvalidPleCacheMbValue => withDetail(.unsupported, "invalid options_json value for 'ple_cache_mb'", detail),
+        error.UnsupportedPleModeForRoute => withDetail(.unsupported, "ple_mode='cached' is not supported on route 'rdna_gguf'", detail),
         error.InvalidDraftModelValue => withDetail(.unsupported, "invalid options_json value for 'draft_model'", detail),
         error.InvalidPromptLogitsDumpValue => withDetail(.unsupported, "invalid options_json value for 'prompt_logits_dump'", detail),
         error.InvalidPrefillRouterValue => withDetail(.unsupported, "invalid options_json value for 'prefill_router'", detail),
@@ -196,6 +201,8 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.MissingPleTable => withDetail(.unsupported, "qwen4 config has PLE layers but no PLE table was found", detail),
         error.UnexpectedPleTensors => withDetail(.unsupported, "qwen4 checkpoint has PLE tensors but config has no ple_layer_ids", detail),
         error.InvalidPleHashOverride => withDetail(.unsupported, "qwen4 PLE hash override tensor has invalid dtype or length", detail),
+        error.PleRowWidthMismatch => withDetail(.unsupported, "qwen4 PLE gather row width does not match PLE table row width", detail),
+        error.PleCachePlanMismatch => withDetail(.failed, "qwen4 PLE row cache plan does not match on-disk PLE table layout", detail),
         error.UnsupportedSafetensorsDType => withDetail(.unsupported, "qwen4 checkpoint contains an unsupported safetensors dtype", detail),
         error.InvalidDimensions => withDetail(.unsupported, "qwen4 checkpoint tensor dimensions do not match config", detail),
         error.UnsupportedLinearLayout => withDetail(.unsupported, "qwen4 checkpoint linear layout is unsupported on this device", detail),
@@ -254,6 +261,9 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
     const active = route_mod.resolveRoute(opts.route, cfg.pack_format) catch |err| {
         return verdictFromOpenError(err, &refusal);
     };
+    const resolved_ple_mode = ple_storage.resolvePleMode(opts.ple_mode, active) catch |err| {
+        return verdictFromOpenError(err, &refusal);
+    };
     const ctx_win: u32 = if (o.context > 0) o.context else 32768;
     const conc: u32 = if (o.max_concurrent > 0) o.max_concurrent else 1;
     const raw_chunk = route_mod.resolvePrefillChunk(opts.prefill_chunk, ctx_win);
@@ -297,11 +307,13 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
             dev_profile = .fromDevice(&dev);
             supports_nax = dev.info.supportsNax();
         } else |_| {}
-        var plan = metal_exec.MetalExecutor.planOpenWithRouter(
+        var plan = metal_exec.MetalExecutor.planOpenWithOptions(
             alloc,
             model_dir,
             cfg,
             active,
+            resolved_ple_mode,
+            opts.ple_cache_mb,
             ctx_win,
             resolved_chunk,
             opts.effectivePrefillRouter(),
@@ -316,7 +328,7 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
             return verdictFromOpenError(err, &refusal);
         };
         defer plan.deinit();
-        bytes.* = plan.total_gpu_bytes;
+        bytes.* = plan.total_load_bytes;
         return Verdict.ok;
     }
 
@@ -430,9 +442,27 @@ pub fn allocatedGpuArenaBytesForTest(model: *anyopaque) ?u64 {
     return g.allocatedGpuArenaBytes();
 }
 
+/// Test-only helper returning total load-time bytes (GPU arenas + fixed host `PleRowCache`),
+/// matching `cLoadBytes` byte-for-byte.
+pub fn allocatedLoadBytesForTest(model: *anyopaque) ?u64 {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const g = h.gpu orelse return null;
+    return g.allocatedLoadBytes();
+}
+
 pub fn internalMaxDraftTokens(model: *anyopaque) u32 {
     const h: *Handle = @ptrCast(@alignCast(model));
     return if (h.gpu) |*g| g.maxDraftTokens() else 0;
+}
+
+pub fn usesCachedPle(model: *anyopaque) bool {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    return if (h.gpu) |*g| g.usesCachedPle() else false;
+}
+
+pub fn pleCacheStats(model: *anyopaque) ple_storage.PleCacheStats {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    return if (h.gpu) |*g| g.pleCacheStats() else .{};
 }
 
 /// Returns true iff this opened handle can emit per-token prefill logits (`runPrefillAllLogits`).
@@ -553,6 +583,8 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
                 self.o.model_dir.slice(),
                 e.cfg,
                 e.active_route,
+                e.ple_mode,
+                e.ple_cache_mb,
                 e.context_window,
                 e.prefill_chunk,
                 e.prefill_router,
@@ -638,6 +670,10 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
     );
     var startup_buf: [MAX_INFO_STARTUP_BYTES]u8 = @splat(0);
     const max_startup_len: usize = MAX_INFO_STARTUP_BYTES - 1;
+    const ple_cache_mb_disp: f64 = if (handle.gpu) |*g|
+        @as(f64, @floatFromInt(g.pleCacheBytes())) / (1024.0 * 1024.0)
+    else
+        @as(f64, @floatFromInt(handle.engine.ple_cache_mb));
     const prefix = std.fmt.bufPrint(
         startup_buf[0..max_startup_len],
         "qwen4 route={s} pack={s} layers={d} ctx={d} chunk={d} conc={d} gpu={s} router={s} drafter=",
@@ -757,7 +793,16 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         @memcpy(rem_slice[0..n], none_s[0..n]);
         break :blk_dr rem_slice[0..n];
     };
-    const startup = startup_buf[0 .. prefix.len + drafter_desc.len];
+    var startup_len: usize = prefix.len + drafter_desc.len;
+    if (startup_len < max_startup_len) {
+        const ple_tail = std.fmt.bufPrint(
+            startup_buf[startup_len..max_startup_len],
+            " ple_mode={s} ple_cache_mb={d:.1}",
+            .{ handle.engine.ple_mode.name(), ple_cache_mb_disp },
+        ) catch "";
+        startup_len += ple_tail.len;
+    }
+    const startup = startup_buf[0..startup_len];
 
     out_info.* = .{
         .name = encodeStrTrunc(MAX_INFO_NAME_BYTES, qwen4_name),
@@ -1576,14 +1621,17 @@ fn cMemoryStats(model: *anyopaque, out: *Memory) callconv(.c) void {
 fn cReportJson(model: *anyopaque, what: Report, out_buf: ?[*]u8, cap: usize) callconv(.c) usize {
     const h: *Handle = @ptrCast(@alignCast(model));
     var tmp: [1024]u8 = undefined;
+    const ple_st = if (h.gpu) |*g| g.pleCacheStats() else ple_storage.PleCacheStats{};
     const s = switch (what) {
         .props => std.fmt.bufPrint(
             &tmp,
-            "{{\"engine\":\"qwen4\",\"version\":\"{s}\",\"route\":\"{s}\",\"pack\":\"{s}\",\"layers\":{d},\"context_window\":{d},\"gpu_bound\":{any}}}",
+            "{{\"engine\":\"qwen4\",\"version\":\"{s}\",\"route\":\"{s}\",\"pack\":\"{s}\",\"ple_mode\":\"{s}\",\"ple_cache_bytes\":{d},\"layers\":{d},\"context_window\":{d},\"gpu_bound\":{any}}}",
             .{
                 qwen4_version,
                 @tagName(h.engine.active_route),
                 @tagName(h.engine.cfg.pack_format),
+                h.engine.ple_mode.name(),
+                ple_st.allocated_bytes,
                 h.engine.cfg.num_hidden_layers,
                 h.engine.context_window,
                 h.gpu != null or h.rdna_gpu != null,
@@ -1593,13 +1641,17 @@ fn cReportJson(model: *anyopaque, what: Report, out_buf: ?[*]u8, cap: usize) cal
             const snap = h.metrics_snap.read();
             break :blk_m std.fmt.bufPrint(
                 &tmp,
-                "{{\"route\":\"{s}\",\"total_kernel_calls\":{d},\"cmd_bufs\":{d},\"drains\":{d},\"active_slots\":{d}}}",
+                "{{\"route\":\"{s}\",\"total_kernel_calls\":{d},\"cmd_bufs\":{d},\"drains\":{d},\"active_slots\":{d},\"ple_cache_bytes\":{d},\"ple_cache_hits\":{d},\"ple_cache_misses\":{d},\"ple_cache_evictions\":{d}}}",
                 .{
                     @tagName(h.engine.active_route),
                     snap[0],
                     snap[1],
                     snap[2],
                     snap[3],
+                    ple_st.allocated_bytes,
+                    ple_st.hits,
+                    ple_st.misses,
+                    ple_st.evictions,
                 },
             ) catch "";
         },

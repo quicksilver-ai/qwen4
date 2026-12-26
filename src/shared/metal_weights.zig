@@ -234,6 +234,8 @@ pub const WrappedPleResult = struct {
     format: WrappedPleFormat,
     row_bytes: u64,
     shard_count: u32,
+    total_rows: u64 = 0,
+    raw_bytes: u64 = 0,
 };
 
 fn detectPleFormat(dtype: []const u8, shape1: u64) LoadTensorError!struct { fmt: WrappedPleFormat, row_bytes: u64 } {
@@ -295,10 +297,158 @@ fn validatePleQ4Shard(
     return .{ .w = w_rec, .s = s_rec, .b = b_rec, .rows = rows, .g_cols = g_cols, .is_f16 = s_f16 };
 }
 
-inline fn q4PleSbToBf16(bits: u16, is_f16: bool) u16 {
+pub inline fn q4PleSbToBf16(bits: u16, is_f16: bool) u16 {
     if (!is_f16) return bits;
     const f: f32 = @floatCast(@as(f16, @bitCast(bits)));
     return qs.f32ToBf16(f);
+}
+
+/// On-disk location of one contiguous PLE shard (in shard order, `[row_start, row_end)`).
+/// Shared single-source discovery between resident `loadWrappedPleTableAny` and cached `PleDiskTable`.
+pub const PleShardLocation = struct {
+    row_start: u64,
+    row_end: u64,
+    /// Raw weight tensor file index (`idx.shard_names[w_shard_index]`) and byte offset.
+    w_shard_index: usize,
+    w_file_offset: u64,
+    /// Only used when `format == .q4_g32`: separate scales & biases tensor locations.
+    s_shard_index: usize = 0,
+    s_file_offset: u64 = 0,
+    b_shard_index: usize = 0,
+    b_file_offset: u64 = 0,
+    q4_g_cols: u8 = 0,
+    q4_is_f16: bool = false,
+};
+
+pub const PleDiskLayout = struct {
+    allocator: std.mem.Allocator,
+    format: WrappedPleFormat,
+    row_bytes: u64,
+    total_rows: u64,
+    shards: []PleShardLocation,
+
+    pub fn deinit(self: *PleDiskLayout) void {
+        self.allocator.free(self.shards);
+        self.shards = &.{};
+    }
+};
+
+/// Discovers the exact on-disk shard layout of a PLE table using the same key-order and validation
+/// rules as `planWrappedPleTableAny` / `loadWrappedPleTableAny`, with zero disk weight I/O.
+pub fn collectPleDiskLayout(
+    allocator: std.mem.Allocator,
+    idx: *const ckpt.CheckpointIndex,
+    layer_base: []const u8,
+) (LoadTensorError || error{OutOfMemory})!?PleDiskLayout {
+    // 0. MLX affine Q4-G32/G64 (`shards.{d}`, `shard_{d}`, or single)
+    const kinds = [_]PleQ4Kind{ .shards_dot, .shard_under, .single };
+    for (kinds) |kind| {
+        const sh0 = (try validatePleQ4Shard(idx, layer_base, kind, 0)) orelse continue;
+        var list: std.ArrayList(PleShardLocation) = .empty;
+        errdefer list.deinit(allocator);
+        var cur_row: u64 = 0;
+        try list.append(allocator, .{
+            .row_start = cur_row,
+            .row_end = cur_row + sh0.rows,
+            .w_shard_index = sh0.w.shard_index,
+            .w_file_offset = sh0.w.file_offset,
+            .s_shard_index = sh0.s.shard_index,
+            .s_file_offset = sh0.s.file_offset,
+            .b_shard_index = sh0.b.shard_index,
+            .b_file_offset = sh0.b.file_offset,
+            .q4_g_cols = @intCast(sh0.g_cols),
+            .q4_is_f16 = sh0.is_f16,
+        });
+        cur_row += sh0.rows;
+        if (kind != .single) {
+            var si: u32 = 1;
+            while (si < 4096) : (si += 1) {
+                const sh = (try validatePleQ4Shard(idx, layer_base, kind, si)) orelse break;
+                try list.append(allocator, .{
+                    .row_start = cur_row,
+                    .row_end = cur_row + sh.rows,
+                    .w_shard_index = sh.w.shard_index,
+                    .w_file_offset = sh.w.file_offset,
+                    .s_shard_index = sh.s.shard_index,
+                    .s_file_offset = sh.s.file_offset,
+                    .b_shard_index = sh.b.shard_index,
+                    .b_file_offset = sh.b.file_offset,
+                    .q4_g_cols = @intCast(sh.g_cols),
+                    .q4_is_f16 = sh.is_f16,
+                });
+                cur_row += sh.rows;
+            }
+        }
+        return .{
+            .allocator = allocator,
+            .format = .q4_g32,
+            .row_bytes = 80,
+            .total_rows = cur_row,
+            .shards = try list.toOwnedSlice(allocator),
+        };
+    }
+
+    var kb: [384]u8 = undefined;
+    // 1. Sharded `ngram_embedding.shard_0.weight .. shard_K.weight` (BF16/HINT4L/HINT4XL)
+    const s0_key = std.fmt.bufPrint(&kb, "{s}.ple.ple_embedding.ngram_embedding.shard_0.weight", .{layer_base}) catch return null;
+    if (idx.get(s0_key)) |rec0| {
+        if (rec0.entry.ndim != 2) return error.RankTooHigh;
+        const det = try detectPleFormat(rec0.entry.dtype, rec0.entry.shape[1]);
+        var list: std.ArrayList(PleShardLocation) = .empty;
+        errdefer list.deinit(allocator);
+        var cur_row: u64 = 0;
+        var si: u32 = 0;
+        while (si < 4096) : (si += 1) {
+            const sk = std.fmt.bufPrint(&kb, "{s}.ple.ple_embedding.ngram_embedding.shard_{d}.weight", .{ layer_base, si }) catch break;
+            const rec = idx.get(sk) orelse break;
+            if (rec.entry.ndim != 2 or !std.mem.eql(u8, rec.entry.dtype, rec0.entry.dtype) or rec.entry.shape[1] != rec0.entry.shape[1]) {
+                return error.ByteLengthMismatch;
+            }
+            const rows = rec.entry.shape[0];
+            if (rows == 0 or rec.entry.byteLen() != rows * det.row_bytes) return error.ByteLengthMismatch;
+            try list.append(allocator, .{
+                .row_start = cur_row,
+                .row_end = cur_row + rows,
+                .w_shard_index = rec.shard_index,
+                .w_file_offset = rec.file_offset,
+            });
+            cur_row += rows;
+        }
+        if (cur_row == 0) return error.ByteLengthMismatch;
+        return .{
+            .allocator = allocator,
+            .format = det.fmt,
+            .row_bytes = det.row_bytes,
+            .total_rows = cur_row,
+            .shards = try list.toOwnedSlice(allocator),
+        };
+    }
+
+    // 2. Single `ple_embedding.weight` or `ple_embedding.weight_q`
+    for ([_][]const u8{ "weight", "weight_q" }) |sfx| {
+        const k = std.fmt.bufPrint(&kb, "{s}.ple.ple_embedding.{s}", .{ layer_base, sfx }) catch continue;
+        if (idx.get(k)) |rec| {
+            if (rec.entry.ndim != 2) return error.RankTooHigh;
+            const det = try detectPleFormat(rec.entry.dtype, rec.entry.shape[1]);
+            const rows = rec.entry.shape[0];
+            if (rows == 0 or rec.entry.byteLen() != rows * det.row_bytes) return error.ByteLengthMismatch;
+            const shards = try allocator.alloc(PleShardLocation, 1);
+            shards[0] = .{
+                .row_start = 0,
+                .row_end = rows,
+                .w_shard_index = rec.shard_index,
+                .w_file_offset = rec.file_offset,
+            };
+            return .{
+                .allocator = allocator,
+                .format = det.fmt,
+                .row_bytes = det.row_bytes,
+                .total_rows = rows,
+                .shards = shards,
+            };
+        }
+    }
+    return null;
 }
 
 fn loadOrPlanQuantizedPle(
@@ -323,7 +473,7 @@ fn loadOrPlanQuantizedPle(
 
         if (arena_opt == null) {
             const t = try qs.Tensor.initContiguous(null, 0, null, &.{ pages_i32, 512 }, .uint64);
-            return .{ .table = t, .format = .q4_g32, .row_bytes = 80, .shard_count = n_shards };
+            return .{ .table = t, .format = .q4_g32, .row_bytes = 80, .shard_count = n_shards, .total_rows = total_rows, .raw_bytes = total_bytes };
         }
 
         const t = try arena_opt.?.allocTensor(&.{ pages_i32, 512 }, .uint64);
@@ -381,7 +531,7 @@ fn loadOrPlanQuantizedPle(
                 r0 += take;
             }
         }
-        return .{ .table = t, .format = .q4_g32, .row_bytes = 80, .shard_count = n_shards };
+        return .{ .table = t, .format = .q4_g32, .row_bytes = 80, .shard_count = n_shards, .total_rows = total_rows, .raw_bytes = total_bytes };
     }
     return null;
 }
@@ -415,6 +565,7 @@ pub fn loadWrappedPleTableAnyCached(
         if (rec0.entry.ndim != 2) return error.RankTooHigh;
         const det = try detectPleFormat(rec0.entry.dtype, rec0.entry.shape[1]);
         var total_bytes: u64 = 0;
+        var total_rows: u64 = 0;
         var n_shards: u32 = 0;
         while (n_shards < 4096) : (n_shards += 1) {
             const sk = std.fmt.bufPrint(&kb, "{s}.ple.ple_embedding.ngram_embedding.shard_{d}.weight", .{ layer_base, n_shards }) catch break;
@@ -423,6 +574,7 @@ pub fn loadWrappedPleTableAnyCached(
                 return error.ByteLengthMismatch;
             }
             total_bytes += rec.entry.byteLen();
+            total_rows += rec.entry.shape[0];
         }
         const pages_i32 = try pleWrapPagesForBytes(total_bytes);
         const t = try arena.allocTensor(&.{ pages_i32, 512 }, .uint64);
@@ -436,7 +588,7 @@ pub fn loadWrappedPleTableAnyCached(
             try readShardExact(shards_opt, idx, rec.shard_index, rec.file_offset, dst_all[off .. off + len]);
             off += len;
         }
-        return .{ .table = t, .format = det.fmt, .row_bytes = det.row_bytes, .shard_count = n_shards };
+        return .{ .table = t, .format = det.fmt, .row_bytes = det.row_bytes, .shard_count = n_shards, .total_rows = total_rows, .raw_bytes = total_bytes };
     }
 
     // 2. Fallback: single `ple_embedding.weight` or `ple_embedding.weight_q`
@@ -446,7 +598,7 @@ pub fn loadWrappedPleTableAnyCached(
             if (rec.entry.ndim != 2) return error.RankTooHigh;
             const det = try detectPleFormat(rec.entry.dtype, rec.entry.shape[1]);
             const t = try loadWrappedPleTableCached(arena, idx, shards_opt, k);
-            return .{ .table = t, .format = det.fmt, .row_bytes = det.row_bytes, .shard_count = 1 };
+            return .{ .table = t, .format = det.fmt, .row_bytes = det.row_bytes, .shard_count = 1, .total_rows = rec.entry.shape[0], .raw_bytes = rec.entry.byteLen() };
         }
     }
     return null;
@@ -466,6 +618,7 @@ pub fn planWrappedPleTableAny(
         if (rec0.entry.ndim != 2) return error.RankTooHigh;
         const det = try detectPleFormat(rec0.entry.dtype, rec0.entry.shape[1]);
         var total_bytes: u64 = 0;
+        var total_rows: u64 = 0;
         var n_shards: u32 = 0;
         while (n_shards < 4096) : (n_shards += 1) {
             const sk = std.fmt.bufPrint(&kb, "{s}.ple.ple_embedding.ngram_embedding.shard_{d}.weight", .{ layer_base, n_shards }) catch break;
@@ -474,10 +627,11 @@ pub fn planWrappedPleTableAny(
                 return error.ByteLengthMismatch;
             }
             total_bytes += rec.entry.byteLen();
+            total_rows += rec.entry.shape[0];
         }
         const pages_i32 = try pleWrapPagesForBytes(total_bytes);
         const t = try qs.Tensor.initContiguous(null, 0, null, &.{ pages_i32, 512 }, .uint64);
-        return .{ .table = t, .format = det.fmt, .row_bytes = det.row_bytes, .shard_count = n_shards };
+        return .{ .table = t, .format = det.fmt, .row_bytes = det.row_bytes, .shard_count = n_shards, .total_rows = total_rows, .raw_bytes = total_bytes };
     }
 
     for ([_][]const u8{ "weight", "weight_q" }) |sfx| {
@@ -488,7 +642,7 @@ pub fn planWrappedPleTableAny(
             const raw_len = rec.entry.byteLen();
             const pages_i32 = try pleWrapPagesForBytes(raw_len);
             const t = try qs.Tensor.initContiguous(null, 0, null, &.{ pages_i32, 512 }, .uint64);
-            return .{ .table = t, .format = det.fmt, .row_bytes = det.row_bytes, .shard_count = 1 };
+            return .{ .table = t, .format = det.fmt, .row_bytes = det.row_bytes, .shard_count = 1, .total_rows = rec.entry.shape[0], .raw_bytes = raw_len };
         }
     }
     return null;

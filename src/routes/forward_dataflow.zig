@@ -28,6 +28,7 @@ const model_weights = @import("../shared/model_weights.zig");
 const linear_dispatch = @import("../shared/linear_dispatch.zig");
 const quickweights = @import("../shared/quickweights.zig");
 const ple_hash = @import("../shared/ple_hash.zig");
+const ple_storage = @import("../shared/ple_storage.zig");
 const spec_tree = @import("../shared/spec_tree.zig");
 const spec_decode = @import("../shared/spec_decode.zig");
 const drafter_mtp = @import("../shared/drafter_mtp.zig");
@@ -55,6 +56,7 @@ pub const DataflowError = qs.Error ||
     turbonax_nax_bf16.row_exact_qmv.DispatchError ||
     turbonax_nax_bf16.row_exact_bf16_gemv.DispatchError ||
     qwen4_model.dispatch.DispatchError ||
+    ple_storage.PleReadError ||
     error{
         InvalidShape,
         UnsupportedLinearLayout,
@@ -67,6 +69,8 @@ pub const DataflowError = qs.Error ||
         SlowFallbackRefused,
         VerifyUnsupported,
         TransientExpertsNotUnpacked,
+        PlePrefetchMismatch,
+        PleRowsMissing,
         PromptLogitsSinkFailed,
     };
 
@@ -1243,6 +1247,9 @@ pub const FastWeightCaps = struct {
     affine_embed: bool = false,
     affine_q8_hc: bool = false,
     ple_scale: bool = false,
+    /// The host writes `ple_out` before the step (`PleMode.cached`), so the rows must outlive the
+    /// layers that run before the PLE layer. Set by `planOpen` and per step, not by `fromWeights`.
+    ple_host_rows: bool = false,
     /// MTP head has non-HINT8 HC weights (e.g. BF16/Q4-G64), requiring `mtp_ones_lr`/`mtp_two_s`.
     mtp_legacy_hc: bool = false,
 
@@ -2674,7 +2681,8 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         addLinearScratchInPhase(&plan, m, ple_emb_d, m, need_lin_rot, true, PHASE_PLE)
     else
         null;
-    const ple_out = plan.addInPhase("ple_out", &.{ m, ple_nh, ple_hd }, .bfloat16, spec.has_ple, PHASE_PLE) catch unreachable;
+    const ple_out_phase: u8 = if (spec.fast_caps.ple_host_rows) PHASE_PERSISTENT else PHASE_PLE;
+    const ple_out = plan.addInPhase("ple_out", &.{ m, ple_nh, ple_hd }, .bfloat16, spec.has_ple, ple_out_phase) catch unreachable;
     const ple_conv_next = plan.addInPhase("ple_conv_next", &.{ 1, ple_st_len, kh }, .bfloat16, spec.has_ple, PHASE_PLE) catch unreachable;
     const has_ple_kv = spec.has_ple and spec.active_route == .hint8 and kh == 8192 and h == 2048;
     const ple_kv = plan.addInPhase("ple_kv", &.{ m, 10240 }, .bfloat16, has_ple_kv, PHASE_PLE) catch unreachable;
@@ -4688,6 +4696,33 @@ pub fn prepareForwardStep(
     );
 }
 
+/// Verified pre-gathered BF16 PLE rows from an overlapped lookahead prefetch (`#53`).
+/// Carries the exact `prev_ctx` and `tokens` used during prefetch so `prepareForwardStepTreeWithCachedPle`
+/// fails closed (`error.PlePrefetchMismatch`) if live slot history or tokens ever diverge.
+pub const PreGatheredPle = struct {
+    bf16: []const u16,
+    prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32,
+    tokens: []const u32,
+};
+
+/// Host-side cached PLE gather input for `PleMode.cached` (`#53`).
+pub const PleCachedStepInput = struct {
+    ple_disk: *ple_storage.PleDiskTable,
+    /// Optional pre-gathered `[m * ple_emb_dim] u16` BF16 rows produced by the previous chunk's
+    /// overlapped `PostCommitPlePrefetch` (caller has already awaited `waitGatherAsync()`).
+    pregathered: ?PreGatheredPle = null,
+};
+
+/// Post-commit asynchronous lookahead PLE gather spec for multi-chunk prefill overlap (`#53`).
+pub const PostCommitPlePrefetch = struct {
+    ple_disk: *ple_storage.PleDiskTable,
+    nh: *const ple_hash.NgramHash,
+    prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32,
+    next_tokens: []const u32,
+    head_dim: usize,
+    out_bf16: []u16,
+};
+
 pub fn prepareForwardStepTree(
     dev: qs.Device,
     scratch: *qs.Arena,
@@ -4703,6 +4738,44 @@ pub fn prepareForwardStepTree(
     slot_state: *const SlotDataflowState,
     emit_logits: bool,
     ple_opt: ?gpu_step.PleStepBinding,
+    ple_ngram: ?*const ple_hash.NgramHash,
+) DataflowError!PreparedForwardStep {
+    return prepareForwardStepTreeWithCachedPle(
+        dev,
+        scratch,
+        weights,
+        cfg,
+        active_route,
+        regime,
+        tokens_opt,
+        device_ids_opt,
+        verify_tree_opt,
+        q2_greedy_ids_out_opt,
+        q2_nonfinite_flag_opt,
+        slot_state,
+        emit_logits,
+        ple_opt,
+        null,
+        ple_ngram,
+    );
+}
+
+pub fn prepareForwardStepTreeWithCachedPle(
+    dev: qs.Device,
+    scratch: *qs.Arena,
+    weights: *const model_weights.LoadedQwen4Weights,
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    regime: forward_plan.ExecRegime,
+    tokens_opt: ?[]const u32,
+    device_ids_opt: ?DeviceVerifyInput,
+    verify_tree_opt: ?*const spec_tree.SpecTree,
+    q2_greedy_ids_out_opt: ?qs.Tensor,
+    q2_nonfinite_flag_opt: ?qs.Tensor,
+    slot_state: *const SlotDataflowState,
+    emit_logits: bool,
+    ple_opt: ?gpu_step.PleStepBinding,
+    cached_ple_opt: ?PleCachedStepInput,
     ple_ngram: ?*const ple_hash.NgramHash,
 ) DataflowError!PreparedForwardStep {
     const m_u32: u32 = if (verify_tree_opt) |vt|
@@ -4771,6 +4844,10 @@ pub fn prepareForwardStepTree(
     const ple_n_heads_u32: u32 = if (ple_ngram) |nh| @max(nh.n_heads, 1) else 1;
     const ple_ngram_sz_u32: u32 = if (ple_ngram) |nh| @max(nh.ngram_size, 2) else @max(cfg.ple.ngram_size, 2);
 
+    const use_cached_ple = weights.ple_table == null and cached_ple_opt != null;
+    var fast_caps = FastWeightCaps.fromWeights(weights, dev.info.supportsNax());
+    fast_caps.ple_host_rows = use_cached_ple;
+
     // ── Single-owner scratch allocation via `quickweights.BufferPlan` ────────
     const step_scratch_plan = buildScratchBufferPlan(.{
         .cfg = cfg,
@@ -4788,7 +4865,7 @@ pub fn prepareForwardStepTree(
         .ple_n_heads = ple_n_heads_u32,
         .ple_ngram_size = ple_ngram_sz_u32,
         .emit_logits = emit_logits,
-        .fast_caps = FastWeightCaps.fromWeights(weights, dev.info.supportsNax()),
+        .fast_caps = fast_caps,
         .prefill_router = weights.prefill_router,
     });
     const sc = try step_scratch_plan.allocTensors(scratch);
@@ -4837,7 +4914,9 @@ pub fn prepareForwardStepTree(
         @memset(z.hostSlice(u16).?, 0);
         break :blk_pz z;
     } else null;
-    if (active_ple_bind == null and cfg.has_ple and weights.ple_table != null and ple_ngram != null) {
+    // The table is on disk, so the caller must bring the rows. Without them the step would silently skip the PLE.
+    if (ple_opt == null and cached_ple_opt == null and weights.ple_has_table and weights.ple_table == null) return error.PleRowsMissing;
+    if (active_ple_bind == null and cfg.has_ple and ple_ngram != null and (weights.ple_table != null or cached_ple_opt != null)) {
         const nh = ple_ngram.?;
         const n_heads = nh.n_heads;
         const nsz = nh.ngram_size;
@@ -4847,14 +4926,15 @@ pub fn prepareForwardStepTree(
             const ple_toks = sc.ple_toks.?;
             const ple_params = sc.ple_params.?;
             const ple_out = sc.ple_out.?;
+            const pregathered_opt: ?PreGatheredPle = if (use_cached_ple) cached_ple_opt.?.pregathered else null;
+            const ctx_len: usize = @intCast(nsz - 1);
+            var prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32 = @splat(nh.eos);
+            if (slot_state.ple_prev_valid) {
+                for (0..ctx_len) |k| prev_ctx[k] = slot_state.ple_prev_toks[k];
+            }
 
             if (device_ids_opt == null) {
                 const tokens = eff_tokens_opt orelse return error.InvalidShape;
-                const ctx_len: usize = @intCast(nsz - 1);
-                var prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32 = @splat(nh.eos);
-                if (slot_state.ple_prev_valid) {
-                    for (0..ctx_len) |k| prev_ctx[k] = slot_state.ple_prev_toks[k];
-                }
                 const toks_s = ple_toks.hostSlice(u32).?;
                 if (is_branching_tree) {
                     // Branching tree PLE n-gram tokens: walk `tree.parents` per node `ti`,
@@ -4879,54 +4959,88 @@ pub fn prepareForwardStepTree(
                         }
                     }
                 } else {
-                    for (0..tokens.len) |ti| {
-                        const base_w = ti * @as(usize, @intCast(nsz));
-                        toks_s[base_w] = tokens[ti];
-                        for (1..@as(usize, @intCast(nsz))) |pos| {
-                            toks_s[base_w + pos] = if (ti >= pos)
-                                tokens[ti - pos]
-                            else
-                                prev_ctx[ctx_len + ti - pos];
+                    if (pregathered_opt == null) {
+                        for (0..tokens.len) |ti| {
+                            const base_w = ti * @as(usize, @intCast(nsz));
+                            ple_hash.buildLinearWindow(prev_ctx[0..ctx_len], tokens, ti, toks_s[base_w .. base_w + @as(usize, @intCast(nsz))]);
                         }
                     }
-                    for (0..ctx_len) |k| {
-                        const idx_seq = tokens.len + k;
-                        ple_next_prev_toks[k] = if (idx_seq < ctx_len) prev_ctx[idx_seq] else tokens[idx_seq - ctx_len];
-                    }
+                    ple_hash.advancePrevCtx(prev_ctx[0..ctx_len], tokens, ple_next_prev_toks[0..ctx_len]);
                     ple_prev_updated = true;
                 }
             }
 
             const ple_fmt: qwen4_model.dispatch.PleRowFormat = @enumFromInt(@intFromEnum(weights.ple_format));
-            const row_bytes: u64 = if (weights.ple_row_bytes > 0) weights.ple_row_bytes else @as(u64, ple_head_dim) * 2;
-            const ps = ple_params.hostSlice(i64).?;
-            @memset(ps, 0);
-            ps[0] = m;
-            ps[1] = @intCast(n_heads);
-            ps[2] = @intCast(nh.heads_per_ngram);
-            ps[3] = @intCast(nsz);
-            ps[4] = @intCast(nh.eos);
-            ps[5] = @intCast(ple_head_dim);
-            ps[6] = @intCast(row_bytes);
-            ps[7] = @intFromEnum(ple_fmt);
-            for (0..@as(usize, @intCast(nsz))) |k| ps[8 + k] = nh.multipliers[k];
-            for (0..@as(usize, @intCast(n_heads))) |hi| {
-                ps[16 + hi] = nh.vocab[hi];
-                ps[48 + hi] = nh.offsets[hi];
+            if (use_cached_ple) {
+                if (device_ids_opt != null) return error.VerifyUnsupported;
+                const ple_out_s = ple_out.hostSlice(u16) orelse return error.InvalidShape;
+                const need_u16: usize = @as(usize, m_u32) * @as(usize, n_heads) * @as(usize, ple_head_dim);
+                if (ple_out_s.len < need_u16) return error.InvalidShape;
+                if (pregathered_opt) |pre| {
+                    if (is_branching_tree) return error.PlePrefetchMismatch;
+                    const tokens = eff_tokens_opt orelse return error.InvalidShape;
+                    if (pre.bf16.len < need_u16) return error.InvalidShape;
+                    if (pre.tokens.len != tokens.len or !std.mem.eql(u32, pre.tokens, tokens)) {
+                        return error.PlePrefetchMismatch;
+                    }
+                    if (!std.mem.eql(u32, pre.prev_ctx[0..ctx_len], prev_ctx[0..ctx_len])) {
+                        return error.PlePrefetchMismatch;
+                    }
+                    cached_ple_opt.?.ple_disk.copyReadAhead(ple_out_s[0..need_u16], pre.bf16[0..need_u16]);
+                } else {
+                    const toks_s = ple_toks.hostSlice(u32).?;
+                    try cached_ple_opt.?.ple_disk.gatherWindows(
+                        nh,
+                        toks_s[0 .. @as(usize, m_u32) * @as(usize, nsz)],
+                        m_u32,
+                        ple_head_dim,
+                        ple_out_s[0..need_u16],
+                    );
+                }
+                active_ple_bind = .{
+                    .table = null,
+                    .toks = ple_toks,
+                    .params_i64 = ple_params,
+                    .out = ple_out,
+                    .total_tokens = m_u32,
+                    .n_heads = n_heads,
+                    .dim = ple_head_dim,
+                    .ngram_sz = nsz,
+                    .format = ple_fmt,
+                    .pregathered_host = true,
+                };
+            } else {
+                const row_bytes: u64 = if (weights.ple_row_bytes > 0) weights.ple_row_bytes else @as(u64, ple_head_dim) * 2;
+                const ps = ple_params.hostSlice(i64).?;
+                @memset(ps, 0);
+                ps[0] = m;
+                ps[1] = @intCast(n_heads);
+                ps[2] = @intCast(nh.heads_per_ngram);
+                ps[3] = @intCast(nsz);
+                ps[4] = @intCast(nh.eos);
+                ps[5] = @intCast(ple_head_dim);
+                ps[6] = @intCast(row_bytes);
+                ps[7] = @intFromEnum(ple_fmt);
+                for (0..@as(usize, @intCast(nsz))) |k| ps[8 + k] = nh.multipliers[k];
+                for (0..@as(usize, @intCast(n_heads))) |hi| {
+                    ps[16 + hi] = nh.vocab[hi];
+                    ps[48 + hi] = nh.offsets[hi];
+                }
+                // `ps[80] = W` is consumed by `PleDeviceIdsHashLoader` (`encodePleGatherDevice`).
+                ps[80] = m;
+                active_ple_bind = .{
+                    .table = weights.ple_table.?,
+                    .toks = ple_toks,
+                    .params_i64 = ple_params,
+                    .out = ple_out,
+                    .total_tokens = m_u32,
+                    .n_heads = n_heads,
+                    .dim = ple_head_dim,
+                    .ngram_sz = nsz,
+                    .format = ple_fmt,
+                    .pregathered_host = false,
+                };
             }
-            // `ps[80] = W` is consumed by `PleDeviceIdsHashLoader` (`encodePleGatherDevice`).
-            ps[80] = m;
-            active_ple_bind = .{
-                .table = weights.ple_table.?,
-                .toks = ple_toks,
-                .params_i64 = ple_params,
-                .out = ple_out,
-                .total_tokens = m_u32,
-                .n_heads = n_heads,
-                .dim = ple_head_dim,
-                .ngram_sz = nsz,
-                .format = ple_fmt,
-            };
         }
     }
 
@@ -5316,7 +5430,7 @@ pub fn encodeForwardStepIntoEncoder(
         const is_full = cfg.isFullAttnLayer(@intCast(li));
 
         // 0. Exact Layer-`ple_layer_idx` PLE injection (zero-MLX, single-CB) right BEFORE pre-attention HC read.
-        // Uses strictly dedicated `PHASE_PLE` scratch (`ple_out`, `ple_kv`, `ple_tmp_{a,b,c}`, `ple_gate_sum`, `ple_g_sig`).
+        // Uses `PHASE_PLE` scratch (`ple_out` unless the host wrote it, `ple_kv`, `ple_tmp_{a,b,c}`, `ple_gate_sum`, `ple_g_sig`).
         if (lw.ple) |pw| {
             if (active_ple_bind) |p| {
                 const ple_tmp_a = sc.ple_tmp_a.?;
@@ -5325,25 +5439,27 @@ pub fn encodeForwardStepIntoEncoder(
                 const ple_gate_sum = sc.ple_gate_sum.?;
                 const ple_g_sig = sc.ple_g_sig.?;
 
-                if (prep.device_ids_opt) |dev_in| {
-                    const prev_hist = dev_in.ple_prev_hist orelse return error.InvalidShape;
-                    _ = try qwen4_model.dispatch.encodePleGatherDevice(dev, pcache, enc, .{
-                        .table = p.table,
-                        .ids_2d = try viewAs(dev_in.ids_i32, &.{ 1, m }, .int32),
-                        .prev_hist = prev_hist,
-                        .params_i64 = p.params_i64,
-                        .out = p.out,
-                    }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .dim = p.dim, .ngram_sz = p.ngram_sz, .w_len = p.total_tokens, .format = p.format });
-                } else {
-                    _ = try qwen4_model.dispatch.encodePleGatherHost(dev, pcache, enc, .{
-                        .table = p.table,
-                        .toks = p.toks,
-                        .params_i64 = p.params_i64,
-                        .out = p.out,
-                    }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .dim = p.dim, .ngram_sz = p.ngram_sz, .format = p.format });
+                if (!p.pregathered_host) {
+                    if (prep.device_ids_opt) |dev_in| {
+                        const prev_hist = dev_in.ple_prev_hist orelse return error.InvalidShape;
+                        _ = try qwen4_model.dispatch.encodePleGatherDevice(dev, pcache, enc, .{
+                            .table = p.table.?,
+                            .ids_2d = try viewAs(dev_in.ids_i32, &.{ 1, m }, .int32),
+                            .prev_hist = prev_hist,
+                            .params_i64 = p.params_i64,
+                            .out = p.out,
+                        }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .dim = p.dim, .ngram_sz = p.ngram_sz, .w_len = p.total_tokens, .format = p.format });
+                    } else {
+                        _ = try qwen4_model.dispatch.encodePleGatherHost(dev, pcache, enc, .{
+                            .table = p.table.?,
+                            .toks = p.toks,
+                            .params_i64 = p.params_i64,
+                            .out = p.out,
+                        }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .dim = p.dim, .ngram_sz = p.ngram_sz, .format = p.format });
+                    }
+                    enc.memoryBarrierBuffers();
                 }
                 telemetry.record(.ple_gather);
-                enc.memoryBarrierBuffers();
                 const emb_cols: i32 = @intCast(p.out.elemCount() / m_u32);
                 var ple_emb = try viewAs(p.out, &.{ m, emb_cols }, .bfloat16);
                 if (weights.ple_scale) |scale| {
@@ -8714,6 +8830,7 @@ pub fn executePrefillAllLogits(
     tokens: []const u32,
     slot_state: *SlotDataflowState,
     ple_opt: ?gpu_step.PleStepBinding,
+    cached_ple_opt: ?PleCachedStepInput,
     ple_ngram: ?*const ple_hash.NgramHash,
     telemetry: *telemetry_mod.CallTelemetry,
     row_sink: PromptLogitsSink,
@@ -8730,7 +8847,7 @@ pub fn executePrefillAllLogits(
     const vocab: i32 = @intCast(vocab_u32);
 
     try scratch.reset();
-    const prep = try prepareForwardStepTree(
+    const prep = try prepareForwardStepTreeWithCachedPle(
         ctx.dev,
         scratch,
         weights,
@@ -8745,6 +8862,7 @@ pub fn executePrefillAllLogits(
         slot_state,
         true,
         ple_opt,
+        cached_ple_opt,
         ple_ngram,
     );
 
@@ -9008,6 +9126,44 @@ pub fn executeForwardStepTreeWithTopK(
     ple_ngram: ?*const ple_hash.NgramHash,
     telemetry: *telemetry_mod.CallTelemetry,
 ) DataflowError!gpu_step.StepReceipt {
+    return executeForwardStepTreeWithTopKAndCachedPle(
+        ctx,
+        scratch,
+        weights,
+        cfg,
+        active_route,
+        regime,
+        tokens,
+        verify_tree_opt,
+        slot_state,
+        emit_logits,
+        topk_out_opt,
+        ple_opt,
+        null,
+        null,
+        ple_ngram,
+        telemetry,
+    );
+}
+
+pub fn executeForwardStepTreeWithTopKAndCachedPle(
+    ctx: *qs.Context,
+    scratch: *qs.Arena,
+    weights: *const model_weights.LoadedQwen4Weights,
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    regime: forward_plan.ExecRegime,
+    tokens: []const u32,
+    verify_tree_opt: ?*const spec_tree.SpecTree,
+    slot_state: *SlotDataflowState,
+    emit_logits: bool,
+    topk_out_opt: ?TopKOutSpec,
+    ple_opt: ?gpu_step.PleStepBinding,
+    cached_ple_opt: ?PleCachedStepInput,
+    post_commit_prefetch: ?PostCommitPlePrefetch,
+    ple_ngram: ?*const ple_hash.NgramHash,
+    telemetry: *telemetry_mod.CallTelemetry,
+) DataflowError!gpu_step.StepReceipt {
     const t_step_start_ns = gpu_step.monotonicNowNs();
     const eff_tokens: []const u32 = if (verify_tree_opt) |vt| vt.tokens[0..vt.len] else tokens;
     const m_u32: u32 = @intCast(eff_tokens.len);
@@ -9033,7 +9189,7 @@ pub fn executeForwardStepTreeWithTopK(
         tk_out_val = try scratch.allocTensor(&.{ rows_i, k_i }, .float32);
         tk_out_idx = try scratch.allocTensor(&.{ rows_i, k_i }, .int32);
     }
-    const prep = try prepareForwardStepTree(
+    const prep = try prepareForwardStepTreeWithCachedPle(
         ctx.dev,
         scratch,
         weights,
@@ -9048,6 +9204,7 @@ pub fn executeForwardStepTreeWithTopK(
         slot_state,
         emit_logits,
         ple_opt,
+        cached_ple_opt,
         ple_ngram,
     );
 
@@ -9096,7 +9253,11 @@ pub fn executeForwardStepTreeWithTopK(
     }
 
     const t_before_commit_ns = gpu_step.monotonicNowNs();
-    const tm = try step.commitAndWait();
+    const tm = if (post_commit_prefetch) |pf| blk_pf: {
+        try step.commitAsyncFinal();
+        pf.ple_disk.submitGatherLinearAsync(pf.nh, pf.prev_ctx, pf.next_tokens, pf.head_dim, pf.out_bf16);
+        break :blk_pf try step.waitSubmitted();
+    } else try step.commitAndWait();
     const t_after_commit_ns = gpu_step.monotonicNowNs();
 
     // Fail closed loudly if any emitted logit is NaN/Inf before advancing persistent slot state.
@@ -9282,6 +9443,15 @@ test "forward_dataflow: verifyFiniteLogits rejects NaN/Inf and BufferPlan uses u
     try testing.expect(!fast_sp.plan.slots[fast_sp.attn_q_full].enabled);
     try testing.expect(!fast_sp.plan.slots[fast_sp.moe_y1].enabled);
     try testing.expectEqual(qs.DType.float16, fast_sp.plan.slots[fast_sp.qsa_scores].dtype);
+
+    // Rows the host writes before the step must not share memory with the layers before the PLE layer.
+    try testing.expectEqual(PHASE_PLE, fast_sp.plan.slots[fast_sp.ple_out].phase);
+    var host_rows_spec = fast_spec;
+    host_rows_spec.fast_caps.ple_host_rows = true;
+    const host_rows_sp = buildScratchBufferPlan(host_rows_spec);
+    const host_rows_slot = host_rows_sp.plan.slots[host_rows_sp.ple_out];
+    try testing.expectEqual(PHASE_PERSISTENT, host_rows_slot.phase);
+    try testing.expect(host_rows_sp.plan.exactBytes(4096) <= fast_bytes + host_rows_slot.elemBytes() + 4096);
 }
 
 test "forward_dataflow: fallback debug mode (strict fails closed, warn logs once, off & synthetic skip)" {
