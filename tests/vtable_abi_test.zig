@@ -29,8 +29,7 @@ const HINT8_CFG =
     \\  "linear_value_head_dim": 128,
     \\  "linear_conv_kernel_dim": 4,
     \\  "num_nextn_predict_layers": 1,
-    \\  "hint8_quant": { "block_size": 256, "hadamard": 256, "format": "hint8-rf" },
-    \\  "hint4l_quant": { "format": "hint4l-g16-b256f", "emit_as_hint8": false }
+    \\  "hint4l_quant": { "expert_format": "hint4l-g16", "trunk_format": "hint8", "block_size": 256, "hadamard": 256 }
     \\}
 ;
 

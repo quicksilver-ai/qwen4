@@ -985,6 +985,10 @@ pub const MetalExecutor = struct {
         const weights = &planned_w.weights;
         const w_arena_bytes = alignArenaCapacity(planned_w.planned_bytes);
 
+        // Single-owner GDN state precision from the recognised trunk format (#98).
+        const detected_trunk = try model_weights.detectTrunkFormatFromWeights(weights, refusal_out);
+        resolved_cfg.gdn_state_f32 = config.gdnStateF32ForTrunk(detected_trunk);
+
         // 4. External PLE table planning via `mw.planWrappedPleTableAny` (P06), P07 missing-table
         //    refusal, and P08 hash override header validation — all BEFORE reading any weights.
         var ext_ple_index: ?ckpt.CheckpointIndex = null;
