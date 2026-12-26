@@ -2554,14 +2554,9 @@ pub const MetalExecutor = struct {
 
         // 2. Prepare verify `StepScratchPlan` at `post_stage_off` (all verify `PHASE_PERSISTENT`
         //    buffers allocated & host-staged BEFORE `beginCommandBuffer` -> 0 `Error.Busy`, 0 CPU races!).
-        const use_q2_verify = self.weights.lm_head == .hint8 and
-            self.weights.lm_head_q2 != null and
-            m_verify >= 1 and m_verify <= 16;
         const dev_in: forward_dataflow.DeviceVerifyInput = .{
             .ids_i32 = draft_ids_gpu, // exact [1 + cap] i32
             .ple_prev_hist = ple_prev_hist_opt,
-            .q2_greedy_ids_out = if (use_q2_verify) verify_argmax_gpu else null,
-            .q2_nonfinite_flag = if (use_q2_verify) nonfinite_flag else null,
         };
         const prep = try forward_dataflow.prepareForwardStep(
             self.ctx.dev,
@@ -2683,29 +2678,25 @@ pub const MetalExecutor = struct {
             true,
             telemetry,
         );
-        // 3c. GPU Argmax + NaN/Inf check across all `1 + cap` verify logit rows
-        //     (skipped when V1 Q2-G64 + Top-32 HINT8 rerank already wrote `verify_argmax_gpu`
-        //      and checked `nonfinite_flag` inside `encodeForwardStepIntoEncoder`!)
-        if (!meta.used_q2_greedy_lm_head) {
-            enc.memoryBarrierBuffers();
-            var logits_m = try qs.Tensor.initContiguous(
-                sl.logits_f32.mtlBuf(),
-                sl.logits_f32.byteOffset(),
-                sl.logits_f32.hostPtr(),
-                &.{ @intCast(m_verify), vocab },
-                .float32,
-            );
-            logits_m.owner = sl.logits_f32.owner;
-            _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(self.ctx.dev, &self.ctx.pipelines, enc, .{
-                .logits = logits_m,
-                .part_val = part_val,
-                .part_idx = part_idx,
-                .out_ids = verify_argmax_gpu,
-                .nonfinite_flag = nonfinite_flag,
-                .dst_offset = 0,
-                .suppress_mask = self.weights.suppressMaskGpuOpt(),
-            });
-        }
+        // 3c. GPU Argmax + NaN/Inf check across all `1 + cap` BF16-rounded verify logit rows.
+        enc.memoryBarrierBuffers();
+        var logits_m = try qs.Tensor.initContiguous(
+            sl.logits_f32.mtlBuf(),
+            sl.logits_f32.byteOffset(),
+            sl.logits_f32.hostPtr(),
+            &.{ @intCast(m_verify), vocab },
+            .float32,
+        );
+        logits_m.owner = sl.logits_f32.owner;
+        _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(self.ctx.dev, &self.ctx.pipelines, enc, .{
+            .logits = logits_m,
+            .part_val = part_val,
+            .part_idx = part_idx,
+            .out_ids = verify_argmax_gpu,
+            .nonfinite_flag = nonfinite_flag,
+            .dst_offset = 0,
+            .suppress_mask = self.weights.suppressMaskGpuOpt(),
+        });
 
         // 4. ONE `commitAndWait()` for the entire draft + verify + argmax chain!
         const t_before_commit_ns = gpu_step.monotonicNowNs();
@@ -3022,13 +3013,6 @@ pub const MetalExecutor = struct {
             part_idx = try self.scratch_arena.allocTensor(&.{ @intCast(m_verify), 64 }, .int32);
         }
 
-        const want_full_logits = out_verify_logits != null or out_verify_topk != null;
-        const use_q2_verify = !want_full_logits and
-            self.active_route == .hint8 and
-            self.weights.lm_head == .hint8 and
-            self.weights.lm_head_q2 != null and
-            m_verify <= 16;
-
         const prep = try forward_dataflow.prepareForwardStepTree(
             self.ctx.dev,
             &self.scratch_arena,
@@ -3039,8 +3023,6 @@ pub const MetalExecutor = struct {
             tree.tokens[0..m_verify],
             null,
             tree,
-            if (use_q2_verify) verify_argmax_gpu else null,
-            if (use_q2_verify) nonfinite_flag else null,
             sl,
             true,
             null,
@@ -3080,38 +3062,36 @@ pub const MetalExecutor = struct {
         );
         if (meta.prof_split_active) enc = &step.enc;
 
-        if (!meta.used_q2_greedy_lm_head) {
-            if (!meta.prof_split_active) enc.memoryBarrierBuffers();
-            var logits_m = try qs.Tensor.initContiguous(
-                sl.logits_f32.mtlBuf(),
-                sl.logits_f32.byteOffset(),
-                sl.logits_f32.hostPtr(),
-                &.{ @intCast(m_verify), vocab },
-                .float32,
-            );
-            logits_m.owner = sl.logits_f32.owner;
-            if (out_verify_topk) |tk| {
-                _ = try qwen4_model.dispatch.encodeTopKFiniteF32(self.ctx.dev, &self.ctx.pipelines, enc, .{
-                    .logits = logits_m,
-                    .part_val = part_val.?,
-                    .part_idx = part_idx.?,
-                    .out_val = tk_out_val.?,
-                    .out_idx = tk_out_idx.?,
-                    .nonfinite_flag = nonfinite_flag,
-                    .k_req = tk.k_req,
-                    .suppress_mask = self.weights.suppressMaskGpuOpt(),
-                });
-            } else {
-                _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(self.ctx.dev, &self.ctx.pipelines, enc, .{
-                    .logits = logits_m,
-                    .part_val = part_val.?,
-                    .part_idx = part_idx.?,
-                    .out_ids = verify_argmax_gpu.?,
-                    .nonfinite_flag = nonfinite_flag,
-                    .dst_offset = 0,
-                    .suppress_mask = self.weights.suppressMaskGpuOpt(),
-                });
-            }
+        if (!meta.prof_split_active) enc.memoryBarrierBuffers();
+        var logits_m = try qs.Tensor.initContiguous(
+            sl.logits_f32.mtlBuf(),
+            sl.logits_f32.byteOffset(),
+            sl.logits_f32.hostPtr(),
+            &.{ @intCast(m_verify), vocab },
+            .float32,
+        );
+        logits_m.owner = sl.logits_f32.owner;
+        if (out_verify_topk) |tk| {
+            _ = try qwen4_model.dispatch.encodeTopKFiniteF32(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                .logits = logits_m,
+                .part_val = part_val.?,
+                .part_idx = part_idx.?,
+                .out_val = tk_out_val.?,
+                .out_idx = tk_out_idx.?,
+                .nonfinite_flag = nonfinite_flag,
+                .k_req = tk.k_req,
+                .suppress_mask = self.weights.suppressMaskGpuOpt(),
+            });
+        } else {
+            _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                .logits = logits_m,
+                .part_val = part_val.?,
+                .part_idx = part_idx.?,
+                .out_ids = verify_argmax_gpu.?,
+                .nonfinite_flag = nonfinite_flag,
+                .dst_offset = 0,
+                .suppress_mask = self.weights.suppressMaskGpuOpt(),
+            });
         }
 
         const t_before_commit_ns = gpu_step.monotonicNowNs();
@@ -3157,7 +3137,7 @@ pub const MetalExecutor = struct {
                     m_verify,
                     meta.prof_trunk_gpu_ms,
                     meta.prof_lm_gpu_ms,
-                    if (meta.used_q2_greedy_lm_head) 0.0 else tm.elapsedMs(),
+                    tm.elapsedMs(),
                     rb1_ms,
                     rbm_ms,
                     meta.prof_lm_direct_f32,
