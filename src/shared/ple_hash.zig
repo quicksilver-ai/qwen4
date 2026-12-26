@@ -6,6 +6,7 @@
 //! and `mlx-serve` `qwen4_exp`. Serves as the exact host oracle for the GPU `PleGatherCore`.
 
 const std = @import("std");
+const wval = @import("../routes/weights.zig");
 
 pub const MAX_HEADS: usize = 32;
 pub const MAX_NGRAM_SIZE: usize = 8;
@@ -15,12 +16,11 @@ const SPLITMIX_M1: u64 = 0xBF58476D1CE4E5B9;
 const SPLITMIX_M2: u64 = 0x94D049BB133111EB;
 const PRIME_1: u64 = 10007;
 
-/// Zero-copy Metal `uint64 [pages, 512]` wrap geometry (`4096 B/row = 512 u64s/row`).
-/// Keeps large resident PLE tables (e.g. 11.33 GiB HINT4XL, 22+ GiB BF16) below
-/// Quicksilver's `op_contract.index_limit` (`maxInt(u32)` elements = 32 GiB at 8 B/elem).
-pub const WRAP_ROW_BYTES: usize = 4096;
+/// Zero-copy Metal `uint64 [pages, 512]` wrap geometry (`4096 B/row = 512 u64s/row`),
+/// owned by `routes/weights.zig` (`MAX_PLE_WRAP_PAGES`, protecting `qs.Tensor.shape[0]: i32`).
+pub const WRAP_ROW_BYTES: usize = @intCast(wval.PLE_WRAP_PAGE_BYTES);
 pub const WRAP_ELEM_BYTES: usize = @sizeOf(u64);
-pub const WRAP_ROW_ELEMS: usize = WRAP_ROW_BYTES / WRAP_ELEM_BYTES;
+pub const WRAP_ROW_ELEMS: usize = @intCast(wval.PLE_WRAP_ROW_ELEMS);
 
 pub const PleConfig = struct {
     ngram_size: u32 = 3,
@@ -83,14 +83,10 @@ pub inline fn bf16Rne(v: f32) u16 {
 }
 
 /// Validates whether a resident host table `(ptr, len)` can be zero-copy wrapped as
-/// `uint64 [pages, 512]` under Quicksilver's `op_contract.index_limit` (`maxInt(u32)` elems).
+/// `uint64 [pages, 512]` under the single-owner `routes/weights.zig` `MAX_PLE_WRAP_PAGES` limit.
 pub fn validateZeroCopyWrap(ptr_addr: usize, len_bytes: usize, page_size: usize) ?struct { pages: u32, row_elems: u32 } {
     if (page_size == 0 or (ptr_addr % page_size) != 0) return null;
-    if (len_bytes < WRAP_ROW_BYTES or (len_bytes % WRAP_ROW_BYTES) != 0) return null;
-    const n_elems_u64 = len_bytes / WRAP_ELEM_BYTES;
-    const pages = len_bytes / WRAP_ROW_BYTES;
-    if (n_elems_u64 > std.math.maxInt(u32)) return null;
-    if (pages > std.math.maxInt(u32)) return null;
+    const pages = wval.validatePleTableWrap(len_bytes) catch return null;
     return .{ .pages = @intCast(pages), .row_elems = WRAP_ROW_ELEMS };
 }
 
@@ -258,10 +254,13 @@ test "ple_hash: exact 0.2.1 NgramHash linear rowIds == GPU-form rowIdsFromWindow
     try testing.expectEqualSlices(i64, lin_out[2 * 8 ..][0..8], alt_out[2 * 8 ..][0..8]);
     try testing.expectEqualSlices(i64, lin_out[3 * 8 ..][0..8], alt_out[3 * 8 ..][0..8]);
 
-    // Verify zero-copy uint64 [pages, 512] wrapper validation up to 32 GiB.
+    // Verify zero-copy uint64 [pages, 512] wrapper validation using single-owner MAX_PLE_WRAP_PAGES (#127).
     const wrap_12g = validateZeroCopyWrap(16384 * 10, 12 * 1024 * 1024 * 1024, 16384);
     try testing.expect(wrap_12g != null);
     try testing.expectEqual(@as(u32, 512), wrap_12g.?.row_elems);
+    const wrap_hint8 = validateZeroCopyWrap(16384, 160_003_584 * 256, 16384);
+    try testing.expect(wrap_hint8 != null);
+    try testing.expectEqual(@as(u32, 10_000_224), wrap_hint8.?.pages);
     try testing.expect(validateZeroCopyWrap(16384 + 8, 4096, 16384) == null); // unaligned ptr refused
-    try testing.expect(validateZeroCopyWrap(16384, 33 * 1024 * 1024 * 1024, 16384) == null); // > 32 GiB refused
+    try testing.expect(validateZeroCopyWrap(16384, @intCast(wval.MAX_PLE_WRAP_BYTES + wval.PLE_WRAP_PAGE_BYTES), 16384) == null); // > i32 pages refused
 }
