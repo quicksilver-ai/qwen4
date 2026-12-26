@@ -266,6 +266,9 @@ pub const LoadedQwen4Weights = struct {
     allocator: Allocator,
     prefix: []const u8,
     active_route: route.ActiveRoute,
+    /// Router scores for steps of more than 16 rows. `.int8` needs the per-layer INT8 router copy,
+    /// which the loader makes only for that value.
+    prefill_router: route.PrefillRouter = route.DEFAULT_PREFILL_ROUTER,
     /// Token embedding table: plain BF16 (`qs.Tensor`) or natively quantized MLX affine
     /// (`Q8-G64`, `Q8-G128`, `Q6-G64`, `Q4-G32`), gathered directly on GPU via `embed_gather`.
     embed_tokens: EmbedTokens,
@@ -379,6 +382,7 @@ pub const LoadOptions = struct {
     lm_head_q2_enabled: ?bool = null,
     mtp_q4_enabled: ?bool = null,
     norm_convention_override: ?config.NormConvention = null,
+    prefill_router: route.PrefillRouter = route.DEFAULT_PREFILL_ROUTER,
     refusal: ?*Refusal = null,
 };
 
@@ -858,7 +862,7 @@ fn cloneTensorF32(sink: *WeightSink, src: qs.Tensor, bytes_out: *u64) LoadModelE
 /// Transposes 3D MoE scales `[E, N, nb]` (real checkpoint layout) in-place to `[E, nb, N]`
 /// (layout expected by `turbonax` `NaxInt8MoeCore` `B256fScaleFold`) using a small temporary
 /// single-expert host buffer (zero extra GPU arena bytes).
-fn maybeTransposeMoeScalesEnbToEbn(allocator: Allocator, sink: *const WeightSink, t: *qs.Tensor, n_dim: u32, nb: u32) LoadModelError!void {
+fn maybeTransposeMoeScalesEnbToEbn(allocator: Allocator, is_plan: bool, t: *qs.Tensor, n_dim: u32, nb: u32) LoadModelError!void {
     if (t.ndim != 3) return error.InvalidDimensions;
     const e_cnt: usize = @intCast(t.shape[0]);
     if (t.shape[1] == @as(i32, @intCast(nb)) and t.shape[2] == @as(i32, @intCast(n_dim))) {
@@ -870,7 +874,7 @@ fn maybeTransposeMoeScalesEnbToEbn(allocator: Allocator, sink: *const WeightSink
     const n_u: usize = @intCast(n_dim);
     const nb_u: usize = @intCast(nb);
     const per_e = n_u * nb_u;
-    if (!sink.isPlan()) {
+    if (!is_plan) {
         const tmp = try allocator.alloc(f32, per_e);
         defer allocator.free(tmp);
         const data = t.hostSlice(f32) orelse return error.HostSliceUnavailable;
@@ -889,6 +893,57 @@ fn maybeTransposeMoeScalesEnbToEbn(allocator: Allocator, sink: *const WeightSink
     t.strides[0] = @intCast(per_e);
     t.strides[1] = @intCast(n_u);
     t.strides[2] = 1;
+}
+
+/// Transposes 3D MoE scales `[E, nb, N]` in-place to `[E, N, nb]` (layout expected by MoE
+/// decode and coop kernels reading `gu_s_enb` / `dn_s_enb`). No-op if already `[E, N, nb]`.
+fn maybeTransposeMoeScalesEbnToEnb(allocator: Allocator, is_plan: bool, t: *qs.Tensor, n_dim: u32, nb: u32) LoadModelError!void {
+    if (t.ndim != 3) return error.InvalidDimensions;
+    const e_cnt: usize = @intCast(t.shape[0]);
+    if (t.shape[1] == @as(i32, @intCast(n_dim)) and t.shape[2] == @as(i32, @intCast(nb))) {
+        return; // already [E, N, nb]
+    }
+    if (t.shape[1] != @as(i32, @intCast(nb)) or t.shape[2] != @as(i32, @intCast(n_dim))) {
+        return error.ScaleShapeMismatch;
+    }
+    const n_u: usize = @intCast(n_dim);
+    const nb_u: usize = @intCast(nb);
+    const per_e = n_u * nb_u;
+    if (!is_plan) {
+        const tmp = try allocator.alloc(f32, per_e);
+        defer allocator.free(tmp);
+        const data = t.hostSlice(f32) orelse return error.HostSliceUnavailable;
+        for (0..e_cnt) |e| {
+            const slice = data[e * per_e .. (e + 1) * per_e];
+            @memcpy(tmp, slice);
+            for (0..nb_u) |b| {
+                for (0..n_u) |r| {
+                    slice[r * nb_u + b] = tmp[b * n_u + r];
+                }
+            }
+        }
+    }
+    t.shape[1] = @intCast(n_dim);
+    t.shape[2] = @intCast(nb);
+    t.strides[0] = @intCast(per_e);
+    t.strides[1] = @intCast(nb_u);
+    t.strides[2] = 1;
+}
+
+/// Normalizes a cloned MoE scale pair so `s_ebn` is always `[E, nb, N]` and `s_enb` is always
+/// `[E, N, nb]`, regardless of which of the two accepted layouts the checkpoint stored.
+/// Refuses ambiguous square layouts (`n_dim == nb` with `n_dim > 1`) instead of guessing.
+pub fn normalizeMoeScalePair(
+    allocator: Allocator,
+    is_plan: bool,
+    s_ebn: *qs.Tensor,
+    s_enb: *qs.Tensor,
+    n_dim: u32,
+    nb: u32,
+) LoadModelError!void {
+    if (n_dim == nb and n_dim > 1) return error.ScaleShapeMismatch;
+    try maybeTransposeMoeScalesEnbToEbn(allocator, is_plan, s_ebn, n_dim, nb);
+    try maybeTransposeMoeScalesEbnToEnb(allocator, is_plan, s_enb, n_dim, nb);
 }
 
 pub fn loadLinearTensor(
@@ -2158,10 +2213,10 @@ fn loadRoutedExperts(
             .{ @intCast(dn_s.shape[0]), @intCast(dn_s.shape[1]), @intCast(dn_s.shape[2]) },
             try qsDTypeToValTag(dn_s.dtype),
         );
-        const gu_s_enb = try cloneTensorF32(sink, gu_s, bytes_out);
-        const dn_s_enb = try cloneTensorF32(sink, dn_s, bytes_out);
-        try maybeTransposeMoeScalesEnbToEbn(allocator, sink, &gu_s, cfg.moe_intermediate_size * 2, cfg.hidden_size / 256);
-        try maybeTransposeMoeScalesEnbToEbn(allocator, sink, &dn_s, cfg.hidden_size, cfg.moe_intermediate_size / 256);
+        var gu_s_enb = try cloneTensorF32(sink, gu_s, bytes_out);
+        var dn_s_enb = try cloneTensorF32(sink, dn_s, bytes_out);
+        try normalizeMoeScalePair(allocator, sink.isPlan(), &gu_s, &gu_s_enb, cfg.moe_intermediate_size * 2, cfg.hidden_size / 256);
+        try normalizeMoeScalePair(allocator, sink.isPlan(), &dn_s, &dn_s_enb, cfg.hidden_size, cfg.moe_intermediate_size / 256);
         return .{ .hint4l = .{
             .gu_w = gu,
             .gu_m = gu_m,
@@ -2182,10 +2237,10 @@ fn loadRoutedExperts(
         bytes_out.* += gu_s.nbytes() + dn_s.nbytes();
         gu_s = try ensureF32Tensor(sink, gu_s, bytes_out);
         dn_s = try ensureF32Tensor(sink, dn_s, bytes_out);
-        const gu_s_enb = try cloneTensorF32(sink, gu_s, bytes_out);
-        const dn_s_enb = try cloneTensorF32(sink, dn_s, bytes_out);
-        try maybeTransposeMoeScalesEnbToEbn(allocator, sink, &gu_s, cfg.moe_intermediate_size * 2, cfg.hidden_size / 256);
-        try maybeTransposeMoeScalesEnbToEbn(allocator, sink, &dn_s, cfg.hidden_size, cfg.moe_intermediate_size / 256);
+        var gu_s_enb = try cloneTensorF32(sink, gu_s, bytes_out);
+        var dn_s_enb = try cloneTensorF32(sink, dn_s, bytes_out);
+        try normalizeMoeScalePair(allocator, sink.isPlan(), &gu_s, &gu_s_enb, cfg.moe_intermediate_size * 2, cfg.hidden_size / 256);
+        try normalizeMoeScalePair(allocator, sink.isPlan(), &dn_s, &dn_s_enb, cfg.hidden_size, cfg.moe_intermediate_size / 256);
         return .{ .hint8 = .{
             .gu_w = gu,
             .gu_s = gu_s,
@@ -2279,6 +2334,7 @@ fn loadMoeBlock(
     cfg: config.Config,
     resolved_cfg: config.Config,
     active_route: route.ActiveRoute,
+    prefill_router: route.PrefillRouter,
     quant_map: ?*const config.QuantMap,
     pending_q4: ?PendingMtpQ4Sink,
     count: *u32,
@@ -2320,14 +2376,16 @@ fn loadMoeBlock(
         const rek = router_raw.bf16;
         const seg = shared_expert_gate.bf16;
         if (rek.ndim == 2 and rek.shape[0] == 256 and rek.shape[1] == 2048 and seg.elemCount() == 2048) {
-            const rq = try sink.allocTensor(&.{ 256, 2048 }, .int8);
-            const rs = try sink.allocTensor(&.{ 8, 256 }, .float32);
-            const sgr = try sink.allocTensor(&.{2048}, .float32);
-            bytes.* += rq.nbytes() + rs.nbytes() + sgr.nbytes();
             router_ek_opt = rek;
-            router_q_opt = rq;
-            router_s_opt = rs;
-            sg_rot_f32_opt = sgr;
+            if (prefill_router == .int8) {
+                const rq = try sink.allocTensor(&.{ 256, 2048 }, .int8);
+                const rs = try sink.allocTensor(&.{ 8, 256 }, .float32);
+                const sgr = try sink.allocTensor(&.{2048}, .float32);
+                bytes.* += rq.nbytes() + rs.nbytes() + sgr.nbytes();
+                router_q_opt = rq;
+                router_s_opt = rs;
+                sg_rot_f32_opt = sgr;
+            }
         }
     }
     return .{
@@ -2383,7 +2441,7 @@ fn loadMtpBlock(
     const hc_attn = try loadHcBlock(sink, idx, std.fmt.bufPrint(&hb, "{s}.attn_hyper_connection", .{layer_base}) catch return error.MissingRequiredWeight, true, resolved_cfg, active_route, quant_map, count, bytes);
     const self_attn = try loadFullAttnBlock(sink, idx, layer_base, delta, active_route, quant_map, resolved_cfg.affine, pending_q4, count, bytes);
     const hc_mlp = try loadHcBlock(sink, idx, std.fmt.bufPrint(&hb, "{s}.mlp_hyper_connection", .{layer_base}) catch return error.MissingRequiredWeight, true, resolved_cfg, active_route, quant_map, count, bytes);
-    const moe = try loadMoeBlock(allocator, sink, idx, layer_base, cfg, resolved_cfg, active_route, quant_map, pending_q4, count, bytes);
+    const moe = try loadMoeBlock(allocator, sink, idx, layer_base, cfg, resolved_cfg, active_route, .bf16, quant_map, pending_q4, count, bytes);
     const mixer = try loadHcBlock(sink, idx, std.fmt.bufPrint(&hb, "{s}.hyper_connection_mixer", .{pfx}) catch return error.MissingRequiredWeight, false, resolved_cfg, active_route, quant_map, count, bytes);
 
     return .{
@@ -3127,7 +3185,7 @@ fn loadModelWeightsWithSink(
             };
         };
 
-        const moe_block = try loadMoeBlock(allocator, sink, idx, base, cfg, resolved_cfg, active_route, quant_map, null, &count, &bytes);
+        const moe_block = try loadMoeBlock(allocator, sink, idx, base, cfg, resolved_cfg, active_route, opts.prefill_router, quant_map, null, &count, &bytes);
 
         const has_ple_key = blk_pk: {
             const k1 = std.fmt.bufPrint(&hb, "{s}.ple.key_proj.weight", .{base}) catch break :blk_pk false;
@@ -3207,6 +3265,7 @@ fn loadModelWeightsWithSink(
         .allocator = allocator,
         .prefix = prefix,
         .active_route = active_route,
+        .prefill_router = opts.prefill_router,
         .embed_tokens = embed_loaded,
         .lm_head = lm_head,
         .lm_head_q2 = lm_head_q2_opt,
@@ -3250,6 +3309,56 @@ pub fn maybeOverridePleHash(idx: *const ckpt.CheckpointIndex, layer_base: []cons
             };
         }
     }
+}
+
+test "model_weights: normalizeMoeScalePair keeps ebn=[E,nb,N] and enb=[E,N,nb] for both checkpoint layouts (#68 item 1)" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const E: usize = 2;
+    const N: usize = 4;
+    const NB: usize = 3;
+
+    // Ground truth logical values val(e, r, b) = e*100 + r*10 + b.
+    var enb_ref: [E * N * NB]f32 = undefined;
+    var ebn_ref: [E * NB * N]f32 = undefined;
+    for (0..E) |e| {
+        for (0..N) |r| {
+            for (0..NB) |b| {
+                const v: f32 = @floatFromInt(e * 100 + r * 10 + b);
+                enb_ref[e * (N * NB) + r * NB + b] = v;
+                ebn_ref[e * (NB * N) + b * N + r] = v;
+            }
+        }
+    }
+
+    // Case A: checkpoint stored [E, N, nb] -> ebn transposed, enb preserved.
+    var a_ebn_buf = enb_ref;
+    var a_enb_buf = enb_ref;
+    var a_ebn = try qs.Tensor.initContiguous(null, 0, @ptrCast(&a_ebn_buf), &.{ E, N, NB }, .float32);
+    var a_enb = try qs.Tensor.initContiguous(null, 0, @ptrCast(&a_enb_buf), &.{ E, N, NB }, .float32);
+    try normalizeMoeScalePair(alloc, false, &a_ebn, &a_enb, N, NB);
+    try testing.expectEqualSlices(i32, &.{ E, NB, N }, a_ebn.shape[0..3]);
+    try testing.expectEqualSlices(i32, &.{ E, N, NB }, a_enb.shape[0..3]);
+    try testing.expectEqualSlices(f32, &ebn_ref, &a_ebn_buf);
+    try testing.expectEqualSlices(f32, &enb_ref, &a_enb_buf);
+
+    // Case B: checkpoint stored [E, nb, N] -> ebn preserved, enb transposed (previously corrupted).
+    var b_ebn_buf = ebn_ref;
+    var b_enb_buf = ebn_ref;
+    var b_ebn = try qs.Tensor.initContiguous(null, 0, @ptrCast(&b_ebn_buf), &.{ E, NB, N }, .float32);
+    var b_enb = try qs.Tensor.initContiguous(null, 0, @ptrCast(&b_enb_buf), &.{ E, NB, N }, .float32);
+    try normalizeMoeScalePair(alloc, false, &b_ebn, &b_enb, N, NB);
+    try testing.expectEqualSlices(i32, &.{ E, NB, N }, b_ebn.shape[0..3]);
+    try testing.expectEqualSlices(i32, &.{ E, N, NB }, b_enb.shape[0..3]);
+    try testing.expectEqualSlices(f32, &ebn_ref, &b_ebn_buf);
+    try testing.expectEqualSlices(f32, &enb_ref, &b_enb_buf);
+
+    // Case C: wrong shape or ambiguous square shape (n_dim == nb > 1) fails closed with ScaleShapeMismatch.
+    var bad_buf: [E * 2 * 2]f32 = @splat(0.0);
+    var bad_a = try qs.Tensor.initContiguous(null, 0, @ptrCast(&bad_buf), &.{ E, 2, 2 }, .float32);
+    var bad_b = bad_a;
+    try testing.expectError(error.ScaleShapeMismatch, normalizeMoeScalePair(alloc, false, &bad_a, &bad_b, N, NB));
+    try testing.expectError(error.ScaleShapeMismatch, normalizeMoeScalePair(alloc, false, &bad_a, &bad_b, 2, 2));
 }
 
 test "model_weights: probes all 3 Qwen4 SafeTensors prefix conventions" {

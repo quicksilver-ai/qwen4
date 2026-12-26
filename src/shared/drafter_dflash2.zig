@@ -853,6 +853,7 @@ fn executePendingQ4Jobs(
             var cb = try ctx.beginCommandBuffer(false);
             errdefer cb.release();
             var enc = try cb.beginCompute();
+            errdefer enc.end();
             _ = try qwen4_model.dispatch.encodeQuantBf16ToQ4G64(ctx.dev, &ctx.pipelines, &enc, .{
                 .x_in = stage_bf16,
                 .w_q = dst_wq_sl,
@@ -946,8 +947,10 @@ pub fn loadFromDir(
     dir_path: []const u8,
     active_route: route.ActiveRoute,
     quantize_to_q4: bool,
+    trunk_layers: u32,
+    layer_shift: i32,
 ) DFlash2Error!DFlash2Weights {
-    const plan = try planFromDir(allocator, dir_path, active_route, quantize_to_q4, 0, 0, null);
+    const plan = try planFromDir(allocator, dir_path, active_route, quantize_to_q4, trunk_layers, layer_shift, null);
     return loadFromDirWithPlan(allocator, ctx, scratch, dir_path, active_route, quantize_to_q4, plan);
 }
 
@@ -1387,8 +1390,8 @@ pub fn encodeDraftHidden(
     );
 }
 
-/// Same as `encodeDraftHidden`, with a test/benchmark-only `force_q4_row_inv` flag for controlled
-/// A/B parity & GPU timing of `q4_row_inv` vs `qs.ops.q4G64Gemm(..., .mlx)` across `q_len = 2..8`.
+/// Same as `encodeDraftHidden`, with a test-only `force_q4_row_inv` flag: the parity test compares
+/// `q4_row_inv` with `qs.ops.q4G64Gemm(..., .mlx)` for `q_len = 2..8`.
 pub fn encodeDraftHiddenWithQ4Mode(
     dev: qs.Device,
     pcache: *qs.PipelineCache,
@@ -2119,4 +2122,18 @@ test "drafter_dflash2: [review-fix] failed Q4 job frees arena exactly once (B1)"
     ok.deinit();
     try testing.expectEqual(@as(isize, 0), st3.holds);
     try testing.expectEqual(@as(usize, 1), st3.deinit_calls);
+}
+
+test "drafter_dflash2: loadFromDir accepts trunk_layers and layer_shift instead of hardcoding 0 (#68 item 7d)" {
+    const testing = std.testing;
+    const cfg: DFlash2Config = .{};
+    try testing.expectError(error.InvalidDFlash2TargetLayers, cfg.validateTrunkLayers(0, 0));
+    try cfg.validateTrunkLayers(40, 0);
+
+    var dummy_ctx: qs.Context = undefined;
+    var dummy_scratch: qs.Arena = undefined;
+    try testing.expectError(
+        error.DFlash2DirNotFound,
+        loadFromDir(testing.allocator, &dummy_ctx, &dummy_scratch, "/nonexistent-dflash2-dir", .hint8, false, 40, 0),
+    );
 }

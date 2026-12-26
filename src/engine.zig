@@ -63,6 +63,8 @@ pub const Engine = struct {
     /// `draft_model` as the user wrote it. `MetalExecutor.planOpen` resolves it against `model_dir`;
     /// resolving it here too would join a relative `model_dir` twice.
     draft_model: ?[]u8 = null,
+    prefill_router_requested: ?route.PrefillRouter = null,
+    prefill_router: route.PrefillRouter = route.DEFAULT_PREFILL_ROUTER,
     slots: []SlotState,
     ple_ngram: ?ple_hash.NgramHash,
     suppress_mask: ?[]bool = null,
@@ -116,7 +118,11 @@ pub const Engine = struct {
         }
 
         const active_route = try route.resolveRoute(opts.route, cfg.pack_format);
-        const resolved_chunk = route.resolvePrefillChunk(opts.prefill_chunk, params.context_window);
+        const raw_chunk = route.resolvePrefillChunk(opts.prefill_chunk, params.context_window);
+        const resolved_chunk = if (active_route == .rdna_gguf)
+            @min(raw_chunk, routes.rdna.MAX_PREFILL_CHUNK)
+        else
+            raw_chunk;
 
         // Enforce memory budget across ALL concurrent slots, not just 1 slot!
         const per_slot_budget: u64 = if (params.memory_budget_bytes == 0)
@@ -163,6 +169,8 @@ pub const Engine = struct {
             .context_window = params.context_window,
             .prefill_chunk = resolved_chunk,
             .draft_model = draft_model,
+            .prefill_router_requested = opts.prefill_router,
+            .prefill_router = opts.effectivePrefillRouter(),
             .slots = slots,
             .ple_ngram = ple_ng,
             .suppress_mask = if (suppress_built) |sb| sb.mask else null,
