@@ -401,5 +401,39 @@ else
   fail "P8 ABI mismatch refusal" "rc=$rc out=$out"
 fi
 
+# P9: forbidden absolute LC_RPATH entry fails closed.
+MOCK_BAD_RPATH="$TMP/mock-bad-rpath"
+mkdir -p "$MOCK_BAD_RPATH"
+cat > "$MOCK_BAD_RPATH/otool" <<'SH'
+#!/bin/sh
+if [ "$1" = "-l" ]; then
+  cat <<'EOF'
+      cmd LC_BUILD_VERSION
+  cmdsize 32
+ platform 1
+    minos 26.2
+      sdk 27.2
+   ntools 1
+      cmd LC_RPATH
+  cmdsize 32
+     path /opt/homebrew/lib (offset 12)
+      cmd LC_CODE_SIGNATURE
+EOF
+  exit 0
+fi
+exec /usr/bin/otool "$@"
+SH
+chmod 755 "$MOCK_BAD_RPATH/otool"
+OUT_P9="$TMP/out-p9"
+rc=0
+out="$(PATH="$MOCK_BAD_RPATH:$PATH" ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libqwen4_ok.dylib" FAKE_ZIG_AOT_JSON="$FIXTURES/aot_ok.json" \
+  bash "$SANDBOX/scripts/package-qwen4.sh" --out-dir "$OUT_P9" darwin-arm64-metal-apple10 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && [ ! -e "$OUT_P9/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz" ] \
+   && grep -Fq "forbidden LC_RPATH entry: /opt/homebrew/lib" <<< "$out"; then
+  pass "P9 forbidden absolute LC_RPATH entry refused"
+else
+  fail "P9 LC_RPATH refusal" "rc=$rc out=$out"
+fi
+
 echo "package-qwen4 tests: ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]

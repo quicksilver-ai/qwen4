@@ -220,6 +220,22 @@ if ! grep -Fq "cmd LC_CODE_SIGNATURE" <<< "$otool_l_out"; then
   echo "package-qwen4: missing LC_CODE_SIGNATURE load command" >&2
   exit 1
 fi
+bad_rpaths=0
+while IFS= read -r rpath_val; do
+  [[ -z "$rpath_val" ]] && continue
+  case "$rpath_val" in
+    *".."*)
+      echo "package-qwen4: forbidden LC_RPATH entry: $rpath_val" >&2
+      bad_rpaths=1
+      ;;
+    @loader_path|@loader_path/*|@executable_path|@executable_path/*) ;;
+    *)
+      echo "package-qwen4: forbidden LC_RPATH entry: $rpath_val" >&2
+      bad_rpaths=1
+      ;;
+  esac
+done < <(awk '/cmd LC_RPATH/,/path / { if ($1 == "path") print $2 }' <<< "$otool_l_out")
+[[ "$bad_rpaths" -eq 0 ]] || exit 1
 codesign --verify --strict "$staged_dylib"
 echo "qwen4: LC_CODE_SIGNATURE verified (ad-hoc D1)"
 
@@ -275,13 +291,16 @@ for rel in LICENSE NOTICE THIRD-PARTY-MLX.txt quickpack.yaml zig-out/lib/libqwen
 done
 
 # 6. Zero-Zig, zero-Xcode dlopen + qs_engine_plugin_init_v2 smoke test.
+# Resolve the real Python binary so macOS's `/usr/bin/python3` xcrun shim is bypassed
+# when `DEVELOPER_DIR=/nonexistent` is enforced.
+real_python="$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')"
 empty_home="$stage/empty-home"
 mkdir -p "$empty_home"
 env -i \
   PATH=/usr/bin:/bin \
   HOME="$empty_home" \
   DEVELOPER_DIR=/nonexistent \
-  /usr/bin/python3 - "$extracted/zig-out/lib/libqwen4.dylib" "$engine_abi" <<'PY'
+  "$real_python" - "$extracted/zig-out/lib/libqwen4.dylib" "$engine_abi" <<'PY'
 import ctypes, struct, sys
 
 dylib_path = sys.argv[1]
