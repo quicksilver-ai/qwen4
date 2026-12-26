@@ -12011,19 +12011,11 @@ test "qwen4 #53 GPU 0-ULP parity: PleDiskTable (.cached) matches encodePleGather
     }
 }
 
-test "qwen4 #53 GPU E2E: MetalExecutor cached default vs resident is 0-ULP bit-exact across multi-chunk lookahead prefill + decode and fails closed on read error" {
-    var probe_ctx = qs.Context.init(std.testing.allocator) catch return;
-    const has_nax = (probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax());
-    probe_ctx.deinit();
-    if (!has_nax) return;
-
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const cfg_json =
-        \\{
+/// Two-layer HINT8 config (GDN, then full attention) with the PLE on the second layer, so a layer
+/// always runs between the start of the step and the PLE rows' use.
+fn pleE2eConfigJson(comptime ngram_vocab_size_base: u32) []const u8 {
+    return std.fmt.comptimePrint(
+        \\{{
         \\  "model_type": "qwen4_moe",
         \\  "vocab_size": 512,
         \\  "hidden_size": 256,
@@ -12041,13 +12033,14 @@ test "qwen4 #53 GPU E2E: MetalExecutor cached default vs resident is 0-ULP bit-e
         \\  "ple_layer_ids": [2],
         \\  "ngram_size": 3,
         \\  "heads_per_ngram": 1,
-        \\  "ngram_vocab_size_base": 64,
-        \\  "hint8_quant": { "block_size": 256, "hadamard": 256 }
-        \\}
-    ;
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
-    const cfg = try qwen4.config.parseConfigJson(alloc, cfg_json);
-    var nh_cached = try qwen4.ple_hash.NgramHash.init(
+        \\  "ngram_vocab_size_base": {d},
+        \\  "hint8_quant": {{ "block_size": 256, "hadamard": 256 }}
+        \\}}
+    , .{ngram_vocab_size_base});
+}
+
+fn pleE2eNgramHash(cfg: qwen4.config.Config) !qwen4.ple_hash.NgramHash {
+    return qwen4.ple_hash.NgramHash.init(
         cfg.vocab_size,
         cfg.ple.ngram_size,
         cfg.ple.heads_per_ngram,
@@ -12057,7 +12050,12 @@ test "qwen4 #53 GPU E2E: MetalExecutor cached default vs resident is 0-ULP bit-e
         0,
         cfg.ngram_eos,
     );
-    var nh_res = nh_cached;
+}
+
+/// Writes the `pleE2eConfigJson` pack into `dir` and returns its absolute path (caller frees).
+fn writePleE2ePack(alloc: std.mem.Allocator, dir: std.Io.Dir, cfg_json: []const u8, total_rows: usize) ![:0]u8 {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
 
     var tensors: std.ArrayList(SynthTensor) = .empty;
     defer {
@@ -12105,7 +12103,7 @@ test "qwen4 #53 GPU E2E: MetalExecutor cached default vs resident is 0-ULP bit-e
             try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.k_layernorm.weight", .{base}), &.{128}, 1.0);
 
             // Layer 1 PLE weights + non-uniform BF16 PLE table (`total_rows x 128`).
-            const ple_rows: usize = @intCast(nh_cached.total_rows);
+            const ple_rows = total_rows;
             const ple_u16 = try alloc.alloc(u16, ple_rows * 128);
             defer alloc.free(ple_u16);
             fillBf16(ple_u16, 0x53_E2E_01, 0.5);
@@ -12136,11 +12134,102 @@ test "qwen4 #53 GPU E2E: MetalExecutor cached default vs resident is 0-ULP bit-e
         try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj.scales", .{base}), &.{ 8, 1, 256 }, 0.01);
     }
 
-    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
-    defer alloc.free(dir_path);
+    const dir_path = try dir.realPathFileAlloc(io, ".", alloc);
+    errdefer alloc.free(dir_path);
     const st_path = try std.fs.path.join(alloc, &.{ dir_path, "model.safetensors" });
     defer alloc.free(st_path);
     try writeSyntheticSafetensors(alloc, io, st_path, tensors.items);
+    return dir_path;
+}
+
+test "qwen4 #61 GPU E2E: cached PLE rows survive the layers before the PLE layer (1 row to several 18432-row chunks, cache smaller than the prompt's rows)" {
+    var probe_ctx = qs.Context.init(std.testing.allocator) catch return error.SkipZigTest;
+    const has_nax = (probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax());
+    probe_ctx.deinit();
+    if (!has_nax) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const CHUNK: u32 = 18432;
+    const CONTEXT: u32 = 2 * CHUNK + 4096;
+    const CACHE_MB: u32 = 1;
+    const cfg_json = comptime pleE2eConfigJson(40000);
+    const cfg = try qwen4.config.parseConfigJson(alloc, cfg_json);
+    var nh_cached = try pleE2eNgramHash(cfg);
+    var nh_res = nh_cached;
+    const dir_path = try writePleE2ePack(alloc, tmp.dir, cfg_json, @intCast(nh_cached.total_rows));
+    defer alloc.free(dir_path);
+
+    var exec_cached = try qwen4.metal_executor.MetalExecutor.initWithPleOptions(
+        alloc, dir_path, cfg, .hint8, .cached, CACHE_MB, CONTEXT, CHUNK, 1, 0, &nh_cached, null, null, null,
+    );
+    defer exec_cached.deinit();
+    var exec_res = try qwen4.metal_executor.MetalExecutor.initWithOptions(
+        alloc, dir_path, cfg, .hint8, .resident, CONTEXT, CHUNK, 1, 0, &nh_res, null, null, null,
+    );
+    defer exec_res.deinit();
+    try std.testing.expect(exec_cached.usesCachedPle());
+    try std.testing.expect(!exec_res.usesCachedPle());
+
+    // The last token of a prompt runs alone, so these are 1, 64, 600, 18432 and 2 x 18432 rows + 1.
+    const prompt = try alloc.alloc(u32, 2 * CHUNK + 1);
+    defer alloc.free(prompt);
+    for (prompt, 0..) |*tk, i| tk.* = @intCast(splitmix64(0x61 +% @as(u64, i)) % 500);
+
+    const vocab: usize = cfg.vocab_size;
+    var tel_c: qwen4.call_telemetry.CallTelemetry = .{};
+    var tel_r: qwen4.call_telemetry.CallTelemetry = .{};
+    var wrong: usize = 0;
+    for ([_]usize{ 2, 65, 601, CHUNK + 1, 2 * CHUNK + 1 }) |len| {
+        exec_cached.resetSlotState(0);
+        exec_res.resetSlotState(0);
+        const evictions_before = exec_cached.pleCacheStats().evictions;
+        _ = try exec_res.runForwardStep(0, prompt[0..len], .prefill, true, &nh_res, &tel_r);
+        // Keep going after a wrong length, so that one run shows all of them.
+        _ = exec_cached.runForwardStep(0, prompt[0..len], .prefill, true, &nh_cached, &tel_c) catch |err| {
+            std.debug.print("[qwen4 #61] prompt={d}: cached prefill failed: {s}\n", .{ len, @errorName(err) });
+            wrong += 1;
+            continue;
+        };
+        for ([_][]const u8{ "prefill", "decode" }, 0..) |what, step| {
+            if (step == 1) {
+                const one = [_]u32{42};
+                _ = try exec_res.runForwardStep(0, &one, .decode_batch, true, &nh_res, &tel_r);
+                _ = try exec_cached.runForwardStep(0, &one, .decode_batch, true, &nh_cached, &tel_c);
+            }
+            const lr = @as([*]const u32, @ptrCast(@alignCast(exec_res.logitsRowPtr(0, 0).?)))[0..vocab];
+            const lc = @as([*]const u32, @ptrCast(@alignCast(exec_cached.logitsRowPtr(0, 0).?)))[0..vocab];
+            var differ: usize = 0;
+            for (lr, lc) |r, c| {
+                if (r != c) differ += 1;
+            }
+            if (differ != 0) wrong += 1;
+            std.debug.print("[qwen4 #61] prompt={d} {s}: {d} of {d} logits differ\n", .{ len, what, differ, vocab });
+        }
+        // A full chunk needs more rows than the cache holds.
+        if (len > CHUNK) try std.testing.expect(exec_cached.pleCacheStats().evictions > evictions_before);
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "qwen4 #53 GPU E2E: MetalExecutor cached default vs resident is 0-ULP bit-exact across multi-chunk lookahead prefill + decode and fails closed on read error" {
+    var probe_ctx = qs.Context.init(std.testing.allocator) catch return;
+    const has_nax = (probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax());
+    probe_ctx.deinit();
+    if (!has_nax) return;
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cfg_json = comptime pleE2eConfigJson(64);
+    const cfg = try qwen4.config.parseConfigJson(alloc, cfg_json);
+    var nh_cached = try pleE2eNgramHash(cfg);
+    var nh_res = nh_cached;
+    const dir_path = try writePleE2ePack(alloc, tmp.dir, cfg_json, @intCast(nh_cached.total_rows));
+    defer alloc.free(dir_path);
 
     // Default HINT8 (`ple_mode = null`) resolves to `.cached` with default hot-row cache;
     // compare against `.cached` with `ple_cache_mb = 0` AND explicit `.resident`.
