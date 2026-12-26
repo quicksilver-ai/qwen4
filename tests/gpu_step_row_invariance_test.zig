@@ -5,7 +5,11 @@
 //! compared after the round to bf16 that plain decode does; the LM head has its own test in
 //! `gpu_lm_head_row_invariance_test.zig`. Every step runs several times and must repeat its bits.
 //!
-//! `step_kernels` says which kernels do not have decode's bits yet. Only steps with such a kernel may differ.
+//! The commit state tests go on from there: many rounds of random drafts, each accepted in part, committed, and compared
+//! with plain decode in every value that a later step can read.
+//!
+//! `step_kernels` says which expert kernels do not have decode's bits yet. Only steps with such a kernel may differ. A
+//! step in which plain decode changes from dense to sparse attention must be refused.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -17,7 +21,7 @@ const mw = qwen4.model_weights;
 const step_kernels = qwen4.step_kernels;
 
 const VOCAB = 512;
-const CTX_WIN = 8192;
+const CTX_WIN = 20480;
 const PLE_EMB = 1024;
 
 const Experts = enum { hint8, hint4l };
@@ -317,18 +321,26 @@ const variants = [_]Variant{
     .{ .name = "+ sparse attention, tail 2", .layers = 2, .pos = 4098 },
     .{ .name = "+ sparse attention, tail 3", .layers = 2, .pos = 4099 },
     .{ .name = "+ attention, dense to sparse", .layers = 2, .pos = 2046 },
+    .{ .name = "all, dense attention", .layers = 2, .ple = true },
+    .{ .name = "all, dense to sparse", .layers = 2, .ple = true, .pos = 2044 },
+    .{ .name = "all, first sparse token", .layers = 2, .ple = true, .pos = 2051 },
+    .{ .name = "all, 17786 tokens", .layers = 2, .ple = true, .pos = 17786 },
 };
 
 const RUNS = 10;
 /// Plain decode uses sparse attention from this many tokens on.
 const SPARSE_FROM = 2052;
 
-/// True if the step uses a kernel that is known not to have decode's bits.
-fn isOpen(kind: Experts, v: Variant, shape: step_kernels.Shape, rows: u32) bool {
-    const k = step_kernels.choose(if (kind == .hint8) .hint8 else .hint4l, shape, rows).?;
-    if (!k.experts.equalsDecode()) return true;
-    if (v.ple and !k.ple.equalsDecode()) return true;
-    return v.layers > 1 and v.pos + 1 < SPARSE_FROM and !k.dense.equalsDecode();
+/// True if the step runs expert kernels that are known not to have decode's bits.
+fn isOpen(kind: Experts, shape: step_kernels.Shape, rows: u32) bool {
+    return !step_kernels.choose(if (kind == .hint8) .hint8 else .hint4l, shape, rows).?.experts.equalsDecode();
+}
+
+/// The largest step whose kernels all have decode's bits.
+fn mostRows(kind: Experts) u32 {
+    var rows: u32 = 2;
+    while (rows < 8 and !isOpen(kind, .line, rows + 1) and !isOpen(kind, .tree, rows + 1)) rows += 1;
+    return rows;
 }
 
 /// True if plain decode changes from dense to sparse attention inside the step. Such a step must be refused.
@@ -363,6 +375,92 @@ const Count = struct {
     }
 };
 
+const Parts = struct {
+    hc_attn: mw.HcTensorBlock,
+    hc_mlp: mw.HcTensorBlock,
+    mixer: mw.HcTensorBlock,
+    gdn: mw.GdnTensorBlock,
+    full: mw.FullAttnTensorBlock,
+    moe: mw.MoeTensorBlock,
+    ple: mw.PleLayerTensors,
+    embed: qs.Tensor,
+    lm_head: mw.LinearTensor,
+    q_scale: qs.Tensor,
+    k_scale: qs.Tensor,
+
+    fn init(m: Model, ctx: *qs.Context, kind: Experts) !Parts {
+        return .{
+            .hc_attn = try m.hc(true),
+            .hc_mlp = try m.hc(true),
+            .mixer = try m.hc(false),
+            .gdn = try m.gdn(),
+            .full = try m.full(),
+            .moe = try m.moe(ctx, kind),
+            .ple = try m.ple(),
+            .embed = try m.bf16(&.{ VOCAB, 2048 }, 0, 0.5),
+            .lm_head = try m.h8(VOCAB, 2048, 0.0006),
+            .q_scale = try m.bf16(&.{1}, 1.0 / 128.0, 0),
+            .k_scale = try m.bf16(&.{1}, 1.0 / @sqrt(128.0), 0),
+        };
+    }
+
+    /// The caller frees the result with `deinit`.
+    fn loaded(p: *const Parts, alloc: std.mem.Allocator, n_layers: usize, table: ?qs.Tensor) !mw.LoadedQwen4Weights {
+        const layers = try alloc.alloc(mw.LayerTensors, n_layers);
+        layers[0] = .{ .hc_attn = p.hc_attn, .hc_mlp = p.hc_mlp, .attn = .{ .linear = p.gdn }, .moe = p.moe, .ple = if (table != null) p.ple else null };
+        if (n_layers > 1) layers[1] = .{ .hc_attn = p.hc_attn, .hc_mlp = p.hc_mlp, .attn = .{ .full = p.full }, .moe = p.moe };
+        return .{
+            .allocator = alloc,
+            .prefix = "model",
+            .active_route = .hint8,
+            .embed_tokens = .{ .bf16 = p.embed },
+            .lm_head = p.lm_head,
+            .final_mixer = p.mixer,
+            .layers = layers,
+            .gdn_q_scale_bf16 = p.q_scale,
+            .gdn_k_scale_bf16 = p.k_scale,
+            .ple_table = table,
+            .ple_format = .bf16,
+            .ple_row_bytes = 256,
+        };
+    }
+};
+
+fn configFor(n_layers: usize, ple: bool) qwen4.config.Config {
+    return .{
+        .vocab_size = VOCAB,
+        .hidden_size = 2048,
+        .num_hidden_layers = @intCast(n_layers),
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .max_position_embeddings = CTX_WIN,
+        .full_attention_interval = 2, // layer 0 is GDN, layer 1 is full attention
+        .rms_norm_eps = 1e-6,
+        .hc_count = 4,
+        .hc_lowrank = 256,
+        .has_ple = ple,
+        .ple_layer_idx = 0,
+        .ple_conv_kernel = 4,
+        .ple = .{ .ngram_size = 3, .heads_per_ngram = 4, .ngram_vocab_size_base = 1024, .divisible_by = 512, .split_parts = 1, .seed = 10007 },
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+        .gdn_state_f32 = false,
+        .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
+        // The config reader sets this flag for the served HINT8 pack too.
+        .hint8 = .{ .is_hint4l_experts = true, .block_size = 256, .hadamard = 256 },
+    };
+}
+
+fn pleTable(a: *qs.Arena, r: std.Random, nh: *const qwen4.ple_hash.NgramHash) !qs.Tensor {
+    const pages: i32 = @intCast((@as(usize, @intCast(nh.total_rows)) * 256 + 4095) / 4096);
+    const t = try a.allocTensor(&.{ pages, 512 }, .uint64);
+    for (std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(t.hostSlice(u64).?))) |*x| x.* = qs.f32ToBf16((r.float(f32) - 0.5) * 0.5);
+    return t;
+}
+
 fn runAll(kind: Experts) !void {
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);
@@ -372,80 +470,26 @@ fn runAll(kind: Experts) !void {
 
     var w_arena = try ctx.createArena(if (kind == .hint8) 1400 * 1024 * 1024 else 1000 * 1024 * 1024);
     defer w_arena.deinit();
-    var s_arena = try ctx.createArena(128 * 1024 * 1024);
+    var s_arena = try ctx.createArena(256 * 1024 * 1024);
     defer s_arena.deinit();
     var prng = std.Random.DefaultPrng.init(0x84_1000);
     const m: Model = .{ .a = &w_arena, .r = prng.random() };
 
-    const hc_attn = try m.hc(true);
-    const hc_mlp = try m.hc(true);
-    const mixer = try m.hc(false);
-    const gdn = try m.gdn();
-    const full = try m.full();
-    const moe = try m.moe(&ctx, kind);
-    const ple = try m.ple();
-    const embed = try m.bf16(&.{ VOCAB, 2048 }, 0, 0.5);
-    const lm_head = try m.h8(VOCAB, 2048, 0.0006);
-    const q_scale = try m.bf16(&.{1}, 1.0 / 128.0, 0);
-    const k_scale = try m.bf16(&.{1}, 1.0 / @sqrt(128.0), 0);
+    const parts = try Parts.init(m, &ctx, kind);
 
     var pristine = try Slot.init(&s_arena);
     for (pristine.live()) |t| fillBf16(t, m.r, 0, 0.3);
     var work = try Slot.init(&s_arena);
 
     var failed = false;
+    var equal: usize = 0;
+    var refused: usize = 0;
     for (variants) |v| {
-        const cfg: qwen4.config.Config = .{
-            .vocab_size = VOCAB,
-            .hidden_size = 2048,
-            .num_hidden_layers = @intCast(v.layers),
-            .num_attention_heads = 16,
-            .num_key_value_heads = 2,
-            .head_dim = 256,
-            .max_position_embeddings = CTX_WIN,
-            .full_attention_interval = 2, // layer 0 is GDN, layer 1 is full attention
-            .rms_norm_eps = 1e-6,
-            .hc_count = 4,
-            .hc_lowrank = 256,
-            .has_ple = v.ple,
-            .ple_layer_idx = 0,
-            .ple_conv_kernel = 4,
-            .ple = .{ .ngram_size = 3, .heads_per_ngram = 4, .ngram_vocab_size_base = 1024, .divisible_by = 512, .split_parts = 1, .seed = 10007 },
-            .num_experts = 256,
-            .num_experts_per_tok = 8,
-            .moe_intermediate_size = 512,
-            .shared_expert_intermediate_size = 512,
-            .gdn_state_f32 = false,
-            .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
-            // The config reader sets this flag for the served HINT8 pack too.
-            .hint8 = .{ .is_hint4l_experts = true, .block_size = 256, .hadamard = 256 },
-        };
+        const cfg = configFor(v.layers, v.ple);
         const nh = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, 3, 4, 1024, 512, 10007, 0, cfg.ngram_eos);
         const nh_opt: ?*const qwen4.ple_hash.NgramHash = if (v.ple) &nh else null;
-        const table = if (v.ple) blk: {
-            const pages: i32 = @intCast((@as(usize, @intCast(nh.total_rows)) * 256 + 4095) / 4096);
-            const t = try s_arena.allocTensor(&.{ pages, 512 }, .uint64);
-            for (std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(t.hostSlice(u64).?))) |*x| x.* = qs.f32ToBf16((m.r.float(f32) - 0.5) * 0.5);
-            break :blk t;
-        } else null;
-
-        const layers = try alloc.alloc(mw.LayerTensors, v.layers);
-        layers[0] = .{ .hc_attn = hc_attn, .hc_mlp = hc_mlp, .attn = .{ .linear = gdn }, .moe = moe, .ple = if (v.ple) ple else null };
-        if (v.layers > 1) layers[1] = .{ .hc_attn = hc_attn, .hc_mlp = hc_mlp, .attn = .{ .full = full }, .moe = moe };
-        var weights: mw.LoadedQwen4Weights = .{
-            .allocator = alloc,
-            .prefix = "model",
-            .active_route = .hint8,
-            .embed_tokens = .{ .bf16 = embed },
-            .lm_head = lm_head,
-            .final_mixer = mixer,
-            .layers = layers,
-            .gdn_q_scale_bf16 = q_scale,
-            .gdn_k_scale_bf16 = k_scale,
-            .ple_table = table,
-            .ple_format = .bf16,
-            .ple_row_bytes = 256,
-        };
+        const table = if (v.ple) try pleTable(&s_arena, m.r, &nh) else null;
+        var weights = try parts.loaded(alloc, v.layers, table);
         defer weights.deinit();
 
         const caps = fd.FastWeightCaps.fromWeights(&weights, true);
@@ -461,7 +505,7 @@ fn runAll(kind: Experts) !void {
             }
         };
 
-        // Drafts in a line, 2..8 rows, then a branching draft of 8 rows whose path 0, 2, 5, 7 is compared.
+        // Drafts in a line, 2..8 rows, then branching drafts of 3..8 rows whose path 0, 2, 5, 7 is compared.
         const line_path = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7 };
         for ([_]step_kernels.Shape{ .line, .tree }) |shape| {
             const path: []const usize = if (shape == .line) &line_path else &branch_path;
@@ -470,13 +514,14 @@ fn runAll(kind: Experts) !void {
                 var st = work.state(&pristine, v.pos, v.ple, false);
                 for (path, alone[0..path.len]) |node, *o| try Run.plain(&ctx, &sc, &weights, cfg, &st, nh_opt, tokens[node], o);
             }
-            for (if (shape == .line) 2 else tokens.len..tokens.len + 1) |n| {
+            for (if (shape == .line) 2 else 3..tokens.len + 1) |n| {
                 const parents: []const i16 = if (shape == .line) &chain else &branching;
                 const tree = try qwen4.spec_tree.SpecTree.fromNodes(tokens[0..n], parents[0..n]);
                 if (crosses(v, tree.max_depth + 1)) {
                     var st = work.state(&pristine, v.pos, v.ple, true);
                     var tel: qwen4.call_telemetry.CallTelemetry = .{};
                     try std.testing.expectError(error.VerifyUnsupported, fd.executeForwardStepTree(&ctx, &sc, &weights, cfg, .hint8, .tree_verify, tokens[0..n], &tree, &st, true, null, nh_opt, &tel));
+                    refused += 1;
                     continue;
                 }
                 var first: [8 * VOCAB]f32 = undefined;
@@ -494,15 +539,204 @@ fn runAll(kind: Experts) !void {
                 for (path, 0..) |node, i| {
                     if (node < n) try c.add(&alone[i], first[node * VOCAB ..][0..VOCAB]);
                 }
-                const open = isOpen(kind, v, shape, @intCast(n));
-                if (changed > 0 or (c.bad > 0 and !open)) failed = true;
-                if (changed > 0 or c.bad > 0) std.debug.print("[step row invariance] {s} {s}, {s}, {d} rows: {d} of {d} logits differ, largest {d}, {d} of {d} repeats changed{s}\n", .{
+                equal += @intFromBool(changed == 0 and c.bad == 0);
+                if (changed == 0 and c.bad == 0) continue;
+                const open = isOpen(kind, shape, @intCast(n));
+                if (changed > 0 or !open) failed = true;
+                std.debug.print("[step row invariance] {s} {s}, {s}, {d} rows: {d} of {d} logits differ, largest {d}, {d} of {d} repeats changed{s}\n", .{
                     @tagName(kind), v.name, @tagName(shape), n, c.bad, c.total, c.max_abs, changed, RUNS - 1, if (open) " (known, #84)" else "",
                 });
             }
         }
     }
+    std.debug.print("[step row invariance] {s}: {d} kinds of step have decode's bits, {d} that cross 2052 tokens are refused\n", .{ @tagName(kind), equal, refused });
     try std.testing.expect(!failed);
+}
+
+const ROUNDS = 120;
+
+/// Bf16 values in rows `first..first + rows` of width `w` that differ.
+fn differing(a: qs.Tensor, b: qs.Tensor, first: usize, rows: usize, w: usize) usize {
+    var bad: usize = 0;
+    for (a.hostSlice(u16).?[first * w ..][0 .. rows * w], b.hostSlice(u16).?[first * w ..][0 .. rows * w]) |x, y| bad += @intFromBool(x != y);
+    return bad;
+}
+
+const StateDiff = struct { name: []const u8, bad: usize };
+
+/// Every value that a later step can read.
+fn compareStates(a: *const fd.SlotDataflowState, b: *const fd.SlotDataflowState) [9]StateDiff {
+    const st = struct {
+        fn gdn(s: *const fd.SlotDataflowState) qs.Tensor {
+            return if (s.gdnBufIdx(0) == 1) s.gdn_states_alt.?[0].raw else s.gdn_states[0].raw;
+        }
+        fn conv(s: *const fd.SlotDataflowState) qs.Tensor {
+            return if (s.gdnBufIdx(0) == 1) s.gdn_conv_states_alt.?[0] else s.gdn_conv_states[0];
+        }
+    };
+    const has_attn = a.qsa_nb_cached[0] == b.qsa_nb_cached[0] and a.qsa_k_tail_lens[0] == b.qsa_k_tail_lens[0];
+    const pos: usize = a.kv_pos;
+    return .{
+        .{ .name = "cursors", .bad = @as(usize, @intFromBool(a.kv_pos != b.kv_pos)) + @intFromBool(!has_attn) },
+        .{ .name = "n-gram context", .bad = @intFromBool(!std.mem.eql(u32, a.ple_prev_toks[0..2], b.ple_prev_toks[0..2])) },
+        .{ .name = "GDN state", .bad = differing(st.gdn(a), st.gdn(b), 0, 32 * 128, 128) },
+        .{ .name = "GDN conv state", .bad = differing(st.conv(a), st.conv(b), 0, 3, 8192) },
+        .{ .name = "KV keys", .bad = differing(a.kv_k_caches[0], b.kv_k_caches[0], 0, pos, 256) + differing(a.kv_k_caches[0], b.kv_k_caches[0], CTX_WIN, pos, 256) },
+        .{ .name = "KV values", .bad = differing(a.kv_v_caches[0], b.kv_v_caches[0], 0, pos, 256) + differing(a.kv_v_caches[0], b.kv_v_caches[0], CTX_WIN, pos, 256) },
+        .{ .name = "block pool", .bad = differing(a.qsa_k_pools[0], b.qsa_k_pools[0], 0, a.qsa_nb_cached[0], 128) },
+        .{ .name = "block tail", .bad = differing(a.qsa_k_raw_tails[0], b.qsa_k_raw_tails[0], 0, a.qsa_k_tail_lens[0], 128) },
+        .{ .name = "PLE conv state", .bad = if (a.ple_conv_state) |x| differing(x, b.ple_conv_state.?, 0, 9, 8192) else 0 },
+    };
+}
+
+/// Gives the drafted slot the state of the plain slot, so that one difference is reported once.
+fn resync(from: *const fd.SlotDataflowState, to: *fd.SlotDataflowState) void {
+    const src = [_]qs.Tensor{ from.gdn_states[0].raw, from.gdn_states_alt.?[0].raw, from.gdn_conv_states[0], from.gdn_conv_states_alt.?[0], from.kv_k_caches[0], from.kv_v_caches[0], from.qsa_k_pools[0], from.qsa_k_raw_tails[0], from.ple_conv_state.? };
+    const dst = [_]qs.Tensor{ to.gdn_states[0].raw, to.gdn_states_alt.?[0].raw, to.gdn_conv_states[0], to.gdn_conv_states_alt.?[0], to.kv_k_caches[0], to.kv_v_caches[0], to.qsa_k_pools[0], to.qsa_k_raw_tails[0], to.ple_conv_state.? };
+    for (src, dst) |s, d| @memcpy(d.hostSlice(u16).?, s.hostSlice(u16).?);
+    to.gdn_buf_idx = from.gdn_buf_idx;
+}
+
+fn bestToken(logits: []const f32) u32 {
+    var best: usize = 0;
+    for (logits, 0..) |v, i| {
+        if (v > logits[best]) best = i;
+    }
+    return @intCast(best);
+}
+
+/// Random drafts with random accepted paths, through the executor's own check and commit, next to plain decode of the
+/// accepted tokens. After every commit the two slots must hold the same state, bit for bit. A different sum order in one
+/// kernel shows in about one of a hundred rounds only, so the rounds must be many and their tokens random.
+fn runCommits(kind: Experts) !void {
+    const alloc = std.testing.allocator;
+    var exec: qwen4.metal_executor.MetalExecutor = undefined;
+    exec.allocator = alloc;
+    exec.active_route = .hint8;
+    exec.context_window = CTX_WIN;
+    exec.dflash2 = null;
+    exec.dflash2_slots = &.{};
+    exec.last_receipt = null;
+    exec.last_runtime_compile_count = 0;
+    exec.step_log_count = 1000; // no timing lines
+    exec.verify_profile_calls = 0;
+    exec.verify_ready = true;
+    exec.oq4e_unproved_range_logged = false;
+    exec.round_ladder = null;
+    exec.ctx = try qs.Context.init(alloc);
+    defer exec.ctx.deinit();
+    if (exec.ctx.dev.vt.kind != .metal or !exec.ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    try qwen4.metal_executor.registerServedMetallib(exec.ctx.dev);
+
+    var w_arena = try exec.ctx.createArena(if (kind == .hint8) 1400 * 1024 * 1024 else 1000 * 1024 * 1024);
+    defer w_arena.deinit();
+    var s_arena = try exec.ctx.createArena(384 * 1024 * 1024);
+    defer s_arena.deinit();
+    var prng = std.Random.DefaultPrng.init(0x84_2000);
+    const r = prng.random();
+    const m: Model = .{ .a = &w_arena, .r = r };
+    const parts = try Parts.init(m, &exec.ctx, kind);
+
+    const cfg = configFor(2, true);
+    exec.cfg = cfg;
+    const nh = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, 3, 4, 1024, 512, 10007, 0, cfg.ngram_eos);
+    exec.weights = try parts.loaded(alloc, 2, try pleTable(&s_arena, r, &nh));
+    defer exec.weights.deinit();
+    const caps = fd.FastWeightCaps.fromWeights(&exec.weights, true);
+    const bytes = fd.computeExecutorScratchBytesWithCaps(cfg, .hint8, CTX_WIN, 8, 8, 32, 16, 128, 512, PLE_EMB, 4, true, nh.n_heads, caps);
+    exec.scratch_arena = try exec.ctx.createArena(@intCast(bytes));
+    defer exec.scratch_arena.deinit();
+
+    var pristine = try Slot.init(&s_arena);
+    for (pristine.live()) |t| fillBf16(t, r, 0, 0.3);
+    var plain_slot = try Slot.init(&s_arena);
+    var draft_slot = try Slot.init(&s_arena);
+
+    var failed = false;
+    var commits: usize = 0;
+    var branched: usize = 0;
+    var partial: usize = 0;
+    for ([_]u32{ 100, 2030, 4097, 17786 }) |pos| {
+        var slots = [_]fd.SlotDataflowState{ plain_slot.state(&pristine, pos, true, false), draft_slot.state(&pristine, pos, true, true) };
+        exec.slot_states = &slots;
+        const plain = &slots[0];
+        const drafted = &slots[1];
+        for (0..ROUNDS) |round| {
+            var tel: qwen4.call_telemetry.CallTelemetry = .{};
+            const most = @min(exec.maxDraftAt(drafted.kv_pos), mostRows(kind) - 1);
+            if (most == 0) {
+                const tok = [_]u32{r.uintLessThan(u32, VOCAB)};
+                for (&slots) |*s| {
+                    var t: qwen4.call_telemetry.CallTelemetry = .{};
+                    _ = try fd.executeForwardStep(&exec.ctx, &exec.scratch_arena, &exec.weights, cfg, .hint8, .decode_batch, &tok, s, true, null, &nh, &t);
+                }
+                continue;
+            }
+            const n = 2 + r.uintLessThan(usize, most);
+            var toks: [8]u32 = undefined;
+            var parents: [8]i16 = undefined;
+            const line = round % 3 == 0;
+            for (toks[0..n], parents[0..n], 0..) |*t, *p, i| {
+                t.* = r.uintLessThan(u32, VOCAB);
+                p.* = if (i == 0) -1 else if (line) @intCast(i - 1) else @intCast(r.uintLessThan(usize, i));
+            }
+            const tree = try qwen4.spec_tree.SpecTree.fromNodes(toks[0..n], parents[0..n]);
+
+            // The accepted path ends at a random node.
+            const last = r.uintLessThan(usize, n);
+            const k: usize = @as(usize, tree.depths[last]) + 1;
+            var path: [8]u32 = undefined;
+            var path_toks: [8]u32 = undefined;
+            var node: i16 = @intCast(last);
+            var i = k;
+            while (i > 0) : (node = parents[@intCast(node)]) {
+                i -= 1;
+                path[i] = @intCast(node);
+                path_toks[i] = toks[@intCast(node)];
+            }
+
+            var picks: [8]u32 = undefined;
+            _ = try exec.verifySpeculativeTree(1, &tree, &picks, &nh, &tel);
+            const from = drafted.kv_pos;
+            var wrong_rows: usize = 0;
+            var first_wrong: u32 = 99;
+            for (path_toks[0..k], path[0..k]) |tok, row| {
+                var t: qwen4.call_telemetry.CallTelemetry = .{};
+                _ = try fd.executeForwardStep(&exec.ctx, &exec.scratch_arena, &exec.weights, cfg, .hint8, .decode_batch, &.{tok}, plain, true, null, &nh, &t);
+                const want = plain.logits_f32.hostSlice(f32).?[0..VOCAB];
+                const got = drafted.logits_f32.hostSlice(f32).?[row * VOCAB ..][0..VOCAB];
+                if (!std.mem.eql(u32, @ptrCast(want), @ptrCast(got)) or bestToken(want) != picks[row]) {
+                    wrong_rows += 1;
+                    first_wrong = @min(first_wrong, row);
+                }
+            }
+            try exec.commitSpeculativeTree(1, @intCast(k - 1), path_toks[0..k], path[0..k], &nh, &tel);
+            commits += 1;
+            branched += @intFromBool(!qwen4.spec_decode.isSequentialPrefix(path[0..k]));
+            partial += @intFromBool(k < n);
+
+            var bad = wrong_rows;
+            for (compareStates(plain, drafted)) |d| bad += d.bad;
+            if (bad == 0) continue;
+            failed = true;
+            std.debug.print("[commit state] {s}, at {d} tokens: round {d}, {d} rows, parents {any}, path {any}: {d} rows with other logits, first {d}\n", .{ @tagName(kind), from, round, n, parents[0..n], path[0..k], wrong_rows, first_wrong });
+            for (compareStates(plain, drafted)) |d| {
+                if (d.bad > 0) std.debug.print("[commit state]   {s}: {d} values differ\n", .{ d.name, d.bad });
+            }
+            resync(plain, drafted);
+        }
+    }
+    std.debug.print("[commit state] {s}: {d} commits, {d} partly accepted, {d} on a branch\n", .{ @tagName(kind), commits, partial, branched });
+    try std.testing.expect(!failed);
+    try std.testing.expect(branched > 0 and partial > 0);
+}
+
+test "commit state: check and commit against plain decode, HINT8 experts" {
+    try runCommits(.hint8);
+}
+
+test "commit state: check and commit against plain decode, HINT4L experts" {
+    try runCommits(.hint4l);
 }
 
 test "step row invariance: verify step against plain decode, HINT8 experts" {
