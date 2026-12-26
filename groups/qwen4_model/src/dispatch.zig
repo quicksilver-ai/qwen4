@@ -1992,6 +1992,7 @@ test "qwen4_model: encodeQsaPoolKPrep matches 6-op stock chain 0-ULP on Metal GP
 
     const Cases = [_]struct { n_blocks: u32, nb_cached: u32, rope_dims: u32, pos_base: u32 }{
         .{ .n_blocks = 1, .nb_cached = 0, .rope_dims = 64, .pos_base = 0 },
+        .{ .n_blocks = 1, .nb_cached = 512, .rope_dims = 64, .pos_base = 0 }, // one decode block
         .{ .n_blocks = 19, .nb_cached = 7, .rope_dims = 64, .pos_base = 0 },
         .{ .n_blocks = 9, .nb_cached = 3, .rope_dims = 128, .pos_base = 0 },
     };

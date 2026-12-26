@@ -2697,6 +2697,13 @@ pub export fn qs_engine_plugin_init_v2(
     return 0;
 }
 
+/// Copy-out Quicksilver engine option schema (`quicksilver#1656`, `qwen4#58`).
+/// Pure metadata copy-out from `route.ENGINE_OPTIONS`: never opens a model, touches weights,
+/// or initializes GPU state.
+pub export fn qs_engine_options_schema_v1(out_buf: ?[*]u8, cap: usize) callconv(.c) usize {
+    return route_mod.options_schema.copyOutOptionsSchemaJson(&route_mod.ENGINE_OPTIONS, out_buf, cap);
+}
+
 /// Convenience helper for in-process Zig tests reading the copy-out Engine v2 table.
 pub fn loadEngineV2() Engine {
     var out: Engine = undefined;
@@ -2729,6 +2736,107 @@ test "engine_entry: qs_engine_plugin_init_v2 copies out table, probes Qwen4, and
     var v2: Verdict = .{};
     try std.testing.expect(!eng.probe.?(Str.of("/tmp/llama"), Str.of("{\"model_type\":\"llama\"}"), &v2));
     try std.testing.expectEqual(Verdict.Code.unsupported, v2.code);
+}
+
+test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and open() refuses invalid options" {
+    const os = route_mod.options_schema;
+    const alloc = std.testing.allocator;
+
+    // 1. Two-call copy-out contract without opening any model or touching GPU state.
+    const needed = qs_engine_options_schema_v1(null, 0);
+    try std.testing.expect(needed > 0 and needed <= os.MAX_OPTIONS_SCHEMA_BYTES);
+
+    // Undersized buffer must not be written to, while returning the exact needed byte count.
+    var small_buf: [16]u8 = @splat(0xAA);
+    try std.testing.expectEqual(needed, qs_engine_options_schema_v1(&small_buf, small_buf.len));
+    for (small_buf) |b| try std.testing.expectEqual(@as(u8, 0xAA), b);
+
+    const json = try alloc.alloc(u8, needed);
+    defer alloc.free(json);
+    try std.testing.expectEqual(needed, qs_engine_options_schema_v1(json.ptr, json.len));
+
+    // 2. Host parser accepts the exported schema:1 JSON and sees every declared option.
+    var diag: os.OptionsDiagnostic = .{};
+    var schema = try os.parseOptionsSchemaJson(alloc, json, &diag);
+    defer schema.deinit();
+    try std.testing.expect(!schema.newer_format);
+    try std.testing.expectEqual(route_mod.ENGINE_OPTIONS.len, schema.options.len);
+
+    const route_opt = schema.find("route") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(os.OptionKind.choice, route_opt.kind);
+    try std.testing.expectEqualStrings("\"auto\"", route_opt.default_json);
+    try std.testing.expectEqual(@as(usize, 4), route_opt.choices.len);
+
+    const chunk_opt = schema.find("prefill_chunk") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(os.OptionKind.integer, chunk_opt.kind);
+    try std.testing.expectEqualStrings("512", chunk_opt.default_json);
+    try std.testing.expectEqual(@as(?i64, 1), chunk_opt.min_int);
+    try std.testing.expectEqual(@as(?i64, std.math.maxInt(u32)), chunk_opt.max_int);
+
+    const router_opt = schema.find("prefill_router") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(os.OptionKind.choice, router_opt.kind);
+    try std.testing.expectEqualStrings("\"bf16\"", router_opt.default_json);
+    try std.testing.expectEqual(@as(usize, 2), router_opt.choices.len);
+    try std.testing.expectEqualStrings("bf16", router_opt.choices[0]);
+    try std.testing.expectEqualStrings("int8", router_opt.choices[1]);
+    try std.testing.expectEqual(@as(usize, 1), router_opt.applies_to.len);
+    try std.testing.expectEqualStrings("hint8", router_opt.applies_to[0]);
+
+    const draft_opt = schema.find("draft_model") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(os.OptionKind.path, draft_opt.kind);
+    try std.testing.expectEqualStrings("\"\"", draft_opt.default_json);
+    try std.testing.expectEqual(@as(usize, 1), draft_opt.applies_to.len);
+    try std.testing.expectEqualStrings("hint8", draft_opt.applies_to[0]);
+
+    const dump_opt = schema.find("prompt_logits_dump") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(os.OptionKind.path, dump_opt.kind);
+    try std.testing.expectEqualStrings("\"\"", dump_opt.default_json);
+    try std.testing.expectEqual(@as(usize, 0), dump_opt.applies_to.len);
+
+    // 3. Host-side validateOptionsJson agrees with direct open() refusal on unknown key, wrong type, invalid choice.
+    try os.validateOptionsJson(alloc, &schema, "{\"route\":\"oq4e\",\"prefill_chunk\":2048,\"prefill_router\":\"int8\",\"draft_model\":\"../df2\",\"prompt_logits_dump\":\"/tmp/kld.bin\"}", &diag);
+    try std.testing.expectError(error.InvalidOptions, os.validateOptionsJson(alloc, &schema, "{\"bad_flag\":1}", &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "bad_flag") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "prefill_chunk") != null);
+
+    const eng = loadEngineV2();
+    const NoopHost = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var host_ctx: u8 = 0;
+    const host: Host = .{
+        .ctx = &host_ctx,
+        .log = NoopHost.log,
+        .wake = NoopHost.wake,
+    };
+    const bad_cases = [_]struct { json: []const u8, expect_key: []const u8, expect_allowed: []const u8 }{
+        .{ .json = "{\"unknown_knob\":true}", .expect_key = "unknown_knob", .expect_allowed = "prefill_chunk" },
+        .{ .json = "{\"route\":\"invalid_route\"}", .expect_key = "route", .expect_allowed = "hint8" },
+        .{ .json = "{\"prefill_chunk\":\"not_an_int\"}", .expect_key = "prefill_chunk", .expect_allowed = "at least 1" },
+        .{ .json = "{\"prefill_router\":\"fp16\"}", .expect_key = "prefill_router", .expect_allowed = "bf16" },
+        .{ .json = "{\"draft_model\":123}", .expect_key = "draft_model", .expect_allowed = "path string" },
+        .{ .json = "{\"prompt_logits_dump\":\"\"}", .expect_key = "prompt_logits_dump", .expect_allowed = "non-empty" },
+    };
+    for (bad_cases) |tc| {
+        const o: Open = .{
+            .model_dir = Str.of("/nonexistent/should-fail-before-weights"),
+            .model_type = .{},
+            .config_json = .{},
+            .context = 1024,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = Str.of(tc.json),
+            .host = &host,
+        };
+        var info: Info = undefined;
+        var v: Verdict = .{};
+        try std.testing.expectEqual(@as(?*anyopaque, null), eng.open.?(&o, &info, &v));
+        try std.testing.expectEqual(Verdict.Code.unsupported, v.code);
+        try std.testing.expect(std.mem.indexOf(u8, v.whySlice(), tc.expect_key) != null);
+        try std.testing.expect(std.mem.indexOf(u8, v.whySlice(), tc.expect_allowed) != null);
+    }
 }
 
 test "engine_entry: EOS token stops generation before emitting .tokens (matches quickengine/mlx-serve completion_tokens)" {
