@@ -28,6 +28,7 @@ const qwen4_model_kernel_units = [_][]const u8{
     "groups/qwen4_model/kernels/spec_commit_gather.qkh.hpp",
     "groups/qwen4_model/kernels/qsa_pool_k_prep.qkh.hpp",
     "groups/qwen4_model/kernels/rope_inv_freq_f32.qkh.hpp",
+    "groups/qwen4_model/kernels/dense_sdpa_tree.qkh.hpp",
 };
 
 pub fn build(b: *std.Build) void {
@@ -916,6 +917,26 @@ pub fn build(b: *std.Build) void {
     gpu_step.dependOn(&run_lm_head_row_invariance.step);
     b.step("gpu-lm-head-parity", "Run LM-head BF16 rounding row-invariance and served verify GPU parity tests (#84)").dependOn(&run_lm_head_row_invariance.step);
 
+    // Issue #84: Tree-aware dense GQA SDPA (`DenseSdpaTreeD256Core`) 0-ULP parity vs sequential M=1 `qs.ops.sdpa(.mlx)`.
+    const dense_sdpa_tree_parity_test = b.addTest(.{
+        .name = "qwen4-gpu-dense-sdpa-tree-parity-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_dense_sdpa_tree_parity_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+                .{ .name = "qwen4_model", .module = qwen4_model_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_dense_sdpa_tree_parity = b.addRunArtifact(dense_sdpa_tree_parity_test);
+    run_dense_sdpa_tree_parity.setCwd(b.path("."));
+    gpu_step.dependOn(&run_dense_sdpa_tree_parity.step);
+    b.step("gpu-dense-sdpa-tree-parity", "Run DenseSdpaTreeD256 0-ULP linear/tree GPU parity and repeatability tests (#84)").dependOn(&run_dense_sdpa_tree_parity.step);
+
     const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
     gpu_compile_step.dependOn(&b.addInstallArtifact(model_group_gpu_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(executor_arena_test, .{}).step);
@@ -927,6 +948,8 @@ pub fn build(b: *std.Build) void {
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue31_fused_router_test, .{}).step);
     b.step("gpu-lm-head-compile", "Build gpu-lm-head-parity without running it").dependOn(&b.addInstallArtifact(lm_head_row_invariance_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(lm_head_row_invariance_test, .{}).step);
+    b.step("gpu-dense-sdpa-tree-compile", "Build gpu-dense-sdpa-tree-parity without running it").dependOn(&b.addInstallArtifact(dense_sdpa_tree_parity_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(dense_sdpa_tree_parity_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_decode_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_gdn_attn_lm_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(row_invariance_test, .{}).step);
