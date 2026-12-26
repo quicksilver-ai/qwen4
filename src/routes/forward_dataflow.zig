@@ -6168,21 +6168,29 @@ pub fn encodeForwardStepIntoEncoder(
                             }
                             break :blk_dm dm;
                         };
-                        try qs.ops.sdpaMlxBf16Masked(
+                        const bq: u32 = if (hd == 512) 32 else 64;
+                        const wm: u32 = if (hd == 512) 2 else 4;
+                        const wn: u32 = if (hd == 256 or hd == 512) hd / 128 else 1;
+                        try qs.mlx_sdpa_stock.dispatchFull(
                             dev,
                             pcache,
                             enc,
-                            .full_nax_stock,
                             q_rot_v,
                             k_cat,
                             v_cat,
-                            .{ null, null, null },
-                            attn_sdpa,
                             mask_bf16,
-                            .{ 0, 0, total_kv },
+                            .{ 0, 0, @intCast(total_kv) },
+                            null,
+                            attn_sdpa,
                             sdpa_scale,
                             false,
-                            .mlx,
+                            -1,
+                            true,
+                            bq,
+                            32,
+                            wm,
+                            wn,
+                            .mlx_abi,
                         );
                     } else {
                         try qs.ops.sdpa(dev, pcache, enc, q_rot_v, k_cat, v_cat, attn_sdpa, sdpa_scale, true, slot_state.kv_pos, .fast_lossless);
@@ -6706,19 +6714,29 @@ pub fn encodeForwardStepIntoEncoder(
                 // Match Stock MLX `stockSdpaChoice` (`qL > 8` -> `.full_nax` -> `.full_nax_stock`
                 // `steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskbfloat16`):
                 // both 2x faster than `qs_dense_sdpa_mlx_bf16` and 0-ULP exact with served plugin.
-                try qs.ops.sdpaMlxBf16(
+                const bq: u32 = if (hd == 512) 32 else 64;
+                const wm: u32 = if (hd == 512) 2 else 4;
+                const wn: u32 = if (hd == 256 or hd == 512) hd / 128 else 1;
+                try qs.mlx_sdpa_stock.dispatchFull(
                     dev,
                     pcache,
                     enc,
-                    .full_nax_stock,
                     attn_q_rot.?,
                     kv_k_act,
                     kv_v_act,
-                    .{ null, null, null },
+                    null,
+                    .{ 0, 0, 0 },
+                    null,
                     attn_sdpa,
                     sdpa_scale,
                     true,
-                    .mlx,
+                    -1,
+                    true,
+                    bq,
+                    32,
+                    wm,
+                    wn,
+                    .mlx_abi,
                 );
             } else {
                 try qs.ops.sdpa(
