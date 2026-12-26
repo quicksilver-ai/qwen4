@@ -931,6 +931,10 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         const emb_ids = try pf_arena.allocTensor(&.{3}, .int32);
         const emb_out = try pf_arena.allocTensor(&.{ 3, 4, 2048 }, .bfloat16);
         try qs.ops.embedTakeTile(ctx.dev, &ctx.pipelines, &enc, emb_tbl, emb_ids, emb_out, 4);
+        // Capture `cast(f32 -> bf16)` used by `encodeHint8LmHeadDirectF32Rounded` (`#84`).
+        const cast_f32 = try pf_arena.allocTensor(&.{ 1, 256 }, .float32);
+        const cast_bf16 = try pf_arena.allocTensor(&.{ 1, 256 }, .bfloat16);
+        try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, cast_f32, cast_bf16);
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -1735,8 +1739,6 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 try sc_arena.reset();
                 const d_ids = try sc_arena.allocTensor(&.{@intCast(dc.m)}, .int32);
                 const d_ph = try sc_arena.allocTensor(&.{ 1, @intCast(ple_nh.ngram_size - 1) }, .uint32);
-                const d_q2_out = try sc_arena.allocTensor(&.{@intCast(dc.m)}, .int32);
-                const d_q2_nf = try sc_arena.allocTensor(&.{1}, .uint32);
                 const prep = try forward_dataflow.prepareForwardStep(
                     ctx.dev,
                     &sc_arena,
@@ -1748,8 +1750,6 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     .{
                         .ids_i32 = d_ids,
                         .ple_prev_hist = d_ph,
-                        .q2_greedy_ids_out = d_q2_out,
-                        .q2_nonfinite_flag = d_q2_nf,
                     },
                     &slot_d3,
                     true,
@@ -1914,100 +1914,6 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     .vocab = cfg.vocab_size,
                     .k_dim = 2048,
                 } else null;
-
-                // Capture `prepareForwardStepTree` + `encodeForwardStepIntoEncoder` with Q2 greedy
-                // verify (`q2_greedy_ids_out_opt != null`) on branching trees (dense + sparse) so
-                // Q2 greedy branching-tree verify is AOT-captured into `qwen4_served.metallib`.
-                {
-                    const saved_q2_tree = weights.lm_head_q2;
-                    defer weights.lm_head_q2 = saved_q2_tree;
-                    weights.lm_head_q2 = df2_lm_q2;
-                    for ([_]struct { parents: []const i16, kv: u32 }{
-                        .{ .parents = &branch_parents_3, .kv = 16 },
-                        .{ .parents = &branch_parents_8, .kv = 24 },
-                        .{ .parents = &branch_parents_8, .kv = 2062 },
-                    }) |qt| {
-                        const qtree = try spec_tree.SpecTree.fromNodes(tok_buf[0..qt.parents.len], qt.parents);
-                        var slot_qt: forward_dataflow.SlotDataflowState = .{
-                            .gdn_states = &gdn_states,
-                            .gdn_conv_states = &gdn_convs,
-                            .gdn_states_alt = &gdn_states_alt,
-                            .gdn_conv_states_alt = &gdn_convs_alt,
-                            .gdn_buf_idx = 0,
-                            .kv_k_caches = &kvk,
-                            .kv_v_caches = &kvv,
-                            .qsa_k_pools = &qsa_kp,
-                            .qsa_k_raw_tails = &qsa_kt,
-                            .qsa_k_tail_lens = &qsa_tl,
-                            .qsa_nb_cached = &qsa_nb,
-                            .ple_conv_state = ple_cs,
-                            .ple_conv_valid = true,
-                            .ple_prev_toks = @splat(1),
-                            .ple_prev_valid = true,
-                            .kv_pos = qt.kv,
-                            .logits_f32 = logits,
-                            .verify_capture = .{
-                                .gdn_pk = &gdn_pk,
-                                .gdn_pv = &gdn_pv,
-                                .gdn_pg = &gdn_pg,
-                                .gdn_conv_in = &gdn_ci,
-                                .attn_cand_k = &cand_k,
-                                .attn_cand_v = &cand_v,
-                                .attn_cand_kraw = &cand_kr,
-                                .ple_conv_cat = ple_cat,
-                                .verify_h_stream = vh_stream,
-                                .has_verify_h_stream = true,
-                            },
-                            .mtp = mtp_st,
-                        };
-                        qsa_nb[0] = qt.kv / 4;
-                        qsa_tl[0] = qt.kv % 4;
-                        try sc_arena.reset();
-                        const d_q2_out = try sc_arena.allocTensor(&.{@intCast(qtree.len)}, .int32);
-                        const d_q2_nf = try sc_arena.allocTensor(&.{1}, .uint32);
-                        const prep_qt = try forward_dataflow.prepareForwardStepTree(
-                            ctx.dev,
-                            &sc_arena,
-                            &weights,
-                            cfg,
-                            .hint8,
-                            .tree_verify,
-                            qtree.tokens[0..qtree.len],
-                            null,
-                            &qtree,
-                            d_q2_out,
-                            d_q2_nf,
-                            &slot_qt,
-                            true,
-                            null,
-                            &ple_nh,
-                        );
-                        var qt_cb = try ctx.beginCommandBuffer(false);
-                        errdefer qt_cb.release();
-                        var qt_enc = try qt_cb.beginComputeConcurrent();
-                        var tel_qt: telemetry_mod.CallTelemetry = .{};
-                        _ = try forward_dataflow.encodeForwardStepIntoEncoder(
-                            ctx.dev,
-                            &ctx.pipelines,
-                            &qt_enc,
-                            null,
-                            null,
-                            false,
-                            &sc_arena,
-                            &prep_qt,
-                            &weights,
-                            cfg,
-                            .hint8,
-                            .tree_verify,
-                            qtree.tokens[0..qtree.len],
-                            &slot_qt,
-                            true,
-                            &tel_qt,
-                        );
-                        qt_enc.end();
-                        _ = try qt_cb.commitAndWait();
-                    }
-                }
 
                 for ([_]*const drafter_dflash2.DFlash2Weights{ &df2_w_q4, &df2_w_bf16 }) |dw| {
                     var df2_slot: drafter_dflash2.DFlash2SlotState = .{
@@ -2890,4 +2796,19 @@ test "served_capture: oq4e_compact_moe captures compact MoE prefill bundles and 
     try std.testing.expect(saw_dequant_q8_g64);
     try std.testing.expect(saw_dequant_q8_g128);
     try std.testing.expect(saw_thin_sn2);
+}
+
+test "served_capture: captures #84 LM-head f32->bf16 cast and omits unused BF16 Q2 rerank" {
+    if (comptime builtin.os.tag != .macos) return;
+    const alloc = std.testing.allocator;
+    var captured = try collectServedKernels(alloc);
+    defer freeCaptured(alloc, &captured);
+    var has_cast_f32_bf16 = false;
+    for (captured.items) |it| {
+        if (std.mem.eql(u8, it.fn_name, "qs_cast_f32_to_bf16")) has_cast_f32_bf16 = true;
+        // BF16 Q2 rerank is unused now that target verify uses full HINT8 + BF16 rounding.
+        try std.testing.expect(!std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_q2_top32_rerank_blk_lse_bf16"));
+        try std.testing.expect(!std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_q2_top32_rerank_blk_nolse_k16_bf16"));
+    }
+    try std.testing.expect(has_cast_f32_bf16);
 }

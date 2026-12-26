@@ -625,11 +625,33 @@ pub fn build(b: *std.Build) void {
     gpu_step.dependOn(&run_gpu_numerics_apd_router_ple.step);
     b.step("gpu-numerics-apd-router-ple-parity", "Run focused GPU numerics parity test (GDN linear prefill apd bf16 round)").dependOn(&run_gpu_numerics_apd_router_ple.step);
 
+    // Issue #84: LM-head BF16 rounding row invariance (M=1 vs M=2,3,4,8), lowest-index ties, and served verify path.
+    const lm_head_row_invariance_test = b.addTest(.{
+        .name = "qwen4-gpu-lm-head-row-invariance-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_lm_head_row_invariance_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+                .{ .name = "qwen4_model", .module = qwen4_model_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_lm_head_row_invariance = b.addRunArtifact(lm_head_row_invariance_test);
+    run_lm_head_row_invariance.setCwd(b.path("."));
+    gpu_step.dependOn(&run_lm_head_row_invariance.step);
+    b.step("gpu-lm-head-parity", "Run LM-head BF16 rounding row-invariance and served verify GPU parity tests (#84)").dependOn(&run_lm_head_row_invariance.step);
+
     const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
     b.step("gpu-model-compile", "Build gpu-model-parity without running it").dependOn(&b.addInstallArtifact(gpu_parity_test, .{}).step);
     b.step("gpu-prefill-router-compile", "Build gpu-prefill-router-parity without running it").dependOn(&b.addInstallArtifact(prefill_router_test, .{}).step);
+    b.step("gpu-lm-head-compile", "Build gpu-lm-head-parity without running it").dependOn(&b.addInstallArtifact(lm_head_row_invariance_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(gpu_parity_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(prefill_router_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(lm_head_row_invariance_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_decode_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_gdn_attn_lm_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(row_invariance_test, .{}).step);
