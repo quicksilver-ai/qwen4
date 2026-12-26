@@ -1430,6 +1430,9 @@ pub const MetalExecutor = struct {
                 const ple_li: u32 = resolved_cfg.ple_layer_idx orelse 1;
                 const lbase = std.fmt.bufPrint(&lb, "{s}.layers.{d}", .{ weights.prefix, ple_li }) catch return error.InvalidPleHashOverride;
                 try model_weights.maybeOverridePleHash(&idx, lbase, nh, refusal_out);
+                if (weights.ple_table) |table| {
+                    try model_weights.requirePleHashInTable(nh, table.nbytes(), weights.ple_row_bytes, refusal_out);
+                }
             }
         }
         const t_after_ple = gpu_step.monotonicNowNs();

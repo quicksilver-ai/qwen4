@@ -3309,6 +3309,25 @@ pub fn maybeOverridePleHash(idx: *const ckpt.CheckpointIndex, layer_base: []cons
             };
         }
     }
+    for (hash.vocab[0..hash.n_heads], hash.offsets[0..hash.n_heads], 0..) |size, offset, head| {
+        if (size < 1 or offset < 0 or offset > std.math.maxInt(i64) - size) {
+            Refusal.setOpt(refusal_out, "PLE hash of '{s}': head {d} has size {d} and offset {d}", .{ layer_base, head, size, offset });
+            return error.InvalidPleHashOverride;
+        }
+    }
+}
+
+/// Refuses a hash that can give a row past the end of the loaded table, which the GPU would then read.
+/// The sizes and offsets must be valid, see `maybeOverridePleHash`.
+pub fn requirePleHashInTable(hash: *const ple_hash.NgramHash, table_bytes: u64, row_bytes: u64, refusal_out: ?*Refusal) error{InvalidPleHashOverride}!void {
+    const rows = table_bytes / @max(row_bytes, 1);
+    for (hash.vocab[0..hash.n_heads], hash.offsets[0..hash.n_heads], 0..) |size, offset, head| {
+        const end: u64 = @intCast(offset + size);
+        if (end > rows) {
+            Refusal.setOpt(refusal_out, "PLE hash head {d} needs {d} table rows, but the table has at most {d}", .{ head, end, rows });
+            return error.InvalidPleHashOverride;
+        }
+    }
 }
 
 test "model_weights: normalizeMoeScalePair keeps ebn=[E,nb,N] and enb=[E,N,nb] for both checkpoint layouts (#68 item 1)" {
