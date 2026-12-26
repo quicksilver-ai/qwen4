@@ -13941,6 +13941,8 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
     } else false;
     defer _ = if (has_prev) setenv(env_name, &prev_buf, 1) else unsetenv(env_name);
     _ = setenv(env_name, "4", 1);
+    const costs = CheapDrafts.set();
+    defer costs.restore();
 
     const dir = ".zig-cache/test-qwen4-issue139-mtp-arena";
     defer cwd.deleteTree(io, dir) catch {};
