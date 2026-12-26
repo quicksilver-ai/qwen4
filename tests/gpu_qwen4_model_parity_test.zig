@@ -12337,9 +12337,9 @@ test "qwen4 #18 step 5 GPU: verify early async CB flush is 0-ULP bit-exact and z
         try std.testing.expect(!meta_ref.prof_split_active);
         @memcpy(ref_logits, sl.logits_f32.hostSlice(f32).?[0 .. 4 * VOCAB]);
 
-        // 1b. Multi-CB async flush across strides {0, 2, 3, 4} (`prof_lm_split = false`).
+        // 1b. Multi-CB async flush across default (L0+mid) and explicit strides {0, 2, 4} (`prof_lm_split = false`).
         for ([_]struct { stride: ?u32, want_cbs: u32 }{
-            .{ .stride = null, .want_cbs = 4 }, // default stride=3 -> L0, L3, L6
+            .{ .stride = null, .want_cbs = 3 }, // default L0 + mid (L3 on 8L)
             .{ .stride = 0, .want_cbs = 1 }, // disabled
             .{ .stride = 2, .want_cbs = 5 }, // L0, L2, L4, L6
             .{ .stride = 4, .want_cbs = 3 }, // L0, L4
@@ -12398,7 +12398,7 @@ test "qwen4 #18 step 5 GPU: verify early async CB flush is 0-ULP bit-exact and z
         //     and matches ref argmax across all 4 rows.
         var am_out: [4]u32 = @splat(0);
         const rcpt = try exec.verifySpeculativeTree(0, &tree, &am_out, null, &tel);
-        try std.testing.expectEqual(@as(u32, 4), rcpt.command_buffers);
+        try std.testing.expectEqual(@as(u32, 3), rcpt.command_buffers);
         try std.testing.expectEqual(@as(u32, 0), rcpt.host_sync_drains);
         for (0..4) |r| {
             const want_am = argmaxF32Slice(ref_logits[r * VOCAB .. (r + 1) * VOCAB]);
@@ -12406,12 +12406,12 @@ test "qwen4 #18 step 5 GPU: verify early async CB flush is 0-ULP bit-exact and z
         }
     }
 
-    // 2. Executor `runGreedySpeculativeRound` (M=3) also uses async CB flush (`command_buffers == 4`,
+    // 2. Executor `runGreedySpeculativeRound` (M=3) also uses async CB flush (`command_buffers == 3`,
     //    `host_sync_drains == 0`) with zero stale-encoder errors.
     var draft_out: [2]u32 = @splat(0);
     var verify_out: [3]u32 = @splat(0);
     const gr = try exec.runGreedySpeculativeRound(0, 11, 2, &draft_out, &verify_out, null, &tel);
-    try std.testing.expectEqual(@as(u32, 4), gr.receipt.?.command_buffers);
+    try std.testing.expectEqual(@as(u32, 3), gr.receipt.?.command_buffers);
     try std.testing.expectEqual(@as(u32, 0), gr.receipt.?.host_sync_drains);
 
     // 3. Negative contract: passing a non-aliasing `enc != &step.enc` alongside `step_opt != null`
@@ -12455,7 +12455,7 @@ test "qwen4 #18 step 5 GPU: verify early async CB flush is 0-ULP bit-exact and z
         &tel_neg,
     ));
 
-    std.debug.print("[qwen4 #18 step 5 GPU] PASS: 8L linear+branching tree_verify (M=4) & greedy spec round (M=3) 0-ULP bit-exact, 4 CBs, 0 drains, prof_split=false\n", .{});
+    std.debug.print("[qwen4 #18 step 5 GPU] PASS: 8L linear+branching tree_verify (M=4) & greedy spec round (M=3) 0-ULP bit-exact, 3 CBs, 0 drains, prof_split=false\n", .{});
 }
 
 test "qwen4 HINT8 small-M trunk MoE: M=1 matches encodeMoeM1 & M=2..8,12,13,16 match M=1 at 0 ULP" {
