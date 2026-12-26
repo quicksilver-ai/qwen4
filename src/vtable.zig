@@ -181,8 +181,9 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.InvalidRouteValue => withDetail(.unsupported, "invalid options_json key 'route' (expected auto|hint8|oq4e|rdna_gguf)", detail),
         error.InvalidPrefillChunkValue => withDetail(.unsupported, "invalid options_json key 'prefill_chunk' (expected integer >= 1)", detail),
         error.InvalidDraftModelValue => withDetail(.unsupported, "invalid options_json key 'draft_model' (expected string)", detail),
+        error.InvalidPromptLogitsDumpValue => withDetail(.unsupported, "invalid options_json key 'prompt_logits_dump' (expected non-empty string)", detail),
         error.InvalidPrefillRouterValue => withDetail(.unsupported, "invalid options_json key 'prefill_router' (expected int8|bf16)", detail),
-        error.UnknownOptionKey => withDetail(.unsupported, "unknown key in options_json (allowed: route, prefill_chunk, draft_model, prefill_router)", detail),
+        error.UnknownOptionKey => withDetail(.unsupported, "unknown key in options_json (allowed: route, prefill_chunk, draft_model, prefill_router, prompt_logits_dump)", detail),
         error.MemoryBudgetExceeded, error.ArenaOutOfMemory => withDetail(.too_large, "qwen4 memory requirement exceeds memory_budget", detail),
         error.MissingPleTable => withDetail(.unsupported, "qwen4 config has PLE layers but no PLE table was found", detail),
         error.UnexpectedPleTensors => withDetail(.unsupported, "qwen4 checkpoint has PLE tensors but config has no ple_layer_ids", detail),
@@ -389,6 +390,15 @@ pub fn internalMaxDraftTokens(model: *anyopaque) u32 {
     const h: *Handle = @ptrCast(@alignCast(model));
     return if (h.gpu) |*g| g.maxDraftTokens() else 0;
 }
+
+/// Returns true iff this opened handle can emit per-token prefill logits (`runPrefillAllLogits`).
+pub fn supportsPromptLogprobs(model: *anyopaque) bool {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    return h.gpu != null;
+}
+
+/// Re-exported callback sink type for diagnostic all-rows prefill.
+pub const PromptLogitsSink = routes_mod.forward_dataflow.PromptLogitsSink;
 
 /// Borrowed read-only `[vocab_size]bool` model suppression mask built once at load time
 /// (`true` = suppressed reserved/placeholder/padding token). Valid until `close`.
@@ -848,6 +858,38 @@ pub fn prefillSlice(
     if (is_last_chunk) {
         out_row.* = logitsRowSlice(gpu, slot, 0, h.engine.cfg.vocab_size);
     }
+    h.publishSnapshots();
+    return Verdict.ok;
+}
+
+/// Internal diagnostic all-rows prefill helper used by in-library `engine_entry.zig` for
+/// `--prompt-logits-dump` (`prompt_logprobs`). Streams every token's F32 logits in `tokens`
+/// through `row_sink` without extra GPU arena allocation.
+pub fn prefillAllLogitsSlice(
+    model: *anyopaque,
+    slot: u32,
+    tokens: []const u32,
+    row_sink: PromptLogitsSink,
+) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
+        return Verdict.refuse(.failed, "invalid qwen4 slot");
+    }
+    if (tokens.len == 0) return Verdict.refuse(.failed, "empty prefill token span");
+    if (h.rdna_gpu != null) {
+        return Verdict.refuse(.unsupported, "qwen4 rdna prefill returns only the last row; prompt_logits_dump requires all-rows prefill");
+    }
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
+    _ = gpu.runPrefillAllLogits(slot, tokens, ple_ptr, &h.engine.telemetry, row_sink) catch |err| {
+        std.log.err("qwen4 metal prefill_all_logits failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
+        return Verdict.named(.failed, @errorName(err));
+    };
+    _ = h.engine.advanceSlot(slot, @intCast(tokens.len)) catch {
+        h.publishSnapshots();
+        return Verdict.refuse(.failed, "qwen4 slot context overflow");
+    };
     h.publishSnapshots();
     return Verdict.ok;
 }
