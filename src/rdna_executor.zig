@@ -498,7 +498,9 @@ pub const LayerKernelBinding = struct {
     pf_router: [:0]const u8,
     dec_router: [:0]const u8,
     pf_moe_gu: [:0]const u8,
+    pf_moe_gu_tiles: rdna_plan.MoeTileList,
     pf_moe_dn: [:0]const u8,
+    pf_moe_dn_tiles: rdna_plan.MoeTileList,
     pf_shexp_gu: [:0]const u8,
     dec_shexp_gu: [:0]const u8,
     pf_shexp_dn: [:0]const u8,
@@ -562,6 +564,9 @@ pub fn resolveLayerKernels(
     const router_pair = try resolveRoleChecked(.router, t.router);
     const gu_pair = try resolveRoleChecked(.moe_gu, t.moe_gu);
     const dn_pair = try resolveRoleChecked(.moe_dn, t.moe_dn);
+    if (gu_pair.pf_moe_tile_list == .none or dn_pair.pf_moe_tile_list == .none) {
+        return error.UnsupportedGgmlType;
+    }
     const sh_gu_pair = try resolveRoleChecked(.shexp_gu, t.shexp_gu);
     const sh_dn_pair = try resolveRoleChecked(.shexp_dn, t.shexp_dn);
 
@@ -594,7 +599,9 @@ pub fn resolveLayerKernels(
         .pf_router = router_pair.prefill,
         .dec_router = router_pair.decode,
         .pf_moe_gu = gu_pair.prefill,
+        .pf_moe_gu_tiles = gu_pair.pf_moe_tile_list,
         .pf_moe_dn = dn_pair.prefill,
+        .pf_moe_dn_tiles = dn_pair.pf_moe_tile_list,
         .pf_shexp_gu = sh_gu_pair.prefill,
         .dec_shexp_gu = sh_gu_pair.decode,
         .pf_shexp_dn = sh_dn_pair.prefill,
@@ -779,24 +786,34 @@ pub const DispatchGeometry = struct {
         };
     }
 
-    /// Exact safe upper-bound grid for `pf_gemm_moe_gu_*_c512`:
-    /// `tgid_x & 7` selects 1 of 8 N-tiles (`64 cols x 8 = 512`), `tgid_x >> 3` indexes `tiles_32`
-    /// (`einfo + 0x3000`, count at `einfo + 0x804`). Unused tail tiles early-exit on GPU with 0 host sync.
-    pub fn pfMoeGuGrid(c: u32) u32 {
+    /// Exact safe upper-bound tile count for `c * MOE_TOPK` routed slots grouped into the
+    /// tile list walked by the chosen kernel (`tiles_16`: `einfo+0x1000`, count at `+0x800`;
+    /// `tiles_32`: `einfo+0x3000`, count at `+0x804`; single owner in `routes/rdna/plan.zig`, #120).
+    pub fn pfMoeMaxTiles(c: u32, tile_list: rdna_plan.MoeTileList) u32 {
         const n_slots: u32 = c * MOE_TOPK;
         if (n_slots == 0) return 0;
-        const max_tiles32: u32 = @min(n_slots, MOE_EXPERTS + (n_slots - 1) / 32);
-        return max_tiles32 * 8;
+        const tile_rows: u32 = switch (tile_list) {
+            .tiles_16 => 16,
+            .tiles_32 => 32,
+            .none => unreachable,
+        };
+        return @min(n_slots, MOE_EXPERTS + (n_slots - 1) / tile_rows);
+    }
+
+    /// Exact safe upper-bound grid for `pf_gemm_moe_gu_*_c512`:
+    /// `tgid_x & 7` selects 1 of 8 N-tiles (`64 cols x 8 = 512`), `tgid_x >> 3` indexes the
+    /// tile list declared on `resolveRoleKernel(.moe_gu, fmt)` (`tiles_32` for iq4_xs/q4_k,
+    /// `tiles_16` for q5_k). Unused tail tiles early-exit on GPU with 0 host sync.
+    pub fn pfMoeGuGrid(c: u32, tile_list: rdna_plan.MoeTileList) u32 {
+        return pfMoeMaxTiles(c, tile_list) * 8;
     }
 
     /// Exact safe upper-bound grid for `pf_gemm_moe_dn_*_c512`:
-    /// `tgid_x & 31` selects 1 of 32 N-tiles (`64 cols x 32 = 2048`), `tgid_x >> 5` indexes `tiles_16`
-    /// (`einfo + 0x1000`, count at `einfo + 0x800`). Unused tail tiles early-exit on GPU with 0 host sync.
-    pub fn pfMoeDnGrid(c: u32) u32 {
-        const n_slots: u32 = c * MOE_TOPK;
-        if (n_slots == 0) return 0;
-        const max_tiles16: u32 = @min(n_slots, MOE_EXPERTS + (n_slots - 1) / 16);
-        return max_tiles16 * 32;
+    /// `tgid_x & 31` selects 1 of 32 N-tiles (`64 cols x 32 = 2048`), `tgid_x >> 5` indexes
+    /// the tile list declared on `resolveRoleKernel(.moe_dn, fmt)` (`tiles_16`).
+    /// Unused tail tiles early-exit on GPU with 0 host sync.
+    pub fn pfMoeDnGrid(c: u32, tile_list: rdna_plan.MoeTileList) u32 {
+        return pfMoeMaxTiles(c, tile_list) * 32;
     }
 
     /// `k_gemv_q4_0_b8_k512` computes 2 rows per Wave32 (`row_in_wave = lane >> 4`), so `h / 2` WGs cover `h` rows.
@@ -2256,7 +2273,7 @@ pub fn encodeChunkedForwardWith(
                 try enc.setBuf(.scratch, @intCast(mp.scratch_moe_h_q8_off), 4);
                 try enc.setBuf(.scratch, @intCast(mp.scratch_moe_einfo_off), 5);
                 try enc.setBuf(.scratch, slot_tok_off, 6);
-                try enc.launch(lb.pf_moe_gu, DispatchGeometry.pfMoeGuGrid(c), 128);
+                try enc.launch(lb.pf_moe_gu, DispatchGeometry.pfMoeGuGrid(c, lb.pf_moe_gu_tiles), 128);
             }
             {
                 var enc = try sink.begin();
@@ -2266,7 +2283,7 @@ pub fn encodeChunkedForwardWith(
                 try enc.setBuf(.scratch, @intCast(mp.scratch_moe_ypair_off), 3);
                 try enc.setBuf(.scratch, @intCast(mp.scratch_moe_einfo_off), 4);
                 try enc.setBuf(.scratch, slot_w_off, 5);
-                try enc.launch(lb.pf_moe_dn, DispatchGeometry.pfMoeDnGrid(c), 128);
+                try enc.launch(lb.pf_moe_dn, DispatchGeometry.pfMoeDnGrid(c, lb.pf_moe_dn_tiles), 128);
             }
             {
                 var enc = try sink.begin();
@@ -3568,6 +3585,114 @@ pub fn formatRouteAuditLine(
             @tagName(fallback_mode),
         },
     ) catch "qwen4[route_audit]: route=rdna_gguf rt_jit=0";
+}
+
+test "rdna_executor: #120 Q5_K gate/up grid walks tiles_16 with zero dropped or duplicated slots" {
+    const a = std.testing.allocator;
+
+    // 1. Single-owner table declares exact tile list walked by every prefill MoE kernel.
+    try std.testing.expectEqual(rdna_plan.MoeTileList.tiles_32, rdna_plan.resolveRoleKernel(.moe_gu, .iq4_xs).?.pf_moe_tile_list);
+    try std.testing.expectEqual(rdna_plan.MoeTileList.tiles_32, rdna_plan.resolveRoleKernel(.moe_gu, .q4_k).?.pf_moe_tile_list);
+    try std.testing.expectEqual(rdna_plan.MoeTileList.tiles_16, rdna_plan.resolveRoleKernel(.moe_gu, .q5_k).?.pf_moe_tile_list);
+    try std.testing.expectEqual(rdna_plan.MoeTileList.tiles_16, rdna_plan.resolveRoleKernel(.moe_dn, .q5_k).?.pf_moe_tile_list);
+    try std.testing.expectEqual(rdna_plan.MoeTileList.tiles_16, rdna_plan.resolveRoleKernel(.moe_dn, .q6_k).?.pf_moe_tile_list);
+
+    // 2. Adversarial c=512 routing (240 experts x 17 slots + 1 expert x 16 = 4096 slots -> 481 tiles_16;
+    //    plus extreme 255 experts x 1 slot + 1 expert x 3841 = 496 tiles_16):
+    //    every routed (slot, n_tile) pair is executed EXACTLY once under Q5_K's grid (was 98 tiles short under tiles_32).
+    const c: u32 = 512;
+    const n_slots: usize = c * MOE_TOPK;
+    const q5_tiles = rdna_plan.resolveRoleKernel(.moe_gu, .q5_k).?.pf_moe_tile_list;
+    const q4_tiles = rdna_plan.resolveRoleKernel(.moe_gu, .q4_k).?.pf_moe_tile_list;
+    const grid_q5 = DispatchGeometry.pfMoeGuGrid(c, q5_tiles);
+    const grid_q4 = DispatchGeometry.pfMoeGuGrid(c, q4_tiles);
+    try std.testing.expectEqual(@as(u32, 511 * 8), grid_q5);
+    try std.testing.expectEqual(@as(u32, 383 * 8), grid_q4);
+
+    const cases = [_]struct { expert_counts: [MOE_EXPERTS]u32, expect_tiles16: u32 }{
+        blk: {
+            var counts: [MOE_EXPERTS]u32 = @splat(0);
+            for (0..240) |e| counts[e] = 17;
+            counts[240] = 16;
+            break :blk .{ .expert_counts = counts, .expect_tiles16 = 481 };
+        },
+        blk: {
+            var counts: [MOE_EXPERTS]u32 = @splat(0);
+            for (0..255) |e| counts[e] = 1;
+            counts[255] = 3841;
+            break :blk .{ .expert_counts = counts, .expect_tiles16 = 496 };
+        },
+    };
+    const TileDesc = struct { start: u32, len: u32 };
+    var tiles16: [512]TileDesc = undefined;
+    var slot_hits = try a.alloc(u8, n_slots * 8);
+    defer a.free(slot_hits);
+    for (cases) |tc| {
+        var n_tiles: u32 = 0;
+        var slot_cursor: u32 = 0;
+        for (tc.expert_counts) |cnt| {
+            var rem = cnt;
+            while (rem > 0) {
+                const take: u32 = @min(rem, 16);
+                tiles16[n_tiles] = .{ .start = slot_cursor, .len = take };
+                n_tiles += 1;
+                slot_cursor += take;
+                rem -= take;
+            }
+        }
+        try std.testing.expectEqual(@as(u32, n_slots), slot_cursor);
+        try std.testing.expectEqual(tc.expect_tiles16, n_tiles);
+        // Proves old tiles_32 grid (383) left out tiles; new Q5_K grid covers all n_tiles.
+        try std.testing.expect(grid_q4 / 8 < n_tiles);
+        try std.testing.expect(grid_q5 / 8 >= n_tiles);
+
+        @memset(slot_hits, 0);
+        for (0..grid_q5) |tgid| {
+            const tile_idx: u32 = @intCast(tgid >> 3);
+            const n_tile: usize = tgid & 7;
+            if (tile_idx >= n_tiles) continue; // GPU early-exit on unused tail tile
+            const td = tiles16[tile_idx];
+            for (0..td.len) |row| {
+                slot_hits[(@as(usize, td.start) + row) * 8 + n_tile] += 1;
+            }
+        }
+        for (slot_hits) |h| try std.testing.expectEqual(@as(u8, 1), h);
+    }
+
+    // 3. End-to-end RecordingSink check at c=512: l=0 (iq4_xs) launches 383*8, l=1 (q5_k) launches 511*8,
+    //    and a second pass with l=1 (q4_k) launches 383*8.
+    var fx = try buildSyntheticDispatchFixture(a, .gfx1151, 2);
+    defer fx.deinit(a);
+    fx.bindings[1] = try resolveLayerKernels(fx.cfg, .gfx1151, 1, 0, .{
+        .moe_gu = .q5_k,
+        .moe_dn = .q6_k,
+    });
+    const dctx = fx.dctx();
+    var sink: RecordingSink = .{ .allocator = a };
+    defer sink.deinit();
+    try encodeChunkedForwardWith(&dctx, &sink, 0, c, 0, false, false);
+
+    var saw_iq4xs: ?u32 = null;
+    var saw_q5k: ?u32 = null;
+    for (sink.records.items) |*r| {
+        if (std.mem.eql(u8, r.kernel, "pf_gemm_moe_gu_iq4xs_c512")) saw_iq4xs = r.grid_x;
+        if (std.mem.eql(u8, r.kernel, "pf_gemm_moe_gu_q5k_c512")) saw_q5k = r.grid_x;
+    }
+    try std.testing.expectEqual(@as(?u32, 383 * 8), saw_iq4xs);
+    try std.testing.expectEqual(@as(?u32, 511 * 8), saw_q5k);
+
+    fx.bindings[1] = try resolveLayerKernels(fx.cfg, .gfx1151, 1, 0, .{
+        .moe_gu = .q4_k,
+        .moe_dn = .q6_k,
+    });
+    var sink_q4: RecordingSink = .{ .allocator = a };
+    defer sink_q4.deinit();
+    try encodeChunkedForwardWith(&dctx, &sink_q4, 0, c, 0, false, false);
+    var saw_q4k: ?u32 = null;
+    for (sink_q4.records.items) |*r| {
+        if (std.mem.eql(u8, r.kernel, "pf_gemm_moe_gu_q4k_c512")) saw_q4k = r.grid_x;
+    }
+    try std.testing.expectEqual(@as(?u32, 383 * 8), saw_q4k);
 }
 
 test "rdna_executor: formatRouteAuditLine matches Metal route_audit contract with rt_jit=0" {
