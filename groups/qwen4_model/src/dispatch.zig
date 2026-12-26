@@ -1008,10 +1008,11 @@ pub fn encodeGpuWriteTouchPages(
     const p: graphs.GpuWriteTouchPagesParams = .{ .num_pages = spec.num_pages };
     const grid = [3]u32{ (spec.num_pages + 255) / 256, 1, 1 };
     const tg = [3]u32{ 256, 1, 1 };
-    enc.setPipeline(pso);
+    const ticket = comptime bundleTicket(fusion_gen.qwen4_gpu_write_touch_pages_u32_metal_fn);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensor(spec.dst_u32, comptime bufSlot(root, "dst_u32"));
     try enc.setValue(graphs.GpuWriteTouchPagesParams, &p, comptime paramsSlot(root));
-    try dispatchWithHook(enc, root.map.id, grid, tg);
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
