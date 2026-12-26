@@ -196,13 +196,19 @@ pub fn build(b: *std.Build) void {
     });
 
     // ── Single-source build-time AOT `.metallib` covering ALL served qwen4 + turbonax kernels ──
-    // Reuse the exact target modules on native macOS hosts so there is zero duplicate dependency
-    // graph and 100% module identity across quicksilver, turbonax, and qwen4_model.
-    // Non-macOS / cross-compiled targets (e.g. Linux RDNA `x86_64-linux-gnu`) emit the exact empty
-    // stub module without compiling macOS Metal tooling.
-    const aot_enabled = precompile_metal and target.query.isNative() and target.result.os.tag == .macos;
-    const capture_native = target.query.isNative() and target.result.os.tag == .macos;
-    const served_metallib_src: std.Build.LazyPath = if (capture_native) blk: {
+    // Reuse the exact target modules on macOS hosts with matching CPU arch (including explicit
+    // deployment targets like `-Dtarget=aarch64-macos.26.2` or `-Dtarget=aarch64-macos.15.0`!)
+    // so there is zero duplicate dependency graph and 100% module identity across quicksilver,
+    // turbonax, and qwen4_model. Non-macOS / cross-arch targets emit the exact empty stub module.
+    const host_can_run_metal_aot = b.graph.host.result.os.tag == .macos and
+        target.result.os.tag == .macos and
+        target.result.cpu.arch == b.graph.host.result.cpu.arch;
+    const aot_enabled = precompile_metal and host_can_run_metal_aot;
+    const capture_native = host_can_run_metal_aot;
+    const aot_outputs: struct {
+        zig_src: std.Build.LazyPath,
+        identity_json: std.Build.LazyPath,
+    } = if (capture_native) blk: {
         const served_capture_mod = b.createModule(.{
             .root_source_file = b.path("src/served_capture_entry.zig"),
             .target = target,
@@ -237,27 +243,57 @@ pub fn build(b: *std.Build) void {
         const aot_cmd = b.addRunArtifact(aot_metallib_exe);
         aot_cmd.setName("qwen4-aot-metallib");
         const aot_out_dir = aot_cmd.addOutputDirectoryArg("qwen4_served_metallib");
-        if (!aot_enabled) aot_cmd.addArg("--disable");
-        break :blk aot_out_dir.path(b, "qwen4_served_metallib.zig");
+        if (!aot_enabled) {
+            aot_cmd.addArg("--disable");
+        } else {
+            aot_cmd.addArg("--fetch-pinned");
+            aot_cmd.addFileArg(qs_dep.path("scripts/ci/fetch-pinned.sh"));
+            aot_cmd.addFileInput(qs_dep.path("scripts/ci/pins.tsv"));
+        }
+        break :blk .{
+            .zig_src = aot_out_dir.path(b, "qwen4_served_metallib.zig"),
+            .identity_json = aot_out_dir.path(b, "qwen4_aot_identity.json"),
+        };
     } else blk: {
         const stub_wf = b.addWriteFiles();
-        break :blk stub_wf.add("qwen4_served_metallib.zig",
-            \\// SPDX-License-Identifier: Apache-2.0
-            \\pub const Entry = extern struct {
-            \\    source_sha256: [32]u8,
-            \\    lang_ver: u32,
-            \\    math_mode: i32,
-            \\};
-            \\pub const Archive = struct {
-            \\    metallib: []const u8,
-            \\    manifest: []const Entry,
-            \\};
-            \\pub const enabled: bool = false;
-            \\pub const unit_count: usize = 0;
-            \\pub const archives = [_]Archive{};
-            \\
-        );
+        break :blk .{
+            .zig_src = stub_wf.add("qwen4_served_metallib.zig",
+                \\// SPDX-License-Identifier: Apache-2.0
+                \\pub const Entry = extern struct {
+                \\    source_sha256: [32]u8,
+                \\    lang_ver: u32,
+                \\    math_mode: i32,
+                \\};
+                \\pub const Archive = struct {
+                \\    metallib: []const u8,
+                \\    manifest: []const Entry,
+                \\};
+                \\pub const enabled: bool = false;
+                \\pub const unit_count: usize = 0;
+                \\pub const toolchain_admitted_version: []const u8 = "";
+                \\pub const toolchain_full_version: []const u8 = "";
+                \\pub const sdk_version: []const u8 = "";
+                \\pub const sdk_build_version: []const u8 = "";
+                \\pub const metal_bin_sha256: []const u8 = "";
+                \\pub const metallib_bin_sha256: []const u8 = "";
+                \\pub const archive_sha256s = [_][]const u8{};
+                \\pub const archives = [_]Archive{};
+                \\
+            ),
+            .identity_json = stub_wf.add("qwen4_aot_identity.json",
+                \\{
+                \\  "enabled": false,
+                \\  "unit_count": 0,
+                \\  "archives": []
+                \\}
+                \\
+            ),
+        };
     };
+    const served_metallib_src = aot_outputs.zig_src;
+
+    const aot_identity_step = b.step("aot-identity", "Install qwen4 AOT Metal toolchain identity JSON receipt");
+    aot_identity_step.dependOn(&b.addInstallFile(aot_outputs.identity_json, "share/qwen4/aot-identity.json").step);
 
     const served_metallib_mod = b.createModule(.{
         .root_source_file = served_metallib_src,
@@ -365,6 +401,37 @@ pub fn build(b: *std.Build) void {
         .filters = filters,
     });
     test_step.dependOn(&b.addRunArtifact(air_check_unit_tests).step);
+
+    const aot_tool_stub_wf = b.addWriteFiles();
+    const aot_tool_stub = aot_tool_stub_wf.add("stub.zig", "");
+    const aot_tool_stub_mod = b.createModule(.{
+        .root_source_file = aot_tool_stub,
+        .target = host_target,
+        .optimize = optimize,
+    });
+    const aot_metallib_unit_tests = b.addTest(.{
+        .name = "qwen4-aot-metallib-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/qwen4_aot_metallib.zig"),
+            .target = host_target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = aot_tool_stub_mod },
+                .{ .name = "served_capture", .module = aot_tool_stub_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    test_step.dependOn(&b.addRunArtifact(aot_metallib_unit_tests).step);
+
+    const run_pkg_qwen4_unit = b.addSystemCommand(&.{ "/bin/bash", "scripts/test-package-qwen4.sh" });
+    run_pkg_qwen4_unit.setCwd(b.path("."));
+    test_step.dependOn(&run_pkg_qwen4_unit.step);
+
+    const pkg_qwen4_native_step = b.step("package-qwen4-test", "Build and verify native ready-built qwen4 archive + .meta.json (#1641)");
+    const run_pkg_qwen4_native = b.addSystemCommand(&.{ "/bin/bash", "scripts/test-package-qwen4.sh", "--native" });
+    run_pkg_qwen4_native.setCwd(b.path("."));
+    pkg_qwen4_native_step.dependOn(&run_pkg_qwen4_native.step);
 
     const air_check_exe = b.addExecutable(.{
         .name = "qwen4-air-check",

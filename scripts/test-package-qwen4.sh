@@ -1,0 +1,405 @@
+#!/usr/bin/env bash
+# Copyright 2026 Quicksilver AI
+# SPDX-License-Identifier: Apache-2.0
+#
+# Regression tests for scripts/package-qwen4.sh (#1641):
+# - unit mode (default): compiles a tiny real arm64 Mach-O stub dylib exporting
+#   qs_engine_plugin_init_v2 and verifies happy path, determinism, LC_ID_DYLIB
+#   normalization, locked #1641 .meta.json schema, zero-Zig/zero-Xcode dlopen smoke,
+#   and fail-closed negative checks (non-system dylib dep, minos > 26.2, missing
+#   LC_CODE_SIGNATURE, wrong binary header, disabled/0-unit AOT receipt, ABI mismatch).
+# - --native mode: runs real scripts/package-qwen4.sh on Darwin-arm64.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+MODE="unit"
+if [ "$#" -gt 0 ]; then
+  if [ "$#" -eq 1 ] && [ "$1" = "--native" ]; then
+    MODE="native"
+  else
+    echo "usage: scripts/test-package-qwen4.sh [--native]" >&2
+    exit 2
+  fi
+fi
+
+PASS=0
+FAIL=0
+pass() { echo "PASS $1"; PASS=$((PASS + 1)); }
+fail() { echo "FAIL $1: $2" >&2; FAIL=$((FAIL + 1)); }
+
+HOST_KEY="$(uname -s)-$(uname -m)"
+VERSION="$(awk '/^  version: / {print $2; exit}' "$ROOT/quickpack.yaml")"
+
+if [ "$HOST_KEY" != "Darwin-arm64" ]; then
+  if [ "$MODE" = "native" ]; then
+    echo "SKIP test-package-qwen4 --native (requires Darwin-arm64, got $HOST_KEY)"
+    exit 0
+  fi
+  rc=0
+  out="$(bash "$ROOT/scripts/package-qwen4.sh" 2>&1)" || rc=$?
+  if [ "$rc" -eq 2 ] && grep -Fq "requires a Darwin-arm64 host" <<< "$out"; then
+    pass "L1 package-qwen4.sh fails closed on non-Darwin host ($HOST_KEY)"
+  else
+    fail "L1 non-Darwin refusal" "rc=$rc out=$out"
+  fi
+  echo "package-qwen4 tests: ${PASS} passed, ${FAIL} failed"
+  [ "$FAIL" -eq 0 ]
+  exit 0
+fi
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-package-qwen4.XXXXXX")"
+trap 'chmod -R u+rwx "$TMP" 2>/dev/null || true; rm -rf "$TMP"' EXIT
+
+if [ "$MODE" = "native" ]; then
+  OUT_DIR="$TMP/out"
+  rc=0
+  out="$(bash "$ROOT/scripts/package-qwen4.sh" --out-dir "$OUT_DIR" darwin-arm64-metal-apple10 2>&1)" || rc=$?
+  printf '%s\n' "$out"
+  archive="$OUT_DIR/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz"
+  if [ "$rc" -eq 0 ] && [ -f "$archive" ] && [ -f "${archive}.sha256" ] && [ -f "${archive}.meta.json" ]; then
+    python3 - "$archive" "${archive}.meta.json" <<'PY'
+import hashlib, json, sys, tarfile
+
+archive, meta_path = sys.argv[1], sys.argv[2]
+meta = json.loads(open(meta_path, "r", encoding="utf-8").read())
+
+h = hashlib.sha256()
+with open(archive, "rb") as f:
+    for chunk in iter(lambda: f.read(65536), b""):
+        h.update(chunk)
+assert meta["sha256"] == h.hexdigest()
+assert meta["os"] == "macos"
+assert meta["arch"] == "arm64"
+assert meta["min_os"] == "26.2"
+assert meta["backend"] == "metal"
+assert meta["gpu_families"] == ["apple10"]
+assert meta["min_metal"] == "4.0"
+assert meta["required_features"] == ["metal4", "nax_bf16", "nax_int8"]
+assert meta["abi"] == {"engine_abi": 2, "model_abi": 3}
+assert len(meta["binaries"]) == 1
+assert meta["binaries"][0]["path"] == "zig-out/lib/libqwen4.dylib"
+assert meta["toolchain"]["aot_unit_count"] > 0
+
+with tarfile.open(archive, "r:gz") as tf:
+    names = [m.name for m in tf.getmembers()]
+    assert names == [
+        "LICENSE",
+        "NOTICE",
+        "THIRD-PARTY-MLX.txt",
+        "quickpack.yaml",
+        "zig-out/lib/libqwen4.dylib",
+    ], f"unexpected archive layout: {names}"
+    for m in tf.getmembers():
+        assert m.isfile() and not m.issym() and not m.islnk()
+    dylib_bytes = tf.extractfile("zig-out/lib/libqwen4.dylib").read()
+    assert hashlib.sha256(dylib_bytes).hexdigest() == meta["binaries"][0]["sha256"]
+PY
+    pass "N1 native package-qwen4.sh built, verified AOT/Mach-O/LC_CODE_SIGNATURE/dlopen smoke, and matched locked #1641 schema"
+  else
+    fail "N1 native package-qwen4.sh" "rc=$rc"
+  fi
+  echo "package-qwen4 tests: ${PASS} passed, ${FAIL} failed"
+  [ "$FAIL" -eq 0 ]
+  exit 0
+fi
+
+# Unit mode on Darwin-arm64: isolated sandbox + real compiled arm64 stub dylibs.
+SANDBOX="$TMP/repo"
+mkdir -p "$SANDBOX/scripts"
+cp "$ROOT/scripts/package-qwen4.sh" "$SANDBOX/scripts/package-qwen4.sh"
+chmod 755 "$SANDBOX/scripts/package-qwen4.sh"
+cp "$ROOT/quickpack.yaml" "$SANDBOX/quickpack.yaml"
+cp "$ROOT/LICENSE" "$SANDBOX/LICENSE"
+cp "$ROOT/NOTICE" "$SANDBOX/NOTICE"
+cp "$ROOT/THIRD-PARTY-MLX.txt" "$SANDBOX/THIRD-PARTY-MLX.txt"
+
+FIXTURES="$TMP/fixtures"
+mkdir -p "$FIXTURES"
+
+cat > "$FIXTURES/stub_ok.c" <<'EOF'
+#include <stdint.h>
+#include <string.h>
+typedef struct {
+    uint32_t size;
+    uint32_t version;
+    uint64_t reserved[8];
+} FakeEngine;
+int qs_engine_plugin_init_v2(void* out_table, uint32_t cap, uint32_t* out_written) {
+    if (!out_table || !out_written || cap < sizeof(FakeEngine)) return -1;
+    FakeEngine e;
+    memset(&e, 0, sizeof(e));
+    e.size = (uint32_t)sizeof(FakeEngine);
+    e.version = 2u;
+    memcpy(out_table, &e, sizeof(e));
+    *out_written = (uint32_t)sizeof(FakeEngine);
+    return 0;
+}
+EOF
+
+cat > "$FIXTURES/stub_bad_abi.c" <<'EOF'
+#include <stdint.h>
+#include <string.h>
+typedef struct {
+    uint32_t size;
+    uint32_t version;
+    uint64_t reserved[8];
+} FakeEngine;
+int qs_engine_plugin_init_v2(void* out_table, uint32_t cap, uint32_t* out_written) {
+    if (!out_table || !out_written || cap < sizeof(FakeEngine)) return -1;
+    FakeEngine e;
+    memset(&e, 0, sizeof(e));
+    e.size = (uint32_t)sizeof(FakeEngine);
+    e.version = 1u;
+    memcpy(out_table, &e, sizeof(e));
+    *out_written = (uint32_t)sizeof(FakeEngine);
+    return 0;
+}
+EOF
+
+/usr/bin/cc -dynamiclib -target arm64-apple-macos15.0 \
+  -install_name @rpath/libqwen4.dylib \
+  -o "$FIXTURES/libqwen4_ok.dylib" "$FIXTURES/stub_ok.c"
+/usr/bin/cc -dynamiclib -target arm64-apple-macos15.0 \
+  -install_name /tmp/leaked/build/libqwen4.dylib \
+  -o "$FIXTURES/libqwen4_bad_id.dylib" "$FIXTURES/stub_ok.c"
+/usr/bin/cc -dynamiclib -target arm64-apple-macos15.0 \
+  -install_name @rpath/libqwen4.dylib \
+  -o "$FIXTURES/libqwen4_bad_abi.dylib" "$FIXTURES/stub_bad_abi.c"
+
+python3 - "$FIXTURES" <<'PY'
+import json, pathlib, sys
+d = pathlib.Path(sys.argv[1])
+elf = bytearray(64)
+elf[0:6] = b"\x7fELF\x02\x01"
+elf[18:20] = b"\xb7\x00"
+(d / "libqwen4_elf.dylib").write_bytes(elf)
+
+(d / "aot_ok.json").write_text(json.dumps({
+    "enabled": True,
+    "unit_count": 41,
+    "admitted_version": "32023.922",
+    "compiler_version": "32023.922.4",
+    "sdk_version": "27.2",
+    "sdk_build_version": "27B100",
+    "metal_bin_sha256": "a" * 64,
+    "metallib_bin_sha256": "b" * 64,
+    "archives": [{"name": "qwen4_served.metallib", "sha256": "c" * 64}],
+}, indent=2) + "\n", encoding="utf-8")
+
+(d / "aot_disabled.json").write_text(json.dumps({
+    "enabled": False,
+    "unit_count": 0,
+    "archives": [],
+}, indent=2) + "\n", encoding="utf-8")
+PY
+
+FAKE_ZIG="$TMP/fake-zig"
+cat > "$FAKE_ZIG" <<'SH'
+#!/bin/sh
+set -eu
+if [ "${1:-}" = "version" ]; then
+  echo "0.17.1-mock"
+  exit 0
+fi
+if [ -n "${FAKE_ZIG_ARGS_LOG:-}" ]; then
+  printf '%s\n' "$@" > "$FAKE_ZIG_ARGS_LOG"
+fi
+prefix=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--prefix" ]; then
+    prefix="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+mkdir -p "$prefix/lib" "$prefix/share/qwen4"
+cp "$FAKE_ZIG_DYLIB" "$prefix/lib/libqwen4.dylib"
+chmod 755 "$prefix/lib/libqwen4.dylib"
+cp "$FAKE_ZIG_AOT_JSON" "$prefix/share/qwen4/aot-identity.json"
+SH
+chmod 755 "$FAKE_ZIG"
+
+# P1: happy path + determinism + exact locked #1641 .meta.json schema.
+OUT1="$TMP/out1"
+OUT2="$TMP/out2"
+ARGS_LOG="$TMP/zig-args.txt"
+rc=0
+out="$(ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libqwen4_ok.dylib" FAKE_ZIG_AOT_JSON="$FIXTURES/aot_ok.json" FAKE_ZIG_ARGS_LOG="$ARGS_LOG" \
+  bash "$SANDBOX/scripts/package-qwen4.sh" --out-dir "$OUT1" darwin-arm64-metal-apple10 2>&1)" || rc=$?
+rc2=0
+ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libqwen4_ok.dylib" FAKE_ZIG_AOT_JSON="$FIXTURES/aot_ok.json" \
+  bash "$SANDBOX/scripts/package-qwen4.sh" --out-dir "$OUT2" darwin-arm64-metal-apple10 >/dev/null 2>&1 || rc2=$?
+
+arc1="$OUT1/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz"
+arc2="$OUT2/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz"
+if [ "$rc" -eq 0 ] && [ "$rc2" -eq 0 ] \
+   && cmp "$arc1" "$arc2" \
+   && grep -Fqx -- "-Dtarget=aarch64-macos.26.2" "$ARGS_LOG" \
+   && grep -Fqx -- "-Dprecompile-metal=true" "$ARGS_LOG" \
+   && grep -Fq "zero-Zig/zero-Xcode dlopen smoke PASS" <<< "$out"; then
+  python3 - "$arc1" "${arc1}.meta.json" <<'PY'
+import hashlib, json, sys, tarfile
+arc, meta_p = sys.argv[1], sys.argv[2]
+meta = json.loads(open(meta_p, "r", encoding="utf-8").read())
+allowed_top = {
+    "name", "sha256", "os", "arch", "min_os", "backend",
+    "gpu_families", "min_metal", "required_features", "abi", "binaries", "toolchain",
+}
+assert set(meta.keys()) == allowed_top, f"unexpected keys: {set(meta.keys())}"
+assert meta["os"] == "macos" and meta["arch"] == "arm64"
+assert meta["min_os"] == "26.2" and meta["backend"] == "metal"
+assert meta["gpu_families"] == ["apple10"]
+assert meta["min_metal"] == "4.0"
+assert meta["required_features"] == ["metal4", "nax_bf16", "nax_int8"]
+assert meta["abi"] == {"engine_abi": 2, "model_abi": 3}
+assert len(meta["binaries"]) == 1 and meta["binaries"][0]["path"] == "zig-out/lib/libqwen4.dylib"
+assert meta["toolchain"]["aot_unit_count"] == 41
+with tarfile.open(arc, "r:gz") as tf:
+    names = [m.name for m in tf.getmembers()]
+    assert names == ["LICENSE", "NOTICE", "THIRD-PARTY-MLX.txt", "quickpack.yaml", "zig-out/lib/libqwen4.dylib"]
+    dylib_sha = hashlib.sha256(tf.extractfile("zig-out/lib/libqwen4.dylib").read()).hexdigest()
+    assert dylib_sha == meta["binaries"][0]["sha256"]
+PY
+  pass "P1 happy path: deterministic archive, exact #1641 .meta.json schema, and zero-Zig/zero-Xcode dlopen smoke"
+else
+  fail "P1 happy path" "rc=$rc rc2=$rc2 out=$out"
+fi
+
+# P2: leaked LC_ID_DYLIB auto-normalized to @rpath/libqwen4.dylib and re-signed ad-hoc.
+OUT_P2="$TMP/out-p2"
+rc=0
+out="$(ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libqwen4_bad_id.dylib" FAKE_ZIG_AOT_JSON="$FIXTURES/aot_ok.json" \
+  bash "$SANDBOX/scripts/package-qwen4.sh" --out-dir "$OUT_P2" darwin-arm64-metal-apple10 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq "LC_ID_DYLIB @rpath/libqwen4.dylib" <<< "$out"; then
+  pass "P2 leaked LC_ID_DYLIB auto-normalized to @rpath/libqwen4.dylib and re-signed"
+else
+  fail "P2 LC_ID_DYLIB normalization" "rc=$rc out=$out"
+fi
+
+# P3: disabled / 0-unit AOT receipt refused (rt_jit == 0 gate).
+OUT_P3="$TMP/out-p3"
+rc=0
+out="$(ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libqwen4_ok.dylib" FAKE_ZIG_AOT_JSON="$FIXTURES/aot_disabled.json" \
+  bash "$SANDBOX/scripts/package-qwen4.sh" --out-dir "$OUT_P3" darwin-arm64-metal-apple10 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && [ ! -e "$OUT_P3/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz" ] \
+   && grep -Fq "AOT Metal precompilation must be enabled" <<< "$out"; then
+  pass "P3 disabled/0-unit AOT receipt refused"
+else
+  fail "P3 disabled AOT refusal" "rc=$rc out=$out"
+fi
+
+# P4: forbidden non-system otool -L dependency refused.
+MOCK_BAD_DEPS="$TMP/mock-bad-deps"
+mkdir -p "$MOCK_BAD_DEPS"
+cat > "$MOCK_BAD_DEPS/otool" <<'SH'
+#!/bin/sh
+if [ "$1" = "-L" ]; then
+  echo "libqwen4.dylib:"
+  echo "	@rpath/libqwen4.dylib (compatibility version 0.0.0, current version 0.0.0)"
+  echo "	/opt/homebrew/lib/libzstd.1.dylib (compatibility version 1.0.0, current version 1.5.0)"
+  echo "	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1351.0.0)"
+  exit 0
+fi
+exec /usr/bin/otool "$@"
+SH
+chmod 755 "$MOCK_BAD_DEPS/otool"
+OUT_P4="$TMP/out-p4"
+rc=0
+out="$(PATH="$MOCK_BAD_DEPS:$PATH" ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libqwen4_ok.dylib" FAKE_ZIG_AOT_JSON="$FIXTURES/aot_ok.json" \
+  bash "$SANDBOX/scripts/package-qwen4.sh" --out-dir "$OUT_P4" darwin-arm64-metal-apple10 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && [ ! -e "$OUT_P4/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz" ] \
+   && grep -Fq "forbidden non-system dylib dependency: /opt/homebrew/lib/libzstd.1.dylib" <<< "$out"; then
+  pass "P4 forbidden non-system otool -L dependency refused"
+else
+  fail "P4 non-system otool -L refusal" "rc=$rc out=$out"
+fi
+
+# P5: LC_BUILD_VERSION minos > 26.2 refused.
+MOCK_BAD_MINOS="$TMP/mock-bad-minos"
+mkdir -p "$MOCK_BAD_MINOS"
+cat > "$MOCK_BAD_MINOS/otool" <<'SH'
+#!/bin/sh
+if [ "$1" = "-l" ]; then
+  cat <<'EOF'
+      cmd LC_BUILD_VERSION
+  cmdsize 32
+ platform 1
+    minos 27.0
+      sdk 27.2
+   ntools 1
+      cmd LC_CODE_SIGNATURE
+EOF
+  exit 0
+fi
+exec /usr/bin/otool "$@"
+SH
+chmod 755 "$MOCK_BAD_MINOS/otool"
+OUT_P5="$TMP/out-p5"
+rc=0
+out="$(PATH="$MOCK_BAD_MINOS:$PATH" ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libqwen4_ok.dylib" FAKE_ZIG_AOT_JSON="$FIXTURES/aot_ok.json" \
+  bash "$SANDBOX/scripts/package-qwen4.sh" --out-dir "$OUT_P5" darwin-arm64-metal-apple10 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && [ ! -e "$OUT_P5/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz" ] \
+   && grep -Fq "exceeds min_os '26.2'" <<< "$out"; then
+  pass "P5 LC_BUILD_VERSION minos 27.0 > 26.2 refused"
+else
+  fail "P5 minos > 26.2 refusal" "rc=$rc out=$out"
+fi
+
+# P6: missing LC_CODE_SIGNATURE refused.
+MOCK_NO_SIG="$TMP/mock-no-sig"
+mkdir -p "$MOCK_NO_SIG"
+cat > "$MOCK_NO_SIG/otool" <<'SH'
+#!/bin/sh
+if [ "$1" = "-l" ]; then
+  cat <<'EOF'
+      cmd LC_BUILD_VERSION
+  cmdsize 32
+ platform 1
+    minos 26.2
+      sdk 27.2
+   ntools 1
+EOF
+  exit 0
+fi
+exec /usr/bin/otool "$@"
+SH
+chmod 755 "$MOCK_NO_SIG/otool"
+OUT_P6="$TMP/out-p6"
+rc=0
+out="$(PATH="$MOCK_NO_SIG:$PATH" ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libqwen4_ok.dylib" FAKE_ZIG_AOT_JSON="$FIXTURES/aot_ok.json" \
+  bash "$SANDBOX/scripts/package-qwen4.sh" --out-dir "$OUT_P6" darwin-arm64-metal-apple10 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && [ ! -e "$OUT_P6/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz" ] \
+   && grep -Fq "missing LC_CODE_SIGNATURE" <<< "$out"; then
+  pass "P6 missing LC_CODE_SIGNATURE refused"
+else
+  fail "P6 missing LC_CODE_SIGNATURE refusal" "rc=$rc out=$out"
+fi
+
+# P7: wrong binary header (ELF) refused.
+OUT_P7="$TMP/out-p7"
+rc=0
+out="$(ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libqwen4_elf.dylib" FAKE_ZIG_AOT_JSON="$FIXTURES/aot_ok.json" \
+  bash "$SANDBOX/scripts/package-qwen4.sh" --out-dir "$OUT_P7" darwin-arm64-metal-apple10 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && [ ! -e "$OUT_P7/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz" ] \
+   && grep -Fq "not a Mach-O 64-bit arm64 MH_DYLIB" <<< "$out"; then
+  pass "P7 ELF binary masquerading as Mach-O dylib refused"
+else
+  fail "P7 wrong binary header refusal" "rc=$rc out=$out"
+fi
+
+# P8: Engine ABI mismatch in qs_engine_plugin_init_v2 refused at dlopen smoke.
+OUT_P8="$TMP/out-p8"
+rc=0
+out="$(ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libqwen4_bad_abi.dylib" FAKE_ZIG_AOT_JSON="$FIXTURES/aot_ok.json" \
+  bash "$SANDBOX/scripts/package-qwen4.sh" --out-dir "$OUT_P8" darwin-arm64-metal-apple10 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && [ ! -e "$OUT_P8/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz" ] \
+   && grep -Fq "Engine.version=1, expected 2" <<< "$out"; then
+  pass "P8 qs_engine_plugin_init_v2 ABI mismatch refused at dlopen smoke"
+else
+  fail "P8 ABI mismatch refusal" "rc=$rc out=$out"
+fi
+
+echo "package-qwen4 tests: ${PASS} passed, ${FAIL} failed"
+[ "$FAIL" -eq 0 ]
