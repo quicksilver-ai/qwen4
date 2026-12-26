@@ -122,7 +122,7 @@ fn plantBf16NearTie(wq_t: qs.Tensor, ws_t: qs.Tensor, win: usize, win_val: f32) 
 
 test "LM-head #84: direct HINT8 M=2,3,4,8 BF16-rounded logits match M=1 plain decode 0 diffs (+ unrounded mutant)" {
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
-    var ctx = qs.Context.init(std.testing.allocator, .metal) catch return error.SkipZigTest;
+    var ctx = qs.Context.init(std.testing.allocator) catch return error.SkipZigTest;
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
 
@@ -374,7 +374,7 @@ test "LM-head #84: direct HINT8 M=2,3,4,8 BF16-rounded logits match M=1 plain de
 
 test "LM-head #84: explicit lowest-index tie-break across lanes, simdgroups, TGs, outer stride, and wide 45-row tie" {
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
-    var ctx = qs.Context.init(std.testing.allocator, .metal) catch return error.SkipZigTest;
+    var ctx = qs.Context.init(std.testing.allocator) catch return error.SkipZigTest;
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
 
@@ -461,7 +461,7 @@ test "LM-head #84: explicit lowest-index tie-break across lanes, simdgroups, TGs
 
 test "LM-head #84: served verify path (M=2,3,4,8) matches M=1 plain decode 0 diffs and never falls back to Q2" {
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
-    var ctx = qs.Context.init(std.testing.allocator, .metal) catch return error.SkipZigTest;
+    var ctx = qs.Context.init(std.testing.allocator) catch return error.SkipZigTest;
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
 
