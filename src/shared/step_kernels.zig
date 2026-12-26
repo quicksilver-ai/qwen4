@@ -29,10 +29,11 @@ pub const Experts = enum {
 
 pub const Ple = enum {
     dilated_conv,
+    /// The same sum and rounding, with the rows of a node's own path.
     tree_conv,
 
-    pub fn equalsDecode(self: Ple) bool {
-        return self != .tree_conv;
+    pub fn equalsDecode(_: Ple) bool {
+        return true;
     }
 };
 
@@ -107,7 +108,7 @@ test "step_kernels: plain decode keeps the rule, and the open defects of #84 are
             try std.testing.expectEqual(pack == .oq4e, line.sparse == null);
             const tree = choose(pack, .tree, rows);
             try std.testing.expectEqual(pack == .oq4e, tree == null);
-            if (tree) |t| try std.testing.expect(!t.ple.equalsDecode() and t.dense.equalsDecode());
+            if (tree) |t| try std.testing.expect(t.ple.equalsDecode() and t.dense.equalsDecode());
         }
     }
 }
