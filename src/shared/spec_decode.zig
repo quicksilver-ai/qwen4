@@ -190,6 +190,25 @@ pub const VerifyCaptureState = struct {
     }
 };
 
+/// Value snapshot of all scalar cursor fields on `MtpSlotState`.
+/// Encode paths (`encodeObserveTrunk`, `encodeMtpCommit`) take `*const MtpSlotState`
+/// and return an updated `MtpCursorState` so live MTP cursors are NEVER mutated before
+/// `commitAndWait()` succeeds (#67 item 3).
+pub const MtpCursorState = struct {
+    qsa_nb_cached: u32 = 0,
+    qsa_tail_len: u32 = 0,
+    head_pos_base: i32 = -1,
+    head_seq_offset: u32 = 0,
+    last_pos: u32 = 0,
+    has_last_stream: bool = false,
+    draft_pos0: u32 = 0,
+    draft_k0_valid: bool = false,
+
+    pub fn reset(self: *MtpCursorState) void {
+        self.* = .{};
+    }
+};
+
 /// Per-slot GPU state owned by the in-checkpoint MTP drafter (supports any draft depth `1..MAX_DRAFT_TOKENS`).
 pub const MtpSlotState = struct {
     /// Live MTP head KV caches (`[1, hkv, kv_cap, head_dim] bf16`).
@@ -220,15 +239,32 @@ pub const MtpSlotState = struct {
     draft_pos0: u32 = 0,
     draft_k0_valid: bool = false,
 
+    pub fn cursorState(self: *const MtpSlotState) MtpCursorState {
+        return .{
+            .qsa_nb_cached = self.qsa_nb_cached,
+            .qsa_tail_len = self.qsa_tail_len,
+            .head_pos_base = self.head_pos_base,
+            .head_seq_offset = self.head_seq_offset,
+            .last_pos = self.last_pos,
+            .has_last_stream = self.has_last_stream,
+            .draft_pos0 = self.draft_pos0,
+            .draft_k0_valid = self.draft_k0_valid,
+        };
+    }
+
+    pub fn applyCursorState(self: *MtpSlotState, next: MtpCursorState) void {
+        self.qsa_nb_cached = next.qsa_nb_cached;
+        self.qsa_tail_len = next.qsa_tail_len;
+        self.head_pos_base = next.head_pos_base;
+        self.head_seq_offset = next.head_seq_offset;
+        self.last_pos = next.last_pos;
+        self.has_last_stream = next.has_last_stream;
+        self.draft_pos0 = next.draft_pos0;
+        self.draft_k0_valid = next.draft_k0_valid;
+    }
+
     pub fn reset(self: *MtpSlotState) void {
-        self.qsa_nb_cached = 0;
-        self.qsa_tail_len = 0;
-        self.head_pos_base = -1;
-        self.head_seq_offset = 0;
-        self.last_pos = 0;
-        self.has_last_stream = false;
-        self.draft_pos0 = 0;
-        self.draft_k0_valid = false;
+        self.applyCursorState(.{});
     }
 };
 

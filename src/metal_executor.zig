@@ -4375,8 +4375,9 @@ pub const MetalExecutor = struct {
         } else if (mtp_host != null and (any_qsa_new or any_qsa_rem)) {
             enc.memoryBarrierBuffers();
         }
+        var mtp_commit_cursor_opt: ?spec_decode.MtpCursorState = null;
         if (mtp_host) |mh| {
-            try drafter_mtp.encodeMtpCommit(
+            mtp_commit_cursor_opt = try drafter_mtp.encodeMtpCommit(
                 dev,
                 pcache,
                 enc,
@@ -4503,6 +4504,7 @@ pub const MetalExecutor = struct {
         try finalizeCommitSlotCursors(
             sl,
             vc,
+            mtp_commit_cursor_opt,
             if (slot < self.dflash2_slots.len) &self.dflash2_slots[slot] else null,
             df2_commit_plan_opt,
             base_pos,
@@ -4593,6 +4595,7 @@ pub const MetalExecutor = struct {
     pub fn finalizeCommitSlotCursors(
         sl: *forward_dataflow.SlotDataflowState,
         vc: *spec_decode.VerifyCaptureState,
+        mtp_commit_cursor_opt: ?spec_decode.MtpCursorState,
         df2_slot_opt: ?*drafter_dflash2.DFlash2SlotState,
         df2_commit_plan_opt: ?drafter_dflash2.DFlash2SlotState.RingWritePlan,
         base_pos: u32,
@@ -4609,6 +4612,9 @@ pub const MetalExecutor = struct {
             vc.clearActive();
             sl.dirty = true;
             return error.NonFiniteLogits;
+        }
+        if (mtp_commit_cursor_opt) |mc| {
+            if (sl.mtp) |*ms| ms.applyCursorState(mc);
         }
         if (df2_commit_plan_opt) |df2_plan| {
             if (df2_slot_opt) |ds| ds.commitAppendPlan(df2_plan);
@@ -5258,11 +5264,27 @@ test "metal_executor: finalizeCommitSlotCursors keeps GPU slot state unchanged o
     const pending_tl = [_]u32{1};
 
     // Non-finite draft: must fail closed BEFORE advancing any cursor, clear vc.active_len, and set sl.dirty.
+    const mtp_next: spec_decode.MtpCursorState = .{ .head_seq_offset = 45, .last_pos = 44, .has_last_stream = true };
+    sl.mtp = .{
+        .k_cache = logits_t,
+        .v_cache = logits_t,
+        .qsa_k_pool = logits_t,
+        .qsa_k_raw_tail = logits_t,
+        .last_stream = logits_t,
+        .draft_k = logits_t,
+        .draft_v = logits_t,
+        .draft_kraw = logits_t,
+        .draft_stream = logits_t,
+        .head_seq_offset = 42,
+        .last_pos = 41,
+        .has_last_stream = true,
+    };
     try testing.expectError(
         error.NonFiniteLogits,
-        MetalExecutor.finalizeCommitSlotCursors(&sl, &vc, &df2_slot, df2_plan, 42, 3, 1, &pending_nb, &pending_tl, true, null, &.{ 1, 2, 3 }, true),
+        MetalExecutor.finalizeCommitSlotCursors(&sl, &vc, mtp_next, &df2_slot, df2_plan, 42, 3, 1, &pending_nb, &pending_tl, true, null, &.{ 1, 2, 3 }, true),
     );
     try testing.expectEqual(@as(u32, 42), sl.kv_pos);
+    try testing.expectEqual(@as(u32, 42), sl.mtp.?.head_seq_offset);
     try testing.expectEqual(@as(u1, 0), sl.gdnBufIdx(0));
     try testing.expectEqual(@as(u32, 10), qsa_nb[0]);
     try testing.expectEqual(@as(u32, 2), qsa_tl[0]);
@@ -5273,8 +5295,9 @@ test "metal_executor: finalizeCommitSlotCursors keeps GPU slot state unchanged o
 
     // Finite draft: advances all cursors atomically.
     vc.active_len = 4;
-    try MetalExecutor.finalizeCommitSlotCursors(&sl, &vc, &df2_slot, df2_plan, 42, 3, 1, &pending_nb, &pending_tl, true, null, &.{ 1, 2, 3 }, false);
+    try MetalExecutor.finalizeCommitSlotCursors(&sl, &vc, mtp_next, &df2_slot, df2_plan, 42, 3, 1, &pending_nb, &pending_tl, true, null, &.{ 1, 2, 3 }, false);
     try testing.expectEqual(@as(u32, 45), sl.kv_pos);
+    try testing.expectEqual(@as(u32, 45), sl.mtp.?.head_seq_offset);
     try testing.expectEqual(@as(u1, 1), sl.gdnBufIdx(0));
     try testing.expectEqual(@as(u32, 11), qsa_nb[0]);
     try testing.expectEqual(@as(u32, 1), qsa_tl[0]);

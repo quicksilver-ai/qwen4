@@ -1284,6 +1284,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 .fc_hid_flat = false,
                 .hc_attn = weights.layers[3].hc_attn,
                 .self_attn = weights.layers[3].attn.full,
+                .idx_k = try allocHint8Linear(&w_arena, 128, 2048),
                 .hc_mlp = weights.layers[3].hc_mlp,
                 .moe = weights.layers[3].moe,
                 .mixer = weights.final_mixer,
@@ -1617,18 +1618,19 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 .qsa_offs = try sc_arena.allocTensor(&.{4}, .int32),
             };
             var mtp_sc_cur = drafter_mtp.ScratchCursor.fromArena(&sc_arena);
-            drafter_mtp.encodeObserveTrunk(ctx.dev, &ctx.pipelines, &c_enc, &mtp_sc_cur, mtp_cap_host_small, &weights, &mtp_w, cfg, .hint8, &mtp_obs, vh_stream, tok_buf[0..8], 0) catch |err| {
+            _ = drafter_mtp.encodeObserveTrunk(ctx.dev, &ctx.pipelines, &c_enc, &mtp_sc_cur, mtp_cap_host_small, &weights, &mtp_w, cfg, .hint8, &mtp_obs, vh_stream, tok_buf[0..8], 0) catch |err| {
                 std.debug.print("served_capture: MTP encodeObserveTrunk (m=8) failed: {s}\n", .{@errorName(err)});
                 return err;
             };
             // Also capture prefill observe (`s_len = 65 > HC_DEC_MAX_M=64`) so both tiled and
             // prefill MTP observe kernels are AOT-compiled into the single `.metallib` (`rt_jit == 0`!).
             mtp_obs.reset();
-            drafter_mtp.encodeObserveTrunk(ctx.dev, &ctx.pipelines, &c_enc, &mtp_sc_cur, mtp_cap_host_pf, &weights, &mtp_w, cfg, .hint8, &mtp_obs, vh_stream, tok_buf[0..66], 0) catch |err| {
+            const mtp_obs_after_pf = drafter_mtp.encodeObserveTrunk(ctx.dev, &ctx.pipelines, &c_enc, &mtp_sc_cur, mtp_cap_host_pf, &weights, &mtp_w, cfg, .hint8, &mtp_obs, vh_stream, tok_buf[0..66], 0) catch |err| {
                 std.debug.print("served_capture: MTP encodeObserveTrunk (m=66) failed: {s}\n", .{@errorName(err)});
                 return err;
             };
-            drafter_mtp.encodeMtpCommit(ctx.dev, &ctx.pipelines, &c_enc, &mtp_sc_cur, mtp_cap_host_cm, &weights, &mtp_w, cfg, &mtp_obs, 2, tok_buf[0..3], vh_stream, 66) catch |err| {
+            mtp_obs.applyCursorState(mtp_obs_after_pf);
+            _ = drafter_mtp.encodeMtpCommit(ctx.dev, &ctx.pipelines, &c_enc, &mtp_sc_cur, mtp_cap_host_cm, &weights, &mtp_w, cfg, &mtp_obs, 2, tok_buf[0..3], vh_stream, 66) catch |err| {
                 std.debug.print("served_capture: MTP encodeMtpCommit failed: {s}\n", .{@errorName(err)});
                 return err;
             };
@@ -1670,6 +1672,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 .fc_hid_flat = false,
                 .hc_attn = mtp_w.hc_attn,
                 .self_attn = mtp_self_q4,
+                .idx_k = try allocQ4G64Linear(&q4_mtp_arena, 128, 2048),
                 .hc_mlp = mtp_w.hc_mlp,
                 .moe = mtp_moe_q4,
                 .mixer = mtp_w.mixer,
@@ -1709,16 +1712,17 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             var q4_sc_cur = drafter_mtp.ScratchCursor.fromArena(&sc_arena);
             var mtp_q4_obs = mtp_st;
             mtp_q4_obs.reset();
-            drafter_mtp.encodeObserveTrunk(ctx.dev, &ctx.pipelines, &q4_enc, &q4_sc_cur, q4_host_sm, &weights, &mtp_w_q4, cfg, .oq4e, &mtp_q4_obs, vh_stream, tok_buf[0..8], 0) catch |err| {
+            _ = drafter_mtp.encodeObserveTrunk(ctx.dev, &ctx.pipelines, &q4_enc, &q4_sc_cur, q4_host_sm, &weights, &mtp_w_q4, cfg, .oq4e, &mtp_q4_obs, vh_stream, tok_buf[0..8], 0) catch |err| {
                 std.debug.print("served_capture: Q4-G64 MTP encodeObserveTrunk (m=8) failed: {s}\n", .{@errorName(err)});
                 return err;
             };
             mtp_q4_obs.reset();
-            drafter_mtp.encodeObserveTrunk(ctx.dev, &ctx.pipelines, &q4_enc, &q4_sc_cur, q4_host_pf, &weights, &mtp_w_q4, cfg, .oq4e, &mtp_q4_obs, vh_stream, tok_buf[0..66], 0) catch |err| {
+            const mtp_q4_obs_after_pf = drafter_mtp.encodeObserveTrunk(ctx.dev, &ctx.pipelines, &q4_enc, &q4_sc_cur, q4_host_pf, &weights, &mtp_w_q4, cfg, .oq4e, &mtp_q4_obs, vh_stream, tok_buf[0..66], 0) catch |err| {
                 std.debug.print("served_capture: Q4-G64 MTP encodeObserveTrunk (m=66) failed: {s}\n", .{@errorName(err)});
                 return err;
             };
-            drafter_mtp.encodeMtpCommit(ctx.dev, &ctx.pipelines, &q4_enc, &q4_sc_cur, q4_host_cm, &weights, &mtp_w_q4, cfg, &mtp_q4_obs, 2, tok_buf[0..3], vh_stream, 66) catch |err| {
+            mtp_q4_obs.applyCursorState(mtp_q4_obs_after_pf);
+            _ = drafter_mtp.encodeMtpCommit(ctx.dev, &ctx.pipelines, &q4_enc, &q4_sc_cur, q4_host_cm, &weights, &mtp_w_q4, cfg, &mtp_q4_obs, 2, tok_buf[0..3], vh_stream, 66) catch |err| {
                 std.debug.print("served_capture: Q4-G64 MTP encodeMtpCommit failed: {s}\n", .{@errorName(err)});
                 return err;
             };
