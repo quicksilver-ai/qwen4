@@ -130,3 +130,96 @@ test "qwen4: ships LICENSE, NOTICE, and THIRD-PARTY-MLX.txt in build.zig.zon" {
         mlx_txt,
     ));
 }
+
+const ForbiddenDispatchPattern = struct {
+    needle: []const u8,
+    err: anyerror,
+};
+
+const FORBIDDEN_PROD_DISPATCH_PATTERNS = [_]ForbiddenDispatchPattern{
+    .{ .needle = "dispatch_ticket_kernels", .err = error.HandMadeDispatchTicketDetected },
+    .{ .needle = "mintMlxCompatTicket", .err = error.ExemptionTicketMintDetected },
+    .{ .needle = "mintReplayTicket", .err = error.ExemptionTicketMintDetected },
+    .{ .needle = "mintTestTicket", .err = error.ExemptionTicketMintDetected },
+    .{ .needle = ".encSetKernel(", .err = error.RawVtableDispatchDetected },
+    .{ .needle = ".encLaunchBlocks(", .err = error.RawVtableDispatchDetected },
+    .{ .needle = ".encLaunchThreads(", .err = error.RawVtableDispatchDetected },
+    .{ .needle = ".setBytes(", .err = error.RawSetBytesDetected },
+};
+
+fn stripZigLineComments(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var it = std.mem.splitScalar(u8, src, '\n');
+    while (it.next()) |line| {
+        const trimmed = std.mem.trimStart(u8, line, " \t\r");
+        if (!std.mem.startsWith(u8, trimmed, "//")) {
+            try out.appendSlice(allocator, line);
+        }
+        try out.append(allocator, '\n');
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn auditProdDispatchSource(allocator: std.mem.Allocator, src: []const u8) !void {
+    const code = try stripZigLineComments(allocator, src);
+    defer allocator.free(code);
+    for (FORBIDDEN_PROD_DISPATCH_PATTERNS) |pat| {
+        if (std.mem.indexOf(u8, code, pat.needle) != null) {
+            return pat.err;
+        }
+    }
+}
+
+test "qwen4 #90: production src/ and groups/ contain zero hand-made tickets, raw vtable launches, or setBytes" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+    var scanned: usize = 0;
+
+    for ([_][]const u8{ "src", "groups" }) |root_dir_name| {
+        var dir = try cwd.openDir(io, root_dir_name, .{ .iterate = true });
+        defer dir.close(io);
+        var walker = try dir.walk(testing.allocator);
+        defer walker.deinit();
+        while (try walker.next(io)) |entry| {
+            if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
+            const rel = try std.fs.path.join(testing.allocator, &.{ root_dir_name, entry.path });
+            defer testing.allocator.free(rel);
+            const bytes = try cwd.readFileAlloc(io, rel, testing.allocator, .limited(4 * 1024 * 1024));
+            defer testing.allocator.free(bytes);
+            auditProdDispatchSource(testing.allocator, bytes) catch |err| {
+                std.debug.print("[qwen4-audit] FAIL in {s}: {s}\n", .{ rel, @errorName(err) });
+                return err;
+            };
+            scanned += 1;
+        }
+    }
+    try testing.expect(scanned >= 20);
+}
+
+test "qwen4 #90: red-first mutants catch hand-made tickets, exemption mints, raw vtable launches, and setBytes" {
+    try testing.expectError(
+        error.HandMadeDispatchTicketDetected,
+        auditProdDispatchSource(testing.allocator, "const t: op_contract.DispatchTicket = .{ .dispatch_ticket_kernels = &ids };"),
+    );
+    try testing.expectError(
+        error.ExemptionTicketMintDetected,
+        auditProdDispatchSource(testing.allocator, "const t = op_contract.mintTestTicket();"),
+    );
+    try testing.expectError(
+        error.ExemptionTicketMintDetected,
+        auditProdDispatchSource(testing.allocator, "const t = op_contract.mintMlxCompatTicket();"),
+    );
+    try testing.expectError(
+        error.RawVtableDispatchDetected,
+        auditProdDispatchSource(testing.allocator, "enc.vt.encSetKernel(raw, p.raw);"),
+    );
+    try testing.expectError(
+        error.RawVtableDispatchDetected,
+        auditProdDispatchSource(testing.allocator, "enc.vt.encLaunchBlocks(raw, g, t);"),
+    );
+    try testing.expectError(
+        error.RawSetBytesDetected,
+        auditProdDispatchSource(testing.allocator, "try self.enc.setBytes(@ptrCast(ptr), @sizeOf(T), slot);"),
+    );
+}
