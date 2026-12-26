@@ -1116,6 +1116,10 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         }
         var cfg = makeConfig(v.ple_k4);
         cfg.gdn_state_f32 = (v.expert_kind != .hint4l);
+        if (v.ple_k4 and v.ple_emb_dim == 2048) {
+            // 2048-dim K=4/D=3 PLE uses 8 heads/n-gram (16 heads * 128 cols) so quantized 128-col rows stay in-bounds.
+            cfg.ple.heads_per_ngram = 8;
+        }
         const ple_nh = try ple_hash.NgramHash.init(
             cfg.vocab_size,
             cfg.ple.ngram_size,

@@ -118,14 +118,27 @@ pub const PleGatherOptions = struct {
     format: PleRowFormat,
 };
 
+fn pleRowReadBytes(format: PleRowFormat, dim: u32) DispatchError!u64 {
+    if (dim == 0) return error.InvalidShape;
+    return switch (format) {
+        .bf16 => try op_contract.checkedMulU64(dim, 2),
+        .hint4l_g16 => if (dim <= 128) 72 else error.InvalidShape,
+        .hint4xl_g16_m8 => if (dim <= 128) 76 else error.InvalidShape,
+        .q4_g32 => if (dim <= 128) 80 else error.InvalidShape,
+    };
+}
+
 pub fn verifyPleParamsMatch(
     params_i64: qs.Tensor,
     total_tokens: u32,
     n_heads: u32,
     ngram_sz: u32,
     dim: u32,
+    format: PleRowFormat,
     w_len_opt: ?u32,
 ) DispatchError!u64 {
+    if (n_heads == 0 or n_heads > 32) return error.InvalidShape;
+    const min_row_bytes = try pleRowReadBytes(format, dim);
     const need_len: usize = if (w_len_opt != null) 81 else 80;
     const ps = params_i64.hostSlice(i64) orelse return error.InvalidShape;
     if (ps.len < need_len) return error.InvalidShape;
@@ -138,6 +151,7 @@ pub fn verifyPleParamsMatch(
     const row_bytes_i64 = ps[6];
     if (row_bytes_i64 <= 0) return error.InvalidShape;
     const row_bytes: u64 = @intCast(row_bytes_i64);
+    if (row_bytes < min_row_bytes) return error.InvalidShape;
     const max_order: i64 = 2 + @divTrunc(@as(i64, n_heads) - 1, hpn);
     if (max_order > @as(i64, ngram_sz)) return error.InvalidShape;
     if (w_len_opt) |w_len| {
@@ -157,7 +171,7 @@ pub fn verifyPleParamsMatch(
 
 pub fn verifyIndexBounds(idx_tensor: qs.Tensor, count: u32, upper_excl: u32) DispatchError!void {
     if (upper_excl == 0) return error.InvalidShape;
-    const slice = idx_tensor.hostSlice(i32) orelse return;
+    const slice = idx_tensor.hostSlice(i32) orelse return error.InvalidShape;
     if (slice.len < count) return error.InvalidShape;
     const limit: i32 = std.math.cast(i32, upper_excl) orelse return error.InvalidShape;
     for (slice[0..count]) |v| {
@@ -176,7 +190,7 @@ fn encodePleHostGraph(
     opts: PleGatherOptions,
 ) DispatchError!DispatchResult {
     if (opts.n_heads == 0 or opts.n_heads > 32) return error.InvalidShape;
-    const table_u64_elems = try verifyPleParamsMatch(bufs.params_i64, opts.total_tokens, opts.n_heads, opts.ngram_sz, opts.dim, null);
+    const table_u64_elems = try verifyPleParamsMatch(bufs.params_i64, opts.total_tokens, opts.n_heads, opts.ngram_sz, opts.dim, opts.format, null);
     const facts: op_contract.Facts(contracts.PleGatherHostArg) = .init(.{
         .table = bufs.table.facts(),
         .toks = bufs.toks.facts(),
@@ -216,7 +230,7 @@ fn encodePleDeviceGraph(
     opts: PleGatherOptions,
 ) DispatchError!DispatchResult {
     if (opts.n_heads == 0 or opts.n_heads > 32) return error.InvalidShape;
-    const table_u64_elems = try verifyPleParamsMatch(bufs.params_i64, opts.total_tokens, opts.n_heads, opts.ngram_sz, opts.dim, opts.w_len);
+    const table_u64_elems = try verifyPleParamsMatch(bufs.params_i64, opts.total_tokens, opts.n_heads, opts.ngram_sz, opts.dim, opts.format, opts.w_len);
     const facts: op_contract.Facts(contracts.PleGatherDeviceArg) = .init(.{
         .table = bufs.table.facts(),
         .ids_2d = bufs.ids_2d.facts(),
@@ -2313,32 +2327,56 @@ test "qwen4_model dispatch: verifyPleParamsMatch & verifyIndexBounds refuse mism
         .int64,
     );
     // max_row_end = 7*16 + 16 = 128; 128 * 256 = 32768 B -> 4096 u64 elements
-    try std.testing.expectEqual(@as(u64, 4096), try verifyPleParamsMatch(t, 15, 8, 3, 128, null));
-    try std.testing.expectEqual(@as(u64, 4096), try verifyPleParamsMatch(t, 15, 8, 3, 128, 5));
+    try std.testing.expectEqual(@as(u64, 4096), try verifyPleParamsMatch(t, 15, 8, 3, 128, .bf16, null));
+    try std.testing.expectEqual(@as(u64, 4096), try verifyPleParamsMatch(t, 15, 8, 3, 128, .bf16, 5));
 
     // Mismatched total_tokens, n_heads, ngram_sz, dim, w_len -> all refused fail-closed
-    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 16, 8, 3, 128, null));
-    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 4, 3, 128, null));
-    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 2, 128, null));
-    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 64, null));
-    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, 3));
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 16, 8, 3, 128, .bf16, null));
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 4, 3, 128, .bf16, null));
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 2, 128, .bf16, null));
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 64, .bf16, null));
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, .bf16, 3));
+
+    // Format-specific row_bytes minimum (1 byte too small -> refused; exact -> accepted)
+    const fmt_cases = [_]struct { fmt: PleRowFormat, min_bytes: i64 }{
+        .{ .fmt = .bf16, .min_bytes = 256 },
+        .{ .fmt = .hint4l_g16, .min_bytes = 72 },
+        .{ .fmt = .hint4xl_g16_m8, .min_bytes = 76 },
+        .{ .fmt = .q4_g32, .min_bytes = 80 },
+    };
+    for (fmt_cases) |fc| {
+        ps_buf[6] = fc.min_bytes;
+        const exp_u64: u64 = (@as(u64, 128) * @as(u64, @intCast(fc.min_bytes)) + 7) / 8;
+        try std.testing.expectEqual(exp_u64, try verifyPleParamsMatch(t, 15, 8, 3, 128, fc.fmt, null));
+        ps_buf[6] = fc.min_bytes - 1;
+        try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, fc.fmt, null));
+    }
+
+    // Quantized formats have fixed 128-column layouts -> dim > 128 refused; bf16 allows dim = 129 with row_bytes = 258
+    ps_buf[5] = 129;
+    ps_buf[6] = 258;
+    try std.testing.expectEqual(@as(u64, (128 * 258 + 7) / 8), try verifyPleParamsMatch(t, 15, 8, 3, 129, .bf16, null));
+    for ([_]PleRowFormat{ .hint4l_g16, .hint4xl_g16_m8, .q4_g32 }) |qfmt| {
+        try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 129, qfmt, null));
+    }
+    ps_buf[5] = 128;
 
     // row_bytes <= 0, vocab <= 0, offset < 0 -> refused fail-closed (#109 PLE table extent)
     ps_buf[6] = 0;
-    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, null));
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, .bf16, null));
     ps_buf[6] = 256;
     ps_buf[16 + 7] = 0;
-    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, null));
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, .bf16, null));
     ps_buf[16 + 7] = 16;
     ps_buf[48 + 7] = -1;
-    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, null));
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, .bf16, null));
     ps_buf[48 + 7] = 7 * 16;
 
     // hpn == 0 or max_order > ngram_sz -> refused fail-closed
     ps_buf[2] = 0;
-    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, null));
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, .bf16, null));
     ps_buf[2] = 2; // 2 + (8-1)/2 = 5 > 3
-    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, null));
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, .bf16, null));
 
     // #109 item 1: device-indexed gather bounds (`tap_idx`, `row_idx`, `path`)
     var idx_buf = [_]i32{ 0, 2, 5, 7 };
@@ -2347,4 +2385,9 @@ test "qwen4_model dispatch: verifyPleParamsMatch & verifyIndexBounds refuse mism
     try std.testing.expectError(error.InvalidShape, verifyIndexBounds(idx_t, 4, 7)); // 7 >= 7 OOB
     idx_buf[2] = -1;
     try std.testing.expectError(error.InvalidShape, verifyIndexBounds(idx_t, 4, 8)); // negative index OOB
+
+    // Tensor with no host pointer -> refused fail-closed even when underlying values are in-bounds
+    idx_buf[2] = 5;
+    const no_host_t = try qs.Tensor.initContiguous(@ptrCast(&idx_buf), 0, null, &.{4}, .int32);
+    try std.testing.expectError(error.InvalidShape, verifyIndexBounds(no_host_t, 4, 8));
 }
