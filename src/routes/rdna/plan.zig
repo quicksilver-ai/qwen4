@@ -32,6 +32,8 @@ pub const SUPPORTED_MOE_EXPERTS: u32 = 256;
 pub const SUPPORTED_MOE_TOPK: u32 = 8;
 pub const SUPPORTED_MOE_INTER: u32 = 512;
 pub const SUPPORTED_PLE_CONV_KERNEL: u32 = 4;
+/// Single-owner `einfo` scratch buffer size (64 KiB) shared by `rdna_executor` and `rdna_contracts`.
+pub const EINFO_BYTES: u64 = 65_536;
 
 fn alignUp(v: u64, a: u64) u64 {
     return (v + a - 1) & ~(a - 1);

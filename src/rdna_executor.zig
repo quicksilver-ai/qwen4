@@ -36,6 +36,7 @@ const gguf = @import("shared/gguf_weights.zig");
 const gpu_device = @import("shared/gpu_device.zig");
 const pack_fs = @import("shared/pack_fs.zig");
 const rdna_plan = @import("routes/rdna/plan.zig");
+pub const rdna_contracts = @import("rdna_contracts.zig");
 
 pub const MAX_PREFILL_CHUNK: u32 = rdna_plan.MAX_PREFILL_CHUNK;
 pub const MAX_DECODE_BATCH: u32 = rdna_plan.MAX_DECODE_BATCH; // verify chain capacity (`k_delta128_b8_fast`)
@@ -55,7 +56,7 @@ pub const PLE_CONV_HISTORY: u32 = rdna_plan.PLE_CONV_HISTORY;
 pub const PLE_CONV_MAX_B: u32 = 8; // `qs_fusion_ple_conv_add_f32` hard contract `1 <= B <= 8`
 pub const MOE_EXPERTS: u32 = rdna_plan.SUPPORTED_MOE_EXPERTS;
 pub const MOE_TOPK: u32 = rdna_plan.SUPPORTED_MOE_TOPK;
-pub const EINFO_BYTES: u64 = 65_536;
+pub const EINFO_BYTES: u64 = rdna_plan.EINFO_BYTES;
 /// Exact `einfo` sub-region offsets read by `pf_gemm_moe_{gu,dn}_*_c512` (`E3`).
 pub const EINFO_TILE_COUNTS_OFF: u64 = 0x800; // `tile_counts[0]` at +0x800, `tile_counts[1]` at +0x804
 pub const EINFO_TILES_16_OFF: u64 = 0x1000;
@@ -159,64 +160,6 @@ const MoeDedupParams = fusion.rdna_routing_ref.MoeDedupParams;
 const RowDotParams = fusion.rdna_qwen4_aux_ref.RowDotParams;
 const GemvBf16Params = fusion.rdna_qwen4_aux_ref.GemvBf16Params;
 const HcCombNormQ8Params = fusion.rdna_decode_ops_ref.HcCombNormQ8Params;
-
-const RdnaExecRoute = enum(u8) { rdna4 };
-const RdnaExecArg = enum(u8) { weights, state, scratch };
-const RdnaExecScalars = struct { grid_x: u32, wg_x: u32 };
-
-fn validateRdnaExecDims(
-    _: *const op_contract.Facts(RdnaExecArg),
-    s: RdnaExecScalars,
-) op_contract.Error!op_contract.Need(RdnaExecArg, void) {
-    if (s.grid_x == 0 or s.wg_x == 0) return error.InvalidShape;
-    return .{
-        .dims = {},
-        .elems = .init(.{
-            .weights = 1,
-            .state = 1,
-            .scratch = 1,
-        }),
-    };
-}
-
-fn rdnaArenaArg(comptime role: @FieldType(op_contract.ArgContract(RdnaExecRoute), "role")) op_contract.ArgContract(RdnaExecRoute) {
-    return .{
-        .role = role,
-        .required = true,
-        .rank = op_contract.Rank.exact(1),
-        .dtypes = op_contract.DTypeSet.only(.uint8),
-        .dtype_as = null,
-        .layout = .initFill(.row_contiguous),
-        .extent = .at_least,
-        .in_place_with = null,
-    };
-}
-
-pub const RDNA_EXEC_CONTRACT: op_contract.OpContract(RdnaExecArg, RdnaExecRoute, RdnaExecScalars, void) = .{
-    .args = .init(.{
-        .weights = rdnaArenaArg(.buffer_ro),
-        .state = rdnaArenaArg(.buffer_rw),
-        .scratch = rdnaArenaArg(.buffer_rw),
-    }),
-    .kernels = .init(.{ .rdna4 = &REQUIRED_HSACO_KERNELS }),
-    .index = .init(.{ .rdna4 = .{ .width = .i64, .counts = .elements } }),
-    .dims = validateRdnaExecDims,
-};
-
-fn rdnaArenaFacts(buf_raw: ?*anyopaque, byte_len: u64) op_contract.ArgFacts {
-    var shape: [op_contract.MAX_DIMS]i32 = @splat(0);
-    var strides: [op_contract.MAX_DIMS]i64 = @splat(0);
-    shape[0] = @intCast(@min(byte_len, @as(u64, std.math.maxInt(i32))));
-    strides[0] = 1;
-    return .{
-        .dtype = .uint8,
-        .ndim = 1,
-        .shape = shape,
-        .strides = strides,
-        .buffer_id = @intFromPtr(buf_raw),
-        .byte_offset = 0,
-    };
-}
 
 /// Deterministic memory footprint plan for `RdnaExecutor` (computed with 0 GPU calls).
 pub const RdnaMemoryPlan = struct {
@@ -834,7 +777,7 @@ pub const DispatchGeometry = struct {
     }
 };
 
-pub const BufKind = enum { weights, state, scratch };
+pub const BufKind = rdna_contracts.BufKind;
 
 /// Pure headless dispatch context shared by both live HSA execution (`LiveHsaSink`) and
 /// CI recording tests (`RecordingSink`, `X4`) so the exact same encoder paths run in both.
@@ -1216,23 +1159,28 @@ pub const RdnaExecutor = struct {
         return self.pipelines.get(name) orelse error.KernelSymbolMissing;
     }
 
+    fn arenaBounds(self: *const RdnaExecutor) rdna_contracts.ArenaBounds {
+        return .{
+            .weights_id = @intFromPtr(self.weights_arena.buf.raw),
+            .weights_cap = self.weights_arena.capacity(),
+            .state_id = @intFromPtr(self.state_arena.buf.raw),
+            .state_cap = self.state_arena.capacity(),
+            .scratch_id = @intFromPtr(self.scratch_arena.buf.raw),
+            .scratch_cap = self.scratch_arena.capacity(),
+        };
+    }
+
     fn finishDispatch(
         exec: *const RdnaExecutor,
         enc: *qs.Encoder,
+        name: []const u8,
         p: qs.Pipeline,
+        slots: *const [rdna_contracts.MAX_SLOTS]rdna_contracts.BoundSlot,
         grid_x: u32,
         wg_x: u32,
         dispatches: *u32,
     ) RdnaExecutorError!void {
-        const facts: op_contract.Facts(RdnaExecArg) = .init(.{
-            .weights = rdnaArenaFacts(exec.weights_arena.buf.raw, exec.weights_arena.capacity()),
-            .state = rdnaArenaFacts(exec.state_arena.buf.raw, exec.state_arena.capacity()),
-            .scratch = rdnaArenaFacts(exec.scratch_arena.buf.raw, exec.scratch_arena.capacity()),
-        });
-        const val = try op_contract.validate(&RDNA_EXEC_CONTRACT, .rdna4, &facts, .{
-            .grid_x = grid_x,
-            .wg_x = wg_x,
-        });
+        const val = try rdna_contracts.validateDispatch(name, exec.arenaBounds(), slots, grid_x, wg_x);
         const ticket = val.ticket();
         try enc.bindPipeline(ticket, p);
         try enc.launchThreadgroups(ticket, .{ grid_x, 1, 1 }, .{ wg_x, 1, 1 });
@@ -1290,23 +1238,28 @@ pub const RdnaExecutor = struct {
 
         const Enc = struct {
             sink: *LiveHsaSink,
+            slots: [rdna_contracts.MAX_SLOTS]rdna_contracts.BoundSlot = @splat(.{}),
 
             pub fn setBuf(self: *Enc, kind: BufKind, off: usize, slot: u32) RdnaExecutorError!void {
+                if (slot >= rdna_contracts.MAX_SLOTS) return error.InvalidShape;
                 const raw_buf = switch (kind) {
                     .weights => self.sink.exec.weights_arena.buf.raw,
                     .state => self.sink.exec.state_arena.buf.raw,
                     .scratch => self.sink.exec.scratch_arena.buf.raw,
                 };
+                self.slots[slot] = rdna_contracts.BoundSlot.buffer(kind, @intCast(off));
                 try self.sink.active_enc.?.setBuffer(raw_buf, off, slot);
             }
 
             pub fn setVal(self: *Enc, comptime T: type, ptr: *const T, slot: u32) RdnaExecutorError!void {
+                if (slot >= rdna_contracts.MAX_SLOTS) return error.InvalidShape;
+                self.slots[slot] = rdna_contracts.BoundSlot.value(T, ptr);
                 try self.sink.active_enc.?.setValue(T, ptr, slot);
             }
 
             pub fn launch(self: *Enc, name: []const u8, grid_x: u32, wg_x: u32) RdnaExecutorError!void {
                 const p = try self.sink.exec.pipeline(name);
-                try RdnaExecutor.finishDispatch(self.sink.exec, &self.sink.active_enc.?, p, grid_x, wg_x, self.sink.dispatches);
+                try RdnaExecutor.finishDispatch(self.sink.exec, &self.sink.active_enc.?, name, p, &self.slots, grid_x, wg_x, self.sink.dispatches);
                 self.sink.active_enc = null;
             }
         };
@@ -2998,33 +2951,21 @@ const RecordedDispatch = struct {
 
 const RecordingSink = struct {
     allocator: Allocator,
+    arenas: rdna_contracts.ArenaBounds,
     records: std.ArrayList(RecordedDispatch) = .empty,
-
-    const SlotData = struct {
-        bound: bool = false,
-        is_buf: bool = false,
-        kind: BufKind = .scratch,
-        off: usize = 0,
-        bytes: [32]u8 = @splat(0),
-        len: usize = 0,
-    };
 
     const Enc = struct {
         sink: *RecordingSink,
-        slots: [16]SlotData = @splat(.{}),
+        slots: [rdna_contracts.MAX_SLOTS]rdna_contracts.BoundSlot = @splat(.{}),
 
         pub fn setBuf(self: *Enc, kind: BufKind, off: usize, slot: u32) RdnaExecutorError!void {
-            const addr: u64 = (@as(u64, @intFromEnum(kind) + 1) << 40) | @as(u64, @intCast(off));
-            var s: SlotData = .{ .bound = true, .is_buf = true, .kind = kind, .off = off, .len = 8 };
-            std.mem.writeInt(u64, s.bytes[0..8], addr, .little);
-            self.slots[slot] = s;
+            if (slot >= rdna_contracts.MAX_SLOTS) return error.InvalidShape;
+            self.slots[slot] = rdna_contracts.BoundSlot.buffer(kind, @intCast(off));
         }
 
         pub fn setVal(self: *Enc, comptime T: type, ptr: *const T, slot: u32) RdnaExecutorError!void {
-            const raw = std.mem.asBytes(ptr);
-            var s: SlotData = .{ .bound = true, .is_buf = false, .len = raw.len };
-            @memcpy(s.bytes[0..raw.len], raw);
-            self.slots[slot] = s;
+            if (slot >= rdna_contracts.MAX_SLOTS) return error.InvalidShape;
+            self.slots[slot] = rdna_contracts.BoundSlot.value(T, ptr);
         }
 
         pub fn launch(self: *Enc, name: []const u8, grid_x: u32, wg_x: u32) RdnaExecutorError!void {
@@ -3038,6 +2979,11 @@ const RecordingSink = struct {
             }
             if (!found) return error.KernelSymbolMissing;
 
+            // Validate every bound buffer offset, byte extent, alignment, writeability, and overlap
+            // through the EXACT same per-kernel op_contract validator used by LiveHsaSink (#108).
+            const val = try rdna_contracts.validateDispatch(name, self.sink.arenas, &self.slots, grid_x, wg_x);
+            try op_contract.checkBind(val.ticket(), op_contract.pipelineKernelId(name));
+
             var rec: RecordedDispatch = .{ .kernel = name, .grid_x = grid_x, .wg_x = wg_x };
             var max_slot_plus1: usize = 0;
             for (self.slots, 0..) |s, i| if (s.bound) {
@@ -3050,8 +2996,13 @@ const RecordingSink = struct {
                 const al: usize = if (s.is_buf or s.len >= 8) 8 else if (s.len >= 4) 4 else if (s.len >= 2) 2 else 1;
                 cur = std.mem.alignForward(usize, cur, al);
                 if (cur + s.len > rec.kernarg.len) return error.InvalidShape;
-                @memcpy(rec.kernarg[cur .. cur + s.len], s.bytes[0..s.len]);
-                if (s.is_buf) rec.buf_slots[i] = .{ .kind = s.kind, .off = s.off, .kernarg_off = cur };
+                if (s.is_buf) {
+                    const addr: u64 = (@as(u64, @intFromEnum(s.kind) + 1) << 40) | s.off;
+                    std.mem.writeInt(u64, rec.kernarg[cur..][0..8], addr, .little);
+                    rec.buf_slots[i] = .{ .kind = s.kind, .off = @intCast(s.off), .kernarg_off = cur };
+                } else {
+                    @memcpy(rec.kernarg[cur .. cur + s.len], s.bytes[0..s.len]);
+                }
                 cur += s.len;
             }
             rec.kernarg_len = cur;
@@ -3076,6 +3027,7 @@ fn buildSyntheticDispatchFixture(
     cfg: config.Config,
     arch: RdnaArch,
     mp: RdnaMemoryPlan,
+    weights_cap: u64,
     idx: gguf.GgufIndex,
     offsets: std.StringHashMapUnmanaged(usize),
     bindings: []LayerKernelBinding,
@@ -3089,6 +3041,17 @@ fn buildSyntheticDispatchFixture(
         var it = self.idx.tensors.keyIterator();
         while (it.next()) |k| a.free(k.*);
         self.idx.tensors.deinit(a);
+    }
+
+    fn arenas(self: *const @This()) rdna_contracts.ArenaBounds {
+        return .{
+            .weights_id = 0x1000,
+            .weights_cap = self.weights_cap,
+            .state_id = 0x2000,
+            .state_cap = self.mp.per_slot_total_bytes * self.slots.len,
+            .scratch_id = 0x3000,
+            .scratch_cap = self.mp.scratch_bytes,
+        };
     }
 
     fn dctx(self: *const @This()) DispatchContext {
@@ -3133,10 +3096,10 @@ fn buildSyntheticDispatchFixture(
         .has_dflash2_tensors = false,
     };
     var offsets: std.StringHashMapUnmanaged(usize) = .empty;
-    var next_off: usize = 4096;
+    var next_off: u64 = 4096;
 
     const add = struct {
-        fn put(a: Allocator, ix: *gguf.GgufIndex, offs: *std.StringHashMapUnmanaged(usize), cur: *usize, name: []const u8, gt: gguf.GgmlType, byte_len: u64) !void {
+        fn put(a: Allocator, ix: *gguf.GgufIndex, offs: *std.StringHashMapUnmanaged(usize), cur: *u64, name: []const u8, gt: gguf.GgmlType, byte_len: u64) !void {
             const dup = try a.dupe(u8, name);
             try ix.tensors.put(a, dup, .{
                 .name = dup,
@@ -3147,57 +3110,58 @@ fn buildSyntheticDispatchFixture(
                 .byte_len = byte_len,
                 .shard_index = 0,
             });
-            try offs.put(a, dup, cur.*);
-            cur.* += 4096;
+            cur.* = alignUp(cur.*, 256);
+            try offs.put(a, dup, @intCast(cur.*));
+            cur.* += byte_len;
         }
     }.put;
 
     try add(allocator, &idx, &offsets, &next_off, "token_embd.weight", .q5_k, 1024);
     try add(allocator, &idx, &offsets, &next_off, "per_layer_token_embd.weight", .q5_k, 1024);
-    try add(allocator, &idx, &offsets, &next_off, "output_hc_norm.weight", .f32, 1024);
-    try add(allocator, &idx, &offsets, &next_off, "output_hc_down.weight", .q8_0, 1024);
-    try add(allocator, &idx, &offsets, &next_off, "output_hc_up.weight", .q8_0, 1024);
-    try add(allocator, &idx, &offsets, &next_off, "output.weight", .q4_0, 1024);
+    try add(allocator, &idx, &offsets, &next_off, "output_hc_norm.weight", .f32, 8192 * 4);
+    try add(allocator, &idx, &offsets, &next_off, "output_hc_down.weight", .q8_0, 256 * 256 * 34);
+    try add(allocator, &idx, &offsets, &next_off, "output_hc_up.weight", .q8_0, 8192 * 8 * 34);
+    try add(allocator, &idx, &offsets, &next_off, "output.weight", .q4_0, 248_320 * 64 * 18);
 
     var nb: [128]u8 = undefined;
     for (0..2) |l| {
-        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.hc_attn_norm.weight", .{l}), .f32, 1024);
-        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.hc_attn_down_inject.weight", .{l}), .q8_0, 1024);
-        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.hc_attn_up.weight", .{l}), .q8_0, 1024);
-        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.hc_ffn_norm.weight", .{l}), .f32, 1024);
-        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.hc_ffn_down_inject.weight", .{l}), .q8_0, 1024);
-        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.hc_ffn_up.weight", .{l}), .q8_0, 1024);
+        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.hc_attn_norm.weight", .{l}), .f32, 8192 * 4);
+        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.hc_attn_down_inject.weight", .{l}), .q8_0, 260 * 256 * 34);
+        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.hc_attn_up.weight", .{l}), .q8_0, 8192 * 8 * 34);
+        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.hc_ffn_norm.weight", .{l}), .f32, 8192 * 4);
+        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.hc_ffn_down_inject.weight", .{l}), .q8_0, 260 * 256 * 34);
+        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.hc_ffn_up.weight", .{l}), .q8_0, 8192 * 8 * 34);
         if (l == 0) {
-            try add(allocator, &idx, &offsets, &next_off, "blk.0.attn_qkv_gate.weight", .q4_0, 1024);
-            try add(allocator, &idx, &offsets, &next_off, "blk.0.ssm_beta_alpha.weight", .q8_0, 1024);
-            try add(allocator, &idx, &offsets, &next_off, "blk.0.ssm_conv1d.weight", .f32, 1024);
-            try add(allocator, &idx, &offsets, &next_off, "blk.0.ssm_out.weight", .q4_0, 1024);
-            try add(allocator, &idx, &offsets, &next_off, "blk.0.ssm_dt.bias", .f32, 1024);
-            try add(allocator, &idx, &offsets, &next_off, "blk.0.ssm_a", .f32, 1024);
-            try add(allocator, &idx, &offsets, &next_off, "blk.0.ssm_norm.weight", .f32, 1024);
+            try add(allocator, &idx, &offsets, &next_off, "blk.0.attn_qkv_gate.weight", .q4_0, 12288 * 64 * 18);
+            try add(allocator, &idx, &offsets, &next_off, "blk.0.ssm_beta_alpha.weight", .q8_0, 64 * 64 * 34);
+            try add(allocator, &idx, &offsets, &next_off, "blk.0.ssm_conv1d.weight", .f32, 4 * 8192 * 4);
+            try add(allocator, &idx, &offsets, &next_off, "blk.0.ssm_out.weight", .q4_0, 2048 * 128 * 18);
+            try add(allocator, &idx, &offsets, &next_off, "blk.0.ssm_dt.bias", .f32, 32 * 4);
+            try add(allocator, &idx, &offsets, &next_off, "blk.0.ssm_a", .f32, 32 * 4);
+            try add(allocator, &idx, &offsets, &next_off, "blk.0.ssm_norm.weight", .f32, 128 * 4);
         } else {
-            try add(allocator, &idx, &offsets, &next_off, "blk.1.attn_q.weight", .q4_0, 1024);
-            try add(allocator, &idx, &offsets, &next_off, "blk.1.attn_k.weight", .q4_0, 1024);
-            try add(allocator, &idx, &offsets, &next_off, "blk.1.attn_v.weight", .q4_0, 1024);
-            try add(allocator, &idx, &offsets, &next_off, "blk.1.attn_output.weight", .q4_0, 1024);
-            try add(allocator, &idx, &offsets, &next_off, "blk.1.attn_q_norm.weight", .f32, 1024);
-            try add(allocator, &idx, &offsets, &next_off, "blk.1.attn_k_norm.weight", .f32, 1024);
-            try add(allocator, &idx, &offsets, &next_off, "blk.1.indexer.q_proj.weight", .bf16, 1024);
-            try add(allocator, &idx, &offsets, &next_off, "blk.1.indexer.k_proj.weight", .bf16, 1024);
-            try add(allocator, &idx, &offsets, &next_off, "blk.1.indexer.q_norm.weight", .f32, 1024);
-            try add(allocator, &idx, &offsets, &next_off, "blk.1.indexer.k_norm.weight", .f32, 1024);
+            try add(allocator, &idx, &offsets, &next_off, "blk.1.attn_q.weight", .q4_0, 8192 * 64 * 18);
+            try add(allocator, &idx, &offsets, &next_off, "blk.1.attn_k.weight", .q4_0, 512 * 64 * 18);
+            try add(allocator, &idx, &offsets, &next_off, "blk.1.attn_v.weight", .q4_0, 512 * 64 * 18);
+            try add(allocator, &idx, &offsets, &next_off, "blk.1.attn_output.weight", .q4_0, 2048 * 128 * 18);
+            try add(allocator, &idx, &offsets, &next_off, "blk.1.attn_q_norm.weight", .f32, 256 * 4);
+            try add(allocator, &idx, &offsets, &next_off, "blk.1.attn_k_norm.weight", .f32, 256 * 4);
+            try add(allocator, &idx, &offsets, &next_off, "blk.1.indexer.q_proj.weight", .bf16, 512 * 2048 * 2);
+            try add(allocator, &idx, &offsets, &next_off, "blk.1.indexer.k_proj.weight", .bf16, 128 * 2048 * 2);
+            try add(allocator, &idx, &offsets, &next_off, "blk.1.indexer.q_norm.weight", .f32, 128 * 4);
+            try add(allocator, &idx, &offsets, &next_off, "blk.1.indexer.k_norm.weight", .f32, 128 * 4);
         }
-        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.ple_key.weight", .{l}), .bf16, 1024);
-        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.ple_value.weight", .{l}), .bf16, 1024);
-        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.ple_conv1d.weight", .{l}), .f16, 1024);
-        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_gate_inp.weight", .{l}), .bf16, 1024);
-        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_gate_exps.weight", .{l}), if (l == 0) .iq4_xs else .q4_k, 256 * 557_056);
-        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_up_exps.weight", .{l}), if (l == 0) .iq4_xs else .q4_k, 256 * 557_056);
-        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_down_exps.weight", .{l}), if (l == 0) .q5_k else .q6_k, 256 * 720_896);
-        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_gate_inp_shexp.weight", .{l}), .f32, 1024);
-        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_gate_shexp.weight", .{l}), .q4_0, 1024);
-        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_up_shexp.weight", .{l}), .q4_0, 1024);
-        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_down_shexp.weight", .{l}), .q4_0, 1024);
+        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.ple_key.weight", .{l}), .bf16, 8192 * 2048 * 2);
+        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.ple_value.weight", .{l}), .bf16, 2048 * 2048 * 2);
+        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.ple_conv1d.weight", .{l}), .f16, 4 * 8192 * 2);
+        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_gate_inp.weight", .{l}), .bf16, 256 * 2048 * 2);
+        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_gate_exps.weight", .{l}), if (l == 0) .iq4_xs else .q4_k, if (l == 0) 256 * 557_056 else 256 * 589_824);
+        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_up_exps.weight", .{l}), if (l == 0) .iq4_xs else .q4_k, if (l == 0) 256 * 557_056 else 256 * 589_824);
+        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_down_exps.weight", .{l}), if (l == 0) .q5_k else .q6_k, if (l == 0) 256 * 720_896 else 256 * 860_160);
+        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_gate_inp_shexp.weight", .{l}), .f32, 2048 * 4);
+        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_gate_shexp.weight", .{l}), .q4_0, 512 * 64 * 18);
+        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_up_shexp.weight", .{l}), .q4_0, 512 * 64 * 18);
+        try add(allocator, &idx, &offsets, &next_off, try std.fmt.bufPrint(&nb, "blk.{d}.ffn_down_shexp.weight", .{l}), .q4_0, 2048 * 16 * 18);
     }
 
     const bindings = try allocator.alloc(LayerKernelBinding, 2);
@@ -3213,6 +3177,7 @@ fn buildSyntheticDispatchFixture(
         .cfg = cfg,
         .arch = arch,
         .mp = mp,
+        .weights_cap = alignUp(next_off, 65_536),
         .idx = idx,
         .offsets = offsets,
         .bindings = bindings,
@@ -3309,7 +3274,7 @@ test "rdna_executor: X4 recording encoder proves real prefill c=3, PLE c=12 micr
 
     // 1. REAL PREFILL c = 3 (GDN l=0 + Full-Attn QSA l=1 + PLE + Indexer + MoE + Shexp + LM Head)
     {
-        var sink: RecordingSink = .{ .allocator = a };
+        var sink: RecordingSink = .{ .allocator = a, .arenas = fx.arenas() };
         defer sink.deinit();
         const dctx = fx.dctx();
         try encodeChunkedForwardWith(&dctx, &sink, 0, 3, 0, true, false);
@@ -3400,7 +3365,7 @@ test "rdna_executor: X4 recording encoder proves real prefill c=3, PLE c=12 micr
 
     // 2. REAL PREFILL c = 12 PLE micro-chunking (2 dispatches per PLE layer: B=8 @ +0, B=4 @ +8*8192*4)
     {
-        var sink: RecordingSink = .{ .allocator = a };
+        var sink: RecordingSink = .{ .allocator = a, .arenas = fx.arenas() };
         defer sink.deinit();
         const dctx = fx.dctx();
         try encodeChunkedForwardWith(&dctx, &sink, 0, 12, 0, false, false);
@@ -3422,7 +3387,7 @@ test "rdna_executor: X4 recording encoder proves real prefill c=3, PLE c=12 micr
 
     // 3. REAL VERIFY c = 4 (checkpoints enabled on conv4, k_delta128_b8_fast, ple_conv_add)
     {
-        var sink: RecordingSink = .{ .allocator = a };
+        var sink: RecordingSink = .{ .allocator = a, .arenas = fx.arenas() };
         defer sink.deinit();
         const dctx = fx.dctx();
         try encodeChunkedForwardWith(&dctx, &sink, 0, 4, 16, true, true);
@@ -3448,7 +3413,7 @@ test "rdna_executor: X4 recording encoder proves real prefill c=3, PLE c=12 micr
     {
         fx.slots[0].pos = 17;
         fx.slots[1].pos = 2060;
-        var sink: RecordingSink = .{ .allocator = a };
+        var sink: RecordingSink = .{ .allocator = a, .arenas = fx.arenas() };
         defer sink.deinit();
         const dctx = fx.dctx();
         try encodeDecodeStepWith(&dctx, &sink, &.{ 0, 1 });
@@ -3514,7 +3479,7 @@ test "rdna_executor: X4 recording encoder proves real prefill c=3, PLE c=12 micr
     // 5. X1: REAL DECODE B = 5 dispatches k_delta128_cb in 2 groups (slots 0..3 @ +0, slot 4 @ +4 rows)
     {
         for (fx.slots, 0..) |*s, i| s.pos = @intCast(10 + i);
-        var sink: RecordingSink = .{ .allocator = a };
+        var sink: RecordingSink = .{ .allocator = a, .arenas = fx.arenas() };
         defer sink.deinit();
         const dctx = fx.dctx();
         try encodeDecodeStepWith(&dctx, &sink, &.{ 0, 1, 2, 3, 4 });
@@ -3539,32 +3504,50 @@ test "rdna_executor: X4 recording encoder proves real prefill c=3, PLE c=12 micr
     }
 }
 
-test "rdna_executor: RDNA_EXEC_CONTRACT mints valid HSACO tickets and refuses unknown kernels or zero grid/wg" {
-    var b0: u8 = 0;
-    var b1: u8 = 0;
-    var b2: u8 = 0;
-    const facts: op_contract.Facts(RdnaExecArg) = .init(.{
-        .weights = rdnaArenaFacts(&b0, 8 * 1024 * 1024 * 1024),
-        .state = rdnaArenaFacts(&b1, 256 * 1024 * 1024),
-        .scratch = rdnaArenaFacts(&b2, 64 * 1024 * 1024),
-    });
-    const val = try op_contract.validate(&RDNA_EXEC_CONTRACT, .rdna4, &facts, .{ .grid_x = 64, .wg_x = 256 });
-    const ticket = val.ticket();
-    for (REQUIRED_HSACO_KERNELS) |kname| {
-        try op_contract.checkBind(ticket, op_contract.pipelineKernelId(kname));
+test "rdna_executor: per-kernel op_contract validates gfx1201 single-pass QSA prefill and refuses undersized arenas" {
+    const a = std.testing.allocator;
+    var fx = try buildSyntheticDispatchFixture(a, .gfx1201, 2);
+    defer fx.deinit(a);
+    const dctx = fx.dctx();
+
+    // Positive: gfx1201 single-pass k_qsa_attn_pf prefill passes every per-kernel contract.
+    {
+        var sink: RecordingSink = .{ .allocator = a, .arenas = fx.arenas() };
+        defer sink.deinit();
+        try encodeChunkedForwardWith(&dctx, &sink, 0, 4, 0, true, false);
+        var saw_attn_pf = false;
+        for (sink.records.items) |*r| {
+            if (std.mem.eql(u8, r.kernel, "k_qsa_attn_pf")) saw_attn_pf = true;
+        }
+        try std.testing.expect(saw_attn_pf);
     }
-    try std.testing.expectError(
-        error.UnvalidatedDispatch,
-        op_contract.checkBind(ticket, op_contract.pipelineKernelId("unknown_rdna_kernel")),
-    );
-    try std.testing.expectError(
-        error.InvalidShape,
-        op_contract.validate(&RDNA_EXEC_CONTRACT, .rdna4, &facts, .{ .grid_x = 0, .wg_x = 256 }),
-    );
-    try std.testing.expectError(
-        error.InvalidShape,
-        op_contract.validate(&RDNA_EXEC_CONTRACT, .rdna4, &facts, .{ .grid_x = 64, .wg_x = 0 }),
-    );
+
+    // Negative 1: undersized scratch arena fails closed before dispatch.
+    {
+        var bad = fx.arenas();
+        bad.scratch_cap = fx.mp.scratch_lmhead_off + 1024;
+        var sink: RecordingSink = .{ .allocator = a, .arenas = bad };
+        defer sink.deinit();
+        try std.testing.expectError(error.InvalidShape, encodeChunkedForwardWith(&dctx, &sink, 0, 4, 0, true, false));
+    }
+
+    // Negative 2: undersized weights arena fails closed before dispatch.
+    {
+        var bad = fx.arenas();
+        bad.weights_cap = 1024;
+        var sink: RecordingSink = .{ .allocator = a, .arenas = bad };
+        defer sink.deinit();
+        try std.testing.expectError(error.InvalidShape, encodeDecodeStepWith(&dctx, &sink, &.{0}));
+    }
+
+    // Negative 3: undersized state arena fails closed before dispatch.
+    {
+        var bad = fx.arenas();
+        bad.state_cap = 4096;
+        var sink: RecordingSink = .{ .allocator = a, .arenas = bad };
+        defer sink.deinit();
+        try std.testing.expectError(error.InvalidShape, encodeDecodeStepWith(&dctx, &sink, &.{0}));
+    }
 }
 
 /// Format the single-line `qwen4[route_audit]` startup record matching `MetalExecutor.init`
