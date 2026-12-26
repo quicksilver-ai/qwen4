@@ -2181,6 +2181,19 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 return err;
             };
         }
+        // Pre-warm sparse QSA verify + MTP sparse draft bundles for `routes/oq4e` (`rt_jit == 0` past 2K).
+        for ([_]qs.KernelBundle{
+            turbonax_qsa.verify_score_decode.SCORE_DECODE_BUNDLE,
+            turbonax_qsa.verify_score_decode.SCORE_DECODE_EXTRA_BUNDLE,
+            turbonax_qsa.decode.DECODE_PARTS_BATCHED_BUNDLE,
+            turbonax_qsa.decode.DECODE_PARTS_TREE_BUNDLE,
+            turbonax_qsa.decode.DECODE_MERGE_BATCHED_BUNDLE,
+        }) |bundle| {
+            _ = ctx.pipelines.getOrCompileBundle(ctx.dev, bundle) catch |err| {
+                std.debug.print("served_capture: turbonax_qsa sparse verify bundle {s} failed: {s}\n", .{ bundle.fn_name_z, @errorName(err) });
+                return err;
+            };
+        }
         {
             var rf_arena = try ctx.createArena(64 * 1024);
             defer rf_arena.deinit();

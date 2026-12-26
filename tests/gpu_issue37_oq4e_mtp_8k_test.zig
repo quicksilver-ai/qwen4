@@ -6,7 +6,7 @@
 //!      MTP drafting (`depth = 4`, `caps.drafts == true`):
 //!        - short prompt (`plen = 32`) drafts (`drafted > 0`) and matches `no_drafts = true`,
 //!        - `> 8K` prompt (`plen = 8400`, 5 chunks crossing 2048/4096/6144/8192 with compact MoE
-//!          prefill + sparse QSA) completes cleanly with zero OOM/crash, `drafted == 0`, and
+//!          prefill + sparse QSA) completes cleanly with zero OOM/crash, `drafted > 0`, and
 //!          bit-identical decode tokens to `no_drafts = true`,
 //!        - subsequent short prompt (`plen = 48`) on the same engine instance resets slot/MTP
 //!          state cleanly and resumes drafting (`drafted > 0`) with exact parity.
@@ -15,13 +15,14 @@
 //!      caches past 8K:
 //!        - zero `ArenaOutOfMemory` / crash,
 //!        - 0-ULP bit-identical prefill & decode logits vs `MLX_SERVE_QWEN4_MTP_DEPTH=0`,
-//!        - fail-closed verify refusal past `PROVED_OQ4E_VERIFY_MAX_KEYS` (`verifyLinearSlice` ->
-//!          `.unsupported`, `runGreedySpeculativeRound` -> `ok` with `n_draft == 0`),
+//!        - sparse verify & chained drafting active past 8K (`verifyLinearSlice` -> `ok`,
+//!          `runGreedySpeculativeRound` -> `ok` with `n_draft == 4`),
 //!        - `rt_jit == 0` (zero runtime Metal shader compilations).
 
 const std = @import("std");
 const qs = @import("quicksilver");
 const qwen4 = @import("qwen4");
+const turbonax_qsa = @import("turbonax_qsa");
 const oq4e_pack_layout = @import("oq4e_pack_layout.zig");
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
@@ -273,7 +274,7 @@ test "qwen4 #37/#67 GPU E2E: >8K tokens oQ4e with MTP drafting on (engine_entry 
         const Case = struct { plen: usize, max_toks: u32, expect_drafted: bool };
         const cases = [_]Case{
             .{ .plen = 32, .max_toks = 8, .expect_drafted = true },
-            .{ .plen = PROMPT_OVER_8K, .max_toks = 6, .expect_drafted = false },
+            .{ .plen = PROMPT_OVER_8K, .max_toks = 6, .expect_drafted = true },
             .{ .plen = 48, .max_toks = 8, .expect_drafted = true },
         };
 
@@ -347,7 +348,7 @@ test "qwen4 #37/#67 GPU E2E: >8K tokens oQ4e with MTP drafting on (engine_entry 
                 defer vtable.close.?(h);
                 try std.testing.expect(ov.isOk());
                 try std.testing.expectEqual(expect_draft, qwen4.vtable.internalMaxDraftTokens(h));
-                try std.testing.expect(!qwen4.vtable.oq4eCanDraftPrompt(h, @intCast(tokens.len)));
+                try std.testing.expectEqual(std.math.maxInt(u32), qwen4.vtable.maxDraftAt(h, @intCast(tokens.len)));
 
                 var slot: u64 = 99;
                 var cached: u32 = 99;
@@ -389,16 +390,17 @@ test "qwen4 #37/#67 GPU E2E: >8K tokens oQ4e with MTP drafting on (engine_entry 
                 try std.testing.expectEqual(VOCAB, dl_len);
 
                 if (check_refusal) {
-                    try std.testing.expect(!qwen4.vtable.oq4eCanVerifySlot(h, @intCast(slot)));
                     var vl: [8]?[]const f32 = @splat(null);
-                    const vv = qwen4.vtable.verifyLinearSlice(h, @intCast(slot), 42, qwen4.vtable.Span(u32).of(&.{ 71, 72, 73 }), &vl);
-                    try std.testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, vv.code);
+                    try std.testing.expect(qwen4.vtable.verifyLinearSlice(h, @intCast(slot), 42, qwen4.vtable.Span(u32).of(&.{ 71, 72, 73 }), &vl).isOk());
+                    for (0..4) |ri| {
+                        for (vl[ri].?[0..VOCAB]) |v| try std.testing.expect(std.math.isFinite(v));
+                    }
 
                     var dbuf: [4]u32 = @splat(0);
                     var abuf: [5]u32 = @splat(0);
-                    var nd: u32 = 99;
+                    var nd: u32 = 0;
                     try std.testing.expect(qwen4.vtable.runGreedySpeculativeRound(h, @intCast(slot), 42, 4, &dbuf, &abuf, &nd).isOk());
-                    try std.testing.expectEqual(@as(u32, 0), nd);
+                    try std.testing.expectEqual(@as(u32, 4), nd);
                 }
             }
         }.run;
@@ -415,13 +417,600 @@ test "qwen4 #37/#67 GPU E2E: >8K tokens oQ4e with MTP drafting on (engine_entry 
             try std.testing.expect(std.math.isFinite(b));
             try std.testing.expect(std.math.isFinite(c));
         }
-        std.debug.print("[oq4e-mtp-8k] vtable observe PASS plen={d} (0-ULP vs MTP=0, fail-closed verify, finite logits)\n", .{PROMPT_OVER_8K});
+        std.debug.print("[oq4e-mtp-8k] vtable observe PASS plen={d} (0-ULP vs MTP=0, sparse verify + draft active, finite logits)\n", .{PROMPT_OVER_8K});
     }
 
     var after_ctx = try qs.Context.init(alloc);
     const rt_after = after_ctx.dev.runtimeCompileCount();
     after_ctx.deinit();
     try std.testing.expectEqual(rt_before, rt_after);
+}
+
+test "qwen4 (#114) GPU: oQ4e sparse verify 0-ULP at 2K, 8K, 17.7K and every dense->sparse switch" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var probe_ctx = qs.Context.init(alloc) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    const ok_nax = probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax();
+    const rt_before = probe_ctx.dev.runtimeCompileCount();
+    probe_ctx.deinit();
+    if (!ok_nax) return error.SkipZigTest;
+
+    const prev_depth = SavedEnv.save("MLX_SERVE_QWEN4_MTP_DEPTH");
+    defer prev_depth.restore();
+    const prev_lad = SavedEnv.save("MLX_SERVE_QWEN4_ROUND_LADDER");
+    defer prev_lad.restore();
+    _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "4", 1);
+    _ = setenv(
+        "MLX_SERVE_QWEN4_ROUND_LADDER",
+        "10;10,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000;10.5,10.5,11,11.5,12",
+        1,
+    );
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg_json = try buildOq4eMtpPack(alloc, io, tmp.dir);
+    defer alloc.free(cfg_json);
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir_path);
+
+    const PROMPT_17K: usize = 17725;
+    const CTX_18K: u32 = 18000;
+    const prompt_buf = try alloc.alloc(u32, PROMPT_17K);
+    defer alloc.free(prompt_buf);
+    for (prompt_buf, 0..) |*t, i| t.* = @intCast((i * 19 + 13) % VOCAB);
+
+    var dummy_ctx: u8 = 0;
+    const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = noopLog, .wake = noopWake };
+    const open_req: qwen4.vtable.Open = .{
+        .model_dir = qwen4.vtable.Str.of(dir_path),
+        .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+        .config_json = qwen4.vtable.Str.of(cfg_json),
+        .context = CTX_18K,
+        .max_concurrent = 2,
+        .memory_budget = 16 * 1024 * 1024 * 1024,
+        .settings_json = .{},
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":2048}"),
+        .host = &host,
+    };
+
+    // Part 1: Direct vtable 0-ULP verify vs sequential 1-row plain decode at 2K, every
+    // dense->sparse boundary (2044..2054), 8K (all 4 tail remainders), and 17.7K (17,725).
+    {
+        const vt = qwen4.vtable.loadVtableV3();
+        var info: qwen4.vtable.QsModelInfo = .{};
+        var ov: qwen4.vtable.Verdict = .{};
+        const h = vt.open.?(&open_req, &info, &ov) orelse {
+            std.debug.print("[oq4e-114] vtable open failed: {s}\n", .{ov.whySlice()});
+            return error.TestUnexpectedResult;
+        };
+        defer vt.close.?(h);
+        try std.testing.expect(ov.isOk());
+
+        const VerifyCase = struct {
+            kv: usize,
+            drafts: []const u32,
+            accept: ?u32 = null,
+            expect_cross_refuse: ?[]const u32 = null,
+        };
+        const d7 = [_]u32{ 17, 31, 47, 61, 79, 97, 113 };
+        const cases = [_]VerifyCase{
+            // 2K dense
+            .{ .kv = 2040, .drafts = d7[0..7], .accept = 3 },
+            // Every dense->sparse switch position (2044..2049): max allowed dense draft is 0-ULP; +1 refused!
+            .{ .kv = 2044, .drafts = d7[0..6], .expect_cross_refuse = d7[0..7] },
+            .{ .kv = 2045, .drafts = d7[0..5], .expect_cross_refuse = d7[0..6] },
+            .{ .kv = 2046, .drafts = d7[0..4], .expect_cross_refuse = d7[0..5] },
+            .{ .kv = 2047, .drafts = d7[0..3], .expect_cross_refuse = d7[0..4] },
+            .{ .kv = 2048, .drafts = d7[0..2], .expect_cross_refuse = d7[0..3] },
+            .{ .kv = 2049, .drafts = d7[0..1], .expect_cross_refuse = d7[0..2] },
+            // First sparse positions covering all 4 tail remainders (3, 0, 1, 2) + NS=64 vs NS=65!
+            .{ .kv = 2051, .drafts = d7[0..1] },
+            .{ .kv = 2051, .drafts = d7[0..7], .accept = 4 },
+            .{ .kv = 2052, .drafts = d7[0..7], .accept = 2 },
+            .{ .kv = 2053, .drafts = d7[0..4] },
+            .{ .kv = 2054, .drafts = d7[0..7] },
+            // 8K: all 4 tail remainders (0, 1, 2, 3) with m=2..8
+            .{ .kv = 8192, .drafts = d7[0..7], .accept = 3 },
+            .{ .kv = 8193, .drafts = d7[0..4] },
+            .{ .kv = 8194, .drafts = d7[0..7] },
+            .{ .kv = 8195, .drafts = d7[0..1] },
+            // 17.7K: standard prompt length (17,725 tokens, tail=1), m=2, m=5, m=8 + partial/full accept!
+            .{ .kv = PROMPT_17K, .drafts = d7[0..1], .accept = 1 },
+            .{ .kv = PROMPT_17K, .drafts = d7[0..4], .accept = 2 },
+            .{ .kv = PROMPT_17K, .drafts = d7[0..7], .accept = 7 },
+        };
+
+        const prefillExact = struct {
+            fn run(vtable: qwen4.vtable.QsModelVtable, handle: *anyopaque, sl: u64, toks: []const u32) !void {
+                var pf_buf: [VOCAB]f32 = undefined;
+                var pf_len: usize = 0;
+                var pos: usize = 0;
+                while (pos < toks.len) {
+                    const n: usize = @min(toks.len - pos, 2048);
+                    const is_last = (pos + n == toks.len);
+                    try std.testing.expect(vtable.prefill.?(
+                        handle,
+                        sl,
+                        qwen4.vtable.Span(u32).of(toks[pos..][0..n]),
+                        @intCast(pos),
+                        is_last,
+                        if (is_last) &pf_buf else null,
+                        if (is_last) VOCAB else 0,
+                        &pf_len,
+                    ).isOk());
+                    pos += n;
+                }
+            }
+        }.run;
+
+        // Also check kv_pos == 2050 (`maxDraft == 0`): 1 draft refused, chained round returns n_draft == 0.
+        {
+            var sl_b: u64 = 99;
+            var cb: u32 = 0;
+            const hint: qwen4.vtable.CacheHint = .{};
+            try std.testing.expect(vt.alloc_slot.?(h, 900, qwen4.vtable.Span(u32).of(prompt_buf[0..2050]), &hint, &sl_b, &cb).isOk());
+            defer vt.free_slot.?(h, sl_b, 0, 0);
+            try prefillExact(vt, h, sl_b, prompt_buf[0..2050]);
+            var vl: [8]?[]const f32 = @splat(null);
+            const vv = qwen4.vtable.verifyLinearSlice(h, @intCast(sl_b), 42, qwen4.vtable.Span(u32).of(d7[0..1]), &vl);
+            try std.testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, vv.code);
+            var dbuf: [4]u32 = @splat(0);
+            var abuf: [5]u32 = @splat(0);
+            var nd: u32 = 99;
+            try std.testing.expect(qwen4.vtable.runGreedySpeculativeRound(h, @intCast(sl_b), 42, 4, &dbuf, &abuf, &nd).isOk());
+            try std.testing.expectEqual(@as(u32, 0), nd);
+        }
+
+        for (cases, 0..) |tc, ci| {
+            var sl_plain: u64 = 99;
+            var sl_spec: u64 = 99;
+            var cp: u32 = 0;
+            var cs: u32 = 0;
+            const hint: qwen4.vtable.CacheHint = .{};
+            const pspan = qwen4.vtable.Span(u32).of(prompt_buf[0..tc.kv]);
+            try std.testing.expect(vt.alloc_slot.?(h, @intCast(1000 + ci * 2), pspan, &hint, &sl_plain, &cp).isOk());
+            defer vt.free_slot.?(h, sl_plain, 0, 0);
+            try std.testing.expect(vt.alloc_slot.?(h, @intCast(1001 + ci * 2), pspan, &hint, &sl_spec, &cs).isOk());
+            defer vt.free_slot.?(h, sl_spec, 0, 0);
+
+            try prefillExact(vt, h, sl_plain, prompt_buf[0..tc.kv]);
+            try prefillExact(vt, h, sl_spec, prompt_buf[0..tc.kv]);
+
+            const root_tok: u32 = 90;
+            var vl: [8]?[]const f32 = @splat(null);
+            if (tc.expect_cross_refuse) |bad_d| {
+                const vv_bad = qwen4.vtable.verifyLinearSlice(h, @intCast(sl_spec), root_tok, qwen4.vtable.Span(u32).of(bad_d), &vl);
+                try std.testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, vv_bad.code);
+            }
+
+            const m_tot: usize = 1 + tc.drafts.len;
+            var seq_toks: [8]u32 = undefined;
+            seq_toks[0] = root_tok;
+            @memcpy(seq_toks[1..m_tot], tc.drafts);
+
+            const vv = qwen4.vtable.verifyLinearSlice(h, @intCast(sl_spec), root_tok, qwen4.vtable.Span(u32).of(tc.drafts), &vl);
+            if (!vv.isOk()) {
+                std.debug.print("[oq4e-114] verify failed kv={d} m={d}: {s}\n", .{ tc.kv, m_tot, vv.whySlice() });
+            }
+            try std.testing.expect(vv.isOk());
+            var ver_logits: [8][VOCAB]f32 = undefined;
+            for (0..m_tot) |ri| @memcpy(&ver_logits[ri], vl[ri].?[0..VOCAB]);
+
+            for (0..m_tot) |ri| {
+                var dl: ?[]const f32 = null;
+                try std.testing.expect(qwen4.vtable.decodeStepSlice(h, @intCast(sl_plain), seq_toks[ri], &dl).isOk());
+                const pl = dl.?[0..VOCAB];
+                for (0..VOCAB) |vi| {
+                    if (@as(u32, @bitCast(pl[vi])) != @as(u32, @bitCast(ver_logits[ri][vi]))) {
+                        std.debug.print("[oq4e-114] BIT MISMATCH kv={d} m={d} row={d} vocab={d}: plain=0x{x} ver=0x{x}\n", .{
+                            tc.kv, m_tot, ri, vi, @as(u32, @bitCast(pl[vi])), @as(u32, @bitCast(ver_logits[ri][vi])),
+                        });
+                        return error.TestExpectedEqual;
+                    }
+                }
+            }
+
+            if (tc.accept) |acc| {
+                const k_commit: usize = 1 + @as(usize, acc);
+                try std.testing.expect(qwen4.vtable.commitSpeculative(h, @intCast(sl_spec), acc, seq_toks[0..k_commit]).isOk());
+                var dl_s: ?[]const f32 = null;
+                try std.testing.expect(qwen4.vtable.decodeStepSlice(h, @intCast(sl_spec), 211, &dl_s).isOk());
+                var spec_post: [VOCAB]f32 = undefined;
+                @memcpy(&spec_post, dl_s.?[0..VOCAB]);
+
+                vt.free_slot.?(h, sl_plain, 0, 0);
+                try std.testing.expect(vt.alloc_slot.?(h, @intCast(2000 + ci), pspan, &hint, &sl_plain, &cp).isOk());
+                try prefillExact(vt, h, sl_plain, prompt_buf[0..tc.kv]);
+                for (0..k_commit) |ki| {
+                    var dl_p: ?[]const f32 = null;
+                    try std.testing.expect(qwen4.vtable.decodeStepSlice(h, @intCast(sl_plain), seq_toks[ki], &dl_p).isOk());
+                }
+                var dl_p2: ?[]const f32 = null;
+                try std.testing.expect(qwen4.vtable.decodeStepSlice(h, @intCast(sl_plain), 211, &dl_p2).isOk());
+                try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(dl_p2.?[0..VOCAB]), std.mem.sliceAsBytes(&spec_post));
+            }
+        }
+        std.debug.print("[oq4e-114] vtable 0-ULP PASS across 2K, 2044..2054 switches, 8K (all tails), and 17.7K ({d})\n", .{PROMPT_17K});
+    }
+
+    // Part 2: End-to-end `engine_entry` greedy token equality (drafting vs `no_drafts=true`)
+    // across EVERY dense->sparse switch start (2044..2051) AND at 17.7K (17,725 tokens).
+    {
+        const eng = qwen4.engine_entry.loadEngineV2();
+        var e_info: qwen4.engine_entry.Info = .{};
+        var e_v: qwen4.engine_entry.Verdict = .{};
+        var eng_req = open_req;
+        eng_req.max_concurrent = 1;
+        const eh = eng.open.?(&eng_req, &e_info, &e_v) orelse {
+            std.debug.print("[oq4e-114] engine open failed: {s}\n", .{e_v.whySlice()});
+            return error.TestUnexpectedResult;
+        };
+        defer eng.close.?(eh);
+        try std.testing.expect(e_v.isOk());
+        try std.testing.expect(e_info.caps.drafts);
+
+        const N_TOK: u32 = 12;
+        const SyncCol = struct {
+            mu: std.Io.Mutex = .init,
+            cond: std.Io.Condition = .init,
+            done: bool = false,
+            reason: qwen4.engine_entry.Reason = .failed,
+            drafted: u64 = 0,
+            toks: [N_TOK]u32 = @splat(0),
+            len: usize = 0,
+
+            fn onEvent(ctx_ptr: *anyopaque, _: u64, ev: *const qwen4.engine_entry.Event) callconv(.c) qwen4.engine_entry.Action {
+                const st: *@This() = @ptrCast(@alignCast(ctx_ptr));
+                const t_io = std.Io.Threaded.global_single_threaded.io();
+                st.mu.lockUncancelable(t_io);
+                defer st.mu.unlock(t_io);
+                switch (ev.kind) {
+                    .tokens => for (ev.tokensSlice()) |tk| {
+                        if (st.len < st.toks.len) {
+                            st.toks[st.len] = tk;
+                            st.len += 1;
+                        }
+                    },
+                    .finished => {
+                        st.done = true;
+                        st.reason = ev.reason;
+                        st.drafted = if (ev.has_stats != 0) ev.stats.drafted else 0;
+                        st.cond.broadcast(t_io);
+                    },
+                    else => {},
+                }
+                return .go;
+            }
+        };
+
+        const starts = [_]usize{ 2044, 2045, 2046, 2047, 2048, 2049, 2050, 2051, PROMPT_17K };
+        for (starts, 0..) |plen, si| {
+            var cols: [2]SyncCol = .{ .{}, .{} };
+            for (&cols, 0..) |*c, arm| {
+                try std.testing.expect(eng.submit.?(eh, @intCast(3000 + si * 2 + arm), &.{
+                    .prompt = qwen4.vtable.Span(u32).of(prompt_buf[0..plen]),
+                    .max_tokens = N_TOK,
+                    .no_drafts = (arm == 0),
+                    .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+                }, .{ .ctx = @ptrCast(c), .event = SyncCol.onEvent }).isOk());
+                c.mu.lockUncancelable(io);
+                while (!c.done) c.cond.waitUncancelable(io, &c.mu);
+                c.mu.unlock(io);
+                try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c.reason);
+                try std.testing.expectEqual(@as(usize, N_TOK), c.len);
+            }
+            try std.testing.expectEqual(@as(u64, 0), cols[0].drafted);
+            try std.testing.expect(cols[1].drafted > 0);
+            try std.testing.expectEqualSlices(u32, &cols[0].toks, &cols[1].toks);
+        }
+        std.debug.print("[oq4e-114] engine_entry E2E PASS across 2044..2051 switches + 17.7K ({d})\n", .{PROMPT_17K});
+    }
+
+    var after_ctx = try qs.Context.init(alloc);
+    const rt_after = after_ctx.dev.runtimeCompileCount();
+    after_ctx.deinit();
+    try std.testing.expectEqual(rt_before, rt_after);
+}
+
+test "qwen4 (#114) GPU: ScoreDecodeExtra same-step completed block selection and 0-ULP logits" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var probe_ctx = qs.Context.init(alloc) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    const has_nax = probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax();
+    probe_ctx.deinit();
+    if (!has_nax) return error.SkipZigTest;
+
+    // Part A: Direct `qsa_ids` readback at kv_pos=8194 (nb_cached=2048, tail_len=2, m=8, n_new=2):
+    //   - Row 0 (pos 8194): vb=2048 -> block 2048 NOT completed -> MUST NOT select 2048 or 2049.
+    //   - Rows 1..4 (pos 8195..8198): row 1 completes block 2048 -> vb=2049 -> MUST select 2048 (and not 2049).
+    //   - Rows 5..7 (pos 8199..8201): row 5 completes block 2049 -> vb=2050 -> MUST select BOTH 2048 and 2049.
+    //   - Every row's 512 selected block IDs MUST match 8 sequential M=1 plain decode steps bit-for-bit.
+    {
+        var ctx = try qs.Context.init(alloc);
+        defer ctx.deinit();
+        var arena = try ctx.createArena(64 * 1024 * 1024);
+        defer arena.deinit();
+
+        const KV_POS: u32 = 8194;
+        const NB_HIST: u32 = 2048;
+        const TAIL_LEN: u32 = 2;
+        const M: u32 = 8;
+        const N_NEW: u32 = 2;
+        const RATIO: u32 = 4;
+        const TOPK_BLK: u32 = 512;
+
+        const q_idx = try arena.allocTensor(&.{ 1, 4, @intCast(M), 128 }, .bfloat16);
+        const q_plain_rows = try arena.allocTensor(&.{ @intCast(M), 4, 1, 128 }, .bfloat16);
+        const hist_pool = try arena.allocTensor(&.{ 1, @intCast(NB_HIST), 128 }, .bfloat16);
+        const hist_tail = try arena.allocTensor(&.{ 1, @intCast(TAIL_LEN), 128 }, .bfloat16);
+        const cand_kraw = try arena.allocTensor(&.{ 1, @intCast(M), 128 }, .bfloat16);
+        const knorm = try arena.allocTensor(&.{128}, .bfloat16);
+        const gids = try arena.allocTensor(&.{@intCast(N_NEW * M * RATIO)}, .int32);
+        const vflags = try arena.allocTensor(&.{@intCast(N_NEW * M)}, .int32);
+        const ver_scores = try arena.allocTensor(&.{ 1, @intCast(M), @intCast(NB_HIST + N_NEW) }, .float32);
+        const ver_ids = try arena.allocTensor(&.{ 1, @intCast(M), @intCast(TOPK_BLK) }, .int32);
+
+        // Historical blocks 0..2047 all 0.0 -> score 0.0; completing blocks 2048 & 2049 have
+        // strong positive indexer scores (> 0.0) so later rows MUST select them in top-512.
+        @memset(hist_pool.hostSlice(u16).?, qs.f32ToBf16(0.0));
+        @memset(hist_tail.hostSlice(u16).?, qs.f32ToBf16(2.0));
+        @memset(cand_kraw.hostSlice(u16).?, qs.f32ToBf16(2.0));
+        @memset(knorm.hostSlice(u16).?, qs.f32ToBf16(1.0));
+        const qi_s = q_idx.hostSlice(u16).?;
+        const qp_s = q_plain_rows.hostSlice(u16).?;
+        for (0..M) |ri| {
+            for (0..4) |hi| {
+                for (0..128) |di| {
+                    const v = qs.f32ToBf16(0.5 + 0.125 * @as(f32, @floatFromInt((ri * 7 + hi * 3 + di) % 8)));
+                    qi_s[(hi * M + ri) * 128 + di] = v;
+                    qp_s[(ri * 4 + hi) * 128 + di] = v;
+                }
+            }
+        }
+        qwen4.drafter_mtp.fillLinearScoreExtraTables(gids.hostSlice(i32).?, vflags.hostSlice(i32).?, M, TAIL_LEN, N_NEW, RATIO);
+
+        // Plain M=1 sequential reference state & outputs.
+        const plain_pool = try arena.allocTensor(&.{ @intCast(NB_HIST + N_NEW), 128 }, .bfloat16);
+        const plain_tail = try arena.allocTensor(&.{ @intCast(RATIO), 128 }, .bfloat16);
+        @memset(plain_pool.hostSlice(u16).?, qs.f32ToBf16(0.0));
+        @memset(plain_tail.hostSlice(u16).?, qs.f32ToBf16(0.0));
+        @memcpy(plain_tail.hostSlice(u16).?[0 .. TAIL_LEN * 128], hist_tail.hostSlice(u16).?);
+        const plain_scores = try arena.allocTensor(&.{ 1, 1, @intCast(NB_HIST + N_NEW) }, .float32);
+        const plain_ids_all = try arena.allocTensor(&.{ @intCast(M), @intCast(TOPK_BLK) }, .int32);
+        const plain_offs = try arena.allocTensor(&.{@intCast(N_NEW)}, .int32);
+        plain_offs.hostSlice(i32).?[0] = @intCast(NB_HIST * RATIO);
+        plain_offs.hostSlice(i32).?[1] = @intCast((NB_HIST + 1) * RATIO);
+
+        var plain_cfg: qwen4.config.Config = .{};
+        plain_cfg.qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = RATIO };
+        const sc_base = arena.offset;
+
+        {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginComputeConcurrent();
+            // 1. Batched linear verify path (`encodeScoreDecodeExtra` + `encodeSelectPacked(q_offset=KV_POS)`).
+            _ = try turbonax_qsa.encodeScoreDecodeExtra(ctx.dev, &ctx.pipelines, &enc, .{
+                .q = q_idx,
+                .pool = hist_pool,
+                .tail = hist_tail,
+                .kraw = cand_kraw,
+                .knorm = knorm,
+                .gids = gids,
+                .vflags = vflags,
+                .out = ver_scores,
+                .nb_hist = NB_HIST,
+                .n_extra = N_NEW,
+                .ratio = RATIO,
+                .n_htail = TAIL_LEN,
+                .rope_dims = 64,
+                .abs_blk0 = NB_HIST * RATIO,
+                .rope_theta = plain_cfg.rope_theta,
+                .eps = plain_cfg.rms_norm_eps,
+            });
+            enc.memoryBarrierBuffers();
+            _ = try turbonax_qsa.encodeSelectPacked(ctx.dev, &ctx.pipelines, &enc, .{
+                .scores = ver_scores,
+                .ids = ver_ids,
+                .q_offset = KV_POS,
+                .ratio = RATIO,
+                .policy = .f32_t512_k512_d11,
+            });
+            enc.memoryBarrierBuffers();
+
+            // 2. Sequential M=1 plain decode reference (`r = 0..7`).
+            var nb_plain: u32 = NB_HIST;
+            var tlen_plain: u32 = TAIL_LEN;
+            var off_idx: usize = 0;
+            var sc = qwen4.drafter_mtp.ScratchCursor.fromArenaAt(&arena, sc_base);
+            for (0..M) |ri| {
+                const kraw_adv = if (ri == 0) cand_kraw else try cand_kraw.advanceBytes(ri * 128 * 2);
+                var kraw_r = try qs.Tensor.initContiguous(kraw_adv.mtlBuf(), kraw_adv.byteOffset(), kraw_adv.hostPtr(), &.{ 1, 128 }, .bfloat16);
+                kraw_r.owner = kraw_adv.owner;
+                const will_blk = (tlen_plain + 1) >= RATIO;
+                const off_r: ?qs.Tensor = if (will_blk) blk_o: {
+                    const oa = if (off_idx == 0) plain_offs else try plain_offs.advanceBytes(off_idx * 4);
+                    var ov = try qs.Tensor.initContiguous(oa.mtlBuf(), oa.byteOffset(), oa.hostPtr(), &.{1}, .int32);
+                    ov.owner = oa.owner;
+                    off_idx += 1;
+                    break :blk_o ov;
+                } else null;
+                try qwen4.drafter_mtp.encodeQsaAppendRawKeys(
+                    ctx.dev,
+                    &ctx.pipelines,
+                    &enc,
+                    &sc,
+                    knorm,
+                    kraw_r,
+                    plain_pool,
+                    plain_tail,
+                    &nb_plain,
+                    &tlen_plain,
+                    1,
+                    0,
+                    plain_cfg,
+                    off_r,
+                );
+                enc.memoryBarrierBuffers();
+
+                const q_adv = if (ri == 0) q_plain_rows else try q_plain_rows.advanceBytes(ri * 4 * 128 * 2);
+                var q_r = try qs.Tensor.initContiguous(q_adv.mtlBuf(), q_adv.byteOffset(), q_adv.hostPtr(), &.{ 1, 4, 1, 128 }, .bfloat16);
+                q_r.owner = q_adv.owner;
+                var pool_r = try qs.Tensor.initContiguous(plain_pool.mtlBuf(), plain_pool.byteOffset(), plain_pool.hostPtr(), &.{ 1, @intCast(nb_plain), 128 }, .bfloat16);
+                pool_r.owner = plain_pool.owner;
+                var sc_r = try qs.Tensor.initContiguous(plain_scores.mtlBuf(), plain_scores.byteOffset(), plain_scores.hostPtr(), &.{ 1, 1, @intCast(nb_plain) }, .float32);
+                sc_r.owner = plain_scores.owner;
+                _ = try turbonax_qsa.encodeScoreDecode(ctx.dev, &ctx.pipelines, &enc, .{
+                    .q = q_r,
+                    .pool = pool_r,
+                    .out = sc_r,
+                });
+                enc.memoryBarrierBuffers();
+
+                const id_adv = if (ri == 0) plain_ids_all else try plain_ids_all.advanceBytes(ri * TOPK_BLK * 4);
+                var ids_r = try qs.Tensor.initContiguous(id_adv.mtlBuf(), id_adv.byteOffset(), id_adv.hostPtr(), &.{ 1, 1, @intCast(TOPK_BLK) }, .int32);
+                ids_r.owner = id_adv.owner;
+                _ = try turbonax_qsa.encodeSelectPacked(ctx.dev, &ctx.pipelines, &enc, .{
+                    .scores = sc_r,
+                    .ids = ids_r,
+                    .q_offset = @intCast(KV_POS + @as(u32, @intCast(ri))),
+                    .ratio = RATIO,
+                    .policy = .f32_t512_k512_d11,
+                });
+                enc.memoryBarrierBuffers();
+                sc.rewind(sc_base);
+            }
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
+        const containsBlk = struct {
+            fn has(slice: []const i32, blk_id: i32) bool {
+                for (slice) |x| if (x == blk_id) return true;
+                return false;
+            }
+        }.has;
+
+        const v_all = ver_ids.hostSlice(i32).?;
+        const p_all = plain_ids_all.hostSlice(i32).?;
+        for (0..M) |ri| {
+            const v_row = v_all[ri * TOPK_BLK .. (ri + 1) * TOPK_BLK];
+            const p_row = p_all[ri * TOPK_BLK .. (ri + 1) * TOPK_BLK];
+            try std.testing.expectEqualSlices(i32, p_row, v_row);
+            try std.testing.expectEqual(ri >= 1, containsBlk(v_row, @intCast(NB_HIST)));
+            try std.testing.expectEqual(ri >= 5, containsBlk(v_row, @intCast(NB_HIST + 1)));
+        }
+        std.debug.print("[oq4e-114] Part A PASS: ScoreDecodeExtra+SelectPacked qsa_ids bit-equal to M=1 (blk 2048 selected rows 1..7, blk 2049 selected rows 5..7)\n", .{});
+    }
+
+    // Part B: Full 4-layer model `verifyLinearChain(m=8)` vs 8x sequential `M=1` `runForwardStep`
+    // at kv_pos=8194 with historical pool zeroed (blocks 0..511 = +1.0, 512..2047 = 0.0, tail = +32.0)
+    // so block 2048 completed at row 1 enters top-512 for rows 1..7 (and NOT row 0):
+    //   1. 0-ULP bit-equal logits across all 8 rows vs 8x sequential M=1 decode.
+    //   2. Causal sensitivity: zeroing `qsa_k_raw_tails[0]` leaves row 0 logits 0-ULP unchanged while
+    //      changing rows 1..7 logits (proving `DecodePartsBatched` genuinely read completed block 2048).
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const cfg_json = try buildOq4eMtpPack(alloc, io, tmp.dir);
+        defer alloc.free(cfg_json);
+        const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+        defer alloc.free(dir_path);
+
+        const cfg = try qwen4.config.parseConfigJson(alloc, cfg_json);
+        var refusal: qwen4.model_weights.Refusal = .{};
+        var exec = try qwen4.metal_executor.MetalExecutor.initWithSuppressMask(
+            alloc,
+            dir_path,
+            cfg,
+            .oq4e,
+            8400,
+            2048,
+            2,
+            0,
+            null,
+            null,
+            null,
+            &refusal,
+        );
+        defer exec.deinit();
+
+        const KV_POS: usize = 8194;
+        const prompt_buf = try alloc.alloc(u32, KV_POS);
+        defer alloc.free(prompt_buf);
+        for (prompt_buf, 0..) |*t, i| t.* = @intCast((i * 19 + 13) % VOCAB);
+
+        const ple_nh = try qwen4.ple_hash.NgramHash.init(
+            cfg.vocab_size,
+            cfg.ple.ngram_size,
+            cfg.ple.heads_per_ngram,
+            cfg.ple.ngram_vocab_size_base,
+            cfg.ple.divisible_by,
+            cfg.ple.seed,
+            0,
+            cfg.ngram_eos,
+        );
+        var tel: qwen4.call_telemetry.CallTelemetry = .{};
+        for ([_]u32{ 0, 1 }) |slot| {
+            var pos: usize = 0;
+            while (pos < KV_POS) {
+                const take = @min(@as(usize, 2048), KV_POS - pos);
+                _ = try exec.runForwardStep(slot, prompt_buf[pos .. pos + take], .prefill, pos + take == KV_POS, &ple_nh, &tel);
+                pos += take;
+            }
+            try std.testing.expectEqual(@as(u32, KV_POS), exec.slot_states[slot].kv_pos);
+            try std.testing.expectEqual(@as(u32, 2048), exec.slot_states[slot].qsa_nb_cached[0]);
+            try std.testing.expectEqual(@as(u32, 2), exec.slot_states[slot].qsa_k_tail_lens[0]);
+        }
+
+        // Shape the historical QSA key pool identically on both slots: blocks 0..511 = +0.5,
+        // blocks 512..2047 = 0.0, and tail = +32.0 so block 2048 completed by row 1 beats blocks
+        // 0..511 and enters top-512 on rows 1..7 (and is invisible to row 0).
+        for ([_]u32{ 0, 1 }) |slot| {
+            const pool_u16 = exec.slot_states[slot].qsa_k_pools[0].hostSlice(u16).?;
+            @memset(pool_u16[0 .. 512 * 128], qs.f32ToBf16(0.5));
+            @memset(pool_u16[512 * 128 .. 2048 * 128], qs.f32ToBf16(0.0));
+            const tail_u16 = exec.slot_states[slot].qsa_k_raw_tails[0].hostSlice(u16).?;
+            @memset(tail_u16[0 .. 2 * 128], qs.f32ToBf16(32.0));
+        }
+
+        const seq = [_]u32{ 90, 91, 92, 93, 94, 95, 96, 97 };
+        _ = try exec.verifyLinearChain(0, seq[0], seq[1..8], &ple_nh, &tel);
+        const ver_sl_a = exec.slot_states[0].logits_f32.hostSlice(f32).?;
+        var ver_logits_a: [8][VOCAB]f32 = undefined;
+        for (0..8) |ri| @memcpy(&ver_logits_a[ri], ver_sl_a[ri * VOCAB .. (ri + 1) * VOCAB]);
+
+        for (0..8) |ri| {
+            _ = try exec.runForwardStep(1, &.{seq[ri]}, .decode_batch, true, &ple_nh, &tel);
+            const pl = exec.slot_states[1].logits_f32.hostSlice(f32).?[0..VOCAB];
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(pl), std.mem.sliceAsBytes(&ver_logits_a[ri]));
+        }
+
+        // Causal sensitivity check: zero `qsa_k_raw_tails[0]` on slot 0 (still at kv_pos=8194) so
+        // block 2048's indexer score drops below blocks 0..511; row 0 MUST stay 0-ULP identical,
+        // while later rows (1..7) MUST change because block 2048 left their top-512.
+        const tail0_u16 = exec.slot_states[0].qsa_k_raw_tails[0].hostSlice(u16).?;
+        @memset(tail0_u16[0 .. 2 * 128], qs.f32ToBf16(0.0));
+        _ = try exec.verifyLinearChain(0, seq[0], seq[1..8], &ple_nh, &tel);
+        const ver_sl_b = exec.slot_states[0].logits_f32.hostSlice(f32).?;
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&ver_logits_a[0]), std.mem.sliceAsBytes(ver_sl_b[0..VOCAB]));
+        var later_changed = false;
+        for (1..8) |ri| {
+            if (!std.mem.eql(u8, std.mem.sliceAsBytes(&ver_logits_a[ri]), std.mem.sliceAsBytes(ver_sl_b[ri * VOCAB .. (ri + 1) * VOCAB]))) {
+                later_changed = true;
+                break;
+            }
+        }
+        try std.testing.expect(later_changed);
+        std.debug.print("[oq4e-114] Part B PASS: 4-layer verifyLinearChain(m=8) 0-ULP vs 8x M=1 with completed block 2048 selected (row 0 invariant, rows 1..7 causally sensitive)\n", .{});
+    }
 }
 
 test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cursors, and sliced idx_k 0-ULP" {
