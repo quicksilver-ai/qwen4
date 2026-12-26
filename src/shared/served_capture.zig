@@ -450,6 +450,14 @@ const SyntheticVariant = struct {
     kv_positions: []const u32,
 };
 
+fn trunkFormatForVariant(v: SyntheticVariant) config.TrunkFormat {
+    return switch (v.active_route) {
+        .hint8 => .hint8,
+        .oq4e => if (v.expert_kind == .bf16) .bf16 else .oq4e,
+        .rdna_gguf => .rdna_gguf,
+    };
+}
+
 fn buildSyntheticWeights(
     allocator: Allocator,
     arena: *qs.Arena,
@@ -1011,8 +1019,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .ms = &.{ 1, 64 },
             .kv_positions = &.{0},
         },
-        // Pure HINT8 served route (F32 GDN SSM state + joined QKVZ/AB/QKVI + Small-M Decode & Coop MoE):
-        // captures `qwen4_hint8_moe_decode_s1/s2` at M=1..16, `qwen4_gdn_stock_f32` (`M=16, 32, 62`) & F32-state WY prefill (`M=64`).
+        // Pure HINT8 served route (BF16 GDN SSM state via `gdnStateF32ForTrunk(.hint8)` + joined QKVZ/AB/QKVI + Small-M Decode & Coop MoE):
+        // captures `qwen4_hint8_moe_decode_s1/s2` at M=1..16 alongside BF16 GDN decode/small-prefill/WY paths.
         .{
             .active_route = .hint8,
             .expert_kind = .hint8,
@@ -1091,7 +1099,13 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             if (v.active_route != fr) continue;
         }
         var cfg = makeConfig(v.ple_k4);
-        cfg.gdn_state_f32 = (v.expert_kind != .hint4l);
+        cfg.gdn_state_f32 = config.gdnStateF32ForTrunk(trunkFormatForVariant(v));
+        cfg.hint8.expert_format = switch (v.expert_kind) {
+            .hint4l => .hint4l_g16,
+            .hint8 => .hint8,
+            .q4_g64, .bf16 => .unspecified,
+        };
+        cfg.hint8.is_hint4l_experts = (v.expert_kind == .hint4l);
         const ple_nh = try ple_hash.NgramHash.init(
             cfg.vocab_size,
             cfg.ple.ngram_size,
@@ -2584,7 +2598,7 @@ test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under
     // Match served HINT8+DFlash2 BF16 GDN state so `M=1` uses `use_gdn_1disp` and `M=13..16`
     // uses `use_gdn_small_pre` with zero GDN fallback; below we also sweep ALL `M=1..16` on
     // full-attention layers so every integer `1 <= M <= 16` is proven zero-fallback through MoE.
-    cfg.gdn_state_f32 = false;
+    cfg.gdn_state_f32 = config.gdnStateF32ForTrunk(.hint8);
     const ple_nh = try ple_hash.NgramHash.init(
         cfg.vocab_size,
         cfg.ple.ngram_size,
