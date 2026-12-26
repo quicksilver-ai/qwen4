@@ -28,6 +28,7 @@ const qs = @import("quicksilver");
 
 const config = @import("config.zig");
 const route = @import("route.zig");
+const fallback_guard = @import("shared/fallback_guard.zig");
 const gguf = @import("shared/gguf_weights.zig");
 const pack_fs = @import("shared/pack_fs.zig");
 const rdna_plan = @import("routes/rdna/plan.zig");
@@ -1066,6 +1067,12 @@ pub const RdnaExecutor = struct {
         const slots = try allocator.alloc(SlotState, conc);
         errdefer allocator.free(slots);
         initSlotStates(plan, slots);
+
+        var audit_buf: [256]u8 = undefined;
+        std.debug.print(
+            "{s}\n",
+            .{formatRouteAuditLine(&audit_buf, active_route, resolved_chunk, lm_head_t, fallback_guard.fallbackDebugMode())},
+        );
 
         return .{
             .allocator = allocator,
@@ -3351,4 +3358,34 @@ test "rdna_executor: X4 recording encoder proves real prefill c=3, PLE c=12 micr
         try std.testing.expectEqual(@as(usize, @intCast(mp.scratch_ba_off + 4 * 64 * 4)), cb_recs[1].buf_slots[3].?.off);
         try std.testing.expectEqual(@as(usize, @intCast(fx.slots[4].gdn_state_base_offset)), cb_recs[1].buf_slots[8].?.off);
     }
+}
+
+/// Format the single-line `qwen4[route_audit]` startup record matching `MetalExecutor.init`
+/// (`src/metal_executor.zig:1644`), always reporting `rt_jit=0` (AOT HSACO only).
+pub fn formatRouteAuditLine(
+    buf: []u8,
+    active_route: route.ActiveRoute,
+    prefill_chunk: u32,
+    lm_head_type: gguf.GgmlType,
+    fallback_mode: fallback_guard.FallbackDebugMode,
+) []const u8 {
+    return std.fmt.bufPrint(
+        buf,
+        "qwen4[route_audit]: route={s} prefill_chunk={d} prefill_router=bf16 trunk_moe=rdna_gguf mtp_moe=off dflash2=off lm_head={s} q2_lm_head=off fallback_debug={s} rt_jit=0",
+        .{
+            @tagName(active_route),
+            prefill_chunk,
+            @tagName(lm_head_type),
+            @tagName(fallback_mode),
+        },
+    ) catch "qwen4[route_audit]: route=rdna_gguf rt_jit=0";
+}
+
+test "rdna_executor: formatRouteAuditLine matches Metal route_audit contract with rt_jit=0" {
+    var buf: [256]u8 = undefined;
+    const line = formatRouteAuditLine(&buf, .rdna_gguf, 512, .q4_0, .off);
+    try std.testing.expectEqualStrings(
+        "qwen4[route_audit]: route=rdna_gguf prefill_chunk=512 prefill_router=bf16 trunk_moe=rdna_gguf mtp_moe=off dflash2=off lm_head=q4_0 q2_lm_head=off fallback_debug=off rt_jit=0",
+        line,
+    );
 }
