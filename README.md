@@ -94,7 +94,7 @@ AMD gives each GPU chip a code name, for example `gfx1151`. The build script and
 | GPU | Chip | GPU memory | What was tested |
 | --- | --- | --- | --- |
 | AMD Strix Halo | `gfx1151` (RDNA 3.5) | Unified memory, shared with the CPU | Serving of the Qwen4-35B-A3B `UD-Q4_K_M` GGUF (see [Model files](#model-files)) with `qsrv`. Greedy output was the same on repeated runs. The [GPU test](#run-the-amd-gpu-test) passes. |
-| AMD Radeon AI PRO R9700 | `gfx1201` (RDNA 4) | Discrete GPU memory (VRAM) | The [GPU test](#run-the-amd-gpu-test) passes. Serving was not tested. The Quicksilver commit that this repository pins lacks a fix for this chip ([quicksilver#1790](https://github.com/quicksilver-ai/quicksilver/pull/1790)). Do not serve on this chip with the current pin. |
+| AMD Radeon AI PRO R9700 | `gfx1201` (RDNA 4) | Discrete GPU memory (VRAM) | The [GPU test](#run-the-amd-gpu-test) passed with a kernel file built from a Quicksilver checkout that includes a fix for this chip ([quicksilver#1790](https://github.com/quicksilver-ai/quicksilver/pull/1790)). The Quicksilver commit that this repository pins does not include it. With a kernel file built from the pinned commit, the GPU test faults on this chip. Serving was not tested. Do not serve on this chip with the current pin. |
 
 The engine starts on `gfx1151` and on the `gfx12` chips. On every `gfx12` chip, it loads the `gfx1201` kernel file. If a `gfx12` chip cannot run that file, the engine refuses to open the model. On any other AMD chip, the engine opens in config-only mode (see [Run](#run)) and refuses every request. Only the two GPUs in the table were tested.
 
@@ -205,7 +205,7 @@ These engine options (`--engine-options`, one JSON object) apply to the `rdna_gg
 - `route`: the default `auto` selects `rdna_gguf` when the model folder holds `.gguf` files. To pin the route, give `{"route":"rdna_gguf"}`. The engine refuses `hint8` and `oq4e` for a GGUF model folder.
 - `draft_model`: the folder of an optional DFlash2 draft model (see [Unified `quickdraft` Speculative Drafting](#unified-quickdraft-speculative-drafting--branching-tree-verification)). This folder holds `config.json` and `model.safetensors`. Give an absolute path or a path relative to the model folder. An empty string turns drafting off. With drafting on, the `qwen4[route_audit]:` line shows `dflash2=dflash2_q8_0`. The test results in [Tested GPUs](#tested-gpus) do not include drafting.
 - `prefill_chunk`: this route reads the prompt in chunks of 512 tokens or fewer. The engine uses 512 in place of a larger value.
-- `prefill_router` does not apply to this route. The engine ignores it. The start line shows `router=bf16`.
+- `prefill_router` does not apply to this route. The engine ignores it. The start line contains `router=bf16`.
 
 This example pins the route and turns on drafting:
 
