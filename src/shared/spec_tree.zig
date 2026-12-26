@@ -253,23 +253,6 @@ pub const SpecTree = struct {
         }
     }
 
-    /// Fills `[W, kv_pos + W]` BF16 additive mask (`0.0` visible, `-inf` `0xFF80` masked)
-    /// for dense branching-tree SDPA (matches `plugins/plugins/qwen4_hint8/src/mtp.zig:2140-2172`).
-    pub fn fillDenseSdpaTreeMaskBf16(self: *const SpecTree, out_u16: []u16, kv_pos: u32) void {
-        const wu: usize = self.len;
-        const p0: usize = kv_pos;
-        const kv_tot: usize = p0 + wu;
-        std.debug.assert(out_u16.len >= wu * kv_tot);
-        const neg_inf_bf16: u16 = 0xFF80;
-        for (0..wu) |r| {
-            const row = out_u16[r * kv_tot .. (r + 1) * kv_tot];
-            @memset(row[0..p0], 0);
-            for (0..wu) |c| {
-                row[p0 + c] = if (self.isAncestor(@intCast(r), @intCast(c))) 0 else neg_inf_bf16;
-            }
-        }
-    }
-
     /// Converts a `quickdraft.TreeDraft` into `SpecTree` for Qwen4 GPU table packing
     /// (`GDN`, `PLE`, `QSA`, dense `SDPA`).
     pub fn fromQuickDraftTree(qd: *const quickdraft.TreeDraft) TreeError!SpecTree {
@@ -379,7 +362,7 @@ pub fn expandBestFirstTree(
         (SpecTree.fromLinearChain(anchor_token, &.{}) catch unreachable);
 }
 
-test "spec_tree: branching tree anc_masks, GDN tree_table, PLE taps, QSA extra tables, and dense SDPA mask" {
+test "spec_tree: branching tree anc_masks, GDN tree_table, PLE taps, and QSA extra tables" {
     const testing = std.testing;
     // Exact reference branching tree from `plugins/plugins/qwen4_hint8/src/gpu_tests.zig:5205`
     const toks = [_]u32{ 10, 11, 12, 13, 14, 15, 16, 17 };
@@ -414,12 +397,6 @@ test "spec_tree: branching tree anc_masks, GDN tree_table, PLE taps, QSA extra t
     try testing.expectEqual(@as(i32, 1), vflags[7]);
     // Node 7 block 0 uses [tail0, tail1, node0, node2] -> [0, 1, 2+0, 2+2] = [0, 1, 2, 4]
     try testing.expectEqualSlices(i32, &.{ 0, 1, 2, 4 }, gids[7 * 4 .. 8 * 4]);
-
-    // Dense SDPA mask (`kv_pos=2`, `kv_tot=10`): row 7 visible at [0,1] (hist) and [2+0, 2+2, 2+5, 2+7] = [2,4,7,9]
-    var mask: [8 * 10]u16 = @splat(0);
-    t.fillDenseSdpaTreeMaskBf16(&mask, 2);
-    const r7 = mask[7 * 10 .. 8 * 10];
-    try testing.expectEqualSlices(u16, &.{ 0, 0, 0, 0xFF80, 0, 0xFF80, 0xFF80, 0, 0xFF80, 0 }, r7);
 }
 
 test "spec_tree: expandBestFirstTree EV early pruning respects min_nodes and exact min_gain cutoff" {

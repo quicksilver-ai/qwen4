@@ -58,21 +58,21 @@ test "spec_tree: branching DFlash2 tree causal mask, verifyGreedy, and fail-clos
 }
 
 test "ple_storage: single-owner PleMode policy and exact speculative snapshot/restore" {
-    try testing.expectEqual(@as(?ple_storage.PleMode, .cached), ple_storage.PleMode.parse("cached"));
-    try testing.expectEqual(@as(?ple_storage.PleMode, .resident), ple_storage.PleMode.parse("resident"));
-    try testing.expectEqual(@as(?ple_storage.PleMode, null), ple_storage.PleMode.parse("auto"));
-    try testing.expectEqual(@as(?ple_storage.PleMode, null), ple_storage.PleMode.parse("mmap"));
-    try testing.expectEqual(@as(?ple_storage.PleMode, null), ple_storage.PleMode.parse("ssd_mmap"));
-    try testing.expectEqual(@as(?ple_storage.PleMode, null), ple_storage.PleMode.parse("CACHED"));
+    const Option = ple_storage.PleModeOption;
+    try testing.expectEqual(@as(?Option, .cached), Option.parse("cached"));
+    try testing.expectEqual(@as(?Option, .resident), Option.parse("resident"));
+    try testing.expectEqual(@as(?Option, .auto), Option.parse("auto"));
+    try testing.expectEqual(@as(?Option, null), Option.parse("mmap"));
+    try testing.expectEqual(@as(?Option, null), Option.parse("CACHED"));
 
-    // Defaults: .cached on hint8, .resident on oq4e & rdna_gguf; explicit cached refused on rdna_gguf.
-    try testing.expectEqual(ple_storage.PleMode.cached, try ple_storage.resolvePleMode(null, .hint8));
-    try testing.expectEqual(ple_storage.PleMode.resident, try ple_storage.resolvePleMode(null, .oq4e));
-    try testing.expectEqual(ple_storage.PleMode.resident, try ple_storage.resolvePleMode(null, .rdna_gguf));
-    try testing.expectEqual(ple_storage.PleMode.resident, try ple_storage.resolvePleMode(.resident, .hint8));
-    try testing.expectEqual(ple_storage.PleMode.cached, try ple_storage.resolvePleMode(.cached, .oq4e));
-    try testing.expectEqual(ple_storage.PleMode.resident, try ple_storage.resolvePleMode(.resident, .rdna_gguf));
-    try testing.expectError(error.UnsupportedPleModeForRoute, ple_storage.resolvePleMode(.cached, .rdna_gguf));
+    // rdna_gguf always loads the table; the other routes keep the option.
+    for ([_]Option{ .auto, .resident, .cached }) |option| {
+        try testing.expectEqual(option, try ple_storage.pleModeForRoute(option, .hint8));
+        try testing.expectEqual(option, try ple_storage.pleModeForRoute(option, .oq4e));
+    }
+    try testing.expectEqual(Option.resident, try ple_storage.pleModeForRoute(.auto, .rdna_gguf));
+    try testing.expectEqual(Option.resident, try ple_storage.pleModeForRoute(.resident, .rdna_gguf));
+    try testing.expectError(error.UnsupportedPleModeForRoute, ple_storage.pleModeForRoute(.cached, .rdna_gguf));
 
     // Exact speculative history snapshot & restore
     var tracker = ple_storage.PleHistoryTracker.init(4, 151645);
@@ -385,7 +385,7 @@ test "ple_storage: PleDiskTable fails closed on truncated shard, closed fd, and 
     const total_rows: usize = @intCast(nh.total_rows);
     const dim: usize = 128;
 
-    // 1. Header declares `total_rows` BF16 rows, but payload is truncated to 16 bytes -> MUST return PleDiskReadFailed!
+    // 1. The shard shrinks to 16 payload bytes after it was opened -> MUST return PleDiskReadFailed!
     {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -402,7 +402,8 @@ test "ple_storage: PleDiskTable fails closed on truncated shard, closed fd, and 
         std.mem.writeInt(u64, &len_le, hdr.len, .little);
         try file_bytes.appendSlice(a, &len_le);
         try file_bytes.appendSlice(a, hdr);
-        try file_bytes.appendNTimes(a, 0xAB, 16); // deliberately truncated!
+        const payload_start = file_bytes.items.len;
+        try file_bytes.appendNTimes(a, 0xAB, raw_bytes);
         try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = file_bytes.items });
 
         const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
@@ -412,6 +413,7 @@ test "ple_storage: PleDiskTable fails closed on truncated shard, closed fd, and 
 
         const pd = try ple_storage.PleDiskTable.create(a, &idx, "model.layers.1", 4);
         defer pd.destroy();
+        try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = file_bytes.items[0 .. payload_start + 16] });
 
         const out = try a.alloc(u16, 4 * nh.n_heads * dim);
         defer a.free(out);

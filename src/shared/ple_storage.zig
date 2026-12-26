@@ -5,7 +5,8 @@
 //! partial-accept rewind state (`PleHistoryTracker`).
 //!
 //! Design (`quicksilver-ai/qwen4#53`):
-//! - Default when `ple_mode` is omitted: `.cached` on `.hint8`, `.resident` on `.oq4e` / `.rdna_gguf`.
+//! - Default `ple_mode` is `auto`: `resident` if the whole load plan with the table fits the memory
+//!   budget (or the device's limit if there is no budget), otherwise `cached`.
 //! - `.cached` leaves the PLE table out of wired GPU memory (0 bytes in `weights_arena` / `ple_arena`),
 //!   fronts `PleFileStore` reads with a fixed-at-load sharded CLOCK cache of decoded BF16 rows
 //!   (default `ple_cache_mb = 256`, capped to table size, `0` = no in-process cache), and falls back
@@ -38,21 +39,28 @@ pub const PleCacheStats = struct {
     capacity: usize = 0,
 };
 
+/// Where the PLE table of an opened model lives.
 pub const PleMode = enum(u8) {
     cached,
     resident,
 
-    pub fn parse(raw: []const u8) ?PleMode {
-        if (std.mem.eql(u8, raw, "cached")) return .cached;
-        if (std.mem.eql(u8, raw, "resident")) return .resident;
-        return null;
+    pub fn name(self: PleMode) []const u8 {
+        return @tagName(self);
+    }
+};
+
+/// The `ple_mode` engine option. `planOpen` turns `auto` into a `PleMode` with `autoPleMode`.
+pub const PleModeOption = enum(u8) {
+    auto,
+    resident,
+    cached,
+
+    pub fn parse(raw: []const u8) ?PleModeOption {
+        return std.meta.stringToEnum(PleModeOption, raw);
     }
 
-    pub fn name(self: PleMode) []const u8 {
-        return switch (self) {
-            .cached => "cached",
-            .resident => "resident",
-        };
+    pub fn name(self: PleModeOption) []const u8 {
+        return @tagName(self);
     }
 };
 
@@ -60,20 +68,57 @@ pub const ResolveModeError = error{
     UnsupportedPleModeForRoute,
 };
 
-/// Single owner for PLE mode resolution across `planOpen`, `open`, and `Engine`:
-/// - `hint8`: default `.cached`; explicit `"cached"` / `"resident"` both supported.
-/// - `oq4e`: default `.resident`; explicit `"cached"` / `"resident"` both supported.
-/// - `rdna_gguf`: default `.resident`; explicit `"cached"` refused fail-closed until RDNA implements it.
-pub fn resolvePleMode(requested: ?PleMode, active_route: route.ActiveRoute) ResolveModeError!PleMode {
-    return switch (active_route) {
-        .hint8 => requested orelse .cached,
-        .oq4e => requested orelse .resident,
-        .rdna_gguf => switch (requested orelse .resident) {
-            .resident => .resident,
-            .cached => error.UnsupportedPleModeForRoute,
-        },
-    };
+/// `rdna_gguf` always loads the table, so there `auto` means `resident`, and `cached` is refused.
+pub fn pleModeForRoute(requested: PleModeOption, active_route: route.ActiveRoute) ResolveModeError!PleModeOption {
+    if (active_route != .rdna_gguf) return requested;
+    return if (requested == .cached) error.UnsupportedPleModeForRoute else .resident;
 }
+
+/// The memory that `auto` may fill: the server's budget, or else the limit of the device.
+pub const MemoryLimit = struct {
+    /// 0 if no limit is known.
+    bytes: u64,
+    source: enum { memory_budget, device },
+
+    pub fn of(memory_budget_bytes: u64, device_limit_bytes: u64) MemoryLimit {
+        if (memory_budget_bytes > 0) return .{ .bytes = memory_budget_bytes, .source = .memory_budget };
+        return .{ .bytes = device_limit_bytes, .source = .device };
+    }
+};
+
+/// The `auto` rule: `resident` if the whole load plan with the table fits the limit.
+pub fn autoPleMode(resident_plan_bytes: u64, limit: MemoryLimit) PleMode {
+    return if (limit.bytes == 0 or resident_plan_bytes <= limit.bytes) .resident else .cached;
+}
+
+/// How `planOpen` came to the PLE mode, for the log at open.
+pub const PleChoice = struct {
+    mode: PleMode,
+    table_bytes: u64,
+    /// Bytes of the chosen load plan.
+    plan_bytes: u64,
+    /// Null if the option or the route set the mode.
+    auto: ?struct { resident_plan_bytes: u64, limit: MemoryLimit } = null,
+
+    pub fn format(self: PleChoice, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("ple_mode={s} table={d:.2} GiB plan={d:.2} GiB", .{ self.mode.name(), gib(self.table_bytes), gib(self.plan_bytes) });
+        const auto = self.auto orelse return w.writeAll(" (not auto)");
+        if (auto.limit.bytes == 0) return w.writeAll(" (auto: no memory limit is known)");
+        try w.print(" (auto: the plan with the table in memory needs {d:.2} GiB, {s} the {s} of {d:.2} GiB)", .{
+            gib(auto.resident_plan_bytes),
+            if (self.mode == .resident) "within" else "more than",
+            switch (auto.limit.source) {
+                .memory_budget => "memory budget",
+                .device => "device memory limit",
+            },
+            gib(auto.limit.bytes),
+        });
+    }
+
+    fn gib(bytes: u64) f64 {
+        return @as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0 * 1024.0);
+    }
+};
 
 pub const PleReadError = error{
     PleDiskReadFailed,

@@ -23,8 +23,7 @@ const HINT8_CFG =
     \\  "moe_intermediate_size": 512,
     \\  "shared_expert_intermediate_size": 512,
     \\  "ple": { "ngram_size": 4, "heads_per_ngram": 8, "ngram_vocab_size_base": 65536, "divisible_by": 256, "seed": 42 },
-    \\  "hint8_quant": { "block_size": 256, "hadamard": 256, "format": "hint8-rf" },
-    \\  "hint4l_quant": { "format": "hint4l-g16-b256f", "emit_as_hint8": false }
+    \\  "hint4l_quant": { "expert_format": "hint4l-g16", "trunk_format": "hint8", "block_size": 256, "hadamard": 256 }
     \\}
 ;
 

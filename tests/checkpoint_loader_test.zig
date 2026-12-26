@@ -14,12 +14,7 @@ fn writeSyntheticShard(dir: std.Io.Dir, io: std.Io, name: []const u8, json_hdr: 
     std.mem.writeInt(u64, &hdr_len_bytes, json_hdr.len, .little);
     try f.writeStreamingAll(io, &hdr_len_bytes);
     try f.writeStreamingAll(io, json_hdr);
-    if (payload_bytes > 0) {
-        const zeros = try testing.allocator.alloc(u8, payload_bytes);
-        defer testing.allocator.free(zeros);
-        @memset(zeros, 0);
-        try f.writeStreamingAll(io, zeros);
-    }
+    try f.setLength(io, 8 + json_hdr.len + payload_bytes);
 }
 
 test "checkpoint_loader: multi-shard index, vision skip, PLE/MTP detection, and hint8 vs oq4e validation" {
@@ -52,8 +47,8 @@ test "checkpoint_loader: multi-shard index, vision skip, PLE/MTP detection, and 
         \\}}
     ;
 
-    try writeSyntheticShard(tmp.dir, io, "model-00001-of-00002.safetensors", shard0_hdr, 0);
-    try writeSyntheticShard(tmp.dir, io, "model-00002-of-00002.safetensors", shard1_hdr, 0);
+    try writeSyntheticShard(tmp.dir, io, "model-00001-of-00002.safetensors", shard0_hdr, 8520192);
+    try writeSyntheticShard(tmp.dir, io, "model-00002-of-00002.safetensors", shard1_hdr, 19141376);
     try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = index_json });
 
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
@@ -120,22 +115,70 @@ test "model_weights: maybeOverridePleHash allows absent keys and fails closed on
         qwen4.model_weights.maybeOverridePleHash(&idx_bad_dt, "model.layers.2", &nh, null),
     );
 
-    // 2. Truncated shard payload for I64 override must return PleHashReadFailed
+    // 2. A shard that is cut after it was indexed must return PleHashReadFailed
     var tmp_trunc = testing.tmpDir(.{});
     defer tmp_trunc.cleanup();
     const trunc_hdr =
         \\{"model.layers.2.ple.ple_embedding.layer_multipliers":{"dtype":"I64","shape":[3],"data_offsets":[0,24]}}
     ;
-    try writeSyntheticShard(tmp_trunc.dir, io, "model.safetensors", trunc_hdr, 4);
+    try writeSyntheticShard(tmp_trunc.dir, io, "model.safetensors", trunc_hdr, 24);
     const trunc_dir = try tmp_trunc.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(trunc_dir);
 
     var idx_trunc = try loader.indexCheckpointDir(testing.allocator, trunc_dir);
     defer idx_trunc.deinit();
+    try writeSyntheticShard(tmp_trunc.dir, io, "model.safetensors", trunc_hdr, 4);
     try testing.expectError(
         error.PleHashReadFailed,
         qwen4.model_weights.maybeOverridePleHash(&idx_trunc, "model.layers.2", &nh, null),
     );
+}
+
+test "model_weights (#44): PLE hash values from the pack that divide by zero or point outside the table are refused" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const mw = qwen4.model_weights;
+    const hdr =
+        \\{"model.layers.2.ple.ple_embedding.ngram_heads_offsets":{"dtype":"I64","shape":[8],"data_offsets":[0,64]},
+        \\"model.layers.2.ple.ple_embedding.ngram_heads_vocab_sizes":{"dtype":"I64","shape":[8],"data_offsets":[64,128]}}
+    ;
+    const max = std.math.maxInt(i64);
+    const cases = [_]struct { offset: i64, size: i64, ok: bool }{
+        .{ .offset = 0, .size = 1, .ok = true },
+        .{ .offset = 5000, .size = 1009, .ok = true },
+        .{ .offset = 0, .size = 0, .ok = false },
+        .{ .offset = 0, .size = -7, .ok = false },
+        .{ .offset = -1, .size = 1009, .ok = false },
+        .{ .offset = max, .size = 1, .ok = false },
+    };
+    for (cases) |c| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var values: [16]i64 = @splat(1);
+        values[3] = c.offset; // head 3
+        values[8 + 3] = c.size;
+        var file: std.ArrayList(u8) = .empty;
+        defer file.deinit(testing.allocator);
+        try file.appendSlice(testing.allocator, std.mem.asBytes(&std.mem.nativeToLittle(u64, hdr.len)));
+        try file.appendSlice(testing.allocator, hdr);
+        try file.appendSlice(testing.allocator, std.mem.sliceAsBytes(&values));
+        try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = file.items });
+        const dir = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+        defer testing.allocator.free(dir);
+        var idx = try loader.indexCheckpointDir(testing.allocator, dir);
+        defer idx.deinit();
+
+        var nh = try qwen4.ple_hash.NgramHash.init(248320, 3, 4, 1000, 512, 42, 0, 151645);
+        errdefer std.debug.print("offset {d}, size {d}\n", .{ c.offset, c.size });
+        const result = mw.maybeOverridePleHash(&idx, "model.layers.2", &nh, null);
+        if (c.ok) try result else try testing.expectError(error.InvalidPleHashOverride, result);
+    }
+
+    // The last row of the last head must be inside the table.
+    const nh = try qwen4.ple_hash.NgramHash.init(248320, 3, 4, 1000, 512, 42, 0, 151645);
+    const last = nh.n_heads - 1;
+    const rows: u64 = @intCast(nh.offsets[last] + nh.vocab[last]);
+    try mw.requirePleHashInTable(&nh, rows * 72, 72, null);
+    try testing.expectError(error.InvalidPleHashOverride, mw.requirePleHashInTable(&nh, rows * 72 - 1, 72, null));
 }
 
 test "model_weights: pack-driven quant reader loads Q4/Q6/Q8 affine formats and fails closed on mismatch or unsupported bits" {
@@ -197,7 +240,7 @@ test "model_weights: pack-driven quant reader loads Q4/Q6/Q8 affine formats and 
     ;
 
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
-    try writeSyntheticShard(tmp.dir, io, "model.safetensors", shard_hdr, 0);
+    try writeSyntheticShard(tmp.dir, io, "model.safetensors", shard_hdr, 662528);
 
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
