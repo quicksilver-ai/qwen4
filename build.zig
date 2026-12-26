@@ -566,6 +566,7 @@ pub fn build(b: *std.Build) void {
     const run_gpu = b.addRunArtifact(gpu_parity_test);
     run_gpu.setCwd(b.path("."));
     gpu_step.dependOn(&run_gpu.step);
+    b.step("gpu-model-parity", "Run the qwen4_model GPU parity suite").dependOn(&run_gpu.step);
 
     // Stock's bits for the oQ4e decode steps (invented weights, no checkpoint).
     const oq4e_decode_test = b.addTest(.{
@@ -604,6 +605,7 @@ pub fn build(b: *std.Build) void {
     gpu_step.dependOn(&run_oq4e_gdn_attn_lm.step);
 
     const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
+    b.step("gpu-model-compile", "Build gpu-model-parity without running it").dependOn(&b.addInstallArtifact(gpu_parity_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(gpu_parity_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_decode_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_gdn_attn_lm_test, .{}).step);
