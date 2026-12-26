@@ -845,3 +845,536 @@ test "qwen4 #144 GPU E2E: oQ4e MTP with Q2 coarse LM-head + zero-copy dense KV (
     const rt_after = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec.ctx.dev.runtimeCompileCount() else 0;
     try testing.expectEqual(rt_before, rt_after);
 }
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+fn noopHostLog(_: ?*anyopaque, _: *const qwen4.vtable.LogMsg) callconv(.c) void {}
+fn noopHostWake(_: ?*anyopaque) callconv(.c) void {}
+
+fn fillDetBf16(dst: []u16, seed: u64, scale: f32) void {
+    var rng = std.Random.DefaultPrng.init(seed);
+    const r = rng.random();
+    for (dst) |*e| e.* = qs.f32ToBf16((r.float(f32) - 0.5) * 2.0 * scale);
+}
+
+test "qwen4 #144 Part 2 GPU parity: single-sync commitAndDraftNextMtp vs unfused commit+draft (0/partial/full accept, dense & sparse, negative safety)" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const VOCAB: usize = 1024;
+    const PLE_BASE = 61;
+    var ple_nh = try qwen4.ple_hash.NgramHash.init(VOCAB, 3, 8, PLE_BASE, 512, (qwen4.ple_hash.PleConfig{}).seed, 0, 248044);
+
+    const cfg_json = try buildOq4eMtpPack1024(testing.allocator, io, tmp.dir);
+    defer testing.allocator.free(cfg_json);
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(model_dir);
+
+    const cfg = try qwen4.config.parseConfigJson(testing.allocator, cfg_json);
+    var exec = qwen4.metal_executor.MetalExecutor.init(
+        testing.allocator,
+        model_dir,
+        cfg,
+        .oq4e,
+        2112,
+        512,
+        2,
+        4 * 1024 * 1024 * 1024,
+        &ple_nh,
+        null,
+    ) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable, error.MetalNaxUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer exec.deinit();
+
+    const rt_before = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec.ctx.dev.runtimeCompileCount() else 0;
+    const kh: usize = @intCast(@max(cfg.hc_count, 1) * cfg.hidden_size);
+    const qsa_hd: usize = @max(cfg.qsa.head_dim, 128);
+    var tel: qwen4.call_telemetry.CallTelemetry = .{};
+
+    // ── Part A: Dense (<= 2048) full 4-subsystem `commitAndDraftNextMtp` (slot 0) vs
+    //    unfused `commitSpeculativeTree` + `draftStep` (slot 1) across 0-accept, partial-accept (2),
+    //    and full-accept (4) rounds! ──
+    {
+        var prompt: [24]u32 = undefined;
+        for (&prompt, 0..) |*t, i| t.* = @intCast((i * 41 + 9) % VOCAB);
+
+        exec.resetSlotState(0);
+        exec.resetSlotState(1);
+        _ = try exec.runForwardStep(0, &prompt, .prefill, true, &ple_nh, &tel);
+        _ = try exec.runForwardStep(1, &prompt, .prefill, true, &ple_nh, &tel);
+        const first_tok = argmaxF32Slice(@as([*]const f32, @ptrCast(@alignCast(exec.logitsRowPtr(0, 0).?)))[0..VOCAB]);
+        const first_tok_1 = argmaxF32Slice(@as([*]const f32, @ptrCast(@alignCast(exec.logitsRowPtr(1, 0).?)))[0..VOCAB]);
+        try testing.expectEqual(first_tok, first_tok_1);
+
+        // Round 0 initial draft on both slots so both start with identical `draft_k/v/kraw[0]`.
+        var d0: [4]u32 = @splat(0);
+        var d1: [4]u32 = @splat(0);
+        try testing.expectEqual(@as(u32, 4), try exec.draftStep(0, first_tok, 4, &d0));
+        try testing.expectEqual(@as(u32, 4), try exec.draftStep(1, first_tok, 4, &d1));
+        try testing.expectEqualSlices(u32, &d1, &d0);
+
+        var cur_root: u32 = first_tok;
+        const accept_schedule = [_]u32{ 0, 2, 4 };
+        for (accept_schedule, 0..) |forced_acc, r_idx| {
+            const tree0 = try qwen4.spec_tree.SpecTree.fromLinearChain(cur_root, &d0);
+            const tree1 = try qwen4.spec_tree.SpecTree.fromLinearChain(cur_root, &d1);
+            var argmax0: [5]u32 = @splat(0);
+            var argmax1: [5]u32 = @splat(0);
+            _ = try exec.verifySpeculativeTree(0, &tree0, &argmax0, &ple_nh, &tel);
+            _ = try exec.verifySpeculativeTree(1, &tree1, &argmax1, &ple_nh, &tel);
+            try testing.expectEqualSlices(u32, &argmax1, &argmax0);
+
+            const k_commit: u32 = forced_acc + 1;
+            var committed: [5]u32 = @splat(0);
+            committed[0] = cur_root;
+            for (0..forced_acc) |k| committed[1 + k] = d0[k];
+            const next_root: u32 = argmax0[forced_acc];
+
+            // Slot 0: SINGLE-SYNC fused `commitAndDraftNextMtp`!
+            const fused_before = exec.fused_commit_draft_rounds;
+            var next_d0: [4]u32 = @splat(0);
+            const n_fused = try exec.commitAndDraftNextMtp(
+                0,
+                forced_acc,
+                committed[0..k_commit],
+                null,
+                next_root,
+                4,
+                &next_d0,
+                &ple_nh,
+                &tel,
+            );
+            try testing.expectEqual(@as(u32, 4), n_fused);
+            try testing.expectEqual(fused_before + 1, exec.fused_commit_draft_rounds);
+            try testing.expectEqual(@as(u32, 1), exec.last_receipt.?.command_buffers);
+            try testing.expectEqual(@as(u32, 0), exec.last_receipt.?.host_sync_drains);
+
+            // Slot 1: UNFUSED 2-CB `commitSpeculativeTree` -> `draftStep`!
+            var path_buf: [5]u32 = .{ 0, 1, 2, 3, 4 };
+            try exec.commitSpeculativeTree(1, forced_acc, committed[0..k_commit], path_buf[0..k_commit], &ple_nh, &tel);
+            var next_d1: [4]u32 = @splat(0);
+            const n_unfused = try exec.draftStep(1, next_root, 4, &next_d1);
+            try testing.expectEqual(@as(u32, 4), n_unfused);
+
+            // Bit-exact drafted token IDs AND full MTP/slot state parity!
+            try testing.expectEqualSlices(u32, &next_d1, &next_d0);
+            try testing.expectEqual(exec.slot_states[1].kv_pos, exec.slot_states[0].kv_pos);
+            const ms0 = &exec.slot_states[0].mtp.?;
+            const ms1 = &exec.slot_states[1].mtp.?;
+            try testing.expectEqual(ms1.cursorState(), ms0.cursorState());
+            try testing.expect(ms0.draft_k0_valid);
+            try testing.expectEqual(exec.slot_states[0].kv_pos, ms0.draft_pos0);
+            try testing.expectEqualSlices(u16, ms1.last_stream.hostSlice(u16).?[0..kh], ms0.last_stream.hostSlice(u16).?[0..kh]);
+            try testing.expectEqualSlices(u16, ms1.draft_stream.hostSlice(u16).?[0..kh], ms0.draft_stream.hostSlice(u16).?[0..kh]);
+            try testing.expectEqualSlices(u16, ms1.draft_kraw.hostSlice(u16).?[0..qsa_hd], ms0.draft_kraw.hostSlice(u16).?[0..qsa_hd]);
+            for (0..2) |kv_h| {
+                const dk_off = kv_h * @as(usize, @intCast(ms0.draft_k.shape[2])) * 256;
+                try testing.expectEqualSlices(u16, ms1.draft_k.hostSlice(u16).?[dk_off .. dk_off + 256], ms0.draft_k.hostSlice(u16).?[dk_off .. dk_off + 256]);
+                try testing.expectEqualSlices(u16, ms1.draft_v.hostSlice(u16).?[dk_off .. dk_off + 256], ms0.draft_v.hostSlice(u16).?[dk_off .. dk_off + 256]);
+            }
+
+            d0 = next_d0;
+            d1 = next_d1;
+            cur_root = next_root;
+            _ = r_idx;
+        }
+
+        // Negative / safety check: `next_max_draft == 0` commits cleanly without drafting!
+        {
+            const tree0 = try qwen4.spec_tree.SpecTree.fromLinearChain(cur_root, &d0);
+            var argmax0: [5]u32 = @splat(0);
+            _ = try exec.verifySpeculativeTree(0, &tree0, &argmax0, &ple_nh, &tel);
+            const kv_before = exec.slot_states[0].kv_pos;
+            const live_before = exec.slot_states[0].mtp.?.head_seq_offset;
+            const fused_before = exec.fused_commit_draft_rounds;
+            var empty_d: [4]u32 = @splat(0xDEAD);
+            const c0 = [_]u32{cur_root};
+            const n0 = try exec.commitAndDraftNextMtp(0, 0, &c0, null, argmax0[0], 0, &empty_d, &ple_nh, &tel);
+            try testing.expectEqual(@as(u32, 0), n0);
+            try testing.expectEqual(fused_before, exec.fused_commit_draft_rounds);
+            try testing.expectEqual(kv_before + 1, exec.slot_states[0].kv_pos);
+            try testing.expectEqual(live_before + 1, exec.slot_states[0].mtp.?.head_seq_offset);
+            try testing.expect(!exec.slot_states[0].mtp.?.draft_k0_valid);
+        }
+    }
+
+    // ── Part B: Sparse (> 2051) MTP KV lengths — fused 1-CB `encodeMtpCommit` + barrier +
+    //    `encodeMtpDraftChain` (slot 0) vs unfused 2-CB `encodeMtpCommit` + `runMtpDraftStep` (slot 1)
+    //    across 0-accept, partial-accept (2), and full-accept (4) rounds! ──
+    {
+        const mtp_w = &exec.weights.mtp.?;
+        const live_init: u32 = 2051;
+        const nb_init: u32 = live_init / 4; // 512
+        const tail_init: u32 = live_init % 4; // 3
+        const st0 = &exec.slot_states[0].mtp.?;
+        const st1 = &exec.slot_states[1].mtp.?;
+        st0.reset();
+        st1.reset();
+
+        fillDetBf16(st0.k_cache.hostSlice(u16).?, 0x1442_0001, 0.2);
+        fillDetBf16(st0.v_cache.hostSlice(u16).?, 0x1442_0002, 0.2);
+        fillDetBf16(st0.qsa_k_pool.hostSlice(u16).?[0 .. nb_init * 128], 0x1442_0003, 0.25);
+        fillDetBf16(st0.qsa_k_raw_tail.hostSlice(u16).?[0 .. tail_init * 128], 0x1442_0004, 0.25);
+        fillDetBf16(st0.last_stream.hostSlice(u16).?[0..kh], 0x1442_0005, 0.25);
+        @memcpy(st1.k_cache.hostSlice(u16).?, st0.k_cache.hostSlice(u16).?);
+        @memcpy(st1.v_cache.hostSlice(u16).?, st0.v_cache.hostSlice(u16).?);
+        @memcpy(st1.qsa_k_pool.hostSlice(u16).?[0 .. nb_init * 128], st0.qsa_k_pool.hostSlice(u16).?[0 .. nb_init * 128]);
+        @memcpy(st1.qsa_k_raw_tail.hostSlice(u16).?[0 .. tail_init * 128], st0.qsa_k_raw_tail.hostSlice(u16).?[0 .. tail_init * 128]);
+        @memcpy(st1.last_stream.hostSlice(u16).?[0..kh], st0.last_stream.hostSlice(u16).?[0..kh]);
+
+        const init_cur: qwen4.spec_decode.MtpCursorState = .{
+            .qsa_nb_cached = nb_init,
+            .qsa_tail_len = tail_init,
+            .head_pos_base = 1,
+            .head_seq_offset = live_init,
+            .last_pos = live_init,
+            .has_last_stream = true,
+        };
+        st0.applyCursorState(init_cur);
+        st1.applyCursorState(init_cur);
+
+        var vh_arena = try exec.ctx.createArena(4 * 1024 * 1024);
+        defer vh_arena.deinit();
+        const verify_h = try vh_arena.allocTensor(&.{ 5, @intCast(kh) }, .bfloat16);
+
+        // Initial Round-0 sparse draft so both slots start with identical `draft_k/v/kraw[0]` at `2052`.
+        var cur_tok: u32 = 77;
+        var prev_d0: [4]u32 = @splat(0);
+        var prev_d1: [4]u32 = @splat(0);
+        try testing.expectEqual(@as(u32, 4), try qwen4.drafter_mtp.runMtpDraftStep(&exec.ctx, &exec.scratch_arena, &exec.weights, mtp_w, exec.cfg, exec.active_route, st0, exec.slot_states[0].logits_f32, cur_tok, 4, &prev_d0));
+        try testing.expectEqual(@as(u32, 4), try qwen4.drafter_mtp.runMtpDraftStep(&exec.ctx, &exec.scratch_arena, &exec.weights, mtp_w, exec.cfg, exec.active_route, st1, exec.slot_states[1].logits_f32, cur_tok, 4, &prev_d1));
+        try testing.expectEqualSlices(u32, &prev_d1, &prev_d0);
+
+        for ([_]u32{ 0, 2, 4 }, 0..) |acc, ri| {
+            fillDetBf16(verify_h.hostSlice(u16).?, 0x1442_1000 + ri, 0.25);
+            const k_commit: u32 = acc + 1;
+            var committed: [5]u32 = @splat(0);
+            committed[0] = cur_tok;
+            for (0..acc) |k| committed[1 + k] = prev_d0[k];
+            const next_root: u32 = @intCast((cur_tok * 13 + 31 + ri) % VOCAB);
+            const base_pos: u32 = st0.draft_pos0;
+
+            // Slot 0: SINGLE-CB fused `encodeMtpCommit` + barrier + `encodeMtpDraftChain`!
+            var fused_d: [4]u32 = @splat(0);
+            {
+                try exec.scratch_arena.reset();
+                const cm_host: qwen4.drafter_mtp.MtpHostScratch = .{
+                    .tok_ids = try exec.scratch_arena.allocTensor(&.{@intCast(k_commit)}, .int32),
+                    .qsa_offs = try exec.scratch_arena.allocTensor(&.{4}, .int32),
+                };
+                var preview_ms = st0.*;
+                preview_ms.head_seq_offset = st0.head_seq_offset + k_commit;
+                const dh = try qwen4.drafter_mtp.stageMtpDraftChainHost(&exec.scratch_arena, exec.cfg, &preview_ms, next_root, 4, 1);
+                var sc_cur = qwen4.drafter_mtp.ScratchCursor.fromArena(&exec.scratch_arena);
+                const post_stage_off = sc_cur.offset;
+
+                var cb = try exec.ctx.beginCommandBuffer(false);
+                errdefer cb.release();
+                var enc = try cb.beginComputeConcurrent();
+                errdefer enc.end();
+                var next_c = try qwen4.drafter_mtp.encodeMtpCommit(
+                    exec.ctx.dev,
+                    &exec.ctx.pipelines,
+                    &enc,
+                    &sc_cur,
+                    cm_host,
+                    &exec.weights,
+                    mtp_w,
+                    exec.cfg,
+                    st0,
+                    acc,
+                    committed[0..k_commit],
+                    verify_h,
+                    base_pos,
+                );
+                try testing.expectEqual(preview_ms.head_seq_offset, next_c.head_seq_offset);
+                enc.memoryBarrierBuffers();
+                sc_cur.rewind(post_stage_off);
+                var mtp_next = st0.*;
+                mtp_next.applyCursorState(next_c);
+                var logits_row0 = try qs.Tensor.initContiguous(
+                    exec.slot_states[0].logits_f32.mtlBuf(),
+                    exec.slot_states[0].logits_f32.byteOffset(),
+                    exec.slot_states[0].logits_f32.hostPtr(),
+                    &.{ 1, @intCast(VOCAB) },
+                    .float32,
+                );
+                logits_row0.owner = exec.slot_states[0].logits_f32.owner;
+                try qwen4.drafter_mtp.encodeMtpDraftChain(
+                    exec.ctx.dev,
+                    &exec.ctx.pipelines,
+                    &enc,
+                    &sc_cur,
+                    dh,
+                    &exec.weights,
+                    mtp_w,
+                    exec.cfg,
+                    exec.active_route,
+                    &mtp_next,
+                    logits_row0,
+                    4,
+                );
+                enc.end();
+                _ = try cb.commitAndWait();
+                try testing.expectEqual(@as(u32, 0), dh.nonfinite_flag.hostSlice(u32).?[0]);
+                const pos_base: u32 = @intCast(next_c.head_pos_base);
+                next_c.draft_pos0 = pos_base + next_c.head_seq_offset;
+                next_c.draft_k0_valid = true;
+                st0.applyCursorState(next_c);
+                const ids_s = dh.draft_ids_gpu.hostSlice(i32).?;
+                for (0..4) |di| fused_d[di] = @intCast(ids_s[1 + di]);
+            }
+
+            // Slot 1: UNFUSED 2-CB `encodeMtpCommit` -> `runMtpDraftStep`!
+            var unfused_d: [4]u32 = @splat(0);
+            {
+                try exec.scratch_arena.reset();
+                const cm_host: qwen4.drafter_mtp.MtpHostScratch = .{
+                    .tok_ids = try exec.scratch_arena.allocTensor(&.{@intCast(k_commit)}, .int32),
+                    .qsa_offs = try exec.scratch_arena.allocTensor(&.{4}, .int32),
+                };
+                var sc_cur = qwen4.drafter_mtp.ScratchCursor.fromArena(&exec.scratch_arena);
+                var cb = try exec.ctx.beginCommandBuffer(false);
+                errdefer cb.release();
+                var enc = try cb.beginComputeConcurrent();
+                errdefer enc.end();
+                const next_c = try qwen4.drafter_mtp.encodeMtpCommit(
+                    exec.ctx.dev,
+                    &exec.ctx.pipelines,
+                    &enc,
+                    &sc_cur,
+                    cm_host,
+                    &exec.weights,
+                    mtp_w,
+                    exec.cfg,
+                    st1,
+                    acc,
+                    committed[0..k_commit],
+                    verify_h,
+                    base_pos,
+                );
+                enc.end();
+                _ = try cb.commitAndWait();
+                st1.applyCursorState(next_c);
+                try testing.expectEqual(@as(u32, 4), try qwen4.drafter_mtp.runMtpDraftStep(&exec.ctx, &exec.scratch_arena, &exec.weights, mtp_w, exec.cfg, exec.active_route, st1, exec.slot_states[1].logits_f32, next_root, 4, &unfused_d));
+            }
+
+            // Bit-exact sparse draft tokens + exact cursors + 0-ULP streams/overlay!
+            try testing.expectEqualSlices(u32, &unfused_d, &fused_d);
+            try testing.expectEqual(st1.cursorState(), st0.cursorState());
+            try testing.expect(st0.head_seq_offset > 2051);
+            try testing.expectEqualSlices(u16, st1.last_stream.hostSlice(u16).?[0..kh], st0.last_stream.hostSlice(u16).?[0..kh]);
+            try testing.expectEqualSlices(u16, st1.draft_stream.hostSlice(u16).?[0..kh], st0.draft_stream.hostSlice(u16).?[0..kh]);
+            try testing.expectEqualSlices(u16, st1.draft_kraw.hostSlice(u16).?[0..qsa_hd], st0.draft_kraw.hostSlice(u16).?[0..qsa_hd]);
+
+            prev_d0 = fused_d;
+            prev_d1 = unfused_d;
+            cur_tok = next_root;
+        }
+    }
+
+    const rt_after = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec.ctx.dev.runtimeCompileCount() else 0;
+    try testing.expectEqual(rt_before, rt_after);
+}
+
+test "qwen4 #144 Part 2 GPU E2E: engine_entry fused commitAndDraftNextMtp parity, stop-token, and cancel safety" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var probe_ctx = qs.Context.init(testing.allocator) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    const ok_nax = probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax();
+    probe_ctx.deinit();
+    if (!ok_nax) return error.SkipZigTest;
+
+    const env_name = "MLX_SERVE_QWEN4_ROUND_LADDER";
+    var prev_lad_buf: [256:0]u8 = @splat(0);
+    const has_prev_lad = if (std.c.getenv(env_name)) |p| blk_l: {
+        const s = std.mem.sliceTo(p, 0);
+        const n = @min(s.len, prev_lad_buf.len - 1);
+        @memcpy(prev_lad_buf[0..n], s[0..n]);
+        prev_lad_buf[n] = 0;
+        break :blk_l true;
+    } else false;
+    defer {
+        if (has_prev_lad) {
+            _ = setenv(env_name, &prev_lad_buf, 1);
+        } else {
+            _ = unsetenv(env_name);
+        }
+    }
+    _ = setenv(
+        env_name,
+        "10;10,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000;10.5,10.5,11,11.5,12",
+        1,
+    );
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg_json = try buildOq4eMtpPack1024(testing.allocator, io, tmp.dir);
+    defer testing.allocator.free(cfg_json);
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(model_dir);
+
+    var dummy_ctx: u8 = 0;
+    const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = noopHostLog, .wake = noopHostWake };
+    const open_req: qwen4.vtable.Open = .{
+        .model_dir = qwen4.vtable.Str.of(model_dir),
+        .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+        .config_json = qwen4.vtable.Str.of(cfg_json),
+        .context = 2052,
+        .max_concurrent = 1,
+        .memory_budget = 4 * 1024 * 1024 * 1024,
+        .settings_json = .{},
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":512}"),
+        .host = &host,
+    };
+
+    const eng = qwen4.engine_entry.loadEngineV2();
+    var e_info: qwen4.engine_entry.Info = .{};
+    var e_v: qwen4.engine_entry.Verdict = .{};
+    const eh = eng.open.?(&open_req, &e_info, &e_v) orelse return error.TestUnexpectedResult;
+    defer eng.close.?(eh);
+    try testing.expect(e_v.isOk());
+    try testing.expect(e_info.caps.drafts);
+
+    const SyncCol = struct {
+        mu: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        done: bool = false,
+        reason: qwen4.engine_entry.Reason = .failed,
+        drafted: u64 = 0,
+        toks: [32]u32 = @splat(0),
+        len: usize = 0,
+        fn onEvent(ctx_ptr: *anyopaque, _: u64, ev: *const qwen4.engine_entry.Event) callconv(.c) qwen4.engine_entry.Action {
+            const st: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            const t_io = std.Io.Threaded.global_single_threaded.io();
+            st.mu.lockUncancelable(t_io);
+            defer st.mu.unlock(t_io);
+            switch (ev.kind) {
+                .tokens => {
+                    for (ev.tokensSlice()) |tk| {
+                        if (st.len < st.toks.len) {
+                            st.toks[st.len] = tk;
+                            st.len += 1;
+                        }
+                    }
+                },
+                .finished => {
+                    st.done = true;
+                    st.reason = ev.reason;
+                    st.drafted = if (ev.has_stats != 0) ev.stats.drafted else 0;
+                    st.cond.broadcast(t_io);
+                },
+                else => {},
+            }
+            return .go;
+        }
+    };
+
+    var prompt: [24]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast((i * 37 + 5) % 1024);
+
+    // 1. Plain baseline (12 tokens).
+    var c_plain: SyncCol = .{};
+    try testing.expect(eng.submit.?(eh, 1, &.{
+        .prompt = qwen4.vtable.Span(u32).of(&prompt),
+        .max_tokens = 12,
+        .no_drafts = true,
+        .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+    }, .{ .ctx = @ptrCast(&c_plain), .event = SyncCol.onEvent }).isOk());
+    c_plain.mu.lockUncancelable(io);
+    while (!c_plain.done) c_plain.cond.waitUncancelable(io, &c_plain.mu);
+    c_plain.mu.unlock(io);
+    try testing.expectEqual(qwen4.engine_entry.Reason.length, c_plain.reason);
+    try testing.expectEqual(@as(usize, 12), c_plain.len);
+
+    // 2. Speculative MTP with fused `commitAndDraftNextMtp`: exact match + `fused_commit_draft_rounds > 0`!
+    var c_spec: SyncCol = .{};
+    try testing.expect(eng.submit.?(eh, 2, &.{
+        .prompt = qwen4.vtable.Span(u32).of(&prompt),
+        .max_tokens = 12,
+        .no_drafts = false,
+        .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+    }, .{ .ctx = @ptrCast(&c_spec), .event = SyncCol.onEvent }).isOk());
+    c_spec.mu.lockUncancelable(io);
+    while (!c_spec.done) c_spec.cond.waitUncancelable(io, &c_spec.mu);
+    c_spec.mu.unlock(io);
+    try testing.expectEqual(qwen4.engine_entry.Reason.length, c_spec.reason);
+    try testing.expectEqual(@as(usize, 12), c_spec.len);
+    try testing.expect(c_spec.drafted > 0);
+    try testing.expect(qwen4.engine_entry.lastFusedCommitDraftRoundsForTest(eh) > 0);
+    try testing.expectEqualSlices(u32, c_plain.toks[0..12], c_spec.toks[0..12]);
+
+    // 3. Stop-token hit mid-generation (at token index 5): stops cleanly with exact prefix.
+    const stop_tok = c_plain.toks[5];
+    const eos_arr = [_]u32{stop_tok};
+    var c_stop: SyncCol = .{};
+    try testing.expect(eng.submit.?(eh, 3, &.{
+        .prompt = qwen4.vtable.Span(u32).of(&prompt),
+        .max_tokens = 12,
+        .no_drafts = false,
+        .eos = qwen4.vtable.Span(u32).of(&eos_arr),
+        .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+    }, .{ .ctx = @ptrCast(&c_stop), .event = SyncCol.onEvent }).isOk());
+    c_stop.mu.lockUncancelable(io);
+    while (!c_stop.done) c_stop.cond.waitUncancelable(io, &c_stop.mu);
+    c_stop.mu.unlock(io);
+    try testing.expectEqual(qwen4.engine_entry.Reason.stop, c_stop.reason);
+    // Find first occurrence of `stop_tok` in `c_plain.toks[0..12]`.
+    var exp_stop_len: usize = 0;
+    while (exp_stop_len < 12 and c_plain.toks[exp_stop_len] != stop_tok) : (exp_stop_len += 1) {}
+    try testing.expectEqual(exp_stop_len, c_stop.len);
+    try testing.expectEqualSlices(u32, c_plain.toks[0..exp_stop_len], c_stop.toks[0..c_stop.len]);
+
+    // 4. Cancel mid-request on Round 2 before commit (after Round 1 fused commit+draft!),
+    //    then verify a follow-up request on the same engine handle has zero corruption & exact parity!
+    const CancelCtx = struct {
+        eng_vt: *const qwen4.engine_entry.Engine,
+        eh: *anyopaque,
+        calls: std.atomic.Value(u32) = .init(0),
+        fn hook(raw: ?*anyopaque, req_id: u64) void {
+            const c: *@This() = @ptrCast(@alignCast(raw.?));
+            if (c.calls.fetchAdd(1, .acq_rel) == 1) {
+                _ = c.eng_vt.cancel.?(c.eh, req_id);
+            }
+        }
+    };
+    var cancel_ctx: CancelCtx = .{ .eng_vt = &eng, .eh = eh };
+    qwen4.engine_entry.setTestBeforeCommitHook(eh, CancelCtx.hook, @ptrCast(&cancel_ctx));
+    defer qwen4.engine_entry.setTestBeforeCommitHook(eh, null, null);
+
+    var c_cancel: SyncCol = .{};
+    try testing.expect(eng.submit.?(eh, 4, &.{
+        .prompt = qwen4.vtable.Span(u32).of(&prompt),
+        .max_tokens = 12,
+        .no_drafts = false,
+        .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+    }, .{ .ctx = @ptrCast(&c_cancel), .event = SyncCol.onEvent }).isOk());
+    c_cancel.mu.lockUncancelable(io);
+    while (!c_cancel.done) c_cancel.cond.waitUncancelable(io, &c_cancel.mu);
+    c_cancel.mu.unlock(io);
+    try testing.expectEqual(qwen4.engine_entry.Reason.cancelled, c_cancel.reason);
+    try testing.expect(cancel_ctx.calls.load(.acquire) >= 2);
+
+    // Clear hook and run follow-up request -> must match `c_plain` 100%!
+    qwen4.engine_entry.setTestBeforeCommitHook(eh, null, null);
+    var c_after: SyncCol = .{};
+    try testing.expect(eng.submit.?(eh, 5, &.{
+        .prompt = qwen4.vtable.Span(u32).of(&prompt),
+        .max_tokens = 12,
+        .no_drafts = false,
+        .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+    }, .{ .ctx = @ptrCast(&c_after), .event = SyncCol.onEvent }).isOk());
+    c_after.mu.lockUncancelable(io);
+    while (!c_after.done) c_after.cond.waitUncancelable(io, &c_after.mu);
+    c_after.mu.unlock(io);
+    try testing.expectEqual(qwen4.engine_entry.Reason.length, c_after.reason);
+    try testing.expectEqual(@as(usize, 12), c_after.len);
+    try testing.expect(qwen4.engine_entry.lastFusedCommitDraftRoundsForTest(eh) > 0);
+    try testing.expectEqualSlices(u32, c_plain.toks[0..12], c_after.toks[0..12]);
+}

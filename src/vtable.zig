@@ -1444,6 +1444,13 @@ pub fn oq4eCanVerifySlot(model: *anyopaque, slot: u32) bool {
     return gpu.oq4eCanVerifySlot(slot);
 }
 
+/// Returns `false` when `(kv_pos + m_verify)` exceeds `PROVED_OQ4E_VERIFY_MAX_KEYS` on oQ4e.
+pub fn oq4eCanVerifyAt(model: *anyopaque, kv_pos: u32, m_verify: u32) bool {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const gpu = if (h.gpu) |*g| g else return true;
+    return gpu.oq4eCanVerifyAt(kv_pos, m_verify);
+}
+
 /// The drafted tokens that a check step at `kv_pos` may hold.
 pub fn maxDraftAt(model: *anyopaque, kv_pos: u32) u32 {
     const h: *Handle = @ptrCast(@alignCast(model));
@@ -1769,6 +1776,49 @@ pub fn commitAndDraftNextTree(
         &h.engine.telemetry,
     ) catch |err| {
         std.log.err("qwen4 metal commitAndDraftNextTree failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
+        return Verdict.named(.failed, @errorName(err));
+    };
+    _ = h.engine.commitStep(slot, delta) catch |err| {
+        h.publishSnapshots();
+        return verdictFromSlotError(err);
+    };
+    h.publishSnapshots();
+    return Verdict.ok;
+}
+
+/// Fused 1-CB 4-subsystem atomic commit PLUS Round `N+1` MTP draft chain.
+pub fn commitAndDraftNextMtp(
+    model: *anyopaque,
+    slot: u32,
+    accepted: u32,
+    verified_tokens: []const u32,
+    accepted_path: []const u32,
+    next_root_token: u32,
+    next_max_draft: u32,
+    out_next_draft: []u32,
+    out_next_n_draft: *u32,
+) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const delta: u32 = accepted + 1;
+    h.engine.checkStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    gpu.validateCommitSpeculative(slot, accepted, verified_tokens, accepted_path) catch |err| return verdictFromPreGpuError(err);
+    h.engine.beginStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
+    const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
+    const cap = @min(next_max_draft, gpu.maxDraftTokens());
+    out_next_n_draft.* = gpu.commitAndDraftNextMtp(
+        slot,
+        accepted,
+        verified_tokens,
+        accepted_path,
+        next_root_token,
+        cap,
+        out_next_draft,
+        ple_ptr,
+        &h.engine.telemetry,
+    ) catch |err| {
+        std.log.err("qwen4 metal commitAndDraftNextMtp failed: {s}", .{@errorName(err)});
         h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
