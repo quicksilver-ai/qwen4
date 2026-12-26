@@ -25,6 +25,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const qs = @import("quicksilver");
+const fusion = @import("quickgroup_fusion");
+const op_contract = qs.op_contract;
 
 const config = @import("config.zig");
 const route = @import("route.zig");
@@ -138,52 +140,82 @@ fn alignUp(v: u64, a: u64) u64 {
     return (v + a - 1) & ~(a - 1);
 }
 
-// ── Mirror ABI param structs for Form A portable kernels ────────────────────
-const InitHcParams = extern struct { B: u32, dim: u32, _p0: u32 = 0, _p1: u32 = 0 };
-const HcNormQ8Params = extern struct { B: u32, dim: u32, write_q8: u32, eps: f32 };
-const HcPreMixQ8Params = extern struct { B: u32, dim: u32, _p0: u32 = 0, _p1: u32 = 0 };
-const ScaleSiluQ8Params = extern struct { B: u32, in_stride_elems: u32, n_elems: u32, _p: u32 = 0 };
-const Conv4SiluParams = extern struct {
-    B: u32,
-    channels: u32,
-    write_checkpoints: u32,
-    in_row_stride: u32 = 0,
-    out_row_stride: u32 = 0,
-    _p0: u32 = 0,
-    _p1: u32 = 0,
-    _p2: u32 = 0,
+// ── Single-owner generated ABI param structs from `quickgroup_fusion` ───────
+const InitHcParams = fusion.rdna_qwen4_aux_ref.InitHcParams;
+const HcNormQ8Params = fusion.rdna_qwen4_aux_ref.HcNormQ8Params;
+const HcPreMixQ8Params = fusion.rdna_qwen4_aux_ref.HcPreMixQ8Params;
+const ScaleSiluQ8Params = fusion.rdna_qwen4_aux_ref.ScaleSiluQ8Params;
+const Conv4SiluParams = fusion.rdna_qwen4_aux_ref.Conv4SiluParams;
+const GdnNormGateQ8Params = fusion.rdna_decode_ops_ref.GdnNormGateQ8Params;
+const PleGateParams = fusion.rdna_qwen4_aux_ref.PleGateParams;
+const PleConvAddParams = fusion.rdna_decode_ops_ref.PleConvAddParams;
+const QsaQkRopeParams = fusion.rdna_qwen4_aux_ref.QsaQkRopeParams;
+const QsaIprepParams = fusion.rdna_qwen4_aux_ref.QsaIprepParams;
+const QsaPoolF16Params = fusion.rdna_qwen4_aux_ref.QsaPoolF16Params;
+const MoeRouterParams = fusion.rdna_qwen4_aux_ref.MoeRouterParams;
+const MoeGroupParams = fusion.rdna_routing_ref.MoeGroupParams;
+const MoeDedupParams = fusion.rdna_routing_ref.MoeDedupParams;
+const RowDotParams = fusion.rdna_qwen4_aux_ref.RowDotParams;
+const GemvBf16Params = fusion.rdna_qwen4_aux_ref.GemvBf16Params;
+const HcCombNormQ8Params = fusion.rdna_decode_ops_ref.HcCombNormQ8Params;
+
+const RdnaExecRoute = enum(u8) { rdna4 };
+const RdnaExecArg = enum(u8) { weights, state, scratch };
+const RdnaExecScalars = struct { grid_x: u32, wg_x: u32 };
+
+fn validateRdnaExecDims(
+    _: *const op_contract.Facts(RdnaExecArg),
+    s: RdnaExecScalars,
+) op_contract.Error!op_contract.Need(RdnaExecArg, void) {
+    if (s.grid_x == 0 or s.wg_x == 0) return error.InvalidShape;
+    return .{
+        .dims = {},
+        .elems = .init(.{
+            .weights = 1,
+            .state = 1,
+            .scratch = 1,
+        }),
+    };
+}
+
+fn rdnaArenaArg(comptime role: @FieldType(op_contract.ArgContract(RdnaExecRoute), "role")) op_contract.ArgContract(RdnaExecRoute) {
+    return .{
+        .role = role,
+        .required = true,
+        .rank = op_contract.Rank.exact(1),
+        .dtypes = op_contract.DTypeSet.only(.uint8),
+        .dtype_as = null,
+        .layout = .initFill(.row_contiguous),
+        .extent = .at_least,
+        .in_place_with = null,
+    };
+}
+
+pub const RDNA_EXEC_CONTRACT: op_contract.OpContract(RdnaExecArg, RdnaExecRoute, RdnaExecScalars, void) = .{
+    .args = .init(.{
+        .weights = rdnaArenaArg(.buffer_ro),
+        .state = rdnaArenaArg(.buffer_rw),
+        .scratch = rdnaArenaArg(.buffer_rw),
+    }),
+    .kernels = .init(.{ .rdna4 = &REQUIRED_HSACO_KERNELS }),
+    .index = .init(.{ .rdna4 = .{ .width = .i64, .counts = .elements } }),
+    .dims = validateRdnaExecDims,
 };
-const GdnNormGateQ8Params = extern struct {
-    B: u32,
-    v_heads: u32,
-    out_row_stride_elems: u32,
-    out_offset_elems: u32,
-    z_row_stride_elems: u32,
-    out_q8_row_stride_bytes: u32,
-    eps: f32,
-    _p: u32 = 0,
-};
-const PleGateParams = extern struct { B: u32, dim: u32, _p0: u32 = 0, _p1: u32 = 0 };
-const PleConvAddParams = extern struct { B: u32, channels: u32, write_checkpoints: u32, _p: u32 = 0 };
-const QsaQkRopeParams = extern struct { B: u32, pos0: u32, rope_theta: f32, eps: f32 };
-const QsaIprepParams = extern struct { B: u32, pos0: u32, rope_theta: f32, eps: f32 };
-const QsaPoolF16Params = extern struct { first_block: u32, n_blocks: u32, _p0: u32 = 0, _p1: u32 = 0 };
-const MoeRouterParams = extern struct { B: u32, _p0: u32 = 0, _p1: u32 = 0, _p2: u32 = 0 };
-const MoeGroupParams = extern struct { C: u32, K: u32, E: u32, _pad: u32 = 0 };
-const MoeDedupParams = extern struct { B: u32, K: u32, out_cap: u32 = 64, _pad: u32 = 0 };
-const Q8_1F32QuantParams = extern struct { num_elems: u32 };
-const RowDotParams = extern struct { B: u32, K: u32, out_stride_elems: u32, _p: u32 = 0 };
-const GemvBf16Params = extern struct { B: u32, M: u32, K: u32, y_stride_elems: u32, x_stride_elems: u32, _p0: u32 = 0, _p1: u32 = 0, _p2: u32 = 0 };
-const HcCombNormQ8Params = extern struct {
-    B: u32,
-    dim: u32,
-    inject_stride_elems: u32,
-    shexp_gate_stride_elems: u32,
-    has_shexp: u32,
-    eps: f32,
-    _p0: u32 = 0,
-    _p1: u32 = 0,
-};
+
+fn rdnaArenaFacts(buf_raw: ?*anyopaque, byte_len: u64) op_contract.ArgFacts {
+    var shape: [op_contract.MAX_DIMS]i32 = @splat(0);
+    var strides: [op_contract.MAX_DIMS]i64 = @splat(0);
+    shape[0] = @intCast(@min(byte_len, @as(u64, std.math.maxInt(i32))));
+    strides[0] = 1;
+    return .{
+        .dtype = .uint8,
+        .ndim = 1,
+        .shape = shape,
+        .strides = strides,
+        .buffer_id = @intFromPtr(buf_raw),
+        .byte_offset = 0,
+    };
+}
 
 /// Deterministic memory footprint plan for `RdnaExecutor` (computed with 0 GPU calls).
 pub const RdnaMemoryPlan = struct {
@@ -1167,15 +1199,25 @@ pub const RdnaExecutor = struct {
     }
 
     fn finishDispatch(
+        exec: *const RdnaExecutor,
         enc: *qs.Encoder,
         p: qs.Pipeline,
         grid_x: u32,
         wg_x: u32,
         dispatches: *u32,
     ) RdnaExecutorError!void {
-        const raw = enc.raw orelse return error.RdnaHsaUnavailable;
-        enc.vt.encSetKernel(raw, p.raw);
-        enc.vt.encLaunchBlocks(raw, .{ grid_x, 1, 1 }, .{ wg_x, 1, 1 });
+        const facts: op_contract.Facts(RdnaExecArg) = .init(.{
+            .weights = rdnaArenaFacts(exec.weights_arena.buf.raw, exec.weights_arena.capacity()),
+            .state = rdnaArenaFacts(exec.state_arena.buf.raw, exec.state_arena.capacity()),
+            .scratch = rdnaArenaFacts(exec.scratch_arena.buf.raw, exec.scratch_arena.capacity()),
+        });
+        const val = try op_contract.validate(&RDNA_EXEC_CONTRACT, .rdna4, &facts, .{
+            .grid_x = grid_x,
+            .wg_x = wg_x,
+        });
+        const ticket = val.ticket();
+        try enc.bindPipeline(ticket, p);
+        try enc.launchThreadgroups(ticket, .{ grid_x, 1, 1 }, .{ wg_x, 1, 1 });
         enc.end();
         dispatches.* += 1;
     }
@@ -1241,12 +1283,12 @@ pub const RdnaExecutor = struct {
             }
 
             pub fn setVal(self: *Enc, comptime T: type, ptr: *const T, slot: u32) RdnaExecutorError!void {
-                try self.sink.active_enc.?.setBytes(@ptrCast(ptr), @sizeOf(T), slot);
+                try self.sink.active_enc.?.setValue(T, ptr, slot);
             }
 
             pub fn launch(self: *Enc, name: []const u8, grid_x: u32, wg_x: u32) RdnaExecutorError!void {
                 const p = try self.sink.exec.pipeline(name);
-                try RdnaExecutor.finishDispatch(&self.sink.active_enc.?, p, grid_x, wg_x, self.sink.dispatches);
+                try RdnaExecutor.finishDispatch(self.sink.exec, &self.sink.active_enc.?, p, grid_x, wg_x, self.sink.dispatches);
                 self.sink.active_enc = null;
             }
         };
@@ -1939,11 +1981,11 @@ pub fn encodeChunkedForwardWith(
             // B5. Quantize attn output [c, 4096] -> Q8_1
             {
                 var enc = try sink.begin();
-                const p_q8: Q8_1F32QuantParams = .{ .num_elems = c * 4096 };
+                const q8_num_elems: u32 = c * 4096;
                 try enc.setBuf(.scratch, @intCast(mp.scratch_qkv_conv_off), 0);
                 try enc.setBuf(.scratch, @intCast(mp.scratch_mix_q8_off), 1);
-                try enc.setVal(Q8_1F32QuantParams, &p_q8, 2);
-                try enc.launch("qs_fmt_quant_q8_1_f32", p_q8.num_elems / 32, 32);
+                try enc.setVal(u32, &q8_num_elems, 2);
+                try enc.launch("qs_fmt_quant_q8_1_f32", q8_num_elems / 32, 32);
             }
 
             // B6. QSA out-projection (`pf_gemm_out_c512`, grid 256 `E1`)
@@ -2045,6 +2087,7 @@ pub fn encodeChunkedForwardWith(
                     .z_row_stride_elems = gdn_z.z_stride_elems,
                     .out_q8_row_stride_bytes = (4096 / Q8_1_BLOCK_ELEMS) * Q8_1_BLOCK_BYTES,
                     .eps = RMS_EPS_QWEN4,
+                    ._pad = 0,
                 };
                 try enc.setBuf(.scratch, @intCast(mp.scratch_qkv_conv_off), 0);
                 try enc.setBuf(.weights, try dctx.tensorOff("blk.{d}.ssm_norm.weight", .{l}), 1);
@@ -2095,7 +2138,7 @@ pub fn encodeChunkedForwardWith(
                     const row_bytes: usize = @as(usize, ple_channels) * @sizeOf(f32);
                     if (is_verify) {
                         var enc = try sink.begin();
-                        const p_pc: PleConvAddParams = .{ .B = c, .channels = ple_channels, .write_checkpoints = 1 };
+                        const p_pc: PleConvAddParams = .{ .B = c, .channels = ple_channels, .write_checkpoints = 1, ._pad = 0 };
                         try enc.setBuf(.scratch, @intCast(mp.scratch_hc_off), 0);
                         try enc.setBuf(.scratch, @intCast(mp.scratch_ple_gated_off), 1);
                         try enc.setBuf(.scratch, @intCast(mp.scratch_xn_off), 2);
@@ -2110,7 +2153,7 @@ pub fn encodeChunkedForwardWith(
                             const sub_b: u32 = @min(PLE_CONV_MAX_B, c - t0);
                             const byte_shift: usize = @as(usize, t0) * row_bytes;
                             var enc = try sink.begin();
-                            const p_pc: PleConvAddParams = .{ .B = sub_b, .channels = ple_channels, .write_checkpoints = 0 };
+                            const p_pc: PleConvAddParams = .{ .B = sub_b, .channels = ple_channels, .write_checkpoints = 0, ._pad = 0 };
                             try enc.setBuf(.scratch, @intCast(mp.scratch_hc_off + byte_shift), 0);
                             try enc.setBuf(.scratch, @intCast(mp.scratch_ple_gated_off + byte_shift), 1);
                             try enc.setBuf(.scratch, @intCast(mp.scratch_xn_off + byte_shift), 2);
@@ -2135,6 +2178,8 @@ pub fn encodeChunkedForwardWith(
                 .shexp_gate_stride_elems = 4,
                 .has_shexp = 0,
                 .eps = RMS_EPS_QWEN4,
+                ._pad0 = 0,
+                ._pad1 = 0,
             };
             try enc.setBuf(.scratch, @intCast(mp.scratch_hc_off), 0);
             try enc.setBuf(.scratch, @intCast(mp.scratch_block_out_off), 1);
@@ -2187,7 +2232,7 @@ pub fn encodeChunkedForwardWith(
             }
             {
                 var enc = try sink.begin();
-                const p_mg: MoeGroupParams = .{ .C = c, .K = MOE_TOPK, .E = MOE_EXPERTS };
+                const p_mg: MoeGroupParams = .{ .C = c, .K = MOE_TOPK, .E = MOE_EXPERTS, ._pad = 0 };
                 try enc.setBuf(.scratch, @intCast(mp.scratch_moe_ids_off), 0);
                 try enc.setBuf(.scratch, @intCast(mp.scratch_moe_w_off), 1);
                 try enc.setBuf(.scratch, @intCast(mp.scratch_moe_einfo_off), 2);
@@ -2278,6 +2323,8 @@ pub fn encodeChunkedForwardWith(
                     .shexp_gate_stride_elems = 4,
                     .has_shexp = has_shexp,
                     .eps = RMS_EPS_QWEN4,
+                    ._pad0 = 0,
+                    ._pad1 = 0,
                 };
                 try enc.setBuf(.scratch, @intCast(mp.scratch_hc_off), 0);
                 try enc.setBuf(.scratch, @intCast(mp.scratch_block_out_off), 1);
@@ -2537,11 +2584,11 @@ pub fn encodeDecodeStepWith(
 
             {
                 var enc = try sink.begin();
-                const p_q8: Q8_1F32QuantParams = .{ .num_elems = b * 4096 };
+                const q8_num_elems: u32 = b * 4096;
                 try enc.setBuf(.scratch, @intCast(mp.scratch_qkv_conv_off), 0);
                 try enc.setBuf(.scratch, @intCast(mp.scratch_mix_q8_off), 1);
-                try enc.setVal(Q8_1F32QuantParams, &p_q8, 2);
-                try enc.launch("qs_fmt_quant_q8_1_f32", p_q8.num_elems / 32, 32);
+                try enc.setVal(u32, &q8_num_elems, 2);
+                try enc.launch("qs_fmt_quant_q8_1_f32", q8_num_elems / 32, 32);
             }
             {
                 var enc = try sink.begin();
@@ -2651,6 +2698,7 @@ pub fn encodeDecodeStepWith(
                     .z_row_stride_elems = gdn_z.z_stride_elems,
                     .out_q8_row_stride_bytes = @intCast(mix_q8_row_bytes),
                     .eps = RMS_EPS_QWEN4,
+                    ._pad = 0,
                 };
                 try enc.setBuf(.scratch, @intCast(mp.scratch_qkv_conv_off), 0);
                 try enc.setBuf(.weights, ssm_norm_off, 1);
@@ -2711,7 +2759,7 @@ pub fn encodeDecodeStepWith(
                         var enc = try sink.begin();
                         const ple_st_off: usize = @intCast(dctx.slots[sid].ple_state_base_offset + @as(u64, lb.ple_idx) * one_ple_state);
                         const shift: usize = si * row_bytes;
-                        const p_pc: PleConvAddParams = .{ .B = 1, .channels = ple_channels, .write_checkpoints = 0 };
+                        const p_pc: PleConvAddParams = .{ .B = 1, .channels = ple_channels, .write_checkpoints = 0, ._pad = 0 };
                         try enc.setBuf(.scratch, @intCast(mp.scratch_hc_off + shift), 0);
                         try enc.setBuf(.scratch, @intCast(mp.scratch_ple_gated_off + shift), 1);
                         try enc.setBuf(.scratch, @intCast(mp.scratch_xn_off + shift), 2);
@@ -2735,6 +2783,8 @@ pub fn encodeDecodeStepWith(
                 .shexp_gate_stride_elems = 4,
                 .has_shexp = 0,
                 .eps = RMS_EPS_QWEN4,
+                ._pad0 = 0,
+                ._pad1 = 0,
             };
             try enc.setBuf(.scratch, @intCast(mp.scratch_hc_off), 0);
             try enc.setBuf(.scratch, @intCast(mp.scratch_block_out_off), 1);
@@ -2782,7 +2832,7 @@ pub fn encodeDecodeStepWith(
             }
             {
                 var enc = try sink.begin();
-                const p_dd: MoeDedupParams = .{ .B = b, .K = MOE_TOPK, .out_cap = 64 };
+                const p_dd: MoeDedupParams = .{ .B = b, .K = MOE_TOPK, .out_cap = 64, ._pad = 0 };
                 try enc.setBuf(.scratch, @intCast(mp.scratch_moe_ids_off), 0);
                 try enc.setBuf(.scratch, @intCast(mp.scratch_moe_meta_off), 1);
                 try enc.setBuf(.scratch, @intCast(mp.scratch_moe_meta_off + 256), 2);
@@ -2844,11 +2894,11 @@ pub fn encodeDecodeStepWith(
                 }
                 {
                     var enc = try sink.begin();
-                    const p_q8: Q8_1F32QuantParams = .{ .num_elems = b * 512 };
+                    const q8_num_elems: u32 = b * 512;
                     try enc.setBuf(.scratch, @intCast(mp.scratch_shexp_out_off), 0);
                     try enc.setBuf(.scratch, @intCast(mp.scratch_shexp_q8_off), 1);
-                    try enc.setVal(Q8_1F32QuantParams, &p_q8, 2);
-                    try enc.launch("qs_fmt_quant_q8_1_f32", p_q8.num_elems / 32, 32);
+                    try enc.setVal(u32, &q8_num_elems, 2);
+                    try enc.launch("qs_fmt_quant_q8_1_f32", q8_num_elems / 32, 32);
                 }
                 {
                     var enc = try sink.begin();
@@ -2887,6 +2937,8 @@ pub fn encodeDecodeStepWith(
                     .shexp_gate_stride_elems = 4,
                     .has_shexp = has_shexp,
                     .eps = RMS_EPS_QWEN4,
+                    ._pad0 = 0,
+                    ._pad1 = 0,
                 };
                 try enc.setBuf(.scratch, @intCast(mp.scratch_hc_off), 0);
                 try enc.setBuf(.scratch, @intCast(mp.scratch_block_out_off), 1);
@@ -3467,6 +3519,34 @@ test "rdna_executor: X4 recording encoder proves real prefill c=3, PLE c=12 micr
         try std.testing.expectEqual(@as(usize, @intCast(mp.scratch_ba_off + 4 * 64 * 4)), cb_recs[1].buf_slots[3].?.off);
         try std.testing.expectEqual(@as(usize, @intCast(fx.slots[4].gdn_state_base_offset)), cb_recs[1].buf_slots[8].?.off);
     }
+}
+
+test "rdna_executor: RDNA_EXEC_CONTRACT mints valid HSACO tickets and refuses unknown kernels or zero grid/wg" {
+    var b0: u8 = 0;
+    var b1: u8 = 0;
+    var b2: u8 = 0;
+    const facts: op_contract.Facts(RdnaExecArg) = .init(.{
+        .weights = rdnaArenaFacts(&b0, 8 * 1024 * 1024 * 1024),
+        .state = rdnaArenaFacts(&b1, 256 * 1024 * 1024),
+        .scratch = rdnaArenaFacts(&b2, 64 * 1024 * 1024),
+    });
+    const val = try op_contract.validate(&RDNA_EXEC_CONTRACT, .rdna4, &facts, .{ .grid_x = 64, .wg_x = 256 });
+    const ticket = val.ticket();
+    for (REQUIRED_HSACO_KERNELS) |kname| {
+        try op_contract.checkBind(ticket, op_contract.pipelineKernelId(kname));
+    }
+    try std.testing.expectError(
+        error.UnvalidatedDispatch,
+        op_contract.checkBind(ticket, op_contract.pipelineKernelId("unknown_rdna_kernel")),
+    );
+    try std.testing.expectError(
+        error.InvalidShape,
+        op_contract.validate(&RDNA_EXEC_CONTRACT, .rdna4, &facts, .{ .grid_x = 0, .wg_x = 256 }),
+    );
+    try std.testing.expectError(
+        error.InvalidShape,
+        op_contract.validate(&RDNA_EXEC_CONTRACT, .rdna4, &facts, .{ .grid_x = 64, .wg_x = 0 }),
+    );
 }
 
 /// Format the single-line `qwen4[route_audit]` startup record matching `MetalExecutor.init`
