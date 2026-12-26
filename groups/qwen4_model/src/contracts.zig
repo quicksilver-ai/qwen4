@@ -708,6 +708,37 @@ pub const GPU_PREFAULT_PAGES_CONTRACT: op_contract.OpContract(GpuPrefaultArg, Me
     .dims = validateGpuPrefaultDims,
 };
 
+pub const GpuWriteTouchArg = enum(u8) { dst_u32 };
+
+fn validateGpuWriteTouchDims(
+    facts: *const op_contract.Facts(GpuWriteTouchArg),
+    s: GpuPrefaultScalars,
+) op_contract.Error!op_contract.Need(GpuWriteTouchArg, GpuPrefaultDims) {
+    if (s.num_pages == 0) return error.InvalidShape;
+    const df = facts.get(.dst_u32) orelse return error.InvalidShape;
+    if ((df.byte_offset & 3) != 0) return error.InvalidShape;
+    const grid_x: u32 = (s.num_pages + 255) / 256;
+    const dst_elems = try op_contract.checkedAddU64(
+        try op_contract.checkedMulU64(@as(u64, s.num_pages - 1), 4096),
+        1,
+    );
+    return .{
+        .dims = .{ .grid_x = grid_x },
+        .elems = .init(.{
+            .dst_u32 = dst_elems,
+        }),
+    };
+}
+
+pub const GPU_WRITE_TOUCH_PAGES_CONTRACT: op_contract.OpContract(GpuWriteTouchArg, MetalRoute, GpuPrefaultScalars, GpuPrefaultDims) = .{
+    .args = .init(.{
+        .dst_u32 = woArg(MetalRoute, Rank.range(1, 4), DT_U32, .at_least),
+    }),
+    .kernels = .init(.{ .metal = &.{fusion_gen.qwen4_gpu_write_touch_pages_u32_metal_fn} }),
+    .index = indexI64(MetalRoute),
+    .dims = validateGpuWriteTouchDims,
+};
+
 pub const RopeInvFreqArg = enum(u8) { out_f32 };
 pub const RopeInvFreqDims = struct { half_dim: u32 };
 
@@ -1558,6 +1589,7 @@ test "qwen4_model contracts: every graph in graphs.GRAPHS is declared by a contr
         addContract(&ids, &n, QKVI_SPLIT_CONTRACT);
         addContract(&ids, &n, HINT4L_UNPACK_G16_U64_CONTRACT);
         addContract(&ids, &n, GPU_PREFAULT_PAGES_CONTRACT);
+        addContract(&ids, &n, GPU_WRITE_TOUCH_PAGES_CONTRACT);
         addContract(&ids, &n, ROPE_INV_FREQ_F32_CONTRACT);
         addContract(&ids, &n, QUANT_BF16_TO_Q4_G64_CONTRACT);
         addContract(&ids, &n, Q4_G64_MOE_DECODE_S1_CONTRACT);
@@ -1576,7 +1608,7 @@ test "qwen4_model contracts: every graph in graphs.GRAPHS is declared by a contr
         break :blk final_ids[0..n].*;
     };
 
-    try std.testing.expectEqual(@as(usize, 40), graphs.GRAPHS.len);
+    try std.testing.expectEqual(@as(usize, 41), graphs.GRAPHS.len);
     for (graphs.GRAPHS) |g| {
         const graph_id = g.graph.single.map.id;
         const fn_name = try std.fmt.allocPrintSentinel(std.testing.allocator, "qs_fus__{s}", .{graph_id}, 0);
@@ -1759,6 +1791,34 @@ test "qwen4_model contracts: refusal coverage for all 28 contracts, bounds, alig
         fo.byte_offset = 2;
         bad_sink_align.set(.out_sink, fo);
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&GPU_PREFAULT_PAGES_CONTRACT, .metal, &bad_sink_align, .{ .num_pages = 4 }));
+    }
+
+    // 9b. GPU_WRITE_TOUCH_PAGES_CONTRACT (#101): num_pages==0, extent (num_pages-1)*4096+1, alignment, dtype, wrong kernel
+    {
+        const wt_ok: op_contract.Facts(GpuWriteTouchArg) = .init(.{
+            .dst_u32 = fakeFacts(&.{ 4, 4096 }, .uint32, 1),
+        });
+        const v = try op_contract.validate(&GPU_WRITE_TOUCH_PAGES_CONTRACT, .metal, &wt_ok, .{ .num_pages = 4 });
+        try op_contract.checkBind(v.ticket(), op_contract.pipelineKernelId(fusion_gen.qwen4_gpu_write_touch_pages_u32_metal_fn));
+        try std.testing.expectError(error.UnvalidatedDispatch, op_contract.checkBind(v.ticket(), op_contract.pipelineKernelId(fusion_gen.qwen4_gpu_prefault_pages_u32_metal_fn)));
+
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&GPU_WRITE_TOUCH_PAGES_CONTRACT, .metal, &wt_ok, .{ .num_pages = 0 }));
+
+        const wt_small: op_contract.Facts(GpuWriteTouchArg) = .init(.{
+            .dst_u32 = fakeFacts(&.{ 3, 4096 }, .uint32, 1),
+        });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&GPU_WRITE_TOUCH_PAGES_CONTRACT, .metal, &wt_small, .{ .num_pages = 4 }));
+
+        var wt_unaligned = wt_ok;
+        var fd = fakeFacts(&.{ 4, 4096 }, .uint32, 1);
+        fd.byte_offset = 2;
+        wt_unaligned.set(.dst_u32, fd);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&GPU_WRITE_TOUCH_PAGES_CONTRACT, .metal, &wt_unaligned, .{ .num_pages = 4 }));
+
+        const wt_bad_dt: op_contract.Facts(GpuWriteTouchArg) = .init(.{
+            .dst_u32 = fakeFacts(&.{ 4, 4096 }, .float32, 1),
+        });
+        try std.testing.expectError(error.InvalidDType, op_contract.validate(&GPU_WRITE_TOUCH_PAGES_CONTRACT, .metal, &wt_bad_dt, .{ .num_pages = 4 }));
     }
 
     // 10. ROPE_INV_FREQ_F32_CONTRACT: wrong dtype refused

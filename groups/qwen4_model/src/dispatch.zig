@@ -1098,6 +1098,41 @@ pub fn encodeGpuPrefaultPages(
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
+pub const GpuWriteTouchPagesSpec = struct {
+    /// Destination buffer `[num_pages, 4096] uint32` (writes 1 zero `u32` per 16 KiB page).
+    dst_u32: qs.Tensor,
+    /// Number of 16 KiB pages to write-touch (`>= 1`).
+    num_pages: u32,
+};
+
+pub fn encodeGpuWriteTouchPages(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: GpuWriteTouchPagesSpec,
+) DispatchError!DispatchResult {
+    const facts: op_contract.Facts(contracts.GpuWriteTouchArg) = .init(.{
+        .dst_u32 = spec.dst_u32.facts(),
+    });
+    const val = try op_contract.validate(&contracts.GPU_WRITE_TOUCH_PAGES_CONTRACT, .metal, &facts, .{ .num_pages = spec.num_pages });
+    const root = graphs.graph_qwen4_gpu_write_touch_pages_u32.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_gpu_write_touch_pages_u32_metal_fn,
+        .msl_source = fusion_gen.qwen4_gpu_write_touch_pages_u32_metal_msl,
+        .math_mode = fusion_gen.qwen4_gpu_write_touch_pages_u32_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
+    const p: graphs.GpuWriteTouchPagesParams = .{ .num_pages = spec.num_pages };
+    const grid = [3]u32{ val.dims.grid_x, 1, 1 };
+    const tg = [3]u32{ 256, 1, 1 };
+    const ticket = val.ticket();
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensor(spec.dst_u32, comptime bufSlot(root, "dst_u32"));
+    try enc.setValue(graphs.GpuWriteTouchPagesParams, &p, comptime paramsSlot(root));
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
 pub const RopeInvFreqF32Spec = struct {
     /// Output `[half_dim] float32` (`half_dim >= 1`).
     out_f32: qs.Tensor,
@@ -1932,6 +1967,7 @@ test "qwen4_model: encodeQsaPoolKPrep matches 6-op stock chain 0-ULP on Metal GP
 
     const Cases = [_]struct { n_blocks: u32, nb_cached: u32, rope_dims: u32, pos_base: u32 }{
         .{ .n_blocks = 1, .nb_cached = 0, .rope_dims = 64, .pos_base = 0 },
+        .{ .n_blocks = 1, .nb_cached = 512, .rope_dims = 64, .pos_base = 0 }, // one decode block
         .{ .n_blocks = 19, .nb_cached = 7, .rope_dims = 64, .pos_base = 0 },
         .{ .n_blocks = 9, .nb_cached = 3, .rope_dims = 128, .pos_base = 0 },
     };

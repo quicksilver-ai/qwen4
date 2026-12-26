@@ -13,11 +13,13 @@ pub const dispatch = @import("dispatch.zig");
 pub const kernel_hook = @import("kernel_hook.zig");
 pub const fusion_generated = @import("qwen4_fusion_generated");
 
-test "qwen4_model: all 40 composable graphs validate comptime and emit Metal 4.0 MSL" {
-    try std.testing.expectEqual(@as(usize, 40), graphs.GRAPHS.len);
+test "qwen4_model: all 41 composable graphs validate comptime and emit Metal 4.0 MSL" {
+    try std.testing.expectEqual(@as(usize, 41), graphs.GRAPHS.len);
     inline for (graphs.GRAPHS) |entry| {
         const abi = comptime fusion.params.deriveRootAbiLayout(entry.graph.single, .metal);
-        const min_bufs: usize = if (std.mem.eql(u8, entry.graph.single.map.id, "qwen4_rope_inv_freq_f32")) 1 else 2;
+        const is_single_buf = std.mem.eql(u8, entry.graph.single.map.id, "qwen4_rope_inv_freq_f32") or
+            std.mem.eql(u8, entry.graph.single.map.id, "qwen4_gpu_write_touch_pages_u32");
+        const min_bufs: usize = if (is_single_buf) 1 else 2;
         try std.testing.expect(abi.buffers.len >= min_bufs and abi.buffers.len <= 10);
     }
     inline for (.{
@@ -48,6 +50,7 @@ test "qwen4_model: all 40 composable graphs validate comptime and emit Metal 4.0
         fusion_generated.qwen4_qkvi_split_bf16_metal_msl,
         fusion_generated.qwen4_hint4l_unpack_g16_u64_metal_msl,
         fusion_generated.qwen4_gpu_prefault_pages_u32_metal_msl,
+        fusion_generated.qwen4_gpu_write_touch_pages_u32_metal_msl,
         fusion_generated.qwen4_quant_bf16_to_q4_g64_metal_msl,
         fusion_generated.qwen4_q4_g64_moe_decode_s1_swiglu_metal_msl,
         fusion_generated.qwen4_q4_g64_moe_decode_s2_sum_shared_metal_msl,
