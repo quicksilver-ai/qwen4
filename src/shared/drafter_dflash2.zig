@@ -25,6 +25,7 @@ const config = @import("../config.zig");
 const route = @import("../route.zig");
 const ckpt = @import("checkpoint_loader.zig");
 const mw = @import("metal_weights.zig");
+const pack_fs = @import("pack_fs.zig");
 const model_weights = @import("model_weights.zig");
 const linear_dispatch = @import("linear_dispatch.zig");
 const spec_tree = @import("spec_tree.zig");
@@ -38,13 +39,15 @@ pub const DEFAULT_TARGET_LAYERS = [_]u32{ 19, 23, 27, 31, 35 };
 
 pub const ScratchCursor = drafter_mtp.ScratchCursor;
 
-pub const DFlash2Error = model_weights.LoadModelError || forward_dataflow.DataflowError || turbonax_dflash2.Error || error{
+pub const DFlash2Error = model_weights.LoadModelError || ckpt.LoadIndexError || forward_dataflow.DataflowError || turbonax_dflash2.Error || error{
     InvalidDFlash2Config,
     InvalidDFlash2TargetLayers,
     InvalidDFlash2Codebook,
     DFlash2DirNotFound,
     DFlash2ConfigNotFound,
     DFlash2WeightsNotFound,
+    /// The drafter folder or its `config.json` exists but cannot be read.
+    DFlash2ReadFailed,
     InvalidDFlash2RingState,
     UnsupportedDFlash2Geometry,
 };
@@ -639,6 +642,36 @@ pub fn validateGeometry(cfg: DFlash2Config, refusal_out: ?*model_weights.Refusal
     }
 }
 
+pub fn openDrafterPack(allocator: Allocator, dir_path: []const u8, refusal_out: ?*model_weights.Refusal) DFlash2Error!pack_fs.ModelPack {
+    return pack_fs.ModelPack.open(allocator, dir_path) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        model_weights.Refusal.setOpt(refusal_out, "drafter folder '{s}': {s}", .{ dir_path, @errorName(err) });
+        return if (err == error.NotFound) error.DFlash2DirNotFound else error.DFlash2ReadFailed;
+    };
+}
+
+pub fn readDrafterConfig(allocator: Allocator, pack: *const pack_fs.ModelPack, refusal_out: ?*model_weights.Refusal) DFlash2Error!DFlash2Config {
+    const bytes_opt = pack.readOptional(allocator, "config.json", 1 << 20) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        model_weights.Refusal.setOpt(refusal_out, "drafter config '{s}/config.json': {s}", .{ pack.path, @errorName(err) });
+        return error.DFlash2ReadFailed;
+    };
+    const bytes = bytes_opt orelse {
+        model_weights.Refusal.setOpt(refusal_out, "drafter folder '{s}' has no config.json", .{pack.path});
+        return error.DFlash2ConfigNotFound;
+    };
+    defer allocator.free(bytes);
+    return DFlash2Config.parseFromJson(allocator, bytes);
+}
+
+/// Takes `pack`, also if it fails.
+fn indexDrafterPack(allocator: Allocator, pack: pack_fs.ModelPack) DFlash2Error!ckpt.CheckpointIndex {
+    return ckpt.indexCheckpointPack(allocator, pack) catch |err| switch (err) {
+        error.NoSafetensorsFound => error.DFlash2WeightsNotFound,
+        else => |e| e,
+    };
+}
+
 /// Validates config, geometry, trunk layer ids, and every required DFlash2 SafeTensors header,
 /// returning the exact GPU arena size with zero weight reads (P02, P09, P12).
 pub fn planFromDir(
@@ -650,17 +683,16 @@ pub fn planFromDir(
     layer_shift: i32,
     refusal_out: ?*model_weights.Refusal,
 ) DFlash2Error!DFlash2OpenPlan {
-    const io = std.Io.Threaded.global_single_threaded.io();
-    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch return error.DFlash2DirNotFound;
-    defer dir.close(io);
+    var pack = try openDrafterPack(allocator, dir_path, refusal_out);
+    const cfg = blk: {
+        errdefer pack.deinit();
+        const parsed = try readDrafterConfig(allocator, &pack, refusal_out);
+        try parsed.validateTrunkLayers(trunk_layers, layer_shift);
+        try validateGeometry(parsed, refusal_out);
+        break :blk parsed;
+    };
 
-    const cfg_bytes = dir.readFileAlloc(io, "config.json", allocator, .limited(1 << 20)) catch return error.DFlash2ConfigNotFound;
-    defer allocator.free(cfg_bytes);
-    const cfg = try DFlash2Config.parseFromJson(allocator, cfg_bytes);
-    try cfg.validateTrunkLayers(trunk_layers, layer_shift);
-    try validateGeometry(cfg, refusal_out);
-
-    var idx = ckpt.indexCheckpointDir(allocator, dir_path) catch return error.DFlash2WeightsNotFound;
+    var idx = try indexDrafterPack(allocator, pack);
     defer idx.deinit();
 
     return planWeightsMeta(allocator, &idx, cfg, active_route, quantize_to_q4, refusal_out);
@@ -784,8 +816,7 @@ fn executePendingQ4Jobs(
     jobs: []const model_weights.PendingMtpQ4Job,
 ) DFlash2Error!void {
     if (jobs.len == 0) return;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    var shard_cache = try mw.ShardFileCache.init(idx.allocator, io, idx.shard_paths);
+    var shard_cache = try mw.ShardFileCache.init(idx.allocator, idx);
     defer shard_cache.deinit();
 
     for (jobs) |job| {
@@ -855,7 +886,7 @@ pub fn loadFromDirWithPlan(
     plan: DFlash2OpenPlan,
 ) DFlash2Error!DFlash2Weights {
     const cfg = plan.config;
-    var idx = ckpt.indexCheckpointDir(allocator, dir_path) catch return error.DFlash2WeightsNotFound;
+    var idx = try indexDrafterPack(allocator, try openDrafterPack(allocator, dir_path, null));
     defer idx.deinit();
 
     // Allocate host job slice BEFORE creating the GPU arena so an allocator OOM cannot leak `arena` (B2).
@@ -875,7 +906,7 @@ pub fn loadFromDirWithPlan(
         pq: ?model_weights.PendingMtpQ4Sink,
 
         fn run(self: @This(), a: *qs.Arena) !DFlash2Weights {
-            var shard_cache = try mw.ShardFileCache.init(self.allocator, std.Io.Threaded.global_single_threaded.io(), self.idx.shard_paths);
+            var shard_cache = try mw.ShardFileCache.init(self.allocator, self.idx);
             defer shard_cache.deinit();
             var sink = model_weights.WeightSink.forLoadWithShards(a, &shard_cache, null);
             return loadWeightsWithSink(self.allocator, &sink, self.idx, self.cfg, self.active_route, self.pq);

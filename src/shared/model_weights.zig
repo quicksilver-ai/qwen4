@@ -388,47 +388,34 @@ pub fn resolveNormConvention(
     idx: *const ckpt.CheckpointIndex,
     prefix: []const u8,
     cfg: config.Config,
-) config.NormConvention {
+) ckpt.ReadShardError!config.NormConvention {
     if (cfg.norm_convention != .unknown) return cfg.norm_convention;
     var nb: [320]u8 = undefined;
-    if (std.fmt.bufPrint(&nb, "{s}.layers.0.attn_hyper_connection.hc_norm.weight", .{prefix})) |probe_k| {
-        if (idx.get(probe_k)) |rec| {
-            if (rec.shard_index < idx.shard_paths.len) {
-                const probe_bytes = @min(@as(usize, @intCast(rec.entry.byteLen())), 4096);
-                var tmp_b: [4096]u8 = undefined;
-                const io = std.Io.Threaded.global_single_threaded.io();
-                const cwd = std.Io.Dir.cwd();
-                if (cwd.openFile(io, idx.shard_paths[rec.shard_index], .{})) |f| {
-                    defer f.close(io);
-                    var rdr = f.reader(io, &.{});
-                    if (rdr.seekTo(rec.file_offset)) |_| {
-                        if (rdr.interface.readSliceAll(tmp_b[0..probe_bytes])) |_| {
-                            var sum: f64 = 0.0;
-                            var n_el: usize = 0;
-                            if (std.mem.eql(u8, rec.entry.dtype, "BF16")) {
-                                n_el = probe_bytes / 2;
-                                for (0..n_el) |k| {
-                                    const bits = std.mem.readInt(u16, tmp_b[k * 2 ..][0..2], .little);
-                                    sum += @as(f64, bf16ToF32(bits));
-                                }
-                            } else if (std.mem.eql(u8, rec.entry.dtype, "F32")) {
-                                n_el = probe_bytes / 4;
-                                for (0..n_el) |k| {
-                                    const bits = std.mem.readInt(u32, tmp_b[k * 4 ..][0..4], .little);
-                                    sum += @as(f64, @as(f32, @bitCast(bits)));
-                                }
-                            }
-                            if (n_el > 0) {
-                                const det = config.detectNormConventionFromMean(sum / @as(f64, @floatFromInt(n_el)));
-                                if (det != .unknown) return det;
-                            }
-                        } else |_| {}
-                    } else |_| {}
-                } else |_| {}
-            }
+    const probe_k = std.fmt.bufPrint(&nb, "{s}.layers.0.attn_hyper_connection.hc_norm.weight", .{prefix}) catch return .delta;
+    const rec = idx.get(probe_k) orelse return .delta;
+    const probe_bytes = @min(@as(usize, @intCast(rec.entry.byteLen())), 4096);
+    var tmp_b: [4096]u8 = undefined;
+    // A wrong guess corrupts every norm weight, so a failed read must stop the load (#45).
+    try idx.readShard(rec.shard_index, rec.file_offset, tmp_b[0..probe_bytes]);
+
+    var sum: f64 = 0.0;
+    var n_el: usize = 0;
+    if (std.mem.eql(u8, rec.entry.dtype, "BF16")) {
+        n_el = probe_bytes / 2;
+        for (0..n_el) |k| {
+            const bits = std.mem.readInt(u16, tmp_b[k * 2 ..][0..2], .little);
+            sum += @as(f64, bf16ToF32(bits));
         }
-    } else |_| {}
-    return .delta;
+    } else if (std.mem.eql(u8, rec.entry.dtype, "F32")) {
+        n_el = probe_bytes / 4;
+        for (0..n_el) |k| {
+            const bits = std.mem.readInt(u32, tmp_b[k * 4 ..][0..4], .little);
+            sum += @as(f64, @as(f32, @bitCast(bits)));
+        }
+    }
+    if (n_el == 0) return .delta;
+    const det = config.detectNormConventionFromMean(sum / @as(f64, @floatFromInt(n_el)));
+    return if (det != .unknown) det else .delta;
 }
 
 /// Returns the first PLE tensor key found in `idx` under `prefix`, or `null` if none exist (P32).
@@ -741,12 +728,11 @@ pub const WeightSink = struct {
         Refusal.setOpt(self.refusal, fmt, args);
     }
 
-    pub fn readShardExactAt(self: *WeightSink, idx: *const ckpt.CheckpointIndex, shard_index: usize, file_offset: u64, dst: []u8) mw.LoadTensorError!void {
+    pub fn readShardExactAt(self: *WeightSink, idx: *const ckpt.CheckpointIndex, shard_index: u32, file_offset: u64, dst: []u8) mw.LoadTensorError!void {
         switch (self.mode) {
             .load => |l| {
                 if (l.shards) |sc| return sc.readExactAt(shard_index, file_offset, dst);
-                if (shard_index >= idx.shard_paths.len) return error.ShardOpenFailed;
-                return mw.readExactAt(std.Io.Threaded.global_single_threaded.io(), idx.shard_paths[shard_index], file_offset, dst);
+                return idx.readShard(shard_index, file_offset, dst);
             },
             .plan => {},
         }
@@ -1637,7 +1623,7 @@ pub fn tryLoadJoinedLinearGroup(
     if (rec0.entry.ndim != 2) return null;
 
     if (std.mem.eql(u8, rec0.entry.dtype, "U32")) {
-        var specs: [N]wval.AffineSpec = undefined;
+        var specs: [N]wval.AffineQuantSpec = undefined;
         var s_f16: [N]bool = undefined;
         var b_f16: [N]bool = undefined;
         var k_packed: u64 = 0;
@@ -3048,7 +3034,7 @@ pub fn loadModelWeightsWithOptions(
     quant_map: ?*const config.QuantMap,
     opts: LoadOptions,
 ) LoadModelError!LoadedQwen4Weights {
-    var shard_cache = try mw.ShardFileCache.init(allocator, std.Io.Threaded.global_single_threaded.io(), idx.shard_paths);
+    var shard_cache = try mw.ShardFileCache.init(allocator, idx);
     defer shard_cache.deinit();
     var sink = WeightSink.forLoadWithShards(arena, &shard_cache, opts.refusal);
     return loadModelWeightsWithSink(allocator, &sink, idx, cfg, active_route, quant_map, opts);
@@ -3308,12 +3294,10 @@ fn loadModelWeightsWithSink(
     defer if (local_quant_map) |*qm| qm.deinit();
     const quant_map: ?*const config.QuantMap = if (quant_map_override) |qm|
         qm
-    else if (active_route == .oq4e and idx.shard_paths.len > 0) blk_qm: {
-        if (std.fs.path.dirname(idx.shard_paths[0])) |model_dir| {
-            local_quant_map = try config.loadQuantConfigFromDir(allocator, model_dir);
-            if (local_quant_map) |*qm| break :blk_qm qm;
-        }
-        break :blk_qm null;
+    else if (active_route == .oq4e) blk_qm: {
+        const pack = if (idx.pack) |*p| p else break :blk_qm null;
+        local_quant_map = try config.loadQuantConfigFromPack(allocator, pack);
+        break :blk_qm if (local_quant_map) |*qm| qm else null;
     } else null;
 
     var resolved_cfg = cfg;
@@ -3321,7 +3305,7 @@ fn loadModelWeightsWithSink(
         resolved_cfg.norm_convention = nc;
     } else if (resolved_cfg.norm_convention == .unknown) {
         resolved_cfg.norm_convention = if (!sink.isPlan())
-            resolveNormConvention(idx, prefix, cfg)
+            try resolveNormConvention(idx, prefix, cfg)
         else
             .delta;
     }
@@ -3582,8 +3566,6 @@ fn loadModelWeightsWithSink(
 /// Missing override keys are allowed; present keys with wrong dtype/size or I/O errors fail closed.
 pub fn maybeOverridePleHash(idx: *const ckpt.CheckpointIndex, layer_base: []const u8, hash: *ple_hash.NgramHash, refusal_out: ?*Refusal) LoadModelError!void {
     try validatePleHashOverride(idx, layer_base, hash.ngram_size, hash.n_heads, refusal_out);
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const cwd = std.Io.Dir.cwd();
     const fields = .{
         .{ ".ple.ple_embedding.layer_multipliers", hash.multipliers[0..hash.ngram_size] },
         .{ ".ple.ple_embedding.ngram_heads_offsets", hash.offsets[0..hash.n_heads] },
@@ -3593,11 +3575,10 @@ pub fn maybeOverridePleHash(idx: *const ckpt.CheckpointIndex, layer_base: []cons
         var kb: [320]u8 = undefined;
         const key = std.fmt.bufPrint(&kb, "{s}{s}", .{ layer_base, f[0] }) catch return error.InvalidPleHashOverride;
         if (idx.get(key)) |rec| {
-            const file = cwd.openFile(io, idx.shard_paths[rec.shard_index], .{}) catch return error.PleHashReadFailed;
-            defer file.close(io);
-            var rdr = file.reader(io, &.{});
-            rdr.seekTo(rec.file_offset) catch return error.PleHashReadFailed;
-            rdr.interface.readSliceAll(std.mem.sliceAsBytes(f[1])) catch return error.PleHashReadFailed;
+            idx.readShard(rec.shard_index, rec.file_offset, std.mem.sliceAsBytes(f[1])) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.PleHashReadFailed,
+            };
         }
     }
 }

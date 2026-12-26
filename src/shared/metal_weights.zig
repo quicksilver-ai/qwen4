@@ -11,62 +11,57 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const ckpt = @import("checkpoint_loader.zig");
+const pack_fs = @import("pack_fs.zig");
 
-pub const LoadTensorError = qs.Error || error{
+pub const LoadTensorError = qs.Error || ckpt.ReadShardError || error{
     TensorNotFound,
     UnsupportedSafetensorsDType,
     RankTooHigh,
     DimOutOfRange,
     ByteLengthMismatch,
-    ShardOpenFailed,
-    ShardReadFailed,
     HostSliceUnavailable,
     OutOfMemory,
 };
 
-/// Open-once shard file handle table for checkpoint weight loading (`qwen4#72`).
-/// Lazily opens each referenced SafeTensors shard at most once and serves all subsequent
-/// reads via positional `readPositionalAll` (zero per-chunk `open`/`close` syscalls).
+/// Open-once shard file handle table for checkpoint weight loading (`qwen4#72`),
+/// backed by `pack_fs.Shard` (`#44`). Lazily opens each referenced SafeTensors shard
+/// at most once via `CheckpointIndex.openShard` and serves all subsequent reads via
+/// positional `pread` (zero per-chunk `open`/`close` syscalls).
 pub const ShardFileCache = struct {
     allocator: std.mem.Allocator,
-    io: std.Io,
-    shard_paths: []const []u8,
-    files: []?std.Io.File,
+    idx: *const ckpt.CheckpointIndex,
+    shards: []?pack_fs.Shard,
     open_calls: usize = 0,
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, shard_paths: []const []u8) error{OutOfMemory}!ShardFileCache {
-        const files = try allocator.alloc(?std.Io.File, shard_paths.len);
-        @memset(files, null);
+    pub fn init(allocator: std.mem.Allocator, idx: *const ckpt.CheckpointIndex) error{OutOfMemory}!ShardFileCache {
+        const shards = try allocator.alloc(?pack_fs.Shard, idx.shard_names.len);
+        @memset(shards, null);
         return .{
             .allocator = allocator,
-            .io = io,
-            .shard_paths = shard_paths,
-            .files = files,
+            .idx = idx,
+            .shards = shards,
         };
     }
 
     pub fn deinit(self: *ShardFileCache) void {
-        for (self.files) |*f_opt| {
-            if (f_opt.*) |f| {
-                f.close(self.io);
-                f_opt.* = null;
+        for (self.shards) |*sh_opt| {
+            if (sh_opt.*) |*sh| {
+                sh.close();
+                sh_opt.* = null;
             }
         }
-        self.allocator.free(self.files);
-        self.files = &.{};
+        self.allocator.free(self.shards);
+        self.shards = &.{};
     }
 
-    pub fn readExactAt(self: *ShardFileCache, shard_index: usize, file_offset: u64, dst: []u8) LoadTensorError!void {
+    pub fn readExactAt(self: *ShardFileCache, shard_index: u32, file_offset: u64, dst: []u8) LoadTensorError!void {
         if (dst.len == 0) return;
-        if (shard_index >= self.files.len) return error.ShardOpenFailed;
-        const f: std.Io.File = self.files[shard_index] orelse blk_open: {
-            const opened = std.Io.Dir.cwd().openFile(self.io, self.shard_paths[shard_index], .{}) catch return error.ShardOpenFailed;
-            self.files[shard_index] = opened;
+        if (shard_index >= self.shards.len) return error.ShardOpenFailed;
+        if (self.shards[shard_index] == null) {
+            self.shards[shard_index] = try self.idx.openShard(shard_index);
             self.open_calls += 1;
-            break :blk_open opened;
-        };
-        const got = f.readPositionalAll(self.io, dst, file_offset) catch return error.ShardReadFailed;
-        if (got != dst.len) return error.ShardReadFailed;
+        }
+        self.shards[shard_index].?.readAt(file_offset, dst) catch return error.ShardReadFailed;
     }
 };
 
@@ -83,28 +78,16 @@ pub fn safetensorsDTypeToQs(tag: []const u8) LoadTensorError!qs.DType {
     return error.UnsupportedSafetensorsDType;
 }
 
-pub fn readExactAt(io: std.Io, path: []const u8, file_offset: u64, dst: []u8) LoadTensorError!void {
-    if (dst.len == 0) return;
-    const cwd = std.Io.Dir.cwd();
-    const f = cwd.openFile(io, path, .{}) catch return error.ShardOpenFailed;
-    defer f.close(io);
-    const got = f.readPositionalAll(io, dst, file_offset) catch return error.ShardReadFailed;
-    if (got != dst.len) return error.ShardReadFailed;
-}
-
 fn readShardExact(
     shards_opt: ?*ShardFileCache,
-    io: std.Io,
     idx: *const ckpt.CheckpointIndex,
-    shard_index: usize,
+    shard_index: u32,
     file_offset: u64,
     dst: []u8,
 ) LoadTensorError!void {
     if (shards_opt) |sc| return sc.readExactAt(shard_index, file_offset, dst);
-    if (shard_index >= idx.shard_paths.len) return error.ShardOpenFailed;
-    return readExactAt(io, idx.shard_paths[shard_index], file_offset, dst);
+    return idx.readShard(shard_index, file_offset, dst);
 }
-
 /// Loads one named tensor from `idx` directly into a `qs.Arena`-backed Metal `qs.Tensor`.
 pub fn loadTensor(
     arena: *qs.Arena,
@@ -147,8 +130,7 @@ pub fn loadTensorCached(
     const want_bytes = rec.entry.byteLen();
     if (dst_bytes.len != want_bytes) return error.ByteLengthMismatch;
 
-    const io = std.Io.Threaded.global_single_threaded.io();
-    try readShardExact(shards_opt, io, idx, rec.shard_index, rec.file_offset, dst_bytes);
+    try readShardExact(shards_opt, idx, rec.shard_index, rec.file_offset, dst_bytes);
     return t;
 }
 
@@ -196,8 +178,7 @@ pub fn loadTensorIntoCached(
     const want_bytes = rec.entry.byteLen();
     if (dst_bytes.len != want_bytes) return error.ByteLengthMismatch;
 
-    const io = std.Io.Threaded.global_single_threaded.io();
-    try readShardExact(shards_opt, io, idx, rec.shard_index, rec.file_offset, dst_bytes);
+    try readShardExact(shards_opt, idx, rec.shard_index, rec.file_offset, dst_bytes);
 }
 
 /// Loads a large PLE table tensor (up to 32 GiB) wrapped as `uint64 [pages, 512]` (4096 B/page)
@@ -226,8 +207,7 @@ pub fn loadWrappedPleTableCached(
     const dst_all = std.mem.sliceAsBytes(t.hostSlice(u64) orelse return error.HostSliceUnavailable);
     @memset(dst_all[@intCast(raw_len)..], 0);
 
-    const io = std.Io.Threaded.global_single_threaded.io();
-    try readShardExact(shards_opt, io, idx, rec.shard_index, rec.file_offset, dst_all[0..@intCast(raw_len)]);
+    try readShardExact(shards_opt, idx, rec.shard_index, rec.file_offset, dst_all[0..@intCast(raw_len)]);
     return t;
 }
 
@@ -340,14 +320,12 @@ fn loadOrPlanQuantizedPle(
         const dst_all = std.mem.sliceAsBytes(t.hostSlice(u64) orelse return error.HostSliceUnavailable);
         @memset(dst_all[@intCast(total_bytes)..], 0);
 
-        const io = std.Io.Threaded.global_single_threaded.io();
         var local_cache: ?ShardFileCache = if (shards_opt == null)
-            try ShardFileCache.init(idx.allocator, io, idx.shard_paths)
+            try ShardFileCache.init(idx.allocator, idx)
         else
             null;
         defer if (local_cache) |*lc| lc.deinit();
         const active_cache: *ShardFileCache = shards_opt orelse &local_cache.?;
-
         const CHUNK_ROWS: usize = 512;
         var w_buf: [CHUNK_ROWS * 64]u8 = undefined;
         var s_buf: [CHUNK_ROWS * 8]u8 = undefined;
@@ -420,7 +398,6 @@ pub fn loadWrappedPleTableAnyCached(
     if (try loadOrPlanQuantizedPle(arena, idx, shards_opt, layer_base)) |q4_res| return q4_res;
 
     var kb: [384]u8 = undefined;
-    const io = std.Io.Threaded.global_single_threaded.io();
 
     // 1. Check sharded `ngram_embedding.shard_0.weight .. shard_K.weight`
     const s0_key = std.fmt.bufPrint(&kb, "{s}.ple.ple_embedding.ngram_embedding.shard_0.weight", .{layer_base}) catch return null;
@@ -448,7 +425,7 @@ pub fn loadWrappedPleTableAnyCached(
             const sk = std.fmt.bufPrint(&kb, "{s}.ple.ple_embedding.ngram_embedding.shard_{d}.weight", .{ layer_base, si }) catch unreachable;
             const rec = idx.get(sk).?;
             const len: usize = @intCast(rec.entry.byteLen());
-            try readShardExact(shards_opt, io, idx, rec.shard_index, rec.file_offset, dst_all[off .. off + len]);
+            try readShardExact(shards_opt, idx, rec.shard_index, rec.file_offset, dst_all[off .. off + len]);
             off += len;
         }
         return .{ .table = t, .format = det.fmt, .row_bytes = det.row_bytes, .shard_count = n_shards };
@@ -530,27 +507,30 @@ test "metal_weights: ShardFileCache opens each shard once across many positional
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    var data: [4096]u8 = undefined;
-    for (&data, 0..) |*b, i| b.* = @truncate(i * 37 +% 13);
-    try tmp.dir.writeFile(io, .{ .sub_path = "shard0.bin", .data = &data });
+    const hdr = "{\"x\":{\"dtype\":\"U8\",\"shape\":[4096],\"data_offsets\":[0,4096]}}";
+    var file_bytes: [8 + hdr.len + 4096]u8 = undefined;
+    std.mem.writeInt(u64, file_bytes[0..8], hdr.len, .little);
+    @memcpy(file_bytes[8 .. 8 + hdr.len], hdr);
+    const data_start: usize = 8 + hdr.len;
+    for (0..4096) |i| file_bytes[data_start + i] = @truncate(i * 37 +% 13);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = &file_bytes });
 
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(dir_path);
-    const p0 = try std.fs.path.join(testing.allocator, &.{ dir_path, "shard0.bin" });
-    defer testing.allocator.free(p0);
-    const paths = [_][]u8{p0};
+    var idx = try ckpt.indexCheckpointDir(testing.allocator, dir_path);
+    defer idx.deinit();
 
-    var cache = try ShardFileCache.init(testing.allocator, io, &paths);
+    var cache = try ShardFileCache.init(testing.allocator, &idx);
     defer cache.deinit();
 
     var buf: [32]u8 = undefined;
     for (0..200) |iter| {
-        const off: u64 = @intCast((iter * 19) % (data.len - buf.len));
+        const off: u64 = @intCast((iter * 19) % (file_bytes.len - buf.len));
         try cache.readExactAt(0, off, &buf);
-        try testing.expectEqualSlices(u8, data[@intCast(off) ..][0..buf.len], &buf);
+        try testing.expectEqualSlices(u8, file_bytes[@intCast(off) ..][0..buf.len], &buf);
     }
     try testing.expectEqual(@as(usize, 1), cache.open_calls);
     // Out-of-bounds read fails closed with ShardReadFailed.
-    try testing.expectError(error.ShardReadFailed, cache.readExactAt(0, data.len - 16, &buf));
+    try testing.expectError(error.ShardReadFailed, cache.readExactAt(0, file_bytes.len - 16, &buf));
     try testing.expectError(error.ShardOpenFailed, cache.readExactAt(1, 0, &buf));
 }
