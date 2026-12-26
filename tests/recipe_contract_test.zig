@@ -53,6 +53,7 @@ const FORBIDDEN_TOKENS = [_][]const u8{
     "min_gpu_cores",
     "max_gpu_cores",
     "\n  name:",
+    "\noptions:",
 };
 
 fn validateRecipeBytes(
@@ -399,5 +400,51 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
         try testing.expectEqual(@as(usize, 2), sel.chain.len);
         try testing.expectEqualStrings("rdna4/default", set.recipes[sel.chain[0]].name);
         try testing.expectEqualStrings("rdna4/gfx1201-r9700", set.recipes[sel.chain[1]].name);
+    }
+}
+
+test "recipe_contract: exported qs_engine_options_schema_v1 validates every recipe serve.engine_options" {
+    const os = qwen4.route.options_schema;
+    const alloc = testing.allocator;
+
+    const needed = qwen4.engine_entry.qs_engine_options_schema_v1(null, 0);
+    try testing.expect(needed > 0 and needed <= os.MAX_OPTIONS_SCHEMA_BYTES);
+    const schema_json = try alloc.alloc(u8, needed);
+    defer alloc.free(schema_json);
+    try testing.expectEqual(needed, qwen4.engine_entry.qs_engine_options_schema_v1(schema_json.ptr, schema_json.len));
+
+    var diag: os.OptionsDiagnostic = .{};
+    var schema = try os.parseOptionsSchemaJson(alloc, schema_json, &diag);
+    defer schema.deinit();
+    try testing.expect(!schema.newer_format);
+
+    for (RECIPE_SPECS) |spec| {
+        if (spec.expected_route) |r| {
+            const j = try std.fmt.allocPrint(alloc, "{{\"route\":\"{s}\"}}", .{r});
+            defer alloc.free(j);
+            try os.validateOptionsJson(alloc, &schema, j, &diag);
+        }
+        if (spec.expected_prefill_chunk) |c| {
+            const j = try std.fmt.allocPrint(alloc, "{{\"prefill_chunk\":{d}}}", .{c});
+            defer alloc.free(j);
+            try os.validateOptionsJson(alloc, &schema, j, &diag);
+        }
+        if (spec.expected_draft_model) |dm| {
+            const j = try std.fmt.allocPrint(alloc, "{{\"draft_model\":\"{s}\"}}", .{dm});
+            defer alloc.free(j);
+            try os.validateOptionsJson(alloc, &schema, j, &diag);
+        }
+    }
+    for (RDNA_RECIPE_SPECS) |spec| {
+        if (spec.expected_route) |r| {
+            const j = try std.fmt.allocPrint(alloc, "{{\"route\":\"{s}\"}}", .{r});
+            defer alloc.free(j);
+            try os.validateOptionsJson(alloc, &schema, j, &diag);
+        }
+        if (spec.expected_prefill_chunk) |c| {
+            const j = try std.fmt.allocPrint(alloc, "{{\"prefill_chunk\":{d}}}", .{c});
+            defer alloc.free(j);
+            try os.validateOptionsJson(alloc, &schema, j, &diag);
+        }
     }
 }

@@ -105,10 +105,12 @@ pub fn build(b: *std.Build) void {
     const abi_wf = b.addWriteFiles();
     _ = abi_wf.addCopyFile(qs_abi_dep.path("packages/quickengine/src/engine_abi.zig"), "engine_abi.zig");
     _ = abi_wf.addCopyFile(qs_abi_dep.path("packages/quickengine/src/model_vtable.zig"), "model_vtable.zig");
+    _ = abi_wf.addCopyFile(qs_abi_dep.path("packages/quickengine/src/options_schema.zig"), "options_schema.zig");
     const abi_root = abi_wf.add(
         "abi_root.zig",
         \\pub const engine_abi = @import("engine_abi.zig");
         \\pub const model_vtable = @import("model_vtable.zig");
+        \\pub const options_schema = @import("options_schema.zig");
         \\
     );
     const quickengine_abi_mod = b.createModule(.{

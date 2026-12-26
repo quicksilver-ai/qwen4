@@ -14,6 +14,35 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+pub const options_schema = @import("quickengine_abi").options_schema;
+
+/// Single source of truth for every open-time engine option accepted by `qwen4`
+/// (`serve.engine_options` / `--engine-options`, #58 / quicksilver#1656).
+/// Exported via `qs_engine_options_schema_v1` and enforced by `parseOptionsJsonWithDiag`.
+pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
+    .{
+        .name = "route",
+        .kind = .choice,
+        .default_json = "\"auto\"",
+        .choices = &.{ "auto", "hint8", "oq4e", "rdna_gguf" },
+        .help = "Execution route (auto detects from the model pack).",
+    },
+    .{
+        .name = "prefill_chunk",
+        .kind = .integer,
+        .default_json = "512",
+        .min_int = 1,
+        .max_int = std.math.maxInt(u32),
+        .help = "Prefill chunk size in tokens (clamped to context window).",
+    },
+    .{
+        .name = "draft_model",
+        .kind = .path,
+        .default_json = "\"\"",
+        .applies_to = &.{"hint8"},
+        .help = "Optional DFlash2 draft model directory (relative to model_dir; empty disables).",
+    },
+};
 
 pub const RequestedRoute = enum {
     auto,
@@ -118,19 +147,36 @@ pub fn resolveDraftModelPath(
     return try std.fs.path.resolve(allocator, &.{ model_dir, trimmed });
 }
 
-/// Parses `Open.options_json` strictly (fail-closed on malformed JSON, non-object JSON,
-/// unknown keys, invalid `"route"` values, non-positive/non-integer `"prefill_chunk"`, or
-/// non-string `"draft_model"`).
-/// When `bad_key_out` is provided, writes the offending key name into it on key/value errors.
-pub fn parseOptionsJsonDetailed(
+/// Parses `Open.options_json` strictly through `options_schema.validateOptionsJsonSpecs`
+/// against `ENGINE_OPTIONS` (single source of truth for schema export and runtime validation).
+/// Fails closed on malformed JSON, non-object JSON, unknown keys, wrong types, invalid choices,
+/// or out-of-range integers. When `diag_out` is provided, populates it with the key name and
+/// allowed values/bounds on refusal.
+pub fn parseOptionsJsonWithDiag(
     allocator: Allocator,
     raw: []const u8,
-    bad_key_out: ?*[64]u8,
-    bad_key_len_out: ?*usize,
+    diag_out: ?*options_schema.OptionsDiagnostic,
 ) ParseError!EngineOptions {
-    if (bad_key_len_out) |lp| lp.* = 0;
+    if (diag_out) |d| {
+        d.len = 0;
+        d.key_len = 0;
+    }
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0) return .{};
+
+    var local_diag: options_schema.OptionsDiagnostic = .{};
+    const diag = diag_out orelse &local_diag;
+    options_schema.validateOptionsJsonSpecs(allocator, &ENGINE_OPTIONS, trimmed, diag) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidOptions => {
+            const bad_key = diag.key();
+            if (bad_key.len == 0) return error.InvalidOptionsJson;
+            if (std.mem.eql(u8, bad_key, "route")) return error.InvalidRouteValue;
+            if (std.mem.eql(u8, bad_key, "prefill_chunk")) return error.InvalidPrefillChunkValue;
+            if (std.mem.eql(u8, bad_key, "draft_model")) return error.InvalidDraftModelValue;
+            return error.UnknownOptionKey;
+        },
+    };
 
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -138,9 +184,7 @@ pub fn parseOptionsJsonDetailed(
     };
     defer parsed.deinit();
 
-    if (parsed.value != .object) return error.InvalidOptionsJson;
     const obj = parsed.value.object;
-
     var opts: EngineOptions = .{};
     errdefer opts.deinit(allocator);
     var it = obj.iterator();
@@ -148,28 +192,10 @@ pub fn parseOptionsJsonDetailed(
         const k = entry.key_ptr.*;
         const v = entry.value_ptr.*;
         if (std.mem.eql(u8, k, "route")) {
-            if (v != .string) {
-                recordBadKey(k, bad_key_out, bad_key_len_out);
-                return error.InvalidRouteValue;
-            }
-            opts.route = RequestedRoute.parse(v.string) orelse {
-                recordBadKey(k, bad_key_out, bad_key_len_out);
-                return error.InvalidRouteValue;
-            };
+            opts.route = RequestedRoute.parse(v.string) orelse return error.InvalidRouteValue;
         } else if (std.mem.eql(u8, k, "prefill_chunk")) {
-            if (v != .integer or v.integer <= 0) {
-                recordBadKey(k, bad_key_out, bad_key_len_out);
-                return error.InvalidPrefillChunkValue;
-            }
-            opts.prefill_chunk = std.math.cast(u32, v.integer) orelse {
-                recordBadKey(k, bad_key_out, bad_key_len_out);
-                return error.InvalidPrefillChunkValue;
-            };
+            opts.prefill_chunk = std.math.cast(u32, v.integer) orelse return error.InvalidPrefillChunkValue;
         } else if (std.mem.eql(u8, k, "draft_model")) {
-            if (v != .string) {
-                recordBadKey(k, bad_key_out, bad_key_len_out);
-                return error.InvalidDraftModelValue;
-            }
             if (opts.draft_model) |old| {
                 allocator.free(old);
                 opts.draft_model = null;
@@ -179,11 +205,28 @@ pub fn parseOptionsJsonDetailed(
                 opts.draft_model = try allocator.dupe(u8, dm_trim);
             }
         } else {
-            recordBadKey(k, bad_key_out, bad_key_len_out);
             return error.UnknownOptionKey;
         }
     }
     return opts;
+}
+
+/// Parses `Open.options_json` strictly and optionally copies the offending key name into
+/// `bad_key_out`/`bad_key_len_out` on key/value errors.
+pub fn parseOptionsJsonDetailed(
+    allocator: Allocator,
+    raw: []const u8,
+    bad_key_out: ?*[64]u8,
+    bad_key_len_out: ?*usize,
+) ParseError!EngineOptions {
+    if (bad_key_len_out) |lp| lp.* = 0;
+    var diag: options_schema.OptionsDiagnostic = .{};
+    return parseOptionsJsonWithDiag(allocator, raw, &diag) catch |err| {
+        if (diag.key().len > 0) {
+            recordBadKey(diag.key(), bad_key_out, bad_key_len_out);
+        }
+        return err;
+    };
 }
 
 fn recordBadKey(k: []const u8, buf_opt: ?*[64]u8, len_opt: ?*usize) void {
@@ -325,4 +368,34 @@ test "route: resolveRoute enforces auto selection and fail-closed cross-route mi
     try testing.expectError(error.UnsupportedPackFormat, resolveRoute(.auto, .unknown));
     try testing.expectError(error.UnsupportedPackFormat, resolveRoute(.hint8, .unknown));
     try testing.expectError(error.UnsupportedPackFormat, resolveRoute(.oq4e, .unknown));
+}
+
+test "route: ENGINE_OPTIONS passes checkOptionSpecs and parseOptionsJsonWithDiag reports allowed values" {
+    const testing = std.testing;
+    var diag: options_schema.OptionsDiagnostic = .{};
+    try options_schema.checkOptionSpecs(testing.allocator, &ENGINE_OPTIONS, &diag);
+
+    try testing.expectError(error.UnknownOptionKey, parseOptionsJsonWithDiag(testing.allocator, "{\"typo_opt\":1}", &diag));
+    try testing.expectEqualStrings("typo_opt", diag.key());
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "typo_opt") != null);
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "route") != null);
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "prefill_chunk") != null);
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "draft_model") != null);
+
+    try testing.expectError(error.InvalidRouteValue, parseOptionsJsonWithDiag(testing.allocator, "{\"route\":\"bf16\"}", &diag));
+    try testing.expectEqualStrings("route", diag.key());
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "hint8") != null);
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "oq4e") != null);
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "rdna_gguf") != null);
+
+    try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prefill_chunk\":0}", &diag));
+    try testing.expectEqualStrings("prefill_chunk", diag.key());
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "at least 1") != null);
+
+    // Route-scoped option (`draft_model` applies_to=["hint8"]) with a valid path value is accepted
+    // regardless of `route` pin (`oq4e`).
+    var valid_oq4e = try parseOptionsJsonWithDiag(testing.allocator, "{\"route\":\"oq4e\",\"draft_model\":\"../drafter\"}", &diag);
+    defer valid_oq4e.deinit(testing.allocator);
+    try testing.expectEqual(RequestedRoute.oq4e, valid_oq4e.route);
+    try testing.expectEqualStrings("../drafter", valid_oq4e.draft_model.?);
 }
