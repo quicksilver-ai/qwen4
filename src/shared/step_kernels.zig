@@ -53,6 +53,8 @@ pub const DenseAttention = enum {
 pub const SparseAttention = enum {
     /// One row, history and new token in one KV buffer.
     decode_parts,
+    /// Multiple rows in a line, history and new tokens in one KV buffer.
+    decode_parts_batched,
     /// The same splits per row, new tokens in their own KV buffer.
     decode_parts_tree,
 
@@ -92,7 +94,12 @@ pub fn choose(pack: Pack, shape: Shape, rows: u32) ?Kernels {
         .experts = experts(pack, rows) orelse return null,
         .ple = if (shape == .tree) .tree_conv else .dilated_conv,
         .dense = if (shape == .decode or pack == .oq4e) .sdpa else .sdpa_tree,
-        .sparse = if (shape == .decode) .decode_parts else if (pack == .oq4e) null else .decode_parts_tree,
+        .sparse = if (shape == .decode)
+            .decode_parts
+        else if (pack == .oq4e)
+            .decode_parts_batched
+        else
+            .decode_parts_tree,
     };
 }
 
@@ -122,7 +129,8 @@ test "step_kernels: plain decode keeps the rule, and the open defects of #84 are
             const line = choose(pack, .line, rows).?;
             try std.testing.expect(line.ple.equalsDecode() and line.dense.equalsDecode());
             try std.testing.expectEqual(pack == .hint4l and rows > 3, !line.experts.equalsDecode());
-            try std.testing.expectEqual(pack == .oq4e, line.sparse == null);
+            try std.testing.expect(line.sparse.?.equalsDecode());
+            try std.testing.expectEqual(if (pack == .oq4e) SparseAttention.decode_parts_batched else SparseAttention.decode_parts_tree, line.sparse.?);
             const tree = choose(pack, .tree, rows);
             try std.testing.expectEqual(pack == .oq4e, tree == null);
             if (tree) |t| try std.testing.expect(t.ple.equalsDecode() and t.dense.equalsDecode());

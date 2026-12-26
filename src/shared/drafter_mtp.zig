@@ -648,7 +648,10 @@ pub fn encodeObserveTrunk(
                 const h_sl = try viewAs(try h_stream.advanceBytes(ci * @as(usize, @intCast(kh)) * 2), &.{ @intCast(clen), kh }, .bfloat16);
                 const t_sl = try viewAs(try host.tok_ids.advanceBytes((ci + 1) * 4), &.{@intCast(clen)}, .int32);
                 const max_new_b: usize = (cur.qsa_tail_len + clen) / ratio;
-                const offs_sl = try viewAs(try host.qsa_offs.advanceBytes(qsa_offs_cursor * 4), &.{@intCast(@max(max_new_b, 1))}, .int32);
+                const offs_sl: ?qs.Tensor = if (max_new_b > 0)
+                    try viewAs(try host.qsa_offs.advanceBytes(qsa_offs_cursor * 4), &.{@intCast(max_new_b)}, .int32)
+                else
+                    null;
                 const nb_before = cur.qsa_nb_cached;
                 try encodeMtpObservePairs(dev, pcache, enc, scratch, weights, mtp_w, cfg, mtp_st, &cur, h_sl, t_sl, pos_offset + 1 + @as(u32, @intCast(ci)), offs_sl, host.ones_lr, host.two_s);
                 qsa_offs_cursor += @intCast(cur.qsa_nb_cached - nb_before);
@@ -668,7 +671,10 @@ pub fn encodeObserveTrunk(
                 const h_sl = try viewAs(try h_stream.advanceBytes(ci * @as(usize, @intCast(kh)) * 2), &.{ @intCast(clen), kh }, .bfloat16);
                 const t_sl = try viewAs(try host.tok_ids.advanceBytes((ci + 1) * 4), &.{@intCast(clen)}, .int32);
                 const max_new_b: usize = (cur.qsa_tail_len + clen) / ratio;
-                const offs_sl = try viewAs(try host.qsa_offs.advanceBytes(qsa_offs_cursor * 4), &.{@intCast(@max(max_new_b, 1))}, .int32);
+                const offs_sl: ?qs.Tensor = if (max_new_b > 0)
+                    try viewAs(try host.qsa_offs.advanceBytes(qsa_offs_cursor * 4), &.{@intCast(max_new_b)}, .int32)
+                else
+                    null;
                 const nb_before = cur.qsa_nb_cached;
                 try encodeMtpObservePairs(dev, pcache, enc, scratch, weights, mtp_w, cfg, mtp_st, &cur, h_sl, t_sl, pos_offset + 1 + @as(u32, @intCast(ci)), offs_sl, host.ones_lr, host.two_s);
                 qsa_offs_cursor += @intCast(cur.qsa_nb_cached - nb_before);

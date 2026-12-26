@@ -9857,10 +9857,11 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
         defer vt.close.?(handle);
         try std.testing.expect(ov.isOk());
         try std.testing.expectEqual(@as(u32, 4), qwen4.vtable.internalMaxDraftTokens(handle));
-        try std.testing.expect(qwen4.vtable.oq4eCanDraftPrompt(handle, 16));
-        try std.testing.expect(qwen4.vtable.oq4eCanDraftPrompt(handle, 2046));
-        try std.testing.expect(!qwen4.vtable.oq4eCanDraftPrompt(handle, 2047));
-        try std.testing.expect(!qwen4.vtable.oq4eCanDraftPrompt(handle, 2600));
+        try std.testing.expectEqual(@as(u32, 4), qwen4.vtable.maxDraftAt(handle, 2046));
+        try std.testing.expectEqual(@as(u32, 1), qwen4.vtable.maxDraftAt(handle, 2049));
+        try std.testing.expectEqual(@as(u32, 0), qwen4.vtable.maxDraftAt(handle, 2050));
+        try std.testing.expectEqual(std.math.maxInt(u32), qwen4.vtable.maxDraftAt(handle, 2051));
+        try std.testing.expectEqual(std.math.maxInt(u32), qwen4.vtable.maxDraftAt(handle, 2600));
 
         const CheckCase = struct { past: usize, drafts: []const u32, accept: u32 };
         const cases = [_]CheckCase{
@@ -9869,6 +9870,8 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
             .{ .past = 16, .drafts = &.{ 11, 22, 33, 44 }, .accept = 4 },
             .{ .past = 1021, .drafts = &.{ 51, 52, 53, 54, 55 }, .accept = 3 }, // straddles 1024!
             .{ .past = 1100, .drafts = &.{ 61, 62, 63 }, .accept = 1 },
+            .{ .past = 2051, .drafts = &.{ 71, 72, 73, 74 }, .accept = 2 }, // first sparse token (NS=64 vs NS=65, tail=3->0)!
+            .{ .past = 2600, .drafts = &.{ 81, 82, 83, 84, 85, 86, 87 }, .accept = 4 }, // deep sparse 8-row verify + partial accept!
         };
         const prompt_buf = try alloc.alloc(u32, 2600);
         defer alloc.free(prompt_buf);
@@ -9975,9 +9978,8 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
             std.debug.print("[oq4e-mtp-e2e] PASS past={d} drafts={d} accept={d} (0-ULP verify + post-commit)\n", .{ tc.past, tc.drafts.len, tc.accept });
         }
 
-        // Test 1-CB chained `runGreedySpeculativeRound` on `past = 16`, AND red-first fail-closed
-        // refusal in BOTH verify (`verifyLinearStep` -> `.unsupported`) and drafter (`n_draft == 0`)
-        // past `PROVED_OQ4E_VERIFY_MAX_KEYS` (`past = 2600`).
+        // Test 1-CB chained `runGreedySpeculativeRound` on `past = 16` and `past = 2600` (sparse!),
+        // AND dense->sparse 2052 boundary enforcement (`maxDraft(2051, kv_pos)`).
         {
             var sl_ch: u64 = 99;
             var c_ch: u32 = 0;
@@ -9994,8 +9996,9 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
             try std.testing.expectEqual(@as(u32, 4), nd);
         }
         {
-            // Isolated red-first owner-guard test at `past = 2046` with 4 drafts (`total_kv = 2051`):
-            // 2051 is STILL dense (`useSparseQsaForChunk == false`), so ONLY `oq4eCanVerifyAt` refuses it!
+            // Dense->sparse boundary at `past = 2046`: 4 drafts (`total_kv = 2051`, dense) succeeds,
+            // 5 drafts (`total_kv = 2052`, crosses boundary) is refused pre-GPU, and at `past = 2050`
+            // (`maxDraft == 0`) even 1 draft is refused and `runGreedySpeculativeRound` returns `n_draft == 0`.
             var sl_cap: u64 = 99;
             var c_cap: u32 = 0;
             const hint: qwen4.vtable.CacheHint = .{};
@@ -10004,17 +10007,23 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
             var pf_buf: [VOCAB]f32 = undefined;
             var pf_len: usize = 0;
             try std.testing.expect(vt.prefill.?(handle, sl_cap, qwen4.vtable.Span(u32).of(prompt_buf[0..2046]), 0, true, &pf_buf, VOCAB, &pf_len).isOk());
-            try std.testing.expect(qwen4.vtable.oq4eCanVerifySlot(handle, @intCast(sl_cap)));
             var vl_cap: [8]?[]const f32 = @splat(null);
-            const vv_cap = qwen4.vtable.verifyLinearSlice(handle, @intCast(sl_cap), 42, qwen4.vtable.Span(u32).of(&.{ 71, 72, 73, 74 }), &vl_cap);
-            try std.testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, vv_cap.code);
-            // Advance 1 token to `kv_pos = 2047`: `oq4eCanVerifySlot` flips false and even 1 draft (`total_kv = 2049`, still dense) is refused!
-            var dl_cap: ?[]const f32 = null;
-            try std.testing.expect(qwen4.vtable.decodeStepSlice(handle, @intCast(sl_cap), 42, &dl_cap).isOk());
-            try std.testing.expect(!qwen4.vtable.oq4eCanVerifySlot(handle, @intCast(sl_cap)));
-            const vv_2049 = qwen4.vtable.verifyLinearSlice(handle, @intCast(sl_cap), 43, qwen4.vtable.Span(u32).of(&.{71}), &vl_cap);
-            try std.testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, vv_2049.code);
-            std.debug.print("[oq4e-mtp-e2e] PASS past=2046(m=5,kv=2051)/2047(m=2,kv=2049) isolated owner-guard refusal\n", .{});
+            try std.testing.expect(qwen4.vtable.verifyLinearSlice(handle, @intCast(sl_cap), 42, qwen4.vtable.Span(u32).of(&.{ 71, 72, 73, 74 }), &vl_cap).isOk());
+            const vv_cross = qwen4.vtable.verifyLinearSlice(handle, @intCast(sl_cap), 42, qwen4.vtable.Span(u32).of(&.{ 71, 72, 73, 74, 75 }), &vl_cap);
+            try std.testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, vv_cross.code);
+            // Advance 4 tokens to `kv_pos = 2050` (`maxDraft == 0`): 1 draft is refused, round returns `n_draft == 0`.
+            for (0..4) |di| {
+                var dl_cap: ?[]const f32 = null;
+                try std.testing.expect(qwen4.vtable.decodeStepSlice(handle, @intCast(sl_cap), @intCast(42 + di), &dl_cap).isOk());
+            }
+            const vv_2050 = qwen4.vtable.verifyLinearSlice(handle, @intCast(sl_cap), 46, qwen4.vtable.Span(u32).of(&.{71}), &vl_cap);
+            try std.testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, vv_2050.code);
+            var dbuf_b: [4]u32 = @splat(0);
+            var abuf_b: [5]u32 = @splat(0);
+            var nd_b: u32 = 99;
+            try std.testing.expect(qwen4.vtable.runGreedySpeculativeRound(handle, @intCast(sl_cap), 46, 4, &dbuf_b, &abuf_b, &nd_b).isOk());
+            try std.testing.expectEqual(@as(u32, 0), nd_b);
+            std.debug.print("[oq4e-mtp-e2e] PASS past=2046/2050 dense->sparse boundary guard\n", .{});
         }
         {
             var sl_hi: u64 = 99;
@@ -10026,17 +10035,15 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
             var pf_len: usize = 0;
             try std.testing.expect(vt.prefill.?(handle, sl_hi, qwen4.vtable.Span(u32).of(prompt_buf[0..2048]), 0, false, null, 0, &pf_len).isOk());
             try std.testing.expect(vt.prefill.?(handle, sl_hi, qwen4.vtable.Span(u32).of(prompt_buf[2048..2600]), 2048, true, &pf_buf, VOCAB, &pf_len).isOk());
-            // Red-first: verify owner itself MUST refuse past `PROVED_OQ4E_VERIFY_MAX_KEYS`!
+            // Sparse verify + chained drafter both succeed cleanly past 2,048 tokens (#114)!
             var vl_hi: [8]?[]const f32 = @splat(null);
-            const vv_hi = qwen4.vtable.verifyLinearSlice(handle, @intCast(sl_hi), 42, qwen4.vtable.Span(u32).of(&.{ 71, 72, 73 }), &vl_hi);
-            try std.testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, vv_hi.code);
-            // Chained drafter also returns `n_draft == 0` cleanly.
+            try std.testing.expect(qwen4.vtable.verifyLinearSlice(handle, @intCast(sl_hi), 42, qwen4.vtable.Span(u32).of(&.{ 71, 72, 73 }), &vl_hi).isOk());
             var dbuf: [4]u32 = @splat(0);
             var abuf: [5]u32 = @splat(0);
-            var nd: u32 = 99;
+            var nd: u32 = 0;
             try std.testing.expect(qwen4.vtable.runGreedySpeculativeRound(handle, @intCast(sl_hi), 42, 4, &dbuf, &abuf, &nd).isOk());
-            try std.testing.expectEqual(@as(u32, 0), nd);
-            std.debug.print("[oq4e-mtp-e2e] PASS past=2600 fail-closed refusal (verify=unsupported, drafter=0)\n", .{});
+            try std.testing.expectEqual(@as(u32, 4), nd);
+            std.debug.print("[oq4e-mtp-e2e] PASS past=2600 sparse verify + chained draft (n_draft=4)\n", .{});
         }
     }
 

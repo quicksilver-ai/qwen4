@@ -780,16 +780,8 @@ pub const MetalExecutor = struct {
     step_log_count: u32 = 0,
     verify_profile_calls: u32 = 0,
     verify_ready: bool = false,
-    /// Logged once when an oQ4e request reaches an unproved verify context range and decodes plain.
-    oq4e_unproved_range_logged: bool = false,
     /// Startup-measured (or env-pinned) speculative round latency ladder for `quickdraft.RoundSession`.
     round_ladder: ?spec_decode.quickdraft.RoundLadder = null,
-
-    /// Maximum total KV keys (`kv_pos + m_verify`) currently proved bit-exact for oQ4e linear MTP
-    /// verify. Deliverable 1 proves `<= 2048` (prompts up to 1,024 + 1,024 decode tokens including
-    /// the 1,024-key dense SDPA straddle). Beyond this range, oQ4e decodes without drafting and
-    /// logs once (never drafts unproved).
-    pub const PROVED_OQ4E_VERIFY_MAX_KEYS: u32 = 2048;
 
     /// Initializes the live Metal 4.0 executor from a real SafeTensors checkpoint directory.
     /// Pre-allocates weight arena, persistent per-slot state arena, and reusable scratch arena once.
@@ -2012,8 +2004,7 @@ pub const MetalExecutor = struct {
     }
 
     /// Enables/disables per-slot MTP trunk observation (`encodeObserveTrunk`).
-    /// Set to `false` on non-speculative requests and on oQ4e prompts past
-    /// `PROVED_OQ4E_VERIFY_MAX_KEYS` so 16K prompts pay zero observe overhead.
+    /// Set to `false` on non-speculative requests so plain decode pays zero observe overhead.
     pub fn setSlotMtpObserveEnabled(self: *MetalExecutor, slot: u32, enabled: bool) void {
         if (slot < self.slot_states.len) {
             self.slot_states[slot].mtp_observe_enabled = enabled;
@@ -2594,13 +2585,6 @@ pub const MetalExecutor = struct {
         return configuredMtpDepthForRoute(self.active_route);
     }
 
-    /// Single-owner verify range predicate for oQ4e: `false` when `kv_pos + m_verify` exceeds
-    /// `PROVED_OQ4E_VERIFY_MAX_KEYS` (enforced fail-closed in verify owners AND called by drafters).
-    pub fn oq4eCanVerifyAt(self: *const MetalExecutor, kv_pos: u32, m_verify: u32) bool {
-        if (self.active_route != .oq4e) return true;
-        return (@as(u64, kv_pos) + @as(u64, m_verify)) <= @as(u64, PROVED_OQ4E_VERIFY_MAX_KEYS);
-    }
-
     /// The drafted tokens that a check step at `kv_pos` may hold (`step_kernels.maxDraft`).
     pub fn maxDraftAt(self: *const MetalExecutor, kv_pos: u32) u32 {
         return step_kernels.maxDraft(forward_dataflow.denseTokens(self.cfg.qsa.budget, self.cfg.qsa.compress_ratio), kv_pos);
@@ -2608,40 +2592,12 @@ pub const MetalExecutor = struct {
 
     /// Refuses a check step of `m_verify` rows before any GPU work.
     fn checkVerifyAt(self: *const MetalExecutor, kv_pos: u32, m_verify: u32) ExecutorError!void {
-        if (!self.oq4eCanVerifyAt(kv_pos, m_verify)) return error.VerifyUnsupported;
         if (m_verify -| 1 > self.maxDraftAt(kv_pos)) return error.VerifyUnsupported;
-    }
-
-    /// Returns `false` when an oQ4e prompt is already past the proved verify cap (`prompt_len + 2 > cap`),
-    /// meaning no verify step (`m >= 2`) can ever execute for this request so observe/drafting can be skipped.
-    pub fn oq4eCanDraftPrompt(self: *const MetalExecutor, prompt_len: u32) bool {
-        return self.oq4eCanVerifyAt(prompt_len, 2);
-    }
-
-    /// Returns `false` when `slot` has crossed the proved oQ4e verify cap (`kv_pos + 2 > cap`) so the
-    /// caller can permanently disable MTP observe/drafting for the remainder of the request.
-    pub fn oq4eCanVerifySlot(self: *const MetalExecutor, slot: u32) bool {
-        if (slot >= self.slot_states.len) return false;
-        return self.oq4eCanVerifyAt(self.slot_states[slot].kv_pos, 2);
     }
 
     /// Returns the cached `quickdraft.RoundLadder` measured at engine open (never calibrates on request path).
     pub fn getMtpRoundLadder(self: *const MetalExecutor) ?spec_decode.quickdraft.RoundLadder {
         return self.round_ladder;
-    }
-
-    /// Fail-closed check: returns `false` (and logs once) when an oQ4e step would verify beyond
-    /// `PROVED_OQ4E_VERIFY_MAX_KEYS`, so the server decodes plain there instead of drafting unproved.
-    pub fn oq4eCanDraftAt(self: *MetalExecutor, kv_pos: u32, m_verify: u32) bool {
-        if (self.oq4eCanVerifyAt(kv_pos, m_verify)) return true;
-        if (!self.oq4e_unproved_range_logged) {
-            self.oq4e_unproved_range_logged = true;
-            std.log.warn(
-                "qwen4[oq4e]: context {d} exceeds proved MTP verify range ({d}); decoding without drafting",
-                .{ kv_pos + m_verify, PROVED_OQ4E_VERIFY_MAX_KEYS },
-            );
-        }
-        return false;
     }
 
     /// Returns the measured (or env-pinned) `quickdraft.RoundLadder` for MTP, calibrating once
@@ -2798,9 +2754,8 @@ pub const MetalExecutor = struct {
         if (slot >= self.slot_states.len) return error.InvalidSlot;
         const sl = &self.slot_states[slot];
         if (self.weights.mtp == null or sl.mtp == null) return 0;
-        const cap = @min(max_draft, spec_decode.MAX_DRAFT_TOKENS);
+        const cap = @min(max_draft, @min(spec_decode.MAX_DRAFT_TOKENS, self.maxDraftAt(sl.kv_pos)));
         if (cap == 0 or out_draft_tokens.len == 0) return 0;
-        if (!self.oq4eCanDraftAt(sl.kv_pos, 1 + cap)) return 0;
         if (@as(u64, sl.kv_pos) + 1 + @as(u64, cap) > @as(u64, self.context_window)) {
             const avail = self.context_window -| (sl.kv_pos + 1);
             if (avail == 0) return 0;
@@ -2858,11 +2813,10 @@ pub const MetalExecutor = struct {
         const avail_draft: u32 = self.context_window -| (sl.kv_pos + 1);
         const cap: u32 = @min(
             max_draft,
-            @min(spec_decode.MAX_DRAFT_TOKENS, @min(@as(u32, @intCast(out_draft_len)), avail_draft)),
+            @min(spec_decode.MAX_DRAFT_TOKENS, @min(@as(u32, @intCast(out_draft_len)), @min(avail_draft, self.maxDraftAt(sl.kv_pos)))),
         );
         if (cap == 0) return;
         const m_verify: u32 = 1 + cap;
-        if (!self.oq4eCanVerifyAt(sl.kv_pos, m_verify)) return;
         try self.checkVerifyAt(sl.kv_pos, m_verify);
         if (out_verify_argmax_len < m_verify) return error.BatchTooLarge;
     }
@@ -2893,11 +2847,10 @@ pub const MetalExecutor = struct {
         const avail_draft: u32 = self.context_window -| (sl.kv_pos + 1);
         const cap: u32 = @min(
             max_draft,
-            @min(spec_decode.MAX_DRAFT_TOKENS, @min(@as(u32, @intCast(out_draft_tokens.len)), avail_draft)),
+            @min(spec_decode.MAX_DRAFT_TOKENS, @min(@as(u32, @intCast(out_draft_tokens.len)), @min(avail_draft, self.maxDraftAt(sl.kv_pos)))),
         );
         if (cap == 0) return .{ .n_draft = 0, .receipt = null };
         const m_verify: u32 = 1 + cap;
-        if (!self.oq4eCanDraftAt(sl.kv_pos, m_verify)) return .{ .n_draft = 0, .receipt = null };
 
         sl.dirty = true;
         const t_start_ns = gpu_step.monotonicNowNs();
