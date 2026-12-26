@@ -104,6 +104,10 @@ expected_id="@rpath/${lib_basename}"
 for req_file in LICENSE NOTICE THIRD-PARTY-MLX.txt; do
   [[ -f "$req_file" ]] || { echo "package-qwen4: missing required license/notice file: $req_file" >&2; exit 1; }
 done
+if ! grep -Fq "TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION" LICENSE; then
+  echo "package-qwen4: LICENSE must contain the full Apache-2.0 text (not a short header)" >&2
+  exit 1
+fi
 
 zig_ver="$("$zig" version)"
 [[ -n "$zig_ver" ]] || {
@@ -134,33 +138,45 @@ aot_identity_json="$build_out/share/qwen4/aot-identity.json"
   echo "package-qwen4: build did not produce $aot_identity_json" >&2
   exit 1
 }
+turbonax_notice="$build_out/share/qwen4/THIRD-PARTY-TURBONAX-NOTICE.txt"
+turbonax_mit="$build_out/share/qwen4/LICENSE-MIT"
+for linked_notice in "$turbonax_notice" "$turbonax_mit"; do
+  [[ -s "$linked_notice" ]] || {
+    echo "package-qwen4: build did not install linked third-party notice $linked_notice" >&2
+    exit 1
+  }
+done
 
 # Fail closed if build-time Metal AOT precompilation was disabled, produced 0 units (rt_jit == 0 gate),
-# or did not report the compiled engine_abi / model_abi constants from quickengine_abi.
-abi_pair="$(python3 - "$aot_identity_json" <<'PY'
+# used an unpinned toolchain, or did not report the compiled engine_abi / model_abi / engine_struct_size.
+abi_triple="$(python3 - "$aot_identity_json" <<'PY'
 import json, sys
 doc = json.loads(open(sys.argv[1], "r", encoding="utf-8").read())
 if doc.get("enabled") is not True or int(doc.get("unit_count", 0)) <= 0:
     print(f"package-qwen4: AOT Metal precompilation must be enabled with unit_count > 0 (got enabled={doc.get('enabled')}, unit_count={doc.get('unit_count')})", file=sys.stderr)
+    sys.exit(1)
+admitted = doc.get("admitted_version")
+if not isinstance(admitted, str) or not admitted.strip() or admitted.strip() == "unpinned":
+    print(f"package-qwen4: refusing unpinned or missing Metal toolchain admitted_version (got {admitted!r})", file=sys.stderr)
     sys.exit(1)
 archives = doc.get("archives")
 if not isinstance(archives, list) or len(archives) == 0:
     print("package-qwen4: AOT identity receipt missing compiled metallib archives", file=sys.stderr)
     sys.exit(1)
 vals = []
-for key in ("engine_abi", "model_abi"):
+for key in ("engine_abi", "model_abi", "engine_struct_size"):
     v = doc.get(key)
     if type(v) is not int or v <= 0:
         print(f"package-qwen4: AOT identity receipt missing valid positive integer '{key}' (got {v!r})", file=sys.stderr)
         sys.exit(1)
     vals.append(v)
-print(f"qwen4: AOT Metal receipt verified (units={doc['unit_count']}, archives={len(archives)}, compiler={doc.get('compiler_version', 'unknown')}, engine_abi={vals[0]}, model_abi={vals[1]})", file=sys.stderr)
-print(f"{vals[0]} {vals[1]}")
+print(f"qwen4: AOT Metal receipt verified (units={doc['unit_count']}, archives={len(archives)}, compiler={doc.get('compiler_version', 'unknown')}, engine_abi={vals[0]}, model_abi={vals[1]}, engine_struct_size={vals[2]})", file=sys.stderr)
+print(f"{vals[0]} {vals[1]} {vals[2]}")
 PY
 )"
-read -r engine_abi model_abi <<< "$abi_pair"
-if [[ ! "$engine_abi" =~ ^[0-9]+$ ]] || [[ ! "$model_abi" =~ ^[0-9]+$ ]]; then
-  echo "package-qwen4: failed to parse engine_abi/model_abi from $aot_identity_json" >&2
+read -r engine_abi model_abi engine_struct_size <<< "$abi_triple"
+if [[ ! "$engine_abi" =~ ^[0-9]+$ ]] || [[ ! "$model_abi" =~ ^[0-9]+$ ]] || [[ ! "$engine_struct_size" =~ ^[0-9]+$ ]]; then
+  echo "package-qwen4: failed to parse engine_abi/model_abi/engine_struct_size from $aot_identity_json" >&2
   exit 1
 fi
 
@@ -169,10 +185,18 @@ staged_dylib="$pkg_root/$lib_rel"
 mkdir -p "$(dirname "$staged_dylib")"
 cp "$manifest_path" "$pkg_root/quickpack.yaml"
 cp LICENSE "$pkg_root/LICENSE"
+cp "$turbonax_mit" "$pkg_root/LICENSE-MIT"
 cp NOTICE "$pkg_root/NOTICE"
 cp THIRD-PARTY-MLX.txt "$pkg_root/THIRD-PARTY-MLX.txt"
+cp "$turbonax_notice" "$pkg_root/THIRD-PARTY-TURBONAX-NOTICE.txt"
 cp "$built_dylib" "$staged_dylib"
-chmod 0644 "$pkg_root/quickpack.yaml" "$pkg_root/LICENSE" "$pkg_root/NOTICE" "$pkg_root/THIRD-PARTY-MLX.txt"
+chmod 0644 \
+  "$pkg_root/quickpack.yaml" \
+  "$pkg_root/LICENSE" \
+  "$pkg_root/LICENSE-MIT" \
+  "$pkg_root/NOTICE" \
+  "$pkg_root/THIRD-PARTY-MLX.txt" \
+  "$pkg_root/THIRD-PARTY-TURBONAX-NOTICE.txt"
 chmod 0755 "$staged_dylib"
 
 # 1. Verify Mach-O 64-bit arm64 MH_DYLIB header (magic=cffaedfe, cputype=0c000001, filetype=06000000).
@@ -212,14 +236,13 @@ if [[ "$actual_id" != "$expected_id" ]] || has_dotdot_segment "$actual_id"; then
 fi
 echo "qwen4: LC_ID_DYLIB $actual_id"
 
+# Skip only line 1 (archive header) and line 2 (LC_ID_DYLIB) of `otool -L` so any self-referencing
+# LC_LOAD_DYLIB on line 3+ fails closed, matching quickpack binary_inspect.zig.
 bad_deps=0
 while IFS= read -r dep_line; do
   dep="${dep_line%% (*}"
   dep="$(awk '{$1=$1; print}' <<< "$dep")"
   [[ -z "$dep" ]] && continue
-  if [[ "$dep" == "$expected_id" ]]; then
-    continue
-  fi
   if has_dotdot_segment "$dep"; then
     echo "package-qwen4: forbidden non-system dylib dependency: $dep" >&2
     bad_deps=1
@@ -232,7 +255,7 @@ while IFS= read -r dep_line; do
       bad_deps=1
       ;;
   esac
-done < <(otool -L "$staged_dylib" | tail -n +2)
+done < <(otool -L "$staged_dylib" | tail -n +3)
 [[ "$bad_deps" -eq 0 ]] || exit 1
 echo "qwen4: otool -L clean (system libs/frameworks only)"
 
@@ -323,7 +346,7 @@ PY
 extracted="$stage/extracted"
 mkdir -p "$extracted"
 tar -xzf "$stage/$archive" -C "$extracted"
-python3 - "$pkg_root" "$extracted" LICENSE NOTICE THIRD-PARTY-MLX.txt quickpack.yaml "$lib_rel" <<'PY'
+python3 - "$pkg_root" "$extracted" LICENSE LICENSE-MIT NOTICE THIRD-PARTY-MLX.txt THIRD-PARTY-TURBONAX-NOTICE.txt quickpack.yaml "$lib_rel" <<'PY'
 import filecmp, os, stat, sys
 
 pkg_root, extracted = sys.argv[1], sys.argv[2]
@@ -366,12 +389,13 @@ cat > "$stage/dlopen_smoke.c" <<'EOF'
 typedef int (*init_v2_fn)(void*, uint32_t, uint32_t*);
 
 int main(int argc, char** argv) {
-    if (argc != 3) {
-        fprintf(stderr, "usage: dlopen_smoke <dylib> <expected_engine_abi>\n");
+    if (argc != 4) {
+        fprintf(stderr, "usage: dlopen_smoke <dylib> <expected_engine_abi> <expected_struct_size>\n");
         return 2;
     }
     const char* dylib_path = argv[1];
     unsigned long want_abi = strtoul(argv[2], NULL, 10);
+    unsigned long want_size = strtoul(argv[3], NULL, 10);
 
     void* handle = dlopen(dylib_path, RTLD_NOW | RTLD_LOCAL);
     if (!handle) {
@@ -403,8 +427,8 @@ int main(int argc, char** argv) {
         dlclose(handle);
         return 1;
     }
-    if (written < 8u || written > (uint32_t)sizeof(eng_buf)) {
-        fprintf(stderr, "package-qwen4: invalid Engine written size %u\n", written);
+    if (written != (uint32_t)want_size || written < 8u || written > (uint32_t)sizeof(eng_buf)) {
+        fprintf(stderr, "package-qwen4: Engine written=%u != compiled sizeof(Engine)=%lu\n", written, want_size);
         dlclose(handle);
         return 1;
     }
@@ -435,7 +459,7 @@ env -i \
   PATH=/usr/bin:/bin \
   HOME="$empty_home" \
   DEVELOPER_DIR=/nonexistent \
-  "$stage/dlopen_smoke" "$extracted/$lib_rel" "$engine_abi"
+  "$stage/dlopen_smoke" "$extracted/$lib_rel" "$engine_abi" "$engine_struct_size"
 
 # 7. Emit canonical .meta.json build receipt and .sha256 checksum sidecar.
 python3 - \

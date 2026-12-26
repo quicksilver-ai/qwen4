@@ -293,8 +293,10 @@ pub fn build(b: *std.Build) void {
     };
     const served_metallib_src = aot_outputs.zig_src;
 
-    const aot_identity_step = b.step("aot-identity", "Install qwen4 AOT Metal toolchain identity JSON receipt");
+    const aot_identity_step = b.step("aot-identity", "Install qwen4 AOT Metal toolchain identity JSON receipt and linked third-party notices");
     aot_identity_step.dependOn(&b.addInstallFile(aot_outputs.identity_json, "share/qwen4/aot-identity.json").step);
+    aot_identity_step.dependOn(&b.addInstallFile(turbonax_dep.path("NOTICE"), "share/qwen4/THIRD-PARTY-TURBONAX-NOTICE.txt").step);
+    aot_identity_step.dependOn(&b.addInstallFile(turbonax_dep.path("LICENSE-MIT"), "share/qwen4/LICENSE-MIT").step);
 
     const served_metallib_mod = b.createModule(.{
         .root_source_file = served_metallib_src,
@@ -411,7 +413,14 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     const aot_abi_stub = aot_tool_stub_wf.add("abi_stub.zig",
-        \\pub const engine_abi = struct { pub const version: u32 = 2; };
+        \\pub const engine_abi = struct {
+        \\    pub const version: u32 = 2;
+        \\    pub const Engine = extern struct {
+        \\        size: u32 = 0,
+        \\        version: u32 = 2,
+        \\        reserved: [8]u64 = .{0} ** 8,
+        \\    };
+        \\};
         \\pub const model_vtable = struct { pub const model_abi_version: u32 = 3; };
         \\
     );

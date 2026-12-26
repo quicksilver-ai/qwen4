@@ -85,13 +85,19 @@ with tarfile.open(archive, "r:gz") as tf:
     names = [m.name for m in tf.getmembers()]
     assert names == [
         "LICENSE",
+        "LICENSE-MIT",
         "NOTICE",
         "THIRD-PARTY-MLX.txt",
+        "THIRD-PARTY-TURBONAX-NOTICE.txt",
         "quickpack.yaml",
         "zig-out/lib/libqwen4.dylib",
     ], f"unexpected archive layout: {names}"
     for m in tf.getmembers():
         assert m.isfile() and not m.issym() and not m.islnk()
+    lic_text = tf.extractfile("LICENSE").read().decode("utf-8")
+    assert "TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION" in lic_text
+    assert len(tf.extractfile("LICENSE-MIT").read()) > 100
+    assert b"mlx-serve" in tf.extractfile("THIRD-PARTY-TURBONAX-NOTICE.txt").read()
     dylib_bytes = tf.extractfile("zig-out/lib/libqwen4.dylib").read()
     assert hashlib.sha256(dylib_bytes).hexdigest() == meta["binaries"][0]["sha256"]
 PY
@@ -180,6 +186,7 @@ elf[18:20] = b"\xb7\x00"
     "unit_count": 41,
     "engine_abi": 2,
     "model_abi": 3,
+    "engine_struct_size": 72,
     "admitted_version": "32023.922",
     "compiler_version": "32023.922.4",
     "sdk_version": "27.2",
@@ -194,6 +201,7 @@ elf[18:20] = b"\xb7\x00"
     "unit_count": 0,
     "engine_abi": 2,
     "model_abi": 3,
+    "engine_struct_size": 72,
     "archives": [],
 }, indent=2) + "\n", encoding="utf-8")
 
@@ -201,6 +209,8 @@ elf[18:20] = b"\xb7\x00"
     "enabled": True,
     "unit_count": 41,
     "engine_abi": 2,
+    "engine_struct_size": 72,
+    "admitted_version": "32023.922",
     "archives": [{"name": "qwen4_served.metallib", "sha256": "c" * 64}],
 }, indent=2) + "\n", encoding="utf-8")
 
@@ -209,6 +219,7 @@ elf[18:20] = b"\xb7\x00"
     "unit_count": 41,
     "engine_abi": 2,
     "model_abi": 4,
+    "engine_struct_size": 72,
     "admitted_version": "32023.922",
     "compiler_version": "32023.922.4",
     "sdk_version": "27.2",
@@ -217,6 +228,20 @@ elf[18:20] = b"\xb7\x00"
     "metallib_bin_sha256": "b" * 64,
     "archives": [{"name": "qwen4_served.metallib", "sha256": "c" * 64}],
 }, indent=2) + "\n", encoding="utf-8")
+
+(d / "aot_unpinned.json").write_text(json.dumps({
+    "enabled": True,
+    "unit_count": 41,
+    "engine_abi": 2,
+    "model_abi": 3,
+    "engine_struct_size": 72,
+    "admitted_version": "unpinned",
+    "compiler_version": "32023.922.4",
+    "archives": [{"name": "qwen4_served.metallib", "sha256": "c" * 64}],
+}, indent=2) + "\n", encoding="utf-8")
+
+(d / "THIRD-PARTY-TURBONAX-NOTICE.txt").write_text("TurboNAX NOTICE (mock)\nmlx-serve\n", encoding="utf-8")
+(d / "LICENSE-MIT").write_text("MIT License (mock)\n", encoding="utf-8")
 PY
 
 FAKE_ZIG="$TMP/fake-zig"
@@ -243,6 +268,8 @@ mkdir -p "$prefix/lib" "$prefix/share/qwen4"
 cp "$FAKE_ZIG_DYLIB" "$prefix/lib/libqwen4.dylib"
 chmod 755 "$prefix/lib/libqwen4.dylib"
 cp "$FAKE_ZIG_AOT_JSON" "$prefix/share/qwen4/aot-identity.json"
+cp "$(dirname "$FAKE_ZIG_AOT_JSON")/THIRD-PARTY-TURBONAX-NOTICE.txt" "$prefix/share/qwen4/THIRD-PARTY-TURBONAX-NOTICE.txt"
+cp "$(dirname "$FAKE_ZIG_AOT_JSON")/LICENSE-MIT" "$prefix/share/qwen4/LICENSE-MIT"
 SH
 chmod 755 "$FAKE_ZIG"
 
@@ -283,7 +310,15 @@ assert len(meta["binaries"]) == 1 and meta["binaries"][0]["path"] == "zig-out/li
 assert meta["toolchain"]["aot_unit_count"] == 41
 with tarfile.open(arc, "r:gz") as tf:
     names = [m.name for m in tf.getmembers()]
-    assert names == ["LICENSE", "NOTICE", "THIRD-PARTY-MLX.txt", "quickpack.yaml", "zig-out/lib/libqwen4.dylib"]
+    assert names == [
+        "LICENSE",
+        "LICENSE-MIT",
+        "NOTICE",
+        "THIRD-PARTY-MLX.txt",
+        "THIRD-PARTY-TURBONAX-NOTICE.txt",
+        "quickpack.yaml",
+        "zig-out/lib/libqwen4.dylib",
+    ]
     dylib_sha = hashlib.sha256(tf.extractfile("zig-out/lib/libqwen4.dylib").read()).hexdigest()
     assert dylib_sha == meta["binaries"][0]["sha256"]
 PY
@@ -595,6 +630,44 @@ PY
   pass "P13 build-reported model_abi=4 propagated to .meta.json (not hard-coded 3)"
 else
   fail "P13 model_abi=4 propagation" "rc=$rc out=$out"
+fi
+
+# P14: unpinned Metal toolchain receipt fails closed.
+OUT_P14="$TMP/out-p14"
+rc=0
+out="$(ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libqwen4_ok.dylib" FAKE_ZIG_AOT_JSON="$FIXTURES/aot_unpinned.json" \
+  bash "$SANDBOX/scripts/package-qwen4.sh" --out-dir "$OUT_P14" darwin-arm64-metal-apple10 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && [ ! -e "$OUT_P14/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz" ] \
+   && grep -Fq "refusing unpinned or missing Metal toolchain admitted_version" <<< "$out"; then
+  pass "P14 unpinned Metal toolchain receipt refused"
+else
+  fail "P14 unpinned toolchain refusal" "rc=$rc out=$out"
+fi
+
+# P15: self-referencing LC_LOAD_DYLIB on line 3 of otool -L fails closed (matching binary_inspect.zig).
+MOCK_SELF_DEP="$TMP/mock-self-dep"
+mkdir -p "$MOCK_SELF_DEP"
+cat > "$MOCK_SELF_DEP/otool" <<'SH'
+#!/bin/sh
+if [ "$1" = "-L" ]; then
+  echo "libqwen4.dylib:"
+  echo "	@rpath/libqwen4.dylib (compatibility version 0.0.0, current version 0.0.0)"
+  echo "	@rpath/libqwen4.dylib (compatibility version 0.0.0, current version 0.0.0)"
+  echo "	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1351.0.0)"
+  exit 0
+fi
+exec /usr/bin/otool "$@"
+SH
+chmod 755 "$MOCK_SELF_DEP/otool"
+OUT_P15="$TMP/out-p15"
+rc=0
+out="$(PATH="$MOCK_SELF_DEP:$PATH" ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libqwen4_ok.dylib" FAKE_ZIG_AOT_JSON="$FIXTURES/aot_ok.json" \
+  bash "$SANDBOX/scripts/package-qwen4.sh" --out-dir "$OUT_P15" darwin-arm64-metal-apple10 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && [ ! -e "$OUT_P15/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz" ] \
+   && grep -Fq "forbidden non-system dylib dependency: @rpath/libqwen4.dylib" <<< "$out"; then
+  pass "P15 self-referencing LC_LOAD_DYLIB on line 3+ refused"
+else
+  fail "P15 self-referencing LC_LOAD_DYLIB refusal" "rc=$rc out=$out"
 fi
 
 echo "package-qwen4 tests: ${PASS} passed, ${FAIL} failed"

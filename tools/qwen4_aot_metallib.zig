@@ -20,6 +20,7 @@ const quickengine_abi = @import("quickengine_abi");
 
 const compiled_engine_abi_version: u32 = quickengine_abi.engine_abi.version;
 const compiled_model_abi_version: u32 = quickengine_abi.model_vtable.model_abi_version;
+const compiled_engine_struct_size: usize = @sizeOf(quickengine_abi.engine_abi.Engine);
 
 const CompileUnit = struct {
     source: []const u8,
@@ -433,10 +434,11 @@ fn writeStub(allocator: std.mem.Allocator, io: std.Io, cwd: std.Io.Dir, out_dir:
         \\  "unit_count": 0,
         \\  "engine_abi": {d},
         \\  "model_abi": {d},
+        \\  "engine_struct_size": {d},
         \\  "archives": []
         \\}}
         \\
-    , .{ compiled_engine_abi_version, compiled_model_abi_version });
+    , .{ compiled_engine_abi_version, compiled_model_abi_version, compiled_engine_struct_size });
     defer allocator.free(id_stub);
     try cwd.writeFile(io, .{ .sub_path = id_path, .data = id_stub });
 }
@@ -690,10 +692,11 @@ pub fn main(init: std.process.Init) !void {
     var jaw: std.Io.Writer.Allocating = .init(allocator);
     defer jaw.deinit();
     const jw = &jaw.writer;
-    try jw.print("{{\n  \"enabled\": true,\n  \"unit_count\": {d},\n  \"engine_abi\": {d},\n  \"model_abi\": {d},\n  \"admitted_version\": ", .{
+    try jw.print("{{\n  \"enabled\": true,\n  \"unit_count\": {d},\n  \"engine_abi\": {d},\n  \"model_abi\": {d},\n  \"engine_struct_size\": {d},\n  \"admitted_version\": ", .{
         units.items.len,
         compiled_engine_abi_version,
         compiled_model_abi_version,
+        compiled_engine_struct_size,
     });
     try writeJsonString(jw, tc.admitted_ver);
     try jw.writeAll(",\n  \"compiler_version\": ");
