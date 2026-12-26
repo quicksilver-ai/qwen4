@@ -64,15 +64,52 @@ fn logRuntimeCompiles(dev: qs.Device, since: u64, phase: []const u8) u64 {
     return now;
 }
 
+/// Registers every manifest entry compatible with `api_ver` (`entry.lang_ver <= api_ver`)
+/// relabelled to `api_ver` so lookups match `quicksilver`'s `precompiled_catalog` single
+/// owner (`qs.backend.effectiveMetalLangVer(dev.info.api_version)`). Entries whose minimum
+/// required language version exceeds `api_ver` (e.g. Metal 4.0 NAX units on a Metal 3.2
+/// device) are skipped.
+pub fn registerArchiveForApiVersion(
+    dev: qs.Device,
+    metallib: []const u8,
+    manifest: []const qs.PrecompiledEntry,
+    api_ver: u32,
+) qs.Error!void {
+    if (api_ver == 0 or metallib.len == 0 or manifest.len == 0) return;
+    var batch: [256]qs.PrecompiledEntry = undefined;
+    var n: usize = 0;
+    for (manifest) |entry| {
+        if (entry.lang_ver > api_ver) continue;
+        batch[n] = .{
+            .source_sha256 = entry.source_sha256,
+            .lang_ver = api_ver,
+            .math_mode = entry.math_mode,
+        };
+        n += 1;
+        if (n == batch.len) {
+            try dev.registerPrecompiledLibrary(metallib, batch[0..n]);
+            n = 0;
+        }
+    }
+    if (n > 0) {
+        try dev.registerPrecompiledLibrary(metallib, batch[0..n]);
+    }
+}
+
 /// Registers the build-time AOT `.metallib` archive(s) (`qwen4_served.metallib`) and manifests
-/// on `dev` so all served `qwen4` + `turbonax` kernels load from the shared `MTLLibrary`.
+/// on `dev` under the device's single-owner effective Metal language version
+/// (`qs.backend.effectiveMetalLangVer(dev.info.api_version)`), matching `quicksilver`'s
+/// `precompiled_catalog.ensureRegistered`.
 pub fn registerServedMetallib(dev: qs.Device) qs.Error!void {
     if (!served_aot.enabled) return;
+    if (dev.vt.kind != .metal) return;
     if (@hasDecl(qs, "PrecompiledEntry") and @hasDecl(qs.Device, "registerPrecompiledLibrary")) {
+        const api_ver = qs.backend.effectiveMetalLangVer(dev.info.api_version);
+        if (api_ver == 0) return;
         for (served_aot.archives) |arch| {
             if (arch.metallib.len == 0 or arch.manifest.len == 0) continue;
             const entries: []const qs.PrecompiledEntry = @ptrCast(arch.manifest);
-            try dev.registerPrecompiledLibrary(arch.metallib, entries);
+            try registerArchiveForApiVersion(dev, arch.metallib, entries, api_ver);
         }
     }
 }
@@ -5371,4 +5408,68 @@ test "metal_executor: resetSlotState restores dflash2_tap_enabled even when clea
 
     exec.resetSlotState(0);
     try testing.expect(slots[0].dflash2_tap_enabled);
+}
+
+test "metal_executor: registerArchiveForApiVersion relabels compatible metal3.2 and metal4.0 units to effectiveMetalLangVer (#173)" {
+    const testing = std.testing;
+    const Rec = struct {
+        var entries: [8]qs.PrecompiledEntry = undefined;
+        var count: usize = 0;
+
+        fn reg(_: *anyopaque, _: []const u8, batch: []const qs.PrecompiledEntry) qs.Error!void {
+            for (batch) |e| {
+                entries[count] = e;
+                count += 1;
+            }
+        }
+    };
+
+    var dummy: u8 = 0;
+    var vt: qs.backend.VTable = undefined;
+    vt.kind = .metal;
+    vt.kernelRegisterPrecompiled = Rec.reg;
+    const mock_dev: qs.Device = .{
+        .vt = &vt,
+        .raw = @ptrCast(&dummy),
+        .info = std.mem.zeroes(qs.backend.DeviceInfo),
+        .env = undefined,
+    };
+
+    const sha_m32: [32]u8 = @splat(0x32);
+    const sha_m40: [32]u8 = @splat(0x40);
+    const manifest = [_]qs.PrecompiledEntry{
+        .{ .source_sha256 = sha_m32, .lang_ver = 0x00030002, .math_mode = 3 },
+        .{ .source_sha256 = sha_m40, .lang_ver = 0x00040000, .math_mode = 0 },
+    };
+    const fake_lib = "MTLB_FAKE";
+
+    // macOS 27 (0x00040001): BOTH metal3.2 (e.g. qs_mlx_gemm_splitk_accum_bf16_f32) and metal4.0
+    // entries relabel to 0x00040001 so lookup under effectiveMetalLangVer hits AOT.
+    Rec.count = 0;
+    try registerArchiveForApiVersion(mock_dev, fake_lib, &manifest, 0x00040001);
+    try testing.expectEqual(@as(usize, 2), Rec.count);
+    try testing.expectEqualSlices(u8, &sha_m32, &Rec.entries[0].source_sha256);
+    try testing.expectEqual(@as(u32, 0x00040001), Rec.entries[0].lang_ver);
+    try testing.expectEqual(@as(i32, 3), Rec.entries[0].math_mode);
+    try testing.expectEqualSlices(u8, &sha_m40, &Rec.entries[1].source_sha256);
+    try testing.expectEqual(@as(u32, 0x00040001), Rec.entries[1].lang_ver);
+
+    // macOS 26 (0x00040000): both compatible entries relabel to 0x00040000.
+    Rec.count = 0;
+    try registerArchiveForApiVersion(mock_dev, fake_lib, &manifest, 0x00040000);
+    try testing.expectEqual(@as(usize, 2), Rec.count);
+    try testing.expectEqual(@as(u32, 0x00040000), Rec.entries[0].lang_ver);
+    try testing.expectEqual(@as(u32, 0x00040000), Rec.entries[1].lang_ver);
+
+    // Metal 3.2 device (0x00030002): only the metal3.2 entry registers; metal4.0 NAX entry is skipped.
+    Rec.count = 0;
+    try registerArchiveForApiVersion(mock_dev, fake_lib, &manifest, 0x00030002);
+    try testing.expectEqual(@as(usize, 1), Rec.count);
+    try testing.expectEqualSlices(u8, &sha_m32, &Rec.entries[0].source_sha256);
+    try testing.expectEqual(@as(u32, 0x00030002), Rec.entries[0].lang_ver);
+
+    // Zero api_version: registers nothing.
+    Rec.count = 0;
+    try registerArchiveForApiVersion(mock_dev, fake_lib, &manifest, 0);
+    try testing.expectEqual(@as(usize, 0), Rec.count);
 }
