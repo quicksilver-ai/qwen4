@@ -134,8 +134,16 @@ const Handle = struct {
     metrics_snap: AtomicQuad = .{},
 
     fn publishSnapshots(self: *Handle) void {
-        const per_slot = self.engine.summary.slot_budget.totalBytes();
-        const w_bytes: u64 = if (self.gpu) |*g| g.weightsResidentBytes() else if (self.rdna_gpu) |*r| r.activeMemoryBytes() else 0;
+        const per_slot: u64 = if (self.rdna_gpu) |*r|
+            r.mem_plan.per_slot_total_bytes
+        else
+            self.engine.summary.slot_budget.totalBytes();
+        const w_bytes: u64 = if (self.gpu) |*g|
+            g.weightsResidentBytes()
+        else if (self.rdna_gpu) |*r|
+            r.nonSlotMemoryBytes()
+        else
+            0;
         var active_slots: u64 = 0;
         for (self.engine.slots) |sl| {
             if (sl.in_use) active_slots += 1;
@@ -210,6 +218,16 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
     };
 }
 
+fn verdictFromRdnaError(err: anyerror, refusal: *const model_weights.Refusal) Verdict {
+    return switch (err) {
+        error.InvalidLayerGeometry => Verdict.refuse(.unsupported, "qwen4 rdna_gguf model geometry is unsupported"),
+        error.UnsupportedGgmlType => Verdict.refuse(.unsupported, "qwen4 GGUF tensor quantization type is unsupported"),
+        error.InvalidTensorDims => Verdict.refuse(.unsupported, "qwen4 GGUF tensor dimensions do not match config (Engram PLE tables unsupported on rdna_gguf)"),
+        error.BatchTooLarge => Verdict.refuse(.unsupported, "qwen4 rdna_gguf max_concurrent exceeds B=8"),
+        else => verdictFromOpenError(err, refusal),
+    };
+}
+
 fn cProbe(_: Str, config_json: Str, out: *Verdict) callconv(.c) bool {
     const res = engine_mod.Engine.probeConfigJson(std.heap.page_allocator, config_json.slice());
     if (!res.supported) {
@@ -235,8 +253,32 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
     };
     const ctx_win: u32 = if (o.context > 0) o.context else 32768;
     const conc: u32 = if (o.max_concurrent > 0) o.max_concurrent else 1;
-    const resolved_chunk = route_mod.resolvePrefillChunk(opts.prefill_chunk, ctx_win);
+    const raw_chunk = route_mod.resolvePrefillChunk(opts.prefill_chunk, ctx_win);
+    const resolved_chunk = if (active == .rdna_gguf) @min(raw_chunk, routes_mod.rdna.MAX_PREFILL_CHUNK) else raw_chunk;
     const model_dir = o.model_dir.slice();
+
+    // Single-owner RDNA GGUF byte plan (#69): validate config + GGUF weights and compute exact
+    // device weight + slot state + scratch + logits bytes matching `RdnaExecutor.init`.
+    if (active == .rdna_gguf) {
+        _ = routes_mod.validateAndSummarizeRoute(active, cfg, ctx_win, 0) catch |err| {
+            return verdictFromRdnaError(err, &refusal);
+        };
+        _ = rdna_exec.validateConcurrency(conc) catch |err| {
+            return verdictFromRdnaError(err, &refusal);
+        };
+        const has_gguf = model_dir.len > 0 and (gguf_weights.probeGgufWeights(alloc, model_dir) catch |err| {
+            return verdictFromOpenError(err, &refusal);
+        });
+        if (has_gguf) {
+            bytes.* = rdna_exec.RdnaExecutor.planLoadBytes(alloc, model_dir, cfg, ctx_win, resolved_chunk, conc) catch |err| {
+                return verdictFromRdnaError(err, &refusal);
+            };
+            return Verdict.ok;
+        }
+        const plan = rdna_exec.computeRdnaMemoryPlan(cfg, ctx_win, resolved_chunk, conc);
+        bytes.* = plan.totalNonWeightBytes(conc);
+        return Verdict.ok;
+    }
 
     // Single-owner `planOpen` for real checkpoints (P11): query the real device profile + NAX
     // capability (B1) so `load_bytes` and `open` never disagree on servability or arena bytes.
@@ -569,10 +611,8 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
                 const log_msg = LogMsg.from(2, msg);
                 o.host.log(o.host.ctx, &log_msg);
                 std.log.err("{s}", .{msg});
-                out_verdict.* = if (err == error.MemoryBudgetExceeded)
-                    Verdict.named(.too_large, @errorName(err))
-                else
-                    Verdict.named(.failed, @errorName(err));
+                const rdna_refusal: model_weights.Refusal = .{};
+                out_verdict.* = verdictFromRdnaError(err, &rdna_refusal);
                 return err;
             },
         };
@@ -1085,6 +1125,11 @@ pub fn verifyLinearSlice(
     return Verdict.ok;
 }
 
+fn rdnaVerifyStepRefusal(draft_len: usize) Verdict {
+    return validateVerifyStepArgs(draft_len, false, 0, exportedMaxDraftTokens(0)) orelse
+        Verdict.refuse(.unsupported, "verify_step refused: vtable advertises max_draft_tokens=0 (rdna_gguf)");
+}
+
 fn cVerifyStep(
     model: *anyopaque,
     seq: u64,
@@ -1100,26 +1145,9 @@ fn cVerifyStep(
     if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
         return Verdict.refuse(.failed, "invalid qwen4 slot");
     }
-    if (h.rdna_gpu) |*r| {
-        const total = 1 + draft_tokens.len;
-        if (total > rdna_exec.MAX_DECODE_BATCH) return Verdict.refuse(.failed, "rdna verify chain exceeds B=8");
-        const vocab: usize = h.engine.cfg.vocab_size;
-        const need = total * vocab;
-        if (out_logits_cap < need) return Verdict.refuse(.failed, "verify_step out_logits buffer too small");
-        r.verifyLinearChain(slot, root_token, draft_tokens.slice()) catch |err| {
-            std.log.err("qwen4 rdna verify_step failed: {s}", .{@errorName(err)});
-            return Verdict.named(.failed, @errorName(err));
-        };
-        _ = h.engine.advanceSlot(slot, @intCast(total)) catch {
-            return Verdict.refuse(.failed, "qwen4 slot context overflow");
-        };
-        for (0..total) |i| {
-            const row = r.logitsRow(i) orelse return Verdict.refuse(.failed, "rdna logits row out of bounds");
-            @memcpy(out_logits[i * vocab .. (i + 1) * vocab], row[0..vocab]);
-        }
-        out_logits_len.* = need;
-        h.publishSnapshots();
-        return Verdict.ok;
+    if (h.rdna_gpu != null) {
+        // Exported C ABI advertises max_draft_tokens=0 (V07 / N2); refuse fail-closed with zero slot mutation.
+        return rdnaVerifyStepRefusal(draft_tokens.len);
     }
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "verify_step refused: vtable advertises max_draft_tokens=0 (config-only mode)");
     const max_d = gpu.maxDraftTokens();
@@ -1793,6 +1821,78 @@ test "vtable (#40): cContextFor and cLoadBytes own stack refusal with no cross-c
     try testing.expect(!v2.isOk());
     try testing.expect(std.mem.indexOf(u8, v2.whySlice(), "malformed json") != null);
     try testing.expect(std.mem.indexOf(u8, v2.whySlice(), "unknown key") == null);
+}
+
+test "vtable (#69): rdna_gguf clamps prefill_chunk to 512, computes exact load_bytes, and refuses truncated GGUF" {
+    const testing = std.testing;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const rdna_cfg_json =
+        \\{"model_type":"qwen4_moe","rdna_gguf":true,"text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":4,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"full_attention_interval":4,"eos_token_id":248044,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = rdna_cfg_json });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPathFile(io, ".", &path_buf);
+
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy_ctx: u8 = 0;
+    const host: Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = DummyHost.log, .wake = DummyHost.wake };
+    const vt = loadVtableV3();
+
+    const open_args: Open = .{
+        .model_dir = Str.of(path_buf[0..dir_len]),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = Str.of(rdna_cfg_json),
+        .context = 4096,
+        .max_concurrent = 2,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = Str.of("{\"route\":\"rdna_gguf\",\"prefill_chunk\":2048}"),
+        .host = &host,
+    };
+
+    // 1. cOpen clamps advertised prefill_chunk to MAX_PREFILL_CHUNK (512) for rdna_gguf (#69 P0-2).
+    var info: QsModelInfo = .{};
+    var verdict: Verdict = .{};
+    const mh = vt.open.?(&open_args, &info, &verdict) orelse return error.TestUnexpectedResult;
+    defer vt.close.?(mh);
+    try testing.expect(verdict.isOk());
+    try testing.expectEqual(@as(u32, rdna_exec.MAX_PREFILL_CHUNK), info.prefill_chunk_size);
+
+    // 2. cLoadBytes matches computeRdnaMemoryPlan exact footprint (#69 P0-3).
+    const parsed_cfg = try config_mod.parseConfigJson(testing.allocator, rdna_cfg_json);
+    const expected_plan = rdna_exec.computeRdnaMemoryPlan(parsed_cfg, 4096, rdna_exec.MAX_PREFILL_CHUNK, 2);
+    var out_bytes: u64 = 0;
+    const lv = vt.load_bytes.?(&open_args, &out_bytes);
+    try testing.expect(lv.isOk());
+    try testing.expectEqual(expected_plan.totalNonWeightBytes(2), out_bytes);
+
+    // 3. Budget refusal enforces exact RDNA F32/checkpoint per-slot size (not 3x smaller Metal BF16 estimate).
+    var tight_open = open_args;
+    tight_open.memory_budget = expected_plan.per_slot_total_bytes; // enough for 1 slot, too small for 2 slots!
+    var tight_info: QsModelInfo = .{};
+    var tight_verdict: Verdict = .{};
+    try testing.expect(vt.open.?(&tight_open, &tight_info, &tight_verdict) == null);
+    try testing.expectEqual(Verdict.Code.too_large, tight_verdict.code);
+
+    // 4. Adding a truncated .gguf shard causes cLoadBytes to inspect GGUF weights and refuse fail-closed (#69 P0-3/P0-6).
+    try tmp.dir.writeFile(io, .{ .sub_path = "broken.gguf", .data = "GGUF\x03\x00\x00\x00" });
+    var bad_bytes: u64 = 0;
+    const lv_bad = vt.load_bytes.?(&open_args, &bad_bytes);
+    try testing.expect(!lv_bad.isOk());
+
+    // 5. #69 P0-4 / B4: rdna_gpu C ABI verify_step refuses all draft counts fail-closed (V07).
+    for ([_]usize{ 0, 1, 3, 8 }) |n_d| {
+        const rv = rdnaVerifyStepRefusal(n_d);
+        try testing.expect(!rv.isOk());
+    }
 }
 
 test "vtable (#21): prefill_router validation and startup line reporting across routes" {

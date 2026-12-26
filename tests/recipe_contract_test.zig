@@ -425,4 +425,26 @@ test "recipe_contract: real quickdevice.recipes.loadRecipes + seal + selectChain
         try testing.expectEqualStrings("rdna4/default", set.recipes[sel.chain[0]].name);
         try testing.expectEqualStrings("rdna4/gfx1201-r9700", set.recipes[sel.chain[1]].name);
     }
+
+    // 4b. 16 GiB gfx1201 (RX 9070 / 9070 XT) MUST NOT select the 32 GiB R9700 recipe (`memory_gb: 32`).
+    var rx9070 = try qd.testProfile(testing.allocator, .{
+        .vendor = qd.Vendor.amd,
+        .os = qd.Os.linux,
+        .arch = qd.Arch.x86_64,
+        .gpu_family = "gfx1201",
+        .vram_gb = 16,
+        .total_memory_bytes = @as(u64, 16) * 1024 * 1024 * 1024,
+        .unified_memory = false,
+        .endpoints = &[_][]const u8{"rdna4"},
+        .features = &[_][]const u8{ "rdna4", "wmma_bf16", "wmma_fp8", "wave32" },
+    }, .host);
+    defer rx9070.deinit(testing.allocator);
+
+    {
+        var diag: qd.recipes.SelectDiagnostic = .{};
+        var sel = try qd.recipes.selectChain(testing.allocator, &set, &rx9070, "rdna4", null, null, &diag);
+        defer sel.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 1), sel.chain.len);
+        try testing.expectEqualStrings("rdna4/default", set.recipes[sel.chain[0]].name);
+    }
 }
