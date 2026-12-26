@@ -295,6 +295,7 @@ pub fn build(b: *std.Build) void {
 
     const aot_identity_step = b.step("aot-identity", "Install qwen4 AOT Metal toolchain identity JSON receipt and linked third-party notices");
     aot_identity_step.dependOn(&b.addInstallFile(aot_outputs.identity_json, "share/qwen4/aot-identity.json").step);
+    aot_identity_step.dependOn(&b.addInstallFile(qs_dep.path("packages/groups/attn/NOTICE"), "share/qwen4/THIRD-PARTY-ATTN-NOTICE.txt").step);
     aot_identity_step.dependOn(&b.addInstallFile(turbonax_dep.path("NOTICE"), "share/qwen4/THIRD-PARTY-TURBONAX-NOTICE.txt").step);
     aot_identity_step.dependOn(&b.addInstallFile(turbonax_dep.path("LICENSE-MIT"), "share/qwen4/LICENSE-MIT").step);
 

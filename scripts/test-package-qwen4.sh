@@ -87,6 +87,7 @@ with tarfile.open(archive, "r:gz") as tf:
         "LICENSE",
         "LICENSE-MIT",
         "NOTICE",
+        "THIRD-PARTY-ATTN-NOTICE.txt",
         "THIRD-PARTY-MLX.txt",
         "THIRD-PARTY-TURBONAX-NOTICE.txt",
         "quickpack.yaml",
@@ -97,6 +98,7 @@ with tarfile.open(archive, "r:gz") as tf:
     lic_text = tf.extractfile("LICENSE").read().decode("utf-8")
     assert "TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION" in lic_text
     assert len(tf.extractfile("LICENSE-MIT").read()) > 100
+    assert b"quickgroup-attn" in tf.extractfile("THIRD-PARTY-ATTN-NOTICE.txt").read()
     assert b"mlx-serve" in tf.extractfile("THIRD-PARTY-TURBONAX-NOTICE.txt").read()
     dylib_bytes = tf.extractfile("zig-out/lib/libqwen4.dylib").read()
     assert hashlib.sha256(dylib_bytes).hexdigest() == meta["binaries"][0]["sha256"]
@@ -240,6 +242,7 @@ elf[18:20] = b"\xb7\x00"
     "archives": [{"name": "qwen4_served.metallib", "sha256": "c" * 64}],
 }, indent=2) + "\n", encoding="utf-8")
 
+(d / "THIRD-PARTY-ATTN-NOTICE.txt").write_text("quickgroup-attn NOTICE (mock)\n", encoding="utf-8")
 (d / "THIRD-PARTY-TURBONAX-NOTICE.txt").write_text("TurboNAX NOTICE (mock)\nmlx-serve\n", encoding="utf-8")
 (d / "LICENSE-MIT").write_text("MIT License (mock)\n", encoding="utf-8")
 PY
@@ -268,6 +271,7 @@ mkdir -p "$prefix/lib" "$prefix/share/qwen4"
 cp "$FAKE_ZIG_DYLIB" "$prefix/lib/libqwen4.dylib"
 chmod 755 "$prefix/lib/libqwen4.dylib"
 cp "$FAKE_ZIG_AOT_JSON" "$prefix/share/qwen4/aot-identity.json"
+cp "$(dirname "$FAKE_ZIG_AOT_JSON")/THIRD-PARTY-ATTN-NOTICE.txt" "$prefix/share/qwen4/THIRD-PARTY-ATTN-NOTICE.txt"
 cp "$(dirname "$FAKE_ZIG_AOT_JSON")/THIRD-PARTY-TURBONAX-NOTICE.txt" "$prefix/share/qwen4/THIRD-PARTY-TURBONAX-NOTICE.txt"
 cp "$(dirname "$FAKE_ZIG_AOT_JSON")/LICENSE-MIT" "$prefix/share/qwen4/LICENSE-MIT"
 SH
@@ -314,6 +318,7 @@ with tarfile.open(arc, "r:gz") as tf:
         "LICENSE",
         "LICENSE-MIT",
         "NOTICE",
+        "THIRD-PARTY-ATTN-NOTICE.txt",
         "THIRD-PARTY-MLX.txt",
         "THIRD-PARTY-TURBONAX-NOTICE.txt",
         "quickpack.yaml",

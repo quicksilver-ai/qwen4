@@ -138,9 +138,10 @@ aot_identity_json="$build_out/share/qwen4/aot-identity.json"
   echo "package-qwen4: build did not produce $aot_identity_json" >&2
   exit 1
 }
+attn_notice="$build_out/share/qwen4/THIRD-PARTY-ATTN-NOTICE.txt"
 turbonax_notice="$build_out/share/qwen4/THIRD-PARTY-TURBONAX-NOTICE.txt"
 turbonax_mit="$build_out/share/qwen4/LICENSE-MIT"
-for linked_notice in "$turbonax_notice" "$turbonax_mit"; do
+for linked_notice in "$attn_notice" "$turbonax_notice" "$turbonax_mit"; do
   [[ -s "$linked_notice" ]] || {
     echo "package-qwen4: build did not install linked third-party notice $linked_notice" >&2
     exit 1
@@ -187,6 +188,7 @@ cp "$manifest_path" "$pkg_root/quickpack.yaml"
 cp LICENSE "$pkg_root/LICENSE"
 cp "$turbonax_mit" "$pkg_root/LICENSE-MIT"
 cp NOTICE "$pkg_root/NOTICE"
+cp "$attn_notice" "$pkg_root/THIRD-PARTY-ATTN-NOTICE.txt"
 cp THIRD-PARTY-MLX.txt "$pkg_root/THIRD-PARTY-MLX.txt"
 cp "$turbonax_notice" "$pkg_root/THIRD-PARTY-TURBONAX-NOTICE.txt"
 cp "$built_dylib" "$staged_dylib"
@@ -195,6 +197,7 @@ chmod 0644 \
   "$pkg_root/LICENSE" \
   "$pkg_root/LICENSE-MIT" \
   "$pkg_root/NOTICE" \
+  "$pkg_root/THIRD-PARTY-ATTN-NOTICE.txt" \
   "$pkg_root/THIRD-PARTY-MLX.txt" \
   "$pkg_root/THIRD-PARTY-TURBONAX-NOTICE.txt"
 chmod 0755 "$staged_dylib"
@@ -346,7 +349,7 @@ PY
 extracted="$stage/extracted"
 mkdir -p "$extracted"
 tar -xzf "$stage/$archive" -C "$extracted"
-python3 - "$pkg_root" "$extracted" LICENSE LICENSE-MIT NOTICE THIRD-PARTY-MLX.txt THIRD-PARTY-TURBONAX-NOTICE.txt quickpack.yaml "$lib_rel" <<'PY'
+python3 - "$pkg_root" "$extracted" LICENSE LICENSE-MIT NOTICE THIRD-PARTY-ATTN-NOTICE.txt THIRD-PARTY-MLX.txt THIRD-PARTY-TURBONAX-NOTICE.txt quickpack.yaml "$lib_rel" <<'PY'
 import filecmp, os, stat, sys
 
 pkg_root, extracted = sys.argv[1], sys.argv[2]
