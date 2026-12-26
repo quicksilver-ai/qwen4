@@ -209,6 +209,7 @@ pub fn build(b: *std.Build) void {
             .optimize = .ReleaseFast,
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "fsopen", .module = abi_fsopen_mod },
                 .{ .name = "quickdraft", .module = quickdraft_mod },
                 .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
                 .{ .name = "turbonax_dense_int8", .module = turbonax_dense_int8_mod },
@@ -272,6 +273,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickdraft", .module = quickdraft_mod },
             .{ .name = "qslifecycle", .module = engine_lifecycle_mod },
+            .{ .name = "fsopen", .module = abi_fsopen_mod },
             .{ .name = "quickengine_abi", .module = quickengine_abi_mod },
             .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
             .{ .name = "turbonax_dense_int8", .module = turbonax_dense_int8_mod },
@@ -322,6 +324,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "qwen4-vtable-abi-test", .path = "tests/vtable_abi_test.zig", .needs_qwen4 = true },
         .{ .name = "qwen4-spec-ple-test", .path = "tests/spec_ple_test.zig", .needs_qwen4 = true },
         .{ .name = "qwen4-checkpoint-loader-test", .path = "tests/checkpoint_loader_test.zig", .needs_qwen4 = true },
+        .{ .name = "qwen4-pack-fs-test", .path = "tests/pack_fs_test.zig", .needs_qwen4 = true },
         .{ .name = "qwen4-forward-plan-test", .path = "tests/forward_plan_test.zig", .needs_qwen4 = true },
         .{ .name = "qwen4-oq4e-pack-layout-test", .path = "tests/oq4e_pack_layout_test.zig", .needs_qwen4 = true },
         .{ .name = "qwen4-plan-open-test", .path = "tests/plan_open_test.zig", .needs_qwen4 = true },

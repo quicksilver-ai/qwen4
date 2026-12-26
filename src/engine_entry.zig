@@ -14,6 +14,7 @@ const vtable_mod = @import("vtable.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const spec_tree = @import("shared/spec_tree.zig");
 const suppress = @import("shared/suppress.zig");
+const pack_fs = @import("shared/pack_fs.zig");
 
 pub const engine_abi_version = engine_abi.version;
 pub const no_token = engine_abi.no_token;
@@ -1462,7 +1463,7 @@ pub const Qwen4EngineRuntime = struct {
                     if (std.c.getenv("MLX_SERVE_QWEN4_MTP_FORCE_FILE")) |fraw| {
                         const fpath = std.mem.trim(u8, std.mem.span(fraw), " \t\r\n");
                         if (fpath.len > 0) {
-                            if (std.Io.Dir.cwd().readFileAlloc(io, fpath, self.allocator, .limited(1024 * 1024))) |fbytes| {
+                            if (pack_fs.readOperatorFile(self.allocator, fpath, 1024 * 1024)) |fbytes| {
                                 defer self.allocator.free(fbytes);
                                 var it = std.mem.tokenizeAny(u8, fbytes, " \t\r\n,");
                                 while (it.next()) |tok_s| {
