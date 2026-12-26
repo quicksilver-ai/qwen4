@@ -168,6 +168,9 @@ fn freeSlotStateSlices(allocator: Allocator, sl: *SlotGpuState) void {
     allocator.free(sl.kv_k_caches);
     allocator.free(sl.kv_v_caches);
     allocator.free(sl.qsa_k_pools);
+    allocator.free(sl.qsa_k_pool_q);
+    allocator.free(sl.qsa_k_pool_s);
+    allocator.free(sl.qsa_k_pool_q_len);
     allocator.free(sl.qsa_k_raw_tails);
     allocator.free(sl.qsa_k_tail_lens);
     allocator.free(sl.qsa_nb_cached);
@@ -207,12 +210,19 @@ fn buildSlotStatesWithSink(
         errdefer allocator.free(kvv_arr);
         const qsa_arr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
         errdefer allocator.free(qsa_arr);
+        const qsa_pool_q_arr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
+        errdefer allocator.free(qsa_pool_q_arr);
+        const qsa_pool_s_arr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
+        errdefer allocator.free(qsa_pool_s_arr);
+        const qsa_pool_q_len = try allocator.alloc(u32, spec.full_attn_layers);
+        errdefer allocator.free(qsa_pool_q_len);
         const qsa_tail_arr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
         errdefer allocator.free(qsa_tail_arr);
         const qsa_tail_lens = try allocator.alloc(u32, spec.full_attn_layers);
         errdefer allocator.free(qsa_tail_lens);
         const qsa_nb_arr = try allocator.alloc(u32, spec.full_attn_layers);
         errdefer allocator.free(qsa_nb_arr);
+        @memset(qsa_pool_q_len, 0);
         @memset(qsa_tail_lens, 0);
         @memset(qsa_nb_arr, 0);
 
@@ -239,12 +249,14 @@ fn buildSlotStatesWithSink(
                 conv_alt_arr.?[li] = cs_alt;
             }
         }
-        for (kvk_arr, kvv_arr, qsa_arr, qsa_tail_arr) |*kc, *vc, *kp, *kt| {
+        for (kvk_arr, kvv_arr, qsa_arr, qsa_pool_q_arr, qsa_pool_s_arr, qsa_tail_arr) |*kc, *vc, *kp, *kpq, *kps, *kt| {
             // KV/QSA caches are strictly indexed up to `kv_pos` / `qsa_nb_cached` / `qsa_k_tail_lens`;
             // do not zero the 640 MB tail at startup or slot reset (proven by NaN-tail parity test).
             kc.* = try sink.allocTensor(&.{ 1, @intCast(spec.num_key_value_heads), @intCast(spec.kv_cap), @intCast(spec.head_dim) }, .bfloat16);
             vc.* = try sink.allocTensor(&.{ 1, @intCast(spec.num_key_value_heads), @intCast(spec.kv_cap), @intCast(spec.head_dim) }, .bfloat16);
             kp.* = try sink.allocTensor(&.{ @intCast(spec.qsa_pool_blocks), @intCast(spec.qsa_hd) }, .bfloat16);
+            kpq.* = try sink.allocTensor(&.{ @intCast(spec.qsa_pool_blocks), @intCast(spec.qsa_hd) }, .int8);
+            kps.* = try sink.allocTensor(&.{@intCast(spec.qsa_pool_blocks)}, .float32);
             kt.* = try sink.allocTensor(&.{ @intCast(spec.qsa_blk_sz), @intCast(spec.qsa_hd) }, .bfloat16);
         }
         var ple_cs: ?qs.Tensor = null;
@@ -352,6 +364,9 @@ fn buildSlotStatesWithSink(
             .kv_k_caches = kvk_arr,
             .kv_v_caches = kvv_arr,
             .qsa_k_pools = qsa_arr,
+            .qsa_k_pool_q = qsa_pool_q_arr,
+            .qsa_k_pool_s = qsa_pool_s_arr,
+            .qsa_k_pool_q_len = qsa_pool_q_len,
             .qsa_k_raw_tails = qsa_tail_arr,
             .qsa_k_tail_lens = qsa_tail_lens,
             .qsa_nb_cached = qsa_nb_arr,
@@ -1747,6 +1762,7 @@ pub const MetalExecutor = struct {
         // KV caches (`kv_k_caches`, `kv_v_caches`) and QSA pools/tails (`qsa_k_pools`, `qsa_k_raw_tails`)
         // are never read past `kv_pos` / `qsa_nb_cached` / `qsa_k_tail_lens`, so skipping the 640 MB
         // zero-fill avoids multi-millisecond host memset stalls on every request.
+        @memset(sl.qsa_k_pool_q_len, 0);
         @memset(sl.qsa_k_tail_lens, 0);
         @memset(sl.qsa_nb_cached, 0);
         if (sl.ple_conv_state) |pcs| @memset(pcs.hostSlice(u16).?, 0);
@@ -1799,12 +1815,15 @@ pub const MetalExecutor = struct {
             const qsa_blk_sz: u32 = @max(self.cfg.qsa.compress_ratio, 1);
             const keep_nb: u32 = new_len / qsa_blk_sz;
             const keep_rem: u32 = new_len % qsa_blk_sz;
-            for (sl.qsa_nb_cached, sl.qsa_k_tail_lens) |*nb, *tl| {
+            for (sl.qsa_nb_cached, sl.qsa_k_tail_lens, 0..) |*nb, *tl, fi| {
                 if (keep_nb < nb.*) {
                     nb.* = keep_nb;
                     tl.* = 0;
                 } else if (keep_nb == nb.* and keep_rem < tl.*) {
                     tl.* = keep_rem;
+                }
+                if (fi < sl.qsa_k_pool_q_len.len and sl.qsa_k_pool_q_len[fi] > nb.*) {
+                    sl.qsa_k_pool_q_len[fi] = nb.*;
                 }
             }
         }
@@ -4441,6 +4460,9 @@ test "metal_executor: real 40-layer Qwen4-35B-A3B-HINT4L arena plan (weights + s
                 alloc.free(sl.kv_k_caches);
                 alloc.free(sl.kv_v_caches);
                 alloc.free(sl.qsa_k_pools);
+                alloc.free(sl.qsa_k_pool_q);
+                alloc.free(sl.qsa_k_pool_s);
+                alloc.free(sl.qsa_k_pool_q_len);
                 alloc.free(sl.qsa_k_raw_tails);
                 alloc.free(sl.qsa_k_tail_lens);
                 alloc.free(sl.qsa_nb_cached);

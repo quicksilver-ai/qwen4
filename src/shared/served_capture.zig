@@ -931,6 +931,20 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         const emb_ids = try pf_arena.allocTensor(&.{3}, .int32);
         const emb_out = try pf_arena.allocTensor(&.{ 3, 4, 2048 }, .bfloat16);
         try qs.ops.embedTakeTile(ctx.dev, &ctx.pipelines, &enc, emb_tbl, emb_ids, emb_out, 4);
+        // Capture `turbonax#119` + `#130` 16-way split QSA top-K select (nb >= 16,384, >= 64K context)
+        // so long-context decode/verify/MTP hit `rt_jit == 0` without allocating a 64K synthetic KV cache.
+        const split_nb: i32 = @intCast(turbonax_qsa.SELECT_SPLIT_MIN_NB);
+        const split_sc = try pf_arena.allocTensor(&.{ 1, 1, split_nb }, .float32);
+        const split_loc = try pf_arena.allocTensor(&.{ 1, 1, @intCast(turbonax_qsa.SELECT_SPLIT_G * turbonax_qsa.SELECT_SPLIT_TOPK) }, .int32);
+        const split_ids = try pf_arena.allocTensor(&.{ 1, 1, @intCast(turbonax_qsa.SELECT_SPLIT_TOPK) }, .int32);
+        _ = try turbonax_qsa.encodeSelectAuto(ctx.dev, &ctx.pipelines, &enc, .{
+            .scores = split_sc,
+            .ids = split_ids,
+            .local_ids = split_loc,
+            .q_offset = split_nb * 4,
+            .ratio = 4,
+            .policy = .f32_t512_k512_d11,
+        });
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -2785,5 +2799,28 @@ test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under
                 &tel_neg,
             ),
         );
+    }
+}
+test "served_capture: captures #119+#130 64K split QSA select kernels" {
+    if (comptime builtin.os.tag != .macos) return;
+    const alloc = std.testing.allocator;
+    var captured = try collectServedKernels(alloc);
+    defer freeCaptured(alloc, &captured);
+    const expected = [_][]const u8{
+        "qs_fus__qsa_select_split_local_f32_g16_t512_k512_d8",
+        "qs_fus__qsa_select_split_merge_f32_g16_t1024_k512_d8",
+    };
+    for (expected) |want| {
+        var found = false;
+        for (captured.items) |it| {
+            if (std.mem.eql(u8, it.fn_name, want)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            std.debug.print("served_capture: missing expected #119/#130 kernel {s}\n", .{want});
+        }
+        try std.testing.expect(found);
     }
 }
