@@ -174,6 +174,9 @@ pub fn freeSlotStateSlices(allocator: Allocator, sl: *SlotGpuState) void {
     allocator.free(sl.kv_k_caches);
     allocator.free(sl.kv_v_caches);
     allocator.free(sl.qsa_k_pools);
+    allocator.free(sl.qsa_k_pool_q);
+    allocator.free(sl.qsa_k_pool_s);
+    allocator.free(sl.qsa_k_pool_q_len);
     allocator.free(sl.qsa_k_raw_tails);
     allocator.free(sl.qsa_k_tail_lens);
     allocator.free(sl.qsa_nb_cached);
@@ -216,12 +219,19 @@ pub fn buildSlotStatesWithSink(
         errdefer allocator.free(kvv_arr);
         const qsa_arr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
         errdefer allocator.free(qsa_arr);
+        const qsa_pool_q_arr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
+        errdefer allocator.free(qsa_pool_q_arr);
+        const qsa_pool_s_arr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
+        errdefer allocator.free(qsa_pool_s_arr);
+        const qsa_pool_q_len = try allocator.alloc(u32, spec.full_attn_layers);
+        errdefer allocator.free(qsa_pool_q_len);
         const qsa_tail_arr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
         errdefer allocator.free(qsa_tail_arr);
         const qsa_tail_lens = try allocator.alloc(u32, spec.full_attn_layers);
         errdefer allocator.free(qsa_tail_lens);
         const qsa_nb_arr = try allocator.alloc(u32, spec.full_attn_layers);
         errdefer allocator.free(qsa_nb_arr);
+        @memset(qsa_pool_q_len, 0);
         @memset(qsa_tail_lens, 0);
         @memset(qsa_nb_arr, 0);
 
@@ -248,12 +258,14 @@ pub fn buildSlotStatesWithSink(
                 conv_alt_arr.?[li] = cs_alt;
             }
         }
-        for (kvk_arr, kvv_arr, qsa_arr, qsa_tail_arr) |*kc, *vc, *kp, *kt| {
+        for (kvk_arr, kvv_arr, qsa_arr, qsa_pool_q_arr, qsa_pool_s_arr, qsa_tail_arr) |*kc, *vc, *kp, *kpq, *kps, *kt| {
             // KV/QSA caches are strictly indexed up to `kv_pos` / `qsa_nb_cached` / `qsa_k_tail_lens`;
             // do not zero the 640 MB tail at startup or slot reset (proven by NaN-tail parity test).
             kc.* = try sink.allocTensor(&.{ 1, @intCast(spec.num_key_value_heads), @intCast(spec.kv_cap), @intCast(spec.head_dim) }, .bfloat16);
             vc.* = try sink.allocTensor(&.{ 1, @intCast(spec.num_key_value_heads), @intCast(spec.kv_cap), @intCast(spec.head_dim) }, .bfloat16);
             kp.* = try sink.allocTensor(&.{ @intCast(spec.qsa_pool_blocks), @intCast(spec.qsa_hd) }, .bfloat16);
+            kpq.* = try sink.allocTensor(&.{ @intCast(spec.qsa_pool_blocks), @intCast(spec.qsa_hd) }, .int8);
+            kps.* = try sink.allocTensor(&.{@intCast(spec.qsa_pool_blocks)}, .float32);
             kt.* = try sink.allocTensor(&.{ @intCast(spec.qsa_blk_sz), @intCast(spec.qsa_hd) }, .bfloat16);
         }
         var ple_cs: ?qs.Tensor = null;
@@ -385,6 +397,9 @@ pub fn buildSlotStatesWithSink(
             .kv_k_caches = kvk_arr,
             .kv_v_caches = kvv_arr,
             .qsa_k_pools = qsa_arr,
+            .qsa_k_pool_q = qsa_pool_q_arr,
+            .qsa_k_pool_s = qsa_pool_s_arr,
+            .qsa_k_pool_q_len = qsa_pool_q_len,
             .qsa_k_raw_tails = qsa_tail_arr,
             .qsa_k_tail_lens = qsa_tail_lens,
             .qsa_nb_cached = qsa_nb_arr,
@@ -782,6 +797,9 @@ pub const MetalExecutor = struct {
     verify_ready: bool = false,
     /// Startup-measured (or env-pinned) speculative round latency ladder for `quickdraft.RoundSession`.
     round_ladder: ?spec_decode.quickdraft.RoundLadder = null,
+    /// Planned MTP chained scratch budget (`drafter_mtp.requiredChainedScratchBytes`), retained for
+    /// `#139` runtime high-water <= planned verification.
+    planned_drafter_chained_scratch: u64 = 0,
 
     /// Initializes the live Metal 4.0 executor from a real SafeTensors checkpoint directory.
     /// Pre-allocates weight arena, persistent per-slot state arena, and reusable scratch arena once.
@@ -1217,12 +1235,13 @@ pub const MetalExecutor = struct {
             drafter_standalone_scratch = app_b;
             drafter_chained_scratch = app_b + drf_b;
         } else if (state_spec.has_mtp) {
-            // HINT8 keeps 16 MiB (`MAX_OBSERVE_ROWS = 1024`); oQ4e needs 64 MiB + 8 MiB split-K
-            // for 1-CB draft chain (<= 24 MiB) and in-CB `encodeObserveTrunk` (`MAX_OBSERVE_ROWS_OQ4E = 256`, ~48 MiB).
-            drafter_chained_scratch = if (active_route == .oq4e)
-                alignUp(64 * 1024 * 1024 + 8 * 1024 * 1024, 4096)
-            else
-                16 * 1024 * 1024;
+            drafter_chained_scratch = drafter_mtp.requiredChainedScratchBytes(.{
+                .cfg = resolved_cfg,
+                .active_route = active_route,
+                .max_prefill_chunk = resolved_chunk,
+                .context_window = context_window,
+                .sh_inter = sh_inter,
+            });
         }
 
         const scratch_bytes = alignArenaCapacity(forward_dataflow.computeExecutorScratchBytesFull(
@@ -1292,7 +1311,10 @@ pub const MetalExecutor = struct {
                 4096,
             );
             const prefill_mtp_observe: u64 = if (drafter_standalone_scratch == 0 and drafter_chained_scratch > 0)
-                alignUp(forward_dataflow.exactStepPersistentBytes(prefill_spec) + drafter_chained_scratch, 4096)
+                @max(
+                    alignUp(forward_dataflow.exactStepPersistentBytes(prefill_spec) + drafter_chained_scratch, 4096),
+                    alignUp(forward_dataflow.exactStepPersistentBytes(sub_unpack_spec) + drafter_chained_scratch, 4096),
+                )
             else
                 0;
             const needed_scratch = @max(
@@ -1577,7 +1599,8 @@ pub const MetalExecutor = struct {
             .fast_caps = fast_caps,
             .prefill_router = prefill_router,
         };
-        _ = forward_dataflow.dryRunVerifyScratch(&scratch_arena, prefill_spec) catch unreachable;
+        const mtp_prefill_extra: u64 = if (open_plan.drafter_standalone_scratch_bytes == 0) open_plan.drafter_chained_scratch_bytes else 0;
+        _ = forward_dataflow.dryRunVerifyScratchWithExtra(&scratch_arena, prefill_spec, mtp_prefill_extra) catch unreachable;
         if (active_route == .hint8 and prefill_router == .bf16 and resolved_chunk >= 65) {
             var splitk_spec = prefill_spec;
             splitk_spec.regime = .prefill;
@@ -1600,7 +1623,7 @@ pub const MetalExecutor = struct {
         var sub_unpack_spec = prefill_spec;
         sub_unpack_spec.regime = .prefill;
         sub_unpack_spec.tokens_in_step = @min(resolved_chunk, forward_dataflow.HINT4L_UNPACK_MIN_M - 1);
-        _ = forward_dataflow.dryRunVerifyScratch(&scratch_arena, sub_unpack_spec) catch unreachable;
+        _ = forward_dataflow.dryRunVerifyScratchWithExtra(&scratch_arena, sub_unpack_spec, mtp_prefill_extra) catch unreachable;
         const t_after_alloc = gpu_step.monotonicNowNs();
 
         // Load-time GPU pre-quantization of MoE routers (staged through `scratch_arena` instead of
@@ -1894,6 +1917,27 @@ pub const MetalExecutor = struct {
             .slot_states = slot_states,
             .last_runtime_compile_count = rt_after_init,
             .verify_ready = is_verify_ready,
+            .planned_drafter_chained_scratch = open_plan.drafter_chained_scratch_bytes,
+        };
+    }
+
+    pub const MtpChainedScratchStats = struct {
+        planned: u64,
+        observed_high_water: u64,
+    };
+
+    /// Returns planned MTP chained scratch budget and the monotonic runtime peak observed across
+    /// all slots (`observe`, `draft chain`, `commit`) for `#139` verification.
+    pub fn mtpChainedScratchStats(self: *const MetalExecutor) MtpChainedScratchStats {
+        var peak: u64 = 0;
+        for (self.slot_states) |sl| {
+            if (sl.mtp) |m_st| {
+                peak = @max(peak, m_st.chained_scratch_high_water);
+            }
+        }
+        return .{
+            .planned = self.planned_drafter_chained_scratch,
+            .observed_high_water = peak,
         };
     }
 
@@ -1966,6 +2010,7 @@ pub const MetalExecutor = struct {
         // KV caches (`kv_k_caches`, `kv_v_caches`) and QSA pools/tails (`qsa_k_pools`, `qsa_k_raw_tails`)
         // are never read past `kv_pos` / `qsa_nb_cached` / `qsa_k_tail_lens`, so skipping the 640 MB
         // zero-fill avoids multi-millisecond host memset stalls on every request.
+        @memset(sl.qsa_k_pool_q_len, 0);
         @memset(sl.qsa_k_tail_lens, 0);
         @memset(sl.qsa_nb_cached, 0);
         if (sl.ple_conv_state) |pcs| @memset(pcs.hostSlice(u16).?, 0);
@@ -2967,6 +3012,7 @@ pub const MetalExecutor = struct {
 
         // 2. Prepare verify `StepScratchPlan` at `post_stage_off` (all verify `PHASE_PERSISTENT`
         //    buffers allocated & host-staged BEFORE `beginCommandBuffer` -> 0 `Error.Busy`, 0 CPU races!).
+        const stage_prefix_bytes: u64 = @intCast(self.scratch_arena.offset);
         const dev_in: forward_dataflow.DeviceVerifyInput = .{
             .ids_i32 = draft_ids_gpu, // exact [1 + cap] i32
             .ple_prev_hist = ple_prev_hist_opt,
@@ -3020,6 +3066,7 @@ pub const MetalExecutor = struct {
                     logits_row0,
                     cap,
                 );
+                sl.mtp.?.recordChainedScratchHighWater(stage_prefix_bytes + @as(u64, @intCast(draft_sc.high_water -| prep.sc.persistent_end)));
                 if (draft_sc.high_water > self.scratch_arena.offset) {
                     self.scratch_arena.offset = draft_sc.high_water;
                     if (self.scratch_arena.offset > self.scratch_arena.high_water) {
@@ -4362,6 +4409,7 @@ pub const MetalExecutor = struct {
         }
         var mtp_commit_cursor_opt: ?spec_decode.MtpCursorState = null;
         if (mtp_host) |mh| {
+            const mtp_commit_mark = sc_cur.offset;
             mtp_commit_cursor_opt = try drafter_mtp.encodeMtpCommit(
                 dev,
                 pcache,
@@ -4377,6 +4425,7 @@ pub const MetalExecutor = struct {
                 mtp_h_stream_use,
                 base_pos,
             );
+            sl.mtp.?.recordChainedScratchHighWater(@intCast(sc_cur.high_water -| mtp_commit_mark));
         }
         var df2_commit_plan_opt: ?drafter_dflash2.DFlash2SlotState.RingWritePlan = null;
         if (df2_ctx_pos_opt) |df2_pos| {

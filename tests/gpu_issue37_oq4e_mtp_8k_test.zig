@@ -947,17 +947,27 @@ test "qwen4 (#114) GPU: ScoreDecodeExtra same-step completed block selection and
         defer alloc.free(prompt_buf);
         for (prompt_buf, 0..) |*t, i| t.* = @intCast((i * 19 + 13) % VOCAB);
 
+        const ple_nh = try qwen4.ple_hash.NgramHash.init(
+            cfg.vocab_size,
+            cfg.ple.ngram_size,
+            cfg.ple.heads_per_ngram,
+            cfg.ple.ngram_vocab_size_base,
+            cfg.ple.divisible_by,
+            cfg.ple.seed,
+            0,
+            cfg.ngram_eos,
+        );
         var tel: qwen4.call_telemetry.CallTelemetry = .{};
         for ([_]u32{ 0, 1 }) |slot| {
             var pos: usize = 0;
             while (pos < KV_POS) {
                 const take = @min(@as(usize, 2048), KV_POS - pos);
-                _ = try exec.runForwardStep(slot, prompt_buf[pos .. pos + take], .prefill, pos + take == KV_POS, null, &tel);
+                _ = try exec.runForwardStep(slot, prompt_buf[pos .. pos + take], .prefill, pos + take == KV_POS, &ple_nh, &tel);
                 pos += take;
             }
             try std.testing.expectEqual(@as(u32, KV_POS), exec.slot_states[slot].kv_pos);
             try std.testing.expectEqual(@as(u32, 2048), exec.slot_states[slot].qsa_nb_cached[0]);
-            try std.testing.expectEqual(@as(u32, 2), exec.slot_states[slot].qsa_tail_lens[0]);
+            try std.testing.expectEqual(@as(u32, 2), exec.slot_states[slot].qsa_k_tail_lens[0]);
         }
 
         // Shape the historical QSA key pool identically on both slots: blocks 0..511 = +0.5,
@@ -972,13 +982,13 @@ test "qwen4 (#114) GPU: ScoreDecodeExtra same-step completed block selection and
         }
 
         const seq = [_]u32{ 90, 91, 92, 93, 94, 95, 96, 97 };
-        _ = try exec.verifyLinearChain(0, seq[0], seq[1..8], null, &tel);
+        _ = try exec.verifyLinearChain(0, seq[0], seq[1..8], &ple_nh, &tel);
         const ver_sl_a = exec.slot_states[0].logits_f32.hostSlice(f32).?;
         var ver_logits_a: [8][VOCAB]f32 = undefined;
         for (0..8) |ri| @memcpy(&ver_logits_a[ri], ver_sl_a[ri * VOCAB .. (ri + 1) * VOCAB]);
 
         for (0..8) |ri| {
-            _ = try exec.runForwardStep(1, &.{seq[ri]}, .decode_batch, true, null, &tel);
+            _ = try exec.runForwardStep(1, &.{seq[ri]}, .decode_batch, true, &ple_nh, &tel);
             const pl = exec.slot_states[1].logits_f32.hostSlice(f32).?[0..VOCAB];
             try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(pl), std.mem.sliceAsBytes(&ver_logits_a[ri]));
         }
@@ -988,7 +998,7 @@ test "qwen4 (#114) GPU: ScoreDecodeExtra same-step completed block selection and
         // while later rows (1..7) MUST change because block 2048 left their top-512.
         const tail0_u16 = exec.slot_states[0].qsa_k_raw_tails[0].hostSlice(u16).?;
         @memset(tail0_u16[0 .. 2 * 128], qs.f32ToBf16(0.0));
-        _ = try exec.verifyLinearChain(0, seq[0], seq[1..8], null, &tel);
+        _ = try exec.verifyLinearChain(0, seq[0], seq[1..8], &ple_nh, &tel);
         const ver_sl_b = exec.slot_states[0].logits_f32.hostSlice(f32).?;
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&ver_logits_a[0]), std.mem.sliceAsBytes(ver_sl_b[0..VOCAB]));
         var later_changed = false;
