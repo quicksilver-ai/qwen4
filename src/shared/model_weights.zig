@@ -266,6 +266,9 @@ pub const LoadedQwen4Weights = struct {
     allocator: Allocator,
     prefix: []const u8,
     active_route: route.ActiveRoute,
+    /// Router scores for steps of more than 16 rows. `.int8` needs the per-layer INT8 router copy,
+    /// which the loader makes only for that value.
+    prefill_router: route.PrefillRouter = route.DEFAULT_PREFILL_ROUTER,
     /// Token embedding table: plain BF16 (`qs.Tensor`) or natively quantized MLX affine
     /// (`Q8-G64`, `Q8-G128`, `Q6-G64`, `Q4-G32`), gathered directly on GPU via `embed_gather`.
     embed_tokens: EmbedTokens,
@@ -379,6 +382,7 @@ pub const LoadOptions = struct {
     lm_head_q2_enabled: ?bool = null,
     mtp_q4_enabled: ?bool = null,
     norm_convention_override: ?config.NormConvention = null,
+    prefill_router: route.PrefillRouter = route.DEFAULT_PREFILL_ROUTER,
     refusal: ?*Refusal = null,
 };
 
@@ -2279,6 +2283,7 @@ fn loadMoeBlock(
     cfg: config.Config,
     resolved_cfg: config.Config,
     active_route: route.ActiveRoute,
+    prefill_router: route.PrefillRouter,
     quant_map: ?*const config.QuantMap,
     pending_q4: ?PendingMtpQ4Sink,
     count: *u32,
@@ -2320,14 +2325,16 @@ fn loadMoeBlock(
         const rek = router_raw.bf16;
         const seg = shared_expert_gate.bf16;
         if (rek.ndim == 2 and rek.shape[0] == 256 and rek.shape[1] == 2048 and seg.elemCount() == 2048) {
-            const rq = try sink.allocTensor(&.{ 256, 2048 }, .int8);
-            const rs = try sink.allocTensor(&.{ 8, 256 }, .float32);
-            const sgr = try sink.allocTensor(&.{2048}, .float32);
-            bytes.* += rq.nbytes() + rs.nbytes() + sgr.nbytes();
             router_ek_opt = rek;
-            router_q_opt = rq;
-            router_s_opt = rs;
-            sg_rot_f32_opt = sgr;
+            if (prefill_router == .int8) {
+                const rq = try sink.allocTensor(&.{ 256, 2048 }, .int8);
+                const rs = try sink.allocTensor(&.{ 8, 256 }, .float32);
+                const sgr = try sink.allocTensor(&.{2048}, .float32);
+                bytes.* += rq.nbytes() + rs.nbytes() + sgr.nbytes();
+                router_q_opt = rq;
+                router_s_opt = rs;
+                sg_rot_f32_opt = sgr;
+            }
         }
     }
     return .{
@@ -2383,7 +2390,7 @@ fn loadMtpBlock(
     const hc_attn = try loadHcBlock(sink, idx, std.fmt.bufPrint(&hb, "{s}.attn_hyper_connection", .{layer_base}) catch return error.MissingRequiredWeight, true, resolved_cfg, active_route, quant_map, count, bytes);
     const self_attn = try loadFullAttnBlock(sink, idx, layer_base, delta, active_route, quant_map, resolved_cfg.affine, pending_q4, count, bytes);
     const hc_mlp = try loadHcBlock(sink, idx, std.fmt.bufPrint(&hb, "{s}.mlp_hyper_connection", .{layer_base}) catch return error.MissingRequiredWeight, true, resolved_cfg, active_route, quant_map, count, bytes);
-    const moe = try loadMoeBlock(allocator, sink, idx, layer_base, cfg, resolved_cfg, active_route, quant_map, pending_q4, count, bytes);
+    const moe = try loadMoeBlock(allocator, sink, idx, layer_base, cfg, resolved_cfg, active_route, .bf16, quant_map, pending_q4, count, bytes);
     const mixer = try loadHcBlock(sink, idx, std.fmt.bufPrint(&hb, "{s}.hyper_connection_mixer", .{pfx}) catch return error.MissingRequiredWeight, false, resolved_cfg, active_route, quant_map, count, bytes);
 
     return .{
@@ -3127,7 +3134,7 @@ fn loadModelWeightsWithSink(
             };
         };
 
-        const moe_block = try loadMoeBlock(allocator, sink, idx, base, cfg, resolved_cfg, active_route, quant_map, null, &count, &bytes);
+        const moe_block = try loadMoeBlock(allocator, sink, idx, base, cfg, resolved_cfg, active_route, opts.prefill_router, quant_map, null, &count, &bytes);
 
         const has_ple_key = blk_pk: {
             const k1 = std.fmt.bufPrint(&hb, "{s}.ple.key_proj.weight", .{base}) catch break :blk_pk false;
@@ -3207,6 +3214,7 @@ fn loadModelWeightsWithSink(
         .allocator = allocator,
         .prefix = prefix,
         .active_route = active_route,
+        .prefill_router = opts.prefill_router,
         .embed_tokens = embed_loaded,
         .lm_head = lm_head,
         .lm_head_q2 = lm_head_q2_opt,

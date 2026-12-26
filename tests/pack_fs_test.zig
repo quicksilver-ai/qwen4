@@ -209,6 +209,75 @@ test "#45: an unreadable file is refused, not treated as missing" {
     try testing.expectError(error.WeightsUnreadable, qwen4.gguf_weights.probeGgufWeights(a, f.model_dir));
 }
 
+test "#45: a folder in place of an optional file is refused, not treated as missing" {
+    const readMask = struct {
+        fn run(dir: []const u8) !void {
+            var mask = try qwen4.suppress.buildSuppressMaskFromModelDir(a, dir, "{}", &.{}, 8, false);
+            if (mask) |*m| m.deinit(a);
+        }
+    }.run;
+    const openEngine = struct {
+        fn run(dir: []const u8) !void {
+            var eng = try qwen4.engine.Engine.openFromDir(a, .{ .model_dir = dir });
+            eng.close();
+        }
+    }.run;
+    const readDrafter = struct {
+        fn run(dir: []const u8) !void {
+            var pack = try qwen4.drafter_dflash2.openDrafterPack(a, dir, null);
+            defer pack.deinit();
+            _ = try qwen4.drafter_dflash2.readDrafterConfig(a, &pack, null);
+        }
+    }.run;
+    const cases = [_]struct { name: []const u8, read: *const fn ([]const u8) anyerror!void, want: anyerror }{
+        .{ .name = "tokenizer.json", .read = readMask, .want = error.TokenizerReadFailed },
+        .{ .name = "chat_template.jinja", .read = readMask, .want = error.ChatTemplateReadFailed },
+        .{ .name = "tokenizer_config.json", .read = readMask, .want = error.TokenizerConfigReadFailed },
+        .{ .name = "generation_config.json", .read = openEngine, .want = error.ConfigReadFailed },
+        .{ .name = "config.json", .read = openEngine, .want = error.ConfigReadFailed },
+        .{ .name = "config.json", .read = readDrafter, .want = error.DFlash2ReadFailed },
+    };
+    for (cases) |c| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        if (!std.mem.eql(u8, c.name, "config.json")) {
+            try f.write("model/config.json", "{\"model_type\":\"qwen4_moe\",\"vocab_size\":8,\"hidden_size\":8,\"num_hidden_layers\":1,\"num_attention_heads\":1}");
+        }
+        const path = try std.fs.path.join(a, &.{ "model", c.name });
+        defer a.free(path);
+        try f.tmp.dir.createDirPath(io, path);
+        errdefer std.debug.print("{s}\n", .{c.name});
+        try testing.expectError(c.want, c.read(f.model_dir));
+    }
+
+    // The same for the folders themselves.
+    var f = try Fixture.init();
+    defer f.deinit();
+    try testing.expectError(error.DFlash2ConfigNotFound, readDrafter(f.model_dir));
+    try f.write("TABLE", "a file");
+    try testing.expectError(error.NotDir, pack_fs.openPleTable(a, f.model_dir, "TABLE"));
+    const file_path = try std.fs.path.join(a, &.{ std.fs.path.dirname(f.model_dir).?, "TABLE" });
+    defer a.free(file_path);
+    try testing.expectError(error.DFlash2ReadFailed, readDrafter(file_path));
+}
+
+test "pack_fs: listBySuffix lists files and links, sorted, but no folders" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.write("blob", "x");
+    try f.tmp.dir.symLink(io, "../blob", "model/b.gguf", .{});
+    try f.write("model/a.gguf", "x");
+    try f.write("model/a.gguf.part", "x");
+    try f.tmp.dir.createDirPath(io, "model/c.gguf");
+    var pack = try pack_fs.ModelPack.open(a, f.model_dir);
+    defer pack.deinit();
+    const names = try pack.listBySuffix(a, ".gguf");
+    defer pack_fs.freeNames(a, names);
+    try testing.expectEqual(@as(usize, 2), names.len);
+    try testing.expectEqualStrings("a.gguf", names[0]);
+    try testing.expectEqualStrings("b.gguf", names[1]);
+}
+
 test "#45: a link whose target is gone is refused, not treated as missing" {
     for ([_][]const u8{ "model.safetensors", "model.safetensors.index.json" }) |name| {
         var f = try Fixture.init();
@@ -240,6 +309,11 @@ const RAW_FILE_CALLS = [_][]const u8{
     "statFile(",
     "fstatat",
     "@cImport",
+    ".readFile(",
+    ".readLink(",
+    "std.c.stat",
+    "pread(",
+    ".posix.open",
     "@import(\"fsopen\")",
 };
 
@@ -258,6 +332,11 @@ test "only src/shared/pack_fs.zig opens files" {
         "extern \"c\" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;",
         "const fd = std.os.linux.open(p, .{}, 0);",
         "const c = @cImport(@cInclude(\"stdio.h\"));",
+        "_ = try dir.readFile(io, p, &buf);",
+        "_ = try dir.readLink(io, p, &buf);",
+        "_ = std.c.stat(p, &st);",
+        "const n = std.c.pread(fd, &buf, buf.len, 0);",
+        "const fd = try @import(\"std\").posix.open(p, .{}, 0);",
     }) |line| try testing.expect(findRawFileCall(line) != null);
     try testing.expect(findRawFileCall("var shard = try idx.openShard(0);") == null);
 
