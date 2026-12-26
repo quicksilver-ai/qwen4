@@ -8,8 +8,10 @@
 //! crossing the C ABI.
 
 const std = @import("std");
-const engine_abi = @import("quickengine_abi").engine_abi;
+const qe_abi = @import("quickengine_abi");
+const engine_abi = qe_abi.engine_abi;
 const lifecycle = @import("qslifecycle");
+const route_mod = @import("route.zig");
 const vtable_mod = @import("vtable.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const spec_tree = @import("shared/spec_tree.zig");
@@ -25,6 +27,7 @@ pub const MAX_EVENT_TOKENS = engine_abi.MAX_EVENT_TOKENS;
 pub const MAX_FINISH_DETAILS_BYTES = engine_abi.MAX_FINISH_DETAILS_BYTES;
 pub const MAX_INFO_STARTUP_BYTES = engine_abi.MAX_INFO_STARTUP_BYTES;
 pub const MAX_WAITING_REQUESTS: u32 = 16;
+pub const MAX_TOOL_GATE_OPENER: usize = 256;
 
 pub const Span = engine_abi.Span;
 pub const Str = engine_abi.Str;
@@ -74,13 +77,102 @@ const QueuedReq = struct {
     sink: Sink,
     prompt: []u32,
     eos: []u32,
+    tool_gate_opener: []u32 = &.{},
+    tool_gate_think_end: u32 = no_token,
     max_tokens: u32,
     logprobs: u8 = 0,
+    prompt_logprobs: bool = false,
     no_drafts: bool = false,
     sampling: Sampling,
     cache: CacheHint,
     cancelled: std.atomic.Value(bool) = .init(false),
     running: bool = false,
+};
+
+/// Per-request decode-time `Request.tool_gate` state machine (#87).
+/// Forces `opener[0..opener.len]` starting at token 0 when `think_end == no_token`,
+/// or immediately after `think_end` is emitted when `think_end != no_token`.
+/// Host callers must pass `think_end == no_token` whenever thinking is disabled or
+/// `</think>` already appears in the prompt; otherwise `think_end` will not be emitted
+/// during decode and the gate will never trigger.
+/// Zero-cost when `opener.len == 0`.
+pub const ToolGateState = struct {
+    opener: []const u32 = &.{},
+    think_end: u32 = no_token,
+    index: usize = 0,
+    triggered: bool = false,
+
+    pub const SpecVerdictEffect = enum { none, armed, truncated };
+
+    pub fn init(opener: []const u32, think_end: u32) ToolGateState {
+        return .{
+            .opener = opener,
+            .think_end = think_end,
+            .index = 0,
+            .triggered = opener.len > 0 and think_end == no_token,
+        };
+    }
+
+    pub inline fn isForcing(self: *const ToolGateState) bool {
+        return self.triggered and self.index < self.opener.len;
+    }
+
+    pub inline fn waitingForThinkEnd(self: *const ToolGateState) bool {
+        return self.opener.len > 0 and !self.triggered and self.think_end != no_token;
+    }
+
+    /// Returns the next forced opener token when forcing; otherwise returns `sampled`
+    /// and arms the opener for the next decode step if `sampled == think_end`.
+    pub fn apply(self: *ToolGateState, sampled: u32) u32 {
+        if (self.isForcing()) {
+            const tok = self.opener[self.index];
+            self.index += 1;
+            return tok;
+        }
+        if (self.waitingForThinkEnd() and sampled == self.think_end) {
+            self.triggered = true;
+        }
+        return sampled;
+    }
+
+    /// Scans `verdict.emitted[0..emit_cnt]` for `think_end` when waiting for `think_end`.
+    /// If `think_end` occurs before the end of the round, truncates `verdict` (and `verdict.raw`,
+    /// including `terminal_node` and `kv_compact_needed`) immediately after `think_end` BEFORE
+    /// `commitSpeculativeTree` and `qd_sess.commitRound` so KV cache and drafter state never
+    /// advance past `think_end`. Arms `triggered = true`.
+    pub fn applyToSpeculativeVerdict(
+        self: *ToolGateState,
+        verdict: *spec_decode.VerifiedRound,
+        emit_cnt: usize,
+    ) SpecVerdictEffect {
+        if (!self.waitingForThinkEnd()) return .none;
+        const limit = @min(emit_cnt, verdict.emitted_len);
+        for (0..limit) |k| {
+            if (verdict.emitted[k] == self.think_end) {
+                const keep: usize = k + 1;
+                var effect: SpecVerdictEffect = .armed;
+                if (keep < verdict.emitted_len) {
+                    const k_commit: u32 = @intCast(keep);
+                    const bonus: u32 = verdict.emitted[k];
+                    verdict.accepted = k_commit - 1;
+                    verdict.k_commit = k_commit;
+                    verdict.bonus_token = bonus;
+                    verdict.stopped_on_eos = false;
+                    verdict.emitted_len = keep;
+                    verdict.raw.accepted_nodes_len = keep;
+                    verdict.raw.emitted_len = keep;
+                    verdict.raw.terminal_node = verdict.raw.accepted_nodes[keep - 1];
+                    verdict.raw.kv_compact_needed = !verdict.isSequentialPrefix();
+                    verdict.raw.bonus_token = @intCast(bonus);
+                    verdict.raw.stopped_on_eos = false;
+                    effect = .truncated;
+                }
+                self.triggered = true;
+                return effect;
+            }
+        }
+        return .none;
+    }
 };
 
 pub const Qwen4EngineRuntime = struct {
@@ -104,10 +196,49 @@ pub const Qwen4EngineRuntime = struct {
     worker_tid: std.atomic.Value(u64) = .init(0),
     gate: lifecycle.KillableRef = .{},
     sampler_scratch: SamplerScratch = .{},
+    prompt_logits_dump_path: ?[]u8 = null,
+    dump_poisoned: bool = false,
     test_before_commit_hook: ?TestBeforeCommitHook = null,
     test_before_commit_ctx: ?*anyopaque = null,
+    test_prefill_all_logits_hook: ?TestPrefillAllLogitsHook = null,
+    test_prefill_all_logits_ctx: ?*anyopaque = null,
 
     pub const TestBeforeCommitHook = *const fn (ctx: ?*anyopaque, req_id: u64) void;
+    pub const TestPrefillAllLogitsHook = *const fn (
+        ctx: ?*anyopaque,
+        tokens: []const u32,
+        row_sink: vtable_mod.PromptLogitsSink,
+    ) Verdict;
+
+    fn mapDumpOpenError(err: anyerror) Verdict {
+        return switch (err) {
+            error.FileNotEmpty => Verdict.refuse(.failed, "prompt_logits_dump path already exists and is non-empty"),
+            error.ModeTooWide => Verdict.refuse(.failed, "prompt_logits_dump path permissions exceed 0600"),
+            error.IsSymlink => Verdict.refuse(.failed, "prompt_logits_dump path refuses symlink"),
+            error.NotRegular => Verdict.refuse(.failed, "prompt_logits_dump path must be a regular file"),
+            else => Verdict.refuse(.failed, "failed to open prompt_logits_dump path"),
+        };
+    }
+
+    pub fn validateDumpPathAtOpen(alloc: std.mem.Allocator, path: []const u8) Verdict {
+        pack_fs.validatePromptLogitsDumpPath(alloc, path) catch |err| return mapDumpOpenError(err);
+        return Verdict.ok;
+    }
+
+    fn rollbackDumpFile(self: *Qwen4EngineRuntime, start_size: u64) void {
+        const dp = self.prompt_logits_dump_path orelse return;
+        pack_fs.truncatePromptLogitsDump(self.allocator, dp, start_size) catch |err| {
+            self.dump_poisoned = true;
+            var msg_buf: [256]u8 = undefined;
+            const msg = std.fmt.bufPrint(
+                &msg_buf,
+                "prompt_logits_dump rollback truncate failed ({s}); refusing further dump requests",
+                .{@errorName(err)},
+            ) catch "prompt_logits_dump rollback truncate failed; refusing further dump requests";
+            const lm = LogMsg.from(2, msg);
+            self.host.log(self.host.ctx, &lm);
+        };
+    }
 
     pub const SamplerCand = struct {
         tok: u32,
@@ -142,7 +273,33 @@ pub const Qwen4EngineRuntime = struct {
         var minfo: vtable_mod.QsModelInfo = .{};
         const mh = vtable_mod.vtable.open.?(&open_eff, &minfo, out_verdict) orelse return null;
 
+        var parsed_opts = route_mod.parseOptionsJson(alloc, o.options_json.slice()) catch {
+            vtable_mod.vtable.close.?(mh);
+            out_verdict.* = Verdict.refuse(.failed, "invalid options_json");
+            return null;
+        };
+        const dump_path_opt = parsed_opts.prompt_logits_dump;
+        parsed_opts.prompt_logits_dump = null;
+        parsed_opts.deinit(alloc);
+
+        if (dump_path_opt) |dp| {
+            if (!vtable_mod.supportsPromptLogprobs(mh)) {
+                alloc.free(dp);
+                vtable_mod.vtable.close.?(mh);
+                out_verdict.* = Verdict.refuse(.unsupported, "qwen4: prompt_logits_dump requires Metal all-rows prefill");
+                return null;
+            }
+            const dv = validateDumpPathAtOpen(alloc, dp);
+            if (!dv.isOk()) {
+                alloc.free(dp);
+                vtable_mod.vtable.close.?(mh);
+                out_verdict.* = dv;
+                return null;
+            }
+        }
+
         const rt = alloc.create(Qwen4EngineRuntime) catch {
+            if (dump_path_opt) |dp| alloc.free(dp);
             vtable_mod.vtable.close.?(mh);
             out_verdict.* = Verdict.refuse(.failed, "out of memory");
             return null;
@@ -150,11 +307,13 @@ pub const Qwen4EngineRuntime = struct {
         const internal_max_draft = vtable_mod.internalMaxDraftTokens(mh);
         const caps: Caps = .{
             .logprobs = true,
+            .tool_gate = true,
             .batches = false,
             .drafts = internal_max_draft > 0,
             .prefix_cache = minfo.hasPrefixCache(),
             .owns_tokenizer = minfo.ownsTokenizer(),
             .owns_template = minfo.ownsTemplate(),
+            .prompt_logprobs = dump_path_opt != null,
         };
         rt.* = .{
             .allocator = alloc,
@@ -164,14 +323,17 @@ pub const Qwen4EngineRuntime = struct {
             .internal_max_draft_tokens = internal_max_draft,
             .host = o.host.*,
             .caps = caps,
+            .prompt_logits_dump_path = dump_path_opt,
         };
         rt.queue.ensureTotalCapacity(alloc, MAX_WAITING_REQUESTS) catch {
+            if (rt.prompt_logits_dump_path) |dp| alloc.free(dp);
             vtable_mod.vtable.close.?(mh);
             alloc.destroy(rt);
             out_verdict.* = Verdict.refuse(.failed, "out of memory");
             return null;
         };
         rt.worker = std.Thread.spawn(.{}, workerMain, .{rt}) catch {
+            if (rt.prompt_logits_dump_path) |dp| alloc.free(dp);
             rt.queue.deinit(alloc);
             vtable_mod.vtable.close.?(mh);
             alloc.destroy(rt);
@@ -252,6 +414,8 @@ pub const Qwen4EngineRuntime = struct {
 
     fn destroyAfterDrain(self: *Qwen4EngineRuntime) void {
         vtable_mod.vtable.close.?(self.model_handle);
+        if (self.prompt_logits_dump_path) |dp| self.allocator.free(dp);
+        self.prompt_logits_dump_path = null;
         self.sampler_scratch.deinit(self.allocator);
         self.queue.deinit(self.allocator);
         self.allocator.destroy(self);
@@ -287,6 +451,41 @@ pub const Qwen4EngineRuntime = struct {
             return Verdict.refuse(.too_large, "prompt + max_tokens exceeds context_window");
         }
 
+        var opener_src: []const u32 = &.{};
+        var think_end: u32 = no_token;
+        if (r.tool_gate) |tg| {
+            if (tg.size < @sizeOf(ToolGate)) {
+                return Verdict.refuse(.unsupported, "tool_gate struct size is smaller than ToolGate");
+            }
+            if (tg.names.len > 0) {
+                return Verdict.refuse(.unsupported, "tool_gate names is not supported by qwen4; encode named function in opener");
+            }
+            if (tg.opener.len == 0 or tg.opener.ptr == null) {
+                return Verdict.refuse(.unsupported, "tool_gate opener must be non-empty");
+            }
+            if (tg.opener.len > MAX_TOOL_GATE_OPENER) {
+                return Verdict.refuse(.unsupported, "tool_gate opener exceeds maximum length");
+            }
+            if (tg.opener.len > r.max_tokens) {
+                return Verdict.refuse(.unsupported, "tool_gate opener exceeds max_tokens");
+            }
+            opener_src = tg.opener.slice();
+            const req_eos = r.eos.slice();
+            const model_eos = self.model_info.eosSlice();
+            for (opener_src) |tid| {
+                if (self.model_info.vocab_size > 0 and tid >= self.model_info.vocab_size) {
+                    return Verdict.refuse(.unsupported, "tool_gate opener token out of vocab range");
+                }
+                if (sliceContainsU32(req_eos, tid) or sliceContainsU32(model_eos, tid)) {
+                    return Verdict.refuse(.unsupported, "tool_gate opener must not contain an EOS token");
+                }
+            }
+            if (self.model_info.vocab_size > 0 and tg.think_end != no_token and tg.think_end >= self.model_info.vocab_size) {
+                return Verdict.refuse(.unsupported, "tool_gate think_end token out of vocab range");
+            }
+            think_end = tg.think_end;
+        }
+
         const req = self.allocator.create(QueuedReq) catch return Verdict.refuse(.failed, "out of memory");
         const prompt_dup = self.allocator.dupe(u32, p_slice) catch {
             self.allocator.destroy(req);
@@ -298,13 +497,25 @@ pub const Qwen4EngineRuntime = struct {
             self.allocator.destroy(req);
             return Verdict.refuse(.failed, "out of memory");
         };
+        const opener_dup: []u32 = if (opener_src.len > 0)
+            self.allocator.dupe(u32, opener_src) catch {
+                self.allocator.free(eos_dup);
+                self.allocator.free(prompt_dup);
+                self.allocator.destroy(req);
+                return Verdict.refuse(.failed, "out of memory");
+            }
+        else
+            &.{};
         req.* = .{
             .id = id,
             .sink = sink,
             .prompt = prompt_dup,
             .eos = eos_dup,
+            .tool_gate_opener = opener_dup,
+            .tool_gate_think_end = think_end,
             .max_tokens = r.max_tokens,
             .logprobs = r.logprobs,
+            .prompt_logprobs = r.prompt_logprobs,
             .no_drafts = r.no_drafts,
             .sampling = r.sampling,
             .cache = r.cache,
@@ -370,6 +581,7 @@ pub const Qwen4EngineRuntime = struct {
     fn freeReq(self: *Qwen4EngineRuntime, req: *QueuedReq) void {
         self.allocator.free(req.prompt);
         self.allocator.free(req.eos);
+        if (req.tool_gate_opener.len > 0) self.allocator.free(req.tool_gate_opener);
         self.allocator.destroy(req);
     }
 
@@ -1225,7 +1437,8 @@ pub const Qwen4EngineRuntime = struct {
         failed: Verdict,
     };
 
-    /// Single-owner `n_draft == 0` fallback: runs one plain `decodeStepSlice`, keeps both
+    /// Single-owner plain decode step inside the speculative loop (used both for `n_draft == 0`
+    /// fallback and for forced `tool_gate` opener tokens): runs one `decodeStepSlice`, keeps both
     /// `kv_pos` and `qd_sess` synchronized, and emits the resulting token (or stops on EOS/sink).
     fn runSpecPlainFallback(
         self: *Qwen4EngineRuntime,
@@ -1235,6 +1448,7 @@ pub const Qwen4EngineRuntime = struct {
         cur_root: u32,
         eos_tokens: []const u32,
         rem: u32,
+        forced_tok: ?u32,
         rng: *std.Random.DefaultPrng,
         stats: *Stats,
         kv_pos: *u32,
@@ -1247,7 +1461,7 @@ pub const Qwen4EngineRuntime = struct {
         if (!dv.isOk()) return .{ .failed = dv };
         kv_pos.* += 1;
         if (req.cancelled.load(.acquire)) return .{ .stopped = .cancelled };
-        const t1 = self.sampleNextToken(d_logits, req.sampling, rng);
+        const t1 = forced_tok orelse self.sampleNextToken(d_logits, req.sampling, rng);
         _ = qd_sess.advancePlainStep(cur_root, t1, eos_tokens, rem) catch {
             return .{ .failed = Verdict.refuse(.failed, "quickdraft advancePlainStep failed") };
         };
@@ -1272,11 +1486,16 @@ pub const Qwen4EngineRuntime = struct {
 
         var seq: u64 = 0;
         var cached: u32 = 0;
+        var eff_cache = req.cache;
+        if (req.prompt_logprobs) {
+            eff_cache.cold = true;
+            eff_cache.keep = false;
+        }
         const alloc_v = vtable_mod.vtable.alloc_slot.?(
             self.model_handle,
             req.id,
             Span(u32).of(req.prompt),
-            &req.cache,
+            &eff_cache,
             &seq,
             &cached,
         );
@@ -1287,13 +1506,36 @@ pub const Qwen4EngineRuntime = struct {
         var slot_open = true;
         var keep_slot_cache = false;
         defer if (slot_open) {
-            const keep: u32 = if (keep_slot_cache and req.cache.keep) 1 else 0;
-            vtable_mod.vtable.free_slot.?(self.model_handle, seq, keep, req.cache.key);
+            const keep: u32 = if (keep_slot_cache and eff_cache.keep) 1 else 0;
+            vtable_mod.vtable.free_slot.?(self.model_handle, seq, keep, eff_cache.key);
         };
+        if (req.prompt_logprobs and cached != 0) {
+            emitFinished(req.sink, req.id, .failed, &stats, Verdict.refuse(.failed, "prompt_logprobs requires uncached prefill"));
+            return;
+        }
         const slot: u32 = @intCast(seq);
+
+        const dump_active = (self.prompt_logits_dump_path != null and req.prompt_logprobs);
+        var dump_start_size: u64 = 0;
+        if (dump_active) {
+            if (self.dump_poisoned) {
+                emitFinished(req.sink, req.id, .failed, &stats, Verdict.refuse(.failed, "prompt_logits_dump poisoned by prior rollback failure"));
+                return;
+            }
+            dump_start_size = pack_fs.promptLogitsDumpSize(self.allocator, self.prompt_logits_dump_path.?) catch {
+                emitFinished(req.sink, req.id, .failed, &stats, Verdict.refuse(.failed, "failed inspecting prompt logits dump file"));
+                return;
+            };
+        }
+        var dump_complete = false;
+        var dump_rolled_back = false;
+        defer if (dump_active and !dump_complete and !dump_rolled_back) {
+            self.rollbackDumpFile(dump_start_size);
+        };
 
         const has_df2_tree = vtable_mod.usesDFlash2SelectorTree(self.model_handle);
         const use_spec = !req.no_drafts and
+            !req.prompt_logprobs and
             self.caps.drafts and
             self.internal_max_draft_tokens > 0 and
             noSamplingPenalties(req.sampling) and
@@ -1307,31 +1549,127 @@ pub const Qwen4EngineRuntime = struct {
         const chunk_sz: usize = @max(@as(usize, self.model_info.prefill_chunk_size), 1);
         var pos: usize = cached;
         var last_logits: ?[]const f32 = null;
+        var last_logits_buf: ?[]f32 = null;
+        defer if (last_logits_buf) |b| self.allocator.free(b);
         if (pos >= req.prompt.len) pos = if (req.prompt.len > 0) req.prompt.len - 1 else 0;
 
-        while (pos < req.prompt.len) {
-            if (req.cancelled.load(.acquire)) {
-                emitFinished(req.sink, req.id, .cancelled, &stats, Verdict.ok);
+        if (dump_active) {
+            const vocab_u: usize = @intCast(self.model_info.vocab_size);
+            const buf = self.allocator.alloc(f32, vocab_u) catch {
+                emitFinished(req.sink, req.id, .failed, &stats, Verdict.refuse(.failed, "out of memory"));
+                return;
+            };
+            last_logits_buf = buf;
+
+            const ChunkDumpCtx = struct {
+                allocator: std.mem.Allocator,
+                dump_path: []const u8,
+                vocab: usize,
+                prompt_len: usize,
+                chunk_pos: usize,
+                last_buf: []f32,
+                saw_last_row: bool = false,
+                write_failed: bool = false,
+
+                fn onRows(raw: *anyopaque, row_start: usize, n_rows: usize, logits_f32: []const f32) anyerror!void {
+                    const c: *@This() = @ptrCast(@alignCast(raw));
+                    if (logits_f32.len != n_rows * c.vocab) return error.InvalidShape;
+                    const global_start = c.chunk_pos + row_start;
+                    const global_end = global_start + n_rows;
+                    const dump_limit = c.prompt_len -| 1;
+                    const dump_end = @min(global_end, dump_limit);
+                    const n_dump: usize = if (dump_end > global_start) dump_end - global_start else 0;
+                    if (n_dump > 0) {
+                        pack_fs.appendPromptLogitsDumpRows(
+                            c.allocator,
+                            c.dump_path,
+                            @intCast(n_dump),
+                            @intCast(c.vocab),
+                            logits_f32[0 .. n_dump * c.vocab],
+                        ) catch |err| {
+                            c.write_failed = true;
+                            return err;
+                        };
+                    }
+                    if (global_end == c.prompt_len and n_rows > 0) {
+                        const off = (n_rows - 1) * c.vocab;
+                        @memcpy(c.last_buf, logits_f32[off .. off + c.vocab]);
+                        c.saw_last_row = true;
+                    }
+                }
+            };
+
+            var saw_final_row = false;
+            while (pos < req.prompt.len) {
+                if (req.cancelled.load(.acquire)) {
+                    self.rollbackDumpFile(dump_start_size);
+                    dump_rolled_back = true;
+                    emitFinished(req.sink, req.id, .cancelled, &stats, Verdict.ok);
+                    return;
+                }
+                const end = @min(pos + chunk_sz, req.prompt.len);
+                var chunk_ctx: ChunkDumpCtx = .{
+                    .allocator = self.allocator,
+                    .dump_path = self.prompt_logits_dump_path.?,
+                    .vocab = vocab_u,
+                    .prompt_len = req.prompt.len,
+                    .chunk_pos = pos,
+                    .last_buf = buf,
+                };
+                const row_sink: vtable_mod.PromptLogitsSink = .{
+                    .ctx = @ptrCast(&chunk_ctx),
+                    .on_rows = ChunkDumpCtx.onRows,
+                };
+                const pf_v = if (self.test_prefill_all_logits_hook) |hook|
+                    hook(self.test_prefill_all_logits_ctx, req.prompt[pos..end], row_sink)
+                else
+                    vtable_mod.prefillAllLogitsSlice(self.model_handle, slot, req.prompt[pos..end], row_sink);
+                if (!pf_v.isOk()) {
+                    self.rollbackDumpFile(dump_start_size);
+                    dump_rolled_back = true;
+                    const err_v = if (chunk_ctx.write_failed)
+                        Verdict.refuse(.failed, "failed writing prompt logits dump")
+                    else
+                        pf_v;
+                    emitFinished(req.sink, req.id, .failed, &stats, err_v);
+                    return;
+                }
+                if (chunk_ctx.saw_last_row) saw_final_row = true;
+                pos = end;
+            }
+            if (!saw_final_row) {
+                self.rollbackDumpFile(dump_start_size);
+                dump_rolled_back = true;
+                emitFinished(req.sink, req.id, .failed, &stats, Verdict.refuse(.failed, "prompt_logits_dump prefill missing final row"));
                 return;
             }
-            const end = @min(pos + chunk_sz, req.prompt.len);
-            const is_last = (end == req.prompt.len);
-            if (use_spec and df2_win > 0) {
-                const rem_after_chunk = req.prompt.len - end;
-                vtable_mod.setSlotDFlash2TapEnabled(self.model_handle, slot, rem_after_chunk < df2_win);
+            dump_complete = true;
+            last_logits = buf;
+        } else {
+            while (pos < req.prompt.len) {
+                if (req.cancelled.load(.acquire)) {
+                    emitFinished(req.sink, req.id, .cancelled, &stats, Verdict.ok);
+                    return;
+                }
+                const end = @min(pos + chunk_sz, req.prompt.len);
+                const is_last = (end == req.prompt.len);
+                if (use_spec and df2_win > 0) {
+                    const rem_after_chunk = req.prompt.len - end;
+                    vtable_mod.setSlotDFlash2TapEnabled(self.model_handle, slot, rem_after_chunk < df2_win);
+                }
+                const pf_v = vtable_mod.prefillSlice(
+                    self.model_handle,
+                    slot,
+                    req.prompt[pos..end],
+                    is_last,
+                    &last_logits,
+                );
+                if (!pf_v.isOk()) {
+                    emitFinished(req.sink, req.id, .failed, &stats, pf_v);
+                    return;
+                }
+                pos = end;
             }
-            const pf_v = vtable_mod.prefillSlice(
-                self.model_handle,
-                slot,
-                req.prompt[pos..end],
-                is_last,
-                &last_logits,
-            );
-            if (!pf_v.isOk()) {
-                emitFinished(req.sink, req.id, .failed, &stats, pf_v);
-                return;
-            }
-            pos = end;
         }
         vtable_mod.setSlotDFlash2TapEnabled(self.model_handle, slot, use_spec);
         const t_pf_end = nowNs();
@@ -1357,7 +1695,7 @@ pub const Qwen4EngineRuntime = struct {
             const rsn: Reason = if (req.cancelled.load(.acquire)) .cancelled else .stop;
             keep_slot_cache = (rsn == .stop);
             slot_open = false;
-            vtable_mod.vtable.free_slot.?(self.model_handle, seq, if (keep_slot_cache and req.cache.keep) 1 else 0, req.cache.key);
+            vtable_mod.vtable.free_slot.?(self.model_handle, seq, if (keep_slot_cache and eff_cache.keep) 1 else 0, eff_cache.key);
             emitFinished(req.sink, req.id, rsn, &stats, Verdict.ok);
             return;
         }
@@ -1365,15 +1703,16 @@ pub const Qwen4EngineRuntime = struct {
         if (req.max_tokens == 0) {
             keep_slot_cache = true;
             slot_open = false;
-            vtable_mod.vtable.free_slot.?(self.model_handle, seq, if (req.cache.keep) 1 else 0, req.cache.key);
+            vtable_mod.vtable.free_slot.?(self.model_handle, seq, if (eff_cache.keep) 1 else 0, eff_cache.key);
             emitFinished(req.sink, req.id, .length, &stats, Verdict.ok);
             return;
         }
 
         const req_seed: u64 = if (req.sampling.seeded) req.sampling.seed else (req.id ^ t_pf_end);
         var rng = std.Random.DefaultPrng.init(req_seed);
+        var tg_state = ToolGateState.init(req.tool_gate_opener, req.tool_gate_think_end);
         var cur_logits = last_logits;
-        var next_tok = self.sampleNextToken(cur_logits, req.sampling, &rng);
+        var next_tok = tg_state.apply(self.sampleNextToken(cur_logits, req.sampling, &rng));
         var top_buf: [MAX_TOP_LOGPROBS]Bias = undefined;
         var emitted: u32 = 0;
         const ctx_win: u32 = self.model_info.context_window;
@@ -1496,6 +1835,27 @@ pub const Qwen4EngineRuntime = struct {
                             finish_reason = .length;
                             break;
                         }
+                        if (tg_state.isForcing()) {
+                            // Pause speculative drafting ONLY while actively forcing the few opener tokens;
+                            // advance trunk KV + quickdraft state through the single-owner plain step and
+                            // resume full speculation immediately after the last opener token.
+                            next_tree_opt = null;
+                            const forced_t = tg_state.apply(0);
+                            switch (self.runSpecPlainFallback(req, slot, qd_sess, cur_root, eos_all[0..n_eos], rem, forced_t, &rng, &stats, &kv_pos, &emitted)) {
+                                .continued => |t1| {
+                                    cur_root = t1;
+                                    continue;
+                                },
+                                .stopped => |r_stop| {
+                                    finish_reason = r_stop;
+                                    break;
+                                },
+                                .failed => |fv| {
+                                    emitFinished(req.sink, req.id, .failed, &stats, fv);
+                                    return;
+                                },
+                            }
+                        }
                         if (rem <= 1) {
                             // Final single token: plain decode_step (never draft past max_tokens or context_window).
                             stats.rounds += 1;
@@ -1510,7 +1870,7 @@ pub const Qwen4EngineRuntime = struct {
                                 finish_reason = .cancelled;
                                 break;
                             }
-                            const last_t = self.sampleNextToken(d_logits, req.sampling, &rng);
+                            const last_t = tg_state.apply(self.sampleNextToken(d_logits, req.sampling, &rng));
                             if (self.shouldStopBeforeEmit(req, last_t)) {
                                 finish_reason = .stop;
                                 break;
@@ -1565,8 +1925,9 @@ pub const Qwen4EngineRuntime = struct {
                             has_cur_tree = true;
                             n_draft = @intCast(cur_tree.len -| 1);
                             if (n_draft == 0) {
-                                switch (self.runSpecPlainFallback(req, slot, qd_sess, cur_root, eos_all[0..n_eos], rem, &rng, &stats, &kv_pos, &emitted)) {
+                                switch (self.runSpecPlainFallback(req, slot, qd_sess, cur_root, eos_all[0..n_eos], rem, null, &rng, &stats, &kv_pos, &emitted)) {
                                     .continued => |t1| {
+                                        _ = tg_state.apply(t1);
                                         cur_root = t1;
                                         continue;
                                     },
@@ -1649,8 +2010,9 @@ pub const Qwen4EngineRuntime = struct {
                                 break;
                             }
                             if (n_draft == 0) {
-                                switch (self.runSpecPlainFallback(req, slot, qd_sess, cur_root, eos_all[0..n_eos], rem, &rng, &stats, &kv_pos, &emitted)) {
+                                switch (self.runSpecPlainFallback(req, slot, qd_sess, cur_root, eos_all[0..n_eos], rem, null, &rng, &stats, &kv_pos, &emitted)) {
                                     .continued => |t1| {
+                                        _ = tg_state.apply(t1);
                                         cur_root = t1;
                                         continue;
                                     },
@@ -1681,8 +2043,9 @@ pub const Qwen4EngineRuntime = struct {
                                 break;
                             }
                             if (n_draft == 0) {
-                                switch (self.runSpecPlainFallback(req, slot, qd_sess, cur_root, eos_all[0..n_eos], rem, &rng, &stats, &kv_pos, &emitted)) {
+                                switch (self.runSpecPlainFallback(req, slot, qd_sess, cur_root, eos_all[0..n_eos], rem, null, &rng, &stats, &kv_pos, &emitted)) {
                                     .continued => |t1| {
+                                        _ = tg_state.apply(t1);
                                         cur_root = t1;
                                         continue;
                                     },
@@ -1758,7 +2121,7 @@ pub const Qwen4EngineRuntime = struct {
                                 }
                             }
                         }
-                        const verdict = if (is_stochastic_spec) blk_sv: {
+                        var verdict = if (is_stochastic_spec) blk_sv: {
                             const t_sv0 = nowNs();
                             const src: RowLogitSource = if (use_gpu_topk_spec) .{
                                 .topk = .{
@@ -1836,6 +2199,16 @@ pub const Qwen4EngineRuntime = struct {
                                 );
                             }
                         }
+                        // If waiting for `think_end`, check emitted tokens and truncate BEFORE commit
+                        // so KV cache and drafter state stop cleanly at `think_end` and force the opener next.
+                        var tg_effect: ToolGateState.SpecVerdictEffect = .none;
+                        if (tg_state.waitingForThinkEnd()) {
+                            const pre_emit_cnt: usize = if (verdict.stopped_on_eos)
+                                (if (verdict.emitted_len > 0) verdict.emitted_len - 1 else 0)
+                            else
+                                @min(verdict.emitted_len, @as(usize, req.max_tokens - emitted));
+                            tg_effect = tg_state.applyToSpeculativeVerdict(&verdict, pre_emit_cnt);
+                        }
                         tf_idx += verdict.k_commit;
 
                         // Never emit EOS tokens (matching `quickengine` and `mlx-serve`).
@@ -1856,6 +2229,7 @@ pub const Qwen4EngineRuntime = struct {
                         );
                         const will_continue = use_selector_tree and
                             !verdict.stopped_on_eos and
+                            !tg_state.isForcing() and
                             next_d_lim > 0 and
                             !req.cancelled.load(.acquire) and
                             forced_toks.items.len == 0;
@@ -1912,14 +2286,15 @@ pub const Qwen4EngineRuntime = struct {
                             return;
                         }
                         kv_pos = next_kv_pos;
-                        _ = qd_sess.commitRound(packed_round.round, &verdict, n_draft) catch {
+                        const effective_drafted: u32 = if (tg_effect == .truncated) verdict.accepted else n_draft;
+                        _ = qd_sess.commitRound(packed_round.round, &verdict, effective_drafted) catch {
                             emitFinished(req.sink, req.id, .failed, &stats, Verdict.refuse(.failed, "quickdraft commitSingleSlot failed"));
                             return;
                         };
 
                         stats.rounds += 1;
                         spec_rounds += 1;
-                        stats.drafted += n_draft;
+                        stats.drafted += effective_drafted;
                         stats.accepted += verdict.accepted;
                         acc_hist[@min(verdict.accepted, spec_decode.MAX_VERIFY_TOKENS - 1)] += 1;
 
@@ -2035,7 +2410,7 @@ pub const Qwen4EngineRuntime = struct {
                     }
                     kv_pos += 1;
                     const t_sc0 = nowNs();
-                    next_tok = sampleNextTokenTopKWithMasks(
+                    next_tok = tg_state.apply(sampleNextTokenTopKWithMasks(
                         self.allocator,
                         &self.sampler_scratch,
                         tk_vals[0..k_req],
@@ -2043,7 +2418,7 @@ pub const Qwen4EngineRuntime = struct {
                         req.sampling,
                         .{ .model = self.model_suppress_mask },
                         &rng,
-                    );
+                    ));
                     plain_sample_cpu_ns += nowNs() -| t_sc0;
                     plain_steps += 1;
                 } else {
@@ -2063,7 +2438,7 @@ pub const Qwen4EngineRuntime = struct {
                     kv_pos += 1;
                     cur_logits = d_logits;
                     const t_sc0 = nowNs();
-                    next_tok = self.sampleNextToken(cur_logits, req.sampling, &rng);
+                    next_tok = tg_state.apply(self.sampleNextToken(cur_logits, req.sampling, &rng));
                     plain_sample_cpu_ns += nowNs() -| t_sc0;
                     plain_steps += 1;
                 }
@@ -2090,7 +2465,7 @@ pub const Qwen4EngineRuntime = struct {
 
         keep_slot_cache = (finish_reason == .stop or finish_reason == .length);
         slot_open = false;
-        vtable_mod.vtable.free_slot.?(self.model_handle, seq, if (keep_slot_cache and req.cache.keep) 1 else 0, req.cache.key);
+        vtable_mod.vtable.free_slot.?(self.model_handle, seq, if (keep_slot_cache and eff_cache.keep) 1 else 0, eff_cache.key);
         emitFinished(req.sink, req.id, finish_reason, &stats, Verdict.ok);
     }
 
@@ -3268,6 +3643,318 @@ test "engine_entry: #34 bounded queue (max 16 -> busy), duplicate id refusal, an
     try testing.expect(std.mem.indexOf(u8, s4_slice, "queues up to 16") != null);
 }
 
+test "engine_entry: prompt_logits_dump open validation, multi-chunk MSLGT001 parity, and error/cancel rollback" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(dir_path);
+
+    // 1. Open validation: creates 0600 file, allows existing empty 0600, refuses non-empty, wide mode, symlink.
+    {
+        const p_new = try std.fmt.allocPrint(alloc, "{s}/new_dump.bin", .{dir_path});
+        defer alloc.free(p_new);
+        try testing.expect(Qwen4EngineRuntime.validateDumpPathAtOpen(alloc, p_new).isOk());
+        // Existing empty 0600 file is accepted (matches harness `: > "$DUMP"`).
+        try testing.expect(Qwen4EngineRuntime.validateDumpPathAtOpen(alloc, p_new).isOk());
+
+        // Non-empty 0600 file is refused.
+        try tmp.dir.writeFile(io, .{ .sub_path = "nonempty.bin", .data = "abc" });
+        const p_ne = try std.fmt.allocPrint(alloc, "{s}/nonempty.bin", .{dir_path});
+        defer alloc.free(p_ne);
+        const p_ne_z = try alloc.dupeSentinel(u8, p_ne, 0);
+        defer alloc.free(p_ne_z);
+        _ = std.c.chmod(p_ne_z.ptr, 0o600);
+        const v_ne = Qwen4EngineRuntime.validateDumpPathAtOpen(alloc, p_ne);
+        try testing.expect(!v_ne.isOk());
+        try testing.expect(std.mem.indexOf(u8, v_ne.whySlice(), "non-empty") != null);
+
+        // Empty 0644 file is refused (mode wider than 0600).
+        try tmp.dir.writeFile(io, .{ .sub_path = "wide.bin", .data = "" });
+        const p_wide = try std.fmt.allocPrint(alloc, "{s}/wide.bin", .{dir_path});
+        defer alloc.free(p_wide);
+        const p_wide_z = try alloc.dupeSentinel(u8, p_wide, 0);
+        defer alloc.free(p_wide_z);
+        _ = std.c.chmod(p_wide_z.ptr, 0o644);
+        const v_wide = Qwen4EngineRuntime.validateDumpPathAtOpen(alloc, p_wide);
+        try testing.expect(!v_wide.isOk());
+        try testing.expect(std.mem.indexOf(u8, v_wide.whySlice(), "0600") != null);
+
+        // Symlink leaf is refused.
+        try tmp.dir.symLink(io, "new_dump.bin", "link_dump.bin", .{});
+        const p_link = try std.fmt.allocPrint(alloc, "{s}/link_dump.bin", .{dir_path});
+        defer alloc.free(p_link);
+        const v_link = Qwen4EngineRuntime.validateDumpPathAtOpen(alloc, p_link);
+        try testing.expect(!v_link.isOk());
+        try testing.expect(std.mem.indexOf(u8, v_link.whySlice(), "symlink") != null);
+    }
+
+    // 2. End-to-end multi-chunk dump + last-token sampling + mid-request failure & cancel rollback.
+    const vocab: usize = 16;
+    const cfg_json =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":16,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":262144,
+        \\"full_attention_interval":4,"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],
+        \\"ngram_size":3,"heads_per_ngram":4,"ngram_vocab_size_base":1000,"make_ngram_vocab_size_divisible_by":512,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512},
+        \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn progress(_: *anyopaque, _: Progress, _: i64) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy_ctx: u8 = 0;
+    const host: Host = .{
+        .ctx = @ptrCast(&dummy_ctx),
+        .log = DummyHost.log,
+        .progress = DummyHost.progress,
+        .wake = DummyHost.wake,
+    };
+    const open_req: Open = .{
+        .model_dir = Str.of(dir_path),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = Str.of(cfg_json),
+        .context = 64,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = Str.of(""),
+        .options_json = Str.of("{\"route\":\"hint8\",\"prefill_chunk\":4}"),
+        .host = &host,
+    };
+    var minfo: vtable_mod.QsModelInfo = .{};
+    var open_v: Verdict = .{};
+    const mh = vtable_mod.vtable.open.?(&open_req, &minfo, &open_v) orelse return error.TestUnexpectedResult;
+    defer vtable_mod.vtable.close.?(mh);
+
+    const dump_path = try std.fmt.allocPrint(alloc, "{s}/kld_run.bin", .{dir_path});
+    defer alloc.free(dump_path);
+    try testing.expect(Qwen4EngineRuntime.validateDumpPathAtOpen(alloc, dump_path).isOk());
+
+    const MockPrefill = struct {
+        fail_on_call: ?u32 = null,
+        cancel_req_on_call: ?u32 = null,
+        cancel_target: ?*QueuedReq = null,
+        calls: u32 = 0,
+        prefix_len: usize = 0,
+        prefix_buf: [64]u32 = @splat(0),
+
+        fn fillRow(prefix: []const u32, dst: []f32) void {
+            var h: u64 = 0xfeedfacecafebeef;
+            for (prefix) |t| {
+                h ^= @as(u64, t) +% 0x9e3779b97f4a7c15;
+                h *%= 0x100000001b3;
+            }
+            for (0..vocab) |v| {
+                const x: i32 = @as(i32, @intCast((h ^ (@as(u64, v) *% 17)) & 0xff)) - 128;
+                dst[v] = @as(f32, @floatFromInt(x)) / 16.0;
+            }
+            // Deterministic argmax = token 3 (non-EOS).
+            dst[3] = 24.0;
+        }
+
+        fn hook(raw_ctx: ?*anyopaque, tokens: []const u32, row_sink: vtable_mod.PromptLogitsSink) Verdict {
+            const st: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+            const call_idx = st.calls;
+            st.calls += 1;
+            if (st.fail_on_call) |fc| {
+                if (call_idx == fc) return Verdict.refuse(.failed, "injected chunk failure");
+            }
+            var flat: [4 * vocab]f32 = undefined;
+            for (tokens, 0..) |t, i| {
+                st.prefix_buf[st.prefix_len] = t;
+                st.prefix_len += 1;
+                fillRow(st.prefix_buf[0..st.prefix_len], flat[i * vocab .. (i + 1) * vocab]);
+            }
+            // Stream in 2-row sub-tiles to exercise multi-tile streaming within a chunk.
+            var r: usize = 0;
+            while (r < tokens.len) {
+                const step = @min(@as(usize, 2), tokens.len - r);
+                row_sink.on_rows(row_sink.ctx, r, step, flat[r * vocab .. (r + step) * vocab]) catch {
+                    return Verdict.refuse(.failed, "sink failed");
+                };
+                r += step;
+            }
+            if (st.cancel_req_on_call) |cc| {
+                if (call_idx == cc) {
+                    if (st.cancel_target) |target| target.cancelled.store(true, .release);
+                }
+            }
+            return Verdict.ok;
+        }
+    };
+
+    const Rec = struct {
+        toks: [8]u32 = @splat(0),
+        n_toks: usize = 0,
+        last_reason: Reason = .stop,
+        last_verdict: Verdict = .{},
+        finished: u32 = 0,
+
+        fn onEvent(raw: *anyopaque, _: u64, ev: *const Event) callconv(.c) Action {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (ev.kind) {
+                .tokens => {
+                    for (ev.tokensSlice()) |t| {
+                        if (self.n_toks < self.toks.len) {
+                            self.toks[self.n_toks] = t;
+                            self.n_toks += 1;
+                        }
+                    }
+                },
+                .finished => {
+                    self.finished += 1;
+                    self.last_reason = ev.reason;
+                    self.last_verdict = ev.verdict;
+                },
+                else => {},
+            }
+            return .go;
+        }
+    };
+
+    var mock: MockPrefill = .{};
+    var rt: Qwen4EngineRuntime = .{
+        .allocator = alloc,
+        .model_handle = mh,
+        .model_info = minfo,
+        .host = host,
+        .caps = .{ .logprobs = true, .prompt_logprobs = true },
+        .prompt_logits_dump_path = try alloc.dupe(u8, dump_path),
+        .test_prefill_all_logits_hook = MockPrefill.hook,
+        .test_prefill_all_logits_ctx = @ptrCast(&mock),
+    };
+    defer {
+        if (rt.prompt_logits_dump_path) |dp| alloc.free(dp);
+        rt.sampler_scratch.deinit(alloc);
+        rt.queue.deinit(alloc);
+    }
+
+    // 2a. Successful 6-token prompt across chunk_size=4 -> 5 rows dumped bit-for-bit + token 3 sampled.
+    const prompt1 = [_]u32{ 2, 5, 1, 9, 4, 7 };
+    var rec1: Rec = .{};
+    var q1: QueuedReq = .{
+        .id = 1,
+        .sink = .{ .ctx = @ptrCast(&rec1), .event = Rec.onEvent },
+        .prompt = @constCast(&prompt1),
+        .eos = &.{},
+        .max_tokens = 1,
+        .logprobs = 1,
+        .prompt_logprobs = true,
+        .sampling = .{ .temperature = 0.0 },
+        .cache = .{},
+    };
+    rt.runOneRequest(&q1);
+    try testing.expectEqual(@as(u32, 1), rec1.finished);
+    try testing.expectEqual(Reason.length, rec1.last_reason);
+    try testing.expectEqual(@as(usize, 1), rec1.n_toks);
+    try testing.expectEqual(@as(u32, 3), rec1.toks[0]);
+
+    const wm_after_1 = try pack_fs.promptLogitsDumpSize(alloc, dump_path);
+    try testing.expect(wm_after_1 > 0);
+    {
+        var loaded = try pack_fs.readPromptLogitsDumpAlloc(alloc, dump_path, 1024 * 1024);
+        defer loaded.deinit(alloc);
+        try testing.expectEqual(@as(u32, prompt1.len - 1), loaded.rows);
+        try testing.expectEqual(@as(u32, vocab), loaded.vocab);
+        var exp: [vocab]f32 = undefined;
+        for (0..prompt1.len - 1) |pos| {
+            MockPrefill.fillRow(prompt1[0 .. pos + 1], &exp);
+            const got = loaded.logits[pos * vocab .. (pos + 1) * vocab];
+            for (got, exp) |g, w| {
+                try testing.expectEqual(@as(u32, @bitCast(w)), @as(u32, @bitCast(g)));
+            }
+        }
+    }
+
+    // 2b. Request 2 writes chunk 0 (4 rows) then fails on chunk 1 -> rolls back to wm_after_1.
+    mock = .{ .fail_on_call = 1 };
+    var rec2: Rec = .{};
+    var q2: QueuedReq = .{
+        .id = 2,
+        .sink = .{ .ctx = @ptrCast(&rec2), .event = Rec.onEvent },
+        .prompt = @constCast(&prompt1),
+        .eos = &.{},
+        .max_tokens = 1,
+        .logprobs = 1,
+        .prompt_logprobs = true,
+        .sampling = .{ .temperature = 0.0 },
+        .cache = .{},
+    };
+    rt.runOneRequest(&q2);
+    try testing.expectEqual(@as(u32, 1), rec2.finished);
+    try testing.expectEqual(Reason.failed, rec2.last_reason);
+    try testing.expectEqual(wm_after_1, try pack_fs.promptLogitsDumpSize(alloc, dump_path));
+
+    // 2c. Request 3 writes chunk 0 then is cancelled before chunk 1 -> rolls back to wm_after_1.
+    var rec3: Rec = .{};
+    var q3: QueuedReq = .{
+        .id = 3,
+        .sink = .{ .ctx = @ptrCast(&rec3), .event = Rec.onEvent },
+        .prompt = @constCast(&prompt1),
+        .eos = &.{},
+        .max_tokens = 1,
+        .logprobs = 1,
+        .prompt_logprobs = true,
+        .sampling = .{ .temperature = 0.0 },
+        .cache = .{},
+    };
+    mock = .{ .cancel_req_on_call = 0, .cancel_target = &q3 };
+    rt.runOneRequest(&q3);
+    try testing.expectEqual(@as(u32, 1), rec3.finished);
+    try testing.expectEqual(Reason.cancelled, rec3.last_reason);
+    try testing.expectEqual(wm_after_1, try pack_fs.promptLogitsDumpSize(alloc, dump_path));
+
+    // 2d. Cancel AFTER prefill completes (e.g., stop-sequence match during decode) KEEPS its complete prompt record.
+    const StopAfterPrefillSink = struct {
+        target: *QueuedReq,
+        finished: u32 = 0,
+        last_reason: Reason = .stop,
+
+        fn onEvent(raw: *anyopaque, _: u64, ev: *const Event) callconv(.c) Action {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (ev.kind) {
+                .tokens => {
+                    self.target.cancelled.store(true, .release);
+                    return .stop;
+                },
+                .finished => {
+                    self.finished += 1;
+                    self.last_reason = ev.reason;
+                },
+                else => {},
+            }
+            return .go;
+        }
+    };
+    var q4: QueuedReq = .{
+        .id = 4,
+        .sink = undefined,
+        .prompt = @constCast(&prompt1),
+        .eos = &.{},
+        .max_tokens = 4,
+        .logprobs = 1,
+        .prompt_logprobs = true,
+        .sampling = .{ .temperature = 0.0 },
+        .cache = .{},
+    };
+    var rec4: StopAfterPrefillSink = .{ .target = &q4 };
+    q4.sink = .{ .ctx = @ptrCast(&rec4), .event = StopAfterPrefillSink.onEvent };
+    mock = .{};
+    rt.runOneRequest(&q4);
+    try testing.expectEqual(@as(u32, 1), rec4.finished);
+    try testing.expectEqual(Reason.cancelled, rec4.last_reason);
+    {
+        var loaded_kept = try pack_fs.readPromptLogitsDumpAlloc(alloc, dump_path, 1024 * 1024);
+        defer loaded_kept.deinit(alloc);
+        try testing.expectEqual(@as(u32, 10), loaded_kept.rows);
+    }
+}
+
 test "engine_entry: #18 gpuTopKRequest routes plain greedy to k=1 and keeps logprobs/penalties on CPU" {
     const testing = std.testing;
     const vocab: u32 = 248320;
@@ -3302,4 +3989,296 @@ test "engine_entry: #18 gpuTopKRequest routes plain greedy to k=1 and keeps logp
     try testing.expectEqual(@as(?u32, null), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.7, .top_k = 0 }, 0, vocab));
     try testing.expectEqual(@as(?u32, null), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.7, .top_k = 65 }, 0, vocab));
     try testing.expectEqual(@as(?u32, null), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.0 }, 0, 0));
+}
+
+test "engine_entry (#87): ToolGateState forces opener at token 0 and after think_end, truncates speculative verdict cleanly, and validates submit" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // 1. Immediate forcing (`think_end == no_token`): forces opener[0..len] then passes through.
+    {
+        const opener = [_]u32{ 10, 11, 12 };
+        var tg = ToolGateState.init(&opener, no_token);
+        try testing.expect(tg.isForcing());
+        try testing.expect(!tg.waitingForThinkEnd());
+        try testing.expectEqual(@as(u32, 10), tg.apply(99));
+        try testing.expectEqual(@as(u32, 11), tg.apply(98));
+        try testing.expectEqual(@as(u32, 12), tg.apply(97));
+        try testing.expect(!tg.isForcing());
+        try testing.expectEqual(@as(u32, 42), tg.apply(42));
+    }
+
+    // 2. Deferred forcing (`think_end != no_token`): passes through until `think_end` is emitted,
+    //    then forces opener[0..len] immediately on the next steps and releases afterward.
+    {
+        const opener = [_]u32{ 20, 21 };
+        var tg = ToolGateState.init(&opener, 4);
+        try testing.expect(!tg.isForcing());
+        try testing.expect(tg.waitingForThinkEnd());
+        try testing.expectEqual(@as(u32, 7), tg.apply(7));
+        try testing.expect(!tg.isForcing());
+        try testing.expectEqual(@as(u32, 4), tg.apply(4)); // emits think_end, arms opener
+        try testing.expect(tg.isForcing());
+        try testing.expect(!tg.waitingForThinkEnd());
+        try testing.expectEqual(@as(u32, 20), tg.apply(55));
+        try testing.expectEqual(@as(u32, 21), tg.apply(56));
+        try testing.expect(!tg.isForcing());
+        try testing.expectEqual(@as(u32, 88), tg.apply(88));
+    }
+
+    // 3. Speculative lifecycle (`QuickDraftSession`): mid-batch `think_end` truncates verdict BEFORE
+    //    `commitRound`, forces opener via `advancePlainStep`, and resumes speculation immediately after.
+    {
+        const opener = [_]u32{ 20, 21 };
+        var tg = ToolGateState.init(&opener, 4);
+
+        const qd_sess = try spec_decode.QuickDraftSession.createMtp(alloc, 8, 32, 5, 3);
+        defer qd_sess.destroy();
+
+        // Round 1: root=5, linear drafts=[6, 4(think_end), 7], target accepts all -> emitted=[6, 4, 7, 8].
+        const tree1 = try spec_tree.SpecTree.fromNodes(&.{ 5, 6, 4, 7 }, &.{ spec_tree.ROOT_PARENT, 0, 1, 2 });
+        const qd_tree1 = tree1.toQuickDraftTree();
+        const pr1 = try qd_sess.packTreeRound(&qd_tree1);
+        var v1 = try qd_sess.verifyGreedy(&pr1, &.{ 6, 4, 7, 8 }, &.{}, 32);
+        try testing.expectEqual(@as(usize, 4), v1.emitted_len);
+
+        // `think_end` (4) is at index 1 -> truncate to emitted=[6, 4], k_commit=2, accepted=1, bonus=4.
+        try testing.expectEqual(ToolGateState.SpecVerdictEffect.truncated, tg.applyToSpeculativeVerdict(&v1, v1.emitted_len));
+        try testing.expectEqual(@as(usize, 2), v1.emitted_len);
+        try testing.expectEqual(@as(u32, 1), v1.accepted);
+        try testing.expectEqual(@as(u32, 2), v1.k_commit);
+        try testing.expectEqual(@as(u32, 4), v1.bonus_token);
+        try testing.expectEqual(@as(usize, 2), v1.raw.accepted_nodes_len);
+        try testing.expectEqual(@as(usize, 2), v1.raw.emitted_len);
+        try testing.expectEqual(@as(u16, 1), v1.raw.terminal_node);
+        try testing.expect(!v1.raw.kv_compact_needed);
+        try testing.expect(tg.isForcing());
+
+        _ = try qd_sess.commitRound(pr1.round, &v1, 3);
+
+        // Pause speculation while forcing opener tokens 20, 21 via `advancePlainStep`.
+        var cur_root: u32 = v1.bonus_token; // 4
+        var rem: u32 = 30;
+        var forced_emitted: [2]u32 = undefined;
+        var fi: usize = 0;
+        while (tg.isForcing()) : (fi += 1) {
+            const ft = tg.apply(0);
+            _ = try qd_sess.advancePlainStep(cur_root, ft, &.{}, rem);
+            forced_emitted[fi] = ft;
+            cur_root = ft;
+            rem -= 1;
+        }
+        try testing.expectEqualSlices(u32, &opener, &forced_emitted);
+        try testing.expect(!tg.isForcing());
+        try testing.expectEqual(@as(u32, 21), cur_root);
+
+        // Speculative drafting immediately resumes after the final opener token!
+        const tree2 = try spec_tree.SpecTree.fromNodes(&.{ 21, 30, 31 }, &.{ spec_tree.ROOT_PARENT, 0, 1 });
+        const qd_tree2 = tree2.toQuickDraftTree();
+        const pr2 = try qd_sess.packTreeRound(&qd_tree2);
+        const v2 = try qd_sess.verifyGreedy(&pr2, &.{ 30, 31, 32 }, &.{}, rem);
+        try testing.expectEqual(@as(u32, 2), v2.accepted);
+        try testing.expectEqual(@as(usize, 3), v2.emitted_len);
+        _ = try qd_sess.commitRound(pr2.round, &v2, 2);
+    }
+
+    // 4. `submit` validation & leak-free deep-copy of `Request.tool_gate`.
+    {
+        const DummyHost = struct {
+            fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+            fn wake(_: *anyopaque) callconv(.c) void {}
+        };
+        const Rec = struct {
+            fn onEvent(_: *anyopaque, _: u64, _: *const Event) callconv(.c) Action {
+                return .go;
+            }
+        };
+        var dummy_ctx: u8 = 0;
+        var dummy_handle: u8 = 0;
+        var rt: Qwen4EngineRuntime = .{
+            .allocator = alloc,
+            .model_handle = @ptrCast(&dummy_handle),
+            .model_info = .{ .context_window = 64, .vocab_size = 100 },
+            .host = .{
+                .ctx = @ptrCast(&dummy_ctx),
+                .log = DummyHost.log,
+                .wake = DummyHost.wake,
+            },
+            .caps = .{ .logprobs = true, .tool_gate = true },
+        };
+        defer {
+            for (rt.queue.items) |q| rt.freeReq(q);
+            rt.queue.deinit(alloc);
+        }
+
+        var rec: Rec = .{};
+        const sink: Sink = .{ .ctx = @ptrCast(&rec), .event = Rec.onEvent };
+        const prompt = [_]u32{ 1, 2, 3 };
+
+        // Empty opener refused.
+        const empty_tg: ToolGate = .{ .opener = .{}, .names = .{}, .think_end = no_token };
+        try testing.expectEqual(
+            Verdict.Code.unsupported,
+            rt.submit(1, &.{ .prompt = Span(u32).of(&prompt), .max_tokens = 4, .tool_gate = &empty_tg }, sink).code,
+        );
+
+        // Non-empty `names` refused fail-closed (`qwen4` has no tokenizer; host encodes named fn in opener).
+        const valid_opener = [_]u32{ 10, 11 };
+        const fn_names = [_]Str{Str.of("get_weather")};
+        const names_tg: ToolGate = .{ .opener = Span(u32).of(&valid_opener), .names = Span(Str).of(&fn_names), .think_end = no_token };
+        const names_v = rt.submit(2, &.{ .prompt = Span(u32).of(&prompt), .max_tokens = 4, .tool_gate = &names_tg }, sink);
+        try testing.expectEqual(Verdict.Code.unsupported, names_v.code);
+        try testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&names_v.why, 0), "names") != null);
+
+        // Undersized ToolGate struct size refused.
+        const small_tg: ToolGate = .{ .size = @sizeOf(ToolGate) - 1, .opener = Span(u32).of(&valid_opener), .names = .{}, .think_end = no_token };
+        try testing.expectEqual(
+            Verdict.Code.unsupported,
+            rt.submit(3, &.{ .prompt = Span(u32).of(&prompt), .max_tokens = 4, .tool_gate = &small_tg }, sink).code,
+        );
+
+        // max_tokens < opener.len refused.
+        const short_tg: ToolGate = .{ .opener = Span(u32).of(&valid_opener), .names = .{}, .think_end = no_token };
+        try testing.expectEqual(
+            Verdict.Code.unsupported,
+            rt.submit(4, &.{ .prompt = Span(u32).of(&prompt), .max_tokens = 1, .tool_gate = &short_tg }, sink).code,
+        );
+
+        // Opener containing an EOS id refused.
+        const req_eos = [_]u32{11};
+        try testing.expectEqual(
+            Verdict.Code.unsupported,
+            rt.submit(5, &.{ .prompt = Span(u32).of(&prompt), .eos = Span(u32).of(&req_eos), .max_tokens = 4, .tool_gate = &short_tg }, sink).code,
+        );
+
+        // Out-of-vocab opener token refused.
+        const oob_opener = [_]u32{ 10, 100 };
+        const oob_tg: ToolGate = .{ .opener = Span(u32).of(&oob_opener), .names = .{}, .think_end = no_token };
+        try testing.expectEqual(
+            Verdict.Code.unsupported,
+            rt.submit(6, &.{ .prompt = Span(u32).of(&prompt), .max_tokens = 4, .tool_gate = &oob_tg }, sink).code,
+        );
+
+        // Out-of-vocab think_end refused.
+        const oob_te_tg: ToolGate = .{ .opener = Span(u32).of(&valid_opener), .names = .{}, .think_end = 100 };
+        try testing.expectEqual(
+            Verdict.Code.unsupported,
+            rt.submit(7, &.{ .prompt = Span(u32).of(&prompt), .max_tokens = 4, .tool_gate = &oob_te_tg }, sink).code,
+        );
+
+        // Valid tool_gate is accepted, deep-copied, and freed cleanly.
+        const good_tg: ToolGate = .{ .opener = Span(u32).of(&valid_opener), .names = .{}, .think_end = 4 };
+        try testing.expect(rt.submit(8, &.{ .prompt = Span(u32).of(&prompt), .max_tokens = 4, .tool_gate = &good_tg }, sink).isOk());
+        try testing.expectEqual(@as(usize, 1), rt.queue.items.len);
+        try testing.expectEqualSlices(u32, &valid_opener, rt.queue.items[0].tool_gate_opener);
+        try testing.expectEqual(@as(u32, 4), rt.queue.items[0].tool_gate_think_end);
+    }
+}
+
+test "engine_entry: close blocks while a live reader holds KillableRef and drains cleanly on release (3eff3b084)" {
+    const testing = std.testing;
+    const test_io = std.Io.Threaded.global_single_threaded.io();
+    const cfg_json =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":262144,
+        \\"full_attention_interval":4,"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],
+        \\"ngram_size":3,"heads_per_ngram":4,"ngram_vocab_size_base":1000,"make_ngram_vocab_size_divisible_by":512,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512},
+        \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
+    ;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(test_io, .{ .sub_path = "config.json", .data = cfg_json });
+    const dir_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer testing.allocator.free(dir_path);
+
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const vtable_mod.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy_ctx: u8 = 0;
+    const host: vtable_mod.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = DummyHost.log, .wake = DummyHost.wake };
+    const open_req: Open = .{
+        .model_dir = Str.of(dir_path),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = Str.of(cfg_json),
+        .context = 1024,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = Str.of("{\"route\":\"hint8\"}"),
+        .host = &host,
+    };
+
+    // 1. Deterministic reader-inside-close test on EngineHandles + Qwen4EngineRuntime.gate.
+    for (0..8) |_| {
+        var info: Info = .{};
+        var ov: Verdict = .{};
+        const h = cOpen(&open_req, &info, &ov) orelse return error.TestUnexpectedResult;
+        try testing.expect(ov.isOk());
+
+        // Hold a live reader inside the handle gate before close starts.
+        const rt = EngineHandles.acquireLive(h) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(u32, 1), rt.gate.readerCount());
+
+        var close_done: std.atomic.Value(bool) = .init(false);
+        const closer = try std.Thread.spawn(.{}, struct {
+            fn run(handle: *anyopaque, done: *std.atomic.Value(bool)) void {
+                cClose(handle);
+                done.store(true, .release);
+            }
+        }.run, .{ h, &close_done });
+
+        // Wait until closer has set CLOSING and parked in waitDrained().
+        while (!rt.gate.isClosing()) std.atomic.spinLoopHint();
+        try testing.expectEqual(@as(u32, 1), rt.gate.readerCount());
+        // New readers must be refused immediately while closing, and close must remain blocked.
+        try testing.expect(EngineHandles.acquireLive(h) == null);
+        try testing.expect(!close_done.load(.acquire));
+
+        // Final reader exits via releaseLive -> process-lifetime bucket wakes waitDrained without
+        // touching `rt` after fetchSub(1) (3eff3b084), allowing closer to destroy `rt`.
+        EngineHandles.releaseLive(rt);
+        closer.join();
+        try testing.expect(close_done.load(.acquire));
+        try testing.expect(EngineHandles.acquireLive(h) == null);
+    }
+
+    // 2. Immediate page-unmap stress on qwen4's unified qslifecycle.KillableRef (3eff3b084 UAF).
+    const Shared = struct {
+        target: std.atomic.Value(?*lifecycle.KillableRef) = .init(null),
+        stop: std.atomic.Value(bool) = .init(false),
+        released: std.atomic.Value(usize) = .init(0),
+    };
+    var shared: Shared = .{};
+    const worker = try std.Thread.spawn(.{}, struct {
+        fn run(s: *Shared) void {
+            while (true) {
+                if (s.target.swap(null, .acq_rel)) |r| {
+                    r.release(io);
+                    _ = s.released.fetchAdd(1, .release);
+                    continue;
+                }
+                if (s.stop.load(.acquire)) return;
+                std.atomic.spinLoopHint();
+            }
+        }
+    }.run, .{&shared});
+    defer {
+        shared.stop.store(true, .release);
+        worker.join();
+    }
+
+    const iters: usize = 1000;
+    for (0..iters) |i| {
+        const ref = try std.heap.page_allocator.create(lifecycle.KillableRef);
+        ref.* = .{};
+        try testing.expect(ref.tryAcquire());
+        try testing.expect(ref.beginClose());
+        shared.target.store(ref, .release);
+        ref.waitDrained(io);
+        std.heap.page_allocator.destroy(ref);
+        while (shared.released.load(.acquire) < i + 1) std.atomic.spinLoopHint();
+    }
+    try testing.expectEqual(iters, shared.released.load(.acquire));
 }

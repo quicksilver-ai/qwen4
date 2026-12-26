@@ -266,6 +266,9 @@ pub const LoadedQwen4Weights = struct {
     allocator: Allocator,
     prefix: []const u8,
     active_route: route.ActiveRoute,
+    /// Router scores for steps of more than 16 rows. `.int8` needs the per-layer INT8 router copy,
+    /// which the loader makes only for that value.
+    prefill_router: route.PrefillRouter = route.DEFAULT_PREFILL_ROUTER,
     /// Token embedding table: plain BF16 (`qs.Tensor`) or natively quantized MLX affine
     /// (`Q8-G64`, `Q8-G128`, `Q6-G64`, `Q4-G32`), gathered directly on GPU via `embed_gather`.
     embed_tokens: EmbedTokens,
@@ -379,6 +382,7 @@ pub const LoadOptions = struct {
     lm_head_q2_enabled: ?bool = null,
     mtp_q4_enabled: ?bool = null,
     norm_convention_override: ?config.NormConvention = null,
+    prefill_router: route.PrefillRouter = route.DEFAULT_PREFILL_ROUTER,
     refusal: ?*Refusal = null,
 };
 
@@ -863,9 +867,16 @@ pub const WeightSink = struct {
     }
 };
 
+const LoadedHint8Router = struct {
+    router: LinearTensor,
+    router_ek: ?qs.Tensor = null,
+};
+
 /// Loads a `hint8` router `[E, K]` BF16/F16 checkpoint tensor directly into transposed `[K, E]`
-/// BF16 inside `weights_arena` via a temporary host buffer (`qwen4#72`), avoiding a permanent
-/// orphaned `[E, K]` copy (40 MiB across 40 layers) in the bump-only GPU arena.
+/// BF16 inside `weights_arena` (`qwen4#72`). When `keep_ek` is `false` (`prefill_router=int8`),
+/// transposes through a temporary host buffer so zero orphaned `[E, K]` bytes remain in the
+/// bump-only GPU arena. When `keep_ek` is `true` (`prefill_router=bf16`, `#92`) and the router is
+/// `[256, 2048]`, keeps the `[E, K]` tensor for BF16 prefill routing with a single shard read.
 fn loadHint8RouterDirect(
     allocator: Allocator,
     sink: *WeightSink,
@@ -873,11 +884,12 @@ fn loadHint8RouterDirect(
     base: []const u8,
     cfg: config.Config,
     active_route: route.ActiveRoute,
+    keep_ek: bool,
     quant_map: ?*const config.QuantMap,
     default_affine: config.AffineQuant,
     count_out: *u32,
     bytes_out: *u64,
-) LoadModelError!LinearTensor {
+) LoadModelError!LoadedHint8Router {
     var wb: [320]u8 = undefined;
     if (resolveLinearWeightKey(idx, base, &wb)) |w_name| {
         if (idx.get(w_name)) |rec| {
@@ -892,27 +904,51 @@ fn loadHint8RouterDirect(
                 const k_dim: usize = @intCast(cfg.hidden_size);
                 const want_bytes: u64 = @as(u64, e_cnt) * @as(u64, k_dim) * 2;
                 if (rec.entry.byteLen() != want_bytes) return error.ByteLengthMismatch;
+                const retain_ek = keep_ek and e_cnt == 256 and k_dim == 2048;
+                var ek_opt: ?qs.Tensor = null;
+                if (retain_ek) {
+                    const ek = try sink.allocTensor(&.{ @intCast(e_cnt), @intCast(k_dim) }, .bfloat16);
+                    bytes_out.* += ek.nbytes();
+                    ek_opt = ek;
+                }
                 const dst = try sink.allocTensor(&.{ @intCast(k_dim), @intCast(e_cnt) }, .bfloat16);
                 count_out.* += 1;
                 bytes_out.* += dst.nbytes();
                 if (!sink.isPlan()) {
-                    const tmp = try allocator.alloc(u16, e_cnt * k_dim);
-                    defer allocator.free(tmp);
-                    try sink.readShardExactAt(idx, rec.shard_index, rec.file_offset, std.mem.sliceAsBytes(tmp));
-                    if (is_f16) coerceF16SliceToBf16InPlace(tmp);
                     const dst_s = dst.hostSlice(u16) orelse return error.HostSliceUnavailable;
-                    for (0..e_cnt) |e| {
-                        for (0..k_dim) |k| {
-                            dst_s[k * e_cnt + e] = tmp[e * k_dim + k];
+                    if (ek_opt) |ek| {
+                        const ek_s = ek.hostSlice(u16) orelse return error.HostSliceUnavailable;
+                        try sink.readShardExactAt(idx, rec.shard_index, rec.file_offset, std.mem.sliceAsBytes(ek_s));
+                        if (is_f16) coerceF16SliceToBf16InPlace(ek_s);
+                        for (0..e_cnt) |e| {
+                            for (0..k_dim) |k| {
+                                dst_s[k * e_cnt + e] = ek_s[e * k_dim + k];
+                            }
+                        }
+                    } else {
+                        const tmp = try allocator.alloc(u16, e_cnt * k_dim);
+                        defer allocator.free(tmp);
+                        try sink.readShardExactAt(idx, rec.shard_index, rec.file_offset, std.mem.sliceAsBytes(tmp));
+                        if (is_f16) coerceF16SliceToBf16InPlace(tmp);
+                        for (0..e_cnt) |e| {
+                            for (0..k_dim) |k| {
+                                dst_s[k * e_cnt + e] = tmp[e * k_dim + k];
+                            }
                         }
                     }
                 }
-                return .{ .bf16 = dst };
+                return .{ .router = .{ .bf16 = dst }, .router_ek = ek_opt };
             }
         }
     }
     const router_raw = try loadLinearTensorWithQuant(sink, idx, base, active_route, quant_map, default_affine, count_out, bytes_out);
-    return try maybeTransposeRouterEkToKe(sink, router_raw, cfg);
+    const router_ke = try maybeTransposeRouterEkToKe(sink, router_raw, cfg);
+    const fallback_ek: ?qs.Tensor = if (keep_ek and router_raw == .bf16 and
+        router_raw.bf16.ndim == 2 and router_raw.bf16.shape[0] == 256 and router_raw.bf16.shape[1] == 2048)
+        router_raw.bf16
+    else
+        null;
+    return .{ .router = router_ke, .router_ek = fallback_ek };
 }
 
 fn maybeTransposeRouterEkToKe(sink: *WeightSink, lin: LinearTensor, cfg: config.Config) LoadModelError!LinearTensor {
@@ -2586,6 +2622,7 @@ fn loadMoeBlock(
     cfg: config.Config,
     resolved_cfg: config.Config,
     active_route: route.ActiveRoute,
+    prefill_router: route.PrefillRouter,
     quant_map: ?*const config.QuantMap,
     pending_q4: ?PendingMtpQ4Sink,
     count: *u32,
@@ -2594,10 +2631,12 @@ fn loadMoeBlock(
     var hb: [320]u8 = undefined;
     const router_base = std.fmt.bufPrint(&hb, "{s}.mlp.gate", .{base}) catch return error.MissingRequiredWeight;
     // The HINT8 router kernels read [K, E]; oQ4e runs stock MLX's matmul on the stored [E, K].
-    const router = if (active_route == .oq4e)
-        try loadLinearTensorWithQuant(sink, idx, router_base, active_route, quant_map, resolved_cfg.affine, count, bytes)
+    const loaded_router: LoadedHint8Router = if (active_route == .oq4e)
+        .{ .router = try loadLinearTensorWithQuant(sink, idx, router_base, active_route, quant_map, resolved_cfg.affine, count, bytes) }
     else
-        try loadHint8RouterDirect(allocator, sink, idx, router_base, cfg, active_route, quant_map, resolved_cfg.affine, count, bytes);
+        try loadHint8RouterDirect(allocator, sink, idx, router_base, cfg, active_route, prefill_router == .bf16, quant_map, resolved_cfg.affine, count, bytes);
+    const router = loaded_router.router;
+    const router_ek_opt: ?qs.Tensor = loaded_router.router_ek;
     const experts = try loadRoutedExperts(allocator, sink, idx, base, resolved_cfg, quant_map, pending_q4, count, bytes);
     var shg_b: [320]u8 = undefined;
     var shu_b: [320]u8 = undefined;
@@ -2632,7 +2671,7 @@ fn loadMoeBlock(
     if (active_route == .hint8 and router == .bf16 and shared_expert_gate == .bf16) {
         const rke = router.bf16;
         const seg = shared_expert_gate.bf16;
-        if (rke.ndim == 2 and rke.shape[0] == 2048 and rke.shape[1] == 256 and seg.elemCount() == 2048) {
+        if (rke.ndim == 2 and rke.shape[0] == 2048 and rke.shape[1] == 256 and seg.elemCount() == 2048 and prefill_router == .int8) {
             const rq = try sink.allocTensor(&.{ 256, 2048 }, .int8);
             const rs = try sink.allocTensor(&.{ 8, 256 }, .float32);
             const sgr = try sink.allocTensor(&.{2048}, .float32);
@@ -2644,7 +2683,7 @@ fn loadMoeBlock(
     }
     return .{
         .router = router,
-        .router_ek = null,
+        .router_ek = router_ek_opt,
         .router_q = router_q_opt,
         .router_s = router_s_opt,
         .sg_rot_f32 = sg_rot_f32_opt,
@@ -2695,7 +2734,7 @@ fn loadMtpBlock(
     const hc_attn = try loadHcBlock(sink, idx, std.fmt.bufPrint(&hb, "{s}.attn_hyper_connection", .{layer_base}) catch return error.MissingRequiredWeight, true, resolved_cfg, active_route, quant_map, count, bytes);
     const self_attn = try loadFullAttnBlock(sink, idx, layer_base, delta, active_route, quant_map, resolved_cfg.affine, pending_q4, count, bytes);
     const hc_mlp = try loadHcBlock(sink, idx, std.fmt.bufPrint(&hb, "{s}.mlp_hyper_connection", .{layer_base}) catch return error.MissingRequiredWeight, true, resolved_cfg, active_route, quant_map, count, bytes);
-    const moe = try loadMoeBlock(allocator, sink, idx, layer_base, cfg, resolved_cfg, active_route, quant_map, pending_q4, count, bytes);
+    const moe = try loadMoeBlock(allocator, sink, idx, layer_base, cfg, resolved_cfg, active_route, .bf16, quant_map, pending_q4, count, bytes);
     const mixer = try loadHcBlock(sink, idx, std.fmt.bufPrint(&hb, "{s}.hyper_connection_mixer", .{pfx}) catch return error.MissingRequiredWeight, false, resolved_cfg, active_route, quant_map, count, bytes);
 
     return .{
@@ -3458,7 +3497,7 @@ fn loadModelWeightsWithSink(
             };
         };
 
-        const moe_block = try loadMoeBlock(allocator, sink, idx, base, cfg, resolved_cfg, active_route, quant_map, null, &count, &bytes);
+        const moe_block = try loadMoeBlock(allocator, sink, idx, base, cfg, resolved_cfg, active_route, opts.prefill_router, quant_map, null, &count, &bytes);
 
         const has_ple_key = blk_pk: {
             const k1 = std.fmt.bufPrint(&hb, "{s}.ple.key_proj.weight", .{base}) catch break :blk_pk false;
@@ -3538,6 +3577,7 @@ fn loadModelWeightsWithSink(
         .allocator = allocator,
         .prefix = prefix,
         .active_route = active_route,
+        .prefill_router = opts.prefill_router,
         .embed_tokens = embed_loaded,
         .lm_head = lm_head,
         .lm_head_q2 = lm_head_q2_opt,
