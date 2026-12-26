@@ -247,12 +247,25 @@ pub const Config = struct {
         return ((layer + 1) % self.full_attention_interval) == 0;
     }
 
-    pub fn addEos(self: *Config, id: u32) void {
+    /// Adds an EOG/stop token ID if not already present. Returns `true` if present or added,
+    /// or `false` if the fixed 8-entry table is full and `id` had to be dropped (#111 review c).
+    pub fn addEosChecked(self: *Config, id: u32) bool {
+        if (std.mem.indexOfScalar(u32, self.eos_token_ids[0..self.num_eos_tokens], id) != null) {
+            return true;
+        }
         if (self.num_eos_tokens < self.eos_token_ids.len) {
-            if (std.mem.indexOfScalar(u32, self.eos_token_ids[0..self.num_eos_tokens], id) == null) {
-                self.eos_token_ids[self.num_eos_tokens] = id;
-                self.num_eos_tokens += 1;
-            }
+            self.eos_token_ids[self.num_eos_tokens] = id;
+            self.num_eos_tokens += 1;
+            return true;
+        }
+        return false;
+    }
+
+    pub fn addEos(self: *Config, id: u32) void {
+        if (!self.addEosChecked(id)) {
+            std.log.warn("qwen4: eos_token_ids capacity ({d}) exceeded; dropping stop token id {d}", .{
+                self.eos_token_ids.len, id,
+            });
         }
     }
 

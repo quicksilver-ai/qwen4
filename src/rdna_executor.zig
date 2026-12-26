@@ -1318,6 +1318,7 @@ pub const RdnaExecutor = struct {
         memory_budget_bytes: u64,
         draft_model_path: ?[]const u8,
     ) RdnaExecutorError!RdnaExecutor {
+        clearRefusal();
         if (active_route != .rdna_gguf) return error.InvalidRoute;
         _ = try rdna_plan.validateAndSummarize(cfg, context_window, 0);
 
@@ -1341,7 +1342,6 @@ pub const RdnaExecutor = struct {
             return error.MemoryBudgetExceeded;
         }
 
-        clearRefusal();
         // Load precompiled AOT HSACO bundle (fail-closed, rt_jit == 0) via `pack_fs`:
         // 1. Sibling to `libqwen4.so` (deployed `qsrv` layout)
         // 2. Fallback inside `model_dir` (self-contained test pack layout)

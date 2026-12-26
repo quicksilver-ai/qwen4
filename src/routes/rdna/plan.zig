@@ -48,6 +48,9 @@ pub const SUPPORTED_QSA_HEAD_DIM: u32 = 128;
 pub const SUPPORTED_QSA_BUDGET: u32 = 2048;
 pub const SUPPORTED_QSA_COMPRESS_RATIO: u32 = 4;
 pub const SUPPORTED_PLE_CONV_KERNEL: u32 = 4;
+pub const SUPPORTED_PLE_NGRAM_SIZE: u32 = 3;
+pub const SUPPORTED_PLE_HEADS_PER_NGRAM: u32 = 8;
+pub const SUPPORTED_PLE_HEAD_DIM: u32 = 128;
 pub const SUPPORTED_RMS_EPS: f32 = 1.0e-6;
 /// Single-owner `einfo` scratch buffer size (64 KiB) shared by `rdna_executor` and `rdna_contracts`.
 pub const EINFO_BYTES: u64 = 65_536;

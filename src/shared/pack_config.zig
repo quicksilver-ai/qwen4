@@ -12,7 +12,8 @@
 //!
 //! Missing or non-exact GGUF keys follow the warn-and-continue policy:
 //!   - One explicit replacement table (`GGUF_REPLACEMENTS`) holds every fallback value and its
-//!     source (`llama_cpp_qwen4exp` architectural default or `tensor_shape` derivation).
+//!     true source (`llama_cpp_qwen4exp` architectural default, `tensor_shape` derivation,
+//!     `rdna_fixed_geometry` from `rdna_plan.SUPPORTED_*`, or `published_qwen4_pack` default).
 //!   - Each missing key emits one warning naming `(file, key, replacement, source)` and continues.
 //!   - A numeric key stored with another GGUF numeric type is converted if exact (with a warning),
 //!     otherwise treated as missing.
@@ -29,6 +30,7 @@
 const std = @import("std");
 const qf = @import("quickformats");
 const config = @import("../config.zig");
+const rdna_plan = @import("../routes/rdna/plan.zig");
 const ple_hash = @import("ple_hash.zig");
 const gguf_weights = @import("gguf_weights.zig");
 const pack_fs = @import("pack_fs.zig");
@@ -44,11 +46,15 @@ pub const SourceKind = enum {
 pub const ReplacementSource = enum {
     llama_cpp_qwen4exp,
     tensor_shape,
+    rdna_fixed_geometry,
+    published_qwen4_pack,
 
     pub fn label(self: ReplacementSource) []const u8 {
         return switch (self) {
             .llama_cpp_qwen4exp => "llama.cpp qwen4exp default",
             .tensor_shape => "derived from tensor shape",
+            .rdna_fixed_geometry => "fixed RDNA route geometry",
+            .published_qwen4_pack => "published Qwen4-35B-A3B pack default",
         };
     }
 };
@@ -60,62 +66,62 @@ pub const ReplacementEntry = struct {
 };
 
 /// Single-owner replacement table for every optional/derivable GGUF metadata key (#111).
-/// Zero silent defaults exist outside this table.
+/// Every fixed-geometry value comes directly from `rdna_plan.SUPPORTED_*` (no second copy of literals).
 pub const GGUF_REPLACEMENTS = struct {
     pub const embedding_length: ReplacementEntry = .{ .key_suffix = "embedding_length", .source = .tensor_shape, .default_desc = "token_embd.weight dims[0]" };
     pub const vocab_size: ReplacementEntry = .{ .key_suffix = "tokenizer.ggml.tokens", .source = .tensor_shape, .default_desc = "token_embd.weight dims[1]" };
-    pub const head_count: ReplacementEntry = .{ .key_suffix = "attention.head_count", .source = .llama_cpp_qwen4exp, .default_desc = "16" };
-    pub const head_count_kv: ReplacementEntry = .{ .key_suffix = "attention.head_count_kv", .source = .llama_cpp_qwen4exp, .default_desc = "2" };
-    pub const key_length: ReplacementEntry = .{ .key_suffix = "attention.key_length", .source = .llama_cpp_qwen4exp, .default_desc = "256" };
-    pub const context_length: ReplacementEntry = .{ .key_suffix = "context_length", .source = .llama_cpp_qwen4exp, .default_desc = "1048576" };
-    pub const rms_eps: ReplacementEntry = .{ .key_suffix = "attention.layer_norm_rms_epsilon", .source = .llama_cpp_qwen4exp, .default_desc = "1e-6" };
-    pub const rope_freq_base: ReplacementEntry = .{ .key_suffix = "rope.freq_base", .source = .llama_cpp_qwen4exp, .default_desc = "1e7" };
-    pub const rope_dim_count: ReplacementEntry = .{ .key_suffix = "rope.dimension_count", .source = .llama_cpp_qwen4exp, .default_desc = "64" };
+    pub const head_count: ReplacementEntry = .{ .key_suffix = "attention.head_count", .source = .rdna_fixed_geometry, .default_desc = "16" };
+    pub const head_count_kv: ReplacementEntry = .{ .key_suffix = "attention.head_count_kv", .source = .rdna_fixed_geometry, .default_desc = "2" };
+    pub const key_length: ReplacementEntry = .{ .key_suffix = "attention.key_length", .source = .rdna_fixed_geometry, .default_desc = "256" };
+    pub const context_length: ReplacementEntry = .{ .key_suffix = "context_length", .source = .published_qwen4_pack, .default_desc = "1048576" };
+    pub const rms_eps: ReplacementEntry = .{ .key_suffix = "attention.layer_norm_rms_epsilon", .source = .rdna_fixed_geometry, .default_desc = "1e-6" };
+    pub const rope_freq_base: ReplacementEntry = .{ .key_suffix = "rope.freq_base", .source = .published_qwen4_pack, .default_desc = "1e7" };
+    pub const rope_dim_count: ReplacementEntry = .{ .key_suffix = "rope.dimension_count", .source = .rdna_fixed_geometry, .default_desc = "64" };
     pub const full_attention_interval: ReplacementEntry = .{ .key_suffix = "full_attention_interval", .source = .llama_cpp_qwen4exp, .default_desc = "4" };
     pub const recurrent_layers: ReplacementEntry = .{ .key_suffix = "attention.recurrent_layers", .source = .tensor_shape, .default_desc = "per-layer attn_q vs attn_qkv_gate or full_attention_interval" };
     pub const nextn_predict_layers: ReplacementEntry = .{ .key_suffix = "nextn_predict_layers", .source = .tensor_shape, .default_desc = "0 (no MTP tensors)" };
-    pub const hc_count: ReplacementEntry = .{ .key_suffix = "hyper_connection.count", .source = .llama_cpp_qwen4exp, .default_desc = "4" };
-    pub const hc_low_rank: ReplacementEntry = .{ .key_suffix = "hyper_connection.low_rank", .source = .llama_cpp_qwen4exp, .default_desc = "256" };
-    pub const expert_count: ReplacementEntry = .{ .key_suffix = "expert_count", .source = .llama_cpp_qwen4exp, .default_desc = "256" };
-    pub const expert_used_count: ReplacementEntry = .{ .key_suffix = "expert_used_count", .source = .llama_cpp_qwen4exp, .default_desc = "8" };
-    pub const expert_ffn_len: ReplacementEntry = .{ .key_suffix = "expert_feed_forward_length", .source = .llama_cpp_qwen4exp, .default_desc = "512" };
-    pub const shared_ffn_len: ReplacementEntry = .{ .key_suffix = "expert_shared_feed_forward_length", .source = .llama_cpp_qwen4exp, .default_desc = "512" };
-    pub const indexer_head_count: ReplacementEntry = .{ .key_suffix = "attention.indexer.head_count", .source = .llama_cpp_qwen4exp, .default_desc = "4" };
-    pub const indexer_key_len: ReplacementEntry = .{ .key_suffix = "attention.indexer.key_length", .source = .llama_cpp_qwen4exp, .default_desc = "128" };
-    pub const indexer_top_k: ReplacementEntry = .{ .key_suffix = "attention.indexer.top_k", .source = .llama_cpp_qwen4exp, .default_desc = "2048" };
-    pub const compress_ratios: ReplacementEntry = .{ .key_suffix = "attention.compress_ratios", .source = .llama_cpp_qwen4exp, .default_desc = "4" };
+    pub const hc_count: ReplacementEntry = .{ .key_suffix = "hyper_connection.count", .source = .rdna_fixed_geometry, .default_desc = "4" };
+    pub const hc_low_rank: ReplacementEntry = .{ .key_suffix = "hyper_connection.low_rank", .source = .rdna_fixed_geometry, .default_desc = "256" };
+    pub const expert_count: ReplacementEntry = .{ .key_suffix = "expert_count", .source = .rdna_fixed_geometry, .default_desc = "256" };
+    pub const expert_used_count: ReplacementEntry = .{ .key_suffix = "expert_used_count", .source = .rdna_fixed_geometry, .default_desc = "8" };
+    pub const expert_ffn_len: ReplacementEntry = .{ .key_suffix = "expert_feed_forward_length", .source = .rdna_fixed_geometry, .default_desc = "512" };
+    pub const shared_ffn_len: ReplacementEntry = .{ .key_suffix = "expert_shared_feed_forward_length", .source = .rdna_fixed_geometry, .default_desc = "512" };
+    pub const indexer_head_count: ReplacementEntry = .{ .key_suffix = "attention.indexer.head_count", .source = .rdna_fixed_geometry, .default_desc = "4" };
+    pub const indexer_key_len: ReplacementEntry = .{ .key_suffix = "attention.indexer.key_length", .source = .rdna_fixed_geometry, .default_desc = "128" };
+    pub const indexer_top_k: ReplacementEntry = .{ .key_suffix = "attention.indexer.top_k", .source = .rdna_fixed_geometry, .default_desc = "2048" };
+    pub const compress_ratios: ReplacementEntry = .{ .key_suffix = "attention.compress_ratios", .source = .rdna_fixed_geometry, .default_desc = "4" };
     pub const ple_layers: ReplacementEntry = .{ .key_suffix = "ple.layers", .source = .tensor_shape, .default_desc = "[1]" };
-    pub const ple_conv_kernel: ReplacementEntry = .{ .key_suffix = "ple.conv_kernel", .source = .llama_cpp_qwen4exp, .default_desc = "4" };
-    pub const ple_ngram_size: ReplacementEntry = .{ .key_suffix = "ple.ngram_size", .source = .llama_cpp_qwen4exp, .default_desc = "3" };
-    pub const ple_heads_per_ngram: ReplacementEntry = .{ .key_suffix = "ple.heads_per_ngram", .source = .llama_cpp_qwen4exp, .default_desc = "8" };
-    pub const ple_head_dim: ReplacementEntry = .{ .key_suffix = "embedding_length_per_layer_input", .source = .llama_cpp_qwen4exp, .default_desc = "128" };
-    pub const ple_eos_token_id: ReplacementEntry = .{ .key_suffix = "ple.eos_token_id", .source = .llama_cpp_qwen4exp, .default_desc = "248044" };
-    pub const tok_eos_token_id: ReplacementEntry = .{ .key_suffix = "tokenizer.ggml.eos_token_id", .source = .llama_cpp_qwen4exp, .default_desc = "248046" };
+    pub const ple_conv_kernel: ReplacementEntry = .{ .key_suffix = "ple.conv_kernel", .source = .rdna_fixed_geometry, .default_desc = "4" };
+    pub const ple_ngram_size: ReplacementEntry = .{ .key_suffix = "ple.ngram_size", .source = .rdna_fixed_geometry, .default_desc = "3" };
+    pub const ple_heads_per_ngram: ReplacementEntry = .{ .key_suffix = "ple.heads_per_ngram", .source = .rdna_fixed_geometry, .default_desc = "8" };
+    pub const ple_head_dim: ReplacementEntry = .{ .key_suffix = "embedding_length_per_layer_input", .source = .rdna_fixed_geometry, .default_desc = "128" };
+    pub const ple_eos_token_id: ReplacementEntry = .{ .key_suffix = "ple.eos_token_id", .source = .published_qwen4_pack, .default_desc = "248044" };
+    pub const tok_eos_token_id: ReplacementEntry = .{ .key_suffix = "tokenizer.ggml.eos_token_id", .source = .published_qwen4_pack, .default_desc = "248046" };
 
-    // Concrete architectural default values (one owner).
-    pub const DEFAULT_HEAD_COUNT: u32 = 16;
-    pub const DEFAULT_HEAD_COUNT_KV: u32 = 2;
-    pub const DEFAULT_KEY_LENGTH: u32 = 256;
+    // Concrete replacement values sourced directly from `rdna_plan.SUPPORTED_*` (single owner).
+    pub const DEFAULT_HEAD_COUNT: u32 = rdna_plan.SUPPORTED_Q_HEADS;
+    pub const DEFAULT_HEAD_COUNT_KV: u32 = rdna_plan.SUPPORTED_KV_HEADS;
+    pub const DEFAULT_KEY_LENGTH: u32 = rdna_plan.SUPPORTED_HEAD_DIM;
     pub const DEFAULT_CONTEXT_LENGTH: u32 = 1_048_576;
-    pub const DEFAULT_RMS_EPS: f32 = 1.0e-6;
+    pub const DEFAULT_RMS_EPS: f32 = rdna_plan.SUPPORTED_RMS_EPS;
     pub const DEFAULT_ROPE_FREQ_BASE: f32 = 10_000_000.0;
-    pub const DEFAULT_ROPE_DIM_COUNT: u32 = 64;
+    pub const DEFAULT_ROPE_DIM_COUNT: u32 = rdna_plan.SUPPORTED_ROTARY_DIMS;
     pub const DEFAULT_FULL_ATTN_INTERVAL: u32 = 4;
-    pub const DEFAULT_HC_COUNT: u32 = 4;
-    pub const DEFAULT_HC_LOW_RANK: u32 = 256;
-    pub const DEFAULT_EXPERT_COUNT: u32 = 256;
-    pub const DEFAULT_EXPERT_USED_COUNT: u32 = 8;
-    pub const DEFAULT_EXPERT_FFN_LEN: u32 = 512;
-    pub const DEFAULT_SHARED_FFN_LEN: u32 = 512;
-    pub const DEFAULT_INDEXER_HEAD_COUNT: u32 = 4;
-    pub const DEFAULT_INDEXER_KEY_LEN: u32 = 128;
-    pub const DEFAULT_INDEXER_TOP_K: u32 = 2048;
-    pub const DEFAULT_COMPRESS_RATIO: u32 = 4;
+    pub const DEFAULT_HC_COUNT: u32 = rdna_plan.SUPPORTED_HC_COUNT;
+    pub const DEFAULT_HC_LOW_RANK: u32 = rdna_plan.SUPPORTED_HC_LOWRANK;
+    pub const DEFAULT_EXPERT_COUNT: u32 = rdna_plan.SUPPORTED_MOE_EXPERTS;
+    pub const DEFAULT_EXPERT_USED_COUNT: u32 = rdna_plan.SUPPORTED_MOE_TOPK;
+    pub const DEFAULT_EXPERT_FFN_LEN: u32 = rdna_plan.SUPPORTED_MOE_INTER;
+    pub const DEFAULT_SHARED_FFN_LEN: u32 = rdna_plan.SUPPORTED_SHARED_INTER;
+    pub const DEFAULT_INDEXER_HEAD_COUNT: u32 = rdna_plan.SUPPORTED_QSA_HEADS;
+    pub const DEFAULT_INDEXER_KEY_LEN: u32 = rdna_plan.SUPPORTED_QSA_HEAD_DIM;
+    pub const DEFAULT_INDEXER_TOP_K: u32 = rdna_plan.SUPPORTED_QSA_BUDGET;
+    pub const DEFAULT_COMPRESS_RATIO: u32 = rdna_plan.SUPPORTED_QSA_COMPRESS_RATIO;
     pub const DEFAULT_PLE_LAYER: u32 = 1;
-    pub const DEFAULT_PLE_CONV_KERNEL: u32 = 4;
-    pub const DEFAULT_PLE_NGRAM_SIZE: u32 = 3;
-    pub const DEFAULT_PLE_HEADS_PER_NGRAM: u32 = 8;
-    pub const DEFAULT_PLE_HEAD_DIM: u32 = 128;
+    pub const DEFAULT_PLE_CONV_KERNEL: u32 = rdna_plan.SUPPORTED_PLE_CONV_KERNEL;
+    pub const DEFAULT_PLE_NGRAM_SIZE: u32 = rdna_plan.SUPPORTED_PLE_NGRAM_SIZE;
+    pub const DEFAULT_PLE_HEADS_PER_NGRAM: u32 = rdna_plan.SUPPORTED_PLE_HEADS_PER_NGRAM;
+    pub const DEFAULT_PLE_HEAD_DIM: u32 = rdna_plan.SUPPORTED_PLE_HEAD_DIM;
     pub const DEFAULT_PLE_EOS_TOKEN_ID: u32 = 248_044;
     pub const DEFAULT_TOK_EOS_TOKEN_ID: u32 = 248_046;
 };
@@ -434,18 +440,22 @@ fn readShardKv(allocator: Allocator, pack: *const pack_fs.ModelPack, name: []con
         // Zero tensor_count (bytes 8..16) so quickformats parses strictly the KV metadata section.
         @memset(buf[8..16], 0);
         const gf_res = qf.gguf.GgufFile.parseBufferWithOptions(allocator, buf, .{
-            .duplicate_keys = .last_wins,
+            .duplicate_keys = .error_on_dup,
             .strict_bool = false,
         });
         if (gf_res) |gf| {
             return .{ .shard_name = name, .kv_buf = buf, .gf = gf };
         } else |err| switch (err) {
+            error.DuplicateKey => {
+                diag.setRefusalFmt("{s}: duplicate GGUF metadata key within shard", .{name});
+                return error.ConflictingShardMetadata;
+            },
             error.TruncatedFile => {
-                allocator.free(buf);
                 if (read_len >= shard.size()) {
                     diag.setRefusalFmt("{s}: truncated GGUF KV section", .{name});
                     return error.TruncatedHeader;
                 }
+                allocator.free(buf);
                 continue;
             },
             error.OutOfMemory => return error.OutOfMemory,
@@ -484,14 +494,16 @@ fn exactCastInt(comptime T: type, mv: qf.gguf.MetadataValue) ?T {
         .int64 => |v| std.math.cast(T, v),
         .float32 => |v| blk: {
             if (!std.math.isFinite(v) or @trunc(v) != v or v < 0.0) break :blk null;
-            if (v > @as(f32, @floatFromInt(std.math.maxInt(u32)))) break :blk null;
+            // Exclusive bound: maxInt(u32) rounds up to 0x1p32 in f32, so >= 0x1p32 overflows u32 (#111 review B3).
+            if (v >= 0x1p32) break :blk null;
             const iv: u32 = @intFromFloat(v);
             if (@as(f32, @floatFromInt(iv)) != v) break :blk null;
             break :blk std.math.cast(T, iv);
         },
         .float64 => |v| blk: {
             if (!std.math.isFinite(v) or @trunc(v) != v or v < 0.0) break :blk null;
-            if (v > @as(f64, @floatFromInt(std.math.maxInt(u64)))) break :blk null;
+            // Exclusive bound: maxInt(u64) rounds up to 0x1p64 in f64, so >= 0x1p64 overflows u64 (#111 review B3).
+            if (v >= 0x1p64) break :blk null;
             const iv: u64 = @intFromFloat(v);
             if (@as(f64, @floatFromInt(iv)) != v) break :blk null;
             break :blk std.math.cast(T, iv);
@@ -515,23 +527,25 @@ fn exactCastF32(mv: qf.gguf.MetadataValue) ?f32 {
         .int16 => |v| @floatFromInt(v),
         .uint32 => |v| blk: {
             const f: f32 = @floatFromInt(v);
+            if (!std.math.isFinite(f) or f >= 0x1p32) break :blk null;
             if (@as(u32, @intFromFloat(f)) != v) break :blk null;
             break :blk f;
         },
         .int32 => |v| blk: {
             const f: f32 = @floatFromInt(v);
+            if (!std.math.isFinite(f) or f >= 0x1p31 or f < -0x1p31) break :blk null;
             if (@as(i32, @intFromFloat(f)) != v) break :blk null;
             break :blk f;
         },
         .uint64 => |v| blk: {
             const f: f32 = @floatFromInt(v);
-            if (!std.math.isFinite(f) or f > @as(f32, @floatFromInt(std.math.maxInt(u64)))) break :blk null;
+            if (!std.math.isFinite(f) or f >= 0x1p64) break :blk null;
             if (@as(u64, @intFromFloat(f)) != v) break :blk null;
             break :blk f;
         },
         .int64 => |v| blk: {
             const f: f32 = @floatFromInt(v);
-            if (!std.math.isFinite(f)) break :blk null;
+            if (!std.math.isFinite(f) or f >= 0x1p63 or f < -0x1p63) break :blk null;
             const rt: i64 = @intFromFloat(f);
             if (rt != v) break :blk null;
             break :blk f;
@@ -755,6 +769,12 @@ fn loadFromGgufPack(
     if (nextn >= block_count) {
         diag.setRefusalFmt("{s}: qwen4exp.nextn_predict_layers ({d}) >= block_count ({d})", .{ primary_shard, nextn, block_count });
         return error.IndexOutOfBounds;
+    }
+    if (idx.tensors.count() > 0 and (nextn > 0) != idx.has_mtp_tensors) {
+        diag.setRefusalFmt("{s}: qwen4exp.nextn_predict_layers ({d}) contradicts MTP tensor presence (has_mtp_tensors={})", .{
+            primary_shard, nextn, idx.has_mtp_tensors,
+        });
+        return error.ContradictsTensorShape;
     }
     const trunk_layers: u32 = block_count - nextn;
 
@@ -1269,17 +1289,26 @@ fn loadFromGgufPack(
     };
 
     // 10. Tokenizer-derived stop IDs (`llama.cpp` `special_eog_ids` rule; NEVER reads `ple.eos_token_id`).
+    const addEosWarn = struct {
+        fn put(c: *config.Config, id: u32, shard: []const u8, d: *PackConfigDiag) void {
+            if (!c.addEosChecked(id)) {
+                d.addWarningFmt("{s}: eos_token_ids capacity ({d}) exceeded; dropping EOG token id {d}", .{
+                    shard, c.eos_token_ids.len, id,
+                });
+            }
+        }
+    }.put;
     const tok_eos = resolveU32WithWarn(&merged, primary_shard, "tokenizer.ggml.eos_token_id", null, GGUF_REPLACEMENTS.DEFAULT_TOK_EOS_TOKEN_ID, GGUF_REPLACEMENTS.tok_eos_token_id, diag);
-    cfg.addEos(tok_eos);
-    if (readU32Key(&merged, "tokenizer.ggml.eot_token_id", diag)) |eot| cfg.addEos(eot);
-    if (readU32Key(&merged, "tokenizer.ggml.eom_token_id", diag)) |eom| cfg.addEos(eom);
+    addEosWarn(&cfg, tok_eos, primary_shard, diag);
+    if (readU32Key(&merged, "tokenizer.ggml.eot_token_id", diag)) |eot| addEosWarn(&cfg, eot, primary_shard, diag);
+    if (readU32Key(&merged, "tokenizer.ggml.eom_token_id", diag)) |eom| addEosWarn(&cfg, eom, primary_shard, diag);
     if (tok_arr_opt) |ta| {
         if (ta.stringIterator()) |it_init| {
             var it = it_init;
             var tid: u32 = 0;
             while (it.next() catch null) |tok_str| : (tid += 1) {
                 if (isSpecialEogLiteral(tok_str)) {
-                    cfg.addEos(tid);
+                    addEosWarn(&cfg, tid, primary_shard, diag);
                 }
             }
         } else |_| {}
@@ -1496,7 +1525,7 @@ fn buildBaselineQwen4Gguf(allocator: Allocator, skip_key: ?[]const u8) ![]u8 {
     }
     if (want(skip_key, "qwen4exp.ple.head_offsets")) try b.putU64Arr("qwen4exp.ple.head_offsets", &offs);
     if (want(skip_key, "qwen4exp.ple.head_vocab_sizes")) try b.putU64Arr("qwen4exp.ple.head_vocab_sizes", &vocs);
-    if (want(skip_key, "tokenizer.ggml.eos_token_id")) try b.putU32("tokenizer.ggml.eos_token_id", 2);
+    if (want(skip_key, "tokenizer.ggml.eos_token_id")) try b.putU32("tokenizer.ggml.eos_token_id", GGUF_REPLACEMENTS.DEFAULT_TOK_EOS_TOKEN_ID);
     if (want(skip_key, "tokenizer.ggml.tokens")) try b.putStrArr("tokenizer.ggml.tokens", &.{ "a", "<|endoftext|>", "<|im_end|>", "b" });
 
     try b.addTensor("token_embd.weight", &.{ 2048, 4 }, 2);
@@ -1536,7 +1565,8 @@ test "pack_config (#111): GGUF ignores broken config.json/host text, warns on ev
     try std.testing.expectEqual(@as(usize, 0), base_diag.warn_count);
     try std.testing.expect(std.mem.indexOf(u8, base_diag.ignoredLine(), "config.json") != null);
     try std.testing.expect(std.mem.indexOf(u8, base_diag.ignoredLine(), "host Open.config_json") != null);
-    // Stop IDs come strictly from tokenizer (id 2 = eos_token_id, id 1 = "<|endoftext|>"), NOT ple.eos_token_id (248044).
+    // Stop IDs come strictly from tokenizer (id 248046 = eos_token_id, id 1 = "<|endoftext|>", id 2 = "<|im_end|>"), NOT ple.eos_token_id (248044).
+    try std.testing.expect(base.cfg.isEos(248_046));
     try std.testing.expect(base.cfg.isEos(2));
     try std.testing.expect(base.cfg.isEos(1));
     try std.testing.expect(!base.cfg.isEos(248_044));
@@ -1571,6 +1601,7 @@ test "pack_config (#111): GGUF ignores broken config.json/host text, warns on ev
         "qwen4exp.ple.heads_per_ngram",
         "qwen4exp.embedding_length_per_layer_input",
         "qwen4exp.ple.eos_token_id",
+        "tokenizer.ggml.eos_token_id",
     };
     for (optional_keys) |k| {
         const bytes = try buildBaselineQwen4Gguf(a, k);
@@ -1582,14 +1613,77 @@ test "pack_config (#111): GGUF ignores broken config.json/host text, warns on ev
         try std.testing.expect(d.warn_count >= 1);
         try std.testing.expect(std.mem.indexOf(u8, d.warningAt(0), "model.gguf") != null);
         try std.testing.expect(std.mem.indexOf(u8, d.warningAt(0), k) != null);
-        try std.testing.expectEqual(base.cfg.hidden_size, loaded.cfg.hidden_size);
-        try std.testing.expectEqual(base.cfg.num_hidden_layers, loaded.cfg.num_hidden_layers);
-        try std.testing.expectEqual(base.cfg.rms_norm_eps, loaded.cfg.rms_norm_eps);
-        try std.testing.expectEqual(base.cfg.rope_theta, loaded.cfg.rope_theta);
-        try std.testing.expectEqual(base.cfg.qsa.budget, loaded.cfg.qsa.budget);
-        try std.testing.expectEqual(base.cfg.qsa.compress_ratio, loaded.cfg.qsa.compress_ratio);
-        try std.testing.expectEqual(base.cfg.ple_layer_idx, loaded.cfg.ple_layer_idx);
-        try std.testing.expectEqual(base.ple_ngram.?.eos, loaded.ple_ngram.?.eos);
+        // Full deep equality across every Config and NgramHash field (#111 review B2).
+        try std.testing.expectEqualDeep(base.cfg, loaded.cfg);
+        try std.testing.expectEqualDeep(base.ple_ngram, loaded.ple_ngram);
+    }
+}
+
+test "pack_config (#111): float-to-int boundary overflow guards (B3), nextn vs MTP tensor contradiction (B4), and duplicate key refusal" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer a.free(dir_path);
+
+    // B3: all six boundary values that previously overflowed `@intFromFloat` MUST return null cleanly.
+    try std.testing.expectEqual(@as(?u32, null), exactCastInt(u32, .{ .float32 = 4_294_967_296.0 })); // 0x1p32
+    try std.testing.expectEqual(@as(?u64, null), exactCastInt(u64, .{ .float64 = @as(f64, 0x1p64) })); // 2^64
+    try std.testing.expectEqual(@as(?f32, null), exactCastF32(.{ .uint32 = std.math.maxInt(u32) })); // 0xFFFFFFFF -> 0x1p32
+    try std.testing.expectEqual(@as(?f32, null), exactCastF32(.{ .int32 = std.math.maxInt(i32) })); // 0x7FFFFFFF -> 0x1p31
+    try std.testing.expectEqual(@as(?f32, null), exactCastF32(.{ .uint64 = std.math.maxInt(u64) })); // 2^64-1 -> 0x1p64
+    try std.testing.expectEqual(@as(?f32, null), exactCastF32(.{ .int64 = std.math.maxInt(i64) })); // 2^63-1 -> 0x1p63
+    // Verify negative exact powers (-2^31, -2^63) still convert cleanly while non-exact neighbors reject.
+    try std.testing.expectEqual(@as(?f32, -0x1p31), exactCastF32(.{ .int32 = std.math.minInt(i32) }));
+    try std.testing.expectEqual(@as(?f32, -0x1p63), exactCastF32(.{ .int64 = std.math.minInt(i64) }));
+
+    // B4 direction 1: nextn_predict_layers = 1 with NO .nextn. tensors -> ContradictsTensorShape.
+    {
+        var b: TestGgufBuilder = .{ .allocator = a };
+        defer b.deinit();
+        try b.putStr("general.architecture", "qwen4exp");
+        try b.putU32("qwen4exp.block_count", 4);
+        try b.putU32("qwen4exp.nextn_predict_layers", 1);
+        try b.addTensor("token_embd.weight", &.{ 2048, 4 }, 2);
+        const bytes = try b.finish(a);
+        defer a.free(bytes);
+        try writeSparseGguf(tmp.dir, "model.gguf", bytes);
+        var d: PackConfigDiag = .{ .emit_logs = false };
+        try std.testing.expectError(error.ContradictsTensorShape, loadPackConfig(a, dir_path, "", &d));
+        try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "nextn_predict_layers") != null);
+    }
+
+    // B4 direction 2: nextn_predict_layers = 0 WITH a .nextn. tensor -> ContradictsTensorShape.
+    {
+        var b: TestGgufBuilder = .{ .allocator = a };
+        defer b.deinit();
+        try b.putStr("general.architecture", "qwen4exp");
+        try b.putU32("qwen4exp.block_count", 4);
+        try b.putU32("qwen4exp.nextn_predict_layers", 0);
+        try b.addTensor("token_embd.weight", &.{ 2048, 4 }, 2);
+        try b.addTensor("blk.3.nextn.eh_proj.weight", &.{ 2048, 2048 }, 2);
+        const bytes = try b.finish(a);
+        defer a.free(bytes);
+        try writeSparseGguf(tmp.dir, "model.gguf", bytes);
+        var d: PackConfigDiag = .{ .emit_logs = false };
+        try std.testing.expectError(error.ContradictsTensorShape, loadPackConfig(a, dir_path, "", &d));
+        try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "nextn_predict_layers") != null);
+    }
+
+    // Non-blocking (b): duplicate key within a single shard is refused (not silently last-wins).
+    {
+        var b: TestGgufBuilder = .{ .allocator = a };
+        defer b.deinit();
+        try b.putStr("general.architecture", "qwen4exp");
+        try b.putU32("qwen4exp.block_count", 4);
+        try b.putU32("qwen4exp.block_count", 8);
+        try b.addTensor("token_embd.weight", &.{ 2048, 4 }, 2);
+        const bytes = try b.finish(a);
+        defer a.free(bytes);
+        try writeSparseGguf(tmp.dir, "model.gguf", bytes);
+        var d: PackConfigDiag = .{ .emit_logs = false };
+        try std.testing.expectError(error.ConflictingShardMetadata, loadPackConfig(a, dir_path, "", &d));
+        try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "duplicate") != null);
     }
 }
 

@@ -118,7 +118,12 @@ pub const Engine = struct {
         const cfg = loaded.cfg;
 
         const active_route = try route.resolveRoute(opts.route, cfg.pack_format);
-        const raw_chunk = route.resolvePrefillChunk(opts.prefill_chunk, params.context_window);
+        // Clamp requested context window to model's max_position_embeddings (matches cContextFor, #111 review a).
+        const resolved_context: u32 = if (cfg.max_position_embeddings > 0)
+            @min(params.context_window, cfg.max_position_embeddings)
+        else
+            params.context_window;
+        const raw_chunk = route.resolvePrefillChunk(opts.prefill_chunk, resolved_context);
         const resolved_chunk = if (active_route == .rdna_gguf)
             @min(raw_chunk, routes.rdna.MAX_PREFILL_CHUNK)
         else
@@ -129,7 +134,7 @@ pub const Engine = struct {
             0
         else
             params.memory_budget_bytes / @as(u64, params.max_concurrent);
-        const summary = try routes.validateAndSummarizeRoute(active_route, cfg, params.context_window, per_slot_budget);
+        const summary = try routes.validateAndSummarizeRoute(active_route, cfg, resolved_context, per_slot_budget);
 
         var suppress_built = try suppress.buildSuppressMaskFromModelDir(
             allocator,
@@ -152,7 +157,7 @@ pub const Engine = struct {
             .cfg = cfg,
             .active_route = active_route,
             .summary = summary,
-            .context_window = params.context_window,
+            .context_window = resolved_context,
             .prefill_chunk = resolved_chunk,
             .draft_model = draft_model,
             .prefill_router_requested = opts.prefill_router,
