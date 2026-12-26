@@ -2098,6 +2098,242 @@ pub fn encodeDenseSdpaTreeD256(
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
+// ── 22. Load-Time Affine Q6-G64 -> Q2-G64 LM-Head Quantizer ──────────────────
+
+pub const Q6G64ToQ2G64Args = struct {
+    w_q: qs.Tensor, // [N, K * 6 / 32] u32
+    scales: qs.Tensor, // [N, K / 64] bf16
+    biases: qs.Tensor, // [N, K / 64] bf16
+    wq_q2: qs.Tensor, // [N, K / 4] u8 (16-byte aligned)
+    ws_q2: qs.Tensor, // [N, K / 64] f16
+    wb_q2: qs.Tensor, // [N, K / 64] f16
+};
+
+pub fn encodeQ6G64ToQ2G64(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    args: Q6G64ToQ2G64Args,
+) DispatchError!DispatchResult {
+    if ((args.wq_q2.byteOffset() % 16) != 0) return error.InvalidShape;
+    const facts: op_contract.Facts(contracts.Q6G64ToQ2G64Arg) = .init(.{
+        .w_q = args.w_q.facts(),
+        .scales = args.scales.facts(),
+        .biases = args.biases.facts(),
+        .wq_q2 = args.wq_q2.facts(),
+        .ws_q2 = args.ws_q2.facts(),
+        .wb_q2 = args.wb_q2.facts(),
+    });
+    const val = try op_contract.validate(&contracts.Q6_G64_TO_Q2_G64_CONTRACT, .metal, &facts, {});
+    const d = val.dims;
+    const root = graphs.graph_qwen4_q6_g64_to_q2_g64.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_q6_g64_to_q2_g64_metal_fn,
+        .msl_source = fusion_gen.qwen4_q6_g64_to_q2_g64_metal_msl,
+        .math_mode = fusion_gen.qwen4_q6_g64_to_q2_g64_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
+
+    const p: graphs.Q6G64ToQ2G64Params = .{
+        .n_rows = d.n_rows,
+        .k_dim = d.k_dim,
+    };
+    const total_g: u64 = @as(u64, d.n_rows) * @as(u64, d.k_dim / 64);
+    const gx: u32 = @intCast((total_g + 255) / 256);
+    const grid = [3]u32{ gx, 1, 1 };
+    const tg = [3]u32{ 256, 1, 1 };
+    const ticket = val.ticket();
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(args.w_q, comptime bufSlot(root, "w_q"));
+    try enc.setTensorReadOnly(args.scales, comptime bufSlot(root, "scales"));
+    try enc.setTensorReadOnly(args.biases, comptime bufSlot(root, "biases"));
+    try enc.setTensor(args.wq_q2, comptime bufSlot(root, "wq_q2"));
+    try enc.setTensor(args.ws_q2, comptime bufSlot(root, "ws_q2"));
+    try enc.setTensor(args.wb_q2, comptime bufSlot(root, "wb_q2"));
+    try enc.setValue(graphs.Q6G64ToQ2G64Params, &p, comptime paramsSlot(root));
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
+// ── 23. Q2 Pass-2 Top-32 Exact Affine Q6-G64 Rescore + Greedy Argmax ─────────
+
+pub const Q2Top32RerankQ6G64Args = struct {
+    x_bf16: qs.Tensor, // [M, K] bf16
+    w_q: qs.Tensor, // [V, K * 6 / 32] u32
+    scales: qs.Tensor, // [V, K / 64] bf16
+    biases: qs.Tensor, // [V, K / 64] bf16
+    out_v: qs.Tensor, // [M, num_tgs, 4] f32
+    out_i: qs.Tensor, // [M, num_tgs, 4] i32
+    top_ids: qs.Tensor, // [>= M] i32
+    nonfinite_flag: qs.Tensor, // [>= 1] u32
+};
+
+pub fn encodeQ2Top32RerankQ6G64(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    args: Q2Top32RerankQ6G64Args,
+) DispatchError!DispatchResult {
+    const facts: op_contract.Facts(contracts.Q2Top32RerankQ6G64Arg) = .init(.{
+        .x_bf16 = args.x_bf16.facts(),
+        .w_q = args.w_q.facts(),
+        .scales = args.scales.facts(),
+        .biases = args.biases.facts(),
+        .out_v = args.out_v.facts(),
+        .out_i = args.out_i.facts(),
+        .top_ids = args.top_ids.facts(),
+        .nonfinite_flag = args.nonfinite_flag.facts(),
+    });
+    const val = try op_contract.validate(&contracts.Q2_TOP32_RERANK_Q6_G64_CONTRACT, .metal, &facts, {});
+    const d = val.dims;
+    const root = graphs.graph_qwen4_q2_top32_rerank_q6_g64.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_q2_top32_rerank_q6_g64_metal_fn,
+        .msl_source = fusion_gen.qwen4_q2_top32_rerank_q6_g64_metal_msl,
+        .math_mode = fusion_gen.qwen4_q2_top32_rerank_q6_g64_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
+
+    const p: graphs.Q2Top32RerankQ6G64Params = .{
+        .m_rows = d.m_rows,
+        .k_dim = d.k_dim,
+        .vocab = d.vocab,
+        .num_tgs = d.num_tgs,
+    };
+    const grid = [3]u32{ 1, d.m_rows, 1 };
+    const tg = [3]u32{ 256, 1, 1 };
+    const ticket = val.ticket();
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(args.x_bf16, comptime bufSlot(root, "x_bf16"));
+    try enc.setTensorReadOnly(args.w_q, comptime bufSlot(root, "w_q"));
+    try enc.setTensorReadOnly(args.scales, comptime bufSlot(root, "scales"));
+    try enc.setTensorReadOnly(args.biases, comptime bufSlot(root, "biases"));
+    try enc.setTensorReadOnly(args.out_v, comptime bufSlot(root, "out_v"));
+    try enc.setTensorReadOnly(args.out_i, comptime bufSlot(root, "out_i"));
+    try enc.setTensor(args.top_ids, comptime bufSlot(root, "top_ids"));
+    try enc.setTensor(args.nonfinite_flag, comptime bufSlot(root, "nonfinite_flag"));
+    try enc.setValue(graphs.Q2Top32RerankQ6G64Params, &p, comptime paramsSlot(root));
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
+// ── 24. Fused oQ4e MTP Q/K Prep + Decoupled-Position MRoPE + KV Append ───────
+
+pub const MtpOq4ePrepQkArgs = struct {
+    q_proj: qs.Tensor, // [R, 16 * 2 * 256] bf16
+    k_proj: qs.Tensor, // [R, 2 * 256] bf16
+    v_proj: qs.Tensor, // [R, 2 * 256] bf16
+    q_scale: qs.Tensor, // [256] f32
+    k_scale: qs.Tensor, // [256] f32
+    inv_freq: qs.Tensor, // [32] f32
+    queries: qs.Tensor, // [1, 16, R, 256] bf16
+    kv_k_cache: qs.Tensor, // [1, 2, kv_max_seq, 256] bf16
+    kv_v_cache: qs.Tensor, // [1, 2, kv_max_seq, 256] bf16
+    gate_sig: qs.Tensor, // [R, 16 * 256] bf16
+    rope_pos: u32,
+    kv_write_pos: u32,
+    eps: f32 = 1e-6,
+};
+
+pub fn encodeMtpOq4ePrepQk(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    args: MtpOq4ePrepQkArgs,
+) DispatchError!DispatchResult {
+    const facts: op_contract.Facts(contracts.MtpOq4ePrepQkArg) = .init(.{
+        .q_proj = args.q_proj.facts(),
+        .k_proj = args.k_proj.facts(),
+        .v_proj = args.v_proj.facts(),
+        .q_scale = args.q_scale.facts(),
+        .k_scale = args.k_scale.facts(),
+        .inv_freq = args.inv_freq.facts(),
+        .queries = args.queries.facts(),
+        .kv_k_cache = args.kv_k_cache.facts(),
+        .kv_v_cache = args.kv_v_cache.facts(),
+        .gate_sig = args.gate_sig.facts(),
+    });
+    const val = try op_contract.validate(&contracts.MTP_OQ4E_PREP_QK_CONTRACT, .metal, &facts, .{
+        .rope_pos = args.rope_pos,
+        .kv_write_pos = args.kv_write_pos,
+        .eps = args.eps,
+    });
+    const d = val.dims;
+    const root = graphs.graph_qwen4_mtp_oq4e_prep_qk_bf16.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_mtp_oq4e_prep_qk_bf16_metal_fn,
+        .msl_source = fusion_gen.qwen4_mtp_oq4e_prep_qk_bf16_metal_msl,
+        .math_mode = fusion_gen.qwen4_mtp_oq4e_prep_qk_bf16_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
+
+    const p: graphs.MtpOq4ePrepQkParams = .{
+        .q_len = d.rows,
+        .rope_pos = args.rope_pos,
+        .kv_write_pos = args.kv_write_pos,
+        .kv_max_seq = d.kv_max_seq,
+        .eps_bits = @bitCast(args.eps),
+    };
+    const grid = [3]u32{ 18, d.rows, 1 };
+    const tg = [3]u32{ 64, 1, 1 };
+    const ticket = val.ticket();
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(args.q_proj, comptime bufSlot(root, "q_proj"));
+    try enc.setTensorReadOnly(args.k_proj, comptime bufSlot(root, "k_proj"));
+    try enc.setTensorReadOnly(args.v_proj, comptime bufSlot(root, "v_proj"));
+    try enc.setTensorReadOnly(args.q_scale, comptime bufSlot(root, "q_scale"));
+    try enc.setTensorReadOnly(args.k_scale, comptime bufSlot(root, "k_scale"));
+    try enc.setTensorReadOnly(args.inv_freq, comptime bufSlot(root, "inv_freq"));
+    try enc.setTensor(args.queries, comptime bufSlot(root, "queries"));
+    try enc.setTensor(args.kv_k_cache, comptime bufSlot(root, "kv_k_cache"));
+    try enc.setTensor(args.kv_v_cache, comptime bufSlot(root, "kv_v_cache"));
+    try enc.setTensor(args.gate_sig, comptime bufSlot(root, "gate_sig"));
+    try enc.setValue(graphs.MtpOq4ePrepQkParams, &p, comptime paramsSlot(root));
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
+// ── 25. Vectorized BF16 -> FP16 Cast ─────────────────────────────────────────
+
+pub const CastBf16ToF16Args = struct {
+    x_bf16: qs.Tensor,
+    x_f16: qs.Tensor,
+};
+
+pub fn encodeCastBf16ToF16(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    args: CastBf16ToF16Args,
+) DispatchError!DispatchResult {
+    const facts: op_contract.Facts(contracts.CastBf16ToF16Arg) = .init(.{
+        .x_bf16 = args.x_bf16.facts(),
+        .x_f16 = args.x_f16.facts(),
+    });
+    const val = try op_contract.validate(&contracts.CAST_BF16_TO_F16_CONTRACT, .metal, &facts, {});
+    const d = val.dims;
+    const root = graphs.graph_qwen4_cast_bf16_to_f16.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_cast_bf16_to_f16_metal_fn,
+        .msl_source = fusion_gen.qwen4_cast_bf16_to_f16_metal_msl,
+        .math_mode = fusion_gen.qwen4_cast_bf16_to_f16_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
+
+    const p: graphs.CastBf16ToF16Params = .{ .count = d.count };
+    const n_threads: u32 = (d.count + 3) / 4;
+    const gx: u32 = (n_threads + 255) / 256;
+    const grid = [3]u32{ gx, 1, 1 };
+    const tg = [3]u32{ 256, 1, 1 };
+    const ticket = val.ticket();
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(args.x_bf16, comptime bufSlot(root, "x_bf16"));
+    try enc.setTensor(args.x_f16, comptime bufSlot(root, "x_f16"));
+    try enc.setValue(graphs.CastBf16ToF16Params, &p, comptime paramsSlot(root));
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
 test "qwen4_model dispatch: validateDenseSdpaTreeAncMasks accepts valid trees and refuses all 4 malformed cases" {
     // Valid: all-zero linear fallback + valid 4-node branching tree (0 <- 1, 0 <- 2 <- 3).
     var ok_zero = [_]u32{ 0, 0, 0, 0 };

@@ -2180,6 +2180,112 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             });
             rf_enc.end();
         }
+        // Capture oQ4e MTP P0 kernels (#144): load-time affine Q6-G64 -> Q2-G64 quantizer,
+        // Q2 Pass-1 (lse0 GEMV M=1..3 + NAX SmallM M=4..8) + exact Q6-G64 Top-32 rescore,
+        // and fused decoupled-position `encodeMtpOq4ePrepQk` so `rt_jit == 0`.
+        {
+            var oq2_arena = try ctx.createArena(16 * 1024 * 1024);
+            defer oq2_arena.deinit();
+            const q2_vocab: u32 = 1024;
+            const q2_k: u32 = 2048;
+            const lm_q6 = try allocAffineQ6G64Linear(&oq2_arena, @intCast(q2_vocab), @intCast(q2_k));
+            const oq2_wq2 = try oq2_arena.allocTensor(&.{ @intCast(q2_vocab), @intCast(q2_k / 4) }, .uint8);
+            const oq2_ws2 = try oq2_arena.allocTensor(&.{ @intCast(q2_vocab), @intCast(q2_k / 64) }, .float16);
+            const oq2_wb2 = try oq2_arena.allocTensor(&.{ @intCast(q2_vocab), @intCast(q2_k / 64) }, .float16);
+            const oq2_mask = try oq2_arena.allocTensor(&.{@intCast(q2_vocab)}, .uint8);
+            const oq2_x_bf16 = try oq2_arena.allocTensor(&.{ 8, @intCast(q2_k) }, .bfloat16);
+            const oq2_x_f16 = try oq2_arena.allocTensor(&.{ 8, @intCast(q2_k) }, .float16);
+            const max_tgs: i32 = @intCast(turbonax_nax_int8.q2_lm_head.numTgsForNaxSmallM(q2_vocab));
+            const oq2_ov = try oq2_arena.allocTensor(&.{ 8, max_tgs, 4 }, .float32);
+            const oq2_oi = try oq2_arena.allocTensor(&.{ 8, max_tgs, 4 }, .int32);
+            const oq2_ids = try oq2_arena.allocTensor(&.{8}, .int32);
+            const oq2_nf = try oq2_arena.allocTensor(&.{1}, .uint32);
+            const oq2_pv = try oq2_arena.allocTensor(&.{ 8, 64 }, .float32);
+            const oq2_pi = try oq2_arena.allocTensor(&.{ 8, 64 }, .int32);
+            const lm_q2: model_weights.LmHeadQ2 = .{
+                .wq_q2 = oq2_wq2,
+                .ws_q2 = oq2_ws2,
+                .wb_q2 = oq2_wb2,
+                .suppress_mask = oq2_mask,
+                .vocab = q2_vocab,
+                .k_dim = q2_k,
+            };
+
+            const mp_qp = try oq2_arena.allocTensor(&.{ 1, 8192 }, .bfloat16);
+            const mp_kp = try oq2_arena.allocTensor(&.{ 1, 512 }, .bfloat16);
+            const mp_vp = try oq2_arena.allocTensor(&.{ 1, 512 }, .bfloat16);
+            const mp_qs = try oq2_arena.allocTensor(&.{256}, .float32);
+            const mp_ks = try oq2_arena.allocTensor(&.{256}, .float32);
+            const mp_inv = try oq2_arena.allocTensor(&.{32}, .float32);
+            const mp_qrot = try oq2_arena.allocTensor(&.{ 1, 16, 1, 256 }, .bfloat16);
+            const mp_kc = try oq2_arena.allocTensor(&.{ 1, 2, 16, 256 }, .bfloat16);
+            const mp_vc = try oq2_arena.allocTensor(&.{ 1, 2, 16, 256 }, .bfloat16);
+            const mp_dk = try oq2_arena.allocTensor(&.{ 1, 2, 7, 256 }, .bfloat16);
+            const mp_dv = try oq2_arena.allocTensor(&.{ 1, 2, 7, 256 }, .bfloat16);
+            const mp_gs = try oq2_arena.allocTensor(&.{ 1, 4096 }, .bfloat16);
+
+            var oq2_cb = try ctx.beginCommandBuffer(false);
+            defer oq2_cb.release();
+            var oq2_enc = try oq2_cb.beginComputeConcurrent();
+            _ = try qwen4_model.dispatch.encodeQ6G64ToQ2G64(ctx.dev, &ctx.pipelines, &oq2_enc, .{
+                .w_q = lm_q6.affine.w_q,
+                .scales = lm_q6.affine.scales,
+                .biases = lm_q6.affine.biases,
+                .wq_q2 = oq2_wq2,
+                .ws_q2 = oq2_ws2,
+                .wb_q2 = oq2_wb2,
+            });
+            oq2_enc.memoryBarrierBuffers();
+            for ([_]i32{ 1, 2, 3, 4, 8 }) |cm| {
+                var xv = try qs.Tensor.initContiguous(oq2_x_bf16.mtlBuf(), oq2_x_bf16.byteOffset(), oq2_x_bf16.hostPtr(), &.{ cm, @intCast(q2_k) }, .bfloat16);
+                xv.owner = oq2_x_bf16.owner;
+                var xf = try qs.Tensor.initContiguous(oq2_x_f16.mtlBuf(), oq2_x_f16.byteOffset(), oq2_x_f16.hostPtr(), &.{ cm, @intCast(q2_k) }, .float16);
+                xf.owner = oq2_x_f16.owner;
+                var idv = try qs.Tensor.initContiguous(oq2_ids.mtlBuf(), oq2_ids.byteOffset(), oq2_ids.hostPtr(), &.{cm}, .int32);
+                idv.owner = oq2_ids.owner;
+                try forward_dataflow.encodeOq4eQ2LmHeadGreedyArgmax(
+                    ctx.dev,
+                    &ctx.pipelines,
+                    &oq2_enc,
+                    xv,
+                    lm_q6.affine,
+                    lm_q2,
+                    idv,
+                    oq2_nf,
+                    .{
+                        .x_rot_f16 = xf,
+                        .out_v = oq2_ov,
+                        .out_i = oq2_oi,
+                        .part_val = oq2_pv,
+                        .part_idx = oq2_pi,
+                    },
+                );
+                oq2_enc.memoryBarrierBuffers();
+            }
+            _ = try qwen4_model.dispatch.encodeMtpOq4ePrepQk(ctx.dev, &ctx.pipelines, &oq2_enc, .{
+                .q_proj = mp_qp,
+                .k_proj = mp_kp,
+                .v_proj = mp_vp,
+                .q_scale = mp_qs,
+                .k_scale = mp_ks,
+                .inv_freq = mp_inv,
+                .queries = mp_qrot,
+                .kv_k_cache = mp_kc,
+                .kv_v_cache = mp_vc,
+                .gate_sig = mp_gs,
+                .rope_pos = 1,
+                .kv_write_pos = 0,
+                .eps = 1e-6,
+            });
+            oq2_enc.memoryBarrierBuffers();
+            var k_row = try mp_kc.advanceBytes(0);
+            k_row.shape[2] = 1;
+            var v_row = try mp_vc.advanceBytes(0);
+            v_row.shape[2] = 1;
+            try qs.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &oq2_enc, k_row, v_row, mp_dk, mp_dv, 0);
+            oq2_enc.end();
+            _ = try oq2_cb.commitAndWait();
+        }
         var hc_arena = try ctx.createArena(16 * 1024 * 1024);
         defer hc_arena.deinit();
         const hc_h = try hc_arena.allocTensor(&.{ 1, 4, 2048 }, .bfloat16);

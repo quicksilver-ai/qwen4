@@ -86,6 +86,14 @@ const EXPECTED_SHADERS = [_]ShaderSpec{
     .{ .graph_id = "qwen4_rope_inv_freq_f32" },
     // Tree-aware dense GQA SDPA D=256 (1 graph)
     .{ .graph_id = "qwen4_dense_sdpa_tree_d256_bf16" },
+    // Load-time affine Q6-G64 -> Q2-G64 LM-head quantizer (1 graph)
+    .{ .graph_id = "qwen4_q6_g64_to_q2_g64" },
+    // Q2 Pass-2 Top-32 exact affine Q6-G64 rescore + greedy argmax (1 graph)
+    .{ .graph_id = "qwen4_q2_top32_rerank_q6_g64" },
+    // Fused oQ4e MTP Q/K prep + decoupled-position MRoPE + KV append (1 graph)
+    .{ .graph_id = "qwen4_mtp_oq4e_prep_qk_bf16" },
+    // Vectorized BF16 -> FP16 cast for oQ4e Q2 LM-head Pass 1 (1 graph)
+    .{ .graph_id = "qwen4_cast_bf16_to_f16" },
 };
 
 const MetalToolchain = struct {

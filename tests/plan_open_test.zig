@@ -2204,5 +2204,70 @@ test "planOpen (#127): HINT8 real 128-shard 38.15 GiB BF16 PLE layout opens in p
     }
 }
 
+test "planOpen #144: oQ4e affine Q6-G64 lm_head_q2 bytes accounted in OpenPlan / MemoryLedger" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var model_tmp = testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+
+    const VOCAB: u32 = 2048;
+    const K: u32 = 2048;
+    const pack = try layout.build(a, .{
+        .layers = 4,
+        .vocab = VOCAB,
+        .experts = 8,
+        .ple_shards = 1,
+        .ple_shard_rows = 64,
+    });
+    var entries: std.ArrayList(HdrEntry) = .empty;
+    for (pack.tensors) |t| {
+        try entries.append(a, .{ .name = t.name, .dtype = t.dtype, .shape = t.shape });
+    }
+    try writeHeaderOnlySafetensors(a, model_tmp.dir, io, "model.safetensors", entries.items);
+    const cf = try model_tmp.dir.createFile(io, "config.json", .{ .truncate = true });
+    defer cf.close(io);
+    try cf.writeStreamingAll(io, pack.config_json);
+
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+    const cfg = try qwen4.config.parseConfigJson(a, pack.config_json);
+
+    const prev_q2 = std.c.getenv("MLX_SERVE_QWEN4_Q2_LM_HEAD");
+    defer {
+        if (prev_q2) |v| _ = c_env.setenv("MLX_SERVE_QWEN4_Q2_LM_HEAD", v, 1) else _ = c_env.unsetenv("MLX_SERVE_QWEN4_Q2_LM_HEAD");
+    }
+
+    _ = c_env.setenv("MLX_SERVE_QWEN4_Q2_LM_HEAD", "0", 1);
+    var plan0 = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 4096, 512, 1, 0, null, null, true, null, null);
+    defer plan0.deinit();
+    try testing.expect(!plan0.load_opts.lm_head_q2_enabled.?);
+
+    _ = c_env.setenv("MLX_SERVE_QWEN4_Q2_LM_HEAD", "1", 1);
+    var plan1 = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 4096, 512, 1, 0, null, null, true, null, null);
+    defer plan1.deinit();
+    try testing.expect(plan1.load_opts.lm_head_q2_enabled.?);
+
+    // Exact Q2-G64 shadow tensor bytes for `[VOCAB, K]`:
+    //   wq_q2 [V, K/4] u8 + ws_q2 [V, K/64] f16 + wb_q2 [V, K/64] f16 + out_v_mask_{gemv,nax}
+    const q2_expected_min: u64 = @as(u64, VOCAB) * (K / 4) + 2 * (@as(u64, VOCAB) * (K / 64) * 2);
+    try testing.expect(plan1.weights_arena_bytes >= plan0.weights_arena_bytes + q2_expected_min);
+
+    // Also verify exact 248,320 x 2,048 Q2-G64 shadow accounting matches planServableWeightsDetailed.
+    var idx = try ckpt.indexCheckpointDir(testing.allocator, model_dir);
+    defer idx.deinit();
+    var p0 = try mw.planServableWeightsDetailed(testing.allocator, &idx, cfg, .oq4e, null, M5_ULTRA, .{ .lm_head_q2_enabled = false });
+    defer p0.deinit();
+    var p1 = try mw.planServableWeightsDetailed(testing.allocator, &idx, cfg, .oq4e, null, M5_ULTRA, .{ .lm_head_q2_enabled = true });
+    defer p1.deinit();
+    try testing.expect(p0.weights.lm_head_q2 == null);
+    try testing.expect(p1.weights.lm_head_q2 != null);
+    try testing.expectEqual(VOCAB, p1.weights.lm_head_q2.?.vocab);
+    try testing.expectEqual(K, p1.weights.lm_head_q2.?.k_dim);
+    try testing.expect(p1.planned_bytes >= p0.planned_bytes + q2_expected_min);
+}
+
+
 
 

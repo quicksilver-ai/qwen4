@@ -720,32 +720,49 @@ pub fn executePendingMtpQ4Jobs(
     weights.pending_mtp_q4_len = 0;
 }
 
-/// Quantizes resident HINT8 `lm_head` once at load time into the pre-allocated Q2-G64
-/// buffers (`weights.lm_head_q2`) on GPU (`hint8_to_q2_g64`, ~152 MiB, ~1 ms).
+/// Quantizes resident HINT8 or affine Q6-G64 `lm_head` once at load time into the pre-allocated
+/// Q2-G64 buffers (`weights.lm_head_q2`) on GPU (~152 MiB for 248K vocab, ~1 ms).
 pub fn executeLmHeadQ2Quant(
     ctx: *qs.Context,
     weights: *const model_weights.LoadedQwen4Weights,
 ) ExecutorError!void {
     const q2 = weights.lm_head_q2 orelse return;
-    if (weights.lm_head != .hint8) return;
-    const h8 = weights.lm_head.hint8;
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_nax_int8.q2_lm_head.hint8_to_q2_bundle);
-    var cb = try ctx.beginCommandBuffer(false);
-    errdefer cb.release();
-    var enc = try cb.beginCompute();
-    errdefer enc.end();
-    try turbonax_nax_int8.q2_lm_head.encodeHint8ToQ2WithPso(
-        &enc,
-        pso,
-        .{ .n_rows = q2.vocab, .k_dim = q2.k_dim },
-        h8.w_q,
-        h8.w_s,
-        q2.wq_q2,
-        q2.ws_q2,
-        q2.wb_q2,
-    );
-    enc.end();
-    _ = try cb.commitAndWait();
+    if (weights.lm_head == .hint8) {
+        const h8 = weights.lm_head.hint8;
+        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_nax_int8.q2_lm_head.hint8_to_q2_bundle);
+        var cb = try ctx.beginCommandBuffer(false);
+        errdefer cb.release();
+        var enc = try cb.beginCompute();
+        errdefer enc.end();
+        try turbonax_nax_int8.q2_lm_head.encodeHint8ToQ2WithPso(
+            &enc,
+            pso,
+            .{ .n_rows = q2.vocab, .k_dim = q2.k_dim },
+            h8.w_q,
+            h8.w_s,
+            q2.wq_q2,
+            q2.ws_q2,
+            q2.wb_q2,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+    } else if (model_weights.isAffineQ6G64(weights.lm_head)) {
+        const af = weights.lm_head.affine;
+        var cb = try ctx.beginCommandBuffer(false);
+        errdefer cb.release();
+        var enc = try cb.beginCompute();
+        errdefer enc.end();
+        _ = try qwen4_model.dispatch.encodeQ6G64ToQ2G64(ctx.dev, &ctx.pipelines, &enc, .{
+            .w_q = af.w_q,
+            .scales = af.scales,
+            .biases = af.biases,
+            .wq_q2 = q2.wq_q2,
+            .ws_q2 = q2.ws_q2,
+            .wb_q2 = q2.wb_q2,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
 }
 
 pub const GreedySpecRoundResult = struct {

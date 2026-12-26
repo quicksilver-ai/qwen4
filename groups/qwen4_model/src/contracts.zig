@@ -96,6 +96,7 @@ fn indexI64(comptime Route: type) std.enums.EnumArray(Route, IndexRule) {
 }
 
 const DT_BF16 = DTypeSet.only(.bfloat16);
+const DT_F16 = DTypeSet.only(.float16);
 const DT_F32 = DTypeSet.only(.float32);
 const DT_U8 = DTypeSet.only(.uint8);
 const DT_I8 = DTypeSet.only(.int8);
@@ -1523,6 +1524,243 @@ pub const DENSE_SDPA_TREE_D256_CONTRACT: op_contract.OpContract(DenseSdpaTreeD25
     .dims = validateDenseSdpaTreeD256Dims,
 };
 
+// ── 22. Load-Time Affine Q6-G64 -> Q2-G64 LM-Head Quantizer (1 graph) ────────
+
+pub const Q6G64ToQ2G64Arg = enum(u8) { w_q, scales, biases, wq_q2, ws_q2, wb_q2 };
+pub const Q6G64ToQ2G64Dims = struct { n_rows: u32, k_dim: u32 };
+
+fn validateQ6G64ToQ2G64Dims(
+    facts: *const op_contract.Facts(Q6G64ToQ2G64Arg),
+    _: void,
+) op_contract.Error!op_contract.Need(Q6G64ToQ2G64Arg, Q6G64ToQ2G64Dims) {
+    const wqf = facts.get(.w_q) orelse return error.InvalidShape;
+    const sf = facts.get(.scales) orelse return error.InvalidShape;
+    const bf = facts.get(.biases) orelse return error.InvalidShape;
+    const wq2f = facts.get(.wq_q2) orelse return error.InvalidShape;
+    const ws2f = facts.get(.ws_q2) orelse return error.InvalidShape;
+    const wb2f = facts.get(.wb_q2) orelse return error.InvalidShape;
+
+    const n_rows = try op_contract.checkedPosDimU32(sf.shape[0]);
+    const n_g64 = try op_contract.checkedPosDimU32(sf.shape[1]);
+    const k_dim = std.math.mul(u32, n_g64, 64) catch return error.InvalidShape;
+    if (k_dim < 256 or (k_dim % 256) != 0) return error.InvalidShape;
+    const q6_words: u32 = @divExact(k_dim * 6, 32);
+    const q2_cols: u32 = @divExact(k_dim, 4);
+
+    if (wqf.shape[0] != n_rows or wqf.shape[1] != q6_words) return error.InvalidShape;
+    if (bf.shape[0] != n_rows or bf.shape[1] != n_g64) return error.InvalidShape;
+    if (wq2f.shape[0] != n_rows or wq2f.shape[1] != q2_cols) return error.InvalidShape;
+    if (ws2f.shape[0] != n_rows or ws2f.shape[1] != n_g64) return error.InvalidShape;
+    if (wb2f.shape[0] != n_rows or wb2f.shape[1] != n_g64) return error.InvalidShape;
+
+    const wq_elems = try op_contract.checkedMulU64(n_rows, q6_words);
+    const g_elems = try op_contract.checkedMulU64(n_rows, n_g64);
+    const q2_elems = try op_contract.checkedMulU64(n_rows, q2_cols);
+    return .{
+        .dims = .{ .n_rows = n_rows, .k_dim = k_dim },
+        .elems = .init(.{
+            .w_q = wq_elems,
+            .scales = g_elems,
+            .biases = g_elems,
+            .wq_q2 = q2_elems,
+            .ws_q2 = g_elems,
+            .wb_q2 = g_elems,
+        }),
+    };
+}
+
+pub const Q6_G64_TO_Q2_G64_CONTRACT: op_contract.OpContract(Q6G64ToQ2G64Arg, MetalRoute, void, Q6G64ToQ2G64Dims) = .{
+    .args = .init(.{
+        .w_q = roArg(MetalRoute, Rank.exact(2), DT_U32, .exact),
+        .scales = roArg(MetalRoute, Rank.exact(2), DT_BF16, .exact),
+        .biases = roArg(MetalRoute, Rank.exact(2), DT_BF16, .exact),
+        .wq_q2 = woArg(MetalRoute, Rank.exact(2), DT_U8, .exact),
+        .ws_q2 = woArg(MetalRoute, Rank.exact(2), DT_F16, .exact),
+        .wb_q2 = woArg(MetalRoute, Rank.exact(2), DT_F16, .exact),
+    }),
+    .kernels = .init(.{ .metal = &.{fusion_gen.qwen4_q6_g64_to_q2_g64_metal_fn} }),
+    .index = indexI64(MetalRoute),
+    .dims = validateQ6G64ToQ2G64Dims,
+};
+
+// ── 23. Q2 Pass-2 Top-32 Exact Affine Q6-G64 Rescore + Greedy Argmax (1 graph)
+
+pub const Q2Top32RerankQ6G64Arg = enum(u8) { x_bf16, w_q, scales, biases, out_v, out_i, top_ids, nonfinite_flag };
+pub const Q2Top32RerankQ6G64Dims = struct { m_rows: u32, k_dim: u32, vocab: u32, num_tgs: u32 };
+
+fn validateQ2Top32RerankQ6G64Dims(
+    facts: *const op_contract.Facts(Q2Top32RerankQ6G64Arg),
+    _: void,
+) op_contract.Error!op_contract.Need(Q2Top32RerankQ6G64Arg, Q2Top32RerankQ6G64Dims) {
+    const xf = facts.get(.x_bf16) orelse return error.InvalidShape;
+    const wqf = facts.get(.w_q) orelse return error.InvalidShape;
+    const sf = facts.get(.scales) orelse return error.InvalidShape;
+    const bf = facts.get(.biases) orelse return error.InvalidShape;
+    const ovf = facts.get(.out_v) orelse return error.InvalidShape;
+    const oif = facts.get(.out_i) orelse return error.InvalidShape;
+    const tidf = facts.get(.top_ids) orelse return error.InvalidShape;
+    const nff = facts.get(.nonfinite_flag) orelse return error.InvalidShape;
+
+    const m_rows = try op_contract.checkedPosDimU32(xf.shape[0]);
+    const k_dim = try op_contract.checkedPosDimU32(xf.shape[1]);
+    if (m_rows > 16 or k_dim < 256 or (k_dim % 256) != 0) return error.InvalidShape;
+    const vocab = try op_contract.checkedPosDimU32(sf.shape[0]);
+    const n_g64 = @divExact(k_dim, 64);
+    const q6_words = @divExact(k_dim * 6, 32);
+    if (sf.shape[1] != n_g64 or bf.shape[0] != vocab or bf.shape[1] != n_g64) return error.InvalidShape;
+    if (wqf.shape[0] != vocab or wqf.shape[1] != q6_words) return error.InvalidShape;
+
+    const num_tgs = try op_contract.checkedPosDimU32(ovf.shape[1]);
+    if (num_tgs < 8) return error.InvalidShape;
+    if (ovf.shape[0] != m_rows or ovf.shape[2] != 4) return error.InvalidShape;
+    if (oif.shape[0] != m_rows or oif.shape[1] != num_tgs or oif.shape[2] != 4) return error.InvalidShape;
+    if (tidf.shape[0] < m_rows) return error.InvalidShape;
+    if (nff.shape[0] < 1) return error.InvalidShape;
+
+    const x_elems = try op_contract.checkedMulU64(m_rows, k_dim);
+    const wq_elems = try op_contract.checkedMulU64(vocab, q6_words);
+    const g_elems = try op_contract.checkedMulU64(vocab, n_g64);
+    const cand_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(m_rows, num_tgs), 4);
+    return .{
+        .dims = .{ .m_rows = m_rows, .k_dim = k_dim, .vocab = vocab, .num_tgs = num_tgs },
+        .elems = .init(.{
+            .x_bf16 = x_elems,
+            .w_q = wq_elems,
+            .scales = g_elems,
+            .biases = g_elems,
+            .out_v = cand_elems,
+            .out_i = cand_elems,
+            .top_ids = m_rows,
+            .nonfinite_flag = 1,
+        }),
+    };
+}
+
+pub const Q2_TOP32_RERANK_Q6_G64_CONTRACT: op_contract.OpContract(Q2Top32RerankQ6G64Arg, MetalRoute, void, Q2Top32RerankQ6G64Dims) = .{
+    .args = .init(.{
+        .x_bf16 = roArg(MetalRoute, Rank.exact(2), DT_BF16, .exact),
+        .w_q = roArg(MetalRoute, Rank.exact(2), DT_U32, .exact),
+        .scales = roArg(MetalRoute, Rank.exact(2), DT_BF16, .exact),
+        .biases = roArg(MetalRoute, Rank.exact(2), DT_BF16, .exact),
+        .out_v = roArg(MetalRoute, Rank.exact(3), DT_F32, .exact),
+        .out_i = roArg(MetalRoute, Rank.exact(3), DT_I32, .exact),
+        .top_ids = woArg(MetalRoute, Rank.exact(1), DT_I32, .at_least),
+        .nonfinite_flag = woArg(MetalRoute, Rank.exact(1), DT_U32, .at_least),
+    }),
+    .kernels = .init(.{ .metal = &.{fusion_gen.qwen4_q2_top32_rerank_q6_g64_metal_fn} }),
+    .index = indexI64(MetalRoute),
+    .dims = validateQ2Top32RerankQ6G64Dims,
+};
+
+// ── 24. Fused oQ4e MTP Q/K Prep + Decoupled-Position MRoPE + KV Append (1 graph)
+
+pub const MtpOq4ePrepQkArg = enum(u8) { q_proj, k_proj, v_proj, q_scale, k_scale, inv_freq, queries, kv_k_cache, kv_v_cache, gate_sig };
+pub const MtpOq4ePrepQkScalars = struct { rope_pos: u32, kv_write_pos: u32, eps: f32 };
+pub const MtpOq4ePrepQkDims = struct { rows: u32, kv_max_seq: u32 };
+
+fn validateMtpOq4ePrepQkDims(
+    facts: *const op_contract.Facts(MtpOq4ePrepQkArg),
+    s: MtpOq4ePrepQkScalars,
+) op_contract.Error!op_contract.Need(MtpOq4ePrepQkArg, MtpOq4ePrepQkDims) {
+    if (!std.math.isFinite(s.eps) or s.eps <= 0.0) return error.InvalidShape;
+    const qf = facts.get(.q_proj) orelse return error.InvalidShape;
+    const kf = facts.get(.k_proj) orelse return error.InvalidShape;
+    const vf = facts.get(.v_proj) orelse return error.InvalidShape;
+    const qsf = facts.get(.q_scale) orelse return error.InvalidShape;
+    const ksf = facts.get(.k_scale) orelse return error.InvalidShape;
+    const invf = facts.get(.inv_freq) orelse return error.InvalidShape;
+    const oqf = facts.get(.queries) orelse return error.InvalidShape;
+    const kcf = facts.get(.kv_k_cache) orelse return error.InvalidShape;
+    const vcf = facts.get(.kv_v_cache) orelse return error.InvalidShape;
+    const gf = facts.get(.gate_sig) orelse return error.InvalidShape;
+
+    const rows = try op_contract.checkedPosDimU32(qf.shape[0]);
+    if (rows > 16 or qf.shape[1] != 16 * 2 * 256) return error.InvalidShape;
+    if (kf.shape[0] != rows or kf.shape[1] != 2 * 256) return error.InvalidShape;
+    if (vf.shape[0] != rows or vf.shape[1] != 2 * 256) return error.InvalidShape;
+    if (qsf.shape[0] != 256 or ksf.shape[0] != 256 or invf.shape[0] != 32) return error.InvalidShape;
+    if (oqf.shape[0] != 1 or oqf.shape[1] != 16 or oqf.shape[2] != rows or oqf.shape[3] != 256) return error.InvalidShape;
+    const kv_max_seq = try op_contract.checkedPosDimU32(kcf.shape[2]);
+    if (kcf.shape[0] != 1 or kcf.shape[1] != 2 or kcf.shape[3] != 256) return error.InvalidShape;
+    if (vcf.shape[0] != 1 or vcf.shape[1] != 2 or vcf.shape[2] != kv_max_seq or vcf.shape[3] != 256) return error.InvalidShape;
+    const write_end = std.math.add(u32, s.kv_write_pos, rows) catch return error.InvalidShape;
+    if (write_end > kv_max_seq) return error.InvalidShape;
+    _ = std.math.add(u32, s.rope_pos, rows) catch return error.InvalidShape;
+    if (gf.shape[0] != rows or gf.shape[1] != 16 * 256) return error.InvalidShape;
+
+    const kv_elems = try op_contract.checkedMulU64(2 * 256, kv_max_seq);
+    return .{
+        .dims = .{ .rows = rows, .kv_max_seq = kv_max_seq },
+        .elems = .init(.{
+            .q_proj = @as(u64, rows) * 16 * 2 * 256,
+            .k_proj = @as(u64, rows) * 2 * 256,
+            .v_proj = @as(u64, rows) * 2 * 256,
+            .q_scale = 256,
+            .k_scale = 256,
+            .inv_freq = 32,
+            .queries = @as(u64, rows) * 16 * 256,
+            .kv_k_cache = kv_elems,
+            .kv_v_cache = kv_elems,
+            .gate_sig = @as(u64, rows) * 16 * 256,
+        }),
+    };
+}
+
+pub const MTP_OQ4E_PREP_QK_CONTRACT: op_contract.OpContract(MtpOq4ePrepQkArg, MetalRoute, MtpOq4ePrepQkScalars, MtpOq4ePrepQkDims) = .{
+    .args = .init(.{
+        .q_proj = roArg(MetalRoute, Rank.exact(2), DT_BF16, .exact),
+        .k_proj = roArg(MetalRoute, Rank.exact(2), DT_BF16, .exact),
+        .v_proj = roArg(MetalRoute, Rank.exact(2), DT_BF16, .exact),
+        .q_scale = roArg(MetalRoute, Rank.exact(1), DT_F32, .exact),
+        .k_scale = roArg(MetalRoute, Rank.exact(1), DT_F32, .exact),
+        .inv_freq = roArg(MetalRoute, Rank.exact(1), DT_F32, .exact),
+        .queries = woArg(MetalRoute, Rank.exact(4), DT_BF16, .exact),
+        .kv_k_cache = woArg(MetalRoute, Rank.exact(4), DT_BF16, .exact),
+        .kv_v_cache = woArg(MetalRoute, Rank.exact(4), DT_BF16, .exact),
+        .gate_sig = woArg(MetalRoute, Rank.exact(2), DT_BF16, .exact),
+    }),
+    .kernels = .init(.{ .metal = &.{fusion_gen.qwen4_mtp_oq4e_prep_qk_bf16_metal_fn} }),
+    .index = indexI64(MetalRoute),
+    .dims = validateMtpOq4ePrepQkDims,
+};
+
+// ── 25. Vectorized BF16 -> FP16 Cast (1 graph) ───────────────────────────────
+
+pub const CastBf16ToF16Arg = enum(u8) { x_bf16, x_f16 };
+pub const CastBf16ToF16Dims = struct { count: u32 };
+
+fn validateCastBf16ToF16Dims(
+    facts: *const op_contract.Facts(CastBf16ToF16Arg),
+    _: void,
+) op_contract.Error!op_contract.Need(CastBf16ToF16Arg, CastBf16ToF16Dims) {
+    const sf = facts.get(.x_bf16) orelse return error.InvalidShape;
+    const df = facts.get(.x_f16) orelse return error.InvalidShape;
+    if (sf.ndim != df.ndim) return error.InvalidShape;
+    var count: u64 = 1;
+    for (0..sf.ndim) |i| {
+        if (sf.shape[i] != df.shape[i]) return error.InvalidShape;
+        count = try op_contract.checkedMulU64(count, try op_contract.checkedPosDimU32(sf.shape[i]));
+    }
+    if (count > std.math.maxInt(u32)) return error.InvalidShape;
+    return .{
+        .dims = .{ .count = @intCast(count) },
+        .elems = .init(.{
+            .x_bf16 = count,
+            .x_f16 = count,
+        }),
+    };
+}
+
+pub const CAST_BF16_TO_F16_CONTRACT: op_contract.OpContract(CastBf16ToF16Arg, MetalRoute, void, CastBf16ToF16Dims) = .{
+    .args = .init(.{
+        .x_bf16 = roArg(MetalRoute, Rank.range(1, 4), DT_BF16, .exact),
+        .x_f16 = woArg(MetalRoute, Rank.range(1, 4), DT_F16, .exact),
+    }),
+    .kernels = .init(.{ .metal = &.{fusion_gen.qwen4_cast_bf16_to_f16_metal_fn} }),
+    .index = indexU32(MetalRoute),
+    .dims = validateCastBf16ToF16Dims,
+};
+
 // ── Host Contract Self-Tests (0 GPU calls, positive + negative) ──────────────
 
 fn fakeFacts(comptime dims: []const i32, dt: DType, buf_id: usize) op_contract.ArgFacts {
@@ -1777,11 +2015,15 @@ test "qwen4_model contracts: every graph in graphs.GRAPHS is declared by a contr
         addContract(&ids, &n, KV_PATH_GATHER_APPEND_CONTRACT);
         addContract(&ids, &n, QSA_POOL_K_PREP_CONTRACT);
         addContract(&ids, &n, DENSE_SDPA_TREE_D256_CONTRACT);
+        addContract(&ids, &n, Q6_G64_TO_Q2_G64_CONTRACT);
+        addContract(&ids, &n, Q2_TOP32_RERANK_Q6_G64_CONTRACT);
+        addContract(&ids, &n, MTP_OQ4E_PREP_QK_CONTRACT);
+        addContract(&ids, &n, CAST_BF16_TO_F16_CONTRACT);
         const final_ids = ids;
         break :blk final_ids[0..n].*;
     };
 
-    try std.testing.expectEqual(@as(usize, 42), graphs.GRAPHS.len);
+    try std.testing.expectEqual(@as(usize, 46), graphs.GRAPHS.len);
     for (graphs.GRAPHS) |g| {
         const graph_id = g.graph.single.map.id;
         const fn_name = try std.fmt.allocPrintSentinel(std.testing.allocator, "qs_fus__{s}", .{graph_id}, 0);
@@ -2325,5 +2567,105 @@ test "qwen4_model contracts: refusal coverage for all 28 contracts, bounds, alig
         var bad_alias = facts_ok;
         bad_alias.set(.out, fakeFacts(&.{ 1, 16, 8, 256 }, .bfloat16, 1));
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&DENSE_SDPA_TREE_D256_CONTRACT, .metal, &bad_alias, sc_ok));
+    }
+
+    // 19. Q6_G64_TO_Q2_G64_CONTRACT: valid mint + refusal on bad K, mismatched cols, dtype, aliasing
+    {
+        const facts_ok: op_contract.Facts(Q6G64ToQ2G64Arg) = .init(.{
+            .w_q = fakeFacts(&.{ 1024, 384 }, .uint32, 1),
+            .scales = fakeFacts(&.{ 1024, 32 }, .bfloat16, 2),
+            .biases = fakeFacts(&.{ 1024, 32 }, .bfloat16, 3),
+            .wq_q2 = fakeFacts(&.{ 1024, 512 }, .uint8, 4),
+            .ws_q2 = fakeFacts(&.{ 1024, 32 }, .float16, 5),
+            .wb_q2 = fakeFacts(&.{ 1024, 32 }, .float16, 6),
+        });
+        const v = try op_contract.validate(&Q6_G64_TO_Q2_G64_CONTRACT, .metal, &facts_ok, {});
+        try op_contract.checkBind(v.ticket(), op_contract.pipelineKernelId(fusion_gen.qwen4_q6_g64_to_q2_g64_metal_fn));
+
+        // K = 128 (< 256) refused
+        var bad_k = facts_ok;
+        bad_k.set(.w_q, fakeFacts(&.{ 1024, 24 }, .uint32, 1));
+        bad_k.set(.scales, fakeFacts(&.{ 1024, 2 }, .bfloat16, 2));
+        bad_k.set(.biases, fakeFacts(&.{ 1024, 2 }, .bfloat16, 3));
+        bad_k.set(.wq_q2, fakeFacts(&.{ 1024, 32 }, .uint8, 4));
+        bad_k.set(.ws_q2, fakeFacts(&.{ 1024, 2 }, .float16, 5));
+        bad_k.set(.wb_q2, fakeFacts(&.{ 1024, 2 }, .float16, 6));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&Q6_G64_TO_Q2_G64_CONTRACT, .metal, &bad_k, {}));
+
+        // Output aliasing input refused
+        var bad_alias = facts_ok;
+        bad_alias.set(.wq_q2, fakeFacts(&.{ 1024, 512 }, .uint8, 1));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&Q6_G64_TO_Q2_G64_CONTRACT, .metal, &bad_alias, {}));
+    }
+
+    // 20. Q2_TOP32_RERANK_Q6_G64_CONTRACT: valid mint + refusal on num_tgs < 8, m > 16, bad dtype, aliasing
+    {
+        const facts_ok: op_contract.Facts(Q2Top32RerankQ6G64Arg) = .init(.{
+            .x_bf16 = fakeFacts(&.{ 1, 2048 }, .bfloat16, 1),
+            .w_q = fakeFacts(&.{ 1024, 384 }, .uint32, 2),
+            .scales = fakeFacts(&.{ 1024, 32 }, .bfloat16, 3),
+            .biases = fakeFacts(&.{ 1024, 32 }, .bfloat16, 4),
+            .out_v = fakeFacts(&.{ 1, 8, 4 }, .float32, 5),
+            .out_i = fakeFacts(&.{ 1, 8, 4 }, .int32, 6),
+            .top_ids = fakeFacts(&.{1}, .int32, 7),
+            .nonfinite_flag = fakeFacts(&.{1}, .uint32, 8),
+        });
+        const v = try op_contract.validate(&Q2_TOP32_RERANK_Q6_G64_CONTRACT, .metal, &facts_ok, {});
+        try op_contract.checkBind(v.ticket(), op_contract.pipelineKernelId(fusion_gen.qwen4_q2_top32_rerank_q6_g64_metal_fn));
+
+        var bad_tgs = facts_ok;
+        bad_tgs.set(.out_v, fakeFacts(&.{ 1, 7, 4 }, .float32, 5));
+        bad_tgs.set(.out_i, fakeFacts(&.{ 1, 7, 4 }, .int32, 6));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&Q2_TOP32_RERANK_Q6_G64_CONTRACT, .metal, &bad_tgs, {}));
+
+        var bad_alias = facts_ok;
+        bad_alias.set(.top_ids, fakeFacts(&.{1}, .int32, 6));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&Q2_TOP32_RERANK_Q6_G64_CONTRACT, .metal, &bad_alias, {}));
+    }
+
+    // 21. MTP_OQ4E_PREP_QK_CONTRACT: valid decoupled rope_pos/kv_write_pos + refusal on OOB write_pos, bad eps, aliasing
+    {
+        const facts_ok: op_contract.Facts(MtpOq4ePrepQkArg) = .init(.{
+            .q_proj = fakeFacts(&.{ 1, 8192 }, .bfloat16, 1),
+            .k_proj = fakeFacts(&.{ 1, 512 }, .bfloat16, 2),
+            .v_proj = fakeFacts(&.{ 1, 512 }, .bfloat16, 3),
+            .q_scale = fakeFacts(&.{256}, .float32, 4),
+            .k_scale = fakeFacts(&.{256}, .float32, 5),
+            .inv_freq = fakeFacts(&.{32}, .float32, 6),
+            .queries = fakeFacts(&.{ 1, 16, 1, 256 }, .bfloat16, 7),
+            .kv_k_cache = fakeFacts(&.{ 1, 2, 64, 256 }, .bfloat16, 8),
+            .kv_v_cache = fakeFacts(&.{ 1, 2, 64, 256 }, .bfloat16, 9),
+            .gate_sig = fakeFacts(&.{ 1, 4096 }, .bfloat16, 10),
+        });
+        const v = try op_contract.validate(&MTP_OQ4E_PREP_QK_CONTRACT, .metal, &facts_ok, .{ .rope_pos = 100, .kv_write_pos = 63, .eps = 1e-6 });
+        try op_contract.checkBind(v.ticket(), op_contract.pipelineKernelId(fusion_gen.qwen4_mtp_oq4e_prep_qk_bf16_metal_fn));
+
+        // kv_write_pos + rows > kv_max_seq refused fail-closed
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&MTP_OQ4E_PREP_QK_CONTRACT, .metal, &facts_ok, .{ .rope_pos = 100, .kv_write_pos = 64, .eps = 1e-6 }));
+        // Non-positive or NaN eps refused
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&MTP_OQ4E_PREP_QK_CONTRACT, .metal, &facts_ok, .{ .rope_pos = 100, .kv_write_pos = 0, .eps = 0.0 }));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&MTP_OQ4E_PREP_QK_CONTRACT, .metal, &facts_ok, .{ .rope_pos = 100, .kv_write_pos = 0, .eps = std.math.nan(f32) }));
+        // Aliasing kv_k_cache == kv_v_cache refused
+        var bad_alias = facts_ok;
+        bad_alias.set(.kv_v_cache, fakeFacts(&.{ 1, 2, 64, 256 }, .bfloat16, 8));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&MTP_OQ4E_PREP_QK_CONTRACT, .metal, &bad_alias, .{ .rope_pos = 100, .kv_write_pos = 0, .eps = 1e-6 }));
+    }
+
+    // 22. CAST_BF16_TO_F16_CONTRACT: valid mint + shape mismatch + aliasing refusal
+    {
+        const facts_ok: op_contract.Facts(CastBf16ToF16Arg) = .init(.{
+            .x_bf16 = fakeFacts(&.{ 1, 2048 }, .bfloat16, 1),
+            .x_f16 = fakeFacts(&.{ 1, 2048 }, .float16, 2),
+        });
+        const v = try op_contract.validate(&CAST_BF16_TO_F16_CONTRACT, .metal, &facts_ok, {});
+        try op_contract.checkBind(v.ticket(), op_contract.pipelineKernelId(fusion_gen.qwen4_cast_bf16_to_f16_metal_fn));
+
+        var bad_shape = facts_ok;
+        bad_shape.set(.x_f16, fakeFacts(&.{ 1, 1024 }, .float16, 2));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&CAST_BF16_TO_F16_CONTRACT, .metal, &bad_shape, {}));
+
+        var bad_alias = facts_ok;
+        bad_alias.set(.x_f16, fakeFacts(&.{ 1, 2048 }, .float16, 1));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&CAST_BF16_TO_F16_CONTRACT, .metal, &bad_alias, {}));
     }
 }
