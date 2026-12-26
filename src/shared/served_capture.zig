@@ -916,6 +916,21 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .nonfinite_flag = am_nf,
             .k_req = 20,
         });
+        // Also capture the dedicated minimal-SMEM k_req == 1 TopK pair (`_stage1_k1`, `_stage2_k1`)
+        // so plain greedy decode executes with `rt_jit == 0` (#70).
+        const tk1_pv = try pf_arena.allocTensor(&.{ 1, 64 }, .float32);
+        const tk1_pi = try pf_arena.allocTensor(&.{ 1, 64 }, .int32);
+        const tk1_ov = try pf_arena.allocTensor(&.{ 1, 1 }, .float32);
+        const tk1_oi = try pf_arena.allocTensor(&.{ 1, 1 }, .int32);
+        _ = try qwen4_model.dispatch.encodeTopKFiniteF32(ctx.dev, &ctx.pipelines, &enc, .{
+            .logits = am_logits,
+            .part_val = tk1_pv,
+            .part_idx = tk1_pi,
+            .out_val = tk1_ov,
+            .out_idx = tk1_oi,
+            .nonfinite_flag = am_nf,
+            .k_req = 1,
+        });
         // Capture all 3 `encodePleGatherDevice` (`PleDeviceIdsHashLoader`) variants + `embedTakeTile`
         // for 1-CB chained draft -> verify (`rt_jit == 0` across every PLE format & route).
         const ple_tbl = try pf_arena.allocTensor(&.{ 16, 512 }, .uint64);
@@ -1543,6 +1558,18 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 .width = 2048,
             }) catch |err| {
                 std.debug.print("served_capture: encodeRowGatherBf16 failed: {s}\n", .{@errorName(err)});
+                return err;
+            };
+            const rgf_dst = try sc_arena.allocTensor(&.{ 2, 64 }, .float32);
+            const rgf_src = try sc_arena.allocTensor(&.{ 8, 64 }, .float32);
+            _ = qwen4_model.dispatch.encodeRowGatherF32(ctx.dev, &ctx.pipelines, &c_enc, .{
+                .src = rgf_src,
+                .row_idx = path_t,
+                .dst = rgf_dst,
+                .n_rows = 2,
+                .width = 64,
+            }) catch |err| {
+                std.debug.print("served_capture: encodeRowGatherF32 failed: {s}\n", .{@errorName(err)});
                 return err;
             };
             const qsa_prep_in = try sc_arena.allocTensor(&.{ 8, 128 }, .bfloat16);

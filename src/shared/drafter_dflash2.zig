@@ -1485,7 +1485,11 @@ pub fn encodeDraftHiddenWithQ4Mode(
         try pcache.getOrCompileBundle(dev, try turbonax_dflash2.dynConvBundleFor(0, q_len))
     else
         null;
-    const conv_s1_pso = if (cfg.conv_kernel_size > 0)
+    const can_fuse_dynconv_rmsnorm = cfg.hidden_size <= 4096 and
+        cfg.conv_kernel_size > 0 and
+        cfg.conv_group_size > 0 and
+        (cfg.hidden_size % cfg.conv_group_size) == 0;
+    const conv_s1_pso = if (cfg.conv_kernel_size > 0 and !can_fuse_dynconv_rmsnorm)
         try pcache.getOrCompileBundle(dev, try turbonax_dflash2.dynConvBundleFor(1, q_len))
     else
         null;
@@ -1494,11 +1498,17 @@ pub fn encodeDraftHiddenWithQ4Mode(
     enc.memoryBarrierBuffers();
 
     // 2. Run 5 DFlash2 sliding-window GQA + DynConv + SwiGLU layers.
-    for (w.layers, 0..) |lw, li| {
-        // 2a. Pre-attention RMSNorm + optional DynConv stage 0
-        try qs.ops.rmsNorm(dev, pcache, enc, x_cur, lw.input_layernorm, normed, cfg.rms_norm_eps, .mlx);
+    // Prime `normed` with layer 0 `input_layernorm`; subsequent stage-1 DynConvs fuse
+    // residual add + the next RMSNorm (`Dflash2DynConvRmsNormCore`, -10 dispatches / -10 barriers).
+    if (w.layers.len > 0) {
+        try qs.ops.rmsNorm(dev, pcache, enc, x_cur, w.layers[0].input_layernorm, normed, cfg.rms_norm_eps, .mlx);
         enc.memoryBarrierBuffers();
-
+    } else {
+        try qs.ops.rmsNorm(dev, pcache, enc, x_cur, w.norm, normed, cfg.rms_norm_eps, .mlx);
+        enc.memoryBarrierBuffers();
+    }
+    for (w.layers, 0..) |lw, li| {
+        // 2a. `normed` already holds `rmsNorm(x_cur, lw.input_layernorm)` + optional DynConv stage 0
         var attn_in = normed;
         if (lw.attention_conv) |ac| {
             var ac_cache: linear_dispatch.ActCache = .{};
@@ -1584,25 +1594,50 @@ pub fn encodeDraftHiddenWithQ4Mode(
         try linear_dispatch.encodeLinear(dev, pcache, enc, attn_out, lw.o_proj, o_out, &o_cache, lin_sc_h);
         enc.memoryBarrierBuffers();
         if (lw.attention_conv) |ac| {
-            try turbonax_dflash2.encodeDynConvWithPso(
-                enc,
-                conv_s1_pso.?,
-                .{ .l_len = q_len, .lb_len = q_len, .stage = 1 },
-                o_out,
-                dyn_flat.?,
-                ac.base_kernel,
-                x_cur,
-                x_nxt,
-            );
+            if (can_fuse_dynconv_rmsnorm) {
+                _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNorm(dev, pcache, enc, .{
+                    .x_in = o_out,
+                    .base_w = ac.base_kernel,
+                    .dyn_flat = dyn_flat.?,
+                    .res = x_cur,
+                    .norm_w = lw.post_attention_layernorm,
+                    .res_out = x_nxt,
+                    .norm_out = normed,
+                }, .{
+                    .b_dim = 1,
+                    .lb_dim = q_len,
+                    .h_dim = cfg.hidden_size,
+                    .ks_dim = cfg.conv_kernel_size,
+                    .gs_dim = cfg.conv_group_size,
+                    .eps = cfg.rms_norm_eps,
+                });
+                enc.memoryBarrierBuffers();
+                std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
+            } else {
+                try turbonax_dflash2.encodeDynConvWithPso(
+                    enc,
+                    conv_s1_pso.?,
+                    .{ .l_len = q_len, .lb_len = q_len, .stage = 1 },
+                    o_out,
+                    dyn_flat.?,
+                    ac.base_kernel,
+                    x_cur,
+                    x_nxt,
+                );
+                enc.memoryBarrierBuffers();
+                std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
+                try qs.ops.rmsNorm(dev, pcache, enc, x_cur, lw.post_attention_layernorm, normed, cfg.rms_norm_eps, .mlx);
+                enc.memoryBarrierBuffers();
+            }
         } else {
             try qs.ops.elemwiseBf16(dev, pcache, enc, x_cur, o_out, x_nxt, .add);
+            enc.memoryBarrierBuffers();
+            std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
+            try qs.ops.rmsNorm(dev, pcache, enc, x_cur, lw.post_attention_layernorm, normed, cfg.rms_norm_eps, .mlx);
+            enc.memoryBarrierBuffers();
         }
-        enc.memoryBarrierBuffers();
-        std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
 
-        // 2d. Post-attention RMSNorm + optional MLP DynConv stage 0
-        try qs.ops.rmsNorm(dev, pcache, enc, x_cur, lw.post_attention_layernorm, normed, cfg.rms_norm_eps, .mlx);
-        enc.memoryBarrierBuffers();
+        // 2d. `normed` already holds `rmsNorm(x_cur, lw.post_attention_layernorm)` + optional MLP DynConv stage 0
 
         var mlp_in = normed;
         if (lw.mlp_conv) |mc| {
@@ -1632,28 +1667,53 @@ pub fn encodeDraftHiddenWithQ4Mode(
         var dn_cache: linear_dispatch.ActCache = .{};
         try linear_dispatch.encodeLinear(dev, pcache, enc, act_buf, lw.mlp_down, o_out, &dn_cache, lin_sc_i);
         enc.memoryBarrierBuffers();
+        const next_norm_w = if (li + 1 < w.layers.len) w.layers[li + 1].input_layernorm else w.norm;
         if (lw.mlp_conv) |mc| {
-            try turbonax_dflash2.encodeDynConvWithPso(
-                enc,
-                conv_s1_pso.?,
-                .{ .l_len = q_len, .lb_len = q_len, .stage = 1 },
-                o_out,
-                dyn_flat.?,
-                mc.base_kernel,
-                x_cur,
-                x_nxt,
-            );
+            if (can_fuse_dynconv_rmsnorm) {
+                _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNorm(dev, pcache, enc, .{
+                    .x_in = o_out,
+                    .base_w = mc.base_kernel,
+                    .dyn_flat = dyn_flat.?,
+                    .res = x_cur,
+                    .norm_w = next_norm_w,
+                    .res_out = x_nxt,
+                    .norm_out = normed,
+                }, .{
+                    .b_dim = 1,
+                    .lb_dim = q_len,
+                    .h_dim = cfg.hidden_size,
+                    .ks_dim = cfg.conv_kernel_size,
+                    .gs_dim = cfg.conv_group_size,
+                    .eps = cfg.rms_norm_eps,
+                });
+                enc.memoryBarrierBuffers();
+                std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
+            } else {
+                try turbonax_dflash2.encodeDynConvWithPso(
+                    enc,
+                    conv_s1_pso.?,
+                    .{ .l_len = q_len, .lb_len = q_len, .stage = 1 },
+                    o_out,
+                    dyn_flat.?,
+                    mc.base_kernel,
+                    x_cur,
+                    x_nxt,
+                );
+                enc.memoryBarrierBuffers();
+                std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
+                try qs.ops.rmsNorm(dev, pcache, enc, x_cur, next_norm_w, normed, cfg.rms_norm_eps, .mlx);
+                enc.memoryBarrierBuffers();
+            }
         } else {
             try qs.ops.elemwiseBf16(dev, pcache, enc, x_cur, o_out, x_nxt, .add);
+            enc.memoryBarrierBuffers();
+            std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
+            try qs.ops.rmsNorm(dev, pcache, enc, x_cur, next_norm_w, normed, cfg.rms_norm_eps, .mlx);
+            enc.memoryBarrierBuffers();
         }
-        enc.memoryBarrierBuffers();
-        std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
     }
 
-    // 3. Final RMSNorm -> slice rows `1..q_len` (`[q_len - 1, 2048]`).
-    try qs.ops.rmsNorm(dev, pcache, enc, x_cur, w.norm, normed, cfg.rms_norm_eps, .mlx);
-    enc.memoryBarrierBuffers();
-
+    // 3. `normed` already holds final `rmsNorm(x_cur, w.norm)` -> slice rows `1..q_len`.
     return viewAs(try normed.advanceBytes(@as(usize, cfg.hidden_size) * 2), &.{ n_draft_i32, h }, .bfloat16);
 }
 
@@ -1872,7 +1932,6 @@ pub fn encodeDraftSelectorHead(
         anchor_1d,
         probs_1d,
     );
-    enc.memoryBarrierBuffers();
 }
 
 pub fn encodeDraftSelector(

@@ -1028,6 +1028,7 @@ pub const ARGMAX_FINITE_F32_STAGE2_CONTRACT: op_contract.OpContract(ArgmaxStage2
     .dims = validateArgmaxStage2Dims,
 };
 
+pub const TopKRoute = enum(u8) { k1, general };
 pub const TopKStage1Arg = enum(u8) { logits, mask, part_val, part_idx, nonfinite_flag };
 pub const TopKStage1Scalars = struct { k_req: u32 };
 pub const TopKStage1Dims = struct { m_rows: u32, vocab: u32 };
@@ -1053,16 +1054,19 @@ fn validateTopKStage1Dims(
     };
 }
 
-pub const TOPK_FINITE_F32_STAGE1_CONTRACT: op_contract.OpContract(TopKStage1Arg, MetalRoute, TopKStage1Scalars, TopKStage1Dims) = .{
+pub const TOPK_FINITE_F32_STAGE1_CONTRACT: op_contract.OpContract(TopKStage1Arg, TopKRoute, TopKStage1Scalars, TopKStage1Dims) = .{
     .args = .init(.{
-        .logits = roArg(MetalRoute, Rank.exact(2), DT_F32, .exact),
-        .mask = optRoArg(MetalRoute, Rank.range(1, 2), DT_MASK, .at_least),
-        .part_val = woArg(MetalRoute, Rank.range(1, 2), DT_F32, .at_least),
-        .part_idx = woArg(MetalRoute, Rank.range(1, 2), DT_I32, .at_least),
-        .nonfinite_flag = rwArg(MetalRoute, Rank.range(1, 2), DT_U32, .at_least),
+        .logits = roArg(TopKRoute, Rank.exact(2), DT_F32, .exact),
+        .mask = optRoArg(TopKRoute, Rank.range(1, 2), DT_MASK, .at_least),
+        .part_val = woArg(TopKRoute, Rank.range(1, 2), DT_F32, .at_least),
+        .part_idx = woArg(TopKRoute, Rank.range(1, 2), DT_I32, .at_least),
+        .nonfinite_flag = rwArg(TopKRoute, Rank.range(1, 2), DT_U32, .at_least),
     }),
-    .kernels = .init(.{ .metal = &.{fusion_gen.qwen4_topk_finite_f32_stage1_metal_fn} }),
-    .index = indexU32(MetalRoute),
+    .kernels = .init(.{
+        .k1 = &.{fusion_gen.qwen4_topk_finite_f32_stage1_k1_metal_fn},
+        .general = &.{fusion_gen.qwen4_topk_finite_f32_stage1_metal_fn},
+    }),
+    .index = indexU32(TopKRoute),
     .dims = validateTopKStage1Dims,
 };
 
@@ -1087,15 +1091,18 @@ fn validateTopKStage2Dims(
     };
 }
 
-pub const TOPK_FINITE_F32_STAGE2_CONTRACT: op_contract.OpContract(TopKStage2Arg, MetalRoute, TopKStage2Scalars, void) = .{
+pub const TOPK_FINITE_F32_STAGE2_CONTRACT: op_contract.OpContract(TopKStage2Arg, TopKRoute, TopKStage2Scalars, void) = .{
     .args = .init(.{
-        .part_val = roArg(MetalRoute, Rank.range(1, 2), DT_F32, .at_least),
-        .part_idx = roArg(MetalRoute, Rank.range(1, 2), DT_I32, .at_least),
-        .out_val = woArg(MetalRoute, Rank.range(1, 2), DT_F32, .at_least),
-        .out_idx = woArg(MetalRoute, Rank.range(1, 2), DT_I32, .at_least),
+        .part_val = roArg(TopKRoute, Rank.range(1, 2), DT_F32, .at_least),
+        .part_idx = roArg(TopKRoute, Rank.range(1, 2), DT_I32, .at_least),
+        .out_val = woArg(TopKRoute, Rank.range(1, 2), DT_F32, .at_least),
+        .out_idx = woArg(TopKRoute, Rank.range(1, 2), DT_I32, .at_least),
     }),
-    .kernels = .init(.{ .metal = &.{fusion_gen.qwen4_topk_finite_f32_stage2_metal_fn} }),
-    .index = indexU32(MetalRoute),
+    .kernels = .init(.{
+        .k1 = &.{fusion_gen.qwen4_topk_finite_f32_stage2_k1_metal_fn},
+        .general = &.{fusion_gen.qwen4_topk_finite_f32_stage2_metal_fn},
+    }),
+    .index = indexU32(TopKRoute),
     .dims = validateTopKStage2Dims,
 };
 
@@ -1295,6 +1302,17 @@ pub const ROW_GATHER_BF16_CONTRACT: op_contract.OpContract(RowGatherBf16Arg, Met
         .dst = woArg(MetalRoute, Rank.range(1, 4), DT_BF16, .at_least),
     }),
     .kernels = .init(.{ .metal = &.{fusion_gen.qwen4_row_gather_bf16_metal_fn} }),
+    .index = indexU32(MetalRoute),
+    .dims = validateRowGatherBf16Dims,
+};
+
+pub const ROW_GATHER_F32_CONTRACT: op_contract.OpContract(RowGatherBf16Arg, MetalRoute, RowGatherBf16Scalars, void) = .{
+    .args = .init(.{
+        .src = roArg(MetalRoute, Rank.range(1, 4), DT_F32, .at_least),
+        .row_idx = roArg(MetalRoute, Rank.range(1, 2), DT_I32, .at_least),
+        .dst = woArg(MetalRoute, Rank.range(1, 4), DT_F32, .at_least),
+    }),
+    .kernels = .init(.{ .metal = &.{fusion_gen.qwen4_row_gather_f32_metal_fn} }),
     .index = indexU32(MetalRoute),
     .dims = validateRowGatherBf16Dims,
 };
@@ -1602,13 +1620,14 @@ test "qwen4_model contracts: every graph in graphs.GRAPHS is declared by a contr
         addContract(&ids, &n, HINT8_MOE_DECODE_S2_CONTRACT);
         addContract(&ids, &n, PLE_TREE_CONV_ADD_CONTRACT);
         addContract(&ids, &n, ROW_GATHER_BF16_CONTRACT);
+        addContract(&ids, &n, ROW_GATHER_F32_CONTRACT);
         addContract(&ids, &n, KV_PATH_GATHER_APPEND_CONTRACT);
         addContract(&ids, &n, QSA_POOL_K_PREP_CONTRACT);
         const final_ids = ids;
         break :blk final_ids[0..n].*;
     };
 
-    try std.testing.expectEqual(@as(usize, 41), graphs.GRAPHS.len);
+    try std.testing.expectEqual(@as(usize, 44), graphs.GRAPHS.len);
     for (graphs.GRAPHS) |g| {
         const graph_id = g.graph.single.map.id;
         const fn_name = try std.fmt.allocPrintSentinel(std.testing.allocator, "qs_fus__{s}", .{graph_id}, 0);
@@ -1896,8 +1915,10 @@ test "qwen4_model contracts: refusal coverage for all 28 contracts, bounds, alig
             .part_idx = fakeFacts(&.{ 2, 64 * 64 }, .int32, 3),
             .nonfinite_flag = fakeFacts(&.{1}, .uint32, 4),
         });
-        _ = try op_contract.validate(&TOPK_FINITE_F32_STAGE1_CONTRACT, .metal, &tk1_ok, .{ .k_req = 64 });
-        try std.testing.expectError(error.InvalidShape, op_contract.validate(&TOPK_FINITE_F32_STAGE1_CONTRACT, .metal, &tk1_ok, .{ .k_req = 65 }));
+        _ = try op_contract.validate(&TOPK_FINITE_F32_STAGE1_CONTRACT, .k1, &tk1_ok, .{ .k_req = 1 });
+        _ = try op_contract.validate(&TOPK_FINITE_F32_STAGE1_CONTRACT, .general, &tk1_ok, .{ .k_req = 64 });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&TOPK_FINITE_F32_STAGE1_CONTRACT, .k1, &tk1_ok, .{ .k_req = 0 }));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&TOPK_FINITE_F32_STAGE1_CONTRACT, .general, &tk1_ok, .{ .k_req = 65 }));
 
         const tk2_ok: op_contract.Facts(TopKStage2Arg) = .init(.{
             .part_val = fakeFacts(&.{ 2, 64 * 64 }, .float32, 1),
@@ -1905,8 +1926,10 @@ test "qwen4_model contracts: refusal coverage for all 28 contracts, bounds, alig
             .out_val = fakeFacts(&.{ 2, 64 }, .float32, 3),
             .out_idx = fakeFacts(&.{ 2, 64 }, .int32, 4),
         });
-        _ = try op_contract.validate(&TOPK_FINITE_F32_STAGE2_CONTRACT, .metal, &tk2_ok, .{ .m_rows = 2, .k_req = 64 });
-        try std.testing.expectError(error.InvalidShape, op_contract.validate(&TOPK_FINITE_F32_STAGE2_CONTRACT, .metal, &tk2_ok, .{ .m_rows = 2, .k_req = 65 }));
+        _ = try op_contract.validate(&TOPK_FINITE_F32_STAGE2_CONTRACT, .k1, &tk2_ok, .{ .m_rows = 2, .k_req = 1 });
+        _ = try op_contract.validate(&TOPK_FINITE_F32_STAGE2_CONTRACT, .general, &tk2_ok, .{ .m_rows = 2, .k_req = 64 });
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&TOPK_FINITE_F32_STAGE2_CONTRACT, .k1, &tk2_ok, .{ .m_rows = 2, .k_req = 0 }));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&TOPK_FINITE_F32_STAGE2_CONTRACT, .general, &tk2_ok, .{ .m_rows = 2, .k_req = 65 }));
     }
 
     // 14. HINT8_MOE_DECODE_S1 & S2: 16-byte alignment checks refused
@@ -1967,7 +1990,7 @@ test "qwen4_model contracts: refusal coverage for all 28 contracts, bounds, alig
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&PLE_TREE_CONV_ADD_CONTRACT, .metal, &facts_ok, .{ .w_nodes = 4, .ch = 64, .k_size = 9 }));
     }
 
-    // 16. ROW_GATHER_BF16_CONTRACT & KV_PATH_GATHER_APPEND_CONTRACT: undersized dst / ctx overflow refused
+    // 16. ROW_GATHER_BF16_CONTRACT, ROW_GATHER_F32_CONTRACT & KV_PATH_GATHER_APPEND_CONTRACT: dtype / undersized dst / aliasing / ctx overflow refused
     {
         const rg_ok: op_contract.Facts(RowGatherBf16Arg) = .init(.{
             .src = fakeFacts(&.{ 8, 64 }, .bfloat16, 1),
@@ -1978,6 +2001,22 @@ test "qwen4_model contracts: refusal coverage for all 28 contracts, bounds, alig
         var rg_small = rg_ok;
         rg_small.set(.dst, fakeFacts(&.{ 3, 64 }, .bfloat16, 3));
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&ROW_GATHER_BF16_CONTRACT, .metal, &rg_small, .{ .n_rows = 4, .width = 64 }));
+
+        const rgf_ok: op_contract.Facts(RowGatherBf16Arg) = .init(.{
+            .src = fakeFacts(&.{ 8, 64 }, .float32, 1),
+            .row_idx = fakeFacts(&.{4}, .int32, 2),
+            .dst = fakeFacts(&.{ 4, 64 }, .float32, 3),
+        });
+        _ = try op_contract.validate(&ROW_GATHER_F32_CONTRACT, .metal, &rgf_ok, .{ .n_rows = 4, .width = 64 });
+        var rgf_bad_dt = rgf_ok;
+        rgf_bad_dt.set(.src, fakeFacts(&.{ 8, 64 }, .bfloat16, 1));
+        try std.testing.expectError(error.InvalidDType, op_contract.validate(&ROW_GATHER_F32_CONTRACT, .metal, &rgf_bad_dt, .{ .n_rows = 4, .width = 64 }));
+        var rgf_small = rgf_ok;
+        rgf_small.set(.dst, fakeFacts(&.{ 3, 64 }, .float32, 3));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&ROW_GATHER_F32_CONTRACT, .metal, &rgf_small, .{ .n_rows = 4, .width = 64 }));
+        var rgf_alias = rgf_ok;
+        rgf_alias.set(.dst, fakeFacts(&.{ 4, 64 }, .float32, 1));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&ROW_GATHER_F32_CONTRACT, .metal, &rgf_alias, .{ .n_rows = 4, .width = 64 }));
 
         const kv_ok: op_contract.Facts(KvPathGatherAppendArg) = .init(.{
             .cand_k = fakeFacts(&.{ 2, 8, 64 }, .bfloat16, 1),

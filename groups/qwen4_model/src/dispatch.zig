@@ -142,6 +142,13 @@ pub fn verifyPleParamsMatch(
     }
 }
 
+fn pleRowsPerSg(total_rows: u32) u32 {
+    if (total_rows >= 4096) return 32;
+    if (total_rows >= 512) return 8;
+    if (total_rows >= 64) return 4;
+    return 1;
+}
+
 fn encodePleHostGraph(
     comptime g: fusion.tree.Graph,
     comptime bundle: qs.KernelBundle,
@@ -168,7 +175,8 @@ fn encodePleHostGraph(
     const pso = try cache.getOrCompileBundle(dev, bundle);
     if (pso.max_tg_threads < 128) return error.OccupancyFloorViolated;
     const root = g.single;
-    const grid = [3]u32{ ceilDiv(val.dims.total_rows, 4), 1, 1 };
+    const total_sgs = ceilDiv(val.dims.total_rows, pleRowsPerSg(val.dims.total_rows));
+    const grid = [3]u32{ ceilDiv(total_sgs, 4), 1, 1 };
     const tg = [3]u32{ 128, 1, 1 };
     const ticket = val.ticket();
     try enc.bindPipeline(ticket, pso);
@@ -208,7 +216,8 @@ fn encodePleDeviceGraph(
     const pso = try cache.getOrCompileBundle(dev, bundle);
     if (pso.max_tg_threads < 128) return error.OccupancyFloorViolated;
     const root = g.single;
-    const grid = [3]u32{ ceilDiv(val.dims.total_rows, 4), 1, 1 };
+    const total_sgs = ceilDiv(val.dims.total_rows, pleRowsPerSg(val.dims.total_rows));
+    const grid = [3]u32{ ceilDiv(total_sgs, 4), 1, 1 };
     const tg = [3]u32{ 128, 1, 1 };
     const ticket = val.ticket();
     try enc.bindPipeline(ticket, pso);
@@ -1503,7 +1512,13 @@ pub const TopKFiniteF32Spec = struct {
     suppress_mask: ?qs.Tensor = null,
 };
 
-pub fn encodeTopKFiniteF32(
+fn encodeTopKFiniteF32Route(
+    comptime tk_route: contracts.TopKRoute,
+    comptime g1: fusion.tree.Graph,
+    comptime b1: qs.KernelBundle,
+    comptime g2: fusion.tree.Graph,
+    comptime b2: qs.KernelBundle,
+    comptime s2_tg_threads: u32,
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
@@ -1516,24 +1531,20 @@ pub fn encodeTopKFiniteF32(
         .part_idx = spec.part_idx.facts(),
         .nonfinite_flag = spec.nonfinite_flag.facts(),
     });
-    const val1 = try op_contract.validate(&contracts.TOPK_FINITE_F32_STAGE1_CONTRACT, .metal, &facts1, .{ .k_req = spec.k_req });
+    const val1 = try op_contract.validate(&contracts.TOPK_FINITE_F32_STAGE1_CONTRACT, tk_route, &facts1, .{ .k_req = spec.k_req });
     const facts2: op_contract.Facts(contracts.TopKStage2Arg) = .init(.{
         .part_val = spec.part_val.facts(),
         .part_idx = spec.part_idx.facts(),
         .out_val = spec.out_val.facts(),
         .out_idx = spec.out_idx.facts(),
     });
-    const val2 = try op_contract.validate(&contracts.TOPK_FINITE_F32_STAGE2_CONTRACT, .metal, &facts2, .{
+    const val2 = try op_contract.validate(&contracts.TOPK_FINITE_F32_STAGE2_CONTRACT, tk_route, &facts2, .{
         .m_rows = val1.dims.m_rows,
         .k_req = spec.k_req,
     });
 
-    const root1 = graphs.graph_qwen4_topk_finite_f32_stage1.single;
-    const pso1 = try cache.getOrCompileBundle(dev, .{
-        .fn_name_z = fusion_gen.qwen4_topk_finite_f32_stage1_metal_fn,
-        .msl_source = fusion_gen.qwen4_topk_finite_f32_stage1_metal_msl,
-        .math_mode = fusion_gen.qwen4_topk_finite_f32_stage1_metal_math_mode,
-    });
+    const root1 = g1.single;
+    const pso1 = try cache.getOrCompileBundle(dev, b1);
     if (pso1.max_tg_threads < 256) return error.OccupancyFloorViolated;
     const p1: graphs.TopKFiniteF32Stage1Params = .{
         .m_rows = val1.dims.m_rows,
@@ -1555,19 +1566,15 @@ pub fn encodeTopKFiniteF32(
 
     enc.memoryBarrierBuffers();
 
-    const root2 = graphs.graph_qwen4_topk_finite_f32_stage2.single;
-    const pso2 = try cache.getOrCompileBundle(dev, .{
-        .fn_name_z = fusion_gen.qwen4_topk_finite_f32_stage2_metal_fn,
-        .msl_source = fusion_gen.qwen4_topk_finite_f32_stage2_metal_msl,
-        .math_mode = fusion_gen.qwen4_topk_finite_f32_stage2_metal_math_mode,
-    });
-    if (pso2.max_tg_threads < 256) return error.OccupancyFloorViolated;
+    const root2 = g2.single;
+    const pso2 = try cache.getOrCompileBundle(dev, b2);
+    if (pso2.max_tg_threads < s2_tg_threads) return error.OccupancyFloorViolated;
     const p2: graphs.TopKFiniteF32Stage2Params = .{
         .m_rows = val1.dims.m_rows,
         .k_req = spec.k_req,
     };
     const grid2 = [3]u32{ val1.dims.m_rows, 1, 1 };
-    const tg2 = [3]u32{ 256, 1, 1 };
+    const tg2 = [3]u32{ s2_tg_threads, 1, 1 };
     const ticket2 = val2.ticket();
     try enc.bindPipeline(ticket2, pso2);
     try enc.setTensorReadOnly(spec.part_val, comptime bufSlot(root2, "part_val"));
@@ -1578,6 +1585,56 @@ pub fn encodeTopKFiniteF32(
     try dispatchWithHook(enc, ticket2, root2.map.id, grid2, tg2);
 
     return .{ .grid = grid2, .tg = tg2, .max_tg_threads = @min(pso1.max_tg_threads, pso2.max_tg_threads) };
+}
+
+pub fn encodeTopKFiniteF32(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: TopKFiniteF32Spec,
+) DispatchError!DispatchResult {
+    if (spec.k_req == 1) {
+        return encodeTopKFiniteF32Route(
+            .k1,
+            graphs.graph_qwen4_topk_finite_f32_stage1_k1,
+            .{
+                .fn_name_z = fusion_gen.qwen4_topk_finite_f32_stage1_k1_metal_fn,
+                .msl_source = fusion_gen.qwen4_topk_finite_f32_stage1_k1_metal_msl,
+                .math_mode = fusion_gen.qwen4_topk_finite_f32_stage1_k1_metal_math_mode,
+            },
+            graphs.graph_qwen4_topk_finite_f32_stage2_k1,
+            .{
+                .fn_name_z = fusion_gen.qwen4_topk_finite_f32_stage2_k1_metal_fn,
+                .msl_source = fusion_gen.qwen4_topk_finite_f32_stage2_k1_metal_msl,
+                .math_mode = fusion_gen.qwen4_topk_finite_f32_stage2_k1_metal_math_mode,
+            },
+            64,
+            dev,
+            cache,
+            enc,
+            spec,
+        );
+    }
+    return encodeTopKFiniteF32Route(
+        .general,
+        graphs.graph_qwen4_topk_finite_f32_stage1,
+        .{
+            .fn_name_z = fusion_gen.qwen4_topk_finite_f32_stage1_metal_fn,
+            .msl_source = fusion_gen.qwen4_topk_finite_f32_stage1_metal_msl,
+            .math_mode = fusion_gen.qwen4_topk_finite_f32_stage1_metal_math_mode,
+        },
+        graphs.graph_qwen4_topk_finite_f32_stage2,
+        .{
+            .fn_name_z = fusion_gen.qwen4_topk_finite_f32_stage2_metal_fn,
+            .msl_source = fusion_gen.qwen4_topk_finite_f32_stage2_metal_msl,
+            .math_mode = fusion_gen.qwen4_topk_finite_f32_stage2_metal_math_mode,
+        },
+        512,
+        dev,
+        cache,
+        enc,
+        spec,
+    );
 }
 
 // ── 13. Small-M (M >= 1) HINT8 MoE Decode (Stage 1 & Stage 2 Weighted Sum + Shared) ──
@@ -1814,6 +1871,53 @@ pub fn encodeRowGatherBf16(
     try enc.setTensorReadOnly(args.row_idx, comptime bufSlot(root, "row_idx"));
     try enc.setTensor(args.dst, comptime bufSlot(root, "dst"));
     try enc.setValue(graphs.RowGatherBf16Params, &p, comptime paramsSlot(root));
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
+pub const RowGatherF32Args = struct {
+    src: qs.Tensor, // [*, width] f32
+    row_idx: qs.Tensor, // [n_rows] i32
+    dst: qs.Tensor, // [n_rows, width] f32
+    n_rows: u32,
+    width: u32,
+};
+
+pub fn encodeRowGatherF32(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    args: RowGatherF32Args,
+) DispatchError!DispatchResult {
+    const facts: op_contract.Facts(contracts.RowGatherBf16Arg) = .init(.{
+        .src = args.src.facts(),
+        .row_idx = args.row_idx.facts(),
+        .dst = args.dst.facts(),
+    });
+    const val = try op_contract.validate(&contracts.ROW_GATHER_F32_CONTRACT, .metal, &facts, .{
+        .n_rows = args.n_rows,
+        .width = args.width,
+    });
+    const root = graphs.graph_qwen4_row_gather_f32.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_row_gather_f32_metal_fn,
+        .msl_source = fusion_gen.qwen4_row_gather_f32_metal_msl,
+        .math_mode = fusion_gen.qwen4_row_gather_f32_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
+
+    const p: graphs.RowGatherF32Params = .{
+        .n_rows = args.n_rows,
+        .width = args.width,
+    };
+    const grid = [3]u32{ ceilDiv(args.width, 256), args.n_rows, 1 };
+    const tg = [3]u32{ 256, 1, 1 };
+    const ticket = val.ticket();
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(args.src, comptime bufSlot(root, "src"));
+    try enc.setTensorReadOnly(args.row_idx, comptime bufSlot(root, "row_idx"));
+    try enc.setTensor(args.dst, comptime bufSlot(root, "dst"));
+    try enc.setValue(graphs.RowGatherF32Params, &p, comptime paramsSlot(root));
     try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }

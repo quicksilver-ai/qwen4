@@ -788,6 +788,49 @@ pub fn build(b: *std.Build) void {
     gpu_step.dependOn(&run_issue31_fused_router.step);
     b.step("gpu-issue31-parity", "Run Issue #31 0-of-500 fused & softmax decode router GPU parity test").dependOn(&run_issue31_fused_router.step);
 
+    // Issue #70 core GPU parity test: fused Dflash2DynConvRmsNormCore vs unfused stage-1 DynConv + rmsNorm.
+    const issue70_test = b.addTest(.{
+        .name = "qwen4-gpu-issue70-decode-dflash2-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_issue70_decode_dflash2_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+                .{ .name = "qwen4_model", .module = qwen4_model_mod },
+                .{ .name = "turbonax_dflash2", .module = turbonax_dflash2_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_issue70 = b.addRunArtifact(issue70_test);
+    run_issue70.setCwd(b.path("."));
+    gpu_step.dependOn(&run_issue70.step);
+    b.step("gpu-issue70-parity", "Run Issue #70 DFlash2 DynConv+RMSNorm GPU parity test").dependOn(&run_issue70.step);
+    b.step("gpu-issue70-compile", "Compile-check Issue #70 DFlash2 DynConv+RMSNorm GPU parity test").dependOn(&b.addInstallArtifact(issue70_test, .{}).step);
+
+    // Issue #70 polish GPU parity test: TopKFiniteF32 (k1 + warp bitonic), PleGatherCore, and RowGatherF32.
+    const gpu_issue70_polish_test = b.addTest(.{
+        .name = "qwen4-gpu-issue70-polish-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_issue70_polish_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+                .{ .name = "qwen4_model", .module = qwen4_model_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_gpu_issue70_polish = b.addRunArtifact(gpu_issue70_polish_test);
+    run_gpu_issue70_polish.setCwd(b.path("."));
+    gpu_step.dependOn(&run_gpu_issue70_polish.step);
+    b.step("gpu-issue70-polish-parity", "Run live GPU 0-ULP parity tests for issue #70 KGDAG polish").dependOn(&run_gpu_issue70_polish.step);
+    b.step("gpu-issue70-polish-compile", "Compile-check issue #70 KGDAG polish GPU parity test binary").dependOn(&b.addInstallArtifact(gpu_issue70_polish_test, .{}).step);
+
     const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
     b.step("gpu-model-compile", "Build gpu-model-parity without running it").dependOn(&b.addInstallArtifact(gpu_parity_test, .{}).step);
     b.step("gpu-prefill-router-compile", "Build gpu-prefill-router-parity without running it").dependOn(&b.addInstallArtifact(prefill_router_test, .{}).step);
@@ -795,6 +838,8 @@ pub fn build(b: *std.Build) void {
     gpu_compile_step.dependOn(&b.addInstallArtifact(gpu_parity_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(prefill_router_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue31_fused_router_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(issue70_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(gpu_issue70_polish_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_decode_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_gdn_attn_lm_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(row_invariance_test, .{}).step);
