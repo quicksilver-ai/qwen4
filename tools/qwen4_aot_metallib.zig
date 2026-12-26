@@ -450,17 +450,14 @@ pub fn main(init: std.process.Init) !void {
     defer allocator.free(args);
 
     if (args.len < 2) {
-        std.debug.print("usage: qwen4-aot-metallib <out_dir> [--disable] [--fetch-pinned <path>]\n", .{});
+        std.debug.print("usage: qwen4-aot-metallib <out_dir> [--fetch-pinned <path>]\n", .{});
         return error.InvalidArguments;
     }
     const out_dir = args[1];
-    var disabled_flag = false;
     var fetch_pinned_opt: ?[]const u8 = null;
     var arg_i: usize = 2;
     while (arg_i < args.len) : (arg_i += 1) {
-        if (std.mem.eql(u8, args[arg_i], "--disable")) {
-            disabled_flag = true;
-        } else if (std.mem.eql(u8, args[arg_i], "--fetch-pinned")) {
+        if (std.mem.eql(u8, args[arg_i], "--fetch-pinned")) {
             if (arg_i + 1 >= args.len) return error.InvalidArguments;
             arg_i += 1;
             fetch_pinned_opt = args[arg_i];
@@ -469,11 +466,10 @@ pub fn main(init: std.process.Init) !void {
             return error.InvalidArguments;
         }
     }
-    const disabled = disabled_flag or (comptime builtin.os.tag != .macos);
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, out_dir);
 
-    if (disabled) {
+    if (comptime builtin.os.tag != .macos) {
         try writeStub(allocator, io, cwd, out_dir);
         return;
     }
