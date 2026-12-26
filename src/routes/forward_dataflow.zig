@@ -4986,7 +4986,7 @@ pub fn prepareForwardStepTreeWithCachedPle(
                     if (!std.mem.eql(u32, pre.prev_ctx[0..ctx_len], prev_ctx[0..ctx_len])) {
                         return error.PlePrefetchMismatch;
                     }
-                    @memcpy(ple_out_s[0..need_u16], pre.bf16[0..need_u16]);
+                    cached_ple_opt.?.ple_disk.copyReadAhead(ple_out_s[0..need_u16], pre.bf16[0..need_u16]);
                 } else {
                     const toks_s = ple_toks.hostSlice(u32).?;
                     try cached_ple_opt.?.ple_disk.gatherWindows(

@@ -2169,11 +2169,13 @@ pub const MetalExecutor = struct {
         const rt_delta = rt_after -| rt_before;
         const call_idx = self.step_log_count;
         self.step_log_count +|= 1;
+        // Rows read ahead for the next chunk count in the step that they overlap, except the wait.
+        const ple: ple_storage.PleDiskTable.Timing = if (self.ple_disk) |pd| pd.takeTiming() else .{};
         if (call_idx < 16 or m >= 512 or rt_delta > 0) {
             const commit_wait_ms = rcpt.wall_elapsed_ms - rcpt.encode_elapsed_ms;
             const host_overhead_ms = commit_wait_ms - rcpt.gpu_elapsed_ms;
             std.debug.print(
-                "qwen4[step_timing]: call={d} phase={s} m={d} kv_pos={d} emit={} encode_ms={d:.2} gpu_ms={d:.2} wall_ms={d:.2} commit_wait_ms={d:.2} host_overhead_ms={d:.2} rt_jit_delta={d}\n",
+                "qwen4[step_timing]: call={d} phase={s} m={d} kv_pos={d} emit={} encode_ms={d:.2} gpu_ms={d:.2} wall_ms={d:.2} commit_wait_ms={d:.2} host_overhead_ms={d:.2} rt_jit_delta={d} ple_wait_ms={d:.2} ple_copy_ms={d:.2} ple_threads_ms={d:.2} ple_read_threads_ms={d:.2} ple_rows={d} ple_reads={d}\n",
                 .{
                     call_idx,
                     phase,
@@ -2186,6 +2188,12 @@ pub const MetalExecutor = struct {
                     commit_wait_ms,
                     host_overhead_ms,
                     rt_delta,
+                    gpu_step.elapsedMs(0, ple.wait_ns),
+                    gpu_step.elapsedMs(0, ple.copy_ns),
+                    gpu_step.elapsedMs(0, ple.busy_ns),
+                    gpu_step.elapsedMs(0, ple.read_ns),
+                    ple.rows,
+                    ple.reads,
                 },
             );
         }

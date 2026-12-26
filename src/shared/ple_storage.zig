@@ -23,8 +23,9 @@ const ple_hash = @import("ple_hash.zig");
 const ckpt = @import("checkpoint_loader.zig");
 const mw = @import("metal_weights.zig");
 const pack_fs = @import("pack_fs.zig");
+const monotonicNowNs = @import("../routes/gpu_step.zig").monotonicNowNs;
 
-const qs_hint4_lut_g16 = qwen4_model.fusion_generated.qs_hint4_lut_g16;
+const qs_hint4_lut_g16= qwen4_model.fusion_generated.qs_hint4_lut_g16;
 const qs_hint4_lut_g16_m8 = qwen4_model.fusion_generated.qs_hint4_lut_g16_m8;
 
 pub const DEFAULT_PLE_CACHE_MB: u32 = 256;
@@ -638,6 +639,67 @@ pub const PleDiskTable = struct {
     next_item: std.atomic.Value(usize) = .init(0),
     err_code: std.atomic.Value(u8) = .init(0),
 
+    timing: struct {
+        wait_ns: std.atomic.Value(u64) = .init(0),
+        copy_ns: std.atomic.Value(u64) = .init(0),
+        busy_ns: std.atomic.Value(u64) = .init(0),
+        read_ns: std.atomic.Value(u64) = .init(0),
+        rows: std.atomic.Value(u64) = .init(0),
+        reads: std.atomic.Value(u64) = .init(0),
+    } = .{},
+
+    /// Where the time of the row gather goes, for `qwen4[step_timing]`.
+    pub const Timing = struct {
+        /// The step waited for rows.
+        wait_ns: u64 = 0,
+        /// The step copied rows that were read ahead.
+        copy_ns: u64 = 0,
+        /// Sum over all threads: hash, cache, read and decode.
+        busy_ns: u64 = 0,
+        /// The part of `busy_ns` inside file reads.
+        read_ns: u64 = 0,
+        rows: u64 = 0,
+        /// Rows that were not in the row cache.
+        reads: u64 = 0,
+    };
+
+    /// One thread's share of a job. It is added to `timing` once, at the end of the job.
+    const Tally = struct {
+        read_ns: u64 = 0,
+        rows: u64 = 0,
+        reads: u64 = 0,
+    };
+
+    /// Returns the times since the last call and starts again at zero.
+    pub fn takeTiming(self: *PleDiskTable) Timing {
+        return .{
+            .wait_ns = self.timing.wait_ns.swap(0, .monotonic),
+            .copy_ns = self.timing.copy_ns.swap(0, .monotonic),
+            .busy_ns = self.timing.busy_ns.swap(0, .monotonic),
+            .read_ns = self.timing.read_ns.swap(0, .monotonic),
+            .rows = self.timing.rows.swap(0, .monotonic),
+            .reads = self.timing.reads.swap(0, .monotonic),
+        };
+    }
+
+    fn addTally(self: *PleDiskTable, start_ns: u64, tally: Tally) void {
+        _ = self.timing.busy_ns.fetchAdd(monotonicNowNs() -| start_ns, .monotonic);
+        _ = self.timing.read_ns.fetchAdd(tally.read_ns, .monotonic);
+        _ = self.timing.rows.fetchAdd(tally.rows, .monotonic);
+        _ = self.timing.reads.fetchAdd(tally.reads, .monotonic);
+    }
+
+    fn addWait(self: *PleDiskTable, start_ns: u64) void {
+        _ = self.timing.wait_ns.fetchAdd(monotonicNowNs() -| start_ns, .monotonic);
+    }
+
+    /// Copies rows that were read ahead into the step's buffer.
+    pub fn copyReadAhead(self: *PleDiskTable, dst: []u16, src: []const u16) void {
+        const start_ns = monotonicNowNs();
+        @memcpy(dst, src);
+        _ = self.timing.copy_ns.fetchAdd(monotonicNowNs() -| start_ns, .monotonic);
+    }
+
     /// Heap-allocates and initializes a `PleDiskTable` at a stable address with no in-process
     /// row cache (`Plan{}`).
     pub fn create(
@@ -834,7 +896,7 @@ pub const PleDiskTable = struct {
         return error.PleRowOutOfBounds;
     }
 
-    fn readAndDecodeRowUncached(self: *const PleDiskTable, row_id: u64, out_bf16: []u16) PleReadError!void {
+    fn readAndDecodeRowUncached(self: *const PleDiskTable, row_id: u64, out_bf16: []u16, tally: *Tally) PleReadError!void {
         const sh = try self.findShard(row_id);
         const local_row: u64 = row_id - sh.row_start;
 
@@ -845,7 +907,9 @@ pub const PleDiskTable = struct {
                 const rb: usize = @intCast(self.row_bytes);
                 if (rb > raw_w_buf.len) return error.PleDiskReadFailed;
                 const off = sh.w_file_offset + local_row * self.row_bytes;
+                const t0 = monotonicNowNs();
                 try self.store.preadExact(sh.w_file_idx, off, raw_w_buf[0..rb]);
+                tally.read_ns += monotonicNowNs() -| t0;
                 try decodePleRowBf16(self.format, raw_w_buf[0..rb], &.{}, &.{}, 0, false, out_bf16);
             },
             .q4_g32 => {
@@ -853,15 +917,18 @@ pub const PleDiskTable = struct {
                 var raw_b_buf: [8]u8 = undefined;
                 const sb_bytes: usize = @as(usize, sh.q4_g_cols) * 2;
                 if (sb_bytes == 0 or sb_bytes > 8) return error.PleDiskReadFailed;
+                const t0 = monotonicNowNs();
                 try self.store.preadExact(sh.w_file_idx, sh.w_file_offset + local_row * 64, raw_w_buf[0..64]);
                 try self.store.preadExact(sh.s_file_idx, sh.s_file_offset + local_row * sb_bytes, raw_s_buf[0..sb_bytes]);
                 try self.store.preadExact(sh.b_file_idx, sh.b_file_offset + local_row * sb_bytes, raw_b_buf[0..sb_bytes]);
+                tally.read_ns += monotonicNowNs() -| t0;
                 try decodePleRowBf16(.q4_g32, raw_w_buf[0..64], raw_s_buf[0..sb_bytes], raw_b_buf[0..sb_bytes], sh.q4_g_cols, sh.q4_is_f16, out_bf16);
             },
         }
     }
 
-    fn readAndDecodeRow(self: *PleDiskTable, row_id_i64: i64, out_bf16: []u16) PleReadError!void {
+    fn readAndDecodeRow(self: *PleDiskTable, row_id_i64: i64, out_bf16: []u16, tally: *Tally) PleReadError!void {
+        tally.rows += 1;
         if (out_bf16.len != self.head_dim) return error.PleRowWidthMismatch;
         if (row_id_i64 < 0) return error.PleRowOutOfBounds;
         const row_id: u64 = @intCast(row_id_i64);
@@ -871,7 +938,8 @@ pub const PleDiskTable = struct {
             if (c.get(row_id, out_bf16)) return;
         }
         // Failed reads exit via `try` before `put`, so broken I/O never enters the cache.
-        try self.readAndDecodeRowUncached(row_id, out_bf16);
+        tally.reads += 1;
+        try self.readAndDecodeRowUncached(row_id, out_bf16, tally);
         if (self.cache) |*c| {
             c.put(row_id, out_bf16);
         }
@@ -904,7 +972,7 @@ pub const PleDiskTable = struct {
         };
     }
 
-    fn executeOneItemForJob(self: *PleDiskTable, j: *const ActiveJob, item_idx: usize) PleReadError!void {
+    fn executeOneItemForJob(self: *PleDiskTable, j: *const ActiveJob, item_idx: usize, tally: *Tally) PleReadError!void {
         const n_heads: usize = j.nh.n_heads;
         const nsz: usize = j.nh.ngram_size;
         const ti: usize = item_idx / n_heads;
@@ -923,22 +991,28 @@ pub const PleDiskTable = struct {
         const row_id: i64 = j.nh.rowIdForHead(win, h);
 
         const out_off = item_idx * j.head_dim;
-        return self.readAndDecodeRow(row_id, j.out_bf16[out_off .. out_off + j.head_dim]);
+        return self.readAndDecodeRow(row_id, j.out_bf16[out_off .. out_off + j.head_dim], tally);
     }
 
-    fn executeOneItem(self: *PleDiskTable, item_idx: usize) void {
-        self.executeOneItemForJob(&self.job, item_idx) catch |err| {
+    fn executeOneItem(self: *PleDiskTable, item_idx: usize, tally: *Tally) void {
+        self.executeOneItemForJob(&self.job, item_idx, tally) catch |err| {
             self.recordErr(err);
         };
     }
 
     fn drainJobDirect(self: *PleDiskTable, j: *const ActiveJob, total_items: usize) PleReadError!void {
+        const start_ns = monotonicNowNs();
+        var tally: Tally = .{};
+        defer self.addTally(start_ns, tally);
         for (0..total_items) |item_idx| {
-            try self.executeOneItemForJob(j, item_idx);
+            try self.executeOneItemForJob(j, item_idx, &tally);
         }
     }
 
     fn drainWorkItems(self: *PleDiskTable, total_items: usize) void {
+        const start_ns = monotonicNowNs();
+        var tally: Tally = .{};
+        defer self.addTally(start_ns, tally);
         // Grab small batches (`4` rows when `total_items >= 64`, else `1`) to keep atomic contention
         // negligible on 18K-token prefill while staying perfectly balanced on 16-row decode.
         const step: usize = if (total_items >= 64) 4 else 1;
@@ -949,7 +1023,7 @@ pub const PleDiskTable = struct {
             const end = @min(start + step, total_items);
             for (start..end) |item_idx| {
                 if (self.err_code.load(.acquire) != 0) return;
-                self.executeOneItem(item_idx);
+                self.executeOneItem(item_idx, &tally);
             }
         }
     }
@@ -987,6 +1061,8 @@ pub const PleDiskTable = struct {
         if (total_items == 0) return;
         const need_u16 = total_items * job.head_dim;
         if (job.out_bf16.len < need_u16) return error.PleDiskReadFailed;
+        const start_ns = monotonicNowNs();
+        defer self.addWait(start_ns);
 
         if (self.num_workers == 0 or total_items < PARALLEL_MIN_ROWS) {
             return self.drainJobDirect(&job, total_items);
@@ -1135,6 +1211,8 @@ pub const PleDiskTable = struct {
             self.mu.unlock(io);
             return;
         }
+        const start_ns = monotonicNowNs();
+        defer self.addWait(start_ns);
         while (self.active_workers > 0) {
             self.done_cond.waitUncancelable(io, &self.mu);
         }
