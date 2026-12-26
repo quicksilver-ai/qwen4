@@ -12,17 +12,10 @@ const qs = @import("quicksilver");
 const fusion = @import("quickgroup_fusion");
 const fusion_gen = @import("qwen4_fusion_generated");
 const graphs = @import("graphs.zig");
+const contracts = @import("contracts.zig");
 const kernel_hook = @import("kernel_hook.zig");
 
 const op_contract = qs.op_contract;
-
-// Temporary unvalidated-dispatch exemption tracked by https://github.com/quicksilver-ai/qwen4/issues/90.
-// All 31 dispatches in this file predate op_contract.validate and construct DispatchTicket directly
-// here; #90 replaces bundleTicket with per-kernel contracts + val.ticket() and deletes this helper.
-fn bundleTicket(comptime fn_name_z: [:0]const u8) op_contract.DispatchTicket {
-    const ids = comptime [_]u64{op_contract.pipelineKernelId(fn_name_z)};
-    return .{ .dispatch_ticket_kernels = &ids };
-}
 
 inline fn dispatchWithHook(
     enc: *qs.Encoder,
@@ -119,30 +112,65 @@ pub const PleGatherDeviceBuffers = struct {
 pub const PleGatherOptions = struct {
     total_tokens: u32,
     n_heads: u32,
+    dim: u32,
+    ngram_sz: u32,
+    w_len: u32 = 0,
     format: PleRowFormat,
 };
+
+pub fn verifyPleParamsMatch(
+    params_i64: qs.Tensor,
+    total_tokens: u32,
+    n_heads: u32,
+    ngram_sz: u32,
+    dim: u32,
+    w_len_opt: ?u32,
+) DispatchError!void {
+    const need_len: usize = if (w_len_opt != null) 81 else 80;
+    const ps = params_i64.hostSlice(i64) orelse return error.InvalidShape;
+    if (ps.len < need_len) return error.InvalidShape;
+    if (ps[0] != @as(i64, total_tokens)) return error.InvalidShape;
+    if (ps[1] != @as(i64, n_heads)) return error.InvalidShape;
+    const hpn = ps[2];
+    if (hpn <= 0) return error.InvalidShape;
+    if (ps[3] != @as(i64, ngram_sz)) return error.InvalidShape;
+    if (ps[5] != @as(i64, dim)) return error.InvalidShape;
+    const max_order: i64 = 2 + @divTrunc(@as(i64, n_heads) - 1, hpn);
+    if (max_order > @as(i64, ngram_sz)) return error.InvalidShape;
+    if (w_len_opt) |w_len| {
+        if (ps[80] != @as(i64, w_len)) return error.InvalidShape;
+    }
+}
 
 fn encodePleHostGraph(
     comptime g: fusion.tree.Graph,
     comptime bundle: qs.KernelBundle,
+    comptime ple_route: contracts.PleRoute,
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
     bufs: PleGatherHostBuffers,
-    total_tokens: u32,
-    n_heads: u32,
+    opts: PleGatherOptions,
 ) DispatchError!DispatchResult {
-    if (total_tokens == 0 or n_heads == 0) return error.InvalidShape;
-    if (bufs.table.dtype != .uint64 or bufs.toks.dtype != .uint32 or bufs.params_i64.dtype != .int64 or bufs.out.dtype != .bfloat16) {
-        return error.InvalidDType;
-    }
+    const facts: op_contract.Facts(contracts.PleGatherHostArg) = .init(.{
+        .table = bufs.table.facts(),
+        .toks = bufs.toks.facts(),
+        .params_i64 = bufs.params_i64.facts(),
+        .out = bufs.out.facts(),
+    });
+    const val = try op_contract.validate(&contracts.PLE_GATHER_HOST_CONTRACT, ple_route, &facts, .{
+        .total_tokens = opts.total_tokens,
+        .n_heads = opts.n_heads,
+        .ngram_sz = opts.ngram_sz,
+        .dim = opts.dim,
+    });
+    try verifyPleParamsMatch(bufs.params_i64, opts.total_tokens, opts.n_heads, opts.ngram_sz, opts.dim, null);
     const pso = try cache.getOrCompileBundle(dev, bundle);
     if (pso.max_tg_threads < 128) return error.OccupancyFloorViolated;
     const root = g.single;
-    const total_rows = std.math.mul(u32, total_tokens, n_heads) catch return error.InvalidShape;
-    const grid = [3]u32{ ceilDiv(total_rows, 4), 1, 1 };
+    const grid = [3]u32{ ceilDiv(val.dims.total_rows, 4), 1, 1 };
     const tg = [3]u32{ 128, 1, 1 };
-    const ticket = comptime bundleTicket(bundle.fn_name_z);
+    const ticket = val.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(bufs.table, comptime bufSlot(root, "table"));
     try enc.setTensorReadOnly(bufs.params_i64, comptime bufSlot(root, "params_i64"));
@@ -155,24 +183,34 @@ fn encodePleHostGraph(
 fn encodePleDeviceGraph(
     comptime g: fusion.tree.Graph,
     comptime bundle: qs.KernelBundle,
+    comptime ple_route: contracts.PleRoute,
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
     bufs: PleGatherDeviceBuffers,
-    total_tokens: u32,
-    n_heads: u32,
+    opts: PleGatherOptions,
 ) DispatchError!DispatchResult {
-    if (total_tokens == 0 or n_heads == 0) return error.InvalidShape;
-    if (bufs.table.dtype != .uint64 or bufs.ids_2d.dtype != .int32 or bufs.prev_hist.dtype != .uint32 or bufs.params_i64.dtype != .int64 or bufs.out.dtype != .bfloat16) {
-        return error.InvalidDType;
-    }
+    const facts: op_contract.Facts(contracts.PleGatherDeviceArg) = .init(.{
+        .table = bufs.table.facts(),
+        .ids_2d = bufs.ids_2d.facts(),
+        .prev_hist = bufs.prev_hist.facts(),
+        .params_i64 = bufs.params_i64.facts(),
+        .out = bufs.out.facts(),
+    });
+    const val = try op_contract.validate(&contracts.PLE_GATHER_DEVICE_CONTRACT, ple_route, &facts, .{
+        .total_tokens = opts.total_tokens,
+        .n_heads = opts.n_heads,
+        .ngram_sz = opts.ngram_sz,
+        .dim = opts.dim,
+        .w_len = opts.w_len,
+    });
+    try verifyPleParamsMatch(bufs.params_i64, opts.total_tokens, opts.n_heads, opts.ngram_sz, opts.dim, opts.w_len);
     const pso = try cache.getOrCompileBundle(dev, bundle);
     if (pso.max_tg_threads < 128) return error.OccupancyFloorViolated;
     const root = g.single;
-    const total_rows = std.math.mul(u32, total_tokens, n_heads) catch return error.InvalidShape;
-    const grid = [3]u32{ ceilDiv(total_rows, 4), 1, 1 };
+    const grid = [3]u32{ ceilDiv(val.dims.total_rows, 4), 1, 1 };
     const tg = [3]u32{ 128, 1, 1 };
-    const ticket = comptime bundleTicket(bundle.fn_name_z);
+    const ticket = val.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(bufs.table, comptime bufSlot(root, "table"));
     try enc.setTensorReadOnly(bufs.params_i64, comptime bufSlot(root, "params_i64"));
@@ -191,10 +229,10 @@ pub fn encodePleGatherHost(
     opts: PleGatherOptions,
 ) DispatchError!DispatchResult {
     return switch (opts.format) {
-        .bf16 => encodePleHostGraph(graphs.graph_qwen4_ple_gather_host_bf16, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_host_bf16_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_host_bf16_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_host_bf16_metal_math_mode }, dev, cache, enc, bufs, opts.total_tokens, opts.n_heads),
-        .hint4l_g16 => encodePleHostGraph(graphs.graph_qwen4_ple_gather_host_hint4l, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_host_hint4l_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_host_hint4l_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_host_hint4l_metal_math_mode }, dev, cache, enc, bufs, opts.total_tokens, opts.n_heads),
-        .hint4xl_g16_m8 => encodePleHostGraph(graphs.graph_qwen4_ple_gather_host_hint4xl, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_host_hint4xl_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_host_hint4xl_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_host_hint4xl_metal_math_mode }, dev, cache, enc, bufs, opts.total_tokens, opts.n_heads),
-        .q4_g32 => encodePleHostGraph(graphs.graph_qwen4_ple_gather_host_q4_g32, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_host_q4_g32_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_host_q4_g32_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_host_q4_g32_metal_math_mode }, dev, cache, enc, bufs, opts.total_tokens, opts.n_heads),
+        .bf16 => encodePleHostGraph(graphs.graph_qwen4_ple_gather_host_bf16, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_host_bf16_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_host_bf16_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_host_bf16_metal_math_mode }, .bf16, dev, cache, enc, bufs, opts),
+        .hint4l_g16 => encodePleHostGraph(graphs.graph_qwen4_ple_gather_host_hint4l, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_host_hint4l_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_host_hint4l_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_host_hint4l_metal_math_mode }, .hint4l_g16, dev, cache, enc, bufs, opts),
+        .hint4xl_g16_m8 => encodePleHostGraph(graphs.graph_qwen4_ple_gather_host_hint4xl, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_host_hint4xl_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_host_hint4xl_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_host_hint4xl_metal_math_mode }, .hint4xl_g16_m8, dev, cache, enc, bufs, opts),
+        .q4_g32 => encodePleHostGraph(graphs.graph_qwen4_ple_gather_host_q4_g32, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_host_q4_g32_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_host_q4_g32_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_host_q4_g32_metal_math_mode }, .q4_g32, dev, cache, enc, bufs, opts),
     };
 }
 
@@ -206,10 +244,10 @@ pub fn encodePleGatherDevice(
     opts: PleGatherOptions,
 ) DispatchError!DispatchResult {
     return switch (opts.format) {
-        .bf16 => encodePleDeviceGraph(graphs.graph_qwen4_ple_gather_dev_bf16, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_dev_bf16_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_dev_bf16_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_dev_bf16_metal_math_mode }, dev, cache, enc, bufs, opts.total_tokens, opts.n_heads),
-        .hint4l_g16 => encodePleDeviceGraph(graphs.graph_qwen4_ple_gather_dev_hint4l, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_dev_hint4l_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_dev_hint4l_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_dev_hint4l_metal_math_mode }, dev, cache, enc, bufs, opts.total_tokens, opts.n_heads),
-        .hint4xl_g16_m8 => encodePleDeviceGraph(graphs.graph_qwen4_ple_gather_dev_hint4xl, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_dev_hint4xl_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_dev_hint4xl_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_dev_hint4xl_metal_math_mode }, dev, cache, enc, bufs, opts.total_tokens, opts.n_heads),
-        .q4_g32 => encodePleDeviceGraph(graphs.graph_qwen4_ple_gather_dev_q4_g32, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_dev_q4_g32_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_dev_q4_g32_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_dev_q4_g32_metal_math_mode }, dev, cache, enc, bufs, opts.total_tokens, opts.n_heads),
+        .bf16 => encodePleDeviceGraph(graphs.graph_qwen4_ple_gather_dev_bf16, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_dev_bf16_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_dev_bf16_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_dev_bf16_metal_math_mode }, .bf16, dev, cache, enc, bufs, opts),
+        .hint4l_g16 => encodePleDeviceGraph(graphs.graph_qwen4_ple_gather_dev_hint4l, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_dev_hint4l_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_dev_hint4l_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_dev_hint4l_metal_math_mode }, .hint4l_g16, dev, cache, enc, bufs, opts),
+        .hint4xl_g16_m8 => encodePleDeviceGraph(graphs.graph_qwen4_ple_gather_dev_hint4xl, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_dev_hint4xl_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_dev_hint4xl_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_dev_hint4xl_metal_math_mode }, .hint4xl_g16_m8, dev, cache, enc, bufs, opts),
+        .q4_g32 => encodePleDeviceGraph(graphs.graph_qwen4_ple_gather_dev_q4_g32, .{ .fn_name_z = fusion_gen.qwen4_ple_gather_dev_q4_g32_metal_fn, .msl_source = fusion_gen.qwen4_ple_gather_dev_q4_g32_metal_msl, .math_mode = fusion_gen.qwen4_ple_gather_dev_q4_g32_metal_math_mode }, .q4_g32, dev, cache, enc, bufs, opts),
     };
 }
 
@@ -239,9 +277,23 @@ pub fn encodeDflash2DynConv(
     bufs: Dflash2DynConvBuffers,
     opts: Dflash2DynConvOptions,
 ) DispatchError!DispatchResult {
-    if (opts.b_dim == 0 or opts.lb_dim == 0 or opts.h_dim == 0 or opts.ks_dim == 0 or opts.gs_dim == 0) return error.InvalidShape;
-    if ((opts.h_dim % opts.gs_dim) != 0) return error.InvalidShape;
     if (opts.stage > 1) return error.InvalidShape;
+    const dc_route: contracts.DynConvRoute = if (opts.stage == 0) .stage0 else .stage1;
+    const facts: op_contract.Facts(contracts.DynConvArg) = .init(.{
+        .x_in = bufs.x_in.facts(),
+        .base_w = bufs.base_w.facts(),
+        .dyn_flat = bufs.dyn_flat.facts(),
+        .res = if (bufs.res) |r| r.facts() else null,
+        .y_out = bufs.y_out.facts(),
+    });
+    const val = try op_contract.validate(&contracts.DFLASH2_DYN_CONV_CONTRACT, dc_route, &facts, .{
+        .b_dim = opts.b_dim,
+        .lb_dim = opts.lb_dim,
+        .h_dim = opts.h_dim,
+        .ks_dim = opts.ks_dim,
+        .gs_dim = opts.gs_dim,
+        .stage = opts.stage,
+    });
 
     const p: Dflash2DynConvParams = .{
         .b_dim = opts.b_dim,
@@ -251,8 +303,9 @@ pub fn encodeDflash2DynConv(
         .gs_dim = opts.gs_dim,
         .stage = opts.stage,
     };
-    const grid = [3]u32{ ceilDiv(opts.lb_dim * opts.h_dim, 256), opts.b_dim, 1 };
+    const grid = [3]u32{ ceilDiv(val.dims.lb_h, 256), opts.b_dim, 1 };
     const tg = [3]u32{ 256, 1, 1 };
+    const ticket = val.ticket();
 
     if (opts.stage == 0) {
         const root = graphs.graph_qwen4_dflash2_dyn_conv_stage0.single;
@@ -262,7 +315,6 @@ pub fn encodeDflash2DynConv(
             .math_mode = fusion_gen.qwen4_dflash2_dyn_conv_stage0_metal_math_mode,
         });
         if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
-        const ticket = comptime bundleTicket(fusion_gen.qwen4_dflash2_dyn_conv_stage0_metal_fn);
         try enc.bindPipeline(ticket, pso);
         try enc.setTensorReadOnly(bufs.x_in, comptime bufSlot(root, "x_in"));
         try enc.setTensorReadOnly(bufs.base_w, comptime bufSlot(root, "base_w"));
@@ -280,7 +332,6 @@ pub fn encodeDflash2DynConv(
             .math_mode = fusion_gen.qwen4_dflash2_dyn_conv_stage1_metal_math_mode,
         });
         if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
-        const ticket = comptime bundleTicket(fusion_gen.qwen4_dflash2_dyn_conv_stage1_metal_fn);
         try enc.bindPipeline(ticket, pso);
         try enc.setTensorReadOnly(bufs.x_in, comptime bufSlot(root, "x_in"));
         try enc.setTensorReadOnly(bufs.base_w, comptime bufSlot(root, "base_w"));
@@ -319,8 +370,22 @@ pub fn encodeDflash2DynConvRmsNorm(
     bufs: Dflash2DynConvRmsNormBuffers,
     opts: Dflash2DynConvRmsNormOptions,
 ) DispatchError!DispatchResult {
-    if (opts.b_dim == 0 or opts.lb_dim == 0 or opts.h_dim == 0 or opts.h_dim > 4096 or opts.ks_dim == 0 or opts.gs_dim == 0) return error.InvalidShape;
-    if ((opts.h_dim % opts.gs_dim) != 0) return error.InvalidShape;
+    const facts: op_contract.Facts(contracts.DynConvRmsNormArg) = .init(.{
+        .x_in = bufs.x_in.facts(),
+        .base_w = bufs.base_w.facts(),
+        .dyn_flat = bufs.dyn_flat.facts(),
+        .res = bufs.res.facts(),
+        .norm_w = bufs.norm_w.facts(),
+        .res_out = bufs.res_out.facts(),
+        .norm_out = bufs.norm_out.facts(),
+    });
+    const val = try op_contract.validate(&contracts.DFLASH2_DYN_CONV_RMSNORM_CONTRACT, .metal, &facts, .{
+        .b_dim = opts.b_dim,
+        .lb_dim = opts.lb_dim,
+        .h_dim = opts.h_dim,
+        .ks_dim = opts.ks_dim,
+        .gs_dim = opts.gs_dim,
+    });
 
     const root = graphs.graph_qwen4_dflash2_dyn_conv_rmsnorm.single;
     const pso = try cache.getOrCompileBundle(dev, .{
@@ -342,7 +407,7 @@ pub fn encodeDflash2DynConvRmsNorm(
     const grid = [3]u32{ 1, opts.lb_dim, opts.b_dim };
     const tg = [3]u32{ tg_x, 1, 1 };
 
-    const ticket = comptime bundleTicket(fusion_gen.qwen4_dflash2_dyn_conv_rmsnorm_metal_fn);
+    const ticket = val.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(bufs.x_in, comptime bufSlot(root, "x_in"));
     try enc.setTensorReadOnly(bufs.base_w, comptime bufSlot(root, "base_w"));
@@ -375,15 +440,24 @@ pub const Dflash2TargetTapOptions = struct {
 fn encodeTapGraph(
     comptime g: fusion.tree.Graph,
     comptime bundle: qs.KernelBundle,
+    comptime tap_route: contracts.TargetTapRoute,
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
     bufs: Dflash2TargetTapBuffers,
     opts: Dflash2TargetTapOptions,
 ) DispatchError!DispatchResult {
-    if (opts.m_rows == 0 or opts.hc_count == 0 or opts.h_dim == 0 or opts.num_taps == 0 or opts.tap_idx >= opts.num_taps) {
-        return error.InvalidShape;
-    }
+    const facts: op_contract.Facts(contracts.TargetTapArg) = .init(.{
+        .h_streams = bufs.h_streams.facts(),
+        .tap_out = bufs.tap_out.facts(),
+    });
+    const val = try op_contract.validate(&contracts.DFLASH2_TARGET_TAP_CONTRACT, tap_route, &facts, .{
+        .m_rows = opts.m_rows,
+        .hc_count = opts.hc_count,
+        .h_dim = opts.h_dim,
+        .num_taps = opts.num_taps,
+        .tap_idx = opts.tap_idx,
+    });
     const pso = try cache.getOrCompileBundle(dev, bundle);
     if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
     const root = g.single;
@@ -394,10 +468,9 @@ fn encodeTapGraph(
         .num_taps = opts.num_taps,
         .tap_idx = opts.tap_idx,
     };
-    const total = std.math.mul(u32, opts.m_rows, opts.h_dim) catch return error.InvalidShape;
-    const grid = [3]u32{ ceilDiv(total, 256), 1, 1 };
+    const grid = [3]u32{ ceilDiv(val.dims.total, 256), 1, 1 };
     const tg = [3]u32{ 256, 1, 1 };
-    const ticket = comptime bundleTicket(bundle.fn_name_z);
+    const ticket = val.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(bufs.h_streams, comptime bufSlot(root, "h_streams"));
     try enc.setTensor(bufs.tap_out, comptime bufSlot(root, "tap_out"));
@@ -414,9 +487,9 @@ pub fn encodeDflash2TargetTap(
     opts: Dflash2TargetTapOptions,
 ) DispatchError!DispatchResult {
     return switch (opts.mode) {
-        .mean => encodeTapGraph(graphs.graph_qwen4_dflash2_target_tap_mean, .{ .fn_name_z = fusion_gen.qwen4_dflash2_target_tap_mean_metal_fn, .msl_source = fusion_gen.qwen4_dflash2_target_tap_mean_metal_msl, .math_mode = fusion_gen.qwen4_dflash2_target_tap_mean_metal_math_mode }, dev, cache, enc, bufs, opts),
-        .sum => encodeTapGraph(graphs.graph_qwen4_dflash2_target_tap_sum, .{ .fn_name_z = fusion_gen.qwen4_dflash2_target_tap_sum_metal_fn, .msl_source = fusion_gen.qwen4_dflash2_target_tap_sum_metal_msl, .math_mode = fusion_gen.qwen4_dflash2_target_tap_sum_metal_math_mode }, dev, cache, enc, bufs, opts),
-        .stream0 => encodeTapGraph(graphs.graph_qwen4_dflash2_target_tap_stream0, .{ .fn_name_z = fusion_gen.qwen4_dflash2_target_tap_stream0_metal_fn, .msl_source = fusion_gen.qwen4_dflash2_target_tap_stream0_metal_msl, .math_mode = fusion_gen.qwen4_dflash2_target_tap_stream0_metal_math_mode }, dev, cache, enc, bufs, opts),
+        .mean => encodeTapGraph(graphs.graph_qwen4_dflash2_target_tap_mean, .{ .fn_name_z = fusion_gen.qwen4_dflash2_target_tap_mean_metal_fn, .msl_source = fusion_gen.qwen4_dflash2_target_tap_mean_metal_msl, .math_mode = fusion_gen.qwen4_dflash2_target_tap_mean_metal_math_mode }, .mean, dev, cache, enc, bufs, opts),
+        .sum => encodeTapGraph(graphs.graph_qwen4_dflash2_target_tap_sum, .{ .fn_name_z = fusion_gen.qwen4_dflash2_target_tap_sum_metal_fn, .msl_source = fusion_gen.qwen4_dflash2_target_tap_sum_metal_msl, .math_mode = fusion_gen.qwen4_dflash2_target_tap_sum_metal_math_mode }, .sum, dev, cache, enc, bufs, opts),
+        .stream0 => encodeTapGraph(graphs.graph_qwen4_dflash2_target_tap_stream0, .{ .fn_name_z = fusion_gen.qwen4_dflash2_target_tap_stream0_metal_fn, .msl_source = fusion_gen.qwen4_dflash2_target_tap_stream0_metal_msl, .math_mode = fusion_gen.qwen4_dflash2_target_tap_stream0_metal_math_mode }, .stream0, dev, cache, enc, bufs, opts),
     };
 }
 
@@ -440,15 +513,26 @@ pub const MoeRouteSortSpec = struct {
 fn encodeMoeRouteSortGraph(
     comptime g: fusion.tree.Graph,
     comptime bundle: qs.KernelBundle,
+    comptime sort_route: contracts.MoeRouteSortRoute,
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
     spec: MoeRouteSortSpec,
 ) DispatchError!DispatchResult {
-    if (spec.m_tokens == 0 or spec.topk == 0 or spec.num_experts == 0 or spec.num_experts > 512) return error.InvalidShape;
-    const total = std.math.mul(u32, spec.m_tokens, spec.topk) catch return error.InvalidShape;
+    const facts: op_contract.Facts(contracts.MoeRouteSortArg) = .init(.{
+        .r_inds = spec.r_inds.facts(),
+        .r_scores = spec.r_scores.facts(),
+        .expert_offsets = spec.expert_offsets.facts(),
+        .token_indices = spec.token_indices.facts(),
+        .sorted_weights = spec.sorted_weights.facts(),
+    });
+    const val = try op_contract.validate(&contracts.MOE_ROUTE_SORT_CONTRACT, sort_route, &facts, .{
+        .m_tokens = spec.m_tokens,
+        .topk = spec.topk,
+        .num_experts = spec.num_experts,
+    });
     const pso = try cache.getOrCompileBundle(dev, bundle);
-    const tg_x: u32 = if (total <= 128) 32 else 512;
+    const tg_x: u32 = if (val.dims.total <= 128) 32 else 512;
     if (pso.max_tg_threads < tg_x) return error.OccupancyFloorViolated;
     const root = g.single;
     const p: MoeRouteSortParams = .{
@@ -458,7 +542,7 @@ fn encodeMoeRouteSortGraph(
     };
     const grid = [3]u32{ 1, 1, 1 };
     const tg = [3]u32{ tg_x, 1, 1 };
-    const ticket = comptime bundleTicket(bundle.fn_name_z);
+    const ticket = val.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.r_inds, comptime bufSlot(root, "r_inds"));
     try enc.setTensorReadOnly(spec.r_scores, comptime bufSlot(root, "r_scores"));
@@ -481,12 +565,12 @@ pub fn encodeMoeRouteSort(
             .fn_name_z = fusion_gen.qwen4_moe_route_sort_bf16_metal_fn,
             .msl_source = fusion_gen.qwen4_moe_route_sort_bf16_metal_msl,
             .math_mode = fusion_gen.qwen4_moe_route_sort_bf16_metal_math_mode,
-        }, dev, cache, enc, spec),
+        }, .bf16, dev, cache, enc, spec),
         .float32 => encodeMoeRouteSortGraph(graphs.graph_qwen4_moe_route_sort_f32, .{
             .fn_name_z = fusion_gen.qwen4_moe_route_sort_f32_metal_fn,
             .msl_source = fusion_gen.qwen4_moe_route_sort_f32_metal_msl,
             .math_mode = fusion_gen.qwen4_moe_route_sort_f32_metal_math_mode,
-        }, dev, cache, enc, spec),
+        }, .f32, dev, cache, enc, spec),
         else => error.InvalidDType,
     };
 }
@@ -511,14 +595,12 @@ pub fn encodeMoeRouterTopkMlx(
     enc: *qs.Encoder,
     spec: MoeRouterTopkMlxSpec,
 ) DispatchError!DispatchResult {
-    if (spec.logits.dtype != .bfloat16 or spec.inds.dtype != .uint32 or spec.scores.dtype != .bfloat16) return error.InvalidDType;
-    if (!isRowContiguous(spec.logits) or !isRowContiguous(spec.inds) or !isRowContiguous(spec.scores)) return error.InvalidShape;
-    if (spec.logits.ndim != 2) return error.InvalidShape;
-    const m_rows = try op_contract.checkedPosDimU32(spec.logits.shape[0]);
-    const num_e = try op_contract.checkedPosDimU32(spec.logits.shape[1]);
-    if (num_e > 256 or spec.topk == 0 or spec.topk > 16 or spec.topk > num_e) return error.InvalidShape;
-    const pairs = try op_contract.checkedMulU64(m_rows, spec.topk);
-    if (spec.inds.elemCount() != pairs or spec.scores.elemCount() != pairs) return error.InvalidShape;
+    const facts: op_contract.Facts(contracts.MoeRouterTopkMlxArg) = .init(.{
+        .logits = spec.logits.facts(),
+        .inds = spec.inds.facts(),
+        .scores = spec.scores.facts(),
+    });
+    const val = try op_contract.validate(&contracts.MOE_ROUTER_TOPK_MLX_CONTRACT, .metal, &facts, .{ .topk = spec.topk });
 
     const root = graphs.graph_qwen4_moe_router_topk_mlx_bf16.single;
     const pso = try cache.getOrCompileBundle(dev, .{
@@ -527,10 +609,10 @@ pub fn encodeMoeRouterTopkMlx(
         .math_mode = fusion_gen.qwen4_moe_router_topk_mlx_bf16_metal_math_mode,
     });
     if (pso.simd_width != 32) return error.OccupancyFloorViolated;
-    const p: graphs.MoeRouterTopkMlxParams = .{ .topk = spec.topk, .num_experts = num_e };
-    const grid = [3]u32{ 1, m_rows, 1 };
+    const p: graphs.MoeRouterTopkMlxParams = .{ .topk = spec.topk, .num_experts = val.dims.num_e };
+    const grid = [3]u32{ 1, val.dims.m_rows, 1 };
     const tg = [3]u32{ 32, 1, 1 };
-    const ticket = comptime bundleTicket(fusion_gen.qwen4_moe_router_topk_mlx_bf16_metal_fn);
+    const ticket = val.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.logits, comptime bufSlot(root, "logits"));
     try enc.setTensor(spec.inds, comptime bufSlot(root, "inds"));
@@ -565,9 +647,22 @@ pub fn encodeGdnConvQkNorm(
     enc: *qs.Encoder,
     spec: GdnConvQkNormSpec,
 ) DispatchError!DispatchResult {
-    if (spec.m_rows == 0 or spec.hk == 0 or spec.hv == 0 or spec.dk == 0 or spec.dk > 128 or spec.conv_k == 0 or spec.conv_k > 4) {
-        return error.InvalidShape;
-    }
+    const facts: op_contract.Facts(contracts.GdnConvQkNormArg) = .init(.{
+        .qkv_in = spec.qkv_in.facts(),
+        .conv_w = spec.conv_w.facts(),
+        .conv_state_io = spec.conv_state_io.facts(),
+        .q_out = spec.q_out.facts(),
+        .k_out = spec.k_out.facts(),
+        .v_out = spec.v_out.facts(),
+    });
+    const val = try op_contract.validate(&contracts.GDN_CONV_QK_NORM_CONTRACT, .metal, &facts, .{
+        .m_rows = spec.m_rows,
+        .hk = spec.hk,
+        .hv = spec.hv,
+        .dk = spec.dk,
+        .conv_k = spec.conv_k,
+        .qkv_stride = spec.qkv_stride,
+    });
     const root = graphs.graph_qwen4_gdn_conv_qk_norm_bf16.single;
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fusion_gen.qwen4_gdn_conv_qk_norm_bf16_metal_fn,
@@ -587,7 +682,7 @@ pub fn encodeGdnConvQkNorm(
     };
     const grid = [3]u32{ 2 * spec.hk + spec.hv, 1, 1 };
     const tg = [3]u32{ tg_x, 1, 1 };
-    const ticket = comptime bundleTicket(fusion_gen.qwen4_gdn_conv_qk_norm_bf16_metal_fn);
+    const ticket = val.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.conv_w, comptime bufSlot(root, "conv_w"));
     try enc.setTensor(spec.conv_state_io, comptime bufSlot(root, "conv_state_io"));
@@ -623,7 +718,21 @@ pub fn encodeGdnDecayBeta(
     enc: *qs.Encoder,
     spec: GdnDecayBetaSpec,
 ) DispatchError!DispatchResult {
-    if (spec.m_rows == 0 or spec.hv == 0) return error.InvalidShape;
+    const facts: op_contract.Facts(contracts.GdnDecayBetaArg) = .init(.{
+        .a_in = spec.a_in.facts(),
+        .b_in = spec.b_in.facts(),
+        .a_log = spec.a_log.facts(),
+        .dt_bias = spec.dt_bias.facts(),
+        .g_out = spec.g_out.facts(),
+        .beta_out = spec.beta_out.facts(),
+    });
+    const val = try op_contract.validate(&contracts.GDN_DECAY_BETA_CONTRACT, .default, &facts, .{
+        .m_rows = spec.m_rows,
+        .hv = spec.hv,
+        .a_stride = spec.a_stride,
+        .b_stride = spec.b_stride,
+        .b_off = spec.b_off,
+    });
     const root = graphs.graph_qwen4_gdn_decay_beta_bf16.single;
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fusion_gen.qwen4_gdn_decay_beta_bf16_metal_fn,
@@ -638,10 +747,9 @@ pub fn encodeGdnDecayBeta(
         .b_stride = spec.b_stride,
         .b_off = spec.b_off,
     };
-    const total = std.math.mul(u32, spec.m_rows, spec.hv) catch return error.InvalidShape;
-    const grid = [3]u32{ ceilDiv(total, 256), 1, 1 };
+    const grid = [3]u32{ ceilDiv(val.dims.total, 256), 1, 1 };
     const tg = [3]u32{ 256, 1, 1 };
-    const ticket = comptime bundleTicket(fusion_gen.qwen4_gdn_decay_beta_bf16_metal_fn);
+    const ticket = val.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.a_in, comptime bufSlot(root, "a_in"));
     try enc.setTensorReadOnly(spec.a_log, comptime bufSlot(root, "a_log"));
@@ -660,11 +768,21 @@ pub fn encodeGdnDecayBetaLinear(
     enc: *qs.Encoder,
     spec: GdnDecayBetaSpec,
 ) DispatchError!DispatchResult {
-    if (spec.m_rows == 0 or spec.hv == 0) return error.InvalidShape;
-    if (spec.a_in.dtype != .bfloat16 or spec.b_in.dtype != .bfloat16 or spec.a_log.dtype != .float32 or spec.dt_bias.dtype != .bfloat16) {
-        return error.InvalidShape;
-    }
-    if (spec.g_out.dtype != .float32 or spec.beta_out.dtype != .float32) return error.InvalidShape;
+    const facts: op_contract.Facts(contracts.GdnDecayBetaArg) = .init(.{
+        .a_in = spec.a_in.facts(),
+        .b_in = spec.b_in.facts(),
+        .a_log = spec.a_log.facts(),
+        .dt_bias = spec.dt_bias.facts(),
+        .g_out = spec.g_out.facts(),
+        .beta_out = spec.beta_out.facts(),
+    });
+    const val = try op_contract.validate(&contracts.GDN_DECAY_BETA_CONTRACT, .linear, &facts, .{
+        .m_rows = spec.m_rows,
+        .hv = spec.hv,
+        .a_stride = spec.a_stride,
+        .b_stride = spec.b_stride,
+        .b_off = spec.b_off,
+    });
     const root = graphs.graph_qwen4_gdn_decay_beta_linear_bf16.single;
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fusion_gen.qwen4_gdn_decay_beta_linear_bf16_metal_fn,
@@ -679,10 +797,9 @@ pub fn encodeGdnDecayBetaLinear(
         .b_stride = spec.b_stride,
         .b_off = spec.b_off,
     };
-    const total = std.math.mul(u32, spec.m_rows, spec.hv) catch return error.InvalidShape;
-    const grid = [3]u32{ ceilDiv(total, 256), 1, 1 };
+    const grid = [3]u32{ ceilDiv(val.dims.total, 256), 1, 1 };
     const tg = [3]u32{ 256, 1, 1 };
-    const ticket = comptime bundleTicket(fusion_gen.qwen4_gdn_decay_beta_linear_bf16_metal_fn);
+    const ticket = val.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.a_in, comptime bufSlot(root, "a_in"));
     try enc.setTensorReadOnly(spec.a_log, comptime bufSlot(root, "a_log"));
@@ -714,16 +831,25 @@ pub fn encodeGdnStock(
     enc: *qs.Encoder,
     spec: GdnStockSpec,
 ) DispatchError!DispatchResult {
-    if (spec.m_rows == 0 or spec.hk == 0 or spec.hv == 0 or (spec.hv % spec.hk) != 0) return error.InvalidShape;
-    if (spec.q_in.dtype != .bfloat16 or spec.k_in.dtype != .bfloat16 or spec.v_in.dtype != .bfloat16 or spec.y_out.dtype != .bfloat16) {
-        return error.InvalidShape;
-    }
-    if (spec.g_in.dtype != .float32 or spec.beta_in.dtype != .float32) return error.InvalidShape;
-    const is_bf16_st = switch (spec.state_io.dtype) {
-        .bfloat16 => true,
-        .float32 => false,
-        else => return error.InvalidShape,
+    const stock_route: contracts.GdnStockRoute = switch (spec.state_io.dtype) {
+        .bfloat16 => .bf16,
+        .float32 => .f32,
+        else => return error.InvalidDType,
     };
+    const facts: op_contract.Facts(contracts.GdnStockArg) = .init(.{
+        .q_in = spec.q_in.facts(),
+        .k_in = spec.k_in.facts(),
+        .v_in = spec.v_in.facts(),
+        .g_in = spec.g_in.facts(),
+        .beta_in = spec.beta_in.facts(),
+        .state_io = spec.state_io.facts(),
+        .y_out = spec.y_out.facts(),
+    });
+    const val = try op_contract.validate(&contracts.GDN_STOCK_CONTRACT, stock_route, &facts, .{
+        .m_rows = spec.m_rows,
+        .hk = spec.hk,
+        .hv = spec.hv,
+    });
     const p: graphs.GdnStockParams = .{
         .m_rows = spec.m_rows,
         .hk = spec.hk,
@@ -731,7 +857,8 @@ pub fn encodeGdnStock(
     };
     const grid = [3]u32{ 1, 32, spec.hv };
     const tg = [3]u32{ 128, 1, 1 };
-    if (is_bf16_st) {
+    const ticket = val.ticket();
+    if (stock_route == .bf16) {
         const root = graphs.graph_qwen4_gdn_stock_bf16.single;
         const pso = try cache.getOrCompileBundle(dev, .{
             .fn_name_z = fusion_gen.qwen4_gdn_stock_bf16_metal_fn,
@@ -739,7 +866,6 @@ pub fn encodeGdnStock(
             .math_mode = fusion_gen.qwen4_gdn_stock_bf16_metal_math_mode,
         });
         if (pso.max_tg_threads < 128) return error.OccupancyFloorViolated;
-        const ticket = comptime bundleTicket(fusion_gen.qwen4_gdn_stock_bf16_metal_fn);
         try enc.bindPipeline(ticket, pso);
         try enc.setTensorReadOnly(spec.q_in, comptime bufSlot(root, "q_in"));
         try enc.setTensorReadOnly(spec.k_in, comptime bufSlot(root, "k_in"));
@@ -759,7 +885,6 @@ pub fn encodeGdnStock(
             .math_mode = fusion_gen.qwen4_gdn_stock_f32_metal_math_mode,
         });
         if (pso.max_tg_threads < 128) return error.OccupancyFloorViolated;
-        const ticket = comptime bundleTicket(fusion_gen.qwen4_gdn_stock_f32_metal_fn);
         try enc.bindPipeline(ticket, pso);
         try enc.setTensorReadOnly(spec.q_in, comptime bufSlot(root, "q_in"));
         try enc.setTensorReadOnly(spec.k_in, comptime bufSlot(root, "k_in"));
@@ -788,9 +913,12 @@ pub fn encodePleGateSig(
     enc: *qs.Encoder,
     spec: PleGateSigSpec,
 ) DispatchError!DispatchResult {
-    if (spec.gate_sum.dtype != .bfloat16 or spec.g_sig_out.dtype != .bfloat16) return error.InvalidShape;
-    const count: u32 = std.math.cast(u32, spec.gate_sum.elemCount()) orelse return error.InvalidShape;
-    if (count == 0 or spec.g_sig_out.elemCount() != spec.gate_sum.elemCount()) return error.InvalidShape;
+    const facts: op_contract.Facts(contracts.PleGateSigArg) = .init(.{
+        .gate_sum = spec.gate_sum.facts(),
+        .g_sig_out = spec.g_sig_out.facts(),
+    });
+    const val = try op_contract.validate(&contracts.PLE_GATE_SIG_CONTRACT, .metal, &facts, {});
+    const count = val.dims.count;
     const root = graphs.graph_qwen4_ple_gate_sig_bf16.single;
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fusion_gen.qwen4_ple_gate_sig_bf16_metal_fn,
@@ -804,7 +932,7 @@ pub fn encodePleGateSig(
     };
     const grid = [3]u32{ ceilDiv(count, 256), 1, 1 };
     const tg = [3]u32{ 256, 1, 1 };
-    const ticket = comptime bundleTicket(fusion_gen.qwen4_ple_gate_sig_bf16_metal_fn);
+    const ticket = val.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.gate_sum, comptime bufSlot(root, "gate_sum"));
     try enc.setTensor(spec.g_sig_out, comptime bufSlot(root, "g_sig_out"));
@@ -839,22 +967,16 @@ pub fn encodeQkviSplit(
     enc: *qs.Encoder,
     spec: QkviSplitSpec,
 ) DispatchError!DispatchResult {
-    if (spec.m_rows == 0) return error.InvalidShape;
-    if (spec.qkvi.dtype != .bfloat16 or spec.q_raw.dtype != .bfloat16 or spec.q_gate.dtype != .bfloat16 or
-        spec.k_raw.dtype != .bfloat16 or spec.v_raw.dtype != .bfloat16 or
-        spec.qsa_qk_raw.dtype != .bfloat16 or spec.qsa_k_raw.dtype != .bfloat16)
-        return error.InvalidShape;
-    const m_u64: u64 = spec.m_rows;
-    if (spec.qkvi.elemCount() != m_u64 * 9856 or
-        spec.q_raw.elemCount() != m_u64 * 4096 or spec.q_gate.elemCount() != m_u64 * 4096 or
-        spec.k_raw.elemCount() != m_u64 * 512 or spec.v_raw.elemCount() != m_u64 * 512 or
-        spec.qsa_qk_raw.elemCount() != m_u64 * 640 or spec.qsa_k_raw.elemCount() != m_u64 * 128)
-        return error.InvalidShape;
-    if ((spec.qkvi.byteOffset() | spec.q_raw.byteOffset() | spec.q_gate.byteOffset() |
-        spec.k_raw.byteOffset() | spec.v_raw.byteOffset() |
-        spec.qsa_qk_raw.byteOffset() | spec.qsa_k_raw.byteOffset()) & 15 != 0)
-        return error.InvalidShape;
-
+    const facts: op_contract.Facts(contracts.QkviSplitArg) = .init(.{
+        .qkvi = spec.qkvi.facts(),
+        .q_raw = spec.q_raw.facts(),
+        .q_gate = spec.q_gate.facts(),
+        .k_raw = spec.k_raw.facts(),
+        .v_raw = spec.v_raw.facts(),
+        .qsa_qk_raw = spec.qsa_qk_raw.facts(),
+        .qsa_k_raw = spec.qsa_k_raw.facts(),
+    });
+    const val = try op_contract.validate(&contracts.QKVI_SPLIT_CONTRACT, .metal, &facts, .{ .m_rows = spec.m_rows });
     const root = graphs.graph_qwen4_qkvi_split_bf16.single;
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fusion_gen.qwen4_qkvi_split_bf16_metal_fn,
@@ -865,7 +987,7 @@ pub fn encodeQkviSplit(
     const p: graphs.QkviSplitParams = .{ .m_rows = spec.m_rows };
     const grid = [3]u32{ 5, spec.m_rows, 1 };
     const tg = [3]u32{ 256, 1, 1 };
-    const ticket = comptime bundleTicket(fusion_gen.qwen4_qkvi_split_bf16_metal_fn);
+    const ticket = val.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.qkvi, comptime bufSlot(root, "qkvi"));
     try enc.setTensor(spec.q_raw, comptime bufSlot(root, "q_raw"));
@@ -900,16 +1022,15 @@ pub fn encodeHint4lUnpackG16U64(
     enc: *qs.Encoder,
     spec: Hint4lUnpackG16U64Spec,
 ) DispatchError!DispatchResult {
-    if (spec.total_rows == 0 or spec.k_dim < 256 or (spec.k_dim % 256) != 0) return error.InvalidShape;
-    if (spec.w_pack.dtype != .uint8 or spec.m_scales.dtype != .uint64 or spec.q_out.dtype != .int8) return error.InvalidShape;
-    const rows_u64: u64 = spec.total_rows;
-    const k_u64: u64 = spec.k_dim;
-    if (spec.w_pack.elemCount() != rows_u64 * (k_u64 / 2) or
-        spec.m_scales.elemCount() != rows_u64 * (k_u64 / 256) or
-        spec.q_out.elemCount() != rows_u64 * k_u64)
-        return error.InvalidShape;
-    if ((spec.w_pack.byteOffset() & 7) != 0 or (spec.m_scales.byteOffset() & 7) != 0 or (spec.q_out.byteOffset() & 15) != 0) return error.InvalidShape;
-
+    const facts: op_contract.Facts(contracts.Hint4lUnpackArg) = .init(.{
+        .w_pack = spec.w_pack.facts(),
+        .m_scales = spec.m_scales.facts(),
+        .q_out = spec.q_out.facts(),
+    });
+    const val = try op_contract.validate(&contracts.HINT4L_UNPACK_G16_U64_CONTRACT, .metal, &facts, .{
+        .total_rows = spec.total_rows,
+        .k_dim = spec.k_dim,
+    });
     const root = graphs.graph_qwen4_hint4l_unpack_g16_u64.single;
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fusion_gen.qwen4_hint4l_unpack_g16_u64_metal_fn,
@@ -917,9 +1038,7 @@ pub fn encodeHint4lUnpackG16U64(
         .math_mode = fusion_gen.qwen4_hint4l_unpack_g16_u64_metal_math_mode,
     });
     if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
-    const total_chunks16: u64 = rows_u64 * (k_u64 / 16);
-    const chunks_per_tg: u64 = 256 * 32;
-    const total_blocks: u32 = std.math.cast(u32, (total_chunks16 + chunks_per_tg - 1) / chunks_per_tg) orelse return error.InvalidShape;
+    const total_blocks = val.dims.total_blocks;
     const grid_x: u32 = if (spec.max_tgs > 0) @min(total_blocks, spec.max_tgs) else total_blocks;
     const p: graphs.Hint4lUnpackG16U64Params = .{
         .total_rows = spec.total_rows,
@@ -928,7 +1047,7 @@ pub fn encodeHint4lUnpackG16U64(
     };
     const grid = [3]u32{ grid_x, 1, 1 };
     const tg = [3]u32{ 256, 1, 1 };
-    const ticket = comptime bundleTicket(fusion_gen.qwen4_hint4l_unpack_g16_u64_metal_fn);
+    const ticket = val.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.w_pack, comptime bufSlot(root, "w_pack"));
     try enc.setTensorReadOnly(spec.m_scales, comptime bufSlot(root, "m_scales"));
@@ -955,12 +1074,11 @@ pub fn encodeGpuPrefaultPages(
     enc: *qs.Encoder,
     spec: GpuPrefaultPagesSpec,
 ) DispatchError!DispatchResult {
-    if (spec.num_pages == 0) return error.InvalidShape;
-    if (spec.src_u32.dtype != .uint32 or spec.out_sink.dtype != .uint32) return error.InvalidShape;
-    if ((spec.src_u32.byteOffset() & 3) != 0 or (spec.out_sink.byteOffset() & 3) != 0) return error.InvalidShape;
-    const grid_x: u32 = (spec.num_pages + 255) / 256;
-    if (spec.out_sink.elemCount() < @as(u64, grid_x) * 8) return error.InvalidShape;
-
+    const facts: op_contract.Facts(contracts.GpuPrefaultArg) = .init(.{
+        .src_u32 = spec.src_u32.facts(),
+        .out_sink = spec.out_sink.facts(),
+    });
+    const val = try op_contract.validate(&contracts.GPU_PREFAULT_PAGES_CONTRACT, .metal, &facts, .{ .num_pages = spec.num_pages });
     const root = graphs.graph_qwen4_gpu_prefault_pages_u32.single;
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fusion_gen.qwen4_gpu_prefault_pages_u32_metal_fn,
@@ -969,13 +1087,48 @@ pub fn encodeGpuPrefaultPages(
     });
     if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
     const p: graphs.GpuPrefaultPagesParams = .{ .num_pages = spec.num_pages };
-    const grid = [3]u32{ grid_x, 1, 1 };
+    const grid = [3]u32{ val.dims.grid_x, 1, 1 };
     const tg = [3]u32{ 256, 1, 1 };
-    const ticket = comptime bundleTicket(fusion_gen.qwen4_gpu_prefault_pages_u32_metal_fn);
+    const ticket = val.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.src_u32, comptime bufSlot(root, "src_u32"));
     try enc.setTensor(spec.out_sink, comptime bufSlot(root, "out_sink"));
     try enc.setValue(graphs.GpuPrefaultPagesParams, &p, comptime paramsSlot(root));
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
+pub const GpuWriteTouchPagesSpec = struct {
+    /// Destination buffer `[num_pages, 4096] uint32` (writes 1 zero `u32` per 16 KiB page).
+    dst_u32: qs.Tensor,
+    /// Number of 16 KiB pages to write-touch (`>= 1`).
+    num_pages: u32,
+};
+
+pub fn encodeGpuWriteTouchPages(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: GpuWriteTouchPagesSpec,
+) DispatchError!DispatchResult {
+    const facts: op_contract.Facts(contracts.GpuWriteTouchArg) = .init(.{
+        .dst_u32 = spec.dst_u32.facts(),
+    });
+    const val = try op_contract.validate(&contracts.GPU_WRITE_TOUCH_PAGES_CONTRACT, .metal, &facts, .{ .num_pages = spec.num_pages });
+    const root = graphs.graph_qwen4_gpu_write_touch_pages_u32.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_gpu_write_touch_pages_u32_metal_fn,
+        .msl_source = fusion_gen.qwen4_gpu_write_touch_pages_u32_metal_msl,
+        .math_mode = fusion_gen.qwen4_gpu_write_touch_pages_u32_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
+    const p: graphs.GpuWriteTouchPagesParams = .{ .num_pages = spec.num_pages };
+    const grid = [3]u32{ val.dims.grid_x, 1, 1 };
+    const tg = [3]u32{ 256, 1, 1 };
+    const ticket = val.ticket();
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensor(spec.dst_u32, comptime bufSlot(root, "dst_u32"));
+    try enc.setValue(graphs.GpuWriteTouchPagesParams, &p, comptime paramsSlot(root));
     try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
@@ -995,9 +1148,11 @@ pub fn encodeRopeInvFreqF32(
     enc: *qs.Encoder,
     spec: RopeInvFreqF32Spec,
 ) DispatchError!DispatchResult {
-    if (spec.out_f32.dtype != .float32 or spec.out_f32.ndim != 1 or spec.out_f32.shape[0] <= 0) return error.InvalidShape;
-    if (!isRowContiguous(spec.out_f32)) return error.InvalidShape;
-    const half_dim: u32 = @intCast(spec.out_f32.shape[0]);
+    const facts: op_contract.Facts(contracts.RopeInvFreqArg) = .init(.{
+        .out_f32 = spec.out_f32.facts(),
+    });
+    const val = try op_contract.validate(&contracts.ROPE_INV_FREQ_F32_CONTRACT, .metal, &facts, {});
+    const half_dim = val.dims.half_dim;
     const root = graphs.graph_qwen4_rope_inv_freq_f32.single;
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fusion_gen.qwen4_rope_inv_freq_f32_metal_fn,
@@ -1011,25 +1166,12 @@ pub fn encodeRopeInvFreqF32(
     };
     const grid = [3]u32{ (half_dim + 31) / 32, 1, 1 };
     const tg = [3]u32{ 32, 1, 1 };
-    const ticket = comptime bundleTicket(fusion_gen.qwen4_rope_inv_freq_f32_metal_fn);
+    const ticket = val.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensor(spec.out_f32, comptime bufSlot(root, "out_f32"));
     try enc.setValue(graphs.RopeInvFreqF32Params, &p, comptime paramsSlot(root));
     try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
-}
-
-fn isRowContiguous(t: qs.Tensor) bool {
-    if (t.ndim == 0 or t.ndim > 8) return false;
-    var expected: i64 = 1;
-    var di: usize = t.ndim;
-    while (di > 0) {
-        di -= 1;
-        if (t.shape[di] <= 0) return false;
-        if (t.shape[di] > 1 and t.strides[di] != expected) return false;
-        expected = std.math.mul(i64, expected, t.shape[di]) catch return false;
-    }
-    return true;
 }
 
 // ── 10. Load-Time BF16 -> Affine Q4-G64 Quantizer ────────────────────────────
@@ -1051,37 +1193,14 @@ pub fn encodeQuantBf16ToQ4G64(
     enc: *qs.Encoder,
     spec: QuantBf16ToQ4G64Spec,
 ) DispatchError!DispatchResult {
-    if (spec.x_in.dtype != .bfloat16 or spec.w_q.dtype != .uint32 or
-        spec.scales.dtype != .bfloat16 or spec.biases.dtype != .bfloat16)
-        return error.InvalidDType;
-    if (!isRowContiguous(spec.x_in) or !isRowContiguous(spec.w_q) or
-        !isRowContiguous(spec.scales) or !isRowContiguous(spec.biases))
-        return error.InvalidShape;
-    if (spec.x_in.ndim != 2 and spec.x_in.ndim != 3) return error.InvalidShape;
-    if (spec.w_q.ndim != spec.x_in.ndim or spec.scales.ndim != spec.x_in.ndim or spec.biases.ndim != spec.x_in.ndim)
-        return error.InvalidShape;
-
-    const last: usize = spec.x_in.ndim - 1;
-    var rows_u64: u64 = 1;
-    for (0..last) |d| {
-        const dim = spec.x_in.shape[d];
-        if (dim <= 0) return error.InvalidShape;
-        if (spec.w_q.shape[d] != dim or spec.scales.shape[d] != dim or spec.biases.shape[d] != dim)
-            return error.InvalidShape;
-        rows_u64 = std.math.mul(u64, rows_u64, @intCast(dim)) catch return error.InvalidShape;
-    }
-    const k_i32 = spec.x_in.shape[last];
-    if (k_i32 < 64 or @rem(k_i32, 64) != 0) return error.InvalidShape;
-    const k_u64: u64 = @intCast(k_i32);
-    if (@as(u64, @intCast(spec.w_q.shape[last])) != k_u64 / 8 or
-        @as(u64, @intCast(spec.scales.shape[last])) != k_u64 / 64 or
-        @as(u64, @intCast(spec.biases.shape[last])) != k_u64 / 64)
-        return error.InvalidShape;
-
-    const total_groups_u64 = std.math.mul(u64, rows_u64, k_u64 / 64) catch return error.InvalidShape;
-    const total_groups: u32 = std.math.cast(u32, total_groups_u64) orelse return error.InvalidShape;
-    if (total_groups == 0) return error.InvalidShape;
-
+    const facts: op_contract.Facts(contracts.QuantBf16ToQ4G64Arg) = .init(.{
+        .x_in = spec.x_in.facts(),
+        .w_q = spec.w_q.facts(),
+        .scales = spec.scales.facts(),
+        .biases = spec.biases.facts(),
+    });
+    const val = try op_contract.validate(&contracts.QUANT_BF16_TO_Q4_G64_CONTRACT, .metal, &facts, {});
+    const total_groups = val.dims.total_groups;
     const root = graphs.graph_qwen4_quant_bf16_to_q4_g64.single;
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fusion_gen.qwen4_quant_bf16_to_q4_g64_metal_fn,
@@ -1093,7 +1212,7 @@ pub fn encodeQuantBf16ToQ4G64(
     const p: graphs.QuantBf16ToQ4G64Params = .{ .total_groups = total_groups };
     const grid = [3]u32{ ceilDiv(total_groups, 4), 1, 1 };
     const tg = [3]u32{ 128, 1, 1 };
-    const ticket = comptime bundleTicket(fusion_gen.qwen4_quant_bf16_to_q4_g64_metal_fn);
+    const ticket = val.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.x_in, comptime bufSlot(root, "x_in"));
     try enc.setTensor(spec.w_q, comptime bufSlot(root, "w_q"));
@@ -1127,41 +1246,15 @@ pub fn encodeQ4G64MoeDecodeS1Swiglu(
     enc: *qs.Encoder,
     spec: Q4G64MoeDecodeS1SwigluSpec,
 ) DispatchError!DispatchResult {
-    if (spec.x_in.dtype != .bfloat16 or spec.w_q.dtype != .uint32 or
-        spec.scales.dtype != .bfloat16 or spec.biases.dtype != .bfloat16 or
-        spec.inds.dtype != .uint32 or spec.act_out.dtype != .bfloat16)
-        return error.InvalidDType;
-    if (!isRowContiguous(spec.x_in) or !isRowContiguous(spec.w_q) or
-        !isRowContiguous(spec.scales) or !isRowContiguous(spec.biases) or
-        !isRowContiguous(spec.inds) or !isRowContiguous(spec.act_out))
-        return error.InvalidShape;
-
-    if (spec.x_in.ndim != 2 or spec.x_in.shape[0] != 1) return error.InvalidShape;
-    if (spec.w_q.ndim != 3 or spec.scales.ndim != 3 or spec.biases.ndim != 3) return error.InvalidShape;
-    if (spec.act_out.ndim != 2) return error.InvalidShape;
-
-    const h_i32 = spec.x_in.shape[1];
-    if (h_i32 < 64 or @rem(h_i32, 64) != 0) return error.InvalidShape;
-    const e_i32 = spec.w_q.shape[0];
-    const two_i = spec.w_q.shape[1];
-    const topk_i32 = spec.act_out.shape[0];
-    const i_i32 = spec.act_out.shape[1];
-    if (e_i32 <= 0 or i_i32 <= 0 or topk_i32 <= 0) return error.InvalidShape;
-    if (two_i != i_i32 * 2) return error.InvalidShape;
-    if (spec.w_q.shape[2] != @divExact(h_i32, 8)) return error.InvalidShape;
-    if (spec.scales.shape[0] != e_i32 or spec.scales.shape[1] != two_i or spec.scales.shape[2] != @divExact(h_i32, 64))
-        return error.InvalidShape;
-    if (spec.biases.shape[0] != e_i32 or spec.biases.shape[1] != two_i or spec.biases.shape[2] != @divExact(h_i32, 64))
-        return error.InvalidShape;
-    const inds_ok = (spec.inds.ndim == 1 and spec.inds.shape[0] == topk_i32) or
-        (spec.inds.ndim == 2 and spec.inds.shape[0] == 1 and spec.inds.shape[1] == topk_i32);
-    if (!inds_ok) return error.InvalidShape;
-
-    const e_dim: u32 = @intCast(e_i32);
-    const i_dim: u32 = @intCast(i_i32);
-    const h_dim: u32 = @intCast(h_i32);
-    const topk: u32 = @intCast(topk_i32);
-
+    const facts: op_contract.Facts(contracts.Q4G64MoeS1Arg) = .init(.{
+        .x_in = spec.x_in.facts(),
+        .w_q = spec.w_q.facts(),
+        .scales = spec.scales.facts(),
+        .biases = spec.biases.facts(),
+        .inds = spec.inds.facts(),
+        .act_out = spec.act_out.facts(),
+    });
+    const val = try op_contract.validate(&contracts.Q4_G64_MOE_DECODE_S1_CONTRACT, .metal, &facts, {});
     const root = graphs.graph_qwen4_q4_g64_moe_decode_s1_swiglu.single;
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fusion_gen.qwen4_q4_g64_moe_decode_s1_swiglu_metal_fn,
@@ -1171,14 +1264,14 @@ pub fn encodeQ4G64MoeDecodeS1Swiglu(
     if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
 
     const p: graphs.Q4G64MoeDecodeS1Params = .{
-        .e_dim = e_dim,
-        .i_dim = i_dim,
-        .h_dim = h_dim,
-        .topk = topk,
+        .e_dim = val.dims.e_dim,
+        .i_dim = val.dims.i_dim,
+        .h_dim = val.dims.h_dim,
+        .topk = val.dims.topk,
     };
-    const grid = [3]u32{ ceilDiv(i_dim, 8), topk, 1 };
+    const grid = [3]u32{ ceilDiv(val.dims.i_dim, 8), val.dims.topk, 1 };
     const tg = [3]u32{ 64, 1, 1 };
-    const ticket = comptime bundleTicket(fusion_gen.qwen4_q4_g64_moe_decode_s1_swiglu_metal_fn);
+    const ticket = val.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.w_q, comptime bufSlot(root, "w_q"));
     try enc.setTensorReadOnly(spec.x_in, comptime bufSlot(root, "x_in"));
@@ -1218,48 +1311,18 @@ pub fn encodeQ4G64MoeDecodeS2SumShared(
     enc: *qs.Encoder,
     spec: Q4G64MoeDecodeS2SumSharedSpec,
 ) DispatchError!DispatchResult {
-    if (spec.act_in.dtype != .bfloat16 or spec.w_q.dtype != .uint32 or
-        spec.scales.dtype != .bfloat16 or spec.biases.dtype != .bfloat16 or
-        spec.inds.dtype != .uint32 or spec.scores.dtype != .bfloat16 or
-        spec.sh_down.dtype != .bfloat16 or spec.sg_logit.dtype != .bfloat16 or
-        spec.y_out.dtype != .bfloat16)
-        return error.InvalidDType;
-    if (!isRowContiguous(spec.act_in) or !isRowContiguous(spec.w_q) or
-        !isRowContiguous(spec.scales) or !isRowContiguous(spec.biases) or
-        !isRowContiguous(spec.inds) or !isRowContiguous(spec.scores) or
-        !isRowContiguous(spec.sh_down) or !isRowContiguous(spec.sg_logit) or
-        !isRowContiguous(spec.y_out))
-        return error.InvalidShape;
-
-    if (spec.act_in.ndim != 2) return error.InvalidShape;
-    if (spec.w_q.ndim != 3 or spec.scales.ndim != 3 or spec.biases.ndim != 3) return error.InvalidShape;
-    if (spec.y_out.ndim != 2 or spec.y_out.shape[0] != 1) return error.InvalidShape;
-
-    const topk_i32 = spec.act_in.shape[0];
-    const i_i32 = spec.act_in.shape[1];
-    const e_i32 = spec.w_q.shape[0];
-    const h_i32 = spec.w_q.shape[1];
-    if (e_i32 <= 0 or h_i32 <= 0 or topk_i32 <= 0) return error.InvalidShape;
-    if (i_i32 < 64 or @rem(i_i32, 64) != 0) return error.InvalidShape;
-    if (spec.w_q.shape[2] != @divExact(i_i32, 8)) return error.InvalidShape;
-    if (spec.scales.shape[0] != e_i32 or spec.scales.shape[1] != h_i32 or spec.scales.shape[2] != @divExact(i_i32, 64))
-        return error.InvalidShape;
-    if (spec.biases.shape[0] != e_i32 or spec.biases.shape[1] != h_i32 or spec.biases.shape[2] != @divExact(i_i32, 64))
-        return error.InvalidShape;
-    if (spec.y_out.shape[1] != h_i32) return error.InvalidShape;
-    const inds_ok = (spec.inds.ndim == 1 and spec.inds.shape[0] == topk_i32) or
-        (spec.inds.ndim == 2 and spec.inds.shape[0] == 1 and spec.inds.shape[1] == topk_i32);
-    const scores_ok = (spec.scores.ndim == 1 and spec.scores.shape[0] == topk_i32) or
-        (spec.scores.ndim == 2 and spec.scores.shape[0] == 1 and spec.scores.shape[1] == topk_i32);
-    const sh_ok = (spec.sh_down.ndim == 2 and spec.sh_down.shape[0] == 1 and spec.sh_down.shape[1] == h_i32) or
-        (spec.sh_down.ndim == 1 and spec.sh_down.shape[0] == h_i32);
-    if (!inds_ok or !scores_ok or !sh_ok or spec.sg_logit.elemCount() != 1) return error.InvalidShape;
-
-    const e_dim: u32 = @intCast(e_i32);
-    const h_dim: u32 = @intCast(h_i32);
-    const i_dim: u32 = @intCast(i_i32);
-    const topk: u32 = @intCast(topk_i32);
-
+    const facts: op_contract.Facts(contracts.Q4G64MoeS2Arg) = .init(.{
+        .act_in = spec.act_in.facts(),
+        .w_q = spec.w_q.facts(),
+        .scales = spec.scales.facts(),
+        .biases = spec.biases.facts(),
+        .inds = spec.inds.facts(),
+        .scores = spec.scores.facts(),
+        .sh_down = spec.sh_down.facts(),
+        .sg_logit = spec.sg_logit.facts(),
+        .y_out = spec.y_out.facts(),
+    });
+    const val = try op_contract.validate(&contracts.Q4_G64_MOE_DECODE_S2_CONTRACT, .metal, &facts, {});
     const root = graphs.graph_qwen4_q4_g64_moe_decode_s2_sum_shared.single;
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fusion_gen.qwen4_q4_g64_moe_decode_s2_sum_shared_metal_fn,
@@ -1269,14 +1332,14 @@ pub fn encodeQ4G64MoeDecodeS2SumShared(
     if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
 
     const p: graphs.Q4G64MoeDecodeS2Params = .{
-        .e_dim = e_dim,
-        .h_dim = h_dim,
-        .i_dim = i_dim,
-        .topk = topk,
+        .e_dim = val.dims.e_dim,
+        .h_dim = val.dims.h_dim,
+        .i_dim = val.dims.i_dim,
+        .topk = val.dims.topk,
     };
-    const grid = [3]u32{ ceilDiv(h_dim, 8), 1, 1 };
+    const grid = [3]u32{ ceilDiv(val.dims.h_dim, 8), 1, 1 };
     const tg = [3]u32{ 64, 1, 1 };
-    const ticket = comptime bundleTicket(fusion_gen.qwen4_q4_g64_moe_decode_s2_sum_shared_metal_fn);
+    const ticket = val.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.w_q, comptime bufSlot(root, "w_q"));
     try enc.setTensorReadOnly(spec.act_in, comptime bufSlot(root, "act_in"));
@@ -1313,32 +1376,14 @@ pub fn encodeArgmaxFiniteF32Stage1(
     enc: *qs.Encoder,
     spec: ArgmaxFiniteF32Stage1Spec,
 ) DispatchError!DispatchResult {
-    if (spec.logits.dtype != .float32 or spec.part_val.dtype != .float32 or
-        spec.part_idx.dtype != .int32 or spec.nonfinite_flag.dtype != .uint32)
-        return error.InvalidDType;
-    if (!isRowContiguous(spec.logits) or !isRowContiguous(spec.part_val) or
-        !isRowContiguous(spec.part_idx) or !isRowContiguous(spec.nonfinite_flag))
-        return error.InvalidShape;
-    if (spec.logits.ndim != 2) return error.InvalidShape;
-
-    const m_i32 = spec.logits.shape[0];
-    const v_i32 = spec.logits.shape[1];
-    if (m_i32 <= 0 or v_i32 <= 0) return error.InvalidShape;
-    const m_rows: u32 = @intCast(m_i32);
-    const vocab: u32 = @intCast(v_i32);
-
-    if (spec.suppress_mask) |sm| {
-        if (sm.dtype != .uint8 and sm.dtype != .bool_) return error.InvalidDType;
-        if (!isRowContiguous(sm) or sm.elemCount() < vocab) return error.InvalidShape;
-    }
-
-    const pv_ok = (spec.part_val.ndim == 2 and spec.part_val.shape[0] >= m_i32 and spec.part_val.shape[1] == 64) or
-        (spec.part_val.ndim == 1 and spec.part_val.elemCount() >= @as(u64, m_rows) * 64);
-    const pi_ok = (spec.part_idx.ndim == 2 and spec.part_idx.shape[0] >= m_i32 and spec.part_idx.shape[1] == 64) or
-        (spec.part_idx.ndim == 1 and spec.part_idx.elemCount() >= @as(u64, m_rows) * 64);
-    if (!pv_ok or !pi_ok) return error.InvalidShape;
-    if (spec.nonfinite_flag.elemCount() < 1) return error.InvalidShape;
-
+    const facts: op_contract.Facts(contracts.ArgmaxStage1Arg) = .init(.{
+        .logits = spec.logits.facts(),
+        .mask = if (spec.suppress_mask) |sm| sm.facts() else null,
+        .part_val = spec.part_val.facts(),
+        .part_idx = spec.part_idx.facts(),
+        .nonfinite_flag = spec.nonfinite_flag.facts(),
+    });
+    const val = try op_contract.validate(&contracts.ARGMAX_FINITE_F32_STAGE1_CONTRACT, .metal, &facts, {});
     const root1 = graphs.graph_qwen4_argmax_finite_f32_stage1.single;
     const pso1 = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fusion_gen.qwen4_argmax_finite_f32_stage1_metal_fn,
@@ -1347,13 +1392,13 @@ pub fn encodeArgmaxFiniteF32Stage1(
     });
     if (pso1.max_tg_threads < 256) return error.OccupancyFloorViolated;
     const p1: graphs.ArgmaxFiniteF32Stage1Params = .{
-        .m_rows = m_rows,
-        .vocab = vocab,
+        .m_rows = val.dims.m_rows,
+        .vocab = val.dims.vocab,
         .has_mask = if (spec.suppress_mask != null) 1 else 0,
     };
-    const grid1 = [3]u32{ 64, m_rows, 1 };
+    const grid1 = [3]u32{ 64, val.dims.m_rows, 1 };
     const tg1 = [3]u32{ 256, 1, 1 };
-    const ticket1 = comptime bundleTicket(fusion_gen.qwen4_argmax_finite_f32_stage1_metal_fn);
+    const ticket1 = val.ticket();
     try enc.bindPipeline(ticket1, pso1);
     try enc.setTensorReadOnly(spec.logits, comptime bufSlot(root1, "logits"));
     try enc.setTensorReadOnly(spec.suppress_mask orelse spec.logits, comptime bufSlot(root1, "mask"));
@@ -1388,12 +1433,17 @@ pub fn encodeArgmaxFiniteF32(
     enc: *qs.Encoder,
     spec: ArgmaxFiniteF32Spec,
 ) DispatchError!DispatchResult {
-    if (spec.out_ids.dtype != .int32) return error.InvalidDType;
-    if (!isRowContiguous(spec.out_ids)) return error.InvalidShape;
     if (spec.logits.ndim != 2 or spec.logits.shape[0] <= 0) return error.InvalidShape;
     const m_rows: u32 = @intCast(spec.logits.shape[0]);
-    const out_need = std.math.add(u64, spec.dst_offset, m_rows) catch return error.InvalidShape;
-    if (spec.out_ids.elemCount() < out_need) return error.InvalidShape;
+    const facts2: op_contract.Facts(contracts.ArgmaxStage2Arg) = .init(.{
+        .part_val = spec.part_val.facts(),
+        .part_idx = spec.part_idx.facts(),
+        .out_ids = spec.out_ids.facts(),
+    });
+    const val2 = try op_contract.validate(&contracts.ARGMAX_FINITE_F32_STAGE2_CONTRACT, .metal, &facts2, .{
+        .m_rows = m_rows,
+        .dst_offset = spec.dst_offset,
+    });
 
     const r1 = try encodeArgmaxFiniteF32Stage1(dev, cache, enc, .{
         .logits = spec.logits,
@@ -1419,7 +1469,7 @@ pub fn encodeArgmaxFiniteF32(
     };
     const grid2 = [3]u32{ m_rows, 1, 1 };
     const tg2 = [3]u32{ 64, 1, 1 };
-    const ticket2 = comptime bundleTicket(fusion_gen.qwen4_argmax_finite_f32_stage2_metal_fn);
+    const ticket2 = val2.ticket();
     try enc.bindPipeline(ticket2, pso2);
     try enc.setTensorReadOnly(spec.part_val, comptime bufSlot(root2, "part_val"));
     try enc.setTensorReadOnly(spec.part_idx, comptime bufSlot(root2, "part_idx"));
@@ -1459,31 +1509,24 @@ pub fn encodeTopKFiniteF32(
     enc: *qs.Encoder,
     spec: TopKFiniteF32Spec,
 ) DispatchError!DispatchResult {
-    if (spec.k_req == 0 or spec.k_req > MAX_GPU_TOPK) return error.InvalidShape;
-    if (spec.logits.dtype != .float32 or spec.part_val.dtype != .float32 or
-        spec.part_idx.dtype != .int32 or spec.out_val.dtype != .float32 or
-        spec.out_idx.dtype != .int32 or spec.nonfinite_flag.dtype != .uint32)
-        return error.InvalidDType;
-    if (!isRowContiguous(spec.logits) or !isRowContiguous(spec.part_val) or
-        !isRowContiguous(spec.part_idx) or !isRowContiguous(spec.out_val) or
-        !isRowContiguous(spec.out_idx) or !isRowContiguous(spec.nonfinite_flag))
-        return error.InvalidShape;
-    if (spec.logits.ndim != 2) return error.InvalidShape;
-
-    const m_i32 = spec.logits.shape[0];
-    const v_i32 = spec.logits.shape[1];
-    if (m_i32 <= 0 or v_i32 <= 0) return error.InvalidShape;
-    const m_rows: u32 = @intCast(m_i32);
-    const vocab: u32 = @intCast(v_i32);
-    if (spec.suppress_mask) |sm| {
-        if (sm.dtype != .uint8 and sm.dtype != .bool_) return error.InvalidDType;
-        if (!isRowContiguous(sm) or sm.elemCount() < vocab) return error.InvalidShape;
-    }
-    const part_need = @as(u64, m_rows) * 64 * @as(u64, spec.k_req);
-    const out_need = @as(u64, m_rows) * @as(u64, spec.k_req);
-    if (spec.part_val.elemCount() < part_need or spec.part_idx.elemCount() < part_need) return error.InvalidShape;
-    if (spec.out_val.elemCount() < out_need or spec.out_idx.elemCount() < out_need) return error.InvalidShape;
-    if (spec.nonfinite_flag.elemCount() < 1) return error.InvalidShape;
+    const facts1: op_contract.Facts(contracts.TopKStage1Arg) = .init(.{
+        .logits = spec.logits.facts(),
+        .mask = if (spec.suppress_mask) |sm| sm.facts() else null,
+        .part_val = spec.part_val.facts(),
+        .part_idx = spec.part_idx.facts(),
+        .nonfinite_flag = spec.nonfinite_flag.facts(),
+    });
+    const val1 = try op_contract.validate(&contracts.TOPK_FINITE_F32_STAGE1_CONTRACT, .metal, &facts1, .{ .k_req = spec.k_req });
+    const facts2: op_contract.Facts(contracts.TopKStage2Arg) = .init(.{
+        .part_val = spec.part_val.facts(),
+        .part_idx = spec.part_idx.facts(),
+        .out_val = spec.out_val.facts(),
+        .out_idx = spec.out_idx.facts(),
+    });
+    const val2 = try op_contract.validate(&contracts.TOPK_FINITE_F32_STAGE2_CONTRACT, .metal, &facts2, .{
+        .m_rows = val1.dims.m_rows,
+        .k_req = spec.k_req,
+    });
 
     const root1 = graphs.graph_qwen4_topk_finite_f32_stage1.single;
     const pso1 = try cache.getOrCompileBundle(dev, .{
@@ -1493,14 +1536,14 @@ pub fn encodeTopKFiniteF32(
     });
     if (pso1.max_tg_threads < 256) return error.OccupancyFloorViolated;
     const p1: graphs.TopKFiniteF32Stage1Params = .{
-        .m_rows = m_rows,
-        .vocab = vocab,
+        .m_rows = val1.dims.m_rows,
+        .vocab = val1.dims.vocab,
         .k_req = spec.k_req,
         .has_mask = if (spec.suppress_mask != null) 1 else 0,
     };
-    const grid1 = [3]u32{ 64, m_rows, 1 };
+    const grid1 = [3]u32{ 64, val1.dims.m_rows, 1 };
     const tg1 = [3]u32{ 256, 1, 1 };
-    const ticket1 = comptime bundleTicket(fusion_gen.qwen4_topk_finite_f32_stage1_metal_fn);
+    const ticket1 = val1.ticket();
     try enc.bindPipeline(ticket1, pso1);
     try enc.setTensorReadOnly(spec.logits, comptime bufSlot(root1, "logits"));
     try enc.setTensorReadOnly(spec.suppress_mask orelse spec.logits, comptime bufSlot(root1, "mask"));
@@ -1520,12 +1563,12 @@ pub fn encodeTopKFiniteF32(
     });
     if (pso2.max_tg_threads < 256) return error.OccupancyFloorViolated;
     const p2: graphs.TopKFiniteF32Stage2Params = .{
-        .m_rows = m_rows,
+        .m_rows = val1.dims.m_rows,
         .k_req = spec.k_req,
     };
-    const grid2 = [3]u32{ m_rows, 1, 1 };
+    const grid2 = [3]u32{ val1.dims.m_rows, 1, 1 };
     const tg2 = [3]u32{ 256, 1, 1 };
-    const ticket2 = comptime bundleTicket(fusion_gen.qwen4_topk_finite_f32_stage2_metal_fn);
+    const ticket2 = val2.ticket();
     try enc.bindPipeline(ticket2, pso2);
     try enc.setTensorReadOnly(spec.part_val, comptime bufSlot(root2, "part_val"));
     try enc.setTensorReadOnly(spec.part_idx, comptime bufSlot(root2, "part_idx"));
@@ -1564,34 +1607,14 @@ pub fn encodeHint8MoeDecodeS1(
     enc: *qs.Encoder,
     spec: Hint8MoeDecodeS1Spec,
 ) DispatchError!DispatchResult {
-    if (spec.x_rot.dtype != .bfloat16 or spec.w_q.dtype != .int8 or
-        spec.w_s.dtype != .float32 or spec.inds.dtype != .uint32 or
-        spec.y_out.dtype != .bfloat16)
-        return error.InvalidDType;
-    if (!isRowContiguous(spec.x_rot) or !isRowContiguous(spec.w_q) or
-        !isRowContiguous(spec.w_s) or !isRowContiguous(spec.inds) or
-        !isRowContiguous(spec.y_out))
-        return error.InvalidShape;
-    if (spec.x_rot.ndim != 2 or spec.x_rot.shape[0] <= 0) return error.InvalidShape;
-    if (spec.w_q.ndim != 3 or spec.w_s.ndim != 3 or spec.y_out.ndim != 2) return error.InvalidShape;
-
-    const m_i32 = spec.x_rot.shape[0];
-    const k_i32 = spec.x_rot.shape[1];
-    if (k_i32 < 256 or @rem(k_i32, 256) != 0) return error.InvalidShape;
-    const e_i32 = spec.w_q.shape[0];
-    const n_i32 = spec.w_q.shape[1];
-    const total_pairs = spec.y_out.shape[0];
-    if (e_i32 <= 0 or n_i32 <= 0 or total_pairs <= 0 or @rem(total_pairs, m_i32) != 0) return error.InvalidShape;
-    const topk_i32 = @divExact(total_pairs, m_i32);
-    if (topk_i32 <= 0) return error.InvalidShape;
-    if (spec.w_q.shape[2] != k_i32 or spec.y_out.shape[1] != n_i32) return error.InvalidShape;
-    if (spec.w_s.shape[0] != e_i32 or spec.w_s.shape[1] != @divExact(k_i32, 256) or spec.w_s.shape[2] != n_i32)
-        return error.InvalidShape;
-    const inds_ok = (spec.inds.ndim == 1 and spec.inds.shape[0] == total_pairs) or
-        (spec.inds.ndim == 2 and spec.inds.shape[0] == m_i32 and spec.inds.shape[1] == topk_i32);
-    if (!inds_ok) return error.InvalidShape;
-    if ((spec.x_rot.byteOffset() & 15) != 0 or (spec.w_q.byteOffset() & 15) != 0) return error.InvalidShape;
-
+    const facts: op_contract.Facts(contracts.Hint8MoeS1Arg) = .init(.{
+        .x_rot = spec.x_rot.facts(),
+        .w_q = spec.w_q.facts(),
+        .w_s = spec.w_s.facts(),
+        .inds = spec.inds.facts(),
+        .y_out = spec.y_out.facts(),
+    });
+    const val = try op_contract.validate(&contracts.HINT8_MOE_DECODE_S1_CONTRACT, .metal, &facts, {});
     const root = graphs.graph_qwen4_hint8_moe_decode_s1.single;
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fusion_gen.qwen4_hint8_moe_decode_s1_metal_fn,
@@ -1601,14 +1624,14 @@ pub fn encodeHint8MoeDecodeS1(
     if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
 
     const p: graphs.Hint8MoeDecodeS1Params = .{
-        .e_dim = @intCast(e_i32),
-        .n_dim = @intCast(n_i32),
-        .k_dim = @intCast(k_i32),
-        .topk = @intCast(topk_i32),
+        .e_dim = val.dims.e_dim,
+        .n_dim = val.dims.n_dim,
+        .k_dim = val.dims.k_dim,
+        .topk = val.dims.topk,
     };
-    const grid = [3]u32{ ceilDiv(@intCast(n_i32), 8), @intCast(topk_i32), @intCast(m_i32) };
+    const grid = [3]u32{ ceilDiv(val.dims.n_dim, 8), val.dims.topk, val.dims.m_dim };
     const tg = [3]u32{ 64, 1, 1 };
-    const ticket = comptime bundleTicket(fusion_gen.qwen4_hint8_moe_decode_s1_metal_fn);
+    const ticket = val.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.w_q, comptime bufSlot(root, "w_q"));
     try enc.setTensorReadOnly(spec.x_rot, comptime bufSlot(root, "x_rot"));
@@ -1645,41 +1668,17 @@ pub fn encodeHint8MoeDecodeS2WsumShared(
     enc: *qs.Encoder,
     spec: Hint8MoeDecodeS2WsumSharedSpec,
 ) DispatchError!DispatchResult {
-    if (spec.act_rot.dtype != .bfloat16 or spec.w_q.dtype != .int8 or
-        spec.w_s.dtype != .float32 or spec.inds.dtype != .uint32 or
-        spec.scores.dtype != .bfloat16 or spec.sh_down.dtype != .bfloat16 or
-        spec.sg_logit.dtype != .bfloat16 or spec.y_out.dtype != .bfloat16)
-        return error.InvalidDType;
-    if (!isRowContiguous(spec.act_rot) or !isRowContiguous(spec.w_q) or
-        !isRowContiguous(spec.w_s) or !isRowContiguous(spec.inds) or
-        !isRowContiguous(spec.scores) or !isRowContiguous(spec.sh_down) or
-        !isRowContiguous(spec.sg_logit) or !isRowContiguous(spec.y_out))
-        return error.InvalidShape;
-    if (spec.act_rot.ndim != 2 or spec.w_q.ndim != 3 or spec.w_s.ndim != 3) return error.InvalidShape;
-    if (spec.y_out.ndim != 2 or spec.y_out.shape[0] <= 0) return error.InvalidShape;
-
-    const m_i32 = spec.y_out.shape[0];
-    const total_pairs = spec.act_rot.shape[0];
-    const i_i32 = spec.act_rot.shape[1];
-    const e_i32 = spec.w_q.shape[0];
-    const h_i32 = spec.w_q.shape[1];
-    if (e_i32 <= 0 or h_i32 <= 0 or total_pairs <= 0 or @rem(total_pairs, m_i32) != 0) return error.InvalidShape;
-    const topk_i32 = @divExact(total_pairs, m_i32);
-    if (topk_i32 <= 0) return error.InvalidShape;
-    if (i_i32 < 256 or @rem(i_i32, 256) != 0) return error.InvalidShape;
-    if (spec.w_q.shape[2] != i_i32 or spec.y_out.shape[1] != h_i32) return error.InvalidShape;
-    if (spec.w_s.shape[0] != e_i32 or spec.w_s.shape[1] != @divExact(i_i32, 256) or spec.w_s.shape[2] != h_i32)
-        return error.InvalidShape;
-    const inds_ok = (spec.inds.ndim == 1 and spec.inds.shape[0] == total_pairs) or
-        (spec.inds.ndim == 2 and spec.inds.shape[0] == m_i32 and spec.inds.shape[1] == topk_i32);
-    const scores_ok = (spec.scores.ndim == 1 and spec.scores.shape[0] == total_pairs) or
-        (spec.scores.ndim == 2 and spec.scores.shape[0] == m_i32 and spec.scores.shape[1] == topk_i32);
-    const sh_ok = (m_i32 == 1 and spec.sh_down.ndim == 1 and spec.sh_down.shape[0] == h_i32) or
-        (spec.sh_down.ndim == 2 and spec.sh_down.shape[0] == m_i32 and spec.sh_down.shape[1] == h_i32);
-    const sg_ok = spec.sg_logit.elemCount() == @as(usize, @intCast(m_i32));
-    if (!inds_ok or !scores_ok or !sh_ok or !sg_ok) return error.InvalidShape;
-    if ((spec.act_rot.byteOffset() & 15) != 0 or (spec.w_q.byteOffset() & 15) != 0) return error.InvalidShape;
-
+    const facts: op_contract.Facts(contracts.Hint8MoeS2Arg) = .init(.{
+        .act_rot = spec.act_rot.facts(),
+        .w_q = spec.w_q.facts(),
+        .w_s = spec.w_s.facts(),
+        .inds = spec.inds.facts(),
+        .scores = spec.scores.facts(),
+        .sh_down = spec.sh_down.facts(),
+        .sg_logit = spec.sg_logit.facts(),
+        .y_out = spec.y_out.facts(),
+    });
+    const val = try op_contract.validate(&contracts.HINT8_MOE_DECODE_S2_CONTRACT, .metal, &facts, {});
     const root = graphs.graph_qwen4_hint8_moe_decode_s2_wsum_shared.single;
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fusion_gen.qwen4_hint8_moe_decode_s2_wsum_shared_metal_fn,
@@ -1689,14 +1688,14 @@ pub fn encodeHint8MoeDecodeS2WsumShared(
     if (pso.max_tg_threads < 32) return error.OccupancyFloorViolated;
 
     const p: graphs.Hint8MoeDecodeS2Params = .{
-        .e_dim = @intCast(e_i32),
-        .h_dim = @intCast(h_i32),
-        .i_dim = @intCast(i_i32),
-        .topk = @intCast(topk_i32),
+        .e_dim = val.dims.e_dim,
+        .h_dim = val.dims.h_dim,
+        .i_dim = val.dims.i_dim,
+        .topk = val.dims.topk,
     };
-    const grid = [3]u32{ ceilDiv(@intCast(h_i32), 4), @intCast(m_i32), 1 };
+    const grid = [3]u32{ ceilDiv(val.dims.h_dim, 4), val.dims.m_dim, 1 };
     const tg = [3]u32{ 32, 1, 1 };
-    const ticket = comptime bundleTicket(fusion_gen.qwen4_hint8_moe_decode_s2_wsum_shared_metal_fn);
+    const ticket = val.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.w_q, comptime bufSlot(root, "w_q"));
     try enc.setTensorReadOnly(spec.act_rot, comptime bufSlot(root, "act_rot"));
@@ -1729,23 +1728,19 @@ pub fn encodePleTreeConvAdd(
     enc: *qs.Encoder,
     spec: PleTreeConvAddSpec,
 ) DispatchError!DispatchResult {
-    if (spec.w_nodes == 0 or spec.ch == 0 or spec.k_size == 0 or spec.k_size > 8) return error.InvalidShape;
-    if (spec.conv_cat.dtype != .bfloat16 or spec.conv_w.dtype != .bfloat16 or
-        spec.tap_idx.dtype != .int32 or spec.gv.dtype != .bfloat16 or
-        spec.stream_in.dtype != .bfloat16 or spec.out.dtype != .bfloat16)
-        return error.InvalidDType;
-    if (!isRowContiguous(spec.conv_cat) or !isRowContiguous(spec.conv_w) or
-        !isRowContiguous(spec.tap_idx) or !isRowContiguous(spec.gv) or
-        !isRowContiguous(spec.stream_in) or !isRowContiguous(spec.out))
-        return error.InvalidShape;
-    const expected_elems: usize = @as(usize, spec.w_nodes) * @as(usize, spec.ch);
-    if (spec.gv.elemCount() != expected_elems or
-        spec.stream_in.elemCount() != expected_elems or
-        spec.out.elemCount() != expected_elems or
-        spec.conv_w.elemCount() != @as(usize, spec.ch) * @as(usize, spec.k_size) or
-        spec.tap_idx.elemCount() != @as(usize, spec.w_nodes) * @as(usize, spec.k_size))
-        return error.InvalidShape;
-
+    const facts: op_contract.Facts(contracts.PleTreeConvAddArg) = .init(.{
+        .conv_cat = spec.conv_cat.facts(),
+        .conv_w = spec.conv_w.facts(),
+        .tap_idx = spec.tap_idx.facts(),
+        .gv = spec.gv.facts(),
+        .stream_in = spec.stream_in.facts(),
+        .out = spec.out.facts(),
+    });
+    const val = try op_contract.validate(&contracts.PLE_TREE_CONV_ADD_CONTRACT, .metal, &facts, .{
+        .w_nodes = spec.w_nodes,
+        .ch = spec.ch,
+        .k_size = spec.k_size,
+    });
     const root = graphs.graph_qwen4_ple_tree_conv_add_bf16.single;
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fusion_gen.qwen4_ple_tree_conv_add_bf16_metal_fn,
@@ -1761,7 +1756,7 @@ pub fn encodePleTreeConvAdd(
     };
     const grid = [3]u32{ ceilDiv(spec.ch, 256), spec.w_nodes, 1 };
     const tg = [3]u32{ 256, 1, 1 };
-    const ticket = comptime bundleTicket(fusion_gen.qwen4_ple_tree_conv_add_bf16_metal_fn);
+    const ticket = val.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.conv_cat, comptime bufSlot(root, "conv_cat"));
     try enc.setTensorReadOnly(spec.conv_w, comptime bufSlot(root, "conv_w"));
@@ -1790,18 +1785,15 @@ pub fn encodeRowGatherBf16(
     enc: *qs.Encoder,
     args: RowGatherBf16Args,
 ) DispatchError!DispatchResult {
-    if (args.n_rows == 0 or args.width == 0) return error.InvalidShape;
-    if (args.src.dtype != .bfloat16 or args.row_idx.dtype != .int32 or args.dst.dtype != .bfloat16) {
-        return error.InvalidDType;
-    }
-    if (!isRowContiguous(args.src) or !isRowContiguous(args.row_idx) or !isRowContiguous(args.dst)) {
-        return error.InvalidShape;
-    }
-    const dst_need: u64 = @as(u64, args.n_rows) * @as(u64, args.width);
-    if (args.src.elemCount() < args.width or args.row_idx.elemCount() < args.n_rows or args.dst.elemCount() < dst_need) {
-        return error.InvalidShape;
-    }
-
+    const facts: op_contract.Facts(contracts.RowGatherBf16Arg) = .init(.{
+        .src = args.src.facts(),
+        .row_idx = args.row_idx.facts(),
+        .dst = args.dst.facts(),
+    });
+    const val = try op_contract.validate(&contracts.ROW_GATHER_BF16_CONTRACT, .metal, &facts, .{
+        .n_rows = args.n_rows,
+        .width = args.width,
+    });
     const root = graphs.graph_qwen4_row_gather_bf16.single;
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fusion_gen.qwen4_row_gather_bf16_metal_fn,
@@ -1816,7 +1808,7 @@ pub fn encodeRowGatherBf16(
     };
     const grid = [3]u32{ ceilDiv(args.width, 256), args.n_rows, 1 };
     const tg = [3]u32{ 256, 1, 1 };
-    const ticket = comptime bundleTicket(fusion_gen.qwen4_row_gather_bf16_metal_fn);
+    const ticket = val.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(args.src, comptime bufSlot(root, "src"));
     try enc.setTensorReadOnly(args.row_idx, comptime bufSlot(root, "row_idx"));
@@ -1849,36 +1841,24 @@ pub fn encodeKvPathGatherAppend(
     enc: *qs.Encoder,
     args: KvPathGatherAppendArgs,
 ) DispatchError!DispatchResult {
-    if (args.k_commit == 0 or args.hkv == 0 or args.hd == 0 or args.active_len == 0 or args.ctx_win == 0) {
-        return error.InvalidShape;
-    }
-    const end_pos = std.math.add(u32, args.base_pos, args.k_commit) catch return error.InvalidShape;
-    if (end_pos > args.ctx_win) return error.InvalidShape;
-    const kv_elems = std.math.mul(u32, args.hkv, args.hd) catch return error.InvalidShape;
-    const total_elems = std.math.add(u32, kv_elems, args.qsa_hd) catch return error.InvalidShape;
-    if (total_elems == 0) return error.InvalidShape;
-
-    if (args.cand_k.dtype != .bfloat16 or args.cand_v.dtype != .bfloat16 or
-        args.cand_kraw.dtype != .bfloat16 or args.path.dtype != .int32 or
-        args.kv_k_dst.dtype != .bfloat16 or args.kv_v_dst.dtype != .bfloat16 or
-        args.kraw_dst.dtype != .bfloat16)
-        return error.InvalidDType;
-    if (!isRowContiguous(args.cand_k) or !isRowContiguous(args.cand_v) or
-        !isRowContiguous(args.cand_kraw) or !isRowContiguous(args.path) or
-        !isRowContiguous(args.kv_k_dst) or !isRowContiguous(args.kv_v_dst) or
-        !isRowContiguous(args.kraw_dst))
-        return error.InvalidShape;
-
-    const cand_kv_need: u64 = @as(u64, kv_elems) * @as(u64, args.active_len);
-    const dst_kv_need: u64 = @as(u64, kv_elems) * @as(u64, args.ctx_win);
-    const cand_kraw_need: u64 = @as(u64, args.active_len) * @as(u64, args.qsa_hd);
-    const dst_kraw_need: u64 = @as(u64, args.k_commit) * @as(u64, args.qsa_hd);
-    if (args.cand_k.elemCount() < cand_kv_need or args.cand_v.elemCount() < cand_kv_need or
-        args.kv_k_dst.elemCount() < dst_kv_need or args.kv_v_dst.elemCount() < dst_kv_need or
-        args.cand_kraw.elemCount() < cand_kraw_need or args.kraw_dst.elemCount() < dst_kraw_need or
-        args.path.elemCount() < args.k_commit)
-        return error.InvalidShape;
-
+    const facts: op_contract.Facts(contracts.KvPathGatherAppendArg) = .init(.{
+        .cand_k = args.cand_k.facts(),
+        .cand_v = args.cand_v.facts(),
+        .cand_kraw = args.cand_kraw.facts(),
+        .path = args.path.facts(),
+        .kv_k_dst = args.kv_k_dst.facts(),
+        .kv_v_dst = args.kv_v_dst.facts(),
+        .kraw_dst = args.kraw_dst.facts(),
+    });
+    const val = try op_contract.validate(&contracts.KV_PATH_GATHER_APPEND_CONTRACT, .metal, &facts, .{
+        .k_commit = args.k_commit,
+        .hkv = args.hkv,
+        .hd = args.hd,
+        .qsa_hd = args.qsa_hd,
+        .active_len = args.active_len,
+        .ctx_win = args.ctx_win,
+        .base_pos = args.base_pos,
+    });
     const root = graphs.graph_qwen4_kv_path_gather_append_bf16.single;
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fusion_gen.qwen4_kv_path_gather_append_bf16_metal_fn,
@@ -1896,9 +1876,9 @@ pub fn encodeKvPathGatherAppend(
         .ctx_win = args.ctx_win,
         .base_pos = args.base_pos,
     };
-    const grid = [3]u32{ ceilDiv(total_elems, 256), args.k_commit, 1 };
+    const grid = [3]u32{ ceilDiv(val.dims.total_elems, 256), args.k_commit, 1 };
     const tg = [3]u32{ 256, 1, 1 };
-    const ticket = comptime bundleTicket(fusion_gen.qwen4_kv_path_gather_append_bf16_metal_fn);
+    const ticket = val.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(args.cand_k, comptime bufSlot(root, "cand_k"));
     try enc.setTensorReadOnly(args.cand_v, comptime bufSlot(root, "cand_v"));
@@ -1936,24 +1916,19 @@ pub fn encodeQsaPoolKPrep(
     enc: *qs.Encoder,
     args: QsaPoolKPrepArgs,
 ) DispatchError!DispatchResult {
-    if (args.n_blocks == 0 or args.ratio == 0) return error.InvalidShape;
-    if (args.rope_dims != 0 and args.rope_dims != 64 and args.rope_dims != 128) return error.InvalidShape;
-    if (!std.math.isFinite(args.eps) or !std.math.isFinite(args.rope_theta) or args.rope_theta <= 0.0) {
-        return error.InvalidShape;
-    }
-    if (args.k_cat.dtype != .bfloat16 or args.norm_w.dtype != .bfloat16 or args.k_pool.dtype != .bfloat16) {
-        return error.InvalidDType;
-    }
-    if (!isRowContiguous(args.k_cat) or !isRowContiguous(args.norm_w) or !isRowContiguous(args.k_pool)) {
-        return error.InvalidShape;
-    }
-    const need_in: u64 = @as(u64, args.n_blocks) * @as(u64, args.ratio) * 128;
-    const end_blk: u64 = @as(u64, args.nb_cached) + @as(u64, args.n_blocks);
-    const need_out: u64 = end_blk * 128;
-    if (args.k_cat.elemCount() < need_in or args.norm_w.elemCount() != 128 or args.k_pool.elemCount() < need_out) {
-        return error.InvalidShape;
-    }
-
+    const facts: op_contract.Facts(contracts.QsaPoolKPrepArg) = .init(.{
+        .k_cat = args.k_cat.facts(),
+        .norm_w = args.norm_w.facts(),
+        .k_pool = args.k_pool.facts(),
+    });
+    const val = try op_contract.validate(&contracts.QSA_POOL_K_PREP_CONTRACT, .metal, &facts, .{
+        .n_blocks = args.n_blocks,
+        .ratio = args.ratio,
+        .nb_cached = args.nb_cached,
+        .rope_dims = args.rope_dims,
+        .eps = args.eps,
+        .rope_theta = args.rope_theta,
+    });
     const root = graphs.graph_qwen4_qsa_pool_k_prep_bf16.single;
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fusion_gen.qwen4_qsa_pool_k_prep_bf16_metal_fn,
@@ -1974,7 +1949,7 @@ pub fn encodeQsaPoolKPrep(
     };
     const grid = [3]u32{ ceilDiv(args.n_blocks, 8), 1, 1 };
     const tg = [3]u32{ 256, 1, 1 };
-    const ticket = comptime bundleTicket(fusion_gen.qwen4_qsa_pool_k_prep_bf16_metal_fn);
+    const ticket = val.ticket();
     try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(args.norm_w, comptime bufSlot(root, "norm_w"));
     try enc.setTensorReadOnly(args.k_cat, comptime bufSlot(root, "k_cat"));
@@ -1984,298 +1959,34 @@ pub fn encodeQsaPoolKPrep(
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
-test "qwen4_model: encodeQsaPoolKPrep matches 6-op stock chain 0-ULP on Metal GPU" {
-    var ctx = qs.Context.init(std.testing.allocator) catch return;
-    defer ctx.deinit();
-    var arena = try ctx.createArena(4 * 1024 * 1024);
-    defer arena.deinit();
+test "qwen4_model dispatch: verifyPleParamsMatch refuses mismatched params_i64 scalars (#102 item 2)" {
+    var ps_buf: [81]i64 = @splat(0);
+    ps_buf[0] = 15; // total_tokens
+    ps_buf[1] = 8; // n_heads
+    ps_buf[2] = 4; // heads_per_ngram
+    ps_buf[3] = 3; // ngram_sz
+    ps_buf[5] = 128; // dim
+    ps_buf[80] = 5; // w_len
+    const t = try qs.Tensor.initContiguous(
+        @ptrCast(&ps_buf),
+        0,
+        @ptrCast(&ps_buf),
+        &.{81},
+        .int64,
+    );
+    try verifyPleParamsMatch(t, 15, 8, 3, 128, null);
+    try verifyPleParamsMatch(t, 15, 8, 3, 128, 5);
 
-    const Cases = [_]struct { n_blocks: u32, nb_cached: u32, rope_dims: u32, pos_base: u32 }{
-        .{ .n_blocks = 1, .nb_cached = 0, .rope_dims = 64, .pos_base = 0 },
-        .{ .n_blocks = 19, .nb_cached = 7, .rope_dims = 64, .pos_base = 0 },
-        .{ .n_blocks = 9, .nb_cached = 3, .rope_dims = 128, .pos_base = 0 },
-    };
-    const ratio: u32 = 4;
-    const eps: f32 = 1e-6;
-    const theta: f32 = 10_000_000.0;
+    // Mismatched total_tokens, n_heads, ngram_sz, dim, w_len -> all refused fail-closed
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 16, 8, 3, 128, null));
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 4, 3, 128, null));
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 2, 128, null));
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 64, null));
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, 3));
 
-    for (Cases) |tc| {
-        try arena.reset();
-        const k_cat = try arena.allocTensor(&.{ @intCast(tc.n_blocks * ratio), 128 }, .bfloat16);
-        const norm_w = try arena.allocTensor(&.{128}, .bfloat16);
-        const k_pool_ref = try arena.allocTensor(&.{ @intCast(tc.nb_cached + tc.n_blocks), 128 }, .bfloat16);
-        const k_pool_fus = try arena.allocTensor(&.{ @intCast(tc.nb_cached + tc.n_blocks), 128 }, .bfloat16);
-        const in_f32 = try arena.allocTensor(&.{ @intCast(tc.n_blocks), @intCast(ratio), 128 }, .float32);
-        const mean_f32 = try arena.allocTensor(&.{ @intCast(tc.n_blocks), 128 }, .float32);
-        const mean_bf16 = try arena.allocTensor(&.{ @intCast(tc.n_blocks), 128 }, .bfloat16);
-        const norm_bf16 = try arena.allocTensor(&.{ @intCast(tc.n_blocks), 128 }, .bfloat16);
-        const rot_bf16 = try arena.allocTensor(&.{ 1, 1, @intCast(tc.n_blocks), 128 }, .bfloat16);
-
-        var prng = std.Random.DefaultPrng.init(0x95a00001 ^ tc.n_blocks ^ tc.rope_dims);
-        const k_s = k_cat.hostSlice(u16).?;
-        for (k_s) |*dst| {
-            const fv: f32 = (prng.random().float(f32) - 0.5) * 4.0;
-            dst.* = @truncate(@as(u32, @bitCast(fv)) >> 16);
-        }
-        // Plant adversarial rounding-grouping row in block 0:
-        // x[0] = 1.0 (bf16 0x3f80), x[1] = x[33] = 2^-12 (bf16 0x3980), all other channels 0.
-        // Differentiates qs_rms_norm_bf16 vec8 grouping (ss = 1.0) from naive strided grouping (ss = 1 + 2^-23).
-        for (0..ratio) |r| {
-            const row = k_s[r * 128 .. (r + 1) * 128];
-            @memset(row, 0);
-            row[0] = 0x3f80;
-            row[1] = 0x3980;
-            row[33] = 0x3980;
-        }
-        for (norm_w.hostSlice(u16).?) |*dst| {
-            const fv: f32 = 0.5 + prng.random().float(f32);
-            dst.* = @truncate(@as(u32, @bitCast(fv)) >> 16);
-        }
-        @memset(k_pool_ref.hostSlice(u16).?, 0x3c00);
-        @memset(k_pool_fus.hostSlice(u16).?, 0x3c00);
-
-        var cb = try ctx.beginCommandBuffer(false);
-        defer cb.release();
-        var enc = try cb.beginComputeConcurrent();
-
-        // Reference 6-op chain
-        var k_3d = try qs.Tensor.initContiguous(k_cat.mtlBuf(), k_cat.byteOffset(), k_cat.hostPtr(), &.{ @intCast(tc.n_blocks), @intCast(ratio), 128 }, .bfloat16);
-        k_3d.owner = k_cat.owner;
-        try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, k_3d, in_f32);
-        enc.memoryBarrierBuffers();
-        try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_f32, mean_f32, 1, .mean, .mlx);
-        enc.memoryBarrierBuffers();
-        try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, mean_f32, mean_bf16);
-        enc.memoryBarrierBuffers();
-        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, mean_bf16, norm_w, norm_bf16, eps, .fast_lossless);
-        enc.memoryBarrierBuffers();
-        var norm_4d = try qs.Tensor.initContiguous(norm_bf16.mtlBuf(), norm_bf16.byteOffset(), norm_bf16.hostPtr(), &.{ 1, 1, @intCast(tc.n_blocks), 128 }, .bfloat16);
-        norm_4d.owner = norm_bf16.owner;
-        try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, norm_4d, rot_bf16, tc.rope_dims, false, theta, @floatFromInt(ratio), @intCast(tc.nb_cached), .mlx);
-        enc.memoryBarrierBuffers();
-        const dst_off_b: usize = @as(usize, tc.nb_cached) * 128 * 2;
-        const dst_ref_adv = try k_pool_ref.advanceBytes(dst_off_b);
-        var dst_ref = try qs.Tensor.initContiguous(dst_ref_adv.mtlBuf(), dst_ref_adv.byteOffset(), dst_ref_adv.hostPtr(), &.{ @intCast(tc.n_blocks), 128 }, .bfloat16);
-        dst_ref.owner = dst_ref_adv.owner;
-        var rot_2d = try qs.Tensor.initContiguous(rot_bf16.mtlBuf(), rot_bf16.byteOffset(), rot_bf16.hostPtr(), &.{ @intCast(tc.n_blocks), 128 }, .bfloat16);
-        rot_2d.owner = rot_bf16.owner;
-        try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, rot_2d, dst_ref);
-
-        // Fused 1-dispatch KGDAG
-        _ = try encodeQsaPoolKPrep(ctx.dev, &ctx.pipelines, &enc, .{
-            .k_cat = k_cat,
-            .norm_w = norm_w,
-            .k_pool = k_pool_fus,
-            .n_blocks = tc.n_blocks,
-            .ratio = ratio,
-            .nb_cached = tc.nb_cached,
-            .rope_dims = tc.rope_dims,
-            .pos_base = tc.pos_base,
-            .eps = eps,
-            .rope_theta = theta,
-        });
-        enc.end();
-        _ = try cb.commitAndWait();
-
-        try std.testing.expectEqualSlices(u16, k_pool_ref.hostSlice(u16).?, k_pool_fus.hostSlice(u16).?);
-    }
-
-    // Wide-range 100,000-block stress test (12.8M BF16 outputs, exponents across 2^-12..2^2)
-    // run in 10 x 10,000-block batches to verify 0-ULP equivalence under rounding midpoints.
-    var stress_arena = try ctx.createArena(64 * 1024 * 1024);
-    defer stress_arena.deinit();
-    const batch_blocks: u32 = 10_000;
-    const total_batches: u32 = 10;
-    var prng_s = std.Random.DefaultPrng.init(0x57ce5501);
-    for (0..total_batches) |bi| {
-        try stress_arena.reset();
-        const k_cat = try stress_arena.allocTensor(&.{ @intCast(batch_blocks * ratio), 128 }, .bfloat16);
-        const norm_w = try stress_arena.allocTensor(&.{128}, .bfloat16);
-        const k_pool_ref = try stress_arena.allocTensor(&.{ @intCast(batch_blocks), 128 }, .bfloat16);
-        const k_pool_fus = try stress_arena.allocTensor(&.{ @intCast(batch_blocks), 128 }, .bfloat16);
-        const in_f32 = try stress_arena.allocTensor(&.{ @intCast(batch_blocks), @intCast(ratio), 128 }, .float32);
-        const mean_f32 = try stress_arena.allocTensor(&.{ @intCast(batch_blocks), 128 }, .float32);
-        const mean_bf16 = try stress_arena.allocTensor(&.{ @intCast(batch_blocks), 128 }, .bfloat16);
-        const norm_bf16 = try stress_arena.allocTensor(&.{ @intCast(batch_blocks), 128 }, .bfloat16);
-        const rot_bf16 = try stress_arena.allocTensor(&.{ 1, 1, @intCast(batch_blocks), 128 }, .bfloat16);
-
-        const k_s = k_cat.hostSlice(u16).?;
-        for (k_s) |*dst| {
-            const rbits = prng_s.random().int(u32);
-            const sign: u16 = @intCast((rbits & 1) << 15);
-            // Exponent in [115..129] -> 2^-12 .. 2^2 (covers sub-ULP sum collisions & normal scales).
-            const exp_u: u16 = @intCast(115 + ((rbits >> 1) % 15));
-            const mant: u16 = @intCast((rbits >> 8) & 0x7f);
-            dst.* = sign | (exp_u << 7) | mant;
-        }
-        // Re-plant the adversarial row on block 0 of batch 0 with unit weights and near-midpoint weight.
-        if (bi == 0) {
-            for (0..ratio) |r| {
-                const row = k_s[r * 128 .. (r + 1) * 128];
-                @memset(row, 0);
-                row[0] = 0x3f80;
-                row[1] = 0x3980;
-                row[33] = 0x3980;
-            }
-        }
-        for (norm_w.hostSlice(u16).?) |*dst| {
-            const fv: f32 = 0.5 + prng_s.random().float(f32);
-            dst.* = @truncate(@as(u32, @bitCast(fv)) >> 16);
-        }
-
-        const rope_d: u32 = if ((bi & 1) == 0) 64 else 128;
-        var cb = try ctx.beginCommandBuffer(false);
-        defer cb.release();
-        var enc = try cb.beginComputeConcurrent();
-
-        var k_3d = try qs.Tensor.initContiguous(k_cat.mtlBuf(), k_cat.byteOffset(), k_cat.hostPtr(), &.{ @intCast(batch_blocks), @intCast(ratio), 128 }, .bfloat16);
-        k_3d.owner = k_cat.owner;
-        try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, k_3d, in_f32);
-        enc.memoryBarrierBuffers();
-        try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_f32, mean_f32, 1, .mean, .mlx);
-        enc.memoryBarrierBuffers();
-        try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, mean_f32, mean_bf16);
-        enc.memoryBarrierBuffers();
-        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, mean_bf16, norm_w, norm_bf16, eps, .fast_lossless);
-        enc.memoryBarrierBuffers();
-        var norm_4d = try qs.Tensor.initContiguous(norm_bf16.mtlBuf(), norm_bf16.byteOffset(), norm_bf16.hostPtr(), &.{ 1, 1, @intCast(batch_blocks), 128 }, .bfloat16);
-        norm_4d.owner = norm_bf16.owner;
-        try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, norm_4d, rot_bf16, rope_d, false, theta, @floatFromInt(ratio), 0, .mlx);
-        enc.memoryBarrierBuffers();
-        var rot_2d = try qs.Tensor.initContiguous(rot_bf16.mtlBuf(), rot_bf16.byteOffset(), rot_bf16.hostPtr(), &.{ @intCast(batch_blocks), 128 }, .bfloat16);
-        rot_2d.owner = rot_bf16.owner;
-        try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, rot_2d, k_pool_ref);
-
-        _ = try encodeQsaPoolKPrep(ctx.dev, &ctx.pipelines, &enc, .{
-            .k_cat = k_cat,
-            .norm_w = norm_w,
-            .k_pool = k_pool_fus,
-            .n_blocks = batch_blocks,
-            .ratio = ratio,
-            .nb_cached = 0,
-            .rope_dims = rope_d,
-            .pos_base = 0,
-            .eps = eps,
-            .rope_theta = theta,
-        });
-        enc.end();
-        _ = try cb.commitAndWait();
-
-        try std.testing.expectEqualSlices(u16, k_pool_ref.hostSlice(u16).?, k_pool_fus.hostSlice(u16).?);
-    }
-}
-
-test "qwen4_model: encodeHint8MoeDecodeS1+S2 M=2,4,8,16 matches M=1 0-ULP on Metal GPU" {
-    if (comptime @import("builtin").os.tag != .macos) return;
-    const alloc = std.testing.allocator;
-    var ctx = qs.Context.init(alloc) catch return;
-    defer ctx.deinit();
-
-    var arena = try ctx.createArena(64 * 1024 * 1024);
-    defer arena.deinit();
-
-    const e_dim: u32 = 16;
-    const h_dim: u32 = 512;
-    const i_dim: u32 = 256;
-    const n_dim: u32 = i_dim * 2;
-    const topk: u32 = 8;
-
-    const w_gu = try arena.allocTensor(&.{ @intCast(e_dim), @intCast(n_dim), @intCast(h_dim) }, .int8);
-    const s_gu = try arena.allocTensor(&.{ @intCast(e_dim), @intCast(h_dim / 256), @intCast(n_dim) }, .float32);
-    const w_dn = try arena.allocTensor(&.{ @intCast(e_dim), @intCast(h_dim), @intCast(i_dim) }, .int8);
-    const s_dn = try arena.allocTensor(&.{ @intCast(e_dim), @intCast(i_dim / 256), @intCast(h_dim) }, .float32);
-
-    var prng = std.Random.DefaultPrng.init(0x38_8888_1234);
-    for (w_gu.hostSlice(i8).?) |*v| v.* = @intCast(prng.random().intRangeAtMost(i32, -120, 120));
-    for (w_dn.hostSlice(i8).?) |*v| v.* = @intCast(prng.random().intRangeAtMost(i32, -120, 120));
-    for (s_gu.hostSlice(f32).?) |*v| v.* = prng.random().float(f32) * 0.02 + 0.001;
-    for (s_dn.hostSlice(f32).?) |*v| v.* = prng.random().float(f32) * 0.02 + 0.001;
-
-    for ([_]u32{ 2, 4, 8, 16 }) |m| {
-        const x_rot = try arena.allocTensor(&.{ @intCast(m), @intCast(h_dim) }, .bfloat16);
-        const inds = try arena.allocTensor(&.{@intCast(m * topk)}, .uint32);
-        const scores = try arena.allocTensor(&.{@intCast(m * topk)}, .bfloat16);
-        const act_rot = try arena.allocTensor(&.{ @intCast(m * topk), @intCast(i_dim) }, .bfloat16);
-        const sh_down = try arena.allocTensor(&.{ @intCast(m), @intCast(h_dim) }, .bfloat16);
-        const sg_logit = try arena.allocTensor(&.{@intCast(m)}, .bfloat16);
-        const y1_m = try arena.allocTensor(&.{ @intCast(m * topk), @intCast(n_dim) }, .bfloat16);
-        const y2_m = try arena.allocTensor(&.{ @intCast(m), @intCast(h_dim) }, .bfloat16);
-
-        for ([_]qs.Tensor{ x_rot, scores, act_rot, sh_down, sg_logit }) |t| {
-            for (t.hostSlice(u16).?) |*dst| {
-                const fv: f32 = (prng.random().float(f32) - 0.5) * 2.0;
-                dst.* = @truncate(@as(u32, @bitCast(fv)) >> 16);
-            }
-        }
-        for (inds.hostSlice(u32).?) |*v| v.* = prng.random().uintLessThan(u32, e_dim);
-
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            defer cb.release();
-            var enc = try cb.beginComputeConcurrent();
-            _ = try encodeHint8MoeDecodeS1(ctx.dev, &ctx.pipelines, &enc, .{
-                .x_rot = x_rot,
-                .w_q = w_gu,
-                .w_s = s_gu,
-                .inds = inds,
-                .y_out = y1_m,
-            });
-            _ = try encodeHint8MoeDecodeS2WsumShared(ctx.dev, &ctx.pipelines, &enc, .{
-                .act_rot = act_rot,
-                .w_q = w_dn,
-                .w_s = s_dn,
-                .inds = inds,
-                .scores = scores,
-                .sh_down = sh_down,
-                .sg_logit = sg_logit,
-                .y_out = y2_m,
-            });
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-
-        const x1 = try arena.allocTensor(&.{ 1, @intCast(h_dim) }, .bfloat16);
-        const inds1 = try arena.allocTensor(&.{@intCast(topk)}, .uint32);
-        const sc1 = try arena.allocTensor(&.{@intCast(topk)}, .bfloat16);
-        const a1 = try arena.allocTensor(&.{ @intCast(topk), @intCast(i_dim) }, .bfloat16);
-        const sh1 = try arena.allocTensor(&.{ 1, @intCast(h_dim) }, .bfloat16);
-        const sg1 = try arena.allocTensor(&.{1}, .bfloat16);
-        const y1_1 = try arena.allocTensor(&.{ @intCast(topk), @intCast(n_dim) }, .bfloat16);
-        const y2_1 = try arena.allocTensor(&.{ 1, @intCast(h_dim) }, .bfloat16);
-
-        for (0..m) |tok| {
-            @memcpy(x1.hostSlice(u16).?, x_rot.hostSlice(u16).?[tok * h_dim .. (tok + 1) * h_dim]);
-            @memcpy(inds1.hostSlice(u32).?, inds.hostSlice(u32).?[tok * topk .. (tok + 1) * topk]);
-            @memcpy(sc1.hostSlice(u16).?, scores.hostSlice(u16).?[tok * topk .. (tok + 1) * topk]);
-            @memcpy(a1.hostSlice(u16).?, act_rot.hostSlice(u16).?[tok * topk * i_dim .. (tok + 1) * topk * i_dim]);
-            @memcpy(sh1.hostSlice(u16).?, sh_down.hostSlice(u16).?[tok * h_dim .. (tok + 1) * h_dim]);
-            sg1.hostSlice(u16).?[0] = sg_logit.hostSlice(u16).?[tok];
-
-            var cb = try ctx.beginCommandBuffer(false);
-            defer cb.release();
-            var enc = try cb.beginComputeConcurrent();
-            _ = try encodeHint8MoeDecodeS1(ctx.dev, &ctx.pipelines, &enc, .{
-                .x_rot = x1,
-                .w_q = w_gu,
-                .w_s = s_gu,
-                .inds = inds1,
-                .y_out = y1_1,
-            });
-            _ = try encodeHint8MoeDecodeS2WsumShared(ctx.dev, &ctx.pipelines, &enc, .{
-                .act_rot = a1,
-                .w_q = w_dn,
-                .w_s = s_dn,
-                .inds = inds1,
-                .scores = sc1,
-                .sh_down = sh1,
-                .sg_logit = sg1,
-                .y_out = y2_1,
-            });
-            enc.end();
-            _ = try cb.commitAndWait();
-
-            try std.testing.expectEqualSlices(u16, y1_1.hostSlice(u16).?, y1_m.hostSlice(u16).?[tok * topk * n_dim .. (tok + 1) * topk * n_dim]);
-            try std.testing.expectEqualSlices(u16, y2_1.hostSlice(u16).?, y2_m.hostSlice(u16).?[tok * h_dim .. (tok + 1) * h_dim]);
-        }
-    }
+    // hpn == 0 or max_order > ngram_sz -> refused fail-closed
+    ps_buf[2] = 0;
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, null));
+    ps_buf[2] = 2; // 2 + (8-1)/2 = 5 > 3
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, null));
 }

@@ -68,11 +68,13 @@ pub fn build(b: *std.Build) void {
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/engine_abi.zig"), "engine_abi.zig");
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/model_vtable.zig"), "model_vtable.zig");
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/logits_dump.zig"), "logits_dump.zig");
+    _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/options_schema.zig"), "options_schema.zig");
     const abi_root = abi_wf.add(
         "abi_root.zig",
         \\pub const engine_abi = @import("engine_abi.zig");
         \\pub const model_vtable = @import("model_vtable.zig");
         \\pub const logits_dump = @import("logits_dump.zig");
+        \\pub const options_schema = @import("options_schema.zig");
         \\
     );
     const quickengine_abi_mod = b.createModule(.{
@@ -158,13 +160,19 @@ pub fn build(b: *std.Build) void {
     });
 
     // ── Single-source build-time AOT `.metallib` covering ALL served qwen4 + turbonax kernels ──
-    // Reuse the exact target modules on native macOS hosts so there is zero duplicate dependency
-    // graph and 100% module identity across quicksilver, turbonax, and qwen4_model.
-    // Non-macOS / cross-compiled targets (e.g. Linux RDNA `x86_64-linux-gnu`) emit the exact empty
-    // stub module without compiling macOS Metal tooling.
-    const aot_enabled = precompile_metal and target.query.isNative() and target.result.os.tag == .macos;
-    const capture_native = target.query.isNative() and target.result.os.tag == .macos;
-    const served_metallib_src: std.Build.LazyPath = if (capture_native) blk: {
+    // Reuse the exact target modules on macOS hosts with matching CPU arch (including explicit
+    // deployment targets like `-Dtarget=aarch64-macos.26.2` or `-Dtarget=aarch64-macos.15.0`!)
+    // so there is zero duplicate dependency graph and 100% module identity across quicksilver,
+    // turbonax, and qwen4_model. Non-macOS / cross-arch targets emit the exact empty stub module.
+    const host_can_run_metal_aot = b.graph.host.result.os.tag == .macos and
+        target.result.os.tag == .macos and
+        target.result.cpu.arch == b.graph.host.result.cpu.arch;
+    const aot_enabled = precompile_metal and host_can_run_metal_aot;
+    const capture_native = host_can_run_metal_aot;
+    const aot_outputs: struct {
+        zig_src: std.Build.LazyPath,
+        identity_json: std.Build.LazyPath,
+    } = if (capture_native) blk: {
         const served_capture_mod = b.createModule(.{
             .root_source_file = b.path("src/served_capture_entry.zig"),
             .target = target,
@@ -194,33 +202,67 @@ pub fn build(b: *std.Build) void {
                 .imports = &.{
                     .{ .name = "quicksilver", .module = qs_mod },
                     .{ .name = "served_capture", .module = served_capture_mod },
+                    .{ .name = "quickengine_abi", .module = quickengine_abi_mod },
                 },
             }),
         });
         const aot_cmd = b.addRunArtifact(aot_metallib_exe);
         aot_cmd.setName("qwen4-aot-metallib");
         const aot_out_dir = aot_cmd.addOutputDirectoryArg("qwen4_served_metallib");
-        if (!aot_enabled) aot_cmd.addArg("--disable");
-        break :blk aot_out_dir.path(b, "qwen4_served_metallib.zig");
+        if (!aot_enabled) {
+            aot_cmd.addArg("--disable");
+        } else {
+            aot_cmd.addArg("--fetch-pinned");
+            aot_cmd.addFileArg(qs_dep.path("scripts/ci/fetch-pinned.sh"));
+            aot_cmd.addFileInput(qs_dep.path("scripts/ci/pins.tsv"));
+        }
+        break :blk .{
+            .zig_src = aot_out_dir.path(b, "qwen4_served_metallib.zig"),
+            .identity_json = aot_out_dir.path(b, "qwen4_aot_identity.json"),
+        };
     } else blk: {
         const stub_wf = b.addWriteFiles();
-        break :blk stub_wf.add("qwen4_served_metallib.zig",
-            \\// SPDX-License-Identifier: Apache-2.0
-            \\pub const Entry = extern struct {
-            \\    source_sha256: [32]u8,
-            \\    lang_ver: u32,
-            \\    math_mode: i32,
-            \\};
-            \\pub const Archive = struct {
-            \\    metallib: []const u8,
-            \\    manifest: []const Entry,
-            \\};
-            \\pub const enabled: bool = false;
-            \\pub const unit_count: usize = 0;
-            \\pub const archives = [_]Archive{};
-            \\
-        );
+        break :blk .{
+            .zig_src = stub_wf.add("qwen4_served_metallib.zig",
+                \\// SPDX-License-Identifier: Apache-2.0
+                \\pub const Entry = extern struct {
+                \\    source_sha256: [32]u8,
+                \\    lang_ver: u32,
+                \\    math_mode: i32,
+                \\};
+                \\pub const Archive = struct {
+                \\    metallib: []const u8,
+                \\    manifest: []const Entry,
+                \\};
+                \\pub const enabled: bool = false;
+                \\pub const unit_count: usize = 0;
+                \\pub const toolchain_admitted_version: []const u8 = "";
+                \\pub const toolchain_full_version: []const u8 = "";
+                \\pub const sdk_version: []const u8 = "";
+                \\pub const sdk_build_version: []const u8 = "";
+                \\pub const metal_bin_sha256: []const u8 = "";
+                \\pub const metallib_bin_sha256: []const u8 = "";
+                \\pub const archive_sha256s = [_][]const u8{};
+                \\pub const archives = [_]Archive{};
+                \\
+            ),
+            .identity_json = stub_wf.add("qwen4_aot_identity.json",
+                \\{
+                \\  "enabled": false,
+                \\  "unit_count": 0,
+                \\  "archives": []
+                \\}
+                \\
+            ),
+        };
     };
+    const served_metallib_src = aot_outputs.zig_src;
+
+    const aot_identity_step = b.step("aot-identity", "Install qwen4 AOT Metal toolchain identity JSON receipt and linked third-party notices");
+    aot_identity_step.dependOn(&b.addInstallFile(aot_outputs.identity_json, "share/qwen4/aot-identity.json").step);
+    aot_identity_step.dependOn(&b.addInstallFile(qs_dep.path("packages/groups/attn/NOTICE"), "share/qwen4/THIRD-PARTY-ATTN-NOTICE.txt").step);
+    aot_identity_step.dependOn(&b.addInstallFile(turbonax_dep.path("NOTICE"), "share/qwen4/THIRD-PARTY-TURBONAX-NOTICE.txt").step);
+    aot_identity_step.dependOn(&b.addInstallFile(turbonax_dep.path("LICENSE-MIT"), "share/qwen4/LICENSE-MIT").step);
 
     const served_metallib_mod = b.createModule(.{
         .root_source_file = served_metallib_src,
@@ -234,6 +276,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "quickdraft", .module = quickdraft_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
             .{ .name = "fsopen", .module = fsopen_mod },
@@ -261,22 +304,75 @@ pub fn build(b: *std.Build) void {
     b.getInstallStep().dependOn(&b.addInstallFile(b.path("NOTICE"), "NOTICE").step);
     b.getInstallStep().dependOn(&b.addInstallFile(b.path("THIRD-PARTY-MLX.txt"), "THIRD-PARTY-MLX.txt").step);
 
-    // ── Host unit + KGDAG contract test step (0 GPU calls — CI safe) ─────────
-    const test_step = b.step("test", "Run host unit, recipe, ABI, and 12-graph KGDAG tests for qwen4");
+    // ── Host unit + KGDAG contract test step (opens no GPU device) ───────────
+    // `QWEN4_HOST_TEST` makes `src/shared/gpu_device.zig` refuse every device, so this step can run
+    // beside GPU work. `no_gpu_device.c` stops a test that opens a Metal device without that file.
+    // A test that needs a device belongs in `tests/gpu_*.zig` and `gpu-test`.
+    const test_step = b.step("test", "Run host unit, recipe, ABI, and 12-graph KGDAG tests for qwen4 (opens no GPU device)");
+    const host_test = struct {
+        /// The root module of a host test must be its own: the guard is linked into it.
+        fn guard(owner: *std.Build, m: *std.Build.Module, os: std.Target.Os.Tag) void {
+            if (os != .macos) return;
+            m.link_libc = true;
+            m.addCSourceFile(.{ .file = owner.path("tests/support/no_gpu_device.c") });
+        }
+
+        /// A copy of a module that the engine also uses, so that the guard stays out of the engine.
+        fn ownCopy(owner: *std.Build, m: *std.Build.Module, options: std.Build.Module.CreateOptions) *std.Build.Module {
+            const copy = owner.createModule(options);
+            for (m.import_table.keys(), m.import_table.values()) |name, import| copy.addImport(name, import);
+            return copy;
+        }
+    };
+    const addHostTest = struct {
+        fn run(owner: *std.Build, step: *std.Build.Step, t: *std.Build.Step.Compile, os: std.Target.Os.Tag) void {
+            host_test.guard(owner, t.root_module, os);
+            const run_t = owner.addRunArtifact(t);
+            run_t.setCwd(owner.path("."));
+            run_t.setEnvironmentVariable("QWEN4_HOST_TEST", "1");
+            step.dependOn(&run_t.step);
+        }
+    }.run;
+    const target_os = target.result.os.tag;
+
+    if (host_can_run_metal_aot) {
+        const probe = b.addExecutable(.{
+            .name = "qwen4-open-device-probe",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tests/support/open_device_probe.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "quicksilver", .module = qs_mod }},
+            }),
+        });
+        host_test.guard(b, probe.root_module, target_os);
+        const run_probe = b.addRunArtifact(probe);
+        run_probe.expectStdErrMatch("a host test opens a GPU device");
+        run_probe.expectExitCode(86);
+        test_step.dependOn(&run_probe.step);
+    }
 
     const unit_tests = b.addTest(.{
         .name = "qwen4-unit-test",
-        .root_module = qwen4_mod,
+        .root_module = host_test.ownCopy(b, qwen4_mod, .{
+            .root_source_file = b.path("src/root.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
         .filters = filters,
     });
-    test_step.dependOn(&b.addRunArtifact(unit_tests).step);
+    addHostTest(b, test_step, unit_tests, target_os);
 
     const model_group_test = b.addTest(.{
         .name = "qwen4-model-group-test",
-        .root_module = qwen4_model_mod,
+        .root_module = host_test.ownCopy(b, qwen4_model_mod, .{
+            .root_source_file = b.path("groups/qwen4_model/src/root.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
         .filters = filters,
     });
-    test_step.dependOn(&b.addRunArtifact(model_group_test).step);
+    addHostTest(b, test_step, model_group_test, target_os);
 
     const host_test_files = [_]struct { name: []const u8, path: []const u8, needs_qwen4: bool, needs_qs: bool = false }{
         .{ .name = "qwen4-config-route-integ-test", .path = "tests/config_route_test.zig", .needs_qwen4 = true },
@@ -288,6 +384,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "qwen4-spec-ple-test", .path = "tests/spec_ple_test.zig", .needs_qwen4 = true },
         .{ .name = "qwen4-checkpoint-loader-test", .path = "tests/checkpoint_loader_test.zig", .needs_qwen4 = true },
         .{ .name = "qwen4-pack-fs-test", .path = "tests/pack_fs_test.zig", .needs_qwen4 = true },
+        .{ .name = "qwen4-host-no-device-test", .path = "tests/host_no_device_test.zig", .needs_qwen4 = true },
         .{ .name = "qwen4-forward-plan-test", .path = "tests/forward_plan_test.zig", .needs_qwen4 = true },
         .{ .name = "qwen4-oq4e-pack-layout-test", .path = "tests/oq4e_pack_layout_test.zig", .needs_qwen4 = true },
         .{ .name = "qwen4-plan-open-test", .path = "tests/plan_open_test.zig", .needs_qwen4 = true },
@@ -312,9 +409,7 @@ pub fn build(b: *std.Build) void {
             }),
             .filters = filters,
         });
-        const run_t = b.addRunArtifact(t);
-        run_t.setCwd(b.path("."));
-        test_step.dependOn(&run_t.step);
+        addHostTest(b, test_step, t, target_os);
     }
 
     // ── Metal 4.0 LLVM AIR Lint (all 16 qwen4_model shaders, CPU-only, <1s) ──
@@ -328,6 +423,55 @@ pub fn build(b: *std.Build) void {
         .filters = filters,
     });
     test_step.dependOn(&b.addRunArtifact(air_check_unit_tests).step);
+
+    const aot_tool_stub_wf = b.addWriteFiles();
+    const aot_tool_stub = aot_tool_stub_wf.add("stub.zig", "");
+    const aot_tool_stub_mod = b.createModule(.{
+        .root_source_file = aot_tool_stub,
+        .target = host_target,
+        .optimize = optimize,
+    });
+    const aot_abi_stub = aot_tool_stub_wf.add("abi_stub.zig",
+        \\pub const engine_abi = struct {
+        \\    pub const version: u32 = 2;
+        \\    pub const Engine = extern struct {
+        \\        size: u32 = 0,
+        \\        version: u32 = 2,
+        \\        reserved: [8]u64 = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+        \\    };
+        \\};
+        \\pub const model_vtable = struct { pub const model_abi_version: u32 = 3; };
+        \\
+    );
+    const aot_abi_stub_mod = b.createModule(.{
+        .root_source_file = aot_abi_stub,
+        .target = host_target,
+        .optimize = optimize,
+    });
+    const aot_metallib_unit_tests = b.addTest(.{
+        .name = "qwen4-aot-metallib-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/qwen4_aot_metallib.zig"),
+            .target = host_target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = aot_tool_stub_mod },
+                .{ .name = "served_capture", .module = aot_tool_stub_mod },
+                .{ .name = "quickengine_abi", .module = aot_abi_stub_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    test_step.dependOn(&b.addRunArtifact(aot_metallib_unit_tests).step);
+
+    const run_pkg_qwen4_unit = b.addSystemCommand(&.{ "/bin/bash", "scripts/test-package-qwen4.sh" });
+    run_pkg_qwen4_unit.setCwd(b.path("."));
+    test_step.dependOn(&run_pkg_qwen4_unit.step);
+
+    const pkg_qwen4_native_step = b.step("package-qwen4-test", "Build and verify native ready-built qwen4 archive + .meta.json (#1641)");
+    const run_pkg_qwen4_native = b.addSystemCommand(&.{ "/bin/bash", "scripts/test-package-qwen4.sh", "--native" });
+    run_pkg_qwen4_native.setCwd(b.path("."));
+    pkg_qwen4_native_step.dependOn(&run_pkg_qwen4_native.step);
 
     const air_check_exe = b.addExecutable(.{
         .name = "qwen4-air-check",
@@ -610,6 +754,28 @@ pub fn build(b: *std.Build) void {
     const gpu_issue1_compile_step = b.step("gpu-issue1-compile", "Compile-check Issue #1 chunk-size invariance GPU test");
     gpu_issue1_compile_step.dependOn(&b.addInstallArtifact(issue1_chunk_test, .{}).step);
 
+    // Issue #37 / #67 point 1: >8K tokens oQ4e with MTP drafting on (no OOM/crash, 0-ULP parity, rt_jit==0).
+    const issue37_oq4e_mtp_8k_test = b.addTest(.{
+        .name = "qwen4-gpu-issue37-oq4e-mtp-8k-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_issue37_oq4e_mtp_8k_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_issue37_oq4e_mtp_8k = b.addRunArtifact(issue37_oq4e_mtp_8k_test);
+    run_issue37_oq4e_mtp_8k.setCwd(b.path("."));
+    gpu_step.dependOn(&run_issue37_oq4e_mtp_8k.step);
+    const gpu_issue37_parity_step = b.step("gpu-issue37-parity", "Run Issue #37 oQ4e >8K MTP drafting GPU parity test");
+    gpu_issue37_parity_step.dependOn(&run_issue37_oq4e_mtp_8k.step);
+    const gpu_issue37_compile_step = b.step("gpu-issue37-compile", "Compile-check Issue #37 oQ4e >8K MTP drafting GPU test");
+    gpu_issue37_compile_step.dependOn(&b.addInstallArtifact(issue37_oq4e_mtp_8k_test, .{}).step);
+
     // Issue #51: Q2 LM-head x_rot_f16/Pass-1 check + encodeMoeM1 generic .hint8 and .bf16 branches.
     const issue51_coverage_test = b.addTest(.{
         .name = "qwen4-gpu-issue51-coverage-test",
@@ -673,14 +839,97 @@ pub fn build(b: *std.Build) void {
     gpu_step.dependOn(&run_gpu_numerics_apd_router_ple.step);
     b.step("gpu-numerics-apd-router-ple-parity", "Run focused GPU numerics parity test (GDN linear prefill apd bf16 round)").dependOn(&run_gpu_numerics_apd_router_ple.step);
 
+    // Device tests of single kernels and of the executor's arenas (#107: `test` opens no device).
+    const device_test_step = b.step("gpu-device-parity", "Run the kernel and arena tests that need a GPU device");
+    const model_group_gpu_test = b.addTest(.{
+        .name = "qwen4-gpu-model-group-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_model_group_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4_model", .module = qwen4_model_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const executor_arena_test = b.addTest(.{
+        .name = "qwen4-gpu-executor-arena-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_executor_arena_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    for ([_]*std.Build.Step.Compile{ model_group_gpu_test, executor_arena_test }) |t| {
+        const run_t = b.addRunArtifact(t);
+        run_t.setCwd(b.path("."));
+        device_test_step.dependOn(&run_t.step);
+    }
+    gpu_step.dependOn(device_test_step);
+
+    // Issue #31: 0-of-500 stock MLX parity on both decode routers (softmax + fused), including
+    // all 29 BF16-rounded probability tie rows (`turbonax#135`).
+    const issue31_fused_router_test = b.addTest(.{
+        .name = "qwen4-gpu-issue31-fused-router-parity-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_issue31_fused_router_parity_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_issue31_fused_router = b.addRunArtifact(issue31_fused_router_test);
+    run_issue31_fused_router.setCwd(b.path("."));
+    gpu_step.dependOn(&run_issue31_fused_router.step);
+    b.step("gpu-issue31-parity", "Run Issue #31 0-of-500 fused & softmax decode router GPU parity test").dependOn(&run_issue31_fused_router.step);
+
+    // Issue #84: LM-head BF16 rounding row invariance (M=1 vs M=2,3,4,8), lowest-index ties, and served verify path.
+    const lm_head_row_invariance_test = b.addTest(.{
+        .name = "qwen4-gpu-lm-head-row-invariance-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_lm_head_row_invariance_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+                .{ .name = "qwen4_model", .module = qwen4_model_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_lm_head_row_invariance = b.addRunArtifact(lm_head_row_invariance_test);
+    run_lm_head_row_invariance.setCwd(b.path("."));
+    gpu_step.dependOn(&run_lm_head_row_invariance.step);
+    b.step("gpu-lm-head-parity", "Run LM-head BF16 rounding row-invariance and served verify GPU parity tests (#84)").dependOn(&run_lm_head_row_invariance.step);
+
     const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
+    gpu_compile_step.dependOn(&b.addInstallArtifact(model_group_gpu_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(executor_arena_test, .{}).step);
     b.step("gpu-model-compile", "Build gpu-model-parity without running it").dependOn(&b.addInstallArtifact(gpu_parity_test, .{}).step);
     b.step("gpu-prefill-router-compile", "Build gpu-prefill-router-parity without running it").dependOn(&b.addInstallArtifact(prefill_router_test, .{}).step);
+    b.step("gpu-issue31-compile", "Build gpu-issue31-parity without running it").dependOn(&b.addInstallArtifact(issue31_fused_router_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(gpu_parity_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(prefill_router_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(issue31_fused_router_test, .{}).step);
+    b.step("gpu-lm-head-compile", "Build gpu-lm-head-parity without running it").dependOn(&b.addInstallArtifact(lm_head_row_invariance_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(lm_head_row_invariance_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_decode_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_gdn_attn_lm_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(row_invariance_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(issue37_oq4e_mtp_8k_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue1_chunk_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue51_coverage_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(gpu_numerics_apd_router_ple_test, .{}).step);
@@ -708,20 +957,4 @@ pub fn build(b: *std.Build) void {
     const run_prompt_logits_parity = b.addRunArtifact(prompt_logits_parity_test);
     run_prompt_logits_parity.setCwd(b.path("."));
     gpu_prompt_logits_parity_step.dependOn(&run_prompt_logits_parity.step);
-
-    // ── Standalone Paired ABBA Microbenchmark: QsaPoolKPrepCore vs 6-op chain ─
-    const pool_k_bench_exe = b.addExecutable(.{
-        .name = "qwen4-pool-k-prep-bench",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/qsa_pool_k_prep_bench.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "quicksilver", .module = qs_mod },
-                .{ .name = "qwen4_model", .module = qwen4_model_mod },
-            },
-        }),
-    });
-    const bench_pool_compile_step = b.step("bench-pool-k-prep-compile", "Compile QsaPoolKPrepCore vs 6-op chain microbenchmark");
-    bench_pool_compile_step.dependOn(&b.addInstallArtifact(pool_k_bench_exe, .{}).step);
 }
