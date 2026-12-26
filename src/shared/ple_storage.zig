@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Single-owner PLE storage policy (`cached` vs `resident`), isolated OS file-cache shard store
-//! (`PleFileStore` — single seam for `#44`), bounded fixed-at-load sharded CLOCK hot-row cache
+//! Single-owner PLE storage policy (`cached` vs `resident`), OS file-cache shard store
+//! (`PleFileStore`), bounded fixed-at-load sharded CLOCK hot-row cache
 //! (`PleRowCache`), parallel on-demand row gather/decoder (`PleDiskTable`), and speculative
 //! partial-accept rewind state (`PleHistoryTracker`).
 //!
@@ -17,12 +17,12 @@
 //!   bad file descriptor, or out-of-range row — failed reads never enter `PleRowCache`.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const qwen4_model = @import("qwen4_model");
 const route = @import("../route.zig");
 const ple_hash = @import("ple_hash.zig");
 const ckpt = @import("checkpoint_loader.zig");
 const mw = @import("metal_weights.zig");
+const pack_fs = @import("pack_fs.zig");
 
 const qs_hint4_lut_g16 = qwen4_model.fusion_generated.qs_hint4_lut_g16;
 const qs_hint4_lut_g16_m8 = qwen4_model.fusion_generated.qs_hint4_lut_g16_m8;
@@ -102,69 +102,50 @@ pub fn rowWidthForFormat(format: mw.WrappedPleFormat, row_bytes: u64) error{PleR
     };
 }
 
-/// Single file-access seam for on-demand PLE shard reads (isolated here so `#44` can swap
-/// file opening in one place). Opens each referenced shard read-only (`O_RDONLY | O_CLOEXEC`)
-/// and disables kernel sequential readahead (`F_RDAHEAD=0` on macOS) so random row lookups
-/// pull only the exact touched pages into the OS file cache.
+/// The PLE shard files, held open for on-demand row reads. They are opened through the checkpoint
+/// index (`pack_fs`), with readahead off, so a row lookup brings only its own pages into the OS file
+/// cache. The store outlives the index, so it owns the names that a shard keeps for messages.
 pub const PleFileStore = struct {
     allocator: std.mem.Allocator,
-    fds: []std.posix.fd_t,
+    shards: []pack_fs.Shard,
 
-    const F_RDAHEAD: c_int = 45; // macOS <sys/fcntl.h>
-
-    pub fn open(allocator: std.mem.Allocator, paths: []const []const u8) (error{ ShardOpenFailed, OutOfMemory })!PleFileStore {
-        const fds = try allocator.alloc(std.posix.fd_t, paths.len);
-        @memset(fds, -1);
+    pub fn open(allocator: std.mem.Allocator, idx: *const ckpt.CheckpointIndex, shard_indices: []const u32) (error{ ShardOpenFailed, OutOfMemory })!PleFileStore {
+        const shards = try allocator.alloc(pack_fs.Shard, shard_indices.len);
+        var opened: usize = 0;
         errdefer {
-            for (fds) |fd| {
-                if (fd >= 0) _ = std.c.close(fd);
-            }
-            allocator.free(fds);
+            for (shards[0..opened]) |*s| closeShard(allocator, s);
+            allocator.free(shards);
         }
+        for (shard_indices) |shard_index| {
+            var shard = try idx.openShard(shard_index);
+            errdefer shard.close();
+            const dir_path = try allocator.dupe(u8, shard.dir_path);
+            errdefer allocator.free(dir_path);
+            shard.name = try allocator.dupe(u8, shard.name);
+            shard.dir_path = dir_path;
+            shard.disableReadahead();
+            shards[opened] = shard;
+            opened += 1;
+        }
+        return .{ .allocator = allocator, .shards = shards };
+    }
 
-        for (paths, 0..) |path, i| {
-            const path_z = try allocator.dupeSentinel(u8, path, 0);
-            defer allocator.free(path_z);
-            const raw_fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
-            if (raw_fd < 0) return error.ShardOpenFailed;
-            if (comptime builtin.os.tag == .macos) {
-                _ = std.c.fcntl(raw_fd, F_RDAHEAD, @as(c_int, 0));
-            }
-            fds[i] = raw_fd;
-        }
-        return .{ .allocator = allocator, .fds = fds };
+    fn closeShard(allocator: std.mem.Allocator, shard: *pack_fs.Shard) void {
+        shard.close();
+        allocator.free(shard.dir_path);
+        allocator.free(shard.name);
     }
 
     pub fn close(self: *PleFileStore) void {
-        for (self.fds) |fd| {
-            if (fd >= 0) _ = std.c.close(fd);
-        }
-        self.allocator.free(self.fds);
-        self.fds = &.{};
+        for (self.shards) |*s| closeShard(self.allocator, s);
+        self.allocator.free(self.shards);
+        self.shards = &.{};
     }
 
-    /// Reads exactly `dst.len` bytes at `offset` from `fds[file_idx]` via `pread`.
-    /// Fails closed with `error.PleDiskReadFailed` on EOF, short read, invalid fd, or I/O error.
+    /// Fills `dst` from `offset` of shard `file_idx`. A short or failed read is an error.
     pub fn preadExact(self: *const PleFileStore, file_idx: u32, offset: u64, dst: []u8) PleReadError!void {
-        if (file_idx >= self.fds.len) return error.PleDiskReadFailed;
-        const fd = self.fds[file_idx];
-        if (fd < 0) return error.PleDiskReadFailed;
-        const off_i64 = std.math.cast(i64, offset) orelse return error.PleDiskReadFailed;
-
-        var done: usize = 0;
-        while (done < dst.len) {
-            const cur_off = std.math.add(i64, off_i64, std.math.cast(i64, done) orelse return error.PleDiskReadFailed) catch return error.PleDiskReadFailed;
-            const rc = std.c.pread(fd, dst.ptr + done, dst.len - done, cur_off);
-            if (rc > 0) {
-                done += @intCast(rc);
-            } else if (rc == 0) {
-                return error.PleDiskReadFailed; // unexpected EOF / truncated shard
-            } else {
-                const err = std.posix.errno(rc);
-                if (err == .INTR) continue;
-                return error.PleDiskReadFailed;
-            }
-        }
+        if (file_idx >= self.shards.len) return error.PleDiskReadFailed;
+        self.shards[file_idx].readAt(offset, dst) catch return error.PleDiskReadFailed;
     }
 };
 
@@ -725,24 +706,14 @@ pub const PleDiskTable = struct {
         }
 
         // Deduplicate ONLY the shard files referenced by PLE tensors so we don't open unrelated shards.
-        var path_list: std.ArrayList([]const u8) = .empty;
-        defer path_list.deinit(allocator);
-        var shard_to_file: std.AutoHashMapUnmanaged(usize, u32) = .empty;
-        defer shard_to_file.deinit(allocator);
+        var shard_list: std.ArrayList(u32) = .empty;
+        defer shard_list.deinit(allocator);
 
         const internShard = struct {
-            fn call(
-                alloc: std.mem.Allocator,
-                ckpt_idx: *const ckpt.CheckpointIndex,
-                map: *std.AutoHashMapUnmanaged(usize, u32),
-                paths: *std.ArrayList([]const u8),
-                shard_idx: usize,
-            ) !u32 {
-                if (map.get(shard_idx)) |fid| return fid;
-                const fid: u32 = @intCast(paths.items.len);
-                try paths.append(alloc, ckpt_idx.shard_paths[shard_idx]);
-                try map.put(alloc, shard_idx, fid);
-                return fid;
+            fn call(alloc: std.mem.Allocator, list: *std.ArrayList(u32), shard_idx: u32) !u32 {
+                if (std.mem.indexOfScalar(u32, list.items, shard_idx)) |fid| return @intCast(fid);
+                try list.append(alloc, shard_idx);
+                return @intCast(list.items.len - 1);
             }
         }.call;
 
@@ -750,12 +721,12 @@ pub const PleDiskTable = struct {
         errdefer allocator.free(entries);
 
         for (layout.shards, 0..) |sh, si| {
-            const w_fid = try internShard(allocator, idx, &shard_to_file, &path_list, sh.w_shard_index);
+            const w_fid = try internShard(allocator, &shard_list, @intCast(sh.w_shard_index));
             var s_fid: u32 = 0;
             var b_fid: u32 = 0;
             if (layout.format == .q4_g32) {
-                s_fid = try internShard(allocator, idx, &shard_to_file, &path_list, sh.s_shard_index);
-                b_fid = try internShard(allocator, idx, &shard_to_file, &path_list, sh.b_shard_index);
+                s_fid = try internShard(allocator, &shard_list, @intCast(sh.s_shard_index));
+                b_fid = try internShard(allocator, &shard_list, @intCast(sh.b_shard_index));
             }
             entries[si] = .{
                 .row_start = sh.row_start,
@@ -771,7 +742,7 @@ pub const PleDiskTable = struct {
             };
         }
 
-        var store = try PleFileStore.open(allocator, path_list.items);
+        var store = try PleFileStore.open(allocator, idx, shard_list.items);
         errdefer store.close();
 
         var row_cache = try PleRowCache.init(allocator, plan, layout_head_dim);
@@ -1242,7 +1213,7 @@ pub const PleHistoryTracker = struct {
 test "ple_storage: R2 waitGatherAsync with no async job pending leaves err_code intact" {
     var pd: PleDiskTable = .{
         .allocator = std.testing.allocator,
-        .store = .{ .allocator = std.testing.allocator, .fds = &.{} },
+        .store = .{ .allocator = std.testing.allocator, .shards = &.{} },
         .format = .bf16,
         .row_bytes = 256,
         .total_rows = 16,

@@ -1216,17 +1216,30 @@ fn writeVerifyReady2LayerMtpPack(
     structured_lm_head: bool,
     seed_base: u64,
 ) ![]u8 {
+    return writeVerifyReadyNLayerMtpPack(alloc, io, dir, vocab, 2, structured_lm_head, seed_base);
+}
+
+fn writeVerifyReadyNLayerMtpPack(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    dir: []const u8,
+    vocab: usize,
+    num_layers: usize,
+    structured_lm_head: bool,
+    seed_base: u64,
+) ![]u8 {
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, dir);
+    const full_interval: usize = if (num_layers >= 4) 4 else 2;
     const cfg_json = try std.fmt.allocPrint(
         alloc,
-        "{{\"model_type\":\"qwen4_moe\",\"vocab_size\":{d},\"hidden_size\":2048,\"num_hidden_layers\":2," ++
+        "{{\"model_type\":\"qwen4_moe\",\"vocab_size\":{d},\"hidden_size\":2048,\"num_hidden_layers\":{d}," ++
             "\"num_attention_heads\":16,\"num_key_value_heads\":2,\"head_dim\":256,\"max_position_embeddings\":4096," ++
-            "\"full_attention_interval\":2,\"hc_count\":4,\"hc_lowrank\":256,\"has_ple\":false," ++
+            "\"full_attention_interval\":{d},\"hc_count\":4,\"hc_lowrank\":256,\"has_ple\":false," ++
             "\"num_experts\":8,\"num_experts_per_tok\":2,\"moe_intermediate_size\":512,\"shared_expert_intermediate_size\":512," ++
             "\"indexer_n_heads\":4,\"indexer_head_dim\":128,\"indexer_budget\":2048,\"indexer_compress_ratio\":4," ++
             "\"hint4l_quant\":{{\"expert_format\":\"hint8\",\"trunk_format\":\"hint8\",\"block_size\":256,\"hadamard\":256}}}}",
-        .{vocab},
+        .{ vocab, num_layers, full_interval },
     );
     errdefer alloc.free(cfg_json);
     const cfg_path = try std.fs.path.join(alloc, &.{ dir, "config.json" });
@@ -1321,38 +1334,40 @@ fn writeVerifyReady2LayerMtpPack(
     }
     try addSynthHcBlock2048(alloc, &tensors, "model.hyper_connection_mixer", false, true);
 
-    for (0..2) |li| {
+    for (0..num_layers) |li| {
         var lb: [128]u8 = undefined;
         const base = try std.fmt.bufPrint(&lb, "model.layers.{d}", .{li});
         var kb: [256]u8 = undefined;
+        const lseed = seed_base + @as(u64, @intCast(li)) * 0x1000;
         try addSynthHcBlock2048(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.attn_hyper_connection", .{base}), true, true);
         try addSynthHcBlock2048(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp_hyper_connection", .{base}), true, true);
-        if (li == 0) {
-            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_qkv", .{base}), 8192, 2048, seed_base + 0x101, 0.008);
-            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_z", .{base}), 4096, 2048, seed_base + 0x102, 0.008);
-            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_a.weight", .{base}), &.{ 32, 2048 }, seed_base + 0x103, 0.05);
-            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_b.weight", .{base}), &.{ 32, 2048 }, seed_base + 0x104, 0.05);
-            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.out_proj", .{base}), 2048, 4096, seed_base + 0x105, 0.008);
-            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.conv1d.weight", .{base}), &.{ 8192, 4 }, seed_base + 0x106, 0.15);
+        const is_full = ((li + 1) % full_interval) == 0;
+        if (!is_full) {
+            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_qkv", .{base}), 8192, 2048, lseed + 0x101, 0.008);
+            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_z", .{base}), 4096, 2048, lseed + 0x102, 0.008);
+            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_a.weight", .{base}), &.{ 32, 2048 }, lseed + 0x103, 0.05);
+            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.in_proj_b.weight", .{base}), &.{ 32, 2048 }, lseed + 0x104, 0.05);
+            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.out_proj", .{base}), 2048, 4096, lseed + 0x105, 0.008);
+            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.conv1d.weight", .{base}), &.{ 8192, 4 }, lseed + 0x106, 0.15);
             try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.A_log", .{base}), &.{32}, -0.15);
             try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.dt_bias", .{base}), &.{32}, 0.2);
             try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.linear_attn.norm.weight", .{base}), &.{128}, 1.0);
         } else {
-            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.q_proj", .{base}), 8192, 2048, seed_base + 0x201, 0.008);
-            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.k_proj", .{base}), 512, 2048, seed_base + 0x202, 0.008);
-            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.v_proj", .{base}), 512, 2048, seed_base + 0x203, 0.008);
-            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.index_qk_proj", .{base}), 640, 2048, seed_base + 0x204, 0.008);
-            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.o_proj", .{base}), 2048, 4096, seed_base + 0x205, 0.008);
+            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.q_proj", .{base}), 8192, 2048, lseed + 0x201, 0.008);
+            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.k_proj", .{base}), 512, 2048, lseed + 0x202, 0.008);
+            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.v_proj", .{base}), 512, 2048, lseed + 0x203, 0.008);
+            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.index_qk_proj", .{base}), 640, 2048, lseed + 0x204, 0.008);
+            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.o_proj", .{base}), 2048, 4096, lseed + 0x205, 0.008);
             try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.q_norm.weight", .{base}), &.{256}, 1.0);
             try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.k_norm.weight", .{base}), &.{256}, 1.0);
             try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.q_layernorm.weight", .{base}), &.{128}, 1.0);
             try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.k_layernorm.weight", .{base}), &.{128}, 1.0);
         }
-        try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.gate.weight", .{base}), &.{ 8, 2048 }, seed_base + 0x301 + li, 0.08);
-        try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert_gate.weight", .{base}), &.{2048}, seed_base + 0x311 + li, 0.12);
-        try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.gate_proj", .{base}), 512, 2048, seed_base + 0x321 + li, 0.008);
-        try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.up_proj", .{base}), 512, 2048, seed_base + 0x331 + li, 0.008);
-        try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.down_proj", .{base}), 2048, 512, seed_base + 0x341 + li, 0.008);
+        try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.gate.weight", .{base}), &.{ 8, 2048 }, lseed + 0x301, 0.08);
+        try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert_gate.weight", .{base}), &.{2048}, lseed + 0x311, 0.12);
+        try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.gate_proj", .{base}), 512, 2048, lseed + 0x321, 0.008);
+        try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.up_proj", .{base}), 512, 2048, lseed + 0x331, 0.008);
+        try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.down_proj", .{base}), 2048, 512, lseed + 0x341, 0.008);
         try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj.weight", .{base}), "I8", &.{ 8, 1024, 2048 }, 3, 1);
         try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj.scales", .{base}), &.{ 8, 8, 1024 }, 0.008);
         try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj.weight", .{base}), "I8", &.{ 8, 2048, 512 }, 3, 1);
@@ -9512,8 +9527,8 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
         try std.testing.expect(std.mem.indexOf(u8, ov.whySlice(), "oq4e") != null);
     }
 
-    // V03/V04 refuse-on-open check for DFlash2 on oQ4e: configuring draft_model pointing at an
-    // existing DFlash2 directory MUST refuse to open with VerifyUnsupported.
+    // A valid draft_model on oQ4e, which cannot verify drafts: the pack opens without DFlash2, the
+    // startup line says why, and the logits are those of run 0 (compared with stock MLX below).
     {
         const io = std.Io.Threaded.global_single_threaded.io();
         const dir = ".zig-cache/test-qwen4-oq4e-real-layout-refuse-df2";
@@ -9542,14 +9557,39 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
             .max_concurrent = 1,
             .memory_budget = 16 * 1024 * 1024 * 1024,
             .settings_json = .{},
-            .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":8192,\"draft_model\":\"../test-qwen4-oq4e-real-layout-dummy-df2\"}"),
+            .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":2048,\"draft_model\":\"../test-qwen4-oq4e-real-layout-dummy-df2\"}"),
             .host = &host,
         };
         var info: qwen4.vtable.QsModelInfo = .{};
         var ov: qwen4.vtable.Verdict = .{};
-        try std.testing.expect(vt.open.?(&open_req, &info, &ov) == null);
-        try std.testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, ov.code);
-        try std.testing.expect(std.mem.indexOf(u8, ov.whySlice(), "oq4e") != null);
+        const handle = vt.open.?(&open_req, &info, &ov) orelse {
+            std.debug.print("[oq4e-real-layout] open with draft_model failed: {s}\n", .{ov.whySlice()});
+            return error.TestUnexpectedResult;
+        };
+        defer vt.close.?(handle);
+        try std.testing.expect(ov.isOk());
+        try std.testing.expectEqual(@as(u32, 0), info.max_draft_tokens);
+        try std.testing.expect(std.mem.indexOf(u8, info.startupSlice(), "drafter=none (dflash2: ") != null);
+
+        const li = 2;
+        const len = LENS[li];
+        var prompt: [len]u32 = undefined;
+        for (&prompt, 0..) |*p, i| p.* = @intCast(splitmix64(i) % VOCAB);
+        const toks = qwen4.vtable.Span(u32).of(&prompt);
+        var slot: u64 = 99;
+        var cached: u32 = 99;
+        const hint: qwen4.vtable.CacheHint = .{};
+        try std.testing.expect(vt.alloc_slot.?(handle, 1, toks, &hint, &slot, &cached).isOk());
+        defer vt.free_slot.?(handle, slot, 0, 0);
+        var got: [VOCAB]f32 = undefined;
+        var got_len: usize = 0;
+        try std.testing.expect(vt.prefill.?(handle, slot, toks, 0, true, &got, VOCAB, &got_len).isOk());
+        try std.testing.expectEqual(@as(usize, VOCAB), got_len);
+        try std.testing.expectEqualSlices(u8, std.mem.asBytes(&logits[li * 3]), std.mem.asBytes(&got));
+        const slots = [_]u64{slot};
+        const next = [_]u32{77};
+        try std.testing.expect(vt.decode_step.?(handle, qwen4.vtable.Span(u64).of(&slots), qwen4.vtable.Span(u32).of(&next), &got, VOCAB, &got_len).isOk());
+        try std.testing.expectEqualSlices(u8, std.mem.asBytes(&logits[li * 3 + 1]), std.mem.asBytes(&got));
     }
 
     const Diff = struct {
@@ -11506,6 +11546,257 @@ test "qwen4 #34 GPU E2E: single-stream clamp + startup log, 16-queue busy cap, i
     std.debug.print("[qwen4 #34 GPU E2E] PASS: single-stream clamp+log, 16-queue busy cap, immediate queued cancel, mid-verify-commit cancel + fresh-session parity\n", .{});
 }
 
+test "qwen4 #18 step 5 GPU: verify early async CB flush is 0-ULP bit-exact and zero-drain" {
+    var probe_ctx = try qs.Context.init(std.testing.allocator);
+    const has_nax = (probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax());
+    probe_ctx.deinit();
+    if (!has_nax) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+
+    var prev_depth_buf: [64:0]u8 = @splat(0);
+    const has_prev_depth = if (std.c.getenv("MLX_SERVE_QWEN4_MTP_DEPTH")) |p| blk_d: {
+        const s = std.mem.sliceTo(p, 0);
+        const n = @min(s.len, prev_depth_buf.len);
+        @memcpy(prev_depth_buf[0..n], s[0..n]);
+        prev_depth_buf[n] = 0;
+        break :blk_d true;
+    } else false;
+    defer {
+        if (has_prev_depth) {
+            _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", &prev_depth_buf, 1);
+        } else {
+            _ = unsetenv("MLX_SERVE_QWEN4_MTP_DEPTH");
+        }
+    }
+    _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "2", 1);
+
+    const dir = "/tmp/qwen4_test_issue18_verify_flush_8l";
+    defer cwd.deleteTree(io, dir) catch {};
+
+    const VOCAB: usize = 512;
+    const cfg_json = try writeVerifyReadyNLayerMtpPack(alloc, io, dir, VOCAB, 8, true, 0x1805);
+    defer alloc.free(cfg_json);
+    const cfg = try qwen4.config.parseConfigJson(alloc, cfg_json);
+
+    var exec = try qwen4.metal_executor.MetalExecutor.init(
+        alloc,
+        dir,
+        cfg,
+        .hint8,
+        256,
+        64,
+        1,
+        2 * 1024 * 1024 * 1024,
+        null,
+        null,
+    );
+    defer exec.deinit();
+
+    const prompt = [_]u32{ 5, 17, 29, 41 };
+    var tel: qwen4.call_telemetry.CallTelemetry = .{};
+    exec.resetSlotState(0);
+    _ = try exec.runForwardStep(0, &prompt, .prefill, true, null, &tel);
+
+    // 1. Direct multi-CB async flush (prof_lm_split=false) vs single-CB reference (step_opt=null):
+    //    both linear (M=4) and branching tree (M=4) verify must be 0-ULP bit-exact across ALL M*VOCAB
+    //    logits, emit 4 CBs on an 8-layer model (flushes at L0, L3, L6), and NEVER trigger blocking
+    //    LM-split profiling drains (`prof_split_active == false`, `host_sync_drains == 0`).
+    const lin_tree = try qwen4.spec_tree.SpecTree.fromLinearChain(11, &.{ 23, 37, 53 });
+    var branch_tree: qwen4.spec_tree.SpecTree = .{
+        .len = 4,
+        .tokens = @splat(0),
+        .parents = @splat(-1),
+        .depths = @splat(0),
+    };
+    branch_tree.tokens[0] = 11;
+    branch_tree.tokens[1] = 23;
+    branch_tree.tokens[2] = 37;
+    branch_tree.tokens[3] = 53;
+    branch_tree.parents[1] = 0;
+    branch_tree.parents[2] = 0;
+    branch_tree.parents[3] = 1;
+    branch_tree.depths[1] = 1;
+    branch_tree.depths[2] = 1;
+    branch_tree.depths[3] = 2;
+
+    const sl = &exec.slot_states[0];
+    const ref_logits = try alloc.alloc(f32, 4 * VOCAB);
+    defer alloc.free(ref_logits);
+
+    for ([_]qwen4.spec_tree.SpecTree{ lin_tree, branch_tree }) |tree| {
+        // 1a. Single-CB reference (`ctx_opt = null, step_opt = null, prof_lm_split = false`).
+        try exec.scratch_arena.reset();
+        const prep_ref = try qwen4.routes.forward_dataflow.prepareForwardStepTree(
+            exec.ctx.dev,
+            &exec.scratch_arena,
+            &exec.weights,
+            exec.cfg,
+            exec.active_route,
+            .tree_verify,
+            tree.tokens[0..tree.len],
+            null,
+            &tree,
+            null,
+            null,
+            sl,
+            true,
+            null,
+            null,
+        );
+        var step_ref = try qwen4.routes.gpu_step.StepScope.begin(&exec.ctx, &exec.scratch_arena);
+        errdefer step_ref.abort();
+        var tel_ref: qwen4.call_telemetry.CallTelemetry = .{};
+        const meta_ref = try qwen4.routes.forward_dataflow.encodeForwardStepIntoEncoder(
+            exec.ctx.dev,
+            &exec.ctx.pipelines,
+            &step_ref.enc,
+            null,
+            null,
+            false,
+            &exec.scratch_arena,
+            &prep_ref,
+            &exec.weights,
+            exec.cfg,
+            exec.active_route,
+            .tree_verify,
+            tree.tokens[0..tree.len],
+            sl,
+            true,
+            &tel_ref,
+        );
+        _ = try step_ref.commitAndWait();
+        try std.testing.expectEqual(@as(u32, 1), step_ref.total_cbs);
+        try std.testing.expect(!meta_ref.prof_split_active);
+        @memcpy(ref_logits, sl.logits_f32.hostSlice(f32).?[0 .. 4 * VOCAB]);
+
+        // 1b. Multi-CB async flush across strides {0, 2, 3, 4} (`prof_lm_split = false`).
+        for ([_]struct { stride: ?u32, want_cbs: u32 }{
+            .{ .stride = null, .want_cbs = 4 }, // default stride=3 -> L0, L3, L6
+            .{ .stride = 0, .want_cbs = 1 }, // disabled
+            .{ .stride = 2, .want_cbs = 5 }, // L0, L2, L4, L6
+            .{ .stride = 4, .want_cbs = 3 }, // L0, L4
+        }) |sc_tc| {
+            try exec.scratch_arena.reset();
+            const prep_fl = try qwen4.routes.forward_dataflow.prepareForwardStepTree(
+                exec.ctx.dev,
+                &exec.scratch_arena,
+                &exec.weights,
+                exec.cfg,
+                exec.active_route,
+                .tree_verify,
+                tree.tokens[0..tree.len],
+                null,
+                &tree,
+                null,
+                null,
+                sl,
+                true,
+                null,
+                null,
+            );
+            var step_fl = try qwen4.routes.gpu_step.StepScope.begin(&exec.ctx, &exec.scratch_arena);
+            errdefer step_fl.abort();
+            step_fl.verify_flush_stride = sc_tc.stride;
+            var tel_fl: qwen4.call_telemetry.CallTelemetry = .{};
+            const meta_fl = try qwen4.routes.forward_dataflow.encodeForwardStepIntoEncoder(
+                exec.ctx.dev,
+                &exec.ctx.pipelines,
+                &step_fl.enc,
+                &exec.ctx,
+                &step_fl,
+                false,
+                &exec.scratch_arena,
+                &prep_fl,
+                &exec.weights,
+                exec.cfg,
+                exec.active_route,
+                .tree_verify,
+                tree.tokens[0..tree.len],
+                sl,
+                true,
+                &tel_fl,
+            );
+            _ = try step_fl.commitAndWait();
+            try std.testing.expectEqual(sc_tc.want_cbs, step_fl.total_cbs);
+            try std.testing.expect(!meta_fl.prof_split_active);
+            try std.testing.expectEqual(@as(f64, 0.0), meta_fl.prof_trunk_gpu_ms);
+            try std.testing.expectEqual(@as(f64, 0.0), meta_fl.prof_lm_gpu_ms);
+
+            const fl_logits = sl.logits_f32.hostSlice(f32).?[0 .. 4 * VOCAB];
+            for (ref_logits, fl_logits) |rv, fv| {
+                try std.testing.expectEqual(@as(u32, @bitCast(rv)), @as(u32, @bitCast(fv)));
+            }
+        }
+
+        // 1c. Executor `verifySpeculativeTree` path exercises multi-CB async flush with zero drains
+        //     and matches ref argmax across all 4 rows.
+        var am_out: [4]u32 = @splat(0);
+        const rcpt = try exec.verifySpeculativeTree(0, &tree, &am_out, null, &tel);
+        try std.testing.expectEqual(@as(u32, 4), rcpt.command_buffers);
+        try std.testing.expectEqual(@as(u32, 0), rcpt.host_sync_drains);
+        for (0..4) |r| {
+            const want_am = argmaxF32Slice(ref_logits[r * VOCAB .. (r + 1) * VOCAB]);
+            try std.testing.expectEqual(want_am, am_out[r]);
+        }
+    }
+
+    // 2. Executor `runGreedySpeculativeRound` (M=3) also uses async CB flush (`command_buffers == 4`,
+    //    `host_sync_drains == 0`) with zero stale-encoder errors.
+    var draft_out: [2]u32 = @splat(0);
+    var verify_out: [3]u32 = @splat(0);
+    const gr = try exec.runGreedySpeculativeRound(0, 11, 2, &draft_out, &verify_out, null, &tel);
+    try std.testing.expectEqual(@as(u32, 4), gr.receipt.?.command_buffers);
+    try std.testing.expectEqual(@as(u32, 0), gr.receipt.?.host_sync_drains);
+
+    // 3. Negative contract: passing a non-aliasing `enc != &step.enc` alongside `step_opt != null`
+    //    must fail closed with `error.InvalidShape`.
+    try exec.scratch_arena.reset();
+    const prep_neg = try qwen4.routes.forward_dataflow.prepareForwardStepTree(
+        exec.ctx.dev,
+        &exec.scratch_arena,
+        &exec.weights,
+        exec.cfg,
+        exec.active_route,
+        .tree_verify,
+        lin_tree.tokens[0..lin_tree.len],
+        null,
+        &lin_tree,
+        null,
+        null,
+        sl,
+        true,
+        null,
+        null,
+    );
+    var step_neg = try qwen4.routes.gpu_step.StepScope.begin(&exec.ctx, &exec.scratch_arena);
+    defer step_neg.abort();
+    var copy_enc = step_neg.enc;
+    var tel_neg: qwen4.call_telemetry.CallTelemetry = .{};
+    try std.testing.expectError(error.InvalidShape, qwen4.routes.forward_dataflow.encodeForwardStepIntoEncoder(
+        exec.ctx.dev,
+        &exec.ctx.pipelines,
+        &copy_enc,
+        &exec.ctx,
+        &step_neg,
+        false,
+        &exec.scratch_arena,
+        &prep_neg,
+        &exec.weights,
+        exec.cfg,
+        exec.active_route,
+        .tree_verify,
+        lin_tree.tokens[0..lin_tree.len],
+        sl,
+        true,
+        &tel_neg,
+    ));
+
+    std.debug.print("[qwen4 #18 step 5 GPU] PASS: 8L linear+branching tree_verify (M=4) & greedy spec round (M=3) 0-ULP bit-exact, 4 CBs, 0 drains, prof_split=false\n", .{});
+}
+
 test "qwen4 HINT8 small-M trunk MoE: M=1 matches encodeMoeM1 & M=2..8,12,13,16 match M=1 at 0 ULP" {
     const alloc = std.testing.allocator;
     var ctx = qs.Context.init(alloc) catch |err| switch (err) {
@@ -12162,12 +12453,12 @@ test "qwen4 #61 GPU E2E: cached PLE rows survive the layers before the PLE layer
     const dir_path = try writePleE2ePack(alloc, tmp.dir, cfg_json, @intCast(nh_cached.total_rows));
     defer alloc.free(dir_path);
 
-    var exec_cached = try qwen4.metal_executor.MetalExecutor.initWithPleOptions(
-        alloc, dir_path, cfg, .hint8, .cached, CACHE_MB, CONTEXT, CHUNK, 1, 0, &nh_cached, null, null, null,
+    var exec_cached = try qwen4.metal_executor.MetalExecutor.initWithOptions(
+        alloc, dir_path, cfg, .hint8, .cached, CACHE_MB, CONTEXT, CHUNK, .bf16, 1, 0, &nh_cached, null, null, null,
     );
     defer exec_cached.deinit();
     var exec_res = try qwen4.metal_executor.MetalExecutor.initWithOptions(
-        alloc, dir_path, cfg, .hint8, .resident, CONTEXT, CHUNK, 1, 0, &nh_res, null, null, null,
+        alloc, dir_path, cfg, .hint8, .resident, null, CONTEXT, CHUNK, .bf16, 1, 0, &nh_res, null, null, null,
     );
     defer exec_res.deinit();
     try std.testing.expect(exec_cached.usesCachedPle());
@@ -12235,15 +12526,15 @@ test "qwen4 #53 GPU E2E: MetalExecutor cached default vs resident is 0-ULP bit-e
     // compare against `.cached` with `ple_cache_mb = 0` AND explicit `.resident`.
     var nh_nocache = nh_res;
     var exec_cached = try qwen4.metal_executor.MetalExecutor.initWithOptions(
-        alloc, dir_path, cfg, .hint8, null, 256, 8, 1, 0, &nh_cached, null, null, null,
+        alloc, dir_path, cfg, .hint8, null, null, 256, 8, .bf16, 1, 0, &nh_cached, null, null, null,
     );
     defer exec_cached.deinit();
-    var exec_nocache = try qwen4.metal_executor.MetalExecutor.initWithPleOptions(
-        alloc, dir_path, cfg, .hint8, .cached, 0, 256, 8, 1, 0, &nh_nocache, null, null, null,
+    var exec_nocache = try qwen4.metal_executor.MetalExecutor.initWithOptions(
+        alloc, dir_path, cfg, .hint8, .cached, 0, 256, 8, .bf16, 1, 0, &nh_nocache, null, null, null,
     );
     defer exec_nocache.deinit();
     var exec_res = try qwen4.metal_executor.MetalExecutor.initWithOptions(
-        alloc, dir_path, cfg, .hint8, .resident, 256, 8, 1, 0, &nh_res, null, null, null,
+        alloc, dir_path, cfg, .hint8, .resident, null, 256, 8, .bf16, 1, 0, &nh_res, null, null, null,
     );
     defer exec_res.deinit();
 
@@ -12300,14 +12591,14 @@ test "qwen4 #53 GPU E2E: MetalExecutor cached default vs resident is 0-ULP bit-e
     //    reads, and restoring the fd MUST recover cleanly on the very next decode step (0-ULP vs resident).
     {
         const pd_nc = exec_nocache.ple_disk.?;
-        const saved_fd = pd_nc.store.fds[0];
-        pd_nc.store.fds[0] = -1;
+        const saved_fd = pd_nc.store.shards[0].file.fd;
+        pd_nc.store.shards[0].file.fd = -1;
         const fail_tok = [_]u32{77};
         try std.testing.expectError(
             error.PleDiskReadFailed,
             exec_nocache.runForwardStep(0, &fail_tok, .decode_batch, true, &nh_nocache, &tel_nc),
         );
-        pd_nc.store.fds[0] = saved_fd;
+        pd_nc.store.shards[0].file.fd = saved_fd;
         _ = try exec_nocache.runForwardStep(0, &fail_tok, .decode_batch, true, &nh_nocache, &tel_nc);
         _ = try exec_cached.runForwardStep(0, &fail_tok, .decode_batch, true, &nh_cached, &tel_c);
         _ = try exec_res.runForwardStep(0, &fail_tok, .decode_batch, true, &nh_res, &tel_r);
@@ -12402,4 +12693,709 @@ test "qwen4 #53 GPU E2E: MetalExecutor cached default vs resident is 0-ULP bit-e
         try std.testing.expect(std.mem.indexOf(u8, jbuf[0..mn], "\"ple_cache_misses\":") != null);
     }
     std.debug.print("[qwen4 #53 GPU E2E] PASS: cached(CLOCK) vs cached(0MB) vs resident 0-ULP bit-exact (split+non-split lookahead prefill, decode, fail-closed + B1 recovery, vtable memory/report)\n", .{});
+}
+
+test "gpu parity: gdn_prep_ple_nan — GDN DecayBetaLinear apd>88.7 stays finite and preserves GDN state" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const M: u32 = 16; // 13 <= M <= 63 served HINT8 prefill linear-decay regime
+    const HK: u32 = 16;
+    const HV: u32 = 32;
+    const DK: u32 = 128;
+
+    var arena = try ctx.createArena(32 * 1024 * 1024);
+    defer arena.deinit();
+
+    const ab = try arena.allocTensor(&.{ M, 64 }, .bfloat16);
+    const a_log = try arena.allocTensor(&.{HV}, .float32);
+    const dt_bias = try arena.allocTensor(&.{HV}, .bfloat16);
+    const g_out = try arena.allocTensor(&.{ 1, M, HV }, .float32);
+    const beta_out = try arena.allocTensor(&.{ 1, M, HV }, .float32);
+
+    // Real-range model weights: a_log in [-4, 1], dt_bias in [-2, 5].
+    const a_log_s = a_log.hostSlice(f32).?;
+    const dt_s = dt_bias.hostSlice(u16).?;
+    for (0..HV) |h| {
+        a_log_s[h] = if (h < 16) -4.0 else -1.0 + 0.1 * @as(f32, @floatFromInt(h - 16));
+        dt_s[h] = qs.f32ToBf16(if (h < 16) 5.0 else -2.0 + 0.4 * @as(f32, @floatFromInt(h - 16)));
+    }
+
+    const ab_s = ab.hostSlice(u16).?;
+    var prng = std.Random.DefaultPrng.init(0x0066_6d01);
+    const rnd = prng.random();
+    for (0..M) |m| {
+        for (0..HV) |h| {
+            // Normal range rows 0..11: a in [-4, 4] -> apd in [-6, 9]
+            ab_s[m * 64 + h] = qs.f32ToBf16((rnd.float(f32) * 2.0 - 1.0) * 4.0);
+            ab_s[m * 64 + 32 + h] = qs.f32ToBf16((rnd.float(f32) * 2.0 - 1.0) * 3.0);
+        }
+    }
+    // Row 12: moderate-high apd in (20, 88) — valid finite softplus regime.
+    for (0..HV) |h| {
+        ab_s[12 * 64 + h] = qs.f32ToBf16(25.0 + @as(f32, @floatFromInt(h)) * 1.5);
+    }
+    // Row 13: overflow-triggering finite BF16 inputs where a + dt_bias > 88.723f (including exact apd = 95.0f).
+    // With a_log[0..15] = -4.0 (exp(-4) ~= 0.018316), exp(-exp(-4) * 95) ~= 0.1755 (strictly finite in (0, 1)).
+    const high_a = [_]f32{ 90.0, 84.5, 95.0, 120.0, 200.0, 500.0, 1000.0, 10000.0 };
+    for (0..HV) |h| {
+        ab_s[13 * 64 + h] = qs.f32ToBf16(high_a[h % high_a.len]);
+    }
+    // Row 14: explicit NaN in `a` on head 0 must propagate as NaN (not swallowed).
+    ab_s[14 * 64 + 0] = 0x7FC0;
+
+    @memset(g_out.hostSlice(u32).?, 0x7FC0_DEAD);
+    @memset(beta_out.hostSlice(u32).?, 0x7FC0_DEAD);
+
+    var cb = try ctx.beginCommandBuffer(false);
+    defer cb.release();
+    var enc = try cb.beginComputeConcurrent();
+    _ = try qwen4_model.dispatch.encodeGdnDecayBetaLinear(ctx.dev, &ctx.pipelines, &enc, .{
+        .a_in = ab,
+        .b_in = ab,
+        .a_log = a_log,
+        .dt_bias = dt_bias,
+        .g_out = g_out,
+        .beta_out = beta_out,
+        .m_rows = M,
+        .hv = HV,
+        .a_stride = 64,
+        .b_stride = 64,
+        .b_off = 32,
+    });
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    const g_s = g_out.hostSlice(f32).?;
+    // Row 12 (20 < apd < 88) & Row 13 (apd > 88.723, incl. apd == 95.0f): every decay must be finite in [0, 1].
+    for ([_]usize{ 12, 13 }) |m| {
+        for (0..HV) |h| {
+            const g_val = g_s[m * HV + h];
+            try std.testing.expect(std.math.isFinite(g_val));
+            try std.testing.expect(g_val >= 0.0 and g_val <= 1.0);
+        }
+    }
+    // Exact check for head 0, row 13: a = 90.0, dt_bias = 5.0 -> apd = 95.0, a_log = -4.0.
+    const ref_g_95: f32 = @exp(-(@exp(@as(f32, -4.0)) * 95.0));
+    const got_g_95: f32 = g_s[13 * HV + 0];
+    try std.testing.expect(@abs(got_g_95 - ref_g_95) <= 1e-6);
+
+    // Row 14, head 0: NaN input propagates as NaN.
+    try std.testing.expect(std.math.isNan(g_s[14 * HV + 0]));
+
+    // End-to-end GDN recurrence (`encodeGdnStock`) across rows 0..13 (M=14, includes row 13 apd=95.0f):
+    // state and outputs must stay completely finite (no NaN poisoning of the 32 recurrent state tiles).
+    const m_run: u32 = 14;
+    const q_t = try arena.allocTensor(&.{ 1, m_run, HK, DK }, .bfloat16);
+    const k_t = try arena.allocTensor(&.{ 1, m_run, HK, DK }, .bfloat16);
+    const v_t = try arena.allocTensor(&.{ 1, m_run, HV, DK }, .bfloat16);
+    const y_t = try arena.allocTensor(&.{ 1, m_run, HV, DK }, .bfloat16);
+    const st_t = try arena.allocTensor(&.{ 1, HV, DK, DK }, .float32);
+    const g_14 = try arena.allocTensor(&.{ 1, m_run, HV }, .float32);
+    const beta_14 = try arena.allocTensor(&.{ 1, m_run, HV }, .float32);
+    for (q_t.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16((rnd.float(f32) * 2.0 - 1.0) * 0.1);
+    for (k_t.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16((rnd.float(f32) * 2.0 - 1.0) * 0.1);
+    for (v_t.hostSlice(u16).?) |*x| x.* = qs.f32ToBf16((rnd.float(f32) * 2.0 - 1.0) * 0.5);
+    for (st_t.hostSlice(f32).?) |*x| x.* = (rnd.float(f32) * 2.0 - 1.0) * 0.25;
+    @memcpy(g_14.hostSlice(f32).?, g_s[0 .. m_run * HV]);
+    @memcpy(beta_14.hostSlice(f32).?, beta_out.hostSlice(f32).?[0 .. m_run * HV]);
+
+    var cb2 = try ctx.beginCommandBuffer(false);
+    defer cb2.release();
+    var enc2 = try cb2.beginComputeConcurrent();
+    _ = try qwen4_model.dispatch.encodeGdnStock(ctx.dev, &ctx.pipelines, &enc2, .{
+        .q_in = q_t,
+        .k_in = k_t,
+        .v_in = v_t,
+        .g_in = g_14,
+        .beta_in = beta_14,
+        .state_io = st_t,
+        .y_out = y_t,
+        .m_rows = m_run,
+        .hk = HK,
+        .hv = HV,
+    });
+    enc2.end();
+    _ = try cb2.commitAndWait();
+
+    for (y_t.hostSlice(u16).?) |bits| {
+        try std.testing.expect(std.math.isFinite(qs.bf16ToF32(bits)));
+    }
+    for (st_t.hostSlice(f32).?) |v| {
+        try std.testing.expect(std.math.isFinite(v));
+    }
+    std.debug.print("[qwen4 issue66 GDN DecayBetaLinear apd>88.7] PASS: g(apd=95)={d:.6} (ref={d:.6}), 0 NaNs across 32x128x128 state\n", .{ got_g_95, ref_g_95 });
+}
+
+test "gpu parity: gdn_prep_ple_nan — PleGateSigCore propagates NaN and stays 0-ULP on finite inputs" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    var arena = try ctx.createArena(1024 * 1024);
+    defer arena.deinit();
+
+    const n: usize = 260;
+    const inv_sqrt_h: f32 = 1.0 / @sqrt(@as(f32, 2048.0));
+    const gate_sum = try arena.allocTensor(&.{@intCast(n)}, .bfloat16);
+    const g_sig_out = try arena.allocTensor(&.{@intCast(n)}, .bfloat16);
+
+    const in_u16 = gate_sum.hostSlice(u16).?;
+    for (0..254) |i| {
+        const v: f32 = if (i == 0)
+            0.0
+        else if (i == 1)
+            -0.0
+        else if (i == 2)
+            -1e-7
+        else if (i == 3)
+            1e-7
+        else
+            (@as(f32, @floatFromInt(@as(i32, @intCast(i)) - 128)) * 4.25);
+        in_u16[i] = qs.f32ToBf16(v);
+    }
+    in_u16[254] = 0x7F80; // +INF
+    in_u16[255] = 0xFF80; // -INF
+    in_u16[256] = 0x7FC0; // +qNaN
+    in_u16[257] = 0xFFC0; // -qNaN
+    in_u16[258] = 0x7F81; // +sNaN
+    in_u16[259] = 0x7FFF; // +qNaN max payload
+    @memset(g_sig_out.hostSlice(u16).?, 0xDEAD);
+
+    var cb = try ctx.beginCommandBuffer(false);
+    defer cb.release();
+    var enc = try cb.beginCompute();
+    _ = try qwen4_model.dispatch.encodePleGateSig(ctx.dev, &ctx.pipelines, &enc, .{
+        .gate_sum = gate_sum,
+        .g_sig_out = g_sig_out,
+        .inv_sqrt_h = inv_sqrt_h,
+    });
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    const out_u16 = g_sig_out.hostSlice(u16).?;
+    const g_floor = qs.bf16ToF32(qs.f32ToBf16(1e-6));
+    for (0..254) |i| {
+        const g_sc = qs.bf16ToF32(qs.f32ToBf16(qs.bf16ToF32(in_u16[i]) * inv_sqrt_h));
+        const g_max = @max(@abs(g_sc), g_floor);
+        const g_sqrt = qs.bf16ToF32(qs.f32ToBf16(@sqrt(g_max)));
+        const g_sign: f32 = if (g_sc > 0.0) 1.0 else if (g_sc < 0.0) -1.0 else 0.0;
+        const g_signed = qs.bf16ToF32(qs.f32ToBf16(g_sqrt * g_sign));
+        const sig: f32 = if (g_signed >= 0.0)
+            1.0 / (1.0 + @exp(-g_signed))
+        else
+            @exp(g_signed) / (1.0 + @exp(g_signed));
+        try std.testing.expectEqual(qs.f32ToBf16(sig), out_u16[i]);
+    }
+    try std.testing.expectEqual(qs.f32ToBf16(1.0), out_u16[254]);
+    try std.testing.expectEqual(qs.f32ToBf16(0.0), out_u16[255]);
+    for (256..260) |i| {
+        try std.testing.expect(std.math.isNan(qs.bf16ToF32(out_u16[i])));
+    }
+
+    // Also check NaN inv_sqrt_h on finite gate_sum propagates NaN (never swallowed to 0.5).
+    const gate_one = try arena.allocTensor(&.{1}, .bfloat16);
+    const out_one = try arena.allocTensor(&.{1}, .bfloat16);
+    gate_one.hostSlice(u16).?[0] = qs.f32ToBf16(1.5);
+    out_one.hostSlice(u16).?[0] = 0x3F00;
+    var cb2 = try ctx.beginCommandBuffer(false);
+    defer cb2.release();
+    var enc2 = try cb2.beginCompute();
+    _ = try qwen4_model.dispatch.encodePleGateSig(ctx.dev, &ctx.pipelines, &enc2, .{
+        .gate_sum = gate_one,
+        .g_sig_out = out_one,
+        .inv_sqrt_h = std.math.nan(f32),
+    });
+    enc2.end();
+    _ = try cb2.commitAndWait();
+    try std.testing.expect(std.math.isNan(qs.bf16ToF32(out_one.hostSlice(u16).?[0])));
+    std.debug.print("[qwen4 issue66 PleGateSigCore NaN propagation] PASS: 254/254 finite 0-ULP, +/-INF exact, 5/5 NaN propagated\n", .{});
+}
+
+test "qwen4 #18 GPU parity: TopKFiniteF32 k=1 (V=248320 ties, suppress, suppressed-NaN/Inf) & plain greedy E2E vs logprobs CPU path" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+
+    var ctx = qs.Context.init(alloc) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    // Part A: Direct TopKFiniteF32(k=1) at served vocab V=248,320 against CPU buildFilteredRowDistWithMasks.
+    {
+        const vocab: usize = 248320;
+        var arena = try ctx.createArena(16 * 1024 * 1024);
+        defer arena.deinit();
+
+        const logits = try arena.allocTensor(&.{ 1, @as(i32, @intCast(vocab)) }, .float32);
+        const part_val = try arena.allocTensor(&.{ 1, 64 }, .float32);
+        const part_idx = try arena.allocTensor(&.{ 1, 64 }, .int32);
+        const out_val = try arena.allocTensor(&.{ 1, 1 }, .float32);
+        const out_idx = try arena.allocTensor(&.{ 1, 1 }, .int32);
+        const nf_flag = try arena.allocTensor(&.{1}, .uint32);
+        const mask_gpu = try arena.allocTensor(&.{@as(i32, @intCast(vocab))}, .uint8);
+
+        const lp = logits.hostSlice(f32).?;
+        const mp = mask_gpu.hostSlice(u8).?;
+        const mask_bool = try alloc.alloc(bool, vocab);
+        defer alloc.free(mask_bool);
+
+        var scratch: qwen4.engine_entry.Qwen4EngineRuntime.SamplerScratch = .{};
+        defer scratch.deinit(alloc);
+        const greedy_cfg: qwen4.engine_entry.Sampling = .{ .temperature = 0.0 };
+
+        const runOne = struct {
+            fn call(
+                c: *qs.Context,
+                lt: qs.Tensor,
+                pv: qs.Tensor,
+                pi: qs.Tensor,
+                ov: qs.Tensor,
+                oi: qs.Tensor,
+                nf: qs.Tensor,
+                mg: ?qs.Tensor,
+            ) !void {
+                nf.hostSlice(u32).?[0] = 0;
+                ov.hostSlice(f32).?[0] = -999.0;
+                oi.hostSlice(i32).?[0] = -777;
+                var cb = try c.beginCommandBuffer(false);
+                var enc = try cb.beginComputeConcurrent();
+                _ = try qwen4_model.dispatch.encodeTopKFiniteF32(c.dev, &c.pipelines, &enc, .{
+                    .logits = lt,
+                    .part_val = pv,
+                    .part_idx = pi,
+                    .out_val = ov,
+                    .out_idx = oi,
+                    .nonfinite_flag = nf,
+                    .k_req = 1,
+                    .suppress_mask = mg,
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
+            }
+        }.call;
+
+        // 1. All-negative logits + exact ties across multiple blocks and within the same warp -> lowest index wins.
+        for (0..vocab) |i| {
+            lp[i] = -50.0 - @as(f32, @floatFromInt(i % 97)) * 0.125;
+            mp[i] = 0;
+            mask_bool[i] = false;
+        }
+        const tie_lo: usize = 33001; // block 128 -> block_x=0, simdgroup 7 (33001 % 256 = 233)
+        const tie_warp: usize = 33009; // same block & simdgroup 7 as tie_lo
+        const tie_hi: usize = 240123; // different block
+        lp[tie_lo] = -1.25;
+        lp[tie_warp] = -1.25;
+        lp[tie_hi] = -1.25;
+        try runOne(&ctx, logits, part_val, part_idx, out_val, out_idx, nf_flag, null);
+        try std.testing.expectEqual(@as(u32, 0), nf_flag.hostSlice(u32).?[0]);
+        var rng_a = std.Random.DefaultPrng.init(1);
+        var rng_b = std.Random.DefaultPrng.init(1);
+        const cpu_tie = qwen4.engine_entry.Qwen4EngineRuntime.sampleNextTokenSliceWithMasks(alloc, &scratch, lp, greedy_cfg, .{}, &rng_a);
+        const gpu_tie = qwen4.engine_entry.Qwen4EngineRuntime.sampleNextTokenTopKWithMasks(alloc, &scratch, out_val.hostSlice(f32).?, out_idx.hostSlice(i32).?, greedy_cfg, .{}, &rng_b);
+        try std.testing.expectEqual(@as(u32, @intCast(tie_lo)), cpu_tie);
+        try std.testing.expectEqual(cpu_tie, gpu_tie);
+        try std.testing.expectEqual(@as(f32, -1.25), out_val.hostSlice(f32).?[0]);
+
+        // 2. Suppress the two lowest tie winners -> third tied token wins identically to CPU.
+        mp[tie_lo] = 1;
+        mask_bool[tie_lo] = true;
+        mp[tie_warp] = 1;
+        mask_bool[tie_warp] = true;
+        try runOne(&ctx, logits, part_val, part_idx, out_val, out_idx, nf_flag, mask_gpu);
+        try std.testing.expectEqual(@as(u32, 0), nf_flag.hostSlice(u32).?[0]);
+        const cpu_sup = qwen4.engine_entry.Qwen4EngineRuntime.sampleNextTokenSliceWithMasks(alloc, &scratch, lp, greedy_cfg, .{ .model = mask_bool }, &rng_a);
+        const gpu_sup = qwen4.engine_entry.Qwen4EngineRuntime.sampleNextTokenTopKWithMasks(alloc, &scratch, out_val.hostSlice(f32).?, out_idx.hostSlice(i32).?, greedy_cfg, .{ .model = mask_bool }, &rng_b);
+        try std.testing.expectEqual(@as(u32, @intCast(tie_hi)), cpu_sup);
+        try std.testing.expectEqual(cpu_sup, gpu_sup);
+
+        // 3. All tokens suppressed -> sentinel out_idx == maxInt(i32) -> fallback token 0 matching CPU.
+        @memset(mp, 1);
+        @memset(mask_bool, true);
+        try runOne(&ctx, logits, part_val, part_idx, out_val, out_idx, nf_flag, mask_gpu);
+        try std.testing.expectEqual(@as(u32, 0), nf_flag.hostSlice(u32).?[0]);
+        try std.testing.expectEqual(std.math.maxInt(i32), out_idx.hostSlice(i32).?[0]);
+        const cpu_all_sup = qwen4.engine_entry.Qwen4EngineRuntime.sampleNextTokenSliceWithMasks(alloc, &scratch, lp, greedy_cfg, .{ .model = mask_bool }, &rng_a);
+        const gpu_all_sup = qwen4.engine_entry.Qwen4EngineRuntime.sampleNextTokenTopKWithMasks(alloc, &scratch, out_val.hostSlice(f32).?, out_idx.hostSlice(i32).?, greedy_cfg, .{ .model = mask_bool }, &rng_b);
+        try std.testing.expectEqual(@as(u32, 0), cpu_all_sup);
+        try std.testing.expectEqual(cpu_all_sup, gpu_all_sup);
+
+        // 4. Non-finite logits (qNaN, +Inf, -Inf) MUST set nonfinite_flag=1 even at a SUPPRESSED
+        //    index on BOTH k=1 (fast path) and k=20 (general Top-K path).
+        const part_val_k20 = try arena.allocTensor(&.{ 1, 64 * 20 }, .float32);
+        const part_idx_k20 = try arena.allocTensor(&.{ 1, 64 * 20 }, .int32);
+        const out_val_k20 = try arena.allocTensor(&.{ 1, 20 }, .float32);
+        const out_idx_k20 = try arena.allocTensor(&.{ 1, 20 }, .int32);
+        @memset(mp, 0);
+        mp[12345] = 1;
+        for ([_]u32{ 1, 20 }) |k_chk| {
+            const pv_use = if (k_chk == 1) part_val else part_val_k20;
+            const pi_use = if (k_chk == 1) part_idx else part_idx_k20;
+            const ov_use = if (k_chk == 1) out_val else out_val_k20;
+            const oi_use = if (k_chk == 1) out_idx else out_idx_k20;
+            for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |bad_val| {
+                lp[12345] = bad_val;
+                nf_flag.hostSlice(u32).?[0] = 0;
+                var cb = try ctx.beginCommandBuffer(false);
+                var enc = try cb.beginComputeConcurrent();
+                _ = try qwen4_model.dispatch.encodeTopKFiniteF32(ctx.dev, &ctx.pipelines, &enc, .{
+                    .logits = logits,
+                    .part_val = pv_use,
+                    .part_idx = pi_use,
+                    .out_val = ov_use,
+                    .out_idx = oi_use,
+                    .nonfinite_flag = nf_flag,
+                    .k_req = k_chk,
+                    .suppress_mask = mask_gpu,
+                });
+                enc.end();
+                _ = try cb.commitAndWait();
+                try std.testing.expectEqual(@as(u32, 1), nf_flag.hostSlice(u32).?[0]);
+                lp[12345] = -5.0;
+            }
+        }
+    }
+
+    // Part B: Full E2E engine_entry plain greedy (logprobs=0 -> GPU decodeStepTopK k=1) vs
+    //         plain greedy with logprobs=1 (-> CPU decodeStepSlice + sampleNextToken): bit-exact match.
+    {
+        const dir = "/tmp/qwen4_test_issue18_plain_greedy_topk";
+        defer cwd.deleteTree(io, dir) catch {};
+        const cfg_json = try writeVerifyReady2LayerMtpPack(alloc, io, dir, 512, true, 0x1818);
+        defer alloc.free(cfg_json);
+
+        var dummy_ctx: u8 = 0;
+        const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = noopLog, .wake = noopWake };
+        const open_req: qwen4.vtable.Open = .{
+            .model_dir = qwen4.vtable.Str.of(dir),
+            .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+            .config_json = qwen4.vtable.Str.of(cfg_json),
+            .context = 64,
+            .max_concurrent = 1,
+            .memory_budget = 512 * 1024 * 1024,
+            .settings_json = .{},
+            .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\"}"),
+            .host = &host,
+        };
+        const eng = qwen4.engine_entry.loadEngineV2();
+        var e_info: qwen4.engine_entry.Info = .{};
+        var e_v: qwen4.engine_entry.Verdict = .{};
+        const eh = eng.open.?(&open_req, &e_info, &e_v) orelse return error.TestUnexpectedResult;
+        defer eng.close.?(eh);
+        try std.testing.expect(e_v.isOk());
+
+        const SyncCol = struct {
+            mu: std.Io.Mutex = .init,
+            cond: std.Io.Condition = .init,
+            done: bool = false,
+            reason: qwen4.engine_entry.Reason = .failed,
+            toks: [16]u32 = @splat(0),
+            lps: [16]f32 = @splat(0),
+            len: usize = 0,
+            lp_len: usize = 0,
+            fn onEvent(ctx_ptr: *anyopaque, _: u64, ev: *const qwen4.engine_entry.Event) callconv(.c) qwen4.engine_entry.Action {
+                const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+                self.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+                defer self.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+                if (ev.kind == .tokens) {
+                    const ts = ev.tokensSlice();
+                    const ls = ev.logprobsSlice();
+                    for (ts) |tk| {
+                        if (self.len < self.toks.len) {
+                            self.toks[self.len] = tk;
+                            self.len += 1;
+                        }
+                    }
+                    for (ls) |lp_item| {
+                        if (self.lp_len < self.lps.len) {
+                            self.lps[self.lp_len] = lp_item.logprob;
+                            self.lp_len += 1;
+                        }
+                    }
+                } else if (ev.kind == .finished) {
+                    self.reason = ev.reason;
+                    self.done = true;
+                    self.cond.signal(std.Io.Threaded.global_single_threaded.io());
+                }
+                return .go;
+            }
+        };
+
+        const prompt = [_]u32{ 5, 19, 43, 87, 131, 211 };
+        var c_gpu: SyncCol = .{};
+        try std.testing.expect(eng.submit.?(eh, 1, &.{
+            .prompt = qwen4.vtable.Span(u32).of(&prompt),
+            .max_tokens = 8,
+            .no_drafts = true,
+            .logprobs = 0,
+            .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+        }, .{ .ctx = @ptrCast(&c_gpu), .event = SyncCol.onEvent }).isOk());
+        c_gpu.mu.lockUncancelable(io);
+        while (!c_gpu.done) c_gpu.cond.waitUncancelable(io, &c_gpu.mu);
+        c_gpu.mu.unlock(io);
+        try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c_gpu.reason);
+        try std.testing.expectEqual(@as(usize, 8), c_gpu.len);
+
+        var c_cpu: SyncCol = .{};
+        try std.testing.expect(eng.submit.?(eh, 2, &.{
+            .prompt = qwen4.vtable.Span(u32).of(&prompt),
+            .max_tokens = 8,
+            .no_drafts = true,
+            .logprobs = 1,
+            .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+        }, .{ .ctx = @ptrCast(&c_cpu), .event = SyncCol.onEvent }).isOk());
+        c_cpu.mu.lockUncancelable(io);
+        while (!c_cpu.done) c_cpu.cond.waitUncancelable(io, &c_cpu.mu);
+        c_cpu.mu.unlock(io);
+        try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c_cpu.reason);
+        try std.testing.expectEqual(@as(usize, 8), c_cpu.len);
+        try std.testing.expectEqual(@as(usize, 8), c_cpu.lp_len);
+        for (c_cpu.lps[0..8]) |lp_val| try std.testing.expect(std.math.isFinite(lp_val) and lp_val <= 0.0);
+        try std.testing.expectEqualSlices(u32, c_cpu.toks[0..8], c_gpu.toks[0..8]);
+    }
+
+    std.debug.print("[qwen4 #18 GPU parity] PASS: TopKFiniteF32 k=1 (V=248320 ties/suppress/all-suppress/suppressed-NaN+Inf) & E2E GPU-vs-CPU plain greedy bit-exact\n", .{});
+}
+
+test "qwen4 #87 GPU E2E: Request.tool_gate forces opener at token 0 and after think_end (spec off vs spec on, drafting resumes)" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+
+    var probe_ctx = qs.Context.init(alloc) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    const ok_nax = probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax();
+    probe_ctx.deinit();
+    if (!ok_nax) return error.SkipZigTest;
+
+    var prev_depth_buf: [64:0]u8 = @splat(0);
+    const has_prev_depth = if (std.c.getenv("MLX_SERVE_QWEN4_MTP_DEPTH")) |p| blk_d: {
+        const s = std.mem.sliceTo(p, 0);
+        const n = @min(s.len, prev_depth_buf.len);
+        @memcpy(prev_depth_buf[0..n], s[0..n]);
+        prev_depth_buf[n] = 0;
+        break :blk_d true;
+    } else false;
+    defer {
+        if (has_prev_depth) {
+            _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", &prev_depth_buf, 1);
+        } else {
+            _ = unsetenv("MLX_SERVE_QWEN4_MTP_DEPTH");
+        }
+    }
+    _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "2", 1);
+
+    const dir = "/tmp/qwen4_test_issue87_tool_gate";
+    defer cwd.deleteTree(io, dir) catch {};
+
+    const cfg_json = try writeVerifyReady2LayerMtpPack(alloc, io, dir, 512, true, 0x8700);
+    defer alloc.free(cfg_json);
+
+    var dummy_ctx: u8 = 0;
+    const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = noopLog, .wake = noopWake };
+    const open_req: qwen4.vtable.Open = .{
+        .model_dir = qwen4.vtable.Str.of(dir),
+        .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+        .config_json = qwen4.vtable.Str.of(cfg_json),
+        .context = 32,
+        .max_concurrent = 1,
+        .memory_budget = 512 * 1024 * 1024,
+        .settings_json = .{},
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\"}"),
+        .host = &host,
+    };
+
+    const eng = qwen4.engine_entry.loadEngineV2();
+    var e_info: qwen4.engine_entry.Info = .{};
+    var e_v: qwen4.engine_entry.Verdict = .{};
+    const eh = eng.open.?(&open_req, &e_info, &e_v) orelse return error.TestUnexpectedResult;
+    defer eng.close.?(eh);
+    try std.testing.expect(e_v.isOk());
+    try std.testing.expect(e_info.caps.tool_gate);
+    try std.testing.expect(e_info.caps.drafts);
+
+    const SyncCol = struct {
+        mu: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        done: bool = false,
+        reason: qwen4.engine_entry.Reason = .failed,
+        stats: qwen4.engine_entry.Stats = .{},
+        toks: [32]u32 = @splat(0),
+        len: usize = 0,
+        fn onEvent(ctx_ptr: *anyopaque, _: u64, ev: *const qwen4.engine_entry.Event) callconv(.c) qwen4.engine_entry.Action {
+            const st: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            const t_io = std.Io.Threaded.global_single_threaded.io();
+            st.mu.lockUncancelable(t_io);
+            defer st.mu.unlock(t_io);
+            switch (ev.kind) {
+                .tokens => {
+                    for (ev.tokensSlice()) |tk| {
+                        if (st.len < st.toks.len) {
+                            st.toks[st.len] = tk;
+                            st.len += 1;
+                        }
+                    }
+                },
+                .finished => {
+                    st.done = true;
+                    st.reason = ev.reason;
+                    if (ev.has_stats != 0) st.stats = ev.stats;
+                    st.cond.broadcast(t_io);
+                },
+                else => {},
+            }
+            return .go;
+        }
+        fn wait(self: *@This(), wait_io: std.Io) void {
+            self.mu.lockUncancelable(wait_io);
+            while (!self.done) self.cond.waitUncancelable(wait_io, &self.mu);
+            self.mu.unlock(wait_io);
+        }
+    };
+
+    const prompt = [_]u32{ 5, 19, 43, 87, 131, 211 };
+
+    // Baseline unforced greedy run (spec off) so we can pick a guaranteed-distinct opener
+    // and pick `think_end` = a real token emitted naturally at decode index 2 (not 0 or 1).
+    var c_base: SyncCol = .{};
+    try std.testing.expect(eng.submit.?(eh, 1, &.{
+        .prompt = qwen4.vtable.Span(u32).of(&prompt),
+        .max_tokens = 12,
+        .no_drafts = true,
+        .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+    }, .{ .ctx = @ptrCast(&c_base), .event = SyncCol.onEvent }).isOk());
+    c_base.wait(io);
+    try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c_base.reason);
+    try std.testing.expectEqual(@as(usize, 12), c_base.len);
+
+    // Find the first index `think_idx >= 1` whose token hasn't appeared earlier in `c_base`
+    // (fallback: use index 0 if the synthetic pack repeats a single token).
+    var think_idx: usize = 0;
+    for (1..6) |cand| {
+        var seen_earlier = false;
+        for (0..cand) |j| {
+            if (c_base.toks[j] == c_base.toks[cand]) {
+                seen_earlier = true;
+                break;
+            }
+        }
+        if (!seen_earlier) {
+            think_idx = cand;
+            break;
+        }
+    }
+    const think_end_tok: u32 = c_base.toks[think_idx];
+
+    // Pick 3 opener tokens guaranteed distinct from `c_base.toks[0]`, `think_end_tok`, and EOS.
+    var opener = [_]u32{ 11, 22, 33 };
+    for (&opener, 0..) |*tk, i| {
+        var v: u32 = @intCast(17 + i * 13);
+        while (v == c_base.toks[0] or v == c_base.toks[think_idx + 1] or v == think_end_tok or
+            std.mem.indexOfScalar(u32, e_info.eosSlice(), v) != null)
+        {
+            v += 1;
+        }
+        tk.* = v;
+    }
+
+    // 1. Gate at token 0 (`think_end = no_token`), spec OFF vs spec ON.
+    const tg0: qwen4.engine_entry.ToolGate = .{
+        .opener = qwen4.vtable.Span(u32).of(&opener),
+        .names = .{},
+        .think_end = qwen4.engine_entry.no_token,
+    };
+    var c_tok0_plain: SyncCol = .{};
+    try std.testing.expect(eng.submit.?(eh, 10, &.{
+        .prompt = qwen4.vtable.Span(u32).of(&prompt),
+        .max_tokens = 10,
+        .no_drafts = true,
+        .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+        .tool_gate = &tg0,
+    }, .{ .ctx = @ptrCast(&c_tok0_plain), .event = SyncCol.onEvent }).isOk());
+    c_tok0_plain.wait(io);
+    try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c_tok0_plain.reason);
+    try std.testing.expectEqual(@as(usize, 10), c_tok0_plain.len);
+    try std.testing.expectEqualSlices(u32, &opener, c_tok0_plain.toks[0..3]);
+    try std.testing.expectEqual(@as(u32, 0), c_tok0_plain.stats.drafted);
+
+    var c_tok0_spec: SyncCol = .{};
+    try std.testing.expect(eng.submit.?(eh, 11, &.{
+        .prompt = qwen4.vtable.Span(u32).of(&prompt),
+        .max_tokens = 10,
+        .no_drafts = false,
+        .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+        .tool_gate = &tg0,
+    }, .{ .ctx = @ptrCast(&c_tok0_spec), .event = SyncCol.onEvent }).isOk());
+    c_tok0_spec.wait(io);
+    try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c_tok0_spec.reason);
+    try std.testing.expectEqual(@as(usize, 10), c_tok0_spec.len);
+    try std.testing.expectEqualSlices(u32, &opener, c_tok0_spec.toks[0..3]);
+    try std.testing.expectEqualSlices(u32, c_tok0_plain.toks[0..10], c_tok0_spec.toks[0..10]);
+    try std.testing.expect(c_tok0_spec.stats.drafted >= 2);
+
+    // 2. Gate after `think_end` (`think_end = think_end_tok`), spec OFF vs spec ON.
+    const tg_think: qwen4.engine_entry.ToolGate = .{
+        .opener = qwen4.vtable.Span(u32).of(&opener),
+        .names = .{},
+        .think_end = think_end_tok,
+    };
+    const total_think_toks: u32 = @intCast(think_idx + 1 + opener.len + 5);
+    var c_th_plain: SyncCol = .{};
+    try std.testing.expect(eng.submit.?(eh, 20, &.{
+        .prompt = qwen4.vtable.Span(u32).of(&prompt),
+        .max_tokens = total_think_toks,
+        .no_drafts = true,
+        .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+        .tool_gate = &tg_think,
+    }, .{ .ctx = @ptrCast(&c_th_plain), .event = SyncCol.onEvent }).isOk());
+    c_th_plain.wait(io);
+    try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c_th_plain.reason);
+    try std.testing.expectEqual(@as(usize, total_think_toks), c_th_plain.len);
+    try std.testing.expectEqualSlices(u32, c_base.toks[0 .. think_idx + 1], c_th_plain.toks[0 .. think_idx + 1]);
+    try std.testing.expectEqualSlices(u32, &opener, c_th_plain.toks[think_idx + 1 .. think_idx + 1 + opener.len]);
+    try std.testing.expectEqual(@as(u32, 0), c_th_plain.stats.drafted);
+
+    var c_th_spec: SyncCol = .{};
+    try std.testing.expect(eng.submit.?(eh, 21, &.{
+        .prompt = qwen4.vtable.Span(u32).of(&prompt),
+        .max_tokens = total_think_toks,
+        .no_drafts = false,
+        .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+        .tool_gate = &tg_think,
+    }, .{ .ctx = @ptrCast(&c_th_spec), .event = SyncCol.onEvent }).isOk());
+    c_th_spec.wait(io);
+    try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c_th_spec.reason);
+    try std.testing.expectEqual(@as(usize, total_think_toks), c_th_spec.len);
+    try std.testing.expectEqualSlices(u32, c_th_plain.toks[0..total_think_toks], c_th_spec.toks[0..total_think_toks]);
+    try std.testing.expect(c_th_spec.stats.drafted >= 2);
+
+    // 3. Real engine submit rejects `names.len > 0` fail-closed.
+    const fn_names = [_]qwen4.vtable.Str{qwen4.vtable.Str.of("get_weather")};
+    const tg_names: qwen4.engine_entry.ToolGate = .{
+        .opener = qwen4.vtable.Span(u32).of(&opener),
+        .names = qwen4.vtable.Span(qwen4.vtable.Str).of(&fn_names),
+        .think_end = qwen4.engine_entry.no_token,
+    };
+    var c_unused: SyncCol = .{};
+    try std.testing.expectEqual(
+        qwen4.engine_entry.Verdict.Code.unsupported,
+        eng.submit.?(eh, 30, &.{
+            .prompt = qwen4.vtable.Span(u32).of(&prompt),
+            .max_tokens = 8,
+            .tool_gate = &tg_names,
+        }, .{ .ctx = @ptrCast(&c_unused), .event = SyncCol.onEvent }).code,
+    );
+
+    std.debug.print("[qwen4 #87 GPU E2E] PASS: tool_gate token-0 + post-think_end (idx={d}, tok={d}) spec-off/spec-on bit-exact, drafted_tok0={d}, drafted_think={d}\n", .{
+        think_idx,
+        think_end_tok,
+        c_tok0_spec.stats.drafted,
+        c_th_spec.stats.drafted,
+    });
 }

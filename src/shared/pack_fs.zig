@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The only file in `src/` that opens files (#44, #45). `tests/pack_fs_test.zig` refuses raw file
+//! calls anywhere else.
+//!
+//! A model folder is opened once as a `ModelPack`. Its files are then opened by bare name below that
+//! folder, so a name from a model file cannot lead outside it. A file may be a symbolic link, because
+//! Hugging Face snapshots store them so. "Not found" is `error.NotFound` or null. Every other failure
+//! is a different error, and is logged here with its path.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const fsopen = @import("fsopen");
+
+const Allocator = std.mem.Allocator;
+
+pub const Error = fsopen.Error;
+
+/// True if `name` is one file or folder name: no separator, no `..`, no NUL.
+pub const isSafeName = fsopen.isSafePathComponent;
+
+fn report(dir_path: []const u8, name: []const u8, err: Error) Error {
+    if (err != error.NotFound and err != error.OutOfMemory) {
+        std.log.warn("qwen4: cannot read '{s}{s}{s}': {s}", .{ dir_path, if (name.len > 0) "/" else "", name, @errorName(err) });
+    }
+    return err;
+}
+
+/// An open file of a pack. Borrows its names from the pack and the caller, for messages.
+pub const Shard = struct {
+    file: fsopen.File,
+    dir_path: []const u8,
+    name: []const u8,
+
+    pub fn close(self: *Shard) void {
+        self.file.close();
+    }
+
+    pub fn size(self: *const Shard) u64 {
+        return self.file.size;
+    }
+
+    /// Turns readahead off (macOS), for a file that is read in small pieces at random offsets.
+    pub fn disableReadahead(self: *const Shard) void {
+        const F_RDAHEAD: c_int = 45; // <sys/fcntl.h>
+        if (comptime builtin.os.tag == .macos) _ = std.c.fcntl(self.file.fd, F_RDAHEAD, @as(c_int, 0));
+    }
+
+    /// Fills `dst` from `offset`. A file that ends earlier is an error.
+    pub fn readAt(self: *const Shard, offset: u64, dst: []u8) Error!void {
+        fsopen.preadExact(self.file.fd, offset, dst) catch |err| return report(self.dir_path, self.name, err);
+    }
+};
+
+pub const ModelPack = struct {
+    allocator: Allocator,
+    dir: fsopen.Dir,
+    path: []u8,
+
+    /// Opens a folder that the operator or the host named. Links in `path` are followed.
+    pub fn open(allocator: Allocator, path: []const u8) Error!ModelPack {
+        return openAt(allocator, fsopen.CWD, path, .typed, path);
+    }
+
+    fn openAt(allocator: Allocator, anchor: fsopen.Fd, name: []const u8, source: fsopen.Source, path: []const u8) Error!ModelPack {
+        var dir = fsopen.openDir(allocator, anchor, name, .{ .source = source, .max_bytes = 0 }) catch |err| {
+            return report(path, "", err);
+        };
+        errdefer dir.close();
+        return .{ .allocator = allocator, .dir = dir, .path = try allocator.dupe(u8, path) };
+    }
+
+    pub fn deinit(self: *ModelPack) void {
+        self.dir.close();
+        self.allocator.free(self.path);
+        self.* = undefined;
+    }
+
+    pub fn openShard(self: *const ModelPack, name: []const u8) Error!Shard {
+        const file = fsopen.openFile(self.allocator, self.dir.fd, name, .{
+            .source = .entry,
+            .max_bytes = std.math.maxInt(usize),
+        }) catch |err| {
+            if (err == error.NotFound) try self.refuseDanglingLink(name);
+            return report(self.path, name, err);
+        };
+        return .{ .file = file, .dir_path = self.path, .name = name };
+    }
+
+    /// Returns null only if there is no such name. The caller owns the bytes.
+    pub fn readOptional(self: *const ModelPack, allocator: Allocator, name: []const u8, max_bytes: usize) Error!?[]u8 {
+        const bytes = fsopen.readOptional(allocator, self.dir.fd, name, .{ .source = .entry, .max_bytes = max_bytes }) catch |err|
+            return report(self.path, name, err);
+        if (bytes == null) try self.refuseDanglingLink(name);
+        return bytes;
+    }
+
+    /// Call when `name` was not found. A link whose target is gone is a broken pack, not a missing file.
+    fn refuseDanglingLink(self: *const ModelPack, name: []const u8) Error!void {
+        const link = fsopen.statAnyOptional(self.allocator, self.dir.fd, name, .{ .source = .entry, .max_bytes = 0 }) catch |err|
+            return report(self.path, name, err);
+        if (link != null) return report(self.path, name, error.NotRegular);
+    }
+
+    /// False only if there is no such name. Opens the file, so an unreadable one is an error.
+    pub fn exists(self: *const ModelPack, name: []const u8) Error!bool {
+        var shard = self.openShard(name) catch |err| switch (err) {
+            error.NotFound => return false,
+            else => return err,
+        };
+        shard.close();
+        return true;
+    }
+
+    /// Names of the files (or links) that end in `suffix`, sorted. Free with `freeNames`.
+    pub fn listBySuffix(self: *const ModelPack, allocator: Allocator, suffix: []const u8) Error![][]u8 {
+        var names: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (names.items) |n| allocator.free(n);
+            names.deinit(allocator);
+        }
+        var it = fsopen.iterate(allocator, self.dir.fd) catch |err| return report(self.path, "", err);
+        defer it.deinit();
+        while (it.next() catch |err| return report(self.path, "", err)) |entry| {
+            if (entry.kind != .file and entry.kind != .symlink) continue;
+            if (!std.mem.endsWith(u8, entry.name, suffix)) continue;
+            const name = try allocator.dupe(u8, entry.name);
+            errdefer allocator.free(name);
+            try names.append(allocator, name);
+        }
+        std.mem.sort([]u8, names.items, {}, struct {
+            fn lessThan(_: void, a: []u8, b: []u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.lessThan);
+        return names.toOwnedSlice(allocator);
+    }
+};
+
+pub fn freeNames(allocator: Allocator, names: []const []u8) void {
+    for (names) |n| allocator.free(n);
+    allocator.free(names);
+}
+
+/// Opens the PLE table folder that `config.json` names (`ple_ngram_table.dir`): first inside
+/// `model_dir`, then directly beside it. Returns null if it is in neither place.
+///
+/// Inside, a link is refused, because that folder was downloaded. Beside, a link is followed, because
+/// the user created it, for example to keep the table on another disk.
+pub fn openPleTable(allocator: Allocator, model_dir: []const u8, name: []const u8) Error!?ModelPack {
+    if (!isSafeName(name)) return report(model_dir, name, error.PathEscape);
+
+    var model = try ModelPack.open(allocator, model_dir);
+    defer model.deinit();
+    const inside = try std.fs.path.join(allocator, &.{ model_dir, name });
+    defer allocator.free(inside);
+    if (ModelPack.openAt(allocator, model.dir.fd, name, .field, inside)) |pack| {
+        return pack;
+    } else |err| if (err != error.NotFound) return err;
+
+    const parent_path = try parentPath(allocator, model_dir);
+    defer allocator.free(parent_path);
+    var parent = try ModelPack.open(allocator, parent_path);
+    defer parent.deinit();
+    const beside = try std.fs.path.join(allocator, &.{ parent_path, name });
+    defer allocator.free(beside);
+    return ModelPack.openAt(allocator, parent.dir.fd, name, .entry, beside) catch |err| switch (err) {
+        error.NotFound => {
+            const link = try fsopen.statAnyOptional(allocator, parent.dir.fd, name, .{ .source = .entry, .max_bytes = 0 });
+            // The name is there, but its target is not.
+            if (link != null) return report(beside, "", error.NotDir);
+            return null;
+        },
+        else => return err,
+    };
+}
+
+/// The folder that holds `model_dir`, as the user wrote it. The link itself has neighbours, not its
+/// target. Only a path that ends in `.` or `..` needs the real path.
+fn parentPath(allocator: Allocator, model_dir: []const u8) Error![]u8 {
+    const leaf = std.fs.path.basename(model_dir);
+    if (leaf.len == 0 or std.mem.eql(u8, leaf, ".") or std.mem.eql(u8, leaf, "..")) {
+        const real = fsopen.canonicalPath(allocator, model_dir) catch |err| return report(model_dir, "", err);
+        defer allocator.free(real);
+        return allocator.dupe(u8, std.fs.path.dirname(real) orelse "/");
+    }
+    return allocator.dupe(u8, std.fs.path.dirname(model_dir) orelse ".");
+}
+
+/// Reads a file that the operator named with a full path, for example in an environment variable.
+pub fn readOperatorFile(allocator: Allocator, path: []const u8, max_bytes: usize) Error![]u8 {
+    return fsopen.readAlloc(allocator, fsopen.CWD, path, .{ .source = .typed, .max_bytes = max_bytes }) catch |err| {
+        if (err == error.NotFound) std.log.warn("qwen4: '{s}' does not exist", .{path});
+        return report(path, "", err);
+    };
+}

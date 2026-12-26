@@ -409,19 +409,19 @@ test "ple_storage: PleDiskTable fails closed on truncated shard, closed fd, and 
         try pd.gatherLinear(&nh, prev, &toks, dim, out_ref);
 
         // Fail sync gather with invalid fd, restore fd, then sync gather again -> MUST succeed!
-        const saved_fd = pd.store.fds[0];
-        pd.store.fds[0] = -1;
+        const saved_fd = pd.store.shards[0].file.fd;
+        pd.store.shards[0].file.fd = -1;
         try testing.expectError(error.PleDiskReadFailed, pd.gatherLinear(&nh, prev, &toks, dim, out_after));
-        pd.store.fds[0] = saved_fd;
+        pd.store.shards[0].file.fd = saved_fd;
         @memset(out_after, 0);
         try pd.gatherLinear(&nh, prev, &toks, dim, out_after);
         try testing.expectEqualSlices(u16, out_ref, out_after);
 
         // Fail async gather (swallowed like errdefer), restore fd, then sync gather -> MUST succeed!
-        pd.store.fds[0] = -1;
+        pd.store.shards[0].file.fd = -1;
         pd.submitGatherLinearAsync(&nh, prev, &toks, dim, out_after);
         pd.waitGatherAsync() catch {};
-        pd.store.fds[0] = saved_fd;
+        pd.store.shards[0].file.fd = saved_fd;
         @memset(out_after, 0);
         try pd.gatherLinear(&nh, prev, &toks, dim, out_after);
         try testing.expectEqualSlices(u16, out_ref, out_after);
@@ -622,10 +622,10 @@ test "ple_storage: PleRowCache ceiling, hit/miss, eviction, duplicate batch, rea
     // Fresh cache so `cold_win` is guaranteed uncached.
     const pd_err = try ple_storage.PleDiskTable.createWithCacheBytes(a, &idx, "model.layers.1", 4, 16384);
     defer pd_err.destroy();
-    const saved_fd = pd_err.store.fds[0];
-    pd_err.store.fds[0] = -1;
+    const saved_fd = pd_err.store.shards[0].file.fd;
+    pd_err.store.shards[0].file.fd = -1;
     try testing.expectError(error.PleDiskReadFailed, pd_err.gatherWindows(&nh, &cold_win, 1, dim, cold_got));
-    pd_err.store.fds[0] = saved_fd;
+    pd_err.store.shards[0].file.fd = saved_fd;
 
     const hits_after_err = pd_err.cacheStats().hits;
     try testing.expectEqual(@as(u64, 0), hits_after_err);

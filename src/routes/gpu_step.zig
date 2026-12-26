@@ -55,6 +55,10 @@ pub const StepScope = struct {
     pending_cbs: [MAX_PENDING_CBS]qs.CommandBuffer = undefined,
     pending_count: usize = 0,
     total_cbs: u32 = 1,
+    /// Optional verify flush-interval override (null = default `shouldFlushLayerAsync`,
+    /// 0 = disable verify flush, >0 = flush at L0 and every N layers) for controlled
+    /// stride measurement without production env vars.
+    verify_flush_stride: ?u32 = null,
 
     pub fn begin(ctx: *qs.Context, scratch: ?*qs.Arena) qs.Error!StepScope {
         var cb = try ctx.beginCommandBuffer(true);
