@@ -5,7 +5,7 @@
 //! compared after the round to bf16 that plain decode does; the LM head has its own test in
 //! `gpu_lm_head_row_invariance_test.zig`. Every step runs several times and must repeat its bits.
 //!
-//! `step_kernels` says which kernels do not have decode's bits yet. Only steps with such a kernel may differ.
+//! No difference is allowed. A step in which plain decode changes from dense to sparse attention must be refused.
 
 const std = @import("std");
 const qs = @import("quicksilver");
@@ -317,19 +317,14 @@ const variants = [_]Variant{
     .{ .name = "+ sparse attention, tail 2", .layers = 2, .pos = 4098 },
     .{ .name = "+ sparse attention, tail 3", .layers = 2, .pos = 4099 },
     .{ .name = "+ attention, dense to sparse", .layers = 2, .pos = 2046 },
+    .{ .name = "all, dense attention", .layers = 2, .ple = true },
+    .{ .name = "all, dense to sparse", .layers = 2, .ple = true, .pos = 2044 },
+    .{ .name = "all, first sparse token", .layers = 2, .ple = true, .pos = 2051 },
 };
 
 const RUNS = 10;
 /// Plain decode uses sparse attention from this many tokens on.
 const SPARSE_FROM = 2052;
-
-/// True if the step uses a kernel that is known not to have decode's bits.
-fn isOpen(kind: Experts, v: Variant, shape: step_kernels.Shape, rows: u32) bool {
-    const k = step_kernels.choose(if (kind == .hint8) .hint8 else .hint4l, shape, rows).?;
-    if (!k.experts.equalsDecode()) return true;
-    if (v.ple and !k.ple.equalsDecode()) return true;
-    return v.layers > 1 and v.pos + 1 < SPARSE_FROM and !k.dense.equalsDecode();
-}
 
 /// True if plain decode changes from dense to sparse attention inside the step. Such a step must be refused.
 /// `depth`: the tokens on the longest path of the draft.
@@ -394,6 +389,8 @@ fn runAll(kind: Experts) !void {
     var work = try Slot.init(&s_arena);
 
     var failed = false;
+    var equal: usize = 0;
+    var refused: usize = 0;
     for (variants) |v| {
         const cfg: qwen4.config.Config = .{
             .vocab_size = VOCAB,
@@ -461,7 +458,7 @@ fn runAll(kind: Experts) !void {
             }
         };
 
-        // Drafts in a line, 2..8 rows, then a branching draft of 8 rows whose path 0, 2, 5, 7 is compared.
+        // Drafts in a line, 2..8 rows, then branching drafts of 3..8 rows whose path 0, 2, 5, 7 is compared.
         const line_path = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7 };
         for ([_]step_kernels.Shape{ .line, .tree }) |shape| {
             const path: []const usize = if (shape == .line) &line_path else &branch_path;
@@ -470,13 +467,14 @@ fn runAll(kind: Experts) !void {
                 var st = work.state(&pristine, v.pos, v.ple, false);
                 for (path, alone[0..path.len]) |node, *o| try Run.plain(&ctx, &sc, &weights, cfg, &st, nh_opt, tokens[node], o);
             }
-            for (if (shape == .line) 2 else tokens.len..tokens.len + 1) |n| {
+            for (if (shape == .line) 2 else 3..tokens.len + 1) |n| {
                 const parents: []const i16 = if (shape == .line) &chain else &branching;
                 const tree = try qwen4.spec_tree.SpecTree.fromNodes(tokens[0..n], parents[0..n]);
                 if (crosses(v, tree.max_depth + 1)) {
                     var st = work.state(&pristine, v.pos, v.ple, true);
                     var tel: qwen4.call_telemetry.CallTelemetry = .{};
                     try std.testing.expectError(error.VerifyUnsupported, fd.executeForwardStepTree(&ctx, &sc, &weights, cfg, .hint8, .tree_verify, tokens[0..n], &tree, &st, true, null, nh_opt, &tel));
+                    refused += 1;
                     continue;
                 }
                 var first: [8 * VOCAB]f32 = undefined;
@@ -494,14 +492,16 @@ fn runAll(kind: Experts) !void {
                 for (path, 0..) |node, i| {
                     if (node < n) try c.add(&alone[i], first[node * VOCAB ..][0..VOCAB]);
                 }
-                const open = isOpen(kind, v, shape, @intCast(n));
-                if (changed > 0 or (c.bad > 0 and !open)) failed = true;
-                if (changed > 0 or c.bad > 0) std.debug.print("[step row invariance] {s} {s}, {s}, {d} rows: {d} of {d} logits differ, largest {d}, {d} of {d} repeats changed{s}\n", .{
-                    @tagName(kind), v.name, @tagName(shape), n, c.bad, c.total, c.max_abs, changed, RUNS - 1, if (open) " (known, #84)" else "",
+                equal += @intFromBool(changed == 0 and c.bad == 0);
+                if (changed == 0 and c.bad == 0) continue;
+                failed = true;
+                std.debug.print("[step row invariance] {s} {s}, {s}, {d} rows: {d} of {d} logits differ, largest {d}, {d} of {d} repeats changed\n", .{
+                    @tagName(kind), v.name, @tagName(shape), n, c.bad, c.total, c.max_abs, changed, RUNS - 1,
                 });
             }
         }
     }
+    std.debug.print("[step row invariance] {s}: {d} kinds of step have decode's bits, {d} that cross 2052 tokens are refused\n", .{ @tagName(kind), equal, refused });
     try std.testing.expect(!failed);
 }
 
