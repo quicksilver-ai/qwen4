@@ -95,6 +95,13 @@ const Model = struct {
         answer.mu.lockUncancelable(io);
         while (!answer.done) answer.cond.waitUncancelable(io, &answer.mu);
         answer.mu.unlock(io);
+        // The last event comes shortly before the engine is idle, and `trim` needs it idle.
+        var status: abi.Status = .{};
+        while (true) {
+            self.engine.status.?(self.handle, &status);
+            if (status.running == 0) break;
+            try std.Thread.yield();
+        }
         return answer;
     }
 };
