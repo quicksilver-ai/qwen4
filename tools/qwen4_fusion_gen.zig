@@ -103,6 +103,15 @@ fn emitOneGraph(
     try msl.appendSlice(allocator, "// AUTO-GENERATED Qwen4 Model-Specific Metal 4.0 KGDAG kernel.\n");
     try msl.appendSlice(allocator, qs_kernel_h);
     try msl.append(allocator, '\n');
+    if (abi.fn_consts.len > 0) {
+        try msl.appendSlice(
+            allocator,
+            "#if defined(__METAL_VERSION__)\n" ++
+                "#undef QS_PARAM_REF\n" ++
+                "#define QS_PARAM_REF(T) const thread T&\n" ++
+                "#endif\n",
+        );
+    }
     if (std.mem.indexOf(u8, qs_kernel_h, "qs_hint4_lut_g16") != null) {
         try msl.appendSlice(allocator, "#define QS_HINT4_LUT_G16_DEFINED 1\n#define QS_HINT4_LUT_G32_DEFINED 1\n#define QS_MXFP4_E2M1_X2_I8_DEFINED 1\n#define QS_MXFP4_BYTE_TO_I8X2_DEFINED 1\n");
     }
