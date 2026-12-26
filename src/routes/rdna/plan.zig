@@ -8,7 +8,139 @@
 
 const std = @import("std");
 const config = @import("../../config.zig");
+const kv_cache = @import("../../kv_cache.zig");
 const types = @import("../types.zig");
+
+pub const MAX_PREFILL_CHUNK: u32 = 512;
+pub const MAX_DECODE_BATCH: u32 = 8;
+pub const QSA_POOL_STRIDE: u32 = 4;
+pub const GDN_V_HEADS: u32 = 32;
+pub const GDN_HEAD_DIM: u32 = 128;
+pub const GDN_CONV_HISTORY: u32 = 3;
+pub const GDN_CONV_CHANNELS: u32 = 8192;
+pub const PLE_CONV_HISTORY: u32 = 9;
+pub const DFLASH2_WINDOW: u32 = 2048;
+pub const DFLASH2_KV_HEADS: u32 = 2;
+pub const DFLASH2_HEAD_DIM: u32 = 128;
+pub const DFLASH2_TAPS: u32 = 5;
+pub const SUPPORTED_HIDDEN_SIZE: u32 = 2048;
+pub const SUPPORTED_Q_HEADS: u32 = 16;
+pub const SUPPORTED_KV_HEADS: u32 = 2;
+pub const SUPPORTED_HEAD_DIM: u32 = 256;
+pub const SUPPORTED_HC_COUNT: u32 = 4;
+pub const SUPPORTED_MOE_EXPERTS: u32 = 256;
+pub const SUPPORTED_MOE_TOPK: u32 = 8;
+pub const SUPPORTED_MOE_INTER: u32 = 512;
+pub const SUPPORTED_PLE_CONV_KERNEL: u32 = 4;
+
+fn alignUp(v: u64, a: u64) u64 {
+    return (v + a - 1) & ~(a - 1);
+}
+
+/// Single-owner geometry predicate shared between `validateAndSummarize` and `gguf_weights`.
+/// Enforces the exact fixed dimensions expected by the compiled RDNA assembly and portable kernels
+/// (including `ple_conv_kernel == 4`, matching `qs_fusion_ple_conv_add_f32`'s 4-tap read).
+pub fn isSupportedGeometry(cfg: config.Config) bool {
+    return cfg.num_hidden_layers > 0 and
+        cfg.vocab_size > 0 and
+        cfg.hidden_size == SUPPORTED_HIDDEN_SIZE and
+        cfg.num_attention_heads == SUPPORTED_Q_HEADS and
+        cfg.num_key_value_heads == SUPPORTED_KV_HEADS and
+        cfg.head_dim == SUPPORTED_HEAD_DIM and
+        cfg.hc_count == SUPPORTED_HC_COUNT and
+        cfg.isMoe() and
+        cfg.num_experts == SUPPORTED_MOE_EXPERTS and
+        cfg.num_experts_per_tok == SUPPORTED_MOE_TOPK and
+        cfg.moe_intermediate_size == SUPPORTED_MOE_INTER and
+        (!cfg.has_ple or cfg.ple_conv_kernel == SUPPORTED_PLE_CONV_KERNEL);
+}
+
+/// Single-owner per-slot GPU state breakdown shared between `estimateRdnaSlotBudget`
+/// (`validateAndSummarize`) and `RdnaExecutor` (`computeRdnaMemoryPlan`).
+pub const RdnaSlotLayout = struct {
+    full_attn_layers: u32,
+    gdn_layers: u32,
+    ple_layers: u32,
+    kv_bytes: u64,
+    qsa_ik_bytes: u64,
+    qsa_idx_bytes: u64,
+    gdn_state_bytes: u64,
+    gdn_ckpt_bytes: u64,
+    conv_bytes: u64,
+    conv_ckpt_bytes: u64,
+    ple_bytes: u64,
+    ple_ckpt_bytes: u64,
+    dflash2_bytes: u64,
+    total_bytes: u64,
+
+    pub fn toSlotBudget(self: RdnaSlotLayout) kv_cache.SlotBudget {
+        return .{
+            .full_attn_layers = self.full_attn_layers,
+            .gdn_layers = self.gdn_layers,
+            .kv_cache_bytes = self.kv_bytes,
+            .gdn_state_bytes = self.gdn_state_bytes + self.gdn_ckpt_bytes + self.conv_bytes + self.conv_ckpt_bytes +
+                self.ple_bytes + self.ple_ckpt_bytes + self.dflash2_bytes,
+            .qsa_pool_bytes = self.qsa_ik_bytes + self.qsa_idx_bytes,
+        };
+    }
+};
+
+pub fn computeRdnaSlotLayout(cfg: config.Config, context_window: u32) RdnaSlotLayout {
+    const ctx: u64 = @max(context_window, 1);
+    const hidden: u64 = @max(cfg.hidden_size, 256);
+    const kv_heads: u64 = @max(cfg.num_key_value_heads, 1);
+    const head_dim: u64 = @max(cfg.head_dim, 128);
+
+    var n_full: u32 = 0;
+    var n_gdn: u32 = 0;
+    var n_ple: u32 = 0;
+    for (0..cfg.num_hidden_layers) |l| {
+        if (cfg.isFullAttnLayer(@intCast(l))) n_full += 1 else n_gdn += 1;
+        if (cfg.isPleLayer(@intCast(l))) n_ple += 1;
+    }
+
+    const per_slot_kv = alignUp(@as(u64, n_full) * 2 * ctx * kv_heads * head_dim * @sizeOf(f32), 4096);
+    const n_blocks = (ctx + QSA_POOL_STRIDE - 1) / QSA_POOL_STRIDE;
+    const per_slot_qsa_ik = alignUp(@as(u64, n_full) * ctx * 128 * @sizeOf(f32), 4096);
+    const per_slot_qsa_idx = alignUp(@as(u64, n_full) * n_blocks * 128 * @sizeOf(u16), 4096);
+    const one_gdn_state = @as(u64, GDN_V_HEADS) * GDN_HEAD_DIM * GDN_HEAD_DIM * @sizeOf(f32);
+    const per_slot_gdn_state = alignUp(@as(u64, n_gdn) * one_gdn_state, 4096);
+    const per_slot_gdn_ckpt = alignUp(@as(u64, n_gdn) * (1 + MAX_DECODE_BATCH) * one_gdn_state, 4096);
+    const per_slot_conv = alignUp(@as(u64, n_gdn) * GDN_CONV_HISTORY * GDN_CONV_CHANNELS * @sizeOf(f32), 4096);
+    const per_slot_conv_ckpt = alignUp(@as(u64, n_gdn) * (1 + MAX_DECODE_BATCH) * GDN_CONV_HISTORY * GDN_CONV_CHANNELS * @sizeOf(f32), 4096);
+    const one_ple_state = @as(u64, PLE_CONV_HISTORY) * (4 * hidden) * @sizeOf(f32);
+    const per_slot_ple = alignUp(@as(u64, n_ple) * one_ple_state, 4096);
+    const per_slot_ple_ckpt = alignUp(@as(u64, n_ple) * (1 + MAX_DECODE_BATCH) * one_ple_state, 4096);
+    const per_slot_df = alignUp(5 * 2 * DFLASH2_WINDOW * DFLASH2_KV_HEADS * DFLASH2_HEAD_DIM * @sizeOf(f32) +
+        MAX_DECODE_BATCH * DFLASH2_TAPS * hidden * @sizeOf(f32), 4096);
+
+    const total = per_slot_kv + per_slot_qsa_ik + per_slot_qsa_idx +
+        per_slot_gdn_state + per_slot_gdn_ckpt + per_slot_conv + per_slot_conv_ckpt +
+        per_slot_ple + per_slot_ple_ckpt + per_slot_df;
+
+    return .{
+        .full_attn_layers = n_full,
+        .gdn_layers = n_gdn,
+        .ple_layers = n_ple,
+        .kv_bytes = per_slot_kv,
+        .qsa_ik_bytes = per_slot_qsa_ik,
+        .qsa_idx_bytes = per_slot_qsa_idx,
+        .gdn_state_bytes = per_slot_gdn_state,
+        .gdn_ckpt_bytes = per_slot_gdn_ckpt,
+        .conv_bytes = per_slot_conv,
+        .conv_ckpt_bytes = per_slot_conv_ckpt,
+        .ple_bytes = per_slot_ple,
+        .ple_ckpt_bytes = per_slot_ple_ckpt,
+        .dflash2_bytes = per_slot_df,
+        .total_bytes = total,
+    };
+}
+
+/// Exact per-slot GPU state breakdown for the AMD RDNA executor (F32 KV, QSA indexer/pool,
+/// GDN + conv1d + PLE state and 9-slot checkpoints, plus DFlash-2 ring/taps).
+pub fn estimateRdnaSlotBudget(cfg: config.Config, context_window: u32) kv_cache.SlotBudget {
+    return computeRdnaSlotLayout(cfg, context_window).toSlotBudget();
+}
 
 pub const RDNA_KERNEL_GROUPS = [_][]const u8{
     "quickgroup_rdna_matmul",
@@ -152,7 +284,8 @@ pub const LayerTensorFormats = struct {
 };
 
 /// Validates that `cfg` is a legal AMD RDNA GGUF Qwen4 pack and produces its route summary.
-/// Refuses non-GGUF (`hint8`/`oq4e`) packs and unaligned hidden dimensions fail-closed.
+/// Refuses non-GGUF packs, non-MoE configs, and any geometry unsupported by the fixed RDNA
+/// assembly kernels fail-closed (`error.RoutePackMismatch` / `error.InvalidLayerGeometry`).
 pub fn validateAndSummarize(
     cfg: config.Config,
     context_window: u32,
@@ -161,10 +294,13 @@ pub fn validateAndSummarize(
     if (cfg.pack_format != .rdna_gguf) {
         return error.RoutePackMismatch;
     }
-    if (cfg.hidden_size == 0 or (cfg.hidden_size % 256) != 0) {
+    if (!isSupportedGeometry(cfg)) {
         return error.InvalidLayerGeometry;
     }
-    const slot_budget = try types.checkMemoryBudget(cfg, context_window, memory_budget_bytes);
+    const slot_budget = estimateRdnaSlotBudget(cfg, context_window);
+    if (memory_budget_bytes != 0 and slot_budget.totalBytes() > memory_budget_bytes) {
+        return error.MemoryBudgetExceeded;
+    }
     return .{
         .active_route = .rdna_gguf,
         .pack_format = cfg.pack_format,
