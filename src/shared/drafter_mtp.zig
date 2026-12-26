@@ -165,7 +165,7 @@ pub const MtpHostScratch = struct {
     tok_ids: qs.Tensor,
     /// `[>= max_new_qsa_blocks] i32` — absolute block RoPE offsets for `qs.ops.ropeDynamic`.
     qsa_offs: qs.Tensor,
-    /// Optional `[>= min(max_tokens, 1024), hc_lowrank] bf16` filled with `1.0` (legacy HC only).
+    /// Optional `[>= min(max_tokens, MAX_OBSERVE_ROWS), hc_lowrank] bf16` filled with `1.0` (legacy HC only).
     ones_lr: ?qs.Tensor = null,
     /// Optional `[1] bf16` filled with `2.0` (legacy HC only).
     two_s: ?qs.Tensor = null,
@@ -1245,10 +1245,42 @@ fn alignUp4096(v: u64) u64 {
     return (v + 4095) & ~@as(u64, 4095);
 }
 
+/// Single-owner config eligibility for sparse QSA attention during MTP drafting, shared verbatim
+/// by `requiredChainedScratchBytes` and `encodeMtpDraftChain` (`#139` B2).
+pub fn canUseSparseMtpDraftConfig(cfg: config.Config, active_route: route.ActiveRoute) bool {
+    const qsa_blk_sz: u32 = @max(cfg.qsa.compress_ratio, 1);
+    return (active_route == .hint8 or active_route == .oq4e) and
+        cfg.num_attention_heads == 16 and
+        cfg.num_key_value_heads == 2 and
+        cfg.head_dim == 256 and
+        qsa_blk_sz == 4 and
+        cfg.qsa.budget == forward_dataflow.VERIFY_SERVED_QSA_BUDGET;
+}
+
+/// Largest `n_splits` that `QsaDecodeTreeSplitPlan.init` can return for `cfg`/`active_route`/`context_window`,
+/// queried directly from `QsaDecodeTreeSplitPlan.init` so scratch sizing tracks turbonax automatically (`#139` B2).
+fn maxMtpSparseNSplits(cfg: config.Config, active_route: route.ActiveRoute, context_window: u32) u32 {
+    var best: u32 = @max(turbonax_qsa.graphs.DECODE_NS_64, turbonax_qsa.graphs.DECODE_NS_65);
+    if (!canUseSparseMtpDraftConfig(cfg, active_route)) return best;
+    const ratio: u32 = @max(cfg.qsa.compress_ratio, 1);
+    const kb: u32 = @max(cfg.qsa.budget / ratio, 1);
+    const p0_min: u32 = @max(cfg.qsa.budget, ratio);
+    const p0_max: u32 = @max(context_window, p0_min);
+    for ([_]u32{ p0_min, p0_max }) |p0| {
+        const nb_hist: u32 = p0 / ratio;
+        const n_ovlp: u32 = spec_decode.MAX_DRAFT_TOKENS;
+        const nb_tot: u32 = nb_hist + ((p0 % ratio) + n_ovlp) / ratio;
+        if (turbonax_qsa.QsaDecodeTreeSplitPlan.init(p0, 1, n_ovlp, nb_tot, true, @min(kb, nb_tot), ratio)) |tp| {
+            best = @max(best, tp.n_splits);
+        } else |_| {}
+    }
+    return best;
+}
+
 /// Single-owner MTP scratch requirement (`#139`): invokes the exact same `allocObservePairScratch`,
-/// `allocDraftChainHostTensors`, and `allocDraftStepScratch` allocators used at runtime (via
-/// `ScratchCursor.initPlan()`) so `planOpen`, startup dry-run verification, and live MTP observe/
-/// draft/commit execution can NEVER drift.
+/// `allocDraftChainHostTensors`, `allocDraftStepScratch`, and `forward_dataflow.maxMoeM1ScratchBytes`
+/// allocators used at runtime (via `ScratchCursor.initPlan()`) so `planOpen`, startup dry-run
+/// verification, and live MTP observe/draft/commit execution can NEVER drift.
 pub fn requiredChainedScratchBytes(spec: MtpScratchSpec) u64 {
     const cfg = spec.cfg;
     const is_oq4e = (spec.active_route == .oq4e);
@@ -1257,6 +1289,7 @@ pub fn requiredChainedScratchBytes(spec: MtpScratchSpec) u64 {
     const ratio: u32 = @max(cfg.qsa.compress_ratio, 1);
     const qsa_tail_worst: u32 = ratio -| 1;
     const sh_inter: u32 = if (spec.sh_inter > 0) spec.sh_inter else @max(cfg.shared_expert_intermediate_size, cfg.moe_intermediate_size);
+    const can_sparse_cfg = canUseSparseMtpDraftConfig(cfg, spec.active_route);
 
     var peak: u64 = 0;
 
@@ -1290,41 +1323,47 @@ pub fn requiredChainedScratchBytes(spec: MtpScratchSpec) u64 {
     }
 
     // 4. `stageMtpDraftChainHost` + `draftAndVerifySingleCb` host suffix (`verify_argmax_gpu` +
-    //    `ple_prev_hist`) + `encodeMtpDraftChain` (dense & sparse, joined & unjoined, Q2 & full LM head) + M=1 MoE.
+    //    `ple_prev_hist`) + `encodeMtpDraftChain` (dense & sparse, joined & unjoined, o_proj hint8 & non-hint8,
+    //    Q2 & full LM head) + M=1 MoE.
     var host_cur = ScratchCursor.initPlan();
     _ = allocDraftChainHostTensors(&host_cur, cfg, spec_decode.MAX_DRAFT_TOKENS, spec_decode.MAX_VERIFY_TOKENS) catch unreachable;
     _ = host_cur.allocTensor(&.{@intCast(spec_decode.MAX_VERIFY_TOKENS)}, .int32) catch unreachable; // verify_argmax_gpu
     _ = host_cur.allocTensor(&.{ 1, @intCast(@max(cfg.ple.ngram_size, 2)) }, .uint32) catch unreachable; // ple_prev_hist
     const moe_m1_bytes: u64 = forward_dataflow.maxMoeM1ScratchBytes(cfg, sh_inter);
     const nb_tot_worst: u32 = @max((spec.context_window + ratio - 1) / ratio + 2, 1);
-    const dense_cap: u32 = if (cfg.qsa.budget == 0 or cfg.qsa.compress_ratio == 0)
-        @max(spec.context_window, 1)
+    const max_total_kv: u32 = @max(spec.context_window, 1) + spec_decode.MAX_DRAFT_TOKENS;
+    const dense_cap: u32 = if (!can_sparse_cfg)
+        max_total_kv
     else
-        @min(@max(spec.context_window, 1), cfg.qsa.budget + ratio - 1 + spec_decode.MAX_DRAFT_TOKENS);
+        @min(max_total_kv, cfg.qsa.budget + ratio - 1 + spec_decode.MAX_DRAFT_TOKENS);
+    const sparse_n_splits: u32 = maxMtpSparseNSplits(cfg, spec.active_route, spec.context_window);
+    const sparse_opts: []const bool = if (can_sparse_cfg) &.{ false, true } else &.{false};
 
     for (flat_opts) |fc_flat| {
         for ([_]bool{ false, true }) |joined| {
-            for ([_]bool{ false, true }) |use_sparse| {
-                for ([_]bool{ false, true }) |use_q2| {
-                    var dcur = ScratchCursor.initPlan();
-                    _ = allocDraftStepScratch(&dcur, .{
-                        .cfg = cfg,
-                        .is_oq4e = is_oq4e,
-                        .fc_hid_flat = fc_flat,
-                        .can_joined_prep = joined,
-                        .use_sparse = use_sparse,
-                        .nb_tot = nb_tot_worst,
-                        .sparse_n_splits = turbonax_qsa.graphs.DECODE_NS_65,
-                        .total_kv = dense_cap,
-                        .o_proj_hint8 = !is_oq4e,
-                        .use_sigtab_gate = false,
-                        .use_q2_lm_head = use_q2 and !is_oq4e,
-                        .q2_k_dim = cfg.hidden_size,
-                        .q2_vocab = cfg.vocab_size,
-                        .lm_direct_f32 = false,
-                    }, null, null, null) catch unreachable;
-                    const step_total = host_cur.high_water + dcur.high_water + moe_m1_bytes;
-                    peak = @max(peak, step_total);
+            for (sparse_opts) |use_sparse| {
+                for ([_]bool{ false, true }) |o_proj_h8| {
+                    for ([_]bool{ false, true }) |use_q2| {
+                        var dcur = ScratchCursor.initPlan();
+                        _ = allocDraftStepScratch(&dcur, .{
+                            .cfg = cfg,
+                            .is_oq4e = is_oq4e,
+                            .fc_hid_flat = fc_flat,
+                            .can_joined_prep = joined,
+                            .use_sparse = use_sparse,
+                            .nb_tot = nb_tot_worst,
+                            .sparse_n_splits = sparse_n_splits,
+                            .total_kv = dense_cap,
+                            .o_proj_hint8 = o_proj_h8,
+                            .use_sigtab_gate = false,
+                            .use_q2_lm_head = use_q2 and !is_oq4e,
+                            .q2_k_dim = cfg.hidden_size,
+                            .q2_vocab = cfg.vocab_size,
+                            .lm_direct_f32 = false,
+                        }, null, null, null) catch unreachable;
+                        const step_total = host_cur.high_water + dcur.high_water + moe_m1_bytes;
+                        peak = @max(peak, step_total);
+                    }
                 }
             }
         }
@@ -1388,9 +1427,15 @@ pub fn encodeMtpDraftChain(
         const cat_tail_len: u32 = mtp_st.qsa_tail_len + n_ovlp;
         const n_extra_blk: u32 = cat_tail_len / qsa_blk_sz;
         const nb_after: u32 = mtp_st.qsa_nb_cached + n_extra_blk;
-        const use_sparse = forward_dataflow.useSparseQsaForChunk(cfg.qsa.budget, qsa_blk_sz, total_kv, nb_after) and
-            (active_route == .hint8 or active_route == .oq4e) and hq == 16 and hkv == 2 and hd == 256 and
-            qsa_blk_sz == 4 and cfg.qsa.budget == forward_dataflow.VERIFY_SERVED_QSA_BUDGET and
+        const can_sparse_cfg = canUseSparseMtpDraftConfig(cfg, active_route);
+        const dense_cap_sparse_cfg: u32 = cfg.qsa.budget + qsa_blk_sz - 1 + spec_decode.MAX_DRAFT_TOKENS;
+        // Fail closed rather than falling back to an unplanned full-context dense buffer if a
+        // sparse-capable served config somehow has past-budget history with zero cached QSA blocks.
+        if (can_sparse_cfg and total_kv > dense_cap_sparse_cfg and mtp_st.qsa_nb_cached == 0) {
+            return error.InvalidShape;
+        }
+        const use_sparse = can_sparse_cfg and
+            forward_dataflow.useSparseQsaForChunk(cfg.qsa.budget, qsa_blk_sz, total_kv, nb_after) and
             live_len >= qsa_blk_sz and mtp_st.qsa_nb_cached > 0;
         const block_topk: u32 = @max(cfg.qsa.budget / qsa_blk_sz, 1);
         const nb_hist: u32 = mtp_st.qsa_nb_cached;
@@ -2183,4 +2228,39 @@ test "drafter_mtp: requiredChainedScratchBytes is single-owner zero-drift upper 
     const oq_2048 = requiredChainedScratchBytes(.{ .cfg = cfg, .active_route = .oq4e, .max_prefill_chunk = 2048, .context_window = 32768, .sh_inter = 512 });
     try testing.expect(h8_512 >= 57 * 1024 * 1024 and h8_512 <= 60 * 1024 * 1024);
     try testing.expect(oq_2048 >= 67 * 1024 * 1024 and oq_2048 <= 70 * 1024 * 1024);
+
+    // B2: when sparse drafting is disabled by config (e.g. non-served QSA budget), dense draft can
+    // reach `context_window + MAX_DRAFT_TOKENS` (`k_cat + v_cat` = 64+ MiB at ctx=32768); verify
+    // `requiredChainedScratchBytes` sizes for full dense context and covers both `o_proj_hint8` values.
+    var dense_cfg = cfg;
+    dense_cfg.qsa.budget = 1024; // != VERIFY_SERVED_QSA_BUDGET -> canUseSparseMtpDraftConfig == false
+    try testing.expect(!canUseSparseMtpDraftConfig(dense_cfg, .hint8));
+    const dense_32k = requiredChainedScratchBytes(.{
+        .cfg = dense_cfg,
+        .active_route = .hint8,
+        .max_prefill_chunk = 512,
+        .context_window = 32768,
+        .sh_inter = 512,
+    });
+    for ([_]bool{ false, true }) |o_proj_h8| {
+        var dcur = ScratchCursor.initPlan();
+        _ = try allocDraftStepScratch(&dcur, .{
+            .cfg = dense_cfg,
+            .is_oq4e = false,
+            .fc_hid_flat = false,
+            .can_joined_prep = false,
+            .use_sparse = false,
+            .nb_tot = 8194,
+            .sparse_n_splits = turbonax_qsa.graphs.DECODE_NS_65,
+            .total_kv = 32768 + spec_decode.MAX_DRAFT_TOKENS,
+            .o_proj_hint8 = o_proj_h8,
+            .use_sigtab_gate = false,
+            .use_q2_lm_head = true,
+            .q2_k_dim = dense_cfg.hidden_size,
+            .q2_vocab = dense_cfg.vocab_size,
+            .lm_direct_f32 = false,
+        }, null, null, null);
+        try testing.expect(dcur.high_water + forward_dataflow.maxMoeM1ScratchBytes(dense_cfg, 512) <= dense_32k);
+    }
+    try testing.expect(dense_32k > 64 * 1024 * 1024);
 }

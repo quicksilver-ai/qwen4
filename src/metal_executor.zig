@@ -783,6 +783,9 @@ pub const MetalExecutor = struct {
     oq4e_unproved_range_logged: bool = false,
     /// Startup-measured (or env-pinned) speculative round latency ladder for `quickdraft.RoundSession`.
     round_ladder: ?spec_decode.quickdraft.RoundLadder = null,
+    /// Planned MTP chained scratch budget (`drafter_mtp.requiredChainedScratchBytes`), retained for
+    /// `#139` runtime high-water <= planned verification.
+    planned_drafter_chained_scratch: u64 = 0,
 
     /// Maximum total KV keys (`kv_pos + m_verify`) currently proved bit-exact for oQ4e linear MTP
     /// verify. Deliverable 1 proves `<= 2048` (prompts up to 1,024 + 1,024 decode tokens including
@@ -1906,6 +1909,27 @@ pub const MetalExecutor = struct {
             .slot_states = slot_states,
             .last_runtime_compile_count = rt_after_init,
             .verify_ready = is_verify_ready,
+            .planned_drafter_chained_scratch = open_plan.drafter_chained_scratch_bytes,
+        };
+    }
+
+    pub const MtpChainedScratchStats = struct {
+        planned: u64,
+        observed_high_water: u64,
+    };
+
+    /// Returns planned MTP chained scratch budget and the monotonic runtime peak observed across
+    /// all slots (`observe`, `draft chain`, `commit`) for `#139` verification.
+    pub fn mtpChainedScratchStats(self: *const MetalExecutor) MtpChainedScratchStats {
+        var peak: u64 = 0;
+        for (self.slot_states) |sl| {
+            if (sl.mtp) |m_st| {
+                peak = @max(peak, m_st.chained_scratch_high_water);
+            }
+        }
+        return .{
+            .planned = self.planned_drafter_chained_scratch,
+            .observed_high_water = peak,
         };
     }
 
@@ -3001,6 +3025,7 @@ pub const MetalExecutor = struct {
 
         // 2. Prepare verify `StepScratchPlan` at `post_stage_off` (all verify `PHASE_PERSISTENT`
         //    buffers allocated & host-staged BEFORE `beginCommandBuffer` -> 0 `Error.Busy`, 0 CPU races!).
+        const stage_prefix_bytes: u64 = @intCast(self.scratch_arena.offset);
         const dev_in: forward_dataflow.DeviceVerifyInput = .{
             .ids_i32 = draft_ids_gpu, // exact [1 + cap] i32
             .ple_prev_hist = ple_prev_hist_opt,
@@ -3054,6 +3079,7 @@ pub const MetalExecutor = struct {
                     logits_row0,
                     cap,
                 );
+                sl.mtp.?.recordChainedScratchHighWater(stage_prefix_bytes + @as(u64, @intCast(draft_sc.high_water -| prep.sc.persistent_end)));
                 if (draft_sc.high_water > self.scratch_arena.offset) {
                     self.scratch_arena.offset = draft_sc.high_water;
                     if (self.scratch_arena.offset > self.scratch_arena.high_water) {
@@ -4396,6 +4422,7 @@ pub const MetalExecutor = struct {
         }
         var mtp_commit_cursor_opt: ?spec_decode.MtpCursorState = null;
         if (mtp_host) |mh| {
+            const mtp_commit_mark = sc_cur.offset;
             mtp_commit_cursor_opt = try drafter_mtp.encodeMtpCommit(
                 dev,
                 pcache,
@@ -4411,6 +4438,7 @@ pub const MetalExecutor = struct {
                 mtp_h_stream_use,
                 base_pos,
             );
+            sl.mtp.?.recordChainedScratchHighWater(@intCast(sc_cur.high_water -| mtp_commit_mark));
         }
         var df2_commit_plan_opt: ?drafter_dflash2.DFlash2SlotState.RingWritePlan = null;
         if (df2_ctx_pos_opt) |df2_pos| {

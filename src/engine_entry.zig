@@ -2791,6 +2791,13 @@ fn cClose(e: *anyopaque) callconv(.c) void {
     EngineHandles.closeHandle(e);
 }
 
+/// Test-only helper returning planned vs observed runtime peak of MTP chained scratch (`#139` B3).
+pub fn mtpChainedScratchStatsForTest(e: *anyopaque) ?vtable_mod.MtpChainedScratchStats {
+    const rt = EngineHandles.acquireLive(e) orelse return null;
+    defer EngineHandles.releaseLive(rt);
+    return vtable_mod.mtpChainedScratchStatsForTest(rt.model_handle);
+}
+
 fn cSubmit(e: *anyopaque, id: u64, r: *const Request, sink: Sink) callconv(.c) Verdict {
     const rt = EngineHandles.acquireLive(e) orelse return Verdict.refuse(.failed, "the engine is closed");
     defer EngineHandles.releaseLive(rt);

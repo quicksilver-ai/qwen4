@@ -238,6 +238,15 @@ pub const MtpSlotState = struct {
     draft_stream: qs.Tensor,
     draft_pos0: u32 = 0,
     draft_k0_valid: bool = false,
+    /// Monotonic runtime peak of MTP chained scratch bytes (`high_water - base` across observe,
+    /// draft chain, and commit) preserved across `reset()` for `#139` high-water verification.
+    chained_scratch_high_water: u64 = 0,
+
+    pub fn recordChainedScratchHighWater(self: *MtpSlotState, used_bytes: u64) void {
+        if (used_bytes > self.chained_scratch_high_water) {
+            self.chained_scratch_high_water = used_bytes;
+        }
+    }
 
     pub fn cursorState(self: *const MtpSlotState) MtpCursorState {
         return .{

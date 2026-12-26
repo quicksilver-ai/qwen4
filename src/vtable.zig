@@ -470,6 +470,15 @@ pub fn allocatedGpuArenaBytesForTest(model: *anyopaque) ?u64 {
     return g.allocatedGpuArenaBytes();
 }
 
+pub const MtpChainedScratchStats = metal_exec.MetalExecutor.MtpChainedScratchStats;
+
+/// Test-only helper returning planned vs observed runtime peak of MTP chained scratch (`#139` B3).
+pub fn mtpChainedScratchStatsForTest(model: *anyopaque) ?MtpChainedScratchStats {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const g = if (h.gpu) |*gpu| gpu else return null;
+    return g.mtpChainedScratchStats();
+}
+
 pub fn internalMaxDraftTokens(model: *anyopaque) u32 {
     const h: *Handle = @ptrCast(@alignCast(model));
     return if (h.gpu) |*g| g.maxDraftTokens() else 0;

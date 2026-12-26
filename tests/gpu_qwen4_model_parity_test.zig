@@ -12321,7 +12321,163 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
         }
         try std.testing.expectEqual(@as(u64, 0), cols[0].drafted);
         try std.testing.expect(cols[1].drafted > 0);
-        std.debug.print("[qwen4 #139 GPU E2E] PASS opts={s} drafted={d}\n", .{ opts, cols[1].drafted });
+        // B3: greedy drafting output must be bit-equal to plain decode, and runtime MTP chained
+        // scratch high-water across observe, draft chain, and commit must stay <= planned budget.
+        try std.testing.expectEqualSlices(u32, &cols[0].toks, &cols[1].toks);
+        const sc_stats = qwen4.engine_entry.mtpChainedScratchStatsForTest(eh).?;
+        try std.testing.expect(sc_stats.observed_high_water > 0);
+        try std.testing.expect(sc_stats.observed_high_water <= sc_stats.planned);
+        std.debug.print(
+            "[qwen4 #139 GPU E2E] PASS opts={s} drafted={d} mtp_hw={d:.2}/{d:.2} MiB\n",
+            .{
+                opts,
+                cols[1].drafted,
+                @as(f64, @floatFromInt(sc_stats.observed_high_water)) / (1024.0 * 1024.0),
+                @as(f64, @floatFromInt(sc_stats.planned)) / (1024.0 * 1024.0),
+            },
+        );
+    }
+
+    // NB1: prove 0-ULP bit-equality between 512-row single-chunk observe (old 1024-row cap) and
+    // 256+256 chunked observe (new `MAX_OBSERVE_ROWS = 256`) on HINT8 MTP KV/QSA state.
+    {
+        const cfg = try qwen4.config.parseConfigJson(alloc, cfg_json);
+        var exec = try qwen4.metal_executor.MetalExecutor.init(
+            alloc,
+            dir,
+            cfg,
+            .hint8,
+            1024,
+            512,
+            2,
+            16 * 1024 * 1024 * 1024,
+            null,
+            null,
+        );
+        defer exec.deinit();
+
+        const S: i32 = 512;
+        const kh: i32 = @intCast(cfg.hc_count * cfg.hidden_size);
+        const lr: i32 = @intCast(cfg.hc_lowrank);
+        const mtp_w = &exec.weights.mtp.?;
+        const s0 = &exec.slot_states[0].mtp.?;
+        const s1 = &exec.slot_states[1].mtp.?;
+        s0.reset();
+        s1.reset();
+        @memset(s0.k_cache.hostSlice(u8).?, 0);
+        @memset(s0.v_cache.hostSlice(u8).?, 0);
+        @memset(s0.qsa_k_pool.hostSlice(u8).?, 0);
+        @memset(s1.k_cache.hostSlice(u8).?, 0);
+        @memset(s1.v_cache.hostSlice(u8).?, 0);
+        @memset(s1.qsa_k_pool.hostSlice(u8).?, 0);
+
+        var obs_arena = try exec.ctx.createArena(160 * 1024 * 1024);
+        defer obs_arena.deinit();
+        const h_all = try obs_arena.allocTensor(&.{ S, kh }, .bfloat16);
+        fillBf16(h_all.hostSlice(u16).?, 0x139A55, 0.25);
+        const tok_all = try obs_arena.allocTensor(&.{S}, .int32);
+        for (tok_all.hostSlice(i32).?, 0..) |*dst, ti| dst.* = @intCast((ti * 17 + 5) % 512);
+        const offs_ref = try obs_arena.allocTensor(&.{128}, .int32);
+        const offs_chk = try obs_arena.allocTensor(&.{128}, .int32);
+        for (0..128) |bi| {
+            const p: i32 = @intCast(1 + bi * 4);
+            offs_ref.hostSlice(i32).?[bi] = p;
+            offs_chk.hostSlice(i32).?[bi] = p;
+        }
+        const ones_all = try obs_arena.allocTensor(&.{ S, lr }, .bfloat16);
+        @memset(ones_all.hostSlice(u16).?, qs.f32ToBf16(1.0));
+        const two_s = try obs_arena.allocTensor(&.{1}, .bfloat16);
+        two_s.hostSlice(u16).?[0] = qs.f32ToBf16(2.0);
+        const sc_base = obs_arena.offset;
+
+        const viewT = struct {
+            fn make(t: qs.Tensor, byte_off: usize, shape: []const i32, dt: qs.DType) !qs.Tensor {
+                const adv = if (byte_off == 0) t else try t.advanceBytes(byte_off);
+                var v = try qs.Tensor.initContiguous(adv.mtlBuf(), adv.byteOffset(), adv.hostPtr(), shape, dt);
+                v.owner = adv.owner;
+                return v;
+            }
+        }.make;
+
+        var cur0 = s0.cursorState();
+        var cur1 = s1.cursorState();
+        {
+            var cb = try exec.ctx.beginCommandBuffer(true);
+            var enc = try cb.beginComputeConcurrent();
+            var sc = qwen4.drafter_mtp.ScratchCursor.fromArenaAt(&obs_arena, sc_base);
+            // Reference: single 512-row observe chunk
+            try qwen4.drafter_mtp.encodeMtpObservePairs(
+                exec.ctx.dev,
+                &exec.ctx.pipelines,
+                &enc,
+                &sc,
+                &exec.weights,
+                mtp_w,
+                cfg,
+                s0,
+                &cur0,
+                h_all,
+                tok_all,
+                1,
+                offs_ref,
+                ones_all,
+                two_s,
+            );
+            enc.memoryBarrierBuffers();
+            sc.rewind(sc_base);
+            // Candidate: two 256-row chunks (`MAX_OBSERVE_ROWS = 256`)
+            const half: usize = 256;
+            const h_lo = try viewT(h_all, 0, &.{ 256, kh }, .bfloat16);
+            const h_hi = try viewT(h_all, half * @as(usize, @intCast(kh)) * 2, &.{ 256, kh }, .bfloat16);
+            const t_lo = try viewT(tok_all, 0, &.{256}, .int32);
+            const t_hi = try viewT(tok_all, half * 4, &.{256}, .int32);
+            const o_lo = try viewT(offs_chk, 0, &.{64}, .int32);
+            const o_hi = try viewT(offs_chk, 64 * 4, &.{64}, .int32);
+            const ones_256 = try viewT(ones_all, 0, &.{ 256, lr }, .bfloat16);
+            try qwen4.drafter_mtp.encodeMtpObservePairs(
+                exec.ctx.dev,
+                &exec.ctx.pipelines,
+                &enc,
+                &sc,
+                &exec.weights,
+                mtp_w,
+                cfg,
+                s1,
+                &cur1,
+                h_lo,
+                t_lo,
+                1,
+                o_lo,
+                ones_256,
+                two_s,
+            );
+            enc.memoryBarrierBuffers();
+            sc.rewind(sc_base);
+            try qwen4.drafter_mtp.encodeMtpObservePairs(
+                exec.ctx.dev,
+                &exec.ctx.pipelines,
+                &enc,
+                &sc,
+                &exec.weights,
+                mtp_w,
+                cfg,
+                s1,
+                &cur1,
+                h_hi,
+                t_hi,
+                257,
+                o_hi,
+                ones_256,
+                two_s,
+            );
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try std.testing.expectEqual(cur0, cur1);
+        try std.testing.expectEqualSlices(u8, s0.k_cache.hostSlice(u8).?, s1.k_cache.hostSlice(u8).?);
+        try std.testing.expectEqualSlices(u8, s0.v_cache.hostSlice(u8).?, s1.v_cache.hostSlice(u8).?);
+        try std.testing.expectEqualSlices(u8, s0.qsa_k_pool.hostSlice(u8).?, s1.qsa_k_pool.hostSlice(u8).?);
+        std.debug.print("[qwen4 #139 GPU NB1] PASS: 512-row single chunk vs 256+256 chunked HINT8 observe 0-ULP bit-exact (k_cache, v_cache, qsa_k_pool)\n", .{});
     }
 }
 
