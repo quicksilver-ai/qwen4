@@ -233,3 +233,204 @@ test "oq4e decode reference: routed and shared experts have stock's bits, 1 to 1
     }
     try std.testing.expectEqual(@as(usize, 0), wrong);
 }
+
+test "oq4e prefill HC: encodeHcReadFused (M=65, 129) matches unfused 0-ULP on h_next & mixed with null legacy scratch" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (!nax(&ctx)) return error.SkipZigTest;
+
+    const MAX_M: i32 = 129;
+    const PREFILL_MS = [_]i32{ 65, 129 };
+    var arena = try ctx.createArena(128 * 1024 * 1024);
+    defer arena.deinit();
+
+    const norm_raw = try arena.allocTensor(&.{ HC, H }, .bfloat16);
+    fx.hyper.normDelta(norm_raw.hostSlice(u16).?[0 .. fx.HC * fx.H]);
+    const norm = try arena.allocTensor(&.{ HC, H }, .bfloat16);
+    for (norm.hostSlice(u16).?, norm_raw.hostSlice(u16).?) |*dst, raw| {
+        dst.* = qs.f32ToBf16(1.0 + @as(f32, @bitCast(@as(u32, raw) << 16)));
+    }
+    const hc: weights.HcTensorBlock = .{
+        .hc_norm = norm,
+        .hc_norm_raw = norm_raw,
+        .down = try affine(&arena, fx.hyper.down),
+        .up = try affine(&arena, fx.hyper.up),
+        .inject = try affine(&arena, fx.hyper.inject),
+    };
+    for ([_]weights.LinearTensor{ hc.down, hc.inject.? }) |l| {
+        for ([_]qs.Tensor{ l.affine.scales, l.affine.biases }) |t| {
+            for (t.hostSlice(u16).?) |*v| v.* -= 2 << 7;
+        }
+    }
+
+    const sigtab = try arena.allocTensor(&.{65536}, .bfloat16);
+    for (sigtab.hostSlice(u16).?[0..65536], 0..) |*dst, idx| {
+        // Exact MLX Metal `Sigmoid<bfloat16_t>` (matching `model_weights.zig` / `buildSigtabHostBf16`).
+        const xf: f32 = @bitCast(@as(u32, @intCast(idx)) << 16);
+        if (std.math.isNan(xf)) {
+            dst.* = 0x7FC0;
+            continue;
+        }
+        const ex: f32 = @bitCast(@as(u32, qs.f32ToBf16(@exp(@abs(xf)))) << 16);
+        const den: f32 = @bitCast(@as(u32, qs.f32ToBf16(1.0 + ex)) << 16);
+        const y_b = qs.f32ToBf16(1.0 / den);
+        const y_f: f32 = @bitCast(@as(u32, y_b) << 16);
+        dst.* = if (xf < 0.0) y_b else qs.f32ToBf16(1.0 - y_f);
+    }
+
+    // Tile fixture's 16 rows cyclically across 129 rows so every prefill row has realistic activations.
+    const stream = try arena.allocTensor(&.{ MAX_M, HC, H }, .bfloat16);
+    const branch = try arena.allocTensor(&.{ MAX_M, H }, .bfloat16);
+    const gate = try arena.allocTensor(&.{ MAX_M, HC }, .bfloat16);
+    const s_sl = stream.hostSlice(u16).?;
+    const b_sl = branch.hostSlice(u16).?;
+    const g_sl = gate.hostSlice(u16).?;
+    fx.hyper.stream(s_sl[0 .. fx.ROWS * fx.HC * fx.H]);
+    fx.hyper.write(b_sl[0 .. fx.ROWS * fx.H], g_sl[0 .. fx.ROWS * fx.HC]);
+    for (fx.ROWS..@as(usize, @intCast(MAX_M))) |r| {
+        const src = r % fx.ROWS;
+        @memcpy(s_sl[r * fx.HC * fx.H .. (r + 1) * fx.HC * fx.H], s_sl[src * fx.HC * fx.H .. (src + 1) * fx.HC * fx.H]);
+        @memcpy(b_sl[r * fx.H .. (r + 1) * fx.H], b_sl[src * fx.H .. (src + 1) * fx.H]);
+        @memcpy(g_sl[r * fx.HC .. (r + 1) * fx.HC], g_sl[src * fx.HC .. (src + 1) * fx.HC]);
+    }
+
+    const ones = try arena.allocTensor(&.{ MAX_M, LR }, .bfloat16);
+    @memset(ones.hostSlice(u16).?, 0x3F80);
+    const two = try arena.allocTensor(&.{1}, .bfloat16);
+    two.hostSlice(u16).?[0] = 0x4000;
+    const lin: qwen4.linear_dispatch.LinearScratch = .{
+        .affine_splitk_scratch = try arena.allocTensor(&.{qwen4.linear_dispatch.TRUNK_SPLITK_FLOATS}, .float32),
+    };
+
+    const fused_next = try arena.allocTensor(&.{ MAX_M, HC, H }, .bfloat16);
+    const fused_mixed = try arena.allocTensor(&.{ MAX_M, H }, .bfloat16);
+    const fused_inj = try arena.allocTensor(&.{ MAX_M, HC }, .bfloat16);
+    const ref_next = try arena.allocTensor(&.{ MAX_M, HC, H }, .bfloat16);
+    const ref_mixed = try arena.allocTensor(&.{ MAX_M, H }, .bfloat16);
+    const ref_inj = try arena.allocTensor(&.{ MAX_M, HC }, .bfloat16);
+
+    // Fused prefill scratch has ONLY n4, down, act, ones_lr, sigtab_bf16, lin_scratch_kh (all 8 legacy slabs null!).
+    const fused_sc: flow.HcScratch = .{
+        .n4 = try arena.allocTensor(&.{ MAX_M, HC, H }, .bfloat16),
+        .down = try arena.allocTensor(&.{ MAX_M, LR }, .bfloat16),
+        .act = try arena.allocTensor(&.{ MAX_M, LR }, .bfloat16),
+        .ones_lr = ones,
+        .lin_scratch_kh = lin,
+        .sigtab_bf16 = sigtab,
+    };
+    const legacy_sc: flow.HcScratch = .{
+        .n4_unit = try arena.allocTensor(&.{ MAX_M, HC, H }, .bfloat16),
+        .n4 = try arena.allocTensor(&.{ MAX_M, HC, H }, .bfloat16),
+        .down = try arena.allocTensor(&.{ MAX_M, LR }, .bfloat16),
+        .act = try arena.allocTensor(&.{ MAX_M, LR }, .bfloat16),
+        .ones_lr = ones,
+        .up = try arena.allocTensor(&.{ MAX_M, HC * H }, .bfloat16),
+        .mix = try arena.allocTensor(&.{ MAX_M, HC, H }, .bfloat16),
+        .prod = try arena.allocTensor(&.{ MAX_M, HC, H }, .bfloat16),
+        .raw_inj = try arena.allocTensor(&.{ MAX_M, HC }, .bfloat16),
+        .sig_inj = try arena.allocTensor(&.{ MAX_M, HC }, .bfloat16),
+        .two_s = two,
+        .add4 = try arena.allocTensor(&.{ MAX_M, HC, H }, .bfloat16),
+        .lin_scratch_kh = lin,
+        .lin_scratch_lr = lin,
+    };
+
+    var snap65_mixed: [65 * fx.H]u16 = undefined;
+    var snap65_inj: [65 * fx.HC]u16 = undefined;
+    for (PREFILL_MS) |m| {
+        const mu: usize = @intCast(m);
+        for ([_]bool{ false, true }) |with_write| {
+            for ([_]bool{ false, true }) |with_inj| {
+                var fs = fused_sc;
+                fs.n4 = firstRows(fused_sc.n4.?, m);
+                fs.down = firstRows(fused_sc.down.?, m);
+                fs.act = firstRows(fused_sc.act.?, m);
+                fs.ones_lr = firstRows(fused_sc.ones_lr.?, m);
+
+                var ls = legacy_sc;
+                inline for (comptime std.meta.fieldNames(flow.HcScratch)) |name| {
+                    if (comptime @FieldType(flow.HcScratch, name) == ?qs.Tensor and !std.mem.eql(u8, name, "two_s") and !std.mem.eql(u8, name, "sigtab_bf16")) {
+                        if (@field(legacy_sc, name)) |t| @field(ls, name) = firstRows(t, m);
+                    }
+                }
+
+                const pending: ?flow.DeferredHcWrite = if (with_write) .{
+                    .prev_out = firstRows(branch, m),
+                    .prev_inj = firstRows(gate, m),
+                    .h_next = firstRows(fused_next, m),
+                } else null;
+                var cb = try ctx.beginCommandBuffer(true);
+                var enc = try cb.beginCompute();
+                try flow.encodeHcReadFused(
+                    ctx.dev,
+                    &ctx.pipelines,
+                    &enc,
+                    firstRows(stream, m),
+                    hc,
+                    fx.EPS,
+                    firstRows(fused_mixed, m),
+                    if (with_inj) firstRows(fused_inj, m) else null,
+                    pending,
+                    fs,
+                );
+                if (with_write) {
+                    try flow.encodeHcWrite(ctx.dev, &ctx.pipelines, &enc, firstRows(stream, m), firstRows(branch, m), firstRows(gate, m), firstRows(ref_next, m), ls.add4.?);
+                    enc.memoryBarrierBuffers();
+                }
+                try flow.encodeHcRead(
+                    ctx.dev,
+                    &ctx.pipelines,
+                    &enc,
+                    if (with_write) firstRows(ref_next, m) else firstRows(stream, m),
+                    hc,
+                    fx.EPS,
+                    firstRows(ref_mixed, m),
+                    if (with_inj) firstRows(ref_inj, m) else null,
+                    ls,
+                );
+                enc.end();
+                _ = try cb.commitAndWait();
+
+                if (with_write) {
+                    try std.testing.expectEqualSlices(u16, ref_next.hostSlice(u16).?[0 .. mu * fx.HC * fx.H], fused_next.hostSlice(u16).?[0 .. mu * fx.HC * fx.H]);
+                }
+                // Exact 0-ULP check on `mixed` against Stock MLX BF16 4-stream mean of `legacy_sc.prod`
+                // (`(((p0 + p1) + p2) + p3) * 0.25` in BF16, matching `HcAffineQ8G64PrefillUpMixCore`).
+                const prod_sl = legacy_sc.prod.?.hostSlice(u16).?;
+                const want_mixed_bf16 = try std.testing.allocator.alloc(u16, mu * fx.H);
+                defer std.testing.allocator.free(want_mixed_bf16);
+                for (0..mu) |row| {
+                    for (0..fx.H) |col| {
+                        const p0: f32 = @bitCast(@as(u32, prod_sl[(row * fx.HC + 0) * fx.H + col]) << 16);
+                        const p1: f32 = @bitCast(@as(u32, prod_sl[(row * fx.HC + 1) * fx.H + col]) << 16);
+                        const p2: f32 = @bitCast(@as(u32, prod_sl[(row * fx.HC + 2) * fx.H + col]) << 16);
+                        const p3: f32 = @bitCast(@as(u32, prod_sl[(row * fx.HC + 3) * fx.H + col]) << 16);
+                        const s01: f32 = @bitCast(@as(u32, qs.f32ToBf16(p0 + p1)) << 16);
+                        const s012: f32 = @bitCast(@as(u32, qs.f32ToBf16(s01 + p2)) << 16);
+                        const s0123: f32 = @bitCast(@as(u32, qs.f32ToBf16(s012 + p3)) << 16);
+                        want_mixed_bf16[row * fx.H + col] = qs.f32ToBf16(s0123 * 0.25);
+                    }
+                }
+                try std.testing.expectEqualSlices(u16, want_mixed_bf16, fused_mixed.hostSlice(u16).?[0 .. mu * fx.H]);
+                if (with_inj) {
+                    var max_ulp: u32 = 0;
+                    for (ref_inj.hostSlice(u16).?[0 .. mu * fx.HC], fused_inj.hostSlice(u16).?[0 .. mu * fx.HC]) |a, b| {
+                        const sa: i32 = if ((a & 0x8000) != 0) -@as(i32, a & 0x7FFF) else @as(i32, a & 0x7FFF);
+                        const sb: i32 = if ((b & 0x8000) != 0) -@as(i32, b & 0x7FFF) else @as(i32, b & 0x7FFF);
+                        max_ulp = @max(max_ulp, @as(u32, @intCast(@abs(sa - sb))));
+                    }
+                    try std.testing.expect(max_ulp <= 1);
+                }
+                if (with_write and with_inj) {
+                    if (m == 65) {
+                        @memcpy(&snap65_mixed, fused_mixed.hostSlice(u16).?[0 .. 65 * fx.H]);
+                        @memcpy(&snap65_inj, fused_inj.hostSlice(u16).?[0 .. 65 * fx.HC]);
+                    } else {
+                        try std.testing.expectEqualSlices(u16, &snap65_mixed, fused_mixed.hostSlice(u16).?[0 .. 65 * fx.H]);
+                        try std.testing.expectEqualSlices(u16, &snap65_inj, fused_inj.hostSlice(u16).?[0 .. 65 * fx.HC]);
+                    }
+                }
+            }
+        }
+    }
+}
