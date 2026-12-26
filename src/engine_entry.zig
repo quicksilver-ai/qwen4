@@ -4174,3 +4174,111 @@ test "engine_entry (#87): ToolGateState forces opener at token 0 and after think
         try testing.expectEqual(@as(u32, 4), rt.queue.items[0].tool_gate_think_end);
     }
 }
+
+test "engine_entry: close blocks while a live reader holds KillableRef and drains cleanly on release (3eff3b084)" {
+    const testing = std.testing;
+    const test_io = std.Io.Threaded.global_single_threaded.io();
+    const cfg_json =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":262144,
+        \\"full_attention_interval":4,"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],
+        \\"ngram_size":3,"heads_per_ngram":4,"ngram_vocab_size_base":1000,"make_ngram_vocab_size_divisible_by":512,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512},
+        \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
+    ;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(test_io, .{ .sub_path = "config.json", .data = cfg_json });
+    const dir_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer testing.allocator.free(dir_path);
+
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const vtable_mod.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy_ctx: u8 = 0;
+    const host: vtable_mod.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = DummyHost.log, .wake = DummyHost.wake };
+    const open_req: Open = .{
+        .model_dir = Str.of(dir_path),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = Str.of(cfg_json),
+        .context = 1024,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = Str.of("{\"route\":\"hint8\"}"),
+        .host = &host,
+    };
+
+    // 1. Deterministic reader-inside-close test on EngineHandles + Qwen4EngineRuntime.gate.
+    for (0..8) |_| {
+        var info: Info = .{};
+        var ov: Verdict = .{};
+        const h = cOpen(&open_req, &info, &ov) orelse return error.TestUnexpectedResult;
+        try testing.expect(ov.isOk());
+
+        // Hold a live reader inside the handle gate before close starts.
+        const rt = EngineHandles.acquireLive(h) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(u32, 1), rt.gate.readerCount());
+
+        var close_done: std.atomic.Value(bool) = .init(false);
+        const closer = try std.Thread.spawn(.{}, struct {
+            fn run(handle: *anyopaque, done: *std.atomic.Value(bool)) void {
+                cClose(handle);
+                done.store(true, .release);
+            }
+        }.run, .{ h, &close_done });
+
+        // Wait until closer has set CLOSING and parked in waitDrained().
+        while (!rt.gate.isClosing()) std.atomic.spinLoopHint();
+        try testing.expectEqual(@as(u32, 1), rt.gate.readerCount());
+        // New readers must be refused immediately while closing, and close must remain blocked.
+        try testing.expect(EngineHandles.acquireLive(h) == null);
+        try testing.expect(!close_done.load(.acquire));
+
+        // Final reader exits via releaseLive -> process-lifetime bucket wakes waitDrained without
+        // touching `rt` after fetchSub(1) (3eff3b084), allowing closer to destroy `rt`.
+        EngineHandles.releaseLive(rt);
+        closer.join();
+        try testing.expect(close_done.load(.acquire));
+        try testing.expect(EngineHandles.acquireLive(h) == null);
+    }
+
+    // 2. Immediate page-unmap stress on qwen4's unified qslifecycle.KillableRef (3eff3b084 UAF).
+    const Shared = struct {
+        target: std.atomic.Value(?*lifecycle.KillableRef) = .init(null),
+        stop: std.atomic.Value(bool) = .init(false),
+        released: std.atomic.Value(usize) = .init(0),
+    };
+    var shared: Shared = .{};
+    const worker = try std.Thread.spawn(.{}, struct {
+        fn run(s: *Shared) void {
+            while (true) {
+                if (s.target.swap(null, .acq_rel)) |r| {
+                    r.release(io);
+                    _ = s.released.fetchAdd(1, .release);
+                    continue;
+                }
+                if (s.stop.load(.acquire)) return;
+                std.atomic.spinLoopHint();
+            }
+        }
+    }.run, .{&shared});
+    defer {
+        shared.stop.store(true, .release);
+        worker.join();
+    }
+
+    const iters: usize = 1000;
+    for (0..iters) |i| {
+        const ref = try std.heap.page_allocator.create(lifecycle.KillableRef);
+        ref.* = .{};
+        try testing.expect(ref.tryAcquire());
+        try testing.expect(ref.beginClose());
+        shared.target.store(ref, .release);
+        ref.waitDrained(io);
+        std.heap.page_allocator.destroy(ref);
+        while (shared.released.load(.acquire) < i + 1) std.atomic.spinLoopHint();
+    }
+    try testing.expectEqual(iters, shared.released.load(.acquire));
+}

@@ -188,8 +188,8 @@ pub fn readOperatorFile(allocator: Allocator, path: []const u8, max_bytes: usize
     };
 }
 
-/// Single-owner `MSLGT001` prompt-logits dump file helpers (#64, #78): all file opens, writes,
-/// truncates, and reads for operator-specified `--prompt-logits-dump` paths stay owned here.
+/// Forwards `MSLGT001` prompt-logits dump operations to `quickengine_abi.logits_dump`,
+/// the single owner of the `MSLGT001` format and its `fsopen` file I/O (#64, #78).
 pub fn validatePromptLogitsDumpPath(allocator: Allocator, path: []const u8) !void {
     return logits_dump.validatePath(allocator, path);
 }

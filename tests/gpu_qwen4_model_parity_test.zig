@@ -183,14 +183,15 @@ test "qwen4_model GPU 0-ULP parity: all 12 composable KGDAG kernels (PLE x6, Dyn
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             const dp: [6]u32 = .{ B, LB, H, KS, GS, stage };
-            enc.setPipeline(pso_dc);
+            const test_ticket = qs.op_contract.mintTestTicket();
+            try enc.bindPipeline(test_ticket, pso_dc);
             try enc.setTensorReadOnly(x_in, 0);
             try enc.setTensorReadOnly(base_w, 1);
             try enc.setTensorReadOnly(dyn_flat, 2);
             try enc.setTensorReadOnly(res, 3);
             try enc.setTensor(y_v1, 4);
             try enc.setValue([6]u32, &dp, 5);
-            try enc.dispatchThreadgroups(.{ (LB * H + 255) / 256, B, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(test_ticket, .{ (LB * H + 255) / 256, B, 1 }, .{ 256, 1, 1 });
 
             _ = try qwen4_model.dispatch.encodeDflash2DynConv(ctx.dev, &ctx.pipelines, &enc, .{
                 .x_in = x_in,
@@ -213,7 +214,8 @@ test "qwen4_model GPU 0-ULP parity: all 12 composable KGDAG kernels (PLE x6, Dyn
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             const rp: [6]u32 = .{ B, LB, H, KS, GS, @bitCast(eps) };
-            enc.setPipeline(pso_rms);
+            const test_ticket = qs.op_contract.mintTestTicket();
+            try enc.bindPipeline(test_ticket, pso_rms);
             try enc.setTensorReadOnly(x_in, 0);
             try enc.setTensorReadOnly(base_w, 1);
             try enc.setTensorReadOnly(dyn_flat, 2);
@@ -222,7 +224,7 @@ test "qwen4_model GPU 0-ULP parity: all 12 composable KGDAG kernels (PLE x6, Dyn
             try enc.setTensor(res_v1, 5);
             try enc.setTensor(norm_v1, 6);
             try enc.setValue([6]u32, &rp, 7);
-            try enc.dispatchThreadgroups(.{ 1, LB, B }, .{ H / 4, 1, 1 });
+            try enc.launchThreadgroups(test_ticket, .{ 1, LB, B }, .{ H / 4, 1, 1 });
 
             _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNorm(ctx.dev, &ctx.pipelines, &enc, .{
                 .x_in = x_in,
@@ -7721,7 +7723,8 @@ test "gpu parity: GDN s62_m62 ConvQkNorm + DecayBetaLinear + Stock matches serve
         .b_stride = 64,
         .b_off = 32,
     });
-    enc.setPipeline(pso_pre);
+    const test_ticket = qs.op_contract.mintTestTicket();
+    try enc.bindPipeline(test_ticket, pso_pre);
     try enc.setTensorReadOnly(qkv, 0);
     try enc.setTensorReadOnly(conv_st_ref_in, 1);
     try enc.setTensorReadOnly(conv_w, 2);
@@ -7734,7 +7737,7 @@ test "gpu parity: GDN s62_m62 ConvQkNorm + DecayBetaLinear + Stock matches serve
     try enc.setTensor(g_ref, 9);
     try enc.setTensor(beta_ref, 10);
     try enc.setTensor(conv_st_ref_out, 11);
-    try enc.dispatchThreadgroups(.{ 1, M, 2 * HK + HV }, .{ 32, 1, 1 });
+    try enc.launchThreadgroups(test_ticket, .{ 1, M, 2 * HK + HV }, .{ 32, 1, 1 });
     enc.memoryBarrierBuffers();
 
     _ = try qwen4_model.dispatch.encodeGdnStock(ctx.dev, &ctx.pipelines, &enc, .{
@@ -7749,7 +7752,7 @@ test "gpu parity: GDN s62_m62 ConvQkNorm + DecayBetaLinear + Stock matches serve
         .hk = HK,
         .hv = HV,
     });
-    enc.setPipeline(pso_stock);
+    try enc.bindPipeline(test_ticket, pso_stock);
     try enc.setTensorReadOnly(q_ref, 0);
     try enc.setTensorReadOnly(k_ref, 1);
     try enc.setTensorReadOnly(v_ref, 2);
@@ -7758,7 +7761,7 @@ test "gpu parity: GDN s62_m62 ConvQkNorm + DecayBetaLinear + Stock matches serve
     try enc.setTensorReadOnly(st_ref_in, 5);
     try enc.setTensor(y_ref, 6);
     try enc.setTensor(st_ref_out, 7);
-    try enc.dispatchThreadgroups(.{ 1, DK / 4, HV }, .{ 32, 4, 1 });
+    try enc.launchThreadgroups(test_ticket, .{ 1, DK / 4, HV }, .{ 32, 4, 1 });
     enc.end();
     _ = try cb.commitAndWait();
 
