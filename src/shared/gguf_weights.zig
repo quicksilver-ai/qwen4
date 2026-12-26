@@ -13,6 +13,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const config = @import("../config.zig");
 const rdna_plan = @import("../routes/rdna/plan.zig");
+const pack_fs = @import("pack_fs.zig");
 
 pub const GGUF_MAGIC: [4]u8 = .{ 'G', 'G', 'U', 'F' };
 pub const DEFAULT_ALIGNMENT: u64 = 32;
@@ -148,7 +149,10 @@ pub const GgufShardManifest = struct {
 
 pub const GgufIndex = struct {
     allocator: Allocator,
-    shard_paths: [][]u8,
+    /// The open folder that holds the shards. Null only for an index built in memory by a test.
+    pack: ?pack_fs.ModelPack = null,
+    /// Bare file names inside `pack`.
+    shard_names: [][]u8,
     manifests: []GgufShardManifest,
     tensors: std.StringHashMapUnmanaged(GgufTensorEntry),
     has_ple_table: bool,
@@ -159,8 +163,14 @@ pub const GgufIndex = struct {
         self.tensors.deinit(self.allocator);
         for (self.manifests) |*m| m.deinit();
         self.allocator.free(self.manifests);
-        for (self.shard_paths) |p| self.allocator.free(p);
-        self.allocator.free(self.shard_paths);
+        pack_fs.freeNames(self.allocator, self.shard_names);
+        if (self.pack) |*p| p.deinit();
+    }
+
+    pub fn openShard(self: *const GgufIndex, shard_index: usize) ParseError!pack_fs.Shard {
+        if (shard_index >= self.shard_names.len) return error.ShardReadFailed;
+        const pack = if (self.pack) |*p| p else return error.ShardReadFailed;
+        return openGgufShard(pack, self.shard_names[shard_index]);
     }
 
     pub fn get(self: *const GgufIndex, name: []const u8) ?GgufTensorEntry {
@@ -469,57 +479,45 @@ pub fn validateQwen4GgufIndex(idx: *const GgufIndex, cfg: config.Config) ParseEr
     }
 }
 
-/// Returns true if `model_dir` contains at least one `.gguf` file.
-pub fn hasGgufWeights(allocator: Allocator, model_dir: []const u8) bool {
-    const io = std.Io.Threaded.global_single_threaded.io();
-    var dir = std.Io.Dir.cwd().openDir(io, model_dir, .{ .iterate = true }) catch return false;
-    defer dir.close(io);
-    var it = dir.iterate();
-    while (it.next(io) catch null) |entry| {
-        if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".gguf")) {
-            _ = allocator;
-            return true;
-        }
-    }
-    return false;
+fn openGgufShard(pack: *const pack_fs.ModelPack, name: []const u8) ParseError!pack_fs.Shard {
+    return pack.openShard(name) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.ShardReadFailed,
+    };
+}
+
+/// True if `model_dir` holds a `.gguf` file. False only if it holds none or does not exist.
+pub fn probeGgufWeights(allocator: Allocator, model_dir: []const u8) error{ WeightsUnreadable, OutOfMemory }!bool {
+    var pack = pack_fs.ModelPack.open(allocator, model_dir) catch |err| return switch (err) {
+        error.NotFound => false,
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.WeightsUnreadable,
+    };
+    defer pack.deinit();
+    const names = pack.listBySuffix(allocator, ".gguf") catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.WeightsUnreadable,
+    };
+    defer pack_fs.freeNames(allocator, names);
+    return names.len > 0;
 }
 
 /// Discovers and indexes all `.gguf` shards in `model_dir` (sorted deterministically by filename).
 pub fn indexGgufDir(allocator: Allocator, model_dir: []const u8) ParseError!GgufIndex {
-    const io = std.Io.Threaded.global_single_threaded.io();
-    var dir = std.Io.Dir.cwd().openDir(io, model_dir, .{ .iterate = true }) catch return error.NoGgufFound;
-    defer dir.close(io);
+    var pack = pack_fs.ModelPack.open(allocator, model_dir) catch |err| return switch (err) {
+        error.NotFound => error.NoGgufFound,
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.ShardReadFailed,
+    };
+    errdefer pack.deinit();
+    const shard_names = pack.listBySuffix(allocator, ".gguf") catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.ShardReadFailed,
+    };
+    errdefer pack_fs.freeNames(allocator, shard_names);
+    if (shard_names.len == 0) return error.NoGgufFound;
 
-    var names: std.ArrayList([]u8) = .empty;
-    defer {
-        for (names.items) |n| allocator.free(n);
-        names.deinit(allocator);
-    }
-    var it = dir.iterate();
-    while (it.next(io) catch return error.ShardReadFailed) |entry| {
-        if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".gguf")) {
-            try names.append(allocator, try allocator.dupe(u8, entry.name));
-        }
-    }
-    if (names.items.len == 0) return error.NoGgufFound;
-    std.mem.sort([]u8, names.items, {}, struct {
-        fn lt(_: void, a: []u8, b: []u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
-        }
-    }.lt);
-
-    var shard_paths = try allocator.alloc([]u8, names.items.len);
-    var paths_filled: usize = 0;
-    errdefer {
-        for (shard_paths[0..paths_filled]) |p| allocator.free(p);
-        allocator.free(shard_paths);
-    }
-    for (names.items, 0..) |n, i| {
-        shard_paths[i] = try std.fs.path.join(allocator, &.{ model_dir, n });
-        paths_filled = i + 1;
-    }
-
-    var manifests = try allocator.alloc(GgufShardManifest, shard_paths.len);
+    var manifests = try allocator.alloc(GgufShardManifest, shard_names.len);
     var m_filled: usize = 0;
     errdefer {
         for (manifests[0..m_filled]) |*m| m.deinit();
@@ -533,15 +531,13 @@ pub fn indexGgufDir(allocator: Allocator, model_dir: []const u8) ParseError!Gguf
     var has_mtp_tensors = false;
     var has_dflash2_tensors = false;
 
-    for (shard_paths, 0..) |sp, si| {
-        const f = std.Io.Dir.cwd().openFile(io, sp, .{}) catch return error.ShardReadFailed;
-        defer f.close(io);
-        const stat = f.stat(io) catch return error.ShardReadFailed;
-        const read_len: usize = @intCast(@min(stat.size, @as(u64, 16 * 1024 * 1024)));
+    for (shard_names, 0..) |name, si| {
+        var shard = try openGgufShard(&pack, name);
+        defer shard.close();
+        const read_len: usize = @intCast(@min(shard.size(), @as(u64, 16 * 1024 * 1024)));
         const hdr_buf = try allocator.alloc(u8, read_len);
         defer allocator.free(hdr_buf);
-        var rdr = f.reader(io, &.{});
-        rdr.interface.readSliceAll(hdr_buf) catch return error.ShardReadFailed;
+        shard.readAt(0, hdr_buf) catch return error.ShardReadFailed;
 
         manifests[si] = try parseGgufHeader(allocator, hdr_buf, @intCast(si));
         m_filled = si + 1;
@@ -557,7 +553,8 @@ pub fn indexGgufDir(allocator: Allocator, model_dir: []const u8) ParseError!Gguf
 
     return .{
         .allocator = allocator,
-        .shard_paths = shard_paths,
+        .pack = pack,
+        .shard_names = shard_names,
         .manifests = manifests,
         .tensors = map,
         .has_ple_table = has_ple_table,
@@ -772,16 +769,14 @@ pub fn readTokenRowsF32(
     const raw_row = try allocator.alloc(u8, @intCast(row_bytes));
     defer allocator.free(raw_row);
 
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const sf = std.Io.Dir.cwd().openFile(io, idx.shard_paths[entry.shard_index], .{}) catch return error.ShardReadFailed;
-    defer sf.close(io);
+    var shard = try idx.openShard(entry.shard_index);
+    defer shard.close();
 
     const n_rows: u64 = if (entry.n_dims >= 2) entry.dims[1] else 1;
     for (token_ids, 0..) |tid, ti| {
         if (@as(u64, tid) >= n_rows) return error.TokenOutOfRange;
         const off = entry.data_offset + @as(u64, tid) * row_bytes;
-        const n_read = sf.readPositionalAll(io, raw_row, off) catch return error.ShardReadFailed;
-        if (n_read != raw_row.len) return error.ShardReadFailed;
+        shard.readAt(off, raw_row) catch return error.ShardReadFailed;
         try dequantRowF32(raw_row, entry.ggml_type, out_f32[ti * row_elems ..][0..row_elems]);
     }
 }
@@ -910,7 +905,7 @@ test "gguf_weights: E11 role-format gate accepts real Qwen4 layout and refuses u
 
     var idx: GgufIndex = .{
         .allocator = a,
-        .shard_paths = &.{},
+        .shard_names = &.{},
         .manifests = &.{},
         .tensors = .empty,
         .has_ple_table = false,
@@ -1014,13 +1009,16 @@ test "gguf_weights: readTokenRowsF32 fails closed with TokenOutOfRange on tid >=
     }
 
     const io = std.Io.Threaded.global_single_threaded.io();
-    const abs_path = try tmp.dir.realPathFileAlloc(io, "tiny.gguf", a);
-    defer a.free(abs_path);
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
 
-    const paths = [_][]u8{abs_path};
+    var pack = try pack_fs.ModelPack.open(a, dir_path);
+    defer pack.deinit();
+    const names = [_][]u8{@constCast("tiny.gguf")};
     var idx: GgufIndex = .{
         .allocator = a,
-        .shard_paths = @constCast(&paths),
+        .pack = pack,
+        .shard_names = @constCast(&names),
         .manifests = &.{},
         .tensors = .empty,
         .has_ple_table = false,
