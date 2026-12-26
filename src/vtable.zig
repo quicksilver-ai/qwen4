@@ -1003,6 +1003,7 @@ fn prefillAllLogitsWithExec(
     exec_ctx: *anyopaque,
     exec_fn: PrefillAllLogitsExecFn,
     row_sink: PromptLogitsSink,
+    log_errors: bool,
 ) Verdict {
     if (tokens.len == 0) return Verdict.refuse(.failed, "empty prefill token span");
     if (tokens.len > std.math.maxInt(u32)) return Verdict.refuse(.failed, "prefill token span overflow");
@@ -1020,7 +1021,7 @@ fn prefillAllLogitsWithExec(
         }
     }
     exec_fn(exec_ctx, slot, tokens, row_sink) catch |err| {
-        std.log.err("qwen4 metal prefill_all_logits failed: {s}", .{@errorName(err)});
+        if (log_errors) std.log.err("qwen4 metal prefill_all_logits failed: {s}", .{@errorName(err)});
         h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
@@ -1043,7 +1044,7 @@ pub fn prefillAllLogitsWithExecForTest(
     row_sink: PromptLogitsSink,
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
-    return prefillAllLogitsWithExec(h, slot, tokens, exec_ctx, exec_fn, row_sink);
+    return prefillAllLogitsWithExec(h, slot, tokens, exec_ctx, exec_fn, row_sink, false);
 }
 
 /// Internal diagnostic all-rows prefill helper used by in-library `engine_entry.zig` for
@@ -1084,7 +1085,7 @@ pub fn prefillAllLogitsSlice(
             _ = try gpu.runPrefillAllLogits(s, toks, ple_ptr, &mh.engine.telemetry, sink);
         }
     };
-    return prefillAllLogitsWithExec(h, slot, tokens, @ptrCast(h), MetalRunner.run, row_sink);
+    return prefillAllLogitsWithExec(h, slot, tokens, @ptrCast(h), MetalRunner.run, row_sink, true);
 }
 
 fn cPrefill(

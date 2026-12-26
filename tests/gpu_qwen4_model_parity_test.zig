@@ -7584,7 +7584,7 @@ test "gpu parity: GDN s62_m62 ConvQkNorm + DecayBetaLinear + Stock matches serve
         \\            const bfloat den = bfloat(1.0f + float(ex));
         \\            const bfloat by = bfloat(1.0f / float(den));
         \\            beta_out[row * HV + head] = (float(bv) < 0.0f) ? by : bfloat(1.0f - float(by));
-        \\            const float apd = float(ab[row * 64u + head]) + float(dt_bias[head]);
+        \\            const float apd = float(bfloat(float(ab[row * 64u + head]) + float(dt_bias[head])));
         \\            float sp = msv_log1p(metal::precise::exp(apd));
         \\            float ea = metal::precise::exp(A_log[head]);
         \\            g_out[row * HV + head] = metal::precise::exp(-(ea * sp));

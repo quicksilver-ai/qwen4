@@ -502,7 +502,7 @@ test "vtable #14+#78: prefillAllLogitsSlice enforces slot-state, context overflo
     try testing.expect(snap_ok.usable);
 
     // 3. Upfront context overflow refuses BEFORE executing or poisoning the slot (seq_len=4, ctx=16, delta=13).
-    const prompt13 = [_]u32{9} ** 13;
+    const prompt13: [13]u32 = @splat(9);
     const v_ovf_direct = qwen4.vtable.prefillAllLogitsSlice(mh, slot_u32, &prompt13, row_sink);
     try testing.expectEqual(qwen4.vtable.Verdict.Code.failed, v_ovf_direct.code);
     try testing.expect(std.mem.indexOf(u8, v_ovf_direct.whySlice(), "overflow") != null);
