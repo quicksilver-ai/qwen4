@@ -939,7 +939,7 @@ pub fn build(b: *std.Build) void {
     gpu_step.dependOn(&run_dense_sdpa_tree_parity.step);
     b.step("gpu-dense-sdpa-tree-parity", "Run DenseSdpaTreeD256 0-ULP linear/tree GPU parity and repeatability tests (#84)").dependOn(&run_dense_sdpa_tree_parity.step);
 
-    // RDNA producer output-domain GPU test (closes the 27 GPU-produced index rows on AMD HSA).
+    // RDNA producer output-domain GPU test (closes the 36 data-dependent GPU-produced index rows on AMD HSA).
     const rdna_producer_domain_test = b.addTest(.{
         .name = "qwen4-gpu-rdna-producer-domain-test",
         .root_module = b.createModule(.{

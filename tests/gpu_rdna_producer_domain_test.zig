@@ -1,22 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Live AMD RDNA HSA producer output-domain GPU tests (closing the 27 GPU-produced
-//! index rows in `designs/kernel-reach.md` / `kernel-reach-rdna.tsv`).
+//! Live AMD RDNA HSA producer output-domain GPU tests (closing the 36 data-dependent
+//! GPU-produced index rows + 2 producer-precondition rows in `kernel-reach-rdna.tsv`).
 //!
 //! Runs on real AMD RDNA hardware (gfx1151 / gfx1201) using the precompiled AOT HSACO
 //! (`rt_jit == 0`), starting from the first producer in each chain:
 //!   1. `qs_fusion_moe_router_f32` -> `qs_fusion_pf_gemm_moe_group_u32` (prefill MoE tile lists,
 //!      `einfo`, `slot_tok`, `slot_w`, `tok_slot` at edge inputs `c = 1, 8, 512`, including
-//!      all-equal tie-heavy logits, all-to-one skew, and 481-tile adversarial spread).
+//!      all-equal tie-heavy logits, all-to-one skew, and an exact 481-tile adversarial spread
+//!      at `c = 512` proving `tc16 == 481` and `tc32 == 241`).
 //!   2. `qs_fusion_moe_router_f32` -> `qs_fusion_moe_dedup_u32` (decode MoE `uniq_ids`,
 //!      `uniq_mask`, `uniq_slots`, `out_count` at `B = 1, 8`).
 //!   3. `k_qsa_topk` at exact sparse boundaries `nv_b = 513` (bitonic path) and
 //!      `nv_b = 1025` (radix path) plus `nv_b = 1050` with tie-heavy and tail-spike scores.
 //!
-//! Closes `kernel-reach-rdna.tsv` GPU-produced rows:
-//!   - Prefill MoE (`pf_gemm_moe_gu_*`, `pf_gemm_moe_dn_*`, `pf_gemm_moe_combine`):
-//!     L45-48, L50-54, L56-60, L62-65, L67-70, L72, L74
-//!   - QSA sparse K/V (`k_qsa_attn`, `k_qsa_attn_pf`): L174-175, L185-186
-//!   - Decode MoE / group preconditions: L77-78, L84-85, L91-92, L98, L105, L194-195
+//! Closed `kernel-reach-rdna.tsv` rows by kernel / argument:
+//!   - Prefill MoE (24 data-dependent rows):
+//!     `pf_gemm_moe_gu_{q4k,iq4xs,q5k}` (`x`, `wg`, `wu`, `h_q8`, `slot_tok`),
+//!     `pf_gemm_moe_dn_{q5k,q6k}` (`h_q8`, `wd`, `ypair`, `slot_w`),
+//!     `pf_gemm_moe_combine` (`ypair`).
+//!   - Decode MoE (8 data-dependent rows):
+//!     `k_moe_{gu_q4k,gu_iq4xs,gu_q5k,dn_q5k,dn_q6k}` (`wg`, `wu`, `wd`).
+//!   - QSA sparse attention (4 data-dependent rows):
+//!     `k_qsa_attn` (`k_cache`, `v_cache`), `k_qsa_attn_pf` (`k_cache`, `v_cache`).
+//!   - Producer preconditions (2 rows):
+//!     `qs_fusion_pf_gemm_moe_group_u32` (`topk_ids`), `qs_fusion_moe_dedup_u32` (`topk_ids`).
 //!
 //! Build: `zig build gpu-rdna-producer-domain-compile -Dtarget=x86_64-linux-gnu -Dprecompile-metal=false`
 //! Run on AMD GPU: `QWEN4_RDNA_HSACO_PATH=/path/to/qwen4_rdna_gfx1151.hsaco ./zig-out/bin/qwen4-gpu-rdna-producer-domain-test`
@@ -159,14 +166,16 @@ fn fillLogits(logits: []f32, c: u32, pat: LogitPattern) void {
                 for (0..8) |k| row[k] = 10.0 - @as(f32, @floatFromInt(k)) * 0.01;
             },
             .adversarial_tile_spread => {
-                // Spread 8*c slots across 241 experts (at c=512: 240 experts x 17 + 1 expert x 16 = 481 tiles_16).
+                // For c >= 17 (including c = 512), k steps by c >= 17 so `(k*c + tok)/17` is
+                // strictly distinct per token: at c = 512, experts 0..239 get 17 slots and
+                // expert 240 gets 16 -> exact theoretical max `tc16 = 481`, `tc32 = 241`.
                 @memset(row, -10.0);
                 for (0..8) |k| {
-                    const slot_idx = tok * 8 + k;
-                    const exp_id: usize = @min(slot_idx / 17, 240);
-                    // Keep 8 experts per token distinct even when consecutive slots share slot_idx/17.
-                    const distinct_e = (exp_id + k * 29) % 241;
-                    row[distinct_e] = 8.0 + @as(f32, @floatFromInt(8 - k)) * 0.1;
+                    const eid: usize = if (c >= 17)
+                        @min((k * @as(usize, c) + tok) / 17, 240)
+                    else
+                        (@min((tok * 8 + k) / 17, 240) + k * 29) % 241;
+                    row[eid] = 8.0 + @as(f32, @floatFromInt(8 - k)) * 0.1;
                 }
             },
         }
@@ -178,7 +187,7 @@ fn verifyMoeChain(h: *RdnaHarness, c: u32, pat: LogitPattern) !void {
     const logits_bytes: u64 = @as(u64, c) * MOE_EXPERTS * @sizeOf(f32);
     const ids_bytes: u64 = @as(u64, total) * @sizeOf(u32);
     const w_bytes: u64 = @as(u64, total) * @sizeOf(f32);
-    const einfo_bytes: u64 = 65_536;
+    const einfo_bytes: u64 = rdna_plan.EINFO_BYTES;
     const meta_bytes: u64 = alignUp(@as(u64, total) * 16 + 4096, 4096);
 
     var cur: u64 = 0;
@@ -231,9 +240,9 @@ fn verifyMoeChain(h: *RdnaHarness, c: u32, pat: LogitPattern) !void {
         slots[3] = rdna_contracts.BoundSlot.buffer(.scratch, slot_tok_off, ids_bytes);
         slots[4] = rdna_contracts.BoundSlot.buffer(.scratch, slot_w_off, w_bytes);
         slots[5] = rdna_contracts.BoundSlot.buffer(.scratch, tok_slot_off, ids_bytes);
-        slots[6] = rdna_contracts.BoundSlot.buffer(.scratch, einfo_off + 0x800, einfo_bytes - 0x800);
-        slots[7] = rdna_contracts.BoundSlot.buffer(.scratch, einfo_off + 0x1000, einfo_bytes - 0x1000);
-        slots[8] = rdna_contracts.BoundSlot.buffer(.scratch, einfo_off + 0x3000, einfo_bytes - 0x3000);
+        slots[6] = rdna_contracts.BoundSlot.buffer(.scratch, einfo_off + rdna_exec.EINFO_TILE_COUNTS_OFF, einfo_bytes - rdna_exec.EINFO_TILE_COUNTS_OFF);
+        slots[7] = rdna_contracts.BoundSlot.buffer(.scratch, einfo_off + rdna_exec.EINFO_TILES_16_OFF, einfo_bytes - rdna_exec.EINFO_TILES_16_OFF);
+        slots[8] = rdna_contracts.BoundSlot.buffer(.scratch, einfo_off + rdna_exec.EINFO_TILES_32_OFF, einfo_bytes - rdna_exec.EINFO_TILES_32_OFF);
         slots[9] = rdna_contracts.BoundSlot.value(MoeGroupParams, &p_mg);
         try dispatchValidated(&cb, &arena, "qs_fusion_pf_gemm_moe_group_u32", h.p_group, &slots, 1, 256);
     }
@@ -274,7 +283,8 @@ fn verifyMoeChain(h: *RdnaHarness, c: u32, pat: LogitPattern) !void {
     try arena.buf.copyToHost(h.ctx.queue, std.mem.sliceAsBytes(out_slot_w), @intCast(slot_w_off));
     try arena.buf.copyToHost(h.ctx.queue, std.mem.sliceAsBytes(out_tok_slot), @intCast(tok_slot_off));
 
-    // 1. Router output domain: every id < E and K=8 ids per token strictly distinct (L194-195 precondition).
+    // 1. Router output domain: every id < E and K=8 ids per token strictly distinct.
+    var host_exp_cnt: [MOE_EXPERTS]u32 = @splat(0);
     for (0..c) |tok| {
         var seen_exp: [MOE_EXPERTS]bool = @splat(false);
         var w_sum: f64 = 0.0;
@@ -284,20 +294,28 @@ fn verifyMoeChain(h: *RdnaHarness, c: u32, pat: LogitPattern) !void {
             try std.testing.expect(eid < MOE_EXPERTS);
             try std.testing.expect(!seen_exp[eid]);
             seen_exp[eid] = true;
+            host_exp_cnt[eid] += 1;
             try std.testing.expect(std.math.isFinite(w) and w > 0.0);
             w_sum += w;
         }
         try std.testing.expect(@abs(w_sum - 1.0) < 1e-3);
     }
 
-    // 2. Group `einfo` prefix sums & slot tables (`slot_tok`, `tok_slot`, `slot_w`).
+    // 2. Group `einfo` prefix sums, exact host-derived counts/tiles, & slot tables.
     var exp_cursor: u32 = 0;
+    var expected_tc16: u32 = 0;
+    var expected_tc32: u32 = 0;
     for (0..MOE_EXPERTS) |e| {
         const off_e = out_einfo[2 * e];
         const cnt_e = out_einfo[2 * e + 1];
         try std.testing.expectEqual(exp_cursor, off_e);
+        try std.testing.expectEqual(host_exp_cnt[e], cnt_e);
         try std.testing.expect(off_e + cnt_e <= total);
         exp_cursor += cnt_e;
+        if (cnt_e > 0) {
+            expected_tc16 += (cnt_e + 15) / 16;
+            expected_tc32 += (cnt_e + 31) / 32;
+        }
     }
     try std.testing.expectEqual(@as(u32, @intCast(total)), exp_cursor);
 
@@ -316,15 +334,22 @@ fn verifyMoeChain(h: *RdnaHarness, c: u32, pat: LogitPattern) !void {
         }
     }
 
-    // 3. Tile lists (`tiles_16` @ +0x1000, count @ +0x800; `tiles_32` @ +0x3000, count @ +0x804).
-    const tc16 = out_einfo[0x800 / 4];
-    const tc32 = out_einfo[0x804 / 4];
+    // 3. Tile lists (`tiles_16`, `tiles_32`, and exact host-matched counts).
+    const tc_u32: usize = @intCast(rdna_exec.EINFO_TILE_COUNTS_OFF / 4);
+    const tc16 = out_einfo[tc_u32];
+    const tc32 = out_einfo[tc_u32 + 1];
+    try std.testing.expectEqual(expected_tc16, tc16);
+    try std.testing.expectEqual(expected_tc32, tc32);
     try std.testing.expect(tc16 > 0 and tc16 <= rdna_plan.pfMoeMaxTiles(c, .tiles_16));
     try std.testing.expect(tc32 > 0 and tc32 <= rdna_plan.pfMoeMaxTiles(c, .tiles_32));
+    if (c == 512 and pat == .adversarial_tile_spread) {
+        try std.testing.expectEqual(@as(u32, 481), tc16);
+        try std.testing.expectEqual(@as(u32, 241), tc32);
+    }
 
     const tile_checks = [_]struct { base_u32: usize, count: u32, max_r: u32 }{
-        .{ .base_u32 = 0x1000 / 4, .count = tc16, .max_r = 16 },
-        .{ .base_u32 = 0x3000 / 4, .count = tc32, .max_r = 32 },
+        .{ .base_u32 = @intCast(rdna_exec.EINFO_TILES_16_OFF / 4), .count = tc16, .max_r = 16 },
+        .{ .base_u32 = @intCast(rdna_exec.EINFO_TILES_32_OFF / 4), .count = tc32, .max_r = 32 },
     };
     for (tile_checks) |chk| {
         @memset(slot_seen, false);
@@ -336,6 +361,9 @@ fn verifyMoeChain(h: *RdnaHarness, c: u32, pat: LogitPattern) !void {
             const r = out_einfo[base + 2];
             try std.testing.expect(e < MOE_EXPERTS);
             try std.testing.expect(r >= 1 and r <= chk.max_r);
+            const off_e = out_einfo[2 * e];
+            const cnt_e = out_einfo[2 * e + 1];
+            try std.testing.expect(row0 >= off_e and @as(usize, row0) + @as(usize, r) <= @as(usize, off_e) + @as(usize, cnt_e));
             try std.testing.expect(@as(usize, row0) + @as(usize, r) <= total);
             for (0..r) |dr| {
                 const s = @as(usize, row0) + dr;
@@ -464,6 +492,11 @@ fn verifyQsaTopk(h: *RdnaHarness, pos0: u32, nrows: u32, nv_max: u32, pat: Score
             try std.testing.expect(!block_seen[bid]);
             block_seen[bid] = true;
             if (j > 0) try std.testing.expect(bid > row[4 + j - 1]);
+        }
+        if (pat == .tail_spike_and_ties) {
+            for (nv_row - 16..nv_row) |spike_bid| {
+                try std.testing.expect(block_seen[spike_bid]);
+            }
         }
     }
 }
