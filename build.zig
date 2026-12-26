@@ -377,39 +377,26 @@ pub fn build(b: *std.Build) void {
     });
     addHostTest(b, test_step, model_group_test, target_os);
 
-    const host_test_files = [_]struct { name: []const u8, path: []const u8, needs_qwen4: bool, needs_qs: bool = false }{
-        .{ .name = "qwen4-config-route-integ-test", .path = "tests/config_route_test.zig", .needs_qwen4 = true },
-        .{ .name = "qwen4-recipe-contract-test", .path = "tests/recipe_contract_test.zig", .needs_qwen4 = true, .needs_qs = true },
-        .{ .name = "qwen4-route-plan-test", .path = "tests/route_plan_test.zig", .needs_qwen4 = true },
-        .{ .name = "qwen4-model-kernel-audit-test", .path = "tests/model_kernel_audit_test.zig", .needs_qwen4 = false },
-        .{ .name = "qwen4-engine-lifecycle-test", .path = "tests/engine_lifecycle_test.zig", .needs_qwen4 = true },
-        .{ .name = "qwen4-vtable-abi-test", .path = "tests/vtable_abi_test.zig", .needs_qwen4 = true },
-        .{ .name = "qwen4-spec-ple-test", .path = "tests/spec_ple_test.zig", .needs_qwen4 = true },
-        .{ .name = "qwen4-checkpoint-loader-test", .path = "tests/checkpoint_loader_test.zig", .needs_qwen4 = true },
-        .{ .name = "qwen4-pack-fs-test", .path = "tests/pack_fs_test.zig", .needs_qwen4 = true },
-        .{ .name = "qwen4-host-no-device-test", .path = "tests/host_no_device_test.zig", .needs_qwen4 = true },
-        .{ .name = "qwen4-forward-plan-test", .path = "tests/forward_plan_test.zig", .needs_qwen4 = true },
-        .{ .name = "qwen4-oq4e-pack-layout-test", .path = "tests/oq4e_pack_layout_test.zig", .needs_qwen4 = true },
-        .{ .name = "qwen4-plan-open-test", .path = "tests/plan_open_test.zig", .needs_qwen4 = true },
-        .{ .name = "qwen4-issue14-rewind-contract-test", .path = "tests/issue14_rewind_contract_test.zig", .needs_qwen4 = true, .needs_qs = true },
+    // The engine is compiled anew for every program here, so a test file gets its own only when it needs a
+    // fresh process: it opens a model (one open model per process, #140) or changes the environment.
+    // Every other host test file belongs in tests/host_tests.zig.
+    const host_test_files = [_]struct { name: []const u8, path: []const u8 }{
+        .{ .name = "qwen4-host-test", .path = "tests/host_tests.zig" },
+        .{ .name = "qwen4-engine-lifecycle-test", .path = "tests/engine_lifecycle_test.zig" },
+        .{ .name = "qwen4-plan-open-test", .path = "tests/plan_open_test.zig" },
+        .{ .name = "qwen4-issue14-rewind-contract-test", .path = "tests/issue14_rewind_contract_test.zig" },
     };
     for (host_test_files) |ht| {
-        const imports: []const std.Build.Module.Import = if (ht.needs_qwen4 and ht.needs_qs)
-            &.{
-                .{ .name = "qwen4", .module = qwen4_mod },
-                .{ .name = "quicksilver", .module = qs_mod },
-            }
-        else if (ht.needs_qwen4)
-            &.{.{ .name = "qwen4", .module = qwen4_mod }}
-        else
-            &.{};
         const t = b.addTest(.{
             .name = ht.name,
             .root_module = b.createModule(.{
                 .root_source_file = b.path(ht.path),
                 .target = target,
                 .optimize = optimize,
-                .imports = imports,
+                .imports = &.{
+                    .{ .name = "qwen4", .module = qwen4_mod },
+                    .{ .name = "quicksilver", .module = qs_mod },
+                },
             }),
             .filters = filters,
         });
