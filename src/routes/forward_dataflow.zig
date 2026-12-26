@@ -392,8 +392,8 @@ pub const SlotDataflowState = struct {
     /// Per-request gate: false on non-speculative requests (`no_drafts`, `temperature > 0`,
     /// `logprobs > 0`) or overwritten leading prefill chunks so DFlash2 incurs zero tap/append work.
     dflash2_tap_enabled: bool = true,
-    /// Per-request gate: false on non-speculative requests or oQ4e prompts past
-    /// `PROVED_OQ4E_VERIFY_MAX_KEYS` so `encodeObserveTrunk` adds zero overhead when drafting cannot run.
+    /// Per-request gate: false on non-speculative requests so `encodeObserveTrunk` adds zero
+    /// overhead when drafting cannot run.
     mtp_observe_enabled: bool = true,
 
     pub fn gdnBufIdx(self: *const SlotDataflowState, gdn_layer_idx: usize) u1 {
@@ -6692,12 +6692,31 @@ pub fn encodeForwardStepIntoEncoder(
                 const qsa_total_kv_v: u32 = slot_state.kv_pos + m_u32;
                 const n_new_v: u32 = (tail_len + m_u32) / qsa_blk_sz;
                 const nb_after_v: u32 = nb_cached + n_new_v;
-                // Under `PROVED_OQ4E_VERIFY_MAX_KEYS = 2048`, sparse QSA cannot run; refuse fail-closed
-                // until batched `QsaDecodeParts` lands in the follow-up PR.
-                if (useSparseQsaForChunk(cfg.qsa.budget, qsa_blk_sz, qsa_total_kv_v, nb_after_v) or
-                    turbonax_qsa.selectDenseSdpaPlan(slot_state.kv_pos + 1, total_kv_u32) == null)
-                {
-                    return error.VerifyUnsupported;
+                const use_sparse_qsa_v = useSparseQsaForChunk(cfg.qsa.budget, qsa_blk_sz, qsa_total_kv_v, nb_after_v);
+
+                // Validate sparse vs dense requirements before emitting GPU work for this layer.
+                // `step_kernels.maxDraft` already refused any step straddling `denseTokens` (2051),
+                // so every row in this step is uniformly dense (`<= 2051`) or uniformly sparse (`>= 2052`).
+                if (use_sparse_qsa_v) {
+                    const block_topk_v: u32 = @min(@max(cfg.qsa.budget / qsa_blk_sz, 1), nb_after_v);
+                    if (check_kernels.?.sparse != .decode_parts_batched or
+                        !has_tnx_qsa or
+                        nb_cached == 0 or
+                        n_new_v > 8 or
+                        qsa_pos_i32 == null or
+                        sc.verify_scores_f32 == null or
+                        sc.verify_qsa_pacc == null or
+                        sc.verify_qsa_pml == null or
+                        attn_gated == null or
+                        block_topk_v != turbonax_qsa.graphs.PREFILL_TOPK_CAP or
+                        (slot_state.kv_pos + 1) / qsa_blk_sz < block_topk_v)
+                    {
+                        return error.VerifyUnsupported;
+                    }
+                } else {
+                    if (turbonax_qsa.selectDenseSdpaPlan(slot_state.kv_pos + 1, total_kv_u32) == null) {
+                        return error.VerifyUnsupported;
+                    }
                 }
 
                 try encodeOq4eFullAttnPrep(dev, pcache, enc, mixed, f, weights.attn_rope_inv_freq_f32.?, kv_k_dst, kv_v_dst, slot_state.kv_pos, cfg.rms_norm_eps, .{
@@ -6709,26 +6728,145 @@ pub fn encodeForwardStepIntoEncoder(
                     .gate_sig = gate_sig_2d,
                 });
                 try qs.ops.stridedSliceCopyBf16(dev, pcache, enc, qsa_qk_raw, cand_kraw, m_u32, qsa_nh + 1, qsa_nh, 1, qsa_hd);
+                if (use_sparse_qsa_v) {
+                    // `encodeOq4eFullAttnPrep` already synced `qsa_qk_raw`; run `encodePrepIdxQ`
+                    // concurrently with `encodeOq4ePrepQk` and `cand_kraw` slice (disjoint outputs).
+                    _ = try turbonax_qsa.encodePrepIdxQ(dev, pcache, enc, .{
+                        .qk = try viewAs(qsa_qk_raw, &.{ 1, m, qsa_qk_dim }, .bfloat16),
+                        .q_norm = f.idx_q_norm,
+                        .pos = qsa_pos_i32.?,
+                        .out = qsa_q_rot,
+                        .rope_dims = 64,
+                        .rope_theta = cfg.rope_theta,
+                        .eps = cfg.rms_norm_eps,
+                        .use_offset = true,
+                        .offset = @intCast(slot_state.kv_pos),
+                    });
+                }
                 telemetry.record(.kv_append);
                 enc.memoryBarrierBuffers();
 
-                try encodeOq4eFullAttnDenseSdpaAndOProj(dev, pcache, enc, f, kv_k_dst, kv_v_dst, total_kv_u32, sdpa_scale, .{
-                    .q_full = attn_q_full.?,
-                    .k_raw = k_raw_2d,
-                    .v_raw = v_raw_2d,
-                    .idx_qk_raw = qsa_qk_raw,
-                    .q_rot = attn_q_rot.?,
-                    .gate_sig = gate_sig_2d,
-                    .sdpa_out = oq4e_out_2d,
-                    .sdpa_maxs = sc.oq4e_sdpa_maxs.?,
-                    .sdpa_sums = sc.oq4e_sdpa_sums.?,
-                    .sdpa_p1_outs = sc.oq4e_sdpa_p1_outs.?,
-                    .sdpa_p2_partials = sc.oq4e_sdpa_p2_partials.?,
-                }, br_out);
-                telemetry.record(.qsa_attn);
-                telemetry.record(.sigtab_gate);
-                telemetry.record(.affine_small_m);
-                enc.memoryBarrierBuffers();
+                if (use_sparse_qsa_v) {
+                    const block_topk_v: u32 = @min(@max(cfg.qsa.budget / qsa_blk_sz, 1), nb_after_v);
+                    const nb_tot: u32 = nb_cached + n_new_v;
+                    const scores_f32 = try viewAs(sc.verify_scores_f32.?, &.{ 1, m, @intCast(nb_tot) }, .float32);
+                    if (n_new_v == 0) {
+                        _ = try turbonax_qsa.encodeScoreDecode(dev, pcache, enc, .{
+                            .q = qsa_q_rot,
+                            .pool = try viewAs(slot_state.qsa_k_pools[full_idx], &.{ 1, @intCast(nb_cached), 128 }, .bfloat16),
+                            .out = scores_f32,
+                        });
+                    } else {
+                        const gids_v = if (prep.tree_qsa_gids != null and tail_len == prep.tree_qsa_tail_len and n_new_v == prep.tree_qsa_n_new)
+                            prep.tree_qsa_gids.?
+                        else blk_gv: {
+                            if (fallback_qsa_tail_len) |prev_tl| {
+                                std.debug.assert(prev_tl == tail_len and fallback_qsa_n_new.? == n_new_v);
+                            } else {
+                                const gids_init = try viewAs(sc.verify_qsa_gids.?, &.{@intCast(n_new_v * m_u32 * qsa_blk_sz)}, .int32);
+                                const vflags_tmp = try viewAs(sc.verify_qsa_vflags.?, &.{@intCast(n_new_v * m_u32)}, .int32);
+                                drafter_mtp.fillLinearScoreExtraTables(gids_init.hostSlice(i32).?, vflags_tmp.hostSlice(i32).?, m_u32, tail_len, n_new_v, qsa_blk_sz);
+                                fallback_qsa_tail_len = tail_len;
+                                fallback_qsa_n_new = n_new_v;
+                            }
+                            break :blk_gv try viewAs(sc.verify_qsa_gids.?, &.{@intCast(n_new_v * m_u32 * qsa_blk_sz)}, .int32);
+                        };
+                        const vflags_v = if (prep.tree_qsa_vflags != null and tail_len == prep.tree_qsa_tail_len and n_new_v == prep.tree_qsa_n_new)
+                            prep.tree_qsa_vflags.?
+                        else
+                            try viewAs(sc.verify_qsa_vflags.?, &.{@intCast(n_new_v * m_u32)}, .int32);
+                        _ = try turbonax_qsa.encodeScoreDecodeExtra(dev, pcache, enc, .{
+                            .q = qsa_q_rot,
+                            .pool = try viewAs(slot_state.qsa_k_pools[full_idx], &.{ 1, @intCast(nb_cached), 128 }, .bfloat16),
+                            .tail = try viewAs(slot_state.qsa_k_raw_tails[full_idx], &.{ 1, @intCast(@max(tail_len, 1)), 128 }, .bfloat16),
+                            .kraw = try viewAs(cand_kraw, &.{ 1, m, 128 }, .bfloat16),
+                            .knorm = f.idx_k_norm,
+                            .gids = gids_v,
+                            .vflags = vflags_v,
+                            .out = scores_f32,
+                            .nb_hist = nb_cached,
+                            .n_extra = n_new_v,
+                            .ratio = qsa_blk_sz,
+                            .n_htail = tail_len,
+                            .rope_dims = 64,
+                            .abs_blk0 = @intCast(nb_cached * qsa_blk_sz),
+                            .rope_theta = cfg.rope_theta,
+                            .eps = cfg.rms_norm_eps,
+                        });
+                    }
+                    enc.memoryBarrierBuffers();
+
+                    const ids_3d = try viewAs(qsa_ids, &.{ 1, m, @intCast(block_topk_v) }, .int32);
+                    _ = try turbonax_qsa.encodeSelectPacked(dev, pcache, enc, .{
+                        .scores = scores_f32,
+                        .ids = ids_3d,
+                        // Linear chain: row `r` sits at `kv_pos + r`, giving the exact same `vb`
+                        // (`(kv_pos + r + 1) / 4`) as sequential `M=1` plain decode.
+                        .q_offset = @intCast(slot_state.kv_pos),
+                        .ratio = qsa_blk_sz,
+                        .policy = .f32_t512_k512_d11,
+                    });
+                    enc.memoryBarrierBuffers();
+
+                    const bat_plan = try turbonax_qsa.QsaDecodeBatchedSplitPlan.init(slot_state.kv_pos + 1, m_u32, block_topk_v, qsa_blk_sz);
+                    const pacc_v = try viewAs(sc.verify_qsa_pacc.?, &.{ m, 16, @intCast(bat_plan.n_splits), 256 }, .float32);
+                    const pml_v = try viewAs(sc.verify_qsa_pml.?, &.{ m, 16, @intCast(bat_plan.n_splits), 2 }, .float32);
+                    _ = try turbonax_qsa.encodeDecodePartsBatched(dev, pcache, enc, .{
+                        .q = attn_q_rot.?,
+                        .k = kv_k_dst,
+                        .v = kv_v_dst,
+                        .blocks = ids_3d,
+                        .pacc = pacc_v,
+                        .pml = pml_v,
+                        .scale = sdpa_scale,
+                        .plan = bat_plan,
+                    });
+                    enc.memoryBarrierBuffers();
+                    _ = try turbonax_qsa.encodeDecodeMergeBatched(dev, pcache, enc, .{
+                        .pacc = pacc_v,
+                        .pml = pml_v,
+                        .out = attn_sdpa,
+                        .plan = bat_plan,
+                    });
+                    telemetry.record(.qsa_attn);
+                    enc.memoryBarrierBuffers();
+
+                    const attn_gated_t = attn_gated.?;
+                    _ = try turbonax_qsa.encodeOq4eAttnGateMul(dev, pcache, enc, .{
+                        .attn_out = attn_sdpa,
+                        .gate_sig = gate_sig_2d,
+                        .out = attn_gated_t,
+                    });
+                    telemetry.record(.sigtab_gate);
+                    enc.memoryBarrierBuffers();
+                    _ = try turbonax_nax_bf16.row_exact_qmv.encodeQ8G64(dev, pcache, enc, .{
+                        .x_in = attn_gated_t,
+                        .w_q = f.o_proj.affine.w_q,
+                        .scales = f.o_proj.affine.scales,
+                        .biases = f.o_proj.affine.biases,
+                        .y_out = br_out,
+                    });
+                    telemetry.record(.affine_small_m);
+                    enc.memoryBarrierBuffers();
+                } else {
+                    try encodeOq4eFullAttnDenseSdpaAndOProj(dev, pcache, enc, f, kv_k_dst, kv_v_dst, total_kv_u32, sdpa_scale, .{
+                        .q_full = attn_q_full.?,
+                        .k_raw = k_raw_2d,
+                        .v_raw = v_raw_2d,
+                        .idx_qk_raw = qsa_qk_raw,
+                        .q_rot = attn_q_rot.?,
+                        .gate_sig = gate_sig_2d,
+                        .sdpa_out = oq4e_out_2d,
+                        .sdpa_maxs = sc.oq4e_sdpa_maxs.?,
+                        .sdpa_sums = sc.oq4e_sdpa_sums.?,
+                        .sdpa_p1_outs = sc.oq4e_sdpa_p1_outs.?,
+                        .sdpa_p2_partials = sc.oq4e_sdpa_p2_partials.?,
+                    }, br_out);
+                    telemetry.record(.qsa_attn);
+                    telemetry.record(.sigtab_gate);
+                    telemetry.record(.affine_small_m);
+                    enc.memoryBarrierBuffers();
+                }
                 full_idx += 1;
             } else if (is_readonly_verify) {
                 // Strictly READ-ONLY speculative verify Full-Attention / QSA (`2..8` rows):
