@@ -80,6 +80,8 @@ pub fn build(b: *std.Build) void {
         \\pub const options_schema = @import("options_schema.zig");
         \\
     );
+    const quickformats_mod = qs_mod.import_table.get("quickformats").?;
+    const abi_qsyaml_mod = quickformats_mod.import_table.get("qsyaml").?;
     const quickengine_abi_mod = b.createModule(.{
         .root_source_file = abi_root,
         .target = target,
@@ -88,6 +90,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "plugin_boundary", .module = abi_pb_mod },
+            .{ .name = "qsyaml", .module = abi_qsyaml_mod },
         },
     });
 
@@ -137,7 +140,7 @@ pub fn build(b: *std.Build) void {
     const gen_cmd = b.addRunArtifact(fusion_gen_exe);
     gen_cmd.setName("qwen4-fusion-gen");
     const gen_out_dir = gen_cmd.addOutputDirectoryArg("qwen4_fusion_generated");
-    gen_cmd.addFileArg(qs_dep.path("packages/groups/common/include/qs_kernel.h"));
+    gen_cmd.addFileArg(qs_dep.namedLazyPath("qs_kernel_h"));
     gen_cmd.addFileArg(turbonax_dep.path("groups/nax_int8/kernels/nax_int8_luts.qkh.hpp"));
     for (qwen4_model_kernel_units) |rel| gen_cmd.addFileArg(b.path(rel));
 
@@ -262,7 +265,6 @@ pub fn build(b: *std.Build) void {
 
     const aot_identity_step = b.step("aot-identity", "Install qwen4 AOT Metal toolchain identity JSON receipt and linked third-party notices");
     aot_identity_step.dependOn(&b.addInstallFile(aot_outputs.identity_json, "share/qwen4/aot-identity.json").step);
-    aot_identity_step.dependOn(&b.addInstallFile(qs_dep.path("packages/groups/attn/NOTICE"), "share/qwen4/THIRD-PARTY-ATTN-NOTICE.txt").step);
     aot_identity_step.dependOn(&b.addInstallFile(turbonax_dep.path("NOTICE"), "share/qwen4/THIRD-PARTY-TURBONAX-NOTICE.txt").step);
     aot_identity_step.dependOn(&b.addInstallFile(turbonax_dep.path("LICENSE-MIT"), "share/qwen4/LICENSE-MIT").step);
 
