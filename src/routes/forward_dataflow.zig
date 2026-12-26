@@ -4633,6 +4633,7 @@ pub const EncodedForwardMeta = struct {
     post_br_out: qs.Tensor = undefined,
     post_inj_cur: qs.Tensor = undefined,
     post_deferred_write: bool = false,
+    pending_mtp_cursor: ?spec_decode.MtpCursorState = null,
 
     pub fn markGdnWroteAlt(self: *EncodedForwardMeta, gdn_layer_idx: usize) void {
         forward_dataflow_markGdnWroteAlt(&self.gdn_wrote_alt, gdn_layer_idx);
@@ -8575,6 +8576,7 @@ pub fn encodeForwardStepIntoEncoder(
     // Uses `ScratchCursor.fromArenaAt(scratch, sc.persistent_end)` so overlaid phase scratch
     // (1.44 GiB on 35B) is reused inside the SAME CommandBuffer at 0 extra memory while
     // `h_cur`/`h_nxt` in `PHASE_PERSISTENT` stay live.
+    var pending_mtp_cursor: ?spec_decode.MtpCursorState = null;
     if (!is_readonly_verify and slot_state.mtp_observe_enabled and slot_state.mtp != null and weights.mtp != null) {
         const tokens = tokens_opt orelse return error.InvalidShape;
         const mtp_w = &weights.mtp.?;
@@ -8592,7 +8594,7 @@ pub fn encodeForwardStepIntoEncoder(
             mtp_sc.rewind(sc.persistent_end);
             break :blk_ph h_nxt;
         } else h_cur;
-        try drafter_mtp.encodeObserveTrunk(
+        pending_mtp_cursor = try drafter_mtp.encodeObserveTrunk(
             dev,
             pcache,
             enc,
@@ -8636,6 +8638,7 @@ pub fn encodeForwardStepIntoEncoder(
         .post_br_out = br_out,
         .post_inj_cur = inj_cur,
         .post_deferred_write = deferred_write,
+        .pending_mtp_cursor = pending_mtp_cursor,
     };
 }
 
@@ -8821,6 +8824,9 @@ pub fn executePrefillAllLogits(
     if (meta.ple_prev_updated) {
         slot_state.ple_prev_toks = meta.ple_next_prev_toks;
         slot_state.ple_prev_valid = true;
+    }
+    if (meta.pending_mtp_cursor) |mc| {
+        if (slot_state.mtp) |*m_st| m_st.applyCursorState(mc);
     }
 
     try prep.plan.expected_calls.verify(telemetry);
@@ -9079,6 +9085,9 @@ pub fn executeForwardStepTreeWithTopK(
         if (meta.ple_prev_updated) {
             slot_state.ple_prev_toks = meta.ple_next_prev_toks;
             slot_state.ple_prev_valid = true;
+        }
+        if (meta.pending_mtp_cursor) |mc| {
+            if (slot_state.mtp) |*m_st| m_st.applyCursorState(mc);
         }
     }
 

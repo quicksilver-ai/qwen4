@@ -204,6 +204,9 @@ pub const MtpTensorBlock = struct {
     fc_hid_flat: bool,
     hc_attn: HcTensorBlock,
     self_attn: FullAttnTensorBlock,
+    /// Row-sliced `[qsa_hd, hidden]` view of `self_attn.idx_qk` (rows `qsa_nh * qsa_hd ..`)
+    /// so `encodeMtpObservePairs` computes only the QSA index key and skips the 80% discarded `idx_q` rows (#67 item 4).
+    idx_k: ?LinearTensor = null,
     hc_mlp: HcTensorBlock,
     moe: MoeTensorBlock,
     mixer: HcTensorBlock,
@@ -2751,6 +2754,72 @@ fn loadMoeBlock(
     };
 }
 
+fn slice2dRowView(t: qs.Tensor, row0: u32, n_rows: u32) LoadModelError!qs.Tensor {
+    if (t.ndim != 2 or n_rows == 0 or t.shape[0] <= 0 or t.shape[1] <= 0) return error.InvalidDimensions;
+    const total_rows: u32 = @intCast(t.shape[0]);
+    const end_row = std.math.add(u32, row0, n_rows) catch return error.InvalidDimensions;
+    if (end_row > total_rows) return error.InvalidDimensions;
+    const cols: usize = @intCast(t.shape[1]);
+    const elem_b: usize = t.dtype.byteSize();
+    const row_b = std.math.mul(usize, cols, elem_b) catch return error.InvalidDimensions;
+    const off_b = std.math.mul(usize, row0, row_b) catch return error.InvalidDimensions;
+    const is_virtual = (t.mtlBuf() == null and t.hostPtr() == null);
+    const new_off: usize = if (is_virtual) 0 else (std.math.add(usize, t.byteOffset(), off_b) catch return error.InvalidDimensions);
+    if ((off_b % 16) != 0 or (new_off % 16) != 0) return error.InvalidDimensions;
+    const new_host: ?[*]u8 = if (t.hostPtr()) |p| p + off_b else null;
+    var out = qs.Tensor.initContiguous(t.mtlBuf(), new_off, new_host, &.{ @intCast(n_rows), t.shape[1] }, t.dtype) catch return error.InvalidDimensions;
+    out.owner = t.owner;
+    return out;
+}
+
+/// Extracts output rows `[row0 .. row0 + n_rows)` of a `LinearTensor`:
+/// - `.bf16`, `.q4_g64`, `.affine`: 100% zero-copy row views (0 extra bytes).
+/// - `.hint8`: zero-copy `w_q` row view + contiguous `[K/256, n_rows]` `w_s` slice (4 KiB for `128x2048`).
+pub fn sliceLinearRows(
+    sink: *WeightSink,
+    lin: LinearTensor,
+    row0: u32,
+    n_rows: u32,
+    bytes: *u64,
+) LoadModelError!LinearTensor {
+    return switch (lin) {
+        .bf16 => |w| .{ .bf16 = try slice2dRowView(w, row0, n_rows) },
+        .q4_g64 => |q4| .{ .q4_g64 = .{
+            .w_q = try slice2dRowView(q4.w_q, row0, n_rows),
+            .scales = try slice2dRowView(q4.scales, row0, n_rows),
+            .biases = try slice2dRowView(q4.biases, row0, n_rows),
+        } },
+        .affine => |af| .{ .affine = .{
+            .w_q = try slice2dRowView(af.w_q, row0, n_rows),
+            .scales = try slice2dRowView(af.scales, row0, n_rows),
+            .biases = try slice2dRowView(af.biases, row0, n_rows),
+            .bits = af.bits,
+            .group_size = af.group_size,
+        } },
+        .hint8 => |h8| blk: {
+            const w_q_sl = try slice2dRowView(h8.w_q, row0, n_rows);
+            if (h8.w_s.ndim != 2 or h8.w_s.dtype != .float32 or h8.w_s.shape[0] <= 0 or h8.w_s.shape[1] != h8.w_q.shape[0]) {
+                return error.InvalidDimensions;
+            }
+            const n_blks: usize = @intCast(h8.w_s.shape[0]);
+            const total_n: usize = @intCast(h8.w_s.shape[1]);
+            const w_s_sl = try sink.allocTensor(&.{ @intCast(n_blks), @intCast(n_rows) }, .float32);
+            bytes.* += w_s_sl.nbytes();
+            if (!sink.isPlan()) {
+                const src = h8.w_s.hostSlice(f32) orelse return error.InvalidDimensions;
+                const dst = w_s_sl.hostSlice(f32) orelse return error.InvalidDimensions;
+                for (0..n_blks) |bi| {
+                    @memcpy(
+                        dst[bi * n_rows .. (bi + 1) * n_rows],
+                        src[bi * total_n + row0 .. bi * total_n + row0 + n_rows],
+                    );
+                }
+            }
+            break :blk .{ .hint8 = .{ .w_q = w_q_sl, .w_s = w_s_sl } };
+        },
+    };
+}
+
 fn loadMtpBlock(
     allocator: Allocator,
     sink: *WeightSink,
@@ -2788,6 +2857,18 @@ fn loadMtpBlock(
     const layer_base = std.fmt.bufPrint(&lb, "{s}.layers.0", .{pfx}) catch return error.MissingRequiredWeight;
     const hc_attn = try loadHcBlock(sink, idx, std.fmt.bufPrint(&hb, "{s}.attn_hyper_connection", .{layer_base}) catch return error.MissingRequiredWeight, true, resolved_cfg, active_route, quant_map, count, bytes);
     const self_attn = try loadFullAttnBlock(sink, idx, layer_base, delta, active_route, quant_map, resolved_cfg.affine, pending_q4, count, bytes);
+    const qsa_nh: u32 = @max(cfg.qsa.n_heads, 1);
+    const qsa_hd: u32 = @max(cfg.qsa.head_dim, 128);
+    const idx_qk_rows: u32 = switch (self_attn.idx_qk) {
+        .bf16 => |w| @intCast(w.shape[0]),
+        .hint8 => |h8| @intCast(h8.w_q.shape[0]),
+        .q4_g64 => |q4| @intCast(q4.w_q.shape[0]),
+        .affine => |af| @intCast(af.w_q.shape[0]),
+    };
+    const idx_k: ?LinearTensor = if (idx_qk_rows == (qsa_nh + 1) * qsa_hd)
+        try sliceLinearRows(sink, self_attn.idx_qk, qsa_nh * qsa_hd, qsa_hd, bytes)
+    else
+        null;
     const hc_mlp = try loadHcBlock(sink, idx, std.fmt.bufPrint(&hb, "{s}.mlp_hyper_connection", .{layer_base}) catch return error.MissingRequiredWeight, true, resolved_cfg, active_route, quant_map, count, bytes);
     const moe = try loadMoeBlock(allocator, sink, idx, layer_base, cfg, resolved_cfg, active_route, .bf16, quant_map, pending_q4, count, bytes);
     const mixer = try loadHcBlock(sink, idx, std.fmt.bufPrint(&hb, "{s}.hyper_connection_mixer", .{pfx}) catch return error.MissingRequiredWeight, false, resolved_cfg, active_route, quant_map, count, bytes);
@@ -2801,6 +2882,7 @@ fn loadMtpBlock(
         .fc_hid_flat = fc_hid_flat,
         .hc_attn = hc_attn,
         .self_attn = self_attn,
+        .idx_k = idx_k,
         .hc_mlp = hc_mlp,
         .moe = moe,
         .mixer = mixer,
@@ -2969,6 +3051,7 @@ fn linearSites(comptime Block: type) []const LinearSite {
         MtpTensorBlock => &.{
             .{ .field = "fc_emb", .suffix = ".fc_embedding" },
             .{ .field = "fc_hid", .suffix = ".fc_hidden", .use = .per_stream },
+            .{ .field = "idx_k", .suffix = ".layers.0.self_attn.indexer.index_k_proj" },
         },
         LoadedQwen4Weights => &.{
             .{ .field = "lm_head", .suffix = "lm_head" },
@@ -3821,4 +3904,52 @@ test "model_weights: probes all 3 Qwen4 SafeTensors prefix conventions" {
     _ = &loadModelWeights;
     _ = &maybeOverridePleHash;
     try std.testing.expect(@sizeOf(LoadedQwen4Weights) > 0);
+}
+
+test "model_weights: sliceLinearRows extracts zero-copy idx_k rows across bf16/affine/q4_g64/hint8 (#67 item 4)" {
+    const testing = std.testing;
+    var sink = WeightSink.forPlan(null);
+    var bytes: u64 = 0;
+
+    // 1. BF16 [640, 2048] -> [128, 2048] zero-copy at row 512 (0 extra bytes).
+    const bf_base: ?*anyopaque = @ptrFromInt(0x100000);
+    const bf_t = try qs.Tensor.initContiguous(bf_base, 0, null, &.{ 640, 2048 }, .bfloat16);
+    const bf_k = try sliceLinearRows(&sink, .{ .bf16 = bf_t }, 512, 128, &bytes);
+    try testing.expectEqual(@as(u64, 0), bytes);
+    try testing.expectEqual(bf_base, bf_k.bf16.mtlBuf());
+    try testing.expectEqual(@as(usize, 512 * 2048 * 2), bf_k.bf16.byteOffset());
+    try testing.expectEqualSlices(i32, &.{ 128, 2048 }, bf_k.bf16.shape[0..2]);
+
+    // 2. Affine Q8-G64 [640, 512] u32 + [640, 32] bf16 -> [128, ...] zero-copy (0 extra bytes).
+    const af_w = try qs.Tensor.initContiguous(bf_base, 0, null, &.{ 640, 512 }, .uint32);
+    const af_s = try qs.Tensor.initContiguous(bf_base, 0x200000, null, &.{ 640, 32 }, .bfloat16);
+    const af_b = try qs.Tensor.initContiguous(bf_base, 0x300000, null, &.{ 640, 32 }, .bfloat16);
+    const af_k = try sliceLinearRows(&sink, .{ .affine = .{ .w_q = af_w, .scales = af_s, .biases = af_b, .bits = 8, .group_size = 64 } }, 512, 128, &bytes);
+    try testing.expectEqual(@as(u64, 0), bytes);
+    try testing.expectEqual(@as(usize, 512 * 512 * 4), af_k.affine.w_q.byteOffset());
+    try testing.expectEqual(@as(usize, 0x200000 + 512 * 32 * 2), af_k.affine.scales.byteOffset());
+    try testing.expectEqual(@as(usize, 0x300000 + 512 * 32 * 2), af_k.affine.biases.byteOffset());
+    try testing.expectEqual(@as(u8, 8), af_k.affine.bits);
+    try testing.expectEqual(@as(u16, 64), af_k.affine.group_size);
+    try testing.expectEqualSlices(i32, &.{ 128, 512 }, af_k.affine.w_q.shape[0..2]);
+
+    // 3. Q4-G64 [640, 256] u32 + [640, 32] bf16 -> [128, ...] zero-copy (0 extra bytes).
+    const q4_w = try qs.Tensor.initContiguous(bf_base, 0, null, &.{ 640, 256 }, .uint32);
+    const q4_k = try sliceLinearRows(&sink, .{ .q4_g64 = .{ .w_q = q4_w, .scales = af_s, .biases = af_b } }, 512, 128, &bytes);
+    try testing.expectEqual(@as(u64, 0), bytes);
+    try testing.expectEqual(@as(usize, 512 * 256 * 4), q4_k.q4_g64.w_q.byteOffset());
+    try testing.expectEqualSlices(i32, &.{ 128, 256 }, q4_k.q4_g64.w_q.shape[0..2]);
+
+    // 4. HINT8 [640, 2048] i8 + [8, 640] f32 -> zero-copy w_q + 4 KiB [8, 128] f32 w_s copy.
+    const h8_w = try qs.Tensor.initContiguous(bf_base, 0, null, &.{ 640, 2048 }, .int8);
+    const h8_s = try qs.Tensor.initContiguous(bf_base, 0x400000, null, &.{ 8, 640 }, .float32);
+    const h8_k = try sliceLinearRows(&sink, .{ .hint8 = .{ .w_q = h8_w, .w_s = h8_s } }, 512, 128, &bytes);
+    try testing.expectEqual(@as(u64, 8 * 128 * 4), bytes);
+    try testing.expectEqual(@as(usize, 512 * 2048), h8_k.hint8.w_q.byteOffset());
+    try testing.expectEqualSlices(i32, &.{ 128, 2048 }, h8_k.hint8.w_q.shape[0..2]);
+    try testing.expectEqualSlices(i32, &.{ 8, 128 }, h8_k.hint8.w_s.shape[0..2]);
+
+    // 5. Out-of-bounds row slice fails closed.
+    try testing.expectError(error.InvalidDimensions, sliceLinearRows(&sink, .{ .bf16 = bf_t }, 513, 128, &bytes));
+    try testing.expectError(error.InvalidDimensions, sliceLinearRows(&sink, .{ .bf16 = bf_t }, 512, 0, &bytes));
 }
