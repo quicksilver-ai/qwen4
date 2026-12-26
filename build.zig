@@ -572,8 +572,8 @@ pub fn build(b: *std.Build) void {
     });
     const run_step_row_invariance = b.addRunArtifact(step_row_invariance_test);
     run_step_row_invariance.setCwd(b.path("."));
-    b.step("gpu-step-row-invariance", "The logits of a verify step against plain decode of the same tokens").dependOn(&run_step_row_invariance.step);
-    b.step("gpu-step-row-invariance-compile", "Build gpu-step-row-invariance without running it").dependOn(&b.addInstallArtifact(step_row_invariance_test, .{}).step);
+    b.step("gpu-step-row-invariance-parity", "The logits of a verify step against plain decode of the same tokens").dependOn(&run_step_row_invariance.step);
+    b.step("gpu-step-row-invariance-compile", "Build gpu-step-row-invariance-parity without running it").dependOn(&b.addInstallArtifact(step_row_invariance_test, .{}).step);
 
     // Issue #51: Q2 LM-head x_rot_f16/Pass-1 check + encodeMoeM1 generic .hint8 and .bf16 branches.
     const issue51_coverage_test = b.addTest(.{
