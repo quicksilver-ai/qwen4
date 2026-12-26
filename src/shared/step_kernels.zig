@@ -38,11 +38,13 @@ pub const Ple = enum {
 
 /// Up to 2051 tokens.
 pub const DenseAttention = enum {
+    /// History and new tokens in one KV buffer. oQ4e runs its check steps in a line on it too.
     sdpa,
-    sdpa_masked,
+    /// The same sums per row, new tokens in their own KV buffer; a row sees only its own path.
+    sdpa_tree,
 
-    pub fn equalsDecode(self: DenseAttention) bool {
-        return self != .sdpa_masked;
+    pub fn equalsDecode(_: DenseAttention) bool {
+        return true;
     }
 };
 
@@ -88,7 +90,7 @@ pub fn choose(pack: Pack, shape: Shape, rows: u32) ?Kernels {
     return .{
         .experts = experts(pack, rows) orelse return null,
         .ple = if (shape == .tree) .tree_conv else .dilated_conv,
-        .dense = if (shape == .tree) .sdpa_masked else .sdpa,
+        .dense = if (shape == .decode or pack == .oq4e) .sdpa else .sdpa_tree,
         .sparse = if (shape == .decode) .decode_parts else if (pack == .oq4e) null else .decode_parts_tree,
     };
 }
@@ -105,7 +107,7 @@ test "step_kernels: plain decode keeps the rule, and the open defects of #84 are
             try std.testing.expectEqual(pack == .oq4e, line.sparse == null);
             const tree = choose(pack, .tree, rows);
             try std.testing.expectEqual(pack == .oq4e, tree == null);
-            if (tree) |t| try std.testing.expect(!t.ple.equalsDecode() and !t.dense.equalsDecode());
+            if (tree) |t| try std.testing.expect(!t.ple.equalsDecode() and t.dense.equalsDecode());
         }
     }
 }

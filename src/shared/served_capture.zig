@@ -1402,10 +1402,9 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 };
             }
 
-            // Capture branching-tree verify across ALL widths `W = 3..8`, BOTH dense (`kl_rem == 0`
-            // via `kv_pos = 32 - W` -> `total_kv = 32` AND `kl_rem != 0` via `kv_pos = 16` ->
-            // `total_kv = 16 + W` so `mlx_sdpa_stock.dispatchFull` captures BOTH `fc[201]`
-            // variants) AND sparse QSA (`kv_pos = 2060, 2062, 2063` hitting `n_new = 0, 1, 2`),
+            // Capture branching-tree verify across ALL widths `W = 3..8`, BOTH dense
+            // (`encodeDenseSdpaTreeD256`, one kernel for every width and position)
+            // AND sparse QSA (`kv_pos = 2060, 2062, 2063` hitting `n_new = 0, 1, 2`),
             // PLUS both `ple_conv_valid = false` (`has_prev = false`) and `true` (`has_prev = true`)
             // so `encodeVerify1DispTree` (TL=3..8), `encodeDecodePartsTree(tree_mode=true)` (W=3..8),
             // `encodeScoreDecodeExtra` (`n_new=0,1,2`), and `encodePleTreeConvAdd` are all AOT-captured.
@@ -1428,8 +1427,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 const btree = try spec_tree.SpecTree.fromNodes(tok_buf[0..bpars.len], bpars);
                 std.debug.assert(!btree.isLinearChain());
                 const bt_regimes = [_]struct { kv: u32, ple_valid: bool }{
-                    .{ .kv = 32 - bw, .ple_valid = false }, // dense kl_rem == 0 (`total_kv == 32`), PLE `has_prev = false`
-                    .{ .kv = 16, .ple_valid = true }, // dense kl_rem != 0 (`total_kv == 16 + W`), PLE `has_prev = true`
+                    .{ .kv = 32 - bw, .ple_valid = false }, // dense, PLE `has_prev = false`
+                    .{ .kv = 16, .ple_valid = true }, // dense, PLE `has_prev = true`
                     .{ .kv = 2060, .ple_valid = true }, // sparse QSA (`tail_len=0`, hits `n_new=0` for W=3..4 and `n_new=1` for W=5..8)
                     .{ .kv = 2062, .ple_valid = true }, // sparse QSA (`tail_len=2`, hits `n_new=1` for W=3..6 and `n_new=2` for W=7..8)
                     .{ .kv = 2063, .ple_valid = true }, // sparse QSA (`tail_len=3`, hits `n_new=1` for W=3..5 and `n_new=2` for W=6..8)
@@ -2860,4 +2859,16 @@ test "served_capture: captures #84 LM-head f32->bf16 cast and omits unused BF16 
         try std.testing.expect(!std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_q2_top32_rerank_blk_nolse_k16_bf16"));
     }
     try std.testing.expect(has_cast_f32_bf16);
+}
+
+test "served_capture: captures #84 dense tree SDPA kernel" {
+    if (comptime builtin.os.tag != .macos) return;
+    const alloc = std.testing.allocator;
+    var captured = try collectServedKernels(alloc);
+    defer freeCaptured(alloc, &captured);
+    var has_dense_tree = false;
+    for (captured.items) |it| {
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__qwen4_dense_sdpa_tree_d256_bf16")) has_dense_tree = true;
+    }
+    try std.testing.expect(has_dense_tree);
 }
