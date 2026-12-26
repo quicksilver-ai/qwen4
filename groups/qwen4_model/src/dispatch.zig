@@ -16,6 +16,9 @@ const kernel_hook = @import("kernel_hook.zig");
 
 const op_contract = qs.op_contract;
 
+// Temporary unvalidated-dispatch exemption tracked by https://github.com/quicksilver-ai/qwen4/issues/90.
+// All 31 dispatches in this file predate op_contract.validate and construct DispatchTicket directly
+// here; #90 replaces bundleTicket with per-kernel contracts + val.ticket() and deletes this helper.
 fn bundleTicket(comptime fn_name_z: [:0]const u8) op_contract.DispatchTicket {
     const ids = comptime [_]u64{op_contract.pipelineKernelId(fn_name_z)};
     return .{ .dispatch_ticket_kernels = &ids };
