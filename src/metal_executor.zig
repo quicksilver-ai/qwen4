@@ -542,7 +542,7 @@ fn writeTouchArenaPages(
 /// Faults every 16 KiB physical page covered by `t` via 1-word-per-page GPU writes
 /// (`qwen4_gpu_write_touch_pages_u32`, 4,096x less write traffic than full zero-fill, `qwen4#72`).
 /// Tiny tensors (`< 16 KiB`, e.g. 1 KiB `qsa_k_raw_tail`) still run `fillTensorZeroU32`.
-fn writeTouchTensorPages(
+pub fn writeTouchTensorPages(
     dev: qs.Device,
     pcache: *qs.PipelineCache,
     enc: *qs.Encoder,

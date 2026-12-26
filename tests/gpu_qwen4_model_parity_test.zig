@@ -12660,6 +12660,47 @@ test "gpu parity: #72 encodeGpuWriteTouchPages touches 1 word per 16 KiB page wi
     std.debug.print("[qwen4 #72 GpuWriteTouchPages] PASS: {d} 16KiB pages write-touched at stride 4096 u32, interior untouched\n", .{num_pages});
 }
 
+test "gpu parity: #72 writeTouchTensorPages unaligned non-page-multiple view touches only view head + aligned page heads" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const total_words: usize = 6 * 4096; // 6 x 16 KiB pages (98,304 bytes)
+    var arena = try ctx.createArena(total_words * 4 + 65536);
+    defer arena.deinit();
+
+    const backing = try arena.allocTensor(&.{@intCast(total_words)}, .uint32);
+    try std.testing.expectEqual(@as(u64, 0), backing.byteOffset());
+    const words = backing.hostSlice(u32).?;
+    const SENTINEL: u32 = 0xDEAD_BEEF;
+    @memset(words, SENTINEL);
+
+    // Start at a 256-byte-aligned, non-16KiB-aligned offset (word 64) with a non-page-multiple
+    // length spanning partial page 0, full pages 1 & 2, and partial page 3:
+    //   byte range [256 .. 50432), words [64 .. 12608).
+    // Expected zeroed words: view head (64) and aligned 16 KiB page heads inside view (4096, 8192, 12288).
+    const view_start_bytes: usize = 256;
+    const view_len_bytes: usize = 3 * 16384 + 1024;
+    const view_start_word: usize = view_start_bytes / 4;
+    const view_len_words: usize = view_len_bytes / 4;
+    const adv = try backing.advanceBytes(view_start_bytes);
+    var view = try qs.Tensor.initContiguous(adv.mtlBuf(), adv.byteOffset(), adv.hostPtr(), &.{@intCast(view_len_words)}, .uint32);
+    view.owner = backing.owner;
+
+    var cb = try ctx.beginCommandBuffer(false);
+    var enc = try cb.beginComputeConcurrent();
+    try qwen4.metal_executor.writeTouchTensorPages(ctx.dev, &ctx.pipelines, &enc, view);
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    for (0..total_words) |i| {
+        const expect_zero = (i == view_start_word) or (i == 4096) or (i == 8192) or (i == 12288);
+        const want: u32 = if (expect_zero) 0 else SENTINEL;
+        try std.testing.expectEqual(want, words[i]);
+    }
+    std.debug.print("[qwen4 #72 writeTouchTensorPages] PASS: unaligned 256B view touched exact 4 words (64, 4096, 8192, 12288), all other {d} words untouched\n", .{total_words - 4});
+}
+
 test "qwen4 #18 GPU parity: TopKFiniteF32 k=1 (V=248320 ties, suppress, suppressed-NaN/Inf) & plain greedy E2E vs logprobs CPU path" {
     const alloc = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
