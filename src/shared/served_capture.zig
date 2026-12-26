@@ -714,6 +714,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         const q2_wb2 = try q2_arena.allocTensor(&.{ @intCast(q2_vocab), @intCast(q2_k / 64) }, .float16);
         const q2_mask = try q2_arena.allocTensor(&.{1}, .uint8);
         const q2_x_bf16 = try q2_arena.allocTensor(&.{ 8, @intCast(q2_k) }, .bfloat16);
+        const q2_x_bf16_rot = try q2_arena.allocTensor(&.{ 8, @intCast(q2_k) }, .bfloat16);
         const q2_x_f16 = try q2_arena.allocTensor(&.{ 8, @intCast(q2_k) }, .float16);
         const q2_max_tgs: i32 = @intCast(turbonax_nax_int8.q2_lm_head.numTgsForNaxSmallM(q2_vocab));
         const q2_ov = try q2_arena.allocTensor(&.{ 8, q2_max_tgs, 4 }, .float32);
@@ -762,33 +763,38 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         for ([_]i32{ 1, 2, 3, 4, 8 }) |cm| {
             var xv = try qs.Tensor.initContiguous(q2_x_bf16.mtlBuf(), q2_x_bf16.byteOffset(), q2_x_bf16.hostPtr(), &.{ cm, @intCast(q2_k) }, .bfloat16);
             xv.owner = q2_x_bf16.owner;
+            var xbf = try qs.Tensor.initContiguous(q2_x_bf16_rot.mtlBuf(), q2_x_bf16_rot.byteOffset(), q2_x_bf16_rot.hostPtr(), &.{ cm, @intCast(q2_k) }, .bfloat16);
+            xbf.owner = q2_x_bf16_rot.owner;
             var xf = try qs.Tensor.initContiguous(q2_x_f16.mtlBuf(), q2_x_f16.byteOffset(), q2_x_f16.hostPtr(), &.{ cm, @intCast(q2_k) }, .float16);
             xf.owner = q2_x_f16.owner;
             var idv = try qs.Tensor.initContiguous(q2_ids.mtlBuf(), q2_ids.byteOffset(), q2_ids.hostPtr(), &.{cm}, .int32);
             idv.owner = q2_ids.owner;
             for ([_]bool{ true, false }) |use_k32| {
-                try forward_dataflow.encodeQ2LmHeadGreedyArgmaxWithK(
-                    ctx.dev,
-                    &ctx.pipelines,
-                    &q2_enc,
-                    xv,
-                    .{ .w_q = q2_wq, .w_s = q2_ws },
-                    lm_q2,
-                    idv,
-                    q2_nf,
-                    .{
-                        .x_rot_f16 = xf,
-                        .out_v = q2_ov,
-                        .out_i = q2_oi,
-                        .out_max = q2_omax,
-                        .out_sum = q2_osum,
-                        .top_lps = q2_tlps,
-                        .part_val = q2_pv,
-                        .part_idx = q2_pi,
-                    },
-                    use_k32,
-                );
-                q2_enc.memoryBarrierBuffers();
+                for ([_]?qs.Tensor{ null, xbf }) |rot_bf16_opt| {
+                    try forward_dataflow.encodeQ2LmHeadGreedyArgmaxWithK(
+                        ctx.dev,
+                        &ctx.pipelines,
+                        &q2_enc,
+                        xv,
+                        .{ .w_q = q2_wq, .w_s = q2_ws },
+                        lm_q2,
+                        idv,
+                        q2_nf,
+                        .{
+                            .x_rot_f16 = xf,
+                            .x_rot_bf16 = rot_bf16_opt,
+                            .out_v = q2_ov,
+                            .out_i = q2_oi,
+                            .out_max = q2_omax,
+                            .out_sum = q2_osum,
+                            .top_lps = q2_tlps,
+                            .part_val = q2_pv,
+                            .part_idx = q2_pi,
+                        },
+                        use_k32,
+                    );
+                    q2_enc.memoryBarrierBuffers();
+                }
             }
         }
         q2_enc.end();
@@ -931,6 +937,10 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         const emb_ids = try pf_arena.allocTensor(&.{3}, .int32);
         const emb_out = try pf_arena.allocTensor(&.{ 3, 4, 2048 }, .bfloat16);
         try qs.ops.embedTakeTile(ctx.dev, &ctx.pipelines, &enc, emb_tbl, emb_ids, emb_out, 4);
+        // Capture `cast(f32 -> bf16)` used by `encodeHint8LmHeadDirectF32Rounded` (`#84`).
+        const cast_f32 = try pf_arena.allocTensor(&.{ 1, 256 }, .float32);
+        const cast_bf16 = try pf_arena.allocTensor(&.{ 1, 256 }, .bfloat16);
+        try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, cast_f32, cast_bf16);
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -2785,5 +2795,30 @@ test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under
                 &tel_neg,
             ),
         );
+    }
+}
+
+test "served_capture: captures #84 LM-head BF16 rerank and f32->bf16 cast kernels" {
+    if (comptime builtin.os.tag != .macos) return;
+    const alloc = std.testing.allocator;
+    var captured = try collectServedKernels(alloc);
+    defer freeCaptured(alloc, &captured);
+    const expected = [_][]const u8{
+        "qs_fus__nax_int8_q2_top32_rerank_blk_lse_bf16",
+        "qs_fus__nax_int8_q2_top32_rerank_blk_nolse_k16_bf16",
+        "qs_cast_f32_to_bf16",
+    };
+    for (expected) |want| {
+        var found = false;
+        for (captured.items) |it| {
+            if (std.mem.eql(u8, it.fn_name, want)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            std.debug.print("served_capture: missing expected #84 LM-head kernel {s}\n", .{want});
+        }
+        try std.testing.expect(found);
     }
 }
