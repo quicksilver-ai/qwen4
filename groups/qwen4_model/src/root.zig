@@ -8,6 +8,7 @@ const std = @import("std");
 const fusion = @import("quickgroup_fusion");
 
 pub const graphs = @import("graphs.zig");
+pub const contracts = @import("contracts.zig");
 pub const dispatch = @import("dispatch.zig");
 pub const kernel_hook = @import("kernel_hook.zig");
 pub const fusion_generated = @import("qwen4_fusion_generated");
@@ -70,6 +71,7 @@ test "qwen4_model: all 41 composable graphs validate comptime and emit Metal 4.0
 }
 
 test {
+    _ = contracts;
     _ = dispatch;
     _ = kernel_hook;
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The only file in `src/` that opens a GPU device (#107). `tests/host_no_device_test.zig` refuses
-//! device opens anywhere else outside `tests/gpu_*.zig`.
+//! The only file in `src/` that opens a GPU device (#107). On macOS, `tests/support/no_gpu_device.c`
+//! stops every host test that opens a Metal device in another way.
 //!
 //! `zig build test` sets `QWEN4_HOST_TEST` for its runs, so host tests can run beside GPU work. The
 //! engine then behaves as on a machine without a usable GPU: `load_bytes` plans without a device
