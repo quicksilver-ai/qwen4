@@ -4392,7 +4392,7 @@ fn buildSyntheticDispatchFixture(
             .weights_id = 0x1000,
             .weights_cap = self.weights_cap,
             .state_id = 0x2000,
-            .state_cap = self.mp.per_slot_total_bytes * self.slots.len,
+            .state_cap = self.mp.stateArenaBytes(@intCast(self.slots.len)),
             .scratch_id = 0x3000,
             .scratch_cap = self.mp.scratch_bytes,
         };

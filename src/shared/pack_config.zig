@@ -1510,9 +1510,9 @@ fn buildBaselineQwen4Gguf(allocator: Allocator, skip_key: ?[]const u8) ![]u8 {
 }
 
 fn writeSparseGguf(dir: std.Io.Dir, sub_path: []const u8, bytes: []const u8) !void {
-    try dir.writeFile(std.testing.io, .{ .sub_path = sub_path, .data = bytes });
-    var file = try dir.openFile(std.testing.io, sub_path, .{ .mode = .read_write });
+    var file = try dir.createFile(std.testing.io, sub_path, .{});
     defer file.close(std.testing.io);
+    try file.writeStreamingAll(std.testing.io, bytes);
     try file.setLength(std.testing.io, @max(@as(u64, bytes.len), 512 * 1024 * 1024));
 }
 
