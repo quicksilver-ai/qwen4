@@ -82,7 +82,7 @@ pub const ValidationError = error{
     BiasShapeMismatch,
     BiasDtypeMismatch,
     RouterLogitsMustBeF32,
-    PleTableExceedsU32IndexLimit,
+    PleTableExceedsPageIndexLimit,
     PleTablePageAlignment,
 };
 
@@ -328,12 +328,34 @@ pub fn validateRouterF32(
     return layout;
 }
 
-/// Validates zero-copy `uint64 [pages, 512]` PLE table view (each page = 4096 B,
-/// total u64 elements <= `maxInt(u32)` = 32 GiB).
+/// Single-owner geometry and index limit for wrapped `uint64 [pages, 512]` PLE n-gram tables
+/// (`4096 B/page = 512 u64s/page`, `#127`).
+pub const PLE_WRAP_PAGE_BYTES: u64 = 4096;
+pub const PLE_WRAP_ROW_ELEMS: u64 = PLE_WRAP_PAGE_BYTES / @sizeOf(u64); // 512
+
+/// Maximum wrapped PLE page count, protecting `qs.Tensor.shape[0]: i32` (`2,147,483,647` pages
+/// = `8,796,093,018,112` bytes = `8 TiB - 4 KiB`, `1,099,511,627,264` `u64` elements).
+/// Every GPU kernel and host consumer of `ple_table` indexes in 64 bits:
+///   - `PleGatherCore` (`ple_gather.qkh.hpp`) computes `row_id` and `row_off = row_id * row_bytes` in `ulong`;
+///   - `PLE_GATHER_HOST_CONTRACT` / `PLE_GATHER_DEVICE_CONTRACT` use `IndexRule.Width.i64` (`maxInt(i64)`);
+///   - `GpuPrefaultPagesCore` (`gpu_prefault_pages.qkh.hpp`) indexes `size_t` pages (`indexI64`, `shape[0]: i32` up to 32 TiB);
+///   - `metal_weights`, `model_weights.requirePleHashInTable`, `checkpoint_loader`, `pack_fs`, and `verifyPleParamsMatch` use `u64`/`i64`/`usize`.
+pub const MAX_PLE_WRAP_PAGES: u64 = std.math.maxInt(i32);
+pub const MAX_PLE_WRAP_BYTES: u64 = MAX_PLE_WRAP_PAGES * PLE_WRAP_PAGE_BYTES;
+
+/// Computes the `uint64 [pages, 512]` (`4096 B/page`) page count for `raw_len` bytes, rounding up
+/// to whole pages. Fails closed on `raw_len == 0` or `pages > MAX_PLE_WRAP_PAGES` (`qs.Tensor.shape[0]: i32`).
+pub fn pleWrapPagesCeil(raw_len: u64) ValidationError!i32 {
+    if (raw_len == 0) return error.InvalidDimensions;
+    const pages_u64 = (raw_len - 1) / PLE_WRAP_PAGE_BYTES + 1;
+    if (pages_u64 > MAX_PLE_WRAP_PAGES) return error.PleTableExceedsPageIndexLimit;
+    return @intCast(pages_u64);
+}
+
+/// Validates an exact page-aligned (`4096 B`) zero-copy `uint64 [pages, 512]` PLE table byte length
+/// against the single-owner `MAX_PLE_WRAP_PAGES` (`qs.Tensor.shape[0]: i32`) limit.
 pub fn validatePleTableWrap(byte_len: u64) ValidationError!u64 {
-    if (byte_len == 0 or (byte_len % 4096) != 0) return error.PleTablePageAlignment;
-    const pages = byte_len / 4096;
-    const total_u64_elems = pages * 512;
-    if (total_u64_elems > std.math.maxInt(u32)) return error.PleTableExceedsU32IndexLimit;
-    return pages;
+    if (byte_len == 0 or (byte_len % PLE_WRAP_PAGE_BYTES) != 0) return error.PleTablePageAlignment;
+    const pages = try pleWrapPagesCeil(byte_len);
+    return @intCast(pages);
 }

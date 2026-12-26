@@ -358,25 +358,8 @@ pub const LoadModelError = mw.LoadTensorError || wval.ValidationError || config.
     OutOfMemory,
 };
 
-/// Caller-owned stack buffer for load/plan refusal diagnostics (`#40`).
-/// Each load or plan call owns its own `Refusal` on the stack — zero thread-local or shared state.
-pub const Refusal = struct {
-    buf: [320]u8 = undefined,
-    len: usize = 0,
-
-    pub fn slice(self: *const Refusal) []const u8 {
-        return self.buf[0..self.len];
-    }
-
-    pub fn setFmt(self: *Refusal, comptime fmt: []const u8, args: anytype) void {
-        const text = std.fmt.bufPrint(&self.buf, fmt, args) catch &self.buf;
-        self.len = text.len;
-    }
-
-    pub fn setOpt(opt: ?*Refusal, comptime fmt: []const u8, args: anytype) void {
-        if (opt) |r| r.setFmt(fmt, args);
-    }
-};
+/// Caller-owned stack buffer for load/plan refusal diagnostics (`#40`, `#127`), shared with `metal_weights`.
+pub const Refusal = mw.Refusal;
 
 /// Options resolved once in `planOpen` and passed identically to plan and load (P21, P22).
 pub const LoadOptions = struct {
@@ -856,9 +839,9 @@ pub const WeightSink = struct {
 
     pub fn loadWrappedPleTableAny(self: *WeightSink, idx: *const ckpt.CheckpointIndex, layer_base: []const u8) mw.LoadTensorError!?mw.WrappedPleResult {
         switch (self.mode) {
-            .load => |l| return mw.loadWrappedPleTableAnyCached(l.arena, idx, l.shards, layer_base),
+            .load => |l| return mw.loadWrappedPleTableAnyCachedWithRefusal(l.arena, idx, l.shards, layer_base, self.refusal),
             .plan => |*p| {
-                const res = try mw.planWrappedPleTableAny(idx, layer_base) orelse return null;
+                const res = try mw.planWrappedPleTableAnyWithRefusal(idx, layer_base, self.refusal) orelse return null;
                 const start = std.mem.alignForward(u64, p.offset, qs.arena.ARENA_ALIGN);
                 p.offset = start + res.table.nbytes();
                 p.tensor_count += 1;
