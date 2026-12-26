@@ -930,6 +930,15 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         const ple_ids = try pf_arena.allocTensor(&.{ 1, 3 }, .int32);
         const ple_prev = try pf_arena.allocTensor(&.{ 1, 2 }, .uint32);
         const ple_p81 = try pf_arena.allocTensor(&.{81}, .int64);
+        const ple_ps = ple_p81.hostSlice(i64).?;
+        @memset(ple_ps, 0);
+        ple_ps[0] = 3;
+        ple_ps[1] = 8;
+        ple_ps[2] = 4;
+        ple_ps[3] = 3;
+        ple_ps[5] = 128;
+        ple_ps[6] = 256;
+        ple_ps[80] = 3;
         const ple_out = try pf_arena.allocTensor(&.{ 3, 8, 128 }, .bfloat16);
         for ([_]qwen4_model.dispatch.PleRowFormat{ .bf16, .hint4l_g16, .hint4xl_g16_m8, .q4_g32 }) |pfmt| {
             _ = try qwen4_model.dispatch.encodePleGatherDevice(ctx.dev, &ctx.pipelines, &enc, .{
@@ -938,7 +947,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 .prev_hist = ple_prev,
                 .params_i64 = ple_p81,
                 .out = ple_out,
-            }, .{ .total_tokens = 3, .n_heads = 8, .format = pfmt });
+            }, .{ .total_tokens = 3, .n_heads = 8, .dim = 128, .ngram_sz = 3, .w_len = 3, .format = pfmt });
         }
         const emb_tbl = try pf_arena.allocTensor(&.{ 16, 2048 }, .bfloat16);
         const emb_ids = try pf_arena.allocTensor(&.{3}, .int32);
