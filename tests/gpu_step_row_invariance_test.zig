@@ -321,8 +321,10 @@ const Count = struct {
     bad: usize = 0,
     total: usize = 0,
     max_abs: f32 = 0,
+    /// One bit per compared row that differs.
+    rows: u8 = 0,
 
-    fn add(self: *Count, alone: []const u16, in_step: []const f32) !void {
+    fn add(self: *Count, row: usize, alone: []const u16, in_step: []const f32) !void {
         self.total += alone.len;
         var varied = false;
         for (alone, in_step) |a, f| {
@@ -332,6 +334,7 @@ const Count = struct {
             const b = qs.f32ToBf16(f);
             if (a == b) continue;
             self.bad += 1;
+            self.rows |= @as(u8, 1) << @intCast(row);
             self.max_abs = @max(self.max_abs, @abs(x - qs.bf16ToF32(b)));
         }
         try std.testing.expect(varied);
@@ -451,9 +454,17 @@ fn runAll(kind: Experts) !void {
                 failed = true;
                 continue;
             };
+            const first = try alloc.dupe(f32, st.logits_f32.hostSlice(f32).?[0 .. n * VOCAB]);
+            defer alloc.free(first);
+            st = work.state(&pristine, v.pos, v.ple, true);
+            _ = try fd.executeForwardStepTree(&ctx, &sc, &weights, cfg, .hint8, .tree_verify, tokens[0..n], &tree, &st, true, null, nh_opt, &tel);
+            if (!std.mem.eql(u8, std.mem.sliceAsBytes(first), std.mem.sliceAsBytes(st.logits_f32.hostSlice(f32).?[0 .. n * VOCAB]))) {
+                std.debug.print("[step row invariance] {s} {s}, linear M={d}: a second run gives other logits\n", .{ @tagName(kind), v.name, n });
+                failed = true;
+            }
             var c: Count = .{};
-            for (0..n) |i| try c.add(&alone[i], st.logits_f32.hostSlice(f32).?[i * VOCAB ..][0..VOCAB]);
-            std.debug.print("[step row invariance] {s} {s}, linear M={d}: {d} of {d} logits differ, largest {d}\n", .{ @tagName(kind), v.name, n, c.bad, c.total, c.max_abs });
+            for (0..n) |i| try c.add(i, &alone[i], first[i * VOCAB ..][0..VOCAB]);
+            std.debug.print("[step row invariance] {s} {s}, linear M={d}: {d} of {d} logits differ, largest {d}, rows {b:0>8}\n", .{ @tagName(kind), v.name, n, c.bad, c.total, c.max_abs, c.rows });
             if (c.bad > 0) failed = true;
         }
 
@@ -467,8 +478,8 @@ fn runAll(kind: Experts) !void {
         var tel: qwen4.call_telemetry.CallTelemetry = .{};
         if (fd.executeForwardStepTree(&ctx, &sc, &weights, cfg, .hint8, .tree_verify, &tokens, &tree, &st, true, null, nh_opt, &tel)) |_| {
             var c: Count = .{};
-            for (branch_path, 0..) |node, i| try c.add(&alone[i], st.logits_f32.hostSlice(f32).?[node * VOCAB ..][0..VOCAB]);
-            std.debug.print("[step row invariance] {s} {s}, branching M=8: {d} of {d} logits differ, largest {d}\n", .{ @tagName(kind), v.name, c.bad, c.total, c.max_abs });
+            for (branch_path, 0..) |node, i| try c.add(i, &alone[i], st.logits_f32.hostSlice(f32).?[node * VOCAB ..][0..VOCAB]);
+            std.debug.print("[step row invariance] {s} {s}, branching M=8: {d} of {d} logits differ, largest {d}, path rows {b:0>8}\n", .{ @tagName(kind), v.name, c.bad, c.total, c.max_abs, c.rows });
             if (c.bad > 0) failed = true;
         } else |err| {
             std.debug.print("[step row invariance] {s} {s}, branching M=8: {s}\n", .{ @tagName(kind), v.name, @errorName(err) });
