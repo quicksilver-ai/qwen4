@@ -3778,7 +3778,7 @@ fn loadModelWeightsWithSink(
             } else {
                 // `.cached` mode (#53): validate PLE table metadata fail-closed without allocating
                 // wired GPU bytes in `weights_arena`; keep tiny 2-byte `ple_scale` when present.
-                if (try mw.planWrappedPleTableAny(idx, lbase)) |res| {
+                if (try mw.planWrappedPleTableAnyWithRefusal(idx, lbase, opts.refusal)) |res| {
                     ple_has_table = true;
                     ple_table_bytes = res.table.nbytes();
                     ple_total_rows = res.total_rows;
