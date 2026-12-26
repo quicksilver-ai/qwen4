@@ -628,6 +628,26 @@ pub fn build(b: *std.Build) void {
     gpu_step.dependOn(&run_row_invariance.step);
     b.step("gpu-row-invariance", "One row alone against the same row in a verify step, per kernel family").dependOn(&run_row_invariance.step);
 
+    // The logits of a whole verify step against plain decode of the same tokens (#84).
+    const step_row_invariance_test = b.addTest(.{
+        .name = "qwen4-gpu-step-row-invariance-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_step_row_invariance_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+                .{ .name = "turbonax_quant", .module = turbonax_quant_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_step_row_invariance = b.addRunArtifact(step_row_invariance_test);
+    run_step_row_invariance.setCwd(b.path("."));
+    b.step("gpu-step-row-invariance", "The logits of a verify step against plain decode of the same tokens").dependOn(&run_step_row_invariance.step);
+    b.step("gpu-step-row-invariance-compile", "Build gpu-step-row-invariance without running it").dependOn(&b.addInstallArtifact(step_row_invariance_test, .{}).step);
+
     // Issue #51: Q2 LM-head x_rot_f16/Pass-1 check + encodeMoeM1 generic .hint8 and .bf16 branches.
     const issue51_coverage_test = b.addTest(.{
         .name = "qwen4-gpu-issue51-coverage-test",
