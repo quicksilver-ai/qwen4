@@ -237,6 +237,7 @@ pub fn build(b: *std.Build) void {
                 .imports = &.{
                     .{ .name = "quicksilver", .module = qs_mod },
                     .{ .name = "served_capture", .module = served_capture_mod },
+                    .{ .name = "quickengine_abi", .module = quickengine_abi_mod },
                 },
             }),
         });
@@ -409,6 +410,16 @@ pub fn build(b: *std.Build) void {
         .target = host_target,
         .optimize = optimize,
     });
+    const aot_abi_stub = aot_tool_stub_wf.add("abi_stub.zig",
+        \\pub const engine_abi = struct { pub const version: u32 = 2; };
+        \\pub const model_vtable = struct { pub const model_abi_version: u32 = 3; };
+        \\
+    );
+    const aot_abi_stub_mod = b.createModule(.{
+        .root_source_file = aot_abi_stub,
+        .target = host_target,
+        .optimize = optimize,
+    });
     const aot_metallib_unit_tests = b.addTest(.{
         .name = "qwen4-aot-metallib-test",
         .root_module = b.createModule(.{
@@ -418,6 +429,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "quicksilver", .module = aot_tool_stub_mod },
                 .{ .name = "served_capture", .module = aot_tool_stub_mod },
+                .{ .name = "quickengine_abi", .module = aot_abi_stub_mod },
             },
         }),
         .filters = filters,

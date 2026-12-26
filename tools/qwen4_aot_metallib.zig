@@ -16,6 +16,10 @@ const std = @import("std");
 const builtin = @import("builtin");
 const qs = @import("quicksilver");
 const served_capture = @import("served_capture");
+const quickengine_abi = @import("quickengine_abi");
+
+const compiled_engine_abi_version: u32 = quickengine_abi.engine_abi.version;
+const compiled_model_abi_version: u32 = quickengine_abi.model_vtable.model_abi_version;
 
 const CompileUnit = struct {
     source: []const u8,
@@ -196,7 +200,10 @@ fn resolveToolchainIdentity(
         defer allocator.free(res.stderr);
         if (res.term != .exited or res.term.exited != 0) {
             std.debug.print(
-                "qwen4-aot-metallib: pinned Metal toolchain verification failed ({s}):\n{s}\n",
+                "qwen4-aot-metallib: pinned Metal toolchain verification failed.\n" ++
+                    "  verify command: /bin/bash {s} --verify-only metal-toolchain\n" ++
+                    "  admitted pairs: see quicksilver/scripts/ci/pins.tsv (e.g. Metal 32023.921/32023.922 @ Xcode 27.2)\n" ++
+                    "  stderr:\n{s}\n",
                 .{ fetch_pinned_path, res.stderr },
             );
             return error.MetalToolchainUnavailable;
@@ -420,14 +427,17 @@ fn writeStub(allocator: std.mem.Allocator, io: std.Io, cwd: std.Io.Dir, out_dir:
 
     const id_path = try std.fs.path.join(allocator, &.{ out_dir, "qwen4_aot_identity.json" });
     defer allocator.free(id_path);
-    const id_stub =
-        \\{
+    const id_stub = try std.fmt.allocPrint(allocator,
+        \\{{
         \\  "enabled": false,
         \\  "unit_count": 0,
+        \\  "engine_abi": {d},
+        \\  "model_abi": {d},
         \\  "archives": []
-        \\}
+        \\}}
         \\
-    ;
+    , .{ compiled_engine_abi_version, compiled_model_abi_version });
+    defer allocator.free(id_stub);
     try cwd.writeFile(io, .{ .sub_path = id_path, .data = id_stub });
 }
 
@@ -676,11 +686,15 @@ pub fn main(init: std.process.Init) !void {
     defer allocator.free(zig_path);
     try cwd.writeFile(io, .{ .sub_path = zig_path, .data = aw.written() });
 
-    // Emit `qwen4_aot_identity.json` provenance receipt for `scripts/package-qwen4.sh`.
+    // Emit `qwen4_aot_identity.json` provenance + compiled ABI receipt for `scripts/package-qwen4.sh`.
     var jaw: std.Io.Writer.Allocating = .init(allocator);
     defer jaw.deinit();
     const jw = &jaw.writer;
-    try jw.print("{{\n  \"enabled\": true,\n  \"unit_count\": {d},\n  \"admitted_version\": ", .{units.items.len});
+    try jw.print("{{\n  \"enabled\": true,\n  \"unit_count\": {d},\n  \"engine_abi\": {d},\n  \"model_abi\": {d},\n  \"admitted_version\": ", .{
+        units.items.len,
+        compiled_engine_abi_version,
+        compiled_model_abi_version,
+    });
     try writeJsonString(jw, tc.admitted_ver);
     try jw.writeAll(",\n  \"compiler_version\": ");
     try writeJsonString(jw, tc.full_ver);

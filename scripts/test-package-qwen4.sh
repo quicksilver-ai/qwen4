@@ -178,6 +178,8 @@ elf[18:20] = b"\xb7\x00"
 (d / "aot_ok.json").write_text(json.dumps({
     "enabled": True,
     "unit_count": 41,
+    "engine_abi": 2,
+    "model_abi": 3,
     "admitted_version": "32023.922",
     "compiler_version": "32023.922.4",
     "sdk_version": "27.2",
@@ -190,7 +192,30 @@ elf[18:20] = b"\xb7\x00"
 (d / "aot_disabled.json").write_text(json.dumps({
     "enabled": False,
     "unit_count": 0,
+    "engine_abi": 2,
+    "model_abi": 3,
     "archives": [],
+}, indent=2) + "\n", encoding="utf-8")
+
+(d / "aot_missing_model_abi.json").write_text(json.dumps({
+    "enabled": True,
+    "unit_count": 41,
+    "engine_abi": 2,
+    "archives": [{"name": "qwen4_served.metallib", "sha256": "c" * 64}],
+}, indent=2) + "\n", encoding="utf-8")
+
+(d / "aot_model_abi_4.json").write_text(json.dumps({
+    "enabled": True,
+    "unit_count": 41,
+    "engine_abi": 2,
+    "model_abi": 4,
+    "admitted_version": "32023.922",
+    "compiler_version": "32023.922.4",
+    "sdk_version": "27.2",
+    "sdk_build_version": "27B100",
+    "metal_bin_sha256": "a" * 64,
+    "metallib_bin_sha256": "b" * 64,
+    "archives": [{"name": "qwen4_served.metallib", "sha256": "c" * 64}],
 }, indent=2) + "\n", encoding="utf-8")
 PY
 
@@ -541,6 +566,35 @@ if [ "$rc" -ne 0 ] && [ ! -e "$OUT_P11/qwen4-${VERSION}-darwin-arm64-metal-apple
   pass "P11 failing codesign --verify --strict refused"
 else
   fail "P11 codesign --verify refusal" "rc=$rc out=$out"
+fi
+
+# P12: missing model_abi in AOT build receipt fails closed (no hard-coded ABI fallback).
+OUT_P12="$TMP/out-p12"
+rc=0
+out="$(ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libqwen4_ok.dylib" FAKE_ZIG_AOT_JSON="$FIXTURES/aot_missing_model_abi.json" \
+  bash "$SANDBOX/scripts/package-qwen4.sh" --out-dir "$OUT_P12" darwin-arm64-metal-apple10 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && [ ! -e "$OUT_P12/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz" ] \
+   && grep -Fq "missing valid positive integer 'model_abi'" <<< "$out"; then
+  pass "P12 missing model_abi in build receipt refused (no hard-coded fallback)"
+else
+  fail "P12 missing model_abi refusal" "rc=$rc out=$out"
+fi
+
+# P13: when build receipt reports model_abi != 3 (e.g. 4), .meta.json carries the reported value.
+OUT_P13="$TMP/out-p13"
+rc=0
+out="$(ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libqwen4_ok.dylib" FAKE_ZIG_AOT_JSON="$FIXTURES/aot_model_abi_4.json" \
+  bash "$SANDBOX/scripts/package-qwen4.sh" --out-dir "$OUT_P13" darwin-arm64-metal-apple10 2>&1)" || rc=$?
+meta_p13="$OUT_P13/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz.meta.json"
+if [ "$rc" -eq 0 ] && [ -f "$meta_p13" ]; then
+  python3 - "$meta_p13" <<'PY'
+import json, sys
+meta = json.loads(open(sys.argv[1], "r", encoding="utf-8").read())
+assert meta["abi"] == {"engine_abi": 2, "model_abi": 4}, f"unexpected abi: {meta['abi']}"
+PY
+  pass "P13 build-reported model_abi=4 propagated to .meta.json (not hard-coded 3)"
+else
+  fail "P13 model_abi=4 propagation" "rc=$rc out=$out"
 fi
 
 echo "package-qwen4 tests: ${PASS} passed, ${FAIL} failed"

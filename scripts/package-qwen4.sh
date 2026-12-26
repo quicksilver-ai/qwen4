@@ -101,16 +101,6 @@ fi
 lib_basename="$(basename "$lib_rel")"
 expected_id="@rpath/${lib_basename}"
 
-# Read canonical ABI versions (Engine ABI v2 / Model ABI v3) from the repo's ABI contract.
-engine_abi="2"
-model_abi="3"
-if [[ -f tests/vtable_abi_test.zig ]]; then
-  parsed_engine_abi="$(awk '/QS_ENGINE_ABI_VERSION|engine_abi_version.*==/ { for (i=1;i<=NF;i++) if ($i ~ /^[0-9]+$/) { print $i; exit } }' tests/vtable_abi_test.zig || true)"
-  if [[ "$parsed_engine_abi" =~ ^[0-9]+$ ]]; then
-    engine_abi="$parsed_engine_abi"
-  fi
-fi
-
 for req_file in LICENSE NOTICE THIRD-PARTY-MLX.txt; do
   [[ -f "$req_file" ]] || { echo "package-qwen4: missing required license/notice file: $req_file" >&2; exit 1; }
 done
@@ -145,8 +135,9 @@ aot_identity_json="$build_out/share/qwen4/aot-identity.json"
   exit 1
 }
 
-# Fail closed if build-time Metal AOT precompilation was disabled or produced 0 units (rt_jit == 0 gate).
-python3 - "$aot_identity_json" <<'PY'
+# Fail closed if build-time Metal AOT precompilation was disabled, produced 0 units (rt_jit == 0 gate),
+# or did not report the compiled engine_abi / model_abi constants from quickengine_abi.
+abi_pair="$(python3 - "$aot_identity_json" <<'PY'
 import json, sys
 doc = json.loads(open(sys.argv[1], "r", encoding="utf-8").read())
 if doc.get("enabled") is not True or int(doc.get("unit_count", 0)) <= 0:
@@ -156,8 +147,22 @@ archives = doc.get("archives")
 if not isinstance(archives, list) or len(archives) == 0:
     print("package-qwen4: AOT identity receipt missing compiled metallib archives", file=sys.stderr)
     sys.exit(1)
-print(f"qwen4: AOT Metal receipt verified (units={doc['unit_count']}, archives={len(archives)}, compiler={doc.get('compiler_version', 'unknown')})")
+vals = []
+for key in ("engine_abi", "model_abi"):
+    v = doc.get(key)
+    if type(v) is not int or v <= 0:
+        print(f"package-qwen4: AOT identity receipt missing valid positive integer '{key}' (got {v!r})", file=sys.stderr)
+        sys.exit(1)
+    vals.append(v)
+print(f"qwen4: AOT Metal receipt verified (units={doc['unit_count']}, archives={len(archives)}, compiler={doc.get('compiler_version', 'unknown')}, engine_abi={vals[0]}, model_abi={vals[1]})", file=sys.stderr)
+print(f"{vals[0]} {vals[1]}")
 PY
+)"
+read -r engine_abi model_abi <<< "$abi_pair"
+if [[ ! "$engine_abi" =~ ^[0-9]+$ ]] || [[ ! "$model_abi" =~ ^[0-9]+$ ]]; then
+  echo "package-qwen4: failed to parse engine_abi/model_abi from $aot_identity_json" >&2
+  exit 1
+fi
 
 pkg_root="$stage/pkg"
 staged_dylib="$pkg_root/$lib_rel"
