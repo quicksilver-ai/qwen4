@@ -1226,7 +1226,7 @@ test "qwen4 #144 Part 2 GPU E2E: engine_entry fused commitAndDraftNextMtp parity
         .model_dir = qwen4.vtable.Str.of(model_dir),
         .model_type = qwen4.vtable.Str.of("qwen4_moe"),
         .config_json = qwen4.vtable.Str.of(cfg_json),
-        .context = 2052,
+        .context = 2560,
         .max_concurrent = 1,
         .memory_budget = 4 * 1024 * 1024 * 1024,
         .settings_json = .{},
@@ -1309,6 +1309,45 @@ test "qwen4 #144 Part 2 GPU E2E: engine_entry fused commitAndDraftNextMtp parity
     try testing.expect(c_spec.drafted > 0);
     try testing.expect(qwen4.engine_entry.lastFusedCommitDraftRoundsForTest(eh) > 0);
     try testing.expectEqualSlices(u32, c_plain.toks[0..12], c_spec.toks[0..12]);
+
+    // 2b. Sparse (> 2051) prompt (`plen = 2060`): proves #150 lifted cap + fused `commitAndDraftNextMtp`
+    //     parity AND #139 chained scratch high-water (`observed <= planned`) end-to-end!
+    const sparse_prompt = try testing.allocator.alloc(u32, 2060);
+    defer testing.allocator.free(sparse_prompt);
+    for (sparse_prompt, 0..) |*t, i| t.* = @intCast((i * 29 + 7) % 1024);
+
+    var c_sp_plain: SyncCol = .{};
+    try testing.expect(eng.submit.?(eh, 20, &.{
+        .prompt = qwen4.vtable.Span(u32).of(sparse_prompt),
+        .max_tokens = 12,
+        .no_drafts = true,
+        .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+    }, .{ .ctx = @ptrCast(&c_sp_plain), .event = SyncCol.onEvent }).isOk());
+    c_sp_plain.mu.lockUncancelable(io);
+    while (!c_sp_plain.done) c_sp_plain.cond.waitUncancelable(io, &c_sp_plain.mu);
+    c_sp_plain.mu.unlock(io);
+    try testing.expectEqual(qwen4.engine_entry.Reason.length, c_sp_plain.reason);
+    try testing.expectEqual(@as(usize, 12), c_sp_plain.len);
+
+    var c_sp_spec: SyncCol = .{};
+    try testing.expect(eng.submit.?(eh, 21, &.{
+        .prompt = qwen4.vtable.Span(u32).of(sparse_prompt),
+        .max_tokens = 12,
+        .no_drafts = false,
+        .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+    }, .{ .ctx = @ptrCast(&c_sp_spec), .event = SyncCol.onEvent }).isOk());
+    c_sp_spec.mu.lockUncancelable(io);
+    while (!c_sp_spec.done) c_sp_spec.cond.waitUncancelable(io, &c_sp_spec.mu);
+    c_sp_spec.mu.unlock(io);
+    try testing.expectEqual(qwen4.engine_entry.Reason.length, c_sp_spec.reason);
+    try testing.expectEqual(@as(usize, 12), c_sp_spec.len);
+    try testing.expect(c_sp_spec.drafted > 0);
+    try testing.expect(qwen4.engine_entry.lastFusedCommitDraftRoundsForTest(eh) > 0);
+    try testing.expectEqualSlices(u32, c_sp_plain.toks[0..12], c_sp_spec.toks[0..12]);
+    if (qwen4.engine_entry.mtpChainedScratchStatsForTest(eh)) |sc_stats| {
+        try testing.expect(sc_stats.observed_high_water > 0);
+        try testing.expect(sc_stats.observed_high_water <= sc_stats.planned);
+    }
 
     // 3. Stop-token hit mid-generation (at token index 5): stops cleanly with exact prefix.
     const stop_tok = c_plain.toks[5];

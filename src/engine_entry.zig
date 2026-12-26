@@ -1591,12 +1591,10 @@ pub const Qwen4EngineRuntime = struct {
         };
 
         const has_df2_tree = vtable_mod.usesDFlash2SelectorTree(self.model_handle);
-        const oq4e_prompt_ok = vtable_mod.oq4eCanDraftPrompt(self.model_handle, @intCast(req.prompt.len));
         const use_spec = !req.no_drafts and
             !req.prompt_logprobs and
             self.caps.drafts and
             self.internal_max_draft_tokens > 0 and
-            oq4e_prompt_ok and
             noSamplingPenalties(req.sampling) and
             (req.sampling.temperature <= 0.0 or has_df2_tree) and
             req.logprobs == 0;
@@ -1933,7 +1931,6 @@ pub const Qwen4EngineRuntime = struct {
                     var next_tree_opt: ?spec_tree.SpecTree = null;
                     var next_mtp_draft_opt: ?PendingMtpDraft = null;
                     var next_rs_plan_opt: ?spec_decode.quickdraft.RoundPlan = null;
-                    var mtp_capped = false;
                     while (emitted < req.max_tokens) {
                         if (req.cancelled.load(.acquire)) {
                             next_tree_opt = null;
@@ -2002,36 +1999,6 @@ pub const Qwen4EngineRuntime = struct {
                             }
                             emitted += 1;
                             break;
-                        }
-
-                        // Once an oQ4e request crosses `PROVED_OQ4E_VERIFY_MAX_KEYS` mid-generation,
-                        // disable MTP trunk observe and stop planning rounds permanently (keys only grow).
-                        if (drafter_kind == .mtp and !has_df2_tree and (mtp_capped or !vtable_mod.oq4eCanVerifySlot(self.model_handle, slot))) {
-                            next_mtp_draft_opt = null;
-                            next_rs_plan_opt = null;
-                            if (!mtp_capped) {
-                                mtp_capped = true;
-                                vtable_mod.setSlotMtpObserveEnabled(self.model_handle, slot, false);
-                                if (round_sess_opt) |*rs| {
-                                    rs.deinit();
-                                    round_sess_opt = null;
-                                }
-                            }
-                            switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, eos_all[0..n_eos], eos_i32[0..n_eos], rem, null, &rng, &stats, &kv_pos, &emitted, false)) {
-                                .continued => |t1| {
-                                    _ = tg_state.apply(t1);
-                                    cur_root = t1;
-                                    continue;
-                                },
-                                .stopped => |r_stop| {
-                                    finish_reason = r_stop;
-                                    break;
-                                },
-                                .failed => |fv| {
-                                    emitFinished(req.sink, req.id, .failed, &stats, fv);
-                                    return;
-                                },
-                            }
                         }
 
                         // Drafter-agnostic speculative round (`2..MAX_VERIFY_TOKENS` rows) coordinated by `quickdraft`.
@@ -2543,7 +2510,7 @@ pub const Qwen4EngineRuntime = struct {
 
                         // When fusing Round N+1 MTP draft into Round N's commit CB, commit Round N in
                         // `RoundSession` and plan Round N+1 up front so we draft the exact authoritative
-                        // width (or 0 if `RoundSession` chooses `.plain`/`.copy` or crosses the oQ4e cap).
+                        // width (or 0 if `RoundSession` chooses `.plain`/`.copy` or `next_d_lim == 0`).
                         var rs_committed_early = false;
                         var next_mtp_cap: u32 = 0;
                         if (can_fuse_mtp) {
@@ -2565,9 +2532,6 @@ pub const Qwen4EngineRuntime = struct {
                                 };
                             } else {
                                 next_mtp_cap = next_d_lim;
-                            }
-                            if (next_mtp_cap > 0 and !vtable_mod.oq4eCanVerifyAt(self.model_handle, next_kv_pos, 1 + next_mtp_cap)) {
-                                next_mtp_cap = 0;
                             }
                         }
 
@@ -2995,6 +2959,13 @@ fn cOpen(o: *const Open, info: *Info, out: *Verdict) callconv(.c) ?*anyopaque {
 
 fn cClose(e: *anyopaque) callconv(.c) void {
     EngineHandles.closeHandle(e);
+}
+
+/// Test-only helper returning planned vs observed runtime peak of MTP chained scratch (`#139` B3).
+pub fn mtpChainedScratchStatsForTest(e: *anyopaque) ?vtable_mod.MtpChainedScratchStats {
+    const rt = EngineHandles.acquireLive(e) orelse return null;
+    defer EngineHandles.releaseLive(rt);
+    return vtable_mod.mtpChainedScratchStatsForTest(rt.model_handle);
 }
 
 fn cSubmit(e: *anyopaque, id: u64, r: *const Request, sink: Sink) callconv(.c) Verdict {
