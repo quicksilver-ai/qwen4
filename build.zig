@@ -67,10 +67,12 @@ pub fn build(b: *std.Build) void {
     const abi_wf = b.addWriteFiles();
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/engine_abi.zig"), "engine_abi.zig");
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/model_vtable.zig"), "model_vtable.zig");
+    _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/logits_dump.zig"), "logits_dump.zig");
     const abi_root = abi_wf.add(
         "abi_root.zig",
         \\pub const engine_abi = @import("engine_abi.zig");
         \\pub const model_vtable = @import("model_vtable.zig");
+        \\pub const logits_dump = @import("logits_dump.zig");
         \\
     );
     const quickengine_abi_mod = b.createModule(.{
@@ -78,7 +80,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "plugin_boundary", .module = abi_pb_mod }},
+        .imports = &.{
+            .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "plugin_boundary", .module = abi_pb_mod },
+        },
     });
 
     const turbonax_dep = b.dependency("turbonax", .{
@@ -167,6 +172,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
                 .{ .name = "fsopen", .module = fsopen_mod },
+                .{ .name = "quickengine_abi", .module = quickengine_abi_mod },
                 .{ .name = "quickdraft", .module = quickdraft_mod },
                 .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
                 .{ .name = "turbonax_dense_int8", .module = turbonax_dense_int8_mod },
@@ -598,6 +604,18 @@ pub fn build(b: *std.Build) void {
     const run_gdn_prep_parity = b.addRunArtifact(gdn_prep_parity_test);
     run_gdn_prep_parity.setCwd(b.path("."));
     gpu_gdn_prep_parity_step.dependOn(&run_gdn_prep_parity.step);
+
+    const prompt_logits_parity_test = b.addTest(.{
+        .name = "qwen4-gpu-prompt-logits-parity-test",
+        .root_module = gpu_parity_test.root_module,
+        .filters = &.{"executePrefillAllLogits"},
+    });
+    const gpu_prompt_logits_compile_step = b.step("gpu-prompt-logits-compile", "Compile focused executePrefillAllLogits GPU parity test binary");
+    gpu_prompt_logits_compile_step.dependOn(&b.addInstallArtifact(prompt_logits_parity_test, .{}).step);
+    const gpu_prompt_logits_parity_step = b.step("gpu-prompt-logits-parity", "Run focused executePrefillAllLogits GPU parity test");
+    const run_prompt_logits_parity = b.addRunArtifact(prompt_logits_parity_test);
+    run_prompt_logits_parity.setCwd(b.path("."));
+    gpu_prompt_logits_parity_step.dependOn(&run_prompt_logits_parity.step);
 
     // ── Standalone Paired ABBA Microbenchmark: QsaPoolKPrepCore vs 6-op chain ─
     const pool_k_bench_exe = b.addExecutable(.{
