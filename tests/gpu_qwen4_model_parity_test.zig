@@ -1218,8 +1218,14 @@ fn writeVerifyReady2LayerMtpPack(
     structured_lm_head: bool,
     seed_base: u64,
 ) ![]u8 {
-    return writeVerifyReadyNLayerMtpPack(alloc, io, dir, vocab, 2, structured_lm_head, seed_base);
+    return writeVerifyReadyNLayerMtpPack(alloc, io, dir, vocab, 2, structured_lm_head, seed_base, null);
 }
+
+/// A PLE on layer 1 (16 heads of width 128, BF16 table), and no MTP block.
+const SynthPle = struct {
+    ngram_vocab_size_base: u32,
+    table_rows: usize,
+};
 
 fn writeVerifyReadyNLayerMtpPack(
     alloc: std.mem.Allocator,
@@ -1229,19 +1235,25 @@ fn writeVerifyReadyNLayerMtpPack(
     num_layers: usize,
     structured_lm_head: bool,
     seed_base: u64,
+    ple: ?SynthPle,
 ) ![]u8 {
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, dir);
     const full_interval: usize = if (num_layers >= 4) 4 else 2;
+    var ple_buf: [160]u8 = undefined;
+    const ple_json: []const u8 = if (ple) |p|
+        try std.fmt.bufPrint(&ple_buf, "\"ple_layer_ids\":[2],\"ngram_size\":3,\"heads_per_ngram\":8,\"ngram_vocab_size_base\":{d}", .{p.ngram_vocab_size_base})
+    else
+        "\"has_ple\":false";
     const cfg_json = try std.fmt.allocPrint(
         alloc,
         "{{\"model_type\":\"qwen4_moe\",\"vocab_size\":{d},\"hidden_size\":2048,\"num_hidden_layers\":{d}," ++
             "\"num_attention_heads\":16,\"num_key_value_heads\":2,\"head_dim\":256,\"max_position_embeddings\":4096," ++
-            "\"full_attention_interval\":{d},\"hc_count\":4,\"hc_lowrank\":256,\"has_ple\":false," ++
+            "\"full_attention_interval\":{d},\"hc_count\":4,\"hc_lowrank\":256,{s}," ++
             "\"num_experts\":8,\"num_experts_per_tok\":2,\"moe_intermediate_size\":512,\"shared_expert_intermediate_size\":512," ++
             "\"indexer_n_heads\":4,\"indexer_head_dim\":128,\"indexer_budget\":2048,\"indexer_compress_ratio\":4," ++
             "\"hint4l_quant\":{{\"expert_format\":\"hint8\",\"trunk_format\":\"hint8\",\"block_size\":256,\"hadamard\":256}}}}",
-        .{ vocab, num_layers, full_interval },
+        .{ vocab, num_layers, full_interval, ple_json },
     );
     errdefer alloc.free(cfg_json);
     const cfg_path = try std.fs.path.join(alloc, &.{ dir, "config.json" });
@@ -1365,6 +1377,15 @@ fn writeVerifyReadyNLayerMtpPack(
             try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.q_layernorm.weight", .{base}), &.{128}, 1.0);
             try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.k_layernorm.weight", .{base}), &.{128}, 1.0);
         }
+        if (ple != null and li == 1) {
+            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.ple_embedding.weight", .{base}), &.{ @intCast(ple.?.table_rows), 128 }, lseed + 0x401, 0.5);
+            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.key_proj", .{base}), 8192, 2048, lseed + 0x402, 0.008);
+            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.value_proj", .{base}), 2048, 2048, lseed + 0x403, 0.008);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.norm_key.weight", .{base}), &.{2048}, 1.0);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.norm_query.weight", .{base}), &.{2048}, 1.0);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.norm_conv.weight", .{base}), &.{2048}, 1.0);
+            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.conv1d.weight", .{base}), &.{ 8192, 2 }, lseed + 0x404, 0.15);
+        }
         try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.gate.weight", .{base}), &.{ 8, 2048 }, lseed + 0x301, 0.08);
         try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert_gate.weight", .{base}), &.{2048}, lseed + 0x311, 0.12);
         try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.gate_proj", .{base}), 512, 2048, lseed + 0x321, 0.008);
@@ -1374,6 +1395,13 @@ fn writeVerifyReadyNLayerMtpPack(
         try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj.scales", .{base}), &.{ 8, 8, 1024 }, 0.008);
         try addSynthTensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj.weight", .{base}), "I8", &.{ 8, 2048, 512 }, 3, 1);
         try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj.scales", .{base}), &.{ 8, 2, 2048 }, 0.008);
+    }
+
+    const st_path = try std.fs.path.join(alloc, &.{ dir, "model.safetensors" });
+    defer alloc.free(st_path);
+    if (ple != null) {
+        try writeSyntheticSafetensors(alloc, io, st_path, tensors.items);
+        return cfg_json;
     }
 
     // BF16 `mtp.*` block (all K % 64 == 0) — quantized at load to Q4-G64 when `MLX_SERVE_QWEN4_MTP_Q4=1`.
@@ -1401,8 +1429,6 @@ fn writeVerifyReadyNLayerMtpPack(
     try addRandBf16(alloc, &tensors, "mtp.layers.0.mlp.experts.gate_up_proj.weight", &.{ 8, 1024, 2048 }, seed_base + 0x50D, 0.05);
     try addRandBf16(alloc, &tensors, "mtp.layers.0.mlp.experts.down_proj.weight", &.{ 8, 2048, 512 }, seed_base + 0x50E, 0.05);
 
-    const st_path = try std.fs.path.join(alloc, &.{ dir, "model.safetensors" });
-    defer alloc.free(st_path);
     try writeSyntheticSafetensors(alloc, io, st_path, tensors.items);
     return cfg_json;
 }
@@ -11580,7 +11606,7 @@ test "qwen4 #18 step 5 GPU: verify early async CB flush is 0-ULP bit-exact and z
     defer cwd.deleteTree(io, dir) catch {};
 
     const VOCAB: usize = 512;
-    const cfg_json = try writeVerifyReadyNLayerMtpPack(alloc, io, dir, VOCAB, 8, true, 0x1805);
+    const cfg_json = try writeVerifyReadyNLayerMtpPack(alloc, io, dir, VOCAB, 8, true, 0x1805, null);
     defer alloc.free(cfg_json);
     const cfg = try qwen4.config.parseConfigJson(alloc, cfg_json);
 
@@ -12446,64 +12472,107 @@ test "qwen4 #61 GPU E2E: cached PLE rows survive the layers before the PLE layer
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const CHUNK: u32 = 18432;
-    const CONTEXT: u32 = 2 * CHUNK + 4096;
-    const CACHE_MB: u32 = 1;
-    const cfg_json = comptime pleE2eConfigJson(40000);
-    const cfg = try qwen4.config.parseConfigJson(alloc, cfg_json);
-    var nh_cached = try pleE2eNgramHash(cfg);
-    var nh_res = nh_cached;
-    const dir_path = try writePleE2ePack(alloc, tmp.dir, cfg_json, @intCast(nh_cached.total_rows));
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
     defer alloc.free(dir_path);
 
-    var exec_cached = try qwen4.metal_executor.MetalExecutor.initWithOptions(
-        alloc, dir_path, cfg, .hint8, .cached, CACHE_MB, CONTEXT, CHUNK, .bf16, 1, 0, &nh_cached, null, null, null,
-    );
-    defer exec_cached.deinit();
-    var exec_res = try qwen4.metal_executor.MetalExecutor.initWithOptions(
-        alloc, dir_path, cfg, .hint8, .resident, null, CONTEXT, CHUNK, .bf16, 1, 0, &nh_res, null, null, null,
-    );
-    defer exec_res.deinit();
-    try std.testing.expect(exec_cached.usesCachedPle());
-    try std.testing.expect(!exec_res.usesCachedPle());
+    // The served geometry: the sparse attention of a long prompt refuses a smaller one.
+    const CHUNK: u32 = 18432;
+    const CONTEXT: u32 = 2 * CHUNK + 4096;
+    const VOCAB: usize = 512;
+    const NGRAM_BASE: u32 = 4000;
+    const n_rows = (try qwen4.ple_hash.NgramHash.init(VOCAB, 3, 8, NGRAM_BASE, 512, 10007, 0, 248044)).total_rows;
+    const cfg_json = try writeVerifyReadyNLayerMtpPack(alloc, io, dir_path, VOCAB, 2, true, 0x61, .{
+        .ngram_vocab_size_base = NGRAM_BASE,
+        .table_rows = @intCast(n_rows),
+    });
+    defer alloc.free(cfg_json);
+    const cfg = try qwen4.config.parseConfigJson(alloc, cfg_json);
+    var nh = try pleE2eNgramHash(cfg);
+    try std.testing.expectEqual(n_rows, nh.total_rows);
 
-    // The last token of a prompt runs alone, so these are 1, 64, 600, 18432 and 2 x 18432 rows + 1.
     const prompt = try alloc.alloc(u32, 2 * CHUNK + 1);
     defer alloc.free(prompt);
     for (prompt, 0..) |*tk, i| tk.* = @intCast(splitmix64(0x61 +% @as(u64, i)) % 500);
 
-    const vocab: usize = cfg.vocab_size;
-    var tel_c: qwen4.call_telemetry.CallTelemetry = .{};
-    var tel_r: qwen4.call_telemetry.CallTelemetry = .{};
+    // The last token of a prompt runs alone, so these are 1, 64, 600, 18432 and 2 x 18432 rows + 1.
+    const LENS = [_]usize{ 2, 65, 601, CHUNK + 1, 2 * CHUNK + 1 };
+    const Exec = qwen4.metal_executor.MetalExecutor;
+    const Logits = [VOCAB]u32;
+    const run = struct {
+        fn logits(exec: *const Exec) Logits {
+            return @as(*const Logits, @ptrCast(@alignCast(exec.logitsRowPtr(0, 0).?))).*;
+        }
+
+        /// Logits after the prefill and after one decode token.
+        fn promptLogits(exec: *Exec, tokens: []const u32, hash: *const qwen4.ple_hash.NgramHash) ![2]Logits {
+            var tel: qwen4.call_telemetry.CallTelemetry = .{};
+            exec.resetSlotState(0);
+            _ = try exec.runForwardStep(0, tokens, .prefill, true, hash, &tel);
+            const first = logits(exec);
+            _ = try exec.runForwardStep(0, &.{42}, .decode_batch, true, hash, &tel);
+            return .{ first, logits(exec) };
+        }
+
+        /// One full chunk with the rows of `chunk_hash`, then one token with the right rows.
+        fn chunkThenToken(exec: *Exec, tokens: []const u32, chunk_hash: *const qwen4.ple_hash.NgramHash, hash: *const qwen4.ple_hash.NgramHash) !Logits {
+            var tel: qwen4.call_telemetry.CallTelemetry = .{};
+            exec.resetSlotState(0);
+            _ = try exec.runForwardStep(0, tokens, .prefill, true, chunk_hash, &tel);
+            _ = try exec.runForwardStep(0, &.{42}, .decode_batch, true, hash, &tel);
+            return logits(exec);
+        }
+
+        fn differing(a: *const Logits, b: *const Logits) usize {
+            var n: usize = 0;
+            for (a, b) |x, y| n += @intFromBool(x != y);
+            return n;
+        }
+    };
+
+    // One executor at a time: the scratch of a full chunk is several GiB.
+    var want: [LENS.len][2]Logits = undefined;
+    {
+        var exec = try Exec.initWithOptions(alloc, dir_path, cfg, .hint8, .resident, null, CONTEXT, CHUNK, .bf16, 1, 0, &nh, null, null, null);
+        defer exec.deinit();
+        try std.testing.expect(!exec.usesCachedPle());
+        for (LENS, &want) |len, *w| {
+            w.* = try run.promptLogits(&exec, prompt[0..len], &nh);
+            for (w) |*row| {
+                for (row) |bits| try std.testing.expect(std.math.isFinite(@as(f32, @bitCast(bits))));
+            }
+        }
+
+        // Control: wrong rows in the chunk alone must change the logits, or this test sees nothing.
+        const wrong_rows = try qwen4.ple_hash.NgramHash.init(VOCAB, 3, 8, NGRAM_BASE, 512, 4242, 0, nh.eos);
+        const right = try run.chunkThenToken(&exec, prompt[0..CHUNK], &nh, &nh);
+        const bad = try run.chunkThenToken(&exec, prompt[0..CHUNK], &wrong_rows, &nh);
+        const seen = run.differing(&right, &bad);
+        std.debug.print("[qwen4 #61] control, wrong rows in one chunk: {d} of {d} logits differ\n", .{ seen, VOCAB });
+        try std.testing.expect(seen > 0);
+    }
+
+    var exec = try Exec.initWithOptions(alloc, dir_path, cfg, .hint8, .cached, 1, CONTEXT, CHUNK, .bf16, 1, 0, &nh, null, null, null);
+    defer exec.deinit();
+    try std.testing.expect(exec.usesCachedPle());
     var wrong: usize = 0;
-    for ([_]usize{ 2, 65, 601, CHUNK + 1, 2 * CHUNK + 1 }) |len| {
-        exec_cached.resetSlotState(0);
-        exec_res.resetSlotState(0);
-        const evictions_before = exec_cached.pleCacheStats().evictions;
-        _ = try exec_res.runForwardStep(0, prompt[0..len], .prefill, true, &nh_res, &tel_r);
+    for (LENS, &want) |len, *w| {
+        const evictions_before = exec.pleCacheStats().evictions;
         // Keep going after a wrong length, so that one run shows all of them.
-        _ = exec_cached.runForwardStep(0, prompt[0..len], .prefill, true, &nh_cached, &tel_c) catch |err| {
-            std.debug.print("[qwen4 #61] prompt={d}: cached prefill failed: {s}\n", .{ len, @errorName(err) });
+        const got = run.promptLogits(&exec, prompt[0..len], &nh) catch |err| {
+            std.debug.print("[qwen4 #61] prompt={d}: cached failed: {s}\n", .{ len, @errorName(err) });
             wrong += 1;
             continue;
         };
-        for ([_][]const u8{ "prefill", "decode" }, 0..) |what, step| {
-            if (step == 1) {
-                const one = [_]u32{42};
-                _ = try exec_res.runForwardStep(0, &one, .decode_batch, true, &nh_res, &tel_r);
-                _ = try exec_cached.runForwardStep(0, &one, .decode_batch, true, &nh_cached, &tel_c);
-            }
-            const lr = @as([*]const u32, @ptrCast(@alignCast(exec_res.logitsRowPtr(0, 0).?)))[0..vocab];
-            const lc = @as([*]const u32, @ptrCast(@alignCast(exec_cached.logitsRowPtr(0, 0).?)))[0..vocab];
-            var differ: usize = 0;
-            for (lr, lc) |r, c| {
-                if (r != c) differ += 1;
-            }
-            if (differ != 0) wrong += 1;
-            std.debug.print("[qwen4 #61] prompt={d} {s}: {d} of {d} logits differ\n", .{ len, what, differ, vocab });
+        for ([_][]const u8{ "prefill", "decode" }, w, &got) |what, *r, *c| {
+            const n = run.differing(r, c);
+            var nonfinite: usize = 0;
+            for (c) |bits| nonfinite += @intFromBool(!std.math.isFinite(@as(f32, @bitCast(bits))));
+            if (n != 0) wrong += 1;
+            std.debug.print("[qwen4 #61] prompt={d} {s}: {d} of {d} logits differ, {d} not finite\n", .{ len, what, n, VOCAB, nonfinite });
         }
-        // A full chunk needs more rows than the cache holds.
-        if (len > CHUNK) try std.testing.expect(exec_cached.pleCacheStats().evictions > evictions_before);
+        // A full chunk needs more rows than the 1 MiB cache holds.
+        if (len > CHUNK) try std.testing.expect(exec.pleCacheStats().evictions > evictions_before);
     }
     try std.testing.expectEqual(@as(usize, 0), wrong);
 }
