@@ -286,7 +286,7 @@ pub const Qwen4EngineRuntime = struct {
             if (!vtable_mod.supportsPromptLogprobs(mh)) {
                 alloc.free(dp);
                 vtable_mod.vtable.close.?(mh);
-                out_verdict.* = Verdict.refuse(.unsupported, "qwen4: prompt_logits_dump requires Metal all-rows prefill");
+                out_verdict.* = Verdict.refuse(.unsupported, "qwen4: prompt_logits_dump requires GPU all-rows prefill");
                 return null;
             }
             const dv = validateDumpPathAtOpen(alloc, dp);
@@ -4218,6 +4218,87 @@ test "engine_entry: prompt_logits_dump open validation, multi-chunk MSLGT001 par
         var loaded_kept = try pack_fs.readPromptLogitsDumpAlloc(alloc, dump_path, 1024 * 1024);
         defer loaded_kept.deinit(alloc);
         try testing.expectEqual(@as(u32, 10), loaded_kept.rows);
+    }
+
+    // 2e. Multi-row striped emission (8 + 8 + 3 matching RDNA MAX_DECODE_BATCH=8 on 19-token prompt):
+    //     dumps exact 18 MSLGT001 rows bit-for-bit and captures final row 18 for sampling.
+    {
+        const p_stripe = try std.fmt.allocPrint(alloc, "{s}/striped_dump.bin", .{dir_path});
+        defer alloc.free(p_stripe);
+        try testing.expect(Qwen4EngineRuntime.validateDumpPathAtOpen(alloc, p_stripe).isOk());
+
+        const StripedMock = struct {
+            fn hook(raw: ?*anyopaque, tokens: []const u32, row_sink: vtable_mod.PromptLogitsSink) Verdict {
+                _ = raw;
+                var buf: [8 * vocab]f32 = undefined;
+                var r0: usize = 0;
+                while (r0 < tokens.len) {
+                    const batch: usize = @min(@as(usize, 8), tokens.len - r0);
+                    for (0..batch) |b| {
+                        const row_idx = r0 + b;
+                        for (0..vocab) |v| {
+                            buf[b * vocab + v] = @as(f32, @floatFromInt(row_idx * 100 + v)) * 0.25;
+                        }
+                        if (row_idx == tokens.len - 1) buf[b * vocab + 11] = 999.0;
+                    }
+                    row_sink.on_rows(row_sink.ctx, r0, batch, buf[0 .. batch * vocab]) catch {
+                        return Verdict.refuse(.failed, "stripe sink failed");
+                    };
+                    r0 += batch;
+                }
+                return Verdict.ok;
+            }
+        };
+
+        var s_minfo = minfo;
+        s_minfo.prefill_chunk_size = 512;
+        var s_dummy: u8 = 0;
+        var s_rt: Qwen4EngineRuntime = .{
+            .allocator = alloc,
+            .model_handle = mh,
+            .model_info = s_minfo,
+            .host = host,
+            .caps = .{ .logprobs = true, .prompt_logprobs = true },
+            .prompt_logits_dump_path = try alloc.dupe(u8, p_stripe),
+            .test_prefill_all_logits_hook = StripedMock.hook,
+            .test_prefill_all_logits_ctx = @ptrCast(&s_dummy),
+        };
+        defer {
+            if (s_rt.prompt_logits_dump_path) |dp| alloc.free(dp);
+            s_rt.sampler_scratch.deinit(alloc);
+            s_rt.queue.deinit(alloc);
+        }
+
+        const prompt19 = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 1, 2, 3, 4 };
+        var rec_s: Rec = .{};
+        var q_s: QueuedReq = .{
+            .id = 5,
+            .sink = .{ .ctx = @ptrCast(&rec_s), .event = Rec.onEvent },
+            .prompt = @constCast(&prompt19),
+            .eos = &.{},
+            .max_tokens = 1,
+            .logprobs = 1,
+            .prompt_logprobs = true,
+            .sampling = .{ .temperature = 0.0 },
+            .cache = .{},
+        };
+        s_rt.runOneRequest(&q_s);
+        try testing.expectEqual(@as(u32, 1), rec_s.finished);
+        try testing.expectEqual(Reason.length, rec_s.last_reason);
+        try testing.expectEqual(@as(usize, 1), rec_s.n_toks);
+        try testing.expectEqual(@as(u32, 11), rec_s.toks[0]);
+
+        var loaded_s = try pack_fs.readPromptLogitsDumpAlloc(alloc, p_stripe, 1024 * 1024);
+        defer loaded_s.deinit(alloc);
+        try testing.expectEqual(@as(u32, prompt19.len - 1), loaded_s.rows);
+        try testing.expectEqual(@as(u32, vocab), loaded_s.vocab);
+        for (0..prompt19.len - 1) |row_idx| {
+            for (0..vocab) |v| {
+                const want: f32 = @as(f32, @floatFromInt(row_idx * 100 + v)) * 0.25;
+                const got = loaded_s.logits[row_idx * vocab + v];
+                try testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got)));
+            }
+        }
     }
 }
 

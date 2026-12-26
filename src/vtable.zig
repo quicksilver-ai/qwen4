@@ -474,10 +474,10 @@ pub fn internalMaxDraftTokens(model: *anyopaque) u32 {
     return if (h.gpu) |*g| g.maxDraftTokens() else 0;
 }
 
-/// Returns true iff this opened handle can emit per-token prefill logits (`runPrefillAllLogits`).
+/// Returns true iff this opened handle can emit per-token prefill logits (`runPrefillAllLogits` / `prefillAllLogits`).
 pub fn supportsPromptLogprobs(model: *anyopaque) bool {
     const h: *Handle = @ptrCast(@alignCast(model));
-    return h.gpu != null;
+    return h.gpu != null or h.rdna_gpu != null;
 }
 
 /// Re-exported callback sink type for diagnostic all-rows prefill.
@@ -1064,8 +1064,26 @@ pub fn prefillAllLogitsSlice(
     // Validate slot ownership, usability, and context bounds BEFORE backend/chunk checks
     // so clean pre-GPU refusals (`.unsupported`, `BatchTooLarge`, overflow) never poison!
     h.engine.checkStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
-    if (h.rdna_gpu != null) {
-        return Verdict.refuse(.unsupported, "qwen4 rdna prefill returns only the last row; prompt_logits_dump requires all-rows prefill");
+    if (h.rdna_gpu) |*r| {
+        h.engine.beginStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
+        const pos_offset = h.engine.slots[slot].seq_len;
+        if (executorSlotPos(h, slot)) |exec_pos| {
+            if (exec_pos != pos_offset) {
+                h.publishSnapshots();
+                return Verdict.refuse(.failed, "qwen4 slot executor position diverged from engine position");
+            }
+        }
+        r.prefillAllLogits(slot, tokens, pos_offset, row_sink) catch |err| {
+            std.log.err("qwen4 rdna prefill_all_logits failed: {s}", .{@errorName(err)});
+            h.publishSnapshots();
+            return Verdict.named(.failed, @errorName(err));
+        };
+        _ = h.engine.commitStep(slot, delta) catch |err| {
+            h.publishSnapshots();
+            return verdictFromSlotError(err);
+        };
+        h.publishSnapshots();
+        return Verdict.ok;
     }
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     if (tokens.len > gpu.prefill_chunk) return Verdict.named(.failed, "BatchTooLarge");
@@ -2283,4 +2301,62 @@ test "vtable: verdictFromOpenError maps UnsupportedPackFormat to .unsupported (#
     const v = verdictFromOpenError(error.UnsupportedPackFormat, &refusal);
     try testing.expectEqual(Verdict.Code.unsupported, v.code);
     try testing.expect(std.mem.indexOf(u8, v.whySlice(), "pack format") != null);
+}
+
+test "vtable: supportsPromptLogprobs and prefillAllLogitsSlice fail closed without bound GPU" {
+    const testing = std.testing;
+    const io = testing.io;
+    const rdna_cfg =
+        \\{"model_type":"qwen4_moe","rdna_gguf":true,"text_config":{"vocab_size":256,"hidden_size":2048,"num_hidden_layers":4,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":4096,
+        \\"full_attention_interval":4,"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[1],
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512}}
+    ;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = rdna_cfg });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPathFile(io, ".", &path_buf)];
+
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy_ctx: u8 = 0;
+    const host: Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = DummyHost.log, .wake = DummyHost.wake };
+    const oa: Open = .{
+        .model_dir = Str.of(dir),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = Str.of(rdna_cfg),
+        .context = 512,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = .{},
+        .host = &host,
+    };
+    var info: QsModelInfo = .{};
+    var verdict: Verdict = .{};
+    const vt = vtable;
+    const mh = vt.open.?(&oa, &info, &verdict) orelse return error.TestUnexpectedResult;
+    defer vt.close.?(mh);
+    try testing.expect(verdict.isOk());
+    try testing.expect(!supportsPromptLogprobs(mh));
+
+    var seq: u64 = 0;
+    var cached: u32 = 0;
+    const ch: CacheHint = .{};
+    try testing.expect(vt.alloc_slot.?(mh, 1, .{}, &ch, &seq, &cached).isOk());
+    defer vt.free_slot.?(mh, seq, 0, 0);
+
+    const DummySink = struct {
+        fn onRows(_: *anyopaque, _: usize, _: usize, _: []const f32) anyerror!void {}
+    };
+    var dummy: u8 = 0;
+    const sink: PromptLogitsSink = .{ .ctx = @ptrCast(&dummy), .on_rows = DummySink.onRows };
+    const toks = [_]u32{ 1, 2, 3 };
+    const v_unsup = prefillAllLogitsSlice(mh, @intCast(seq), &toks, sink);
+    try testing.expectEqual(Verdict.Code.unsupported, v_unsup.code);
+    const v_empty = prefillAllLogitsSlice(mh, @intCast(seq), &.{}, sink);
+    try testing.expectEqual(Verdict.Code.failed, v_empty.code);
 }
