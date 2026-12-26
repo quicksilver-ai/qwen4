@@ -606,6 +606,25 @@ pub fn build(b: *std.Build) void {
     gpu_step.dependOn(&run_prefill_router.step);
     b.step("gpu-prefill-router-parity", "Run the prefill_router GPU parity tests").dependOn(&run_prefill_router.step);
 
+    // Focused GPU numerics parity test (GDN linear prefill apd bf16 round).
+    const gpu_numerics_apd_router_ple_test = b.addTest(.{
+        .name = "qwen4-gpu-numerics-apd-router-ple-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_numerics_apd_router_ple_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4_model", .module = qwen4_model_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_gpu_numerics_apd_router_ple = b.addRunArtifact(gpu_numerics_apd_router_ple_test);
+    run_gpu_numerics_apd_router_ple.setCwd(b.path("."));
+    gpu_step.dependOn(&run_gpu_numerics_apd_router_ple.step);
+    b.step("gpu-numerics-apd-router-ple-parity", "Run focused GPU numerics parity test (GDN linear prefill apd bf16 round)").dependOn(&run_gpu_numerics_apd_router_ple.step);
+
     const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
     b.step("gpu-model-compile", "Build gpu-model-parity without running it").dependOn(&b.addInstallArtifact(gpu_parity_test, .{}).step);
     b.step("gpu-prefill-router-compile", "Build gpu-prefill-router-parity without running it").dependOn(&b.addInstallArtifact(prefill_router_test, .{}).step);
@@ -615,6 +634,7 @@ pub fn build(b: *std.Build) void {
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_gdn_attn_lm_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(row_invariance_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue51_coverage_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(gpu_numerics_apd_router_ple_test, .{}).step);
 
     const gdn_prep_parity_test = b.addTest(.{
         .name = "qwen4-gpu-gdn-prep-parity-test",
