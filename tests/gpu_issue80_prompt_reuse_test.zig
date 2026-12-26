@@ -9,11 +9,12 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const qwen4 = @import("qwen4");
-const synth_pack = @import("oq4e_synth_pack.zig");
+const oq4e_synth_pack = @import("oq4e_synth_pack.zig");
+const synth_pack = @import("synth_pack.zig");
 
 const testing = std.testing;
 const abi = qwen4.engine_entry;
-const VOCAB = synth_pack.VOCAB;
+const VOCAB = oq4e_synth_pack.VOCAB;
 const CONTEXT: u32 = 4096;
 const MAX_TOKENS: u32 = 12;
 
@@ -98,7 +99,43 @@ const Conversation = struct {
     }
 };
 
+const Pack = enum {
+    oq4e,
+    hint8,
+    hint4l,
+
+    /// Writes the pack to `dir` and returns its config.
+    fn write(self: Pack, a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) ![]const u8 {
+        if (self == .oq4e) return oq4e_synth_pack.write(a, io, dir);
+        const path = try dir.realPathFileAlloc(io, ".", a);
+        return synth_pack.writeMtpPack(a, io, path, .{
+            .vocab = VOCAB,
+            .layers = 4,
+            .structured_lm_head = false,
+            .seed_base = 0x8000_0000,
+            .experts = if (self == .hint4l) .hint4l else .hint8,
+        });
+    }
+
+    fn options(self: Pack) []const u8 {
+        return if (self == .oq4e) "{\"route\":\"oq4e\"}" else "{\"route\":\"hint8\"}";
+    }
+};
+
+/// Runs `run` on every pack.
 fn withModel(run: *const fn (std.mem.Allocator, *Model) anyerror!void) !void {
+    var failed: ?anyerror = null;
+    for (std.enums.values(Pack)) |pack| {
+        withPack(pack, run) catch |err| {
+            if (err == error.SkipZigTest) return err;
+            std.debug.print("FAILED on pack {s}: {s}\n", .{ @tagName(pack), @errorName(err) });
+            failed = err;
+        };
+    }
+    if (failed) |err| return err;
+}
+
+fn withPack(pack: Pack, run: *const fn (std.mem.Allocator, *Model) anyerror!void) !void {
     const io = std.Io.Threaded.global_single_threaded.io();
     var probe = qs.Context.init(testing.allocator) catch |err| switch (err) {
         error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
@@ -113,7 +150,7 @@ fn withModel(run: *const fn (std.mem.Allocator, *Model) anyerror!void) !void {
     const a = arena.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const config = try synth_pack.write(a, io, tmp.dir);
+    const config = try pack.write(a, io, tmp.dir);
     const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
 
     var dummy: u8 = 0;
@@ -126,7 +163,7 @@ fn withModel(run: *const fn (std.mem.Allocator, *Model) anyerror!void) !void {
         .max_concurrent = 1,
         .memory_budget = 16 * 1024 * 1024 * 1024,
         .settings_json = .{},
-        .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\"}"),
+        .options_json = qwen4.vtable.Str.of(pack.options()),
         .host = &host,
     };
     const engine = abi.loadEngineV2();
@@ -152,8 +189,9 @@ test "#80: the answers of the test pack show a wrong history" {
             const cold: qwen4.vtable.CacheHint = .{ .cold = true, .keep = false };
             var hidden: usize = 0;
             for (HISTORIES) |history| {
-                // Not with 40 new tokens: there the effect of a wrong state has often faded.
-                for ([_]u32{ 1, 3 }) |new| {
+                // With more new tokens the effect of a wrong state can fade: with 40 it often does, with 3
+                // sometimes. So the cases with one new token are the proof.
+                for ([_]u32{1}) |new| {
                     const talk = try Conversation.init(a, history, new);
                     const right = try model.ask(talk.turn2, cold);
                     // State kept after the opener of turn 1 instead of at `history`.
