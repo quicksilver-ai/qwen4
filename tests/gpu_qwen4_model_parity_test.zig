@@ -2798,11 +2798,11 @@ test "qwen4_model live GPU: PleGateSigCore 0-ULP bit-exact vs CPU reference" {
         const g_sqrt = qs.bf16ToF32(qs.f32ToBf16(@sqrt(g_max)));
         const g_sign: f32 = if (g_sc > 0.0) 1.0 else if (g_sc < 0.0) -1.0 else 0.0;
         const g_signed = qs.bf16ToF32(qs.f32ToBf16(g_sqrt * g_sign));
-        const sig: f32 = if (g_signed >= 0.0)
-            1.0 / (1.0 + @exp(-g_signed))
-        else
-            @exp(g_signed) / (1.0 + @exp(g_signed));
-        const expected = qs.f32ToBf16(sig);
+        // Exact MLX Metal `Sigmoid<bfloat>` step-by-step BF16 rounding (Rule F8).
+        const ex_bf = qs.bf16ToF32(qs.f32ToBf16(@exp(@abs(g_signed))));
+        const den_bf = qs.bf16ToF32(qs.f32ToBf16(1.0 + ex_bf));
+        const y_u16 = qs.f32ToBf16(1.0 / den_bf);
+        const expected = if (g_signed < 0.0) y_u16 else qs.f32ToBf16(1.0 - qs.bf16ToF32(y_u16));
         if (out_u16[i] != expected) mismatches += 1;
     }
     try std.testing.expectEqual(@as(usize, 0), mismatches);
@@ -12928,11 +12928,12 @@ test "gpu parity: gdn_prep_ple_nan — PleGateSigCore propagates NaN and stays 0
         const g_sqrt = qs.bf16ToF32(qs.f32ToBf16(@sqrt(g_max)));
         const g_sign: f32 = if (g_sc > 0.0) 1.0 else if (g_sc < 0.0) -1.0 else 0.0;
         const g_signed = qs.bf16ToF32(qs.f32ToBf16(g_sqrt * g_sign));
-        const sig: f32 = if (g_signed >= 0.0)
-            1.0 / (1.0 + @exp(-g_signed))
-        else
-            @exp(g_signed) / (1.0 + @exp(g_signed));
-        try std.testing.expectEqual(qs.f32ToBf16(sig), out_u16[i]);
+        // Exact MLX Metal `Sigmoid<bfloat>` step-by-step BF16 rounding (Rule F8).
+        const ex_bf = qs.bf16ToF32(qs.f32ToBf16(@exp(@abs(g_signed))));
+        const den_bf = qs.bf16ToF32(qs.f32ToBf16(1.0 + ex_bf));
+        const y_u16 = qs.f32ToBf16(1.0 / den_bf);
+        const expected = if (g_signed < 0.0) y_u16 else qs.f32ToBf16(1.0 - qs.bf16ToF32(y_u16));
+        try std.testing.expectEqual(expected, out_u16[i]);
     }
     try std.testing.expectEqual(qs.f32ToBf16(1.0), out_u16[254]);
     try std.testing.expectEqual(qs.f32ToBf16(0.0), out_u16[255]);

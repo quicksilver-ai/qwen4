@@ -3876,7 +3876,7 @@ pub const graph_qwen4_dense_sdpa_tree_d256_bf16: tree.Graph = .{
                 .cpp_header = "qwen4_model/dense_sdpa_tree.qkh.hpp",
             },
             CONSTRAINTS_8,
-            4352, // outputs[32*32] (4096 B) + max_scores[32] (128 B) + sum_exp_scores[32] (128 B)
+            16384, // 4 x 32x32 conflict-free XOR-swizzled f32 transpose planes (16384 B; max/sum alias [0..256))
             makeRefFn("dense_sdpa_tree_d256_core"),
             METAL_ONLY_BACKEND,
             .{ .in = &node_dense_sdpa_tree_loader, .store = &node_dense_sdpa_tree_store },
