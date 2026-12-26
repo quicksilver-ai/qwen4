@@ -8289,13 +8289,10 @@ test "qwen4 branching-tree verify + 4-subsystem path-gather commit matches seque
                 var acc: f32 = 0.0;
                 for (0..k_size) |k| {
                     const row_i: usize = @intCast(tap_s[r * k_size + k]);
-                    acc += qs.bf16ToF32(cat_s[row_i * ch + c]) * qs.bf16ToF32(cw_s[c * k_size + k]);
+                    acc = @mulAdd(f32, qs.bf16ToF32(cat_s[row_i * ch + c]), qs.bf16ToF32(cw_s[c * k_size + k]), acc);
                 }
                 const conv_bf: f32 = qs.bf16ToF32(qs.f32ToBf16(acc));
-                const sig: f32 = if (conv_bf >= 0.0)
-                    (1.0 / (1.0 + @exp(-conv_bf)))
-                else
-                    (@exp(conv_bf) / (1.0 + @exp(conv_bf)));
+                const sig: f32 = qs.bf16ToF32(qs.f32ToBf16(1.0 / (1.0 + @exp(-conv_bf))));
                 const conv_act: f32 = qs.bf16ToF32(qs.f32ToBf16(conv_bf * sig));
                 const flat = r * ch + c;
                 const addend: f32 = qs.bf16ToF32(qs.f32ToBf16(qs.bf16ToF32(gv_s[flat]) + conv_act));
