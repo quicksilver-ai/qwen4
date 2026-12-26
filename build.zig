@@ -263,22 +263,32 @@ pub fn build(b: *std.Build) void {
     b.getInstallStep().dependOn(&b.addInstallFile(b.path("NOTICE"), "NOTICE").step);
     b.getInstallStep().dependOn(&b.addInstallFile(b.path("THIRD-PARTY-MLX.txt"), "THIRD-PARTY-MLX.txt").step);
 
-    // ── Host unit + KGDAG contract test step (0 GPU calls — CI safe) ─────────
-    const test_step = b.step("test", "Run host unit, recipe, ABI, and 12-graph KGDAG tests for qwen4");
+    // ── Host unit + KGDAG contract test step (opens no GPU device) ───────────
+    // `QWEN4_HOST_TEST` makes `src/shared/gpu_device.zig` refuse every device, so this step can run
+    // beside GPU work. A test that needs a device belongs in `tests/gpu_*.zig` and `gpu-test`.
+    const test_step = b.step("test", "Run host unit, recipe, ABI, and 12-graph KGDAG tests for qwen4 (opens no GPU device)");
+    const addHostTest = struct {
+        fn run(owner: *std.Build, step: *std.Build.Step, t: *std.Build.Step.Compile) void {
+            const run_t = owner.addRunArtifact(t);
+            run_t.setCwd(owner.path("."));
+            run_t.setEnvironmentVariable("QWEN4_HOST_TEST", "1");
+            step.dependOn(&run_t.step);
+        }
+    }.run;
 
     const unit_tests = b.addTest(.{
         .name = "qwen4-unit-test",
         .root_module = qwen4_mod,
         .filters = filters,
     });
-    test_step.dependOn(&b.addRunArtifact(unit_tests).step);
+    addHostTest(b, test_step, unit_tests);
 
     const model_group_test = b.addTest(.{
         .name = "qwen4-model-group-test",
         .root_module = qwen4_model_mod,
         .filters = filters,
     });
-    test_step.dependOn(&b.addRunArtifact(model_group_test).step);
+    addHostTest(b, test_step, model_group_test);
 
     const host_test_files = [_]struct { name: []const u8, path: []const u8, needs_qwen4: bool, needs_qs: bool = false }{
         .{ .name = "qwen4-config-route-integ-test", .path = "tests/config_route_test.zig", .needs_qwen4 = true },
@@ -290,6 +300,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "qwen4-spec-ple-test", .path = "tests/spec_ple_test.zig", .needs_qwen4 = true },
         .{ .name = "qwen4-checkpoint-loader-test", .path = "tests/checkpoint_loader_test.zig", .needs_qwen4 = true },
         .{ .name = "qwen4-pack-fs-test", .path = "tests/pack_fs_test.zig", .needs_qwen4 = true },
+        .{ .name = "qwen4-host-no-device-test", .path = "tests/host_no_device_test.zig", .needs_qwen4 = true },
         .{ .name = "qwen4-forward-plan-test", .path = "tests/forward_plan_test.zig", .needs_qwen4 = true },
         .{ .name = "qwen4-oq4e-pack-layout-test", .path = "tests/oq4e_pack_layout_test.zig", .needs_qwen4 = true },
         .{ .name = "qwen4-plan-open-test", .path = "tests/plan_open_test.zig", .needs_qwen4 = true },
@@ -314,9 +325,7 @@ pub fn build(b: *std.Build) void {
             }),
             .filters = filters,
         });
-        const run_t = b.addRunArtifact(t);
-        run_t.setCwd(b.path("."));
-        test_step.dependOn(&run_t.step);
+        addHostTest(b, test_step, t);
     }
 
     // ── Metal 4.0 LLVM AIR Lint (all 16 qwen4_model shaders, CPU-only, <1s) ──
@@ -677,7 +686,44 @@ pub fn build(b: *std.Build) void {
     gpu_step.dependOn(&run_gpu_numerics_apd_router_ple.step);
     b.step("gpu-numerics-apd-router-ple-parity", "Run focused GPU numerics parity test (GDN linear prefill apd bf16 round)").dependOn(&run_gpu_numerics_apd_router_ple.step);
 
+    // Device tests of single kernels and of the executor's arenas (#107: `test` opens no device).
+    const device_test_step = b.step("gpu-device-parity", "Run the kernel and arena tests that need a GPU device");
+    const model_group_gpu_test = b.addTest(.{
+        .name = "qwen4-gpu-model-group-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_model_group_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4_model", .module = qwen4_model_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const executor_arena_test = b.addTest(.{
+        .name = "qwen4-gpu-executor-arena-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_executor_arena_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    for ([_]*std.Build.Step.Compile{ model_group_gpu_test, executor_arena_test }) |t| {
+        const run_t = b.addRunArtifact(t);
+        run_t.setCwd(b.path("."));
+        device_test_step.dependOn(&run_t.step);
+    }
+    gpu_step.dependOn(device_test_step);
+
     const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
+    gpu_compile_step.dependOn(&b.addInstallArtifact(model_group_gpu_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(executor_arena_test, .{}).step);
     b.step("gpu-model-compile", "Build gpu-model-parity without running it").dependOn(&b.addInstallArtifact(gpu_parity_test, .{}).step);
     b.step("gpu-prefill-router-compile", "Build gpu-prefill-router-parity without running it").dependOn(&b.addInstallArtifact(prefill_router_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(gpu_parity_test, .{}).step);

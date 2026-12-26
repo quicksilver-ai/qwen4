@@ -1,0 +1,304 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Tests of the executor's arenas on a real device. They were in `src/metal_executor.zig`, but
+//! `zig build test` opens no device (#107). The checks of planned sizes stay there as host tests.
+
+const std = @import("std");
+const qs = @import("quicksilver");
+const qwen4 = @import("qwen4");
+const config = qwen4.config;
+const kv_cache = qwen4.kv_cache;
+const forward_dataflow = qwen4.routes.forward_dataflow;
+const metal_executor = qwen4.metal_executor;
+const MAX_STEP_TOKENS = metal_executor.MAX_STEP_TOKENS;
+const MAX_PREFILL_CHUNK = metal_executor.MAX_PREFILL_CHUNK;
+
+test "metal_executor: state and scratch arenas of the 40-layer Qwen4-35B-A3B-HINT4L plan hold their tensors exactly (ctx=32768 chunk=18432)" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    const cfg: config.Config = .{
+        .vocab_size = 248320,
+        .hidden_size = 2048,
+        .num_hidden_layers = 40,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .max_position_embeddings = 32768,
+        .full_attention_interval = 4,
+        .rms_norm_eps = 1e-6,
+        .hc_count = 4,
+        .hc_lowrank = 256,
+        .has_ple = true,
+        .ple_layer_idx = 1,
+        .ple_conv_kernel = 6,
+        .ple = .{ .ngram_size = 5, .heads_per_ngram = 4, .ngram_vocab_size_base = 1024, .divisible_by = 512, .split_parts = 1, .seed = 10007 },
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+        .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
+        .hint8 = .{ .is_hint4l_experts = true, .block_size = 256, .hadamard = 256 },
+    };
+    const budget = kv_cache.estimateSlotBudget(cfg, 32768);
+    const state_spec: metal_executor.SlotStateSpec = .{
+        .max_concurrent = 1,
+        .gdn_layers = budget.gdn_layers,
+        .full_attn_layers = budget.full_attn_layers,
+        .use_gdn_pingpong = true,
+        .gdn_state_f32 = cfg.gdn_state_f32,
+        .gdn_hv = 32,
+        .gdn_dk = 128,
+        .conv_hist = 3,
+        .gdn_qkv_dim = 8192,
+        .num_key_value_heads = cfg.num_key_value_heads,
+        .kv_cap = 32768,
+        .head_dim = cfg.head_dim,
+        .qsa_pool_blocks = 8192,
+        .qsa_hd = 128,
+        .qsa_blk_sz = 4,
+        .has_ple_layer = true,
+        .ple_state_len = 25,
+        .ple_c_tot = 8192,
+        .vocab_size = cfg.vocab_size,
+    };
+    const planned_st = try metal_executor.planStateArenaBytes(alloc, state_spec);
+    var arm_b_caps = forward_dataflow.FastWeightCaps.all_fast;
+    arm_b_caps.transient_hint4l_unpack = true;
+    const planned_sc_b = forward_dataflow.computeExecutorScratchBytesWithCaps(cfg, .hint8, 32768, 18432, MAX_STEP_TOKENS, 32, 16, 128, 512, 2048, 6, true, 16, arm_b_caps);
+
+    var ctx = qs.Context.init(alloc) catch return error.SkipZigTest;
+    defer ctx.deinit();
+
+    // The state arena has exactly the planned bytes, with no slack.
+    var st_arena = try ctx.createArena(@intCast(std.mem.alignForward(u64, planned_st, 4096)));
+    defer st_arena.deinit();
+    var sink: metal_executor.StateArenaSink = .{ .load = &st_arena };
+    const slots = try metal_executor.buildSlotStatesWithSink(alloc, &sink, state_spec);
+    defer {
+        for (slots) |*sl| metal_executor.freeSlotStateSlices(alloc, sl);
+        alloc.free(slots);
+    }
+    try testing.expectEqual(planned_st, @as(u64, st_arena.offset));
+
+    // Below HINT4L_UNPACK_MIN_M no experts are unpacked. From there on, they lie behind the HC phase.
+    var sc_arena = try ctx.createArena(@intCast(planned_sc_b));
+    defer sc_arena.deinit();
+    for ([_]u32{ 67, 511, 512, 18432 }) |test_m| {
+        try sc_arena.reset();
+        const sp = forward_dataflow.buildScratchBufferPlan(.{
+            .cfg = cfg,
+            .active_route = .hint8,
+            .regime = .prefill,
+            .tokens_in_step = test_m,
+            .qsa_nb = 8192,
+            .gdn_hv = 32,
+            .gdn_hk = 16,
+            .gdn_dk = 128,
+            .sh_inter = 512,
+            .ple_emb_dim = 2048,
+            .ple_k_size = 6,
+            .has_ple = true,
+            .ple_n_heads = 16,
+            .ple_ngram_size = 6,
+            .emit_logits = true,
+            .fast_caps = arm_b_caps,
+        });
+        const sc = try sp.allocTensors(&sc_arena);
+        if (test_m < forward_dataflow.HINT4L_UNPACK_MIN_M) {
+            try testing.expect(sc.moe_h4l_gu_i8 == null);
+            try testing.expect(sc.moe_h4l_dn_i8 == null);
+            try testing.expect(sc.coop_tiles == null);
+            try testing.expect(sc.moe_y1 != null);
+        } else {
+            try testing.expect(sc.moe_h4l_gu_i8 != null);
+            try testing.expect(sc.moe_h4l_dn_i8 != null);
+            try testing.expect(sc.moe_h4l_gu_i8.?.byteOffset() >= sc.hc_phase_end);
+        }
+    }
+}
+
+test "metal_executor: scratch arena sized from (context=32768, chunk=512) holds multi-chunk prefill up to full context and refuses undersized arena at load" {
+    const testing = std.testing;
+    const cfg_json =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":1048576,
+        \\"full_attention_interval":4,"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],"ple_conv_kernel_size":6,
+        \\"ngram_size":5,"heads_per_ngram":4,"num_experts":256,"num_experts_per_tok":8,
+        \\"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        \\"indexer_n_heads":4,"indexer_head_dim":128,"indexer_budget":2048,"indexer_compress_ratio":4},
+        \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
+    ;
+    const cfg = try config.parseConfigJson(testing.allocator, cfg_json);
+    const context_window: u32 = 32768;
+    const qsa_nb: u32 = (context_window + cfg.qsa.compress_ratio - 1) / cfg.qsa.compress_ratio;
+    const gdn_hv: u32 = 32;
+    const gdn_hk: u32 = 16;
+    const gdn_dk: u32 = 128;
+
+    const arena_bytes = forward_dataflow.computeExecutorScratchBytes(
+        cfg,
+        .hint8,
+        context_window,
+        MAX_PREFILL_CHUNK,
+        MAX_STEP_TOKENS,
+        gdn_hv,
+        gdn_hk,
+        gdn_dk,
+        cfg.shared_expert_intermediate_size,
+        cfg.hidden_size,
+        cfg.ple_conv_kernel,
+        cfg.has_ple,
+        16,
+    );
+    // Phase-overlaid scratch for 35B M=512 + ctx=32768 (fallback caps): strictly > 50 MiB and < 200 MiB.
+    try testing.expect(arena_bytes > 50 * 1024 * 1024);
+    try testing.expect(arena_bytes < 200 * 1024 * 1024);
+
+    // Dry-run every chunk of a 17,725-token prompt AND a full 32,768-token prompt on a real arena.
+    var ctx = qs.Context.init(testing.allocator) catch return error.SkipZigTest;
+    defer ctx.deinit();
+
+    // 1) Undersized arena MUST fail cleanly at startup dry-run with `ArenaOutOfMemory`.
+    var too_small = try ctx.createArena(@intCast(arena_bytes / 2));
+    defer too_small.deinit();
+    const worst_spec: forward_dataflow.StepScratchSpec = .{
+        .cfg = cfg,
+        .active_route = .hint8,
+        .regime = .prefill,
+        .tokens_in_step = MAX_PREFILL_CHUNK,
+        .qsa_nb = qsa_nb,
+        .gdn_hv = gdn_hv,
+        .gdn_hk = gdn_hk,
+        .gdn_dk = gdn_dk,
+        .sh_inter = cfg.shared_expert_intermediate_size,
+        .ple_emb_dim = cfg.hidden_size,
+        .ple_k_size = cfg.ple_conv_kernel,
+        .has_ple = cfg.has_ple,
+        .ple_n_heads = 16,
+        .ple_ngram_size = cfg.ple.ngram_size,
+        .emit_logits = true,
+    };
+    try testing.expectError(error.ArenaOutOfMemory, forward_dataflow.dryRunVerifyScratch(&too_small, worst_spec));
+
+    // 2) Properly sized arena succeeds across ALL chunks of a 17,725-token AND full 32,768-token prompt + verify.
+    var ok_arena = try ctx.createArena(@intCast(arena_bytes));
+    defer ok_arena.deinit();
+    for ([_]u32{ 17725, context_window }) |prompt_len| {
+        var pos: u32 = 0;
+        var chunks: u32 = 0;
+        while (pos < prompt_len) {
+            const chunk_len: u32 = @min(MAX_PREFILL_CHUNK, prompt_len - pos);
+            var sp = worst_spec;
+            sp.tokens_in_step = chunk_len;
+            sp.emit_logits = (pos + chunk_len == prompt_len);
+            const used = try forward_dataflow.dryRunVerifyScratch(&ok_arena, sp);
+            try testing.expect(used <= arena_bytes);
+            pos += chunk_len;
+            chunks += 1;
+        }
+        try testing.expect(chunks > 1);
+    }
+    var ver_spec = worst_spec;
+    ver_spec.regime = .tree_verify;
+    ver_spec.tokens_in_step = MAX_STEP_TOKENS;
+    _ = try forward_dataflow.dryRunVerifyScratch(&ok_arena, ver_spec);
+
+    // 3) Large recipe prefill chunks (`2048`, `4096`, `8192`, `18432`) size monotonically and
+    //    `18432` dry-runs across a full 32,768-token prompt (2 chunks: 18432 + 14336).
+    var prev_bytes: u64 = arena_bytes;
+    for ([_]u32{ 2048, 4096, 8192, 18432 }) |chunk_sz| {
+        const b = forward_dataflow.computeExecutorScratchBytes(
+            cfg,
+            .hint8,
+            context_window,
+            chunk_sz,
+            MAX_STEP_TOKENS,
+            gdn_hv,
+            gdn_hk,
+            gdn_dk,
+            cfg.shared_expert_intermediate_size,
+            cfg.hidden_size,
+            cfg.ple_conv_kernel,
+            cfg.has_ple,
+            16,
+        );
+        try testing.expect(b > prev_bytes);
+        prev_bytes = b;
+    }
+    const chunk_18k: u32 = 18432;
+    var ok_18k = try ctx.createArena(@intCast(prev_bytes));
+    defer ok_18k.deinit();
+    var pos32: u32 = 0;
+    var chunks32: u32 = 0;
+    while (pos32 < context_window) {
+        const clen: u32 = @min(chunk_18k, context_window - pos32);
+        var sp = worst_spec;
+        sp.tokens_in_step = clen;
+        sp.emit_logits = (pos32 + clen == context_window);
+        const used = try forward_dataflow.dryRunVerifyScratch(&ok_18k, sp);
+        try testing.expect(used <= prev_bytes);
+        pos32 += clen;
+        chunks32 += 1;
+    }
+    try testing.expectEqual(@as(u32, 2), chunks32);
+
+    // 4) Real served fast-weight caps at chunk=18432 + ctx=32768 MUST stay under 2.15 GiB and dry-run cleanly.
+    const fast_18k_bytes = forward_dataflow.computeExecutorScratchBytesWithCaps(
+        cfg,
+        .hint8,
+        context_window,
+        chunk_18k,
+        MAX_STEP_TOKENS,
+        gdn_hv,
+        gdn_hk,
+        gdn_dk,
+        cfg.shared_expert_intermediate_size,
+        cfg.hidden_size,
+        cfg.ple_conv_kernel,
+        cfg.has_ple,
+        16,
+        forward_dataflow.FastWeightCaps.all_fast,
+    );
+    try testing.expect(fast_18k_bytes < 2200 * 1024 * 1024);
+    var ok_fast_18k = try ctx.createArena(@intCast(fast_18k_bytes));
+    defer ok_fast_18k.deinit();
+    var fast_sp = worst_spec;
+    fast_sp.tokens_in_step = chunk_18k;
+    fast_sp.fast_caps = forward_dataflow.FastWeightCaps.all_fast;
+    const fast_used = try forward_dataflow.dryRunVerifyScratch(&ok_fast_18k, fast_sp);
+    try testing.expect(fast_used <= fast_18k_bytes);
+}
+
+test "metal_executor: arena residency audit proves empty pre-wire, full wire, and graceful limit refusal" {
+    const testing = std.testing;
+    var ctx = qs.Context.init(testing.allocator) catch return error.SkipZigTest;
+    defer ctx.deinit();
+    if (!ctx.holdContext().hasOwnerResidency()) return error.SkipZigTest;
+
+    var a1 = try ctx.createArena(64 * 1024);
+    defer a1.deinit();
+    var a2 = try ctx.createArena(64 * 1024);
+    defer a2.deinit();
+
+    const arenas = [_]*const qs.Arena{ &a1, &a2 };
+    const before = metal_executor.inspectArenaResidency(&ctx, &arenas);
+    try testing.expectEqual(@as(usize, 0), before.wired_count);
+    try testing.expectEqual(@as(usize, 2), before.total_count);
+    try testing.expectEqual(@as(usize, 0), before.rset_slots);
+    try testing.expectEqual(@as(u64, 0), before.wired_bytes);
+    try testing.expectEqualStrings("unwired", before.statusTag());
+
+    try testing.expect(a1.buf.wire());
+    const partial = metal_executor.inspectArenaResidency(&ctx, &arenas);
+    try testing.expectEqual(@as(usize, 1), partial.wired_count);
+    try testing.expectEqual(@as(usize, 1), partial.rset_slots);
+    try testing.expectEqual(@as(u64, a1.capacity()), partial.wired_bytes);
+    try testing.expectEqualStrings("partial_limit_refused", partial.statusTag());
+
+    try testing.expect(a2.buf.wire());
+    const after = metal_executor.inspectArenaResidency(&ctx, &arenas);
+    try testing.expectEqual(@as(usize, 2), after.wired_count);
+    try testing.expectEqual(@as(usize, 2), after.rset_slots);
+    try testing.expectEqual(@as(u64, a1.capacity() + a2.capacity()), after.wired_bytes);
+    try testing.expectEqualStrings("all_wired", after.statusTag());
+}

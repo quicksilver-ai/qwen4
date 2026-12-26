@@ -31,6 +31,7 @@ const route = @import("route.zig");
 const route_types = @import("routes/types.zig");
 const fallback_guard = @import("shared/fallback_guard.zig");
 const gguf = @import("shared/gguf_weights.zig");
+const gpu_device = @import("shared/gpu_device.zig");
 const pack_fs = @import("shared/pack_fs.zig");
 const rdna_plan = @import("routes/rdna/plan.zig");
 
@@ -959,7 +960,7 @@ pub const RdnaExecutor = struct {
         const resolved_chunk = @min(route.resolvePrefillChunk(prefill_chunk, context_window), MAX_PREFILL_CHUNK);
         const conc: u32 = try validateConcurrency(max_concurrent);
 
-        var ctx = qs.Context.initBackend(allocator, .rdna4_hsa) catch return error.RdnaHsaUnavailable;
+        var ctx = try gpu_device.openRdnaContext(allocator);
         errdefer ctx.deinit();
 
         var arch_buf: [64]u8 = @splat(0);
