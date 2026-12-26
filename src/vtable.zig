@@ -454,7 +454,9 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
         opts.effectivePrefillRouter(),
     );
     const turn_bytes: u64 = if (opts.prompt_reuse)
-        TurnState.planBytes(alloc, state_spec) catch |err| return verdictFromOpenError(err, &refusal)
+        std.mem.alignForward(u64, TurnState.planBytes(alloc, state_spec) catch |err| {
+            return verdictFromOpenError(err, &refusal);
+        }, 4096)
     else
         0;
     bytes.* = state_bytes + turn_bytes + scratch_bytes;

@@ -2840,7 +2840,8 @@ fn cReportJson(e: *anyopaque, what: Report, out_buf: ?[*]u8, cap: usize) callcon
 }
 
 /// Frees the copy of the last conversation (#80). While a request runs it frees nothing and returns 0,
-/// because that request may use the copy.
+/// because that request may use the copy. 0 can also mean that there was nothing to free. So after a 0, a host
+/// that needs the memory asks again when `status` shows no running request.
 fn cTrim(e: *anyopaque, _: u64) callconv(.c) u64 {
     const rt = EngineHandles.acquireLive(e) orelse return 0;
     defer EngineHandles.releaseLive(rt);
