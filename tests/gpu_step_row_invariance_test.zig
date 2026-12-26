@@ -309,8 +309,14 @@ const variants = [_]Variant{
     .{ .name = "+ PLE", .layers = 1, .ple = true },
     .{ .name = "+ dense attention", .layers = 2 },
     .{ .name = "+ sparse attention, no tail", .layers = 2, .pos = 4096 },
+    .{ .name = "+ sparse attention, tail 1", .layers = 2, .pos = 4097 },
     .{ .name = "+ sparse attention, tail 2", .layers = 2, .pos = 4098 },
+    .{ .name = "+ sparse attention, tail 3", .layers = 2, .pos = 4099 },
+    .{ .name = "+ attention, dense to sparse", .layers = 2, .pos = 2046 },
 };
+
+/// A check step that is not repeatable cannot be equal to plain decode either.
+const REPEATS = 20;
 
 const tokens = [_]u32{ 101, 201, 202, 301, 302, 303, 401, 402 };
 const chain = [_]i16{ -1, 0, 1, 2, 3, 4, 5, 6 };
@@ -456,10 +462,14 @@ fn runAll(kind: Experts) !void {
             };
             const first = try alloc.dupe(f32, st.logits_f32.hostSlice(f32).?[0 .. n * VOCAB]);
             defer alloc.free(first);
-            st = work.state(&pristine, v.pos, v.ple, true);
-            _ = try fd.executeForwardStepTree(&ctx, &sc, &weights, cfg, .hint8, .tree_verify, tokens[0..n], &tree, &st, true, null, nh_opt, &tel);
-            if (!std.mem.eql(u8, std.mem.sliceAsBytes(first), std.mem.sliceAsBytes(st.logits_f32.hostSlice(f32).?[0 .. n * VOCAB]))) {
-                std.debug.print("[step row invariance] {s} {s}, linear M={d}: a second run gives other logits\n", .{ @tagName(kind), v.name, n });
+            var changed: usize = 0;
+            for (0..REPEATS) |_| {
+                st = work.state(&pristine, v.pos, v.ple, true);
+                _ = try fd.executeForwardStepTree(&ctx, &sc, &weights, cfg, .hint8, .tree_verify, tokens[0..n], &tree, &st, true, null, nh_opt, &tel);
+                if (!std.mem.eql(u8, std.mem.sliceAsBytes(first), std.mem.sliceAsBytes(st.logits_f32.hostSlice(f32).?[0 .. n * VOCAB]))) changed += 1;
+            }
+            if (changed > 0) {
+                std.debug.print("[step row invariance] {s} {s}, linear M={d}: {d} of {d} repeats give other logits\n", .{ @tagName(kind), v.name, n, changed, REPEATS });
                 failed = true;
             }
             var c: Count = .{};
