@@ -445,6 +445,7 @@ const SyntheticVariant = struct {
     ple_k4: bool = true,
     ple_emb_dim: i32 = 1024,
     ple_on_l0: bool = false,
+    prefill_router: route.PrefillRouter = route.DEFAULT_PREFILL_ROUTER,
     ms: []const usize,
     kv_positions: []const u32,
 };
@@ -621,7 +622,8 @@ fn buildSyntheticWeights(
         .allocator = allocator,
         .prefix = "model.language_model",
         .active_route = v.active_route,
-        .embed_tokens = .{ .bf16 = try arena.allocTensor(&.{ VOCAB, H }, .bfloat16) },
+        .prefill_router = v.prefill_router,
+        .embed_tokens = .{.bf16 = try arena.allocTensor(&.{ VOCAB, H }, .bfloat16) },
         .lm_head = if (oq4e_real_q8) try allocAffineQ6G64Linear(arena, VOCAB, H) else try makeLin(arena, v.active_route, VOCAB, H),
         .final_mixer = final_mixer,
         .layers = layers,
@@ -1016,6 +1018,20 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .ms = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 32, 62, 64, 512 },
             .kv_positions = &.{0},
         },
+        // Recipe-selected INT8 prefill router override (`prefill_router=int8`) on `routes/hint8`:
+        // captures `encodeMoeRouterTopkGatePrefillI8` into `qwen4_served.metallib` alongside the
+        // default BF16 prefill router (`rt_jit == 0` under both `bf16` and `int8`).
+        .{
+            .active_route = .hint8,
+            .expert_kind = .hint4l,
+            .joined = true,
+            .ple_format = .hint4xl_g16_m8,
+            .ple_k4 = true,
+            .ple_emb_dim = 1024,
+            .prefill_router = .int8,
+            .ms = &.{ 16, 32, 64, 512, 1024 },
+            .kv_positions = &.{0},
+        },
         // Unjoined fallback paths (`joined=false`, `.bf16` PLE) so synthetic/test fixtures also hit 0 JIT:
         .{
             .active_route = .hint8,
@@ -1092,7 +1108,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
 
         var weights = try buildSyntheticWeights(allocator, &w_arena, cfg, v);
         defer weights.deinit();
-        const scratch_bytes = forward_dataflow.computeExecutorScratchBytesWithCaps(
+        const scratch_bytes = forward_dataflow.computeExecutorScratchBytesFull(
             cfg,
             v.active_route,
             ctx_win,
@@ -1107,6 +1123,9 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             true,
             ple_nh.n_heads,
             forward_dataflow.FastWeightCaps.fromWeights(&weights, true),
+            0,
+            0,
+            v.prefill_router,
         );
         var sc_arena = try ctx.createArena(@intCast(scratch_bytes));
         defer sc_arena.deinit();
@@ -1334,7 +1353,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
 
             // Capture branching-tree verify across ALL widths `W = 3..8`, BOTH dense (`kl_rem == 0`
             // via `kv_pos = 32 - W` -> `total_kv = 32` AND `kl_rem != 0` via `kv_pos = 16` ->
-            // `total_kv = 16 + W` so `sdpaMlxBf16Masked(.full_nax_stock)` captures BOTH `fc[201]`
+            // `total_kv = 16 + W` so `mlx_sdpa_stock.dispatchFull` captures BOTH `fc[201]`
             // variants) AND sparse QSA (`kv_pos = 2060, 2062, 2063` hitting `n_new = 0, 1, 2`),
             // PLUS both `ple_conv_valid = false` (`has_prev = false`) and `true` (`has_prev = true`)
             // so `encodeVerify1DispTree` (TL=3..8), `encodeTreeDecSoloMultiq(tree_mode=true)` (W=3..8),
@@ -1747,6 +1766,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     &d3_enc,
                     null,
                     null,
+                    false,
                     &sc_arena,
                     &prep,
                     &weights,
@@ -1972,6 +1992,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                             &qt_enc,
                             null,
                             null,
+                            false,
                             &sc_arena,
                             &prep_qt,
                             &weights,
@@ -2254,8 +2275,74 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 });
             }
         }
+        const hc_sigtab = try hc_arena.allocTensor(&.{65536}, .bfloat16);
+        const hc_act = try hc_arena.allocTensor(&.{ 1, 256 }, .bfloat16);
+        for ([_]bool{ false, true }) |with_wr| {
+            for ([_]bool{ false, true }) |with_ij| {
+                _ = try turbonax_hc.encodeHcAffineQ8G64PrefillNorm(ctx.dev, &ctx.pipelines, &hc_enc, .{
+                    .h_in = hc_h,
+                    .norm_w = hc_nw,
+                    .inject_w = if (with_ij) hc_inj.affine.w_q else null,
+                    .inject_s = if (with_ij) hc_inj.affine.scales else null,
+                    .inject_b = if (with_ij) hc_inj.affine.biases else null,
+                    .sigtab = if (with_ij) hc_sigtab else null,
+                    .prev_out = if (with_wr) hc_po else null,
+                    .prev_inj = if (with_wr) hc_pi else null,
+                    .xn = hc_xn,
+                    .h_next = if (with_wr) hc_hn else null,
+                    .inj = if (with_ij) hc_ij else null,
+                });
+            }
+        }
+        _ = try turbonax_hc.encodeHcAffineQ8G64PrefillUpMix(ctx.dev, &ctx.pipelines, &hc_enc, .{
+            .act = hc_act,
+            .up_w = hc_up.affine.w_q,
+            .up_s = hc_up.affine.scales,
+            .up_b = hc_up.affine.biases,
+            .xn = hc_xn,
+            .sigtab = hc_sigtab,
+            .mixed = hc_mix,
+        });
         hc_enc.end();
         _ = try hc_cb.commitAndWait();
+
+        // Capture `.qmm_dq_thin` (turbonax#89: transient Q8 dequant + stock thin NAX BF16 GEMM
+        // for `M >= 4096, N <= 32`) on both aligned (`M=4096`) and unaligned (`M=4097`) row counts
+        // across all three thin oQ4e shapes (`in_proj_ab` 32x2048, `hc_block_inject` 4x8192,
+        // `shared_expert_gate` 1x2048) so `rt_jit == 0` on 4K and 17.7K prompts.
+        var thin_arena = try ctx.createArena(96 * 1024 * 1024);
+        defer thin_arena.deinit();
+        const thin_shapes = [_]struct { n: i32, k: i32 }{
+            .{ .n = 32, .k = 2048 },
+            .{ .n = 4, .k = 8192 },
+            .{ .n = 1, .k = 2048 },
+        };
+        for (thin_shapes) |sh| {
+            for ([_]i32{ 4096, 4097 }) |m_thin| {
+                try thin_arena.reset();
+                const thin_scratch = try thin_arena.allocTensor(&.{ 256 * 1024 }, .float32);
+                const w_af = try allocAffineQ8G64Linear(&thin_arena, sh.n, sh.k);
+                const x_t = try thin_arena.allocTensor(&.{ m_thin, sh.k }, .bfloat16);
+                const y_t = try thin_arena.allocTensor(&.{ m_thin, sh.n }, .bfloat16);
+                var thin_cb = try ctx.beginCommandBuffer(false);
+                defer thin_cb.release();
+                var thin_enc = try thin_cb.beginComputeConcurrent();
+                _ = try turbonax_nax_bf16.affine_matmul.encodeAffineMatmul(
+                    &ctx.dev,
+                    &ctx.pipelines,
+                    &thin_enc,
+                    .{ .bits = 8, .group_size = 64 },
+                    x_t,
+                    w_af.affine.w_q,
+                    w_af.affine.scales,
+                    w_af.affine.biases,
+                    y_t,
+                    thin_scratch,
+                );
+                thin_enc.end();
+                _ = try thin_cb.commitAndWait();
+            }
+        }
     }
 }
 
@@ -2264,8 +2351,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
 pub fn collectServedKernels(allocator: Allocator) !std.ArrayList(CapturedKernel) {
     _ = std.c.pthread_mutex_lock(&g_state_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_state_mu);
-    forward_dataflow.setFallbackDebugModeForTest(.off);
-    defer forward_dataflow.setFallbackDebugModeForTest(null);
+    const fb_scope = forward_dataflow.pushScopedFallbackDebugMode(.off);
+    defer fb_scope.restore();
 
     var list: std.ArrayList(CapturedKernel) = .empty;
     errdefer freeCaptured(allocator, &list);
@@ -2309,8 +2396,8 @@ pub fn warmServedPipelines(
     if (comptime builtin.os.tag != .macos) return 0;
     _ = std.c.pthread_mutex_lock(&g_state_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_state_mu);
-    forward_dataflow.setFallbackDebugModeForTest(.off);
-    defer forward_dataflow.setFallbackDebugModeForTest(null);
+    const fb_scope = forward_dataflow.pushScopedFallbackDebugMode(.off);
+    defer fb_scope.restore();
 
     var state: CaptureState = .{
         .allocator = allocator,
@@ -2362,6 +2449,95 @@ test "served_capture: captures both inline 4-bit (ko32_f2 <=2048, ko64_f1 <=5120
     try std.testing.expect(saw_s2_inline_bm64);
     try std.testing.expect(saw_s2_direct_bm32);
     try std.testing.expect(saw_s2_direct_bm64);
+}
+
+test "served_capture: warmServedPipelines does not mutate process-global fallback_debug_mode for concurrent live model (#43)" {
+    if (comptime builtin.os.tag != .macos) return;
+    const alloc = std.testing.allocator;
+
+    const prev_mode = forward_dataflow.fallbackDebugMode();
+    defer forward_dataflow.setFallbackDebugModeForTest(prev_mode);
+    forward_dataflow.setFallbackDebugModeForTest(.strict);
+
+    // Build a minimal non-recursive mock real_ctx so warmServedPipelines exercises its full
+    // pipeline-warming path on CPU without touching a Metal device or global DeviceFacts.ledger.
+    const NoopWarm = struct {
+        fn compile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
+            return .{
+                .raw = @ptrCast(&g_dummy_kernel_tok),
+                .max_threads_per_block = 1024,
+                .warp_size = 32,
+                .static_tg_memory_bytes = 0,
+                .written_slots = null,
+            };
+        }
+        fn compileFc(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode, _: *const qs.FnConstants) qs.Error!qs.backend.CompiledKernel {
+            return .{
+                .raw = @ptrCast(&g_dummy_kernel_tok),
+                .max_threads_per_block = 1024,
+                .warp_size = 32,
+                .static_tg_memory_bytes = 0,
+                .written_slots = null,
+            };
+        }
+    };
+    var noop_vtable = mock_vtable;
+    noop_vtable.kernelCompile = NoopWarm.compile;
+    noop_vtable.kernelCompileFc = NoopWarm.compileFc;
+
+    var warm_mc = try makeMockContext(alloc, null);
+    defer {
+        warm_mc.ctx.deinit();
+        if (warm_mc.owned_facts) |of| {
+            of.ledger.deinit();
+            alloc.destroy(of);
+        }
+    }
+    warm_mc.ctx.dev.vt = &noop_vtable;
+
+    const Shared = struct {
+        ready: std.atomic.Value(bool) = .init(false),
+        stop: std.atomic.Value(bool) = .init(false),
+        mode_violations: std.atomic.Value(usize) = .init(0),
+        guard_violations: std.atomic.Value(usize) = .init(0),
+        checks: std.atomic.Value(usize) = .init(0),
+    };
+    var shared: Shared = .{};
+    const live_model_thread = try std.Thread.spawn(.{}, struct {
+        fn run(s: *Shared) void {
+            s.ready.store(true, .release);
+            var iter: usize = 0;
+            while (!s.stop.load(.acquire)) {
+                if (forward_dataflow.fallbackDebugMode() != .strict) {
+                    _ = s.mode_violations.fetchAdd(1, .monotonic);
+                }
+                if (iter % 1000 == 0) {
+                    const res = forward_dataflow.guardSlowFallbackRaw(.moe_trunk_generic, true, 0, 1, "hint8", "concurrent_live_model");
+                    if (res != error.SlowFallbackRefused) {
+                        _ = s.guard_violations.fetchAdd(1, .monotonic);
+                    }
+                }
+                iter += 1;
+                _ = s.checks.fetchAdd(1, .monotonic);
+                std.Thread.yield() catch {};
+            }
+        }
+    }.run, .{&shared});
+    defer {
+        shared.stop.store(true, .release);
+        live_model_thread.join();
+    }
+    while (!shared.ready.load(.acquire)) std.Thread.yield() catch {};
+
+    const warmed = try warmServedPipelines(alloc, &warm_mc.ctx, .hint8);
+    shared.stop.store(true, .release);
+
+    try std.testing.expect(warmed > 0);
+    try std.testing.expect(shared.checks.load(.monotonic) > 0);
+    try std.testing.expectEqual(@as(usize, 0), shared.mode_violations.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), shared.guard_violations.load(.monotonic));
+    // Process-global strict mode must also remain intact on the caller thread after warming returns.
+    try std.testing.expectEqual(forward_dataflow.FallbackDebugMode.strict, forward_dataflow.fallbackDebugMode());
 }
 
 test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under strict mode" {
@@ -2676,4 +2852,42 @@ test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under
             ),
         );
     }
+}
+
+test "served_capture: oq4e_compact_moe captures compact MoE prefill bundles and qmm_dq_thin dequant + thin BF16 NAX GEMM" {
+    if (comptime builtin.os.tag != .macos) return;
+    const alloc = std.testing.allocator;
+    var captured = try collectServedKernels(alloc);
+    defer freeCaptured(alloc, &captured);
+    var saw_route_hist = false;
+    var saw_route_scan = false;
+    var saw_route_scatter = false;
+    var saw_compact_gu = false;
+    var saw_compact_dn = false;
+    var saw_gather_shared = false;
+    var saw_dequant_q8_g64 = false;
+    var saw_dequant_q8_g128 = false;
+    var saw_thin_sn2 = false;
+    const dq_q8_g64_fn = turbonax_nax_bf16.affine_dequant.dequant_q8_g64_bundle.fn_name_z;
+    const dq_q8_g128_fn = turbonax_nax_bf16.affine_dequant.dequant_q8_g128_bundle.fn_name_z;
+    for (captured.items) |it| {
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_bf16_moe_prefill_route_hist")) saw_route_hist = true;
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_bf16_moe_prefill_route_scan_tiles")) saw_route_scan = true;
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_bf16_moe_prefill_route_scatter")) saw_route_scatter = true;
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_bf16_moe_compact_q4_g64_gateup_swiglu")) saw_compact_gu = true;
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_bf16_moe_compact_q4_g64_down")) saw_compact_dn = true;
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_bf16_moe_gather_reduce_shared_bf16")) saw_gather_shared = true;
+        if (std.mem.eql(u8, it.fn_name, dq_q8_g64_fn)) saw_dequant_q8_g64 = true;
+        if (std.mem.eql(u8, it.fn_name, dq_q8_g128_fn)) saw_dequant_q8_g128 = true;
+        if (std.mem.eql(u8, it.fn_name, "qs_mlx_gemm_thin_nax_nt_sn2_bf16")) saw_thin_sn2 = true;
+    }
+    try std.testing.expect(saw_route_hist);
+    try std.testing.expect(saw_route_scan);
+    try std.testing.expect(saw_route_scatter);
+    try std.testing.expect(saw_compact_gu);
+    try std.testing.expect(saw_compact_dn);
+    try std.testing.expect(saw_gather_shared);
+    try std.testing.expect(saw_dequant_q8_g64);
+    try std.testing.expect(saw_dequant_q8_g128);
+    try std.testing.expect(saw_thin_sn2);
 }

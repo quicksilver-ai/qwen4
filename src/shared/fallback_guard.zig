@@ -41,8 +41,29 @@ pub const GuardError = error{SlowFallbackRefused};
 
 var g_fallback_debug_mode: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=warn(default), 3=strict
 var g_fallback_warned_mask: std.atomic.Value(u32) = .init(0);
+threadlocal var tl_fallback_debug_override: u8 = 0; // 0=inherit process mode, 1=off, 2=warn, 3=strict
+
+/// RAII handle returned by `pushScopedFallbackDebugMode`; restores the calling thread's
+/// prior override without mutating process-global fallback state or warned-site tracking.
+pub const ScopedFallbackDebugMode = struct {
+    prev: u8,
+
+    pub fn restore(self: ScopedFallbackDebugMode) void {
+        tl_fallback_debug_override = self.prev;
+    }
+};
+
+/// Temporarily overrides `fallbackDebugMode()` on the calling thread only (e.g. during
+/// build-time kernel capture or load-time `warmServedPipelines`), leaving concurrent live
+/// models and process-global `g_fallback_debug_mode` / `g_fallback_warned_mask` untouched.
+pub fn pushScopedFallbackDebugMode(mode: FallbackDebugMode) ScopedFallbackDebugMode {
+    const prev = tl_fallback_debug_override;
+    tl_fallback_debug_override = @intFromEnum(mode);
+    return .{ .prev = prev };
+}
 
 pub fn fallbackDebugMode() FallbackDebugMode {
+    if (tl_fallback_debug_override != 0) return @enumFromInt(tl_fallback_debug_override);
     const cached = g_fallback_debug_mode.load(.monotonic);
     if (cached != 0) return @enumFromInt(cached);
     const mode: FallbackDebugMode = if (std.c.getenv("MLX_SERVE_QWEN4_FALLBACK_DEBUG")) |raw| blk: {
@@ -55,8 +76,9 @@ pub fn fallbackDebugMode() FallbackDebugMode {
     return mode;
 }
 
-/// Test/internal seam for overriding `fallbackDebugMode()` deterministically (e.g. during
-/// load-time AOT pipeline prewarming or unit tests).
+/// Test-only seam for overriding the process-global `fallbackDebugMode()` deterministically.
+/// Runtime code (such as `served_capture.warmServedPipelines`) MUST use
+/// `pushScopedFallbackDebugMode` so concurrent models in the same process are unaffected.
 pub fn setFallbackDebugModeForTest(mode: ?FallbackDebugMode) void {
     g_fallback_debug_mode.store(if (mode) |m| @intFromEnum(m) else 0, .monotonic);
     g_fallback_warned_mask.store(0, .monotonic);
@@ -134,4 +156,81 @@ test "fallback_guard: strict refuses real-model sites and ignores synthetic H < 
 
     setFallbackDebugModeForTest(.off);
     try guardSlowFallback(.spec_commit_replay_fallback, real_cfg, null, 3, .hint8, "replay");
+}
+
+test "fallback_guard: pushScopedFallbackDebugMode isolates calling thread and preserves global state" {
+    const prev = fallbackDebugMode();
+    defer setFallbackDebugModeForTest(prev);
+
+    setFallbackDebugModeForTest(.strict);
+    // Mark a warned bit so we verify scoped override never resets g_fallback_warned_mask.
+    _ = guardSlowFallbackRaw(.moe_trunk_generic, true, 0, 1, "hint8", "seed") catch {};
+    const bit: u32 = @as(u32, 1) << @intFromEnum(FallbackSite.moe_trunk_generic);
+    try std.testing.expect((g_fallback_warned_mask.load(.monotonic) & bit) != 0);
+
+    // Nested scopes on the same thread restore cleanly without touching global mode or mask.
+    {
+        const outer = pushScopedFallbackDebugMode(.off);
+        defer outer.restore();
+        try std.testing.expectEqual(FallbackDebugMode.off, fallbackDebugMode());
+        try guardSlowFallbackRaw(.moe_trunk_generic, true, 0, 1, "hint8", "suppressed");
+
+        const inner = pushScopedFallbackDebugMode(.warn);
+        defer inner.restore();
+        try std.testing.expectEqual(FallbackDebugMode.warn, fallbackDebugMode());
+    }
+    try std.testing.expectEqual(FallbackDebugMode.strict, fallbackDebugMode());
+    try std.testing.expect((g_fallback_warned_mask.load(.monotonic) & bit) != 0);
+
+    // Concurrent thread isolation: another thread toggling scoped `.off` never weakens `.strict`.
+    const Shared = struct {
+        stop: std.atomic.Value(bool) = .init(false),
+        failures: std.atomic.Value(usize) = .init(0),
+        checks: std.atomic.Value(usize) = .init(0),
+    };
+    var shared: Shared = .{};
+    const worker = try std.Thread.spawn(.{}, struct {
+        fn run(s: *Shared) void {
+            var guard_calls: usize = 0;
+            while (!s.stop.load(.acquire)) {
+                if (fallbackDebugMode() != .strict) {
+                    _ = s.failures.fetchAdd(1, .monotonic);
+                }
+                if (guard_calls < 4) {
+                    const res = guardSlowFallbackRaw(.linear_staging_gemv, true, null, 1, "hint8", "live");
+                    if (res != error.SlowFallbackRefused) {
+                        _ = s.failures.fetchAdd(1, .monotonic);
+                    }
+                    guard_calls += 1;
+                }
+                _ = s.checks.fetchAdd(1, .release);
+                std.Thread.yield() catch {};
+            }
+        }
+    }.run, .{&shared});
+
+    // Wait until the worker has completed at least one check before starting the loop so heavy
+    // host scheduling load cannot finish all 2000 rounds and set `stop` before `worker` runs.
+    while (shared.checks.load(.acquire) == 0) {
+        std.Thread.yield() catch {};
+    }
+
+    var i: usize = 0;
+    while (i < 2000) : (i += 1) {
+        const sc = pushScopedFallbackDebugMode(.off);
+        defer sc.restore();
+        if (fallbackDebugMode() != .off) {
+            shared.stop.store(true, .release);
+            worker.join();
+            return error.TestUnexpectedResult;
+        }
+        try guardSlowFallbackRaw(.linear_staging_gemv, true, null, 1, "hint8", "scoped_off");
+    }
+    shared.stop.store(true, .release);
+    worker.join();
+
+    try std.testing.expectEqual(@as(usize, 0), shared.failures.load(.monotonic));
+    try std.testing.expect(shared.checks.load(.monotonic) > 0);
+    try std.testing.expectEqual(FallbackDebugMode.strict, fallbackDebugMode());
+    try std.testing.expect((g_fallback_warned_mask.load(.monotonic) & bit) != 0);
 }

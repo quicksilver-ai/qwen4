@@ -369,3 +369,59 @@ test "engine: #42 generational handle retirement, double-close idempotency, conc
     vt_reader.join();
     try testing.expectEqual(@as(u32, 0), vt_bad.load(.acquire));
 }
+
+test "engine_entry #51: submit refuses prompt of exact context_window tokens even when max_tokens == 0" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = HINT8_CONFIG_JSON });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPathFile(io, ".", &path_buf);
+    const dir_path = path_buf[0..dir_len];
+
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const qwen4.vtable.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    const DummySink = struct {
+        fn event(_: *anyopaque, _: u64, _: *const qwen4.engine_entry.Event) callconv(.c) qwen4.engine_entry.Action {
+            return .go;
+        }
+    };
+    var dummy_ctx: u8 = 0;
+    const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = DummyHost.log, .wake = DummyHost.wake };
+    const sink: qwen4.engine_entry.Sink = .{ .ctx = @ptrCast(&dummy_ctx), .event = DummySink.event };
+    const ctx_win: u32 = 1024;
+    const open_req: qwen4.vtable.Open = .{
+        .model_dir = qwen4.vtable.Str.of(dir_path),
+        .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+        .config_json = qwen4.vtable.Str.of(HINT8_CONFIG_JSON),
+        .context = ctx_win,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\"}"),
+        .host = &host,
+    };
+
+    const eng = qwen4.engine_entry.loadEngineV2();
+    var info: qwen4.engine_entry.Info = .{};
+    var v_open: qwen4.engine_entry.Verdict = .{};
+    const h = eng.open.?(&open_req, &info, &v_open) orelse return error.TestUnexpectedResult;
+    defer eng.close.?(h);
+    try testing.expect(v_open.isOk());
+    try testing.expectEqual(ctx_win, info.context_window);
+
+    const exact_prompt = try testing.allocator.alloc(u32, ctx_win);
+    defer testing.allocator.free(exact_prompt);
+    for (exact_prompt, 0..) |*t, i| t.* = @intCast((i % 100) + 1);
+
+    // Kills the `p_slice.len >= context_window` -> `>` mutant: with `max_tokens == 0`,
+    // `p_slice.len + max_tokens <= context_window` would pass unless the strict `>=` guard fires.
+    const v_exact_zero = eng.submit.?(h, 1, &.{
+        .prompt = qwen4.vtable.Span(u32).of(exact_prompt),
+        .max_tokens = 0,
+    }, sink);
+    try testing.expectEqual(qwen4.engine_entry.Verdict.Code.too_large, v_exact_zero.code);
+}
+

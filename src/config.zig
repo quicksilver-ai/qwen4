@@ -14,6 +14,7 @@ const route = @import("route.zig");
 const ple_hash = @import("shared/ple_hash.zig");
 const qsa_geom = @import("shared/qsa_geom.zig");
 const wval = @import("routes/weights.zig");
+const pack_fs = @import("shared/pack_fs.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -252,6 +253,10 @@ pub const ParseError = error{
     MissingRequiredField,
     InvalidGeometry,
     UnsupportedQuantMode,
+    /// `ple_ngram_table.dir` is not one plain folder name.
+    InvalidPleTableDir,
+    /// `config.json` exists but cannot be read.
+    ConfigReadFailed,
     OutOfMemory,
 };
 
@@ -393,18 +398,23 @@ pub fn parseQuantConfig(allocator: Allocator, raw: []const u8) ParseError!QuantM
 pub const parseQuantMap = parseQuantConfig;
 
 /// Loads `<model_dir>/config.json` and parses its `QuantMap` if present.
-/// Returns `null` if `config.json` does not exist in `model_dir`; fails closed on invalid JSON.
+/// Returns `null` only if `config.json` or `model_dir` does not exist.
 pub fn loadQuantConfigFromDir(allocator: Allocator, model_dir: []const u8) ParseError!?QuantMap {
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const cwd = std.Io.Dir.cwd();
-    const cfg_path = try std.fs.path.join(allocator, &.{ model_dir, "config.json" });
-    defer allocator.free(cfg_path);
-
-    const raw = cwd.readFileAlloc(io, cfg_path, allocator, .limited(32 * 1024 * 1024)) catch |err| switch (err) {
-        error.FileNotFound => return null,
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
+    var pack = pack_fs.ModelPack.open(allocator, model_dir) catch |err| return switch (err) {
+        error.NotFound => null,
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.ConfigReadFailed,
     };
+    defer pack.deinit();
+    return loadQuantConfigFromPack(allocator, &pack);
+}
+
+pub fn loadQuantConfigFromPack(allocator: Allocator, pack: *const pack_fs.ModelPack) ParseError!?QuantMap {
+    const raw_opt = pack.readOptional(allocator, "config.json", 32 * 1024 * 1024) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.ConfigReadFailed,
+    };
+    const raw = raw_opt orelse return null;
     defer allocator.free(raw);
     return try parseQuantConfig(allocator, raw);
 }
@@ -535,12 +545,15 @@ pub fn parseConfigJson(allocator: Allocator, raw: []const u8) ParseError!Config 
     if (getU32(text_obj, "split_ngram_parts") orelse getU32(root, "split_ngram_parts")) |v| cfg.ple.split_parts = v;
     if (root.get("ple_ngram_table") orelse text_obj.get("ple_ngram_table")) |pt| {
         if (pt == .object) {
-            if (pt.object.get("dir")) |dv| {
-                if (dv == .string and dv.string.len > 0 and dv.string.len <= cfg.ple_table_dir_buf.len) {
-                    @memcpy(cfg.ple_table_dir_buf[0..dv.string.len], dv.string);
-                    cfg.ple_table_dir_len = dv.string.len;
-                }
-            }
+            if (pt.object.get("dir")) |dv| switch (dv) {
+                .null => {},
+                .string => |dir| if (dir.len > 0) {
+                    if (dir.len > cfg.ple_table_dir_buf.len or !pack_fs.isSafeName(dir)) return error.InvalidPleTableDir;
+                    @memcpy(cfg.ple_table_dir_buf[0..dir.len], dir);
+                    cfg.ple_table_dir_len = dir.len;
+                },
+                else => return error.InvalidPleTableDir,
+            };
         }
     }
 

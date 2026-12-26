@@ -23,6 +23,7 @@ const config = @import("config.zig");
 const route = @import("route.zig");
 const kv_cache = @import("kv_cache.zig");
 const ckpt = @import("shared/checkpoint_loader.zig");
+const pack_fs = @import("shared/pack_fs.zig");
 const mw = @import("shared/metal_weights.zig");
 const model_weights = @import("shared/model_weights.zig");
 const forward_plan = @import("routes/forward_plan.zig");
@@ -85,6 +86,8 @@ pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadM
     MemoryBudgetExceeded,
     NoActiveVerifyCapture,
     InvalidAcceptedCount,
+    /// The PLE table folder is configured and present, but cannot be read.
+    PleTableUnreadable,
     OutOfMemory,
 };
 
@@ -571,8 +574,6 @@ pub fn executePendingMtpQ4Jobs(
 ) ExecutorError!void {
     const n_jobs: usize = weights.pending_mtp_q4_len;
     if (n_jobs == 0) return;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const cwd = std.Io.Dir.cwd();
 
     for (weights.pending_mtp_q4[0..n_jobs]) |job| {
         const total_rows: usize = @intCast(job.rows);
@@ -589,9 +590,8 @@ pub fn executePendingMtpQ4Jobs(
         const max_stage_bytes: usize = @max(scratch.capacity() / 2, row_bytes);
         const chunk_rows: usize = @min(total_rows, @max(max_stage_bytes / row_bytes, 1));
 
-        const file = cwd.openFile(io, idx.shard_paths[job.shard_index], .{}) catch return error.ShardOpenFailed;
-        defer file.close(io);
-        var rdr = file.reader(io, &.{});
+        var shard = try idx.openShard(job.shard_index);
+        defer shard.close();
 
         var row_off: usize = 0;
         while (row_off < total_rows) {
@@ -601,8 +601,7 @@ pub fn executePendingMtpQ4Jobs(
             const stage_bf16 = try scratch.allocTensor(&.{ this_i32, job.k_dim }, .bfloat16);
             const dst_bytes = stage_bf16.hostSlice(u8) orelse return error.HostSliceUnavailable;
             const read_len = this_rows * row_bytes;
-            rdr.seekTo(job.file_offset + @as(u64, row_off) * @as(u64, row_bytes)) catch return error.ShardReadFailed;
-            rdr.interface.readSliceAll(dst_bytes[0..read_len]) catch return error.ShardReadFailed;
+            shard.readAt(job.file_offset + @as(u64, row_off) * @as(u64, row_bytes), dst_bytes[0..read_len]) catch return error.ShardReadFailed;
 
             const wq_adv = try job.dst_w_q.advanceBytes(row_off * wq_row_b);
             var dst_wq_sl = try qs.Tensor.initContiguous(wq_adv.mtlBuf(), wq_adv.byteOffset(), wq_adv.hostPtr(), &.{ this_i32, kp }, .uint32);
@@ -619,6 +618,7 @@ pub fn executePendingMtpQ4Jobs(
             var cb = try ctx.beginCommandBuffer(false);
             errdefer cb.release();
             var enc = try cb.beginCompute();
+            errdefer enc.end();
             _ = try qwen4_model.dispatch.encodeQuantBf16ToQ4G64(ctx.dev, &ctx.pipelines, &enc, .{
                 .x_in = stage_bf16,
                 .w_q = dst_wq_sl,
@@ -647,6 +647,7 @@ pub fn executeLmHeadQ2Quant(
     var cb = try ctx.beginCommandBuffer(false);
     errdefer cb.release();
     var enc = try cb.beginCompute();
+    errdefer enc.end();
     try turbonax_nax_int8.q2_lm_head.encodeHint8ToQ2WithPso(
         &enc,
         pso,
@@ -680,6 +681,9 @@ pub const MetalExecutor = struct {
     scratch_arena: qs.Arena,
     weights: model_weights.LoadedQwen4Weights,
     dflash2: ?drafter_dflash2.DFlash2Weights = null,
+    dflash2_path: ?[]u8 = null,
+    dflash2_missing_path: ?[]u8 = null,
+    dflash2_unsupported_reason: ?[]u8 = null,
     dflash2_slots: []drafter_dflash2.DFlash2SlotState = &.{},
     dflash2_tap_mode: spec_decode.DFlash2TapMode = .attn_mix,
     dflash2_layer_shift: i32 = 1,
@@ -700,18 +704,6 @@ pub const MetalExecutor = struct {
     /// logs once (never drafts unproved).
     pub const PROVED_OQ4E_VERIFY_MAX_KEYS: u32 = 2048;
 
-    /// Returns true if `model_dir` contains either `model.safetensors` or `model.safetensors.index.json`.
-    pub fn hasSafetensorsWeights(allocator: Allocator, model_dir: []const u8) bool {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        const cwd = std.Io.Dir.cwd();
-        for ([_][]const u8{ "model.safetensors.index.json", "model.safetensors" }) |fname| {
-            const p = std.fs.path.join(allocator, &.{ model_dir, fname }) catch continue;
-            defer allocator.free(p);
-            if (cwd.access(io, p, .{})) |_| return true else |_| {}
-        }
-        return false;
-    }
-
     /// Initializes the live Metal 4.0 executor from a real SafeTensors checkpoint directory.
     /// Pre-allocates weight arena, persistent per-slot state arena, and reusable scratch arena once.
     /// Single-owner open plan computed once from headers and config BEFORE any weight bytes are
@@ -723,7 +715,8 @@ pub const MetalExecutor = struct {
         resolved_chunk: u32,
         prefix: []const u8,
         load_opts: model_weights.LoadOptions,
-        ext_ple_dir: ?[]u8 = null,
+        /// The PLE table folder outside the checkpoint, already open.
+        ext_ple_index: ?ckpt.CheckpointIndex = null,
         ext_ple_prefix: ?[]const u8 = null,
         ple_arena_bytes: u64 = 0,
         weights_arena_bytes: u64,
@@ -741,6 +734,8 @@ pub const MetalExecutor = struct {
         fast_caps: forward_dataflow.FastWeightCaps,
         mtp_depth: u32,
         df2_path: ?[]u8 = null,
+        df2_missing_path: ?[]u8 = null,
+        df2_unsupported_reason: ?[]u8 = null,
         df2_q4: bool = true,
         df2_tap_mode: spec_decode.DFlash2TapMode = .attn_mix,
         df2_layer_shift: i32 = 1,
@@ -755,10 +750,61 @@ pub const MetalExecutor = struct {
         total_gpu_bytes: u64,
 
         pub fn deinit(self: *OpenPlan) void {
-            if (self.ext_ple_dir) |d| self.allocator.free(d);
+            if (self.ext_ple_index) |*ix| ix.deinit();
             if (self.df2_path) |p| self.allocator.free(p);
+            if (self.df2_missing_path) |p| self.allocator.free(p);
+            if (self.df2_unsupported_reason) |r| self.allocator.free(r);
         }
     };
+
+    /// Makes sure that the refusal text names the draft model folder, and returns `err`.
+    fn refuseDraftModel(refusal_out: ?*model_weights.Refusal, dir: []const u8, err: drafter_dflash2.DFlash2Error) drafter_dflash2.DFlash2Error {
+        const prev = if (refusal_out) |r| r.slice() else "";
+        if (prev.len == 0) {
+            model_weights.Refusal.setOpt(refusal_out, "qwen4 draft_model '{s}' failed to load: {s}", .{ dir, @errorName(err) });
+        } else if (std.mem.indexOf(u8, prev, dir) == null) {
+            var prev_copy: [256]u8 = undefined;
+            const n = @min(prev.len, prev_copy.len);
+            @memcpy(prev_copy[0..n], prev[0..n]);
+            model_weights.Refusal.setOpt(refusal_out, "qwen4 draft_model '{s}': {s}", .{ dir, prev_copy[0..n] });
+        }
+        return err;
+    }
+
+    /// Opens the PLE table folder from `MLX_SERVE_QWEN4_NGRAM_TABLE`, or else from `config.json`.
+    /// Returns null if none is configured, or the configured one is absent or holds no weights.
+    /// A folder that the operator named must exist.
+    fn openExternalPleIndex(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: *const config.Config,
+        refusal_out: ?*model_weights.Refusal,
+    ) ExecutorError!?ckpt.CheckpointIndex {
+        const env_dir: ?[]const u8 = if (std.c.getenv("MLX_SERVE_QWEN4_NGRAM_TABLE")) |raw|
+            (if (std.mem.span(raw).len > 0) std.mem.span(raw) else null)
+        else
+            null;
+        const shown = env_dir orelse cfg.pleTableDir() orelse return null;
+        const open = struct {
+            fn run(alloc: Allocator, env: ?[]const u8, model: []const u8, name: []const u8) pack_fs.Error!?pack_fs.ModelPack {
+                if (env) |dir| return try pack_fs.ModelPack.open(alloc, dir);
+                return pack_fs.openPleTable(alloc, model, name);
+            }
+        }.run;
+        const pack = (open(allocator, env_dir, model_dir, shown) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            model_weights.Refusal.setOpt(refusal_out, "PLE table folder '{s}' cannot be opened: {s}", .{ shown, @errorName(err) });
+            return error.PleTableUnreadable;
+        }) orelse return null;
+        return ckpt.indexCheckpointPack(allocator, pack) catch |err| switch (err) {
+            error.NoSafetensorsFound => null,
+            error.OutOfMemory => error.OutOfMemory,
+            else => |e| {
+                model_weights.Refusal.setOpt(refusal_out, "PLE table folder '{s}' cannot be read: {s}", .{ shown, @errorName(e) });
+                return error.PleTableUnreadable;
+            },
+        };
+    }
 
     /// Single-owner open planner (`planOpen`): reads every setting once (P21, P22), validates
     /// target/PLE/hash/DFlash2 headers and `verifyReady` before reading weight bytes (P01-P03,
@@ -776,6 +822,41 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         device_profile_opt: ?turbonax_nax_bf16.affine_matmul.DeviceProfile,
         supports_nax: bool,
+        draft_model_path: ?[]const u8,
+        refusal_out: ?*model_weights.Refusal,
+    ) ExecutorError!OpenPlan {
+        return planOpenWithRouter(
+            allocator,
+            model_dir,
+            cfg,
+            active_route,
+            context_window,
+            prefill_chunk,
+            route.DEFAULT_PREFILL_ROUTER,
+            max_concurrent,
+            memory_budget_bytes,
+            ple_ngram,
+            device_profile_opt,
+            supports_nax,
+            draft_model_path,
+            refusal_out,
+        );
+    }
+
+    pub fn planOpenWithRouter(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        active_route: route.ActiveRoute,
+        context_window: u32,
+        prefill_chunk: u32,
+        prefill_router: route.PrefillRouter,
+        max_concurrent: u32,
+        memory_budget_bytes: u64,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        device_profile_opt: ?turbonax_nax_bf16.affine_matmul.DeviceProfile,
+        supports_nax: bool,
+        draft_model_path: ?[]const u8,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!OpenPlan {
         const resolved_chunk: u32 = route.resolvePrefillChunk(prefill_chunk, context_window);
@@ -788,8 +869,12 @@ pub const MetalExecutor = struct {
         const df2_tap_mode = spec_decode.DFlash2TapMode.fromEnv();
         const df2_layer_shift = spec_decode.DFlash2TapMode.layerShiftFromEnv();
         const df2_q4 = drafter_dflash2.configuredQ4();
-        const df2_path_owned: ?[]u8 = if (drafter_dflash2.configuredPath()) |p| try allocator.dupe(u8, p) else null;
+        var df2_path_owned: ?[]u8 = try route.resolveDraftModelPath(allocator, model_dir, draft_model_path);
         errdefer if (df2_path_owned) |p| allocator.free(p);
+        var df2_missing_path_owned: ?[]u8 = null;
+        errdefer if (df2_missing_path_owned) |p| allocator.free(p);
+        var df2_unsupported_reason_owned: ?[]u8 = null;
+        errdefer if (df2_unsupported_reason_owned) |r| allocator.free(r);
 
         var idx = try ckpt.indexCheckpointDir(allocator, model_dir);
         defer idx.deinit();
@@ -798,12 +883,13 @@ pub const MetalExecutor = struct {
         const prefix = model_weights.probeModelPrefix(&idx) orelse return error.MissingModelPrefix;
         var resolved_cfg = cfg;
         if (resolved_cfg.norm_convention == .unknown) {
-            resolved_cfg.norm_convention = model_weights.resolveNormConvention(&idx, prefix, cfg);
+            resolved_cfg.norm_convention = try model_weights.resolveNormConvention(&idx, prefix, cfg);
         }
         const load_opts: model_weights.LoadOptions = .{
             .lm_head_q2_enabled = q2_enabled,
             .mtp_q4_enabled = mtp_q4_enabled,
             .norm_convention_override = resolved_cfg.norm_convention,
+            .prefill_router = prefill_router,
         };
         var plan_load_opts = load_opts;
         plan_load_opts.refusal = refusal_out;
@@ -819,45 +905,24 @@ pub const MetalExecutor = struct {
 
         // 4. External PLE table planning via `mw.planWrappedPleTableAny` (P06), P07 missing-table
         //    refusal, and P08 hash override header validation — all BEFORE reading any weights.
-        var ext_ple_dir_owned: ?[]u8 = null;
-        errdefer if (ext_ple_dir_owned) |d| allocator.free(d);
+        var ext_ple_index: ?ckpt.CheckpointIndex = null;
+        errdefer if (ext_ple_index) |*ix| ix.deinit();
         var ext_ple_prefix: ?[]const u8 = null;
         var ple_arena_bytes: u64 = 0;
         var has_ple_table = (weights.ple_table != null);
         if (resolved_cfg.has_ple and !has_ple_table) {
-            var sib_buf: [1024]u8 = undefined;
-            const ext_dir_opt: ?[]const u8 = blk_ext: {
-                if (std.c.getenv("MLX_SERVE_QWEN4_NGRAM_TABLE")) |raw| {
-                    const s = std.mem.sliceTo(raw, 0);
-                    if (s.len > 0) break :blk_ext s;
-                }
-                if (resolved_cfg.pleTableDir()) |rel| {
-                    var end = model_dir.len;
-                    while (end > 1 and model_dir[end - 1] == '/') end -= 1;
-                    const parent = if (std.mem.lastIndexOfScalar(u8, model_dir[0..end], '/')) |i|
-                        (if (i == 0) "/" else model_dir[0..i])
-                    else
-                        ".";
-                    if (std.fmt.bufPrint(&sib_buf, "{s}/{s}", .{ parent, rel })) |p| break :blk_ext p else |_| {}
-                }
-                break :blk_ext null;
-            };
-            if (ext_dir_opt) |ext_dir| {
-                if (hasSafetensorsWeights(allocator, ext_dir)) {
-                    var ext_idx = try ckpt.indexCheckpointDir(allocator, ext_dir);
-                    defer ext_idx.deinit();
-                    var lb_ext: [256]u8 = undefined;
-                    const ple_li: u32 = resolved_cfg.ple_layer_idx orelse 1;
-                    const ext_prefixes = [_][]const u8{ weights.prefix, "model.language_model", "language_model.model", "model" };
-                    for (ext_prefixes) |epfx| {
-                        const lbase = std.fmt.bufPrint(&lb_ext, "{s}.layers.{d}", .{ epfx, ple_li }) catch continue;
-                        if (try mw.planWrappedPleTableAny(&ext_idx, lbase)) |res| {
-                            ple_arena_bytes = alignArenaCapacity(res.table.nbytes());
-                            ext_ple_dir_owned = try allocator.dupe(u8, ext_dir);
-                            ext_ple_prefix = epfx;
-                            has_ple_table = true;
-                            break;
-                        }
+            ext_ple_index = try openExternalPleIndex(allocator, model_dir, &resolved_cfg, refusal_out);
+            if (ext_ple_index) |*ext_idx| {
+                var lb_ext: [256]u8 = undefined;
+                const ple_li: u32 = resolved_cfg.ple_layer_idx orelse 1;
+                const ext_prefixes = [_][]const u8{ weights.prefix, "model.language_model", "language_model.model", "model" };
+                for (ext_prefixes) |epfx| {
+                    const lbase = std.fmt.bufPrint(&lb_ext, "{s}.layers.{d}", .{ epfx, ple_li }) catch continue;
+                    if (try mw.planWrappedPleTableAny(ext_idx, lbase)) |res| {
+                        ple_arena_bytes = alignArenaCapacity(res.table.nbytes());
+                        ext_ple_prefix = epfx;
+                        has_ple_table = true;
+                        break;
                     }
                 }
             }
@@ -923,31 +988,52 @@ pub const MetalExecutor = struct {
 
         // 6. Plan & validate DFlash2 drafter (geometry + headers + exact arena size, P02/P12)
         //    and check `verifyReady` (V01-V06, B1/B2) BEFORE reading any target weights.
+        //    Policy for `serve.engine_options.draft_model`:
+        //    - Missing folder (`error.NotFound`): start without DFlash2 and report
+        //      `drafter=<active> (draft_model not found: <path>)` in the startup line.
+        //    - Unreadable folder, non-directory path, or broken config/weights: refuse at load,
+        //      naming `<path>` (for both verifiable and non-verifiable formats).
+        //    - Valid folder on a pack/route that cannot verify (e.g. `oQ4e` with the shared recipe):
+        //      start without DFlash2 (`dflash2_arena_bytes = 0`) and report the reason in the
+        //      startup line (`drafter=<active> (dflash2: <reason>)`).
         const vr = forward_dataflow.verifyReady(active_route, resolved_cfg, weights, qsa_pool_blocks);
         const is_verify_ready = (vr == .ready);
-        const has_dflash2_cfg = df2_path_owned != null;
         var df2_plan_opt: ?drafter_dflash2.DFlash2OpenPlan = null;
         if (df2_path_owned) |df2_dir| {
-            // Branching/DFlash2 stays refused on oQ4e (linear MTP only); also refuse if trunk cannot verify.
-            if (!is_verify_ready or active_route == .oq4e) {
-                const io = std.Io.Threaded.global_single_threaded.io();
-                var d = std.Io.Dir.cwd().openDir(io, df2_dir, .{}) catch return error.DFlash2DirNotFound;
-                defer d.close(io);
-                const cbytes = d.readFileAlloc(io, "config.json", allocator, .limited(1 << 20)) catch return error.DFlash2ConfigNotFound;
-                defer allocator.free(cbytes);
-                const dcfg = try drafter_dflash2.DFlash2Config.parseFromJson(allocator, cbytes);
-                try dcfg.validateTrunkLayers(resolved_cfg.num_hidden_layers, df2_layer_shift);
-                if (active_route == .oq4e) {
-                    model_weights.Refusal.setOpt(refusal_out, "drafter configured but route oq4e supports linear MTP only (branching/DFlash2 refused)", .{});
-                } else {
+            if (pack_fs.ModelPack.open(allocator, df2_dir)) |opened| {
+                var df2_pack = opened;
+                defer df2_pack.deinit();
+                // Branching/DFlash2 stays disabled on oQ4e (linear MTP only); also disable if trunk cannot verify.
+                if (!is_verify_ready or active_route == .oq4e) {
+                    const dcfg = drafter_dflash2.readDrafterConfig(allocator, &df2_pack, refusal_out) catch |err|
+                        return refuseDraftModel(refusal_out, df2_dir, err);
+                    dcfg.validateTrunkLayers(resolved_cfg.num_hidden_layers, df2_layer_shift) catch |err|
+                        return refuseDraftModel(refusal_out, df2_dir, err);
                     var rbuf: [256]u8 = undefined;
-                    const reason = vr.unsupported.formatMessage(&rbuf);
-                    model_weights.Refusal.setOpt(refusal_out, "drafter configured but pack cannot verify: {s}", .{reason});
+                    const reason: []const u8 = if (!is_verify_ready)
+                        vr.unsupported.formatMessage(&rbuf)
+                    else
+                        "route oq4e supports linear MTP only (DFlash2 disabled)";
+                    df2_unsupported_reason_owned = try allocator.dupe(u8, reason);
+                    allocator.free(df2_dir);
+                    df2_path_owned = null;
+                } else {
+                    df2_plan_opt = drafter_dflash2.planFromDir(allocator, df2_dir, active_route, df2_q4, resolved_cfg.num_hidden_layers, df2_layer_shift, refusal_out) catch |err|
+                        return refuseDraftModel(refusal_out, df2_dir, err);
                 }
-                return error.VerifyUnsupported;
+            } else |err| switch (err) {
+                error.NotFound => {
+                    df2_missing_path_owned = df2_dir;
+                    df2_path_owned = null;
+                },
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    model_weights.Refusal.setOpt(refusal_out, "qwen4 draft_model '{s}' is not a readable directory ({s})", .{ df2_dir, @errorName(err) });
+                    return error.DFlash2DirNotFound;
+                },
             }
-            df2_plan_opt = try drafter_dflash2.planFromDir(allocator, df2_dir, active_route, df2_q4, resolved_cfg.num_hidden_layers, df2_layer_shift, refusal_out);
         }
+        const has_dflash2_cfg = df2_path_owned != null;
         const drafter_configured = has_dflash2_cfg or (weights.mtp != null and mtp_depth > 0);
         if (drafter_configured and !is_verify_ready) {
             var rbuf: [256]u8 = undefined;
@@ -1011,7 +1097,7 @@ pub const MetalExecutor = struct {
                 16 * 1024 * 1024;
         }
 
-        const scratch_bytes = alignArenaCapacity(forward_dataflow.computeExecutorScratchBytesWithDrafter(
+        const scratch_bytes = alignArenaCapacity(forward_dataflow.computeExecutorScratchBytesFull(
             resolved_cfg,
             active_route,
             context_window,
@@ -1028,6 +1114,7 @@ pub const MetalExecutor = struct {
             fast_caps,
             drafter_standalone_scratch,
             drafter_chained_scratch,
+            prefill_router,
         ));
 
         // Prove inside `planOpen` (before allocating or reading weights) that `scratch_bytes`
@@ -1050,6 +1137,7 @@ pub const MetalExecutor = struct {
                 .ple_ngram_size = @max(resolved_cfg.ple.ngram_size, 2),
                 .emit_logits = true,
                 .fast_caps = fast_caps,
+                .prefill_router = prefill_router,
             };
             var verify_spec = prefill_spec;
             verify_spec.regime = .tree_verify;
@@ -1063,16 +1151,27 @@ pub const MetalExecutor = struct {
             var sub_unpack_spec = prefill_spec;
             sub_unpack_spec.regime = .prefill;
             sub_unpack_spec.tokens_in_step = @min(resolved_chunk, forward_dataflow.HINT4L_UNPACK_MIN_M - 1);
+            var router_splitk_bytes: u64 = 0;
+            if (active_route == .hint8 and prefill_router == .bf16 and resolved_chunk >= 65) {
+                var splitk_spec = prefill_spec;
+                splitk_spec.regime = .prefill;
+                splitk_spec.tokens_in_step = @min(resolved_chunk, 1023);
+                router_splitk_bytes = forward_dataflow.exactStepScratchBytes(splitk_spec);
+            }
 
             const verify8_chained = alignUp(
                 forward_dataflow.exactStepPersistentBytes(verify8_spec) + drafter_chained_scratch,
                 4096,
             );
+            const prefill_mtp_observe: u64 = if (drafter_standalone_scratch == 0 and drafter_chained_scratch > 0)
+                alignUp(forward_dataflow.exactStepPersistentBytes(prefill_spec) + drafter_chained_scratch, 4096)
+            else
+                0;
             const needed_scratch = @max(
                 @max(forward_dataflow.exactStepScratchBytes(prefill_spec), forward_dataflow.exactStepScratchBytes(verify_spec)),
                 @max(
-                    @max(forward_dataflow.exactStepScratchBytes(decode_spec), forward_dataflow.exactStepScratchBytes(sub_unpack_spec)),
-                    @max(verify8_chained, alignUp(drafter_standalone_scratch, 4096)),
+                    @max(forward_dataflow.exactStepScratchBytes(decode_spec), @max(forward_dataflow.exactStepScratchBytes(sub_unpack_spec), router_splitk_bytes)),
+                    @max(@max(verify8_chained, alignUp(drafter_standalone_scratch, 4096)), prefill_mtp_observe),
                 ),
             );
             std.debug.assert(scratch_bytes >= needed_scratch);
@@ -1097,7 +1196,7 @@ pub const MetalExecutor = struct {
             .resolved_chunk = resolved_chunk,
             .prefix = prefix,
             .load_opts = load_opts,
-            .ext_ple_dir = ext_ple_dir_owned,
+            .ext_ple_index = ext_ple_index,
             .ext_ple_prefix = ext_ple_prefix,
             .ple_arena_bytes = ple_arena_bytes,
             .weights_arena_bytes = w_arena_bytes,
@@ -1115,6 +1214,8 @@ pub const MetalExecutor = struct {
             .fast_caps = fast_caps,
             .mtp_depth = mtp_depth,
             .df2_path = df2_path_owned,
+            .df2_missing_path = df2_missing_path_owned,
+            .df2_unsupported_reason = df2_unsupported_reason_owned,
             .df2_q4 = df2_q4,
             .df2_tap_mode = df2_tap_mode,
             .df2_layer_shift = df2_layer_shift,
@@ -1140,6 +1241,7 @@ pub const MetalExecutor = struct {
         max_concurrent: u32,
         memory_budget_bytes: u64,
         ple_ngram_mut: ?*ple_hash.NgramHash,
+        draft_model_path: ?[]const u8,
     ) ExecutorError!MetalExecutor {
         return initWithSuppressMask(
             allocator,
@@ -1152,6 +1254,7 @@ pub const MetalExecutor = struct {
             memory_budget_bytes,
             ple_ngram_mut,
             null,
+            draft_model_path,
             null,
         );
     }
@@ -1167,6 +1270,39 @@ pub const MetalExecutor = struct {
         memory_budget_bytes: u64,
         ple_ngram_mut: ?*ple_hash.NgramHash,
         suppress_mask_host: ?[]const bool,
+        draft_model_path: ?[]const u8,
+        refusal_out: ?*model_weights.Refusal,
+    ) ExecutorError!MetalExecutor {
+        return initWithOptions(
+            allocator,
+            model_dir,
+            cfg,
+            active_route,
+            context_window,
+            prefill_chunk,
+            route.DEFAULT_PREFILL_ROUTER,
+            max_concurrent,
+            memory_budget_bytes,
+            ple_ngram_mut,
+            suppress_mask_host,
+            draft_model_path,
+            refusal_out,
+        );
+    }
+
+    pub fn initWithOptions(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        active_route: route.ActiveRoute,
+        context_window: u32,
+        prefill_chunk: u32,
+        prefill_router: route.PrefillRouter,
+        max_concurrent: u32,
+        memory_budget_bytes: u64,
+        ple_ngram_mut: ?*ple_hash.NgramHash,
+        suppress_mask_host: ?[]const bool,
+        draft_model_path: ?[]const u8,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!MetalExecutor {
         var ctx = try qs.Context.init(allocator);
@@ -1176,18 +1312,20 @@ pub const MetalExecutor = struct {
         }
 
         // Single-owner open plan BEFORE warming PSOs, allocating arenas, or reading any weight bytes.
-        var open_plan = try planOpen(
+        var open_plan = try planOpenWithRouter(
             allocator,
             model_dir,
             cfg,
             active_route,
             context_window,
             prefill_chunk,
+            prefill_router,
             max_concurrent,
             memory_budget_bytes,
             if (ple_ngram_mut) |p| p else null,
             .fromDevice(&ctx.dev),
             ctx.dev.info.supportsNax(),
+            draft_model_path,
             refusal_out,
         );
         defer open_plan.deinit();
@@ -1241,6 +1379,7 @@ pub const MetalExecutor = struct {
                 var prep_cb = try ctx.beginCommandBuffer(false);
                 errdefer prep_cb.release();
                 var prep_enc = try prep_cb.beginComputeConcurrent();
+                errdefer prep_enc.end();
                 if (weights.attn_rope_inv_freq_f32) |inv_f32| {
                     _ = try qwen4_model.dispatch.encodeRopeInvFreqF32(ctx.dev, &ctx.pipelines, &prep_enc, .{
                         .out_f32 = inv_f32,
@@ -1281,16 +1420,14 @@ pub const MetalExecutor = struct {
         // Optional external PLE table directory (exact planned size from `open_plan`, P06).
         var ple_arena_opt: ?qs.Arena = null;
         errdefer if (ple_arena_opt) |*pa| pa.deinit();
-        if (open_plan.ext_ple_dir) |ext_dir| {
-            var ext_idx = try ckpt.indexCheckpointDir(allocator, ext_dir);
-            defer ext_idx.deinit();
+        if (open_plan.ext_ple_index) |*ext_idx| {
             var pa = try ctx.createArena(@intCast(open_plan.ple_arena_bytes));
             errdefer pa.deinit();
             var lb_ext: [256]u8 = undefined;
             const ple_li: u32 = resolved_cfg.ple_layer_idx orelse 1;
             const epfx = open_plan.ext_ple_prefix orelse weights.prefix;
             const lbase = std.fmt.bufPrint(&lb_ext, "{s}.layers.{d}", .{ epfx, ple_li }) catch return error.MissingPleTable;
-            const res = (try mw.loadWrappedPleTableAny(&pa, &ext_idx, lbase)) orelse return error.MissingPleTable;
+            const res = (try mw.loadWrappedPleTableAny(&pa, ext_idx, lbase)) orelse return error.MissingPleTable;
             weights.ple_table = res.table;
             weights.ple_format = res.format;
             weights.ple_row_bytes = res.row_bytes;
@@ -1360,8 +1497,15 @@ pub const MetalExecutor = struct {
             .ple_ngram_size = @max(resolved_cfg.ple.ngram_size, 2),
             .emit_logits = true,
             .fast_caps = fast_caps,
+            .prefill_router = prefill_router,
         };
         _ = forward_dataflow.dryRunVerifyScratch(&scratch_arena, prefill_spec) catch unreachable;
+        if (active_route == .hint8 and prefill_router == .bf16 and resolved_chunk >= 65) {
+            var splitk_spec = prefill_spec;
+            splitk_spec.regime = .prefill;
+            splitk_spec.tokens_in_step = @min(resolved_chunk, 1023);
+            _ = forward_dataflow.dryRunVerifyScratch(&scratch_arena, splitk_spec) catch unreachable;
+        }
         var verify_spec = prefill_spec;
         verify_spec.regime = .tree_verify;
         verify_spec.tokens_in_step = MAX_STEP_TOKENS;
@@ -1446,6 +1590,7 @@ pub const MetalExecutor = struct {
             var pf_cb = try ctx.beginCommandBuffer(false);
             errdefer pf_cb.release();
             var pf_enc = try pf_cb.beginComputeConcurrent();
+            errdefer pf_enc.end();
             try prefaultArenaPages(ctx.dev, &ctx.pipelines, &pf_enc, &weights_arena, &scratch_arena);
             if (ple_arena_opt) |*pa| {
                 try prefaultArenaPages(ctx.dev, &ctx.pipelines, &pf_enc, pa, &scratch_arena);
@@ -1548,10 +1693,11 @@ pub const MetalExecutor = struct {
         else
             "off";
         std.debug.print(
-            "qwen4[route_audit]: route={s} prefill_chunk={d} trunk_moe={s} mtp_moe={s} dflash2={s} lm_head={s} q2_lm_head={s} fallback_debug={s} rt_jit={d}\n",
+            "qwen4[route_audit]: route={s} prefill_chunk={d} prefill_router={s} trunk_moe={s} mtp_moe={s} dflash2={s} lm_head={s} q2_lm_head={s} fallback_debug={s} rt_jit={d}\n",
             .{
                 @tagName(active_route),
                 resolved_chunk,
+                if (active_route == .hint8) prefill_router.name() else "bf16",
                 trunk_moe_tag,
                 mtp_moe_tag,
                 df2_tag,
@@ -1562,9 +1708,16 @@ pub const MetalExecutor = struct {
             },
         );
 
+        const dflash2_path_owned: ?[]u8 = if (open_plan.df2_path) |p| try allocator.dupe(u8, p) else null;
+        errdefer if (dflash2_path_owned) |p| allocator.free(p);
+        const dflash2_missing_owned: ?[]u8 = if (open_plan.df2_missing_path) |p| try allocator.dupe(u8, p) else null;
+        errdefer if (dflash2_missing_owned) |p| allocator.free(p);
+        const dflash2_unsupported_owned: ?[]u8 = if (open_plan.df2_unsupported_reason) |r| try allocator.dupe(u8, r) else null;
+        errdefer if (dflash2_unsupported_owned) |r| allocator.free(r);
+
         return .{
             .allocator = allocator,
-            .cfg = cfg,
+            .cfg = resolved_cfg,
             .active_route = active_route,
             .context_window = context_window,
             .prefill_chunk = resolved_chunk,
@@ -1576,6 +1729,9 @@ pub const MetalExecutor = struct {
             .scratch_arena = scratch_arena,
             .weights = weights,
             .dflash2 = dflash2_opt,
+            .dflash2_path = dflash2_path_owned,
+            .dflash2_missing_path = dflash2_missing_owned,
+            .dflash2_unsupported_reason = dflash2_unsupported_owned,
             .dflash2_slots = dflash2_slots,
             .dflash2_tap_mode = df2_tap_mode,
             .dflash2_layer_shift = df2_layer_shift,
@@ -1599,6 +1755,9 @@ pub const MetalExecutor = struct {
     }
 
     pub fn deinit(self: *MetalExecutor) void {
+        if (self.dflash2_path) |p| self.allocator.free(p);
+        if (self.dflash2_missing_path) |p| self.allocator.free(p);
+        if (self.dflash2_unsupported_reason) |r| self.allocator.free(r);
         for (self.dflash2_slots) |*ds| ds.deinitSlices(self.allocator);
         if (self.dflash2_slots.len > 0) self.allocator.free(self.dflash2_slots);
         if (self.dflash2) |*dw| dw.deinit();
@@ -1615,6 +1774,7 @@ pub const MetalExecutor = struct {
     pub fn resetSlotState(self: *MetalExecutor, slot: u32) void {
         if (slot >= self.slot_states.len) return;
         const sl = &self.slot_states[slot];
+        sl.dflash2_tap_enabled = true;
         if (!sl.dirty and sl.kv_pos == 0) return;
         for (sl.gdn_states) |st| {
             if (st.raw.dtype == .bfloat16) {
@@ -1840,6 +2000,7 @@ pub const MetalExecutor = struct {
         var cb = try self.ctx.beginCommandBuffer(false);
         errdefer cb.release();
         var enc = try cb.beginComputeConcurrent();
+        errdefer enc.end();
         _ = try drafter_dflash2.encodeAppendContext(
             self.ctx.dev,
             &self.ctx.pipelines,
@@ -1977,6 +2138,7 @@ pub const MetalExecutor = struct {
             var cb = try self.ctx.beginCommandBuffer(false);
             errdefer cb.release();
             var enc = try cb.beginComputeConcurrent();
+            errdefer enc.end();
             var plan = try drafter_dflash2.encodeAppendContext(
                 self.ctx.dev,
                 &self.ctx.pipelines,
@@ -2132,6 +2294,45 @@ pub const MetalExecutor = struct {
         return rcpt;
     }
 
+    /// Diagnostic all-rows prefill step for KLD prompt-logits dumping: runs one prefill chunk
+    /// (`tokens.len <= self.prefill_chunk`) through the exact serving trunk and streams every
+    /// token row's F32 logits (`[n_rows, vocab_size]`) to `row_sink` without extra GPU arena bytes.
+    pub fn runPrefillAllLogits(
+        self: *MetalExecutor,
+        slot: u32,
+        tokens: []const u32,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        telemetry: *telemetry_mod.CallTelemetry,
+        row_sink: forward_dataflow.PromptLogitsSink,
+    ) ExecutorError!gpu_step.StepReceipt {
+        if (slot >= self.slot_states.len) return error.InvalidSlot;
+        if (tokens.len == 0) return error.InvalidTokenSpan;
+        if (tokens.len > self.prefill_chunk) return error.BatchTooLarge;
+        if (@as(u64, self.slot_states[slot].kv_pos) + @as(u64, tokens.len) > @as(u64, self.context_window)) {
+            return error.ContextOverflow;
+        }
+        self.slot_states[slot].dirty = true;
+        const sl = &self.slot_states[slot];
+        const kv0 = sl.kv_pos;
+        const rt0 = self.last_runtime_compile_count;
+        const rcpt = try forward_dataflow.executePrefillAllLogits(
+            &self.ctx,
+            &self.scratch_arena,
+            &self.weights,
+            self.cfg,
+            self.active_route,
+            tokens,
+            sl,
+            null,
+            ple_ngram,
+            telemetry,
+            row_sink,
+        );
+        self.last_receipt = rcpt;
+        self.logStepTiming("prefill_all_logits", tokens.len, kv0, true, rcpt, rt0);
+        return rcpt;
+    }
+
     /// Runs a 1-token `.decode_batch` step with fused in-CB GPU Top-K (`k_req in 1..64`) +
     /// non-finite check, eliminating the full-vocab CPU scan on plain sampled decode.
     pub fn runDecodeStepTopK(
@@ -2210,8 +2411,9 @@ pub const MetalExecutor = struct {
         return if (active_route == .oq4e) 4 else 0;
     }
 
-    /// Configured speculative draft depth (`0` = OFF; on `routes/oq4e` with MTP weights loaded,
-    /// defaults to `4` unless overridden by `MLX_SERVE_QWEN4_MTP_DEPTH`).
+    /// Configured speculative draft depth (`0` = OFF by default on non-oQ4e routes; opt-in via
+    /// `serve.engine_options.draft_model` or `MLX_SERVE_QWEN4_MTP_DEPTH`; on `routes/oq4e` with
+    /// MTP weights loaded, defaults to `4` unless overridden by `MLX_SERVE_QWEN4_MTP_DEPTH`).
     pub fn maxDraftTokens(self: *const MetalExecutor) u32 {
         if (!self.verify_ready) return 0;
         if (self.dflash2) |dw| return drafter_dflash2.configuredMaxDraft(dw.config.draftCount());
@@ -2695,12 +2897,16 @@ pub const MetalExecutor = struct {
         enc.memoryBarrierBuffers();
 
         // 3b. Read-only target verify (`[1 + cap]` rows) directly consuming `draft_ids_gpu` on GPU!
+        // Passes `&self.ctx, &step` (with `prof_lm_split = false`) so `shouldFlushLayerAsync`
+        // kicks the GPU asynchronously after L0 and every 3 layers instead of stalling behind
+        // 40-layer CPU command encoding (0 drains, 0-ULP bit-exact).
         const meta = try forward_dataflow.encodeForwardStepIntoEncoder(
             self.ctx.dev,
             &self.ctx.pipelines,
             enc,
-            null,
-            null,
+            &self.ctx,
+            &step,
+            false,
             &self.scratch_arena,
             &prep,
             &self.weights,
@@ -3094,8 +3300,9 @@ pub const MetalExecutor = struct {
             self.ctx.dev,
             &self.ctx.pipelines,
             enc,
-            if (do_verify_prof) &self.ctx else null,
-            if (do_verify_prof) &step else null,
+            &self.ctx,
+            &step,
+            do_verify_prof,
             &self.scratch_arena,
             &prep,
             &self.weights,
@@ -3394,7 +3601,7 @@ pub const MetalExecutor = struct {
         out.enc_ms = gpu_step.elapsedMs(t_phase0_ns.*, t_sub_ns);
         out.wall_ms = gpu_step.elapsedMs(t_phase0_ns.*, t_done_ns);
         if (reopen) {
-            step.* = try gpu_step.StepScope.begin(ctx, null);
+            try step.reopen(ctx);
             t_phase0_ns.* = gpu_step.monotonicNowNs();
         }
     }
@@ -4064,38 +4271,30 @@ pub const MetalExecutor = struct {
         }
         const t_after_commit_ns = gpu_step.monotonicNowNs();
 
-        // Advance ALL host cursors atomically ONLY AFTER GPU commit succeeds!
-        if (df2_commit_plan_opt) |df2_plan| {
-            self.dflash2_slots[slot].commitAppendPlan(df2_plan);
-        }
-        sl.kv_pos = base_pos + k_commit;
-        sl.gdn_buf_idx ^= 1;
-        for (0..n_full) |idx_f| {
-            sl.qsa_nb_cached[idx_f] = pending_nb[idx_f];
-            sl.qsa_k_tail_lens[idx_f] = pending_tl[idx_f];
-        }
-        if (ple_conv_committed) sl.ple_conv_valid = true;
-        if (ple_ngram) |nh| {
-            const ctx_len: usize = @intCast(@max(nh.ngram_size -| 1, 1));
-            var prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32 = @splat(nh.eos);
-            if (sl.ple_prev_valid) {
-                for (0..ctx_len) |k| prev_ctx[k] = sl.ple_prev_toks[k];
-            }
-            for (verified_tokens) |tok| {
-                if (ctx_len > 1) {
-                    var k: usize = 0;
-                    while (k + 1 < ctx_len) : (k += 1) prev_ctx[k] = prev_ctx[k + 1];
-                }
-                prev_ctx[ctx_len - 1] = tok;
-            }
-            for (0..ctx_len) |k| sl.ple_prev_toks[k] = prev_ctx[k];
-            sl.ple_prev_valid = true;
-        }
-        vc.clearActive();
+        // Check fused next-draft finiteness BEFORE mutating host slot cursors so `NonFiniteLogits`
+        // never desyncs GPU slot state from `vtable.zig` (which skips `engine.advanceSlot` on error).
+        const draft_nonfinite: bool = if (next_draft_opt != null)
+            (if (staged_next_opt) |sn| sn.nonfinite_flag.hostSlice(u32).?[0] != 0 else false)
+        else
+            false;
+        try finalizeCommitSlotCursors(
+            sl,
+            vc,
+            if (slot < self.dflash2_slots.len) &self.dflash2_slots[slot] else null,
+            df2_commit_plan_opt,
+            base_pos,
+            k_commit,
+            n_full,
+            pending_nb[0..n_full],
+            pending_tl[0..n_full],
+            ple_conv_committed,
+            ple_ngram,
+            verified_tokens,
+            draft_nonfinite,
+        );
 
         if (next_draft_opt) |nd| {
             if (staged_next_opt) |sn| {
-                if (sn.nonfinite_flag.hostSlice(u32).?[0] != 0) return error.NonFiniteLogits;
                 const sel_cfg = drafter_dflash2.configuredSelector();
                 var eff_budget = sel_cfg.budget;
                 eff_budget.max_nodes = @min(sel_cfg.budget.max_nodes, @as(u16, @intCast(sn.max_draft_clamped + 1)));
@@ -4163,10 +4362,63 @@ pub const MetalExecutor = struct {
         }
         return null;
     }
+
+    /// Finalizes host-side slot cursors after a commit CB completes. When `draft_nonfinite` is
+    /// true, fails closed with `error.NonFiniteLogits` BEFORE advancing `kv_pos`, `gdn_buf_idx`,
+    /// QSA/PLE cursors, or the DFlash2 ring (marking `sl.dirty = true` so `resetSlotState` wipes
+    /// GPU buffers) so GPU and host slot state never desync when `vtable.zig` skips `advanceSlot`.
+    pub fn finalizeCommitSlotCursors(
+        sl: *forward_dataflow.SlotDataflowState,
+        vc: *spec_decode.VerifyCaptureState,
+        df2_slot_opt: ?*drafter_dflash2.DFlash2SlotState,
+        df2_commit_plan_opt: ?drafter_dflash2.DFlash2SlotState.RingWritePlan,
+        base_pos: u32,
+        k_commit: u32,
+        n_full: usize,
+        pending_nb: []const u32,
+        pending_tl: []const u32,
+        ple_conv_committed: bool,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        verified_tokens: []const u32,
+        draft_nonfinite: bool,
+    ) ExecutorError!void {
+        if (draft_nonfinite) {
+            vc.clearActive();
+            sl.dirty = true;
+            return error.NonFiniteLogits;
+        }
+        if (df2_commit_plan_opt) |df2_plan| {
+            if (df2_slot_opt) |ds| ds.commitAppendPlan(df2_plan);
+        }
+        sl.kv_pos = base_pos + k_commit;
+        sl.gdn_buf_idx ^= 1;
+        for (0..n_full) |idx_f| {
+            sl.qsa_nb_cached[idx_f] = pending_nb[idx_f];
+            sl.qsa_k_tail_lens[idx_f] = pending_tl[idx_f];
+        }
+        if (ple_conv_committed) sl.ple_conv_valid = true;
+        if (ple_ngram) |nh| {
+            const ctx_len: usize = @intCast(@max(nh.ngram_size -| 1, 1));
+            var prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32 = @splat(nh.eos);
+            if (sl.ple_prev_valid) {
+                for (0..ctx_len) |k| prev_ctx[k] = sl.ple_prev_toks[k];
+            }
+            for (verified_tokens) |tok| {
+                if (ctx_len > 1) {
+                    var k: usize = 0;
+                    while (k + 1 < ctx_len) : (k += 1) prev_ctx[k] = prev_ctx[k + 1];
+                }
+                prev_ctx[ctx_len - 1] = tok;
+            }
+            for (0..ctx_len) |k| sl.ple_prev_toks[k] = prev_ctx[k];
+            sl.ple_prev_valid = true;
+        }
+        vc.clearActive();
+    }
 };
 
 test "metal_executor: compiles cleanly and checks non-existent checkpoint dir fail-closed" {
-    try std.testing.expect(!MetalExecutor.hasSafetensorsWeights(std.testing.allocator, "/nonexistent-qwen4-dir"));
+    try std.testing.expect(!try ckpt.probeSafetensorsWeights(std.testing.allocator, "/nonexistent-qwen4-dir"));
 }
 
 test "metal_executor: planPrefillSplit splits final prompt token to 1-token decode matching upstream qwen4_hint8" {
@@ -4388,7 +4640,7 @@ test "metal_executor: real 40-layer Qwen4-35B-A3B-HINT4L arena plan (weights + s
 
     var idx: ckpt.CheckpointIndex = .{
         .allocator = alloc,
-        .shard_paths = &.{},
+        .shard_names = &.{},
         .manifests = &.{},
         .tensors = .empty,
         .ple_shard_count = 0,
@@ -4733,4 +4985,277 @@ test "metal_executor: rewindSlotState(new_len=0) performs full reset including G
     try testing.expectEqual(@as(u32, 0), df2_slots[0].pending_append_rows);
     _ = &logits_t;
     _ = &gdn_rec_raw;
+}
+
+test "metal_executor: errdefer enc.end() closes encoder before cb.release() on encode error (#68 item 2)" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    const Trace = struct {
+        var dev_tok: u8 = 1;
+        var stream_tok: u8 = 2;
+        var cmd_tok: u8 = 3;
+        var enc_tok: u8 = 4;
+        var events: [8]u8 = @splat(0);
+        var event_len: usize = 0;
+
+        fn push(ev: u8) void {
+            if (event_len < events.len) {
+                events[event_len] = ev;
+                event_len += 1;
+            }
+        }
+        fn deviceInitDefault(_: qs.backend.BackendConfig, out_info: *qs.DeviceInfo) qs.Error!*anyopaque {
+            out_info.* = .{};
+            return @ptrCast(&dev_tok);
+        }
+        fn noop1(_: *anyopaque) void {}
+        fn noop2(_: *anyopaque, _: *anyopaque) void {}
+        fn archName(_: *anyopaque, _: []u8) []const u8 {
+            return "mock";
+        }
+        fn streamCreate(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrCast(&stream_tok);
+        }
+        fn bufferAlloc(_: *anyopaque, _: usize, _: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+            return qs.Error.BufferAllocFailed;
+        }
+        fn bufferWrapHostNoCopy(_: *anyopaque, ptr: *anyopaque, _: usize) qs.Error!*anyopaque {
+            return ptr;
+        }
+        fn bufferRetain(buf: *anyopaque) ?*anyopaque {
+            return buf;
+        }
+        fn copyH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, _: usize, _: usize, _: []const u8) qs.Error!void {}
+        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]const u8, _: usize, _: usize) qs.Error!void {}
+        fn kernelCompile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn kernelCompileFc(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode, _: *const qs.FnConstants) qs.Error!qs.backend.CompiledKernel {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn eventCreate(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrCast(&dev_tok);
+        }
+        fn eventValue(_: *anyopaque) u64 {
+            return 0;
+        }
+        fn eventSignalCpu(_: *anyopaque, _: u64) void {}
+        fn cmdBegin(_: *anyopaque, _: bool) qs.Error!*anyopaque {
+            push('B');
+            return @ptrCast(&cmd_tok);
+        }
+        fn cmdEv(_: *anyopaque, _: *anyopaque, _: u64) qs.Error!void {}
+        fn cmdBeginCompute(_: *anyopaque) qs.Error!*anyopaque {
+            push('E');
+            return @ptrCast(&enc_tok);
+        }
+        fn encEnd(_: *anyopaque) void {
+            push('e');
+        }
+        fn cmdRelease(_: *anyopaque) void {
+            push('R');
+        }
+        fn encSetBuffer(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {}
+        fn encSetBuffers(_: *anyopaque, _: [*]const *anyopaque, _: [*]const usize, _: u32, _: u32) qs.Error!void {}
+        fn encSetBytes(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
+        fn encSetSharedMem(_: *anyopaque, _: usize, _: u32) void {}
+        fn encLaunch(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+        fn cmdAddCompletedHandler(_: *anyopaque, fn_ptr: qs.backend.CmdCompletedFn, ctx_ptr: ?*anyopaque) qs.Error!void {
+            fn_ptr(ctx_ptr, 0);
+        }
+        fn cmdCommitAsync(_: *anyopaque) qs.Error!void {}
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!qs.GpuTiming {
+            return qs.Error.CommandBufferCommitFailed;
+        }
+        fn lastError() []const u8 {
+            return "trace mock";
+        }
+    };
+
+    var vt: qs.backend.VTable = undefined;
+    vt.kind = .metal;
+    vt.deviceInitDefault = Trace.deviceInitDefault;
+    vt.deviceRelease = Trace.noop1;
+    vt.deviceArchName = Trace.archName;
+    vt.streamCreate = Trace.streamCreate;
+    vt.streamRelease = Trace.noop1;
+    vt.residencyAdd = null;
+    vt.residencyRemove = null;
+    vt.residencyCommit = null;
+    vt.bufferAlloc = Trace.bufferAlloc;
+    vt.bufferWrapHostNoCopy = Trace.bufferWrapHostNoCopy;
+    vt.bufferRetain = Trace.bufferRetain;
+    vt.bufferRelease = Trace.noop1;
+    vt.copyH2D = Trace.copyH2D;
+    vt.copyD2H = Trace.copyD2H;
+    vt.kernelCompile = Trace.kernelCompile;
+    vt.kernelCompileFc = Trace.kernelCompileFc;
+    if (@hasField(qs.backend.VTable, "kernelRegisterPrecompiled")) vt.kernelRegisterPrecompiled = null;
+    if (@hasField(qs.backend.VTable, "kernelRuntimeCompileEntry")) vt.kernelRuntimeCompileEntry = null;
+    vt.kernelRelease = Trace.noop1;
+    vt.eventCreate = Trace.eventCreate;
+    vt.eventRelease = Trace.noop1;
+    vt.eventValue = Trace.eventValue;
+    vt.eventSignalCpu = Trace.eventSignalCpu;
+    vt.cmdBegin = Trace.cmdBegin;
+    vt.cmdWaitEvent = Trace.cmdEv;
+    vt.cmdSignalEvent = Trace.cmdEv;
+    vt.cmdBeginCompute = Trace.cmdBeginCompute;
+    vt.cmdBeginComputeConcurrent = Trace.cmdBeginCompute;
+    vt.encSetKernel = Trace.noop2;
+    vt.encSetBuffer = Trace.encSetBuffer;
+    vt.encSetBuffers = Trace.encSetBuffers;
+    vt.encReplayBatch = null;
+    vt.encSetBytes = Trace.encSetBytes;
+    vt.encSetSharedMem = Trace.encSetSharedMem;
+    vt.encBarrier = Trace.noop1;
+    vt.encLaunchBlocks = Trace.encLaunch;
+    vt.encLaunchThreads = Trace.encLaunch;
+    vt.encEnd = Trace.encEnd;
+    vt.cmdAddCompletedHandler = Trace.cmdAddCompletedHandler;
+    vt.cmdCommitAsync = Trace.cmdCommitAsync;
+    vt.cmdWait = Trace.cmdWait;
+    vt.cmdCommitAndWait = Trace.cmdWait;
+    vt.cmdRelease = Trace.cmdRelease;
+    vt.lastError = Trace.lastError;
+
+    var info: qs.DeviceInfo = .{};
+    const dev_raw = try vt.deviceInitDefault(.{}, &info);
+    var facts: qs.DeviceFacts = .{
+        .join_key_buf = @splat(0),
+        .join_key_len = 0,
+        .profile = .{},
+        .ledger = qs.MemoryLedger.init(64 * 1024 * 1024),
+        .is_test = true,
+    };
+    defer facts.ledger.deinit();
+    const dev: qs.Device = .{
+        .vt = &vt,
+        .raw = dev_raw,
+        .info = info,
+        .env = try qs.config.snapshot(),
+        .facts = &facts,
+    };
+    const stream = try dev.createStream();
+    var ctx = try qs.Context.initFromDeviceAndStream(alloc, dev, stream);
+    defer ctx.deinit();
+
+    const runFailingEncode = struct {
+        fn f(c: *qs.Context, fail_during_encode: bool) qs.Error!void {
+            var cb = try c.beginCommandBuffer(false);
+            errdefer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            errdefer enc.end();
+            if (fail_during_encode) return qs.Error.InvalidShape;
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+    }.f;
+
+    // Failure while encoder is open -> encEnd ('e') must run BEFORE cmdRelease ('R').
+    Trace.event_len = 0;
+    try testing.expectError(qs.Error.InvalidShape, runFailingEncode(&ctx, true));
+    try testing.expectEqualStrings("BEeR", Trace.events[0..Trace.event_len]);
+
+    // Failure at commitAndWait AFTER enc.end() -> encEnd ('e') runs exactly once (idempotent).
+    Trace.event_len = 0;
+    try testing.expectError(qs.Error.CommandBufferCommitFailed, runFailingEncode(&ctx, false));
+    try testing.expectEqualStrings("BEe", Trace.events[0..Trace.event_len]);
+}
+
+test "metal_executor: finalizeCommitSlotCursors keeps GPU slot state unchanged on NonFiniteLogits (#68 item 4)" {
+    const testing = std.testing;
+    var logits_storage: [4]f32 = @splat(0.0);
+    const logits_t = try qs.Tensor.initContiguous(null, 0, @ptrCast(&logits_storage), &.{ 1, 4 }, .float32);
+    var qsa_nb = [_]u32{10};
+    var qsa_tl = [_]u32{2};
+    var vc: spec_decode.VerifyCaptureState = .{
+        .active_kv_pos = 42,
+        .active_len = 4,
+    };
+    var sl: forward_dataflow.SlotDataflowState = .{
+        .gdn_states = &.{},
+        .gdn_conv_states = &.{},
+        .gdn_buf_idx = 0,
+        .kv_k_caches = &.{},
+        .kv_v_caches = &.{},
+        .qsa_k_pools = &.{},
+        .qsa_k_raw_tails = &.{},
+        .qsa_k_tail_lens = &qsa_tl,
+        .qsa_nb_cached = &qsa_nb,
+        .ple_conv_state = null,
+        .ple_conv_valid = false,
+        .ple_prev_toks = @splat(0),
+        .ple_prev_valid = false,
+        .kv_pos = 42,
+        .dirty = false,
+        .logits_f32 = logits_t,
+    };
+    var df2_slot: drafter_dflash2.DFlash2SlotState = .{
+        .ring_cap = 16,
+        .sliding_window = 16,
+        .head = 0,
+        .ctx_len = 4,
+        .base_pos = 38,
+    };
+    const df2_plan = try df2_slot.planAppend(3);
+    const pending_nb = [_]u32{11};
+    const pending_tl = [_]u32{1};
+
+    // Non-finite draft: must fail closed BEFORE advancing any cursor, clear vc.active_len, and set sl.dirty.
+    try testing.expectError(
+        error.NonFiniteLogits,
+        MetalExecutor.finalizeCommitSlotCursors(&sl, &vc, &df2_slot, df2_plan, 42, 3, 1, &pending_nb, &pending_tl, true, null, &.{ 1, 2, 3 }, true),
+    );
+    try testing.expectEqual(@as(u32, 42), sl.kv_pos);
+    try testing.expectEqual(@as(u1, 0), sl.gdn_buf_idx);
+    try testing.expectEqual(@as(u32, 10), qsa_nb[0]);
+    try testing.expectEqual(@as(u32, 2), qsa_tl[0]);
+    try testing.expect(!sl.ple_conv_valid);
+    try testing.expectEqual(@as(u32, 4), df2_slot.ctx_len);
+    try testing.expectEqual(@as(u32, 0), vc.active_len);
+    try testing.expect(sl.dirty);
+
+    // Finite draft: advances all cursors atomically.
+    vc.active_len = 4;
+    try MetalExecutor.finalizeCommitSlotCursors(&sl, &vc, &df2_slot, df2_plan, 42, 3, 1, &pending_nb, &pending_tl, true, null, &.{ 1, 2, 3 }, false);
+    try testing.expectEqual(@as(u32, 45), sl.kv_pos);
+    try testing.expectEqual(@as(u1, 1), sl.gdn_buf_idx);
+    try testing.expectEqual(@as(u32, 11), qsa_nb[0]);
+    try testing.expectEqual(@as(u32, 1), qsa_tl[0]);
+    try testing.expect(sl.ple_conv_valid);
+    try testing.expectEqual(@as(u32, 7), df2_slot.ctx_len);
+    try testing.expectEqual(@as(u32, 0), vc.active_len);
+}
+
+test "metal_executor: resetSlotState restores dflash2_tap_enabled even when clean at kv_pos=0 (#68 item 7b)" {
+    const testing = std.testing;
+    var logits_storage: [4]f32 = @splat(0.0);
+    const logits_t = try qs.Tensor.initContiguous(null, 0, @ptrCast(&logits_storage), &.{ 1, 4 }, .float32);
+    var slots = [_]forward_dataflow.SlotDataflowState{.{
+        .gdn_states = &.{},
+        .gdn_conv_states = &.{},
+        .gdn_buf_idx = 0,
+        .kv_k_caches = &.{},
+        .kv_v_caches = &.{},
+        .qsa_k_pools = &.{},
+        .qsa_k_raw_tails = &.{},
+        .qsa_k_tail_lens = &.{},
+        .qsa_nb_cached = &.{},
+        .ple_conv_state = null,
+        .ple_conv_valid = false,
+        .ple_prev_toks = @splat(0),
+        .ple_prev_valid = false,
+        .dflash2_tap_enabled = false,
+        .kv_pos = 0,
+        .dirty = false,
+        .logits_f32 = logits_t,
+    }};
+    var exec: MetalExecutor = undefined;
+    exec.slot_states = &slots;
+    exec.dflash2_slots = &.{};
+
+    exec.resetSlotState(0);
+    try testing.expect(slots[0].dflash2_tap_enabled);
 }
