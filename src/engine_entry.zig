@@ -25,6 +25,7 @@ pub const MAX_EVENT_TOKENS = engine_abi.MAX_EVENT_TOKENS;
 pub const MAX_FINISH_DETAILS_BYTES = engine_abi.MAX_FINISH_DETAILS_BYTES;
 pub const MAX_INFO_STARTUP_BYTES = engine_abi.MAX_INFO_STARTUP_BYTES;
 pub const MAX_WAITING_REQUESTS: u32 = 16;
+pub const MAX_TOOL_GATE_OPENER: usize = 256;
 
 pub const Span = engine_abi.Span;
 pub const Str = engine_abi.Str;
@@ -74,6 +75,8 @@ const QueuedReq = struct {
     sink: Sink,
     prompt: []u32,
     eos: []u32,
+    tool_gate_opener: []u32 = &.{},
+    tool_gate_think_end: u32 = no_token,
     max_tokens: u32,
     logprobs: u8 = 0,
     no_drafts: bool = false,
@@ -81,6 +84,82 @@ const QueuedReq = struct {
     cache: CacheHint,
     cancelled: std.atomic.Value(bool) = .init(false),
     running: bool = false,
+};
+
+/// Per-request decode-time `Request.tool_gate` state machine (#87).
+/// Forces `opener[0..opener.len]` starting at token 0 when `think_end == no_token`,
+/// or immediately after `think_end` is emitted when `think_end != no_token`.
+/// Zero-cost when `opener.len == 0`.
+pub const ToolGateState = struct {
+    opener: []const u32 = &.{},
+    think_end: u32 = no_token,
+    index: usize = 0,
+    triggered: bool = false,
+
+    pub fn init(opener: []const u32, think_end: u32) ToolGateState {
+        return .{
+            .opener = opener,
+            .think_end = think_end,
+            .index = 0,
+            .triggered = opener.len > 0 and think_end == no_token,
+        };
+    }
+
+    pub inline fn isForcing(self: *const ToolGateState) bool {
+        return self.triggered and self.index < self.opener.len;
+    }
+
+    pub inline fn waitingForThinkEnd(self: *const ToolGateState) bool {
+        return self.opener.len > 0 and !self.triggered and self.think_end != no_token;
+    }
+
+    /// Returns the next forced opener token when forcing; otherwise returns `sampled`
+    /// and arms the opener for the next decode step if `sampled == think_end`.
+    pub fn apply(self: *ToolGateState, sampled: u32) u32 {
+        if (self.isForcing()) {
+            const tok = self.opener[self.index];
+            self.index += 1;
+            return tok;
+        }
+        if (self.waitingForThinkEnd() and sampled == self.think_end) {
+            self.triggered = true;
+        }
+        return sampled;
+    }
+
+    /// Scans `verdict.emitted[0..emit_cnt]` for `think_end` when waiting for `think_end`.
+    /// If `think_end` occurs before the end of the round, truncates `verdict` (and `verdict.raw`)
+    /// immediately after `think_end` BEFORE `commitSpeculativeTree` and `qd_sess.commitRound`
+    /// so KV cache and drafter state never advance past `think_end`. Arms `triggered = true`.
+    pub fn applyToSpeculativeVerdict(
+        self: *ToolGateState,
+        verdict: *spec_decode.VerifiedRound,
+        emit_cnt: usize,
+    ) bool {
+        if (!self.waitingForThinkEnd()) return false;
+        const limit = @min(emit_cnt, verdict.emitted_len);
+        for (0..limit) |k| {
+            if (verdict.emitted[k] == self.think_end) {
+                const keep: usize = k + 1;
+                if (keep < verdict.emitted_len) {
+                    const k_commit: u32 = @intCast(keep);
+                    const bonus: u32 = verdict.emitted[k];
+                    verdict.accepted = k_commit - 1;
+                    verdict.k_commit = k_commit;
+                    verdict.bonus_token = bonus;
+                    verdict.stopped_on_eos = false;
+                    verdict.emitted_len = keep;
+                    verdict.raw.accepted_nodes_len = @intCast(keep);
+                    verdict.raw.emitted_len = @intCast(keep);
+                    verdict.raw.bonus_token = @intCast(bonus);
+                    verdict.raw.stopped_on_eos = false;
+                }
+                self.triggered = true;
+                return true;
+            }
+        }
+        return false;
+    }
 };
 
 pub const Qwen4EngineRuntime = struct {
@@ -150,6 +229,7 @@ pub const Qwen4EngineRuntime = struct {
         const internal_max_draft = vtable_mod.internalMaxDraftTokens(mh);
         const caps: Caps = .{
             .logprobs = true,
+            .tool_gate = true,
             .batches = false,
             .drafts = internal_max_draft > 0,
             .prefix_cache = minfo.hasPrefixCache(),
@@ -287,6 +367,32 @@ pub const Qwen4EngineRuntime = struct {
             return Verdict.refuse(.too_large, "prompt + max_tokens exceeds context_window");
         }
 
+        var opener_src: []const u32 = &.{};
+        var think_end: u32 = no_token;
+        if (r.tool_gate) |tg| {
+            if (tg.opener.len == 0 or tg.opener.ptr == null) {
+                return Verdict.refuse(.unsupported, "tool_gate opener must be non-empty");
+            }
+            if (tg.opener.len > MAX_TOOL_GATE_OPENER) {
+                return Verdict.refuse(.unsupported, "tool_gate opener exceeds maximum length");
+            }
+            if (tg.names.len > 0 and tg.names.ptr == null) {
+                return Verdict.refuse(.unsupported, "tool_gate names has non-zero len with null ptr");
+            }
+            opener_src = tg.opener.slice();
+            if (self.model_info.vocab_size > 0) {
+                for (opener_src) |tid| {
+                    if (tid >= self.model_info.vocab_size) {
+                        return Verdict.refuse(.unsupported, "tool_gate opener token out of vocab range");
+                    }
+                }
+                if (tg.think_end != no_token and tg.think_end >= self.model_info.vocab_size) {
+                    return Verdict.refuse(.unsupported, "tool_gate think_end token out of vocab range");
+                }
+            }
+            think_end = tg.think_end;
+        }
+
         const req = self.allocator.create(QueuedReq) catch return Verdict.refuse(.failed, "out of memory");
         const prompt_dup = self.allocator.dupe(u32, p_slice) catch {
             self.allocator.destroy(req);
@@ -298,11 +404,22 @@ pub const Qwen4EngineRuntime = struct {
             self.allocator.destroy(req);
             return Verdict.refuse(.failed, "out of memory");
         };
+        const opener_dup: []u32 = if (opener_src.len > 0)
+            self.allocator.dupe(u32, opener_src) catch {
+                self.allocator.free(eos_dup);
+                self.allocator.free(prompt_dup);
+                self.allocator.destroy(req);
+                return Verdict.refuse(.failed, "out of memory");
+            }
+        else
+            &.{};
         req.* = .{
             .id = id,
             .sink = sink,
             .prompt = prompt_dup,
             .eos = eos_dup,
+            .tool_gate_opener = opener_dup,
+            .tool_gate_think_end = think_end,
             .max_tokens = r.max_tokens,
             .logprobs = r.logprobs,
             .no_drafts = r.no_drafts,
@@ -370,6 +487,7 @@ pub const Qwen4EngineRuntime = struct {
     fn freeReq(self: *Qwen4EngineRuntime, req: *QueuedReq) void {
         self.allocator.free(req.prompt);
         self.allocator.free(req.eos);
+        if (req.tool_gate_opener.len > 0) self.allocator.free(req.tool_gate_opener);
         self.allocator.destroy(req);
     }
 
@@ -1372,8 +1490,9 @@ pub const Qwen4EngineRuntime = struct {
 
         const req_seed: u64 = if (req.sampling.seeded) req.sampling.seed else (req.id ^ t_pf_end);
         var rng = std.Random.DefaultPrng.init(req_seed);
+        var tg_state = ToolGateState.init(req.tool_gate_opener, req.tool_gate_think_end);
         var cur_logits = last_logits;
-        var next_tok = self.sampleNextToken(cur_logits, req.sampling, &rng);
+        var next_tok = tg_state.apply(self.sampleNextToken(cur_logits, req.sampling, &rng));
         var top_buf: [MAX_TOP_LOGPROBS]Bias = undefined;
         var emitted: u32 = 0;
         const ctx_win: u32 = self.model_info.context_window;
@@ -1496,6 +1615,41 @@ pub const Qwen4EngineRuntime = struct {
                             finish_reason = .length;
                             break;
                         }
+                        if (tg_state.isForcing()) {
+                            // Pause speculative drafting ONLY while actively forcing the few opener tokens;
+                            // advance trunk KV + quickdraft state by 1 step and resume speculation immediately after.
+                            next_tree_opt = null;
+                            stats.rounds += 1;
+                            var d_logits: ?[]const f32 = null;
+                            const dv = vtable_mod.decodeStepSlice(self.model_handle, slot, cur_root, &d_logits);
+                            if (!dv.isOk()) {
+                                emitFinished(req.sink, req.id, .failed, &stats, dv);
+                                return;
+                            }
+                            kv_pos += 1;
+                            if (req.cancelled.load(.acquire)) {
+                                finish_reason = .cancelled;
+                                break;
+                            }
+                            const forced_t = tg_state.apply(0);
+                            _ = qd_sess.advancePlainStep(cur_root, forced_t, eos_all[0..n_eos], rem) catch {
+                                emitFinished(req.sink, req.id, .failed, &stats, Verdict.refuse(.failed, "quickdraft advancePlainStep failed"));
+                                return;
+                            };
+                            if (self.shouldStopBeforeEmit(req, forced_t)) {
+                                finish_reason = .stop;
+                                break;
+                            }
+                            const ta_f = [_]u32{forced_t};
+                            const act_f = emitTokens(req.sink, req.id, &ta_f, &.{});
+                            emitted += 1;
+                            if (act_f == .stop) {
+                                finish_reason = if (req.cancelled.load(.acquire)) .cancelled else .stop;
+                                break;
+                            }
+                            cur_root = forced_t;
+                            continue;
+                        }
                         if (rem <= 1) {
                             // Final single token: plain decode_step (never draft past max_tokens or context_window).
                             stats.rounds += 1;
@@ -1510,7 +1664,7 @@ pub const Qwen4EngineRuntime = struct {
                                 finish_reason = .cancelled;
                                 break;
                             }
-                            const last_t = self.sampleNextToken(d_logits, req.sampling, &rng);
+                            const last_t = tg_state.apply(self.sampleNextToken(d_logits, req.sampling, &rng));
                             if (self.shouldStopBeforeEmit(req, last_t)) {
                                 finish_reason = .stop;
                                 break;
@@ -1567,6 +1721,7 @@ pub const Qwen4EngineRuntime = struct {
                             if (n_draft == 0) {
                                 switch (self.runSpecPlainFallback(req, slot, qd_sess, cur_root, eos_all[0..n_eos], rem, &rng, &stats, &kv_pos, &emitted)) {
                                     .continued => |t1| {
+                                        _ = tg_state.apply(t1);
                                         cur_root = t1;
                                         continue;
                                     },
@@ -1651,6 +1806,7 @@ pub const Qwen4EngineRuntime = struct {
                             if (n_draft == 0) {
                                 switch (self.runSpecPlainFallback(req, slot, qd_sess, cur_root, eos_all[0..n_eos], rem, &rng, &stats, &kv_pos, &emitted)) {
                                     .continued => |t1| {
+                                        _ = tg_state.apply(t1);
                                         cur_root = t1;
                                         continue;
                                     },
@@ -1683,6 +1839,7 @@ pub const Qwen4EngineRuntime = struct {
                             if (n_draft == 0) {
                                 switch (self.runSpecPlainFallback(req, slot, qd_sess, cur_root, eos_all[0..n_eos], rem, &rng, &stats, &kv_pos, &emitted)) {
                                     .continued => |t1| {
+                                        _ = tg_state.apply(t1);
                                         cur_root = t1;
                                         continue;
                                     },
@@ -1758,7 +1915,7 @@ pub const Qwen4EngineRuntime = struct {
                                 }
                             }
                         }
-                        const verdict = if (is_stochastic_spec) blk_sv: {
+                        var verdict = if (is_stochastic_spec) blk_sv: {
                             const t_sv0 = nowNs();
                             const src: RowLogitSource = if (use_gpu_topk_spec) .{
                                 .topk = .{
@@ -1836,6 +1993,15 @@ pub const Qwen4EngineRuntime = struct {
                                 );
                             }
                         }
+                        // If waiting for `think_end`, check emitted tokens and truncate BEFORE commit
+                        // so KV cache and drafter state stop cleanly at `think_end` and force the opener next.
+                        if (tg_state.waitingForThinkEnd()) {
+                            const pre_emit_cnt: usize = if (verdict.stopped_on_eos)
+                                (if (verdict.emitted_len > 0) verdict.emitted_len - 1 else 0)
+                            else
+                                @min(verdict.emitted_len, @as(usize, req.max_tokens - emitted));
+                            _ = tg_state.applyToSpeculativeVerdict(&verdict, pre_emit_cnt);
+                        }
                         tf_idx += verdict.k_commit;
 
                         // Never emit EOS tokens (matching `quickengine` and `mlx-serve`).
@@ -1856,6 +2022,7 @@ pub const Qwen4EngineRuntime = struct {
                         );
                         const will_continue = use_selector_tree and
                             !verdict.stopped_on_eos and
+                            !tg_state.isForcing() and
                             next_d_lim > 0 and
                             !req.cancelled.load(.acquire) and
                             forced_toks.items.len == 0;
@@ -2035,7 +2202,7 @@ pub const Qwen4EngineRuntime = struct {
                     }
                     kv_pos += 1;
                     const t_sc0 = nowNs();
-                    next_tok = sampleNextTokenTopKWithMasks(
+                    next_tok = tg_state.apply(sampleNextTokenTopKWithMasks(
                         self.allocator,
                         &self.sampler_scratch,
                         tk_vals[0..k_req],
@@ -2043,7 +2210,7 @@ pub const Qwen4EngineRuntime = struct {
                         req.sampling,
                         .{ .model = self.model_suppress_mask },
                         &rng,
-                    );
+                    ));
                     plain_sample_cpu_ns += nowNs() -| t_sc0;
                     plain_steps += 1;
                 } else {
@@ -2063,7 +2230,7 @@ pub const Qwen4EngineRuntime = struct {
                     kv_pos += 1;
                     cur_logits = d_logits;
                     const t_sc0 = nowNs();
-                    next_tok = self.sampleNextToken(cur_logits, req.sampling, &rng);
+                    next_tok = tg_state.apply(self.sampleNextToken(cur_logits, req.sampling, &rng));
                     plain_sample_cpu_ns += nowNs() -| t_sc0;
                     plain_steps += 1;
                 }
@@ -3302,4 +3469,158 @@ test "engine_entry: #18 gpuTopKRequest routes plain greedy to k=1 and keeps logp
     try testing.expectEqual(@as(?u32, null), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.7, .top_k = 0 }, 0, vocab));
     try testing.expectEqual(@as(?u32, null), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.7, .top_k = 65 }, 0, vocab));
     try testing.expectEqual(@as(?u32, null), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.0 }, 0, 0));
+}
+
+test "engine_entry (#87): ToolGateState forces opener at token 0 and after think_end, truncates speculative verdict cleanly, and validates submit" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // 1. Immediate forcing (`think_end == no_token`): forces opener[0..len] then passes through.
+    {
+        const opener = [_]u32{ 10, 11, 12 };
+        var tg = ToolGateState.init(&opener, no_token);
+        try testing.expect(tg.isForcing());
+        try testing.expect(!tg.waitingForThinkEnd());
+        try testing.expectEqual(@as(u32, 10), tg.apply(99));
+        try testing.expectEqual(@as(u32, 11), tg.apply(98));
+        try testing.expectEqual(@as(u32, 12), tg.apply(97));
+        try testing.expect(!tg.isForcing());
+        try testing.expectEqual(@as(u32, 42), tg.apply(42));
+    }
+
+    // 2. Deferred forcing (`think_end != no_token`): passes through until `think_end` is emitted,
+    //    then forces opener[0..len] immediately on the next steps and releases afterward.
+    {
+        const opener = [_]u32{ 20, 21 };
+        var tg = ToolGateState.init(&opener, 4);
+        try testing.expect(!tg.isForcing());
+        try testing.expect(tg.waitingForThinkEnd());
+        try testing.expectEqual(@as(u32, 7), tg.apply(7));
+        try testing.expect(!tg.isForcing());
+        try testing.expectEqual(@as(u32, 4), tg.apply(4)); // emits think_end, arms opener
+        try testing.expect(tg.isForcing());
+        try testing.expect(!tg.waitingForThinkEnd());
+        try testing.expectEqual(@as(u32, 20), tg.apply(55));
+        try testing.expectEqual(@as(u32, 21), tg.apply(56));
+        try testing.expect(!tg.isForcing());
+        try testing.expectEqual(@as(u32, 88), tg.apply(88));
+    }
+
+    // 3. Speculative lifecycle (`QuickDraftSession`): mid-batch `think_end` truncates verdict BEFORE
+    //    `commitRound`, forces opener via `advancePlainStep`, and resumes speculation immediately after.
+    {
+        const opener = [_]u32{ 20, 21 };
+        var tg = ToolGateState.init(&opener, 4);
+
+        const qd_sess = try spec_decode.QuickDraftSession.createMtp(alloc, 8, 32, 5, 3);
+        defer qd_sess.destroy();
+
+        // Round 1: root=5, linear drafts=[6, 4(think_end), 7], target accepts all -> emitted=[6, 4, 7, 8].
+        const tree1 = try spec_tree.SpecTree.fromNodes(&.{ 5, 6, 4, 7 }, &.{ spec_tree.ROOT_PARENT, 0, 1, 2 });
+        const qd_tree1 = tree1.toQuickDraftTree();
+        const pr1 = try qd_sess.packTreeRound(&qd_tree1);
+        var v1 = try qd_sess.verifyGreedy(&pr1, &.{ 6, 4, 7, 8 }, &.{}, 32);
+        try testing.expectEqual(@as(usize, 4), v1.emitted_len);
+
+        // `think_end` (4) is at index 1 -> truncate to emitted=[6, 4], k_commit=2, accepted=1, bonus=4.
+        try testing.expect(tg.applyToSpeculativeVerdict(&v1, v1.emitted_len));
+        try testing.expectEqual(@as(usize, 2), v1.emitted_len);
+        try testing.expectEqual(@as(u32, 1), v1.accepted);
+        try testing.expectEqual(@as(u32, 2), v1.k_commit);
+        try testing.expectEqual(@as(u32, 4), v1.bonus_token);
+        try testing.expectEqual(@as(usize, 2), v1.raw.accepted_nodes_len);
+        try testing.expectEqual(@as(usize, 2), v1.raw.emitted_len);
+        try testing.expect(tg.isForcing());
+
+        _ = try qd_sess.commitRound(pr1.round, &v1, 3);
+
+        // Pause speculation while forcing opener tokens 20, 21 via `advancePlainStep`.
+        var cur_root: u32 = v1.bonus_token; // 4
+        var rem: u32 = 30;
+        var forced_emitted: [2]u32 = undefined;
+        var fi: usize = 0;
+        while (tg.isForcing()) : (fi += 1) {
+            const ft = tg.apply(0);
+            _ = try qd_sess.advancePlainStep(cur_root, ft, &.{}, rem);
+            forced_emitted[fi] = ft;
+            cur_root = ft;
+            rem -= 1;
+        }
+        try testing.expectEqualSlices(u32, &opener, &forced_emitted);
+        try testing.expect(!tg.isForcing());
+        try testing.expectEqual(@as(u32, 21), cur_root);
+
+        // Speculative drafting immediately resumes after the final opener token!
+        const tree2 = try spec_tree.SpecTree.fromNodes(&.{ 21, 30, 31 }, &.{ spec_tree.ROOT_PARENT, 0, 1 });
+        const qd_tree2 = tree2.toQuickDraftTree();
+        const pr2 = try qd_sess.packTreeRound(&qd_tree2);
+        const v2 = try qd_sess.verifyGreedy(&pr2, &.{ 30, 31, 32 }, &.{}, rem);
+        try testing.expectEqual(@as(u32, 2), v2.accepted);
+        try testing.expectEqual(@as(usize, 3), v2.emitted_len);
+        _ = try qd_sess.commitRound(pr2.round, &v2, 2);
+    }
+
+    // 4. `submit` validation & leak-free deep-copy of `Request.tool_gate`.
+    {
+        const DummyHost = struct {
+            fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+            fn wake(_: *anyopaque) callconv(.c) void {}
+        };
+        const Rec = struct {
+            fn onEvent(_: *anyopaque, _: u64, _: *const Event) callconv(.c) Action {
+                return .go;
+            }
+        };
+        var dummy_ctx: u8 = 0;
+        var dummy_handle: u8 = 0;
+        var rt: Qwen4EngineRuntime = .{
+            .allocator = alloc,
+            .model_handle = @ptrCast(&dummy_handle),
+            .model_info = .{ .context_window = 64, .vocab_size = 100 },
+            .host = .{
+                .ctx = @ptrCast(&dummy_ctx),
+                .log = DummyHost.log,
+                .wake = DummyHost.wake,
+            },
+            .caps = .{ .logprobs = true, .tool_gate = true },
+        };
+        defer {
+            for (rt.queue.items) |q| rt.freeReq(q);
+            rt.queue.deinit(alloc);
+        }
+
+        var rec: Rec = .{};
+        const sink: Sink = .{ .ctx = @ptrCast(&rec), .event = Rec.onEvent };
+        const prompt = [_]u32{ 1, 2, 3 };
+
+        // Empty opener refused.
+        const empty_tg: ToolGate = .{ .opener = .{}, .names = .{}, .think_end = no_token };
+        try testing.expectEqual(
+            Verdict.Code.unsupported,
+            rt.submit(1, &.{ .prompt = Span(u32).of(&prompt), .max_tokens = 4, .tool_gate = &empty_tg }, sink).code,
+        );
+
+        // Out-of-vocab opener token refused.
+        const oob_opener = [_]u32{ 10, 100 };
+        const oob_tg: ToolGate = .{ .opener = Span(u32).of(&oob_opener), .names = .{}, .think_end = no_token };
+        try testing.expectEqual(
+            Verdict.Code.unsupported,
+            rt.submit(2, &.{ .prompt = Span(u32).of(&prompt), .max_tokens = 4, .tool_gate = &oob_tg }, sink).code,
+        );
+
+        // Out-of-vocab think_end refused.
+        const valid_opener = [_]u32{ 10, 11 };
+        const oob_te_tg: ToolGate = .{ .opener = Span(u32).of(&valid_opener), .names = .{}, .think_end = 100 };
+        try testing.expectEqual(
+            Verdict.Code.unsupported,
+            rt.submit(3, &.{ .prompt = Span(u32).of(&prompt), .max_tokens = 4, .tool_gate = &oob_te_tg }, sink).code,
+        );
+
+        // Valid tool_gate is accepted, deep-copied, and freed cleanly.
+        const good_tg: ToolGate = .{ .opener = Span(u32).of(&valid_opener), .names = .{}, .think_end = 4 };
+        try testing.expect(rt.submit(4, &.{ .prompt = Span(u32).of(&prompt), .max_tokens = 4, .tool_gate = &good_tg }, sink).isOk());
+        try testing.expectEqual(@as(usize, 1), rt.queue.items.len);
+        try testing.expectEqualSlices(u32, &valid_opener, rt.queue.items[0].tool_gate_opener);
+        try testing.expectEqual(@as(u32, 4), rt.queue.items[0].tool_gate_think_end);
+    }
 }
