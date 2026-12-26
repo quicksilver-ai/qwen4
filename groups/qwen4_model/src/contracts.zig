@@ -119,11 +119,21 @@ pub const PleGatherHostScalars = struct { total_tokens: u32, n_heads: u32, ngram
 pub const PleGatherDeviceScalars = struct { total_tokens: u32, n_heads: u32, ngram_sz: u32, dim: u32, w_len: u32, table_u64_elems: u64 };
 pub const PleGatherDims = struct { total_rows: u32 };
 
+fn isByteOffsetAligned(f: op_contract.ArgFacts, comptime align_bytes: u64) bool {
+    return (f.byte_offset & (align_bytes - 1)) == 0;
+}
+
 fn validatePleGatherHostDims(
-    _: *const op_contract.Facts(PleGatherHostArg),
+    facts: *const op_contract.Facts(PleGatherHostArg),
     s: PleGatherHostScalars,
 ) op_contract.Error!op_contract.Need(PleGatherHostArg, PleGatherDims) {
     if (s.total_tokens == 0 or s.n_heads == 0 or s.n_heads > 32 or s.ngram_sz == 0 or s.ngram_sz > 8 or s.dim == 0 or s.table_u64_elems == 0) {
+        return error.InvalidShape;
+    }
+    // Vectorized fast paths in `ple_gather.qkh.hpp` cast `table` to `uint2*` and `out` to `vec<bfloat,4>*` (8 B alignment).
+    const tf = facts.get(.table) orelse return error.InvalidShape;
+    const of = facts.get(.out) orelse return error.InvalidShape;
+    if (!isByteOffsetAligned(tf, 8) or !isByteOffsetAligned(of, 8)) {
         return error.InvalidShape;
     }
     const total_rows = std.math.mul(u32, s.total_tokens, s.n_heads) catch return error.InvalidShape;
@@ -158,10 +168,16 @@ pub const PLE_GATHER_HOST_CONTRACT: op_contract.OpContract(PleGatherHostArg, Ple
 pub const PleGatherDeviceArg = enum(u8) { table, ids_2d, prev_hist, params_i64, out };
 
 fn validatePleGatherDeviceDims(
-    _: *const op_contract.Facts(PleGatherDeviceArg),
+    facts: *const op_contract.Facts(PleGatherDeviceArg),
     s: PleGatherDeviceScalars,
 ) op_contract.Error!op_contract.Need(PleGatherDeviceArg, PleGatherDims) {
     if (s.total_tokens == 0 or s.n_heads == 0 or s.n_heads > 32 or s.ngram_sz < 2 or s.ngram_sz > 8 or s.dim == 0 or s.w_len == 0 or (s.total_tokens % s.w_len) != 0 or s.table_u64_elems == 0) {
+        return error.InvalidShape;
+    }
+    // Vectorized fast paths in `ple_gather.qkh.hpp` cast `table` to `uint2*` and `out` to `vec<bfloat,4>*` (8 B alignment).
+    const tf = facts.get(.table) orelse return error.InvalidShape;
+    const of = facts.get(.out) orelse return error.InvalidShape;
+    if (!isByteOffsetAligned(tf, 8) or !isByteOffsetAligned(of, 8)) {
         return error.InvalidShape;
     }
     const b_dim: u64 = s.total_tokens / s.w_len;
@@ -1459,6 +1475,13 @@ fn validateDenseSdpaTreeD256Dims(
     const vcf = facts.get(.v_cand) orelse return error.InvalidShape;
     const of = facts.get(.out) orelse return error.InvalidShape;
 
+    // Vectorized `vec<bfloat,4>` (8 B) loads/stores in `dense_sdpa_tree.qkh.hpp`.
+    if (!isByteOffsetAligned(qf, 8) or !isByteOffsetAligned(khf, 8) or !isByteOffsetAligned(vhf, 8) or
+        !isByteOffsetAligned(kcf, 8) or !isByteOffsetAligned(vcf, 8) or !isByteOffsetAligned(of, 8))
+    {
+        return error.InvalidShape;
+    }
+
     if (qf.shape[0] != 1 or khf.shape[0] != 1 or vhf.shape[0] != 1 or
         kcf.shape[0] != 1 or vcf.shape[0] != 1 or of.shape[0] != 1)
     {
@@ -1588,6 +1611,18 @@ test "qwen4_model contracts: valid facts mint exact kernel tickets and refuse wr
         var big_out = facts;
         big_out.set(.out, fakeFacts(&.{ 4, 33, 128 }, .bfloat16, 4));
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&PLE_GATHER_HOST_CONTRACT, .hint4xl_g16_m8, &big_out, .{ .total_tokens = 4, .n_heads = 33, .ngram_sz = 3, .dim = 128, .table_u64_elems = 4096 }));
+
+        // Red-first (#158): vectorized `uint2` / `vec<bfloat,4>` fast paths require 8 B aligned `table` and `out`
+        var bad_tbl_align = facts;
+        var tbl_off = fakeFacts(&.{ 16, 512 }, .uint64, 1);
+        tbl_off.byte_offset = 4;
+        bad_tbl_align.set(.table, tbl_off);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&PLE_GATHER_HOST_CONTRACT, .q4_g32, &bad_tbl_align, sc));
+        var bad_out_align = facts;
+        var out_off = fakeFacts(&.{ 4, 8, 128 }, .bfloat16, 4);
+        out_off.byte_offset = 2;
+        bad_out_align.set(.out, out_off);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&PLE_GATHER_HOST_CONTRACT, .q4_g32, &bad_out_align, sc));
     }
 
     // 1b. PleGatherDevice (red-first #102/#109: prev_hist, out, table, n_heads <= 32, w_len divisibility)
@@ -1617,6 +1652,18 @@ test "qwen4_model contracts: valid facts mint exact kernel tickets and refuse wr
 
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&PLE_GATHER_DEVICE_CONTRACT, .bf16, &facts, .{ .total_tokens = 15, .n_heads = 33, .ngram_sz = 3, .dim = 128, .w_len = 5, .table_u64_elems = 4096 }));
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&PLE_GATHER_DEVICE_CONTRACT, .bf16, &facts, .{ .total_tokens = 15, .n_heads = 8, .ngram_sz = 3, .dim = 128, .w_len = 4, .table_u64_elems = 4096 }));
+
+        // Red-first (#158): vectorized `uint2` / `vec<bfloat,4>` fast paths require 8 B aligned `table` and `out`
+        var bad_tbl_align = facts;
+        var tbl_off = fakeFacts(&.{ 16, 512 }, .uint64, 1);
+        tbl_off.byte_offset = 4;
+        bad_tbl_align.set(.table, tbl_off);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&PLE_GATHER_DEVICE_CONTRACT, .q4_g32, &bad_tbl_align, sc));
+        var bad_out_align = facts;
+        var out_off = fakeFacts(&.{ 15, 8, 128 }, .bfloat16, 5);
+        out_off.byte_offset = 2;
+        bad_out_align.set(.out, out_off);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&PLE_GATHER_DEVICE_CONTRACT, .q4_g32, &bad_out_align, sc));
     }
 
     // 2. MoeRouterTopkMlx: refuses wrong kernel, wrong dtype, bad topk, and output aliasing input
@@ -2325,5 +2372,14 @@ test "qwen4_model contracts: refusal coverage for all 28 contracts, bounds, alig
         var bad_alias = facts_ok;
         bad_alias.set(.out, fakeFacts(&.{ 1, 16, 8, 256 }, .bfloat16, 1));
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&DENSE_SDPA_TREE_D256_CONTRACT, .metal, &bad_alias, sc_ok));
+
+        // Red-first (#158): vectorized `vec<bfloat,4>` (8 B) loads/stores require 8 B aligned byte_offset on q/k_hist/v_hist/k_cand/v_cand/out
+        inline for ([_]DenseSdpaTreeD256Arg{ .q, .k_hist, .v_hist, .k_cand, .v_cand, .out }) |arg| {
+            var bad_align = facts_ok;
+            var f = bad_align.get(arg).?;
+            f.byte_offset = 2;
+            bad_align.set(arg, f);
+            try std.testing.expectError(error.InvalidShape, op_contract.validate(&DENSE_SDPA_TREE_D256_CONTRACT, .metal, &bad_align, sc_ok));
+        }
     }
 }
