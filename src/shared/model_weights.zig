@@ -85,7 +85,7 @@ pub const GdnTensorBlock = struct {
     in_proj_qkvz: ?LinearTensor = null,
     /// Pre-joined `[64, 2048]` (`in_proj_a` || `in_proj_b`) for `turbonax_gdn.encodeWyPrepV6`.
     in_proj_ab: ?LinearTensor = null,
-    /// Pre-transposed `[2048, 64]` BF16 (`in_proj_ab^T`, `[K, N]`) for `turbonax_gdn.encodeRotAndAb`.
+    /// Pre-transposed `[2048, 64]` BF16 (`in_proj_ab^T`, `[K, N]`) for `turbonax_gdn.encodeRotAndAbParity`.
     in_proj_ab_t: ?quickweights.WeightKN = null,
     out_proj: LinearTensor,
     conv1d_w: qs.Tensor,
