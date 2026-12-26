@@ -4666,6 +4666,21 @@ pub fn prepareForwardStepTree(
         }
     }
 
+    return .{
+        .m_u32 = m_u32,
+        .gdn_hv = gdn_hv,
+        .gdn_hk = gdn_hk,
+        .gdn_dk = gdn_dk,
+        .gdn_conv_k = gdn_conv_k,
+        .sh_inter = sh_inter,
+        .ple_k_size_u32 = ple_k_size_u32,
+        .has_ple_layer = has_ple_layer,
+        .qsa_nb = qsa_nb,
+        .plan = plan,
+        .sc = sc,
+        .active_ple_bind = active_ple_bind,
+        .ple_prev_updated = ple_prev_updated,
+        .ple_next_prev_toks = ple_next_prev_toks,
         .ple_zero_state_hoisted = ple_zero_state_hoisted,
         .device_ids_opt = device_ids_opt,
         .verify_tree = if (verify_tree_opt) |vt| vt.* else null,
