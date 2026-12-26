@@ -178,6 +178,11 @@ pub const Hint8Quant = struct {
     hadamard: u32 = 256,
 };
 
+/// Published models have at most 8192.
+const MAX_ROW_WIDTH: u64 = 1 << 24;
+/// Published models have 10 million.
+const MAX_NGRAM_VOCAB: u64 = std.math.maxInt(u32);
+
 pub const Config = struct {
     model_type: []const u8 = "",
     pack_format: route.PackFormat = .unknown,
@@ -268,6 +273,44 @@ pub const Config = struct {
 
     pub fn pleTableDir(self: *const Config) ?[]const u8 {
         return if (self.ple_table_dir_len > 0) self.ple_table_dir_buf[0..self.ple_table_dir_len] else null;
+    }
+
+    /// Refuses values that later code would divide by, convert or multiply without a check.
+    fn validate(self: *const Config) error{InvalidGeometry}!void {
+        // The executors have tables of this fixed length: one kind for the full-attention layers, counted
+        // here, and one for the GDN layers, which `routes/types.zig` counts (`MAX_GDN_LAYERS`).
+        const table_len = self.layer_is_global.len;
+        if (self.num_hidden_layers > 2 * table_len) return error.InvalidGeometry;
+        if (self.has_explicit_layer_types and self.num_hidden_layers > table_len) return error.InvalidGeometry;
+        var full_layers: usize = 0;
+        for (0..self.num_hidden_layers) |layer| {
+            if (self.isFullAttnLayer(@intCast(layer))) full_layers += 1;
+        }
+        if (full_layers > table_len) return error.InvalidGeometry;
+        const rotary = self.partial_rotary_factor;
+        if (!(rotary >= 0.0 and rotary <= 1.0)) return error.InvalidGeometry;
+        for ([_]f32{ self.rms_norm_eps, self.rope_theta }) |v| {
+            if (!std.math.isFinite(v) or v <= 0.0) return error.InvalidGeometry;
+        }
+        // Row widths of tensors, which have `i32` dimensions. The limit leaves room for small factors in
+        // later code, for example for the gate that is stored with the queries.
+        const widths = [_][2]u32{
+            .{ @max(self.hc_count, 1), self.hidden_size },
+            .{ self.num_attention_heads, self.head_dim },
+            .{ @max(self.qsa.n_heads, 1), self.qsa.head_dim },
+        };
+        for (widths) |w| {
+            if (@as(u64, w[0]) * w[1] > MAX_ROW_WIDTH) return error.InvalidGeometry;
+        }
+        if (self.num_experts > 0 and self.num_experts_per_tok > self.num_experts) return error.InvalidGeometry;
+        if (self.has_ple) {
+            const p = self.ple;
+            if (p.ngram_size < 2 or p.ngram_size > ple_hash.MAX_NGRAM_SIZE) return error.InvalidGeometry;
+            if (p.heads_per_ngram == 0 or p.heads_per_ngram > ple_hash.MAX_HEADS / (p.ngram_size - 1)) return error.InvalidGeometry;
+            // The hash searches primes from the base upward, which takes far too long for a huge base.
+            if (p.ngram_vocab_size_base < 2 or p.ngram_vocab_size_base > MAX_NGRAM_VOCAB) return error.InvalidGeometry;
+            if (p.divisible_by == 0 or p.divisible_by > MAX_NGRAM_VOCAB) return error.InvalidGeometry;
+        }
     }
 
     pub fn rotaryDims(self: Config) u32 {
@@ -526,8 +569,8 @@ pub fn parseConfigJson(allocator: Allocator, raw: []const u8) ParseError!Config 
         if (lt == .array) {
             cfg.has_explicit_layer_types = true;
             for (lt.array.items, 0..) |item, i| {
-                if (i >= cfg.layer_is_global.len) break;
-                if (item == .string) cfg.layer_is_global[i] = std.mem.eql(u8, item.string, "full_attention");
+                if (i >= cfg.layer_is_global.len or item != .string) return error.InvalidGeometry;
+                cfg.layer_is_global[i] = std.mem.eql(u8, item.string, "full_attention");
             }
         }
     }
@@ -568,11 +611,9 @@ pub fn parseConfigJson(allocator: Allocator, raw: []const u8) ParseError!Config 
     if (text_obj.get("ple_layer_ids") orelse root.get("ple_layer_ids")) |pv| {
         if (pv == .array and pv.array.items.len > 0) {
             cfg.has_ple = true;
-            if (pv.array.items[0] == .integer and pv.array.items[0].integer >= 1) {
-                const id_u32 = std.math.cast(u32, pv.array.items[0].integer) orelse return error.InvalidGeometry;
-                if (id_u32 > cfg.num_hidden_layers) return error.InvalidGeometry;
-                cfg.ple_layer_idx = id_u32 - 1;
-            }
+            const id = pv.array.items[0];
+            if (id != .integer or id.integer < 1 or id.integer > cfg.num_hidden_layers) return error.InvalidGeometry;
+            cfg.ple_layer_idx = @intCast(id.integer - 1);
         }
     }
     if (getU32(text_obj, "ple_conv_kernel_size") orelse getU32(root, "ple_conv_kernel_size")) |v| {
@@ -678,6 +719,7 @@ pub fn parseConfigJson(allocator: Allocator, raw: []const u8) ParseError!Config 
         cfg.gdn_state_f32 = gdnStateF32ForTrunk(.bf16);
     }
 
+    try cfg.validate();
     return cfg;
 }
 
@@ -706,6 +748,69 @@ pub fn mergeGenerationConfigJson(allocator: Allocator, cfg: *Config, raw: []cons
         },
         else => {},
     };
+}
+
+test "config (#44): values that would overflow, trap or run forever are refused" {
+    const testing = std.testing;
+    const base = "{\"model_type\":\"qwen4_moe\",\"vocab_size\":512,\"hidden_size\":2048,\"num_hidden_layers\":4," ++
+        "\"num_attention_heads\":16,\"num_key_value_heads\":2,\"head_dim\":256";
+    const cases = [_]struct { extra: []const u8, ok: bool }{
+        .{ .extra = "", .ok = true },
+        .{ .extra = ",\"partial_rotary_factor\":0", .ok = true },
+        .{ .extra = ",\"partial_rotary_factor\":1.0", .ok = true },
+        .{ .extra = ",\"partial_rotary_factor\":1e30", .ok = false },
+        .{ .extra = ",\"partial_rotary_factor\":-0.5", .ok = false },
+        .{ .extra = ",\"rope_parameters\":{\"partial_rotary_factor\":1e300}", .ok = false },
+        .{ .extra = ",\"rms_norm_eps\":0", .ok = false },
+        .{ .extra = ",\"rms_norm_eps\":1e300", .ok = false },
+        .{ .extra = ",\"rope_theta\":-1", .ok = false },
+        .{ .extra = ",\"num_experts\":8,\"num_experts_per_tok\":8", .ok = true },
+        .{ .extra = ",\"num_experts\":8,\"num_experts_per_tok\":9", .ok = false },
+        .{ .extra = ",\"ple_layer_ids\":[1]", .ok = true },
+        .{ .extra = ",\"ple_layer_ids\":[4]", .ok = true },
+        .{ .extra = ",\"ple_layer_ids\":[5]", .ok = false },
+        // Before, 0 meant "layer 1".
+        .{ .extra = ",\"ple_layer_ids\":[0]", .ok = false },
+        .{ .extra = ",\"ple_layer_ids\":[\"1\"]", .ok = false },
+        .{ .extra = ",\"ple_layer_ids\":[1],\"ngram_vocab_size_base\":10000000", .ok = true },
+        .{ .extra = ",\"ple_layer_ids\":[1],\"ngram_vocab_size_base\":9223372036854775807", .ok = false },
+        .{ .extra = ",\"ple_layer_ids\":[1],\"make_ngram_vocab_size_divisible_by\":0", .ok = false },
+        .{ .extra = ",\"ple_layer_ids\":[1],\"heads_per_ngram\":4294967295", .ok = false },
+        .{ .extra = ",\"ple_layer_ids\":[1],\"ngram_size\":9", .ok = false },
+        .{ .extra = ",\"layer_types\":[\"linear_attention\",\"full_attention\"]", .ok = true },
+        .{ .extra = ",\"layer_types\":[1,2]", .ok = false },
+        .{ .extra = ",\"hc_count\":4294967295", .ok = false },
+    };
+    for (cases) |c| {
+        const json = try std.mem.concat(testing.allocator, u8, &.{ base, c.extra, "}" });
+        defer testing.allocator.free(json);
+        errdefer std.debug.print("{s}\n", .{json});
+        if (c.ok) {
+            _ = (try parseConfigJson(testing.allocator, json)).rotaryDims();
+        } else {
+            try testing.expectError(error.InvalidGeometry, parseConfigJson(testing.allocator, json));
+        }
+    }
+    const layer_cases = [_]struct { layers: u32, extra: []const u8, ok: bool }{
+        .{ .layers = 128, .extra = "\"full_attention_interval\":1", .ok = true },
+        .{ .layers = 129, .extra = "\"full_attention_interval\":1", .ok = false },
+        // 42 full-attention and 128 GDN layers.
+        .{ .layers = 170, .extra = "\"full_attention_interval\":4", .ok = true },
+        .{ .layers = 257, .extra = "\"full_attention_interval\":4", .ok = false },
+        // The kind of layer 129 would be a guess.
+        .{ .layers = 129, .extra = "\"layer_types\":[\"linear_attention\"]", .ok = false },
+    };
+    for (layer_cases) |c| {
+        const json = try std.fmt.allocPrint(testing.allocator, "{{\"model_type\":\"qwen4_moe\",\"vocab_size\":512,\"hidden_size\":2048," ++
+            "\"num_attention_heads\":16,\"num_hidden_layers\":{d},{s}}}", .{ c.layers, c.extra });
+        defer testing.allocator.free(json);
+        errdefer std.debug.print("{s}\n", .{json});
+        if (c.ok) {
+            _ = try parseConfigJson(testing.allocator, json);
+        } else {
+            try testing.expectError(error.InvalidGeometry, parseConfigJson(testing.allocator, json));
+        }
+    }
 }
 
 test "config: parses HINT4L/HINT8 pack and detects PackFormat.hint8" {

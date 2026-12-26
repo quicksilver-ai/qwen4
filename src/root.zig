@@ -32,6 +32,7 @@ pub const qwen4_math_ref = @import("shared/qwen4_math_ref.zig");
 pub const gguf_weights = @import("shared/gguf_weights.zig");
 pub const metal_executor = @import("metal_executor.zig");
 pub const rdna_executor = @import("rdna_executor.zig");
+pub const rdna_contracts = @import("rdna_contracts.zig");
 pub const served_capture = @import("shared/served_capture.zig");
 
 comptime {
@@ -69,4 +70,5 @@ test {
     _ = gguf_weights;
     _ = metal_executor;
     _ = rdna_executor;
+    _ = rdna_contracts;
 }
