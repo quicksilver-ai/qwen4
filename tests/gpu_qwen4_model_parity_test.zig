@@ -9512,8 +9512,8 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
         try std.testing.expect(std.mem.indexOf(u8, ov.whySlice(), "oq4e") != null);
     }
 
-    // DFlash2 on oQ4e: a draft_model folder that exists MUST open without DFlash2, and the startup
-    // line gives the reason. `tests/plan_open_test.zig` checks the same rule without a GPU.
+    // V03/V04 refuse-on-open check for DFlash2 on oQ4e: configuring draft_model pointing at an
+    // existing DFlash2 directory MUST refuse to open with VerifyUnsupported.
     {
         const io = std.Io.Threaded.global_single_threaded.io();
         const dir = ".zig-cache/test-qwen4-oq4e-real-layout-refuse-df2";
@@ -9547,16 +9547,9 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
         };
         var info: qwen4.vtable.QsModelInfo = .{};
         var ov: qwen4.vtable.Verdict = .{};
-        const h = vt.open.?(&open_req, &info, &ov) orelse {
-            std.debug.print("open was refused: {s}\n", .{ov.whySlice()});
-            return error.TestUnexpectedResult;
-        };
-        defer vt.close.?(h);
-        const reason_at = std.mem.indexOf(u8, info.startupSlice(), "(dflash2: ") orelse {
-            std.debug.print("startup line without a DFlash2 reason: {s}\n", .{info.startupSlice()});
-            return error.TestUnexpectedResult;
-        };
-        try std.testing.expect(std.mem.indexOfPos(u8, info.startupSlice(), reason_at, "oq4e") != null);
+        try std.testing.expect(vt.open.?(&open_req, &info, &ov) == null);
+        try std.testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, ov.code);
+        try std.testing.expect(std.mem.indexOf(u8, ov.whySlice(), "oq4e") != null);
     }
 
     const Diff = struct {

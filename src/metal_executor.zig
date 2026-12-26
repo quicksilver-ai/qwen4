@@ -773,8 +773,6 @@ pub const MetalExecutor = struct {
     /// target/PLE/hash/DFlash2 headers and `verifyReady` before reading weight bytes (P01-P03,
     /// P06-P08, P12, P14, P30, P32), sums weights + PLE + state + scratch + drafter (P09, P27, P31),
     /// and enforces `memory_budget_bytes` before any allocation or weight I/O (P10).
-    /// `draft_model` is the option as given: it is resolved against `model_dir` here, so callers must
-    /// not resolve it first.
     pub fn planOpen(
         allocator: Allocator,
         model_dir: []const u8,
@@ -787,7 +785,7 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         device_profile_opt: ?turbonax_nax_bf16.affine_matmul.DeviceProfile,
         supports_nax: bool,
-        draft_model: ?[]const u8,
+        draft_model_path: ?[]const u8,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!OpenPlan {
         const resolved_chunk: u32 = route.resolvePrefillChunk(prefill_chunk, context_window);
@@ -800,7 +798,7 @@ pub const MetalExecutor = struct {
         const df2_tap_mode = spec_decode.DFlash2TapMode.fromEnv();
         const df2_layer_shift = spec_decode.DFlash2TapMode.layerShiftFromEnv();
         const df2_q4 = drafter_dflash2.configuredQ4();
-        var df2_path_owned: ?[]u8 = try route.resolveDraftModelPath(allocator, model_dir, draft_model);
+        var df2_path_owned: ?[]u8 = try route.resolveDraftModelPath(allocator, model_dir, draft_model_path);
         errdefer if (df2_path_owned) |p| allocator.free(p);
         var df2_missing_path_owned: ?[]u8 = null;
         errdefer if (df2_missing_path_owned) |p| allocator.free(p);
@@ -1149,7 +1147,7 @@ pub const MetalExecutor = struct {
         max_concurrent: u32,
         memory_budget_bytes: u64,
         ple_ngram_mut: ?*ple_hash.NgramHash,
-        draft_model: ?[]const u8,
+        draft_model_path: ?[]const u8,
     ) ExecutorError!MetalExecutor {
         return initWithSuppressMask(
             allocator,
@@ -1162,7 +1160,7 @@ pub const MetalExecutor = struct {
             memory_budget_bytes,
             ple_ngram_mut,
             null,
-            draft_model,
+            draft_model_path,
             null,
         );
     }
@@ -1178,7 +1176,7 @@ pub const MetalExecutor = struct {
         memory_budget_bytes: u64,
         ple_ngram_mut: ?*ple_hash.NgramHash,
         suppress_mask_host: ?[]const bool,
-        draft_model: ?[]const u8,
+        draft_model_path: ?[]const u8,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!MetalExecutor {
         var ctx = try qs.Context.init(allocator);
@@ -1200,7 +1198,7 @@ pub const MetalExecutor = struct {
             if (ple_ngram_mut) |p| p else null,
             .fromDevice(&ctx.dev),
             ctx.dev.info.supportsNax(),
-            draft_model,
+            draft_model_path,
             refusal_out,
         );
         defer open_plan.deinit();

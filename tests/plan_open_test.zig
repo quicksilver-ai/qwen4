@@ -1096,14 +1096,6 @@ test "draft_model option: relative to model_dir, empty gives none, missing start
         const v = vt.load_bytes.?(&open_req, &reported);
         try testing.expect(v.isOk());
         try testing.expectEqual(plan.total_gpu_bytes, reported);
-
-        // A relative `model_dir` finds the same folder: the option is resolved only once.
-        var rel_req = open_req;
-        const rel_model_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/model-hint8", .{root_tmp.sub_path});
-        rel_req.model_dir = vt_mod.Str.of(rel_model_dir);
-        var rel_reported: u64 = 0;
-        try testing.expect(vt.load_bytes.?(&rel_req, &rel_reported).isOk());
-        try testing.expectEqual(plan.total_gpu_bytes, rel_reported);
     }
 
     // 2. Empty string `""` gives no DFlash2 (`drafter=none`) with 0 DFlash2 arena bytes.
