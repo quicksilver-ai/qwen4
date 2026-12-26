@@ -5112,25 +5112,27 @@ pub fn encodeForwardStepIntoEncoder(
                     enc.memoryBarrierBuffers();
                     std.mem.swap(qs.Tensor, &h_cur, &h_nxt);
                 }
-                if (is_readonly_verify and !ple_conv_cat_built) {
-                    if (slot_state.verify_capture.?.ple_conv_cat) |pcat| {
-                        const ple_prev_state_cap: qs.Tensor = if (slot_state.ple_conv_state) |pcs|
-                            pcs
-                        else
-                            ple_zero_state_hoisted.?;
-                        const state_len: u32 = @intCast(ple_prev_state_cap.shape[1]);
-                        const pcat_2d = try viewAs(pcat, &.{ @as(i32, @intCast(state_len)) + m, kh }, .bfloat16);
-                        const prev_2d = try viewAs(ple_prev_state_cap, &.{ @intCast(state_len), kh }, .bfloat16);
-                        const gvn_2d = try viewAs(ple_tmp_c, &.{ m, kh }, .bfloat16);
-                        if (!has_prev) {
-                            const prev_zeros = try scratch.allocTensor(&.{ @intCast(state_len), kh }, .bfloat16);
-                            try qs.ops.fillU32(dev, pcache, enc, try viewAs(prev_zeros, &.{@divExact(@as(i32, @intCast(prev_zeros.nbytes())), 4)}, .uint32), 0);
+                if (is_readonly_verify) {
+                    if (!ple_conv_cat_built) {
+                        if (slot_state.verify_capture.?.ple_conv_cat) |pcat| {
+                            const ple_prev_state_cap: qs.Tensor = if (slot_state.ple_conv_state) |pcs|
+                                pcs
+                            else
+                                ple_zero_state_hoisted.?;
+                            const state_len: u32 = @intCast(ple_prev_state_cap.shape[1]);
+                            const pcat_2d = try viewAs(pcat, &.{ @as(i32, @intCast(state_len)) + m, kh }, .bfloat16);
+                            const prev_2d = try viewAs(ple_prev_state_cap, &.{ @intCast(state_len), kh }, .bfloat16);
+                            const gvn_2d = try viewAs(ple_tmp_c, &.{ m, kh }, .bfloat16);
+                            if (!has_prev) {
+                                const prev_zeros = try scratch.allocTensor(&.{ @intCast(state_len), kh }, .bfloat16);
+                                try qs.ops.fillU32(dev, pcache, enc, try viewAs(prev_zeros, &.{@divExact(@as(i32, @intCast(prev_zeros.nbytes())), 4)}, .uint32), 0);
+                                enc.memoryBarrierBuffers();
+                                try qs.ops.concatAxis2(dev, pcache, enc, prev_zeros, gvn_2d, pcat_2d, 1, state_len, m_u32, @intCast(kh));
+                            } else {
+                                try qs.ops.concatAxis2(dev, pcache, enc, prev_2d, gvn_2d, pcat_2d, 1, state_len, m_u32, @intCast(kh));
+                            }
                             enc.memoryBarrierBuffers();
-                            try qs.ops.concatAxis2(dev, pcache, enc, prev_zeros, gvn_2d, pcat_2d, 1, state_len, m_u32, @intCast(kh));
-                        } else {
-                            try qs.ops.concatAxis2(dev, pcache, enc, prev_2d, gvn_2d, pcat_2d, 1, state_len, m_u32, @intCast(kh));
                         }
-                        enc.memoryBarrierBuffers();
                     }
                 } else if (slot_state.ple_conv_state) |pcs| {
                     try qs.ops.copyStrided(dev, pcache, enc, ple_conv_next, pcs);
