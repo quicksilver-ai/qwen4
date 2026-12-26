@@ -179,13 +179,6 @@ pub fn verifyIndexBounds(idx_tensor: qs.Tensor, count: u32, upper_excl: u32) Dis
     }
 }
 
-fn pleRowsPerSg(total_rows: u32) u32 {
-    if (total_rows >= 4096) return 32;
-    if (total_rows >= 512) return 8;
-    if (total_rows >= 64) return 4;
-    return 1;
-}
-
 fn encodePleHostGraph(
     comptime g: fusion.tree.Graph,
     comptime bundle: qs.KernelBundle,
@@ -214,8 +207,7 @@ fn encodePleHostGraph(
     const pso = try cache.getOrCompileBundle(dev, bundle);
     if (pso.max_tg_threads < 128) return error.OccupancyFloorViolated;
     const root = g.single;
-    const total_sgs = ceilDiv(val.dims.total_rows, pleRowsPerSg(val.dims.total_rows));
-    const grid = [3]u32{ ceilDiv(total_sgs, 4), 1, 1 };
+    const grid = [3]u32{ ceilDiv(val.dims.total_rows, 4), 1, 1 };
     const tg = [3]u32{ 128, 1, 1 };
     const ticket = val.ticket();
     try enc.bindPipeline(ticket, pso);
@@ -257,8 +249,7 @@ fn encodePleDeviceGraph(
     const pso = try cache.getOrCompileBundle(dev, bundle);
     if (pso.max_tg_threads < 128) return error.OccupancyFloorViolated;
     const root = g.single;
-    const total_sgs = ceilDiv(val.dims.total_rows, pleRowsPerSg(val.dims.total_rows));
-    const grid = [3]u32{ ceilDiv(total_sgs, 4), 1, 1 };
+    const grid = [3]u32{ ceilDiv(val.dims.total_rows, 4), 1, 1 };
     const tg = [3]u32{ 128, 1, 1 };
     const ticket = val.ticket();
     try enc.bindPipeline(ticket, pso);

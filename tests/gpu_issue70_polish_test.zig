@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qwen4 = @import("qwen4");
 const qwen4_model = @import("qwen4_model");
 
 const TopKPair = struct {
@@ -469,4 +470,116 @@ test "issue70 polish: branching-tree RoPE single-dispatch RowGatherF32 matches m
         cb.release();
     }
     std.debug.print("[issue70-polish] Branching-tree RoPE RowGatherF32 PASS (0-ULP across m=4/12/16/32)\n", .{});
+}
+
+test "issue70 polish: PleGather host+device writes all 64 rows (4 tokens x 16 heads) matching CPU reference" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    var arena = try ctx.createArena(16 * 1024 * 1024);
+    defer arena.deinit();
+
+    const NGRAM_SZ: u32 = 3;
+    const HPN: u32 = 8;
+    const N_HEADS: u32 = (NGRAM_SZ - 1) * HPN; // 16 heads
+    const TOTAL_TOKS: u32 = 4; // 4 * 16 = 64 rows (>= 64 grid boundary)
+    const DIM: u32 = 128;
+    const ROW_BYTES: usize = DIM * 2;
+    const EOS: u32 = 151645;
+
+    const nh = try qwen4.ple_hash.NgramHash.init(151936, NGRAM_SZ, HPN, 64, 16, 42, 0, EOS);
+    const total_rows: usize = @intCast(nh.total_rows);
+    const pages = (total_rows * ROW_BYTES + 4095) / 4096;
+
+    const table_t = try arena.allocTensor(&.{ @intCast(pages), 512 }, .uint64);
+    const toks_t = try arena.allocTensor(&.{ @intCast(TOTAL_TOKS), @intCast(NGRAM_SZ) }, .uint32);
+    const ids_2d_t = try arena.allocTensor(&.{ 1, @intCast(TOTAL_TOKS) }, .int32);
+    const prev_hist_t = try arena.allocTensor(&.{ 1, @intCast(NGRAM_SZ - 1) }, .uint32);
+    const params_t = try arena.allocTensor(&.{81}, .int64);
+    const out_host_t = try arena.allocTensor(&.{ @intCast(TOTAL_TOKS), @intCast(N_HEADS), @intCast(DIM) }, .bfloat16);
+    const out_dev_t = try arena.allocTensor(&.{ @intCast(TOTAL_TOKS), @intCast(N_HEADS), @intCast(DIM) }, .bfloat16);
+
+    const raw_bytes = std.mem.sliceAsBytes(table_t.hostSlice(u64).?);
+    var rng = std.Random.DefaultPrng.init(0x7064_1604);
+    const r = rng.random();
+    for (0..total_rows) |ri| {
+        for (0..DIM) |di| {
+            const val = qs.f32ToBf16((r.float(f32) - 0.5) * 3.0);
+            std.mem.writeInt(u16, raw_bytes[ri * ROW_BYTES + di * 2 ..][0..2], val, .little);
+        }
+    }
+
+    const prev_s = prev_hist_t.hostSlice(u32).?;
+    prev_s[0] = 517;
+    prev_s[1] = 623;
+    const ids_s = ids_2d_t.hostSlice(i32).?;
+    const toks_s = toks_t.hostSlice(u32).?;
+    const lane_ids = [_]u32{ 1001, 2003, 3007, 4019 };
+    for (0..TOTAL_TOKS) |ti| {
+        ids_s[ti] = @intCast(lane_ids[ti]);
+        toks_s[ti * NGRAM_SZ + 0] = lane_ids[ti];
+        for (1..NGRAM_SZ) |pos| {
+            toks_s[ti * NGRAM_SZ + pos] = if (ti >= pos)
+                lane_ids[ti - pos]
+            else
+                prev_s[(NGRAM_SZ - 1) + ti - pos];
+        }
+    }
+
+    const ps = params_t.hostSlice(i64).?;
+    @memset(ps, 0);
+    ps[0] = TOTAL_TOKS;
+    ps[1] = N_HEADS;
+    ps[2] = HPN;
+    ps[3] = NGRAM_SZ;
+    ps[4] = EOS;
+    ps[5] = DIM;
+    ps[6] = @intCast(ROW_BYTES);
+    ps[7] = @intFromEnum(qwen4_model.dispatch.PleRowFormat.bf16);
+    for (0..NGRAM_SZ) |k| ps[8 + k] = nh.multipliers[k];
+    for (0..N_HEADS) |h| {
+        ps[16 + h] = nh.vocab[h];
+        ps[48 + h] = nh.offsets[h];
+    }
+    ps[80] = TOTAL_TOKS;
+
+    @memset(out_host_t.hostSlice(u16).?, 0xDEAD);
+    @memset(out_dev_t.hostSlice(u16).?, 0xBEEF);
+
+    var cb = try ctx.beginCommandBuffer(true);
+    var enc = try cb.beginCompute();
+    _ = try qwen4_model.dispatch.encodePleGatherHost(ctx.dev, &ctx.pipelines, &enc, .{
+        .table = table_t,
+        .toks = toks_t,
+        .params_i64 = params_t,
+        .out = out_host_t,
+    }, .{ .total_tokens = TOTAL_TOKS, .n_heads = N_HEADS, .dim = DIM, .ngram_sz = NGRAM_SZ, .format = .bf16 });
+    _ = try qwen4_model.dispatch.encodePleGatherDevice(ctx.dev, &ctx.pipelines, &enc, .{
+        .table = table_t,
+        .ids_2d = ids_2d_t,
+        .prev_hist = prev_hist_t,
+        .params_i64 = params_t,
+        .out = out_dev_t,
+    }, .{ .total_tokens = TOTAL_TOKS, .n_heads = N_HEADS, .dim = DIM, .ngram_sz = NGRAM_SZ, .w_len = TOTAL_TOKS, .format = .bf16 });
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    try std.testing.expectEqualSlices(u16, out_host_t.hostSlice(u16).?, out_dev_t.hostSlice(u16).?);
+
+    var lane_rows: [TOTAL_TOKS * N_HEADS]i64 = undefined;
+    nh.rowIds(prev_s[0 .. NGRAM_SZ - 1], &lane_ids, &lane_rows);
+    const out_s = out_host_t.hostSlice(u16).?;
+    var exp_row: [DIM]u16 = undefined;
+    for (0..TOTAL_TOKS) |ti| {
+        for (0..N_HEADS) |h| {
+            const row_id: usize = @intCast(lane_rows[ti * N_HEADS + h]);
+            const row_raw = raw_bytes[row_id * ROW_BYTES .. (row_id + 1) * ROW_BYTES];
+            for (0..DIM) |di| {
+                exp_row[di] = std.mem.readInt(u16, row_raw[di * 2 ..][0..2], .little);
+            }
+            const got = out_s[(ti * N_HEADS + h) * DIM .. (ti * N_HEADS + h + 1) * DIM];
+            try std.testing.expectEqualSlices(u16, &exp_row, got);
+        }
+    }
+    std.debug.print("[issue70-polish] PleGather 4x16=64-row grid regression PASS (0-ULP host+device vs CPU)\n", .{});
 }
