@@ -2380,7 +2380,7 @@ const SlotN = struct {
             .gdn_conv_states = self.gdn_cv[0..self.n_gdn],
             .gdn_states_alt = if (self.n_gdn > 0) self.gdn_st_alt[0..self.n_gdn] else null,
             .gdn_conv_states_alt = if (self.n_gdn > 0) self.gdn_cv_alt[0..self.n_gdn] else null,
-            .gdn_buf_idx = 0,
+            .gdn_buf_idx = @splat(0),
             .kv_k_caches = self.kvk[0..self.n_full],
             .kv_v_caches = self.kvv[0..self.n_full],
             .qsa_k_pools = self.qkp[0..self.n_full],
@@ -2531,7 +2531,7 @@ fn runModelSuite(comptime label_prefix: []const u8, opts: ModelSuiteOpts) !void 
         .num_experts_per_tok = 8,
         .moe_intermediate_size = 512,
         .shared_expert_intermediate_size = 512,
-        .gdn_state_f32 = false,
+        .gdn_state_f32 = qwen4.config.gdnStateF32ForTrunk(.hint8),
         .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
         .hint8 = .{ .is_hint4l_experts = is_hint4l, .block_size = 256, .hadamard = 256 },
     };

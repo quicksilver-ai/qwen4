@@ -450,6 +450,14 @@ const SyntheticVariant = struct {
     kv_positions: []const u32,
 };
 
+fn trunkFormatForVariant(v: SyntheticVariant) config.TrunkFormat {
+    return switch (v.active_route) {
+        .hint8 => .hint8,
+        .oq4e => if (v.expert_kind == .bf16) .bf16 else .oq4e,
+        .rdna_gguf => .rdna_gguf,
+    };
+}
+
 fn buildSyntheticWeights(
     allocator: Allocator,
     arena: *qs.Arena,
@@ -616,6 +624,17 @@ fn buildSyntheticWeights(
         .hint4xl_g16_m8 => 76,
         .q4_g32 => 80,
     };
+    const ple_nh = try ple_hash.NgramHash.init(
+        cfg.vocab_size,
+        cfg.ple.ngram_size,
+        cfg.ple.heads_per_ngram,
+        cfg.ple.ngram_vocab_size_base,
+        cfg.ple.divisible_by,
+        cfg.ple.seed,
+        0,
+        cfg.ngram_eos,
+    );
+    const ple_pages: i32 = @intCast(@max((@as(u64, @intCast(ple_nh.total_rows)) * ple_row_bytes + 4095) / 4096, 256));
 
     _ = LR;
     return .{
@@ -631,7 +650,7 @@ fn buildSyntheticWeights(
         .attn_rope_inv_freq_f32 = if (v.active_route == .oq4e) try arena.allocTensor(&.{32}, .float32) else null,
         .gdn_q_scale_bf16 = try arena.allocTensor(&.{1}, .bfloat16),
         .gdn_k_scale_bf16 = try arena.allocTensor(&.{1}, .bfloat16),
-        .ple_table = try arena.allocTensor(&.{ 256, 512 }, .uint64),
+        .ple_table = try arena.allocTensor(&.{ ple_pages, 512 }, .uint64),
         .ple_format = v.ple_format,
         .ple_scale = if (v.quant_gate) try arena.allocTensor(&.{ 1, 1 }, .bfloat16) else null,
         .ple_row_bytes = ple_row_bytes,
@@ -945,6 +964,10 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         ple_ps[3] = 3;
         ple_ps[5] = 128;
         ple_ps[6] = 256;
+        for (0..8) |h| {
+            ple_ps[16 + h] = 16;
+            ple_ps[48 + h] = @intCast(h * 16);
+        }
         ple_ps[80] = 3;
         const ple_out = try pf_arena.allocTensor(&.{ 3, 8, 128 }, .bfloat16);
         for ([_]qwen4_model.dispatch.PleRowFormat{ .bf16, .hint4l_g16, .hint4xl_g16_m8, .q4_g32 }) |pfmt| {
@@ -960,6 +983,10 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         const emb_ids = try pf_arena.allocTensor(&.{3}, .int32);
         const emb_out = try pf_arena.allocTensor(&.{ 3, 4, 2048 }, .bfloat16);
         try qs.ops.embedTakeTile(ctx.dev, &ctx.pipelines, &enc, emb_tbl, emb_ids, emb_out, 4);
+        // Capture `cast(f32 -> bf16)` used by `encodeHint8LmHeadDirectF32Rounded` (`#84`).
+        const cast_f32 = try pf_arena.allocTensor(&.{ 1, 256 }, .float32);
+        const cast_bf16 = try pf_arena.allocTensor(&.{ 1, 256 }, .bfloat16);
+        try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, cast_f32, cast_bf16);
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -1035,8 +1062,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .ms = &.{ 1, 64 },
             .kv_positions = &.{0},
         },
-        // Pure HINT8 served route (F32 GDN SSM state + joined QKVZ/AB/QKVI + Small-M Decode & Coop MoE):
-        // captures `qwen4_hint8_moe_decode_s1/s2` at M=1..16, `qwen4_gdn_stock_f32` (`M=16, 32, 62`) & F32-state WY prefill (`M=64`).
+        // Pure HINT8 served route (BF16 GDN SSM state via `gdnStateF32ForTrunk(.hint8)` + joined QKVZ/AB/QKVI + Small-M Decode & Coop MoE):
+        // captures `qwen4_hint8_moe_decode_s1/s2` at M=1..16 alongside BF16 GDN decode/small-prefill/WY paths.
         .{
             .active_route = .hint8,
             .expert_kind = .hint8,
@@ -1115,7 +1142,17 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             if (v.active_route != fr) continue;
         }
         var cfg = makeConfig(v.ple_k4);
-        cfg.gdn_state_f32 = (v.expert_kind != .hint4l);
+        cfg.gdn_state_f32 = config.gdnStateF32ForTrunk(trunkFormatForVariant(v));
+        cfg.hint8.expert_format = switch (v.expert_kind) {
+            .hint4l => .hint4l_g16,
+            .hint8 => .hint8,
+            .q4_g64, .bf16 => .unspecified,
+        };
+        cfg.hint8.is_hint4l_experts = (v.expert_kind == .hint4l);
+        if (v.ple_k4 and v.ple_emb_dim == 2048) {
+            // 2048-dim K=4/D=3 PLE uses 8 heads/n-gram (16 heads * 128 cols) so quantized 128-col rows stay in-bounds.
+            cfg.ple.heads_per_ngram = 8;
+        }
         const ple_nh = try ple_hash.NgramHash.init(
             cfg.vocab_size,
             cfg.ple.ngram_size,
@@ -1204,7 +1241,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     .gdn_conv_states = &gdn_convs,
                     .gdn_states_alt = if (use_gdn_pingpong) &gdn_states_alt else null,
                     .gdn_conv_states_alt = if (use_gdn_pingpong) &gdn_convs_alt else null,
-                    .gdn_buf_idx = 0,
+                    .gdn_buf_idx = @splat(0),
                     .kv_k_caches = &kvk,
                     .kv_v_caches = &kvv,
                     .qsa_k_pools = &qsa_kp,
@@ -1331,7 +1368,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     .gdn_conv_states = &gdn_convs,
                     .gdn_states_alt = &gdn_states_alt,
                     .gdn_conv_states_alt = &gdn_convs_alt,
-                    .gdn_buf_idx = 0,
+                    .gdn_buf_idx = @splat(0),
                     .kv_k_caches = &kvk,
                     .kv_v_caches = &kvv,
                     .qsa_k_pools = &qsa_kp,
@@ -1385,7 +1422,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             // `total_kv = 16 + W` so `mlx_sdpa_stock.dispatchFull` captures BOTH `fc[201]`
             // variants) AND sparse QSA (`kv_pos = 2060, 2062, 2063` hitting `n_new = 0, 1, 2`),
             // PLUS both `ple_conv_valid = false` (`has_prev = false`) and `true` (`has_prev = true`)
-            // so `encodeVerify1DispTree` (TL=3..8), `encodeTreeDecSoloMultiq(tree_mode=true)` (W=3..8),
+            // so `encodeVerify1DispTree` (TL=3..8), `encodeDecodePartsTree(tree_mode=true)` (W=3..8),
             // `encodeScoreDecodeExtra` (`n_new=0,1,2`), and `encodePleTreeConvAdd` are all AOT-captured.
             const branch_parents_3 = [_]i16{ -1, 0, 0 };
             const branch_parents_4 = [_]i16{ -1, 0, 0, 1 };
@@ -1418,7 +1455,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                         .gdn_conv_states = &gdn_convs,
                         .gdn_states_alt = &gdn_states_alt,
                         .gdn_conv_states_alt = &gdn_convs_alt,
-                        .gdn_buf_idx = 0,
+                        .gdn_buf_idx = @splat(0),
                         .kv_k_caches = &kvk,
                         .kv_v_caches = &kvv,
                         .qsa_k_pools = &qsa_kp,
@@ -1493,6 +1530,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             errdefer c_cb.release();
             var c_enc = try c_cb.beginComputeConcurrent();
             const path_t = try sc_arena.allocTensor(&.{2}, .int32);
+            @memset(path_t.hostSlice(i32).?, 0);
             const n_path_t = try sc_arena.allocTensor(&.{1}, .int32);
             const crows_t = try sc_arena.allocTensor(&.{3}, .int32);
             var pk3 = try qs.Tensor.initContiguous(gdn_pk[0].mtlBuf(), gdn_pk[0].byteOffset(), gdn_pk[0].hostPtr(), &.{ 3, 16, 128 }, .float32);
@@ -1554,6 +1592,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 .src = rg_src,
                 .row_idx = path_t,
                 .dst = rg_dst,
+                .src_rows = 8,
                 .n_rows = 2,
                 .width = 2048,
             }) catch |err| {
@@ -1566,6 +1605,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 .src = rgf_src,
                 .row_idx = path_t,
                 .dst = rgf_dst,
+                .src_rows = 8,
                 .n_rows = 2,
                 .width = 64,
             }) catch |err| {
@@ -1743,7 +1783,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     .gdn_conv_states = &gdn_convs,
                     .gdn_states_alt = &gdn_states_alt,
                     .gdn_conv_states_alt = &gdn_convs_alt,
-                    .gdn_buf_idx = 0,
+                    .gdn_buf_idx = @splat(0),
                     .kv_k_caches = &kvk,
                     .kv_v_caches = &kvv,
                     .qsa_k_pools = &qsa_kp,
@@ -1776,8 +1816,6 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 try sc_arena.reset();
                 const d_ids = try sc_arena.allocTensor(&.{@intCast(dc.m)}, .int32);
                 const d_ph = try sc_arena.allocTensor(&.{ 1, @intCast(ple_nh.ngram_size - 1) }, .uint32);
-                const d_q2_out = try sc_arena.allocTensor(&.{@intCast(dc.m)}, .int32);
-                const d_q2_nf = try sc_arena.allocTensor(&.{1}, .uint32);
                 const prep = try forward_dataflow.prepareForwardStep(
                     ctx.dev,
                     &sc_arena,
@@ -1789,8 +1827,6 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     .{
                         .ids_i32 = d_ids,
                         .ple_prev_hist = d_ph,
-                        .q2_greedy_ids_out = d_q2_out,
-                        .q2_nonfinite_flag = d_q2_nf,
                     },
                     &slot_d3,
                     true,
@@ -1955,100 +1991,6 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     .vocab = cfg.vocab_size,
                     .k_dim = 2048,
                 } else null;
-
-                // Capture `prepareForwardStepTree` + `encodeForwardStepIntoEncoder` with Q2 greedy
-                // verify (`q2_greedy_ids_out_opt != null`) on branching trees (dense + sparse) so
-                // Q2 greedy branching-tree verify is AOT-captured into `qwen4_served.metallib`.
-                {
-                    const saved_q2_tree = weights.lm_head_q2;
-                    defer weights.lm_head_q2 = saved_q2_tree;
-                    weights.lm_head_q2 = df2_lm_q2;
-                    for ([_]struct { parents: []const i16, kv: u32 }{
-                        .{ .parents = &branch_parents_3, .kv = 16 },
-                        .{ .parents = &branch_parents_8, .kv = 24 },
-                        .{ .parents = &branch_parents_8, .kv = 2062 },
-                    }) |qt| {
-                        const qtree = try spec_tree.SpecTree.fromNodes(tok_buf[0..qt.parents.len], qt.parents);
-                        var slot_qt: forward_dataflow.SlotDataflowState = .{
-                            .gdn_states = &gdn_states,
-                            .gdn_conv_states = &gdn_convs,
-                            .gdn_states_alt = &gdn_states_alt,
-                            .gdn_conv_states_alt = &gdn_convs_alt,
-                            .gdn_buf_idx = 0,
-                            .kv_k_caches = &kvk,
-                            .kv_v_caches = &kvv,
-                            .qsa_k_pools = &qsa_kp,
-                            .qsa_k_raw_tails = &qsa_kt,
-                            .qsa_k_tail_lens = &qsa_tl,
-                            .qsa_nb_cached = &qsa_nb,
-                            .ple_conv_state = ple_cs,
-                            .ple_conv_valid = true,
-                            .ple_prev_toks = @splat(1),
-                            .ple_prev_valid = true,
-                            .kv_pos = qt.kv,
-                            .logits_f32 = logits,
-                            .verify_capture = .{
-                                .gdn_pk = &gdn_pk,
-                                .gdn_pv = &gdn_pv,
-                                .gdn_pg = &gdn_pg,
-                                .gdn_conv_in = &gdn_ci,
-                                .attn_cand_k = &cand_k,
-                                .attn_cand_v = &cand_v,
-                                .attn_cand_kraw = &cand_kr,
-                                .ple_conv_cat = ple_cat,
-                                .verify_h_stream = vh_stream,
-                                .has_verify_h_stream = true,
-                            },
-                            .mtp = mtp_st,
-                        };
-                        qsa_nb[0] = qt.kv / 4;
-                        qsa_tl[0] = qt.kv % 4;
-                        try sc_arena.reset();
-                        const d_q2_out = try sc_arena.allocTensor(&.{@intCast(qtree.len)}, .int32);
-                        const d_q2_nf = try sc_arena.allocTensor(&.{1}, .uint32);
-                        const prep_qt = try forward_dataflow.prepareForwardStepTree(
-                            ctx.dev,
-                            &sc_arena,
-                            &weights,
-                            cfg,
-                            .hint8,
-                            .tree_verify,
-                            qtree.tokens[0..qtree.len],
-                            null,
-                            &qtree,
-                            d_q2_out,
-                            d_q2_nf,
-                            &slot_qt,
-                            true,
-                            null,
-                            &ple_nh,
-                        );
-                        var qt_cb = try ctx.beginCommandBuffer(false);
-                        errdefer qt_cb.release();
-                        var qt_enc = try qt_cb.beginComputeConcurrent();
-                        var tel_qt: telemetry_mod.CallTelemetry = .{};
-                        _ = try forward_dataflow.encodeForwardStepIntoEncoder(
-                            ctx.dev,
-                            &ctx.pipelines,
-                            &qt_enc,
-                            null,
-                            null,
-                            false,
-                            &sc_arena,
-                            &prep_qt,
-                            &weights,
-                            cfg,
-                            .hint8,
-                            .tree_verify,
-                            qtree.tokens[0..qtree.len],
-                            &slot_qt,
-                            true,
-                            &tel_qt,
-                        );
-                        qt_enc.end();
-                        _ = try qt_cb.commitAndWait();
-                    }
-                }
 
                 for ([_]*const drafter_dflash2.DFlash2Weights{ &df2_w_q4, &df2_w_bf16 }) |dw| {
                     var df2_slot: drafter_dflash2.DFlash2SlotState = .{
@@ -2620,7 +2562,7 @@ test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under
     // Match served HINT8+DFlash2 BF16 GDN state so `M=1` uses `use_gdn_1disp` and `M=13..16`
     // uses `use_gdn_small_pre` with zero GDN fallback; below we also sweep ALL `M=1..16` on
     // full-attention layers so every integer `1 <= M <= 16` is proven zero-fallback through MoE.
-    cfg.gdn_state_f32 = false;
+    cfg.gdn_state_f32 = config.gdnStateF32ForTrunk(.hint8);
     const ple_nh = try ple_hash.NgramHash.init(
         cfg.vocab_size,
         cfg.ple.ngram_size,
@@ -2713,7 +2655,7 @@ test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under
             .gdn_conv_states = &gdn_convs,
             .gdn_states_alt = &gdn_states_alt,
             .gdn_conv_states_alt = &gdn_convs_alt,
-            .gdn_buf_idx = 0,
+            .gdn_buf_idx = @splat(0),
             .kv_k_caches = &kvk,
             .kv_v_caches = &kvv,
             .qsa_k_pools = &qsa_kp,
@@ -2749,7 +2691,7 @@ test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under
             .gdn_conv_states = &gdn_convs,
             .gdn_states_alt = &gdn_states_alt,
             .gdn_conv_states_alt = &gdn_convs_alt,
-            .gdn_buf_idx = 0,
+            .gdn_buf_idx = @splat(0),
             .kv_k_caches = &kvk,
             .kv_v_caches = &kvv,
             .qsa_k_pools = &qsa_kp,
@@ -2807,7 +2749,7 @@ test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under
             .gdn_conv_states = &gdn_convs,
             .gdn_states_alt = &gdn_states_alt,
             .gdn_conv_states_alt = &gdn_convs_alt,
-            .gdn_buf_idx = 0,
+            .gdn_buf_idx = @splat(0),
             .kv_k_caches = &kvk,
             .kv_v_caches = &kvv,
             .qsa_k_pools = &qsa_kp,
@@ -2860,7 +2802,7 @@ test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under
             .gdn_conv_states = &gdn_convs,
             .gdn_states_alt = &gdn_states_alt,
             .gdn_conv_states_alt = &gdn_convs_alt,
-            .gdn_buf_idx = 0,
+            .gdn_buf_idx = @splat(0),
             .kv_k_caches = &kvk,
             .kv_v_caches = &kvv,
             .qsa_k_pools = &qsa_kp,
@@ -2931,4 +2873,19 @@ test "served_capture: oq4e_compact_moe captures compact MoE prefill bundles and 
     try std.testing.expect(saw_dequant_q8_g64);
     try std.testing.expect(saw_dequant_q8_g128);
     try std.testing.expect(saw_thin_sn2);
+}
+
+test "served_capture: captures #84 LM-head f32->bf16 cast and omits unused BF16 Q2 rerank" {
+    if (comptime builtin.os.tag != .macos) return;
+    const alloc = std.testing.allocator;
+    var captured = try collectServedKernels(alloc);
+    defer freeCaptured(alloc, &captured);
+    var has_cast_f32_bf16 = false;
+    for (captured.items) |it| {
+        if (std.mem.eql(u8, it.fn_name, "qs_cast_f32_to_bf16")) has_cast_f32_bf16 = true;
+        // BF16 Q2 rerank is unused now that target verify uses full HINT8 + BF16 rounding.
+        try std.testing.expect(!std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_q2_top32_rerank_blk_lse_bf16"));
+        try std.testing.expect(!std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_q2_top32_rerank_blk_nolse_k16_bf16"));
+    }
+    try std.testing.expect(has_cast_f32_bf16);
 }

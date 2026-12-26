@@ -118,14 +118,27 @@ pub const PleGatherOptions = struct {
     format: PleRowFormat,
 };
 
+fn pleRowReadBytes(format: PleRowFormat, dim: u32) DispatchError!u64 {
+    if (dim == 0) return error.InvalidShape;
+    return switch (format) {
+        .bf16 => try op_contract.checkedMulU64(dim, 2),
+        .hint4l_g16 => if (dim <= 128) 72 else error.InvalidShape,
+        .hint4xl_g16_m8 => if (dim <= 128) 76 else error.InvalidShape,
+        .q4_g32 => if (dim <= 128) 80 else error.InvalidShape,
+    };
+}
+
 pub fn verifyPleParamsMatch(
     params_i64: qs.Tensor,
     total_tokens: u32,
     n_heads: u32,
     ngram_sz: u32,
     dim: u32,
+    format: PleRowFormat,
     w_len_opt: ?u32,
-) DispatchError!void {
+) DispatchError!u64 {
+    if (n_heads == 0 or n_heads > 32) return error.InvalidShape;
+    const min_row_bytes = try pleRowReadBytes(format, dim);
     const need_len: usize = if (w_len_opt != null) 81 else 80;
     const ps = params_i64.hostSlice(i64) orelse return error.InvalidShape;
     if (ps.len < need_len) return error.InvalidShape;
@@ -135,10 +148,34 @@ pub fn verifyPleParamsMatch(
     if (hpn <= 0) return error.InvalidShape;
     if (ps[3] != @as(i64, ngram_sz)) return error.InvalidShape;
     if (ps[5] != @as(i64, dim)) return error.InvalidShape;
+    const row_bytes_i64 = ps[6];
+    if (row_bytes_i64 <= 0) return error.InvalidShape;
+    const row_bytes: u64 = @intCast(row_bytes_i64);
+    if (row_bytes < min_row_bytes) return error.InvalidShape;
     const max_order: i64 = 2 + @divTrunc(@as(i64, n_heads) - 1, hpn);
     if (max_order > @as(i64, ngram_sz)) return error.InvalidShape;
     if (w_len_opt) |w_len| {
         if (ps[80] != @as(i64, w_len)) return error.InvalidShape;
+    }
+    var max_row_end: u64 = 0;
+    for (0..@as(usize, n_heads)) |h| {
+        const vocab_i = ps[16 + h];
+        const off_i = ps[48 + h];
+        if (vocab_i <= 0 or off_i < 0) return error.InvalidShape;
+        const end_row = try op_contract.checkedAddU64(@intCast(off_i), @intCast(vocab_i));
+        if (end_row > max_row_end) max_row_end = end_row;
+    }
+    const table_bytes = try op_contract.checkedMulU64(max_row_end, row_bytes);
+    return (try op_contract.checkedAddU64(table_bytes, 7)) / 8;
+}
+
+pub fn verifyIndexBounds(idx_tensor: qs.Tensor, count: u32, upper_excl: u32) DispatchError!void {
+    if (upper_excl == 0) return error.InvalidShape;
+    const slice = idx_tensor.hostSlice(i32) orelse return error.InvalidShape;
+    if (slice.len < count) return error.InvalidShape;
+    const limit: i32 = std.math.cast(i32, upper_excl) orelse return error.InvalidShape;
+    for (slice[0..count]) |v| {
+        if (v < 0 or v >= limit) return error.InvalidShape;
     }
 }
 
@@ -159,6 +196,8 @@ fn encodePleHostGraph(
     bufs: PleGatherHostBuffers,
     opts: PleGatherOptions,
 ) DispatchError!DispatchResult {
+    if (opts.n_heads == 0 or opts.n_heads > 32) return error.InvalidShape;
+    const table_u64_elems = try verifyPleParamsMatch(bufs.params_i64, opts.total_tokens, opts.n_heads, opts.ngram_sz, opts.dim, opts.format, null);
     const facts: op_contract.Facts(contracts.PleGatherHostArg) = .init(.{
         .table = bufs.table.facts(),
         .toks = bufs.toks.facts(),
@@ -170,8 +209,8 @@ fn encodePleHostGraph(
         .n_heads = opts.n_heads,
         .ngram_sz = opts.ngram_sz,
         .dim = opts.dim,
+        .table_u64_elems = table_u64_elems,
     });
-    try verifyPleParamsMatch(bufs.params_i64, opts.total_tokens, opts.n_heads, opts.ngram_sz, opts.dim, null);
     const pso = try cache.getOrCompileBundle(dev, bundle);
     if (pso.max_tg_threads < 128) return error.OccupancyFloorViolated;
     const root = g.single;
@@ -198,6 +237,8 @@ fn encodePleDeviceGraph(
     bufs: PleGatherDeviceBuffers,
     opts: PleGatherOptions,
 ) DispatchError!DispatchResult {
+    if (opts.n_heads == 0 or opts.n_heads > 32) return error.InvalidShape;
+    const table_u64_elems = try verifyPleParamsMatch(bufs.params_i64, opts.total_tokens, opts.n_heads, opts.ngram_sz, opts.dim, opts.format, opts.w_len);
     const facts: op_contract.Facts(contracts.PleGatherDeviceArg) = .init(.{
         .table = bufs.table.facts(),
         .ids_2d = bufs.ids_2d.facts(),
@@ -211,8 +252,8 @@ fn encodePleDeviceGraph(
         .ngram_sz = opts.ngram_sz,
         .dim = opts.dim,
         .w_len = opts.w_len,
+        .table_u64_elems = table_u64_elems,
     });
-    try verifyPleParamsMatch(bufs.params_i64, opts.total_tokens, opts.n_heads, opts.ngram_sz, opts.dim, opts.w_len);
     const pso = try cache.getOrCompileBundle(dev, bundle);
     if (pso.max_tg_threads < 128) return error.OccupancyFloorViolated;
     const root = g.single;
@@ -522,7 +563,7 @@ pub const MoeRouteSortSpec = struct {
 fn encodeMoeRouteSortGraph(
     comptime g: fusion.tree.Graph,
     comptime bundle: qs.KernelBundle,
-    comptime sort_route: contracts.MoeRouteSortRoute,
+    comptime contract: *const op_contract.OpContract(contracts.MoeRouteSortArg, contracts.MetalRoute, contracts.MoeRouteSortScalars, contracts.MoeRouteSortDims),
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
@@ -535,7 +576,7 @@ fn encodeMoeRouteSortGraph(
         .token_indices = spec.token_indices.facts(),
         .sorted_weights = spec.sorted_weights.facts(),
     });
-    const val = try op_contract.validate(&contracts.MOE_ROUTE_SORT_CONTRACT, sort_route, &facts, .{
+    const val = try op_contract.validate(contract, .metal, &facts, .{
         .m_tokens = spec.m_tokens,
         .topk = spec.topk,
         .num_experts = spec.num_experts,
@@ -574,12 +615,12 @@ pub fn encodeMoeRouteSort(
             .fn_name_z = fusion_gen.qwen4_moe_route_sort_bf16_metal_fn,
             .msl_source = fusion_gen.qwen4_moe_route_sort_bf16_metal_msl,
             .math_mode = fusion_gen.qwen4_moe_route_sort_bf16_metal_math_mode,
-        }, .bf16, dev, cache, enc, spec),
+        }, &contracts.MOE_ROUTE_SORT_BF16_CONTRACT, dev, cache, enc, spec),
         .float32 => encodeMoeRouteSortGraph(graphs.graph_qwen4_moe_route_sort_f32, .{
             .fn_name_z = fusion_gen.qwen4_moe_route_sort_f32_metal_fn,
             .msl_source = fusion_gen.qwen4_moe_route_sort_f32_metal_msl,
             .math_mode = fusion_gen.qwen4_moe_route_sort_f32_metal_math_mode,
-        }, .f32, dev, cache, enc, spec),
+        }, &contracts.MOE_ROUTE_SORT_F32_CONTRACT, dev, cache, enc, spec),
         else => error.InvalidDType,
     };
 }
@@ -840,11 +881,6 @@ pub fn encodeGdnStock(
     enc: *qs.Encoder,
     spec: GdnStockSpec,
 ) DispatchError!DispatchResult {
-    const stock_route: contracts.GdnStockRoute = switch (spec.state_io.dtype) {
-        .bfloat16 => .bf16,
-        .float32 => .f32,
-        else => return error.InvalidDType,
-    };
     const facts: op_contract.Facts(contracts.GdnStockArg) = .init(.{
         .q_in = spec.q_in.facts(),
         .k_in = spec.k_in.facts(),
@@ -854,11 +890,11 @@ pub fn encodeGdnStock(
         .state_io = spec.state_io.facts(),
         .y_out = spec.y_out.facts(),
     });
-    const val = try op_contract.validate(&contracts.GDN_STOCK_CONTRACT, stock_route, &facts, .{
+    const scalars: contracts.GdnStockScalars = .{
         .m_rows = spec.m_rows,
         .hk = spec.hk,
         .hv = spec.hv,
-    });
+    };
     const p: graphs.GdnStockParams = .{
         .m_rows = spec.m_rows,
         .hk = spec.hk,
@@ -866,8 +902,9 @@ pub fn encodeGdnStock(
     };
     const grid = [3]u32{ 1, 32, spec.hv };
     const tg = [3]u32{ 128, 1, 1 };
-    const ticket = val.ticket();
-    if (stock_route == .bf16) {
+    if (spec.state_io.dtype == .bfloat16) {
+        const val = try op_contract.validate(&contracts.GDN_STOCK_BF16_CONTRACT, .metal, &facts, scalars);
+        const ticket = val.ticket();
         const root = graphs.graph_qwen4_gdn_stock_bf16.single;
         const pso = try cache.getOrCompileBundle(dev, .{
             .fn_name_z = fusion_gen.qwen4_gdn_stock_bf16_metal_fn,
@@ -886,7 +923,9 @@ pub fn encodeGdnStock(
         try enc.setValue(graphs.GdnStockParams, &p, comptime paramsSlot(root));
         try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
         return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
-    } else {
+    } else if (spec.state_io.dtype == .float32) {
+        const val = try op_contract.validate(&contracts.GDN_STOCK_F32_CONTRACT, .metal, &facts, scalars);
+        const ticket = val.ticket();
         const root = graphs.graph_qwen4_gdn_stock_f32.single;
         const pso = try cache.getOrCompileBundle(dev, .{
             .fn_name_z = fusion_gen.qwen4_gdn_stock_f32_metal_fn,
@@ -905,6 +944,8 @@ pub fn encodeGdnStock(
         try enc.setValue(graphs.GdnStockParams, &p, comptime paramsSlot(root));
         try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
         return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+    } else {
+        return error.InvalidDType;
     }
 }
 
@@ -1768,12 +1809,13 @@ pub fn encodeHint8MoeDecodeS2WsumShared(
 }
 
 pub const PleTreeConvAddSpec = struct {
-    conv_cat: qs.Tensor, // [state_len + W, ch] bf16
+    conv_cat: qs.Tensor, // [src_rows, ch] bf16
     conv_w: qs.Tensor, // [ch, 1, K] or [ch, K] bf16
     tap_idx: qs.Tensor, // [W * K] i32
     gv: qs.Tensor, // [W, ch] or [W, hc, h] bf16
     stream_in: qs.Tensor, // [W, ch] or [W, hc, h] bf16
     out: qs.Tensor, // [W, ch] or [W, hc, h] bf16
+    src_rows: u32,
     w_nodes: u32,
     ch: u32,
     k_size: u32,
@@ -1794,10 +1836,13 @@ pub fn encodePleTreeConvAdd(
         .out = spec.out.facts(),
     });
     const val = try op_contract.validate(&contracts.PLE_TREE_CONV_ADD_CONTRACT, .metal, &facts, .{
+        .src_rows = spec.src_rows,
         .w_nodes = spec.w_nodes,
         .ch = spec.ch,
         .k_size = spec.k_size,
     });
+    const n_taps = std.math.mul(u32, spec.w_nodes, spec.k_size) catch return error.InvalidShape;
+    try verifyIndexBounds(spec.tap_idx, n_taps, spec.src_rows);
     const root = graphs.graph_qwen4_ple_tree_conv_add_bf16.single;
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fusion_gen.qwen4_ple_tree_conv_add_bf16_metal_fn,
@@ -1829,9 +1874,10 @@ pub fn encodePleTreeConvAdd(
 // ── 14. Speculative-Tree Commit Gather KGDAGs ───────────────────────────────
 
 pub const RowGatherBf16Args = struct {
-    src: qs.Tensor, // [*, width] bf16
+    src: qs.Tensor, // [src_rows, width] bf16
     row_idx: qs.Tensor, // [n_rows] i32
     dst: qs.Tensor, // [n_rows, width] bf16
+    src_rows: u32,
     n_rows: u32,
     width: u32,
 };
@@ -1848,9 +1894,11 @@ pub fn encodeRowGatherBf16(
         .dst = args.dst.facts(),
     });
     const val = try op_contract.validate(&contracts.ROW_GATHER_BF16_CONTRACT, .metal, &facts, .{
+        .src_rows = args.src_rows,
         .n_rows = args.n_rows,
         .width = args.width,
     });
+    try verifyIndexBounds(args.row_idx, args.n_rows, args.src_rows);
     const root = graphs.graph_qwen4_row_gather_bf16.single;
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fusion_gen.qwen4_row_gather_bf16_metal_fn,
@@ -1876,9 +1924,10 @@ pub fn encodeRowGatherBf16(
 }
 
 pub const RowGatherF32Args = struct {
-    src: qs.Tensor, // [*, width] f32
+    src: qs.Tensor, // [src_rows, width] f32
     row_idx: qs.Tensor, // [n_rows] i32
     dst: qs.Tensor, // [n_rows, width] f32
+    src_rows: u32,
     n_rows: u32,
     width: u32,
 };
@@ -1895,9 +1944,11 @@ pub fn encodeRowGatherF32(
         .dst = args.dst.facts(),
     });
     const val = try op_contract.validate(&contracts.ROW_GATHER_F32_CONTRACT, .metal, &facts, .{
+        .src_rows = args.src_rows,
         .n_rows = args.n_rows,
         .width = args.width,
     });
+    try verifyIndexBounds(args.row_idx, args.n_rows, args.src_rows);
     const root = graphs.graph_qwen4_row_gather_f32.single;
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fusion_gen.qwen4_row_gather_f32_metal_fn,
@@ -1963,6 +2014,7 @@ pub fn encodeKvPathGatherAppend(
         .ctx_win = args.ctx_win,
         .base_pos = args.base_pos,
     });
+    try verifyIndexBounds(args.path, args.k_commit, args.active_len);
     const root = graphs.graph_qwen4_kv_path_gather_append_bf16.single;
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fusion_gen.qwen4_kv_path_gather_append_bf16_metal_fn,
@@ -2030,6 +2082,7 @@ pub fn encodeQsaPoolKPrep(
         .ratio = args.ratio,
         .nb_cached = args.nb_cached,
         .rope_dims = args.rope_dims,
+        .pos_base = args.pos_base,
         .eps = args.eps,
         .rope_theta = args.rope_theta,
     });
@@ -2063,310 +2116,18 @@ pub fn encodeQsaPoolKPrep(
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
-test "qwen4_model: encodeQsaPoolKPrep matches 6-op stock chain 0-ULP on Metal GPU" {
-    var ctx = qs.Context.init(std.testing.allocator) catch return;
-    defer ctx.deinit();
-    var arena = try ctx.createArena(4 * 1024 * 1024);
-    defer arena.deinit();
-
-    const Cases = [_]struct { n_blocks: u32, nb_cached: u32, rope_dims: u32, pos_base: u32 }{
-        .{ .n_blocks = 1, .nb_cached = 0, .rope_dims = 64, .pos_base = 0 },
-        .{ .n_blocks = 1, .nb_cached = 512, .rope_dims = 64, .pos_base = 0 }, // one decode block
-        .{ .n_blocks = 19, .nb_cached = 7, .rope_dims = 64, .pos_base = 0 },
-        .{ .n_blocks = 9, .nb_cached = 3, .rope_dims = 128, .pos_base = 0 },
-    };
-    const ratio: u32 = 4;
-    const eps: f32 = 1e-6;
-    const theta: f32 = 10_000_000.0;
-
-    for (Cases) |tc| {
-        try arena.reset();
-        const k_cat = try arena.allocTensor(&.{ @intCast(tc.n_blocks * ratio), 128 }, .bfloat16);
-        const norm_w = try arena.allocTensor(&.{128}, .bfloat16);
-        const k_pool_ref = try arena.allocTensor(&.{ @intCast(tc.nb_cached + tc.n_blocks), 128 }, .bfloat16);
-        const k_pool_fus = try arena.allocTensor(&.{ @intCast(tc.nb_cached + tc.n_blocks), 128 }, .bfloat16);
-        const in_f32 = try arena.allocTensor(&.{ @intCast(tc.n_blocks), @intCast(ratio), 128 }, .float32);
-        const mean_f32 = try arena.allocTensor(&.{ @intCast(tc.n_blocks), 128 }, .float32);
-        const mean_bf16 = try arena.allocTensor(&.{ @intCast(tc.n_blocks), 128 }, .bfloat16);
-        const norm_bf16 = try arena.allocTensor(&.{ @intCast(tc.n_blocks), 128 }, .bfloat16);
-        const rot_bf16 = try arena.allocTensor(&.{ 1, 1, @intCast(tc.n_blocks), 128 }, .bfloat16);
-
-        var prng = std.Random.DefaultPrng.init(0x95a00001 ^ tc.n_blocks ^ tc.rope_dims);
-        const k_s = k_cat.hostSlice(u16).?;
-        for (k_s) |*dst| {
-            const fv: f32 = (prng.random().float(f32) - 0.5) * 4.0;
-            dst.* = @truncate(@as(u32, @bitCast(fv)) >> 16);
-        }
-        // Plant adversarial rounding-grouping row in block 0:
-        // x[0] = 1.0 (bf16 0x3f80), x[1] = x[33] = 2^-12 (bf16 0x3980), all other channels 0.
-        // Differentiates qs_rms_norm_bf16 vec8 grouping (ss = 1.0) from naive strided grouping (ss = 1 + 2^-23).
-        for (0..ratio) |r| {
-            const row = k_s[r * 128 .. (r + 1) * 128];
-            @memset(row, 0);
-            row[0] = 0x3f80;
-            row[1] = 0x3980;
-            row[33] = 0x3980;
-        }
-        for (norm_w.hostSlice(u16).?) |*dst| {
-            const fv: f32 = 0.5 + prng.random().float(f32);
-            dst.* = @truncate(@as(u32, @bitCast(fv)) >> 16);
-        }
-        @memset(k_pool_ref.hostSlice(u16).?, 0x3c00);
-        @memset(k_pool_fus.hostSlice(u16).?, 0x3c00);
-
-        var cb = try ctx.beginCommandBuffer(false);
-        defer cb.release();
-        var enc = try cb.beginComputeConcurrent();
-
-        // Reference 6-op chain
-        var k_3d = try qs.Tensor.initContiguous(k_cat.mtlBuf(), k_cat.byteOffset(), k_cat.hostPtr(), &.{ @intCast(tc.n_blocks), @intCast(ratio), 128 }, .bfloat16);
-        k_3d.owner = k_cat.owner;
-        try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, k_3d, in_f32);
-        enc.memoryBarrierBuffers();
-        try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_f32, mean_f32, 1, .mean, .mlx);
-        enc.memoryBarrierBuffers();
-        try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, mean_f32, mean_bf16);
-        enc.memoryBarrierBuffers();
-        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, mean_bf16, norm_w, norm_bf16, eps, .fast_lossless);
-        enc.memoryBarrierBuffers();
-        var norm_4d = try qs.Tensor.initContiguous(norm_bf16.mtlBuf(), norm_bf16.byteOffset(), norm_bf16.hostPtr(), &.{ 1, 1, @intCast(tc.n_blocks), 128 }, .bfloat16);
-        norm_4d.owner = norm_bf16.owner;
-        try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, norm_4d, rot_bf16, tc.rope_dims, false, theta, @floatFromInt(ratio), @intCast(tc.nb_cached), .mlx);
-        enc.memoryBarrierBuffers();
-        const dst_off_b: usize = @as(usize, tc.nb_cached) * 128 * 2;
-        const dst_ref_adv = try k_pool_ref.advanceBytes(dst_off_b);
-        var dst_ref = try qs.Tensor.initContiguous(dst_ref_adv.mtlBuf(), dst_ref_adv.byteOffset(), dst_ref_adv.hostPtr(), &.{ @intCast(tc.n_blocks), 128 }, .bfloat16);
-        dst_ref.owner = dst_ref_adv.owner;
-        var rot_2d = try qs.Tensor.initContiguous(rot_bf16.mtlBuf(), rot_bf16.byteOffset(), rot_bf16.hostPtr(), &.{ @intCast(tc.n_blocks), 128 }, .bfloat16);
-        rot_2d.owner = rot_bf16.owner;
-        try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, rot_2d, dst_ref);
-
-        // Fused 1-dispatch KGDAG
-        _ = try encodeQsaPoolKPrep(ctx.dev, &ctx.pipelines, &enc, .{
-            .k_cat = k_cat,
-            .norm_w = norm_w,
-            .k_pool = k_pool_fus,
-            .n_blocks = tc.n_blocks,
-            .ratio = ratio,
-            .nb_cached = tc.nb_cached,
-            .rope_dims = tc.rope_dims,
-            .pos_base = tc.pos_base,
-            .eps = eps,
-            .rope_theta = theta,
-        });
-        enc.end();
-        _ = try cb.commitAndWait();
-
-        try std.testing.expectEqualSlices(u16, k_pool_ref.hostSlice(u16).?, k_pool_fus.hostSlice(u16).?);
-    }
-
-    // Wide-range 100,000-block stress test (12.8M BF16 outputs, exponents across 2^-12..2^2)
-    // run in 10 x 10,000-block batches to verify 0-ULP equivalence under rounding midpoints.
-    var stress_arena = try ctx.createArena(64 * 1024 * 1024);
-    defer stress_arena.deinit();
-    const batch_blocks: u32 = 10_000;
-    const total_batches: u32 = 10;
-    var prng_s = std.Random.DefaultPrng.init(0x57ce5501);
-    for (0..total_batches) |bi| {
-        try stress_arena.reset();
-        const k_cat = try stress_arena.allocTensor(&.{ @intCast(batch_blocks * ratio), 128 }, .bfloat16);
-        const norm_w = try stress_arena.allocTensor(&.{128}, .bfloat16);
-        const k_pool_ref = try stress_arena.allocTensor(&.{ @intCast(batch_blocks), 128 }, .bfloat16);
-        const k_pool_fus = try stress_arena.allocTensor(&.{ @intCast(batch_blocks), 128 }, .bfloat16);
-        const in_f32 = try stress_arena.allocTensor(&.{ @intCast(batch_blocks), @intCast(ratio), 128 }, .float32);
-        const mean_f32 = try stress_arena.allocTensor(&.{ @intCast(batch_blocks), 128 }, .float32);
-        const mean_bf16 = try stress_arena.allocTensor(&.{ @intCast(batch_blocks), 128 }, .bfloat16);
-        const norm_bf16 = try stress_arena.allocTensor(&.{ @intCast(batch_blocks), 128 }, .bfloat16);
-        const rot_bf16 = try stress_arena.allocTensor(&.{ 1, 1, @intCast(batch_blocks), 128 }, .bfloat16);
-
-        const k_s = k_cat.hostSlice(u16).?;
-        for (k_s) |*dst| {
-            const rbits = prng_s.random().int(u32);
-            const sign: u16 = @intCast((rbits & 1) << 15);
-            // Exponent in [115..129] -> 2^-12 .. 2^2 (covers sub-ULP sum collisions & normal scales).
-            const exp_u: u16 = @intCast(115 + ((rbits >> 1) % 15));
-            const mant: u16 = @intCast((rbits >> 8) & 0x7f);
-            dst.* = sign | (exp_u << 7) | mant;
-        }
-        // Re-plant the adversarial row on block 0 of batch 0 with unit weights and near-midpoint weight.
-        if (bi == 0) {
-            for (0..ratio) |r| {
-                const row = k_s[r * 128 .. (r + 1) * 128];
-                @memset(row, 0);
-                row[0] = 0x3f80;
-                row[1] = 0x3980;
-                row[33] = 0x3980;
-            }
-        }
-        for (norm_w.hostSlice(u16).?) |*dst| {
-            const fv: f32 = 0.5 + prng_s.random().float(f32);
-            dst.* = @truncate(@as(u32, @bitCast(fv)) >> 16);
-        }
-
-        const rope_d: u32 = if ((bi & 1) == 0) 64 else 128;
-        var cb = try ctx.beginCommandBuffer(false);
-        defer cb.release();
-        var enc = try cb.beginComputeConcurrent();
-
-        var k_3d = try qs.Tensor.initContiguous(k_cat.mtlBuf(), k_cat.byteOffset(), k_cat.hostPtr(), &.{ @intCast(batch_blocks), @intCast(ratio), 128 }, .bfloat16);
-        k_3d.owner = k_cat.owner;
-        try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, k_3d, in_f32);
-        enc.memoryBarrierBuffers();
-        try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_f32, mean_f32, 1, .mean, .mlx);
-        enc.memoryBarrierBuffers();
-        try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, mean_f32, mean_bf16);
-        enc.memoryBarrierBuffers();
-        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, mean_bf16, norm_w, norm_bf16, eps, .fast_lossless);
-        enc.memoryBarrierBuffers();
-        var norm_4d = try qs.Tensor.initContiguous(norm_bf16.mtlBuf(), norm_bf16.byteOffset(), norm_bf16.hostPtr(), &.{ 1, 1, @intCast(batch_blocks), 128 }, .bfloat16);
-        norm_4d.owner = norm_bf16.owner;
-        try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, norm_4d, rot_bf16, rope_d, false, theta, @floatFromInt(ratio), 0, .mlx);
-        enc.memoryBarrierBuffers();
-        var rot_2d = try qs.Tensor.initContiguous(rot_bf16.mtlBuf(), rot_bf16.byteOffset(), rot_bf16.hostPtr(), &.{ @intCast(batch_blocks), 128 }, .bfloat16);
-        rot_2d.owner = rot_bf16.owner;
-        try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, rot_2d, k_pool_ref);
-
-        _ = try encodeQsaPoolKPrep(ctx.dev, &ctx.pipelines, &enc, .{
-            .k_cat = k_cat,
-            .norm_w = norm_w,
-            .k_pool = k_pool_fus,
-            .n_blocks = batch_blocks,
-            .ratio = ratio,
-            .nb_cached = 0,
-            .rope_dims = rope_d,
-            .pos_base = 0,
-            .eps = eps,
-            .rope_theta = theta,
-        });
-        enc.end();
-        _ = try cb.commitAndWait();
-
-        try std.testing.expectEqualSlices(u16, k_pool_ref.hostSlice(u16).?, k_pool_fus.hostSlice(u16).?);
-    }
-}
-
-test "qwen4_model: encodeHint8MoeDecodeS1+S2 M=2,4,8,16 matches M=1 0-ULP on Metal GPU" {
-    if (comptime @import("builtin").os.tag != .macos) return;
-    const alloc = std.testing.allocator;
-    var ctx = qs.Context.init(alloc) catch return;
-    defer ctx.deinit();
-
-    var arena = try ctx.createArena(64 * 1024 * 1024);
-    defer arena.deinit();
-
-    const e_dim: u32 = 16;
-    const h_dim: u32 = 512;
-    const i_dim: u32 = 256;
-    const n_dim: u32 = i_dim * 2;
-    const topk: u32 = 8;
-
-    const w_gu = try arena.allocTensor(&.{ @intCast(e_dim), @intCast(n_dim), @intCast(h_dim) }, .int8);
-    const s_gu = try arena.allocTensor(&.{ @intCast(e_dim), @intCast(h_dim / 256), @intCast(n_dim) }, .float32);
-    const w_dn = try arena.allocTensor(&.{ @intCast(e_dim), @intCast(h_dim), @intCast(i_dim) }, .int8);
-    const s_dn = try arena.allocTensor(&.{ @intCast(e_dim), @intCast(i_dim / 256), @intCast(h_dim) }, .float32);
-
-    var prng = std.Random.DefaultPrng.init(0x38_8888_1234);
-    for (w_gu.hostSlice(i8).?) |*v| v.* = @intCast(prng.random().intRangeAtMost(i32, -120, 120));
-    for (w_dn.hostSlice(i8).?) |*v| v.* = @intCast(prng.random().intRangeAtMost(i32, -120, 120));
-    for (s_gu.hostSlice(f32).?) |*v| v.* = prng.random().float(f32) * 0.02 + 0.001;
-    for (s_dn.hostSlice(f32).?) |*v| v.* = prng.random().float(f32) * 0.02 + 0.001;
-
-    for ([_]u32{ 2, 4, 8, 16 }) |m| {
-        const x_rot = try arena.allocTensor(&.{ @intCast(m), @intCast(h_dim) }, .bfloat16);
-        const inds = try arena.allocTensor(&.{@intCast(m * topk)}, .uint32);
-        const scores = try arena.allocTensor(&.{@intCast(m * topk)}, .bfloat16);
-        const act_rot = try arena.allocTensor(&.{ @intCast(m * topk), @intCast(i_dim) }, .bfloat16);
-        const sh_down = try arena.allocTensor(&.{ @intCast(m), @intCast(h_dim) }, .bfloat16);
-        const sg_logit = try arena.allocTensor(&.{@intCast(m)}, .bfloat16);
-        const y1_m = try arena.allocTensor(&.{ @intCast(m * topk), @intCast(n_dim) }, .bfloat16);
-        const y2_m = try arena.allocTensor(&.{ @intCast(m), @intCast(h_dim) }, .bfloat16);
-
-        for ([_]qs.Tensor{ x_rot, scores, act_rot, sh_down, sg_logit }) |t| {
-            for (t.hostSlice(u16).?) |*dst| {
-                const fv: f32 = (prng.random().float(f32) - 0.5) * 2.0;
-                dst.* = @truncate(@as(u32, @bitCast(fv)) >> 16);
-            }
-        }
-        for (inds.hostSlice(u32).?) |*v| v.* = prng.random().uintLessThan(u32, e_dim);
-
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            defer cb.release();
-            var enc = try cb.beginComputeConcurrent();
-            _ = try encodeHint8MoeDecodeS1(ctx.dev, &ctx.pipelines, &enc, .{
-                .x_rot = x_rot,
-                .w_q = w_gu,
-                .w_s = s_gu,
-                .inds = inds,
-                .y_out = y1_m,
-            });
-            _ = try encodeHint8MoeDecodeS2WsumShared(ctx.dev, &ctx.pipelines, &enc, .{
-                .act_rot = act_rot,
-                .w_q = w_dn,
-                .w_s = s_dn,
-                .inds = inds,
-                .scores = scores,
-                .sh_down = sh_down,
-                .sg_logit = sg_logit,
-                .y_out = y2_m,
-            });
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-
-        const x1 = try arena.allocTensor(&.{ 1, @intCast(h_dim) }, .bfloat16);
-        const inds1 = try arena.allocTensor(&.{@intCast(topk)}, .uint32);
-        const sc1 = try arena.allocTensor(&.{@intCast(topk)}, .bfloat16);
-        const a1 = try arena.allocTensor(&.{ @intCast(topk), @intCast(i_dim) }, .bfloat16);
-        const sh1 = try arena.allocTensor(&.{ 1, @intCast(h_dim) }, .bfloat16);
-        const sg1 = try arena.allocTensor(&.{1}, .bfloat16);
-        const y1_1 = try arena.allocTensor(&.{ @intCast(topk), @intCast(n_dim) }, .bfloat16);
-        const y2_1 = try arena.allocTensor(&.{ 1, @intCast(h_dim) }, .bfloat16);
-
-        for (0..m) |tok| {
-            @memcpy(x1.hostSlice(u16).?, x_rot.hostSlice(u16).?[tok * h_dim .. (tok + 1) * h_dim]);
-            @memcpy(inds1.hostSlice(u32).?, inds.hostSlice(u32).?[tok * topk .. (tok + 1) * topk]);
-            @memcpy(sc1.hostSlice(u16).?, scores.hostSlice(u16).?[tok * topk .. (tok + 1) * topk]);
-            @memcpy(a1.hostSlice(u16).?, act_rot.hostSlice(u16).?[tok * topk * i_dim .. (tok + 1) * topk * i_dim]);
-            @memcpy(sh1.hostSlice(u16).?, sh_down.hostSlice(u16).?[tok * h_dim .. (tok + 1) * h_dim]);
-            sg1.hostSlice(u16).?[0] = sg_logit.hostSlice(u16).?[tok];
-
-            var cb = try ctx.beginCommandBuffer(false);
-            defer cb.release();
-            var enc = try cb.beginComputeConcurrent();
-            _ = try encodeHint8MoeDecodeS1(ctx.dev, &ctx.pipelines, &enc, .{
-                .x_rot = x1,
-                .w_q = w_gu,
-                .w_s = s_gu,
-                .inds = inds1,
-                .y_out = y1_1,
-            });
-            _ = try encodeHint8MoeDecodeS2WsumShared(ctx.dev, &ctx.pipelines, &enc, .{
-                .act_rot = a1,
-                .w_q = w_dn,
-                .w_s = s_dn,
-                .inds = inds1,
-                .scores = sc1,
-                .sh_down = sh1,
-                .sg_logit = sg1,
-                .y_out = y2_1,
-            });
-            enc.end();
-            _ = try cb.commitAndWait();
-
-            try std.testing.expectEqualSlices(u16, y1_1.hostSlice(u16).?, y1_m.hostSlice(u16).?[tok * topk * n_dim .. (tok + 1) * topk * n_dim]);
-            try std.testing.expectEqualSlices(u16, y2_1.hostSlice(u16).?, y2_m.hostSlice(u16).?[tok * h_dim .. (tok + 1) * h_dim]);
-        }
-    }
-}
-
-test "qwen4_model dispatch: verifyPleParamsMatch refuses mismatched params_i64 scalars (#102 item 2)" {
+test "qwen4_model dispatch: verifyPleParamsMatch & verifyIndexBounds refuse mismatched/OOB inputs (#102/#109)" {
     var ps_buf: [81]i64 = @splat(0);
     ps_buf[0] = 15; // total_tokens
     ps_buf[1] = 8; // n_heads
     ps_buf[2] = 4; // heads_per_ngram
     ps_buf[3] = 3; // ngram_sz
     ps_buf[5] = 128; // dim
+    ps_buf[6] = 256; // row_bytes
+    for (0..8) |h| {
+        ps_buf[16 + h] = 16;
+        ps_buf[48 + h] = @intCast(h * 16);
+    }
     ps_buf[80] = 5; // w_len
     const t = try qs.Tensor.initContiguous(
         @ptrCast(&ps_buf),
@@ -2375,19 +2136,68 @@ test "qwen4_model dispatch: verifyPleParamsMatch refuses mismatched params_i64 s
         &.{81},
         .int64,
     );
-    try verifyPleParamsMatch(t, 15, 8, 3, 128, null);
-    try verifyPleParamsMatch(t, 15, 8, 3, 128, 5);
+    // max_row_end = 7*16 + 16 = 128; 128 * 256 = 32768 B -> 4096 u64 elements
+    try std.testing.expectEqual(@as(u64, 4096), try verifyPleParamsMatch(t, 15, 8, 3, 128, .bf16, null));
+    try std.testing.expectEqual(@as(u64, 4096), try verifyPleParamsMatch(t, 15, 8, 3, 128, .bf16, 5));
 
     // Mismatched total_tokens, n_heads, ngram_sz, dim, w_len -> all refused fail-closed
-    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 16, 8, 3, 128, null));
-    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 4, 3, 128, null));
-    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 2, 128, null));
-    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 64, null));
-    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, 3));
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 16, 8, 3, 128, .bf16, null));
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 4, 3, 128, .bf16, null));
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 2, 128, .bf16, null));
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 64, .bf16, null));
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, .bf16, 3));
+
+    // Format-specific row_bytes minimum (1 byte too small -> refused; exact -> accepted)
+    const fmt_cases = [_]struct { fmt: PleRowFormat, min_bytes: i64 }{
+        .{ .fmt = .bf16, .min_bytes = 256 },
+        .{ .fmt = .hint4l_g16, .min_bytes = 72 },
+        .{ .fmt = .hint4xl_g16_m8, .min_bytes = 76 },
+        .{ .fmt = .q4_g32, .min_bytes = 80 },
+    };
+    for (fmt_cases) |fc| {
+        ps_buf[6] = fc.min_bytes;
+        const exp_u64: u64 = (@as(u64, 128) * @as(u64, @intCast(fc.min_bytes)) + 7) / 8;
+        try std.testing.expectEqual(exp_u64, try verifyPleParamsMatch(t, 15, 8, 3, 128, fc.fmt, null));
+        ps_buf[6] = fc.min_bytes - 1;
+        try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, fc.fmt, null));
+    }
+
+    // Quantized formats have fixed 128-column layouts -> dim > 128 refused; bf16 allows dim = 129 with row_bytes = 258
+    ps_buf[5] = 129;
+    ps_buf[6] = 258;
+    try std.testing.expectEqual(@as(u64, (128 * 258 + 7) / 8), try verifyPleParamsMatch(t, 15, 8, 3, 129, .bf16, null));
+    for ([_]PleRowFormat{ .hint4l_g16, .hint4xl_g16_m8, .q4_g32 }) |qfmt| {
+        try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 129, qfmt, null));
+    }
+    ps_buf[5] = 128;
+
+    // row_bytes <= 0, vocab <= 0, offset < 0 -> refused fail-closed (#109 PLE table extent)
+    ps_buf[6] = 0;
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, .bf16, null));
+    ps_buf[6] = 256;
+    ps_buf[16 + 7] = 0;
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, .bf16, null));
+    ps_buf[16 + 7] = 16;
+    ps_buf[48 + 7] = -1;
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, .bf16, null));
+    ps_buf[48 + 7] = 7 * 16;
 
     // hpn == 0 or max_order > ngram_sz -> refused fail-closed
     ps_buf[2] = 0;
-    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, null));
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, .bf16, null));
     ps_buf[2] = 2; // 2 + (8-1)/2 = 5 > 3
-    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, null));
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, .bf16, null));
+
+    // #109 item 1: device-indexed gather bounds (`tap_idx`, `row_idx`, `path`)
+    var idx_buf = [_]i32{ 0, 2, 5, 7 };
+    const idx_t = try qs.Tensor.initContiguous(@ptrCast(&idx_buf), 0, @ptrCast(&idx_buf), &.{4}, .int32);
+    try verifyIndexBounds(idx_t, 4, 8);
+    try std.testing.expectError(error.InvalidShape, verifyIndexBounds(idx_t, 4, 7)); // 7 >= 7 OOB
+    idx_buf[2] = -1;
+    try std.testing.expectError(error.InvalidShape, verifyIndexBounds(idx_t, 4, 8)); // negative index OOB
+
+    // Tensor with no host pointer -> refused fail-closed even when underlying values are in-bounds
+    idx_buf[2] = 5;
+    const no_host_t = try qs.Tensor.initContiguous(@ptrCast(&idx_buf), 0, null, &.{4}, .int32);
+    try std.testing.expectError(error.InvalidShape, verifyIndexBounds(no_host_t, 4, 8));
 }

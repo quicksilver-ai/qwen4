@@ -785,6 +785,7 @@ test "issue70 polish: branching-tree RoPE single-dispatch RowGatherF32 matches m
                 .src = src_f32,
                 .row_idx = depth_idx,
                 .dst = dst_f32,
+                .src_rows = @intCast(n_depths),
                 .n_rows = m_u32,
                 .width = 64,
             });
@@ -806,6 +807,7 @@ test "issue70 polish: branching-tree RoPE single-dispatch RowGatherF32 matches m
             .src = bad_bf16,
             .row_idx = idx,
             .dst = good_f32,
+            .src_rows = 2,
             .n_rows = 2,
             .width = 64,
         }));
