@@ -14,6 +14,7 @@ const kv_cache = @import("kv_cache.zig");
 const routes = @import("routes/root.zig");
 const ple_hash = @import("shared/ple_hash.zig");
 const suppress = @import("shared/suppress.zig");
+const pack_fs = @import("shared/pack_fs.zig");
 const call_telemetry = @import("shared/call_telemetry.zig");
 
 pub const OpenParams = struct {
@@ -39,7 +40,6 @@ pub const ProbeResult = struct {
 
 pub const OpenError = config.ParseError || route.ParseError || route.ResolveError || routes.types.ValidationError || suppress.SuppressMaskError || error{
     ConfigFileNotFound,
-    ConfigReadFailed,
     InvalidConcurrency,
     InvalidContextWindow,
     InvalidQwen4NgramSize,
@@ -60,7 +60,9 @@ pub const Engine = struct {
     summary: routes.types.RouteManifestSummary,
     context_window: u32,
     prefill_chunk: u32,
-    draft_model_path: ?[]u8 = null,
+    /// `draft_model` as the user wrote it. `MetalExecutor.planOpen` resolves it against `model_dir`;
+    /// resolving it here too would join a relative `model_dir` twice.
+    draft_model: ?[]u8 = null,
     slots: []SlotState,
     ple_ngram: ?ple_hash.NgramHash,
     suppress_mask: ?[]bool = null,
@@ -78,6 +80,13 @@ pub const Engine = struct {
         };
     }
 
+    fn readConfigFile(allocator: Allocator, pack: *const pack_fs.ModelPack, name: []const u8, max_bytes: usize) OpenError!?[]u8 {
+        return pack.readOptional(allocator, name, max_bytes) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.ConfigReadFailed,
+        };
+    }
+
     /// Opens a Qwen4 engine from `params.model_dir/config.json`, resolving the execution route
     /// (`auto`, `hint8`, or `oq4e`) fail-closed and validating total concurrent slot memory budget.
     pub fn openFromDir(allocator: Allocator, params: OpenParams) OpenError!Engine {
@@ -86,18 +95,14 @@ pub const Engine = struct {
 
         var opts = try route.parseOptionsJson(allocator, params.options_json);
         defer opts.deinit(allocator);
-        const draft_model_path = try route.resolveDraftModelPath(allocator, params.model_dir, opts.draft_model);
-        errdefer if (draft_model_path) |p| allocator.free(p);
 
-        const cfg_path = try std.fs.path.join(allocator, &.{ params.model_dir, "config.json" });
-        defer allocator.free(cfg_path);
-
-        const io = std.Io.Threaded.global_single_threaded.io();
-        const cwd = std.Io.Dir.cwd();
-        const cfg_bytes = cwd.readFileAlloc(io, cfg_path, allocator, .limited(2 * 1024 * 1024)) catch |err| switch (err) {
-            error.FileNotFound => return error.ConfigFileNotFound,
-            else => return error.ConfigReadFailed,
+        var pack = pack_fs.ModelPack.open(allocator, params.model_dir) catch |err| return switch (err) {
+            error.NotFound => error.ConfigFileNotFound,
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.ConfigReadFailed,
         };
+        defer pack.deinit();
+        const cfg_bytes = (try readConfigFile(allocator, &pack, "config.json", 2 * 1024 * 1024)) orelse return error.ConfigFileNotFound;
         defer allocator.free(cfg_bytes);
 
         var cfg = try config.parseConfigJson(allocator, cfg_bytes);
@@ -105,13 +110,7 @@ pub const Engine = struct {
         // Merge optional `generation_config.json` `eos_token_id` into the stop set ONLY
         // (preserving `cfg.ngram_eos` from `config.json` for PLE n-gram hashing).
         // Missing `generation_config.json` is allowed; unreadable or malformed files fail closed.
-        const gen_cfg_path = try std.fs.path.join(allocator, &.{ params.model_dir, "generation_config.json" });
-        defer allocator.free(gen_cfg_path);
-        const gen_bytes_opt: ?[]u8 = cwd.readFileAlloc(io, gen_cfg_path, allocator, .limited(256 * 1024)) catch |err| switch (err) {
-            error.FileNotFound => null,
-            else => return error.ConfigReadFailed,
-        };
-        if (gen_bytes_opt) |gen_bytes| {
+        if (try readConfigFile(allocator, &pack, "generation_config.json", 256 * 1024)) |gen_bytes| {
             defer allocator.free(gen_bytes);
             try config.mergeGenerationConfigJson(allocator, &cfg, gen_bytes);
         }
@@ -157,6 +156,9 @@ pub const Engine = struct {
         const slots = try allocator.alloc(SlotState, params.max_concurrent);
         @memset(slots, .{});
 
+        const draft_model = opts.draft_model;
+        opts.draft_model = null;
+
         return .{
             .allocator = allocator,
             .cfg = cfg,
@@ -164,7 +166,7 @@ pub const Engine = struct {
             .summary = summary,
             .context_window = params.context_window,
             .prefill_chunk = resolved_chunk,
-            .draft_model_path = draft_model_path,
+            .draft_model = draft_model,
             .slots = slots,
             .ple_ngram = ple_ng,
             .suppress_mask = if (suppress_built) |sb| sb.mask else null,
@@ -176,9 +178,9 @@ pub const Engine = struct {
             self.allocator.free(sm);
             self.suppress_mask = null;
         }
-        if (self.draft_model_path) |p| {
+        if (self.draft_model) |p| {
             self.allocator.free(p);
-            self.draft_model_path = null;
+            self.draft_model = null;
         }
         self.allocator.free(self.slots);
         self.slots = &.{};

@@ -19,6 +19,9 @@ const routes_mod = @import("routes/root.zig");
 const metal_exec = @import("metal_executor.zig");
 const rdna_exec = @import("rdna_executor.zig");
 const model_weights = @import("shared/model_weights.zig");
+const checkpoint_loader = @import("shared/checkpoint_loader.zig");
+const gguf_weights = @import("shared/gguf_weights.zig");
+const pack_fs = @import("shared/pack_fs.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const spec_tree = @import("shared/spec_tree.zig");
 
@@ -203,6 +206,10 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.UnsupportedDFlash2Geometry => withDetail(.unsupported, "qwen4 DFlash2 drafter geometry is unsupported", detail),
         error.VerifyUnsupported => withDetail(.unsupported, "qwen4 drafter configured on pack that cannot verify", detail),
         error.ConfigFileNotFound => withDetail(.failed, "config.json not found", detail),
+        error.ConfigReadFailed => withDetail(.failed, "config.json or generation_config.json exists but cannot be read", detail),
+        error.InvalidPleTableDir => withDetail(.unsupported, "config.json: ple_ngram_table.dir must be one plain folder name", detail),
+        error.WeightsUnreadable => withDetail(.failed, "the model weights exist but cannot be read", detail),
+        error.UnsafeShardName => withDetail(.unsupported, "model.safetensors.index.json names a shard outside the model folder", detail),
         error.TokenizerFileNotFound => withDetail(.failed, "tokenizer.json not found", detail),
         error.TokenizerReadFailed, error.TokenizerConfigReadFailed, error.ChatTemplateReadFailed => withDetail(.failed, "failed to read tokenizer/template metadata", detail),
         error.InvalidJson, error.InvalidOptionsJson, error.MalformedConfig, error.InvalidTokenizerJson, error.InvalidTokenizerConfigJson, error.InvalidConfigJson => withDetail(.failed, "malformed json", detail),
@@ -248,10 +255,6 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
     const raw_chunk = route_mod.resolvePrefillChunk(opts.prefill_chunk, ctx_win);
     const resolved_chunk = if (active == .rdna_gguf) @min(raw_chunk, routes_mod.rdna.MAX_PREFILL_CHUNK) else raw_chunk;
     const model_dir = o.model_dir.slice();
-    const draft_model_path = route_mod.resolveDraftModelPath(alloc, model_dir, opts.draft_model) catch |err| {
-        return verdictFromOpenError(err, &refusal);
-    };
-    defer if (draft_model_path) |p| alloc.free(p);
 
     // Single-owner RDNA GGUF byte plan (#69): validate config + GGUF weights and compute exact
     // device weight + slot state + scratch + logits bytes matching `RdnaExecutor.init`.
@@ -262,7 +265,10 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
         _ = rdna_exec.validateConcurrency(conc) catch |err| {
             return verdictFromRdnaError(err, &refusal);
         };
-        if (model_dir.len > 0 and rdna_exec.RdnaExecutor.hasGgufWeights(alloc, model_dir)) {
+        const has_gguf = model_dir.len > 0 and (gguf_weights.probeGgufWeights(alloc, model_dir) catch |err| {
+            return verdictFromOpenError(err, &refusal);
+        });
+        if (has_gguf) {
             bytes.* = rdna_exec.RdnaExecutor.planLoadBytes(alloc, model_dir, cfg, ctx_win, resolved_chunk, conc) catch |err| {
                 return verdictFromRdnaError(err, &refusal);
             };
@@ -275,7 +281,10 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
 
     // Single-owner `planOpen` for real checkpoints (P11): query the real device profile + NAX
     // capability (B1) so `load_bytes` and `open` never disagree on servability or arena bytes.
-    if (model_dir.len > 0 and metal_exec.MetalExecutor.hasSafetensorsWeights(alloc, model_dir)) {
+    const has_weights = model_dir.len > 0 and (checkpoint_loader.probeSafetensorsWeights(alloc, model_dir) catch |err| {
+        return verdictFromOpenError(err, &refusal);
+    });
+    if (has_weights) {
         var dev_profile: ?turbonax_nax_bf16.affine_matmul.DeviceProfile = null;
         var supports_nax = true;
         if (qs.Device.initDefault()) |dev_val| {
@@ -296,7 +305,7 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
             null,
             dev_profile,
             supports_nax,
-            draft_model_path,
+            opts.draft_model,
             &refusal,
         ) catch |err| {
             return verdictFromOpenError(err, &refusal);
@@ -515,7 +524,11 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
 
         fn init(self: @This(), e: *engine_mod.Engine) !?metal_exec.MetalExecutor {
             if (e.active_route == .rdna_gguf) return null;
-            if (!metal_exec.MetalExecutor.hasSafetensorsWeights(self.alloc, self.o.model_dir.slice())) return null;
+            const has_weights = checkpoint_loader.probeSafetensorsWeights(self.alloc, self.o.model_dir.slice()) catch |err| {
+                self.out_verdict.* = verdictFromOpenError(err, self.refusal);
+                return err;
+            };
+            if (!has_weights) return null;
             const ple_mut = if (e.ple_ngram) |*p| p else null;
             return metal_exec.MetalExecutor.initWithSuppressMask(
                 self.alloc,
@@ -528,7 +541,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
                 self.o.memory_budget,
                 ple_mut,
                 e.suppress_mask,
-                e.draft_model_path,
+                e.draft_model,
                 self.refusal,
             ) catch |err| switch (err) {
                 error.MetalNaxUnavailable => null,
@@ -568,9 +581,12 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         alloc.destroy(handle);
     }
 
-    if (handle.engine.active_route == .rdna_gguf and
-        rdna_exec.RdnaExecutor.hasGgufWeights(alloc, o.model_dir.slice()))
-    {
+    const has_gguf = handle.engine.active_route == .rdna_gguf and
+        (gguf_weights.probeGgufWeights(alloc, o.model_dir.slice()) catch |err| {
+            out_verdict.* = verdictFromOpenError(err, &refusal);
+            return err;
+        });
+    if (has_gguf) {
         handle.rdna_gpu = rdna_exec.RdnaExecutor.init(
             alloc,
             o.model_dir.slice(),
@@ -696,17 +712,17 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
             @memcpy(rem_slice[0..n], active_name[0..n]);
             break :blk_dr rem_slice[0..n];
         }
-        if (handle.engine.draft_model_path) |dm| {
-            const io = std.Io.Threaded.global_single_threaded.io();
-            if (std.Io.Dir.cwd().openDir(io, dm, .{})) |opened| {
-                var d = opened;
-                d.close(io);
+        if (try route_mod.resolveDraftModelPath(alloc, o.model_dir.slice(), handle.engine.draft_model)) |dm| {
+            defer alloc.free(dm);
+            if (pack_fs.ModelPack.open(alloc, dm)) |opened| {
+                var draft_pack = opened;
+                draft_pack.deinit();
                 const msg = "none (draft_model ignored: no Metal NAX)";
                 const n = @min(rem_slice.len, msg.len);
                 @memcpy(rem_slice[0..n], msg[0..n]);
                 break :blk_dr rem_slice[0..n];
             } else |err| switch (err) {
-                error.FileNotFound => break :blk_dr formatTailCapped(rem_slice, "none (draft_model not found: ", dm, ")"),
+                error.NotFound => break :blk_dr formatTailCapped(rem_slice, "none (draft_model not found: ", dm, ")"),
                 else => break :blk_dr formatTailCapped(rem_slice, "none (draft_model unreadable: ", dm, ")"),
             }
         }

@@ -30,6 +30,7 @@ const config = @import("config.zig");
 const route = @import("route.zig");
 const route_types = @import("routes/types.zig");
 const gguf = @import("shared/gguf_weights.zig");
+const pack_fs = @import("shared/pack_fs.zig");
 const rdna_plan = @import("routes/rdna/plan.zig");
 
 pub const MAX_PREFILL_CHUNK: u32 = rdna_plan.MAX_PREFILL_CHUNK;
@@ -95,6 +96,7 @@ pub const RdnaExecutorError = qs.Error || gguf.ParseError || route_types.Validat
     BatchTooLarge,
     RewindOutOfVerifyWindow,
     HsacoBundleMissing,
+    HsacoBundleReadFailed,
     KernelSymbolMissing,
     TensorAddressMissing,
     OutOfMemory,
@@ -891,10 +893,6 @@ pub const RdnaExecutor = struct {
     slots: []SlotState,
     last_receipt: ?StepReceipt = null,
 
-    pub fn hasGgufWeights(allocator: Allocator, model_dir: []const u8) bool {
-        return gguf.hasGgufWeights(allocator, model_dir);
-    }
-
     /// Minimum element capacity for `emb_stage_buf`: must accommodate BOTH prefill chunks
     /// (`resolved_chunk`) and decode/verify batches (`MAX_DECODE_BATCH`, #69 P0-1).
     pub fn embStageBufElems(resolved_chunk: u32, hidden_size: u32) usize {
@@ -945,7 +943,6 @@ pub const RdnaExecutor = struct {
 
         return (try computeLoadSizing(&idx, cfg, context_window, resolved_chunk, conc)).total_bytes;
     }
-
     pub fn init(
         allocator: Allocator,
         model_dir: []const u8,
@@ -980,12 +977,12 @@ pub const RdnaExecutor = struct {
         }
 
         // Load precompiled AOT HSACO bundle (fail-closed, rt_jit == 0).
-        const io = std.Io.Threaded.global_single_threaded.io();
-        const hsaco_path = try std.fs.path.join(allocator, &.{ model_dir, arch.hsacoBundleFileName() });
-        defer allocator.free(hsaco_path);
-        const hsaco_bytes = std.Io.Dir.cwd().readFileAlloc(io, hsaco_path, allocator, .limited(64 * 1024 * 1024)) catch {
-            return error.HsacoBundleMissing;
+        const pack: *const pack_fs.ModelPack = if (idx.pack) |*p| p else return error.HsacoBundleMissing;
+        const hsaco_opt = pack.readOptional(allocator, arch.hsacoBundleFileName(), 64 * 1024 * 1024) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.HsacoBundleReadFailed,
         };
+        const hsaco_bytes = hsaco_opt orelse return error.HsacoBundleMissing;
         defer allocator.free(hsaco_bytes);
 
         var pipelines: std.StringHashMapUnmanaged(qs.Pipeline) = .empty;
@@ -1018,8 +1015,8 @@ pub const RdnaExecutor = struct {
         defer allocator.free(stage);
 
         for (idx.manifests, 0..) |manifest, si| {
-            const sf = std.Io.Dir.cwd().openFile(io, idx.shard_paths[si], .{}) catch return error.ShardReadFailed;
-            defer sf.close(io);
+            var shard = try idx.openShard(si);
+            defer shard.close();
             for (manifest.tensors) |t| {
                 if (gguf.isHostResidentTensor(t.name)) continue;
                 upload_cur = alignUp(upload_cur, 256);
@@ -1029,8 +1026,7 @@ pub const RdnaExecutor = struct {
                 var d_off: u64 = upload_cur;
                 while (rem > 0) {
                     const chunk_n: usize = @intCast(@min(rem, @as(u64, stage_cap)));
-                    const n_read = sf.readPositionalAll(io, stage[0..chunk_n], f_off) catch return error.ShardReadFailed;
-                    if (n_read != chunk_n) return error.ShardReadFailed;
+                    shard.readAt(f_off, stage[0..chunk_n]) catch return error.ShardReadFailed;
                     try weights_arena.buf.copyFromHost(ctx.queue, @intCast(d_off), stage[0..chunk_n]);
                     rem -= chunk_n;
                     f_off += chunk_n;
@@ -3052,7 +3048,7 @@ fn buildSyntheticDispatchFixture(
 
     var idx: gguf.GgufIndex = .{
         .allocator = allocator,
-        .shard_paths = &.{},
+        .shard_names = &.{},
         .manifests = &.{},
         .tensors = .empty,
         .has_ple_table = true,
