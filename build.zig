@@ -911,6 +911,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "qwen4", .module = qwen4_mod },
                 .{ .name = "qwen4_model", .module = qwen4_model_mod },
                 .{ .name = "turbonax_dflash2", .module = turbonax_dflash2_mod },
+                .{ .name = "turbonax_quant", .module = turbonax_quant_mod },
             },
         }),
         .filters = filters,

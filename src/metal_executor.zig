@@ -2361,22 +2361,18 @@ pub const MetalExecutor = struct {
             while (pos < prefix.len) {
                 const end = @min(pos + self.prefill_chunk, prefix.len);
                 const rem_after_chunk: usize = (prefix.len - end) + 1;
+                const is_last_prefix_chunk = (end == prefix.len);
                 const tap_policy: DFlash2TapPolicy = if (df2_win > 0 and rem_after_chunk >= df2_win)
                     .{ .allow_tap = false }
-                else if (df2_win > 1) blk_tp: {
-                    const keep_rows: u32 = @intCast(@min(end - pos, (df2_win - 1) -| (prefix.len - end)));
-                    const cur_pending: u32 = if (slot < self.dflash2_slots.len) self.dflash2_slots[slot].pending_append_rows else 0;
-                    if (keep_rows == 0) break :blk_tp .{ .allow_tap = false };
-                    if (cur_pending + keep_rows <= df2_win - 1) {
-                        break :blk_tp .{
-                            .allow_tap = true,
-                            .defer_append = true,
-                            .max_rows_override = keep_rows,
-                            .tap_row_offset = cur_pending,
-                        };
+                else if (is_last_prefix_chunk and df2_win > 1)
+                    .{
+                        .allow_tap = true,
+                        .defer_append = true,
+                        .max_rows_override = df2_win - 1,
+                        .tap_row_offset = 0,
                     }
-                    break :blk_tp .{};
-                } else .{};
+                else
+                    .{};
                 const kv0 = self.slot_states[slot].kv_pos;
                 const rt0 = self.last_runtime_compile_count;
                 const chunk_rcpt = try self.executeForwardAndUpdateDFlash2(
@@ -4429,7 +4425,9 @@ pub const MetalExecutor = struct {
             if (prof_mode != .phases) {
                 // Flush commit+append asynchronously so the GPU starts Wave 1 + QSA + append while
                 // CPU encodes the 5-layer DFlash2 selector draft; CB boundary orders ring writes (qwen4#70).
+                const cbs_before = step.total_cbs;
                 try step.flushAsync(&self.ctx);
+                if (step.total_cbs == cbs_before) enc.memoryBarrierBuffers();
                 enc = &step.enc;
             }
             sc_cur.rewind(post_stage_off);
