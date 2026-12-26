@@ -63,6 +63,8 @@ pub const Engine = struct {
     /// `draft_model` as the user wrote it. `MetalExecutor.planOpen` resolves it against `model_dir`;
     /// resolving it here too would join a relative `model_dir` twice.
     draft_model: ?[]u8 = null,
+    prefill_router_requested: ?route.PrefillRouter = null,
+    prefill_router: route.PrefillRouter = route.DEFAULT_PREFILL_ROUTER,
     slots: []SlotState,
     ple_ngram: ?ple_hash.NgramHash,
     suppress_mask: ?[]bool = null,
@@ -163,6 +165,8 @@ pub const Engine = struct {
             .context_window = params.context_window,
             .prefill_chunk = resolved_chunk,
             .draft_model = draft_model,
+            .prefill_router_requested = opts.prefill_router,
+            .prefill_router = opts.effectivePrefillRouter(),
             .slots = slots,
             .ple_ngram = ple_ng,
             .suppress_mask = if (suppress_built) |sb| sb.mask else null,
