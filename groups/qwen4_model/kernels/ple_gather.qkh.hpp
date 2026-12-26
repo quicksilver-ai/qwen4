@@ -190,9 +190,7 @@ struct PleDecodeHint4lG16Store {
             const uint code = ((i & 1u) == 0u) ? (cb & 0xFu) : (cb >> 4);
             const uint lr = (sel_word >> (4u * g)) & 0xFu;
             const int8_t lv_i8 = qs_hint4_lut_g16[(lr << 4) + code];
-            const uint u = as_type<uint>(sc * float(lv_i8));
-            const ushort q16 = ushort((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
-            out[out_base + ulong(i)] = as_type<bfloat>(q16);
+            out[out_base + ulong(i)] = bfloat(sc * float(lv_i8));
         }
     }
 #endif
@@ -232,9 +230,7 @@ struct PleDecodeHint4xlG16M8Store {
             const uint code = ((i & 1u) == 0u) ? (cb & 0xFu) : (cb >> 4);
             const uint lr = uint(tb[row_off + 64ul + ulong(g)]);
             const int8_t lv_i8 = qs_hint4_lut_g16_m8[(lr << 4) + code];
-            const uint u = as_type<uint>(sc * float(lv_i8));
-            const ushort q16 = ushort((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
-            out[out_base + ulong(i)] = as_type<bfloat>(q16);
+            out[out_base + ulong(i)] = bfloat(sc * float(lv_i8));
         }
     }
 #endif
@@ -291,9 +287,7 @@ struct PleDecodeQ4G32Store {
             const float bi = float(as_type<bfloat>(b_bits));
             const uint cb = uint(tb[row_off + ulong(i >> 1)]);
             const uint code = ((i & 1u) == 0u) ? (cb & 0xFu) : (cb >> 4);
-            const uint u = as_type<uint>(float(code) * sc + bi);
-            const ushort q16 = ushort((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
-            out[out_base + ulong(i)] = as_type<bfloat>(q16);
+            out[out_base + ulong(i)] = bfloat(float(code) * sc + bi);
         }
     }
 #endif

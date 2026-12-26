@@ -101,15 +101,23 @@ struct MoeRouterTopkMlxCore {
         const float4 l0 = Loader::load4(b, row_base, e0, num_e);
         const float4 l1 = Loader::load4(b, row_base, e1, num_e);
 
+        // IEEE-754 bit check for any NaN logit in the row (`max`/`simd_max` swallow NaN).
+        // Out-of-range lanes are padded with `-INFINITY` (`0x7F800000u`), which is not `> 0x7F800000u`.
+        const uint4 u0 = as_type<uint4>(l0) & 0x7FFFFFFFu;
+        const uint4 u1 = as_type<uint4>(l1) & 0x7FFFFFFFu;
+        const uint4 umax = metal::max(u0, u1);
+        const uint lane_max_bits = metal::max(metal::max(umax.x, umax.y), metal::max(umax.z, umax.w));
+        const bool has_nan = metal::simd_any(lane_max_bits > 0x7F800000u);
+
         const float m0 = metal::simd_max(metal::max(metal::max(l0.x, l0.y), metal::max(l0.z, l0.w)));
         const float m1 = metal::simd_max(metal::max(metal::max(l1.x, l1.y), metal::max(l1.z, l1.w)));
-        const float top = metal::max(m0, m1);
+        const float top = has_nan ? NAN : metal::max(m0, m1);
 
         const float4 x0 = metal::fast::exp(l0 - top);
         const float4 x1 = metal::fast::exp(l1 - top);
         const float s0 = metal::simd_sum(((x0.x + x0.y) + x0.z) + x0.w);
         const float s1 = metal::simd_sum(((x1.x + x1.y) + x1.z) + x1.w);
-        const float norm = 1.0f / (s0 + s1);
+        const float norm = has_nan ? NAN : (1.0f / (s0 + s1));
 
         uint4 k0 = keys(x0 * norm, e0, num_e);
         uint4 k1 = keys(x1 * norm, e1, num_e);

@@ -607,11 +607,32 @@ pub fn build(b: *std.Build) void {
     run_oq4e_gdn_attn_lm.setCwd(b.path("."));
     gpu_step.dependOn(&run_oq4e_gdn_attn_lm.step);
 
+    // Focused GPU numerics parity tests (GDN apd bf16 round, MoE router NaN, PLE gather NaN).
+    const gpu_numerics_apd_router_ple_test = b.addTest(.{
+        .name = "qwen4-gpu-numerics-apd-router-ple-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_numerics_apd_router_ple_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+                .{ .name = "qwen4_model", .module = qwen4_model_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_gpu_numerics_apd_router_ple = b.addRunArtifact(gpu_numerics_apd_router_ple_test);
+    run_gpu_numerics_apd_router_ple.setCwd(b.path("."));
+    gpu_step.dependOn(&run_gpu_numerics_apd_router_ple.step);
+    b.step("gpu-numerics-apd-router-ple-parity", "Run focused GPU numerics parity tests (GDN apd bf16 round, MoE router NaN, PLE gather NaN)").dependOn(&run_gpu_numerics_apd_router_ple.step);
+
     const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
     b.step("gpu-model-compile", "Build gpu-model-parity without running it").dependOn(&b.addInstallArtifact(gpu_parity_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(gpu_parity_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_decode_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_gdn_attn_lm_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(gpu_numerics_apd_router_ple_test, .{}).step);
 
     const gdn_prep_parity_test = b.addTest(.{
         .name = "qwen4-gpu-gdn-prep-parity-test",
