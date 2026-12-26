@@ -15,6 +15,9 @@ const synth_pack = @import("synth_pack.zig");
 
 const testing = std.testing;
 const abi = qwen4.engine_entry;
+const exec = qwen4.metal_executor;
+const drafter_dflash2 = qwen4.drafter_dflash2;
+const TurnState = qwen4.turn_state.TurnState;
 const VOCAB = oq4e_synth_pack.VOCAB;
 const CONTEXT: u32 = 4096;
 const MAX_TOKENS: u32 = 12;
@@ -118,22 +121,32 @@ const Pack = enum {
     oq4e,
     hint8,
     hint4l,
+    hint8_dflash2,
+    hint4l_dflash2,
+
+    fn hasDFlash2(self: Pack) bool {
+        return self == .hint8_dflash2 or self == .hint4l_dflash2;
+    }
 
     /// Writes the pack to `dir` and returns its config.
     fn write(self: Pack, a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) ![]const u8 {
         if (self == .oq4e) return oq4e_synth_pack.write(a, io, dir);
         const path = try dir.realPathFileAlloc(io, ".", a);
+        if (self.hasDFlash2()) {
+            try synth_pack.writeDFlash2Pack(a, io, try std.fs.path.join(a, &.{ path, "drafter" }), VOCAB, 0xDF20_0000);
+        }
         return synth_pack.writeMtpPack(a, io, path, .{
             .vocab = VOCAB,
             .layers = 4,
             .structured_lm_head = false,
             .seed_base = 0x8000_0000,
-            .experts = if (self == .hint4l) .hint4l else .hint8,
+            .experts = if (self == .hint4l or self == .hint4l_dflash2) .hint4l else .hint8,
         });
     }
 
     fn options(self: Pack) []const u8 {
-        return if (self == .oq4e) "{\"route\":\"oq4e\"}" else "{\"route\":\"hint8\"}";
+        if (self.hasDFlash2()) return "{\"route\":\"hint8\",\"draft_model\":\"drafter\"}";
+        return if (self == .oq4e) "{\"route\":\"oq4e\"}" else "{\"route\":\"hint8\",\"draft_model\":\"\"}";
     }
 };
 
@@ -189,6 +202,8 @@ fn withPack(pack: Pack, run: *const fn (std.mem.Allocator, *Model) anyerror!void
         return error.TestUnexpectedResult;
     };
     defer engine.close.?(handle);
+    const has_df2 = std.mem.indexOf(u8, info.startupSlice(), "drafter=dflash2 (") != null;
+    try testing.expectEqual(pack.hasDFlash2(), has_df2);
     var model: Model = .{ .engine = engine, .handle = handle };
     try run(a, &model);
 }
@@ -275,6 +290,150 @@ test "#80: a third turn reuses what the second one added" {
             try testing.expectEqual(@as(u32, 690), warm.cached);
         }
     }.run);
+}
+
+fn fillRandom(r: std.Random, t: qs.Tensor) void {
+    r.bytes(t.hostSlice(u8).?);
+}
+
+/// The buffers of `sl` and `ds` that a turn must get back, with the active GDN buffers.
+fn copiedBuffers(a: std.mem.Allocator, sl: *const exec.SlotGpuState, ds: *const drafter_dflash2.DFlash2SlotState) ![]const qs.Tensor {
+    var out: std.ArrayList(qs.Tensor) = .empty;
+    for (sl.gdn_states, 0..) |st, gi| {
+        const alt = sl.gdnBufIdx(gi) == 1;
+        try out.append(a, if (alt) sl.gdn_states_alt.?[gi].raw else st.raw);
+        try out.append(a, if (alt) sl.gdn_conv_states_alt.?[gi] else sl.gdn_conv_states[gi]);
+    }
+    try out.appendSlice(a, sl.qsa_k_raw_tails);
+    try out.append(a, sl.ple_conv_state.?);
+    try out.append(a, sl.mtp.?.last_stream);
+    try out.append(a, sl.mtp.?.qsa_k_raw_tail);
+    try out.appendSlice(a, ds.k_rings);
+    try out.appendSlice(a, ds.v_rings);
+    return out.items;
+}
+
+test "#80: the copy holds every buffer and length of a slot" {
+    var ctx = qs.Context.init(testing.allocator) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer ctx.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const spec: exec.SlotStateSpec = .{
+        .max_concurrent = 1,
+        .gdn_layers = 3,
+        .full_attn_layers = 2,
+        .use_gdn_pingpong = true,
+        .gdn_hv = 4,
+        .gdn_dk = 8,
+        .conv_hist = 3,
+        .gdn_qkv_dim = 64,
+        .num_key_value_heads = 2,
+        .kv_cap = 64,
+        .head_dim = 16,
+        .qsa_pool_blocks = 16,
+        .qsa_hd = 16,
+        .qsa_blk_sz = 4,
+        .has_ple_layer = true,
+        .ple_state_len = 9,
+        .ple_c_tot = 64,
+        .vocab_size = 32,
+        .has_mtp = true,
+        .has_dflash2 = true,
+        .df2_layers = 2,
+        .df2_head_dim = 8,
+        .df2_ring_cap = 16,
+        .df2_sliding_window = 16,
+        .df2_num_taps = 1,
+        .hidden_size = 32,
+    };
+    var slot_arena = try ctx.createArena(@intCast(try exec.planStateArenaBytes(a, spec)));
+    defer slot_arena.deinit();
+    var slot_sink: exec.StateArenaSink = .{ .load = &slot_arena };
+    const slots = try exec.buildSlotStatesWithSink(a, &slot_sink, spec);
+    const drafters = try exec.buildDFlash2SlotsWithSink(a, &slot_sink, spec);
+    const sl = &slots[0];
+    const ds = &drafters[0];
+
+    const bytes = try TurnState.planBytes(a, spec);
+    var turn_arena = try ctx.createArena(@intCast(bytes));
+    defer turn_arena.deinit();
+    var turn_sink: exec.StateArenaSink = .{ .load = &turn_arena };
+    var turn = try TurnState.init(a, &turn_sink, spec);
+
+    var rng = std.Random.DefaultPrng.init(80);
+    const r = rng.random();
+    // Layers 0 and 2 have their state in the first buffer, layer 1 in the other one.
+    sl.gdn_buf_idx[1] = 1;
+    sl.kv_pos = 23;
+    @memcpy(sl.qsa_k_tail_lens, &[_]u32{ 3, 3 });
+    @memcpy(sl.qsa_nb_cached, &[_]u32{ 5, 5 });
+    sl.ple_conv_valid = true;
+    sl.ple_prev_valid = true;
+    sl.ple_prev_toks = .{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const ms = &sl.mtp.?;
+    ms.has_last_stream = true;
+    ms.last_pos = 22;
+    ms.qsa_nb_cached = 5;
+    ms.qsa_tail_len = 2;
+    ms.head_pos_base = 1;
+    ms.head_seq_offset = 22;
+    ds.head = 4;
+    ds.ctx_len = 16;
+    ds.base_pos = 7;
+
+    const before = try copiedBuffers(a, sl, ds);
+    const want = try a.alloc([]const u8, before.len);
+    for (before, want) |t, *w| {
+        fillRandom(r, t);
+        w.* = try a.dupe(u8, t.hostSlice(u8).?);
+    }
+    try turn.capture(9, sl, ds);
+    try testing.expectEqual(@as(u64, 9), turn.handle);
+
+    // The rest of the turn changes everything.
+    for (sl.gdn_states, sl.gdn_states_alt.?) |x, y| {
+        fillRandom(r, x.raw);
+        fillRandom(r, y.raw);
+    }
+    for (sl.gdn_conv_states, sl.gdn_conv_states_alt.?) |x, y| {
+        fillRandom(r, x);
+        fillRandom(r, y);
+    }
+    for (before) |t| fillRandom(r, t);
+    sl.gdn_buf_idx = @splat(1);
+    sl.kv_pos = 40;
+    @memset(sl.qsa_k_tail_lens, 0);
+    @memset(sl.qsa_nb_cached, 10);
+    sl.ple_conv_valid = false;
+    sl.ple_prev_valid = false;
+    sl.ple_prev_toks = @splat(0);
+    ms.reset();
+    ms.draft_k0_valid = true;
+    ds.reset();
+    ds.pending_append_rows = 3;
+
+    try turn.restore(sl, ds);
+    for (try copiedBuffers(a, sl, ds), want) |t, w| try testing.expectEqualSlices(u8, w, t.hostSlice(u8).?);
+    try testing.expectEqual(@as(u32, 23), sl.kv_pos);
+    try testing.expectEqualSlices(u32, &.{ 3, 3 }, sl.qsa_k_tail_lens);
+    try testing.expectEqualSlices(u32, &.{ 5, 5 }, sl.qsa_nb_cached);
+    try testing.expect(sl.ple_conv_valid and sl.ple_prev_valid and sl.dirty);
+    try testing.expectEqual([8]u32{ 1, 2, 3, 4, 5, 6, 7, 8 }, sl.ple_prev_toks);
+    try testing.expect(ms.has_last_stream and !ms.draft_k0_valid);
+    try testing.expectEqual([_]i64{ 22, 5, 2, 1, 22 }, [_]i64{ ms.last_pos, ms.qsa_nb_cached, ms.qsa_tail_len, ms.head_pos_base, ms.head_seq_offset });
+    try testing.expectEqual([_]u32{ 4, 16, 7, 0 }, [_]u32{ ds.head, ds.ctx_len, ds.base_pos, ds.pending_append_rows });
+
+    // Drafters that have not seen all tokens are not copied, and start empty after `restore`.
+    ms.last_pos = 21;
+    ds.ctx_len = 15;
+    try turn.capture(10, sl, ds);
+    try turn.restore(sl, ds);
+    try testing.expect(!ms.has_last_stream);
+    try testing.expectEqual(@as(u32, 0), ds.ctx_len);
 }
 
 test "#80: a cancelled turn and a trim leave nothing to reuse, and the next turn is right" {

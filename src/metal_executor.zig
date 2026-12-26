@@ -403,7 +403,7 @@ pub fn buildSlotStatesWithSink(
     return slot_states;
 }
 
-fn buildDFlash2SlotsWithSink(
+pub fn buildDFlash2SlotsWithSink(
     allocator: Allocator,
     sink: *StateArenaSink,
     spec: SlotStateSpec,

@@ -12,7 +12,7 @@ pub const SynthTensor = struct {
     bytes: []u8,
 };
 
-pub fn fillBf16(dst: []u16, seed: u64, scale: f32) void {
+pub fn fillBf16(dst: []align(1) u16, seed: u64, scale: f32) void {
     var rng = std.Random.DefaultPrng.init(seed);
     const r = rng.random();
     for (dst) |*v| {
@@ -171,8 +171,7 @@ fn addRandBf16(a: std.mem.Allocator, list: *std.ArrayList(SynthTensor), name: []
     var elems: usize = 1;
     for (shape) |d| elems *= @intCast(d);
     const raw = try a.alloc(u8, elems * 2);
-    const u16s: []u16 = @alignCast(std.mem.bytesAsSlice(u16, raw));
-    fillBf16(u16s, seed, scale);
+    fillBf16(std.mem.bytesAsSlice(u16, raw), seed, scale);
     try list.append(a, .{
         .name = try a.dupe(u8, name),
         .dtype = "BF16",
@@ -204,6 +203,68 @@ fn addRandBytes(a: std.mem.Allocator, list: *std.ArrayList(SynthTensor), name: [
     try addSynthTensor(a, list, name, dtype, shape, 0, elem_bytes);
     var rng = std.Random.DefaultPrng.init(seed);
     rng.random().bytes(list.items[list.items.len - 1].bytes);
+}
+
+/// Writes a DFlash2 drafter with 2 layers and random weights to `dir`. It fits a trunk of
+/// `writeMtpPack` with at least 4 layers.
+pub fn writeDFlash2Pack(alloc: std.mem.Allocator, io: std.Io, dir: []const u8, vocab: usize, seed_base: u64) !void {
+    const layers = 2;
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, dir);
+    const cfg_json = try std.fmt.allocPrint(alloc, "{{\"hidden_size\":2048,\"vocab_size\":{d},\"num_hidden_layers\":{d}," ++
+        "\"num_attention_heads\":16,\"num_key_value_heads\":2,\"head_dim\":128,\"intermediate_size\":6144,\"sliding_window\":2048," ++
+        "\"dflash_config\":{{\"block_size\":8,\"mask_token_id\":1,\"target_layer_ids\":[0,1,2],\"conv_kernel_size\":2," ++
+        "\"conv_group_size\":16,\"selector_rank\":256,\"selector_top_k\":16}}}}", .{ vocab, layers });
+    defer alloc.free(cfg_json);
+    const cfg_path = try std.fs.path.join(alloc, &.{ dir, "config.json" });
+    defer alloc.free(cfg_path);
+    try cwd.writeFile(io, .{ .sub_path = cfg_path, .data = cfg_json });
+
+    var tensors: std.ArrayList(SynthTensor) = .empty;
+    defer {
+        for (tensors.items) |t| {
+            alloc.free(t.name);
+            alloc.free(t.shape);
+            alloc.free(t.bytes);
+        }
+        tensors.deinit(alloc);
+    }
+    const v: u64 = @intCast(vocab);
+    try addRandBf16(alloc, &tensors, "fc.weight", &.{ 2048, 3 * 2048 }, seed_base, 0.05);
+    try addSynthBf16Tensor(alloc, &tensors, "hidden_norm.weight", &.{2048}, 1.0);
+    try addSynthBf16Tensor(alloc, &tensors, "norm.weight", &.{2048}, 1.0);
+    try addRandBf16(alloc, &tensors, "candidate_selector.hidden_projection.weight", &.{ 256, 2048 }, seed_base + 1, 0.05);
+    try addRandBf16(alloc, &tensors, "candidate_selector.predecessor_codebook", &.{ v, 256 }, seed_base + 2, 0.1);
+    try addRandBf16(alloc, &tensors, "candidate_selector.successor_codebook", &.{ v, 256 }, seed_base + 3, 0.1);
+    for (0..layers) |li| {
+        const parts = [_]struct { name: []const u8, shape: []const u64, scale: f32 }{
+            .{ .name = "self_attn.q_proj.weight", .shape = &.{ 2048, 2048 }, .scale = 0.05 },
+            .{ .name = "self_attn.k_proj.weight", .shape = &.{ 256, 2048 }, .scale = 0.05 },
+            .{ .name = "self_attn.v_proj.weight", .shape = &.{ 256, 2048 }, .scale = 0.05 },
+            .{ .name = "self_attn.o_proj.weight", .shape = &.{ 2048, 2048 }, .scale = 0.05 },
+            .{ .name = "mlp.gate_proj.weight", .shape = &.{ 6144, 2048 }, .scale = 0.05 },
+            .{ .name = "mlp.up_proj.weight", .shape = &.{ 6144, 2048 }, .scale = 0.05 },
+            .{ .name = "mlp.down_proj.weight", .shape = &.{ 2048, 6144 }, .scale = 0.05 },
+            .{ .name = "attention_conv.base_kernel", .shape = &.{ 2, 2, 2048 }, .scale = 0.1 },
+            .{ .name = "attention_conv.kernel_projection.weight", .shape = &.{ 512, 2048 }, .scale = 0.02 },
+            .{ .name = "mlp_conv.base_kernel", .shape = &.{ 2, 2, 2048 }, .scale = 0.1 },
+            .{ .name = "mlp_conv.kernel_projection.weight", .shape = &.{ 512, 2048 }, .scale = 0.02 },
+        };
+        var kb: [128]u8 = undefined;
+        for (parts, 0..) |p, pi| {
+            const name = try std.fmt.bufPrint(&kb, "layers.{d}.{s}", .{ li, p.name });
+            try addRandBf16(alloc, &tensors, name, p.shape, seed_base + 0x100 * (li + 1) + pi, p.scale);
+        }
+        for ([_][]const u8{ "input_layernorm", "post_attention_layernorm" }) |n| {
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "layers.{d}.{s}.weight", .{ li, n }), &.{2048}, 1.0);
+        }
+        for ([_][]const u8{ "q_norm", "k_norm" }) |n| {
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "layers.{d}.self_attn.{s}.weight", .{ li, n }), &.{128}, 1.0);
+        }
+    }
+    const st_path = try std.fs.path.join(alloc, &.{ dir, "model.safetensors" });
+    defer alloc.free(st_path);
+    try writeSyntheticSafetensors(alloc, io, st_path, tensors.items);
 }
 
 pub const PackOptions = struct {
@@ -305,7 +366,7 @@ pub fn writeMtpPack(alloc: std.mem.Allocator, io: std.Io, dir: []const u8, optio
             .bytes = w_bytes,
         });
         const s_bytes = try alloc.alloc(u8, 8 * vocab * 4);
-        const sf: []f32 = @alignCast(std.mem.bytesAsSlice(f32, s_bytes));
+        const sf = std.mem.bytesAsSlice(f32, s_bytes);
         for (0..8) |bi| {
             for (0..vocab) |row| {
                 sf[bi * vocab + row] = if (row % 32 == 5) (0.025 + 0.0007 * @as(f32, @floatFromInt(row / 32))) else 0.004;
