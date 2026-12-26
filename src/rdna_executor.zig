@@ -3652,7 +3652,7 @@ test "rdna_executor: #120 Q5_K gate/up grid walks tiles_16 with zero dropped or 
         .moe_dn = .q6_k,
     });
     const dctx = fx.dctx();
-    var sink: RecordingSink = .{ .allocator = a };
+    var sink: RecordingSink = .{ .allocator = a, .arenas = fx.arenas() };
     defer sink.deinit();
     try encodeChunkedForwardWith(&dctx, &sink, 0, c, 0, false, false);
 
@@ -3669,7 +3669,7 @@ test "rdna_executor: #120 Q5_K gate/up grid walks tiles_16 with zero dropped or 
         .moe_gu = .q4_k,
         .moe_dn = .q6_k,
     });
-    var sink_q4: RecordingSink = .{ .allocator = a };
+    var sink_q4: RecordingSink = .{ .allocator = a, .arenas = fx.arenas() };
     defer sink_q4.deinit();
     try encodeChunkedForwardWith(&dctx, &sink_q4, 0, c, 0, false, false);
     var saw_q4k: ?u32 = null;
