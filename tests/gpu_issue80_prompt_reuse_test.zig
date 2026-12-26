@@ -566,6 +566,18 @@ test "#80: two slots, a turn that fails, and prompt_reuse false" {
             const y2 = try on.begin(other.turn2, hint);
             try testing.expectEqual(Slots.Turn{ .slot = y.slot, .cached = H }, y2);
             on.end(y2, false);
+
+            // A kept slot loses its copy to a turn in the other slot. The next conversation there starts from zero.
+            const kept = try on.begin(talk.turn1, hint);
+            _ = try on.prefill(a, kept, talk.turn1);
+            on.end(kept, true);
+            const newer = try on.begin(other.turn1, hint);
+            try testing.expect(newer.slot != kept.slot);
+            const fresh = try on.begin(talk.turn2, hint);
+            try testing.expectEqual(Slots.Turn{ .slot = kept.slot, .cached = 0 }, fresh);
+            try testing.expectEqualSlices(u8, want, try on.prefill(a, fresh, talk.turn2));
+            on.end(newer, false);
+            on.end(fresh, false);
         }
 
         const off_options = if (pack == .oq4e) "{\"route\":\"oq4e\",\"prompt_reuse\":false}" else "{\"route\":\"hint8\",\"draft_model\":\"\",\"prompt_reuse\":false}";
