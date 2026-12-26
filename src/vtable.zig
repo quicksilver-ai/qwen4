@@ -141,7 +141,8 @@ const Handle = struct {
     /// The copy that a running request still has to make.
     pending_capture: ?PendingCapture = null,
 
-    const PendingCapture = struct { slot: u32, at: u32, handle: u64 };
+    /// `tail`: the prompt tokens after `at`.
+    const PendingCapture = struct { slot: u32, at: u32, tail: u32, handle: u64 };
 
     fn reusesTurns(self: *const Handle) bool {
         return self.gpu != null and self.engine.prompt_reuse;
@@ -177,7 +178,7 @@ const Handle = struct {
         // The kept copy is already that far.
         if (at <= cached) return;
         const handle = self.turn.beginCapture(slot, hint.key, prompt[0..at]) catch return;
-        self.pending_capture = .{ .slot = slot, .at = at, .handle = handle };
+        self.pending_capture = .{ .slot = slot, .at = at, .tail = prompt_len - at, .handle = handle };
     }
 
     /// The position in the next `delta` tokens of `slot` at which the copy is due.
@@ -1033,11 +1034,11 @@ fn cFreeSlot(model: *anyopaque, seq: u64, keep: u32, _: u64) callconv(.c) void {
     if (h.pending_capture) |p| {
         if (p.slot == slot) h.pending_capture = null;
     }
-    if (h.turn.release(slot, keep != 0 and h.engine.slots[slot].usable)) {
-        h.engine.freeSlot(slot) catch {};
-        h.publishSnapshots();
-        return;
-    }
+    const may_keep = keep != 0 and h.engine.slots[slot].usable;
+    if (h.gpu) |*g| g.completeTurn(slot, may_keep);
+    // A kept slot is reset too, here where nobody waits, and not before the first token of the next request.
+    // The reset leaves the KV caches and the pooled keys, and `restoreTurn` brings back the rest.
+    _ = h.turn.release(slot, may_keep);
     if (h.rdna_gpu) |*r| r.resetSlot(slot) catch {};
     if (h.gpu) |*g| {
         if (slot < h.engine.slots.len and !h.engine.slots[slot].usable) {
@@ -1164,6 +1165,9 @@ fn prefillSliceAt(
     }
     const gpu = &h.gpu.?;
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
+    const at_cut = h.captureDue(slot, pos_offset, delta) != null;
+    gpu.turn_cut_defers = at_cut and h.pending_capture.?.tail <= metal_exec.TURN_TAIL_MAX;
+    defer gpu.turn_cut_defers = false;
     _ = gpu.runForwardStep(slot, tokens, .prefill, is_last_chunk, ple_ptr, &h.engine.telemetry) catch |err| {
         std.log.err("qwen4 metal prefill failed: {s}", .{@errorName(err)});
         h.publishSnapshots();
@@ -1176,7 +1180,7 @@ fn prefillSliceAt(
     if (is_last_chunk) {
         out_row.* = logitsRowSlice(gpu, slot, 0, h.engine.cfg.vocab_size);
     }
-    if (h.captureDue(slot, pos_offset, delta) != null) h.capture();
+    if (at_cut) h.capture();
     h.publishSnapshots();
     return Verdict.ok;
 }
@@ -1203,8 +1207,19 @@ pub fn dflash2NeedsChunk(model: *anyopaque, slot: u32, start: usize, end: usize,
 pub fn trimLastTurn(model: *anyopaque) u64 {
     const h: *Handle = @ptrCast(@alignCast(model));
     const g = if (h.gpu) |*g| g else return 0;
-    // The slot resets itself before its next use.
     return g.trimTurnState() + h.turn.trim();
+}
+
+pub fn executorForTest(model: *anyopaque) *metal_exec.MetalExecutor {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    return &h.gpu.?;
+}
+
+/// `QsModelVtable.trim`. The worker calls it, and a slot in use may need the copy, so then it frees nothing.
+fn cTrimModel(model: *anyopaque, _: u64) callconv(.c) u64 {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    for (h.engine.slots) |sl| if (sl.in_use) return 0;
+    return trimLastTurn(model);
 }
 
 pub const PrefillAllLogitsExecFn = *const fn (
@@ -2133,6 +2148,7 @@ pub const vtable: QsModelVtable = .{
     .draft_step = cDraftStep,
     .verify_step = cVerifyStep,
     .memory_stats = cMemoryStats,
+    .trim = cTrimModel,
     .report_json = cReportJson,
 };
 

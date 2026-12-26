@@ -98,6 +98,10 @@ pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadM
 };
 
 pub const MAX_STEP_TOKENS: u32 = 64;
+
+/// The most prompt tokens after the copy of a turn (#80) that run in one step. Normally these are the few
+/// tokens that open the answer.
+pub const TURN_TAIL_MAX: u32 = 64;
 pub const MAX_PREFILL_CHUNK: u32 = route.DEFAULT_PREFILL_CHUNK;
 const MIN_QSA_POOL_BLOCKS: u32 = 16;
 
@@ -141,6 +145,9 @@ pub const SlotStateSpec = struct {
     df2_head_dim: u32 = 128,
     df2_ring_cap: u32 = 0,
     df2_sliding_window: u32 = 0,
+    /// Rows of `prefill_taps` after the window: the last prompt tokens, when the rows before them wait for
+    /// the copy of the turn (#80).
+    df2_tail_rows: u32 = 0,
     df2_num_taps: u32 = 0,
     hc_count: u32 = 4,
     hidden_size: u32 = 2048,
@@ -444,7 +451,7 @@ pub fn buildDFlash2SlotsWithSink(
             v_rings[li] = try sink.allocTensor(&.{ @intCast(spec.df2_hkv), @intCast(spec.df2_ring_cap), @intCast(spec.df2_head_dim) }, .bfloat16);
         }
         for (0..spec.df2_num_taps) |ti| {
-            prefill_taps[ti] = try sink.allocTensor(&.{ @intCast(spec.df2_sliding_window), @intCast(spec.hidden_size) }, .bfloat16);
+            prefill_taps[ti] = try sink.allocTensor(&.{ @intCast(spec.df2_sliding_window + spec.df2_tail_rows), @intCast(spec.hidden_size) }, .bfloat16);
         }
         out[si] = .{
             .k_rings = k_rings,
@@ -796,6 +803,14 @@ pub const MetalExecutor = struct {
     /// `prompt_reuse` false.
     turn: ?TurnStateArena = null,
     turn_arena_bytes: u64 = 0,
+    /// The GPU part of the copy, submitted but perhaps still running. `settleTurnCopy` waits for it. Until
+    /// then the CPU must not write to a slot.
+    turn_copy: ?qs.CommandBuffer = null,
+    /// The DFlash2 rows of the copy still wait in `prefill_taps`, so that the first token does not wait for
+    /// them. `finishTurnRings` appends and copies them.
+    turn_rings_due: ?TurnRingsDue = null,
+    /// Set for the prefill step that ends at the copy: DFlash2 does not append its rows.
+    turn_cut_defers: bool = false,
     state_spec: ?SlotStateSpec = null,
     last_receipt: ?gpu_step.StepReceipt = null,
     last_runtime_compile_count: u64 = 0,
@@ -1229,6 +1244,7 @@ pub const MetalExecutor = struct {
             .df2_head_dim = if (df2_plan_opt) |dp| dp.config.head_dim else 128,
             .df2_ring_cap = if (df2_plan_opt) |dp| dp.config.sliding_window else 0,
             .df2_sliding_window = if (df2_plan_opt) |dp| dp.config.sliding_window else 0,
+            .df2_tail_rows = if (df2_plan_opt != null and prompt_reuse) TURN_TAIL_MAX else 0,
             .df2_num_taps = if (df2_plan_opt) |dp| @intCast(dp.config.num_target_layers) else 0,
             .hc_count = resolved_cfg.hc_count,
             .hidden_size = resolved_cfg.hidden_size,
@@ -1830,6 +1846,12 @@ pub const MetalExecutor = struct {
                 for (ds.v_rings) |t| try writeTouchTensorPages(ctx.dev, &ctx.pipelines, &pf_enc, t);
                 for (ds.prefill_taps) |t| try writeTouchTensorPages(ctx.dev, &ctx.pipelines, &pf_enc, t);
             }
+            if (turn) |*t| {
+                // The copy once, of zeros: it compiles its kernel and maps its pages before the first request.
+                pf_enc.memoryBarrierBuffers();
+                try t.state.encodeGdn(ctx.dev, &ctx.pipelines, &pf_enc, &slot_states[0]);
+                if (dflash2_slots.len > 0) try t.state.encodeRings(ctx.dev, &ctx.pipelines, &pf_enc, &dflash2_slots[0]);
+            }
             pf_enc.end();
             _ = try pf_cb.commitAndWait();
             try scratch_arena.reset();
@@ -1987,6 +2009,7 @@ pub const MetalExecutor = struct {
             errdefer arena.deinit();
             var sink: StateArenaSink = .{ .load = &arena };
             const state = try TurnState.init(allocator, &sink, spec);
+            _ = arena.buf.wire();
             return .{ .arena = arena, .state = state };
         }
 
@@ -2000,21 +2023,111 @@ pub const MetalExecutor = struct {
         return if (slot < self.dflash2_slots.len) &self.dflash2_slots[slot] else null;
     }
 
-    /// Copies the state of `slot` for the next turn, under the handle of `TurnSnapshot`.
+    const TurnRingsDue = struct { slot: u32, rows: u32 };
+
+    /// Copies the state of `slot` for the next turn, under the handle of `TurnSnapshot`. It does not wait for
+    /// the GPU: the next step runs after the copy. An error of the GPU shows up as a miss in `restoreTurn`.
     pub fn captureTurn(self: *MetalExecutor, slot: u32, handle: u64) ExecutorError!void {
         if (slot >= self.slot_states.len) return error.InvalidSlot;
+        self.settleTurnCopy();
+        self.turn_rings_due = null;
         if (self.turn == null) {
             const spec = self.state_spec orelse return error.InvalidSlot;
             self.turn = try TurnStateArena.init(self.allocator, &self.ctx, spec, self.turn_arena_bytes);
         }
-        try self.flushPendingDFlash2AppendSync(slot);
-        try self.turn.?.state.capture(handle, &self.slot_states[slot], self.dflash2Slot(slot));
+        const turn = &self.turn.?.state;
+        const sl = &self.slot_states[slot];
+        const ds_opt = self.dflash2Slot(slot);
+        try turn.begin(sl, ds_opt);
+        if (ds_opt) |ds| {
+            if (ds.pending_append_rows > 0 and turn.df2_k.len > 0 and ds.effectiveAbsLen() == sl.kv_pos) {
+                self.turn_rings_due = .{ .slot = slot, .rows = ds.pending_append_rows };
+            }
+        }
+
+        var cb = try self.ctx.beginCommandBuffer(false);
+        errdefer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        errdefer enc.end();
+        try turn.encodeGdn(self.ctx.dev, &self.ctx.pipelines, &enc, sl);
+        if (turn.df2 != null) try turn.encodeRings(self.ctx.dev, &self.ctx.pipelines, &enc, ds_opt.?);
+        enc.end();
+        try cb.commitAsync();
+        self.turn_copy = cb;
+        turn.handle = handle;
+    }
+
+    /// Waits for the GPU part of the copy. If it failed, there is no copy.
+    fn settleTurnCopy(self: *MetalExecutor) void {
+        var cb = self.turn_copy orelse return;
+        self.turn_copy = null;
+        _ = cb.wait() catch |err| {
+            std.log.warn("qwen4: no copy for the next turn: {s}", .{@errorName(err)});
+            if (self.turn) |*t| t.state.handle = 0;
+        };
+    }
+
+    /// Appends the DFlash2 rows before the copy, copies the rings, and appends the rows after it. Runs after
+    /// the first token. Without it the next turn would have no drafter state, which only makes it slower.
+    fn finishTurnRings(self: *MetalExecutor, slot: u32) ExecutorError!void {
+        const due = self.turn_rings_due orelse return;
+        if (due.slot != slot) return;
+        self.turn_rings_due = null;
+        const turn = if (self.turn) |*t| &t.state else return;
+        const dw = &self.dflash2.?;
+        const ds = &self.dflash2_slots[slot];
+        if (ds.pending_append_rows < due.rows) return;
+
+        try self.scratch_arena.reset();
+        var before = ds.*;
+        before.pending_append_rows = due.rows;
+        const kept = (try self.prepareDFlash2Append(&before)) orelse return;
+        var after = kept.ds_after;
+        after.pending_append_rows = ds.pending_append_rows - due.rows;
+        after.pending_append_first_pos = ds.pending_append_first_pos + due.rows;
+        const rest_opt = try self.prepareDFlash2Append(&after);
+
+        var sc_cur = drafter_dflash2.ScratchCursor.fromArena(&self.scratch_arena);
+        var cb = try self.ctx.beginCommandBuffer(false);
+        errdefer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        errdefer enc.end();
+        _ = try drafter_dflash2.encodeAppendContext(self.ctx.dev, &self.ctx.pipelines, &enc, &sc_cur, kept.pos_arr, dw, &kept.ds_before, ds.prefill_taps, kept.n_rows);
+        enc.memoryBarrierBuffers();
+        try turn.encodeRings(self.ctx.dev, &self.ctx.pipelines, &enc, ds);
+        if (rest_opt) |rest| {
+            var taps: [spec_decode.MAX_DFLASH2_TAPS]qs.Tensor = undefined;
+            const skip: usize = @as(usize, due.rows) * @as(usize, dw.config.hidden_size) * 2;
+            for (ds.prefill_taps, 0..) |t, ti| taps[ti] = try t.advanceBytes(skip);
+            enc.memoryBarrierBuffers();
+            _ = try drafter_dflash2.encodeAppendContext(self.ctx.dev, &self.ctx.pipelines, &enc, &sc_cur, rest.pos_arr, dw, &rest.ds_before, taps[0..ds.prefill_taps.len], rest.n_rows);
+        }
+        enc.end();
+        _ = try cb.commitAndWait();
+        ds.* = if (rest_opt) |rest| rest.ds_after else kept.ds_after;
+        ds.pending_append_rows = 0;
+        ds.pending_append_first_pos = 0;
+        turn.setRings(&kept.ds_after);
+    }
+
+    /// Ends the copy when the request ends. `keep`: the next turn may use it.
+    pub fn completeTurn(self: *MetalExecutor, slot: u32, keep: bool) void {
+        if (keep) {
+            self.finishTurnRings(slot) catch |err| {
+                std.log.warn("qwen4: no drafter state for the next turn: {s}", .{@errorName(err)});
+            };
+        }
+        if (self.turn_rings_due) |due| if (due.slot == slot) {
+            self.turn_rings_due = null;
+        };
+        self.settleTurnCopy();
     }
 
     /// Puts `slot` back to the copy `handle`. Returns the number of tokens before it. After an error
     /// the slot must be reset.
     pub fn restoreTurn(self: *MetalExecutor, slot: u32, handle: u64) ExecutorError!u32 {
         if (slot >= self.slot_states.len) return error.InvalidSlot;
+        self.settleTurnCopy();
         const turn = if (self.turn) |*t| t else return error.InvalidSlot;
         if (handle == 0 or turn.state.handle != handle) return error.InvalidSlot;
         try turn.state.restore(&self.slot_states[slot], self.dflash2Slot(slot));
@@ -2023,6 +2136,8 @@ pub const MetalExecutor = struct {
 
     /// Frees the copy. Returns its bytes.
     pub fn trimTurnState(self: *MetalExecutor) u64 {
+        self.settleTurnCopy();
+        self.turn_rings_due = null;
         const turn = if (self.turn) |*t| t else return 0;
         const bytes = turn.arena.capacity();
         turn.deinit(self.allocator);
@@ -2063,6 +2178,11 @@ pub const MetalExecutor = struct {
         const sl = &self.slot_states[slot];
         sl.dflash2_tap_enabled = true;
         if (!force and !sl.dirty and sl.kv_pos == 0) return;
+        // The copy for the next turn may still read this slot.
+        self.settleTurnCopy();
+        if (self.turn_rings_due) |due| if (due.slot == slot) {
+            self.turn_rings_due = null;
+        };
         for (sl.gdn_states) |st| {
             if (st.raw.dtype == .bfloat16) {
                 @memset(st.raw.hostSlice(u16).?, 0);
@@ -2243,8 +2363,12 @@ pub const MetalExecutor = struct {
         slot: u32,
     ) ExecutorError!?PreparedPendingDFlash2Append {
         if (self.dflash2 == null or slot >= self.dflash2_slots.len) return null;
+        return self.prepareDFlash2Append(&self.dflash2_slots[slot]);
+    }
+
+    /// Same, for the pending rows of `ds`, which can be a part of those of the slot.
+    fn prepareDFlash2Append(self: *MetalExecutor, ds: *const drafter_dflash2.DFlash2SlotState) ExecutorError!?PreparedPendingDFlash2Append {
         const dw = &self.dflash2.?;
-        const ds = &self.dflash2_slots[slot];
         if (ds.pending_append_rows == 0) return null;
 
         var ds_before = ds.*;
@@ -2276,6 +2400,7 @@ pub const MetalExecutor = struct {
 
     fn flushPendingDFlash2AppendSync(self: *MetalExecutor, slot: u32) ExecutorError!void {
         if (self.dflash2 == null or slot >= self.dflash2_slots.len) return;
+        try self.finishTurnRings(slot);
         const ds = &self.dflash2_slots[slot];
         if (ds.pending_append_rows == 0) return;
 
@@ -2353,7 +2478,7 @@ pub const MetalExecutor = struct {
                 try self.flushPendingDFlash2AppendSync(slot);
             }
             const win = dw.config.sliding_window;
-            const avail_rows: u32 = win -| tap_policy.tap_row_offset;
+            const avail_rows: u32 = ds.tapRows() -| tap_policy.tap_row_offset;
             const max_rows: u32 = @min(tap_policy.max_rows_override orelse win, avail_rows);
             if (max_rows > 0) {
                 const row_off_b: usize = @as(usize, tap_policy.tap_row_offset) * @as(usize, dw.config.hidden_size) * 2;
@@ -2469,6 +2594,32 @@ pub const MetalExecutor = struct {
         self.slot_states[slot].dirty = true;
 
         const df2_win = self.dflash2SlidingWindow();
+        // The rows of this step go after those that wait for the copy of the turn.
+        const ds_pending: u32 = if (slot < self.dflash2_slots.len) self.dflash2_slots[slot].pending_append_rows else 0;
+        const ds_room: u32 = if (slot < self.dflash2_slots.len) self.dflash2_slots[slot].tapRows() -| ds_pending else 0;
+        const at_cut: DFlash2TapPolicy = if (self.turn_cut_defers and df2_win > 0)
+            .{ .defer_append = true, .max_rows_override = df2_win }
+        else
+            .{};
+
+        // With prompt reuse, the prompt already ended one step before these few tokens. One step for them, and
+        // not two, so that a first turn has as many steps as without reuse.
+        const one_tail = regime == .prefill and emit_logits and self.turn_arena_bytes > 0 and
+            self.slot_states[slot].kv_pos > 0 and tokens.len > 1 and tokens.len <= @min(TURN_TAIL_MAX, self.prefill_chunk);
+        if (one_tail) {
+            const n: u32 = @intCast(tokens.len);
+            const policy: DFlash2TapPolicy = if (df2_win > 0 and ds_room >= n)
+                .{ .defer_append = true, .max_rows_override = @min(n, df2_win), .tap_row_offset = ds_pending }
+            else
+                .{};
+            const kv0 = self.slot_states[slot].kv_pos;
+            const rt0 = self.last_runtime_compile_count;
+            const rcpt = try self.executeForwardAndUpdateDFlash2(slot, tokens, .prefill, true, ple_ngram, telemetry, policy);
+            self.last_receipt = rcpt;
+            self.logStepTiming("prefill_tail", tokens.len, kv0, true, rcpt, rt0);
+            return rcpt;
+        }
+
         const split = planPrefillSplit(regime, emit_logits, tokens.len);
         if (split.tail_decode_one) {
             // Phase 1A: prefill prefix tokens[0 .. tokens.len - 1] in chunks of self.prefill_chunk.
@@ -2508,13 +2659,13 @@ pub const MetalExecutor = struct {
                 pos = end;
             }
             // Phase 1B: forward final prompt token alone (`m = 1`, `.decode_batch`, `emit_logits = true`).
-            const ds_pending: u32 = if (slot < self.dflash2_slots.len) self.dflash2_slots[slot].pending_append_rows else 0;
-            const tail_policy: DFlash2TapPolicy = if (df2_win > 0 and ds_pending < df2_win)
+            const ds_tail: u32 = if (slot < self.dflash2_slots.len) self.dflash2_slots[slot].pending_append_rows else 0;
+            const tail_policy: DFlash2TapPolicy = if (df2_win > 0 and ds_tail < self.dflash2_slots[slot].tapRows())
                 .{
                     .allow_tap = true,
                     .defer_append = true,
                     .max_rows_override = 1,
-                    .tap_row_offset = ds_pending,
+                    .tap_row_offset = ds_tail,
                 }
             else
                 .{};
@@ -2543,6 +2694,8 @@ pub const MetalExecutor = struct {
                 const rem_after_chunk: usize = tokens.len - end;
                 const tap_policy: DFlash2TapPolicy = if (df2_win > 0 and rem_after_chunk >= df2_win)
                     .{ .allow_tap = false }
+                else if (end == tokens.len)
+                    at_cut
                 else
                     .{};
                 const kv0 = self.slot_states[slot].kv_pos;
@@ -2572,7 +2725,7 @@ pub const MetalExecutor = struct {
             emit_logits,
             ple_ngram,
             telemetry,
-            .{},
+            at_cut,
         );
         self.last_receipt = rcpt;
         self.logStepTiming(@tagName(regime), tokens.len, kv0, emit_logits, rcpt, rt0);
@@ -2992,6 +3145,7 @@ pub const MetalExecutor = struct {
         const kv0 = sl.kv_pos;
         const rt0 = self.last_runtime_compile_count;
 
+        if (drafter_kind == .dflash2) try self.finishTurnRings(slot);
         try self.scratch_arena.reset();
 
         // 1. Stage tiny non-overlaid host buffers at offset 0 of `scratch_arena` BEFORE `beginCommandBuffer`.
@@ -3327,6 +3481,7 @@ pub const MetalExecutor = struct {
         const kv0 = sl.kv_pos;
         const rt0 = self.last_runtime_compile_count;
 
+        try self.finishTurnRings(slot);
         try self.scratch_arena.reset();
         const pending_opt = try self.preparePendingDFlash2Append(slot);
         const ds_eff = if (pending_opt) |pp| pp.ds_after else ds.*;

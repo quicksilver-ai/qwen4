@@ -33,14 +33,21 @@ const Answer = struct {
     cached: u32 = 0,
     tokens: [MAX_TOKENS]u32 = @splat(0),
     len: usize = 0,
-    /// Cancels the request after the prefill, when the copy is made.
+    /// Cancels the request after the prefill, when the copy is made, or at its third token.
     cancel_on: ?*Model = null,
+    cancel_at: Cancel = .no,
+
+    const Cancel = enum { no, after_prefill, in_decode };
 
     fn onEvent(ctx: *anyopaque, id: u64, ev: *const abi.Event) callconv(.c) abi.Action {
         const self: *Answer = @ptrCast(@alignCast(ctx));
-        if (self.cancel_on) |model| if (ev.kind == .prefilled) {
-            model.engine.cancel.?(model.handle, id);
-            return .stop;
+        if (self.cancel_on) |model| switch (self.cancel_at) {
+            .no => {},
+            .after_prefill => if (ev.kind == .prefilled) {
+                model.engine.cancel.?(model.handle, id);
+                return .stop;
+            },
+            .in_decode => if (ev.kind == .tokens and self.len >= 2) model.engine.cancel.?(model.handle, id),
         };
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
@@ -77,11 +84,11 @@ const Model = struct {
         return answer;
     }
 
-    const RunOptions = struct { no_drafts: bool = false, cancel: bool = false };
+    const RunOptions = struct { no_drafts: bool = false, cancel: Answer.Cancel = .no };
 
     fn run(self: *Model, prompt: []const u32, cache: qwen4.vtable.CacheHint, options: RunOptions) !Answer {
         const io = std.Io.Threaded.global_single_threaded.io();
-        var answer: Answer = .{ .cancel_on = if (options.cancel) self else null };
+        var answer: Answer = .{ .cancel_on = self, .cancel_at = options.cancel };
         const id = self.next_id;
         self.next_id += 1;
         const verdict = self.engine.submit.?(self.handle, id, &.{
@@ -320,6 +327,20 @@ fn copiedBuffers(a: std.mem.Allocator, sl: *const exec.SlotGpuState, ds: *const 
     return out.items;
 }
 
+/// The whole copy, as `captureTurn` makes it, but it waits for the GPU.
+fn captureNow(ctx: *qs.Context, turn: *TurnState, handle: u64, sl: *const exec.SlotGpuState, ds: *const drafter_dflash2.DFlash2SlotState) !void {
+    try turn.begin(sl, ds);
+    var cb = try ctx.beginCommandBuffer(false);
+    errdefer cb.release();
+    var enc = try cb.beginComputeConcurrent();
+    errdefer enc.end();
+    try turn.encodeGdn(ctx.dev, &ctx.pipelines, &enc, sl);
+    if (turn.df2 != null) try turn.encodeRings(ctx.dev, &ctx.pipelines, &enc, ds);
+    enc.end();
+    _ = try cb.commitAndWait();
+    turn.handle = handle;
+}
+
 test "#80: the copy holds every buffer and length of a slot" {
     var ctx = qs.Context.init(testing.allocator) catch |err| switch (err) {
         error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
@@ -378,6 +399,7 @@ test "#80: the copy holds every buffer and length of a slot" {
     sl.kv_pos = 23;
     @memcpy(sl.qsa_k_tail_lens, &[_]u32{ 3, 3 });
     @memcpy(sl.qsa_nb_cached, &[_]u32{ 5, 5 });
+    @memcpy(sl.qsa_k_pool_q_len, &[_]u32{ 5, 2 });
     sl.ple_conv_valid = true;
     sl.ple_prev_valid = true;
     sl.ple_prev_toks = .{ 1, 2, 3, 4, 5, 6, 7, 8 };
@@ -398,7 +420,7 @@ test "#80: the copy holds every buffer and length of a slot" {
         fillRandom(r, t);
         w.* = try a.dupe(u8, t.hostSlice(u8).?);
     }
-    try turn.capture(9, sl, ds);
+    try captureNow(&ctx, &turn, 9, sl, ds);
     try testing.expectEqual(@as(u64, 9), turn.handle);
 
     // The rest of the turn changes everything.
@@ -415,8 +437,7 @@ test "#80: the copy holds every buffer and length of a slot" {
     sl.kv_pos = 40;
     @memset(sl.qsa_k_tail_lens, 0);
     @memset(sl.qsa_nb_cached, 10);
-    // Layer 0 has INT8 keys past the cut, layer 1 has fewer than the cut.
-    @memcpy(sl.qsa_k_pool_q_len, &[_]u32{ 10, 2 });
+    @memset(sl.qsa_k_pool_q_len, 10);
     sl.ple_conv_valid = false;
     sl.ple_prev_valid = false;
     sl.ple_prev_toks = @splat(0);
@@ -440,7 +461,7 @@ test "#80: the copy holds every buffer and length of a slot" {
     // Drafters that have not seen all tokens are not copied, and start empty after `restore`.
     ms.last_pos = 21;
     ds.ctx_len = 15;
-    try turn.capture(10, sl, ds);
+    try captureNow(&ctx, &turn, 10, sl, ds);
     try turn.restore(sl, ds);
     try testing.expect(!ms.has_last_stream);
     try testing.expectEqual(@as(u32, 0), ds.ctx_len);
@@ -581,6 +602,23 @@ test "#80: two slots, a turn that fails, and prompt_reuse false" {
             try testing.expectEqualSlices(u8, want, try on.prefill(a, fresh, talk.turn2));
             on.end(newer, false);
             on.end(fresh, false);
+
+            // A kept slot is reset when its turn ends, so that the next first token does not wait for it.
+            const last = try on.begin(talk.turn1, hint);
+            _ = try on.prefill(a, last, talk.turn1);
+            const last_state = &qwen4.vtable.executorForTest(on.handle).slot_states[@intCast(last.slot)];
+            try testing.expect(last_state.dirty);
+            // `trim` frees nothing while a turn runs, then the kept copy, once.
+            const trim = on.vt.trim.?;
+            try testing.expectEqual(@as(u64, 0), trim(on.handle, 0));
+            on.end(last, true);
+            try testing.expect(!last_state.dirty and last_state.kv_pos == 0);
+            try testing.expect(trim(on.handle, 0) > H * @sizeOf(u32));
+            try testing.expectEqual(@as(u64, 0), trim(on.handle, 0));
+            const missed = try on.begin(talk.turn2, hint);
+            try testing.expectEqual(@as(u32, 0), missed.cached);
+            try testing.expectEqualSlices(u8, want, try on.prefill(a, missed, talk.turn2));
+            on.end(missed, false);
         }
 
         const off_options = if (pack == .oq4e) "{\"route\":\"oq4e\",\"prompt_reuse\":false}" else "{\"route\":\"hint8\",\"draft_model\":\"\",\"prompt_reuse\":false}";
@@ -598,6 +636,78 @@ test "#80: two slots, a turn that fails, and prompt_reuse false" {
     }
 }
 
+/// The bytes of the DFlash2 rings, then head, length and first position.
+fn ringBytes(a: std.mem.Allocator, k: []const qs.Tensor, v: []const qs.Tensor, cursor: [3]u32) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for ([_][]const qs.Tensor{ k, v }) |rings| {
+        for (rings) |t| try out.appendSlice(a, t.hostSlice(u8).?);
+    }
+    try out.appendSlice(a, std.mem.asBytes(&cursor));
+    return out.items;
+}
+
+test "#80: the DFlash2 rings are the same, copied after the first token or at once, resumed or cold" {
+    // A wrong ring gives bad drafts, not wrong tokens, so the other tests cannot see it.
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var probe = qs.Context.init(testing.allocator) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    const has_nax = probe.dev.vt.kind == .metal and probe.dev.info.supportsNax();
+    probe.deinit();
+    if (!has_nax) return error.SkipZigTest;
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const config = try Pack.write(.hint8_dflash2, a, io, tmp.dir);
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    // One step for the whole history, as with a real pack.
+    var on = try Slots.open(a, model_dir, config, "{\"route\":\"hint8\",\"draft_model\":\"drafter\",\"prefill_chunk\":4096}", 1);
+    defer on.vt.close.?(on.handle);
+    const ex = qwen4.vtable.executorForTest(on.handle);
+    const ds = &ex.dflash2_slots[0];
+
+    const H = 2500;
+    const cold: qwen4.vtable.CacheHint = .{ .cold = true, .history_len = H };
+    const short = try Conversation.init(a, H, 3);
+    const long = try Conversation.init(a, H, exec.TURN_TAIL_MAX + 1);
+    // Every row of the rings is in use.
+    try testing.expect(ds.ring_cap <= H);
+
+    var copies: [2][]const u8 = undefined;
+    for ([_][]const u32{ short.turn1, long.turn2 }, &copies, 0..) |prompt, *copy, i| {
+        const turn = try on.begin(prompt, cold);
+        _ = try on.prefill(a, turn, prompt);
+        try testing.expectEqual(i == 0, ex.turn_rings_due != null);
+        on.end(turn, true);
+        const state = &ex.turn.?.state;
+        const c = state.df2.?;
+        copy.* = try ringBytes(a, state.df2_k, state.df2_v, .{ c.head, c.ctx_len, c.base_pos });
+        try testing.expectEqual(@as(u32, H), c.base_pos + c.ctx_len);
+    }
+    try testing.expectEqualSlices(u8, copies[1], copies[0]);
+
+    // The rings of the slot in the first drafting round of turn 2.
+    var live: [2][]const u8 = undefined;
+    for ([_]qwen4.vtable.CacheHint{ .{ .history_len = H }, cold }, &live, 0..) |hint, *rings, i| {
+        const turn = try on.begin(short.turn2, hint);
+        try testing.expectEqual(@as(u32, if (i == 0) H else 0), turn.cached);
+        _ = try on.prefill(a, turn, short.turn2);
+        var drafts: [7]u32 = undefined;
+        var checked: [8]u32 = undefined;
+        var n: u32 = 0;
+        try testing.expect(qwen4.vtable.runGreedySpeculativeRound(on.handle, @intCast(turn.slot), 5, 4, &drafts, &checked, &n).isOk());
+        try testing.expect(n > 0 and ds.pending_append_rows == 0);
+        try testing.expectEqual(@as(u32, @intCast(short.turn2.len)), ds.absLen());
+        rings.* = try ringBytes(a, ds.k_rings, ds.v_rings, .{ ds.head, ds.ctx_len, ds.base_pos });
+        on.end(turn, false);
+    }
+    try testing.expectEqualSlices(u8, live[1], live[0]);
+}
+
 test "#80: a cancelled turn and a trim leave nothing to reuse, and the next turn is right" {
     try withModel(struct {
         fn run(a: std.mem.Allocator, model: *Model) !void {
@@ -607,14 +717,17 @@ test "#80: a cancelled turn and a trim leave nothing to reuse, and the next turn
             const cold = try model.ask(talk.turn2, .{ .cold = true, .history_len = H });
             const trim = model.engine.trim.?;
 
-            // Cancelled after its copy, and after it took a kept one.
-            for ([_]bool{ false, true }) |after_hit| {
-                if (after_hit) _ = try model.ask(talk.turn1, .{ .cold = true, .history_len = H });
-                const cancelled = try model.run(talk.turn2, if (after_hit) hint else .{ .cold = true, .history_len = H }, .{ .cancel = true });
-                try testing.expectEqual(abi.Reason.cancelled, cancelled.reason);
-                const next = try model.ask(talk.turn2, hint);
-                try testing.expectEqual(@as(u32, 0), next.cached);
-                try testing.expectEqualSlices(u32, &cold.tokens, &next.tokens);
+            // Cancelled after its copy, and after it took a kept one; before its first token, and in its answer.
+            for ([_]Answer.Cancel{ .after_prefill, .in_decode }) |when| {
+                for ([_]bool{ false, true }) |after_hit| {
+                    if (after_hit) _ = try model.ask(talk.turn1, .{ .cold = true, .history_len = H });
+                    const cancelled = try model.run(talk.turn2, if (after_hit) hint else .{ .cold = true, .history_len = H }, .{ .cancel = when });
+                    try testing.expectEqual(abi.Reason.cancelled, cancelled.reason);
+                    if (when == .in_decode) try testing.expect(cancelled.len >= 2 and cancelled.len < MAX_TOKENS);
+                    const next = try model.ask(talk.turn2, hint);
+                    try testing.expectEqual(@as(u32, 0), next.cached);
+                    try testing.expectEqualSlices(u32, &cold.tokens, &next.tokens);
+                }
             }
 
             // The last turn is kept. `trim` frees it once, and a later turn makes a new copy.

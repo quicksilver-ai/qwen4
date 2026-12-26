@@ -3,8 +3,10 @@
 //! history, the QSA keys that are not pooled yet, the PLE history, and the drafter.
 //!
 //! The KV caches and the pooled QSA keys are only appended to, so they stay in the slot, and the copy
-//! holds their lengths. `TurnSnapshot` decides when the copy may be used. Every GPU step waits for its
-//! end, so between two steps the CPU can copy the buffers.
+//! holds their lengths. `TurnSnapshot` decides when the copy may be used.
+//!
+//! A first turn must not get slower, so the first token does not wait for the copy. The CPU copies less
+//! than 1 MB (`begin`). The GPU copies the rest between two steps (`encodeGdn`, `encodeRings`).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -24,6 +26,7 @@ pub const TurnState = struct {
     qsa_tails: []qs.Tensor,
     qsa_tail_lens: []u32,
     qsa_nb: []u32,
+    qsa_q_len: []u32,
     ple_conv: ?qs.Tensor,
     df2_k: []qs.Tensor,
     df2_v: []qs.Tensor,
@@ -67,6 +70,7 @@ pub const TurnState = struct {
             .qsa_tails = &.{},
             .qsa_tail_lens = &.{},
             .qsa_nb = &.{},
+            .qsa_q_len = &.{},
             .ple_conv = null,
             .df2_k = &.{},
             .df2_v = &.{},
@@ -79,6 +83,7 @@ pub const TurnState = struct {
         self.qsa_tails = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
         self.qsa_tail_lens = try allocator.alloc(u32, spec.full_attn_layers);
         self.qsa_nb = try allocator.alloc(u32, spec.full_attn_layers);
+        self.qsa_q_len = try allocator.alloc(u32, spec.full_attn_layers);
         self.df2_k = try allocator.alloc(qs.Tensor, df2_layers);
         self.df2_v = try allocator.alloc(qs.Tensor, df2_layers);
 
@@ -106,24 +111,20 @@ pub const TurnState = struct {
         allocator.free(self.qsa_tails);
         allocator.free(self.qsa_tail_lens);
         allocator.free(self.qsa_nb);
+        allocator.free(self.qsa_q_len);
         allocator.free(self.df2_k);
         allocator.free(self.df2_v);
         self.* = undefined;
     }
 
-    /// Copies the state of a slot. `df2` is the DFlash2 state of the same slot.
-    pub fn capture(self: *TurnState, handle: u64, sl: *const SlotGpuState, df2: ?*const DFlash2SlotState) error{InvalidShape}!void {
-        // Until the end, the copy is a mix of two turns.
+    /// Copies the small parts and all lengths. `df2` is the DFlash2 state of the same slot. The caller
+    /// then has the GPU copy the rest, and sets `handle`: until then the copy is a mix of two turns.
+    pub fn begin(self: *TurnState, sl: *const SlotGpuState, df2: ?*const DFlash2SlotState) error{InvalidShape}!void {
         self.handle = 0;
-        for (self.gdn, self.gdn_conv, 0..) |state, conv, gi| {
-            const alt = sl.gdnBufIdx(gi) == 1;
-            if (alt and (sl.gdn_states_alt == null or sl.gdn_conv_states_alt == null)) return error.InvalidShape;
-            try copy(state, if (alt) sl.gdn_states_alt.?[gi].raw else sl.gdn_states[gi].raw);
-            try copy(conv, if (alt) sl.gdn_conv_states_alt.?[gi] else sl.gdn_conv_states[gi]);
-        }
         for (self.qsa_tails, sl.qsa_k_raw_tails) |dst, src| try copy(dst, src);
         @memcpy(self.qsa_tail_lens, sl.qsa_k_tail_lens);
         @memcpy(self.qsa_nb, sl.qsa_nb_cached);
+        @memcpy(self.qsa_q_len, sl.qsa_k_pool_q_len);
         if (self.ple_conv) |dst| try copy(dst, sl.ple_conv_state orelse return error.InvalidShape);
         self.ple_conv_valid = sl.ple_conv_valid;
         self.ple_prev_toks = sl.ple_prev_toks;
@@ -131,11 +132,7 @@ pub const TurnState = struct {
         self.kv_pos = sl.kv_pos;
 
         self.df2 = null;
-        if (df2) |ds| if (self.df2_k.len > 0 and ds.pending_append_rows == 0 and ds.ctx_len > 0 and ds.absLen() == sl.kv_pos) {
-            for (self.df2_k, ds.k_rings) |dst, src| try copy(dst, src);
-            for (self.df2_v, ds.v_rings) |dst, src| try copy(dst, src);
-            self.df2 = .{ .head = ds.head, .ctx_len = ds.ctx_len, .base_pos = ds.base_pos };
-        };
+        if (df2) |ds| if (self.df2_k.len > 0 and ds.pending_append_rows == 0 and ds.absLen() == sl.kv_pos) self.setRings(ds);
         self.mtp = null;
         if (sl.mtp) |ms| if (self.mtp_last_stream != null and ms.has_last_stream and ms.last_pos + 1 == sl.kv_pos) {
             try copy(self.mtp_last_stream.?, ms.last_stream);
@@ -148,7 +145,27 @@ pub const TurnState = struct {
                 .last_pos = ms.last_pos,
             };
         };
-        self.handle = handle;
+    }
+
+    /// Copies the GDN state and its conv history. The next step may write to the slot's buffers, so this
+    /// must be submitted before it.
+    pub fn encodeGdn(self: *const TurnState, dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, sl: *const SlotGpuState) qs.Error!void {
+        for (self.gdn, self.gdn_conv, 0..) |state, conv, gi| {
+            const alt = sl.gdnBufIdx(gi) == 1;
+            if (alt and (sl.gdn_states_alt == null or sl.gdn_conv_states_alt == null)) return error.InvalidShape;
+            try qs.ops.copyStrided(dev, cache, enc, if (alt) sl.gdn_states_alt.?[gi].raw else sl.gdn_states[gi].raw, state);
+            try qs.ops.copyStrided(dev, cache, enc, if (alt) sl.gdn_conv_states_alt.?[gi] else sl.gdn_conv_states[gi], conv);
+        }
+    }
+
+    /// Copies the DFlash2 rings. `setRings` says which rows of them are valid.
+    pub fn encodeRings(self: *const TurnState, dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, df2: *const DFlash2SlotState) qs.Error!void {
+        for (self.df2_k, df2.k_rings) |dst, src| try qs.ops.copyStrided(dev, cache, enc, src, dst);
+        for (self.df2_v, df2.v_rings) |dst, src| try qs.ops.copyStrided(dev, cache, enc, src, dst);
+    }
+
+    pub fn setRings(self: *TurnState, df2: *const DFlash2SlotState) void {
+        self.df2 = if (df2.ctx_len > 0) .{ .head = df2.head, .ctx_len = df2.ctx_len, .base_pos = df2.base_pos } else null;
     }
 
     /// Puts the slot back to the state of the copy. The slot must still have the KV cache of that turn.
@@ -161,10 +178,7 @@ pub const TurnState = struct {
         }
         sl.gdn_buf_idx = @splat(0);
         for (sl.qsa_k_raw_tails, self.qsa_tails) |dst, src| try copy(dst, src);
-        @memcpy(sl.qsa_k_tail_lens, self.qsa_tail_lens);
-        @memcpy(sl.qsa_nb_cached, self.qsa_nb);
-        // The INT8 copy of the pooled keys also stays in the slot. Blocks after the cut are of the old turn.
-        for (sl.qsa_k_pool_q_len, self.qsa_nb) |*done, nb| done.* = @min(done.*, nb);
+        sl.applyQsaCursors(.{ .nb_cached = self.qsa_nb, .tail_lens = self.qsa_tail_lens, .pool_q_len = self.qsa_q_len });
         if (self.ple_conv) |src| try copy(sl.ple_conv_state orelse return error.InvalidShape, src);
         sl.ple_conv_valid = self.ple_conv_valid;
         sl.ple_prev_toks = self.ple_prev_toks;
