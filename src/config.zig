@@ -276,7 +276,7 @@ pub const Config = struct {
     }
 
     /// Refuses values that later code would divide by, convert or multiply without a check.
-    fn validate(self: *const Config) error{InvalidGeometry}!void {
+    pub fn validate(self: *const Config) error{InvalidGeometry}!void {
         // The executors have tables of this fixed length: one kind for the full-attention layers, counted
         // here, and one for the GDN layers, which `routes/types.zig` counts (`MAX_GDN_LAYERS`).
         const table_len = self.layer_is_global.len;

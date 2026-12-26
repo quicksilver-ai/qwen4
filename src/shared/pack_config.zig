@@ -263,10 +263,7 @@ pub fn loadPackConfig(
 ) LoadError!LoadedPackConfig {
     // Path 1: Empty `model_dir` -> synthetic host `Open.config_json` only.
     if (model_dir.len == 0) {
-        const cfg = config.parseConfigJson(allocator, host_config_json) catch |err| {
-            diag.setRefusalFmt("host config_json parse failed: {s}", .{@errorName(err)});
-            return err;
-        };
+        const cfg = try config.parseConfigJson(allocator, host_config_json);
         const ple_ng = try buildSafetensorsPleNgram(cfg);
         return .{
             .cfg = cfg,
@@ -277,12 +274,25 @@ pub fn loadPackConfig(
         };
     }
 
-    var pack = pack_fs.ModelPack.open(allocator, model_dir) catch |err| return switch (err) {
+    var pack = pack_fs.ModelPack.open(allocator, model_dir) catch |err| switch (err) {
         error.NotFound => {
+            // Synthetic host-JSON probe/plan calls (e.g. `cProbe("/tmp/m", cfg_json)`) pass a
+            // non-existent `model_dir` alongside `Open.config_json`; there can be no GGUF shards.
+            if (std.mem.trim(u8, host_config_json, " \t\r\n").len > 0) {
+                const cfg = try config.parseConfigJson(allocator, host_config_json);
+                const ple_ng = try buildSafetensorsPleNgram(cfg);
+                return .{
+                    .cfg = cfg,
+                    .ple_ngram = ple_ng,
+                    .source = .host_config_json,
+                    .raw_config_json = @constCast(host_config_json),
+                    .owns_raw_config_json = false,
+                };
+            }
             diag.setRefusalFmt("model_dir not found: '{s}'", .{model_dir});
             return error.ConfigFileNotFound;
         },
-        error.OutOfMemory => error.OutOfMemory,
+        error.OutOfMemory => return error.OutOfMemory,
         else => {
             diag.setRefusalFmt("model_dir unreadable: '{s}' ({s})", .{ model_dir, @errorName(err) });
             return error.ConfigReadFailed;
@@ -336,16 +346,10 @@ pub fn loadPackConfig(
     };
     errdefer allocator.free(cfg_bytes);
 
-    var cfg = config.parseConfigJson(allocator, cfg_bytes) catch |err| {
-        diag.setRefusalFmt("config.json parse failed: {s}", .{@errorName(err)});
-        return err;
-    };
+    var cfg = try config.parseConfigJson(allocator, cfg_bytes);
     if (try readOptionalPackFile(allocator, &pack, "generation_config.json", 256 * 1024)) |gen_bytes| {
         defer allocator.free(gen_bytes);
-        config.mergeGenerationConfigJson(allocator, &cfg, gen_bytes) catch |err| {
-            diag.setRefusalFmt("generation_config.json parse failed: {s}", .{@errorName(err)});
-            return err;
-        };
+        try config.mergeGenerationConfigJson(allocator, &cfg, gen_bytes);
     }
     const ple_ng = try buildSafetensorsPleNgram(cfg);
     return .{
@@ -436,7 +440,7 @@ fn readShardKv(allocator: Allocator, pack: *const pack_fs.ModelPack, name: []con
         if (gf_res) |gf| {
             return .{ .shard_name = name, .kv_buf = buf, .gf = gf };
         } else |err| switch (err) {
-            error.TruncatedFile, error.UnexpectedEof => {
+            error.TruncatedFile => {
                 allocator.free(buf);
                 if (read_len >= shard.size()) {
                     diag.setRefusalFmt("{s}: truncated GGUF KV section", .{name});
@@ -1505,6 +1509,13 @@ fn buildBaselineQwen4Gguf(allocator: Allocator, skip_key: ?[]const u8) ![]u8 {
     return b.finish(allocator);
 }
 
+fn writeSparseGguf(dir: std.Io.Dir, sub_path: []const u8, bytes: []const u8) !void {
+    try dir.writeFile(std.testing.io, .{ .sub_path = sub_path, .data = bytes });
+    var file = try dir.openFile(std.testing.io, sub_path, .{ .mode = .read_write });
+    defer file.close(std.testing.io);
+    try file.setLength(std.testing.io, @max(@as(u64, bytes.len), 512 * 1024 * 1024));
+}
+
 test "pack_config (#111): GGUF ignores broken config.json/host text, warns on every removed optional key with identical Config, and separates stop IDs from ple.eos" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1515,7 +1526,7 @@ test "pack_config (#111): GGUF ignores broken config.json/host text, warns on ev
     // 1. Complete GGUF + deliberately broken config.json + conflicting host Open.config_json -> reads GGUF only.
     const full_bytes = try buildBaselineQwen4Gguf(a, null);
     defer a.free(full_bytes);
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model.gguf", .data = full_bytes });
+    try writeSparseGguf(tmp.dir, "model.gguf", full_bytes);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = "{ BROKEN JSON" });
 
     var base_diag: PackConfigDiag = .{ .emit_logs = false };
@@ -1564,7 +1575,7 @@ test "pack_config (#111): GGUF ignores broken config.json/host text, warns on ev
     for (optional_keys) |k| {
         const bytes = try buildBaselineQwen4Gguf(a, k);
         defer a.free(bytes);
-        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model.gguf", .data = bytes });
+        try writeSparseGguf(tmp.dir, "model.gguf", bytes);
         var d: PackConfigDiag = .{ .emit_logs = false };
         var loaded = try loadPackConfig(a, dir_path, "", &d);
         defer loaded.deinit(a);
@@ -1601,7 +1612,7 @@ test "pack_config (#111): wrong numeric type exact conversion vs non-exact fallb
         try b.addTensor("token_embd.weight", &.{ 2048, 4 }, 2);
         const bytes = try b.finish(a);
         defer a.free(bytes);
-        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model.gguf", .data = bytes });
+        try writeSparseGguf(tmp.dir, "model.gguf", bytes);
 
         var d: PackConfigDiag = .{ .emit_logs = false };
         var loaded = try loadPackConfig(a, dir_path, "", &d);
@@ -1616,7 +1627,7 @@ test "pack_config (#111): wrong numeric type exact conversion vs non-exact fallb
     {
         const bytes = try buildBaselineQwen4Gguf(a, "qwen4exp.block_count");
         defer a.free(bytes);
-        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model.gguf", .data = bytes });
+        try writeSparseGguf(tmp.dir, "model.gguf", bytes);
         var d: PackConfigDiag = .{ .emit_logs = false };
         try std.testing.expectError(error.MissingRequiredMetadata, loadPackConfig(a, dir_path, "", &d));
         try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "block_count") != null);
@@ -1626,7 +1637,7 @@ test "pack_config (#111): wrong numeric type exact conversion vs non-exact fallb
     {
         const bytes = try buildBaselineQwen4Gguf(a, "qwen4exp.ple.layer_multipliers");
         defer a.free(bytes);
-        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model.gguf", .data = bytes });
+        try writeSparseGguf(tmp.dir, "model.gguf", bytes);
         var d: PackConfigDiag = .{ .emit_logs = false };
         try std.testing.expectError(error.MissingRequiredMetadata, loadPackConfig(a, dir_path, "", &d));
         try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "layer_multipliers") != null);
@@ -1642,7 +1653,7 @@ test "pack_config (#111): wrong numeric type exact conversion vs non-exact fallb
         try b.addTensor("token_embd.weight", &.{ 2048, 4 }, 2);
         const bytes = try b.finish(a);
         defer a.free(bytes);
-        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model.gguf", .data = bytes });
+        try writeSparseGguf(tmp.dir, "model.gguf", bytes);
         var d: PackConfigDiag = .{ .emit_logs = false };
         try std.testing.expectError(error.ContradictsTensorShape, loadPackConfig(a, dir_path, "", &d));
     }
@@ -1657,8 +1668,8 @@ test "pack_config (#111): wrong numeric type exact conversion vs non-exact fallb
         try b2.putF32("qwen4exp.rope.freq_base", 5_000_000.0);
         const sh2 = try b2.finish(a);
         defer a.free(sh2);
-        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model.gguf", .data = sh1 });
-        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model-2.gguf", .data = sh2 });
+        try writeSparseGguf(tmp.dir, "model.gguf", sh1);
+        try writeSparseGguf(tmp.dir, "model-2.gguf", sh2);
         var d: PackConfigDiag = .{ .emit_logs = false };
         try std.testing.expectError(error.ConflictingShardMetadata, loadPackConfig(a, dir_path, "", &d));
         try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "rope.freq_base") != null);

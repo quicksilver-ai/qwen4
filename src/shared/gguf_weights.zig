@@ -1300,7 +1300,7 @@ test "gguf_weights: E11 role-format gate accepts real Qwen4 layout and refuses u
 
     const removed_iq = idx.tensors.fetchRemove("blk.3.indexer.q_proj.weight").?;
     defer a.free(removed_iq.key);
-    try std.testing.expectError(error.MissingRequiredTensor, validateQwen4GgufIndex(&idx, cfg, null));
+    try std.testing.expectError(error.MissingRequiredTensor, validateQwen4GgufIndex(&idx, cfg_ple, test_nh));
 }
 
 test "gguf_weights: #69 indexGgufDir rejects truncated shard payload and computes exact alignedDeviceWeightBytes" {

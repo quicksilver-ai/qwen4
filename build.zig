@@ -70,12 +70,14 @@ pub fn build(b: *std.Build) void {
     const abi_wf = b.addWriteFiles();
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/engine_abi.zig"), "engine_abi.zig");
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/model_vtable.zig"), "model_vtable.zig");
+    _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/model_slot.zig"), "model_slot.zig");
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/logits_dump.zig"), "logits_dump.zig");
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/options_schema.zig"), "options_schema.zig");
     const abi_root = abi_wf.add(
         "abi_root.zig",
         \\pub const engine_abi = @import("engine_abi.zig");
         \\pub const model_vtable = @import("model_vtable.zig");
+        \\pub const ModelSlot = @import("model_slot.zig").ModelSlot;
         \\pub const logits_dump = @import("logits_dump.zig");
         \\pub const options_schema = @import("options_schema.zig");
         \\
