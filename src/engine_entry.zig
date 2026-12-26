@@ -10,6 +10,7 @@
 const std = @import("std");
 const qe_abi = @import("quickengine_abi");
 const engine_abi = qe_abi.engine_abi;
+const ModelSlot = qe_abi.ModelSlot;
 const lifecycle = @import("qslifecycle");
 const route_mod = @import("route.zig");
 const vtable_mod = @import("vtable.zig");
@@ -175,6 +176,9 @@ pub const ToolGateState = struct {
     }
 };
 
+/// Held from an open until the end of its close (quicksilver#1627).
+var g_model_slot: ModelSlot = .{};
+
 pub const Qwen4EngineRuntime = struct {
     allocator: std.mem.Allocator,
     model_handle: *anyopaque,
@@ -266,6 +270,17 @@ pub const Qwen4EngineRuntime = struct {
     }
 
     fn open(o: *const Open, out_info: *Info, out_verdict: *Verdict) ?*Qwen4EngineRuntime {
+        if (!g_model_slot.claim()) {
+            out_verdict.* = Verdict.refuse(.failed, ModelSlot.refusal);
+            return null;
+        }
+        return openInSlot(o, out_info, out_verdict) orelse {
+            g_model_slot.release();
+            return null;
+        };
+    }
+
+    fn openInSlot(o: *const Open, out_info: *Info, out_verdict: *Verdict) ?*Qwen4EngineRuntime {
         const alloc = std.heap.smp_allocator;
         const requested_conc = o.max_concurrent;
         var open_eff = o.*;
@@ -427,6 +442,7 @@ pub const Qwen4EngineRuntime = struct {
         self.sampler_scratch.deinit(self.allocator);
         self.queue.deinit(self.allocator);
         self.allocator.destroy(self);
+        g_model_slot.release();
     }
 
     fn close(self: *Qwen4EngineRuntime) void {

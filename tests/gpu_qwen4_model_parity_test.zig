@@ -12037,6 +12037,8 @@ test "qwen4 #34 GPU E2E: single-stream clamp + startup log, 16-queue busy cap, i
     try std.testing.expect(c_replay.stats.drafted > 0);
 
     // Fresh session reference on the same model must produce identical tokens bit-for-bit.
+    // A process runs one model at a time; the deferred close of `eh` is then a no-op.
+    eng.close.?(eh);
     var fresh_info: qwen4.engine_entry.Info = .{};
     var fresh_v: qwen4.engine_entry.Verdict = .{};
     const eh_fresh = eng.open.?(&open_req_1, &fresh_info, &fresh_v) orelse return error.TestUnexpectedResult;
