@@ -13521,3 +13521,266 @@ test "qwen4 #87 GPU E2E: Request.tool_gate forces opener at token 0 and after th
         c_th_spec.stats.drafted,
     });
 }
+
+test "qwen4 #127 GPU PLE gather > 32 GiB: host & device gathers read BF16 and Q4-G32 rows bit-exact on both sides of 32 GiB" {
+    var ctx = qwen4.gpu_device.openMetalContext(std.testing.allocator) catch return error.SkipZigTest;
+    defer ctx.deinit();
+
+    const GIB_32: u64 = 32 * 1024 * 1024 * 1024;
+    const HINT8_ROWS: u64 = 160_003_584; // real HINT8 128 x 1,250,028 rows
+    const HINT8_BYTES: u64 = HINT8_ROWS * 256; // 40,960,917,504 B = 38.15 GiB
+    const MIN_TEST_BYTES: u64 = GIB_32 + 16 * 1024 * 1024; // 32 GiB + 16 MiB
+
+    const max_buf = try ctx.dev.maxBufferBytes();
+    if (max_buf < MIN_TEST_BYTES) return error.SkipZigTest;
+    const table_bytes: u64 = if (max_buf >= HINT8_BYTES) HINT8_BYTES else MIN_TEST_BYTES;
+    const total_rows: u64 = table_bytes / 256;
+    const pages_i32 = try qwen4.metal_weights.pleWrapPagesForBytes(table_bytes);
+    try std.testing.expectEqual(@as(u64, @intCast(pages_i32)), try qwen4.routes.weights.validatePleTableWrap(table_bytes));
+    try std.testing.expect(table_bytes > GIB_32);
+
+    // Allocate the > 32 GiB PLE arena WITHOUT memset'ing the whole buffer: macOS demand-paged shared
+    // memory faults ONLY the handful of 16 KiB pages we write sentinel rows into (< 1 MiB physical RAM).
+    var ple_arena = ctx.createArena(@intCast(table_bytes)) catch |err| switch (err) {
+        error.OutOfMemory => return error.SkipZigTest,
+        else => return err,
+    };
+    defer ple_arena.deinit();
+    const ple_table = try ple_arena.allocTensor(&.{ pages_i32, 512 }, .uint64);
+    const table_u64 = ple_table.hostSlice(u64).?;
+    const table_raw = std.mem.sliceAsBytes(table_u64);
+    const table_u16: [*]u16 = @ptrCast(table_u64.ptr);
+    try std.testing.expectEqual(@as(usize, @intCast(table_bytes)), table_raw.len);
+
+    var small_arena = try ctx.createArena(4 * 1024 * 1024);
+    defer small_arena.deinit();
+
+    const DIM: u32 = 128;
+    const NGRAM_SZ: u32 = 3;
+    const HPN: u32 = 8;
+    const N_HEADS: u32 = 16;
+    const B: u32 = 2;
+    const W: u32 = 2;
+    const TOTAL_TOKS: u32 = B * W;
+    const EOS: u32 = 248044;
+
+    // 1. Real HINT8 NgramHash (when full 38.15 GiB fits) OR scaled 16-head NgramHash straddling 32 GiB:
+    //    heads 0..12 lie strictly < 32 GiB, head 13 straddles 32 GiB, heads 14..15 lie strictly > 32 GiB.
+    const nh = if (table_bytes >= HINT8_BYTES)
+        try qwen4.ple_hash.NgramHash.init(248320, NGRAM_SZ, HPN, 10_000_000, 512, 1234, 0, EOS)
+    else
+        try qwen4.ple_hash.NgramHash.init(248320, NGRAM_SZ, HPN, 8_390_000, 512, 1234, 0, EOS);
+    try std.testing.expect(nh.total_rows <= total_rows);
+    try qwen4.model_weights.requirePleHashInTable(&nh, ple_table.nbytes(), 256, null);
+
+    const toks_t = try small_arena.allocTensor(&.{ @as(i32, TOTAL_TOKS), @as(i32, NGRAM_SZ) }, .uint32);
+    const ids_t = try small_arena.allocTensor(&.{ @as(i32, B), @as(i32, W) }, .int32);
+    const prev_t = try small_arena.allocTensor(&.{ @as(i32, B), @as(i32, NGRAM_SZ - 1) }, .uint32);
+    const params_t = try small_arena.allocTensor(&.{81}, .int64);
+    const out_host_t = try small_arena.allocTensor(&.{ @as(i32, TOTAL_TOKS), @as(i32, N_HEADS), @as(i32, DIM) }, .bfloat16);
+    const out_dev_t = try small_arena.allocTensor(&.{ @as(i32, TOTAL_TOKS), @as(i32, N_HEADS), @as(i32, DIM) }, .bfloat16);
+
+    const ids_vals = [_]i32{ 101, 202, 303, 404 };
+    const prev_vals = [_]u32{ 11, 22, 33, EOS };
+    @memcpy(ids_t.hostSlice(i32).?, &ids_vals);
+    @memcpy(prev_t.hostSlice(u32).?, &prev_vals);
+
+    // Unpack host token windows matching PleDeviceIdsHashLoader exactly.
+    const toks_s = toks_t.hostSlice(u32).?;
+    for (0..B) |bi| {
+        for (0..W) |ti| {
+            const t_flat = bi * W + ti;
+            toks_s[t_flat * NGRAM_SZ + 0] = @intCast(ids_vals[t_flat]);
+            for (1..NGRAM_SZ) |pos| {
+                toks_s[t_flat * NGRAM_SZ + pos] = if (ti >= pos)
+                    @intCast(ids_vals[bi * W + ti - pos])
+                else
+                    prev_vals[bi * (NGRAM_SZ - 1) + (NGRAM_SZ - 1) + ti - pos];
+            }
+        }
+    }
+
+    const ps = params_t.hostSlice(i64).?;
+    @memset(ps, 0);
+    ps[0] = TOTAL_TOKS;
+    ps[1] = N_HEADS;
+    ps[2] = HPN;
+    ps[3] = NGRAM_SZ;
+    ps[4] = EOS;
+    ps[5] = DIM;
+    ps[6] = 256;
+    ps[7] = @intFromEnum(qwen4_model.dispatch.PleRowFormat.bf16);
+    for (0..NGRAM_SZ) |k| ps[8 + k] = nh.multipliers[k];
+    for (0..N_HEADS) |h| {
+        ps[16 + h] = nh.vocab[h];
+        ps[48 + h] = nh.offsets[h];
+    }
+    ps[80] = W;
+
+    // Write unique non-zero BF16 sentinel patterns ONLY to the exact 64 hashed rows (touching <= 64 pages).
+    var expected_rows: [TOTAL_TOKS * N_HEADS]i64 = undefined;
+    var below_32g: usize = 0;
+    var above_32g: usize = 0;
+    for (0..TOTAL_TOKS) |ti| {
+        nh.rowIdsFromWindow(toks_s[ti * NGRAM_SZ ..][0..NGRAM_SZ], expected_rows[ti * N_HEADS ..][0..N_HEADS]);
+        for (0..N_HEADS) |h| {
+            const row_id: u64 = @intCast(expected_rows[ti * N_HEADS + h]);
+            const byte_off: u64 = row_id * 256;
+            if (byte_off < GIB_32) below_32g += 1 else above_32g += 1;
+            const dst_row = table_u16[@intCast(row_id * DIM) ..][0..DIM];
+            for (0..DIM) |di| {
+                // Distinct finite non-zero BF16 bits keyed by (row_id, di).
+                const salt: u64 = (row_id *% 0x9E3779B97F4A7C15) ^ (@as(u64, di) *% 0xBF58476D1CE4E5B9);
+                const bits: u16 = 0x3C00 | @as(u16, @truncate(salt & 0x03FF));
+                dst_row[di] = bits;
+            }
+        }
+    }
+    try std.testing.expect(below_32g > 0 and above_32g > 0);
+
+    @memset(out_host_t.hostSlice(u16).?, 0xDEAD);
+    @memset(out_dev_t.hostSlice(u16).?, 0xBEEF);
+
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try qwen4_model.dispatch.encodePleGatherHost(ctx.dev, &ctx.pipelines, &enc, .{
+            .table = ple_table,
+            .toks = toks_t,
+            .params_i64 = params_t,
+            .out = out_host_t,
+        }, .{ .total_tokens = TOTAL_TOKS, .n_heads = N_HEADS, .dim = DIM, .ngram_sz = NGRAM_SZ, .format = .bf16 });
+        _ = try qwen4_model.dispatch.encodePleGatherDevice(ctx.dev, &ctx.pipelines, &enc, .{
+            .table = ple_table,
+            .ids_2d = ids_t,
+            .prev_hist = prev_t,
+            .params_i64 = params_t,
+            .out = out_dev_t,
+        }, .{ .total_tokens = TOTAL_TOKS, .n_heads = N_HEADS, .dim = DIM, .ngram_sz = NGRAM_SZ, .w_len = W, .format = .bf16 });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    const host_s = out_host_t.hostSlice(u16).?;
+    const dev_s = out_dev_t.hostSlice(u16).?;
+    for (0..TOTAL_TOKS) |ti| {
+        for (0..N_HEADS) |h| {
+            const row_id: u64 = @intCast(expected_rows[ti * N_HEADS + h]);
+            const exp_row = table_u16[@intCast(row_id * DIM) ..][0..DIM];
+            const out_off = (ti * N_HEADS + h) * DIM;
+            try std.testing.expectEqualSlices(u16, exp_row, host_s[out_off .. out_off + DIM]);
+            try std.testing.expectEqualSlices(u16, exp_row, dev_s[out_off .. out_off + DIM]);
+        }
+    }
+
+    // 2. Exact 32 GiB boundary probe: row right below 32 GiB (32 GiB - 256 B), right at 32 GiB, and the
+    //    very last row of the table (HINT8 row 160,003,583 at 38.15 GiB - 256 B) via BF16 host gather.
+    const row_lo: u64 = 1;
+    const row_pre32: u64 = (GIB_32 / 256) - 1; // byte offset 32 GiB - 256
+    const row_at32: u64 = GIB_32 / 256; // byte offset 32 GiB
+    const row_last: u64 = total_rows - 1; // byte offset 38.15 GiB - 256
+    const probe_rows = [_]u64{ row_lo, row_pre32, row_at32, row_last };
+
+    const p_toks = try small_arena.allocTensor(&.{ 1, 2 }, .uint32);
+    p_toks.hostSlice(u32).?[0] = 7;
+    p_toks.hostSlice(u32).?[1] = 13;
+    const p_params = try small_arena.allocTensor(&.{80}, .int64);
+    const pps = p_params.hostSlice(i64).?;
+    @memset(pps, 0);
+    pps[0] = 1; // total_tokens
+    pps[1] = 4; // n_heads
+    pps[2] = 4; // heads_per_ngram
+    pps[3] = 2; // ngram_sz
+    pps[4] = EOS;
+    pps[5] = DIM;
+    pps[6] = 256;
+    pps[7] = @intFromEnum(qwen4_model.dispatch.PleRowFormat.bf16);
+    pps[8] = 1;
+    pps[9] = 3;
+    for (probe_rows, 0..) |r_id, hi| {
+        pps[16 + hi] = 1; // vocab = 1 -> mod = 0 -> exact row_id = offset
+        pps[48 + hi] = @intCast(r_id);
+        const dst_row = table_u16[@intCast(r_id * DIM) ..][0..DIM];
+        for (0..DIM) |di| {
+            dst_row[di] = 0x3E00 | @as(u16, @intCast(((hi * 131 + di * 7 + 1) & 0x01FF)));
+        }
+    }
+    const p_out = try small_arena.allocTensor(&.{ 1, 4, @as(i32, DIM) }, .bfloat16);
+    @memset(p_out.hostSlice(u16).?, 0xDEAD);
+
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try qwen4_model.dispatch.encodePleGatherHost(ctx.dev, &ctx.pipelines, &enc, .{
+            .table = ple_table,
+            .toks = p_toks,
+            .params_i64 = p_params,
+            .out = p_out,
+        }, .{ .total_tokens = 1, .n_heads = 4, .dim = DIM, .ngram_sz = 2, .format = .bf16 });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    const pout_s = p_out.hostSlice(u16).?;
+    for (probe_rows, 0..) |r_id, hi| {
+        const exp_row = table_u16[@intCast(r_id * DIM) ..][0..DIM];
+        try std.testing.expectEqualSlices(u16, exp_row, pout_s[hi * DIM .. (hi + 1) * DIM]);
+    }
+
+    // 3. Also verify a quantized decoder (`q4_g32`, 80 B/row) reading a row strictly > 32 GiB.
+    const q4_row_hi: u64 = (GIB_32 / 80) + 1024; // byte offset > 32 GiB
+    try std.testing.expect((q4_row_hi + 1) * 80 <= table_bytes);
+    const q4_off: usize = @intCast(q4_row_hi * 80);
+    const q4_raw = table_raw[q4_off .. q4_off + 80];
+    for (0..64) |bi| q4_raw[bi] = @intCast((bi * 17 + 3) & 0xFF);
+    const sc_bits: [4]u16 = .{ qs.f32ToBf16(0.25), qs.f32ToBf16(0.5), qs.f32ToBf16(0.125), qs.f32ToBf16(0.75) };
+    const bi_bits: [4]u16 = .{ qs.f32ToBf16(-1.0), qs.f32ToBf16(0.25), qs.f32ToBf16(-0.5), qs.f32ToBf16(0.5) };
+    for (0..4) |g| {
+        std.mem.writeInt(u16, q4_raw[64 + g * 2 ..][0..2], sc_bits[g], .little);
+        std.mem.writeInt(u16, q4_raw[72 + g * 2 ..][0..2], bi_bits[g], .little);
+    }
+    pps[1] = 1;
+    pps[2] = 1;
+    pps[6] = 80;
+    pps[7] = @intFromEnum(qwen4_model.dispatch.PleRowFormat.q4_g32);
+    pps[16] = 1;
+    pps[48] = @intCast(q4_row_hi);
+    const q4_out = try small_arena.allocTensor(&.{ 1, 1, @as(i32, DIM) }, .bfloat16);
+    @memset(q4_out.hostSlice(u16).?, 0xDEAD);
+
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try qwen4_model.dispatch.encodePleGatherHost(ctx.dev, &ctx.pipelines, &enc, .{
+            .table = ple_table,
+            .toks = p_toks,
+            .params_i64 = p_params,
+            .out = q4_out,
+        }, .{ .total_tokens = 1, .n_heads = 1, .dim = DIM, .ngram_sz = 2, .format = .q4_g32 });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    const q4_got = q4_out.hostSlice(u16).?;
+    for (0..DIM) |di| {
+        const g = di >> 5;
+        const cb_b = q4_raw[di >> 1];
+        const code: u32 = if ((di & 1) == 0) (cb_b & 0xF) else (cb_b >> 4);
+        const sc = qs.bf16ToF32(sc_bits[g]);
+        const bi = qs.bf16ToF32(bi_bits[g]);
+        const exp_bits = qs.f32ToBf16(@as(f32, @floatFromInt(code)) * sc + bi);
+        try std.testing.expectEqual(exp_bits, q4_got[di]);
+    }
+
+    std.debug.print(
+        "[qwen4 #127 GPU PLE > 32 GiB] PASS: table={d:.2} GiB ({d} pages), host+device 0-ULP (below_32g={d}, above_32g={d}, boundary 32GiB-256/32GiB/last={d}, q4_g32 row={d})\n",
+        .{
+            @as(f64, @floatFromInt(table_bytes)) / (1024.0 * 1024.0 * 1024.0),
+            pages_i32,
+            below_32g,
+            above_32g,
+            row_last,
+            q4_row_hi,
+        },
+    );
+}

@@ -4,14 +4,35 @@
 //! Streams raw tensor bytes directly from indexed SafeTensors shards into `qs.Arena`-backed
 //! unified-memory `qs.Tensor` buffers with:
 //!   - Strict fail-closed dtype & byte-length checks before any write
-//!   - Automatic `uint64 [pages, 512]` wrapping for >4 GiB resident PLE tables
-//!     (keeps 11–32 GiB tables below Quicksilver's `u32` element index cap)
+//!   - Automatic `uint64 [pages, 512]` wrapping for large resident PLE tables
+//!     (single-owner limit in `routes/weights.zig`: `qs.Tensor.shape[0]: i32` pages of 4096 B)
 //!   - Zero MLX dependency, zero intermediate heap copies of full shards.
 
 const std = @import("std");
 const qs = @import("quicksilver");
 const ckpt = @import("checkpoint_loader.zig");
 const pack_fs = @import("pack_fs.zig");
+const wval = @import("../routes/weights.zig");
+
+/// Caller-owned stack buffer for load/plan refusal diagnostics (`#40`, `#127`).
+/// Each load or plan call owns its own `Refusal` on the stack — zero thread-local or shared state.
+pub const Refusal = struct {
+    buf: [320]u8 = undefined,
+    len: usize = 0,
+
+    pub fn slice(self: *const Refusal) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    pub fn setFmt(self: *Refusal, comptime fmt: []const u8, args: anytype) void {
+        const text = std.fmt.bufPrint(&self.buf, fmt, args) catch &self.buf;
+        self.len = text.len;
+    }
+
+    pub fn setOpt(opt: ?*Refusal, comptime fmt: []const u8, args: anytype) void {
+        if (opt) |r| r.setFmt(fmt, args);
+    }
+};
 
 pub const LoadTensorError = qs.Error || ckpt.ReadShardError || error{
     TensorNotFound,
@@ -181,27 +202,57 @@ pub fn loadTensorIntoCached(
     try readShardExact(shards_opt, idx, rec.shard_index, rec.file_offset, dst_bytes);
 }
 
-/// Maximum wrapped PLE page count (`pages * 512 <= maxInt(u32)` -> `<= 32 GiB`, matching
-/// `routes/weights.zig:validatePleTableWrap`).
-pub const MAX_PLE_WRAP_PAGES: u64 = std.math.maxInt(u32) / 512;
+/// Single-owner maximum wrapped PLE page count and byte limit, delegated to `routes/weights.zig`
+/// (protects `qs.Tensor.shape[0]: i32` = `2,147,483,647` pages of 4096 B = `8 TiB - 4 KiB`, `#127`).
+pub const MAX_PLE_WRAP_PAGES: u64 = wval.MAX_PLE_WRAP_PAGES;
+pub const MAX_PLE_WRAP_BYTES: u64 = wval.MAX_PLE_WRAP_BYTES;
 
 /// Validates byte length and returns the `uint64 [pages, 512]` page count (`4096 B/page`),
-/// failing closed with `error.DimOutOfRange` whenever `pages * 512 > maxInt(u32)` (>32 GiB).
+/// failing closed with `error.DimOutOfRange` whenever `pages > MAX_PLE_WRAP_PAGES` (`qs.Tensor.shape[0]: i32`).
 pub fn pleWrapPagesForBytes(raw_len: u64) LoadTensorError!i32 {
-    if (raw_len == 0) return error.ByteLengthMismatch;
-    const pages_u64 = (raw_len - 1) / 4096 + 1;
-    if (pages_u64 > MAX_PLE_WRAP_PAGES) return error.DimOutOfRange;
-    return @intCast(pages_u64);
+    return pleWrapPagesForBytesWithRefusal("ple_table", raw_len, null);
 }
 
-/// Loads a large PLE table tensor (up to 32 GiB) wrapped as `uint64 [pages, 512]` (4096 B/page)
-/// so it stays strictly below Quicksilver's `maxInt(u32)` element index cap.
+/// Like `pleWrapPagesForBytes`, recording a refusal naming `tensor_name`, its byte size, and the
+/// single-owner `MAX_PLE_WRAP_BYTES` (`qs.Tensor.shape[0]: i32`) limit on failure (`#127`).
+pub fn pleWrapPagesForBytesWithRefusal(
+    tensor_name: []const u8,
+    raw_len: u64,
+    refusal_out: ?*Refusal,
+) LoadTensorError!i32 {
+    return wval.pleWrapPagesCeil(raw_len) catch |err| switch (err) {
+        error.InvalidDimensions => {
+            Refusal.setOpt(refusal_out, "PLE table '{s}' has invalid size 0 bytes", .{tensor_name});
+            return error.ByteLengthMismatch;
+        },
+        error.PleTableExceedsPageIndexLimit => {
+            Refusal.setOpt(
+                refusal_out,
+                "PLE table '{s}' ({d} bytes) exceeds maximum wrapped size of {d} bytes ({d} pages of {d} B, qs.Tensor.shape[0] i32 limit)",
+                .{ tensor_name, raw_len, MAX_PLE_WRAP_BYTES, MAX_PLE_WRAP_PAGES, wval.PLE_WRAP_PAGE_BYTES },
+            );
+            return error.DimOutOfRange;
+        },
+        else => return error.DimOutOfRange,
+    };
+}
+
+fn refusePleSizeOverflow(tensor_name: []const u8, refusal_out: ?*Refusal) LoadTensorError {
+    Refusal.setOpt(
+        refusal_out,
+        "PLE table '{s}' byte size overflows u64 (limit: {d} bytes, {d} pages of {d} B, qs.Tensor.shape[0] i32 limit)",
+        .{ tensor_name, MAX_PLE_WRAP_BYTES, MAX_PLE_WRAP_PAGES, wval.PLE_WRAP_PAGE_BYTES },
+    );
+    return error.DimOutOfRange;
+}
+
+/// Loads a resident PLE table tensor wrapped as `uint64 [pages, 512]` (`4096 B/page`).
 pub fn loadWrappedPleTable(
     arena: *qs.Arena,
     idx: *const ckpt.CheckpointIndex,
     name: []const u8,
 ) LoadTensorError!qs.Tensor {
-    return loadWrappedPleTableCached(arena, idx, null, name);
+    return loadWrappedPleTableCachedWithRefusal(arena, idx, null, name, null);
 }
 
 pub fn loadWrappedPleTableCached(
@@ -210,9 +261,19 @@ pub fn loadWrappedPleTableCached(
     shards_opt: ?*ShardFileCache,
     name: []const u8,
 ) LoadTensorError!qs.Tensor {
+    return loadWrappedPleTableCachedWithRefusal(arena, idx, shards_opt, name, null);
+}
+
+pub fn loadWrappedPleTableCachedWithRefusal(
+    arena: *qs.Arena,
+    idx: *const ckpt.CheckpointIndex,
+    shards_opt: ?*ShardFileCache,
+    name: []const u8,
+    refusal_out: ?*Refusal,
+) LoadTensorError!qs.Tensor {
     const rec = idx.get(name) orelse return error.TensorNotFound;
     const raw_len = rec.entry.byteLen();
-    const pages_i32 = try pleWrapPagesForBytes(raw_len);
+    const pages_i32 = try pleWrapPagesForBytesWithRefusal(name, raw_len, refusal_out);
 
     const t = try arena.allocTensor(&.{ pages_i32, 512 }, .uint64);
     const dst_all = std.mem.sliceAsBytes(t.hostSlice(u64) orelse return error.HostSliceUnavailable);
@@ -306,20 +367,23 @@ fn loadOrPlanQuantizedPle(
     idx: *const ckpt.CheckpointIndex,
     shards_opt: ?*ShardFileCache,
     layer_base: []const u8,
+    refusal_out: ?*Refusal,
 ) LoadTensorError!?WrappedPleResult {
     const kinds = [_]PleQ4Kind{ .shards_dot, .shard_under, .single };
     for (kinds) |kind| {
         const sh0 = (try validatePleQ4Shard(idx, layer_base, kind, 0)) orelse continue;
+        var name_buf: [384]u8 = undefined;
+        const tensor_label = formatPleQ4Key(&name_buf, layer_base, kind, 0, "weight") orelse layer_base;
         var total_rows: u64 = sh0.rows;
         var n_shards: u32 = 1;
         if (kind != .single) {
             while (n_shards < 4096) : (n_shards += 1) {
                 const sh = (try validatePleQ4Shard(idx, layer_base, kind, n_shards)) orelse break;
-                total_rows += sh.rows;
+                total_rows = std.math.add(u64, total_rows, sh.rows) catch return refusePleSizeOverflow(tensor_label, refusal_out);
             }
         }
-        const total_bytes: u64 = std.math.mul(u64, total_rows, 80) catch return error.DimOutOfRange;
-        const pages_i32 = try pleWrapPagesForBytes(total_bytes);
+        const total_bytes: u64 = std.math.mul(u64, total_rows, 80) catch return refusePleSizeOverflow(tensor_label, refusal_out);
+        const pages_i32 = try pleWrapPagesForBytesWithRefusal(tensor_label, total_bytes, refusal_out);
 
         if (arena_opt == null) {
             const t = try qs.Tensor.initContiguous(null, 0, null, &.{ pages_i32, 512 }, .uint64);
@@ -395,7 +459,16 @@ pub fn loadWrappedPleTableAny(
     idx: *const ckpt.CheckpointIndex,
     layer_base: []const u8,
 ) LoadTensorError!?WrappedPleResult {
-    return loadWrappedPleTableAnyCached(arena, idx, null, layer_base);
+    return loadWrappedPleTableAnyCachedWithRefusal(arena, idx, null, layer_base, null);
+}
+
+pub fn loadWrappedPleTableAnyWithRefusal(
+    arena: *qs.Arena,
+    idx: *const ckpt.CheckpointIndex,
+    layer_base: []const u8,
+    refusal_out: ?*Refusal,
+) LoadTensorError!?WrappedPleResult {
+    return loadWrappedPleTableAnyCachedWithRefusal(arena, idx, null, layer_base, refusal_out);
 }
 
 pub fn loadWrappedPleTableAnyCached(
@@ -404,13 +477,24 @@ pub fn loadWrappedPleTableAnyCached(
     shards_opt: ?*ShardFileCache,
     layer_base: []const u8,
 ) LoadTensorError!?WrappedPleResult {
+    return loadWrappedPleTableAnyCachedWithRefusal(arena, idx, shards_opt, layer_base, null);
+}
+
+pub fn loadWrappedPleTableAnyCachedWithRefusal(
+    arena: *qs.Arena,
+    idx: *const ckpt.CheckpointIndex,
+    shards_opt: ?*ShardFileCache,
+    layer_base: []const u8,
+    refusal_out: ?*Refusal,
+) LoadTensorError!?WrappedPleResult {
     // 0. Check MLX affine Q4-G32/G64 sharded or single PLE (`shards.{d}.{weight,scales,biases}` etc.)
-    if (try loadOrPlanQuantizedPle(arena, idx, shards_opt, layer_base)) |q4_res| return q4_res;
+    if (try loadOrPlanQuantizedPle(arena, idx, shards_opt, layer_base, refusal_out)) |q4_res| return q4_res;
 
     var kb: [384]u8 = undefined;
+    var s0_buf: [384]u8 = undefined;
 
     // 1. Check sharded `ngram_embedding.shard_0.weight .. shard_K.weight`
-    const s0_key = std.fmt.bufPrint(&kb, "{s}.ple.ple_embedding.ngram_embedding.shard_0.weight", .{layer_base}) catch return null;
+    const s0_key = std.fmt.bufPrint(&s0_buf, "{s}.ple.ple_embedding.ngram_embedding.shard_0.weight", .{layer_base}) catch return null;
     if (idx.get(s0_key)) |rec0| {
         if (rec0.entry.ndim != 2) return error.RankTooHigh;
         const det = try detectPleFormat(rec0.entry.dtype, rec0.entry.shape[1]);
@@ -422,9 +506,9 @@ pub fn loadWrappedPleTableAnyCached(
             if (rec.entry.ndim != 2 or !std.mem.eql(u8, rec.entry.dtype, rec0.entry.dtype) or rec.entry.shape[1] != rec0.entry.shape[1]) {
                 return error.ByteLengthMismatch;
             }
-            total_bytes += rec.entry.byteLen();
+            total_bytes = std.math.add(u64, total_bytes, rec.entry.byteLen()) catch return refusePleSizeOverflow(s0_key, refusal_out);
         }
-        const pages_i32 = try pleWrapPagesForBytes(total_bytes);
+        const pages_i32 = try pleWrapPagesForBytesWithRefusal(s0_key, total_bytes, refusal_out);
         const t = try arena.allocTensor(&.{ pages_i32, 512 }, .uint64);
         const dst_all = std.mem.sliceAsBytes(t.hostSlice(u64) orelse return error.HostSliceUnavailable);
         @memset(dst_all[@intCast(total_bytes)..], 0);
@@ -445,7 +529,7 @@ pub fn loadWrappedPleTableAnyCached(
         if (idx.get(k)) |rec| {
             if (rec.entry.ndim != 2) return error.RankTooHigh;
             const det = try detectPleFormat(rec.entry.dtype, rec.entry.shape[1]);
-            const t = try loadWrappedPleTableCached(arena, idx, shards_opt, k);
+            const t = try loadWrappedPleTableCachedWithRefusal(arena, idx, shards_opt, k, refusal_out);
             return .{ .table = t, .format = det.fmt, .row_bytes = det.row_bytes, .shard_count = 1 };
         }
     }
@@ -457,11 +541,20 @@ pub fn planWrappedPleTableAny(
     idx: *const ckpt.CheckpointIndex,
     layer_base: []const u8,
 ) LoadTensorError!?WrappedPleResult {
-    if (try loadOrPlanQuantizedPle(null, idx, null, layer_base)) |q4_res| return q4_res;
+    return planWrappedPleTableAnyWithRefusal(idx, layer_base, null);
+}
+
+pub fn planWrappedPleTableAnyWithRefusal(
+    idx: *const ckpt.CheckpointIndex,
+    layer_base: []const u8,
+    refusal_out: ?*Refusal,
+) LoadTensorError!?WrappedPleResult {
+    if (try loadOrPlanQuantizedPle(null, idx, null, layer_base, refusal_out)) |q4_res| return q4_res;
 
     var kb: [384]u8 = undefined;
+    var s0_buf: [384]u8 = undefined;
 
-    const s0_key = std.fmt.bufPrint(&kb, "{s}.ple.ple_embedding.ngram_embedding.shard_0.weight", .{layer_base}) catch return null;
+    const s0_key = std.fmt.bufPrint(&s0_buf, "{s}.ple.ple_embedding.ngram_embedding.shard_0.weight", .{layer_base}) catch return null;
     if (idx.get(s0_key)) |rec0| {
         if (rec0.entry.ndim != 2) return error.RankTooHigh;
         const det = try detectPleFormat(rec0.entry.dtype, rec0.entry.shape[1]);
@@ -473,9 +566,9 @@ pub fn planWrappedPleTableAny(
             if (rec.entry.ndim != 2 or !std.mem.eql(u8, rec.entry.dtype, rec0.entry.dtype) or rec.entry.shape[1] != rec0.entry.shape[1]) {
                 return error.ByteLengthMismatch;
             }
-            total_bytes += rec.entry.byteLen();
+            total_bytes = std.math.add(u64, total_bytes, rec.entry.byteLen()) catch return refusePleSizeOverflow(s0_key, refusal_out);
         }
-        const pages_i32 = try pleWrapPagesForBytes(total_bytes);
+        const pages_i32 = try pleWrapPagesForBytesWithRefusal(s0_key, total_bytes, refusal_out);
         const t = try qs.Tensor.initContiguous(null, 0, null, &.{ pages_i32, 512 }, .uint64);
         return .{ .table = t, .format = det.fmt, .row_bytes = det.row_bytes, .shard_count = n_shards };
     }
@@ -486,7 +579,7 @@ pub fn planWrappedPleTableAny(
             if (rec.entry.ndim != 2) return error.RankTooHigh;
             const det = try detectPleFormat(rec.entry.dtype, rec.entry.shape[1]);
             const raw_len = rec.entry.byteLen();
-            const pages_i32 = try pleWrapPagesForBytes(raw_len);
+            const pages_i32 = try pleWrapPagesForBytesWithRefusal(k, raw_len, refusal_out);
             const t = try qs.Tensor.initContiguous(null, 0, null, &.{ pages_i32, 512 }, .uint64);
             return .{ .table = t, .format = det.fmt, .row_bytes = det.row_bytes, .shard_count = 1 };
         }
@@ -494,20 +587,34 @@ pub fn planWrappedPleTableAny(
     return null;
 }
 
-test "metal_weights: pleWrapPagesForBytes enforces 32 GiB u32 element cap (#68 item 6)" {
+test "metal_weights: pleWrapPagesForBytes uses single-owner i32 page limit and names tensor/size/limit on refusal (#127)" {
     const testing = std.testing;
+    try testing.expectEqual(wval.MAX_PLE_WRAP_PAGES, MAX_PLE_WRAP_PAGES);
+    try testing.expectEqual(@as(u64, std.math.maxInt(i32)), MAX_PLE_WRAP_PAGES);
     try testing.expectError(error.ByteLengthMismatch, pleWrapPagesForBytes(0));
     try testing.expectEqual(@as(i32, 1), try pleWrapPagesForBytes(1));
     try testing.expectEqual(@as(i32, 1), try pleWrapPagesForBytes(4096));
     try testing.expectEqual(@as(i32, 2), try pleWrapPagesForBytes(4097));
 
-    // Exact 32 GiB u32 element cap: pages = maxInt(u32) / 512 = 8,388,607 -> 4,294,966,784 u64 elems <= maxInt(u32).
-    const max_bytes: u64 = MAX_PLE_WRAP_PAGES * 4096;
-    try testing.expectEqual(@as(i32, @intCast(MAX_PLE_WRAP_PAGES)), try pleWrapPagesForBytes(max_bytes));
+    // Real HINT8 BF16 PLE table: 160,003,584 rows x 256 B = 40,960,917,504 B (38.15 GiB) -> 10,000,224 pages.
+    const hint8_bytes: u64 = 160_003_584 * 256;
+    try testing.expectEqual(@as(i32, 10_000_224), try pleWrapPagesForBytes(hint8_bytes));
 
-    // One byte over requires 8,388,608 pages -> 4,294,967,296 u64 elems > maxInt(u32) -> DimOutOfRange.
-    try testing.expectError(error.DimOutOfRange, pleWrapPagesForBytes(max_bytes + 1));
-    try testing.expectError(error.DimOutOfRange, pleWrapPagesForBytes((@as(u64, std.math.maxInt(i32))) * 4096));
+    // Exact qs.Tensor.shape[0]: i32 limit: maxInt(i32) pages = 8,796,093,018,112 B (8 TiB - 4 KiB).
+    try testing.expectEqual(@as(i32, @intCast(MAX_PLE_WRAP_PAGES)), try pleWrapPagesForBytes(MAX_PLE_WRAP_BYTES));
+
+    // One byte over requires maxInt(i32) + 1 pages -> DimOutOfRange with tensor, size, and limit named.
+    var refusal: Refusal = .{};
+    const over_bytes = MAX_PLE_WRAP_BYTES + 1;
+    try testing.expectError(
+        error.DimOutOfRange,
+        pleWrapPagesForBytesWithRefusal("model.layers.1.ple.ple_embedding.weight", over_bytes, &refusal),
+    );
+    const msg = refusal.slice();
+    try testing.expect(std.mem.indexOf(u8, msg, "model.layers.1.ple.ple_embedding.weight") != null);
+    try testing.expect(std.mem.indexOf(u8, msg, "8796093018113") != null);
+    try testing.expect(std.mem.indexOf(u8, msg, "8796093018112") != null);
+    try testing.expect(std.mem.indexOf(u8, msg, "qs.Tensor.shape[0]") != null);
 }
 
 test "metal_weights: safetensors dtype mapping covers all Qwen4 dtypes fail-closed" {

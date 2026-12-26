@@ -517,7 +517,7 @@ fn prefaultArenaPages(
 ) ExecutorError!void {
     const cap = arena_to_touch.capacity();
     const num_pages_u64 = cap / 16384;
-    if (num_pages_u64 == 0 or num_pages_u64 > std.math.maxInt(u32)) return;
+    if (num_pages_u64 == 0 or num_pages_u64 > std.math.maxInt(i32)) return;
     const num_pages: u32 = @intCast(num_pages_u64);
     const grid_x: u32 = (num_pages + 255) / 256;
     const sink_elems: i32 = @intCast(@as(u64, grid_x) * 8);
@@ -1029,7 +1029,7 @@ pub const MetalExecutor = struct {
                 const ext_prefixes = [_][]const u8{ weights.prefix, "model.language_model", "language_model.model", "model" };
                 for (ext_prefixes) |epfx| {
                     const lbase = std.fmt.bufPrint(&lb_ext, "{s}.layers.{d}", .{ epfx, ple_li }) catch continue;
-                    if (try mw.planWrappedPleTableAny(ext_idx, lbase)) |res| {
+                    if (try mw.planWrappedPleTableAnyWithRefusal(ext_idx, lbase, refusal_out)) |res| {
                         ple_arena_bytes = alignArenaCapacity(res.table.nbytes());
                         ext_ple_prefix = epfx;
                         has_ple_table = true;
@@ -1509,7 +1509,7 @@ pub const MetalExecutor = struct {
             const ple_li: u32 = resolved_cfg.ple_layer_idx orelse 1;
             const epfx = open_plan.ext_ple_prefix orelse weights.prefix;
             const lbase = std.fmt.bufPrint(&lb_ext, "{s}.layers.{d}", .{ epfx, ple_li }) catch return error.MissingPleTable;
-            const res = (try mw.loadWrappedPleTableAny(&pa, ext_idx, lbase)) orelse return error.MissingPleTable;
+            const res = (try mw.loadWrappedPleTableAnyWithRefusal(&pa, ext_idx, lbase, refusal_out)) orelse return error.MissingPleTable;
             weights.ple_table = res.table;
             weights.ple_format = res.format;
             weights.ple_row_bytes = res.row_bytes;
