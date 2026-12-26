@@ -12037,6 +12037,8 @@ test "qwen4 #34 GPU E2E: single-stream clamp + startup log, 16-queue busy cap, i
     try std.testing.expect(c_replay.stats.drafted > 0);
 
     // Fresh session reference on the same model must produce identical tokens bit-for-bit.
+    // A process runs one model at a time; the deferred close of `eh` is then a no-op.
+    eng.close.?(eh);
     var fresh_info: qwen4.engine_entry.Info = .{};
     var fresh_v: qwen4.engine_entry.Verdict = .{};
     const eh_fresh = eng.open.?(&open_req_1, &fresh_info, &fresh_v) orelse return error.TestUnexpectedResult;
@@ -12210,6 +12212,116 @@ test "qwen4 #37/#50 GPU E2E: oQ4e engine_entry n_draft==0 and cap-crossing plain
     }
 }
 
+test "qwen4 #84 GPU E2E: draft_end_2052, drafts stop where plain decode changes to sparse attention" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+
+    var probe_ctx = qs.Context.init(alloc) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    const ok_nax = probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax();
+    probe_ctx.deinit();
+    if (!ok_nax) return error.SkipZigTest;
+
+    const env_name = "MLX_SERVE_QWEN4_MTP_DEPTH";
+    var prev_buf: [64:0]u8 = @splat(0);
+    const has_prev = if (std.c.getenv(env_name)) |p| blk: {
+        const s = std.mem.sliceTo(p, 0);
+        const n = @min(s.len, prev_buf.len);
+        @memcpy(prev_buf[0..n], s[0..n]);
+        prev_buf[n] = 0;
+        break :blk true;
+    } else false;
+    defer _ = if (has_prev) setenv(env_name, &prev_buf, 1) else unsetenv(env_name);
+    _ = setenv(env_name, "4", 1);
+
+    const dir = ".zig-cache/test-qwen4-draft-end-2052";
+    defer cwd.deleteTree(io, dir) catch {};
+    const cfg_json = try writeVerifyReady2LayerMtpPack(alloc, io, dir, 512, true, 0x8400);
+    defer alloc.free(cfg_json);
+
+    var dummy_ctx: u8 = 0;
+    const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = noopLog, .wake = noopWake };
+    const open_req: qwen4.vtable.Open = .{
+        .model_dir = qwen4.vtable.Str.of(dir),
+        .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+        .config_json = qwen4.vtable.Str.of(cfg_json),
+        .context = 2100,
+        .max_concurrent = 1,
+        .memory_budget = 16 * 1024 * 1024 * 1024,
+        .settings_json = .{},
+        // Small chunks: the MTP head's pass over a chunk of 512 rows does not fit its scratch (ArenaOutOfMemory).
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\",\"prefill_chunk\":64}"),
+        .host = &host,
+    };
+    const eng = qwen4.engine_entry.loadEngineV2();
+    var e_info: qwen4.engine_entry.Info = .{};
+    var e_v: qwen4.engine_entry.Verdict = .{};
+    const eh = eng.open.?(&open_req, &e_info, &e_v) orelse return error.TestUnexpectedResult;
+    defer eng.close.?(eh);
+    try std.testing.expect(e_v.isOk());
+    try std.testing.expect(e_info.caps.drafts);
+
+    const N = 16;
+    const Col = struct {
+        mu: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        done: bool = false,
+        reason: qwen4.engine_entry.Reason = .failed,
+        drafted: u64 = 0,
+        toks: [N]u32 = @splat(0),
+        len: usize = 0,
+        fn onEvent(ctx_ptr: *anyopaque, _: u64, ev: *const qwen4.engine_entry.Event) callconv(.c) qwen4.engine_entry.Action {
+            const st: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            const t_io = std.Io.Threaded.global_single_threaded.io();
+            st.mu.lockUncancelable(t_io);
+            defer st.mu.unlock(t_io);
+            switch (ev.kind) {
+                .tokens => for (ev.tokensSlice()) |tk| {
+                    if (st.len < N) {
+                        st.toks[st.len] = tk;
+                        st.len += 1;
+                    }
+                },
+                .finished => {
+                    st.done = true;
+                    st.reason = ev.reason;
+                    st.drafted = if (ev.has_stats != 0) ev.stats.drafted else 0;
+                    st.cond.broadcast(t_io);
+                },
+                else => {},
+            }
+            return .go;
+        }
+    };
+
+    var prompt: [2050]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast((i * 13 + 7) % 512);
+
+    // Every start position from which a draft of 4 can reach 2052 tokens, 2050 (plain decode only) included.
+    for (2044..2051) |plen| {
+        var cols: [2]Col = .{ .{}, .{} };
+        for (&cols, 0..) |*c, i| {
+            try std.testing.expect(eng.submit.?(eh, @intCast(plen * 2 + i), &.{
+                .prompt = qwen4.vtable.Span(u32).of(prompt[0..plen]),
+                .max_tokens = N,
+                .no_drafts = i == 0,
+                .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+            }, .{ .ctx = @ptrCast(c), .event = Col.onEvent }).isOk());
+            c.mu.lockUncancelable(io);
+            while (!c.done) c.cond.waitUncancelable(io, &c.mu);
+            c.mu.unlock(io);
+            try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c.reason);
+            try std.testing.expectEqual(@as(usize, N), c.len);
+        }
+        try std.testing.expectEqual(@as(u64, 0), cols[0].drafted);
+        try std.testing.expect(cols[1].drafted > 0);
+        try std.testing.expectEqualSlices(u32, &cols[0].toks, &cols[1].toks);
+    }
+}
+
 test "qwen4 #18 step 5 GPU: verify early async CB flush is 0-ULP bit-exact and zero-drain" {
     var probe_ctx = try qs.Context.init(std.testing.allocator);
     const has_nax = (probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax());
@@ -12334,9 +12446,9 @@ test "qwen4 #18 step 5 GPU: verify early async CB flush is 0-ULP bit-exact and z
         try std.testing.expect(!meta_ref.prof_split_active);
         @memcpy(ref_logits, sl.logits_f32.hostSlice(f32).?[0 .. 4 * VOCAB]);
 
-        // 1b. Multi-CB async flush across strides {0, 2, 3, 4} (`prof_lm_split = false`).
+        // 1b. Multi-CB async flush across default (L0+mid) and explicit strides {0, 2, 4} (`prof_lm_split = false`).
         for ([_]struct { stride: ?u32, want_cbs: u32 }{
-            .{ .stride = null, .want_cbs = 4 }, // default stride=3 -> L0, L3, L6
+            .{ .stride = null, .want_cbs = 3 }, // default L0 + mid (L3 on 8L)
             .{ .stride = 0, .want_cbs = 1 }, // disabled
             .{ .stride = 2, .want_cbs = 5 }, // L0, L2, L4, L6
             .{ .stride = 4, .want_cbs = 3 }, // L0, L4
@@ -12395,7 +12507,7 @@ test "qwen4 #18 step 5 GPU: verify early async CB flush is 0-ULP bit-exact and z
         //     and matches ref argmax across all 4 rows.
         var am_out: [4]u32 = @splat(0);
         const rcpt = try exec.verifySpeculativeTree(0, &tree, &am_out, null, &tel);
-        try std.testing.expectEqual(@as(u32, 4), rcpt.command_buffers);
+        try std.testing.expectEqual(@as(u32, 3), rcpt.command_buffers);
         try std.testing.expectEqual(@as(u32, 0), rcpt.host_sync_drains);
         for (0..4) |r| {
             const want_am = argmaxF32Slice(ref_logits[r * VOCAB .. (r + 1) * VOCAB]);
@@ -12403,12 +12515,12 @@ test "qwen4 #18 step 5 GPU: verify early async CB flush is 0-ULP bit-exact and z
         }
     }
 
-    // 2. Executor `runGreedySpeculativeRound` (M=3) also uses async CB flush (`command_buffers == 4`,
+    // 2. Executor `runGreedySpeculativeRound` (M=3) also uses async CB flush (`command_buffers == 3`,
     //    `host_sync_drains == 0`) with zero stale-encoder errors.
     var draft_out: [2]u32 = @splat(0);
     var verify_out: [3]u32 = @splat(0);
     const gr = try exec.runGreedySpeculativeRound(0, 11, 2, &draft_out, &verify_out, null, &tel);
-    try std.testing.expectEqual(@as(u32, 4), gr.receipt.?.command_buffers);
+    try std.testing.expectEqual(@as(u32, 3), gr.receipt.?.command_buffers);
     try std.testing.expectEqual(@as(u32, 0), gr.receipt.?.host_sync_drains);
 
     // 3. Negative contract: passing a non-aliasing `enc != &step.enc` alongside `step_opt != null`
@@ -12452,7 +12564,7 @@ test "qwen4 #18 step 5 GPU: verify early async CB flush is 0-ULP bit-exact and z
         &tel_neg,
     ));
 
-    std.debug.print("[qwen4 #18 step 5 GPU] PASS: 8L linear+branching tree_verify (M=4) & greedy spec round (M=3) 0-ULP bit-exact, 4 CBs, 0 drains, prof_split=false\n", .{});
+    std.debug.print("[qwen4 #18 step 5 GPU] PASS: 8L linear+branching tree_verify (M=4) & greedy spec round (M=3) 0-ULP bit-exact, 3 CBs, 0 drains, prof_split=false\n", .{});
 }
 
 test "qwen4 HINT8 small-M trunk MoE: M=1 matches encodeMoeM1 & M=2..8,12,13,16 match M=1 at 0 ULP" {
