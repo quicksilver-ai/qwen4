@@ -62,7 +62,7 @@ test "checkpoint_loader: multi-shard index, vision skip, PLE/MTP detection, and 
     var idx = try loader.indexCheckpointDir(testing.allocator, dir_path);
     defer idx.deinit();
 
-    try testing.expectEqual(@as(usize, 2), idx.shard_paths.len);
+    try testing.expectEqual(@as(usize, 2), idx.shard_names.len);
     try testing.expectEqual(@as(u32, 1), idx.ple_shard_count);
     try testing.expectEqual(@as(u32, 1), idx.skipped_vision_count);
     try testing.expect(idx.has_mtp_tensors);

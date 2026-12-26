@@ -21,6 +21,7 @@ pub const spec_decode = @import("shared/spec_decode.zig");
 pub const drafter_mtp = @import("shared/drafter_mtp.zig");
 pub const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
 pub const ple_storage = @import("shared/ple_storage.zig");
+pub const pack_fs = @import("shared/pack_fs.zig");
 pub const checkpoint_loader = @import("shared/checkpoint_loader.zig");
 pub const metal_weights = @import("shared/metal_weights.zig");
 pub const model_weights = @import("shared/model_weights.zig");

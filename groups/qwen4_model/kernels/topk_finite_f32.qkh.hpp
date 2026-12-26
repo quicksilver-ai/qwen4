@@ -201,6 +201,62 @@ struct TopKFiniteF32Stage1Core {
         threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
         bool bad = false;
+
+        if (k_req == 1u) {
+            float best_v = -INFINITY;
+            uint best_i = 0x7FFFFFFFu;
+            for (uint idx = block_x * 256u + tid; idx < vocab; idx += 16384u) {
+                const float raw = Loader::loadLogit(b, row_base + size_t(idx));
+                const uint bits = as_type<uint>(raw);
+                if ((bits & 0x7F800000u) == 0x7F800000u) {
+                    bad = true;
+                } else if (topkIsBetter(raw, idx, best_v, best_i) &&
+                           (has_mask == 0u || Loader::loadMask(b, size_t(idx)) == 0u)) {
+                    best_v = raw;
+                    best_i = idx;
+                }
+            }
+            #pragma clang loop unroll(full)
+            for (ushort delta = 16u; delta > 0u; delta >>= 1u) {
+                const float ov = metal::simd_shuffle_down(best_v, delta);
+                const uint oi = metal::simd_shuffle_down(best_i, delta);
+                if (topkIsBetter(ov, oi, best_v, best_i)) {
+                    best_v = ov;
+                    best_i = oi;
+                }
+            }
+            const bool sg_bad = metal::simd_any(bad);
+            if (lane == 0u) {
+                s_sort_v[sgi] = best_v;
+                s_sort_i[sgi] = best_i;
+                s_sg_bad[sgi] = sg_bad ? 1u : 0u;
+            }
+            threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+            if (sgi == 0u) {
+                float rv = (lane < 8u) ? s_sort_v[lane] : -INFINITY;
+                uint ri = (lane < 8u) ? s_sort_i[lane] : 0x7FFFFFFFu;
+                const bool rbad = (lane < 8u) ? (s_sg_bad[lane] != 0u) : false;
+                #pragma clang loop unroll(full)
+                for (ushort delta = 4u; delta > 0u; delta >>= 1u) {
+                    const float ov = metal::simd_shuffle_down(rv, delta);
+                    const uint oi = metal::simd_shuffle_down(ri, delta);
+                    if (topkIsBetter(ov, oi, rv, ri)) {
+                        rv = ov;
+                        ri = oi;
+                    }
+                }
+                const bool tg_bad = metal::simd_any(rbad);
+                if (lane == 0u) {
+                    const size_t part_off = size_t(row) * 64u + size_t(block_x);
+                    PartStore::storePart(b, part_off, rv, int(ri));
+                    if (tg_bad) {
+                        FlagStore::setNonfinite(b);
+                    }
+                }
+            }
+            return;
+        }
+
         const uint cap = 256u - k_req;
 
         for (uint base = block_x * 256u; base < vocab; base += 16384u) {
@@ -211,12 +267,13 @@ struct TopKFiniteF32Stage1Core {
             float v = -INFINITY;
             uint elem_i = 0x7FFFFFFFu;
             bool qual = false;
-            if (idx < vocab && (has_mask == 0u || Loader::loadMask(b, size_t(idx)) == 0u)) {
+            if (idx < vocab) {
                 const float raw = Loader::loadLogit(b, row_base + size_t(idx));
                 const uint bits = as_type<uint>(raw);
                 if ((bits & 0x7F800000u) == 0x7F800000u) {
                     bad = true;
-                } else if (topkIsBetter(raw, idx, thresh_v, thresh_i)) {
+                } else if (topkIsBetter(raw, idx, thresh_v, thresh_i) &&
+                           (has_mask == 0u || Loader::loadMask(b, size_t(idx)) == 0u)) {
                     v = raw;
                     elem_i = idx;
                     qual = true;
@@ -322,6 +379,42 @@ struct TopKFiniteF32Stage2Core {
         s_sort_i[tid] = 0x7FFFFFFFu;
         if (tid < 8u) s_sg_cnt[tid] = 0u;
         threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+        if (k_req == 1u) {
+            float best_v = -INFINITY;
+            uint best_i = 0x7FFFFFFFu;
+            if (tid < 64u) {
+                const uint pi = uint(Loader::loadPartIdx(b, row_part_base + size_t(tid)));
+                if (pi != 0x7FFFFFFFu) {
+                    best_v = Loader::loadPartVal(b, row_part_base + size_t(tid));
+                    best_i = pi;
+                }
+            }
+            #pragma clang loop unroll(full)
+            for (ushort delta = 16u; delta > 0u; delta >>= 1u) {
+                const float ov = metal::simd_shuffle_down(best_v, delta);
+                const uint oi = metal::simd_shuffle_down(best_i, delta);
+                if (topkIsBetter(ov, oi, best_v, best_i)) {
+                    best_v = ov;
+                    best_i = oi;
+                }
+            }
+            if (lane == 0u && sgi < 2u) {
+                s_sort_v[sgi] = best_v;
+                s_sort_i[sgi] = best_i;
+            }
+            threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                float rv = s_sort_v[0];
+                uint ri = s_sort_i[0];
+                if (topkIsBetter(s_sort_v[1], s_sort_i[1], rv, ri)) {
+                    rv = s_sort_v[1];
+                    ri = s_sort_i[1];
+                }
+                Store::storeOut(b, size_t(row), rv, int(ri));
+            }
+            return;
+        }
 
         const uint cap = 256u - k_req;
 
