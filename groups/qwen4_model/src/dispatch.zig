@@ -16,8 +16,14 @@ const kernel_hook = @import("kernel_hook.zig");
 
 const op_contract = qs.op_contract;
 
+fn bundleTicket(comptime fn_name_z: [:0]const u8) op_contract.DispatchTicket {
+    const ids = comptime [_]u64{op_contract.pipelineKernelId(fn_name_z)};
+    return .{ .dispatch_ticket_kernels = &ids };
+}
+
 inline fn dispatchWithHook(
     enc: *qs.Encoder,
+    ticket: op_contract.DispatchTicket,
     kernel_name: []const u8,
     grid: [3]u32,
     tg: [3]u32,
@@ -28,7 +34,7 @@ inline fn dispatchWithHook(
         .grid = grid,
         .tg = tg,
     });
-    return enc.dispatchThreadgroups(grid, tg);
+    return enc.launchThreadgroups(ticket, grid, tg);
 }
 
 pub const Dflash2DynConvParams = graphs.Dflash2DynConvParams;
@@ -133,12 +139,13 @@ fn encodePleHostGraph(
     const total_rows = std.math.mul(u32, total_tokens, n_heads) catch return error.InvalidShape;
     const grid = [3]u32{ ceilDiv(total_rows, 4), 1, 1 };
     const tg = [3]u32{ 128, 1, 1 };
-    enc.setPipeline(pso);
+    const ticket = comptime bundleTicket(bundle.fn_name_z);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(bufs.table, comptime bufSlot(root, "table"));
     try enc.setTensorReadOnly(bufs.params_i64, comptime bufSlot(root, "params_i64"));
     try enc.setTensorReadOnly(bufs.toks, comptime bufSlot(root, "toks"));
     try enc.setTensor(bufs.out, comptime bufSlot(root, "out"));
-    try dispatchWithHook(enc, root.map.id, grid, tg);
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
@@ -162,13 +169,14 @@ fn encodePleDeviceGraph(
     const total_rows = std.math.mul(u32, total_tokens, n_heads) catch return error.InvalidShape;
     const grid = [3]u32{ ceilDiv(total_rows, 4), 1, 1 };
     const tg = [3]u32{ 128, 1, 1 };
-    enc.setPipeline(pso);
+    const ticket = comptime bundleTicket(bundle.fn_name_z);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(bufs.table, comptime bufSlot(root, "table"));
     try enc.setTensorReadOnly(bufs.params_i64, comptime bufSlot(root, "params_i64"));
     try enc.setTensorReadOnly(bufs.ids_2d, comptime bufSlot(root, "ids_2d"));
     try enc.setTensorReadOnly(bufs.prev_hist, comptime bufSlot(root, "prev_hist"));
     try enc.setTensor(bufs.out, comptime bufSlot(root, "out"));
-    try dispatchWithHook(enc, root.map.id, grid, tg);
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
@@ -251,13 +259,14 @@ pub fn encodeDflash2DynConv(
             .math_mode = fusion_gen.qwen4_dflash2_dyn_conv_stage0_metal_math_mode,
         });
         if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
-        enc.setPipeline(pso);
+        const ticket = comptime bundleTicket(fusion_gen.qwen4_dflash2_dyn_conv_stage0_metal_fn);
+        try enc.bindPipeline(ticket, pso);
         try enc.setTensorReadOnly(bufs.x_in, comptime bufSlot(root, "x_in"));
         try enc.setTensorReadOnly(bufs.base_w, comptime bufSlot(root, "base_w"));
         try enc.setTensorReadOnly(bufs.dyn_flat, comptime bufSlot(root, "dyn_flat"));
         try enc.setTensor(bufs.y_out, comptime bufSlot(root, "y_out"));
         try enc.setValue(Dflash2DynConvParams, &p, comptime paramsSlot(root));
-        try dispatchWithHook(enc, root.map.id, grid, tg);
+        try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
         return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
     } else {
         const res = bufs.res orelse return error.InvalidShape;
@@ -268,14 +277,15 @@ pub fn encodeDflash2DynConv(
             .math_mode = fusion_gen.qwen4_dflash2_dyn_conv_stage1_metal_math_mode,
         });
         if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
-        enc.setPipeline(pso);
+        const ticket = comptime bundleTicket(fusion_gen.qwen4_dflash2_dyn_conv_stage1_metal_fn);
+        try enc.bindPipeline(ticket, pso);
         try enc.setTensorReadOnly(bufs.x_in, comptime bufSlot(root, "x_in"));
         try enc.setTensorReadOnly(bufs.base_w, comptime bufSlot(root, "base_w"));
         try enc.setTensorReadOnly(bufs.dyn_flat, comptime bufSlot(root, "dyn_flat"));
         try enc.setTensorReadOnly(res, comptime bufSlot(root, "res"));
         try enc.setTensor(bufs.y_out, comptime bufSlot(root, "y_out"));
         try enc.setValue(Dflash2DynConvParams, &p, comptime paramsSlot(root));
-        try dispatchWithHook(enc, root.map.id, grid, tg);
+        try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
         return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
     }
 }
@@ -329,7 +339,8 @@ pub fn encodeDflash2DynConvRmsNorm(
     const grid = [3]u32{ 1, opts.lb_dim, opts.b_dim };
     const tg = [3]u32{ tg_x, 1, 1 };
 
-    enc.setPipeline(pso);
+    const ticket = comptime bundleTicket(fusion_gen.qwen4_dflash2_dyn_conv_rmsnorm_metal_fn);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(bufs.x_in, comptime bufSlot(root, "x_in"));
     try enc.setTensorReadOnly(bufs.base_w, comptime bufSlot(root, "base_w"));
     try enc.setTensorReadOnly(bufs.dyn_flat, comptime bufSlot(root, "dyn_flat"));
@@ -338,7 +349,7 @@ pub fn encodeDflash2DynConvRmsNorm(
     try enc.setTensor(bufs.res_out, comptime bufSlot(root, "res_out"));
     try enc.setTensor(bufs.norm_out, comptime bufSlot(root, "norm_out"));
     try enc.setValue(Dflash2DynConvRmsNormParams, &p, comptime paramsSlot(root));
-    try dispatchWithHook(enc, root.map.id, grid, tg);
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
@@ -383,11 +394,12 @@ fn encodeTapGraph(
     const total = std.math.mul(u32, opts.m_rows, opts.h_dim) catch return error.InvalidShape;
     const grid = [3]u32{ ceilDiv(total, 256), 1, 1 };
     const tg = [3]u32{ 256, 1, 1 };
-    enc.setPipeline(pso);
+    const ticket = comptime bundleTicket(bundle.fn_name_z);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(bufs.h_streams, comptime bufSlot(root, "h_streams"));
     try enc.setTensor(bufs.tap_out, comptime bufSlot(root, "tap_out"));
     try enc.setValue(Dflash2TargetTapParams, &p, comptime paramsSlot(root));
-    try dispatchWithHook(enc, root.map.id, grid, tg);
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
@@ -443,14 +455,15 @@ fn encodeMoeRouteSortGraph(
     };
     const grid = [3]u32{ 1, 1, 1 };
     const tg = [3]u32{ tg_x, 1, 1 };
-    enc.setPipeline(pso);
+    const ticket = comptime bundleTicket(bundle.fn_name_z);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.r_inds, comptime bufSlot(root, "r_inds"));
     try enc.setTensorReadOnly(spec.r_scores, comptime bufSlot(root, "r_scores"));
     try enc.setTensor(spec.expert_offsets, comptime bufSlot(root, "expert_offsets"));
     try enc.setTensor(spec.token_indices, comptime bufSlot(root, "token_indices"));
     try enc.setTensor(spec.sorted_weights, comptime bufSlot(root, "sorted_weights"));
     try enc.setValue(MoeRouteSortParams, &p, comptime paramsSlot(root));
-    try dispatchWithHook(enc, root.map.id, grid, tg);
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
@@ -514,12 +527,13 @@ pub fn encodeMoeRouterTopkMlx(
     const p: graphs.MoeRouterTopkMlxParams = .{ .topk = spec.topk, .num_experts = num_e };
     const grid = [3]u32{ 1, m_rows, 1 };
     const tg = [3]u32{ 32, 1, 1 };
-    enc.setPipeline(pso);
+    const ticket = comptime bundleTicket(fusion_gen.qwen4_moe_router_topk_mlx_bf16_metal_fn);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.logits, comptime bufSlot(root, "logits"));
     try enc.setTensor(spec.inds, comptime bufSlot(root, "inds"));
     try enc.setTensor(spec.scores, comptime bufSlot(root, "scores"));
     try enc.setValue(graphs.MoeRouterTopkMlxParams, &p, comptime paramsSlot(root));
-    try dispatchWithHook(enc, root.map.id, grid, tg);
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
@@ -570,7 +584,8 @@ pub fn encodeGdnConvQkNorm(
     };
     const grid = [3]u32{ 2 * spec.hk + spec.hv, 1, 1 };
     const tg = [3]u32{ tg_x, 1, 1 };
-    enc.setPipeline(pso);
+    const ticket = comptime bundleTicket(fusion_gen.qwen4_gdn_conv_qk_norm_bf16_metal_fn);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.conv_w, comptime bufSlot(root, "conv_w"));
     try enc.setTensor(spec.conv_state_io, comptime bufSlot(root, "conv_state_io"));
     try enc.setTensorReadOnly(spec.qkv_in, comptime bufSlot(root, "qkv_in"));
@@ -578,7 +593,7 @@ pub fn encodeGdnConvQkNorm(
     try enc.setTensor(spec.k_out, comptime bufSlot(root, "k_out"));
     try enc.setTensor(spec.v_out, comptime bufSlot(root, "v_out"));
     try enc.setValue(GdnConvQkNormParams, &p, comptime paramsSlot(root));
-    try dispatchWithHook(enc, root.map.id, grid, tg);
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
@@ -623,7 +638,8 @@ pub fn encodeGdnDecayBeta(
     const total = std.math.mul(u32, spec.m_rows, spec.hv) catch return error.InvalidShape;
     const grid = [3]u32{ ceilDiv(total, 256), 1, 1 };
     const tg = [3]u32{ 256, 1, 1 };
-    enc.setPipeline(pso);
+    const ticket = comptime bundleTicket(fusion_gen.qwen4_gdn_decay_beta_bf16_metal_fn);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.a_in, comptime bufSlot(root, "a_in"));
     try enc.setTensorReadOnly(spec.a_log, comptime bufSlot(root, "a_log"));
     try enc.setTensorReadOnly(spec.dt_bias, comptime bufSlot(root, "dt_bias"));
@@ -631,7 +647,7 @@ pub fn encodeGdnDecayBeta(
     try enc.setTensor(spec.g_out, comptime bufSlot(root, "g_out"));
     try enc.setTensor(spec.beta_out, comptime bufSlot(root, "beta_out"));
     try enc.setValue(GdnDecayBetaParams, &p, comptime paramsSlot(root));
-    try dispatchWithHook(enc, root.map.id, grid, tg);
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
@@ -663,7 +679,8 @@ pub fn encodeGdnDecayBetaLinear(
     const total = std.math.mul(u32, spec.m_rows, spec.hv) catch return error.InvalidShape;
     const grid = [3]u32{ ceilDiv(total, 256), 1, 1 };
     const tg = [3]u32{ 256, 1, 1 };
-    enc.setPipeline(pso);
+    const ticket = comptime bundleTicket(fusion_gen.qwen4_gdn_decay_beta_linear_bf16_metal_fn);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.a_in, comptime bufSlot(root, "a_in"));
     try enc.setTensorReadOnly(spec.a_log, comptime bufSlot(root, "a_log"));
     try enc.setTensorReadOnly(spec.dt_bias, comptime bufSlot(root, "dt_bias"));
@@ -671,7 +688,7 @@ pub fn encodeGdnDecayBetaLinear(
     try enc.setTensor(spec.g_out, comptime bufSlot(root, "g_out"));
     try enc.setTensor(spec.beta_out, comptime bufSlot(root, "beta_out"));
     try enc.setValue(GdnDecayBetaParams, &p, comptime paramsSlot(root));
-    try dispatchWithHook(enc, root.map.id, grid, tg);
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
@@ -719,7 +736,8 @@ pub fn encodeGdnStock(
             .math_mode = fusion_gen.qwen4_gdn_stock_bf16_metal_math_mode,
         });
         if (pso.max_tg_threads < 128) return error.OccupancyFloorViolated;
-        enc.setPipeline(pso);
+        const ticket = comptime bundleTicket(fusion_gen.qwen4_gdn_stock_bf16_metal_fn);
+        try enc.bindPipeline(ticket, pso);
         try enc.setTensorReadOnly(spec.q_in, comptime bufSlot(root, "q_in"));
         try enc.setTensorReadOnly(spec.k_in, comptime bufSlot(root, "k_in"));
         try enc.setTensorReadOnly(spec.v_in, comptime bufSlot(root, "v_in"));
@@ -728,7 +746,7 @@ pub fn encodeGdnStock(
         try enc.setTensor(spec.state_io, comptime bufSlot(root, "state_io"));
         try enc.setTensor(spec.y_out, comptime bufSlot(root, "y_out"));
         try enc.setValue(graphs.GdnStockParams, &p, comptime paramsSlot(root));
-        try dispatchWithHook(enc, root.map.id, grid, tg);
+        try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
         return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
     } else {
         const root = graphs.graph_qwen4_gdn_stock_f32.single;
@@ -738,7 +756,8 @@ pub fn encodeGdnStock(
             .math_mode = fusion_gen.qwen4_gdn_stock_f32_metal_math_mode,
         });
         if (pso.max_tg_threads < 128) return error.OccupancyFloorViolated;
-        enc.setPipeline(pso);
+        const ticket = comptime bundleTicket(fusion_gen.qwen4_gdn_stock_f32_metal_fn);
+        try enc.bindPipeline(ticket, pso);
         try enc.setTensorReadOnly(spec.q_in, comptime bufSlot(root, "q_in"));
         try enc.setTensorReadOnly(spec.k_in, comptime bufSlot(root, "k_in"));
         try enc.setTensorReadOnly(spec.v_in, comptime bufSlot(root, "v_in"));
@@ -747,7 +766,7 @@ pub fn encodeGdnStock(
         try enc.setTensor(spec.state_io, comptime bufSlot(root, "state_io"));
         try enc.setTensor(spec.y_out, comptime bufSlot(root, "y_out"));
         try enc.setValue(graphs.GdnStockParams, &p, comptime paramsSlot(root));
-        try dispatchWithHook(enc, root.map.id, grid, tg);
+        try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
         return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
     }
 }
@@ -782,11 +801,12 @@ pub fn encodePleGateSig(
     };
     const grid = [3]u32{ ceilDiv(count, 256), 1, 1 };
     const tg = [3]u32{ 256, 1, 1 };
-    enc.setPipeline(pso);
+    const ticket = comptime bundleTicket(fusion_gen.qwen4_ple_gate_sig_bf16_metal_fn);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.gate_sum, comptime bufSlot(root, "gate_sum"));
     try enc.setTensor(spec.g_sig_out, comptime bufSlot(root, "g_sig_out"));
     try enc.setValue(graphs.PleGateSigParams, &p, comptime paramsSlot(root));
-    try dispatchWithHook(enc, root.map.id, grid, tg);
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
@@ -842,7 +862,8 @@ pub fn encodeQkviSplit(
     const p: graphs.QkviSplitParams = .{ .m_rows = spec.m_rows };
     const grid = [3]u32{ 5, spec.m_rows, 1 };
     const tg = [3]u32{ 256, 1, 1 };
-    enc.setPipeline(pso);
+    const ticket = comptime bundleTicket(fusion_gen.qwen4_qkvi_split_bf16_metal_fn);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.qkvi, comptime bufSlot(root, "qkvi"));
     try enc.setTensor(spec.q_raw, comptime bufSlot(root, "q_raw"));
     try enc.setTensor(spec.q_gate, comptime bufSlot(root, "q_gate"));
@@ -851,7 +872,7 @@ pub fn encodeQkviSplit(
     try enc.setTensor(spec.qsa_qk_raw, comptime bufSlot(root, "qsa_qk_raw"));
     try enc.setTensor(spec.qsa_k_raw, comptime bufSlot(root, "qsa_k_raw"));
     try enc.setValue(graphs.QkviSplitParams, &p, comptime paramsSlot(root));
-    try dispatchWithHook(enc, root.map.id, grid, tg);
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
@@ -904,12 +925,13 @@ pub fn encodeHint4lUnpackG16U64(
     };
     const grid = [3]u32{ grid_x, 1, 1 };
     const tg = [3]u32{ 256, 1, 1 };
-    enc.setPipeline(pso);
+    const ticket = comptime bundleTicket(fusion_gen.qwen4_hint4l_unpack_g16_u64_metal_fn);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.w_pack, comptime bufSlot(root, "w_pack"));
     try enc.setTensorReadOnly(spec.m_scales, comptime bufSlot(root, "m_scales"));
     try enc.setTensor(spec.q_out, comptime bufSlot(root, "q_out"));
     try enc.setValue(graphs.Hint4lUnpackG16U64Params, &p, comptime paramsSlot(root));
-    try dispatchWithHook(enc, root.map.id, grid, tg);
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
@@ -946,11 +968,12 @@ pub fn encodeGpuPrefaultPages(
     const p: graphs.GpuPrefaultPagesParams = .{ .num_pages = spec.num_pages };
     const grid = [3]u32{ grid_x, 1, 1 };
     const tg = [3]u32{ 256, 1, 1 };
-    enc.setPipeline(pso);
+    const ticket = comptime bundleTicket(fusion_gen.qwen4_gpu_prefault_pages_u32_metal_fn);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.src_u32, comptime bufSlot(root, "src_u32"));
     try enc.setTensor(spec.out_sink, comptime bufSlot(root, "out_sink"));
     try enc.setValue(graphs.GpuPrefaultPagesParams, &p, comptime paramsSlot(root));
-    try dispatchWithHook(enc, root.map.id, grid, tg);
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
@@ -985,10 +1008,11 @@ pub fn encodeRopeInvFreqF32(
     };
     const grid = [3]u32{ (half_dim + 31) / 32, 1, 1 };
     const tg = [3]u32{ 32, 1, 1 };
-    enc.setPipeline(pso);
+    const ticket = comptime bundleTicket(fusion_gen.qwen4_rope_inv_freq_f32_metal_fn);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensor(spec.out_f32, comptime bufSlot(root, "out_f32"));
     try enc.setValue(graphs.RopeInvFreqF32Params, &p, comptime paramsSlot(root));
-    try dispatchWithHook(enc, root.map.id, grid, tg);
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
@@ -1066,13 +1090,14 @@ pub fn encodeQuantBf16ToQ4G64(
     const p: graphs.QuantBf16ToQ4G64Params = .{ .total_groups = total_groups };
     const grid = [3]u32{ ceilDiv(total_groups, 4), 1, 1 };
     const tg = [3]u32{ 128, 1, 1 };
-    enc.setPipeline(pso);
+    const ticket = comptime bundleTicket(fusion_gen.qwen4_quant_bf16_to_q4_g64_metal_fn);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.x_in, comptime bufSlot(root, "x_in"));
     try enc.setTensor(spec.w_q, comptime bufSlot(root, "w_q"));
     try enc.setTensor(spec.scales, comptime bufSlot(root, "scales"));
     try enc.setTensor(spec.biases, comptime bufSlot(root, "biases"));
     try enc.setValue(graphs.QuantBf16ToQ4G64Params, &p, comptime paramsSlot(root));
-    try dispatchWithHook(enc, root.map.id, grid, tg);
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
@@ -1150,7 +1175,8 @@ pub fn encodeQ4G64MoeDecodeS1Swiglu(
     };
     const grid = [3]u32{ ceilDiv(i_dim, 8), topk, 1 };
     const tg = [3]u32{ 64, 1, 1 };
-    enc.setPipeline(pso);
+    const ticket = comptime bundleTicket(fusion_gen.qwen4_q4_g64_moe_decode_s1_swiglu_metal_fn);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.w_q, comptime bufSlot(root, "w_q"));
     try enc.setTensorReadOnly(spec.x_in, comptime bufSlot(root, "x_in"));
     try enc.setTensorReadOnly(spec.scales, comptime bufSlot(root, "scales"));
@@ -1158,7 +1184,7 @@ pub fn encodeQ4G64MoeDecodeS1Swiglu(
     try enc.setTensorReadOnly(spec.inds, comptime bufSlot(root, "inds"));
     try enc.setTensor(spec.act_out, comptime bufSlot(root, "act_out"));
     try enc.setValue(graphs.Q4G64MoeDecodeS1Params, &p, comptime paramsSlot(root));
-    try dispatchWithHook(enc, root.map.id, grid, tg);
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
@@ -1247,7 +1273,8 @@ pub fn encodeQ4G64MoeDecodeS2SumShared(
     };
     const grid = [3]u32{ ceilDiv(h_dim, 8), 1, 1 };
     const tg = [3]u32{ 64, 1, 1 };
-    enc.setPipeline(pso);
+    const ticket = comptime bundleTicket(fusion_gen.qwen4_q4_g64_moe_decode_s2_sum_shared_metal_fn);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.w_q, comptime bufSlot(root, "w_q"));
     try enc.setTensorReadOnly(spec.act_in, comptime bufSlot(root, "act_in"));
     try enc.setTensorReadOnly(spec.scales, comptime bufSlot(root, "scales"));
@@ -1258,7 +1285,7 @@ pub fn encodeQ4G64MoeDecodeS2SumShared(
     try enc.setTensorReadOnly(spec.sg_logit, comptime bufSlot(root, "sg_logit"));
     try enc.setTensor(spec.y_out, comptime bufSlot(root, "y_out"));
     try enc.setValue(graphs.Q4G64MoeDecodeS2Params, &p, comptime paramsSlot(root));
-    try dispatchWithHook(enc, root.map.id, grid, tg);
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
@@ -1323,14 +1350,15 @@ pub fn encodeArgmaxFiniteF32Stage1(
     };
     const grid1 = [3]u32{ 64, m_rows, 1 };
     const tg1 = [3]u32{ 256, 1, 1 };
-    enc.setPipeline(pso1);
+    const ticket1 = comptime bundleTicket(fusion_gen.qwen4_argmax_finite_f32_stage1_metal_fn);
+    try enc.bindPipeline(ticket1, pso1);
     try enc.setTensorReadOnly(spec.logits, comptime bufSlot(root1, "logits"));
     try enc.setTensorReadOnly(spec.suppress_mask orelse spec.logits, comptime bufSlot(root1, "mask"));
     try enc.setTensor(spec.part_val, comptime bufSlot(root1, "part_val"));
     try enc.setTensor(spec.part_idx, comptime bufSlot(root1, "part_idx"));
     try enc.setTensor(spec.nonfinite_flag, comptime bufSlot(root1, "nonfinite_flag"));
     try enc.setValue(graphs.ArgmaxFiniteF32Stage1Params, &p1, comptime paramsSlot(root1));
-    try dispatchWithHook(enc, root1.map.id, grid1, tg1);
+    try dispatchWithHook(enc, ticket1, root1.map.id, grid1, tg1);
     return .{ .grid = grid1, .tg = tg1, .max_tg_threads = pso1.max_tg_threads };
 }
 
@@ -1388,12 +1416,13 @@ pub fn encodeArgmaxFiniteF32(
     };
     const grid2 = [3]u32{ m_rows, 1, 1 };
     const tg2 = [3]u32{ 64, 1, 1 };
-    enc.setPipeline(pso2);
+    const ticket2 = comptime bundleTicket(fusion_gen.qwen4_argmax_finite_f32_stage2_metal_fn);
+    try enc.bindPipeline(ticket2, pso2);
     try enc.setTensorReadOnly(spec.part_val, comptime bufSlot(root2, "part_val"));
     try enc.setTensorReadOnly(spec.part_idx, comptime bufSlot(root2, "part_idx"));
     try enc.setTensor(spec.out_ids, comptime bufSlot(root2, "out_ids"));
     try enc.setValue(graphs.ArgmaxFiniteF32Stage2Params, &p2, comptime paramsSlot(root2));
-    try dispatchWithHook(enc, root2.map.id, grid2, tg2);
+    try dispatchWithHook(enc, ticket2, root2.map.id, grid2, tg2);
 
     return .{ .grid = grid2, .tg = tg2, .max_tg_threads = @min(r1.max_tg_threads, pso2.max_tg_threads) };
 }
@@ -1468,14 +1497,15 @@ pub fn encodeTopKFiniteF32(
     };
     const grid1 = [3]u32{ 64, m_rows, 1 };
     const tg1 = [3]u32{ 256, 1, 1 };
-    enc.setPipeline(pso1);
+    const ticket1 = comptime bundleTicket(fusion_gen.qwen4_topk_finite_f32_stage1_metal_fn);
+    try enc.bindPipeline(ticket1, pso1);
     try enc.setTensorReadOnly(spec.logits, comptime bufSlot(root1, "logits"));
     try enc.setTensorReadOnly(spec.suppress_mask orelse spec.logits, comptime bufSlot(root1, "mask"));
     try enc.setTensor(spec.part_val, comptime bufSlot(root1, "part_val"));
     try enc.setTensor(spec.part_idx, comptime bufSlot(root1, "part_idx"));
     try enc.setTensor(spec.nonfinite_flag, comptime bufSlot(root1, "nonfinite_flag"));
     try enc.setValue(graphs.TopKFiniteF32Stage1Params, &p1, comptime paramsSlot(root1));
-    try dispatchWithHook(enc, root1.map.id, grid1, tg1);
+    try dispatchWithHook(enc, ticket1, root1.map.id, grid1, tg1);
 
     enc.memoryBarrierBuffers();
 
@@ -1492,13 +1522,14 @@ pub fn encodeTopKFiniteF32(
     };
     const grid2 = [3]u32{ m_rows, 1, 1 };
     const tg2 = [3]u32{ 256, 1, 1 };
-    enc.setPipeline(pso2);
+    const ticket2 = comptime bundleTicket(fusion_gen.qwen4_topk_finite_f32_stage2_metal_fn);
+    try enc.bindPipeline(ticket2, pso2);
     try enc.setTensorReadOnly(spec.part_val, comptime bufSlot(root2, "part_val"));
     try enc.setTensorReadOnly(spec.part_idx, comptime bufSlot(root2, "part_idx"));
     try enc.setTensor(spec.out_val, comptime bufSlot(root2, "out_val"));
     try enc.setTensor(spec.out_idx, comptime bufSlot(root2, "out_idx"));
     try enc.setValue(graphs.TopKFiniteF32Stage2Params, &p2, comptime paramsSlot(root2));
-    try dispatchWithHook(enc, root2.map.id, grid2, tg2);
+    try dispatchWithHook(enc, ticket2, root2.map.id, grid2, tg2);
 
     return .{ .grid = grid2, .tg = tg2, .max_tg_threads = @min(pso1.max_tg_threads, pso2.max_tg_threads) };
 }
@@ -1523,6 +1554,36 @@ pub const Hint8MoeDecodeS1Spec = struct {
     /// Output gate+up pre-activations `[M * topk, N]` bfloat16.
     y_out: qs.Tensor,
 };
+
+pub fn buildHint8MoeDecodeS1FnConstants(e_dim: u32, n_dim: u32, k_dim: u32, topk: u32) qs.Error!qs.FnConstants {
+    const root = graphs.graph_qwen4_hint8_moe_decode_s1.single;
+    var fc: qs.FnConstants = .{};
+    try fusion.params.putFnConst(root, "e_dim", &fc, e_dim);
+    try fusion.params.putFnConst(root, "n_dim", &fc, n_dim);
+    try fusion.params.putFnConst(root, "k_dim", &fc, k_dim);
+    try fusion.params.putFnConst(root, "topk", &fc, topk);
+    return fc;
+}
+
+/// Pre-compiles and caches the `(e_dim, n_dim, k_dim, topk)`-specialized `Hint8MoeDecodeS1Core`
+/// Metal pipeline at model load (covers all `M >= 1` decode and verify widths).
+pub fn prewarmHint8MoeDecodeS1Fc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    e_dim: u32,
+    n_dim: u32,
+    k_dim: u32,
+    topk: u32,
+) DispatchError!qs.Pipeline {
+    if (e_dim == 0 or n_dim == 0 or k_dim < 256 or (k_dim % 256) != 0 or topk == 0) return error.InvalidShape;
+    const bundle: qs.KernelBundle = .{
+        .fn_name_z = fusion_gen.qwen4_hint8_moe_decode_s1_metal_fn,
+        .msl_source = fusion_gen.qwen4_hint8_moe_decode_s1_metal_msl,
+        .math_mode = fusion_gen.qwen4_hint8_moe_decode_s1_metal_math_mode,
+    };
+    const fc = try buildHint8MoeDecodeS1FnConstants(e_dim, n_dim, k_dim, topk);
+    return cache.getOrCompileBundleFc(dev, bundle, &fc);
+}
 
 pub fn encodeHint8MoeDecodeS1(
     dev: qs.Device,
@@ -1559,29 +1620,31 @@ pub fn encodeHint8MoeDecodeS1(
     if ((spec.x_rot.byteOffset() & 15) != 0 or (spec.w_q.byteOffset() & 15) != 0) return error.InvalidShape;
 
     const root = graphs.graph_qwen4_hint8_moe_decode_s1.single;
-    const pso = try cache.getOrCompileBundle(dev, .{
+    const bundle: qs.KernelBundle = .{
         .fn_name_z = fusion_gen.qwen4_hint8_moe_decode_s1_metal_fn,
         .msl_source = fusion_gen.qwen4_hint8_moe_decode_s1_metal_msl,
         .math_mode = fusion_gen.qwen4_hint8_moe_decode_s1_metal_math_mode,
-    });
-    if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
-
+    };
     const p: graphs.Hint8MoeDecodeS1Params = .{
         .e_dim = @intCast(e_i32),
         .n_dim = @intCast(n_i32),
         .k_dim = @intCast(k_i32),
         .topk = @intCast(topk_i32),
     };
+    const fc = try buildHint8MoeDecodeS1FnConstants(p.e_dim, p.n_dim, p.k_dim, p.topk);
+    const pso = cache.findBundleFc(dev, bundle, &fc) orelse try cache.getOrCompileBundle(dev, bundle);
+    if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
     const grid = [3]u32{ ceilDiv(@intCast(n_i32), 8), @intCast(topk_i32), @intCast(m_i32) };
     const tg = [3]u32{ 64, 1, 1 };
-    enc.setPipeline(pso);
+    const ticket = comptime bundleTicket(fusion_gen.qwen4_hint8_moe_decode_s1_metal_fn);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.w_q, comptime bufSlot(root, "w_q"));
     try enc.setTensorReadOnly(spec.x_rot, comptime bufSlot(root, "x_rot"));
     try enc.setTensorReadOnly(spec.w_s, comptime bufSlot(root, "w_s"));
     try enc.setTensorReadOnly(spec.inds, comptime bufSlot(root, "inds"));
     try enc.setTensor(spec.y_out, comptime bufSlot(root, "y_out"));
     try enc.setValue(graphs.Hint8MoeDecodeS1Params, &p, comptime paramsSlot(root));
-    try dispatchWithHook(enc, root.map.id, grid, tg);
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
@@ -1603,6 +1666,36 @@ pub const Hint8MoeDecodeS2WsumSharedSpec = struct {
     /// Combined MoE + shared output `[M, H]` bfloat16.
     y_out: qs.Tensor,
 };
+
+pub fn buildHint8MoeDecodeS2FnConstants(e_dim: u32, h_dim: u32, i_dim: u32, topk: u32) qs.Error!qs.FnConstants {
+    const root = graphs.graph_qwen4_hint8_moe_decode_s2_wsum_shared.single;
+    var fc: qs.FnConstants = .{};
+    try fusion.params.putFnConst(root, "e_dim", &fc, e_dim);
+    try fusion.params.putFnConst(root, "h_dim", &fc, h_dim);
+    try fusion.params.putFnConst(root, "i_dim", &fc, i_dim);
+    try fusion.params.putFnConst(root, "topk", &fc, topk);
+    return fc;
+}
+
+/// Pre-compiles and caches the `(e_dim, h_dim, i_dim, topk)`-specialized
+/// `Hint8MoeDecodeS2WsumSharedCore` Metal pipeline at model load (covers all `M >= 1` widths).
+pub fn prewarmHint8MoeDecodeS2Fc(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    e_dim: u32,
+    h_dim: u32,
+    i_dim: u32,
+    topk: u32,
+) DispatchError!qs.Pipeline {
+    if (e_dim == 0 or h_dim == 0 or i_dim < 256 or (i_dim % 256) != 0 or topk == 0) return error.InvalidShape;
+    const bundle: qs.KernelBundle = .{
+        .fn_name_z = fusion_gen.qwen4_hint8_moe_decode_s2_wsum_shared_metal_fn,
+        .msl_source = fusion_gen.qwen4_hint8_moe_decode_s2_wsum_shared_metal_msl,
+        .math_mode = fusion_gen.qwen4_hint8_moe_decode_s2_wsum_shared_metal_math_mode,
+    };
+    const fc = try buildHint8MoeDecodeS2FnConstants(e_dim, h_dim, i_dim, topk);
+    return cache.getOrCompileBundleFc(dev, bundle, &fc);
+}
 
 pub fn encodeHint8MoeDecodeS2WsumShared(
     dev: qs.Device,
@@ -1646,22 +1739,24 @@ pub fn encodeHint8MoeDecodeS2WsumShared(
     if ((spec.act_rot.byteOffset() & 15) != 0 or (spec.w_q.byteOffset() & 15) != 0) return error.InvalidShape;
 
     const root = graphs.graph_qwen4_hint8_moe_decode_s2_wsum_shared.single;
-    const pso = try cache.getOrCompileBundle(dev, .{
+    const bundle: qs.KernelBundle = .{
         .fn_name_z = fusion_gen.qwen4_hint8_moe_decode_s2_wsum_shared_metal_fn,
         .msl_source = fusion_gen.qwen4_hint8_moe_decode_s2_wsum_shared_metal_msl,
         .math_mode = fusion_gen.qwen4_hint8_moe_decode_s2_wsum_shared_metal_math_mode,
-    });
-    if (pso.max_tg_threads < 32) return error.OccupancyFloorViolated;
-
+    };
     const p: graphs.Hint8MoeDecodeS2Params = .{
         .e_dim = @intCast(e_i32),
         .h_dim = @intCast(h_i32),
         .i_dim = @intCast(i_i32),
         .topk = @intCast(topk_i32),
     };
+    const fc = try buildHint8MoeDecodeS2FnConstants(p.e_dim, p.h_dim, p.i_dim, p.topk);
+    const pso = cache.findBundleFc(dev, bundle, &fc) orelse try cache.getOrCompileBundle(dev, bundle);
+    if (pso.max_tg_threads < 32) return error.OccupancyFloorViolated;
     const grid = [3]u32{ ceilDiv(@intCast(h_i32), 4), @intCast(m_i32), 1 };
     const tg = [3]u32{ 32, 1, 1 };
-    enc.setPipeline(pso);
+    const ticket = comptime bundleTicket(fusion_gen.qwen4_hint8_moe_decode_s2_wsum_shared_metal_fn);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.w_q, comptime bufSlot(root, "w_q"));
     try enc.setTensorReadOnly(spec.act_rot, comptime bufSlot(root, "act_rot"));
     try enc.setTensorReadOnly(spec.w_s, comptime bufSlot(root, "w_s"));
@@ -1671,7 +1766,7 @@ pub fn encodeHint8MoeDecodeS2WsumShared(
     try enc.setTensorReadOnly(spec.sg_logit, comptime bufSlot(root, "sg_logit"));
     try enc.setTensor(spec.y_out, comptime bufSlot(root, "y_out"));
     try enc.setValue(graphs.Hint8MoeDecodeS2Params, &p, comptime paramsSlot(root));
-    try dispatchWithHook(enc, root.map.id, grid, tg);
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
@@ -1725,7 +1820,8 @@ pub fn encodePleTreeConvAdd(
     };
     const grid = [3]u32{ ceilDiv(spec.ch, 256), spec.w_nodes, 1 };
     const tg = [3]u32{ 256, 1, 1 };
-    enc.setPipeline(pso);
+    const ticket = comptime bundleTicket(fusion_gen.qwen4_ple_tree_conv_add_bf16_metal_fn);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(spec.conv_cat, comptime bufSlot(root, "conv_cat"));
     try enc.setTensorReadOnly(spec.conv_w, comptime bufSlot(root, "conv_w"));
     try enc.setTensorReadOnly(spec.tap_idx, comptime bufSlot(root, "tap_idx"));
@@ -1733,7 +1829,7 @@ pub fn encodePleTreeConvAdd(
     try enc.setTensorReadOnly(spec.stream_in, comptime bufSlot(root, "stream_in"));
     try enc.setTensor(spec.out, comptime bufSlot(root, "out"));
     try enc.setValue(graphs.PleTreeConvAddParams, &p, comptime paramsSlot(root));
-    try dispatchWithHook(enc, root.map.id, grid, tg);
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
@@ -1779,12 +1875,13 @@ pub fn encodeRowGatherBf16(
     };
     const grid = [3]u32{ ceilDiv(args.width, 256), args.n_rows, 1 };
     const tg = [3]u32{ 256, 1, 1 };
-    enc.setPipeline(pso);
+    const ticket = comptime bundleTicket(fusion_gen.qwen4_row_gather_bf16_metal_fn);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(args.src, comptime bufSlot(root, "src"));
     try enc.setTensorReadOnly(args.row_idx, comptime bufSlot(root, "row_idx"));
     try enc.setTensor(args.dst, comptime bufSlot(root, "dst"));
     try enc.setValue(graphs.RowGatherBf16Params, &p, comptime paramsSlot(root));
-    try dispatchWithHook(enc, root.map.id, grid, tg);
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
@@ -1860,7 +1957,8 @@ pub fn encodeKvPathGatherAppend(
     };
     const grid = [3]u32{ ceilDiv(total_elems, 256), args.k_commit, 1 };
     const tg = [3]u32{ 256, 1, 1 };
-    enc.setPipeline(pso);
+    const ticket = comptime bundleTicket(fusion_gen.qwen4_kv_path_gather_append_bf16_metal_fn);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(args.cand_k, comptime bufSlot(root, "cand_k"));
     try enc.setTensorReadOnly(args.cand_v, comptime bufSlot(root, "cand_v"));
     try enc.setTensorReadOnly(args.cand_kraw, comptime bufSlot(root, "cand_kraw"));
@@ -1869,7 +1967,7 @@ pub fn encodeKvPathGatherAppend(
     try enc.setTensor(args.kv_v_dst, comptime bufSlot(root, "kv_v_dst"));
     try enc.setTensor(args.kraw_dst, comptime bufSlot(root, "kraw_dst"));
     try enc.setValue(graphs.KvPathGatherAppendParams, &p, comptime paramsSlot(root));
-    try dispatchWithHook(enc, root.map.id, grid, tg);
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
@@ -1935,12 +2033,13 @@ pub fn encodeQsaPoolKPrep(
     };
     const grid = [3]u32{ ceilDiv(args.n_blocks, 8), 1, 1 };
     const tg = [3]u32{ 256, 1, 1 };
-    enc.setPipeline(pso);
+    const ticket = comptime bundleTicket(fusion_gen.qwen4_qsa_pool_k_prep_bf16_metal_fn);
+    try enc.bindPipeline(ticket, pso);
     try enc.setTensorReadOnly(args.norm_w, comptime bufSlot(root, "norm_w"));
     try enc.setTensorReadOnly(args.k_cat, comptime bufSlot(root, "k_cat"));
     try enc.setTensor(args.k_pool, comptime bufSlot(root, "k_pool"));
     try enc.setValue(graphs.QsaPoolKPrepParams, &p, comptime paramsSlot(root));
-    try dispatchWithHook(enc, root.map.id, grid, tg);
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
@@ -2238,4 +2337,93 @@ test "qwen4_model: encodeHint8MoeDecodeS1+S2 M=2,4,8,16 matches M=1 0-ULP on Met
             try std.testing.expectEqualSlices(u16, y2_1.hostSlice(u16).?, y2_m.hostSlice(u16).?[tok * h_dim .. (tok + 1) * h_dim]);
         }
     }
+}
+
+test "qwen4_model: Hint8MoeDecodeS1+S2 function-constant specialization matches runtime 0-ULP with zero request-time compiles" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+
+    var arena = try ctx.createArena(32 * 1024 * 1024);
+    defer arena.deinit();
+
+    const e_dim: u32 = 16;
+    const h_dim: u32 = 256;
+    const i_dim: u32 = 256;
+    const n_dim: u32 = 512;
+    const topk: u32 = 4;
+
+    const w_gu = try arena.allocTensor(&.{ @intCast(e_dim), @intCast(n_dim), @intCast(h_dim) }, .int8);
+    const s_gu = try arena.allocTensor(&.{ @intCast(e_dim), @intCast(h_dim / 256), @intCast(n_dim) }, .float32);
+    const w_dn = try arena.allocTensor(&.{ @intCast(e_dim), @intCast(h_dim), @intCast(i_dim) }, .int8);
+    const s_dn = try arena.allocTensor(&.{ @intCast(e_dim), @intCast(i_dim / 256), @intCast(h_dim) }, .float32);
+
+    var seed: u64 = 0x51a7_7301;
+    const nextRand = struct {
+        fn u(s: *u64) u32 {
+            s.* = s.* *% 6364136223846793005 +% 1442695040888963407;
+            return @truncate(s.* >> 32);
+        }
+        fn bf(s: *u64) u16 {
+            const v: f32 = (@as(f32, @floatFromInt(u(s) & 0xFFFF)) / 32768.0 - 1.0) * 0.4;
+            const b: u32 = @bitCast(v);
+            return @truncate((b + 0x7fff + ((b >> 16) & 1)) >> 16);
+        }
+    };
+    for (w_gu.hostSlice(i8).?) |*v| v.* = @intCast(@as(i32, @intCast(nextRand.u(&seed) & 0xFF)) - 128);
+    for (s_gu.hostSlice(f32).?) |*v| v.* = 0.01 + @as(f32, @floatFromInt(nextRand.u(&seed) & 0xFF)) * 0.0002;
+    for (w_dn.hostSlice(i8).?) |*v| v.* = @intCast(@as(i32, @intCast(nextRand.u(&seed) & 0xFF)) - 128);
+    for (s_dn.hostSlice(f32).?) |*v| v.* = 0.01 + @as(f32, @floatFromInt(nextRand.u(&seed) & 0xFF)) * 0.0002;
+
+    const m: u32 = 4;
+    const x_rot = try arena.allocTensor(&.{ @intCast(m), @intCast(h_dim) }, .bfloat16);
+    const inds = try arena.allocTensor(&.{@intCast(m * topk)}, .uint32);
+    const scores = try arena.allocTensor(&.{@intCast(m * topk)}, .bfloat16);
+    const act_rot = try arena.allocTensor(&.{ @intCast(m * topk), @intCast(i_dim) }, .bfloat16);
+    const sh_down = try arena.allocTensor(&.{ @intCast(m), @intCast(h_dim) }, .bfloat16);
+    const sg_logit = try arena.allocTensor(&.{@intCast(m)}, .bfloat16);
+    const y1_base = try arena.allocTensor(&.{ @intCast(m * topk), @intCast(n_dim) }, .bfloat16);
+    const y2_base = try arena.allocTensor(&.{ @intCast(m), @intCast(h_dim) }, .bfloat16);
+    const y1_fc = try arena.allocTensor(&.{ @intCast(m * topk), @intCast(n_dim) }, .bfloat16);
+    const y2_fc = try arena.allocTensor(&.{ @intCast(m), @intCast(h_dim) }, .bfloat16);
+
+    for (x_rot.hostSlice(u16).?) |*v| v.* = nextRand.bf(&seed);
+    for (inds.hostSlice(u32).?) |*v| v.* = nextRand.u(&seed) % e_dim;
+    for (scores.hostSlice(u16).?) |*v| v.* = nextRand.bf(&seed);
+    for (act_rot.hostSlice(u16).?) |*v| v.* = nextRand.bf(&seed);
+    for (sh_down.hostSlice(u16).?) |*v| v.* = nextRand.bf(&seed);
+    for (sg_logit.hostSlice(u16).?) |*v| v.* = nextRand.bf(&seed);
+
+    // 1. Unprewarmed dispatch uses runtime-Params base pipelines.
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        _ = try encodeHint8MoeDecodeS1(ctx.dev, &ctx.pipelines, &enc, .{ .x_rot = x_rot, .w_q = w_gu, .w_s = s_gu, .inds = inds, .y_out = y1_base });
+        _ = try encodeHint8MoeDecodeS2WsumShared(ctx.dev, &ctx.pipelines, &enc, .{ .act_rot = act_rot, .w_q = w_dn, .w_s = s_dn, .inds = inds, .scores = scores, .sh_down = sh_down, .sg_logit = sg_logit, .y_out = y2_base });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    const base_count = ctx.pipelines.count();
+
+    // 2. Load-time prewarm adds exactly 2 specialized FC pipelines (S1 + S2).
+    _ = try prewarmHint8MoeDecodeS1Fc(ctx.dev, &ctx.pipelines, e_dim, n_dim, h_dim, topk);
+    _ = try prewarmHint8MoeDecodeS2Fc(ctx.dev, &ctx.pipelines, e_dim, h_dim, i_dim, topk);
+    try std.testing.expectEqual(base_count + 2, ctx.pipelines.count());
+
+    // 3. Subsequent dispatch hits prewarmed FC pipelines with zero request-time compiles & 0-ULP parity.
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        _ = try encodeHint8MoeDecodeS1(ctx.dev, &ctx.pipelines, &enc, .{ .x_rot = x_rot, .w_q = w_gu, .w_s = s_gu, .inds = inds, .y_out = y1_fc });
+        _ = try encodeHint8MoeDecodeS2WsumShared(ctx.dev, &ctx.pipelines, &enc, .{ .act_rot = act_rot, .w_q = w_dn, .w_s = s_dn, .inds = inds, .scores = scores, .sh_down = sh_down, .sg_logit = sg_logit, .y_out = y2_fc });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    try std.testing.expectEqual(base_count + 2, ctx.pipelines.count());
+    try std.testing.expectEqualSlices(u16, y1_base.hostSlice(u16).?, y1_fc.hostSlice(u16).?);
+    try std.testing.expectEqualSlices(u16, y2_base.hostSlice(u16).?, y2_fc.hostSlice(u16).?);
 }
