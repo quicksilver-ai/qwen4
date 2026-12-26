@@ -181,6 +181,19 @@ pub fn loadTensorIntoCached(
     try readShardExact(shards_opt, idx, rec.shard_index, rec.file_offset, dst_bytes);
 }
 
+/// Maximum wrapped PLE page count (`pages * 512 <= maxInt(u32)` -> `<= 32 GiB`, matching
+/// `routes/weights.zig:validatePleTableWrap`).
+pub const MAX_PLE_WRAP_PAGES: u64 = std.math.maxInt(u32) / 512;
+
+/// Validates byte length and returns the `uint64 [pages, 512]` page count (`4096 B/page`),
+/// failing closed with `error.DimOutOfRange` whenever `pages * 512 > maxInt(u32)` (>32 GiB).
+pub fn pleWrapPagesForBytes(raw_len: u64) LoadTensorError!i32 {
+    if (raw_len == 0) return error.ByteLengthMismatch;
+    const pages_u64 = (raw_len - 1) / 4096 + 1;
+    if (pages_u64 > MAX_PLE_WRAP_PAGES) return error.DimOutOfRange;
+    return @intCast(pages_u64);
+}
+
 /// Loads a large PLE table tensor (up to 32 GiB) wrapped as `uint64 [pages, 512]` (4096 B/page)
 /// so it stays strictly below Quicksilver's `maxInt(u32)` element index cap.
 pub fn loadWrappedPleTable(
@@ -199,11 +212,9 @@ pub fn loadWrappedPleTableCached(
 ) LoadTensorError!qs.Tensor {
     const rec = idx.get(name) orelse return error.TensorNotFound;
     const raw_len = rec.entry.byteLen();
-    if (raw_len == 0) return error.ByteLengthMismatch;
-    const pages_u64 = (raw_len + 4095) / 4096;
-    if (pages_u64 > std.math.maxInt(i32)) return error.DimOutOfRange;
+    const pages_i32 = try pleWrapPagesForBytes(raw_len);
 
-    const t = try arena.allocTensor(&.{ @as(i32, @intCast(pages_u64)), 512 }, .uint64);
+    const t = try arena.allocTensor(&.{ pages_i32, 512 }, .uint64);
     const dst_all = std.mem.sliceAsBytes(t.hostSlice(u64) orelse return error.HostSliceUnavailable);
     @memset(dst_all[@intCast(raw_len)..], 0);
 
@@ -307,16 +318,15 @@ fn loadOrPlanQuantizedPle(
                 total_rows += sh.rows;
             }
         }
-        const total_bytes: u64 = total_rows * 80;
-        const pages_u64 = (total_bytes + 4095) / 4096;
-        if (pages_u64 > std.math.maxInt(i32)) return error.DimOutOfRange;
+        const total_bytes: u64 = std.math.mul(u64, total_rows, 80) catch return error.DimOutOfRange;
+        const pages_i32 = try pleWrapPagesForBytes(total_bytes);
 
         if (arena_opt == null) {
-            const t = try qs.Tensor.initContiguous(null, 0, null, &.{ @as(i32, @intCast(pages_u64)), 512 }, .uint64);
+            const t = try qs.Tensor.initContiguous(null, 0, null, &.{ pages_i32, 512 }, .uint64);
             return .{ .table = t, .format = .q4_g32, .row_bytes = 80, .shard_count = n_shards };
         }
 
-        const t = try arena_opt.?.allocTensor(&.{ @as(i32, @intCast(pages_u64)), 512 }, .uint64);
+        const t = try arena_opt.?.allocTensor(&.{ pages_i32, 512 }, .uint64);
         const dst_all = std.mem.sliceAsBytes(t.hostSlice(u64) orelse return error.HostSliceUnavailable);
         @memset(dst_all[@intCast(total_bytes)..], 0);
 
@@ -414,10 +424,8 @@ pub fn loadWrappedPleTableAnyCached(
             }
             total_bytes += rec.entry.byteLen();
         }
-        if (total_bytes == 0) return error.ByteLengthMismatch;
-        const pages_u64 = (total_bytes + 4095) / 4096;
-        if (pages_u64 > std.math.maxInt(i32)) return error.DimOutOfRange;
-        const t = try arena.allocTensor(&.{ @as(i32, @intCast(pages_u64)), 512 }, .uint64);
+        const pages_i32 = try pleWrapPagesForBytes(total_bytes);
+        const t = try arena.allocTensor(&.{ pages_i32, 512 }, .uint64);
         const dst_all = std.mem.sliceAsBytes(t.hostSlice(u64) orelse return error.HostSliceUnavailable);
         @memset(dst_all[@intCast(total_bytes)..], 0);
         var off: usize = 0;
@@ -467,10 +475,8 @@ pub fn planWrappedPleTableAny(
             }
             total_bytes += rec.entry.byteLen();
         }
-        if (total_bytes == 0) return error.ByteLengthMismatch;
-        const pages_u64 = (total_bytes + 4095) / 4096;
-        if (pages_u64 > std.math.maxInt(i32)) return error.DimOutOfRange;
-        const t = try qs.Tensor.initContiguous(null, 0, null, &.{ @as(i32, @intCast(pages_u64)), 512 }, .uint64);
+        const pages_i32 = try pleWrapPagesForBytes(total_bytes);
+        const t = try qs.Tensor.initContiguous(null, 0, null, &.{ pages_i32, 512 }, .uint64);
         return .{ .table = t, .format = det.fmt, .row_bytes = det.row_bytes, .shard_count = n_shards };
     }
 
@@ -480,14 +486,28 @@ pub fn planWrappedPleTableAny(
             if (rec.entry.ndim != 2) return error.RankTooHigh;
             const det = try detectPleFormat(rec.entry.dtype, rec.entry.shape[1]);
             const raw_len = rec.entry.byteLen();
-            if (raw_len == 0) return error.ByteLengthMismatch;
-            const pages_u64 = (raw_len + 4095) / 4096;
-            if (pages_u64 > std.math.maxInt(i32)) return error.DimOutOfRange;
-            const t = try qs.Tensor.initContiguous(null, 0, null, &.{ @as(i32, @intCast(pages_u64)), 512 }, .uint64);
+            const pages_i32 = try pleWrapPagesForBytes(raw_len);
+            const t = try qs.Tensor.initContiguous(null, 0, null, &.{ pages_i32, 512 }, .uint64);
             return .{ .table = t, .format = det.fmt, .row_bytes = det.row_bytes, .shard_count = 1 };
         }
     }
     return null;
+}
+
+test "metal_weights: pleWrapPagesForBytes enforces 32 GiB u32 element cap (#68 item 6)" {
+    const testing = std.testing;
+    try testing.expectError(error.ByteLengthMismatch, pleWrapPagesForBytes(0));
+    try testing.expectEqual(@as(i32, 1), try pleWrapPagesForBytes(1));
+    try testing.expectEqual(@as(i32, 1), try pleWrapPagesForBytes(4096));
+    try testing.expectEqual(@as(i32, 2), try pleWrapPagesForBytes(4097));
+
+    // Exact 32 GiB u32 element cap: pages = maxInt(u32) / 512 = 8,388,607 -> 4,294,966,784 u64 elems <= maxInt(u32).
+    const max_bytes: u64 = MAX_PLE_WRAP_PAGES * 4096;
+    try testing.expectEqual(@as(i32, @intCast(MAX_PLE_WRAP_PAGES)), try pleWrapPagesForBytes(max_bytes));
+
+    // One byte over requires 8,388,608 pages -> 4,294,967,296 u64 elems > maxInt(u32) -> DimOutOfRange.
+    try testing.expectError(error.DimOutOfRange, pleWrapPagesForBytes(max_bytes + 1));
+    try testing.expectError(error.DimOutOfRange, pleWrapPagesForBytes((@as(u64, std.math.maxInt(i32))) * 4096));
 }
 
 test "metal_weights: safetensors dtype mapping covers all Qwen4 dtypes fail-closed" {
