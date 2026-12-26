@@ -57,54 +57,16 @@ pub fn build(b: *std.Build) void {
     const qs_mod = qs_dep.module("quicksilver");
     const fusion_mod = qs_dep.module("quickgroup_fusion");
 
-    // Standalone `quickdraft` from PR #1491 (`be4e7d19`, zero dependency on `quicksilver` runtime
-    // so `quicksilver` stays 100% module-identical across `turbonax` and `qwen4`).
-    const qs_qd_dep = b.dependency("quicksilver_quickdraft", .{});
-    const qd_qsgate_mod = b.createModule(.{
-        .root_source_file = qs_qd_dep.path("packages/qsgate/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const qd_lifecycle_mod = b.createModule(.{
-        .root_source_file = qs_qd_dep.path("packages/qslifecycle/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const qd_cabi_error_mod = b.createModule(.{
-        .root_source_file = qs_qd_dep.path("packages/quickdevice/src/cabi_error.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{.{ .name = "qsgate", .module = qd_qsgate_mod }},
-    });
-    const quickdraft_mod = b.createModule(.{
-        .root_source_file = qs_qd_dep.path("packages/quickdraft/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "qslifecycle", .module = qd_lifecycle_mod },
-            .{ .name = "cabi_error", .module = qd_cabi_error_mod },
-        },
-    });
-
-    // Single-source-of-truth copy-out Engine ABI v2 + Model ABI v3 from Quicksilver (#896).
-    const qs_abi_dep = b.dependency("quicksilver_abi", .{});
-    const abi_fsopen_mod = b.createModule(.{
-        .root_source_file = qs_abi_dep.path("packages/fsopen/src/fsopen.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    const abi_pb_mod = b.createModule(.{
-        .root_source_file = qs_abi_dep.path("packages/fsopen/src/plugin_boundary.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{.{ .name = "fsopen", .module = abi_fsopen_mod }},
-    });
+    // Shared support modules from the unified `quicksilver` pin (reusing `qs_dep`'s exact
+    // `quickdraft`, `qslifecycle` [including KillableRef.release UAF fix 3eff3b084], and
+    // `plugin_boundary` module instances for single-copy module identity).
+    const quickdraft_mod = qs_dep.module("quickdraft");
+    const qslifecycle_mod = quickdraft_mod.import_table.get("qslifecycle").?;
+    const fsopen_mod = qs_mod.import_table.get("fsopen").?;
+    const abi_pb_mod = qs_mod.import_table.get("plugin_boundary").?;
     const abi_wf = b.addWriteFiles();
-    _ = abi_wf.addCopyFile(qs_abi_dep.path("packages/quickengine/src/engine_abi.zig"), "engine_abi.zig");
-    _ = abi_wf.addCopyFile(qs_abi_dep.path("packages/quickengine/src/model_vtable.zig"), "model_vtable.zig");
+    _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/engine_abi.zig"), "engine_abi.zig");
+    _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/model_vtable.zig"), "model_vtable.zig");
     const abi_root = abi_wf.add(
         "abi_root.zig",
         \\pub const engine_abi = @import("engine_abi.zig");
@@ -117,11 +79,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{.{ .name = "plugin_boundary", .module = abi_pb_mod }},
-    });
-    const engine_lifecycle_mod = b.createModule(.{
-        .root_source_file = qs_abi_dep.path("packages/qslifecycle/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
     });
 
     const turbonax_dep = b.dependency("turbonax", .{
@@ -209,6 +166,7 @@ pub fn build(b: *std.Build) void {
             .optimize = .ReleaseFast,
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "fsopen", .module = fsopen_mod },
                 .{ .name = "quickdraft", .module = quickdraft_mod },
                 .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
                 .{ .name = "turbonax_dense_int8", .module = turbonax_dense_int8_mod },
@@ -271,7 +229,8 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickdraft", .module = quickdraft_mod },
-            .{ .name = "qslifecycle", .module = engine_lifecycle_mod },
+            .{ .name = "qslifecycle", .module = qslifecycle_mod },
+            .{ .name = "fsopen", .module = fsopen_mod },
             .{ .name = "quickengine_abi", .module = quickengine_abi_mod },
             .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
             .{ .name = "turbonax_dense_int8", .module = turbonax_dense_int8_mod },
@@ -322,6 +281,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "qwen4-vtable-abi-test", .path = "tests/vtable_abi_test.zig", .needs_qwen4 = true },
         .{ .name = "qwen4-spec-ple-test", .path = "tests/spec_ple_test.zig", .needs_qwen4 = true },
         .{ .name = "qwen4-checkpoint-loader-test", .path = "tests/checkpoint_loader_test.zig", .needs_qwen4 = true },
+        .{ .name = "qwen4-pack-fs-test", .path = "tests/pack_fs_test.zig", .needs_qwen4 = true },
         .{ .name = "qwen4-forward-plan-test", .path = "tests/forward_plan_test.zig", .needs_qwen4 = true },
         .{ .name = "qwen4-oq4e-pack-layout-test", .path = "tests/oq4e_pack_layout_test.zig", .needs_qwen4 = true },
         .{ .name = "qwen4-plan-open-test", .path = "tests/plan_open_test.zig", .needs_qwen4 = true },
@@ -415,6 +375,8 @@ pub fn build(b: *std.Build) void {
     });
     const scan_qpk_opts = b.addOptions();
     scan_qpk_opts.addOption([]const u8, "host_metal_backend_rev", "main");
+    scan_qpk_opts.addOption([]const u8, "required_zig_version", "0.17.1");
+    const scan_qpk_opts_mod = scan_qpk_opts.createModule();
     const qpk_scanner_mod = b.createModule(.{
         .root_source_file = qs_host_dep.path("packages/quickpack/src/scanner.zig"),
         .target = host_target,
@@ -426,7 +388,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "fsopen", .module = scan_fsopen_mod },
             .{ .name = "qsenv", .module = scan_qsenv_mod },
             .{ .name = "qsyaml", .module = scan_qsyaml_mod },
-            .{ .name = "qpk_build_opts", .module = scan_qpk_opts.createModule() },
+            .{ .name = "qpk_build_opts", .module = scan_qpk_opts_mod },
         },
     });
     const qpk_scan_exe = b.addExecutable(.{
@@ -448,46 +410,14 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_qpk_scan.step);
 
     // ── Quickpack lock freshness check (exact `quickpack_lookup.checkLock` used by `qsrv`) ──
-    const lock_qsgate_mod = b.createModule(.{
-        .root_source_file = qs_abi_dep.path("packages/qsgate/src/root.zig"),
-        .target = host_target,
-        .optimize = .ReleaseFast,
-    });
-    const lock_backend_catalog_mod = b.createModule(.{
-        .root_source_file = qs_abi_dep.path("packages/quickdevice/src/backend_catalog.zig"),
-        .target = host_target,
-        .optimize = .ReleaseFast,
-        .imports = &.{.{ .name = "qsgate", .module = lock_qsgate_mod }},
-    });
-    const lock_fsopen_mod = b.createModule(.{
-        .root_source_file = qs_abi_dep.path("packages/fsopen/src/fsopen.zig"),
-        .target = host_target,
-        .optimize = .ReleaseFast,
-        .link_libc = true,
-    });
-    const lock_qsenv_mod = b.createModule(.{
-        .root_source_file = qs_abi_dep.path("packages/qsenv/src/qsenv.zig"),
-        .target = host_target,
-        .optimize = .ReleaseFast,
-        .link_libc = true,
-    });
-    const lock_qsyaml_mod = b.createModule(.{
-        .root_source_file = qs_abi_dep.path("packages/qsyaml/src/qsyaml.zig"),
-        .target = host_target,
-        .optimize = .ReleaseFast,
-        .imports = &.{.{ .name = "qsgate", .module = lock_qsgate_mod }},
-    });
-    const lock_qpk_opts = b.addOptions();
-    lock_qpk_opts.addOption([]const u8, "host_metal_backend_rev", "main");
-    lock_qpk_opts.addOption([]const u8, "required_zig_version", "0.17.1");
     const lock_devmatch_mod = b.createModule(.{
-        .root_source_file = qs_abi_dep.path("packages/quickdevice/src/devmatch.zig"),
+        .root_source_file = qs_host_dep.path("packages/quickdevice/src/devmatch.zig"),
         .target = host_target,
         .optimize = .ReleaseFast,
         .imports = &.{
-            .{ .name = "qsyaml", .module = lock_qsyaml_mod },
-            .{ .name = "backend_catalog", .module = lock_backend_catalog_mod },
-            .{ .name = "qsenv", .module = lock_qsenv_mod },
+            .{ .name = "qsyaml", .module = scan_qsyaml_mod },
+            .{ .name = "backend_catalog", .module = scan_backend_catalog_mod },
+            .{ .name = "qsenv", .module = scan_qsenv_mod },
         },
     });
     const lock_qd_wf = b.addWriteFiles();
@@ -503,22 +433,22 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "devmatch", .module = lock_devmatch_mod }},
     });
     const qpk_lookup_mod = b.createModule(.{
-        .root_source_file = qs_abi_dep.path("packages/quickpack/src/lookup.zig"),
+        .root_source_file = qs_host_dep.path("packages/quickpack/src/lookup.zig"),
         .target = host_target,
         .optimize = .ReleaseFast,
         .link_libc = true,
         .imports = &.{
             .{ .name = "quickdevice", .module = lock_quickdevice_mod },
-            .{ .name = "qsgate", .module = lock_qsgate_mod },
-            .{ .name = "backend_catalog", .module = lock_backend_catalog_mod },
-            .{ .name = "fsopen", .module = lock_fsopen_mod },
-            .{ .name = "qsenv", .module = lock_qsenv_mod },
-            .{ .name = "qsyaml", .module = lock_qsyaml_mod },
-            .{ .name = "qpk_build_opts", .module = lock_qpk_opts.createModule() },
+            .{ .name = "qsgate", .module = scan_qsgate_mod },
+            .{ .name = "backend_catalog", .module = scan_backend_catalog_mod },
+            .{ .name = "fsopen", .module = scan_fsopen_mod },
+            .{ .name = "qsenv", .module = scan_qsenv_mod },
+            .{ .name = "qsyaml", .module = scan_qsyaml_mod },
+            .{ .name = "qpk_build_opts", .module = scan_qpk_opts_mod },
         },
     });
     qpk_lookup_mod.addAnonymousImport("qpk_paths_tsv", .{
-        .root_source_file = qs_abi_dep.path("scripts/qpk-paths.tsv"),
+        .root_source_file = qs_host_dep.path("scripts/qpk-paths.tsv"),
     });
     const qpk_lock_check_exe = b.addExecutable(.{
         .name = "qwen4-qpk-lock-check",
@@ -566,6 +496,7 @@ pub fn build(b: *std.Build) void {
     const run_gpu = b.addRunArtifact(gpu_parity_test);
     run_gpu.setCwd(b.path("."));
     gpu_step.dependOn(&run_gpu.step);
+    b.step("gpu-model-parity", "Run the qwen4_model GPU parity suite").dependOn(&run_gpu.step);
 
     // Stock's bits for the oQ4e decode steps (invented weights, no checkpoint).
     const oq4e_decode_test = b.addTest(.{
@@ -603,10 +534,70 @@ pub fn build(b: *std.Build) void {
     run_oq4e_gdn_attn_lm.setCwd(b.path("."));
     gpu_step.dependOn(&run_oq4e_gdn_attn_lm.step);
 
+    // Issue #51: Q2 LM-head x_rot_f16/Pass-1 check + encodeMoeM1 generic .hint8 and .bf16 branches.
+    const issue51_coverage_test = b.addTest(.{
+        .name = "qwen4-gpu-issue51-coverage-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_issue51_coverage_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
+                .{ .name = "turbonax_quant", .module = turbonax_quant_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_issue51_coverage = b.addRunArtifact(issue51_coverage_test);
+    run_issue51_coverage.setCwd(b.path("."));
+    gpu_step.dependOn(&run_issue51_coverage.step);
+    const gpu_issue51_parity_step = b.step("gpu-issue51-parity", "Run Issue #51 missing-path GPU coverage tests");
+    gpu_issue51_parity_step.dependOn(&run_issue51_coverage.step);
+    const gpu_issue51_compile_step = b.step("gpu-issue51-compile", "Compile-check Issue #51 missing-path GPU coverage tests");
+    gpu_issue51_compile_step.dependOn(&b.addInstallArtifact(issue51_coverage_test, .{}).step);
+
+    // Prefill router option (`prefill_router`: default BF16, override INT8) GPU parity on HINT4L & HINT8.
+    const prefill_router_test = b.addTest(.{
+        .name = "qwen4-gpu-prefill-router-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_prefill_router_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "turbonax_quant", .module = turbonax_quant_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_prefill_router = b.addRunArtifact(prefill_router_test);
+    run_prefill_router.setCwd(b.path("."));
+    gpu_step.dependOn(&run_prefill_router.step);
+    b.step("gpu-prefill-router-parity", "Run the prefill_router GPU parity tests").dependOn(&run_prefill_router.step);
+
     const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
+    b.step("gpu-model-compile", "Build gpu-model-parity without running it").dependOn(&b.addInstallArtifact(gpu_parity_test, .{}).step);
+    b.step("gpu-prefill-router-compile", "Build gpu-prefill-router-parity without running it").dependOn(&b.addInstallArtifact(prefill_router_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(gpu_parity_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(prefill_router_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_decode_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_gdn_attn_lm_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(issue51_coverage_test, .{}).step);
+
+    const gdn_prep_parity_test = b.addTest(.{
+        .name = "qwen4-gpu-gdn-prep-parity-test",
+        .root_module = gpu_parity_test.root_module,
+        .filters = &.{ "gdn_prep_ple_nan", "GDN s62_m62", "PleGateSigCore 0-ULP" },
+    });
+    const gpu_gdn_prep_compile_step = b.step("gpu-gdn-prep-compile", "Compile focused GDN prep + PLE gate GPU parity test binary");
+    gpu_gdn_prep_compile_step.dependOn(&b.addInstallArtifact(gdn_prep_parity_test, .{}).step);
+    const gpu_gdn_prep_parity_step = b.step("gpu-gdn-prep-parity", "Run focused GDN prep + PLE gate GPU parity tests");
+    const run_gdn_prep_parity = b.addRunArtifact(gdn_prep_parity_test);
+    run_gdn_prep_parity.setCwd(b.path("."));
+    gpu_gdn_prep_parity_step.dependOn(&run_gdn_prep_parity.step);
 
     // ── Standalone Paired ABBA Microbenchmark: QsaPoolKPrepCore vs 6-op chain ─
     const pool_k_bench_exe = b.addExecutable(.{

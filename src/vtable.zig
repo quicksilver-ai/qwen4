@@ -19,6 +19,9 @@ const routes_mod = @import("routes/root.zig");
 const metal_exec = @import("metal_executor.zig");
 const rdna_exec = @import("rdna_executor.zig");
 const model_weights = @import("shared/model_weights.zig");
+const checkpoint_loader = @import("shared/checkpoint_loader.zig");
+const gguf_weights = @import("shared/gguf_weights.zig");
+const pack_fs = @import("shared/pack_fs.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const spec_tree = @import("shared/spec_tree.zig");
 
@@ -177,7 +180,9 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.UnknownPackFormat => withDetail(.unsupported, "unknown qwen4 pack format", detail),
         error.InvalidRouteValue => withDetail(.unsupported, "invalid options_json key 'route' (expected auto|hint8|oq4e|rdna_gguf)", detail),
         error.InvalidPrefillChunkValue => withDetail(.unsupported, "invalid options_json key 'prefill_chunk' (expected integer >= 1)", detail),
-        error.UnknownOptionKey => withDetail(.unsupported, "unknown key in options_json (allowed: route, prefill_chunk)", detail),
+        error.InvalidDraftModelValue => withDetail(.unsupported, "invalid options_json key 'draft_model' (expected string)", detail),
+        error.InvalidPrefillRouterValue => withDetail(.unsupported, "invalid options_json key 'prefill_router' (expected int8|bf16)", detail),
+        error.UnknownOptionKey => withDetail(.unsupported, "unknown key in options_json (allowed: route, prefill_chunk, draft_model, prefill_router)", detail),
         error.MemoryBudgetExceeded, error.ArenaOutOfMemory => withDetail(.too_large, "qwen4 memory requirement exceeds memory_budget", detail),
         error.MissingPleTable => withDetail(.unsupported, "qwen4 config has PLE layers but no PLE table was found", detail),
         error.UnexpectedPleTensors => withDetail(.unsupported, "qwen4 checkpoint has PLE tensors but config has no ple_layer_ids", detail),
@@ -185,9 +190,19 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.UnsupportedSafetensorsDType => withDetail(.unsupported, "qwen4 checkpoint contains an unsupported safetensors dtype", detail),
         error.InvalidDimensions => withDetail(.unsupported, "qwen4 checkpoint tensor dimensions do not match config", detail),
         error.UnsupportedLinearLayout => withDetail(.unsupported, "qwen4 checkpoint linear layout is unsupported on this device", detail),
+        error.DFlash2DirNotFound => withDetail(.failed, "qwen4 draft_model directory is not readable", detail),
+        error.DFlash2ConfigNotFound => withDetail(.failed, "qwen4 draft_model config.json not found", detail),
+        error.DFlash2WeightsNotFound => withDetail(.failed, "qwen4 draft_model safetensors weights not found", detail),
+        error.InvalidDFlash2Config => withDetail(.failed, "qwen4 draft_model config.json is invalid", detail),
+        error.InvalidDFlash2TargetLayers => withDetail(.failed, "qwen4 draft_model target_layer_ids are invalid", detail),
+        error.InvalidDFlash2Codebook => withDetail(.failed, "qwen4 draft_model selector codebook is invalid", detail),
         error.UnsupportedDFlash2Geometry => withDetail(.unsupported, "qwen4 DFlash2 drafter geometry is unsupported", detail),
         error.VerifyUnsupported => withDetail(.unsupported, "qwen4 drafter configured on pack that cannot verify", detail),
         error.ConfigFileNotFound => withDetail(.failed, "config.json not found", detail),
+        error.ConfigReadFailed => withDetail(.failed, "config.json or generation_config.json exists but cannot be read", detail),
+        error.InvalidPleTableDir => withDetail(.unsupported, "config.json: ple_ngram_table.dir must be one plain folder name", detail),
+        error.WeightsUnreadable => withDetail(.failed, "the model weights exist but cannot be read", detail),
+        error.UnsafeShardName => withDetail(.unsupported, "model.safetensors.index.json names a shard outside the model folder", detail),
         error.TokenizerFileNotFound => withDetail(.failed, "tokenizer.json not found", detail),
         error.TokenizerReadFailed, error.TokenizerConfigReadFailed, error.ChatTemplateReadFailed => withDetail(.failed, "failed to read tokenizer/template metadata", detail),
         error.InvalidJson, error.InvalidOptionsJson, error.MalformedConfig, error.InvalidTokenizerJson, error.InvalidTokenizerConfigJson, error.InvalidConfigJson => withDetail(.failed, "malformed json", detail),
@@ -211,9 +226,10 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
     const cfg = config_mod.parseConfigJson(alloc, o.config_json.slice()) catch |err| {
         return verdictFromOpenError(err, &refusal);
     };
-    const opts = route_mod.parseOptionsJson(alloc, o.options_json.slice()) catch |err| {
+    var opts = route_mod.parseOptionsJson(alloc, o.options_json.slice()) catch |err| {
         return verdictFromOpenError(err, &refusal);
     };
+    defer opts.deinit(alloc);
     const active = route_mod.resolveRoute(opts.route, cfg.pack_format) catch |err| {
         return verdictFromOpenError(err, &refusal);
     };
@@ -224,7 +240,10 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
 
     // Single-owner `planOpen` for real checkpoints (P11): query the real device profile + NAX
     // capability (B1) so `load_bytes` and `open` never disagree on servability or arena bytes.
-    if (model_dir.len > 0 and metal_exec.MetalExecutor.hasSafetensorsWeights(alloc, model_dir)) {
+    const has_weights = model_dir.len > 0 and (checkpoint_loader.probeSafetensorsWeights(alloc, model_dir) catch |err| {
+        return verdictFromOpenError(err, &refusal);
+    });
+    if (has_weights) {
         var dev_profile: ?turbonax_nax_bf16.affine_matmul.DeviceProfile = null;
         var supports_nax = true;
         if (qs.Device.initDefault()) |dev_val| {
@@ -233,18 +252,20 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
             dev_profile = .fromDevice(&dev);
             supports_nax = dev.info.supportsNax();
         } else |_| {}
-        var plan = metal_exec.MetalExecutor.planOpen(
+        var plan = metal_exec.MetalExecutor.planOpenWithRouter(
             alloc,
             model_dir,
             cfg,
             active,
             ctx_win,
             resolved_chunk,
+            opts.effectivePrefillRouter(),
             conc,
             0,
             null,
             dev_profile,
             supports_nax,
+            opts.draft_model,
             &refusal,
         ) catch |err| {
             return verdictFromOpenError(err, &refusal);
@@ -296,7 +317,7 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
     const state_bytes = std.mem.alignForward(u64, metal_exec.planStateArenaBytes(alloc, state_spec) catch |err| {
         return verdictFromOpenError(err, &refusal);
     }, 4096);
-    const scratch_bytes = routes_mod.forward_dataflow.computeExecutorScratchBytes(
+    const scratch_bytes = routes_mod.forward_dataflow.computeExecutorScratchBytesFull(
         cfg,
         active,
         ctx_win,
@@ -310,6 +331,10 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
         ple_k_size,
         cfg.has_ple,
         ple_n_heads,
+        .{},
+        0,
+        0,
+        opts.effectivePrefillRouter(),
     );
     bytes.* = state_bytes + scratch_bytes;
     return Verdict.ok;
@@ -427,7 +452,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
 
     var bad_key_buf: [64]u8 = undefined;
     var bad_key_len: usize = 0;
-    _ = route_mod.parseOptionsJsonDetailed(alloc, o.options_json.slice(), &bad_key_buf, &bad_key_len) catch |err| {
+    var parsed_opts = route_mod.parseOptionsJsonDetailed(alloc, o.options_json.slice(), &bad_key_buf, &bad_key_len) catch |err| {
         var msg_buf: [160]u8 = undefined;
         const msg = if (bad_key_len > 0)
             std.fmt.bufPrint(&msg_buf, "qwen4 options_json error ({s}) on key '{s}'", .{ @errorName(err), bad_key_buf[0..bad_key_len] }) catch "qwen4 invalid options_json"
@@ -438,6 +463,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         out_verdict.* = verdictFromOpenError(err, &refusal);
         return err;
     };
+    parsed_opts.deinit(alloc);
 
     const eng = engine_mod.Engine.openFromDir(alloc, .{
         .model_dir = o.model_dir.slice(),
@@ -462,19 +488,25 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
 
         fn init(self: @This(), e: *engine_mod.Engine) !?metal_exec.MetalExecutor {
             if (e.active_route == .rdna_gguf) return null;
-            if (!metal_exec.MetalExecutor.hasSafetensorsWeights(self.alloc, self.o.model_dir.slice())) return null;
+            const has_weights = checkpoint_loader.probeSafetensorsWeights(self.alloc, self.o.model_dir.slice()) catch |err| {
+                self.out_verdict.* = verdictFromOpenError(err, self.refusal);
+                return err;
+            };
+            if (!has_weights) return null;
             const ple_mut = if (e.ple_ngram) |*p| p else null;
-            return metal_exec.MetalExecutor.initWithSuppressMask(
+            return metal_exec.MetalExecutor.initWithOptions(
                 self.alloc,
                 self.o.model_dir.slice(),
                 e.cfg,
                 e.active_route,
                 e.context_window,
                 e.prefill_chunk,
+                e.prefill_router,
                 @intCast(e.slots.len),
                 self.o.memory_budget,
                 ple_mut,
                 e.suppress_mask,
+                e.draft_model,
                 self.refusal,
             ) catch |err| switch (err) {
                 error.MetalNaxUnavailable => null,
@@ -514,9 +546,12 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         alloc.destroy(handle);
     }
 
-    if (handle.engine.active_route == .rdna_gguf and
-        rdna_exec.RdnaExecutor.hasGgufWeights(alloc, o.model_dir.slice()))
-    {
+    const has_gguf = handle.engine.active_route == .rdna_gguf and
+        (gguf_weights.probeGgufWeights(alloc, o.model_dir.slice()) catch |err| {
+            out_verdict.* = verdictFromOpenError(err, &refusal);
+            return err;
+        });
+    if (has_gguf) {
         handle.rdna_gpu = rdna_exec.RdnaExecutor.init(
             alloc,
             o.model_dir.slice(),
@@ -543,10 +578,17 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         };
     }
 
+    var router_buf: [96]u8 = undefined;
+    const router_tag = route_mod.formatRouterStartup(
+        handle.engine.active_route,
+        handle.engine.prefill_router_requested,
+        &router_buf,
+    );
     var startup_buf: [MAX_INFO_STARTUP_BYTES]u8 = @splat(0);
-    const startup = std.fmt.bufPrint(
-        startup_buf[0 .. MAX_INFO_STARTUP_BYTES - 1],
-        "qwen4 route={s} pack={s} layers={d} ctx={d} chunk={d} conc={d} gpu={s}",
+    const max_startup_len: usize = MAX_INFO_STARTUP_BYTES - 1;
+    const prefix = std.fmt.bufPrint(
+        startup_buf[0..max_startup_len],
+        "qwen4 route={s} pack={s} layers={d} ctx={d} chunk={d} conc={d} gpu={s} router={s} drafter=",
         .{
             @tagName(handle.engine.active_route),
             @tagName(handle.engine.cfg.pack_format),
@@ -555,8 +597,115 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
             handle.engine.prefill_chunk,
             handle.engine.slots.len,
             if (handle.gpu != null) "metal4-kgdag" else if (handle.rdna_gpu) |*r| r.startupTag() else "config-only",
+            router_tag,
         },
     ) catch "";
+    const rem_cap: usize = max_startup_len -| prefix.len;
+    const formatTailCapped = struct {
+        fn run(dst: []u8, lead: []const u8, val: []const u8, tail_str: []const u8) []const u8 {
+            const fixed = lead.len + tail_str.len;
+            if (dst.len <= fixed) {
+                const n = @min(dst.len, lead.len);
+                @memcpy(dst[0..n], lead[0..n]);
+                return dst[0..n];
+            }
+            const budget = dst.len - fixed;
+            var pos: usize = 0;
+            @memcpy(dst[pos .. pos + lead.len], lead);
+            pos += lead.len;
+            if (val.len <= budget) {
+                @memcpy(dst[pos .. pos + val.len], val);
+                pos += val.len;
+            } else if (budget > 3) {
+                const keep = budget - 3;
+                @memcpy(dst[pos .. pos + 3], "...");
+                pos += 3;
+                @memcpy(dst[pos .. pos + keep], val[val.len - keep ..]);
+                pos += keep;
+            } else {
+                @memcpy(dst[pos .. pos + budget], val[val.len - budget ..]);
+                pos += budget;
+            }
+            @memcpy(dst[pos .. pos + tail_str.len], tail_str);
+            pos += tail_str.len;
+            return dst[0..pos];
+        }
+    }.run;
+    const formatHeadCapped = struct {
+        fn run(dst: []u8, lead: []const u8, val: []const u8, tail_str: []const u8) []const u8 {
+            const fixed = lead.len + tail_str.len;
+            if (dst.len <= fixed) {
+                const n = @min(dst.len, lead.len);
+                @memcpy(dst[0..n], lead[0..n]);
+                return dst[0..n];
+            }
+            const budget = dst.len - fixed;
+            var pos: usize = 0;
+            @memcpy(dst[pos .. pos + lead.len], lead);
+            pos += lead.len;
+            if (val.len <= budget) {
+                @memcpy(dst[pos .. pos + val.len], val);
+                pos += val.len;
+            } else if (budget > 3) {
+                const keep = budget - 3;
+                @memcpy(dst[pos .. pos + keep], val[0..keep]);
+                pos += keep;
+                @memcpy(dst[pos .. pos + 3], "...");
+                pos += 3;
+            } else {
+                @memcpy(dst[pos .. pos + budget], val[0..budget]);
+                pos += budget;
+            }
+            @memcpy(dst[pos .. pos + tail_str.len], tail_str);
+            pos += tail_str.len;
+            return dst[0..pos];
+        }
+    }.run;
+
+    const rem_slice = startup_buf[prefix.len .. prefix.len + rem_cap];
+    const drafter_desc: []const u8 = blk_dr: {
+        if (handle.gpu) |*g| {
+            if (g.dflash2 != null) {
+                break :blk_dr formatTailCapped(rem_slice, "dflash2 (", g.dflash2_path orelse "", ")");
+            }
+            const active_name: []const u8 = if (g.activeDrafterKind()) |dk|
+                (if (dk == .mtp) "mtp" else "none")
+            else
+                "none";
+            if (g.dflash2_unsupported_reason) |reason| {
+                var lead_buf: [32]u8 = undefined;
+                const lead = std.fmt.bufPrint(&lead_buf, "{s} (dflash2: ", .{active_name}) catch "none (dflash2: ";
+                break :blk_dr formatHeadCapped(rem_slice, lead, reason, ")");
+            }
+            if (g.dflash2_missing_path) |mp| {
+                var lead_buf: [48]u8 = undefined;
+                const lead = std.fmt.bufPrint(&lead_buf, "{s} (draft_model not found: ", .{active_name}) catch "none (draft_model not found: ";
+                break :blk_dr formatTailCapped(rem_slice, lead, mp, ")");
+            }
+            const n = @min(rem_slice.len, active_name.len);
+            @memcpy(rem_slice[0..n], active_name[0..n]);
+            break :blk_dr rem_slice[0..n];
+        }
+        if (try route_mod.resolveDraftModelPath(alloc, o.model_dir.slice(), handle.engine.draft_model)) |dm| {
+            defer alloc.free(dm);
+            if (pack_fs.ModelPack.open(alloc, dm)) |opened| {
+                var draft_pack = opened;
+                draft_pack.deinit();
+                const msg = "none (draft_model ignored: no Metal NAX)";
+                const n = @min(rem_slice.len, msg.len);
+                @memcpy(rem_slice[0..n], msg[0..n]);
+                break :blk_dr rem_slice[0..n];
+            } else |err| switch (err) {
+                error.NotFound => break :blk_dr formatTailCapped(rem_slice, "none (draft_model not found: ", dm, ")"),
+                else => break :blk_dr formatTailCapped(rem_slice, "none (draft_model unreadable: ", dm, ")"),
+            }
+        }
+        const none_s = "none";
+        const n = @min(rem_slice.len, none_s.len);
+        @memcpy(rem_slice[0..n], none_s[0..n]);
+        break :blk_dr rem_slice[0..n];
+    };
+    const startup = startup_buf[0 .. prefix.len + drafter_desc.len];
 
     out_info.* = .{
         .name = encodeStrTrunc(MAX_INFO_NAME_BYTES, qwen4_name),
@@ -1644,4 +1793,107 @@ test "vtable (#40): cContextFor and cLoadBytes own stack refusal with no cross-c
     try testing.expect(!v2.isOk());
     try testing.expect(std.mem.indexOf(u8, v2.whySlice(), "malformed json") != null);
     try testing.expect(std.mem.indexOf(u8, v2.whySlice(), "unknown key") == null);
+}
+
+test "vtable (#21): prefill_router validation and startup line reporting across routes" {
+    const testing = std.testing;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy_ctx: u8 = 0;
+    const host: Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = DummyHost.log, .wake = DummyHost.wake };
+    const vt = loadVtableV3();
+
+    const hint8_cfg =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"eos_token_id":248044,
+        \\"ple_layer_ids":[2],"ngram_size":5,"heads_per_ngram":4,"ngram_vocab_size_base":65536},
+        \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
+    ;
+    const oq4e_cfg =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"eos_token_id":248044},
+        \\"quantization":{"bits":4,"group_size":64}}
+    ;
+
+    // 1. Invalid prefill_router value & type refused naming key + allowed choices; unknown key lists prefill_router.
+    for ([_][]const u8{ "{\"prefill_router\":\"fp16\"}", "{\"prefill_router\":123}" }) |bad_opt| {
+        const open_bad: Open = .{
+            .model_dir = Str.of("/tmp/none"),
+            .model_type = Str.of("qwen4_moe"),
+            .config_json = Str.of(hint8_cfg),
+            .context = 512,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = Str.of(bad_opt),
+            .host = &host,
+        };
+        var b: u64 = 0;
+        const v = vt.load_bytes.?(&open_bad, &b);
+        try testing.expect(!v.isOk());
+        try testing.expect(std.mem.indexOf(u8, v.whySlice(), "prefill_router") != null);
+        try testing.expect(std.mem.indexOf(u8, v.whySlice(), "int8|bf16") != null);
+    }
+    {
+        const open_unk: Open = .{
+            .model_dir = Str.of("/tmp/none"),
+            .model_type = Str.of("qwen4_moe"),
+            .config_json = Str.of(hint8_cfg),
+            .context = 512,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = Str.of("{\"bogus\":1}"),
+            .host = &host,
+        };
+        var b: u64 = 0;
+        const v = vt.load_bytes.?(&open_unk, &b);
+        try testing.expect(!v.isOk());
+        try testing.expect(std.mem.indexOf(u8, v.whySlice(), "prefill_router") != null);
+    }
+
+    // 2. Startup line reports router precision on hint8 (unset/int8/bf16) and oq4e (unset/bf16/int8 note).
+    var tmp_h8 = testing.tmpDir(.{});
+    defer tmp_h8.cleanup();
+    try tmp_h8.dir.writeFile(io, .{ .sub_path = "config.json", .data = hint8_cfg });
+    var h8_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const h8_dir = h8_path_buf[0..try tmp_h8.dir.realPathFile(io, ".", &h8_path_buf)];
+
+    var tmp_oq = testing.tmpDir(.{});
+    defer tmp_oq.cleanup();
+    try tmp_oq.dir.writeFile(io, .{ .sub_path = "config.json", .data = oq4e_cfg });
+    var oq_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const oq_dir = oq_path_buf[0..try tmp_oq.dir.realPathFile(io, ".", &oq_path_buf)];
+
+    const cases = [_]struct { dir: []const u8, cfg: []const u8, opts: []const u8, expect_substr: []const u8 }{
+        .{ .dir = h8_dir, .cfg = hint8_cfg, .opts = "", .expect_substr = "gpu=config-only router=bf16" },
+        .{ .dir = h8_dir, .cfg = hint8_cfg, .opts = "{\"prefill_router\":\"bf16\"}", .expect_substr = "gpu=config-only router=bf16" },
+        .{ .dir = h8_dir, .cfg = hint8_cfg, .opts = "{\"prefill_router\":\"int8\"}", .expect_substr = "gpu=config-only router=int8" },
+        .{ .dir = oq_dir, .cfg = oq4e_cfg, .opts = "", .expect_substr = "gpu=config-only router=bf16" },
+        .{ .dir = oq_dir, .cfg = oq4e_cfg, .opts = "{\"prefill_router\":\"bf16\"}", .expect_substr = "gpu=config-only router=bf16" },
+        .{ .dir = oq_dir, .cfg = oq4e_cfg, .opts = "{\"prefill_router\":\"int8\"}", .expect_substr = "gpu=config-only router=bf16 (prefill_router=int8 does not apply to oq4e)" },
+    };
+    for (cases) |tc| {
+        const oa: Open = .{
+            .model_dir = Str.of(tc.dir),
+            .model_type = Str.of("qwen4_moe"),
+            .config_json = Str.of(tc.cfg),
+            .context = 512,
+            .max_concurrent = 1,
+            .memory_budget = 0,
+            .settings_json = .{},
+            .options_json = Str.of(tc.opts),
+            .host = &host,
+        };
+        var info: QsModelInfo = .{};
+        var verdict: Verdict = .{};
+        const mh = vt.open.?(&oa, &info, &verdict) orelse return error.TestUnexpectedResult;
+        defer vt.close.?(mh);
+        try testing.expect(verdict.isOk());
+        const startup_str = std.mem.sliceTo(&info.startup, 0);
+        try testing.expect(std.mem.indexOf(u8, startup_str, tc.expect_substr) != null);
+    }
 }
