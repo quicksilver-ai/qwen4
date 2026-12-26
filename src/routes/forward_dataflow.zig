@@ -3765,6 +3765,10 @@ fn encodeMoeM1Impl(
 pub const Q2LmHeadScratch = struct {
     /// `[m, k_dim]` float16, 16-byte aligned.
     x_rot_f16: qs.Tensor,
+    /// Optional `[m, k_dim]` bfloat16, 16-byte aligned. When provided for `k_dim == 2048`, Pass 2
+    /// HINT8 rerank runs in BF16 (`q2_top32_rerank_blk_*_bf16`), matching `M=1` HINT8 LM-head
+    /// argmax at 0-ULP while Pass 1 stays F16 (`#84`, `turbonax#86`).
+    x_rot_bf16: ?qs.Tensor = null,
     /// `[m, num_tgs, 4]` float32, 4-byte aligned.
     out_v: qs.Tensor,
     /// `[m, num_tgs, 4]` int32, 4-byte aligned.
@@ -3847,11 +3851,24 @@ pub fn encodeQ2LmHeadGreedyArgmaxWithK(
     }
 
     const x_rot_f16 = try viewAs(sc.x_rot_f16, &.{ m_i32, @intCast(k_u32) }, .float16);
-    if (k_u32 == 2048 and turbonax_quant.hint8_rot.Domain.accepts(m_u32, k_u32)) {
+    const use_hint8_rot = k_u32 == 2048 and turbonax_quant.hint8_rot.Domain.accepts(m_u32, k_u32);
+    const x_rot_bf16_opt: ?qs.Tensor = if (use_hint8_rot)
+        if (sc.x_rot_bf16) |xb| try viewAs(xb, &.{ m_i32, @intCast(k_u32) }, .bfloat16) else null
+    else
+        null;
+    if (use_hint8_rot) {
         _ = try turbonax_quant.encodeHint8Rot(dev, pcache, enc, .{
             .x = x_bf16,
             .x_rot = x_rot_f16,
         });
+        // Concurrent wave with `x_rot_f16` (0 extra barriers): exact BF16 H=256 FWHT input for
+        // Pass-2 HINT8 rerank so target verify argmax matches `M=1` HINT8 LM-head at 0-ULP.
+        if (x_rot_bf16_opt) |xb| {
+            _ = try turbonax_quant.encodeHint8Rot(dev, pcache, enc, .{
+                .x = x_bf16,
+                .x_rot = xb,
+            });
+        }
     } else {
         _ = try turbonax_quant.encodeHint8Rot(dev, pcache, enc, .{
             .x = x_bf16,
@@ -3894,7 +3911,8 @@ pub fn encodeQ2LmHeadGreedyArgmaxWithK(
     enc.memoryBarrierBuffers();
 
     // Pass 2: Top-32 (`lse`, default matching plugin) or Top-16 (`nolse_k16`) HINT8 rerank -> `dst_top_ids [m]`
-    const rerank_bundle = if (need_lse) q2m.q2_rerank_blk_lse_bundle else q2m.q2_rerank_blk_nolse_k16_bundle;
+    const x_rot_rerank = x_rot_bf16_opt orelse x_rot_f16;
+    const rerank_bundle = try q2m.q2RerankBlkBundleFor(need_lse, x_rot_rerank.dtype);
     const rerank_pso = try pcache.getOrCompileBundle(dev, rerank_bundle);
     try q2m.encodeQ2RerankBlkWithPso(
         enc,
@@ -3908,7 +3926,7 @@ pub fn encodeQ2LmHeadGreedyArgmaxWithK(
             .topk = 1,
             .need_lse = need_lse,
         },
-        x_rot_f16,
+        x_rot_rerank,
         lm_head_h8.w_q,
         lm_head_h8.w_s,
         out_v,
@@ -4008,11 +4026,24 @@ pub fn encodeQ2LmHeadTopK(
     }
 
     const x_rot_f16 = try viewAs(sc.x_rot_f16, &.{ m_i32, @intCast(k_u32) }, .float16);
-    if (k_u32 == 2048 and turbonax_quant.hint8_rot.Domain.accepts(m_u32, k_u32)) {
+    const use_hint8_rot = k_u32 == 2048 and turbonax_quant.hint8_rot.Domain.accepts(m_u32, k_u32);
+    const x_rot_bf16_opt: ?qs.Tensor = if (use_hint8_rot)
+        if (sc.x_rot_bf16) |xb| try viewAs(xb, &.{ m_i32, @intCast(k_u32) }, .bfloat16) else null
+    else
+        null;
+    if (use_hint8_rot) {
         _ = try turbonax_quant.encodeHint8Rot(dev, pcache, enc, .{
             .x = x_bf16,
             .x_rot = x_rot_f16,
         });
+        // Concurrent wave with `x_rot_f16` (0 extra barriers): exact BF16 H=256 FWHT input for
+        // Pass-2 HINT8 rerank so target verify argmax matches `M=1` HINT8 LM-head at 0-ULP.
+        if (x_rot_bf16_opt) |xb| {
+            _ = try turbonax_quant.encodeHint8Rot(dev, pcache, enc, .{
+                .x = x_bf16,
+                .x_rot = xb,
+            });
+        }
     } else {
         _ = try turbonax_quant.encodeHint8Rot(dev, pcache, enc, .{
             .x = x_bf16,
@@ -4051,7 +4082,9 @@ pub fn encodeQ2LmHeadTopK(
     }
     enc.memoryBarrierBuffers();
 
-    const rerank_pso = try pcache.getOrCompileBundle(dev, q2m.q2_rerank_blk_lse_bundle);
+    const x_rot_rerank = x_rot_bf16_opt orelse x_rot_f16;
+    const rerank_bundle = try q2m.q2RerankBlkBundleFor(true, x_rot_rerank.dtype);
+    const rerank_pso = try pcache.getOrCompileBundle(dev, rerank_bundle);
     try q2m.encodeQ2RerankBlkWithPso(
         enc,
         rerank_pso,
@@ -4064,7 +4097,7 @@ pub fn encodeQ2LmHeadTopK(
             .topk = top_k,
             .need_lse = true,
         },
-        x_rot_f16,
+        x_rot_rerank,
         lm_head_h8.w_q,
         lm_head_h8.w_s,
         out_v,
@@ -4132,6 +4165,27 @@ pub fn encodeQ2LmHeadTopK(
             }
         }
     }
+}
+
+/// Encodes the served HINT8 direct-F32 LM head (`lm_rows > 1`) with BF16 logit rounding
+/// (`f32 -> bf16 -> f32`) so `M >= 2` matches `M = 1` plain decode (`bf16 -> f32`) bit-for-bit
+/// under one rounding rule across all row counts (`#84`).
+pub fn encodeHint8LmHeadDirectF32Rounded(
+    dev: qs.Device,
+    pcache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    x: qs.Tensor,
+    lm_head: model_weights.LinearTensor,
+    dst_logits: qs.Tensor,
+    logits_bf16: qs.Tensor,
+    act_cache: *linear_dispatch.ActCache,
+    lin_ctx: linear_dispatch.LinearScratch,
+) DataflowError!void {
+    try linear_dispatch.encodeLinear(dev, pcache, enc, x, lm_head, dst_logits, act_cache, lin_ctx);
+    enc.memoryBarrierBuffers();
+    try qs.ops.cast(dev, pcache, enc, dst_logits, logits_bf16);
+    enc.memoryBarrierBuffers();
+    try qs.ops.cast(dev, pcache, enc, logits_bf16, dst_logits);
 }
 
 /// Optional GPU-resident token IDs input for 1-CB chained speculative draft -> verify
@@ -7921,6 +7975,7 @@ pub fn encodeForwardStepIntoEncoder(
                 prep.q2_nonfinite_flag,
                 .{
                     .x_rot_f16 = sc.q2_x_rot_f16.?,
+                    .x_rot_bf16 = lin_final.rot_bf16,
                     .out_v = sc.q2_out_v.?,
                     .out_i = sc.q2_out_i.?,
                     .out_max = sc.q2_out_max,
@@ -7950,7 +8005,7 @@ pub fn encodeForwardStepIntoEncoder(
             if (oq4e_q6_direct_f32) {
                 try encodeOq4eLmHeadDecode(dev, pcache, lm_enc, mix_final, weights.lm_head, dst_logits);
             } else if (lm_direct_f32) {
-                try linear_dispatch.encodeLinear(dev, pcache, lm_enc, mix_final, weights.lm_head, dst_logits, &lm_cache, lin_final);
+                try encodeHint8LmHeadDirectF32Rounded(dev, pcache, lm_enc, mix_final, weights.lm_head, dst_logits, logits_bf16.?, &lm_cache, lin_final);
             } else {
                 try linear_dispatch.encodeLinear(dev, pcache, lm_enc, mix_final, weights.lm_head, logits_bf16.?, &lm_cache, lin_final);
                 lm_enc.memoryBarrierBuffers();
