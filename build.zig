@@ -922,7 +922,7 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-issue70-parity", "Run Issue #70 DFlash2 DynConv+RMSNorm GPU parity test").dependOn(&run_issue70.step);
     b.step("gpu-issue70-compile", "Compile-check Issue #70 DFlash2 DynConv+RMSNorm GPU parity test").dependOn(&b.addInstallArtifact(issue70_test, .{}).step);
 
-    // Issue #70 polish GPU parity test: TopKFiniteF32 (k1 + warp bitonic), PleGatherCore, and RowGatherF32.
+    // Issue #70 polish GPU parity test: TopKFiniteF32 (k1 + warp bitonic) and RowGatherF32.
     const gpu_issue70_polish_test = b.addTest(.{
         .name = "qwen4-gpu-issue70-polish-test",
         .root_module = b.createModule(.{
