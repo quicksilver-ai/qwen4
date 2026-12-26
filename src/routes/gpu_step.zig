@@ -20,11 +20,7 @@ const route = @import("../route.zig");
 const forward_plan = @import("forward_plan.zig");
 const telemetry_mod = @import("../shared/call_telemetry.zig");
 
-pub fn monotonicNowNs() u64 {
-    var ts: std.c.timespec = undefined;
-    if (std.c.clock_gettime(.MONOTONIC, &ts) != 0) return 0;
-    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
-}
+pub const monotonicNowNs = @import("../shared/clock.zig").monotonicNowNs;
 
 pub fn elapsedMs(start_ns: u64, end_ns: u64) f64 {
     return @as(f64, @floatFromInt(end_ns -| start_ns)) / 1_000_000.0;

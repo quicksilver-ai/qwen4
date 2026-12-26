@@ -23,9 +23,9 @@ const ple_hash = @import("ple_hash.zig");
 const ckpt = @import("checkpoint_loader.zig");
 const mw = @import("metal_weights.zig");
 const pack_fs = @import("pack_fs.zig");
-const monotonicNowNs = @import("../routes/gpu_step.zig").monotonicNowNs;
+const monotonicNowNs = @import("clock.zig").monotonicNowNs;
 
-const qs_hint4_lut_g16= qwen4_model.fusion_generated.qs_hint4_lut_g16;
+const qs_hint4_lut_g16 = qwen4_model.fusion_generated.qs_hint4_lut_g16;
 const qs_hint4_lut_g16_m8 = qwen4_model.fusion_generated.qs_hint4_lut_g16_m8;
 
 pub const DEFAULT_PLE_CACHE_MB: u32 = 256;
