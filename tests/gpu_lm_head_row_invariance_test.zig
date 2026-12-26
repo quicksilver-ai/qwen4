@@ -384,4 +384,59 @@ test "row invariance #84: lowest-index tie-break across lanes, simdgroups, and t
         try std.testing.expectEqual(@as(i32, @intCast(tie_lo)), ids_k32.hostSlice(i32).?[r_idx]);
         try std.testing.expectEqual(@as(i32, @intCast(tie_lo)), ids_k16.hostSlice(i32).?[r_idx]);
     }
+
+    // Part C: Wide tie exceeding Pass-1 capacity (6 tied rows inside TG 0 — more than TOP_K_P1=4
+    // for BOTH BN=128 GEMV M=1 and BN=64 NAX M=4 — plus 39 more tied rows spread across 13 other
+    // TGs = 45 total ties > 32 for k32 and > 16 for k16). Lowest index `7` must win for k32 and k16
+    // at BOTH M=1 (Q2GemvTop32Core) and M=4 (Q2NaxSmallMCore).
+    const wide_lo: usize = 7;
+    const tg0_ties = [_]usize{ 7, 11, 19, 27, 43, 59 };
+    @memset(wq.hostSlice(i8).?, 0);
+    @memset(ws.hostSlice(f32).?, 0.01);
+    for (tg0_ties) |row_idx| {
+        for (0..K_q2) |c| wq_s[row_idx * K_q2 + c] = 64;
+    }
+    var total_wide_ties: usize = tg0_ties.len;
+    for (1..14) |tg_i| {
+        const base = tg_i * 512;
+        for ([_]usize{ 5, 29, 53 }) |off| {
+            const row_idx = base + off;
+            for (0..K_q2) |c| wq_s[row_idx * K_q2 + c] = 64;
+            total_wide_ties += 1;
+        }
+    }
+    try std.testing.expect(tg0_ties.len >= 5);
+    try std.testing.expect(total_wide_ties > 32);
+
+    const x_q2_m1 = try rowsView(x_q2, 0, 1, K_q2);
+    const ids_m1_k32 = try arena.allocTensor(&.{1}, .int32);
+    const ids_m1_k16 = try arena.allocTensor(&.{1}, .int32);
+    nf.hostSlice(u32).?[0] = 0;
+    {
+        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, q2m.hint8_to_q2_bundle);
+        var s = try qwen4.routes.gpu_step.StepScope.begin(&ctx, null);
+        errdefer s.abort();
+        try q2m.encodeHint8ToQ2WithPso(&s.enc, pso, .{ .n_rows = @intCast(V_q2), .k_dim = @intCast(K_q2) }, wq, ws, q2.wq_q2, q2.ws_q2, q2.wb_q2);
+        s.enc.memoryBarrierBuffers();
+        try fd.encodeQ2LmHeadGreedyArgmaxWithK(ctx.dev, &ctx.pipelines, &s.enc, x_q2_m1, .{ .w_q = wq, .w_s = ws }, q2, ids_m1_k32, nf, sc, true);
+        s.enc.memoryBarrierBuffers();
+        try fd.encodeQ2LmHeadGreedyArgmaxWithK(ctx.dev, &ctx.pipelines, &s.enc, x_q2_m1, .{ .w_q = wq, .w_s = ws }, q2, ids_m1_k16, nf, sc, false);
+        s.enc.memoryBarrierBuffers();
+        try fd.encodeQ2LmHeadGreedyArgmaxWithK(ctx.dev, &ctx.pipelines, &s.enc, x_q2, .{ .w_q = wq, .w_s = ws }, q2, ids_k32, nf, sc, true);
+        s.enc.memoryBarrierBuffers();
+        try fd.encodeQ2LmHeadGreedyArgmaxWithK(ctx.dev, &ctx.pipelines, &s.enc, x_q2, .{ .w_q = wq, .w_s = ws }, q2, ids_k16, nf, sc, false);
+        _ = try s.commitAndWait();
+    }
+    try std.testing.expectEqual(@as(u32, 0), nf.hostSlice(u32).?[0]);
+    try std.testing.expectEqual(@as(i32, @intCast(wide_lo)), ids_m1_k32.hostSlice(i32).?[0]);
+    try std.testing.expectEqual(@as(i32, @intCast(wide_lo)), ids_m1_k16.hostSlice(i32).?[0]);
+    for (0..4) |r_idx| {
+        try std.testing.expectEqual(@as(i32, @intCast(wide_lo)), ids_k32.hostSlice(i32).?[r_idx]);
+        try std.testing.expectEqual(@as(i32, @intCast(wide_lo)), ids_k16.hostSlice(i32).?[r_idx]);
+    }
+
+    // Fail-closed verify guard: served k_dim == 2048 verify must refuse null `rot_bf16`.
+    try std.testing.expectError(error.InvalidShape, fd.requireVerifyRerankBf16(2048, null));
+    try std.testing.expect((try fd.requireVerifyRerankBf16(2048, sc.x_rot_bf16.?)) != null);
+    try std.testing.expect((try fd.requireVerifyRerankBf16(256, null)) == null);
 }

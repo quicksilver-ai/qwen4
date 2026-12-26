@@ -4188,6 +4188,13 @@ pub fn encodeHint8LmHeadDirectF32Rounded(
     try qs.ops.cast(dev, pcache, enc, logits_bf16, dst_logits);
 }
 
+/// Fail-closed check for served target verify (`use_q2_greedy`): at `k_dim == 2048`, `rot_bf16`
+/// must be present so Pass-2 rerank never silently falls back to F16 (`#84`).
+pub fn requireVerifyRerankBf16(k_dim: u32, rot_bf16: ?qs.Tensor) DataflowError!?qs.Tensor {
+    if (k_dim == 2048 and rot_bf16 == null) return error.InvalidShape;
+    return rot_bf16;
+}
+
 /// Optional GPU-resident token IDs input for 1-CB chained speculative draft -> verify
 /// (`encodeForwardStepIntoEncoder` with zero CPU-side token readback between draft and verify).
 pub const DeviceVerifyInput = struct {
@@ -7964,6 +7971,7 @@ pub fn encodeForwardStepIntoEncoder(
             sc.q2_part_val != null and sc.q2_part_idx != null;
         if (use_q2_greedy) {
             const q2 = weights.lm_head_q2.?;
+            const verify_rot_bf16 = try requireVerifyRerankBf16(q2.k_dim, lin_final.rot_bf16);
             try encodeQ2LmHeadGreedyArgmax(
                 dev,
                 pcache,
@@ -7975,7 +7983,7 @@ pub fn encodeForwardStepIntoEncoder(
                 prep.q2_nonfinite_flag,
                 .{
                     .x_rot_f16 = sc.q2_x_rot_f16.?,
-                    .x_rot_bf16 = lin_final.rot_bf16,
+                    .x_rot_bf16 = verify_rot_bf16,
                     .out_v = sc.q2_out_v.?,
                     .out_i = sc.q2_out_i.?,
                     .out_max = sc.q2_out_max,
