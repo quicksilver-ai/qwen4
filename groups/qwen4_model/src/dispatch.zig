@@ -1769,6 +1769,53 @@ pub fn encodePleTreeConvAdd(
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
+pub fn encodePleTreeConvAddParity(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: PleTreeConvAddSpec,
+) DispatchError!DispatchResult {
+    const facts: op_contract.Facts(contracts.PleTreeConvAddArg) = .init(.{
+        .conv_cat = spec.conv_cat.facts(),
+        .conv_w = spec.conv_w.facts(),
+        .tap_idx = spec.tap_idx.facts(),
+        .gv = spec.gv.facts(),
+        .stream_in = spec.stream_in.facts(),
+        .out = spec.out.facts(),
+    });
+    const val = try op_contract.validate(&contracts.PLE_TREE_CONV_ADD_PARITY_CONTRACT, .metal, &facts, .{
+        .w_nodes = spec.w_nodes,
+        .ch = spec.ch,
+        .k_size = spec.k_size,
+    });
+    const root = graphs.graph_qwen4_ple_tree_conv_add_parity_bf16.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_ple_tree_conv_add_parity_bf16_metal_fn,
+        .msl_source = fusion_gen.qwen4_ple_tree_conv_add_parity_bf16_metal_msl,
+        .math_mode = fusion_gen.qwen4_ple_tree_conv_add_parity_bf16_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
+
+    const p: graphs.PleTreeConvAddParams = .{
+        .w_nodes = spec.w_nodes,
+        .ch = spec.ch,
+        .k_size = spec.k_size,
+    };
+    const grid = [3]u32{ ceilDiv(spec.ch, 256), spec.w_nodes, 1 };
+    const tg = [3]u32{ 256, 1, 1 };
+    const ticket = val.ticket();
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensorReadOnly(spec.conv_cat, comptime bufSlot(root, "conv_cat"));
+    try enc.setTensorReadOnly(spec.conv_w, comptime bufSlot(root, "conv_w"));
+    try enc.setTensorReadOnly(spec.tap_idx, comptime bufSlot(root, "tap_idx"));
+    try enc.setTensorReadOnly(spec.gv, comptime bufSlot(root, "gv"));
+    try enc.setTensorReadOnly(spec.stream_in, comptime bufSlot(root, "stream_in"));
+    try enc.setTensor(spec.out, comptime bufSlot(root, "out"));
+    try enc.setValue(graphs.PleTreeConvAddParams, &p, comptime paramsSlot(root));
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
 // ── 14. Speculative-Tree Commit Gather KGDAGs ───────────────────────────────
 
 pub const RowGatherBf16Args = struct {

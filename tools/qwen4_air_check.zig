@@ -38,6 +38,7 @@ const EXPECTED_SHADERS = [_]ShaderSpec{
     .{ .graph_id = "qwen4_ple_gather_dev_q4_g32" },
     .{ .graph_id = "qwen4_ple_gate_sig_bf16" },
     .{ .graph_id = "qwen4_ple_tree_conv_add_bf16" },
+    .{ .graph_id = "qwen4_ple_tree_conv_add_parity_bf16" },
     // DFlash2 grouped dynamic conv & fused RMSNorm (3 graphs)
     .{ .graph_id = "qwen4_dflash2_dyn_conv_stage0" },
     .{ .graph_id = "qwen4_dflash2_dyn_conv_stage1" },

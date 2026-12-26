@@ -53,6 +53,46 @@ struct PleBf16SiluActHook {
     }
 };
 
+struct PleTreeConvTapDotFmaLoader {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
+        const qs_u32 r = ctx.row_idx;
+        const qs_u32 c = ctx.col_idx;
+        const qs_u32 ch = ctx.row_len;
+        const qs_u32 k_size = ctx.qs__op_k_size;
+        const qs_u64 w_base = (qs_u64)c * (qs_u64)k_size;
+        const qs_u64 t_base = (qs_u64)r * (qs_u64)k_size;
+        float acc = 0.0f;
+        for (qs_u32 k = 0u; k < k_size; ++k) {
+            const qs_i32 row = ctx.qs__op_tap_idx[t_base + (qs_u64)k];
+            const float x_v = qs_bf16_to_f32(ctx.qs__op_conv_cat[(qs_u64)row * (qs_u64)ch + (qs_u64)c]);
+            const float w_v = qs_bf16_to_f32(ctx.qs__op_conv_w[w_base + (qs_u64)k]);
+#if defined(__METAL_VERSION__)
+            acc = metal::fma(x_v, w_v, acc);
+#else
+            acc += x_v * w_v;
+#endif
+        }
+        return acc;
+    }
+};
+
+struct PleBf16SiluActParityHook {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(float sum_f, QS_CONST_REF(CtxT) ctx) {
+        (void)ctx;
+        const float conv_bf = qs_bf16_to_f32(qs_f32_to_bf16_rne(sum_f));
+#if defined(__METAL_VERSION__)
+        // Match linear `PleDilatedConvAddCore` (`ple_core.qkh.hpp:375-376`) bit-for-bit:
+        // BF16-rounded sigmoid `bfloat(1 / (1 + metal::exp(-conv_bf)))` before `conv_bf * float(sig_bf)`.
+        const float sig_bf = float(bfloat(1.0f / (1.0f + metal::exp(-conv_bf))));
+#else
+        const float sig_bf = qs_bf16_to_f32(qs_f32_to_bf16_rne(1.0f / (1.0f + expf(-conv_bf))));
+#endif
+        return qs_bf16_to_f32(qs_f32_to_bf16_rne(conv_bf * sig_bf));
+    }
+};
+
 struct PleTreeConvResidualStore {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(float conv_act, QS_CONST_REF(CtxT) ctx) {

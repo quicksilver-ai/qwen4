@@ -1742,6 +1742,116 @@ pub const graph_qwen4_ple_tree_conv_add_bf16: tree.Graph = .{
     },
 };
 
+pub const node_ple_bf16_silu_parity: tree.KernelNode = tree.KernelNode.init(
+    "ple_bf16_silu_parity",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{},
+        .needs_context = CTX_FULL,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "PleBf16SiluActParityHook",
+        .cpp_header = "qwen4_model/ple_tree_conv_add.qkh.hpp",
+    },
+    makeRefFn("ple_bf16_silu_parity"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_ple_tree_conv_fma_loader: tree.KernelNode = tree.KernelNode.init(
+    "ple_tree_conv_fma_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "conv_cat", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "conv_w", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "tap_idx", .spec = .{ .buffer_ro = .{ .value_type = VT_I32, .addr_space = .device_global, .index_domain = .element } }, .required = true },
+            .{ .name = "k_size", .spec = .scalar_u32, .required = true },
+        },
+        .needs_context = CTX_FULL,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "PleTreeConvTapDotFmaLoader",
+        .cpp_header = "qwen4_model/ple_tree_conv_add.qkh.hpp",
+    },
+    makeRefFn("ple_tree_conv_fma_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    &node_ple_bf16_silu_parity,
+);
+
+pub const graph_qwen4_ple_tree_conv_add_parity_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_ple_tree_conv_add_parity_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_F32, .out = VT_F32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &PLE_TREE_CONV_ADD_ROOT_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "PleTreeConvAddCore",
+                .cpp_header = "qwen4_model/ple_tree_conv_add.qkh.hpp",
+            },
+            CONSTRAINTS_8,
+            0,
+            makeRefFn("ple_tree_conv_add_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_ple_tree_conv_fma_loader, .store = &node_ple_tree_conv_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{
+                        .{ .in = VT_BF16, .out = VT_F32 },
+                        .{ .in = VT_F32, .out = VT_F32 },
+                    },
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
 // ── 7. Single-Pass Vectorized Joined Q/K/V/IdxQK Split (`QkviSplitCore`) ─────
 
 pub const node_qkvi_split_loader: tree.KernelNode = tree.KernelNode.init(
@@ -3950,6 +4060,7 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_ple_gather_dev_q4_g32 },
     .{ .graph = graph_qwen4_ple_gate_sig_bf16 },
     .{ .graph = graph_qwen4_ple_tree_conv_add_bf16 },
+    .{ .graph = graph_qwen4_ple_tree_conv_add_parity_bf16 },
     .{ .graph = graph_qwen4_dflash2_dyn_conv_stage0 },
     .{ .graph = graph_qwen4_dflash2_dyn_conv_stage1 },
     .{ .graph = graph_qwen4_dflash2_dyn_conv_rmsnorm },

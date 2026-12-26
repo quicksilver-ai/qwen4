@@ -1268,6 +1268,20 @@ pub const PLE_TREE_CONV_ADD_CONTRACT: op_contract.OpContract(PleTreeConvAddArg, 
     .dims = validatePleTreeConvAddDims,
 };
 
+pub const PLE_TREE_CONV_ADD_PARITY_CONTRACT: op_contract.OpContract(PleTreeConvAddArg, MetalRoute, PleTreeConvAddScalars, void) = .{
+    .args = .init(.{
+        .conv_cat = roArg(MetalRoute, Rank.range(1, 3), DT_BF16, .at_least),
+        .conv_w = roArg(MetalRoute, Rank.range(1, 3), DT_BF16, .exact),
+        .tap_idx = roArg(MetalRoute, Rank.range(1, 2), DT_I32, .exact),
+        .gv = roArg(MetalRoute, Rank.range(1, 3), DT_BF16, .exact),
+        .stream_in = roArg(MetalRoute, Rank.range(1, 3), DT_BF16, .exact),
+        .out = woArg(MetalRoute, Rank.range(1, 3), DT_BF16, .exact),
+    }),
+    .kernels = .init(.{ .metal = &.{fusion_gen.qwen4_ple_tree_conv_add_parity_bf16_metal_fn} }),
+    .index = indexU32(MetalRoute),
+    .dims = validatePleTreeConvAddDims,
+};
+
 // ── 15. Speculative-Tree Commit Gather (2 graphs) & QSA Pool K Prep (1 graph) ──
 
 pub const RowGatherBf16Arg = enum(u8) { src, row_idx, dst };
@@ -1689,6 +1703,7 @@ test "qwen4_model contracts: every graph in graphs.GRAPHS is declared by a contr
         addContract(&ids, &n, HINT8_MOE_DECODE_S1_CONTRACT);
         addContract(&ids, &n, HINT8_MOE_DECODE_S2_CONTRACT);
         addContract(&ids, &n, PLE_TREE_CONV_ADD_CONTRACT);
+        addContract(&ids, &n, PLE_TREE_CONV_ADD_PARITY_CONTRACT);
         addContract(&ids, &n, ROW_GATHER_BF16_CONTRACT);
         addContract(&ids, &n, KV_PATH_GATHER_APPEND_CONTRACT);
         addContract(&ids, &n, QSA_POOL_K_PREP_CONTRACT);
@@ -1697,7 +1712,7 @@ test "qwen4_model contracts: every graph in graphs.GRAPHS is declared by a contr
         break :blk final_ids[0..n].*;
     };
 
-    try std.testing.expectEqual(@as(usize, 42), graphs.GRAPHS.len);
+    try std.testing.expectEqual(@as(usize, 43), graphs.GRAPHS.len);
     for (graphs.GRAPHS) |g| {
         const graph_id = g.graph.single.map.id;
         const fn_name = try std.fmt.allocPrintSentinel(std.testing.allocator, "qs_fus__{s}", .{graph_id}, 0);
