@@ -765,6 +765,16 @@ test "issue14 P11: pre-GPU refusals across vtable and MetalExecutor validators n
     exec.dflash2 = null;
     exec.dflash2_slots = &.{};
     exec.weights.mtp = null;
+    exec.cfg = .{};
+    exec.cfg.qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 };
+
+    // HINT8: plain decode is dense up to 2051 tokens. A draft of 4 ends there, a draft of 5 crosses.
+    exec.active_route = .hint8;
+    try exec.validateVerifyLinear(0, 4);
+    try exec.validateVerifyTree(0, 5, 5, null, null, null);
+    try testing.expectError(error.VerifyUnsupported, exec.validateVerifyLinear(0, 5));
+    try testing.expectError(error.VerifyUnsupported, exec.validateVerifyTree(0, 6, 6, null, null, null));
+    exec.active_route = .oq4e;
 
     // oQ4e kv_pos=2046 + (1+4)=2051 > PROVED_OQ4E_VERIFY_MAX_KEYS -> VerifyUnsupported pre-GPU!
     try testing.expectError(error.VerifyUnsupported, exec.validateVerifyLinear(0, 4));
