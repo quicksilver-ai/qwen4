@@ -12250,7 +12250,8 @@ test "qwen4 #84 GPU E2E: draft_end_2052, drafts stop where plain decode changes 
         .max_concurrent = 1,
         .memory_budget = 16 * 1024 * 1024 * 1024,
         .settings_json = .{},
-        .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\"}"),
+        // Small chunks: the MTP head's pass over a chunk of 512 rows does not fit its scratch (ArenaOutOfMemory).
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\",\"prefill_chunk\":64}"),
         .host = &host,
     };
     const eng = qwen4.engine_entry.loadEngineV2();
