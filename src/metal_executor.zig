@@ -24,6 +24,7 @@ const route = @import("route.zig");
 const kv_cache = @import("kv_cache.zig");
 const ckpt = @import("shared/checkpoint_loader.zig");
 const pack_fs = @import("shared/pack_fs.zig");
+const gpu_device = @import("shared/gpu_device.zig");
 const mw = @import("shared/metal_weights.zig");
 const model_weights = @import("shared/model_weights.zig");
 const forward_plan = @import("routes/forward_plan.zig");
@@ -140,7 +141,7 @@ pub const SlotStateSpec = struct {
     hidden_size: u32 = 2048,
 };
 
-const StateArenaSink = union(enum) {
+pub const StateArenaSink = union(enum) {
     load: *qs.Arena,
     plan: u64,
 
@@ -161,7 +162,7 @@ const StateArenaSink = union(enum) {
     }
 };
 
-fn freeSlotStateSlices(allocator: Allocator, sl: *SlotGpuState) void {
+pub fn freeSlotStateSlices(allocator: Allocator, sl: *SlotGpuState) void {
     allocator.free(sl.gdn_states);
     allocator.free(sl.gdn_conv_states);
     if (sl.gdn_states_alt) |a| allocator.free(a);
@@ -175,7 +176,7 @@ fn freeSlotStateSlices(allocator: Allocator, sl: *SlotGpuState) void {
     if (sl.verify_capture) |*vc| vc.deinitSlices(allocator);
 }
 
-fn buildSlotStatesWithSink(
+pub fn buildSlotStatesWithSink(
     allocator: Allocator,
     sink: *StateArenaSink,
     spec: SlotStateSpec,
@@ -476,14 +477,14 @@ const ArenaResidencyReport = struct {
     wired_bytes: u64 = 0,
     wired_limit: u64 = 0,
 
-    fn statusTag(self: ArenaResidencyReport) []const u8 {
+    pub fn statusTag(self: ArenaResidencyReport) []const u8 {
         if (self.wired_count == self.total_count and self.total_count > 0) return "all_wired";
         if (self.wired_count == 0) return "unwired";
         return "partial_limit_refused";
     }
 };
 
-fn inspectArenaResidency(
+pub fn inspectArenaResidency(
     ctx: *const qs.Context,
     arenas: []const *const qs.Arena,
 ) ArenaResidencyReport {
@@ -1387,7 +1388,7 @@ pub const MetalExecutor = struct {
         draft_model_path: ?[]const u8,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!MetalExecutor {
-        var ctx = try qs.Context.init(allocator);
+        var ctx = try gpu_device.openMetalContext(allocator);
         errdefer ctx.deinit();
         if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) {
             return error.MetalNaxUnavailable;
@@ -4538,7 +4539,8 @@ test "metal_executor: planPrefillSplit splits final prompt token to 1-token deco
     try testing.expect(!s_ver.tail_decode_one);
 }
 
-test "metal_executor: scratch arena sized from (context=32768, chunk=512) holds multi-chunk prefill up to full context and refuses undersized arena at load" {
+// `tests/gpu_executor_arena_test.zig` allocates these arenas on a device.
+test "metal_executor: scratch arena size from (context=32768, chunk=512..18432) grows with the chunk and stays under its limits" {
     const testing = std.testing;
     const cfg_json =
         \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
@@ -4551,7 +4553,6 @@ test "metal_executor: scratch arena sized from (context=32768, chunk=512) holds 
     ;
     const cfg = try config.parseConfigJson(testing.allocator, cfg_json);
     const context_window: u32 = 32768;
-    const qsa_nb: u32 = (context_window + cfg.qsa.compress_ratio - 1) / cfg.qsa.compress_ratio;
     const gdn_hv: u32 = 32;
     const gdn_hk: u32 = 16;
     const gdn_dk: u32 = 128;
@@ -4575,57 +4576,7 @@ test "metal_executor: scratch arena sized from (context=32768, chunk=512) holds 
     try testing.expect(arena_bytes > 50 * 1024 * 1024);
     try testing.expect(arena_bytes < 200 * 1024 * 1024);
 
-    // Dry-run every chunk of a 17,725-token prompt AND a full 32,768-token prompt on a real arena.
-    var ctx = qs.Context.init(testing.allocator) catch return error.SkipZigTest;
-    defer ctx.deinit();
-
-    // 1) Undersized arena MUST fail cleanly at startup dry-run with `ArenaOutOfMemory`.
-    var too_small = try ctx.createArena(@intCast(arena_bytes / 2));
-    defer too_small.deinit();
-    const worst_spec: forward_dataflow.StepScratchSpec = .{
-        .cfg = cfg,
-        .active_route = .hint8,
-        .regime = .prefill,
-        .tokens_in_step = MAX_PREFILL_CHUNK,
-        .qsa_nb = qsa_nb,
-        .gdn_hv = gdn_hv,
-        .gdn_hk = gdn_hk,
-        .gdn_dk = gdn_dk,
-        .sh_inter = cfg.shared_expert_intermediate_size,
-        .ple_emb_dim = cfg.hidden_size,
-        .ple_k_size = cfg.ple_conv_kernel,
-        .has_ple = cfg.has_ple,
-        .ple_n_heads = 16,
-        .ple_ngram_size = cfg.ple.ngram_size,
-        .emit_logits = true,
-    };
-    try testing.expectError(error.ArenaOutOfMemory, forward_dataflow.dryRunVerifyScratch(&too_small, worst_spec));
-
-    // 2) Properly sized arena succeeds across ALL chunks of a 17,725-token AND full 32,768-token prompt + verify.
-    var ok_arena = try ctx.createArena(@intCast(arena_bytes));
-    defer ok_arena.deinit();
-    for ([_]u32{ 17725, context_window }) |prompt_len| {
-        var pos: u32 = 0;
-        var chunks: u32 = 0;
-        while (pos < prompt_len) {
-            const chunk_len: u32 = @min(MAX_PREFILL_CHUNK, prompt_len - pos);
-            var sp = worst_spec;
-            sp.tokens_in_step = chunk_len;
-            sp.emit_logits = (pos + chunk_len == prompt_len);
-            const used = try forward_dataflow.dryRunVerifyScratch(&ok_arena, sp);
-            try testing.expect(used <= arena_bytes);
-            pos += chunk_len;
-            chunks += 1;
-        }
-        try testing.expect(chunks > 1);
-    }
-    var ver_spec = worst_spec;
-    ver_spec.regime = .tree_verify;
-    ver_spec.tokens_in_step = MAX_STEP_TOKENS;
-    _ = try forward_dataflow.dryRunVerifyScratch(&ok_arena, ver_spec);
-
-    // 3) Large recipe prefill chunks (`2048`, `4096`, `8192`, `18432`) size monotonically and
-    //    `18432` dry-runs across a full 32,768-token prompt (2 chunks: 18432 + 14336).
+    // Large recipe prefill chunks need more bytes, chunk by chunk.
     var prev_bytes: u64 = arena_bytes;
     for ([_]u32{ 2048, 4096, 8192, 18432 }) |chunk_sz| {
         const b = forward_dataflow.computeExecutorScratchBytes(
@@ -4646,29 +4597,12 @@ test "metal_executor: scratch arena sized from (context=32768, chunk=512) holds 
         try testing.expect(b > prev_bytes);
         prev_bytes = b;
     }
-    const chunk_18k: u32 = 18432;
-    var ok_18k = try ctx.createArena(@intCast(prev_bytes));
-    defer ok_18k.deinit();
-    var pos32: u32 = 0;
-    var chunks32: u32 = 0;
-    while (pos32 < context_window) {
-        const clen: u32 = @min(chunk_18k, context_window - pos32);
-        var sp = worst_spec;
-        sp.tokens_in_step = clen;
-        sp.emit_logits = (pos32 + clen == context_window);
-        const used = try forward_dataflow.dryRunVerifyScratch(&ok_18k, sp);
-        try testing.expect(used <= prev_bytes);
-        pos32 += clen;
-        chunks32 += 1;
-    }
-    try testing.expectEqual(@as(u32, 2), chunks32);
-
-    // 4) Real served fast-weight caps at chunk=18432 + ctx=32768 MUST stay under 2.15 GiB and dry-run cleanly.
+    // Real served fast-weight caps at chunk=18432 + ctx=32768 MUST stay under 2.15 GiB.
     const fast_18k_bytes = forward_dataflow.computeExecutorScratchBytesWithCaps(
         cfg,
         .hint8,
         context_window,
-        chunk_18k,
+        18432,
         MAX_STEP_TOKENS,
         gdn_hv,
         gdn_hk,
@@ -4681,13 +4615,6 @@ test "metal_executor: scratch arena sized from (context=32768, chunk=512) holds 
         forward_dataflow.FastWeightCaps.all_fast,
     );
     try testing.expect(fast_18k_bytes < 2200 * 1024 * 1024);
-    var ok_fast_18k = try ctx.createArena(@intCast(fast_18k_bytes));
-    defer ok_fast_18k.deinit();
-    var fast_sp = worst_spec;
-    fast_sp.tokens_in_step = chunk_18k;
-    fast_sp.fast_caps = forward_dataflow.FastWeightCaps.all_fast;
-    const fast_used = try forward_dataflow.dryRunVerifyScratch(&ok_fast_18k, fast_sp);
-    try testing.expect(fast_used <= fast_18k_bytes);
 }
 
 test "metal_executor: real 40-layer Qwen4-35B-A3B-HINT4L arena plan (weights + state + scratch, ctx=32768 chunk=18432, zero disk weights)" {
@@ -4844,8 +4771,7 @@ test "metal_executor: real 40-layer Qwen4-35B-A3B-HINT4L arena plan (weights + s
     try testing.expect(planned_w > raw_bytes + 600 * 1024 * 1024 + q2_extra);
     try testing.expect(planned_w < raw_bytes + 850 * 1024 * 1024 + q2_extra + 16 * 1024 * 1024);
 
-    // 2. State arena plan for real ctx=32768, chunk=18432, max_concurrent=1:
-    //    verify exact byte-for-byte match against real `qs.Arena` allocation.
+    // 2. State arena plan for real ctx=32768, chunk=18432, max_concurrent=1.
     const budget = kv_cache.estimateSlotBudget(cfg, 32768);
     const state_spec: SlotStateSpec = .{
         .max_concurrent = 1,
@@ -4881,68 +4807,6 @@ test "metal_executor: real 40-layer Qwen4-35B-A3B-HINT4L arena plan (weights + s
     try testing.expect(planned_sc < 2200 * 1024 * 1024);
     try testing.expectEqual(planned_sc, planned_sc_b);
 
-    // Live Metal exact-byte lockstep check on `state_arena` (allocates exact `alignUp(planned_st, 4096)` with 0 slack!).
-    if (qs.Context.init(alloc)) |ctx_val| {
-        var ctx = ctx_val;
-        defer ctx.deinit();
-        var st_arena = try ctx.createArena(@intCast(alignUp(planned_st, 4096)));
-        defer st_arena.deinit();
-        var sink: StateArenaSink = .{ .load = &st_arena };
-        const slots = try buildSlotStatesWithSink(alloc, &sink, state_spec);
-        defer {
-            for (slots) |sl| {
-                alloc.free(sl.gdn_states);
-                alloc.free(sl.gdn_conv_states);
-                if (sl.gdn_states_alt) |a| alloc.free(a);
-                if (sl.gdn_conv_states_alt) |a| alloc.free(a);
-                alloc.free(sl.kv_k_caches);
-                alloc.free(sl.kv_v_caches);
-                alloc.free(sl.qsa_k_pools);
-                alloc.free(sl.qsa_k_raw_tails);
-                alloc.free(sl.qsa_k_tail_lens);
-                alloc.free(sl.qsa_nb_cached);
-            }
-            alloc.free(slots);
-        }
-        try testing.expectEqual(planned_st, @as(u64, st_arena.offset));
-
-        // Verify Arm B+ M<512 no-unpack gate (M=67, M=511) AND M>=512 non-aliasing HC_MLP overlap (M=512, M=18432).
-        var sc_arena = try ctx.createArena(@intCast(planned_sc_b));
-        defer sc_arena.deinit();
-        for ([_]u32{ 67, 511, 512, 18432 }) |test_m| {
-            try sc_arena.reset();
-            const sp = forward_dataflow.buildScratchBufferPlan(.{
-                .cfg = cfg,
-                .active_route = .hint8,
-                .regime = .prefill,
-                .tokens_in_step = test_m,
-                .qsa_nb = 8192,
-                .gdn_hv = 32,
-                .gdn_hk = 16,
-                .gdn_dk = 128,
-                .sh_inter = 512,
-                .ple_emb_dim = 2048,
-                .ple_k_size = 6,
-                .has_ple = true,
-                .ple_n_heads = 16,
-                .ple_ngram_size = 6,
-                .emit_logits = true,
-                .fast_caps = arm_b_caps,
-            });
-            const sc = try sp.allocTensors(&sc_arena);
-            if (test_m < forward_dataflow.HINT4L_UNPACK_MIN_M) {
-                try testing.expect(sc.moe_h4l_gu_i8 == null);
-                try testing.expect(sc.moe_h4l_dn_i8 == null);
-                try testing.expect(sc.coop_tiles == null);
-                try testing.expect(sc.moe_y1 != null);
-            } else {
-                try testing.expect(sc.moe_h4l_gu_i8 != null);
-                try testing.expect(sc.moe_h4l_dn_i8 != null);
-                try testing.expect(sc.moe_h4l_gu_i8.?.byteOffset() >= sc.hc_phase_end);
-            }
-        }
-    } else |_| {}
-
     std.debug.print(
         "[qwen4 real-35B-40L arena plan ctx=32768 chunk=18432] PASS raw_w={d:.1}MiB planned_w={d:.1}MiB extra={d:.1}MiB state={d:.1}MiB scratch={d:.1}MiB\n",
         .{
@@ -4953,40 +4817,6 @@ test "metal_executor: real 40-layer Qwen4-35B-A3B-HINT4L arena plan (weights + s
             @as(f64, @floatFromInt(planned_sc)) / (1024.0 * 1024.0),
         },
     );
-}
-
-test "metal_executor: arena residency audit proves empty pre-wire, full wire, and graceful limit refusal" {
-    const testing = std.testing;
-    var ctx = qs.Context.init(testing.allocator) catch return;
-    defer ctx.deinit();
-    if (!ctx.holdContext().hasOwnerResidency()) return;
-
-    var a1 = try ctx.createArena(64 * 1024);
-    defer a1.deinit();
-    var a2 = try ctx.createArena(64 * 1024);
-    defer a2.deinit();
-
-    const arenas = [_]*const qs.Arena{ &a1, &a2 };
-    const before = inspectArenaResidency(&ctx, &arenas);
-    try testing.expectEqual(@as(usize, 0), before.wired_count);
-    try testing.expectEqual(@as(usize, 2), before.total_count);
-    try testing.expectEqual(@as(usize, 0), before.rset_slots);
-    try testing.expectEqual(@as(u64, 0), before.wired_bytes);
-    try testing.expectEqualStrings("unwired", before.statusTag());
-
-    try testing.expect(a1.buf.wire());
-    const partial = inspectArenaResidency(&ctx, &arenas);
-    try testing.expectEqual(@as(usize, 1), partial.wired_count);
-    try testing.expectEqual(@as(usize, 1), partial.rset_slots);
-    try testing.expectEqual(@as(u64, a1.capacity()), partial.wired_bytes);
-    try testing.expectEqualStrings("partial_limit_refused", partial.statusTag());
-
-    try testing.expect(a2.buf.wire());
-    const after = inspectArenaResidency(&ctx, &arenas);
-    try testing.expectEqual(@as(usize, 2), after.wired_count);
-    try testing.expectEqual(@as(usize, 2), after.rset_slots);
-    try testing.expectEqual(@as(u64, a1.capacity() + a2.capacity()), after.wired_bytes);
-    try testing.expectEqualStrings("all_wired", after.statusTag());
 }
 
 test "metal_executor: rewindSlotState(new_len=0) performs full reset including GDN states, buf idx, and DFlash2 ring" {

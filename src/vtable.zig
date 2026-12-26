@@ -21,6 +21,7 @@ const rdna_exec = @import("rdna_executor.zig");
 const model_weights = @import("shared/model_weights.zig");
 const checkpoint_loader = @import("shared/checkpoint_loader.zig");
 const gguf_weights = @import("shared/gguf_weights.zig");
+const gpu_device = @import("shared/gpu_device.zig");
 const pack_fs = @import("shared/pack_fs.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const spec_tree = @import("shared/spec_tree.zig");
@@ -291,12 +292,12 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
     if (has_weights) {
         var dev_profile: ?turbonax_nax_bf16.affine_matmul.DeviceProfile = null;
         var supports_nax = true;
-        if (qs.Device.initDefault()) |dev_val| {
+        if (gpu_device.openDefaultDevice()) |dev_val| {
             var dev = dev_val;
             defer dev.deinit();
             dev_profile = .fromDevice(&dev);
             supports_nax = dev.info.supportsNax();
-        } else |_| {}
+        }
         var plan = metal_exec.MetalExecutor.planOpenWithRouter(
             alloc,
             model_dir,
