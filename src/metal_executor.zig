@@ -86,6 +86,9 @@ pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadM
     MemoryBudgetExceeded,
     NoActiveVerifyCapture,
     InvalidAcceptedCount,
+    UnsupportedPartialRewind,
+    InvalidRewindLength,
+    TooManyGdnLayers,
     /// The PLE table folder is configured and present, but cannot be read.
     PleTableUnreadable,
     OutOfMemory,
@@ -180,6 +183,9 @@ fn buildSlotStatesWithSink(
     sink: *StateArenaSink,
     spec: SlotStateSpec,
 ) ExecutorError![]SlotGpuState {
+    if (spec.gdn_layers > forward_dataflow.SlotDataflowState.MAX_GDN_LAYERS) {
+        return error.TooManyGdnLayers;
+    }
     const slot_states = try allocator.alloc(SlotGpuState, spec.max_concurrent);
     var init_slots: usize = 0;
     errdefer {
@@ -373,7 +379,7 @@ fn buildSlotStatesWithSink(
             .gdn_conv_states = conv_arr,
             .gdn_states_alt = gdn_alt_arr,
             .gdn_conv_states_alt = conv_alt_arr,
-            .gdn_buf_idx = 0,
+            .gdn_buf_idx = @splat(0),
             .kv_k_caches = kvk_arr,
             .kv_v_caches = kvv_arr,
             .qsa_k_pools = qsa_arr,
@@ -1057,6 +1063,14 @@ pub const MetalExecutor = struct {
         }
 
         const budget = kv_cache.estimateSlotBudget(resolved_cfg, context_window);
+        if (budget.gdn_layers > forward_dataflow.SlotDataflowState.MAX_GDN_LAYERS) {
+            model_weights.Refusal.setOpt(
+                refusal_out,
+                "qwen4 checkpoint has {d} GDN layers (maximum supported: {d})",
+                .{ budget.gdn_layers, forward_dataflow.SlotDataflowState.MAX_GDN_LAYERS },
+            );
+            return error.TooManyGdnLayers;
+        }
         const kv_cap: u32 = @max(context_window, resolved_chunk);
         const qsa_blk_sz: u32 = @max(resolved_cfg.qsa.compress_ratio, 1);
         const qsa_hd: u32 = @max(resolved_cfg.qsa.head_dim, 128);
@@ -1878,10 +1892,20 @@ pub const MetalExecutor = struct {
     }
 
     pub fn resetSlotState(self: *MetalExecutor, slot: u32) void {
+        self.resetSlotStateImpl(slot, false);
+    }
+
+    /// Unconditionally resets every persistent buffer on `slot`, even if `kv_pos == 0` and
+    /// `dirty == false` (used when recovering an unusable/poisoned slot via `rewind_slot(0)`).
+    pub fn resetSlotStateForce(self: *MetalExecutor, slot: u32) void {
+        self.resetSlotStateImpl(slot, true);
+    }
+
+    fn resetSlotStateImpl(self: *MetalExecutor, slot: u32, force: bool) void {
         if (slot >= self.slot_states.len) return;
         const sl = &self.slot_states[slot];
         sl.dflash2_tap_enabled = true;
-        if (!sl.dirty and sl.kv_pos == 0) return;
+        if (!force and !sl.dirty and sl.kv_pos == 0) return;
         for (sl.gdn_states) |st| {
             if (st.raw.dtype == .bfloat16) {
                 @memset(st.raw.hostSlice(u16).?, 0);
@@ -1902,7 +1926,7 @@ pub const MetalExecutor = struct {
         if (sl.gdn_conv_states_alt) |calts| {
             for (calts) |cs| @memset(cs.hostSlice(u16).?, 0);
         }
-        sl.gdn_buf_idx = 0;
+        sl.gdn_buf_idx = @splat(0);
         // KV caches (`kv_k_caches`, `kv_v_caches`) and QSA pools/tails (`qsa_k_pools`, `qsa_k_raw_tails`)
         // are never read past `kv_pos` / `qsa_nb_cached` / `qsa_k_tail_lens`, so skipping the 640 MB
         // zero-fill avoids multi-millisecond host memset stalls on every request.
@@ -1956,27 +1980,21 @@ pub const MetalExecutor = struct {
         return if (self.dflash2) |dw| dw.config.sliding_window else 0;
     }
 
-    pub fn rewindSlotState(self: *MetalExecutor, slot: u32, new_len: u32) void {
-        if (slot >= self.slot_states.len) return;
+    /// Fail-closed slot rewind (qwen4#14):
+    /// - `new_len == 0`: unconditional full reset of all recurrent, KV, QSA, PLE, and drafter state.
+    /// - `new_len == sl.kv_pos`: no-op.
+    /// - `0 < new_len < sl.kv_pos`: refused (`error.UnsupportedPartialRewind`) with zero mutation.
+    /// - `new_len > sl.kv_pos`: refused (`error.InvalidRewindLength`) with zero mutation.
+    pub fn rewindSlotState(self: *MetalExecutor, slot: u32, new_len: u32) ExecutorError!void {
+        if (slot >= self.slot_states.len) return error.InvalidSlot;
         if (new_len == 0) {
-            self.resetSlotState(slot);
+            self.resetSlotStateForce(slot);
             return;
         }
         const sl = &self.slot_states[slot];
-        if (new_len <= sl.kv_pos) {
-            sl.kv_pos = new_len;
-            const qsa_blk_sz: u32 = @max(self.cfg.qsa.compress_ratio, 1);
-            const keep_nb: u32 = new_len / qsa_blk_sz;
-            const keep_rem: u32 = new_len % qsa_blk_sz;
-            for (sl.qsa_nb_cached, sl.qsa_k_tail_lens) |*nb, *tl| {
-                if (keep_nb < nb.*) {
-                    nb.* = keep_nb;
-                    tl.* = 0;
-                } else if (keep_nb == nb.* and keep_rem < tl.*) {
-                    tl.* = keep_rem;
-                }
-            }
-        }
+        if (new_len == sl.kv_pos) return;
+        if (new_len < sl.kv_pos) return error.UnsupportedPartialRewind;
+        return error.InvalidRewindLength;
     }
 
     pub fn weightsResidentBytes(self: *const MetalExecutor) u64 {
@@ -3903,10 +3921,11 @@ pub const MetalExecutor = struct {
                 for (self.weights.layers) |lw| {
                     if (lw.attn != .linear) continue;
                     const g = lw.attn.linear;
-                    const st_in = if (sl.gdn_buf_idx == 1) gdn_alt[gi].raw else sl.gdn_states[gi].raw;
-                    const st_out = if (sl.gdn_buf_idx == 0) gdn_alt[gi].raw else sl.gdn_states[gi].raw;
-                    const ci_raw = if (sl.gdn_buf_idx == 1) conv_alt[gi] else sl.gdn_conv_states[gi];
-                    const co_raw = if (sl.gdn_buf_idx == 0) conv_alt[gi] else sl.gdn_conv_states[gi];
+                    const gi_idx = sl.gdnBufIdx(gi);
+                    const st_in = if (gi_idx == 1) gdn_alt[gi].raw else sl.gdn_states[gi].raw;
+                    const st_out = if (gi_idx == 0) gdn_alt[gi].raw else sl.gdn_states[gi].raw;
+                    const ci_raw = if (gi_idx == 1) conv_alt[gi] else sl.gdn_conv_states[gi];
+                    const co_raw = if (gi_idx == 0) conv_alt[gi] else sl.gdn_conv_states[gi];
                     var qkv_k = try qs.Tensor.initContiguous(vc.oq4e_gdn_qkv[gi].mtlBuf(), vc.oq4e_gdn_qkv[gi].byteOffset(), vc.oq4e_gdn_qkv[gi].hostPtr(), &.{ kc_i32, 8192 }, .bfloat16);
                     qkv_k.owner = vc.oq4e_gdn_qkv[gi].owner;
                     var z_k = try qs.Tensor.initContiguous(vc.oq4e_gdn_z[gi].mtlBuf(), vc.oq4e_gdn_z[gi].byteOffset(), vc.oq4e_gdn_z[gi].hostPtr(), &.{ kc_i32, 4096 }, .bfloat16);
@@ -3943,9 +3962,10 @@ pub const MetalExecutor = struct {
                 const conv_rows_t = conv_rows_t_opt.?;
                 const t_i32: i32 = @intCast(active_len);
                 for (0..sl.gdn_states.len) |gi| {
-                    const st_in = if (sl.gdn_buf_idx == 1) gdn_alt[gi].raw else sl.gdn_states[gi].raw;
-                    const st_out = if (sl.gdn_buf_idx == 0) gdn_alt[gi].raw else sl.gdn_states[gi].raw;
-                    const co_raw = if (sl.gdn_buf_idx == 0) conv_alt[gi] else sl.gdn_conv_states[gi];
+                    const gi_idx = sl.gdnBufIdx(gi);
+                    const st_in = if (gi_idx == 1) gdn_alt[gi].raw else sl.gdn_states[gi].raw;
+                    const st_out = if (gi_idx == 0) gdn_alt[gi].raw else sl.gdn_states[gi].raw;
+                    const co_raw = if (gi_idx == 0) conv_alt[gi] else sl.gdn_conv_states[gi];
                     var pk_v = try qs.Tensor.initContiguous(vc.gdn_pk[gi].mtlBuf(), vc.gdn_pk[gi].byteOffset(), vc.gdn_pk[gi].hostPtr(), &.{ t_i32, 16, 128 }, .float32);
                     pk_v.owner = vc.gdn_pk[gi].owner;
                     var pv_v = try qs.Tensor.initContiguous(vc.gdn_pv[gi].mtlBuf(), vc.gdn_pv[gi].byteOffset(), vc.gdn_pv[gi].hostPtr(), &.{ t_i32, 32, 128 }, .float32);
@@ -4378,7 +4398,7 @@ pub const MetalExecutor = struct {
         const t_after_commit_ns = gpu_step.monotonicNowNs();
 
         // Check fused next-draft finiteness BEFORE mutating host slot cursors so `NonFiniteLogits`
-        // never desyncs GPU slot state from `vtable.zig` (which skips `engine.advanceSlot` on error).
+        // never desyncs GPU slot state from `vtable.zig` (which skips `commitStep` on error).
         const draft_nonfinite: bool = if (next_draft_opt != null)
             (if (staged_next_opt) |sn| sn.nonfinite_flag.hostSlice(u32).?[0] != 0 else false)
         else
@@ -4497,7 +4517,8 @@ pub const MetalExecutor = struct {
             if (df2_slot_opt) |ds| ds.commitAppendPlan(df2_plan);
         }
         sl.kv_pos = base_pos + k_commit;
-        sl.gdn_buf_idx ^= 1;
+        var all_alt: [forward_dataflow.SlotDataflowState.MAX_GDN_LAYERS]bool = @splat(true);
+        sl.applyGdnPingPongFlip(all_alt[0..@min(sl.gdn_states.len, all_alt.len)]);
         for (0..n_full) |idx_f| {
             sl.qsa_nb_cached[idx_f] = pending_nb[idx_f];
             sl.qsa_k_tail_lens[idx_f] = pending_tl[idx_f];
@@ -5043,7 +5064,7 @@ test "metal_executor: rewindSlotState(new_len=0) performs full reset including G
     var slots = [_]forward_dataflow.SlotDataflowState{.{
         .gdn_states = &gdn_states,
         .gdn_conv_states = &gdn_conv_states,
-        .gdn_buf_idx = 1,
+        .gdn_buf_idx = @splat(1),
         .kv_k_caches = &.{},
         .kv_v_caches = &.{},
         .qsa_k_pools = &.{},
@@ -5073,11 +5094,11 @@ test "metal_executor: rewindSlotState(new_len=0) performs full reset including G
     exec.slot_states = &slots;
     exec.dflash2_slots = &df2_slots;
 
-    exec.rewindSlotState(0, 0);
+    try exec.rewindSlotState(0, 0);
 
     try testing.expectEqual(@as(u32, 0), slots[0].kv_pos);
     try testing.expect(!slots[0].dirty);
-    try testing.expectEqual(@as(u1, 0), slots[0].gdn_buf_idx);
+    try testing.expectEqual(@as(u1, 0), slots[0].gdn_buf_idx[0]);
     for (gdn_rec_storage) |v| try testing.expectEqual(@as(f32, 0.0), v);
     for (gdn_conv_storage) |v| try testing.expectEqual(@as(u16, 0), v);
     try testing.expectEqual(@as(u32, 0), qsa_nb[0]);
@@ -5280,10 +5301,11 @@ test "metal_executor: finalizeCommitSlotCursors keeps GPU slot state unchanged o
         .active_kv_pos = 42,
         .active_len = 4,
     };
+    var gdn_states = [_]quickweights.GdnStateDvDk{.{ .raw = logits_t }};
     var sl: forward_dataflow.SlotDataflowState = .{
-        .gdn_states = &.{},
+        .gdn_states = &gdn_states,
         .gdn_conv_states = &.{},
-        .gdn_buf_idx = 0,
+        .gdn_buf_idx = @splat(0),
         .kv_k_caches = &.{},
         .kv_v_caches = &.{},
         .qsa_k_pools = &.{},
@@ -5315,7 +5337,7 @@ test "metal_executor: finalizeCommitSlotCursors keeps GPU slot state unchanged o
         MetalExecutor.finalizeCommitSlotCursors(&sl, &vc, &df2_slot, df2_plan, 42, 3, 1, &pending_nb, &pending_tl, true, null, &.{ 1, 2, 3 }, true),
     );
     try testing.expectEqual(@as(u32, 42), sl.kv_pos);
-    try testing.expectEqual(@as(u1, 0), sl.gdn_buf_idx);
+    try testing.expectEqual(@as(u1, 0), sl.gdnBufIdx(0));
     try testing.expectEqual(@as(u32, 10), qsa_nb[0]);
     try testing.expectEqual(@as(u32, 2), qsa_tl[0]);
     try testing.expect(!sl.ple_conv_valid);
@@ -5327,7 +5349,7 @@ test "metal_executor: finalizeCommitSlotCursors keeps GPU slot state unchanged o
     vc.active_len = 4;
     try MetalExecutor.finalizeCommitSlotCursors(&sl, &vc, &df2_slot, df2_plan, 42, 3, 1, &pending_nb, &pending_tl, true, null, &.{ 1, 2, 3 }, false);
     try testing.expectEqual(@as(u32, 45), sl.kv_pos);
-    try testing.expectEqual(@as(u1, 1), sl.gdn_buf_idx);
+    try testing.expectEqual(@as(u1, 1), sl.gdnBufIdx(0));
     try testing.expectEqual(@as(u32, 11), qsa_nb[0]);
     try testing.expectEqual(@as(u32, 1), qsa_tl[0]);
     try testing.expect(sl.ple_conv_valid);
@@ -5342,7 +5364,7 @@ test "metal_executor: resetSlotState restores dflash2_tap_enabled even when clea
     var slots = [_]forward_dataflow.SlotDataflowState{.{
         .gdn_states = &.{},
         .gdn_conv_states = &.{},
-        .gdn_buf_idx = 0,
+        .gdn_buf_idx = @splat(0),
         .kv_k_caches = &.{},
         .kv_v_caches = &.{},
         .qsa_k_pools = &.{},

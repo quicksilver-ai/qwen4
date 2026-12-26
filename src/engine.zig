@@ -28,8 +28,14 @@ pub const OpenParams = struct {
 
 pub const SlotState = struct {
     in_use: bool = false,
+    usable: bool = false,
     req_id: u64 = 0,
     seq_len: u32 = 0,
+};
+
+pub const RewindAction = enum {
+    noop,
+    full_reset,
 };
 
 pub const ProbeResult = struct {
@@ -51,6 +57,9 @@ pub const SlotError = error{
     NoFreeSlots,
     InvalidSlot,
     InvalidRewindLength,
+    SlotUnusable,
+    PositionMismatch,
+    ContextOverflow,
 };
 
 pub const Engine = struct {
@@ -193,25 +202,74 @@ pub const Engine = struct {
     pub fn allocSlot(self: *Engine, req_id: u64) SlotError!u32 {
         for (self.slots, 0..) |*sl, idx| {
             if (!sl.in_use) {
-                sl.* = .{ .in_use = true, .req_id = req_id, .seq_len = 0 };
+                sl.* = .{ .in_use = true, .usable = true, .req_id = req_id, .seq_len = 0 };
                 return @intCast(idx);
             }
         }
         return error.NoFreeSlots;
     }
 
-    pub fn advanceSlot(self: *Engine, slot: u32, delta_tokens: u32) SlotError!u32 {
+    /// Validates that `slot` is allocated, usable, at `expected_pos` (when provided), and has
+    /// room for `delta_tokens`, then marks `usable = false` until `commitStep` or a full reset.
+    /// Validation errors return BEFORE mutating `usable` or `seq_len`.
+    pub fn beginStep(self: *Engine, slot: u32, expected_pos: ?u32, delta_tokens: u32) SlotError!void {
         if (slot >= self.slots.len or !self.slots[slot].in_use) return error.InvalidSlot;
-        const next = self.slots[slot].seq_len + delta_tokens;
-        if (next > self.context_window) return error.InvalidRewindLength;
-        self.slots[slot].seq_len = next;
-        return next;
+        const sl = &self.slots[slot];
+        if (!sl.usable) return error.SlotUnusable;
+        if (expected_pos) |exp| {
+            if (exp != sl.seq_len) return error.PositionMismatch;
+        }
+        if (@as(u64, sl.seq_len) + @as(u64, delta_tokens) > @as(u64, self.context_window)) {
+            return error.ContextOverflow;
+        }
+        sl.usable = false;
+    }
+
+    /// Completes a step started by `beginStep`, advancing `seq_len` by `delta_tokens` and
+    /// restoring `usable = true`.
+    pub fn commitStep(self: *Engine, slot: u32, delta_tokens: u32) SlotError!u32 {
+        if (slot >= self.slots.len or !self.slots[slot].in_use) return error.InvalidSlot;
+        const sl = &self.slots[slot];
+        if (sl.usable) return error.SlotUnusable;
+        const next_u64 = @as(u64, sl.seq_len) + @as(u64, delta_tokens);
+        if (next_u64 > @as(u64, self.context_window)) return error.ContextOverflow;
+        sl.seq_len = @intCast(next_u64);
+        sl.usable = true;
+        return sl.seq_len;
+    }
+
+    /// Validates a rewind request against the single-owner slot contract (qwen4#14):
+    /// - `new_len == 0`: full reset (always accepted on an allocated slot, even when `!usable`).
+    /// - `!usable` with `new_len != 0`: refused (`error.SlotUnusable`).
+    /// - `new_len == seq_len`: no-op (`.noop`).
+    /// - Anything else (`0 < new_len < seq_len` or `new_len > seq_len`): refused
+    ///   (`error.InvalidRewindLength`) with zero state mutation.
+    pub fn planRewind(self: *const Engine, slot: u32, new_len: u32) SlotError!RewindAction {
+        if (slot >= self.slots.len or !self.slots[slot].in_use) return error.InvalidSlot;
+        const sl = self.slots[slot];
+        if (new_len == 0) return .full_reset;
+        if (!sl.usable) return error.SlotUnusable;
+        if (new_len == sl.seq_len) return .noop;
+        return error.InvalidRewindLength;
+    }
+
+    /// Completes a full reset to position 0, restoring `usable = true`.
+    pub fn finishFullReset(self: *Engine, slot: u32) SlotError!void {
+        if (slot >= self.slots.len or !self.slots[slot].in_use) return error.InvalidSlot;
+        self.slots[slot].seq_len = 0;
+        self.slots[slot].usable = true;
+    }
+
+    pub fn advanceSlot(self: *Engine, slot: u32, delta_tokens: u32) SlotError!u32 {
+        try self.beginStep(slot, null, delta_tokens);
+        return self.commitStep(slot, delta_tokens);
     }
 
     pub fn rewindSlot(self: *Engine, slot: u32, new_len: u32) SlotError!void {
-        if (slot >= self.slots.len or !self.slots[slot].in_use) return error.InvalidSlot;
-        if (new_len > self.slots[slot].seq_len) return error.InvalidRewindLength;
-        self.slots[slot].seq_len = new_len;
+        switch (try self.planRewind(slot, new_len)) {
+            .noop => {},
+            .full_reset => try self.finishFullReset(slot),
+        }
     }
 
     pub fn freeSlot(self: *Engine, slot: u32) SlotError!void {
