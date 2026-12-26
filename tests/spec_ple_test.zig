@@ -567,13 +567,17 @@ test "ple_storage: PleRowCache ceiling, hit/miss, eviction, duplicate batch, rea
             }
         };
         var ca: CountingAlloc = .{ .parent = a };
-        const budget: u64 = 8192;
+        const budget: u64 = 16384; // one page, the smallest cache
+        try testing.expectEqual(@as(u64, 0), ple_storage.PleRowCache.planForBytes(budget - 1, 512, 128).allocated_bytes);
         const plan = ple_storage.PleRowCache.planForBytes(budget, 512, 128);
         try testing.expect(plan.allocated_bytes > 0 and plan.allocated_bytes <= budget);
         var cache = (try ple_storage.PleRowCache.init(ca.allocator(), plan, 128)).?;
         defer cache.deinit(ca.allocator());
-        try testing.expectEqual(plan.allocated_bytes, @as(u64, ca.live_bytes + @sizeOf(ple_storage.PleRowCache)));
-        const calls_after_init = ca.alloc_calls;
+        // One allocation of whole pages, so the plan is the memory that the cache really takes.
+        try testing.expectEqual(plan.allocated_bytes, @as(u64, ca.live_bytes));
+        try testing.expectEqual(@as(usize, 1), ca.alloc_calls);
+        try testing.expectEqual(@as(u64, 0), plan.allocated_bytes % 16384);
+        try testing.expectEqual(plan.allocated_bytes, cache.stats().allocated_bytes);
 
         var row: [128]u16 = undefined;
         var out_row: [128]u16 = undefined;
@@ -583,7 +587,7 @@ test "ple_storage: PleRowCache ceiling, hit/miss, eviction, duplicate batch, rea
             try testing.expect(cache.get(r, &out_row));
             try testing.expectEqualSlices(u16, &row, &out_row);
         }
-        try testing.expectEqual(calls_after_init, ca.alloc_calls); // zero allocations after init!
+        try testing.expectEqual(@as(usize, 1), ca.alloc_calls); // zero allocations after init!
         try testing.expect(cache.stats().evictions > 0);
     }
 
@@ -621,10 +625,10 @@ test "ple_storage: PleRowCache ceiling, hit/miss, eviction, duplicate batch, rea
     try testing.expect(pd_big.cacheBytes() > 0);
     try testing.expect(pd_big.cacheBytes() <= @as(u64, total_rows) * dim * 2);
 
-    // Tiny cache (4096 bytes) to force CLOCK evictions and hash-table backward-shift deletions.
-    const pd_evict = try ple_storage.PleDiskTable.createWithCacheBytes(a, &idx, "model.layers.1", 4, 4096);
+    // Tiny cache (one page) to force CLOCK evictions and hash-table backward-shift deletions.
+    const pd_evict = try ple_storage.PleDiskTable.createWithCacheBytes(a, &idx, "model.layers.1", 4, 16384);
     defer pd_evict.destroy();
-    try testing.expect(pd_evict.cacheBytes() > 0 and pd_evict.cacheBytes() <= 4096);
+    try testing.expect(pd_evict.cacheBytes() > 0 and pd_evict.cacheBytes() <= 16384);
 
     const prev = [ple_hash.MAX_NGRAM_SIZE]u32{ eos, eos, 0, 0, 0, 0, 0, 0 };
     const batch_toks = [_]u32{ 11, 22, 33, 44, 55, 66, 77, 88 };
@@ -758,8 +762,8 @@ test "ple_storage: PleDiskTable serves two concurrent requests safely with PleRo
     try pd_ref.gatherLinear(&nh, prev, &toks_a, dim, ref_a);
     try pd_ref.gatherLinear(&nh, prev, &toks_b, dim, ref_b);
 
-    // Shared `PleDiskTable` with an eviction-forcing 8 KiB cache + 4 worker threads.
-    const pd_shared = try ple_storage.PleDiskTable.createWithCacheBytes(a, &idx, "model.layers.1", 4, 8192);
+    // Shared `PleDiskTable` with an eviction-forcing 16 KiB cache + 4 worker threads.
+    const pd_shared = try ple_storage.PleDiskTable.createWithCacheBytes(a, &idx, "model.layers.1", 4, 16384);
     defer pd_shared.destroy();
 
     const WorkerCtx = struct {
@@ -805,7 +809,7 @@ test "ple_storage: PleDiskTable serves two concurrent requests safely with PleRo
     try testing.expect(st.hits > 0);
     try testing.expect(st.misses > 0);
     try testing.expect(st.evictions > 0);
-    try testing.expect(st.allocated_bytes <= 8192);
+    try testing.expect(st.allocated_bytes <= 16384);
 
     // R1: createWithPlan fails closed at runtime on mismatched cache plan (wrong head_dim or oversized capacity),
     // and gatherLinear/gatherWindows fail closed with PleRowWidthMismatch if caller width != table width.

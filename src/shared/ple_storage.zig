@@ -18,6 +18,7 @@
 //!   bad file descriptor, or out-of-range row — failed reads never enter `PleRowCache`.
 
 const std = @import("std");
+const qs = @import("quicksilver");
 const qwen4_model = @import("qwen4_model");
 const route = @import("../route.zig");
 const ple_hash = @import("ple_hash.zig");
@@ -30,6 +31,11 @@ const qs_hint4_lut_g16 = qwen4_model.fusion_generated.qs_hint4_lut_g16;
 const qs_hint4_lut_g16_m8 = qwen4_model.fusion_generated.qs_hint4_lut_g16_m8;
 
 pub const DEFAULT_PLE_CACHE_MB: u32 = 256;
+
+/// The memory that a host allocation of `bytes` takes: the page allocator gives whole pages.
+pub fn hostAllocBytes(bytes: u64) u64 {
+    return std.mem.alignForward(u64, bytes, qs.types.APPLE_PAGE_SIZE);
+}
 
 pub const PleCacheStats = struct {
     hits: u64 = 0,
@@ -151,6 +157,9 @@ pub fn rowWidthForFormat(format: mw.WrappedPleFormat, row_bytes: u64) error{PleR
 /// The PLE shard files, held open for on-demand row reads. They are opened through the checkpoint
 /// index (`pack_fs`), with readahead off, so a row lookup brings only its own pages into the OS file
 /// cache. The store outlives the index, so it owns the names that a shard keeps for messages.
+///
+/// The files must not change while the store is open. After a rewrite in place, one request can mix
+/// rows of the old and the new table. A file replaced by rename is not seen until the next open.
 pub const PleFileStore = struct {
     allocator: std.mem.Allocator,
     shards: []pack_fs.Shard,
@@ -284,8 +293,8 @@ pub fn decodePleRowBf16(
 /// Bounded, fixed-at-load, sharded CLOCK cache of decoded BF16 PLE rows.
 ///
 /// Guarantees:
-/// - Total allocated bytes (including `PleRowCache`, shard metadata, keys, open-addressing hash
-///   table, CLOCK ref bits, and decoded BF16 row storage) is strictly `<= budget_bytes`.
+/// - One block holds everything (shard metadata, keys, open-addressing hash table, CLOCK ref bits
+///   and decoded BF16 rows). Its size in whole pages is `<= budget_bytes`.
 /// - Zero heap allocations after `init` (`put` and `get` never allocate).
 /// - Sharded per-partition mutexes are held only for O(1) lookup/copy (~15 ns), never across
 ///   file I/O or decode; zero locks on the GPU path.
@@ -316,10 +325,10 @@ pub const PleRowCache = struct {
         head_dim: usize = 0,
     };
 
+    block: []align(@alignOf(Shard)) u8,
     shards: []Shard,
     head_dim: usize,
     total_capacity: usize,
-    allocated_bytes: u64,
     hits: std.atomic.Value(u64) = .init(0),
     misses: std.atomic.Value(u64) = .init(0),
     evictions: std.atomic.Value(u64) = .init(0),
@@ -340,7 +349,7 @@ pub const PleRowCache = struct {
         if (num_shards == 0 or cap == 0 or ht_len == 0 or head_dim == 0) return 0;
         const per_slot: u64 = @as(u64, head_dim) * @sizeOf(u16) + @sizeOf(u64) + @sizeOf(u8);
         const per_shard: u64 = @as(u64, @sizeOf(Shard)) + @as(u64, cap) * per_slot + @as(u64, ht_len) * @sizeOf(u32);
-        return @as(u64, @sizeOf(PleRowCache)) + @as(u64, num_shards) * per_shard;
+        return hostAllocBytes(@as(u64, num_shards) * per_shard);
     }
 
     /// Computes the effective byte ceiling from `requested_mb`, capped to `table_raw_bytes`.
@@ -440,58 +449,44 @@ pub const PleRowCache = struct {
         std.debug.assert(std.math.isPowerOfTwo(plan.ht_len_per_shard));
         std.debug.assert(plan.ht_len_per_shard >= plan.cap_per_shard * 2);
 
-        const shards = try allocator.alloc(Shard, plan.num_shards);
-        var built: usize = 0;
-        errdefer {
-            for (shards[0..built]) |*sh| {
-                allocator.free(sh.ht);
-                allocator.free(sh.ref_bits);
-                allocator.free(sh.keys);
-                allocator.free(sh.data);
-            }
-            allocator.free(shards);
-        }
+        const block = try allocator.alignedAlloc(u8, .of(Shard), @intCast(plan.allocated_bytes));
+        errdefer allocator.free(block);
 
-        for (shards) |*sh| {
-            const data = try allocator.alloc(u16, plan.cap_per_shard * head_dim);
-            errdefer allocator.free(data);
-            const keys = try allocator.alloc(u64, plan.cap_per_shard);
-            errdefer allocator.free(keys);
-            const ref_bits = try allocator.alloc(u8, plan.cap_per_shard);
-            errdefer allocator.free(ref_bits);
-            const ht = try allocator.alloc(u32, plan.ht_len_per_shard);
-            @memset(ref_bits, 0);
-            @memset(ht, EMPTY_SLOT);
+        // Largest alignment first, so the parts need no padding between them.
+        var parts: std.heap.FixedBufferAllocator = .init(block);
+        const cap = plan.cap_per_shard;
+        const row_elems = cap * head_dim;
+        const shards = try parts.allocator().alloc(Shard, plan.num_shards);
+        const keys = try parts.allocator().alloc(u64, plan.num_shards * cap);
+        const ht = try parts.allocator().alloc(u32, plan.num_shards * plan.ht_len_per_shard);
+        const data = try parts.allocator().alloc(u16, plan.num_shards * row_elems);
+        const ref_bits = try parts.allocator().alloc(u8, plan.num_shards * cap);
+        @memset(ref_bits, 0);
+        @memset(ht, EMPTY_SLOT);
+        for (shards, 0..) |*sh, i| {
             sh.* = .{
-                .data = data,
-                .keys = keys,
-                .ref_bits = ref_bits,
-                .ht = ht,
-                .cap = plan.cap_per_shard,
+                .data = data[i * row_elems ..][0..row_elems],
+                .keys = keys[i * cap ..][0..cap],
+                .ref_bits = ref_bits[i * cap ..][0..cap],
+                .ht = ht[i * plan.ht_len_per_shard ..][0..plan.ht_len_per_shard],
+                .cap = cap,
                 .head_dim = head_dim,
             };
-            built += 1;
         }
 
         return .{
+            .block = block,
             .shards = shards,
             .head_dim = head_dim,
             .total_capacity = plan.total_capacity,
-            .allocated_bytes = plan.allocated_bytes,
         };
     }
 
     pub fn deinit(self: *PleRowCache, allocator: std.mem.Allocator) void {
-        for (self.shards) |*sh| {
-            allocator.free(sh.ht);
-            allocator.free(sh.ref_bits);
-            allocator.free(sh.keys);
-            allocator.free(sh.data);
-        }
-        allocator.free(self.shards);
+        allocator.free(self.block);
+        self.block = &.{};
         self.shards = &.{};
         self.total_capacity = 0;
-        self.allocated_bytes = 0;
     }
 
     inline fn htFind(sh: *const Shard, h: u64, row_id: u64) ?u32 {
@@ -607,7 +602,7 @@ pub const PleRowCache = struct {
             .hits = self.hits.load(.monotonic),
             .misses = self.misses.load(.monotonic),
             .evictions = self.evictions.load(.monotonic),
-            .allocated_bytes = self.allocated_bytes,
+            .allocated_bytes = self.block.len,
             .capacity = self.total_capacity,
         };
     }
@@ -887,7 +882,7 @@ pub const PleDiskTable = struct {
     }
 
     pub fn cacheBytes(self: *const PleDiskTable) u64 {
-        if (self.cache) |*c| return c.allocated_bytes;
+        if (self.cache) |*c| return c.block.len;
         return 0;
     }
 

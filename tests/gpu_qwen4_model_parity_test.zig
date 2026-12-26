@@ -13328,6 +13328,17 @@ test "qwen4 #53 GPU E2E: MetalExecutor cached default vs resident is 0-ULP bit-e
     try std.testing.expect(exec_res.weights.ple_table != null);
     try std.testing.expect(exec_cached.allocatedGpuArenaBytes() < exec_res.allocatedGpuArenaBytes());
 
+    // A hash that reaches one row past the table is refused at open in both modes. The table is
+    // padded to whole pages, and a padding row does not count.
+    var nh_past = nh_res;
+    const last_head = nh_past.n_heads - 1;
+    nh_past.offsets[last_head] = @as(i64, @intCast(nh_res.total_rows)) - nh_past.vocab[last_head] + 1;
+    for ([_]qwen4.ple_storage.PleModeOption{ .cached, .resident }) |mode| {
+        try std.testing.expectError(error.InvalidPleHashOverride, qwen4.metal_executor.MetalExecutor.initWithOptions(
+            alloc, dir_path, cfg, .hint8, mode, null, 256, 8, .bf16, 1, 0, &nh_past, null, null, null,
+        ));
+    }
+
     // 1. Phase 1A/1B split prefill (25 tokens with chunk=8 -> 3 Phase 1A chunks + Phase 1B tail token
     //    = 3 lookahead prefetches) followed by 3 decode steps -> 0-ULP bit-exact across cached, nocache, and resident!
     var prompt: [25]u32 = undefined;
@@ -14320,7 +14331,7 @@ test "qwen4 #127 GPU PLE gather > 32 GiB: host & device gathers read BF16 and Q4
     else
         try qwen4.ple_hash.NgramHash.init(248320, NGRAM_SZ, HPN, 8_390_000, 512, 1234, 0, EOS);
     try std.testing.expect(nh.total_rows <= total_rows);
-    try qwen4.model_weights.requirePleHashInTable(&nh, ple_table.nbytes(), 256, null);
+    try qwen4.model_weights.requirePleHashInTable(&nh, total_rows, null);
 
     const toks_t = try small_arena.allocTensor(&.{ @as(i32, TOTAL_TOKS), @as(i32, NGRAM_SZ) }, .uint32);
     const ids_t = try small_arena.allocTensor(&.{ @as(i32, B), @as(i32, W) }, .int32);
