@@ -897,9 +897,9 @@ test "planOpen (#21): INT8 router copy allocated at load ONLY when prefill_route
 
     var plan_def = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 32768, 512, 1, 0, null, null, true, null, null);
     defer plan_def.deinit();
-    var plan_bf = try exec_mod.MetalExecutor.planOpenWithRouter(testing.allocator, model_dir, cfg, .hint8, 32768, 512, .bf16, 1, 0, null, null, true, null, null);
+    var plan_bf = try exec_mod.MetalExecutor.planOpenWithRouter(testing.allocator, model_dir, cfg, .hint8, 32768, 512, .bf16, true, 1, 0, null, null, true, null, null);
     defer plan_bf.deinit();
-    var plan_i8 = try exec_mod.MetalExecutor.planOpenWithRouter(testing.allocator, model_dir, cfg, .hint8, 32768, 512, .int8, 1, 0, null, null, true, null, null);
+    var plan_i8 = try exec_mod.MetalExecutor.planOpenWithRouter(testing.allocator, model_dir, cfg, .hint8, 32768, 512, .int8, true, 1, 0, null, null, true, null, null);
     defer plan_i8.deinit();
 
     // Default matches bf16 byte-for-byte.

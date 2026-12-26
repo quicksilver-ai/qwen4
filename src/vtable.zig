@@ -142,6 +142,10 @@ const Handle = struct {
 
     const PendingCapture = struct { slot: u32, at: u32, handle: u64 };
 
+    fn reusesTurns(self: *const Handle) bool {
+        return self.gpu != null and self.engine.prompt_reuse;
+    }
+
     /// Gives the kept slot to a prompt that continues its conversation. Returns the slot and the
     /// number of tokens to skip.
     fn resumeTurn(self: *Handle, req_id: u64, prompt: []const u32, hint: *const CacheHint) ?struct { u32, u32 } {
@@ -166,7 +170,7 @@ const Handle = struct {
 
     /// Plans the copy for the next turn. A request without it still runs.
     fn planCapture(self: *Handle, slot: u32, cached: u32, prompt: []const u32, hint: *const CacheHint) void {
-        if (self.gpu == null or !hint.keep) return;
+        if (!self.reusesTurns() or !hint.keep) return;
         const prompt_len = std.math.cast(u32, prompt.len) orelse return;
         const at = TurnSnapshot.capturePoint(prompt_len, hint.history_len);
         // The kept copy is already that far.
@@ -252,6 +256,7 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.InvalidDraftModelValue => withDetail(.unsupported, "invalid options_json value for 'draft_model'", detail),
         error.InvalidPromptLogitsDumpValue => withDetail(.unsupported, "invalid options_json value for 'prompt_logits_dump'", detail),
         error.InvalidPrefillRouterValue => withDetail(.unsupported, "invalid options_json value for 'prefill_router'", detail),
+        error.InvalidPromptReuseValue => withDetail(.unsupported, "invalid options_json value for 'prompt_reuse'", detail),
         error.UnknownOptionKey => withDetail(.unsupported, "unknown key in options_json", detail),
         error.MemoryBudgetExceeded, error.ArenaOutOfMemory => withDetail(.too_large, "qwen4 memory requirement exceeds memory_budget", detail),
         error.MissingPleTable => withDetail(.unsupported, "qwen4 config has PLE layers but no PLE table was found", detail),
@@ -370,6 +375,7 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
             ctx_win,
             resolved_chunk,
             opts.effectivePrefillRouter(),
+            opts.prompt_reuse,
             conc,
             0,
             null,
@@ -446,7 +452,10 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
         0,
         opts.effectivePrefillRouter(),
     );
-    const turn_bytes = TurnState.planBytes(alloc, state_spec) catch |err| return verdictFromOpenError(err, &refusal);
+    const turn_bytes: u64 = if (opts.prompt_reuse)
+        TurnState.planBytes(alloc, state_spec) catch |err| return verdictFromOpenError(err, &refusal)
+    else
+        0;
     bytes.* = state_bytes + turn_bytes + scratch_bytes;
     return Verdict.ok;
 }
@@ -657,6 +666,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
                 e.context_window,
                 e.prefill_chunk,
                 e.prefill_router,
+                e.prompt_reuse,
                 @intCast(e.slots.len),
                 self.o.memory_budget,
                 ple_mut,
@@ -870,7 +880,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         .prefill_chunk_size = handle.engine.prefill_chunk,
         .max_draft_tokens = exportedMaxDraftTokens(if (handle.gpu) |*g| g.maxDraftTokens() else 0),
         .embedding_dims = handle.engine.cfg.hidden_size,
-        .has_prefix_cache = if (handle.gpu != null) 1 else 0,
+        .has_prefix_cache = if (handle.reusesTurns()) 1 else 0,
         .owns_tokenizer = 0,
         .owns_template = 0,
     };

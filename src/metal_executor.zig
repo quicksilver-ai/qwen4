@@ -776,7 +776,8 @@ pub const MetalExecutor = struct {
     dflash2_layer_shift: i32 = 1,
     slot_states: []SlotGpuState,
     /// The state of the last conversation, for its next turn (#80). `trimTurnState` frees it, and the
-    /// next `captureTurn` allocates it again, with the size that `planOpen` counted.
+    /// next `captureTurn` allocates it again, with the size that `planOpen` counted. That size is 0 with
+    /// `prompt_reuse` false.
     turn: ?TurnStateArena = null,
     turn_arena_bytes: u64 = 0,
     state_spec: ?SlotStateSpec = null,
@@ -947,6 +948,7 @@ pub const MetalExecutor = struct {
             context_window,
             prefill_chunk,
             route.DEFAULT_PREFILL_ROUTER,
+            true,
             max_concurrent,
             memory_budget_bytes,
             ple_ngram,
@@ -965,6 +967,7 @@ pub const MetalExecutor = struct {
         context_window: u32,
         prefill_chunk: u32,
         prefill_router: route.PrefillRouter,
+        prompt_reuse: bool,
         max_concurrent: u32,
         memory_budget_bytes: u64,
         ple_ngram: ?*const ple_hash.NgramHash,
@@ -1220,7 +1223,7 @@ pub const MetalExecutor = struct {
             .hidden_size = resolved_cfg.hidden_size,
         };
         const total_state_bytes = alignArenaCapacity(try planStateArenaBytes(allocator, state_spec));
-        const turn_arena_bytes = alignArenaCapacity(try TurnState.planBytes(allocator, state_spec));
+        const turn_arena_bytes = if (prompt_reuse) alignArenaCapacity(try TurnState.planBytes(allocator, state_spec)) else 0;
 
         const fast_caps = forward_dataflow.FastWeightCaps.fromWeights(weights, supports_nax);
         var drafter_standalone_scratch: u64 = 0;
@@ -1426,6 +1429,7 @@ pub const MetalExecutor = struct {
             context_window,
             prefill_chunk,
             route.DEFAULT_PREFILL_ROUTER,
+            true,
             max_concurrent,
             memory_budget_bytes,
             ple_ngram_mut,
@@ -1443,6 +1447,7 @@ pub const MetalExecutor = struct {
         context_window: u32,
         prefill_chunk: u32,
         prefill_router: route.PrefillRouter,
+        prompt_reuse: bool,
         max_concurrent: u32,
         memory_budget_bytes: u64,
         ple_ngram_mut: ?*ple_hash.NgramHash,
@@ -1465,6 +1470,7 @@ pub const MetalExecutor = struct {
             context_window,
             prefill_chunk,
             prefill_router,
+            prompt_reuse,
             max_concurrent,
             memory_budget_bytes,
             if (ple_ngram_mut) |p| p else null,
@@ -1738,8 +1744,11 @@ pub const MetalExecutor = struct {
             for (dflash2_slots) |*ds| ds.deinitSlices(allocator);
             if (dflash2_slots.len > 0) allocator.free(dflash2_slots);
         }
-        var turn = try TurnStateArena.init(allocator, &ctx, state_spec, open_plan.turn_arena_bytes);
-        errdefer turn.deinit(allocator);
+        var turn: ?TurnStateArena = if (open_plan.turn_arena_bytes > 0)
+            try TurnStateArena.init(allocator, &ctx, state_spec, open_plan.turn_arena_bytes)
+        else
+            null;
+        errdefer if (turn) |*t| t.deinit(allocator);
 
         var live_arenas_buf: [5]*const qs.Arena = undefined;
         var live_arenas_len: usize = 0;

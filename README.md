@@ -44,6 +44,7 @@ recipes/metal/default.yaml                      (Apple Silicon base: context=163
 - `route` (`"auto"` | `"hint8"` | `"oq4e"`, default `"auto"`): selects or pins the execution route; refuses mismatched packs fail-closed.
 - `prefill_chunk` (integer `>= 1`, default `512`): maximum tokens processed per prefill chunk. Values larger than the active `context` are clamped to `context`. `BufferPlan` sizes the scratch arena from `(context, prefill_chunk)` at load and refuses fail-closed if the memory budget is insufficient.
 - `prefill_router` (`"bf16"` | `"int8"`, default `"bf16"`): expert selection scores while reading the prompt. `int8` is faster with several requests; `bf16` is closer to the unquantized model. Applies to HINT8 and HINT4L packs; other packs start normally and always use `bf16`. The startup line shows the scores in use (`router=...`).
+- `prompt_reuse` (`true` | `false`, default `true`): keeps the last conversation, so that its next turn reads only the new text. It holds one copy of the recurrent state (32 to 72 MiB, counted in the memory budget). Another conversation, or a changed earlier message, starts from zero. The prompt is processed in two pieces, so also a first answer can differ slightly from one with `false`; that is rounding, not an error. Applies to the Metal routes.
 
 ## Diagnostics, AIR Verification & Safety
 

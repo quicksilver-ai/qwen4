@@ -436,6 +436,146 @@ test "#80: the copy holds every buffer and length of a slot" {
     try testing.expectEqual(@as(u32, 0), ds.ctx_len);
 }
 
+/// The model table, without the worker thread and the drafting of `Model`.
+const Slots = struct {
+    vt: qwen4.vtable.QsModelVtable,
+    handle: *anyopaque,
+    info: qwen4.vtable.QsModelInfo,
+    load_bytes: u64,
+
+    fn open(a: std.mem.Allocator, model_dir: []const u8, config: []const u8, options: []const u8, slots: u32) !Slots {
+        var dummy: u8 = 0;
+        const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy), .log = noopLog, .wake = noopWake };
+        const request: qwen4.vtable.Open = .{
+            .model_dir = qwen4.vtable.Str.of(model_dir),
+            .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+            .config_json = qwen4.vtable.Str.of(config),
+            .context = CONTEXT,
+            .max_concurrent = slots,
+            .memory_budget = 16 * 1024 * 1024 * 1024,
+            .settings_json = .{},
+            .options_json = qwen4.vtable.Str.of(try a.dupe(u8, options)),
+            .host = &host,
+        };
+        var self: Slots = .{ .vt = qwen4.vtable.loadVtableV3(), .handle = undefined, .info = .{}, .load_bytes = 0 };
+        try testing.expect(self.vt.load_bytes.?(&request, &self.load_bytes).isOk());
+        var verdict: qwen4.vtable.Verdict = .{};
+        self.handle = self.vt.open.?(&request, &self.info, &verdict) orelse {
+            std.debug.print("open failed: {s}\n", .{verdict.whySlice()});
+            return error.TestUnexpectedResult;
+        };
+        return self;
+    }
+
+    const Turn = struct { slot: u64, cached: u32 };
+
+    fn begin(self: *Slots, prompt: []const u32, hint: qwen4.vtable.CacheHint) !Turn {
+        var turn: Turn = .{ .slot = 0, .cached = 0 };
+        try testing.expect(self.vt.alloc_slot.?(self.handle, 1, qwen4.vtable.Span(u32).of(prompt), &hint, &turn.slot, &turn.cached).isOk());
+        return turn;
+    }
+
+    /// Returns the bits of the logits after the prompt.
+    fn prefill(self: *Slots, a: std.mem.Allocator, turn: Turn, prompt: []const u32) ![]const u8 {
+        var row: ?[]const f32 = null;
+        try testing.expect(qwen4.vtable.prefillSlice(self.handle, @intCast(turn.slot), prompt[turn.cached..], true, &row).isOk());
+        return a.dupe(u8, std.mem.sliceAsBytes(row.?));
+    }
+
+    fn end(self: *Slots, turn: Turn, keep: bool) void {
+        self.vt.free_slot.?(self.handle, turn.slot, @intFromBool(keep), 0);
+    }
+};
+
+test "#80: two slots, a turn that fails, and prompt_reuse false" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var probe = qs.Context.init(testing.allocator) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    const has_nax = probe.dev.vt.kind == .metal and probe.dev.info.supportsNax();
+    probe.deinit();
+    if (!has_nax) return error.SkipZigTest;
+
+    for ([_]Pack{ .oq4e, .hint8 }) |pack| {
+        errdefer std.debug.print("pack {s}\n", .{@tagName(pack)});
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const config = try pack.write(a, io, tmp.dir);
+        const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+
+        const H = 601;
+        const talk = try Conversation.init(a, H, 1);
+        const hint: qwen4.vtable.CacheHint = .{ .history_len = H };
+        const other = try Conversation.init(a, H, 1);
+        for (other.turn1, 0..) |*t, i| t.* = @intCast((i * 13 + 5) % VOCAB);
+        @memcpy(other.turn2[0..H], other.turn1[0..H]);
+
+        var on = try Slots.open(a, model_dir, config, pack.options(), 2);
+        {
+            defer on.vt.close.?(on.handle);
+            try testing.expect(on.info.hasPrefixCache());
+
+            var cold_hint = hint;
+            cold_hint.cold = true;
+            const cold_turn = try on.begin(talk.turn2, cold_hint);
+            const want = try on.prefill(a, cold_turn, talk.turn2);
+            on.end(cold_turn, false);
+
+            // Another request takes the other slot, and the kept one stays.
+            const first = try on.begin(talk.turn1, hint);
+            _ = try on.prefill(a, first, talk.turn1);
+            on.end(first, true);
+            const guest = try on.begin(other.turn1, .{ .keep = false });
+            try testing.expect(guest.slot != first.slot);
+            _ = try on.prefill(a, guest, other.turn1);
+            const second = try on.begin(talk.turn2, hint);
+            try testing.expectEqual(Slots.Turn{ .slot = first.slot, .cached = H }, second);
+            // The logits, not only the tokens, are the same.
+            try testing.expectEqualSlices(u8, want, try on.prefill(a, second, talk.turn2));
+            on.end(guest, true);
+            on.end(second, true);
+
+            // A turn that failed is not kept, even if the caller asks for it.
+            const failed = try on.begin(talk.turn2, hint);
+            try testing.expectEqual(@as(u32, H), failed.cached);
+            try qwen4.vtable.poisonSlotForTest(on.handle, @intCast(failed.slot));
+            on.end(failed, true);
+            const after = try on.begin(talk.turn2, hint);
+            try testing.expectEqual(@as(u32, 0), after.cached);
+            try testing.expectEqualSlices(u8, want, try on.prefill(a, after, talk.turn2));
+            on.end(after, true);
+
+            // Two conversations at once: the one that began last is kept.
+            const x = try on.begin(talk.turn1, cold_hint);
+            const y = try on.begin(other.turn1, hint);
+            _ = try on.prefill(a, y, other.turn1);
+            _ = try on.prefill(a, x, talk.turn1);
+            on.end(x, true);
+            on.end(y, true);
+            const y2 = try on.begin(other.turn2, hint);
+            try testing.expectEqual(Slots.Turn{ .slot = y.slot, .cached = H }, y2);
+            on.end(y2, false);
+        }
+
+        const off_options = if (pack == .oq4e) "{\"route\":\"oq4e\",\"prompt_reuse\":false}" else "{\"route\":\"hint8\",\"draft_model\":\"\",\"prompt_reuse\":false}";
+        var off = try Slots.open(a, model_dir, config, off_options, 2);
+        defer off.vt.close.?(off.handle);
+        try testing.expect(!off.info.hasPrefixCache());
+        try testing.expect(off.load_bytes < on.load_bytes);
+        try testing.expectEqual(off.load_bytes, qwen4.vtable.allocatedGpuArenaBytesForTest(off.handle).?);
+        for (0..2) |_| {
+            const turn = try off.begin(talk.turn2, hint);
+            try testing.expectEqual(@as(u32, 0), turn.cached);
+            _ = try off.prefill(a, turn, talk.turn2);
+            off.end(turn, true);
+        }
+    }
+}
+
 test "#80: a cancelled turn and a trim leave nothing to reuse, and the next turn is right" {
     try withModel(struct {
         fn run(a: std.mem.Allocator, model: *Model) !void {
