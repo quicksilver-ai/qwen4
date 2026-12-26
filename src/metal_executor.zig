@@ -2539,8 +2539,8 @@ pub const MetalExecutor = struct {
 
         // 3b. Read-only target verify (`[1 + cap]` rows) directly consuming `draft_ids_gpu` on GPU!
         // Passes `&self.ctx, &step` (with `prof_lm_split = false`) so `shouldFlushLayerAsync`
-        // kicks the GPU asynchronously after L0 and every 3 layers instead of stalling behind
-        // 40-layer CPU command encoding (0 drains, 0-ULP bit-exact).
+        // kicks the GPU asynchronously after L0 and mid-trunk (L19 on 40L -> 3 CBs total,
+        // strictly below `HoldContext.MAX_INFLIGHT_CBS = 10`, 0 drains, 0-ULP bit-exact).
         const meta = try forward_dataflow.encodeForwardStepIntoEncoder(
             self.ctx.dev,
             &self.ctx.pipelines,
