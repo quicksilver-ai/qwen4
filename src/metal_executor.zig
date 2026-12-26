@@ -788,6 +788,40 @@ pub const MetalExecutor = struct {
         draft_model_path: ?[]const u8,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!OpenPlan {
+        return planOpenWithRouter(
+            allocator,
+            model_dir,
+            cfg,
+            active_route,
+            context_window,
+            prefill_chunk,
+            route.DEFAULT_PREFILL_ROUTER,
+            max_concurrent,
+            memory_budget_bytes,
+            ple_ngram,
+            device_profile_opt,
+            supports_nax,
+            draft_model_path,
+            refusal_out,
+        );
+    }
+
+    pub fn planOpenWithRouter(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        active_route: route.ActiveRoute,
+        context_window: u32,
+        prefill_chunk: u32,
+        prefill_router: route.PrefillRouter,
+        max_concurrent: u32,
+        memory_budget_bytes: u64,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        device_profile_opt: ?turbonax_nax_bf16.affine_matmul.DeviceProfile,
+        supports_nax: bool,
+        draft_model_path: ?[]const u8,
+        refusal_out: ?*model_weights.Refusal,
+    ) ExecutorError!OpenPlan {
         const resolved_chunk: u32 = route.resolvePrefillChunk(prefill_chunk, context_window);
         const profile: turbonax_nax_bf16.affine_matmul.DeviceProfile = device_profile_opt orelse .{ .arch_size = 'd', .gpu_cores = 80 };
 
@@ -818,6 +852,7 @@ pub const MetalExecutor = struct {
             .lm_head_q2_enabled = q2_enabled,
             .mtp_q4_enabled = mtp_q4_enabled,
             .norm_convention_override = resolved_cfg.norm_convention,
+            .prefill_router = prefill_router,
         };
         var plan_load_opts = load_opts;
         plan_load_opts.refusal = refusal_out;
@@ -1016,7 +1051,7 @@ pub const MetalExecutor = struct {
             drafter_chained_scratch = alignUp(16 * 1024 * 1024 + mtp_splitk_b, 4096);
         }
 
-        const scratch_bytes = alignArenaCapacity(forward_dataflow.computeExecutorScratchBytesWithDrafter(
+        const scratch_bytes = alignArenaCapacity(forward_dataflow.computeExecutorScratchBytesFull(
             resolved_cfg,
             active_route,
             context_window,
@@ -1033,6 +1068,7 @@ pub const MetalExecutor = struct {
             fast_caps,
             drafter_standalone_scratch,
             drafter_chained_scratch,
+            prefill_router,
         ));
 
         // Prove inside `planOpen` (before allocating or reading weights) that `scratch_bytes`
@@ -1055,6 +1091,7 @@ pub const MetalExecutor = struct {
                 .ple_ngram_size = @max(resolved_cfg.ple.ngram_size, 2),
                 .emit_logits = true,
                 .fast_caps = fast_caps,
+                .prefill_router = prefill_router,
             };
             var verify_spec = prefill_spec;
             verify_spec.regime = .tree_verify;
@@ -1068,6 +1105,13 @@ pub const MetalExecutor = struct {
             var sub_unpack_spec = prefill_spec;
             sub_unpack_spec.regime = .prefill;
             sub_unpack_spec.tokens_in_step = @min(resolved_chunk, forward_dataflow.HINT4L_UNPACK_MIN_M - 1);
+            var router_splitk_bytes: u64 = 0;
+            if (active_route == .hint8 and prefill_router == .bf16 and resolved_chunk >= 65) {
+                var splitk_spec = prefill_spec;
+                splitk_spec.regime = .prefill;
+                splitk_spec.tokens_in_step = @min(resolved_chunk, 1023);
+                router_splitk_bytes = forward_dataflow.exactStepScratchBytes(splitk_spec);
+            }
 
             const verify8_chained = alignUp(
                 forward_dataflow.exactStepPersistentBytes(verify8_spec) + drafter_chained_scratch,
@@ -1076,7 +1120,7 @@ pub const MetalExecutor = struct {
             const needed_scratch = @max(
                 @max(forward_dataflow.exactStepScratchBytes(prefill_spec), forward_dataflow.exactStepScratchBytes(verify_spec)),
                 @max(
-                    @max(forward_dataflow.exactStepScratchBytes(decode_spec), forward_dataflow.exactStepScratchBytes(sub_unpack_spec)),
+                    @max(forward_dataflow.exactStepScratchBytes(decode_spec), @max(forward_dataflow.exactStepScratchBytes(sub_unpack_spec), router_splitk_bytes)),
                     @max(verify8_chained, alignUp(drafter_standalone_scratch, 4096)),
                 ),
             );
@@ -1179,6 +1223,38 @@ pub const MetalExecutor = struct {
         draft_model_path: ?[]const u8,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!MetalExecutor {
+        return initWithOptions(
+            allocator,
+            model_dir,
+            cfg,
+            active_route,
+            context_window,
+            prefill_chunk,
+            route.DEFAULT_PREFILL_ROUTER,
+            max_concurrent,
+            memory_budget_bytes,
+            ple_ngram_mut,
+            suppress_mask_host,
+            draft_model_path,
+            refusal_out,
+        );
+    }
+
+    pub fn initWithOptions(
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        active_route: route.ActiveRoute,
+        context_window: u32,
+        prefill_chunk: u32,
+        prefill_router: route.PrefillRouter,
+        max_concurrent: u32,
+        memory_budget_bytes: u64,
+        ple_ngram_mut: ?*ple_hash.NgramHash,
+        suppress_mask_host: ?[]const bool,
+        draft_model_path: ?[]const u8,
+        refusal_out: ?*model_weights.Refusal,
+    ) ExecutorError!MetalExecutor {
         var ctx = try qs.Context.init(allocator);
         errdefer ctx.deinit();
         if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) {
@@ -1186,13 +1262,14 @@ pub const MetalExecutor = struct {
         }
 
         // Single-owner open plan BEFORE warming PSOs, allocating arenas, or reading any weight bytes.
-        var open_plan = try planOpen(
+        var open_plan = try planOpenWithRouter(
             allocator,
             model_dir,
             cfg,
             active_route,
             context_window,
             prefill_chunk,
+            prefill_router,
             max_concurrent,
             memory_budget_bytes,
             if (ple_ngram_mut) |p| p else null,
@@ -1369,8 +1446,15 @@ pub const MetalExecutor = struct {
             .ple_ngram_size = @max(resolved_cfg.ple.ngram_size, 2),
             .emit_logits = true,
             .fast_caps = fast_caps,
+            .prefill_router = prefill_router,
         };
         _ = forward_dataflow.dryRunVerifyScratch(&scratch_arena, prefill_spec) catch unreachable;
+        if (active_route == .hint8 and prefill_router == .bf16 and resolved_chunk >= 65) {
+            var splitk_spec = prefill_spec;
+            splitk_spec.regime = .prefill;
+            splitk_spec.tokens_in_step = @min(resolved_chunk, 1023);
+            _ = forward_dataflow.dryRunVerifyScratch(&scratch_arena, splitk_spec) catch unreachable;
+        }
         var verify_spec = prefill_spec;
         verify_spec.regime = .tree_verify;
         verify_spec.tokens_in_step = MAX_STEP_TOKENS;
@@ -1557,10 +1641,11 @@ pub const MetalExecutor = struct {
         else
             "off";
         std.debug.print(
-            "qwen4[route_audit]: route={s} prefill_chunk={d} trunk_moe={s} mtp_moe={s} dflash2={s} lm_head={s} q2_lm_head={s} fallback_debug={s} rt_jit={d}\n",
+            "qwen4[route_audit]: route={s} prefill_chunk={d} prefill_router={s} trunk_moe={s} mtp_moe={s} dflash2={s} lm_head={s} q2_lm_head={s} fallback_debug={s} rt_jit={d}\n",
             .{
                 @tagName(active_route),
                 resolved_chunk,
+                if (active_route == .hint8) prefill_router.name() else "bf16",
                 trunk_moe_tag,
                 mtp_moe_tag,
                 df2_tag,
@@ -2538,12 +2623,16 @@ pub const MetalExecutor = struct {
         enc.memoryBarrierBuffers();
 
         // 3b. Read-only target verify (`[1 + cap]` rows) directly consuming `draft_ids_gpu` on GPU!
+        // Passes `&self.ctx, &step` (with `prof_lm_split = false`) so `shouldFlushLayerAsync`
+        // kicks the GPU asynchronously after L0 and every 3 layers instead of stalling behind
+        // 40-layer CPU command encoding (0 drains, 0-ULP bit-exact).
         const meta = try forward_dataflow.encodeForwardStepIntoEncoder(
             self.ctx.dev,
             &self.ctx.pipelines,
             enc,
-            null,
-            null,
+            &self.ctx,
+            &step,
+            false,
             &self.scratch_arena,
             &prep,
             &self.weights,
@@ -2936,8 +3025,9 @@ pub const MetalExecutor = struct {
             self.ctx.dev,
             &self.ctx.pipelines,
             enc,
-            if (do_verify_prof) &self.ctx else null,
-            if (do_verify_prof) &step else null,
+            &self.ctx,
+            &step,
+            do_verify_prof,
             &self.scratch_arena,
             &prep,
             &self.weights,
