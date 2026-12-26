@@ -12325,7 +12325,8 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
         // scratch high-water across observe, draft chain, and commit must stay <= planned budget.
         try std.testing.expectEqualSlices(u32, &cols[0].toks, &cols[1].toks);
         const sc_stats = qwen4.engine_entry.mtpChainedScratchStatsForTest(eh).?;
-        try std.testing.expect(sc_stats.observed_high_water > 0);
+        // 256-row HINT8 prefill observe uses ~58 MiB, proving observe (not only 4 MiB draft) was measured and bounded.
+        try std.testing.expect(sc_stats.observed_high_water >= 50 * 1024 * 1024);
         try std.testing.expect(sc_stats.observed_high_water <= sc_stats.planned);
         std.debug.print(
             "[qwen4 #139 GPU E2E] PASS opts={s} drafted={d} mtp_hw={d:.2}/{d:.2} MiB\n",

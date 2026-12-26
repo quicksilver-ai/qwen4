@@ -9293,7 +9293,10 @@ pub fn executeForwardStepTreeWithTopK(
             slot_state.ple_prev_valid = true;
         }
         if (meta.pending_mtp_cursor) |mc| {
-            if (slot_state.mtp) |*m_st| m_st.applyCursorState(mc);
+            if (slot_state.mtp) |*m_st| {
+                m_st.applyCursorState(mc);
+                m_st.recordChainedScratchHighWater(meta.mtp_chained_used);
+            }
         }
     }
 
