@@ -2531,7 +2531,7 @@ fn runModelSuite(comptime label_prefix: []const u8, opts: ModelSuiteOpts) !void 
         .num_experts_per_tok = 8,
         .moe_intermediate_size = 512,
         .shared_expert_intermediate_size = 512,
-        .gdn_state_f32 = false,
+        .gdn_state_f32 = qwen4.config.gdnStateF32ForTrunk(.hint8),
         .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
         .hint8 = .{ .is_hint4l_experts = is_hint4l, .block_size = 256, .hadamard = 256 },
     };
