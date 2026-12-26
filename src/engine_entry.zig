@@ -89,12 +89,17 @@ const QueuedReq = struct {
 /// Per-request decode-time `Request.tool_gate` state machine (#87).
 /// Forces `opener[0..opener.len]` starting at token 0 when `think_end == no_token`,
 /// or immediately after `think_end` is emitted when `think_end != no_token`.
+/// Host callers must pass `think_end == no_token` whenever thinking is disabled or
+/// `</think>` already appears in the prompt; otherwise `think_end` will not be emitted
+/// during decode and the gate will never trigger.
 /// Zero-cost when `opener.len == 0`.
 pub const ToolGateState = struct {
     opener: []const u32 = &.{},
     think_end: u32 = no_token,
     index: usize = 0,
     triggered: bool = false,
+
+    pub const SpecVerdictEffect = enum { none, armed, truncated };
 
     pub fn init(opener: []const u32, think_end: u32) ToolGateState {
         return .{
@@ -128,19 +133,21 @@ pub const ToolGateState = struct {
     }
 
     /// Scans `verdict.emitted[0..emit_cnt]` for `think_end` when waiting for `think_end`.
-    /// If `think_end` occurs before the end of the round, truncates `verdict` (and `verdict.raw`)
-    /// immediately after `think_end` BEFORE `commitSpeculativeTree` and `qd_sess.commitRound`
-    /// so KV cache and drafter state never advance past `think_end`. Arms `triggered = true`.
+    /// If `think_end` occurs before the end of the round, truncates `verdict` (and `verdict.raw`,
+    /// including `terminal_node` and `kv_compact_needed`) immediately after `think_end` BEFORE
+    /// `commitSpeculativeTree` and `qd_sess.commitRound` so KV cache and drafter state never
+    /// advance past `think_end`. Arms `triggered = true`.
     pub fn applyToSpeculativeVerdict(
         self: *ToolGateState,
         verdict: *spec_decode.VerifiedRound,
         emit_cnt: usize,
-    ) bool {
-        if (!self.waitingForThinkEnd()) return false;
+    ) SpecVerdictEffect {
+        if (!self.waitingForThinkEnd()) return .none;
         const limit = @min(emit_cnt, verdict.emitted_len);
         for (0..limit) |k| {
             if (verdict.emitted[k] == self.think_end) {
                 const keep: usize = k + 1;
+                var effect: SpecVerdictEffect = .armed;
                 if (keep < verdict.emitted_len) {
                     const k_commit: u32 = @intCast(keep);
                     const bonus: u32 = verdict.emitted[k];
@@ -149,16 +156,19 @@ pub const ToolGateState = struct {
                     verdict.bonus_token = bonus;
                     verdict.stopped_on_eos = false;
                     verdict.emitted_len = keep;
-                    verdict.raw.accepted_nodes_len = @intCast(keep);
-                    verdict.raw.emitted_len = @intCast(keep);
+                    verdict.raw.accepted_nodes_len = keep;
+                    verdict.raw.emitted_len = keep;
+                    verdict.raw.terminal_node = verdict.raw.accepted_nodes[keep - 1];
+                    verdict.raw.kv_compact_needed = !verdict.isSequentialPrefix();
                     verdict.raw.bonus_token = @intCast(bonus);
                     verdict.raw.stopped_on_eos = false;
+                    effect = .truncated;
                 }
                 self.triggered = true;
-                return true;
+                return effect;
             }
         }
-        return false;
+        return .none;
     }
 };
 
@@ -370,25 +380,34 @@ pub const Qwen4EngineRuntime = struct {
         var opener_src: []const u32 = &.{};
         var think_end: u32 = no_token;
         if (r.tool_gate) |tg| {
+            if (tg.size < @sizeOf(ToolGate)) {
+                return Verdict.refuse(.unsupported, "tool_gate struct size is smaller than ToolGate");
+            }
+            if (tg.names.len > 0) {
+                return Verdict.refuse(.unsupported, "tool_gate names is not supported by qwen4; encode named function in opener");
+            }
             if (tg.opener.len == 0 or tg.opener.ptr == null) {
                 return Verdict.refuse(.unsupported, "tool_gate opener must be non-empty");
             }
             if (tg.opener.len > MAX_TOOL_GATE_OPENER) {
                 return Verdict.refuse(.unsupported, "tool_gate opener exceeds maximum length");
             }
-            if (tg.names.len > 0 and tg.names.ptr == null) {
-                return Verdict.refuse(.unsupported, "tool_gate names has non-zero len with null ptr");
+            if (tg.opener.len > r.max_tokens) {
+                return Verdict.refuse(.unsupported, "tool_gate opener exceeds max_tokens");
             }
             opener_src = tg.opener.slice();
-            if (self.model_info.vocab_size > 0) {
-                for (opener_src) |tid| {
-                    if (tid >= self.model_info.vocab_size) {
-                        return Verdict.refuse(.unsupported, "tool_gate opener token out of vocab range");
-                    }
+            const req_eos = r.eos.slice();
+            const model_eos = self.model_info.eosSlice();
+            for (opener_src) |tid| {
+                if (self.model_info.vocab_size > 0 and tid >= self.model_info.vocab_size) {
+                    return Verdict.refuse(.unsupported, "tool_gate opener token out of vocab range");
                 }
-                if (tg.think_end != no_token and tg.think_end >= self.model_info.vocab_size) {
-                    return Verdict.refuse(.unsupported, "tool_gate think_end token out of vocab range");
+                if (sliceContainsU32(req_eos, tid) or sliceContainsU32(model_eos, tid)) {
+                    return Verdict.refuse(.unsupported, "tool_gate opener must not contain an EOS token");
                 }
+            }
+            if (self.model_info.vocab_size > 0 and tg.think_end != no_token and tg.think_end >= self.model_info.vocab_size) {
+                return Verdict.refuse(.unsupported, "tool_gate think_end token out of vocab range");
             }
             think_end = tg.think_end;
         }
@@ -1343,7 +1362,8 @@ pub const Qwen4EngineRuntime = struct {
         failed: Verdict,
     };
 
-    /// Single-owner `n_draft == 0` fallback: runs one plain `decodeStepSlice`, keeps both
+    /// Single-owner plain decode step inside the speculative loop (used both for `n_draft == 0`
+    /// fallback and for forced `tool_gate` opener tokens): runs one `decodeStepSlice`, keeps both
     /// `kv_pos` and `qd_sess` synchronized, and emits the resulting token (or stops on EOS/sink).
     fn runSpecPlainFallback(
         self: *Qwen4EngineRuntime,
@@ -1353,6 +1373,7 @@ pub const Qwen4EngineRuntime = struct {
         cur_root: u32,
         eos_tokens: []const u32,
         rem: u32,
+        forced_tok: ?u32,
         rng: *std.Random.DefaultPrng,
         stats: *Stats,
         kv_pos: *u32,
@@ -1365,7 +1386,7 @@ pub const Qwen4EngineRuntime = struct {
         if (!dv.isOk()) return .{ .failed = dv };
         kv_pos.* += 1;
         if (req.cancelled.load(.acquire)) return .{ .stopped = .cancelled };
-        const t1 = self.sampleNextToken(d_logits, req.sampling, rng);
+        const t1 = forced_tok orelse self.sampleNextToken(d_logits, req.sampling, rng);
         _ = qd_sess.advancePlainStep(cur_root, t1, eos_tokens, rem) catch {
             return .{ .failed = Verdict.refuse(.failed, "quickdraft advancePlainStep failed") };
         };
@@ -1617,38 +1638,24 @@ pub const Qwen4EngineRuntime = struct {
                         }
                         if (tg_state.isForcing()) {
                             // Pause speculative drafting ONLY while actively forcing the few opener tokens;
-                            // advance trunk KV + quickdraft state by 1 step and resume speculation immediately after.
+                            // advance trunk KV + quickdraft state through the single-owner plain step and
+                            // resume full speculation immediately after the last opener token.
                             next_tree_opt = null;
-                            stats.rounds += 1;
-                            var d_logits: ?[]const f32 = null;
-                            const dv = vtable_mod.decodeStepSlice(self.model_handle, slot, cur_root, &d_logits);
-                            if (!dv.isOk()) {
-                                emitFinished(req.sink, req.id, .failed, &stats, dv);
-                                return;
-                            }
-                            kv_pos += 1;
-                            if (req.cancelled.load(.acquire)) {
-                                finish_reason = .cancelled;
-                                break;
-                            }
                             const forced_t = tg_state.apply(0);
-                            _ = qd_sess.advancePlainStep(cur_root, forced_t, eos_all[0..n_eos], rem) catch {
-                                emitFinished(req.sink, req.id, .failed, &stats, Verdict.refuse(.failed, "quickdraft advancePlainStep failed"));
-                                return;
-                            };
-                            if (self.shouldStopBeforeEmit(req, forced_t)) {
-                                finish_reason = .stop;
-                                break;
+                            switch (self.runSpecPlainFallback(req, slot, qd_sess, cur_root, eos_all[0..n_eos], rem, forced_t, &rng, &stats, &kv_pos, &emitted)) {
+                                .continued => |t1| {
+                                    cur_root = t1;
+                                    continue;
+                                },
+                                .stopped => |r_stop| {
+                                    finish_reason = r_stop;
+                                    break;
+                                },
+                                .failed => |fv| {
+                                    emitFinished(req.sink, req.id, .failed, &stats, fv);
+                                    return;
+                                },
                             }
-                            const ta_f = [_]u32{forced_t};
-                            const act_f = emitTokens(req.sink, req.id, &ta_f, &.{});
-                            emitted += 1;
-                            if (act_f == .stop) {
-                                finish_reason = if (req.cancelled.load(.acquire)) .cancelled else .stop;
-                                break;
-                            }
-                            cur_root = forced_t;
-                            continue;
                         }
                         if (rem <= 1) {
                             // Final single token: plain decode_step (never draft past max_tokens or context_window).
@@ -1719,7 +1726,7 @@ pub const Qwen4EngineRuntime = struct {
                             has_cur_tree = true;
                             n_draft = @intCast(cur_tree.len -| 1);
                             if (n_draft == 0) {
-                                switch (self.runSpecPlainFallback(req, slot, qd_sess, cur_root, eos_all[0..n_eos], rem, &rng, &stats, &kv_pos, &emitted)) {
+                                switch (self.runSpecPlainFallback(req, slot, qd_sess, cur_root, eos_all[0..n_eos], rem, null, &rng, &stats, &kv_pos, &emitted)) {
                                     .continued => |t1| {
                                         _ = tg_state.apply(t1);
                                         cur_root = t1;
@@ -1804,7 +1811,7 @@ pub const Qwen4EngineRuntime = struct {
                                 break;
                             }
                             if (n_draft == 0) {
-                                switch (self.runSpecPlainFallback(req, slot, qd_sess, cur_root, eos_all[0..n_eos], rem, &rng, &stats, &kv_pos, &emitted)) {
+                                switch (self.runSpecPlainFallback(req, slot, qd_sess, cur_root, eos_all[0..n_eos], rem, null, &rng, &stats, &kv_pos, &emitted)) {
                                     .continued => |t1| {
                                         _ = tg_state.apply(t1);
                                         cur_root = t1;
@@ -1837,7 +1844,7 @@ pub const Qwen4EngineRuntime = struct {
                                 break;
                             }
                             if (n_draft == 0) {
-                                switch (self.runSpecPlainFallback(req, slot, qd_sess, cur_root, eos_all[0..n_eos], rem, &rng, &stats, &kv_pos, &emitted)) {
+                                switch (self.runSpecPlainFallback(req, slot, qd_sess, cur_root, eos_all[0..n_eos], rem, null, &rng, &stats, &kv_pos, &emitted)) {
                                     .continued => |t1| {
                                         _ = tg_state.apply(t1);
                                         cur_root = t1;
@@ -1995,12 +2002,13 @@ pub const Qwen4EngineRuntime = struct {
                         }
                         // If waiting for `think_end`, check emitted tokens and truncate BEFORE commit
                         // so KV cache and drafter state stop cleanly at `think_end` and force the opener next.
+                        var tg_effect: ToolGateState.SpecVerdictEffect = .none;
                         if (tg_state.waitingForThinkEnd()) {
                             const pre_emit_cnt: usize = if (verdict.stopped_on_eos)
                                 (if (verdict.emitted_len > 0) verdict.emitted_len - 1 else 0)
                             else
                                 @min(verdict.emitted_len, @as(usize, req.max_tokens - emitted));
-                            _ = tg_state.applyToSpeculativeVerdict(&verdict, pre_emit_cnt);
+                            tg_effect = tg_state.applyToSpeculativeVerdict(&verdict, pre_emit_cnt);
                         }
                         tf_idx += verdict.k_commit;
 
@@ -2079,14 +2087,15 @@ pub const Qwen4EngineRuntime = struct {
                             return;
                         }
                         kv_pos = next_kv_pos;
-                        _ = qd_sess.commitRound(packed_round.round, &verdict, n_draft) catch {
+                        const effective_drafted: u32 = if (tg_effect == .truncated) verdict.accepted else n_draft;
+                        _ = qd_sess.commitRound(packed_round.round, &verdict, effective_drafted) catch {
                             emitFinished(req.sink, req.id, .failed, &stats, Verdict.refuse(.failed, "quickdraft commitSingleSlot failed"));
                             return;
                         };
 
                         stats.rounds += 1;
                         spec_rounds += 1;
-                        stats.drafted += n_draft;
+                        stats.drafted += effective_drafted;
                         stats.accepted += verdict.accepted;
                         acc_hist[@min(verdict.accepted, spec_decode.MAX_VERIFY_TOKENS - 1)] += 1;
 
@@ -3523,13 +3532,15 @@ test "engine_entry (#87): ToolGateState forces opener at token 0 and after think
         try testing.expectEqual(@as(usize, 4), v1.emitted_len);
 
         // `think_end` (4) is at index 1 -> truncate to emitted=[6, 4], k_commit=2, accepted=1, bonus=4.
-        try testing.expect(tg.applyToSpeculativeVerdict(&v1, v1.emitted_len));
+        try testing.expectEqual(ToolGateState.SpecVerdictEffect.truncated, tg.applyToSpeculativeVerdict(&v1, v1.emitted_len));
         try testing.expectEqual(@as(usize, 2), v1.emitted_len);
         try testing.expectEqual(@as(u32, 1), v1.accepted);
         try testing.expectEqual(@as(u32, 2), v1.k_commit);
         try testing.expectEqual(@as(u32, 4), v1.bonus_token);
         try testing.expectEqual(@as(usize, 2), v1.raw.accepted_nodes_len);
         try testing.expectEqual(@as(usize, 2), v1.raw.emitted_len);
+        try testing.expectEqual(@as(u16, 1), v1.raw.terminal_node);
+        try testing.expect(!v1.raw.kv_compact_needed);
         try testing.expect(tg.isForcing());
 
         _ = try qd_sess.commitRound(pr1.round, &v1, 3);
@@ -3600,25 +3611,53 @@ test "engine_entry (#87): ToolGateState forces opener at token 0 and after think
             rt.submit(1, &.{ .prompt = Span(u32).of(&prompt), .max_tokens = 4, .tool_gate = &empty_tg }, sink).code,
         );
 
+        // Non-empty `names` refused fail-closed (`qwen4` has no tokenizer; host encodes named fn in opener).
+        const valid_opener = [_]u32{ 10, 11 };
+        const fn_names = [_]Str{Str.of("get_weather")};
+        const names_tg: ToolGate = .{ .opener = Span(u32).of(&valid_opener), .names = Span(Str).of(&fn_names), .think_end = no_token };
+        const names_v = rt.submit(2, &.{ .prompt = Span(u32).of(&prompt), .max_tokens = 4, .tool_gate = &names_tg }, sink);
+        try testing.expectEqual(Verdict.Code.unsupported, names_v.code);
+        try testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&names_v.why, 0), "names") != null);
+
+        // Undersized ToolGate struct size refused.
+        const small_tg: ToolGate = .{ .size = @sizeOf(ToolGate) - 1, .opener = Span(u32).of(&valid_opener), .names = .{}, .think_end = no_token };
+        try testing.expectEqual(
+            Verdict.Code.unsupported,
+            rt.submit(3, &.{ .prompt = Span(u32).of(&prompt), .max_tokens = 4, .tool_gate = &small_tg }, sink).code,
+        );
+
+        // max_tokens < opener.len refused.
+        const short_tg: ToolGate = .{ .opener = Span(u32).of(&valid_opener), .names = .{}, .think_end = no_token };
+        try testing.expectEqual(
+            Verdict.Code.unsupported,
+            rt.submit(4, &.{ .prompt = Span(u32).of(&prompt), .max_tokens = 1, .tool_gate = &short_tg }, sink).code,
+        );
+
+        // Opener containing an EOS id refused.
+        const req_eos = [_]u32{11};
+        try testing.expectEqual(
+            Verdict.Code.unsupported,
+            rt.submit(5, &.{ .prompt = Span(u32).of(&prompt), .eos = Span(u32).of(&req_eos), .max_tokens = 4, .tool_gate = &short_tg }, sink).code,
+        );
+
         // Out-of-vocab opener token refused.
         const oob_opener = [_]u32{ 10, 100 };
         const oob_tg: ToolGate = .{ .opener = Span(u32).of(&oob_opener), .names = .{}, .think_end = no_token };
         try testing.expectEqual(
             Verdict.Code.unsupported,
-            rt.submit(2, &.{ .prompt = Span(u32).of(&prompt), .max_tokens = 4, .tool_gate = &oob_tg }, sink).code,
+            rt.submit(6, &.{ .prompt = Span(u32).of(&prompt), .max_tokens = 4, .tool_gate = &oob_tg }, sink).code,
         );
 
         // Out-of-vocab think_end refused.
-        const valid_opener = [_]u32{ 10, 11 };
         const oob_te_tg: ToolGate = .{ .opener = Span(u32).of(&valid_opener), .names = .{}, .think_end = 100 };
         try testing.expectEqual(
             Verdict.Code.unsupported,
-            rt.submit(3, &.{ .prompt = Span(u32).of(&prompt), .max_tokens = 4, .tool_gate = &oob_te_tg }, sink).code,
+            rt.submit(7, &.{ .prompt = Span(u32).of(&prompt), .max_tokens = 4, .tool_gate = &oob_te_tg }, sink).code,
         );
 
         // Valid tool_gate is accepted, deep-copied, and freed cleanly.
         const good_tg: ToolGate = .{ .opener = Span(u32).of(&valid_opener), .names = .{}, .think_end = 4 };
-        try testing.expect(rt.submit(4, &.{ .prompt = Span(u32).of(&prompt), .max_tokens = 4, .tool_gate = &good_tg }, sink).isOk());
+        try testing.expect(rt.submit(8, &.{ .prompt = Span(u32).of(&prompt), .max_tokens = 4, .tool_gate = &good_tg }, sink).isOk());
         try testing.expectEqual(@as(usize, 1), rt.queue.items.len);
         try testing.expectEqualSlices(u32, &valid_opener, rt.queue.items[0].tool_gate_opener);
         try testing.expectEqual(@as(u32, 4), rt.queue.items[0].tool_gate_think_end);
