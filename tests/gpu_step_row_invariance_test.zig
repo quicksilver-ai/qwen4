@@ -631,7 +631,7 @@ test "HINT4L experts: decode's kernels in slices of 3 rows, and the exact kernel
     try std.testing.expectEqual(@as(usize, 0), slices_bad);
 }
 
-test "sparse attention partials: 200 runs of the same input give the same bits" {
+test "sparse attention partials and merge: 200 runs of the same input give the same bits" {
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
@@ -655,6 +655,7 @@ test "sparse attention partials: 200 runs of the same input give the same bits" 
         const q = try m.bf16(&.{ 1, 16, n, 256 }, 0, 2);
         const nk = try m.bf16(&.{ 1, 2, n, 256 }, 0, 0.3);
         const nv = try m.bf16(&.{ 1, 2, n, 256 }, 0, 0.3);
+        const out = try arena.allocTensor(&.{ 1, 16, n, 256 }, .bfloat16);
         // Every row selects its own 512 of the 1024 blocks, in ascending order.
         const blocks = try arena.allocTensor(&.{ 1, n, 512 }, .int32);
         const ids = blocks.hostSlice(i32).?;
@@ -711,11 +712,18 @@ test "sparse attention partials: 200 runs of the same input give the same bits" 
                         .kb = 512,
                     });
                 }
+                s.enc.memoryBarrierBuffers();
+                if (tree_kernel) {
+                    _ = try turbonax_qsa.encodeDecodeMergeTree(ctx.dev, &ctx.pipelines, &s.enc, .{ .pacc = pacc, .pml = pml, .out = out, .plan = plan });
+                } else {
+                    _ = try turbonax_qsa.encodeSmallSMerge(ctx.dev, &ctx.pipelines, &s.enc, .{ .pacc = pacc, .pml = pml, .out = out });
+                }
                 _ = try s.commitAndWait();
-                const now = std.mem.sliceAsBytes(pacc.hostSlice(f32).?);
+                const now = try std.mem.concat(alloc, u8, &.{ std.mem.sliceAsBytes(pacc.hostSlice(f32).?), std.mem.sliceAsBytes(pml.hostSlice(f32).?), std.mem.sliceAsBytes(out.hostSlice(u16).?) });
                 if (first) |f| {
                     if (!std.mem.eql(u8, f, now)) changed += 1;
-                } else first = try alloc.dupe(u8, now);
+                    alloc.free(now);
+                } else first = now;
             }
             std.debug.print("[sparse partials] {s}, {d} rows: {d} of 199 repeats give other bits\n", .{ if (tree_kernel) "encodeDecodePartsTree" else "encodeTreeDecSoloMultiq", rows, changed });
             if (changed > 0) failed = true;
