@@ -305,6 +305,14 @@ pub const Qwen4EngineRuntime = struct {
             return null;
         };
         const internal_max_draft = vtable_mod.internalMaxDraftTokens(mh);
+        // Calibrate the MTP RoundLadder once during engine open (on idle slot 0, before serving
+        // traffic) so request #1 incurs zero TTFT calibration latency.
+        if (internal_max_draft > 0 and
+            (vtable_mod.activeDrafterKind(mh) orelse .mtp) == .mtp and
+            !vtable_mod.usesDFlash2SelectorTree(mh))
+        {
+            _ = vtable_mod.ensureMtpRoundLadder(mh, 0);
+        }
         const caps: Caps = .{
             .logprobs = true,
             .tool_gate = true,
@@ -1437,34 +1445,60 @@ pub const Qwen4EngineRuntime = struct {
         failed: Verdict,
     };
 
-    /// Single-owner plain decode step inside the speculative loop (used both for `n_draft == 0`
-    /// fallback and for forced `tool_gate` opener tokens): runs one `decodeStepSlice`, keeps both
-    /// `kv_pos` and `qd_sess` synchronized, and emits the resulting token (or stops on EOS/sink).
+    /// Single-owner speculative plain-step fallback (`n_draft == 0`, `RoundSession` `.plain`/`.copy`,
+    /// post-cap plain decode, or forced `tool_gate` opener tokens): runs one `decodeStepSlice`,
+    /// keeps `kv_pos`, `qd_sess`, and `round_sess_opt` synchronized, and emits the resulting token
+    /// (or stops on EOS/sink).
     fn runSpecPlainFallback(
         self: *Qwen4EngineRuntime,
         req: *const QueuedReq,
         slot: u32,
         qd_sess: *spec_decode.QuickDraftSession,
+        round_sess_opt: *?spec_decode.quickdraft.RoundSession,
         cur_root: u32,
         eos_tokens: []const u32,
+        eos_i32: []const i32,
         rem: u32,
         forced_tok: ?u32,
         rng: *std.Random.DefaultPrng,
         stats: *Stats,
         kv_pos: *u32,
         emitted: *u32,
+        clear_pending_plan: bool,
     ) SpecFallbackOutcome {
-        if (req.cancelled.load(.acquire)) return .{ .stopped = .cancelled };
+        if (clear_pending_plan) {
+            if (round_sess_opt.*) |*rs| rs.clearPendingPlan();
+        }
+        if (req.cancelled.load(.acquire)) {
+            if (!clear_pending_plan) {
+                if (round_sess_opt.*) |*rs| rs.clearPendingPlan();
+            }
+            return .{ .stopped = .cancelled };
+        }
         stats.rounds += 1;
         var d_logits: ?[]const f32 = null;
         const dv = vtable_mod.decodeStepSlice(self.model_handle, slot, cur_root, &d_logits);
-        if (!dv.isOk()) return .{ .failed = dv };
+        if (!dv.isOk()) {
+            if (!clear_pending_plan) {
+                if (round_sess_opt.*) |*rs| rs.clearPendingPlan();
+            }
+            return .{ .failed = dv };
+        }
         kv_pos.* += 1;
-        if (req.cancelled.load(.acquire)) return .{ .stopped = .cancelled };
+        if (req.cancelled.load(.acquire)) {
+            if (!clear_pending_plan) {
+                if (round_sess_opt.*) |*rs| rs.clearPendingPlan();
+            }
+            return .{ .stopped = .cancelled };
+        }
         const t1 = forced_tok orelse self.sampleNextToken(d_logits, req.sampling, rng);
         _ = qd_sess.advancePlainStep(cur_root, t1, eos_tokens, rem) catch {
+            if (!clear_pending_plan) {
+                if (round_sess_opt.*) |*rs| rs.clearPendingPlan();
+            }
             return .{ .failed = Verdict.refuse(.failed, "quickdraft advancePlainStep failed") };
         };
+        if (round_sess_opt.*) |*rs| _ = rs.commitPlain(@intCast(t1), eos_i32) catch {};
         if (self.shouldStopBeforeEmit(req, t1)) {
             return .{ .stopped = .stop };
         }
@@ -1534,15 +1568,25 @@ pub const Qwen4EngineRuntime = struct {
         };
 
         const has_df2_tree = vtable_mod.usesDFlash2SelectorTree(self.model_handle);
+        const oq4e_prompt_ok = vtable_mod.oq4eCanDraftPrompt(self.model_handle, @intCast(req.prompt.len));
         const use_spec = !req.no_drafts and
             !req.prompt_logprobs and
             self.caps.drafts and
             self.internal_max_draft_tokens > 0 and
+            oq4e_prompt_ok and
             noSamplingPenalties(req.sampling) and
             (req.sampling.temperature <= 0.0 or has_df2_tree) and
             req.logprobs == 0;
+        const spec_drafter_kind = if (use_spec) (vtable_mod.activeDrafterKind(self.model_handle) orelse .mtp) else .mtp;
+        // Always take the ladder measured at engine open (for both cold and prefix-cached requests);
+        // never calibrate on the request path. Without a ladder, `RoundSession` runs plain only.
+        const mtp_ladder_opt: ?spec_decode.quickdraft.RoundLadder = if (use_spec and spec_drafter_kind == .mtp and !has_df2_tree)
+            vtable_mod.getMtpRoundLadder(self.model_handle)
+        else
+            null;
         const df2_win: usize = vtable_mod.dflash2SlidingWindow(self.model_handle);
         vtable_mod.setSlotDFlash2TapEnabled(self.model_handle, slot, use_spec);
+        vtable_mod.setSlotMtpObserveEnabled(self.model_handle, slot, use_spec and spec_drafter_kind == .mtp);
 
         // Chunked prefill
         // Note (N1): `ple_before` snapshots process-wide atomic counters on `PleRowCache`;
@@ -1772,19 +1816,53 @@ pub const Qwen4EngineRuntime = struct {
 
                     // Build combined EOS list (request EOS + model default EOS) for `quickdraft.verifyGreedyWithOptions`.
                     var eos_all: [64]u32 = @splat(0);
+                    var eos_i32: [64]i32 = @splat(0);
                     var n_eos: usize = 0;
                     for (req.eos) |et| {
                         if (n_eos < eos_all.len) {
                             eos_all[n_eos] = et;
+                            eos_i32[n_eos] = @intCast(et);
                             n_eos += 1;
                         }
                     }
                     for (self.model_info.eosSlice()) |et| {
                         if (n_eos < eos_all.len) {
                             eos_all[n_eos] = et;
+                            eos_i32[n_eos] = @intCast(et);
                             n_eos += 1;
                         }
                     }
+
+                    // Single-owner `quickdraft.RoundSession` for linear MTP rounds: uses the measured
+                    // `RoundLadder` + empirical per-position acceptance to choose `.plain` vs `.draft(k)`
+                    // dynamically so drafting is never slower than plain decode on any prompt.
+                    const use_round_session = (drafter_kind == .mtp and !has_df2_tree);
+                    var round_sess_opt: ?spec_decode.quickdraft.RoundSession = if (use_round_session)
+                        spec_decode.quickdraft.RoundSession.init(self.allocator, .{
+                            .prompt_len = @intCast(req.prompt.len),
+                            .max_tokens = req.max_tokens,
+                            .context_window = self.model_info.context_window,
+                            .raw_block = self.internal_max_draft_tokens + 1,
+                            .first_token = @intCast(next_tok),
+                            .eos_tokens = eos_i32[0..n_eos],
+                            .sampling = .{
+                                .temperature = req.sampling.temperature,
+                                .top_k = req.sampling.top_k,
+                                .penalized = !noSamplingPenalties(req.sampling),
+                                .logprobs_n = req.logprobs,
+                            },
+                            .ladder = mtp_ladder_opt,
+                            .every_round = false,
+                            .depth_bounds = .{
+                                .min = 1,
+                                .max = self.internal_max_draft_tokens,
+                            },
+                            .prompt_tokens = req.prompt,
+                            .defer_prompt_index = true,
+                        }) catch null
+                    else
+                        null;
+                    defer if (round_sess_opt) |*rs| rs.deinit();
 
                     var cur_root = next_tok;
                     var acc_hist: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
@@ -1831,6 +1909,7 @@ pub const Qwen4EngineRuntime = struct {
                     const is_stochastic_spec = use_selector_tree and !is_pure_greedy;
                     const use_gpu_topk_spec = is_stochastic_spec and usesGpuTopK(req.sampling, self.model_info.vocab_size);
                     var next_tree_opt: ?spec_tree.SpecTree = null;
+                    var mtp_capped = false;
                     while (emitted < req.max_tokens) {
                         if (req.cancelled.load(.acquire)) {
                             finish_reason = .cancelled;
@@ -1847,7 +1926,7 @@ pub const Qwen4EngineRuntime = struct {
                             // resume full speculation immediately after the last opener token.
                             next_tree_opt = null;
                             const forced_t = tg_state.apply(0);
-                            switch (self.runSpecPlainFallback(req, slot, qd_sess, cur_root, eos_all[0..n_eos], rem, forced_t, &rng, &stats, &kv_pos, &emitted)) {
+                            switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, eos_all[0..n_eos], eos_i32[0..n_eos], rem, forced_t, &rng, &stats, &kv_pos, &emitted, false)) {
                                 .continued => |t1| {
                                     cur_root = t1;
                                     continue;
@@ -1889,8 +1968,76 @@ pub const Qwen4EngineRuntime = struct {
                             break;
                         }
 
+                        // Once an oQ4e request crosses `PROVED_OQ4E_VERIFY_MAX_KEYS` mid-generation,
+                        // disable MTP trunk observe and stop planning rounds permanently (keys only grow).
+                        if (drafter_kind == .mtp and !has_df2_tree and (mtp_capped or !vtable_mod.oq4eCanVerifySlot(self.model_handle, slot))) {
+                            if (!mtp_capped) {
+                                mtp_capped = true;
+                                vtable_mod.setSlotMtpObserveEnabled(self.model_handle, slot, false);
+                                if (round_sess_opt) |*rs| {
+                                    rs.deinit();
+                                    round_sess_opt = null;
+                                }
+                            }
+                            switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, eos_all[0..n_eos], eos_i32[0..n_eos], rem, null, &rng, &stats, &kv_pos, &emitted, false)) {
+                                .continued => |t1| {
+                                    _ = tg_state.apply(t1);
+                                    cur_root = t1;
+                                    continue;
+                                },
+                                .stopped => |r_stop| {
+                                    finish_reason = r_stop;
+                                    break;
+                                },
+                                .failed => |fv| {
+                                    emitFinished(req.sink, req.id, .failed, &stats, fv);
+                                    return;
+                                },
+                            }
+                        }
+
                         // Drafter-agnostic speculative round (`2..MAX_VERIFY_TOKENS` rows) coordinated by `quickdraft`.
-                        const d_lim: u32 = nextSpecDraftLimit(emitted, req.max_tokens, kv_pos, ctx_win, self.internal_max_draft_tokens);
+                        var rs_plan_opt: ?spec_decode.quickdraft.RoundPlan = null;
+                        var d_lim: u32 = nextSpecDraftLimit(emitted, req.max_tokens, kv_pos, ctx_win, self.internal_max_draft_tokens);
+                        if (round_sess_opt) |*rs| {
+                            const rplan = rs.planRound() catch .plain;
+                            switch (rplan) {
+                                .plain => switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, eos_all[0..n_eos], eos_i32[0..n_eos], rem, null, &rng, &stats, &kv_pos, &emitted, false)) {
+                                    .continued => |t1| {
+                                        _ = tg_state.apply(t1);
+                                        cur_root = t1;
+                                        continue;
+                                    },
+                                    .stopped => |r_stop| {
+                                        finish_reason = r_stop;
+                                        break;
+                                    },
+                                    .failed => |fv| {
+                                        emitFinished(req.sink, req.id, .failed, &stats, fv);
+                                        return;
+                                    },
+                                },
+                                .draft => |dr| {
+                                    rs_plan_opt = rplan;
+                                    d_lim = @min(d_lim, dr.cap);
+                                },
+                                .copy => switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, eos_all[0..n_eos], eos_i32[0..n_eos], rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
+                                    .continued => |t1| {
+                                        _ = tg_state.apply(t1);
+                                        cur_root = t1;
+                                        continue;
+                                    },
+                                    .stopped => |r_stop| {
+                                        finish_reason = r_stop;
+                                        break;
+                                    },
+                                    .failed => |fv| {
+                                        emitFinished(req.sink, req.id, .failed, &stats, fv);
+                                        return;
+                                    },
+                                },
+                            }
+                        }
                         var draft_buf: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0);
                         var target_argmax: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
                         var n_draft: u32 = 0;
@@ -1931,7 +2078,7 @@ pub const Qwen4EngineRuntime = struct {
                             has_cur_tree = true;
                             n_draft = @intCast(cur_tree.len -| 1);
                             if (n_draft == 0) {
-                                switch (self.runSpecPlainFallback(req, slot, qd_sess, cur_root, eos_all[0..n_eos], rem, null, &rng, &stats, &kv_pos, &emitted)) {
+                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, eos_all[0..n_eos], eos_i32[0..n_eos], rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
                                     .continued => |t1| {
                                         _ = tg_state.apply(t1);
                                         cur_root = t1;
@@ -2016,7 +2163,7 @@ pub const Qwen4EngineRuntime = struct {
                                 break;
                             }
                             if (n_draft == 0) {
-                                switch (self.runSpecPlainFallback(req, slot, qd_sess, cur_root, eos_all[0..n_eos], rem, null, &rng, &stats, &kv_pos, &emitted)) {
+                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, eos_all[0..n_eos], eos_i32[0..n_eos], rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
                                     .continued => |t1| {
                                         _ = tg_state.apply(t1);
                                         cur_root = t1;
@@ -2049,7 +2196,7 @@ pub const Qwen4EngineRuntime = struct {
                                 break;
                             }
                             if (n_draft == 0) {
-                                switch (self.runSpecPlainFallback(req, slot, qd_sess, cur_root, eos_all[0..n_eos], rem, null, &rng, &stats, &kv_pos, &emitted)) {
+                                switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, eos_all[0..n_eos], eos_i32[0..n_eos], rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
                                     .continued => |t1| {
                                         _ = tg_state.apply(t1);
                                         cur_root = t1;
@@ -2248,6 +2395,7 @@ pub const Qwen4EngineRuntime = struct {
                             if (hook) |fn_ptr| fn_ptr(hctx, req.id);
                         }
                         if (req.cancelled.load(.acquire)) {
+                            if (round_sess_opt) |*rs| rs.clearPendingPlan();
                             qd_sess.abortRound(packed_round.round);
                             next_tree_opt = null;
                             finish_reason = .cancelled;
@@ -2297,6 +2445,16 @@ pub const Qwen4EngineRuntime = struct {
                             emitFinished(req.sink, req.id, .failed, &stats, Verdict.refuse(.failed, "quickdraft commitSingleSlot failed"));
                             return;
                         };
+                        if (round_sess_opt) |*rs| {
+                            if (rs_plan_opt) |*rplan| {
+                                var acc_i32: [spec_decode.MAX_DRAFT_TOKENS]i32 = @splat(0);
+                                const n_acc: usize = @min(@as(usize, verdict.accepted), acc_i32.len);
+                                for (0..n_acc) |ai| acc_i32[ai] = @intCast(verdict.committed_tokens[1 + ai]);
+                                _ = rs.commitSpec(rplan, acc_i32[0..n_acc], @intCast(verdict.bonus_token), n_draft, eos_i32[0..n_eos]) catch {
+                                    rs.clearPendingPlan();
+                                };
+                            }
+                        }
 
                         stats.rounds += 1;
                         spec_rounds += 1;

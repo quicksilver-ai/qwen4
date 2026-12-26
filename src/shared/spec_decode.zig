@@ -113,6 +113,18 @@ pub const VerifyCaptureState = struct {
     gdn_pg: []qs.Tensor = &.{},
     gdn_conv_in: []qs.Tensor = &.{},
 
+    /// Per-GDN-layer oQ4e linear-verify projection captures (`routes/oq4e` only):
+    ///   `oq4e_gdn_qkv`: `[MAX_VERIFY_TOKENS, 8192] bf16`
+    ///   `oq4e_gdn_z`:   `[MAX_VERIFY_TOKENS, 4096] bf16`
+    ///   `oq4e_gdn_b`:   `[MAX_VERIFY_TOKENS, 32] bf16`
+    ///   `oq4e_gdn_a`:   `[MAX_VERIFY_TOKENS, 32] bf16`
+    /// Replayed on partial accept (`1 <= k_commit < active_len`) through `encodeOq4eDecodeStep`
+    /// reading live F32 state + conv state and writing separate alt buffers (never aliasing).
+    oq4e_gdn_qkv: []qs.Tensor = &.{},
+    oq4e_gdn_z: []qs.Tensor = &.{},
+    oq4e_gdn_b: []qs.Tensor = &.{},
+    oq4e_gdn_a: []qs.Tensor = &.{},
+
     /// Per-Full-Attention-layer candidate KV & raw QSA indexer K:
     ///   `cand_k`: `[1, hkv, MAX_VERIFY_TOKENS, head_dim] bf16`
     ///   `cand_v`: `[1, hkv, MAX_VERIFY_TOKENS, head_dim] bf16`
@@ -143,6 +155,10 @@ pub const VerifyCaptureState = struct {
         if (self.gdn_pv.len > 0) allocator.free(self.gdn_pv);
         if (self.gdn_pg.len > 0) allocator.free(self.gdn_pg);
         if (self.gdn_conv_in.len > 0) allocator.free(self.gdn_conv_in);
+        if (self.oq4e_gdn_qkv.len > 0) allocator.free(self.oq4e_gdn_qkv);
+        if (self.oq4e_gdn_z.len > 0) allocator.free(self.oq4e_gdn_z);
+        if (self.oq4e_gdn_b.len > 0) allocator.free(self.oq4e_gdn_b);
+        if (self.oq4e_gdn_a.len > 0) allocator.free(self.oq4e_gdn_a);
         if (self.attn_cand_k.len > 0) allocator.free(self.attn_cand_k);
         if (self.attn_cand_v.len > 0) allocator.free(self.attn_cand_v);
         if (self.attn_cand_kraw.len > 0) allocator.free(self.attn_cand_kraw);
@@ -150,6 +166,10 @@ pub const VerifyCaptureState = struct {
         self.gdn_pv = &.{};
         self.gdn_pg = &.{};
         self.gdn_conv_in = &.{};
+        self.oq4e_gdn_qkv = &.{};
+        self.oq4e_gdn_z = &.{};
+        self.oq4e_gdn_b = &.{};
+        self.oq4e_gdn_a = &.{};
         self.attn_cand_k = &.{};
         self.attn_cand_v = &.{};
         self.attn_cand_kraw = &.{};

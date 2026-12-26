@@ -980,6 +980,42 @@ pub fn encodeGpuPrefaultPages(
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 
+pub const GpuWriteTouchPagesSpec = struct {
+    /// Destination buffer `[num_pages, 4096] uint32` (writes 1 zero `u32` per 16 KiB page).
+    dst_u32: qs.Tensor,
+    /// Number of 16 KiB pages to write-touch (`>= 1`).
+    num_pages: u32,
+};
+
+pub fn encodeGpuWriteTouchPages(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: GpuWriteTouchPagesSpec,
+) DispatchError!DispatchResult {
+    if (spec.num_pages == 0) return error.InvalidShape;
+    if (spec.dst_u32.dtype != .uint32 or (spec.dst_u32.byteOffset() & 3) != 0) return error.InvalidShape;
+    const min_elems: u64 = (@as(u64, spec.num_pages) - 1) * 4096 + 1;
+    if (spec.dst_u32.elemCount() < min_elems) return error.InvalidShape;
+
+    const root = graphs.graph_qwen4_gpu_write_touch_pages_u32.single;
+    const pso = try cache.getOrCompileBundle(dev, .{
+        .fn_name_z = fusion_gen.qwen4_gpu_write_touch_pages_u32_metal_fn,
+        .msl_source = fusion_gen.qwen4_gpu_write_touch_pages_u32_metal_msl,
+        .math_mode = fusion_gen.qwen4_gpu_write_touch_pages_u32_metal_math_mode,
+    });
+    if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
+    const p: graphs.GpuWriteTouchPagesParams = .{ .num_pages = spec.num_pages };
+    const grid = [3]u32{ (spec.num_pages + 255) / 256, 1, 1 };
+    const tg = [3]u32{ 256, 1, 1 };
+    const ticket = comptime bundleTicket(fusion_gen.qwen4_gpu_write_touch_pages_u32_metal_fn);
+    try enc.bindPipeline(ticket, pso);
+    try enc.setTensor(spec.dst_u32, comptime bufSlot(root, "dst_u32"));
+    try enc.setValue(graphs.GpuWriteTouchPagesParams, &p, comptime paramsSlot(root));
+    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
+    return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+}
+
 pub const RopeInvFreqF32Spec = struct {
     /// Output `[half_dim] float32` (`half_dim >= 1`).
     out_f32: qs.Tensor,
