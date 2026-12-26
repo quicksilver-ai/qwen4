@@ -4081,6 +4081,7 @@ pub const MetalExecutor = struct {
                         .src = pcat_2d,
                         .row_idx = ple_rows_t_opt.?,
                         .dst = pcs_2d,
+                        .src_rows = @intCast(state_len + vc.active_len),
                         .n_rows = @intCast(state_len),
                         .width = @intCast(c_tot),
                     });
@@ -4101,6 +4102,7 @@ pub const MetalExecutor = struct {
                 .src = vh_2d,
                 .row_idx = path_t_opt.?,
                 .dst = gathered_h,
+                .src_rows = vc.active_len,
                 .n_rows = k_commit,
                 .width = @intCast(kh),
             });
@@ -4121,6 +4123,7 @@ pub const MetalExecutor = struct {
                     .src = src_2d,
                     .row_idx = path_t_opt.?,
                     .dst = g_tap,
+                    .src_rows = vc.active_len,
                     .n_rows = k_commit,
                     .width = @intCast(h_dim),
                 });

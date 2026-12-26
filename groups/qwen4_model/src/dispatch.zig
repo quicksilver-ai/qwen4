@@ -125,7 +125,7 @@ pub fn verifyPleParamsMatch(
     ngram_sz: u32,
     dim: u32,
     w_len_opt: ?u32,
-) DispatchError!void {
+) DispatchError!u64 {
     const need_len: usize = if (w_len_opt != null) 81 else 80;
     const ps = params_i64.hostSlice(i64) orelse return error.InvalidShape;
     if (ps.len < need_len) return error.InvalidShape;
@@ -135,10 +135,33 @@ pub fn verifyPleParamsMatch(
     if (hpn <= 0) return error.InvalidShape;
     if (ps[3] != @as(i64, ngram_sz)) return error.InvalidShape;
     if (ps[5] != @as(i64, dim)) return error.InvalidShape;
+    const row_bytes_i64 = ps[6];
+    if (row_bytes_i64 <= 0) return error.InvalidShape;
+    const row_bytes: u64 = @intCast(row_bytes_i64);
     const max_order: i64 = 2 + @divTrunc(@as(i64, n_heads) - 1, hpn);
     if (max_order > @as(i64, ngram_sz)) return error.InvalidShape;
     if (w_len_opt) |w_len| {
         if (ps[80] != @as(i64, w_len)) return error.InvalidShape;
+    }
+    var max_row_end: u64 = 0;
+    for (0..@as(usize, n_heads)) |h| {
+        const vocab_i = ps[16 + h];
+        const off_i = ps[48 + h];
+        if (vocab_i <= 0 or off_i < 0) return error.InvalidShape;
+        const end_row = try op_contract.checkedAddU64(@intCast(off_i), @intCast(vocab_i));
+        if (end_row > max_row_end) max_row_end = end_row;
+    }
+    const table_bytes = try op_contract.checkedMulU64(max_row_end, row_bytes);
+    return (try op_contract.checkedAddU64(table_bytes, 7)) / 8;
+}
+
+pub fn verifyIndexBounds(idx_tensor: qs.Tensor, count: u32, upper_excl: u32) DispatchError!void {
+    if (upper_excl == 0) return error.InvalidShape;
+    const slice = idx_tensor.hostSlice(i32) orelse return;
+    if (slice.len < count) return error.InvalidShape;
+    const limit: i32 = std.math.cast(i32, upper_excl) orelse return error.InvalidShape;
+    for (slice[0..count]) |v| {
+        if (v < 0 or v >= limit) return error.InvalidShape;
     }
 }
 
@@ -152,6 +175,8 @@ fn encodePleHostGraph(
     bufs: PleGatherHostBuffers,
     opts: PleGatherOptions,
 ) DispatchError!DispatchResult {
+    if (opts.n_heads == 0 or opts.n_heads > 32) return error.InvalidShape;
+    const table_u64_elems = try verifyPleParamsMatch(bufs.params_i64, opts.total_tokens, opts.n_heads, opts.ngram_sz, opts.dim, null);
     const facts: op_contract.Facts(contracts.PleGatherHostArg) = .init(.{
         .table = bufs.table.facts(),
         .toks = bufs.toks.facts(),
@@ -163,8 +188,8 @@ fn encodePleHostGraph(
         .n_heads = opts.n_heads,
         .ngram_sz = opts.ngram_sz,
         .dim = opts.dim,
+        .table_u64_elems = table_u64_elems,
     });
-    try verifyPleParamsMatch(bufs.params_i64, opts.total_tokens, opts.n_heads, opts.ngram_sz, opts.dim, null);
     const pso = try cache.getOrCompileBundle(dev, bundle);
     if (pso.max_tg_threads < 128) return error.OccupancyFloorViolated;
     const root = g.single;
@@ -190,6 +215,8 @@ fn encodePleDeviceGraph(
     bufs: PleGatherDeviceBuffers,
     opts: PleGatherOptions,
 ) DispatchError!DispatchResult {
+    if (opts.n_heads == 0 or opts.n_heads > 32) return error.InvalidShape;
+    const table_u64_elems = try verifyPleParamsMatch(bufs.params_i64, opts.total_tokens, opts.n_heads, opts.ngram_sz, opts.dim, opts.w_len);
     const facts: op_contract.Facts(contracts.PleGatherDeviceArg) = .init(.{
         .table = bufs.table.facts(),
         .ids_2d = bufs.ids_2d.facts(),
@@ -203,8 +230,8 @@ fn encodePleDeviceGraph(
         .ngram_sz = opts.ngram_sz,
         .dim = opts.dim,
         .w_len = opts.w_len,
+        .table_u64_elems = table_u64_elems,
     });
-    try verifyPleParamsMatch(bufs.params_i64, opts.total_tokens, opts.n_heads, opts.ngram_sz, opts.dim, opts.w_len);
     const pso = try cache.getOrCompileBundle(dev, bundle);
     if (pso.max_tg_threads < 128) return error.OccupancyFloorViolated;
     const root = g.single;
@@ -513,7 +540,7 @@ pub const MoeRouteSortSpec = struct {
 fn encodeMoeRouteSortGraph(
     comptime g: fusion.tree.Graph,
     comptime bundle: qs.KernelBundle,
-    comptime sort_route: contracts.MoeRouteSortRoute,
+    comptime contract: *const op_contract.OpContract(contracts.MoeRouteSortArg, contracts.MetalRoute, contracts.MoeRouteSortScalars, contracts.MoeRouteSortDims),
     dev: qs.Device,
     cache: *qs.PipelineCache,
     enc: *qs.Encoder,
@@ -526,7 +553,7 @@ fn encodeMoeRouteSortGraph(
         .token_indices = spec.token_indices.facts(),
         .sorted_weights = spec.sorted_weights.facts(),
     });
-    const val = try op_contract.validate(&contracts.MOE_ROUTE_SORT_CONTRACT, sort_route, &facts, .{
+    const val = try op_contract.validate(contract, .metal, &facts, .{
         .m_tokens = spec.m_tokens,
         .topk = spec.topk,
         .num_experts = spec.num_experts,
@@ -565,12 +592,12 @@ pub fn encodeMoeRouteSort(
             .fn_name_z = fusion_gen.qwen4_moe_route_sort_bf16_metal_fn,
             .msl_source = fusion_gen.qwen4_moe_route_sort_bf16_metal_msl,
             .math_mode = fusion_gen.qwen4_moe_route_sort_bf16_metal_math_mode,
-        }, .bf16, dev, cache, enc, spec),
+        }, &contracts.MOE_ROUTE_SORT_BF16_CONTRACT, dev, cache, enc, spec),
         .float32 => encodeMoeRouteSortGraph(graphs.graph_qwen4_moe_route_sort_f32, .{
             .fn_name_z = fusion_gen.qwen4_moe_route_sort_f32_metal_fn,
             .msl_source = fusion_gen.qwen4_moe_route_sort_f32_metal_msl,
             .math_mode = fusion_gen.qwen4_moe_route_sort_f32_metal_math_mode,
-        }, .f32, dev, cache, enc, spec),
+        }, &contracts.MOE_ROUTE_SORT_F32_CONTRACT, dev, cache, enc, spec),
         else => error.InvalidDType,
     };
 }
@@ -831,11 +858,6 @@ pub fn encodeGdnStock(
     enc: *qs.Encoder,
     spec: GdnStockSpec,
 ) DispatchError!DispatchResult {
-    const stock_route: contracts.GdnStockRoute = switch (spec.state_io.dtype) {
-        .bfloat16 => .bf16,
-        .float32 => .f32,
-        else => return error.InvalidDType,
-    };
     const facts: op_contract.Facts(contracts.GdnStockArg) = .init(.{
         .q_in = spec.q_in.facts(),
         .k_in = spec.k_in.facts(),
@@ -845,11 +867,11 @@ pub fn encodeGdnStock(
         .state_io = spec.state_io.facts(),
         .y_out = spec.y_out.facts(),
     });
-    const val = try op_contract.validate(&contracts.GDN_STOCK_CONTRACT, stock_route, &facts, .{
+    const scalars: contracts.GdnStockScalars = .{
         .m_rows = spec.m_rows,
         .hk = spec.hk,
         .hv = spec.hv,
-    });
+    };
     const p: graphs.GdnStockParams = .{
         .m_rows = spec.m_rows,
         .hk = spec.hk,
@@ -857,8 +879,9 @@ pub fn encodeGdnStock(
     };
     const grid = [3]u32{ 1, 32, spec.hv };
     const tg = [3]u32{ 128, 1, 1 };
-    const ticket = val.ticket();
-    if (stock_route == .bf16) {
+    if (spec.state_io.dtype == .bfloat16) {
+        const val = try op_contract.validate(&contracts.GDN_STOCK_BF16_CONTRACT, .metal, &facts, scalars);
+        const ticket = val.ticket();
         const root = graphs.graph_qwen4_gdn_stock_bf16.single;
         const pso = try cache.getOrCompileBundle(dev, .{
             .fn_name_z = fusion_gen.qwen4_gdn_stock_bf16_metal_fn,
@@ -877,7 +900,9 @@ pub fn encodeGdnStock(
         try enc.setValue(graphs.GdnStockParams, &p, comptime paramsSlot(root));
         try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
         return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
-    } else {
+    } else if (spec.state_io.dtype == .float32) {
+        const val = try op_contract.validate(&contracts.GDN_STOCK_F32_CONTRACT, .metal, &facts, scalars);
+        const ticket = val.ticket();
         const root = graphs.graph_qwen4_gdn_stock_f32.single;
         const pso = try cache.getOrCompileBundle(dev, .{
             .fn_name_z = fusion_gen.qwen4_gdn_stock_f32_metal_fn,
@@ -896,6 +921,8 @@ pub fn encodeGdnStock(
         try enc.setValue(graphs.GdnStockParams, &p, comptime paramsSlot(root));
         try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
         return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
+    } else {
+        return error.InvalidDType;
     }
 }
 
@@ -1711,12 +1738,13 @@ pub fn encodeHint8MoeDecodeS2WsumShared(
 }
 
 pub const PleTreeConvAddSpec = struct {
-    conv_cat: qs.Tensor, // [state_len + W, ch] bf16
+    conv_cat: qs.Tensor, // [src_rows, ch] bf16
     conv_w: qs.Tensor, // [ch, 1, K] or [ch, K] bf16
     tap_idx: qs.Tensor, // [W * K] i32
     gv: qs.Tensor, // [W, ch] or [W, hc, h] bf16
     stream_in: qs.Tensor, // [W, ch] or [W, hc, h] bf16
     out: qs.Tensor, // [W, ch] or [W, hc, h] bf16
+    src_rows: u32,
     w_nodes: u32,
     ch: u32,
     k_size: u32,
@@ -1737,10 +1765,13 @@ pub fn encodePleTreeConvAdd(
         .out = spec.out.facts(),
     });
     const val = try op_contract.validate(&contracts.PLE_TREE_CONV_ADD_CONTRACT, .metal, &facts, .{
+        .src_rows = spec.src_rows,
         .w_nodes = spec.w_nodes,
         .ch = spec.ch,
         .k_size = spec.k_size,
     });
+    const n_taps = std.math.mul(u32, spec.w_nodes, spec.k_size) catch return error.InvalidShape;
+    try verifyIndexBounds(spec.tap_idx, n_taps, spec.src_rows);
     const root = graphs.graph_qwen4_ple_tree_conv_add_bf16.single;
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fusion_gen.qwen4_ple_tree_conv_add_bf16_metal_fn,
@@ -1772,9 +1803,10 @@ pub fn encodePleTreeConvAdd(
 // ── 14. Speculative-Tree Commit Gather KGDAGs ───────────────────────────────
 
 pub const RowGatherBf16Args = struct {
-    src: qs.Tensor, // [*, width] bf16
+    src: qs.Tensor, // [src_rows, width] bf16
     row_idx: qs.Tensor, // [n_rows] i32
     dst: qs.Tensor, // [n_rows, width] bf16
+    src_rows: u32,
     n_rows: u32,
     width: u32,
 };
@@ -1791,9 +1823,11 @@ pub fn encodeRowGatherBf16(
         .dst = args.dst.facts(),
     });
     const val = try op_contract.validate(&contracts.ROW_GATHER_BF16_CONTRACT, .metal, &facts, .{
+        .src_rows = args.src_rows,
         .n_rows = args.n_rows,
         .width = args.width,
     });
+    try verifyIndexBounds(args.row_idx, args.n_rows, args.src_rows);
     const root = graphs.graph_qwen4_row_gather_bf16.single;
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fusion_gen.qwen4_row_gather_bf16_metal_fn,
@@ -1859,6 +1893,7 @@ pub fn encodeKvPathGatherAppend(
         .ctx_win = args.ctx_win,
         .base_pos = args.base_pos,
     });
+    try verifyIndexBounds(args.path, args.k_commit, args.active_len);
     const root = graphs.graph_qwen4_kv_path_gather_append_bf16.single;
     const pso = try cache.getOrCompileBundle(dev, .{
         .fn_name_z = fusion_gen.qwen4_kv_path_gather_append_bf16_metal_fn,
@@ -1926,6 +1961,7 @@ pub fn encodeQsaPoolKPrep(
         .ratio = args.ratio,
         .nb_cached = args.nb_cached,
         .rope_dims = args.rope_dims,
+        .pos_base = args.pos_base,
         .eps = args.eps,
         .rope_theta = args.rope_theta,
     });
@@ -2256,13 +2292,18 @@ test "qwen4_model: encodeHint8MoeDecodeS1+S2 M=2,4,8,16 matches M=1 0-ULP on Met
     }
 }
 
-test "qwen4_model dispatch: verifyPleParamsMatch refuses mismatched params_i64 scalars (#102 item 2)" {
+test "qwen4_model dispatch: verifyPleParamsMatch & verifyIndexBounds refuse mismatched/OOB inputs (#102/#109)" {
     var ps_buf: [81]i64 = @splat(0);
     ps_buf[0] = 15; // total_tokens
     ps_buf[1] = 8; // n_heads
     ps_buf[2] = 4; // heads_per_ngram
     ps_buf[3] = 3; // ngram_sz
     ps_buf[5] = 128; // dim
+    ps_buf[6] = 256; // row_bytes
+    for (0..8) |h| {
+        ps_buf[16 + h] = 16;
+        ps_buf[48 + h] = @intCast(h * 16);
+    }
     ps_buf[80] = 5; // w_len
     const t = try qs.Tensor.initContiguous(
         @ptrCast(&ps_buf),
@@ -2271,8 +2312,9 @@ test "qwen4_model dispatch: verifyPleParamsMatch refuses mismatched params_i64 s
         &.{81},
         .int64,
     );
-    try verifyPleParamsMatch(t, 15, 8, 3, 128, null);
-    try verifyPleParamsMatch(t, 15, 8, 3, 128, 5);
+    // max_row_end = 7*16 + 16 = 128; 128 * 256 = 32768 B -> 4096 u64 elements
+    try std.testing.expectEqual(@as(u64, 4096), try verifyPleParamsMatch(t, 15, 8, 3, 128, null));
+    try std.testing.expectEqual(@as(u64, 4096), try verifyPleParamsMatch(t, 15, 8, 3, 128, 5));
 
     // Mismatched total_tokens, n_heads, ngram_sz, dim, w_len -> all refused fail-closed
     try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 16, 8, 3, 128, null));
@@ -2281,9 +2323,28 @@ test "qwen4_model dispatch: verifyPleParamsMatch refuses mismatched params_i64 s
     try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 64, null));
     try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, 3));
 
+    // row_bytes <= 0, vocab <= 0, offset < 0 -> refused fail-closed (#109 PLE table extent)
+    ps_buf[6] = 0;
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, null));
+    ps_buf[6] = 256;
+    ps_buf[16 + 7] = 0;
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, null));
+    ps_buf[16 + 7] = 16;
+    ps_buf[48 + 7] = -1;
+    try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, null));
+    ps_buf[48 + 7] = 7 * 16;
+
     // hpn == 0 or max_order > ngram_sz -> refused fail-closed
     ps_buf[2] = 0;
     try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, null));
     ps_buf[2] = 2; // 2 + (8-1)/2 = 5 > 3
     try std.testing.expectError(error.InvalidShape, verifyPleParamsMatch(t, 15, 8, 3, 128, null));
+
+    // #109 item 1: device-indexed gather bounds (`tap_idx`, `row_idx`, `path`)
+    var idx_buf = [_]i32{ 0, 2, 5, 7 };
+    const idx_t = try qs.Tensor.initContiguous(@ptrCast(&idx_buf), 0, @ptrCast(&idx_buf), &.{4}, .int32);
+    try verifyIndexBounds(idx_t, 4, 8);
+    try std.testing.expectError(error.InvalidShape, verifyIndexBounds(idx_t, 4, 7)); // 7 >= 7 OOB
+    idx_buf[2] = -1;
+    try std.testing.expectError(error.InvalidShape, verifyIndexBounds(idx_t, 4, 8)); // negative index OOB
 }
