@@ -2233,6 +2233,45 @@ pub const MetalExecutor = struct {
         return rcpt;
     }
 
+    /// Diagnostic all-rows prefill step for KLD prompt-logits dumping: runs one prefill chunk
+    /// (`tokens.len <= self.prefill_chunk`) through the exact serving trunk and streams every
+    /// token row's F32 logits (`[n_rows, vocab_size]`) to `row_sink` without extra GPU arena bytes.
+    pub fn runPrefillAllLogits(
+        self: *MetalExecutor,
+        slot: u32,
+        tokens: []const u32,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        telemetry: *telemetry_mod.CallTelemetry,
+        row_sink: forward_dataflow.PromptLogitsSink,
+    ) ExecutorError!gpu_step.StepReceipt {
+        if (slot >= self.slot_states.len) return error.InvalidSlot;
+        if (tokens.len == 0) return error.InvalidTokenSpan;
+        if (tokens.len > self.prefill_chunk) return error.BatchTooLarge;
+        if (@as(u64, self.slot_states[slot].kv_pos) + @as(u64, tokens.len) > @as(u64, self.context_window)) {
+            return error.ContextOverflow;
+        }
+        self.slot_states[slot].dirty = true;
+        const sl = &self.slot_states[slot];
+        const kv0 = sl.kv_pos;
+        const rt0 = self.last_runtime_compile_count;
+        const rcpt = try forward_dataflow.executePrefillAllLogits(
+            &self.ctx,
+            &self.scratch_arena,
+            &self.weights,
+            self.cfg,
+            self.active_route,
+            tokens,
+            sl,
+            null,
+            ple_ngram,
+            telemetry,
+            row_sink,
+        );
+        self.last_receipt = rcpt;
+        self.logStepTiming("prefill_all_logits", tokens.len, kv0, true, rcpt, rt0);
+        return rcpt;
+    }
+
     /// Runs a 1-token `.decode_batch` step with fused in-CB GPU Top-K (`k_req in 1..64`) +
     /// non-finite check, eliminating the full-vocab CPU scan on plain sampled decode.
     pub fn runDecodeStepTopK(

@@ -404,6 +404,7 @@ fn allocHcScratch(
     two_s_host: ?qs.Tensor,
     mtp_splitk: ?qs.Tensor,
     is_oq4e: bool,
+    sigtab_bf16: ?qs.Tensor,
 ) qs.Error!forward_dataflow.HcScratch {
     const kh = hc * h;
     const n_blks_kh = @max(@divTrunc(kh, 256), 1);
@@ -446,6 +447,7 @@ fn allocHcScratch(
             try scratch.allocTensor(&.{ m, 4, turbonax_hc.graphs.AFFINE_Q8G64_PARTS_COLS }, .float32)
         else
             null,
+        .sigtab_bf16 = sigtab_bf16,
         .inv_rms_f32 = if (use_pf_fused) try scratch.allocTensor(&.{ m, 4 }, .float32) else null,
         .down_part_f16 = if (use_pf_fused) try scratch.allocTensor(&.{ 4, m, 256 }, .float16) else null,
         .inj_part_pf_f32 = if (use_pf_fused) try scratch.allocTensor(&.{ 4, m, 4 }, .float32) else null,
@@ -505,7 +507,7 @@ pub fn encodeMtpObservePairs(
     try encodeMtpInputMix(dev, pcache, enc, scratch, weights, mtp_w, cfg, stream_prev, tok_ids_host, h_cur, mtp_splitk);
 
     const mixed = try scratch.allocTensor(&.{ s_i32, h }, .bfloat16);
-    const hc_sc = try allocHcScratch(scratch, s_i32, hc, h, lr, ones_lr_host, two_s_host, mtp_splitk, weights.active_route == .oq4e);
+    const hc_sc = try allocHcScratch(scratch, s_i32, hc, h, lr, ones_lr_host, two_s_host, mtp_splitk, weights.active_route == .oq4e, weights.sigtab_bf16);
     try forward_dataflow.encodeHcReadFused(dev, pcache, enc, h_cur, mtp_w.hc_attn, cfg.rms_norm_eps, mixed, null, null, hc_sc);
 
     // Project ONLY K, V, and idx_qk (sharing one ActCache — skips Q completely!).
@@ -825,7 +827,7 @@ pub fn encodeMtpDraftChain(
         const br_out = try scratch.allocTensor(&.{ 1, h }, .bfloat16);
         const inj_a = try scratch.allocTensor(&.{ 1, hc }, .bfloat16);
         const inj_m = try scratch.allocTensor(&.{ 1, hc }, .bfloat16);
-        const hc_sc = try allocHcScratch(scratch, 1, hc, h, lr, host.ones_lr, host.two_s, null, weights.active_route == .oq4e);
+        const hc_sc = try allocHcScratch(scratch, 1, hc, h, lr, host.ones_lr, host.two_s, null, weights.active_route == .oq4e, weights.sigtab_bf16);
         const lin_sc_h: linear_dispatch.LinearScratch = .{
             .rot_bf16 = try scratch.allocTensor(&.{ 1, h }, .bfloat16),
             .quant_i8 = try scratch.allocTensor(&.{ 1, h }, .int8),
