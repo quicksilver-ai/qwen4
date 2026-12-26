@@ -62,19 +62,51 @@ pub const PackFormat = enum {
 
 pub const DEFAULT_PREFILL_CHUNK: u32 = 512;
 
+pub const PrefillRouter = enum {
+    int8,
+    bf16,
+
+    pub fn parse(s: []const u8) ?PrefillRouter {
+        if (std.mem.eql(u8, s, "int8")) return .int8;
+        if (std.mem.eql(u8, s, "bf16")) return .bf16;
+        return null;
+    }
+
+    pub fn name(self: PrefillRouter) []const u8 {
+        return switch (self) {
+            .int8 => "int8",
+            .bf16 => "bf16",
+        };
+    }
+};
+
+pub const DEFAULT_PREFILL_ROUTER: PrefillRouter = .bf16;
+
 pub const EngineOptions = struct {
     route: RequestedRoute = .auto,
     /// Optional prefill chunk size from `serve.engine_options.prefill_chunk` / `--engine-options`.
     /// When `null`, the engine uses `DEFAULT_PREFILL_CHUNK` (`512`).
     prefill_chunk: ?u32 = null,
+    /// Optional prefill router precision from `serve.engine_options.prefill_router` / `--engine-options`.
+    /// Applies to `routes/hint8` (HINT8 and HINT4L packs); defaults to `bf16` (`int8` is the override).
+    prefill_router: ?PrefillRouter = null,
     /// Optional DFlash2 draft model directory from `serve.engine_options.draft_model` / `--engine-options`.
     /// Relative paths resolve against the model folder (`model_dir`). Empty string `""` or `null`
     /// disables DFlash2. Owned by `allocator` when non-null; release with `deinit`.
     draft_model: ?[]u8 = null,
+    /// Diagnostic: optional output path for `MSLGT001` prompt-logits dump (`qsrv --prompt-logits-dump`).
+    /// Owned by `allocator` when non-null; release with `deinit`.
+    prompt_logits_dump: ?[]u8 = null,
 
     pub fn deinit(self: *EngineOptions, allocator: Allocator) void {
         if (self.draft_model) |dm| allocator.free(dm);
         self.draft_model = null;
+        if (self.prompt_logits_dump) |dp| allocator.free(dp);
+        self.prompt_logits_dump = null;
+    }
+
+    pub fn effectivePrefillRouter(self: EngineOptions) PrefillRouter {
+        return self.prefill_router orelse DEFAULT_PREFILL_ROUTER;
     }
 };
 
@@ -84,8 +116,23 @@ pub const ParseError = error{
     InvalidRouteValue,
     InvalidPrefillChunkValue,
     InvalidDraftModelValue,
+    InvalidPromptLogitsDumpValue,
+    InvalidPrefillRouterValue,
     OutOfMemory,
 };
+
+/// Formats the `router=...` field for the engine startup line so operators always see the
+/// actual router precision used, including when `prefill_router=int8` is passed on a route
+/// that always uses BF16 router scores.
+pub fn formatRouterStartup(active: ActiveRoute, requested: ?PrefillRouter, buf: []u8) []const u8 {
+    return switch (active) {
+        .hint8 => (requested orelse DEFAULT_PREFILL_ROUTER).name(),
+        .oq4e, .rdna_gguf => if (requested == .int8)
+            std.fmt.bufPrint(buf, "bf16 (prefill_router=int8 does not apply to {s})", .{active.name()}) catch "bf16"
+        else
+            "bf16",
+    };
+}
 
 pub const ResolveError = error{
     RoutePackMismatch,
@@ -178,6 +225,25 @@ pub fn parseOptionsJsonDetailed(
             if (dm_trim.len > 0) {
                 opts.draft_model = try allocator.dupe(u8, dm_trim);
             }
+        } else if (std.mem.eql(u8, k, "prompt_logits_dump")) {
+            if (v != .string or v.string.len == 0) {
+                recordBadKey(k, bad_key_out, bad_key_len_out);
+                return error.InvalidPromptLogitsDumpValue;
+            }
+            if (opts.prompt_logits_dump) |old| {
+                allocator.free(old);
+                opts.prompt_logits_dump = null;
+            }
+            opts.prompt_logits_dump = try allocator.dupe(u8, v.string);
+        } else if (std.mem.eql(u8, k, "prefill_router")) {
+            if (v != .string) {
+                recordBadKey(k, bad_key_out, bad_key_len_out);
+                return error.InvalidPrefillRouterValue;
+            }
+            opts.prefill_router = PrefillRouter.parse(v.string) orelse {
+                recordBadKey(k, bad_key_out, bad_key_len_out);
+                return error.InvalidPrefillRouterValue;
+            };
         } else {
             recordBadKey(k, bad_key_out, bad_key_len_out);
             return error.UnknownOptionKey;
@@ -282,6 +348,13 @@ test "route: parseOptionsJson fails closed on unknown keys, bad types, bad value
     try testing.expectError(error.InvalidDraftModelValue, parseOptionsJsonDetailed(testing.allocator, "{\"draft_model\":null}", &bad_key, &bad_len));
     try testing.expectEqualStrings("draft_model", bad_key[0..bad_len]);
     try testing.expectError(error.InvalidDraftModelValue, parseOptionsJson(testing.allocator, "{\"draft_model\":[]}"));
+    try testing.expectError(error.InvalidPromptLogitsDumpValue, parseOptionsJsonDetailed(testing.allocator, "{\"prompt_logits_dump\":\"\"}", &bad_key, &bad_len));
+    try testing.expectEqualStrings("prompt_logits_dump", bad_key[0..bad_len]);
+    try testing.expectError(error.InvalidPromptLogitsDumpValue, parseOptionsJson(testing.allocator, "{\"prompt_logits_dump\":123}"));
+    try testing.expectError(error.InvalidPromptLogitsDumpValue, parseOptionsJson(testing.allocator, "{\"prompt_logits_dump\":null}"));
+    var dump_opt = try parseOptionsJson(testing.allocator, "{\"route\":\"oq4e\",\"prompt_logits_dump\":\"/tmp/kld.bin\"}");
+    defer dump_opt.deinit(testing.allocator);
+    try testing.expectEqualStrings("/tmp/kld.bin", dump_opt.prompt_logits_dump.?);
     try testing.expectError(error.InvalidOptionsJson, parseOptionsJson(testing.allocator, "[]"));
     try testing.expectError(error.InvalidOptionsJson, parseOptionsJson(testing.allocator, "{broken"));
 }
@@ -325,4 +398,41 @@ test "route: resolveRoute enforces auto selection and fail-closed cross-route mi
     try testing.expectError(error.UnsupportedPackFormat, resolveRoute(.auto, .unknown));
     try testing.expectError(error.UnsupportedPackFormat, resolveRoute(.hint8, .unknown));
     try testing.expectError(error.UnsupportedPackFormat, resolveRoute(.oq4e, .unknown));
+}
+
+test "route: prefill_router parsing, validation, and startup formatting" {
+    const testing = std.testing;
+    const def = try parseOptionsJson(testing.allocator, "{}");
+    try testing.expectEqual(@as(?PrefillRouter, null), def.prefill_router);
+    try testing.expectEqual(PrefillRouter.bf16, def.effectivePrefillRouter());
+
+    const opt_i8 = try parseOptionsJson(testing.allocator, "{\"prefill_router\":\"int8\"}");
+    try testing.expectEqual(@as(?PrefillRouter, .int8), opt_i8.prefill_router);
+    try testing.expectEqual(PrefillRouter.int8, opt_i8.effectivePrefillRouter());
+
+    const opt_bf = try parseOptionsJson(testing.allocator, "{\"route\":\"hint8\",\"prefill_chunk\":512,\"prefill_router\":\"bf16\"}");
+    try testing.expectEqual(RequestedRoute.hint8, opt_bf.route);
+    try testing.expectEqual(@as(?u32, 512), opt_bf.prefill_chunk);
+    try testing.expectEqual(@as(?PrefillRouter, .bf16), opt_bf.prefill_router);
+    try testing.expectEqual(PrefillRouter.bf16, opt_bf.effectivePrefillRouter());
+
+    var bad_key: [64]u8 = undefined;
+    var bad_len: usize = 0;
+    try testing.expectError(error.InvalidPrefillRouterValue, parseOptionsJsonDetailed(testing.allocator, "{\"prefill_router\":\"fp16\"}", &bad_key, &bad_len));
+    try testing.expectEqualStrings("prefill_router", bad_key[0..bad_len]);
+    try testing.expectError(error.InvalidPrefillRouterValue, parseOptionsJsonDetailed(testing.allocator, "{\"prefill_router\":8}", &bad_key, &bad_len));
+    try testing.expectEqualStrings("prefill_router", bad_key[0..bad_len]);
+    try testing.expectError(error.InvalidPrefillRouterValue, parseOptionsJson(testing.allocator, "{\"prefill_router\":true}"));
+    try testing.expectError(error.InvalidPrefillRouterValue, parseOptionsJson(testing.allocator, "{\"prefill_router\":null}"));
+
+    var buf: [96]u8 = undefined;
+    try testing.expectEqualStrings("bf16", formatRouterStartup(.hint8, null, &buf));
+    try testing.expectEqualStrings("bf16", formatRouterStartup(.hint8, .bf16, &buf));
+    try testing.expectEqualStrings("int8", formatRouterStartup(.hint8, .int8, &buf));
+    try testing.expectEqualStrings("bf16", formatRouterStartup(.oq4e, null, &buf));
+    try testing.expectEqualStrings("bf16", formatRouterStartup(.oq4e, .bf16, &buf));
+    try testing.expectEqualStrings("bf16 (prefill_router=int8 does not apply to oq4e)", formatRouterStartup(.oq4e, .int8, &buf));
+    try testing.expectEqualStrings("bf16", formatRouterStartup(.rdna_gguf, null, &buf));
+    try testing.expectEqualStrings("bf16", formatRouterStartup(.rdna_gguf, .bf16, &buf));
+    try testing.expectEqualStrings("bf16 (prefill_router=int8 does not apply to rdna_gguf)", formatRouterStartup(.rdna_gguf, .int8, &buf));
 }
