@@ -18,6 +18,7 @@ pub const fallback_guard = @import("shared/fallback_guard.zig");
 pub const kernel_hook = @import("qwen4_model").kernel_hook;
 pub const spec_tree = @import("shared/spec_tree.zig");
 pub const spec_decode = @import("shared/spec_decode.zig");
+pub const step_kernels = @import("shared/step_kernels.zig");
 pub const drafter_mtp = @import("shared/drafter_mtp.zig");
 pub const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
 pub const ple_storage = @import("shared/ple_storage.zig");
@@ -58,6 +59,7 @@ test {
     _ = fallback_guard;
     _ = spec_tree;
     _ = spec_decode;
+    _ = step_kernels;
     _ = drafter_mtp;
     _ = drafter_dflash2;
     _ = ple_storage;
