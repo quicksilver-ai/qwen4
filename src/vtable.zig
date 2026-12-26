@@ -753,6 +753,22 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
             @memcpy(rem_slice[0..n], active_name[0..n]);
             break :blk_dr rem_slice[0..n];
         }
+        if (handle.rdna_gpu) |*r| {
+            if (r.dflash2 != null) {
+                if (try route_mod.resolveDraftModelPath(alloc, o.model_dir.slice(), handle.engine.draft_model)) |dm| {
+                    defer alloc.free(dm);
+                    break :blk_dr formatTailCapped(rem_slice, "dflash2 (", dm, ")");
+                }
+                const msg = "dflash2";
+                const n = @min(rem_slice.len, msg.len);
+                @memcpy(rem_slice[0..n], msg[0..n]);
+                break :blk_dr rem_slice[0..n];
+            }
+            const none_s = "none";
+            const n = @min(rem_slice.len, none_s.len);
+            @memcpy(rem_slice[0..n], none_s[0..n]);
+            break :blk_dr rem_slice[0..n];
+        }
         if (try route_mod.resolveDraftModelPath(alloc, o.model_dir.slice(), handle.engine.draft_model)) |dm| {
             defer alloc.free(dm);
             if (pack_fs.ModelPack.open(alloc, dm)) |opened| {
