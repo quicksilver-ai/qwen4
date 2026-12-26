@@ -8643,6 +8643,7 @@ pub fn executeForwardStep(
         ple_opt,
         ple_ngram,
         telemetry,
+        false,
     );
 }
 
@@ -8676,6 +8677,7 @@ pub fn executeForwardStepTree(
         ple_opt,
         ple_ngram,
         telemetry,
+        false,
     );
 }
 
@@ -8694,6 +8696,7 @@ pub fn executeForwardStepTreeWithTopK(
     ple_opt: ?gpu_step.PleStepBinding,
     ple_ngram: ?*const ple_hash.NgramHash,
     telemetry: *telemetry_mod.CallTelemetry,
+    track_inflight: bool,
 ) DataflowError!gpu_step.StepReceipt {
     const t_step_start_ns = gpu_step.monotonicNowNs();
     const eff_tokens: []const u32 = if (verify_tree_opt) |vt| vt.tokens[0..vt.len] else tokens;
@@ -8740,6 +8743,7 @@ pub fn executeForwardStepTreeWithTopK(
 
     // ── Encode ENTIRE forward pass into ONE single CommandBuffer (0 drains!) ─
     var step = try gpu_step.StepScope.begin(ctx, scratch);
+    step.track_inflight = track_inflight;
     errdefer step.abort();
     const meta = try encodeForwardStepIntoEncoder(
         ctx.dev,
@@ -8833,6 +8837,8 @@ pub fn executeForwardStepTreeWithTopK(
         .encode_elapsed_ms = gpu_step.elapsedMs(t_step_start_ns, t_before_commit_ns),
         .wall_elapsed_ms = gpu_step.elapsedMs(t_step_start_ns, t_after_commit_ns),
         .total_kernel_calls = telemetry.total(),
+        .max_inflight = step.max_inflight,
+        .cap_waits = step.cap_waits,
     };
 }
 
@@ -9190,6 +9196,8 @@ test "forward_dataflow: shouldFlushLayerAsync covers M=1 decode, speculative ver
         if (f) dec_flushes += 1;
     }
     try testing.expectEqual(@as(usize, 2), dec_flushes);
+    try testing.expect(1 + dec_flushes <= 3);
+    try testing.expect(1 + dec_flushes < qs.HoldContext.MAX_INFLIGHT_CBS);
 
     // Real 40-layer speculative verify (2 <= M <= 16): L0 and L19 -> 2 flushes (3 CBs, < MAX_INFLIGHT_CBS=10).
     for (2..17) |m_us| {
@@ -9201,6 +9209,8 @@ test "forward_dataflow: shouldFlushLayerAsync covers M=1 decode, speculative ver
             if (f) ver_flushes += 1;
         }
         try testing.expectEqual(@as(usize, 2), ver_flushes);
+        try testing.expect(1 + ver_flushes <= 3);
+        try testing.expect(1 + ver_flushes < qs.HoldContext.MAX_INFLIGHT_CBS);
     }
 
     // Real 40-layer prefill (M >= 64): single flush after L3 -> 2 CBs total.

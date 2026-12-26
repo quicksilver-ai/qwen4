@@ -1842,6 +1842,10 @@ pub const MetalExecutor = struct {
         };
     }
 
+    fn willLogStepTiming(self: *const MetalExecutor, m: usize) bool {
+        return self.step_log_count < 16 or m >= 512;
+    }
+
     fn logStepTiming(
         self: *MetalExecutor,
         phase: []const u8,
@@ -1860,13 +1864,16 @@ pub const MetalExecutor = struct {
             const commit_wait_ms = rcpt.wall_elapsed_ms - rcpt.encode_elapsed_ms;
             const host_overhead_ms = commit_wait_ms - rcpt.gpu_elapsed_ms;
             std.debug.print(
-                "qwen4[step_timing]: call={d} phase={s} m={d} kv_pos={d} emit={} encode_ms={d:.2} gpu_ms={d:.2} wall_ms={d:.2} commit_wait_ms={d:.2} host_overhead_ms={d:.2} rt_jit_delta={d}\n",
+                "qwen4[step_timing]: call={d} phase={s} m={d} kv_pos={d} emit={} cbs={d} max_inflight={d} cap_waits={d} encode_ms={d:.2} gpu_ms={d:.2} wall_ms={d:.2} commit_wait_ms={d:.2} host_overhead_ms={d:.2} rt_jit_delta={d}\n",
                 .{
                     call_idx,
                     phase,
                     m,
                     kv_pos_before,
                     emit_logits,
+                    rcpt.command_buffers,
+                    rcpt.max_inflight,
+                    rcpt.cap_waits,
                     rcpt.encode_elapsed_ms,
                     rcpt.gpu_elapsed_ms,
                     rcpt.wall_elapsed_ms,
@@ -2049,6 +2056,7 @@ pub const MetalExecutor = struct {
             null,
             ple_ngram,
             telemetry,
+            self.willLogStepTiming(tokens.len),
         );
 
         if (do_df2_tap and sl.dflash2_tap_captured_rows > 0) {
@@ -2587,6 +2595,7 @@ pub const MetalExecutor = struct {
 
         // 3. Encode ENTIRE draft -> verify -> GPU argmax+finite chain into ONE CommandBuffer!
         var step = try gpu_step.StepScope.begin(&self.ctx, &self.scratch_arena);
+        step.track_inflight = self.willLogStepTiming(m_verify);
         errdefer step.abort();
         const enc = &step.enc;
         const vocab: i32 = @intCast(self.cfg.vocab_size);
@@ -2759,6 +2768,8 @@ pub const MetalExecutor = struct {
             .encode_elapsed_ms = gpu_step.elapsedMs(t_start_ns, t_before_commit_ns),
             .wall_elapsed_ms = gpu_step.elapsedMs(t_start_ns, t_after_commit_ns),
             .total_kernel_calls = telemetry.total(),
+            .max_inflight = step.max_inflight,
+            .cap_waits = step.cap_waits,
         };
         self.last_receipt = rcpt;
         self.logStepTiming("spec_chain", m_verify, kv0, true, rcpt, rt0);
@@ -3064,6 +3075,7 @@ pub const MetalExecutor = struct {
         };
 
         var step = try gpu_step.StepScope.begin(&self.ctx, &self.scratch_arena);
+        step.track_inflight = self.willLogStepTiming(m_verify);
         errdefer step.abort();
         var enc = &step.enc;
 
@@ -3206,6 +3218,8 @@ pub const MetalExecutor = struct {
             .encode_elapsed_ms = gpu_step.elapsedMs(t_start_ns, t_before_commit_ns),
             .wall_elapsed_ms = gpu_step.elapsedMs(t_start_ns, t_after_commit_ns),
             .total_kernel_calls = telemetry.total(),
+            .max_inflight = step.max_inflight,
+            .cap_waits = step.cap_waits,
         };
         self.last_receipt = rcpt;
         self.logStepTiming(if (prep.is_branching_tree) "verify_tree" else "verify_lin", m_verify, kv0, true, rcpt, rt0);

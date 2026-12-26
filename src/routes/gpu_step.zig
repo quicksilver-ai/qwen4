@@ -38,6 +38,8 @@ pub const StepReceipt = struct {
     encode_elapsed_ms: f64 = 0.0,
     wall_elapsed_ms: f64 = 0.0,
     total_kernel_calls: u64,
+    max_inflight: u32 = 0,
+    cap_waits: u32 = 0,
 };
 
 /// Single owner for a step's Metal `CommandBuffer` sequence, active `Encoder`, and optional scratch
@@ -55,6 +57,12 @@ pub const StepScope = struct {
     pending_cbs: [MAX_PENDING_CBS]qs.CommandBuffer = undefined,
     pending_count: usize = 0,
     total_cbs: u32 = 1,
+    /// When true (only on steps that will emit `qwen4[step_timing]`), `flushAsync` samples
+    /// `ctx.holdContext().inflightHandlers()` to record peak in-flight handler depth and
+    /// `MAX_INFLIGHT_CBS` capacity waits. Defaults to `false` for zero hot-path overhead.
+    track_inflight: bool = false,
+    max_inflight: u32 = 0,
+    cap_waits: u32 = 0,
     /// Optional verify flush-interval override (null = default `shouldFlushLayerAsync`,
     /// 0 = disable verify flush, >0 = flush at L0 and every N layers) for controlled
     /// stride measurement without production env vars.
@@ -75,7 +83,14 @@ pub const StepScope = struct {
             self.enc.end();
             self.enc_open = false;
         }
+        const pre_inflight: u32 = if (self.track_inflight) ctx.holdContext().inflightHandlers() else 0;
         try self.cb.commitAsync();
+        if (self.track_inflight) {
+            const post_inflight = ctx.holdContext().inflightHandlers();
+            const depth = @max(pre_inflight + 1, post_inflight);
+            if (depth > self.max_inflight) self.max_inflight = depth;
+            if (pre_inflight >= qs.HoldContext.MAX_INFLIGHT_CBS) self.cap_waits += 1;
+        }
         self.pending_cbs[self.pending_count] = self.cb;
         self.pending_count += 1;
         self.cb.raw = null;
@@ -779,6 +794,199 @@ test "gpu_step: StepScope.commitAndReopen preserves scratch and accumulates tota
     // Abort after reopen must still reset the preserved scratch arena.
     step.abort();
     try testing.expectEqual(@as(usize, 0), scratch.offset);
+}
+
+test "gpu_step: StepScope.flushAsync tracks max_inflight/cap_waits only when track_inflight=true" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    const DeferredMock = struct {
+        const PendingCb = struct {
+            cb_fn: qs.backend.CmdCompletedFn,
+            cb_ctx: ?*anyopaque,
+        };
+        var dev_tok: u8 = 1;
+        var stream_tok: u8 = 2;
+        var cmd_tok: u8 = 3;
+        var enc_tok: u8 = 4;
+        var buf_tok: u8 = 5;
+        var backing: [16384]u8 align(64) = @splat(0);
+        var deferred: [16]PendingCb = undefined;
+        var deferred_len: usize = 0;
+
+        fn drainDeferred() void {
+            for (deferred[0..deferred_len]) |d| d.cb_fn(d.cb_ctx, 0);
+            deferred_len = 0;
+        }
+
+        fn deviceInitDefault(_: qs.backend.BackendConfig, out_info: *qs.DeviceInfo) qs.Error!*anyopaque {
+            out_info.* = .{};
+            return @ptrCast(&dev_tok);
+        }
+        fn noop1(_: *anyopaque) void {}
+        fn noop2(_: *anyopaque, _: *anyopaque) void {}
+        fn archName(_: *anyopaque, _: []u8) []const u8 {
+            return "mock";
+        }
+        fn streamCreate(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrCast(&stream_tok);
+        }
+        fn bufferAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+            if (len > backing.len) return qs.Error.BufferAllocFailed;
+            return .{ .raw = @ptrCast(&buf_tok), .host_ptr = @ptrCast(&backing), .len = len, .domain = domain };
+        }
+        fn bufferWrapHostNoCopy(_: *anyopaque, ptr: *anyopaque, _: usize) qs.Error!*anyopaque {
+            return ptr;
+        }
+        fn bufferRetain(buf: *anyopaque) ?*anyopaque {
+            return buf;
+        }
+        fn copyH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, _: usize, _: usize, _: []const u8) qs.Error!void {}
+        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]const u8, _: usize, _: usize) qs.Error!void {}
+        fn kernelCompile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn kernelCompileFc(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode, _: *const qs.FnConstants) qs.Error!qs.backend.CompiledKernel {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn eventCreate(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrCast(&dev_tok);
+        }
+        fn eventValue(_: *anyopaque) u64 {
+            return 0;
+        }
+        fn eventSignalCpu(_: *anyopaque, _: u64) void {}
+        fn cmdBegin(_: *anyopaque, _: bool) qs.Error!*anyopaque {
+            return @ptrCast(&cmd_tok);
+        }
+        fn cmdEv(_: *anyopaque, _: *anyopaque, _: u64) qs.Error!void {}
+        fn cmdBeginCompute(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrCast(&enc_tok);
+        }
+        fn encSetBuffer(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {}
+        fn encSetBuffers(_: *anyopaque, _: [*]const *anyopaque, _: [*]const usize, _: u32, _: u32) qs.Error!void {}
+        fn encSetBytes(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
+        fn encSetSharedMem(_: *anyopaque, _: usize, _: u32) void {}
+        fn encLaunch(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+        fn cmdAddCompletedHandler(_: *anyopaque, fn_ptr: qs.backend.CmdCompletedFn, ctx_ptr: ?*anyopaque) qs.Error!void {
+            deferred[deferred_len] = .{ .cb_fn = fn_ptr, .cb_ctx = ctx_ptr };
+            deferred_len += 1;
+        }
+        fn cmdCommitAsync(_: *anyopaque) qs.Error!void {}
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!qs.GpuTiming {
+            drainDeferred();
+            return .{};
+        }
+        fn lastError() []const u8 {
+            return "gpu_step deferred mock";
+        }
+    };
+    DeferredMock.deferred_len = 0;
+
+    var vt: qs.backend.VTable = undefined;
+    vt.kind = .metal;
+    vt.deviceInitDefault = DeferredMock.deviceInitDefault;
+    vt.deviceRelease = DeferredMock.noop1;
+    vt.deviceArchName = DeferredMock.archName;
+    vt.streamCreate = DeferredMock.streamCreate;
+    vt.streamRelease = DeferredMock.noop1;
+    vt.residencyAdd = null;
+    vt.residencyRemove = null;
+    vt.residencyCommit = null;
+    vt.bufferAlloc = DeferredMock.bufferAlloc;
+    vt.bufferWrapHostNoCopy = DeferredMock.bufferWrapHostNoCopy;
+    vt.bufferRetain = DeferredMock.bufferRetain;
+    vt.bufferRelease = DeferredMock.noop1;
+    vt.copyH2D = DeferredMock.copyH2D;
+    vt.copyD2H = DeferredMock.copyD2H;
+    vt.kernelCompile = DeferredMock.kernelCompile;
+    vt.kernelCompileFc = DeferredMock.kernelCompileFc;
+    if (@hasField(qs.backend.VTable, "kernelRegisterPrecompiled")) vt.kernelRegisterPrecompiled = null;
+    if (@hasField(qs.backend.VTable, "kernelRuntimeCompileEntry")) vt.kernelRuntimeCompileEntry = null;
+    vt.kernelRelease = DeferredMock.noop1;
+    vt.eventCreate = DeferredMock.eventCreate;
+    vt.eventRelease = DeferredMock.noop1;
+    vt.eventValue = DeferredMock.eventValue;
+    vt.eventSignalCpu = DeferredMock.eventSignalCpu;
+    vt.cmdBegin = DeferredMock.cmdBegin;
+    vt.cmdWaitEvent = DeferredMock.cmdEv;
+    vt.cmdSignalEvent = DeferredMock.cmdEv;
+    vt.cmdBeginCompute = DeferredMock.cmdBeginCompute;
+    vt.cmdBeginComputeConcurrent = DeferredMock.cmdBeginCompute;
+    vt.encSetKernel = DeferredMock.noop2;
+    vt.encSetBuffer = DeferredMock.encSetBuffer;
+    vt.encSetBuffers = DeferredMock.encSetBuffers;
+    vt.encReplayBatch = null;
+    vt.encSetBytes = DeferredMock.encSetBytes;
+    vt.encSetSharedMem = DeferredMock.encSetSharedMem;
+    vt.encBarrier = DeferredMock.noop1;
+    vt.encLaunchBlocks = DeferredMock.encLaunch;
+    vt.encLaunchThreads = DeferredMock.encLaunch;
+    vt.encEnd = DeferredMock.noop1;
+    vt.cmdAddCompletedHandler = DeferredMock.cmdAddCompletedHandler;
+    vt.cmdCommitAsync = DeferredMock.cmdCommitAsync;
+    vt.cmdWait = DeferredMock.cmdWait;
+    vt.cmdCommitAndWait = DeferredMock.cmdWait;
+    vt.cmdRelease = DeferredMock.noop1;
+    vt.lastError = DeferredMock.lastError;
+
+    var info: qs.DeviceInfo = .{};
+    const dev_raw = try vt.deviceInitDefault(.{}, &info);
+    var prof: qs.quickdevice.DeviceProfile = .{};
+    try prof.setField(alloc, .page_size, 16384, .host);
+    try prof.setField(alloc, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+    try prof.setField(alloc, .recommended_working_set_bytes, 64 * 1024 * 1024, .host);
+    try prof.setField(alloc, .total_memory_bytes, 64 * 1024 * 1024, .host);
+    try prof.setField(alloc, .unified_memory, true, .host);
+    var facts: qs.DeviceFacts = .{
+        .join_key_buf = @splat(0),
+        .join_key_len = 0,
+        .profile = prof,
+        .ledger = qs.MemoryLedger.init(64 * 1024 * 1024),
+        .is_test = true,
+    };
+    defer {
+        facts.profile.deinit(alloc);
+        facts.ledger.deinit();
+    }
+    const dev: qs.Device = .{
+        .vt = &vt,
+        .raw = dev_raw,
+        .info = info,
+        .env = try qs.config.snapshot(),
+        .facts = &facts,
+    };
+    const stream = try dev.createStream();
+    var ctx = try qs.Context.initFromDeviceAndStream(alloc, dev, stream);
+    defer ctx.deinit();
+
+    // 1. Default hot path (`track_inflight = false`): 2 flushes -> 3 CBs, zero tracking overhead.
+    {
+        var step = try StepScope.begin(&ctx, null);
+        errdefer step.abort();
+        try step.flushAsync(&ctx);
+        try step.flushAsync(&ctx);
+        _ = try step.commitAndWait();
+        try testing.expectEqual(@as(u32, 3), step.total_cbs);
+        try testing.expectEqual(@as(u32, 0), step.max_inflight);
+        try testing.expectEqual(@as(u32, 0), step.cap_waits);
+        try testing.expectEqual(@as(u32, 0), ctx.holdContext().inflightHandlers());
+    }
+
+    // 2. Instrumented path (`track_inflight = true`): 2 flushes -> 3 CBs, max_inflight=2 < 10, cap_waits=0.
+    {
+        var step = try StepScope.begin(&ctx, null);
+        step.track_inflight = true;
+        errdefer step.abort();
+        try step.flushAsync(&ctx);
+        try step.flushAsync(&ctx);
+        _ = try step.commitAndWait();
+        try testing.expectEqual(@as(u32, 3), step.total_cbs);
+        try testing.expectEqual(@as(u32, 2), step.max_inflight);
+        try testing.expect(step.max_inflight < qs.HoldContext.MAX_INFLIGHT_CBS);
+        try testing.expectEqual(@as(u32, 0), step.cap_waits);
+        try testing.expectEqual(@as(u32, 0), ctx.holdContext().inflightHandlers());
+    }
 }
 
 test "gpu_step: both hint8 and oq4e single-CommandBuffer executors compile against turbonax & qwen4_model" {
