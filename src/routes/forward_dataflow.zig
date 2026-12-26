@@ -655,6 +655,44 @@ pub fn encodeHcRead(
     }
 }
 
+/// Query `qs.mlx_sdpa_stock.plan` for the single-owner full-NAX tile geometry (`bq`, `bk`, `wm`, `wn`)
+/// so callers never copy stock's tile/warp table. For masked branching-tree verify (`q_len <= 8`),
+/// `plan` would select the vector path, so `min_q_len = 9` queries the full-NAX kernel geometry
+/// used by `dispatchFull`. Fails closed with `error.UnsupportedOperation` if `plan` does not return `.full_nax`.
+fn planFullNaxSdpa(
+    info: qs.DeviceInfo,
+    hq: u32,
+    hkv: u32,
+    q_len: u32,
+    k_len: u32,
+    hd: u32,
+    is_causal: bool,
+    has_arr_mask: bool,
+) DataflowError!qs.mlx_sdpa_stock.FullNaxParams {
+    const plan_res = qs.mlx_sdpa_stock.plan(
+        info,
+        .{
+            .B = 1,
+            .H = hq,
+            .kvH = hkv,
+            .qL = @max(q_len, 9),
+            .kL = @max(k_len, 9),
+            .D = hd,
+            .V_D = hd,
+            .dtype = .bfloat16,
+        },
+        .{
+            .is_causal = is_causal,
+            .has_arr_mask = has_arr_mask,
+            .force_fused = true,
+        },
+    );
+    return switch (plan_res) {
+        .full_nax => |fnax| fnax,
+        else => error.UnsupportedOperation,
+    };
+}
+
 /// Exact Qwen4 Hyper-Connection write (`hc.zig:hcWrite`):
 /// `h_out[m, s, d] = h_in[m, s, d] + branch_out[m, d] * inj[m, s]`.
 pub fn encodeHcWrite(
@@ -4921,6 +4959,8 @@ pub fn prepareForwardStepTree(
                 .out = ple_out,
                 .total_tokens = m_u32,
                 .n_heads = n_heads,
+                .dim = ple_head_dim,
+                .ngram_sz = nsz,
                 .format = ple_fmt,
             };
         }
@@ -5329,14 +5369,14 @@ pub fn encodeForwardStepIntoEncoder(
                         .prev_hist = prev_hist,
                         .params_i64 = p.params_i64,
                         .out = p.out,
-                    }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .format = p.format });
+                    }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .dim = p.dim, .ngram_sz = p.ngram_sz, .w_len = p.total_tokens, .format = p.format });
                 } else {
                     _ = try qwen4_model.dispatch.encodePleGatherHost(dev, pcache, enc, .{
                         .table = p.table,
                         .toks = p.toks,
                         .params_i64 = p.params_i64,
                         .out = p.out,
-                    }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .format = p.format });
+                    }, .{ .total_tokens = p.total_tokens, .n_heads = p.n_heads, .dim = p.dim, .ngram_sz = p.ngram_sz, .format = p.format });
                 }
                 telemetry.record(.ple_gather);
                 enc.memoryBarrierBuffers();
@@ -6635,9 +6675,7 @@ pub fn encodeForwardStepIntoEncoder(
                             }
                             break :blk_dm dm;
                         };
-                        const bq: u32 = if (hd == 512) 32 else 64;
-                        const wm: u32 = if (hd == 512) 2 else 4;
-                        const wn: u32 = if (hd == 256 or hd == 512) hd / 128 else 1;
+                        const fnax = try planFullNaxSdpa(dev.info, hq, hkv, m_u32, @intCast(total_kv), hd, false, true);
                         try qs.mlx_sdpa_stock.dispatchFull(
                             dev,
                             pcache,
@@ -6653,10 +6691,10 @@ pub fn encodeForwardStepIntoEncoder(
                             false,
                             -1,
                             true,
-                            bq,
-                            32,
-                            wm,
-                            wn,
+                            fnax.bq,
+                            fnax.bk,
+                            fnax.wm,
+                            fnax.wn,
                             .mlx_abi,
                         );
                     } else {
@@ -7175,9 +7213,7 @@ pub fn encodeForwardStepIntoEncoder(
                 // Match Stock MLX `stockSdpaChoice` (`qL > 8` -> `.full_nax` -> `.full_nax_stock`
                 // `steel_attention_dsplit_bfloat16_bq64_bk32_bd256_wm4_wn2_maskbfloat16`):
                 // both 2x faster than `qs_dense_sdpa_mlx_bf16` and 0-ULP exact with served plugin.
-                const bq: u32 = if (hd == 512) 32 else 64;
-                const wm: u32 = if (hd == 512) 2 else 4;
-                const wn: u32 = if (hd == 256 or hd == 512) hd / 128 else 1;
+                const fnax = try planFullNaxSdpa(dev.info, hq, hkv, m_u32, @intCast(total_kv), hd, true, false);
                 try qs.mlx_sdpa_stock.dispatchFull(
                     dev,
                     pcache,
@@ -7193,10 +7229,10 @@ pub fn encodeForwardStepIntoEncoder(
                     true,
                     -1,
                     true,
-                    bq,
-                    32,
-                    wm,
-                    wn,
+                    fnax.bq,
+                    fnax.bk,
+                    fnax.wm,
+                    fnax.wn,
                     .mlx_abi,
                 );
             } else {
