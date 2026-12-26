@@ -1322,8 +1322,15 @@ test "draft_model option: relative to model_dir, empty gives none, missing start
         var ov: vt_mod.Verdict = .{};
         const h = vt.open.?(&open_req, &info, &ov) orelse return error.TestUnexpectedResult;
         defer vt.close.?(h);
+        const startup = info.startupSlice();
         const want_tag = try std.fmt.allocPrint(a, "drafter=none (draft_model not found: {s})", .{expected_missing_df2});
-        try testing.expect(std.mem.indexOf(u8, info.startupSlice(), want_tag) != null);
+        if (std.mem.indexOf(u8, startup, want_tag) == null) {
+            // Long worktree paths may trigger `formatTailCapped` at `MAX_INFO_STARTUP_BYTES - 1`
+            // (which preserves the prefix `"drafter=none (draft_model not found: ..."` and tail).
+            try testing.expectEqual(@as(usize, vt_mod.MAX_INFO_STARTUP_BYTES - 1), startup.len);
+            try testing.expect(std.mem.indexOf(u8, startup, "drafter=none (draft_model not found: ...") != null);
+            try testing.expect(std.mem.endsWith(u8, startup, "/does-not-exist-df2)"));
+        }
     }
 
     // 4. Broken folder (invalid config, missing config, or regular file) refuses at load naming `<path>`.
