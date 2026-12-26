@@ -234,7 +234,14 @@ test "oq4e gdn/attn/lm reference: full attention dense decode (Plan 1 & Plan 2) 
                 kv_v,
                 plan_case.past,
                 fx.EPS,
-                sc,
+                .{
+                    .q_full = sc.q_full,
+                    .k_raw = sc.k_raw,
+                    .v_raw = sc.v_raw,
+                    .idx_qk_raw = sc.idx_qk_raw,
+                    .q_rot = sc.q_rot,
+                    .gate_sig = sc.gate_sig,
+                },
             );
             enc.memoryBarrierBuffers();
             try flow.encodeOq4eFullAttnDenseSdpaAndOProj(

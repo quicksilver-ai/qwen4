@@ -1,45 +1,48 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Native AMD RDNA Lossless Q8_0 DFlash-2 Block-Parallel Speculative Drafter (`quicksilver-ai/qwen4#9`).
+//! Native AMD RDNA Q8_0 DFlash-2 Block-Parallel Speculative Drafter (`quicksilver-ai/qwen4#9`).
 //!
-//! Direct ROCr HSA + AQL + AOT HSACO only (zero HIP, zero Vulkan, zero runtime JIT,
-//! zero lossy Q4_0 weight repacking):
+//! Direct ROCr HSA + AQL + AOT HSACO only (zero HIP, zero Vulkan, zero runtime JIT):
 //!   - Loads standard HuggingFace `Qwen4-35B-A3B-Dflash2` (`config.json` + `model.safetensors`)
-//!     via `drafter_dflash2.configuredPath()` (`MLX_SERVE_QWEN4_DFLASH2_PATH`).
-//!   - Quantizes heavy 2D BF16 drafter projections to lossless GGML `Q8_0` (`34 B / 32 elems`,
-//!     cosine similarity > 0.9999 vs BF16) at load time and keeps all 1D norms & conv base
-//!     kernels in F32 (~284 MiB GPU weight arena).
+//!     strictly via `ENGINE_OPTIONS.draft_model` (`route.resolveDraftModelPath`).
+//!   - Requantizes heavy 2D BF16 drafter projections to GGML `Q8_0` (`34 B / 32 elems`) at load
+//!     time via Quicksilver's single-owner `quickformats.codecs.gguf_codecs.quantizeGgufQ8_0` and
+//!     keeps all 1D norms & conv base kernels in F32 (~284 MiB GPU weight arena).
 //!   - Absorbs target-trunk `ACT_CUR` taps from layers `[20, 24, 28, 32, 36]` (`target_layer_ids + shift`)
 //!     through `fc -> hidden_norm -> 5x (k_proj, v_proj, k_norm, NeoX RoPE)` directly into each
 //!     slot's 2048-entry circular K/V ring (`20 MiB / slot`).
 //!   - Drafts 7 tokens in parallel (`B = 8` block `[anchor, MASK*7]`) inside ONE CommandBuffer
 //!     using our verified `rdna_drafter` assembly kernels (`k_df_dyn_conv`, `k_df_gemv_q8_b8`,
 //!     `k_df_causal_gqa`) + `qs_fusion_rmsnorm_q8_f32` + `qs_fusion_df_qk_norm_rope_f32` +
-//!     `qs_fusion_swiglu_q8_f32` + lossless Q8_0 target `output.weight` (`k_gemv_q8_b8_fast`) +
-//!     `qs_fusion_argmax_f32` (32-byte host readback!).
+//!     `qs_fusion_swiglu_q8_f32` + target `output.weight` (`k_gemv_q8_b8_fast`) +
+//!     `qs_llm_greedy_argmax_f32` (28-byte host readback!).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const qs = @import("quicksilver");
+const fusion = @import("quickgroup_fusion");
+const kg_llm = @import("quickgroup_llm");
+const qf = @import("quickformats");
 
 const ckpt = @import("shared/checkpoint_loader.zig");
 const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
 const gguf = @import("shared/gguf_weights.zig");
 const pack_fs = @import("shared/pack_fs.zig");
+const rdna_plan = @import("routes/rdna/plan.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 
 pub const DF_LAYERS: u32 = 5;
-pub const DF_HIDDEN: u32 = 2048;
-pub const DF_TAPS: u32 = 5;
+pub const DF_HIDDEN: u32 = rdna_plan.SUPPORTED_HIDDEN_SIZE;
+pub const DF_TAPS: u32 = rdna_plan.DFLASH2_TAPS;
 pub const DF_TAPS_DIM: u32 = DF_TAPS * DF_HIDDEN; // 10240
 pub const DF_INTER: u32 = 6144;
-pub const DF_Q_HEADS: u32 = 16;
-pub const DF_KV_HEADS: u32 = 2;
-pub const DF_HEAD_DIM: u32 = 128;
+pub const DF_Q_HEADS: u32 = rdna_plan.SUPPORTED_Q_HEADS;
+pub const DF_KV_HEADS: u32 = rdna_plan.DFLASH2_KV_HEADS;
+pub const DF_HEAD_DIM: u32 = rdna_plan.DFLASH2_HEAD_DIM;
 pub const DF_KV_DIM: u32 = DF_KV_HEADS * DF_HEAD_DIM; // 256
 pub const DF_CONV_DYN_DIM: u32 = 512; // 2 sides x 2 taps x 128 groups
 pub const DF_CONV_BASE_ELEMS: u32 = 4 * DF_HIDDEN; // [2, 2, 2048]
-pub const DF_WINDOW: u32 = 2048;
-pub const DF_BLOCK_SIZE: u32 = 8;
+pub const DF_WINDOW: u32 = rdna_plan.DFLASH2_WINDOW;
+pub const DF_BLOCK_SIZE: u32 = rdna_plan.MAX_DECODE_BATCH;
 pub const DF_DRAFT_TOKENS: u32 = 7;
 pub const DF_SPLITS: u32 = 8;
 pub const DF_COMBINE_SENTINEL: u32 = 0xFFFF_FFFF;
@@ -47,7 +50,7 @@ pub const Q8_0_BLOCK_ELEMS: u32 = 32;
 pub const Q8_0_BLOCK_BYTES: u32 = 34;
 pub const Q8_1_BLOCK_ELEMS: u32 = 32;
 pub const Q8_1_BLOCK_BYTES: u32 = 40;
-pub const DF_MAX_PREFILL_CHUNK: u32 = 512;
+pub const DF_MAX_PREFILL_CHUNK: u32 = rdna_plan.MAX_PREFILL_CHUNK;
 
 /// Per-slot DFlash-2 offsets inside `state_arena` starting at `sl.dflash2_base_offset`:
 ///   - `k_ring`: `[5, 2048, 2, 128]` F32 = 10 MiB (2 MiB / layer)
@@ -241,8 +244,8 @@ inline fn bf16ToF32(bits: u16) f32 {
     return @bitCast(@as(u32, bits) << 16);
 }
 
-/// Quantizes `k` BF16 values (`k % 32 == 0`) into GGML `Q8_0` blocks (`34 B / 32 elems`):
-///   `[2B f16 d][32B i8 qs]` where `d = max_abs / 127.0` and `qs[j] = clamp(round(x / d), -127, 127)`.
+/// Quantizes `k` BF16 values (`k % 32 == 0`) into GGML `Q8_0` blocks (`34 B / 32 elems`)
+/// strictly via Quicksilver's single-owner `quickformats.codecs.gguf_codecs.quantizeGgufQ8_0` (#111 B1).
 pub fn quantizeBf16RowToQ8_0(src_bf16_le: []const u8, dst_q8_0: []u8, k: usize) void {
     std.debug.assert((k % Q8_0_BLOCK_ELEMS) == 0);
     const n_blocks = k / Q8_0_BLOCK_ELEMS;
@@ -252,28 +255,15 @@ pub fn quantizeBf16RowToQ8_0(src_bf16_le: []const u8, dst_q8_0: []u8, k: usize) 
     var vals: [Q8_0_BLOCK_ELEMS]f32 = undefined;
     for (0..n_blocks) |b| {
         const s_off = b * Q8_0_BLOCK_ELEMS * 2;
-        var max_abs: f32 = 0.0;
         for (0..Q8_0_BLOCK_ELEMS) |j| {
             const raw = std.mem.readInt(u16, src_bf16_le[s_off + j * 2 ..][0..2], .little);
-            const v = bf16ToF32(raw);
-            const vf = if (std.math.isFinite(v)) v else 0.0;
-            vals[j] = vf;
-            const a = @abs(vf);
-            if (a > max_abs) max_abs = a;
+            vals[j] = bf16ToF32(raw);
         }
-        const d_f32: f32 = max_abs / 127.0;
-        const d_f16: f16 = @floatCast(d_f32);
-        const d_eff: f32 = @floatCast(d_f16);
-        const inv_d: f32 = if (d_eff > 0.0) 1.0 / d_eff else 0.0;
-
+        const blk = qf.codecs.gguf_codecs.quantizeGgufQ8_0(&vals);
         const d_off = b * Q8_0_BLOCK_BYTES;
-        const d_bits: u16 = @bitCast(d_f16);
-        std.mem.writeInt(u16, dst_q8_0[d_off..][0..2], d_bits, .little);
+        std.mem.writeInt(u16, dst_q8_0[d_off..][0..2], blk.d_f16, .little);
         for (0..Q8_0_BLOCK_ELEMS) |j| {
-            const q_f = @round(vals[j] * inv_d);
-            const q_clamped = std.math.clamp(q_f, -127.0, 127.0);
-            const q_i8: i8 = @intFromFloat(q_clamped);
-            dst_q8_0[d_off + 2 + j] = @bitCast(q_i8);
+            dst_q8_0[d_off + 2 + j] = @bitCast(blk.qs[j]);
         }
     }
 }
@@ -496,22 +486,12 @@ fn uploadTensorF32(
     );
 }
 
-// ── Mirror ABI param structs matching quicksilver `rdna_drafter` + `fusion` ─
+// ── Single-owner generated ABI param structs from `quickgroup_fusion` & `quickgroup_llm` ─
 
-const Q8_1F32QuantParams = extern struct { num_elems: u32 };
-const RmsNormQ8Params = extern struct { B: u32, dim: u32, write_q8: u32, eps: f32 };
-const SwigluQ8Params = extern struct { n_elems: u32, write_q8: u32, _p0: u32 = 0, _p1: u32 = 0 };
-const DfQkNormRopeParams = extern struct {
-    B: u32,
-    pos0: u32,
-    mode: u32,
-    rope_theta: f32,
-    eps: f32,
-    _p0: u32 = 0,
-    _p1: u32 = 0,
-    _p2: u32 = 0,
-};
-const QsArgmaxParams = extern struct { B: u32, V: u32 };
+const RmsNormQ8Params = fusion.rdna_qwen4_aux_ref.RmsNormQ8Params;
+const SwigluQ8Params = fusion.rdna_qwen4_aux_ref.SwigluQ8Params;
+const DfQkNormRopeParams = fusion.rdna_qwen4_aux_ref.DfQkNormRopeParams;
+const QsArgmaxParams = kg_llm.llm_abi.ArgmaxParams;
 
 pub const DfBufKind = enum {
     df_weights,
@@ -555,11 +535,11 @@ pub fn encodeAbsorbTapsWith(
         // 1. Quantize [b, 10240] F32 taps -> Q8_1
         {
             var enc = try sink.begin();
-            const p_q: Q8_1F32QuantParams = .{ .num_elems = b * DF_TAPS_DIM };
+            const q8_num_elems: u32 = b * DF_TAPS_DIM;
             try enc.setDfBuf(src_buf, @intCast(cur_src_off), 0);
             try enc.setDfBuf(.df_scratch, @intCast(sp.taps_q8_off), 1);
-            try enc.setVal(Q8_1F32QuantParams, &p_q, 2);
-            try enc.launch("qs_fmt_quant_q8_1_f32", p_q.num_elems / 32, 32);
+            try enc.setVal(u32, &q8_num_elems, 2);
+            try enc.launch("qs_fmt_quant_q8_1_f32", q8_num_elems / 32, 32);
         }
 
         // 2. fc: [b, 10240] Q8_1 x [2048, 10240] Q8_0 -> th [8, 2048] F32
@@ -1056,6 +1036,9 @@ test "rdna_dflash2: absorb and 5-layer draft block dispatch sequence contracts" 
         const Self = @This();
         launches: u32 = 0,
         no_barrier: u32 = 0,
+        next_barrier: bool = true,
+        rope_chunk_first_barriers: u32 = 0,
+        rope_chunk_seen: u32 = 0,
         last_name: []const u8 = "",
         last_grid: u32 = 0,
         last_wg: u32 = 0,
@@ -1065,16 +1048,24 @@ test "rdna_dflash2: absorb and 5-layer draft block dispatch sequence contracts" 
             pub fn setVal(_: *Enc, comptime T: type, _: *const T, _: u32) !void {}
             pub fn launch(self: *Enc, name: []const u8, grid_x: u32, wg_x: u32) !void {
                 self.s.launches += 1;
+                if (std.mem.eql(u8, name, "qs_fusion_df_qk_norm_rope_f32")) {
+                    if ((self.s.rope_chunk_seen % DF_LAYERS) == 0 and self.s.next_barrier) {
+                        self.s.rope_chunk_first_barriers += 1;
+                    }
+                    self.s.rope_chunk_seen += 1;
+                }
                 self.s.last_name = name;
                 self.s.last_grid = grid_x;
                 self.s.last_wg = wg_x;
             }
         };
         pub fn begin(self: *Self) !Enc {
+            self.next_barrier = true;
             return .{ .s = self };
         }
         pub fn beginNoBarrier(self: *Self) !Enc {
             self.no_barrier += 1;
+            self.next_barrier = false;
             return .{ .s = self };
         }
     };
@@ -1088,6 +1079,8 @@ test "rdna_dflash2: absorb and 5-layer draft block dispatch sequence contracts" 
     try std.testing.expectEqual(@as(u32, 36), abs_sink.launches);
     // Per chunk: 9 no-barrier kv GEMVs + 4 no-barrier ropes = 13 => 26 total
     try std.testing.expectEqual(@as(u32, 26), abs_sink.no_barrier);
+    // Hazard-barrier pin (#111 review): layer 0 of each chunk's qs_fusion_df_qk_norm_rope_f32 MUST have barrier_before=true.
+    try std.testing.expectEqual(@as(u32, 2), abs_sink.rope_chunk_first_barriers);
     try std.testing.expectEqualStrings("qs_fusion_df_qk_norm_rope_f32", abs_sink.last_name);
 
     var dr_sink: MockSink = .{};

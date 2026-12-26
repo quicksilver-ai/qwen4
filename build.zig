@@ -63,6 +63,8 @@ pub fn build(b: *std.Build) void {
     const quickdraft_mod = qs_dep.module("quickdraft");
     const qslifecycle_mod = quickdraft_mod.import_table.get("qslifecycle").?;
     const fsopen_mod = qs_mod.import_table.get("fsopen").?;
+    const quickformats_mod = qs_mod.import_table.get("quickformats").?;
+    const quickgroup_llm_mod = qs_mod.import_table.get("quickgroup_llm").?;
     const abi_pb_mod = qs_mod.import_table.get("plugin_boundary").?;
     const abi_wf = b.addWriteFiles();
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/engine_abi.zig"), "engine_abi.zig");
@@ -236,6 +238,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_fusion", .module = fusion_mod },
+            .{ .name = "quickgroup_llm", .module = quickgroup_llm_mod },
+            .{ .name = "quickformats", .module = quickformats_mod },
             .{ .name = "quickdraft", .module = quickdraft_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
             .{ .name = "fsopen", .module = fsopen_mod },
@@ -592,6 +597,28 @@ pub fn build(b: *std.Build) void {
     const gpu_issue1_compile_step = b.step("gpu-issue1-compile", "Compile-check Issue #1 chunk-size invariance GPU test");
     gpu_issue1_compile_step.dependOn(&b.addInstallArtifact(issue1_chunk_test, .{}).step);
 
+    // Issue #37 / #67 point 1: >8K tokens oQ4e with MTP drafting on (no OOM/crash, 0-ULP parity, rt_jit==0).
+    const issue37_oq4e_mtp_8k_test = b.addTest(.{
+        .name = "qwen4-gpu-issue37-oq4e-mtp-8k-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_issue37_oq4e_mtp_8k_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_issue37_oq4e_mtp_8k = b.addRunArtifact(issue37_oq4e_mtp_8k_test);
+    run_issue37_oq4e_mtp_8k.setCwd(b.path("."));
+    gpu_step.dependOn(&run_issue37_oq4e_mtp_8k.step);
+    const gpu_issue37_parity_step = b.step("gpu-issue37-parity", "Run Issue #37 oQ4e >8K MTP drafting GPU parity test");
+    gpu_issue37_parity_step.dependOn(&run_issue37_oq4e_mtp_8k.step);
+    const gpu_issue37_compile_step = b.step("gpu-issue37-compile", "Compile-check Issue #37 oQ4e >8K MTP drafting GPU test");
+    gpu_issue37_compile_step.dependOn(&b.addInstallArtifact(issue37_oq4e_mtp_8k_test, .{}).step);
+
     // Issue #51: Q2 LM-head x_rot_f16/Pass-1 check + encodeMoeM1 generic .hint8 and .bf16 branches.
     const issue51_coverage_test = b.addTest(.{
         .name = "qwen4-gpu-issue51-coverage-test",
@@ -663,6 +690,7 @@ pub fn build(b: *std.Build) void {
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_decode_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_gdn_attn_lm_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(row_invariance_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(issue37_oq4e_mtp_8k_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue1_chunk_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue51_coverage_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(gpu_numerics_apd_router_ple_test, .{}).step);
