@@ -346,6 +346,7 @@ pub const DFlash2Weights = struct {
     norm: qs.Tensor,
     layers: []DFlash2LayerWeights,
     selector: ?CandidateSelectorWeights = null,
+    fc_pipelines_prewarmed: bool = false,
     loaded_tensors: u32 = 0,
     resident_bytes: u64 = 0,
 
@@ -1168,7 +1169,8 @@ pub fn encodeAppendContext(
         .rot_bf16 = try sc.allocTensor(&.{ m, cat_cols }, .bfloat16),
         .quant_i8 = try sc.allocTensor(&.{ m, cat_cols }, .int8),
         .quant_s = try sc.allocTensor(&.{ @divExact(cat_cols, 256), m }, .float32),
-    } else .{};
+        .require_fc = w.fc_pipelines_prewarmed,
+    } else .{ .require_fc = w.fc_pipelines_prewarmed };
     try linear_dispatch.encodeLinear(dev, pcache, enc, cat_buf, w.fc, fc_out, &fc_cache, fc_lin_sc);
     enc.memoryBarrierBuffers();
     try qs.ops.rmsNorm(dev, pcache, enc, fc_out, w.hidden_norm, ctx_hid, cfg.rms_norm_eps, .mlx);
@@ -1182,7 +1184,8 @@ pub fn encodeAppendContext(
         .rot_bf16 = try sc.allocTensor(&.{ m, h }, .bfloat16),
         .quant_i8 = try sc.allocTensor(&.{ m, h }, .int8),
         .quant_s = try sc.allocTensor(&.{ @divExact(h, 256), m }, .float32),
-    } else .{};
+        .require_fc = w.fc_pipelines_prewarmed,
+    } else .{ .require_fc = w.fc_pipelines_prewarmed };
     const kv_rope_pso = try pcache.getOrCompileBundle(dev, turbonax_dflash2.kv_norm_rope_bundle);
 
     var ctx_cache: linear_dispatch.ActCache = .{};
@@ -1459,13 +1462,15 @@ pub fn encodeDraftHiddenWithQ4Mode(
         .quant_i8 = try sc.allocTensor(&.{ m, h }, .int8),
         .quant_s = try sc.allocTensor(&.{ @divExact(h, 256), m }, .float32),
         .q4_force_row_inv = force_q4_row_inv,
-    } else .{ .q4_force_row_inv = force_q4_row_inv };
+        .require_fc = w.fc_pipelines_prewarmed,
+    } else .{ .q4_force_row_inv = force_q4_row_inv, .require_fc = w.fc_pipelines_prewarmed };
     const lin_sc_i: linear_dispatch.LinearScratch = if (w.layers[0].mlp_down == .hint8) .{
         .rot_bf16 = try sc.allocTensor(&.{ m, inter }, .bfloat16),
         .quant_i8 = try sc.allocTensor(&.{ m, inter }, .int8),
         .quant_s = try sc.allocTensor(&.{ @divExact(inter, 256), m }, .float32),
         .q4_force_row_inv = force_q4_row_inv,
-    } else .{ .q4_force_row_inv = force_q4_row_inv };
+        .require_fc = w.fc_pipelines_prewarmed,
+    } else .{ .q4_force_row_inv = force_q4_row_inv, .require_fc = w.fc_pipelines_prewarmed };
 
     // Resolve all AOT-compiled `turbonax_dflash2` PSOs once before the 5-layer loop.
     const qkv_rope_pso = try pcache.getOrCompileBundle(dev, turbonax_dflash2.qkv_norm_rope_bundle);
@@ -1712,6 +1717,7 @@ pub fn encodeDraftBlock(
             .top_lps = try sc.allocTensor(&.{n_draft_i32}, .float32),
             .part_val = try sc.allocTensor(&.{ n_draft_i32, 64 }, .float32),
             .part_idx = try sc.allocTensor(&.{ n_draft_i32, 64 }, .int32),
+            .require_fc = weights.fc_pipelines_prewarmed,
         };
         try forward_dataflow.encodeQ2LmHeadGreedyArgmax(
             dev,
@@ -1735,7 +1741,8 @@ pub fn encodeDraftBlock(
             .rot_bf16 = try sc.allocTensor(&.{ n_draft_i32, h }, .bfloat16),
             .quant_i8 = try sc.allocTensor(&.{ n_draft_i32, h }, .int8),
             .quant_s = try sc.allocTensor(&.{ @divExact(h, 256), n_draft_i32 }, .float32),
-        } else .{};
+            .require_fc = weights.fc_pipelines_prewarmed,
+        } else .{ .require_fc = weights.fc_pipelines_prewarmed };
         try linear_dispatch.encodeLinear(dev, pcache, enc, h_draft, weights.lm_head, lm_bf16, &lm_cache, lm_sc);
         enc.memoryBarrierBuffers();
         try qs.ops.cast(dev, pcache, enc, lm_bf16, lm_f32);
@@ -1807,7 +1814,8 @@ pub fn encodeDraftSelectorHead(
         .rot_bf16 = try sc.allocTensor(&.{ n_draft_i32, h }, .bfloat16),
         .quant_i8 = try sc.allocTensor(&.{ n_draft_i32, h }, .int8),
         .quant_s = try sc.allocTensor(&.{ @divExact(h, 256), n_draft_i32 }, .float32),
-    } else .{};
+        .require_fc = w.fc_pipelines_prewarmed,
+    } else .{ .require_fc = w.fc_pipelines_prewarmed };
 
     const q2 = &weights.lm_head_q2.?;
     const max_tgs: i32 = @intCast(@max(
@@ -1823,6 +1831,7 @@ pub fn encodeDraftSelectorHead(
         .top_lps = null,
         .part_val = try sc.allocTensor(&.{ n_draft_i32, 64 }, .float32),
         .part_idx = try sc.allocTensor(&.{ n_draft_i32, 64 }, .int32),
+        .require_fc = weights.fc_pipelines_prewarmed,
     };
 
     // Concurrent wave: both `hidden_projection` and 248K Q2-G64 Top-K LM-Head read `h_draft`

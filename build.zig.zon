@@ -22,13 +22,13 @@
         // qslifecycle with KillableRef.release UAF fix 3eff3b084, quickpack, fsopen, and Engine/Model ABI;
         // aligned 1:1 with turbonax for single-copy module identity).
         .quicksilver = .{
-            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#42bdcdba9b4eb5b2ddd815d4fcff447fe2d76d3f",
-            .hash = "quicksilver-0.1.0-v3PSM-lt-wLutKz-8SU5Ti4dLQXLjQ-ISkPUD87CKWyr",
+            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#99ede81d6d59699c6a379aa03e75a64cb838531f",
+            .hash = "quicksilver-0.1.0-v3PSM0iRrgKrJTh_VZKUPzgzLvWn-70hjiykhkLYaBNx",
         },
-        // Single pinned TurboNAX main (aligned with unified quicksilver 42bdcdba via turbonax#139).
+        // Single pinned TurboNAX (aligned with unified quicksilver 99ede81d; repinned to merged main once turbonax#134 lands).
         .turbonax = .{
-            .url = "git+https://github.com/davidtai/turbonax.git#6123e9e724c5e4efc190e7b3914c6467636c7e91",
-            .hash = "turbonax-0.1.0-1X9VxHwJbQGerJwSzrsXs2o2Po3ximJBjPef7Mtu8QfU",
+            .url = "git+https://github.com/davidtai/turbonax.git#8a03eecbbc2b06efb54ba3f34a6c6c476400e8e0",
+            .hash = "turbonax-0.1.0-1X9VxNLwdgEdGR4LWqgzZTX37RkfxHIb8r-a1ebmdoHz",
         },
     },
 }

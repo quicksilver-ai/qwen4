@@ -74,6 +74,9 @@ pub const LinearScratch = struct {
     q4_force_row_inv: bool = false,
     /// Optional split-K F32 accumulator scratch for `turbonax_nax_bf16.affine_matmul` (`routes/oq4e`).
     affine_splitk_scratch: ?qs.Tensor = null,
+    /// When `true` (set on loaded Metal models after load-time FC prewarm), dispatch proven
+    /// model-fixed kernels through fail-closed `encode*Fc` (`requireBundleFc` + `bindSpecialized`).
+    require_fc: bool = false,
 };
 
 /// Single-owner GPU token embedding gather (`[M] -> [M, H] BF16`), supporting both plain BF16
@@ -212,13 +215,18 @@ pub fn encodeLinear(
         },
         .q4_g64 => |q4| {
             if (m == 1) {
-                _ = try turbonax_nax_bf16.q4_row_inv.encode(dev, cache, enc, .{
+                const q4_spec: turbonax_nax_bf16.q4_row_inv.Q4RowInvSpec = .{
                     .x_in = x,
                     .w_q = q4.w_q,
                     .scales = q4.scales,
                     .biases = q4.biases,
                     .y_out = y_out,
-                });
+                };
+                if (scratch.require_fc) {
+                    _ = try turbonax_nax_bf16.q4_row_inv.encodeFc(dev, cache, enc, q4_spec);
+                } else {
+                    _ = try turbonax_nax_bf16.q4_row_inv.encode(dev, cache, enc, q4_spec);
+                }
             } else if (m <= 16) {
                 const m_u32: u32 = @intCast(m);
                 const n_u32: u32 = @intCast(q4.w_q.shape[0]);
@@ -244,13 +252,18 @@ pub fn encodeLinear(
                     if (!scratch.q4_force_row_inv) {
                         try fallback_guard.guardSlowFallbackRaw(.q4_g64_row_inv_fallback, @max(n_u32, k_u32) >= 2048, null, m_u32, "q4_g64", "q4_row_inv_unaligned");
                     }
-                    _ = try turbonax_nax_bf16.q4_row_inv.encode(dev, cache, enc, .{
+                    const q4_spec: turbonax_nax_bf16.q4_row_inv.Q4RowInvSpec = .{
                         .x_in = x,
                         .w_q = q4.w_q,
                         .scales = q4.scales,
                         .biases = q4.biases,
                         .y_out = y_out,
-                    });
+                    };
+                    if (scratch.require_fc) {
+                        _ = try turbonax_nax_bf16.q4_row_inv.encodeFc(dev, cache, enc, q4_spec);
+                    } else {
+                        _ = try turbonax_nax_bf16.q4_row_inv.encode(dev, cache, enc, q4_spec);
+                    }
                 }
             } else {
                 _ = try turbonax_nax_bf16.dispatch.encode(
@@ -277,17 +290,17 @@ pub fn encodeLinear(
             if (use_main_gemv or m <= 4) {
                 const x_rot = if (act_cache.x_rot_bf16) |xr| xr else blk: {
                     const dst = scratch.rot_bf16 orelse return error.MissingActScratch;
-                    if ((k_in == 2048 or k_in == 1024) and dst.dtype == .bfloat16 and turbonax_quant.hint8_rot.Domain.accepts(@intCast(m), @intCast(k_in))) {
-                        _ = try turbonax_quant.encodeHint8Rot(dev, cache, enc, .{
-                            .x = x,
-                            .x_rot = dst,
-                        });
-                    } else {
+                    if (!((k_in == 2048 or k_in == 1024) and dst.dtype == .bfloat16 and turbonax_quant.hint8_rot.Domain.accepts(@intCast(m), @intCast(k_in)))) {
                         try fallback_guard.guardSlowFallbackRaw(.linear_staging_h256_rot, k_u32 == 2048, null, m_u32, "hint8", "tnx_staging_h256_rot");
-                        _ = try turbonax_quant.encodeHint8Rot(dev, cache, enc, .{
-                            .x = x,
-                            .x_rot = dst,
-                        });
+                    }
+                    const rot_spec: turbonax_quant.hint8_rot.Hint8RotSpec = .{
+                        .x = x,
+                        .x_rot = dst,
+                    };
+                    if (scratch.require_fc) {
+                        _ = try turbonax_quant.encodeHint8RotFc(dev, cache, enc, rot_spec);
+                    } else {
+                        _ = try turbonax_quant.encodeHint8Rot(dev, cache, enc, rot_spec);
                     }
                     enc.memoryBarrierBuffers();
                     act_cache.x_rot_bf16 = dst;
@@ -295,12 +308,17 @@ pub fn encodeLinear(
                 };
                 if (use_main_gemv) {
                     qwen4_model.kernel_hook.emit(.{ .kernel = "tnx_nax_int8_gemv", .stage = "linear", .m_rows = m_u32 });
-                    _ = try turbonax_nax_int8.encodeGemv(dev, cache, enc, .{
+                    const gemv_spec: turbonax_nax_int8.dispatch.GemvSpec = .{
                         .x_in = x_rot,
                         .w_q = h8.w_q,
                         .w_s = h8.w_s,
                         .y_out = y_out,
-                    });
+                    };
+                    if (scratch.require_fc) {
+                        _ = try turbonax_nax_int8.encodeGemvFc(dev, cache, enc, gemv_spec);
+                    } else {
+                        _ = try turbonax_nax_int8.encodeGemv(dev, cache, enc, gemv_spec);
+                    }
                 } else {
                     try fallback_guard.guardSlowFallbackRaw(.linear_staging_gemv, @max(n_u32, k_u32) >= 2048, null, m_u32, "hint8", "tnx_staging_int8_gemv");
                     _ = try turbonax_nax_int8.generic_dispatch.encodeGemv(
@@ -319,23 +337,26 @@ pub fn encodeLinear(
                 else blk: {
                     const dst_q = scratch.quant_i8 orelse return error.MissingActScratch;
                     const dst_s = scratch.quant_s orelse return error.MissingActScratch;
-                    if (turbonax_quant.quant_b256.R1_DOMAIN.accepts(m_u32, k_u32) or
+                    const q_spec: turbonax_quant.quant_b256.QuantB256Spec = if (turbonax_quant.quant_b256.R1_DOMAIN.accepts(m_u32, k_u32) or
                         turbonax_quant.quant_b256.MOE_FAST2_DOMAIN.accepts(m_u32, k_u32))
-                    {
-                        _ = try turbonax_quant.encodeQuantB256(dev, cache, enc, .{
+                        .{
                             .x = x,
                             .q = dst_q,
                             .s = dst_s,
                             .variant = if (k_u32 == 512) .moe_fast2 else .auto,
-                        });
-                    } else {
-                        _ = try turbonax_quant.encodeQuantB256(dev, cache, enc, .{
+                        }
+                    else
+                        .{
                             .x = x,
                             .q = dst_q,
                             .s = dst_s,
                             .variant = .auto,
                             .floor_s = 1e-20,
-                        });
+                        };
+                    if (scratch.require_fc) {
+                        _ = try turbonax_quant.encodeQuantB256Fc(dev, cache, enc, q_spec);
+                    } else {
+                        _ = try turbonax_quant.encodeQuantB256(dev, cache, enc, q_spec);
                     }
                     enc.memoryBarrierBuffers();
                     act_cache.x_q = dst_q;

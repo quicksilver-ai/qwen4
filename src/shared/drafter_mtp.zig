@@ -345,6 +345,7 @@ fn encodeMtpInputMix(
         .quant_i8 = try scratch.allocTensor(&.{ m, h }, .int8),
         .quant_s = try scratch.allocTensor(&.{ n_blks_h, m }, .float32),
         .affine_splitk_scratch = mtp_splitk,
+        .require_fc = weights.fc_pipelines_prewarmed,
     };
     var emb_cache: linear_dispatch.ActCache = .{};
     var hid_cache: linear_dispatch.ActCache = .{};
@@ -357,6 +358,7 @@ fn encodeMtpInputMix(
             .quant_i8 = try scratch.allocTensor(&.{ m, kh }, .int8),
             .quant_s = try scratch.allocTensor(&.{ n_blks_kh, m }, .float32),
             .affine_splitk_scratch = mtp_splitk,
+            .require_fc = weights.fc_pipelines_prewarmed,
         };
         // Disjoint inputs (`en` vs `hn`), outputs (`ep` vs `hp_flat`), and scratch -> run concurrently!
         try linear_dispatch.encodeLinear(dev, pcache, enc, en, mtp_w.fc_emb, ep, &emb_cache, lin_sc_h);
@@ -376,6 +378,7 @@ fn encodeMtpInputMix(
             .quant_i8 = try scratch.allocTensor(&.{ m_hc, h }, .int8),
             .quant_s = try scratch.allocTensor(&.{ n_blks_h, m_hc }, .float32),
             .affine_splitk_scratch = mtp_splitk,
+            .require_fc = weights.fc_pipelines_prewarmed,
         };
         // Disjoint inputs (`en` vs `hn`), outputs (`ep` vs `hp`), and scratch -> run concurrently!
         try linear_dispatch.encodeLinear(dev, pcache, enc, en, mtp_w.fc_emb, ep, &emb_cache, lin_sc_h);
@@ -405,6 +408,7 @@ fn allocHcScratch(
     mtp_splitk: ?qs.Tensor,
     is_oq4e: bool,
     sigtab_bf16: ?qs.Tensor,
+    require_fc: bool,
 ) qs.Error!forward_dataflow.HcScratch {
     const kh = hc * h;
     const n_blks_kh = @max(@divTrunc(kh, 256), 1);
@@ -434,12 +438,14 @@ fn allocHcScratch(
             .quant_i8 = try scratch.allocTensor(&.{ m, kh }, .int8),
             .quant_s = try scratch.allocTensor(&.{ n_blks_kh, m }, .float32),
             .affine_splitk_scratch = mtp_splitk,
+            .require_fc = require_fc,
         },
         .lin_scratch_lr = .{
             .rot_bf16 = try scratch.allocTensor(&.{ m, lr }, .bfloat16),
             .quant_i8 = try scratch.allocTensor(&.{ m, lr }, .int8),
             .quant_s = try scratch.allocTensor(&.{ n_blks_lr, m }, .float32),
             .affine_splitk_scratch = mtp_splitk,
+            .require_fc = require_fc,
         },
         .down_part_f32 = if (use_dec_fused) try scratch.allocTensor(&.{ dec_m, 4, 256 }, .float32) else null,
         .inj_part_f32 = if (use_dec_fused) try scratch.allocTensor(&.{ dec_m, 4, 4 }, .float32) else null,
@@ -453,6 +459,7 @@ fn allocHcScratch(
         .inj_part_pf_f32 = if (use_pf_fused) try scratch.allocTensor(&.{ 4, m, 4 }, .float32) else null,
         .act_q_i8 = if (use_pf_fused) try scratch.allocTensor(&.{ m, 256 }, .int8) else null,
         .act_s_f32 = if (use_pf_fused) try scratch.allocTensor(&.{m}, .float32) else null,
+        .require_fc = require_fc,
     };
 }
 
@@ -507,7 +514,7 @@ pub fn encodeMtpObservePairs(
     try encodeMtpInputMix(dev, pcache, enc, scratch, weights, mtp_w, cfg, stream_prev, tok_ids_host, h_cur, mtp_splitk);
 
     const mixed = try scratch.allocTensor(&.{ s_i32, h }, .bfloat16);
-    const hc_sc = try allocHcScratch(scratch, s_i32, hc, h, lr, ones_lr_host, two_s_host, mtp_splitk, weights.active_route == .oq4e, weights.sigtab_bf16);
+    const hc_sc = try allocHcScratch(scratch, s_i32, hc, h, lr, ones_lr_host, two_s_host, mtp_splitk, weights.active_route == .oq4e, weights.sigtab_bf16, weights.fc_pipelines_prewarmed);
     try forward_dataflow.encodeHcReadFused(dev, pcache, enc, h_cur, mtp_w.hc_attn, cfg.rms_norm_eps, mixed, null, null, hc_sc);
 
     // Project ONLY K, V, and idx_qk (sharing one ActCache — skips Q completely!).
@@ -523,6 +530,7 @@ pub fn encodeMtpObservePairs(
         .quant_i8 = try scratch.allocTensor(&.{ s_i32, h }, .int8),
         .quant_s = try scratch.allocTensor(&.{ n_blks_h, s_i32 }, .float32),
         .affine_splitk_scratch = mtp_splitk,
+        .require_fc = weights.fc_pipelines_prewarmed,
     };
     var ac: linear_dispatch.ActCache = .{};
     try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, mtp_w.self_attn.k_proj, try viewAs(k_raw, &.{ s_i32, kv_tot }, .bfloat16), &ac, lin_sc_h);
@@ -827,11 +835,12 @@ pub fn encodeMtpDraftChain(
         const br_out = try scratch.allocTensor(&.{ 1, h }, .bfloat16);
         const inj_a = try scratch.allocTensor(&.{ 1, hc }, .bfloat16);
         const inj_m = try scratch.allocTensor(&.{ 1, hc }, .bfloat16);
-        const hc_sc = try allocHcScratch(scratch, 1, hc, h, lr, host.ones_lr, host.two_s, null, weights.active_route == .oq4e, weights.sigtab_bf16);
+        const hc_sc = try allocHcScratch(scratch, 1, hc, h, lr, host.ones_lr, host.two_s, null, weights.active_route == .oq4e, weights.sigtab_bf16, weights.fc_pipelines_prewarmed);
         const lin_sc_h: linear_dispatch.LinearScratch = .{
             .rot_bf16 = try scratch.allocTensor(&.{ 1, h }, .bfloat16),
             .quant_i8 = try scratch.allocTensor(&.{ 1, h }, .int8),
             .quant_s = try scratch.allocTensor(&.{ n_blks_h, 1 }, .float32),
+            .require_fc = weights.fc_pipelines_prewarmed,
         };
 
         // 1. HC_attn
@@ -1040,7 +1049,8 @@ pub fn encodeMtpDraftChain(
             .rot_bf16 = try scratch.allocTensor(&.{ 1, q_tot }, .bfloat16),
             .quant_i8 = try scratch.allocTensor(&.{ 1, q_tot }, .int8),
             .quant_s = try scratch.allocTensor(&.{ n_blks_q, 1 }, .float32),
-        } else .{};
+            .require_fc = weights.fc_pipelines_prewarmed,
+        } else .{ .require_fc = weights.fc_pipelines_prewarmed };
         if (can_joined_prep and f.o_proj == .hint8) {
             const x_rot = lin_sc_attn.rot_bf16.?;
             _ = try turbonax_qsa.encodeAttnGateMulRot(dev, pcache, enc, .{
@@ -1155,6 +1165,7 @@ pub fn encodeMtpDraftChain(
                     .top_lps = try scratch.allocTensor(&.{1}, .float32),
                     .part_val = host.part_val,
                     .part_idx = host.part_idx,
+                    .require_fc = weights.fc_pipelines_prewarmed,
                 },
             );
             enc.memoryBarrierBuffers();

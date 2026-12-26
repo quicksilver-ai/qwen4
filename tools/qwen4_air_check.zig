@@ -143,10 +143,15 @@ pub fn auditAirIr(
         summary.lines += 1;
 
         if (parseDefinedFnName(line)) |fn_name| {
-            in_fn = true;
             if (std.mem.eql(u8, fn_name, expected_fn_name)) {
+                in_fn = true;
                 summary.found_kernel_entry = true;
+            } else if (std.mem.startsWith(u8, fn_name, "_GLOBAL__sub_I_") and
+                std.mem.indexOf(u8, line, "section \"air.static_init\"") != null)
+            {
+                in_fn = false;
             } else {
+                in_fn = true;
                 summary.outlined_count += 1;
                 if (verbose_errors) {
                     std.debug.print(

@@ -299,6 +299,10 @@ pub const LoadedQwen4Weights = struct {
     /// `[1, 1]` bf16 `ngram_embedding.weight_scale` of an MLX affine PLE table: stock multiplies every
     /// decoded row by it. Null when the pack has none or it is 1.
     ple_scale: ?qs.Tensor = null,
+    /// Set to `true` by `MetalExecutor.open` after `warmModelFixedFcPipelines` succeeds on Metal.
+    /// Request-path dispatchers enforce fail-closed `encode*Fc` (`requireBundleFc` + `bindSpecialized`,
+    /// zero silent fallback) whenever this is `true`.
+    fc_pipelines_prewarmed: bool = false,
     loaded_tensors: u32 = 0,
     resident_bytes: u64 = 0,
 
