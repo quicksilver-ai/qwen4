@@ -60,8 +60,9 @@ const EXPECTED_SHADERS = [_]ShaderSpec{
     .{ .graph_id = "qwen4_qkvi_split_bf16" },
     // Load-time HINT4L G16-U64 -> INT8 unpack (1 graph)
     .{ .graph_id = "qwen4_hint4l_unpack_g16_u64" },
-    // Load-time all-arena 16 KiB GPU page-table prefault (1 graph)
+    // Load-time all-arena 16 KiB GPU page-table prefault & write-touch (2 graphs)
     .{ .graph_id = "qwen4_gpu_prefault_pages_u32" },
+    .{ .graph_id = "qwen4_gpu_write_touch_pages_u32" },
     // Load-time BF16 -> MLX affine Q4-G64 quantizer (1 graph)
     .{ .graph_id = "qwen4_quant_bf16_to_q4_g64" },
     // M=1 affine Q4-G64 MoE decode Stage 1 SwiGLU + Stage 2 sum+shared (2 graphs)
