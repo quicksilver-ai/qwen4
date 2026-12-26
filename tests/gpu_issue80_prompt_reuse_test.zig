@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Prompt reuse between chat turns (#80): the engine keeps the state of the last conversation, and a
+//! next prompt that starts with the same tokens skips them.
+//!
+//! A turn that reuses must give the same tokens as the same prompt with `cold = true`, which never
+//! reuses. Turn 2 never contains the answer of turn 1 unchanged, because a chat template drops the
+//! thinking. So `history_len` marks the part of the prompt that the next turn repeats.
+
+const std = @import("std");
+const qs = @import("quicksilver");
+const qwen4 = @import("qwen4");
+const synth_pack = @import("oq4e_synth_pack.zig");
+
+const testing = std.testing;
+const abi = qwen4.engine_entry;
+const VOCAB = synth_pack.VOCAB;
+const CONTEXT: u32 = 4096;
+const MAX_TOKENS: u32 = 12;
+
+fn noopLog(_: *anyopaque, _: *const qwen4.vtable.LogMsg) callconv(.c) void {}
+fn noopWake(_: *anyopaque) callconv(.c) void {}
+
+const Answer = struct {
+    mu: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    done: bool = false,
+    reason: abi.Reason = .failed,
+    cached: u32 = 0,
+    tokens: [MAX_TOKENS]u32 = @splat(0),
+    len: usize = 0,
+
+    fn onEvent(ctx: *anyopaque, _: u64, ev: *const abi.Event) callconv(.c) abi.Action {
+        const self: *Answer = @ptrCast(@alignCast(ctx));
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        switch (ev.kind) {
+            .prefilled => self.cached = ev.cached,
+            .tokens => for (ev.tokensSlice()) |t| {
+                if (self.len < self.tokens.len) {
+                    self.tokens[self.len] = t;
+                    self.len += 1;
+                }
+            },
+            .finished => {
+                self.done = true;
+                self.reason = ev.reason;
+                self.cond.broadcast(io);
+            },
+            else => {},
+        }
+        return .go;
+    }
+};
+
+const Model = struct {
+    engine: abi.Engine,
+    handle: *anyopaque,
+    next_id: u64 = 1,
+
+    /// Runs one request to its end.
+    fn ask(self: *Model, prompt: []const u32, cache: qwen4.vtable.CacheHint) !Answer {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var answer: Answer = .{};
+        const id = self.next_id;
+        self.next_id += 1;
+        const verdict = self.engine.submit.?(self.handle, id, &.{
+            .prompt = qwen4.vtable.Span(u32).of(prompt),
+            .max_tokens = MAX_TOKENS,
+            .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+            .cache = cache,
+        }, .{ .ctx = @ptrCast(&answer), .event = Answer.onEvent });
+        try testing.expect(verdict.isOk());
+        answer.mu.lockUncancelable(io);
+        while (!answer.done) answer.cond.waitUncancelable(io, &answer.mu);
+        answer.mu.unlock(io);
+        try testing.expectEqual(abi.Reason.length, answer.reason);
+        try testing.expectEqual(@as(usize, MAX_TOKENS), answer.len);
+        return answer;
+    }
+};
+
+const Conversation = struct {
+    turn1: []u32,
+    turn2: []u32,
+    /// Both turns start with the same `history` tokens.
+    history: u32,
+
+    /// Turn 1 is `history` tokens and an opener. Turn 2 is the same history, then another text.
+    fn init(a: std.mem.Allocator, history: u32, new_tokens: u32) !Conversation {
+        const turn1 = try a.alloc(u32, history + 3);
+        const turn2 = try a.alloc(u32, history + new_tokens);
+        for (turn1, 0..) |*t, i| t.* = @intCast((i * 17 + 11) % VOCAB);
+        @memcpy(turn2[0..history], turn1[0..history]);
+        for (turn2[history..], 0..) |*t, i| t.* = @intCast((i * 29 + 400) % VOCAB);
+        std.debug.assert(turn2[history] != turn1[history]);
+        return .{ .turn1 = turn1, .turn2 = turn2, .history = history };
+    }
+};
+
+fn withModel(run: *const fn (std.mem.Allocator, *Model) anyerror!void) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var probe = qs.Context.init(testing.allocator) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    const has_nax = probe.dev.vt.kind == .metal and probe.dev.info.supportsNax();
+    probe.deinit();
+    if (!has_nax) return error.SkipZigTest;
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const config = try synth_pack.write(a, io, tmp.dir);
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+
+    var dummy: u8 = 0;
+    const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy), .log = noopLog, .wake = noopWake };
+    const request: qwen4.vtable.Open = .{
+        .model_dir = qwen4.vtable.Str.of(model_dir),
+        .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+        .config_json = qwen4.vtable.Str.of(config),
+        .context = CONTEXT,
+        .max_concurrent = 1,
+        .memory_budget = 16 * 1024 * 1024 * 1024,
+        .settings_json = .{},
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\"}"),
+        .host = &host,
+    };
+    const engine = abi.loadEngineV2();
+    var info: abi.Info = .{};
+    var verdict: abi.Verdict = .{};
+    const handle = engine.open.?(&request, &info, &verdict) orelse {
+        std.debug.print("open failed: {s}\n", .{verdict.whySlice()});
+        return error.TestUnexpectedResult;
+    };
+    defer engine.close.?(handle);
+    var model: Model = .{ .engine = engine, .handle = handle };
+    try run(a, &model);
+}
+
+test "#80: turn 2 skips the history of turn 1 and answers as if it were cold" {
+    try withModel(struct {
+        fn run(a: std.mem.Allocator, model: *Model) !void {
+            const cases = [_]struct { history: u32, new: u32 }{
+                // Every remainder of the 4-token attention blocks.
+                .{ .history = 600, .new = 40 },
+                .{ .history = 601, .new = 40 },
+                .{ .history = 602, .new = 40 },
+                .{ .history = 603, .new = 40 },
+                // One new token.
+                .{ .history = 33, .new = 1 },
+                // Attention turns sparse above 2051 tokens: in the new part, at the seam, before it.
+                .{ .history = 2030, .new = 40 },
+                .{ .history = 2051, .new = 40 },
+                .{ .history = 2052, .new = 40 },
+                .{ .history = 2500, .new = 40 },
+            };
+            for (cases) |c| {
+                const talk = try Conversation.init(a, c.history, c.new);
+                errdefer std.debug.print("history {d}, new {d}\n", .{ c.history, c.new });
+                _ = try model.ask(talk.turn1, .{ .cold = true, .keep = true, .history_len = c.history });
+                const warm = try model.ask(talk.turn2, .{ .history_len = c.history });
+                const cold = try model.ask(talk.turn2, .{ .cold = true, .keep = false });
+                try testing.expectEqual(@as(u32, 0), cold.cached);
+                try testing.expectEqualSlices(u32, &cold.tokens, &warm.tokens);
+                try testing.expectEqual(c.history, warm.cached);
+            }
+        }
+    }.run);
+}
+
+test "#80: a third turn reuses what the second one added" {
+    try withModel(struct {
+        fn run(a: std.mem.Allocator, model: *Model) !void {
+            const talk = try Conversation.init(a, 500, 200);
+            const turn3 = try std.mem.concat(a, u32, &.{ talk.turn2[0..690], &.{ 7, 8, 9, 10, 11 } });
+            _ = try model.ask(talk.turn1, .{ .cold = true, .history_len = 500 });
+            _ = try model.ask(talk.turn2, .{ .history_len = 690 });
+            const warm = try model.ask(turn3, .{ .history_len = 690 });
+            const cold = try model.ask(turn3, .{ .cold = true, .keep = false });
+            try testing.expectEqualSlices(u32, &cold.tokens, &warm.tokens);
+            try testing.expectEqual(@as(u32, 690), warm.cached);
+        }
+    }.run);
+}
+
+test "#80: nothing is reused when the prompt or the hint does not allow it" {
+    try withModel(struct {
+        fn run(a: std.mem.Allocator, model: *Model) !void {
+            const H = 601;
+            const talk = try Conversation.init(a, H, 40);
+            const edited = try a.dupe(u32, talk.turn2);
+            edited[5] ^= 1;
+            const edited_last = try a.dupe(u32, talk.turn2);
+            edited_last[H - 1] ^= 1;
+            const keep: qwen4.vtable.CacheHint = .{ .cold = true, .keep = true, .history_len = H };
+            const cases = [_]struct { name: []const u8, first: qwen4.vtable.CacheHint, prompt: []const u32, second: qwen4.vtable.CacheHint }{
+                .{ .name = "an early message changed", .first = keep, .prompt = edited, .second = .{ .history_len = H } },
+                .{ .name = "the last kept token changed", .first = keep, .prompt = edited_last, .second = .{ .history_len = H } },
+                .{ .name = "the prompt is only the history", .first = keep, .prompt = talk.turn2[0..H], .second = .{} },
+                .{ .name = "the prompt is shorter", .first = keep, .prompt = talk.turn2[0 .. H - 100], .second = .{} },
+                .{ .name = "turn 2 asks for a cold start", .first = keep, .prompt = talk.turn2, .second = .{ .cold = true, .history_len = H } },
+                .{ .name = "turn 1 was not to be kept", .first = .{ .cold = true, .keep = false, .history_len = H }, .prompt = talk.turn2, .second = .{ .history_len = H } },
+            };
+            for (cases) |c| {
+                errdefer std.debug.print("{s}\n", .{c.name});
+                _ = try model.ask(talk.turn1, c.first);
+                const second = try model.ask(c.prompt, c.second);
+                const cold = try model.ask(c.prompt, .{ .cold = true, .keep = false });
+                try testing.expectEqual(@as(u32, 0), second.cached);
+                try testing.expectEqualSlices(u32, &cold.tokens, &second.tokens);
+            }
+        }
+    }.run);
+}
