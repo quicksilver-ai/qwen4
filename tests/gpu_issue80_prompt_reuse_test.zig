@@ -141,33 +141,59 @@ fn withModel(run: *const fn (std.mem.Allocator, *Model) anyerror!void) !void {
     try run(a, &model);
 }
 
+/// 600 to 603: every remainder of the 4-token attention blocks. Attention turns sparse above 2051
+/// tokens: with 2030 and 2050 that happens in the new part, with 2051 at the seam, then before it.
+const HISTORIES = [_]u32{ 33, 600, 601, 602, 603, 2030, 2050, 2051, 2052, 2500 };
+
+test "#80: the answers of the test pack show a wrong history" {
+    // Without this, equal answers in the other tests would prove nothing.
+    try withModel(struct {
+        fn run(a: std.mem.Allocator, model: *Model) !void {
+            const cold: qwen4.vtable.CacheHint = .{ .cold = true, .keep = false };
+            var hidden: usize = 0;
+            for (HISTORIES) |history| {
+                // Not with 40 new tokens: there the effect of a wrong state has often faded.
+                for ([_]u32{ 1, 3 }) |new| {
+                    const talk = try Conversation.init(a, history, new);
+                    const right = try model.ask(talk.turn2, cold);
+                    // State kept after the opener of turn 1 instead of at `history`.
+                    const late = try model.ask(try std.mem.concat(a, u32, &.{ talk.turn1, talk.turn2[history..] }), cold);
+                    // State of another conversation.
+                    const other = try a.dupe(u32, talk.turn2);
+                    for (other[0..history]) |*t| t.* ^= 1;
+                    const mixed = try model.ask(other, cold);
+                    const late_hidden = std.mem.eql(u32, &right.tokens, &late.tokens);
+                    const mixed_hidden = std.mem.eql(u32, &right.tokens, &mixed.tokens);
+                    if (late_hidden or mixed_hidden) {
+                        std.debug.print("HIDDEN history {d} new {d}: late {} mixed {} tokens {any}\n", .{ history, new, late_hidden, mixed_hidden, right.tokens });
+                        hidden += 1;
+                    }
+                }
+            }
+            try testing.expectEqual(@as(usize, 0), hidden);
+        }
+    }.run);
+}
+
 test "#80: turn 2 skips the history of turn 1 and answers as if it were cold" {
     try withModel(struct {
         fn run(a: std.mem.Allocator, model: *Model) !void {
-            const cases = [_]struct { history: u32, new: u32 }{
-                // Every remainder of the 4-token attention blocks.
-                .{ .history = 600, .new = 40 },
-                .{ .history = 601, .new = 40 },
-                .{ .history = 602, .new = 40 },
-                .{ .history = 603, .new = 40 },
-                // One new token.
-                .{ .history = 33, .new = 1 },
-                // Attention turns sparse above 2051 tokens: in the new part, at the seam, before it.
-                .{ .history = 2030, .new = 40 },
-                .{ .history = 2051, .new = 40 },
-                .{ .history = 2052, .new = 40 },
-                .{ .history = 2500, .new = 40 },
-            };
-            for (cases) |c| {
-                const talk = try Conversation.init(a, c.history, c.new);
-                errdefer std.debug.print("history {d}, new {d}\n", .{ c.history, c.new });
-                _ = try model.ask(talk.turn1, .{ .cold = true, .keep = true, .history_len = c.history });
-                const warm = try model.ask(talk.turn2, .{ .history_len = c.history });
-                const cold = try model.ask(talk.turn2, .{ .cold = true, .keep = false });
-                try testing.expectEqual(@as(u32, 0), cold.cached);
-                try testing.expectEqualSlices(u32, &cold.tokens, &warm.tokens);
-                try testing.expectEqual(c.history, warm.cached);
+            var wrong: usize = 0;
+            for (HISTORIES) |history| {
+                for ([_]u32{ 1, 3, 40 }) |new| {
+                    const talk = try Conversation.init(a, history, new);
+                    _ = try model.ask(talk.turn1, .{ .cold = true, .keep = true, .history_len = history });
+                    const warm = try model.ask(talk.turn2, .{ .history_len = history });
+                    const cold = try model.ask(talk.turn2, .{ .cold = true, .keep = false });
+                    try testing.expectEqual(@as(u32, 0), cold.cached);
+                    const same = std.mem.eql(u32, &cold.tokens, &warm.tokens);
+                    if (!same or warm.cached != history) {
+                        std.debug.print("WRONG history {d} new {d}: cached {d}, same tokens {}\n", .{ history, new, warm.cached, same });
+                        wrong += 1;
+                    }
+                }
             }
+            try testing.expectEqual(@as(usize, 0), wrong);
         }
     }.run);
 }
@@ -176,7 +202,7 @@ test "#80: a third turn reuses what the second one added" {
     try withModel(struct {
         fn run(a: std.mem.Allocator, model: *Model) !void {
             const talk = try Conversation.init(a, 500, 200);
-            const turn3 = try std.mem.concat(a, u32, &.{ talk.turn2[0..690], &.{ 7, 8, 9, 10, 11 } });
+            const turn3 = try std.mem.concat(a, u32, &.{ talk.turn2[0..690], &.{ 7, 8, 9 } });
             _ = try model.ask(talk.turn1, .{ .cold = true, .history_len = 500 });
             _ = try model.ask(talk.turn2, .{ .history_len = 690 });
             const warm = try model.ask(turn3, .{ .history_len = 690 });
