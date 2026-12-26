@@ -558,6 +558,28 @@ pub fn build(b: *std.Build) void {
     const gpu_issue51_compile_step = b.step("gpu-issue51-compile", "Compile-check Issue #51 missing-path GPU coverage tests");
     gpu_issue51_compile_step.dependOn(&b.addInstallArtifact(issue51_coverage_test, .{}).step);
 
+    // Issue #71 + turbonax#119/#130: 64K split QSA select + O(N) persistent qsa_k_pool_{q,s} GPU parity.
+    const qsa_split_pool_parity_test = b.addTest(.{
+        .name = "qwen4-gpu-qsa-split-pool-parity-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_qsa_split_pool_parity_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "turbonax_qsa", .module = turbonax_qsa_mod },
+                .{ .name = "turbonax_quant", .module = turbonax_quant_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_qsa_split_pool_parity = b.addRunArtifact(qsa_split_pool_parity_test);
+    run_qsa_split_pool_parity.setCwd(b.path("."));
+    gpu_step.dependOn(&run_qsa_split_pool_parity.step);
+    b.step("gpu-qsa-split-pool-parity", "Run #119/#130 64K split QSA select + #71 persistent pool_q GPU parity tests").dependOn(&run_qsa_split_pool_parity.step);
+    b.step("gpu-qsa-split-pool-compile", "Compile-check #119/#130/#71 QSA split/pool GPU parity tests").dependOn(&b.addInstallArtifact(qsa_split_pool_parity_test, .{}).step);
+
     // Prefill router option (`prefill_router`: default BF16, override INT8) GPU parity on HINT4L & HINT8.
     const prefill_router_test = b.addTest(.{
         .name = "qwen4-gpu-prefill-router-test",
@@ -586,6 +608,7 @@ pub fn build(b: *std.Build) void {
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_decode_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_gdn_attn_lm_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue51_coverage_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(qsa_split_pool_parity_test, .{}).step);
 
     const gdn_prep_parity_test = b.addTest(.{
         .name = "qwen4-gpu-gdn-prep-parity-test",

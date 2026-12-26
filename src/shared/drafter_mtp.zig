@@ -952,9 +952,14 @@ pub fn encodeMtpDraftChain(
 
             const block_topk: u32 = @max(cfg.qsa.budget / qsa_blk_sz, 1);
             const ids_1 = try scratch.allocTensor(&.{ 1, 1, @intCast(block_topk) }, .int32);
-            _ = try turbonax_qsa.encodeSelectPacked(dev, pcache, enc, .{
+            const split_local_m: ?qs.Tensor = if (turbonax_qsa.shouldUseSplitSelect(.float32, 1, nb_tot, block_topk))
+                try scratch.allocTensor(&.{ 1, 1, @intCast(turbonax_qsa.SELECT_SPLIT_G * turbonax_qsa.SELECT_SPLIT_TOPK) }, .int32)
+            else
+                null;
+            _ = try turbonax_qsa.encodeSelectAuto(dev, pcache, enc, .{
                 .scores = scores_f32,
                 .ids = ids_1,
+                .local_ids = split_local_m,
                 .q_offset = @intCast(total_kv - 1),
                 .ratio = qsa_blk_sz,
                 .policy = .f32_t512_k512_d11,
