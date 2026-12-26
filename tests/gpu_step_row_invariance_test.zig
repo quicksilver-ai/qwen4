@@ -499,6 +499,33 @@ fn runAll(kind: Experts) !void {
             std.debug.print("[step row invariance] {s} {s}, branching M=8: {s}\n", .{ @tagName(kind), v.name, @errorName(err) });
             failed = true;
         }
+
+        // The GDN kernels of a check step spill registers (turbonax#146), so a fault there may be rare.
+        if (v.layers == 1 and !v.ple) for ([_]bool{ true, false }) |is_tree| for (3..tokens.len + 1) |n| {
+            const parents: []const i16 = if (is_tree) &branching else &chain;
+            const t = try qwen4.spec_tree.SpecTree.fromNodes(tokens[0..n], parents[0..n]);
+            var first: [4]u64 = undefined;
+            var changed: [4]usize = @splat(0);
+            for (0..1000) |run| {
+                var s = work.state(&pristine, v.pos, v.ple, true);
+                var tl: qwen4.call_telemetry.CallTelemetry = .{};
+                _ = try fd.executeForwardStepTree(&ctx, &sc, &weights, cfg, .hint8, .tree_verify, tokens[0..n], &t, &s, true, null, nh_opt, &tl);
+                const now = [4]u64{
+                    std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(s.logits_f32.hostSlice(f32).?[0 .. n * VOCAB])),
+                    std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(work.pk[0].hostSlice(f32).?[0 .. n * 16 * 128])),
+                    std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(work.pv[0].hostSlice(f32).?[0 .. n * 32 * 128])),
+                    std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(work.pg[0].hostSlice(f32).?[0 .. n * 32 * 2])),
+                };
+                if (run == 0) first = now;
+                for (now, first, &changed) |a, b, *c| {
+                    if (a != b) c.* += 1;
+                }
+            }
+            std.debug.print("[GDN repeat] {s} {s} {d} rows, 999 repeats changed: logits {d}, pk {d}, pv {d}, pg {d}\n", .{ @tagName(kind), if (is_tree) "tree" else "line", n, changed[0], changed[1], changed[2], changed[3] });
+            for (changed) |c| {
+                if (c > 0) failed = true;
+            }
+        };
     }
     try std.testing.expect(!failed);
 }
@@ -676,7 +703,8 @@ test "sparse attention partials and merge: 200 runs of the same input give the s
             var first: ?[]u8 = null;
             defer if (first) |f| alloc.free(f);
             var changed: usize = 0;
-            for (0..200) |_| {
+            const runs: usize = if (tree_kernel) 5000 else 200;
+            for (0..runs) |_| {
                 var s = try qwen4.routes.gpu_step.StepScope.begin(&ctx, null);
                 errdefer s.abort();
                 if (tree_kernel) {
@@ -725,7 +753,7 @@ test "sparse attention partials and merge: 200 runs of the same input give the s
                     alloc.free(now);
                 } else first = now;
             }
-            std.debug.print("[sparse partials] {s}, {d} rows: {d} of 199 repeats give other bits\n", .{ if (tree_kernel) "encodeDecodePartsTree" else "encodeTreeDecSoloMultiq", rows, changed });
+            std.debug.print("[sparse partials] {s}, {d} rows: {d} of {d} repeats give other bits\n", .{ if (tree_kernel) "encodeDecodePartsTree" else "encodeTreeDecSoloMultiq", rows, changed, runs - 1 });
             if (changed > 0) failed = true;
         }
     }
