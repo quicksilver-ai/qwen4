@@ -68,36 +68,6 @@ pub const ReplacementEntry = struct {
 /// Single-owner replacement table for every optional/derivable GGUF metadata key (#111).
 /// Every fixed-geometry value comes directly from `rdna_plan.SUPPORTED_*` (no second copy of literals).
 pub const GGUF_REPLACEMENTS = struct {
-    pub const embedding_length: ReplacementEntry = .{ .key_suffix = "embedding_length", .source = .tensor_shape, .default_desc = "token_embd.weight dims[0]" };
-    pub const vocab_size: ReplacementEntry = .{ .key_suffix = "tokenizer.ggml.tokens", .source = .tensor_shape, .default_desc = "token_embd.weight dims[1]" };
-    pub const head_count: ReplacementEntry = .{ .key_suffix = "attention.head_count", .source = .rdna_fixed_geometry, .default_desc = "16" };
-    pub const head_count_kv: ReplacementEntry = .{ .key_suffix = "attention.head_count_kv", .source = .rdna_fixed_geometry, .default_desc = "2" };
-    pub const key_length: ReplacementEntry = .{ .key_suffix = "attention.key_length", .source = .rdna_fixed_geometry, .default_desc = "256" };
-    pub const context_length: ReplacementEntry = .{ .key_suffix = "context_length", .source = .published_qwen4_pack, .default_desc = "1048576" };
-    pub const rms_eps: ReplacementEntry = .{ .key_suffix = "attention.layer_norm_rms_epsilon", .source = .rdna_fixed_geometry, .default_desc = "1e-6" };
-    pub const rope_freq_base: ReplacementEntry = .{ .key_suffix = "rope.freq_base", .source = .published_qwen4_pack, .default_desc = "1e7" };
-    pub const rope_dim_count: ReplacementEntry = .{ .key_suffix = "rope.dimension_count", .source = .rdna_fixed_geometry, .default_desc = "64" };
-    pub const full_attention_interval: ReplacementEntry = .{ .key_suffix = "full_attention_interval", .source = .llama_cpp_qwen4exp, .default_desc = "4" };
-    pub const recurrent_layers: ReplacementEntry = .{ .key_suffix = "attention.recurrent_layers", .source = .tensor_shape, .default_desc = "per-layer attn_q vs attn_qkv_gate or full_attention_interval" };
-    pub const nextn_predict_layers: ReplacementEntry = .{ .key_suffix = "nextn_predict_layers", .source = .tensor_shape, .default_desc = "0 (no MTP tensors)" };
-    pub const hc_count: ReplacementEntry = .{ .key_suffix = "hyper_connection.count", .source = .rdna_fixed_geometry, .default_desc = "4" };
-    pub const hc_low_rank: ReplacementEntry = .{ .key_suffix = "hyper_connection.low_rank", .source = .rdna_fixed_geometry, .default_desc = "256" };
-    pub const expert_count: ReplacementEntry = .{ .key_suffix = "expert_count", .source = .rdna_fixed_geometry, .default_desc = "256" };
-    pub const expert_used_count: ReplacementEntry = .{ .key_suffix = "expert_used_count", .source = .rdna_fixed_geometry, .default_desc = "8" };
-    pub const expert_ffn_len: ReplacementEntry = .{ .key_suffix = "expert_feed_forward_length", .source = .rdna_fixed_geometry, .default_desc = "512" };
-    pub const shared_ffn_len: ReplacementEntry = .{ .key_suffix = "expert_shared_feed_forward_length", .source = .rdna_fixed_geometry, .default_desc = "512" };
-    pub const indexer_head_count: ReplacementEntry = .{ .key_suffix = "attention.indexer.head_count", .source = .rdna_fixed_geometry, .default_desc = "4" };
-    pub const indexer_key_len: ReplacementEntry = .{ .key_suffix = "attention.indexer.key_length", .source = .rdna_fixed_geometry, .default_desc = "128" };
-    pub const indexer_top_k: ReplacementEntry = .{ .key_suffix = "attention.indexer.top_k", .source = .rdna_fixed_geometry, .default_desc = "2048" };
-    pub const compress_ratios: ReplacementEntry = .{ .key_suffix = "attention.compress_ratios", .source = .rdna_fixed_geometry, .default_desc = "4" };
-    pub const ple_layers: ReplacementEntry = .{ .key_suffix = "ple.layers", .source = .tensor_shape, .default_desc = "[1]" };
-    pub const ple_conv_kernel: ReplacementEntry = .{ .key_suffix = "ple.conv_kernel", .source = .rdna_fixed_geometry, .default_desc = "4" };
-    pub const ple_ngram_size: ReplacementEntry = .{ .key_suffix = "ple.ngram_size", .source = .rdna_fixed_geometry, .default_desc = "3" };
-    pub const ple_heads_per_ngram: ReplacementEntry = .{ .key_suffix = "ple.heads_per_ngram", .source = .rdna_fixed_geometry, .default_desc = "8" };
-    pub const ple_head_dim: ReplacementEntry = .{ .key_suffix = "embedding_length_per_layer_input", .source = .rdna_fixed_geometry, .default_desc = "128" };
-    pub const ple_eos_token_id: ReplacementEntry = .{ .key_suffix = "ple.eos_token_id", .source = .published_qwen4_pack, .default_desc = "248044" };
-    pub const tok_eos_token_id: ReplacementEntry = .{ .key_suffix = "tokenizer.ggml.eos_token_id", .source = .published_qwen4_pack, .default_desc = "248046" };
-
     // Concrete replacement values sourced directly from `rdna_plan.SUPPORTED_*` (single owner).
     pub const DEFAULT_HEAD_COUNT: u32 = rdna_plan.SUPPORTED_Q_HEADS;
     pub const DEFAULT_HEAD_COUNT_KV: u32 = rdna_plan.SUPPORTED_KV_HEADS;
@@ -124,6 +94,36 @@ pub const GGUF_REPLACEMENTS = struct {
     pub const DEFAULT_PLE_HEAD_DIM: u32 = rdna_plan.SUPPORTED_PLE_HEAD_DIM;
     pub const DEFAULT_PLE_EOS_TOKEN_ID: u32 = 248_044;
     pub const DEFAULT_TOK_EOS_TOKEN_ID: u32 = 248_046;
+
+    pub const embedding_length: ReplacementEntry = .{ .key_suffix = "embedding_length", .source = .tensor_shape, .default_desc = "token_embd.weight dims[0]" };
+    pub const vocab_size: ReplacementEntry = .{ .key_suffix = "tokenizer.ggml.tokens", .source = .tensor_shape, .default_desc = "token_embd.weight dims[1]" };
+    pub const head_count: ReplacementEntry = .{ .key_suffix = "attention.head_count", .source = .rdna_fixed_geometry, .default_desc = std.fmt.comptimePrint("{d}", .{DEFAULT_HEAD_COUNT}) };
+    pub const head_count_kv: ReplacementEntry = .{ .key_suffix = "attention.head_count_kv", .source = .rdna_fixed_geometry, .default_desc = std.fmt.comptimePrint("{d}", .{DEFAULT_HEAD_COUNT_KV}) };
+    pub const key_length: ReplacementEntry = .{ .key_suffix = "attention.key_length", .source = .rdna_fixed_geometry, .default_desc = std.fmt.comptimePrint("{d}", .{DEFAULT_KEY_LENGTH}) };
+    pub const context_length: ReplacementEntry = .{ .key_suffix = "context_length", .source = .published_qwen4_pack, .default_desc = std.fmt.comptimePrint("{d}", .{DEFAULT_CONTEXT_LENGTH}) };
+    pub const rms_eps: ReplacementEntry = .{ .key_suffix = "attention.layer_norm_rms_epsilon", .source = .rdna_fixed_geometry, .default_desc = std.fmt.comptimePrint("{e}", .{DEFAULT_RMS_EPS}) };
+    pub const rope_freq_base: ReplacementEntry = .{ .key_suffix = "rope.freq_base", .source = .published_qwen4_pack, .default_desc = std.fmt.comptimePrint("{d}", .{@as(u32, @intFromFloat(DEFAULT_ROPE_FREQ_BASE))}) };
+    pub const rope_dim_count: ReplacementEntry = .{ .key_suffix = "rope.dimension_count", .source = .rdna_fixed_geometry, .default_desc = std.fmt.comptimePrint("{d}", .{DEFAULT_ROPE_DIM_COUNT}) };
+    pub const full_attention_interval: ReplacementEntry = .{ .key_suffix = "full_attention_interval", .source = .llama_cpp_qwen4exp, .default_desc = std.fmt.comptimePrint("{d}", .{DEFAULT_FULL_ATTN_INTERVAL}) };
+    pub const recurrent_layers: ReplacementEntry = .{ .key_suffix = "attention.recurrent_layers", .source = .tensor_shape, .default_desc = "per-layer attn_q vs attn_qkv_gate or full_attention_interval" };
+    pub const nextn_predict_layers: ReplacementEntry = .{ .key_suffix = "nextn_predict_layers", .source = .tensor_shape, .default_desc = "0 (no MTP tensors)" };
+    pub const hc_count: ReplacementEntry = .{ .key_suffix = "hyper_connection.count", .source = .rdna_fixed_geometry, .default_desc = std.fmt.comptimePrint("{d}", .{DEFAULT_HC_COUNT}) };
+    pub const hc_low_rank: ReplacementEntry = .{ .key_suffix = "hyper_connection.low_rank", .source = .rdna_fixed_geometry, .default_desc = std.fmt.comptimePrint("{d}", .{DEFAULT_HC_LOW_RANK}) };
+    pub const expert_count: ReplacementEntry = .{ .key_suffix = "expert_count", .source = .rdna_fixed_geometry, .default_desc = std.fmt.comptimePrint("{d}", .{DEFAULT_EXPERT_COUNT}) };
+    pub const expert_used_count: ReplacementEntry = .{ .key_suffix = "expert_used_count", .source = .rdna_fixed_geometry, .default_desc = std.fmt.comptimePrint("{d}", .{DEFAULT_EXPERT_USED_COUNT}) };
+    pub const expert_ffn_len: ReplacementEntry = .{ .key_suffix = "expert_feed_forward_length", .source = .rdna_fixed_geometry, .default_desc = std.fmt.comptimePrint("{d}", .{DEFAULT_EXPERT_FFN_LEN}) };
+    pub const shared_ffn_len: ReplacementEntry = .{ .key_suffix = "expert_shared_feed_forward_length", .source = .rdna_fixed_geometry, .default_desc = std.fmt.comptimePrint("{d}", .{DEFAULT_SHARED_FFN_LEN}) };
+    pub const indexer_head_count: ReplacementEntry = .{ .key_suffix = "attention.indexer.head_count", .source = .rdna_fixed_geometry, .default_desc = std.fmt.comptimePrint("{d}", .{DEFAULT_INDEXER_HEAD_COUNT}) };
+    pub const indexer_key_len: ReplacementEntry = .{ .key_suffix = "attention.indexer.key_length", .source = .rdna_fixed_geometry, .default_desc = std.fmt.comptimePrint("{d}", .{DEFAULT_INDEXER_KEY_LEN}) };
+    pub const indexer_top_k: ReplacementEntry = .{ .key_suffix = "attention.indexer.top_k", .source = .rdna_fixed_geometry, .default_desc = std.fmt.comptimePrint("{d}", .{DEFAULT_INDEXER_TOP_K}) };
+    pub const compress_ratios: ReplacementEntry = .{ .key_suffix = "attention.compress_ratios", .source = .rdna_fixed_geometry, .default_desc = std.fmt.comptimePrint("{d}", .{DEFAULT_COMPRESS_RATIO}) };
+    pub const ple_layers: ReplacementEntry = .{ .key_suffix = "ple.layers", .source = .tensor_shape, .default_desc = std.fmt.comptimePrint("[{d}]", .{DEFAULT_PLE_LAYER}) };
+    pub const ple_conv_kernel: ReplacementEntry = .{ .key_suffix = "ple.conv_kernel", .source = .rdna_fixed_geometry, .default_desc = std.fmt.comptimePrint("{d}", .{DEFAULT_PLE_CONV_KERNEL}) };
+    pub const ple_ngram_size: ReplacementEntry = .{ .key_suffix = "ple.ngram_size", .source = .rdna_fixed_geometry, .default_desc = std.fmt.comptimePrint("{d}", .{DEFAULT_PLE_NGRAM_SIZE}) };
+    pub const ple_heads_per_ngram: ReplacementEntry = .{ .key_suffix = "ple.heads_per_ngram", .source = .rdna_fixed_geometry, .default_desc = std.fmt.comptimePrint("{d}", .{DEFAULT_PLE_HEADS_PER_NGRAM}) };
+    pub const ple_head_dim: ReplacementEntry = .{ .key_suffix = "embedding_length_per_layer_input", .source = .rdna_fixed_geometry, .default_desc = std.fmt.comptimePrint("{d}", .{DEFAULT_PLE_HEAD_DIM}) };
+    pub const ple_eos_token_id: ReplacementEntry = .{ .key_suffix = "ple.eos_token_id", .source = .published_qwen4_pack, .default_desc = std.fmt.comptimePrint("{d}", .{DEFAULT_PLE_EOS_TOKEN_ID}) };
+    pub const tok_eos_token_id: ReplacementEntry = .{ .key_suffix = "tokenizer.ggml.eos_token_id", .source = .published_qwen4_pack, .default_desc = std.fmt.comptimePrint("{d}", .{DEFAULT_TOK_EOS_TOKEN_ID}) };
 };
 
 /// `llama.cpp@3a4d30417d94` `src/llama-vocab.cpp:3280-3306` `special_eog_ids` literal set.
@@ -770,13 +770,36 @@ fn loadFromGgufPack(
         diag.setRefusalFmt("{s}: qwen4exp.nextn_predict_layers ({d}) >= block_count ({d})", .{ primary_shard, nextn, block_count });
         return error.IndexOutOfBounds;
     }
-    if (idx.tensors.count() > 0 and (nextn > 0) != idx.has_mtp_tensors) {
-        diag.setRefusalFmt("{s}: qwen4exp.nextn_predict_layers ({d}) contradicts MTP tensor presence (has_mtp_tensors={})", .{
-            primary_shard, nextn, idx.has_mtp_tensors,
-        });
-        return error.ContradictsTensorShape;
-    }
     const trunk_layers: u32 = block_count - nextn;
+    // Match llama.cpp (`llama-model.cpp` nextn_flags):
+    // - `nextn == 0` with `.nextn.` tensors present -> refuse (would run MTP block as a trunk layer).
+    // - `nextn > 0` without `.nextn.` tensors -> valid trunk-only pack (MTP stripped out) UNLESS
+    //   any tensor named `blk.{i}.*` exists with `i >= trunk_layers` (which would silently drop a real layer).
+    if (idx.tensors.count() > 0) {
+        if (nextn == 0 and idx.has_mtp_tensors) {
+            diag.setRefusalFmt("{s}: qwen4exp.nextn_predict_layers (0) contradicts MTP tensors present in shard", .{primary_shard});
+            return error.ContradictsTensorShape;
+        }
+        if (nextn > 0 and !idx.has_mtp_tensors) {
+            var it = idx.tensors.keyIterator();
+            while (it.next()) |name_ptr| {
+                const name = name_ptr.*;
+                if (std.mem.startsWith(u8, name, "blk.")) {
+                    const rest = name["blk.".len..];
+                    if (std.mem.indexOfScalar(u8, rest, '.')) |dot| {
+                        if (std.fmt.parseInt(u32, rest[0..dot], 10)) |layer_idx| {
+                            if (layer_idx >= trunk_layers) {
+                                diag.setRefusalFmt("{s}: qwen4exp.nextn_predict_layers ({d}) drops real layer tensor '{s}' (trunk_layers={d})", .{
+                                    primary_shard, nextn, name, trunk_layers,
+                                });
+                                return error.ContradictsTensorShape;
+                            }
+                        } else |_| {}
+                    }
+                }
+            }
+        }
+    }
 
     // 5. `embedding_length` & `vocab_size`: derive from `token_embd.weight` / `output.weight`; refuse if neither exists or contradicts.
     const emb_t = idx.get("token_embd.weight");
@@ -1203,9 +1226,9 @@ fn loadFromGgufPack(
             return error.MissingRequiredMetadata;
         }
 
-        if (ple_ngram_size != 3 or ple_heads_per_ngram != 8) {
-            diag.setRefusalFmt("{s}: unsupported Engram PLE geometry ngram_size={d}, heads_per_ngram={d} (expected 3, 8)", .{
-                primary_shard, ple_ngram_size, ple_heads_per_ngram,
+        if (ple_ngram_size != rdna_plan.SUPPORTED_PLE_NGRAM_SIZE or ple_heads_per_ngram != rdna_plan.SUPPORTED_PLE_HEADS_PER_NGRAM) {
+            diag.setRefusalFmt("{s}: unsupported Engram PLE geometry ngram_size={d}, heads_per_ngram={d} (expected {d}, {d})", .{
+                primary_shard, ple_ngram_size, ple_heads_per_ngram, rdna_plan.SUPPORTED_PLE_NGRAM_SIZE, rdna_plan.SUPPORTED_PLE_HEADS_PER_NGRAM,
             });
             return error.MetadataOutOfRange;
         }
@@ -1637,7 +1660,7 @@ test "pack_config (#111): float-to-int boundary overflow guards (B3), nextn vs M
     try std.testing.expectEqual(@as(?f32, -0x1p31), exactCastF32(.{ .int32 = std.math.minInt(i32) }));
     try std.testing.expectEqual(@as(?f32, -0x1p63), exactCastF32(.{ .int64 = std.math.minInt(i64) }));
 
-    // B4 direction 1: nextn_predict_layers = 1 with NO .nextn. tensors -> ContradictsTensorShape.
+    // R1 direction 1: block_count=4, nextn=1, NO .nextn. tensors, WITH real blk.3.* tensor -> ContradictsTensorShape.
     {
         var b: TestGgufBuilder = .{ .allocator = a };
         defer b.deinit();
@@ -1645,15 +1668,34 @@ test "pack_config (#111): float-to-int boundary overflow guards (B3), nextn vs M
         try b.putU32("qwen4exp.block_count", 4);
         try b.putU32("qwen4exp.nextn_predict_layers", 1);
         try b.addTensor("token_embd.weight", &.{ 2048, 4 }, 2);
+        try b.addTensor("blk.3.attn_q.weight", &.{ 2048, 8192 }, 2);
         const bytes = try b.finish(a);
         defer a.free(bytes);
         try writeSparseGguf(tmp.dir, "model.gguf", bytes);
         var d: PackConfigDiag = .{ .emit_logs = false };
         try std.testing.expectError(error.ContradictsTensorShape, loadPackConfig(a, dir_path, "", &d));
-        try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "nextn_predict_layers") != null);
+        try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "blk.3.attn_q.weight") != null);
     }
 
-    // B4 direction 2: nextn_predict_layers = 0 WITH a .nextn. tensor -> ContradictsTensorShape.
+    // R1 trunk-only pack (red on 5b5b6c03): block_count=4, nextn=1, NO blk.3.* and NO .nextn. -> loads 3 trunk layers cleanly.
+    {
+        var b: TestGgufBuilder = .{ .allocator = a };
+        defer b.deinit();
+        try b.putStr("general.architecture", "qwen4exp");
+        try b.putU32("qwen4exp.block_count", 4);
+        try b.putU32("qwen4exp.nextn_predict_layers", 1);
+        try b.addTensor("token_embd.weight", &.{ 2048, 4 }, 2);
+        try b.addTensor("blk.0.attn_qkv_gate.weight", &.{ 2048, 12288 }, 2);
+        const bytes = try b.finish(a);
+        defer a.free(bytes);
+        try writeSparseGguf(tmp.dir, "model.gguf", bytes);
+        var d: PackConfigDiag = .{ .emit_logs = false };
+        var loaded = try loadPackConfig(a, dir_path, "", &d);
+        defer loaded.deinit(a);
+        try std.testing.expectEqual(@as(u32, 3), loaded.cfg.num_hidden_layers);
+    }
+
+    // R1 direction 2: nextn_predict_layers = 0 WITH a .nextn. tensor -> ContradictsTensorShape.
     {
         var b: TestGgufBuilder = .{ .allocator = a };
         defer b.deinit();

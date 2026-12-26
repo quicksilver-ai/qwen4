@@ -313,4 +313,21 @@ test "engine: openFromDir loads generation_config.json EOS stop id while keeping
     try testing.expectEqual(@as(u32, 248044), eng.ple_ngram.?.eos);
     try testing.expect(!eng.isTokenSuppressed(10));
     try testing.expect(eng.isTokenSuppressed(eng.cfg.vocab_size));
+
+    // #111 review (g): openFromDir clamps requested context_window to max_position_embeddings.
+    const cfg_short =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":8192,"eos_token_id":248044},
+        \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_short });
+    var eng_clamped = try Engine.openFromDir(testing.allocator, .{
+        .model_dir = dir_path,
+        .options_json = "",
+        .context_window = 65536,
+        .max_concurrent = 1,
+        .memory_budget_bytes = 0,
+    });
+    defer eng_clamped.close();
+    try testing.expectEqual(@as(u32, 8192), eng_clamped.context_window);
 }
