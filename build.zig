@@ -613,6 +613,11 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
                 .{ .name = "turbonax_quant", .module = turbonax_quant_mod },
+                .{ .name = "turbonax_gdn", .module = turbonax_gdn_mod },
+                .{ .name = "turbonax_hc", .module = turbonax_hc_mod },
+                .{ .name = "turbonax_qsa", .module = turbonax_qsa_mod },
+                .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
+                .{ .name = "qwen4_model", .module = qwen4_model_mod },
                 .{ .name = "qwen4", .module = qwen4_mod },
             },
         }),
@@ -620,6 +625,7 @@ pub fn build(b: *std.Build) void {
     });
     const run_issue1_chunk = b.addRunArtifact(issue1_chunk_test);
     run_issue1_chunk.setCwd(b.path("."));
+    gpu_step.dependOn(&run_issue1_chunk.step);
     const gpu_issue1_parity_step = b.step("gpu-issue1-parity", "Run Issue #1 chunk-size invariance GPU parity test");
     gpu_issue1_parity_step.dependOn(&run_issue1_chunk.step);
     const gpu_issue1_compile_step = b.step("gpu-issue1-compile", "Compile-check Issue #1 chunk-size invariance GPU test");
