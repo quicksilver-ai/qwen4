@@ -57,7 +57,7 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .name = "draft_model",
         .kind = .path,
         .default_json = "\"\"",
-        .applies_to = &.{"hint8"},
+        .applies_to = &.{ "hint8", "rdna_gguf" },
         .help = "Optional DFlash2 draft model directory (relative to model_dir; empty disables).",
     },
     .{

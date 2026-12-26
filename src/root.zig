@@ -23,6 +23,7 @@ pub const drafter_mtp = @import("shared/drafter_mtp.zig");
 pub const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
 pub const ple_storage = @import("shared/ple_storage.zig");
 pub const pack_fs = @import("shared/pack_fs.zig");
+pub const pack_config = @import("shared/pack_config.zig");
 pub const gpu_device = @import("shared/gpu_device.zig");
 pub const checkpoint_loader = @import("shared/checkpoint_loader.zig");
 pub const metal_weights = @import("shared/metal_weights.zig");
@@ -33,6 +34,7 @@ pub const qwen4_math_ref = @import("shared/qwen4_math_ref.zig");
 pub const gguf_weights = @import("shared/gguf_weights.zig");
 pub const metal_executor = @import("metal_executor.zig");
 pub const turn_state = @import("turn_state.zig");
+pub const rdna_dflash2 = @import("rdna_dflash2.zig");
 pub const rdna_executor = @import("rdna_executor.zig");
 pub const rdna_contracts = @import("rdna_contracts.zig");
 pub const served_capture = @import("shared/served_capture.zig");
@@ -64,6 +66,7 @@ test {
     _ = drafter_mtp;
     _ = drafter_dflash2;
     _ = ple_storage;
+    _ = pack_config;
     _ = checkpoint_loader;
     _ = metal_weights;
     _ = model_weights;
@@ -72,6 +75,7 @@ test {
     _ = qwen4_math_ref;
     _ = gguf_weights;
     _ = metal_executor;
+    _ = rdna_dflash2;
     _ = rdna_executor;
     _ = rdna_contracts;
 }
