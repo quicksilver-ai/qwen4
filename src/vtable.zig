@@ -1157,6 +1157,7 @@ pub fn verifyLinearSlice(
     if (out_rows.len < total) return Verdict.refuse(.failed, "out_rows buffer too small");
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.verifyLinearChain(slot, root_token, draft_tokens.slice(), ple_ptr, &h.engine.telemetry) catch |err| {
+        if (err == error.VerifyUnsupported) return Verdict.named(.unsupported, @errorName(err));
         std.log.err("qwen4 metal verifyLinearSlice failed: {s}", .{@errorName(err)});
         h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
@@ -1218,6 +1219,44 @@ pub fn activeDrafterKind(model: *anyopaque) ?@import("shared/spec_decode.zig").D
     const h: *Handle = @ptrCast(@alignCast(model));
     const gpu = if (h.gpu) |*g| g else return null;
     return gpu.activeDrafterKind();
+}
+
+/// Returns the startup-measured (or env-pinned) `quickdraft.RoundLadder` for MTP,
+/// calibrating once on an idle slot at engine startup if not yet cached.
+pub fn ensureMtpRoundLadder(model: *anyopaque, slot: u32) ?@import("shared/spec_decode.zig").quickdraft.RoundLadder {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const gpu = if (h.gpu) |*g| g else return null;
+    const ple_nh: ?*const @import("shared/ple_hash.zig").NgramHash = if (h.engine.ple_ngram) |*nh| nh else null;
+    return gpu.ensureMtpRoundLadder(slot, ple_nh);
+}
+
+/// Returns the startup-cached `quickdraft.RoundLadder` without calibrating on the request path.
+pub fn getMtpRoundLadder(model: *anyopaque) ?@import("shared/spec_decode.zig").quickdraft.RoundLadder {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const gpu = if (h.gpu) |*g| g else return null;
+    return gpu.getMtpRoundLadder();
+}
+
+/// Returns `false` when an oQ4e prompt is already past `PROVED_OQ4E_VERIFY_MAX_KEYS` (so no
+/// verify step can ever run on this request and observe/drafting should be skipped completely).
+pub fn oq4eCanDraftPrompt(model: *anyopaque, prompt_len: u32) bool {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const gpu = if (h.gpu) |*g| g else return true;
+    return gpu.oq4eCanDraftPrompt(prompt_len);
+}
+
+/// Returns `false` once `slot`'s `kv_pos` crosses `PROVED_OQ4E_VERIFY_MAX_KEYS` mid-generation.
+pub fn oq4eCanVerifySlot(model: *anyopaque, slot: u32) bool {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const gpu = if (h.gpu) |*g| g else return true;
+    return gpu.oq4eCanVerifySlot(slot);
+}
+
+/// Enables/disables per-slot MTP trunk observation (`encodeObserveTrunk`).
+pub fn setSlotMtpObserveEnabled(model: *anyopaque, slot: u32, enabled: bool) void {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const gpu = if (h.gpu) |*g| g else return;
+    gpu.setSlotMtpObserveEnabled(slot, enabled);
 }
 
 /// Returns `quickdraft.DFlash2Config` when DFlash2 is the active drafter on `model`.
@@ -1292,6 +1331,7 @@ pub fn verifySpeculativeTree(
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.verifySpeculativeTree(slot, tree, out_verify_argmax, ple_ptr, &h.engine.telemetry) catch |err| {
+        if (err == error.VerifyUnsupported) return Verdict.named(.unsupported, @errorName(err));
         std.log.err("qwen4 metal verifySpeculativeTree failed: {s}", .{@errorName(err)});
         h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
@@ -1316,6 +1356,7 @@ pub fn verifySpeculativeTreeLogits(
     if (out_verify_logits.len < tree.len) return Verdict.refuse(.failed, "out_verify_logits buffer too small");
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.verifySpeculativeTreeLogits(slot, tree, out_verify_logits[0..tree.len], ple_ptr, &h.engine.telemetry) catch |err| {
+        if (err == error.VerifyUnsupported) return Verdict.named(.unsupported, @errorName(err));
         std.log.err("qwen4 metal verifySpeculativeTreeLogits failed: {s}", .{@errorName(err)});
         h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
@@ -1346,6 +1387,7 @@ pub fn verifySpeculativeTreeTopK(
     if (out_vals.len < need or out_ids.len < need) return Verdict.refuse(.failed, "out_verify_topk buffer too small");
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.verifySpeculativeTreeTopK(slot, tree, k_req, out_vals[0..need], out_ids[0..need], ple_ptr, &h.engine.telemetry) catch |err| {
+        if (err == error.VerifyUnsupported) return Verdict.named(.unsupported, @errorName(err));
         std.log.err("qwen4 metal verifySpeculativeTreeTopK failed: {s}", .{@errorName(err)});
         h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
