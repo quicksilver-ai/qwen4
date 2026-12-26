@@ -55,7 +55,7 @@ pub const PLE_CONV_HISTORY: u32 = rdna_plan.PLE_CONV_HISTORY;
 pub const PLE_CONV_MAX_B: u32 = 8; // `qs_fusion_ple_conv_add_f32` hard contract `1 <= B <= 8`
 pub const MOE_EXPERTS: u32 = rdna_plan.SUPPORTED_MOE_EXPERTS;
 pub const MOE_TOPK: u32 = rdna_plan.SUPPORTED_MOE_TOPK;
-pub const EINFO_BYTES: u64 = 65_536;
+pub const EINFO_BYTES: u64 = rdna_plan.EINFO_BYTES;
 /// Exact `einfo` sub-region offsets read by `pf_gemm_moe_{gu,dn}_*_c512` (`E3`).
 pub const EINFO_TILE_COUNTS_OFF: u64 = 0x800; // `tile_counts[0]` at +0x800, `tile_counts[1]` at +0x804
 pub const EINFO_TILES_16_OFF: u64 = 0x1000;

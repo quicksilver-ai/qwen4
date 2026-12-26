@@ -18,6 +18,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const fusion = @import("quickgroup_fusion");
+const rdna_plan = @import("routes/rdna/plan.zig");
 
 const op_contract = qs.op_contract;
 const DTypeSet = op_contract.DTypeSet;
@@ -65,9 +66,9 @@ const Q6_K_BYTES: u64 = 210;
 const MOE_EXPERTS: u64 = 256;
 const MOE_TOPK: u64 = 8;
 const MOE_INTER: u64 = 512;
-const MAX_DECODE_BATCH: u64 = 8;
-const MAX_PREFILL_CHUNK: u64 = 512;
-const EINFO_BYTES: u64 = 28 * 1024;
+const MAX_DECODE_BATCH: u64 = rdna_plan.MAX_DECODE_BATCH;
+const MAX_PREFILL_CHUNK: u64 = rdna_plan.MAX_PREFILL_CHUNK;
+const EINFO_BYTES: u64 = rdna_plan.EINFO_BYTES;
 const GDN_V_HEADS: u64 = 32;
 const GDN_HEAD_DIM: u64 = 128;
 const GDN_STATE_BYTES: u64 = GDN_V_HEADS * GDN_HEAD_DIM * GDN_HEAD_DIM * 4; // 2 MiB
@@ -300,8 +301,10 @@ fn sliceFacts(arena_id: usize, off: u64, exact_bytes: u64) op_contract.Error!op_
     };
 }
 
-/// Validates arena writeability, byte alignment, checked `[off, off + needed_bytes) <= cap`,
-/// and builds exact `ArgFacts` for `op_contract.validate`.
+/// Validates arena writeability, byte alignment (via `op_contract.isByteOffsetAligned`),
+/// checked `[off, off + needed_bytes) <= cap`, and builds exact `ArgFacts` for `op_contract.validate`.
+/// Note: 2 B alignment on quantized weight blocks relies on KFD's default
+/// `SH_MEM_CONFIG.ALIGNMENT_MODE = SH_MEM_ALIGNMENT_MODE_UNALIGNED` on GFX11/GFX12.
 fn checkedBufFacts(
     arenas: ArenaBounds,
     s: BoundSlot,
@@ -310,17 +313,26 @@ fn checkedBufFacts(
     writable: bool,
 ) op_contract.Error!op_contract.ArgFacts {
     if (writable and s.kind == .weights) return error.InvalidShape;
-    if (align_bytes == 0 or (align_bytes & (align_bytes - 1)) != 0) return error.InvalidShape;
-    if ((s.off & (align_bytes - 1)) != 0) return error.InvalidShape;
+    const align_usize = std.math.cast(usize, align_bytes) orelse return error.InvalidShape;
+    if (align_usize == 0 or (align_usize & (align_usize - 1)) != 0) return error.InvalidShape;
     const end = try op_contract.checkedAddU64(s.off, needed_bytes);
     if (end > arenas.cap(s.kind)) return error.InvalidShape;
-    return sliceFacts(arenas.id(s.kind), s.off, needed_bytes);
+    const facts = try sliceFacts(arenas.id(s.kind), s.off, needed_bytes);
+    if (!op_contract.isByteOffsetAligned(facts, align_usize)) return error.InvalidShape;
+    return facts;
 }
 
-fn rangesOverlap(a_kind: BufKind, a_off: u64, a_len: u64, b_kind: BufKind, b_off: u64, b_len: u64) bool {
+fn rangesOverlap(
+    a_kind: BufKind,
+    a_off: u64,
+    a_len: u64,
+    b_kind: BufKind,
+    b_off: u64,
+    b_len: u64,
+) op_contract.Error!bool {
+    const a_end = try op_contract.checkedAddU64(a_off, a_len);
+    const b_end = try op_contract.checkedAddU64(b_off, b_len);
     if (a_kind != b_kind or a_len == 0 or b_len == 0) return false;
-    const a_end = a_off + a_len;
-    const b_end = b_off + b_len;
     return a_off < b_end and b_off < a_end;
 }
 
@@ -1012,6 +1024,7 @@ fn validateGdnCommon(
     slots: *const [MAX_SLOTS]BoundSlot,
     rows: u32,
     extra_state_slots: usize,
+    distinct_active_slots: usize,
 ) op_contract.Error!ValidatedDispatch {
     const bmix = try readBufSlot(slots, 0);
     const bqkv = try readBufSlot(slots, 1);
@@ -1031,22 +1044,26 @@ fn validateGdnCommon(
 
     // Check every extra state/checkpoint buffer slot (slots 8..8+extra_state_slots) for
     // writeability, alignment, full 2 MiB extent, and zero partial overlap.
+    // For active CB rows (`i < distinct_active_slots`), require strictly distinct non-overlapping
+    // state slots so two active workgroups never race on the same 2 MiB state in place.
     for (0..extra_state_slots) |i| {
         const es = try readBufSlot(slots, 8 + i);
         _ = try checkedBufFacts(arenas, es, GDN_STATE_BYTES, 4, true);
         // Must not overlap scratch inputs/outputs.
-        if (rangesOverlap(es.kind, es.off, GDN_STATE_BYTES, bqkv.kind, bqkv.off, qkv_b)) return error.InvalidShape;
-        if (rangesOverlap(es.kind, es.off, GDN_STATE_BYTES, bz.kind, bz.off, z_b)) return error.InvalidShape;
-        if (rangesOverlap(es.kind, es.off, GDN_STATE_BYTES, bba.kind, bba.off, ba_b)) return error.InvalidShape;
-        // Against base state: either exact same base (in-place) or completely disjoint.
-        if (rangesOverlap(es.kind, es.off, GDN_STATE_BYTES, bst.kind, bst.off, GDN_STATE_BYTES) and es.off != bst.off) {
+        if (try rangesOverlap(es.kind, es.off, GDN_STATE_BYTES, bqkv.kind, bqkv.off, qkv_b)) return error.InvalidShape;
+        if (try rangesOverlap(es.kind, es.off, GDN_STATE_BYTES, bz.kind, bz.off, z_b)) return error.InvalidShape;
+        if (try rangesOverlap(es.kind, es.off, GDN_STATE_BYTES, bba.kind, bba.off, ba_b)) return error.InvalidShape;
+        // Against base state: either exact same base (in-place / slot 0 alias) or completely disjoint.
+        if (try rangesOverlap(es.kind, es.off, GDN_STATE_BYTES, bst.kind, bst.off, GDN_STATE_BYTES) and es.off != bst.off) {
             return error.InvalidShape;
         }
-        // Against earlier extra slots: either exact same base (CB padding) or completely disjoint.
+        // Against earlier extra slots: active rows (`i < distinct_active_slots`) MUST be strictly
+        // disjoint (even identical bases fail closed); inactive padding rows (`i >= distinct_active_slots`)
+        // may repeat an earlier base or be disjoint, never partially overlap.
         for (0..i) |j| {
             const prev = try readBufSlot(slots, 8 + j);
-            if (rangesOverlap(es.kind, es.off, GDN_STATE_BYTES, prev.kind, prev.off, GDN_STATE_BYTES) and es.off != prev.off) {
-                return error.InvalidShape;
+            if (try rangesOverlap(es.kind, es.off, GDN_STATE_BYTES, prev.kind, prev.off, GDN_STATE_BYTES)) {
+                if (i < distinct_active_slots or es.off != prev.off) return error.InvalidShape;
             }
         }
     }
@@ -1071,12 +1088,12 @@ fn validatePfGdnScan(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot) op
     try requireArity(slots, 9);
     const c = try readValSlot(u32, slots, 8);
     if (c == 0 or c > MAX_PREFILL_CHUNK) return error.InvalidShape;
-    return validateGdnCommon(&PF_GDN_SCAN_CONTRACT, arenas, slots, c, 0);
+    return validateGdnCommon(&PF_GDN_SCAN_CONTRACT, arenas, slots, c, 0, 0);
 }
 
 fn validateDelta128B8Fast(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot) op_contract.Error!ValidatedDispatch {
     try requireArity(slots, 16);
-    return validateGdnCommon(&DELTA128_B8_FAST_CONTRACT, arenas, slots, @intCast(MAX_DECODE_BATCH), 8);
+    return validateGdnCommon(&DELTA128_B8_FAST_CONTRACT, arenas, slots, @intCast(MAX_DECODE_BATCH), 8, 0);
 }
 
 fn validateDelta128Cb(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot, grid_x: u32) op_contract.Error!ValidatedDispatch {
@@ -1084,7 +1101,7 @@ fn validateDelta128Cb(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot, g
     if (grid_x == 0 or (grid_x % 256) != 0) return error.InvalidShape;
     const sub_b = grid_x / 256;
     if (sub_b == 0 or sub_b > 4) return error.InvalidShape;
-    return validateGdnCommon(&DELTA128_CB_CONTRACT, arenas, slots, sub_b, 4);
+    return validateGdnCommon(&DELTA128_CB_CONTRACT, arenas, slots, sub_b, 4, sub_b);
 }
 
 // ── 6. QSA Sparse Attention Contracts (5 kernels) ────────────────────────────
@@ -2480,9 +2497,28 @@ test "rdna_contracts: rule 8 - slot arity, kind mismatch, interleaved indexer +2
         // Partial overlap on slot 9 fails closed.
         slots[9] = BoundSlot.buffer(.state, 4096);
         try std.testing.expectError(error.InvalidShape, validateDispatch("k_delta128_cb", testArenas(65536, 4 * GDN_STATE_BYTES, 8 << 20), &slots, 512, 32));
+        // Duplicate state base across two ACTIVE rows (`sub_b = 2`: slots 8 and 9 share base 0) fails closed.
+        slots[9] = BoundSlot.buffer(.state, 0);
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_delta128_cb", testArenas(65536, 4 * GDN_STATE_BYTES, 8 << 20), &slots, 512, 32));
+        // Duplicate state base on active row 2 (`sub_b = 3`: slot 10 repeats slot 8) fails closed.
+        slots[9] = BoundSlot.buffer(.state, GDN_STATE_BYTES);
+        slots[10] = BoundSlot.buffer(.state, 0);
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_delta128_cb", testArenas(65536, 4 * GDN_STATE_BYTES, 8 << 20), &slots, 768, 32));
+        // Duplicate state base ONLY on inactive padding rows (`sub_b = 1`: slots 9..11 repeat slot 8) succeeds.
+        slots[9] = BoundSlot.buffer(.state, 0);
+        slots[10] = BoundSlot.buffer(.state, 0);
+        slots[11] = BoundSlot.buffer(.state, 0);
+        _ = try validateDispatch("k_delta128_cb", testArenas(65536, 4 * GDN_STATE_BYTES, 8 << 20), &slots, 256, 32);
         // Invalid grid_x (not 1..4 * 256) fails closed.
         slots[9] = BoundSlot.buffer(.state, GDN_STATE_BYTES);
         try std.testing.expectError(error.InvalidShape, validateDispatch("k_delta128_cb", testArenas(65536, 4 * GDN_STATE_BYTES, 8 << 20), &slots, 5 * 256, 32));
+    }
+    // `rangesOverlap` fails closed on u64 addition overflow instead of wrapping, and `EINFO_BYTES` has one owner.
+    {
+        try std.testing.expectError(error.InvalidShape, rangesOverlap(.scratch, std.math.maxInt(u64) - 8, 16, .scratch, 0, 16));
+        try std.testing.expectError(error.InvalidShape, rangesOverlap(.scratch, 0, 16, .scratch, std.math.maxInt(u64) - 4, 8));
+        try std.testing.expectEqual(@as(u64, 65_536), EINFO_BYTES);
+        try std.testing.expectEqual(rdna_plan.EINFO_BYTES, EINFO_BYTES);
     }
 }
 
