@@ -214,6 +214,8 @@ pub fn build(b: *std.Build) void {
             .optimize = .ReleaseFast,
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "fsopen", .module = abi_fsopen_mod },
+                .{ .name = "quickengine_abi", .module = quickengine_abi_mod },
                 .{ .name = "quickdraft", .module = quickdraft_mod },
                 .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
                 .{ .name = "turbonax_dense_int8", .module = turbonax_dense_int8_mod },
@@ -277,6 +279,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickdraft", .module = quickdraft_mod },
             .{ .name = "qslifecycle", .module = engine_lifecycle_mod },
+            .{ .name = "fsopen", .module = abi_fsopen_mod },
             .{ .name = "quickengine_abi", .module = quickengine_abi_mod },
             .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
             .{ .name = "turbonax_dense_int8", .module = turbonax_dense_int8_mod },
@@ -327,6 +330,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "qwen4-vtable-abi-test", .path = "tests/vtable_abi_test.zig", .needs_qwen4 = true },
         .{ .name = "qwen4-spec-ple-test", .path = "tests/spec_ple_test.zig", .needs_qwen4 = true },
         .{ .name = "qwen4-checkpoint-loader-test", .path = "tests/checkpoint_loader_test.zig", .needs_qwen4 = true },
+        .{ .name = "qwen4-pack-fs-test", .path = "tests/pack_fs_test.zig", .needs_qwen4 = true },
         .{ .name = "qwen4-forward-plan-test", .path = "tests/forward_plan_test.zig", .needs_qwen4 = true },
         .{ .name = "qwen4-oq4e-pack-layout-test", .path = "tests/oq4e_pack_layout_test.zig", .needs_qwen4 = true },
         .{ .name = "qwen4-plan-open-test", .path = "tests/plan_open_test.zig", .needs_qwen4 = true },
@@ -571,6 +575,7 @@ pub fn build(b: *std.Build) void {
     const run_gpu = b.addRunArtifact(gpu_parity_test);
     run_gpu.setCwd(b.path("."));
     gpu_step.dependOn(&run_gpu.step);
+    b.step("gpu-model-parity", "Run the qwen4_model GPU parity suite").dependOn(&run_gpu.step);
 
     // Stock's bits for the oQ4e decode steps (invented weights, no checkpoint).
     const oq4e_decode_test = b.addTest(.{
@@ -608,10 +613,58 @@ pub fn build(b: *std.Build) void {
     run_oq4e_gdn_attn_lm.setCwd(b.path("."));
     gpu_step.dependOn(&run_oq4e_gdn_attn_lm.step);
 
+    // Issue #51: Q2 LM-head x_rot_f16/Pass-1 check + encodeMoeM1 generic .hint8 and .bf16 branches.
+    const issue51_coverage_test = b.addTest(.{
+        .name = "qwen4-gpu-issue51-coverage-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_issue51_coverage_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
+                .{ .name = "turbonax_quant", .module = turbonax_quant_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_issue51_coverage = b.addRunArtifact(issue51_coverage_test);
+    run_issue51_coverage.setCwd(b.path("."));
+    gpu_step.dependOn(&run_issue51_coverage.step);
+    const gpu_issue51_parity_step = b.step("gpu-issue51-parity", "Run Issue #51 missing-path GPU coverage tests");
+    gpu_issue51_parity_step.dependOn(&run_issue51_coverage.step);
+    const gpu_issue51_compile_step = b.step("gpu-issue51-compile", "Compile-check Issue #51 missing-path GPU coverage tests");
+    gpu_issue51_compile_step.dependOn(&b.addInstallArtifact(issue51_coverage_test, .{}).step);
+
+    // Prefill router option (`prefill_router`: default BF16, override INT8) GPU parity on HINT4L & HINT8.
+    const prefill_router_test = b.addTest(.{
+        .name = "qwen4-gpu-prefill-router-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_prefill_router_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "turbonax_quant", .module = turbonax_quant_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_prefill_router = b.addRunArtifact(prefill_router_test);
+    run_prefill_router.setCwd(b.path("."));
+    gpu_step.dependOn(&run_prefill_router.step);
+    b.step("gpu-prefill-router-parity", "Run the prefill_router GPU parity tests").dependOn(&run_prefill_router.step);
+
     const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
+    b.step("gpu-model-compile", "Build gpu-model-parity without running it").dependOn(&b.addInstallArtifact(gpu_parity_test, .{}).step);
+    b.step("gpu-prefill-router-compile", "Build gpu-prefill-router-parity without running it").dependOn(&b.addInstallArtifact(prefill_router_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(gpu_parity_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(prefill_router_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_decode_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_gdn_attn_lm_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(issue51_coverage_test, .{}).step);
 
     const gdn_prep_parity_test = b.addTest(.{
         .name = "qwen4-gpu-gdn-prep-parity-test",

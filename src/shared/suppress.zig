@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const pack_fs = @import("pack_fs.zig");
 
 pub const FlaggedSpecial = struct {
     id: u32,
@@ -168,18 +169,6 @@ pub fn isSuppressedOutputToken(token_id: u32, vocab_size: u32, mask: ?[]const bo
     return false;
 }
 
-fn readFileInDirAlloc(
-    allocator: Allocator,
-    dir_path: []const u8,
-    file_name: []const u8,
-    max_bytes: usize,
-) ![]u8 {
-    const full = try std.fs.path.join(allocator, &.{ dir_path, file_name });
-    defer allocator.free(full);
-    const io = std.Io.Threaded.global_single_threaded.io();
-    return std.Io.Dir.cwd().readFileAlloc(io, full, allocator, .limited(max_bytes));
-}
-
 fn parseOptionalU32Field(obj: std.json.ObjectMap, key: []const u8) u32 {
     const v = obj.get(key) orelse return 0;
     return switch (v) {
@@ -224,11 +213,19 @@ pub fn buildSuppressMaskFromModelDir(
     var flagged: std.ArrayListUnmanaged(FlaggedSpecial) = .empty;
     var has_tokenizer = false;
 
-    const tok_raw_opt: ?[]u8 = readFileInDirAlloc(arena, model_dir, "tokenizer.json", 64 * 1024 * 1024) catch |err| switch (err) {
-        error.FileNotFound => if (require_tokenizer) return error.TokenizerFileNotFound else null,
+    var pack_opt: ?pack_fs.ModelPack = pack_fs.ModelPack.open(arena, model_dir) catch |err| switch (err) {
+        error.NotFound => null,
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.TokenizerReadFailed,
     };
+    defer if (pack_opt) |*p| p.deinit();
+    const pack: ?*const pack_fs.ModelPack = if (pack_opt) |*p| p else null;
+
+    const tok_raw_opt: ?[]u8 = if (pack) |p| p.readOptional(arena, "tokenizer.json", 64 * 1024 * 1024) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.TokenizerReadFailed,
+    } else null;
+    if (tok_raw_opt == null and require_tokenizer) return error.TokenizerFileNotFound;
 
     if (tok_raw_opt) |tok_raw| {
         has_tokenizer = true;
@@ -285,17 +282,16 @@ pub fn buildSuppressMaskFromModelDir(
         }
     }
 
-    var template_source: []const u8 = readFileInDirAlloc(arena, model_dir, "chat_template.jinja", 4 * 1024 * 1024) catch |err| switch (err) {
-        error.FileNotFound => "",
+    const template_opt: ?[]u8 = if (pack) |p| p.readOptional(arena, "chat_template.jinja", 4 * 1024 * 1024) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.ChatTemplateReadFailed,
-    };
+    } else null;
+    var template_source: []const u8 = template_opt orelse "";
 
-    const tc_raw_opt: ?[]u8 = readFileInDirAlloc(arena, model_dir, "tokenizer_config.json", 4 * 1024 * 1024) catch |err| switch (err) {
-        error.FileNotFound => null,
+    const tc_raw_opt: ?[]u8 = if (pack) |p| p.readOptional(arena, "tokenizer_config.json", 4 * 1024 * 1024) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.TokenizerConfigReadFailed,
-    };
+    } else null;
     if (tc_raw_opt) |tc_raw| {
         const tc_parsed = std.json.parseFromSlice(std.json.Value, arena, tc_raw, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
