@@ -14,6 +14,59 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+pub const options_schema = @import("quickengine_abi").options_schema;
+
+fn enumChoiceNames(comptime E: type) []const []const u8 {
+    const field_names = @typeInfo(E).@"enum".field_names;
+    comptime var names: [field_names.len][]const u8 = undefined;
+    inline for (field_names, 0..) |name, i| {
+        names[i] = name;
+    }
+    const final = names;
+    return &final;
+}
+
+/// Single source of truth for every open-time engine option accepted by `qwen4`
+/// (`serve.engine_options` / `--engine-options`, #58 / quicksilver#1656).
+/// Exported via `qs_engine_options_schema_v1` and enforced by `parseOptionsJsonWithDiag`.
+pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
+    .{
+        .name = "route",
+        .kind = .choice,
+        .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(RequestedRoute.auto)}),
+        .choices = enumChoiceNames(RequestedRoute),
+        .help = "Execution route (auto detects from the model pack).",
+    },
+    .{
+        .name = "prefill_chunk",
+        .kind = .integer,
+        .default_json = std.fmt.comptimePrint("{d}", .{DEFAULT_PREFILL_CHUNK}),
+        .min_int = 1,
+        .max_int = std.math.maxInt(u32),
+        .help = "Prefill chunk size in tokens (clamped to context window).",
+    },
+    .{
+        .name = "prefill_router",
+        .kind = .choice,
+        .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(DEFAULT_PREFILL_ROUTER)}),
+        .choices = enumChoiceNames(PrefillRouter),
+        .applies_to = &.{"hint8"},
+        .help = "Expert selection scores while reading the prompt. int8 is faster with several requests; bf16 is closer to the unquantized model.",
+    },
+    .{
+        .name = "draft_model",
+        .kind = .path,
+        .default_json = "\"\"",
+        .applies_to = &.{"hint8"},
+        .help = "Optional DFlash2 draft model directory (relative to model_dir; empty disables).",
+    },
+    .{
+        .name = "prompt_logits_dump",
+        .kind = .path,
+        .default_json = "\"\"",
+        .help = "Diagnostic output path for MSLGT001 prompt-logits dump (empty disables).",
+    },
+};
 
 pub const RequestedRoute = enum {
     auto,
@@ -63,19 +116,19 @@ pub const PackFormat = enum {
 pub const DEFAULT_PREFILL_CHUNK: u32 = 512;
 
 pub const PrefillRouter = enum {
-    int8,
     bf16,
+    int8,
 
     pub fn parse(s: []const u8) ?PrefillRouter {
-        if (std.mem.eql(u8, s, "int8")) return .int8;
         if (std.mem.eql(u8, s, "bf16")) return .bf16;
+        if (std.mem.eql(u8, s, "int8")) return .int8;
         return null;
     }
 
     pub fn name(self: PrefillRouter) []const u8 {
         return switch (self) {
-            .int8 => "int8",
             .bf16 => "bf16",
+            .int8 => "int8",
         };
     }
 };
@@ -94,10 +147,15 @@ pub const EngineOptions = struct {
     /// Relative paths resolve against the model folder (`model_dir`). Empty string `""` or `null`
     /// disables DFlash2. Owned by `allocator` when non-null; release with `deinit`.
     draft_model: ?[]u8 = null,
+    /// Diagnostic: optional output path for `MSLGT001` prompt-logits dump (`qsrv --prompt-logits-dump`).
+    /// Owned by `allocator` when non-null; release with `deinit`.
+    prompt_logits_dump: ?[]u8 = null,
 
     pub fn deinit(self: *EngineOptions, allocator: Allocator) void {
         if (self.draft_model) |dm| allocator.free(dm);
         self.draft_model = null;
+        if (self.prompt_logits_dump) |dp| allocator.free(dp);
+        self.prompt_logits_dump = null;
     }
 
     pub fn effectivePrefillRouter(self: EngineOptions) PrefillRouter {
@@ -111,6 +169,7 @@ pub const ParseError = error{
     InvalidRouteValue,
     InvalidPrefillChunkValue,
     InvalidDraftModelValue,
+    InvalidPromptLogitsDumpValue,
     InvalidPrefillRouterValue,
     OutOfMemory,
 };
@@ -159,19 +218,44 @@ pub fn resolveDraftModelPath(
     return try std.fs.path.resolve(allocator, &.{ model_dir, trimmed });
 }
 
-/// Parses `Open.options_json` strictly (fail-closed on malformed JSON, non-object JSON,
-/// unknown keys, invalid `"route"` values, non-positive/non-integer `"prefill_chunk"`, or
-/// non-string `"draft_model"`).
-/// When `bad_key_out` is provided, writes the offending key name into it on key/value errors.
-pub fn parseOptionsJsonDetailed(
+fn setDiagForKey(diag: *options_schema.OptionsDiagnostic, name: []const u8, comptime fmt: []const u8, args: anytype) void {
+    diag.set(fmt, args);
+    diag.key_len = @min(name.len, diag.key_buf.len);
+    @memcpy(diag.key_buf[0..diag.key_len], name[0..diag.key_len]);
+}
+
+/// Parses `Open.options_json` strictly through `options_schema.validateOptionsJsonSpecs`
+/// against `ENGINE_OPTIONS` (single source of truth for schema export and runtime validation).
+/// Fails closed on malformed JSON, non-object JSON, unknown keys, wrong types, invalid choices,
+/// or out-of-range integers. When `diag_out` is provided, populates it with the key name and
+/// allowed values/bounds on refusal.
+pub fn parseOptionsJsonWithDiag(
     allocator: Allocator,
     raw: []const u8,
-    bad_key_out: ?*[64]u8,
-    bad_key_len_out: ?*usize,
+    diag_out: ?*options_schema.OptionsDiagnostic,
 ) ParseError!EngineOptions {
-    if (bad_key_len_out) |lp| lp.* = 0;
+    if (diag_out) |d| {
+        d.len = 0;
+        d.key_len = 0;
+    }
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0) return .{};
+
+    var local_diag: options_schema.OptionsDiagnostic = .{};
+    const diag = diag_out orelse &local_diag;
+    options_schema.validateOptionsJsonSpecs(allocator, &ENGINE_OPTIONS, trimmed, diag) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidOptions => {
+            const bad_key = diag.key();
+            if (bad_key.len == 0) return error.InvalidOptionsJson;
+            if (std.mem.eql(u8, bad_key, "route")) return error.InvalidRouteValue;
+            if (std.mem.eql(u8, bad_key, "prefill_chunk")) return error.InvalidPrefillChunkValue;
+            if (std.mem.eql(u8, bad_key, "prefill_router")) return error.InvalidPrefillRouterValue;
+            if (std.mem.eql(u8, bad_key, "draft_model")) return error.InvalidDraftModelValue;
+            if (std.mem.eql(u8, bad_key, "prompt_logits_dump")) return error.InvalidPromptLogitsDumpValue;
+            return error.UnknownOptionKey;
+        },
+    };
 
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -179,9 +263,7 @@ pub fn parseOptionsJsonDetailed(
     };
     defer parsed.deinit();
 
-    if (parsed.value != .object) return error.InvalidOptionsJson;
     const obj = parsed.value.object;
-
     var opts: EngineOptions = .{};
     errdefer opts.deinit(allocator);
     var it = obj.iterator();
@@ -189,28 +271,12 @@ pub fn parseOptionsJsonDetailed(
         const k = entry.key_ptr.*;
         const v = entry.value_ptr.*;
         if (std.mem.eql(u8, k, "route")) {
-            if (v != .string) {
-                recordBadKey(k, bad_key_out, bad_key_len_out);
-                return error.InvalidRouteValue;
-            }
-            opts.route = RequestedRoute.parse(v.string) orelse {
-                recordBadKey(k, bad_key_out, bad_key_len_out);
-                return error.InvalidRouteValue;
-            };
+            opts.route = RequestedRoute.parse(v.string) orelse return error.InvalidRouteValue;
         } else if (std.mem.eql(u8, k, "prefill_chunk")) {
-            if (v != .integer or v.integer <= 0) {
-                recordBadKey(k, bad_key_out, bad_key_len_out);
-                return error.InvalidPrefillChunkValue;
-            }
-            opts.prefill_chunk = std.math.cast(u32, v.integer) orelse {
-                recordBadKey(k, bad_key_out, bad_key_len_out);
-                return error.InvalidPrefillChunkValue;
-            };
+            opts.prefill_chunk = std.math.cast(u32, v.integer) orelse return error.InvalidPrefillChunkValue;
+        } else if (std.mem.eql(u8, k, "prefill_router")) {
+            opts.prefill_router = PrefillRouter.parse(v.string) orelse return error.InvalidPrefillRouterValue;
         } else if (std.mem.eql(u8, k, "draft_model")) {
-            if (v != .string) {
-                recordBadKey(k, bad_key_out, bad_key_len_out);
-                return error.InvalidDraftModelValue;
-            }
             if (opts.draft_model) |old| {
                 allocator.free(old);
                 opts.draft_model = null;
@@ -219,35 +285,27 @@ pub fn parseOptionsJsonDetailed(
             if (dm_trim.len > 0) {
                 opts.draft_model = try allocator.dupe(u8, dm_trim);
             }
-        } else if (std.mem.eql(u8, k, "prefill_router")) {
-            if (v != .string) {
-                recordBadKey(k, bad_key_out, bad_key_len_out);
-                return error.InvalidPrefillRouterValue;
+        } else if (std.mem.eql(u8, k, "prompt_logits_dump")) {
+            if (v.string.len == 0) {
+                setDiagForKey(diag, k, "engine option \"prompt_logits_dump\" must be a non-empty path string", .{});
+                return error.InvalidPromptLogitsDumpValue;
             }
-            opts.prefill_router = PrefillRouter.parse(v.string) orelse {
-                recordBadKey(k, bad_key_out, bad_key_len_out);
-                return error.InvalidPrefillRouterValue;
-            };
+            if (opts.prompt_logits_dump) |old| {
+                allocator.free(old);
+                opts.prompt_logits_dump = null;
+            }
+            opts.prompt_logits_dump = try allocator.dupe(u8, v.string);
         } else {
-            recordBadKey(k, bad_key_out, bad_key_len_out);
             return error.UnknownOptionKey;
         }
     }
     return opts;
 }
 
-fn recordBadKey(k: []const u8, buf_opt: ?*[64]u8, len_opt: ?*usize) void {
-    if (buf_opt) |buf| {
-        const n = @min(k.len, buf.len);
-        @memcpy(buf[0..n], k[0..n]);
-        if (len_opt) |lp| lp.* = n;
-    }
-}
-
 /// Parses `Open.options_json` strictly (fail-closed on malformed JSON, non-object JSON,
-/// unknown keys, invalid `"route"` values, or invalid `"prefill_chunk"` values).
+/// unknown keys, invalid values, or out-of-range integers).
 pub fn parseOptionsJson(allocator: Allocator, raw: []const u8) ParseError!EngineOptions {
-    return parseOptionsJsonDetailed(allocator, raw, null, null);
+    return parseOptionsJsonWithDiag(allocator, raw, null);
 }
 
 /// Resolves the active execution route given the requested route and detected pack format.
@@ -312,26 +370,32 @@ test "route: parseOptionsJson accepts empty, empty object, auto, hint8, oq4e, an
 
 test "route: parseOptionsJson fails closed on unknown keys, bad types, bad values, malformed JSON" {
     const testing = std.testing;
-    var bad_key: [64]u8 = undefined;
-    var bad_len: usize = 0;
-    try testing.expectError(error.UnknownOptionKey, parseOptionsJsonDetailed(testing.allocator, "{\"unknown\":true}", &bad_key, &bad_len));
-    try testing.expectEqualStrings("unknown", bad_key[0..bad_len]);
+    var diag: options_schema.OptionsDiagnostic = .{};
+    try testing.expectError(error.UnknownOptionKey, parseOptionsJsonWithDiag(testing.allocator, "{\"unknown\":true}", &diag));
+    try testing.expectEqualStrings("unknown", diag.key());
     try testing.expectError(error.UnknownOptionKey, parseOptionsJson(testing.allocator, "{\"route\":\"hint8\",\"extra\":1}"));
     try testing.expectError(error.InvalidRouteValue, parseOptionsJson(testing.allocator, "{\"route\":\"bf16\"}"));
     try testing.expectError(error.InvalidRouteValue, parseOptionsJson(testing.allocator, "{\"route\":123}"));
-    try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJsonDetailed(testing.allocator, "{\"prefill_chunk\":0}", &bad_key, &bad_len));
-    try testing.expectEqualStrings("prefill_chunk", bad_key[0..bad_len]);
+    try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prefill_chunk\":0}", &diag));
+    try testing.expectEqualStrings("prefill_chunk", diag.key());
     try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJson(testing.allocator, "{\"prefill_chunk\":-16}"));
     try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJson(testing.allocator, "{\"prefill_chunk\":\"8192\"}"));
     try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJson(testing.allocator, "{\"prefill_chunk\":8192.5}"));
     try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJson(testing.allocator, "{\"prefill_chunk\":true}"));
-    try testing.expectError(error.InvalidDraftModelValue, parseOptionsJsonDetailed(testing.allocator, "{\"draft_model\":123}", &bad_key, &bad_len));
-    try testing.expectEqualStrings("draft_model", bad_key[0..bad_len]);
-    try testing.expectError(error.InvalidDraftModelValue, parseOptionsJsonDetailed(testing.allocator, "{\"draft_model\":true}", &bad_key, &bad_len));
-    try testing.expectEqualStrings("draft_model", bad_key[0..bad_len]);
-    try testing.expectError(error.InvalidDraftModelValue, parseOptionsJsonDetailed(testing.allocator, "{\"draft_model\":null}", &bad_key, &bad_len));
-    try testing.expectEqualStrings("draft_model", bad_key[0..bad_len]);
+    try testing.expectError(error.InvalidDraftModelValue, parseOptionsJsonWithDiag(testing.allocator, "{\"draft_model\":123}", &diag));
+    try testing.expectEqualStrings("draft_model", diag.key());
+    try testing.expectError(error.InvalidDraftModelValue, parseOptionsJsonWithDiag(testing.allocator, "{\"draft_model\":true}", &diag));
+    try testing.expectEqualStrings("draft_model", diag.key());
+    try testing.expectError(error.InvalidDraftModelValue, parseOptionsJsonWithDiag(testing.allocator, "{\"draft_model\":null}", &diag));
+    try testing.expectEqualStrings("draft_model", diag.key());
     try testing.expectError(error.InvalidDraftModelValue, parseOptionsJson(testing.allocator, "{\"draft_model\":[]}"));
+    try testing.expectError(error.InvalidPromptLogitsDumpValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prompt_logits_dump\":\"\"}", &diag));
+    try testing.expectEqualStrings("prompt_logits_dump", diag.key());
+    try testing.expectError(error.InvalidPromptLogitsDumpValue, parseOptionsJson(testing.allocator, "{\"prompt_logits_dump\":123}"));
+    try testing.expectError(error.InvalidPromptLogitsDumpValue, parseOptionsJson(testing.allocator, "{\"prompt_logits_dump\":null}"));
+    var dump_opt = try parseOptionsJson(testing.allocator, "{\"route\":\"oq4e\",\"prompt_logits_dump\":\"/tmp/kld.bin\"}");
+    defer dump_opt.deinit(testing.allocator);
+    try testing.expectEqualStrings("/tmp/kld.bin", dump_opt.prompt_logits_dump.?);
     try testing.expectError(error.InvalidOptionsJson, parseOptionsJson(testing.allocator, "[]"));
     try testing.expectError(error.InvalidOptionsJson, parseOptionsJson(testing.allocator, "{broken"));
 }
@@ -377,6 +441,47 @@ test "route: resolveRoute enforces auto selection and fail-closed cross-route mi
     try testing.expectError(error.UnsupportedPackFormat, resolveRoute(.oq4e, .unknown));
 }
 
+test "route: ENGINE_OPTIONS passes checkOptionSpecs and parseOptionsJsonWithDiag reports allowed values" {
+    const testing = std.testing;
+    var diag: options_schema.OptionsDiagnostic = .{};
+    try options_schema.checkOptionSpecs(testing.allocator, &ENGINE_OPTIONS, &diag);
+
+    try testing.expectError(error.UnknownOptionKey, parseOptionsJsonWithDiag(testing.allocator, "{\"typo_opt\":1}", &diag));
+    try testing.expectEqualStrings("typo_opt", diag.key());
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "typo_opt") != null);
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "route") != null);
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "prefill_chunk") != null);
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "prefill_router") != null);
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "draft_model") != null);
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "prompt_logits_dump") != null);
+
+    try testing.expectError(error.InvalidRouteValue, parseOptionsJsonWithDiag(testing.allocator, "{\"route\":\"bf16\"}", &diag));
+    try testing.expectEqualStrings("route", diag.key());
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "hint8") != null);
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "oq4e") != null);
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "rdna_gguf") != null);
+
+    try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prefill_chunk\":0}", &diag));
+    try testing.expectEqualStrings("prefill_chunk", diag.key());
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "at least 1") != null);
+
+    try testing.expectError(error.InvalidPrefillRouterValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prefill_router\":\"fp16\"}", &diag));
+    try testing.expectEqualStrings("prefill_router", diag.key());
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "bf16") != null);
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "int8") != null);
+
+    try testing.expectError(error.InvalidPromptLogitsDumpValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prompt_logits_dump\":\"\"}", &diag));
+    try testing.expectEqualStrings("prompt_logits_dump", diag.key());
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "non-empty") != null);
+
+    // Route-scoped option (`draft_model` applies_to=["hint8"]) with a valid path value is accepted
+    // regardless of `route` pin (`oq4e`).
+    var valid_oq4e = try parseOptionsJsonWithDiag(testing.allocator, "{\"route\":\"oq4e\",\"draft_model\":\"../drafter\"}", &diag);
+    defer valid_oq4e.deinit(testing.allocator);
+    try testing.expectEqual(RequestedRoute.oq4e, valid_oq4e.route);
+    try testing.expectEqualStrings("../drafter", valid_oq4e.draft_model.?);
+}
+
 test "route: prefill_router parsing, validation, and startup formatting" {
     const testing = std.testing;
     const def = try parseOptionsJson(testing.allocator, "{}");
@@ -393,12 +498,11 @@ test "route: prefill_router parsing, validation, and startup formatting" {
     try testing.expectEqual(@as(?PrefillRouter, .bf16), opt_bf.prefill_router);
     try testing.expectEqual(PrefillRouter.bf16, opt_bf.effectivePrefillRouter());
 
-    var bad_key: [64]u8 = undefined;
-    var bad_len: usize = 0;
-    try testing.expectError(error.InvalidPrefillRouterValue, parseOptionsJsonDetailed(testing.allocator, "{\"prefill_router\":\"fp16\"}", &bad_key, &bad_len));
-    try testing.expectEqualStrings("prefill_router", bad_key[0..bad_len]);
-    try testing.expectError(error.InvalidPrefillRouterValue, parseOptionsJsonDetailed(testing.allocator, "{\"prefill_router\":8}", &bad_key, &bad_len));
-    try testing.expectEqualStrings("prefill_router", bad_key[0..bad_len]);
+    var diag: options_schema.OptionsDiagnostic = .{};
+    try testing.expectError(error.InvalidPrefillRouterValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prefill_router\":\"fp16\"}", &diag));
+    try testing.expectEqualStrings("prefill_router", diag.key());
+    try testing.expectError(error.InvalidPrefillRouterValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prefill_router\":8}", &diag));
+    try testing.expectEqualStrings("prefill_router", diag.key());
     try testing.expectError(error.InvalidPrefillRouterValue, parseOptionsJson(testing.allocator, "{\"prefill_router\":true}"));
     try testing.expectError(error.InvalidPrefillRouterValue, parseOptionsJson(testing.allocator, "{\"prefill_router\":null}"));
 
