@@ -134,11 +134,58 @@ pub const GgufTensorEntry = struct {
     }
 };
 
+pub const GgufPleMeta = struct {
+    eos_token_id: u32 = 248044,
+    ngram_size: u32 = 3,
+    heads_per_ngram: u32 = 8,
+    head_dim: u32 = 128,
+    has_multipliers: bool = false,
+    has_offsets: bool = false,
+    has_vocab_sizes: bool = false,
+    multipliers: [3]u64 = .{ 0, 0, 0 },
+    head_offsets: [16]u64 = @splat(0),
+    head_vocab_sizes: [16]u64 = @splat(0),
+
+    pub fn isComplete(self: GgufPleMeta) bool {
+        return self.has_multipliers and self.has_offsets and self.has_vocab_sizes and
+            self.ngram_size == 3 and self.heads_per_ngram == 8 and self.head_dim > 0;
+    }
+};
+
+pub const GgufModelMeta = struct {
+    block_count: u32 = 0,
+    nextn_predict_layers: u32 = 0,
+    embedding_length: u32 = 0,
+    head_count: u32 = 0,
+    head_count_kv: u32 = 0,
+    key_length: u32 = 256,
+    context_length: u32 = 1048576,
+    rms_eps: f32 = 1e-6,
+    rope_freq_base: f32 = 10_000_000.0,
+    rope_dim_count: u32 = 64,
+    full_attention_interval: u32 = 4,
+    hc_count: u32 = 4,
+    hc_low_rank: u32 = 256,
+    expert_count: u32 = 0,
+    expert_used_count: u32 = 0,
+    expert_ffn_len: u32 = 0,
+    shared_ffn_len: u32 = 0,
+    ple_conv_kernel: u32 = 4,
+    ple_layer_idx: ?u32 = null,
+    indexer_head_count: u32 = 4,
+    indexer_key_len: u32 = 128,
+    indexer_top_k: u32 = 2048,
+    tok_eos_token_id: ?u32 = null,
+    tok_eot_token_id: ?u32 = null,
+};
+
 pub const GgufShardManifest = struct {
     allocator: Allocator,
     version: u32,
     alignment: u64,
     data_start: u64,
+    ple_meta: GgufPleMeta = .{},
+    model_meta: GgufModelMeta = .{},
     tensors: []GgufTensorEntry,
 
     pub fn deinit(self: *GgufShardManifest) void {
@@ -159,14 +206,21 @@ pub const GgufIndex = struct {
     pack: ?pack_fs.ModelPack = null,
     /// Bare file names inside `pack`.
     shard_names: [][]u8,
+    /// Cached open shard handles (opened once in `indexGgufDir`, closed in `deinit`) so hot-path
+    /// token/PLE row reads do zero open/close syscalls per step (#69 P1-10).
+    open_shards: []pack_fs.Shard = &.{},
     manifests: []GgufShardManifest,
     tensors: std.StringHashMapUnmanaged(GgufTensorEntry),
+    ple_meta: GgufPleMeta = .{},
+    model_meta: GgufModelMeta = .{},
     has_ple_table: bool,
     has_mtp_tensors: bool,
     has_dflash2_tensors: bool,
 
     pub fn deinit(self: *GgufIndex) void {
         self.tensors.deinit(self.allocator);
+        for (self.open_shards) |*sh| sh.close();
+        if (self.open_shards.len > 0) self.allocator.free(self.open_shards);
         for (self.manifests) |*m| m.deinit();
         self.allocator.free(self.manifests);
         pack_fs.freeNames(self.allocator, self.shard_names);
@@ -177,6 +231,19 @@ pub const GgufIndex = struct {
         if (shard_index >= self.shard_names.len) return error.ShardReadFailed;
         const pack = if (self.pack) |*p| p else return error.ShardReadFailed;
         return openGgufShard(pack, self.shard_names[shard_index]);
+    }
+
+    /// Reads `dst` at `offset` from `shard_index` using the cached open `pack_fs.Shard` handle
+    /// when available (zero open/close syscalls per decode/draft step), falling back to a one-shot
+    /// `openShard` only for test-constructed indices without cached handles.
+    pub fn readShardAt(self: *const GgufIndex, shard_index: usize, offset: u64, dst: []u8) ParseError!void {
+        if (shard_index < self.open_shards.len) {
+            self.open_shards[shard_index].readAt(offset, dst) catch return error.ShardReadFailed;
+            return;
+        }
+        var shard = try self.openShard(shard_index);
+        defer shard.close();
+        shard.readAt(offset, dst) catch return error.ShardReadFailed;
     }
 
     pub fn get(self: *const GgufIndex, name: []const u8) ?GgufTensorEntry {
@@ -328,6 +395,27 @@ fn computeTensorByteLen(dims: [4]u64, n_dims: u8, gt: GgmlType) ParseError!u64 {
     return std.math.mul(u64, rows, row_bytes) catch return error.IntegerOverflow;
 }
 
+fn readU64Array(cur: *Cursor, out: []u64) ParseError!bool {
+    const elem_raw = try cur.readInt(u32);
+    const elem_t = std.enums.fromInt(GgufValType, elem_raw) orelse return error.InvalidGgufValueType;
+    const count = try cur.readInt(u64);
+    if (count > 16_777_216) return error.TooManyEntries;
+    if (count == out.len and (elem_t == .u64_t or elem_t == .i64_t or elem_t == .u32_t or elem_t == .i32_t)) {
+        for (0..out.len) |i| {
+            out[i] = switch (elem_t) {
+                .u64_t => try cur.readInt(u64),
+                .i64_t => @bitCast(try cur.readInt(i64)),
+                .u32_t => try cur.readInt(u32),
+                .i32_t => @intCast(try cur.readInt(i32)),
+                else => unreachable,
+            };
+        }
+        return true;
+    }
+    for (0..@intCast(count)) |_| try cur.skipValue(elem_t, 1);
+    return false;
+}
+
 /// Parses a GGUF v2/v3 header from `bytes` (which only needs to contain the header prefix).
 pub fn parseGgufHeader(allocator: Allocator, bytes: []const u8, shard_index: u32) ParseError!GgufShardManifest {
     var cur: Cursor = .{ .buf = bytes };
@@ -342,6 +430,8 @@ pub fn parseGgufHeader(allocator: Allocator, bytes: []const u8, shard_index: u32
     if (tensor_count > MAX_TENSORS_PER_SHARD or kv_count > MAX_KV_ENTRIES) return error.TooManyEntries;
 
     var alignment: u64 = DEFAULT_ALIGNMENT;
+    var ple_meta: GgufPleMeta = .{};
+    var model_meta: GgufModelMeta = .{};
     for (0..@intCast(kv_count)) |_| {
         const key = try cur.readStringSlice();
         const vtype_raw = try cur.readInt(u32);
@@ -350,6 +440,71 @@ pub fn parseGgufHeader(allocator: Allocator, bytes: []const u8, shard_index: u32
             const a = try cur.readInt(u32);
             if (a == 0 or (a & (a - 1)) != 0) return error.InvalidAlignment;
             alignment = a;
+        } else if (std.mem.endsWith(u8, key, ".block_count") and vtype == .u32_t) {
+            model_meta.block_count = try cur.readInt(u32);
+        } else if (std.mem.endsWith(u8, key, ".nextn_predict_layers") and vtype == .u32_t) {
+            model_meta.nextn_predict_layers = try cur.readInt(u32);
+        } else if (std.mem.endsWith(u8, key, ".embedding_length") and vtype == .u32_t) {
+            model_meta.embedding_length = try cur.readInt(u32);
+        } else if (std.mem.endsWith(u8, key, ".attention.head_count") and vtype == .u32_t) {
+            model_meta.head_count = try cur.readInt(u32);
+        } else if (std.mem.endsWith(u8, key, ".attention.head_count_kv") and vtype == .u32_t) {
+            model_meta.head_count_kv = try cur.readInt(u32);
+        } else if (std.mem.endsWith(u8, key, ".attention.key_length") and vtype == .u32_t) {
+            model_meta.key_length = try cur.readInt(u32);
+        } else if (std.mem.endsWith(u8, key, ".attention.indexer.head_count") and vtype == .u32_t) {
+            model_meta.indexer_head_count = try cur.readInt(u32);
+        } else if (std.mem.endsWith(u8, key, ".attention.indexer.key_length") and vtype == .u32_t) {
+            model_meta.indexer_key_len = try cur.readInt(u32);
+        } else if (std.mem.endsWith(u8, key, ".attention.indexer.top_k") and vtype == .u32_t) {
+            model_meta.indexer_top_k = try cur.readInt(u32);
+        } else if (std.mem.endsWith(u8, key, ".attention.layer_norm_rms_epsilon") and vtype == .f32_t) {
+            model_meta.rms_eps = @bitCast(try cur.readInt(u32));
+        } else if (std.mem.endsWith(u8, key, ".context_length") and vtype == .u32_t) {
+            model_meta.context_length = try cur.readInt(u32);
+        } else if (std.mem.endsWith(u8, key, ".full_attention_interval") and vtype == .u32_t) {
+            model_meta.full_attention_interval = try cur.readInt(u32);
+        } else if (std.mem.endsWith(u8, key, ".hyper_connection.count") and vtype == .u32_t) {
+            model_meta.hc_count = try cur.readInt(u32);
+        } else if (std.mem.endsWith(u8, key, ".hyper_connection.low_rank") and vtype == .u32_t) {
+            model_meta.hc_low_rank = try cur.readInt(u32);
+        } else if (std.mem.endsWith(u8, key, ".expert_count") and vtype == .u32_t) {
+            model_meta.expert_count = try cur.readInt(u32);
+        } else if (std.mem.endsWith(u8, key, ".expert_used_count") and vtype == .u32_t) {
+            model_meta.expert_used_count = try cur.readInt(u32);
+        } else if (std.mem.endsWith(u8, key, ".expert_feed_forward_length") and vtype == .u32_t) {
+            model_meta.expert_ffn_len = try cur.readInt(u32);
+        } else if (std.mem.endsWith(u8, key, ".expert_shared_feed_forward_length") and vtype == .u32_t) {
+            model_meta.shared_ffn_len = try cur.readInt(u32);
+        } else if (std.mem.endsWith(u8, key, ".rope.freq_base") and vtype == .f32_t) {
+            model_meta.rope_freq_base = @bitCast(try cur.readInt(u32));
+        } else if (std.mem.endsWith(u8, key, ".rope.dimension_count") and vtype == .u32_t) {
+            model_meta.rope_dim_count = try cur.readInt(u32);
+        } else if (std.mem.endsWith(u8, key, ".ple.conv_kernel") and vtype == .u32_t) {
+            model_meta.ple_conv_kernel = try cur.readInt(u32);
+        } else if (std.mem.endsWith(u8, key, ".ple.layers") and vtype == .array_t) {
+            var tmp_layers: [1]u64 = .{0};
+            if (try readU64Array(&cur, &tmp_layers)) {
+                model_meta.ple_layer_idx = @intCast(tmp_layers[0]);
+            }
+        } else if (std.mem.eql(u8, key, "tokenizer.ggml.eos_token_id") and vtype == .u32_t) {
+            model_meta.tok_eos_token_id = try cur.readInt(u32);
+        } else if (std.mem.eql(u8, key, "tokenizer.ggml.eot_token_id") and vtype == .u32_t) {
+            model_meta.tok_eot_token_id = try cur.readInt(u32);
+        } else if (std.mem.endsWith(u8, key, ".ple.eos_token_id") and vtype == .u32_t) {
+            ple_meta.eos_token_id = try cur.readInt(u32);
+        } else if (std.mem.endsWith(u8, key, ".ple.ngram_size") and vtype == .u32_t) {
+            ple_meta.ngram_size = try cur.readInt(u32);
+        } else if (std.mem.endsWith(u8, key, ".ple.heads_per_ngram") and vtype == .u32_t) {
+            ple_meta.heads_per_ngram = try cur.readInt(u32);
+        } else if (std.mem.endsWith(u8, key, ".embedding_length_per_layer_input") and vtype == .u32_t) {
+            ple_meta.head_dim = try cur.readInt(u32);
+        } else if (std.mem.endsWith(u8, key, ".ple.layer_multipliers") and vtype == .array_t) {
+            ple_meta.has_multipliers = try readU64Array(&cur, &ple_meta.multipliers);
+        } else if (std.mem.endsWith(u8, key, ".ple.head_offsets") and vtype == .array_t) {
+            ple_meta.has_offsets = try readU64Array(&cur, &ple_meta.head_offsets);
+        } else if (std.mem.endsWith(u8, key, ".ple.head_vocab_sizes") and vtype == .array_t) {
+            ple_meta.has_vocab_sizes = try readU64Array(&cur, &ple_meta.head_vocab_sizes);
         } else {
             try cur.skipValue(vtype, 0);
         }
@@ -397,6 +552,8 @@ pub fn parseGgufHeader(allocator: Allocator, bytes: []const u8, shard_index: u32
         .version = version,
         .alignment = alignment,
         .data_start = data_start,
+        .ple_meta = ple_meta,
+        .model_meta = model_meta,
         .tensors = tensors,
     };
 }
@@ -444,12 +601,20 @@ pub fn validateQwen4GgufDims(idx: *const GgufIndex, cfg: config.Config) ParseErr
 
     try requireDims2D(try requireTensor(idx, "token_embd.weight"), h, v);
 
+    const checkPleEmbdDims = struct {
+        fn check(ent: GgufTensorEntry, hidden: u64, vocab: u64, ple_meta: GgufPleMeta) ParseError!void {
+            if (ent.n_dims != 2) return error.InvalidTensorDims;
+            if (ent.dims[0] == hidden and ent.dims[1] == vocab) return;
+            // Stage 2: 128-wide 16-head Engram hash table requires complete GGUF PLE hash metadata.
+            const head_dim: u64 = @max(ple_meta.head_dim, 128);
+            if (ent.dims[0] == head_dim and head_dim * 16 == hidden and ple_meta.isComplete() and ent.dims[1] > 0) return;
+            return error.InvalidTensorDims;
+        }
+    };
     if (cfg.has_ple) {
-        // Trunk RDNA uploadTokenEmbeddings indexes per_layer_token_embd.weight by token_id with
-        // row width `h`; 128-wide n-gram Engram tables are refused fail-closed here (#69 B6).
-        try requireDims2D(try requireTensor(idx, "per_layer_token_embd.weight"), h, v);
+        try checkPleEmbdDims.check(try requireTensor(idx, "per_layer_token_embd.weight"), h, v, idx.ple_meta);
     } else if (idx.get("per_layer_token_embd.weight")) |ple_emb| {
-        try requireDims2D(ple_emb, h, v);
+        try checkPleEmbdDims.check(ple_emb, h, v, idx.ple_meta);
     }
 
     try requireDims1D(try requireTensor(idx, "output_hc_norm.weight"), h4);
@@ -582,6 +747,11 @@ pub fn validateQwen4GgufIndex(idx: *const GgufIndex, cfg: config.Config) ParseEr
             _ = try requireRoleFormat(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ple_key.weight", .{l}) catch return error.MissingRequiredTensor, .ple_key);
             _ = try requireRoleFormat(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ple_value.weight", .{l}) catch return error.MissingRequiredTensor, .ple_val);
             _ = try requireExactType(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ple_conv1d.weight", .{l}) catch return error.MissingRequiredTensor, .f16);
+            const ple_norms = [_][]const u8{ ".ple_norm_key.weight", ".ple_norm_query.weight", ".ple_norm_conv.weight" };
+            for (ple_norms) |nsuf| {
+                const pn_name = std.fmt.bufPrint(&name_buf, "blk.{d}{s}", .{ l, nsuf }) catch return error.MissingRequiredTensor;
+                if (idx.get(pn_name) != null) _ = try requireExactType(idx, pn_name, .f32);
+            }
         }
 
         _ = try requireRoleFormat(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_gate_inp.weight", .{l}) catch return error.MissingRequiredTensor, .router);
@@ -635,6 +805,13 @@ pub fn indexGgufDir(allocator: Allocator, model_dir: []const u8) ParseError!Gguf
     errdefer pack_fs.freeNames(allocator, shard_names);
     if (shard_names.len == 0) return error.NoGgufFound;
 
+    var open_shards = try allocator.alloc(pack_fs.Shard, shard_names.len);
+    var s_opened: usize = 0;
+    errdefer {
+        for (open_shards[0..s_opened]) |*sh| sh.close();
+        allocator.free(open_shards);
+    }
+
     var manifests = try allocator.alloc(GgufShardManifest, shard_names.len);
     var m_filled: usize = 0;
     errdefer {
@@ -645,13 +822,16 @@ pub fn indexGgufDir(allocator: Allocator, model_dir: []const u8) ParseError!Gguf
     var map: std.StringHashMapUnmanaged(GgufTensorEntry) = .empty;
     errdefer map.deinit(allocator);
 
+    var ple_meta: GgufPleMeta = .{};
+    var model_meta: GgufModelMeta = .{};
     var has_ple_table = false;
     var has_mtp_tensors = false;
     var has_dflash2_tensors = false;
 
     for (shard_names, 0..) |name, si| {
-        var shard = try openGgufShard(&pack, name);
-        defer shard.close();
+        open_shards[si] = try openGgufShard(&pack, name);
+        s_opened = si + 1;
+        const shard = &open_shards[si];
         const file_size = shard.size();
         const max_cap: u64 = @min(file_size, @as(u64, MAX_HEADER_BYTES));
         var read_cap: u64 = @min(max_cap, @as(u64, 16 * 1024 * 1024));
@@ -672,6 +852,19 @@ pub fn indexGgufDir(allocator: Allocator, model_dir: []const u8) ParseError!Gguf
         };
         manifests[si] = manifest;
         m_filled = si + 1;
+        if (manifests[si].ple_meta.isComplete()) {
+            ple_meta = manifests[si].ple_meta;
+        }
+        if (manifests[si].model_meta.block_count > 0) {
+            const prev_eos = model_meta.tok_eos_token_id;
+            const prev_eot = model_meta.tok_eot_token_id;
+            model_meta = manifests[si].model_meta;
+            if (model_meta.tok_eos_token_id == null) model_meta.tok_eos_token_id = prev_eos;
+            if (model_meta.tok_eot_token_id == null) model_meta.tok_eot_token_id = prev_eot;
+        } else {
+            if (manifests[si].model_meta.tok_eos_token_id) |eid| model_meta.tok_eos_token_id = eid;
+            if (manifests[si].model_meta.tok_eot_token_id) |eid| model_meta.tok_eot_token_id = eid;
+        }
 
         // Fail-closed payload bounds check: every tensor payload must lie inside the shard file.
         if (manifests[si].data_start > file_size) return error.TruncatedHeader;
@@ -690,12 +883,65 @@ pub fn indexGgufDir(allocator: Allocator, model_dir: []const u8) ParseError!Gguf
         .allocator = allocator,
         .pack = pack,
         .shard_names = shard_names,
+        .open_shards = open_shards,
         .manifests = manifests,
         .tensors = map,
+        .ple_meta = ple_meta,
+        .model_meta = model_meta,
         .has_ple_table = has_ple_table,
         .has_mtp_tensors = has_mtp_tensors,
         .has_dflash2_tensors = has_dflash2_tensors,
     };
+}
+
+/// Derives a complete `config.Config` (`pack_format = .rdna_gguf`) directly from GGUF headers
+/// when a GGUF checkpoint directory contains no `config.json`.
+pub fn loadConfigFromGgufDir(allocator: Allocator, model_dir: []const u8) ParseError!config.Config {
+    var idx = try indexGgufDir(allocator, model_dir);
+    defer idx.deinit();
+    const mm = idx.model_meta;
+    if (mm.block_count == 0 or mm.embedding_length == 0 or mm.head_count == 0 or mm.head_count_kv == 0) {
+        return error.InvalidTensorDims;
+    }
+    const out_w = idx.get("output.weight") orelse return error.MissingRequiredTensor;
+    const vocab: u32 = @intCast(if (out_w.n_dims >= 2) out_w.dims[1] else return error.InvalidTensorDims);
+    const trunk_layers: u32 = if (mm.block_count > mm.nextn_predict_layers)
+        mm.block_count - mm.nextn_predict_layers
+    else
+        mm.block_count;
+
+    var cfg: config.Config = .{
+        .model_type = "qwen4_moe",
+        .pack_format = .rdna_gguf,
+        .norm_convention = .folded,
+        .vocab_size = vocab,
+        .hidden_size = mm.embedding_length,
+        .num_hidden_layers = trunk_layers,
+        .num_attention_heads = mm.head_count,
+        .num_key_value_heads = mm.head_count_kv,
+        .head_dim = mm.key_length,
+        .max_position_embeddings = mm.context_length,
+        .rms_norm_eps = mm.rms_eps,
+        .rope_theta = mm.rope_freq_base,
+        .partial_rotary_factor = @as(f32, @floatFromInt(mm.rope_dim_count)) / @as(f32, @floatFromInt(@max(mm.key_length, 1))),
+        .full_attention_interval = mm.full_attention_interval,
+        .gdn_state_f32 = true,
+        .ngram_eos = idx.ple_meta.eos_token_id,
+        .hc_count = mm.hc_count,
+        .hc_lowrank = mm.hc_low_rank,
+        .has_ple = idx.has_ple_table or mm.ple_layer_idx != null,
+        .ple_layer_idx = mm.ple_layer_idx orelse 1,
+        .ple_conv_kernel = mm.ple_conv_kernel,
+        .num_experts = mm.expert_count,
+        .num_experts_per_tok = mm.expert_used_count,
+        .moe_intermediate_size = mm.expert_ffn_len,
+        .shared_expert_intermediate_size = mm.shared_ffn_len,
+        .num_nextn_predict_layers = mm.nextn_predict_layers,
+    };
+    cfg.addEos(idx.ple_meta.eos_token_id);
+    if (mm.tok_eos_token_id) |eid| cfg.addEos(eid);
+    if (mm.tok_eot_token_id) |eid| cfg.addEos(eid);
+    return cfg;
 }
 
 /// Decodes a single raw GGUF weight row (`ne0` elements) into `dst[0..ne0]` F32 losslessly.
@@ -904,15 +1150,78 @@ pub fn readTokenRowsF32(
     const raw_row = try allocator.alloc(u8, @intCast(row_bytes));
     defer allocator.free(raw_row);
 
-    var shard = try idx.openShard(entry.shard_index);
-    defer shard.close();
-
     const n_rows: u64 = if (entry.n_dims >= 2) entry.dims[1] else 1;
     for (token_ids, 0..) |tid, ti| {
         if (@as(u64, tid) >= n_rows) return error.TokenOutOfRange;
         const off = entry.data_offset + @as(u64, tid) * row_bytes;
-        shard.readAt(off, raw_row) catch return error.ShardReadFailed;
+        try idx.readShardAt(entry.shard_index, off, raw_row);
         try dequantRowF32(raw_row, entry.ggml_type, out_f32[ti * row_elems ..][0..row_elems]);
+    }
+}
+
+/// Exact Qwen4 Layer-1 PLE Engram lookup (`ROCm/plasm` `k_ple_lookup` / `ple_hash.zig`):
+/// - If `per_layer_token_embd.weight` has `dims[0] == hidden_size`, falls back to direct row lookup.
+/// - If `dims[0] == 128` (`IQ4_NL` 16-head x 128-dim Engram table), computes the exact 3-gram hash
+///   with EOS (`eos_token_id`) reset using `prev_tokens = [tok[p-2], tok[p-1]]` (use `eos` at BOS),
+///   reads 16 x 128-elem rows per token via the cached `pack_fs.Shard` handle (zero open/close per step),
+///   and concatenates them into `out_f32[t * hidden_size ..]`.
+pub fn readPleEngramRowsF32(
+    allocator: Allocator,
+    idx: *const GgufIndex,
+    prev_tokens: [2]u32,
+    token_ids: []const u32,
+    hidden_size: usize,
+    out_f32: []f32,
+) ParseError!void {
+    const entry = idx.get("per_layer_token_embd.weight") orelse return error.MissingRequiredTensor;
+    if (entry.dims[0] == hidden_size) {
+        return readTokenRowsF32(allocator, idx, "per_layer_token_embd.weight", token_ids, hidden_size, out_f32);
+    }
+    const meta = idx.ple_meta;
+    const head_dim: usize = @intCast(entry.dims[0]);
+    const n_heads: usize = 16;
+    if (head_dim * n_heads != hidden_size) return error.InvalidTensorDims;
+    if (out_f32.len < token_ids.len * hidden_size) return error.TruncatedHeader;
+    if (!meta.isComplete()) return error.InvalidTensorDims;
+
+    const row_bytes: u64 = (entry.dims[0] / entry.ggml_type.blockSize()) * entry.ggml_type.blockBytes();
+    const raw_row = try allocator.alloc(u8, @intCast(row_bytes));
+    defer allocator.free(raw_row);
+
+    const n_rows: u64 = if (entry.n_dims >= 2) entry.dims[1] else 1;
+    const eos = meta.eos_token_id;
+    var p2: u32 = prev_tokens[0];
+    var p1: u32 = prev_tokens[1];
+
+    for (token_ids, 0..) |tok, ti| {
+        // Exact EOS-cut 3-gram context `[ctx0, ctx1, ctx2]` matching `ple_hash.zig::rowIdsFromWindow`
+        // and ROCm/plasm `k_ple_lookup.asm`: EOS only cuts ancestors (`p1`, `p2`), never `tok` itself.
+        const ctx0: u64 = tok;
+        const cut1 = (p1 == eos);
+        const ctx1: u64 = if (cut1) eos else p1;
+        const cut2 = cut1 or (p2 == eos);
+        const ctx2: u64 = if (cut2) eos else p2;
+
+        const m2: u64 = (ctx0 *% meta.multipliers[0]) ^ (ctx1 *% meta.multipliers[1]);
+        const m3: u64 = m2 ^ (ctx2 *% meta.multipliers[2]);
+
+        for (0..n_heads) |h_i| {
+            const voc = meta.head_vocab_sizes[h_i];
+            if (voc == 0) return error.InvalidTensorDims;
+            const mix = if (h_i < 8) m2 else m3;
+            const signed_mix: i64 = @bitCast(mix);
+            const voc_i64: i64 = @intCast(voc);
+            var rem_i: i64 = @rem(signed_mix, voc_i64);
+            if (rem_i < 0) rem_i += voc_i64;
+            const row_idx: u64 = @as(u64, @intCast(rem_i)) + meta.head_offsets[h_i];
+            if (row_idx >= n_rows) return error.TokenOutOfRange;
+            const off = entry.data_offset + row_idx * row_bytes;
+            try idx.readShardAt(entry.shard_index, off, raw_row);
+            const dst = out_f32[ti * hidden_size + h_i * head_dim ..][0..head_dim];
+            try dequantRowF32(raw_row, entry.ggml_type, dst);
+        }
+        p2 = p1;
+        p1 = tok;
     }
 }
 

@@ -13,6 +13,7 @@ const route = @import("route.zig");
 const kv_cache = @import("kv_cache.zig");
 const routes = @import("routes/root.zig");
 const ple_hash = @import("shared/ple_hash.zig");
+const gguf_weights = @import("shared/gguf_weights.zig");
 const suppress = @import("shared/suppress.zig");
 const pack_fs = @import("shared/pack_fs.zig");
 const call_telemetry = @import("shared/call_telemetry.zig");
@@ -104,10 +105,22 @@ pub const Engine = struct {
             else => error.ConfigReadFailed,
         };
         defer pack.deinit();
-        const cfg_bytes = (try readConfigFile(allocator, &pack, "config.json", 2 * 1024 * 1024)) orelse return error.ConfigFileNotFound;
-        defer allocator.free(cfg_bytes);
-
-        var cfg = try config.parseConfigJson(allocator, cfg_bytes);
+        var cfg: config.Config = undefined;
+        const cfg_bytes_opt = try readConfigFile(allocator, &pack, "config.json", 2 * 1024 * 1024);
+        defer if (cfg_bytes_opt) |b| allocator.free(b);
+        if (cfg_bytes_opt) |cfg_bytes| {
+            cfg = try config.parseConfigJson(allocator, cfg_bytes);
+        } else {
+            const has_gguf = gguf_weights.probeGgufWeights(allocator, params.model_dir) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.ConfigReadFailed,
+            };
+            if (!has_gguf) return error.ConfigFileNotFound;
+            cfg = gguf_weights.loadConfigFromGgufDir(allocator, params.model_dir) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.ConfigReadFailed,
+            };
+        }
 
         // Merge optional `generation_config.json` `eos_token_id` into the stop set ONLY
         // (preserving `cfg.ngram_eos` from `config.json` for PLE n-gram hashing).
@@ -148,7 +161,7 @@ pub const Engine = struct {
         var suppress_built = try suppress.buildSuppressMaskFromModelDir(
             allocator,
             params.model_dir,
-            cfg_bytes,
+            cfg_bytes_opt orelse "",
             cfg.eos_token_ids[0..cfg.num_eos_tokens],
             cfg.vocab_size,
             false,

@@ -200,51 +200,58 @@ pub const TensorRole = enum {
 pub const RoleKernelPair = struct {
     prefill: [:0]const u8,
     decode: [:0]const u8,
+    pf_grid_wg: u32 = 0,
 };
 
 /// Authoritative fail-closed table mapping `(TensorRole, WeightFormat)` to the exact
-/// AOT HSACO kernel pair `(prefill, decode)`. Returns `null` for any unsupported pair;
-/// callers MUST refuse checkpoints containing unlisted `(role, format)` combinations.
+/// AOT HSACO kernel pair `(prefill, decode)` and exact prefill workgroup grid `pf_grid_wg`.
+/// Returns `null` for any unsupported pair; callers MUST refuse checkpoints containing
+/// unlisted `(role, format)` combinations.
 pub fn resolveRoleKernel(role: TensorRole, fmt: WeightFormat) ?RoleKernelPair {
     return switch (role) {
         .hc_dn => switch (fmt) {
-            .q8_0 => .{ .prefill = "pf_gemm_hc_dn_c512", .decode = "k_gemv_q8_b8_k8192" },
+            .q8_0 => .{ .prefill = "pf_gemm_hc_dn_c512", .decode = "k_gemv_q8_b8_k8192", .pf_grid_wg = 80 },
             else => null,
         },
         .hc_up => switch (fmt) {
-            .q8_0 => .{ .prefill = "pf_gemm_hc_up_c512", .decode = "k_hc_up_mix_b8" },
+            .q8_0 => .{ .prefill = "pf_gemm_hc_up_c512", .decode = "k_hc_up_mix_b8", .pf_grid_wg = 2048 },
             else => null,
         },
         .qsa_q, .qsa_k, .qsa_v => switch (fmt) {
-            .q4_0 => .{ .prefill = "pf_gemm_qsa_in_c512", .decode = "k_gemv_q4_0_b8_fast" },
+            .q4_0 => .{ .prefill = "pf_gemm_qsa_in_c512", .decode = "k_gemv_q4_0_b8_fast", .pf_grid_wg = 1152 },
+            .q8_0 => .{ .prefill = "pf_gemm_qsa_in_q8_c512", .decode = "k_gemv_q8_b8_fast", .pf_grid_wg = 2304 },
             else => null,
         },
         .qsa_out => switch (fmt) {
-            .q4_0 => .{ .prefill = "pf_gemm_out_c512", .decode = "k_gemv_q4_0_b8_fast" },
+            .q4_0 => .{ .prefill = "pf_gemm_out_c512", .decode = "k_gemv_q4_0_b8_fast", .pf_grid_wg = 256 },
+            .q8_0 => .{ .prefill = "pf_gemm_out_q8_c512", .decode = "k_gemv_q8_b8_fast", .pf_grid_wg = 512 },
             else => null,
         },
         .gdn_in => switch (fmt) {
-            .q4_0 => .{ .prefill = "pf_gemm_gdn_in_c512", .decode = "k_gemv_q4_0_b8_fast" },
+            .q4_0 => .{ .prefill = "pf_gemm_gdn_in_c512", .decode = "k_gemv_q4_0_b8_fast", .pf_grid_wg = 1536 },
+            .q8_0 => .{ .prefill = "pf_gemm_gdn_in_q8_c512", .decode = "k_gemv_q8_b8_fast", .pf_grid_wg = 3072 },
             else => null,
         },
         .gdn_ba => switch (fmt) {
-            .q8_0 => .{ .prefill = "pf_gemm_gdn_ba_c512", .decode = "k_gemv_q8_b8_fast" },
+            .q8_0 => .{ .prefill = "pf_gemm_gdn_ba_c512", .decode = "k_gemv_q8_b8_fast", .pf_grid_wg = 16 },
             else => null,
         },
         .gdn_out => switch (fmt) {
-            .q4_0 => .{ .prefill = "pf_gemm_out_c512", .decode = "k_gemv_q4_0_b8_fast" },
+            .q4_0 => .{ .prefill = "pf_gemm_out_c512", .decode = "k_gemv_q4_0_b8_fast", .pf_grid_wg = 256 },
+            .q8_0 => .{ .prefill = "pf_gemm_out_q8_c512", .decode = "k_gemv_q8_b8_fast", .pf_grid_wg = 512 },
             else => null,
         },
         .indexer_q, .indexer_k => switch (fmt) {
-            .bf16 => .{ .prefill = "pf_gemm_bf16_indexer_c512", .decode = "qs_fusion_gemv_bf16_f32" },
+            .bf16 => .{ .prefill = "pf_gemm_bf16_indexer_c512", .decode = "qs_fusion_gemv_bf16_f32", .pf_grid_wg = 160 },
             else => null,
         },
         .ple_key, .ple_val => switch (fmt) {
-            .bf16 => .{ .prefill = "pf_gemm_bf16_ple_c512", .decode = "qs_fusion_gemv_bf16_f32" },
+            .bf16 => .{ .prefill = "pf_gemm_bf16_ple_c512", .decode = "qs_fusion_gemv_bf16_f32", .pf_grid_wg = 2560 },
             else => null,
         },
         .router => switch (fmt) {
-            .bf16 => .{ .prefill = "pf_gemm_bf16_router_c512", .decode = "qs_fusion_gemv_bf16_f32" },
+            .bf16 => .{ .prefill = "pf_gemm_bf16_router_c512", .decode = "qs_fusion_gemv_bf16_f32", .pf_grid_wg = 64 },
+            .f32 => .{ .prefill = "qs_fusion_gemv_f32_f32", .decode = "qs_fusion_gemv_f32_f32", .pf_grid_wg = 256 },
             else => null,
         },
         .moe_gu => switch (fmt) {
@@ -259,11 +266,13 @@ pub fn resolveRoleKernel(role: TensorRole, fmt: WeightFormat) ?RoleKernelPair {
             else => null,
         },
         .shexp_gu => switch (fmt) {
-            .q4_0 => .{ .prefill = "pf_gemm_shexp_gu_c512", .decode = "k_shexp_gu_q4_0_b8" },
+            .q4_0 => .{ .prefill = "pf_gemm_shexp_gu_c512", .decode = "k_shexp_gu_q4_0_b8", .pf_grid_wg = 128 },
+            .q8_0 => .{ .prefill = "pf_gemm_shexp_gu_q8_c512", .decode = "k_gemv_q8_b8_fast", .pf_grid_wg = 256 },
             else => null,
         },
         .shexp_dn => switch (fmt) {
-            .q4_0 => .{ .prefill = "pf_gemm_shexp_dn_c512", .decode = "k_gemv_q4_0_b8_k512" },
+            .q4_0 => .{ .prefill = "pf_gemm_shexp_dn_c512", .decode = "k_gemv_q4_0_b8_k512", .pf_grid_wg = 256 },
+            .q8_0 => .{ .prefill = "pf_gemm_shexp_dn_q8_c512", .decode = "k_gemv_q8", .pf_grid_wg = 512 },
             else => null,
         },
         .lm_head => switch (fmt) {
