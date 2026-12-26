@@ -1234,7 +1234,7 @@ pub const RdnaExecutor = struct {
             }
 
             pub fn setVal(self: *Enc, comptime T: type, ptr: *const T, slot: u32) RdnaExecutorError!void {
-                try self.sink.active_enc.?.setValue(T, ptr, slot);
+                try self.sink.active_enc.?.setBytes(@ptrCast(ptr), @sizeOf(T), slot);
             }
 
             pub fn launch(self: *Enc, name: []const u8, grid_x: u32, wg_x: u32) RdnaExecutorError!void {

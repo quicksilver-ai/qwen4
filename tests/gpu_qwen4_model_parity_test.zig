@@ -183,14 +183,15 @@ test "qwen4_model GPU 0-ULP parity: all 12 composable KGDAG kernels (PLE x6, Dyn
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             const dp: [6]u32 = .{ B, LB, H, KS, GS, stage };
-            enc.setPipeline(pso_dc);
+            const test_ticket = qs.op_contract.mintTestTicket();
+            try enc.bindPipeline(test_ticket, pso_dc);
             try enc.setTensorReadOnly(x_in, 0);
             try enc.setTensorReadOnly(base_w, 1);
             try enc.setTensorReadOnly(dyn_flat, 2);
             try enc.setTensorReadOnly(res, 3);
             try enc.setTensor(y_v1, 4);
             try enc.setValue([6]u32, &dp, 5);
-            try enc.dispatchThreadgroups(.{ (LB * H + 255) / 256, B, 1 }, .{ 256, 1, 1 });
+            try enc.launchThreadgroups(test_ticket, .{ (LB * H + 255) / 256, B, 1 }, .{ 256, 1, 1 });
 
             _ = try qwen4_model.dispatch.encodeDflash2DynConv(ctx.dev, &ctx.pipelines, &enc, .{
                 .x_in = x_in,
@@ -213,7 +214,8 @@ test "qwen4_model GPU 0-ULP parity: all 12 composable KGDAG kernels (PLE x6, Dyn
             var cb = try ctx.beginCommandBuffer(true);
             var enc = try cb.beginCompute();
             const rp: [6]u32 = .{ B, LB, H, KS, GS, @bitCast(eps) };
-            enc.setPipeline(pso_rms);
+            const test_ticket = qs.op_contract.mintTestTicket();
+            try enc.bindPipeline(test_ticket, pso_rms);
             try enc.setTensorReadOnly(x_in, 0);
             try enc.setTensorReadOnly(base_w, 1);
             try enc.setTensorReadOnly(dyn_flat, 2);
@@ -222,7 +224,7 @@ test "qwen4_model GPU 0-ULP parity: all 12 composable KGDAG kernels (PLE x6, Dyn
             try enc.setTensor(res_v1, 5);
             try enc.setTensor(norm_v1, 6);
             try enc.setValue([6]u32, &rp, 7);
-            try enc.dispatchThreadgroups(.{ 1, LB, B }, .{ H / 4, 1, 1 });
+            try enc.launchThreadgroups(test_ticket, .{ 1, LB, B }, .{ H / 4, 1, 1 });
 
             _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNorm(ctx.dev, &ctx.pipelines, &enc, .{
                 .x_in = x_in,
@@ -7397,7 +7399,8 @@ test "gpu parity: GDN s62_m62 ConvQkNorm + DecayBetaLinear + Stock matches serve
         .b_stride = 64,
         .b_off = 32,
     });
-    enc.setPipeline(pso_pre);
+    const test_ticket = qs.op_contract.mintTestTicket();
+    try enc.bindPipeline(test_ticket, pso_pre);
     try enc.setTensorReadOnly(qkv, 0);
     try enc.setTensorReadOnly(conv_st_ref_in, 1);
     try enc.setTensorReadOnly(conv_w, 2);
@@ -7410,7 +7413,7 @@ test "gpu parity: GDN s62_m62 ConvQkNorm + DecayBetaLinear + Stock matches serve
     try enc.setTensor(g_ref, 9);
     try enc.setTensor(beta_ref, 10);
     try enc.setTensor(conv_st_ref_out, 11);
-    try enc.dispatchThreadgroups(.{ 1, M, 2 * HK + HV }, .{ 32, 1, 1 });
+    try enc.launchThreadgroups(test_ticket, .{ 1, M, 2 * HK + HV }, .{ 32, 1, 1 });
     enc.memoryBarrierBuffers();
 
     _ = try qwen4_model.dispatch.encodeGdnStock(ctx.dev, &ctx.pipelines, &enc, .{
@@ -7425,7 +7428,7 @@ test "gpu parity: GDN s62_m62 ConvQkNorm + DecayBetaLinear + Stock matches serve
         .hk = HK,
         .hv = HV,
     });
-    enc.setPipeline(pso_stock);
+    try enc.bindPipeline(test_ticket, pso_stock);
     try enc.setTensorReadOnly(q_ref, 0);
     try enc.setTensorReadOnly(k_ref, 1);
     try enc.setTensorReadOnly(v_ref, 2);
@@ -7434,7 +7437,7 @@ test "gpu parity: GDN s62_m62 ConvQkNorm + DecayBetaLinear + Stock matches serve
     try enc.setTensorReadOnly(st_ref_in, 5);
     try enc.setTensor(y_ref, 6);
     try enc.setTensor(st_ref_out, 7);
-    try enc.dispatchThreadgroups(.{ 1, DK / 4, HV }, .{ 32, 4, 1 });
+    try enc.launchThreadgroups(test_ticket, .{ 1, DK / 4, HV }, .{ 32, 4, 1 });
     enc.end();
     _ = try cb.commitAndWait();
 
@@ -12545,4 +12548,243 @@ test "qwen4 #18 GPU parity: TopKFiniteF32 k=1 (V=248320 ties, suppress, suppress
     }
 
     std.debug.print("[qwen4 #18 GPU parity] PASS: TopKFiniteF32 k=1 (V=248320 ties/suppress/all-suppress/suppressed-NaN+Inf) & E2E GPU-vs-CPU plain greedy bit-exact\n", .{});
+}
+
+test "qwen4 #87 GPU E2E: Request.tool_gate forces opener at token 0 and after think_end (spec off vs spec on, drafting resumes)" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+
+    var probe_ctx = qs.Context.init(alloc) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    const ok_nax = probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax();
+    probe_ctx.deinit();
+    if (!ok_nax) return error.SkipZigTest;
+
+    var prev_depth_buf: [64:0]u8 = @splat(0);
+    const has_prev_depth = if (std.c.getenv("MLX_SERVE_QWEN4_MTP_DEPTH")) |p| blk_d: {
+        const s = std.mem.sliceTo(p, 0);
+        const n = @min(s.len, prev_depth_buf.len);
+        @memcpy(prev_depth_buf[0..n], s[0..n]);
+        prev_depth_buf[n] = 0;
+        break :blk_d true;
+    } else false;
+    defer {
+        if (has_prev_depth) {
+            _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", &prev_depth_buf, 1);
+        } else {
+            _ = unsetenv("MLX_SERVE_QWEN4_MTP_DEPTH");
+        }
+    }
+    _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "2", 1);
+
+    const dir = "/tmp/qwen4_test_issue87_tool_gate";
+    defer cwd.deleteTree(io, dir) catch {};
+
+    const cfg_json = try writeVerifyReady2LayerMtpPack(alloc, io, dir, 512, true, 0x8700);
+    defer alloc.free(cfg_json);
+
+    var dummy_ctx: u8 = 0;
+    const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = noopLog, .wake = noopWake };
+    const open_req: qwen4.vtable.Open = .{
+        .model_dir = qwen4.vtable.Str.of(dir),
+        .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+        .config_json = qwen4.vtable.Str.of(cfg_json),
+        .context = 32,
+        .max_concurrent = 1,
+        .memory_budget = 512 * 1024 * 1024,
+        .settings_json = .{},
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\"}"),
+        .host = &host,
+    };
+
+    const eng = qwen4.engine_entry.loadEngineV2();
+    var e_info: qwen4.engine_entry.Info = .{};
+    var e_v: qwen4.engine_entry.Verdict = .{};
+    const eh = eng.open.?(&open_req, &e_info, &e_v) orelse return error.TestUnexpectedResult;
+    defer eng.close.?(eh);
+    try std.testing.expect(e_v.isOk());
+    try std.testing.expect(e_info.caps.tool_gate);
+    try std.testing.expect(e_info.caps.drafts);
+
+    const SyncCol = struct {
+        mu: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        done: bool = false,
+        reason: qwen4.engine_entry.Reason = .failed,
+        stats: qwen4.engine_entry.Stats = .{},
+        toks: [32]u32 = @splat(0),
+        len: usize = 0,
+        fn onEvent(ctx_ptr: *anyopaque, _: u64, ev: *const qwen4.engine_entry.Event) callconv(.c) qwen4.engine_entry.Action {
+            const st: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            const t_io = std.Io.Threaded.global_single_threaded.io();
+            st.mu.lockUncancelable(t_io);
+            defer st.mu.unlock(t_io);
+            switch (ev.kind) {
+                .tokens => {
+                    for (ev.tokensSlice()) |tk| {
+                        if (st.len < st.toks.len) {
+                            st.toks[st.len] = tk;
+                            st.len += 1;
+                        }
+                    }
+                },
+                .finished => {
+                    st.done = true;
+                    st.reason = ev.reason;
+                    if (ev.has_stats != 0) st.stats = ev.stats;
+                    st.cond.broadcast(t_io);
+                },
+                else => {},
+            }
+            return .go;
+        }
+        fn wait(self: *@This(), wait_io: std.Io) void {
+            self.mu.lockUncancelable(wait_io);
+            while (!self.done) self.cond.waitUncancelable(wait_io, &self.mu);
+            self.mu.unlock(wait_io);
+        }
+    };
+
+    const prompt = [_]u32{ 5, 19, 43, 87, 131, 211 };
+
+    // Baseline unforced greedy run (spec off) so we can pick a guaranteed-distinct opener
+    // and pick `think_end` = a real token emitted naturally at decode index 2 (not 0 or 1).
+    var c_base: SyncCol = .{};
+    try std.testing.expect(eng.submit.?(eh, 1, &.{
+        .prompt = qwen4.vtable.Span(u32).of(&prompt),
+        .max_tokens = 12,
+        .no_drafts = true,
+        .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+    }, .{ .ctx = @ptrCast(&c_base), .event = SyncCol.onEvent }).isOk());
+    c_base.wait(io);
+    try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c_base.reason);
+    try std.testing.expectEqual(@as(usize, 12), c_base.len);
+
+    // Find the first index `think_idx >= 1` whose token hasn't appeared earlier in `c_base`
+    // (fallback: use index 0 if the synthetic pack repeats a single token).
+    var think_idx: usize = 0;
+    for (1..6) |cand| {
+        var seen_earlier = false;
+        for (0..cand) |j| {
+            if (c_base.toks[j] == c_base.toks[cand]) {
+                seen_earlier = true;
+                break;
+            }
+        }
+        if (!seen_earlier) {
+            think_idx = cand;
+            break;
+        }
+    }
+    const think_end_tok: u32 = c_base.toks[think_idx];
+
+    // Pick 3 opener tokens guaranteed distinct from `c_base.toks[0]`, `think_end_tok`, and EOS.
+    var opener = [_]u32{ 11, 22, 33 };
+    for (&opener, 0..) |*tk, i| {
+        var v: u32 = @intCast(17 + i * 13);
+        while (v == c_base.toks[0] or v == c_base.toks[think_idx + 1] or v == think_end_tok or
+            std.mem.indexOfScalar(u32, e_info.eosSlice(), v) != null)
+        {
+            v += 1;
+        }
+        tk.* = v;
+    }
+
+    // 1. Gate at token 0 (`think_end = no_token`), spec OFF vs spec ON.
+    const tg0: qwen4.engine_entry.ToolGate = .{
+        .opener = qwen4.vtable.Span(u32).of(&opener),
+        .names = .{},
+        .think_end = qwen4.engine_entry.no_token,
+    };
+    var c_tok0_plain: SyncCol = .{};
+    try std.testing.expect(eng.submit.?(eh, 10, &.{
+        .prompt = qwen4.vtable.Span(u32).of(&prompt),
+        .max_tokens = 10,
+        .no_drafts = true,
+        .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+        .tool_gate = &tg0,
+    }, .{ .ctx = @ptrCast(&c_tok0_plain), .event = SyncCol.onEvent }).isOk());
+    c_tok0_plain.wait(io);
+    try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c_tok0_plain.reason);
+    try std.testing.expectEqual(@as(usize, 10), c_tok0_plain.len);
+    try std.testing.expectEqualSlices(u32, &opener, c_tok0_plain.toks[0..3]);
+    try std.testing.expectEqual(@as(u32, 0), c_tok0_plain.stats.drafted);
+
+    var c_tok0_spec: SyncCol = .{};
+    try std.testing.expect(eng.submit.?(eh, 11, &.{
+        .prompt = qwen4.vtable.Span(u32).of(&prompt),
+        .max_tokens = 10,
+        .no_drafts = false,
+        .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+        .tool_gate = &tg0,
+    }, .{ .ctx = @ptrCast(&c_tok0_spec), .event = SyncCol.onEvent }).isOk());
+    c_tok0_spec.wait(io);
+    try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c_tok0_spec.reason);
+    try std.testing.expectEqual(@as(usize, 10), c_tok0_spec.len);
+    try std.testing.expectEqualSlices(u32, &opener, c_tok0_spec.toks[0..3]);
+    try std.testing.expectEqualSlices(u32, c_tok0_plain.toks[0..10], c_tok0_spec.toks[0..10]);
+    try std.testing.expect(c_tok0_spec.stats.drafted >= 2);
+
+    // 2. Gate after `think_end` (`think_end = think_end_tok`), spec OFF vs spec ON.
+    const tg_think: qwen4.engine_entry.ToolGate = .{
+        .opener = qwen4.vtable.Span(u32).of(&opener),
+        .names = .{},
+        .think_end = think_end_tok,
+    };
+    const total_think_toks: u32 = @intCast(think_idx + 1 + opener.len + 5);
+    var c_th_plain: SyncCol = .{};
+    try std.testing.expect(eng.submit.?(eh, 20, &.{
+        .prompt = qwen4.vtable.Span(u32).of(&prompt),
+        .max_tokens = total_think_toks,
+        .no_drafts = true,
+        .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+        .tool_gate = &tg_think,
+    }, .{ .ctx = @ptrCast(&c_th_plain), .event = SyncCol.onEvent }).isOk());
+    c_th_plain.wait(io);
+    try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c_th_plain.reason);
+    try std.testing.expectEqual(@as(usize, total_think_toks), c_th_plain.len);
+    try std.testing.expectEqualSlices(u32, c_base.toks[0 .. think_idx + 1], c_th_plain.toks[0 .. think_idx + 1]);
+    try std.testing.expectEqualSlices(u32, &opener, c_th_plain.toks[think_idx + 1 .. think_idx + 1 + opener.len]);
+    try std.testing.expectEqual(@as(u32, 0), c_th_plain.stats.drafted);
+
+    var c_th_spec: SyncCol = .{};
+    try std.testing.expect(eng.submit.?(eh, 21, &.{
+        .prompt = qwen4.vtable.Span(u32).of(&prompt),
+        .max_tokens = total_think_toks,
+        .no_drafts = false,
+        .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+        .tool_gate = &tg_think,
+    }, .{ .ctx = @ptrCast(&c_th_spec), .event = SyncCol.onEvent }).isOk());
+    c_th_spec.wait(io);
+    try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c_th_spec.reason);
+    try std.testing.expectEqual(@as(usize, total_think_toks), c_th_spec.len);
+    try std.testing.expectEqualSlices(u32, c_th_plain.toks[0..total_think_toks], c_th_spec.toks[0..total_think_toks]);
+    try std.testing.expect(c_th_spec.stats.drafted >= 2);
+
+    // 3. Real engine submit rejects `names.len > 0` fail-closed.
+    const fn_names = [_]qwen4.vtable.Str{qwen4.vtable.Str.of("get_weather")};
+    const tg_names: qwen4.engine_entry.ToolGate = .{
+        .opener = qwen4.vtable.Span(u32).of(&opener),
+        .names = qwen4.vtable.Span(qwen4.vtable.Str).of(&fn_names),
+        .think_end = qwen4.engine_entry.no_token,
+    };
+    var c_unused: SyncCol = .{};
+    try std.testing.expectEqual(
+        qwen4.engine_entry.Verdict.Code.unsupported,
+        eng.submit.?(eh, 30, &.{
+            .prompt = qwen4.vtable.Span(u32).of(&prompt),
+            .max_tokens = 8,
+            .tool_gate = &tg_names,
+        }, .{ .ctx = @ptrCast(&c_unused), .event = SyncCol.onEvent }).code,
+    );
+
+    std.debug.print("[qwen4 #87 GPU E2E] PASS: tool_gate token-0 + post-think_end (idx={d}, tok={d}) spec-off/spec-on bit-exact, drafted_tok0={d}, drafted_think={d}\n", .{
+        think_idx,
+        think_end_tok,
+        c_tok0_spec.stats.drafted,
+        c_th_spec.stats.drafted,
+    });
 }
