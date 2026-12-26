@@ -22,7 +22,7 @@ fn planPack(limits: mw.ServeLimits, change: ?Change, refusal_out: ?*mw.Refusal) 
     var config_json = pack.config_json;
     var idx: qwen4.checkpoint_loader.CheckpointIndex = .{
         .allocator = a,
-        .shard_paths = &.{},
+        .shard_names = &.{},
         .manifests = &.{},
         .tensors = .empty,
         .ple_shard_count = 0,
