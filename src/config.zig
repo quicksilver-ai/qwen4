@@ -277,8 +277,16 @@ pub const Config = struct {
 
     /// Refuses values that later code would divide by, convert or multiply without a check.
     fn validate(self: *const Config) error{InvalidGeometry}!void {
-        // The per-layer tables of the executors have this fixed length.
-        if (self.num_hidden_layers > self.layer_is_global.len) return error.InvalidGeometry;
+        // The executors have tables of this fixed length: one kind for the full-attention layers, counted
+        // here, and one for the GDN layers, which `routes/types.zig` counts (`MAX_GDN_LAYERS`).
+        const table_len = self.layer_is_global.len;
+        if (self.num_hidden_layers > 2 * table_len) return error.InvalidGeometry;
+        if (self.has_explicit_layer_types and self.num_hidden_layers > table_len) return error.InvalidGeometry;
+        var full_layers: usize = 0;
+        for (0..self.num_hidden_layers) |layer| {
+            if (self.isFullAttnLayer(@intCast(layer))) full_layers += 1;
+        }
+        if (full_layers > table_len) return error.InvalidGeometry;
         const rotary = self.partial_rotary_factor;
         if (!(rotary >= 0.0 and rotary <= 1.0)) return error.InvalidGeometry;
         for ([_]f32{ self.rms_norm_eps, self.rope_theta }) |v| {
@@ -783,8 +791,26 @@ test "config (#44): values that would overflow, trap or run forever are refused"
             try testing.expectError(error.InvalidGeometry, parseConfigJson(testing.allocator, json));
         }
     }
-    const too_many_layers = "{\"model_type\":\"qwen4_moe\",\"vocab_size\":512,\"hidden_size\":2048,\"num_hidden_layers\":129,\"num_attention_heads\":16}";
-    try testing.expectError(error.InvalidGeometry, parseConfigJson(testing.allocator, too_many_layers));
+    const layer_cases = [_]struct { layers: u32, extra: []const u8, ok: bool }{
+        .{ .layers = 128, .extra = "\"full_attention_interval\":1", .ok = true },
+        .{ .layers = 129, .extra = "\"full_attention_interval\":1", .ok = false },
+        // 42 full-attention and 128 GDN layers.
+        .{ .layers = 170, .extra = "\"full_attention_interval\":4", .ok = true },
+        .{ .layers = 257, .extra = "\"full_attention_interval\":4", .ok = false },
+        // The kind of layer 129 would be a guess.
+        .{ .layers = 129, .extra = "\"layer_types\":[\"linear_attention\"]", .ok = false },
+    };
+    for (layer_cases) |c| {
+        const json = try std.fmt.allocPrint(testing.allocator, "{{\"model_type\":\"qwen4_moe\",\"vocab_size\":512,\"hidden_size\":2048," ++
+            "\"num_attention_heads\":16,\"num_hidden_layers\":{d},{s}}}", .{ c.layers, c.extra });
+        defer testing.allocator.free(json);
+        errdefer std.debug.print("{s}\n", .{json});
+        if (c.ok) {
+            _ = try parseConfigJson(testing.allocator, json);
+        } else {
+            try testing.expectError(error.InvalidGeometry, parseConfigJson(testing.allocator, json));
+        }
+    }
 }
 
 test "config: parses HINT4L/HINT8 pack and detects PackFormat.hint8" {
