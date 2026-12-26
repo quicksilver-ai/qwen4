@@ -54,6 +54,10 @@ struct PleGateSigCore {
         coord.col_idx = flat;
         const float gate_sum = Binding::eval_in(b, p, coord);
         const float g_sc = float(bfloat(gate_sum * inv_sqrt_h));
+        if (metal::isnan(g_sc)) {
+            (void)Binding::eval_store(g_sc, b, p, coord);
+            return;
+        }
         const float g_abs = metal::fabs(g_sc);
         const float g_floor = float(bfloat(1e-6f));
         const float g_max = metal::fmax(g_abs, g_floor);
