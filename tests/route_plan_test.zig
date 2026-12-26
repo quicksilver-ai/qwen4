@@ -187,8 +187,16 @@ test "routes/rdna: validates RDNA GGUF pack, binds Qwen4 RDNA HSACO kernels, and
         .shexp_dn = .q6_k,
     }));
     try testing.expectError(error.UnsupportedTensorFormat, qwen4.routes.rdna.layerPlanForFormats(cfg, 0, true, .{
-        .shexp_gu = .q8_0,
+        .shexp_gu = .q6_k,
     }));
+    const q8_trunk = try qwen4.routes.rdna.layerPlanForFormats(cfg, 0, true, .{
+        .in_proj = .q8_0,
+        .out_proj = .q8_0,
+        .shexp_gu = .q8_0,
+        .shexp_dn = .q8_0,
+    });
+    try testing.expectEqualStrings("pf_gemm_gdn_in_q8_c512", q8_trunk.qkv_graph);
+    try testing.expectEqualStrings("pf_gemm_out_q8_c512", q8_trunk.o_proj_graph);
     var cfg_dense = cfg;
     cfg_dense.num_experts = 0;
     try testing.expectError(error.UnsupportedTensorFormat, qwen4.routes.rdna.layerPlanForFormats(cfg_dense, 0, true, .{
