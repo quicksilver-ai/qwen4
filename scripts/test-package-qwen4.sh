@@ -316,6 +316,32 @@ else
   fail "P4 non-system otool -L refusal" "rc=$rc out=$out"
 fi
 
+# P4b: path-traversal /usr/lib/../../opt/x.dylib dependency refused.
+MOCK_TRAV_DEPS="$TMP/mock-trav-deps"
+mkdir -p "$MOCK_TRAV_DEPS"
+cat > "$MOCK_TRAV_DEPS/otool" <<'SH'
+#!/bin/sh
+if [ "$1" = "-L" ]; then
+  echo "libqwen4.dylib:"
+  echo "	@rpath/libqwen4.dylib (compatibility version 0.0.0, current version 0.0.0)"
+  echo "	/usr/lib/../../opt/x.dylib (compatibility version 1.0.0, current version 1.0.0)"
+  echo "	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1351.0.0)"
+  exit 0
+fi
+exec /usr/bin/otool "$@"
+SH
+chmod 755 "$MOCK_TRAV_DEPS/otool"
+OUT_P4B="$TMP/out-p4b"
+rc=0
+out="$(PATH="$MOCK_TRAV_DEPS:$PATH" ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libqwen4_ok.dylib" FAKE_ZIG_AOT_JSON="$FIXTURES/aot_ok.json" \
+  bash "$SANDBOX/scripts/package-qwen4.sh" --out-dir "$OUT_P4B" darwin-arm64-metal-apple10 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && [ ! -e "$OUT_P4B/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz" ] \
+   && grep -Fq "forbidden non-system dylib dependency: /usr/lib/../../opt/x.dylib" <<< "$out"; then
+  pass "P4b path-traversal /usr/lib/../../opt/x.dylib dependency refused"
+else
+  fail "P4b path-traversal dependency refusal" "rc=$rc out=$out"
+fi
+
 # P5: LC_BUILD_VERSION minos > 26.2 refused.
 MOCK_BAD_MINOS="$TMP/mock-bad-minos"
 mkdir -p "$MOCK_BAD_MINOS"
@@ -433,6 +459,88 @@ if [ "$rc" -ne 0 ] && [ ! -e "$OUT_P9/qwen4-${VERSION}-darwin-arm64-metal-apple1
   pass "P9 forbidden absolute LC_RPATH entry refused"
 else
   fail "P9 LC_RPATH refusal" "rc=$rc out=$out"
+fi
+
+# P9b: relative @loader_path/../lib LC_RPATH entry accepted (matching #1735).
+MOCK_OK_RPATH="$TMP/mock-ok-rpath"
+mkdir -p "$MOCK_OK_RPATH"
+cat > "$MOCK_OK_RPATH/otool" <<'SH'
+#!/bin/sh
+if [ "$1" = "-l" ]; then
+  cat <<'EOF'
+      cmd LC_BUILD_VERSION
+  cmdsize 32
+ platform 1
+    minos 26.2
+      sdk 27.2
+   ntools 1
+      cmd LC_RPATH
+  cmdsize 32
+     path @loader_path/../lib (offset 12)
+      cmd LC_CODE_SIGNATURE
+EOF
+  exit 0
+fi
+exec /usr/bin/otool "$@"
+SH
+chmod 755 "$MOCK_OK_RPATH/otool"
+OUT_P9B="$TMP/out-p9b"
+rc=0
+out="$(PATH="$MOCK_OK_RPATH:$PATH" ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libqwen4_ok.dylib" FAKE_ZIG_AOT_JSON="$FIXTURES/aot_ok.json" \
+  bash "$SANDBOX/scripts/package-qwen4.sh" --out-dir "$OUT_P9B" darwin-arm64-metal-apple10 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] && [ -f "$OUT_P9B/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz" ]; then
+  pass "P9b @loader_path/../lib LC_RPATH entry accepted"
+else
+  fail "P9b @loader_path/../lib LC_RPATH acceptance" "rc=$rc out=$out"
+fi
+
+# P10: bad LC_ID_DYLIB remaining after normalization refused.
+MOCK_BAD_ID="$TMP/mock-bad-id"
+mkdir -p "$MOCK_BAD_ID"
+cat > "$MOCK_BAD_ID/otool" <<'SH'
+#!/bin/sh
+if [ "$1" = "-D" ]; then
+  echo "libqwen4.dylib:"
+  echo "/tmp/still-bad/libqwen4.dylib"
+  exit 0
+fi
+exec /usr/bin/otool "$@"
+SH
+chmod 755 "$MOCK_BAD_ID/otool"
+OUT_P10="$TMP/out-p10"
+rc=0
+out="$(PATH="$MOCK_BAD_ID:$PATH" ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libqwen4_ok.dylib" FAKE_ZIG_AOT_JSON="$FIXTURES/aot_ok.json" \
+  bash "$SANDBOX/scripts/package-qwen4.sh" --out-dir "$OUT_P10" darwin-arm64-metal-apple10 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && [ ! -e "$OUT_P10/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz" ] \
+   && grep -Fq "LC_ID_DYLIB is '/tmp/still-bad/libqwen4.dylib', expected '@rpath/libqwen4.dylib'" <<< "$out"; then
+  pass "P10 bad LC_ID_DYLIB refused"
+else
+  fail "P10 bad LC_ID_DYLIB refusal" "rc=$rc out=$out"
+fi
+
+# P11: failing codesign --verify --strict refused.
+MOCK_BAD_SIGN="$TMP/mock-bad-sign"
+mkdir -p "$MOCK_BAD_SIGN"
+cat > "$MOCK_BAD_SIGN/codesign" <<'SH'
+#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "--verify" ]; then
+    echo "libqwen4.dylib: invalid signature (mock)" >&2
+    exit 1
+  fi
+done
+exec /usr/bin/codesign "$@"
+SH
+chmod 755 "$MOCK_BAD_SIGN/codesign"
+OUT_P11="$TMP/out-p11"
+rc=0
+out="$(PATH="$MOCK_BAD_SIGN:$PATH" ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libqwen4_ok.dylib" FAKE_ZIG_AOT_JSON="$FIXTURES/aot_ok.json" \
+  bash "$SANDBOX/scripts/package-qwen4.sh" --out-dir "$OUT_P11" darwin-arm64-metal-apple10 2>&1)" || rc=$?
+if [ "$rc" -ne 0 ] && [ ! -e "$OUT_P11/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz" ] \
+   && grep -Fq "invalid signature (mock)" <<< "$out"; then
+  pass "P11 failing codesign --verify --strict refused"
+else
+  fail "P11 codesign --verify refusal" "rc=$rc out=$out"
 fi
 
 echo "package-qwen4 tests: ${PASS} passed, ${FAIL} failed"

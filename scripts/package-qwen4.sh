@@ -23,6 +23,13 @@ usage() {
   exit 2
 }
 
+has_dotdot_segment() {
+  case "$1" in
+    ".."|"../"*|*"/.."|*"/../"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --out-dir)
@@ -74,6 +81,26 @@ version="$(awk '/^  version: / {print $2; exit}' "$manifest_path")"
   exit 1
 }
 
+# Read declared `entrypoints.metal.library` from `quickpack.yaml` and expand `{ext}` -> `.dylib`.
+lib_template="$(awk '
+  /^entrypoints:/ { in_ep=1; next }
+  in_ep && /^[^[:space:]]/ { in_ep=0 }
+  in_ep && /^  metal:/ { in_metal=1; next }
+  in_metal && /^  [^[:space:]]/ { in_metal=0 }
+  in_metal && /^    library:/ { print $2; exit }
+' "$manifest_path")"
+[[ -n "$lib_template" ]] || {
+  echo "package-qwen4: missing entrypoints.metal.library in $manifest_path" >&2
+  exit 1
+}
+lib_rel="${lib_template//\{ext\}/.dylib}"
+if [[ "$lib_rel" == /* ]] || has_dotdot_segment "$lib_rel" || [[ "$lib_rel" != *.dylib ]]; then
+  echo "package-qwen4: invalid expanded library path '$lib_rel' from $manifest_path" >&2
+  exit 1
+fi
+lib_basename="$(basename "$lib_rel")"
+expected_id="@rpath/${lib_basename}"
+
 # Read canonical ABI versions (Engine ABI v2 / Model ABI v3) from the repo's ABI contract.
 engine_abi="2"
 model_abi="3"
@@ -88,6 +115,12 @@ for req_file in LICENSE NOTICE THIRD-PARTY-MLX.txt; do
   [[ -f "$req_file" ]] || { echo "package-qwen4: missing required license/notice file: $req_file" >&2; exit 1; }
 done
 
+zig_ver="$("$zig" version)"
+[[ -n "$zig_ver" ]] || {
+  echo "package-qwen4: '$zig version' returned empty output" >&2
+  exit 1
+}
+
 mkdir -p "$out_dir"
 out_dir="$(cd "$out_dir" && pwd)"
 stage="$(mktemp -d "$out_dir/.build-qwen4.XXXXXX")"
@@ -100,7 +133,7 @@ build_out="$stage/build-out"
   "-Dtarget=$triple" \
   --prefix "$build_out"
 
-built_dylib="$build_out/lib/libqwen4.dylib"
+built_dylib="$build_out/lib/${lib_basename}"
 [[ -f "$built_dylib" ]] || {
   echo "package-qwen4: build did not produce $built_dylib" >&2
   exit 1
@@ -127,17 +160,15 @@ print(f"qwen4: AOT Metal receipt verified (units={doc['unit_count']}, archives={
 PY
 
 pkg_root="$stage/pkg"
-mkdir -p "$pkg_root/zig-out/lib"
+staged_dylib="$pkg_root/$lib_rel"
+mkdir -p "$(dirname "$staged_dylib")"
 cp "$manifest_path" "$pkg_root/quickpack.yaml"
 cp LICENSE "$pkg_root/LICENSE"
 cp NOTICE "$pkg_root/NOTICE"
 cp THIRD-PARTY-MLX.txt "$pkg_root/THIRD-PARTY-MLX.txt"
-cp "$built_dylib" "$pkg_root/zig-out/lib/libqwen4.dylib"
+cp "$built_dylib" "$staged_dylib"
 chmod 0644 "$pkg_root/quickpack.yaml" "$pkg_root/LICENSE" "$pkg_root/NOTICE" "$pkg_root/THIRD-PARTY-MLX.txt"
-chmod 0755 "$pkg_root/zig-out/lib/libqwen4.dylib"
-
-staged_dylib="$pkg_root/zig-out/lib/libqwen4.dylib"
-expected_id="@rpath/libqwen4.dylib"
+chmod 0755 "$staged_dylib"
 
 # 1. Verify Mach-O 64-bit arm64 MH_DYLIB header (magic=cffaedfe, cputype=0c000001, filetype=06000000).
 verify_macho_arm64_dylib_header() {
@@ -161,16 +192,16 @@ verify_macho_arm64_dylib_header() {
 
 verify_macho_arm64_dylib_header "$staged_dylib"
 
-# 2. Normalize LC_ID_DYLIB to @rpath/libqwen4.dylib and ensure valid ad-hoc signature (D1).
+# 2. Normalize LC_ID_DYLIB to @rpath/<lib>.dylib and ensure valid ad-hoc signature (D1).
 current_id="$(otool -D "$staged_dylib" | sed -n '2p' | awk '{print $1}')"
 if [[ "$current_id" != "$expected_id" ]]; then
   install_name_tool -id "$expected_id" "$staged_dylib"
   codesign --force --sign - "$staged_dylib"
 fi
 
-# 3. Verify LC_ID_DYLIB, system-only otool -L dependencies, minos <= 26.2, and LC_CODE_SIGNATURE.
+# 3. Verify LC_ID_DYLIB, system-only otool -L (no `..`), minos <= 26.2, LC_RPATH, LC_CODE_SIGNATURE.
 actual_id="$(otool -D "$staged_dylib" | sed -n '2p' | awk '{print $1}')"
-if [[ "$actual_id" != "$expected_id" ]]; then
+if [[ "$actual_id" != "$expected_id" ]] || has_dotdot_segment "$actual_id"; then
   echo "package-qwen4: LC_ID_DYLIB is '${actual_id:-missing}', expected '$expected_id'" >&2
   exit 1
 fi
@@ -179,9 +210,14 @@ echo "qwen4: LC_ID_DYLIB $actual_id"
 bad_deps=0
 while IFS= read -r dep_line; do
   dep="${dep_line%% (*}"
-  dep="$(printf '%s' "$dep" | awk '{$1=$1; print}')"
+  dep="$(awk '{$1=$1; print}' <<< "$dep")"
   [[ -z "$dep" ]] && continue
   if [[ "$dep" == "$expected_id" ]]; then
+    continue
+  fi
+  if has_dotdot_segment "$dep"; then
+    echo "package-qwen4: forbidden non-system dylib dependency: $dep" >&2
+    bad_deps=1
     continue
   fi
   case "$dep" in
@@ -201,33 +237,28 @@ if [[ -z "$minos" ]] || [[ ! "$minos" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]]; then
   echo "package-qwen4: invalid or missing LC_BUILD_VERSION minos '${minos:-missing}'" >&2
   exit 1
 fi
-python3 - "$minos" "$macos_min" <<'PY'
-import sys
-def parse_ver(s: str) -> tuple[int, ...]:
-    parts = [int(p) for p in s.split(".")]
-    while len(parts) < 3:
-        parts.append(0)
-    return tuple(parts)
-got = parse_ver(sys.argv[1])
-want = parse_ver(sys.argv[2])
-if got > want:
-    print(f"package-qwen4: LC_BUILD_VERSION minos is '{sys.argv[1]}', exceeds min_os '{sys.argv[2]}'", file=sys.stderr)
-    sys.exit(1)
-PY
-echo "qwen4: minos $minos (<= $macos_min)"
-
-if ! grep -Fq "cmd LC_CODE_SIGNATURE" <<< "$otool_l_out"; then
-  echo "package-qwen4: missing LC_CODE_SIGNATURE load command" >&2
+if ! awk -v got="$minos" -v want="$macos_min" '
+  BEGIN {
+    ng = split(got, g, ".")
+    nw = split(want, w, ".")
+    for (i = 1; i <= 3; i++) {
+      gv = (i <= ng) ? g[i] + 0 : 0
+      wv = (i <= nw) ? w[i] + 0 : 0
+      if (gv < wv) exit 0
+      if (gv > wv) exit 1
+    }
+    exit 0
+  }
+'; then
+  echo "package-qwen4: LC_BUILD_VERSION minos is '$minos', exceeds min_os '$macos_min'" >&2
   exit 1
 fi
+echo "qwen4: minos $minos (<= $macos_min)"
+
 bad_rpaths=0
 while IFS= read -r rpath_val; do
   [[ -z "$rpath_val" ]] && continue
   case "$rpath_val" in
-    *".."*)
-      echo "package-qwen4: forbidden LC_RPATH entry: $rpath_val" >&2
-      bad_rpaths=1
-      ;;
     @loader_path|@loader_path/*|@executable_path|@executable_path/*) ;;
     *)
       echo "package-qwen4: forbidden LC_RPATH entry: $rpath_val" >&2
@@ -236,13 +267,18 @@ while IFS= read -r rpath_val; do
   esac
 done < <(awk '/cmd LC_RPATH/,/path / { if ($1 == "path") print $2 }' <<< "$otool_l_out")
 [[ "$bad_rpaths" -eq 0 ]] || exit 1
+
+if ! grep -Fq "cmd LC_CODE_SIGNATURE" <<< "$otool_l_out"; then
+  echo "package-qwen4: missing LC_CODE_SIGNATURE load command" >&2
+  exit 1
+fi
 codesign --verify --strict "$staged_dylib"
 echo "qwen4: LC_CODE_SIGNATURE verified (ad-hoc D1)"
 
 # 4. Pack deterministic flat-root tarball (`qwen4-<ver>-darwin-arm64-metal-apple10.tar.gz`).
 archive="qwen4-${version}-${target}.tar.gz"
 python3 - "$pkg_root" "$stage/$archive" <<'PY'
-import gzip, os, sys, tarfile
+import gzip, os, stat, sys, tarfile
 
 pkg_root = sys.argv[1]
 out_path = sys.argv[2]
@@ -253,101 +289,157 @@ for dirpath, dirnames, filenames in os.walk(pkg_root):
     filenames.sort()
     for fname in filenames:
         full = os.path.join(dirpath, fname)
-        if os.path.islink(full) or not os.path.isfile(full):
+        st = os.lstat(full)
+        if not stat.S_ISREG(st.st_mode):
             print(f"package-qwen4: refusing non-regular staged file: {full}", file=sys.stderr)
             sys.exit(1)
         rel = os.path.relpath(full, pkg_root).replace(os.sep, "/")
-        entries.append((rel, full))
+        entries.append((rel, full, st))
 
 entries.sort(key=lambda x: x[0])
 
 with open(out_path, "wb") as raw_f:
     with gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, mtime=0) as gz_f:
         with tarfile.open(fileobj=gz_f, mode="w", format=tarfile.USTAR_FORMAT) as tf:
-            for rel, full in entries:
+            for rel, full, st in entries:
                 ti = tarfile.TarInfo(name=rel)
-                st = os.stat(full)
                 ti.size = st.st_size
                 ti.mtime = 0
                 ti.uid = 0
                 ti.gid = 0
                 ti.uname = ""
                 ti.gname = ""
-                ti.mode = 0o755 if rel.endswith(".dylib") else 0o644
+                ti.mode = 0o755 if (st.st_mode & 0o111) else 0o644
                 with open(full, "rb") as src:
                     tf.addfile(ti, src)
 PY
 
-# 5. Extract and verify byte-exact round-trip + zero extra files/symlinks.
+# 5. Extract and verify exact file list + byte-exact round-trip (zero missing, zero extra, zero symlinks).
 extracted="$stage/extracted"
 mkdir -p "$extracted"
 tar -xzf "$stage/$archive" -C "$extracted"
-for rel in LICENSE NOTICE THIRD-PARTY-MLX.txt quickpack.yaml zig-out/lib/libqwen4.dylib; do
-  [[ -f "$extracted/$rel" && ! -L "$extracted/$rel" ]] || {
-    echo "package-qwen4: extracted archive missing regular file: $rel" >&2
-    exit 1
-  }
-  cmp "$pkg_root/$rel" "$extracted/$rel"
-done
+python3 - "$pkg_root" "$extracted" LICENSE NOTICE THIRD-PARTY-MLX.txt quickpack.yaml "$lib_rel" <<'PY'
+import filecmp, os, stat, sys
 
-# 6. Zero-Zig, zero-Xcode dlopen + qs_engine_plugin_init_v2 smoke test.
-# Resolve the real Python binary so macOS's `/usr/bin/python3` xcrun shim is bypassed
-# when `DEVELOPER_DIR=/nonexistent` is enforced.
-real_python="$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))')"
+pkg_root, extracted = sys.argv[1], sys.argv[2]
+expected = sorted(sys.argv[3:])
+found = []
+for dirpath, dirnames, filenames in os.walk(extracted):
+    dirnames.sort()
+    filenames.sort()
+    for dname in dirnames:
+        dfull = os.path.join(dirpath, dname)
+        if os.path.islink(dfull):
+            print(f"package-qwen4: refusing symlink directory in extracted archive: {dfull}", file=sys.stderr)
+            sys.exit(1)
+    for fname in filenames:
+        full = os.path.join(dirpath, fname)
+        st = os.lstat(full)
+        if not stat.S_ISREG(st.st_mode):
+            print(f"package-qwen4: refusing non-regular entry in extracted archive: {full}", file=sys.stderr)
+            sys.exit(1)
+        rel = os.path.relpath(full, extracted).replace(os.sep, "/")
+        found.append(rel)
+found.sort()
+if found != expected:
+    print(f"package-qwen4: extracted file list mismatch: got {found}, expected {expected}", file=sys.stderr)
+    sys.exit(1)
+for rel in expected:
+    if not filecmp.cmp(os.path.join(pkg_root, rel), os.path.join(extracted, rel), shallow=False):
+        print(f"package-qwen4: extracted file differs from staged copy: {rel}", file=sys.stderr)
+        sys.exit(1)
+PY
+
+# 6. Zero-Zig, zero-Xcode, zero-Python standalone C dlopen + qs_engine_plugin_init_v2 smoke test.
+cat > "$stage/dlopen_smoke.c" <<'EOF'
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef int (*init_v2_fn)(void*, uint32_t, uint32_t*);
+
+int main(int argc, char** argv) {
+    if (argc != 3) {
+        fprintf(stderr, "usage: dlopen_smoke <dylib> <expected_engine_abi>\n");
+        return 2;
+    }
+    const char* dylib_path = argv[1];
+    unsigned long want_abi = strtoul(argv[2], NULL, 10);
+
+    void* handle = dlopen(dylib_path, RTLD_NOW | RTLD_LOCAL);
+    if (!handle) {
+        fprintf(stderr, "package-qwen4: dlopen(%s) failed: %s\n", dylib_path, dlerror());
+        return 1;
+    }
+    init_v2_fn init_fn = (init_v2_fn)dlsym(handle, "qs_engine_plugin_init_v2");
+    if (!init_fn) {
+        fprintf(stderr, "package-qwen4: missing qs_engine_plugin_init_v2: %s\n", dlerror());
+        dlclose(handle);
+        return 1;
+    }
+
+    uint8_t small_buf[8];
+    uint32_t written = 0;
+    memset(small_buf, 0, sizeof(small_buf));
+    if (init_fn(small_buf, (uint32_t)sizeof(small_buf), &written) == 0) {
+        fprintf(stderr, "package-qwen4: qs_engine_plugin_init_v2 unexpectedly accepted 8-byte buffer\n");
+        dlclose(handle);
+        return 1;
+    }
+
+    uint8_t eng_buf[4096];
+    memset(eng_buf, 0, sizeof(eng_buf));
+    written = 0;
+    int rc = init_fn(eng_buf, (uint32_t)sizeof(eng_buf), &written);
+    if (rc != 0) {
+        fprintf(stderr, "package-qwen4: qs_engine_plugin_init_v2 failed with rc=%d\n", rc);
+        dlclose(handle);
+        return 1;
+    }
+    if (written < 8u || written > (uint32_t)sizeof(eng_buf)) {
+        fprintf(stderr, "package-qwen4: invalid Engine written size %u\n", written);
+        dlclose(handle);
+        return 1;
+    }
+    uint32_t size_val = 0;
+    uint32_t ver_val = 0;
+    memcpy(&size_val, eng_buf, sizeof(size_val));
+    memcpy(&ver_val, eng_buf + 4, sizeof(ver_val));
+    if (size_val != written) {
+        fprintf(stderr, "package-qwen4: Engine.size=%u != written=%u\n", size_val, written);
+        dlclose(handle);
+        return 1;
+    }
+    if (ver_val != (uint32_t)want_abi) {
+        fprintf(stderr, "package-qwen4: Engine.version=%u, expected %lu\n", ver_val, want_abi);
+        dlclose(handle);
+        return 1;
+    }
+    printf("qwen4: zero-Zig/zero-Xcode dlopen smoke PASS (engine_abi=%u, table_bytes=%u)\n", ver_val, written);
+    dlclose(handle);
+    return 0;
+}
+EOF
+
+/usr/bin/cc -O2 -target arm64-apple-macos15.0 -o "$stage/dlopen_smoke" "$stage/dlopen_smoke.c"
 empty_home="$stage/empty-home"
 mkdir -p "$empty_home"
 env -i \
   PATH=/usr/bin:/bin \
   HOME="$empty_home" \
   DEVELOPER_DIR=/nonexistent \
-  "$real_python" - "$extracted/zig-out/lib/libqwen4.dylib" "$engine_abi" <<'PY'
-import ctypes, struct, sys
-
-dylib_path = sys.argv[1]
-want_engine_abi = int(sys.argv[2])
-
-lib = ctypes.CDLL(dylib_path)
-init_fn = lib.qs_engine_plugin_init_v2
-init_fn.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
-init_fn.restype = ctypes.c_int
-
-# Small-cap refusal check.
-small_buf = ctypes.create_string_buffer(8)
-written = ctypes.c_uint32(0)
-rc_small = init_fn(small_buf, 8, ctypes.byref(written))
-if rc_small == 0:
-    print("package-qwen4: qs_engine_plugin_init_v2 unexpectedly accepted 8-byte buffer", file=sys.stderr)
-    sys.exit(1)
-
-# Normal copy-out check (`Engine`: field 0 = size u32, field 1 = version u32).
-eng_buf = ctypes.create_string_buffer(4096)
-written = ctypes.c_uint32(0)
-rc = init_fn(eng_buf, 4096, ctypes.byref(written))
-if rc != 0:
-    print(f"package-qwen4: qs_engine_plugin_init_v2 failed with rc={rc}", file=sys.stderr)
-    sys.exit(1)
-if written.value < 8 or written.value > 4096:
-    print(f"package-qwen4: invalid Engine written size {written.value}", file=sys.stderr)
-    sys.exit(1)
-size_val, ver_val = struct.unpack_from("<II", eng_buf.raw, 0)
-if size_val != written.value:
-    print(f"package-qwen4: Engine.size={size_val} != written={written.value}", file=sys.stderr)
-    sys.exit(1)
-if ver_val != want_engine_abi:
-    print(f"package-qwen4: Engine.version={ver_val}, expected {want_engine_abi}", file=sys.stderr)
-    sys.exit(1)
-print(f"qwen4: zero-Zig/zero-Xcode dlopen smoke PASS (engine_abi={ver_val}, table_bytes={written.value})")
-PY
+  "$stage/dlopen_smoke" "$extracted/$lib_rel" "$engine_abi"
 
 # 7. Emit canonical .meta.json build receipt and .sha256 checksum sidecar.
-zig_ver="$("$zig" version 2>/dev/null || echo "unknown")"
-
 python3 - \
   "$stage/$archive" \
-  "$extracted/zig-out/lib/libqwen4.dylib" \
+  "$extracted/$lib_rel" \
   "$aot_identity_json" \
   "$stage/${archive}.meta.json" \
   "$archive" \
+  "$lib_rel" \
   "$macos_min" \
   "$engine_abi" \
   "$model_abi" \
@@ -368,12 +460,13 @@ def sha256_file(path: str) -> str:
     aot_id_path,
     meta_path,
     archive_name,
+    lib_rel,
     min_os,
     engine_abi,
     model_abi,
     zig_ver,
     triple,
-) = sys.argv[1:11]
+) = sys.argv[1:12]
 
 archive_sha = sha256_file(archive_path)
 dylib_sha = sha256_file(dylib_path)
@@ -412,7 +505,7 @@ meta = {
     },
     "binaries": [
         {
-            "path": "zig-out/lib/libqwen4.dylib",
+            "path": lib_rel,
             "sha256": dylib_sha,
         }
     ],
