@@ -448,7 +448,7 @@ test "row invariance: read-only branching-tree verify keeps slot_state.ple_conv_
         .num_experts_per_tok = 8,
         .moe_intermediate_size = 512,
         .shared_expert_intermediate_size = 512,
-        .gdn_state_f32 = false,
+        .gdn_state_f32 = qwen4.config.gdnStateF32ForTrunk(.hint8),
         .qsa = .{
             .n_heads = 4,
             .head_dim = 128,
@@ -760,7 +760,7 @@ test "row invariance: read-only branching-tree verify keeps slot_state.ple_conv_
         .gdn_conv_states = &gdn_cv,
         .gdn_states_alt = &gdn_st_alt,
         .gdn_conv_states_alt = &gdn_cv_alt,
-        .gdn_buf_idx = 0,
+        .gdn_buf_idx = @splat(0),
         .kv_k_caches = &kvk,
         .kv_v_caches = &kvv,
         .qsa_k_pools = &qkp,
@@ -843,8 +843,6 @@ test "row invariance: read-only branching-tree verify keeps slot_state.ple_conv_
         tree.tokens[0..tree.len],
         null,
         &tree,
-        null,
-        null,
         &slot,
         true,
         null,
@@ -895,7 +893,7 @@ test "row invariance: read-only branching-tree verify keeps slot_state.ple_conv_
     try std.testing.expectEqual(@as(usize, 0), countByteDiffs(snap_qkp, tensorBytes(qkp[0])));
     try std.testing.expectEqual(@as(usize, 0), countByteDiffs(snap_qkt, tensorBytes(qkt[0])));
     try std.testing.expectEqual(@as(u32, 4), slot.kv_pos);
-    try std.testing.expectEqual(@as(u1, 0), slot.gdn_buf_idx);
+    try std.testing.expectEqual(@as([flow.SlotDataflowState.MAX_GDN_LAYERS]u1, @splat(0)), slot.gdn_buf_idx);
     try std.testing.expect(slot.ple_conv_valid);
     try std.testing.expect(slot.ple_prev_valid);
     try std.testing.expectEqualSlices(u32, &init_prev_toks, &slot.ple_prev_toks);
@@ -921,7 +919,7 @@ test "row invariance: read-only branching-tree verify keeps slot_state.ple_conv_
     );
     try std.testing.expectEqual(@as(usize, 0), countByteDiffs(snap_ple, tensorBytes(ple_cs)));
     try std.testing.expectEqual(@as(u32, 4), slot.kv_pos);
-    try std.testing.expectEqual(@as(u1, 0), slot.gdn_buf_idx);
+    try std.testing.expectEqual(@as([flow.SlotDataflowState.MAX_GDN_LAYERS]u1, @splat(0)), slot.gdn_buf_idx);
     try std.testing.expect(slot.ple_conv_valid);
     try std.testing.expectEqualSlices(u32, &init_prev_toks, &slot.ple_prev_toks);
 }
