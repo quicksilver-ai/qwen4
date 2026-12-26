@@ -1218,6 +1218,7 @@ pub fn runMtpDraftStep(
     var cb = try ctx.beginCommandBuffer(false);
     errdefer cb.release();
     var enc = try cb.beginComputeConcurrent();
+    errdefer enc.end();
     var sc_cur = ScratchCursor.fromArena(scratch);
     try encodeMtpDraftChain(
         ctx.dev,
