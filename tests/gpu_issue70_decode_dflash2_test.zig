@@ -32,6 +32,8 @@ test "qwen4 #70 GPU: fused Dflash2DynConvRmsNorm matches unfused stage-1 DynConv
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    try qwen4.metal_executor.registerServedMetallib(ctx.dev);
+    const rt_before = ctx.dev.runtimeCompileCount();
 
     var arena = try ctx.createArena(16 * 1024 * 1024);
     defer arena.deinit();
@@ -109,7 +111,13 @@ test "qwen4 #70 GPU: fused Dflash2DynConvRmsNorm matches unfused stage-1 DynConv
         try std.testing.expectEqualSlices(u16, ref_res.hostSlice(u16).?, fus_res.hostSlice(u16).?);
         try std.testing.expectEqualSlices(u16, ref_norm.hostSlice(u16).?, fus_norm.hostSlice(u16).?);
     }
-    std.debug.print("[issue70-dflash2] Dflash2DynConvRmsNormCore PASS (0-ULP across q_len=2..{d})\n", .{df2.MAX_BLOCK_SIZE});
+    if (qwen4.metal_executor.served_aot.enabled) {
+        try std.testing.expectEqual(@as(u64, 0), ctx.dev.runtimeCompileCount() - rt_before);
+    }
+    std.debug.print("[issue70-dflash2] Dflash2DynConvRmsNormCore PASS (0-ULP across q_len=2..{d}, rt_jit={d})\n", .{
+        df2.MAX_BLOCK_SIZE,
+        ctx.dev.runtimeCompileCount() - rt_before,
+    });
 }
 
 const RESET_VOCAB: usize = 512;
@@ -526,6 +534,7 @@ fn buildSynthExecutor(alloc: std.mem.Allocator, seed: u64) !qwen4.metal_executor
         .dflash2 = df2_w,
         .dflash2_slots = df2_slots,
         .dflash2_layer_shift = 0,
+        .last_runtime_compile_count = ctx.dev.runtimeCompileCount(),
         .verify_ready = true,
     };
 }
