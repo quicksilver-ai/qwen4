@@ -895,8 +895,8 @@ test "qwen4 single-CommandBuffer E2E GPU step: BOTH routes/hint8 AND routes/oq4e
             }
         }
         try std.testing.expect(best_tok < VOCAB);
-        std.debug.print("[qwen4 E2E single-CB] routes/hint8 (DET_I32=2, hint8_gemv lm_head) PASS: cmd_bufs={d} drains={d} calls={d} gpu_ms={d:.3} top0={d}\n", .{
-            rcpt.command_buffers, rcpt.host_sync_drains, rcpt.total_kernel_calls, rcpt.gpu_elapsed_ms, best_tok,
+        std.debug.print("[qwen4 E2E single-CB] routes/hint8 (DET_I32=2, hint8_gemv lm_head) PASS: cmd_bufs={d} drains={d} calls={d} top0={d}\n", .{
+            rcpt.command_buffers, rcpt.host_sync_drains, rcpt.total_kernel_calls, best_tok,
         });
 
         // 1b. Served `DET_I32=5` compact overflow log + MODE 46 hash build + bloom/hash finalize in ONE CB
@@ -938,8 +938,8 @@ test "qwen4 single-CommandBuffer E2E GPU step: BOTH routes/hint8 AND routes/oq4e
         );
         try std.testing.expectEqual(@as(u32, 1), rcpt5.command_buffers);
         try std.testing.expectEqual(@as(u32, 0), rcpt5.host_sync_drains);
-        std.debug.print("[qwen4 E2E single-CB] routes/hint8 (served DET_I32=5 prefill) PASS: cmd_bufs={d} drains={d} calls={d} gpu_ms={d:.3}\n", .{
-            rcpt5.command_buffers, rcpt5.host_sync_drains, rcpt5.total_kernel_calls, rcpt5.gpu_elapsed_ms,
+        std.debug.print("[qwen4 E2E single-CB] routes/hint8 (served DET_I32=5 prefill) PASS: cmd_bufs={d} drains={d} calls={d}\n", .{
+            rcpt5.command_buffers, rcpt5.host_sync_drains, rcpt5.total_kernel_calls,
         });
     }
 
@@ -1043,8 +1043,8 @@ test "qwen4 single-CommandBuffer E2E GPU step: BOTH routes/hint8 AND routes/oq4e
             }
         }
         try std.testing.expect(best_tok < VOCAB);
-        std.debug.print("[qwen4 E2E single-CB] routes/oq4e PASS: cmd_bufs={d} drains={d} calls={d} gpu_ms={d:.3} top0={d}\n", .{
-            rcpt.command_buffers, rcpt.host_sync_drains, rcpt.total_kernel_calls, rcpt.gpu_elapsed_ms, best_tok,
+        std.debug.print("[qwen4 E2E single-CB] routes/oq4e PASS: cmd_bufs={d} drains={d} calls={d} top0={d}\n", .{
+            rcpt.command_buffers, rcpt.host_sync_drains, rcpt.total_kernel_calls, best_tok,
         });
 
         // Red-first CallTelemetry check: empty telemetry MUST fail closed!
@@ -7570,7 +7570,7 @@ test "gpu parity: GDN s62_m62 ConvQkNorm + DecayBetaLinear + Stock matches serve
         \\            const bfloat den = bfloat(1.0f + float(ex));
         \\            const bfloat by = bfloat(1.0f / float(den));
         \\            beta_out[row * HV + head] = (float(bv) < 0.0f) ? by : bfloat(1.0f - float(by));
-        \\            const float apd = float(ab[row * 64u + head]) + float(dt_bias[head]);
+        \\            const float apd = float(bfloat(float(ab[row * 64u + head]) + float(dt_bias[head])));
         \\            float sp = msv_log1p(metal::precise::exp(apd));
         \\            float ea = metal::precise::exp(A_log[head]);
         \\            g_out[row * HV + head] = metal::precise::exp(-(ea * sp));
@@ -8924,7 +8924,7 @@ test "qwen4 DFlash2 candidate_selector + expandBestFirstTree GPU E2E (2x bit-exa
     );
 }
 
-test "qwen4 DFlash2 Q4-G64 M=2..16 qs.ops.q4G64Gemm(.mlx) vs q4_row_inv (dflash2-q4-qmm: M=1,4,7,8,16 parity + draft-step timing, rt_jit==0)" {
+test "qwen4 DFlash2 Q4-G64 M=2..16 qs.ops.q4G64Gemm(.mlx) vs q4_row_inv (dflash2-q4-qmm: M=1,4,7,8,16 and draft-step parity, rt_jit==0)" {
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);
     defer ctx.deinit();
@@ -8986,12 +8986,6 @@ test "qwen4 DFlash2 Q4-G64 M=2..16 qs.ops.q4G64Gemm(.mlx) vs q4_row_inv (dflash2
             }
             const rel = if (ref_sq > 0.0) @sqrt(diff_sq / ref_sq) else @sqrt(diff_sq);
             return .{ .max_abs = max_abs, .rel_l2 = rel, .ref_non_finite = ref_non_finite, .non_finite = non_finite };
-        }
-
-        fn median5(vals: [5]f64) f64 {
-            var s = vals;
-            std.mem.sort(f64, &s, {}, std.sort.asc(f64));
-            return s[2];
         }
     };
 
@@ -9067,7 +9061,7 @@ test "qwen4 DFlash2 Q4-G64 M=2..16 qs.ops.q4G64Gemm(.mlx) vs q4_row_inv (dflash2
     };
 
     // Part A: All 20 5-layer DFlash2 Q4-G64 linears in 1 CB across M in {1, 4, 7, 8, 16}.
-    // Verifies M=1 stays 0-ULP identical on q4_row_inv, and measures M=4, 7, 8, 16 parity + GPU ms.
+    // Verifies M=1 stays 0-ULP identical on q4_row_inv, and checks M=4, 7, 8, 16 parity.
     std.debug.print("\n=== DFLASH2 20x Q4-G64 LINEARS (5 layers = 118 MB Q4): q4_row_inv vs qs.ops.q4G64Gemm(.mlx) ===\n", .{});
     for ([_]i32{ 1, 4, 7, 8, 16 }) |m_rows| {
         try sc_arena.reset();
@@ -9085,28 +9079,21 @@ test "qwen4 DFlash2 Q4-G64 M=2..16 qs.ops.q4G64Gemm(.mlx) vs q4_row_inv (dflash2
         const got_dn = try alloc.alloc(u16, @intCast(m_rows * H));
         defer alloc.free(got_dn);
 
-        var old_ms: [5]f64 = undefined;
-        var new_ms: [5]f64 = undefined;
         for ([_]bool{ true, false }) |force_old| {
-            for (0..7) |rep| {
-                var cb = try ctx.beginCommandBuffer(false);
-                errdefer cb.release();
-                var enc = try cb.beginComputeConcurrent();
-                var ac: qwen4.linear_dispatch.ActCache = .{};
-                const lsc: qwen4.linear_dispatch.LinearScratch = .{ .q4_force_row_inv = force_old };
-                for (layers) |lw| {
-                    try qwen4.linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x_h, lw.qkv_proj, y_qkv, &ac, lsc);
-                    try qwen4.linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x_h, lw.o_proj, y_o, &ac, lsc);
-                    try qwen4.linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x_h, lw.gate_up_proj, y_gu, &ac, lsc);
-                    try qwen4.linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x_i, lw.mlp_down, y_dn, &ac, lsc);
-                    enc.memoryBarrierBuffers();
-                }
-                enc.end();
-                const tm = try cb.commitAndWait();
-                if (rep >= 2) {
-                    if (force_old) old_ms[rep - 2] = tm.elapsedMs() else new_ms[rep - 2] = tm.elapsedMs();
-                }
+            var cb = try ctx.beginCommandBuffer(false);
+            errdefer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            var ac: qwen4.linear_dispatch.ActCache = .{};
+            const lsc: qwen4.linear_dispatch.LinearScratch = .{ .q4_force_row_inv = force_old };
+            for (layers) |lw| {
+                try qwen4.linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x_h, lw.qkv_proj, y_qkv, &ac, lsc);
+                try qwen4.linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x_h, lw.o_proj, y_o, &ac, lsc);
+                try qwen4.linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x_h, lw.gate_up_proj, y_gu, &ac, lsc);
+                try qwen4.linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x_i, lw.mlp_down, y_dn, &ac, lsc);
+                enc.memoryBarrierBuffers();
             }
+            enc.end();
+            _ = try cb.commitAndWait();
             if (force_old) @memcpy(ref_dn, y_dn.hostSlice(u16).?) else @memcpy(got_dn, y_dn.hostSlice(u16).?);
         }
 
@@ -9117,12 +9104,7 @@ test "qwen4 DFlash2 Q4-G64 M=2..16 qs.ops.q4G64Gemm(.mlx) vs q4_row_inv (dflash2
         } else {
             try std.testing.expect(cmp.max_abs <= 0.125 and cmp.rel_l2 < 1e-2);
         }
-        const o_med = Q4Helper.median5(old_ms);
-        const n_med = Q4Helper.median5(new_ms);
-        std.debug.print(
-            "  [20x_q4_linears] M={d:2}: old(q4_row_inv)={d:.3} ms | new(q4G64Gemm.mlx)={d:.3} ms | speedup={d:.2}x | max_abs={d:.5} rel_l2={d:.6}\n",
-            .{ m_rows, o_med, n_med, if (n_med > 0.0) o_med / n_med else 0.0, cmp.max_abs, cmp.rel_l2 },
-        );
+        std.debug.print("  [20x_q4_linears] M={d:2}: max_abs={d:.5} rel_l2={d:.6}\n", .{ m_rows, cmp.max_abs, cmp.rel_l2 });
     }
 
     // Part B: Complete 5-layer DFlash2 `encodeDraftHidden` (embed + RMSNorm + DynConv + QkvNormRope +
@@ -9159,47 +9141,38 @@ test "qwen4 DFlash2 Q4-G64 M=2..16 qs.ops.q4G64Gemm(.mlx) vs q4_row_inv (dflash2
         const got_h = try alloc.alloc(u16, n_out_elems);
         defer alloc.free(got_h);
 
-        var old_ms: [5]f64 = undefined;
-        var new_ms: [5]f64 = undefined;
         for ([_]bool{ true, false }) |force_old| {
-            for (0..7) |rep| {
-                sc_arena.offset = sc_base_off;
-                var sc_cur = qwen4.drafter_dflash2.ScratchCursor.fromArena(&sc_arena);
-                var cb = try ctx.beginCommandBuffer(false);
-                errdefer cb.release();
-                var enc = try cb.beginComputeConcurrent();
-                _ = try qwen4.drafter_dflash2.encodeDraftHiddenWithQ4Mode(
-                    ctx.dev,
-                    &ctx.pipelines,
-                    &enc,
-                    &sc_cur,
-                    q_pos,
-                    meta_t,
-                    attn_plan,
-                    &trunk_weights,
-                    &df2_w,
-                    &slot,
-                    draft_ids,
-                    q_len,
-                    normed_out,
-                    force_old,
-                );
-                enc.end();
-                const tm = try cb.commitAndWait();
-                if (rep >= 2) {
-                    if (force_old) old_ms[rep - 2] = tm.elapsedMs() else new_ms[rep - 2] = tm.elapsedMs();
-                }
-            }
+            sc_arena.offset = sc_base_off;
+            var sc_cur = qwen4.drafter_dflash2.ScratchCursor.fromArena(&sc_arena);
+            var cb = try ctx.beginCommandBuffer(false);
+            errdefer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            _ = try qwen4.drafter_dflash2.encodeDraftHiddenWithQ4Mode(
+                ctx.dev,
+                &ctx.pipelines,
+                &enc,
+                &sc_cur,
+                q_pos,
+                meta_t,
+                attn_plan,
+                &trunk_weights,
+                &df2_w,
+                &slot,
+                draft_ids,
+                q_len,
+                normed_out,
+                force_old,
+            );
+            enc.end();
+            _ = try cb.commitAndWait();
             const dst = if (force_old) ref_h else got_h;
             @memcpy(dst, normed_out.hostSlice(u16).?[@intCast(H) .. @intCast(q_len * @as(u32, @intCast(H)))]);
         }
 
         const cmp = Q4Helper.compareBf16(ref_h, got_h);
-        const o_med = Q4Helper.median5(old_ms);
-        const n_med = Q4Helper.median5(new_ms);
         std.debug.print(
-            "  [draft_5l_step]  M={d:2}: old(q4_row_inv)={d:.3} ms (nf={d}) | new(q4G64Gemm.mlx)={d:.3} ms (nf={d}) | speedup={d:.2}x | max_abs={d:.5} rel_l2={d:.6}\n",
-            .{ q_len, o_med, cmp.ref_non_finite, n_med, cmp.non_finite, if (n_med > 0.0) o_med / n_med else 0.0, cmp.max_abs, cmp.rel_l2 },
+            "  [draft_5l_step]  M={d:2}: old(q4_row_inv) nf={d} | new(q4G64Gemm.mlx) nf={d} | max_abs={d:.5} rel_l2={d:.6}\n",
+            .{ q_len, cmp.ref_non_finite, cmp.non_finite, cmp.max_abs, cmp.rel_l2 },
         );
         try std.testing.expectEqual(@as(usize, 0), cmp.ref_non_finite);
         try std.testing.expectEqual(@as(usize, 0), cmp.non_finite);
@@ -9208,7 +9181,7 @@ test "qwen4 DFlash2 Q4-G64 M=2..16 qs.ops.q4G64Gemm(.mlx) vs q4_row_inv (dflash2
 
     const rt_after = ctx.dev.runtimeCompileCount();
     try std.testing.expectEqual(rt_before, rt_after);
-    std.debug.print("[dflash2-q4-qmm] PASS (M=1 bit-exact, M=4/7/8/16 parity + timing OK, rt_jit=0)\n", .{});
+    std.debug.print("[dflash2-q4-qmm] PASS (M=1 bit-exact, M=4/7/8/16 parity OK, rt_jit=0)\n", .{});
 }
 
 fn splitmix64(seed: u64) u64 {
