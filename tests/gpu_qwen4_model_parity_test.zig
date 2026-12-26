@@ -12212,7 +12212,7 @@ test "qwen4 #37/#50 GPU E2E: oQ4e engine_entry n_draft==0 and cap-crossing plain
     }
 }
 
-test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk 512 and 2048 without ArenaOutOfMemory" {
+test "qwen4 #84 GPU E2E: draft_end_2052, drafts stop where plain decode changes to sparse attention" {
     const alloc = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const cwd = std.Io.Dir.cwd();
@@ -12237,15 +12237,34 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
     defer _ = if (has_prev) setenv(env_name, &prev_buf, 1) else unsetenv(env_name);
     _ = setenv(env_name, "4", 1);
 
-    const dir = ".zig-cache/test-qwen4-issue139-mtp-arena";
+    const dir = ".zig-cache/test-qwen4-draft-end-2052";
     defer cwd.deleteTree(io, dir) catch {};
-    const cfg_json = try writeVerifyReady2LayerMtpPack(alloc, io, dir, 512, true, 0x1390);
+    const cfg_json = try writeVerifyReady2LayerMtpPack(alloc, io, dir, 512, true, 0x8400);
     defer alloc.free(cfg_json);
 
-    var prompt: [2044]u32 = undefined;
-    for (&prompt, 0..) |*t, i| t.* = @intCast((i * 13 + 7) % 512);
+    var dummy_ctx: u8 = 0;
+    const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = noopLog, .wake = noopWake };
+    const open_req: qwen4.vtable.Open = .{
+        .model_dir = qwen4.vtable.Str.of(dir),
+        .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+        .config_json = qwen4.vtable.Str.of(cfg_json),
+        .context = 2100,
+        .max_concurrent = 1,
+        .memory_budget = 16 * 1024 * 1024 * 1024,
+        .settings_json = .{},
+        // Small chunks: the MTP head's pass over a chunk of 512 rows does not fit its scratch (ArenaOutOfMemory).
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\",\"prefill_chunk\":64}"),
+        .host = &host,
+    };
+    const eng = qwen4.engine_entry.loadEngineV2();
+    var e_info: qwen4.engine_entry.Info = .{};
+    var e_v: qwen4.engine_entry.Verdict = .{};
+    const eh = eng.open.?(&open_req, &e_info, &e_v) orelse return error.TestUnexpectedResult;
+    defer eng.close.?(eh);
+    try std.testing.expect(e_v.isOk());
+    try std.testing.expect(e_info.caps.drafts);
 
-    const N: u32 = 16;
+    const N = 16;
     const Col = struct {
         mu: std.Io.Mutex = .init,
         cond: std.Io.Condition = .init,
@@ -12278,39 +12297,17 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
         }
     };
 
-    var dummy_ctx: u8 = 0;
-    const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = noopLog, .wake = noopWake };
-    const eng = qwen4.engine_entry.loadEngineV2();
+    var prompt: [2050]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast((i * 13 + 7) % 512);
 
-    for ([_][]const u8{
-        "{\"route\":\"hint8\",\"prefill_chunk\":512}",
-        "{\"route\":\"hint8\",\"prefill_chunk\":2048}",
-    }, 0..) |opts, ci| {
-        const open_req: qwen4.vtable.Open = .{
-            .model_dir = qwen4.vtable.Str.of(dir),
-            .model_type = qwen4.vtable.Str.of("qwen4_moe"),
-            .config_json = qwen4.vtable.Str.of(cfg_json),
-            .context = 2100,
-            .max_concurrent = 1,
-            .memory_budget = 16 * 1024 * 1024 * 1024,
-            .settings_json = .{},
-            .options_json = qwen4.vtable.Str.of(opts),
-            .host = &host,
-        };
-        var e_info: qwen4.engine_entry.Info = .{};
-        var e_v: qwen4.engine_entry.Verdict = .{};
-        const eh = eng.open.?(&open_req, &e_info, &e_v) orelse return error.TestUnexpectedResult;
-        defer eng.close.?(eh);
-        try std.testing.expect(e_v.isOk());
-        try std.testing.expect(e_info.caps.drafts);
-
-        // Request 1: plain (`no_drafts = true`), Request 2: drafting (`no_drafts = false`, observes all 2044 prompt tokens).
+    // Every start position from which a draft of 4 can reach 2052 tokens, 2050 (plain decode only) included.
+    for (2044..2051) |plen| {
         var cols: [2]Col = .{ .{}, .{} };
-        for (&cols, 0..) |*c, arm| {
-            try std.testing.expect(eng.submit.?(eh, @intCast(ci * 10 + arm + 1), &.{
-                .prompt = qwen4.vtable.Span(u32).of(&prompt),
+        for (&cols, 0..) |*c, i| {
+            try std.testing.expect(eng.submit.?(eh, @intCast(plen * 2 + i), &.{
+                .prompt = qwen4.vtable.Span(u32).of(prompt[0..plen]),
                 .max_tokens = N,
-                .no_drafts = (arm == 0),
+                .no_drafts = i == 0,
                 .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
             }, .{ .ctx = @ptrCast(c), .event = Col.onEvent }).isOk());
             c.mu.lockUncancelable(io);
@@ -12321,164 +12318,7 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
         }
         try std.testing.expectEqual(@as(u64, 0), cols[0].drafted);
         try std.testing.expect(cols[1].drafted > 0);
-        // B3: greedy drafting output must be bit-equal to plain decode, and runtime MTP chained
-        // scratch high-water across observe, draft chain, and commit must stay <= planned budget.
         try std.testing.expectEqualSlices(u32, &cols[0].toks, &cols[1].toks);
-        const sc_stats = qwen4.engine_entry.mtpChainedScratchStatsForTest(eh).?;
-        // 256-row HINT8 prefill observe uses ~58 MiB, proving observe (not only 4 MiB draft) was measured and bounded.
-        try std.testing.expect(sc_stats.observed_high_water >= 50 * 1024 * 1024);
-        try std.testing.expect(sc_stats.observed_high_water <= sc_stats.planned);
-        std.debug.print(
-            "[qwen4 #139 GPU E2E] PASS opts={s} drafted={d} mtp_hw={d:.2}/{d:.2} MiB\n",
-            .{
-                opts,
-                cols[1].drafted,
-                @as(f64, @floatFromInt(sc_stats.observed_high_water)) / (1024.0 * 1024.0),
-                @as(f64, @floatFromInt(sc_stats.planned)) / (1024.0 * 1024.0),
-            },
-        );
-    }
-
-    // NB1: prove 0-ULP bit-equality between 512-row single-chunk observe (old 1024-row cap) and
-    // 256+256 chunked observe (new `MAX_OBSERVE_ROWS = 256`) on HINT8 MTP KV/QSA state.
-    {
-        const cfg = try qwen4.config.parseConfigJson(alloc, cfg_json);
-        var exec = try qwen4.metal_executor.MetalExecutor.init(
-            alloc,
-            dir,
-            cfg,
-            .hint8,
-            1024,
-            512,
-            2,
-            16 * 1024 * 1024 * 1024,
-            null,
-            null,
-        );
-        defer exec.deinit();
-
-        const S: i32 = 512;
-        const kh: i32 = @intCast(cfg.hc_count * cfg.hidden_size);
-        const lr: i32 = @intCast(cfg.hc_lowrank);
-        const mtp_w = &exec.weights.mtp.?;
-        const s0 = &exec.slot_states[0].mtp.?;
-        const s1 = &exec.slot_states[1].mtp.?;
-        s0.reset();
-        s1.reset();
-        @memset(s0.k_cache.hostSlice(u8).?, 0);
-        @memset(s0.v_cache.hostSlice(u8).?, 0);
-        @memset(s0.qsa_k_pool.hostSlice(u8).?, 0);
-        @memset(s1.k_cache.hostSlice(u8).?, 0);
-        @memset(s1.v_cache.hostSlice(u8).?, 0);
-        @memset(s1.qsa_k_pool.hostSlice(u8).?, 0);
-
-        var obs_arena = try exec.ctx.createArena(160 * 1024 * 1024);
-        defer obs_arena.deinit();
-        const h_all = try obs_arena.allocTensor(&.{ S, kh }, .bfloat16);
-        fillBf16(h_all.hostSlice(u16).?, 0x139A55, 0.25);
-        const tok_all = try obs_arena.allocTensor(&.{S}, .int32);
-        for (tok_all.hostSlice(i32).?, 0..) |*dst, ti| dst.* = @intCast((ti * 17 + 5) % 512);
-        const offs_ref = try obs_arena.allocTensor(&.{128}, .int32);
-        const offs_chk = try obs_arena.allocTensor(&.{128}, .int32);
-        for (0..128) |bi| {
-            const p: i32 = @intCast(1 + bi * 4);
-            offs_ref.hostSlice(i32).?[bi] = p;
-            offs_chk.hostSlice(i32).?[bi] = p;
-        }
-        const ones_all = try obs_arena.allocTensor(&.{ S, lr }, .bfloat16);
-        @memset(ones_all.hostSlice(u16).?, qs.f32ToBf16(1.0));
-        const two_s = try obs_arena.allocTensor(&.{1}, .bfloat16);
-        two_s.hostSlice(u16).?[0] = qs.f32ToBf16(2.0);
-        const sc_base = obs_arena.offset;
-
-        const viewT = struct {
-            fn make(t: qs.Tensor, byte_off: usize, shape: []const i32, dt: qs.DType) !qs.Tensor {
-                const adv = if (byte_off == 0) t else try t.advanceBytes(byte_off);
-                var v = try qs.Tensor.initContiguous(adv.mtlBuf(), adv.byteOffset(), adv.hostPtr(), shape, dt);
-                v.owner = adv.owner;
-                return v;
-            }
-        }.make;
-
-        var cur0 = s0.cursorState();
-        var cur1 = s1.cursorState();
-        {
-            var cb = try exec.ctx.beginCommandBuffer(true);
-            var enc = try cb.beginComputeConcurrent();
-            var sc = qwen4.drafter_mtp.ScratchCursor.fromArenaAt(&obs_arena, sc_base);
-            // Reference: single 512-row observe chunk
-            try qwen4.drafter_mtp.encodeMtpObservePairs(
-                exec.ctx.dev,
-                &exec.ctx.pipelines,
-                &enc,
-                &sc,
-                &exec.weights,
-                mtp_w,
-                cfg,
-                s0,
-                &cur0,
-                h_all,
-                tok_all,
-                1,
-                offs_ref,
-                ones_all,
-                two_s,
-            );
-            enc.memoryBarrierBuffers();
-            sc.rewind(sc_base);
-            // Candidate: two 256-row chunks (`MAX_OBSERVE_ROWS = 256`)
-            const half: usize = 256;
-            const h_lo = try viewT(h_all, 0, &.{ 256, kh }, .bfloat16);
-            const h_hi = try viewT(h_all, half * @as(usize, @intCast(kh)) * 2, &.{ 256, kh }, .bfloat16);
-            const t_lo = try viewT(tok_all, 0, &.{256}, .int32);
-            const t_hi = try viewT(tok_all, half * 4, &.{256}, .int32);
-            const o_lo = try viewT(offs_chk, 0, &.{64}, .int32);
-            const o_hi = try viewT(offs_chk, 64 * 4, &.{64}, .int32);
-            const ones_256 = try viewT(ones_all, 0, &.{ 256, lr }, .bfloat16);
-            try qwen4.drafter_mtp.encodeMtpObservePairs(
-                exec.ctx.dev,
-                &exec.ctx.pipelines,
-                &enc,
-                &sc,
-                &exec.weights,
-                mtp_w,
-                cfg,
-                s1,
-                &cur1,
-                h_lo,
-                t_lo,
-                1,
-                o_lo,
-                ones_256,
-                two_s,
-            );
-            enc.memoryBarrierBuffers();
-            sc.rewind(sc_base);
-            try qwen4.drafter_mtp.encodeMtpObservePairs(
-                exec.ctx.dev,
-                &exec.ctx.pipelines,
-                &enc,
-                &sc,
-                &exec.weights,
-                mtp_w,
-                cfg,
-                s1,
-                &cur1,
-                h_hi,
-                t_hi,
-                257,
-                o_hi,
-                ones_256,
-                two_s,
-            );
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        try std.testing.expectEqual(cur0, cur1);
-        try std.testing.expectEqualSlices(u8, s0.k_cache.hostSlice(u8).?, s1.k_cache.hostSlice(u8).?);
-        try std.testing.expectEqualSlices(u8, s0.v_cache.hostSlice(u8).?, s1.v_cache.hostSlice(u8).?);
-        try std.testing.expectEqualSlices(u8, s0.qsa_k_pool.hostSlice(u8).?, s1.qsa_k_pool.hostSlice(u8).?);
-        std.debug.print("[qwen4 #139 GPU NB1] PASS: 512-row single chunk vs 256+256 chunked HINT8 observe 0-ULP bit-exact (k_cache, v_cache, qsa_k_pool)\n", .{});
     }
 }
 
@@ -14052,4 +13892,274 @@ test "qwen4 #127 GPU PLE gather > 32 GiB: host & device gathers read BF16 and Q4
             q4_row_hi,
         },
     );
+}
+
+test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk 512 and 2048 without ArenaOutOfMemory" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+
+    var probe_ctx = qs.Context.init(alloc) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    const ok_nax = probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax();
+    probe_ctx.deinit();
+    if (!ok_nax) return error.SkipZigTest;
+
+    const env_name = "MLX_SERVE_QWEN4_MTP_DEPTH";
+    var prev_buf: [64:0]u8 = @splat(0);
+    const has_prev = if (std.c.getenv(env_name)) |p| blk: {
+        const s = std.mem.sliceTo(p, 0);
+        const n = @min(s.len, prev_buf.len);
+        @memcpy(prev_buf[0..n], s[0..n]);
+        prev_buf[n] = 0;
+        break :blk true;
+    } else false;
+    defer _ = if (has_prev) setenv(env_name, &prev_buf, 1) else unsetenv(env_name);
+    _ = setenv(env_name, "4", 1);
+
+    const dir = ".zig-cache/test-qwen4-issue139-mtp-arena";
+    defer cwd.deleteTree(io, dir) catch {};
+    const cfg_json = try writeVerifyReady2LayerMtpPack(alloc, io, dir, 512, true, 0x1390);
+    defer alloc.free(cfg_json);
+
+    var prompt: [2044]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast((i * 13 + 7) % 512);
+
+    const N: u32 = 16;
+    const Col = struct {
+        mu: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        done: bool = false,
+        reason: qwen4.engine_entry.Reason = .failed,
+        drafted: u64 = 0,
+        toks: [N]u32 = @splat(0),
+        len: usize = 0,
+        fn onEvent(ctx_ptr: *anyopaque, _: u64, ev: *const qwen4.engine_entry.Event) callconv(.c) qwen4.engine_entry.Action {
+            const st: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            const t_io = std.Io.Threaded.global_single_threaded.io();
+            st.mu.lockUncancelable(t_io);
+            defer st.mu.unlock(t_io);
+            switch (ev.kind) {
+                .tokens => for (ev.tokensSlice()) |tk| {
+                    if (st.len < N) {
+                        st.toks[st.len] = tk;
+                        st.len += 1;
+                    }
+                },
+                .finished => {
+                    st.done = true;
+                    st.reason = ev.reason;
+                    st.drafted = if (ev.has_stats != 0) ev.stats.drafted else 0;
+                    st.cond.broadcast(t_io);
+                },
+                else => {},
+            }
+            return .go;
+        }
+    };
+
+    var dummy_ctx: u8 = 0;
+    const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = noopLog, .wake = noopWake };
+    const eng = qwen4.engine_entry.loadEngineV2();
+
+    for ([_][]const u8{
+        "{\"route\":\"hint8\",\"prefill_chunk\":512}",
+        "{\"route\":\"hint8\",\"prefill_chunk\":2048}",
+    }, 0..) |opts, ci| {
+        const open_req: qwen4.vtable.Open = .{
+            .model_dir = qwen4.vtable.Str.of(dir),
+            .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+            .config_json = qwen4.vtable.Str.of(cfg_json),
+            .context = 2100,
+            .max_concurrent = 1,
+            .memory_budget = 16 * 1024 * 1024 * 1024,
+            .settings_json = .{},
+            .options_json = qwen4.vtable.Str.of(opts),
+            .host = &host,
+        };
+        var e_info: qwen4.engine_entry.Info = .{};
+        var e_v: qwen4.engine_entry.Verdict = .{};
+        const eh = eng.open.?(&open_req, &e_info, &e_v) orelse return error.TestUnexpectedResult;
+        defer eng.close.?(eh);
+        try std.testing.expect(e_v.isOk());
+        try std.testing.expect(e_info.caps.drafts);
+
+        // Request 1: plain (`no_drafts = true`), Request 2: drafting (`no_drafts = false`, observes all 2044 prompt tokens).
+        var cols: [2]Col = .{ .{}, .{} };
+        for (&cols, 0..) |*c, arm| {
+            try std.testing.expect(eng.submit.?(eh, @intCast(ci * 10 + arm + 1), &.{
+                .prompt = qwen4.vtable.Span(u32).of(&prompt),
+                .max_tokens = N,
+                .no_drafts = (arm == 0),
+                .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+            }, .{ .ctx = @ptrCast(c), .event = Col.onEvent }).isOk());
+            c.mu.lockUncancelable(io);
+            while (!c.done) c.cond.waitUncancelable(io, &c.mu);
+            c.mu.unlock(io);
+            try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c.reason);
+            try std.testing.expectEqual(@as(usize, N), c.len);
+        }
+        try std.testing.expectEqual(@as(u64, 0), cols[0].drafted);
+        try std.testing.expect(cols[1].drafted > 0);
+        // B3: greedy drafting output must be bit-equal to plain decode, and runtime MTP chained
+        // scratch high-water across observe, draft chain, and commit must stay <= planned budget.
+        try std.testing.expectEqualSlices(u32, &cols[0].toks, &cols[1].toks);
+        const sc_stats = qwen4.engine_entry.mtpChainedScratchStatsForTest(eh).?;
+        // 256-row HINT8 prefill observe uses ~58 MiB, proving observe (not only 4 MiB draft) was measured and bounded.
+        try std.testing.expect(sc_stats.observed_high_water >= 50 * 1024 * 1024);
+        try std.testing.expect(sc_stats.observed_high_water <= sc_stats.planned);
+        std.debug.print(
+            "[qwen4 #139 GPU E2E] PASS opts={s} drafted={d} mtp_hw={d:.2}/{d:.2} MiB\n",
+            .{
+                opts,
+                cols[1].drafted,
+                @as(f64, @floatFromInt(sc_stats.observed_high_water)) / (1024.0 * 1024.0),
+                @as(f64, @floatFromInt(sc_stats.planned)) / (1024.0 * 1024.0),
+            },
+        );
+    }
+
+    // NB1: prove 0-ULP bit-equality between 512-row single-chunk observe (old 1024-row cap) and
+    // 256+256 chunked observe (new `MAX_OBSERVE_ROWS = 256`) on HINT8 MTP KV/QSA state.
+    {
+        const cfg = try qwen4.config.parseConfigJson(alloc, cfg_json);
+        var exec = try qwen4.metal_executor.MetalExecutor.init(
+            alloc,
+            dir,
+            cfg,
+            .hint8,
+            1024,
+            512,
+            2,
+            16 * 1024 * 1024 * 1024,
+            null,
+            null,
+        );
+        defer exec.deinit();
+
+        const S: i32 = 512;
+        const kh: i32 = @intCast(cfg.hc_count * cfg.hidden_size);
+        const lr: i32 = @intCast(cfg.hc_lowrank);
+        const mtp_w = &exec.weights.mtp.?;
+        const s0 = &exec.slot_states[0].mtp.?;
+        const s1 = &exec.slot_states[1].mtp.?;
+        s0.reset();
+        s1.reset();
+        @memset(s0.k_cache.hostSlice(u8).?, 0);
+        @memset(s0.v_cache.hostSlice(u8).?, 0);
+        @memset(s0.qsa_k_pool.hostSlice(u8).?, 0);
+        @memset(s1.k_cache.hostSlice(u8).?, 0);
+        @memset(s1.v_cache.hostSlice(u8).?, 0);
+        @memset(s1.qsa_k_pool.hostSlice(u8).?, 0);
+
+        var obs_arena = try exec.ctx.createArena(160 * 1024 * 1024);
+        defer obs_arena.deinit();
+        const h_all = try obs_arena.allocTensor(&.{ S, kh }, .bfloat16);
+        fillBf16(h_all.hostSlice(u16).?, 0x139A55, 0.25);
+        const tok_all = try obs_arena.allocTensor(&.{S}, .int32);
+        for (tok_all.hostSlice(i32).?, 0..) |*dst, ti| dst.* = @intCast((ti * 17 + 5) % 512);
+        const offs_ref = try obs_arena.allocTensor(&.{128}, .int32);
+        const offs_chk = try obs_arena.allocTensor(&.{128}, .int32);
+        for (0..128) |bi| {
+            const p: i32 = @intCast(1 + bi * 4);
+            offs_ref.hostSlice(i32).?[bi] = p;
+            offs_chk.hostSlice(i32).?[bi] = p;
+        }
+        const ones_all = try obs_arena.allocTensor(&.{ S, lr }, .bfloat16);
+        @memset(ones_all.hostSlice(u16).?, qs.f32ToBf16(1.0));
+        const two_s = try obs_arena.allocTensor(&.{1}, .bfloat16);
+        two_s.hostSlice(u16).?[0] = qs.f32ToBf16(2.0);
+        const sc_base = obs_arena.offset;
+
+        const viewT = struct {
+            fn make(t: qs.Tensor, byte_off: usize, shape: []const i32, dt: qs.DType) !qs.Tensor {
+                const adv = if (byte_off == 0) t else try t.advanceBytes(byte_off);
+                var v = try qs.Tensor.initContiguous(adv.mtlBuf(), adv.byteOffset(), adv.hostPtr(), shape, dt);
+                v.owner = adv.owner;
+                return v;
+            }
+        }.make;
+
+        var cur0 = s0.cursorState();
+        var cur1 = s1.cursorState();
+        {
+            var cb = try exec.ctx.beginCommandBuffer(true);
+            var enc = try cb.beginComputeConcurrent();
+            var sc = qwen4.drafter_mtp.ScratchCursor.fromArenaAt(&obs_arena, sc_base);
+            // Reference: single 512-row observe chunk
+            try qwen4.drafter_mtp.encodeMtpObservePairs(
+                exec.ctx.dev,
+                &exec.ctx.pipelines,
+                &enc,
+                &sc,
+                &exec.weights,
+                mtp_w,
+                cfg,
+                s0,
+                &cur0,
+                h_all,
+                tok_all,
+                1,
+                offs_ref,
+                ones_all,
+                two_s,
+            );
+            enc.memoryBarrierBuffers();
+            sc.rewind(sc_base);
+            // Candidate: two 256-row chunks (`MAX_OBSERVE_ROWS = 256`)
+            const half: usize = 256;
+            const h_lo = try viewT(h_all, 0, &.{ 256, kh }, .bfloat16);
+            const h_hi = try viewT(h_all, half * @as(usize, @intCast(kh)) * 2, &.{ 256, kh }, .bfloat16);
+            const t_lo = try viewT(tok_all, 0, &.{256}, .int32);
+            const t_hi = try viewT(tok_all, half * 4, &.{256}, .int32);
+            const o_lo = try viewT(offs_chk, 0, &.{64}, .int32);
+            const o_hi = try viewT(offs_chk, 64 * 4, &.{64}, .int32);
+            const ones_256 = try viewT(ones_all, 0, &.{ 256, lr }, .bfloat16);
+            try qwen4.drafter_mtp.encodeMtpObservePairs(
+                exec.ctx.dev,
+                &exec.ctx.pipelines,
+                &enc,
+                &sc,
+                &exec.weights,
+                mtp_w,
+                cfg,
+                s1,
+                &cur1,
+                h_lo,
+                t_lo,
+                1,
+                o_lo,
+                ones_256,
+                two_s,
+            );
+            enc.memoryBarrierBuffers();
+            sc.rewind(sc_base);
+            try qwen4.drafter_mtp.encodeMtpObservePairs(
+                exec.ctx.dev,
+                &exec.ctx.pipelines,
+                &enc,
+                &sc,
+                &exec.weights,
+                mtp_w,
+                cfg,
+                s1,
+                &cur1,
+                h_hi,
+                t_hi,
+                257,
+                o_hi,
+                ones_256,
+                two_s,
+            );
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try std.testing.expectEqual(cur0, cur1);
+        try std.testing.expectEqualSlices(u8, s0.k_cache.hostSlice(u8).?, s1.k_cache.hostSlice(u8).?);
+        try std.testing.expectEqualSlices(u8, s0.v_cache.hostSlice(u8).?, s1.v_cache.hostSlice(u8).?);
+        try std.testing.expectEqualSlices(u8, s0.qsa_k_pool.hostSlice(u8).?, s1.qsa_k_pool.hostSlice(u8).?);
+        std.debug.print("[qwen4 #139 GPU NB1] PASS: 512-row single chunk vs 256+256 chunked HINT8 observe 0-ULP bit-exact (k_cache, v_cache, qsa_k_pool)\n", .{});
+    }
 }

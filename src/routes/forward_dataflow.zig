@@ -5510,6 +5510,8 @@ pub fn encodeForwardStepIntoEncoder(
     }
     const is_readonly_verify = (regime == .tree_verify);
     const check_kernels: ?step_kernels.Kernels = if (!is_readonly_verify) null else blk: {
+        const n_draft: u32 = if (is_branching_tree) prep.verify_tree.?.max_depth else m_u32 -| 1;
+        if (n_draft > step_kernels.maxDraft(denseTokens(cfg.qsa.budget, cfg.qsa.compress_ratio), slot_state.kv_pos)) return error.VerifyUnsupported;
         const pack: step_kernels.Pack = if (active_route == .oq4e) .oq4e else if (weights.layers[0].moe.experts == .hint4l) .hint4l else .hint8;
         break :blk step_kernels.choose(pack, if (is_branching_tree) .tree else .line, m_u32) orelse return error.VerifyUnsupported;
     };
@@ -9320,8 +9322,13 @@ pub fn executeForwardStepTreeWithTopK(
 /// large prefill chunks (e.g. `18432`) a long prompt runs in one sparse pass rather than
 /// splitting tokens `0..budget-1` into a separate dense pass.
 pub fn useSparseQsaForChunk(budget: u32, blk_sz: u32, total_kv: u32, nb_after: u32) bool {
-    if (budget == 0 or blk_sz == 0 or nb_after == 0) return false;
-    return total_kv > budget + blk_sz - 1;
+    return nb_after > 0 and total_kv > denseTokens(budget, blk_sz);
+}
+
+/// Attention is dense up to this many tokens.
+pub fn denseTokens(budget: u32, blk_sz: u32) u32 {
+    if (budget == 0 or blk_sz == 0) return std.math.maxInt(u32);
+    return budget + blk_sz - 1;
 }
 
 test "forward_dataflow: useSparseQsaForChunk matches upstream end-of-chunk rule at 2047..2052 and chunks 512 vs 18432" {

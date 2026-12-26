@@ -1453,6 +1453,13 @@ pub fn oq4eCanVerifySlot(model: *anyopaque, slot: u32) bool {
     return gpu.oq4eCanVerifySlot(slot);
 }
 
+/// The drafted tokens that a check step at `kv_pos` may hold.
+pub fn maxDraftAt(model: *anyopaque, kv_pos: u32) u32 {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const gpu = if (h.gpu) |*g| g else return std.math.maxInt(u32);
+    return gpu.maxDraftAt(kv_pos);
+}
+
 /// Enables/disables per-slot MTP trunk observation (`encodeObserveTrunk`).
 pub fn setSlotMtpObserveEnabled(model: *anyopaque, slot: u32, enabled: bool) void {
     const h: *Handle = @ptrCast(@alignCast(model));
