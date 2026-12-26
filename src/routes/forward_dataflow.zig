@@ -34,6 +34,7 @@ const step_kernels = @import("../shared/step_kernels.zig");
 const drafter_mtp = @import("../shared/drafter_mtp.zig");
 const forward_plan = @import("forward_plan.zig");
 const gpu_step = @import("gpu_step.zig");
+const route_types = @import("types.zig");
 const telemetry_mod = @import("../shared/call_telemetry.zig");
 const fallback_guard = @import("../shared/fallback_guard.zig");
 
@@ -334,6 +335,8 @@ pub const guardSlowFallback = fallback_guard.guardSlowFallback;
 pub const guardSlowFallbackRaw = fallback_guard.guardSlowFallbackRaw;
 
 pub const SlotDataflowState = struct {
+    pub const MAX_GDN_LAYERS: usize = route_types.MAX_GDN_LAYERS;
+
     /// Persistent GDN recurrent state per GDN layer (`[1, hv, dv, dk]`, `bf16` on served HINT8 or `f32`).
     gdn_states: []quickweights.GdnStateDvDk,
     /// Persistent GDN causal conv1d state per GDN layer (`[conv_k - 1, qkv_dim] bf16`).
@@ -341,8 +344,9 @@ pub const SlotDataflowState = struct {
     /// Optional ping-pong alternate GDN recurrent & conv states (zero-copy double buffering).
     gdn_states_alt: ?[]quickweights.GdnStateDvDk = null,
     gdn_conv_states_alt: ?[]qs.Tensor = null,
-    /// Active ping-pong buffer index (`0` = primary, `1` = alt); flips only after GPU commit succeeds.
-    gdn_buf_idx: u1 = 0,
+    /// Active ping-pong buffer index per GDN layer (`0` = primary, `1` = alt); flips per layer
+    /// only after GPU commit succeeds so mixed packs with heterogeneous GDN paths stay coherent.
+    gdn_buf_idx: [MAX_GDN_LAYERS]u1 = @splat(0),
     /// Persistent Full-Attention KV caches per full-attention layer (`[1, hkv, cap, head_dim] bf16`).
     kv_k_caches: []qs.Tensor,
     kv_v_caches: []qs.Tensor,
@@ -384,7 +388,28 @@ pub const SlotDataflowState = struct {
     /// Per-request gate: false on non-speculative requests or oQ4e prompts past
     /// `PROVED_OQ4E_VERIFY_MAX_KEYS` so `encodeObserveTrunk` adds zero overhead when drafting cannot run.
     mtp_observe_enabled: bool = true,
+
+    pub fn gdnBufIdx(self: *const SlotDataflowState, gdn_layer_idx: usize) u1 {
+        return if (gdn_layer_idx < self.gdn_buf_idx.len) self.gdn_buf_idx[gdn_layer_idx] else 0;
+    }
+
+    /// Single-owner per-layer ping-pong buffer flip called after GPU commit succeeds.
+    /// Only GDN layers with `gdn_wrote_alt[gi] == true` toggle their active buffer index;
+    /// layers updated in place retain their current buffer index.
+    pub fn applyGdnPingPongFlip(self: *SlotDataflowState, gdn_wrote_alt: []const bool) void {
+        const n = @min(gdn_wrote_alt.len, self.gdn_buf_idx.len);
+        for (0..n) |gi| {
+            if (gdn_wrote_alt[gi]) self.gdn_buf_idx[gi] ^= 1;
+        }
+    }
 };
+
+/// Records that GDN layer `gdn_layer_idx` wrote its next state into the ping-pong alternate buffer.
+pub fn markGdnWroteAlt(gdn_wrote_alt: *[SlotDataflowState.MAX_GDN_LAYERS]bool, gdn_layer_idx: usize) void {
+    if (gdn_layer_idx < gdn_wrote_alt.len) {
+        gdn_wrote_alt[gdn_layer_idx] = true;
+    }
+}
 
 fn encodeHcGroupNorm(
     dev: qs.Device,
@@ -4567,27 +4592,38 @@ pub const PreparedForwardStep = struct {
 /// Metadata returned by `encodeForwardStepIntoEncoder` so callers (`executeForwardStep` or
 /// `MetalExecutor.runGreedySpeculativeRound`) can finalize slot/capture state after `commitAndWait`.
 pub const EncodedForwardMeta = struct {
-    is_readonly_verify: bool,
-    vc_gdn_full_accept: bool,
-    vc_gdn_replay_valid: bool,
-    gdn_wrote_alt: bool,
-    ple_conv_updated: bool,
-    ple_prev_updated: bool,
-    ple_next_prev_toks: [8]u32,
-    pending_qsa_nb: [128]u32,
-    pending_qsa_rem: [128]u32,
-    full_idx: usize,
-    lm_rows: i32,
+    is_readonly_verify: bool = false,
+    vc_gdn_full_accept: bool = false,
+    vc_gdn_replay_valid: bool = false,
+    gdn_wrote_alt: [SlotDataflowState.MAX_GDN_LAYERS]bool = @splat(false),
+    gdn_idx: usize = 0,
+    ple_conv_updated: bool = false,
+    ple_prev_updated: bool = false,
+    ple_next_prev_toks: [8]u32 = @splat(0),
+    pending_qsa_nb: [128]u32 = @splat(0),
+    pending_qsa_rem: [128]u32 = @splat(0),
+    full_idx: usize = 0,
+    lm_rows: i32 = 0,
     prof_split_active: bool = false,
     prof_trunk_gpu_ms: f64 = 0.0,
     prof_lm_gpu_ms: f64 = 0.0,
     prof_lm_direct_f32: bool = false,
-    post_h_cur: qs.Tensor,
-    post_h_nxt: qs.Tensor,
-    post_br_out: qs.Tensor,
-    post_inj_cur: qs.Tensor,
+    post_h_cur: qs.Tensor = undefined,
+    post_h_nxt: qs.Tensor = undefined,
+    post_br_out: qs.Tensor = undefined,
+    post_inj_cur: qs.Tensor = undefined,
     post_deferred_write: bool = false,
+
+    pub fn markGdnWroteAlt(self: *EncodedForwardMeta, gdn_layer_idx: usize) void {
+        forward_dataflow_markGdnWroteAlt(&self.gdn_wrote_alt, gdn_layer_idx);
+    }
+
+    pub fn gdnWroteAltSlice(self: *const EncodedForwardMeta) []const bool {
+        return self.gdn_wrote_alt[0..@min(self.gdn_idx, self.gdn_wrote_alt.len)];
+    }
 };
+
+const forward_dataflow_markGdnWroteAlt = markGdnWroteAlt;
 
 /// Allocates `StepScratchPlan` tensors at the current `scratch.offset` (WITHOUT resetting
 /// `scratch`) and stages all CPU-initialized `PHASE_PERSISTENT` buffers BEFORE opening a
@@ -5201,7 +5237,7 @@ pub fn encodeForwardStepIntoEncoder(
     var inj_cur = sc.inj;
     var inj_nxt = sc.inj_b;
     var deferred_write = false;
-    var gdn_wrote_alt = false;
+    var gdn_wrote_alt: [SlotDataflowState.MAX_GDN_LAYERS]bool = @splat(false);
     if (regime == .tree_verify) {
         if (m_u32 < 2 or m_u32 > spec_decode.MAX_VERIFY_TOKENS or slot_state.verify_capture == null) {
             return error.VerifyUnsupported;
@@ -5350,6 +5386,7 @@ pub fn encodeForwardStepIntoEncoder(
                             .gv = try viewAs(ple_tmp_a, &.{ m, kh }, .bfloat16),
                             .stream_in = try viewAs(h_cur, &.{ m, kh }, .bfloat16),
                             .out = try viewAs(h_nxt, &.{ m, kh }, .bfloat16),
+                            .src_rows = state_len + m_u32,
                             .w_nodes = m_u32,
                             .ch = @intCast(kh),
                             .k_size = ple_k_size_u32,
@@ -5461,6 +5498,7 @@ pub fn encodeForwardStepIntoEncoder(
                             .gv = try viewAs(ple_tmp_a, &.{ m, kh }, .bfloat16),
                             .stream_in = try viewAs(h_cur, &.{ m, kh }, .bfloat16),
                             .out = try viewAs(h_nxt, &.{ m, kh }, .bfloat16),
+                            .src_rows = state_len + m_u32,
                             .w_nodes = m_u32,
                             .ch = @intCast(kh),
                             .k_size = ple_k_size_u32,
@@ -5613,20 +5651,21 @@ pub fn encodeForwardStepIntoEncoder(
         var attn_cache: linear_dispatch.ActCache = .{};
         if (!is_full) {
             const g = lw.attn.linear;
-            const gdn_st_in = if (slot_state.gdn_buf_idx == 1 and slot_state.gdn_states_alt != null)
+            const layer_buf_idx = slot_state.gdnBufIdx(gdn_idx);
+            const gdn_st_in = if (layer_buf_idx == 1 and slot_state.gdn_states_alt != null)
                 slot_state.gdn_states_alt.?[gdn_idx].raw
             else
                 slot_state.gdn_states[gdn_idx].raw;
-            const gdn_conv_in = if (slot_state.gdn_buf_idx == 1 and slot_state.gdn_conv_states_alt != null)
+            const gdn_conv_in = if (layer_buf_idx == 1 and slot_state.gdn_conv_states_alt != null)
                 slot_state.gdn_conv_states_alt.?[gdn_idx]
             else
                 slot_state.gdn_conv_states[gdn_idx];
             const gdn_st_alt_opt: ?qs.Tensor = if (slot_state.gdn_states_alt) |alt|
-                (if (slot_state.gdn_buf_idx == 0) alt[gdn_idx].raw else slot_state.gdn_states[gdn_idx].raw)
+                (if (layer_buf_idx == 0) alt[gdn_idx].raw else slot_state.gdn_states[gdn_idx].raw)
             else
                 null;
             const gdn_conv_alt_opt: ?qs.Tensor = if (slot_state.gdn_conv_states_alt) |alt|
-                (if (slot_state.gdn_buf_idx == 0) alt[gdn_idx] else slot_state.gdn_conv_states[gdn_idx])
+                (if (layer_buf_idx == 0) alt[gdn_idx] else slot_state.gdn_conv_states[gdn_idx])
             else
                 null;
             const use_gdn_1disp = has_tnx_gdn_dec_1disp and
@@ -5851,7 +5890,7 @@ pub fn encodeForwardStepIntoEncoder(
                 enc.memoryBarrierBuffers();
 
                 if (gdn_st_alt_opt != null and gdn_conv_alt_opt != null) {
-                    gdn_wrote_alt = true;
+                    markGdnWroteAlt(&gdn_wrote_alt, gdn_idx);
                 } else {
                     try qs.ops.copyStrided(dev, pcache, enc, try viewAs(gdn_conv_next.?, &.{ 3, 8192 }, .bfloat16), gdn_conv_in);
                     try qs.ops.copyStrided(dev, pcache, enc, state_out_dst, gdn_st_in);
@@ -5963,7 +6002,7 @@ pub fn encodeForwardStepIntoEncoder(
                 enc.memoryBarrierBuffers();
 
                 if (gdn_st_alt_opt != null and gdn_conv_alt_opt != null) {
-                    gdn_wrote_alt = true;
+                    markGdnWroteAlt(&gdn_wrote_alt, gdn_idx);
                 } else {
                     try qs.ops.copyStrided(dev, pcache, enc, conv_out_dst, gdn_conv_in);
                     try qs.ops.copyStrided(dev, pcache, enc, state_out_dst, gdn_st_in);
@@ -8510,6 +8549,7 @@ pub fn encodeForwardStepIntoEncoder(
         .vc_gdn_full_accept = vc_gdn_full_accept,
         .vc_gdn_replay_valid = vc_gdn_replay_valid,
         .gdn_wrote_alt = gdn_wrote_alt,
+        .gdn_idx = gdn_idx,
         .ple_conv_updated = ple_conv_updated,
         .ple_prev_updated = prep.ple_prev_updated,
         .ple_next_prev_toks = prep.ple_next_prev_toks,
@@ -8702,7 +8742,7 @@ pub fn executePrefillAllLogits(
     const t_after_commit_ns = gpu_step.monotonicNowNs();
 
     slot_state.kv_pos += m_u32;
-    if (meta.gdn_wrote_alt) slot_state.gdn_buf_idx ^= 1;
+    slot_state.applyGdnPingPongFlip(meta.gdnWroteAltSlice());
     for (0..meta.full_idx) |fi| {
         if (fi < slot_state.qsa_nb_cached.len) slot_state.qsa_nb_cached[fi] = meta.pending_qsa_nb[fi];
         if (fi < slot_state.qsa_k_tail_lens.len) slot_state.qsa_k_tail_lens[fi] = meta.pending_qsa_rem[fi];
@@ -8958,9 +8998,9 @@ pub fn executeForwardStepTreeWithTopK(
         vc.gdn_full_accept_valid = meta.vc_gdn_full_accept;
         vc.gdn_replay_valid = meta.vc_gdn_replay_valid;
     } else {
-        // Advance persistent KV, GDN ping-pong, QSA pool/tail, and PLE state cursors AFTER GPU completion
+        // Advance persistent KV, per-layer GDN ping-pong, QSA pool/tail, and PLE state cursors AFTER GPU completion
         slot_state.kv_pos += m_u32;
-        if (meta.gdn_wrote_alt) slot_state.gdn_buf_idx ^= 1;
+        slot_state.applyGdnPingPongFlip(meta.gdnWroteAltSlice());
         for (0..meta.full_idx) |fi| {
             if (fi < slot_state.qsa_nb_cached.len) slot_state.qsa_nb_cached[fi] = meta.pending_qsa_nb[fi];
             if (fi < slot_state.qsa_k_tail_lens.len) slot_state.qsa_k_tail_lens[fi] = meta.pending_qsa_rem[fi];

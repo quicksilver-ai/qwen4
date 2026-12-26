@@ -248,6 +248,79 @@ test "planOpen P12: DFlash2 wrong geometry (hidden=1024) and missing tensor are 
     }
 }
 
+test "DFlash2 (#44): a tensor whose shape does not match config.json is refused at plan" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_]struct { name: []const u8, shape: []const u64 }{
+        .{ .name = "fc.weight", .shape = &.{ 2048, 8192 } },
+        .{ .name = "hidden_norm.weight", .shape = &.{1024} },
+        .{ .name = "norm.weight", .shape = &.{ 2048, 1 } },
+        .{ .name = "layers.1.input_layernorm.weight", .shape = &.{2047} },
+        .{ .name = "layers.1.post_attention_layernorm.weight", .shape = &.{4096} },
+        .{ .name = "layers.1.self_attn.q_proj.weight", .shape = &.{ 1024, 2048 } },
+        .{ .name = "layers.1.self_attn.k_proj.weight", .shape = &.{ 128, 2048 } },
+        .{ .name = "layers.1.self_attn.v_proj.weight", .shape = &.{ 128, 2048 } },
+        .{ .name = "layers.1.self_attn.o_proj.weight", .shape = &.{ 2048, 4096 } },
+        .{ .name = "layers.1.self_attn.q_norm.weight", .shape = &.{64} },
+        .{ .name = "layers.1.self_attn.k_norm.weight", .shape = &.{256} },
+        .{ .name = "layers.1.mlp.gate_proj.weight", .shape = &.{ 4096, 2048 } },
+        .{ .name = "layers.1.mlp.up_proj.weight", .shape = &.{ 4096, 2048 } },
+        .{ .name = "layers.1.mlp.down_proj.weight", .shape = &.{ 2048, 4096 } },
+    };
+    for (cases) |c| {
+        var built = try buildDFlash2Index(a, 2, null);
+        try putHeader(&built.idx, a, c.name, "BF16", c.shape);
+        var r: mw.Refusal = .{};
+        errdefer std.debug.print("{s}\n", .{c.name});
+        try testing.expectError(
+            error.UnsupportedDFlash2Geometry,
+            qwen4.drafter_dflash2.planWeightsMeta(testing.allocator, &built.idx, built.cfg, .hint8, true, &r),
+        );
+        try testing.expect(std.mem.indexOf(u8, r.slice(), c.name) != null);
+    }
+
+    // Both spellings of the convolution tensors are loaded, so both are checked.
+    for ([_][2][]const u8{
+        .{ "base_kernel", "kernel_projection.weight" },
+        .{ "weight", "gate_proj.weight" },
+    }) |names| {
+        for ([_]struct { base: []const u64, proj: []const u64, ok: bool }{
+            .{ .base = &.{ 2, 2, 2048 }, .proj = &.{ 512, 2048 }, .ok = true },
+            .{ .base = &.{ 2, 3, 2048 }, .proj = &.{ 512, 2048 }, .ok = false },
+            .{ .base = &.{ 2, 2, 2048 }, .proj = &.{ 64, 2048 }, .ok = false },
+        }) |c| {
+            var built = try buildDFlash2Index(a, 1, null);
+            built.cfg.conv_kernel_size = 2;
+            for ([_][]const u8{ "attention_conv", "mlp_conv" }) |conv| {
+                try putHeader(&built.idx, a, try std.fmt.allocPrint(a, "layers.0.{s}.{s}", .{ conv, names[0] }), "BF16", c.base);
+                try putHeader(&built.idx, a, try std.fmt.allocPrint(a, "layers.0.{s}.{s}", .{ conv, names[1] }), "BF16", c.proj);
+            }
+            errdefer std.debug.print("{s} {any} {any}\n", .{ names[0], c.base, c.proj });
+            const result = qwen4.drafter_dflash2.planWeightsMeta(testing.allocator, &built.idx, built.cfg, .hint8, true, null);
+            if (c.ok) _ = try result else try testing.expectError(error.UnsupportedDFlash2Geometry, result);
+        }
+    }
+
+    const base = "{\"hidden_size\":2048,\"num_attention_heads\":16,\"num_key_value_heads\":2,\"head_dim\":128";
+    for ([_][]const u8{
+        ",\"num_hidden_layers\":4294967295",
+        ",\"selector_rank\":4294967295",
+        ",\"conv_kernel_size\":4294967295",
+        ",\"sliding_window\":4294967295",
+        ",\"block_size\":4294967295",
+        ",\"rms_norm_eps\":0",
+        ",\"rope_theta\":1e300",
+        ",\"output_multiplier\":1e300",
+        ",\"final_logit_softcapping\":-1",
+    }) |extra| {
+        const json = try std.mem.concat(a, u8, &.{ base, extra, "}" });
+        errdefer std.debug.print("{s}\n", .{json});
+        try testing.expectError(error.InvalidDFlash2Config, qwen4.drafter_dflash2.DFlash2Config.parseFromJson(a, json));
+    }
+    _ = try qwen4.drafter_dflash2.DFlash2Config.parseFromJson(a, base ++ "}");
+}
+
 const HdrEntry = struct {
     name: []const u8,
     dtype: []const u8,
@@ -261,8 +334,8 @@ fn dtypeByteSize(dt: []const u8) u64 {
     return 4;
 }
 
-/// Writes a valid SafeTensors header with ZERO payload bytes so any accidental weight read
-/// fails with EOF rather than silently passing.
+/// Writes a valid SafeTensors header. The payload has its full length but is a hole in the file, so
+/// it takes no disk space. A weight that is read by accident is zero.
 fn writeHeaderOnlySafetensors(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, filename: []const u8, entries: []const HdrEntry) !void {
     var hdr: std.ArrayList(u8) = .empty;
     defer hdr.deinit(a);
@@ -290,6 +363,9 @@ fn writeHeaderOnlySafetensors(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io,
     try file_buf.appendSlice(a, &len_le);
     try file_buf.appendSlice(a, hdr.items);
     try dir.writeFile(io, .{ .sub_path = filename, .data = file_buf.items });
+    var file = try dir.openFile(io, filename, .{ .mode = .read_write });
+    defer file.close(io);
+    try file.setLength(io, file_buf.items.len + off);
 }
 
 fn writeOq4eHeaderDir(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, opts: struct {
@@ -336,15 +412,10 @@ fn writeVerifyReadyHint4lHeaderDir(a: std.mem.Allocator, dir: std.Io.Dir, io: st
 }
 
 fn writeVerifyReadyHint4lHeaderDirExperts(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, comptime num_experts: u64) ![]const u8 {
-    return writeVerifyReadyHintHeaderDirCustom(
-        a,
-        dir,
-        io,
-        num_experts,
-        "\"hint4l_quant\":{\"expert_format\":\"hint8\",\"trunk_format\":\"hint8\",\"block_size\":256,\"hadamard\":256}",
-        .hint8,
-    );
+    return writeVerifyReadyHintHeaderDirCustom(a, dir, io, num_experts, HINT8_EXPERTS_SECTION, .hint8);
 }
+
+const HINT8_EXPERTS_SECTION = "\"hint4l_quant\":{\"expert_format\":\"hint8\",\"trunk_format\":\"hint8\",\"block_size\":256,\"hadamard\":256}";
 
 fn writeVerifyReadyHintHeaderDirCustom(
     a: std.mem.Allocator,
@@ -353,6 +424,21 @@ fn writeVerifyReadyHintHeaderDirCustom(
     comptime num_experts: u64,
     quant_section: []const u8,
     expert_kind: SynthExpertKind,
+) ![]const u8 {
+    return writeHintHeaderDir(a, dir, io, num_experts, quant_section, expert_kind, .{});
+}
+
+/// The GDN row counts of layer 1. The other layers have the default ones.
+const GdnRows = struct { a: u64 = 32, z: u64 = 4096, qkv: u64 = 8192 };
+
+fn writeHintHeaderDir(
+    a: std.mem.Allocator,
+    dir: std.Io.Dir,
+    io: std.Io,
+    comptime num_experts: u64,
+    quant_section: []const u8,
+    expert_kind: SynthExpertKind,
+    layer1: GdnRows,
 ) ![]const u8 {
     // The norm convention is given, because the header-only shard has no norm weights to read.
     const cfg_prefix =
@@ -390,9 +476,9 @@ fn writeVerifyReadyHintHeaderDirCustom(
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.self_attn.indexer.q_layernorm.weight", .{lb}), .dtype = "BF16", .shape = &.{128} });
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.self_attn.indexer.k_layernorm.weight", .{lb}), .dtype = "BF16", .shape = &.{128} });
         } else {
-            try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_qkv", .{lb}), 8192, 2048);
-            try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_z", .{lb}), 4096, 2048);
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_a.weight", .{lb}), .dtype = "BF16", .shape = &.{ 32, 2048 } });
+            try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_qkv", .{lb}), if (li == 1) layer1.qkv else 8192, 2048);
+            try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_z", .{lb}), if (li == 1) layer1.z else 4096, 2048);
+            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_a.weight", .{lb}), .dtype = "BF16", .shape = try a.dupe(u64, &.{ if (li == 1) layer1.a else 32, 2048 }) });
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_b.weight", .{lb}), .dtype = "BF16", .shape = &.{ 32, 2048 } });
             try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.linear_attn.out_proj", .{lb}), 2048, 4096);
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.conv1d.weight", .{lb}), .dtype = "BF16", .shape = &.{ 8192, 4 } });
@@ -604,6 +690,44 @@ test "vtable (#45): weights that cannot be read refuse load_bytes and open, inst
     try testing.expect(vt.open.?(&open_args, &info, &verdict) == null);
     try testing.expectEqual(vt_mod.Verdict.Code.failed, verdict.code);
     try testing.expect(std.mem.indexOf(u8, verdict.whySlice(), "cannot be read") != null);
+}
+
+test "planOpen (#44): GDN projection sizes that do not fit together, or differ between layers, are refused" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cases = [_]struct { a: u64, z: u64, qkv: u64, ok: bool }{
+        .{ .a = 32, .z = 4096, .qkv = 8192, .ok = true },
+        .{ .a = 0, .z = 4096, .qkv = 8192, .ok = false },
+        .{ .a = 32, .z = 0, .qkv = 8192, .ok = false },
+        .{ .a = 32, .z = 4100, .qkv = 8192, .ok = false },
+        .{ .a = 32, .z = 4096, .qkv = 2048, .ok = false },
+        .{ .a = 32, .z = 4096, .qkv = 4096, .ok = false },
+        .{ .a = 32, .z = 4096, .qkv = 8200, .ok = false },
+        // Fits together, but the slot state has only one size for all layers.
+        .{ .a = 16, .z = 2048, .qkv = 4096, .ok = false },
+    };
+    for (cases) |c| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const cfg = try qwen4.config.parseConfigJson(a, try writeHintHeaderDir(a, tmp.dir, io, 8, HINT8_EXPERTS_SECTION, .hint8, .{ .a = c.a, .z = c.z, .qkv = c.qkv }));
+        const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+        errdefer std.debug.print("a={d} z={d} qkv={d}\n", .{ c.a, c.z, c.qkv });
+        const result = exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, 0, null, null, true, null, null);
+        if (c.ok) {
+            var plan = try result;
+            plan.deinit();
+        } else if (result) |opened| {
+            var plan = opened;
+            plan.deinit();
+            return error.TestExpectedError;
+        } else |err| {
+            // The weight loader itself refuses a tensor with a zero dimension.
+            const want = if (c.a == 0 or c.z == 0) error.DimOutOfRange else error.InvalidGeometry;
+            try testing.expectEqual(@as(anyerror, want), @as(anyerror, err));
+        }
+    }
 }
 
 test "planOpen P08 & P10: bad PLE hash override and tight memory budget refuse BEFORE any weight read" {
@@ -898,15 +1022,16 @@ test "planOpen P21/P22: planOpen resolves norm_convention once and snapshots Loa
     var cfg = try qwen4.config.parseConfigJson(a, cfg_json);
     cfg.norm_convention = .unknown;
 
-    // The norm weights are missing from the shard, so the convention cannot be read (#45).
-    try testing.expectError(
-        error.ShardReadFailed,
-        exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, 0, null, null, true, null, null),
-    );
     {
-        // Give the shard its full length; the hole reads as zeros, which is `delta`.
         const shard = try model_tmp.dir.openFile(io, "model.safetensors", .{ .mode = .read_write });
         defer shard.close(io);
+        // The header is complete, but most tensors are cut off.
+        try shard.setLength(io, 1 << 20);
+        try testing.expectError(
+            error.TensorOutsideFile,
+            exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, 0, null, null, true, null, null),
+        );
+        // The hole reads as zeros, which is `delta`.
         try shard.setLength(io, 1 << 32);
     }
 
