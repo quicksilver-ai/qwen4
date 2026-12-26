@@ -2840,3 +2840,15 @@ test "served_capture: captures #84 LM-head f32->bf16 cast and omits unused BF16 
     }
     try std.testing.expect(has_cast_f32_bf16);
 }
+
+test "served_capture: captures #84 dense tree SDPA kernel" {
+    if (comptime builtin.os.tag != .macos) return;
+    const alloc = std.testing.allocator;
+    var captured = try collectServedKernels(alloc);
+    defer freeCaptured(alloc, &captured);
+    var has_dense_tree = false;
+    for (captured.items) |it| {
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__qwen4_dense_sdpa_tree_d256_bf16")) has_dense_tree = true;
+    }
+    try std.testing.expect(has_dense_tree);
+}

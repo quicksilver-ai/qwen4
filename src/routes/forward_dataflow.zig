@@ -6557,6 +6557,22 @@ pub fn encodeForwardStepIntoEncoder(
                         .out = attn_sdpa,
                         .plan = tree_plan,
                     });
+                } else if (hd == 256 and m_u32 <= 16 and prep.tree_qsa_ancb != null) {
+                    // Exact tree-aware dense GQA SDPA (`DenseSdpaTreeD256Core`):
+                    // 0-ULP bit-identical to sequential M=1 `qs.ops.sdpa` for both branching trees
+                    // and linear chains, reading `kv_k_dst`/`kv_v_dst` + `cand_k`/`cand_v` directly
+                    // with zero `k_cat`/`v_cat` history copies and zero `[1,1,M,total_kv]` mask staging.
+                    _ = try qwen4_model.dispatch.encodeDenseSdpaTreeD256(dev, pcache, enc, .{
+                        .q = q_rot_v,
+                        .k_hist = kv_k_dst,
+                        .v_hist = kv_v_dst,
+                        .k_cand = cand_k,
+                        .v_cand = cand_v,
+                        .anc_masks = prep.tree_qsa_ancb.?,
+                        .out = attn_sdpa,
+                        .kv_pos = slot_state.kv_pos,
+                        .scale = sdpa_scale,
+                    });
                 } else {
                     const k_cat = try viewAs(sc.verify_k_cat.?, &.{ 1, @intCast(hkv), total_kv, @intCast(hd) }, .bfloat16);
                     const v_cat = try viewAs(sc.verify_v_cat.?, &.{ 1, @intCast(hkv), total_kv, @intCast(hd) }, .bfloat16);
