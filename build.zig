@@ -418,7 +418,7 @@ pub fn build(b: *std.Build) void {
         \\    pub const Engine = extern struct {
         \\        size: u32 = 0,
         \\        version: u32 = 2,
-        \\        reserved: [8]u64 = .{0} ** 8,
+        \\        reserved: [8]u64 = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
         \\    };
         \\};
         \\pub const model_vtable = struct { pub const model_abi_version: u32 = 3; };
