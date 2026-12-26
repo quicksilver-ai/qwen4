@@ -30,9 +30,15 @@ const Answer = struct {
     cached: u32 = 0,
     tokens: [MAX_TOKENS]u32 = @splat(0),
     len: usize = 0,
+    /// Cancels the request after the prefill, when the copy is made.
+    cancel_on: ?*Model = null,
 
-    fn onEvent(ctx: *anyopaque, _: u64, ev: *const abi.Event) callconv(.c) abi.Action {
+    fn onEvent(ctx: *anyopaque, id: u64, ev: *const abi.Event) callconv(.c) abi.Action {
         const self: *Answer = @ptrCast(@alignCast(ctx));
+        if (self.cancel_on) |model| if (ev.kind == .prefilled) {
+            model.engine.cancel.?(model.handle, id);
+            return .stop;
+        };
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
@@ -62,8 +68,17 @@ const Model = struct {
 
     /// Runs one request to its end.
     fn ask(self: *Model, prompt: []const u32, cache: qwen4.vtable.CacheHint) !Answer {
+        const answer = try self.run(prompt, cache, .{});
+        try testing.expectEqual(abi.Reason.length, answer.reason);
+        try testing.expectEqual(@as(usize, MAX_TOKENS), answer.len);
+        return answer;
+    }
+
+    const RunOptions = struct { no_drafts: bool = false, cancel: bool = false };
+
+    fn run(self: *Model, prompt: []const u32, cache: qwen4.vtable.CacheHint, options: RunOptions) !Answer {
         const io = std.Io.Threaded.global_single_threaded.io();
-        var answer: Answer = .{};
+        var answer: Answer = .{ .cancel_on = if (options.cancel) self else null };
         const id = self.next_id;
         self.next_id += 1;
         const verdict = self.engine.submit.?(self.handle, id, &.{
@@ -71,13 +86,12 @@ const Model = struct {
             .max_tokens = MAX_TOKENS,
             .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
             .cache = cache,
+            .no_drafts = options.no_drafts,
         }, .{ .ctx = @ptrCast(&answer), .event = Answer.onEvent });
         try testing.expect(verdict.isOk());
         answer.mu.lockUncancelable(io);
         while (!answer.done) answer.cond.waitUncancelable(io, &answer.mu);
         answer.mu.unlock(io);
-        try testing.expectEqual(abi.Reason.length, answer.reason);
-        try testing.expectEqual(@as(usize, MAX_TOKENS), answer.len);
         return answer;
     }
 };
@@ -259,6 +273,59 @@ test "#80: a third turn reuses what the second one added" {
             const cold = try model.ask(turn3, .{ .cold = true, .history_len = 690 });
             try testing.expectEqualSlices(u32, &cold.tokens, &warm.tokens);
             try testing.expectEqual(@as(u32, 690), warm.cached);
+        }
+    }.run);
+}
+
+test "#80: a cancelled turn and a trim leave nothing to reuse, and the next turn is right" {
+    try withModel(struct {
+        fn run(a: std.mem.Allocator, model: *Model) !void {
+            const H = 601;
+            const talk = try Conversation.init(a, H, 1);
+            const hint: qwen4.vtable.CacheHint = .{ .history_len = H };
+            const cold = try model.ask(talk.turn2, .{ .cold = true, .history_len = H });
+            const trim = model.engine.trim.?;
+
+            // Cancelled after its copy, and after it took a kept one.
+            for ([_]bool{ false, true }) |after_hit| {
+                if (after_hit) _ = try model.ask(talk.turn1, .{ .cold = true, .history_len = H });
+                const cancelled = try model.run(talk.turn2, if (after_hit) hint else .{ .cold = true, .history_len = H }, .{ .cancel = true });
+                try testing.expectEqual(abi.Reason.cancelled, cancelled.reason);
+                const next = try model.ask(talk.turn2, hint);
+                try testing.expectEqual(@as(u32, 0), next.cached);
+                try testing.expectEqualSlices(u32, &cold.tokens, &next.tokens);
+            }
+
+            // The last turn is kept. `trim` frees it once, and a later turn makes a new copy.
+            const freed = trim(model.handle, 0);
+            try testing.expect(freed > H * @sizeOf(u32));
+            try testing.expectEqual(@as(u64, 0), trim(model.handle, 0));
+            for ([_]u32{ 0, H }) |cached| {
+                const next = try model.ask(talk.turn2, hint);
+                try testing.expectEqual(cached, next.cached);
+                try testing.expectEqualSlices(u32, &cold.tokens, &next.tokens);
+            }
+            try testing.expectEqual(freed, trim(model.handle, 0));
+        }
+    }.run);
+}
+
+test "#80: turns with and without drafting can follow each other" {
+    try withModel(struct {
+        fn run(a: std.mem.Allocator, model: *Model) !void {
+            for ([_]u32{ 33, 601 }) |history| {
+                const talk = try Conversation.init(a, history, 1);
+                const cold = try model.ask(talk.turn2, .{ .cold = true, .history_len = history });
+                for ([_]bool{ false, true }) |first_plain| {
+                    for ([_]bool{ false, true }) |second_plain| {
+                        errdefer std.debug.print("history {d}, plain {} then {}\n", .{ history, first_plain, second_plain });
+                        _ = try model.run(talk.turn1, .{ .cold = true, .history_len = history }, .{ .no_drafts = first_plain });
+                        const warm = try model.run(talk.turn2, .{ .history_len = history }, .{ .no_drafts = second_plain });
+                        try testing.expectEqual(history, warm.cached);
+                        try testing.expectEqualSlices(u32, &cold.tokens, &warm.tokens);
+                    }
+                }
+            }
         }
     }.run);
 }
