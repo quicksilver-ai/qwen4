@@ -103,19 +103,18 @@ fn plantBf16NearTie(wq_t: qs.Tensor, ws_t: qs.Tensor, win: usize, win_val: f32) 
         mult = 1.008;
     }
 
-    // Copy winner's quantized row and scales to both `lo` and `hi`, then nudge `hi` up by +0.02%.
+    // Copy winner's quantized row and scales (`w_s` is `[GROUPS_K, V_SERVED]`) to both `lo` and `hi`,
+    // then nudge `hi` up by +0.02%.
     if (win != lo) {
         @memcpy(wq[lo * K_SERVED .. (lo + 1) * K_SERVED], wq[win * K_SERVED .. (win + 1) * K_SERVED]);
-        @memcpy(ws[lo * GROUPS_K .. (lo + 1) * GROUPS_K], ws[win * GROUPS_K .. (win + 1) * GROUPS_K]);
     }
     if (win != hi) {
         @memcpy(wq[hi * K_SERVED .. (hi + 1) * K_SERVED], wq[lo * K_SERVED .. (lo + 1) * K_SERVED]);
-        @memcpy(ws[hi * GROUPS_K .. (hi + 1) * GROUPS_K], ws[lo * GROUPS_K .. (lo + 1) * GROUPS_K]);
     }
     for (0..GROUPS_K) |g| {
-        const base_s = ws[lo * GROUPS_K + g] * mult;
-        ws[lo * GROUPS_K + g] = base_s;
-        ws[hi * GROUPS_K + g] = base_s * 1.0002;
+        const base_s = ws[g * V_SERVED + win] * mult;
+        ws[g * V_SERVED + lo] = base_s;
+        ws[g * V_SERVED + hi] = base_s * 1.0002;
     }
     return .{ .lo = lo, .hi = hi };
 }
@@ -140,7 +139,7 @@ test "LM-head #84: direct HINT8 M=2,3,4,8 BF16-rounded logits match M=1 plain de
     defer sc_arena.deinit();
 
     const w_q = try w_arena.allocTensor(&.{ @intCast(V_SERVED), @intCast(K_SERVED) }, .int8);
-    const w_s = try w_arena.allocTensor(&.{ @intCast(V_SERVED), @intCast(GROUPS_K) }, .float32);
+    const w_s = try w_arena.allocTensor(&.{ @intCast(GROUPS_K), @intCast(V_SERVED) }, .float32);
     const x_all = try w_arena.allocTensor(&.{ @intCast(ROWS), @intCast(K_SERVED) }, .bfloat16);
 
     var seed: u64 = 0x84_0004;
@@ -473,18 +472,20 @@ test "LM-head #84: served verify path (M=2,3,4,8) matches M=1 plain decode 0 dif
     const N_TOKS: usize = 16;
     const MAX_M: usize = 8;
 
-    // 0-layer served-geometry model (`V=248320, H=2048, HC=4, LR=256`): exercises the exact
-    // served `prepareForwardStepTree` -> `encodeForwardStepIntoEncoder` (`final_mixer` + `lm_head`)
-    // -> `encodeArgmaxFiniteF32` / `encodeTopKFiniteF32` path for both `.decode_batch` (M=1)
-    // and `.tree_verify` (M=2, 3, 4, 8).
+    // 1-layer served-geometry model (`V=248320, H=2048, HC=4, LR=256`, 1 verify-ready Full-Attention
+    // + HINT8 MoE layer with zeroed residual projections so `h_final[r]` is row-invariant while
+    // satisfying `verifyReady`): exercises the exact served `prepareForwardStepTree` ->
+    // `encodeForwardStepIntoEncoder` (layer + `final_mixer` + `lm_head`) ->
+    // `encodeArgmaxFiniteF32` / `encodeTopKFiniteF32` path for `.decode_batch` (M=1) and
+    // `.tree_verify` (M=2, 3, 4, 8).
     const cfg: config.Config = .{
         .vocab_size = @intCast(V_SERVED),
         .hidden_size = @intCast(K_SERVED),
-        .num_hidden_layers = 0,
+        .num_hidden_layers = 1,
         .num_attention_heads = 16,
         .num_key_value_heads = 2,
         .head_dim = 256,
-        .full_attention_interval = 4,
+        .full_attention_interval = 1,
         .hc_count = @intCast(HC_SERVED),
         .hc_lowrank = @intCast(LR_SERVED),
         .num_experts = 256,
@@ -493,16 +494,27 @@ test "LM-head #84: served verify path (M=2,3,4,8) matches M=1 plain decode 0 dif
         .shared_expert_intermediate_size = 512,
         .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
         .has_ple = false,
-        .hint8 = .{ .enabled = true, .is_hint4l_experts = true, .block_size = 256, .hadamard = 256 },
+        .hint8 = .{ .enabled = true, .is_hint4l_experts = false, .block_size = 256, .hadamard = 256 },
     };
 
-    // Weight arena: embed_tokens (~1.02 GiB) + lm_head (~510 MiB) + final_mixer (~10 MiB) + corrupted Q2 (~130 MiB).
-    var w_arena = try ctx.createArena(1792 * 1024 * 1024);
+    // Weight arena: embed_tokens (~1.02 GiB) + lm_head (~510 MiB) + corrupted Q2 (~130 MiB)
+    // + 1 full-attn/HINT8-MoE layer (~900 MiB) + HC blocks (~30 MiB).
+    var w_arena = try ctx.createArena(3072 * 1024 * 1024);
     defer w_arena.deinit();
-    var sc_arena = try ctx.createArena(128 * 1024 * 1024);
+    var sc_arena = try ctx.createArena(256 * 1024 * 1024);
     defer sc_arena.deinit();
-    var slot_arena = try ctx.createArena(32 * 1024 * 1024);
+    var slot_arena = try ctx.createArena(64 * 1024 * 1024);
     defer slot_arena.deinit();
+
+    const allocZeroHint8 = struct {
+        fn f(a: *qs.Arena, out_dim: i32, in_dim: i32) !model_weights.LinearTensor {
+            const wq = try a.allocTensor(&.{ out_dim, in_dim }, .int8);
+            const ws = try a.allocTensor(&.{ @divExact(in_dim, 256), out_dim }, .float32);
+            @memset(wq.hostSlice(i8).?, 0);
+            @memset(ws.hostSlice(f32).?, 0.0);
+            return .{ .hint8 = .{ .w_q = wq, .w_s = ws } };
+        }
+    }.f;
 
     var seed: u64 = 0x84_5EED;
 
@@ -516,25 +528,119 @@ test "LM-head #84: served verify path (M=2,3,4,8) matches M=1 plain decode 0 dif
         }
     }
 
-    // Final HC mixer using the real served HINT8 fused `turbonax_hc` layout (`encodeHcDecodeL1/L2`).
+    // Served HINT8 fused `turbonax_hc` blocks (`encodeHcDecodeL1/L2`, zero down/up/inject so
+    // `final_mixer` mixes streams cleanly with 0 residual delta on layer 0).
     const hc_norm = try w_arena.allocTensor(&.{ @intCast(HC_SERVED), @intCast(K_SERVED) }, .bfloat16);
     @memset(hc_norm.hostSlice(u16).?, qs.f32ToBf16(1.0));
-    const hc_down_q = try w_arena.allocTensor(&.{ @intCast(LR_SERVED), @intCast(HC_SERVED * K_SERVED) }, .int8);
-    const hc_down_s = try w_arena.allocTensor(&.{ @intCast(LR_SERVED), @intCast((HC_SERVED * K_SERVED) / 256) }, .float32);
-    const hc_up_q = try w_arena.allocTensor(&.{ @intCast(HC_SERVED * K_SERVED), @intCast(LR_SERVED) }, .int8);
-    const hc_up_s = try w_arena.allocTensor(&.{ @intCast(HC_SERVED * K_SERVED), 1 }, .float32);
+    const hc_down = try allocZeroHint8(&w_arena, @intCast(LR_SERVED), @intCast(HC_SERVED * K_SERVED));
+    const hc_up = try allocZeroHint8(&w_arena, @intCast(HC_SERVED * K_SERVED), @intCast(LR_SERVED));
     const hc_up_jhs_q = try w_arena.allocTensor(&.{ @intCast(K_SERVED), @intCast(HC_SERVED), @intCast(LR_SERVED) }, .int8);
     const hc_up_jhs_s = try w_arena.allocTensor(&.{ @intCast(K_SERVED), @intCast(HC_SERVED) }, .float32);
-    @memset(hc_down_q.hostSlice(i8).?, 0);
-    @memset(hc_down_s.hostSlice(f32).?, 0.01);
-    @memset(hc_up_q.hostSlice(i8).?, 0);
-    @memset(hc_up_s.hostSlice(f32).?, 0.01);
+    const hc_inj_bf = try w_arena.allocTensor(&.{ @intCast(HC_SERVED), @intCast(HC_SERVED * K_SERVED) }, .bfloat16);
+    const hc_inj_t = try w_arena.allocTensor(&.{ @intCast(HC_SERVED * K_SERVED), @intCast(HC_SERVED) }, .bfloat16);
     @memset(hc_up_jhs_q.hostSlice(i8).?, 0);
-    @memset(hc_up_jhs_s.hostSlice(f32).?, 0.01);
+    @memset(hc_up_jhs_s.hostSlice(f32).?, 0.0);
+    @memset(hc_inj_bf.hostSlice(u16).?, 0);
+    @memset(hc_inj_t.hostSlice(u16).?, 0);
 
-    // Real served HINT8 LM head.
+    const hc_with_inj: model_weights.HcTensorBlock = .{
+        .hc_norm = hc_norm,
+        .down = hc_down,
+        .up = hc_up,
+        .inject = .{ .bf16 = hc_inj_bf },
+        .up_jhs_q = hc_up_jhs_q,
+        .up_jhs_s = hc_up_jhs_s,
+        .inject_t = .{ .raw = hc_inj_t },
+    };
+    const hc_final: model_weights.HcTensorBlock = .{
+        .hc_norm = hc_norm,
+        .down = hc_down,
+        .up = hc_up,
+        .up_jhs_q = hc_up_jhs_q,
+        .up_jhs_s = hc_up_jhs_s,
+    };
+
+    // Layer 0: verify-ready Full-Attention + HINT8 MoE with zeroed residual projections (`o_proj`,
+    // routed `dn_w`, `shared_down`) so `h_cur` stays finite, non-zero, and bit-identical across M.
+    const norm_256 = try w_arena.allocTensor(&.{256}, .bfloat16);
+    @memset(norm_256.hostSlice(u16).?, qs.f32ToBf16(1.0));
+    const norm_128 = try w_arena.allocTensor(&.{128}, .bfloat16);
+    @memset(norm_128.hostSlice(u16).?, qs.f32ToBf16(1.0));
+    const full_block: model_weights.FullAttnTensorBlock = .{
+        .q_proj = try allocZeroHint8(&w_arena, 8192, @intCast(K_SERVED)),
+        .k_proj = try allocZeroHint8(&w_arena, 512, @intCast(K_SERVED)),
+        .v_proj = try allocZeroHint8(&w_arena, 512, @intCast(K_SERVED)),
+        .o_proj = try allocZeroHint8(&w_arena, @intCast(K_SERVED), 4096),
+        .q_norm = norm_256,
+        .k_norm = norm_256,
+        .idx_qk = try allocZeroHint8(&w_arena, 640, @intCast(K_SERVED)),
+        .idx_q_norm = norm_128,
+        .idx_k_norm = norm_128,
+        .joined_qkvi = try allocZeroHint8(&w_arena, 9856, @intCast(K_SERVED)),
+    };
+
+    const E_SERVED: i32 = 256;
+    const I_SERVED: i32 = 512;
+    const router_bf = try w_arena.allocTensor(&.{ @intCast(K_SERVED), E_SERVED }, .bfloat16);
+    const router_ek = try w_arena.allocTensor(&.{ E_SERVED, @intCast(K_SERVED) }, .bfloat16);
+    const router_q = try w_arena.allocTensor(&.{ E_SERVED, @intCast(K_SERVED) }, .int8);
+    const router_s = try w_arena.allocTensor(&.{ @intCast(GROUPS_K), E_SERVED }, .float32);
+    const sg_rot = try w_arena.allocTensor(&.{@intCast(K_SERVED)}, .float32);
+    const sh_gate_bf = try w_arena.allocTensor(&.{ 1, @intCast(K_SERVED) }, .bfloat16);
+    const exp_gu_w = try w_arena.allocTensor(&.{ E_SERVED, 2 * I_SERVED, @intCast(K_SERVED) }, .int8);
+    const exp_gu_s = try w_arena.allocTensor(&.{ E_SERVED, @intCast(GROUPS_K), 2 * I_SERVED }, .float32);
+    const exp_gu_s_enb = try w_arena.allocTensor(&.{ E_SERVED, 2 * I_SERVED, @intCast(GROUPS_K) }, .float32);
+    const exp_dn_w = try w_arena.allocTensor(&.{ E_SERVED, @intCast(K_SERVED), I_SERVED }, .int8);
+    const exp_dn_s = try w_arena.allocTensor(&.{ E_SERVED, @divExact(I_SERVED, 256), @intCast(K_SERVED) }, .float32);
+    const exp_dn_s_enb = try w_arena.allocTensor(&.{ E_SERVED, @intCast(K_SERVED), @divExact(I_SERVED, 256) }, .float32);
+    @memset(router_bf.hostSlice(u16).?, 0);
+    @memset(router_ek.hostSlice(u16).?, 0);
+    @memset(router_q.hostSlice(i8).?, 0);
+    @memset(router_s.hostSlice(f32).?, 0.0);
+    @memset(sg_rot.hostSlice(f32).?, 0.0);
+    @memset(sh_gate_bf.hostSlice(u16).?, 0);
+    @memset(exp_gu_w.hostSlice(i8).?, 0);
+    @memset(exp_gu_s.hostSlice(f32).?, 0.0);
+    @memset(exp_gu_s_enb.hostSlice(f32).?, 0.0);
+    @memset(exp_dn_w.hostSlice(i8).?, 0);
+    @memset(exp_dn_s.hostSlice(f32).?, 0.0);
+    @memset(exp_dn_s_enb.hostSlice(f32).?, 0.0);
+
+    const moe_block: model_weights.MoeTensorBlock = .{
+        .router = .{ .bf16 = router_bf },
+        .router_ek = router_ek,
+        .router_q = router_q,
+        .router_s = router_s,
+        .sg_rot_f32 = sg_rot,
+        .experts = .{ .hint8 = .{
+            .gu_w = exp_gu_w,
+            .gu_s = exp_gu_s,
+            .gu_s_enb = exp_gu_s_enb,
+            .dn_w = exp_dn_w,
+            .dn_s = exp_dn_s,
+            .dn_s_enb = exp_dn_s_enb,
+        } },
+        .shared_gate = try allocZeroHint8(&w_arena, I_SERVED, @intCast(K_SERVED)),
+        .shared_up = try allocZeroHint8(&w_arena, I_SERVED, @intCast(K_SERVED)),
+        .shared_gate_up = try allocZeroHint8(&w_arena, 2 * I_SERVED, @intCast(K_SERVED)),
+        .shared_down = try allocZeroHint8(&w_arena, @intCast(K_SERVED), I_SERVED),
+        .shared_expert_gate = .{ .bf16 = sh_gate_bf },
+    };
+
+    var layers = [_]model_weights.LayerTensors{.{
+        .hc_attn = hc_with_inj,
+        .hc_mlp = hc_with_inj,
+        .attn = .{ .full = full_block },
+        .moe = moe_block,
+    }};
+    const gdn_q_scale = try w_arena.allocTensor(&.{1}, .bfloat16);
+    const gdn_k_scale = try w_arena.allocTensor(&.{1}, .bfloat16);
+    gdn_q_scale.hostSlice(u16).?[0] = qs.f32ToBf16(1.0);
+    gdn_k_scale.hostSlice(u16).?[0] = qs.f32ToBf16(1.0);
+
+    // Real served HINT8 LM head (`w_s` is `[GROUPS_K, V_SERVED]`).
     const lm_wq = try w_arena.allocTensor(&.{ @intCast(V_SERVED), @intCast(K_SERVED) }, .int8);
-    const lm_ws = try w_arena.allocTensor(&.{ @intCast(V_SERVED), @intCast(GROUPS_K) }, .float32);
+    const lm_ws = try w_arena.allocTensor(&.{ @intCast(GROUPS_K), @intCast(V_SERVED) }, .float32);
     fillHint8Weights(lm_wq, lm_ws, &seed);
 
     // Deliberately corrupted all-zero Q2 LM-head weights attached to `weights.lm_head_q2`:
@@ -562,17 +668,27 @@ test "LM-head #84: served verify path (M=2,3,4,8) matches M=1 plain decode 0 dif
             .vocab = @intCast(V_SERVED),
             .k_dim = @intCast(K_SERVED),
         },
-        .final_mixer = .{
-            .hc_norm = hc_norm,
-            .down = .{ .hint8 = .{ .w_q = hc_down_q, .w_s = hc_down_s } },
-            .up = .{ .hint8 = .{ .w_q = hc_up_q, .w_s = hc_up_s } },
-            .up_jhs_q = hc_up_jhs_q,
-            .up_jhs_s = hc_up_jhs_s,
-        },
-        .layers = &.{},
+        .final_mixer = hc_final,
+        .layers = &layers,
+        .gdn_q_scale_bf16 = gdn_q_scale,
+        .gdn_k_scale_bf16 = gdn_k_scale,
     };
+    try std.testing.expect(forward_dataflow.verifyReady(.hint8, cfg, &weights, 16) == .ready);
 
     const logits_f32 = try slot_arena.allocTensor(&.{ @intCast(MAX_M), @intCast(V_SERVED) }, .float32);
+    var kvk = [_]qs.Tensor{try slot_arena.allocTensor(&.{ 1, 2, 32, 256 }, .bfloat16)};
+    var kvv = [_]qs.Tensor{try slot_arena.allocTensor(&.{ 1, 2, 32, 256 }, .bfloat16)};
+    var qsa_kp = [_]qs.Tensor{try slot_arena.allocTensor(&.{ 16, 128 }, .bfloat16)};
+    var qsa_kt = [_]qs.Tensor{try slot_arena.allocTensor(&.{ 4, 128 }, .bfloat16)};
+    @memset(kvk[0].hostSlice(u16).?, 0);
+    @memset(kvv[0].hostSlice(u16).?, 0);
+    @memset(qsa_kp[0].hostSlice(u16).?, 0);
+    @memset(qsa_kt[0].hostSlice(u16).?, 0);
+    var qsa_tl = [_]u32{0};
+    var qsa_nb = [_]u32{0};
+    var cand_k = [_]qs.Tensor{try slot_arena.allocTensor(&.{ 1, 2, @intCast(MAX_M), 256 }, .bfloat16)};
+    var cand_v = [_]qs.Tensor{try slot_arena.allocTensor(&.{ 1, 2, @intCast(MAX_M), 256 }, .bfloat16)};
+    var cand_kr = [_]qs.Tensor{try slot_arena.allocTensor(&.{ @intCast(MAX_M), 128 }, .bfloat16)};
     const am_pv = try slot_arena.allocTensor(&.{ @intCast(MAX_M), 64 }, .float32);
     const am_pi = try slot_arena.allocTensor(&.{ @intCast(MAX_M), 64 }, .int32);
     const am_out = try slot_arena.allocTensor(&.{@intCast(MAX_M)}, .int32);
@@ -585,11 +701,18 @@ test "LM-head #84: served verify path (M=2,3,4,8) matches M=1 plain decode 0 dif
     var slot: forward_dataflow.SlotDataflowState = .{
         .gdn_states = &.{},
         .gdn_conv_states = &.{},
-        .kv_k_caches = &.{},
-        .kv_v_caches = &.{},
-        .qsa_k_pools = &.{},
+        .kv_k_caches = &kvk,
+        .kv_v_caches = &kvv,
+        .qsa_k_pools = &qsa_kp,
+        .qsa_k_raw_tails = &qsa_kt,
+        .qsa_k_tail_lens = &qsa_tl,
+        .qsa_nb_cached = &qsa_nb,
         .logits_f32 = logits_f32,
-        .verify_capture = .{},
+        .verify_capture = .{
+            .attn_cand_k = &cand_k,
+            .attn_cand_v = &cand_v,
+            .attn_cand_kraw = &cand_kr,
+        },
     };
 
     // Plant a deterministic sub-BF16-ULP near-tie on token 0 via an initial M=1 probe.

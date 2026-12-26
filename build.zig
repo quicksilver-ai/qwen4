@@ -68,11 +68,13 @@ pub fn build(b: *std.Build) void {
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/engine_abi.zig"), "engine_abi.zig");
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/model_vtable.zig"), "model_vtable.zig");
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/logits_dump.zig"), "logits_dump.zig");
+    _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/options_schema.zig"), "options_schema.zig");
     const abi_root = abi_wf.add(
         "abi_root.zig",
         \\pub const engine_abi = @import("engine_abi.zig");
         \\pub const model_vtable = @import("model_vtable.zig");
         \\pub const logits_dump = @import("logits_dump.zig");
+        \\pub const options_schema = @import("options_schema.zig");
         \\
     );
     const quickengine_abi_mod = b.createModule(.{
@@ -710,20 +712,4 @@ pub fn build(b: *std.Build) void {
     const run_prompt_logits_parity = b.addRunArtifact(prompt_logits_parity_test);
     run_prompt_logits_parity.setCwd(b.path("."));
     gpu_prompt_logits_parity_step.dependOn(&run_prompt_logits_parity.step);
-
-    // ── Standalone Paired ABBA Microbenchmark: QsaPoolKPrepCore vs 6-op chain ─
-    const pool_k_bench_exe = b.addExecutable(.{
-        .name = "qwen4-pool-k-prep-bench",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/qsa_pool_k_prep_bench.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "quicksilver", .module = qs_mod },
-                .{ .name = "qwen4_model", .module = qwen4_model_mod },
-            },
-        }),
-    });
-    const bench_pool_compile_step = b.step("bench-pool-k-prep-compile", "Compile QsaPoolKPrepCore vs 6-op chain microbenchmark");
-    bench_pool_compile_step.dependOn(&b.addInstallArtifact(pool_k_bench_exe, .{}).step);
 }
