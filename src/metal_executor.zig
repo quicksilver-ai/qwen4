@@ -36,6 +36,7 @@ const ple_storage = @import("shared/ple_storage.zig");
 const quickweights = @import("shared/quickweights.zig");
 const spec_tree = @import("shared/spec_tree.zig");
 const spec_decode = @import("shared/spec_decode.zig");
+const step_kernels = @import("shared/step_kernels.zig");
 const drafter_mtp = @import("shared/drafter_mtp.zig");
 const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
 const served_capture = @import("shared/served_capture.zig");
@@ -174,6 +175,9 @@ pub fn freeSlotStateSlices(allocator: Allocator, sl: *SlotGpuState) void {
     allocator.free(sl.kv_k_caches);
     allocator.free(sl.kv_v_caches);
     allocator.free(sl.qsa_k_pools);
+    allocator.free(sl.qsa_k_pool_q);
+    allocator.free(sl.qsa_k_pool_s);
+    allocator.free(sl.qsa_k_pool_q_len);
     allocator.free(sl.qsa_k_raw_tails);
     allocator.free(sl.qsa_k_tail_lens);
     allocator.free(sl.qsa_nb_cached);
@@ -216,12 +220,19 @@ pub fn buildSlotStatesWithSink(
         errdefer allocator.free(kvv_arr);
         const qsa_arr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
         errdefer allocator.free(qsa_arr);
+        const qsa_pool_q_arr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
+        errdefer allocator.free(qsa_pool_q_arr);
+        const qsa_pool_s_arr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
+        errdefer allocator.free(qsa_pool_s_arr);
+        const qsa_pool_q_len = try allocator.alloc(u32, spec.full_attn_layers);
+        errdefer allocator.free(qsa_pool_q_len);
         const qsa_tail_arr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
         errdefer allocator.free(qsa_tail_arr);
         const qsa_tail_lens = try allocator.alloc(u32, spec.full_attn_layers);
         errdefer allocator.free(qsa_tail_lens);
         const qsa_nb_arr = try allocator.alloc(u32, spec.full_attn_layers);
         errdefer allocator.free(qsa_nb_arr);
+        @memset(qsa_pool_q_len, 0);
         @memset(qsa_tail_lens, 0);
         @memset(qsa_nb_arr, 0);
 
@@ -248,12 +259,14 @@ pub fn buildSlotStatesWithSink(
                 conv_alt_arr.?[li] = cs_alt;
             }
         }
-        for (kvk_arr, kvv_arr, qsa_arr, qsa_tail_arr) |*kc, *vc, *kp, *kt| {
+        for (kvk_arr, kvv_arr, qsa_arr, qsa_pool_q_arr, qsa_pool_s_arr, qsa_tail_arr) |*kc, *vc, *kp, *kpq, *kps, *kt| {
             // KV/QSA caches are strictly indexed up to `kv_pos` / `qsa_nb_cached` / `qsa_k_tail_lens`;
             // do not zero the 640 MB tail at startup or slot reset (proven by NaN-tail parity test).
             kc.* = try sink.allocTensor(&.{ 1, @intCast(spec.num_key_value_heads), @intCast(spec.kv_cap), @intCast(spec.head_dim) }, .bfloat16);
             vc.* = try sink.allocTensor(&.{ 1, @intCast(spec.num_key_value_heads), @intCast(spec.kv_cap), @intCast(spec.head_dim) }, .bfloat16);
             kp.* = try sink.allocTensor(&.{ @intCast(spec.qsa_pool_blocks), @intCast(spec.qsa_hd) }, .bfloat16);
+            kpq.* = try sink.allocTensor(&.{ @intCast(spec.qsa_pool_blocks), @intCast(spec.qsa_hd) }, .int8);
+            kps.* = try sink.allocTensor(&.{@intCast(spec.qsa_pool_blocks)}, .float32);
             kt.* = try sink.allocTensor(&.{ @intCast(spec.qsa_blk_sz), @intCast(spec.qsa_hd) }, .bfloat16);
         }
         var ple_cs: ?qs.Tensor = null;
@@ -385,6 +398,9 @@ pub fn buildSlotStatesWithSink(
             .kv_k_caches = kvk_arr,
             .kv_v_caches = kvv_arr,
             .qsa_k_pools = qsa_arr,
+            .qsa_k_pool_q = qsa_pool_q_arr,
+            .qsa_k_pool_s = qsa_pool_s_arr,
+            .qsa_k_pool_q_len = qsa_pool_q_len,
             .qsa_k_raw_tails = qsa_tail_arr,
             .qsa_k_tail_lens = qsa_tail_lens,
             .qsa_nb_cached = qsa_nb_arr,
@@ -790,6 +806,9 @@ pub const MetalExecutor = struct {
     oq4e_unproved_range_logged: bool = false,
     /// Startup-measured (or env-pinned) speculative round latency ladder for `quickdraft.RoundSession`.
     round_ladder: ?spec_decode.quickdraft.RoundLadder = null,
+    /// Planned MTP chained scratch budget (`drafter_mtp.requiredChainedScratchBytes`), retained for
+    /// `#139` runtime high-water <= planned verification.
+    planned_drafter_chained_scratch: u64 = 0,
 
     /// Maximum total KV keys (`kv_pos + m_verify`) currently proved bit-exact for oQ4e linear MTP
     /// verify. Deliverable 1 proves `<= 2048` (prompts up to 1,024 + 1,024 decode tokens including
@@ -1347,12 +1366,13 @@ pub const MetalExecutor = struct {
             drafter_standalone_scratch = app_b;
             drafter_chained_scratch = app_b + drf_b;
         } else if (state_spec.has_mtp) {
-            // HINT8 keeps 16 MiB (`MAX_OBSERVE_ROWS = 1024`); oQ4e needs 64 MiB + 8 MiB split-K
-            // for 1-CB draft chain (<= 24 MiB) and in-CB `encodeObserveTrunk` (`MAX_OBSERVE_ROWS_OQ4E = 256`, ~48 MiB).
-            drafter_chained_scratch = if (active_route == .oq4e)
-                alignUp(64 * 1024 * 1024 + 8 * 1024 * 1024, 4096)
-            else
-                16 * 1024 * 1024;
+            drafter_chained_scratch = drafter_mtp.requiredChainedScratchBytes(.{
+                .cfg = resolved_cfg,
+                .active_route = active_route,
+                .max_prefill_chunk = resolved_chunk,
+                .context_window = context_window,
+                .sh_inter = sh_inter,
+            });
         }
 
         const scratch_bytes = alignArenaCapacity(forward_dataflow.computeExecutorScratchBytesFull(
@@ -1422,7 +1442,10 @@ pub const MetalExecutor = struct {
                 4096,
             );
             const prefill_mtp_observe: u64 = if (drafter_standalone_scratch == 0 and drafter_chained_scratch > 0)
-                alignUp(forward_dataflow.exactStepPersistentBytes(prefill_spec) + drafter_chained_scratch, 4096)
+                @max(
+                    alignUp(forward_dataflow.exactStepPersistentBytes(prefill_spec) + drafter_chained_scratch, 4096),
+                    alignUp(forward_dataflow.exactStepPersistentBytes(sub_unpack_spec) + drafter_chained_scratch, 4096),
+                )
             else
                 0;
             const needed_scratch = @max(
@@ -1750,7 +1773,8 @@ pub const MetalExecutor = struct {
             .fast_caps = fast_caps,
             .prefill_router = prefill_router,
         };
-        _ = forward_dataflow.dryRunVerifyScratch(&scratch_arena, prefill_spec) catch unreachable;
+        const mtp_prefill_extra: u64 = if (open_plan.drafter_standalone_scratch_bytes == 0) open_plan.drafter_chained_scratch_bytes else 0;
+        _ = forward_dataflow.dryRunVerifyScratchWithExtra(&scratch_arena, prefill_spec, mtp_prefill_extra) catch unreachable;
         if (active_route == .hint8 and prefill_router == .bf16 and resolved_chunk >= 65) {
             var splitk_spec = prefill_spec;
             splitk_spec.regime = .prefill;
@@ -1773,7 +1797,7 @@ pub const MetalExecutor = struct {
         var sub_unpack_spec = prefill_spec;
         sub_unpack_spec.regime = .prefill;
         sub_unpack_spec.tokens_in_step = @min(resolved_chunk, forward_dataflow.HINT4L_UNPACK_MIN_M - 1);
-        _ = forward_dataflow.dryRunVerifyScratch(&scratch_arena, sub_unpack_spec) catch unreachable;
+        _ = forward_dataflow.dryRunVerifyScratchWithExtra(&scratch_arena, sub_unpack_spec, mtp_prefill_extra) catch unreachable;
         const t_after_alloc = gpu_step.monotonicNowNs();
 
         // Load-time GPU pre-quantization of MoE routers (staged through `scratch_arena` instead of
@@ -2075,6 +2099,27 @@ pub const MetalExecutor = struct {
             .slot_states = slot_states,
             .last_runtime_compile_count = rt_after_init,
             .verify_ready = is_verify_ready,
+            .planned_drafter_chained_scratch = open_plan.drafter_chained_scratch_bytes,
+        };
+    }
+
+    pub const MtpChainedScratchStats = struct {
+        planned: u64,
+        observed_high_water: u64,
+    };
+
+    /// Returns planned MTP chained scratch budget and the monotonic runtime peak observed across
+    /// all slots (`observe`, `draft chain`, `commit`) for `#139` verification.
+    pub fn mtpChainedScratchStats(self: *const MetalExecutor) MtpChainedScratchStats {
+        var peak: u64 = 0;
+        for (self.slot_states) |sl| {
+            if (sl.mtp) |m_st| {
+                peak = @max(peak, m_st.chained_scratch_high_water);
+            }
+        }
+        return .{
+            .planned = self.planned_drafter_chained_scratch,
+            .observed_high_water = peak,
         };
     }
 
@@ -2174,6 +2219,7 @@ pub const MetalExecutor = struct {
         // KV caches (`kv_k_caches`, `kv_v_caches`) and QSA pools/tails (`qsa_k_pools`, `qsa_k_raw_tails`)
         // are never read past `kv_pos` / `qsa_nb_cached` / `qsa_k_tail_lens`, so skipping the 640 MB
         // zero-fill avoids multi-millisecond host memset stalls on every request.
+        @memset(sl.qsa_k_pool_q_len, 0);
         @memset(sl.qsa_k_tail_lens, 0);
         @memset(sl.qsa_nb_cached, 0);
         if (sl.ple_conv_state) |pcs| @memset(pcs.hostSlice(u16).?, 0);
@@ -2646,9 +2692,7 @@ pub const MetalExecutor = struct {
         if (@as(u64, self.slot_states[slot].kv_pos) + @as(u64, tokens.len) > @as(u64, self.context_window)) {
             return error.ContextOverflow;
         }
-        if (regime == .tree_verify and !self.oq4eCanVerifyAt(self.slot_states[slot].kv_pos, @intCast(tokens.len))) {
-            return error.VerifyUnsupported;
-        }
+        if (regime == .tree_verify) try self.checkVerifyAt(self.slot_states[slot].kv_pos, @intCast(tokens.len));
         self.slot_states[slot].dirty = true;
         errdefer if (self.ple_disk) |pd| {
             pd.waitGatherAsync() catch {};
@@ -2931,7 +2975,7 @@ pub const MetalExecutor = struct {
         if (slot >= self.slot_states.len) return error.InvalidSlot;
         if (draft_len == 0 or draft_len > spec_decode.MAX_DRAFT_TOKENS) return error.VerifyUnsupported;
         if (self.slot_states[slot].verify_capture == null) return error.VerifyUnsupported;
-        if (!self.oq4eCanVerifyAt(self.slot_states[slot].kv_pos, @intCast(1 + draft_len))) return error.VerifyUnsupported;
+        try self.checkVerifyAt(self.slot_states[slot].kv_pos, @intCast(1 + draft_len));
     }
 
     pub fn verifyLinearChain(
@@ -2979,6 +3023,17 @@ pub const MetalExecutor = struct {
     pub fn oq4eCanVerifyAt(self: *const MetalExecutor, kv_pos: u32, m_verify: u32) bool {
         if (self.active_route != .oq4e) return true;
         return (@as(u64, kv_pos) + @as(u64, m_verify)) <= @as(u64, PROVED_OQ4E_VERIFY_MAX_KEYS);
+    }
+
+    /// The drafted tokens that a check step at `kv_pos` may hold (`step_kernels.maxDraft`).
+    pub fn maxDraftAt(self: *const MetalExecutor, kv_pos: u32) u32 {
+        return step_kernels.maxDraft(forward_dataflow.denseTokens(self.cfg.qsa.budget, self.cfg.qsa.compress_ratio), kv_pos);
+    }
+
+    /// Refuses a check step of `m_verify` rows before any GPU work.
+    fn checkVerifyAt(self: *const MetalExecutor, kv_pos: u32, m_verify: u32) ExecutorError!void {
+        if (!self.oq4eCanVerifyAt(kv_pos, m_verify)) return error.VerifyUnsupported;
+        if (m_verify -| 1 > self.maxDraftAt(kv_pos)) return error.VerifyUnsupported;
     }
 
     /// Returns `false` when an oQ4e prompt is already past the proved verify cap (`prompt_len + 2 > cap`),
@@ -3237,6 +3292,7 @@ pub const MetalExecutor = struct {
         if (cap == 0) return;
         const m_verify: u32 = 1 + cap;
         if (!self.oq4eCanVerifyAt(sl.kv_pos, m_verify)) return;
+        try self.checkVerifyAt(sl.kv_pos, m_verify);
         if (out_verify_argmax_len < m_verify) return error.BatchTooLarge;
     }
 
@@ -3372,6 +3428,7 @@ pub const MetalExecutor = struct {
 
         // 2. Prepare verify `StepScratchPlan` at `post_stage_off` (all verify `PHASE_PERSISTENT`
         //    buffers allocated & host-staged BEFORE `beginCommandBuffer` -> 0 `Error.Busy`, 0 CPU races!).
+        const stage_prefix_bytes: u64 = @intCast(self.scratch_arena.offset);
         const dev_in: forward_dataflow.DeviceVerifyInput = .{
             .ids_i32 = draft_ids_gpu, // exact [1 + cap] i32
             .ple_prev_hist = ple_prev_hist_opt,
@@ -3425,6 +3482,7 @@ pub const MetalExecutor = struct {
                     logits_row0,
                     cap,
                 );
+                sl.mtp.?.recordChainedScratchHighWater(stage_prefix_bytes + @as(u64, @intCast(draft_sc.high_water -| prep.sc.persistent_end)));
                 if (draft_sc.high_water > self.scratch_arena.offset) {
                     self.scratch_arena.offset = draft_sc.high_water;
                     if (self.scratch_arena.offset > self.scratch_arena.high_water) {
@@ -3786,7 +3844,7 @@ pub const MetalExecutor = struct {
         if (slot >= self.slot_states.len) return error.InvalidSlot;
         const sl = &self.slot_states[slot];
         if (m_verify < 2 or m_verify > spec_decode.MAX_VERIFY_TOKENS) return error.InvalidShape;
-        if (!self.oq4eCanVerifyAt(sl.kv_pos, m_verify)) return error.VerifyUnsupported;
+        try self.checkVerifyAt(sl.kv_pos, m_verify);
         if (argmax_len) |l| if (l < m_verify) return error.InvalidShape;
         if (logits_len) |l| if (l < m_verify) return error.InvalidShape;
         if (topk_k) |k_req| {
@@ -4773,6 +4831,7 @@ pub const MetalExecutor = struct {
         }
         var mtp_commit_cursor_opt: ?spec_decode.MtpCursorState = null;
         if (mtp_host) |mh| {
+            const mtp_commit_mark = sc_cur.offset;
             mtp_commit_cursor_opt = try drafter_mtp.encodeMtpCommit(
                 dev,
                 pcache,
@@ -4788,6 +4847,7 @@ pub const MetalExecutor = struct {
                 mtp_h_stream_use,
                 base_pos,
             );
+            sl.mtp.?.recordChainedScratchHighWater(@intCast(sc_cur.high_water -| mtp_commit_mark));
         }
         var df2_commit_plan_opt: ?drafter_dflash2.DFlash2SlotState.RingWritePlan = null;
         if (df2_ctx_pos_opt) |df2_pos| {
