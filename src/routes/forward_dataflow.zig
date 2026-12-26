@@ -4568,6 +4568,7 @@ pub fn encodeForwardStepIntoEncoder(
     enc: *qs.Encoder,
     ctx_opt: ?*qs.Context,
     step_opt: ?*gpu_step.StepScope,
+    prof_lm_split: bool,
     scratch: *qs.Arena,
     prep: *const PreparedForwardStep,
     weights: *const model_weights.LoadedQwen4Weights,
@@ -4579,6 +4580,11 @@ pub fn encodeForwardStepIntoEncoder(
     emit_logits: bool,
     telemetry: *telemetry_mod.CallTelemetry,
 ) DataflowError!EncodedForwardMeta {
+    // Async CB pipelining (`flushAsync`) and LM-split profiling replace `step_opt.enc` in place,
+    // so `enc` MUST alias `&step_opt.enc` whenever `step_opt` is provided.
+    if (step_opt) |stp| {
+        if (enc != &stp.enc) return error.InvalidShape;
+    }
     const m_u32 = prep.m_u32;
     const m: i32 = @intCast(m_u32);
     const h_u32: u32 = cfg.hidden_size;
@@ -7676,13 +7682,21 @@ pub fn encodeForwardStepIntoEncoder(
         telemetry.record(.hc_mix);
 
         // Async CB pipelining:
-        // - M=1 decode: Stage 3 (L0 + every 3 layers -> 15 CBs/tok).
+        // - M=1 decode & speculative verify (`tree_verify`, 2 <= M <= 16, >=8L): L0 + every 3 layers
+        //   (13 flushes -> 14 CBs on 40L) so the GPU starts Layer 0 immediately instead of idling
+        //   behind 40-layer CPU command encoding (0-ULP bit-exact, 0 drains, 0 extra RAM).
         // - Prefill (M>=64, >=8L): 2-CB encoding overlap (flush after L3 so GPU starts Layer 0
         //   while CPU encodes Layers 4..39 concurrently; 0-ULP bit-exact, 0 drains, 0 extra RAM).
-        if (step_opt) |stp| {
-            if (ctx_opt) |ctx_p| {
-                if (shouldFlushLayerAsync(regime, m_u32, weights.layers.len, li)) {
-                    try stp.flushAsync(ctx_p);
+        if (!prof_lm_split) {
+            if (step_opt) |stp| {
+                if (ctx_opt) |ctx_p| {
+                    const do_flush = if (stp.verify_flush_stride) |stride|
+                        shouldFlushLayerAsyncWithVerifyStride(regime, m_u32, weights.layers.len, li, stride)
+                    else
+                        shouldFlushLayerAsync(regime, m_u32, weights.layers.len, li);
+                    if (do_flush) {
+                        try stp.flushAsync(ctx_p);
+                    }
                 }
             }
         }
@@ -7760,7 +7774,7 @@ pub fn encodeForwardStepIntoEncoder(
                 try qs.ops.copyStrided(dev, pcache, enc, try viewAs(post_h, &.{ m, kh }, .bfloat16), try viewAs(vc.verify_h_stream, &.{ m, kh }, .bfloat16));
             }
         }
-        const do_lm_split = is_readonly_verify and ctx_opt != null and step_opt != null;
+        const do_lm_split = prof_lm_split and is_readonly_verify and ctx_opt != null and step_opt != null;
         var lm_enc: *qs.Encoder = enc;
         if (do_lm_split) {
             const tm_trunk = try step_opt.?.commitAndWait();
@@ -7904,17 +7918,33 @@ pub const TopKOutSpec = struct {
     out_ids: []i32,
 };
 
+pub const DEFAULT_VERIFY_FLUSH_STRIDE: u32 = 3;
+
 /// Returns true if layer `li` should flush the active CommandBuffer asynchronously to overlap
 /// CPU command encoding of remaining layers behind GPU execution (0-ULP bit-exact, 0 drains).
-pub fn shouldFlushLayerAsync(regime: forward_plan.ExecRegime, m_u32: u32, num_layers: usize, li: usize) bool {
+pub fn shouldFlushLayerAsyncWithVerifyStride(
+    regime: forward_plan.ExecRegime,
+    m_u32: u32,
+    num_layers: usize,
+    li: usize,
+    verify_stride: u32,
+) bool {
     if (num_layers < 8 or li + 1 >= num_layers) return false;
     if (m_u32 == 1) {
         return li == 0 or (li % 3) == 0;
+    }
+    if (regime == .tree_verify and m_u32 >= 2 and m_u32 <= 16) {
+        if (verify_stride == 0) return false;
+        return li == 0 or (li % verify_stride) == 0;
     }
     if (regime == .prefill and m_u32 >= 64) {
         return li == 3;
     }
     return false;
+}
+
+pub fn shouldFlushLayerAsync(regime: forward_plan.ExecRegime, m_u32: u32, num_layers: usize, li: usize) bool {
+    return shouldFlushLayerAsyncWithVerifyStride(regime, m_u32, num_layers, li, DEFAULT_VERIFY_FLUSH_STRIDE);
 }
 
 pub fn executeForwardStep(
@@ -8050,6 +8080,7 @@ pub fn executeForwardStepTreeWithTopK(
         &step.enc,
         ctx,
         &step,
+        false,
         scratch,
         &prep,
         weights,
@@ -8456,10 +8487,11 @@ test "forward_dataflow: shouldUseInlineHint4lStage1/2 bounds (S1 512..5120, S2 5
     try testing.expectEqual(turbonax_nax_int8.moe_coop_b256.Stage2BmVariant.bm64, selectInlineHint4lStage2Variant(7168));
 }
 
-test "forward_dataflow: shouldFlushLayerAsync covers M=1 decode pipelining and 2-CB prefill encoding overlap" {
+test "forward_dataflow: shouldFlushLayerAsync covers M=1 decode, speculative verify, and 2-CB prefill encoding overlap" {
     const testing = std.testing;
     // Tiny test models (< 8 layers) stay strictly 1-CB.
     try testing.expect(!shouldFlushLayerAsync(.decode_batch, 1, 4, 0));
+    try testing.expect(!shouldFlushLayerAsync(.tree_verify, 4, 4, 0));
     try testing.expect(!shouldFlushLayerAsync(.prefill, 17724, 4, 3));
 
     // Real 40-layer M=1 decode: L0 + multiples of 3 (< 39) -> 13 flushes (14 CBs/tok).
@@ -8468,6 +8500,24 @@ test "forward_dataflow: shouldFlushLayerAsync covers M=1 decode pipelining and 2
         if (shouldFlushLayerAsync(.decode_batch, 1, 40, li)) dec_flushes += 1;
     }
     try testing.expectEqual(@as(usize, 13), dec_flushes);
+
+    // Real 40-layer speculative verify (2 <= M <= 16): L0 + multiples of 3 (< 39) -> 13 flushes (14 CBs).
+    for ([_]u32{ 2, 3, 4, 8, 12, 16 }) |m| {
+        var ver_flushes: usize = 0;
+        for (0..40) |li| {
+            const want = (li < 39) and (li == 0 or (li % 3) == 0);
+            const f = shouldFlushLayerAsync(.tree_verify, m, 40, li);
+            try testing.expectEqual(want, f);
+            if (f) ver_flushes += 1;
+        }
+        try testing.expectEqual(@as(usize, 13), ver_flushes);
+    }
+    // 8-layer minimum model for tree_verify flushes at L0, L3, L6 -> 3 flushes (4 CBs).
+    var ver8_flushes: usize = 0;
+    for (0..8) |li| {
+        if (shouldFlushLayerAsync(.tree_verify, 4, 8, li)) ver8_flushes += 1;
+    }
+    try testing.expectEqual(@as(usize, 3), ver8_flushes);
 
     // Real 40-layer prefill (M >= 64): single flush after L3 -> 2 CBs total.
     for ([_]u32{ 64, 130, 562, 1779, 3401, 17724 }) |m| {
@@ -8480,9 +8530,24 @@ test "forward_dataflow: shouldFlushLayerAsync covers M=1 decode pipelining and 2
         try testing.expectEqual(@as(usize, 1), pf_flushes);
     }
 
-    // Small prefill (M < 64) and tree_verify stay strictly 1-CB.
+    // Verify flush stride parameterisation (0 = off, 2 = 20 flushes, 3 = 13 flushes, 4 = 10 flushes on 40L).
+    for ([_]struct { stride: u32, want: usize }{
+        .{ .stride = 0, .want = 0 },
+        .{ .stride = 2, .want = 20 },
+        .{ .stride = 3, .want = 13 },
+        .{ .stride = 4, .want = 10 },
+    }) |tc| {
+        var cnt: usize = 0;
+        for (0..40) |li| {
+            if (shouldFlushLayerAsyncWithVerifyStride(.tree_verify, 8, 40, li, tc.stride)) cnt += 1;
+        }
+        try testing.expectEqual(tc.want, cnt);
+    }
+
+    // Small prefill (M < 64), out-of-range verify (M > 16), and multi-row decode_batch stay strictly 1-CB.
     try testing.expect(!shouldFlushLayerAsync(.prefill, 32, 40, 3));
-    try testing.expect(!shouldFlushLayerAsync(.tree_verify, 8, 40, 3));
+    try testing.expect(!shouldFlushLayerAsync(.tree_verify, 17, 40, 0));
+    try testing.expect(!shouldFlushLayerAsync(.tree_verify, 17, 40, 3));
     try testing.expect(!shouldFlushLayerAsync(.decode_batch, 8, 40, 3));
 }
 
