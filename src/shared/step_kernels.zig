@@ -80,13 +80,28 @@ pub fn experts(pack: Pack, rows: u32) ?Experts {
     };
 }
 
+const HINT4L_DECODE_MAX_ROWS = turbonax_nax_int8.hint4l_moe_decode.HINT4L_DECODE_S1_DOMAIN.max_m;
+
+/// The HINT4L experts. Decode's kernels take at most 3 rows, so a longer check step runs them in slices of
+/// `hint4lSliceRows`. A short prompt keeps the grouped kernels: they read an expert that rows share only once.
+pub fn hint4lExperts(rows: u32, is_check: bool) ?Experts {
+    if (is_check and rows <= spec_decode.MAX_VERIFY_TOKENS) return .hint4l_decode;
+    return experts(.hint4l, rows);
+}
+
+/// Rows per launch of `hint4l_decode`: as few launches as possible, of about the same size.
+pub fn hint4lSliceRows(rows: u32) u32 {
+    const launches = std.math.divCeil(u32, rows, HINT4L_DECODE_MAX_ROWS) catch unreachable;
+    return std.math.divCeil(u32, rows, @max(launches, 1)) catch unreachable;
+}
+
 /// Null: no such step exists, and the caller refuses it.
 pub fn choose(pack: Pack, shape: Shape, rows: u32) ?Kernels {
     if (rows == 0 or rows > spec_decode.MAX_VERIFY_TOKENS) return null;
     if ((shape == .decode) != (rows == 1)) return null;
     if (pack == .oq4e and shape == .tree) return null;
     return .{
-        .experts = experts(pack, rows) orelse return null,
+        .experts = (if (pack == .hint4l) hint4lExperts(rows, shape != .decode) else experts(pack, rows)) orelse return null,
         .ple = if (shape == .tree) .tree_conv else .dilated_conv,
         .dense = if (shape == .tree) .sdpa_masked else .sdpa,
         .sparse = if (shape == .decode) .decode_parts else if (pack == .oq4e) null else .decode_parts_tree,
@@ -101,12 +116,20 @@ test "step_kernels: plain decode keeps the rule, and the open defects of #84 are
             const rows: u32 = @intCast(n);
             const line = choose(pack, .line, rows).?;
             try std.testing.expect(line.ple.equalsDecode() and line.dense.equalsDecode());
-            try std.testing.expectEqual(pack == .hint4l and rows > 3, !line.experts.equalsDecode());
+            try std.testing.expect(line.experts.equalsDecode());
             try std.testing.expectEqual(pack == .oq4e, line.sparse == null);
             const tree = choose(pack, .tree, rows);
             try std.testing.expectEqual(pack == .oq4e, tree == null);
             if (tree) |t| try std.testing.expect(!t.ple.equalsDecode() and !t.dense.equalsDecode());
         }
+    }
+}
+
+test "step_kernels: HINT4L slices fit decode's kernels, and only check steps use them" {
+    for ([_]u32{ 1, 2, 3, 2, 3, 3, 3, 3 }, 1..) |want, rows| {
+        try std.testing.expectEqual(want, hint4lSliceRows(@intCast(rows)));
+        try std.testing.expectEqual(Experts.hint4l_decode, hint4lExperts(@intCast(rows), true).?);
+        try std.testing.expectEqual(if (rows <= 3) Experts.hint4l_decode else .hint4l_grouped, hint4lExperts(@intCast(rows), false).?);
     }
 }
 

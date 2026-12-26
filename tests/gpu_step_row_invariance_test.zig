@@ -327,7 +327,7 @@ const SPARSE_FROM = 2052;
 fn isOpen(kind: Experts, v: Variant, shape: step_kernels.Shape, rows: u32) bool {
     const k = step_kernels.choose(if (kind == .hint8) .hint8 else .hint4l, shape, rows).?;
     const dense = v.layers > 1 and v.pos + 1 < SPARSE_FROM;
-    if (!k.experts.equalsDecode()) return true;
+    std.debug.assert(k.experts.equalsDecode());
     if (v.ple and !k.ple.equalsDecode()) return true;
     if (dense and !k.dense.equalsDecode()) return true;
     // One kind of attention for the whole step, although decode changes over inside it.

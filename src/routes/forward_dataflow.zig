@@ -2681,11 +2681,11 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const r_logits_bf16 = plan.addInPhase("r_logits_bf16", &.{ m, 256 }, .bfloat16, has_tnx_router_dec, PHASE_MOE) catch unreachable;
     const has_hint4l_dec_moe = spec.active_route == .hint8 and
         spec.tokens_in_step >= 1 and
-        step_kernels.experts(.hint4l, spec.tokens_in_step) == .hint4l_decode and
+        step_kernels.hint4lExperts(spec.tokens_in_step, is_verify_step) == .hint4l_decode and
         spec.cfg.hidden_size == turbonax_nax_int8.hint4l_moe_decode.S1_K and
         spec.cfg.moe_intermediate_size == turbonax_nax_int8.hint4l_moe_decode.S2_INTER and
         spec.cfg.num_experts_per_tok == turbonax_nax_int8.hint4l_moe_decode.S1_TOPK;
-    const moe_dec_m: i32 = @intCast(@min(spec.tokens_in_step, turbonax_nax_int8.hint4l_moe_decode.HINT4L_DECODE_S1_DOMAIN.max_m));
+    const moe_dec_m: i32 = if (has_hint4l_dec_moe) m else 1;
     const moe_dec_y1 = plan.addInPhase("moe_dec_y1", &.{ moe_dec_m * 9, 1024 }, .bfloat16, has_hint4l_dec_moe, PHASE_MOE) catch unreachable;
     const moe_dec_act = plan.addInPhase("moe_dec_act", &.{ moe_dec_m * 9, 512 }, .bfloat16, has_hint4l_dec_moe, PHASE_MOE) catch unreachable;
     const has_oq4e_dec_moe = spec.active_route == .oq4e and
@@ -2700,7 +2700,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     ));
     const oq4e_moe_h = plan.addInPhase("oq4e_moe_h", &.{ m, oq4e_moe_stride }, .bfloat16, has_oq4e_dec_moe, PHASE_MOE) catch unreachable;
     const has_hint4l_smallm_moe = spec.active_route == .hint8 and
-        step_kernels.experts(.hint4l, spec.tokens_in_step) != .hint4l_decode and
+        step_kernels.hint4lExperts(spec.tokens_in_step, is_verify_step) != .hint4l_decode and
         spec.tokens_in_step <= turbonax_nax_int8.hint4l_moe_hybrid.HYBRID_MAX_M and
         spec.cfg.hidden_size == turbonax_nax_int8.hint4l_moe_hybrid.S1_K and
         spec.cfg.moe_intermediate_size == turbonax_nax_int8.hint4l_moe_hybrid.S2_K and
@@ -7335,7 +7335,7 @@ pub fn encodeForwardStepIntoEncoder(
 
         const use_hint4l_decode_moe = r_logits_bf16 != null and
             moe_dec_y1 != null and moe_dec_act != null and
-            step_kernels.experts(.hint4l, m_u32) == .hint4l_decode and
+            step_kernels.hint4lExperts(m_u32, is_readonly_verify) == .hint4l_decode and
             h_u32 == turbonax_nax_int8.hint4l_moe_decode.S1_K and
             i_moe == turbonax_nax_int8.hint4l_moe_decode.S2_INTER and
             num_e == turbonax_nax_int8.moe_route_gate.ROUTER_E_DIM and
@@ -7376,37 +7376,49 @@ pub fn encodeForwardStepIntoEncoder(
             telemetry.record(.moe_router);
             enc.memoryBarrierBuffers();
 
-            _ = try turbonax_nax_int8.hint4l_moe_decode.encodeHint4lMoeDecodeS1SharedFast(dev, pcache, enc, .{
-                .x_rot = x_rot_m,
-                .w = e.gu_w,
-                .ms = e.gu_m,
-                .ws = e.gu_s_enb.?,
-                .inds = try viewAs(r_inds, &.{ta}, .uint32),
-                .w_sgu = sgu.w_q,
-                .ws_sgu = sgu.w_s,
-                .y = moe_dec_y1.?,
-            });
+            // The slices of one stage are independent, so they run at the same time.
+            const slice = step_kernels.hint4lSliceRows(m_u32);
+            const y1_all = moe_dec_y1.?;
+            const act_all = moe_dec_act.?;
+            var r0: u32 = 0;
+            while (r0 < m_u32) : (r0 += slice) {
+                const n: i32 = @intCast(@min(slice, m_u32 - r0));
+                _ = try turbonax_nax_int8.hint4l_moe_decode.encodeHint4lMoeDecodeS1SharedFast(dev, pcache, enc, .{
+                    .x_rot = try viewAs(try x_rot_m.advanceBytes(@as(usize, r0) * 2048 * 2), &.{ n, 2048 }, .bfloat16),
+                    .w = e.gu_w,
+                    .ms = e.gu_m,
+                    .ws = e.gu_s_enb.?,
+                    .inds = try viewAs(try r_inds.advanceBytes(@as(usize, r0) * 8 * 4), &.{n * 8}, .uint32),
+                    .w_sgu = sgu.w_q,
+                    .ws_sgu = sgu.w_s,
+                    .y = try viewAs(try y1_all.advanceBytes(@as(usize, r0) * 9 * 1024 * 2), &.{ n * 9, 1024 }, .bfloat16),
+                });
+            }
             telemetry.record(.moe_stage1);
             enc.memoryBarrierBuffers();
 
             _ = try turbonax_nax_int8.swiglu_rot.encodeSwigluRot(dev, pcache, enc, .{
-                .y1 = moe_dec_y1.?,
-                .act_rot = moe_dec_act.?,
+                .y1 = y1_all,
+                .act_rot = act_all,
             });
             enc.memoryBarrierBuffers();
 
-            _ = try turbonax_nax_int8.hint4l_moe_decode.encodeHint4lMoeDecodeS2WsumInlineShared(dev, pcache, enc, .{
-                .act_rot = moe_dec_act.?,
-                .w_dn = e.dn_w,
-                .ms_dn = e.dn_m,
-                .ws_dn = e.dn_s_enb.?,
-                .inds = try viewAs(r_inds, &.{ta}, .uint32),
-                .scores = try viewAs(r_scores, &.{ta}, .bfloat16),
-                .w_sdn = sdn.w_q,
-                .ws_sdn = sdn.w_s,
-                .gate = try viewAs(r_sg, &.{m}, .bfloat16),
-                .out = br_out,
-            });
+            r0 = 0;
+            while (r0 < m_u32) : (r0 += slice) {
+                const n: i32 = @intCast(@min(slice, m_u32 - r0));
+                _ = try turbonax_nax_int8.hint4l_moe_decode.encodeHint4lMoeDecodeS2WsumInlineShared(dev, pcache, enc, .{
+                    .act_rot = try viewAs(try act_all.advanceBytes(@as(usize, r0) * 9 * 512 * 2), &.{ n * 9, 512 }, .bfloat16),
+                    .w_dn = e.dn_w,
+                    .ms_dn = e.dn_m,
+                    .ws_dn = e.dn_s_enb.?,
+                    .inds = try viewAs(try r_inds.advanceBytes(@as(usize, r0) * 8 * 4), &.{n * 8}, .uint32),
+                    .scores = try viewAs(try r_scores.advanceBytes(@as(usize, r0) * 8 * 2), &.{n * 8}, .bfloat16),
+                    .w_sdn = sdn.w_q,
+                    .ws_sdn = sdn.w_s,
+                    .gate = try viewAs(try r_sg.advanceBytes(@as(usize, r0) * 2), &.{n}, .bfloat16),
+                    .out = try viewAs(try br_out.advanceBytes(@as(usize, r0) * 2048 * 2), &.{ n, 2048 }, .bfloat16),
+                });
+            }
             telemetry.record(.moe_stage2);
         } else if (isHint8SmallMMoeShape(active_route, m_u32, cfg) and
             r_logits_bf16 != null and
@@ -7464,7 +7476,7 @@ pub fn encodeForwardStepIntoEncoder(
             telemetry.record(.moe_stage2);
         } else {
         const use_hint4l_smallm_w4a16 = active_route == .hint8 and
-            step_kernels.experts(.hint4l, m_u32) != .hint4l_decode and
+            step_kernels.hint4lExperts(m_u32, is_readonly_verify) != .hint4l_decode and
             m_u32 < unpack_min_m and
             m_u32 <= turbonax_nax_int8.hint4l_moe_hybrid.HYBRID_MAX_M and
             sc.hyb_active_exp != null and sc.hyb_exp_off != null and
