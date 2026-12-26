@@ -89,6 +89,27 @@ pub const StepScope = struct {
         self.total_cbs += 1;
     }
 
+    /// Opens a fresh command buffer + concurrent encoder after `commitAndWait()` while preserving
+    /// `scratch` and accumulating `total_cbs`.
+    pub fn reopen(self: *StepScope, ctx: *qs.Context) qs.Error!void {
+        var next_cb = try ctx.beginCommandBuffer(true);
+        errdefer next_cb.release();
+        const next_enc = try next_cb.beginComputeConcurrent();
+        self.cb = next_cb;
+        self.enc = next_enc;
+        self.enc_open = true;
+        self.total_cbs += 1;
+    }
+
+    /// Commits the current command buffer (and any pending async CBs), waits for GPU completion,
+    /// and reopens a fresh command buffer + concurrent encoder while preserving `scratch` and
+    /// accumulating `total_cbs`.
+    pub fn commitAndReopen(self: *StepScope, ctx: *qs.Context) qs.Error!qs.GpuTiming {
+        const tm = try self.commitAndWait();
+        try self.reopen(ctx);
+        return tm;
+    }
+
     pub fn abort(self: *StepScope) void {
         if (self.enc_open) {
             self.enc.end();
@@ -638,6 +659,179 @@ pub fn executeOq4eSingleCmdBufStep(
         .gpu_elapsed_ms = tm.elapsedMs(),
         .total_kernel_calls = telemetry.total(),
     };
+}
+
+test "gpu_step: StepScope.commitAndReopen preserves scratch and accumulates total_cbs (#68 item 5)" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    const Mock = struct {
+        var dev_tok: u8 = 1;
+        var stream_tok: u8 = 2;
+        var cmd_tok: u8 = 3;
+        var enc_tok: u8 = 4;
+        var buf_tok: u8 = 5;
+        var backing: [16384]u8 align(64) = @splat(0);
+
+        fn deviceInitDefault(_: qs.backend.BackendConfig, out_info: *qs.DeviceInfo) qs.Error!*anyopaque {
+            out_info.* = .{};
+            return @ptrCast(&dev_tok);
+        }
+        fn noop1(_: *anyopaque) void {}
+        fn noop2(_: *anyopaque, _: *anyopaque) void {}
+        fn archName(_: *anyopaque, _: []u8) []const u8 {
+            return "mock";
+        }
+        fn streamCreate(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrCast(&stream_tok);
+        }
+        fn bufferAlloc(_: *anyopaque, len: usize, domain: qs.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+            if (len > backing.len) return qs.Error.BufferAllocFailed;
+            return .{ .raw = @ptrCast(&buf_tok), .host_ptr = @ptrCast(&backing), .len = len, .domain = domain };
+        }
+        fn bufferWrapHostNoCopy(_: *anyopaque, ptr: *anyopaque, _: usize) qs.Error!*anyopaque {
+            return ptr;
+        }
+        fn bufferRetain(buf: *anyopaque) ?*anyopaque {
+            return buf;
+        }
+        fn copyH2D(_: *anyopaque, _: *anyopaque, _: ?[*]u8, _: usize, _: usize, _: []const u8) qs.Error!void {}
+        fn copyD2H(_: *anyopaque, _: []u8, _: *anyopaque, _: ?[*]const u8, _: usize, _: usize) qs.Error!void {}
+        fn kernelCompile(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode) qs.Error!qs.backend.CompiledKernel {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn kernelCompileFc(_: *anyopaque, _: qs.KernelLanguage, _: []const u8, _: [:0]const u8, _: qs.MathMode, _: *const qs.FnConstants) qs.Error!qs.backend.CompiledKernel {
+            return qs.Error.UnsupportedOperation;
+        }
+        fn eventCreate(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrCast(&dev_tok);
+        }
+        fn eventValue(_: *anyopaque) u64 {
+            return 0;
+        }
+        fn eventSignalCpu(_: *anyopaque, _: u64) void {}
+        fn cmdBegin(_: *anyopaque, _: bool) qs.Error!*anyopaque {
+            return @ptrCast(&cmd_tok);
+        }
+        fn cmdEv(_: *anyopaque, _: *anyopaque, _: u64) qs.Error!void {}
+        fn cmdBeginCompute(_: *anyopaque) qs.Error!*anyopaque {
+            return @ptrCast(&enc_tok);
+        }
+        fn encSetBuffer(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {}
+        fn encSetBuffers(_: *anyopaque, _: [*]const *anyopaque, _: [*]const usize, _: u32, _: u32) qs.Error!void {}
+        fn encSetBytes(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
+        fn encSetSharedMem(_: *anyopaque, _: usize, _: u32) void {}
+        fn encLaunch(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
+        fn cmdAddCompletedHandler(_: *anyopaque, fn_ptr: qs.backend.CmdCompletedFn, ctx_ptr: ?*anyopaque) qs.Error!void {
+            fn_ptr(ctx_ptr, 0);
+        }
+        fn cmdCommitAsync(_: *anyopaque) qs.Error!void {}
+        fn cmdWait(_: *anyopaque, _: u64) qs.Error!qs.GpuTiming {
+            return .{};
+        }
+        fn lastError() []const u8 {
+            return "gpu_step mock";
+        }
+    };
+
+    var vt: qs.backend.VTable = undefined;
+    vt.kind = .metal;
+    vt.deviceInitDefault = Mock.deviceInitDefault;
+    vt.deviceRelease = Mock.noop1;
+    vt.deviceArchName = Mock.archName;
+    vt.streamCreate = Mock.streamCreate;
+    vt.streamRelease = Mock.noop1;
+    vt.residencyAdd = null;
+    vt.residencyRemove = null;
+    vt.residencyCommit = null;
+    vt.bufferAlloc = Mock.bufferAlloc;
+    vt.bufferWrapHostNoCopy = Mock.bufferWrapHostNoCopy;
+    vt.bufferRetain = Mock.bufferRetain;
+    vt.bufferRelease = Mock.noop1;
+    vt.copyH2D = Mock.copyH2D;
+    vt.copyD2H = Mock.copyD2H;
+    vt.kernelCompile = Mock.kernelCompile;
+    vt.kernelCompileFc = Mock.kernelCompileFc;
+    if (@hasField(qs.backend.VTable, "kernelRegisterPrecompiled")) vt.kernelRegisterPrecompiled = null;
+    if (@hasField(qs.backend.VTable, "kernelRuntimeCompileEntry")) vt.kernelRuntimeCompileEntry = null;
+    vt.kernelRelease = Mock.noop1;
+    vt.eventCreate = Mock.eventCreate;
+    vt.eventRelease = Mock.noop1;
+    vt.eventValue = Mock.eventValue;
+    vt.eventSignalCpu = Mock.eventSignalCpu;
+    vt.cmdBegin = Mock.cmdBegin;
+    vt.cmdWaitEvent = Mock.cmdEv;
+    vt.cmdSignalEvent = Mock.cmdEv;
+    vt.cmdBeginCompute = Mock.cmdBeginCompute;
+    vt.cmdBeginComputeConcurrent = Mock.cmdBeginCompute;
+    vt.encSetKernel = Mock.noop2;
+    vt.encSetBuffer = Mock.encSetBuffer;
+    vt.encSetBuffers = Mock.encSetBuffers;
+    vt.encReplayBatch = null;
+    vt.encSetBytes = Mock.encSetBytes;
+    vt.encSetSharedMem = Mock.encSetSharedMem;
+    vt.encBarrier = Mock.noop1;
+    vt.encLaunchBlocks = Mock.encLaunch;
+    vt.encLaunchThreads = Mock.encLaunch;
+    vt.encEnd = Mock.noop1;
+    vt.cmdAddCompletedHandler = Mock.cmdAddCompletedHandler;
+    vt.cmdCommitAsync = Mock.cmdCommitAsync;
+    vt.cmdWait = Mock.cmdWait;
+    vt.cmdCommitAndWait = Mock.cmdWait;
+    vt.cmdRelease = Mock.noop1;
+    vt.lastError = Mock.lastError;
+
+    var info: qs.DeviceInfo = .{};
+    const dev_raw = try vt.deviceInitDefault(.{}, &info);
+    var prof: qs.quickdevice.DeviceProfile = .{};
+    try prof.setField(alloc, .page_size, 16384, .host);
+    try prof.setField(alloc, .max_buffer_bytes, 64 * 1024 * 1024, .host);
+    try prof.setField(alloc, .recommended_working_set_bytes, 64 * 1024 * 1024, .host);
+    try prof.setField(alloc, .total_memory_bytes, 64 * 1024 * 1024, .host);
+    try prof.setField(alloc, .unified_memory, true, .host);
+    var facts: qs.DeviceFacts = .{
+        .join_key_buf = @splat(0),
+        .join_key_len = 0,
+        .profile = prof,
+        .ledger = qs.MemoryLedger.init(64 * 1024 * 1024),
+        .is_test = true,
+    };
+    defer {
+        facts.profile.deinit(alloc);
+        facts.ledger.deinit();
+    }
+    const dev: qs.Device = .{
+        .vt = &vt,
+        .raw = dev_raw,
+        .info = info,
+        .env = try qs.config.snapshot(),
+        .facts = &facts,
+    };
+    const stream = try dev.createStream();
+    var ctx = try qs.Context.initFromDeviceAndStream(alloc, dev, stream);
+    defer ctx.deinit();
+
+    var scratch = try ctx.createArena(4096);
+    defer scratch.deinit();
+    _ = try scratch.allocTensor(&.{16}, .float32);
+    try testing.expect(scratch.offset > 0);
+
+    var step = try StepScope.begin(&ctx, &scratch);
+    try testing.expectEqual(@as(u32, 1), step.total_cbs);
+    try testing.expectEqual(@as(?*qs.Arena, &scratch), step.scratch);
+
+    _ = try step.commitAndReopen(&ctx);
+    try testing.expectEqual(@as(u32, 2), step.total_cbs);
+    try testing.expectEqual(@as(?*qs.Arena, &scratch), step.scratch);
+    try testing.expect(step.enc_open);
+
+    _ = try step.commitAndReopen(&ctx);
+    try testing.expectEqual(@as(u32, 3), step.total_cbs);
+    try testing.expectEqual(@as(?*qs.Arena, &scratch), step.scratch);
+
+    // Abort after reopen must still reset the preserved scratch arena.
+    step.abort();
+    try testing.expectEqual(@as(usize, 0), scratch.offset);
 }
 
 test "gpu_step: both hint8 and oq4e single-CommandBuffer executors compile against turbonax & qwen4_model" {

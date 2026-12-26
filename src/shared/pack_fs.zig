@@ -10,6 +10,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const fsopen = @import("fsopen");
+const logits_dump = @import("quickengine_abi").logits_dump;
 
 const Allocator = std.mem.Allocator;
 
@@ -192,4 +193,32 @@ pub fn readOperatorFile(allocator: Allocator, path: []const u8, max_bytes: usize
         if (err == error.NotFound) std.log.warn("qwen4: '{s}' does not exist", .{path});
         return report(path, "", err);
     };
+}
+
+/// Forwards `MSLGT001` prompt-logits dump operations to `quickengine_abi.logits_dump`,
+/// the single owner of the `MSLGT001` format and its `fsopen` file I/O (#64, #78).
+pub fn validatePromptLogitsDumpPath(allocator: Allocator, path: []const u8) !void {
+    return logits_dump.validatePath(allocator, path);
+}
+
+pub fn promptLogitsDumpSize(allocator: Allocator, path: []const u8) !u64 {
+    return logits_dump.currentSize(allocator, path);
+}
+
+pub fn appendPromptLogitsDumpRows(
+    allocator: Allocator,
+    path: []const u8,
+    rows: u32,
+    vocab: u32,
+    logits_f32: []const f32,
+) !void {
+    return logits_dump.appendRows(allocator, path, rows, vocab, logits_f32);
+}
+
+pub fn truncatePromptLogitsDump(allocator: Allocator, path: []const u8, size: u64) !void {
+    return logits_dump.truncateTo(allocator, path, size);
+}
+
+pub fn readPromptLogitsDumpAlloc(allocator: Allocator, path: []const u8, max_bytes: usize) !logits_dump.LoadedDump {
+    return logits_dump.readAllAlloc(allocator, path, max_bytes);
 }
