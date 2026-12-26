@@ -1589,12 +1589,10 @@ pub const Qwen4EngineRuntime = struct {
         };
 
         const has_df2_tree = vtable_mod.usesDFlash2SelectorTree(self.model_handle);
-        const oq4e_prompt_ok = vtable_mod.oq4eCanDraftPrompt(self.model_handle, @intCast(req.prompt.len));
         const use_spec = !req.no_drafts and
             !req.prompt_logprobs and
             self.caps.drafts and
             self.internal_max_draft_tokens > 0 and
-            oq4e_prompt_ok and
             noSamplingPenalties(req.sampling) and
             (req.sampling.temperature <= 0.0 or has_df2_tree) and
             req.logprobs == 0;
@@ -1928,9 +1926,8 @@ pub const Qwen4EngineRuntime = struct {
                     const use_chained_greedy = is_pure_greedy and !vtable_mod.usesCachedPle(self.model_handle);
                     const use_selector_tree = noSamplingPenalties(req.sampling) and has_df2_tree;
                     const is_stochastic_spec = use_selector_tree and !is_pure_greedy;
-                    const use_gpu_topk_spec = is_stochastic_spec and usesGpuTopK(req.sampling, self.model_info.vocab_size);
+                    const use_gpu_topk_spec = is_stochastic_spec and vtable_mod.supportsGpuTopK(self.model_handle) and usesGpuTopK(req.sampling, self.model_info.vocab_size);
                     var next_tree_opt: ?spec_tree.SpecTree = null;
-                    var mtp_capped = false;
                     while (emitted < req.max_tokens) {
                         if (req.cancelled.load(.acquire)) {
                             finish_reason = .cancelled;
@@ -1987,34 +1984,6 @@ pub const Qwen4EngineRuntime = struct {
                             }
                             emitted += 1;
                             break;
-                        }
-
-                        // Once an oQ4e request crosses `PROVED_OQ4E_VERIFY_MAX_KEYS` mid-generation,
-                        // disable MTP trunk observe and stop planning rounds permanently (keys only grow).
-                        if (drafter_kind == .mtp and !has_df2_tree and (mtp_capped or !vtable_mod.oq4eCanVerifySlot(self.model_handle, slot))) {
-                            if (!mtp_capped) {
-                                mtp_capped = true;
-                                vtable_mod.setSlotMtpObserveEnabled(self.model_handle, slot, false);
-                                if (round_sess_opt) |*rs| {
-                                    rs.deinit();
-                                    round_sess_opt = null;
-                                }
-                            }
-                            switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, eos_all[0..n_eos], eos_i32[0..n_eos], rem, null, &rng, &stats, &kv_pos, &emitted, false)) {
-                                .continued => |t1| {
-                                    _ = tg_state.apply(t1);
-                                    cur_root = t1;
-                                    continue;
-                                },
-                                .stopped => |r_stop| {
-                                    finish_reason = r_stop;
-                                    break;
-                                },
-                                .failed => |fv| {
-                                    emitFinished(req.sink, req.id, .failed, &stats, fv);
-                                    return;
-                                },
-                            }
                         }
 
                         // Drafter-agnostic speculative round (`2..MAX_VERIFY_TOKENS` rows) coordinated by `quickdraft`.
@@ -2580,7 +2549,11 @@ pub const Qwen4EngineRuntime = struct {
                     break;
                 }
 
-                if (gpuTopKRequest(req.sampling, req.logprobs, self.model_info.vocab_size)) |k_req| {
+                const topk_req = if (vtable_mod.supportsGpuTopK(self.model_handle))
+                    gpuTopKRequest(req.sampling, req.logprobs, self.model_info.vocab_size)
+                else
+                    null;
+                if (topk_req) |k_req| {
                     var tk_vals: [MAX_GPU_TOPK]f32 = undefined;
                     var tk_ids: [MAX_GPU_TOPK]i32 = undefined;
                     const t_dg0 = nowNs();
@@ -3013,8 +2986,9 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
     const draft_opt = schema.find("draft_model") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(os.OptionKind.path, draft_opt.kind);
     try std.testing.expectEqualStrings("\"\"", draft_opt.default_json);
-    try std.testing.expectEqual(@as(usize, 1), draft_opt.applies_to.len);
+    try std.testing.expectEqual(@as(usize, 2), draft_opt.applies_to.len);
     try std.testing.expectEqualStrings("hint8", draft_opt.applies_to[0]);
+    try std.testing.expectEqualStrings("rdna_gguf", draft_opt.applies_to[1]);
 
     const dump_opt = schema.find("prompt_logits_dump") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(os.OptionKind.path, dump_opt.kind);
