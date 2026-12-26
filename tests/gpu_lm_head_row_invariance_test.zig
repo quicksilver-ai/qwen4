@@ -1,0 +1,849 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Issue #84 GPU parity tests for served HINT8 LM-head BF16 rounding and row invariance:
+//!   1. Direct served HINT8 LM-head (`V=248320, K=2048`): `M=2, 3, 4, 8` via
+//!      `encodeHint8LmHeadDirectF32Rounded` (`f32 -> bf16 -> f32`) matches `M=1` plain decode
+//!      (`bf16 -> f32`) with 0 differing tokens across CPU argmax, GPU `encodeArgmaxFiniteF32`,
+//!      and GPU `encodeTopKFiniteF32(k=1)`, 0 non-exact BF16 logits, `rt_jit == 0`, and a
+//!      positive mutant control showing unrounded F32 diverges (`> 0` diffs).
+//!   2. Explicit lowest-index tie-breaking across lanes, simdgroups, threadgroups, Stage-1
+//!      outer strides, last two vocab slots, and a wide 45-row tie spanning 14 threadgroups
+//!      on both `encodeArgmaxFiniteF32` and `encodeTopKFiniteF32(k=1)`.
+//!   3. Served verify path end-to-end (`prepareForwardStepTree` + `encodeForwardStepIntoEncoder`
+//!      + `encodeArgmaxFiniteF32` / `encodeTopKFiniteF32(k=1)`): `M=2, 3, 4, 8` `.tree_verify`
+//!      matches `M=1` `.decode_batch` with 0 differing tokens, `prof_lm_direct_f32 == true`,
+//!      `rt_jit == 0`, and zero fallback to Q2 even when `weights.lm_head_q2` is populated with
+//!      corrupted all-zero weights.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const qs = @import("quicksilver");
+const qwen4 = @import("qwen4");
+const qwen4_model = @import("qwen4_model");
+
+const config = qwen4.config;
+const model_weights = qwen4.model_weights;
+const linear_dispatch = qwen4.linear_dispatch;
+const forward_dataflow = qwen4.routes.forward_dataflow;
+const spec_tree = qwen4.spec_tree;
+const call_telemetry = qwen4.call_telemetry;
+
+const V_SERVED: usize = 248320;
+const K_SERVED: usize = 2048;
+const HC_SERVED: usize = 4;
+const LR_SERVED: usize = 256;
+const GROUPS_K: usize = K_SERVED / 256;
+
+fn splitmix64(state: *u64) u64 {
+    state.* +%= 0x9e3779b97f4a7c15;
+    var z = state.*;
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+    return z ^ (z >> 31);
+}
+
+fn randUniformF32(state: *u64, lo: f32, hi: f32) f32 {
+    const u: f32 = @as(f32, @floatFromInt(splitmix64(state) >> 40)) / 16777216.0;
+    return lo + (hi - lo) * u;
+}
+
+fn randI8NonZero(state: *u64) i8 {
+    const raw: i32 = @as(i32, @intCast(splitmix64(state) % 255)) - 127;
+    return @intCast(raw);
+}
+
+fn argmaxLowestF32(row: []const f32) i32 {
+    var best_i: usize = 0;
+    var best_v: f32 = row[0];
+    for (row[1..], 1..) |v, i| {
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    return @intCast(best_i);
+}
+
+fn isExactBf16(v: f32) bool {
+    return qs.bf16ToF32(qs.f32ToBf16(v)) == v;
+}
+
+fn sliceRows(t: qs.Tensor, row0: usize, m: usize, cols: usize, dtype: qs.DType) qs.Error!qs.Tensor {
+    const elem_b: usize = switch (dtype) {
+        .float32, .int32, .uint32 => 4,
+        .bfloat16, .float16 => 2,
+        .int8, .uint8, .bool_ => 1,
+        else => return error.InvalidDType,
+    };
+    const adv = try t.advanceBytes(row0 * cols * elem_b);
+    var v = try qs.Tensor.initContiguous(adv.mtlBuf(), adv.byteOffset(), adv.hostPtr(), &.{ @intCast(m), @intCast(cols) }, dtype);
+    v.owner = t.owner;
+    return v;
+}
+
+fn fillHint8Weights(wq_t: qs.Tensor, ws_t: qs.Tensor, seed: *u64) void {
+    const wq = wq_t.hostSlice(i8).?;
+    const ws = ws_t.hostSlice(f32).?;
+    for (wq) |*p| p.* = randI8NonZero(seed);
+    for (ws) |*s| s.* = randUniformF32(seed, 0.004, 0.020);
+}
+
+/// Plants a deterministic sub-BF16-ULP near-tie at `(lo, hi)` using the existing winner `win`
+/// of row 0 so that unrounded F32 strictly picks `hi` (`1.0002 * L > L`) while BF16 rounding
+/// collapses both to the identical BF16 value and lowest-index tie-breaking picks `lo`.
+fn plantBf16NearTie(wq_t: qs.Tensor, ws_t: qs.Tensor, win: usize, win_val: f32) struct { lo: usize, hi: usize } {
+    const wq = wq_t.hostSlice(i8).?;
+    const ws = ws_t.hostSlice(f32).?;
+    const partner: usize = if (win + 1024 < V_SERVED) win + 1024 else win - 1024;
+    const lo = @min(win, partner);
+    const hi = @max(win, partner);
+
+    // Ensure the base value is not straddling a BF16 rounding midpoint when multiplied by 1.0002.
+    var mult: f32 = 1.0;
+    if (qs.f32ToBf16(win_val) != qs.f32ToBf16(win_val * 1.0002)) {
+        mult = 1.008;
+    }
+
+    // Copy winner's quantized row and scales to both `lo` and `hi`, then nudge `hi` up by +0.02%.
+    if (win != lo) {
+        @memcpy(wq[lo * K_SERVED .. (lo + 1) * K_SERVED], wq[win * K_SERVED .. (win + 1) * K_SERVED]);
+        @memcpy(ws[lo * GROUPS_K .. (lo + 1) * GROUPS_K], ws[win * GROUPS_K .. (win + 1) * GROUPS_K]);
+    }
+    if (win != hi) {
+        @memcpy(wq[hi * K_SERVED .. (hi + 1) * K_SERVED], wq[lo * K_SERVED .. (lo + 1) * K_SERVED]);
+        @memcpy(ws[hi * GROUPS_K .. (hi + 1) * GROUPS_K], ws[lo * GROUPS_K .. (lo + 1) * GROUPS_K]);
+    }
+    for (0..GROUPS_K) |g| {
+        const base_s = ws[lo * GROUPS_K + g] * mult;
+        ws[lo * GROUPS_K + g] = base_s;
+        ws[hi * GROUPS_K + g] = base_s * 1.0002;
+    }
+    return .{ .lo = lo, .hi = hi };
+}
+
+test "LM-head #84: direct HINT8 M=2,3,4,8 BF16-rounded logits match M=1 plain decode 0 diffs (+ unrounded mutant)" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    var ctx = qs.Context.init(std.testing.allocator) catch return error.SkipZigTest;
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    try qwen4.metal_executor.registerServedMetallib(ctx.dev);
+    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8);
+    const rt_before = ctx.dev.runtimeCompileCount();
+
+    const ROWS: usize = 64;
+    const MAX_M: usize = 8;
+
+    var w_arena = try ctx.createArena(640 * 1024 * 1024);
+    defer w_arena.deinit();
+    var sc_arena = try ctx.createArena(64 * 1024 * 1024);
+    defer sc_arena.deinit();
+
+    const w_q = try w_arena.allocTensor(&.{ @intCast(V_SERVED), @intCast(K_SERVED) }, .int8);
+    const w_s = try w_arena.allocTensor(&.{ @intCast(V_SERVED), @intCast(GROUPS_K) }, .float32);
+    const x_all = try w_arena.allocTensor(&.{ @intCast(ROWS), @intCast(K_SERVED) }, .bfloat16);
+
+    var seed: u64 = 0x84_0004;
+    fillHint8Weights(w_q, w_s, &seed);
+    for (x_all.hostSlice(u16).?) |*v| {
+        v.* = qs.f32ToBf16(randUniformF32(&seed, -1.0, 1.0));
+    }
+
+    const lm_head: model_weights.LinearTensor = .{ .hint8 = .{ .w_q = w_q, .w_s = w_s } };
+
+    const rot_bf16 = try sc_arena.allocTensor(&.{ @intCast(MAX_M), @intCast(K_SERVED) }, .bfloat16);
+    const quant_i8 = try sc_arena.allocTensor(&.{ @intCast(MAX_M), @intCast(K_SERVED) }, .int8);
+    const quant_s = try sc_arena.allocTensor(&.{ @intCast(GROUPS_K), @intCast(MAX_M) }, .float32);
+    const logits_bf16 = try sc_arena.allocTensor(&.{ @intCast(MAX_M), @intCast(V_SERVED) }, .bfloat16);
+    const logits_f32 = try sc_arena.allocTensor(&.{ @intCast(MAX_M), @intCast(V_SERVED) }, .float32);
+    const am_pv = try sc_arena.allocTensor(&.{ @intCast(MAX_M), 64 }, .float32);
+    const am_pi = try sc_arena.allocTensor(&.{ @intCast(MAX_M), 64 }, .int32);
+    const am_out = try sc_arena.allocTensor(&.{@intCast(MAX_M)}, .int32);
+    const tk_pv = try sc_arena.allocTensor(&.{ @intCast(MAX_M), 64 }, .float32);
+    const tk_pi = try sc_arena.allocTensor(&.{ @intCast(MAX_M), 64 }, .int32);
+    const tk_ov = try sc_arena.allocTensor(&.{ @intCast(MAX_M), 1 }, .float32);
+    const tk_oi = try sc_arena.allocTensor(&.{ @intCast(MAX_M), 1 }, .int32);
+    const nf_flag = try sc_arena.allocTensor(&.{1}, .uint32);
+
+    // Probe row 0 at M=1 and plant a deterministic sub-BF16-ULP near-tie so the unrounded
+    // mutant check below is guaranteed to discriminate against unrounded F32 logits.
+    {
+        const x0 = try sliceRows(x_all, 0, 1, K_SERVED, .bfloat16);
+        const lb1 = try sliceRows(logits_bf16, 0, 1, V_SERVED, .bfloat16);
+        const lf1 = try sliceRows(logits_f32, 0, 1, V_SERVED, .float32);
+        const lin_sc: linear_dispatch.LinearScratch = .{
+            .rot_bf16 = try sliceRows(rot_bf16, 0, 1, K_SERVED, .bfloat16),
+            .quant_i8 = try sliceRows(quant_i8, 0, 1, K_SERVED, .int8),
+            .quant_s = try qs.Tensor.initContiguous(quant_s.mtlBuf(), quant_s.byteOffset(), quant_s.hostPtr(), &.{ @intCast(GROUPS_K), 1 }, .float32),
+        };
+        var act_cache: linear_dispatch.ActCache = .{};
+        var cb = try ctx.beginCommandBuffer(false);
+        errdefer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        try linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x0, lm_head, lb1, &act_cache, lin_sc);
+        enc.memoryBarrierBuffers();
+        try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, lb1, lf1);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const row0 = lf1.hostSlice(f32).?;
+        const win0: usize = @intCast(argmaxLowestF32(row0));
+        try std.testing.expect(row0[win0] > 0.0);
+        _ = plantBf16NearTie(w_q, w_s, win0, row0[win0]);
+    }
+
+    // 1. Reference: M=1 plain decode (`encodeLinear(..., logits_bf16)` -> `cast(bf16 -> f32)`).
+    var ref_ids: [ROWS]i32 = undefined;
+    const ref_logits_bf16 = try alloc.alloc(u16, ROWS * V_SERVED);
+    defer alloc.free(ref_logits_bf16);
+    for (0..ROWS) |r| {
+        const xr = try sliceRows(x_all, r, 1, K_SERVED, .bfloat16);
+        const lb1 = try sliceRows(logits_bf16, 0, 1, V_SERVED, .bfloat16);
+        const lf1 = try sliceRows(logits_f32, 0, 1, V_SERVED, .float32);
+        const lin_sc: linear_dispatch.LinearScratch = .{
+            .rot_bf16 = try sliceRows(rot_bf16, 0, 1, K_SERVED, .bfloat16),
+            .quant_i8 = try sliceRows(quant_i8, 0, 1, K_SERVED, .int8),
+            .quant_s = try qs.Tensor.initContiguous(quant_s.mtlBuf(), quant_s.byteOffset(), quant_s.hostPtr(), &.{ @intCast(GROUPS_K), 1 }, .float32),
+        };
+        nf_flag.hostSlice(u32).?[0] = 0;
+
+        var act_cache: linear_dispatch.ActCache = .{};
+        var cb = try ctx.beginCommandBuffer(false);
+        errdefer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        try linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, xr, lm_head, lb1, &act_cache, lin_sc);
+        enc.memoryBarrierBuffers();
+        try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, lb1, lf1);
+        enc.memoryBarrierBuffers();
+        _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(ctx.dev, &ctx.pipelines, &enc, .{
+            .logits = lf1,
+            .part_val = try sliceRows(am_pv, 0, 1, 64, .float32),
+            .part_idx = try sliceRows(am_pi, 0, 1, 64, .int32),
+            .out_ids = am_out,
+            .nonfinite_flag = nf_flag,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqual(@as(u32, 0), nf_flag.hostSlice(u32).?[0]);
+        const row_f32 = lf1.hostSlice(f32).?;
+        const dst_ref = ref_logits_bf16[r * V_SERVED .. (r + 1) * V_SERVED];
+        for (row_f32, 0..) |v, j| {
+            const b16 = qs.f32ToBf16(v);
+            try std.testing.expectEqual(@as(u32, @bitCast(v)), @as(u32, @bitCast(qs.bf16ToF32(b16))));
+            dst_ref[j] = b16;
+        }
+        const cpu_id = argmaxLowestF32(row_f32);
+        const gpu_id = am_out.hostSlice(i32).?[0];
+        try std.testing.expectEqual(cpu_id, gpu_id);
+        ref_ids[r] = cpu_id;
+    }
+
+    // 2. Direct served HINT8 BF16-rounded (`encodeHint8LmHeadDirectF32Rounded`) at M=2, 3, 4, 8.
+    for ([_]usize{ 2, 3, 4, 8 }) |m| {
+        var diffs_cpu: usize = 0;
+        var diffs_argmax: usize = 0;
+        var diffs_topk1: usize = 0;
+        var non_exact_bf16: usize = 0;
+        var bit_diffs: usize = 0;
+        var first_diff_row: usize = 0;
+        var first_diff_col: usize = 0;
+        var first_ref_bits: u32 = 0;
+        var first_got_bits: u32 = 0;
+
+        var base: usize = 0;
+        while (base + m <= ROWS) : (base += m) {
+            const xm = try sliceRows(x_all, base, m, K_SERVED, .bfloat16);
+            const lbm = try sliceRows(logits_bf16, 0, m, V_SERVED, .bfloat16);
+            const lfm = try sliceRows(logits_f32, 0, m, V_SERVED, .float32);
+            const lin_sc: linear_dispatch.LinearScratch = .{
+                .rot_bf16 = try sliceRows(rot_bf16, 0, m, K_SERVED, .bfloat16),
+                .quant_i8 = try sliceRows(quant_i8, 0, m, K_SERVED, .int8),
+                .quant_s = try qs.Tensor.initContiguous(quant_s.mtlBuf(), quant_s.byteOffset(), quant_s.hostPtr(), &.{ @intCast(GROUPS_K), @intCast(m) }, .float32),
+            };
+            nf_flag.hostSlice(u32).?[0] = 0;
+
+            var act_cache: linear_dispatch.ActCache = .{};
+            var cb = try ctx.beginCommandBuffer(false);
+            errdefer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            try forward_dataflow.encodeHint8LmHeadDirectF32Rounded(ctx.dev, &ctx.pipelines, &enc, xm, lm_head, lfm, lbm, &act_cache, lin_sc);
+            enc.memoryBarrierBuffers();
+            _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(ctx.dev, &ctx.pipelines, &enc, .{
+                .logits = lfm,
+                .part_val = try sliceRows(am_pv, 0, m, 64, .float32),
+                .part_idx = try sliceRows(am_pi, 0, m, 64, .int32),
+                .out_ids = am_out,
+                .nonfinite_flag = nf_flag,
+            });
+            _ = try qwen4_model.dispatch.encodeTopKFiniteF32(ctx.dev, &ctx.pipelines, &enc, .{
+                .logits = lfm,
+                .part_val = try sliceRows(tk_pv, 0, m, 64, .float32),
+                .part_idx = try sliceRows(tk_pi, 0, m, 64, .int32),
+                .out_val = try sliceRows(tk_ov, 0, m, 1, .float32),
+                .out_idx = try sliceRows(tk_oi, 0, m, 1, .int32),
+                .nonfinite_flag = nf_flag,
+                .k_req = 1,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            try std.testing.expectEqual(@as(u32, 0), nf_flag.hostSlice(u32).?[0]);
+            const lf_s = lfm.hostSlice(f32).?;
+            const am_s = am_out.hostSlice(i32).?;
+            const tk_s = tk_oi.hostSlice(i32).?;
+            for (0..m) |r| {
+                const row_f32 = lf_s[r * V_SERVED .. (r + 1) * V_SERVED];
+                const ref_row = ref_logits_bf16[(base + r) * V_SERVED .. (base + r + 1) * V_SERVED];
+                for (row_f32, 0..) |v, j| {
+                    if (!isExactBf16(v)) non_exact_bf16 += 1;
+                    const got_bits: u32 = @bitCast(v);
+                    const ref_bits: u32 = @bitCast(qs.bf16ToF32(ref_row[j]));
+                    if (got_bits != ref_bits) {
+                        if (bit_diffs == 0) {
+                            first_diff_row = base + r;
+                            first_diff_col = j;
+                            first_ref_bits = ref_bits;
+                            first_got_bits = got_bits;
+                        }
+                        bit_diffs += 1;
+                    }
+                }
+                const want = ref_ids[base + r];
+                if (argmaxLowestF32(row_f32) != want) diffs_cpu += 1;
+                if (am_s[r] != want) diffs_argmax += 1;
+                if (tk_s[r] != want) diffs_topk1 += 1;
+            }
+        }
+        if (bit_diffs > 0) {
+            std.debug.print(
+                "FAIL direct HINT8 M={d}: bit_diffs={d} (first row={d} vocab={d} ref=0x{x:0>8} ({d}) got=0x{x:0>8} ({d}))\n",
+                .{
+                    m,
+                    bit_diffs,
+                    first_diff_row,
+                    first_diff_col,
+                    first_ref_bits,
+                    @as(f32, @bitCast(first_ref_bits)),
+                    first_got_bits,
+                    @as(f32, @bitCast(first_got_bits)),
+                },
+            );
+        }
+        try std.testing.expectEqual(@as(usize, 0), non_exact_bf16);
+        try std.testing.expectEqual(@as(usize, 0), bit_diffs);
+        try std.testing.expectEqual(@as(usize, 0), diffs_cpu);
+        try std.testing.expectEqual(@as(usize, 0), diffs_argmax);
+        try std.testing.expectEqual(@as(usize, 0), diffs_topk1);
+    }
+
+    // 3. Mutant control: unrounded direct F32 at M=4 MUST diverge from M=1 on the planted near-tie.
+    {
+        const m: usize = 4;
+        const xm = try sliceRows(x_all, 0, m, K_SERVED, .bfloat16);
+        const lfm = try sliceRows(logits_f32, 0, m, V_SERVED, .float32);
+        const lin_sc: linear_dispatch.LinearScratch = .{
+            .rot_bf16 = try sliceRows(rot_bf16, 0, m, K_SERVED, .bfloat16),
+            .quant_i8 = try sliceRows(quant_i8, 0, m, K_SERVED, .int8),
+            .quant_s = try qs.Tensor.initContiguous(quant_s.mtlBuf(), quant_s.byteOffset(), quant_s.hostPtr(), &.{ @intCast(GROUPS_K), @intCast(m) }, .float32),
+        };
+        nf_flag.hostSlice(u32).?[0] = 0;
+
+        var act_cache: linear_dispatch.ActCache = .{};
+        var cb = try ctx.beginCommandBuffer(false);
+        errdefer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        try linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, xm, lm_head, lfm, &act_cache, lin_sc);
+        enc.memoryBarrierBuffers();
+        _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(ctx.dev, &ctx.pipelines, &enc, .{
+            .logits = lfm,
+            .part_val = try sliceRows(am_pv, 0, m, 64, .float32),
+            .part_idx = try sliceRows(am_pi, 0, m, 64, .int32),
+            .out_ids = am_out,
+            .nonfinite_flag = nf_flag,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqual(@as(u32, 0), nf_flag.hostSlice(u32).?[0]);
+        try std.testing.expect(am_out.hostSlice(i32).?[0] != ref_ids[0]);
+    }
+
+    try std.testing.expectEqual(rt_before, ctx.dev.runtimeCompileCount());
+}
+
+test "LM-head #84: explicit lowest-index tie-break across lanes, simdgroups, TGs, outer stride, and wide 45-row tie" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    var ctx = qs.Context.init(std.testing.allocator) catch return error.SkipZigTest;
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    try qwen4.metal_executor.registerServedMetallib(ctx.dev);
+    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8);
+    const rt_before = ctx.dev.runtimeCompileCount();
+
+    const M_TIE: usize = 6;
+    var arena = try ctx.createArena(16 * 1024 * 1024);
+    defer arena.deinit();
+
+    const logits = try arena.allocTensor(&.{ @intCast(M_TIE), @intCast(V_SERVED) }, .float32);
+    const am_pv = try arena.allocTensor(&.{ @intCast(M_TIE), 64 }, .float32);
+    const am_pi = try arena.allocTensor(&.{ @intCast(M_TIE), 64 }, .int32);
+    const am_out = try arena.allocTensor(&.{@intCast(M_TIE)}, .int32);
+    const tk_pv = try arena.allocTensor(&.{ @intCast(M_TIE), 64 }, .float32);
+    const tk_pi = try arena.allocTensor(&.{ @intCast(M_TIE), 64 }, .int32);
+    const tk_ov = try arena.allocTensor(&.{ @intCast(M_TIE), 1 }, .float32);
+    const tk_oi = try arena.allocTensor(&.{ @intCast(M_TIE), 1 }, .int32);
+    const nf_flag = try arena.allocTensor(&.{1}, .uint32);
+
+    const ls = logits.hostSlice(f32).?;
+    @memset(ls, -3.5);
+    const TIE_VAL: f32 = 7.5; // exact BF16
+
+    // Row 0: adjacent lanes in same simdgroup
+    ls[0 * V_SERVED + 17] = TIE_VAL;
+    ls[0 * V_SERVED + 18] = TIE_VAL;
+    // Row 1: across simdgroup boundary (lane 31 vs lane 0 of SG 1)
+    ls[1 * V_SERVED + 31] = TIE_VAL;
+    ls[1 * V_SERVED + 32] = TIE_VAL;
+    // Row 2: across threadgroup boundary (TG 0 vs TG 1)
+    ls[2 * V_SERVED + 255] = TIE_VAL;
+    ls[2 * V_SERVED + 256] = TIE_VAL;
+    // Row 3: across Stage-1 outer stride (64 * 256 = 16384)
+    ls[3 * V_SERVED + 17] = TIE_VAL;
+    ls[3 * V_SERVED + 17 + 16384] = TIE_VAL;
+    // Row 4: last two vocab slots
+    ls[4 * V_SERVED + (V_SERVED - 2)] = TIE_VAL;
+    ls[4 * V_SERVED + (V_SERVED - 1)] = TIE_VAL;
+    // Row 5: wide 45-row tie spanning 14 TGs (including 6 inside TG 0, lowest 7 wins)
+    const tg0_ties = [_]usize{ 7, 13, 64, 129, 200, 255 };
+    for (tg0_ties) |idx| ls[5 * V_SERVED + idx] = TIE_VAL;
+    for (1..14) |tg| {
+        ls[5 * V_SERVED + tg * 256 + 3] = TIE_VAL;
+        ls[5 * V_SERVED + tg * 256 + 111] = TIE_VAL;
+        ls[5 * V_SERVED + tg * 256 + 240] = TIE_VAL;
+    }
+
+    const want = [M_TIE]i32{ 17, 31, 255, 17, @intCast(V_SERVED - 2), 7 };
+    nf_flag.hostSlice(u32).?[0] = 0;
+
+    var cb = try ctx.beginCommandBuffer(false);
+    errdefer cb.release();
+    var enc = try cb.beginComputeConcurrent();
+    _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(ctx.dev, &ctx.pipelines, &enc, .{
+        .logits = logits,
+        .part_val = am_pv,
+        .part_idx = am_pi,
+        .out_ids = am_out,
+        .nonfinite_flag = nf_flag,
+    });
+    _ = try qwen4_model.dispatch.encodeTopKFiniteF32(ctx.dev, &ctx.pipelines, &enc, .{
+        .logits = logits,
+        .part_val = tk_pv,
+        .part_idx = tk_pi,
+        .out_val = tk_ov,
+        .out_idx = tk_oi,
+        .nonfinite_flag = nf_flag,
+        .k_req = 1,
+    });
+    enc.end();
+    _ = try cb.commitAndWait();
+
+    try std.testing.expectEqual(@as(u32, 0), nf_flag.hostSlice(u32).?[0]);
+    for (0..M_TIE) |r| {
+        try std.testing.expectEqual(want[r], am_out.hostSlice(i32).?[r]);
+        try std.testing.expectEqual(want[r], tk_oi.hostSlice(i32).?[r]);
+        try std.testing.expectEqual(TIE_VAL, tk_ov.hostSlice(f32).?[r]);
+    }
+    try std.testing.expectEqual(rt_before, ctx.dev.runtimeCompileCount());
+}
+
+test "LM-head #84: served verify path (M=2,3,4,8) matches M=1 plain decode 0 diffs and never falls back to Q2" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    var ctx = qs.Context.init(std.testing.allocator) catch return error.SkipZigTest;
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    try qwen4.metal_executor.registerServedMetallib(ctx.dev);
+    _ = try qwen4.served_capture.warmServedPipelines(alloc, &ctx, .hint8);
+    const rt_before = ctx.dev.runtimeCompileCount();
+
+    const N_TOKS: usize = 16;
+    const MAX_M: usize = 8;
+
+    // 0-layer served-geometry model (`V=248320, H=2048, HC=4, LR=256`): exercises the exact
+    // served `prepareForwardStepTree` -> `encodeForwardStepIntoEncoder` (`final_mixer` + `lm_head`)
+    // -> `encodeArgmaxFiniteF32` / `encodeTopKFiniteF32` path for both `.decode_batch` (M=1)
+    // and `.tree_verify` (M=2, 3, 4, 8).
+    const cfg: config.Config = .{
+        .vocab_size = @intCast(V_SERVED),
+        .hidden_size = @intCast(K_SERVED),
+        .num_hidden_layers = 0,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .full_attention_interval = 4,
+        .hc_count = @intCast(HC_SERVED),
+        .hc_lowrank = @intCast(LR_SERVED),
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+        .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
+        .has_ple = false,
+        .hint8 = .{ .enabled = true, .is_hint4l_experts = true, .block_size = 256, .hadamard = 256 },
+    };
+
+    // Weight arena: embed_tokens (~1.02 GiB) + lm_head (~510 MiB) + final_mixer (~10 MiB) + corrupted Q2 (~130 MiB).
+    var w_arena = try ctx.createArena(1792 * 1024 * 1024);
+    defer w_arena.deinit();
+    var sc_arena = try ctx.createArena(128 * 1024 * 1024);
+    defer sc_arena.deinit();
+    var slot_arena = try ctx.createArena(32 * 1024 * 1024);
+    defer slot_arena.deinit();
+
+    var seed: u64 = 0x84_5EED;
+
+    // Embeddings: populate the 16 test token rows with diverse deterministic BF16 vectors.
+    const embed_t = try w_arena.allocTensor(&.{ @intCast(V_SERVED), @intCast(K_SERVED) }, .bfloat16);
+    {
+        const es = embed_t.hostSlice(u16).?;
+        for (0..N_TOKS) |tok| {
+            const row = es[tok * K_SERVED .. (tok + 1) * K_SERVED];
+            for (row) |*p| p.* = qs.f32ToBf16(randUniformF32(&seed, -1.0, 1.0));
+        }
+    }
+
+    // Final HC mixer using the real served HINT8 fused `turbonax_hc` layout (`encodeHcDecodeL1/L2`).
+    const hc_norm = try w_arena.allocTensor(&.{ @intCast(HC_SERVED), @intCast(K_SERVED) }, .bfloat16);
+    @memset(hc_norm.hostSlice(u16).?, qs.f32ToBf16(1.0));
+    const hc_down_q = try w_arena.allocTensor(&.{ @intCast(LR_SERVED), @intCast(HC_SERVED * K_SERVED) }, .int8);
+    const hc_down_s = try w_arena.allocTensor(&.{ @intCast(LR_SERVED), @intCast((HC_SERVED * K_SERVED) / 256) }, .float32);
+    const hc_up_q = try w_arena.allocTensor(&.{ @intCast(HC_SERVED * K_SERVED), @intCast(LR_SERVED) }, .int8);
+    const hc_up_s = try w_arena.allocTensor(&.{ @intCast(HC_SERVED * K_SERVED), 1 }, .float32);
+    const hc_up_jhs_q = try w_arena.allocTensor(&.{ @intCast(K_SERVED), @intCast(HC_SERVED), @intCast(LR_SERVED) }, .int8);
+    const hc_up_jhs_s = try w_arena.allocTensor(&.{ @intCast(K_SERVED), @intCast(HC_SERVED) }, .float32);
+    @memset(hc_down_q.hostSlice(i8).?, 0);
+    @memset(hc_down_s.hostSlice(f32).?, 0.01);
+    @memset(hc_up_q.hostSlice(i8).?, 0);
+    @memset(hc_up_s.hostSlice(f32).?, 0.01);
+    @memset(hc_up_jhs_q.hostSlice(i8).?, 0);
+    @memset(hc_up_jhs_s.hostSlice(f32).?, 0.01);
+
+    // Real served HINT8 LM head.
+    const lm_wq = try w_arena.allocTensor(&.{ @intCast(V_SERVED), @intCast(K_SERVED) }, .int8);
+    const lm_ws = try w_arena.allocTensor(&.{ @intCast(V_SERVED), @intCast(GROUPS_K) }, .float32);
+    fillHint8Weights(lm_wq, lm_ws, &seed);
+
+    // Deliberately corrupted all-zero Q2 LM-head weights attached to `weights.lm_head_q2`:
+    // if verify ever fell back to Q2, every token would collapse to garbage index 0.
+    const q2_wq = try w_arena.allocTensor(&.{ @intCast(V_SERVED), @intCast(K_SERVED / 4) }, .uint8);
+    const q2_ws = try w_arena.allocTensor(&.{ @intCast(V_SERVED), @intCast(K_SERVED / 64) }, .float16);
+    const q2_wb = try w_arena.allocTensor(&.{ @intCast(V_SERVED), @intCast(K_SERVED / 64) }, .float16);
+    const q2_sup = try w_arena.allocTensor(&.{@intCast(V_SERVED)}, .uint8);
+    @memset(q2_wq.hostSlice(u8).?, 0);
+    @memset(q2_ws.hostSlice(u16).?, 0);
+    @memset(q2_wb.hostSlice(u16).?, 0);
+    @memset(q2_sup.hostSlice(u8).?, 0);
+
+    var weights: model_weights.LoadedQwen4Weights = .{
+        .allocator = alloc,
+        .prefix = "model",
+        .active_route = .hint8,
+        .embed_tokens = .{ .bf16 = embed_t },
+        .lm_head = .{ .hint8 = .{ .w_q = lm_wq, .w_s = lm_ws } },
+        .lm_head_q2 = .{
+            .wq_q2 = q2_wq,
+            .ws_q2 = q2_ws,
+            .wb_q2 = q2_wb,
+            .suppress_mask = q2_sup,
+            .vocab = @intCast(V_SERVED),
+            .k_dim = @intCast(K_SERVED),
+        },
+        .final_mixer = .{
+            .hc_norm = hc_norm,
+            .down = .{ .hint8 = .{ .w_q = hc_down_q, .w_s = hc_down_s } },
+            .up = .{ .hint8 = .{ .w_q = hc_up_q, .w_s = hc_up_s } },
+            .up_jhs_q = hc_up_jhs_q,
+            .up_jhs_s = hc_up_jhs_s,
+        },
+        .layers = &.{},
+    };
+
+    const logits_f32 = try slot_arena.allocTensor(&.{ @intCast(MAX_M), @intCast(V_SERVED) }, .float32);
+    const am_pv = try slot_arena.allocTensor(&.{ @intCast(MAX_M), 64 }, .float32);
+    const am_pi = try slot_arena.allocTensor(&.{ @intCast(MAX_M), 64 }, .int32);
+    const am_out = try slot_arena.allocTensor(&.{@intCast(MAX_M)}, .int32);
+    const tk_pv = try slot_arena.allocTensor(&.{ @intCast(MAX_M), 64 }, .float32);
+    const tk_pi = try slot_arena.allocTensor(&.{ @intCast(MAX_M), 64 }, .int32);
+    const tk_ov = try slot_arena.allocTensor(&.{ @intCast(MAX_M), 1 }, .float32);
+    const tk_oi = try slot_arena.allocTensor(&.{ @intCast(MAX_M), 1 }, .int32);
+    const nf_flag = try slot_arena.allocTensor(&.{1}, .uint32);
+
+    var slot: forward_dataflow.SlotDataflowState = .{
+        .gdn_states = &.{},
+        .gdn_conv_states = &.{},
+        .kv_k_caches = &.{},
+        .kv_v_caches = &.{},
+        .qsa_k_pools = &.{},
+        .logits_f32 = logits_f32,
+        .verify_capture = .{},
+    };
+
+    // Plant a deterministic sub-BF16-ULP near-tie on token 0 via an initial M=1 probe.
+    {
+        try sc_arena.reset();
+        const tok0 = [_]u32{0};
+        const prep0 = try forward_dataflow.prepareForwardStepTree(
+            ctx.dev,
+            &sc_arena,
+            &weights,
+            cfg,
+            .hint8,
+            .decode_batch,
+            &tok0,
+            null,
+            null,
+            &slot,
+            true,
+            null,
+            null,
+        );
+        var cb = try ctx.beginCommandBuffer(false);
+        errdefer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        var tel: call_telemetry.CallTelemetry = .{};
+        _ = try forward_dataflow.encodeForwardStepIntoEncoder(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            null,
+            null,
+            false,
+            &sc_arena,
+            &prep0,
+            &weights,
+            cfg,
+            .hint8,
+            .decode_batch,
+            &tok0,
+            &slot,
+            true,
+            &tel,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        const row0 = logits_f32.hostSlice(f32).?[0..V_SERVED];
+        const win0: usize = @intCast(argmaxLowestF32(row0));
+        try std.testing.expect(row0[win0] > 0.0);
+        _ = plantBf16NearTie(lm_wq, lm_ws, win0, row0[win0]);
+    }
+
+    // 1. Plain decode reference (`M=1`, `.decode_batch`) through the served forward path.
+    var ref_ids: [N_TOKS]i32 = undefined;
+    const ref_logits_bf16 = try alloc.alloc(u16, N_TOKS * V_SERVED);
+    defer alloc.free(ref_logits_bf16);
+    var non_zero_count: usize = 0;
+    for (0..N_TOKS) |ti| {
+        try sc_arena.reset();
+        const tok = [_]u32{@intCast(ti)};
+        const prep = try forward_dataflow.prepareForwardStepTree(
+            ctx.dev,
+            &sc_arena,
+            &weights,
+            cfg,
+            .hint8,
+            .decode_batch,
+            &tok,
+            null,
+            null,
+            &slot,
+            true,
+            null,
+            null,
+        );
+        nf_flag.hostSlice(u32).?[0] = 0;
+        var cb = try ctx.beginCommandBuffer(false);
+        errdefer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        var tel: call_telemetry.CallTelemetry = .{};
+        const meta = try forward_dataflow.encodeForwardStepIntoEncoder(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            null,
+            null,
+            false,
+            &sc_arena,
+            &prep,
+            &weights,
+            cfg,
+            .hint8,
+            .decode_batch,
+            &tok,
+            &slot,
+            true,
+            &tel,
+        );
+        try std.testing.expect(!meta.prof_lm_direct_f32);
+        enc.memoryBarrierBuffers();
+        const lf1 = try sliceRows(logits_f32, 0, 1, V_SERVED, .float32);
+        _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(ctx.dev, &ctx.pipelines, &enc, .{
+            .logits = lf1,
+            .part_val = try sliceRows(am_pv, 0, 1, 64, .float32),
+            .part_idx = try sliceRows(am_pi, 0, 1, 64, .int32),
+            .out_ids = am_out,
+            .nonfinite_flag = nf_flag,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        try std.testing.expectEqual(@as(u32, 0), nf_flag.hostSlice(u32).?[0]);
+        const row_f32 = lf1.hostSlice(f32).?;
+        const dst_ref = ref_logits_bf16[ti * V_SERVED .. (ti + 1) * V_SERVED];
+        for (row_f32, 0..) |v, j| {
+            const b16 = qs.f32ToBf16(v);
+            try std.testing.expectEqual(@as(u32, @bitCast(v)), @as(u32, @bitCast(qs.bf16ToF32(b16))));
+            dst_ref[j] = b16;
+        }
+        const id = am_out.hostSlice(i32).?[0];
+        try std.testing.expectEqual(argmaxLowestF32(row_f32), id);
+        if (id != 0) non_zero_count += 1;
+        ref_ids[ti] = id;
+    }
+    try std.testing.expect(non_zero_count >= N_TOKS - 1);
+
+    // 2. Served verify path (`.tree_verify`) at M=2, 3, 4, 8: must match M=1 plain decode with
+    //    0 bit differences across all logits and 0 differing tokens, take `prof_lm_direct_f32 == true`,
+    //    emit exact BF16 logits, and never touch the corrupted `weights.lm_head_q2`.
+    for ([_]usize{ 2, 3, 4, 8 }) |m| {
+        var diffs_argmax: usize = 0;
+        var diffs_topk1: usize = 0;
+        var non_exact_bf16: usize = 0;
+        var bit_diffs: usize = 0;
+        var first_diff_row: usize = 0;
+        var first_diff_col: usize = 0;
+        var first_ref_bits: u32 = 0;
+        var first_got_bits: u32 = 0;
+
+        var base: usize = 0;
+        while (base + m <= N_TOKS) : (base += m) {
+            var batch_toks: [MAX_M]u32 = undefined;
+            for (0..m) |r| batch_toks[r] = @intCast(base + r);
+            const tree = try spec_tree.SpecTree.fromLinearChain(batch_toks[0], batch_toks[1..m]);
+
+            try sc_arena.reset();
+            const prep = try forward_dataflow.prepareForwardStepTree(
+                ctx.dev,
+                &sc_arena,
+                &weights,
+                cfg,
+                .hint8,
+                .tree_verify,
+                tree.tokens[0..tree.len],
+                null,
+                &tree,
+                &slot,
+                true,
+                null,
+                null,
+            );
+            nf_flag.hostSlice(u32).?[0] = 0;
+
+            var cb = try ctx.beginCommandBuffer(false);
+            errdefer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            var tel: call_telemetry.CallTelemetry = .{};
+            const meta = try forward_dataflow.encodeForwardStepIntoEncoder(
+                ctx.dev,
+                &ctx.pipelines,
+                &enc,
+                null,
+                null,
+                false,
+                &sc_arena,
+                &prep,
+                &weights,
+                cfg,
+                .hint8,
+                .tree_verify,
+                tree.tokens[0..tree.len],
+                &slot,
+                true,
+                &tel,
+            );
+            try std.testing.expect(meta.prof_lm_direct_f32);
+            enc.memoryBarrierBuffers();
+
+            const lfm = try sliceRows(logits_f32, 0, m, V_SERVED, .float32);
+            _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(ctx.dev, &ctx.pipelines, &enc, .{
+                .logits = lfm,
+                .part_val = try sliceRows(am_pv, 0, m, 64, .float32),
+                .part_idx = try sliceRows(am_pi, 0, m, 64, .int32),
+                .out_ids = am_out,
+                .nonfinite_flag = nf_flag,
+            });
+            _ = try qwen4_model.dispatch.encodeTopKFiniteF32(ctx.dev, &ctx.pipelines, &enc, .{
+                .logits = lfm,
+                .part_val = try sliceRows(tk_pv, 0, m, 64, .float32),
+                .part_idx = try sliceRows(tk_pi, 0, m, 64, .int32),
+                .out_val = try sliceRows(tk_ov, 0, m, 1, .float32),
+                .out_idx = try sliceRows(tk_oi, 0, m, 1, .int32),
+                .nonfinite_flag = nf_flag,
+                .k_req = 1,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+
+            try std.testing.expectEqual(@as(u32, 0), nf_flag.hostSlice(u32).?[0]);
+            const lf_s = lfm.hostSlice(f32).?;
+            const am_s = am_out.hostSlice(i32).?;
+            const tk_s = tk_oi.hostSlice(i32).?;
+            for (0..m) |r| {
+                const row_f32 = lf_s[r * V_SERVED .. (r + 1) * V_SERVED];
+                const ref_row = ref_logits_bf16[(base + r) * V_SERVED .. (base + r + 1) * V_SERVED];
+                for (row_f32, 0..) |v, j| {
+                    if (!isExactBf16(v)) non_exact_bf16 += 1;
+                    const got_bits: u32 = @bitCast(v);
+                    const ref_bits: u32 = @bitCast(qs.bf16ToF32(ref_row[j]));
+                    if (got_bits != ref_bits) {
+                        if (bit_diffs == 0) {
+                            first_diff_row = base + r;
+                            first_diff_col = j;
+                            first_ref_bits = ref_bits;
+                            first_got_bits = got_bits;
+                        }
+                        bit_diffs += 1;
+                    }
+                }
+                const want = ref_ids[base + r];
+                if (am_s[r] != want) diffs_argmax += 1;
+                if (tk_s[r] != want) diffs_topk1 += 1;
+            }
+        }
+        if (bit_diffs > 0) {
+            std.debug.print(
+                "FAIL served verify M={d}: bit_diffs={d} (first row={d} vocab={d} ref=0x{x:0>8} ({d}) got=0x{x:0>8} ({d}))\n",
+                .{
+                    m,
+                    bit_diffs,
+                    first_diff_row,
+                    first_diff_col,
+                    first_ref_bits,
+                    @as(f32, @bitCast(first_ref_bits)),
+                    first_got_bits,
+                    @as(f32, @bitCast(first_got_bits)),
+                },
+            );
+        }
+        try std.testing.expectEqual(@as(usize, 0), non_exact_bf16);
+        try std.testing.expectEqual(@as(usize, 0), bit_diffs);
+        try std.testing.expectEqual(@as(usize, 0), diffs_argmax);
+        try std.testing.expectEqual(@as(usize, 0), diffs_topk1);
+    }
+
+    try std.testing.expectEqual(rt_before, ctx.dev.runtimeCompileCount());
+}
