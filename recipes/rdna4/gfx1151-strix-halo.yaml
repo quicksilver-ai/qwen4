@@ -8,7 +8,6 @@ target:
   os: linux
   arch: x86_64
   gpu_family: gfx1151
-  memory_gb: 128
   unified_memory: true
   required_features: [rdna35, wmma_bf16, wmma_int8, wave32]
 
