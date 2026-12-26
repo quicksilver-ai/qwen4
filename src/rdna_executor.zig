@@ -36,6 +36,8 @@ const gguf = @import("shared/gguf_weights.zig");
 const gpu_device = @import("shared/gpu_device.zig");
 const pack_fs = @import("shared/pack_fs.zig");
 const rdna_plan = @import("routes/rdna/plan.zig");
+const forward_dataflow = @import("routes/forward_dataflow.zig");
+pub const PromptLogitsSink = forward_dataflow.PromptLogitsSink;
 pub const rdna_contracts = @import("rdna_contracts.zig");
 
 pub const MAX_PREFILL_CHUNK: u32 = rdna_plan.MAX_PREFILL_CHUNK;
@@ -104,6 +106,8 @@ pub const RdnaExecutorError = qs.Error || gguf.ParseError || route_types.Validat
     HsacoBundleReadFailed,
     KernelSymbolMissing,
     TensorAddressMissing,
+    NonFiniteLogits,
+    PromptLogitsSinkFailed,
     OutOfMemory,
 };
 
@@ -1373,6 +1377,100 @@ pub const RdnaExecutor = struct {
     pub fn prefillSubChunkLen(remaining: usize, max_chunk: u32) usize {
         const cap: usize = @max(@min(max_chunk, MAX_PREFILL_CHUNK), 1);
         return @min(remaining, cap);
+    }
+
+    pub fn prefillAllLogitsStripeLen(remaining: u32) u32 {
+        return @min(remaining, MAX_DECODE_BATCH);
+    }
+
+    /// Diagnostic all-rows prefill for KLD prompt-logits dumping (`--prompt-logits-dump`):
+    /// runs each prefill sub-chunk (`<= self.prefill_chunk`) through the exact same trunk
+    /// (`encodeChunkedForwardWith(..., emit_logits = false, is_verify = false)`), then streams
+    /// `encodeFinalLmHeadWith` in stripes of up to `MAX_DECODE_BATCH` (8) rows reusing the
+    /// existing `scratch_lmhead_off` and `self.logits_buf` (zero extra GPU arena bytes, zero
+    /// new kernels, zero overhead on normal `prefill()` / `decodeStep()`).
+    pub fn prefillAllLogits(
+        self: *RdnaExecutor,
+        slot: u32,
+        tokens: []const u32,
+        pos_offset: u32,
+        row_sink: PromptLogitsSink,
+    ) RdnaExecutorError!void {
+        if (slot >= self.slots.len) return error.InvalidSlot;
+        if (tokens.len == 0) return error.InvalidTokenCount;
+        if (@as(u64, pos_offset) + tokens.len > self.context_window) return error.InvalidTokenCount;
+
+        const mp = self.mem_plan;
+        const vocab: usize = @intCast(self.cfg.vocab_size);
+        var off: usize = 0;
+        var total_dispatches: u32 = 0;
+        var total_cmd_bufs: u32 = 0;
+
+        while (off < tokens.len) {
+            const step = prefillSubChunkLen(tokens.len - off, self.prefill_chunk);
+            const c: u32 = @intCast(step);
+            const chunk_pos: u32 = pos_offset + @as(u32, @intCast(off));
+
+            try self.uploadTokenEmbeddings(tokens[off .. off + step]);
+
+            {
+                var cb = try self.ctx.beginCommandBuffer(false);
+                defer cb.release();
+                var dispatches: u32 = 0;
+                var sink: LiveHsaSink = .{ .exec = self, .cb = &cb, .dispatches = &dispatches };
+                defer sink.deinit();
+                const dctx = self.dispatchContext();
+                try encodeChunkedForwardWith(&dctx, &sink, slot, c, chunk_pos, false, false);
+                _ = try cb.commitAndWait();
+                total_dispatches += dispatches;
+                total_cmd_bufs += 1;
+            }
+
+            var r0: u32 = 0;
+            while (r0 < c) {
+                const batch: u32 = prefillAllLogitsStripeLen(c - r0);
+                {
+                    var cb = try self.ctx.beginCommandBuffer(false);
+                    defer cb.release();
+                    var dispatches: u32 = 0;
+                    var sink: LiveHsaSink = .{ .exec = self, .cb = &cb, .dispatches = &dispatches };
+                    defer sink.deinit();
+                    const dctx = self.dispatchContext();
+                    try encodeFinalLmHeadWith(&dctx, &sink, r0, batch);
+                    _ = try cb.commitAndWait();
+                    total_dispatches += dispatches;
+                    total_cmd_bufs += 1;
+                }
+
+                const v_elems: usize = @as(usize, batch) * vocab;
+                const row_logits = self.logits_buf[0..v_elems];
+                try self.scratch_arena.buf.copyToHost(
+                    self.ctx.queue,
+                    std.mem.sliceAsBytes(row_logits),
+                    @intCast(mp.scratch_lmhead_off),
+                );
+                for (row_logits) |v| {
+                    if (!std.math.isFinite(v)) return error.NonFiniteLogits;
+                }
+                row_sink.on_rows(row_sink.ctx, off + @as(usize, r0), @as(usize, batch), row_logits) catch {
+                    return error.PromptLogitsSinkFailed;
+                };
+                r0 += batch;
+            }
+
+            self.slots[slot].pos = chunk_pos + c;
+            self.slots[slot].active = true;
+            self.slots[slot].verify_len = 0;
+            off += step;
+        }
+
+        self.last_receipt = .{
+            .cmd_bufs = total_cmd_bufs,
+            .host_sync_drains = 0,
+            .rt_jit = 0,
+            .dispatches = total_dispatches,
+            .tokens_processed = @intCast(tokens.len),
+        };
     }
 
     pub fn prefill(
@@ -3677,6 +3775,58 @@ test "rdna_executor: #120 Q5_K gate/up grid walks tiles_16 with zero dropped or 
         if (std.mem.eql(u8, r.kernel, "pf_gemm_moe_gu_q4k_c512")) saw_q4k = r.grid_x;
     }
     try std.testing.expectEqual(@as(?u32, 383 * 8), saw_q4k);
+}
+
+test "rdna_executor: prefillAllLogits striped LM head encoding passes op_contract with 0 extra arena bytes" {
+    const a = std.testing.allocator;
+    var fx = try buildSyntheticDispatchFixture(a, .gfx1151, 2);
+    defer fx.deinit(a);
+    const dctx = fx.dctx();
+    const c: u32 = 19; // 8 + 8 + 3 stripes (exercises full stripes + partial tail)
+    const hc_row_bytes: usize = @as(usize, 4) * @as(usize, fx.cfg.hidden_size) * @sizeOf(f32);
+
+    // 1. Trunk pass with emit_logits=false dispatches zero final LM-head GEMVs.
+    {
+        var sink: RecordingSink = .{ .allocator = a, .arenas = fx.arenas() };
+        defer sink.deinit();
+        try encodeChunkedForwardWith(&dctx, &sink, 0, c, 0, false, false);
+        for (sink.records.items) |*r| {
+            try std.testing.expect(!std.mem.eql(u8, r.kernel, fx.final_binding.dec_lm_head));
+        }
+    }
+
+    // 2. Striped LM-head passes (8 + 8 + 3) pass per-kernel op_contract using unchanged fx.arenas()
+    //    (0 extra GPU arena bytes, 0 new kernels).
+    const want_r0 = [_]u32{ 0, 8, 16 };
+    const want_batch = [_]u32{ 8, 8, 3 };
+    var r0: u32 = 0;
+    var stripe_idx: usize = 0;
+    while (r0 < c) : (stripe_idx += 1) {
+        const batch = RdnaExecutor.prefillAllLogitsStripeLen(c - r0);
+        try std.testing.expectEqual(want_r0[stripe_idx], r0);
+        try std.testing.expectEqual(want_batch[stripe_idx], batch);
+
+        var sink: RecordingSink = .{ .allocator = a, .arenas = fx.arenas() };
+        defer sink.deinit();
+        try encodeFinalLmHeadWith(&dctx, &sink, r0, batch);
+        try std.testing.expectEqual(@as(usize, 4), sink.records.items.len);
+
+        // Slot 1 of qs_fusion_hc_norm_q8_f32 reads scratch_hc_off + r0 * hc_row_bytes.
+        const norm_rec = &sink.records.items[0];
+        try std.testing.expectEqualStrings("qs_fusion_hc_norm_q8_f32", norm_rec.kernel);
+        try std.testing.expectEqual(batch * 4, norm_rec.grid_x);
+        try std.testing.expectEqual(
+            @as(usize, @intCast(fx.mp.scratch_hc_off)) + @as(usize, r0) * hc_row_bytes,
+            norm_rec.buf_slots[1].?.off,
+        );
+
+        // Final LM-head GEMV writes into unchanged scratch_lmhead_off.
+        const lm_rec = &sink.records.items[3];
+        try std.testing.expectEqualStrings(fx.final_binding.dec_lm_head, lm_rec.kernel);
+        try std.testing.expectEqual(@as(usize, @intCast(fx.mp.scratch_lmhead_off)), lm_rec.buf_slots[0].?.off);
+        r0 += batch;
+    }
+    try std.testing.expectEqual(@as(usize, 3), stripe_idx);
 }
 
 test "rdna_executor: formatRouteAuditLine matches Metal route_audit contract with rt_jit=0" {
