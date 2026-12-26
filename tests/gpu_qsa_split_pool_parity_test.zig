@@ -431,7 +431,7 @@ test "qwen4 #119+#130+#71: O(N) persistent qsa_k_pool_{q,s}, rewind clamp, 64K s
         .gdn_conv_states = gdn_cv,
         .gdn_states_alt = gdn_st_alt,
         .gdn_conv_states_alt = gdn_cv_alt,
-        .gdn_buf_idx = 0,
+        .gdn_buf_idx = @splat(0),
         .kv_k_caches = kvk,
         .kv_v_caches = kvv,
         .qsa_k_pools = qkp,
@@ -486,9 +486,11 @@ test "qwen4 #119+#130+#71: O(N) persistent qsa_k_pool_{q,s}, rewind clamp, 64K s
         var inc_logits: [512]f32 = undefined;
         @memcpy(&inc_logits, @as([*]const f32, @ptrCast(@alignCast(exec.logitsRowPtr(0, 0).?)))[0..512]);
 
-        // Verify rewind clamps `qsa_k_pool_q_len` cleanly.
-        exec.rewindSlotState(0, 2000);
-        try std.testing.expectEqual(@as(u32, 2000 / 4), exec.slot_states[0].qsa_k_pool_q_len[0]);
+        // Verify partial rewind refuses without mutating `qsa_k_pool_q_len`, and full rewind(0) clears it cleanly.
+        try std.testing.expectError(error.UnsupportedPartialRewind, exec.rewindSlotState(0, 2000));
+        try std.testing.expectEqual(@as(u32, 2200 / 4), exec.slot_states[0].qsa_k_pool_q_len[0]);
+        try exec.rewindSlotState(0, 0);
+        try std.testing.expectEqual(@as(u32, 0), exec.slot_states[0].qsa_k_pool_q_len[0]);
 
         // Disable persistent pool_q slices temporarily to force full transient 0..550 re-quantization.
         const saved_pq = exec.slot_states[0].qsa_k_pool_q;

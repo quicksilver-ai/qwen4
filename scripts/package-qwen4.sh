@@ -1,0 +1,564 @@
+#!/usr/bin/env bash
+# Copyright 2026 Quicksilver AI
+# SPDX-License-Identifier: Apache-2.0
+#
+# Build and verify a ready-built `qwen4` archive + `.meta.json` build receipt
+# conforming to the locked `#1641` release contract.
+#
+# Usage:
+#   scripts/package-qwen4.sh [--out-dir <dir>] [--target-triple <zig-triple>] [darwin-arm64-metal-apple10]
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$repo_root"
+
+zig="${ZIG:-zig}"
+out_dir="$repo_root/zig-out/packages"
+target="darwin-arm64-metal-apple10"
+target_set=0
+triple_override=""
+
+usage() {
+  echo "usage: scripts/package-qwen4.sh [--out-dir <dir>] [--target-triple <zig-triple>] [darwin-arm64-metal-apple10]" >&2
+  exit 2
+}
+
+has_dotdot_segment() {
+  case "$1" in
+    ".."|"../"*|*"/.."|*"/../"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --out-dir)
+      [[ $# -ge 2 && -n "$2" ]] || usage
+      out_dir="$2"
+      shift 2
+      ;;
+    --target-triple)
+      [[ $# -ge 2 && -n "$2" ]] || usage
+      triple_override="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      ;;
+    -*)
+      echo "package-qwen4: unknown option: $1" >&2
+      usage
+      ;;
+    *)
+      [[ "$target_set" -eq 0 ]] || usage
+      target="$1"
+      target_set=1
+      shift
+      ;;
+  esac
+done
+
+case "$target" in
+  darwin-arm64-metal-apple10)
+    if [[ "$(uname -s)-$(uname -m)" != "Darwin-arm64" ]]; then
+      echo "package-qwen4: darwin-arm64-metal-apple10 requires a Darwin-arm64 host (got $(uname -s)-$(uname -m))" >&2
+      exit 2
+    fi
+    macos_min="26.2"
+    triple="${triple_override:-aarch64-macos.${macos_min}}"
+    ;;
+  *)
+    echo "package-qwen4: unsupported target '$target' (expected darwin-arm64-metal-apple10)" >&2
+    exit 2
+    ;;
+esac
+
+manifest_path="quickpack.yaml"
+[[ -f "$manifest_path" ]] || { echo "package-qwen4: missing $manifest_path" >&2; exit 1; }
+version="$(awk '/^  version: / {print $2; exit}' "$manifest_path")"
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+  echo "package-qwen4: invalid version '$version' in $manifest_path" >&2
+  exit 1
+}
+
+# Read declared `entrypoints.metal.library` from `quickpack.yaml` and expand `{ext}` -> `.dylib`.
+lib_template="$(awk '
+  /^entrypoints:/ { in_ep=1; next }
+  in_ep && /^[^[:space:]]/ { in_ep=0 }
+  in_ep && /^  metal:/ { in_metal=1; next }
+  in_metal && /^  [^[:space:]]/ { in_metal=0 }
+  in_metal && /^    library:/ { print $2; exit }
+' "$manifest_path")"
+[[ -n "$lib_template" ]] || {
+  echo "package-qwen4: missing entrypoints.metal.library in $manifest_path" >&2
+  exit 1
+}
+lib_rel="${lib_template//\{ext\}/.dylib}"
+if [[ "$lib_rel" == /* ]] || has_dotdot_segment "$lib_rel" || [[ "$lib_rel" != *.dylib ]]; then
+  echo "package-qwen4: invalid expanded library path '$lib_rel' from $manifest_path" >&2
+  exit 1
+fi
+lib_basename="$(basename "$lib_rel")"
+expected_id="@rpath/${lib_basename}"
+
+for req_file in LICENSE NOTICE THIRD-PARTY-MLX.txt; do
+  [[ -f "$req_file" ]] || { echo "package-qwen4: missing required license/notice file: $req_file" >&2; exit 1; }
+done
+if ! grep -Fq "TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION" LICENSE; then
+  echo "package-qwen4: LICENSE must contain the full Apache-2.0 text (not a short header)" >&2
+  exit 1
+fi
+
+zig_ver="$("$zig" version)"
+[[ -n "$zig_ver" ]] || {
+  echo "package-qwen4: '$zig version' returned empty output" >&2
+  exit 1
+}
+
+mkdir -p "$out_dir"
+out_dir="$(cd "$out_dir" && pwd)"
+stage="$(mktemp -d "$out_dir/.build-qwen4.XXXXXX")"
+trap 'rm -rf "$stage"' EXIT
+
+build_out="$stage/build-out"
+"$zig" build install aot-identity \
+  -Doptimize=ReleaseFast \
+  -Dprecompile-metal=true \
+  "-Dtarget=$triple" \
+  --prefix "$build_out"
+
+built_dylib="$build_out/lib/${lib_basename}"
+[[ -f "$built_dylib" ]] || {
+  echo "package-qwen4: build did not produce $built_dylib" >&2
+  exit 1
+}
+
+aot_identity_json="$build_out/share/qwen4/aot-identity.json"
+[[ -f "$aot_identity_json" ]] || {
+  echo "package-qwen4: build did not produce $aot_identity_json" >&2
+  exit 1
+}
+attn_notice="$build_out/share/qwen4/THIRD-PARTY-ATTN-NOTICE.txt"
+turbonax_notice="$build_out/share/qwen4/THIRD-PARTY-TURBONAX-NOTICE.txt"
+turbonax_mit="$build_out/share/qwen4/LICENSE-MIT"
+for linked_notice in "$attn_notice" "$turbonax_notice" "$turbonax_mit"; do
+  [[ -s "$linked_notice" ]] || {
+    echo "package-qwen4: build did not install linked third-party notice $linked_notice" >&2
+    exit 1
+  }
+done
+
+# Fail closed if build-time Metal AOT precompilation was disabled, produced 0 units (rt_jit == 0 gate),
+# used an unpinned toolchain, or did not report the compiled engine_abi / model_abi / engine_struct_size.
+abi_triple="$(python3 - "$aot_identity_json" <<'PY'
+import json, sys
+doc = json.loads(open(sys.argv[1], "r", encoding="utf-8").read())
+if doc.get("enabled") is not True or int(doc.get("unit_count", 0)) <= 0:
+    print(f"package-qwen4: AOT Metal precompilation must be enabled with unit_count > 0 (got enabled={doc.get('enabled')}, unit_count={doc.get('unit_count')})", file=sys.stderr)
+    sys.exit(1)
+admitted = doc.get("admitted_version")
+if not isinstance(admitted, str) or not admitted.strip() or admitted.strip() == "unpinned":
+    print(f"package-qwen4: refusing unpinned or missing Metal toolchain admitted_version (got {admitted!r})", file=sys.stderr)
+    sys.exit(1)
+archives = doc.get("archives")
+if not isinstance(archives, list) or len(archives) == 0:
+    print("package-qwen4: AOT identity receipt missing compiled metallib archives", file=sys.stderr)
+    sys.exit(1)
+vals = []
+for key in ("engine_abi", "model_abi", "engine_struct_size"):
+    v = doc.get(key)
+    if type(v) is not int or v <= 0:
+        print(f"package-qwen4: AOT identity receipt missing valid positive integer '{key}' (got {v!r})", file=sys.stderr)
+        sys.exit(1)
+    vals.append(v)
+print(f"qwen4: AOT Metal receipt verified (units={doc['unit_count']}, archives={len(archives)}, compiler={doc.get('compiler_version', 'unknown')}, engine_abi={vals[0]}, model_abi={vals[1]}, engine_struct_size={vals[2]})", file=sys.stderr)
+print(f"{vals[0]} {vals[1]} {vals[2]}")
+PY
+)"
+read -r engine_abi model_abi engine_struct_size <<< "$abi_triple"
+if [[ ! "$engine_abi" =~ ^[0-9]+$ ]] || [[ ! "$model_abi" =~ ^[0-9]+$ ]] || [[ ! "$engine_struct_size" =~ ^[0-9]+$ ]]; then
+  echo "package-qwen4: failed to parse engine_abi/model_abi/engine_struct_size from $aot_identity_json" >&2
+  exit 1
+fi
+
+pkg_root="$stage/pkg"
+staged_dylib="$pkg_root/$lib_rel"
+mkdir -p "$(dirname "$staged_dylib")"
+cp "$manifest_path" "$pkg_root/quickpack.yaml"
+cp LICENSE "$pkg_root/LICENSE"
+cp "$turbonax_mit" "$pkg_root/LICENSE-MIT"
+cp NOTICE "$pkg_root/NOTICE"
+cp "$attn_notice" "$pkg_root/THIRD-PARTY-ATTN-NOTICE.txt"
+cp THIRD-PARTY-MLX.txt "$pkg_root/THIRD-PARTY-MLX.txt"
+cp "$turbonax_notice" "$pkg_root/THIRD-PARTY-TURBONAX-NOTICE.txt"
+cp "$built_dylib" "$staged_dylib"
+chmod 0644 \
+  "$pkg_root/quickpack.yaml" \
+  "$pkg_root/LICENSE" \
+  "$pkg_root/LICENSE-MIT" \
+  "$pkg_root/NOTICE" \
+  "$pkg_root/THIRD-PARTY-ATTN-NOTICE.txt" \
+  "$pkg_root/THIRD-PARTY-MLX.txt" \
+  "$pkg_root/THIRD-PARTY-TURBONAX-NOTICE.txt"
+chmod 0755 "$staged_dylib"
+
+# 1. Verify Mach-O 64-bit arm64 MH_DYLIB header (magic=cffaedfe, cputype=0c000001, filetype=06000000).
+verify_macho_arm64_dylib_header() {
+  local bin="$1" raw=""
+  raw="$(od -An -tx1 -N 20 -- "$bin")"
+  raw="${raw//$'\n'/ }"
+  local -a b=()
+  read -r -a b <<< "$raw"
+  if [[ "${#b[@]}" -lt 20 ]]; then
+    echo "package-qwen4: $bin is too small for a Mach-O dylib (${#b[@]} bytes)" >&2
+    return 1
+  fi
+  if [[ "${b[0]}${b[1]}${b[2]}${b[3]}" != "cffaedfe" ]] ||
+     [[ "${b[4]}${b[5]}${b[6]}${b[7]}" != "0c000001" ]] ||
+     [[ "${b[12]}${b[13]}${b[14]}${b[15]}" != "06000000" ]]; then
+    echo "package-qwen4: $bin is not a Mach-O 64-bit arm64 MH_DYLIB (bytes: ${b[*]})" >&2
+    return 1
+  fi
+  echo "qwen4: Mach-O 64-bit arm64 MH_DYLIB"
+}
+
+verify_macho_arm64_dylib_header "$staged_dylib"
+
+# 2. Normalize LC_ID_DYLIB to @rpath/<lib>.dylib and ensure valid ad-hoc signature (D1).
+current_id="$(otool -D "$staged_dylib" | sed -n '2p' | awk '{print $1}')"
+if [[ "$current_id" != "$expected_id" ]]; then
+  install_name_tool -id "$expected_id" "$staged_dylib"
+  codesign --force --sign - "$staged_dylib"
+fi
+
+# 3. Verify LC_ID_DYLIB, system-only otool -L (no `..`), minos <= 26.2, LC_RPATH, LC_CODE_SIGNATURE.
+actual_id="$(otool -D "$staged_dylib" | sed -n '2p' | awk '{print $1}')"
+if [[ "$actual_id" != "$expected_id" ]] || has_dotdot_segment "$actual_id"; then
+  echo "package-qwen4: LC_ID_DYLIB is '${actual_id:-missing}', expected '$expected_id'" >&2
+  exit 1
+fi
+echo "qwen4: LC_ID_DYLIB $actual_id"
+
+# Skip only line 1 (archive header) and line 2 (LC_ID_DYLIB) of `otool -L` so any self-referencing
+# LC_LOAD_DYLIB on line 3+ fails closed, matching quickpack binary_inspect.zig.
+bad_deps=0
+while IFS= read -r dep_line; do
+  dep="${dep_line%% (*}"
+  dep="$(awk '{$1=$1; print}' <<< "$dep")"
+  [[ -z "$dep" ]] && continue
+  if has_dotdot_segment "$dep"; then
+    echo "package-qwen4: forbidden non-system dylib dependency: $dep" >&2
+    bad_deps=1
+    continue
+  fi
+  case "$dep" in
+    /usr/lib/*|/System/Library/Frameworks/*) ;;
+    *)
+      echo "package-qwen4: forbidden non-system dylib dependency: $dep" >&2
+      bad_deps=1
+      ;;
+  esac
+done < <(otool -L "$staged_dylib" | tail -n +3)
+[[ "$bad_deps" -eq 0 ]] || exit 1
+echo "qwen4: otool -L clean (system libs/frameworks only)"
+
+otool_l_out="$(otool -l "$staged_dylib")"
+minos="$(awk '/cmd LC_BUILD_VERSION/,/ntools/ { if ($1 == "minos") { print $2; exit } }' <<< "$otool_l_out")"
+if [[ -z "$minos" ]] || [[ ! "$minos" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]]; then
+  echo "package-qwen4: invalid or missing LC_BUILD_VERSION minos '${minos:-missing}'" >&2
+  exit 1
+fi
+if ! awk -v got="$minos" -v want="$macos_min" '
+  BEGIN {
+    ng = split(got, g, ".")
+    nw = split(want, w, ".")
+    for (i = 1; i <= 3; i++) {
+      gv = (i <= ng) ? g[i] + 0 : 0
+      wv = (i <= nw) ? w[i] + 0 : 0
+      if (gv < wv) exit 0
+      if (gv > wv) exit 1
+    }
+    exit 0
+  }
+'; then
+  echo "package-qwen4: LC_BUILD_VERSION minos is '$minos', exceeds min_os '$macos_min'" >&2
+  exit 1
+fi
+echo "qwen4: minos $minos (<= $macos_min)"
+
+bad_rpaths=0
+while IFS= read -r rpath_val; do
+  [[ -z "$rpath_val" ]] && continue
+  case "$rpath_val" in
+    @loader_path|@loader_path/*|@executable_path|@executable_path/*) ;;
+    *)
+      echo "package-qwen4: forbidden LC_RPATH entry: $rpath_val" >&2
+      bad_rpaths=1
+      ;;
+  esac
+done < <(awk '/cmd LC_RPATH/,/path / { if ($1 == "path") print $2 }' <<< "$otool_l_out")
+[[ "$bad_rpaths" -eq 0 ]] || exit 1
+
+if ! grep -Fq "cmd LC_CODE_SIGNATURE" <<< "$otool_l_out"; then
+  echo "package-qwen4: missing LC_CODE_SIGNATURE load command" >&2
+  exit 1
+fi
+codesign --verify --strict "$staged_dylib"
+echo "qwen4: LC_CODE_SIGNATURE verified (ad-hoc D1)"
+
+# 4. Pack deterministic flat-root tarball (`qwen4-<ver>-darwin-arm64-metal-apple10.tar.gz`).
+archive="qwen4-${version}-${target}.tar.gz"
+python3 - "$pkg_root" "$stage/$archive" <<'PY'
+import gzip, os, stat, sys, tarfile
+
+pkg_root = sys.argv[1]
+out_path = sys.argv[2]
+
+entries = []
+for dirpath, dirnames, filenames in os.walk(pkg_root):
+    dirnames.sort()
+    filenames.sort()
+    for fname in filenames:
+        full = os.path.join(dirpath, fname)
+        st = os.lstat(full)
+        if not stat.S_ISREG(st.st_mode):
+            print(f"package-qwen4: refusing non-regular staged file: {full}", file=sys.stderr)
+            sys.exit(1)
+        rel = os.path.relpath(full, pkg_root).replace(os.sep, "/")
+        entries.append((rel, full, st))
+
+entries.sort(key=lambda x: x[0])
+
+with open(out_path, "wb") as raw_f:
+    with gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, mtime=0) as gz_f:
+        with tarfile.open(fileobj=gz_f, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+            for rel, full, st in entries:
+                ti = tarfile.TarInfo(name=rel)
+                ti.size = st.st_size
+                ti.mtime = 0
+                ti.uid = 0
+                ti.gid = 0
+                ti.uname = ""
+                ti.gname = ""
+                ti.mode = 0o755 if (st.st_mode & 0o111) else 0o644
+                with open(full, "rb") as src:
+                    tf.addfile(ti, src)
+PY
+
+# 5. Extract and verify exact file list + byte-exact round-trip (zero missing, zero extra, zero symlinks).
+extracted="$stage/extracted"
+mkdir -p "$extracted"
+tar -xzf "$stage/$archive" -C "$extracted"
+python3 - "$pkg_root" "$extracted" LICENSE LICENSE-MIT NOTICE THIRD-PARTY-ATTN-NOTICE.txt THIRD-PARTY-MLX.txt THIRD-PARTY-TURBONAX-NOTICE.txt quickpack.yaml "$lib_rel" <<'PY'
+import filecmp, os, stat, sys
+
+pkg_root, extracted = sys.argv[1], sys.argv[2]
+expected = sorted(sys.argv[3:])
+found = []
+for dirpath, dirnames, filenames in os.walk(extracted):
+    dirnames.sort()
+    filenames.sort()
+    for dname in dirnames:
+        dfull = os.path.join(dirpath, dname)
+        if os.path.islink(dfull):
+            print(f"package-qwen4: refusing symlink directory in extracted archive: {dfull}", file=sys.stderr)
+            sys.exit(1)
+    for fname in filenames:
+        full = os.path.join(dirpath, fname)
+        st = os.lstat(full)
+        if not stat.S_ISREG(st.st_mode):
+            print(f"package-qwen4: refusing non-regular entry in extracted archive: {full}", file=sys.stderr)
+            sys.exit(1)
+        rel = os.path.relpath(full, extracted).replace(os.sep, "/")
+        found.append(rel)
+found.sort()
+if found != expected:
+    print(f"package-qwen4: extracted file list mismatch: got {found}, expected {expected}", file=sys.stderr)
+    sys.exit(1)
+for rel in expected:
+    if not filecmp.cmp(os.path.join(pkg_root, rel), os.path.join(extracted, rel), shallow=False):
+        print(f"package-qwen4: extracted file differs from staged copy: {rel}", file=sys.stderr)
+        sys.exit(1)
+PY
+
+# 6. Zero-Zig, zero-Xcode, zero-Python standalone C dlopen + qs_engine_plugin_init_v2 smoke test.
+cat > "$stage/dlopen_smoke.c" <<'EOF'
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef int (*init_v2_fn)(void*, uint32_t, uint32_t*);
+
+int main(int argc, char** argv) {
+    if (argc != 4) {
+        fprintf(stderr, "usage: dlopen_smoke <dylib> <expected_engine_abi> <expected_struct_size>\n");
+        return 2;
+    }
+    const char* dylib_path = argv[1];
+    unsigned long want_abi = strtoul(argv[2], NULL, 10);
+    unsigned long want_size = strtoul(argv[3], NULL, 10);
+
+    void* handle = dlopen(dylib_path, RTLD_NOW | RTLD_LOCAL);
+    if (!handle) {
+        fprintf(stderr, "package-qwen4: dlopen(%s) failed: %s\n", dylib_path, dlerror());
+        return 1;
+    }
+    init_v2_fn init_fn = (init_v2_fn)dlsym(handle, "qs_engine_plugin_init_v2");
+    if (!init_fn) {
+        fprintf(stderr, "package-qwen4: missing qs_engine_plugin_init_v2: %s\n", dlerror());
+        dlclose(handle);
+        return 1;
+    }
+
+    uint8_t small_buf[8];
+    uint32_t written = 0;
+    memset(small_buf, 0, sizeof(small_buf));
+    if (init_fn(small_buf, (uint32_t)sizeof(small_buf), &written) == 0) {
+        fprintf(stderr, "package-qwen4: qs_engine_plugin_init_v2 unexpectedly accepted 8-byte buffer\n");
+        dlclose(handle);
+        return 1;
+    }
+
+    uint8_t eng_buf[4096];
+    memset(eng_buf, 0, sizeof(eng_buf));
+    written = 0;
+    int rc = init_fn(eng_buf, (uint32_t)sizeof(eng_buf), &written);
+    if (rc != 0) {
+        fprintf(stderr, "package-qwen4: qs_engine_plugin_init_v2 failed with rc=%d\n", rc);
+        dlclose(handle);
+        return 1;
+    }
+    if (written != (uint32_t)want_size || written < 8u || written > (uint32_t)sizeof(eng_buf)) {
+        fprintf(stderr, "package-qwen4: Engine written=%u != compiled sizeof(Engine)=%lu\n", written, want_size);
+        dlclose(handle);
+        return 1;
+    }
+    uint32_t size_val = 0;
+    uint32_t ver_val = 0;
+    memcpy(&size_val, eng_buf, sizeof(size_val));
+    memcpy(&ver_val, eng_buf + 4, sizeof(ver_val));
+    if (size_val != written) {
+        fprintf(stderr, "package-qwen4: Engine.size=%u != written=%u\n", size_val, written);
+        dlclose(handle);
+        return 1;
+    }
+    if (ver_val != (uint32_t)want_abi) {
+        fprintf(stderr, "package-qwen4: Engine.version=%u, expected %lu\n", ver_val, want_abi);
+        dlclose(handle);
+        return 1;
+    }
+    printf("qwen4: zero-Zig/zero-Xcode dlopen smoke PASS (engine_abi=%u, table_bytes=%u)\n", ver_val, written);
+    dlclose(handle);
+    return 0;
+}
+EOF
+
+/usr/bin/cc -O2 -target arm64-apple-macos15.0 -o "$stage/dlopen_smoke" "$stage/dlopen_smoke.c"
+empty_home="$stage/empty-home"
+mkdir -p "$empty_home"
+env -i \
+  PATH=/usr/bin:/bin \
+  HOME="$empty_home" \
+  DEVELOPER_DIR=/nonexistent \
+  "$stage/dlopen_smoke" "$extracted/$lib_rel" "$engine_abi" "$engine_struct_size"
+
+# 7. Emit canonical .meta.json build receipt and .sha256 checksum sidecar.
+python3 - \
+  "$stage/$archive" \
+  "$extracted/$lib_rel" \
+  "$aot_identity_json" \
+  "$stage/${archive}.meta.json" \
+  "$archive" \
+  "$lib_rel" \
+  "$macos_min" \
+  "$engine_abi" \
+  "$model_abi" \
+  "$zig_ver" \
+  "$triple" <<'PY'
+import hashlib, json, sys
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+(
+    archive_path,
+    dylib_path,
+    aot_id_path,
+    meta_path,
+    archive_name,
+    lib_rel,
+    min_os,
+    engine_abi,
+    model_abi,
+    zig_ver,
+    triple,
+) = sys.argv[1:12]
+
+archive_sha = sha256_file(archive_path)
+dylib_sha = sha256_file(dylib_path)
+aot_id = json.loads(open(aot_id_path, "r", encoding="utf-8").read())
+
+toolchain = {
+    "zig": zig_ver,
+    "target": triple,
+    "aot_unit_count": int(aot_id["unit_count"]),
+    "aot_archives": aot_id["archives"],
+}
+for k in (
+    "admitted_version",
+    "compiler_version",
+    "sdk_version",
+    "sdk_build_version",
+    "metal_bin_sha256",
+    "metallib_bin_sha256",
+):
+    if k in aot_id and aot_id[k]:
+        toolchain[k] = aot_id[k]
+
+meta = {
+    "name": archive_name,
+    "sha256": archive_sha,
+    "os": "macos",
+    "arch": "arm64",
+    "min_os": min_os,
+    "backend": "metal",
+    "gpu_families": ["apple10"],
+    "min_metal": "4.0",
+    "required_features": ["metal4", "nax_bf16", "nax_int8"],
+    "abi": {
+        "engine_abi": int(engine_abi),
+        "model_abi": int(model_abi),
+    },
+    "binaries": [
+        {
+            "path": lib_rel,
+            "sha256": dylib_sha,
+        }
+    ],
+    "toolchain": toolchain,
+}
+
+with open(meta_path, "w", encoding="utf-8") as f:
+    json.dump(meta, f, indent=2)
+    f.write("\n")
+PY
+
+(
+  cd "$stage"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$archive" > "${archive}.sha256"
+  else
+    shasum -a 256 "$archive" > "${archive}.sha256"
+  fi
+)
+
+mv "$stage/$archive" "$out_dir/$archive"
+mv "$stage/${archive}.sha256" "$out_dir/${archive}.sha256"
+mv "$stage/${archive}.meta.json" "$out_dir/${archive}.meta.json"
+echo "qwen4: wrote $out_dir/$archive (+ .sha256, .meta.json)"

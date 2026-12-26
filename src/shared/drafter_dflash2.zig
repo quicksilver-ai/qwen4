@@ -24,6 +24,7 @@ const qwen4_model = @import("qwen4_model");
 const config = @import("../config.zig");
 const route = @import("../route.zig");
 const ckpt = @import("checkpoint_loader.zig");
+const mw = @import("metal_weights.zig");
 const pack_fs = @import("pack_fs.zig");
 const model_weights = @import("model_weights.zig");
 const linear_dispatch = @import("linear_dispatch.zig");
@@ -284,6 +285,16 @@ pub const DFlash2Config = struct {
         {
             return error.InvalidDFlash2Config;
         }
+        // Far above every published drafter, and low enough that products of two sizes stay in range.
+        if (cfg.num_hidden_layers > 128 or cfg.block_size > 1024 or cfg.sliding_window > 1 << 20 or
+            cfg.selector_rank > 1 << 16 or cfg.conv_kernel_size > 64)
+        {
+            return error.InvalidDFlash2Config;
+        }
+        for ([_]f32{ cfg.rms_norm_eps, cfg.rope_theta, cfg.output_multiplier }) |v| {
+            if (!std.math.isFinite(v) or v <= 0.0) return error.InvalidDFlash2Config;
+        }
+        if (!std.math.isFinite(cfg.logit_softcap) or cfg.logit_softcap < 0.0) return error.InvalidDFlash2Config;
         return cfg;
     }
 };
@@ -386,28 +397,39 @@ fn loadBf16TensorEither(
     return loadBf16Tensor(sink, idx, key, count_out, bytes_out);
 }
 
+/// Finds the names under which `idx` holds a dynamic convolution of a layer. Packs use one of two
+/// spellings for each tensor. The names point into `bufs`.
+fn dynConvNames(idx: *const ckpt.CheckpointIndex, bufs: *[2][256]u8, layer_idx: usize, conv_name: []const u8) DFlash2Error!struct {
+    base_kernel: []const u8,
+    /// Ends in `.weight`.
+    kernel_projection: []const u8,
+} {
+    const pick = struct {
+        fn run(ix: *const ckpt.CheckpointIndex, buf: *[256]u8, li: usize, conv: []const u8, names: [2][]const u8) DFlash2Error![]const u8 {
+            const first = std.fmt.bufPrint(buf, "layers.{d}.{s}.{s}", .{ li, conv, names[0] }) catch return error.MissingRequiredWeight;
+            if (ix.get(first) != null) return first;
+            return std.fmt.bufPrint(buf, "layers.{d}.{s}.{s}", .{ li, conv, names[1] }) catch return error.MissingRequiredWeight;
+        }
+    }.run;
+    return .{
+        .base_kernel = try pick(idx, &bufs[0], layer_idx, conv_name, .{ "base_kernel", "weight" }),
+        .kernel_projection = try pick(idx, &bufs[1], layer_idx, conv_name, .{ "kernel_projection.weight", "gate_proj.weight" }),
+    };
+}
+
 fn loadDynConv(
     sink: *model_weights.WeightSink,
     idx: *const ckpt.CheckpointIndex,
     layer_idx: usize,
-    comptime conv_name: []const u8,
+    conv_name: []const u8,
     active_route: route.ActiveRoute,
     count_out: *u32,
     bytes_out: *u64,
 ) DFlash2Error!DynConvWeights {
-    var kb: [256]u8 = undefined;
-    var ab: [256]u8 = undefined;
-    const base_k = std.fmt.bufPrint(&kb, "layers.{d}." ++ conv_name ++ ".base_kernel", .{layer_idx}) catch return error.MissingRequiredWeight;
-    const alt_k = std.fmt.bufPrint(&ab, "layers.{d}." ++ conv_name ++ ".weight", .{layer_idx}) catch return error.MissingRequiredWeight;
-    const base = try loadBf16TensorEither(sink, idx, base_k, alt_k, count_out, bytes_out);
-
-    const proj_k = std.fmt.bufPrint(&kb, "layers.{d}." ++ conv_name ++ ".kernel_projection", .{layer_idx}) catch return error.MissingRequiredWeight;
-    var probe_buf: [280]u8 = undefined;
-    const probe_w = std.fmt.bufPrint(&probe_buf, "{s}.weight", .{proj_k}) catch return error.MissingRequiredWeight;
-    const proj_base = if (idx.get(probe_w) != null)
-        proj_k
-    else
-        std.fmt.bufPrint(&ab, "layers.{d}." ++ conv_name ++ ".gate_proj", .{layer_idx}) catch return error.MissingRequiredWeight;
+    var bufs: [2][256]u8 = undefined;
+    const names = try dynConvNames(idx, &bufs, layer_idx, conv_name);
+    const base = try loadBf16Tensor(sink, idx, names.base_kernel, count_out, bytes_out);
+    const proj_base = names.kernel_projection[0 .. names.kernel_projection.len - ".weight".len];
     const proj = try model_weights.loadLinearTensor(sink, idx, proj_base, active_route, count_out, bytes_out);
     return .{ .base_kernel = base, .kernel_projection = proj };
 }
@@ -466,6 +488,8 @@ pub fn loadWeightsWithSink(
                 const v_lin = try model_weights.loadLinearTensor(sink, idx, v_base, active_route, &loaded_tensors, &resident_bytes);
                 break :blk_kv (try model_weights.joinLinearPair(sink, k_lin, v_lin, &resident_bytes)) orelse return error.InvalidDimensions;
             }
+        else if (try model_weights.tryLoadJoinedLinearGroup(2, sink, idx, .{ k_base, v_base }, null, .{}, &loaded_tensors, &resident_bytes)) |grp|
+            grp.joined
         else blk_kv2: {
             const k_lin = try model_weights.loadLinearTensor(sink, idx, k_base, active_route, &loaded_tensors, &resident_bytes);
             const v_lin = try model_weights.loadLinearTensor(sink, idx, v_base, active_route, &loaded_tensors, &resident_bytes);
@@ -479,6 +503,8 @@ pub fn loadWeightsWithSink(
                 const q_lin = try model_weights.loadLinearTensor(sink, idx, q_base, active_route, &loaded_tensors, &resident_bytes);
                 break :blk_qkv (try model_weights.joinLinearPair(sink, q_lin, kv_proj, &resident_bytes)) orelse return error.InvalidDimensions;
             }
+        else if (try model_weights.tryLoadJoinedLinearGroup(3, sink, idx, .{ q_base, k_base, v_base }, null, .{}, &loaded_tensors, &resident_bytes)) |grp|
+            grp.joined
         else blk_qkv2: {
             const q_lin = try model_weights.loadLinearTensor(sink, idx, q_base, active_route, &loaded_tensors, &resident_bytes);
             break :blk_qkv2 (try model_weights.joinLinearPair(sink, q_lin, kv_proj, &resident_bytes)) orelse return error.InvalidDimensions;
@@ -518,6 +544,8 @@ pub fn loadWeightsWithSink(
                 const up_lin = try model_weights.loadLinearTensor(sink, idx, up_base, active_route, &loaded_tensors, &resident_bytes);
                 break :blk_gu (try model_weights.joinLinearPair(sink, gate_lin, up_lin, &resident_bytes)) orelse return error.InvalidDimensions;
             }
+        else if (try model_weights.tryLoadJoinedLinearGroup(2, sink, idx, .{ gate_base, up_base }, null, .{}, &loaded_tensors, &resident_bytes)) |grp|
+            grp.joined
         else blk_gu2: {
             const gate_lin = try model_weights.loadLinearTensor(sink, idx, gate_base, active_route, &loaded_tensors, &resident_bytes);
             const up_lin = try model_weights.loadLinearTensor(sink, idx, up_base, active_route, &loaded_tensors, &resident_bytes);
@@ -635,6 +663,65 @@ pub fn validateGeometry(cfg: DFlash2Config, refusal_out: ?*model_weights.Refusal
     }
 }
 
+/// Refuses `name` if its header shape is not `dims`. An absent tensor is left to the loader, which
+/// knows the alternative names. The columns of an affine weight are packed, so only its rows count.
+fn requireShape(idx: *const ckpt.CheckpointIndex, name: []const u8, dims: []const u64, refusal_out: ?*model_weights.Refusal) DFlash2Error!void {
+    const entry = (idx.get(name) orelse return).entry;
+    const got = entry.shape[0..entry.ndim];
+    if (std.mem.eql(u64, got, dims)) return;
+    if (dims.len == 2 and got.len == 2 and got[0] == dims[0] and std.mem.endsWith(u8, name, ".weight")) {
+        var buf: [256]u8 = undefined;
+        const biases = std.fmt.bufPrint(&buf, "{s}.biases", .{name[0 .. name.len - ".weight".len]}) catch return error.MissingRequiredWeight;
+        if (idx.get(biases) != null) return;
+    }
+    model_weights.Refusal.setOpt(refusal_out, "dflash2 tensor '{s}' has shape {any}, but config.json needs {any}", .{ name, got, dims });
+    return error.UnsupportedDFlash2Geometry;
+}
+
+/// Compares the tensor headers with `cfg`, because the kernels take their sizes from `cfg`.
+fn validateTensorShapes(idx: *const ckpt.CheckpointIndex, cfg: DFlash2Config, refusal_out: ?*model_weights.Refusal) DFlash2Error!void {
+    const h: u64 = cfg.hidden_size;
+    const hd: u64 = cfg.head_dim;
+    const q = cfg.num_attention_heads * hd;
+    const kv = cfg.num_key_value_heads * hd;
+    const inter: u64 = cfg.intermediate_size;
+
+    try requireShape(idx, "fc.weight", &.{ h, h * cfg.num_target_layers }, refusal_out);
+    try requireShape(idx, "hidden_norm.weight", &.{h}, refusal_out);
+    try requireShape(idx, "norm.weight", &.{h}, refusal_out);
+    for (0..cfg.num_hidden_layers) |li| {
+        const tensors = [_]struct { []const u8, []const u64 }{
+            .{ "input_layernorm.weight", &.{h} },
+            .{ "post_attention_layernorm.weight", &.{h} },
+            .{ "self_attn.q_proj.weight", &.{ q, h } },
+            .{ "self_attn.k_proj.weight", &.{ kv, h } },
+            .{ "self_attn.v_proj.weight", &.{ kv, h } },
+            .{ "self_attn.o_proj.weight", &.{ h, q } },
+            .{ "self_attn.q_norm.weight", &.{hd} },
+            .{ "self_attn.k_norm.weight", &.{hd} },
+            .{ "mlp.gate_proj.weight", &.{ inter, h } },
+            .{ "mlp.up_proj.weight", &.{ inter, h } },
+            .{ "mlp.down_proj.weight", &.{ h, inter } },
+        };
+        var buf: [128]u8 = undefined;
+        for (tensors) |t| {
+            const name = std.fmt.bufPrint(&buf, "layers.{d}.{s}", .{ li, t[0] }) catch return error.MissingRequiredWeight;
+            try requireShape(idx, name, t[1], refusal_out);
+        }
+        if (cfg.conv_kernel_size == 0) continue;
+        const groups: u64 = if (cfg.conv_group_size > 0) h / cfg.conv_group_size else 0;
+        for ([_][]const u8{ "attention_conv", "mlp_conv" }) |conv| {
+            var bufs: [2][256]u8 = undefined;
+            const names = try dynConvNames(idx, &bufs, li, conv);
+            try requireShape(idx, names.base_kernel, &.{ 2, cfg.conv_kernel_size, h }, refusal_out);
+            try requireShape(idx, names.kernel_projection, &.{ 2 * @as(u64, cfg.conv_kernel_size) * groups, h }, refusal_out);
+        }
+    }
+    if (cfg.selector_rank > 0) {
+        try requireShape(idx, "candidate_selector.hidden_projection.weight", &.{ cfg.selector_rank, h }, refusal_out);
+    }
+}
+
 pub fn openDrafterPack(allocator: Allocator, dir_path: []const u8, refusal_out: ?*model_weights.Refusal) DFlash2Error!pack_fs.ModelPack {
     return pack_fs.ModelPack.open(allocator, dir_path) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -700,6 +787,7 @@ pub fn planWeightsMeta(
     refusal_out: ?*model_weights.Refusal,
 ) DFlash2Error!DFlash2OpenPlan {
     try validateGeometry(cfg, refusal_out);
+    try validateTensorShapes(idx, cfg, refusal_out);
     const q4_buf = try allocator.alloc(model_weights.PendingMtpQ4Job, q4JobCapacity(cfg));
     defer allocator.free(q4_buf);
     var q4_len: u32 = 0;
@@ -809,6 +897,8 @@ fn executePendingQ4Jobs(
     jobs: []const model_weights.PendingMtpQ4Job,
 ) DFlash2Error!void {
     if (jobs.len == 0) return;
+    var shard_cache = try mw.ShardFileCache.init(idx.allocator, idx);
+    defer shard_cache.deinit();
 
     for (jobs) |job| {
         const total_rows: usize = @intCast(job.rows);
@@ -825,9 +915,6 @@ fn executePendingQ4Jobs(
         const max_stage_bytes: usize = @max(scratch.capacity() / 2, row_bytes);
         const chunk_rows: usize = @min(total_rows, @max(max_stage_bytes / row_bytes, 1));
 
-        var shard = try idx.openShard(job.shard_index);
-        defer shard.close();
-
         var row_off: usize = 0;
         while (row_off < total_rows) {
             const this_rows = @min(chunk_rows, total_rows - row_off);
@@ -836,7 +923,7 @@ fn executePendingQ4Jobs(
             const stage_bf16 = try scratch.allocTensor(&.{ this_i32, job.k_dim }, .bfloat16);
             const dst_bytes = stage_bf16.hostSlice(u8) orelse return error.HostSliceUnavailable;
             const read_len = this_rows * row_bytes;
-            shard.readAt(job.file_offset + @as(u64, row_off) * @as(u64, row_bytes), dst_bytes[0..read_len]) catch return error.ShardReadFailed;
+            try shard_cache.readExactAt(job.shard_index, job.file_offset + @as(u64, row_off) * @as(u64, row_bytes), dst_bytes[0..read_len]);
 
             const wq_adv = try job.dst_w_q.advanceBytes(row_off * wq_row_b);
             var dst_wq_sl = try qs.Tensor.initContiguous(wq_adv.mtlBuf(), wq_adv.byteOffset(), wq_adv.hostPtr(), &.{ this_i32, kp }, .uint32);
@@ -901,7 +988,9 @@ pub fn loadFromDirWithPlan(
         pq: ?model_weights.PendingMtpQ4Sink,
 
         fn run(self: @This(), a: *qs.Arena) !DFlash2Weights {
-            var sink = model_weights.WeightSink.forLoad(a, null);
+            var shard_cache = try mw.ShardFileCache.init(self.allocator, self.idx);
+            defer shard_cache.deinit();
+            var sink = model_weights.WeightSink.forLoadWithShards(a, &shard_cache, null);
             return loadWeightsWithSink(self.allocator, &sink, self.idx, self.cfg, self.active_route, self.pq);
         }
     };

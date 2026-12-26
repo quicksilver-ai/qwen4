@@ -50,6 +50,30 @@ struct GpuPrefaultPagesStore {
 #endif
 };
 
+struct GpuWriteTouchPagesLoader {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_u32 apply(QS_CONST_REF(CtxT) ctx) {
+        (void)ctx;
+        return 0u;
+    }
+};
+
+struct GpuWriteTouchPagesStore {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_u32 apply(qs_u32 v, QS_CONST_REF(CtxT) ctx) {
+        ctx.qs__op_dst_u32[ctx.col_idx] = v;
+        return v;
+    }
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void writePageZero(QS_CONST_REF(Bindings) b, size_t page_idx) {
+        device uint* dst = reinterpret_cast<device uint*>(b.qs__op_dst_u32);
+        dst[page_idx * size_t(4096u)] = 0u;
+    }
+#endif
+};
+
 } // namespace qs_hooks
 
 namespace qs_cores {
@@ -73,6 +97,34 @@ struct GpuPrefaultPagesCore {
         const uint x = metal::simd_xor(v);
         if (lane == 0u) {
             Store::storeSink(b, size_t(QS_BLOCK_IDX_X()) * 8u + size_t(warp), x);
+        }
+#else
+        (void)b;
+        (void)p;
+#endif
+    }
+};
+
+/// Writes one zero `uint32` word per 16 KiB Apple Silicon page (`dst_u32[page_idx * 4096] = 0`)
+/// to fault demand-zero physical pages for `scratch_arena` and unread KV/QSA/DFlash2 tails with
+/// 4,096x less write traffic than a full-buffer `fillU32` (`qwen4#72`).
+/// Grid: `(ceil(num_pages / 256), 1, 1)`, TG: `(256, 1, 1)`.
+struct GpuWriteTouchPagesCore {
+    template <typename Binding, typename Bindings, typename Params>
+    static QS_DEVICE QS_FORCEINLINE void run(
+        QS_CONST_REF(Bindings) b,
+        QS_PARAM_REF(Params) p
+        QS_METAL_MIN_ATTRS
+    ) {
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+        typedef typename Binding::store_t Store;
+
+        const uint lane = QS_HW_LANE_ID();
+        const uint warp = QS_HW_WARP_ID();
+        const uint tid = warp * 32u + lane;
+        const size_t page_idx = size_t(QS_BLOCK_IDX_X()) * 256u + size_t(tid);
+        if (page_idx < size_t(p.qs__op_num_pages)) {
+            Store::writePageZero(b, page_idx);
         }
 #else
         (void)b;

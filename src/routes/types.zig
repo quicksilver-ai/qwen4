@@ -43,6 +43,8 @@ pub const RouteManifestSummary = struct {
     slot_budget: kv_cache.SlotBudget,
 };
 
+pub const MAX_GDN_LAYERS: u32 = 128;
+
 pub const ValidationError = error{
     RoutePackMismatch,
     UnsupportedQuantBits,
@@ -50,13 +52,18 @@ pub const ValidationError = error{
     UnsupportedBlockSize,
     UnsupportedHadamard,
     InvalidLayerGeometry,
+    TooManyGdnLayers,
     MemoryBudgetExceeded,
 };
 
 /// Validates that a single active slot's KV + GDN + QSA budget fits inside `memory_budget_bytes`
-/// (0 means unlimited / caller-managed).
+/// (0 means unlimited / caller-managed) and that the model's GDN layer count fits within the
+/// fixed per-layer ping-pong tracking bound (`MAX_GDN_LAYERS`).
 pub fn checkMemoryBudget(cfg: config.Config, context_window: u32, memory_budget_bytes: u64) ValidationError!kv_cache.SlotBudget {
     const budget = kv_cache.estimateSlotBudget(cfg, context_window);
+    if (budget.gdn_layers > MAX_GDN_LAYERS) {
+        return error.TooManyGdnLayers;
+    }
     if (memory_budget_bytes != 0 and budget.totalBytes() > memory_budget_bytes) {
         return error.MemoryBudgetExceeded;
     }

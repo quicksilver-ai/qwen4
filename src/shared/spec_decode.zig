@@ -113,6 +113,18 @@ pub const VerifyCaptureState = struct {
     gdn_pg: []qs.Tensor = &.{},
     gdn_conv_in: []qs.Tensor = &.{},
 
+    /// Per-GDN-layer oQ4e linear-verify projection captures (`routes/oq4e` only):
+    ///   `oq4e_gdn_qkv`: `[MAX_VERIFY_TOKENS, 8192] bf16`
+    ///   `oq4e_gdn_z`:   `[MAX_VERIFY_TOKENS, 4096] bf16`
+    ///   `oq4e_gdn_b`:   `[MAX_VERIFY_TOKENS, 32] bf16`
+    ///   `oq4e_gdn_a`:   `[MAX_VERIFY_TOKENS, 32] bf16`
+    /// Replayed on partial accept (`1 <= k_commit < active_len`) through `encodeOq4eDecodeStep`
+    /// reading live F32 state + conv state and writing separate alt buffers (never aliasing).
+    oq4e_gdn_qkv: []qs.Tensor = &.{},
+    oq4e_gdn_z: []qs.Tensor = &.{},
+    oq4e_gdn_b: []qs.Tensor = &.{},
+    oq4e_gdn_a: []qs.Tensor = &.{},
+
     /// Per-Full-Attention-layer candidate KV & raw QSA indexer K:
     ///   `cand_k`: `[1, hkv, MAX_VERIFY_TOKENS, head_dim] bf16`
     ///   `cand_v`: `[1, hkv, MAX_VERIFY_TOKENS, head_dim] bf16`
@@ -143,6 +155,10 @@ pub const VerifyCaptureState = struct {
         if (self.gdn_pv.len > 0) allocator.free(self.gdn_pv);
         if (self.gdn_pg.len > 0) allocator.free(self.gdn_pg);
         if (self.gdn_conv_in.len > 0) allocator.free(self.gdn_conv_in);
+        if (self.oq4e_gdn_qkv.len > 0) allocator.free(self.oq4e_gdn_qkv);
+        if (self.oq4e_gdn_z.len > 0) allocator.free(self.oq4e_gdn_z);
+        if (self.oq4e_gdn_b.len > 0) allocator.free(self.oq4e_gdn_b);
+        if (self.oq4e_gdn_a.len > 0) allocator.free(self.oq4e_gdn_a);
         if (self.attn_cand_k.len > 0) allocator.free(self.attn_cand_k);
         if (self.attn_cand_v.len > 0) allocator.free(self.attn_cand_v);
         if (self.attn_cand_kraw.len > 0) allocator.free(self.attn_cand_kraw);
@@ -150,6 +166,10 @@ pub const VerifyCaptureState = struct {
         self.gdn_pv = &.{};
         self.gdn_pg = &.{};
         self.gdn_conv_in = &.{};
+        self.oq4e_gdn_qkv = &.{};
+        self.oq4e_gdn_z = &.{};
+        self.oq4e_gdn_b = &.{};
+        self.oq4e_gdn_a = &.{};
         self.attn_cand_k = &.{};
         self.attn_cand_v = &.{};
         self.attn_cand_kraw = &.{};
@@ -167,6 +187,25 @@ pub const VerifyCaptureState = struct {
         self.gdn_full_accept_valid = false;
         self.gdn_replay_valid = false;
         self.dflash2_captured_rows = 0;
+    }
+};
+
+/// Value snapshot of all scalar cursor fields on `MtpSlotState`.
+/// Encode paths (`encodeObserveTrunk`, `encodeMtpCommit`) take `*const MtpSlotState`
+/// and return an updated `MtpCursorState` so live MTP cursors are NEVER mutated before
+/// `commitAndWait()` succeeds (#67 item 3).
+pub const MtpCursorState = struct {
+    qsa_nb_cached: u32 = 0,
+    qsa_tail_len: u32 = 0,
+    head_pos_base: i32 = -1,
+    head_seq_offset: u32 = 0,
+    last_pos: u32 = 0,
+    has_last_stream: bool = false,
+    draft_pos0: u32 = 0,
+    draft_k0_valid: bool = false,
+
+    pub fn reset(self: *MtpCursorState) void {
+        self.* = .{};
     }
 };
 
@@ -200,15 +239,32 @@ pub const MtpSlotState = struct {
     draft_pos0: u32 = 0,
     draft_k0_valid: bool = false,
 
+    pub fn cursorState(self: *const MtpSlotState) MtpCursorState {
+        return .{
+            .qsa_nb_cached = self.qsa_nb_cached,
+            .qsa_tail_len = self.qsa_tail_len,
+            .head_pos_base = self.head_pos_base,
+            .head_seq_offset = self.head_seq_offset,
+            .last_pos = self.last_pos,
+            .has_last_stream = self.has_last_stream,
+            .draft_pos0 = self.draft_pos0,
+            .draft_k0_valid = self.draft_k0_valid,
+        };
+    }
+
+    pub fn applyCursorState(self: *MtpSlotState, next: MtpCursorState) void {
+        self.qsa_nb_cached = next.qsa_nb_cached;
+        self.qsa_tail_len = next.qsa_tail_len;
+        self.head_pos_base = next.head_pos_base;
+        self.head_seq_offset = next.head_seq_offset;
+        self.last_pos = next.last_pos;
+        self.has_last_stream = next.has_last_stream;
+        self.draft_pos0 = next.draft_pos0;
+        self.draft_k0_valid = next.draft_k0_valid;
+    }
+
     pub fn reset(self: *MtpSlotState) void {
-        self.qsa_nb_cached = 0;
-        self.qsa_tail_len = 0;
-        self.head_pos_base = -1;
-        self.head_seq_offset = 0;
-        self.last_pos = 0;
-        self.has_last_stream = false;
-        self.draft_pos0 = 0;
-        self.draft_k0_valid = false;
+        self.applyCursorState(.{});
     }
 };
 

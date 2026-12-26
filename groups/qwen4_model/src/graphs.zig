@@ -2086,6 +2086,110 @@ pub const graph_qwen4_gpu_prefault_pages_u32: tree.Graph = .{
     },
 };
 
+pub const node_gpu_write_touch_pages_loader: tree.KernelNode = tree.KernelNode.init(
+    "gpu_write_touch_pages_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{},
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "GpuWriteTouchPagesLoader",
+        .cpp_header = "qwen4_model/gpu_prefault_pages.qkh.hpp",
+    },
+    makeRefFn("gpu_write_touch_pages_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_gpu_write_touch_pages_store: tree.KernelNode = tree.KernelNode.init(
+    "gpu_write_touch_pages_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "dst_u32", .spec = .{ .buffer_wo = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "GpuWriteTouchPagesStore",
+        .cpp_header = "qwen4_model/gpu_prefault_pages.qkh.hpp",
+    },
+    makeRefFn("gpu_write_touch_pages_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const graph_qwen4_gpu_write_touch_pages_u32: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_gpu_write_touch_pages_u32",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &GPU_PREFAULT_PAGES_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "GpuWriteTouchPagesCore",
+                .cpp_header = "qwen4_model/gpu_prefault_pages.qkh.hpp",
+            },
+            CONSTRAINTS_8,
+            0,
+            makeRefFn("gpu_write_touch_pages_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_gpu_write_touch_pages_loader, .store = &node_gpu_write_touch_pages_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_U32, .out = VT_U32 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
 // ── 10. Load-Time BF16 -> Affine Q4-G64 Quantizer (`QuantBf16ToQ4G64Core`) ──
 
 pub const node_quant_bf16_to_q4_g64_loader: tree.KernelNode = tree.KernelNode.init(
@@ -3679,6 +3783,129 @@ pub const graph_qwen4_rope_inv_freq_f32: tree.Graph = .{
     },
 };
 
+// ── 17. Tree-Aware Dense GQA SDPA (`DenseSdpaTreeD256Core`, D=256, 1 graph) ──
+
+pub const node_dense_sdpa_tree_loader: tree.KernelNode = tree.KernelNode.init(
+    "dense_sdpa_tree_loader",
+    .{
+        .role = .source_loader,
+        .in_arity = 0,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "q", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "k_hist", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "v_hist", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "k_cand", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "v_cand", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+            .{ .name = "anc_masks", .spec = .{ .buffer_ro = .{ .value_type = VT_U32, .addr_space = .device_global, .index_domain = .indexed_list } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "DenseSdpaTreeLoader",
+        .cpp_header = "qwen4_model/dense_sdpa_tree.qkh.hpp",
+    },
+    makeRefFn("dense_sdpa_tree_loader"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+pub const node_dense_sdpa_tree_store: tree.KernelNode = tree.KernelNode.init(
+    "dense_sdpa_tree_store",
+    .{
+        .role = .hook_epilogue,
+        .in_arity = 1,
+        .out_arity = 1,
+        .granularity = .row_segment,
+        .supported_tiles = &TILE_1D,
+        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+        .width_ratio = RATIO_1_1,
+        .output_transform = .none,
+        .operands = &.{
+            .{ .name = "out", .spec = .{ .buffer_wo = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
+        },
+        .needs_context = CTX_COL_ONLY,
+        .load_schedule = .default,
+        .block_m = 1,
+        .block_k = 1,
+        .cpp_symbol = "DenseSdpaTreeStore",
+        .cpp_header = "qwen4_model/dense_sdpa_tree.qkh.hpp",
+    },
+    makeRefFn("dense_sdpa_tree_store"),
+    METAL_ONLY_BACKEND,
+    null,
+    null,
+);
+
+const DENSE_SDPA_TREE_D256_ROOT_OPERANDS = [_]c.OperandDecl{
+    .{ .name = "hq", .spec = .scalar_u32, .required = true },
+    .{ .name = "hkv", .spec = .scalar_u32, .required = true },
+    .{ .name = "sq_len", .spec = .scalar_u32, .required = true },
+    .{ .name = "kv_pos", .spec = .scalar_u32, .required = true },
+    .{ .name = "hist_kv_cap", .spec = .scalar_u32, .required = true },
+    .{ .name = "cand_kv_cap", .spec = .scalar_u32, .required = true },
+    .{ .name = "scale_bits", .spec = .scalar_u32, .required = true },
+};
+
+pub const graph_qwen4_dense_sdpa_tree_d256_bf16: tree.Graph = .{
+    .single = .{
+        .map = tree.MapCore.initMinimalMetal(
+            "qwen4_dense_sdpa_tree_d256_bf16",
+            .{
+                .role = .core_map,
+                .in_arity = 1,
+                .out_arity = 1,
+                .granularity = .row_segment,
+                .supported_tiles = &TILE_1D,
+                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                .width_ratio = RATIO_1_1,
+                .output_transform = .none,
+                .operands = &DENSE_SDPA_TREE_D256_ROOT_OPERANDS,
+                .needs_context = c.ContextMask.empty,
+                .load_schedule = .default,
+                .block_m = 1,
+                .block_k = 1,
+                .cpp_symbol = "DenseSdpaTreeD256Core",
+                .cpp_header = "qwen4_model/dense_sdpa_tree.qkh.hpp",
+            },
+            CONSTRAINTS_8,
+            4352, // outputs[32*32] (4096 B) + max_scores[32] (128 B) + sum_exp_scores[32] (128 B)
+            makeRefFn("dense_sdpa_tree_d256_core"),
+            METAL_ONLY_BACKEND,
+            .{ .in = &node_dense_sdpa_tree_loader, .store = &node_dense_sdpa_tree_store },
+            .{
+                .in = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+                .store = .{
+                    .accepted_granularity = .row_segment,
+                    .accepted_tiles = &TILE_1D,
+                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
+                    .accepted_width_ratio = RATIO_1_1,
+                    .accepted_transforms = c.TransformSet.only_none,
+                    .available_context = CTX_FULL,
+                    .operand_constraints = CONSTRAINTS_8,
+                    .supports_load_before_prologue = false,
+                },
+            },
+        ),
+    },
+};
+
 // ── Derived Host ABI Params Structs ──────────────────────────────────────────
 
 pub const Dflash2DynConvParams = params.HostParamsType(graph_qwen4_dflash2_dyn_conv_stage0.single);
@@ -3694,6 +3921,7 @@ pub const PleTreeConvAddParams = params.HostParamsType(graph_qwen4_ple_tree_conv
 pub const QkviSplitParams = params.HostParamsType(graph_qwen4_qkvi_split_bf16.single);
 pub const Hint4lUnpackG16U64Params = params.HostParamsType(graph_qwen4_hint4l_unpack_g16_u64.single);
 pub const GpuPrefaultPagesParams = params.HostParamsType(graph_qwen4_gpu_prefault_pages_u32.single);
+pub const GpuWriteTouchPagesParams = params.HostParamsType(graph_qwen4_gpu_write_touch_pages_u32.single);
 pub const QuantBf16ToQ4G64Params = params.HostParamsType(graph_qwen4_quant_bf16_to_q4_g64.single);
 pub const Q4G64MoeDecodeS1Params = params.HostParamsType(graph_qwen4_q4_g64_moe_decode_s1_swiglu.single);
 pub const Q4G64MoeDecodeS2Params = params.HostParamsType(graph_qwen4_q4_g64_moe_decode_s2_sum_shared.single);
@@ -3707,6 +3935,7 @@ pub const RowGatherBf16Params = params.HostParamsType(graph_qwen4_row_gather_bf1
 pub const KvPathGatherAppendParams = params.HostParamsType(graph_qwen4_kv_path_gather_append_bf16.single);
 pub const QsaPoolKPrepParams = params.HostParamsType(graph_qwen4_qsa_pool_k_prep_bf16.single);
 pub const RopeInvFreqF32Params = params.HostParamsType(graph_qwen4_rope_inv_freq_f32.single);
+pub const DenseSdpaTreeD256Params = params.HostParamsType(graph_qwen4_dense_sdpa_tree_d256_bf16.single);
 
 // ── Complete Graph Catalog (36 Composable Qwen4-Model Graphs) ────────────────
 
@@ -3738,6 +3967,7 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_qkvi_split_bf16 },
     .{ .graph = graph_qwen4_hint4l_unpack_g16_u64 },
     .{ .graph = graph_qwen4_gpu_prefault_pages_u32 },
+    .{ .graph = graph_qwen4_gpu_write_touch_pages_u32 },
     .{ .graph = graph_qwen4_quant_bf16_to_q4_g64 },
     .{ .graph = graph_qwen4_q4_g64_moe_decode_s1_swiglu },
     .{ .graph = graph_qwen4_q4_g64_moe_decode_s2_sum_shared },
@@ -3751,6 +3981,7 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_kv_path_gather_append_bf16 },
     .{ .graph = graph_qwen4_qsa_pool_k_prep_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_qwen4_rope_inv_freq_f32, .math_mode = "precise" },
+    .{ .graph = graph_qwen4_dense_sdpa_tree_d256_bf16, .math_mode = "mlx_safe" },
 };
 
 comptime {
@@ -3770,6 +4001,7 @@ comptime {
     if (@sizeOf(QkviSplitParams) != 4) @compileError("QkviSplitParams must be 1 u32 word (4 bytes)");
     if (@sizeOf(Hint4lUnpackG16U64Params) != 12) @compileError("Hint4lUnpackG16U64Params must be 3 u32 words (12 bytes)");
     if (@sizeOf(GpuPrefaultPagesParams) != 4) @compileError("GpuPrefaultPagesParams must be 1 u32 word (4 bytes)");
+    if (@sizeOf(GpuWriteTouchPagesParams) != 4) @compileError("GpuWriteTouchPagesParams must be 1 u32 word (4 bytes)");
     if (@sizeOf(QuantBf16ToQ4G64Params) != 4) @compileError("QuantBf16ToQ4G64Params must be 1 u32 word (4 bytes)");
     if (@sizeOf(Q4G64MoeDecodeS1Params) != 16) @compileError("Q4G64MoeDecodeS1Params must be 4 u32 words (16 bytes)");
     if (@sizeOf(Q4G64MoeDecodeS2Params) != 16) @compileError("Q4G64MoeDecodeS2Params must be 4 u32 words (16 bytes)");
@@ -3783,4 +4015,5 @@ comptime {
     if (@sizeOf(KvPathGatherAppendParams) != 28) @compileError("KvPathGatherAppendParams must be 7 u32 words (28 bytes)");
     if (@sizeOf(QsaPoolKPrepParams) != 28) @compileError("QsaPoolKPrepParams must be 7 u32 words (28 bytes)");
     if (@sizeOf(RopeInvFreqF32Params) != 8) @compileError("RopeInvFreqF32Params must be 2 u32 words (8 bytes)");
+    if (@sizeOf(DenseSdpaTreeD256Params) != 28) @compileError("DenseSdpaTreeD256Params must be 7 u32 words (28 bytes)");
 }
