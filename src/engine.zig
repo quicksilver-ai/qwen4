@@ -13,17 +13,17 @@ const route = @import("route.zig");
 const kv_cache = @import("kv_cache.zig");
 const routes = @import("routes/root.zig");
 const ple_hash = @import("shared/ple_hash.zig");
+const pack_config = @import("shared/pack_config.zig");
 const suppress = @import("shared/suppress.zig");
-const pack_fs = @import("shared/pack_fs.zig");
 const call_telemetry = @import("shared/call_telemetry.zig");
 
 pub const OpenParams = struct {
     model_dir: []const u8,
+    host_config_json: []const u8 = "",
     options_json: []const u8 = "",
     context_window: u32 = 16384,
     max_concurrent: u32 = 1,
     memory_budget_bytes: u64 = 0,
-    eos_token_id: ?u32 = null,
 };
 
 pub const SlotState = struct {
@@ -44,8 +44,7 @@ pub const ProbeResult = struct {
     model_type: []const u8,
 };
 
-pub const OpenError = config.ParseError || route.ParseError || route.ResolveError || routes.types.ValidationError || suppress.SuppressMaskError || error{
-    ConfigFileNotFound,
+pub const OpenError = pack_config.LoadError || route.ParseError || route.ResolveError || routes.types.ValidationError || suppress.SuppressMaskError || error{
     InvalidConcurrency,
     InvalidContextWindow,
     InvalidQwen4NgramSize,
@@ -79,55 +78,52 @@ pub const Engine = struct {
     suppress_mask: ?[]bool = null,
     telemetry: call_telemetry.CallTelemetry = .{},
 
-    /// Lightweight discovery probe matching `QsModelVtable.probe`.
-    pub fn probeConfigJson(allocator: Allocator, config_json: []const u8) ProbeResult {
-        const cfg = config.parseConfigJson(allocator, config_json) catch {
+    /// Lightweight discovery probe matching `QsModelVtable.probe`, delegating to single-owner
+    /// `pack_config.loadPackConfig` (#111).
+    pub fn probePack(allocator: Allocator, model_dir: []const u8, host_config_json: []const u8, diag: *pack_config.PackConfigDiag) ProbeResult {
+        var loaded = pack_config.loadPackConfig(allocator, model_dir, host_config_json, diag) catch {
             return .{ .supported = false, .pack_format = .unknown, .model_type = "" };
         };
+        defer loaded.deinit(allocator);
         return .{
-            .supported = cfg.pack_format != .unknown,
-            .pack_format = cfg.pack_format,
-            .model_type = cfg.model_type,
+            .supported = loaded.cfg.pack_format != .unknown,
+            .pack_format = loaded.cfg.pack_format,
+            .model_type = loaded.cfg.model_type,
         };
     }
 
-    fn readConfigFile(allocator: Allocator, pack: *const pack_fs.ModelPack, name: []const u8, max_bytes: usize) OpenError!?[]u8 {
-        return pack.readOptional(allocator, name, max_bytes) catch |err| switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            else => error.ConfigReadFailed,
-        };
+    /// Lightweight discovery probe over raw `config.json` bytes (no `model_dir`).
+    pub fn probeConfigJson(allocator: Allocator, config_json: []const u8) ProbeResult {
+        var diag: pack_config.PackConfigDiag = .{ .emit_logs = false };
+        return probePack(allocator, "", config_json, &diag);
     }
 
-    /// Opens a Qwen4 engine from `params.model_dir/config.json`, resolving the execution route
-    /// (`auto`, `hint8`, or `oq4e`) fail-closed and validating total concurrent slot memory budget.
+    /// Opens a Qwen4 engine from `params.model_dir`, calling single-owner `pack_config.loadPackConfig`
+    /// once per open and resolving the execution route (`auto`, `hint8`, `oq4e`, or `rdna_gguf`)
+    /// fail-closed.
     pub fn openFromDir(allocator: Allocator, params: OpenParams) OpenError!Engine {
+        var diag: pack_config.PackConfigDiag = .{};
+        return openFromDirWithDiag(allocator, params, &diag);
+    }
+
+    pub fn openFromDirWithDiag(allocator: Allocator, params: OpenParams, diag: *pack_config.PackConfigDiag) OpenError!Engine {
         if (params.max_concurrent == 0) return error.InvalidConcurrency;
         if (params.context_window == 0) return error.InvalidContextWindow;
 
         var opts = try route.parseOptionsJson(allocator, params.options_json);
         defer opts.deinit(allocator);
 
-        var pack = pack_fs.ModelPack.open(allocator, params.model_dir) catch |err| return switch (err) {
-            error.NotFound => error.ConfigFileNotFound,
-            error.OutOfMemory => error.OutOfMemory,
-            else => error.ConfigReadFailed,
-        };
-        defer pack.deinit();
-        const cfg_bytes = (try readConfigFile(allocator, &pack, "config.json", 2 * 1024 * 1024)) orelse return error.ConfigFileNotFound;
-        defer allocator.free(cfg_bytes);
-
-        var cfg = try config.parseConfigJson(allocator, cfg_bytes);
-
-        // Merge optional `generation_config.json` `eos_token_id` into the stop set ONLY
-        // (preserving `cfg.ngram_eos` from `config.json` for PLE n-gram hashing).
-        // Missing `generation_config.json` is allowed; unreadable or malformed files fail closed.
-        if (try readConfigFile(allocator, &pack, "generation_config.json", 256 * 1024)) |gen_bytes| {
-            defer allocator.free(gen_bytes);
-            try config.mergeGenerationConfigJson(allocator, &cfg, gen_bytes);
-        }
+        var loaded = try pack_config.loadPackConfig(allocator, params.model_dir, params.host_config_json, diag);
+        defer loaded.deinit(allocator);
+        const cfg = loaded.cfg;
 
         const active_route = try route.resolveRoute(opts.route, cfg.pack_format);
-        const raw_chunk = route.resolvePrefillChunk(opts.prefill_chunk, params.context_window);
+        // Clamp requested context window to model's max_position_embeddings (matches cContextFor, #111 review a).
+        const resolved_context: u32 = if (cfg.max_position_embeddings > 0)
+            @min(params.context_window, cfg.max_position_embeddings)
+        else
+            params.context_window;
+        const raw_chunk = route.resolvePrefillChunk(opts.prefill_chunk, resolved_context);
         const resolved_chunk = if (active_route == .rdna_gguf)
             @min(raw_chunk, routes.rdna.MAX_PREFILL_CHUNK)
         else
@@ -138,26 +134,12 @@ pub const Engine = struct {
             0
         else
             params.memory_budget_bytes / @as(u64, params.max_concurrent);
-        const summary = try routes.validateAndSummarizeRoute(active_route, cfg, params.context_window, per_slot_budget);
-
-        var ple_ng: ?ple_hash.NgramHash = null;
-        if (cfg.has_ple) {
-            ple_ng = try ple_hash.NgramHash.init(
-                cfg.vocab_size,
-                cfg.ple.ngram_size,
-                cfg.ple.heads_per_ngram,
-                cfg.ple.ngram_vocab_size_base,
-                cfg.ple.divisible_by,
-                cfg.ple.seed,
-                0,
-                params.eos_token_id orelse cfg.ngram_eos,
-            );
-        }
+        const summary = try routes.validateAndSummarizeRoute(active_route, cfg, resolved_context, per_slot_budget);
 
         var suppress_built = try suppress.buildSuppressMaskFromModelDir(
             allocator,
             params.model_dir,
-            cfg_bytes,
+            loaded.raw_config_json,
             cfg.eos_token_ids[0..cfg.num_eos_tokens],
             cfg.vocab_size,
             false,
@@ -175,13 +157,13 @@ pub const Engine = struct {
             .cfg = cfg,
             .active_route = active_route,
             .summary = summary,
-            .context_window = params.context_window,
+            .context_window = resolved_context,
             .prefill_chunk = resolved_chunk,
             .draft_model = draft_model,
             .prefill_router_requested = opts.prefill_router,
             .prefill_router = opts.effectivePrefillRouter(),
             .slots = slots,
-            .ple_ngram = ple_ng,
+            .ple_ngram = loaded.ple_ngram,
             .suppress_mask = if (suppress_built) |sb| sb.mask else null,
         };
     }
@@ -331,4 +313,21 @@ test "engine: openFromDir loads generation_config.json EOS stop id while keeping
     try testing.expectEqual(@as(u32, 248044), eng.ple_ngram.?.eos);
     try testing.expect(!eng.isTokenSuppressed(10));
     try testing.expect(eng.isTokenSuppressed(eng.cfg.vocab_size));
+
+    // #111 review (g): openFromDir clamps requested context_window to max_position_embeddings.
+    const cfg_short =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"max_position_embeddings":8192,"eos_token_id":248044},
+        \\"hint4l_quant":{"expert_format":"hint4l-g16","trunk_format":"hint8","block_size":256,"hadamard":256}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_short });
+    var eng_clamped = try Engine.openFromDir(testing.allocator, .{
+        .model_dir = dir_path,
+        .options_json = "",
+        .context_window = 65536,
+        .max_concurrent = 1,
+        .memory_budget_bytes = 0,
+    });
+    defer eng_clamped.close();
+    try testing.expectEqual(@as(u32, 8192), eng_clamped.context_window);
 }

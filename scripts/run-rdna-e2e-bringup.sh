@@ -19,6 +19,7 @@
 #       5. Optional read-only GGUF model directory presence check (`--model-dir`)
 #       6. Summary
 set -euo pipefail
+export PATH="/usr/sbin:/sbin:${PATH}"
 
 PARITY_BUNDLE=""
 PARITY_MANIFEST_SHA=""
