@@ -445,6 +445,7 @@ const SyntheticVariant = struct {
     ple_k4: bool = true,
     ple_emb_dim: i32 = 1024,
     ple_on_l0: bool = false,
+    prefill_router: route.PrefillRouter = route.DEFAULT_PREFILL_ROUTER,
     ms: []const usize,
     kv_positions: []const u32,
 };
@@ -621,7 +622,8 @@ fn buildSyntheticWeights(
         .allocator = allocator,
         .prefix = "model.language_model",
         .active_route = v.active_route,
-        .embed_tokens = .{ .bf16 = try arena.allocTensor(&.{ VOCAB, H }, .bfloat16) },
+        .prefill_router = v.prefill_router,
+        .embed_tokens = .{.bf16 = try arena.allocTensor(&.{ VOCAB, H }, .bfloat16) },
         .lm_head = if (oq4e_real_q8) try allocAffineQ6G64Linear(arena, VOCAB, H) else try makeLin(arena, v.active_route, VOCAB, H),
         .final_mixer = final_mixer,
         .layers = layers,
@@ -1016,6 +1018,20 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .ms = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 32, 62, 64, 512 },
             .kv_positions = &.{0},
         },
+        // Recipe-selected INT8 prefill router override (`prefill_router=int8`) on `routes/hint8`:
+        // captures `encodeMoeRouterTopkGatePrefillI8` into `qwen4_served.metallib` alongside the
+        // default BF16 prefill router (`rt_jit == 0` under both `bf16` and `int8`).
+        .{
+            .active_route = .hint8,
+            .expert_kind = .hint4l,
+            .joined = true,
+            .ple_format = .hint4xl_g16_m8,
+            .ple_k4 = true,
+            .ple_emb_dim = 1024,
+            .prefill_router = .int8,
+            .ms = &.{ 16, 32, 64, 512, 1024 },
+            .kv_positions = &.{0},
+        },
         // Unjoined fallback paths (`joined=false`, `.bf16` PLE) so synthetic/test fixtures also hit 0 JIT:
         .{
             .active_route = .hint8,
@@ -1092,7 +1108,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
 
         var weights = try buildSyntheticWeights(allocator, &w_arena, cfg, v);
         defer weights.deinit();
-        const scratch_bytes = forward_dataflow.computeExecutorScratchBytesWithCaps(
+        const scratch_bytes = forward_dataflow.computeExecutorScratchBytesFull(
             cfg,
             v.active_route,
             ctx_win,
@@ -1107,6 +1123,9 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             true,
             ple_nh.n_heads,
             forward_dataflow.FastWeightCaps.fromWeights(&weights, true),
+            0,
+            0,
+            v.prefill_router,
         );
         var sc_arena = try ctx.createArena(@intCast(scratch_bytes));
         defer sc_arena.deinit();

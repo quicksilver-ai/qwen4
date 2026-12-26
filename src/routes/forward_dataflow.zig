@@ -1076,6 +1076,7 @@ pub const StepScratchSpec = struct {
     ple_ngram_size: u32,
     emit_logits: bool,
     fast_caps: FastWeightCaps = .{},
+    prefill_router: route.PrefillRouter = route.DEFAULT_PREFILL_ROUTER,
 };
 
 fn alignUp4096(v: u64) u64 {
@@ -1477,8 +1478,9 @@ pub const StepScratchTensors = struct {
     r_inds: qs.Tensor,
     r_scores: qs.Tensor,
     r_sg: qs.Tensor,
-    /// `[m]` bf16 logit of a quantized `shared_expert_gate`; null when every gate is bf16.
+    /// `[m, num_experts]` bf16 logits for stock BF16 routing (`oq4e`, or `hint8` with `prefill_router=bf16`).
     r_logits_mlx: ?qs.Tensor,
+    router_splitk_scratch: ?qs.Tensor,
     r_logits_bf16: ?qs.Tensor,
     moe_dec_y1: ?qs.Tensor,
     moe_dec_act: ?qs.Tensor,
@@ -1678,6 +1680,7 @@ pub const StepScratchPlan = struct {
     r_scores: usize,
     r_sg: usize,
     r_logits_mlx: usize,
+    router_splitk_scratch: usize,
     r_logits_bf16: usize,
     moe_dec_y1: usize,
     moe_dec_act: usize,
@@ -1930,6 +1933,7 @@ pub const StepScratchPlan = struct {
             .r_scores = slots[self.r_scores].?,
             .r_sg = slots[self.r_sg].?,
             .r_logits_mlx = slots[self.r_logits_mlx],
+            .router_splitk_scratch = slots[self.router_splitk_scratch],
             .r_logits_bf16 = slots[self.r_logits_bf16],
             .moe_dec_y1 = slots[self.moe_dec_y1],
             .moe_dec_act = slots[self.moe_dec_act],
@@ -2299,7 +2303,13 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const r_inds = plan.addInPhase("r_inds", &.{ta}, .uint32, true, PHASE_MOE) catch unreachable;
     const r_scores = plan.addInPhase("r_scores", &.{ta}, .bfloat16, true, PHASE_MOE) catch unreachable;
     const r_sg = plan.addInPhase("r_sg", &.{m}, .bfloat16, true, PHASE_MOE) catch unreachable;
-    const r_logits_mlx = plan.addInPhase("r_logits_mlx", &.{ m, @intCast(spec.cfg.num_experts) }, .bfloat16, spec.active_route == .oq4e, PHASE_MOE) catch unreachable;
+    const want_hint8_bf16_router = spec.active_route == .hint8 and spec.prefill_router == .bf16;
+    const r_logits_mlx = plan.addInPhase("r_logits_mlx", &.{ m, @intCast(spec.cfg.num_experts) }, .bfloat16, spec.active_route == .oq4e or want_hint8_bf16_router, PHASE_MOE) catch unreachable;
+    const router_splitk_elems: i32 = if (want_hint8_bf16_router)
+        @intCast(qs.mlx_nax_gemm.splitKScratchElemsFor(spec.tokens_in_step, spec.cfg.num_experts, spec.cfg.hidden_size, true))
+    else
+        0;
+    const router_splitk_scratch = plan.addInPhase("router_splitk_scratch", &.{@max(router_splitk_elems, 1)}, .float32, router_splitk_elems > 0, PHASE_MOE) catch unreachable;
     const has_tnx_router_dec = spec.active_route == .hint8 and
         spec.tokens_in_step <= turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
         spec.cfg.hidden_size == turbonax_nax_int8.moe_route_gate.ROUTER_K_DIM and
@@ -2518,6 +2528,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .r_scores = r_scores,
         .r_sg = r_sg,
         .r_logits_mlx = r_logits_mlx,
+        .router_splitk_scratch = router_splitk_scratch,
         .r_logits_bf16 = r_logits_bf16,
         .moe_dec_y1 = moe_dec_y1,
         .moe_dec_act = moe_dec_act,
@@ -2719,6 +2730,46 @@ pub fn computeExecutorScratchBytesWithDrafter(
     drafter_standalone_bytes: u64,
     drafter_chained_bytes: u64,
 ) u64 {
+    return computeExecutorScratchBytesFull(
+        cfg,
+        active_route,
+        context_window,
+        max_prefill_chunk,
+        max_step_tokens,
+        gdn_hv,
+        gdn_hk,
+        gdn_dk,
+        sh_inter,
+        ple_emb_dim,
+        ple_k_size,
+        has_ple,
+        ple_n_heads,
+        fast_caps,
+        drafter_standalone_bytes,
+        drafter_chained_bytes,
+        route.DEFAULT_PREFILL_ROUTER,
+    );
+}
+
+pub fn computeExecutorScratchBytesFull(
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    context_window: u32,
+    max_prefill_chunk: u32,
+    max_step_tokens: u32,
+    gdn_hv: u32,
+    gdn_hk: u32,
+    gdn_dk: u32,
+    sh_inter: u32,
+    ple_emb_dim: u32,
+    ple_k_size: u32,
+    has_ple: bool,
+    ple_n_heads: u32,
+    fast_caps: FastWeightCaps,
+    drafter_standalone_bytes: u64,
+    drafter_chained_bytes: u64,
+    prefill_router: route.PrefillRouter,
+) u64 {
     const kv_cap: u32 = @max(context_window, max_prefill_chunk);
     const qsa_blk_sz: u32 = @max(cfg.qsa.compress_ratio, 1);
     const qsa_nb: u32 = @max((kv_cap + qsa_blk_sz - 1) / qsa_blk_sz, 16);
@@ -2739,6 +2790,7 @@ pub fn computeExecutorScratchBytesWithDrafter(
         .ple_ngram_size = @max(cfg.ple.ngram_size, 2),
         .emit_logits = true,
         .fast_caps = fast_caps,
+        .prefill_router = prefill_router,
     };
     const prefill_bytes = exactStepScratchBytes(base_spec);
     var verify_spec = base_spec;
@@ -2758,7 +2810,17 @@ pub fn computeExecutorScratchBytesWithDrafter(
     sub_unpack_spec.regime = .prefill;
     sub_unpack_spec.tokens_in_step = @min(max_prefill_chunk, HINT4L_UNPACK_MIN_M - 1);
     const sub_unpack_bytes = exactStepScratchBytes(sub_unpack_spec);
-    const trunk_peak = @max(@max(prefill_bytes, verify_bytes), @max(@max(decode_bytes, verify8_bytes), sub_unpack_bytes));
+    var router_splitk_bytes: u64 = 0;
+    if (active_route == .hint8 and prefill_router == .bf16 and max_prefill_chunk >= 65) {
+        var splitk_spec = base_spec;
+        splitk_spec.regime = .prefill;
+        splitk_spec.tokens_in_step = @min(max_prefill_chunk, 1023);
+        router_splitk_bytes = exactStepScratchBytes(splitk_spec);
+    }
+    const trunk_peak = @max(
+        @max(prefill_bytes, verify_bytes),
+        @max(@max(decode_bytes, verify8_bytes), @max(sub_unpack_bytes, router_splitk_bytes)),
+    );
     const peak_bytes = @max(trunk_peak, @max(alignUp4096(drafter_standalone_bytes), verify8_chained_bytes));
     return alignUp4096(peak_bytes + 16 * 1024 * 1024);
 }
@@ -3689,14 +3751,7 @@ fn encodeMoeM1Impl(
             });
             const sg_sig_bf16 = try scratch.allocTensor(&.{1}, .bfloat16);
             const sh_gated = try scratch.allocTensor(&.{ 1, h }, .bfloat16);
-            if (stock_routing) {
-                try qs.ops.sigmoid(dev, pcache, enc, r_sg, sg_sig_bf16, .mlx);
-            } else {
-                const sg_sig_f32 = try scratch.allocTensor(&.{1}, .float32);
-                try qs.ops.sigmoid(dev, pcache, enc, r_sg, sg_sig_f32, .fast_lossless);
-                enc.memoryBarrierBuffers();
-                try qs.ops.cast(dev, pcache, enc, sg_sig_f32, sg_sig_bf16);
-            }
+            try qs.ops.sigmoid(dev, pcache, enc, r_sg, sg_sig_bf16, .mlx);
             enc.memoryBarrierBuffers();
             try qs.ops.elemwiseBroadcast(dev, pcache, enc, sh_down, try viewAs(sg_sig_bf16, &.{ 1, 1 }, .bfloat16), sh_gated, .mul);
             enc.memoryBarrierBuffers();
@@ -4292,6 +4347,7 @@ pub fn prepareForwardStepTree(
         .ple_ngram_size = ple_ngram_sz_u32,
         .emit_logits = emit_logits,
         .fast_caps = FastWeightCaps.fromWeights(weights, dev.info.supportsNax()),
+        .prefill_router = weights.prefill_router,
     });
     const sc = try step_scratch_plan.allocTensors(scratch);
 
@@ -6734,7 +6790,8 @@ pub fn encodeForwardStepIntoEncoder(
             else => return error.UnsupportedLinearLayout,
         };
         const wsg_t: ?qs.Tensor = if (active_route == .oq4e) null else try fusedGateOperand(&lw.moe, h);
-        const use_prefill_router_i8 = m_u32 > turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
+        const use_prefill_router_i8 = weights.prefill_router == .int8 and
+            m_u32 > turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
             m_u32 <= turbonax_nax_int8.prefill_router_i8.PREFILL_MAX_M and
             h_u32 == turbonax_nax_int8.prefill_router_i8.K_DIM and
             num_e == turbonax_nax_int8.prefill_router_i8.E_DIM and
@@ -6742,6 +6799,11 @@ pub fn encodeForwardStepIntoEncoder(
             r_scores.dtype == .bfloat16 and r_sg.dtype == .bfloat16 and
             lw.moe.router_q != null and lw.moe.router_s != null and lw.moe.sg_rot_f32 != null and
             lin_sc_h.quant_i8 != null and lin_sc_h.quant_s != null;
+        const use_prefill_router_bf16 = active_route == .hint8 and
+            weights.prefill_router == .bf16 and
+            m_u32 > turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
+            r_logits_mlx != null and
+            lw.moe.router_ek != null;
 
         const use_hint4l_decode_moe = r_logits_bf16 != null and
             moe_dec_y1 != null and moe_dec_act != null and
@@ -6986,6 +7048,63 @@ pub fn encodeForwardStepIntoEncoder(
                     .xq = xq_m,
                     .w_gu = sgu.w_q,
                     .xs = xs_m,
+                    .ws_gu = sgu.w_s,
+                    .act_q = lin_sc_sh.quant_i8.?,
+                    .act_s = lin_sc_sh.quant_s.?,
+                });
+                sh_prequant = true;
+            } else {
+                try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, lw.moe.shared_gate, sh_g.?, &moe_cache, lin_sc_h);
+                try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, lw.moe.shared_up, sh_u.?, &moe_cache, lin_sc_h);
+            }
+            enc.memoryBarrierBuffers();
+        } else if (use_prefill_router_bf16) {
+            // Recipe-selected BF16 prefill router (`prefill_router=bf16`) for HINT8/HINT4L:
+            // scores `mixed @ router_ek^T` in BF16 and selects top-k via stock MLX routing
+            // while still pre-quantizing `(xq, xs)` concurrently for shared & routed Stage 1.
+            if (lin_sc_h.quant_i8 != null and lin_sc_h.quant_s != null) {
+                const xq_m = lin_sc_h.quant_i8.?;
+                const xs_m = lin_sc_h.quant_s.?;
+                _ = try turbonax_quant.encodeQuantB256(dev, pcache, enc, .{
+                    .x = mixed,
+                    .q = xq_m,
+                    .s = xs_m,
+                    .variant = .auto,
+                });
+                moe_cache.x_q = xq_m;
+                moe_cache.x_s = xs_m;
+            }
+            if (use_hint4l_smallm_w4a16) {
+                _ = try turbonax_quant.encodeHint8Rot(dev, pcache, enc, .{
+                    .x = mixed,
+                    .x_rot = lin_sc_h.rot_bf16.?,
+                });
+            }
+            var router_scratch = lin_sc_h;
+            router_scratch.affine_splitk_scratch = sc.router_splitk_scratch;
+            var bf16_moe = lw.moe;
+            bf16_moe.router = .{ .bf16 = lw.moe.router_ek.? };
+            try encodeStockRouting(dev, pcache, enc, mixed, &bf16_moe, r_logits_mlx.?, r_inds, r_scores, r_sg, topk, router_scratch);
+            telemetry.record(.moe_router);
+            if (gu_unpack_opt) |gu| {
+                if (!gu_half0_unpacked and !gu_half1_unpacked) {
+                    try encodeHint4lUnpackFull(dev, pcache, enc, gu, HINT4L_PREFILL_UNPACK_COSCHED_TGS);
+                    gu_half0_unpacked = true;
+                    gu_half1_unpacked = true;
+                } else if (!gu_half0_unpacked and canSplitHint4lHalf(gu.w_pack, gu.m_scales)) {
+                    try encodeHint4lUnpackHalf(dev, pcache, enc, gu, 0, HINT4L_PREFILL_UNPACK_COSCHED_TGS);
+                    gu_half0_unpacked = true;
+                } else if (!gu_half1_unpacked and canSplitHint4lHalf(gu.w_pack, gu.m_scales)) {
+                    try encodeHint4lUnpackHalf(dev, pcache, enc, gu, 1, HINT4L_PREFILL_UNPACK_COSCHED_TGS);
+                    gu_half1_unpacked = true;
+                }
+            }
+            if (use_dense_stage1_shared) {
+                const sgu = lw.moe.shared_gate_up.?.hint8;
+                _ = try turbonax_nax_int8.encodeMoeDenseStage1SwigluQuantB256(dev, pcache, enc, .{
+                    .xq = moe_cache.x_q.?,
+                    .w_gu = sgu.w_q,
+                    .xs = moe_cache.x_s.?,
                     .ws_gu = sgu.w_s,
                     .act_q = lin_sc_sh.quant_i8.?,
                     .act_s = lin_sc_sh.quant_s.?,
@@ -8804,6 +8923,64 @@ test "forward_dataflow: QSA score sub-chunk tiling bounds scratch <= 2 GiB and p
         .{ .nax_qsa = true, .joined_qkvi = true, .hint8_o_proj = true, .joined_hc = true, .joined_gdn = true, .joined_shared_gu = true, .coop_moe = true },
     );
     try testing.expect(scratch_1m < 5 * 1024 * 1024 * 1024);
+}
+
+test "forward_dataflow (#21): prefill_router=bf16 default sizes r_logits_mlx and split-K scratch; int8 override disables both" {
+    const testing = std.testing;
+    const cfg_35b: config.Config = .{
+        .vocab_size = 248320,
+        .hidden_size = 2048,
+        .num_hidden_layers = 40,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .full_attention_interval = 4,
+        .hc_count = 4,
+        .hc_lowrank = 256,
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+        .qsa = .{ .n_heads = 4, .head_dim = 128, .compress_ratio = 4, .budget = 2048 },
+        .has_ple = true,
+    };
+    for ([_]u32{ 32, 65, 512, 1024 }) |m| {
+        const spec_default: StepScratchSpec = .{
+            .cfg = cfg_35b,
+            .active_route = .hint8,
+            .regime = .prefill,
+            .tokens_in_step = m,
+            .qsa_nb = 128,
+            .gdn_hv = 32,
+            .gdn_hk = 16,
+            .gdn_dk = 128,
+            .sh_inter = 512,
+            .ple_emb_dim = 1024,
+            .ple_k_size = 4,
+            .has_ple = true,
+            .ple_n_heads = 8,
+            .ple_ngram_size = 3,
+            .emit_logits = true,
+            .fast_caps = FastWeightCaps.all_fast,
+        };
+        const sp_bf = buildScratchBufferPlan(spec_default);
+        try testing.expect(sp_bf.plan.slots[sp_bf.r_logits_mlx].enabled);
+        try testing.expectEqual(PHASE_MOE, sp_bf.plan.slots[sp_bf.r_logits_mlx].phase);
+        const expect_splitk = (m >= 65 and m <= 1023);
+        try testing.expectEqual(expect_splitk, sp_bf.plan.slots[sp_bf.router_splitk_scratch].enabled);
+        if (expect_splitk) {
+            try testing.expectEqual(PHASE_MOE, sp_bf.plan.slots[sp_bf.router_splitk_scratch].phase);
+        }
+
+        var spec_i8 = spec_default;
+        spec_i8.prefill_router = .int8;
+        const sp_i8 = buildScratchBufferPlan(spec_i8);
+        try testing.expect(!sp_i8.plan.slots[sp_i8.r_logits_mlx].enabled);
+        try testing.expect(!sp_i8.plan.slots[sp_i8.router_splitk_scratch].enabled);
+    }
+    const sc_default = computeExecutorScratchBytesWithDrafter(cfg_35b, .hint8, 32768, 1024, 8, 32, 16, 128, 512, 1024, 4, true, 8, FastWeightCaps.all_fast, 0, 0);
+    const sc_bf = computeExecutorScratchBytesFull(cfg_35b, .hint8, 32768, 1024, 8, 32, 16, 128, 512, 1024, 4, true, 8, FastWeightCaps.all_fast, 0, 0, .bf16);
+    try testing.expectEqual(sc_default, sc_bf);
 }
 
 test "forward_dataflow: compiles cleanly against quicksilver ops, turbonax, and qwen4_model" {
