@@ -607,11 +607,36 @@ pub fn build(b: *std.Build) void {
     run_oq4e_gdn_attn_lm.setCwd(b.path("."));
     gpu_step.dependOn(&run_oq4e_gdn_attn_lm.step);
 
+    // Issue #51: Q2 LM-head x_rot_f16/Pass-1 check + encodeMoeM1 generic .hint8 and .bf16 branches.
+    const issue51_coverage_test = b.addTest(.{
+        .name = "qwen4-gpu-issue51-coverage-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_issue51_coverage_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
+                .{ .name = "turbonax_quant", .module = turbonax_quant_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_issue51_coverage = b.addRunArtifact(issue51_coverage_test);
+    run_issue51_coverage.setCwd(b.path("."));
+    gpu_step.dependOn(&run_issue51_coverage.step);
+    const gpu_issue51_parity_step = b.step("gpu-issue51-parity", "Run Issue #51 missing-path GPU coverage tests");
+    gpu_issue51_parity_step.dependOn(&run_issue51_coverage.step);
+    const gpu_issue51_compile_step = b.step("gpu-issue51-compile", "Compile-check Issue #51 missing-path GPU coverage tests");
+    gpu_issue51_compile_step.dependOn(&b.addInstallArtifact(issue51_coverage_test, .{}).step);
+
     const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
     b.step("gpu-model-compile", "Build gpu-model-parity without running it").dependOn(&b.addInstallArtifact(gpu_parity_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(gpu_parity_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_decode_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_gdn_attn_lm_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(issue51_coverage_test, .{}).step);
 
     const gdn_prep_parity_test = b.addTest(.{
         .name = "qwen4-gpu-gdn-prep-parity-test",
