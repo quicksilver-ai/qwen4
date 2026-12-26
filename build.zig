@@ -766,6 +766,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
                 .{ .name = "qwen4", .module = qwen4_mod },
+                .{ .name = "turbonax_qsa", .module = turbonax_qsa_mod },
             },
         }),
         .filters = filters,

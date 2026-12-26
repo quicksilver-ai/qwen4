@@ -22,6 +22,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const qwen4 = @import("qwen4");
+const turbonax_qsa = @import("turbonax_qsa");
 const oq4e_pack_layout = @import("oq4e_pack_layout.zig");
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
@@ -713,6 +714,293 @@ test "qwen4 (#114) GPU: oQ4e sparse verify 0-ULP at 2K, 8K, 17.7K and every dens
     const rt_after = after_ctx.dev.runtimeCompileCount();
     after_ctx.deinit();
     try std.testing.expectEqual(rt_before, rt_after);
+}
+
+test "qwen4 (#114) GPU: ScoreDecodeExtra same-step completed block selection and 0-ULP logits" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var probe_ctx = qs.Context.init(alloc) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    const has_nax = probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax();
+    probe_ctx.deinit();
+    if (!has_nax) return error.SkipZigTest;
+
+    // Part A: Direct `qsa_ids` readback at kv_pos=8194 (nb_cached=2048, tail_len=2, m=8, n_new=2):
+    //   - Row 0 (pos 8194): vb=2048 -> block 2048 NOT completed -> MUST NOT select 2048 or 2049.
+    //   - Rows 1..4 (pos 8195..8198): row 1 completes block 2048 -> vb=2049 -> MUST select 2048 (and not 2049).
+    //   - Rows 5..7 (pos 8199..8201): row 5 completes block 2049 -> vb=2050 -> MUST select BOTH 2048 and 2049.
+    //   - Every row's 512 selected block IDs MUST match 8 sequential M=1 plain decode steps bit-for-bit.
+    {
+        var ctx = try qs.Context.init(alloc);
+        defer ctx.deinit();
+        var arena = try ctx.createArena(64 * 1024 * 1024);
+        defer arena.deinit();
+
+        const KV_POS: u32 = 8194;
+        const NB_HIST: u32 = 2048;
+        const TAIL_LEN: u32 = 2;
+        const M: u32 = 8;
+        const N_NEW: u32 = 2;
+        const RATIO: u32 = 4;
+        const TOPK_BLK: u32 = 512;
+
+        const q_idx = try arena.allocTensor(&.{ 1, 4, @intCast(M), 128 }, .bfloat16);
+        const q_plain_rows = try arena.allocTensor(&.{ @intCast(M), 4, 1, 128 }, .bfloat16);
+        const hist_pool = try arena.allocTensor(&.{ 1, @intCast(NB_HIST), 128 }, .bfloat16);
+        const hist_tail = try arena.allocTensor(&.{ 1, @intCast(TAIL_LEN), 128 }, .bfloat16);
+        const cand_kraw = try arena.allocTensor(&.{ 1, @intCast(M), 128 }, .bfloat16);
+        const knorm = try arena.allocTensor(&.{128}, .bfloat16);
+        const gids = try arena.allocTensor(&.{@intCast(N_NEW * M * RATIO)}, .int32);
+        const vflags = try arena.allocTensor(&.{@intCast(N_NEW * M)}, .int32);
+        const ver_scores = try arena.allocTensor(&.{ 1, @intCast(M), @intCast(NB_HIST + N_NEW) }, .float32);
+        const ver_ids = try arena.allocTensor(&.{ 1, @intCast(M), @intCast(TOPK_BLK) }, .int32);
+
+        // Historical blocks 0..2047 all 0.0 -> score 0.0; completing blocks 2048 & 2049 have
+        // strong positive indexer scores (> 0.0) so later rows MUST select them in top-512.
+        @memset(hist_pool.hostSlice(u16).?, qs.f32ToBf16(0.0));
+        @memset(hist_tail.hostSlice(u16).?, qs.f32ToBf16(2.0));
+        @memset(cand_kraw.hostSlice(u16).?, qs.f32ToBf16(2.0));
+        @memset(knorm.hostSlice(u16).?, qs.f32ToBf16(1.0));
+        const qi_s = q_idx.hostSlice(u16).?;
+        const qp_s = q_plain_rows.hostSlice(u16).?;
+        for (0..M) |ri| {
+            for (0..4) |hi| {
+                for (0..128) |di| {
+                    const v = qs.f32ToBf16(0.5 + 0.125 * @as(f32, @floatFromInt((ri * 7 + hi * 3 + di) % 8)));
+                    qi_s[(hi * M + ri) * 128 + di] = v;
+                    qp_s[(ri * 4 + hi) * 128 + di] = v;
+                }
+            }
+        }
+        qwen4.drafter_mtp.fillLinearScoreExtraTables(gids.hostSlice(i32).?, vflags.hostSlice(i32).?, M, TAIL_LEN, N_NEW, RATIO);
+
+        // Plain M=1 sequential reference state & outputs.
+        const plain_pool = try arena.allocTensor(&.{ @intCast(NB_HIST + N_NEW), 128 }, .bfloat16);
+        const plain_tail = try arena.allocTensor(&.{ @intCast(RATIO), 128 }, .bfloat16);
+        @memset(plain_pool.hostSlice(u16).?, qs.f32ToBf16(0.0));
+        @memset(plain_tail.hostSlice(u16).?, qs.f32ToBf16(0.0));
+        @memcpy(plain_tail.hostSlice(u16).?[0 .. TAIL_LEN * 128], hist_tail.hostSlice(u16).?);
+        const plain_scores = try arena.allocTensor(&.{ 1, 1, @intCast(NB_HIST + N_NEW) }, .float32);
+        const plain_ids_all = try arena.allocTensor(&.{ @intCast(M), @intCast(TOPK_BLK) }, .int32);
+        const plain_offs = try arena.allocTensor(&.{@intCast(N_NEW)}, .int32);
+        plain_offs.hostSlice(i32).?[0] = @intCast(NB_HIST * RATIO);
+        plain_offs.hostSlice(i32).?[1] = @intCast((NB_HIST + 1) * RATIO);
+
+        var plain_cfg: qwen4.config.Config = .{};
+        plain_cfg.qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = RATIO };
+        const sc_base = arena.offset;
+
+        {
+            var cb = try ctx.beginCommandBuffer(true);
+            var enc = try cb.beginComputeConcurrent();
+            // 1. Batched linear verify path (`encodeScoreDecodeExtra` + `encodeSelectPacked(q_offset=KV_POS)`).
+            _ = try turbonax_qsa.encodeScoreDecodeExtra(ctx.dev, &ctx.pipelines, &enc, .{
+                .q = q_idx,
+                .pool = hist_pool,
+                .tail = hist_tail,
+                .kraw = cand_kraw,
+                .knorm = knorm,
+                .gids = gids,
+                .vflags = vflags,
+                .out = ver_scores,
+                .nb_hist = NB_HIST,
+                .n_extra = N_NEW,
+                .ratio = RATIO,
+                .n_htail = TAIL_LEN,
+                .rope_dims = 64,
+                .abs_blk0 = NB_HIST * RATIO,
+                .rope_theta = plain_cfg.rope_theta,
+                .eps = plain_cfg.rms_norm_eps,
+            });
+            enc.memoryBarrierBuffers();
+            _ = try turbonax_qsa.encodeSelectPacked(ctx.dev, &ctx.pipelines, &enc, .{
+                .scores = ver_scores,
+                .ids = ver_ids,
+                .q_offset = KV_POS,
+                .ratio = RATIO,
+                .policy = .f32_t512_k512_d11,
+            });
+            enc.memoryBarrierBuffers();
+
+            // 2. Sequential M=1 plain decode reference (`r = 0..7`).
+            var nb_plain: u32 = NB_HIST;
+            var tlen_plain: u32 = TAIL_LEN;
+            var off_idx: usize = 0;
+            var sc = qwen4.drafter_mtp.ScratchCursor.fromArenaAt(&arena, sc_base);
+            for (0..M) |ri| {
+                const kraw_adv = if (ri == 0) cand_kraw else try cand_kraw.advanceBytes(ri * 128 * 2);
+                var kraw_r = try qs.Tensor.initContiguous(kraw_adv.mtlBuf(), kraw_adv.byteOffset(), kraw_adv.hostPtr(), &.{ 1, 128 }, .bfloat16);
+                kraw_r.owner = kraw_adv.owner;
+                const will_blk = (tlen_plain + 1) >= RATIO;
+                const off_r: ?qs.Tensor = if (will_blk) blk_o: {
+                    const oa = if (off_idx == 0) plain_offs else try plain_offs.advanceBytes(off_idx * 4);
+                    var ov = try qs.Tensor.initContiguous(oa.mtlBuf(), oa.byteOffset(), oa.hostPtr(), &.{1}, .int32);
+                    ov.owner = oa.owner;
+                    off_idx += 1;
+                    break :blk_o ov;
+                } else null;
+                try qwen4.drafter_mtp.encodeQsaAppendRawKeys(
+                    ctx.dev,
+                    &ctx.pipelines,
+                    &enc,
+                    &sc,
+                    knorm,
+                    kraw_r,
+                    plain_pool,
+                    plain_tail,
+                    &nb_plain,
+                    &tlen_plain,
+                    1,
+                    0,
+                    plain_cfg,
+                    off_r,
+                );
+                enc.memoryBarrierBuffers();
+
+                const q_adv = if (ri == 0) q_plain_rows else try q_plain_rows.advanceBytes(ri * 4 * 128 * 2);
+                var q_r = try qs.Tensor.initContiguous(q_adv.mtlBuf(), q_adv.byteOffset(), q_adv.hostPtr(), &.{ 1, 4, 1, 128 }, .bfloat16);
+                q_r.owner = q_adv.owner;
+                var pool_r = try qs.Tensor.initContiguous(plain_pool.mtlBuf(), plain_pool.byteOffset(), plain_pool.hostPtr(), &.{ 1, @intCast(nb_plain), 128 }, .bfloat16);
+                pool_r.owner = plain_pool.owner;
+                var sc_r = try qs.Tensor.initContiguous(plain_scores.mtlBuf(), plain_scores.byteOffset(), plain_scores.hostPtr(), &.{ 1, 1, @intCast(nb_plain) }, .float32);
+                sc_r.owner = plain_scores.owner;
+                _ = try turbonax_qsa.encodeScoreDecode(ctx.dev, &ctx.pipelines, &enc, .{
+                    .q = q_r,
+                    .pool = pool_r,
+                    .out = sc_r,
+                });
+                enc.memoryBarrierBuffers();
+
+                const id_adv = if (ri == 0) plain_ids_all else try plain_ids_all.advanceBytes(ri * TOPK_BLK * 4);
+                var ids_r = try qs.Tensor.initContiguous(id_adv.mtlBuf(), id_adv.byteOffset(), id_adv.hostPtr(), &.{ 1, 1, @intCast(TOPK_BLK) }, .int32);
+                ids_r.owner = id_adv.owner;
+                _ = try turbonax_qsa.encodeSelectPacked(ctx.dev, &ctx.pipelines, &enc, .{
+                    .scores = sc_r,
+                    .ids = ids_r,
+                    .q_offset = KV_POS + @as(u32, @intCast(ri)),
+                    .ratio = RATIO,
+                    .policy = .f32_t512_k512_d11,
+                });
+                enc.memoryBarrierBuffers();
+                sc.rewind(sc_base);
+            }
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
+        const containsBlk = struct {
+            fn has(slice: []const i32, blk_id: i32) bool {
+                for (slice) |x| if (x == blk_id) return true;
+                return false;
+            }
+        }.has;
+
+        const v_all = ver_ids.hostSlice(i32).?;
+        const p_all = plain_ids_all.hostSlice(i32).?;
+        for (0..M) |ri| {
+            const v_row = v_all[ri * TOPK_BLK .. (ri + 1) * TOPK_BLK];
+            const p_row = p_all[ri * TOPK_BLK .. (ri + 1) * TOPK_BLK];
+            try std.testing.expectEqualSlices(i32, p_row, v_row);
+            try std.testing.expectEqual(ri >= 1, containsBlk(v_row, @intCast(NB_HIST)));
+            try std.testing.expectEqual(ri >= 5, containsBlk(v_row, @intCast(NB_HIST + 1)));
+        }
+        std.debug.print("[oq4e-114] Part A PASS: ScoreDecodeExtra+SelectPacked qsa_ids bit-equal to M=1 (blk 2048 selected rows 1..7, blk 2049 selected rows 5..7)\n", .{});
+    }
+
+    // Part B: Full 4-layer model `verifyLinearChain(m=8)` vs 8x sequential `M=1` `runForwardStep`
+    // at kv_pos=8194 with historical pool zeroed (blocks 0..511 = +1.0, 512..2047 = 0.0, tail = +32.0)
+    // so block 2048 completed at row 1 enters top-512 for rows 1..7 (and NOT row 0):
+    //   1. 0-ULP bit-equal logits across all 8 rows vs 8x sequential M=1 decode.
+    //   2. Causal sensitivity: zeroing `qsa_k_raw_tails[0]` leaves row 0 logits 0-ULP unchanged while
+    //      changing rows 1..7 logits (proving `DecodePartsBatched` genuinely read completed block 2048).
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const cfg_json = try buildOq4eMtpPack(alloc, io, tmp.dir);
+        defer alloc.free(cfg_json);
+        const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+        defer alloc.free(dir_path);
+
+        const cfg = try qwen4.config.parseConfigJson(alloc, cfg_json);
+        var refusal: qwen4.model_weights.Refusal = .{};
+        var exec = try qwen4.metal_executor.MetalExecutor.initWithSuppressMask(
+            alloc,
+            dir_path,
+            cfg,
+            .oq4e,
+            8400,
+            2048,
+            2,
+            0,
+            null,
+            null,
+            null,
+            &refusal,
+        );
+        defer exec.deinit();
+
+        const KV_POS: usize = 8194;
+        const prompt_buf = try alloc.alloc(u32, KV_POS);
+        defer alloc.free(prompt_buf);
+        for (prompt_buf, 0..) |*t, i| t.* = @intCast((i * 19 + 13) % VOCAB);
+
+        var tel: qwen4.call_telemetry.CallTelemetry = .{};
+        for ([_]u32{ 0, 1 }) |slot| {
+            var pos: usize = 0;
+            while (pos < KV_POS) {
+                const take = @min(@as(usize, 2048), KV_POS - pos);
+                _ = try exec.runForwardStep(slot, prompt_buf[pos .. pos + take], .prefill, pos + take == KV_POS, null, &tel);
+                pos += take;
+            }
+            try std.testing.expectEqual(@as(u32, KV_POS), exec.slot_states[slot].kv_pos);
+            try std.testing.expectEqual(@as(u32, 2048), exec.slot_states[slot].qsa_nb_cached[0]);
+            try std.testing.expectEqual(@as(u32, 2), exec.slot_states[slot].qsa_tail_lens[0]);
+        }
+
+        // Shape the historical QSA key pool identically on both slots: blocks 0..511 = +0.5,
+        // blocks 512..2047 = 0.0, and tail = +32.0 so block 2048 completed by row 1 beats blocks
+        // 0..511 and enters top-512 on rows 1..7 (and is invisible to row 0).
+        for ([_]u32{ 0, 1 }) |slot| {
+            const pool_u16 = exec.slot_states[slot].qsa_k_pools[0].hostSlice(u16).?;
+            @memset(pool_u16[0 .. 512 * 128], qs.f32ToBf16(0.5));
+            @memset(pool_u16[512 * 128 .. 2048 * 128], qs.f32ToBf16(0.0));
+            const tail_u16 = exec.slot_states[slot].qsa_k_raw_tails[0].hostSlice(u16).?;
+            @memset(tail_u16[0 .. 2 * 128], qs.f32ToBf16(32.0));
+        }
+
+        const seq = [_]u32{ 90, 91, 92, 93, 94, 95, 96, 97 };
+        _ = try exec.verifyLinearChain(0, seq[0], seq[1..8], null, &tel);
+        const ver_sl_a = exec.slot_states[0].logits_f32.hostSlice(f32).?;
+        var ver_logits_a: [8][VOCAB]f32 = undefined;
+        for (0..8) |ri| @memcpy(&ver_logits_a[ri], ver_sl_a[ri * VOCAB .. (ri + 1) * VOCAB]);
+
+        for (0..8) |ri| {
+            _ = try exec.runForwardStep(1, &.{seq[ri]}, .decode_batch, true, null, &tel);
+            const pl = exec.slot_states[1].logits_f32.hostSlice(f32).?[0..VOCAB];
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(pl), std.mem.sliceAsBytes(&ver_logits_a[ri]));
+        }
+
+        // Causal sensitivity check: zero `qsa_k_raw_tails[0]` on slot 0 (still at kv_pos=8194) so
+        // block 2048's indexer score drops below blocks 0..511; row 0 MUST stay 0-ULP identical,
+        // while later rows (1..7) MUST change because block 2048 left their top-512.
+        const tail0_u16 = exec.slot_states[0].qsa_k_raw_tails[0].hostSlice(u16).?;
+        @memset(tail0_u16[0 .. 2 * 128], qs.f32ToBf16(0.0));
+        _ = try exec.verifyLinearChain(0, seq[0], seq[1..8], null, &tel);
+        const ver_sl_b = exec.slot_states[0].logits_f32.hostSlice(f32).?;
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&ver_logits_a[0]), std.mem.sliceAsBytes(ver_sl_b[0..VOCAB]));
+        var later_changed = false;
+        for (1..8) |ri| {
+            if (!std.mem.eql(u8, std.mem.sliceAsBytes(&ver_logits_a[ri]), std.mem.sliceAsBytes(ver_sl_b[ri * VOCAB .. (ri + 1) * VOCAB]))) {
+                later_changed = true;
+                break;
+            }
+        }
+        try std.testing.expect(later_changed);
+        std.debug.print("[oq4e-114] Part B PASS: 4-layer verifyLinearChain(m=8) 0-ULP vs 8x M=1 with completed block 2048 selected (row 0 invariant, rows 1..7 causally sensitive)\n", .{});
+    }
 }
 
 test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cursors, and sliced idx_k 0-ULP" {

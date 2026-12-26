@@ -58,6 +58,8 @@ pub const SparseAttention = enum {
     /// The same splits per row, new tokens in their own KV buffer.
     decode_parts_tree,
 
+    /// Every sparse decode/verify variant targets 0-ULP equality with 1-row plain decode;
+    /// bit equality is enforced by the GPU parity suites (`gpu-issue37-parity`, `gpu-step-row-invariance`).
     pub fn equalsDecode(_: SparseAttention) bool {
         return true;
     }

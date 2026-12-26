@@ -2593,6 +2593,13 @@ pub const MetalExecutor = struct {
     /// Refuses a check step of `m_verify` rows before any GPU work.
     fn checkVerifyAt(self: *const MetalExecutor, kv_pos: u32, m_verify: u32) ExecutorError!void {
         if (m_verify -| 1 > self.maxDraftAt(kv_pos)) return error.VerifyUnsupported;
+        const qsa_blk_sz: u32 = @max(self.cfg.qsa.compress_ratio, 1);
+        const dense_lim = forward_dataflow.denseTokens(self.cfg.qsa.budget, self.cfg.qsa.compress_ratio);
+        if (self.active_route == .oq4e and kv_pos >= dense_lim) {
+            if (qsa_blk_sz != 4 or self.cfg.qsa.budget != forward_dataflow.VERIFY_SERVED_QSA_BUDGET) {
+                return error.VerifyUnsupported;
+            }
+        }
     }
 
     /// Returns the cached `quickdraft.RoundLadder` measured at engine open (never calibrates on request path).
