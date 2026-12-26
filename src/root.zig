@@ -14,21 +14,28 @@ pub const rope = @import("shared/rope.zig");
 pub const suppress = @import("shared/suppress.zig");
 pub const safetensors_manifest = @import("shared/safetensors_manifest.zig");
 pub const call_telemetry = @import("shared/call_telemetry.zig");
+pub const fallback_guard = @import("shared/fallback_guard.zig");
+pub const kernel_hook = @import("qwen4_model").kernel_hook;
 pub const spec_tree = @import("shared/spec_tree.zig");
+pub const spec_decode = @import("shared/spec_decode.zig");
+pub const drafter_mtp = @import("shared/drafter_mtp.zig");
+pub const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
 pub const ple_storage = @import("shared/ple_storage.zig");
+pub const pack_fs = @import("shared/pack_fs.zig");
 pub const checkpoint_loader = @import("shared/checkpoint_loader.zig");
 pub const metal_weights = @import("shared/metal_weights.zig");
 pub const model_weights = @import("shared/model_weights.zig");
 pub const linear_dispatch = @import("shared/linear_dispatch.zig");
 pub const quickweights = @import("shared/quickweights.zig");
 pub const qwen4_math_ref = @import("shared/qwen4_math_ref.zig");
+pub const gguf_weights = @import("shared/gguf_weights.zig");
 pub const metal_executor = @import("metal_executor.zig");
+pub const rdna_executor = @import("rdna_executor.zig");
+pub const served_capture = @import("shared/served_capture.zig");
 
 comptime {
-    _ = vtable.qs_model_vtable_v1;
-    _ = engine_entry.qs_engine_v1;
-    _ = engine_entry.mlx_serve_engine_v1;
-    _ = engine_entry.qs_engine_get_v1;
+    _ = vtable.qs_model_vtable_v3;
+    _ = engine_entry.qs_engine_plugin_init_v2;
 }
 
 test {
@@ -45,7 +52,11 @@ test {
     _ = suppress;
     _ = safetensors_manifest;
     _ = call_telemetry;
+    _ = fallback_guard;
     _ = spec_tree;
+    _ = spec_decode;
+    _ = drafter_mtp;
+    _ = drafter_dflash2;
     _ = ple_storage;
     _ = checkpoint_loader;
     _ = metal_weights;
@@ -53,5 +64,7 @@ test {
     _ = linear_dispatch;
     _ = quickweights;
     _ = qwen4_math_ref;
+    _ = gguf_weights;
     _ = metal_executor;
+    _ = rdna_executor;
 }

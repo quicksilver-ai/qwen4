@@ -28,7 +28,7 @@ pub const PleConfig = struct {
     ngram_vocab_size_base: u64 = 10_000_000,
     divisible_by: u64 = 512,
     split_parts: u32 = 128,
-    seed: u64 = 10007,
+    seed: u64 = 1234,
 
     pub fn numHeads(self: PleConfig) u32 {
         if (self.ngram_size < 2) return 0;

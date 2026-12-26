@@ -5,84 +5,133 @@ This repository is the canonical reference implementation for standalone Quicksi
 ## Design Principles
 
 1. **Zero MLX, Zero Vendoring**
-   - `libqwen4.dylib` exports pure C-ABI `QsModelVtable` (`qs_model_vtable_v1`) with zero `libmlx` / `libmlxc` symbols.
-   - All shared runtime libraries (`quickengine`, `quickdraft`, `quickbatch`), core kernel groups (`quickgroup-*`), and TurboNAX v2 composable NAX/FWHT/attention cores (`davidtai/turbonax`) are declared in `quickpack.yaml` and installed via `qpk`.
-   - Model-specific kernels live strictly in `groups/qwen4_model/kernels/*.qkh.hpp` as 100% composable `quickgroup_fusion` cores (`PleGatherCore`, `Dflash2DynConvCore`, `Dflash2DynConvRmsNormCore`, `Dflash2TargetTapCore`, `MoeRouteSortCore`, `GdnConvQkNormCore`, `GdnDecayBetaCore` — 16 graphs total), verified by the anti-stub-hook audit (`tests/model_kernel_audit_test.zig`).
+   - `libqwen4.dylib` exports `qs_engine_plugin_init_v2` (direct `qsrv --engine qwen4` copy-out ABI v2) and `qs_model_vtable_v3` with zero `libmlx` / `libmlxc` symbols.
+   - All shared runtime libraries (`quicksilver`, `quickdraft`, `quickgroup_fusion`) and generic composable NAX/FWHT/attention/GDN/HC/QSA/DFlash2 kernel groups (`davidtai/turbonax`) are consumed via pinned package dependencies (`quickpack.yaml` + `build.zig.zon`).
+   - Model-specific kernels live strictly in `groups/qwen4_model/kernels/*.qkh.hpp` as 100% composable `quickgroup_fusion` cores (`PleGatherCore` with `PleDecodeQ4G32Store`, `PleGateSigCore`, `PleTreeConvAddCore`, `Dflash2DynConvCore`, `Dflash2DynConvRmsNormCore`, `Dflash2TargetTapCore`, `MoeRouteSortCore`, `GdnConvQkNormCore`, `GdnDecayBetaCore`, `QkviSplitCore`, `Hint4lUnpackG16U64Core`, `Hint8MoeDecode`, `Q4G64MoeDecode`, `QuantBf16ToQ4G64`, `ArgmaxFiniteF32`, `GpuPrefaultPagesCore`).
+   - All **33** generated `qwen4_model` Metal 4.0 KGDAG shaders are audited via LLVM Metal 4.0 AIR checks (`tools/qwen4_air_check.zig`: **0 stack allocas, 0 outlined helpers**) and the anti-stub-hook audit (`tests/model_kernel_audit_test.zig`).
 
-2. **Two First-Class Execution Routes (`routes/hint8` & `routes/oq4e`)**
-   - **`routes/hint8`** (Fast 8-bit INT8 NAX + HINT4L MoE):
-     - Consumes `turbonax_nax_int8`, `turbonax_attn` (INT8 QSA), `turbonax_qwen4` (FWHT-256 epilogues `EPI=1/2/3/4/9`, GDN chunk WY, HC mix, PLE conv), `turbonax_nax_bf16` (row-invariant Q4 draft head), and `groups/qwen4_model`.
-     - Supports `hint8-rf`, `hint4l-g16-b256f`, and `hint4xl-g16m8` checkpoints with 1-launch fused MoE routers, HINT8 / Q4-G64 LM-head linear projections, and zero-copy `uint64 [pages, 512]` resident PLE tables.
-   - **`routes/oq4e`** (Standard BF16 Affine, based on non-INT8 Qwen4 affine checkpoints):
-     - Consumes `turbonax_nax_bf16` (`Q4G64RowInvariantGemvCore`, `sigtab[65536]` exact BF16 gates/SwiGLU, dense/narrow/MoE affine loaders), `turbonax_attn` (BF16 NAX/Lane/QSA), `turbonax_qwen4`, and `groups/qwen4_model`.
-     - Zero INT8 quantization, zero FWHT-256 rotation; strict row-invariant Q4-G64 GEMV for decode/verify (`M <= 16`) and in-checkpoint Lightning MTP / DFlash2.
-   - **Fail-Closed Route Resolution (`src/route.zig`):**
+2. **Build-Time Single-Source AOT `.metallib` (`rt_jit == 0`)**
+   - `src/shared/served_capture.zig` is the single source of truth for both build-time `.metallib` generation (`tools/qwen4_aot_metallib.zig`) and load-time pipeline pre-creation (`MetalExecutor.init`).
+   - It drives the real `forward_dataflow`, `drafter_mtp`, `drafter_dflash2`, and `commitSpeculativeRound` paths across every served regime (`routes/hint8` & `routes/oq4e`, decode, linear/branching-tree verify `W=2..8`, prefill, dense masked SDPA & sparse QSA, all PLE formats) over a zero-GPU demand-paged mock backend.
+   - Every served KGDAG variant is static and compiles at build time into ONE `qwen4_served.metallib`; any unexpected runtime MSL JIT compile fails tests and logs the exact kernel name.
+
+3. **Two First-Class Execution Routes (`routes/hint8` & `routes/oq4e`)**
+   - **`routes/hint8`** (Fast 8-bit INT8 NAX + HINT4L-G16 MoE):
+     - Consumes `turbonax_nax_int8`, `turbonax_dense_int8`, `turbonax_qsa`, `turbonax_gdn`, `turbonax_hc`, `turbonax_quant`, `turbonax_dflash2`, and `groups/qwen4_model`.
+     - Single B+ transient-unpack memory path (~35.9–36.3 GiB peak memory budget on 35B-A3B, zero permanently unpacked experts / zero +30.7 GiB cached INT8 copy): decode (`M <= 3`) reads packed 4-bit HINT4L directly via fused inline-shared kernels; medium/large prefill overlaps transient unpack into reusable `BufferPlan` scratch.
+   - **`routes/oq4e`** (Standard BF16 / oQ4e Affine):
+     - Consumes `turbonax` BF16 NAX (`Q4G64RowInvariantGemvCore`, `sigtab[65536]` exact BF16 gates/SwiGLU, dense/narrow/MoE affine loaders), BF16 attention/QSA, GDN, HC, and `groups/qwen4_model`.
+     - **Zero INT8 calls**, zero FWHT-256 rotation; in-place F16→BF16 coercion on weights, norms, and Q4-G64 scales/biases; composable `PleDecodeQ4G32Store` (`groups/qwen4_model/kernels/ple_gather.qkh.hpp`) paired with streaming sharded Q4-G32/G64 PLE loading (`src/shared/model_weights.zig`); supports `quickdraft` speculative decoding on the same shared interface.
+   - **Fail-Closed Route-Pack Matching (`src/route.zig`):**
      - `route: auto` selects `hint8` or `oq4e` from `config.json`.
-     - Pinning `route: hint8` on an `oq4e` checkpoint (or vice versa) refuses loudly at `open()` before allocating GPU memory.
+     - Pinning `route: hint8` (`--variant hint8`) on an `oQ4e` checkpoint (or `route: oq4e` / `--variant oq4e` on a `HINT8`/`HINT4L` checkpoint) refuses loudly (`error.RoutePackMismatch`) at `open()` before allocating GPU memory.
 
-3. **Single-CommandBuffer Execution & Telemetry Invariants**
-   - Every forward step (`prefill`, `decode_batch`, `tree_verify`) encodes into ONE active Quicksilver `CommandBuffer` (`command_buffers == 1`, `host_sync_drains == 0`) — never issuing mid-layer `commitAndWait()` drains or hot-path weight copies.
-   - Native weight layouts (`row_major` `[N, K]` and `col_major_transposed` `[K, N]`), full scale/bias shapes, strict F32 router logits, and PLE `uint64 [pages, 512]` index limits are validated fail-closed before dispatch (`src/routes/weights.zig`, `src/shared/checkpoint_loader.zig`).
-   - `CallTelemetry` (`src/shared/call_telemetry.zig`) records atomic per-op hot-path call counts and verifies fail-closed minimum floors (`src/routes/forward_plan.zig`) so no kernel swap can silently bypass.
+4. **Single-CommandBuffer Execution, `BufferPlan`, & Cold-Start Prefault**
+   - Every forward step (`prefill`, `decode_batch`, `tree_verify`) and atomic speculative commit encodes into ONE active Quicksilver `CommandBuffer` (`cmd_bufs == 1`, `drains == 0`).
+   - `StepScratchPlan` (`BufferPlan`, `src/routes/forward_dataflow.zig`) overlays strictly sequential phases (`PHASE_PERSISTENT` + overlaid `PHASE_PLE`, `PHASE_HC`, `PHASE_ATTN`, `PHASE_MOE`), verified in lockstep with real allocations.
+   - All-arena GPU page-table prefault (`qwen4_gpu_prefault_pages_u32` + scratch/KV zeroing at end of `MetalExecutor.init`) flushes `MTLResidencySet` and eliminates first-request GPU page-fault latency.
+   - `quickweights` (`src/shared/quickweights.zig`) enforces comptime-typed layouts and single-owner arena planning (`planWeightsArenaBytes` in lockstep with `loadModelWeights`).
 
-4. **Unified Speculative Tree & PLE Rewind**
-   - `SpecTree` (`src/shared/spec_tree.zig`) represents both branching DFlash2 verify trees and linear Lightning MTP / ParallelDraft chains (branching factor 1) under one topological tree contract.
-   - `PleHistoryTracker` (`src/shared/ple_storage.zig`) snapshots and restores exact EOS-cut n-gram windows across partial-accept verify rewinds, and resolves `auto` PLE residency (`mmap` when checkpoint > 70% physical RAM, else `resident`).
+5. **Unified `quickdraft` Speculative Drafting & Branching-Tree Verification (MTP + DFlash2)**
+   - **Single Tree Representation (`src/shared/spec_tree.zig`):** `SpecTree` represents both in-checkpoint MTP linear chains (`parent[i] = i - 1`, depth `1..7`) and DFlash2 branching trees (`W=3..8`, arbitrary topological parent array, per-node `anc_masks` bitmask, and `[6 * TL]` i32 packed table `fillGdnTreeTable` matching `gdn_verify_1disp_core.qkh.hpp` bit-for-bit).
+   - **Unified Session Coordinator (`src/shared/spec_decode.zig`):** `QuickDraftSession` delegates all tree construction, slot round lifecycle, verification, EOS/budget capping, and acceptance tracking directly to `quicksilver`'s `quickdraft` package (`BatchDraftPool`, `MtpController`, `DFlash2Controller`, `TreeDraft`, `verifyGreedyWithOptions`, `AcceptanceTracker`).
+   - **Two Drafters Behind One Interface:**
+     - **MTP (`src/shared/drafter_mtp.zig`, `MtpController`):** In-checkpoint Lightning MTP drafter supporting depth `1..7`.
+     - **DFlash2 (`src/shared/drafter_dflash2.zig`, `DFlash2Controller`):** Zero-MLX 5-layer sliding-window GQA block-parallel drafter (`turbonax_dflash2` `DynConv`, `KvNormRope`, `QkvNormRope`, `AttnPartSp`/`AttnPart` + `AttnMerge`, `Swiglu`), optional load-time Q4-G64 heavy-projection quantization (`MLX_SERVE_QWEN4_DFLASH2_BITS=4`, keeping `dyn_conv.kernel_projection` and `candidate_selector.hidden_projection` in BF16), plus `candidate_selector` + `buildBestFirstTreeEv` branching-tree construction (`W=3..8`) mirroring the `mlx-serve` reference implementation.
+   - **Strictly Read-Only Branching-Tree Verify:**
+     - `draftStep` and `verifyStep` (`W=2..8`) never mutate live GPU slot state.
+     - **PLE:** Composable 0-alloca `PleTreeConvAddCore` (`groups/qwen4_model/kernels/ple_tree_conv_add.qkh.hpp`: `PleTreeConvTapDotLoader` → `PleTreeConvAddCore` → `PleTreeConvResidualStore`).
+     - **GDN:** `turbonax_gdn.encodeVerify1DispTree` (branching-tree 1-dispatch verify + per-layer replay prework `pk`, `pv`, `pg`, `conv_in`).
+     - **Full Attention / QSA:** `turbonax_qsa.encodeTreeDecSoloMultiq` (`tree_mode=true` using `SpecTree.anc_masks`) for sparse QSA, and `qs.ops.sdpaMlxBf16Masked(.full_nax_stock)` for dense masked tree SDPA.
+   - **Single-CB 4-Subsystem Atomic Path-Gather Commit:**
+     - ONE single-owner `commitSpeculativeRound` advances **GDN + Full-Attn KV/QSA + PLE + Drafter** atomically along any accepted tree path inside ONE CommandBuffer:
+       1. **GDN:** Zero-cost ping-pong flip on full-accept linear chains or `encodeDecodeReplay` path-gather along accepted tree nodes.
+       2. **Full-Attn KV/QSA:** Path-gather KV append + shared `encodeQsaAppendRawKeys`.
+       3. **PLE:** Rolling conv-state path-gather slice from `ple_conv_cat`.
+       4. **Drafter:** Atomic MTP or DFlash2 KV-ring context commit along accepted path.
+     - Zero per-subsystem rollback/rewind paths and zero depth-2 assumptions.
 
-5. **Schema-2 Serving Recipes (`recipes/metal/`)**
+6. **Purely Declarative Schema-2 Serving Recipes (`recipes/metal/`)**
+   - Recipes are strictly declarative YAML serving manifests (`schema: 2`, `target:` hardware predicates, `serve:` / `serve.engine_options`) validated against real `quickdevice.recipes.loadRecipes` + `seal` + `selectChain` (`tests/recipe_contract_test.zig`).
+   - Recipes **never overwrite KGDAGs** (`math_order`, shader overrides, and `min_*`/`max_*` predicates are explicitly forbidden and mutant-tested). Every KGDAG variant is static and build-time AOT-compiled into `qwen4_served.metallib` (`rt_jit == 0`).
 
 ```
 recipes/metal/default.yaml                  (Apple Silicon base: context=16384, route=auto)
  └── recipes/metal/apple10.yaml             (extends: default — M5 Metal 4 NAX: context=32768)
-      ├── recipes/metal/apple10-m5-ultra-512.yaml
-      ├── recipes/metal/apple10@hint8.yaml  (pins route: hint8)
-      └── recipes/metal/apple10@oq4e.yaml   (pins route: oq4e)
+      ├── recipes/metal/apple10-m5-ultra-512.yaml         (prefill_chunk: 18432)
+      ├── recipes/metal/apple10@hint8.yaml                (pins route: hint8)
+      │    └── recipes/metal/apple10-m5-ultra-512@hint8.yaml (prefill_chunk: 18432 + route: hint8)
+      └── recipes/metal/apple10@oq4e.yaml                 (pins route: oq4e)
+           └── recipes/metal/apple10-m5-ultra-512@oq4e.yaml  (prefill_chunk: 18432 + route: oq4e)
 ```
+
+7. **Diagnostics & Runtime Safety**
+   - **`MLX_SERVE_QWEN4_FALLBACK_DEBUG=warn|strict|off` (`src/shared/fallback_guard.zig`):** Zero overhead on fast paths; invoked only if real-model (`H >= 2048`) execution enters a slow/generic fallback site (`moe_m1_generic`, `moe_trunk_generic`, `gdn_scalar_fallback`, `attn_unfused_prep`, `lm_head_spec_no_q2`, `dflash2_lm_head_no_q2`, etc.). `warn` (default) emits `qwen4[SLOW_FALLBACK]` once per site; `strict` fails closed with `error.SlowFallbackRefused`.
+   - **`-Dkernel-debug-hook` (`groups/qwen4_model/src/kernel_hook.zig`):** Compile-time gated per-kernel dispatch observer (`false` by default in `Release*` → `inline fn emit` compiles to zero instructions and zero branches in `ReleaseFast`; when enabled, supports custom test hooks or `MLX_SERVE_QWEN4_KERNEL_LOG=1|fallback`).
 
 ## Directory Layout
 
 ```
 qwen4/
-├── quickpack.yaml                     # Package manifest & qpk dependencies (zero vendoring)
-├── build.zig                          # Builds libqwen4.dylib + 100% host/audit/ABI test suites
-├── recipes/metal/*.yaml               # Schema-2 serving recipes & route-pin variants
-├── groups/qwen4_model/                # Qwen4-only composable KGDAG cores (16 graphs)
+├── quickpack.yaml                     # Package manifest & qpk entrypoints (`qs_engine_plugin_init_v2`)
+├── build.zig                          # Builds libqwen4.dylib, AOT .metallib, AIR lint, host & GPU tests
+├── recipes/metal/*.yaml               # Purely declarative Schema-2 serving recipes & fail-closed route pins
+├── tools/
+│   ├── qwen4_fusion_gen.zig           # Build-time KGDAG -> Metal 4.0 shader generator
+│   ├── qwen4_aot_metallib.zig         # Single-source build-time AOT qwen4_served.metallib builder
+│   └── qwen4_air_check.zig            # LLVM Metal 4.0 AIR linter (33 shaders: 0 allocas, 0 outlined helpers)
+├── groups/qwen4_model/                # Qwen4-only composable KGDAG cores
 │   ├── quickpack.yaml
 │   ├── backends.tsv
+│   ├── src/
+│   │   ├── graphs.zig                 # Static KGDAG graph definitions
+│   │   ├── dispatch.zig               # Comptime-typed op_contract dispatch wrappers
+│   │   └── kernel_hook.zig            # Compile-time gated `-Dkernel-debug-hook` (0 overhead in ReleaseFast)
 │   └── kernels/
-│       ├── ple_gather.qkh.hpp
-│       ├── dflash2_dyn_conv.qkh.hpp
-│       ├── dflash2_target_tap.qkh.hpp
-│       ├── moe_route_sort.qkh.hpp
-│       └── gdn_prep.qkh.hpp
+│       ├── ple_gather.qkh.hpp         # `PleGatherCore` + BF16 / HINT4L / HINT4XL / `PleDecodeQ4G32Store`
+│       ├── ple_gate_sig.qkh.hpp       # `PleGateSigCore`
+│       ├── ple_tree_conv_add.qkh.hpp  # 0-alloca branching-tree `PleTreeConvAddCore`
+│       ├── dflash2_dyn_conv.qkh.hpp   # `Dflash2DynConvCore` + `Dflash2DynConvRmsNormCore`
+│       ├── dflash2_target_tap.qkh.hpp # `Dflash2TargetTapCore`
+│       ├── gdn_prep.qkh.hpp           # GDN conv/QK-norm/decay-beta/stock cores
+│       ├── hint4l_unpack_g16_u64.qkh.hpp
+│       ├── hint8_moe_decode.qkh.hpp   # Fused HINT8/HINT4L decode MoE S1/S2
+│       ├── q4_g64_moe_decode.qkh.hpp  # Fused BF16 Q4-G64 decode MoE S1/S2
+│       ├── moe_route_sort.qkh.hpp     # F32/BF16 router top-k & expert sort
+│       ├── qkvi_split.qkh.hpp         # Fused Q/K/V/indexer split
+│       ├── quant_bf16_to_q4_g64.qkh.hpp
+│       ├── argmax_finite_f32.qkh.hpp  # 2-stage finite greedy argmax
+│       └── gpu_prefault_pages.qkh.hpp # All-arena GPU page-table prefault
 ├── src/
 │   ├── config.zig                     # Dual-pack config.json parser
 │   ├── route.zig                      # Fail-closed route resolver (auto / hint8 / oq4e)
 │   ├── engine.zig                     # Engine lifecycle, slot pool & memory budget enforcement
-│   ├── metal_executor.zig             # Single-CB live Metal 4.0 executor & per-slot state
-│   ├── vtable.zig                     # Exported C-ABI QsModelVtable (`qs_model_vtable_v1`)
+│   ├── engine_entry.zig               # Exported `qs_engine_plugin_init_v2` own-thread runtime + quickdraft loop
+│   ├── metal_executor.zig             # Single-CB live Metal 4.0 executor, prefault & atomic 4-subsystem commit
+│   ├── vtable.zig                     # Exported copy-out C-ABI QsModelVtable (`qs_model_vtable_v3`)
 │   ├── kv_cache.zig                   # Exact per-slot KV / GDN / QSA byte accounting
 │   ├── routes/
 │   │   ├── hint8/plan.zig             # HINT8 / HINT4L composable KGDAG layer bindings
 │   │   ├── oq4e/plan.zig              # BF16 affine composable KGDAG layer bindings
 │   │   ├── weights.zig                # Native layout, Q4/HINT8/HINT4L, F32-router, PLE validators
-│   │   ├── forward_plan.zig           # Single-CB step planner, F32 scratch sizer, telemetry floors
-│   │   ├── forward_dataflow.zig       # Real tensor-to-tensor single-CB forward pass (hint8 & oq4e)
-│   │   ├── gpu_step.zig               # Low-level single-CB KGDAG step runner
-│   │   ├── types.zig
-│   │   └── root.zig
+│   │   ├── forward_plan.zig           # Single-CB step planner & telemetry floors
+│   │   ├── forward_dataflow.zig       # BufferPlan + single-CB forward pass (hint8 & oq4e + tree verify)
+│   │   └── gpu_step.zig               # Low-level single-CB KGDAG step runner
 │   └── shared/
 │       ├── checkpoint_loader.zig      # Multi-shard SafeTensors indexer & route validator
-│       ├── model_weights.zig          # Zero-MLX SafeTensors loader (+1 delta norm, inv_hc, sigtab)
+│       ├── model_weights.zig          # Zero-MLX SafeTensors loader (trunk + MTP + sharded Q4-G32 PLE)
+│       ├── metal_weights.zig          # GPU weight upload & residency helpers
+│       ├── quickweights.zig           # Comptime-typed weight/state layout contracts
+│       ├── served_capture.zig         # Single-source AOT .metallib capture & load-time PSO warmer
+│       ├── spec_tree.zig              # Unified `SpecTree` (linear MTP + branching DFlash2 trees)
+│       ├── spec_decode.zig            # `quickdraft`-backed `QuickDraftSession` + `VerifyCaptureState`
+│       ├── drafter_mtp.zig            # In-checkpoint Lightning MTP drafter + shared QSA raw-key commit
+│       ├── drafter_dflash2.zig        # Zero-MLX DFlash2 drafter + `candidate_selector` + `buildBestFirstTreeEv`
+│       ├── fallback_guard.zig         # `MLX_SERVE_QWEN4_FALLBACK_DEBUG=warn|strict|off`
 │       ├── linear_dispatch.zig        # Unified single-encoder BF16 / HINT8 / Q4-G64 linear dispatch
 │       ├── qwen4_math_ref.zig         # Independent pure-Zig f64 mathematical reference oracle
 │       ├── safetensors_manifest.zig   # Binary SafeTensors header parser
 │       ├── ple_hash.zig               # Prime-vocab SplitMix64 NgramHash + EOS cut
-│       ├── ple_storage.zig            # 70% RAM auto residency + speculative history rewind
-│       ├── spec_tree.zig              # Unified MTP chain & DFlash2 tree + greedy verify
-│       ├── qsa_geom.zig               # QSA pooled-K / top-K block geometry
-│       ├── rope.zig                   # Partial RoPE inverse-frequency math
-│       ├── suppress.zig               # Token suppression mask
-│       └── call_telemetry.zig         # Atomic per-op call counters & fail-closed min-call gate
-└── tests/                             # 100% coverage unit, audit, recipe, ABI & loader tests
+│       └── ple_storage.zig            # PLE table storage & rolling history
+└── tests/                             # Host unit, ABI, Schema-2 recipe, AIR/hook audit & live Apple10 GPU suites
 ```

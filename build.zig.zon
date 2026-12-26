@@ -18,21 +18,17 @@
         "THIRD-PARTY-MLX.txt",
     },
     .dependencies = .{
-        // Pinned Quicksilver runtime + op_contract + quickgroup_fusion matching turbonax main (3bce9200).
+        // Single unified Quicksilver pin (runtime, op_contract, quickgroup_fusion, quickdraft,
+        // qslifecycle with KillableRef.release UAF fix 3eff3b084, quickpack, fsopen, and Engine/Model ABI;
+        // aligned 1:1 with turbonax for single-copy module identity).
         .quicksilver = .{
-            .url = "https://github.com/quicksilver-ai/quicksilver/archive/124d398fd7c106eb828db25909b81478fe63fdf1.tar.gz",
-            .hash = "quicksilver-0.1.0-v3PSM8SCkgGzBLJ_c3gGyRpMOilsDqMTj0doMkY21NWu",
+            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#42bdcdba9b4eb5b2ddd815d4fcff447fe2d76d3f",
+            .hash = "quicksilver-0.1.0-v3PSM-lt-wLutKz-8SU5Ti4dLQXLjQ-ISkPUD87CKWyr",
         },
-        // Merged TurboNAX main (3bce9200): turbonax_qsa (#43), turbonax_gdn (#42), turbonax_nax_int8 (#40/#41).
+        // Single pinned TurboNAX main (aligned with unified quicksilver 42bdcdba via turbonax#139).
         .turbonax = .{
-            .url = "git+https://github.com/davidtai/turbonax.git#3bce92008d57253fee75ae8f5ec82dff782c492a",
-            .hash = "turbonax-0.1.0-1X9VxMESygBZEdPXc3fO-4Y2ar8o1SeMMj-KcpZTYv_T",
-        },
-        // Staging branch (#33, aligned to quicksilver 124d398f) ONLY for not-yet-split families
-        // (nax_bf16, dense/MoE int8, HC, PLE, D=128/256 row quant); shrinks as remaining PRs land on main.
-        .turbonax_staging = .{
-            .url = "git+https://github.com/davidtai/turbonax.git#b215413879119ec813888093a4bea33e4f3663e1",
-            .hash = "turbonax-0.2.0-1X9VxOG0MAD5WZULB-K_IM7smmjlQVOO4Bs3qWlja2M5",
+            .url = "git+https://github.com/davidtai/turbonax.git#6123e9e724c5e4efc190e7b3914c6467636c7e91",
+            .hash = "turbonax-0.1.0-1X9VxHwJbQGerJwSzrsXs2o2Po3ximJBjPef7Mtu8QfU",
         },
     },
 }

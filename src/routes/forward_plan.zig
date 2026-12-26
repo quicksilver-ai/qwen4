@@ -38,7 +38,7 @@ pub const ExpectedCallFloor = struct {
         if (self.moe_stage2 > 0) try t.requireAtLeast(.moe_stage2, self.moe_stage2);
         if (self.lm_head > 0) try t.requireAtLeast(.lm_head, self.lm_head);
         if (self.sigtab_gate > 0) try t.requireAtLeast(.sigtab_gate, self.sigtab_gate);
-        if (self.q4_row_inv > 0) try t.requireAtLeast(.q4_row_inv, self.q4_row_inv);
+        if (self.q4_row_inv > 0) try t.requireCombinedAtLeast(.q4_row_inv, .affine_small_m, self.q4_row_inv);
     }
 };
 
@@ -103,6 +103,8 @@ pub fn planStep(
     const route_extra: u64 = switch (active_route) {
         .hint8 => alignUp(m * h * 3 + (h / 256) * m * 4, 4096),
         .oq4e => alignUp(m * h * 2, 4096),
+        // RDNA GGUF: 40-byte Q8_1 activations (`m * (h/32) * 40`) + 64 KiB `einfo` worklists + slot tables.
+        .rdna_gguf => alignUp(m * (h / 32) * 40 + 65536 + m * top_k * 12, 4096),
     };
     // - Logits / block-argmax scratch (prefill only computes final-token logits; decode/verify computes all M rows)
     const logits_rows: u64 = if (regime == .prefill) 1 else m;

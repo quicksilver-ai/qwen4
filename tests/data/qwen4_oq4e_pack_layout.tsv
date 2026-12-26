@@ -1,0 +1,90 @@
+# Per-tensor layout of Qwen4-35B-A3B-oQ4e-mtp, read from its safetensors headers and config.json
+# on 2026-12-24: names, dtypes, bits, group sizes and shapes. No weights. Vision tower left out.
+#
+# q = MLX affine matrix: base name, layers, shards, bits, group size, where the config gives the
+#     format (its own entry, or the pack default 4/64), logical shape [..., n, k].
+#     Stored as .weight U32 [..., n, k*bits/32] with .scales and .biases BF16 [..., n, k/group].
+# t = plain tensor: full name, layers, 1, dtype, -, -, shape.
+# Layers: all = 0..39, full = 3,7,..39, gdn = the others, - = not in a trunk layer.
+q	language_model.lm_head	-	1	6	64	override	248320x2048
+q	language_model.model.embed_tokens	-	1	8	64	override	248320x2048
+t	language_model.model.hyper_connection_mixer.hc_norm.weight	-	1	BF16	-	-	8192
+q	language_model.model.hyper_connection_mixer.input_mix_weight_down	-	1	8	64	override	256x8192
+q	language_model.model.hyper_connection_mixer.input_mix_weight_up	-	1	8	64	override	8192x256
+q	language_model.model.layers.L.attn_hyper_connection.block_inject_weight	all	1	8	64	override	4x8192
+t	language_model.model.layers.L.attn_hyper_connection.hc_norm.weight	all	1	BF16	-	-	8192
+q	language_model.model.layers.L.attn_hyper_connection.input_mix_weight_down	all	1	8	64	override	256x8192
+q	language_model.model.layers.L.attn_hyper_connection.input_mix_weight_up	all	1	8	64	override	8192x256
+t	language_model.model.layers.L.linear_attn.A_log	gdn	1	BF16	-	-	32
+t	language_model.model.layers.L.linear_attn.conv1d.weight	gdn	1	BF16	-	-	8192x4x1
+t	language_model.model.layers.L.linear_attn.dt_bias	gdn	1	BF16	-	-	32
+q	language_model.model.layers.L.linear_attn.in_proj_a	gdn	1	8	64	override	32x2048
+q	language_model.model.layers.L.linear_attn.in_proj_b	gdn	1	8	64	override	32x2048
+q	language_model.model.layers.L.linear_attn.in_proj_qkv	gdn	1	8	64	override	8192x2048
+q	language_model.model.layers.L.linear_attn.in_proj_z	gdn	1	8	64	override	4096x2048
+t	language_model.model.layers.L.linear_attn.norm.weight	gdn	1	BF16	-	-	128
+q	language_model.model.layers.L.linear_attn.out_proj	gdn	1	8	64	override	2048x4096
+t	language_model.model.layers.L.mlp.gate.weight	all	1	BF16	-	-	256x2048
+q	language_model.model.layers.L.mlp.shared_expert.down_proj	all	1	8	128	override	2048x512
+q	language_model.model.layers.L.mlp.shared_expert.gate_proj	all	1	8	128	override	512x2048
+q	language_model.model.layers.L.mlp.shared_expert.up_proj	all	1	8	128	override	512x2048
+q	language_model.model.layers.L.mlp.shared_expert_gate	all	1	8	64	override	1x2048
+q	language_model.model.layers.L.mlp.switch_mlp.down_proj	all	1	4	64	default	256x2048x512
+q	language_model.model.layers.L.mlp.switch_mlp.gate_proj	all	1	4	64	default	256x512x2048
+q	language_model.model.layers.L.mlp.switch_mlp.up_proj	all	1	4	64	default	256x512x2048
+q	language_model.model.layers.L.mlp_hyper_connection.block_inject_weight	all	1	8	64	override	4x8192
+t	language_model.model.layers.L.mlp_hyper_connection.hc_norm.weight	all	1	BF16	-	-	8192
+q	language_model.model.layers.L.mlp_hyper_connection.input_mix_weight_down	all	1	8	64	override	256x8192
+q	language_model.model.layers.L.mlp_hyper_connection.input_mix_weight_up	all	1	8	64	override	8192x256
+t	language_model.model.layers.L.ple.conv1d.weight	1	1	BF16	-	-	8192x4x1
+q	language_model.model.layers.L.ple.key_proj	1	1	8	64	override	8192x2048
+t	language_model.model.layers.L.ple.norm_conv.weight	1	1	BF16	-	-	8192
+t	language_model.model.layers.L.ple.norm_key.weight	1	1	BF16	-	-	8192
+t	language_model.model.layers.L.ple.norm_query.weight	1	1	BF16	-	-	8192
+t	language_model.model.layers.L.ple.ple_embedding.layer_multipliers	1	1	I64	-	-	3
+q	language_model.model.layers.L.ple.ple_embedding.ngram_embedding.shards.S	1	128	4	32	override	1250028x128
+t	language_model.model.layers.L.ple.ple_embedding.ngram_embedding.weight_scale	1	1	BF16	-	-	1
+t	language_model.model.layers.L.ple.ple_embedding.ngram_heads_offsets	1	1	I64	-	-	16
+t	language_model.model.layers.L.ple.ple_embedding.ngram_heads_vocab_sizes	1	1	I64	-	-	16
+q	language_model.model.layers.L.ple.value_proj	1	1	8	64	override	2048x2048
+q	language_model.model.layers.L.self_attn.indexer.index_qk_proj	full	1	8	64	override	640x2048
+t	language_model.model.layers.L.self_attn.indexer.k_layernorm.weight	full	1	BF16	-	-	128
+t	language_model.model.layers.L.self_attn.indexer.q_layernorm.weight	full	1	BF16	-	-	128
+t	language_model.model.layers.L.self_attn.k_norm.weight	full	1	BF16	-	-	256
+q	language_model.model.layers.L.self_attn.k_proj	full	1	8	64	override	512x2048
+q	language_model.model.layers.L.self_attn.o_proj	full	1	8	64	override	2048x4096
+t	language_model.model.layers.L.self_attn.q_norm.weight	full	1	BF16	-	-	256
+q	language_model.model.layers.L.self_attn.q_proj	full	1	8	64	override	8192x2048
+q	language_model.model.layers.L.self_attn.v_proj	full	1	8	64	override	512x2048
+q	mtp.fc_embedding	-	1	8	64	override	2048x2048
+q	mtp.fc_hidden	-	1	8	64	override	2048x2048
+t	mtp.hyper_connection_mixer.hc_norm.weight	-	1	BF16	-	-	8192
+q	mtp.hyper_connection_mixer.input_mix_weight_down	-	1	8	64	override	256x8192
+q	mtp.hyper_connection_mixer.input_mix_weight_up	-	1	8	64	override	8192x256
+q	mtp.layers.0.attn_hyper_connection.block_inject_weight	-	1	8	64	override	4x8192
+t	mtp.layers.0.attn_hyper_connection.hc_norm.weight	-	1	BF16	-	-	8192
+q	mtp.layers.0.attn_hyper_connection.input_mix_weight_down	-	1	8	64	override	256x8192
+q	mtp.layers.0.attn_hyper_connection.input_mix_weight_up	-	1	8	64	override	8192x256
+t	mtp.layers.0.mlp.gate.weight	-	1	BF16	-	-	256x2048
+q	mtp.layers.0.mlp.shared_expert.down_proj	-	1	8	128	override	2048x512
+q	mtp.layers.0.mlp.shared_expert.gate_proj	-	1	8	128	override	512x2048
+q	mtp.layers.0.mlp.shared_expert.up_proj	-	1	8	128	override	512x2048
+q	mtp.layers.0.mlp.shared_expert_gate	-	1	8	64	override	1x2048
+q	mtp.layers.0.mlp.switch_mlp.down_proj	-	1	4	64	default	256x2048x512
+q	mtp.layers.0.mlp.switch_mlp.gate_proj	-	1	4	64	default	256x512x2048
+q	mtp.layers.0.mlp.switch_mlp.up_proj	-	1	4	64	default	256x512x2048
+q	mtp.layers.0.mlp_hyper_connection.block_inject_weight	-	1	8	64	override	4x8192
+t	mtp.layers.0.mlp_hyper_connection.hc_norm.weight	-	1	BF16	-	-	8192
+q	mtp.layers.0.mlp_hyper_connection.input_mix_weight_down	-	1	8	64	override	256x8192
+q	mtp.layers.0.mlp_hyper_connection.input_mix_weight_up	-	1	8	64	override	8192x256
+q	mtp.layers.0.self_attn.indexer.index_qk_proj	-	1	8	64	override	640x2048
+t	mtp.layers.0.self_attn.indexer.k_layernorm.weight	-	1	BF16	-	-	128
+t	mtp.layers.0.self_attn.indexer.q_layernorm.weight	-	1	BF16	-	-	128
+t	mtp.layers.0.self_attn.k_norm.weight	-	1	BF16	-	-	256
+q	mtp.layers.0.self_attn.k_proj	-	1	8	64	override	512x2048
+q	mtp.layers.0.self_attn.o_proj	-	1	8	64	override	2048x4096
+t	mtp.layers.0.self_attn.q_norm.weight	-	1	BF16	-	-	256
+q	mtp.layers.0.self_attn.q_proj	-	1	8	64	override	8192x2048
+q	mtp.layers.0.self_attn.v_proj	-	1	8	64	override	512x2048
+t	mtp.pre_fc_norm_embedding.weight	-	1	BF16	-	-	2048
+t	mtp.pre_fc_norm_hidden.weight	-	1	BF16	-	-	8192

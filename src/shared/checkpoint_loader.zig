@@ -13,6 +13,9 @@ const st = @import("safetensors_manifest.zig");
 const config = @import("../config.zig");
 const route = @import("../route.zig");
 const weights = @import("../routes/weights.zig");
+const pack_fs = @import("pack_fs.zig");
+
+pub const ReadShardError = error{ ShardOpenFailed, ShardReadFailed, OutOfMemory };
 
 pub const IndexedTensor = struct {
     shard_index: u32,
@@ -22,7 +25,10 @@ pub const IndexedTensor = struct {
 
 pub const CheckpointIndex = struct {
     allocator: Allocator,
-    shard_paths: [][]u8,
+    /// The open folder that holds the shards. Null only for an index built in memory by a test.
+    pack: ?pack_fs.ModelPack = null,
+    /// Bare file names inside `pack`.
+    shard_names: [][]u8,
     manifests: []st.HeaderManifest,
     tensors: std.StringHashMapUnmanaged(IndexedTensor),
     ple_shard_count: u32,
@@ -34,8 +40,24 @@ pub const CheckpointIndex = struct {
         self.tensors.deinit(self.allocator);
         for (self.manifests) |*m| m.deinit();
         self.allocator.free(self.manifests);
-        for (self.shard_paths) |p| self.allocator.free(p);
-        self.allocator.free(self.shard_paths);
+        pack_fs.freeNames(self.allocator, self.shard_names);
+        if (self.pack) |*p| p.deinit();
+    }
+
+    pub fn openShard(self: *const CheckpointIndex, shard_index: u32) error{ ShardOpenFailed, OutOfMemory }!pack_fs.Shard {
+        if (shard_index >= self.shard_names.len) return error.ShardOpenFailed;
+        const pack = if (self.pack) |*p| p else return error.ShardOpenFailed;
+        return pack.openShard(self.shard_names[shard_index]) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.ShardOpenFailed,
+        };
+    }
+
+    /// Fills `dst` from byte `offset` of a shard.
+    pub fn readShard(self: *const CheckpointIndex, shard_index: u32, offset: u64, dst: []u8) ReadShardError!void {
+        var shard = try self.openShard(shard_index);
+        defer shard.close();
+        shard.readAt(offset, dst) catch return error.ShardReadFailed;
     }
 
     pub fn get(self: *const CheckpointIndex, name: []const u8) ?IndexedTensor {
@@ -57,36 +79,63 @@ pub const LoadIndexError = st.ParseError || weights.ValidationError || error{
     DuplicateTensorName,
     MissingRequiredTensor,
     InvalidIndexJson,
+    /// A shard name in `model.safetensors.index.json` is not a bare file name.
+    UnsafeShardName,
+    /// The model folder or a weight file exists but cannot be read.
+    WeightsUnreadable,
 };
 
-fn readSafetensorsHeaderFromFile(allocator: Allocator, io: std.Io, path: []const u8) LoadIndexError!st.HeaderManifest {
-    const cwd = std.Io.Dir.cwd();
-    const f = cwd.openFile(io, path, .{}) catch return error.ShardReadFailed;
-    defer f.close(io);
+/// True if the folder holds `model.safetensors` or `model.safetensors.index.json`. False only if
+/// they, or the folder, do not exist.
+pub fn probeSafetensorsWeights(allocator: Allocator, model_dir: []const u8) error{ WeightsUnreadable, OutOfMemory }!bool {
+    var pack = pack_fs.ModelPack.open(allocator, model_dir) catch |err| return switch (err) {
+        error.NotFound => false,
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.WeightsUnreadable,
+    };
+    defer pack.deinit();
+    for ([_][]const u8{ "model.safetensors.index.json", "model.safetensors" }) |name| {
+        const found = pack.exists(name) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.WeightsUnreadable,
+        };
+        if (found) return true;
+    }
+    return false;
+}
+
+fn readSafetensorsHeader(allocator: Allocator, pack: *const pack_fs.ModelPack, name: []const u8) LoadIndexError!st.HeaderManifest {
+    var shard = pack.openShard(name) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.ShardReadFailed,
+    };
+    defer shard.close();
+    if (shard.size() < 8) return error.TruncatedHeader;
 
     var len_buf: [8]u8 = undefined;
-    var rdr = f.reader(io, &.{});
-    rdr.interface.readSliceAll(&len_buf) catch return error.TruncatedHeader;
+    shard.readAt(0, &len_buf) catch return error.ShardReadFailed;
     const hdr_len = std.mem.readInt(u64, &len_buf, .little);
     if (hdr_len == 0 or hdr_len > st.MAX_HEADER_BYTES) return error.HeaderTooLarge;
+    if (hdr_len > shard.size() - 8) return error.TruncatedHeader;
 
     const full_buf = try allocator.alloc(u8, 8 + @as(usize, @intCast(hdr_len)));
     defer allocator.free(full_buf);
-    @memcpy(full_buf[0..8], &len_buf);
-    rdr.interface.readSliceAll(full_buf[8..]) catch return error.TruncatedHeader;
+    shard.readAt(0, full_buf) catch return error.ShardReadFailed;
 
     return st.parseSafetensorsHeader(allocator, full_buf);
 }
 
-fn collectShardNames(allocator: Allocator, io: std.Io, model_dir: []const u8) LoadIndexError![][]u8 {
-    const cwd = std.Io.Dir.cwd();
-
-    const idx_path = try std.fs.path.join(allocator, &.{ model_dir, "model.safetensors.index.json" });
-    defer allocator.free(idx_path);
-
-    if (cwd.readFileAlloc(io, idx_path, allocator, .limited(32 * 1024 * 1024))) |idx_bytes| {
+fn collectShardNames(allocator: Allocator, pack: *const pack_fs.ModelPack) LoadIndexError![][]u8 {
+    const idx_bytes_opt = pack.readOptional(allocator, "model.safetensors.index.json", 32 * 1024 * 1024) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.IndexFileReadFailed,
+    };
+    if (idx_bytes_opt) |idx_bytes| {
         defer allocator.free(idx_bytes);
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, idx_bytes, .{}) catch return error.InvalidIndexJson;
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, idx_bytes, .{}) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.InvalidIndexJson,
+        };
         defer parsed.deinit();
         if (parsed.value != .object) return error.InvalidIndexJson;
         const wm = parsed.value.object.get("weight_map") orelse return error.InvalidIndexJson;
@@ -105,33 +154,48 @@ fn collectShardNames(allocator: Allocator, io: std.Io, model_dir: []const u8) Lo
             if (kv.value_ptr.* != .string) return error.InvalidIndexJson;
             const fname = kv.value_ptr.string;
             if (seen.contains(fname)) continue;
-            const full = try std.fs.path.join(allocator, &.{ model_dir, fname });
-            errdefer allocator.free(full);
+            if (!pack_fs.isSafeName(fname)) {
+                std.log.warn("qwen4: '{s}/model.safetensors.index.json' names a shard outside the folder", .{pack.path});
+                return error.UnsafeShardName;
+            }
+            const name = try allocator.dupe(u8, fname);
+            errdefer allocator.free(name);
             try seen.put(allocator, fname, {});
-            try out.append(allocator, full);
+            try out.append(allocator, name);
         }
         if (out.items.len == 0) return error.NoSafetensorsFound;
         return out.toOwnedSlice(allocator);
-    } else |_| {}
+    }
 
-    const single_path = try std.fs.path.join(allocator, &.{ model_dir, "model.safetensors" });
-    errdefer allocator.free(single_path);
-    cwd.access(io, single_path, .{}) catch return error.NoSafetensorsFound;
+    const has_single = pack.exists("model.safetensors") catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.ShardReadFailed,
+    };
+    if (!has_single) return error.NoSafetensorsFound;
     const out = try allocator.alloc([]u8, 1);
-    out[0] = single_path;
+    errdefer allocator.free(out);
+    out[0] = try allocator.dupe(u8, "model.safetensors");
     return out;
 }
 
 /// Indexes all SafeTensors shards in `model_dir` (header-only reads, zero tensor data I/O).
 pub fn indexCheckpointDir(allocator: Allocator, model_dir: []const u8) LoadIndexError!CheckpointIndex {
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const shard_paths = try collectShardNames(allocator, io, model_dir);
-    errdefer {
-        for (shard_paths) |p| allocator.free(p);
-        allocator.free(shard_paths);
-    }
+    const pack = pack_fs.ModelPack.open(allocator, model_dir) catch |err| return switch (err) {
+        error.NotFound => error.NoSafetensorsFound,
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.WeightsUnreadable,
+    };
+    return indexCheckpointPack(allocator, pack);
+}
 
-    const manifests = try allocator.alloc(st.HeaderManifest, shard_paths.len);
+/// Like `indexCheckpointDir`, for an open folder. Takes `pack`, also if it fails.
+pub fn indexCheckpointPack(allocator: Allocator, pack_in: pack_fs.ModelPack) LoadIndexError!CheckpointIndex {
+    var pack = pack_in;
+    errdefer pack.deinit();
+    const shard_names = try collectShardNames(allocator, &pack);
+    errdefer pack_fs.freeNames(allocator, shard_names);
+
+    const manifests = try allocator.alloc(st.HeaderManifest, shard_names.len);
     var loaded_cnt: usize = 0;
     errdefer {
         for (manifests[0..loaded_cnt]) |*m| m.deinit();
@@ -146,8 +210,8 @@ pub fn indexCheckpointDir(allocator: Allocator, model_dir: []const u8) LoadIndex
     var has_mtp = false;
     var has_dflash2 = false;
 
-    for (shard_paths, 0..) |sp, si| {
-        manifests[si] = try readSafetensorsHeaderFromFile(allocator, io, sp);
+    for (shard_names, 0..) |name, si| {
+        manifests[si] = try readSafetensorsHeader(allocator, &pack, name);
         loaded_cnt = si + 1;
         for (manifests[si].entries) |ent| {
             if (st.parsePleShardName(ent.name) != null) {
@@ -171,7 +235,8 @@ pub fn indexCheckpointDir(allocator: Allocator, model_dir: []const u8) LoadIndex
 
     return .{
         .allocator = allocator,
-        .shard_paths = shard_paths,
+        .pack = pack,
+        .shard_names = shard_names,
         .manifests = manifests,
         .tensors = tensors,
         .ple_shard_count = ple_shards,
@@ -249,6 +314,11 @@ pub fn validateLinearProjection(
                 if (w_dt != .bf16 and w_dt != .f16) return error.WeightDtypeMismatch;
                 if (w_ent.shape[0] != n_dim or w_ent.shape[1] != k_dim) return error.InvalidDimensions;
             }
+        },
+        .rdna_gguf => {
+            // RDNA GGUF checkpoints store quantized blocks in GGUF container tensors (Q4_0/Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS),
+            // validated through `quickformats.GgufFile` rather than Safetensors float/affine layouts.
+            return error.WeightDtypeMismatch;
         },
     }
 }

@@ -59,22 +59,22 @@ const OQ4E_CFG =
     \\}
 ;
 
-fn dummyLog(_: *anyopaque, _: u8, _: vt.Str) callconv(.c) void {}
+fn dummyLog(_: *anyopaque, _: *const vt.LogMsg) callconv(.c) void {}
 fn dummyWake(_: *anyopaque) callconv(.c) void {}
 
 test "vtable: exported C-ABI validates and probes both hint8 and oq4e fail-closed" {
-    const ptr = vt.qs_model_vtable_v1();
-    try testing.expect(ptr.validate());
-    try testing.expectEqualStrings("qwen4", ptr.name.slice());
+    const tbl = vt.loadVtableV3();
+    try testing.expect(tbl.validate());
+    try testing.expectEqualStrings("qwen4", tbl.nameSlice());
 
     var verdict: vt.Verdict = .{};
-    try testing.expect(ptr.probe(vt.Str.of("/tmp/m"), vt.Str.of(HINT8_CFG), &verdict));
+    try testing.expect(tbl.probe.?(vt.Str.of("/tmp/m"), vt.Str.of(HINT8_CFG), &verdict));
     try testing.expect(verdict.isOk());
 
-    try testing.expect(ptr.probe(vt.Str.of("/tmp/m"), vt.Str.of(OQ4E_CFG), &verdict));
+    try testing.expect(tbl.probe.?(vt.Str.of("/tmp/m"), vt.Str.of(OQ4E_CFG), &verdict));
     try testing.expect(verdict.isOk());
 
-    try testing.expect(!ptr.probe(vt.Str.of("/tmp/m"), vt.Str.of("{\"model_type\":\"llama\"}"), &verdict));
+    try testing.expect(!tbl.probe.?(vt.Str.of("/tmp/m"), vt.Str.of("{\"model_type\":\"llama\"}"), &verdict));
     try testing.expectEqual(vt.Verdict.Code.unsupported, verdict.code);
 }
 
@@ -94,7 +94,7 @@ test "vtable: open, load_bytes, cross-route refusal, slot lifecycle, memory_stat
         .wake = dummyWake,
     };
 
-    const ptr = vt.qs_model_vtable_v1();
+    const ptr = vt.loadVtableV3();
 
     // load_bytes + context_for
     const open_args: vt.Open = .{
@@ -109,7 +109,7 @@ test "vtable: open, load_bytes, cross-route refusal, slot lifecycle, memory_stat
         .host = &host,
     };
     var bytes: u64 = 0;
-    try testing.expect(ptr.load_bytes(&open_args, &bytes).isOk());
+    try testing.expect(ptr.load_bytes.?(&open_args, &bytes).isOk());
     try testing.expect(bytes > 0);
 
     var ctx_out: u32 = 0;
@@ -121,39 +121,39 @@ test "vtable: open, load_bytes, cross-route refusal, slot lifecycle, memory_stat
     bad_args.options_json = vt.Str.of("{\"route\":\"oq4e\"}");
     var info: vt.QsModelInfo = .{};
     var verdict: vt.Verdict = .{};
-    try testing.expect(ptr.open(&bad_args, &info, &verdict) == null);
+    try testing.expect(ptr.open.?(&bad_args, &info, &verdict) == null);
     try testing.expectEqual(vt.Verdict.Code.unsupported, verdict.code);
 
     // Valid open -> alloc_slot -> memory_stats -> report_json -> rewind_slot -> free_slot -> close
-    const model = ptr.open(&open_args, &info, &verdict) orelse return error.TestUnexpectedResult;
-    defer ptr.close(model);
+    const model = ptr.open.?(&open_args, &info, &verdict) orelse return error.TestUnexpectedResult;
+    defer ptr.close.?(model);
     try testing.expect(verdict.isOk());
     try testing.expectEqual(@as(u32, 248320), info.vocab_size);
     try testing.expectEqual(@as(u32, 512), info.prefill_chunk_size);
     try testing.expectEqual(@as(u32, 2), info.max_concurrent);
-    try testing.expect(std.mem.indexOf(u8, info.startup.slice(), "route=hint8") != null);
+    try testing.expect(std.mem.indexOf(u8, info.startupSlice(), "route=hint8") != null);
 
-    var slot0: u32 = 99;
+    var slot0: u64 = 99;
     var cached: u32 = 99;
     const hint: vt.CacheHint = .{};
-    try testing.expect(ptr.alloc_slot(model, 1, .{}, &hint, &slot0, &cached).isOk());
-    try testing.expectEqual(@as(u32, 0), slot0);
+    try testing.expect(ptr.alloc_slot.?(model, 1, .{}, &hint, &slot0, &cached).isOk());
+    try testing.expectEqual(@as(u64, 0), slot0);
     try testing.expectEqual(@as(u32, 0), cached);
 
     var mem: vt.Memory = .{};
-    ptr.memory_stats(model, &mem);
+    ptr.memory_stats.?(model, &mem);
     try testing.expect(mem.active > 0);
     try testing.expectEqual(mem.peak, mem.active + mem.cache);
 
-    var rep: vt.Str = .{};
-    ptr.report_json.?(model, .props, &rep);
-    try testing.expect(std.mem.indexOf(u8, rep.slice(), "\"route\":\"hint8\"") != null);
-    ptr.report_json.?(model, .metrics, &rep);
-    try testing.expect(std.mem.indexOf(u8, rep.slice(), "\"active_slots\":1") != null);
+    var rep_buf: [1024]u8 = undefined;
+    const n_props = ptr.report_json.?(model, .props, &rep_buf, rep_buf.len);
+    try testing.expect(std.mem.indexOf(u8, rep_buf[0..@min(n_props, rep_buf.len)], "\"route\":\"hint8\"") != null);
+    const n_metrics = ptr.report_json.?(model, .metrics, &rep_buf, rep_buf.len);
+    try testing.expect(std.mem.indexOf(u8, rep_buf[0..@min(n_metrics, rep_buf.len)], "\"active_slots\":1") != null);
 
-    try testing.expectEqual(vt.Verdict.Code.ok, ptr.rewind_slot(model, slot0, 0).code);
-    ptr.free_slot(model, slot0, false, 0);
-    ptr.memory_stats(model, &mem);
+    try testing.expectEqual(vt.Verdict.Code.ok, ptr.rewind_slot.?(model, slot0, 0).code);
+    ptr.free_slot.?(model, slot0, 0, 0);
+    ptr.memory_stats.?(model, &mem);
     try testing.expectEqual(@as(u64, 0), mem.active);
 }
 

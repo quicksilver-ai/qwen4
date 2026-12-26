@@ -37,12 +37,46 @@ pub const MatrixViewDesc = struct {
     dtype: DTypeTag,
 };
 
+pub const AffineQuantMode = enum(u8) {
+    affine,
+};
+
+pub const AffineQuantSpec = struct {
+    bits: u32 = 4,
+    group_size: u32 = 64,
+    mode: AffineQuantMode = .affine,
+
+    pub fn isValidBits(bits: u32) bool {
+        return switch (bits) {
+            2, 3, 4, 5, 6, 8 => true,
+            else => false,
+        };
+    }
+
+    pub fn isValidGroupSize(group_size: u32) bool {
+        return switch (group_size) {
+            32, 64, 128 => true,
+            else => false,
+        };
+    }
+
+    pub fn isSupported(self: AffineQuantSpec) bool {
+        return isValidBits(self.bits) and isValidGroupSize(self.group_size);
+    }
+
+    pub fn isQ4G64(self: AffineQuantSpec) bool {
+        return self.mode == .affine and self.bits == 4 and self.group_size == 64;
+    }
+};
+
 pub const ValidationError = error{
     NonContiguousLayout,
     InvalidDimensions,
     InvalidGroupSize,
     InvalidBlockSize,
+    InvalidQuantBits,
     WeightDtypeMismatch,
+    WeightShapeMismatch,
     ScaleShapeMismatch,
     ScaleDtypeMismatch,
     BiasShapeMismatch,
@@ -61,6 +95,97 @@ pub fn classifyMatrixLayout(v: MatrixViewDesc) ValidationError!MatrixLayout {
     return error.NonContiguousLayout;
 }
 
+fn validateAffineSpec(spec: AffineQuantSpec) ValidationError!void {
+    if (!AffineQuantSpec.isValidBits(spec.bits)) return error.InvalidQuantBits;
+    if (!AffineQuantSpec.isValidGroupSize(spec.group_size)) return error.InvalidGroupSize;
+}
+
+/// Cross-checks packed SafeTensors last dimensions `(w_last, s_last)` against `spec`
+/// and returns the inferred logical inner dimension `K`.
+/// Fails closed with `error.ScaleShapeMismatch` if `config.json` quant spec disagrees with
+/// SafeTensors `(w_last, s_last)` shapes (including when `(w_last * 32) % spec.bits != 0`).
+pub fn inferLogicalK(w_last: u64, s_last: u64, spec: AffineQuantSpec) ValidationError!u64 {
+    try validateAffineSpec(spec);
+    if (w_last == 0 or s_last == 0) return error.InvalidDimensions;
+    const k_from_s = std.math.mul(u64, s_last, spec.group_size) catch return error.InvalidDimensions;
+    const total_bits = std.math.mul(u64, w_last, 32) catch return error.InvalidDimensions;
+    if ((total_bits % spec.bits) != 0) return error.ScaleShapeMismatch;
+    const k_from_w = total_bits / spec.bits;
+    if (k_from_w != k_from_s) return error.ScaleShapeMismatch;
+    return k_from_s;
+}
+
+/// Validates a 2D MLX affine quantized linear weight triplet (`w`, `scales`, `biases`)
+/// against logical `[rows, k]` dimensions for any supported `(bits ∈ {2,3,4,5,6,8},
+/// group_size ∈ {32,64,128})` spec.
+pub fn validateAffineQuant(
+    rows: u64,
+    k: u64,
+    w_shape: [2]u64,
+    w_dtype: DTypeTag,
+    s_shape: [2]u64,
+    s_dtype: DTypeTag,
+    b_shape: [2]u64,
+    b_dtype: DTypeTag,
+    spec: AffineQuantSpec,
+) ValidationError!void {
+    try validateAffineSpec(spec);
+    if (rows == 0 or k == 0) return error.InvalidDimensions;
+    if ((k % spec.group_size) != 0) return error.InvalidGroupSize;
+    const prod_bits = std.math.mul(u64, k, spec.bits) catch return error.InvalidDimensions;
+    if ((prod_bits % 32) != 0) return error.InvalidDimensions;
+    if (w_dtype != .u32) return error.WeightDtypeMismatch;
+
+    const expected_w_last = prod_bits / 32;
+    if (w_shape[0] != rows or w_shape[1] != expected_w_last) return error.WeightShapeMismatch;
+
+    const groups = k / spec.group_size;
+    if (s_shape[0] != rows or s_shape[1] != groups) return error.ScaleShapeMismatch;
+    if (s_dtype != .bf16 and s_dtype != .f16 and s_dtype != .f32) return error.ScaleDtypeMismatch;
+
+    if (b_shape[0] != s_shape[0] or b_shape[1] != s_shape[1]) return error.BiasShapeMismatch;
+    if (b_dtype != s_dtype) return error.BiasDtypeMismatch;
+}
+
+/// Validates a 3D MLX affine quantized MoE expert weight triplet (`[E, n_dim, ...]`)
+/// against logical `[num_experts, n_dim, k_dim]` dimensions for any supported
+/// `(bits ∈ {2,3,4,5,6,8}, group_size ∈ {32,64,128})` spec.
+pub fn validateAffineQuantMoe(
+    num_experts: u64,
+    n_dim: u64,
+    k_dim: u64,
+    w_shape: [3]u64,
+    w_dtype: DTypeTag,
+    s_shape: [3]u64,
+    s_dtype: DTypeTag,
+    b_shape: [3]u64,
+    b_dtype: DTypeTag,
+    spec: AffineQuantSpec,
+) ValidationError!void {
+    try validateAffineSpec(spec);
+    if (num_experts == 0 or n_dim == 0 or k_dim == 0) return error.InvalidDimensions;
+    if ((k_dim % spec.group_size) != 0) return error.InvalidGroupSize;
+    const prod_bits = std.math.mul(u64, k_dim, spec.bits) catch return error.InvalidDimensions;
+    if ((prod_bits % 32) != 0) return error.InvalidDimensions;
+    if (w_dtype != .u32) return error.WeightDtypeMismatch;
+
+    const expected_w_last = prod_bits / 32;
+    if (w_shape[0] != num_experts or w_shape[1] != n_dim or w_shape[2] != expected_w_last) {
+        return error.WeightShapeMismatch;
+    }
+
+    const groups = k_dim / spec.group_size;
+    if (s_shape[0] != num_experts or s_shape[1] != n_dim or s_shape[2] != groups) {
+        return error.ScaleShapeMismatch;
+    }
+    if (s_dtype != .bf16 and s_dtype != .f16 and s_dtype != .f32) return error.ScaleDtypeMismatch;
+
+    if (b_shape[0] != s_shape[0] or b_shape[1] != s_shape[1] or b_shape[2] != s_shape[2]) {
+        return error.BiasShapeMismatch;
+    }
+    if (b_dtype != s_dtype) return error.BiasDtypeMismatch;
+}
+
 /// Validates a 2D MLX affine Q4-G64 linear weight triplet (`w`, `scales`, `biases`)
 /// against logical `[N, K]` dimensions (`w: [N, K/8] u32`, `scales/biases: [N, K/64] bf16|f16`).
 pub fn validateAffineQ4G64(
@@ -73,17 +198,21 @@ pub fn validateAffineQ4G64(
     biases_shape: [2]u64,
     biases_dtype: DTypeTag,
 ) ValidationError!void {
-    if (n_dim == 0 or k_dim == 0) return error.InvalidDimensions;
-    if ((k_dim % 64) != 0) return error.InvalidGroupSize;
-    if (w_dtype != .u32) return error.WeightDtypeMismatch;
-    if (w_shape[0] != n_dim or w_shape[1] * 8 != k_dim) return error.InvalidDimensions;
-
-    const groups = k_dim / 64;
-    if (scales_shape[0] != n_dim or scales_shape[1] != groups) return error.ScaleShapeMismatch;
+    validateAffineQuant(
+        n_dim,
+        k_dim,
+        w_shape,
+        w_dtype,
+        scales_shape,
+        scales_dtype,
+        biases_shape,
+        biases_dtype,
+        .{ .bits = 4, .group_size = 64, .mode = .affine },
+    ) catch |err| switch (err) {
+        error.WeightShapeMismatch => return error.InvalidDimensions,
+        else => return err,
+    };
     if (scales_dtype != .bf16 and scales_dtype != .f16) return error.ScaleDtypeMismatch;
-
-    if (biases_shape[0] != n_dim or biases_shape[1] != groups) return error.BiasShapeMismatch;
-    if (biases_dtype != scales_dtype) return error.BiasDtypeMismatch;
 }
 
 /// Validates 3D routed Q4-G64 MoE gate-up (`[E, 2*I, K/8]`) and down (`[E, K, I/8]`)
@@ -100,19 +229,37 @@ pub fn validateAffineQ4G64Moe(
     dn_b: [3]u64,
 ) ValidationError!void {
     if (num_experts == 0 or k_dim == 0 or inter_dim == 0) return error.InvalidDimensions;
-    if ((k_dim % 64) != 0 or (inter_dim % 64) != 0) return error.InvalidGroupSize;
-
-    const gu_n = inter_dim * 2;
-    const k_g = k_dim / 64;
-    const i_g = inter_dim / 64;
-
-    if (gu_w[0] != num_experts or gu_w[1] != gu_n or gu_w[2] * 8 != k_dim) return error.InvalidDimensions;
-    if (gu_s[0] != num_experts or gu_s[1] != gu_n or gu_s[2] != k_g) return error.ScaleShapeMismatch;
-    if (gu_b[0] != num_experts or gu_b[1] != gu_n or gu_b[2] != k_g) return error.BiasShapeMismatch;
-
-    if (dn_w[0] != num_experts or dn_w[1] != k_dim or dn_w[2] * 8 != inter_dim) return error.InvalidDimensions;
-    if (dn_s[0] != num_experts or dn_s[1] != k_dim or dn_s[2] != i_g) return error.ScaleShapeMismatch;
-    if (dn_b[0] != num_experts or dn_b[1] != k_dim or dn_b[2] != i_g) return error.BiasShapeMismatch;
+    const spec: AffineQuantSpec = .{ .bits = 4, .group_size = 64, .mode = .affine };
+    validateAffineQuantMoe(
+        num_experts,
+        inter_dim * 2,
+        k_dim,
+        gu_w,
+        .u32,
+        gu_s,
+        .bf16,
+        gu_b,
+        .bf16,
+        spec,
+    ) catch |err| switch (err) {
+        error.WeightShapeMismatch => return error.InvalidDimensions,
+        else => return err,
+    };
+    validateAffineQuantMoe(
+        num_experts,
+        k_dim,
+        inter_dim,
+        dn_w,
+        .u32,
+        dn_s,
+        .bf16,
+        dn_b,
+        .bf16,
+        spec,
+    ) catch |err| switch (err) {
+        error.WeightShapeMismatch => return error.InvalidDimensions,
+        else => return err,
+    };
 }
 
 /// Validates a HINT8-B256F weight pair (`wq [N, K] i8`, `ws [K/256, N] f32|bf16|f16`).

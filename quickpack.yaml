@@ -4,24 +4,16 @@ package:
   kind: model
   license: Apache-2.0
   language: zig
-  description: "Standalone Quicksilver Qwen4 (35B-A3B / Qwen4-MoE) qs_engine_v1 runner: HINT8 (INT8 NAX) and oq4e (BF16 affine) routes"
-
-toolchain:
-  quicksilver: main
-  repo: https://github.com/quicksilver-ai/quicksilver
+  description: "Standalone Quicksilver Qwen4 (35B-A3B / Qwen4-MoE) qs_engine_plugin_init_v2 runner: Metal (HINT8 / oq4e) and AMD RDNA Direct-ROCr HSA (rdna_gguf) routes"
 
 entrypoints:
-  default:
-    library: zig-out/lib/libqwen4.dylib
-    symbol: qs_engine_v1
-    build: zig build -Doptimize=ReleaseFast
-  macos-arm64:
-    library: zig-out/lib/libqwen4.dylib
-    symbol: qs_engine_v1
-    build: zig build -Doptimize=ReleaseFast
   metal:
     library: zig-out/lib/libqwen4.dylib
-    symbol: qs_engine_v1
+    symbol: qs_engine_plugin_init_v2
+    build: zig build -Doptimize=ReleaseFast
+  rdna4:
+    library: zig-out/lib/libqwen4.so
+    symbol: qs_engine_plugin_init_v2
     build: zig build -Doptimize=ReleaseFast
 
 scripts:

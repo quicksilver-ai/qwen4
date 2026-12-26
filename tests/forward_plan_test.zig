@@ -83,10 +83,26 @@ test "forward_plan: single-CommandBuffer zero-drain invariant and exact telemetr
     tel.recordN(.lm_head, h8_dec.expected_calls.lm_head);
     try h8_dec.expected_calls.verify(&tel);
 
-    // oq4e route activates sigtab_gate + q4_row_inv on decode/verify (M<=16)
+    // oq4e route activates sigtab_gate + small-M quantized projection floor (q4_row_inv + affine_small_m) on decode/verify (M<=16)
     const oq_ver = try fp.planStep(oq_cfg, .oq4e, .tree_verify, 16, true);
     try testing.expectEqual(@as(u64, 40), oq_ver.expected_calls.sigtab_gate);
     try testing.expectEqual(@as(u64, 40), oq_ver.expected_calls.q4_row_inv);
+    var oq_tel: qwen4.call_telemetry.CallTelemetry = .{};
+    oq_tel.recordN(.ple_gather, oq_ver.expected_calls.ple_gather);
+    oq_tel.recordN(.hc_mix, oq_ver.expected_calls.hc_mix);
+    oq_tel.recordN(.gdn_step, oq_ver.expected_calls.gdn_step);
+    oq_tel.recordN(.qsa_attn, oq_ver.expected_calls.qsa_attn);
+    oq_tel.recordN(.kv_append, oq_ver.expected_calls.kv_append);
+    oq_tel.recordN(.moe_router, oq_ver.expected_calls.moe_router);
+    oq_tel.recordN(.moe_stage1, oq_ver.expected_calls.moe_stage1);
+    oq_tel.recordN(.moe_stage2, oq_ver.expected_calls.moe_stage2);
+    oq_tel.recordN(.lm_head, oq_ver.expected_calls.lm_head);
+    oq_tel.recordN(.sigtab_gate, oq_ver.expected_calls.sigtab_gate);
+    try testing.expectError(error.InsufficientHotPathCalls, oq_ver.expected_calls.verify(&oq_tel));
+    oq_tel.recordN(.affine_small_m, 40);
+    try oq_ver.expected_calls.verify(&oq_tel);
+    try testing.expectEqual(@as(u64, 0), oq_tel.get(.q4_row_inv));
+    try testing.expectEqual(@as(u64, 40), oq_tel.get(.affine_small_m));
     const oq_pre = try fp.planStep(oq_cfg, .oq4e, .prefill, 1024, false);
     try testing.expectEqual(@as(u64, 0), oq_pre.expected_calls.q4_row_inv);
     try testing.expectEqual(@as(u64, 0), oq_pre.expected_calls.lm_head);
