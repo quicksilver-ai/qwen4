@@ -202,7 +202,7 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.InvalidExpertFormat => withDetail(.unsupported, "config.json: hint4l_quant.expert_format must be \"hint4l-g16\" or \"hint8\"", detail),
         error.ExpertFormatMismatch => withDetail(.unsupported, "config.json: expert_format contradicts loaded expert tensors", detail),
         error.InvalidDimensions => withDetail(.unsupported, "qwen4 checkpoint tensor dimensions do not match config", detail),
-        error.DimOutOfRange => withDetail(.unsupported, "qwen4 checkpoint tensor dimension exceeds index limit", detail),
+        error.DimOutOfRange => withDetail(.unsupported, "qwen4 checkpoint tensor dimension is out of range", detail),
         error.UnsupportedLinearLayout => withDetail(.unsupported, "qwen4 checkpoint linear layout is unsupported on this device", detail),
         error.TooManyGdnLayers => withDetail(.unsupported, "qwen4 checkpoint exceeds maximum supported GDN layers (128)", detail),
         error.DFlash2DirNotFound => withDetail(.failed, "qwen4 draft_model directory is not readable", detail),
@@ -468,6 +468,15 @@ pub fn allocatedGpuArenaBytesForTest(model: *anyopaque) ?u64 {
     const h: *Handle = @ptrCast(@alignCast(model));
     const g = h.gpu orelse return null;
     return g.allocatedGpuArenaBytes();
+}
+
+pub const MtpChainedScratchStats = metal_exec.MetalExecutor.MtpChainedScratchStats;
+
+/// Test-only helper returning planned vs observed runtime peak of MTP chained scratch (`#139` B3).
+pub fn mtpChainedScratchStatsForTest(model: *anyopaque) ?MtpChainedScratchStats {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const g = if (h.gpu) |*gpu| gpu else return null;
+    return g.mtpChainedScratchStats();
 }
 
 pub fn internalMaxDraftTokens(model: *anyopaque) u32 {
@@ -1341,8 +1350,8 @@ pub fn verifyLinearSlice(
     }
     const total = 1 + draft_tokens.len;
     if (out_rows.len < total) return Verdict.refuse(.failed, "out_rows buffer too small");
-    // Pre-GPU verify eligibility check BEFORE `beginStep` so `.unsupported` refusals (e.g. oQ4e
-    // past `PROVED_OQ4E_VERIFY_MAX_KEYS`) never poison a healthy slot!
+    // Pre-GPU verify eligibility check BEFORE `beginStep` so `.unsupported` refusals (e.g. steps
+    // crossing the dense/sparse boundary) never poison a healthy slot!
     gpu.validateVerifyLinear(slot, draft_tokens.len) catch |err| return verdictFromPreGpuError(err);
     h.engine.beginStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
@@ -1429,19 +1438,11 @@ pub fn getMtpRoundLadder(model: *anyopaque) ?@import("shared/spec_decode.zig").q
     return gpu.getMtpRoundLadder();
 }
 
-/// Returns `false` when an oQ4e prompt is already past `PROVED_OQ4E_VERIFY_MAX_KEYS` (so no
-/// verify step can ever run on this request and observe/drafting should be skipped completely).
-pub fn oq4eCanDraftPrompt(model: *anyopaque, prompt_len: u32) bool {
+/// The drafted tokens that a check step at `kv_pos` may hold.
+pub fn maxDraftAt(model: *anyopaque, kv_pos: u32) u32 {
     const h: *Handle = @ptrCast(@alignCast(model));
-    const gpu = if (h.gpu) |*g| g else return true;
-    return gpu.oq4eCanDraftPrompt(prompt_len);
-}
-
-/// Returns `false` once `slot`'s `kv_pos` crosses `PROVED_OQ4E_VERIFY_MAX_KEYS` mid-generation.
-pub fn oq4eCanVerifySlot(model: *anyopaque, slot: u32) bool {
-    const h: *Handle = @ptrCast(@alignCast(model));
-    const gpu = if (h.gpu) |*g| g else return true;
-    return gpu.oq4eCanVerifySlot(slot);
+    const gpu = if (h.gpu) |*g| g else return std.math.maxInt(u32);
+    return gpu.maxDraftAt(kv_pos);
 }
 
 /// Enables/disables per-slot MTP trunk observation (`encodeObserveTrunk`).

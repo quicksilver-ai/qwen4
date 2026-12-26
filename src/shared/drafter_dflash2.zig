@@ -1284,7 +1284,7 @@ pub fn encodeAppendContext(
         std.mem.alignForward(usize, @as(usize, keep_in) * @as(usize, @intCast(kv_dim)) * 2, 256) +
         2 * std.mem.alignForward(usize, hkv_usize * @as(usize, keep_in) * d_usize * 2, 256) + 1024;
     const can_parallel_layers = n_layers > 1 and n_layers <= 16 and
-        (sc.arena.capacity() -| sc.offset) >= per_layer_bytes * n_layers;
+        (if (sc.arena) |ar| ar.capacity() -| sc.offset else std.math.maxInt(usize)) >= per_layer_bytes * n_layers;
 
     if (can_parallel_layers) {
         var kv_raws: [16]qs.Tensor = undefined;

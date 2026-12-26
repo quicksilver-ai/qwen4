@@ -53,9 +53,13 @@ pub const DenseAttention = enum {
 pub const SparseAttention = enum {
     /// One row, history and new token in one KV buffer.
     decode_parts,
+    /// Multiple rows in a line, history and new tokens in one KV buffer.
+    decode_parts_batched,
     /// The same splits per row, new tokens in their own KV buffer.
     decode_parts_tree,
 
+    /// Every sparse decode/verify variant targets 0-ULP equality with 1-row plain decode;
+    /// bit equality is enforced by the GPU parity suites (`gpu-issue37-parity`, `gpu-step-row-invariance`).
     pub fn equalsDecode(_: SparseAttention) bool {
         return true;
     }
@@ -92,8 +96,30 @@ pub fn choose(pack: Pack, shape: Shape, rows: u32) ?Kernels {
         .experts = experts(pack, rows) orelse return null,
         .ple = if (shape == .tree) .tree_conv else .dilated_conv,
         .dense = if (shape == .decode or pack == .oq4e) .sdpa else .sdpa_tree,
-        .sparse = if (shape == .decode) .decode_parts else if (pack == .oq4e) null else .decode_parts_tree,
+        .sparse = if (shape == .decode)
+            .decode_parts
+        else if (pack == .oq4e)
+            .decode_parts_batched
+        else
+            .decode_parts_tree,
     };
+}
+
+/// The drafted tokens that a check step at `kv_pos` may hold. A step has one kind of attention, but plain decode
+/// changes from dense to sparse after `dense_tokens` tokens, so a draft ends there. 0: plain decode runs this token.
+pub fn maxDraft(dense_tokens: u32, kv_pos: u32) u32 {
+    if (kv_pos >= dense_tokens) return std.math.maxInt(u32);
+    return dense_tokens - kv_pos - 1;
+}
+
+test "step_kernels: a draft ends where plain decode changes to sparse attention" {
+    const no_limit = std.math.maxInt(u32);
+    try std.testing.expectEqual(@as(u32, 7), maxDraft(2051, 2043));
+    try std.testing.expectEqual(@as(u32, 1), maxDraft(2051, 2049));
+    try std.testing.expectEqual(@as(u32, 0), maxDraft(2051, 2050));
+    try std.testing.expectEqual(@as(u32, no_limit), maxDraft(2051, 2051));
+    // Always dense.
+    try std.testing.expect(maxDraft(no_limit, 1 << 20) > spec_decode.MAX_DRAFT_TOKENS);
 }
 
 test "step_kernels: plain decode keeps the rule, and the open defects of #84 are exactly these" {
@@ -105,7 +131,8 @@ test "step_kernels: plain decode keeps the rule, and the open defects of #84 are
             const line = choose(pack, .line, rows).?;
             try std.testing.expect(line.ple.equalsDecode() and line.dense.equalsDecode());
             try std.testing.expectEqual(pack == .hint4l and rows > 3, !line.experts.equalsDecode());
-            try std.testing.expectEqual(pack == .oq4e, line.sparse == null);
+            try std.testing.expect(line.sparse.?.equalsDecode());
+            try std.testing.expectEqual(if (pack == .oq4e) SparseAttention.decode_parts_batched else SparseAttention.decode_parts_tree, line.sparse.?);
             const tree = choose(pack, .tree, rows);
             try std.testing.expectEqual(pack == .oq4e, tree == null);
             if (tree) |t| try std.testing.expect(t.ple.equalsDecode() and t.dense.equalsDecode());

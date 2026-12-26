@@ -171,15 +171,16 @@ pub fn build(b: *std.Build) void {
         target.result.os.tag == .macos and
         target.result.cpu.arch == b.graph.host.result.cpu.arch;
     const aot_enabled = precompile_metal and host_can_run_metal_aot;
-    const capture_native = host_can_run_metal_aot;
     const aot_outputs: struct {
         zig_src: std.Build.LazyPath,
         identity_json: std.Build.LazyPath,
-    } = if (capture_native) blk: {
+    } = if (aot_enabled) blk: {
+        // Debug: every program with the engine waits for this tool. It runs once per build, and building plus running it
+        // takes 25% less processor time than with ReleaseFast. The metallib is the same, byte for byte.
         const served_capture_mod = b.createModule(.{
             .root_source_file = b.path("src/served_capture_entry.zig"),
             .target = target,
-            .optimize = .ReleaseFast,
+            .optimize = .Debug,
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
                 .{ .name = "fsopen", .module = fsopen_mod },
@@ -201,7 +202,7 @@ pub fn build(b: *std.Build) void {
             .root_module = b.createModule(.{
                 .root_source_file = b.path("tools/qwen4_aot_metallib.zig"),
                 .target = target,
-                .optimize = .ReleaseFast,
+                .optimize = .Debug,
                 .imports = &.{
                     .{ .name = "quicksilver", .module = qs_mod },
                     .{ .name = "served_capture", .module = served_capture_mod },
@@ -212,18 +213,16 @@ pub fn build(b: *std.Build) void {
         const aot_cmd = b.addRunArtifact(aot_metallib_exe);
         aot_cmd.setName("qwen4-aot-metallib");
         const aot_out_dir = aot_cmd.addOutputDirectoryArg("qwen4_served_metallib");
-        if (!aot_enabled) {
-            aot_cmd.addArg("--disable");
-        } else {
-            aot_cmd.addArg("--fetch-pinned");
-            aot_cmd.addFileArg(qs_dep.path("scripts/ci/fetch-pinned.sh"));
-            aot_cmd.addFileInput(qs_dep.path("scripts/ci/pins.tsv"));
-        }
+        aot_cmd.addArg("--fetch-pinned");
+        aot_cmd.addFileArg(qs_dep.path("scripts/ci/fetch-pinned.sh"));
+        aot_cmd.addFileInput(qs_dep.path("scripts/ci/pins.tsv"));
         break :blk .{
             .zig_src = aot_out_dir.path(b, "qwen4_served_metallib.zig"),
             .identity_json = aot_out_dir.path(b, "qwen4_aot_identity.json"),
         };
     } else blk: {
+        // Without precompiled Metal the capture tool is not built at all: every program with the engine would wait for
+        // it. `scripts/package-qwen4.sh` refuses this placeholder (`enabled` is false).
         const stub_wf = b.addWriteFiles();
         break :blk .{
             .zig_src = stub_wf.add("qwen4_served_metallib.zig",
@@ -377,39 +376,26 @@ pub fn build(b: *std.Build) void {
     });
     addHostTest(b, test_step, model_group_test, target_os);
 
-    const host_test_files = [_]struct { name: []const u8, path: []const u8, needs_qwen4: bool, needs_qs: bool = false }{
-        .{ .name = "qwen4-config-route-integ-test", .path = "tests/config_route_test.zig", .needs_qwen4 = true },
-        .{ .name = "qwen4-recipe-contract-test", .path = "tests/recipe_contract_test.zig", .needs_qwen4 = true, .needs_qs = true },
-        .{ .name = "qwen4-route-plan-test", .path = "tests/route_plan_test.zig", .needs_qwen4 = true },
-        .{ .name = "qwen4-model-kernel-audit-test", .path = "tests/model_kernel_audit_test.zig", .needs_qwen4 = false },
-        .{ .name = "qwen4-engine-lifecycle-test", .path = "tests/engine_lifecycle_test.zig", .needs_qwen4 = true },
-        .{ .name = "qwen4-vtable-abi-test", .path = "tests/vtable_abi_test.zig", .needs_qwen4 = true },
-        .{ .name = "qwen4-spec-ple-test", .path = "tests/spec_ple_test.zig", .needs_qwen4 = true },
-        .{ .name = "qwen4-checkpoint-loader-test", .path = "tests/checkpoint_loader_test.zig", .needs_qwen4 = true },
-        .{ .name = "qwen4-pack-fs-test", .path = "tests/pack_fs_test.zig", .needs_qwen4 = true },
-        .{ .name = "qwen4-host-no-device-test", .path = "tests/host_no_device_test.zig", .needs_qwen4 = true },
-        .{ .name = "qwen4-forward-plan-test", .path = "tests/forward_plan_test.zig", .needs_qwen4 = true },
-        .{ .name = "qwen4-oq4e-pack-layout-test", .path = "tests/oq4e_pack_layout_test.zig", .needs_qwen4 = true },
-        .{ .name = "qwen4-plan-open-test", .path = "tests/plan_open_test.zig", .needs_qwen4 = true },
-        .{ .name = "qwen4-issue14-rewind-contract-test", .path = "tests/issue14_rewind_contract_test.zig", .needs_qwen4 = true, .needs_qs = true },
+    // The engine is compiled anew for every program here, so a test file gets its own only when it needs a
+    // fresh process: it claims the one-model slot of `engine_entry` (#140) or changes the environment.
+    // Every other host test file belongs in tests/host_tests.zig.
+    const host_test_files = [_]struct { name: []const u8, path: []const u8 }{
+        .{ .name = "qwen4-host-test", .path = "tests/host_tests.zig" },
+        .{ .name = "qwen4-engine-lifecycle-test", .path = "tests/engine_lifecycle_test.zig" },
+        .{ .name = "qwen4-plan-open-test", .path = "tests/plan_open_test.zig" },
+        .{ .name = "qwen4-issue14-rewind-contract-test", .path = "tests/issue14_rewind_contract_test.zig" },
     };
     for (host_test_files) |ht| {
-        const imports: []const std.Build.Module.Import = if (ht.needs_qwen4 and ht.needs_qs)
-            &.{
-                .{ .name = "qwen4", .module = qwen4_mod },
-                .{ .name = "quicksilver", .module = qs_mod },
-            }
-        else if (ht.needs_qwen4)
-            &.{.{ .name = "qwen4", .module = qwen4_mod }}
-        else
-            &.{};
         const t = b.addTest(.{
             .name = ht.name,
             .root_module = b.createModule(.{
                 .root_source_file = b.path(ht.path),
                 .target = target,
                 .optimize = optimize,
-                .imports = imports,
+                .imports = &.{
+                    .{ .name = "qwen4", .module = qwen4_mod },
+                    .{ .name = "quicksilver", .module = qs_mod },
+                },
             }),
             .filters = filters,
         });
@@ -768,6 +754,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
                 .{ .name = "qwen4", .module = qwen4_mod },
+                .{ .name = "turbonax_qsa", .module = turbonax_qsa_mod },
             },
         }),
         .filters = filters,
@@ -803,6 +790,28 @@ pub fn build(b: *std.Build) void {
     gpu_issue51_parity_step.dependOn(&run_issue51_coverage.step);
     const gpu_issue51_compile_step = b.step("gpu-issue51-compile", "Compile-check Issue #51 missing-path GPU coverage tests");
     gpu_issue51_compile_step.dependOn(&b.addInstallArtifact(issue51_coverage_test, .{}).step);
+
+    // Issue #71 + turbonax#119/#130: 64K split QSA select + O(N) persistent qsa_k_pool_{q,s} GPU parity.
+    const qsa_split_pool_parity_test = b.addTest(.{
+        .name = "qwen4-gpu-qsa-split-pool-parity-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_qsa_split_pool_parity_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "turbonax_qsa", .module = turbonax_qsa_mod },
+                .{ .name = "turbonax_quant", .module = turbonax_quant_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_qsa_split_pool_parity = b.addRunArtifact(qsa_split_pool_parity_test);
+    run_qsa_split_pool_parity.setCwd(b.path("."));
+    gpu_step.dependOn(&run_qsa_split_pool_parity.step);
+    b.step("gpu-qsa-split-pool-parity", "Run #119/#130 64K split QSA select + #71 persistent pool_q GPU parity tests").dependOn(&run_qsa_split_pool_parity.step);
+    b.step("gpu-qsa-split-pool-compile", "Compile-check #119/#130/#71 QSA split/pool GPU parity tests").dependOn(&b.addInstallArtifact(qsa_split_pool_parity_test, .{}).step);
 
     // Prefill router option (`prefill_router`: default BF16, override INT8) GPU parity on HINT4L & HINT8.
     const prefill_router_test = b.addTest(.{
@@ -983,9 +992,53 @@ pub fn build(b: *std.Build) void {
     gpu_step.dependOn(&run_dense_sdpa_tree_parity.step);
     b.step("gpu-dense-sdpa-tree-parity", "Run DenseSdpaTreeD256 0-ULP linear/tree GPU parity and repeatability tests (#84)").dependOn(&run_dense_sdpa_tree_parity.step);
 
+    // Tight-buffer Metal Shader Validation reach test for all 32 `qwen4_model` contracts.
+    // Env vars are scoped strictly to this run step so validation does not leak into other GPU steps.
+    const reach_validation_test = b.addTest(.{
+        .name = "qwen4-gpu-reach-validation-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_model_reach_validation_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+                .{ .name = "qwen4_model", .module = qwen4_model_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_reach_validation = b.addRunArtifact(reach_validation_test);
+    run_reach_validation.setCwd(b.path("."));
+    run_reach_validation.setEnvironmentVariable("MTL_SHADER_VALIDATION", "1");
+    run_reach_validation.setEnvironmentVariable("MTL_SHADER_VALIDATION_REPORT_TO_STDERR", "1");
+    gpu_step.dependOn(&run_reach_validation.step);
+    b.step("gpu-reach-validation", "Run tight-buffer Metal Shader Validation reach test for all 32 qwen4_model contracts").dependOn(&run_reach_validation.step);
+
+    // RDNA producer output-domain GPU test (closes the 36 data-dependent GPU-produced index rows on AMD HSA).
+    const rdna_producer_domain_test = b.addTest(.{
+        .name = "qwen4-gpu-rdna-producer-domain-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_rdna_producer_domain_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "quickgroup_fusion", .module = fusion_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_rdna_producer_domain = b.addRunArtifact(rdna_producer_domain_test);
+    run_rdna_producer_domain.setCwd(b.path("."));
+    b.step("gpu-rdna-producer-domain", "Run AMD RDNA producer output-domain GPU test (router/group/dedup/qsa_topk)").dependOn(&run_rdna_producer_domain.step);
+
     const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
     gpu_compile_step.dependOn(&b.addInstallArtifact(model_group_gpu_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(executor_arena_test, .{}).step);
+    b.step("gpu-rdna-producer-domain-compile", "Build gpu-rdna-producer-domain without running it").dependOn(&b.addInstallArtifact(rdna_producer_domain_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(rdna_producer_domain_test, .{}).step);
     b.step("gpu-model-compile", "Build gpu-model-parity without running it").dependOn(&b.addInstallArtifact(gpu_parity_test, .{}).step);
     b.step("gpu-prefill-router-compile", "Build gpu-prefill-router-parity without running it").dependOn(&b.addInstallArtifact(prefill_router_test, .{}).step);
     b.step("gpu-issue31-compile", "Build gpu-issue31-parity without running it").dependOn(&b.addInstallArtifact(issue31_fused_router_test, .{}).step);
@@ -998,6 +1051,8 @@ pub fn build(b: *std.Build) void {
     gpu_compile_step.dependOn(&b.addInstallArtifact(lm_head_row_invariance_test, .{}).step);
     b.step("gpu-dense-sdpa-tree-compile", "Build gpu-dense-sdpa-tree-parity without running it").dependOn(&b.addInstallArtifact(dense_sdpa_tree_parity_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(dense_sdpa_tree_parity_test, .{}).step);
+    b.step("gpu-reach-validation-compile", "Build gpu-reach-validation without running it").dependOn(&b.addInstallArtifact(reach_validation_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(reach_validation_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_decode_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_gdn_attn_lm_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(row_invariance_test, .{}).step);
@@ -1006,6 +1061,7 @@ pub fn build(b: *std.Build) void {
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue1_chunk_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue51_coverage_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(gpu_numerics_apd_router_ple_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(qsa_split_pool_parity_test, .{}).step);
 
     const gdn_prep_parity_test = b.addTest(.{
         .name = "qwen4-gpu-gdn-prep-parity-test",

@@ -1455,6 +1455,11 @@ pub const Qwen4EngineRuntime = struct {
         return @min(max_draft, @min(spec_decode.MAX_DRAFT_TOKENS, rem - 1));
     }
 
+    /// The longest draft at `kv_pos`: the drafter's limit, cut where plain decode changes to sparse attention (#84).
+    fn maxDraftAt(self: *const Qwen4EngineRuntime, kv_pos: u32) u32 {
+        return @min(self.internal_max_draft_tokens, vtable_mod.maxDraftAt(self.model_handle, kv_pos));
+    }
+
     const SpecFallbackOutcome = union(enum) {
         continued: u32,
         stopped: Reason,
@@ -1584,12 +1589,10 @@ pub const Qwen4EngineRuntime = struct {
         };
 
         const has_df2_tree = vtable_mod.usesDFlash2SelectorTree(self.model_handle);
-        const oq4e_prompt_ok = vtable_mod.oq4eCanDraftPrompt(self.model_handle, @intCast(req.prompt.len));
         const use_spec = !req.no_drafts and
             !req.prompt_logprobs and
             self.caps.drafts and
             self.internal_max_draft_tokens > 0 and
-            oq4e_prompt_ok and
             noSamplingPenalties(req.sampling) and
             (req.sampling.temperature <= 0.0 or has_df2_tree) and
             req.logprobs == 0;
@@ -1919,7 +1922,6 @@ pub const Qwen4EngineRuntime = struct {
                     const is_stochastic_spec = use_selector_tree and !use_chained_greedy;
                     const use_gpu_topk_spec = is_stochastic_spec and usesGpuTopK(req.sampling, self.model_info.vocab_size);
                     var next_tree_opt: ?spec_tree.SpecTree = null;
-                    var mtp_capped = false;
                     while (emitted < req.max_tokens) {
                         if (req.cancelled.load(.acquire)) {
                             finish_reason = .cancelled;
@@ -1978,37 +1980,9 @@ pub const Qwen4EngineRuntime = struct {
                             break;
                         }
 
-                        // Once an oQ4e request crosses `PROVED_OQ4E_VERIFY_MAX_KEYS` mid-generation,
-                        // disable MTP trunk observe and stop planning rounds permanently (keys only grow).
-                        if (drafter_kind == .mtp and !has_df2_tree and (mtp_capped or !vtable_mod.oq4eCanVerifySlot(self.model_handle, slot))) {
-                            if (!mtp_capped) {
-                                mtp_capped = true;
-                                vtable_mod.setSlotMtpObserveEnabled(self.model_handle, slot, false);
-                                if (round_sess_opt) |*rs| {
-                                    rs.deinit();
-                                    round_sess_opt = null;
-                                }
-                            }
-                            switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, eos_all[0..n_eos], eos_i32[0..n_eos], rem, null, &rng, &stats, &kv_pos, &emitted, false)) {
-                                .continued => |t1| {
-                                    _ = tg_state.apply(t1);
-                                    cur_root = t1;
-                                    continue;
-                                },
-                                .stopped => |r_stop| {
-                                    finish_reason = r_stop;
-                                    break;
-                                },
-                                .failed => |fv| {
-                                    emitFinished(req.sink, req.id, .failed, &stats, fv);
-                                    return;
-                                },
-                            }
-                        }
-
                         // Drafter-agnostic speculative round (`2..MAX_VERIFY_TOKENS` rows) coordinated by `quickdraft`.
                         var rs_plan_opt: ?spec_decode.quickdraft.RoundPlan = null;
-                        var d_lim: u32 = nextSpecDraftLimit(emitted, req.max_tokens, kv_pos, ctx_win, self.internal_max_draft_tokens);
+                        var d_lim: u32 = nextSpecDraftLimit(emitted, req.max_tokens, kv_pos, ctx_win, self.maxDraftAt(kv_pos));
                         if (round_sess_opt) |*rs| {
                             const rplan = rs.planRound() catch .plain;
                             switch (rplan) {
@@ -2388,7 +2362,7 @@ pub const Qwen4EngineRuntime = struct {
                             req.max_tokens,
                             next_kv_pos,
                             ctx_win,
-                            self.internal_max_draft_tokens,
+                            self.maxDraftAt(next_kv_pos),
                         );
                         const will_continue = use_selector_tree and
                             !verdict.stopped_on_eos and
@@ -2789,6 +2763,13 @@ fn cOpen(o: *const Open, info: *Info, out: *Verdict) callconv(.c) ?*anyopaque {
 
 fn cClose(e: *anyopaque) callconv(.c) void {
     EngineHandles.closeHandle(e);
+}
+
+/// Test-only helper returning planned vs observed runtime peak of MTP chained scratch (`#139` B3).
+pub fn mtpChainedScratchStatsForTest(e: *anyopaque) ?vtable_mod.MtpChainedScratchStats {
+    const rt = EngineHandles.acquireLive(e) orelse return null;
+    defer EngineHandles.releaseLive(rt);
+    return vtable_mod.mtpChainedScratchStatsForTest(rt.model_handle);
 }
 
 fn cSubmit(e: *anyopaque, id: u64, r: *const Request, sink: Sink) callconv(.c) Verdict {
