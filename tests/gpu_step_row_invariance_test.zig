@@ -610,42 +610,48 @@ fn bestToken(logits: []const f32) u32 {
 /// kernel shows in about one of a hundred rounds only, so the rounds must be many and their tokens random.
 fn runCommits(kind: Experts) !void {
     const alloc = std.testing.allocator;
-    var exec: qwen4.metal_executor.MetalExecutor = undefined;
-    exec.allocator = alloc;
-    exec.active_route = .hint8;
-    exec.context_window = CTX_WIN;
-    exec.dflash2 = null;
-    exec.dflash2_slots = &.{};
-    exec.last_receipt = null;
-    exec.last_runtime_compile_count = 0;
-    exec.step_log_count = 1000; // no timing lines
-    exec.verify_profile_calls = 0;
-    exec.verify_ready = true;
-    exec.oq4e_unproved_range_logged = false;
-    exec.round_ladder = null;
-    exec.ctx = try qs.Context.init(alloc);
-    defer exec.ctx.deinit();
-    if (exec.ctx.dev.vt.kind != .metal or !exec.ctx.dev.info.supportsNax()) return error.SkipZigTest;
-    try qwen4.metal_executor.registerServedMetallib(exec.ctx.dev);
+    var ctx = try qs.Context.init(alloc);
+    var owner = &ctx; // the executor takes the context over below
+    defer owner.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    try qwen4.metal_executor.registerServedMetallib(ctx.dev);
 
-    var w_arena = try exec.ctx.createArena(if (kind == .hint8) 1400 * 1024 * 1024 else 1000 * 1024 * 1024);
+    var w_arena = try ctx.createArena(if (kind == .hint8) 1400 * 1024 * 1024 else 1000 * 1024 * 1024);
     defer w_arena.deinit();
-    var s_arena = try exec.ctx.createArena(384 * 1024 * 1024);
+    var s_arena = try ctx.createArena(384 * 1024 * 1024);
     defer s_arena.deinit();
     var prng = std.Random.DefaultPrng.init(0x84_2000);
     const r = prng.random();
     const m: Model = .{ .a = &w_arena, .r = r };
-    const parts = try Parts.init(m, &exec.ctx, kind);
+    const parts = try Parts.init(m, &ctx, kind);
 
     const cfg = configFor(2, true);
-    exec.cfg = cfg;
     const nh = try qwen4.ple_hash.NgramHash.init(cfg.vocab_size, 3, 4, 1024, 512, 10007, 0, cfg.ngram_eos);
-    exec.weights = try parts.loaded(alloc, 2, try pleTable(&s_arena, r, &nh));
-    defer exec.weights.deinit();
-    const caps = fd.FastWeightCaps.fromWeights(&exec.weights, true);
+    var weights = try parts.loaded(alloc, 2, try pleTable(&s_arena, r, &nh));
+    defer weights.deinit();
+    const caps = fd.FastWeightCaps.fromWeights(&weights, true);
     const bytes = fd.computeExecutorScratchBytesWithCaps(cfg, .hint8, CTX_WIN, 8, 8, 32, 16, 128, 512, PLE_EMB, 4, true, nh.n_heads, caps);
-    exec.scratch_arena = try exec.ctx.createArena(@intCast(bytes));
-    defer exec.scratch_arena.deinit();
+    var scratch_arena = try ctx.createArena(@intCast(bytes));
+    defer scratch_arena.deinit();
+
+    // A literal, never `undefined` with fields set one by one: a new field takes its default here or does not compile.
+    var exec: qwen4.metal_executor.MetalExecutor = .{
+        .allocator = alloc,
+        .cfg = cfg,
+        .active_route = .hint8,
+        .context_window = CTX_WIN,
+        .prefill_chunk = 1024,
+        .max_concurrent = 2,
+        .ctx = ctx,
+        .weights_arena = w_arena,
+        .state_arena = s_arena,
+        .scratch_arena = scratch_arena,
+        .weights = weights,
+        .slot_states = &.{},
+        .step_log_count = 1000, // no timing lines
+        .verify_ready = true,
+    };
+    owner = &exec.ctx;
 
     var pristine = try Slot.init(&s_arena);
     for (pristine.live()) |t| fillBf16(t, r, 0, 0.3);
