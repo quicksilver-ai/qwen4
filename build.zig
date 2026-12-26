@@ -607,11 +607,33 @@ pub fn build(b: *std.Build) void {
     run_oq4e_gdn_attn_lm.setCwd(b.path("."));
     gpu_step.dependOn(&run_oq4e_gdn_attn_lm.step);
 
+    // Prefill router option (`prefill_router`: default BF16, override INT8) GPU parity on HINT4L & HINT8.
+    const prefill_router_test = b.addTest(.{
+        .name = "qwen4-gpu-prefill-router-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_prefill_router_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "turbonax_quant", .module = turbonax_quant_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_prefill_router = b.addRunArtifact(prefill_router_test);
+    run_prefill_router.setCwd(b.path("."));
+    gpu_step.dependOn(&run_prefill_router.step);
+    b.step("gpu-prefill-router-parity", "Run the prefill_router GPU parity tests").dependOn(&run_prefill_router.step);
+
     const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
     b.step("gpu-model-compile", "Build gpu-model-parity without running it").dependOn(&b.addInstallArtifact(gpu_parity_test, .{}).step);
+    b.step("gpu-prefill-router-compile", "Build gpu-prefill-router-parity without running it").dependOn(&b.addInstallArtifact(prefill_router_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(gpu_parity_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_decode_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_gdn_attn_lm_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(prefill_router_test, .{}).step);
 
     const gdn_prep_parity_test = b.addTest(.{
         .name = "qwen4-gpu-gdn-prep-parity-test",
