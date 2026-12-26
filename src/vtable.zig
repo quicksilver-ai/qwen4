@@ -273,7 +273,7 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
             return verdictFromOpenError(err, &refusal);
         });
         if (has_gguf) {
-            bytes.* = rdna_exec.RdnaExecutor.planLoadBytes(alloc, model_dir, cfg, ctx_win, resolved_chunk, conc) catch |err| {
+            bytes.* = rdna_exec.RdnaExecutor.planLoadBytes(alloc, model_dir, cfg, ctx_win, resolved_chunk, conc, opts.draft_model) catch |err| {
                 return verdictFromRdnaError(err, &refusal);
             };
             return Verdict.ok;
@@ -432,7 +432,14 @@ pub fn allocatedGpuArenaBytesForTest(model: *anyopaque) ?u64 {
 
 pub fn internalMaxDraftTokens(model: *anyopaque) u32 {
     const h: *Handle = @ptrCast(@alignCast(model));
-    return if (h.gpu) |*g| g.maxDraftTokens() else 0;
+    return if (h.gpu) |*g| g.maxDraftTokens() else if (h.rdna_gpu) |*r| r.maxDraftTokens() else 0;
+}
+
+/// True when the active route supports fused in-CB GPU Top-K decode (`decodeStepTopK`).
+/// Metal routes expose GPU Top-K; the AMD RDNA GGUF route falls back to `decodeStepSlice`.
+pub fn supportsGpuTopK(model: *anyopaque) bool {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    return h.gpu != null and h.engine.active_route != .rdna_gguf;
 }
 
 /// Returns true iff this opened handle can emit per-token prefill logits (`runPrefillAllLogits`).
@@ -615,16 +622,24 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
             handle.engine.prefill_chunk,
             @intCast(handle.engine.slots.len),
             o.memory_budget,
+            handle.engine.draft_model,
         ) catch |err| switch (err) {
             error.RdnaHsaUnavailable => null,
             else => {
-                var msg_buf: [192]u8 = undefined;
-                const msg = std.fmt.bufPrint(&msg_buf, "qwen4 RdnaExecutor.init failed (ctx={d} chunk={d}): {s}", .{ handle.engine.context_window, handle.engine.prefill_chunk, @errorName(err) }) catch "qwen4 RdnaExecutor.init failed";
+                var msg_buf: [320]u8 = undefined;
+                const detail = rdna_exec.lastRefusal();
+                const msg = if (detail.len > 0)
+                    std.fmt.bufPrint(&msg_buf, "qwen4 RdnaExecutor.init failed: {s}", .{detail}) catch detail
+                else
+                    std.fmt.bufPrint(&msg_buf, "qwen4 RdnaExecutor.init failed (ctx={d} chunk={d}): {s}", .{ handle.engine.context_window, handle.engine.prefill_chunk, @errorName(err) }) catch "qwen4 RdnaExecutor.init failed";
                 const log_msg = LogMsg.from(2, msg);
                 o.host.log(o.host.ctx, &log_msg);
                 std.log.err("{s}", .{msg});
                 const rdna_refusal: model_weights.Refusal = .{};
-                out_verdict.* = verdictFromRdnaError(err, &rdna_refusal);
+                out_verdict.* = if (detail.len > 0 and err != error.MemoryBudgetExceeded)
+                    Verdict.named(.failed, detail)
+                else
+                    verdictFromRdnaError(err, &rdna_refusal);
                 return err;
             },
         };
@@ -736,6 +751,22 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
             }
             const n = @min(rem_slice.len, active_name.len);
             @memcpy(rem_slice[0..n], active_name[0..n]);
+            break :blk_dr rem_slice[0..n];
+        }
+        if (handle.rdna_gpu) |*r| {
+            if (r.dflash2 != null) {
+                if (try route_mod.resolveDraftModelPath(alloc, o.model_dir.slice(), handle.engine.draft_model)) |dm| {
+                    defer alloc.free(dm);
+                    break :blk_dr formatTailCapped(rem_slice, "dflash2 (", dm, ")");
+                }
+                const msg = "dflash2";
+                const n = @min(rem_slice.len, msg.len);
+                @memcpy(rem_slice[0..n], msg[0..n]);
+                break :blk_dr rem_slice[0..n];
+            }
+            const none_s = "none";
+            const n = @min(rem_slice.len, none_s.len);
+            @memcpy(rem_slice[0..n], none_s[0..n]);
             break :blk_dr rem_slice[0..n];
         }
         if (try route_mod.resolveDraftModelPath(alloc, o.model_dir.slice(), handle.engine.draft_model)) |dm| {
@@ -1084,6 +1115,24 @@ fn cDraftStep(
     if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
         return Verdict.refuse(.failed, "invalid qwen4 slot");
     }
+    if (h.rdna_gpu) |*r| {
+        const cap = @min(max_draft, r.maxDraftTokens());
+        if (cap == 0) {
+            out_n_draft.* = 0;
+            return Verdict.ok;
+        }
+        const n = r.draftStep(slot, last_token, cap, out_draft_tokens[0..cap]) catch |err| {
+            std.log.err("qwen4 rdna draft_step failed: {s}", .{@errorName(err)});
+            h.publishSnapshots();
+            return Verdict.named(.failed, @errorName(err));
+        };
+        if (out_draft_probs) |probs| {
+            for (0..n) |i| probs[i] = 1.0;
+        }
+        out_n_draft.* = n;
+        h.publishSnapshots();
+        return Verdict.ok;
+    }
     const gpu = if (h.gpu) |*g| g else {
         out_n_draft.* = 0;
         return Verdict.ok;
@@ -1147,6 +1196,26 @@ pub fn verifyLinearSlice(
     const h: *Handle = @ptrCast(@alignCast(model));
     if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
         return Verdict.refuse(.failed, "invalid qwen4 slot");
+    }
+    if (h.rdna_gpu) |*r| {
+        const max_d = r.maxDraftTokens();
+        if (validateVerifyStepArgs(draft_tokens.len, max_d > 0, max_d, max_d)) |refusal| {
+            return refusal;
+        }
+        const total = 1 + draft_tokens.len;
+        if (out_rows.len < total) return Verdict.refuse(.failed, "out_rows buffer too small");
+        r.verifyLinearChain(slot, root_token, draft_tokens.slice()) catch |err| {
+            std.log.err("qwen4 rdna verifyLinearSlice failed: {s}", .{@errorName(err)});
+            h.publishSnapshots();
+            return Verdict.named(.failed, @errorName(err));
+        };
+        const vocab: usize = h.engine.cfg.vocab_size;
+        for (0..total) |i| {
+            const row = r.logitsRow(i) orelse return Verdict.refuse(.failed, "rdna verify logits row out of bounds");
+            out_rows[i] = row[0..vocab];
+        }
+        h.publishSnapshots();
+        return Verdict.ok;
     }
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     const max_d = gpu.maxDraftTokens();
@@ -1217,8 +1286,9 @@ fn cVerifyStep(
 /// Active speculative drafter kind (`.dflash2`, `.mtp`, or `null` when drafting is off).
 pub fn activeDrafterKind(model: *anyopaque) ?@import("shared/spec_decode.zig").DrafterKind {
     const h: *Handle = @ptrCast(@alignCast(model));
-    const gpu = if (h.gpu) |*g| g else return null;
-    return gpu.activeDrafterKind();
+    if (h.gpu) |*g| return g.activeDrafterKind();
+    if (h.rdna_gpu) |*r| return r.activeDrafterKind();
+    return null;
 }
 
 /// Returns the startup-measured (or env-pinned) `quickdraft.RoundLadder` for MTP,
@@ -1262,8 +1332,9 @@ pub fn setSlotMtpObserveEnabled(model: *anyopaque, slot: u32, enabled: bool) voi
 /// Returns `quickdraft.DFlash2Config` when DFlash2 is the active drafter on `model`.
 pub fn dflash2QuickDraftConfig(model: *anyopaque) ?@import("shared/spec_decode.zig").quickdraft.DFlash2Config {
     const h: *Handle = @ptrCast(@alignCast(model));
-    const gpu = if (h.gpu) |*g| g else return null;
-    return gpu.dflash2QuickDraftConfig();
+    if (h.gpu) |*g| return g.dflash2QuickDraftConfig();
+    if (h.rdna_gpu) |*r| return r.dflash2QuickDraftConfig();
+    return null;
 }
 
 /// Returns `true` when DFlash2 branching selector tree drafting is active on `model`.
@@ -1277,15 +1348,16 @@ pub fn usesDFlash2SelectorTree(model: *anyopaque) bool {
 /// requests and leading prefill chunks evicted by subsequent chunks).
 pub fn setSlotDFlash2TapEnabled(model: *anyopaque, slot: u32, enabled: bool) void {
     const h: *Handle = @ptrCast(@alignCast(model));
-    const gpu = if (h.gpu) |*g| g else return;
-    gpu.setSlotDFlash2TapEnabled(slot, enabled);
+    if (h.gpu) |*g| g.setSlotDFlash2TapEnabled(slot, enabled);
+    if (h.rdna_gpu) |*r| r.setSlotDFlash2TapEnabled(slot, enabled);
 }
 
 /// Returns DFlash2's sliding window length (`0` when DFlash2 is not loaded).
 pub fn dflash2SlidingWindow(model: *anyopaque) u32 {
     const h: *Handle = @ptrCast(@alignCast(model));
-    const gpu = if (h.gpu) |*g| g else return 0;
-    return gpu.dflash2SlidingWindow();
+    if (h.gpu) |*g| return g.dflash2SlidingWindow();
+    if (h.rdna_gpu) |*r| return r.dflash2SlidingWindow();
+    return 0;
 }
 
 /// Standalone Round-0 DFlash2 selector tree draft (1 CB; flushes any deferred prefill append into
@@ -1440,6 +1512,21 @@ pub fn runGreedySpeculativeRound(
     if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
         return Verdict.refuse(.failed, "invalid qwen4 slot");
     }
+    if (h.rdna_gpu) |*r| {
+        const cap = @min(max_draft, r.maxDraftTokens());
+        if (cap == 0) {
+            out_n_draft.* = 0;
+            return Verdict.ok;
+        }
+        const n = r.runGreedySpeculativeRound(slot, root_token, cap, out_draft_tokens, out_verify_argmax) catch |err| {
+            std.log.err("qwen4 rdna runGreedySpeculativeRound failed: {s}", .{@errorName(err)});
+            h.publishSnapshots();
+            return Verdict.named(.failed, @errorName(err));
+        };
+        out_n_draft.* = n;
+        h.publishSnapshots();
+        return Verdict.ok;
+    }
     const gpu = if (h.gpu) |*g| g else {
         out_n_draft.* = 0;
         return Verdict.ok;
@@ -1479,6 +1566,19 @@ pub fn commitSpeculative(
     if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
         return Verdict.refuse(.failed, "invalid qwen4 slot");
     }
+    if (h.rdna_gpu) |*r| {
+        r.commitSpeculativeRound(slot, accepted, verified_tokens) catch |err| {
+            std.log.err("qwen4 rdna commitSpeculativeRound failed: {s}", .{@errorName(err)});
+            h.publishSnapshots();
+            return Verdict.named(.failed, @errorName(err));
+        };
+        _ = h.engine.advanceSlot(slot, @intCast(accepted + 1)) catch {
+            h.publishSnapshots();
+            return Verdict.refuse(.failed, "qwen4 slot context overflow");
+        };
+        h.publishSnapshots();
+        return Verdict.ok;
+    }
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     gpu.commitSpeculativeRound(slot, accepted, verified_tokens, ple_ptr, &h.engine.telemetry) catch |err| {
@@ -1505,6 +1605,17 @@ pub fn commitSpeculativeTree(
     const h: *Handle = @ptrCast(@alignCast(model));
     if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
         return Verdict.refuse(.failed, "invalid qwen4 slot");
+    }
+    if (h.rdna_gpu != null) {
+        if (accepted_path.len != accepted + 1) {
+            return Verdict.refuse(.failed, "rdna commitSpeculativeTree path length mismatch");
+        }
+        for (accepted_path, 0..) |node_idx, i| {
+            if (node_idx != @as(u32, @intCast(i))) {
+                return Verdict.refuse(.unsupported, "rdna commitSpeculativeTree requires linear chain path");
+            }
+        }
+        return commitSpeculative(model, slot, accepted, verified_tokens);
     }
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
@@ -2092,4 +2203,52 @@ test "vtable: verdictFromOpenError maps UnsupportedPackFormat to .unsupported (#
     const v = verdictFromOpenError(error.UnsupportedPackFormat, &refusal);
     try testing.expectEqual(Verdict.Code.unsupported, v.code);
     try testing.expect(std.mem.indexOf(u8, v.whySlice(), "pack format") != null);
+}
+
+test "vtable (#111): supportsGpuTopK returns false on rdna_gguf and config-only handles" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const oq4e_cfg =
+        \\{"model_type":"qwen4_moe","vocab_size":1024,"hidden_size":2048,"num_hidden_layers":4,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"full_attention_interval":4,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        \\"quantization":{"bits":4,"group_size":64}}
+    ;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = oq4e_cfg });
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir_path);
+
+    const NoopHost = struct {
+        fn log(_: *anyopaque, _: *const LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy_ctx: u8 = 0;
+    const host: Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = NoopHost.log, .wake = NoopHost.wake };
+    const open_req: Open = .{
+        .model_dir = Str.of(dir_path),
+        .model_type = Str.of("qwen4_moe"),
+        .config_json = Str.of(oq4e_cfg),
+        .context = 512,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = Str.of("{\"route\":\"oq4e\"}"),
+        .host = &host,
+    };
+    var info: QsModelInfo = .{};
+    var ov: Verdict = .{};
+    const mh = vtable.open.?(&open_req, &info, &ov) orelse return error.TestUnexpectedResult;
+    defer vtable.close.?(mh);
+    try testing.expect(ov.isOk());
+    // Config-only handle (no Metal GPU) returns false.
+    try testing.expect(!supportsGpuTopK(mh));
+    // Explicit rdna_gguf active route MUST return false even before Metal GPU fallback.
+    const h: *Handle = @ptrCast(@alignCast(mh));
+    const saved_route = h.engine.active_route;
+    defer h.engine.active_route = saved_route;
+    h.engine.active_route = .rdna_gguf;
+    try testing.expect(!supportsGpuTopK(mh));
 }

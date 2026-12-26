@@ -1901,7 +1901,7 @@ pub const Qwen4EngineRuntime = struct {
                     const use_chained_greedy = isPureGreedy(req.sampling);
                     const use_selector_tree = noSamplingPenalties(req.sampling) and has_df2_tree;
                     const is_stochastic_spec = use_selector_tree and !use_chained_greedy;
-                    const use_gpu_topk_spec = is_stochastic_spec and usesGpuTopK(req.sampling, self.model_info.vocab_size);
+                    const use_gpu_topk_spec = is_stochastic_spec and vtable_mod.supportsGpuTopK(self.model_handle) and usesGpuTopK(req.sampling, self.model_info.vocab_size);
                     var next_tree_opt: ?spec_tree.SpecTree = null;
                     var mtp_capped = false;
                     while (emitted < req.max_tokens) {
@@ -2549,7 +2549,11 @@ pub const Qwen4EngineRuntime = struct {
                     break;
                 }
 
-                if (gpuTopKRequest(req.sampling, req.logprobs, self.model_info.vocab_size)) |k_req| {
+                const topk_req = if (vtable_mod.supportsGpuTopK(self.model_handle))
+                    gpuTopKRequest(req.sampling, req.logprobs, self.model_info.vocab_size)
+                else
+                    null;
+                if (topk_req) |k_req| {
                     var tk_vals: [MAX_GPU_TOPK]f32 = undefined;
                     var tk_ids: [MAX_GPU_TOPK]i32 = undefined;
                     const t_dg0 = nowNs();
@@ -2943,8 +2947,9 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
     const draft_opt = schema.find("draft_model") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(os.OptionKind.path, draft_opt.kind);
     try std.testing.expectEqualStrings("\"\"", draft_opt.default_json);
-    try std.testing.expectEqual(@as(usize, 1), draft_opt.applies_to.len);
+    try std.testing.expectEqual(@as(usize, 2), draft_opt.applies_to.len);
     try std.testing.expectEqualStrings("hint8", draft_opt.applies_to[0]);
+    try std.testing.expectEqualStrings("rdna_gguf", draft_opt.applies_to[1]);
 
     const dump_opt = schema.find("prompt_logits_dump") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(os.OptionKind.path, dump_opt.kind);
