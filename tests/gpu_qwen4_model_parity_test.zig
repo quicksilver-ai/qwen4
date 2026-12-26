@@ -4824,6 +4824,8 @@ test "qwen4 live GPU MTP + quickdraft E2E: read-only verify invariance, 0/1/2/3-
     try std.testing.expectEqual(@as(u32, 0), qwen4.metal_executor.MetalExecutor.configuredMtpDepth());
     try std.testing.expectEqual(@as(c_int, 0), c_env.setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "2", 1));
     defer _ = c_env.unsetenv("MLX_SERVE_QWEN4_MTP_DEPTH");
+    const costs = CheapDrafts.set();
+    defer costs.restore();
 
     // ── PART A & B: Direct MetalExecutor Read-Only Invariance + Forced 0/1/2/3-Accept Atomic Commit via quickdraft ──
     {
@@ -6396,6 +6398,30 @@ test "qwen4_model GPU 0-ULP parity: encodeArgmaxFiniteF32 (M=1/3, V=248320, ties
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+/// Fixes the step costs so that drafting always pays. A test that expects drafts needs this before it opens
+/// the engine: the engine otherwise measures the costs, and on a busy machine it can decide not to draft (#165).
+const CheapDrafts = struct {
+    const name = "MLX_SERVE_QWEN4_ROUND_LADDER";
+    buf: [256:0]u8 = @splat(0),
+    present: bool = false,
+
+    fn set() CheapDrafts {
+        var before: CheapDrafts = .{};
+        if (std.c.getenv(name)) |p| {
+            const s = std.mem.sliceTo(p, 0);
+            const n = @min(s.len, before.buf.len);
+            @memcpy(before.buf[0..n], s[0..n]);
+            before.present = true;
+        }
+        _ = setenv(name, "10;10,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000;10.5,10.5,11,11.5,12", 1);
+        return before;
+    }
+
+    fn restore(before: *const CheapDrafts) void {
+        _ = if (before.present) setenv(name, &before.buf, 1) else unsetenv(name);
+    }
+};
 
 test "qwen4 D1+D3 GPU E2E: load-time BF16 -> Q4-G64 MTP SafeTensors + 1-CB chained speculative decode" {
     const alloc = std.testing.allocator;
@@ -11796,6 +11822,8 @@ test "qwen4 #34 GPU E2E: single-stream clamp + startup log, 16-queue busy cap, i
         }
     }
     _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "2", 1);
+    const costs = CheapDrafts.set();
+    defer costs.restore();
 
     const dir = "/tmp/qwen4_test_issue34_queue_cancel";
     defer cwd.deleteTree(io, dir) catch {};
@@ -12076,30 +12104,11 @@ test "qwen4 #37/#50 GPU E2E: oQ4e engine_entry n_draft==0 and cap-crossing plain
     probe_ctx.deinit();
     if (!ok_nax) return error.SkipZigTest;
 
-    // Pin a favorable RoundLadder so RoundSession deterministically plans `.draft(4)` on round 1,
+    // RoundSession plans `.draft(4)` on round 1,
     // forcing `runGreedySpeculativeRound` at `kv_pos=2046, d_lim=4` (`2046+5=2051 > 2048`) to return
     // `n_draft == 0` and exercise `runSpecPlainFallback` (both `n_draft==0` and post-cap `mtp_capped`).
-    const env_name = "MLX_SERVE_QWEN4_ROUND_LADDER";
-    var prev_lad_buf: [256:0]u8 = @splat(0);
-    const has_prev_lad = if (std.c.getenv(env_name)) |p| blk_l: {
-        const s = std.mem.sliceTo(p, 0);
-        const n = @min(s.len, prev_lad_buf.len);
-        @memcpy(prev_lad_buf[0..n], s[0..n]);
-        prev_lad_buf[n] = 0;
-        break :blk_l true;
-    } else false;
-    defer {
-        if (has_prev_lad) {
-            _ = setenv(env_name, &prev_lad_buf, 1);
-        } else {
-            _ = unsetenv(env_name);
-        }
-    }
-    _ = setenv(
-        env_name,
-        "10;10,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000;10.5,10.5,11,11.5,12",
-        1,
-    );
+    const costs = CheapDrafts.set();
+    defer costs.restore();
 
     const dir = ".zig-cache/test-qwen4-oq4e-ndraft0-fallback";
     defer cwd.deleteTree(io, dir) catch {};
@@ -12236,6 +12245,8 @@ test "qwen4 #84 GPU E2E: draft_end_2052, drafts stop where plain decode changes 
     } else false;
     defer _ = if (has_prev) setenv(env_name, &prev_buf, 1) else unsetenv(env_name);
     _ = setenv(env_name, "4", 1);
+    const costs = CheapDrafts.set();
+    defer costs.restore();
 
     const dir = ".zig-cache/test-qwen4-draft-end-2052";
     defer cwd.deleteTree(io, dir) catch {};
@@ -13421,6 +13432,8 @@ test "qwen4 #87 GPU E2E: Request.tool_gate forces opener at token 0 and after th
         }
     }
     _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "2", 1);
+    const costs = CheapDrafts.set();
+    defer costs.restore();
 
     const dir = "/tmp/qwen4_test_issue87_tool_gate";
     defer cwd.deleteTree(io, dir) catch {};
