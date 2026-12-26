@@ -200,13 +200,27 @@ pub const Engine = struct {
     }
 
     pub fn allocSlot(self: *Engine, req_id: u64) SlotError!u32 {
-        for (self.slots, 0..) |*sl, idx| {
-            if (!sl.in_use) {
-                sl.* = .{ .in_use = true, .usable = true, .req_id = req_id, .seq_len = 0 };
-                return @intCast(idx);
-            }
+        return self.allocSlotAvoiding(req_id, null);
+    }
+
+    /// Takes the slot `avoid` only if no other one is free.
+    pub fn allocSlotAvoiding(self: *Engine, req_id: u64, avoid: ?u32) SlotError!u32 {
+        var found: ?u32 = null;
+        for (self.slots, 0..) |sl, idx| {
+            if (sl.in_use) continue;
+            found = @intCast(idx);
+            if (avoid != found) break;
         }
-        return error.NoFreeSlots;
+        const slot = found orelse return error.NoFreeSlots;
+        try self.allocSlotAt(req_id, slot, 0);
+        return slot;
+    }
+
+    /// Takes a free slot that already holds the state after `seq_len` tokens.
+    pub fn allocSlotAt(self: *Engine, req_id: u64, slot: u32, seq_len: u32) SlotError!void {
+        if (slot >= self.slots.len or self.slots[slot].in_use) return error.InvalidSlot;
+        if (seq_len > self.context_window) return error.ContextOverflow;
+        self.slots[slot] = .{ .in_use = true, .usable = true, .req_id = req_id, .seq_len = seq_len };
     }
 
     /// Validates that `slot` is allocated, usable, at `expected_pos` (when provided), and has

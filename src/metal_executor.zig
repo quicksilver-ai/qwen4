@@ -38,6 +38,7 @@ const spec_decode = @import("shared/spec_decode.zig");
 const drafter_mtp = @import("shared/drafter_mtp.zig");
 const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
 const served_capture = @import("shared/served_capture.zig");
+const TurnState = @import("turn_state.zig").TurnState;
 pub const served_aot = @import("qwen4_served_metallib");
 
 fn runtimeCompileCount(dev: qs.Device) u64 {
@@ -152,7 +153,7 @@ pub const StateArenaSink = union(enum) {
         return self.* == .plan;
     }
 
-    fn allocTensor(self: *StateArenaSink, dims: []const i32, dtype: qs.DType) qs.Error!qs.Tensor {
+    pub fn allocTensor(self: *StateArenaSink, dims: []const i32, dtype: qs.DType) qs.Error!qs.Tensor {
         switch (self.*) {
             .load => |arena| return arena.allocTensor(dims, dtype),
             .plan => |*off| {
@@ -774,6 +775,11 @@ pub const MetalExecutor = struct {
     dflash2_tap_mode: spec_decode.DFlash2TapMode = .attn_mix,
     dflash2_layer_shift: i32 = 1,
     slot_states: []SlotGpuState,
+    /// The state of the last conversation, for its next turn (#80). `trimTurnState` frees it, and the
+    /// next `captureTurn` allocates it again, with the size that `planOpen` counted.
+    turn: ?TurnStateArena = null,
+    turn_arena_bytes: u64 = 0,
+    state_spec: ?SlotStateSpec = null,
     last_receipt: ?gpu_step.StepReceipt = null,
     last_runtime_compile_count: u64 = 0,
     step_log_count: u32 = 0,
@@ -831,6 +837,7 @@ pub const MetalExecutor = struct {
         verify_ready: bool,
         state_spec: SlotStateSpec,
         state_arena_bytes: u64,
+        turn_arena_bytes: u64,
         scratch_arena_bytes: u64,
         drafter_standalone_scratch_bytes: u64,
         drafter_chained_scratch_bytes: u64,
@@ -1178,6 +1185,7 @@ pub const MetalExecutor = struct {
             .hidden_size = resolved_cfg.hidden_size,
         };
         const total_state_bytes = alignArenaCapacity(try planStateArenaBytes(allocator, state_spec));
+        const turn_arena_bytes = alignArenaCapacity(try TurnState.planBytes(allocator, state_spec));
 
         const fast_caps = forward_dataflow.FastWeightCaps.fromWeights(weights, supports_nax);
         var drafter_standalone_scratch: u64 = 0;
@@ -1279,12 +1287,12 @@ pub const MetalExecutor = struct {
         }
 
         // 8. Total memory budget check INCLUDING drafter BEFORE allocating or reading any weights (P09, P10).
-        const total_gpu_bytes: u64 = w_arena_bytes + ple_arena_bytes + total_state_bytes + scratch_bytes + df2_arena_bytes;
+        const total_gpu_bytes: u64 = w_arena_bytes + ple_arena_bytes + total_state_bytes + turn_arena_bytes + scratch_bytes + df2_arena_bytes;
         if (memory_budget_bytes > 0 and total_gpu_bytes > memory_budget_bytes) {
             model_weights.Refusal.setOpt(
                 refusal_out,
-                "memory budget exceeded for ctx={d} chunk={d}: needed={d} (weights={d} ple={d} state={d} scratch={d} drafter={d}) > budget={d}",
-                .{ context_window, resolved_chunk, total_gpu_bytes, w_arena_bytes, ple_arena_bytes, total_state_bytes, scratch_bytes, df2_arena_bytes, memory_budget_bytes },
+                "memory budget exceeded for ctx={d} chunk={d}: needed={d} (weights={d} ple={d} state={d} last_turn={d} scratch={d} drafter={d}) > budget={d}",
+                .{ context_window, resolved_chunk, total_gpu_bytes, w_arena_bytes, ple_arena_bytes, total_state_bytes, turn_arena_bytes, scratch_bytes, df2_arena_bytes, memory_budget_bytes },
             );
             return error.MemoryBudgetExceeded;
         }
@@ -1325,6 +1333,7 @@ pub const MetalExecutor = struct {
             .verify_ready = is_verify_ready,
             .state_spec = state_spec,
             .state_arena_bytes = total_state_bytes,
+            .turn_arena_bytes = turn_arena_bytes,
             .scratch_arena_bytes = scratch_bytes,
             .drafter_standalone_scratch_bytes = drafter_standalone_scratch,
             .drafter_chained_scratch_bytes = drafter_chained_scratch,
@@ -1691,6 +1700,8 @@ pub const MetalExecutor = struct {
             for (dflash2_slots) |*ds| ds.deinitSlices(allocator);
             if (dflash2_slots.len > 0) allocator.free(dflash2_slots);
         }
+        var turn = try TurnStateArena.init(allocator, &ctx, state_spec, open_plan.turn_arena_bytes);
+        errdefer turn.deinit(allocator);
 
         var live_arenas_buf: [5]*const qs.Arena = undefined;
         var live_arenas_len: usize = 0;
@@ -1861,6 +1872,9 @@ pub const MetalExecutor = struct {
             .dflash2_tap_mode = df2_tap_mode,
             .dflash2_layer_shift = df2_layer_shift,
             .slot_states = slot_states,
+            .turn = turn,
+            .turn_arena_bytes = open_plan.turn_arena_bytes,
+            .state_spec = state_spec,
             .last_runtime_compile_count = rt_after_init,
             .verify_ready = is_verify_ready,
         };
@@ -1876,10 +1890,64 @@ pub const MetalExecutor = struct {
         if (self.dflash2) |dw| {
             if (dw.arena) |da| total += da.capacity();
         }
+        if (self.turn) |t| total += t.arena.capacity();
         return total;
     }
 
+    const TurnStateArena = struct {
+        arena: qs.Arena,
+        state: TurnState,
+
+        fn init(allocator: Allocator, ctx: *qs.Context, spec: SlotStateSpec, bytes: u64) ExecutorError!TurnStateArena {
+            var arena = try ctx.createArena(@intCast(bytes));
+            errdefer arena.deinit();
+            var sink: StateArenaSink = .{ .load = &arena };
+            const state = try TurnState.init(allocator, &sink, spec);
+            return .{ .arena = arena, .state = state };
+        }
+
+        fn deinit(self: *TurnStateArena, allocator: Allocator) void {
+            self.state.deinit(allocator);
+            self.arena.deinit();
+        }
+    };
+
+    fn dflash2Slot(self: *MetalExecutor, slot: u32) ?*drafter_dflash2.DFlash2SlotState {
+        return if (slot < self.dflash2_slots.len) &self.dflash2_slots[slot] else null;
+    }
+
+    /// Copies the state of `slot` for the next turn, under the handle of `TurnSnapshot`.
+    pub fn captureTurn(self: *MetalExecutor, slot: u32, handle: u64) ExecutorError!void {
+        if (slot >= self.slot_states.len) return error.InvalidSlot;
+        if (self.turn == null) {
+            const spec = self.state_spec orelse return error.InvalidSlot;
+            self.turn = try TurnStateArena.init(self.allocator, &self.ctx, spec, self.turn_arena_bytes);
+        }
+        try self.flushPendingDFlash2AppendSync(slot);
+        try self.turn.?.state.capture(handle, &self.slot_states[slot], self.dflash2Slot(slot));
+    }
+
+    /// Puts `slot` back to the copy `handle`. Returns the number of tokens before it. After an error
+    /// the slot must be reset.
+    pub fn restoreTurn(self: *MetalExecutor, slot: u32, handle: u64) ExecutorError!u32 {
+        if (slot >= self.slot_states.len) return error.InvalidSlot;
+        const turn = if (self.turn) |*t| t else return error.InvalidSlot;
+        if (handle == 0 or turn.state.handle != handle) return error.InvalidSlot;
+        try turn.state.restore(&self.slot_states[slot], self.dflash2Slot(slot));
+        return turn.state.kv_pos;
+    }
+
+    /// Frees the copy. Returns its bytes.
+    pub fn trimTurnState(self: *MetalExecutor) u64 {
+        const turn = if (self.turn) |*t| t else return 0;
+        const bytes = turn.arena.capacity();
+        turn.deinit(self.allocator);
+        self.turn = null;
+        return bytes;
+    }
+
     pub fn deinit(self: *MetalExecutor) void {
+        _ = self.trimTurnState();
         if (self.dflash2_path) |p| self.allocator.free(p);
         if (self.dflash2_missing_path) |p| self.allocator.free(p);
         if (self.dflash2_unsupported_reason) |r| self.allocator.free(r);

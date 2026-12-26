@@ -661,7 +661,7 @@ test "planOpen P09 & P12: memory budget includes DFlash2 drafter and wrong DFlas
     defer plan.deinit();
     try testing.expect(plan.dflash2_arena_bytes > 0);
     try testing.expectEqual(
-        plan.weights_arena_bytes + plan.ple_arena_bytes + plan.state_arena_bytes + plan.scratch_arena_bytes + plan.dflash2_arena_bytes,
+        plan.weights_arena_bytes + plan.ple_arena_bytes + plan.state_arena_bytes + plan.turn_arena_bytes + plan.scratch_arena_bytes + plan.dflash2_arena_bytes,
         plan.total_gpu_bytes,
     );
 

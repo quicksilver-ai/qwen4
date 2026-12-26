@@ -1595,7 +1595,6 @@ pub const Qwen4EngineRuntime = struct {
         var last_logits: ?[]const f32 = null;
         var last_logits_buf: ?[]f32 = null;
         defer if (last_logits_buf) |b| self.allocator.free(b);
-        if (pos >= req.prompt.len) pos = if (req.prompt.len > 0) req.prompt.len - 1 else 0;
 
         if (dump_active) {
             const vocab_u: usize = @intCast(self.model_info.vocab_size);
@@ -1695,11 +1694,16 @@ pub const Qwen4EngineRuntime = struct {
                     emitFinished(req.sink, req.id, .cancelled, &stats, Verdict.ok);
                     return;
                 }
-                const end = @min(pos + chunk_sz, req.prompt.len);
+                // The chunks start again after the copy for the next turn. So a request that resumes there
+                // computes the same chunks, and gives the same tokens, as this one.
+                const end = vtable_mod.capturePointIn(self.model_handle, slot, pos, @min(pos + chunk_sz, req.prompt.len));
                 const is_last = (end == req.prompt.len);
                 if (use_spec and df2_win > 0) {
-                    const rem_after_chunk = req.prompt.len - end;
-                    vtable_mod.setSlotDFlash2TapEnabled(self.model_handle, slot, rem_after_chunk < df2_win);
+                    vtable_mod.setSlotDFlash2TapEnabled(
+                        self.model_handle,
+                        slot,
+                        vtable_mod.dflash2NeedsChunk(self.model_handle, slot, pos, end, req.prompt.len, df2_win),
+                    );
                 }
                 const pf_v = vtable_mod.prefillSlice(
                     self.model_handle,
@@ -2814,6 +2818,18 @@ fn cReportJson(e: *anyopaque, what: Report, out_buf: ?[*]u8, cap: usize) callcon
     return 0;
 }
 
+/// Frees the copy of the last conversation (#80). While a request runs it frees nothing and returns 0,
+/// because that request may use the copy.
+fn cTrim(e: *anyopaque, _: u64) callconv(.c) u64 {
+    const rt = EngineHandles.acquireLive(e) orelse return 0;
+    defer EngineHandles.releaseLive(rt);
+    // The worker takes a request only under this lock.
+    rt.mu.lockUncancelable(io);
+    defer rt.mu.unlock(io);
+    if (rt.running_req != null) return 0;
+    return vtable_mod.trimLastTurn(rt.model_handle);
+}
+
 pub fn makeQwen4EngineTable() Engine {
     return .{
         .size = @sizeOf(Engine),
@@ -2828,7 +2844,7 @@ pub fn makeQwen4EngineTable() Engine {
         .status = cStatus,
         .memory = cMemory,
         .report_json = cReportJson,
-        .trim = null,
+        .trim = cTrim,
         .media_rows = null,
         .embed = null,
         .decide = null,

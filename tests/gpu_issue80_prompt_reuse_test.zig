@@ -3,7 +3,8 @@
 //! next prompt that starts with the same tokens skips them.
 //!
 //! A turn that reuses must give the same tokens as the same prompt with `cold = true`, which never
-//! reuses. Turn 2 never contains the answer of turn 1 unchanged, because a chat template drops the
+//! reuses, if both compute the prompt in the same chunks. With other chunks the GPU uses other kernels
+//! and rounds differently, and then two cold runs can differ too. Turn 2 never contains the answer of turn 1 unchanged, because a chat template drops the
 //! thinking. So `history_len` marks the part of the prompt that the next turn repeats.
 
 const std = @import("std");
@@ -217,20 +218,29 @@ test "#80: turn 2 skips the history of turn 1 and answers as if it were cold" {
     try withModel(struct {
         fn run(a: std.mem.Allocator, model: *Model) !void {
             var wrong: usize = 0;
+            var chunk_effect: usize = 0;
             for (HISTORIES) |history| {
                 for ([_]u32{ 1, 3, 40 }) |new| {
                     const talk = try Conversation.init(a, history, new);
                     _ = try model.ask(talk.turn1, .{ .cold = true, .keep = true, .history_len = history });
                     const warm = try model.ask(talk.turn2, .{ .history_len = history });
+                    // A cold run that also stops at `history` to make its copy.
+                    const split = try model.ask(talk.turn2, .{ .cold = true, .keep = true, .history_len = history });
                     const cold = try model.ask(talk.turn2, .{ .cold = true, .keep = false });
+                    try testing.expectEqual(@as(u32, 0), split.cached);
                     try testing.expectEqual(@as(u32, 0), cold.cached);
-                    const same = std.mem.eql(u32, &cold.tokens, &warm.tokens);
+                    const same = std.mem.eql(u32, &split.tokens, &warm.tokens);
                     if (!same or warm.cached != history) {
                         std.debug.print("WRONG history {d} new {d}: cached {d}, same tokens {}\n", .{ history, new, warm.cached, same });
                         wrong += 1;
                     }
+                    if (!std.mem.eql(u32, &split.tokens, &cold.tokens)) {
+                        std.debug.print("CHUNK history {d} new {d}: two cold runs differ by the chunk boundary\n", .{ history, new });
+                        chunk_effect += 1;
+                    }
                 }
             }
+            std.debug.print("CHUNK total {d} of {d}\n", .{ chunk_effect, HISTORIES.len * 3 });
             try testing.expectEqual(@as(usize, 0), wrong);
         }
     }.run);
@@ -239,12 +249,14 @@ test "#80: turn 2 skips the history of turn 1 and answers as if it were cold" {
 test "#80: a third turn reuses what the second one added" {
     try withModel(struct {
         fn run(a: std.mem.Allocator, model: *Model) !void {
-            const talk = try Conversation.init(a, 500, 200);
+            // 512 is the prefill chunk, so the cold run has the same chunks as the three turns.
+            const talk = try Conversation.init(a, 512, 200);
             const turn3 = try std.mem.concat(a, u32, &.{ talk.turn2[0..690], &.{ 7, 8, 9 } });
-            _ = try model.ask(talk.turn1, .{ .cold = true, .history_len = 500 });
-            _ = try model.ask(talk.turn2, .{ .history_len = 690 });
+            _ = try model.ask(talk.turn1, .{ .cold = true, .history_len = 512 });
+            const second = try model.ask(talk.turn2, .{ .history_len = 690 });
+            try testing.expectEqual(@as(u32, 512), second.cached);
             const warm = try model.ask(turn3, .{ .history_len = 690 });
-            const cold = try model.ask(turn3, .{ .cold = true, .keep = false });
+            const cold = try model.ask(turn3, .{ .cold = true, .history_len = 690 });
             try testing.expectEqualSlices(u32, &cold.tokens, &warm.tokens);
             try testing.expectEqual(@as(u32, 690), warm.cached);
         }
@@ -273,7 +285,9 @@ test "#80: nothing is reused when the prompt or the hint does not allow it" {
                 errdefer std.debug.print("{s}\n", .{c.name});
                 _ = try model.ask(talk.turn1, c.first);
                 const second = try model.ask(c.prompt, c.second);
-                const cold = try model.ask(c.prompt, .{ .cold = true, .keep = false });
+                var cold_hint = c.second;
+                cold_hint.cold = true;
+                const cold = try model.ask(c.prompt, cold_hint);
                 try testing.expectEqual(@as(u32, 0), second.cached);
                 try testing.expectEqualSlices(u32, &cold.tokens, &second.tokens);
             }

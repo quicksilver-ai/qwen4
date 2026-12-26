@@ -25,6 +25,8 @@ const gpu_device = @import("shared/gpu_device.zig");
 const pack_fs = @import("shared/pack_fs.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const spec_tree = @import("shared/spec_tree.zig");
+const TurnState = @import("turn_state.zig").TurnState;
+const TurnSnapshot = @import("dev_turn_snapshot.zig").TurnSnapshot;
 
 pub const model_abi_version = model_vtable.model_abi_version;
 pub const qwen4_version = "0.1.0";
@@ -133,6 +135,64 @@ const Handle = struct {
     eos_len: usize,
     mem_snap: AtomicTriple = .{},
     metrics_snap: AtomicQuad = .{},
+    /// The last conversation, for its next turn (#80). Only used with `gpu`.
+    turn: TurnSnapshot,
+    /// The copy that a running request still has to make.
+    pending_capture: ?PendingCapture = null,
+
+    const PendingCapture = struct { slot: u32, at: u32, handle: u64 };
+
+    /// Gives the kept slot to a prompt that continues its conversation. Returns the slot and the
+    /// number of tokens to skip.
+    fn resumeTurn(self: *Handle, req_id: u64, prompt: []const u32, hint: *const CacheHint) ?struct { u32, u32 } {
+        const g = if (self.gpu) |*g| g else return null;
+        if (hint.cold) {
+            self.turn.invalidate();
+            return null;
+        }
+        const hit = self.turn.take(prompt, hint.key) orelse return null;
+        const pos = hit.point.token_pos;
+        const restored = g.restoreTurn(hit.slot, hit.point.recurrent_handle) catch |err| blk: {
+            std.log.warn("qwen4: the last conversation cannot be reused: {s}", .{@errorName(err)});
+            break :blk 0;
+        };
+        if (restored == pos) {
+            if (self.engine.allocSlotAt(req_id, hit.slot, pos)) return .{ hit.slot, pos } else |_| {}
+        }
+        // The slot is still free here, and the miss path resets it.
+        self.turn.invalidate();
+        return null;
+    }
+
+    /// Plans the copy for the next turn. A request without it still runs.
+    fn planCapture(self: *Handle, slot: u32, cached: u32, prompt: []const u32, hint: *const CacheHint) void {
+        if (self.gpu == null or !hint.keep) return;
+        const prompt_len = std.math.cast(u32, prompt.len) orelse return;
+        const at = TurnSnapshot.capturePoint(prompt_len, hint.history_len);
+        // The kept copy is already that far.
+        if (at <= cached) return;
+        const handle = self.turn.beginCapture(slot, hint.key, prompt[0..at]) catch return;
+        self.pending_capture = .{ .slot = slot, .at = at, .handle = handle };
+    }
+
+    /// The position in the next `delta` tokens of `slot` at which the copy is due.
+    fn captureDue(self: *const Handle, slot: u32, pos: u32, delta: u32) ?u32 {
+        const p = self.pending_capture orelse return null;
+        return if (p.slot == slot and p.at > pos and p.at - pos <= delta) p.at else null;
+    }
+
+    fn capture(self: *Handle) void {
+        const p = self.pending_capture orelse return;
+        self.pending_capture = null;
+        const g = if (self.gpu) |*g| g else return;
+        if (g.captureTurn(p.slot, p.handle)) {
+            self.turn.finishCapture(p.handle) catch self.turn.evict(p.slot);
+        } else |err| {
+            // The slot itself is fine.
+            std.log.warn("qwen4: no copy for the next turn: {s}", .{@errorName(err)});
+            self.turn.evict(p.slot);
+        }
+    }
 
     fn publishSnapshots(self: *Handle) void {
         const per_slot: u64 = if (self.rdna_gpu) |*r|
@@ -386,7 +446,8 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
         0,
         opts.effectivePrefillRouter(),
     );
-    bytes.* = state_bytes + scratch_bytes;
+    const turn_bytes = TurnState.planBytes(alloc, state_spec) catch |err| return verdictFromOpenError(err, &refusal);
+    bytes.* = state_bytes + turn_bytes + scratch_bytes;
     return Verdict.ok;
 }
 
@@ -526,6 +587,7 @@ fn makeRealHandle(alloc: std.mem.Allocator, eng: engine_mod.Engine, gpu_opt: ?me
         .gpu = gpu_opt,
         .eos_buf = eos_buf,
         .eos_len = eos_len,
+        .turn = .init(alloc),
     };
 }
 
@@ -808,7 +870,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         .prefill_chunk_size = handle.engine.prefill_chunk,
         .max_draft_tokens = exportedMaxDraftTokens(if (handle.gpu) |*g| g.maxDraftTokens() else 0),
         .embedding_dims = handle.engine.cfg.hidden_size,
-        .has_prefix_cache = 0,
+        .has_prefix_cache = if (handle.gpu != null) 1 else 0,
         .owns_tokenizer = 0,
         .owns_template = 0,
     };
@@ -823,6 +885,7 @@ fn cClose(model: *anyopaque) callconv(.c) void {
     const alloc = h.allocator;
     if (h.rdna_gpu) |*r| r.deinit();
     if (h.gpu) |*g| g.deinit();
+    h.turn.deinit();
     h.engine.close();
     alloc.destroy(h);
 }
@@ -835,15 +898,25 @@ fn slotFromSeq(seq: u64) ?u32 {
 fn cAllocSlot(
     model: *anyopaque,
     req_id: u64,
-    _: Span(u32),
-    _: *const CacheHint,
+    prompt_span: Span(u32),
+    hint: *const CacheHint,
     out_slot: *u64,
     out_cached: *u32,
 ) callconv(.c) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
-    const slot = h.engine.allocSlot(req_id) catch {
+    const prompt = prompt_span.slice();
+    if (h.resumeTurn(req_id, prompt, hint)) |hit| {
+        const slot, const cached = hit;
+        h.planCapture(slot, cached, prompt, hint);
+        h.publishSnapshots();
+        out_slot.* = slot;
+        out_cached.* = cached;
+        return Verdict.ok;
+    }
+    const slot = h.engine.allocSlotAvoiding(req_id, h.turn.keptSlot()) catch {
         return Verdict.refuse(.busy, "no free qwen4 slots");
     };
+    h.turn.evict(slot);
     if (h.rdna_gpu) |*r| {
         r.resetSlot(slot) catch |err| {
             h.engine.freeSlot(slot) catch {};
@@ -852,15 +925,25 @@ fn cAllocSlot(
         };
     }
     if (h.gpu) |*g| g.resetSlotState(slot);
+    h.planCapture(slot, 0, prompt, hint);
     h.publishSnapshots();
     out_slot.* = slot;
     out_cached.* = 0;
     return Verdict.ok;
 }
 
-fn cFreeSlot(model: *anyopaque, seq: u64, _: u32, _: u64) callconv(.c) void {
+fn cFreeSlot(model: *anyopaque, seq: u64, keep: u32, _: u64) callconv(.c) void {
     const slot = slotFromSeq(seq) orelse return;
     const h: *Handle = @ptrCast(@alignCast(model));
+    if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) return;
+    if (h.pending_capture) |p| {
+        if (p.slot == slot) h.pending_capture = null;
+    }
+    if (h.turn.release(slot, keep != 0 and h.engine.slots[slot].usable)) {
+        h.engine.freeSlot(slot) catch {};
+        h.publishSnapshots();
+        return;
+    }
     if (h.rdna_gpu) |*r| r.resetSlot(slot) catch {};
     if (h.gpu) |*g| {
         if (slot < h.engine.slots.len and !h.engine.slots[slot].usable) {
@@ -902,6 +985,11 @@ fn cRewindSlot(model: *anyopaque, seq: u64, new_len: u32) callconv(.c) Verdict {
                 };
             }
             if (h.gpu) |*g| g.resetSlotStateForce(slot);
+            // The KV cache of the kept turn is overwritten from here.
+            h.turn.evict(slot);
+            if (h.pending_capture) |p| {
+                if (p.slot == slot) h.pending_capture = null;
+            }
             h.engine.finishFullReset(slot) catch |err| return verdictFromSlotError(err);
             h.publishSnapshots();
             return Verdict.ok;
@@ -946,9 +1034,18 @@ fn prefillSliceAt(
     if (h.rdna_gpu == null and h.gpu == null) {
         return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     }
+    const pos_offset = h.engine.slots[slot].seq_len;
+    if (h.captureDue(slot, pos_offset, delta)) |at| {
+        const before: usize = at - pos_offset;
+        // The last token gives the logits, so the copy always comes before it.
+        if (before < tokens.len) {
+            const v = prefillSliceAt(model, slot, tokens[0..before], null, false, out_row);
+            if (!v.isOk()) return v;
+            return prefillSliceAt(model, slot, tokens[before..], null, is_last_chunk, out_row);
+        }
+    }
 
     h.engine.beginStep(slot, expected_pos, delta) catch |err| return verdictFromSlotError(err);
-    const pos_offset = h.engine.slots[slot].seq_len;
     if (executorSlotPos(h, slot)) |exec_pos| {
         if (exec_pos != pos_offset) {
             return Verdict.refuse(.failed, "qwen4 slot executor position diverged from engine position");
@@ -985,8 +1082,35 @@ fn prefillSliceAt(
     if (is_last_chunk) {
         out_row.* = logitsRowSlice(gpu, slot, 0, h.engine.cfg.vocab_size);
     }
+    if (h.captureDue(slot, pos_offset, delta) != null) h.capture();
     h.publishSnapshots();
     return Verdict.ok;
+}
+
+/// Where the prefill chunk `start..end` of `slot` should end: at the copy for the next turn if that is
+/// inside it, else at `end`.
+pub fn capturePointIn(model: *anyopaque, slot: u32, start: usize, end: usize) usize {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const p = h.pending_capture orelse return end;
+    return if (p.slot == slot and p.at > start and p.at < end) p.at else end;
+}
+
+/// Whether DFlash2 must see the prefill chunk of `slot` that ends at `end`: the drafter keeps a window
+/// of the last tokens, once for this request and once for the copy for the next turn.
+pub fn dflash2NeedsChunk(model: *anyopaque, slot: u32, start: usize, end: usize, prompt_len: usize, window: usize) bool {
+    if (prompt_len - end < window) return true;
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const p = h.pending_capture orelse return false;
+    if (p.slot != slot or p.at <= start) return false;
+    return p.at <= end or p.at - end < window;
+}
+
+/// Frees the copy of the last conversation. Returns its bytes. No request may run.
+pub fn trimLastTurn(model: *anyopaque) u64 {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const g = if (h.gpu) |*g| g else return 0;
+    // The slot resets itself before its next use.
+    return g.trimTurnState() + h.turn.trim();
 }
 
 pub const PrefillAllLogitsExecFn = *const fn (
