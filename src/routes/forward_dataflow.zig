@@ -409,6 +409,46 @@ pub const SlotDataflowState = struct {
             if (gdn_wrote_alt[gi]) self.gdn_buf_idx[gi] ^= 1;
         }
     }
+
+    /// Required per-layer QSA cursor payload for `applyQsaCursors` (no field defaults, so
+    /// adding a new QSA cursor forces every writeback site to handle it explicitly).
+    pub const QsaCursorWrite = struct {
+        /// New committed BF16 QSA block counts per full-attention layer.
+        nb_cached: []const u32,
+        /// New partial tail lengths (`0..ratio-1`) per full-attention layer.
+        tail_lens: []const u32,
+        /// New quantized INT8 pool lengths per full-attention layer, or `null` when the
+        /// committed path only appended BF16 pool blocks (e.g. speculative commit, where any
+        /// gap `q_len < nb_cached` is quantized once on the next NAX sparse prefill; `q_len`
+        /// is still clamped to `<= nb_cached` on rewind or truncation).
+        pool_q_len: ?[]const u32,
+    };
+
+    /// Single-owner writeback for all per-layer QSA cursors (`qsa_nb_cached`, `qsa_k_tail_lens`,
+    /// `qsa_k_pool_q_len`). Unconditionally clamps `qsa_k_pool_q_len[fi] <= qsa_nb_cached[fi]`.
+    pub fn applyQsaCursors(self: *SlotDataflowState, upd: QsaCursorWrite) void {
+        const n = @min(upd.nb_cached.len, upd.tail_lens.len);
+        for (0..n) |fi| {
+            const nb = upd.nb_cached[fi];
+            if (fi < self.qsa_nb_cached.len) self.qsa_nb_cached[fi] = nb;
+            if (fi < self.qsa_k_tail_lens.len) self.qsa_k_tail_lens[fi] = upd.tail_lens[fi];
+            if (fi < self.qsa_k_pool_q_len.len) {
+                const raw_q: u32 = if (upd.pool_q_len) |ql|
+                    (if (fi < ql.len) ql[fi] else 0)
+                else
+                    self.qsa_k_pool_q_len[fi];
+                self.qsa_k_pool_q_len[fi] = @min(raw_q, nb);
+            }
+        }
+    }
+
+    /// Single-owner reset for all per-layer QSA cursors (`qsa_nb_cached`, `qsa_k_tail_lens`,
+    /// `qsa_k_pool_q_len`) when clearing or recycling a slot.
+    pub fn resetQsaCursors(self: *SlotDataflowState) void {
+        @memset(self.qsa_nb_cached, 0);
+        @memset(self.qsa_k_tail_lens, 0);
+        @memset(self.qsa_k_pool_q_len, 0);
+    }
 };
 
 /// Records that GDN layer `gdn_layer_idx` wrote its next state into the ping-pong alternate buffer.
@@ -9394,10 +9434,11 @@ pub fn executePrefillAllLogits(
 
     slot_state.kv_pos += m_u32;
     slot_state.applyGdnPingPongFlip(meta.gdnWroteAltSlice());
-    for (0..meta.full_idx) |fi| {
-        if (fi < slot_state.qsa_nb_cached.len) slot_state.qsa_nb_cached[fi] = meta.pending_qsa_nb[fi];
-        if (fi < slot_state.qsa_k_tail_lens.len) slot_state.qsa_k_tail_lens[fi] = meta.pending_qsa_rem[fi];
-    }
+    slot_state.applyQsaCursors(.{
+        .nb_cached = meta.pending_qsa_nb[0..meta.full_idx],
+        .tail_lens = meta.pending_qsa_rem[0..meta.full_idx],
+        .pool_q_len = meta.pending_qsa_q_len[0..meta.full_idx],
+    });
     if (meta.ple_conv_updated) slot_state.ple_conv_valid = true;
     if (meta.ple_prev_updated) {
         slot_state.ple_prev_toks = meta.ple_next_prev_toks;
@@ -9670,11 +9711,11 @@ pub fn executeForwardStepTreeWithTopK(
         // Advance persistent KV, per-layer GDN ping-pong, QSA pool/tail, and PLE state cursors AFTER GPU completion
         slot_state.kv_pos += m_u32;
         slot_state.applyGdnPingPongFlip(meta.gdnWroteAltSlice());
-        for (0..meta.full_idx) |fi| {
-            if (fi < slot_state.qsa_nb_cached.len) slot_state.qsa_nb_cached[fi] = meta.pending_qsa_nb[fi];
-            if (fi < slot_state.qsa_k_tail_lens.len) slot_state.qsa_k_tail_lens[fi] = meta.pending_qsa_rem[fi];
-            if (fi < slot_state.qsa_k_pool_q_len.len) slot_state.qsa_k_pool_q_len[fi] = meta.pending_qsa_q_len[fi];
-        }
+        slot_state.applyQsaCursors(.{
+            .nb_cached = meta.pending_qsa_nb[0..meta.full_idx],
+            .tail_lens = meta.pending_qsa_rem[0..meta.full_idx],
+            .pool_q_len = meta.pending_qsa_q_len[0..meta.full_idx],
+        });
         if (meta.ple_conv_updated) slot_state.ple_conv_valid = true;
         if (meta.ple_prev_updated) {
             slot_state.ple_prev_toks = meta.ple_next_prev_toks;
@@ -10943,6 +10984,63 @@ test "forward_dataflow: plan-vs-encoder mismatch fails closed with VerifyUnsuppo
     legacy_sc.oq4e_tiles = compact_sc.oq4e_tiles;
     try testing.expect(hasAnyOq4eCompactMoeSlot(legacy_sc));
     try testing.expectError(error.VerifyUnsupported, LegacyMoeScratch.from(legacy_sc, false));
+}
+
+test "forward_dataflow: SlotDataflowState.applyQsaCursors single-owner writeback, clamping, and reset" {
+    const testing = std.testing;
+    const dummy_t = try qs.Tensor.initContiguous(null, 0, null, &.{1}, .float32);
+    var nb = [_]u32{ 0, 0 };
+    var tl = [_]u32{ 0, 0 };
+    var ql = [_]u32{ 0, 0 };
+    var sl: SlotDataflowState = .{
+        .gdn_states = &.{},
+        .gdn_conv_states = &.{},
+        .kv_k_caches = &.{},
+        .kv_v_caches = &.{},
+        .qsa_k_pools = &.{},
+        .qsa_k_pool_q_len = &ql,
+        .qsa_k_raw_tails = &.{},
+        .qsa_k_tail_lens = &tl,
+        .qsa_nb_cached = &nb,
+        .logits_f32 = dummy_t,
+    };
+
+    // 1. Full writeback (prefill / executePrefillAllLogits / TurnState.restore): updates all 3 fields and clamps q_len <= nb.
+    sl.applyQsaCursors(.{
+        .nb_cached = &.{ 120, 80 },
+        .tail_lens = &.{ 2, 3 },
+        .pool_q_len = &.{ 120, 99 }, // layer 1 exceeds nb=80 -> clamped to 80
+    });
+    try testing.expectEqualSlices(u32, &.{ 120, 80 }, sl.qsa_nb_cached);
+    try testing.expectEqualSlices(u32, &.{ 2, 3 }, sl.qsa_k_tail_lens);
+    try testing.expectEqualSlices(u32, &.{ 120, 80 }, sl.qsa_k_pool_q_len);
+
+    // 2. Speculative commit (`pool_q_len == null`): advances nb/tail while preserving existing q_len
+    //    (gap quantized once on the next NAX sparse prefill).
+    sl.applyQsaCursors(.{
+        .nb_cached = &.{ 124, 82 },
+        .tail_lens = &.{ 1, 0 },
+        .pool_q_len = null,
+    });
+    try testing.expectEqualSlices(u32, &.{ 124, 82 }, sl.qsa_nb_cached);
+    try testing.expectEqualSlices(u32, &.{ 1, 0 }, sl.qsa_k_tail_lens);
+    try testing.expectEqualSlices(u32, &.{ 120, 80 }, sl.qsa_k_pool_q_len);
+
+    // 3. Rewind/truncation with `pool_q_len == null`: clamps existing q_len down to new nb_cached.
+    sl.applyQsaCursors(.{
+        .nb_cached = &.{ 64, 50 },
+        .tail_lens = &.{ 0, 1 },
+        .pool_q_len = null,
+    });
+    try testing.expectEqualSlices(u32, &.{ 64, 50 }, sl.qsa_nb_cached);
+    try testing.expectEqualSlices(u32, &.{ 0, 1 }, sl.qsa_k_tail_lens);
+    try testing.expectEqualSlices(u32, &.{ 64, 50 }, sl.qsa_k_pool_q_len);
+
+    // 4. Single-owner reset zeroes all 3 cursor arrays.
+    sl.resetQsaCursors();
+    try testing.expectEqualSlices(u32, &.{ 0, 0 }, sl.qsa_nb_cached);
+    try testing.expectEqualSlices(u32, &.{ 0, 0 }, sl.qsa_k_tail_lens);
+    try testing.expectEqualSlices(u32, &.{ 0, 0 }, sl.qsa_k_pool_q_len);
 }
 
 test "forward_dataflow: compiles cleanly against quicksilver ops, turbonax, and qwen4_model" {

@@ -2028,9 +2028,7 @@ pub const MetalExecutor = struct {
         // KV caches (`kv_k_caches`, `kv_v_caches`) and QSA pools/tails (`qsa_k_pools`, `qsa_k_raw_tails`)
         // are never read past `kv_pos` / `qsa_nb_cached` / `qsa_k_tail_lens`, so skipping the 640 MB
         // zero-fill avoids multi-millisecond host memset stalls on every request.
-        @memset(sl.qsa_k_pool_q_len, 0);
-        @memset(sl.qsa_k_tail_lens, 0);
-        @memset(sl.qsa_nb_cached, 0);
+        sl.resetQsaCursors();
         if (sl.ple_conv_state) |pcs| @memset(pcs.hostSlice(u16).?, 0);
         sl.ple_conv_valid = false;
         sl.ple_prev_toks = @splat(0);
@@ -4879,10 +4877,14 @@ pub const MetalExecutor = struct {
         sl.kv_pos = base_pos + k_commit;
         var all_alt: [forward_dataflow.SlotDataflowState.MAX_GDN_LAYERS]bool = @splat(true);
         sl.applyGdnPingPongFlip(all_alt[0..@min(sl.gdn_states.len, all_alt.len)]);
-        for (0..n_full) |idx_f| {
-            sl.qsa_nb_cached[idx_f] = pending_nb[idx_f];
-            sl.qsa_k_tail_lens[idx_f] = pending_tl[idx_f];
-        }
+        // Speculative commit only appends BF16 pool blocks (not INT8 `qsa_k_pool_{q,s}`), so
+        // `pool_q_len = null` intentionally leaves `qsa_k_pool_q_len` at its quantized watermark
+        // (clamped `<= nb_cached`); any trailing gap is quantized once on the next NAX sparse prefill.
+        sl.applyQsaCursors(.{
+            .nb_cached = pending_nb[0..n_full],
+            .tail_lens = pending_tl[0..n_full],
+            .pool_q_len = null,
+        });
         if (ple_conv_committed) sl.ple_conv_valid = true;
         if (ple_ngram) |nh| {
             const ctx_len: usize = @intCast(@max(nh.ngram_size -| 1, 1));
