@@ -1307,12 +1307,13 @@ fn runQuantB256AutoK512Check(ctx: *qs.Context) !void {
 }
 
 fn runRouterTieBreakCheck(ctx: *qs.Context) !void {
-    // Regression check targeting PR #28 / turbonax#95 (`174923e3`):
-    // Equal router scores MUST go to the HIGHEST expert index, matching stock MLX 0.33.0
-    // (pre-#28 gave equal scores to the lowest expert index).
+    // Regression check targeting PR #28 / turbonax#95 (`174923e3`) and PR #31 / turbonax#135 (`7297d2a`):
+    // Equal BF16-rounded softmax probabilities MUST go to the HIGHEST expert index, matching stock
+    // MLX 0.33.0 (`mx.softmax(logits, axis=-1, precise=True)` -> `mx.argpartition(gates, kth=-8)`).
     // Tests both:
-    //   1) `encodeMoeRouterTopkGatePrefillI8` at M=64 and M=32 (all-256 tie + rank-8 4-way tie)
-    //   2) `encodeMoeRotRouterGate + encodeMoeRouterSoftmax` at M=12 (all-256 tie + rank-8 4-way tie)
+    //   1) `encodeMoeRouterTopkGatePrefillI8` at M=64 and M=32 (all-256 tie + rank-8 4-way tie +
+    //      softmax-underflow prob==0 tie matching stock MLX 0.33.0)
+    //   2) `encodeMoeRotRouterGate + encodeMoeRouterSoftmax` at M=12 (rank-8 4-way tie)
     var arena = try ctx.createArena(64 * 1024 * 1024);
     defer arena.deinit();
 
@@ -1322,16 +1323,23 @@ fn runRouterTieBreakCheck(ctx: *qs.Context) !void {
     const wr_q_all = try arena.allocTensor(&.{ 256, 2048 }, .int8);
     const wr_q_rank8 = try arena.allocTensor(&.{ 256, 2048 }, .int8);
     const wr_s = try arena.allocTensor(&.{ 8, 256 }, .float32);
+    const wr_s_unscaled = try arena.allocTensor(&.{ 8, 256 }, .float32);
     const wsg_rot = try arena.allocTensor(&.{2048}, .float32);
     @memset(xq.hostSlice(i8).?, 0);
     for (0..64) |r| @memset(xq.hostSlice(i8).?[r * 2048 .. r * 2048 + 256], 1);
     fillF32(xs, 1.0);
-    fillF32(wr_s, 1.0);
+    // Exact power-of-2 scale `1/32` produces logits +16.0 / +8.0 / 0.0 (matching Part B), so
+    // `exp(8 - 16)/7 ≈ 4.79e-5 > exp(0 - 16)/7 ≈ 1.61e-8` stays nonzero in BF16 softmax.
+    fillF32(wr_s, 1.0 / 32.0);
+    // Unscaled `1.0` produces logits +512.0 / +256.0 / 0.0 where `exp(256 - 512) == exp(-512) == 0.0`
+    // in both FP32 and BF16 softmax, tying all 249 non-winners at prob 0.0 -> stock MLX picks 255.
+    fillF32(wr_s_unscaled, 1.0);
     fillF32(wsg_rot, 0.01);
-    // All-256 tie: every expert has identical weight row -> exact equal logit 256.0
+    // All-256 tie: every expert has identical weight row -> exact equal logit 8.0
     @memset(wr_q_all.hostSlice(i8).?, 0);
     for (0..256) |e| @memset(wr_q_all.hostSlice(i8).?[e * 2048 .. e * 2048 + 256], 1);
-    // Rank-8 4-way tie: 7 winners {10,20,30,40,50,60,70} at +512, 4 tied {5,100,200,250} at +256, rest 0
+    // Rank-8 4-way tie: 7 winners {10,20,30,40,50,60,70} at +16.0 (or +512.0 unscaled),
+    // 4 tied {5,100,200,250} at +8.0 (or +256.0 unscaled), rest 0.0
     @memset(wr_q_rank8.hostSlice(i8).?, 0);
     for ([_]usize{ 10, 20, 30, 40, 50, 60, 70 }) |e| @memset(wr_q_rank8.hostSlice(i8).?[e * 2048 .. e * 2048 + 256], 2);
     for ([_]usize{ 5, 100, 200, 250 }) |e| @memset(wr_q_rank8.hostSlice(i8).?[e * 2048 .. e * 2048 + 256], 1);
@@ -1370,7 +1378,7 @@ fn runRouterTieBreakCheck(ctx: *qs.Context) !void {
                 }
             }
         }
-        // 2) Rank-8 4-way tie among {5, 100, 200, 250} -> 8th selected expert MUST be 250
+        // 2) Rank-8 4-way tie among {5, 100, 200, 250} at logit +8.0 vs winners +16.0 -> MUST pick 250
         {
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
@@ -1391,6 +1399,32 @@ fn runRouterTieBreakCheck(ctx: *qs.Context) !void {
             for (0..mu) |r| {
                 if (got[r * 8 + 7] != 250) {
                     std.debug.print("FAIL ROUTER_TIE_RANK8_I8 M={d} row={d} slot=7: got={d} expected=250\n", .{ m_tot, r, got[r * 8 + 7] });
+                    return error.RouterTieBreakMismatch;
+                }
+            }
+        }
+        // 3) Softmax underflow tie (+512 / +256 / 0): exp(-256) == exp(-512) == 0.0 in FP32 & BF16,
+        // so all 249 non-winners tie at prob 0.0 and stock MLX 0.33.0 picks highest index 255 (#31).
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            _ = try turbonax_nax_int8.encodeMoeRouterTopkGatePrefillI8(ctx.dev, &ctx.pipelines, &enc, .{
+                .xq = try viewAt(xq, 0, &.{ m_tot, 2048 }, .int8),
+                .xs = try viewAt(xs, 0, &.{ 8, m_tot }, .float32),
+                .wr_q = wr_q_rank8,
+                .wr_s = wr_s_unscaled,
+                .wsg_rot = wsg_rot,
+                .inds = try viewAt(inds_out, 0, &.{m_tot * 8}, .uint32),
+                .scores = try viewAt(scores_out, 0, &.{ m_tot, 8 }, .bfloat16),
+                .sg_logit = try viewAt(sg_out, 0, &.{m_tot}, .bfloat16),
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+            const got = inds_out.hostSlice(u32).?;
+            for (0..mu) |r| {
+                if (got[r * 8 + 7] != 255) {
+                    std.debug.print("FAIL ROUTER_TIE_UNDERFLOW_I8 M={d} row={d} slot=7: got={d} expected=255\n", .{ m_tot, r, got[r * 8 + 7] });
                     return error.RouterTieBreakMismatch;
                 }
             }

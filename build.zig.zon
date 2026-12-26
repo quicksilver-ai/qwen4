@@ -27,8 +27,8 @@
         },
         // Single pinned TurboNAX (aligned with unified quicksilver 99ede81d; repinned to merged main once turbonax#134 lands).
         .turbonax = .{
-            .url = "git+https://github.com/davidtai/turbonax.git#8a03eecbbc2b06efb54ba3f34a6c6c476400e8e0",
-            .hash = "turbonax-0.1.0-1X9VxNLwdgEdGR4LWqgzZTX37RkfxHIb8r-a1ebmdoHz",
+            .url = "git+https://github.com/davidtai/turbonax.git#c12779b4133b7d66a9cffea2ad082048410658cb",
+            .hash = "turbonax-0.1.0-1X9VxKCrdwEAgAIh7HYqUMTWR66VOPHQTpyEG0yO1LAL",
         },
     },
 }
