@@ -1284,6 +1284,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 .fc_hid_flat = false,
                 .hc_attn = weights.layers[3].hc_attn,
                 .self_attn = weights.layers[3].attn.full,
+                .idx_k = try allocHint8Linear(&w_arena, 128, 2048),
                 .hc_mlp = weights.layers[3].hc_mlp,
                 .moe = weights.layers[3].moe,
                 .mixer = weights.final_mixer,
@@ -1402,10 +1403,9 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 };
             }
 
-            // Capture branching-tree verify across ALL widths `W = 3..8`, BOTH dense (`kl_rem == 0`
-            // via `kv_pos = 32 - W` -> `total_kv = 32` AND `kl_rem != 0` via `kv_pos = 16` ->
-            // `total_kv = 16 + W` so `mlx_sdpa_stock.dispatchFull` captures BOTH `fc[201]`
-            // variants) AND sparse QSA (`kv_pos = 2060, 2062, 2063` hitting `n_new = 0, 1, 2`),
+            // Capture branching-tree verify across ALL widths `W = 3..8`, BOTH dense
+            // (`encodeDenseSdpaTreeD256`, one kernel for every width and position)
+            // AND sparse QSA (`kv_pos = 2060, 2062, 2063` hitting `n_new = 0, 1, 2`),
             // PLUS both `ple_conv_valid = false` (`has_prev = false`) and `true` (`has_prev = true`)
             // so `encodeVerify1DispTree` (TL=3..8), `encodeDecodePartsTree(tree_mode=true)` (W=3..8),
             // `encodeScoreDecodeExtra` (`n_new=0,1,2`), and `encodePleTreeConvAdd` are all AOT-captured.
@@ -1428,8 +1428,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 const btree = try spec_tree.SpecTree.fromNodes(tok_buf[0..bpars.len], bpars);
                 std.debug.assert(!btree.isLinearChain());
                 const bt_regimes = [_]struct { kv: u32, ple_valid: bool }{
-                    .{ .kv = 32 - bw, .ple_valid = false }, // dense kl_rem == 0 (`total_kv == 32`), PLE `has_prev = false`
-                    .{ .kv = 16, .ple_valid = true }, // dense kl_rem != 0 (`total_kv == 16 + W`), PLE `has_prev = true`
+                    .{ .kv = 32 - bw, .ple_valid = false }, // dense, PLE `has_prev = false`
+                    .{ .kv = 16, .ple_valid = true }, // dense, PLE `has_prev = true`
                     .{ .kv = 2060, .ple_valid = true }, // sparse QSA (`tail_len=0`, hits `n_new=0` for W=3..4 and `n_new=1` for W=5..8)
                     .{ .kv = 2062, .ple_valid = true }, // sparse QSA (`tail_len=2`, hits `n_new=1` for W=3..6 and `n_new=2` for W=7..8)
                     .{ .kv = 2063, .ple_valid = true }, // sparse QSA (`tail_len=3`, hits `n_new=1` for W=3..5 and `n_new=2` for W=6..8)
@@ -1617,18 +1617,19 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 .qsa_offs = try sc_arena.allocTensor(&.{4}, .int32),
             };
             var mtp_sc_cur = drafter_mtp.ScratchCursor.fromArena(&sc_arena);
-            drafter_mtp.encodeObserveTrunk(ctx.dev, &ctx.pipelines, &c_enc, &mtp_sc_cur, mtp_cap_host_small, &weights, &mtp_w, cfg, .hint8, &mtp_obs, vh_stream, tok_buf[0..8], 0) catch |err| {
+            _ = drafter_mtp.encodeObserveTrunk(ctx.dev, &ctx.pipelines, &c_enc, &mtp_sc_cur, mtp_cap_host_small, &weights, &mtp_w, cfg, .hint8, &mtp_obs, vh_stream, tok_buf[0..8], 0) catch |err| {
                 std.debug.print("served_capture: MTP encodeObserveTrunk (m=8) failed: {s}\n", .{@errorName(err)});
                 return err;
             };
             // Also capture prefill observe (`s_len = 65 > HC_DEC_MAX_M=64`) so both tiled and
             // prefill MTP observe kernels are AOT-compiled into the single `.metallib` (`rt_jit == 0`!).
             mtp_obs.reset();
-            drafter_mtp.encodeObserveTrunk(ctx.dev, &ctx.pipelines, &c_enc, &mtp_sc_cur, mtp_cap_host_pf, &weights, &mtp_w, cfg, .hint8, &mtp_obs, vh_stream, tok_buf[0..66], 0) catch |err| {
+            const mtp_obs_after_pf = drafter_mtp.encodeObserveTrunk(ctx.dev, &ctx.pipelines, &c_enc, &mtp_sc_cur, mtp_cap_host_pf, &weights, &mtp_w, cfg, .hint8, &mtp_obs, vh_stream, tok_buf[0..66], 0) catch |err| {
                 std.debug.print("served_capture: MTP encodeObserveTrunk (m=66) failed: {s}\n", .{@errorName(err)});
                 return err;
             };
-            drafter_mtp.encodeMtpCommit(ctx.dev, &ctx.pipelines, &c_enc, &mtp_sc_cur, mtp_cap_host_cm, &weights, &mtp_w, cfg, &mtp_obs, 2, tok_buf[0..3], vh_stream, 66) catch |err| {
+            mtp_obs.applyCursorState(mtp_obs_after_pf);
+            _ = drafter_mtp.encodeMtpCommit(ctx.dev, &ctx.pipelines, &c_enc, &mtp_sc_cur, mtp_cap_host_cm, &weights, &mtp_w, cfg, &mtp_obs, 2, tok_buf[0..3], vh_stream, 66) catch |err| {
                 std.debug.print("served_capture: MTP encodeMtpCommit failed: {s}\n", .{@errorName(err)});
                 return err;
             };
@@ -1670,6 +1671,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 .fc_hid_flat = false,
                 .hc_attn = mtp_w.hc_attn,
                 .self_attn = mtp_self_q4,
+                .idx_k = try allocQ4G64Linear(&q4_mtp_arena, 128, 2048),
                 .hc_mlp = mtp_w.hc_mlp,
                 .moe = mtp_moe_q4,
                 .mixer = mtp_w.mixer,
@@ -1709,16 +1711,17 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             var q4_sc_cur = drafter_mtp.ScratchCursor.fromArena(&sc_arena);
             var mtp_q4_obs = mtp_st;
             mtp_q4_obs.reset();
-            drafter_mtp.encodeObserveTrunk(ctx.dev, &ctx.pipelines, &q4_enc, &q4_sc_cur, q4_host_sm, &weights, &mtp_w_q4, cfg, .oq4e, &mtp_q4_obs, vh_stream, tok_buf[0..8], 0) catch |err| {
+            _ = drafter_mtp.encodeObserveTrunk(ctx.dev, &ctx.pipelines, &q4_enc, &q4_sc_cur, q4_host_sm, &weights, &mtp_w_q4, cfg, .oq4e, &mtp_q4_obs, vh_stream, tok_buf[0..8], 0) catch |err| {
                 std.debug.print("served_capture: Q4-G64 MTP encodeObserveTrunk (m=8) failed: {s}\n", .{@errorName(err)});
                 return err;
             };
             mtp_q4_obs.reset();
-            drafter_mtp.encodeObserveTrunk(ctx.dev, &ctx.pipelines, &q4_enc, &q4_sc_cur, q4_host_pf, &weights, &mtp_w_q4, cfg, .oq4e, &mtp_q4_obs, vh_stream, tok_buf[0..66], 0) catch |err| {
+            const mtp_q4_obs_after_pf = drafter_mtp.encodeObserveTrunk(ctx.dev, &ctx.pipelines, &q4_enc, &q4_sc_cur, q4_host_pf, &weights, &mtp_w_q4, cfg, .oq4e, &mtp_q4_obs, vh_stream, tok_buf[0..66], 0) catch |err| {
                 std.debug.print("served_capture: Q4-G64 MTP encodeObserveTrunk (m=66) failed: {s}\n", .{@errorName(err)});
                 return err;
             };
-            drafter_mtp.encodeMtpCommit(ctx.dev, &ctx.pipelines, &q4_enc, &q4_sc_cur, q4_host_cm, &weights, &mtp_w_q4, cfg, &mtp_q4_obs, 2, tok_buf[0..3], vh_stream, 66) catch |err| {
+            mtp_q4_obs.applyCursorState(mtp_q4_obs_after_pf);
+            _ = drafter_mtp.encodeMtpCommit(ctx.dev, &ctx.pipelines, &q4_enc, &q4_sc_cur, q4_host_cm, &weights, &mtp_w_q4, cfg, &mtp_q4_obs, 2, tok_buf[0..3], vh_stream, 66) catch |err| {
                 std.debug.print("served_capture: Q4-G64 MTP encodeMtpCommit failed: {s}\n", .{@errorName(err)});
                 return err;
             };
@@ -2860,4 +2863,16 @@ test "served_capture: captures #84 LM-head f32->bf16 cast and omits unused BF16 
         try std.testing.expect(!std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_q2_top32_rerank_blk_nolse_k16_bf16"));
     }
     try std.testing.expect(has_cast_f32_bf16);
+}
+
+test "served_capture: captures #84 dense tree SDPA kernel" {
+    if (comptime builtin.os.tag != .macos) return;
+    const alloc = std.testing.allocator;
+    var captured = try collectServedKernels(alloc);
+    defer freeCaptured(alloc, &captured);
+    var has_dense_tree = false;
+    for (captured.items) |it| {
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__qwen4_dense_sdpa_tree_d256_bf16")) has_dense_tree = true;
+    }
+    try std.testing.expect(has_dense_tree);
 }

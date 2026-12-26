@@ -84,6 +84,8 @@ const EXPECTED_SHADERS = [_]ShaderSpec{
     .{ .graph_id = "qwen4_qsa_pool_k_prep_bf16" },
     // Load-time MLX-exact FP32 RoPE inverse frequencies (1 graph)
     .{ .graph_id = "qwen4_rope_inv_freq_f32" },
+    // Tree-aware dense GQA SDPA D=256 (1 graph)
+    .{ .graph_id = "qwen4_dense_sdpa_tree_d256_bf16" },
 };
 
 const MetalToolchain = struct {

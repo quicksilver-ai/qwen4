@@ -1435,6 +1435,94 @@ pub const QSA_POOL_K_PREP_CONTRACT: op_contract.OpContract(QsaPoolKPrepArg, Meta
     .dims = validateQsaPoolKPrepDims,
 };
 
+// ── 17. Tree-Aware Dense GQA SDPA (`DenseSdpaTreeD256Core`, D=256, 1 graph) ──
+
+pub const DenseSdpaTreeD256Arg = enum(u8) { q, k_hist, v_hist, k_cand, v_cand, anc_masks, out };
+pub const DenseSdpaTreeD256Scalars = struct { kv_pos: u32, scale: f32 };
+pub const DenseSdpaTreeD256Dims = struct {
+    hq: u32,
+    hkv: u32,
+    sq_len: u32,
+    hist_kv_cap: u32,
+    cand_kv_cap: u32,
+};
+
+fn validateDenseSdpaTreeD256Dims(
+    facts: *const op_contract.Facts(DenseSdpaTreeD256Arg),
+    s: DenseSdpaTreeD256Scalars,
+) op_contract.Error!op_contract.Need(DenseSdpaTreeD256Arg, DenseSdpaTreeD256Dims) {
+    if (!std.math.isFinite(s.scale)) return error.InvalidShape;
+    const qf = facts.get(.q) orelse return error.InvalidShape;
+    const khf = facts.get(.k_hist) orelse return error.InvalidShape;
+    const vhf = facts.get(.v_hist) orelse return error.InvalidShape;
+    const kcf = facts.get(.k_cand) orelse return error.InvalidShape;
+    const vcf = facts.get(.v_cand) orelse return error.InvalidShape;
+    const of = facts.get(.out) orelse return error.InvalidShape;
+
+    if (qf.shape[0] != 1 or khf.shape[0] != 1 or vhf.shape[0] != 1 or
+        kcf.shape[0] != 1 or vcf.shape[0] != 1 or of.shape[0] != 1)
+    {
+        return error.InvalidShape;
+    }
+    if (qf.shape[3] != 256 or khf.shape[3] != 256 or vhf.shape[3] != 256 or
+        kcf.shape[3] != 256 or vcf.shape[3] != 256 or of.shape[3] != 256)
+    {
+        return error.InvalidShape;
+    }
+    const hq = try op_contract.checkedPosDimU32(qf.shape[1]);
+    const sq_len = try op_contract.checkedPosDimU32(qf.shape[2]);
+    if (sq_len > 16) return error.InvalidShape;
+    const hkv = try op_contract.checkedPosDimU32(khf.shape[1]);
+    if (vhf.shape[1] != khf.shape[1] or kcf.shape[1] != khf.shape[1] or vcf.shape[1] != khf.shape[1]) {
+        return error.InvalidShape;
+    }
+    if (of.shape[1] != qf.shape[1] or of.shape[2] != qf.shape[2]) return error.InvalidShape;
+    if ((hq % hkv) != 0) return error.InvalidShape;
+
+    const hist_kv_cap = try op_contract.checkedPosDimU32(khf.shape[2]);
+    if (vhf.shape[2] != khf.shape[2]) return error.InvalidShape;
+    const cand_kv_cap = try op_contract.checkedPosDimU32(kcf.shape[2]);
+    if (vcf.shape[2] != kcf.shape[2]) return error.InvalidShape;
+    if (s.kv_pos > hist_kv_cap or sq_len > cand_kv_cap) return error.InvalidShape;
+
+    const q_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(hq, sq_len), 256);
+    const hist_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(hkv, hist_kv_cap), 256);
+    const cand_elems = try op_contract.checkedMulU64(try op_contract.checkedMulU64(hkv, cand_kv_cap), 256);
+    return .{
+        .dims = .{
+            .hq = hq,
+            .hkv = hkv,
+            .sq_len = sq_len,
+            .hist_kv_cap = hist_kv_cap,
+            .cand_kv_cap = cand_kv_cap,
+        },
+        .elems = .init(.{
+            .q = q_elems,
+            .k_hist = hist_elems,
+            .v_hist = hist_elems,
+            .k_cand = cand_elems,
+            .v_cand = cand_elems,
+            .anc_masks = sq_len,
+            .out = q_elems,
+        }),
+    };
+}
+
+pub const DENSE_SDPA_TREE_D256_CONTRACT: op_contract.OpContract(DenseSdpaTreeD256Arg, MetalRoute, DenseSdpaTreeD256Scalars, DenseSdpaTreeD256Dims) = .{
+    .args = .init(.{
+        .q = roArg(MetalRoute, Rank.exact(4), DT_BF16, .exact),
+        .k_hist = roArg(MetalRoute, Rank.exact(4), DT_BF16, .exact),
+        .v_hist = roArg(MetalRoute, Rank.exact(4), DT_BF16, .exact),
+        .k_cand = roArg(MetalRoute, Rank.exact(4), DT_BF16, .exact),
+        .v_cand = roArg(MetalRoute, Rank.exact(4), DT_BF16, .exact),
+        .anc_masks = roArg(MetalRoute, Rank.range(1, 2), DT_U32, .at_least),
+        .out = woArg(MetalRoute, Rank.exact(4), DT_BF16, .exact),
+    }),
+    .kernels = .init(.{ .metal = &.{fusion_gen.qwen4_dense_sdpa_tree_d256_bf16_metal_fn} }),
+    .index = indexI64(MetalRoute),
+    .dims = validateDenseSdpaTreeD256Dims,
+};
+
 // ── Host Contract Self-Tests (0 GPU calls, positive + negative) ──────────────
 
 fn fakeFacts(comptime dims: []const i32, dt: DType, buf_id: usize) op_contract.ArgFacts {
@@ -1688,11 +1776,12 @@ test "qwen4_model contracts: every graph in graphs.GRAPHS is declared by a contr
         addContract(&ids, &n, ROW_GATHER_BF16_CONTRACT);
         addContract(&ids, &n, KV_PATH_GATHER_APPEND_CONTRACT);
         addContract(&ids, &n, QSA_POOL_K_PREP_CONTRACT);
+        addContract(&ids, &n, DENSE_SDPA_TREE_D256_CONTRACT);
         const final_ids = ids;
         break :blk final_ids[0..n].*;
     };
 
-    try std.testing.expectEqual(@as(usize, 41), graphs.GRAPHS.len);
+    try std.testing.expectEqual(@as(usize, 42), graphs.GRAPHS.len);
     for (graphs.GRAPHS) |g| {
         const graph_id = g.graph.single.map.id;
         const fn_name = try std.fmt.allocPrintSentinel(std.testing.allocator, "qs_fus__{s}", .{graph_id}, 0);
@@ -2168,5 +2257,73 @@ test "qwen4_model contracts: refusal coverage for all 28 contracts, bounds, alig
         var wrap_pos = base_s;
         wrap_pos.pos_base = std.math.maxInt(u32) - 4;
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&QSA_POOL_K_PREP_CONTRACT, .metal, &facts_ok, wrap_pos));
+    }
+
+    // 18. DENSE_SDPA_TREE_D256_CONTRACT: valid mint + refusal on bad scale, sq>16, hq%hkv!=0, hd!=256, kv_pos>hist, sq>cand, short anc_masks, aliasing
+    {
+        const wrong_kid = op_contract.pipelineKernelId("qs_fus__wrong_kernel_name");
+        const facts_ok: op_contract.Facts(DenseSdpaTreeD256Arg) = .init(.{
+            .q = fakeFacts(&.{ 1, 16, 8, 256 }, .bfloat16, 1),
+            .k_hist = fakeFacts(&.{ 1, 2, 64, 256 }, .bfloat16, 2),
+            .v_hist = fakeFacts(&.{ 1, 2, 64, 256 }, .bfloat16, 3),
+            .k_cand = fakeFacts(&.{ 1, 2, 8, 256 }, .bfloat16, 4),
+            .v_cand = fakeFacts(&.{ 1, 2, 8, 256 }, .bfloat16, 5),
+            .anc_masks = fakeFacts(&.{8}, .uint32, 6),
+            .out = fakeFacts(&.{ 1, 16, 8, 256 }, .bfloat16, 7),
+        });
+        const sc_ok: DenseSdpaTreeD256Scalars = .{ .kv_pos = 32, .scale = 0.0625 };
+        const v = try op_contract.validate(&DENSE_SDPA_TREE_D256_CONTRACT, .metal, &facts_ok, sc_ok);
+        try op_contract.checkBind(v.ticket(), op_contract.pipelineKernelId(fusion_gen.qwen4_dense_sdpa_tree_d256_bf16_metal_fn));
+        try std.testing.expectError(error.UnvalidatedDispatch, op_contract.checkBind(v.ticket(), wrong_kid));
+
+        // Non-finite scale refused
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&DENSE_SDPA_TREE_D256_CONTRACT, .metal, &facts_ok, .{ .kv_pos = 32, .scale = std.math.nan(f32) }));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&DENSE_SDPA_TREE_D256_CONTRACT, .metal, &facts_ok, .{ .kv_pos = 32, .scale = std.math.inf(f32) }));
+
+        // kv_pos > hist_kv_cap refused
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&DENSE_SDPA_TREE_D256_CONTRACT, .metal, &facts_ok, .{ .kv_pos = 65, .scale = 0.0625 }));
+
+        // sq_len > 16 refused
+        var bad_sq = facts_ok;
+        bad_sq.set(.q, fakeFacts(&.{ 1, 16, 17, 256 }, .bfloat16, 1));
+        bad_sq.set(.k_cand, fakeFacts(&.{ 1, 2, 17, 256 }, .bfloat16, 4));
+        bad_sq.set(.v_cand, fakeFacts(&.{ 1, 2, 17, 256 }, .bfloat16, 5));
+        bad_sq.set(.anc_masks, fakeFacts(&.{17}, .uint32, 6));
+        bad_sq.set(.out, fakeFacts(&.{ 1, 16, 17, 256 }, .bfloat16, 7));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&DENSE_SDPA_TREE_D256_CONTRACT, .metal, &bad_sq, sc_ok));
+
+        // sq_len > cand_kv_cap refused
+        var bad_cand = facts_ok;
+        bad_cand.set(.k_cand, fakeFacts(&.{ 1, 2, 7, 256 }, .bfloat16, 4));
+        bad_cand.set(.v_cand, fakeFacts(&.{ 1, 2, 7, 256 }, .bfloat16, 5));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&DENSE_SDPA_TREE_D256_CONTRACT, .metal, &bad_cand, sc_ok));
+
+        // hq % hkv != 0 refused
+        var bad_gqa = facts_ok;
+        bad_gqa.set(.k_hist, fakeFacts(&.{ 1, 3, 64, 256 }, .bfloat16, 2));
+        bad_gqa.set(.v_hist, fakeFacts(&.{ 1, 3, 64, 256 }, .bfloat16, 3));
+        bad_gqa.set(.k_cand, fakeFacts(&.{ 1, 3, 8, 256 }, .bfloat16, 4));
+        bad_gqa.set(.v_cand, fakeFacts(&.{ 1, 3, 8, 256 }, .bfloat16, 5));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&DENSE_SDPA_TREE_D256_CONTRACT, .metal, &bad_gqa, sc_ok));
+
+        // hd != 256 refused
+        var bad_hd = facts_ok;
+        bad_hd.set(.q, fakeFacts(&.{ 1, 16, 8, 128 }, .bfloat16, 1));
+        bad_hd.set(.k_hist, fakeFacts(&.{ 1, 2, 64, 128 }, .bfloat16, 2));
+        bad_hd.set(.v_hist, fakeFacts(&.{ 1, 2, 64, 128 }, .bfloat16, 3));
+        bad_hd.set(.k_cand, fakeFacts(&.{ 1, 2, 8, 128 }, .bfloat16, 4));
+        bad_hd.set(.v_cand, fakeFacts(&.{ 1, 2, 8, 128 }, .bfloat16, 5));
+        bad_hd.set(.out, fakeFacts(&.{ 1, 16, 8, 128 }, .bfloat16, 7));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&DENSE_SDPA_TREE_D256_CONTRACT, .metal, &bad_hd, sc_ok));
+
+        // Undersized anc_masks (< sq_len) refused
+        var bad_anc = facts_ok;
+        bad_anc.set(.anc_masks, fakeFacts(&.{7}, .uint32, 6));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&DENSE_SDPA_TREE_D256_CONTRACT, .metal, &bad_anc, sc_ok));
+
+        // Output aliasing input refused
+        var bad_alias = facts_ok;
+        bad_alias.set(.out, fakeFacts(&.{ 1, 16, 8, 256 }, .bfloat16, 1));
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&DENSE_SDPA_TREE_D256_CONTRACT, .metal, &bad_alias, sc_ok));
     }
 }
