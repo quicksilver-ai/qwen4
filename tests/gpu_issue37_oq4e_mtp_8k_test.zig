@@ -324,7 +324,7 @@ test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cu
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const cfg_json = try buildOq4eMtpPack(alloc, io, tmp.dir);
+    const cfg_json = try oq4e_synth_pack.write(alloc, io, tmp.dir);
     defer alloc.free(cfg_json);
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
     defer alloc.free(dir_path);
