@@ -339,7 +339,18 @@ test "qwen4 #119+#130+#71: O(N) persistent qsa_k_pool_{q,s}, rewind clamp, 64K s
     const gdn_ks = try w_arena.allocTensor(&.{1}, .bfloat16);
     Helpers.fillBf16Const(gdn_qs, 1.0 / 128.0);
     Helpers.fillBf16Const(gdn_ks, 1.0 / @sqrt(128.0));
-    const ple_tbl = try w_arena.allocTensor(&.{ 256, 512 }, .uint64);
+    var ple_nh = try qwen4.ple_hash.NgramHash.init(
+        cfg.vocab_size,
+        cfg.ple.ngram_size,
+        cfg.ple.heads_per_ngram,
+        cfg.ple.ngram_vocab_size_base,
+        cfg.ple.divisible_by,
+        cfg.ple.seed,
+        0,
+        cfg.ngram_eos,
+    );
+    const ple_pages: i32 = @intCast(@max((@as(usize, @intCast(ple_nh.total_rows)) * 256 + 4095) / 4096, 256));
+    const ple_tbl = try w_arena.allocTensor(&.{ ple_pages, 512 }, .uint64);
     fillBf16(std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(ple_tbl.hostSlice(u64).?)), 0xE010, 0.05);
 
     var weights: qwen4.model_weights.LoadedQwen4Weights = .{
@@ -357,17 +368,6 @@ test "qwen4 #119+#130+#71: O(N) persistent qsa_k_pool_{q,s}, rewind clamp, 64K s
         .ple_format = .bf16,
         .ple_row_bytes = 256,
     };
-
-    var ple_nh = try qwen4.ple_hash.NgramHash.init(
-        cfg.vocab_size,
-        cfg.ple.ngram_size,
-        cfg.ple.heads_per_ngram,
-        cfg.ple.ngram_vocab_size_base,
-        cfg.ple.divisible_by,
-        cfg.ple.seed,
-        0,
-        cfg.ngram_eos,
-    );
 
     const fast_caps = qwen4.routes.forward_dataflow.FastWeightCaps.fromWeights(&weights, true);
     const scratch_bytes = qwen4.routes.forward_dataflow.computeExecutorScratchBytesWithCaps(
