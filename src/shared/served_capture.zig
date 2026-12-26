@@ -624,6 +624,17 @@ fn buildSyntheticWeights(
         .hint4xl_g16_m8 => 76,
         .q4_g32 => 80,
     };
+    const ple_nh = try ple_hash.NgramHash.init(
+        cfg.vocab_size,
+        cfg.ple.ngram_size,
+        cfg.ple.heads_per_ngram,
+        cfg.ple.ngram_vocab_size_base,
+        cfg.ple.divisible_by,
+        cfg.ple.seed,
+        0,
+        cfg.ngram_eos,
+    );
+    const ple_pages: i32 = @intCast(@max((@as(u64, @intCast(ple_nh.total_rows)) * ple_row_bytes + 4095) / 4096, 256));
 
     _ = LR;
     return .{
@@ -639,7 +650,7 @@ fn buildSyntheticWeights(
         .attn_rope_inv_freq_f32 = if (v.active_route == .oq4e) try arena.allocTensor(&.{32}, .float32) else null,
         .gdn_q_scale_bf16 = try arena.allocTensor(&.{1}, .bfloat16),
         .gdn_k_scale_bf16 = try arena.allocTensor(&.{1}, .bfloat16),
-        .ple_table = try arena.allocTensor(&.{ 256, 512 }, .uint64),
+        .ple_table = try arena.allocTensor(&.{ ple_pages, 512 }, .uint64),
         .ple_format = v.ple_format,
         .ple_scale = if (v.quant_gate) try arena.allocTensor(&.{ 1, 1 }, .bfloat16) else null,
         .ple_row_bytes = ple_row_bytes,
@@ -938,6 +949,10 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         ple_ps[3] = 3;
         ple_ps[5] = 128;
         ple_ps[6] = 256;
+        for (0..8) |h| {
+            ple_ps[16 + h] = 16;
+            ple_ps[48 + h] = @intCast(h * 16);
+        }
         ple_ps[80] = 3;
         const ple_out = try pf_arena.allocTensor(&.{ 3, 8, 128 }, .bfloat16);
         for ([_]qwen4_model.dispatch.PleRowFormat{ .bf16, .hint4l_g16, .hint4xl_g16_m8, .q4_g32 }) |pfmt| {
@@ -1119,6 +1134,10 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .q4_g64, .bf16 => .unspecified,
         };
         cfg.hint8.is_hint4l_experts = (v.expert_kind == .hint4l);
+        if (v.ple_k4 and v.ple_emb_dim == 2048) {
+            // 2048-dim K=4/D=3 PLE uses 8 heads/n-gram (16 heads * 128 cols) so quantized 128-col rows stay in-bounds.
+            cfg.ple.heads_per_ngram = 8;
+        }
         const ple_nh = try ple_hash.NgramHash.init(
             cfg.vocab_size,
             cfg.ple.ngram_size,
@@ -1207,7 +1226,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     .gdn_conv_states = &gdn_convs,
                     .gdn_states_alt = if (use_gdn_pingpong) &gdn_states_alt else null,
                     .gdn_conv_states_alt = if (use_gdn_pingpong) &gdn_convs_alt else null,
-                    .gdn_buf_idx = 0,
+                    .gdn_buf_idx = @splat(0),
                     .kv_k_caches = &kvk,
                     .kv_v_caches = &kvv,
                     .qsa_k_pools = &qsa_kp,
@@ -1334,7 +1353,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     .gdn_conv_states = &gdn_convs,
                     .gdn_states_alt = &gdn_states_alt,
                     .gdn_conv_states_alt = &gdn_convs_alt,
-                    .gdn_buf_idx = 0,
+                    .gdn_buf_idx = @splat(0),
                     .kv_k_caches = &kvk,
                     .kv_v_caches = &kvv,
                     .qsa_k_pools = &qsa_kp,
@@ -1421,7 +1440,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                         .gdn_conv_states = &gdn_convs,
                         .gdn_states_alt = &gdn_states_alt,
                         .gdn_conv_states_alt = &gdn_convs_alt,
-                        .gdn_buf_idx = 0,
+                        .gdn_buf_idx = @splat(0),
                         .kv_k_caches = &kvk,
                         .kv_v_caches = &kvv,
                         .qsa_k_pools = &qsa_kp,
@@ -1496,6 +1515,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             errdefer c_cb.release();
             var c_enc = try c_cb.beginComputeConcurrent();
             const path_t = try sc_arena.allocTensor(&.{2}, .int32);
+            @memset(path_t.hostSlice(i32).?, 0);
             const n_path_t = try sc_arena.allocTensor(&.{1}, .int32);
             const crows_t = try sc_arena.allocTensor(&.{3}, .int32);
             var pk3 = try qs.Tensor.initContiguous(gdn_pk[0].mtlBuf(), gdn_pk[0].byteOffset(), gdn_pk[0].hostPtr(), &.{ 3, 16, 128 }, .float32);
@@ -1557,6 +1577,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 .src = rg_src,
                 .row_idx = path_t,
                 .dst = rg_dst,
+                .src_rows = 8,
                 .n_rows = 2,
                 .width = 2048,
             }) catch |err| {
@@ -1734,7 +1755,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     .gdn_conv_states = &gdn_convs,
                     .gdn_states_alt = &gdn_states_alt,
                     .gdn_conv_states_alt = &gdn_convs_alt,
-                    .gdn_buf_idx = 0,
+                    .gdn_buf_idx = @splat(0),
                     .kv_k_caches = &kvk,
                     .kv_v_caches = &kvv,
                     .qsa_k_pools = &qsa_kp,
@@ -2606,7 +2627,7 @@ test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under
             .gdn_conv_states = &gdn_convs,
             .gdn_states_alt = &gdn_states_alt,
             .gdn_conv_states_alt = &gdn_convs_alt,
-            .gdn_buf_idx = 0,
+            .gdn_buf_idx = @splat(0),
             .kv_k_caches = &kvk,
             .kv_v_caches = &kvv,
             .qsa_k_pools = &qsa_kp,
@@ -2642,7 +2663,7 @@ test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under
             .gdn_conv_states = &gdn_convs,
             .gdn_states_alt = &gdn_states_alt,
             .gdn_conv_states_alt = &gdn_convs_alt,
-            .gdn_buf_idx = 0,
+            .gdn_buf_idx = @splat(0),
             .kv_k_caches = &kvk,
             .kv_v_caches = &kvv,
             .qsa_k_pools = &qsa_kp,
@@ -2700,7 +2721,7 @@ test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under
             .gdn_conv_states = &gdn_convs,
             .gdn_states_alt = &gdn_states_alt,
             .gdn_conv_states_alt = &gdn_convs_alt,
-            .gdn_buf_idx = 0,
+            .gdn_buf_idx = @splat(0),
             .kv_k_caches = &kvk,
             .kv_v_caches = &kvv,
             .qsa_k_pools = &qsa_kp,
@@ -2753,7 +2774,7 @@ test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under
             .gdn_conv_states = &gdn_convs,
             .gdn_states_alt = &gdn_states_alt,
             .gdn_conv_states_alt = &gdn_convs_alt,
-            .gdn_buf_idx = 0,
+            .gdn_buf_idx = @splat(0),
             .kv_k_caches = &kvk,
             .kv_v_caches = &kvv,
             .qsa_k_pools = &qsa_kp,

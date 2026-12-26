@@ -1667,8 +1667,26 @@ test "qwen4 C-ABI qs_model_vtable_v3 live GPU E2E over real SafeTensors checkpoi
         try std.testing.expectEqual(snap_before.kv_pos, snap_after.kv_pos);
         try std.testing.expectEqual(snap_before.gdn_buf_idx, snap_after.gdn_buf_idx);
 
-        // 4. Rewind + real memory_stats + single-CB telemetry report_json
-        try std.testing.expect(vt.rewind_slot.?(handle, slot, 5).isOk());
+        // 4. Rewind contract (qwen4#14): slot is at seq_len == 5 (4 prefill + 1 decode).
+        //    Partial rewind (0 < 3 < 5) is refused fail-closed as `.unsupported` without mutating
+        //    seq_len/kv_pos/gdn_buf_idx; past-end rewind (6 > 5) is refused `.failed`; rewind to
+        //    current pos (5) is a no-op `.ok`; rewind to 0 performs a full reset.
+        try std.testing.expectEqual(@as(u32, 5), snap_before.seq_len);
+        const rw_partial = vt.rewind_slot.?(handle, slot, 3);
+        try std.testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, rw_partial.code);
+        const snap_post_refuse = qwen4.vtable.slotPositionSnapshotForTest(handle, @intCast(slot));
+        try std.testing.expectEqual(snap_before.seq_len, snap_post_refuse.seq_len);
+        try std.testing.expectEqual(snap_before.kv_pos, snap_post_refuse.kv_pos);
+        try std.testing.expectEqual(snap_before.gdn_buf_idx, snap_post_refuse.gdn_buf_idx);
+        try std.testing.expect(snap_post_refuse.usable);
+        const rw_past = vt.rewind_slot.?(handle, slot, 6);
+        try std.testing.expectEqual(qwen4.vtable.Verdict.Code.failed, rw_past.code);
+        try std.testing.expect(vt.rewind_slot.?(handle, slot, snap_before.seq_len).isOk());
+        try std.testing.expect(vt.rewind_slot.?(handle, slot, 0).isOk());
+        const snap_post_reset = qwen4.vtable.slotPositionSnapshotForTest(handle, @intCast(slot));
+        try std.testing.expectEqual(@as(u32, 0), snap_post_reset.seq_len);
+        try std.testing.expectEqual(@as(?u32, 0), snap_post_reset.kv_pos);
+        try std.testing.expect(snap_post_reset.usable);
         var mem: qwen4.vtable.Memory = .{};
         vt.memory_stats.?(handle, &mem);
         try std.testing.expect(mem.active > 0 and mem.peak >= mem.active);
@@ -4857,8 +4875,8 @@ test "qwen4 live GPU MTP + quickdraft E2E: read-only verify invariance, 0/1/2/3-
                 return try a.dupe(u8, p[0..t.nbytes()]);
             }
         }.dupe;
-        const live_gdn_st = if (sl0.gdn_buf_idx == 1) sl0.gdn_states_alt.?[0].raw else sl0.gdn_states[0].raw;
-        const live_gdn_cv = if (sl0.gdn_buf_idx == 1) sl0.gdn_conv_states_alt.?[0] else sl0.gdn_conv_states[0];
+        const live_gdn_st = if (sl0.gdnBufIdx(0) == 1) sl0.gdn_states_alt.?[0].raw else sl0.gdn_states[0].raw;
+        const live_gdn_cv = if (sl0.gdnBufIdx(0) == 1) sl0.gdn_conv_states_alt.?[0] else sl0.gdn_conv_states[0];
         const gdn_st_before = try snapBytes(alloc, live_gdn_st);
         defer alloc.free(gdn_st_before);
         const gdn_cv_before = try snapBytes(alloc, live_gdn_cv);
@@ -4890,8 +4908,8 @@ test "qwen4 live GPU MTP + quickdraft E2E: read-only verify invariance, 0/1/2/3-
         try std.testing.expectEqual(kv_pos_before, sl0.kv_pos);
         try std.testing.expectEqual(gdn_idx_before, sl0.gdn_buf_idx);
         try std.testing.expectEqual(mtp_off_before, sl0.mtp.?.head_seq_offset);
-        const live_gdn_st_after = if (sl0.gdn_buf_idx == 1) sl0.gdn_states_alt.?[0].raw else sl0.gdn_states[0].raw;
-        const live_gdn_cv_after = if (sl0.gdn_buf_idx == 1) sl0.gdn_conv_states_alt.?[0] else sl0.gdn_conv_states[0];
+        const live_gdn_st_after = if (sl0.gdnBufIdx(0) == 1) sl0.gdn_states_alt.?[0].raw else sl0.gdn_states[0].raw;
+        const live_gdn_cv_after = if (sl0.gdnBufIdx(0) == 1) sl0.gdn_conv_states_alt.?[0] else sl0.gdn_conv_states[0];
         try std.testing.expectEqualSlices(u8, gdn_st_before, live_gdn_st_after.hostPtr().?[0..live_gdn_st_after.nbytes()]);
         try std.testing.expectEqualSlices(u8, gdn_cv_before, live_gdn_cv_after.hostPtr().?[0..live_gdn_cv_after.nbytes()]);
         try std.testing.expectEqualSlices(u8, kvk_before, sl0.kv_k_caches[0].hostPtr().?[0..sl0.kv_k_caches[0].nbytes()]);
@@ -5398,7 +5416,18 @@ test "qwen4 35B-geometry MTP repeatability + dense/sparse verify parity (Bug #3/
     const gdn_ks = try w_arena.allocTensor(&.{1}, .bfloat16);
     Helpers.fillBf16Const(gdn_qs, 1.0 / 128.0);
     Helpers.fillBf16Const(gdn_ks, 1.0 / @sqrt(128.0));
-    const ple_tbl = try w_arena.allocTensor(&.{ 256, 512 }, .uint64);
+    var ple_nh = try qwen4.ple_hash.NgramHash.init(
+        cfg.vocab_size,
+        cfg.ple.ngram_size,
+        cfg.ple.heads_per_ngram,
+        cfg.ple.ngram_vocab_size_base,
+        cfg.ple.divisible_by,
+        cfg.ple.seed,
+        0,
+        cfg.ngram_eos,
+    );
+    const ple_pages: i32 = @intCast(@max((@as(usize, @intCast(ple_nh.total_rows)) * 256 + 4095) / 4096, 256));
+    const ple_tbl = try w_arena.allocTensor(&.{ ple_pages, 512 }, .uint64);
     fillBf16(std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(ple_tbl.hostSlice(u64).?)), 0xE010, 0.05);
 
     var weights: qwen4.model_weights.LoadedQwen4Weights = .{
@@ -5416,17 +5445,6 @@ test "qwen4 35B-geometry MTP repeatability + dense/sparse verify parity (Bug #3/
         .ple_format = .bf16,
         .ple_row_bytes = 256,
     };
-
-    var ple_nh = try qwen4.ple_hash.NgramHash.init(
-        cfg.vocab_size,
-        cfg.ple.ngram_size,
-        cfg.ple.heads_per_ngram,
-        cfg.ple.ngram_vocab_size_base,
-        cfg.ple.divisible_by,
-        cfg.ple.seed,
-        0,
-        cfg.ngram_eos,
-    );
 
     const fast_caps = qwen4.routes.forward_dataflow.FastWeightCaps.fromWeights(&weights, true);
     const scratch_bytes = qwen4.routes.forward_dataflow.computeExecutorScratchBytesWithCaps(
@@ -5500,7 +5518,7 @@ test "qwen4 35B-geometry MTP repeatability + dense/sparse verify parity (Bug #3/
         .gdn_conv_states = gdn_cv,
         .gdn_states_alt = gdn_st_alt,
         .gdn_conv_states_alt = gdn_cv_alt,
-        .gdn_buf_idx = 0,
+        .gdn_buf_idx = @splat(0),
         .kv_k_caches = kvk,
         .kv_v_caches = kvv,
         .qsa_k_pools = qkp,
@@ -8269,6 +8287,7 @@ test "qwen4 branching-tree verify + 4-subsystem path-gather commit matches seque
             .gv = gv,
             .stream_in = stream_in,
             .out = out_gpu,
+            .src_rows = state_len + w_nodes,
             .w_nodes = w_nodes,
             .ch = ch,
             .k_size = k_size,
@@ -8379,7 +8398,7 @@ test "qwen4 branching-tree verify + 4-subsystem path-gather commit matches seque
                 .gdn_conv_states = &self.gdn_cv,
                 .gdn_states_alt = &self.gdn_st_alt,
                 .gdn_conv_states_alt = &self.gdn_cv_alt,
-                .gdn_buf_idx = 0,
+                .gdn_buf_idx = @splat(0),
                 .kv_k_caches = &self.kvk,
                 .kv_v_caches = &self.kvv,
                 .qsa_k_pools = &self.qkp,
@@ -8489,9 +8508,9 @@ test "qwen4 branching-tree verify + 4-subsystem path-gather commit matches seque
         const ple_src_rows = [_]i32{ 4, 5, 6, 7, 8, 9 + @as(i32, path[0]), 9 + @as(i32, path[1]), 9 + @as(i32, path[2]), 9 + @as(i32, path[3]) };
         @memcpy(ple_rows_t.hostSlice(i32).?, &ple_src_rows);
 
-        const st_in = if (slot_tree.gdn_buf_idx == 1) slot_tree.gdn_states_alt.?[0].raw else slot_tree.gdn_states[0].raw;
-        const st_out = if (slot_tree.gdn_buf_idx == 0) slot_tree.gdn_states_alt.?[0].raw else slot_tree.gdn_states[0].raw;
-        const co_raw = if (slot_tree.gdn_buf_idx == 0) slot_tree.gdn_conv_states_alt.?[0] else slot_tree.gdn_conv_states[0];
+        const st_in = if (slot_tree.gdnBufIdx(0) == 1) slot_tree.gdn_states_alt.?[0].raw else slot_tree.gdn_states[0].raw;
+        const st_out = if (slot_tree.gdnBufIdx(0) == 0) slot_tree.gdn_states_alt.?[0].raw else slot_tree.gdn_states[0].raw;
+        const co_raw = if (slot_tree.gdnBufIdx(0) == 0) slot_tree.gdn_conv_states_alt.?[0] else slot_tree.gdn_conv_states[0];
         const vc = &slot_tree.verify_capture.?;
         var pk_v = try qs.Tensor.initContiguous(vc.gdn_pk[0].mtlBuf(), vc.gdn_pk[0].byteOffset(), vc.gdn_pk[0].hostPtr(), &.{ 8, 16, 128 }, .float32);
         pk_v.owner = vc.gdn_pk[0].owner;
@@ -8549,6 +8568,7 @@ test "qwen4 branching-tree verify + 4-subsystem path-gather commit matches seque
             .src = pcat_2d,
             .row_idx = ple_rows_t,
             .dst = pcs_2d,
+            .src_rows = 17,
             .n_rows = 9,
             .width = 8192,
         });
@@ -8564,7 +8584,7 @@ test "qwen4 branching-tree verify + 4-subsystem path-gather commit matches seque
             }
         }
 
-        slot_tree.gdn_buf_idx ^= 1;
+        slot_tree.gdn_buf_idx[0] ^= 1;
         slot_tree.kv_pos += 4;
         slot_tree.qsa_nb_cached[0] = slot_tree.kv_pos / 4;
         slot_tree.qsa_k_tail_lens[0] = slot_tree.kv_pos % 4;
