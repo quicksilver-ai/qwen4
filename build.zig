@@ -607,7 +607,28 @@ pub fn build(b: *std.Build) void {
     run_oq4e_gdn_attn_lm.setCwd(b.path("."));
     gpu_step.dependOn(&run_oq4e_gdn_attn_lm.step);
 
-    const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
+    // One row alone against the same row in a verify step, per kernel family (#84).
+    const row_invariance_test = b.addTest(.{
+        .name = "qwen4-gpu-row-invariance-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_row_invariance_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+                .{ .name = "turbonax_gdn", .module = turbonax_gdn_mod },
+                .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_row_invariance = b.addRunArtifact(row_invariance_test);
+    run_row_invariance.setCwd(b.path("."));
+    gpu_step.dependOn(&run_row_invariance.step);
+    b.step("gpu-row-invariance", "One row alone against the same row in a verify step, per kernel family").dependOn(&run_row_invariance.step);
+
+    const gpu_compile_step = b.step("gpu-compile","Compile-check GPU parity test binary without touching GPU");
     b.step("gpu-model-compile", "Build gpu-model-parity without running it").dependOn(&b.addInstallArtifact(gpu_parity_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(gpu_parity_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_decode_test, .{}).step);
