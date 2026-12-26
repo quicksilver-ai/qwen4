@@ -236,10 +236,6 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
     const conc: u32 = if (o.max_concurrent > 0) o.max_concurrent else 1;
     const resolved_chunk = route_mod.resolvePrefillChunk(opts.prefill_chunk, ctx_win);
     const model_dir = o.model_dir.slice();
-    const draft_model_path = route_mod.resolveDraftModelPath(alloc, model_dir, opts.draft_model) catch |err| {
-        return verdictFromOpenError(err, &refusal);
-    };
-    defer if (draft_model_path) |p| alloc.free(p);
 
     // Single-owner `planOpen` for real checkpoints (P11): query the real device profile + NAX
     // capability (B1) so `load_bytes` and `open` never disagree on servability or arena bytes.
@@ -267,7 +263,7 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
             null,
             dev_profile,
             supports_nax,
-            draft_model_path,
+            opts.draft_model,
             &refusal,
         ) catch |err| {
             return verdictFromOpenError(err, &refusal);
@@ -503,7 +499,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
                 self.o.memory_budget,
                 ple_mut,
                 e.suppress_mask,
-                e.draft_model_path,
+                e.draft_model,
                 self.refusal,
             ) catch |err| switch (err) {
                 error.MetalNaxUnavailable => null,
@@ -653,6 +649,12 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
     }.run;
 
     const rem_slice = startup_buf[prefix.len .. prefix.len + rem_cap];
+    // Without a GPU there is no open plan, so the startup line resolves the option itself.
+    const unplanned_draft_path: ?[]u8 = if (handle.gpu != null) null else route_mod.resolveDraftModelPath(alloc, o.model_dir.slice(), handle.engine.draft_model) catch |err| {
+        out_verdict.* = verdictFromOpenError(err, &refusal);
+        return err;
+    };
+    defer if (unplanned_draft_path) |p| alloc.free(p);
     const drafter_desc: []const u8 = blk_dr: {
         if (handle.gpu) |*g| {
             if (g.dflash2 != null) {
@@ -676,7 +678,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
             @memcpy(rem_slice[0..n], active_name[0..n]);
             break :blk_dr rem_slice[0..n];
         }
-        if (handle.engine.draft_model_path) |dm| {
+        if (unplanned_draft_path) |dm| {
             if (pack_fs.ModelPack.open(alloc, dm)) |opened| {
                 var draft_pack = opened;
                 draft_pack.deinit();
