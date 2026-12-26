@@ -1550,6 +1550,8 @@ fn validateQ6G64ToQ2G64Dims(
     if (wqf.shape[0] != n_rows or wqf.shape[1] != q6_words) return error.InvalidShape;
     if (bf.shape[0] != n_rows or bf.shape[1] != n_g64) return error.InvalidShape;
     if (wq2f.shape[0] != n_rows or wq2f.shape[1] != q2_cols) return error.InvalidShape;
+    // `Q6G64ToQ2G64Core` writes `wq_q2` via 16-byte `uint4` stores (`group_idx`).
+    if (!op_contract.isByteOffsetAligned(wq2f, 16)) return error.InvalidShape;
     if (ws2f.shape[0] != n_rows or ws2f.shape[1] != n_g64) return error.InvalidShape;
     if (wb2f.shape[0] != n_rows or wb2f.shape[1] != n_g64) return error.InvalidShape;
 
@@ -1645,7 +1647,7 @@ pub const Q2_TOP32_RERANK_Q6_G64_CONTRACT: op_contract.OpContract(Q2Top32RerankQ
         .out_v = roArg(MetalRoute, Rank.exact(3), DT_F32, .exact),
         .out_i = roArg(MetalRoute, Rank.exact(3), DT_I32, .exact),
         .top_ids = woArg(MetalRoute, Rank.exact(1), DT_I32, .at_least),
-        .nonfinite_flag = woArg(MetalRoute, Rank.exact(1), DT_U32, .at_least),
+        .nonfinite_flag = rwArg(MetalRoute, Rank.exact(1), DT_U32, .at_least),
     }),
     .kernels = .init(.{ .metal = &.{fusion_gen.qwen4_q2_top32_rerank_q6_g64_metal_fn} }),
     .index = indexI64(MetalRoute),
@@ -2596,6 +2598,13 @@ test "qwen4_model contracts: refusal coverage for all 28 contracts, bounds, alig
         var bad_alias = facts_ok;
         bad_alias.set(.wq_q2, fakeFacts(&.{ 1024, 512 }, .uint8, 1));
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&Q6_G64_TO_Q2_G64_CONTRACT, .metal, &bad_alias, {}));
+
+        // Misaligned wq_q2 (8-byte offset < 16-byte uint4 store alignment) refused (B1)
+        var bad_align = facts_ok;
+        var unaligned_wq2 = fakeFacts(&.{ 1024, 512 }, .uint8, 4);
+        unaligned_wq2.byte_offset = 8;
+        bad_align.set(.wq_q2, unaligned_wq2);
+        try std.testing.expectError(error.InvalidShape, op_contract.validate(&Q6_G64_TO_Q2_G64_CONTRACT, .metal, &bad_align, {}));
     }
 
     // 20. Q2_TOP32_RERANK_Q6_G64_CONTRACT: valid mint + refusal on num_tgs < 8, m > 16, bad dtype, aliasing
