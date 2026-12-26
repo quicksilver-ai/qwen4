@@ -1224,8 +1224,9 @@ test "draft_model option: relative to model_dir, empty gives none, missing start
         var ov: vt_mod.Verdict = .{};
         const h = vt.open.?(&open_req, &info, &ov) orelse return error.TestUnexpectedResult;
         defer vt.close.?(h);
-        const want_tag = try std.fmt.allocPrint(a, "drafter=none (draft_model not found: {s})", .{expected_missing_df2});
-        try testing.expect(std.mem.indexOf(u8, info.startupSlice(), want_tag) != null);
+        // The line holds 255 bytes, so a long checkout path is cut at its start ("..."). Its end stays.
+        try testing.expect(std.mem.indexOf(u8, info.startupSlice(), "drafter=none (draft_model not found: ") != null);
+        try testing.expect(std.mem.indexOf(u8, info.startupSlice(), "/does-not-exist-df2)") != null);
     }
 
     // 4. Broken folder (invalid config, missing config, or regular file) refuses at load naming `<path>`.

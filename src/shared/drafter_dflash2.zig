@@ -1387,8 +1387,8 @@ pub fn encodeDraftHidden(
     );
 }
 
-/// Same as `encodeDraftHidden`, with a test/benchmark-only `force_q4_row_inv` flag for controlled
-/// A/B parity & GPU timing of `q4_row_inv` vs `qs.ops.q4G64Gemm(..., .mlx)` across `q_len = 2..8`.
+/// Same as `encodeDraftHidden`, with a test-only `force_q4_row_inv` flag: the parity test compares
+/// `q4_row_inv` with `qs.ops.q4G64Gemm(..., .mlx)` for `q_len = 2..8`.
 pub fn encodeDraftHiddenWithQ4Mode(
     dev: qs.Device,
     pcache: *qs.PipelineCache,
