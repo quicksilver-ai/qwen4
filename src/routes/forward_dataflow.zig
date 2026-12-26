@@ -7737,7 +7737,7 @@ pub fn encodeForwardStepIntoEncoder(
             const hyb_y2 = sc.hyb_y2.?;
             const moe_y1_t = moe_y1.?;
 
-            if (step_kernels.experts(.hint4l, m_u32) == .hint4l_grouped) {
+            if (step_kernels.hint4lExperts(m_u32, is_readonly_verify) == .hint4l_grouped) {
                 // `4 <= M <= 16`: Grouped S1/S2 (unsorted output layout) + `SumTopkShared`.
                 _ = try turbonax_nax_int8.moe_route_gate.encodeMoeGroupSmallMDesc(dev, pcache, enc, .{
                     .inds = r_inds,
