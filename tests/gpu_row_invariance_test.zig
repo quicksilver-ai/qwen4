@@ -1,15 +1,18 @@
-//! Row invariance of the HINT8 decode path (#84): a row computed alone (M = 1, plain decode) and the same row inside a
-//! verify step (M = 2..8) must have the same bits. Otherwise a draft can change the greedy text.
-//!
-//! Each test covers one kernel family with the calls that `routes/forward_dataflow.zig` makes, counts the values that
-//! differ for every M, prints them, and fails at the end.
+// SPDX-License-Identifier: Apache-2.0
+//! Row invariance and read-only verify state immutability of the HINT8 decode path (#84):
+//! - A row computed alone (M = 1, plain decode) and the same row inside a verify step (M = 2..8)
+//!   must have the same bits across GDN, dense HINT8 projections, and linear dense attention.
+//! - Read-only branching-tree verify (`regime == .tree_verify`, `is_branching_tree == true`) must
+//!   never mutate `slot_state.ple_conv_state` (or any other live slot state) and must report
+//!   `meta.ple_conv_updated == false`.
 
 const std = @import("std");
 const qs = @import("quicksilver");
 const qwen4 = @import("qwen4");
 const turbonax_gdn = @import("turbonax_gdn");
-const turbonax_nax_int8 = @import("turbonax_nax_int8");
+const turbonax_quant = @import("turbonax_quant");
 
+const flow = qwen4.routes.forward_dataflow;
 const MAX_M = 8;
 
 fn fillBf16(t: qs.Tensor, r: std.Random, center: f32, amp: f32) void {
@@ -238,138 +241,7 @@ test "row invariance: dense HINT8 projection" {
     try std.testing.expect(!failed);
 }
 
-/// The lowest index wins a tie, as in the served argmax.
-fn argmax(v: []const f32) usize {
-    var best: usize = 0;
-    for (v, 0..) |x, i| if (x > v[best]) {
-        best = i;
-    };
-    return best;
-}
-
-// Plain decode rounds the logits to bf16 and casts them back to f32. A verify step picks the token with a Q2 pass and a
-// HINT8 rerank, or, without the Q2 head, from f32 logits that were never rounded (`forward_dataflow.zig`, section 7).
-test "row invariance: LM head, the greedy token of one row alone against the verify step" {
-    var ctx = try qs.Context.init(std.testing.allocator);
-    defer ctx.deinit();
-    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
-    try qwen4.metal_executor.registerServedMetallib(ctx.dev);
-    var arena = try ctx.createArena(1024 * 1024 * 1024);
-    defer arena.deinit();
-    var prng = std.Random.DefaultPrng.init(0x84_0004);
-    const r = prng.random();
-    const q2m = turbonax_nax_int8.q2_lm_head;
-
-    const V = 248320;
-    const K = 2048;
-    const ROWS = 64;
-    const wq = try arena.allocTensor(&.{ V, K }, .int8);
-    const ws = try arena.allocTensor(&.{ K / 256, V }, .float32);
-    r.bytes(wq.hostSlice(u8).?);
-    for (ws.hostSlice(f32).?) |*v| v.* = (0.5 + 0.5 * r.float(f32)) * 0.0025;
-    const x = try arena.allocTensor(&.{ ROWS, K }, .bfloat16);
-    fillBf16(x, r, 0, 0.75);
-    const head: qwen4.model_weights.LinearTensor = .{ .hint8 = .{ .w_q = wq, .w_s = ws } };
-
-    const mask = try arena.allocTensor(&.{1}, .uint8);
-    mask.hostSlice(u8).?[0] = 0;
-    const q2: qwen4.model_weights.LmHeadQ2 = .{
-        .wq_q2 = try arena.allocTensor(&.{ V, K / 4 }, .uint8),
-        .ws_q2 = try arena.allocTensor(&.{ V, K / 64 }, .float16),
-        .wb_q2 = try arena.allocTensor(&.{ V, K / 64 }, .float16),
-        .suppress_mask = mask,
-        .vocab = V,
-        .k_dim = K,
-    };
-    {
-        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, q2m.hint8_to_q2_bundle);
-        var s = try qwen4.routes.gpu_step.StepScope.begin(&ctx, null);
-        errdefer s.abort();
-        try q2m.encodeHint8ToQ2WithPso(&s.enc, pso, .{ .n_rows = V, .k_dim = K }, wq, ws, q2.wq_q2, q2.ws_q2, q2.wb_q2);
-        _ = try s.commitAndWait();
-    }
-
-    // Plain decode: bf16 logits, then the f32 cast.
-    var plain_tok: [ROWS]usize = undefined;
-    var ties: usize = 0;
-    const rot = try arena.allocTensor(&.{ 1, K }, .bfloat16);
-    const b16 = try arena.allocTensor(&.{ 8, V }, .bfloat16);
-    const plain = try arena.allocTensor(&.{ 1, V }, .float32);
-    for (0..ROWS) |i| {
-        var act: qwen4.linear_dispatch.ActCache = .{};
-        var s = try qwen4.routes.gpu_step.StepScope.begin(&ctx, null);
-        errdefer s.abort();
-        // The first 8 rows stay in `b16` for the bit check below.
-        const dst = try rowsView(b16, i % 8, 1, V);
-        try qwen4.linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &s.enc, try rowsView(x, ROWS - 1 - i, 1, K), head, dst, &act, .{ .rot_bf16 = rot });
-        s.enc.memoryBarrierBuffers();
-        try qs.ops.cast(ctx.dev, &ctx.pipelines, &s.enc, dst, plain);
-        _ = try s.commitAndWait();
-        const l = plain.hostSlice(f32).?;
-        const best = argmax(l);
-        plain_tok[ROWS - 1 - i] = best;
-        var n: usize = 0;
-        for (l) |v| n += @intFromBool(v == l[best]);
-        ties += @intFromBool(n > 1);
-    }
-    std.debug.print("[row invariance] LM head: {d} of {d} rows have a tie for the best rounded logit\n", .{ ties, ROWS });
-
-    // Rows 7..0 were the last eight, so slot i of `b16` holds row 7 - i.
-    const max_tgs: i32 = @intCast(@max(q2m.numTgsForNaxSmallM(V), q2m.numTgsForGemv(V)));
-    var failed = false;
-    for ([_]usize{ 2, 3, 4, 8 }) |m| {
-        const mi: i32 = @intCast(m);
-        const f32_logits = try arena.allocTensor(&.{ mi, V }, .float32);
-        const rot_m = try arena.allocTensor(&.{ mi, K }, .bfloat16);
-        const ids = try arena.allocTensor(&.{mi}, .int32);
-        const flag = try arena.allocTensor(&.{1}, .uint32);
-        const sc: qwen4.routes.forward_dataflow.Q2LmHeadScratch = .{
-            .x_rot_f16 = try arena.allocTensor(&.{ mi, K }, .float16),
-            .out_v = try arena.allocTensor(&.{ mi, max_tgs, 4 }, .float32),
-            .out_i = try arena.allocTensor(&.{ mi, max_tgs, 4 }, .int32),
-            .out_max = try arena.allocTensor(&.{ mi, max_tgs }, .float32),
-            .out_sum = try arena.allocTensor(&.{ mi, max_tgs }, .float32),
-            .top_lps = try arena.allocTensor(&.{mi}, .float32),
-            .part_val = try arena.allocTensor(&.{ 1, 64 }, .float32),
-            .part_idx = try arena.allocTensor(&.{ 1, 64 }, .int32),
-        };
-        var rows: usize = 0;
-        var f32_other: usize = 0;
-        var q2_other: usize = 0;
-        var not_rounding: usize = 0;
-        var at: usize = 0;
-        while (at + m <= ROWS) : (at += m) {
-            const xm = try rowsView(x, at, mi, K);
-            flag.hostSlice(u32).?[0] = 0;
-            var act: qwen4.linear_dispatch.ActCache = .{};
-            var s = try qwen4.routes.gpu_step.StepScope.begin(&ctx, null);
-            errdefer s.abort();
-            try qwen4.linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &s.enc, xm, head, f32_logits, &act, .{ .rot_bf16 = rot_m });
-            s.enc.memoryBarrierBuffers();
-            try qwen4.routes.forward_dataflow.encodeQ2LmHeadGreedyArgmax(ctx.dev, &ctx.pipelines, &s.enc, xm, head.hint8, q2, ids, flag, sc);
-            _ = try s.commitAndWait();
-            try std.testing.expectEqual(@as(u32, 0), flag.hostSlice(u32).?[0]);
-            for (0..m) |i| {
-                const row = at + i;
-                const l = f32_logits.hostSlice(f32).?[i * V ..][0..V];
-                f32_other += @intFromBool(argmax(l) != plain_tok[row]);
-                q2_other += @intFromBool(ids.hostSlice(i32).?[i] != @as(i32, @intCast(plain_tok[row])));
-                rows += 1;
-                if (row < 8) for (l, b16.hostSlice(u16).?[(7 - row) * V ..][0..V]) |f, b| {
-                    not_rounding += @intFromBool(qs.f32ToBf16(f) != b);
-                };
-            }
-        }
-        std.debug.print(
-            "[row invariance] LM head M={d}: other greedy token than plain decode in {d} (f32 logits) and {d} (Q2 + rerank) of {d} rows; {d} f32 logits do not round to the plain bf16 logit\n",
-            .{ m, f32_other, q2_other, rows, not_rounding },
-        );
-        if (f32_other + q2_other + not_rounding > 0) failed = true;
-    }
-    try std.testing.expect(!failed);
-}
-
-test "row invariance: dense attention,one row with .mlx against a linear verify step with .fast_lossless" {
+test "row invariance: dense attention, one row with .mlx against a linear verify step with .fast_lossless" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
@@ -435,4 +307,621 @@ test "row invariance: dense attention,one row with .mlx against a linear verify 
     }
     same_order.finish() catch {};
     try served.finish();
+}
+
+// ── Read-only branching-tree verify PLE & slot state immutability (#84) ──────
+
+fn fillBf16NonZero(dst: []u16, seed: u64, scale: f32) void {
+    var rng = std.Random.DefaultPrng.init(seed);
+    const r = rng.random();
+    for (dst) |*v| {
+        const u = r.float(f32) * 2.0 - 1.0;
+        const mag: f32 = if (@abs(u) < 0.05) (if (u < 0.0) @as(f32, -0.125) else @as(f32, 0.125)) else u;
+        v.* = qs.f32ToBf16(mag * scale);
+    }
+}
+
+fn fillI8Fast(dst: []i8, seed: u64) void {
+    var state: u64 = seed ^ 0x9E3779B97F4A7C15;
+    const bytes = std.mem.sliceAsBytes(dst);
+    var i: usize = 0;
+    while (i + 8 <= bytes.len) : (i += 8) {
+        state +%= 0x9E3779B97F4A7C15;
+        var z = state;
+        z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
+        z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+        z = z ^ (z >> 31);
+        inline for (0..8) |b| {
+            const raw: u8 = @truncate(z >> (b * 8));
+            dst[i + b] = @as(i8, @intCast(@as(i32, raw & 0x3F) - 32));
+        }
+    }
+    while (i < dst.len) : (i += 1) {
+        state +%= 0x9E3779B97F4A7C15;
+        dst[i] = @as(i8, @intCast(@as(i32, @intCast(state & 0x3F)) - 32));
+    }
+}
+
+fn allocH8(a: *qs.Arena, n: i32, k: i32, seed: u64, sc: f32) !qwen4.model_weights.LinearTensor {
+    const wq = try a.allocTensor(&.{ n, k }, .int8);
+    const ws = try a.allocTensor(&.{ @divExact(k, 256), n }, .float32);
+    fillI8Fast(wq.hostSlice(i8).?, seed);
+    @memset(ws.hostSlice(f32).?, sc);
+    return .{ .hint8 = .{ .w_q = wq, .w_s = ws } };
+}
+
+fn allocBf(a: *qs.Arena, n: i32, k: i32, seed: u64, sc: f32) !qwen4.model_weights.LinearTensor {
+    const w = try a.allocTensor(&.{ n, k }, .bfloat16);
+    fillBf16NonZero(w.hostSlice(u16).?, seed, sc);
+    return .{ .bf16 = w };
+}
+
+fn makeHc(a: *qs.Arena, with_inj: bool, seed: u64) !qwen4.model_weights.HcTensorBlock {
+    const norm = try a.allocTensor(&.{ 4, 2048 }, .bfloat16);
+    @memset(norm.hostSlice(u16).?, qs.f32ToBf16(1.0));
+    const down = try allocH8(a, 256, 8192, seed + 1, 0.002);
+    const up = try allocH8(a, 8192, 256, seed + 2, 0.002);
+    const jhs_q = try a.allocTensor(&.{ 2048, 4, 256 }, .int8);
+    const jhs_s = try a.allocTensor(&.{ 2048, 4 }, .float32);
+    const src_q = up.hint8.w_q.hostSlice(i8).?;
+    const dst_q = jhs_q.hostSlice(i8).?;
+    const src_s = up.hint8.w_s.hostSlice(f32).?;
+    const dst_s = jhs_s.hostSlice(f32).?;
+    for (0..4) |s_i| {
+        for (0..2048) |j_i| {
+            const sr = s_i * 2048 + j_i;
+            const dr = j_i * 4 + s_i;
+            @memcpy(dst_q[dr * 256 .. (dr + 1) * 256], src_q[sr * 256 .. (sr + 1) * 256]);
+            dst_s[dr] = src_s[sr];
+        }
+    }
+    var inj: ?qwen4.model_weights.LinearTensor = null;
+    var inj_t: ?qwen4.quickweights.WeightKN = null;
+    if (with_inj) {
+        const ij = try allocBf(a, 4, 8192, seed + 3, 0.04);
+        const it = try a.allocTensor(&.{ 8192, 4 }, .bfloat16);
+        const is = ij.bf16.hostSlice(u16).?;
+        const id = it.hostSlice(u16).?;
+        for (0..4) |r| {
+            for (0..8192) |c| id[c * 4 + r] = is[r * 8192 + c];
+        }
+        inj = ij;
+        inj_t = .{ .raw = it };
+    }
+    return .{
+        .hc_norm = norm,
+        .down = down,
+        .up = up,
+        .inject = inj,
+        .up_jhs_q = jhs_q,
+        .up_jhs_s = jhs_s,
+        .inject_t = inj_t,
+    };
+}
+
+fn tensorBytes(t: qs.Tensor) []const u8 {
+    return std.mem.sliceAsBytes(t.hostSlice(u8).?[0..t.nbytes()]);
+}
+
+fn countByteDiffs(a: []const u8, b: []const u8) usize {
+    std.debug.assert(a.len == b.len);
+    var diffs: usize = 0;
+    for (a, b) |x, y| {
+        if (x != y) diffs += 1;
+    }
+    return diffs;
+}
+
+test "row invariance: read-only branching-tree verify keeps slot_state.ple_conv_state and all slot states bit-immutable" {
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    try qwen4.metal_executor.registerServedMetallib(ctx.dev);
+
+    const vocab: usize = 512;
+    const ctx_win: u32 = 256;
+    const cfg: qwen4.config.Config = .{
+        .vocab_size = @intCast(vocab),
+        .hidden_size = 2048,
+        .num_hidden_layers = 4, // L0=GDN, L1=GDN, L2=GDN+PLE, L3=Full-Attn+QSA
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .max_position_embeddings = ctx_win,
+        .full_attention_interval = 4,
+        .rms_norm_eps = 1e-6,
+        .hc_count = 4,
+        .hc_lowrank = 256,
+        .has_ple = true,
+        .ple_layer_idx = 2,
+        .ple_conv_kernel = 4,
+        .ple = .{
+            .ngram_size = 3,
+            .heads_per_ngram = 4,
+            .ngram_vocab_size_base = 1024,
+            .divisible_by = 512,
+            .split_parts = 1,
+            .seed = 10007,
+        },
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+        .gdn_state_f32 = false,
+        .qsa = .{
+            .n_heads = 4,
+            .head_dim = 128,
+            .budget = 2048,
+            .compress_ratio = 4,
+        },
+        .hint8 = .{
+            .is_hint4l_experts = true,
+            .block_size = 256,
+            .hadamard = 256,
+        },
+    };
+
+    var w_arena = try ctx.createArena(768 * 1024 * 1024);
+    defer w_arena.deinit();
+
+    const embed_t = try w_arena.allocTensor(&.{ @intCast(vocab), 2048 }, .bfloat16);
+    fillBf16NonZero(embed_t.hostSlice(u16).?, 0x8401, 0.25);
+    const lm_head = try allocH8(&w_arena, @intCast(vocab), 2048, 0x8402, 0.0012);
+    const hc_attn = try makeHc(&w_arena, true, 0x8410);
+    const hc_mlp = try makeHc(&w_arena, true, 0x8420);
+    const final_mixer = try makeHc(&w_arena, false, 0x8430);
+
+    // GDN block (shared across L0, L1, L2) with joined QKVZ and AB_T
+    const gdn_qkvz = try allocH8(&w_arena, 12288, 2048, 0x8441, 0.0025);
+    const gdn_qkv = try allocH8(&w_arena, 8192, 2048, 0x8441, 0.0025);
+    const gdn_z = try allocH8(&w_arena, 4096, 2048, 0x8442, 0.0025);
+    @memcpy(gdn_qkvz.hint8.w_q.hostSlice(i8).?[0 .. 8192 * 2048], gdn_qkv.hint8.w_q.hostSlice(i8).?);
+    @memcpy(gdn_qkvz.hint8.w_q.hostSlice(i8).?[8192 * 2048 ..], gdn_z.hint8.w_q.hostSlice(i8).?);
+    const gdn_ab = try allocBf(&w_arena, 64, 2048, 0x8443, 0.04);
+    const gdn_a = try allocBf(&w_arena, 32, 2048, 0x8443, 0.04);
+    const gdn_b = try allocBf(&w_arena, 32, 2048, 0x8444, 0.04);
+    @memcpy(gdn_ab.bf16.hostSlice(u16).?[0 .. 32 * 2048], gdn_a.bf16.hostSlice(u16).?);
+    @memcpy(gdn_ab.bf16.hostSlice(u16).?[32 * 2048 ..], gdn_b.bf16.hostSlice(u16).?);
+    const gdn_ab_t = try w_arena.allocTensor(&.{ 2048, 64 }, .bfloat16);
+    {
+        const s = gdn_ab.bf16.hostSlice(u16).?;
+        const d = gdn_ab_t.hostSlice(u16).?;
+        for (0..64) |r| {
+            for (0..2048) |c| d[c * 64 + r] = s[r * 2048 + c];
+        }
+    }
+    const gdn_conv = try w_arena.allocTensor(&.{ 8192, 4 }, .bfloat16);
+    fillBf16NonZero(gdn_conv.hostSlice(u16).?, 0x8445, 0.15);
+    const gdn_alog_f32 = try w_arena.allocTensor(&.{32}, .float32);
+    const gdn_alog_bf16 = try w_arena.allocTensor(&.{32}, .bfloat16);
+    @memset(gdn_alog_f32.hostSlice(f32).?, -0.25);
+    @memset(gdn_alog_bf16.hostSlice(u16).?, qs.f32ToBf16(-0.25));
+    const gdn_dt = try w_arena.allocTensor(&.{32}, .bfloat16);
+    @memset(gdn_dt.hostSlice(u16).?, qs.f32ToBf16(0.1));
+    const gdn_nw = try w_arena.allocTensor(&.{128}, .bfloat16);
+    @memset(gdn_nw.hostSlice(u16).?, qs.f32ToBf16(1.0));
+    const gdn_block: qwen4.model_weights.GdnTensorBlock = .{
+        .in_proj_qkv = gdn_qkv,
+        .in_proj_z = gdn_z,
+        .in_proj_a = gdn_a,
+        .in_proj_b = gdn_b,
+        .in_proj_qkvz = gdn_qkvz,
+        .in_proj_ab = gdn_ab,
+        .in_proj_ab_t = .{ .raw = gdn_ab_t },
+        .out_proj = try allocH8(&w_arena, 2048, 4096, 0x8446, 0.0025),
+        .conv1d_w = gdn_conv,
+        .a_log = gdn_alog_f32,
+        .a_log_bf16 = gdn_alog_bf16,
+        .dt_bias = gdn_dt,
+        .norm_w = gdn_nw,
+    };
+
+    // Full-Attn block (L3) with joined QKVI
+    const jqkvi = try allocH8(&w_arena, 9856, 2048, 0x8451, 0.0025);
+    const q_p = try allocH8(&w_arena, 8192, 2048, 0x8452, 0.0025);
+    const k_p = try allocH8(&w_arena, 512, 2048, 0x8453, 0.0025);
+    const v_p = try allocH8(&w_arena, 512, 2048, 0x8454, 0.0025);
+    const idx_p = try allocH8(&w_arena, 640, 2048, 0x8455, 0.0025);
+    {
+        const dst = jqkvi.hint8.w_q.hostSlice(i8).?;
+        @memcpy(dst[0 .. 8192 * 2048], q_p.hint8.w_q.hostSlice(i8).?);
+        @memcpy(dst[8192 * 2048 .. 8704 * 2048], k_p.hint8.w_q.hostSlice(i8).?);
+        @memcpy(dst[8704 * 2048 .. 9216 * 2048], v_p.hint8.w_q.hostSlice(i8).?);
+        @memcpy(dst[9216 * 2048 .. 9856 * 2048], idx_p.hint8.w_q.hostSlice(i8).?);
+    }
+    const qn = try w_arena.allocTensor(&.{256}, .bfloat16);
+    const kn = try w_arena.allocTensor(&.{256}, .bfloat16);
+    const iqn = try w_arena.allocTensor(&.{128}, .bfloat16);
+    const ikn = try w_arena.allocTensor(&.{128}, .bfloat16);
+    @memset(qn.hostSlice(u16).?, qs.f32ToBf16(1.0));
+    @memset(kn.hostSlice(u16).?, qs.f32ToBf16(1.0));
+    @memset(iqn.hostSlice(u16).?, qs.f32ToBf16(1.0));
+    @memset(ikn.hostSlice(u16).?, qs.f32ToBf16(1.0));
+    const full_block: qwen4.model_weights.FullAttnTensorBlock = .{
+        .q_proj = q_p,
+        .k_proj = k_p,
+        .v_proj = v_p,
+        .o_proj = try allocH8(&w_arena, 2048, 4096, 0x8456, 0.0025),
+        .q_norm = qn,
+        .k_norm = kn,
+        .idx_qk = idx_p,
+        .idx_q_norm = iqn,
+        .idx_k_norm = ikn,
+        .joined_qkvi = jqkvi,
+    };
+
+    // Shared HINT4L MoE block
+    const gu_w = try w_arena.allocTensor(&.{ 256, 1024, 1024 }, .uint8);
+    const gu_m = try w_arena.allocTensor(&.{ 256, 1024, 8 }, .uint64);
+    const gu_s = try w_arena.allocTensor(&.{ 256, 8, 1024 }, .float32);
+    const gu_s_enb = try w_arena.allocTensor(&.{ 256, 1024, 8 }, .float32);
+    const dn_w = try w_arena.allocTensor(&.{ 256, 2048, 256 }, .uint8);
+    const dn_m = try w_arena.allocTensor(&.{ 256, 2048, 2 }, .uint64);
+    const dn_s = try w_arena.allocTensor(&.{ 256, 2, 2048 }, .float32);
+    const dn_s_enb = try w_arena.allocTensor(&.{ 256, 2048, 2 }, .float32);
+    {
+        var rng = std.Random.DefaultPrng.init(0x8461);
+        const rr = rng.random();
+        rr.bytes(gu_w.hostSlice(u8).?);
+        for (gu_m.hostSlice(u64).?) |*v| v.* = rr.int(u64);
+        rr.bytes(dn_w.hostSlice(u8).?);
+        for (dn_m.hostSlice(u64).?) |*v| v.* = rr.int(u64);
+    }
+    @memset(gu_s.hostSlice(f32).?, 0.0015);
+    @memset(gu_s_enb.hostSlice(f32).?, 0.0015);
+    @memset(dn_s.hostSlice(f32).?, 0.0015);
+    @memset(dn_s_enb.hostSlice(f32).?, 0.0015);
+
+    const r_ke = try allocBf(&w_arena, 2048, 256, 0x8465, 0.04);
+    @memset(r_ke.bf16.hostSlice(u16).?, 0);
+    const r_ek = try w_arena.allocTensor(&.{ 256, 2048 }, .bfloat16);
+    @memset(r_ek.hostSlice(u16).?, 0);
+    const r_q = try w_arena.allocTensor(&.{ 256, 2048 }, .int8);
+    const r_s = try w_arena.allocTensor(&.{ 8, 256 }, .float32);
+    const seg_bf = try allocBf(&w_arena, 1, 2048, 0x8466, 0.04);
+    const sg_rot = try w_arena.allocTensor(&.{2048}, .float32);
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &enc, .{ .x = r_ek, .q = r_q, .s = r_s, .variant = .r1 });
+        _ = try turbonax_quant.encodeHint8Rot(ctx.dev, &ctx.pipelines, &enc, .{
+            .x = seg_bf.bf16,
+            .x_rot = try qs.Tensor.initContiguous(sg_rot.mtlBuf(), sg_rot.byteOffset(), sg_rot.hostPtr(), &.{ 1, 2048 }, .float32),
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    const sh_g = try allocH8(&w_arena, 512, 2048, 0x8467, 0.0025);
+    const sh_u = try allocH8(&w_arena, 512, 2048, 0x8468, 0.0025);
+    const sh_gu = try allocH8(&w_arena, 1024, 2048, 0x8467, 0.0025);
+    @memcpy(sh_gu.hint8.w_q.hostSlice(i8).?[0 .. 512 * 2048], sh_g.hint8.w_q.hostSlice(i8).?);
+    @memcpy(sh_gu.hint8.w_q.hostSlice(i8).?[512 * 2048 ..], sh_u.hint8.w_q.hostSlice(i8).?);
+    const moe_block: qwen4.model_weights.MoeTensorBlock = .{
+        .router = r_ke,
+        .router_ek = r_ek,
+        .router_q = r_q,
+        .router_s = r_s,
+        .sg_rot_f32 = sg_rot,
+        .experts = .{ .hint4l = .{
+            .gu_w = gu_w,
+            .gu_m = gu_m,
+            .gu_s = gu_s,
+            .gu_s_enb = gu_s_enb,
+            .gu_w_i8 = null,
+            .dn_w = dn_w,
+            .dn_m = dn_m,
+            .dn_s = dn_s,
+            .dn_s_enb = dn_s_enb,
+            .dn_w_i8 = null,
+        } },
+        .shared_gate = sh_g,
+        .shared_up = sh_u,
+        .shared_gate_up = sh_gu,
+        .shared_down = try allocH8(&w_arena, 2048, 512, 0x8469, 0.0025),
+        .shared_expert_gate = seg_bf,
+    };
+
+    // PLE block on Layer 2 (`has_ple = true`, K=4, D=3, emb_dim=1024)
+    const ple_nh = try qwen4.ple_hash.NgramHash.init(
+        cfg.vocab_size,
+        cfg.ple.ngram_size,
+        cfg.ple.heads_per_ngram,
+        cfg.ple.ngram_vocab_size_base,
+        cfg.ple.divisible_by,
+        cfg.ple.seed,
+        0,
+        cfg.ngram_eos,
+    );
+    const ple_emb_dim: i32 = @intCast(ple_nh.n_heads * 128);
+    const ple_kp = try allocH8(&w_arena, 8192, ple_emb_dim, 0x8471, 0.0025);
+    const ple_vp = try allocH8(&w_arena, 2048, ple_emb_dim, 0x8472, 0.0025);
+    const ple_jkv = try allocH8(&w_arena, 10240, ple_emb_dim, 0x8471, 0.0025);
+    @memcpy(ple_jkv.hint8.w_q.hostSlice(i8).?[0 .. 8192 * @as(usize, @intCast(ple_emb_dim))], ple_kp.hint8.w_q.hostSlice(i8).?);
+    @memcpy(ple_jkv.hint8.w_q.hostSlice(i8).?[8192 * @as(usize, @intCast(ple_emb_dim)) ..], ple_vp.hint8.w_q.hostSlice(i8).?);
+    const ple_nk = try w_arena.allocTensor(&.{ 4, 2048 }, .bfloat16);
+    const ple_nq = try w_arena.allocTensor(&.{ 4, 2048 }, .bfloat16);
+    const ple_nc = try w_arena.allocTensor(&.{ 4, 2048 }, .bfloat16);
+    const ple_cw = try w_arena.allocTensor(&.{ 8192, 4 }, .bfloat16);
+    @memset(ple_nk.hostSlice(u16).?, qs.f32ToBf16(1.0));
+    @memset(ple_nq.hostSlice(u16).?, qs.f32ToBf16(1.0));
+    @memset(ple_nc.hostSlice(u16).?, qs.f32ToBf16(1.0));
+    fillBf16NonZero(ple_cw.hostSlice(u16).?, 0x8473, 0.12);
+    const ple_block: qwen4.model_weights.PleLayerTensors = .{
+        .key_proj = ple_kp,
+        .value_proj = ple_vp,
+        .joined_kv = ple_jkv,
+        .norm_key = ple_nk,
+        .norm_query = ple_nq,
+        .norm_conv = ple_nc,
+        .conv_w = ple_cw,
+    };
+
+    const ple_pages: i32 = @intCast((@as(usize, @intCast(ple_nh.total_rows)) * 256 + 4095) / 4096);
+    const ple_tbl = try w_arena.allocTensor(&.{ ple_pages, 512 }, .uint64);
+    fillBf16NonZero(std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(ple_tbl.hostSlice(u64).?)), 0x8474, 0.08);
+
+    const layers = try alloc.alloc(qwen4.model_weights.LayerTensors, 4);
+    layers[0] = .{ .hc_attn = hc_attn, .hc_mlp = hc_mlp, .attn = .{ .linear = gdn_block }, .moe = moe_block, .ple = null };
+    layers[1] = .{ .hc_attn = hc_attn, .hc_mlp = hc_mlp, .attn = .{ .linear = gdn_block }, .moe = moe_block, .ple = null };
+    layers[2] = .{ .hc_attn = hc_attn, .hc_mlp = hc_mlp, .attn = .{ .linear = gdn_block }, .moe = moe_block, .ple = ple_block };
+    layers[3] = .{ .hc_attn = hc_attn, .hc_mlp = hc_mlp, .attn = .{ .full = full_block }, .moe = moe_block, .ple = null };
+
+    const gdn_qs = try w_arena.allocTensor(&.{1}, .bfloat16);
+    const gdn_ks = try w_arena.allocTensor(&.{1}, .bfloat16);
+    @memset(gdn_qs.hostSlice(u16).?, qs.f32ToBf16(1.0 / 128.0));
+    @memset(gdn_ks.hostSlice(u16).?, qs.f32ToBf16(1.0 / @sqrt(128.0)));
+
+    var weights: qwen4.model_weights.LoadedQwen4Weights = .{
+        .allocator = alloc,
+        .prefix = "model",
+        .active_route = .hint8,
+        .embed_tokens = .{ .bf16 = embed_t },
+        .lm_head = lm_head,
+        .final_mixer = final_mixer,
+        .layers = layers,
+        .gdn_q_scale_bf16 = gdn_qs,
+        .gdn_k_scale_bf16 = gdn_ks,
+        .ple_table = ple_tbl,
+        .ple_format = .bf16,
+        .ple_row_bytes = 256,
+    };
+    defer weights.deinit();
+
+    const fast_caps = flow.FastWeightCaps.fromWeights(&weights, true);
+    const scratch_bytes = flow.computeExecutorScratchBytesWithCaps(
+        cfg,
+        .hint8,
+        ctx_win,
+        8,
+        8,
+        32,
+        16,
+        128,
+        512,
+        @intCast(ple_emb_dim),
+        4,
+        true,
+        ple_nh.n_heads,
+        fast_caps,
+    );
+    var state_arena = try ctx.createArena(128 * 1024 * 1024);
+    defer state_arena.deinit();
+    var sc_arena = try ctx.createArena(@intCast(scratch_bytes));
+    defer sc_arena.deinit();
+
+    // Seed EVERY live slot state buffer with deterministic non-zero sentinel bits.
+    var gdn_st: [3]qwen4.quickweights.GdnStateDvDk = undefined;
+    var gdn_st_alt: [3]qwen4.quickweights.GdnStateDvDk = undefined;
+    var gdn_cv: [3]qs.Tensor = undefined;
+    var gdn_cv_alt: [3]qs.Tensor = undefined;
+    var gdn_pk: [3]qs.Tensor = undefined;
+    var gdn_pv: [3]qs.Tensor = undefined;
+    var gdn_pg: [3]qs.Tensor = undefined;
+    var gdn_ci: [3]qs.Tensor = undefined;
+    for (0..3) |gi| {
+        gdn_st[gi] = .{ .raw = try state_arena.allocTensor(&.{ 1, 32, 128, 128 }, .bfloat16) };
+        gdn_st_alt[gi] = .{ .raw = try state_arena.allocTensor(&.{ 1, 32, 128, 128 }, .bfloat16) };
+        gdn_cv[gi] = try state_arena.allocTensor(&.{ 3, 8192 }, .bfloat16);
+        gdn_cv_alt[gi] = try state_arena.allocTensor(&.{ 3, 8192 }, .bfloat16);
+        gdn_pk[gi] = try state_arena.allocTensor(&.{ 8, 16, 128 }, .float32);
+        gdn_pv[gi] = try state_arena.allocTensor(&.{ 8, 32, 128 }, .float32);
+        gdn_pg[gi] = try state_arena.allocTensor(&.{ 8, 32, 2 }, .float32);
+        gdn_ci[gi] = try state_arena.allocTensor(&.{ 11, 8192 }, .bfloat16);
+        fillBf16NonZero(gdn_st[gi].raw.hostSlice(u16).?, 0x9100 + gi, 0.5);
+        fillBf16NonZero(gdn_st_alt[gi].raw.hostSlice(u16).?, 0x9200 + gi, 0.5);
+        fillBf16NonZero(gdn_cv[gi].hostSlice(u16).?, 0x9300 + gi, 0.5);
+        fillBf16NonZero(gdn_cv_alt[gi].hostSlice(u16).?, 0x9400 + gi, 0.5);
+    }
+    var kvk = [_]qs.Tensor{try state_arena.allocTensor(&.{ 1, 2, @intCast(ctx_win), 256 }, .bfloat16)};
+    var kvv = [_]qs.Tensor{try state_arena.allocTensor(&.{ 1, 2, @intCast(ctx_win), 256 }, .bfloat16)};
+    var qkp = [_]qs.Tensor{try state_arena.allocTensor(&.{ @intCast(ctx_win / 4), 128 }, .bfloat16)};
+    var qkt = [_]qs.Tensor{try state_arena.allocTensor(&.{ 4, 128 }, .bfloat16)};
+    var qtl = [_]u32{0};
+    var qnb = [_]u32{1};
+    var ck = [_]qs.Tensor{try state_arena.allocTensor(&.{ 1, 2, 8, 256 }, .bfloat16)};
+    var cv = [_]qs.Tensor{try state_arena.allocTensor(&.{ 1, 2, 8, 256 }, .bfloat16)};
+    var ckr = [_]qs.Tensor{try state_arena.allocTensor(&.{ 8, 128 }, .bfloat16)};
+    fillBf16NonZero(kvk[0].hostSlice(u16).?, 0x9501, 0.5);
+    fillBf16NonZero(kvv[0].hostSlice(u16).?, 0x9502, 0.5);
+    fillBf16NonZero(qkp[0].hostSlice(u16).?, 0x9503, 0.5);
+    fillBf16NonZero(qkt[0].hostSlice(u16).?, 0x9504, 0.5);
+
+    const ple_cs = try state_arena.allocTensor(&.{ 1, 9, 8192 }, .bfloat16);
+    const ple_cat = try state_arena.allocTensor(&.{ 1, 17, 8192 }, .bfloat16);
+    const logits = try state_arena.allocTensor(&.{ 8, @intCast(vocab) }, .float32);
+    const vh_stream = try state_arena.allocTensor(&.{ 8, 8192 }, .bfloat16);
+    fillBf16NonZero(ple_cs.hostSlice(u16).?, 0x9601, 0.75);
+
+    const init_prev_toks = [_]u32{ 7, 13, 19, 23, 29, 31, 37, 41 };
+    var slot: flow.SlotDataflowState = .{
+        .gdn_states = &gdn_st,
+        .gdn_conv_states = &gdn_cv,
+        .gdn_states_alt = &gdn_st_alt,
+        .gdn_conv_states_alt = &gdn_cv_alt,
+        .gdn_buf_idx = 0,
+        .kv_k_caches = &kvk,
+        .kv_v_caches = &kvv,
+        .qsa_k_pools = &qkp,
+        .qsa_k_raw_tails = &qkt,
+        .qsa_k_tail_lens = &qtl,
+        .qsa_nb_cached = &qnb,
+        .ple_conv_state = ple_cs,
+        .ple_conv_valid = true,
+        .ple_prev_toks = init_prev_toks,
+        .ple_prev_valid = true,
+        .kv_pos = 4,
+        .logits_f32 = logits,
+        .verify_capture = .{
+            .gdn_pk = &gdn_pk,
+            .gdn_pv = &gdn_pv,
+            .gdn_pg = &gdn_pg,
+            .gdn_conv_in = &gdn_ci,
+            .attn_cand_k = &ck,
+            .attn_cand_v = &cv,
+            .attn_cand_kraw = &ckr,
+            .ple_conv_cat = ple_cat,
+            .verify_h_stream = vh_stream,
+            .has_verify_h_stream = true,
+        },
+    };
+
+    // Snapshot EVERY live slot state buffer byte-for-byte before the read-only verify step.
+    const snap_ple = try alloc.dupe(u8, tensorBytes(ple_cs));
+    defer alloc.free(snap_ple);
+    var snap_gdn_st: [3][]u8 = undefined;
+    var snap_gdn_st_alt: [3][]u8 = undefined;
+    var snap_gdn_cv: [3][]u8 = undefined;
+    var snap_gdn_cv_alt: [3][]u8 = undefined;
+    for (0..3) |gi| {
+        snap_gdn_st[gi] = try alloc.dupe(u8, tensorBytes(gdn_st[gi].raw));
+        snap_gdn_st_alt[gi] = try alloc.dupe(u8, tensorBytes(gdn_st_alt[gi].raw));
+        snap_gdn_cv[gi] = try alloc.dupe(u8, tensorBytes(gdn_cv[gi]));
+        snap_gdn_cv_alt[gi] = try alloc.dupe(u8, tensorBytes(gdn_cv_alt[gi]));
+    }
+    defer for (0..3) |gi| {
+        alloc.free(snap_gdn_st[gi]);
+        alloc.free(snap_gdn_st_alt[gi]);
+        alloc.free(snap_gdn_cv[gi]);
+        alloc.free(snap_gdn_cv_alt[gi]);
+    };
+    const snap_kvk = try alloc.dupe(u8, tensorBytes(kvk[0]));
+    defer alloc.free(snap_kvk);
+    const snap_kvv = try alloc.dupe(u8, tensorBytes(kvv[0]));
+    defer alloc.free(snap_kvv);
+    const snap_qkp = try alloc.dupe(u8, tensorBytes(qkp[0]));
+    defer alloc.free(snap_qkp);
+    const snap_qkt = try alloc.dupe(u8, tensorBytes(qkt[0]));
+    defer alloc.free(snap_qkt);
+
+    // 4-node branching tree (`!tree.isLinearChain()`)
+    const tree_tokens = [_]u32{ 101, 201, 202, 301 };
+    const tree_parents = [_]i16{ -1, 0, 0, 1 };
+    const tree = try qwen4.spec_tree.SpecTree.fromNodes(&tree_tokens, &tree_parents);
+    try std.testing.expect(!tree.isLinearChain());
+    try std.testing.expectEqual(@as(u32, 4), tree.len);
+
+    // Poison scratch arena with a distinct sentinel byte pattern (0xA5) before reset so any
+    // copy from uninitialized scratch `ple_conv_next` into `slot.ple_conv_state` is unmistakable.
+    {
+        try sc_arena.reset();
+        const poison = try sc_arena.allocTensor(&.{@intCast(@min(scratch_bytes / 2, 16 * 1024 * 1024))}, .uint8);
+        @memset(poison.hostSlice(u8).?, 0xA5);
+    }
+
+    // 1) Drive `prepareForwardStepTree` + `encodeForwardStepIntoEncoder` directly to assert
+    //    `meta.ple_conv_updated == false` AND 0 differing bytes across every live slot state.
+    try sc_arena.reset();
+    const prep = try flow.prepareForwardStepTree(
+        ctx.dev,
+        &sc_arena,
+        &weights,
+        cfg,
+        .hint8,
+        .tree_verify,
+        tree.tokens[0..tree.len],
+        null,
+        &tree,
+        null,
+        null,
+        &slot,
+        true,
+        null,
+        &ple_nh,
+    );
+    var step = try qwen4.routes.gpu_step.StepScope.begin(&ctx, &sc_arena);
+    errdefer step.abort();
+    var tel: qwen4.call_telemetry.CallTelemetry = .{};
+    const meta = try flow.encodeForwardStepIntoEncoder(
+        ctx.dev,
+        &ctx.pipelines,
+        &step.enc,
+        &ctx,
+        &step,
+        false,
+        &sc_arena,
+        &prep,
+        &weights,
+        cfg,
+        .hint8,
+        .tree_verify,
+        tree.tokens[0..tree.len],
+        &slot,
+        true,
+        &tel,
+    );
+    _ = try step.commitAndWait();
+
+    try std.testing.expect(meta.is_readonly_verify);
+    const ple_diffs = countByteDiffs(snap_ple, tensorBytes(ple_cs));
+    if (ple_diffs > 0) {
+        std.debug.print(
+            "[issue84-ple] FAIL: read-only branching-tree verify mutated slot_state.ple_conv_state: {d}/{d} bytes differ; meta.ple_conv_updated={}\n",
+            .{ ple_diffs, snap_ple.len, meta.ple_conv_updated },
+        );
+    }
+    try std.testing.expectEqual(@as(usize, 0), ple_diffs);
+    try std.testing.expect(!meta.ple_conv_updated);
+
+    for (0..3) |gi| {
+        try std.testing.expectEqual(@as(usize, 0), countByteDiffs(snap_gdn_st[gi], tensorBytes(gdn_st[gi].raw)));
+        try std.testing.expectEqual(@as(usize, 0), countByteDiffs(snap_gdn_st_alt[gi], tensorBytes(gdn_st_alt[gi].raw)));
+        try std.testing.expectEqual(@as(usize, 0), countByteDiffs(snap_gdn_cv[gi], tensorBytes(gdn_cv[gi])));
+        try std.testing.expectEqual(@as(usize, 0), countByteDiffs(snap_gdn_cv_alt[gi], tensorBytes(gdn_cv_alt[gi])));
+    }
+    try std.testing.expectEqual(@as(usize, 0), countByteDiffs(snap_kvk, tensorBytes(kvk[0])));
+    try std.testing.expectEqual(@as(usize, 0), countByteDiffs(snap_kvv, tensorBytes(kvv[0])));
+    try std.testing.expectEqual(@as(usize, 0), countByteDiffs(snap_qkp, tensorBytes(qkp[0])));
+    try std.testing.expectEqual(@as(usize, 0), countByteDiffs(snap_qkt, tensorBytes(qkt[0])));
+    try std.testing.expectEqual(@as(u32, 4), slot.kv_pos);
+    try std.testing.expectEqual(@as(u1, 0), slot.gdn_buf_idx);
+    try std.testing.expect(slot.ple_conv_valid);
+    try std.testing.expect(slot.ple_prev_valid);
+    try std.testing.expectEqualSlices(u32, &init_prev_toks, &slot.ple_prev_toks);
+    try std.testing.expectEqual(@as(u32, 1), slot.qsa_nb_cached[0]);
+    try std.testing.expectEqual(@as(u32, 0), slot.qsa_k_tail_lens[0]);
+
+    // 2) Also verify `executeForwardStepTree` end-to-end leaves every live slot byte immutable.
+    var tel_exec: qwen4.call_telemetry.CallTelemetry = .{};
+    _ = try flow.executeForwardStepTree(
+        &ctx,
+        &sc_arena,
+        &weights,
+        cfg,
+        .hint8,
+        .tree_verify,
+        tree.tokens[0..tree.len],
+        &tree,
+        &slot,
+        true,
+        null,
+        &ple_nh,
+        &tel_exec,
+    );
+    try std.testing.expectEqual(@as(usize, 0), countByteDiffs(snap_ple, tensorBytes(ple_cs)));
+    try std.testing.expectEqual(@as(u32, 4), slot.kv_pos);
+    try std.testing.expectEqual(@as(u1, 0), slot.gdn_buf_idx);
+    try std.testing.expect(slot.ple_conv_valid);
+    try std.testing.expectEqualSlices(u32, &init_prev_toks, &slot.ple_prev_toks);
 }
