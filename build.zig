@@ -64,6 +64,8 @@ pub fn build(b: *std.Build) void {
     const quickdraft_mod = qs_dep.module("quickdraft");
     const qslifecycle_mod = quickdraft_mod.import_table.get("qslifecycle").?;
     const fsopen_mod = qs_mod.import_table.get("fsopen").?;
+    const quickformats_mod = qs_mod.import_table.get("quickformats").?;
+    const quickgroup_llm_mod = qs_mod.import_table.get("quickgroup_llm").?;
     const abi_pb_mod = qs_mod.import_table.get("plugin_boundary").?;
     const abi_wf = b.addWriteFiles();
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/engine_abi.zig"), "engine_abi.zig");
@@ -80,7 +82,6 @@ pub fn build(b: *std.Build) void {
         \\pub const options_schema = @import("options_schema.zig");
         \\
     );
-    const quickformats_mod = qs_mod.import_table.get("quickformats").?;
     const abi_qsyaml_mod = quickformats_mod.import_table.get("qsyaml").?;
     const quickengine_abi_mod = b.createModule(.{
         .root_source_file = abi_root,
@@ -281,6 +282,8 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
+            .{ .name = "quickgroup_llm", .module = quickgroup_llm_mod },
+            .{ .name = "quickformats", .module = quickformats_mod },
             .{ .name = "quickdraft", .module = quickdraft_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
             .{ .name = "fsopen", .module = fsopen_mod },
