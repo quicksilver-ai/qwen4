@@ -227,17 +227,32 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.ContradictsTensorShape => withDetail(.unsupported, "GGUF metadata contradicts tensor shape", detail),
         error.IndexOutOfBounds => withDetail(.unsupported, "GGUF metadata index out of bounds", detail),
         error.MetadataOutOfRange => withDetail(.unsupported, "GGUF metadata value out of range", detail),
+        error.UnsupportedGgmlType => withDetail(.unsupported, "qwen4 GGUF tensor quantization type is unsupported", detail),
+        error.InvalidTensorDims => withDetail(.unsupported, "qwen4 GGUF tensor dimensions are invalid", detail),
+        error.UnalignedBlockShape => withDetail(.unsupported, "qwen4 GGUF tensor block shape is unaligned", detail),
+        error.IncompleteSplitSet => withDetail(.failed, "incomplete GGUF split set", detail),
+        error.DuplicateTensorName => withDetail(.failed, "duplicate tensor name across GGUF shards", detail),
+        error.IntegerOverflow => withDetail(.failed, "GGUF tensor offset or size integer overflow", detail),
+        error.InvalidAlignment => withDetail(.failed, "invalid GGUF alignment", detail),
+        error.TooManyEntries => withDetail(.failed, "GGUF header exceeds maximum entry count", detail),
+        error.InvalidGgufValueType => withDetail(.failed, "invalid GGUF metadata value type", detail),
         error.NoGgufFound, error.ShardReadFailed, error.BadMagic, error.UnsupportedVersion, error.TruncatedHeader => withDetail(.failed, @errorName(err), detail),
         else => withDetail(.failed, @errorName(err), detail),
     };
 }
 
 fn verdictFromRdnaError(err: anyerror, refusal: *const model_weights.Refusal) Verdict {
+    const detail = refusal.slice();
+    const withDetail = struct {
+        fn make(code: Verdict.Code, fallback: []const u8, d: []const u8) Verdict {
+            return Verdict.named(code, if (d.len > 0) d else fallback);
+        }
+    }.make;
     return switch (err) {
-        error.InvalidLayerGeometry => Verdict.refuse(.unsupported, "qwen4 rdna_gguf model geometry is unsupported"),
-        error.UnsupportedGgmlType => Verdict.refuse(.unsupported, "qwen4 GGUF tensor quantization type is unsupported"),
-        error.InvalidTensorDims => Verdict.refuse(.unsupported, "qwen4 GGUF tensor dimensions do not match config (Engram PLE tables unsupported on rdna_gguf)"),
-        error.BatchTooLarge => Verdict.refuse(.unsupported, "qwen4 rdna_gguf max_concurrent exceeds B=8"),
+        error.InvalidLayerGeometry => withDetail(.unsupported, "qwen4 rdna_gguf model geometry is unsupported", detail),
+        error.UnsupportedGgmlType => withDetail(.unsupported, "qwen4 GGUF tensor quantization type is unsupported", detail),
+        error.InvalidTensorDims => withDetail(.unsupported, "qwen4 GGUF tensor dimensions do not match config (Engram PLE tables unsupported on rdna_gguf)", detail),
+        error.BatchTooLarge => withDetail(.unsupported, "qwen4 rdna_gguf max_concurrent exceeds B=8", detail),
         else => verdictFromOpenError(err, refusal),
     };
 }
