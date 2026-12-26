@@ -1667,16 +1667,20 @@ test "qwen4 C-ABI qs_model_vtable_v3 live GPU E2E over real SafeTensors checkpoi
         try std.testing.expectEqual(snap_before.kv_pos, snap_after.kv_pos);
         try std.testing.expectEqual(snap_before.gdn_buf_idx, snap_after.gdn_buf_idx);
 
-        // 4. Rewind contract (qwen4#14): partial rewind (0 < 5 < seq_len) is refused fail-closed
-        //    without mutating seq_len/kv_pos/gdn_buf_idx; rewind to current pos is a no-op;
-        //    rewind to 0 performs a full reset.
-        const rw_partial = vt.rewind_slot.?(handle, slot, 5);
+        // 4. Rewind contract (qwen4#14): slot is at seq_len == 5 (4 prefill + 1 decode).
+        //    Partial rewind (0 < 3 < 5) is refused fail-closed as `.unsupported` without mutating
+        //    seq_len/kv_pos/gdn_buf_idx; past-end rewind (6 > 5) is refused `.failed`; rewind to
+        //    current pos (5) is a no-op `.ok`; rewind to 0 performs a full reset.
+        try std.testing.expectEqual(@as(u32, 5), snap_before.seq_len);
+        const rw_partial = vt.rewind_slot.?(handle, slot, 3);
         try std.testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, rw_partial.code);
         const snap_post_refuse = qwen4.vtable.slotPositionSnapshotForTest(handle, @intCast(slot));
         try std.testing.expectEqual(snap_before.seq_len, snap_post_refuse.seq_len);
         try std.testing.expectEqual(snap_before.kv_pos, snap_post_refuse.kv_pos);
         try std.testing.expectEqual(snap_before.gdn_buf_idx, snap_post_refuse.gdn_buf_idx);
         try std.testing.expect(snap_post_refuse.usable);
+        const rw_past = vt.rewind_slot.?(handle, slot, 6);
+        try std.testing.expectEqual(qwen4.vtable.Verdict.Code.failed, rw_past.code);
         try std.testing.expect(vt.rewind_slot.?(handle, slot, snap_before.seq_len).isOk());
         try std.testing.expect(vt.rewind_slot.?(handle, slot, 0).isOk());
         const snap_post_reset = qwen4.vtable.slotPositionSnapshotForTest(handle, @intCast(slot));

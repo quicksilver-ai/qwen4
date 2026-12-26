@@ -2502,6 +2502,16 @@ pub const MetalExecutor = struct {
 
     /// Runs a single-CB READ-ONLY speculative verification pass over `SpecTree.fromLinearChain(root_token, draft_tokens)`
     /// (`2..MAX_VERIFY_TOKENS` rows, drafter-agnostic). Live slot state is NOT mutated.
+    /// Pre-GPU validation for `verifyLinearChain` (zero GPU or slot state mutation).
+    /// Shared with `vtable.verifyLinearSlice` so clean `.unsupported` refusals happen BEFORE `beginStep`.
+    pub fn validateVerifyLinear(self: *const MetalExecutor, slot: u32, draft_len: usize) ExecutorError!void {
+        if (!self.verify_ready) return error.VerifyUnsupported;
+        if (slot >= self.slot_states.len) return error.InvalidSlot;
+        if (draft_len == 0 or draft_len > spec_decode.MAX_DRAFT_TOKENS) return error.VerifyUnsupported;
+        if (self.slot_states[slot].verify_capture == null) return error.VerifyUnsupported;
+        if (!self.oq4eCanVerifyAt(self.slot_states[slot].kv_pos, @intCast(1 + draft_len))) return error.VerifyUnsupported;
+    }
+
     pub fn verifyLinearChain(
         self: *MetalExecutor,
         slot: u32,
@@ -2510,10 +2520,7 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!gpu_step.StepReceipt {
-        if (!self.verify_ready) return error.VerifyUnsupported;
-        if (slot >= self.slot_states.len) return error.InvalidSlot;
-        if (draft_tokens.len == 0 or draft_tokens.len > spec_decode.MAX_DRAFT_TOKENS) return error.VerifyUnsupported;
-        if (!self.oq4eCanVerifyAt(self.slot_states[slot].kv_pos, @intCast(1 + draft_tokens.len))) return error.VerifyUnsupported;
+        try self.validateVerifyLinear(slot, draft_tokens.len);
         const tree = spec_tree.SpecTree.fromLinearChain(root_token, draft_tokens) catch return error.BatchTooLarge;
         return self.runForwardStep(slot, tree.tokens[0..tree.len], .tree_verify, true, ple_ngram, telemetry);
     }
@@ -2778,6 +2785,34 @@ pub const MetalExecutor = struct {
     /// Drafter-agnostic (dispatches via `activeDrafterKind()` so MTP and DFlash2 share the exact same
     /// `draft_ids_gpu -> encodeForwardStepIntoEncoder(DeviceVerifyInput) -> encodeArgmaxFiniteF32` chain).
     /// Strictly READ-ONLY on live slot state; caller commits via `commitSpeculativeRound`.
+    /// Pre-GPU validation for `runGreedySpeculativeRound` (zero GPU or slot state mutation).
+    /// Shared with `vtable.runGreedySpeculativeRound` so clean refusals happen BEFORE `beginStep`.
+    pub fn validateGreedySpeculativeRound(
+        self: *const MetalExecutor,
+        slot: u32,
+        max_draft: u32,
+        out_draft_len: usize,
+        out_verify_argmax_len: usize,
+    ) ExecutorError!void {
+        if (!self.verify_ready) return error.VerifyUnsupported;
+        if (slot >= self.slot_states.len) return error.InvalidSlot;
+        const sl = &self.slot_states[slot];
+        const has_drafter = self.activeDrafterKind() != null or
+            (self.dflash2 != null and slot < self.dflash2_slots.len) or
+            (self.weights.mtp != null and sl.mtp != null);
+        if (!has_drafter) return;
+        if (sl.verify_capture == null) return error.NoActiveVerifyCapture;
+        const avail_draft: u32 = self.context_window -| (sl.kv_pos + 1);
+        const cap: u32 = @min(
+            max_draft,
+            @min(spec_decode.MAX_DRAFT_TOKENS, @min(@as(u32, @intCast(out_draft_len)), avail_draft)),
+        );
+        if (cap == 0) return;
+        const m_verify: u32 = 1 + cap;
+        if (!self.oq4eCanVerifyAt(sl.kv_pos, m_verify)) return;
+        if (out_verify_argmax_len < m_verify) return error.BatchTooLarge;
+    }
+
     pub fn runGreedySpeculativeRound(
         self: *MetalExecutor,
         slot: u32,
@@ -2788,15 +2823,13 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!GreedySpecRoundResult {
-        if (!self.verify_ready) return error.VerifyUnsupported;
-        if (slot >= self.slot_states.len) return error.InvalidSlot;
+        try self.validateGreedySpeculativeRound(slot, max_draft, out_draft_tokens.len, out_verify_argmax.len);
         const sl = &self.slot_states[slot];
         const drafter_kind: spec_decode.DrafterKind = self.activeDrafterKind() orelse blk_dk: {
             if (self.dflash2 != null and slot < self.dflash2_slots.len) break :blk_dk .dflash2;
             if (self.weights.mtp != null and sl.mtp != null) break :blk_dk .mtp;
             return .{ .n_draft = 0, .receipt = null };
         };
-        if (sl.verify_capture == null) return error.NoActiveVerifyCapture;
         if (drafter_kind == .mtp and (self.weights.mtp == null or sl.mtp == null or !sl.mtp.?.has_last_stream)) {
             return .{ .n_draft = 0, .receipt = null };
         }
@@ -2811,7 +2844,6 @@ pub const MetalExecutor = struct {
         if (cap == 0) return .{ .n_draft = 0, .receipt = null };
         const m_verify: u32 = 1 + cap;
         if (!self.oq4eCanDraftAt(sl.kv_pos, m_verify)) return .{ .n_draft = 0, .receipt = null };
-        if (out_verify_argmax.len < m_verify) return error.BatchTooLarge;
 
         sl.dirty = true;
         const t_start_ns = gpu_step.monotonicNowNs();
@@ -3121,6 +3153,14 @@ pub const MetalExecutor = struct {
     /// (`[root_token, mask x (q_len-1)]` -> top-K candidates + pairwise selector probabilities)
     /// and expands the best-first branching `SpecTree` on CPU in unified memory.
     /// Strictly READ-ONLY on live slot state.
+    /// Pre-GPU validation for `draftSpeculativeTree` (zero GPU or slot state mutation).
+    pub fn validateDraftSpeculativeTree(self: *const MetalExecutor, slot: u32) ExecutorError!void {
+        if (slot >= self.slot_states.len) return error.InvalidSlot;
+        if (!self.usesDFlash2SelectorTree() or self.dflash2 == null or slot >= self.dflash2_slots.len) {
+            return error.UnsupportedDFlash2Geometry;
+        }
+    }
+
     pub fn draftSpeculativeTree(
         self: *MetalExecutor,
         slot: u32,
@@ -3129,11 +3169,8 @@ pub const MetalExecutor = struct {
         stop_tokens: []const u32,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!spec_tree.SpecTree {
-        if (slot >= self.slot_states.len) return error.InvalidSlot;
+        try self.validateDraftSpeculativeTree(slot);
         const sl = &self.slot_states[slot];
-        if (!self.usesDFlash2SelectorTree() or self.dflash2 == null or slot >= self.dflash2_slots.len) {
-            return error.UnsupportedDFlash2Geometry;
-        }
         const dw = &self.dflash2.?;
         const ds = &self.dflash2_slots[slot];
 
@@ -3313,6 +3350,32 @@ pub const MetalExecutor = struct {
         );
     }
 
+    /// Pre-GPU validation for `verifySpeculativeTree*` (zero GPU or slot state mutation).
+    /// Shared with `vtable.verifySpeculativeTree*` so clean refusals happen BEFORE `beginStep`.
+    pub fn validateVerifyTree(
+        self: *const MetalExecutor,
+        slot: u32,
+        m_verify: u32,
+        argmax_len: ?usize,
+        logits_len: ?usize,
+        topk_k: ?u32,
+        topk_len: ?usize,
+    ) ExecutorError!void {
+        if (!self.verify_ready) return error.VerifyUnsupported;
+        if (slot >= self.slot_states.len) return error.InvalidSlot;
+        const sl = &self.slot_states[slot];
+        if (m_verify < 2 or m_verify > spec_decode.MAX_VERIFY_TOKENS) return error.InvalidShape;
+        if (!self.oq4eCanVerifyAt(sl.kv_pos, m_verify)) return error.VerifyUnsupported;
+        if (argmax_len) |l| if (l < m_verify) return error.InvalidShape;
+        if (logits_len) |l| if (l < m_verify) return error.InvalidShape;
+        if (topk_k) |k_req| {
+            if (k_req == 0 or k_req > qwen4_model.dispatch.MAX_GPU_TOPK) return error.InvalidShape;
+            const need = @as(usize, m_verify) * @as(usize, k_req);
+            if ((topk_len orelse 0) < need) return error.InvalidShape;
+        }
+        if (sl.verify_capture == null) return error.NoActiveVerifyCapture;
+    }
+
     fn verifySpeculativeTreeImpl(
         self: *MetalExecutor,
         slot: u32,
@@ -3323,20 +3386,16 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!gpu_step.StepReceipt {
-        if (!self.verify_ready) return error.VerifyUnsupported;
-        if (slot >= self.slot_states.len) return error.InvalidSlot;
-        const sl = &self.slot_states[slot];
         const m_verify = tree.len;
-        if (m_verify < 2 or m_verify > spec_decode.MAX_VERIFY_TOKENS) return error.InvalidShape;
-        if (!self.oq4eCanVerifyAt(sl.kv_pos, m_verify)) return error.VerifyUnsupported;
-        if (out_verify_argmax) |oa| if (oa.len < m_verify) return error.InvalidShape;
-        if (out_verify_logits) |ol| if (ol.len < m_verify) return error.InvalidShape;
-        if (out_verify_topk) |tk| {
-            if (tk.k_req == 0 or tk.k_req > qwen4_model.dispatch.MAX_GPU_TOPK) return error.InvalidShape;
-            const need = @as(usize, m_verify) * @as(usize, tk.k_req);
-            if (tk.out_vals.len < need or tk.out_ids.len < need) return error.InvalidShape;
-        }
-        if (sl.verify_capture == null) return error.NoActiveVerifyCapture;
+        try self.validateVerifyTree(
+            slot,
+            m_verify,
+            if (out_verify_argmax) |oa| oa.len else null,
+            if (out_verify_logits) |ol| ol.len else null,
+            if (out_verify_topk) |tk| tk.k_req else null,
+            if (out_verify_topk) |tk| @min(tk.out_vals.len, tk.out_ids.len) else null,
+        );
+        const sl = &self.slot_states[slot];
 
         sl.dirty = true;
         const t_start_ns = gpu_step.monotonicNowNs();
@@ -3584,14 +3643,14 @@ pub const MetalExecutor = struct {
 
     pub const commitSpeculativeTree = commitSpeculativeRoundPath;
 
-    pub fn commitSpeculativeRoundPath(
-        self: *MetalExecutor,
+    /// Pre-GPU validation for `commitSpeculative*` (zero GPU or slot state mutation).
+    /// Shared with `vtable.commitSpeculative*` so clean refusals happen BEFORE `beginStep`.
+    pub fn validateCommitSpeculative(
+        self: *const MetalExecutor,
         slot: u32,
         accepted: u32,
         verified_tokens: []const u32,
         accepted_path_opt: ?[]const u32,
-        ple_ngram: ?*const ple_hash.NgramHash,
-        telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!void {
         if (slot >= self.slot_states.len) return error.InvalidSlot;
         const sl = &self.slot_states[slot];
@@ -3601,20 +3660,32 @@ pub const MetalExecutor = struct {
             return error.InvalidAcceptedCount;
         }
         if (vc.active_kv_pos != sl.kv_pos) return error.NoActiveVerifyCapture;
+        var is_seq_prefix = true;
+        if (accepted_path_opt) |ap| {
+            if (ap.len != k_commit) return error.InvalidAcceptedCount;
+            for (ap, 0..) |node, pi| {
+                if (node >= vc.active_len) return error.InvalidAcceptedCount;
+                if (node != pi) is_seq_prefix = false;
+            }
+        }
+        if (!vc.gdn_replay_valid) return error.NoActiveVerifyCapture;
+        if (self.active_route == .oq4e and !is_seq_prefix) return error.VerifyUnsupported;
+    }
 
+    pub fn commitSpeculativeRoundPath(
+        self: *MetalExecutor,
+        slot: u32,
+        accepted: u32,
+        verified_tokens: []const u32,
+        accepted_path_opt: ?[]const u32,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        telemetry: *telemetry_mod.CallTelemetry,
+    ) ExecutorError!void {
+        try self.validateCommitSpeculative(slot, accepted, verified_tokens, accepted_path_opt);
+        const k_commit: u32 = accepted + 1;
         var default_path: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
         for (0..k_commit) |pi| default_path[pi] = @intCast(pi);
-        const path: []const u32 = if (accepted_path_opt) |ap| blk_ap: {
-            if (ap.len != k_commit) return error.InvalidAcceptedCount;
-            for (ap) |node| {
-                if (node >= vc.active_len) return error.InvalidAcceptedCount;
-            }
-            break :blk_ap ap;
-        } else default_path[0..k_commit];
-
-        // Every accepted verify step runs `verify_1disp` (`gdn_replay_valid == true`);
-        // token-by-token replay was deleted with the scalar verify branch (verifyReady design).
-        if (!vc.gdn_replay_valid) return error.NoActiveVerifyCapture;
+        const path: []const u32 = accepted_path_opt orelse default_path[0..k_commit];
 
         _ = try self.executeCommitFastPath(slot, accepted, verified_tokens, path, null, ple_ngram, telemetry);
     }

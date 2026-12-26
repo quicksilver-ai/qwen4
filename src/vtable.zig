@@ -936,16 +936,10 @@ fn prefillSliceAt(
     if (tokens.len > std.math.maxInt(u32)) return Verdict.refuse(.failed, "prefill token span overflow");
     const delta: u32 = @intCast(tokens.len);
 
-    // Check backend availability BEFORE marking slot unusable on config-only refusal.
+    // Validate slot ownership, usability, pos_offset, and context bounds BEFORE backend checks
+    // or `beginStep` so clean pre-GPU refusals (`.unsupported`, overflow, mismatch) never poison!
+    h.engine.checkStep(slot, expected_pos, delta) catch |err| return verdictFromSlotError(err);
     if (h.rdna_gpu == null and h.gpu == null) {
-        // Still validate slot state, usability, and pos_offset fail-closed before unsupported.
-        if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
-            return Verdict.refuse(.failed, "invalid qwen4 slot");
-        }
-        if (!h.engine.slots[slot].usable) return verdictFromSlotError(error.SlotUnusable);
-        if (expected_pos) |exp| {
-            if (exp != h.engine.slots[slot].seq_len) return verdictFromSlotError(error.PositionMismatch);
-        }
         return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     }
 
@@ -1063,28 +1057,21 @@ pub fn prefillAllLogitsSlice(
     if (tokens.len > std.math.maxInt(u32)) return Verdict.refuse(.failed, "prefill token span overflow");
     const delta: u32 = @intCast(tokens.len);
 
-    // Check backend availability BEFORE marking slot unusable on config-only / RDNA refusal,
-    // while still validating slot ownership, usability, and context bounds fail-closed.
-    if (h.rdna_gpu != null or h.gpu == null) {
-        if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
-            return Verdict.refuse(.failed, "invalid qwen4 slot");
-        }
-        if (!h.engine.slots[slot].usable) return verdictFromSlotError(error.SlotUnusable);
-        if (@as(u64, h.engine.slots[slot].seq_len) + @as(u64, delta) > @as(u64, h.engine.context_window)) {
-            return verdictFromSlotError(error.ContextOverflow);
-        }
-        if (h.rdna_gpu != null) {
-            return Verdict.refuse(.unsupported, "qwen4 rdna prefill returns only the last row; prompt_logits_dump requires all-rows prefill");
-        }
-        return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    // Validate slot ownership, usability, and context bounds BEFORE backend/chunk checks
+    // so clean pre-GPU refusals (`.unsupported`, `BatchTooLarge`, overflow) never poison!
+    h.engine.checkStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
+    if (h.rdna_gpu != null) {
+        return Verdict.refuse(.unsupported, "qwen4 rdna prefill returns only the last row; prompt_logits_dump requires all-rows prefill");
     }
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    if (tokens.len > gpu.prefill_chunk) return Verdict.named(.failed, "BatchTooLarge");
 
     const MetalRunner = struct {
         fn run(ctx: *anyopaque, s: u32, toks: []const u32, sink: PromptLogitsSink) metal_exec.ExecutorError!void {
             const mh: *Handle = @ptrCast(@alignCast(ctx));
-            const gpu = &mh.gpu.?;
+            const mg = &mh.gpu.?;
             const ple_ptr = if (mh.engine.ple_ngram) |*p| p else null;
-            _ = try gpu.runPrefillAllLogits(s, toks, ple_ptr, &mh.engine.telemetry, sink);
+            _ = try mg.runPrefillAllLogits(s, toks, ple_ptr, &mh.engine.telemetry, sink);
         }
     };
     return prefillAllLogitsWithExec(h, slot, tokens, @ptrCast(h), MetalRunner.run, row_sink, true);
@@ -1130,11 +1117,8 @@ pub fn decodeStepSlice(
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
     out_row.* = null;
+    h.engine.checkStep(slot, null, 1) catch |err| return verdictFromSlotError(err);
     if (h.rdna_gpu == null and h.gpu == null) {
-        if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
-            return Verdict.refuse(.failed, "invalid qwen4 slot");
-        }
-        if (!h.engine.slots[slot].usable) return verdictFromSlotError(error.SlotUnusable);
         return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     }
     h.engine.beginStep(slot, null, 1) catch |err| return verdictFromSlotError(err);
@@ -1199,17 +1183,11 @@ fn cDecodeStep(
     // no duplicate slots in the same batch, context window, and lockstep executor position).
     for (seqs.slice(), 0..) |sq, idx| {
         const sl = slotFromSeq(sq) orelse return Verdict.refuse(.failed, "invalid qwen4 slot");
-        if (sl >= h.engine.slots.len or !h.engine.slots[sl].in_use) {
-            return Verdict.refuse(.failed, "invalid qwen4 slot");
-        }
-        if (!h.engine.slots[sl].usable) return verdictFromSlotError(error.SlotUnusable);
+        h.engine.checkStep(sl, null, 1) catch |err| return verdictFromSlotError(err);
         for (seqs.slice()[0..idx]) |prev_sq| {
             if (prev_sq == sq) {
                 return Verdict.refuse(.failed, "decode_step duplicate slot in batch");
             }
-        }
-        if (@as(u64, h.engine.slots[sl].seq_len) + 1 > @as(u64, h.engine.context_window)) {
-            return verdictFromSlotError(error.ContextOverflow);
         }
         if (executorSlotPos(h, sl)) |exec_pos| {
             if (exec_pos != h.engine.slots[sl].seq_len) {
@@ -1263,10 +1241,7 @@ fn cDraftStep(
 ) callconv(.c) Verdict {
     const slot = slotFromSeq(seq) orelse return Verdict.refuse(.failed, "invalid qwen4 slot");
     const h: *Handle = @ptrCast(@alignCast(model));
-    if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
-        return Verdict.refuse(.failed, "invalid qwen4 slot");
-    }
-    if (!h.engine.slots[slot].usable) return verdictFromSlotError(error.SlotUnusable);
+    h.engine.checkStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
     const gpu = if (h.gpu) |*g| g else {
         out_n_draft.* = 0;
         return Verdict.ok;
@@ -1321,6 +1296,11 @@ pub fn draftLinearStep(
     return cDraftStep(model, slot, last_token, max_draft, out_draft_tokens, out_draft_probs, out_n_draft);
 }
 
+fn verdictFromPreGpuError(err: metal_exec.ExecutorError) Verdict {
+    if (err == error.VerifyUnsupported) return Verdict.named(.unsupported, @errorName(err));
+    return Verdict.named(.failed, @errorName(err));
+}
+
 /// Internal zero-copy linear verify helper used by in-library `engine_entry.zig`.
 pub fn verifyLinearSlice(
     model: *anyopaque,
@@ -1330,10 +1310,7 @@ pub fn verifyLinearSlice(
     out_rows: []?[]const f32,
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
-    if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
-        return Verdict.refuse(.failed, "invalid qwen4 slot");
-    }
-    if (!h.engine.slots[slot].usable) return verdictFromSlotError(error.SlotUnusable);
+    h.engine.checkStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     const max_d = gpu.maxDraftTokens();
     if (validateVerifyStepArgs(draft_tokens.len, gpu.verify_ready, max_d, max_d)) |refusal| {
@@ -1341,10 +1318,16 @@ pub fn verifyLinearSlice(
     }
     const total = 1 + draft_tokens.len;
     if (out_rows.len < total) return Verdict.refuse(.failed, "out_rows buffer too small");
+    // Pre-GPU verify eligibility check BEFORE `beginStep` so `.unsupported` refusals (e.g. oQ4e
+    // past `PROVED_OQ4E_VERIFY_MAX_KEYS`) never poison a healthy slot!
+    gpu.validateVerifyLinear(slot, draft_tokens.len) catch |err| return verdictFromPreGpuError(err);
     h.engine.beginStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.verifyLinearChain(slot, root_token, draft_tokens.slice(), ple_ptr, &h.engine.telemetry) catch |err| {
-        if (err == error.VerifyUnsupported) return Verdict.named(.unsupported, @errorName(err));
+        if (err == error.VerifyUnsupported) {
+            h.publishSnapshots();
+            return Verdict.named(.unsupported, @errorName(err));
+        }
         std.log.err("qwen4 metal verifyLinearSlice failed: {s}", .{@errorName(err)});
         h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
@@ -1375,10 +1358,7 @@ fn cVerifyStep(
     out_logits_len.* = 0;
     const slot = slotFromSeq(seq) orelse return Verdict.refuse(.failed, "invalid qwen4 slot");
     const h: *Handle = @ptrCast(@alignCast(model));
-    if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
-        return Verdict.refuse(.failed, "invalid qwen4 slot");
-    }
-    if (!h.engine.slots[slot].usable) return verdictFromSlotError(error.SlotUnusable);
+    h.engine.checkStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
     if (h.rdna_gpu != null) {
         // Exported C ABI advertises max_draft_tokens=0 (V07 / N2); refuse fail-closed with zero slot mutation.
         return rdnaVerifyStepRefusal(draft_tokens.len);
@@ -1488,16 +1468,14 @@ pub fn draftSpeculativeTree(
     out_tree: *spec_tree.SpecTree,
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
-    if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
-        return Verdict.refuse(.failed, "invalid qwen4 slot");
-    }
-    if (!h.engine.slots[slot].usable) return verdictFromSlotError(error.SlotUnusable);
+    h.engine.checkStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     const cap = @min(max_draft, gpu.maxDraftTokens());
     if (cap == 0) {
         out_tree.* = spec_tree.SpecTree.fromLinearChain(root_token, &.{}) catch unreachable;
         return Verdict.ok;
     }
+    gpu.validateDraftSpeculativeTree(slot) catch |err| return verdictFromPreGpuError(err);
     h.engine.beginStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
     out_tree.* = gpu.draftSpeculativeTree(slot, root_token, cap, stop_tokens, &h.engine.telemetry) catch |err| {
         std.log.err("qwen4 metal draftSpeculativeTree failed: {s}", .{@errorName(err)});
@@ -1517,15 +1495,16 @@ pub fn verifySpeculativeTree(
     out_verify_argmax: []u32,
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
-    if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
-        return Verdict.refuse(.failed, "invalid qwen4 slot");
-    }
-    if (!h.engine.slots[slot].usable) return verdictFromSlotError(error.SlotUnusable);
+    h.engine.checkStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    gpu.validateVerifyTree(slot, tree.len, out_verify_argmax.len, null, null, null) catch |err| return verdictFromPreGpuError(err);
     h.engine.beginStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.verifySpeculativeTree(slot, tree, out_verify_argmax, ple_ptr, &h.engine.telemetry) catch |err| {
-        if (err == error.VerifyUnsupported) return Verdict.named(.unsupported, @errorName(err));
+        if (err == error.VerifyUnsupported) {
+            h.publishSnapshots();
+            return Verdict.named(.unsupported, @errorName(err));
+        }
         std.log.err("qwen4 metal verifySpeculativeTree failed: {s}", .{@errorName(err)});
         h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
@@ -1544,16 +1523,17 @@ pub fn verifySpeculativeTreeLogits(
     out_verify_logits: []?[]const f32,
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
-    if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
-        return Verdict.refuse(.failed, "invalid qwen4 slot");
-    }
-    if (!h.engine.slots[slot].usable) return verdictFromSlotError(error.SlotUnusable);
+    h.engine.checkStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     if (out_verify_logits.len < tree.len) return Verdict.refuse(.failed, "out_verify_logits buffer too small");
+    gpu.validateVerifyTree(slot, tree.len, null, out_verify_logits.len, null, null) catch |err| return verdictFromPreGpuError(err);
     h.engine.beginStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.verifySpeculativeTreeLogits(slot, tree, out_verify_logits[0..tree.len], ple_ptr, &h.engine.telemetry) catch |err| {
-        if (err == error.VerifyUnsupported) return Verdict.named(.unsupported, @errorName(err));
+        if (err == error.VerifyUnsupported) {
+            h.publishSnapshots();
+            return Verdict.named(.unsupported, @errorName(err));
+        }
         std.log.err("qwen4 metal verifySpeculativeTreeLogits failed: {s}", .{@errorName(err)});
         h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
@@ -1577,17 +1557,18 @@ pub fn verifySpeculativeTreeTopK(
     out_ids: []i32,
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
-    if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
-        return Verdict.refuse(.failed, "invalid qwen4 slot");
-    }
-    if (!h.engine.slots[slot].usable) return verdictFromSlotError(error.SlotUnusable);
+    h.engine.checkStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     const need = @as(usize, tree.len) * @as(usize, k_req);
     if (out_vals.len < need or out_ids.len < need) return Verdict.refuse(.failed, "out_verify_topk buffer too small");
+    gpu.validateVerifyTree(slot, tree.len, null, null, k_req, @min(out_vals.len, out_ids.len)) catch |err| return verdictFromPreGpuError(err);
     h.engine.beginStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.verifySpeculativeTreeTopK(slot, tree, k_req, out_vals[0..need], out_ids[0..need], ple_ptr, &h.engine.telemetry) catch |err| {
-        if (err == error.VerifyUnsupported) return Verdict.named(.unsupported, @errorName(err));
+        if (err == error.VerifyUnsupported) {
+            h.publishSnapshots();
+            return Verdict.named(.unsupported, @errorName(err));
+        }
         std.log.err("qwen4 metal verifySpeculativeTreeTopK failed: {s}", .{@errorName(err)});
         h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
@@ -1607,12 +1588,11 @@ pub fn decodeStepTopK(
     out_ids: []i32,
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
-    if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
-        return Verdict.refuse(.failed, "invalid qwen4 slot");
-    }
-    if (!h.engine.slots[slot].usable) return verdictFromSlotError(error.SlotUnusable);
+    h.engine.checkStep(slot, null, 1) catch |err| return verdictFromSlotError(err);
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
-    if (out_vals.len < k_req or out_ids.len < k_req) return Verdict.refuse(.failed, "decodeStepTopK buffer too small");
+    if (k_req == 0 or k_req > @import("qwen4_model").dispatch.MAX_GPU_TOPK or out_vals.len < k_req or out_ids.len < k_req) {
+        return Verdict.refuse(.failed, "decodeStepTopK buffer too small");
+    }
     h.engine.beginStep(slot, null, 1) catch |err| return verdictFromSlotError(err);
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.runDecodeStepTopK(slot, token, k_req, out_vals[0..k_req], out_ids[0..k_req], ple_ptr, &h.engine.telemetry) catch |err| {
@@ -1640,10 +1620,7 @@ pub fn runGreedySpeculativeRound(
     out_n_draft: *u32,
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
-    if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
-        return Verdict.refuse(.failed, "invalid qwen4 slot");
-    }
-    if (!h.engine.slots[slot].usable) return verdictFromSlotError(error.SlotUnusable);
+    h.engine.checkStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
     const gpu = if (h.gpu) |*g| g else {
         out_n_draft.* = 0;
         return Verdict.ok;
@@ -1653,6 +1630,7 @@ pub fn runGreedySpeculativeRound(
         out_n_draft.* = 0;
         return Verdict.ok;
     }
+    gpu.validateGreedySpeculativeRound(slot, cap, out_draft_tokens.len, out_verify_argmax.len) catch |err| return verdictFromPreGpuError(err);
     h.engine.beginStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     const res = gpu.runGreedySpeculativeRound(
@@ -1682,12 +1660,10 @@ pub fn commitSpeculative(
     verified_tokens: []const u32,
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
-    if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
-        return Verdict.refuse(.failed, "invalid qwen4 slot");
-    }
-    if (!h.engine.slots[slot].usable) return verdictFromSlotError(error.SlotUnusable);
-    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     const delta: u32 = accepted + 1;
+    h.engine.checkStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    gpu.validateCommitSpeculative(slot, accepted, verified_tokens, null) catch |err| return verdictFromPreGpuError(err);
     h.engine.beginStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     gpu.commitSpeculativeRound(slot, accepted, verified_tokens, ple_ptr, &h.engine.telemetry) catch |err| {
@@ -1712,12 +1688,10 @@ pub fn commitSpeculativeTree(
     accepted_path: []const u32,
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
-    if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
-        return Verdict.refuse(.failed, "invalid qwen4 slot");
-    }
-    if (!h.engine.slots[slot].usable) return verdictFromSlotError(error.SlotUnusable);
-    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     const delta: u32 = accepted + 1;
+    h.engine.checkStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    gpu.validateCommitSpeculative(slot, accepted, verified_tokens, accepted_path) catch |err| return verdictFromPreGpuError(err);
     h.engine.beginStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     gpu.commitSpeculativeTree(slot, accepted, verified_tokens, accepted_path, ple_ptr, &h.engine.telemetry) catch |err| {
@@ -1746,12 +1720,10 @@ pub fn commitAndDraftNextTree(
     out_next_tree: *spec_tree.SpecTree,
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
-    if (slot >= h.engine.slots.len or !h.engine.slots[slot].in_use) {
-        return Verdict.refuse(.failed, "invalid qwen4 slot");
-    }
-    if (!h.engine.slots[slot].usable) return verdictFromSlotError(error.SlotUnusable);
-    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     const delta: u32 = accepted + 1;
+    h.engine.checkStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    gpu.validateCommitSpeculative(slot, accepted, verified_tokens, accepted_path) catch |err| return verdictFromPreGpuError(err);
     h.engine.beginStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     const cap = @min(next_max_draft, gpu.maxDraftTokens());

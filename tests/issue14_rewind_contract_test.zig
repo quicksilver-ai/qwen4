@@ -623,3 +623,176 @@ test "issue14 N5: poisoned slot recovered via free_slot -> alloc_slot is usable 
     try testing.expect(snap_re.usable);
     try testing.expectEqual(@as(u32, 0), snap_re.seq_len);
 }
+
+test "issue14 P10: Engine.checkStep validates every refusal reason without mutating usable or seq_len" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = HINT8_CONFIG_JSON });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPathFile(io, ".", &path_buf);
+
+    var eng = try qwen4.engine.Engine.openFromDir(testing.allocator, .{
+        .model_dir = path_buf[0..dir_len],
+        .context_window = 32,
+        .max_concurrent = 1,
+    });
+    defer eng.close();
+
+    // Unallocated slot -> InvalidSlot.
+    try testing.expectError(error.InvalidSlot, eng.checkStep(0, null, 1));
+    try testing.expectError(error.InvalidSlot, eng.checkStep(9, null, 1));
+
+    const s0 = try eng.allocSlot(1);
+    _ = try eng.advanceSlot(s0, 20);
+
+    // PositionMismatch -> leaves usable == true, seq_len == 20.
+    try testing.expectError(error.PositionMismatch, eng.checkStep(s0, 19, 1));
+    try testing.expect(eng.slots[s0].usable);
+    try testing.expectEqual(@as(u32, 20), eng.slots[s0].seq_len);
+
+    // ContextOverflow -> leaves usable == true, seq_len == 20.
+    try testing.expectError(error.ContextOverflow, eng.checkStep(s0, 20, 13));
+    try testing.expect(eng.slots[s0].usable);
+    try testing.expectEqual(@as(u32, 20), eng.slots[s0].seq_len);
+
+    // Valid checkStep -> STILL leaves usable == true, seq_len == 20!
+    try eng.checkStep(s0, 20, 12);
+    try testing.expect(eng.slots[s0].usable);
+    try testing.expectEqual(@as(u32, 20), eng.slots[s0].seq_len);
+
+    // beginStep flips usable -> false; subsequent checkStep reports SlotUnusable.
+    try eng.beginStep(s0, 20, 4);
+    try testing.expect(!eng.slots[s0].usable);
+    try testing.expectError(error.SlotUnusable, eng.checkStep(s0, 20, 1));
+}
+
+test "issue14 P11: pre-GPU refusals across vtable and MetalExecutor validators never poison a healthy slot" {
+    // Part A: vtable pre-GPU refusals (unsupported, overflow, invalid args) keep slot usable == true.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const opened = try openMockVtable(&tmp, 64, 1);
+    defer opened.vt.close.?(opened.handle);
+
+    var sl: u64 = 99;
+    var cached: u32 = 99;
+    const prompt = [_]u32{ 10, 20, 30 };
+    const hint: qwen4.vtable.CacheHint = .{};
+    try testing.expect(opened.vt.alloc_slot.?(opened.handle, 1, qwen4.vtable.Span(u32).of(&prompt), &hint, &sl, &cached).isOk());
+    defer opened.vt.free_slot.?(opened.handle, sl, 0, 0);
+    const slot_u32: u32 = @intCast(sl);
+    _ = try qwen4.vtable.advanceSlotForTest(opened.handle, slot_u32, 10);
+
+    const drafts = [_]u32{ 41, 42 };
+    var v_rows: [3]?[]const f32 = @splat(null);
+    const tree = try qwen4.spec_tree.SpecTree.fromLinearChain(40, &drafts);
+    var argmax_buf: [3]u32 = @splat(0);
+    var vals_buf: [6]f32 = @splat(0);
+    var ids_buf: [6]i32 = @splat(0);
+    var out_tree: qwen4.spec_tree.SpecTree = undefined;
+    var dec_row: ?[]const f32 = null;
+    const verified = [_]u32{ 40, 41 };
+    const path = [_]u32{ 0, 1 };
+
+    // Every single pre-GPU refusal below must return `.unsupported` or `.failed` AND keep `usable == true`!
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, qwen4.vtable.verifyLinearSlice(opened.handle, slot_u32, 40, qwen4.vtable.Span(u32).of(&drafts), &v_rows).code);
+    try testing.expect(qwen4.vtable.slotPositionSnapshotForTest(opened.handle, slot_u32).usable);
+
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, qwen4.vtable.verifySpeculativeTree(opened.handle, slot_u32, &tree, &argmax_buf).code);
+    try testing.expect(qwen4.vtable.slotPositionSnapshotForTest(opened.handle, slot_u32).usable);
+
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, qwen4.vtable.verifySpeculativeTreeLogits(opened.handle, slot_u32, &tree, &v_rows).code);
+    try testing.expect(qwen4.vtable.slotPositionSnapshotForTest(opened.handle, slot_u32).usable);
+
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, qwen4.vtable.verifySpeculativeTreeTopK(opened.handle, slot_u32, &tree, 2, &vals_buf, &ids_buf).code);
+    try testing.expect(qwen4.vtable.slotPositionSnapshotForTest(opened.handle, slot_u32).usable);
+
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, qwen4.vtable.draftSpeculativeTree(opened.handle, slot_u32, 40, 2, &.{}, &out_tree).code);
+    try testing.expect(qwen4.vtable.slotPositionSnapshotForTest(opened.handle, slot_u32).usable);
+
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, qwen4.vtable.decodeStepSlice(opened.handle, slot_u32, 40, &dec_row).code);
+    try testing.expect(qwen4.vtable.slotPositionSnapshotForTest(opened.handle, slot_u32).usable);
+
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, qwen4.vtable.decodeStepTopK(opened.handle, slot_u32, 40, 2, vals_buf[0..2], ids_buf[0..2]).code);
+    try testing.expect(qwen4.vtable.slotPositionSnapshotForTest(opened.handle, slot_u32).usable);
+
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, qwen4.vtable.commitSpeculative(opened.handle, slot_u32, 1, &verified).code);
+    try testing.expect(qwen4.vtable.slotPositionSnapshotForTest(opened.handle, slot_u32).usable);
+
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, qwen4.vtable.commitSpeculativeTree(opened.handle, slot_u32, 1, &verified, &path).code);
+    try testing.expect(qwen4.vtable.slotPositionSnapshotForTest(opened.handle, slot_u32).usable);
+
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, qwen4.vtable.commitAndDraftNextTree(opened.handle, slot_u32, 1, &verified, &path, 41, 2, &.{}, &out_tree).code);
+    try testing.expect(qwen4.vtable.slotPositionSnapshotForTest(opened.handle, slot_u32).usable);
+
+    // Follow-up `runGreedySpeculativeRound` (0 drafts in config-only) and `rewind_slot(10)` MUST succeed!
+    var dbuf: [4]u32 = @splat(0);
+    var nd: u32 = 99;
+    try testing.expect(qwen4.vtable.runGreedySpeculativeRound(opened.handle, slot_u32, 40, 4, &dbuf, &argmax_buf, &nd).isOk());
+    try testing.expectEqual(@as(u32, 0), nd);
+    try testing.expect(opened.vt.rewind_slot.?(opened.handle, sl, 10).isOk());
+
+    // Part B: MetalExecutor pre-GPU validators refuse every reason cleanly without mutating kv_pos or dirty.
+    var logits_storage = [_]f32{ 0.0, 0.0, 0.0, 0.0 };
+    const logits_t = try qs.Tensor.initContiguous(@ptrCast(&logits_storage), 0, @ptrCast(&logits_storage), &.{4}, .float32);
+    var slots = [_]qwen4.routes.forward_dataflow.SlotDataflowState{.{
+        .gdn_states = &.{},
+        .gdn_conv_states = &.{},
+        .kv_k_caches = &.{},
+        .kv_v_caches = &.{},
+        .qsa_k_pools = &.{},
+        .kv_pos = 2046,
+        .dirty = false,
+        .logits_f32 = logits_t,
+        .verify_capture = .{
+            .gdn_pk = &.{},
+            .gdn_pv = &.{},
+            .gdn_pg = &.{},
+            .gdn_conv_in = &.{},
+            .attn_cand_k = &.{},
+            .attn_cand_v = &.{},
+            .attn_cand_kraw = &.{},
+            .active_kv_pos = 2046,
+            .active_len = 3,
+            .gdn_replay_valid = true,
+        },
+    }};
+    var exec: qwen4.metal_executor.MetalExecutor = undefined;
+    exec.active_route = .oq4e;
+    exec.verify_ready = true;
+    exec.context_window = 16384;
+    exec.slot_states = &slots;
+    exec.dflash2 = null;
+    exec.dflash2_slots = &.{};
+    exec.weights.mtp = null;
+
+    // oQ4e kv_pos=2046 + (1+4)=2051 > PROVED_OQ4E_VERIFY_MAX_KEYS -> VerifyUnsupported pre-GPU!
+    try testing.expectError(error.VerifyUnsupported, exec.validateVerifyLinear(0, 4));
+    // oQ4e kv_pos=2046 + (1+1)=2048 <= cap -> valid!
+    try exec.validateVerifyLinear(0, 1);
+    // verify_ready=false -> VerifyUnsupported.
+    exec.verify_ready = false;
+    try testing.expectError(error.VerifyUnsupported, exec.validateVerifyLinear(0, 1));
+    try testing.expectError(error.VerifyUnsupported, exec.validateVerifyTree(0, 2, 2, null, null, null));
+    try testing.expectError(error.VerifyUnsupported, exec.validateGreedySpeculativeRound(0, 2, 2, 3));
+    exec.verify_ready = true;
+    // Tree verify > cap -> VerifyUnsupported; bad shape -> InvalidShape.
+    try testing.expectError(error.VerifyUnsupported, exec.validateVerifyTree(0, 5, 5, null, null, null));
+    try testing.expectError(error.InvalidShape, exec.validateVerifyTree(0, 1, 1, null, null, null));
+    try testing.expectError(error.InvalidShape, exec.validateVerifyTree(0, 2, 1, null, null, null));
+    // Draft speculative tree without DFlash2 -> UnsupportedDFlash2Geometry.
+    try testing.expectError(error.UnsupportedDFlash2Geometry, exec.validateDraftSpeculativeTree(0));
+    // Commit non-sequential path on oQ4e -> VerifyUnsupported; bad count -> InvalidAcceptedCount.
+    const bad_path = [_]u32{ 0, 2 };
+    try testing.expectError(error.VerifyUnsupported, exec.validateCommitSpeculative(0, 1, &verified, &bad_path));
+    try testing.expectError(error.InvalidAcceptedCount, exec.validateCommitSpeculative(0, 5, &verified, null));
+    // Missing verify_capture -> VerifyUnsupported / NoActiveVerifyCapture.
+    slots[0].verify_capture = null;
+    try testing.expectError(error.VerifyUnsupported, exec.validateVerifyLinear(0, 1));
+    try testing.expectError(error.NoActiveVerifyCapture, exec.validateVerifyTree(0, 2, 2, null, null, null));
+    try testing.expectError(error.NoActiveVerifyCapture, exec.validateCommitSpeculative(0, 1, &verified, null));
+
+    // Zero mutation across all pre-GPU refusals!
+    try testing.expectEqual(@as(u32, 2046), slots[0].kv_pos);
+    try testing.expect(!slots[0].dirty);
+}

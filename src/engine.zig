@@ -210,11 +210,11 @@ pub const Engine = struct {
     }
 
     /// Validates that `slot` is allocated, usable, at `expected_pos` (when provided), and has
-    /// room for `delta_tokens`, then marks `usable = false` until `commitStep` or a full reset.
-    /// Validation errors return BEFORE mutating `usable` or `seq_len`.
-    pub fn beginStep(self: *Engine, slot: u32, expected_pos: ?u32, delta_tokens: u32) SlotError!void {
+    /// room for `delta_tokens` WITHOUT mutating `usable` or `seq_len`.
+    /// Called by pre-GPU refusal guards and by `beginStep` so clean refusals never poison a slot.
+    pub fn checkStep(self: *const Engine, slot: u32, expected_pos: ?u32, delta_tokens: u32) SlotError!void {
         if (slot >= self.slots.len or !self.slots[slot].in_use) return error.InvalidSlot;
-        const sl = &self.slots[slot];
+        const sl = self.slots[slot];
         if (!sl.usable) return error.SlotUnusable;
         if (expected_pos) |exp| {
             if (exp != sl.seq_len) return error.PositionMismatch;
@@ -222,7 +222,14 @@ pub const Engine = struct {
         if (@as(u64, sl.seq_len) + @as(u64, delta_tokens) > @as(u64, self.context_window)) {
             return error.ContextOverflow;
         }
-        sl.usable = false;
+    }
+
+    /// Validates that `slot` is allocated, usable, at `expected_pos` (when provided), and has
+    /// room for `delta_tokens`, then marks `usable = false` until `commitStep` or a full reset.
+    /// Validation errors return BEFORE mutating `usable` or `seq_len`.
+    pub fn beginStep(self: *Engine, slot: u32, expected_pos: ?u32, delta_tokens: u32) SlotError!void {
+        try self.checkStep(slot, expected_pos, delta_tokens);
+        self.slots[slot].usable = false;
     }
 
     /// Completes a step started by `beginStep`, advancing `seq_len` by `delta_tokens` and
