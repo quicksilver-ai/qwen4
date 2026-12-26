@@ -36,6 +36,7 @@ pub const served_capture = @import("shared/served_capture.zig");
 comptime {
     _ = vtable.qs_model_vtable_v3;
     _ = engine_entry.qs_engine_plugin_init_v2;
+    _ = engine_entry.qs_engine_options_schema_v1;
 }
 
 test {

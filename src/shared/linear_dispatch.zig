@@ -70,7 +70,7 @@ pub const LinearScratch = struct {
     /// Optional scratch `[M, K]` int8 + `[K/256, M]` f32 for on-demand H256 rotation+quant (`M >= 13`).
     quant_i8: ?qs.Tensor = null,
     quant_s: ?qs.Tensor = null,
-    /// Test/benchmark-only flag to force `q4_row_inv` on `M = 2..16` for controlled A/B parity & timing.
+    /// Test-only flag to force `q4_row_inv` on `M = 2..16`, as the reference of the parity test.
     q4_force_row_inv: bool = false,
     /// Optional split-K F32 accumulator scratch for `turbonax_nax_bf16.affine_matmul` (`routes/oq4e`).
     affine_splitk_scratch: ?qs.Tensor = null,

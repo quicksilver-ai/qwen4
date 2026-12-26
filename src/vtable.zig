@@ -186,12 +186,12 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.RoutePackMismatch => withDetail(.unsupported, "qwen4 route does not match model pack format", detail),
         error.UnsupportedModelType => withDetail(.unsupported, "unsupported model_type for qwen4", detail),
         error.UnsupportedPackFormat => withDetail(.unsupported, "unsupported qwen4 pack format", detail),
-        error.InvalidRouteValue => withDetail(.unsupported, "invalid options_json key 'route' (expected auto|hint8|oq4e|rdna_gguf)", detail),
-        error.InvalidPrefillChunkValue => withDetail(.unsupported, "invalid options_json key 'prefill_chunk' (expected integer >= 1)", detail),
-        error.InvalidDraftModelValue => withDetail(.unsupported, "invalid options_json key 'draft_model' (expected string)", detail),
-        error.InvalidPromptLogitsDumpValue => withDetail(.unsupported, "invalid options_json key 'prompt_logits_dump' (expected non-empty string)", detail),
-        error.InvalidPrefillRouterValue => withDetail(.unsupported, "invalid options_json key 'prefill_router' (expected int8|bf16)", detail),
-        error.UnknownOptionKey => withDetail(.unsupported, "unknown key in options_json (allowed: route, prefill_chunk, draft_model, prefill_router, prompt_logits_dump)", detail),
+        error.InvalidRouteValue => withDetail(.unsupported, "invalid options_json value for 'route'", detail),
+        error.InvalidPrefillChunkValue => withDetail(.unsupported, "invalid options_json value for 'prefill_chunk'", detail),
+        error.InvalidDraftModelValue => withDetail(.unsupported, "invalid options_json value for 'draft_model'", detail),
+        error.InvalidPromptLogitsDumpValue => withDetail(.unsupported, "invalid options_json value for 'prompt_logits_dump'", detail),
+        error.InvalidPrefillRouterValue => withDetail(.unsupported, "invalid options_json value for 'prefill_router'", detail),
+        error.UnknownOptionKey => withDetail(.unsupported, "unknown key in options_json", detail),
         error.MemoryBudgetExceeded, error.ArenaOutOfMemory => withDetail(.too_large, "qwen4 memory requirement exceeds memory_budget", detail),
         error.MissingPleTable => withDetail(.unsupported, "qwen4 config has PLE layers but no PLE table was found", detail),
         error.UnexpectedPleTensors => withDetail(.unsupported, "qwen4 checkpoint has PLE tensors but config has no ple_layer_ids", detail),
@@ -246,7 +246,9 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
     const cfg = config_mod.parseConfigJson(alloc, o.config_json.slice()) catch |err| {
         return verdictFromOpenError(err, &refusal);
     };
-    var opts = route_mod.parseOptionsJson(alloc, o.options_json.slice()) catch |err| {
+    var opt_diag: route_mod.options_schema.OptionsDiagnostic = .{};
+    var opts = route_mod.parseOptionsJsonWithDiag(alloc, o.options_json.slice(), &opt_diag) catch |err| {
+        if (opt_diag.message().len > 0) refusal.setFmt("{s}", .{opt_diag.message()});
         return verdictFromOpenError(err, &refusal);
     };
     defer opts.deinit(alloc);
@@ -537,12 +539,12 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
     const ctx_win: u32 = if (o.context > 0) o.context else 32768;
     const conc: u32 = if (o.max_concurrent > 0) o.max_concurrent else 1;
 
-    var bad_key_buf: [64]u8 = undefined;
-    var bad_key_len: usize = 0;
-    var parsed_opts = route_mod.parseOptionsJsonDetailed(alloc, o.options_json.slice(), &bad_key_buf, &bad_key_len) catch |err| {
-        var msg_buf: [160]u8 = undefined;
-        const msg = if (bad_key_len > 0)
-            std.fmt.bufPrint(&msg_buf, "qwen4 options_json error ({s}) on key '{s}'", .{ @errorName(err), bad_key_buf[0..bad_key_len] }) catch "qwen4 invalid options_json"
+    var opt_diag: route_mod.options_schema.OptionsDiagnostic = .{};
+    var parsed_opts = route_mod.parseOptionsJsonWithDiag(alloc, o.options_json.slice(), &opt_diag) catch |err| {
+        if (opt_diag.message().len > 0) refusal.setFmt("{s}", .{opt_diag.message()});
+        var msg_buf: [256]u8 = undefined;
+        const msg = if (opt_diag.message().len > 0)
+            std.fmt.bufPrint(&msg_buf, "qwen4 options_json error: {s}", .{opt_diag.message()}) catch "qwen4 invalid options_json"
         else
             std.fmt.bufPrint(&msg_buf, "qwen4 options_json error: {s}", .{@errorName(err)}) catch "qwen4 invalid options_json";
         const log_msg = LogMsg.from(2, msg);
@@ -1342,6 +1344,7 @@ pub fn verifyLinearSlice(
     h.engine.beginStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.verifyLinearChain(slot, root_token, draft_tokens.slice(), ple_ptr, &h.engine.telemetry) catch |err| {
+        if (err == error.VerifyUnsupported) return Verdict.named(.unsupported, @errorName(err));
         std.log.err("qwen4 metal verifyLinearSlice failed: {s}", .{@errorName(err)});
         h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
@@ -1405,6 +1408,44 @@ pub fn activeDrafterKind(model: *anyopaque) ?@import("shared/spec_decode.zig").D
     const h: *Handle = @ptrCast(@alignCast(model));
     const gpu = if (h.gpu) |*g| g else return null;
     return gpu.activeDrafterKind();
+}
+
+/// Returns the startup-measured (or env-pinned) `quickdraft.RoundLadder` for MTP,
+/// calibrating once on an idle slot at engine startup if not yet cached.
+pub fn ensureMtpRoundLadder(model: *anyopaque, slot: u32) ?@import("shared/spec_decode.zig").quickdraft.RoundLadder {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const gpu = if (h.gpu) |*g| g else return null;
+    const ple_nh: ?*const @import("shared/ple_hash.zig").NgramHash = if (h.engine.ple_ngram) |*nh| nh else null;
+    return gpu.ensureMtpRoundLadder(slot, ple_nh);
+}
+
+/// Returns the startup-cached `quickdraft.RoundLadder` without calibrating on the request path.
+pub fn getMtpRoundLadder(model: *anyopaque) ?@import("shared/spec_decode.zig").quickdraft.RoundLadder {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const gpu = if (h.gpu) |*g| g else return null;
+    return gpu.getMtpRoundLadder();
+}
+
+/// Returns `false` when an oQ4e prompt is already past `PROVED_OQ4E_VERIFY_MAX_KEYS` (so no
+/// verify step can ever run on this request and observe/drafting should be skipped completely).
+pub fn oq4eCanDraftPrompt(model: *anyopaque, prompt_len: u32) bool {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const gpu = if (h.gpu) |*g| g else return true;
+    return gpu.oq4eCanDraftPrompt(prompt_len);
+}
+
+/// Returns `false` once `slot`'s `kv_pos` crosses `PROVED_OQ4E_VERIFY_MAX_KEYS` mid-generation.
+pub fn oq4eCanVerifySlot(model: *anyopaque, slot: u32) bool {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const gpu = if (h.gpu) |*g| g else return true;
+    return gpu.oq4eCanVerifySlot(slot);
+}
+
+/// Enables/disables per-slot MTP trunk observation (`encodeObserveTrunk`).
+pub fn setSlotMtpObserveEnabled(model: *anyopaque, slot: u32, enabled: bool) void {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const gpu = if (h.gpu) |*g| g else return;
+    gpu.setSlotMtpObserveEnabled(slot, enabled);
 }
 
 /// Returns `quickdraft.DFlash2Config` when DFlash2 is the active drafter on `model`.
@@ -1484,6 +1525,7 @@ pub fn verifySpeculativeTree(
     h.engine.beginStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.verifySpeculativeTree(slot, tree, out_verify_argmax, ple_ptr, &h.engine.telemetry) catch |err| {
+        if (err == error.VerifyUnsupported) return Verdict.named(.unsupported, @errorName(err));
         std.log.err("qwen4 metal verifySpeculativeTree failed: {s}", .{@errorName(err)});
         h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
@@ -1511,6 +1553,7 @@ pub fn verifySpeculativeTreeLogits(
     h.engine.beginStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.verifySpeculativeTreeLogits(slot, tree, out_verify_logits[0..tree.len], ple_ptr, &h.engine.telemetry) catch |err| {
+        if (err == error.VerifyUnsupported) return Verdict.named(.unsupported, @errorName(err));
         std.log.err("qwen4 metal verifySpeculativeTreeLogits failed: {s}", .{@errorName(err)});
         h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
@@ -1544,6 +1587,7 @@ pub fn verifySpeculativeTreeTopK(
     h.engine.beginStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.verifySpeculativeTreeTopK(slot, tree, k_req, out_vals[0..need], out_ids[0..need], ple_ptr, &h.engine.telemetry) catch |err| {
+        if (err == error.VerifyUnsupported) return Verdict.named(.unsupported, @errorName(err));
         std.log.err("qwen4 metal verifySpeculativeTreeTopK failed: {s}", .{@errorName(err)});
         h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
@@ -2059,7 +2103,8 @@ test "vtable (#40): cContextFor and cLoadBytes own stack refusal with no cross-c
     var out_bytes: u64 = 0;
     const v1 = vt.load_bytes.?(&bad_opt_open, &out_bytes);
     try testing.expect(!v1.isOk());
-    try testing.expect(std.mem.indexOf(u8, v1.whySlice(), "unknown key") != null);
+    try testing.expect(std.mem.indexOf(u8, v1.whySlice(), "unknown engine option") != null);
+    try testing.expect(std.mem.indexOf(u8, v1.whySlice(), "bogus") != null);
 
     // 2. Second failure: malformed JSON via cContextFor — must report its own reason, never v1's.
     const bad_json_open: Open = .{
@@ -2077,7 +2122,7 @@ test "vtable (#40): cContextFor and cLoadBytes own stack refusal with no cross-c
     const v2 = vt.context_for.?(&bad_json_open, &out_ctx);
     try testing.expect(!v2.isOk());
     try testing.expect(std.mem.indexOf(u8, v2.whySlice(), "malformed json") != null);
-    try testing.expect(std.mem.indexOf(u8, v2.whySlice(), "unknown key") == null);
+    try testing.expect(std.mem.indexOf(u8, v2.whySlice(), "unknown engine option") == null);
 }
 
 test "vtable (#69): rdna_gguf clamps prefill_chunk to 512, computes exact load_bytes, and refuses truncated GGUF" {
@@ -2192,7 +2237,8 @@ test "vtable (#21): prefill_router validation and startup line reporting across 
         const v = vt.load_bytes.?(&open_bad, &b);
         try testing.expect(!v.isOk());
         try testing.expect(std.mem.indexOf(u8, v.whySlice(), "prefill_router") != null);
-        try testing.expect(std.mem.indexOf(u8, v.whySlice(), "int8|bf16") != null);
+        try testing.expect(std.mem.indexOf(u8, v.whySlice(), "bf16") != null);
+        try testing.expect(std.mem.indexOf(u8, v.whySlice(), "int8") != null);
     }
     {
         const open_unk: Open = .{
