@@ -203,11 +203,17 @@ test "fallback_guard: pushScopedFallbackDebugMode isolates calling thread and pr
                     }
                     guard_calls += 1;
                 }
-                _ = s.checks.fetchAdd(1, .monotonic);
+                _ = s.checks.fetchAdd(1, .release);
                 std.Thread.yield() catch {};
             }
         }
     }.run, .{&shared});
+
+    // Wait until the worker has completed at least one check before starting the loop so heavy
+    // host scheduling load cannot finish all 2000 rounds and set `stop` before `worker` runs.
+    while (shared.checks.load(.acquire) == 0) {
+        std.Thread.yield() catch {};
+    }
 
     var i: usize = 0;
     while (i < 2000) : (i += 1) {

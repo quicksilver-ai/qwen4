@@ -60,7 +60,9 @@ pub const Engine = struct {
     summary: routes.types.RouteManifestSummary,
     context_window: u32,
     prefill_chunk: u32,
-    draft_model_path: ?[]u8 = null,
+    /// `draft_model` as the user wrote it. `MetalExecutor.planOpen` resolves it against `model_dir`;
+    /// resolving it here too would join a relative `model_dir` twice.
+    draft_model: ?[]u8 = null,
     slots: []SlotState,
     ple_ngram: ?ple_hash.NgramHash,
     suppress_mask: ?[]bool = null,
@@ -93,8 +95,6 @@ pub const Engine = struct {
 
         var opts = try route.parseOptionsJson(allocator, params.options_json);
         defer opts.deinit(allocator);
-        const draft_model_path = try route.resolveDraftModelPath(allocator, params.model_dir, opts.draft_model);
-        errdefer if (draft_model_path) |p| allocator.free(p);
 
         var pack = pack_fs.ModelPack.open(allocator, params.model_dir) catch |err| return switch (err) {
             error.NotFound => error.ConfigFileNotFound,
@@ -152,6 +152,9 @@ pub const Engine = struct {
         const slots = try allocator.alloc(SlotState, params.max_concurrent);
         @memset(slots, .{});
 
+        const draft_model = opts.draft_model;
+        opts.draft_model = null;
+
         return .{
             .allocator = allocator,
             .cfg = cfg,
@@ -159,7 +162,7 @@ pub const Engine = struct {
             .summary = summary,
             .context_window = params.context_window,
             .prefill_chunk = resolved_chunk,
-            .draft_model_path = draft_model_path,
+            .draft_model = draft_model,
             .slots = slots,
             .ple_ngram = ple_ng,
             .suppress_mask = if (suppress_built) |sb| sb.mask else null,
@@ -171,9 +174,9 @@ pub const Engine = struct {
             self.allocator.free(sm);
             self.suppress_mask = null;
         }
-        if (self.draft_model_path) |p| {
+        if (self.draft_model) |p| {
             self.allocator.free(p);
-            self.draft_model_path = null;
+            self.draft_model = null;
         }
         self.allocator.free(self.slots);
         self.slots = &.{};
