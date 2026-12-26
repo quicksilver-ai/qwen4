@@ -43,7 +43,7 @@ const route_types = @import("routes/types.zig");
 pub const MAX_PREFILL_CHUNK: u32 = rdna_plan.MAX_PREFILL_CHUNK;
 pub const MAX_DECODE_BATCH: u32 = rdna_plan.MAX_DECODE_BATCH;
 pub const MAX_CB_DECODE_SLOTS: u32 = 4; // independent continuous-batching slots (`k_delta128_cb` `s_slot[4]`)
-pub const MAX_DFLASH2_DRAFT: u32 = 7;
+pub const MAX_DFLASH2_DRAFT: u32 = rdna_plan.MAX_DFLASH2_DRAFT;
 pub const QSA_POOL_STRIDE: u32 = rdna_plan.QSA_POOL_STRIDE;
 pub const QSA_KEEP_BLOCKS: u32 = 512;
 pub const QSA_SPLIT_CHUNKS: u32 = 33;
@@ -57,8 +57,8 @@ pub const GDN_Z_OFFSET_BYTES: u64 = GDN_CONV_CHANNELS * @sizeOf(f32); // 32,768 
 pub const PLE_CONV_HISTORY: u32 = rdna_plan.PLE_CONV_HISTORY;
 pub const PLE_CONV_MAX_B: u32 = 8; // `qs_fusion_ple_conv_add_f32` hard contract `1 <= B <= 8`
 pub const STATE_ZERO_ROW_BYTES: u64 = 4096; // permanent 1024-f32 zero row at tail of state_arena for GPU zeroing (#69 P1-7)
-pub const MOE_EXPERTS: u32 = 256;
-pub const MOE_TOPK: u32 = 8;
+pub const MOE_EXPERTS: u32 = rdna_plan.SUPPORTED_MOE_EXPERTS;
+pub const MOE_TOPK: u32 = rdna_plan.SUPPORTED_MOE_TOPK;
 pub const EINFO_BYTES: u64 = 65_536;
 /// Exact `einfo` sub-region offsets read by `pf_gemm_moe_{gu,dn}_*_c512` (`E3`).
 pub const EINFO_TILE_COUNTS_OFF: u64 = 0x800; // `tile_counts[0]` at +0x800, `tile_counts[1]` at +0x804
@@ -67,8 +67,8 @@ pub const EINFO_TILES_32_OFF: u64 = 0x3000;
 /// Exact interleaved QSA indexer row layout (`ldy_elems = 640`, `2560 B/row`; `E6`).
 pub const INDEXER_ROW_ELEMS: u32 = 640;
 pub const INDEXER_K_BYTE_OFF: u64 = 512 * @sizeOf(f32); // +2048 B inside each [640] row
-pub const Q8_1_BLOCK_ELEMS: u32 = 32;
-pub const Q8_1_BLOCK_BYTES: u32 = 40;
+pub const Q8_1_BLOCK_ELEMS: u32 = rdna_plan.Q8_1_BLOCK_ELEMS;
+pub const Q8_1_BLOCK_BYTES: u32 = rdna_plan.Q8_1_BLOCK_BYTES;
 pub const DFLASH2_WINDOW: u32 = rdna_plan.DFLASH2_WINDOW;
 pub const DFLASH2_KV_HEADS: u32 = rdna_plan.DFLASH2_KV_HEADS;
 pub const DFLASH2_HEAD_DIM: u32 = rdna_plan.DFLASH2_HEAD_DIM;
@@ -2257,6 +2257,9 @@ pub fn encodeHcPreMixWith(
     const mp = dctx.mem_plan;
     const h = dctx.cfg.hidden_size;
 
+    // #69 P1-8 / #111 B3: when `skip_norm` is true, reuse `xn`/`q8` fused by the prior
+    // `qs_fusion_hc_comb_norm_q8_f32`. That kernel evaluates `(x * w) * inv_rms` instead of
+    // `(x * inv_rms) * w` in `qs_fusion_hc_norm_q8_f32` (documented <=2 ULP f32 / <=1 LSB Q8_1 delta).
     if (!skip_norm) {
         var enc = try sink.begin();
         const p_norm: HcNormQ8Params = .{ .B = c, .dim = h, .write_q8 = 1, .eps = RMS_EPS_QWEN4 };
@@ -2341,6 +2344,8 @@ pub fn encodeFinalLmHeadWith(
     const hc_row_bytes: usize = @as(usize, 4) * @as(usize, h) * @sizeOf(f32);
     const hc_src_off: usize = @intCast(mp.scratch_hc_off + @as(u64, row_start) * hc_row_bytes);
 
+    // #69 P1-8 / #111 B3: reuse fused `output_hc_norm` output from the final layer's
+    // `qs_fusion_hc_comb_norm_q8_f32` when `row_start == 0 and hc_norm_ready` (same <=2 ULP f32 delta).
     if (!skip_norm) {
         var enc = try sink.begin();
         const p_norm: HcNormQ8Params = .{ .B = n_rows, .dim = h, .write_q8 = 1, .eps = RMS_EPS_QWEN4 };
@@ -2546,6 +2551,8 @@ pub fn encodeChunkedForwardWith(
         }
 
         // A. Pre-attention/GDN HC grouped RMSNorm + bottleneck + pre-mix -> `cur_q8`
+        // #69 P1-8 / #111 B3: `hc_norm_ready` skips standalone `hc_attn_norm` when the prior layer's
+        // `qs_fusion_hc_comb_norm_q8_f32` already fused it (documented `(x*w)*inv_rms` vs `(x*inv_rms)*w` delta).
         try encodeHcPreMixWith(
             dctx,
             sink,
@@ -3030,6 +3037,8 @@ pub fn encodeChunkedForwardWith(
     if (emit_logits) {
         const row_start: u32 = if (is_verify) 0 else c - 1;
         const n_rows: u32 = if (is_verify) c else 1;
+        // #69 P1-8 / #111 B3: skip standalone `output_hc_norm` when `row_start == 0` and last layer's
+        // `qs_fusion_hc_comb_norm_q8_f32` already wrote fused `xn`/`q8` (documented <=2 ULP f32 delta).
         try encodeFinalLmHeadWith(dctx, sink, row_start, n_rows, row_start == 0 and hc_norm_ready);
     }
 
@@ -3247,6 +3256,8 @@ fn encodeFastB8StepWith(
             }
         }
 
+        // #69 P1-8 / #111 B3: `hc_norm_ready` skips standalone `hc_attn_norm` when the prior layer's
+        // `qs_fusion_hc_comb_norm_q8_f32` already fused it (documented `(x*w)*inv_rms` vs `(x*inv_rms)*w` delta).
         try encodeHcPreMixWith(
             dctx,
             sink,
@@ -3899,6 +3910,8 @@ fn encodeFastB8StepWith(
         }
     }
 
+    // #69 P1-8 / #111 B3: skip standalone `output_hc_norm` when last layer's
+    // `qs_fusion_hc_comb_norm_q8_f32` already wrote fused `xn`/`q8` (documented <=2 ULP f32 delta).
     try encodeFinalLmHeadWith(dctx, sink, 0, b, hc_norm_ready);
 
     if (mode == .verify_chain and mode.verify_chain.greedy_argmax) {

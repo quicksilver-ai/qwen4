@@ -43,13 +43,13 @@ pub const DF_CONV_DYN_DIM: u32 = 512; // 2 sides x 2 taps x 128 groups
 pub const DF_CONV_BASE_ELEMS: u32 = 4 * DF_HIDDEN; // [2, 2, 2048]
 pub const DF_WINDOW: u32 = rdna_plan.DFLASH2_WINDOW;
 pub const DF_BLOCK_SIZE: u32 = rdna_plan.MAX_DECODE_BATCH;
-pub const DF_DRAFT_TOKENS: u32 = 7;
+pub const DF_DRAFT_TOKENS: u32 = rdna_plan.MAX_DFLASH2_DRAFT;
 pub const DF_SPLITS: u32 = 8;
 pub const DF_COMBINE_SENTINEL: u32 = 0xFFFF_FFFF;
-pub const Q8_0_BLOCK_ELEMS: u32 = 32;
-pub const Q8_0_BLOCK_BYTES: u32 = 34;
-pub const Q8_1_BLOCK_ELEMS: u32 = 32;
-pub const Q8_1_BLOCK_BYTES: u32 = 40;
+pub const Q8_0_BLOCK_ELEMS: u32 = rdna_plan.Q8_0_BLOCK_ELEMS;
+pub const Q8_0_BLOCK_BYTES: u32 = rdna_plan.Q8_0_BLOCK_BYTES;
+pub const Q8_1_BLOCK_ELEMS: u32 = rdna_plan.Q8_1_BLOCK_ELEMS;
+pub const Q8_1_BLOCK_BYTES: u32 = rdna_plan.Q8_1_BLOCK_BYTES;
 pub const DF_MAX_PREFILL_CHUNK: u32 = rdna_plan.MAX_PREFILL_CHUNK;
 
 /// Per-slot DFlash-2 offsets inside `state_arena` starting at `sl.dflash2_base_offset`:

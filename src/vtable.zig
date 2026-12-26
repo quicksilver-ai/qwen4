@@ -435,11 +435,16 @@ pub fn internalMaxDraftTokens(model: *anyopaque) u32 {
     return if (h.gpu) |*g| g.maxDraftTokens() else if (h.rdna_gpu) |*r| r.maxDraftTokens() else 0;
 }
 
-/// True when the active route supports fused in-CB GPU Top-K decode (`decodeStepTopK`).
+/// Pure route/backend predicate for fused in-CB GPU Top-K decode (`decodeStepTopK`).
 /// Metal routes expose GPU Top-K; the AMD RDNA GGUF route falls back to `decodeStepSlice`.
+pub fn supportsGpuTopKFor(has_metal_gpu: bool, active_route: route_mod.ActiveRoute) bool {
+    return has_metal_gpu and active_route != .rdna_gguf;
+}
+
+/// True when the active route supports fused in-CB GPU Top-K decode (`decodeStepTopK`).
 pub fn supportsGpuTopK(model: *anyopaque) bool {
     const h: *Handle = @ptrCast(@alignCast(model));
-    return h.gpu != null and h.engine.active_route != .rdna_gguf;
+    return supportsGpuTopKFor(h.gpu != null, h.engine.active_route);
 }
 
 /// Returns true iff this opened handle can emit per-token prefill logits (`runPrefillAllLogits`).
@@ -2245,7 +2250,13 @@ test "vtable (#111): supportsGpuTopK returns false on rdna_gguf and config-only 
     try testing.expect(ov.isOk());
     // Config-only handle (no Metal GPU) returns false.
     try testing.expect(!supportsGpuTopK(mh));
-    // Explicit rdna_gguf active route MUST return false even before Metal GPU fallback.
+    // Red-first (#111 a): predicate MUST refuse `.rdna_gguf` even when `has_metal_gpu == true`,
+    // while allowing Metal routes (`hint8`, `oq4e`) when `has_metal_gpu == true`.
+    try testing.expect(!supportsGpuTopKFor(true, .rdna_gguf));
+    try testing.expect(supportsGpuTopKFor(true, .hint8));
+    try testing.expect(supportsGpuTopKFor(true, .oq4e));
+    try testing.expect(!supportsGpuTopKFor(false, .hint8));
+    // Explicit rdna_gguf active route MUST return false on handle too.
     const h: *Handle = @ptrCast(@alignCast(mh));
     const saved_route = h.engine.active_route;
     defer h.engine.active_route = saved_route;
