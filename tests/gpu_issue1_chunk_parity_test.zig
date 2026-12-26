@@ -1068,7 +1068,7 @@ fn runFullAttnPrepSdpaCheck(ctx: *qs.Context, m_tot: i32) !void {
     fillBf16Varied(kn, 0xF103, 1.0, 0.35);
     fillBf16Varied(iqn, 0xF104, 1.0, 0.35);
 
-    // Path A: M > 32 (`encodeQkviSplit` + `rmsNorm` + `rope` + `kvAppendPairBf16` + `sdpaMlxBf16`)
+    // Path A: M > 32 (`encodeQkviSplit` + `rmsNorm` + `rope` + `kvAppendPairBf16` + `mlx_sdpa_stock.dispatchFull`)
     const q_raw = try arena.allocTensor(&.{ m_tot, 16, 256 }, .bfloat16);
     const q_gate = try arena.allocTensor(&.{ m_tot, 16, 256 }, .bfloat16);
     const q_norm = try arena.allocTensor(&.{ m_tot, 16, 256 }, .bfloat16);
@@ -1083,7 +1083,7 @@ fn runFullAttnPrepSdpaCheck(ctx: *qs.Context, m_tot: i32) !void {
     const kvv_a = try arena.allocTensor(&.{ 1, 2, m_tot, 256 }, .bfloat16);
     const sdpa_a = try arena.allocTensor(&.{ 1, 16, m_tot, 256 }, .bfloat16);
 
-    // Path B: Tiled M=32 (`encodeAttnPrepJoinedKrawIdxQ` + `kvAppendPairBf16` + `sdpaMlxBf16`)
+    // Path B: Tiled M=32 (`encodeAttnPrepJoinedKrawIdxQ` + `kvAppendPairBf16` + `mlx_sdpa_stock.dispatchFull`)
     const probe = try arena.allocTensor(&.{ 1, 1, 32, 64 }, .float32);
     {
         const dst = probe.hostSlice(f32).?;
@@ -1131,7 +1131,7 @@ fn runFullAttnPrepSdpaCheck(ctx: *qs.Context, m_tot: i32) !void {
     enc.memoryBarrierBuffers();
     try qs.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, k_rot_a, v_bhsd, kvk_a, kvv_a, 0);
     enc.memoryBarrierBuffers();
-    try qs.ops.sdpaMlxBf16(ctx.dev, &ctx.pipelines, &enc, .full_nax_stock, q_rot_a, kvk_a, kvv_a, .{ null, null, null }, sdpa_a, scale, true, .mlx);
+    try qs.mlx_sdpa_stock.dispatchFull(ctx.dev, &ctx.pipelines, &enc, q_rot_a, kvk_a, kvv_a, null, .{ 0, 0, 0 }, null, sdpa_a, scale, true, -1, true, 64, 32, 4, 2, .mlx_abi);
     enc.memoryBarrierBuffers();
 
     // Path B (tiled 32)
@@ -1171,7 +1171,7 @@ fn runFullAttnPrepSdpaCheck(ctx: *qs.Context, m_tot: i32) !void {
         var v_act = kvv_b;
         v_act.shape[2] = row + bm;
         const out_sl = try viewAt(sdpa_b_tile, 0, &.{ 1, 16, bm, 256 }, .bfloat16);
-        try qs.ops.sdpaMlxBf16(ctx.dev, &ctx.pipelines, &enc, .full_nax_stock, oq_sl, k_act, v_act, .{ null, null, null }, out_sl, scale, true, .mlx);
+        try qs.mlx_sdpa_stock.dispatchFull(ctx.dev, &ctx.pipelines, &enc, oq_sl, k_act, v_act, null, .{ 0, 0, 0 }, null, out_sl, scale, true, -1, true, 64, 32, 4, 2, .mlx_abi);
         enc.memoryBarrierBuffers();
         // Copy [1, 16, bm, 256] into [1, 16, m_tot, 256] at seq offset `row`
         for (0..16) |h_i| {
