@@ -577,7 +577,7 @@ pub const PleRowCache = struct {
 /// NOTE: Must live at a stable heap address (allocate with `allocator.create(PleDiskTable)`)
 /// because worker threads retain a pointer to `self`.
 pub const PleDiskTable = struct {
-    pub const MAX_WORKERS: usize = 16;
+    pub const MAX_WORKERS: usize = 3; // EXPERIMENT (#61), do not merge: 4 readers with the caller, was 17.
     /// Minimum total `(token * head)` rows before dispatching across worker threads.
     /// Single-token decode (`16` rows) stays parallel-capable when `>= 16` so cold NVMe reads
     /// overlap across queue depth; warm page-cache overhead is benchmarked directly on hardware.
