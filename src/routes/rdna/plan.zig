@@ -197,9 +197,19 @@ pub const TensorRole = enum {
     lm_head,
 };
 
+/// Which `einfo` grouped-MoE tile list a prefill MoE kernel walks (`#120`):
+/// - `tiles_16`: count at `einfo + 0x800`, 16-row tile descriptors at `einfo + 0x1000`
+/// - `tiles_32`: count at `einfo + 0x804`, 32-row tile descriptors at `einfo + 0x3000`
+pub const MoeTileList = enum(u8) {
+    none = 0,
+    tiles_16 = 16,
+    tiles_32 = 32,
+};
+
 pub const RoleKernelPair = struct {
     prefill: [:0]const u8,
     decode: [:0]const u8,
+    pf_moe_tile_list: MoeTileList = .none,
 };
 
 /// Authoritative fail-closed table mapping `(TensorRole, WeightFormat)` to the exact
@@ -248,14 +258,14 @@ pub fn resolveRoleKernel(role: TensorRole, fmt: WeightFormat) ?RoleKernelPair {
             else => null,
         },
         .moe_gu => switch (fmt) {
-            .iq4_xs => .{ .prefill = "pf_gemm_moe_gu_iq4xs_c512", .decode = "k_moe_gu_iq4xs_b8_sr_q8" },
-            .q4_k => .{ .prefill = "pf_gemm_moe_gu_q4k_c512", .decode = "k_moe_gu_q4k_b8_sr_q8" },
-            .q5_k => .{ .prefill = "pf_gemm_moe_gu_q5k_c512", .decode = "k_moe_gu_q5k_b8_sr_q8" },
+            .iq4_xs => .{ .prefill = "pf_gemm_moe_gu_iq4xs_c512", .decode = "k_moe_gu_iq4xs_b8_sr_q8", .pf_moe_tile_list = .tiles_32 },
+            .q4_k => .{ .prefill = "pf_gemm_moe_gu_q4k_c512", .decode = "k_moe_gu_q4k_b8_sr_q8", .pf_moe_tile_list = .tiles_32 },
+            .q5_k => .{ .prefill = "pf_gemm_moe_gu_q5k_c512", .decode = "k_moe_gu_q5k_b8_sr_q8", .pf_moe_tile_list = .tiles_16 },
             else => null,
         },
         .moe_dn => switch (fmt) {
-            .q5_k => .{ .prefill = "pf_gemm_moe_dn_q5k_c512", .decode = "k_moe_dn_q5k_b8_pipe" },
-            .q6_k => .{ .prefill = "pf_gemm_moe_dn_q6k_c512", .decode = "k_moe_dn_q6k_b8_pipe" },
+            .q5_k => .{ .prefill = "pf_gemm_moe_dn_q5k_c512", .decode = "k_moe_dn_q5k_b8_pipe", .pf_moe_tile_list = .tiles_16 },
+            .q6_k => .{ .prefill = "pf_gemm_moe_dn_q6k_c512", .decode = "k_moe_dn_q6k_b8_pipe", .pf_moe_tile_list = .tiles_16 },
             else => null,
         },
         .shexp_gu => switch (fmt) {
