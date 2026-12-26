@@ -142,7 +142,7 @@ const Handle = struct {
     }
 
     fn publishSnapshots(self: *Handle) void {
-        const ple_cache_b: u64 = if (self.gpu) |*g| g.pleCacheBytes() else 0;
+        const ple_host_b: u64 = if (self.gpu) |*g| g.pleHostBytes() else 0;
         const per_slot: u64 = if (self.rdna_gpu) |*r|
             r.mem_plan.per_slot_total_bytes
         else
@@ -157,8 +157,8 @@ const Handle = struct {
         for (self.engine.slots) |sl| {
             if (sl.in_use) active_slots += 1;
         }
-        const active = w_bytes +| ple_cache_b +| (per_slot * active_slots);
-        const cap = w_bytes +| ple_cache_b +| (per_slot * @as(u64, self.engine.slots.len));
+        const active = w_bytes +| ple_host_b +| (per_slot * active_slots);
+        const cap = w_bytes +| ple_host_b +| (per_slot * @as(u64, self.engine.slots.len));
         self.mem_snap.publish(active, cap - active, cap);
 
         const total_calls: u64 = self.engine.telemetry.total();
@@ -336,7 +336,7 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
         // The caller compares the bytes with its budget, so the budget only steers `ple_mode` auto
         // here, as in `open`; it does not refuse the plan.
         const auto_limit: ple_storage.MemoryLimit = .of(o.memory_budget, device_limit);
-        var plan =metal_exec.MetalExecutor.planOpenWithOptions(
+        var plan = metal_exec.MetalExecutor.planOpenWithOptions(
             alloc,
             model_dir,
             cfg,
@@ -511,7 +511,7 @@ pub fn allocatedGpuArenaBytesForTest(model: *anyopaque) ?u64 {
     return g.allocatedGpuArenaBytes();
 }
 
-/// Test-only helper returning total load-time bytes (GPU arenas + fixed host `PleRowCache`),
+/// Test-only helper returning total load-time bytes (GPU arenas and `pleHostBytes`),
 /// matching `cLoadBytes` byte-for-byte.
 pub fn allocatedLoadBytesForTest(model: *anyopaque) ?u64 {
     const h: *Handle = @ptrCast(@alignCast(model));
