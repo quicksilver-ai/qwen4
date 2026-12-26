@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The host tests that may share a process, in one program: the engine is then compiled once for all of them.
-//! A test file that opens a model (one open model per process, #140) or changes the environment stays a program
+//! A test file that claims the one-model slot of `engine_entry` (#140) or changes the environment stays a program
 //! of its own; see `host_test_files` in build.zig.
 
 comptime {

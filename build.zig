@@ -378,7 +378,7 @@ pub fn build(b: *std.Build) void {
     addHostTest(b, test_step, model_group_test, target_os);
 
     // The engine is compiled anew for every program here, so a test file gets its own only when it needs a
-    // fresh process: it opens a model (one open model per process, #140) or changes the environment.
+    // fresh process: it claims the one-model slot of `engine_entry` (#140) or changes the environment.
     // Every other host test file belongs in tests/host_tests.zig.
     const host_test_files = [_]struct { name: []const u8, path: []const u8 }{
         .{ .name = "qwen4-host-test", .path = "tests/host_tests.zig" },
