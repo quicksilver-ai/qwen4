@@ -1667,8 +1667,26 @@ test "qwen4 C-ABI qs_model_vtable_v3 live GPU E2E over real SafeTensors checkpoi
         try std.testing.expectEqual(snap_before.kv_pos, snap_after.kv_pos);
         try std.testing.expectEqual(snap_before.gdn_buf_idx, snap_after.gdn_buf_idx);
 
-        // 4. Rewind + real memory_stats + single-CB telemetry report_json
-        try std.testing.expect(vt.rewind_slot.?(handle, slot, 5).isOk());
+        // 4. Rewind contract (qwen4#14): slot is at seq_len == 5 (4 prefill + 1 decode).
+        //    Partial rewind (0 < 3 < 5) is refused fail-closed as `.unsupported` without mutating
+        //    seq_len/kv_pos/gdn_buf_idx; past-end rewind (6 > 5) is refused `.failed`; rewind to
+        //    current pos (5) is a no-op `.ok`; rewind to 0 performs a full reset.
+        try std.testing.expectEqual(@as(u32, 5), snap_before.seq_len);
+        const rw_partial = vt.rewind_slot.?(handle, slot, 3);
+        try std.testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, rw_partial.code);
+        const snap_post_refuse = qwen4.vtable.slotPositionSnapshotForTest(handle, @intCast(slot));
+        try std.testing.expectEqual(snap_before.seq_len, snap_post_refuse.seq_len);
+        try std.testing.expectEqual(snap_before.kv_pos, snap_post_refuse.kv_pos);
+        try std.testing.expectEqual(snap_before.gdn_buf_idx, snap_post_refuse.gdn_buf_idx);
+        try std.testing.expect(snap_post_refuse.usable);
+        const rw_past = vt.rewind_slot.?(handle, slot, 6);
+        try std.testing.expectEqual(qwen4.vtable.Verdict.Code.failed, rw_past.code);
+        try std.testing.expect(vt.rewind_slot.?(handle, slot, snap_before.seq_len).isOk());
+        try std.testing.expect(vt.rewind_slot.?(handle, slot, 0).isOk());
+        const snap_post_reset = qwen4.vtable.slotPositionSnapshotForTest(handle, @intCast(slot));
+        try std.testing.expectEqual(@as(u32, 0), snap_post_reset.seq_len);
+        try std.testing.expectEqual(@as(?u32, 0), snap_post_reset.kv_pos);
+        try std.testing.expect(snap_post_reset.usable);
         var mem: qwen4.vtable.Memory = .{};
         vt.memory_stats.?(handle, &mem);
         try std.testing.expect(mem.active > 0 and mem.peak >= mem.active);
@@ -4857,8 +4875,8 @@ test "qwen4 live GPU MTP + quickdraft E2E: read-only verify invariance, 0/1/2/3-
                 return try a.dupe(u8, p[0..t.nbytes()]);
             }
         }.dupe;
-        const live_gdn_st = if (sl0.gdn_buf_idx == 1) sl0.gdn_states_alt.?[0].raw else sl0.gdn_states[0].raw;
-        const live_gdn_cv = if (sl0.gdn_buf_idx == 1) sl0.gdn_conv_states_alt.?[0] else sl0.gdn_conv_states[0];
+        const live_gdn_st = if (sl0.gdnBufIdx(0) == 1) sl0.gdn_states_alt.?[0].raw else sl0.gdn_states[0].raw;
+        const live_gdn_cv = if (sl0.gdnBufIdx(0) == 1) sl0.gdn_conv_states_alt.?[0] else sl0.gdn_conv_states[0];
         const gdn_st_before = try snapBytes(alloc, live_gdn_st);
         defer alloc.free(gdn_st_before);
         const gdn_cv_before = try snapBytes(alloc, live_gdn_cv);
@@ -4890,8 +4908,8 @@ test "qwen4 live GPU MTP + quickdraft E2E: read-only verify invariance, 0/1/2/3-
         try std.testing.expectEqual(kv_pos_before, sl0.kv_pos);
         try std.testing.expectEqual(gdn_idx_before, sl0.gdn_buf_idx);
         try std.testing.expectEqual(mtp_off_before, sl0.mtp.?.head_seq_offset);
-        const live_gdn_st_after = if (sl0.gdn_buf_idx == 1) sl0.gdn_states_alt.?[0].raw else sl0.gdn_states[0].raw;
-        const live_gdn_cv_after = if (sl0.gdn_buf_idx == 1) sl0.gdn_conv_states_alt.?[0] else sl0.gdn_conv_states[0];
+        const live_gdn_st_after = if (sl0.gdnBufIdx(0) == 1) sl0.gdn_states_alt.?[0].raw else sl0.gdn_states[0].raw;
+        const live_gdn_cv_after = if (sl0.gdnBufIdx(0) == 1) sl0.gdn_conv_states_alt.?[0] else sl0.gdn_conv_states[0];
         try std.testing.expectEqualSlices(u8, gdn_st_before, live_gdn_st_after.hostPtr().?[0..live_gdn_st_after.nbytes()]);
         try std.testing.expectEqualSlices(u8, gdn_cv_before, live_gdn_cv_after.hostPtr().?[0..live_gdn_cv_after.nbytes()]);
         try std.testing.expectEqualSlices(u8, kvk_before, sl0.kv_k_caches[0].hostPtr().?[0..sl0.kv_k_caches[0].nbytes()]);
@@ -5398,7 +5416,18 @@ test "qwen4 35B-geometry MTP repeatability + dense/sparse verify parity (Bug #3/
     const gdn_ks = try w_arena.allocTensor(&.{1}, .bfloat16);
     Helpers.fillBf16Const(gdn_qs, 1.0 / 128.0);
     Helpers.fillBf16Const(gdn_ks, 1.0 / @sqrt(128.0));
-    const ple_tbl = try w_arena.allocTensor(&.{ 256, 512 }, .uint64);
+    var ple_nh = try qwen4.ple_hash.NgramHash.init(
+        cfg.vocab_size,
+        cfg.ple.ngram_size,
+        cfg.ple.heads_per_ngram,
+        cfg.ple.ngram_vocab_size_base,
+        cfg.ple.divisible_by,
+        cfg.ple.seed,
+        0,
+        cfg.ngram_eos,
+    );
+    const ple_pages: i32 = @intCast(@max((@as(usize, @intCast(ple_nh.total_rows)) * 256 + 4095) / 4096, 256));
+    const ple_tbl = try w_arena.allocTensor(&.{ ple_pages, 512 }, .uint64);
     fillBf16(std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(ple_tbl.hostSlice(u64).?)), 0xE010, 0.05);
 
     var weights: qwen4.model_weights.LoadedQwen4Weights = .{
@@ -5416,17 +5445,6 @@ test "qwen4 35B-geometry MTP repeatability + dense/sparse verify parity (Bug #3/
         .ple_format = .bf16,
         .ple_row_bytes = 256,
     };
-
-    var ple_nh = try qwen4.ple_hash.NgramHash.init(
-        cfg.vocab_size,
-        cfg.ple.ngram_size,
-        cfg.ple.heads_per_ngram,
-        cfg.ple.ngram_vocab_size_base,
-        cfg.ple.divisible_by,
-        cfg.ple.seed,
-        0,
-        cfg.ngram_eos,
-    );
 
     const fast_caps = qwen4.routes.forward_dataflow.FastWeightCaps.fromWeights(&weights, true);
     const scratch_bytes = qwen4.routes.forward_dataflow.computeExecutorScratchBytesWithCaps(
@@ -5500,7 +5518,7 @@ test "qwen4 35B-geometry MTP repeatability + dense/sparse verify parity (Bug #3/
         .gdn_conv_states = gdn_cv,
         .gdn_states_alt = gdn_st_alt,
         .gdn_conv_states_alt = gdn_cv_alt,
-        .gdn_buf_idx = 0,
+        .gdn_buf_idx = @splat(0),
         .kv_k_caches = kvk,
         .kv_v_caches = kvv,
         .qsa_k_pools = qkp,
@@ -7886,7 +7904,7 @@ test "qwen4 branching-tree verify + 4-subsystem path-gather commit matches seque
         .num_experts_per_tok = 8,
         .moe_intermediate_size = 512,
         .shared_expert_intermediate_size = 512,
-        .gdn_state_f32 = false,
+        .gdn_state_f32 = qwen4.config.gdnStateF32ForTrunk(.hint8),
         .qsa = .{
             .n_heads = 4,
             .head_dim = 128,
@@ -8269,6 +8287,7 @@ test "qwen4 branching-tree verify + 4-subsystem path-gather commit matches seque
             .gv = gv,
             .stream_in = stream_in,
             .out = out_gpu,
+            .src_rows = state_len + w_nodes,
             .w_nodes = w_nodes,
             .ch = ch,
             .k_size = k_size,
@@ -8289,13 +8308,10 @@ test "qwen4 branching-tree verify + 4-subsystem path-gather commit matches seque
                 var acc: f32 = 0.0;
                 for (0..k_size) |k| {
                     const row_i: usize = @intCast(tap_s[r * k_size + k]);
-                    acc += qs.bf16ToF32(cat_s[row_i * ch + c]) * qs.bf16ToF32(cw_s[c * k_size + k]);
+                    acc = @mulAdd(f32, qs.bf16ToF32(cat_s[row_i * ch + c]), qs.bf16ToF32(cw_s[c * k_size + k]), acc);
                 }
                 const conv_bf: f32 = qs.bf16ToF32(qs.f32ToBf16(acc));
-                const sig: f32 = if (conv_bf >= 0.0)
-                    (1.0 / (1.0 + @exp(-conv_bf)))
-                else
-                    (@exp(conv_bf) / (1.0 + @exp(conv_bf)));
+                const sig: f32 = qs.bf16ToF32(qs.f32ToBf16(1.0 / (1.0 + @exp(-conv_bf))));
                 const conv_act: f32 = qs.bf16ToF32(qs.f32ToBf16(conv_bf * sig));
                 const flat = r * ch + c;
                 const addend: f32 = qs.bf16ToF32(qs.f32ToBf16(qs.bf16ToF32(gv_s[flat]) + conv_act));
@@ -8379,7 +8395,7 @@ test "qwen4 branching-tree verify + 4-subsystem path-gather commit matches seque
                 .gdn_conv_states = &self.gdn_cv,
                 .gdn_states_alt = &self.gdn_st_alt,
                 .gdn_conv_states_alt = &self.gdn_cv_alt,
-                .gdn_buf_idx = 0,
+                .gdn_buf_idx = @splat(0),
                 .kv_k_caches = &self.kvk,
                 .kv_v_caches = &self.kvv,
                 .qsa_k_pools = &self.qkp,
@@ -8489,9 +8505,9 @@ test "qwen4 branching-tree verify + 4-subsystem path-gather commit matches seque
         const ple_src_rows = [_]i32{ 4, 5, 6, 7, 8, 9 + @as(i32, path[0]), 9 + @as(i32, path[1]), 9 + @as(i32, path[2]), 9 + @as(i32, path[3]) };
         @memcpy(ple_rows_t.hostSlice(i32).?, &ple_src_rows);
 
-        const st_in = if (slot_tree.gdn_buf_idx == 1) slot_tree.gdn_states_alt.?[0].raw else slot_tree.gdn_states[0].raw;
-        const st_out = if (slot_tree.gdn_buf_idx == 0) slot_tree.gdn_states_alt.?[0].raw else slot_tree.gdn_states[0].raw;
-        const co_raw = if (slot_tree.gdn_buf_idx == 0) slot_tree.gdn_conv_states_alt.?[0] else slot_tree.gdn_conv_states[0];
+        const st_in = if (slot_tree.gdnBufIdx(0) == 1) slot_tree.gdn_states_alt.?[0].raw else slot_tree.gdn_states[0].raw;
+        const st_out = if (slot_tree.gdnBufIdx(0) == 0) slot_tree.gdn_states_alt.?[0].raw else slot_tree.gdn_states[0].raw;
+        const co_raw = if (slot_tree.gdnBufIdx(0) == 0) slot_tree.gdn_conv_states_alt.?[0] else slot_tree.gdn_conv_states[0];
         const vc = &slot_tree.verify_capture.?;
         var pk_v = try qs.Tensor.initContiguous(vc.gdn_pk[0].mtlBuf(), vc.gdn_pk[0].byteOffset(), vc.gdn_pk[0].hostPtr(), &.{ 8, 16, 128 }, .float32);
         pk_v.owner = vc.gdn_pk[0].owner;
@@ -8549,6 +8565,7 @@ test "qwen4 branching-tree verify + 4-subsystem path-gather commit matches seque
             .src = pcat_2d,
             .row_idx = ple_rows_t,
             .dst = pcs_2d,
+            .src_rows = 17,
             .n_rows = 9,
             .width = 8192,
         });
@@ -8564,7 +8581,7 @@ test "qwen4 branching-tree verify + 4-subsystem path-gather commit matches seque
             }
         }
 
-        slot_tree.gdn_buf_idx ^= 1;
+        slot_tree.gdn_buf_idx[0] ^= 1;
         slot_tree.kv_pos += 4;
         slot_tree.qsa_nb_cached[0] = slot_tree.kv_pos / 4;
         slot_tree.qsa_k_tail_lens[0] = slot_tree.kv_pos % 4;
@@ -12286,8 +12303,6 @@ test "qwen4 #18 step 5 GPU: verify early async CB flush is 0-ULP bit-exact and z
             tree.tokens[0..tree.len],
             null,
             &tree,
-            null,
-            null,
             sl,
             true,
             null,
@@ -12337,8 +12352,6 @@ test "qwen4 #18 step 5 GPU: verify early async CB flush is 0-ULP bit-exact and z
                 tree.tokens[0..tree.len],
                 null,
                 &tree,
-                null,
-                null,
                 sl,
                 true,
                 null,
@@ -12411,8 +12424,6 @@ test "qwen4 #18 step 5 GPU: verify early async CB flush is 0-ULP bit-exact and z
         lin_tree.tokens[0..lin_tree.len],
         null,
         &lin_tree,
-        null,
-        null,
         sl,
         true,
         null,
@@ -13506,4 +13517,267 @@ test "qwen4 #87 GPU E2E: Request.tool_gate forces opener at token 0 and after th
         c_tok0_spec.stats.drafted,
         c_th_spec.stats.drafted,
     });
+}
+
+test "qwen4 #127 GPU PLE gather > 32 GiB: host & device gathers read BF16 and Q4-G32 rows bit-exact on both sides of 32 GiB" {
+    var ctx = qwen4.gpu_device.openMetalContext(std.testing.allocator) catch return error.SkipZigTest;
+    defer ctx.deinit();
+
+    const GIB_32: u64 = 32 * 1024 * 1024 * 1024;
+    const HINT8_ROWS: u64 = 160_003_584; // real HINT8 128 x 1,250,028 rows
+    const HINT8_BYTES: u64 = HINT8_ROWS * 256; // 40,960,917,504 B = 38.15 GiB
+    const MIN_TEST_BYTES: u64 = GIB_32 + 16 * 1024 * 1024; // 32 GiB + 16 MiB
+
+    const max_buf = try ctx.dev.maxBufferBytes();
+    if (max_buf < MIN_TEST_BYTES) return error.SkipZigTest;
+    const table_bytes: u64 = if (max_buf >= HINT8_BYTES) HINT8_BYTES else MIN_TEST_BYTES;
+    const total_rows: u64 = table_bytes / 256;
+    const pages_i32 = try qwen4.metal_weights.pleWrapPagesForBytes(table_bytes);
+    try std.testing.expectEqual(@as(u64, @intCast(pages_i32)), try qwen4.routes.weights.validatePleTableWrap(table_bytes));
+    try std.testing.expect(table_bytes > GIB_32);
+
+    // Allocate the > 32 GiB PLE arena WITHOUT memset'ing the whole buffer: macOS demand-paged shared
+    // memory faults ONLY the handful of 16 KiB pages we write sentinel rows into (< 1 MiB physical RAM).
+    var ple_arena = ctx.createArena(@intCast(table_bytes)) catch |err| switch (err) {
+        error.OutOfMemory => return error.SkipZigTest,
+        else => return err,
+    };
+    defer ple_arena.deinit();
+    const ple_table = try ple_arena.allocTensor(&.{ pages_i32, 512 }, .uint64);
+    const table_u64 = ple_table.hostSlice(u64).?;
+    const table_raw = std.mem.sliceAsBytes(table_u64);
+    const table_u16: [*]u16 = @ptrCast(table_u64.ptr);
+    try std.testing.expectEqual(@as(usize, @intCast(table_bytes)), table_raw.len);
+
+    var small_arena = try ctx.createArena(4 * 1024 * 1024);
+    defer small_arena.deinit();
+
+    const DIM: u32 = 128;
+    const NGRAM_SZ: u32 = 3;
+    const HPN: u32 = 8;
+    const N_HEADS: u32 = 16;
+    const B: u32 = 2;
+    const W: u32 = 2;
+    const TOTAL_TOKS: u32 = B * W;
+    const EOS: u32 = 248044;
+
+    // 1. Real HINT8 NgramHash (when full 38.15 GiB fits) OR scaled 16-head NgramHash straddling 32 GiB:
+    //    heads 0..12 lie strictly < 32 GiB, head 13 straddles 32 GiB, heads 14..15 lie strictly > 32 GiB.
+    const nh = if (table_bytes >= HINT8_BYTES)
+        try qwen4.ple_hash.NgramHash.init(248320, NGRAM_SZ, HPN, 10_000_000, 512, 1234, 0, EOS)
+    else
+        try qwen4.ple_hash.NgramHash.init(248320, NGRAM_SZ, HPN, 8_390_000, 512, 1234, 0, EOS);
+    try std.testing.expect(nh.total_rows <= total_rows);
+    try qwen4.model_weights.requirePleHashInTable(&nh, ple_table.nbytes(), 256, null);
+
+    const toks_t = try small_arena.allocTensor(&.{ @as(i32, TOTAL_TOKS), @as(i32, NGRAM_SZ) }, .uint32);
+    const ids_t = try small_arena.allocTensor(&.{ @as(i32, B), @as(i32, W) }, .int32);
+    const prev_t = try small_arena.allocTensor(&.{ @as(i32, B), @as(i32, NGRAM_SZ - 1) }, .uint32);
+    const params_t = try small_arena.allocTensor(&.{81}, .int64);
+    const out_host_t = try small_arena.allocTensor(&.{ @as(i32, TOTAL_TOKS), @as(i32, N_HEADS), @as(i32, DIM) }, .bfloat16);
+    const out_dev_t = try small_arena.allocTensor(&.{ @as(i32, TOTAL_TOKS), @as(i32, N_HEADS), @as(i32, DIM) }, .bfloat16);
+
+    const ids_vals = [_]i32{ 101, 202, 303, 404 };
+    const prev_vals = [_]u32{ 11, 22, 33, EOS };
+    @memcpy(ids_t.hostSlice(i32).?, &ids_vals);
+    @memcpy(prev_t.hostSlice(u32).?, &prev_vals);
+
+    // Unpack host token windows matching PleDeviceIdsHashLoader exactly.
+    const toks_s = toks_t.hostSlice(u32).?;
+    for (0..B) |bi| {
+        for (0..W) |ti| {
+            const t_flat = bi * W + ti;
+            toks_s[t_flat * NGRAM_SZ + 0] = @intCast(ids_vals[t_flat]);
+            for (1..NGRAM_SZ) |pos| {
+                toks_s[t_flat * NGRAM_SZ + pos] = if (ti >= pos)
+                    @intCast(ids_vals[bi * W + ti - pos])
+                else
+                    prev_vals[bi * (NGRAM_SZ - 1) + (NGRAM_SZ - 1) + ti - pos];
+            }
+        }
+    }
+
+    const ps = params_t.hostSlice(i64).?;
+    @memset(ps, 0);
+    ps[0] = TOTAL_TOKS;
+    ps[1] = N_HEADS;
+    ps[2] = HPN;
+    ps[3] = NGRAM_SZ;
+    ps[4] = EOS;
+    ps[5] = DIM;
+    ps[6] = 256;
+    ps[7] = @intFromEnum(qwen4_model.dispatch.PleRowFormat.bf16);
+    for (0..NGRAM_SZ) |k| ps[8 + k] = nh.multipliers[k];
+    for (0..N_HEADS) |h| {
+        ps[16 + h] = nh.vocab[h];
+        ps[48 + h] = nh.offsets[h];
+    }
+    ps[80] = W;
+
+    // Write unique non-zero BF16 sentinel patterns ONLY to the exact 64 hashed rows (touching <= 64 pages).
+    var expected_rows: [TOTAL_TOKS * N_HEADS]i64 = undefined;
+    var below_32g: usize = 0;
+    var above_32g: usize = 0;
+    for (0..TOTAL_TOKS) |ti| {
+        nh.rowIdsFromWindow(toks_s[ti * NGRAM_SZ ..][0..NGRAM_SZ], expected_rows[ti * N_HEADS ..][0..N_HEADS]);
+        for (0..N_HEADS) |h| {
+            const row_id: u64 = @intCast(expected_rows[ti * N_HEADS + h]);
+            const byte_off: u64 = row_id * 256;
+            if (byte_off < GIB_32) below_32g += 1 else above_32g += 1;
+            const dst_row = table_u16[@intCast(row_id * DIM) ..][0..DIM];
+            for (0..DIM) |di| {
+                // Distinct finite non-zero BF16 bits keyed by (row_id, di).
+                const salt: u64 = (row_id *% 0x9E3779B97F4A7C15) ^ (@as(u64, di) *% 0xBF58476D1CE4E5B9);
+                const bits: u16 = 0x3C00 | @as(u16, @truncate(salt & 0x03FF));
+                dst_row[di] = bits;
+            }
+        }
+    }
+    try std.testing.expect(below_32g > 0 and above_32g > 0);
+
+    @memset(out_host_t.hostSlice(u16).?, 0xDEAD);
+    @memset(out_dev_t.hostSlice(u16).?, 0xBEEF);
+
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try qwen4_model.dispatch.encodePleGatherHost(ctx.dev, &ctx.pipelines, &enc, .{
+            .table = ple_table,
+            .toks = toks_t,
+            .params_i64 = params_t,
+            .out = out_host_t,
+        }, .{ .total_tokens = TOTAL_TOKS, .n_heads = N_HEADS, .dim = DIM, .ngram_sz = NGRAM_SZ, .format = .bf16 });
+        _ = try qwen4_model.dispatch.encodePleGatherDevice(ctx.dev, &ctx.pipelines, &enc, .{
+            .table = ple_table,
+            .ids_2d = ids_t,
+            .prev_hist = prev_t,
+            .params_i64 = params_t,
+            .out = out_dev_t,
+        }, .{ .total_tokens = TOTAL_TOKS, .n_heads = N_HEADS, .dim = DIM, .ngram_sz = NGRAM_SZ, .w_len = W, .format = .bf16 });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    const host_s = out_host_t.hostSlice(u16).?;
+    const dev_s = out_dev_t.hostSlice(u16).?;
+    for (0..TOTAL_TOKS) |ti| {
+        for (0..N_HEADS) |h| {
+            const row_id: u64 = @intCast(expected_rows[ti * N_HEADS + h]);
+            const exp_row = table_u16[@intCast(row_id * DIM) ..][0..DIM];
+            const out_off = (ti * N_HEADS + h) * DIM;
+            try std.testing.expectEqualSlices(u16, exp_row, host_s[out_off .. out_off + DIM]);
+            try std.testing.expectEqualSlices(u16, exp_row, dev_s[out_off .. out_off + DIM]);
+        }
+    }
+
+    // 2. Exact 32 GiB boundary probe: row right below 32 GiB (32 GiB - 256 B), right at 32 GiB, and the
+    //    very last row of the table (HINT8 row 160,003,583 at 38.15 GiB - 256 B) via BF16 host gather.
+    const row_lo: u64 = 1;
+    const row_pre32: u64 = (GIB_32 / 256) - 1; // byte offset 32 GiB - 256
+    const row_at32: u64 = GIB_32 / 256; // byte offset 32 GiB
+    const row_last: u64 = total_rows - 1; // byte offset 38.15 GiB - 256
+    const probe_rows = [_]u64{ row_lo, row_pre32, row_at32, row_last };
+
+    const p_toks = try small_arena.allocTensor(&.{ 1, 2 }, .uint32);
+    p_toks.hostSlice(u32).?[0] = 7;
+    p_toks.hostSlice(u32).?[1] = 13;
+    const p_params = try small_arena.allocTensor(&.{80}, .int64);
+    const pps = p_params.hostSlice(i64).?;
+    @memset(pps, 0);
+    pps[0] = 1; // total_tokens
+    pps[1] = 4; // n_heads
+    pps[2] = 4; // heads_per_ngram
+    pps[3] = 2; // ngram_sz
+    pps[4] = EOS;
+    pps[5] = DIM;
+    pps[6] = 256;
+    pps[7] = @intFromEnum(qwen4_model.dispatch.PleRowFormat.bf16);
+    pps[8] = 1;
+    pps[9] = 3;
+    for (probe_rows, 0..) |r_id, hi| {
+        pps[16 + hi] = 1; // vocab = 1 -> mod = 0 -> exact row_id = offset
+        pps[48 + hi] = @intCast(r_id);
+        const dst_row = table_u16[@intCast(r_id * DIM) ..][0..DIM];
+        for (0..DIM) |di| {
+            dst_row[di] = 0x3E00 | @as(u16, @intCast(((hi * 131 + di * 7 + 1) & 0x01FF)));
+        }
+    }
+    const p_out = try small_arena.allocTensor(&.{ 1, 4, @as(i32, DIM) }, .bfloat16);
+    @memset(p_out.hostSlice(u16).?, 0xDEAD);
+
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try qwen4_model.dispatch.encodePleGatherHost(ctx.dev, &ctx.pipelines, &enc, .{
+            .table = ple_table,
+            .toks = p_toks,
+            .params_i64 = p_params,
+            .out = p_out,
+        }, .{ .total_tokens = 1, .n_heads = 4, .dim = DIM, .ngram_sz = 2, .format = .bf16 });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    const pout_s = p_out.hostSlice(u16).?;
+    for (probe_rows, 0..) |r_id, hi| {
+        const exp_row = table_u16[@intCast(r_id * DIM) ..][0..DIM];
+        try std.testing.expectEqualSlices(u16, exp_row, pout_s[hi * DIM .. (hi + 1) * DIM]);
+    }
+
+    // 3. Also verify a quantized decoder (`q4_g32`, 80 B/row) reading a row strictly > 32 GiB.
+    const q4_row_hi: u64 = (GIB_32 / 80) + 1024; // byte offset > 32 GiB
+    try std.testing.expect((q4_row_hi + 1) * 80 <= table_bytes);
+    const q4_off: usize = @intCast(q4_row_hi * 80);
+    const q4_raw = table_raw[q4_off .. q4_off + 80];
+    for (0..64) |bi| q4_raw[bi] = @intCast((bi * 17 + 3) & 0xFF);
+    const sc_bits: [4]u16 = .{ qs.f32ToBf16(0.25), qs.f32ToBf16(0.5), qs.f32ToBf16(0.125), qs.f32ToBf16(0.75) };
+    const bi_bits: [4]u16 = .{ qs.f32ToBf16(-1.0), qs.f32ToBf16(0.25), qs.f32ToBf16(-0.5), qs.f32ToBf16(0.5) };
+    for (0..4) |g| {
+        std.mem.writeInt(u16, q4_raw[64 + g * 2 ..][0..2], sc_bits[g], .little);
+        std.mem.writeInt(u16, q4_raw[72 + g * 2 ..][0..2], bi_bits[g], .little);
+    }
+    pps[1] = 1;
+    pps[2] = 1;
+    pps[6] = 80;
+    pps[7] = @intFromEnum(qwen4_model.dispatch.PleRowFormat.q4_g32);
+    pps[16] = 1;
+    pps[48] = @intCast(q4_row_hi);
+    const q4_out = try small_arena.allocTensor(&.{ 1, 1, @as(i32, DIM) }, .bfloat16);
+    @memset(q4_out.hostSlice(u16).?, 0xDEAD);
+
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        _ = try qwen4_model.dispatch.encodePleGatherHost(ctx.dev, &ctx.pipelines, &enc, .{
+            .table = ple_table,
+            .toks = p_toks,
+            .params_i64 = p_params,
+            .out = q4_out,
+        }, .{ .total_tokens = 1, .n_heads = 1, .dim = DIM, .ngram_sz = 2, .format = .q4_g32 });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+
+    const q4_got = q4_out.hostSlice(u16).?;
+    for (0..DIM) |di| {
+        const g = di >> 5;
+        const cb_b = q4_raw[di >> 1];
+        const code: u32 = if ((di & 1) == 0) (cb_b & 0xF) else (cb_b >> 4);
+        const sc = qs.bf16ToF32(sc_bits[g]);
+        const bi = qs.bf16ToF32(bi_bits[g]);
+        const exp_bits = qs.f32ToBf16(@as(f32, @floatFromInt(code)) * sc + bi);
+        try std.testing.expectEqual(exp_bits, q4_got[di]);
+    }
+
+    std.debug.print(
+        "[qwen4 #127 GPU PLE > 32 GiB] PASS: table={d:.2} GiB ({d} pages), host+device 0-ULP (below_32g={d}, above_32g={d}, boundary 32GiB-256/32GiB/last={d}, q4_g32 row={d})\n",
+        .{
+            @as(f64, @floatFromInt(table_bytes)) / (1024.0 * 1024.0 * 1024.0),
+            pages_i32,
+            below_32g,
+            above_32g,
+            row_last,
+            q4_row_hi,
+        },
+    );
 }

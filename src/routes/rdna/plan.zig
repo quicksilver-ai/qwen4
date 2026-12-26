@@ -33,39 +33,71 @@ pub const SUPPORTED_Q_HEADS: u32 = 16;
 pub const SUPPORTED_KV_HEADS: u32 = 2;
 pub const SUPPORTED_HEAD_DIM: u32 = 256;
 pub const SUPPORTED_HC_COUNT: u32 = 4;
+pub const SUPPORTED_HC_LOWRANK: u32 = 256;
 pub const SUPPORTED_MOE_EXPERTS: u32 = 256;
 pub const SUPPORTED_MOE_TOPK: u32 = 8;
 pub const SUPPORTED_MOE_INTER: u32 = 512;
+pub const SUPPORTED_SHARED_INTER: u32 = 512;
+pub const SUPPORTED_ROTARY_DIMS: u32 = 64;
+pub const SUPPORTED_QSA_HEADS: u32 = 4;
+pub const SUPPORTED_QSA_HEAD_DIM: u32 = 128;
+pub const SUPPORTED_QSA_BUDGET: u32 = 2048;
+pub const SUPPORTED_QSA_COMPRESS_RATIO: u32 = 4;
 pub const SUPPORTED_PLE_CONV_KERNEL: u32 = 4;
+pub const SUPPORTED_RMS_EPS: f32 = 1.0e-6;
+/// Single-owner `einfo` scratch buffer size (64 KiB) shared by `rdna_executor` and `rdna_contracts`.
+pub const EINFO_BYTES: u64 = 65_536;
 
 fn alignUp(v: u64, a: u64) u64 {
     return (v + a - 1) & ~(a - 1);
 }
 
 /// Single-owner geometry predicate shared between `validateAndSummarize` and `gguf_weights`.
-/// Enforces the exact fixed dimensions expected by the compiled RDNA assembly and portable kernels
-/// (including `ple_conv_kernel == 4`, matching `qs_fusion_ple_conv_add_f32`'s 4-tap read).
+/// Enforces every fixed dimension baked into the compiled RDNA assembly and portable kernels
+/// (including `hc_lowrank == 256`, `shared_expert_intermediate_size == 512`, `rotaryDims == 64`,
+/// `qsa.{n_heads=4, head_dim=128, budget=2048, compress_ratio=4}`, `rms_norm_eps == 1e-6`, and
+/// `ple_conv_kernel == 4` matching `qs_fusion_ple_conv_add_f32`'s 4-tap read).
 pub fn isSupportedGeometry(cfg: config.Config) bool {
+    const qsa_ok = (cfg.qsa.n_heads == 0 and cfg.qsa.budget == 0) or
+        (cfg.qsa.n_heads == SUPPORTED_QSA_HEADS and
+            cfg.qsa.head_dim == SUPPORTED_QSA_HEAD_DIM and
+            cfg.qsa.budget == SUPPORTED_QSA_BUDGET and
+            cfg.qsa.compress_ratio == SUPPORTED_QSA_COMPRESS_RATIO);
     return cfg.num_hidden_layers > 0 and
         cfg.vocab_size > 0 and
         cfg.hidden_size == SUPPORTED_HIDDEN_SIZE and
         cfg.num_attention_heads == SUPPORTED_Q_HEADS and
         cfg.num_key_value_heads == SUPPORTED_KV_HEADS and
         cfg.head_dim == SUPPORTED_HEAD_DIM and
+        cfg.rotaryDims() == SUPPORTED_ROTARY_DIMS and
         cfg.hc_count == SUPPORTED_HC_COUNT and
+        cfg.hc_lowrank == SUPPORTED_HC_LOWRANK and
         cfg.isMoe() and
         cfg.num_experts == SUPPORTED_MOE_EXPERTS and
         cfg.num_experts_per_tok == SUPPORTED_MOE_TOPK and
         cfg.moe_intermediate_size == SUPPORTED_MOE_INTER and
+        cfg.shared_expert_intermediate_size == SUPPORTED_SHARED_INTER and
+        qsa_ok and
+        std.math.isFinite(cfg.rms_norm_eps) and
+        @abs(cfg.rms_norm_eps - SUPPORTED_RMS_EPS) <= 1.0e-9 and
+        std.math.isFinite(cfg.rope_theta) and
+        cfg.rope_theta > 0.0 and
         (!cfg.has_ple or cfg.ple_conv_kernel == SUPPORTED_PLE_CONV_KERNEL);
 }
 
 /// Single-owner per-slot GPU state breakdown shared between `estimateRdnaSlotBudget`
-/// (`validateAndSummarize`) and `RdnaExecutor` (`computeRdnaMemoryPlan`).
+/// (`validateAndSummarize`) and `RdnaExecutor` (`computeRdnaMemoryPlan` + `stateRegionRemaining`).
 pub const RdnaSlotLayout = struct {
     full_attn_layers: u32,
     gdn_layers: u32,
     ple_layers: u32,
+    /// Per-layer unit sizes (single owner for `stateRegionRemaining`, #142 review a).
+    one_kv_plane_bytes: u64,
+    one_qsa_ik_bytes: u64,
+    one_qsa_idx_bytes: u64,
+    one_gdn_state_bytes: u64,
+    one_conv_state_bytes: u64,
+    one_ple_state_bytes: u64,
     kv_bytes: u64,
     qsa_ik_bytes: u64,
     qsa_idx_bytes: u64,
@@ -104,15 +136,19 @@ pub fn computeRdnaSlotLayout(cfg: config.Config, context_window: u32) RdnaSlotLa
         if (cfg.isPleLayer(@intCast(l))) n_ple += 1;
     }
 
-    const per_slot_kv = alignUp(@as(u64, n_full) * 2 * ctx * kv_heads * head_dim * @sizeOf(f32), 4096);
+    const one_kv_plane = ctx * kv_heads * head_dim * @sizeOf(f32);
+    const per_slot_kv = alignUp(@as(u64, n_full) * 2 * one_kv_plane, 4096);
     const n_blocks = (ctx + QSA_POOL_STRIDE - 1) / QSA_POOL_STRIDE;
-    const per_slot_qsa_ik = alignUp(@as(u64, n_full) * ctx * 128 * @sizeOf(f32), 4096);
-    const per_slot_qsa_idx = alignUp(@as(u64, n_full) * n_blocks * 128 * @sizeOf(u16), 4096);
+    const one_qsa_ik = ctx * 128 * @sizeOf(f32);
+    const per_slot_qsa_ik = alignUp(@as(u64, n_full) * one_qsa_ik, 4096);
+    const one_qsa_idx = n_blocks * 128 * @sizeOf(u16);
+    const per_slot_qsa_idx = alignUp(@as(u64, n_full) * one_qsa_idx, 4096);
     const one_gdn_state = @as(u64, GDN_V_HEADS) * GDN_HEAD_DIM * GDN_HEAD_DIM * @sizeOf(f32);
     const per_slot_gdn_state = alignUp(@as(u64, n_gdn) * one_gdn_state, 4096);
     const per_slot_gdn_ckpt = alignUp(@as(u64, n_gdn) * (1 + MAX_DECODE_BATCH) * one_gdn_state, 4096);
-    const per_slot_conv = alignUp(@as(u64, n_gdn) * GDN_CONV_HISTORY * GDN_CONV_CHANNELS * @sizeOf(f32), 4096);
-    const per_slot_conv_ckpt = alignUp(@as(u64, n_gdn) * (1 + MAX_DECODE_BATCH) * GDN_CONV_HISTORY * GDN_CONV_CHANNELS * @sizeOf(f32), 4096);
+    const one_conv_state = @as(u64, GDN_CONV_HISTORY) * GDN_CONV_CHANNELS * @sizeOf(f32);
+    const per_slot_conv = alignUp(@as(u64, n_gdn) * one_conv_state, 4096);
+    const per_slot_conv_ckpt = alignUp(@as(u64, n_gdn) * (1 + MAX_DECODE_BATCH) * one_conv_state, 4096);
     const one_ple_state = @as(u64, PLE_CONV_HISTORY) * (4 * hidden) * @sizeOf(f32);
     const per_slot_ple = alignUp(@as(u64, n_ple) * one_ple_state, 4096);
     const per_slot_ple_ckpt = alignUp(@as(u64, n_ple) * (1 + MAX_DECODE_BATCH) * one_ple_state, 4096);
@@ -127,6 +163,12 @@ pub fn computeRdnaSlotLayout(cfg: config.Config, context_window: u32) RdnaSlotLa
         .full_attn_layers = n_full,
         .gdn_layers = n_gdn,
         .ple_layers = n_ple,
+        .one_kv_plane_bytes = one_kv_plane,
+        .one_qsa_ik_bytes = one_qsa_ik,
+        .one_qsa_idx_bytes = one_qsa_idx,
+        .one_gdn_state_bytes = one_gdn_state,
+        .one_conv_state_bytes = one_conv_state,
+        .one_ple_state_bytes = one_ple_state,
         .kv_bytes = per_slot_kv,
         .qsa_ik_bytes = per_slot_qsa_ik,
         .qsa_idx_bytes = per_slot_qsa_idx,
@@ -202,10 +244,20 @@ pub const TensorRole = enum {
     lm_head,
 };
 
+/// Which `einfo` grouped-MoE tile list a prefill MoE kernel walks (`#120`):
+/// - `tiles_16`: count at `einfo + 0x800`, 16-row tile descriptors at `einfo + 0x1000`
+/// - `tiles_32`: count at `einfo + 0x804`, 32-row tile descriptors at `einfo + 0x3000`
+pub const MoeTileList = enum(u8) {
+    none = 0,
+    tiles_16 = 16,
+    tiles_32 = 32,
+};
+
 pub const RoleKernelPair = struct {
     prefill: [:0]const u8,
     decode: [:0]const u8,
     pf_grid_wg: u32 = 0,
+    pf_moe_tile_list: MoeTileList = .none,
 };
 
 /// Authoritative fail-closed table mapping `(TensorRole, WeightFormat)` to the exact
@@ -260,14 +312,14 @@ pub fn resolveRoleKernel(role: TensorRole, fmt: WeightFormat) ?RoleKernelPair {
             else => null,
         },
         .moe_gu => switch (fmt) {
-            .iq4_xs => .{ .prefill = "pf_gemm_moe_gu_iq4xs_c512", .decode = "k_moe_gu_iq4xs_b8_sr_q8" },
-            .q4_k => .{ .prefill = "pf_gemm_moe_gu_q4k_c512", .decode = "k_moe_gu_q4k_b8_sr_q8" },
-            .q5_k => .{ .prefill = "pf_gemm_moe_gu_q5k_c512", .decode = "k_moe_gu_q5k_b8_sr_q8" },
+            .iq4_xs => .{ .prefill = "pf_gemm_moe_gu_iq4xs_c512", .decode = "k_moe_gu_iq4xs_b8_sr_q8", .pf_moe_tile_list = .tiles_32 },
+            .q4_k => .{ .prefill = "pf_gemm_moe_gu_q4k_c512", .decode = "k_moe_gu_q4k_b8_sr_q8", .pf_moe_tile_list = .tiles_32 },
+            .q5_k => .{ .prefill = "pf_gemm_moe_gu_q5k_c512", .decode = "k_moe_gu_q5k_b8_sr_q8", .pf_moe_tile_list = .tiles_16 },
             else => null,
         },
         .moe_dn => switch (fmt) {
-            .q5_k => .{ .prefill = "pf_gemm_moe_dn_q5k_c512", .decode = "k_moe_dn_q5k_b8_pipe" },
-            .q6_k => .{ .prefill = "pf_gemm_moe_dn_q6k_c512", .decode = "k_moe_dn_q6k_b8_pipe" },
+            .q5_k => .{ .prefill = "pf_gemm_moe_dn_q5k_c512", .decode = "k_moe_dn_q5k_b8_pipe", .pf_moe_tile_list = .tiles_16 },
+            .q6_k => .{ .prefill = "pf_gemm_moe_dn_q6k_c512", .decode = "k_moe_dn_q6k_b8_pipe", .pf_moe_tile_list = .tiles_16 },
             else => null,
         },
         .shexp_gu => switch (fmt) {

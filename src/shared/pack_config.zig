@@ -1,0 +1,1669 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Single configuration owner (`loadPackConfig`) for `quicksilver-ai/qwen4` (#111).
+//!
+//! Every entrypoint (`open`, `load_bytes`, `context_for`, `probe`) calls `loadPackConfig`
+//! once per pack before any route or executor runs:
+//!   - Non-empty `model_dir` containing `*.gguf`: reads **GGUF KV metadata only**; `config.json`,
+//!     `generation_config.json`, and host `Open.config_json` are never read (one log line names
+//!     any present ignored sources).
+//!   - Non-empty `model_dir` without `*.gguf`: reads **disk `config.json` only** (+ optional
+//!     `generation_config.json`), ignoring non-empty host `Open.config_json` with one log line.
+//!   - Empty `model_dir`: parses host `Open.config_json`.
+//!
+//! Missing or non-exact GGUF keys follow the warn-and-continue policy:
+//!   - One explicit replacement table (`GGUF_REPLACEMENTS`) holds every fallback value and its
+//!     source (`llama_cpp_qwen4exp` architectural default or `tensor_shape` derivation).
+//!   - Each missing key emits one warning naming `(file, key, replacement, source)` and continues.
+//!   - A numeric key stored with another GGUF numeric type is converted if exact (with a warning),
+//!     otherwise treated as missing.
+//!   - Refusals occur ONLY when going on is impossible or would compute nonsense:
+//!       1. `general.architecture` missing or != `"qwen4exp"` (`UnsupportedModelType`)
+//!       2. `block_count` missing or out of range (`MissingRequiredMetadata` / `MetadataOutOfRange`)
+//!       3. `embedding_length` or `vocab_size` missing AND not derivable from tensors
+//!       4. PLE Engram hash arrays (`layer_multipliers`, `head_offsets`, `head_vocab_sizes`)
+//!          missing when `per_layer_token_embd.weight` is an Engram table
+//!       5. Two GGUF shards disagree on any non-`split.no` key (`ConflictingShardMetadata`)
+//!       6. A metadata value contradicts the tensor shapes (`ContradictsTensorShape`)
+//!       7. An index or bound would leave a table (`IndexOutOfBounds` / `MetadataOutOfRange`)
+
+const std = @import("std");
+const qf = @import("quickformats");
+const config = @import("../config.zig");
+const ple_hash = @import("ple_hash.zig");
+const gguf_weights = @import("gguf_weights.zig");
+const pack_fs = @import("pack_fs.zig");
+
+const Allocator = std.mem.Allocator;
+
+pub const SourceKind = enum {
+    gguf,
+    safetensors_disk_config,
+    host_config_json,
+};
+
+pub const ReplacementSource = enum {
+    llama_cpp_qwen4exp,
+    tensor_shape,
+
+    pub fn label(self: ReplacementSource) []const u8 {
+        return switch (self) {
+            .llama_cpp_qwen4exp => "llama.cpp qwen4exp default",
+            .tensor_shape => "derived from tensor shape",
+        };
+    }
+};
+
+pub const ReplacementEntry = struct {
+    key_suffix: []const u8,
+    source: ReplacementSource,
+    default_desc: []const u8,
+};
+
+/// Single-owner replacement table for every optional/derivable GGUF metadata key (#111).
+/// Zero silent defaults exist outside this table.
+pub const GGUF_REPLACEMENTS = struct {
+    pub const embedding_length: ReplacementEntry = .{ .key_suffix = "embedding_length", .source = .tensor_shape, .default_desc = "token_embd.weight dims[0]" };
+    pub const vocab_size: ReplacementEntry = .{ .key_suffix = "tokenizer.ggml.tokens", .source = .tensor_shape, .default_desc = "token_embd.weight dims[1]" };
+    pub const head_count: ReplacementEntry = .{ .key_suffix = "attention.head_count", .source = .llama_cpp_qwen4exp, .default_desc = "16" };
+    pub const head_count_kv: ReplacementEntry = .{ .key_suffix = "attention.head_count_kv", .source = .llama_cpp_qwen4exp, .default_desc = "2" };
+    pub const key_length: ReplacementEntry = .{ .key_suffix = "attention.key_length", .source = .llama_cpp_qwen4exp, .default_desc = "256" };
+    pub const context_length: ReplacementEntry = .{ .key_suffix = "context_length", .source = .llama_cpp_qwen4exp, .default_desc = "1048576" };
+    pub const rms_eps: ReplacementEntry = .{ .key_suffix = "attention.layer_norm_rms_epsilon", .source = .llama_cpp_qwen4exp, .default_desc = "1e-6" };
+    pub const rope_freq_base: ReplacementEntry = .{ .key_suffix = "rope.freq_base", .source = .llama_cpp_qwen4exp, .default_desc = "1e7" };
+    pub const rope_dim_count: ReplacementEntry = .{ .key_suffix = "rope.dimension_count", .source = .llama_cpp_qwen4exp, .default_desc = "64" };
+    pub const full_attention_interval: ReplacementEntry = .{ .key_suffix = "full_attention_interval", .source = .llama_cpp_qwen4exp, .default_desc = "4" };
+    pub const recurrent_layers: ReplacementEntry = .{ .key_suffix = "attention.recurrent_layers", .source = .tensor_shape, .default_desc = "per-layer attn_q vs attn_qkv_gate or full_attention_interval" };
+    pub const nextn_predict_layers: ReplacementEntry = .{ .key_suffix = "nextn_predict_layers", .source = .tensor_shape, .default_desc = "0 (no MTP tensors)" };
+    pub const hc_count: ReplacementEntry = .{ .key_suffix = "hyper_connection.count", .source = .llama_cpp_qwen4exp, .default_desc = "4" };
+    pub const hc_low_rank: ReplacementEntry = .{ .key_suffix = "hyper_connection.low_rank", .source = .llama_cpp_qwen4exp, .default_desc = "256" };
+    pub const expert_count: ReplacementEntry = .{ .key_suffix = "expert_count", .source = .llama_cpp_qwen4exp, .default_desc = "256" };
+    pub const expert_used_count: ReplacementEntry = .{ .key_suffix = "expert_used_count", .source = .llama_cpp_qwen4exp, .default_desc = "8" };
+    pub const expert_ffn_len: ReplacementEntry = .{ .key_suffix = "expert_feed_forward_length", .source = .llama_cpp_qwen4exp, .default_desc = "512" };
+    pub const shared_ffn_len: ReplacementEntry = .{ .key_suffix = "expert_shared_feed_forward_length", .source = .llama_cpp_qwen4exp, .default_desc = "512" };
+    pub const indexer_head_count: ReplacementEntry = .{ .key_suffix = "attention.indexer.head_count", .source = .llama_cpp_qwen4exp, .default_desc = "4" };
+    pub const indexer_key_len: ReplacementEntry = .{ .key_suffix = "attention.indexer.key_length", .source = .llama_cpp_qwen4exp, .default_desc = "128" };
+    pub const indexer_top_k: ReplacementEntry = .{ .key_suffix = "attention.indexer.top_k", .source = .llama_cpp_qwen4exp, .default_desc = "2048" };
+    pub const compress_ratios: ReplacementEntry = .{ .key_suffix = "attention.compress_ratios", .source = .llama_cpp_qwen4exp, .default_desc = "4" };
+    pub const ple_layers: ReplacementEntry = .{ .key_suffix = "ple.layers", .source = .tensor_shape, .default_desc = "[1]" };
+    pub const ple_conv_kernel: ReplacementEntry = .{ .key_suffix = "ple.conv_kernel", .source = .llama_cpp_qwen4exp, .default_desc = "4" };
+    pub const ple_ngram_size: ReplacementEntry = .{ .key_suffix = "ple.ngram_size", .source = .llama_cpp_qwen4exp, .default_desc = "3" };
+    pub const ple_heads_per_ngram: ReplacementEntry = .{ .key_suffix = "ple.heads_per_ngram", .source = .llama_cpp_qwen4exp, .default_desc = "8" };
+    pub const ple_head_dim: ReplacementEntry = .{ .key_suffix = "embedding_length_per_layer_input", .source = .llama_cpp_qwen4exp, .default_desc = "128" };
+    pub const ple_eos_token_id: ReplacementEntry = .{ .key_suffix = "ple.eos_token_id", .source = .llama_cpp_qwen4exp, .default_desc = "248044" };
+    pub const tok_eos_token_id: ReplacementEntry = .{ .key_suffix = "tokenizer.ggml.eos_token_id", .source = .llama_cpp_qwen4exp, .default_desc = "248046" };
+
+    // Concrete architectural default values (one owner).
+    pub const DEFAULT_HEAD_COUNT: u32 = 16;
+    pub const DEFAULT_HEAD_COUNT_KV: u32 = 2;
+    pub const DEFAULT_KEY_LENGTH: u32 = 256;
+    pub const DEFAULT_CONTEXT_LENGTH: u32 = 1_048_576;
+    pub const DEFAULT_RMS_EPS: f32 = 1.0e-6;
+    pub const DEFAULT_ROPE_FREQ_BASE: f32 = 10_000_000.0;
+    pub const DEFAULT_ROPE_DIM_COUNT: u32 = 64;
+    pub const DEFAULT_FULL_ATTN_INTERVAL: u32 = 4;
+    pub const DEFAULT_HC_COUNT: u32 = 4;
+    pub const DEFAULT_HC_LOW_RANK: u32 = 256;
+    pub const DEFAULT_EXPERT_COUNT: u32 = 256;
+    pub const DEFAULT_EXPERT_USED_COUNT: u32 = 8;
+    pub const DEFAULT_EXPERT_FFN_LEN: u32 = 512;
+    pub const DEFAULT_SHARED_FFN_LEN: u32 = 512;
+    pub const DEFAULT_INDEXER_HEAD_COUNT: u32 = 4;
+    pub const DEFAULT_INDEXER_KEY_LEN: u32 = 128;
+    pub const DEFAULT_INDEXER_TOP_K: u32 = 2048;
+    pub const DEFAULT_COMPRESS_RATIO: u32 = 4;
+    pub const DEFAULT_PLE_LAYER: u32 = 1;
+    pub const DEFAULT_PLE_CONV_KERNEL: u32 = 4;
+    pub const DEFAULT_PLE_NGRAM_SIZE: u32 = 3;
+    pub const DEFAULT_PLE_HEADS_PER_NGRAM: u32 = 8;
+    pub const DEFAULT_PLE_HEAD_DIM: u32 = 128;
+    pub const DEFAULT_PLE_EOS_TOKEN_ID: u32 = 248_044;
+    pub const DEFAULT_TOK_EOS_TOKEN_ID: u32 = 248_046;
+};
+
+/// `llama.cpp@3a4d30417d94` `src/llama-vocab.cpp:3280-3306` `special_eog_ids` literal set.
+/// Used for tokenizer-derived stop IDs on GGUF packs (never reads `ple.eos_token_id`).
+pub const SPECIAL_EOG_LITERALS = [_][]const u8{
+    "<|eot_id|>",
+    "<|eot|>",
+    "<|im_end|>",
+    "<|end|>",
+    "<|return|>",
+    "<|call|>",
+    "<|flush|>",
+    "<|calls|>",
+    "<end_of_turn>",
+    "<|endoftext|>",
+    "</s>",
+    "<|eom_id|>",
+    "<EOT>",
+    "_<EOT>",
+    "[EOT]",
+    "[EOS]",
+    "<|end_of_text|>",
+    "<end_of_utterance>",
+    "<eos>",
+    "<turn|>",
+    "<|tool_response>",
+    "<｜end▁of▁sentence｜>",
+    "[e~[",
+    "<|ifm|im_end|>",
+};
+
+pub fn isSpecialEogLiteral(tok: []const u8) bool {
+    for (SPECIAL_EOG_LITERALS) |lit| {
+        if (std.mem.eql(u8, tok, lit)) return true;
+    }
+    return false;
+}
+
+pub const LoadError = config.ParseError || error{
+    ConfigFileNotFound,
+    WeightsUnreadable,
+    NoGgufFound,
+    ShardReadFailed,
+    BadMagic,
+    UnsupportedVersion,
+    TruncatedHeader,
+    ConflictingShardMetadata,
+    MissingRequiredMetadata,
+    ContradictsTensorShape,
+    IndexOutOfBounds,
+    MetadataOutOfRange,
+};
+
+/// Diagnostic record filled by `loadPackConfig`: exact refusal message (if refused),
+/// ignored-source log line (if competing sources were ignored), and every per-key warning
+/// emitted under the warn-and-continue policy.
+pub const PackConfigDiag = struct {
+    refusal_buf: [512]u8 = @splat(0),
+    refusal_len: usize = 0,
+    ignored_buf: [256]u8 = @splat(0),
+    ignored_len: usize = 0,
+    warn_count: usize = 0,
+    warn_bufs: [48][256]u8 = undefined,
+    warn_lens: [48]usize = @splat(0),
+    emit_logs: bool = true,
+
+    pub fn refusal(self: *const PackConfigDiag) []const u8 {
+        return self.refusal_buf[0..self.refusal_len];
+    }
+
+    pub fn ignoredLine(self: *const PackConfigDiag) []const u8 {
+        return self.ignored_buf[0..self.ignored_len];
+    }
+
+    pub fn warningAt(self: *const PackConfigDiag, idx: usize) []const u8 {
+        if (idx >= self.warn_count or idx >= self.warn_bufs.len) return "";
+        return self.warn_bufs[idx][0..self.warn_lens[idx]];
+    }
+
+    pub fn setRefusalFmt(self: *PackConfigDiag, comptime fmt: []const u8, args: anytype) void {
+        const s = std.fmt.bufPrint(&self.refusal_buf, fmt, args) catch self.refusal_buf[0..0];
+        self.refusal_len = s.len;
+    }
+
+    pub fn setIgnoredFmt(self: *PackConfigDiag, comptime fmt: []const u8, args: anytype) void {
+        const s = std.fmt.bufPrint(&self.ignored_buf, fmt, args) catch self.ignored_buf[0..0];
+        self.ignored_len = s.len;
+        if (self.emit_logs and s.len > 0) std.log.info("{s}", .{s});
+    }
+
+    pub fn addWarningFmt(self: *PackConfigDiag, comptime fmt: []const u8, args: anytype) void {
+        const idx = self.warn_count;
+        self.warn_count += 1;
+        if (idx < self.warn_bufs.len) {
+            const s = std.fmt.bufPrint(&self.warn_bufs[idx], fmt, args) catch self.warn_bufs[idx][0..0];
+            self.warn_lens[idx] = s.len;
+            if (self.emit_logs and s.len > 0) std.log.warn("qwen4[pack_config]: {s}", .{s});
+        } else if (self.emit_logs) {
+            var tmp: [256]u8 = undefined;
+            const s = std.fmt.bufPrint(&tmp, fmt, args) catch return;
+            std.log.warn("qwen4[pack_config]: {s}", .{s});
+        }
+    }
+};
+
+pub const LoadedPackConfig = struct {
+    cfg: config.Config,
+    ple_ngram: ?ple_hash.NgramHash = null,
+    source: SourceKind,
+    /// Raw `config.json` bytes ONLY when `source == .safetensors_disk_config` or `.host_config_json`
+    /// (for `suppress.buildSuppressMaskFromModelDir`). Empty (`""`) for GGUF packs.
+    raw_config_json: []u8 = &.{},
+    owns_raw_config_json: bool = false,
+
+    pub fn deinit(self: *LoadedPackConfig, allocator: Allocator) void {
+        if (self.owns_raw_config_json and self.raw_config_json.len > 0) {
+            allocator.free(self.raw_config_json);
+            self.raw_config_json = &.{};
+            self.owns_raw_config_json = false;
+        }
+    }
+};
+
+fn readOptionalPackFile(allocator: Allocator, pack: *const pack_fs.ModelPack, name: []const u8, max_bytes: usize) LoadError!?[]u8 {
+    return pack.readOptional(allocator, name, max_bytes) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.ConfigReadFailed,
+    };
+}
+
+fn hasOptionalPackFile(pack: *const pack_fs.ModelPack, name: []const u8) bool {
+    var sh = pack.openShard(name) catch return false;
+    sh.close();
+    return true;
+}
+
+/// Single configuration owner called by `open`, `load_bytes`, `context_for`, and `probe` (#111).
+pub fn loadPackConfig(
+    allocator: Allocator,
+    model_dir: []const u8,
+    host_config_json: []const u8,
+    diag: *PackConfigDiag,
+) LoadError!LoadedPackConfig {
+    // Path 1: Empty `model_dir` -> synthetic host `Open.config_json` only.
+    if (model_dir.len == 0) {
+        const cfg = config.parseConfigJson(allocator, host_config_json) catch |err| {
+            diag.setRefusalFmt("host config_json parse failed: {s}", .{@errorName(err)});
+            return err;
+        };
+        const ple_ng = try buildSafetensorsPleNgram(cfg);
+        return .{
+            .cfg = cfg,
+            .ple_ngram = ple_ng,
+            .source = .host_config_json,
+            .raw_config_json = @constCast(host_config_json),
+            .owns_raw_config_json = false,
+        };
+    }
+
+    var pack = pack_fs.ModelPack.open(allocator, model_dir) catch |err| return switch (err) {
+        error.NotFound => {
+            diag.setRefusalFmt("model_dir not found: '{s}'", .{model_dir});
+            return error.ConfigFileNotFound;
+        },
+        error.OutOfMemory => error.OutOfMemory,
+        else => {
+            diag.setRefusalFmt("model_dir unreadable: '{s}' ({s})", .{ model_dir, @errorName(err) });
+            return error.ConfigReadFailed;
+        },
+    };
+    defer pack.deinit();
+
+    const gguf_names = pack.listBySuffix(allocator, ".gguf") catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => {
+            diag.setRefusalFmt("failed to list GGUF shards in '{s}'", .{model_dir});
+            return error.WeightsUnreadable;
+        },
+    };
+    defer pack_fs.freeNames(allocator, gguf_names);
+
+    // Path 2: Non-empty `model_dir` containing `*.gguf` -> GGUF KV metadata ONLY.
+    if (gguf_names.len > 0) {
+        const has_cfg_json = hasOptionalPackFile(&pack, "config.json");
+        const has_gen_json = hasOptionalPackFile(&pack, "generation_config.json");
+        const has_host_json = std.mem.trim(u8, host_config_json, " \t\r\n").len > 0;
+        if (has_cfg_json or has_gen_json or has_host_json) {
+            var parts_buf: [128]u8 = undefined;
+            var pos: usize = 0;
+            const appendPart = struct {
+                fn put(b: *[128]u8, p: *usize, s: []const u8) void {
+                    if (p.* > 0 and p.* + 2 <= b.len) {
+                        @memcpy(b[p.* .. p.* + 2], ", ");
+                        p.* += 2;
+                    }
+                    const n = @min(s.len, b.len - p.*);
+                    @memcpy(b[p.* .. p.* + n], s[0..n]);
+                    p.* += n;
+                }
+            }.put;
+            if (has_cfg_json) appendPart(&parts_buf, &pos, "config.json");
+            if (has_gen_json) appendPart(&parts_buf, &pos, "generation_config.json");
+            if (has_host_json) appendPart(&parts_buf, &pos, "host Open.config_json");
+            diag.setIgnoredFmt("qwen4[pack_config]: GGUF pack; ignored {s}", .{parts_buf[0..pos]});
+        }
+        return loadFromGgufPack(allocator, &pack, model_dir, gguf_names, diag);
+    }
+
+    // Path 3: Non-empty `model_dir` without `*.gguf` (Safetensors) -> disk `config.json` ONLY.
+    if (std.mem.trim(u8, host_config_json, " \t\r\n").len > 0) {
+        diag.setIgnoredFmt("qwen4[pack_config]: Safetensors pack; ignored host Open.config_json", .{});
+    }
+    const cfg_bytes = (try readOptionalPackFile(allocator, &pack, "config.json", 2 * 1024 * 1024)) orelse {
+        diag.setRefusalFmt("config.json not found in '{s}'", .{model_dir});
+        return error.ConfigFileNotFound;
+    };
+    errdefer allocator.free(cfg_bytes);
+
+    var cfg = config.parseConfigJson(allocator, cfg_bytes) catch |err| {
+        diag.setRefusalFmt("config.json parse failed: {s}", .{@errorName(err)});
+        return err;
+    };
+    if (try readOptionalPackFile(allocator, &pack, "generation_config.json", 256 * 1024)) |gen_bytes| {
+        defer allocator.free(gen_bytes);
+        config.mergeGenerationConfigJson(allocator, &cfg, gen_bytes) catch |err| {
+            diag.setRefusalFmt("generation_config.json parse failed: {s}", .{@errorName(err)});
+            return err;
+        };
+    }
+    const ple_ng = try buildSafetensorsPleNgram(cfg);
+    return .{
+        .cfg = cfg,
+        .ple_ngram = ple_ng,
+        .source = .safetensors_disk_config,
+        .raw_config_json = cfg_bytes,
+        .owns_raw_config_json = true,
+    };
+}
+
+fn buildSafetensorsPleNgram(cfg: config.Config) LoadError!?ple_hash.NgramHash {
+    if (!cfg.has_ple) return null;
+    return ple_hash.NgramHash.init(
+        cfg.vocab_size,
+        cfg.ple.ngram_size,
+        cfg.ple.heads_per_ngram,
+        cfg.ple.ngram_vocab_size_base,
+        cfg.ple.divisible_by,
+        cfg.ple.seed,
+        0,
+        cfg.ngram_eos,
+    ) catch return error.InvalidGeometry;
+}
+
+// ── Exact Numeric Type Conversion & Multi-Shard KV Merge ────────────────────
+
+const ShardKv = struct {
+    shard_name: []const u8,
+    kv_buf: []u8,
+    gf: qf.gguf.GgufFile,
+
+    fn deinit(self: *ShardKv, allocator: Allocator) void {
+        self.gf.deinit();
+        allocator.free(self.kv_buf);
+    }
+};
+
+fn metadataValuesEqual(a: qf.gguf.MetadataValue, b: qf.gguf.MetadataValue) bool {
+    if (@intFromEnum(a) != @intFromEnum(b)) return false;
+    return switch (a) {
+        .uint8 => |v| v == b.uint8,
+        .int8 => |v| v == b.int8,
+        .uint16 => |v| v == b.uint16,
+        .int16 => |v| v == b.int16,
+        .uint32 => |v| v == b.uint32,
+        .int32 => |v| v == b.int32,
+        .uint64 => |v| v == b.uint64,
+        .int64 => |v| v == b.int64,
+        .float32 => |v| @as(u32, @bitCast(v)) == @as(u32, @bitCast(b.float32)),
+        .float64 => |v| @as(u64, @bitCast(v)) == @as(u64, @bitCast(b.float64)),
+        .bool_ => |v| v == b.bool_,
+        .string => |v| std.mem.eql(u8, v, b.string),
+        .array => |v| v.elem_type == b.array.elem_type and v.len == b.array.len and std.mem.eql(u8, v.raw_bytes, b.array.raw_bytes),
+    };
+}
+
+fn readShardKv(allocator: Allocator, pack: *const pack_fs.ModelPack, name: []const u8, diag: *PackConfigDiag) LoadError!ShardKv {
+    var shard = pack.openShard(name) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => {
+            diag.setRefusalFmt("{s}: failed to open GGUF shard", .{name});
+            return error.ShardReadFailed;
+        },
+    };
+    defer shard.close();
+
+    var cap: usize = 256 * 1024;
+    const max_hdr: usize = 64 * 1024 * 1024;
+    while (cap <= max_hdr) : (cap *= 2) {
+        const read_len: usize = @intCast(@min(shard.size(), @as(u64, cap)));
+        const buf = try allocator.alloc(u8, read_len);
+        errdefer allocator.free(buf);
+        shard.readAt(0, buf) catch {
+            diag.setRefusalFmt("{s}: failed reading GGUF header", .{name});
+            return error.ShardReadFailed;
+        };
+        if (buf.len < qf.gguf.HEADER_BYTES) {
+            diag.setRefusalFmt("{s}: truncated GGUF header ({d} bytes)", .{ name, buf.len });
+            return error.TruncatedHeader;
+        }
+        // Zero tensor_count (bytes 8..16) so quickformats parses strictly the KV metadata section.
+        @memset(buf[8..16], 0);
+        const gf_res = qf.gguf.GgufFile.parseBufferWithOptions(allocator, buf, .{
+            .duplicate_keys = .last_wins,
+            .strict_bool = false,
+        });
+        if (gf_res) |gf| {
+            return .{ .shard_name = name, .kv_buf = buf, .gf = gf };
+        } else |err| switch (err) {
+            error.TruncatedFile, error.UnexpectedEof => {
+                allocator.free(buf);
+                if (read_len >= shard.size()) {
+                    diag.setRefusalFmt("{s}: truncated GGUF KV section", .{name});
+                    return error.TruncatedHeader;
+                }
+                continue;
+            },
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidMagic => {
+                diag.setRefusalFmt("{s}: invalid GGUF magic", .{name});
+                return error.BadMagic;
+            },
+            error.UnsupportedVersion => {
+                diag.setRefusalFmt("{s}: unsupported GGUF version", .{name});
+                return error.UnsupportedVersion;
+            },
+            else => {
+                diag.setRefusalFmt("{s}: malformed GGUF KV header ({s})", .{ name, @errorName(err) });
+                return error.TruncatedHeader;
+            },
+        }
+    }
+    diag.setRefusalFmt("{s}: GGUF KV header exceeds 64 MiB limit", .{name});
+    return error.TruncatedHeader;
+}
+
+const MergedKvEntry = struct {
+    shard_name: []const u8,
+    val: qf.gguf.MetadataValue,
+};
+
+fn exactCastInt(comptime T: type, mv: qf.gguf.MetadataValue) ?T {
+    return switch (mv) {
+        .uint8 => |v| std.math.cast(T, v),
+        .int8 => |v| std.math.cast(T, v),
+        .uint16 => |v| std.math.cast(T, v),
+        .int16 => |v| std.math.cast(T, v),
+        .uint32 => |v| std.math.cast(T, v),
+        .int32 => |v| std.math.cast(T, v),
+        .uint64 => |v| std.math.cast(T, v),
+        .int64 => |v| std.math.cast(T, v),
+        .float32 => |v| blk: {
+            if (!std.math.isFinite(v) or @trunc(v) != v or v < 0.0) break :blk null;
+            if (v > @as(f32, @floatFromInt(std.math.maxInt(u32)))) break :blk null;
+            const iv: u32 = @intFromFloat(v);
+            if (@as(f32, @floatFromInt(iv)) != v) break :blk null;
+            break :blk std.math.cast(T, iv);
+        },
+        .float64 => |v| blk: {
+            if (!std.math.isFinite(v) or @trunc(v) != v or v < 0.0) break :blk null;
+            if (v > @as(f64, @floatFromInt(std.math.maxInt(u64)))) break :blk null;
+            const iv: u64 = @intFromFloat(v);
+            if (@as(f64, @floatFromInt(iv)) != v) break :blk null;
+            break :blk std.math.cast(T, iv);
+        },
+        else => null,
+    };
+}
+
+fn exactCastF32(mv: qf.gguf.MetadataValue) ?f32 {
+    return switch (mv) {
+        .float32 => |v| v,
+        .float64 => |v| blk: {
+            if (!std.math.isFinite(v)) break :blk null;
+            const f: f32 = @floatCast(v);
+            if (!std.math.isFinite(f) or @as(f64, f) != v) break :blk null;
+            break :blk f;
+        },
+        .uint8 => |v| @floatFromInt(v),
+        .int8 => |v| @floatFromInt(v),
+        .uint16 => |v| @floatFromInt(v),
+        .int16 => |v| @floatFromInt(v),
+        .uint32 => |v| blk: {
+            const f: f32 = @floatFromInt(v);
+            if (@as(u32, @intFromFloat(f)) != v) break :blk null;
+            break :blk f;
+        },
+        .int32 => |v| blk: {
+            const f: f32 = @floatFromInt(v);
+            if (@as(i32, @intFromFloat(f)) != v) break :blk null;
+            break :blk f;
+        },
+        .uint64 => |v| blk: {
+            const f: f32 = @floatFromInt(v);
+            if (!std.math.isFinite(f) or f > @as(f32, @floatFromInt(std.math.maxInt(u64)))) break :blk null;
+            if (@as(u64, @intFromFloat(f)) != v) break :blk null;
+            break :blk f;
+        },
+        .int64 => |v| blk: {
+            const f: f32 = @floatFromInt(v);
+            if (!std.math.isFinite(f)) break :blk null;
+            const rt: i64 = @intFromFloat(f);
+            if (rt != v) break :blk null;
+            break :blk f;
+        },
+        else => null,
+    };
+}
+
+fn readU32Key(
+    merged: *const std.StringHashMapUnmanaged(MergedKvEntry),
+    key: []const u8,
+    diag: *PackConfigDiag,
+) ?u32 {
+    const ent = merged.get(key) orelse return null;
+    if (ent.val == .uint32) return ent.val.uint32;
+    if (exactCastInt(u32, ent.val)) |converted| {
+        diag.addWarningFmt("{s}: key '{s}' has type {s}, expected uint32; converted exact value {d}", .{
+            ent.shard_name, key, @tagName(ent.val), converted,
+        });
+        return converted;
+    }
+    diag.addWarningFmt("{s}: key '{s}' has incompatible type {s} (expected uint32); treating as missing", .{
+        ent.shard_name, key, @tagName(ent.val),
+    });
+    return null;
+}
+
+fn readF32Key(
+    merged: *const std.StringHashMapUnmanaged(MergedKvEntry),
+    key: []const u8,
+    diag: *PackConfigDiag,
+) ?f32 {
+    const ent = merged.get(key) orelse return null;
+    if (ent.val == .float32) return ent.val.float32;
+    if (exactCastF32(ent.val)) |converted| {
+        diag.addWarningFmt("{s}: key '{s}' has type {s}, expected float32; converted exact value {d}", .{
+            ent.shard_name, key, @tagName(ent.val), converted,
+        });
+        return converted;
+    }
+    diag.addWarningFmt("{s}: key '{s}' has non-exact/incompatible type {s} (expected float32); treating as missing", .{
+        ent.shard_name, key, @tagName(ent.val),
+    });
+    return null;
+}
+
+fn readArrayElemExactU64(arr: qf.gguf.ArrayInfo, idx: usize) ?u64 {
+    return switch (arr.elem_type) {
+        .uint64 => std.mem.readInt(u64, arr.raw_bytes[idx * 8 ..][0..8], .little),
+        .int64 => std.math.cast(u64, std.mem.readInt(i64, arr.raw_bytes[idx * 8 ..][0..8], .little)),
+        .uint32 => std.mem.readInt(u32, arr.raw_bytes[idx * 4 ..][0..4], .little),
+        .int32 => std.math.cast(u64, std.mem.readInt(i32, arr.raw_bytes[idx * 4 ..][0..4], .little)),
+        .uint16 => std.mem.readInt(u16, arr.raw_bytes[idx * 2 ..][0..2], .little),
+        .int16 => std.math.cast(u64, std.mem.readInt(i16, arr.raw_bytes[idx * 2 ..][0..2], .little)),
+        .uint8 => arr.raw_bytes[idx],
+        .int8 => std.math.cast(u64, @as(i8, @bitCast(arr.raw_bytes[idx]))),
+        else => null,
+    };
+}
+
+fn readArrayU64Fixed(
+    merged: *const std.StringHashMapUnmanaged(MergedKvEntry),
+    key: []const u8,
+    expected_elem: qf.gguf.GgufType,
+    out: []u64,
+    diag: *PackConfigDiag,
+) bool {
+    const ent = merged.get(key) orelse return false;
+    if (ent.val != .array) {
+        diag.addWarningFmt("{s}: key '{s}' has type {s} (expected array); treating as missing", .{
+            ent.shard_name, key, @tagName(ent.val),
+        });
+        return false;
+    }
+    const arr = ent.val.array;
+    if (arr.len != out.len) {
+        diag.addWarningFmt("{s}: key '{s}' array length {d} != expected {d}; treating as missing", .{
+            ent.shard_name, key, arr.len, out.len,
+        });
+        return false;
+    }
+    for (0..out.len) |i| {
+        out[i] = readArrayElemExactU64(arr, i) orelse {
+            diag.addWarningFmt("{s}: key '{s}' element[{d}] ({s}) is not an exact unsigned integer; treating as missing", .{
+                ent.shard_name, key, i, @tagName(arr.elem_type),
+            });
+            return false;
+        };
+    }
+    if (arr.elem_type != expected_elem) {
+        diag.addWarningFmt("{s}: key '{s}' has array<{s}>, expected array<{s}>; converted exact values", .{
+            ent.shard_name, key, @tagName(arr.elem_type), @tagName(expected_elem),
+        });
+    }
+    return true;
+}
+
+fn resolveU32WithWarn(
+    merged: *const std.StringHashMapUnmanaged(MergedKvEntry),
+    primary_shard: []const u8,
+    key: []const u8,
+    derived_val: ?u32,
+    fallback_val: u32,
+    entry: ReplacementEntry,
+    diag: *PackConfigDiag,
+) u32 {
+    if (readU32Key(merged, key, diag)) |v| return v;
+    if (derived_val) |dv| {
+        diag.addWarningFmt("{s}: missing GGUF key '{s}'; using {d} ({s})", .{
+            primary_shard, key, dv, ReplacementSource.tensor_shape.label(),
+        });
+        return dv;
+    }
+    diag.addWarningFmt("{s}: missing GGUF key '{s}'; using {d} ({s})", .{
+        primary_shard, key, fallback_val, entry.source.label(),
+    });
+    return fallback_val;
+}
+
+fn resolveF32WithWarn(
+    merged: *const std.StringHashMapUnmanaged(MergedKvEntry),
+    primary_shard: []const u8,
+    key: []const u8,
+    fallback_val: f32,
+    entry: ReplacementEntry,
+    diag: *PackConfigDiag,
+) f32 {
+    if (readF32Key(merged, key, diag)) |v| return v;
+    diag.addWarningFmt("{s}: missing GGUF key '{s}'; using {d} ({s})", .{
+        primary_shard, key, fallback_val, entry.source.label(),
+    });
+    return fallback_val;
+}
+
+fn loadFromGgufPack(
+    allocator: Allocator,
+    pack: *const pack_fs.ModelPack,
+    model_dir: []const u8,
+    gguf_names: []const []u8,
+    diag: *PackConfigDiag,
+) LoadError!LoadedPackConfig {
+    // 1. Parse KV headers across ALL shards and refuse any cross-shard conflict (F1).
+    var shards = try allocator.alloc(ShardKv, gguf_names.len);
+    var parsed_count: usize = 0;
+    defer {
+        for (0..parsed_count) |i| shards[i].deinit(allocator);
+        allocator.free(shards);
+    }
+    for (gguf_names, 0..) |name, i| {
+        shards[i] = try readShardKv(allocator, pack, name, diag);
+        parsed_count += 1;
+    }
+
+    var merged: std.StringHashMapUnmanaged(MergedKvEntry) = .empty;
+    defer merged.deinit(allocator);
+    for (shards) |*sh| {
+        var it = sh.gf.metadata.iterator();
+        while (it.next()) |kv| {
+            const k = kv.key_ptr.*;
+            const v = kv.value_ptr.*;
+            if (std.mem.eql(u8, k, "split.no")) continue;
+            if (merged.get(k)) |prev| {
+                if (!metadataValuesEqual(prev.val, v)) {
+                    diag.setRefusalFmt("conflicting GGUF metadata key '{s}' between '{s}' and '{s}'", .{
+                        k, prev.shard_name, sh.shard_name,
+                    });
+                    return error.ConflictingShardMetadata;
+                }
+            } else {
+                try merged.put(allocator, k, .{ .shard_name = sh.shard_name, .val = v });
+            }
+        }
+    }
+
+    const primary_shard = gguf_names[0];
+
+    // 2. Architecture check (refusal 1: cannot identify model).
+    const arch_ent = merged.get("general.architecture") orelse {
+        diag.setRefusalFmt("{s}: missing required GGUF key 'general.architecture' (cannot identify model architecture)", .{primary_shard});
+        return error.UnsupportedModelType;
+    };
+    if (arch_ent.val != .string or !std.mem.eql(u8, arch_ent.val.string, "qwen4exp")) {
+        const got = if (arch_ent.val == .string) arch_ent.val.string else @tagName(arch_ent.val);
+        diag.setRefusalFmt("{s}: unsupported GGUF general.architecture '{s}' (expected 'qwen4exp')", .{ arch_ent.shard_name, got });
+        return error.UnsupportedModelType;
+    }
+
+    // Index tensor shapes across all shards (reads headers only, zero weight payload I/O)
+    // so derivable keys follow tensor shapes and contradictions fail closed.
+    var idx = gguf_weights.indexGgufDir(allocator, model_dir) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.BadMagic => error.BadMagic,
+        error.UnsupportedVersion => error.UnsupportedVersion,
+        error.TruncatedHeader => error.TruncatedHeader,
+        error.NoGgufFound => error.NoGgufFound,
+        else => error.ShardReadFailed,
+    };
+    defer idx.deinit();
+
+    // 3. Layer count (`block_count`, refusal 2: non-derivable).
+    const block_count = readU32Key(&merged, "qwen4exp.block_count", diag) orelse {
+        diag.setRefusalFmt("{s}: missing required GGUF key 'qwen4exp.block_count' (layer count cannot be defaulted safely)", .{primary_shard});
+        return error.MissingRequiredMetadata;
+    };
+    if (block_count == 0 or block_count > 128) {
+        diag.setRefusalFmt("{s}: GGUF key 'qwen4exp.block_count'={d} out of supported range [1, 128]", .{ primary_shard, block_count });
+        return error.MetadataOutOfRange;
+    }
+
+    // 4. `nextn_predict_layers`: derive from MTP tensors if absent; refuse if >= block_count.
+    const derived_nextn: u32 = if (idx.has_mtp_tensors) 1 else 0;
+    const nextn = resolveU32WithWarn(
+        &merged,
+        primary_shard,
+        "qwen4exp.nextn_predict_layers",
+        if (idx.tensors.count() > 0) derived_nextn else null,
+        0,
+        GGUF_REPLACEMENTS.nextn_predict_layers,
+        diag,
+    );
+    if (nextn >= block_count) {
+        diag.setRefusalFmt("{s}: qwen4exp.nextn_predict_layers ({d}) >= block_count ({d})", .{ primary_shard, nextn, block_count });
+        return error.IndexOutOfBounds;
+    }
+    const trunk_layers: u32 = block_count - nextn;
+
+    // 5. `embedding_length` & `vocab_size`: derive from `token_embd.weight` / `output.weight`; refuse if neither exists or contradicts.
+    const emb_t = idx.get("token_embd.weight");
+    const out_t = idx.get("output.weight");
+    const derived_hidden: ?u32 = if (emb_t) |t| std.math.cast(u32, t.dims[0]) else if (out_t) |t| std.math.cast(u32, t.dims[0]) else null;
+    const hidden_size: u32 = if (readU32Key(&merged, "qwen4exp.embedding_length", diag)) |v| v else if (derived_hidden) |dh| blk: {
+        diag.addWarningFmt("{s}: missing GGUF key 'qwen4exp.embedding_length'; using {d} ({s})", .{
+            primary_shard, dh, GGUF_REPLACEMENTS.embedding_length.source.label(),
+        });
+        break :blk dh;
+    } else {
+        diag.setRefusalFmt("{s}: missing GGUF key 'qwen4exp.embedding_length' and no token_embd.weight tensor to derive it", .{primary_shard});
+        return error.MissingRequiredMetadata;
+    };
+    if (hidden_size == 0) {
+        diag.setRefusalFmt("{s}: qwen4exp.embedding_length must be > 0", .{primary_shard});
+        return error.MetadataOutOfRange;
+    }
+    if (emb_t) |t| {
+        if (t.n_dims == 2 and t.dims[0] != hidden_size) {
+            diag.setRefusalFmt("{s}: qwen4exp.embedding_length ({d}) contradicts token_embd.weight dims[0] ({d})", .{ primary_shard, hidden_size, t.dims[0] });
+            return error.ContradictsTensorShape;
+        }
+    }
+
+    const tok_arr_opt: ?qf.gguf.ArrayInfo = if (merged.get("tokenizer.ggml.tokens")) |te|
+        (if (te.val == .array and te.val.array.elem_type == .string and te.val.array.len > 0) te.val.array else null)
+    else
+        null;
+    const derived_vocab: ?u32 = if (emb_t) |t| std.math.cast(u32, t.dims[1]) else if (out_t) |t| std.math.cast(u32, t.dims[1]) else null;
+    const vocab_size: u32 = if (tok_arr_opt) |ta|
+        (std.math.cast(u32, ta.len) orelse {
+            diag.setRefusalFmt("{s}: tokenizer.ggml.tokens length {d} overflows u32", .{ primary_shard, ta.len });
+            return error.MetadataOutOfRange;
+        })
+    else if (derived_vocab) |dv| blk: {
+        diag.addWarningFmt("{s}: missing GGUF key 'tokenizer.ggml.tokens'; using vocab_size={d} ({s})", .{
+            primary_shard, dv, GGUF_REPLACEMENTS.vocab_size.source.label(),
+        });
+        break :blk dv;
+    } else {
+        diag.setRefusalFmt("{s}: missing GGUF key 'tokenizer.ggml.tokens' and no embedding tensor to derive vocab_size", .{primary_shard});
+        return error.MissingRequiredMetadata;
+    };
+    if (emb_t) |t| {
+        if (t.n_dims == 2 and t.dims[1] != vocab_size) {
+            diag.setRefusalFmt("{s}: vocab_size ({d}) contradicts token_embd.weight dims[1] ({d})", .{ primary_shard, vocab_size, t.dims[1] });
+            return error.ContradictsTensorShape;
+        }
+    }
+
+    // 6. Attention, RoPE, HC, MoE, and QSA parameters (all via single replacement table).
+    // Inspect first full-attention layer tensors for shape derivation & cross-checks.
+    var first_full_layer: ?u32 = null;
+    var tnb: [96]u8 = undefined;
+    for (0..trunk_layers) |l| {
+        const qn = std.fmt.bufPrint(&tnb, "blk.{d}.attn_q.weight", .{l}) catch continue;
+        if (idx.get(qn) != null) {
+            first_full_layer = @intCast(l);
+            break;
+        }
+    }
+    const sample_qnorm = if (first_full_layer) |fl| idx.get(std.fmt.bufPrint(&tnb, "blk.{d}.attn_q_norm.weight", .{fl}) catch "") else null;
+    const sample_k = if (first_full_layer) |fl| idx.get(std.fmt.bufPrint(&tnb, "blk.{d}.attn_k.weight", .{fl}) catch "") else null;
+    const sample_iqnorm = if (first_full_layer) |fl| idx.get(std.fmt.bufPrint(&tnb, "blk.{d}.indexer.q_norm.weight", .{fl}) catch "") else null;
+    const sample_iq = if (first_full_layer) |fl| idx.get(std.fmt.bufPrint(&tnb, "blk.{d}.indexer.q_proj.weight", .{fl}) catch "") else null;
+
+    const head_dim = resolveU32WithWarn(
+        &merged,
+        primary_shard,
+        "qwen4exp.attention.key_length",
+        if (sample_qnorm) |t| std.math.cast(u32, t.dims[0]) else null,
+        GGUF_REPLACEMENTS.DEFAULT_KEY_LENGTH,
+        GGUF_REPLACEMENTS.key_length,
+        diag,
+    );
+    if (head_dim == 0) {
+        diag.setRefusalFmt("{s}: qwen4exp.attention.key_length must be > 0", .{primary_shard});
+        return error.MetadataOutOfRange;
+    }
+    if (sample_qnorm) |t| {
+        if (t.dims[0] != head_dim) {
+            diag.setRefusalFmt("{s}: attention.key_length ({d}) contradicts attn_q_norm.weight dims[0] ({d})", .{ primary_shard, head_dim, t.dims[0] });
+            return error.ContradictsTensorShape;
+        }
+    }
+
+    const head_count = resolveU32WithWarn(
+        &merged,
+        primary_shard,
+        "qwen4exp.attention.head_count",
+        null,
+        GGUF_REPLACEMENTS.DEFAULT_HEAD_COUNT,
+        GGUF_REPLACEMENTS.head_count,
+        diag,
+    );
+    const derived_kv_heads: ?u32 = if (sample_k) |t| (if (t.dims[1] % head_dim == 0) std.math.cast(u32, t.dims[1] / head_dim) else null) else null;
+    const head_count_kv = resolveU32WithWarn(
+        &merged,
+        primary_shard,
+        "qwen4exp.attention.head_count_kv",
+        derived_kv_heads,
+        GGUF_REPLACEMENTS.DEFAULT_HEAD_COUNT_KV,
+        GGUF_REPLACEMENTS.head_count_kv,
+        diag,
+    );
+    const context_length = resolveU32WithWarn(
+        &merged,
+        primary_shard,
+        "qwen4exp.context_length",
+        null,
+        GGUF_REPLACEMENTS.DEFAULT_CONTEXT_LENGTH,
+        GGUF_REPLACEMENTS.context_length,
+        diag,
+    );
+    if (context_length == 0) {
+        diag.setRefusalFmt("{s}: qwen4exp.context_length must be > 0", .{primary_shard});
+        return error.MetadataOutOfRange;
+    }
+
+    const rms_eps = resolveF32WithWarn(
+        &merged,
+        primary_shard,
+        "qwen4exp.attention.layer_norm_rms_epsilon",
+        GGUF_REPLACEMENTS.DEFAULT_RMS_EPS,
+        GGUF_REPLACEMENTS.rms_eps,
+        diag,
+    );
+    if (!std.math.isFinite(rms_eps) or rms_eps <= 0.0) {
+        diag.setRefusalFmt("{s}: qwen4exp.attention.layer_norm_rms_epsilon ({d}) must be finite > 0", .{ primary_shard, rms_eps });
+        return error.MetadataOutOfRange;
+    }
+
+    const rope_theta = resolveF32WithWarn(
+        &merged,
+        primary_shard,
+        "qwen4exp.rope.freq_base",
+        GGUF_REPLACEMENTS.DEFAULT_ROPE_FREQ_BASE,
+        GGUF_REPLACEMENTS.rope_freq_base,
+        diag,
+    );
+    if (!std.math.isFinite(rope_theta) or rope_theta <= 0.0) {
+        diag.setRefusalFmt("{s}: qwen4exp.rope.freq_base ({d}) must be finite > 0", .{ primary_shard, rope_theta });
+        return error.MetadataOutOfRange;
+    }
+
+    const rope_dim = resolveU32WithWarn(
+        &merged,
+        primary_shard,
+        "qwen4exp.rope.dimension_count",
+        null,
+        GGUF_REPLACEMENTS.DEFAULT_ROPE_DIM_COUNT,
+        GGUF_REPLACEMENTS.rope_dim_count,
+        diag,
+    );
+    if (rope_dim == 0 or rope_dim > head_dim) {
+        diag.setRefusalFmt("{s}: qwen4exp.rope.dimension_count ({d}) outside [1, key_length={d}]", .{ primary_shard, rope_dim, head_dim });
+        return error.MetadataOutOfRange;
+    }
+
+    const full_attn_interval = resolveU32WithWarn(
+        &merged,
+        primary_shard,
+        "qwen4exp.full_attention_interval",
+        null,
+        GGUF_REPLACEMENTS.DEFAULT_FULL_ATTN_INTERVAL,
+        GGUF_REPLACEMENTS.full_attention_interval,
+        diag,
+    );
+    if (full_attn_interval == 0) {
+        diag.setRefusalFmt("{s}: qwen4exp.full_attention_interval must be > 0", .{primary_shard});
+        return error.MetadataOutOfRange;
+    }
+
+    // `attention.recurrent_layers`: bool array of length `block_count`, cross-checked vs tensors.
+    var layer_is_global: [128]bool = @splat(false);
+    var has_explicit_layer_types = false;
+    if (merged.get("qwen4exp.attention.recurrent_layers")) |rl_ent| {
+        if (rl_ent.val == .array and rl_ent.val.array.elem_type == .bool_ and rl_ent.val.array.len == block_count) {
+            has_explicit_layer_types = true;
+            for (0..trunk_layers) |l| {
+                layer_is_global[l] = rl_ent.val.array.raw_bytes[l] == 0;
+            }
+        } else {
+            diag.addWarningFmt("{s}: key 'qwen4exp.attention.recurrent_layers' has unexpected type/len; deriving from tensors/interval", .{rl_ent.shard_name});
+        }
+    } else {
+        diag.addWarningFmt("{s}: missing GGUF key 'qwen4exp.attention.recurrent_layers'; using {s}", .{
+            primary_shard, GGUF_REPLACEMENTS.recurrent_layers.default_desc,
+        });
+    }
+    if (!has_explicit_layer_types) {
+        for (0..trunk_layers) |l| {
+            const qn = std.fmt.bufPrint(&tnb, "blk.{d}.attn_q.weight", .{l}) catch "";
+            const gn = std.fmt.bufPrint(&tnb, "blk.{d}.attn_qkv_gate.weight", .{l}) catch "";
+            if (idx.get(qn) != null) {
+                layer_is_global[l] = true;
+            } else if (idx.get(gn) != null) {
+                layer_is_global[l] = false;
+            } else {
+                layer_is_global[l] = ((l + 1) % full_attn_interval) == 0;
+            }
+        }
+        has_explicit_layer_types = true;
+    } else {
+        // Cross-check explicit recurrent_layers against actual per-layer tensors.
+        for (0..trunk_layers) |l| {
+            const qn = std.fmt.bufPrint(&tnb, "blk.{d}.attn_q.weight", .{l}) catch "";
+            const gn = std.fmt.bufPrint(&tnb, "blk.{d}.attn_qkv_gate.weight", .{l}) catch "";
+            if (layer_is_global[l] and idx.get(gn) != null and idx.get(qn) == null) {
+                diag.setRefusalFmt("{s}: recurrent_layers[{d}]=false contradicts GDN tensor blk.{d}.attn_qkv_gate.weight", .{ primary_shard, l, l });
+                return error.ContradictsTensorShape;
+            }
+            if (!layer_is_global[l] and idx.get(qn) != null and idx.get(gn) == null) {
+                diag.setRefusalFmt("{s}: recurrent_layers[{d}]=true contradicts full-attn tensor blk.{d}.attn_q.weight", .{ primary_shard, l, l });
+                return error.ContradictsTensorShape;
+            }
+        }
+    }
+
+    const hc_norm_t = idx.get("output_hc_norm.weight");
+    const hc_dn_t = idx.get("output_hc_down.weight");
+    const derived_hc_count: ?u32 = if (hc_norm_t) |t| (if (t.dims[0] % hidden_size == 0) std.math.cast(u32, t.dims[0] / hidden_size) else null) else null;
+    const hc_count = resolveU32WithWarn(&merged, primary_shard, "qwen4exp.hyper_connection.count", derived_hc_count, GGUF_REPLACEMENTS.DEFAULT_HC_COUNT, GGUF_REPLACEMENTS.hc_count, diag);
+    const derived_hc_lr: ?u32 = if (hc_dn_t) |t| std.math.cast(u32, t.dims[1]) else null;
+    const hc_lowrank = resolveU32WithWarn(&merged, primary_shard, "qwen4exp.hyper_connection.low_rank", derived_hc_lr, GGUF_REPLACEMENTS.DEFAULT_HC_LOW_RANK, GGUF_REPLACEMENTS.hc_low_rank, diag);
+
+    const moe_gate_t = idx.get("blk.0.ffn_gate_exps.weight");
+    const shexp_t = idx.get("blk.0.ffn_gate_shexp.weight");
+    const expert_count = resolveU32WithWarn(
+        &merged,
+        primary_shard,
+        "qwen4exp.expert_count",
+        if (moe_gate_t) |t| (if (t.n_dims == 3) std.math.cast(u32, t.dims[2]) else null) else null,
+        GGUF_REPLACEMENTS.DEFAULT_EXPERT_COUNT,
+        GGUF_REPLACEMENTS.expert_count,
+        diag,
+    );
+    if (moe_gate_t) |t| {
+        if (t.n_dims == 3 and t.dims[2] != expert_count) {
+            diag.setRefusalFmt("{s}: qwen4exp.expert_count ({d}) contradicts blk.0.ffn_gate_exps.weight dims[2] ({d})", .{ primary_shard, expert_count, t.dims[2] });
+            return error.ContradictsTensorShape;
+        }
+    }
+    const expert_used_count = resolveU32WithWarn(&merged, primary_shard, "qwen4exp.expert_used_count", null, GGUF_REPLACEMENTS.DEFAULT_EXPERT_USED_COUNT, GGUF_REPLACEMENTS.expert_used_count, diag);
+    if (expert_used_count > expert_count) {
+        diag.setRefusalFmt("{s}: qwen4exp.expert_used_count ({d}) > expert_count ({d})", .{ primary_shard, expert_used_count, expert_count });
+        return error.IndexOutOfBounds;
+    }
+    const moe_inter = resolveU32WithWarn(
+        &merged,
+        primary_shard,
+        "qwen4exp.expert_feed_forward_length",
+        if (moe_gate_t) |t| (if (t.n_dims == 3) std.math.cast(u32, t.dims[1]) else null) else null,
+        GGUF_REPLACEMENTS.DEFAULT_EXPERT_FFN_LEN,
+        GGUF_REPLACEMENTS.expert_ffn_len,
+        diag,
+    );
+    if (moe_gate_t) |t| {
+        if (t.n_dims == 3 and t.dims[1] != moe_inter) {
+            diag.setRefusalFmt("{s}: qwen4exp.expert_feed_forward_length ({d}) contradicts blk.0.ffn_gate_exps.weight dims[1] ({d})", .{ primary_shard, moe_inter, t.dims[1] });
+            return error.ContradictsTensorShape;
+        }
+    }
+    const shared_inter = resolveU32WithWarn(
+        &merged,
+        primary_shard,
+        "qwen4exp.expert_shared_feed_forward_length",
+        if (shexp_t) |t| (if (t.n_dims == 2) std.math.cast(u32, t.dims[1]) else null) else null,
+        GGUF_REPLACEMENTS.DEFAULT_SHARED_FFN_LEN,
+        GGUF_REPLACEMENTS.shared_ffn_len,
+        diag,
+    );
+
+    // 7. QSA indexer fields.
+    const idx_key_len = resolveU32WithWarn(
+        &merged,
+        primary_shard,
+        "qwen4exp.attention.indexer.key_length",
+        if (sample_iqnorm) |t| std.math.cast(u32, t.dims[0]) else null,
+        GGUF_REPLACEMENTS.DEFAULT_INDEXER_KEY_LEN,
+        GGUF_REPLACEMENTS.indexer_key_len,
+        diag,
+    );
+    const derived_idx_heads: ?u32 = if (sample_iq) |t| (if (idx_key_len > 0 and t.dims[1] % idx_key_len == 0) std.math.cast(u32, t.dims[1] / idx_key_len) else null) else null;
+    const idx_heads = resolveU32WithWarn(&merged, primary_shard, "qwen4exp.attention.indexer.head_count", derived_idx_heads, GGUF_REPLACEMENTS.DEFAULT_INDEXER_HEAD_COUNT, GGUF_REPLACEMENTS.indexer_head_count, diag);
+    const idx_top_k = resolveU32WithWarn(&merged, primary_shard, "qwen4exp.attention.indexer.top_k", null, GGUF_REPLACEMENTS.DEFAULT_INDEXER_TOP_K, GGUF_REPLACEMENTS.indexer_top_k, diag);
+
+    var compress_ratio: u32 = GGUF_REPLACEMENTS.DEFAULT_COMPRESS_RATIO;
+    if (merged.get("qwen4exp.attention.compress_ratios")) |cr_ent| {
+        if (cr_ent.val == .array and cr_ent.val.array.len == block_count) {
+            var found_ratio: ?u32 = null;
+            for (0..trunk_layers) |l| {
+                if (!layer_is_global[l]) continue;
+                const rv = readArrayElemExactU64(cr_ent.val.array, l) orelse continue;
+                const r32 = std.math.cast(u32, rv) orelse continue;
+                if (r32 == 0) continue;
+                if (found_ratio) |prev| {
+                    if (prev != r32) {
+                        diag.setRefusalFmt("{s}: qwen4exp.attention.compress_ratios differs across full-attention layers ({d} vs {d})", .{ cr_ent.shard_name, prev, r32 });
+                        return error.MetadataOutOfRange;
+                    }
+                } else {
+                    found_ratio = r32;
+                }
+            }
+            if (found_ratio) |r| {
+                compress_ratio = r;
+            } else {
+                diag.addWarningFmt("{s}: qwen4exp.attention.compress_ratios has no positive full-attn entry; using {d} ({s})", .{
+                    cr_ent.shard_name, GGUF_REPLACEMENTS.DEFAULT_COMPRESS_RATIO, GGUF_REPLACEMENTS.compress_ratios.source.label(),
+                });
+            }
+        } else {
+            diag.addWarningFmt("{s}: key 'qwen4exp.attention.compress_ratios' has unexpected type/len; using {d} ({s})", .{
+                cr_ent.shard_name, GGUF_REPLACEMENTS.DEFAULT_COMPRESS_RATIO, GGUF_REPLACEMENTS.compress_ratios.source.label(),
+            });
+        }
+    } else {
+        diag.addWarningFmt("{s}: missing GGUF key 'qwen4exp.attention.compress_ratios'; using {d} ({s})", .{
+            primary_shard, GGUF_REPLACEMENTS.DEFAULT_COMPRESS_RATIO, GGUF_REPLACEMENTS.compress_ratios.source.label(),
+        });
+    }
+
+    // 8. PLE Engram metadata & single `ple_ngram` build.
+    const ple_table_t = idx.get("per_layer_token_embd.weight");
+    const has_ple_key = merged.get("qwen4exp.ple.layers") != null;
+    const has_ple = ple_table_t != null or has_ple_key;
+
+    var ple_layer_idx: ?u32 = null;
+    var ple_conv_kernel: u32 = GGUF_REPLACEMENTS.DEFAULT_PLE_CONV_KERNEL;
+    var ple_eos: u32 = GGUF_REPLACEMENTS.DEFAULT_PLE_EOS_TOKEN_ID;
+    var ple_ngram_size: u32 = GGUF_REPLACEMENTS.DEFAULT_PLE_NGRAM_SIZE;
+    var ple_heads_per_ngram: u32 = GGUF_REPLACEMENTS.DEFAULT_PLE_HEADS_PER_NGRAM;
+    var ple_ng: ?ple_hash.NgramHash = null;
+
+    if (has_ple) {
+        // Detect which layer actually holds `blk.{l}.ple_key.weight` (shape cross-check + derivation).
+        var tensor_ple_layer: ?u32 = null;
+        for (0..trunk_layers) |l| {
+            const pk = std.fmt.bufPrint(&tnb, "blk.{d}.ple_key.weight", .{l}) catch continue;
+            if (idx.get(pk) != null) {
+                tensor_ple_layer = @intCast(l);
+                break;
+            }
+        }
+
+        var tmp_ple_layer: [1]u64 = .{0};
+        if (readArrayU64Fixed(&merged, "qwen4exp.ple.layers", .int32, &tmp_ple_layer, diag)) {
+            const pl = std.math.cast(u32, tmp_ple_layer[0]) orelse {
+                diag.setRefusalFmt("{s}: qwen4exp.ple.layers[0]={d} overflows u32", .{ primary_shard, tmp_ple_layer[0] });
+                return error.IndexOutOfBounds;
+            };
+            if (pl >= trunk_layers) {
+                diag.setRefusalFmt("{s}: qwen4exp.ple.layers[0]={d} >= trunk_layers ({d})", .{ primary_shard, pl, trunk_layers });
+                return error.IndexOutOfBounds;
+            }
+            if (tensor_ple_layer) |tpl| {
+                if (tpl != pl) {
+                    diag.setRefusalFmt("{s}: qwen4exp.ple.layers[0]={d} contradicts blk.{d}.ple_key.weight", .{ primary_shard, pl, tpl });
+                    return error.ContradictsTensorShape;
+                }
+            }
+            ple_layer_idx = pl;
+        } else {
+            const chosen = tensor_ple_layer orelse GGUF_REPLACEMENTS.DEFAULT_PLE_LAYER;
+            if (chosen >= trunk_layers) {
+                diag.setRefusalFmt("{s}: derived PLE layer {d} >= trunk_layers ({d})", .{ primary_shard, chosen, trunk_layers });
+                return error.IndexOutOfBounds;
+            }
+            diag.addWarningFmt("{s}: missing GGUF key 'qwen4exp.ple.layers'; using [{d}] ({s})", .{
+                primary_shard,
+                chosen,
+                if (tensor_ple_layer != null) ReplacementSource.tensor_shape.label() else ReplacementSource.llama_cpp_qwen4exp.label(),
+            });
+            ple_layer_idx = chosen;
+        }
+
+        const sample_ple_conv = idx.get(std.fmt.bufPrint(&tnb, "blk.{d}.ple_conv1d.weight", .{ple_layer_idx.?}) catch "");
+        ple_conv_kernel = resolveU32WithWarn(
+            &merged,
+            primary_shard,
+            "qwen4exp.ple.conv_kernel",
+            if (sample_ple_conv) |t| std.math.cast(u32, t.dims[0]) else null,
+            GGUF_REPLACEMENTS.DEFAULT_PLE_CONV_KERNEL,
+            GGUF_REPLACEMENTS.ple_conv_kernel,
+            diag,
+        );
+        ple_ngram_size = resolveU32WithWarn(&merged, primary_shard, "qwen4exp.ple.ngram_size", null, GGUF_REPLACEMENTS.DEFAULT_PLE_NGRAM_SIZE, GGUF_REPLACEMENTS.ple_ngram_size, diag);
+        ple_heads_per_ngram = resolveU32WithWarn(&merged, primary_shard, "qwen4exp.ple.heads_per_ngram", null, GGUF_REPLACEMENTS.DEFAULT_PLE_HEADS_PER_NGRAM, GGUF_REPLACEMENTS.ple_heads_per_ngram, diag);
+        ple_eos = resolveU32WithWarn(&merged, primary_shard, "qwen4exp.ple.eos_token_id", null, GGUF_REPLACEMENTS.DEFAULT_PLE_EOS_TOKEN_ID, GGUF_REPLACEMENTS.ple_eos_token_id, diag);
+        const ple_head_dim = resolveU32WithWarn(
+            &merged,
+            primary_shard,
+            "qwen4exp.embedding_length_per_layer_input",
+            if (ple_table_t) |t| std.math.cast(u32, t.dims[0]) else null,
+            GGUF_REPLACEMENTS.DEFAULT_PLE_HEAD_DIM,
+            GGUF_REPLACEMENTS.ple_head_dim,
+            diag,
+        );
+        if (ple_table_t) |t| {
+            if (t.n_dims != 2 or t.dims[0] != ple_head_dim or @as(u64, ple_head_dim) * 16 != hidden_size) {
+                diag.setRefusalFmt("{s}: per_layer_token_embd.weight dims=[{d},{d}] contradicts Engram head_dim={d}, hidden={d}", .{
+                    primary_shard, t.dims[0], t.dims[1], ple_head_dim, hidden_size,
+                });
+                return error.ContradictsTensorShape;
+            }
+        }
+
+        // Engram hash tables cannot be guessed — refuse naming the missing key and why.
+        var mults: [3]u64 = undefined;
+        var offsets: [16]u64 = undefined;
+        var vocabs: [16]u64 = undefined;
+        if (!readArrayU64Fixed(&merged, "qwen4exp.ple.layer_multipliers", .uint64, &mults, diag)) {
+            diag.setRefusalFmt("{s}: missing required GGUF key 'qwen4exp.ple.layer_multipliers' (Engram n-gram hash constants cannot be derived)", .{primary_shard});
+            return error.MissingRequiredMetadata;
+        }
+        if (!readArrayU64Fixed(&merged, "qwen4exp.ple.head_offsets", .uint64, &offsets, diag)) {
+            diag.setRefusalFmt("{s}: missing required GGUF key 'qwen4exp.ple.head_offsets' (Engram table offsets cannot be derived)", .{primary_shard});
+            return error.MissingRequiredMetadata;
+        }
+        if (!readArrayU64Fixed(&merged, "qwen4exp.ple.head_vocab_sizes", .uint64, &vocabs, diag)) {
+            diag.setRefusalFmt("{s}: missing required GGUF key 'qwen4exp.ple.head_vocab_sizes' (Engram head vocab sizes cannot be derived)", .{primary_shard});
+            return error.MissingRequiredMetadata;
+        }
+
+        if (ple_ngram_size != 3 or ple_heads_per_ngram != 8) {
+            diag.setRefusalFmt("{s}: unsupported Engram PLE geometry ngram_size={d}, heads_per_ngram={d} (expected 3, 8)", .{
+                primary_shard, ple_ngram_size, ple_heads_per_ngram,
+            });
+            return error.MetadataOutOfRange;
+        }
+        var max_end: u64 = 0;
+        for (0..16) |i| {
+            if (vocabs[i] == 0 or vocabs[i] > std.math.maxInt(i64) or offsets[i] > std.math.maxInt(i64)) {
+                diag.setRefusalFmt("{s}: qwen4exp.ple head[{d}] vocab={d} offset={d} out of i64 range", .{ primary_shard, i, vocabs[i], offsets[i] });
+                return error.MetadataOutOfRange;
+            }
+            const end = std.math.add(u64, offsets[i], vocabs[i]) catch {
+                diag.setRefusalFmt("{s}: qwen4exp.ple.head_offsets[{d}] + head_vocab_sizes[{d}] overflows u64", .{ primary_shard, i, i });
+                return error.IndexOutOfBounds;
+            };
+            if (end > std.math.maxInt(i64)) {
+                diag.setRefusalFmt("{s}: qwen4exp.ple head[{d}] end {d} exceeds i64 range", .{ primary_shard, i, end });
+                return error.IndexOutOfBounds;
+            }
+            if (end > max_end) max_end = end;
+        }
+        if (ple_table_t) |t| {
+            if (max_end > t.dims[1]) {
+                diag.setRefusalFmt("{s}: Engram hash max row ({d}) exceeds per_layer_token_embd.weight dims[1] ({d})", .{ primary_shard, max_end, t.dims[1] });
+                return error.IndexOutOfBounds;
+            }
+        }
+        var nh: ple_hash.NgramHash = .{
+            .ngram_size = ple_ngram_size,
+            .heads_per_ngram = ple_heads_per_ngram,
+            .n_heads = 16,
+            .eos = ple_eos,
+            .total_rows = max_end,
+        };
+        for (0..3) |i| nh.multipliers[i] = @bitCast(mults[i]);
+        for (0..16) |i| {
+            nh.vocab[i] = @intCast(vocabs[i]);
+            nh.offsets[i] = @intCast(offsets[i]);
+        }
+        ple_ng = nh;
+    }
+
+    // 9. Assemble immutable Config.
+    var cfg: config.Config = .{
+        .model_type = "qwen4_moe",
+        .pack_format = .rdna_gguf,
+        .norm_convention = .folded,
+        .gdn_state_f32 = true,
+        .hidden_size = hidden_size,
+        .num_hidden_layers = trunk_layers,
+        .num_nextn_predict_layers = nextn,
+        .num_attention_heads = head_count,
+        .num_key_value_heads = head_count_kv,
+        .head_dim = head_dim,
+        .vocab_size = vocab_size,
+        .max_position_embeddings = context_length,
+        .rms_norm_eps = rms_eps,
+        .rope_theta = rope_theta,
+        .partial_rotary_factor = @as(f32, @floatFromInt(rope_dim)) / @as(f32, @floatFromInt(head_dim)),
+        .full_attention_interval = full_attn_interval,
+        .has_explicit_layer_types = has_explicit_layer_types,
+        .layer_is_global = layer_is_global,
+        .hc_count = hc_count,
+        .hc_lowrank = hc_lowrank,
+        .has_ple = has_ple,
+        .ple_layer_idx = ple_layer_idx,
+        .ple_conv_kernel = ple_conv_kernel,
+        .ngram_eos = ple_eos,
+        .ple = .{
+            .ngram_size = ple_ngram_size,
+            .heads_per_ngram = ple_heads_per_ngram,
+        },
+        .qsa = .{
+            .n_heads = idx_heads,
+            .head_dim = idx_key_len,
+            .budget = idx_top_k,
+            .compress_ratio = compress_ratio,
+        },
+        .num_experts = expert_count,
+        .num_experts_per_tok = expert_used_count,
+        .moe_intermediate_size = moe_inter,
+        .shared_expert_intermediate_size = shared_inter,
+    };
+
+    // 10. Tokenizer-derived stop IDs (`llama.cpp` `special_eog_ids` rule; NEVER reads `ple.eos_token_id`).
+    const tok_eos = resolveU32WithWarn(&merged, primary_shard, "tokenizer.ggml.eos_token_id", null, GGUF_REPLACEMENTS.DEFAULT_TOK_EOS_TOKEN_ID, GGUF_REPLACEMENTS.tok_eos_token_id, diag);
+    cfg.addEos(tok_eos);
+    if (readU32Key(&merged, "tokenizer.ggml.eot_token_id", diag)) |eot| cfg.addEos(eot);
+    if (readU32Key(&merged, "tokenizer.ggml.eom_token_id", diag)) |eom| cfg.addEos(eom);
+    if (tok_arr_opt) |ta| {
+        if (ta.stringIterator()) |it_init| {
+            var it = it_init;
+            var tid: u32 = 0;
+            while (it.next() catch null) |tok_str| : (tid += 1) {
+                if (isSpecialEogLiteral(tok_str)) {
+                    cfg.addEos(tid);
+                }
+            }
+        } else |_| {}
+    }
+
+    cfg.validate() catch |err| {
+        diag.setRefusalFmt("{s}: GGUF config failed geometry validation ({s})", .{ primary_shard, @errorName(err) });
+        return err;
+    };
+
+    return .{
+        .cfg = cfg,
+        .ple_ngram = ple_ng,
+        .source = .gguf,
+        .raw_config_json = &.{},
+        .owns_raw_config_json = false,
+    };
+}
+
+// ── Unit Tests (#111: single owner, warn-and-continue, exact conversion, minimal refusals) ──
+
+const TestGgufBuilder = struct {
+    allocator: Allocator,
+    kvs: std.ArrayList(u8) = .empty,
+    kv_count: u64 = 0,
+    tensors: std.ArrayList(u8) = .empty,
+    tensor_count: u64 = 0,
+
+    fn deinit(self: *TestGgufBuilder) void {
+        self.kvs.deinit(self.allocator);
+        self.tensors.deinit(self.allocator);
+    }
+
+    fn putStr(self: *TestGgufBuilder, k: []const u8, v: []const u8) !void {
+        try self.putKey(k, 8);
+        try self.appendU64(v.len);
+        try self.kvs.appendSlice(self.allocator, v);
+    }
+
+    fn putU32(self: *TestGgufBuilder, k: []const u8, v: u32) !void {
+        try self.putKey(k, 4);
+        var b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b, v, .little);
+        try self.kvs.appendSlice(self.allocator, &b);
+    }
+
+    fn putI64(self: *TestGgufBuilder, k: []const u8, v: i64) !void {
+        try self.putKey(k, 11);
+        var b: [8]u8 = undefined;
+        std.mem.writeInt(i64, &b, v, .little);
+        try self.kvs.appendSlice(self.allocator, &b);
+    }
+
+    fn putF32(self: *TestGgufBuilder, k: []const u8, v: f32) !void {
+        try self.putKey(k, 6);
+        var b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b, @bitCast(v), .little);
+        try self.kvs.appendSlice(self.allocator, &b);
+    }
+
+    fn putF64(self: *TestGgufBuilder, k: []const u8, v: f64) !void {
+        try self.putKey(k, 12);
+        var b: [8]u8 = undefined;
+        std.mem.writeInt(u64, &b, @bitCast(v), .little);
+        try self.kvs.appendSlice(self.allocator, &b);
+    }
+
+    fn putBoolArr(self: *TestGgufBuilder, k: []const u8, vals: []const bool) !void {
+        try self.putKey(k, 9);
+        var b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b, 7, .little); // bool
+        try self.kvs.appendSlice(self.allocator, &b);
+        try self.appendU64(vals.len);
+        for (vals) |v| try self.kvs.append(self.allocator, if (v) 1 else 0);
+    }
+
+    fn putI32Arr(self: *TestGgufBuilder, k: []const u8, vals: []const i32) !void {
+        try self.putKey(k, 9);
+        var b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b, 5, .little); // int32
+        try self.kvs.appendSlice(self.allocator, &b);
+        try self.appendU64(vals.len);
+        for (vals) |v| {
+            std.mem.writeInt(i32, &b, v, .little);
+            try self.kvs.appendSlice(self.allocator, &b);
+        }
+    }
+
+    fn putU64Arr(self: *TestGgufBuilder, k: []const u8, vals: []const u64) !void {
+        try self.putKey(k, 9);
+        var b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b, 10, .little); // uint64
+        try self.kvs.appendSlice(self.allocator, &b);
+        try self.appendU64(vals.len);
+        var b8: [8]u8 = undefined;
+        for (vals) |v| {
+            std.mem.writeInt(u64, &b8, v, .little);
+            try self.kvs.appendSlice(self.allocator, &b8);
+        }
+    }
+
+    fn putStrArr(self: *TestGgufBuilder, k: []const u8, vals: []const []const u8) !void {
+        try self.putKey(k, 9);
+        var b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b, 8, .little); // string
+        try self.kvs.appendSlice(self.allocator, &b);
+        try self.appendU64(vals.len);
+        for (vals) |s| {
+            try self.appendU64(s.len);
+            try self.kvs.appendSlice(self.allocator, s);
+        }
+    }
+
+    fn addTensor(self: *TestGgufBuilder, name: []const u8, dims: []const u64, ggml_type: u32) !void {
+        var b8: [8]u8 = undefined;
+        var b4: [4]u8 = undefined;
+        std.mem.writeInt(u64, &b8, name.len, .little);
+        try self.tensors.appendSlice(self.allocator, &b8);
+        try self.tensors.appendSlice(self.allocator, name);
+        std.mem.writeInt(u32, &b4, @intCast(dims.len), .little);
+        try self.tensors.appendSlice(self.allocator, &b4);
+        for (dims) |d| {
+            std.mem.writeInt(u64, &b8, d, .little);
+            try self.tensors.appendSlice(self.allocator, &b8);
+        }
+        std.mem.writeInt(u32, &b4, ggml_type, .little);
+        try self.tensors.appendSlice(self.allocator, &b4);
+        std.mem.writeInt(u64, &b8, 0, .little); // data_offset = 0
+        try self.tensors.appendSlice(self.allocator, &b8);
+        self.tensor_count += 1;
+    }
+
+    fn putKey(self: *TestGgufBuilder, k: []const u8, vtype: u32) !void {
+        try self.appendU64(k.len);
+        try self.kvs.appendSlice(self.allocator, k);
+        var b4: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b4, vtype, .little);
+        try self.kvs.appendSlice(self.allocator, &b4);
+        self.kv_count += 1;
+    }
+
+    fn appendU64(self: *TestGgufBuilder, v: u64) !void {
+        var b8: [8]u8 = undefined;
+        std.mem.writeInt(u64, &b8, v, .little);
+        try self.kvs.appendSlice(self.allocator, &b8);
+    }
+
+    fn finish(self: *const TestGgufBuilder, allocator: Allocator) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.appendSlice(allocator, "GGUF");
+        var b4: [4]u8 = undefined;
+        var b8: [8]u8 = undefined;
+        std.mem.writeInt(u32, &b4, 3, .little);
+        try out.appendSlice(allocator, &b4);
+        std.mem.writeInt(u64, &b8, self.tensor_count, .little);
+        try out.appendSlice(allocator, &b8);
+        std.mem.writeInt(u64, &b8, self.kv_count, .little);
+        try out.appendSlice(allocator, &b8);
+        try out.appendSlice(allocator, self.kvs.items);
+        try out.appendSlice(allocator, self.tensors.items);
+        // Pad to 32-byte boundary + small payload.
+        while (out.items.len % 32 != 0) try out.append(allocator, 0);
+        try out.appendNTimes(allocator, 0, 64);
+        return out.toOwnedSlice(allocator);
+    }
+};
+
+fn buildBaselineQwen4Gguf(allocator: Allocator, skip_key: ?[]const u8) ![]u8 {
+    var b: TestGgufBuilder = .{ .allocator = allocator };
+    defer b.deinit();
+
+    const want = struct {
+        fn ok(skip: ?[]const u8, k: []const u8) bool {
+            return if (skip) |s| !std.mem.eql(u8, s, k) else true;
+        }
+    }.ok;
+
+    if (want(skip_key, "general.architecture")) try b.putStr("general.architecture", "qwen4exp");
+    if (want(skip_key, "qwen4exp.block_count")) try b.putU32("qwen4exp.block_count", 4);
+    if (want(skip_key, "qwen4exp.nextn_predict_layers")) try b.putU32("qwen4exp.nextn_predict_layers", 0);
+    if (want(skip_key, "qwen4exp.embedding_length")) try b.putU32("qwen4exp.embedding_length", 2048);
+    if (want(skip_key, "qwen4exp.attention.head_count")) try b.putU32("qwen4exp.attention.head_count", 16);
+    if (want(skip_key, "qwen4exp.attention.head_count_kv")) try b.putU32("qwen4exp.attention.head_count_kv", 2);
+    if (want(skip_key, "qwen4exp.attention.key_length")) try b.putU32("qwen4exp.attention.key_length", 256);
+    if (want(skip_key, "qwen4exp.context_length")) try b.putU32("qwen4exp.context_length", 1_048_576);
+    if (want(skip_key, "qwen4exp.attention.layer_norm_rms_epsilon")) try b.putF32("qwen4exp.attention.layer_norm_rms_epsilon", 1.0e-6);
+    if (want(skip_key, "qwen4exp.rope.freq_base")) try b.putF32("qwen4exp.rope.freq_base", 10_000_000.0);
+    if (want(skip_key, "qwen4exp.rope.dimension_count")) try b.putU32("qwen4exp.rope.dimension_count", 64);
+    if (want(skip_key, "qwen4exp.full_attention_interval")) try b.putU32("qwen4exp.full_attention_interval", 4);
+    if (want(skip_key, "qwen4exp.attention.recurrent_layers")) try b.putBoolArr("qwen4exp.attention.recurrent_layers", &.{ true, true, true, false });
+    if (want(skip_key, "qwen4exp.hyper_connection.count")) try b.putU32("qwen4exp.hyper_connection.count", 4);
+    if (want(skip_key, "qwen4exp.hyper_connection.low_rank")) try b.putU32("qwen4exp.hyper_connection.low_rank", 256);
+    if (want(skip_key, "qwen4exp.expert_count")) try b.putU32("qwen4exp.expert_count", 256);
+    if (want(skip_key, "qwen4exp.expert_used_count")) try b.putU32("qwen4exp.expert_used_count", 8);
+    if (want(skip_key, "qwen4exp.expert_feed_forward_length")) try b.putU32("qwen4exp.expert_feed_forward_length", 512);
+    if (want(skip_key, "qwen4exp.expert_shared_feed_forward_length")) try b.putU32("qwen4exp.expert_shared_feed_forward_length", 512);
+    if (want(skip_key, "qwen4exp.attention.indexer.head_count")) try b.putU32("qwen4exp.attention.indexer.head_count", 4);
+    if (want(skip_key, "qwen4exp.attention.indexer.key_length")) try b.putU32("qwen4exp.attention.indexer.key_length", 128);
+    if (want(skip_key, "qwen4exp.attention.indexer.top_k")) try b.putU32("qwen4exp.attention.indexer.top_k", 2048);
+    if (want(skip_key, "qwen4exp.attention.compress_ratios")) try b.putI32Arr("qwen4exp.attention.compress_ratios", &.{ 0, 0, 0, 4 });
+    if (want(skip_key, "qwen4exp.ple.layers")) try b.putI32Arr("qwen4exp.ple.layers", &.{1});
+    if (want(skip_key, "qwen4exp.ple.conv_kernel")) try b.putU32("qwen4exp.ple.conv_kernel", 4);
+    if (want(skip_key, "qwen4exp.ple.ngram_size")) try b.putU32("qwen4exp.ple.ngram_size", 3);
+    if (want(skip_key, "qwen4exp.ple.heads_per_ngram")) try b.putU32("qwen4exp.ple.heads_per_ngram", 8);
+    if (want(skip_key, "qwen4exp.embedding_length_per_layer_input")) try b.putU32("qwen4exp.embedding_length_per_layer_input", 128);
+    if (want(skip_key, "qwen4exp.ple.eos_token_id")) try b.putU32("qwen4exp.ple.eos_token_id", 248_044);
+    if (want(skip_key, "qwen4exp.ple.layer_multipliers")) try b.putU64Arr("qwen4exp.ple.layer_multipliers", &.{ 3, 5, 7 });
+    var offs: [16]u64 = undefined;
+    var vocs: [16]u64 = undefined;
+    for (0..16) |i| {
+        offs[i] = i * 64;
+        vocs[i] = 64;
+    }
+    if (want(skip_key, "qwen4exp.ple.head_offsets")) try b.putU64Arr("qwen4exp.ple.head_offsets", &offs);
+    if (want(skip_key, "qwen4exp.ple.head_vocab_sizes")) try b.putU64Arr("qwen4exp.ple.head_vocab_sizes", &vocs);
+    if (want(skip_key, "tokenizer.ggml.eos_token_id")) try b.putU32("tokenizer.ggml.eos_token_id", 2);
+    if (want(skip_key, "tokenizer.ggml.tokens")) try b.putStrArr("tokenizer.ggml.tokens", &.{ "a", "<|endoftext|>", "<|im_end|>", "b" });
+
+    try b.addTensor("token_embd.weight", &.{ 2048, 4 }, 2);
+    try b.addTensor("per_layer_token_embd.weight", &.{ 128, 1024 }, 20); // iq4_nl
+    try b.addTensor("blk.0.attn_qkv_gate.weight", &.{ 2048, 12288 }, 2);
+    try b.addTensor("blk.1.ple_key.weight", &.{ 2048, 8192 }, 30);
+    try b.addTensor("blk.3.attn_q.weight", &.{ 2048, 8192 }, 2);
+    try b.addTensor("blk.3.attn_q_norm.weight", &.{256}, 0);
+    try b.addTensor("blk.0.ffn_gate_exps.weight", &.{ 2048, 512, 256 }, 12);
+    return b.finish(allocator);
+}
+
+test "pack_config (#111): GGUF ignores broken config.json/host text, warns on every removed optional key with identical Config, and separates stop IDs from ple.eos" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer a.free(dir_path);
+
+    // 1. Complete GGUF + deliberately broken config.json + conflicting host Open.config_json -> reads GGUF only.
+    const full_bytes = try buildBaselineQwen4Gguf(a, null);
+    defer a.free(full_bytes);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model.gguf", .data = full_bytes });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = "{ BROKEN JSON" });
+
+    var base_diag: PackConfigDiag = .{ .emit_logs = false };
+    var base = try loadPackConfig(a, dir_path, "{\"model_type\":\"llama\"}", &base_diag);
+    defer base.deinit(a);
+    try std.testing.expectEqual(SourceKind.gguf, base.source);
+    try std.testing.expectEqual(@as(usize, 0), base_diag.warn_count);
+    try std.testing.expect(std.mem.indexOf(u8, base_diag.ignoredLine(), "config.json") != null);
+    try std.testing.expect(std.mem.indexOf(u8, base_diag.ignoredLine(), "host Open.config_json") != null);
+    // Stop IDs come strictly from tokenizer (id 2 = eos_token_id, id 1 = "<|endoftext|>"), NOT ple.eos_token_id (248044).
+    try std.testing.expect(base.cfg.isEos(2));
+    try std.testing.expect(base.cfg.isEos(1));
+    try std.testing.expect(!base.cfg.isEos(248_044));
+    try std.testing.expectEqual(@as(u32, 248_044), base.ple_ngram.?.eos);
+
+    // 2. Remove each optional key one by one: opens cleanly, emits warning naming file + key, yields identical Config!
+    const optional_keys = [_][]const u8{
+        "qwen4exp.nextn_predict_layers",
+        "qwen4exp.embedding_length",
+        "qwen4exp.attention.head_count",
+        "qwen4exp.attention.head_count_kv",
+        "qwen4exp.attention.key_length",
+        "qwen4exp.context_length",
+        "qwen4exp.attention.layer_norm_rms_epsilon",
+        "qwen4exp.rope.freq_base",
+        "qwen4exp.rope.dimension_count",
+        "qwen4exp.full_attention_interval",
+        "qwen4exp.attention.recurrent_layers",
+        "qwen4exp.hyper_connection.count",
+        "qwen4exp.hyper_connection.low_rank",
+        "qwen4exp.expert_count",
+        "qwen4exp.expert_used_count",
+        "qwen4exp.expert_feed_forward_length",
+        "qwen4exp.expert_shared_feed_forward_length",
+        "qwen4exp.attention.indexer.head_count",
+        "qwen4exp.attention.indexer.key_length",
+        "qwen4exp.attention.indexer.top_k",
+        "qwen4exp.attention.compress_ratios",
+        "qwen4exp.ple.layers",
+        "qwen4exp.ple.conv_kernel",
+        "qwen4exp.ple.ngram_size",
+        "qwen4exp.ple.heads_per_ngram",
+        "qwen4exp.embedding_length_per_layer_input",
+        "qwen4exp.ple.eos_token_id",
+    };
+    for (optional_keys) |k| {
+        const bytes = try buildBaselineQwen4Gguf(a, k);
+        defer a.free(bytes);
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model.gguf", .data = bytes });
+        var d: PackConfigDiag = .{ .emit_logs = false };
+        var loaded = try loadPackConfig(a, dir_path, "", &d);
+        defer loaded.deinit(a);
+        try std.testing.expect(d.warn_count >= 1);
+        try std.testing.expect(std.mem.indexOf(u8, d.warningAt(0), "model.gguf") != null);
+        try std.testing.expect(std.mem.indexOf(u8, d.warningAt(0), k) != null);
+        try std.testing.expectEqual(base.cfg.hidden_size, loaded.cfg.hidden_size);
+        try std.testing.expectEqual(base.cfg.num_hidden_layers, loaded.cfg.num_hidden_layers);
+        try std.testing.expectEqual(base.cfg.rms_norm_eps, loaded.cfg.rms_norm_eps);
+        try std.testing.expectEqual(base.cfg.rope_theta, loaded.cfg.rope_theta);
+        try std.testing.expectEqual(base.cfg.qsa.budget, loaded.cfg.qsa.budget);
+        try std.testing.expectEqual(base.cfg.qsa.compress_ratio, loaded.cfg.qsa.compress_ratio);
+        try std.testing.expectEqual(base.cfg.ple_layer_idx, loaded.cfg.ple_layer_idx);
+        try std.testing.expectEqual(base.ple_ngram.?.eos, loaded.ple_ngram.?.eos);
+    }
+}
+
+test "pack_config (#111): wrong numeric type exact conversion vs non-exact fallback, and minimal refusal list" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer a.free(dir_path);
+
+    // 1. Exact numeric conversion: i64(4) for block_count and f64(5e6) for rope.freq_base convert with warnings.
+    //    Non-exact f64(1e-6) for rms_eps warns and falls back to replacement table 1e-6f!
+    {
+        var b: TestGgufBuilder = .{ .allocator = a };
+        defer b.deinit();
+        try b.putStr("general.architecture", "qwen4exp");
+        try b.putI64("qwen4exp.block_count", 4); // exact -> u32(4) with warning
+        try b.putF64("qwen4exp.rope.freq_base", 5_000_000.0); // exact in f32 -> 5e6 with warning
+        try b.putF64("qwen4exp.attention.layer_norm_rms_epsilon", 1.0e-6); // non-exact in f32 -> missing -> 1e-6f default
+        try b.addTensor("token_embd.weight", &.{ 2048, 4 }, 2);
+        const bytes = try b.finish(a);
+        defer a.free(bytes);
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model.gguf", .data = bytes });
+
+        var d: PackConfigDiag = .{ .emit_logs = false };
+        var loaded = try loadPackConfig(a, dir_path, "", &d);
+        defer loaded.deinit(a);
+        try std.testing.expectEqual(@as(u32, 4), loaded.cfg.num_hidden_layers);
+        try std.testing.expectEqual(@as(f32, 5_000_000.0), loaded.cfg.rope_theta);
+        try std.testing.expectEqual(@as(f32, 1.0e-6), loaded.cfg.rms_norm_eps);
+        try std.testing.expect(d.warn_count >= 3);
+    }
+
+    // 2. Refusal: missing block_count -> error.MissingRequiredMetadata.
+    {
+        const bytes = try buildBaselineQwen4Gguf(a, "qwen4exp.block_count");
+        defer a.free(bytes);
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model.gguf", .data = bytes });
+        var d: PackConfigDiag = .{ .emit_logs = false };
+        try std.testing.expectError(error.MissingRequiredMetadata, loadPackConfig(a, dir_path, "", &d));
+        try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "block_count") != null);
+    }
+
+    // 3. Refusal: missing Engram ple.layer_multipliers -> error.MissingRequiredMetadata.
+    {
+        const bytes = try buildBaselineQwen4Gguf(a, "qwen4exp.ple.layer_multipliers");
+        defer a.free(bytes);
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model.gguf", .data = bytes });
+        var d: PackConfigDiag = .{ .emit_logs = false };
+        try std.testing.expectError(error.MissingRequiredMetadata, loadPackConfig(a, dir_path, "", &d));
+        try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "layer_multipliers") != null);
+    }
+
+    // 4. Refusal: metadata contradicts tensor shape (embedding_length=4096 vs token_embd dims[0]=2048).
+    {
+        var b: TestGgufBuilder = .{ .allocator = a };
+        defer b.deinit();
+        try b.putStr("general.architecture", "qwen4exp");
+        try b.putU32("qwen4exp.block_count", 4);
+        try b.putU32("qwen4exp.embedding_length", 4096);
+        try b.addTensor("token_embd.weight", &.{ 2048, 4 }, 2);
+        const bytes = try b.finish(a);
+        defer a.free(bytes);
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model.gguf", .data = bytes });
+        var d: PackConfigDiag = .{ .emit_logs = false };
+        try std.testing.expectError(error.ContradictsTensorShape, loadPackConfig(a, dir_path, "", &d));
+    }
+
+    // 5. Refusal: two shards disagree on rope.freq_base -> error.ConflictingShardMetadata naming both shards.
+    {
+        const sh1 = try buildBaselineQwen4Gguf(a, null);
+        defer a.free(sh1);
+        var b2: TestGgufBuilder = .{ .allocator = a };
+        defer b2.deinit();
+        try b2.putU32("split.no", 1);
+        try b2.putF32("qwen4exp.rope.freq_base", 5_000_000.0);
+        const sh2 = try b2.finish(a);
+        defer a.free(sh2);
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model.gguf", .data = sh1 });
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model-2.gguf", .data = sh2 });
+        var d: PackConfigDiag = .{ .emit_logs = false };
+        try std.testing.expectError(error.ConflictingShardMetadata, loadPackConfig(a, dir_path, "", &d));
+        try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "rope.freq_base") != null);
+        try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "model.gguf") != null);
+        try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "model-2.gguf") != null);
+    }
+}
+

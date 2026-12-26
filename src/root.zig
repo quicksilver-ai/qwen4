@@ -18,10 +18,13 @@ pub const fallback_guard = @import("shared/fallback_guard.zig");
 pub const kernel_hook = @import("qwen4_model").kernel_hook;
 pub const spec_tree = @import("shared/spec_tree.zig");
 pub const spec_decode = @import("shared/spec_decode.zig");
+pub const step_kernels = @import("shared/step_kernels.zig");
 pub const drafter_mtp = @import("shared/drafter_mtp.zig");
 pub const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
 pub const ple_storage = @import("shared/ple_storage.zig");
 pub const pack_fs = @import("shared/pack_fs.zig");
+pub const pack_config = @import("shared/pack_config.zig");
+pub const gpu_device = @import("shared/gpu_device.zig");
 pub const checkpoint_loader = @import("shared/checkpoint_loader.zig");
 pub const metal_weights = @import("shared/metal_weights.zig");
 pub const model_weights = @import("shared/model_weights.zig");
@@ -32,6 +35,7 @@ pub const gguf_weights = @import("shared/gguf_weights.zig");
 pub const metal_executor = @import("metal_executor.zig");
 pub const rdna_dflash2 = @import("rdna_dflash2.zig");
 pub const rdna_executor = @import("rdna_executor.zig");
+pub const rdna_contracts = @import("rdna_contracts.zig");
 pub const served_capture = @import("shared/served_capture.zig");
 
 comptime {
@@ -57,9 +61,11 @@ test {
     _ = fallback_guard;
     _ = spec_tree;
     _ = spec_decode;
+    _ = step_kernels;
     _ = drafter_mtp;
     _ = drafter_dflash2;
     _ = ple_storage;
+    _ = pack_config;
     _ = checkpoint_loader;
     _ = metal_weights;
     _ = model_weights;
@@ -70,4 +76,5 @@ test {
     _ = metal_executor;
     _ = rdna_dflash2;
     _ = rdna_executor;
+    _ = rdna_contracts;
 }

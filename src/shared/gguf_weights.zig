@@ -11,7 +11,6 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const qf = @import("quickformats");
 const config = @import("../config.zig");
 const rdna_plan = @import("../routes/rdna/plan.zig");
 const pack_fs = @import("pack_fs.zig");
@@ -136,106 +135,21 @@ pub const GgufTensorEntry = struct {
     }
 };
 
-pub const GgufPleMeta = struct {
-    eos_token_id: u32 = 248044,
-    ngram_size: u32 = 3,
-    heads_per_ngram: u32 = 8,
-    head_dim: u32 = 128,
-    has_multipliers: bool = false,
-    has_offsets: bool = false,
-    has_vocab_sizes: bool = false,
-    multipliers: [3]u64 = .{ 0, 0, 0 },
-    head_offsets: [16]u64 = @splat(0),
-    head_vocab_sizes: [16]u64 = @splat(0),
-
-    pub fn isComplete(self: GgufPleMeta) bool {
-        return self.has_multipliers and self.has_offsets and self.has_vocab_sizes and
-            self.ngram_size == 3 and self.heads_per_ngram == 8 and self.head_dim > 0;
-    }
-
-    /// Exact minimum table row count required by every head (`max_i (head_offsets[i] + head_vocab_sizes[i])`).
-    /// Single-owner check shared by `validateQwen4GgufIndex` and `readPleEngramRowsF32` (#111 B2).
-    pub fn requiredTableRows(self: GgufPleMeta) ParseError!u64 {
-        if (!self.isComplete()) return error.InvalidTensorDims;
-        var max_end: u64 = 0;
-        for (0..16) |i| {
-            const voc = self.head_vocab_sizes[i];
-            const off = self.head_offsets[i];
-            if (voc == 0 or voc > std.math.maxInt(i64) or off > std.math.maxInt(i64)) {
-                return error.InvalidTensorDims;
-            }
-            const end = std.math.add(u64, off, voc) catch return error.IntegerOverflow;
-            if (end > std.math.maxInt(i64)) return error.InvalidTensorDims;
-            if (end > max_end) max_end = end;
-        }
-        if (max_end == 0) return error.InvalidTensorDims;
-        return max_end;
-    }
-
-    /// Builds a single-owner `ple_hash.NgramHash` from the GGUF Engram metadata (#111 B2a).
-    pub fn toNgramHash(self: GgufPleMeta) ParseError!ple_hash.NgramHash {
-        const total_rows = try self.requiredTableRows();
-        var nh: ple_hash.NgramHash = .{
-            .ngram_size = self.ngram_size,
-            .heads_per_ngram = self.heads_per_ngram,
-            .n_heads = 16,
-            .eos = self.eos_token_id,
-            .total_rows = total_rows,
-        };
-        for (0..3) |i| nh.multipliers[i] = @bitCast(self.multipliers[i]);
-        for (0..16) |i| {
-            nh.vocab[i] = @intCast(self.head_vocab_sizes[i]);
-            nh.offsets[i] = @intCast(self.head_offsets[i]);
-        }
-        return nh;
-    }
-
-    /// Single-owner table dimension validator shared by `validateQwen4GgufIndex` and `readPleEngramRowsF32`.
-    /// Rejects any Engram table whose row count is smaller than `requiredTableRows()` at open time (#111 B2b).
-    pub fn validatePleTableEntry(self: GgufPleMeta, ent: GgufTensorEntry, hidden: u64, vocab: u64) ParseError!void {
-        if (ent.n_dims != 2) return error.InvalidTensorDims;
-        if (ent.dims[0] == hidden and ent.dims[1] == vocab) return;
-        const head_dim: u64 = @max(self.head_dim, 128);
-        if (ent.dims[0] != head_dim or head_dim * 16 != hidden) return error.InvalidTensorDims;
-        const req_rows = try self.requiredTableRows();
-        if (ent.dims[1] < req_rows) return error.InvalidTensorDims;
-    }
-};
-
-pub const GgufModelMeta = struct {
-    block_count: u32 = 0,
-    nextn_predict_layers: u32 = 0,
-    embedding_length: u32 = 0,
-    head_count: u32 = 0,
-    head_count_kv: u32 = 0,
-    key_length: u32 = 256,
-    context_length: u32 = 1048576,
-    rms_eps: f32 = 1e-6,
-    rope_freq_base: f32 = 10_000_000.0,
-    rope_dim_count: u32 = 64,
-    full_attention_interval: u32 = 4,
-    hc_count: u32 = 4,
-    hc_low_rank: u32 = 256,
-    expert_count: u32 = 0,
-    expert_used_count: u32 = 0,
-    expert_ffn_len: u32 = 0,
-    shared_ffn_len: u32 = 0,
-    ple_conv_kernel: u32 = 4,
-    ple_layer_idx: ?u32 = null,
-    indexer_head_count: u32 = 4,
-    indexer_key_len: u32 = 128,
-    indexer_top_k: u32 = 2048,
-    tok_eos_token_id: ?u32 = null,
-    tok_eot_token_id: ?u32 = null,
-};
+/// Single-owner Engram PLE table dimension validator shared by `validateQwen4GgufIndex` and
+/// `readPleEngramRowsF32` (#111). Rejects any non-Engram `[h, v]` table or table shorter than
+/// `nh.total_rows` at open time.
+pub fn validatePleEngramTableEntry(ent: GgufTensorEntry, nh: *const ple_hash.NgramHash, hidden: u64) ParseError!void {
+    if (ent.n_dims != 2) return error.InvalidTensorDims;
+    const n_heads: u64 = nh.n_heads;
+    if (n_heads != 16 or ent.dims[0] == 0 or ent.dims[0] * n_heads != hidden) return error.InvalidTensorDims;
+    if (nh.total_rows == 0 or ent.dims[1] < nh.total_rows) return error.InvalidTensorDims;
+}
 
 pub const GgufShardManifest = struct {
     allocator: Allocator,
     version: u32,
     alignment: u64,
     data_start: u64,
-    ple_meta: GgufPleMeta = .{},
-    model_meta: GgufModelMeta = .{},
     tensors: []GgufTensorEntry,
 
     pub fn deinit(self: *GgufShardManifest) void {
@@ -261,8 +175,6 @@ pub const GgufIndex = struct {
     open_shards: []pack_fs.Shard = &.{},
     manifests: []GgufShardManifest,
     tensors: std.StringHashMapUnmanaged(GgufTensorEntry),
-    ple_meta: GgufPleMeta = .{},
-    model_meta: GgufModelMeta = .{},
     has_ple_table: bool,
     has_mtp_tensors: bool,
     has_dflash2_tensors: bool,
@@ -445,173 +357,8 @@ fn computeTensorByteLen(dims: [4]u64, n_dims: u8, gt: GgmlType) ParseError!u64 {
     return std.math.mul(u64, rows, row_bytes) catch return error.IntegerOverflow;
 }
 
-fn readQfArrayU64(arr: qf.gguf.ArrayInfo, out: []u64) bool {
-    if (arr.len != out.len) return false;
-    switch (arr.elem_type) {
-        .uint64 => {
-            if (arr.raw_bytes.len < out.len * 8) return false;
-            for (0..out.len) |i| out[i] = std.mem.readInt(u64, arr.raw_bytes[i * 8 ..][0..8], .little);
-            return true;
-        },
-        .int64 => {
-            if (arr.raw_bytes.len < out.len * 8) return false;
-            for (0..out.len) |i| out[i] = @bitCast(std.mem.readInt(i64, arr.raw_bytes[i * 8 ..][0..8], .little));
-            return true;
-        },
-        .uint32 => {
-            if (arr.raw_bytes.len < out.len * 4) return false;
-            for (0..out.len) |i| out[i] = std.mem.readInt(u32, arr.raw_bytes[i * 4 ..][0..4], .little);
-            return true;
-        },
-        .int32 => {
-            if (arr.raw_bytes.len < out.len * 4) return false;
-            for (0..out.len) |i| {
-                const v = std.mem.readInt(i32, arr.raw_bytes[i * 4 ..][0..4], .little);
-                if (v < 0) return false;
-                out[i] = @intCast(v);
-            }
-            return true;
-        },
-        else => return false,
-    }
-}
-
-/// Reads all GGUF metadata strictly through Quicksilver's single-owner `quickformats.gguf.GgufFile`
-/// parser (`packages/quickformats/src/containers/gguf.zig`), using a KV-only prefix (`tensor_count=0`)
-/// so tensor indexing can still support GGML types not yet enumerated in `quickformats` (`iq4_nl`).
-fn parseMetadataViaQuickformats(
-    allocator: Allocator,
-    kv_prefix: []const u8,
-    ple_meta: *GgufPleMeta,
-    model_meta: *GgufModelMeta,
-) ParseError!void {
-    if (kv_prefix.len < qf.gguf.HEADER_BYTES) return error.TruncatedHeader;
-    const kv_buf = try allocator.dupe(u8, kv_prefix);
-    defer allocator.free(kv_buf);
-    // Zero tensor_count (bytes 8..16) so quickformats parses strictly the KV metadata section.
-    @memset(kv_buf[8..16], 0);
-
-    var gf = qf.gguf.GgufFile.parseBufferWithOptions(allocator, kv_buf, .{
-        .duplicate_keys = .last_wins,
-        .strict_bool = false,
-    }) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.InvalidMagic => error.BadMagic,
-        error.UnsupportedVersion => error.UnsupportedVersion,
-        error.InvalidAlignment => error.InvalidAlignment,
-        error.InvalidMetadataType => error.InvalidGgufValueType,
-        else => error.TruncatedHeader,
-    };
-    defer gf.deinit();
-
-    if (gf.getMetadataU32("tokenizer.ggml.eos_token_id")) |v| model_meta.tok_eos_token_id = v;
-    if (gf.getMetadataU32("tokenizer.ggml.eot_token_id")) |v| model_meta.tok_eot_token_id = v;
-
-    const arch = gf.getMetadataString("general.architecture") orelse return;
-    var kbuf: [160]u8 = undefined;
-    const archKey = struct {
-        fn fmt(buf: *[160]u8, a: []const u8, suffix: []const u8) ?[]const u8 {
-            return std.fmt.bufPrint(buf, "{s}.{s}", .{ a, suffix }) catch null;
-        }
-    }.fmt;
-
-    if (archKey(&kbuf, arch, "block_count")) |k| if (gf.getMetadataU32(k)) |v| {
-        model_meta.block_count = v;
-    };
-    if (archKey(&kbuf, arch, "nextn_predict_layers")) |k| if (gf.getMetadataU32(k)) |v| {
-        model_meta.nextn_predict_layers = v;
-    };
-    if (archKey(&kbuf, arch, "embedding_length")) |k| if (gf.getMetadataU32(k)) |v| {
-        model_meta.embedding_length = v;
-    };
-    if (archKey(&kbuf, arch, "attention.head_count")) |k| if (gf.getMetadataU32(k)) |v| {
-        model_meta.head_count = v;
-    };
-    if (archKey(&kbuf, arch, "attention.head_count_kv")) |k| if (gf.getMetadataU32(k)) |v| {
-        model_meta.head_count_kv = v;
-    };
-    if (archKey(&kbuf, arch, "attention.key_length")) |k| if (gf.getMetadataU32(k)) |v| {
-        model_meta.key_length = v;
-    };
-    if (archKey(&kbuf, arch, "attention.indexer.head_count")) |k| if (gf.getMetadataU32(k)) |v| {
-        model_meta.indexer_head_count = v;
-    };
-    if (archKey(&kbuf, arch, "attention.indexer.key_length")) |k| if (gf.getMetadataU32(k)) |v| {
-        model_meta.indexer_key_len = v;
-    };
-    if (archKey(&kbuf, arch, "attention.indexer.top_k")) |k| if (gf.getMetadataU32(k)) |v| {
-        model_meta.indexer_top_k = v;
-    };
-    if (archKey(&kbuf, arch, "attention.layer_norm_rms_epsilon")) |k| if (gf.getMetadataF32(k)) |v| {
-        model_meta.rms_eps = v;
-    };
-    if (archKey(&kbuf, arch, "context_length")) |k| if (gf.getMetadataU32(k)) |v| {
-        model_meta.context_length = v;
-    };
-    if (archKey(&kbuf, arch, "full_attention_interval")) |k| if (gf.getMetadataU32(k)) |v| {
-        model_meta.full_attention_interval = v;
-    };
-    if (archKey(&kbuf, arch, "hyper_connection.count")) |k| if (gf.getMetadataU32(k)) |v| {
-        model_meta.hc_count = v;
-    };
-    if (archKey(&kbuf, arch, "hyper_connection.low_rank")) |k| if (gf.getMetadataU32(k)) |v| {
-        model_meta.hc_low_rank = v;
-    };
-    if (archKey(&kbuf, arch, "expert_count")) |k| if (gf.getMetadataU32(k)) |v| {
-        model_meta.expert_count = v;
-    };
-    if (archKey(&kbuf, arch, "expert_used_count")) |k| if (gf.getMetadataU32(k)) |v| {
-        model_meta.expert_used_count = v;
-    };
-    if (archKey(&kbuf, arch, "expert_feed_forward_length")) |k| if (gf.getMetadataU32(k)) |v| {
-        model_meta.expert_ffn_len = v;
-    };
-    if (archKey(&kbuf, arch, "expert_shared_feed_forward_length")) |k| if (gf.getMetadataU32(k)) |v| {
-        model_meta.shared_ffn_len = v;
-    };
-    if (archKey(&kbuf, arch, "rope.freq_base")) |k| if (gf.getMetadataF32(k)) |v| {
-        model_meta.rope_freq_base = v;
-    };
-    if (archKey(&kbuf, arch, "rope.dimension_count")) |k| if (gf.getMetadataU32(k)) |v| {
-        model_meta.rope_dim_count = v;
-    };
-    if (archKey(&kbuf, arch, "ple.conv_kernel")) |k| if (gf.getMetadataU32(k)) |v| {
-        model_meta.ple_conv_kernel = v;
-    };
-    if (archKey(&kbuf, arch, "ple.layers")) |k| if (gf.getMetadata(k)) |mv| {
-        if (mv == .array) {
-            var tmp_layers: [1]u64 = .{0};
-            if (readQfArrayU64(mv.array, &tmp_layers) and tmp_layers[0] <= std.math.maxInt(u32)) {
-                model_meta.ple_layer_idx = @intCast(tmp_layers[0]);
-            }
-        }
-    };
-    if (archKey(&kbuf, arch, "ple.eos_token_id")) |k| if (gf.getMetadataU32(k)) |v| {
-        ple_meta.eos_token_id = v;
-    };
-    if (archKey(&kbuf, arch, "ple.ngram_size")) |k| if (gf.getMetadataU32(k)) |v| {
-        ple_meta.ngram_size = v;
-    };
-    if (archKey(&kbuf, arch, "ple.heads_per_ngram")) |k| if (gf.getMetadataU32(k)) |v| {
-        ple_meta.heads_per_ngram = v;
-    };
-    if (archKey(&kbuf, arch, "embedding_length_per_layer_input")) |k| if (gf.getMetadataU32(k)) |v| {
-        ple_meta.head_dim = v;
-    };
-    if (archKey(&kbuf, arch, "ple.layer_multipliers")) |k| if (gf.getMetadata(k)) |mv| {
-        if (mv == .array) ple_meta.has_multipliers = readQfArrayU64(mv.array, &ple_meta.multipliers);
-    };
-    if (archKey(&kbuf, arch, "ple.head_offsets")) |k| if (gf.getMetadata(k)) |mv| {
-        if (mv == .array) ple_meta.has_offsets = readQfArrayU64(mv.array, &ple_meta.head_offsets);
-    };
-    if (archKey(&kbuf, arch, "ple.head_vocab_sizes")) |k| if (gf.getMetadata(k)) |mv| {
-        if (mv == .array) ple_meta.has_vocab_sizes = readQfArrayU64(mv.array, &ple_meta.head_vocab_sizes);
-    };
-}
-
-/// Parses a GGUF v2/v3 header from `bytes` (which only needs to contain the header prefix).
-/// Metadata is parsed strictly via `quickformats.gguf.GgufFile`; tensor indexing stays here
-/// until `quickformats` adds `iq4_nl`.
+/// Parses a GGUF v2/v3 tensor directory header from `bytes` (KV metadata is owned solely
+/// by `src/shared/pack_config.zig` via `quickformats.gguf.GgufFile`).
 pub fn parseGgufHeader(allocator: Allocator, bytes: []const u8, shard_index: u32) ParseError!GgufShardManifest {
     var cur: Cursor = .{ .buf = bytes };
     const magic = try cur.readBytes(4);
@@ -636,12 +383,6 @@ pub fn parseGgufHeader(allocator: Allocator, bytes: []const u8, shard_index: u32
         } else {
             try cur.skipValue(vtype, 0);
         }
-    }
-
-    var ple_meta: GgufPleMeta = .{};
-    var model_meta: GgufModelMeta = .{};
-    if (kv_count > 0) {
-        try parseMetadataViaQuickformats(allocator, bytes[0..cur.pos], &ple_meta, &model_meta);
     }
 
     var tensors = try allocator.alloc(GgufTensorEntry, @intCast(tensor_count));
@@ -686,8 +427,6 @@ pub fn parseGgufHeader(allocator: Allocator, bytes: []const u8, shard_index: u32
         .version = version,
         .alignment = alignment,
         .data_start = data_start,
-        .ple_meta = ple_meta,
-        .model_meta = model_meta,
         .tensors = tensors,
     };
 }
@@ -776,7 +515,12 @@ fn validateOptionalTensorSpec(
 /// Single-owner executor-derived contract validator checking every required and optional Qwen4
 /// tensor read by `RdnaExecutor`. When `check_types == false`, validates presence & exact dims;
 /// when `check_types == true`, also validates every tensor's exact GGML type / `resolveRoleKernel`.
-fn validateQwen4GgufContract(idx: *const GgufIndex, cfg: config.Config, check_types: bool) ParseError!void {
+fn validateQwen4GgufContract(
+    idx: *const GgufIndex,
+    cfg: config.Config,
+    ple_ngram: ?ple_hash.NgramHash,
+    check_types: bool,
+) ParseError!void {
     if (!rdna_plan.isSupportedGeometry(cfg)) return error.InvalidTensorDims;
 
     const h: u64 = cfg.hidden_size;
@@ -790,10 +534,12 @@ fn validateQwen4GgufContract(idx: *const GgufIndex, cfg: config.Config, check_ty
 
     if (cfg.has_ple) {
         const ple_emb = try requireTensor(idx, "per_layer_token_embd.weight");
-        try idx.ple_meta.validatePleTableEntry(ple_emb, h, v);
+        const nh = ple_ngram orelse return error.InvalidTensorDims;
+        try validatePleEngramTableEntry(ple_emb, &nh, h);
         if (check_types and !ple_emb.ggml_type.isRdnaNativeSupported()) return error.UnsupportedGgmlType;
     } else if (idx.get("per_layer_token_embd.weight")) |ple_emb| {
-        try idx.ple_meta.validatePleTableEntry(ple_emb, h, v);
+        const nh = ple_ngram orelse return error.InvalidTensorDims;
+        try validatePleEngramTableEntry(ple_emb, &nh, h);
         if (check_types and !ple_emb.ggml_type.isRdnaNativeSupported()) return error.UnsupportedGgmlType;
     }
 
@@ -873,15 +619,15 @@ fn validateQwen4GgufContract(idx: *const GgufIndex, cfg: config.Config, check_ty
 
 /// Validates presence and exact GGML dimensions of every required and optional Qwen4 weight tensor
 /// against the single-owner executor-derived contract.
-pub fn validateQwen4GgufDims(idx: *const GgufIndex, cfg: config.Config) ParseError!void {
-    return validateQwen4GgufContract(idx, cfg, false);
+pub fn validateQwen4GgufDims(idx: *const GgufIndex, cfg: config.Config, ple_ngram: ?ple_hash.NgramHash) ParseError!void {
+    return validateQwen4GgufContract(idx, cfg, ple_ngram, false);
 }
 
 /// Validates that `idx` contains every required Qwen4 weight tensor, that every required and
 /// optional tensor's exact GGML dimensions match what `RdnaExecutor` reads, and that EVERY
 /// tensor's GGML type is listed in `routes/rdna/plan.zig::resolveRoleKernel` (fail-closed).
-pub fn validateQwen4GgufIndex(idx: *const GgufIndex, cfg: config.Config) ParseError!void {
-    return validateQwen4GgufContract(idx, cfg, true);
+pub fn validateQwen4GgufIndex(idx: *const GgufIndex, cfg: config.Config, ple_ngram: ?ple_hash.NgramHash) ParseError!void {
+    return validateQwen4GgufContract(idx, cfg, ple_ngram, true);
 }
 
 fn openGgufShard(pack: *const pack_fs.ModelPack, name: []const u8) ParseError!pack_fs.Shard {
@@ -939,8 +685,6 @@ pub fn indexGgufDir(allocator: Allocator, model_dir: []const u8) ParseError!Gguf
     var map: std.StringHashMapUnmanaged(GgufTensorEntry) = .empty;
     errdefer map.deinit(allocator);
 
-    var ple_meta: GgufPleMeta = .{};
-    var model_meta: GgufModelMeta = .{};
     var has_ple_table = false;
     var has_mtp_tensors = false;
     var has_dflash2_tensors = false;
@@ -969,19 +713,6 @@ pub fn indexGgufDir(allocator: Allocator, model_dir: []const u8) ParseError!Gguf
         };
         manifests[si] = manifest;
         m_filled = si + 1;
-        if (manifests[si].ple_meta.isComplete()) {
-            ple_meta = manifests[si].ple_meta;
-        }
-        if (manifests[si].model_meta.block_count > 0) {
-            const prev_eos = model_meta.tok_eos_token_id;
-            const prev_eot = model_meta.tok_eot_token_id;
-            model_meta = manifests[si].model_meta;
-            if (model_meta.tok_eos_token_id == null) model_meta.tok_eos_token_id = prev_eos;
-            if (model_meta.tok_eot_token_id == null) model_meta.tok_eot_token_id = prev_eot;
-        } else {
-            if (manifests[si].model_meta.tok_eos_token_id) |eid| model_meta.tok_eos_token_id = eid;
-            if (manifests[si].model_meta.tok_eot_token_id) |eid| model_meta.tok_eot_token_id = eid;
-        }
 
         // Fail-closed payload bounds check: every tensor payload must lie inside the shard file.
         if (manifests[si].data_start > file_size) return error.TruncatedHeader;
@@ -1003,62 +734,10 @@ pub fn indexGgufDir(allocator: Allocator, model_dir: []const u8) ParseError!Gguf
         .open_shards = open_shards,
         .manifests = manifests,
         .tensors = map,
-        .ple_meta = ple_meta,
-        .model_meta = model_meta,
         .has_ple_table = has_ple_table,
         .has_mtp_tensors = has_mtp_tensors,
         .has_dflash2_tensors = has_dflash2_tensors,
     };
-}
-
-/// Derives a complete `config.Config` (`pack_format = .rdna_gguf`) directly from GGUF headers
-/// when a GGUF checkpoint directory contains no `config.json`.
-pub fn loadConfigFromGgufDir(allocator: Allocator, model_dir: []const u8) ParseError!config.Config {
-    var idx = try indexGgufDir(allocator, model_dir);
-    defer idx.deinit();
-    const mm = idx.model_meta;
-    if (mm.block_count == 0 or mm.embedding_length == 0 or mm.head_count == 0 or mm.head_count_kv == 0) {
-        return error.InvalidTensorDims;
-    }
-    const out_w = idx.get("output.weight") orelse return error.MissingRequiredTensor;
-    const vocab: u32 = @intCast(if (out_w.n_dims >= 2) out_w.dims[1] else return error.InvalidTensorDims);
-    const trunk_layers: u32 = if (mm.block_count > mm.nextn_predict_layers)
-        mm.block_count - mm.nextn_predict_layers
-    else
-        mm.block_count;
-
-    var cfg: config.Config = .{
-        .model_type = "qwen4_moe",
-        .pack_format = .rdna_gguf,
-        .norm_convention = .folded,
-        .vocab_size = vocab,
-        .hidden_size = mm.embedding_length,
-        .num_hidden_layers = trunk_layers,
-        .num_attention_heads = mm.head_count,
-        .num_key_value_heads = mm.head_count_kv,
-        .head_dim = mm.key_length,
-        .max_position_embeddings = mm.context_length,
-        .rms_norm_eps = mm.rms_eps,
-        .rope_theta = mm.rope_freq_base,
-        .partial_rotary_factor = @as(f32, @floatFromInt(mm.rope_dim_count)) / @as(f32, @floatFromInt(@max(mm.key_length, 1))),
-        .full_attention_interval = mm.full_attention_interval,
-        .gdn_state_f32 = true,
-        .ngram_eos = idx.ple_meta.eos_token_id,
-        .hc_count = mm.hc_count,
-        .hc_lowrank = mm.hc_low_rank,
-        .has_ple = idx.has_ple_table or mm.ple_layer_idx != null,
-        .ple_layer_idx = mm.ple_layer_idx orelse 1,
-        .ple_conv_kernel = mm.ple_conv_kernel,
-        .num_experts = mm.expert_count,
-        .num_experts_per_tok = mm.expert_used_count,
-        .moe_intermediate_size = mm.expert_ffn_len,
-        .shared_expert_intermediate_size = mm.shared_ffn_len,
-        .num_nextn_predict_layers = mm.nextn_predict_layers,
-    };
-    cfg.addEos(idx.ple_meta.eos_token_id);
-    if (mm.tok_eos_token_id) |eid| cfg.addEos(eid);
-    if (mm.tok_eot_token_id) |eid| cfg.addEos(eid);
-    return cfg;
 }
 
 /// Decodes a single raw GGUF weight row (`ne0` elements) into `dst[0..ne0]` F32 losslessly.
@@ -1276,36 +955,30 @@ pub fn readTokenRowsF32(
     }
 }
 
-/// Exact Qwen4 Layer-1 PLE Engram lookup delegating directly to single-owner `ple_hash.NgramHash.rowIdsFromWindow` (#111 B2a):
-/// - If `per_layer_token_embd.weight` has `dims[0] == hidden_size`, falls back to direct row lookup.
-/// - If `dims[0] == 128` (`IQ4_NL` 16-head x 128-dim Engram table), builds `ple_hash.NgramHash`
-///   from GGUF metadata, computes per-head row IDs via `nh.rowIdsFromWindow`, reads 16 x 128-elem
-///   rows per token via the cached `pack_fs.Shard` handle, and concatenates into `out_f32`.
+/// Exact Qwen4 Layer-1 PLE Engram lookup delegating directly to the single-owner
+/// `ple_hash.NgramHash` built by `pack_config.loadPackConfig` (#111).
+/// Computes per-head row IDs via `nh.rowIdsFromWindow`, reads 16 x `head_dim` rows per token
+/// via the cached `pack_fs.Shard` handle, and concatenates into `out_f32`. Zero unhashed fallback.
 pub fn readPleEngramRowsF32(
     allocator: Allocator,
     idx: *const GgufIndex,
+    nh: *const ple_hash.NgramHash,
     prev_tokens: [2]u32,
     token_ids: []const u32,
     hidden_size: usize,
     out_f32: []f32,
 ) ParseError!void {
     const entry = idx.get("per_layer_token_embd.weight") orelse return error.MissingRequiredTensor;
-    if (entry.dims[0] == hidden_size) {
-        return readTokenRowsF32(allocator, idx, "per_layer_token_embd.weight", token_ids, hidden_size, out_f32);
-    }
-    const meta = idx.ple_meta;
+    try validatePleEngramTableEntry(entry, nh, hidden_size);
     const head_dim: usize = @intCast(entry.dims[0]);
-    const n_heads: usize = 16;
-    if (head_dim * n_heads != hidden_size) return error.InvalidTensorDims;
+    const n_heads: usize = nh.n_heads;
     if (out_f32.len < token_ids.len * hidden_size) return error.TruncatedHeader;
-    const nh = try meta.toNgramHash();
 
     const row_bytes: u64 = (entry.dims[0] / entry.ggml_type.blockSize()) * entry.ggml_type.blockBytes();
     const raw_row = try allocator.alloc(u8, @intCast(row_bytes));
     defer allocator.free(raw_row);
 
-    const n_rows: u64 = if (entry.n_dims >= 2) entry.dims[1] else 1;
-    if (n_rows < nh.total_rows) return error.InvalidTensorDims;
+    const n_rows: u64 = entry.dims[1];
     var p2: u32 = prev_tokens[0];
     var p1: u32 = prev_tokens[1];
     var row_ids: [16]i64 = undefined;
@@ -1549,80 +1222,85 @@ test "gguf_weights: E11 role-format gate accepts real Qwen4 layout and refuses u
     }
 
     // Real Qwen4 per-tensor format layout passes.
-    try validateQwen4GgufIndex(&idx, cfg);
+    try validateQwen4GgufIndex(&idx, cfg, null);
 
     // E11 mutants: Q6_K output.weight, BF16 ssm_beta_alpha, Q5_K attn_q, mismatched gate/up exps MUST fail closed.
     idx.tensors.getPtr("output.weight").?.ggml_type = .q6_k;
-    try std.testing.expectError(error.UnsupportedGgmlType, validateQwen4GgufIndex(&idx, cfg));
+    try std.testing.expectError(error.UnsupportedGgmlType, validateQwen4GgufIndex(&idx, cfg, null));
     idx.tensors.getPtr("output.weight").?.ggml_type = .q4_0;
 
     idx.tensors.getPtr("blk.0.ssm_beta_alpha.weight").?.ggml_type = .bf16;
-    try std.testing.expectError(error.UnsupportedGgmlType, validateQwen4GgufIndex(&idx, cfg));
+    try std.testing.expectError(error.UnsupportedGgmlType, validateQwen4GgufIndex(&idx, cfg, null));
     idx.tensors.getPtr("blk.0.ssm_beta_alpha.weight").?.ggml_type = .q8_0;
 
     idx.tensors.getPtr("blk.3.attn_q.weight").?.ggml_type = .q5_k;
-    try std.testing.expectError(error.UnsupportedGgmlType, validateQwen4GgufIndex(&idx, cfg));
+    try std.testing.expectError(error.UnsupportedGgmlType, validateQwen4GgufIndex(&idx, cfg, null));
     idx.tensors.getPtr("blk.3.attn_q.weight").?.ggml_type = .q4_0;
 
     idx.tensors.getPtr("blk.0.ffn_up_exps.weight").?.ggml_type = .q4_k;
-    try std.testing.expectError(error.UnsupportedGgmlType, validateQwen4GgufIndex(&idx, cfg));
+    try std.testing.expectError(error.UnsupportedGgmlType, validateQwen4GgufIndex(&idx, cfg, null));
     idx.tensors.getPtr("blk.0.ffn_up_exps.weight").?.ggml_type = .iq4_xs;
 
     // #69 P0-6 mutants: wrong tensor dimensions, missing QSA indexer when configured, and missing PLE when cfg.has_ple MUST fail closed.
     idx.tensors.getPtr("blk.3.attn_q.weight").?.dims[1] = 4096;
-    try std.testing.expectError(error.InvalidTensorDims, validateQwen4GgufIndex(&idx, cfg));
+    try std.testing.expectError(error.InvalidTensorDims, validateQwen4GgufIndex(&idx, cfg, null));
     idx.tensors.getPtr("blk.3.attn_q.weight").?.dims[1] = 8192;
 
     idx.tensors.getPtr("output.weight").?.dims[1] = 512;
-    try std.testing.expectError(error.InvalidTensorDims, validateQwen4GgufIndex(&idx, cfg));
+    try std.testing.expectError(error.InvalidTensorDims, validateQwen4GgufIndex(&idx, cfg, null));
     idx.tensors.getPtr("output.weight").?.dims[1] = 1024;
 
     var cfg_ple = cfg;
     cfg_ple.has_ple = true;
-    try std.testing.expectError(error.MissingRequiredTensor, validateQwen4GgufIndex(&idx, cfg_ple));
+    try std.testing.expectError(error.MissingRequiredTensor, validateQwen4GgufIndex(&idx, cfg_ple, null));
 
-    // B6 + #111 B2(b): 128-wide Engram PLE table without complete metadata or shorter than requiredTableRows() MUST fail closed.
+    // B6 + #111: 128-wide Engram PLE table without NgramHash or shorter than total_rows MUST fail closed.
     try put.add2(a, &idx.tensors, "per_layer_token_embd.weight", .iq4_nl, 128, 160_003_584);
     try put.add2(a, &idx.tensors, "blk.1.ple_key.weight", .bf16, 2048, 8192);
     try put.add2(a, &idx.tensors, "blk.1.ple_value.weight", .bf16, 2048, 2048);
     try put.add2(a, &idx.tensors, "blk.1.ple_conv1d.weight", .f16, 4, 8192);
-    try std.testing.expectError(error.InvalidTensorDims, validateQwen4GgufIndex(&idx, cfg_ple));
+    try std.testing.expectError(error.InvalidTensorDims, validateQwen4GgufIndex(&idx, cfg_ple, null));
 
-    // With complete PLE metadata, a table 1 row short fails closed and exact required rows passes;
+    // With single-owner NgramHash, a table 1 row short fails closed and exact required rows passes;
     // B2(c): optional ple_norm_{key,query,conv} of dims [2048] fails closed while [8192] passes.
-    idx.ple_meta = .{
-        .has_multipliers = true,
-        .has_offsets = true,
-        .has_vocab_sizes = true,
-        .multipliers = .{ 3, 5, 7 },
-        .head_offsets = .{ 0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150 },
-        .head_vocab_sizes = @splat(10),
+    var test_nh: ple_hash.NgramHash = .{
+        .ngram_size = 3,
+        .heads_per_ngram = 8,
+        .n_heads = 16,
+        .eos = 248044,
+        .total_rows = 160,
     };
+    test_nh.multipliers = .{ 3, 5, 7, 0, 0, 0, 0, 0 };
+    for (0..16) |i| {
+        test_nh.offsets[i] = @intCast(i * 10);
+        test_nh.vocab[i] = 10;
+    }
     idx.tensors.getPtr("per_layer_token_embd.weight").?.dims = .{ 128, 159, 1, 1 };
-    try std.testing.expectError(error.InvalidTensorDims, validateQwen4GgufIndex(&idx, cfg_ple));
+    try std.testing.expectError(error.InvalidTensorDims, validateQwen4GgufIndex(&idx, cfg_ple, test_nh));
     idx.tensors.getPtr("per_layer_token_embd.weight").?.dims = .{ 128, 160, 1, 1 };
-    try validateQwen4GgufIndex(&idx, cfg_ple);
+    try validateQwen4GgufIndex(&idx, cfg_ple, test_nh);
 
     try put.add1(a, &idx.tensors, "blk.1.ple_norm_key.weight", .f32, 2048);
-    try std.testing.expectError(error.InvalidTensorDims, validateQwen4GgufIndex(&idx, cfg_ple));
+    try std.testing.expectError(error.InvalidTensorDims, validateQwen4GgufIndex(&idx, cfg_ple, test_nh));
     idx.tensors.getPtr("blk.1.ple_norm_key.weight").?.dims[0] = 8192;
-    try validateQwen4GgufIndex(&idx, cfg_ple);
+    try validateQwen4GgufIndex(&idx, cfg_ple, test_nh);
 
-    // Token-indexed [h, vocab] PLE table passes; B3 mutants (ple_conv_kernel != 4, dims (6, 8192)) fail closed.
+    // #111: Unhashed [h, vocab] PLE table MUST fail closed (no silent unhashed fallback).
     idx.tensors.getPtr("per_layer_token_embd.weight").?.dims = .{ 2048, 1024, 1, 1 };
-    try validateQwen4GgufIndex(&idx, cfg_ple);
+    try std.testing.expectError(error.InvalidTensorDims, validateQwen4GgufIndex(&idx, cfg_ple, test_nh));
+    idx.tensors.getPtr("per_layer_token_embd.weight").?.dims = .{ 128, 160, 1, 1 };
 
     var cfg_ple_k6 = cfg_ple;
     cfg_ple_k6.ple_conv_kernel = 6;
-    try std.testing.expectError(error.InvalidTensorDims, validateQwen4GgufIndex(&idx, cfg_ple_k6));
+    try std.testing.expectError(error.InvalidTensorDims, validateQwen4GgufIndex(&idx, cfg_ple_k6, test_nh));
 
     idx.tensors.getPtr("blk.1.ple_conv1d.weight").?.dims[0] = 6;
-    try std.testing.expectError(error.InvalidTensorDims, validateQwen4GgufIndex(&idx, cfg_ple));
+    try std.testing.expectError(error.InvalidTensorDims, validateQwen4GgufIndex(&idx, cfg_ple, test_nh));
     idx.tensors.getPtr("blk.1.ple_conv1d.weight").?.dims[0] = 4;
 
     const removed_iq = idx.tensors.fetchRemove("blk.3.indexer.q_proj.weight").?;
     defer a.free(removed_iq.key);
-    try std.testing.expectError(error.MissingRequiredTensor, validateQwen4GgufIndex(&idx, cfg));
+    try std.testing.expectError(error.MissingRequiredTensor, validateQwen4GgufIndex(&idx, cfg, null));
 }
 
 test "gguf_weights: #69 indexGgufDir rejects truncated shard payload and computes exact alignedDeviceWeightBytes" {
@@ -1886,24 +1564,13 @@ test "gguf_weights (#111 B1/B2): quickformats metadata, loadConfigFromGgufDir, p
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(dir_path);
 
-    // Verify loadConfigFromGgufDir extracts config via quickformats metadata.
-    const cfg_loaded = try loadConfigFromGgufDir(a, dir_path);
-    try std.testing.expectEqual(@as(u32, 40), cfg_loaded.num_hidden_layers);
-    try std.testing.expectEqual(@as(u32, 1), cfg_loaded.num_nextn_predict_layers);
-    try std.testing.expectEqual(@as(u32, 2048), cfg_loaded.hidden_size);
-    try std.testing.expectEqual(@as(u32, 32), cfg_loaded.vocab_size);
-    try std.testing.expectEqual(@as(u32, 256), cfg_loaded.num_experts);
-    try std.testing.expect(cfg_loaded.has_ple);
-    try std.testing.expectEqual(@as(u32, 1), cfg_loaded.ple_layer_idx.?);
-    try std.testing.expectEqual(eos, cfg_loaded.ngram_eos);
-
-    // 2. B2(a): Verify readPleEngramRowsF32 matches ple_hash.NgramHash.rowIdsFromWindow across BOS & EOS cut.
+    // 1. Verify readPleEngramRowsF32 matches ple_hash.NgramHash.rowIdsFromWindow across BOS & EOS cut.
     var idx = try indexGgufDir(a, dir_path);
     defer idx.deinit();
     const seq = [_]u32{ 11, eos, 29, 41 };
     const out_rows = try a.alloc(f32, seq.len * 2048);
     defer a.free(out_rows);
-    try readPleEngramRowsF32(a, &idx, .{ eos, 7 }, &seq, 2048, out_rows);
+    try readPleEngramRowsF32(a, &idx, &nh_ref, .{ eos, 7 }, &seq, 2048, out_rows);
 
     var p2: u32 = eos;
     var p1: u32 = 7;
@@ -1918,13 +1585,12 @@ test "gguf_weights (#111 B1/B2): quickformats metadata, loadConfigFromGgufDir, p
         p1 = tok;
     }
 
-    // 3. B2(b) red-first: Engram table shorter than `max(head_offsets + head_vocab_sizes)` MUST be
-    //    refused at validate time (before open succeeds and fails mid-request with TokenOutOfRange).
+    // 2. B2(b) red-first: Engram table shorter than `nh.total_rows` MUST be refused at validate time.
     var short_ent = idx.get("per_layer_token_embd.weight").?;
     short_ent.dims[1] = req_rows - 1;
-    try std.testing.expectError(error.InvalidTensorDims, idx.ple_meta.validatePleTableEntry(short_ent, 2048, 32));
+    try std.testing.expectError(error.InvalidTensorDims, validatePleEngramTableEntry(short_ent, &nh_ref, 2048));
     short_ent.dims[1] = req_rows;
-    try idx.ple_meta.validatePleTableEntry(short_ent, 2048, 32);
+    try validatePleEngramTableEntry(short_ent, &nh_ref, 2048);
 
     // 4. B2(c) red-first: ple_norm_{key,query,conv} with dims [h] (2048) instead of [4*h] (8192)
     //    MUST fail closed at validate time (qs_fusion_hc_norm_q8_f32 reads 4*h floats).

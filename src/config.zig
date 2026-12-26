@@ -138,12 +138,50 @@ pub const QuantMap = struct {
 
 pub const QuantConfig = QuantMap;
 
+pub const TrunkFormat = enum {
+    hint8,
+    oq4e,
+    bf16,
+    rdna_gguf,
+};
+
+pub const Hint8ExpertFormat = enum {
+    unspecified,
+    hint8,
+    hint4l_g16,
+
+    pub fn jsonName(self: Hint8ExpertFormat) []const u8 {
+        return switch (self) {
+            .unspecified => "unspecified",
+            .hint8 => "hint8",
+            .hint4l_g16 => "hint4l-g16",
+        };
+    }
+};
+
+/// Single owner of GDN SSM recurrent-state precision.
+/// HINT8 trunks serve BF16 state; oQ4e and plain BF16 keep F32 (matching stock MLX).
+/// `text_config.mamba_ssm_dtype` is intentionally NOT used because both published
+/// HINT8/HINT4L packs carry `"float32"` from the source model while serving BF16 state.
+pub fn gdnStateF32ForTrunk(trunk: TrunkFormat) bool {
+    return switch (trunk) {
+        .hint8 => false,
+        .oq4e, .bf16, .rdna_gguf => true,
+    };
+}
+
 pub const Hint8Quant = struct {
     enabled: bool = false,
+    expert_format: Hint8ExpertFormat = .unspecified,
     is_hint4l_experts: bool = false,
     block_size: u32 = 256,
     hadamard: u32 = 256,
 };
+
+/// Published models have at most 8192.
+const MAX_ROW_WIDTH: u64 = 1 << 24;
+/// Published models have 10 million.
+const MAX_NGRAM_VOCAB: u64 = std.math.maxInt(u32);
 
 pub const Config = struct {
     model_type: []const u8 = "",
@@ -237,6 +275,44 @@ pub const Config = struct {
         return if (self.ple_table_dir_len > 0) self.ple_table_dir_buf[0..self.ple_table_dir_len] else null;
     }
 
+    /// Refuses values that later code would divide by, convert or multiply without a check.
+    fn validate(self: *const Config) error{InvalidGeometry}!void {
+        // The executors have tables of this fixed length: one kind for the full-attention layers, counted
+        // here, and one for the GDN layers, which `routes/types.zig` counts (`MAX_GDN_LAYERS`).
+        const table_len = self.layer_is_global.len;
+        if (self.num_hidden_layers > 2 * table_len) return error.InvalidGeometry;
+        if (self.has_explicit_layer_types and self.num_hidden_layers > table_len) return error.InvalidGeometry;
+        var full_layers: usize = 0;
+        for (0..self.num_hidden_layers) |layer| {
+            if (self.isFullAttnLayer(@intCast(layer))) full_layers += 1;
+        }
+        if (full_layers > table_len) return error.InvalidGeometry;
+        const rotary = self.partial_rotary_factor;
+        if (!(rotary >= 0.0 and rotary <= 1.0)) return error.InvalidGeometry;
+        for ([_]f32{ self.rms_norm_eps, self.rope_theta }) |v| {
+            if (!std.math.isFinite(v) or v <= 0.0) return error.InvalidGeometry;
+        }
+        // Row widths of tensors, which have `i32` dimensions. The limit leaves room for small factors in
+        // later code, for example for the gate that is stored with the queries.
+        const widths = [_][2]u32{
+            .{ @max(self.hc_count, 1), self.hidden_size },
+            .{ self.num_attention_heads, self.head_dim },
+            .{ @max(self.qsa.n_heads, 1), self.qsa.head_dim },
+        };
+        for (widths) |w| {
+            if (@as(u64, w[0]) * w[1] > MAX_ROW_WIDTH) return error.InvalidGeometry;
+        }
+        if (self.num_experts > 0 and self.num_experts_per_tok > self.num_experts) return error.InvalidGeometry;
+        if (self.has_ple) {
+            const p = self.ple;
+            if (p.ngram_size < 2 or p.ngram_size > ple_hash.MAX_NGRAM_SIZE) return error.InvalidGeometry;
+            if (p.heads_per_ngram == 0 or p.heads_per_ngram > ple_hash.MAX_HEADS / (p.ngram_size - 1)) return error.InvalidGeometry;
+            // The hash searches primes from the base upward, which takes far too long for a huge base.
+            if (p.ngram_vocab_size_base < 2 or p.ngram_vocab_size_base > MAX_NGRAM_VOCAB) return error.InvalidGeometry;
+            if (p.divisible_by == 0 or p.divisible_by > MAX_NGRAM_VOCAB) return error.InvalidGeometry;
+        }
+    }
+
     pub fn rotaryDims(self: Config) u32 {
         const rd_f = @round(@as(f32, @floatFromInt(self.head_dim)) * self.partial_rotary_factor);
         var rd: u32 = @intFromFloat(@max(0.0, rd_f));
@@ -253,6 +329,8 @@ pub const ParseError = error{
     MissingRequiredField,
     InvalidGeometry,
     UnsupportedQuantMode,
+    /// `hint4l_quant.expert_format` is missing, non-string, unsupported, or contradictory.
+    InvalidExpertFormat,
     /// `ple_ngram_table.dir` is not one plain folder name.
     InvalidPleTableDir,
     /// `config.json` exists but cannot be read.
@@ -296,6 +374,13 @@ fn getF32(obj: std.json.ObjectMap, key: []const u8) ?f32 {
         .integer => |i| @floatFromInt(i),
         else => null,
     };
+}
+
+fn parseExpertFormatValue(v: std.json.Value) ParseError!Hint8ExpertFormat {
+    if (v != .string) return error.InvalidExpertFormat;
+    if (std.mem.eql(u8, v.string, "hint4l-g16")) return .hint4l_g16;
+    if (std.mem.eql(u8, v.string, "hint8")) return .hint8;
+    return error.InvalidExpertFormat;
 }
 
 fn parseQuantMode(obj: std.json.ObjectMap, fallback: AffineQuantMode) ParseError!AffineQuantMode {
@@ -484,8 +569,8 @@ pub fn parseConfigJson(allocator: Allocator, raw: []const u8) ParseError!Config 
         if (lt == .array) {
             cfg.has_explicit_layer_types = true;
             for (lt.array.items, 0..) |item, i| {
-                if (i >= cfg.layer_is_global.len) break;
-                if (item == .string) cfg.layer_is_global[i] = std.mem.eql(u8, item.string, "full_attention");
+                if (i >= cfg.layer_is_global.len or item != .string) return error.InvalidGeometry;
+                cfg.layer_is_global[i] = std.mem.eql(u8, item.string, "full_attention");
             }
         }
     }
@@ -526,11 +611,9 @@ pub fn parseConfigJson(allocator: Allocator, raw: []const u8) ParseError!Config 
     if (text_obj.get("ple_layer_ids") orelse root.get("ple_layer_ids")) |pv| {
         if (pv == .array and pv.array.items.len > 0) {
             cfg.has_ple = true;
-            if (pv.array.items[0] == .integer and pv.array.items[0].integer >= 1) {
-                const id_u32 = std.math.cast(u32, pv.array.items[0].integer) orelse return error.InvalidGeometry;
-                if (id_u32 > cfg.num_hidden_layers) return error.InvalidGeometry;
-                cfg.ple_layer_idx = id_u32 - 1;
-            }
+            const id = pv.array.items[0];
+            if (id != .integer or id.integer < 1 or id.integer > cfg.num_hidden_layers) return error.InvalidGeometry;
+            cfg.ple_layer_idx = @intCast(id.integer - 1);
         }
     }
     if (getU32(text_obj, "ple_conv_kernel_size") orelse getU32(root, "ple_conv_kernel_size")) |v| {
@@ -576,34 +659,53 @@ pub fn parseConfigJson(allocator: Allocator, raw: []const u8) ParseError!Config 
         }
     }
 
-    // Stock MLX keeps the recurrent state in F32. Only the HINT4L preset below rounds it to BF16.
-    cfg.gdn_state_f32 = true;
+    // GDN state precision follows the trunk format via `gdnStateF32ForTrunk`.
+    // `text_config.mamba_ssm_dtype` is intentionally ignored (published HINT8/HINT4L packs
+    // retain `"float32"` from the base model while serving BF16 GDN state).
+    cfg.gdn_state_f32 = gdnStateF32ForTrunk(.bf16);
 
     // Detect pack format (`hint8`, `rdna_gguf`, or `oq4e`).
-    const has_hint4l = root.get("hint4l_quant") != null or text_obj.get("hint4l_quant") != null;
-    const has_hint8 = root.get("hint8_quant") != null or text_obj.get("hint8_quant") != null;
+    const h4_val = root.get("hint4l_quant") orelse text_obj.get("hint4l_quant");
+    const h8_val = root.get("hint8_quant") orelse text_obj.get("hint8_quant");
     const has_gguf = root.get("gguf_quant") != null or text_obj.get("gguf_quant") != null or
         root.get("rdna_gguf") != null or text_obj.get("rdna_gguf") != null;
-    if (has_hint4l or has_hint8) {
+    if (h4_val != null or h8_val != null) {
         cfg.pack_format = .hint8;
         cfg.hint8.enabled = true;
-        cfg.hint8.is_hint4l_experts = has_hint4l;
-        // Match served plugin presets: HINT4L packs use BF16 GDN SSM state (`MLX_SERVE_GDN_STATE_F32=0`)
-        // while pure HINT8 packs default to F32 SSM state.
-        cfg.gdn_state_f32 = !has_hint4l;
-        const hq_val = root.get("hint4l_quant") orelse root.get("hint8_quant") orelse text_obj.get("hint4l_quant") orelse text_obj.get("hint8_quant");
-        if (hq_val) |hv| {
-            if (hv == .object) {
+        cfg.gdn_state_f32 = gdnStateF32ForTrunk(.hint8);
+
+        var parsed_ef: Hint8ExpertFormat = .unspecified;
+        if (h4_val) |hv| {
+            if (hv != .object) return error.InvalidExpertFormat;
+            const ef_v = hv.object.get("expert_format") orelse return error.InvalidExpertFormat;
+            parsed_ef = try parseExpertFormatValue(ef_v);
+            if (getU32(hv.object, "block_size")) |bs| cfg.hint8.block_size = bs;
+            if (getU32(hv.object, "hadamard")) |h| cfg.hint8.hadamard = h;
+        }
+        if (h8_val) |hv| {
+            if (hv != .object) return error.InvalidExpertFormat;
+            if (hv.object.get("expert_format")) |ef_v| {
+                const h8_ef = try parseExpertFormatValue(ef_v);
+                if (parsed_ef != .unspecified and parsed_ef != h8_ef) return error.InvalidExpertFormat;
+                parsed_ef = h8_ef;
+            } else if (parsed_ef == .unspecified) {
+                parsed_ef = .hint8;
+            }
+            if (h4_val == null) {
                 if (getU32(hv.object, "block_size")) |bs| cfg.hint8.block_size = bs;
                 if (getU32(hv.object, "hadamard")) |h| cfg.hint8.hadamard = h;
             }
         }
+        cfg.hint8.expert_format = parsed_ef;
+        cfg.hint8.is_hint4l_experts = (parsed_ef == .hint4l_g16);
     } else if (has_gguf) {
         cfg.pack_format = .rdna_gguf;
+        cfg.gdn_state_f32 = gdnStateF32ForTrunk(.rdna_gguf);
     } else if (root.get("quantization") orelse text_obj.get("quantization") orelse root.get("quantization_config") orelse text_obj.get("quantization_config")) |qv| {
         if (qv == .object) {
             cfg.pack_format = .oq4e;
             cfg.affine.enabled = true;
+            cfg.gdn_state_f32 = gdnStateF32ForTrunk(.oq4e);
             if (getU32(qv.object, "bits")) |b| cfg.affine.bits = b;
             if (getU32(qv.object, "group_size")) |gs| cfg.affine.group_size = gs;
             cfg.affine.mode = try parseQuantMode(qv.object, cfg.affine.mode);
@@ -614,8 +716,10 @@ pub fn parseConfigJson(allocator: Allocator, raw: []const u8) ParseError!Config 
         // Unquantized BF16 Qwen4 checkpoint uses the BF16 (`oq4e`) route.
         cfg.pack_format = .oq4e;
         cfg.affine.enabled = false;
+        cfg.gdn_state_f32 = gdnStateF32ForTrunk(.bf16);
     }
 
+    try cfg.validate();
     return cfg;
 }
 
@@ -644,6 +748,69 @@ pub fn mergeGenerationConfigJson(allocator: Allocator, cfg: *Config, raw: []cons
         },
         else => {},
     };
+}
+
+test "config (#44): values that would overflow, trap or run forever are refused" {
+    const testing = std.testing;
+    const base = "{\"model_type\":\"qwen4_moe\",\"vocab_size\":512,\"hidden_size\":2048,\"num_hidden_layers\":4," ++
+        "\"num_attention_heads\":16,\"num_key_value_heads\":2,\"head_dim\":256";
+    const cases = [_]struct { extra: []const u8, ok: bool }{
+        .{ .extra = "", .ok = true },
+        .{ .extra = ",\"partial_rotary_factor\":0", .ok = true },
+        .{ .extra = ",\"partial_rotary_factor\":1.0", .ok = true },
+        .{ .extra = ",\"partial_rotary_factor\":1e30", .ok = false },
+        .{ .extra = ",\"partial_rotary_factor\":-0.5", .ok = false },
+        .{ .extra = ",\"rope_parameters\":{\"partial_rotary_factor\":1e300}", .ok = false },
+        .{ .extra = ",\"rms_norm_eps\":0", .ok = false },
+        .{ .extra = ",\"rms_norm_eps\":1e300", .ok = false },
+        .{ .extra = ",\"rope_theta\":-1", .ok = false },
+        .{ .extra = ",\"num_experts\":8,\"num_experts_per_tok\":8", .ok = true },
+        .{ .extra = ",\"num_experts\":8,\"num_experts_per_tok\":9", .ok = false },
+        .{ .extra = ",\"ple_layer_ids\":[1]", .ok = true },
+        .{ .extra = ",\"ple_layer_ids\":[4]", .ok = true },
+        .{ .extra = ",\"ple_layer_ids\":[5]", .ok = false },
+        // Before, 0 meant "layer 1".
+        .{ .extra = ",\"ple_layer_ids\":[0]", .ok = false },
+        .{ .extra = ",\"ple_layer_ids\":[\"1\"]", .ok = false },
+        .{ .extra = ",\"ple_layer_ids\":[1],\"ngram_vocab_size_base\":10000000", .ok = true },
+        .{ .extra = ",\"ple_layer_ids\":[1],\"ngram_vocab_size_base\":9223372036854775807", .ok = false },
+        .{ .extra = ",\"ple_layer_ids\":[1],\"make_ngram_vocab_size_divisible_by\":0", .ok = false },
+        .{ .extra = ",\"ple_layer_ids\":[1],\"heads_per_ngram\":4294967295", .ok = false },
+        .{ .extra = ",\"ple_layer_ids\":[1],\"ngram_size\":9", .ok = false },
+        .{ .extra = ",\"layer_types\":[\"linear_attention\",\"full_attention\"]", .ok = true },
+        .{ .extra = ",\"layer_types\":[1,2]", .ok = false },
+        .{ .extra = ",\"hc_count\":4294967295", .ok = false },
+    };
+    for (cases) |c| {
+        const json = try std.mem.concat(testing.allocator, u8, &.{ base, c.extra, "}" });
+        defer testing.allocator.free(json);
+        errdefer std.debug.print("{s}\n", .{json});
+        if (c.ok) {
+            _ = (try parseConfigJson(testing.allocator, json)).rotaryDims();
+        } else {
+            try testing.expectError(error.InvalidGeometry, parseConfigJson(testing.allocator, json));
+        }
+    }
+    const layer_cases = [_]struct { layers: u32, extra: []const u8, ok: bool }{
+        .{ .layers = 128, .extra = "\"full_attention_interval\":1", .ok = true },
+        .{ .layers = 129, .extra = "\"full_attention_interval\":1", .ok = false },
+        // 42 full-attention and 128 GDN layers.
+        .{ .layers = 170, .extra = "\"full_attention_interval\":4", .ok = true },
+        .{ .layers = 257, .extra = "\"full_attention_interval\":4", .ok = false },
+        // The kind of layer 129 would be a guess.
+        .{ .layers = 129, .extra = "\"layer_types\":[\"linear_attention\"]", .ok = false },
+    };
+    for (layer_cases) |c| {
+        const json = try std.fmt.allocPrint(testing.allocator, "{{\"model_type\":\"qwen4_moe\",\"vocab_size\":512,\"hidden_size\":2048," ++
+            "\"num_attention_heads\":16,\"num_hidden_layers\":{d},{s}}}", .{ c.layers, c.extra });
+        defer testing.allocator.free(json);
+        errdefer std.debug.print("{s}\n", .{json});
+        if (c.ok) {
+            _ = try parseConfigJson(testing.allocator, json);
+        } else {
+            try testing.expectError(error.InvalidGeometry, parseConfigJson(testing.allocator, json));
+        }
+    }
 }
 
 test "config: parses HINT4L/HINT8 pack and detects PackFormat.hint8" {
@@ -750,4 +917,72 @@ test "config: mergeGenerationConfigJson adds <|im_end|> stop id without changing
     try testing.expect(cfg.isEos(248044));
     try testing.expectEqual(@as(u32, 248044), cfg.ngram_eos);
     try testing.expectEqual(@as(u8, 2), cfg.num_eos_tokens);
+}
+
+test "config (#98): expert_format and GDN state precision come from stated fields, never section presence" {
+    const testing = std.testing;
+    const base_text =
+        \\"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"mamba_ssm_dtype":"float32",
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512}
+    ;
+
+    // 1. Published HINT4L pack: hint4l_quant with expert_format="hint4l-g16" -> HINT4L experts + BF16 GDN state.
+    const cfg_h4l = try parseConfigJson(
+        testing.allocator,
+        "{" ++ base_text ++ ",\"hint4l_quant\":{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4l-g16\",\"block_size\":256,\"hadamard\":256}}",
+    );
+    try testing.expectEqual(route.PackFormat.hint8, cfg_h4l.pack_format);
+    try testing.expectEqual(Hint8ExpertFormat.hint4l_g16, cfg_h4l.hint8.expert_format);
+    try testing.expect(cfg_h4l.hint8.is_hint4l_experts);
+    try testing.expect(!cfg_h4l.gdn_state_f32);
+
+    // 2. Published HINT8 pack WITH hint4l_quant section (expert_format="hint8"):
+    //    is_hint4l_experts MUST be false and GDN state MUST be BF16 (ignoring mamba_ssm_dtype="float32").
+    const cfg_h8_with_sec = try parseConfigJson(
+        testing.allocator,
+        "{" ++ base_text ++ ",\"hint4l_quant\":{\"trunk_format\":\"hint8\",\"expert_format\":\"hint8\",\"block_size\":256,\"hadamard\":256}}",
+    );
+    try testing.expectEqual(route.PackFormat.hint8, cfg_h8_with_sec.pack_format);
+    try testing.expectEqual(Hint8ExpertFormat.hint8, cfg_h8_with_sec.hint8.expert_format);
+    try testing.expect(!cfg_h8_with_sec.hint8.is_hint4l_experts);
+    try testing.expect(!cfg_h8_with_sec.gdn_state_f32);
+
+    // 3. HINT8 pack WITHOUT hint4l_quant section (hint8_quant only):
+    //    is_hint4l_experts=false AND GDN state MUST still be BF16 (follows HINT8 trunk, not section presence).
+    const cfg_h8_no_h4l = try parseConfigJson(
+        testing.allocator,
+        "{" ++ base_text ++ ",\"hint8_quant\":{\"format\":\"hint8\",\"block_size\":256,\"hadamard\":256}}",
+    );
+    try testing.expectEqual(route.PackFormat.hint8, cfg_h8_no_h4l.pack_format);
+    try testing.expectEqual(Hint8ExpertFormat.hint8, cfg_h8_no_h4l.hint8.expert_format);
+    try testing.expect(!cfg_h8_no_h4l.hint8.is_hint4l_experts);
+    try testing.expect(!cfg_h8_no_h4l.gdn_state_f32);
+
+    // 4. oQ4e and plain BF16 keep F32 GDN state via the same single-owner function.
+    const cfg_oq4e = try parseConfigJson(testing.allocator, "{" ++ base_text ++ ",\"quantization\":{\"bits\":4,\"group_size\":64}}");
+    try testing.expect(cfg_oq4e.gdn_state_f32);
+    const cfg_bf16 = try parseConfigJson(testing.allocator, "{" ++ base_text ++ "}");
+    try testing.expect(cfg_bf16.gdn_state_f32);
+    try testing.expect(!gdnStateF32ForTrunk(.hint8));
+    try testing.expect(gdnStateF32ForTrunk(.oq4e));
+    try testing.expect(gdnStateF32ForTrunk(.bf16));
+
+    // 5. Missing, unsupported, non-string, or contradictory expert_format refused fail-closed.
+    try testing.expectError(
+        error.InvalidExpertFormat,
+        parseConfigJson(testing.allocator, "{" ++ base_text ++ ",\"hint4l_quant\":{\"trunk_format\":\"hint8\"}}"),
+    );
+    try testing.expectError(
+        error.InvalidExpertFormat,
+        parseConfigJson(testing.allocator, "{" ++ base_text ++ ",\"hint4l_quant\":{\"expert_format\":\"hint4l-g32\"}}"),
+    );
+    try testing.expectError(
+        error.InvalidExpertFormat,
+        parseConfigJson(testing.allocator, "{" ++ base_text ++ ",\"hint4l_quant\":{\"expert_format\":4}}"),
+    );
+    try testing.expectError(
+        error.InvalidExpertFormat,
+        parseConfigJson(testing.allocator, "{" ++ base_text ++ ",\"hint4l_quant\":{\"expert_format\":\"hint4l-g16\"},\"hint8_quant\":{\"expert_format\":\"hint8\"}}"),
+    );
 }

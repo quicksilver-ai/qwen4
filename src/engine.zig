@@ -13,24 +13,29 @@ const route = @import("route.zig");
 const kv_cache = @import("kv_cache.zig");
 const routes = @import("routes/root.zig");
 const ple_hash = @import("shared/ple_hash.zig");
-const gguf_weights = @import("shared/gguf_weights.zig");
+const pack_config = @import("shared/pack_config.zig");
 const suppress = @import("shared/suppress.zig");
-const pack_fs = @import("shared/pack_fs.zig");
 const call_telemetry = @import("shared/call_telemetry.zig");
 
 pub const OpenParams = struct {
     model_dir: []const u8,
+    host_config_json: []const u8 = "",
     options_json: []const u8 = "",
     context_window: u32 = 16384,
     max_concurrent: u32 = 1,
     memory_budget_bytes: u64 = 0,
-    eos_token_id: ?u32 = null,
 };
 
 pub const SlotState = struct {
     in_use: bool = false,
+    usable: bool = false,
     req_id: u64 = 0,
     seq_len: u32 = 0,
+};
+
+pub const RewindAction = enum {
+    noop,
+    full_reset,
 };
 
 pub const ProbeResult = struct {
@@ -39,8 +44,7 @@ pub const ProbeResult = struct {
     model_type: []const u8,
 };
 
-pub const OpenError = config.ParseError || route.ParseError || route.ResolveError || routes.types.ValidationError || suppress.SuppressMaskError || error{
-    ConfigFileNotFound,
+pub const OpenError = pack_config.LoadError || route.ParseError || route.ResolveError || routes.types.ValidationError || suppress.SuppressMaskError || error{
     InvalidConcurrency,
     InvalidContextWindow,
     InvalidQwen4NgramSize,
@@ -52,6 +56,9 @@ pub const SlotError = error{
     NoFreeSlots,
     InvalidSlot,
     InvalidRewindLength,
+    SlotUnusable,
+    PositionMismatch,
+    ContextOverflow,
 };
 
 pub const Engine = struct {
@@ -71,64 +78,44 @@ pub const Engine = struct {
     suppress_mask: ?[]bool = null,
     telemetry: call_telemetry.CallTelemetry = .{},
 
-    /// Lightweight discovery probe matching `QsModelVtable.probe`.
-    pub fn probeConfigJson(allocator: Allocator, config_json: []const u8) ProbeResult {
-        const cfg = config.parseConfigJson(allocator, config_json) catch {
+    /// Lightweight discovery probe matching `QsModelVtable.probe`, delegating to single-owner
+    /// `pack_config.loadPackConfig` (#111).
+    pub fn probePack(allocator: Allocator, model_dir: []const u8, host_config_json: []const u8, diag: *pack_config.PackConfigDiag) ProbeResult {
+        var loaded = pack_config.loadPackConfig(allocator, model_dir, host_config_json, diag) catch {
             return .{ .supported = false, .pack_format = .unknown, .model_type = "" };
         };
+        defer loaded.deinit(allocator);
         return .{
-            .supported = cfg.pack_format != .unknown,
-            .pack_format = cfg.pack_format,
-            .model_type = cfg.model_type,
+            .supported = loaded.cfg.pack_format != .unknown,
+            .pack_format = loaded.cfg.pack_format,
+            .model_type = loaded.cfg.model_type,
         };
     }
 
-    fn readConfigFile(allocator: Allocator, pack: *const pack_fs.ModelPack, name: []const u8, max_bytes: usize) OpenError!?[]u8 {
-        return pack.readOptional(allocator, name, max_bytes) catch |err| switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            else => error.ConfigReadFailed,
-        };
+    /// Lightweight discovery probe over raw `config.json` bytes (no `model_dir`).
+    pub fn probeConfigJson(allocator: Allocator, config_json: []const u8) ProbeResult {
+        var diag: pack_config.PackConfigDiag = .{ .emit_logs = false };
+        return probePack(allocator, "", config_json, &diag);
     }
 
-    /// Opens a Qwen4 engine from `params.model_dir/config.json`, resolving the execution route
-    /// (`auto`, `hint8`, or `oq4e`) fail-closed and validating total concurrent slot memory budget.
+    /// Opens a Qwen4 engine from `params.model_dir`, calling single-owner `pack_config.loadPackConfig`
+    /// once per open and resolving the execution route (`auto`, `hint8`, `oq4e`, or `rdna_gguf`)
+    /// fail-closed.
     pub fn openFromDir(allocator: Allocator, params: OpenParams) OpenError!Engine {
+        var diag: pack_config.PackConfigDiag = .{};
+        return openFromDirWithDiag(allocator, params, &diag);
+    }
+
+    pub fn openFromDirWithDiag(allocator: Allocator, params: OpenParams, diag: *pack_config.PackConfigDiag) OpenError!Engine {
         if (params.max_concurrent == 0) return error.InvalidConcurrency;
         if (params.context_window == 0) return error.InvalidContextWindow;
 
         var opts = try route.parseOptionsJson(allocator, params.options_json);
         defer opts.deinit(allocator);
 
-        var pack = pack_fs.ModelPack.open(allocator, params.model_dir) catch |err| return switch (err) {
-            error.NotFound => error.ConfigFileNotFound,
-            error.OutOfMemory => error.OutOfMemory,
-            else => error.ConfigReadFailed,
-        };
-        defer pack.deinit();
-        var cfg: config.Config = undefined;
-        const cfg_bytes_opt = try readConfigFile(allocator, &pack, "config.json", 2 * 1024 * 1024);
-        defer if (cfg_bytes_opt) |b| allocator.free(b);
-        if (cfg_bytes_opt) |cfg_bytes| {
-            cfg = try config.parseConfigJson(allocator, cfg_bytes);
-        } else {
-            const has_gguf = gguf_weights.probeGgufWeights(allocator, params.model_dir) catch |err| return switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                else => error.ConfigReadFailed,
-            };
-            if (!has_gguf) return error.ConfigFileNotFound;
-            cfg = gguf_weights.loadConfigFromGgufDir(allocator, params.model_dir) catch |err| return switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                else => error.ConfigReadFailed,
-            };
-        }
-
-        // Merge optional `generation_config.json` `eos_token_id` into the stop set ONLY
-        // (preserving `cfg.ngram_eos` from `config.json` for PLE n-gram hashing).
-        // Missing `generation_config.json` is allowed; unreadable or malformed files fail closed.
-        if (try readConfigFile(allocator, &pack, "generation_config.json", 256 * 1024)) |gen_bytes| {
-            defer allocator.free(gen_bytes);
-            try config.mergeGenerationConfigJson(allocator, &cfg, gen_bytes);
-        }
+        var loaded = try pack_config.loadPackConfig(allocator, params.model_dir, params.host_config_json, diag);
+        defer loaded.deinit(allocator);
+        const cfg = loaded.cfg;
 
         const active_route = try route.resolveRoute(opts.route, cfg.pack_format);
         const raw_chunk = route.resolvePrefillChunk(opts.prefill_chunk, params.context_window);
@@ -144,24 +131,10 @@ pub const Engine = struct {
             params.memory_budget_bytes / @as(u64, params.max_concurrent);
         const summary = try routes.validateAndSummarizeRoute(active_route, cfg, params.context_window, per_slot_budget);
 
-        var ple_ng: ?ple_hash.NgramHash = null;
-        if (cfg.has_ple) {
-            ple_ng = try ple_hash.NgramHash.init(
-                cfg.vocab_size,
-                cfg.ple.ngram_size,
-                cfg.ple.heads_per_ngram,
-                cfg.ple.ngram_vocab_size_base,
-                cfg.ple.divisible_by,
-                cfg.ple.seed,
-                0,
-                params.eos_token_id orelse cfg.ngram_eos,
-            );
-        }
-
         var suppress_built = try suppress.buildSuppressMaskFromModelDir(
             allocator,
             params.model_dir,
-            cfg_bytes_opt orelse "",
+            loaded.raw_config_json,
             cfg.eos_token_ids[0..cfg.num_eos_tokens],
             cfg.vocab_size,
             false,
@@ -185,7 +158,7 @@ pub const Engine = struct {
             .prefill_router_requested = opts.prefill_router,
             .prefill_router = opts.effectivePrefillRouter(),
             .slots = slots,
-            .ple_ngram = ple_ng,
+            .ple_ngram = loaded.ple_ngram,
             .suppress_mask = if (suppress_built) |sb| sb.mask else null,
         };
     }
@@ -206,25 +179,81 @@ pub const Engine = struct {
     pub fn allocSlot(self: *Engine, req_id: u64) SlotError!u32 {
         for (self.slots, 0..) |*sl, idx| {
             if (!sl.in_use) {
-                sl.* = .{ .in_use = true, .req_id = req_id, .seq_len = 0 };
+                sl.* = .{ .in_use = true, .usable = true, .req_id = req_id, .seq_len = 0 };
                 return @intCast(idx);
             }
         }
         return error.NoFreeSlots;
     }
 
-    pub fn advanceSlot(self: *Engine, slot: u32, delta_tokens: u32) SlotError!u32 {
+    /// Validates that `slot` is allocated, usable, at `expected_pos` (when provided), and has
+    /// room for `delta_tokens` WITHOUT mutating `usable` or `seq_len`.
+    /// Called by pre-GPU refusal guards and by `beginStep` so clean refusals never poison a slot.
+    pub fn checkStep(self: *const Engine, slot: u32, expected_pos: ?u32, delta_tokens: u32) SlotError!void {
         if (slot >= self.slots.len or !self.slots[slot].in_use) return error.InvalidSlot;
-        const next = self.slots[slot].seq_len + delta_tokens;
-        if (next > self.context_window) return error.InvalidRewindLength;
-        self.slots[slot].seq_len = next;
-        return next;
+        const sl = self.slots[slot];
+        if (!sl.usable) return error.SlotUnusable;
+        if (expected_pos) |exp| {
+            if (exp != sl.seq_len) return error.PositionMismatch;
+        }
+        if (@as(u64, sl.seq_len) + @as(u64, delta_tokens) > @as(u64, self.context_window)) {
+            return error.ContextOverflow;
+        }
+    }
+
+    /// Validates that `slot` is allocated, usable, at `expected_pos` (when provided), and has
+    /// room for `delta_tokens`, then marks `usable = false` until `commitStep` or a full reset.
+    /// Validation errors return BEFORE mutating `usable` or `seq_len`.
+    pub fn beginStep(self: *Engine, slot: u32, expected_pos: ?u32, delta_tokens: u32) SlotError!void {
+        try self.checkStep(slot, expected_pos, delta_tokens);
+        self.slots[slot].usable = false;
+    }
+
+    /// Completes a step started by `beginStep`, advancing `seq_len` by `delta_tokens` and
+    /// restoring `usable = true`.
+    pub fn commitStep(self: *Engine, slot: u32, delta_tokens: u32) SlotError!u32 {
+        if (slot >= self.slots.len or !self.slots[slot].in_use) return error.InvalidSlot;
+        const sl = &self.slots[slot];
+        if (sl.usable) return error.SlotUnusable;
+        const next_u64 = @as(u64, sl.seq_len) + @as(u64, delta_tokens);
+        if (next_u64 > @as(u64, self.context_window)) return error.ContextOverflow;
+        sl.seq_len = @intCast(next_u64);
+        sl.usable = true;
+        return sl.seq_len;
+    }
+
+    /// Validates a rewind request against the single-owner slot contract (qwen4#14):
+    /// - `new_len == 0`: full reset (always accepted on an allocated slot, even when `!usable`).
+    /// - `!usable` with `new_len != 0`: refused (`error.SlotUnusable`).
+    /// - `new_len == seq_len`: no-op (`.noop`).
+    /// - Anything else (`0 < new_len < seq_len` or `new_len > seq_len`): refused
+    ///   (`error.InvalidRewindLength`) with zero state mutation.
+    pub fn planRewind(self: *const Engine, slot: u32, new_len: u32) SlotError!RewindAction {
+        if (slot >= self.slots.len or !self.slots[slot].in_use) return error.InvalidSlot;
+        const sl = self.slots[slot];
+        if (new_len == 0) return .full_reset;
+        if (!sl.usable) return error.SlotUnusable;
+        if (new_len == sl.seq_len) return .noop;
+        return error.InvalidRewindLength;
+    }
+
+    /// Completes a full reset to position 0, restoring `usable = true`.
+    pub fn finishFullReset(self: *Engine, slot: u32) SlotError!void {
+        if (slot >= self.slots.len or !self.slots[slot].in_use) return error.InvalidSlot;
+        self.slots[slot].seq_len = 0;
+        self.slots[slot].usable = true;
+    }
+
+    pub fn advanceSlot(self: *Engine, slot: u32, delta_tokens: u32) SlotError!u32 {
+        try self.beginStep(slot, null, delta_tokens);
+        return self.commitStep(slot, delta_tokens);
     }
 
     pub fn rewindSlot(self: *Engine, slot: u32, new_len: u32) SlotError!void {
-        if (slot >= self.slots.len or !self.slots[slot].in_use) return error.InvalidSlot;
-        if (new_len > self.slots[slot].seq_len) return error.InvalidRewindLength;
-        self.slots[slot].seq_len = new_len;
+        switch (try self.planRewind(slot, new_len)) {
+            .noop => {},
+            .full_reset => try self.finishFullReset(slot),
+        }
     }
 
     pub fn freeSlot(self: *Engine, slot: u32) SlotError!void {

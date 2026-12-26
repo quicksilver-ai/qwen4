@@ -204,6 +204,9 @@ pub const MtpTensorBlock = struct {
     fc_hid_flat: bool,
     hc_attn: HcTensorBlock,
     self_attn: FullAttnTensorBlock,
+    /// Row-sliced `[qsa_hd, hidden]` view of `self_attn.idx_qk` (rows `qsa_nh * qsa_hd ..`)
+    /// so `encodeMtpObservePairs` computes only the QSA index key and skips the 80% discarded `idx_q` rows (#67 item 4).
+    idx_k: ?LinearTensor = null,
     hc_mlp: HcTensorBlock,
     moe: MoeTensorBlock,
     mixer: HcTensorBlock,
@@ -350,6 +353,7 @@ pub const LoadModelError = mw.LoadTensorError || wval.ValidationError || config.
     UnsupportedRouteWeightDtype,
     UnsupportedAffineQuantFormat,
     UnsupportedLinearLayout,
+    ExpertFormatMismatch,
     InvalidPleHashOverride,
     PleHashReadFailed,
     MissingPleTable,
@@ -357,25 +361,8 @@ pub const LoadModelError = mw.LoadTensorError || wval.ValidationError || config.
     OutOfMemory,
 };
 
-/// Caller-owned stack buffer for load/plan refusal diagnostics (`#40`).
-/// Each load or plan call owns its own `Refusal` on the stack — zero thread-local or shared state.
-pub const Refusal = struct {
-    buf: [320]u8 = undefined,
-    len: usize = 0,
-
-    pub fn slice(self: *const Refusal) []const u8 {
-        return self.buf[0..self.len];
-    }
-
-    pub fn setFmt(self: *Refusal, comptime fmt: []const u8, args: anytype) void {
-        const text = std.fmt.bufPrint(&self.buf, fmt, args) catch &self.buf;
-        self.len = text.len;
-    }
-
-    pub fn setOpt(opt: ?*Refusal, comptime fmt: []const u8, args: anytype) void {
-        if (opt) |r| r.setFmt(fmt, args);
-    }
-};
+/// Caller-owned stack buffer for load/plan refusal diagnostics (`#40`, `#127`), shared with `metal_weights`.
+pub const Refusal = mw.Refusal;
 
 /// Options resolved once in `planOpen` and passed identically to plan and load (P21, P22).
 pub const LoadOptions = struct {
@@ -855,9 +842,9 @@ pub const WeightSink = struct {
 
     pub fn loadWrappedPleTableAny(self: *WeightSink, idx: *const ckpt.CheckpointIndex, layer_base: []const u8) mw.LoadTensorError!?mw.WrappedPleResult {
         switch (self.mode) {
-            .load => |l| return mw.loadWrappedPleTableAnyCached(l.arena, idx, l.shards, layer_base),
+            .load => |l| return mw.loadWrappedPleTableAnyCachedWithRefusal(l.arena, idx, l.shards, layer_base, self.refusal),
             .plan => |*p| {
-                const res = try mw.planWrappedPleTableAny(idx, layer_base) orelse return null;
+                const res = try mw.planWrappedPleTableAnyWithRefusal(idx, layer_base, self.refusal) orelse return null;
                 const start = std.mem.alignForward(u64, p.offset, qs.arena.ARENA_ALIGN);
                 p.offset = start + res.table.nbytes();
                 p.tensor_count += 1;
@@ -1226,7 +1213,10 @@ pub fn loadLinearTensorWithQuant(
     bytes_out.* += w.nbytes();
 
     if (w.dtype == .int8) {
-        if (active_route != .hint8) return error.UnsupportedRouteWeightDtype;
+        if (active_route != .hint8) {
+            sink.setRefusalFmt("{s}: INT8 (HINT8) trunk weight found without hint4l_quant/hint8_quant in config.json (route={s})", .{ w_name, @tagName(active_route) });
+            return error.UnsupportedRouteWeightDtype;
+        }
         const s_name = std.fmt.bufPrint(&sb, "{s}.scales", .{base}) catch return error.MissingRequiredWeight;
         var s = sink.loadTensorAsF32(idx, s_name) catch |err| {
             sink.setRefusalFmt("{s}: failed loading hint8 scales ({s})", .{ s_name, @errorName(err) });
@@ -2747,6 +2737,72 @@ fn loadMoeBlock(
     };
 }
 
+fn slice2dRowView(t: qs.Tensor, row0: u32, n_rows: u32) LoadModelError!qs.Tensor {
+    if (t.ndim != 2 or n_rows == 0 or t.shape[0] <= 0 or t.shape[1] <= 0) return error.InvalidDimensions;
+    const total_rows: u32 = @intCast(t.shape[0]);
+    const end_row = std.math.add(u32, row0, n_rows) catch return error.InvalidDimensions;
+    if (end_row > total_rows) return error.InvalidDimensions;
+    const cols: usize = @intCast(t.shape[1]);
+    const elem_b: usize = t.dtype.byteSize();
+    const row_b = std.math.mul(usize, cols, elem_b) catch return error.InvalidDimensions;
+    const off_b = std.math.mul(usize, row0, row_b) catch return error.InvalidDimensions;
+    const is_virtual = (t.mtlBuf() == null and t.hostPtr() == null);
+    const new_off: usize = if (is_virtual) 0 else (std.math.add(usize, t.byteOffset(), off_b) catch return error.InvalidDimensions);
+    if ((off_b % 16) != 0 or (new_off % 16) != 0) return error.InvalidDimensions;
+    const new_host: ?[*]u8 = if (t.hostPtr()) |p| p + off_b else null;
+    var out = qs.Tensor.initContiguous(t.mtlBuf(), new_off, new_host, &.{ @intCast(n_rows), t.shape[1] }, t.dtype) catch return error.InvalidDimensions;
+    out.owner = t.owner;
+    return out;
+}
+
+/// Extracts output rows `[row0 .. row0 + n_rows)` of a `LinearTensor`:
+/// - `.bf16`, `.q4_g64`, `.affine`: 100% zero-copy row views (0 extra bytes).
+/// - `.hint8`: zero-copy `w_q` row view + contiguous `[K/256, n_rows]` `w_s` slice (4 KiB for `128x2048`).
+pub fn sliceLinearRows(
+    sink: *WeightSink,
+    lin: LinearTensor,
+    row0: u32,
+    n_rows: u32,
+    bytes: *u64,
+) LoadModelError!LinearTensor {
+    return switch (lin) {
+        .bf16 => |w| .{ .bf16 = try slice2dRowView(w, row0, n_rows) },
+        .q4_g64 => |q4| .{ .q4_g64 = .{
+            .w_q = try slice2dRowView(q4.w_q, row0, n_rows),
+            .scales = try slice2dRowView(q4.scales, row0, n_rows),
+            .biases = try slice2dRowView(q4.biases, row0, n_rows),
+        } },
+        .affine => |af| .{ .affine = .{
+            .w_q = try slice2dRowView(af.w_q, row0, n_rows),
+            .scales = try slice2dRowView(af.scales, row0, n_rows),
+            .biases = try slice2dRowView(af.biases, row0, n_rows),
+            .bits = af.bits,
+            .group_size = af.group_size,
+        } },
+        .hint8 => |h8| blk: {
+            const w_q_sl = try slice2dRowView(h8.w_q, row0, n_rows);
+            if (h8.w_s.ndim != 2 or h8.w_s.dtype != .float32 or h8.w_s.shape[0] <= 0 or h8.w_s.shape[1] != h8.w_q.shape[0]) {
+                return error.InvalidDimensions;
+            }
+            const n_blks: usize = @intCast(h8.w_s.shape[0]);
+            const total_n: usize = @intCast(h8.w_s.shape[1]);
+            const w_s_sl = try sink.allocTensor(&.{ @intCast(n_blks), @intCast(n_rows) }, .float32);
+            bytes.* += w_s_sl.nbytes();
+            if (!sink.isPlan()) {
+                const src = h8.w_s.hostSlice(f32) orelse return error.InvalidDimensions;
+                const dst = w_s_sl.hostSlice(f32) orelse return error.InvalidDimensions;
+                for (0..n_blks) |bi| {
+                    @memcpy(
+                        dst[bi * n_rows .. (bi + 1) * n_rows],
+                        src[bi * total_n + row0 .. bi * total_n + row0 + n_rows],
+                    );
+                }
+            }
+            break :blk .{ .hint8 = .{ .w_q = w_q_sl, .w_s = w_s_sl } };
+        },
+    };
+}
+
 fn loadMtpBlock(
     allocator: Allocator,
     sink: *WeightSink,
@@ -2784,6 +2840,18 @@ fn loadMtpBlock(
     const layer_base = std.fmt.bufPrint(&lb, "{s}.layers.0", .{pfx}) catch return error.MissingRequiredWeight;
     const hc_attn = try loadHcBlock(sink, idx, std.fmt.bufPrint(&hb, "{s}.attn_hyper_connection", .{layer_base}) catch return error.MissingRequiredWeight, true, resolved_cfg, active_route, quant_map, count, bytes);
     const self_attn = try loadFullAttnBlock(sink, idx, layer_base, delta, active_route, quant_map, resolved_cfg.affine, pending_q4, count, bytes);
+    const qsa_nh: u32 = @max(cfg.qsa.n_heads, 1);
+    const qsa_hd: u32 = @max(cfg.qsa.head_dim, 128);
+    const idx_qk_rows: u32 = switch (self_attn.idx_qk) {
+        .bf16 => |w| @intCast(w.shape[0]),
+        .hint8 => |h8| @intCast(h8.w_q.shape[0]),
+        .q4_g64 => |q4| @intCast(q4.w_q.shape[0]),
+        .affine => |af| @intCast(af.w_q.shape[0]),
+    };
+    const idx_k: ?LinearTensor = if (idx_qk_rows == (qsa_nh + 1) * qsa_hd)
+        try sliceLinearRows(sink, self_attn.idx_qk, qsa_nh * qsa_hd, qsa_hd, bytes)
+    else
+        null;
     const hc_mlp = try loadHcBlock(sink, idx, std.fmt.bufPrint(&hb, "{s}.mlp_hyper_connection", .{layer_base}) catch return error.MissingRequiredWeight, true, resolved_cfg, active_route, quant_map, count, bytes);
     const moe = try loadMoeBlock(allocator, sink, idx, layer_base, cfg, resolved_cfg, active_route, .bf16, quant_map, pending_q4, count, bytes);
     const mixer = try loadHcBlock(sink, idx, std.fmt.bufPrint(&hb, "{s}.hyper_connection_mixer", .{pfx}) catch return error.MissingRequiredWeight, false, resolved_cfg, active_route, quant_map, count, bytes);
@@ -2797,6 +2865,7 @@ fn loadMtpBlock(
         .fc_hid_flat = fc_hid_flat,
         .hc_attn = hc_attn,
         .self_attn = self_attn,
+        .idx_k = idx_k,
         .hc_mlp = hc_mlp,
         .moe = moe,
         .mixer = mixer,
@@ -2965,6 +3034,7 @@ fn linearSites(comptime Block: type) []const LinearSite {
         MtpTensorBlock => &.{
             .{ .field = "fc_emb", .suffix = ".fc_embedding" },
             .{ .field = "fc_hid", .suffix = ".fc_hidden", .use = .per_stream },
+            .{ .field = "idx_k", .suffix = ".layers.0.self_attn.indexer.index_k_proj" },
         },
         LoadedQwen4Weights => &.{
             .{ .field = "lm_head", .suffix = "lm_head" },
@@ -3027,7 +3097,77 @@ const ServeCheck = struct {
     }
 };
 
+/// Recognises the trunk format directly from loaded trunk projection tensors.
+/// Refuses mixed HINT8+affine trunks or empty/unrecognisable trunks instead of guessing (#98).
+pub fn detectTrunkFormatFromWeights(w: *const LoadedQwen4Weights, refusal_out: ?*Refusal) LoadModelError!config.TrunkFormat {
+    var has_hint8 = false;
+    var has_affine = false;
+    var has_bf16 = false;
+    const observe = struct {
+        fn f(lt: LinearTensor, h8: *bool, af: *bool, bf: *bool) void {
+            switch (lt) {
+                .hint8 => h8.* = true,
+                .affine, .q4_g64 => af.* = true,
+                .bf16 => bf.* = true,
+            }
+        }
+    }.f;
+
+    observe(w.lm_head, &has_hint8, &has_affine, &has_bf16);
+    for (w.layers) |l| {
+        observe(l.hc_attn.down, &has_hint8, &has_affine, &has_bf16);
+        observe(l.hc_attn.up, &has_hint8, &has_affine, &has_bf16);
+        observe(l.hc_mlp.down, &has_hint8, &has_affine, &has_bf16);
+        observe(l.hc_mlp.up, &has_hint8, &has_affine, &has_bf16);
+        switch (l.attn) {
+            .linear => |g| {
+                observe(g.in_proj_qkv, &has_hint8, &has_affine, &has_bf16);
+                observe(g.in_proj_z, &has_hint8, &has_affine, &has_bf16);
+                observe(g.out_proj, &has_hint8, &has_affine, &has_bf16);
+            },
+            .full => |f| {
+                observe(f.q_proj, &has_hint8, &has_affine, &has_bf16);
+                observe(f.k_proj, &has_hint8, &has_affine, &has_bf16);
+                observe(f.v_proj, &has_hint8, &has_affine, &has_bf16);
+                observe(f.o_proj, &has_hint8, &has_affine, &has_bf16);
+            },
+        }
+    }
+    if (has_hint8 and has_affine) {
+        Refusal.setOpt(refusal_out, "trunk weights mix HINT8 and affine/Q4 tensors; refusing to guess trunk format", .{});
+        return error.UnsupportedLinearLayout;
+    }
+    if (has_hint8) return .hint8;
+    if (has_affine) return .oq4e;
+    if (has_bf16) return .bf16;
+    Refusal.setOpt(refusal_out, "could not recognise trunk format from loaded weights", .{});
+    return error.UnsupportedLinearLayout;
+}
+
+/// Refuses when `config.json` `expert_format` contradicts loaded trunk expert tensors,
+/// naming both the stated field value and the actual tensor format (#98).
+/// Trunk layers only: published HINT4L packs store `mtp_splice.expert_format = "hint8"` in MTP.
+pub fn validateExpertFormatAgainstWeights(w: *const LoadedQwen4Weights, cfg: config.Config, refusal_out: ?*Refusal) LoadModelError!void {
+    if (cfg.hint8.expert_format == .unspecified) return;
+    for (w.layers, 0..) |l, li| {
+        const matches = switch (cfg.hint8.expert_format) {
+            .hint4l_g16 => l.moe.experts == .hint4l,
+            .hint8 => l.moe.experts == .hint8,
+            .unspecified => true,
+        };
+        if (!matches) {
+            Refusal.setOpt(
+                refusal_out,
+                "config.json expert_format=\"{s}\" contradicts loaded expert tensors at {s}.layers.{d}.mlp.experts (found {s})",
+                .{ cfg.hint8.expert_format.jsonName(), w.prefix, li, @tagName(l.moe.experts) },
+            );
+            return error.ExpertFormatMismatch;
+        }
+    }
+}
+
 fn checkServable(w: *const LoadedQwen4Weights, cfg: config.Config, limits: ServeLimits, refusal_out: ?*Refusal) LoadModelError!void {
+    try validateExpertFormatAgainstWeights(w, cfg, refusal_out);
     var nb: [320]u8 = undefined;
     var lb: [256]u8 = undefined;
     const hc = @max(cfg.hc_count, 1);
@@ -3672,6 +3812,25 @@ pub fn maybeOverridePleHash(idx: *const ckpt.CheckpointIndex, layer_base: []cons
             };
         }
     }
+    for (hash.vocab[0..hash.n_heads], hash.offsets[0..hash.n_heads], 0..) |size, offset, head| {
+        if (size < 1 or offset < 0 or offset > std.math.maxInt(i64) - size) {
+            Refusal.setOpt(refusal_out, "PLE hash of '{s}': head {d} has size {d} and offset {d}", .{ layer_base, head, size, offset });
+            return error.InvalidPleHashOverride;
+        }
+    }
+}
+
+/// Refuses a hash that can give a row past the end of the loaded table, which the GPU would then read.
+/// The sizes and offsets must be valid, see `maybeOverridePleHash`.
+pub fn requirePleHashInTable(hash: *const ple_hash.NgramHash, table_bytes: u64, row_bytes: u64, refusal_out: ?*Refusal) error{InvalidPleHashOverride}!void {
+    const rows = table_bytes / @max(row_bytes, 1);
+    for (hash.vocab[0..hash.n_heads], hash.offsets[0..hash.n_heads], 0..) |size, offset, head| {
+        const end: u64 = @intCast(offset + size);
+        if (end > rows) {
+            Refusal.setOpt(refusal_out, "PLE hash head {d} needs {d} table rows, but the table has at most {d}", .{ head, end, rows });
+            return error.InvalidPleHashOverride;
+        }
+    }
 }
 
 test "model_weights: normalizeMoeScalePair keeps ebn=[E,nb,N] and enb=[E,N,nb] for both checkpoint layouts (#68 item 1)" {
@@ -3728,4 +3887,52 @@ test "model_weights: probes all 3 Qwen4 SafeTensors prefix conventions" {
     _ = &loadModelWeights;
     _ = &maybeOverridePleHash;
     try std.testing.expect(@sizeOf(LoadedQwen4Weights) > 0);
+}
+
+test "model_weights: sliceLinearRows extracts zero-copy idx_k rows across bf16/affine/q4_g64/hint8 (#67 item 4)" {
+    const testing = std.testing;
+    var sink = WeightSink.forPlan(null);
+    var bytes: u64 = 0;
+
+    // 1. BF16 [640, 2048] -> [128, 2048] zero-copy at row 512 (0 extra bytes).
+    const bf_base: ?*anyopaque = @ptrFromInt(0x100000);
+    const bf_t = try qs.Tensor.initContiguous(bf_base, 0, null, &.{ 640, 2048 }, .bfloat16);
+    const bf_k = try sliceLinearRows(&sink, .{ .bf16 = bf_t }, 512, 128, &bytes);
+    try testing.expectEqual(@as(u64, 0), bytes);
+    try testing.expectEqual(bf_base, bf_k.bf16.mtlBuf());
+    try testing.expectEqual(@as(usize, 512 * 2048 * 2), bf_k.bf16.byteOffset());
+    try testing.expectEqualSlices(i32, &.{ 128, 2048 }, bf_k.bf16.shape[0..2]);
+
+    // 2. Affine Q8-G64 [640, 512] u32 + [640, 32] bf16 -> [128, ...] zero-copy (0 extra bytes).
+    const af_w = try qs.Tensor.initContiguous(bf_base, 0, null, &.{ 640, 512 }, .uint32);
+    const af_s = try qs.Tensor.initContiguous(bf_base, 0x200000, null, &.{ 640, 32 }, .bfloat16);
+    const af_b = try qs.Tensor.initContiguous(bf_base, 0x300000, null, &.{ 640, 32 }, .bfloat16);
+    const af_k = try sliceLinearRows(&sink, .{ .affine = .{ .w_q = af_w, .scales = af_s, .biases = af_b, .bits = 8, .group_size = 64 } }, 512, 128, &bytes);
+    try testing.expectEqual(@as(u64, 0), bytes);
+    try testing.expectEqual(@as(usize, 512 * 512 * 4), af_k.affine.w_q.byteOffset());
+    try testing.expectEqual(@as(usize, 0x200000 + 512 * 32 * 2), af_k.affine.scales.byteOffset());
+    try testing.expectEqual(@as(usize, 0x300000 + 512 * 32 * 2), af_k.affine.biases.byteOffset());
+    try testing.expectEqual(@as(u8, 8), af_k.affine.bits);
+    try testing.expectEqual(@as(u16, 64), af_k.affine.group_size);
+    try testing.expectEqualSlices(i32, &.{ 128, 512 }, af_k.affine.w_q.shape[0..2]);
+
+    // 3. Q4-G64 [640, 256] u32 + [640, 32] bf16 -> [128, ...] zero-copy (0 extra bytes).
+    const q4_w = try qs.Tensor.initContiguous(bf_base, 0, null, &.{ 640, 256 }, .uint32);
+    const q4_k = try sliceLinearRows(&sink, .{ .q4_g64 = .{ .w_q = q4_w, .scales = af_s, .biases = af_b } }, 512, 128, &bytes);
+    try testing.expectEqual(@as(u64, 0), bytes);
+    try testing.expectEqual(@as(usize, 512 * 256 * 4), q4_k.q4_g64.w_q.byteOffset());
+    try testing.expectEqualSlices(i32, &.{ 128, 256 }, q4_k.q4_g64.w_q.shape[0..2]);
+
+    // 4. HINT8 [640, 2048] i8 + [8, 640] f32 -> zero-copy w_q + 4 KiB [8, 128] f32 w_s copy.
+    const h8_w = try qs.Tensor.initContiguous(bf_base, 0, null, &.{ 640, 2048 }, .int8);
+    const h8_s = try qs.Tensor.initContiguous(bf_base, 0x400000, null, &.{ 8, 640 }, .float32);
+    const h8_k = try sliceLinearRows(&sink, .{ .hint8 = .{ .w_q = h8_w, .w_s = h8_s } }, 512, 128, &bytes);
+    try testing.expectEqual(@as(u64, 8 * 128 * 4), bytes);
+    try testing.expectEqual(@as(usize, 512 * 2048), h8_k.hint8.w_q.byteOffset());
+    try testing.expectEqualSlices(i32, &.{ 128, 2048 }, h8_k.hint8.w_q.shape[0..2]);
+    try testing.expectEqualSlices(i32, &.{ 8, 128 }, h8_k.hint8.w_s.shape[0..2]);
+
+    // 5. Out-of-bounds row slice fails closed.
+    try testing.expectError(error.InvalidDimensions, sliceLinearRows(&sink, .{ .bf16 = bf_t }, 513, 128, &bytes));
+    try testing.expectError(error.InvalidDimensions, sliceLinearRows(&sink, .{ .bf16 = bf_t }, 512, 0, &bytes));
 }
