@@ -14,6 +14,7 @@ const Allocator = std.mem.Allocator;
 const config = @import("../config.zig");
 const rdna_plan = @import("../routes/rdna/plan.zig");
 const pack_fs = @import("pack_fs.zig");
+const ple_hash = @import("ple_hash.zig");
 
 pub const GGUF_MAGIC: [4]u8 = .{ 'G', 'G', 'U', 'F' };
 pub const DEFAULT_ALIGNMENT: u64 = 32;
@@ -134,6 +135,16 @@ pub const GgufTensorEntry = struct {
     }
 };
 
+/// Single-owner Engram PLE table dimension validator shared by `validateQwen4GgufIndex` and
+/// `readPleEngramRowsF32` (#111). Rejects any non-Engram `[h, v]` table or table shorter than
+/// `nh.total_rows` at open time.
+pub fn validatePleEngramTableEntry(ent: GgufTensorEntry, nh: *const ple_hash.NgramHash, hidden: u64) ParseError!void {
+    if (ent.n_dims != 2) return error.InvalidTensorDims;
+    const n_heads: u64 = nh.n_heads;
+    if (n_heads != 16 or ent.dims[0] == 0 or ent.dims[0] * n_heads != hidden) return error.InvalidTensorDims;
+    if (nh.total_rows == 0 or ent.dims[1] < nh.total_rows) return error.InvalidTensorDims;
+}
+
 pub const GgufShardManifest = struct {
     allocator: Allocator,
     version: u32,
@@ -159,6 +170,9 @@ pub const GgufIndex = struct {
     pack: ?pack_fs.ModelPack = null,
     /// Bare file names inside `pack`.
     shard_names: [][]u8,
+    /// Cached open shard handles (opened once in `indexGgufDir`, closed in `deinit`) so hot-path
+    /// token/PLE row reads do zero open/close syscalls per step (#69 P1-10).
+    open_shards: []pack_fs.Shard = &.{},
     manifests: []GgufShardManifest,
     tensors: std.StringHashMapUnmanaged(GgufTensorEntry),
     has_ple_table: bool,
@@ -167,6 +181,8 @@ pub const GgufIndex = struct {
 
     pub fn deinit(self: *GgufIndex) void {
         self.tensors.deinit(self.allocator);
+        for (self.open_shards) |*sh| sh.close();
+        if (self.open_shards.len > 0) self.allocator.free(self.open_shards);
         for (self.manifests) |*m| m.deinit();
         self.allocator.free(self.manifests);
         pack_fs.freeNames(self.allocator, self.shard_names);
@@ -177,6 +193,19 @@ pub const GgufIndex = struct {
         if (shard_index >= self.shard_names.len) return error.ShardReadFailed;
         const pack = if (self.pack) |*p| p else return error.ShardReadFailed;
         return openGgufShard(pack, self.shard_names[shard_index]);
+    }
+
+    /// Reads `dst` at `offset` from `shard_index` using the cached open `pack_fs.Shard` handle
+    /// when available (zero open/close syscalls per decode/draft step), falling back to a one-shot
+    /// `openShard` only for test-constructed indices without cached handles.
+    pub fn readShardAt(self: *const GgufIndex, shard_index: usize, offset: u64, dst: []u8) ParseError!void {
+        if (shard_index < self.open_shards.len) {
+            self.open_shards[shard_index].readAt(offset, dst) catch return error.ShardReadFailed;
+            return;
+        }
+        var shard = try self.openShard(shard_index);
+        defer shard.close();
+        shard.readAt(offset, dst) catch return error.ShardReadFailed;
     }
 
     pub fn get(self: *const GgufIndex, name: []const u8) ?GgufTensorEntry {
@@ -328,7 +357,8 @@ fn computeTensorByteLen(dims: [4]u64, n_dims: u8, gt: GgmlType) ParseError!u64 {
     return std.math.mul(u64, rows, row_bytes) catch return error.IntegerOverflow;
 }
 
-/// Parses a GGUF v2/v3 header from `bytes` (which only needs to contain the header prefix).
+/// Parses a GGUF v2/v3 tensor directory header from `bytes` (KV metadata is owned solely
+/// by `src/shared/pack_config.zig` via `quickformats.gguf.GgufFile`).
 pub fn parseGgufHeader(allocator: Allocator, bytes: []const u8, shard_index: u32) ParseError!GgufShardManifest {
     var cur: Cursor = .{ .buf = bytes };
     const magic = try cur.readBytes(4);
@@ -430,9 +460,67 @@ fn requireDims3D(ent: GgufTensorEntry, d0: u64, d1: u64, d2: u64) ParseError!voi
     if (ent.n_dims != 3 or ent.dims[0] != d0 or ent.dims[1] != d1 or ent.dims[2] != d2) return error.InvalidTensorDims;
 }
 
-/// Validates presence and exact GGML dimensions of every required Qwen4 weight tensor against
-/// the single-owner RDNA geometry in `routes/rdna/plan.zig` (independent of per-tensor quant type).
-pub fn validateQwen4GgufDims(idx: *const GgufIndex, cfg: config.Config) ParseError!void {
+const TensorDimsSpec = union(enum) {
+    d1: u64,
+    d2: [2]u64,
+    d3: [3]u64,
+};
+
+const TensorTypeSpec = union(enum) {
+    exact: GgmlType,
+    role: rdna_plan.TensorRole,
+    rdna_native,
+};
+
+/// Single-owner executor-derived tensor validator (#111 B2): every required or optional tensor
+/// read by `RdnaExecutor` declares both its exact dimensions AND its exact type/role in ONE
+/// call, so validator dims and types can never drift apart.
+fn validateTensorSpec(
+    idx: *const GgufIndex,
+    name: []const u8,
+    dims: TensorDimsSpec,
+    type_spec: TensorTypeSpec,
+    check_types: bool,
+) ParseError!GgufTensorEntry {
+    const ent = try requireTensor(idx, name);
+    switch (dims) {
+        .d1 => |d0| try requireDims1D(ent, d0),
+        .d2 => |d| try requireDims2D(ent, d[0], d[1]),
+        .d3 => |d| try requireDims3D(ent, d[0], d[1], d[2]),
+    }
+    if (check_types) {
+        switch (type_spec) {
+            .exact => |expected| if (ent.ggml_type != expected) return error.UnsupportedGgmlType,
+            .role => |role| {
+                const wf = ent.ggml_type.toRdnaWeightFormat() orelse return error.UnsupportedGgmlType;
+                if (rdna_plan.resolveRoleKernel(role, wf) == null) return error.UnsupportedGgmlType;
+            },
+            .rdna_native => if (!ent.ggml_type.isRdnaNativeSupported()) return error.UnsupportedGgmlType,
+        }
+    }
+    return ent;
+}
+
+fn validateOptionalTensorSpec(
+    idx: *const GgufIndex,
+    name: []const u8,
+    dims: TensorDimsSpec,
+    type_spec: TensorTypeSpec,
+    check_types: bool,
+) ParseError!?GgufTensorEntry {
+    if (idx.get(name) == null) return null;
+    return try validateTensorSpec(idx, name, dims, type_spec, check_types);
+}
+
+/// Single-owner executor-derived contract validator checking every required and optional Qwen4
+/// tensor read by `RdnaExecutor`. When `check_types == false`, validates presence & exact dims;
+/// when `check_types == true`, also validates every tensor's exact GGML type / `resolveRoleKernel`.
+fn validateQwen4GgufContract(
+    idx: *const GgufIndex,
+    cfg: config.Config,
+    ple_ngram: ?ple_hash.NgramHash,
+    check_types: bool,
+) ParseError!void {
     if (!rdna_plan.isSupportedGeometry(cfg)) return error.InvalidTensorDims;
 
     const h: u64 = cfg.hidden_size;
@@ -442,20 +530,23 @@ pub fn validateQwen4GgufDims(idx: *const GgufIndex, cfg: config.Config) ParseErr
     const moe_inter: u64 = cfg.moe_intermediate_size;
     const require_qsa_indexer = cfg.qsa.n_heads > 0 and cfg.qsa.budget > 0;
 
-    try requireDims2D(try requireTensor(idx, "token_embd.weight"), h, v);
+    _ = try validateTensorSpec(idx, "token_embd.weight", .{ .d2 = .{ h, v } }, .rdna_native, check_types);
 
     if (cfg.has_ple) {
-        // Trunk RDNA uploadTokenEmbeddings indexes per_layer_token_embd.weight by token_id with
-        // row width `h`; 128-wide n-gram Engram tables are refused fail-closed here (#69 B6).
-        try requireDims2D(try requireTensor(idx, "per_layer_token_embd.weight"), h, v);
+        const ple_emb = try requireTensor(idx, "per_layer_token_embd.weight");
+        const nh = ple_ngram orelse return error.InvalidTensorDims;
+        try validatePleEngramTableEntry(ple_emb, &nh, h);
+        if (check_types and !ple_emb.ggml_type.isRdnaNativeSupported()) return error.UnsupportedGgmlType;
     } else if (idx.get("per_layer_token_embd.weight")) |ple_emb| {
-        try requireDims2D(ple_emb, h, v);
+        const nh = ple_ngram orelse return error.InvalidTensorDims;
+        try validatePleEngramTableEntry(ple_emb, &nh, h);
+        if (check_types and !ple_emb.ggml_type.isRdnaNativeSupported()) return error.UnsupportedGgmlType;
     }
 
-    try requireDims1D(try requireTensor(idx, "output_hc_norm.weight"), h4);
-    try requireDims2D(try requireTensor(idx, "output_hc_down.weight"), h4, 256);
-    try requireDims2D(try requireTensor(idx, "output_hc_up.weight"), 256, h4);
-    try requireDims2D(try requireTensor(idx, "output.weight"), h, v);
+    _ = try validateTensorSpec(idx, "output_hc_norm.weight", .{ .d1 = h4 }, .{ .exact = .f32 }, check_types);
+    _ = try validateTensorSpec(idx, "output_hc_down.weight", .{ .d2 = .{ h4, 256 } }, .{ .role = .hc_dn }, check_types);
+    _ = try validateTensorSpec(idx, "output_hc_up.weight", .{ .d2 = .{ 256, h4 } }, .{ .role = .hc_up }, check_types);
+    _ = try validateTensorSpec(idx, "output.weight", .{ .d2 = .{ h, v } }, .{ .role = .lm_head }, check_types);
 
     var name_buf: [128]u8 = undefined;
     for (0..cfg.num_hidden_layers) |l| {
@@ -463,138 +554,80 @@ pub fn validateQwen4GgufDims(idx: *const GgufIndex, cfg: config.Config) ParseErr
 
         for ([_][]const u8{ ".hc_attn_norm.weight", ".hc_ffn_norm.weight" }) |suf| {
             const full = std.fmt.bufPrint(&name_buf, "blk.{d}{s}", .{ l, suf }) catch return error.MissingRequiredTensor;
-            try requireDims1D(try requireTensor(idx, full), h4);
+            _ = try validateTensorSpec(idx, full, .{ .d1 = h4 }, .{ .exact = .f32 }, check_types);
         }
         for ([_][]const u8{ ".hc_attn_down_inject.weight", ".hc_ffn_down_inject.weight" }) |suf| {
             const full = std.fmt.bufPrint(&name_buf, "blk.{d}{s}", .{ l, suf }) catch return error.MissingRequiredTensor;
-            try requireDims2D(try requireTensor(idx, full), h4, 260);
+            _ = try validateTensorSpec(idx, full, .{ .d2 = .{ h4, 260 } }, .{ .role = .hc_dn }, check_types);
         }
         for ([_][]const u8{ ".hc_attn_up.weight", ".hc_ffn_up.weight" }) |suf| {
             const full = std.fmt.bufPrint(&name_buf, "blk.{d}{s}", .{ l, suf }) catch return error.MissingRequiredTensor;
-            try requireDims2D(try requireTensor(idx, full), 256, h4);
+            _ = try validateTensorSpec(idx, full, .{ .d2 = .{ 256, h4 } }, .{ .role = .hc_up }, check_types);
         }
 
         if (is_full) {
-            try requireDims2D(try requireTensor(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.attn_q.weight", .{l}) catch return error.MissingRequiredTensor), h, 8192);
-            try requireDims2D(try requireTensor(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.attn_k.weight", .{l}) catch return error.MissingRequiredTensor), h, 512);
-            try requireDims2D(try requireTensor(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.attn_v.weight", .{l}) catch return error.MissingRequiredTensor), h, 512);
-            try requireDims2D(try requireTensor(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.attn_output.weight", .{l}) catch return error.MissingRequiredTensor), 4096, h);
-            try requireDims1D(try requireTensor(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.attn_q_norm.weight", .{l}) catch return error.MissingRequiredTensor), 256);
-            try requireDims1D(try requireTensor(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.attn_k_norm.weight", .{l}) catch return error.MissingRequiredTensor), 256);
+            const q_ent = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.attn_q.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d2 = .{ h, 8192 } }, .{ .role = .qsa_q }, check_types);
+            const k_ent = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.attn_k.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d2 = .{ h, 512 } }, .{ .role = .qsa_k }, check_types);
+            const v_ent = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.attn_v.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d2 = .{ h, 512 } }, .{ .role = .qsa_v }, check_types);
+            if (check_types and (q_ent.ggml_type != k_ent.ggml_type or q_ent.ggml_type != v_ent.ggml_type)) {
+                return error.UnsupportedGgmlType;
+            }
+            _ = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.attn_output.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d2 = .{ 4096, h } }, .{ .role = .qsa_out }, check_types);
+            _ = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.attn_q_norm.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d1 = 256 }, .{ .exact = .f32 }, check_types);
+            _ = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.attn_k_norm.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d1 = 256 }, .{ .exact = .f32 }, check_types);
 
             const iq_name = std.fmt.bufPrint(&name_buf, "blk.{d}.indexer.q_proj.weight", .{l}) catch return error.MissingRequiredTensor;
             if (require_qsa_indexer or idx.get(iq_name) != null) {
-                try requireDims2D(try requireTensor(idx, iq_name), h, 512);
-                try requireDims2D(try requireTensor(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.indexer.k_proj.weight", .{l}) catch return error.MissingRequiredTensor), h, 128);
-                try requireDims1D(try requireTensor(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.indexer.q_norm.weight", .{l}) catch return error.MissingRequiredTensor), 128);
-                try requireDims1D(try requireTensor(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.indexer.k_norm.weight", .{l}) catch return error.MissingRequiredTensor), 128);
+                _ = try validateTensorSpec(idx, iq_name, .{ .d2 = .{ h, 512 } }, .{ .role = .indexer_q }, check_types);
+                _ = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.indexer.k_proj.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d2 = .{ h, 128 } }, .{ .role = .indexer_k }, check_types);
+                _ = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.indexer.q_norm.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d1 = 128 }, .{ .exact = .f32 }, check_types);
+                _ = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.indexer.k_norm.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d1 = 128 }, .{ .exact = .f32 }, check_types);
             }
         } else {
-            try requireDims2D(try requireTensor(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.attn_qkv_gate.weight", .{l}) catch return error.MissingRequiredTensor), h, 12288);
-            try requireDims2D(try requireTensor(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ssm_beta_alpha.weight", .{l}) catch return error.MissingRequiredTensor), h, 64);
-            try requireDims2D(try requireTensor(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ssm_out.weight", .{l}) catch return error.MissingRequiredTensor), 4096, h);
-            try requireDims2D(try requireTensor(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ssm_conv1d.weight", .{l}) catch return error.MissingRequiredTensor), 4, 8192);
-            try requireDims1D(try requireTensor(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ssm_dt.bias", .{l}) catch return error.MissingRequiredTensor), 32);
-            try requireDims1D(try requireTensor(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ssm_a", .{l}) catch return error.MissingRequiredTensor), 32);
-            try requireDims1D(try requireTensor(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ssm_norm.weight", .{l}) catch return error.MissingRequiredTensor), 128);
+            _ = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.attn_qkv_gate.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d2 = .{ h, 12288 } }, .{ .role = .gdn_in }, check_types);
+            _ = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ssm_beta_alpha.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d2 = .{ h, 64 } }, .{ .role = .gdn_ba }, check_types);
+            _ = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ssm_out.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d2 = .{ 4096, h } }, .{ .role = .gdn_out }, check_types);
+            _ = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ssm_conv1d.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d2 = .{ 4, 8192 } }, .{ .exact = .f32 }, check_types);
+            _ = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ssm_dt.bias", .{l}) catch return error.MissingRequiredTensor, .{ .d1 = 32 }, .{ .exact = .f32 }, check_types);
+            _ = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ssm_a", .{l}) catch return error.MissingRequiredTensor, .{ .d1 = 32 }, .{ .exact = .f32 }, check_types);
+            _ = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ssm_norm.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d1 = 128 }, .{ .exact = .f32 }, check_types);
         }
 
         if (cfg.isPleLayer(@intCast(l))) {
-            try requireDims2D(try requireTensor(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ple_key.weight", .{l}) catch return error.MissingRequiredTensor), h, h4);
-            try requireDims2D(try requireTensor(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ple_value.weight", .{l}) catch return error.MissingRequiredTensor), h, h);
-            try requireDims2D(try requireTensor(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ple_conv1d.weight", .{l}) catch return error.MissingRequiredTensor), rdna_plan.SUPPORTED_PLE_CONV_KERNEL, h4);
+            _ = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ple_key.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d2 = .{ h, h4 } }, .{ .role = .ple_key }, check_types);
+            _ = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ple_value.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d2 = .{ h, h } }, .{ .role = .ple_val }, check_types);
+            _ = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ple_conv1d.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d2 = .{ rdna_plan.SUPPORTED_PLE_CONV_KERNEL, h4 } }, .{ .exact = .f16 }, check_types);
+            // `qs_fusion_hc_norm_q8_f32` (grid c*4) reads `w[c*dim + col]` for `c in 0..3` = `4*h` f32s (#111 B2c).
+            for ([_][]const u8{ ".ple_norm_key.weight", ".ple_norm_query.weight", ".ple_norm_conv.weight" }) |nsuf| {
+                const pn_name = std.fmt.bufPrint(&name_buf, "blk.{d}{s}", .{ l, nsuf }) catch return error.MissingRequiredTensor;
+                _ = try validateOptionalTensorSpec(idx, pn_name, .{ .d1 = h4 }, .{ .exact = .f32 }, check_types);
+            }
         }
 
-        try requireDims2D(try requireTensor(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_gate_inp.weight", .{l}) catch return error.MissingRequiredTensor), h, n_exp);
-        try requireDims3D(try requireTensor(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_gate_exps.weight", .{l}) catch return error.MissingRequiredTensor), h, moe_inter, n_exp);
-        try requireDims3D(try requireTensor(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_up_exps.weight", .{l}) catch return error.MissingRequiredTensor), h, moe_inter, n_exp);
-        try requireDims3D(try requireTensor(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_down_exps.weight", .{l}) catch return error.MissingRequiredTensor), moe_inter, h, n_exp);
-        try requireDims1D(try requireTensor(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_gate_inp_shexp.weight", .{l}) catch return error.MissingRequiredTensor), h);
-        try requireDims2D(try requireTensor(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_gate_shexp.weight", .{l}) catch return error.MissingRequiredTensor), h, moe_inter);
-        try requireDims2D(try requireTensor(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_up_shexp.weight", .{l}) catch return error.MissingRequiredTensor), h, moe_inter);
-        try requireDims2D(try requireTensor(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_down_shexp.weight", .{l}) catch return error.MissingRequiredTensor), moe_inter, h);
+        _ = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_gate_inp.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d2 = .{ h, n_exp } }, .{ .role = .router }, check_types);
+        const g_ent = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_gate_exps.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d3 = .{ h, moe_inter, n_exp } }, .{ .role = .moe_gu }, check_types);
+        const u_ent = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_up_exps.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d3 = .{ h, moe_inter, n_exp } }, .{ .role = .moe_gu }, check_types);
+        if (check_types and g_ent.ggml_type != u_ent.ggml_type) return error.UnsupportedGgmlType;
+        _ = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_down_exps.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d3 = .{ moe_inter, h, n_exp } }, .{ .role = .moe_dn }, check_types);
+        _ = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_gate_inp_shexp.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d1 = h }, .{ .exact = .f32 }, check_types);
+        const sg_ent = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_gate_shexp.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d2 = .{ h, moe_inter } }, .{ .role = .shexp_gu }, check_types);
+        const su_ent = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_up_shexp.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d2 = .{ h, moe_inter } }, .{ .role = .shexp_gu }, check_types);
+        if (check_types and sg_ent.ggml_type != su_ent.ggml_type) return error.UnsupportedGgmlType;
+        _ = try validateTensorSpec(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_down_shexp.weight", .{l}) catch return error.MissingRequiredTensor, .{ .d2 = .{ moe_inter, h } }, .{ .role = .shexp_dn }, check_types);
     }
 }
 
-/// Validates that `idx` contains every required Qwen4 weight tensor, that every tensor's exact
-/// GGML dimensions match the fixed RDNA Qwen4 kernel geometry, and that EVERY tensor's GGML type
-/// is listed in `routes/rdna/plan.zig::resolveRoleKernel` (fail-closed, zero silent fallback).
-pub fn validateQwen4GgufIndex(idx: *const GgufIndex, cfg: config.Config) ParseError!void {
-    try validateQwen4GgufDims(idx, cfg);
+/// Validates presence and exact GGML dimensions of every required and optional Qwen4 weight tensor
+/// against the single-owner executor-derived contract.
+pub fn validateQwen4GgufDims(idx: *const GgufIndex, cfg: config.Config, ple_ngram: ?ple_hash.NgramHash) ParseError!void {
+    return validateQwen4GgufContract(idx, cfg, ple_ngram, false);
+}
 
-    const require_qsa_indexer = cfg.qsa.n_heads > 0 and cfg.qsa.budget > 0;
-    const emb = try requireTensor(idx, "token_embd.weight");
-    if (!emb.ggml_type.isRdnaNativeSupported()) return error.UnsupportedGgmlType;
-    if (idx.get("per_layer_token_embd.weight")) |ple_emb| {
-        if (!ple_emb.ggml_type.isRdnaNativeSupported()) return error.UnsupportedGgmlType;
-    }
-
-    // Final Output HC Mix + LM Head.
-    _ = try requireExactType(idx, "output_hc_norm.weight", .f32);
-    _ = try requireRoleFormat(idx, "output_hc_down.weight", .hc_dn);
-    _ = try requireRoleFormat(idx, "output_hc_up.weight", .hc_up);
-    _ = try requireRoleFormat(idx, "output.weight", .lm_head);
-
-    var name_buf: [128]u8 = undefined;
-    for (0..cfg.num_hidden_layers) |l| {
-        const is_full = cfg.isFullAttnLayer(@intCast(l));
-
-        for ([_][]const u8{ ".hc_attn_norm.weight", ".hc_ffn_norm.weight" }) |suf| {
-            const full = std.fmt.bufPrint(&name_buf, "blk.{d}{s}", .{ l, suf }) catch return error.MissingRequiredTensor;
-            _ = try requireExactType(idx, full, .f32);
-        }
-        for ([_][]const u8{ ".hc_attn_down_inject.weight", ".hc_ffn_down_inject.weight" }) |suf| {
-            const full = std.fmt.bufPrint(&name_buf, "blk.{d}{s}", .{ l, suf }) catch return error.MissingRequiredTensor;
-            _ = try requireRoleFormat(idx, full, .hc_dn);
-        }
-        for ([_][]const u8{ ".hc_attn_up.weight", ".hc_ffn_up.weight" }) |suf| {
-            const full = std.fmt.bufPrint(&name_buf, "blk.{d}{s}", .{ l, suf }) catch return error.MissingRequiredTensor;
-            _ = try requireRoleFormat(idx, full, .hc_up);
-        }
-
-        if (is_full) {
-            const q_ent = try requireRoleFormat(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.attn_q.weight", .{l}) catch return error.MissingRequiredTensor, .qsa_q);
-            const k_ent = try requireRoleFormat(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.attn_k.weight", .{l}) catch return error.MissingRequiredTensor, .qsa_k);
-            const v_ent = try requireRoleFormat(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.attn_v.weight", .{l}) catch return error.MissingRequiredTensor, .qsa_v);
-            if (q_ent.ggml_type != k_ent.ggml_type or q_ent.ggml_type != v_ent.ggml_type) return error.UnsupportedGgmlType;
-            _ = try requireRoleFormat(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.attn_output.weight", .{l}) catch return error.MissingRequiredTensor, .qsa_out);
-            _ = try requireExactType(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.attn_q_norm.weight", .{l}) catch return error.MissingRequiredTensor, .f32);
-            _ = try requireExactType(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.attn_k_norm.weight", .{l}) catch return error.MissingRequiredTensor, .f32);
-
-            const iq_name = std.fmt.bufPrint(&name_buf, "blk.{d}.indexer.q_proj.weight", .{l}) catch return error.MissingRequiredTensor;
-            if (require_qsa_indexer or idx.get(iq_name) != null) {
-                _ = try requireRoleFormat(idx, iq_name, .indexer_q);
-                _ = try requireRoleFormat(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.indexer.k_proj.weight", .{l}) catch return error.MissingRequiredTensor, .indexer_k);
-                _ = try requireExactType(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.indexer.q_norm.weight", .{l}) catch return error.MissingRequiredTensor, .f32);
-                _ = try requireExactType(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.indexer.k_norm.weight", .{l}) catch return error.MissingRequiredTensor, .f32);
-            }
-        } else {
-            _ = try requireRoleFormat(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.attn_qkv_gate.weight", .{l}) catch return error.MissingRequiredTensor, .gdn_in);
-            _ = try requireRoleFormat(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ssm_beta_alpha.weight", .{l}) catch return error.MissingRequiredTensor, .gdn_ba);
-            _ = try requireRoleFormat(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ssm_out.weight", .{l}) catch return error.MissingRequiredTensor, .gdn_out);
-            _ = try requireExactType(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ssm_conv1d.weight", .{l}) catch return error.MissingRequiredTensor, .f32);
-            _ = try requireExactType(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ssm_dt.bias", .{l}) catch return error.MissingRequiredTensor, .f32);
-            _ = try requireExactType(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ssm_a", .{l}) catch return error.MissingRequiredTensor, .f32);
-            _ = try requireExactType(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ssm_norm.weight", .{l}) catch return error.MissingRequiredTensor, .f32);
-        }
-
-        if (cfg.isPleLayer(@intCast(l))) {
-            _ = try requireRoleFormat(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ple_key.weight", .{l}) catch return error.MissingRequiredTensor, .ple_key);
-            _ = try requireRoleFormat(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ple_value.weight", .{l}) catch return error.MissingRequiredTensor, .ple_val);
-            _ = try requireExactType(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ple_conv1d.weight", .{l}) catch return error.MissingRequiredTensor, .f16);
-        }
-
-        _ = try requireRoleFormat(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_gate_inp.weight", .{l}) catch return error.MissingRequiredTensor, .router);
-        const g_ent = try requireRoleFormat(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_gate_exps.weight", .{l}) catch return error.MissingRequiredTensor, .moe_gu);
-        const u_ent = try requireRoleFormat(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_up_exps.weight", .{l}) catch return error.MissingRequiredTensor, .moe_gu);
-        if (g_ent.ggml_type != u_ent.ggml_type) return error.UnsupportedGgmlType;
-        _ = try requireRoleFormat(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_down_exps.weight", .{l}) catch return error.MissingRequiredTensor, .moe_dn);
-        _ = try requireExactType(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_gate_inp_shexp.weight", .{l}) catch return error.MissingRequiredTensor, .f32);
-        const sg_ent = try requireRoleFormat(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_gate_shexp.weight", .{l}) catch return error.MissingRequiredTensor, .shexp_gu);
-        const su_ent = try requireRoleFormat(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_up_shexp.weight", .{l}) catch return error.MissingRequiredTensor, .shexp_gu);
-        if (sg_ent.ggml_type != su_ent.ggml_type) return error.UnsupportedGgmlType;
-        _ = try requireRoleFormat(idx, std.fmt.bufPrint(&name_buf, "blk.{d}.ffn_down_shexp.weight", .{l}) catch return error.MissingRequiredTensor, .shexp_dn);
-    }
+/// Validates that `idx` contains every required Qwen4 weight tensor, that every required and
+/// optional tensor's exact GGML dimensions match what `RdnaExecutor` reads, and that EVERY
+/// tensor's GGML type is listed in `routes/rdna/plan.zig::resolveRoleKernel` (fail-closed).
+pub fn validateQwen4GgufIndex(idx: *const GgufIndex, cfg: config.Config, ple_ngram: ?ple_hash.NgramHash) ParseError!void {
+    return validateQwen4GgufContract(idx, cfg, ple_ngram, true);
 }
 
 fn openGgufShard(pack: *const pack_fs.ModelPack, name: []const u8) ParseError!pack_fs.Shard {
@@ -635,6 +668,13 @@ pub fn indexGgufDir(allocator: Allocator, model_dir: []const u8) ParseError!Gguf
     errdefer pack_fs.freeNames(allocator, shard_names);
     if (shard_names.len == 0) return error.NoGgufFound;
 
+    var open_shards = try allocator.alloc(pack_fs.Shard, shard_names.len);
+    var s_opened: usize = 0;
+    errdefer {
+        for (open_shards[0..s_opened]) |*sh| sh.close();
+        allocator.free(open_shards);
+    }
+
     var manifests = try allocator.alloc(GgufShardManifest, shard_names.len);
     var m_filled: usize = 0;
     errdefer {
@@ -650,8 +690,9 @@ pub fn indexGgufDir(allocator: Allocator, model_dir: []const u8) ParseError!Gguf
     var has_dflash2_tensors = false;
 
     for (shard_names, 0..) |name, si| {
-        var shard = try openGgufShard(&pack, name);
-        defer shard.close();
+        open_shards[si] = try openGgufShard(&pack, name);
+        s_opened = si + 1;
+        const shard = &open_shards[si];
         const file_size = shard.size();
         const max_cap: u64 = @min(file_size, @as(u64, MAX_HEADER_BYTES));
         var read_cap: u64 = @min(max_cap, @as(u64, 16 * 1024 * 1024));
@@ -690,6 +731,7 @@ pub fn indexGgufDir(allocator: Allocator, model_dir: []const u8) ParseError!Gguf
         .allocator = allocator,
         .pack = pack,
         .shard_names = shard_names,
+        .open_shards = open_shards,
         .manifests = manifests,
         .tensors = map,
         .has_ple_table = has_ple_table,
@@ -904,15 +946,58 @@ pub fn readTokenRowsF32(
     const raw_row = try allocator.alloc(u8, @intCast(row_bytes));
     defer allocator.free(raw_row);
 
-    var shard = try idx.openShard(entry.shard_index);
-    defer shard.close();
-
     const n_rows: u64 = if (entry.n_dims >= 2) entry.dims[1] else 1;
     for (token_ids, 0..) |tid, ti| {
         if (@as(u64, tid) >= n_rows) return error.TokenOutOfRange;
         const off = entry.data_offset + @as(u64, tid) * row_bytes;
-        shard.readAt(off, raw_row) catch return error.ShardReadFailed;
+        try idx.readShardAt(entry.shard_index, off, raw_row);
         try dequantRowF32(raw_row, entry.ggml_type, out_f32[ti * row_elems ..][0..row_elems]);
+    }
+}
+
+/// Exact Qwen4 Layer-1 PLE Engram lookup delegating directly to the single-owner
+/// `ple_hash.NgramHash` built by `pack_config.loadPackConfig` (#111).
+/// Computes per-head row IDs via `nh.rowIdsFromWindow`, reads 16 x `head_dim` rows per token
+/// via the cached `pack_fs.Shard` handle, and concatenates into `out_f32`. Zero unhashed fallback.
+pub fn readPleEngramRowsF32(
+    allocator: Allocator,
+    idx: *const GgufIndex,
+    nh: *const ple_hash.NgramHash,
+    prev_tokens: [2]u32,
+    token_ids: []const u32,
+    hidden_size: usize,
+    out_f32: []f32,
+) ParseError!void {
+    const entry = idx.get("per_layer_token_embd.weight") orelse return error.MissingRequiredTensor;
+    try validatePleEngramTableEntry(entry, nh, hidden_size);
+    const head_dim: usize = @intCast(entry.dims[0]);
+    const n_heads: usize = nh.n_heads;
+    if (out_f32.len < token_ids.len * hidden_size) return error.TruncatedHeader;
+
+    const row_bytes: u64 = (entry.dims[0] / entry.ggml_type.blockSize()) * entry.ggml_type.blockBytes();
+    const raw_row = try allocator.alloc(u8, @intCast(row_bytes));
+    defer allocator.free(raw_row);
+
+    const n_rows: u64 = entry.dims[1];
+    var p2: u32 = prev_tokens[0];
+    var p1: u32 = prev_tokens[1];
+    var row_ids: [16]i64 = undefined;
+
+    for (token_ids, 0..) |tok, ti| {
+        const win = [_]u32{ tok, p1, p2 };
+        nh.rowIdsFromWindow(&win, &row_ids);
+
+        for (0..n_heads) |h_i| {
+            if (row_ids[h_i] < 0) return error.TokenOutOfRange;
+            const row_idx: u64 = @intCast(row_ids[h_i]);
+            if (row_idx >= n_rows) return error.TokenOutOfRange;
+            const off = entry.data_offset + row_idx * row_bytes;
+            try idx.readShardAt(entry.shard_index, off, raw_row);
+            const dst = out_f32[ti * hidden_size + h_i * head_dim ..][0..head_dim];
+            try dequantRowF32(raw_row, entry.ggml_type, dst);
+        }
+        p2 = p1;
+        p1 = tok;
     }
 }
 
@@ -1137,61 +1222,85 @@ test "gguf_weights: E11 role-format gate accepts real Qwen4 layout and refuses u
     }
 
     // Real Qwen4 per-tensor format layout passes.
-    try validateQwen4GgufIndex(&idx, cfg);
+    try validateQwen4GgufIndex(&idx, cfg, null);
 
     // E11 mutants: Q6_K output.weight, BF16 ssm_beta_alpha, Q5_K attn_q, mismatched gate/up exps MUST fail closed.
     idx.tensors.getPtr("output.weight").?.ggml_type = .q6_k;
-    try std.testing.expectError(error.UnsupportedGgmlType, validateQwen4GgufIndex(&idx, cfg));
+    try std.testing.expectError(error.UnsupportedGgmlType, validateQwen4GgufIndex(&idx, cfg, null));
     idx.tensors.getPtr("output.weight").?.ggml_type = .q4_0;
 
     idx.tensors.getPtr("blk.0.ssm_beta_alpha.weight").?.ggml_type = .bf16;
-    try std.testing.expectError(error.UnsupportedGgmlType, validateQwen4GgufIndex(&idx, cfg));
+    try std.testing.expectError(error.UnsupportedGgmlType, validateQwen4GgufIndex(&idx, cfg, null));
     idx.tensors.getPtr("blk.0.ssm_beta_alpha.weight").?.ggml_type = .q8_0;
 
     idx.tensors.getPtr("blk.3.attn_q.weight").?.ggml_type = .q5_k;
-    try std.testing.expectError(error.UnsupportedGgmlType, validateQwen4GgufIndex(&idx, cfg));
+    try std.testing.expectError(error.UnsupportedGgmlType, validateQwen4GgufIndex(&idx, cfg, null));
     idx.tensors.getPtr("blk.3.attn_q.weight").?.ggml_type = .q4_0;
 
     idx.tensors.getPtr("blk.0.ffn_up_exps.weight").?.ggml_type = .q4_k;
-    try std.testing.expectError(error.UnsupportedGgmlType, validateQwen4GgufIndex(&idx, cfg));
+    try std.testing.expectError(error.UnsupportedGgmlType, validateQwen4GgufIndex(&idx, cfg, null));
     idx.tensors.getPtr("blk.0.ffn_up_exps.weight").?.ggml_type = .iq4_xs;
 
     // #69 P0-6 mutants: wrong tensor dimensions, missing QSA indexer when configured, and missing PLE when cfg.has_ple MUST fail closed.
     idx.tensors.getPtr("blk.3.attn_q.weight").?.dims[1] = 4096;
-    try std.testing.expectError(error.InvalidTensorDims, validateQwen4GgufIndex(&idx, cfg));
+    try std.testing.expectError(error.InvalidTensorDims, validateQwen4GgufIndex(&idx, cfg, null));
     idx.tensors.getPtr("blk.3.attn_q.weight").?.dims[1] = 8192;
 
     idx.tensors.getPtr("output.weight").?.dims[1] = 512;
-    try std.testing.expectError(error.InvalidTensorDims, validateQwen4GgufIndex(&idx, cfg));
+    try std.testing.expectError(error.InvalidTensorDims, validateQwen4GgufIndex(&idx, cfg, null));
     idx.tensors.getPtr("output.weight").?.dims[1] = 1024;
 
     var cfg_ple = cfg;
     cfg_ple.has_ple = true;
-    try std.testing.expectError(error.MissingRequiredTensor, validateQwen4GgufIndex(&idx, cfg_ple));
+    try std.testing.expectError(error.MissingRequiredTensor, validateQwen4GgufIndex(&idx, cfg_ple, null));
 
-    // B6: 128-wide Engram PLE table (160M hash rows) cannot be read by trunk's token-id
-    // uploadTokenEmbeddings (row width h) and MUST fail closed at validate time.
+    // B6 + #111: 128-wide Engram PLE table without NgramHash or shorter than total_rows MUST fail closed.
     try put.add2(a, &idx.tensors, "per_layer_token_embd.weight", .iq4_nl, 128, 160_003_584);
     try put.add2(a, &idx.tensors, "blk.1.ple_key.weight", .bf16, 2048, 8192);
     try put.add2(a, &idx.tensors, "blk.1.ple_value.weight", .bf16, 2048, 2048);
     try put.add2(a, &idx.tensors, "blk.1.ple_conv1d.weight", .f16, 4, 8192);
-    try std.testing.expectError(error.InvalidTensorDims, validateQwen4GgufIndex(&idx, cfg_ple));
+    try std.testing.expectError(error.InvalidTensorDims, validateQwen4GgufIndex(&idx, cfg_ple, null));
 
-    // Token-indexed [h, vocab] PLE table passes; B3 mutants (ple_conv_kernel != 4, dims (6, 8192)) fail closed.
+    // With single-owner NgramHash, a table 1 row short fails closed and exact required rows passes;
+    // B2(c): optional ple_norm_{key,query,conv} of dims [2048] fails closed while [8192] passes.
+    var test_nh: ple_hash.NgramHash = .{
+        .ngram_size = 3,
+        .heads_per_ngram = 8,
+        .n_heads = 16,
+        .eos = 248044,
+        .total_rows = 160,
+    };
+    test_nh.multipliers = .{ 3, 5, 7, 0, 0, 0, 0, 0 };
+    for (0..16) |i| {
+        test_nh.offsets[i] = @intCast(i * 10);
+        test_nh.vocab[i] = 10;
+    }
+    idx.tensors.getPtr("per_layer_token_embd.weight").?.dims = .{ 128, 159, 1, 1 };
+    try std.testing.expectError(error.InvalidTensorDims, validateQwen4GgufIndex(&idx, cfg_ple, test_nh));
+    idx.tensors.getPtr("per_layer_token_embd.weight").?.dims = .{ 128, 160, 1, 1 };
+    try validateQwen4GgufIndex(&idx, cfg_ple, test_nh);
+
+    try put.add1(a, &idx.tensors, "blk.1.ple_norm_key.weight", .f32, 2048);
+    try std.testing.expectError(error.InvalidTensorDims, validateQwen4GgufIndex(&idx, cfg_ple, test_nh));
+    idx.tensors.getPtr("blk.1.ple_norm_key.weight").?.dims[0] = 8192;
+    try validateQwen4GgufIndex(&idx, cfg_ple, test_nh);
+
+    // #111: Unhashed [h, vocab] PLE table MUST fail closed (no silent unhashed fallback).
     idx.tensors.getPtr("per_layer_token_embd.weight").?.dims = .{ 2048, 1024, 1, 1 };
-    try validateQwen4GgufIndex(&idx, cfg_ple);
+    try std.testing.expectError(error.InvalidTensorDims, validateQwen4GgufIndex(&idx, cfg_ple, test_nh));
+    idx.tensors.getPtr("per_layer_token_embd.weight").?.dims = .{ 128, 160, 1, 1 };
 
     var cfg_ple_k6 = cfg_ple;
     cfg_ple_k6.ple_conv_kernel = 6;
-    try std.testing.expectError(error.InvalidTensorDims, validateQwen4GgufIndex(&idx, cfg_ple_k6));
+    try std.testing.expectError(error.InvalidTensorDims, validateQwen4GgufIndex(&idx, cfg_ple_k6, test_nh));
 
     idx.tensors.getPtr("blk.1.ple_conv1d.weight").?.dims[0] = 6;
-    try std.testing.expectError(error.InvalidTensorDims, validateQwen4GgufIndex(&idx, cfg_ple));
+    try std.testing.expectError(error.InvalidTensorDims, validateQwen4GgufIndex(&idx, cfg_ple, test_nh));
     idx.tensors.getPtr("blk.1.ple_conv1d.weight").?.dims[0] = 4;
 
     const removed_iq = idx.tensors.fetchRemove("blk.3.indexer.q_proj.weight").?;
     defer a.free(removed_iq.key);
-    try std.testing.expectError(error.MissingRequiredTensor, validateQwen4GgufIndex(&idx, cfg));
+    try std.testing.expectError(error.MissingRequiredTensor, validateQwen4GgufIndex(&idx, cfg_ple, test_nh));
 }
 
 test "gguf_weights: #69 indexGgufDir rejects truncated shard payload and computes exact alignedDeviceWeightBytes" {
@@ -1323,4 +1432,191 @@ test "gguf_weights: readTokenRowsF32 fails closed with TokenOutOfRange on tid >=
     // N4: Out-of-range token ID MUST return error.TokenOutOfRange (never clamp to row 0).
     try std.testing.expectError(error.TokenOutOfRange, readTokenRowsF32(a, &idx, "token_embd.weight", &.{2}, 4, &out));
     try std.testing.expectError(error.TokenOutOfRange, readTokenRowsF32(a, &idx, "token_embd.weight", &.{999}, 4, &out));
+}
+
+test "gguf_weights (#111 B1/B2): quickformats metadata, loadConfigFromGgufDir, ple_hash parity, and Engram/ple_norm validator refusals" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // 1. Build a GGUF v3 shard with `qwen4exp` scalar + array metadata and verify
+    //    `parseGgufHeader` / `loadConfigFromGgufDir` read every field via `quickformats.gguf.GgufFile`.
+    const eos: u32 = 248044;
+    const nh_ref = try ple_hash.NgramHash.init(248320, 3, 8, 17, 1, 1234, 0, eos);
+    var req_rows: u64 = 0;
+    for (0..16) |i| {
+        const off_u: u64 = @intCast(nh_ref.offsets[i]);
+        const voc_u: u64 = @intCast(nh_ref.vocab[i]);
+        req_rows = @max(req_rows, off_u + voc_u);
+    }
+
+    // Populate each of `req_rows` x 128 F32 rows with its exact row index so `readPleEngramRowsF32`
+    // proves bit-exact hash parity with `ple_hash.NgramHash.rowIdsFromWindow`.
+    const ple_table = try a.alloc(f32, @intCast(req_rows * 128));
+    defer a.free(ple_table);
+    for (0..@as(usize, @intCast(req_rows))) |ri| {
+        for (0..128) |ci| {
+            ple_table[ri * 128 + ci] = @as(f32, @floatFromInt(ri)) + @as(f32, @floatFromInt(ci)) * 0.001;
+        }
+    }
+    const dummy_out = try a.alloc(f32, 2048 * 32);
+    defer a.free(dummy_out);
+    @memset(dummy_out, 0.0);
+
+    var gbuf: std.ArrayList(u8) = .empty;
+    defer gbuf.deinit(a);
+    const kv_add = struct {
+        fn str(l: *std.ArrayList(u8), alloc: Allocator, k: []const u8, v: []const u8) !void {
+            try appendStr(l, alloc, k);
+            try appendU32(l, alloc, @intFromEnum(GgufValType.string_t));
+            try appendStr(l, alloc, v);
+        }
+        fn u32v(l: *std.ArrayList(u8), alloc: Allocator, k: []const u8, v: u32) !void {
+            try appendStr(l, alloc, k);
+            try appendU32(l, alloc, @intFromEnum(GgufValType.u32_t));
+            try appendU32(l, alloc, v);
+        }
+        fn f32v(l: *std.ArrayList(u8), alloc: Allocator, k: []const u8, v: f32) !void {
+            try appendStr(l, alloc, k);
+            try appendU32(l, alloc, @intFromEnum(GgufValType.f32_t));
+            try appendU32(l, alloc, @bitCast(v));
+        }
+        fn arrI32(l: *std.ArrayList(u8), alloc: Allocator, k: []const u8, vals: []const i32) !void {
+            try appendStr(l, alloc, k);
+            try appendU32(l, alloc, @intFromEnum(GgufValType.array_t));
+            try appendU32(l, alloc, @intFromEnum(GgufValType.i32_t));
+            try appendU64(l, alloc, vals.len);
+            for (vals) |v| try appendU32(l, alloc, @bitCast(v));
+        }
+        fn arrU64(l: *std.ArrayList(u8), alloc: Allocator, k: []const u8, vals: []const i64) !void {
+            try appendStr(l, alloc, k);
+            try appendU32(l, alloc, @intFromEnum(GgufValType.array_t));
+            try appendU32(l, alloc, @intFromEnum(GgufValType.u64_t));
+            try appendU64(l, alloc, vals.len);
+            for (vals) |v| try appendU64(l, alloc, @bitCast(v));
+        }
+    };
+
+    try gbuf.appendSlice(a, &GGUF_MAGIC);
+    try appendU32(&gbuf, a, 3);
+    try appendU64(&gbuf, a, 2); // 2 tensors
+    try appendU64(&gbuf, a, 28); // 28 KV entries
+
+    try kv_add.str(&gbuf, a, "general.architecture", "qwen4exp");
+    try kv_add.u32v(&gbuf, a, "qwen4exp.block_count", 41);
+    try kv_add.u32v(&gbuf, a, "qwen4exp.nextn_predict_layers", 1);
+    try kv_add.u32v(&gbuf, a, "qwen4exp.embedding_length", 2048);
+    try kv_add.u32v(&gbuf, a, "qwen4exp.attention.head_count", 16);
+    try kv_add.u32v(&gbuf, a, "qwen4exp.attention.head_count_kv", 2);
+    try kv_add.u32v(&gbuf, a, "qwen4exp.attention.key_length", 256);
+    try kv_add.u32v(&gbuf, a, "qwen4exp.context_length", 65536);
+    try kv_add.f32v(&gbuf, a, "qwen4exp.attention.layer_norm_rms_epsilon", 1e-6);
+    try kv_add.f32v(&gbuf, a, "qwen4exp.rope.freq_base", 10_000_000.0);
+    try kv_add.u32v(&gbuf, a, "qwen4exp.rope.dimension_count", 64);
+    try kv_add.u32v(&gbuf, a, "qwen4exp.full_attention_interval", 4);
+    try kv_add.u32v(&gbuf, a, "qwen4exp.hyper_connection.count", 4);
+    try kv_add.u32v(&gbuf, a, "qwen4exp.hyper_connection.low_rank", 256);
+    try kv_add.u32v(&gbuf, a, "qwen4exp.expert_count", 256);
+    try kv_add.u32v(&gbuf, a, "qwen4exp.expert_used_count", 8);
+    try kv_add.u32v(&gbuf, a, "qwen4exp.expert_feed_forward_length", 512);
+    try kv_add.u32v(&gbuf, a, "qwen4exp.expert_shared_feed_forward_length", 512);
+    try kv_add.u32v(&gbuf, a, "qwen4exp.ple.conv_kernel", 4);
+    try kv_add.arrI32(&gbuf, a, "qwen4exp.ple.layers", &.{1});
+    try kv_add.u32v(&gbuf, a, "qwen4exp.ple.eos_token_id", eos);
+    try kv_add.u32v(&gbuf, a, "qwen4exp.ple.ngram_size", 3);
+    try kv_add.u32v(&gbuf, a, "qwen4exp.ple.heads_per_ngram", 8);
+    try kv_add.u32v(&gbuf, a, "qwen4exp.embedding_length_per_layer_input", 128);
+    try kv_add.arrU64(&gbuf, a, "qwen4exp.ple.layer_multipliers", nh_ref.multipliers[0..3]);
+    try kv_add.arrU64(&gbuf, a, "qwen4exp.ple.head_offsets", nh_ref.offsets[0..16]);
+    try kv_add.arrU64(&gbuf, a, "qwen4exp.ple.head_vocab_sizes", nh_ref.vocab[0..16]);
+    try kv_add.u32v(&gbuf, a, "tokenizer.ggml.eos_token_id", 248046);
+
+    const ple_bytes = std.mem.sliceAsBytes(ple_table);
+    const out_bytes = std.mem.sliceAsBytes(dummy_out);
+    const out_rel_off = std.mem.alignForward(u64, ple_bytes.len, DEFAULT_ALIGNMENT);
+
+    try appendStr(&gbuf, a, "per_layer_token_embd.weight");
+    try appendU32(&gbuf, a, 2);
+    try appendU64(&gbuf, a, 128);
+    try appendU64(&gbuf, a, req_rows);
+    try appendU32(&gbuf, a, @intFromEnum(GgmlType.f32));
+    try appendU64(&gbuf, a, 0);
+
+    try appendStr(&gbuf, a, "output.weight");
+    try appendU32(&gbuf, a, 2);
+    try appendU64(&gbuf, a, 2048);
+    try appendU64(&gbuf, a, 32);
+    try appendU32(&gbuf, a, @intFromEnum(GgmlType.f32));
+    try appendU64(&gbuf, a, out_rel_off);
+
+    const data_start = std.mem.alignForward(usize, gbuf.items.len, DEFAULT_ALIGNMENT);
+    try gbuf.appendNTimes(a, 0, data_start - gbuf.items.len);
+    try gbuf.appendSlice(a, ple_bytes);
+    try gbuf.appendNTimes(a, 0, @as(usize, @intCast(out_rel_off)) - ple_bytes.len);
+    try gbuf.appendSlice(a, out_bytes);
+
+    {
+        var f = try tmp.dir.createFile(io, "model.gguf", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, gbuf.items);
+    }
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+
+    // 1. Verify readPleEngramRowsF32 matches ple_hash.NgramHash.rowIdsFromWindow across BOS & EOS cut.
+    var idx = try indexGgufDir(a, dir_path);
+    defer idx.deinit();
+    const seq = [_]u32{ 11, eos, 29, 41 };
+    const out_rows = try a.alloc(f32, seq.len * 2048);
+    defer a.free(out_rows);
+    try readPleEngramRowsF32(a, &idx, &nh_ref, .{ eos, 7 }, &seq, 2048, out_rows);
+
+    var p2: u32 = eos;
+    var p1: u32 = 7;
+    var expected_ids: [16]i64 = undefined;
+    for (seq, 0..) |tok, ti| {
+        nh_ref.rowIdsFromWindow(&.{ tok, p1, p2 }, &expected_ids);
+        for (0..16) |hi| {
+            const got = out_rows[ti * 2048 + hi * 128];
+            try std.testing.expectEqual(@as(f32, @floatFromInt(expected_ids[hi])), got);
+        }
+        p2 = p1;
+        p1 = tok;
+    }
+
+    // 2. B2(b) red-first: Engram table shorter than `nh.total_rows` MUST be refused at validate time.
+    var short_ent = idx.get("per_layer_token_embd.weight").?;
+    short_ent.dims[1] = req_rows - 1;
+    try std.testing.expectError(error.InvalidTensorDims, validatePleEngramTableEntry(short_ent, &nh_ref, 2048));
+    short_ent.dims[1] = req_rows;
+    try validatePleEngramTableEntry(short_ent, &nh_ref, 2048);
+
+    // 4. B2(c) red-first: ple_norm_{key,query,conv} with dims [h] (2048) instead of [4*h] (8192)
+    //    MUST fail closed at validate time (qs_fusion_hc_norm_q8_f32 reads 4*h floats).
+    var norm_idx: GgufIndex = .{
+        .allocator = a,
+        .shard_names = &.{},
+        .manifests = &.{},
+        .tensors = .empty,
+        .has_ple_table = false,
+        .has_mtp_tensors = false,
+        .has_dflash2_tensors = false,
+    };
+    defer norm_idx.tensors.deinit(a);
+    try norm_idx.tensors.put(a, "blk.1.ple_norm_key.weight", .{
+        .name = @constCast("blk.1.ple_norm_key.weight"),
+        .n_dims = 1,
+        .dims = .{ 2048, 1, 1, 1 },
+        .ggml_type = .f32,
+        .data_offset = 0,
+        .byte_len = 2048 * 4,
+        .shard_index = 0,
+    });
+    try std.testing.expectError(
+        error.InvalidTensorDims,
+        validateOptionalTensorSpec(&norm_idx, "blk.1.ple_norm_key.weight", .{ .d1 = 8192 }, .{ .exact = .f32 }, true),
+    );
+    norm_idx.tensors.getPtr("blk.1.ple_norm_key.weight").?.dims[0] = 8192;
+    _ = try validateOptionalTensorSpec(&norm_idx, "blk.1.ple_norm_key.weight", .{ .d1 = 8192 }, .{ .exact = .f32 }, true);
 }

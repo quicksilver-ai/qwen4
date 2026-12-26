@@ -1589,12 +1589,10 @@ pub const Qwen4EngineRuntime = struct {
         };
 
         const has_df2_tree = vtable_mod.usesDFlash2SelectorTree(self.model_handle);
-        const oq4e_prompt_ok = vtable_mod.oq4eCanDraftPrompt(self.model_handle, @intCast(req.prompt.len));
         const use_spec = !req.no_drafts and
             !req.prompt_logprobs and
             self.caps.drafts and
             self.internal_max_draft_tokens > 0 and
-            oq4e_prompt_ok and
             noSamplingPenalties(req.sampling) and
             (req.sampling.temperature <= 0.0 or has_df2_tree) and
             req.logprobs == 0;
@@ -1610,6 +1608,11 @@ pub const Qwen4EngineRuntime = struct {
         vtable_mod.setSlotMtpObserveEnabled(self.model_handle, slot, use_spec and spec_drafter_kind == .mtp);
 
         // Chunked prefill
+        // Note (N1): `ple_before` snapshots process-wide atomic counters on `PleRowCache`;
+        // the resulting `ple_hits`/`ple_misses` deltas are exact per request while
+        // `Qwen4EngineRuntime` serializes requests (`max_concurrent = 1`).
+        const ple_before = vtable_mod.pleCacheStats(self.model_handle);
+        var logged_ple_summary = false;
         const t0 = nowNs();
         const chunk_sz: usize = @max(@as(usize, self.model_info.prefill_chunk_size), 1);
         var pos: usize = cached;
@@ -1919,12 +1922,12 @@ pub const Qwen4EngineRuntime = struct {
                         }
                         cur_root = forced_toks.items[0];
                     }
-                    const use_chained_greedy = isPureGreedy(req.sampling);
+                    const is_pure_greedy = isPureGreedy(req.sampling);
+                    const use_chained_greedy = is_pure_greedy and !vtable_mod.usesCachedPle(self.model_handle);
                     const use_selector_tree = noSamplingPenalties(req.sampling) and has_df2_tree;
-                    const is_stochastic_spec = use_selector_tree and !use_chained_greedy;
-                    const use_gpu_topk_spec = is_stochastic_spec and usesGpuTopK(req.sampling, self.model_info.vocab_size);
+                    const is_stochastic_spec = use_selector_tree and !is_pure_greedy;
+                    const use_gpu_topk_spec = is_stochastic_spec and vtable_mod.supportsGpuTopK(self.model_handle) and usesGpuTopK(req.sampling, self.model_info.vocab_size);
                     var next_tree_opt: ?spec_tree.SpecTree = null;
-                    var mtp_capped = false;
                     while (emitted < req.max_tokens) {
                         if (req.cancelled.load(.acquire)) {
                             finish_reason = .cancelled;
@@ -1981,34 +1984,6 @@ pub const Qwen4EngineRuntime = struct {
                             }
                             emitted += 1;
                             break;
-                        }
-
-                        // Once an oQ4e request crosses `PROVED_OQ4E_VERIFY_MAX_KEYS` mid-generation,
-                        // disable MTP trunk observe and stop planning rounds permanently (keys only grow).
-                        if (drafter_kind == .mtp and !has_df2_tree and (mtp_capped or !vtable_mod.oq4eCanVerifySlot(self.model_handle, slot))) {
-                            if (!mtp_capped) {
-                                mtp_capped = true;
-                                vtable_mod.setSlotMtpObserveEnabled(self.model_handle, slot, false);
-                                if (round_sess_opt) |*rs| {
-                                    rs.deinit();
-                                    round_sess_opt = null;
-                                }
-                            }
-                            switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, eos_all[0..n_eos], eos_i32[0..n_eos], rem, null, &rng, &stats, &kv_pos, &emitted, false)) {
-                                .continued => |t1| {
-                                    _ = tg_state.apply(t1);
-                                    cur_root = t1;
-                                    continue;
-                                },
-                                .stopped => |r_stop| {
-                                    finish_reason = r_stop;
-                                    break;
-                                },
-                                .failed => |fv| {
-                                    emitFinished(req.sink, req.id, .failed, &stats, fv);
-                                    return;
-                                },
-                            }
                         }
 
                         // Drafter-agnostic speculative round (`2..MAX_VERIFY_TOKENS` rows) coordinated by `quickdraft`.
@@ -2501,8 +2476,9 @@ pub const Qwen4EngineRuntime = struct {
                         const avg_vis_rows = @as(f64, @floatFromInt(tot_vis_rows)) / denom;
                         const avg_chain_ms = @as(f64, @floatFromInt(tot_chain_ns)) / 1.0e6 / denom;
                         const avg_commit_ms = @as(f64, @floatFromInt(tot_commit_ns)) / 1.0e6 / denom;
+                        const ple_now = vtable_mod.pleCacheStats(self.model_handle);
                         std.debug.print(
-                            "qwen4[spec_summary]: mode={s} rounds={d} drafted={d} accepted={d} hit_pct={d:.2} avg_draft_ms={d:.2} avg_verify_ms={d:.2} avg_ver_gpu_ms={d:.2} avg_ver_cpu_ms={d:.2} avg_vis_rows={d:.2} avg_chain_ms={d:.2} avg_commit_ms={d:.2} fused_cd={d} avg_round_ms={d:.2} acc_hist=[{d},{d},{d},{d},{d},{d},{d},{d}]\n",
+                            "qwen4[spec_summary]: mode={s} rounds={d} drafted={d} accepted={d} hit_pct={d:.2} avg_draft_ms={d:.2} avg_verify_ms={d:.2} avg_ver_gpu_ms={d:.2} avg_ver_cpu_ms={d:.2} avg_vis_rows={d:.2} avg_chain_ms={d:.2} avg_commit_ms={d:.2} fused_cd={d} avg_round_ms={d:.2} acc_hist=[{d},{d},{d},{d},{d},{d},{d},{d}] ple_hits={d} ple_misses={d}\n",
                             .{
                                 stats.specModeSlice(),
                                 stats.rounds,
@@ -2526,8 +2502,11 @@ pub const Qwen4EngineRuntime = struct {
                                 acc_hist[5],
                                 acc_hist[6],
                                 acc_hist[7],
+                                ple_now.hits -| ple_before.hits,
+                                ple_now.misses -| ple_before.misses,
                             },
                         );
+                        logged_ple_summary = true;
                     }
                 }
             }
@@ -2570,7 +2549,11 @@ pub const Qwen4EngineRuntime = struct {
                     break;
                 }
 
-                if (gpuTopKRequest(req.sampling, req.logprobs, self.model_info.vocab_size)) |k_req| {
+                const topk_req = if (vtable_mod.supportsGpuTopK(self.model_handle))
+                    gpuTopKRequest(req.sampling, req.logprobs, self.model_info.vocab_size)
+                else
+                    null;
+                if (topk_req) |k_req| {
                     var tk_vals: [MAX_GPU_TOPK]f32 = undefined;
                     var tk_ids: [MAX_GPU_TOPK]i32 = undefined;
                     const t_dg0 = nowNs();
@@ -2626,10 +2609,12 @@ pub const Qwen4EngineRuntime = struct {
                 const d_s: f64 = @floatFromInt(plain_steps);
                 const ag = @as(f64, @floatFromInt(plain_dec_gpu_ns)) / 1.0e6 / d_s;
                 const ac = @as(f64, @floatFromInt(plain_sample_cpu_ns)) / 1.0e6 / d_s;
+                const ple_now = vtable_mod.pleCacheStats(self.model_handle);
                 std.debug.print(
-                    "qwen4[plain_sample_summary]: steps={d} avg_gpu_ms={d:.3} avg_cpu_ms={d:.3} avg_tot_ms={d:.3}\n",
-                    .{ plain_steps, ag, ac, ag + ac },
+                    "qwen4[plain_sample_summary]: steps={d} avg_gpu_ms={d:.3} avg_cpu_ms={d:.3} avg_tot_ms={d:.3} ple_hits={d} ple_misses={d}\n",
+                    .{ plain_steps, ag, ac, ag + ac, ple_now.hits -| ple_before.hits, ple_now.misses -| ple_before.misses },
                 );
+                logged_ple_summary = true;
             }
         }
 
@@ -2640,6 +2625,26 @@ pub const Qwen4EngineRuntime = struct {
             self.mu.lockUncancelable(io);
             self.decode_tps = dtps;
             self.mu.unlock(io);
+        }
+
+        if (!logged_ple_summary and vtable_mod.usesCachedPle(self.model_handle)) {
+            const ple_now = vtable_mod.pleCacheStats(self.model_handle);
+            const dh = ple_now.hits -| ple_before.hits;
+            const dm = ple_now.misses -| ple_before.misses;
+            if (dh + dm > 0) {
+                std.debug.print(
+                    "qwen4[req_summary]: req={d} prompt={d} gen={d} prefill_ms={d:.2} decode_ms={d:.2} ple_hits={d} ple_misses={d}\n",
+                    .{
+                        req.id,
+                        req.prompt.len,
+                        emitted,
+                        @as(f64, @floatFromInt(stats.prefill_ns)) / 1.0e6,
+                        @as(f64, @floatFromInt(stats.decode_ns)) / 1.0e6,
+                        dh,
+                        dm,
+                    },
+                );
+            }
         }
 
         keep_slot_cache = (finish_reason == .stop or finish_reason == .length);
@@ -2794,6 +2799,13 @@ fn cOpen(o: *const Open, info: *Info, out: *Verdict) callconv(.c) ?*anyopaque {
 
 fn cClose(e: *anyopaque) callconv(.c) void {
     EngineHandles.closeHandle(e);
+}
+
+/// Test-only helper returning planned vs observed runtime peak of MTP chained scratch (`#139` B3).
+pub fn mtpChainedScratchStatsForTest(e: *anyopaque) ?vtable_mod.MtpChainedScratchStats {
+    const rt = EngineHandles.acquireLive(e) orelse return null;
+    defer EngineHandles.releaseLive(rt);
+    return vtable_mod.mtpChainedScratchStatsForTest(rt.model_handle);
 }
 
 fn cSubmit(e: *anyopaque, id: u64, r: *const Request, sink: Sink) callconv(.c) Verdict {
@@ -2961,11 +2973,22 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
     try std.testing.expectEqual(@as(usize, 1), router_opt.applies_to.len);
     try std.testing.expectEqualStrings("hint8", router_opt.applies_to[0]);
 
+    const ple_opt = schema.find("ple_mode") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(os.OptionKind.choice, ple_opt.kind);
+    try std.testing.expectEqualStrings("\"auto\"", ple_opt.default_json);
+    try std.testing.expectEqual(@as(usize, 3), ple_opt.choices.len);
+
+    const cache_opt = schema.find("ple_cache_mb") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(os.OptionKind.integer, cache_opt.kind);
+    try std.testing.expectEqualStrings("256", cache_opt.default_json);
+    try std.testing.expectEqual(@as(?i64, 0), cache_opt.min_int);
+
     const draft_opt = schema.find("draft_model") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(os.OptionKind.path, draft_opt.kind);
     try std.testing.expectEqualStrings("\"\"", draft_opt.default_json);
-    try std.testing.expectEqual(@as(usize, 1), draft_opt.applies_to.len);
+    try std.testing.expectEqual(@as(usize, 2), draft_opt.applies_to.len);
     try std.testing.expectEqualStrings("hint8", draft_opt.applies_to[0]);
+    try std.testing.expectEqualStrings("rdna_gguf", draft_opt.applies_to[1]);
 
     const dump_opt = schema.find("prompt_logits_dump") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(os.OptionKind.path, dump_opt.kind);
@@ -2994,6 +3017,8 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
         .{ .json = "{\"route\":\"invalid_route\"}", .expect_key = "route", .expect_allowed = "hint8" },
         .{ .json = "{\"prefill_chunk\":\"not_an_int\"}", .expect_key = "prefill_chunk", .expect_allowed = "at least 1" },
         .{ .json = "{\"prefill_router\":\"fp16\"}", .expect_key = "prefill_router", .expect_allowed = "bf16" },
+        .{ .json = "{\"ple_mode\":\"mmap\"}", .expect_key = "ple_mode", .expect_allowed = "resident" },
+        .{ .json = "{\"ple_cache_mb\":-1}", .expect_key = "ple_cache_mb", .expect_allowed = "at least 0" },
         .{ .json = "{\"draft_model\":123}", .expect_key = "draft_model", .expect_allowed = "path string" },
         .{ .json = "{\"prompt_logits_dump\":\"\"}", .expect_key = "prompt_logits_dump", .expect_allowed = "non-empty" },
     };
