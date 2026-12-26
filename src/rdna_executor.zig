@@ -1175,7 +1175,7 @@ pub const RdnaExecutor = struct {
             pipelines.deinit(allocator);
         }
         for (REQUIRED_HSACO_KERNELS) |kname| {
-            const p = ctx.dev.compileKernel(.hsaco, hsaco_slice, kname, .fast) catch {
+            var p = ctx.dev.compileKernel(.hsaco, hsaco_slice, kname, .fast) catch {
                 setRefusal("HSACO bundle {s} rejected for symbol {s} (wrong chip or invalid bundle)", .{ hsaco_path_owned orelse arch.hsacoBundleFileName(), kname });
                 return error.KernelSymbolMissing;
             };
