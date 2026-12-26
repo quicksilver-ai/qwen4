@@ -67,10 +67,12 @@ pub fn build(b: *std.Build) void {
     const abi_wf = b.addWriteFiles();
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/engine_abi.zig"), "engine_abi.zig");
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/model_vtable.zig"), "model_vtable.zig");
+    _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/logits_dump.zig"), "logits_dump.zig");
     const abi_root = abi_wf.add(
         "abi_root.zig",
         \\pub const engine_abi = @import("engine_abi.zig");
         \\pub const model_vtable = @import("model_vtable.zig");
+        \\pub const logits_dump = @import("logits_dump.zig");
         \\
     );
     const quickengine_abi_mod = b.createModule(.{
@@ -78,7 +80,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "plugin_boundary", .module = abi_pb_mod }},
+        .imports = &.{
+            .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "plugin_boundary", .module = abi_pb_mod },
+        },
     });
 
     const turbonax_dep = b.dependency("turbonax", .{
@@ -167,6 +172,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
                 .{ .name = "fsopen", .module = fsopen_mod },
+                .{ .name = "quickengine_abi", .module = quickengine_abi_mod },
                 .{ .name = "quickdraft", .module = quickdraft_mod },
                 .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
                 .{ .name = "turbonax_dense_int8", .module = turbonax_dense_int8_mod },
@@ -534,6 +540,28 @@ pub fn build(b: *std.Build) void {
     run_oq4e_gdn_attn_lm.setCwd(b.path("."));
     gpu_step.dependOn(&run_oq4e_gdn_attn_lm.step);
 
+    // One row alone against the same row in a verify step (GDN, HINT8 projections, linear dense
+    // attention) plus read-only branching-tree verify PLE & slot state immutability (#84).
+    const row_invariance_test = b.addTest(.{
+        .name = "qwen4-gpu-row-invariance-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_row_invariance_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+                .{ .name = "turbonax_gdn", .module = turbonax_gdn_mod },
+                .{ .name = "turbonax_quant", .module = turbonax_quant_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_row_invariance = b.addRunArtifact(row_invariance_test);
+    run_row_invariance.setCwd(b.path("."));
+    gpu_step.dependOn(&run_row_invariance.step);
+    b.step("gpu-row-invariance", "One row alone against the same row in a verify step + branching-tree PLE slot state immutability").dependOn(&run_row_invariance.step);
+
     // Issue #51: Q2 LM-head x_rot_f16/Pass-1 check + encodeMoeM1 generic .hint8 and .bf16 branches.
     const issue51_coverage_test = b.addTest(.{
         .name = "qwen4-gpu-issue51-coverage-test",
@@ -604,6 +632,7 @@ pub fn build(b: *std.Build) void {
     gpu_compile_step.dependOn(&b.addInstallArtifact(prefill_router_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_decode_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_gdn_attn_lm_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(row_invariance_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue51_coverage_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(gpu_numerics_apd_router_ple_test, .{}).step);
 
@@ -618,6 +647,18 @@ pub fn build(b: *std.Build) void {
     const run_gdn_prep_parity = b.addRunArtifact(gdn_prep_parity_test);
     run_gdn_prep_parity.setCwd(b.path("."));
     gpu_gdn_prep_parity_step.dependOn(&run_gdn_prep_parity.step);
+
+    const prompt_logits_parity_test = b.addTest(.{
+        .name = "qwen4-gpu-prompt-logits-parity-test",
+        .root_module = gpu_parity_test.root_module,
+        .filters = &.{"executePrefillAllLogits"},
+    });
+    const gpu_prompt_logits_compile_step = b.step("gpu-prompt-logits-compile", "Compile focused executePrefillAllLogits GPU parity test binary");
+    gpu_prompt_logits_compile_step.dependOn(&b.addInstallArtifact(prompt_logits_parity_test, .{}).step);
+    const gpu_prompt_logits_parity_step = b.step("gpu-prompt-logits-parity", "Run focused executePrefillAllLogits GPU parity test");
+    const run_prompt_logits_parity = b.addRunArtifact(prompt_logits_parity_test);
+    run_prompt_logits_parity.setCwd(b.path("."));
+    gpu_prompt_logits_parity_step.dependOn(&run_prompt_logits_parity.step);
 
     // ── Standalone Paired ABBA Microbenchmark: QsaPoolKPrepCore vs 6-op chain ─
     const pool_k_bench_exe = b.addExecutable(.{

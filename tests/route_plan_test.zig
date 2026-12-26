@@ -201,4 +201,21 @@ test "routes/rdna: validates RDNA GGUF pack, binds Qwen4 RDNA HSACO kernels, and
     try testing.expectError(error.RoutePackMismatch, qwen4.routes.rdna.validateAndSummarize(makeHint8Config(), 16384, 0));
     try testing.expectError(error.RoutePackMismatch, qwen4.routes.rdna.validateAndSummarize(makeOq4eConfig(), 16384, 0));
     try testing.expectError(error.MemoryBudgetExceeded, qwen4.routes.rdna.validateAndSummarize(cfg, 16384, 1024));
+
+    // #69 P0-6: validateAndSummarize refuses non-MoE and unsupported fixed-kernel geometry fail-closed.
+    try testing.expectError(error.InvalidLayerGeometry, qwen4.routes.rdna.validateAndSummarize(cfg_dense, 16384, 0));
+    var bad_hidden = cfg;
+    bad_hidden.hidden_size = 4096;
+    try testing.expectError(error.InvalidLayerGeometry, qwen4.routes.rdna.validateAndSummarize(bad_hidden, 16384, 0));
+    var bad_hd = cfg;
+    bad_hd.head_dim = 128;
+    try testing.expectError(error.InvalidLayerGeometry, qwen4.routes.rdna.validateAndSummarize(bad_hd, 16384, 0));
+    var bad_exp = cfg;
+    bad_exp.num_experts = 64;
+    try testing.expectError(error.InvalidLayerGeometry, qwen4.routes.rdna.validateAndSummarize(bad_exp, 16384, 0));
+    // #69 B3: ple_conv_kernel != 4 must fail closed when has_ple is true.
+    var bad_ple_k = cfg;
+    bad_ple_k.has_ple = true;
+    bad_ple_k.ple_conv_kernel = 6;
+    try testing.expectError(error.InvalidLayerGeometry, qwen4.routes.rdna.validateAndSummarize(bad_ple_k, 16384, 0));
 }
