@@ -880,7 +880,7 @@ test "qwen4 (#114) GPU: ScoreDecodeExtra same-step completed block selection and
                 _ = try turbonax_qsa.encodeSelectPacked(ctx.dev, &ctx.pipelines, &enc, .{
                     .scores = sc_r,
                     .ids = ids_r,
-                    .q_offset = KV_POS + @as(u32, @intCast(ri)),
+                    .q_offset = @intCast(KV_POS + @as(u32, @intCast(ri))),
                     .ratio = RATIO,
                     .policy = .f32_t512_k512_d11,
                 });
