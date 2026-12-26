@@ -2204,5 +2204,124 @@ test "planOpen (#127): HINT8 real 128-shard 38.15 GiB BF16 PLE layout opens in p
     }
 }
 
+test "planOpen (#139): single-owner MTP scratch covers HINT8/oQ4e prefill observe while keeping MTP-off memory unchanged" {
+    const fd = qwen4.routes.forward_dataflow;
+    const mtp = qwen4.drafter_mtp;
+
+    const Case = struct {
+        label: []const u8,
+        route: qwen4.route.ActiveRoute,
+        experts: u32,
+        topk: u32,
+        vocab: u32,
+        chunk: u32,
+        ctx: u32,
+        has_ple: bool,
+        fast_caps: fd.FastWeightCaps,
+    };
+    const all_fast: fd.FastWeightCaps = .{
+        .joined_hc = true,
+        .joined_gdn = true,
+        .joined_qkvi = true,
+        .joined_shared_gu = true,
+        .coop_moe = true,
+        .hint8_o_proj = true,
+        .nax_qsa = true,
+    };
+    const synth_fast: fd.FastWeightCaps = .{
+        .joined_hc = true,
+        .joined_gdn = true,
+        .joined_qkvi = true,
+        .joined_shared_gu = true,
+        .hint8_o_proj = true,
+        .nax_qsa = true,
+    };
+    const oq4e_fast: fd.FastWeightCaps = .{
+        .affine_q8_hc = true,
+        .oq4e_compact_moe = true,
+        .nax_qsa = true,
+        .affine_embed = true,
+    };
+    const cases = [_]Case{
+        .{ .label = "hint8_synth_8e_c512_nople", .route = .hint8, .experts = 8, .topk = 2, .vocab = 512, .chunk = 512, .ctx = 2100, .has_ple = false, .fast_caps = synth_fast },
+        .{ .label = "hint8_synth_8e_c2048_nople", .route = .hint8, .experts = 8, .topk = 2, .vocab = 512, .chunk = 2048, .ctx = 2100, .has_ple = false, .fast_caps = synth_fast },
+        .{ .label = "hint8_real_256e_c1_32k", .route = .hint8, .experts = 256, .topk = 8, .vocab = 248320, .chunk = 1, .ctx = 32768, .has_ple = true, .fast_caps = all_fast },
+        .{ .label = "hint8_real_256e_c63_32k", .route = .hint8, .experts = 256, .topk = 8, .vocab = 248320, .chunk = 63, .ctx = 32768, .has_ple = true, .fast_caps = all_fast },
+        .{ .label = "hint8_real_256e_c256_32k", .route = .hint8, .experts = 256, .topk = 8, .vocab = 248320, .chunk = 256, .ctx = 32768, .has_ple = true, .fast_caps = all_fast },
+        .{ .label = "hint8_real_256e_c512_32k", .route = .hint8, .experts = 256, .topk = 8, .vocab = 248320, .chunk = 512, .ctx = 32768, .has_ple = true, .fast_caps = all_fast },
+        .{ .label = "hint8_real_256e_c2048_32k", .route = .hint8, .experts = 256, .topk = 8, .vocab = 248320, .chunk = 2048, .ctx = 32768, .has_ple = true, .fast_caps = all_fast },
+        .{ .label = "hint8_real_256e_c2048_64k_split", .route = .hint8, .experts = 256, .topk = 8, .vocab = 248320, .chunk = 2048, .ctx = 65536, .has_ple = true, .fast_caps = all_fast },
+        .{ .label = "hint8_real_256e_c18432_32k", .route = .hint8, .experts = 256, .topk = 8, .vocab = 248320, .chunk = 18432, .ctx = 32768, .has_ple = true, .fast_caps = all_fast },
+        .{ .label = "oq4e_real_256e_c2048_32k", .route = .oq4e, .experts = 256, .topk = 8, .vocab = 248320, .chunk = 2048, .ctx = 32768, .has_ple = true, .fast_caps = oq4e_fast },
+        .{ .label = "oq4e_real_256e_c2048_64k_split", .route = .oq4e, .experts = 256, .topk = 8, .vocab = 248320, .chunk = 2048, .ctx = 65536, .has_ple = true, .fast_caps = oq4e_fast },
+    };
+
+    for (cases) |tc| {
+        const cfg: qwen4.config.Config = .{
+            .vocab_size = tc.vocab,
+            .hidden_size = 2048,
+            .num_hidden_layers = 40,
+            .num_attention_heads = 16,
+            .num_key_value_heads = 2,
+            .head_dim = 256,
+            .hc_count = 4,
+            .hc_lowrank = 256,
+            .has_ple = tc.has_ple,
+            .num_experts = tc.experts,
+            .num_experts_per_tok = tc.topk,
+            .moe_intermediate_size = 512,
+            .shared_expert_intermediate_size = 512,
+            .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
+            .gdn_state_f32 = (tc.route == .oq4e),
+        };
+        const mtp_bytes = mtp.requiredChainedScratchBytes(.{
+            .cfg = cfg,
+            .active_route = tc.route,
+            .max_prefill_chunk = tc.chunk,
+            .context_window = tc.ctx,
+            .sh_inter = 512,
+        });
+        const sc_off = fd.computeExecutorScratchBytesFull(cfg, tc.route, tc.ctx, tc.chunk, 64, 32, 16, 128, 512, 1024, 2, tc.has_ple, 16, tc.fast_caps, 0, 0, .bf16);
+        const sc_on = fd.computeExecutorScratchBytesFull(cfg, tc.route, tc.ctx, tc.chunk, 64, 32, 16, 128, 512, 1024, 2, tc.has_ple, 16, tc.fast_caps, 0, mtp_bytes, .bf16);
+
+        // MTP off never reserves chained scratch; MTP on proves prefill, sub_unpack, and verify8.
+        try testing.expect(sc_on >= sc_off);
+        const qsa_nb: u32 = @max((@max(tc.ctx, tc.chunk) + 3) / 4, 16);
+        const prefill_spec: fd.StepScratchSpec = .{
+            .cfg = cfg,
+            .active_route = tc.route,
+            .regime = .prefill,
+            .tokens_in_step = tc.chunk,
+            .qsa_nb = qsa_nb,
+            .gdn_hv = 32,
+            .gdn_hk = 16,
+            .gdn_dk = 128,
+            .sh_inter = 512,
+            .ple_emb_dim = 1024,
+            .ple_k_size = 2,
+            .has_ple = tc.has_ple,
+            .ple_n_heads = 16,
+            .ple_ngram_size = 2,
+            .emit_logits = true,
+            .fast_caps = tc.fast_caps,
+            .prefill_router = .bf16,
+        };
+        var sub_spec = prefill_spec;
+        sub_spec.tokens_in_step = @min(tc.chunk, fd.HINT4L_UNPACK_MIN_M - 1);
+        var ver8_spec = prefill_spec;
+        ver8_spec.regime = .tree_verify;
+        ver8_spec.tokens_in_step = 8;
+
+        try testing.expect(sc_on >= fd.exactStepPersistentBytes(prefill_spec) + mtp_bytes);
+        try testing.expect(sc_on >= fd.exactStepPersistentBytes(sub_spec) + mtp_bytes);
+        try testing.expect(sc_on >= fd.exactStepPersistentBytes(ver8_spec) + mtp_bytes);
+        if (std.mem.eql(u8, tc.label, "hint8_synth_8e_c512_nople")) {
+            // The #139 reproducer geometry must grow scratch when MTP is enabled so prefill observe fits.
+            try testing.expect(sc_on > sc_off);
+        }
+    }
+}
+
+
 
 

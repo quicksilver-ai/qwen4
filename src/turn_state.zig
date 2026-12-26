@@ -163,6 +163,8 @@ pub const TurnState = struct {
         for (sl.qsa_k_raw_tails, self.qsa_tails) |dst, src| try copy(dst, src);
         @memcpy(sl.qsa_k_tail_lens, self.qsa_tail_lens);
         @memcpy(sl.qsa_nb_cached, self.qsa_nb);
+        // The INT8 copy of the pooled keys also stays in the slot. Blocks after the cut are of the old turn.
+        for (sl.qsa_k_pool_q_len, self.qsa_nb) |*done, nb| done.* = @min(done.*, nb);
         if (self.ple_conv) |src| try copy(sl.ple_conv_state orelse return error.InvalidShape, src);
         sl.ple_conv_valid = self.ple_conv_valid;
         sl.ple_prev_toks = self.ple_prev_toks;

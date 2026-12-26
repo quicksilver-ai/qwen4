@@ -415,6 +415,8 @@ test "#80: the copy holds every buffer and length of a slot" {
     sl.kv_pos = 40;
     @memset(sl.qsa_k_tail_lens, 0);
     @memset(sl.qsa_nb_cached, 10);
+    // Layer 0 has INT8 keys past the cut, layer 1 has fewer than the cut.
+    @memcpy(sl.qsa_k_pool_q_len, &[_]u32{ 10, 2 });
     sl.ple_conv_valid = false;
     sl.ple_prev_valid = false;
     sl.ple_prev_toks = @splat(0);
@@ -428,6 +430,7 @@ test "#80: the copy holds every buffer and length of a slot" {
     try testing.expectEqual(@as(u32, 23), sl.kv_pos);
     try testing.expectEqualSlices(u32, &.{ 3, 3 }, sl.qsa_k_tail_lens);
     try testing.expectEqualSlices(u32, &.{ 5, 5 }, sl.qsa_nb_cached);
+    try testing.expectEqualSlices(u32, &.{ 5, 2 }, sl.qsa_k_pool_q_len);
     try testing.expect(sl.ple_conv_valid and sl.ple_prev_valid and sl.dirty);
     try testing.expectEqual([8]u32{ 1, 2, 3, 4, 5, 6, 7, 8 }, sl.ple_prev_toks);
     try testing.expect(ms.has_last_stream and !ms.draft_k0_valid);
