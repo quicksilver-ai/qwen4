@@ -30,6 +30,7 @@ const quickweights = @import("../shared/quickweights.zig");
 const ple_hash = @import("../shared/ple_hash.zig");
 const spec_tree = @import("../shared/spec_tree.zig");
 const spec_decode = @import("../shared/spec_decode.zig");
+const step_kernels = @import("../shared/step_kernels.zig");
 const drafter_mtp = @import("../shared/drafter_mtp.zig");
 const forward_plan = @import("forward_plan.zig");
 const gpu_step = @import("gpu_step.zig");
@@ -1631,7 +1632,7 @@ fn hasCoopB256Moe(active_route: route.ActiveRoute, tokens_in_step: u32, cfg: con
 pub fn isHint8SmallMMoeShape(active_route: route.ActiveRoute, tokens_in_step: u32, cfg: config.Config) bool {
     return active_route == .hint8 and
         tokens_in_step >= 1 and
-        tokens_in_step <= turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M and
+        step_kernels.experts(.hint8, tokens_in_step) != null and
         cfg.hidden_size == qwen4_model.dispatch.HINT8_DEC_K and
         cfg.moe_intermediate_size == qwen4_model.dispatch.HINT8_DEC_INTER and
         cfg.num_experts == qwen4_model.dispatch.HINT8_DEC_E and
@@ -2664,8 +2665,8 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     // Hoisted per-layer verify QSA / dense SDPA buffers in `PHASE_ATTN` (P31 + SLC Rank #5):
     // reused across all 10 full-attention layers instead of 10x monotonic allocations.
     const verify_scores_f32 = plan.addInPhase("verify_scores_f32", &.{ 1, m, qsa_nb + 8 }, .float32, is_verify_step, PHASE_ATTN) catch unreachable;
-    const verify_qsa_pacc = plan.addInPhase("verify_qsa_pacc", &.{ 16, m, @intCast(turbonax_qsa.verify_tree_sdpa.TREE_SOLO_NS), 256 }, .float32, is_verify_step, PHASE_ATTN) catch unreachable;
-    const verify_qsa_pml = plan.addInPhase("verify_qsa_pml", &.{ 16, m, @intCast(turbonax_qsa.verify_tree_sdpa.TREE_SOLO_NS), 2 }, .float32, is_verify_step, PHASE_ATTN) catch unreachable;
+    const verify_qsa_pacc = plan.addInPhase("verify_qsa_pacc", &.{ m, 16, @intCast(turbonax_qsa.graphs.DECODE_NS_65), 256 }, .float32, is_verify_step, PHASE_ATTN) catch unreachable;
+    const verify_qsa_pml = plan.addInPhase("verify_qsa_pml", &.{ m, 16, @intCast(turbonax_qsa.graphs.DECODE_NS_65), 2 }, .float32, is_verify_step, PHASE_ATTN) catch unreachable;
     const verify_k_cat = plan.addInPhase("verify_k_cat", &.{ 1, hkv, verify_dense_max_kv, hd }, .bfloat16, is_verify_step, PHASE_ATTN) catch unreachable;
     const verify_v_cat = plan.addInPhase("verify_v_cat", &.{ 1, hkv, verify_dense_max_kv, hd }, .bfloat16, is_verify_step, PHASE_ATTN) catch unreachable;
 
@@ -2705,7 +2706,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const r_logits_bf16 = plan.addInPhase("r_logits_bf16", &.{ m, 256 }, .bfloat16, has_tnx_router_dec, PHASE_MOE) catch unreachable;
     const has_hint4l_dec_moe = spec.active_route == .hint8 and
         spec.tokens_in_step >= 1 and
-        spec.tokens_in_step <= turbonax_nax_int8.hint4l_moe_decode.HINT4L_DECODE_S1_DOMAIN.max_m and
+        step_kernels.experts(.hint4l, spec.tokens_in_step) == .hint4l_decode and
         spec.cfg.hidden_size == turbonax_nax_int8.hint4l_moe_decode.S1_K and
         spec.cfg.moe_intermediate_size == turbonax_nax_int8.hint4l_moe_decode.S2_INTER and
         spec.cfg.num_experts_per_tok == turbonax_nax_int8.hint4l_moe_decode.S1_TOPK;
@@ -2714,7 +2715,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const moe_dec_act = plan.addInPhase("moe_dec_act", &.{ moe_dec_m * 9, 512 }, .bfloat16, has_hint4l_dec_moe, PHASE_MOE) catch unreachable;
     const has_oq4e_dec_moe = spec.active_route == .oq4e and
         spec.tokens_in_step >= 1 and
-        spec.tokens_in_step <= turbonax_nax_bf16.moe_decode.MAX_ROWS and
+        step_kernels.experts(.oq4e, spec.tokens_in_step) != null and
         spec.cfg.num_experts_per_tok == turbonax_nax_bf16.moe_decode.SUPPORTED_TOPK;
     const oq4e_moe_stride: i32 = @intCast(turbonax_nax_bf16.moe_decode.scratchStride(
         spec.cfg.num_experts_per_tok,
@@ -2724,7 +2725,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     ));
     const oq4e_moe_h = plan.addInPhase("oq4e_moe_h", &.{ m, oq4e_moe_stride }, .bfloat16, has_oq4e_dec_moe, PHASE_MOE) catch unreachable;
     const has_hint4l_smallm_moe = spec.active_route == .hint8 and
-        spec.tokens_in_step > turbonax_nax_int8.hint4l_moe_decode.HINT4L_DECODE_S1_DOMAIN.max_m and
+        step_kernels.experts(.hint4l, spec.tokens_in_step) != .hint4l_decode and
         spec.tokens_in_step <= turbonax_nax_int8.hint4l_moe_hybrid.HYBRID_MAX_M and
         spec.cfg.hidden_size == turbonax_nax_int8.hint4l_moe_hybrid.S1_K and
         spec.cfg.moe_intermediate_size == turbonax_nax_int8.hint4l_moe_hybrid.S2_K and
@@ -3339,7 +3340,7 @@ fn canUseOq4eMoeDecodeFolded(
     m_u32: u32,
     sh_inter: i32,
 ) bool {
-    if (m_u32 == 0 or m_u32 > turbonax_nax_bf16.moe_decode.MAX_ROWS) return false;
+    if (m_u32 == 0 or step_kernels.experts(.oq4e, m_u32) == null) return false;
     if (cfg.num_experts_per_tok != turbonax_nax_bf16.moe_decode.SUPPORTED_TOPK) return false;
     if (cfg.hidden_size < 512 or (cfg.hidden_size % 512) != 0) return false;
     if (cfg.moe_intermediate_size < 64 or (cfg.moe_intermediate_size % 64) != 0) return false;
@@ -5282,6 +5283,10 @@ pub fn encodeForwardStepIntoEncoder(
         }
     }
     const is_readonly_verify = (regime == .tree_verify);
+    const check_kernels: ?step_kernels.Kernels = if (!is_readonly_verify) null else blk: {
+        const pack: step_kernels.Pack = if (active_route == .oq4e) .oq4e else if (weights.layers[0].moe.experts == .hint4l) .hint4l else .hint8;
+        break :blk step_kernels.choose(pack, if (is_branching_tree) .tree else .line, m_u32) orelse return error.VerifyUnsupported;
+    };
     var vc_gdn_full_accept = is_readonly_verify and !is_branching_tree;
     const vc_gdn_replay_valid = is_readonly_verify;
     var gdn_idx: usize = 0;
@@ -5394,7 +5399,7 @@ pub fn encodeForwardStepIntoEncoder(
                         .eps = cfg.rms_norm_eps,
                     });
                     enc.memoryBarrierBuffers();
-                    if (is_readonly_verify and is_branching_tree) {
+                    if (check_kernels != null and check_kernels.?.ple == .tree_conv) {
                         const ple_prev_state_cap: qs.Tensor = if (slot_state.ple_conv_state) |pcs|
                             pcs
                         else
@@ -5510,7 +5515,7 @@ pub fn encodeForwardStepIntoEncoder(
                     else
                         ple_zero_state_hoisted.?;
 
-                    if (is_readonly_verify and is_branching_tree) {
+                    if (check_kernels != null and check_kernels.?.ple == .tree_conv) {
                         const state_len: u32 = @intCast(ple_prev_state_fb.shape[1]);
                         const pcat_raw = if (slot_state.verify_capture.?.ple_conv_cat) |pcat|
                             pcat
@@ -6566,41 +6571,30 @@ pub fn encodeForwardStepIntoEncoder(
                     enc.memoryBarrierBuffers();
 
                     const ancb = prep.tree_qsa_ancb.?;
-                    const nb_blk_limit: u32 = if (nb_tot > nb_cached) nb_tot else 0;
-                    const kb_eff = @min(block_topk_v, nb_tot);
-                    const ns_solo = try turbonax_qsa.verify_tree_sdpa.planTreeDecSoloSplits(slot_state.kv_pos, m_u32, m_u32, kb_eff, qsa_blk_sz, nb_blk_limit);
-                    if (ns_solo > turbonax_qsa.verify_tree_sdpa.TREE_SOLO_NS) return error.InvalidShape;
-                    const pacc_v = try viewAs(sc.verify_qsa_pacc.?, &.{ 16, m, @intCast(ns_solo), 256 }, .float32);
-                    const pml_v = try viewAs(sc.verify_qsa_pml.?, &.{ 16, m, @intCast(ns_solo), 2 }, .float32);
-                    var hk_act = kv_k_dst;
-                    hk_act.shape[2] = @intCast(@max(slot_state.kv_pos, 1));
-                    var hv_act = kv_v_dst;
-                    hv_act.shape[2] = @intCast(@max(slot_state.kv_pos, 1));
-                    _ = try turbonax_qsa.encodeTreeDecSoloMultiq(dev, pcache, enc, .{
-                        .qb = q_rot_v,
-                        .nkb = cand_k,
-                        .nvb = cand_v,
-                        .blkb = ids_3d,
+                    // The splits of plain decode's `encodeDecodeParts` for every row, so a row does not depend on the others.
+                    if (check_kernels.?.sparse != .decode_parts_tree) return error.VerifyUnsupported;
+                    const tree_plan = try turbonax_qsa.QsaDecodeTreeSplitPlan.init(slot_state.kv_pos, m_u32, m_u32, nb_tot, is_branching_tree, block_topk_v, qsa_blk_sz);
+                    const pacc_v = try viewAs(sc.verify_qsa_pacc.?, &.{ m, 16, @intCast(tree_plan.n_splits), 256 }, .float32);
+                    const pml_v = try viewAs(sc.verify_qsa_pml.?, &.{ m, 16, @intCast(tree_plan.n_splits), 2 }, .float32);
+                    _ = try turbonax_qsa.encodeDecodePartsTree(dev, pcache, enc, .{
+                        .q = q_rot_v,
+                        .k = kv_k_dst,
+                        .v = kv_v_dst,
+                        .nk = cand_k,
+                        .nv = cand_v,
+                        .blocks = ids_3d,
                         .ancb = ancb,
-                        .hk0 = hk_act,
-                        .hv0 = hv_act,
                         .pacc = pacc_v,
                         .pml = pml_v,
-                        .ratio = qsa_blk_sz,
                         .scale = sdpa_scale,
-                        .m_chunk = m_u32,
-                        .q_len = m_u32,
-                        .p0 = slot_state.kv_pos,
-                        .nb_blk_limit = nb_blk_limit,
-                        .nk_len = m_u32,
-                        .tree_mode = is_branching_tree,
-                        .kb = kb_eff,
+                        .plan = tree_plan,
                     });
                     enc.memoryBarrierBuffers();
-                    _ = try turbonax_qsa.encodeSmallSMerge(dev, pcache, enc, .{
+                    _ = try turbonax_qsa.encodeDecodeMergeTree(dev, pcache, enc, .{
                         .pacc = pacc_v,
                         .pml = pml_v,
                         .out = attn_sdpa,
+                        .plan = tree_plan,
                     });
                 } else {
                     const k_cat = try viewAs(sc.verify_k_cat.?, &.{ 1, @intCast(hkv), total_kv, @intCast(hd) }, .bfloat16);
@@ -6614,7 +6608,7 @@ pub fn encodeForwardStepIntoEncoder(
                     }
                     try qs.ops.kvAppendPairBf16(dev, pcache, enc, cand_k, cand_v, k_cat, v_cat, slot_state.kv_pos);
                     enc.memoryBarrierBuffers();
-                    if (is_branching_tree) {
+                    if (check_kernels.?.dense == .sdpa_masked) {
                         const mask_bf16 = prep.tree_dense_mask orelse blk_dm: {
                             const dm = try viewAs(sc.verify_dense_mask.?, &.{ 1, 1, m, total_kv }, .bfloat16);
                             if (fallback_dense_total_kv) |prev_tkv| {
@@ -7380,7 +7374,7 @@ pub fn encodeForwardStepIntoEncoder(
 
         const use_hint4l_decode_moe = r_logits_bf16 != null and
             moe_dec_y1 != null and moe_dec_act != null and
-            m_u32 >= 1 and m_u32 <= turbonax_nax_int8.hint4l_moe_decode.HINT4L_DECODE_S1_DOMAIN.max_m and
+            step_kernels.experts(.hint4l, m_u32) == .hint4l_decode and
             h_u32 == turbonax_nax_int8.hint4l_moe_decode.S1_K and
             i_moe == turbonax_nax_int8.hint4l_moe_decode.S2_INTER and
             num_e == turbonax_nax_int8.moe_route_gate.ROUTER_E_DIM and
@@ -7509,7 +7503,7 @@ pub fn encodeForwardStepIntoEncoder(
             telemetry.record(.moe_stage2);
         } else {
         const use_hint4l_smallm_w4a16 = active_route == .hint8 and
-            m_u32 > turbonax_nax_int8.hint4l_moe_decode.HINT4L_DECODE_S1_DOMAIN.max_m and
+            step_kernels.experts(.hint4l, m_u32) != .hint4l_decode and
             m_u32 < unpack_min_m and
             m_u32 <= turbonax_nax_int8.hint4l_moe_hybrid.HYBRID_MAX_M and
             sc.hyb_active_exp != null and sc.hyb_exp_off != null and
@@ -7754,8 +7748,8 @@ pub fn encodeForwardStepIntoEncoder(
         }
 
         if (use_hint4l_smallm_w4a16) {
-            // Exact served-plugin single-stream HINT4L-G16 MoE dispatch for `13 <= M <= 511`:
-            //   - `13 <= M <= 16`: Grouped (`encodeMoeGroupSmallMDesc` -> `GroupedS1` -> `SwigluRot` -> `GroupedS2` -> `SumTopkShared`)
+            // Exact served-plugin single-stream HINT4L-G16 MoE dispatch for `4 <= M <= 511`:
+            //   - `4 <= M <= 16`: Grouped (`encodeMoeGroupSmallMDesc` -> `GroupedS1` -> `SwigluRot` -> `GroupedS2` -> `SumTopkShared`)
             //   - `17 <= M <= 511`: Wave 11 Hybrid Hot/Cold (`T_HOT=4`, `encodeMoeGroupSmallMHybrid` ->
             //     concurrent `ColdS1 + HotS1` -> `SwigluRot` -> concurrent `ColdS2 + HotS2` -> `SumTopkSharedInv`)
             // Matches plugin `MLX_SERVE_QWEN4_MOE_DEC_MAX_M=512` / `H4L_UNPACK_MIN_M=512` with zero 12-row tiling!
@@ -7770,8 +7764,8 @@ pub fn encodeForwardStepIntoEncoder(
             const hyb_y2 = sc.hyb_y2.?;
             const moe_y1_t = moe_y1.?;
 
-            if (m_u32 <= turbonax_nax_int8.hint4l_moe_grouped.GROUPED_MAX_M) {
-                // `13 <= M <= 16`: Grouped S1/S2 (unsorted output layout) + `SumTopkShared`.
+            if (step_kernels.experts(.hint4l, m_u32) == .hint4l_grouped) {
+                // `4 <= M <= 16`: Grouped S1/S2 (unsorted output layout) + `SumTopkShared`.
                 _ = try turbonax_nax_int8.moe_route_gate.encodeMoeGroupSmallMDesc(dev, pcache, enc, .{
                     .inds = r_inds,
                     .active_exp = hyb_ae,
