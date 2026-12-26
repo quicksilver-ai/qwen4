@@ -4513,7 +4513,7 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_qsa_pool_k_prep_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_qwen4_rope_inv_freq_f32, .math_mode = "precise" },
     .{ .graph = graph_qwen4_dense_sdpa_tree_d256_bf16, .math_mode = "mlx_safe" },
-    .{ .graph = graph_qwen4_q6_g64_to_q2_g64, .math_mode = "mlx_safe" },
+    .{ .graph = graph_qwen4_q6_g64_to_q2_g64, .math_mode = "precise" },
     .{ .graph = graph_qwen4_q2_top32_rerank_q6_g64, .math_mode = "mlx_safe" },
     .{ .graph = graph_qwen4_mtp_oq4e_prep_qk_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_qwen4_cast_bf16_to_f16, .math_mode = "mlx_safe" },

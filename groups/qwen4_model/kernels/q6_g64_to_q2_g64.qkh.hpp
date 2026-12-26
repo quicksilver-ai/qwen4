@@ -162,9 +162,22 @@ struct Q6G64ToQ2G64Core {
         qmax = metal::max(qmax, hi);
     }
 
-    static QS_DEVICE QS_FORCEINLINE uint quantCode(uint q, float s, float b, float qb_f, float inv_s) {
-        const float w = float(q) * s + b;
-        return uint(metal::clamp(int(metal::rint((w - qb_f) * inv_s)), 0, 3));
+    static QS_DEVICE QS_FORCEINLINE uint quantCode(
+        uint q,
+        float s,
+        float b,
+        float qb_f,
+        float t0,
+        float t1,
+        float t2,
+        bool nonzero_scale
+    ) {
+        if (!nonzero_scale) return 0u;
+        const float d = (float(q) * s + b) - qb_f;
+        // Exact round-half-to-even of `d / qs_f` clamped to `[0, 3]` with ZERO fdiv:
+        // `qs_f` is widened from `half` (11 mantissa bits), so `0.5*qs_f`, `1.5*qs_f`, and
+        // `2.5*qs_f` are all mathematically exact in `float` (<= 14 mantissa bits).
+        return uint(d > t0) + uint(d >= t1) + uint(d > t2);
     }
 
     static QS_DEVICE QS_FORCEINLINE uint pack16(
@@ -174,24 +187,27 @@ struct Q6G64ToQ2G64Core {
         float s,
         float b,
         float qb_f,
-        float inv_s
+        float t0,
+        float t1,
+        float t2,
+        bool nonzero_scale
     ) {
-        const uint c0  = quantCode( w0        & 0x3fu, s, b, qb_f, inv_s);
-        const uint c1  = quantCode((w0 >>  6) & 0x3fu, s, b, qb_f, inv_s);
-        const uint c2  = quantCode((w0 >> 12) & 0x3fu, s, b, qb_f, inv_s);
-        const uint c3  = quantCode((w0 >> 18) & 0x3fu, s, b, qb_f, inv_s);
-        const uint c4  = quantCode((w0 >> 24) & 0x3fu, s, b, qb_f, inv_s);
-        const uint c5  = quantCode(((w0 >> 30) & 0x03u) | ((w1 & 0x0fu) << 2), s, b, qb_f, inv_s);
-        const uint c6  = quantCode((w1 >>  4) & 0x3fu, s, b, qb_f, inv_s);
-        const uint c7  = quantCode((w1 >> 10) & 0x3fu, s, b, qb_f, inv_s);
-        const uint c8  = quantCode((w1 >> 16) & 0x3fu, s, b, qb_f, inv_s);
-        const uint c9  = quantCode((w1 >> 22) & 0x3fu, s, b, qb_f, inv_s);
-        const uint c10 = quantCode(((w1 >> 28) & 0x0fu) | ((w2 & 0x03u) << 4), s, b, qb_f, inv_s);
-        const uint c11 = quantCode((w2 >>  2) & 0x3fu, s, b, qb_f, inv_s);
-        const uint c12 = quantCode((w2 >>  8) & 0x3fu, s, b, qb_f, inv_s);
-        const uint c13 = quantCode((w2 >> 14) & 0x3fu, s, b, qb_f, inv_s);
-        const uint c14 = quantCode((w2 >> 20) & 0x3fu, s, b, qb_f, inv_s);
-        const uint c15 = quantCode((w2 >> 26) & 0x3fu, s, b, qb_f, inv_s);
+        const uint c0  = quantCode( w0        & 0x3fu, s, b, qb_f, t0, t1, t2, nonzero_scale);
+        const uint c1  = quantCode((w0 >>  6) & 0x3fu, s, b, qb_f, t0, t1, t2, nonzero_scale);
+        const uint c2  = quantCode((w0 >> 12) & 0x3fu, s, b, qb_f, t0, t1, t2, nonzero_scale);
+        const uint c3  = quantCode((w0 >> 18) & 0x3fu, s, b, qb_f, t0, t1, t2, nonzero_scale);
+        const uint c4  = quantCode((w0 >> 24) & 0x3fu, s, b, qb_f, t0, t1, t2, nonzero_scale);
+        const uint c5  = quantCode(((w0 >> 30) & 0x03u) | ((w1 & 0x0fu) << 2), s, b, qb_f, t0, t1, t2, nonzero_scale);
+        const uint c6  = quantCode((w1 >>  4) & 0x3fu, s, b, qb_f, t0, t1, t2, nonzero_scale);
+        const uint c7  = quantCode((w1 >> 10) & 0x3fu, s, b, qb_f, t0, t1, t2, nonzero_scale);
+        const uint c8  = quantCode((w1 >> 16) & 0x3fu, s, b, qb_f, t0, t1, t2, nonzero_scale);
+        const uint c9  = quantCode((w1 >> 22) & 0x3fu, s, b, qb_f, t0, t1, t2, nonzero_scale);
+        const uint c10 = quantCode(((w1 >> 28) & 0x0fu) | ((w2 & 0x03u) << 4), s, b, qb_f, t0, t1, t2, nonzero_scale);
+        const uint c11 = quantCode((w2 >>  2) & 0x3fu, s, b, qb_f, t0, t1, t2, nonzero_scale);
+        const uint c12 = quantCode((w2 >>  8) & 0x3fu, s, b, qb_f, t0, t1, t2, nonzero_scale);
+        const uint c13 = quantCode((w2 >> 14) & 0x3fu, s, b, qb_f, t0, t1, t2, nonzero_scale);
+        const uint c14 = quantCode((w2 >> 20) & 0x3fu, s, b, qb_f, t0, t1, t2, nonzero_scale);
+        const uint c15 = quantCode((w2 >> 26) & 0x3fu, s, b, qb_f, t0, t1, t2, nonzero_scale);
 
         return  c0        | (c1  <<  2) | (c2  <<  4) | (c3  <<  6)
              | (c4  <<  8) | (c5  << 10) | (c6  << 12) | (c7  << 14)
@@ -237,17 +253,24 @@ struct Q6G64ToQ2G64Core {
         const float w_min = metal::min(v0, v1);
         const float w_max = metal::max(v0, v1);
         const float span = w_max - w_min;
-        const half qs_h = half((span > 0.0f) ? (span / 3.0f) : 0.0f);
+        // Exact IEEE-754 `span / 3.0f` via 1-step FMA Newton-Raphson (0 fdiv, 0-ULP vs CPU).
+        const float r3 = 1.0f / 3.0f;
+        const float q0 = span * r3;
+        const float span_div3 = metal::fma(metal::fma(-3.0f, q0, span), r3, q0);
+        const half qs_h = half((span > 0.0f) ? span_div3 : 0.0f);
         const half qb_h = half(w_min);
 
         const float qs_f = float(qs_h);
         const float qb_f = float(qb_h);
-        const float inv_s = (qs_f > 0.0f) ? (1.0f / qs_f) : 0.0f;
+        const bool nonzero_scale = (qs_f > 0.0f);
+        const float t0 = 0.5f * qs_f;
+        const float t1 = 1.5f * qs_f;
+        const float t2 = 2.5f * qs_f;
 
-        const uint p0 = pack16(w0, w1, w2, s, bias, qb_f, inv_s);
-        const uint p1 = pack16(w3, w4, w5, s, bias, qb_f, inv_s);
-        const uint p2 = pack16(w6, w7, w8, s, bias, qb_f, inv_s);
-        const uint p3 = pack16(w9, w10, w11, s, bias, qb_f, inv_s);
+        const uint p0 = pack16(w0, w1, w2, s, bias, qb_f, t0, t1, t2, nonzero_scale);
+        const uint p1 = pack16(w3, w4, w5, s, bias, qb_f, t0, t1, t2, nonzero_scale);
+        const uint p2 = pack16(w6, w7, w8, s, bias, qb_f, t0, t1, t2, nonzero_scale);
+        const uint p3 = pack16(w9, w10, w11, s, bias, qb_f, t0, t1, t2, nonzero_scale);
 
         PackedStore::storePacked(b, idx, uint4(p0, p1, p2, p3));
         SbStore::storeScaleBias(b, idx, qs_h, qb_h);

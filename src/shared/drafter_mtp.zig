@@ -1387,10 +1387,10 @@ pub fn encodeMtpDraftChain(
             .{ .prev_out = br_out, .prev_inj = inj_m, .h_next = h_nxt },
             hc_sc,
         );
-        // Save next stream `[1, hc*h]` into `mtp_st.draft_stream` only when another draft step follows.
-        if (di + 1 < n_draft) {
-            try qs.ops.copyStrided(dev, pcache, enc, try viewAs(h_nxt, &.{ 1, kh }, .bfloat16), mtp_st.draft_stream);
-        }
+        // Save next stream `[1, hc*h]` into `mtp_st.draft_stream` concurrently with the LM-head
+        // (disjoint buffers, 0 added latency; preserves the #67 post-draft `draft_stream` contract
+        // for both `n_draft == 1` commit callers and multi-step draft parity checks).
+        try qs.ops.copyStrided(dev, pcache, enc, try viewAs(h_nxt, &.{ 1, kh }, .bfloat16), mtp_st.draft_stream);
 
         // 6 & 7. Shared trunk LM head + greedy argmax -> writes drafted token directly to `draft_ids_gpu[d_idx + 1]`!
         if (weights.lm_head == .hint8 and weights.lm_head_q2 != null) {

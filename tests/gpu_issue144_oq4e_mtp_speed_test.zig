@@ -109,6 +109,16 @@ fn f16BitsToF32(bits: u16) f32 {
     return @floatCast(h);
 }
 
+fn rintF64(x: f64) f64 {
+    // IEEE-754 round-half-to-even on exact rational quotient `d / qs_f`.
+    const fl = @floor(x);
+    const frac = x - fl;
+    if (frac > 0.5) return fl + 1.0;
+    if (frac < 0.5) return fl;
+    const fl_i: i64 = @intFromFloat(fl);
+    return if ((fl_i & 1) != 0) fl + 1.0 else fl;
+}
+
 fn cpuQ6G64ToQ2G64Group(
     w_bytes: []const u8,
     scale_bf16: u16,
@@ -138,14 +148,15 @@ fn cpuQ6G64ToQ2G64Group(
 
     const qs_f = f16BitsToF32(qs_h);
     const qb_f = f16BitsToF32(qb_h);
-    const inv_s: f32 = if (qs_f > 0.0) (1.0 / qs_f) else 0.0;
     for (0..16) |bi| {
         var packed_b: u8 = 0;
         for (0..4) |j| {
             const q = unpackQ6Val(w_bytes, bi * 4 + j);
             const w = @as(f32, @floatFromInt(q)) * s + bias;
-            const r_i: i32 = @intFromFloat(@round((w - qb_f) * inv_s));
-            const code: u8 = @intCast(std.math.clamp(r_i, 0, 3));
+            const code: u8 = if (qs_f > 0.0)
+                @intCast(std.math.clamp(@as(i32, @intFromFloat(rintF64(@as(f64, w - qb_f) / @as(f64, qs_f)))), 0, 3))
+            else
+                0;
             packed_b |= code << @intCast(j * 2);
         }
         out_q2[bi] = packed_b;
@@ -485,9 +496,20 @@ test "qwen4 #144 GPU parity: encodeMtpOq4ePrepQk decoupled rope_pos vs encodeOq4
         _ = try cb.commitAndWait();
     }
 
+    const k_init = try testing.allocator.dupe(u16, k_cache_zc.hostSlice(u16).?);
+    defer testing.allocator.free(k_init);
+    const v_init = try testing.allocator.dupe(u16, v_cache_zc.hostSlice(u16).?);
+    defer testing.allocator.free(v_init);
+
     // Test BOTH Plan 1 (`live_len = 63` -> `total_kv = 64 < 1024`) and Plan 2 (`live_len = 1050` -> `total_kv = 1051 >= 1024`).
     const sdpa_scale: f32 = 1.0 / @sqrt(@as(f32, 256.0));
     for ([_]u32{ 63, 1050 }) |live_len| {
+        // Restore identical pre-draft KV history for each `live_len` case so Plan 1's writes at
+        // `live_len=63` vs `rope_pos=64` do not leak into Plan 2's `0..1050` prefix.
+        @memcpy(k_cache_zc.hostSlice(u16).?, k_init);
+        @memcpy(k_cache_ref.hostSlice(u16).?, k_init);
+        @memcpy(v_cache_zc.hostSlice(u16).?, v_init);
+        @memcpy(v_cache_ref.hostSlice(u16).?, v_init);
         const rope_pos: u32 = live_len + 1; // pos_base == 1
         const total_kv: u32 = live_len + 1;
         const k_cat = try arena.allocTensor(&.{ 1, 2, @intCast(total_kv), 256 }, .bfloat16);
