@@ -1439,6 +1439,11 @@ pub const Qwen4EngineRuntime = struct {
         return @min(max_draft, @min(spec_decode.MAX_DRAFT_TOKENS, rem - 1));
     }
 
+    /// The longest draft at `kv_pos`: the drafter's limit, cut where plain decode changes to sparse attention (#84).
+    fn maxDraftAt(self: *const Qwen4EngineRuntime, kv_pos: u32) u32 {
+        return @min(self.internal_max_draft_tokens, vtable_mod.maxDraftAt(self.model_handle, kv_pos));
+    }
+
     const SpecFallbackOutcome = union(enum) {
         continued: u32,
         stopped: Reason,
@@ -1992,7 +1997,7 @@ pub const Qwen4EngineRuntime = struct {
 
                         // Drafter-agnostic speculative round (`2..MAX_VERIFY_TOKENS` rows) coordinated by `quickdraft`.
                         var rs_plan_opt: ?spec_decode.quickdraft.RoundPlan = null;
-                        var d_lim: u32 = nextSpecDraftLimit(emitted, req.max_tokens, kv_pos, ctx_win, self.internal_max_draft_tokens);
+                        var d_lim: u32 = nextSpecDraftLimit(emitted, req.max_tokens, kv_pos, ctx_win, self.maxDraftAt(kv_pos));
                         if (round_sess_opt) |*rs| {
                             const rplan = rs.planRound() catch .plain;
                             switch (rplan) {
@@ -2372,7 +2377,7 @@ pub const Qwen4EngineRuntime = struct {
                             req.max_tokens,
                             next_kv_pos,
                             ctx_win,
-                            self.internal_max_draft_tokens,
+                            self.maxDraftAt(next_kv_pos),
                         );
                         const will_continue = use_selector_tree and
                             !verdict.stopped_on_eos and

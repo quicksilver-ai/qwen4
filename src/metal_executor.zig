@@ -35,6 +35,7 @@ const ple_hash = @import("shared/ple_hash.zig");
 const quickweights = @import("shared/quickweights.zig");
 const spec_tree = @import("shared/spec_tree.zig");
 const spec_decode = @import("shared/spec_decode.zig");
+const step_kernels = @import("shared/step_kernels.zig");
 const drafter_mtp = @import("shared/drafter_mtp.zig");
 const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
 const served_capture = @import("shared/served_capture.zig");
@@ -2345,9 +2346,7 @@ pub const MetalExecutor = struct {
         if (@as(u64, self.slot_states[slot].kv_pos) + @as(u64, tokens.len) > @as(u64, self.context_window)) {
             return error.ContextOverflow;
         }
-        if (regime == .tree_verify and !self.oq4eCanVerifyAt(self.slot_states[slot].kv_pos, @intCast(tokens.len))) {
-            return error.VerifyUnsupported;
-        }
+        if (regime == .tree_verify) try self.checkVerifyAt(self.slot_states[slot].kv_pos, @intCast(tokens.len));
         self.slot_states[slot].dirty = true;
 
         const df2_win = self.dflash2SlidingWindow();
@@ -2552,7 +2551,7 @@ pub const MetalExecutor = struct {
         if (slot >= self.slot_states.len) return error.InvalidSlot;
         if (draft_len == 0 or draft_len > spec_decode.MAX_DRAFT_TOKENS) return error.VerifyUnsupported;
         if (self.slot_states[slot].verify_capture == null) return error.VerifyUnsupported;
-        if (!self.oq4eCanVerifyAt(self.slot_states[slot].kv_pos, @intCast(1 + draft_len))) return error.VerifyUnsupported;
+        try self.checkVerifyAt(self.slot_states[slot].kv_pos, @intCast(1 + draft_len));
     }
 
     pub fn verifyLinearChain(
@@ -2600,6 +2599,17 @@ pub const MetalExecutor = struct {
     pub fn oq4eCanVerifyAt(self: *const MetalExecutor, kv_pos: u32, m_verify: u32) bool {
         if (self.active_route != .oq4e) return true;
         return (@as(u64, kv_pos) + @as(u64, m_verify)) <= @as(u64, PROVED_OQ4E_VERIFY_MAX_KEYS);
+    }
+
+    /// The drafted tokens that a check step at `kv_pos` may hold (`step_kernels.maxDraft`).
+    pub fn maxDraftAt(self: *const MetalExecutor, kv_pos: u32) u32 {
+        return step_kernels.maxDraft(forward_dataflow.denseTokens(self.cfg.qsa.budget, self.cfg.qsa.compress_ratio), kv_pos);
+    }
+
+    /// Refuses a check step of `m_verify` rows before any GPU work.
+    fn checkVerifyAt(self: *const MetalExecutor, kv_pos: u32, m_verify: u32) ExecutorError!void {
+        if (!self.oq4eCanVerifyAt(kv_pos, m_verify)) return error.VerifyUnsupported;
+        if (m_verify -| 1 > self.maxDraftAt(kv_pos)) return error.VerifyUnsupported;
     }
 
     /// Returns `false` when an oQ4e prompt is already past the proved verify cap (`prompt_len + 2 > cap`),
@@ -2853,6 +2863,7 @@ pub const MetalExecutor = struct {
         if (cap == 0) return;
         const m_verify: u32 = 1 + cap;
         if (!self.oq4eCanVerifyAt(sl.kv_pos, m_verify)) return;
+        try self.checkVerifyAt(sl.kv_pos, m_verify);
         if (out_verify_argmax_len < m_verify) return error.BatchTooLarge;
     }
 
@@ -3399,7 +3410,7 @@ pub const MetalExecutor = struct {
         if (slot >= self.slot_states.len) return error.InvalidSlot;
         const sl = &self.slot_states[slot];
         if (m_verify < 2 or m_verify > spec_decode.MAX_VERIFY_TOKENS) return error.InvalidShape;
-        if (!self.oq4eCanVerifyAt(sl.kv_pos, m_verify)) return error.VerifyUnsupported;
+        try self.checkVerifyAt(sl.kv_pos, m_verify);
         if (argmax_len) |l| if (l < m_verify) return error.InvalidShape;
         if (logits_len) |l| if (l < m_verify) return error.InvalidShape;
         if (topk_k) |k_req| {
