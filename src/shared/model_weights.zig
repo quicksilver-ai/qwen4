@@ -3853,12 +3853,11 @@ pub fn maybeOverridePleHash(idx: *const ckpt.CheckpointIndex, layer_base: []cons
 
 /// Refuses a hash that can give a row past the end of the loaded table, which the GPU would then read.
 /// The sizes and offsets must be valid, see `maybeOverridePleHash`.
-pub fn requirePleHashInTable(hash: *const ple_hash.NgramHash, table_bytes: u64, row_bytes: u64, refusal_out: ?*Refusal) error{InvalidPleHashOverride}!void {
-    const rows = table_bytes / @max(row_bytes, 1);
+pub fn requirePleHashInTable(hash: *const ple_hash.NgramHash, table_rows: u64, refusal_out: ?*Refusal) error{InvalidPleHashOverride}!void {
     for (hash.vocab[0..hash.n_heads], hash.offsets[0..hash.n_heads], 0..) |size, offset, head| {
         const end: u64 = @intCast(offset + size);
-        if (end > rows) {
-            Refusal.setOpt(refusal_out, "PLE hash head {d} needs {d} table rows, but the table has at most {d}", .{ head, end, rows });
+        if (end > table_rows) {
+            Refusal.setOpt(refusal_out, "PLE hash head {d} needs {d} table rows, but the table has {d}", .{ head, end, table_rows });
             return error.InvalidPleHashOverride;
         }
     }
