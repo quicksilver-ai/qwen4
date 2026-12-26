@@ -1224,12 +1224,13 @@ pub const MetalExecutor = struct {
             drafter_standalone_scratch = app_b;
             drafter_chained_scratch = app_b + drf_b;
         } else if (state_spec.has_mtp) {
-            // HINT8 keeps 16 MiB (`MAX_OBSERVE_ROWS = 1024`); oQ4e needs 64 MiB + 8 MiB split-K
-            // for 1-CB draft chain (<= 24 MiB) and in-CB `encodeObserveTrunk` (`MAX_OBSERVE_ROWS_OQ4E = 256`, ~48 MiB).
-            drafter_chained_scratch = if (active_route == .oq4e)
-                alignUp(64 * 1024 * 1024 + 8 * 1024 * 1024, 4096)
-            else
-                16 * 1024 * 1024;
+            drafter_chained_scratch = drafter_mtp.requiredChainedScratchBytes(.{
+                .cfg = resolved_cfg,
+                .active_route = active_route,
+                .max_prefill_chunk = resolved_chunk,
+                .context_window = context_window,
+                .sh_inter = sh_inter,
+            });
         }
 
         const scratch_bytes = alignArenaCapacity(forward_dataflow.computeExecutorScratchBytesFull(
@@ -1299,7 +1300,10 @@ pub const MetalExecutor = struct {
                 4096,
             );
             const prefill_mtp_observe: u64 = if (drafter_standalone_scratch == 0 and drafter_chained_scratch > 0)
-                alignUp(forward_dataflow.exactStepPersistentBytes(prefill_spec) + drafter_chained_scratch, 4096)
+                @max(
+                    alignUp(forward_dataflow.exactStepPersistentBytes(prefill_spec) + drafter_chained_scratch, 4096),
+                    alignUp(forward_dataflow.exactStepPersistentBytes(sub_unpack_spec) + drafter_chained_scratch, 4096),
+                )
             else
                 0;
             const needed_scratch = @max(
@@ -1584,7 +1588,8 @@ pub const MetalExecutor = struct {
             .fast_caps = fast_caps,
             .prefill_router = prefill_router,
         };
-        _ = forward_dataflow.dryRunVerifyScratch(&scratch_arena, prefill_spec) catch unreachable;
+        const mtp_prefill_extra: u64 = if (open_plan.drafter_standalone_scratch_bytes == 0) open_plan.drafter_chained_scratch_bytes else 0;
+        _ = forward_dataflow.dryRunVerifyScratchWithExtra(&scratch_arena, prefill_spec, mtp_prefill_extra) catch unreachable;
         if (active_route == .hint8 and prefill_router == .bf16 and resolved_chunk >= 65) {
             var splitk_spec = prefill_spec;
             splitk_spec.regime = .prefill;
@@ -1607,7 +1612,7 @@ pub const MetalExecutor = struct {
         var sub_unpack_spec = prefill_spec;
         sub_unpack_spec.regime = .prefill;
         sub_unpack_spec.tokens_in_step = @min(resolved_chunk, forward_dataflow.HINT4L_UNPACK_MIN_M - 1);
-        _ = forward_dataflow.dryRunVerifyScratch(&scratch_arena, sub_unpack_spec) catch unreachable;
+        _ = forward_dataflow.dryRunVerifyScratchWithExtra(&scratch_arena, sub_unpack_spec, mtp_prefill_extra) catch unreachable;
         const t_after_alloc = gpu_step.monotonicNowNs();
 
         // Load-time GPU pre-quantization of MoE routers (staged through `scratch_arena` instead of

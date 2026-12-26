@@ -2532,7 +2532,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const mtp_qsa_offs_len: i32 = @intCast(@max((spec.tokens_in_step + qsa_blk_sz) / qsa_blk_sz, 1));
     const mtp_qsa_offs = plan.addInPhase("mtp_qsa_offs", &.{mtp_qsa_offs_len}, .int32, true, PHASE_PERSISTENT) catch unreachable;
     const mtp_need_hc_const = !has_tnx_hc or spec.fast_caps.mtp_legacy_hc;
-    const mtp_ones_lr = plan.addInPhase("mtp_ones_lr", &.{ @min(m, 1024), lr }, .bfloat16, mtp_need_hc_const, PHASE_PERSISTENT) catch unreachable;
+    const mtp_ones_lr = plan.addInPhase("mtp_ones_lr", &.{ @min(m, @as(i32, @intCast(drafter_mtp.MAX_OBSERVE_ROWS))), lr }, .bfloat16, mtp_need_hc_const, PHASE_PERSISTENT) catch unreachable;
     const mtp_two_s = plan.addInPhase("mtp_two_s", &.{1}, .bfloat16, mtp_need_hc_const, PHASE_PERSISTENT) catch unreachable;
     const embed_tok_u32 = plan.addInPhase("embed_tok_u32", &.{m}, .uint32, spec.fast_caps.affine_embed, PHASE_PERSISTENT) catch unreachable;
     // 32 MiB split-K F32 accumulator scratch for `turbonax_nax_bf16.affine_matmul` (`routes/oq4e` only; 0 bytes on `routes/hint8`).
@@ -3173,6 +3173,10 @@ pub fn computeExecutorScratchBytesFull(
     sub_unpack_spec.regime = .prefill;
     sub_unpack_spec.tokens_in_step = @min(max_prefill_chunk, HINT4L_UNPACK_MIN_M - 1);
     const sub_unpack_bytes = exactStepScratchBytes(sub_unpack_spec);
+    const sub_unpack_mtp_observe_bytes: u64 = if (drafter_standalone_bytes == 0 and drafter_chained_bytes > 0)
+        alignUp4096(exactStepPersistentBytes(sub_unpack_spec) + drafter_chained_bytes)
+    else
+        0;
     var router_splitk_bytes: u64 = 0;
     if (active_route == .hint8 and prefill_router == .bf16 and max_prefill_chunk >= 65) {
         var splitk_spec = base_spec;
@@ -3184,7 +3188,8 @@ pub fn computeExecutorScratchBytesFull(
         @max(prefill_bytes, verify_bytes),
         @max(@max(decode_bytes, verify8_bytes), @max(sub_unpack_bytes, router_splitk_bytes)),
     );
-    const peak_bytes = @max(trunk_peak, @max(@max(alignUp4096(drafter_standalone_bytes), verify8_chained_bytes), prefill_mtp_observe_bytes));
+    const mtp_obs_peak = @max(prefill_mtp_observe_bytes, sub_unpack_mtp_observe_bytes);
+    const peak_bytes = @max(trunk_peak, @max(@max(alignUp4096(drafter_standalone_bytes), verify8_chained_bytes), mtp_obs_peak));
     return alignUp4096(peak_bytes + 16 * 1024 * 1024);
 }
 
@@ -3230,6 +3235,47 @@ pub fn encodeMoeM1(
     lin_sc_h: linear_dispatch.LinearScratch,
 ) DataflowError!void {
     return encodeMoeM1Impl(dev, pcache, enc, scratch, weights, moe, cfg, active_route, mixed, br_out, lin_sc_h, null);
+}
+
+/// Worst-case scratch bytes allocated by `encodeMoeM1Cursor` (`M=1` MTP draft step) across all
+/// fast and generic M=1 MoE branches, computed via the exact same `ScratchCursor` alignment (`#139`).
+pub fn maxMoeM1ScratchBytes(cfg: config.Config, sh_inter_u32: u32) u64 {
+    const h: i32 = @intCast(cfg.hidden_size);
+    const num_e: u32 = @max(cfg.num_experts, 1);
+    const topk: u32 = @max(cfg.num_experts_per_tok, 1);
+    const ta: i32 = @intCast(topk);
+    const i_moe: i32 = @intCast(@max(cfg.moe_intermediate_size, 1));
+    const sh_inter: i32 = @intCast(@max(sh_inter_u32, 1));
+    const n_blks_sh: i32 = @max(@divTrunc(sh_inter, 256), 1);
+
+    // Generic M=1 MoE fallback is the strict upper bound of all branches (`hint4l`, `q4_g64`, `hint8`, `oq4e`, generic).
+    var cur = drafter_mtp.ScratchCursor.initPlan();
+    _ = cur.allocTensor(&.{ 1, @intCast(num_e) }, .bfloat16) catch unreachable;
+    _ = cur.allocTensor(&.{ta}, .uint32) catch unreachable;
+    _ = cur.allocTensor(&.{ta}, .bfloat16) catch unreachable;
+    _ = cur.allocTensor(&.{1}, .bfloat16) catch unreachable;
+    _ = cur.allocTensor(&.{@intCast(num_e + 1)}, .uint32) catch unreachable;
+    _ = cur.allocTensor(&.{ta}, .uint32) catch unreachable;
+    _ = cur.allocTensor(&.{ta}, .float32) catch unreachable;
+    _ = cur.allocTensor(&.{ta}, .uint32) catch unreachable;
+    _ = cur.allocTensor(&.{ 1, sh_inter * 2 }, .bfloat16) catch unreachable;
+    _ = cur.allocTensor(&.{ 1, sh_inter }, .bfloat16) catch unreachable;
+    _ = cur.allocTensor(&.{ 1, sh_inter }, .bfloat16) catch unreachable;
+    _ = cur.allocTensor(&.{ 1, sh_inter }, .bfloat16) catch unreachable;
+    _ = cur.allocTensor(&.{ 1, h }, .bfloat16) catch unreachable;
+    _ = cur.allocTensor(&.{ 1, sh_inter }, .bfloat16) catch unreachable;
+    _ = cur.allocTensor(&.{ 1, sh_inter }, .int8) catch unreachable;
+    _ = cur.allocTensor(&.{ n_blks_sh, 1 }, .float32) catch unreachable;
+    _ = cur.allocTensor(&.{ @intCast(topk + 1), i_moe * 2 }, .bfloat16) catch unreachable;
+    _ = cur.allocTensor(&.{ @intCast(topk + 1), i_moe }, .bfloat16) catch unreachable;
+    _ = cur.allocTensor(&.{ ta, i_moe }, .bfloat16) catch unreachable;
+    _ = cur.allocTensor(&.{ ta, i_moe }, .bfloat16) catch unreachable;
+    _ = cur.allocTensor(&.{ ta, i_moe }, .bfloat16) catch unreachable;
+    _ = cur.allocTensor(&.{ ta, i_moe }, .int8) catch unreachable;
+    _ = cur.allocTensor(&.{ @max(@divTrunc(i_moe, 256), 1), ta }, .float32) catch unreachable;
+    _ = cur.allocTensor(&.{ 1, h }, .int32) catch unreachable;
+    _ = cur.allocTensor(&.{ 1, h }, .bfloat16) catch unreachable;
+    return cur.high_water;
 }
 
 /// Cursor-backed `M=1` MoE helper for intra-CommandBuffer `ScratchCursor` reuse (zero CPU writes
