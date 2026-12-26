@@ -350,6 +350,7 @@ pub const LoadModelError = mw.LoadTensorError || wval.ValidationError || config.
     UnsupportedRouteWeightDtype,
     UnsupportedAffineQuantFormat,
     UnsupportedLinearLayout,
+    ExpertFormatMismatch,
     InvalidPleHashOverride,
     PleHashReadFailed,
     MissingPleTable,
@@ -1226,7 +1227,10 @@ pub fn loadLinearTensorWithQuant(
     bytes_out.* += w.nbytes();
 
     if (w.dtype == .int8) {
-        if (active_route != .hint8) return error.UnsupportedRouteWeightDtype;
+        if (active_route != .hint8) {
+            sink.setRefusalFmt("{s}: INT8 (HINT8) trunk weight found without hint4l_quant/hint8_quant in config.json (route={s})", .{ w_name, @tagName(active_route) });
+            return error.UnsupportedRouteWeightDtype;
+        }
         const s_name = std.fmt.bufPrint(&sb, "{s}.scales", .{base}) catch return error.MissingRequiredWeight;
         var s = sink.loadTensorAsF32(idx, s_name) catch |err| {
             sink.setRefusalFmt("{s}: failed loading hint8 scales ({s})", .{ s_name, @errorName(err) });
@@ -3027,7 +3031,77 @@ const ServeCheck = struct {
     }
 };
 
+/// Recognises the trunk format directly from loaded trunk projection tensors.
+/// Refuses mixed HINT8+affine trunks or empty/unrecognisable trunks instead of guessing (#98).
+pub fn detectTrunkFormatFromWeights(w: *const LoadedQwen4Weights, refusal_out: ?*Refusal) LoadModelError!config.TrunkFormat {
+    var has_hint8 = false;
+    var has_affine = false;
+    var has_bf16 = false;
+    const observe = struct {
+        fn f(lt: LinearTensor, h8: *bool, af: *bool, bf: *bool) void {
+            switch (lt) {
+                .hint8 => h8.* = true,
+                .affine, .q4_g64 => af.* = true,
+                .bf16 => bf.* = true,
+            }
+        }
+    }.f;
+
+    observe(w.lm_head, &has_hint8, &has_affine, &has_bf16);
+    for (w.layers) |l| {
+        observe(l.hc_attn.down, &has_hint8, &has_affine, &has_bf16);
+        observe(l.hc_attn.up, &has_hint8, &has_affine, &has_bf16);
+        observe(l.hc_mlp.down, &has_hint8, &has_affine, &has_bf16);
+        observe(l.hc_mlp.up, &has_hint8, &has_affine, &has_bf16);
+        switch (l.attn) {
+            .linear => |g| {
+                observe(g.in_proj_qkv, &has_hint8, &has_affine, &has_bf16);
+                observe(g.in_proj_z, &has_hint8, &has_affine, &has_bf16);
+                observe(g.out_proj, &has_hint8, &has_affine, &has_bf16);
+            },
+            .full => |f| {
+                observe(f.q_proj, &has_hint8, &has_affine, &has_bf16);
+                observe(f.k_proj, &has_hint8, &has_affine, &has_bf16);
+                observe(f.v_proj, &has_hint8, &has_affine, &has_bf16);
+                observe(f.o_proj, &has_hint8, &has_affine, &has_bf16);
+            },
+        }
+    }
+    if (has_hint8 and has_affine) {
+        Refusal.setOpt(refusal_out, "trunk weights mix HINT8 and affine/Q4 tensors; refusing to guess trunk format", .{});
+        return error.UnsupportedLinearLayout;
+    }
+    if (has_hint8) return .hint8;
+    if (has_affine) return .oq4e;
+    if (has_bf16) return .bf16;
+    Refusal.setOpt(refusal_out, "could not recognise trunk format from loaded weights", .{});
+    return error.UnsupportedLinearLayout;
+}
+
+/// Refuses when `config.json` `expert_format` contradicts loaded trunk expert tensors,
+/// naming both the stated field value and the actual tensor format (#98).
+/// Trunk layers only: published HINT4L packs store `mtp_splice.expert_format = "hint8"` in MTP.
+pub fn validateExpertFormatAgainstWeights(w: *const LoadedQwen4Weights, cfg: config.Config, refusal_out: ?*Refusal) LoadModelError!void {
+    if (cfg.hint8.expert_format == .unspecified) return;
+    for (w.layers, 0..) |l, li| {
+        const matches = switch (cfg.hint8.expert_format) {
+            .hint4l_g16 => l.moe.experts == .hint4l,
+            .hint8 => l.moe.experts == .hint8,
+            .unspecified => true,
+        };
+        if (!matches) {
+            Refusal.setOpt(
+                refusal_out,
+                "config.json expert_format=\"{s}\" contradicts loaded expert tensors at {s}.layers.{d}.mlp.experts (found {s})",
+                .{ cfg.hint8.expert_format.jsonName(), w.prefix, li, @tagName(l.moe.experts) },
+            );
+            return error.ExpertFormatMismatch;
+        }
+    }
+}
+
 fn checkServable(w: *const LoadedQwen4Weights, cfg: config.Config, limits: ServeLimits, refusal_out: ?*Refusal) LoadModelError!void {
+    try validateExpertFormatAgainstWeights(w, cfg, refusal_out);
     var nb: [320]u8 = undefined;
     var lb: [256]u8 = undefined;
     const hc = @max(cfg.hc_count, 1);
