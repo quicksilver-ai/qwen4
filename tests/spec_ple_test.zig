@@ -306,6 +306,77 @@ test "ple_storage: PleDiskTable 0-ULP multi-shard gather & async lookahead acros
     }
 }
 
+test "ple_storage: PleDiskTable reads rows on both sides of 32 GiB (#127)" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const eos: u32 = 151645;
+    const dim: usize = 128;
+    const row_bytes: u64 = dim * 2;
+    // HINT8's table: 16 heads of about 10M BF16 rows each, 38.1 GiB.
+    const nh = try ple_hash.NgramHash.init(248320, 3, 8, 10_000_000, 512, 1234, 0, eos);
+    const table_bytes = nh.total_rows * row_bytes;
+    const boundary_row: u64 = (32 << 30) / row_bytes;
+    try testing.expect(nh.total_rows > boundary_row);
+
+    const prev = [ple_hash.MAX_NGRAM_SIZE]u32{ 42, 99, 0, 0, 0, 0, 0, 0 };
+    const tokens = [_]u32{ 101, 202, 303, 404 };
+    var row_ids: [tokens.len * 16]i64 = undefined;
+    nh.rowIds(prev[0..2], &tokens, &row_ids);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var expected: [row_ids.len * dim]u16 = undefined;
+    var below: usize = 0;
+    var above: usize = 0;
+    {
+        var hdr_buf: [256]u8 = undefined;
+        const hdr = try std.fmt.bufPrint(
+            &hdr_buf,
+            "{{\"model.layers.1.ple.ple_embedding.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}}}}",
+            .{ nh.total_rows, dim, table_bytes },
+        );
+        var len_le: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len_le, hdr.len, .little);
+        const data_start: u64 = 8 + hdr.len;
+
+        // Sparse file: only the rows below take disk space. Every other row reads as zeros, so an
+        // offset that wraps at 32 bits gives wrong values here.
+        const file = try tmp.dir.createFile(io, "model.safetensors", .{});
+        defer file.close(io);
+        try file.setLength(io, data_start + table_bytes);
+        try file.writePositionalAll(io, &len_le, 0);
+        try file.writePositionalAll(io, hdr, 8);
+        for (row_ids, 0..) |rid, item| {
+            const row: u64 = @intCast(rid);
+            if (row < boundary_row) below += 1 else above += 1;
+            const want = expected[item * dim ..][0..dim];
+            var raw: [dim * 2]u8 = undefined;
+            for (want, 0..) |*w, ci| {
+                w.* = ple_hash.bf16Rne(@floatFromInt(1 + (row * 31 + ci * 7) % 101));
+                std.mem.writeInt(u16, raw[ci * 2 ..][0..2], w.*, .little);
+            }
+            try file.writePositionalAll(io, &raw, data_start + row * row_bytes);
+        }
+    }
+    try testing.expect(below > 0 and above > 0);
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+    var idx = try ckpt.indexCheckpointDir(a, dir_path);
+    defer idx.deinit();
+    const pd = try ple_storage.PleDiskTable.createWithCacheBytes(a, &idx, "model.layers.1", 4, 1024 * 1024);
+    defer pd.destroy();
+    try testing.expectEqual(nh.total_rows, pd.total_rows);
+
+    // The second pass is served by the row cache.
+    for (0..2) |_| {
+        var out: [row_ids.len * dim]u16 = @splat(0);
+        try pd.gatherLinear(&nh, prev, &tokens, dim, &out);
+        try testing.expectEqualSlices(u16, &expected, &out);
+    }
+    try testing.expect(pd.cacheStats().hits > 0);
+}
+
 test "ple_storage: PleDiskTable fails closed on truncated shard, closed fd, and out-of-bounds row" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
