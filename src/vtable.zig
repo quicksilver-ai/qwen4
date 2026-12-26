@@ -214,7 +214,7 @@ fn verdictFromRdnaError(err: anyerror, refusal: *const model_weights.Refusal) Ve
     return switch (err) {
         error.InvalidLayerGeometry => Verdict.refuse(.unsupported, "qwen4 rdna_gguf model geometry is unsupported"),
         error.UnsupportedGgmlType => Verdict.refuse(.unsupported, "qwen4 GGUF tensor quantization type is unsupported"),
-        error.InvalidTensorDims => Verdict.refuse(.unsupported, "qwen4 GGUF tensor dimensions do not match config"),
+        error.InvalidTensorDims => Verdict.refuse(.unsupported, "qwen4 GGUF tensor dimensions do not match config (Engram PLE tables unsupported on rdna_gguf)"),
         error.BatchTooLarge => Verdict.refuse(.unsupported, "qwen4 rdna_gguf max_concurrent exceeds B=8"),
         else => verdictFromOpenError(err, refusal),
     };
@@ -588,10 +588,8 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
                 const log_msg = LogMsg.from(2, msg);
                 o.host.log(o.host.ctx, &log_msg);
                 std.log.err("{s}", .{msg});
-                out_verdict.* = if (err == error.MemoryBudgetExceeded)
-                    Verdict.named(.too_large, @errorName(err))
-                else
-                    Verdict.named(.failed, @errorName(err));
+                const rdna_refusal: model_weights.Refusal = .{};
+                out_verdict.* = verdictFromRdnaError(err, &rdna_refusal);
                 return err;
             },
         };

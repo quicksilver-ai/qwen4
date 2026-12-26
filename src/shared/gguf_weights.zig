@@ -435,14 +435,11 @@ pub fn validateQwen4GgufDims(idx: *const GgufIndex, cfg: config.Config) ParseErr
     try requireDims2D(try requireTensor(idx, "token_embd.weight"), h, v);
 
     if (cfg.has_ple) {
-        const ple_emb = try requireTensor(idx, "per_layer_token_embd.weight");
-        if (ple_emb.n_dims != 2 or (ple_emb.dims[0] != h and ple_emb.dims[0] != 128) or ple_emb.dims[1] == 0) {
-            return error.InvalidTensorDims;
-        }
+        // Trunk RDNA uploadTokenEmbeddings indexes per_layer_token_embd.weight by token_id with
+        // row width `h`; 128-wide n-gram Engram tables are refused fail-closed here (#69 B6).
+        try requireDims2D(try requireTensor(idx, "per_layer_token_embd.weight"), h, v);
     } else if (idx.get("per_layer_token_embd.weight")) |ple_emb| {
-        if (ple_emb.n_dims != 2 or (ple_emb.dims[0] != h and ple_emb.dims[0] != 128) or ple_emb.dims[1] == 0) {
-            return error.InvalidTensorDims;
-        }
+        try requireDims2D(ple_emb, h, v);
     }
 
     try requireDims1D(try requireTensor(idx, "output_hc_norm.weight"), h4);
@@ -1180,11 +1177,16 @@ test "gguf_weights: E11 role-format gate accepts real Qwen4 layout and refuses u
     cfg_ple.has_ple = true;
     try std.testing.expectError(error.MissingRequiredTensor, validateQwen4GgufIndex(&idx, cfg_ple));
 
-    // B3 mutant: ple_conv_kernel != 4 AND ple_conv1d dims (6, 8192) MUST both fail closed.
+    // B6: 128-wide Engram PLE table (160M hash rows) cannot be read by trunk's token-id
+    // uploadTokenEmbeddings (row width h) and MUST fail closed at validate time.
     try put.add2(a, &idx.tensors, "per_layer_token_embd.weight", .iq4_nl, 128, 160_003_584);
     try put.add2(a, &idx.tensors, "blk.1.ple_key.weight", .bf16, 2048, 8192);
     try put.add2(a, &idx.tensors, "blk.1.ple_value.weight", .bf16, 2048, 2048);
     try put.add2(a, &idx.tensors, "blk.1.ple_conv1d.weight", .f16, 4, 8192);
+    try std.testing.expectError(error.InvalidTensorDims, validateQwen4GgufIndex(&idx, cfg_ple));
+
+    // Token-indexed [h, vocab] PLE table passes; B3 mutants (ple_conv_kernel != 4, dims (6, 8192)) fail closed.
+    idx.tensors.getPtr("per_layer_token_embd.weight").?.dims = .{ 2048, 1024, 1, 1 };
     try validateQwen4GgufIndex(&idx, cfg_ple);
 
     var cfg_ple_k6 = cfg_ple;
