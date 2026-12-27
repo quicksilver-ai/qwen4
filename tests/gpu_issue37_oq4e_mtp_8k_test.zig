@@ -716,6 +716,167 @@ test "qwen4 (#114) GPU: oQ4e sparse verify 0-ULP at 2K, 8K, 17.7K and every dens
     try std.testing.expectEqual(rt_before, rt_after);
 }
 
+/// Opens the synthetic oQ4e pack in `dir` with one slot and a drafting depth of 4.
+fn openOq4eMtp(vt: qwen4.vtable.QsModelVtable, model_dir: []const u8, cfg_json: []const u8, context: u32) !*anyopaque {
+    const Ctx = struct {
+        var ctx: u8 = 0;
+        const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&ctx), .log = noopLog, .wake = noopWake };
+    };
+    var info: qwen4.vtable.QsModelInfo = .{};
+    var ov: qwen4.vtable.Verdict = .{};
+    return vt.open.?(&.{
+        .model_dir = qwen4.vtable.Str.of(model_dir),
+        .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+        .config_json = qwen4.vtable.Str.of(cfg_json),
+        .context = context,
+        .max_concurrent = 1,
+        .memory_budget = 16 * 1024 * 1024 * 1024,
+        .settings_json = .{},
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":2048}"),
+        .host = &Ctx.host,
+    }, &info, &ov) orelse {
+        std.debug.print("vtable open failed: {s}\n", .{ov.whySlice()});
+        return error.TestUnexpectedResult;
+    };
+}
+
+/// Allocates a slot and prefills `prompt` into it.
+fn prefillSlot(vt: qwen4.vtable.QsModelVtable, h: *anyopaque, prompt: []const u32) !u64 {
+    var slot: u64 = 99;
+    var cached: u32 = 0;
+    const hint: qwen4.vtable.CacheHint = .{};
+    try std.testing.expect(vt.alloc_slot.?(h, 1, qwen4.vtable.Span(u32).of(prompt), &hint, &slot, &cached).isOk());
+    var logits: [VOCAB]f32 = undefined;
+    var logits_len: usize = 0;
+    var pos: usize = 0;
+    while (pos < prompt.len) {
+        const n = @min(prompt.len - pos, 2048);
+        const last = pos + n == prompt.len;
+        try std.testing.expect(vt.prefill.?(h, slot, qwen4.vtable.Span(u32).of(prompt[pos..][0..n]), @intCast(pos), last, if (last) &logits else null, if (last) VOCAB else 0, &logits_len).isOk());
+        pos += n;
+    }
+    return slot;
+}
+
+test "qwen4 GPU: a refused tree step on oQ4e leaves the slot usable" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var probe_ctx = qs.Context.init(alloc) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    const ok_nax = probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax();
+    probe_ctx.deinit();
+    if (!ok_nax) return error.SkipZigTest;
+
+    const prev_depth = SavedEnv.save("MLX_SERVE_QWEN4_MTP_DEPTH");
+    defer prev_depth.restore();
+    _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "4", 1);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg_json = try buildOq4eMtpPack(alloc, io, tmp.dir);
+    defer alloc.free(cfg_json);
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(model_dir);
+
+    const vt = qwen4.vtable.loadVtableV3();
+    const h = try openOq4eMtp(vt, model_dir, cfg_json, 4096);
+    defer vt.close.?(h);
+    var prompt: [32]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast((i * 17 + 11) % VOCAB);
+    const slot = try prefillSlot(vt, h, &prompt);
+    defer vt.free_slot.?(h, slot, 0, 0);
+    const sl: u32 = @intCast(slot);
+
+    // oQ4e has no kernels for a branching tree.
+    const branching = try qwen4.spec_tree.SpecTree.fromNodes(&.{ 90, 17, 31 }, &.{ -1, 0, 0 });
+    var picks: [3]u32 = undefined;
+    var rows: [3]?[]const f32 = @splat(null);
+    var vals: [6]f32 = undefined;
+    var ids: [6]i32 = undefined;
+    const Code = qwen4.vtable.Verdict.Code;
+    try std.testing.expectEqual(Code.unsupported, qwen4.vtable.verifySpeculativeTree(h, sl, &branching, &picks).code);
+    try std.testing.expect(qwen4.vtable.slotPositionSnapshotForTest(h, sl).usable);
+    try std.testing.expectEqual(Code.unsupported, qwen4.vtable.verifySpeculativeTreeLogits(h, sl, &branching, &rows).code);
+    try std.testing.expect(qwen4.vtable.slotPositionSnapshotForTest(h, sl).usable);
+    try std.testing.expectEqual(Code.unsupported, qwen4.vtable.verifySpeculativeTreeTopK(h, sl, &branching, 2, &vals, &ids).code);
+    try std.testing.expect(qwen4.vtable.slotPositionSnapshotForTest(h, sl).usable);
+
+    // Without a DFlash2 selector there is no next tree, so nothing is committed either.
+    const line = try qwen4.spec_tree.SpecTree.fromLinearChain(90, &.{ 17, 31 });
+    try std.testing.expect(qwen4.vtable.verifySpeculativeTree(h, sl, &line, &picks).isOk());
+    var next: qwen4.spec_tree.SpecTree = undefined;
+    try std.testing.expect(!qwen4.vtable.commitAndDraftNextTree(h, sl, 1, &.{ 90, 17 }, &.{ 0, 1 }, 5, 2, &.{}, &next).isOk());
+    const kept = qwen4.vtable.slotPositionSnapshotForTest(h, sl);
+    try std.testing.expect(kept.usable);
+    try std.testing.expectEqual(@as(u32, prompt.len), kept.seq_len);
+    try std.testing.expectEqual(@as(?u32, prompt.len), kept.kv_pos);
+
+    // The verified round is still there to commit, and decode goes on.
+    try std.testing.expect(qwen4.vtable.commitSpeculative(h, sl, 1, &.{ 90, 17 }).isOk());
+    var row: ?[]const f32 = null;
+    try std.testing.expect(qwen4.vtable.decodeStepSlice(h, sl, 5, &row).isOk());
+}
+
+test "qwen4 GPU: an oQ4e check step past 64K has the bits of plain decode" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var probe_ctx = qs.Context.init(alloc) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    const ok_nax = probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax();
+    const rt_before = probe_ctx.dev.runtimeCompileCount();
+    probe_ctx.deinit();
+    if (!ok_nax) return error.SkipZigTest;
+
+    const prev_depth = SavedEnv.save("MLX_SERVE_QWEN4_MTP_DEPTH");
+    defer prev_depth.restore();
+    _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "4", 1);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg_json = try buildOq4eMtpPack(alloc, io, tmp.dir);
+    defer alloc.free(cfg_json);
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(model_dir);
+
+    // The step starts below the split select's first block count and ends above it, and its rows see
+    // different block counts.
+    const kv = turbonax_qsa.SELECT_SPLIT_MIN_NB * 4 - 5;
+    const prompt = try alloc.alloc(u32, kv);
+    defer alloc.free(prompt);
+    for (prompt, 0..) |*t, i| t.* = @intCast((i * 19 + 13) % VOCAB);
+
+    const vt = qwen4.vtable.loadVtableV3();
+    const h = try openOq4eMtp(vt, model_dir, cfg_json, kv + 64);
+    defer vt.close.?(h);
+    const slot = try prefillSlot(vt, h, prompt);
+    defer vt.free_slot.?(h, slot, 0, 0);
+    const sl: u32 = @intCast(slot);
+
+    // The check step is read-only, so plain decode can then run on the same slot. The second round
+    // starts above the first block count.
+    const toks = [_]u32{ 90, 17, 31, 47, 61, 79, 97, 113 };
+    for (0..2) |round| {
+        var checked: [toks.len]?[]const f32 = @splat(null);
+        try std.testing.expect(qwen4.vtable.verifyLinearSlice(h, sl, toks[0], qwen4.vtable.Span(u32).of(toks[1..]), &checked).isOk());
+        var copy: [toks.len][VOCAB]f32 = undefined;
+        for (&copy, checked) |*c, r| @memcpy(c, r.?[0..VOCAB]);
+        for (toks, &copy, 0..) |tok, *want, ri| {
+            errdefer std.debug.print("round {d}, row {d}\n", .{ round, ri });
+            var row: ?[]const f32 = null;
+            try std.testing.expect(qwen4.vtable.decodeStepSlice(h, sl, tok, &row).isOk());
+            try std.testing.expectEqualSlices(u32, @ptrCast(row.?[0..VOCAB]), @ptrCast(want));
+        }
+    }
+
+    var after_ctx = try qs.Context.init(alloc);
+    defer after_ctx.deinit();
+    try std.testing.expectEqual(rt_before, after_ctx.dev.runtimeCompileCount());
+}
+
 test "qwen4 (#114) GPU: ScoreDecodeExtra same-step completed block selection and 0-ULP logits" {
     const alloc = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();

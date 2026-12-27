@@ -238,6 +238,22 @@ test "planOpen P12: DFlash2 wrong geometry (hidden=1024) and missing tensor are 
         try testing.expect(std.mem.indexOf(u8, r.slice(), "hidden=1024") != null);
     }
 
+    // A selector of a rank without kernels is refused at open. Rank 0 means no selector.
+    {
+        var built = try buildDFlash2Index(a, 2, null);
+        built.cfg.selector_rank = 128;
+        var r: mw.Refusal = .{};
+        try testing.expectError(
+            error.UnsupportedDFlash2Geometry,
+            qwen4.drafter_dflash2.planWeightsMeta(testing.allocator, &built.idx, built.cfg, .hint8, true, &r),
+        );
+        try testing.expect(std.mem.indexOf(u8, r.slice(), "selector_rank=128") != null);
+        for ([_]u32{ 0, 256 }) |rank| {
+            built.cfg.selector_rank = rank;
+            try qwen4.drafter_dflash2.validateGeometry(built.cfg, null);
+        }
+    }
+
     // Case 2: missing required tensor
     {
         const built = try buildDFlash2Index(a, 2, "layers.1.mlp.down_proj.weight");

@@ -1709,7 +1709,7 @@ pub fn verifySpeculativeTree(
     const h: *Handle = @ptrCast(@alignCast(model));
     h.engine.checkStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
-    gpu.validateVerifyTree(slot, tree.len, out_verify_argmax.len, null, null, null) catch |err| return verdictFromPreGpuError(err);
+    gpu.validateVerifyTree(slot, tree,out_verify_argmax.len, null, null, null) catch |err| return verdictFromPreGpuError(err);
     h.engine.beginStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.verifySpeculativeTree(slot, tree, out_verify_argmax, ple_ptr, &h.engine.telemetry) catch |err| {
@@ -1738,7 +1738,7 @@ pub fn verifySpeculativeTreeLogits(
     h.engine.checkStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     if (out_verify_logits.len < tree.len) return Verdict.refuse(.failed, "out_verify_logits buffer too small");
-    gpu.validateVerifyTree(slot, tree.len, null, out_verify_logits.len, null, null) catch |err| return verdictFromPreGpuError(err);
+    gpu.validateVerifyTree(slot, tree,null, out_verify_logits.len, null, null) catch |err| return verdictFromPreGpuError(err);
     h.engine.beginStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.verifySpeculativeTreeLogits(slot, tree, out_verify_logits[0..tree.len], ple_ptr, &h.engine.telemetry) catch |err| {
@@ -1773,7 +1773,7 @@ pub fn verifySpeculativeTreeTopK(
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     const need = @as(usize, tree.len) * @as(usize, k_req);
     if (out_vals.len < need or out_ids.len < need) return Verdict.refuse(.failed, "out_verify_topk buffer too small");
-    gpu.validateVerifyTree(slot, tree.len, null, null, k_req, @min(out_vals.len, out_ids.len)) catch |err| return verdictFromPreGpuError(err);
+    gpu.validateVerifyTree(slot, tree,null, null, k_req, @min(out_vals.len, out_ids.len)) catch |err| return verdictFromPreGpuError(err);
     h.engine.beginStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.verifySpeculativeTreeTopK(slot, tree, k_req, out_vals[0..need], out_ids[0..need], ple_ptr, &h.engine.telemetry) catch |err| {
@@ -1978,10 +1978,11 @@ pub fn commitAndDraftNextTree(
     h.engine.checkStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     gpu.validateCommitSpeculative(slot, accepted, verified_tokens, accepted_path) catch |err| return verdictFromPreGpuError(err);
+    gpu.validateDraftSpeculativeTree(slot) catch |err| return verdictFromPreGpuError(err);
     h.engine.beginStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     const cap = @min(next_max_draft, gpu.maxDraftTokens());
-    out_next_tree.* = gpu.commitAndDraftNextTree(
+    out_next_tree.*= gpu.commitAndDraftNextTree(
         slot,
         accepted,
         verified_tokens,

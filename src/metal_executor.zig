@@ -3862,7 +3862,7 @@ pub const MetalExecutor = struct {
     pub fn validateVerifyTree(
         self: *const MetalExecutor,
         slot: u32,
-        m_verify: u32,
+        tree: *const spec_tree.SpecTree,
         argmax_len: ?usize,
         logits_len: ?usize,
         topk_k: ?u32,
@@ -3871,7 +3871,10 @@ pub const MetalExecutor = struct {
         if (!self.verify_ready) return error.VerifyUnsupported;
         if (slot >= self.slot_states.len) return error.InvalidSlot;
         const sl = &self.slot_states[slot];
+        const m_verify: u32 = tree.len;
         if (m_verify < 2 or m_verify > spec_decode.MAX_VERIFY_TOKENS) return error.InvalidShape;
+        const shape: step_kernels.Shape = if (tree.isLinearChain()) .line else .tree;
+        if (step_kernels.choose(forward_dataflow.kernelPack(self.active_route, &self.weights), shape, m_verify) == null) return error.VerifyUnsupported;
         try self.checkVerifyAt(sl.kv_pos, m_verify);
         if (argmax_len) |l| if (l < m_verify) return error.InvalidShape;
         if (logits_len) |l| if (l < m_verify) return error.InvalidShape;
@@ -3896,7 +3899,7 @@ pub const MetalExecutor = struct {
         const m_verify = tree.len;
         try self.validateVerifyTree(
             slot,
-            m_verify,
+            tree,
             if (out_verify_argmax) |oa| oa.len else null,
             if (out_verify_logits) |ol| ol.len else null,
             if (out_verify_topk) |tk| tk.k_req else null,
@@ -4210,12 +4213,12 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!spec_tree.SpecTree {
-        if (slot >= self.slot_states.len) return error.InvalidSlot;
+        try self.validateDraftSpeculativeTree(slot);
         const sl = &self.slot_states[slot];
         const vc = if (sl.verify_capture) |*v| v else return error.NoActiveVerifyCapture;
         if (!vc.gdn_replay_valid) return error.NoActiveVerifyCapture;
 
-        if (!self.usesDFlash2SelectorTree() or slot >= self.dflash2_slots.len or vc.dflash2_num_taps == 0) {
+        if (vc.dflash2_num_taps == 0) {
             try self.commitSpeculativeTree(slot, accepted, verified_tokens, accepted_path_opt, ple_ngram, telemetry);
             return self.draftSpeculativeTree(slot, next_root_token, next_max_draft, stop_tokens, telemetry);
         }

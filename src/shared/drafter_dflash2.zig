@@ -661,6 +661,11 @@ pub fn validateGeometry(cfg: DFlash2Config, refusal_out: ?*model_weights.Refusal
         );
         return error.UnsupportedDFlash2Geometry;
     }
+    const served_rank = turbonax_dflash2.graphs.SUPPORTED_SELECTOR_RANK;
+    if (cfg.selector_rank != 0 and cfg.selector_rank != served_rank) {
+        model_weights.Refusal.setOpt(refusal_out, "dflash2 unsupported selector_rank={d} (expected {d}, or 0 for no selector)", .{ cfg.selector_rank, served_rank });
+        return error.UnsupportedDFlash2Geometry;
+    }
 }
 
 /// Refuses `name` if its header shape is not `dims`. An absent tensor is left to the loader, which
