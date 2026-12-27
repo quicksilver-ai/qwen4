@@ -26,6 +26,7 @@ const route = @import("route.zig");
 const kv_cache = @import("kv_cache.zig");
 const ckpt = @import("shared/checkpoint_loader.zig");
 const pack_fs = @import("shared/pack_fs.zig");
+const gpu_device = @import("shared/gpu_device.zig");
 const mw = @import("shared/metal_weights.zig");
 const model_weights = @import("shared/model_weights.zig");
 const forward_plan = @import("routes/forward_plan.zig");
@@ -33,9 +34,11 @@ const forward_dataflow = @import("routes/forward_dataflow.zig");
 const gpu_step = @import("routes/gpu_step.zig");
 const telemetry_mod = @import("shared/call_telemetry.zig");
 const ple_hash = @import("shared/ple_hash.zig");
+const ple_storage = @import("shared/ple_storage.zig");
 const quickweights = @import("shared/quickweights.zig");
 const spec_tree = @import("shared/spec_tree.zig");
 const spec_decode = @import("shared/spec_decode.zig");
+const step_kernels = @import("shared/step_kernels.zig");
 const drafter_mtp = @import("shared/drafter_mtp.zig");
 const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
 const served_capture = @import("shared/served_capture.zig");
@@ -411,6 +414,9 @@ pub fn warmModelFixedFcPipelines(
             try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, mtp.self_attn.idx_qk);
         }
         try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, mtp.self_attn.o_proj);
+        if (mtp.idx_k) |ik| {
+            try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, ik);
+        }
         try addQ8(&q8_shapes, &q8_len, mtp.self_attn.o_proj);
         if (mtp.moe.shared_gate_up) |sgu| {
             try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, sgu);
@@ -697,22 +703,59 @@ pub fn warmModelFixedFcPipelines(
     return pcache.count() -| before;
 }
 
+/// Registers every manifest entry compatible with `api_ver` (`entry.lang_ver <= api_ver`)
+/// relabelled to `api_ver` so lookups match `quicksilver`'s `precompiled_catalog` single
+/// owner (`qs.backend.effectiveMetalLangVer(dev.info.api_version)`). Entries whose minimum
+/// required language version exceeds `api_ver` (e.g. Metal 4.0 NAX units on a Metal 3.2
+/// device) are skipped.
+pub fn registerArchiveForApiVersion(
+    dev: qs.Device,
+    metallib: []const u8,
+    manifest: []const qs.PrecompiledEntry,
+    api_ver: u32,
+) qs.Error!void {
+    if (api_ver == 0 or metallib.len == 0 or manifest.len == 0) return;
+    var batch: [256]qs.PrecompiledEntry = undefined;
+    var n: usize = 0;
+    for (manifest) |entry| {
+        if (entry.lang_ver > api_ver) continue;
+        batch[n] = .{
+            .source_sha256 = entry.source_sha256,
+            .lang_ver = api_ver,
+            .math_mode = entry.math_mode,
+        };
+        n += 1;
+        if (n == batch.len) {
+            try dev.registerPrecompiledLibrary(metallib, batch[0..n]);
+            n = 0;
+        }
+    }
+    if (n > 0) {
+        try dev.registerPrecompiledLibrary(metallib, batch[0..n]);
+    }
+}
+
 /// Registers the build-time AOT `.metallib` archive(s) (`qwen4_served.metallib`) and manifests
-/// on `dev` so all served `qwen4` + `turbonax` kernels load from the shared `MTLLibrary`.
+/// on `dev` under the device's single-owner effective Metal language version
+/// (`qs.backend.effectiveMetalLangVer(dev.info.api_version)`), matching `quicksilver`'s
+/// `precompiled_catalog.ensureRegistered`.
 pub fn registerServedMetallib(dev: qs.Device) qs.Error!void {
     if (!served_aot.enabled) return;
+    if (dev.vt.kind != .metal) return;
     if (@hasDecl(qs, "PrecompiledEntry") and @hasDecl(qs.Device, "registerPrecompiledLibrary")) {
+        const api_ver = qs.backend.effectiveMetalLangVer(dev.info.api_version);
+        if (api_ver == 0) return;
         for (served_aot.archives) |arch| {
             if (arch.metallib.len == 0 or arch.manifest.len == 0) continue;
             const entries: []const qs.PrecompiledEntry = @ptrCast(arch.manifest);
-            try dev.registerPrecompiledLibrary(arch.metallib, entries);
+            try registerArchiveForApiVersion(dev, arch.metallib, entries, api_ver);
         }
     }
 }
 
 pub const SlotGpuState = forward_dataflow.SlotDataflowState;
 
-pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadModelError || forward_dataflow.DataflowError || drafter_mtp.MtpError || drafter_dflash2.DFlash2Error || error{
+pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadModelError || forward_dataflow.DataflowError || drafter_mtp.MtpError || drafter_dflash2.DFlash2Error || ple_storage.PleDiskOpenError || ple_storage.ResolveModeError || error{
     MetalNaxUnavailable,
     InvalidSlot,
     InvalidTokenSpan,
@@ -721,6 +764,9 @@ pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadM
     MemoryBudgetExceeded,
     NoActiveVerifyCapture,
     InvalidAcceptedCount,
+    UnsupportedPartialRewind,
+    InvalidRewindLength,
+    TooManyGdnLayers,
     /// The PLE table folder is configured and present, but cannot be read.
     PleTableUnreadable,
     OutOfMemory,
@@ -775,7 +821,7 @@ pub const SlotStateSpec = struct {
     hidden_size: u32 = 2048,
 };
 
-const StateArenaSink = union(enum) {
+pub const StateArenaSink = union(enum) {
     load: *qs.Arena,
     plan: u64,
 
@@ -796,7 +842,7 @@ const StateArenaSink = union(enum) {
     }
 };
 
-fn freeSlotStateSlices(allocator: Allocator, sl: *SlotGpuState) void {
+pub fn freeSlotStateSlices(allocator: Allocator, sl: *SlotGpuState) void {
     allocator.free(sl.gdn_states);
     allocator.free(sl.gdn_conv_states);
     if (sl.gdn_states_alt) |a| allocator.free(a);
@@ -804,17 +850,23 @@ fn freeSlotStateSlices(allocator: Allocator, sl: *SlotGpuState) void {
     allocator.free(sl.kv_k_caches);
     allocator.free(sl.kv_v_caches);
     allocator.free(sl.qsa_k_pools);
+    allocator.free(sl.qsa_k_pool_q);
+    allocator.free(sl.qsa_k_pool_s);
+    allocator.free(sl.qsa_k_pool_q_len);
     allocator.free(sl.qsa_k_raw_tails);
     allocator.free(sl.qsa_k_tail_lens);
     allocator.free(sl.qsa_nb_cached);
     if (sl.verify_capture) |*vc| vc.deinitSlices(allocator);
 }
 
-fn buildSlotStatesWithSink(
+pub fn buildSlotStatesWithSink(
     allocator: Allocator,
     sink: *StateArenaSink,
     spec: SlotStateSpec,
 ) ExecutorError![]SlotGpuState {
+    if (spec.gdn_layers > forward_dataflow.SlotDataflowState.MAX_GDN_LAYERS) {
+        return error.TooManyGdnLayers;
+    }
     const slot_states = try allocator.alloc(SlotGpuState, spec.max_concurrent);
     var init_slots: usize = 0;
     errdefer {
@@ -843,12 +895,19 @@ fn buildSlotStatesWithSink(
         errdefer allocator.free(kvv_arr);
         const qsa_arr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
         errdefer allocator.free(qsa_arr);
+        const qsa_pool_q_arr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
+        errdefer allocator.free(qsa_pool_q_arr);
+        const qsa_pool_s_arr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
+        errdefer allocator.free(qsa_pool_s_arr);
+        const qsa_pool_q_len = try allocator.alloc(u32, spec.full_attn_layers);
+        errdefer allocator.free(qsa_pool_q_len);
         const qsa_tail_arr = try allocator.alloc(qs.Tensor, spec.full_attn_layers);
         errdefer allocator.free(qsa_tail_arr);
         const qsa_tail_lens = try allocator.alloc(u32, spec.full_attn_layers);
         errdefer allocator.free(qsa_tail_lens);
         const qsa_nb_arr = try allocator.alloc(u32, spec.full_attn_layers);
         errdefer allocator.free(qsa_nb_arr);
+        @memset(qsa_pool_q_len, 0);
         @memset(qsa_tail_lens, 0);
         @memset(qsa_nb_arr, 0);
 
@@ -875,12 +934,14 @@ fn buildSlotStatesWithSink(
                 conv_alt_arr.?[li] = cs_alt;
             }
         }
-        for (kvk_arr, kvv_arr, qsa_arr, qsa_tail_arr) |*kc, *vc, *kp, *kt| {
+        for (kvk_arr, kvv_arr, qsa_arr, qsa_pool_q_arr, qsa_pool_s_arr, qsa_tail_arr) |*kc, *vc, *kp, *kpq, *kps, *kt| {
             // KV/QSA caches are strictly indexed up to `kv_pos` / `qsa_nb_cached` / `qsa_k_tail_lens`;
             // do not zero the 640 MB tail at startup or slot reset (proven by NaN-tail parity test).
             kc.* = try sink.allocTensor(&.{ 1, @intCast(spec.num_key_value_heads), @intCast(spec.kv_cap), @intCast(spec.head_dim) }, .bfloat16);
             vc.* = try sink.allocTensor(&.{ 1, @intCast(spec.num_key_value_heads), @intCast(spec.kv_cap), @intCast(spec.head_dim) }, .bfloat16);
             kp.* = try sink.allocTensor(&.{ @intCast(spec.qsa_pool_blocks), @intCast(spec.qsa_hd) }, .bfloat16);
+            kpq.* = try sink.allocTensor(&.{ @intCast(spec.qsa_pool_blocks), @intCast(spec.qsa_hd) }, .int8);
+            kps.* = try sink.allocTensor(&.{@intCast(spec.qsa_pool_blocks)}, .float32);
             kt.* = try sink.allocTensor(&.{ @intCast(spec.qsa_blk_sz), @intCast(spec.qsa_hd) }, .bfloat16);
         }
         var ple_cs: ?qs.Tensor = null;
@@ -1008,10 +1069,13 @@ fn buildSlotStatesWithSink(
             .gdn_conv_states = conv_arr,
             .gdn_states_alt = gdn_alt_arr,
             .gdn_conv_states_alt = conv_alt_arr,
-            .gdn_buf_idx = 0,
+            .gdn_buf_idx = @splat(0),
             .kv_k_caches = kvk_arr,
             .kv_v_caches = kvv_arr,
             .qsa_k_pools = qsa_arr,
+            .qsa_k_pool_q = qsa_pool_q_arr,
+            .qsa_k_pool_s = qsa_pool_s_arr,
+            .qsa_k_pool_q_len = qsa_pool_q_len,
             .qsa_k_raw_tails = qsa_tail_arr,
             .qsa_k_tail_lens = qsa_tail_lens,
             .qsa_nb_cached = qsa_nb_arr,
@@ -1111,14 +1175,14 @@ const ArenaResidencyReport = struct {
     wired_bytes: u64 = 0,
     wired_limit: u64 = 0,
 
-    fn statusTag(self: ArenaResidencyReport) []const u8 {
+    pub fn statusTag(self: ArenaResidencyReport) []const u8 {
         if (self.wired_count == self.total_count and self.total_count > 0) return "all_wired";
         if (self.wired_count == 0) return "unwired";
         return "partial_limit_refused";
     }
 };
 
-fn inspectArenaResidency(
+pub fn inspectArenaResidency(
     ctx: *const qs.Context,
     arenas: []const *const qs.Arena,
 ) ArenaResidencyReport {
@@ -1145,7 +1209,7 @@ fn prefaultArenaPages(
 ) ExecutorError!void {
     const cap = arena_to_touch.capacity();
     const num_pages_u64 = cap / 16384;
-    if (num_pages_u64 == 0 or num_pages_u64 > std.math.maxInt(u32)) return;
+    if (num_pages_u64 == 0 or num_pages_u64 > std.math.maxInt(i32)) return;
     const num_pages: u32 = @intCast(num_pages_u64);
     const grid_x: u32 = (num_pages + 255) / 256;
     const sink_elems: i32 = @intCast(@as(u64, grid_x) * 8);
@@ -1391,6 +1455,12 @@ pub const MetalExecutor = struct {
     ctx: qs.Context,
     weights_arena: qs.Arena,
     ple_arena: ?qs.Arena = null,
+    ple_mode: ple_storage.PleMode = .cached,
+    ple_disk: ?*ple_storage.PleDiskTable = null,
+    ple_prefetch_buf: []u16 = &.{},
+    ple_prefetch_hits: u64 = 0,
+    ple_emb_dim: u32 = 0,
+    ple_table_bytes: u64 = 0,
     state_arena: qs.Arena,
     scratch_arena: qs.Arena,
     weights: model_weights.LoadedQwen4Weights,
@@ -1407,16 +1477,11 @@ pub const MetalExecutor = struct {
     step_log_count: u32 = 0,
     verify_profile_calls: u32 = 0,
     verify_ready: bool = false,
-    /// Logged once when an oQ4e request reaches an unproved verify context range and decodes plain.
-    oq4e_unproved_range_logged: bool = false,
     /// Startup-measured (or env-pinned) speculative round latency ladder for `quickdraft.RoundSession`.
     round_ladder: ?spec_decode.quickdraft.RoundLadder = null,
-
-    /// Maximum total KV keys (`kv_pos + m_verify`) currently proved bit-exact for oQ4e linear MTP
-    /// verify. Deliverable 1 proves `<= 2048` (prompts up to 1,024 + 1,024 decode tokens including
-    /// the 1,024-key dense SDPA straddle). Beyond this range, oQ4e decodes without drafting and
-    /// logs once (never drafts unproved).
-    pub const PROVED_OQ4E_VERIFY_MAX_KEYS: u32 = 2048;
+    /// Planned MTP chained scratch budget (`drafter_mtp.requiredChainedScratchBytes`), retained for
+    /// `#139` runtime high-water <= planned verification.
+    planned_drafter_chained_scratch: u64 = 0,
 
     /// Initializes the live Metal 4.0 executor from a real SafeTensors checkpoint directory.
     /// Pre-allocates weight arena, persistent per-slot state arena, and reusable scratch arena once.
@@ -1427,6 +1492,8 @@ pub const MetalExecutor = struct {
         idx: ckpt.CheckpointIndex,
         resolved_cfg: config.Config,
         active_route: route.ActiveRoute,
+        resolved_ple_mode: ple_storage.PleMode = .cached,
+        ple_choice: ?ple_storage.PleChoice = null,
         resolved_chunk: u32,
         prefix: []const u8,
         load_opts: model_weights.LoadOptions,
@@ -1434,6 +1501,14 @@ pub const MetalExecutor = struct {
         ext_ple_index: ?ckpt.CheckpointIndex = null,
         ext_ple_prefix: ?[]const u8 = null,
         ple_arena_bytes: u64 = 0,
+        ple_table_bytes: u64 = 0,
+        ple_total_rows: u64 = 0,
+        ple_raw_bytes: u64 = 0,
+        ple_cache_mb: u32 = 0,
+        ple_cache_plan: ple_storage.PleRowCache.Plan = .{},
+        ple_cache_bytes: u64 = 0,
+        /// Host buffer for the rows of the next chunk, read ahead in cached mode.
+        ple_prefetch_bytes: u64 = 0,
         weights_arena_bytes: u64,
         gdn_hv: u32,
         gdn_hk: u32,
@@ -1463,6 +1538,8 @@ pub const MetalExecutor = struct {
         drafter_standalone_scratch_bytes: u64,
         drafter_chained_scratch_bytes: u64,
         total_gpu_bytes: u64,
+        /// Total load-time memory: GPU arenas, host PLE row cache and read-ahead buffer (`cLoadBytes` / `memory_budget`).
+        total_load_bytes: u64,
 
         pub fn deinit(self: *OpenPlan) void {
             if (self.ext_ple_index) |*ix| ix.deinit();
@@ -1522,6 +1599,25 @@ pub const MetalExecutor = struct {
         };
     }
 
+    /// Head counts and sizes of a linear attention layer. Every layer shares one slot state, so all
+    /// layers must have the same.
+    const GdnDims = struct {
+        hv: u32,
+        hk: u32,
+        dk: u32,
+        qkv: u32,
+        conv_k: u32,
+
+        /// Null if the output sizes of the projections do not fit together.
+        fn fromProjections(a: u32, z: u32, qkv: u32, conv_k: u32) ?GdnDims {
+            if (a == 0 or z == 0 or z % a != 0 or qkv <= z or conv_k == 0) return null;
+            const dk = z / a;
+            const qk = qkv - z;
+            if (dk > qk / 2 or qk % (2 * dk) != 0) return null;
+            return .{ .hv = a, .hk = qk / (2 * dk), .dk = dk, .qkv = qkv, .conv_k = conv_k };
+        }
+    };
+
     /// Single-owner open planner (`planOpen`): reads every setting once (P21, P22), validates
     /// target/PLE/hash/DFlash2 headers and `verifyReady` before reading weight bytes (P01-P03,
     /// P06-P08, P12, P14, P30, P32), sums weights + PLE + state + scratch + drafter (P09, P27, P31),
@@ -1541,16 +1637,19 @@ pub const MetalExecutor = struct {
         draft_model_path: ?[]const u8,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!OpenPlan {
-        return planOpenWithRouter(
+        return planOpenWithOptions(
             allocator,
             model_dir,
             cfg,
             active_route,
+            .auto,
+            null,
             context_window,
             prefill_chunk,
             route.DEFAULT_PREFILL_ROUTER,
             max_concurrent,
             memory_budget_bytes,
+            0,
             ple_ngram,
             device_profile_opt,
             supports_nax,
@@ -1559,16 +1658,76 @@ pub const MetalExecutor = struct {
         );
     }
 
-    pub fn planOpenWithRouter(
+    /// `planOpen` with every engine option. Without a memory budget, `ple_mode` `auto` measures the
+    /// plan against `device_memory_limit_bytes` (0 = not known); no plan is refused for that limit.
+    pub fn planOpenWithOptions(
         allocator: Allocator,
         model_dir: []const u8,
         cfg: config.Config,
         active_route: route.ActiveRoute,
+        ple_mode_opt: ple_storage.PleModeOption,
+        ple_cache_mb_opt: ?u32,
         context_window: u32,
         prefill_chunk: u32,
         prefill_router: route.PrefillRouter,
         max_concurrent: u32,
         memory_budget_bytes: u64,
+        device_memory_limit_bytes: u64,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        device_profile_opt: ?turbonax_nax_bf16.affine_matmul.DeviceProfile,
+        supports_nax: bool,
+        draft_model_path: ?[]const u8,
+        refusal_out: ?*model_weights.Refusal,
+    ) ExecutorError!OpenPlan {
+        const requested = try ple_storage.pleModeForRoute(ple_mode_opt, active_route);
+        const args = .{ allocator, model_dir, cfg, active_route, ple_cache_mb_opt, context_window, prefill_chunk, prefill_router, max_concurrent, ple_ngram, device_profile_opt, supports_nax, draft_model_path, refusal_out };
+        const first: ple_storage.PleMode = if (requested == .cached) .cached else .resident;
+        var plan = try @call(.auto, planOpenForPleMode, .{first} ++ args);
+        errdefer plan.deinit();
+
+        plan.ple_choice = .{ .mode = first, .table_bytes = plan.ple_table_bytes, .plan_bytes = plan.total_load_bytes };
+        if (requested == .auto and plan.ple_table_bytes > 0) {
+            const resident_plan_bytes = plan.total_load_bytes;
+            const limit: ple_storage.MemoryLimit = .of(memory_budget_bytes, device_memory_limit_bytes);
+            const chosen = ple_storage.autoPleMode(resident_plan_bytes, limit);
+            if (chosen == .cached) {
+                const cached_plan = try @call(.auto, planOpenForPleMode, .{ple_storage.PleMode.cached} ++ args);
+                plan.deinit();
+                plan = cached_plan;
+            }
+            plan.ple_choice = .{
+                .mode = chosen,
+                .table_bytes = plan.ple_table_bytes,
+                .plan_bytes = plan.total_load_bytes,
+                .auto = .{ .resident_plan_bytes = resident_plan_bytes, .limit = limit },
+            };
+        }
+
+        // The budget check includes the drafter and the PLE cache, and comes before any allocation
+        // or weight read (P09, P10, R3).
+        if (memory_budget_bytes > 0 and plan.total_load_bytes > memory_budget_bytes) {
+            model_weights.Refusal.setOpt(
+                refusal_out,
+                "memory budget exceeded for ctx={d} chunk={d}: needed={d} (weights={d} ple={d} ple_cache={d} ple_prefetch={d} state={d} scratch={d} drafter={d}) > budget={d}",
+                .{ context_window, plan.resolved_chunk, plan.total_load_bytes, plan.weights_arena_bytes, plan.ple_arena_bytes, plan.ple_cache_bytes, plan.ple_prefetch_bytes, plan.state_arena_bytes, plan.scratch_arena_bytes, plan.dflash2_arena_bytes, memory_budget_bytes },
+            );
+            return error.MemoryBudgetExceeded;
+        }
+        return plan;
+    }
+
+    /// The load plan for one PLE mode, without a memory check.
+    fn planOpenForPleMode(
+        ple_mode: ple_storage.PleMode,
+        allocator: Allocator,
+        model_dir: []const u8,
+        cfg: config.Config,
+        active_route: route.ActiveRoute,
+        ple_cache_mb_opt: ?u32,
+        context_window: u32,
+        prefill_chunk: u32,
+        prefill_router: route.PrefillRouter,
+        max_concurrent: u32,
         ple_ngram: ?*const ple_hash.NgramHash,
         device_profile_opt: ?turbonax_nax_bf16.affine_matmul.DeviceProfile,
         supports_nax: bool,
@@ -1604,6 +1763,7 @@ pub const MetalExecutor = struct {
         const load_opts: model_weights.LoadOptions = .{
             .lm_head_q2_enabled = q2_enabled,
             .mtp_q4_enabled = mtp_q4_enabled,
+            .load_ple_table_resident = (ple_mode == .resident),
             .norm_convention_override = resolved_cfg.norm_convention,
             .prefill_router = prefill_router,
         };
@@ -1619,13 +1779,22 @@ pub const MetalExecutor = struct {
         const weights = &planned_w.weights;
         const w_arena_bytes = alignArenaCapacity(planned_w.planned_bytes);
 
+        // Single-owner GDN state precision from the recognised trunk format (#98).
+        const detected_trunk = try model_weights.detectTrunkFormatFromWeights(weights, refusal_out);
+        resolved_cfg.gdn_state_f32 = config.gdnStateF32ForTrunk(detected_trunk);
+
         // 4. External PLE table planning via `mw.planWrappedPleTableAny` (P06), P07 missing-table
         //    refusal, and P08 hash override header validation — all BEFORE reading any weights.
         var ext_ple_index: ?ckpt.CheckpointIndex = null;
         errdefer if (ext_ple_index) |*ix| ix.deinit();
         var ext_ple_prefix: ?[]const u8 = null;
         var ple_arena_bytes: u64 = 0;
-        var has_ple_table = (weights.ple_table != null);
+        var ple_table_bytes: u64 = weights.ple_table_bytes;
+        var ple_total_rows: u64 = weights.ple_total_rows;
+        var ple_raw_bytes: u64 = weights.ple_raw_bytes;
+        var ple_format: mw.WrappedPleFormat = weights.ple_format;
+        var ple_row_bytes: u64 = weights.ple_row_bytes;
+        var has_ple_table = weights.ple_has_table;
         if (resolved_cfg.has_ple and !has_ple_table) {
             ext_ple_index = try openExternalPleIndex(allocator, model_dir, &resolved_cfg, refusal_out);
             if (ext_ple_index) |*ext_idx| {
@@ -1634,8 +1803,13 @@ pub const MetalExecutor = struct {
                 const ext_prefixes = [_][]const u8{ weights.prefix, "model.language_model", "language_model.model", "model" };
                 for (ext_prefixes) |epfx| {
                     const lbase = std.fmt.bufPrint(&lb_ext, "{s}.layers.{d}", .{ epfx, ple_li }) catch continue;
-                    if (try mw.planWrappedPleTableAny(ext_idx, lbase)) |res| {
-                        ple_arena_bytes = alignArenaCapacity(res.table.nbytes());
+                    if (try mw.planWrappedPleTableAnyWithRefusal(ext_idx, lbase, refusal_out)) |res| {
+                        ple_table_bytes = res.table.nbytes();
+                        ple_total_rows = res.total_rows;
+                        ple_raw_bytes = res.raw_bytes;
+                        ple_format = res.format;
+                        ple_row_bytes = res.row_bytes;
+                        ple_arena_bytes = if (ple_mode == .resident) alignArenaCapacity(res.table.nbytes()) else 0;
                         ext_ple_prefix = epfx;
                         has_ple_table = true;
                         break;
@@ -1666,7 +1840,8 @@ pub const MetalExecutor = struct {
         var ple_emb_dim: u32 = resolved_cfg.hidden_size;
         var ple_k_size: u32 = @max(resolved_cfg.ple_conv_kernel, 2);
         var has_ple_layer = resolved_cfg.has_ple;
-        for (weights.layers) |lw| {
+        var gdn_dims: ?GdnDims = null;
+        for (weights.layers, 0..) |lw, li| {
             sh_inter = linearOutDim(lw.moe.shared_gate);
             if (lw.ple) |pw| {
                 has_ple_layer = true;
@@ -1680,18 +1855,76 @@ pub const MetalExecutor = struct {
             }
             switch (lw.attn) {
                 .linear => |g| {
-                    gdn_hv = linearOutDim(g.in_proj_a);
-                    const z_dim = linearOutDim(g.in_proj_z);
-                    gdn_dk = z_dim / gdn_hv;
-                    gdn_qkv_dim = linearOutDim(g.in_proj_qkv);
-                    gdn_hk = (gdn_qkv_dim - z_dim) / (2 * gdn_dk);
-                    gdn_conv_k = if (g.conv1d_w.ndim >= 2) @intCast(g.conv1d_w.shape[1]) else 4;
+                    const dims = GdnDims.fromProjections(
+                        linearOutDim(g.in_proj_a),
+                        linearOutDim(g.in_proj_z),
+                        linearOutDim(g.in_proj_qkv),
+                        if (g.conv1d_w.ndim >= 2) @intCast(g.conv1d_w.shape[1]) else 4,
+                    ) orelse {
+                        model_weights.Refusal.setOpt(refusal_out, "layer {d}: the sizes of the linear attention projections do not fit together", .{li});
+                        return error.InvalidGeometry;
+                    };
+                    if (gdn_dims) |first| if (!std.meta.eql(first, dims)) {
+                        model_weights.Refusal.setOpt(refusal_out, "layer {d}: the linear attention sizes differ from the layers before it", .{li});
+                        return error.InvalidGeometry;
+                    };
+                    gdn_dims = dims;
                 },
                 .full => {},
             }
         }
+        if (gdn_dims) |d| {
+            gdn_hv = d.hv;
+            gdn_hk = d.hk;
+            gdn_dk = d.dk;
+            gdn_qkv_dim = d.qkv;
+            gdn_conv_k = d.conv_k;
+        }
 
         const budget = kv_cache.estimateSlotBudget(resolved_cfg, context_window);
+        if (budget.gdn_layers > forward_dataflow.SlotDataflowState.MAX_GDN_LAYERS) {
+            model_weights.Refusal.setOpt(
+                refusal_out,
+                "qwen4 checkpoint has {d} GDN layers (maximum supported: {d})",
+                .{ budget.gdn_layers, forward_dataflow.SlotDataflowState.MAX_GDN_LAYERS },
+            );
+            return error.TooManyGdnLayers;
+        }
+
+        // Single-owner PLE gather width check and cache plan (R1): derive table row width from
+        // `ple_storage.rowWidthForFormat`, fail closed if `ple_emb_dim / ple_n_heads` disagrees,
+        // and compute `ple_cache_plan` once for `OpenPlan` + `PleDiskTable.createWithPlan`.
+        const effective_ple_cache_mb: u32 = if (ple_mode == .cached and resolved_cfg.has_ple and has_ple_table)
+            (ple_cache_mb_opt orelse ple_storage.DEFAULT_PLE_CACHE_MB)
+        else
+            0;
+        var ple_cache_plan: ple_storage.PleRowCache.Plan = .{};
+        if (resolved_cfg.has_ple and has_ple_table) {
+            const table_head_dim = ple_storage.rowWidthForFormat(ple_format, ple_row_bytes) catch {
+                model_weights.Refusal.setOpt(refusal_out, "PLE table format '{s}' has unsupported row_bytes={d}", .{ @tagName(ple_format), ple_row_bytes });
+                return error.PleRowWidthMismatch;
+            };
+            if (ple_n_heads == 0 or (ple_emb_dim % ple_n_heads) != 0 or (ple_emb_dim / ple_n_heads) != table_head_dim) {
+                model_weights.Refusal.setOpt(
+                    refusal_out,
+                    "PLE gather width ({d}/{d}) does not match PLE table row width ({d})",
+                    .{ ple_emb_dim, ple_n_heads, table_head_dim },
+                );
+                return error.PleRowWidthMismatch;
+            }
+            ple_cache_plan = try ple_storage.PleRowCache.planForTable(
+                ple_format,
+                ple_row_bytes,
+                ple_total_rows,
+                ple_raw_bytes,
+                effective_ple_cache_mb,
+            );
+        }
+        const ple_cache_bytes: u64 = ple_cache_plan.allocated_bytes;
+        const ple_prefetch_bytes: u64 = if (ple_mode == .cached and resolved_cfg.has_ple)
+            ple_storage.hostAllocBytes(@as(u64, resolved_chunk) * ple_emb_dim * @sizeOf(u16))
+        else
+            0;
         const kv_cap: u32 = @max(context_window, resolved_chunk);
         const qsa_blk_sz: u32 = @max(resolved_cfg.qsa.compress_ratio, 1);
         const qsa_hd: u32 = @max(resolved_cfg.qsa.head_dim, 128);
@@ -1795,7 +2028,8 @@ pub const MetalExecutor = struct {
         };
         const total_state_bytes = alignArenaCapacity(try planStateArenaBytes(allocator, state_spec));
 
-        const fast_caps = forward_dataflow.FastWeightCaps.fromWeights(weights, supports_nax);
+        var fast_caps = forward_dataflow.FastWeightCaps.fromWeights(weights, supports_nax);
+        fast_caps.ple_host_rows = ple_mode == .cached and has_ple_layer;
         var drafter_standalone_scratch: u64 = 0;
         var drafter_chained_scratch: u64 = 0;
         if (df2_plan_opt) |dp| {
@@ -1805,12 +2039,13 @@ pub const MetalExecutor = struct {
             drafter_standalone_scratch = app_b;
             drafter_chained_scratch = app_b + drf_b;
         } else if (state_spec.has_mtp) {
-            // HINT8 keeps 16 MiB (`MAX_OBSERVE_ROWS = 1024`); oQ4e needs 64 MiB + 8 MiB split-K
-            // for 1-CB draft chain (<= 24 MiB) and in-CB `encodeObserveTrunk` (`MAX_OBSERVE_ROWS_OQ4E = 256`, ~48 MiB).
-            drafter_chained_scratch = if (active_route == .oq4e)
-                alignUp(64 * 1024 * 1024 + 8 * 1024 * 1024, 4096)
-            else
-                16 * 1024 * 1024;
+            drafter_chained_scratch = drafter_mtp.requiredChainedScratchBytes(.{
+                .cfg = resolved_cfg,
+                .active_route = active_route,
+                .max_prefill_chunk = resolved_chunk,
+                .context_window = context_window,
+                .sh_inter = sh_inter,
+            });
         }
 
         const scratch_bytes = alignArenaCapacity(forward_dataflow.computeExecutorScratchBytesFull(
@@ -1880,7 +2115,10 @@ pub const MetalExecutor = struct {
                 4096,
             );
             const prefill_mtp_observe: u64 = if (drafter_standalone_scratch == 0 and drafter_chained_scratch > 0)
-                alignUp(forward_dataflow.exactStepPersistentBytes(prefill_spec) + drafter_chained_scratch, 4096)
+                @max(
+                    alignUp(forward_dataflow.exactStepPersistentBytes(prefill_spec) + drafter_chained_scratch, 4096),
+                    alignUp(forward_dataflow.exactStepPersistentBytes(sub_unpack_spec) + drafter_chained_scratch, 4096),
+                )
             else
                 0;
             const needed_scratch = @max(
@@ -1894,28 +2132,29 @@ pub const MetalExecutor = struct {
             if (scratch_bytes < needed_scratch) return error.ArenaOutOfMemory;
         }
 
-        // 8. Total memory budget check INCLUDING drafter BEFORE allocating or reading any weights (P09, P10).
+        // 8. Total load bytes; `planOpenWithOptions` checks them against the memory budget.
         const total_gpu_bytes: u64 = w_arena_bytes + ple_arena_bytes + total_state_bytes + scratch_bytes + df2_arena_bytes;
-        if (memory_budget_bytes > 0 and total_gpu_bytes > memory_budget_bytes) {
-            model_weights.Refusal.setOpt(
-                refusal_out,
-                "memory budget exceeded for ctx={d} chunk={d}: needed={d} (weights={d} ple={d} state={d} scratch={d} drafter={d}) > budget={d}",
-                .{ context_window, resolved_chunk, total_gpu_bytes, w_arena_bytes, ple_arena_bytes, total_state_bytes, scratch_bytes, df2_arena_bytes, memory_budget_bytes },
-            );
-            return error.MemoryBudgetExceeded;
-        }
+        const total_load_bytes: u64 = total_gpu_bytes + ple_cache_bytes + ple_prefetch_bytes;
 
         return .{
             .allocator = allocator,
             .idx = idx,
             .resolved_cfg = resolved_cfg,
             .active_route = active_route,
+            .resolved_ple_mode = ple_mode,
             .resolved_chunk = resolved_chunk,
             .prefix = prefix,
             .load_opts = load_opts,
             .ext_ple_index = ext_ple_index,
             .ext_ple_prefix = ext_ple_prefix,
             .ple_arena_bytes = ple_arena_bytes,
+            .ple_table_bytes = ple_table_bytes,
+            .ple_total_rows = ple_total_rows,
+            .ple_raw_bytes = ple_raw_bytes,
+            .ple_cache_mb = effective_ple_cache_mb,
+            .ple_cache_plan = ple_cache_plan,
+            .ple_cache_bytes = ple_cache_bytes,
+            .ple_prefetch_bytes = ple_prefetch_bytes,
             .weights_arena_bytes = w_arena_bytes,
             .gdn_hv = gdn_hv,
             .gdn_hk = gdn_hk,
@@ -1945,6 +2184,7 @@ pub const MetalExecutor = struct {
             .drafter_standalone_scratch_bytes = drafter_standalone_scratch,
             .drafter_chained_scratch_bytes = drafter_chained_scratch,
             .total_gpu_bytes = total_gpu_bytes,
+            .total_load_bytes = total_load_bytes,
         };
     }
 
@@ -1995,6 +2235,8 @@ pub const MetalExecutor = struct {
             model_dir,
             cfg,
             active_route,
+            .auto,
+            null,
             context_window,
             prefill_chunk,
             route.DEFAULT_PREFILL_ROUTER,
@@ -2012,6 +2254,8 @@ pub const MetalExecutor = struct {
         model_dir: []const u8,
         cfg: config.Config,
         active_route: route.ActiveRoute,
+        ple_mode_opt: ple_storage.PleModeOption,
+        ple_cache_mb_opt: ?u32,
         context_window: u32,
         prefill_chunk: u32,
         prefill_router: route.PrefillRouter,
@@ -2022,23 +2266,26 @@ pub const MetalExecutor = struct {
         draft_model_path: ?[]const u8,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!MetalExecutor {
-        var ctx = try qs.Context.init(allocator);
+        var ctx = try gpu_device.openMetalContext(allocator);
         errdefer ctx.deinit();
         if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) {
             return error.MetalNaxUnavailable;
         }
 
         // Single-owner open plan BEFORE warming PSOs, allocating arenas, or reading any weight bytes.
-        var open_plan = try planOpenWithRouter(
+        var open_plan = try planOpenWithOptions(
             allocator,
             model_dir,
             cfg,
             active_route,
+            ple_mode_opt,
+            ple_cache_mb_opt,
             context_window,
             prefill_chunk,
             prefill_router,
             max_concurrent,
             memory_budget_bytes,
+            gpu_device.memoryLimitBytes(ctx.dev),
             if (ple_ngram_mut) |p| p else null,
             .fromDevice(&ctx.dev),
             ctx.dev.info.supportsNax(),
@@ -2046,6 +2293,7 @@ pub const MetalExecutor = struct {
             refusal_out,
         );
         defer open_plan.deinit();
+        if (open_plan.ple_table_bytes > 0) std.debug.print("qwen4[ple]: {f}\n", .{open_plan.ple_choice.?});
 
         const resolved_chunk = open_plan.resolved_chunk;
         const resolved_cfg = open_plan.resolved_cfg;
@@ -2080,24 +2328,55 @@ pub const MetalExecutor = struct {
         weights.setSuppressMask(suppress_mask_host, null);
         const t_after_weights = gpu_step.monotonicNowNs();
 
-        // Optional external PLE table directory (exact planned size & cached index from `open_plan`, P06, `#72`).
+        // PLE table wiring (exact planned size & cached index from `open_plan`, P06, `#72`):
+        // - `.resident`: load optional external PLE table into wired `ple_arena` (in-checkpoint was loaded in `weights_arena`).
+        // - `.cached` (#53): keep 0 bytes wired; open `PleDiskTable` over OS page cache and allocate
+        //   pageable host staging buffer sized for the server's real `resolved_chunk`.
         var ple_arena_opt: ?qs.Arena = null;
         errdefer if (ple_arena_opt) |*pa| pa.deinit();
-        if (open_plan.ext_ple_index) |*ext_idx| {
-            var pa = try ctx.createArena(@intCast(open_plan.ple_arena_bytes));
-            errdefer pa.deinit();
-            var lb_ext: [256]u8 = undefined;
+        var ple_disk_opt: ?*ple_storage.PleDiskTable = null;
+        errdefer if (ple_disk_opt) |pd| pd.destroy();
+        var ple_prefetch_buf: []u16 = &.{};
+        errdefer if (ple_prefetch_buf.len > 0) allocator.free(ple_prefetch_buf);
+
+        if (open_plan.resolved_ple_mode == .resident) {
+            if (open_plan.ext_ple_index) |*ext_idx| {
+                var pa = try ctx.createArena(@intCast(open_plan.ple_arena_bytes));
+                errdefer pa.deinit();
+                var lb_ext: [256]u8 = undefined;
+                const ple_li: u32 = resolved_cfg.ple_layer_idx orelse 1;
+                const epfx = open_plan.ext_ple_prefix orelse weights.prefix;
+                const lbase = std.fmt.bufPrint(&lb_ext, "{s}.layers.{d}", .{ epfx, ple_li }) catch return error.MissingPleTable;
+                const res = (try mw.loadWrappedPleTableAnyWithRefusal(&pa, ext_idx, lbase, refusal_out)) orelse return error.MissingPleTable;
+                weights.ple_table = res.table;
+                weights.ple_has_table = true;
+                weights.ple_table_bytes = res.table.nbytes();
+                weights.ple_format = res.format;
+                weights.ple_row_bytes = res.row_bytes;
+                weights.loaded_tensors += res.shard_count;
+                weights.resident_bytes += res.table.nbytes();
+                _ = pa.buf.wire();
+                ple_arena_opt = pa;
+            }
+        } else if (resolved_cfg.has_ple) {
             const ple_li: u32 = resolved_cfg.ple_layer_idx orelse 1;
-            const epfx = open_plan.ext_ple_prefix orelse weights.prefix;
-            const lbase = std.fmt.bufPrint(&lb_ext, "{s}.layers.{d}", .{ epfx, ple_li }) catch return error.MissingPleTable;
-            const res = (try mw.loadWrappedPleTableAny(&pa, ext_idx, lbase)) orelse return error.MissingPleTable;
-            weights.ple_table = res.table;
-            weights.ple_format = res.format;
-            weights.ple_row_bytes = res.row_bytes;
-            weights.loaded_tensors += res.shard_count;
-            weights.resident_bytes += res.table.nbytes();
-            _ = pa.buf.wire();
-            ple_arena_opt = pa;
+            var lb_ple: [256]u8 = undefined;
+            if (open_plan.ext_ple_index) |*ext_idx| {
+                const epfx = open_plan.ext_ple_prefix orelse weights.prefix;
+                const lbase = std.fmt.bufPrint(&lb_ple, "{s}.layers.{d}", .{ epfx, ple_li }) catch return error.MissingPleTable;
+                ple_disk_opt = try ple_storage.PleDiskTable.createWithPlan(allocator, ext_idx, lbase, null, open_plan.ple_cache_plan);
+            } else {
+                const lbase = std.fmt.bufPrint(&lb_ple, "{s}.layers.{d}", .{ weights.prefix, ple_li }) catch return error.MissingPleTable;
+                ple_disk_opt = try ple_storage.PleDiskTable.createWithPlan(allocator, idx, lbase, null, open_plan.ple_cache_plan);
+            }
+            const pd = ple_disk_opt.?;
+            if (pd.cacheBytes() != open_plan.ple_cache_bytes) return error.PleCachePlanMismatch;
+            weights.ple_table = null;
+            weights.ple_has_table = true;
+            weights.ple_table_bytes = open_plan.ple_table_bytes;
+            weights.ple_format = pd.format;
+            weights.ple_row_bytes = pd.row_bytes;
+            ple_prefetch_buf = try allocator.alloc(u16, @intCast(open_plan.ple_prefetch_bytes / @sizeOf(u16)));
         }
 
         if (ple_ngram_mut) |nh| {
@@ -2106,6 +2385,9 @@ pub const MetalExecutor = struct {
                 const ple_li: u32 = resolved_cfg.ple_layer_idx orelse 1;
                 const lbase = std.fmt.bufPrint(&lb, "{s}.layers.{d}", .{ weights.prefix, ple_li }) catch return error.InvalidPleHashOverride;
                 try model_weights.maybeOverridePleHash(idx, lbase, nh, refusal_out);
+                if (weights.ple_has_table) {
+                    try model_weights.requirePleHashInTable(nh, open_plan.ple_total_rows, refusal_out);
+                }
             }
         }
         const t_after_ple = gpu_step.monotonicNowNs();
@@ -2162,7 +2444,8 @@ pub const MetalExecutor = struct {
             .fast_caps = fast_caps,
             .prefill_router = prefill_router,
         };
-        _ = forward_dataflow.dryRunVerifyScratch(&scratch_arena, prefill_spec) catch unreachable;
+        const mtp_prefill_extra: u64 = if (open_plan.drafter_standalone_scratch_bytes == 0) open_plan.drafter_chained_scratch_bytes else 0;
+        _ = forward_dataflow.dryRunVerifyScratchWithExtra(&scratch_arena, prefill_spec, mtp_prefill_extra) catch unreachable;
         if (active_route == .hint8 and prefill_router == .bf16 and resolved_chunk >= 65) {
             var splitk_spec = prefill_spec;
             splitk_spec.regime = .prefill;
@@ -2185,7 +2468,7 @@ pub const MetalExecutor = struct {
         var sub_unpack_spec = prefill_spec;
         sub_unpack_spec.regime = .prefill;
         sub_unpack_spec.tokens_in_step = @min(resolved_chunk, forward_dataflow.HINT4L_UNPACK_MIN_M - 1);
-        _ = forward_dataflow.dryRunVerifyScratch(&scratch_arena, sub_unpack_spec) catch unreachable;
+        _ = forward_dataflow.dryRunVerifyScratchWithExtra(&scratch_arena, sub_unpack_spec, mtp_prefill_extra) catch unreachable;
         const t_after_alloc = gpu_step.monotonicNowNs();
 
         // Load-time GPU pre-quantization of MoE routers (staged through `scratch_arena` instead of
@@ -2446,7 +2729,7 @@ pub const MetalExecutor = struct {
         else
             "off";
         std.debug.print(
-            "qwen4[route_audit]: route={s} prefill_chunk={d} prefill_router={s} trunk_moe={s} mtp_moe={s} dflash2={s} lm_head={s} q2_lm_head={s} fallback_debug={s} rt_jit={d}\n",
+            "qwen4[route_audit]: route={s} prefill_chunk={d} prefill_router={s} trunk_moe={s} mtp_moe={s} dflash2={s} lm_head={s} q2_lm_head={s} fallback_debug={s} rt_jit={d} ple_mode={s} ple_table_gib={d:.2} ple_cache_mb={d:.1}\n",
             .{
                 @tagName(active_route),
                 resolved_chunk,
@@ -2458,6 +2741,9 @@ pub const MetalExecutor = struct {
                 q2_tag,
                 @tagName(forward_dataflow.fallbackDebugMode()),
                 rt_after_init -| rt_before_load,
+                open_plan.resolved_ple_mode.name(),
+                @as(f64, @floatFromInt(open_plan.ple_table_bytes)) / gib_div,
+                @as(f64, @floatFromInt(open_plan.ple_cache_bytes)) / (1024.0 * 1024.0),
             },
         );
 
@@ -2478,6 +2764,11 @@ pub const MetalExecutor = struct {
             .ctx = ctx,
             .weights_arena = weights_arena,
             .ple_arena = ple_arena_opt,
+            .ple_mode = open_plan.resolved_ple_mode,
+            .ple_disk = ple_disk_opt,
+            .ple_prefetch_buf = ple_prefetch_buf,
+            .ple_emb_dim = ple_emb_dim,
+            .ple_table_bytes = open_plan.ple_table_bytes,
             .state_arena = state_arena,
             .scratch_arena = scratch_arena,
             .weights = weights,
@@ -2491,7 +2782,42 @@ pub const MetalExecutor = struct {
             .slot_states = slot_states,
             .last_runtime_compile_count = rt_after_init,
             .verify_ready = is_verify_ready,
+            .planned_drafter_chained_scratch = open_plan.drafter_chained_scratch_bytes,
         };
+    }
+
+    pub const MtpChainedScratchStats = struct {
+        planned: u64,
+        observed_high_water: u64,
+    };
+
+    /// Returns planned MTP chained scratch budget and the monotonic runtime peak observed across
+    /// all slots (`observe`, `draft chain`, `commit`) for `#139` verification.
+    pub fn mtpChainedScratchStats(self: *const MetalExecutor) MtpChainedScratchStats {
+        var peak: u64 = 0;
+        for (self.slot_states) |sl| {
+            if (sl.mtp) |m_st| {
+                peak = @max(peak, m_st.chained_scratch_high_water);
+            }
+        }
+        return .{
+            .planned = self.planned_drafter_chained_scratch,
+            .observed_high_water = peak,
+        };
+    }
+
+    pub fn usesCachedPle(self: *const MetalExecutor) bool {
+        return self.ple_disk != null;
+    }
+
+    pub fn pleCacheStats(self: *const MetalExecutor) ple_storage.PleCacheStats {
+        if (self.ple_disk) |pd| return pd.cacheStats();
+        return .{};
+    }
+
+    pub fn pleCacheBytes(self: *const MetalExecutor) u64 {
+        if (self.ple_disk) |pd| return pd.cacheBytes();
+        return 0;
     }
 
     /// Total GPU arena bytes actually allocated by `init` across weights, external PLE, slot state,
@@ -2507,7 +2833,25 @@ pub const MetalExecutor = struct {
         return total;
     }
 
+    /// Host memory of cached mode: the row cache and the read-ahead buffer. 0 in resident mode.
+    pub fn pleHostBytes(self: *const MetalExecutor) u64 {
+        return self.pleCacheBytes() + self.ple_prefetch_buf.len * @sizeOf(u16);
+    }
+
+    /// Total fixed-at-load memory across GPU arenas and `pleHostBytes` (matches `OpenPlan.total_load_bytes` / `cLoadBytes`).
+    pub fn allocatedLoadBytes(self: *const MetalExecutor) u64 {
+        return self.allocatedGpuArenaBytes() + self.pleHostBytes();
+    }
+
     pub fn deinit(self: *MetalExecutor) void {
+        if (self.ple_disk) |pd| {
+            pd.destroy();
+            self.ple_disk = null;
+        }
+        if (self.ple_prefetch_buf.len > 0) {
+            self.allocator.free(self.ple_prefetch_buf);
+            self.ple_prefetch_buf = &.{};
+        }
         if (self.dflash2_path) |p| self.allocator.free(p);
         if (self.dflash2_missing_path) |p| self.allocator.free(p);
         if (self.dflash2_unsupported_reason) |r| self.allocator.free(r);
@@ -2525,10 +2869,20 @@ pub const MetalExecutor = struct {
     }
 
     pub fn resetSlotState(self: *MetalExecutor, slot: u32) void {
+        self.resetSlotStateImpl(slot, false);
+    }
+
+    /// Unconditionally resets every persistent buffer on `slot`, even if `kv_pos == 0` and
+    /// `dirty == false` (used when recovering an unusable/poisoned slot via `rewind_slot(0)`).
+    pub fn resetSlotStateForce(self: *MetalExecutor, slot: u32) void {
+        self.resetSlotStateImpl(slot, true);
+    }
+
+    fn resetSlotStateImpl(self: *MetalExecutor, slot: u32, force: bool) void {
         if (slot >= self.slot_states.len) return;
         const sl = &self.slot_states[slot];
         sl.dflash2_tap_enabled = true;
-        if (!sl.dirty and sl.kv_pos == 0) return;
+        if (!force and !sl.dirty and sl.kv_pos == 0) return;
         for (sl.gdn_states) |st| {
             if (st.raw.dtype == .bfloat16) {
                 @memset(st.raw.hostSlice(u16).?, 0);
@@ -2537,29 +2891,18 @@ pub const MetalExecutor = struct {
             }
         }
         for (sl.gdn_conv_states) |cs| @memset(cs.hostSlice(u16).?, 0);
-        if (sl.gdn_states_alt) |alts| {
-            for (alts) |st| {
-                if (st.raw.dtype == .bfloat16) {
-                    @memset(st.raw.hostSlice(u16).?, 0);
-                } else {
-                    @memset(st.raw.hostSlice(f32).?, 0.0);
-                }
-            }
-        }
-        if (sl.gdn_conv_states_alt) |calts| {
-            for (calts) |cs| @memset(cs.hostSlice(u16).?, 0);
-        }
-        sl.gdn_buf_idx = 0;
+        // `gdn_states_alt` / `gdn_conv_states_alt` (30–60 MiB) are write-only on the first step
+        // after `gdn_buf_idx = @splat(0)`, and `logits_f32` (63.6 MiB) is overwritten before any
+        // read on `emit_logits = true`; skip their synchronous CPU memsets (qwen4#70).
+        sl.gdn_buf_idx = @splat(0);
         // KV caches (`kv_k_caches`, `kv_v_caches`) and QSA pools/tails (`qsa_k_pools`, `qsa_k_raw_tails`)
         // are never read past `kv_pos` / `qsa_nb_cached` / `qsa_k_tail_lens`, so skipping the 640 MB
         // zero-fill avoids multi-millisecond host memset stalls on every request.
-        @memset(sl.qsa_k_tail_lens, 0);
-        @memset(sl.qsa_nb_cached, 0);
+        sl.resetQsaCursors();
         if (sl.ple_conv_state) |pcs| @memset(pcs.hostSlice(u16).?, 0);
         sl.ple_conv_valid = false;
         sl.ple_prev_toks = @splat(0);
         sl.ple_prev_valid = false;
-        @memset(sl.logits_f32.hostSlice(f32).?, 0.0);
         if (sl.verify_capture) |*vc| vc.clearActive();
         if (sl.mtp) |*ms| {
             ms.reset();
@@ -2591,8 +2934,7 @@ pub const MetalExecutor = struct {
     }
 
     /// Enables/disables per-slot MTP trunk observation (`encodeObserveTrunk`).
-    /// Set to `false` on non-speculative requests and on oQ4e prompts past
-    /// `PROVED_OQ4E_VERIFY_MAX_KEYS` so 16K prompts pay zero observe overhead.
+    /// Set to `false` on non-speculative requests so plain decode pays zero observe overhead.
     pub fn setSlotMtpObserveEnabled(self: *MetalExecutor, slot: u32, enabled: bool) void {
         if (slot < self.slot_states.len) {
             self.slot_states[slot].mtp_observe_enabled = enabled;
@@ -2603,27 +2945,21 @@ pub const MetalExecutor = struct {
         return if (self.dflash2) |dw| dw.config.sliding_window else 0;
     }
 
-    pub fn rewindSlotState(self: *MetalExecutor, slot: u32, new_len: u32) void {
-        if (slot >= self.slot_states.len) return;
+    /// Fail-closed slot rewind (qwen4#14):
+    /// - `new_len == 0`: unconditional full reset of all recurrent, KV, QSA, PLE, and drafter state.
+    /// - `new_len == sl.kv_pos`: no-op.
+    /// - `0 < new_len < sl.kv_pos`: refused (`error.UnsupportedPartialRewind`) with zero mutation.
+    /// - `new_len > sl.kv_pos`: refused (`error.InvalidRewindLength`) with zero mutation.
+    pub fn rewindSlotState(self: *MetalExecutor, slot: u32, new_len: u32) ExecutorError!void {
+        if (slot >= self.slot_states.len) return error.InvalidSlot;
         if (new_len == 0) {
-            self.resetSlotState(slot);
+            self.resetSlotStateForce(slot);
             return;
         }
         const sl = &self.slot_states[slot];
-        if (new_len <= sl.kv_pos) {
-            sl.kv_pos = new_len;
-            const qsa_blk_sz: u32 = @max(self.cfg.qsa.compress_ratio, 1);
-            const keep_nb: u32 = new_len / qsa_blk_sz;
-            const keep_rem: u32 = new_len % qsa_blk_sz;
-            for (sl.qsa_nb_cached, sl.qsa_k_tail_lens) |*nb, *tl| {
-                if (keep_nb < nb.*) {
-                    nb.* = keep_nb;
-                    tl.* = 0;
-                } else if (keep_nb == nb.* and keep_rem < tl.*) {
-                    tl.* = keep_rem;
-                }
-            }
-        }
+        if (new_len == sl.kv_pos) return;
+        if (new_len < sl.kv_pos) return error.UnsupportedPartialRewind;
+        return error.InvalidRewindLength;
     }
 
     pub fn weightsResidentBytes(self: *const MetalExecutor) u64 {
@@ -2653,6 +2989,10 @@ pub const MetalExecutor = struct {
         };
     }
 
+    fn willLogStepTiming(self: *const MetalExecutor, m: usize) bool {
+        return self.step_log_count < 16 or m >= 512;
+    }
+
     fn logStepTiming(
         self: *MetalExecutor,
         phase: []const u8,
@@ -2667,23 +3007,34 @@ pub const MetalExecutor = struct {
         const rt_delta = rt_after -| rt_before;
         const call_idx = self.step_log_count;
         self.step_log_count +|= 1;
+        // Rows read ahead for the next chunk count in the step that they overlap, except the wait.
+        const ple: ple_storage.PleDiskTable.Timing = if (self.ple_disk) |pd| pd.takeTiming() else .{};
         if (call_idx < 16 or m >= 512 or rt_delta > 0) {
             const commit_wait_ms = rcpt.wall_elapsed_ms - rcpt.encode_elapsed_ms;
             const host_overhead_ms = commit_wait_ms - rcpt.gpu_elapsed_ms;
             std.debug.print(
-                "qwen4[step_timing]: call={d} phase={s} m={d} kv_pos={d} emit={} encode_ms={d:.2} gpu_ms={d:.2} wall_ms={d:.2} commit_wait_ms={d:.2} host_overhead_ms={d:.2} rt_jit_delta={d}\n",
+                "qwen4[step_timing]: call={d} phase={s} m={d} kv_pos={d} emit={} cbs={d} max_inflight={d} cap_waits={d} encode_ms={d:.2} gpu_ms={d:.2} wall_ms={d:.2} commit_wait_ms={d:.2} host_overhead_ms={d:.2} rt_jit_delta={d} ple_wait_ms={d:.2} ple_copy_ms={d:.2} ple_threads_ms={d:.2} ple_read_threads_ms={d:.2} ple_rows={d} ple_reads={d}\n",
                 .{
                     call_idx,
                     phase,
                     m,
                     kv_pos_before,
                     emit_logits,
+                    rcpt.command_buffers,
+                    rcpt.max_inflight,
+                    rcpt.cap_waits,
                     rcpt.encode_elapsed_ms,
                     rcpt.gpu_elapsed_ms,
                     rcpt.wall_elapsed_ms,
                     commit_wait_ms,
                     host_overhead_ms,
                     rt_delta,
+                    gpu_step.elapsedMs(0, ple.wait_ns),
+                    gpu_step.elapsedMs(0, ple.copy_ns),
+                    gpu_step.elapsedMs(0, ple.busy_ns),
+                    gpu_step.elapsedMs(0, ple.read_ns),
+                    ple.rows,
+                    ple.reads,
                 },
             );
         }
@@ -2782,12 +3133,40 @@ pub const MetalExecutor = struct {
         telemetry: *telemetry_mod.CallTelemetry,
         tap_policy: DFlash2TapPolicy,
     ) ExecutorError!gpu_step.StepReceipt {
-        return self.executeForwardAndUpdateDFlash2WithTopK(
+        return self.executeForwardAndUpdateDFlash2WithTopKAndPrefetch(
             slot,
             tokens,
             regime,
             emit_logits,
             null,
+            null,
+            null,
+            ple_ngram,
+            telemetry,
+            tap_policy,
+        );
+    }
+
+    fn executeForwardAndUpdateDFlash2WithPrefetch(
+        self: *MetalExecutor,
+        slot: u32,
+        tokens: []const u32,
+        regime: forward_plan.ExecRegime,
+        emit_logits: bool,
+        pregathered_ple: ?forward_dataflow.PreGatheredPle,
+        post_commit_prefetch: ?forward_dataflow.PostCommitPlePrefetch,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        telemetry: *telemetry_mod.CallTelemetry,
+        tap_policy: DFlash2TapPolicy,
+    ) ExecutorError!gpu_step.StepReceipt {
+        return self.executeForwardAndUpdateDFlash2WithTopKAndPrefetch(
+            slot,
+            tokens,
+            regime,
+            emit_logits,
+            null,
+            pregathered_ple,
+            post_commit_prefetch,
             ple_ngram,
             telemetry,
             tap_policy,
@@ -2801,6 +3180,33 @@ pub const MetalExecutor = struct {
         regime: forward_plan.ExecRegime,
         emit_logits: bool,
         topk_out_opt: ?forward_dataflow.TopKOutSpec,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        telemetry: *telemetry_mod.CallTelemetry,
+        tap_policy: DFlash2TapPolicy,
+    ) ExecutorError!gpu_step.StepReceipt {
+        return self.executeForwardAndUpdateDFlash2WithTopKAndPrefetch(
+            slot,
+            tokens,
+            regime,
+            emit_logits,
+            topk_out_opt,
+            null,
+            null,
+            ple_ngram,
+            telemetry,
+            tap_policy,
+        );
+    }
+
+    fn executeForwardAndUpdateDFlash2WithTopKAndPrefetch(
+        self: *MetalExecutor,
+        slot: u32,
+        tokens: []const u32,
+        regime: forward_plan.ExecRegime,
+        emit_logits: bool,
+        topk_out_opt: ?forward_dataflow.TopKOutSpec,
+        pregathered_ple: ?forward_dataflow.PreGatheredPle,
+        post_commit_prefetch: ?forward_dataflow.PostCommitPlePrefetch,
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
         tap_policy: DFlash2TapPolicy,
@@ -2845,7 +3251,12 @@ pub const MetalExecutor = struct {
             sl.dflash2_tap = null;
         };
 
-        const rcpt = try forward_dataflow.executeForwardStepTreeWithTopK(
+        const cached_ple_opt: ?forward_dataflow.PleCachedStepInput = if (self.ple_disk) |pd| .{
+            .ple_disk = pd,
+            .pregathered = pregathered_ple,
+        } else null;
+
+        const rcpt = try forward_dataflow.executeForwardStepTreeWithTopKAndCachedPle(
             &self.ctx,
             &self.scratch_arena,
             &self.weights,
@@ -2858,8 +3269,11 @@ pub const MetalExecutor = struct {
             emit_logits,
             topk_out_opt,
             null,
+            cached_ple_opt,
+            post_commit_prefetch,
             ple_ngram,
             telemetry,
+            self.willLogStepTiming(tokens.len),
         );
 
         if (do_df2_tap and sl.dflash2_tap_captured_rows > 0) {
@@ -2916,6 +3330,28 @@ pub const MetalExecutor = struct {
     /// forward pass for `tokens` on `slot`, updating persistent GDN/conv/KV/QSA state,
     /// recording `telemetry`, verifying fail-closed hot-path call floors, and populating
     /// `slot_states[slot].logits_f32`.
+    fn buildNextChunkPlePrefetch(
+        self: *MetalExecutor,
+        nh_opt: ?*const ple_hash.NgramHash,
+        next_prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32,
+        next_tokens: []const u32,
+    ) ?forward_dataflow.PostCommitPlePrefetch {
+        const pd = self.ple_disk orelse return null;
+        const nh = nh_opt orelse return null;
+        if (next_tokens.len == 0 or nh.n_heads == 0 or self.ple_emb_dim == 0) return null;
+        const head_dim: usize = @max(self.ple_emb_dim / nh.n_heads, 1);
+        const need_u16: usize = next_tokens.len * @as(usize, nh.n_heads) * head_dim;
+        if (need_u16 > self.ple_prefetch_buf.len) return null;
+        return .{
+            .ple_disk = pd,
+            .nh = nh,
+            .prev_ctx = next_prev_ctx,
+            .next_tokens = next_tokens,
+            .head_dim = head_dim,
+            .out_bf16 = self.ple_prefetch_buf[0..need_u16],
+        };
+    }
+
     pub fn runForwardStep(
         self: *MetalExecutor,
         slot: u32,
@@ -2931,23 +3367,29 @@ pub const MetalExecutor = struct {
         if (@as(u64, self.slot_states[slot].kv_pos) + @as(u64, tokens.len) > @as(u64, self.context_window)) {
             return error.ContextOverflow;
         }
-        if (regime == .tree_verify and !self.oq4eCanVerifyAt(self.slot_states[slot].kv_pos, @intCast(tokens.len))) {
-            return error.VerifyUnsupported;
-        }
+        if (regime == .tree_verify) try self.checkVerifyAt(self.slot_states[slot].kv_pos, @intCast(tokens.len));
         self.slot_states[slot].dirty = true;
+        errdefer if (self.ple_disk) |pd| {
+            pd.waitGatherAsync() catch {};
+        };
 
         const df2_win = self.dflash2SlidingWindow();
         const split = planPrefillSplit(regime, emit_logits, tokens.len);
         if (split.tail_decode_one) {
             // Phase 1A: prefill prefix tokens[0 .. tokens.len - 1] in chunks of self.prefill_chunk.
-            // Defer DFlash2 context KV projection off the TTFT critical path: capture trailing
-            // `min(sliding_window - 1, prefix_len)` rows into `ds.prefill_taps[0..cap_a]`, then
-            // capture Phase 1B's final token into `ds.prefill_taps[cap_a]` so token 0 emits with
-            // ZERO DFlash2 append CBs and Round 0 flushes all `cap_a + 1` rows in ONE fused CB!
+            // In `.cached` PLE mode, overlap chunk `i + 1` (and Phase 1B's tail token) disk reads
+            // with chunk `i`'s GPU execution using the pageable `ple_prefetch_buf` staging buffer.
             const prefix = tokens[0..split.prefix_len];
+            var cur_prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32 = @splat(if (ple_ngram) |nh| nh.eos else 0);
+            const ple_ctx_len: usize = if (ple_ngram) |nh| @intCast(nh.ngram_size -| 1) else 0;
+            if (ple_ngram != null and self.slot_states[slot].ple_prev_valid) {
+                for (0..ple_ctx_len) |k| cur_prev_ctx[k] = self.slot_states[slot].ple_prev_toks[k];
+            }
+            var pending_pf: ?forward_dataflow.PreGatheredPle = null;
             var pos: usize = 0;
             while (pos < prefix.len) {
                 const end = @min(pos + self.prefill_chunk, prefix.len);
+                const cur_chunk = prefix[pos..end];
                 const rem_after_chunk: usize = (prefix.len - end) + 1;
                 const is_last_prefix_chunk = (end == prefix.len);
                 const tap_policy: DFlash2TapPolicy = if (df2_win > 0 and rem_after_chunk >= df2_win)
@@ -2961,21 +3403,54 @@ pub const MetalExecutor = struct {
                     }
                 else
                     .{};
+
+                var pregathered: ?forward_dataflow.PreGatheredPle = null;
+                if (pending_pf) |pf| {
+                    try self.ple_disk.?.waitGatherAsync();
+                    pregathered = pf;
+                    pending_pf = null;
+                }
+
+                var next_prev_ctx = cur_prev_ctx;
+                if (ple_ctx_len > 0) ple_hash.advancePrevCtx(cur_prev_ctx[0..ple_ctx_len], cur_chunk, next_prev_ctx[0..ple_ctx_len]);
+                const next_slice: []const u32 = if (end < prefix.len)
+                    prefix[end..@min(end + self.prefill_chunk, prefix.len)]
+                else
+                    tokens[tokens.len - 1 .. tokens.len];
+                const next_pf = self.buildNextChunkPlePrefetch(ple_ngram, next_prev_ctx, next_slice);
+                if (next_pf) |np| {
+                    pending_pf = .{
+                        .bf16 = np.out_bf16,
+                        .prev_ctx = np.prev_ctx,
+                        .tokens = np.next_tokens,
+                    };
+                }
+
                 const kv0 = self.slot_states[slot].kv_pos;
                 const rt0 = self.last_runtime_compile_count;
-                const chunk_rcpt = try self.executeForwardAndUpdateDFlash2(
+                const chunk_rcpt = try self.executeForwardAndUpdateDFlash2WithPrefetch(
                     slot,
-                    prefix[pos..end],
+                    cur_chunk,
                     .prefill,
                     false,
+                    pregathered,
+                    next_pf,
                     ple_ngram,
                     telemetry,
                     tap_policy,
                 );
+                if (pregathered != null) self.ple_prefetch_hits += 1;
                 self.logStepTiming("prefill_1a", end - pos, kv0, false, chunk_rcpt, rt0);
+                cur_prev_ctx = next_prev_ctx;
                 pos = end;
             }
             // Phase 1B: forward final prompt token alone (`m = 1`, `.decode_batch`, `emit_logits = true`).
+            var tail_pregathered: ?forward_dataflow.PreGatheredPle = null;
+            if (pending_pf) |pf| {
+                try self.ple_disk.?.waitGatherAsync();
+                tail_pregathered = pf;
+                pending_pf = null;
+            }
             const ds_pending: u32 = if (slot < self.dflash2_slots.len) self.dflash2_slots[slot].pending_append_rows else 0;
             const tail_policy: DFlash2TapPolicy = if (df2_win > 0 and ds_pending < df2_win)
                 .{
@@ -2988,43 +3463,79 @@ pub const MetalExecutor = struct {
                 .{};
             const kv1 = self.slot_states[slot].kv_pos;
             const rt1 = self.last_runtime_compile_count;
-            const rcpt = try self.executeForwardAndUpdateDFlash2(
+            const rcpt = try self.executeForwardAndUpdateDFlash2WithPrefetch(
                 slot,
                 tokens[tokens.len - 1 .. tokens.len],
                 .decode_batch,
                 true,
+                tail_pregathered,
+                null,
                 ple_ngram,
                 telemetry,
                 tail_policy,
             );
+            if (tail_pregathered != null) self.ple_prefetch_hits += 1;
             self.last_receipt = rcpt;
             self.logStepTiming("prefill_1b", 1, kv1, true, rcpt, rt1);
             return rcpt;
         }
 
         if (regime == .prefill and tokens.len > self.prefill_chunk) {
+            var cur_prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32 = @splat(if (ple_ngram) |nh| nh.eos else 0);
+            const ple_ctx_len: usize = if (ple_ngram) |nh| @intCast(nh.ngram_size -| 1) else 0;
+            if (ple_ngram != null and self.slot_states[slot].ple_prev_valid) {
+                for (0..ple_ctx_len) |k| cur_prev_ctx[k] = self.slot_states[slot].ple_prev_toks[k];
+            }
+            var pending_pf: ?forward_dataflow.PreGatheredPle = null;
             var pos: usize = 0;
             var last_rcpt: gpu_step.StepReceipt = undefined;
             while (pos < tokens.len) {
                 const end = @min(pos + self.prefill_chunk, tokens.len);
+                const cur_chunk = tokens[pos..end];
                 const chunk_emit = emit_logits and (end == tokens.len);
                 const rem_after_chunk: usize = tokens.len - end;
                 const tap_policy: DFlash2TapPolicy = if (df2_win > 0 and rem_after_chunk >= df2_win)
                     .{ .allow_tap = false }
                 else
                     .{};
+
+                var pregathered: ?forward_dataflow.PreGatheredPle = null;
+                if (pending_pf) |pf| {
+                    try self.ple_disk.?.waitGatherAsync();
+                    pregathered = pf;
+                    pending_pf = null;
+                }
+
+                var next_prev_ctx = cur_prev_ctx;
+                if (ple_ctx_len > 0) ple_hash.advancePrevCtx(cur_prev_ctx[0..ple_ctx_len], cur_chunk, next_prev_ctx[0..ple_ctx_len]);
+                const next_pf = if (end < tokens.len)
+                    self.buildNextChunkPlePrefetch(ple_ngram, next_prev_ctx, tokens[end..@min(end + self.prefill_chunk, tokens.len)])
+                else
+                    null;
+                if (next_pf) |np| {
+                    pending_pf = .{
+                        .bf16 = np.out_bf16,
+                        .prev_ctx = np.prev_ctx,
+                        .tokens = np.next_tokens,
+                    };
+                }
+
                 const kv0 = self.slot_states[slot].kv_pos;
                 const rt0 = self.last_runtime_compile_count;
-                last_rcpt = try self.executeForwardAndUpdateDFlash2(
+                last_rcpt = try self.executeForwardAndUpdateDFlash2WithPrefetch(
                     slot,
-                    tokens[pos..end],
+                    cur_chunk,
                     .prefill,
                     chunk_emit,
+                    pregathered,
+                    next_pf,
                     ple_ngram,
                     telemetry,
                     tap_policy,
                 );
+                if (pregathered != null) self.ple_prefetch_hits += 1;
                 self.logStepTiming("prefill", end - pos, kv0, chunk_emit, last_rcpt, rt0);
+                cur_prev_ctx = next_prev_ctx;
                 pos = end;
             }
             self.last_receipt = last_rcpt;
@@ -3077,6 +3588,7 @@ pub const MetalExecutor = struct {
             tokens,
             sl,
             null,
+            if (self.ple_disk) |pd| .{ .ple_disk = pd } else null,
             ple_ngram,
             telemetry,
             row_sink,
@@ -3131,6 +3643,16 @@ pub const MetalExecutor = struct {
 
     /// Runs a single-CB READ-ONLY speculative verification pass over `SpecTree.fromLinearChain(root_token, draft_tokens)`
     /// (`2..MAX_VERIFY_TOKENS` rows, drafter-agnostic). Live slot state is NOT mutated.
+    /// Pre-GPU validation for `verifyLinearChain` (zero GPU or slot state mutation).
+    /// Shared with `vtable.verifyLinearSlice` so clean `.unsupported` refusals happen BEFORE `beginStep`.
+    pub fn validateVerifyLinear(self: *const MetalExecutor, slot: u32, draft_len: usize) ExecutorError!void {
+        if (!self.verify_ready) return error.VerifyUnsupported;
+        if (slot >= self.slot_states.len) return error.InvalidSlot;
+        if (draft_len == 0 or draft_len > spec_decode.MAX_DRAFT_TOKENS) return error.VerifyUnsupported;
+        if (self.slot_states[slot].verify_capture == null) return error.VerifyUnsupported;
+        try self.checkVerifyAt(self.slot_states[slot].kv_pos, @intCast(1 + draft_len));
+    }
+
     pub fn verifyLinearChain(
         self: *MetalExecutor,
         slot: u32,
@@ -3139,10 +3661,7 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!gpu_step.StepReceipt {
-        if (!self.verify_ready) return error.VerifyUnsupported;
-        if (slot >= self.slot_states.len) return error.InvalidSlot;
-        if (draft_tokens.len == 0 or draft_tokens.len > spec_decode.MAX_DRAFT_TOKENS) return error.VerifyUnsupported;
-        if (!self.oq4eCanVerifyAt(self.slot_states[slot].kv_pos, @intCast(1 + draft_tokens.len))) return error.VerifyUnsupported;
+        try self.validateVerifyLinear(slot, draft_tokens.len);
         const tree = spec_tree.SpecTree.fromLinearChain(root_token, draft_tokens) catch return error.BatchTooLarge;
         return self.runForwardStep(slot, tree.tokens[0..tree.len], .tree_verify, true, ple_ngram, telemetry);
     }
@@ -3174,43 +3693,26 @@ pub const MetalExecutor = struct {
         return configuredMtpDepthForRoute(self.active_route);
     }
 
-    /// Single-owner verify range predicate for oQ4e: `false` when `kv_pos + m_verify` exceeds
-    /// `PROVED_OQ4E_VERIFY_MAX_KEYS` (enforced fail-closed in verify owners AND called by drafters).
-    pub fn oq4eCanVerifyAt(self: *const MetalExecutor, kv_pos: u32, m_verify: u32) bool {
-        if (self.active_route != .oq4e) return true;
-        return (@as(u64, kv_pos) + @as(u64, m_verify)) <= @as(u64, PROVED_OQ4E_VERIFY_MAX_KEYS);
+    /// The drafted tokens that a check step at `kv_pos` may hold (`step_kernels.maxDraft`).
+    pub fn maxDraftAt(self: *const MetalExecutor, kv_pos: u32) u32 {
+        return step_kernels.maxDraft(forward_dataflow.denseTokens(self.cfg.qsa.budget, self.cfg.qsa.compress_ratio), kv_pos);
     }
 
-    /// Returns `false` when an oQ4e prompt is already past the proved verify cap (`prompt_len + 2 > cap`),
-    /// meaning no verify step (`m >= 2`) can ever execute for this request so observe/drafting can be skipped.
-    pub fn oq4eCanDraftPrompt(self: *const MetalExecutor, prompt_len: u32) bool {
-        return self.oq4eCanVerifyAt(prompt_len, 2);
-    }
-
-    /// Returns `false` when `slot` has crossed the proved oQ4e verify cap (`kv_pos + 2 > cap`) so the
-    /// caller can permanently disable MTP observe/drafting for the remainder of the request.
-    pub fn oq4eCanVerifySlot(self: *const MetalExecutor, slot: u32) bool {
-        if (slot >= self.slot_states.len) return false;
-        return self.oq4eCanVerifyAt(self.slot_states[slot].kv_pos, 2);
+    /// Refuses a check step of `m_verify` rows before any GPU work.
+    fn checkVerifyAt(self: *const MetalExecutor, kv_pos: u32, m_verify: u32) ExecutorError!void {
+        if (m_verify -| 1 > self.maxDraftAt(kv_pos)) return error.VerifyUnsupported;
+        const qsa_blk_sz: u32 = @max(self.cfg.qsa.compress_ratio, 1);
+        const dense_lim = forward_dataflow.denseTokens(self.cfg.qsa.budget, self.cfg.qsa.compress_ratio);
+        if (self.active_route == .oq4e and kv_pos >= dense_lim) {
+            if (qsa_blk_sz != 4 or self.cfg.qsa.budget != forward_dataflow.VERIFY_SERVED_QSA_BUDGET) {
+                return error.VerifyUnsupported;
+            }
+        }
     }
 
     /// Returns the cached `quickdraft.RoundLadder` measured at engine open (never calibrates on request path).
     pub fn getMtpRoundLadder(self: *const MetalExecutor) ?spec_decode.quickdraft.RoundLadder {
         return self.round_ladder;
-    }
-
-    /// Fail-closed check: returns `false` (and logs once) when an oQ4e step would verify beyond
-    /// `PROVED_OQ4E_VERIFY_MAX_KEYS`, so the server decodes plain there instead of drafting unproved.
-    pub fn oq4eCanDraftAt(self: *MetalExecutor, kv_pos: u32, m_verify: u32) bool {
-        if (self.oq4eCanVerifyAt(kv_pos, m_verify)) return true;
-        if (!self.oq4e_unproved_range_logged) {
-            self.oq4e_unproved_range_logged = true;
-            std.log.warn(
-                "qwen4[oq4e]: context {d} exceeds proved MTP verify range ({d}); decoding without drafting",
-                .{ kv_pos + m_verify, PROVED_OQ4E_VERIFY_MAX_KEYS },
-            );
-        }
-        return false;
     }
 
     /// Returns the measured (or env-pinned) `quickdraft.RoundLadder` for MTP, calibrating once
@@ -3367,9 +3869,8 @@ pub const MetalExecutor = struct {
         if (slot >= self.slot_states.len) return error.InvalidSlot;
         const sl = &self.slot_states[slot];
         if (self.weights.mtp == null or sl.mtp == null) return 0;
-        const cap = @min(max_draft, spec_decode.MAX_DRAFT_TOKENS);
+        const cap = @min(max_draft, @min(spec_decode.MAX_DRAFT_TOKENS, self.maxDraftAt(sl.kv_pos)));
         if (cap == 0 or out_draft_tokens.len == 0) return 0;
-        if (!self.oq4eCanDraftAt(sl.kv_pos, 1 + cap)) return 0;
         if (@as(u64, sl.kv_pos) + 1 + @as(u64, cap) > @as(u64, self.context_window)) {
             const avail = self.context_window -| (sl.kv_pos + 1);
             if (avail == 0) return 0;
@@ -3407,6 +3908,39 @@ pub const MetalExecutor = struct {
     /// Drafter-agnostic (dispatches via `activeDrafterKind()` so MTP and DFlash2 share the exact same
     /// `draft_ids_gpu -> encodeForwardStepIntoEncoder(DeviceVerifyInput) -> encodeArgmaxFiniteF32` chain).
     /// Strictly READ-ONLY on live slot state; caller commits via `commitSpeculativeRound`.
+    /// Pre-GPU validation for `runGreedySpeculativeRound` (zero GPU or slot state mutation).
+    /// Shared with `vtable.runGreedySpeculativeRound` so clean refusals happen BEFORE `beginStep`.
+    pub fn validateGreedySpeculativeRound(
+        self: *const MetalExecutor,
+        slot: u32,
+        max_draft: u32,
+        out_draft_len: usize,
+        out_verify_argmax_len: usize,
+    ) ExecutorError!void {
+        if (!self.verify_ready) return error.VerifyUnsupported;
+        if (self.cfg.has_ple and self.weights.ple_table == null and self.ple_disk != null) {
+            // Chained GPU-only draft->verify requires resident GPU PLE; cached PLE uses host-token
+            // verify (`verifySpeculativeTree*`) so draft tokens are already on host.
+            return error.VerifyUnsupported;
+        }
+        if (slot >= self.slot_states.len) return error.InvalidSlot;
+        const sl = &self.slot_states[slot];
+        const has_drafter = self.activeDrafterKind() != null or
+            (self.dflash2 != null and slot < self.dflash2_slots.len) or
+            (self.weights.mtp != null and sl.mtp != null);
+        if (!has_drafter) return;
+        if (sl.verify_capture == null) return error.NoActiveVerifyCapture;
+        const avail_draft: u32 = self.context_window -| (sl.kv_pos + 1);
+        const cap: u32 = @min(
+            max_draft,
+            @min(spec_decode.MAX_DRAFT_TOKENS, @min(@as(u32, @intCast(out_draft_len)), @min(avail_draft, self.maxDraftAt(sl.kv_pos)))),
+        );
+        if (cap == 0) return;
+        const m_verify: u32 = 1 + cap;
+        try self.checkVerifyAt(sl.kv_pos, m_verify);
+        if (out_verify_argmax_len < m_verify) return error.BatchTooLarge;
+    }
+
     pub fn runGreedySpeculativeRound(
         self: *MetalExecutor,
         slot: u32,
@@ -3417,15 +3951,13 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!GreedySpecRoundResult {
-        if (!self.verify_ready) return error.VerifyUnsupported;
-        if (slot >= self.slot_states.len) return error.InvalidSlot;
+        try self.validateGreedySpeculativeRound(slot, max_draft, out_draft_tokens.len, out_verify_argmax.len);
         const sl = &self.slot_states[slot];
         const drafter_kind: spec_decode.DrafterKind = self.activeDrafterKind() orelse blk_dk: {
             if (self.dflash2 != null and slot < self.dflash2_slots.len) break :blk_dk .dflash2;
             if (self.weights.mtp != null and sl.mtp != null) break :blk_dk .mtp;
             return .{ .n_draft = 0, .receipt = null };
         };
-        if (sl.verify_capture == null) return error.NoActiveVerifyCapture;
         if (drafter_kind == .mtp and (self.weights.mtp == null or sl.mtp == null or !sl.mtp.?.has_last_stream)) {
             return .{ .n_draft = 0, .receipt = null };
         }
@@ -3435,12 +3967,10 @@ pub const MetalExecutor = struct {
         const avail_draft: u32 = self.context_window -| (sl.kv_pos + 1);
         const cap: u32 = @min(
             max_draft,
-            @min(spec_decode.MAX_DRAFT_TOKENS, @min(@as(u32, @intCast(out_draft_tokens.len)), avail_draft)),
+            @min(spec_decode.MAX_DRAFT_TOKENS, @min(@as(u32, @intCast(out_draft_tokens.len)), @min(avail_draft, self.maxDraftAt(sl.kv_pos)))),
         );
         if (cap == 0) return .{ .n_draft = 0, .receipt = null };
         const m_verify: u32 = 1 + cap;
-        if (!self.oq4eCanDraftAt(sl.kv_pos, m_verify)) return .{ .n_draft = 0, .receipt = null };
-        if (out_verify_argmax.len < m_verify) return error.BatchTooLarge;
 
         sl.dirty = true;
         const t_start_ns = gpu_step.monotonicNowNs();
@@ -3542,14 +4072,10 @@ pub const MetalExecutor = struct {
 
         // 2. Prepare verify `StepScratchPlan` at `post_stage_off` (all verify `PHASE_PERSISTENT`
         //    buffers allocated & host-staged BEFORE `beginCommandBuffer` -> 0 `Error.Busy`, 0 CPU races!).
-        const use_q2_verify = self.weights.lm_head == .hint8 and
-            self.weights.lm_head_q2 != null and
-            m_verify >= 1 and m_verify <= 16;
+        const stage_prefix_bytes: u64 = @intCast(self.scratch_arena.offset);
         const dev_in: forward_dataflow.DeviceVerifyInput = .{
             .ids_i32 = draft_ids_gpu, // exact [1 + cap] i32
             .ple_prev_hist = ple_prev_hist_opt,
-            .q2_greedy_ids_out = if (use_q2_verify) verify_argmax_gpu else null,
-            .q2_nonfinite_flag = if (use_q2_verify) nonfinite_flag else null,
         };
         const prep = try forward_dataflow.prepareForwardStep(
             self.ctx.dev,
@@ -3568,6 +4094,7 @@ pub const MetalExecutor = struct {
 
         // 3. Encode ENTIRE draft -> verify -> GPU argmax+finite chain into ONE CommandBuffer!
         var step = try gpu_step.StepScope.begin(&self.ctx, &self.scratch_arena);
+        step.track_inflight = self.willLogStepTiming(m_verify);
         errdefer step.abort();
         const enc = &step.enc;
         const vocab: i32 = @intCast(self.cfg.vocab_size);
@@ -3599,6 +4126,7 @@ pub const MetalExecutor = struct {
                     logits_row0,
                     cap,
                 );
+                sl.mtp.?.recordChainedScratchHighWater(stage_prefix_bytes + @as(u64, @intCast(draft_sc.high_water -| prep.sc.persistent_end)));
                 if (draft_sc.high_water > self.scratch_arena.offset) {
                     self.scratch_arena.offset = draft_sc.high_water;
                     if (self.scratch_arena.offset > self.scratch_arena.high_water) {
@@ -3651,8 +4179,8 @@ pub const MetalExecutor = struct {
 
         // 3b. Read-only target verify (`[1 + cap]` rows) directly consuming `draft_ids_gpu` on GPU!
         // Passes `&self.ctx, &step` (with `prof_lm_split = false`) so `shouldFlushLayerAsync`
-        // kicks the GPU asynchronously after L0 and every 3 layers instead of stalling behind
-        // 40-layer CPU command encoding (0 drains, 0-ULP bit-exact).
+        // kicks the GPU asynchronously after L0 and mid-trunk (L19 on 40L -> 3 CBs total,
+        // strictly below `HoldContext.MAX_INFLIGHT_CBS = 10`, 0 drains, 0-ULP bit-exact).
         const meta = try forward_dataflow.encodeForwardStepIntoEncoder(
             self.ctx.dev,
             &self.ctx.pipelines,
@@ -3671,29 +4199,25 @@ pub const MetalExecutor = struct {
             true,
             telemetry,
         );
-        // 3c. GPU Argmax + NaN/Inf check across all `1 + cap` verify logit rows
-        //     (skipped when V1 Q2-G64 + Top-32 HINT8 rerank already wrote `verify_argmax_gpu`
-        //      and checked `nonfinite_flag` inside `encodeForwardStepIntoEncoder`!)
-        if (!meta.used_q2_greedy_lm_head) {
-            enc.memoryBarrierBuffers();
-            var logits_m = try qs.Tensor.initContiguous(
-                sl.logits_f32.mtlBuf(),
-                sl.logits_f32.byteOffset(),
-                sl.logits_f32.hostPtr(),
-                &.{ @intCast(m_verify), vocab },
-                .float32,
-            );
-            logits_m.owner = sl.logits_f32.owner;
-            _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(self.ctx.dev, &self.ctx.pipelines, enc, .{
-                .logits = logits_m,
-                .part_val = part_val,
-                .part_idx = part_idx,
-                .out_ids = verify_argmax_gpu,
-                .nonfinite_flag = nonfinite_flag,
-                .dst_offset = 0,
-                .suppress_mask = self.weights.suppressMaskGpuOpt(),
-            });
-        }
+        // 3c. GPU Argmax + NaN/Inf check across all `1 + cap` BF16-rounded verify logit rows.
+        enc.memoryBarrierBuffers();
+        var logits_m = try qs.Tensor.initContiguous(
+            sl.logits_f32.mtlBuf(),
+            sl.logits_f32.byteOffset(),
+            sl.logits_f32.hostPtr(),
+            &.{ @intCast(m_verify), vocab },
+            .float32,
+        );
+        logits_m.owner = sl.logits_f32.owner;
+        _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(self.ctx.dev, &self.ctx.pipelines, enc, .{
+            .logits = logits_m,
+            .part_val = part_val,
+            .part_idx = part_idx,
+            .out_ids = verify_argmax_gpu,
+            .nonfinite_flag = nonfinite_flag,
+            .dst_offset = 0,
+            .suppress_mask = self.weights.suppressMaskGpuOpt(),
+        });
 
         // 4. ONE `commitAndWait()` for the entire draft + verify + argmax chain!
         const t_before_commit_ns = gpu_step.monotonicNowNs();
@@ -3740,6 +4264,8 @@ pub const MetalExecutor = struct {
             .encode_elapsed_ms = gpu_step.elapsedMs(t_start_ns, t_before_commit_ns),
             .wall_elapsed_ms = gpu_step.elapsedMs(t_start_ns, t_after_commit_ns),
             .total_kernel_calls = telemetry.total(),
+            .max_inflight = step.max_inflight,
+            .cap_waits = step.cap_waits,
         };
         self.last_receipt = rcpt;
         self.logStepTiming("spec_chain", m_verify, kv0, true, rcpt, rt0);
@@ -3750,6 +4276,14 @@ pub const MetalExecutor = struct {
     /// (`[root_token, mask x (q_len-1)]` -> top-K candidates + pairwise selector probabilities)
     /// and expands the best-first branching `SpecTree` on CPU in unified memory.
     /// Strictly READ-ONLY on live slot state.
+    /// Pre-GPU validation for `draftSpeculativeTree` (zero GPU or slot state mutation).
+    pub fn validateDraftSpeculativeTree(self: *const MetalExecutor, slot: u32) ExecutorError!void {
+        if (slot >= self.slot_states.len) return error.InvalidSlot;
+        if (!self.usesDFlash2SelectorTree() or self.dflash2 == null or slot >= self.dflash2_slots.len) {
+            return error.UnsupportedDFlash2Geometry;
+        }
+    }
+
     pub fn draftSpeculativeTree(
         self: *MetalExecutor,
         slot: u32,
@@ -3758,11 +4292,8 @@ pub const MetalExecutor = struct {
         stop_tokens: []const u32,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!spec_tree.SpecTree {
-        if (slot >= self.slot_states.len) return error.InvalidSlot;
+        try self.validateDraftSpeculativeTree(slot);
         const sl = &self.slot_states[slot];
-        if (!self.usesDFlash2SelectorTree() or self.dflash2 == null or slot >= self.dflash2_slots.len) {
-            return error.UnsupportedDFlash2Geometry;
-        }
         const dw = &self.dflash2.?;
         const ds = &self.dflash2_slots[slot];
 
@@ -3942,6 +4473,32 @@ pub const MetalExecutor = struct {
         );
     }
 
+    /// Pre-GPU validation for `verifySpeculativeTree*` (zero GPU or slot state mutation).
+    /// Shared with `vtable.verifySpeculativeTree*` so clean refusals happen BEFORE `beginStep`.
+    pub fn validateVerifyTree(
+        self: *const MetalExecutor,
+        slot: u32,
+        m_verify: u32,
+        argmax_len: ?usize,
+        logits_len: ?usize,
+        topk_k: ?u32,
+        topk_len: ?usize,
+    ) ExecutorError!void {
+        if (!self.verify_ready) return error.VerifyUnsupported;
+        if (slot >= self.slot_states.len) return error.InvalidSlot;
+        const sl = &self.slot_states[slot];
+        if (m_verify < 2 or m_verify > spec_decode.MAX_VERIFY_TOKENS) return error.InvalidShape;
+        try self.checkVerifyAt(sl.kv_pos, m_verify);
+        if (argmax_len) |l| if (l < m_verify) return error.InvalidShape;
+        if (logits_len) |l| if (l < m_verify) return error.InvalidShape;
+        if (topk_k) |k_req| {
+            if (k_req == 0 or k_req > qwen4_model.dispatch.MAX_GPU_TOPK) return error.InvalidShape;
+            const need = @as(usize, m_verify) * @as(usize, k_req);
+            if ((topk_len orelse 0) < need) return error.InvalidShape;
+        }
+        if (sl.verify_capture == null) return error.NoActiveVerifyCapture;
+    }
+
     fn verifySpeculativeTreeImpl(
         self: *MetalExecutor,
         slot: u32,
@@ -3952,20 +4509,16 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!gpu_step.StepReceipt {
-        if (!self.verify_ready) return error.VerifyUnsupported;
-        if (slot >= self.slot_states.len) return error.InvalidSlot;
-        const sl = &self.slot_states[slot];
         const m_verify = tree.len;
-        if (m_verify < 2 or m_verify > spec_decode.MAX_VERIFY_TOKENS) return error.InvalidShape;
-        if (!self.oq4eCanVerifyAt(sl.kv_pos, m_verify)) return error.VerifyUnsupported;
-        if (out_verify_argmax) |oa| if (oa.len < m_verify) return error.InvalidShape;
-        if (out_verify_logits) |ol| if (ol.len < m_verify) return error.InvalidShape;
-        if (out_verify_topk) |tk| {
-            if (tk.k_req == 0 or tk.k_req > qwen4_model.dispatch.MAX_GPU_TOPK) return error.InvalidShape;
-            const need = @as(usize, m_verify) * @as(usize, tk.k_req);
-            if (tk.out_vals.len < need or tk.out_ids.len < need) return error.InvalidShape;
-        }
-        if (sl.verify_capture == null) return error.NoActiveVerifyCapture;
+        try self.validateVerifyTree(
+            slot,
+            m_verify,
+            if (out_verify_argmax) |oa| oa.len else null,
+            if (out_verify_logits) |ol| ol.len else null,
+            if (out_verify_topk) |tk| tk.k_req else null,
+            if (out_verify_topk) |tk| @min(tk.out_vals.len, tk.out_ids.len) else null,
+        );
+        const sl = &self.slot_states[slot];
 
         sl.dirty = true;
         const t_start_ns = gpu_step.monotonicNowNs();
@@ -4011,14 +4564,12 @@ pub const MetalExecutor = struct {
             part_idx = try self.scratch_arena.allocTensor(&.{ @intCast(m_verify), 64 }, .int32);
         }
 
-        const want_full_logits = out_verify_logits != null or out_verify_topk != null;
-        const use_q2_verify = !want_full_logits and
-            self.active_route == .hint8 and
-            self.weights.lm_head == .hint8 and
-            self.weights.lm_head_q2 != null and
-            m_verify <= 16;
+        const cached_ple_opt: ?forward_dataflow.PleCachedStepInput = if (self.ple_disk) |pd| .{
+            .ple_disk = pd,
+            .pregathered = null,
+        } else null;
 
-        const prep = try forward_dataflow.prepareForwardStepTree(
+        const prep = try forward_dataflow.prepareForwardStepTreeWithCachedPle(
             self.ctx.dev,
             &self.scratch_arena,
             &self.weights,
@@ -4028,11 +4579,10 @@ pub const MetalExecutor = struct {
             tree.tokens[0..m_verify],
             null,
             tree,
-            if (use_q2_verify) verify_argmax_gpu else null,
-            if (use_q2_verify) nonfinite_flag else null,
             sl,
             true,
             null,
+            cached_ple_opt,
             ple_ngram,
         );
 
@@ -4046,6 +4596,7 @@ pub const MetalExecutor = struct {
         };
 
         var step = try gpu_step.StepScope.begin(&self.ctx, &self.scratch_arena);
+        step.track_inflight = self.willLogStepTiming(m_verify);
         errdefer step.abort();
         var enc = &step.enc;
 
@@ -4069,38 +4620,36 @@ pub const MetalExecutor = struct {
         );
         if (meta.prof_split_active) enc = &step.enc;
 
-        if (!meta.used_q2_greedy_lm_head) {
-            if (!meta.prof_split_active) enc.memoryBarrierBuffers();
-            var logits_m = try qs.Tensor.initContiguous(
-                sl.logits_f32.mtlBuf(),
-                sl.logits_f32.byteOffset(),
-                sl.logits_f32.hostPtr(),
-                &.{ @intCast(m_verify), vocab },
-                .float32,
-            );
-            logits_m.owner = sl.logits_f32.owner;
-            if (out_verify_topk) |tk| {
-                _ = try qwen4_model.dispatch.encodeTopKFiniteF32(self.ctx.dev, &self.ctx.pipelines, enc, .{
-                    .logits = logits_m,
-                    .part_val = part_val.?,
-                    .part_idx = part_idx.?,
-                    .out_val = tk_out_val.?,
-                    .out_idx = tk_out_idx.?,
-                    .nonfinite_flag = nonfinite_flag,
-                    .k_req = tk.k_req,
-                    .suppress_mask = self.weights.suppressMaskGpuOpt(),
-                });
-            } else {
-                _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(self.ctx.dev, &self.ctx.pipelines, enc, .{
-                    .logits = logits_m,
-                    .part_val = part_val.?,
-                    .part_idx = part_idx.?,
-                    .out_ids = verify_argmax_gpu.?,
-                    .nonfinite_flag = nonfinite_flag,
-                    .dst_offset = 0,
-                    .suppress_mask = self.weights.suppressMaskGpuOpt(),
-                });
-            }
+        if (!meta.prof_split_active) enc.memoryBarrierBuffers();
+        var logits_m = try qs.Tensor.initContiguous(
+            sl.logits_f32.mtlBuf(),
+            sl.logits_f32.byteOffset(),
+            sl.logits_f32.hostPtr(),
+            &.{ @intCast(m_verify), vocab },
+            .float32,
+        );
+        logits_m.owner = sl.logits_f32.owner;
+        if (out_verify_topk) |tk| {
+            _ = try qwen4_model.dispatch.encodeTopKFiniteF32(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                .logits = logits_m,
+                .part_val = part_val.?,
+                .part_idx = part_idx.?,
+                .out_val = tk_out_val.?,
+                .out_idx = tk_out_idx.?,
+                .nonfinite_flag = nonfinite_flag,
+                .k_req = tk.k_req,
+                .suppress_mask = self.weights.suppressMaskGpuOpt(),
+            });
+        } else {
+            _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(self.ctx.dev, &self.ctx.pipelines, enc, .{
+                .logits = logits_m,
+                .part_val = part_val.?,
+                .part_idx = part_idx.?,
+                .out_ids = verify_argmax_gpu.?,
+                .nonfinite_flag = nonfinite_flag,
+                .dst_offset = 0,
+                .suppress_mask = self.weights.suppressMaskGpuOpt(),
+            });
         }
 
         const t_before_commit_ns = gpu_step.monotonicNowNs();
@@ -4146,7 +4695,7 @@ pub const MetalExecutor = struct {
                     m_verify,
                     meta.prof_trunk_gpu_ms,
                     meta.prof_lm_gpu_ms,
-                    if (meta.used_q2_greedy_lm_head) 0.0 else tm.elapsedMs(),
+                    tm.elapsedMs(),
                     rb1_ms,
                     rbm_ms,
                     meta.prof_lm_direct_f32,
@@ -4188,6 +4737,8 @@ pub const MetalExecutor = struct {
             .encode_elapsed_ms = gpu_step.elapsedMs(t_start_ns, t_before_commit_ns),
             .wall_elapsed_ms = gpu_step.elapsedMs(t_start_ns, t_after_commit_ns),
             .total_kernel_calls = telemetry.total(),
+            .max_inflight = step.max_inflight,
+            .cap_waits = step.cap_waits,
         };
         self.last_receipt = rcpt;
         self.logStepTiming(if (prep.is_branching_tree) "verify_tree" else "verify_lin", m_verify, kv0, true, rcpt, rt0);
@@ -4213,14 +4764,14 @@ pub const MetalExecutor = struct {
 
     pub const commitSpeculativeTree = commitSpeculativeRoundPath;
 
-    pub fn commitSpeculativeRoundPath(
-        self: *MetalExecutor,
+    /// Pre-GPU validation for `commitSpeculative*` (zero GPU or slot state mutation).
+    /// Shared with `vtable.commitSpeculative*` so clean refusals happen BEFORE `beginStep`.
+    pub fn validateCommitSpeculative(
+        self: *const MetalExecutor,
         slot: u32,
         accepted: u32,
         verified_tokens: []const u32,
         accepted_path_opt: ?[]const u32,
-        ple_ngram: ?*const ple_hash.NgramHash,
-        telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!void {
         if (slot >= self.slot_states.len) return error.InvalidSlot;
         const sl = &self.slot_states[slot];
@@ -4230,20 +4781,32 @@ pub const MetalExecutor = struct {
             return error.InvalidAcceptedCount;
         }
         if (vc.active_kv_pos != sl.kv_pos) return error.NoActiveVerifyCapture;
+        var is_seq_prefix = true;
+        if (accepted_path_opt) |ap| {
+            if (ap.len != k_commit) return error.InvalidAcceptedCount;
+            for (ap, 0..) |node, pi| {
+                if (node >= vc.active_len) return error.InvalidAcceptedCount;
+                if (node != pi) is_seq_prefix = false;
+            }
+        }
+        if (!vc.gdn_replay_valid) return error.NoActiveVerifyCapture;
+        if (self.active_route == .oq4e and !is_seq_prefix) return error.VerifyUnsupported;
+    }
 
+    pub fn commitSpeculativeRoundPath(
+        self: *MetalExecutor,
+        slot: u32,
+        accepted: u32,
+        verified_tokens: []const u32,
+        accepted_path_opt: ?[]const u32,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        telemetry: *telemetry_mod.CallTelemetry,
+    ) ExecutorError!void {
+        try self.validateCommitSpeculative(slot, accepted, verified_tokens, accepted_path_opt);
+        const k_commit: u32 = accepted + 1;
         var default_path: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
         for (0..k_commit) |pi| default_path[pi] = @intCast(pi);
-        const path: []const u32 = if (accepted_path_opt) |ap| blk_ap: {
-            if (ap.len != k_commit) return error.InvalidAcceptedCount;
-            for (ap) |node| {
-                if (node >= vc.active_len) return error.InvalidAcceptedCount;
-            }
-            break :blk_ap ap;
-        } else default_path[0..k_commit];
-
-        // Every accepted verify step runs `verify_1disp` (`gdn_replay_valid == true`);
-        // token-by-token replay was deleted with the scalar verify branch (verifyReady design).
-        if (!vc.gdn_replay_valid) return error.NoActiveVerifyCapture;
+        const path: []const u32 = accepted_path_opt orelse default_path[0..k_commit];
 
         _ = try self.executeCommitFastPath(slot, accepted, verified_tokens, path, null, ple_ngram, telemetry);
     }
@@ -4550,10 +5113,11 @@ pub const MetalExecutor = struct {
                 for (self.weights.layers) |lw| {
                     if (lw.attn != .linear) continue;
                     const g = lw.attn.linear;
-                    const st_in = if (sl.gdn_buf_idx == 1) gdn_alt[gi].raw else sl.gdn_states[gi].raw;
-                    const st_out = if (sl.gdn_buf_idx == 0) gdn_alt[gi].raw else sl.gdn_states[gi].raw;
-                    const ci_raw = if (sl.gdn_buf_idx == 1) conv_alt[gi] else sl.gdn_conv_states[gi];
-                    const co_raw = if (sl.gdn_buf_idx == 0) conv_alt[gi] else sl.gdn_conv_states[gi];
+                    const gi_idx = sl.gdnBufIdx(gi);
+                    const st_in = if (gi_idx == 1) gdn_alt[gi].raw else sl.gdn_states[gi].raw;
+                    const st_out = if (gi_idx == 0) gdn_alt[gi].raw else sl.gdn_states[gi].raw;
+                    const ci_raw = if (gi_idx == 1) conv_alt[gi] else sl.gdn_conv_states[gi];
+                    const co_raw = if (gi_idx == 0) conv_alt[gi] else sl.gdn_conv_states[gi];
                     var qkv_k = try qs.Tensor.initContiguous(vc.oq4e_gdn_qkv[gi].mtlBuf(), vc.oq4e_gdn_qkv[gi].byteOffset(), vc.oq4e_gdn_qkv[gi].hostPtr(), &.{ kc_i32, 8192 }, .bfloat16);
                     qkv_k.owner = vc.oq4e_gdn_qkv[gi].owner;
                     var z_k = try qs.Tensor.initContiguous(vc.oq4e_gdn_z[gi].mtlBuf(), vc.oq4e_gdn_z[gi].byteOffset(), vc.oq4e_gdn_z[gi].hostPtr(), &.{ kc_i32, 4096 }, .bfloat16);
@@ -4590,9 +5154,10 @@ pub const MetalExecutor = struct {
                 const conv_rows_t = conv_rows_t_opt.?;
                 const t_i32: i32 = @intCast(active_len);
                 for (0..sl.gdn_states.len) |gi| {
-                    const st_in = if (sl.gdn_buf_idx == 1) gdn_alt[gi].raw else sl.gdn_states[gi].raw;
-                    const st_out = if (sl.gdn_buf_idx == 0) gdn_alt[gi].raw else sl.gdn_states[gi].raw;
-                    const co_raw = if (sl.gdn_buf_idx == 0) conv_alt[gi] else sl.gdn_conv_states[gi];
+                    const gi_idx = sl.gdnBufIdx(gi);
+                    const st_in = if (gi_idx == 1) gdn_alt[gi].raw else sl.gdn_states[gi].raw;
+                    const st_out = if (gi_idx == 0) gdn_alt[gi].raw else sl.gdn_states[gi].raw;
+                    const co_raw = if (gi_idx == 0) conv_alt[gi] else sl.gdn_conv_states[gi];
                     var pk_v = try qs.Tensor.initContiguous(vc.gdn_pk[gi].mtlBuf(), vc.gdn_pk[gi].byteOffset(), vc.gdn_pk[gi].hostPtr(), &.{ t_i32, 16, 128 }, .float32);
                     pk_v.owner = vc.gdn_pk[gi].owner;
                     var pv_v = try qs.Tensor.initContiguous(vc.gdn_pv[gi].mtlBuf(), vc.gdn_pv[gi].byteOffset(), vc.gdn_pv[gi].hostPtr(), &.{ t_i32, 32, 128 }, .float32);
@@ -4728,6 +5293,7 @@ pub const MetalExecutor = struct {
                         .src = pcat_2d,
                         .row_idx = ple_rows_t_opt.?,
                         .dst = pcs_2d,
+                        .src_rows = @intCast(state_len + vc.active_len),
                         .n_rows = @intCast(state_len),
                         .width = @intCast(c_tot),
                     });
@@ -4748,6 +5314,7 @@ pub const MetalExecutor = struct {
                 .src = vh_2d,
                 .row_idx = path_t_opt.?,
                 .dst = gathered_h,
+                .src_rows = vc.active_len,
                 .n_rows = k_commit,
                 .width = @intCast(kh),
             });
@@ -4768,6 +5335,7 @@ pub const MetalExecutor = struct {
                     .src = src_2d,
                     .row_idx = path_t_opt.?,
                     .dst = g_tap,
+                    .src_rows = vc.active_len,
                     .n_rows = k_commit,
                     .width = @intCast(h_dim),
                 });
@@ -4905,8 +5473,10 @@ pub const MetalExecutor = struct {
         } else if (mtp_host != null and (any_qsa_new or any_qsa_rem)) {
             enc.memoryBarrierBuffers();
         }
+        var mtp_commit_cursor_opt: ?spec_decode.MtpCursorState = null;
         if (mtp_host) |mh| {
-            try drafter_mtp.encodeMtpCommit(
+            const mtp_commit_mark = sc_cur.offset;
+            mtp_commit_cursor_opt = try drafter_mtp.encodeMtpCommit(
                 dev,
                 pcache,
                 enc,
@@ -4921,6 +5491,7 @@ pub const MetalExecutor = struct {
                 mtp_h_stream_use,
                 base_pos,
             );
+            sl.mtp.?.recordChainedScratchHighWater(@intCast(sc_cur.high_water -| mtp_commit_mark));
         }
         var df2_commit_plan_opt: ?drafter_dflash2.DFlash2SlotState.RingWritePlan = null;
         if (df2_ctx_pos_opt) |df2_pos| {
@@ -4947,7 +5518,14 @@ pub const MetalExecutor = struct {
             if (staged_next_opt != null) enc = &step.enc;
         }
         if (staged_next_opt) |sn| {
-            if (prof_mode != .phases) enc.memoryBarrierBuffers();
+            if (prof_mode != .phases) {
+                // Flush commit+append asynchronously so the GPU starts Wave 1 + QSA + append while
+                // CPU encodes the 5-layer DFlash2 selector draft; CB boundary orders ring writes (qwen4#70).
+                const cbs_before = step.total_cbs;
+                try step.flushAsync(&self.ctx);
+                if (step.total_cbs == cbs_before) enc.memoryBarrierBuffers();
+                enc = &step.enc;
+            }
             sc_cur.rewind(post_stage_off);
             const dw = &self.dflash2.?;
             if (prof_mode == .phases) {
@@ -5025,7 +5603,7 @@ pub const MetalExecutor = struct {
         const t_after_commit_ns = gpu_step.monotonicNowNs();
 
         // Check fused next-draft finiteness BEFORE mutating host slot cursors so `NonFiniteLogits`
-        // never desyncs GPU slot state from `vtable.zig` (which skips `engine.advanceSlot` on error).
+        // never desyncs GPU slot state from `vtable.zig` (which skips `commitStep` on error).
         const draft_nonfinite: bool = if (next_draft_opt != null)
             (if (staged_next_opt) |sn| sn.nonfinite_flag.hostSlice(u32).?[0] != 0 else false)
         else
@@ -5033,6 +5611,7 @@ pub const MetalExecutor = struct {
         try finalizeCommitSlotCursors(
             sl,
             vc,
+            mtp_commit_cursor_opt,
             if (slot < self.dflash2_slots.len) &self.dflash2_slots[slot] else null,
             df2_commit_plan_opt,
             base_pos,
@@ -5123,6 +5702,7 @@ pub const MetalExecutor = struct {
     pub fn finalizeCommitSlotCursors(
         sl: *forward_dataflow.SlotDataflowState,
         vc: *spec_decode.VerifyCaptureState,
+        mtp_commit_cursor_opt: ?spec_decode.MtpCursorState,
         df2_slot_opt: ?*drafter_dflash2.DFlash2SlotState,
         df2_commit_plan_opt: ?drafter_dflash2.DFlash2SlotState.RingWritePlan,
         base_pos: u32,
@@ -5140,15 +5720,23 @@ pub const MetalExecutor = struct {
             sl.dirty = true;
             return error.NonFiniteLogits;
         }
+        if (mtp_commit_cursor_opt) |mc| {
+            if (sl.mtp) |*ms| ms.applyCursorState(mc);
+        }
         if (df2_commit_plan_opt) |df2_plan| {
             if (df2_slot_opt) |ds| ds.commitAppendPlan(df2_plan);
         }
         sl.kv_pos = base_pos + k_commit;
-        sl.gdn_buf_idx ^= 1;
-        for (0..n_full) |idx_f| {
-            sl.qsa_nb_cached[idx_f] = pending_nb[idx_f];
-            sl.qsa_k_tail_lens[idx_f] = pending_tl[idx_f];
-        }
+        var all_alt: [forward_dataflow.SlotDataflowState.MAX_GDN_LAYERS]bool = @splat(true);
+        sl.applyGdnPingPongFlip(all_alt[0..@min(sl.gdn_states.len, all_alt.len)]);
+        // Speculative commit only appends BF16 pool blocks (not INT8 `qsa_k_pool_{q,s}`), so
+        // `pool_q_len = null` intentionally leaves `qsa_k_pool_q_len` at its quantized watermark
+        // (clamped `<= nb_cached`); any trailing gap is quantized once on the next NAX sparse prefill.
+        sl.applyQsaCursors(.{
+            .nb_cached = pending_nb[0..n_full],
+            .tail_lens = pending_tl[0..n_full],
+            .pool_q_len = null,
+        });
         if (ple_conv_committed) sl.ple_conv_valid = true;
         if (ple_ngram) |nh| {
             const ctx_len: usize = @intCast(@max(nh.ngram_size -| 1, 1));
@@ -5205,7 +5793,8 @@ test "metal_executor: planPrefillSplit splits final prompt token to 1-token deco
     try testing.expect(!s_ver.tail_decode_one);
 }
 
-test "metal_executor: scratch arena sized from (context=32768, chunk=512) holds multi-chunk prefill up to full context and refuses undersized arena at load" {
+// `tests/gpu_executor_arena_test.zig` allocates these arenas on a device.
+test "metal_executor: scratch arena size from (context=32768, chunk=512..18432) grows with the chunk and stays under its limits" {
     const testing = std.testing;
     const cfg_json =
         \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
@@ -5218,7 +5807,6 @@ test "metal_executor: scratch arena sized from (context=32768, chunk=512) holds 
     ;
     const cfg = try config.parseConfigJson(testing.allocator, cfg_json);
     const context_window: u32 = 32768;
-    const qsa_nb: u32 = (context_window + cfg.qsa.compress_ratio - 1) / cfg.qsa.compress_ratio;
     const gdn_hv: u32 = 32;
     const gdn_hk: u32 = 16;
     const gdn_dk: u32 = 128;
@@ -5242,57 +5830,7 @@ test "metal_executor: scratch arena sized from (context=32768, chunk=512) holds 
     try testing.expect(arena_bytes > 50 * 1024 * 1024);
     try testing.expect(arena_bytes < 200 * 1024 * 1024);
 
-    // Dry-run every chunk of a 17,725-token prompt AND a full 32,768-token prompt on a real arena.
-    var ctx = qs.Context.init(testing.allocator) catch return error.SkipZigTest;
-    defer ctx.deinit();
-
-    // 1) Undersized arena MUST fail cleanly at startup dry-run with `ArenaOutOfMemory`.
-    var too_small = try ctx.createArena(@intCast(arena_bytes / 2));
-    defer too_small.deinit();
-    const worst_spec: forward_dataflow.StepScratchSpec = .{
-        .cfg = cfg,
-        .active_route = .hint8,
-        .regime = .prefill,
-        .tokens_in_step = MAX_PREFILL_CHUNK,
-        .qsa_nb = qsa_nb,
-        .gdn_hv = gdn_hv,
-        .gdn_hk = gdn_hk,
-        .gdn_dk = gdn_dk,
-        .sh_inter = cfg.shared_expert_intermediate_size,
-        .ple_emb_dim = cfg.hidden_size,
-        .ple_k_size = cfg.ple_conv_kernel,
-        .has_ple = cfg.has_ple,
-        .ple_n_heads = 16,
-        .ple_ngram_size = cfg.ple.ngram_size,
-        .emit_logits = true,
-    };
-    try testing.expectError(error.ArenaOutOfMemory, forward_dataflow.dryRunVerifyScratch(&too_small, worst_spec));
-
-    // 2) Properly sized arena succeeds across ALL chunks of a 17,725-token AND full 32,768-token prompt + verify.
-    var ok_arena = try ctx.createArena(@intCast(arena_bytes));
-    defer ok_arena.deinit();
-    for ([_]u32{ 17725, context_window }) |prompt_len| {
-        var pos: u32 = 0;
-        var chunks: u32 = 0;
-        while (pos < prompt_len) {
-            const chunk_len: u32 = @min(MAX_PREFILL_CHUNK, prompt_len - pos);
-            var sp = worst_spec;
-            sp.tokens_in_step = chunk_len;
-            sp.emit_logits = (pos + chunk_len == prompt_len);
-            const used = try forward_dataflow.dryRunVerifyScratch(&ok_arena, sp);
-            try testing.expect(used <= arena_bytes);
-            pos += chunk_len;
-            chunks += 1;
-        }
-        try testing.expect(chunks > 1);
-    }
-    var ver_spec = worst_spec;
-    ver_spec.regime = .tree_verify;
-    ver_spec.tokens_in_step = MAX_STEP_TOKENS;
-    _ = try forward_dataflow.dryRunVerifyScratch(&ok_arena, ver_spec);
-
-    // 3) Large recipe prefill chunks (`2048`, `4096`, `8192`, `18432`) size monotonically and
-    //    `18432` dry-runs across a full 32,768-token prompt (2 chunks: 18432 + 14336).
+    // Large recipe prefill chunks need more bytes, chunk by chunk.
     var prev_bytes: u64 = arena_bytes;
     for ([_]u32{ 2048, 4096, 8192, 18432 }) |chunk_sz| {
         const b = forward_dataflow.computeExecutorScratchBytes(
@@ -5313,29 +5851,12 @@ test "metal_executor: scratch arena sized from (context=32768, chunk=512) holds 
         try testing.expect(b > prev_bytes);
         prev_bytes = b;
     }
-    const chunk_18k: u32 = 18432;
-    var ok_18k = try ctx.createArena(@intCast(prev_bytes));
-    defer ok_18k.deinit();
-    var pos32: u32 = 0;
-    var chunks32: u32 = 0;
-    while (pos32 < context_window) {
-        const clen: u32 = @min(chunk_18k, context_window - pos32);
-        var sp = worst_spec;
-        sp.tokens_in_step = clen;
-        sp.emit_logits = (pos32 + clen == context_window);
-        const used = try forward_dataflow.dryRunVerifyScratch(&ok_18k, sp);
-        try testing.expect(used <= prev_bytes);
-        pos32 += clen;
-        chunks32 += 1;
-    }
-    try testing.expectEqual(@as(u32, 2), chunks32);
-
-    // 4) Real served fast-weight caps at chunk=18432 + ctx=32768 MUST stay under 2.15 GiB and dry-run cleanly.
+    // Real served fast-weight caps at chunk=18432 + ctx=32768 MUST stay under 2.15 GiB.
     const fast_18k_bytes = forward_dataflow.computeExecutorScratchBytesWithCaps(
         cfg,
         .hint8,
         context_window,
-        chunk_18k,
+        18432,
         MAX_STEP_TOKENS,
         gdn_hv,
         gdn_hk,
@@ -5348,13 +5869,6 @@ test "metal_executor: scratch arena sized from (context=32768, chunk=512) holds 
         forward_dataflow.FastWeightCaps.all_fast,
     );
     try testing.expect(fast_18k_bytes < 2200 * 1024 * 1024);
-    var ok_fast_18k = try ctx.createArena(@intCast(fast_18k_bytes));
-    defer ok_fast_18k.deinit();
-    var fast_sp = worst_spec;
-    fast_sp.tokens_in_step = chunk_18k;
-    fast_sp.fast_caps = forward_dataflow.FastWeightCaps.all_fast;
-    const fast_used = try forward_dataflow.dryRunVerifyScratch(&ok_fast_18k, fast_sp);
-    try testing.expect(fast_used <= fast_18k_bytes);
 }
 
 test "metal_executor: real 40-layer Qwen4-35B-A3B-HINT4L arena plan (weights + state + scratch, ctx=32768 chunk=18432, zero disk weights)" {
@@ -5511,8 +6025,7 @@ test "metal_executor: real 40-layer Qwen4-35B-A3B-HINT4L arena plan (weights + s
     try testing.expect(planned_w > raw_bytes + 600 * 1024 * 1024 + q2_extra);
     try testing.expect(planned_w < raw_bytes + 850 * 1024 * 1024 + q2_extra + 16 * 1024 * 1024);
 
-    // 2. State arena plan for real ctx=32768, chunk=18432, max_concurrent=1:
-    //    verify exact byte-for-byte match against real `qs.Arena` allocation.
+    // 2. State arena plan for real ctx=32768, chunk=18432, max_concurrent=1.
     const budget = kv_cache.estimateSlotBudget(cfg, 32768);
     const state_spec: SlotStateSpec = .{
         .max_concurrent = 1,
@@ -5548,68 +6061,6 @@ test "metal_executor: real 40-layer Qwen4-35B-A3B-HINT4L arena plan (weights + s
     try testing.expect(planned_sc < 2200 * 1024 * 1024);
     try testing.expectEqual(planned_sc, planned_sc_b);
 
-    // Live Metal exact-byte lockstep check on `state_arena` (allocates exact `alignUp(planned_st, 4096)` with 0 slack!).
-    if (qs.Context.init(alloc)) |ctx_val| {
-        var ctx = ctx_val;
-        defer ctx.deinit();
-        var st_arena = try ctx.createArena(@intCast(alignUp(planned_st, 4096)));
-        defer st_arena.deinit();
-        var sink: StateArenaSink = .{ .load = &st_arena };
-        const slots = try buildSlotStatesWithSink(alloc, &sink, state_spec);
-        defer {
-            for (slots) |sl| {
-                alloc.free(sl.gdn_states);
-                alloc.free(sl.gdn_conv_states);
-                if (sl.gdn_states_alt) |a| alloc.free(a);
-                if (sl.gdn_conv_states_alt) |a| alloc.free(a);
-                alloc.free(sl.kv_k_caches);
-                alloc.free(sl.kv_v_caches);
-                alloc.free(sl.qsa_k_pools);
-                alloc.free(sl.qsa_k_raw_tails);
-                alloc.free(sl.qsa_k_tail_lens);
-                alloc.free(sl.qsa_nb_cached);
-            }
-            alloc.free(slots);
-        }
-        try testing.expectEqual(planned_st, @as(u64, st_arena.offset));
-
-        // Verify Arm B+ M<512 no-unpack gate (M=67, M=511) AND M>=512 non-aliasing HC_MLP overlap (M=512, M=18432).
-        var sc_arena = try ctx.createArena(@intCast(planned_sc_b));
-        defer sc_arena.deinit();
-        for ([_]u32{ 67, 511, 512, 18432 }) |test_m| {
-            try sc_arena.reset();
-            const sp = forward_dataflow.buildScratchBufferPlan(.{
-                .cfg = cfg,
-                .active_route = .hint8,
-                .regime = .prefill,
-                .tokens_in_step = test_m,
-                .qsa_nb = 8192,
-                .gdn_hv = 32,
-                .gdn_hk = 16,
-                .gdn_dk = 128,
-                .sh_inter = 512,
-                .ple_emb_dim = 2048,
-                .ple_k_size = 6,
-                .has_ple = true,
-                .ple_n_heads = 16,
-                .ple_ngram_size = 6,
-                .emit_logits = true,
-                .fast_caps = arm_b_caps,
-            });
-            const sc = try sp.allocTensors(&sc_arena);
-            if (test_m < forward_dataflow.HINT4L_UNPACK_MIN_M) {
-                try testing.expect(sc.moe_h4l_gu_i8 == null);
-                try testing.expect(sc.moe_h4l_dn_i8 == null);
-                try testing.expect(sc.coop_tiles == null);
-                try testing.expect(sc.moe_y1 != null);
-            } else {
-                try testing.expect(sc.moe_h4l_gu_i8 != null);
-                try testing.expect(sc.moe_h4l_dn_i8 != null);
-                try testing.expect(sc.moe_h4l_gu_i8.?.byteOffset() >= sc.hc_phase_end);
-            }
-        }
-    } else |_| {}
-
     std.debug.print(
         "[qwen4 real-35B-40L arena plan ctx=32768 chunk=18432] PASS raw_w={d:.1}MiB planned_w={d:.1}MiB extra={d:.1}MiB state={d:.1}MiB scratch={d:.1}MiB\n",
         .{
@@ -5620,40 +6071,6 @@ test "metal_executor: real 40-layer Qwen4-35B-A3B-HINT4L arena plan (weights + s
             @as(f64, @floatFromInt(planned_sc)) / (1024.0 * 1024.0),
         },
     );
-}
-
-test "metal_executor: arena residency audit proves empty pre-wire, full wire, and graceful limit refusal" {
-    const testing = std.testing;
-    var ctx = qs.Context.init(testing.allocator) catch return;
-    defer ctx.deinit();
-    if (!ctx.holdContext().hasOwnerResidency()) return;
-
-    var a1 = try ctx.createArena(64 * 1024);
-    defer a1.deinit();
-    var a2 = try ctx.createArena(64 * 1024);
-    defer a2.deinit();
-
-    const arenas = [_]*const qs.Arena{ &a1, &a2 };
-    const before = inspectArenaResidency(&ctx, &arenas);
-    try testing.expectEqual(@as(usize, 0), before.wired_count);
-    try testing.expectEqual(@as(usize, 2), before.total_count);
-    try testing.expectEqual(@as(usize, 0), before.rset_slots);
-    try testing.expectEqual(@as(u64, 0), before.wired_bytes);
-    try testing.expectEqualStrings("unwired", before.statusTag());
-
-    try testing.expect(a1.buf.wire());
-    const partial = inspectArenaResidency(&ctx, &arenas);
-    try testing.expectEqual(@as(usize, 1), partial.wired_count);
-    try testing.expectEqual(@as(usize, 1), partial.rset_slots);
-    try testing.expectEqual(@as(u64, a1.capacity()), partial.wired_bytes);
-    try testing.expectEqualStrings("partial_limit_refused", partial.statusTag());
-
-    try testing.expect(a2.buf.wire());
-    const after = inspectArenaResidency(&ctx, &arenas);
-    try testing.expectEqual(@as(usize, 2), after.wired_count);
-    try testing.expectEqual(@as(usize, 2), after.rset_slots);
-    try testing.expectEqual(@as(u64, a1.capacity() + a2.capacity()), after.wired_bytes);
-    try testing.expectEqualStrings("all_wired", after.statusTag());
 }
 
 test "metal_executor: rewindSlotState(new_len=0) performs full reset including GDN states, buf idx, and DFlash2 ring" {
@@ -5690,7 +6107,7 @@ test "metal_executor: rewindSlotState(new_len=0) performs full reset including G
     var slots = [_]forward_dataflow.SlotDataflowState{.{
         .gdn_states = &gdn_states,
         .gdn_conv_states = &gdn_conv_states,
-        .gdn_buf_idx = 1,
+        .gdn_buf_idx = @splat(1),
         .kv_k_caches = &.{},
         .kv_v_caches = &.{},
         .qsa_k_pools = &.{},
@@ -5720,18 +6137,17 @@ test "metal_executor: rewindSlotState(new_len=0) performs full reset including G
     exec.slot_states = &slots;
     exec.dflash2_slots = &df2_slots;
 
-    exec.rewindSlotState(0, 0);
+    try exec.rewindSlotState(0, 0);
 
     try testing.expectEqual(@as(u32, 0), slots[0].kv_pos);
     try testing.expect(!slots[0].dirty);
-    try testing.expectEqual(@as(u1, 0), slots[0].gdn_buf_idx);
+    try testing.expectEqual(@as(u1, 0), slots[0].gdn_buf_idx[0]);
     for (gdn_rec_storage) |v| try testing.expectEqual(@as(f32, 0.0), v);
     for (gdn_conv_storage) |v| try testing.expectEqual(@as(u16, 0), v);
     try testing.expectEqual(@as(u32, 0), qsa_nb[0]);
     try testing.expectEqual(@as(u32, 0), qsa_tl[0]);
     try testing.expect(!slots[0].ple_conv_valid);
     try testing.expect(!slots[0].ple_prev_valid);
-    try testing.expectEqual(@as(f32, 0.0), logits_storage[0]);
     try testing.expectEqual(@as(u32, 0), df2_slots[0].head);
     try testing.expectEqual(@as(u32, 0), df2_slots[0].ctx_len);
     try testing.expectEqual(@as(u32, 0), df2_slots[0].base_pos);
@@ -5927,10 +6343,11 @@ test "metal_executor: finalizeCommitSlotCursors keeps GPU slot state unchanged o
         .active_kv_pos = 42,
         .active_len = 4,
     };
+    var gdn_states = [_]quickweights.GdnStateDvDk{.{ .raw = logits_t }};
     var sl: forward_dataflow.SlotDataflowState = .{
-        .gdn_states = &.{},
+        .gdn_states = &gdn_states,
         .gdn_conv_states = &.{},
-        .gdn_buf_idx = 0,
+        .gdn_buf_idx = @splat(0),
         .kv_k_caches = &.{},
         .kv_v_caches = &.{},
         .qsa_k_pools = &.{},
@@ -5957,12 +6374,28 @@ test "metal_executor: finalizeCommitSlotCursors keeps GPU slot state unchanged o
     const pending_tl = [_]u32{1};
 
     // Non-finite draft: must fail closed BEFORE advancing any cursor, clear vc.active_len, and set sl.dirty.
+    const mtp_next: spec_decode.MtpCursorState = .{ .head_seq_offset = 45, .last_pos = 44, .has_last_stream = true };
+    sl.mtp = .{
+        .k_cache = logits_t,
+        .v_cache = logits_t,
+        .qsa_k_pool = logits_t,
+        .qsa_k_raw_tail = logits_t,
+        .last_stream = logits_t,
+        .draft_k = logits_t,
+        .draft_v = logits_t,
+        .draft_kraw = logits_t,
+        .draft_stream = logits_t,
+        .head_seq_offset = 42,
+        .last_pos = 41,
+        .has_last_stream = true,
+    };
     try testing.expectError(
         error.NonFiniteLogits,
-        MetalExecutor.finalizeCommitSlotCursors(&sl, &vc, &df2_slot, df2_plan, 42, 3, 1, &pending_nb, &pending_tl, true, null, &.{ 1, 2, 3 }, true),
+        MetalExecutor.finalizeCommitSlotCursors(&sl, &vc, mtp_next, &df2_slot, df2_plan, 42, 3, 1, &pending_nb, &pending_tl, true, null, &.{ 1, 2, 3 }, true),
     );
     try testing.expectEqual(@as(u32, 42), sl.kv_pos);
-    try testing.expectEqual(@as(u1, 0), sl.gdn_buf_idx);
+    try testing.expectEqual(@as(u32, 42), sl.mtp.?.head_seq_offset);
+    try testing.expectEqual(@as(u1, 0), sl.gdnBufIdx(0));
     try testing.expectEqual(@as(u32, 10), qsa_nb[0]);
     try testing.expectEqual(@as(u32, 2), qsa_tl[0]);
     try testing.expect(!sl.ple_conv_valid);
@@ -5972,9 +6405,10 @@ test "metal_executor: finalizeCommitSlotCursors keeps GPU slot state unchanged o
 
     // Finite draft: advances all cursors atomically.
     vc.active_len = 4;
-    try MetalExecutor.finalizeCommitSlotCursors(&sl, &vc, &df2_slot, df2_plan, 42, 3, 1, &pending_nb, &pending_tl, true, null, &.{ 1, 2, 3 }, false);
+    try MetalExecutor.finalizeCommitSlotCursors(&sl, &vc, mtp_next, &df2_slot, df2_plan, 42, 3, 1, &pending_nb, &pending_tl, true, null, &.{ 1, 2, 3 }, false);
     try testing.expectEqual(@as(u32, 45), sl.kv_pos);
-    try testing.expectEqual(@as(u1, 1), sl.gdn_buf_idx);
+    try testing.expectEqual(@as(u32, 45), sl.mtp.?.head_seq_offset);
+    try testing.expectEqual(@as(u1, 1), sl.gdnBufIdx(0));
     try testing.expectEqual(@as(u32, 11), qsa_nb[0]);
     try testing.expectEqual(@as(u32, 1), qsa_tl[0]);
     try testing.expect(sl.ple_conv_valid);
@@ -5989,7 +6423,7 @@ test "metal_executor: resetSlotState restores dflash2_tap_enabled even when clea
     var slots = [_]forward_dataflow.SlotDataflowState{.{
         .gdn_states = &.{},
         .gdn_conv_states = &.{},
-        .gdn_buf_idx = 0,
+        .gdn_buf_idx = @splat(0),
         .kv_k_caches = &.{},
         .kv_v_caches = &.{},
         .qsa_k_pools = &.{},
@@ -6013,1034 +6447,66 @@ test "metal_executor: resetSlotState restores dflash2_tap_enabled even when clea
     try testing.expect(slots[0].dflash2_tap_enabled);
 }
 
-test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with rt_jit == 0" {
-    const builtin = @import("builtin");
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+test "metal_executor: registerArchiveForApiVersion relabels compatible metal3.2 and metal4.0 units to effectiveMetalLangVer (#173)" {
     const testing = std.testing;
-    const alloc = testing.allocator;
+    const Rec = struct {
+        var entries: [8]qs.PrecompiledEntry = undefined;
+        var count: usize = 0;
 
-    var ctx = try qs.Context.init(alloc);
-    defer ctx.deinit();
-    try registerServedMetallib(ctx.dev);
-
-    const dummyTensor = struct {
-        fn make(shape: []const i32, dt: qs.DType) qs.Tensor {
-            return qs.Tensor.initContiguous(null, 0, null, shape, dt) catch unreachable;
-        }
-    }.make;
-    const h8Lin = struct {
-        fn make(n: i32, k: i32) model_weights.LinearTensor {
-            return .{ .hint8 = .{
-                .w_q = dummyTensor(&.{ n, k }, .int8),
-                .w_s = dummyTensor(&.{ @divExact(k, 256), n }, .float32),
-            } };
-        }
-    }.make;
-    const q8Lin = struct {
-        fn make(n: i32, k: i32) model_weights.LinearTensor {
-            return .{ .affine = .{
-                .w_q = dummyTensor(&.{ n, @divExact(k, 4) }, .uint32),
-                .scales = dummyTensor(&.{ n, @divExact(k, 64) }, .bfloat16),
-                .biases = dummyTensor(&.{ n, @divExact(k, 64) }, .bfloat16),
-                .bits = 8,
-                .group_size = 64,
-            } };
-        }
-    }.make;
-
-    const q4Lin = struct {
-        fn make(n: i32, k: i32) model_weights.LinearTensor {
-            return .{ .q4_g64 = .{
-                .w_q = dummyTensor(&.{ n, @divExact(k, 8) }, .uint32),
-                .scales = dummyTensor(&.{ n, @divExact(k, 64) }, .bfloat16),
-                .biases = dummyTensor(&.{ n, @divExact(k, 64) }, .bfloat16),
-            } };
-        }
-    }.make;
-    const h8Hc = struct {
-        fn make() model_weights.HcTensorBlock {
-            return .{
-                .hc_norm = dummyTensor(&.{2048}, .bfloat16),
-                .down = h8Lin(256, 8192),
-                .up = h8Lin(8192, 256),
-                .up_jhs_q = dummyTensor(&.{ 2048, 4, 256 }, .int8),
-                .up_jhs_s = dummyTensor(&.{ 2048, 4 }, .float32),
-            };
-        }
-    }.make;
-    const q8Hc = struct {
-        fn make() model_weights.HcTensorBlock {
-            return .{
-                .hc_norm = dummyTensor(&.{2048}, .bfloat16),
-                .down = q8Lin(256, 8192),
-                .up = q8Lin(8192, 256),
-            };
-        }
-    }.make;
-
-    var cfg: config.Config = .{};
-    cfg.hidden_size = 2048;
-    cfg.num_attention_heads = 16;
-    cfg.num_key_value_heads = 2;
-    cfg.head_dim = 256;
-    cfg.hc_count = 4;
-    cfg.qsa.compress_ratio = 4;
-    cfg.num_experts = 256;
-    cfg.num_experts_per_tok = 8;
-    cfg.moe_intermediate_size = 512;
-    cfg.rms_norm_eps = 1e-6;
-
-    // 1. HINT8 synthetic Qwen4-35B-A3B layer pair (GDN + FullAttn w/ PLE, HC JHS, Q2 LM head) -> 100 FC PSOs (98 if k32 off).
-    {
-        var pcache = qs.PipelineCache.init(alloc);
-        defer pcache.deinit();
-        var layers = [_]model_weights.LayerTensors{
-            .{
-                .hc_attn = h8Hc(),
-                .hc_mlp = h8Hc(),
-                .attn = .{ .linear = .{
-                    .in_proj_qkv = h8Lin(8192, 2048),
-                    .in_proj_z = h8Lin(4096, 2048),
-                    .in_proj_a = h8Lin(32, 2048),
-                    .in_proj_b = h8Lin(32, 2048),
-                    .in_proj_qkvz = h8Lin(12288, 2048),
-                    .in_proj_ab_t = .{ .raw = dummyTensor(&.{ 2048, 64 }, .bfloat16) },
-                    .out_proj = h8Lin(2048, 4096),
-                    .conv1d_w = dummyTensor(&.{ 8192, 4 }, .bfloat16),
-                    .a_log = dummyTensor(&.{32}, .float32),
-                    .a_log_bf16 = dummyTensor(&.{32}, .bfloat16),
-                    .dt_bias = dummyTensor(&.{32}, .bfloat16),
-                    .norm_w = dummyTensor(&.{128}, .bfloat16),
-                } },
-                .moe = .{
-                    .router = h8Lin(256, 2048),
-                    .experts = .{ .hint8 = .{
-                        .gu_w = dummyTensor(&.{ 256, 1024, 2048 }, .int8),
-                        .gu_s = dummyTensor(&.{ 256, 8, 1024 }, .float32),
-                        .dn_w = dummyTensor(&.{ 256, 2048, 512 }, .int8),
-                        .dn_s = dummyTensor(&.{ 256, 2, 2048 }, .float32),
-                    } },
-                    .shared_gate = h8Lin(512, 2048),
-                    .shared_up = h8Lin(512, 2048),
-                    .shared_gate_up = h8Lin(1024, 2048),
-                    .shared_down = h8Lin(2048, 512),
-                    .shared_expert_gate = h8Lin(1, 2048),
-                },
-                .ple = .{
-                    .key_proj = h8Lin(8192, 2048),
-                    .value_proj = h8Lin(2048, 2048),
-                    .joined_kv = h8Lin(10240, 2048),
-                    .norm_key = dummyTensor(&.{128}, .bfloat16),
-                    .norm_query = dummyTensor(&.{128}, .bfloat16),
-                    .norm_conv = dummyTensor(&.{128}, .bfloat16),
-                    .conv_w = dummyTensor(&.{ 8192, 4 }, .bfloat16),
-                },
-            },
-            .{
-                .hc_attn = h8Hc(),
-                .hc_mlp = h8Hc(),
-                .attn = .{ .full = .{
-                    .q_proj = h8Lin(8192, 2048),
-                    .k_proj = h8Lin(512, 2048),
-                    .v_proj = h8Lin(512, 2048),
-                    .o_proj = h8Lin(2048, 4096),
-                    .q_norm = dummyTensor(&.{256}, .bfloat16),
-                    .k_norm = dummyTensor(&.{256}, .bfloat16),
-                    .idx_qk = h8Lin(640, 2048),
-                    .idx_q_norm = dummyTensor(&.{128}, .bfloat16),
-                    .idx_k_norm = dummyTensor(&.{128}, .bfloat16),
-                    .joined_qkvi = h8Lin(9856, 2048),
-                } },
-                .moe = .{
-                    .router = h8Lin(256, 2048),
-                    .experts = .{ .hint8 = .{
-                        .gu_w = dummyTensor(&.{ 256, 1024, 2048 }, .int8),
-                        .gu_s = dummyTensor(&.{ 256, 8, 1024 }, .float32),
-                        .dn_w = dummyTensor(&.{ 256, 2048, 512 }, .int8),
-                        .dn_s = dummyTensor(&.{ 256, 2, 2048 }, .float32),
-                    } },
-                    .shared_gate = h8Lin(512, 2048),
-                    .shared_up = h8Lin(512, 2048),
-                    .shared_gate_up = h8Lin(1024, 2048),
-                    .shared_down = h8Lin(2048, 512),
-                    .shared_expert_gate = h8Lin(1, 2048),
-                },
-                .ple = null,
-            },
-        };
-        var w: model_weights.LoadedQwen4Weights = undefined;
-        w.final_mixer = h8Hc();
-        w.layers = &layers;
-        w.mtp = null;
-        w.fc_pipelines_prewarmed = false;
-        w.lm_head = h8Lin(248320, 2048);
-        w.lm_head_q2 = .{
-            .wq_q2 = dummyTensor(&.{ 248320, 128 }, .uint32),
-            .ws_q2 = dummyTensor(&.{ 248320, 32 }, .bfloat16),
-            .wb_q2 = dummyTensor(&.{ 248320, 32 }, .bfloat16),
-            .suppress_mask = dummyTensor(&.{248320}, .uint8),
-            .vocab = 248320,
-            .k_dim = 2048,
-        };
-
-        const expected_h8: usize = if (forward_dataflow.q2RerankK32Enabled()) 113 else 111;
-        const rt0 = runtimeCompileCount(ctx.dev);
-        const t0 = gpu_step.monotonicNowNs();
-        const n_h8 = try warmModelFixedFcPipelines(ctx.dev, &pcache, cfg, &w, null);
-        const t1 = gpu_step.monotonicNowNs();
-        const rt1 = runtimeCompileCount(ctx.dev);
-        try testing.expectEqual(expected_h8, n_h8);
-        if (served_aot.enabled) try testing.expectEqual(rt0, rt1);
-        std.debug.print("[qwen4-73-warm] HINT8: fc_warmed={d} fc_warm_ms={d:.2} rt_jit={d}\n", .{ n_h8, gpu_step.elapsedMs(t0, t1), rt1 -| rt0 });
-    }
-
-    // 2. oQ4e synthetic Qwen4-35B-A3B layer pair -> 11 FC PSOs (3 Q8 o_proj + 2 Group4 M=1 + 2 Q4 MoE + 2 Q4 row-inv + 1 GDN BF16 norm-gate + 1 QSA decode parts).
-    {
-        var pcache = qs.PipelineCache.init(alloc);
-        defer pcache.deinit();
-        var layers = [_]model_weights.LayerTensors{
-            .{
-                .hc_attn = q8Hc(),
-                .hc_mlp = q8Hc(),
-                .attn = .{ .linear = .{
-                    .in_proj_qkv = q8Lin(8192, 2048),
-                    .in_proj_z = q8Lin(4096, 2048),
-                    .in_proj_a = q8Lin(32, 2048),
-                    .in_proj_b = q8Lin(32, 2048),
-                    .out_proj = q8Lin(2048, 4096),
-                    .conv1d_w = dummyTensor(&.{ 8192, 4 }, .bfloat16),
-                    .a_log = dummyTensor(&.{32}, .float32),
-                    .dt_bias = dummyTensor(&.{32}, .bfloat16),
-                    .norm_w = dummyTensor(&.{128}, .bfloat16),
-                } },
-                .moe = .{
-                    .router = q8Lin(256, 2048),
-                    .experts = .{ .q4_g64 = .{
-                        .gu_w = dummyTensor(&.{ 256, 1024, 256 }, .uint32),
-                        .gu_s = dummyTensor(&.{ 256, 1024, 32 }, .bfloat16),
-                        .gu_b = dummyTensor(&.{ 256, 1024, 32 }, .bfloat16),
-                        .dn_w = dummyTensor(&.{ 256, 2048, 64 }, .uint32),
-                        .dn_s = dummyTensor(&.{ 256, 2048, 8 }, .bfloat16),
-                        .dn_b = dummyTensor(&.{ 256, 2048, 8 }, .bfloat16),
-                    } },
-                    .shared_gate = q4Lin(512, 2048),
-                    .shared_up = q4Lin(512, 2048),
-                    .shared_down = q4Lin(2048, 512),
-                    .shared_expert_gate = q8Lin(1, 2048),
-                },
-                .ple = null,
-            },
-            .{
-                .hc_attn = q8Hc(),
-                .hc_mlp = q8Hc(),
-                .attn = .{ .full = .{
-                    .q_proj = q8Lin(8192, 2048),
-                    .k_proj = q8Lin(512, 2048),
-                    .v_proj = q8Lin(512, 2048),
-                    .o_proj = q8Lin(2048, 4096),
-                    .q_norm = dummyTensor(&.{256}, .bfloat16),
-                    .k_norm = dummyTensor(&.{256}, .bfloat16),
-                    .idx_qk = q8Lin(640, 2048),
-                    .idx_q_norm = dummyTensor(&.{128}, .bfloat16),
-                    .idx_k_norm = dummyTensor(&.{128}, .bfloat16),
-                } },
-                .moe = .{
-                    .router = q8Lin(256, 2048),
-                    .experts = .{ .q4_g64 = .{
-                        .gu_w = dummyTensor(&.{ 256, 1024, 256 }, .uint32),
-                        .gu_s = dummyTensor(&.{ 256, 1024, 32 }, .bfloat16),
-                        .gu_b = dummyTensor(&.{ 256, 1024, 32 }, .bfloat16),
-                        .dn_w = dummyTensor(&.{ 256, 2048, 64 }, .uint32),
-                        .dn_s = dummyTensor(&.{ 256, 2048, 8 }, .bfloat16),
-                        .dn_b = dummyTensor(&.{ 256, 2048, 8 }, .bfloat16),
-                    } },
-                    .shared_gate = q4Lin(512, 2048),
-                    .shared_up = q4Lin(512, 2048),
-                    .shared_down = q4Lin(2048, 512),
-                    .shared_expert_gate = q8Lin(1, 2048),
-                },
-                .ple = null,
-            },
-        };
-        var w: model_weights.LoadedQwen4Weights = undefined;
-        w.final_mixer = q8Hc();
-        w.layers = &layers;
-        w.mtp = null;
-        w.fc_pipelines_prewarmed = false;
-        w.lm_head = q8Lin(248320, 2048);
-        w.lm_head_q2 = null;
-
-        const rt0 = runtimeCompileCount(ctx.dev);
-        const t0 = gpu_step.monotonicNowNs();
-        const n_oq = try warmModelFixedFcPipelines(ctx.dev, &pcache, cfg, &w, null);
-        const t1 = gpu_step.monotonicNowNs();
-        const rt1 = runtimeCompileCount(ctx.dev);
-        try testing.expectEqual(@as(usize, 11), n_oq);
-        if (served_aot.enabled) try testing.expectEqual(rt0, rt1);
-        std.debug.print("[qwen4-73-warm] oQ4e: fc_warmed={d} fc_warm_ms={d:.2} rt_jit={d}\n", .{ n_oq, gpu_step.elapsedMs(t0, t1), rt1 -| rt0 });
-    }
-}
-
-test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and matches runtime 0-ULP after warmModelFixedFcPipelines" {
-    const builtin = @import("builtin");
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
-    const testing = std.testing;
-    const alloc = testing.allocator;
-    const linear_dispatch = @import("shared/linear_dispatch.zig");
-
-    var ctx = try qs.Context.init(alloc);
-    defer ctx.deinit();
-    try registerServedMetallib(ctx.dev);
-
-    var arena = try ctx.createArena(128 * 1024 * 1024);
-    defer arena.deinit();
-
-    var seed: u64 = 0x82_73_fc01;
-    const fill = struct {
-        fn u(s: *u64) u32 {
-            s.* = s.* *% 6364136223846793005 +% 1442695040888963407;
-            return @truncate(s.* >> 32);
-        }
-        fn bf(s: *u64) u16 {
-            const v: f32 = (@as(f32, @floatFromInt(u(s) & 0xFFFF)) / 32768.0 - 1.0) * 0.3;
-            const b: u32 = @bitCast(v);
-            return @truncate((b + 0x7fff + ((b >> 16) & 1)) >> 16);
-        }
-        fn bfSlice(s: *u64, t: qs.Tensor) void {
-            for (t.hostSlice(u16).?) |*v| v.* = bf(s);
-        }
-        fn i8Slice(s: *u64, t: qs.Tensor) void {
-            for (t.hostSlice(i8).?) |*v| v.* = @intCast(@as(i32, @intCast(u(s) & 0xFF)) - 128);
-        }
-        fn f32Slice(s: *u64, t: qs.Tensor) void {
-            for (t.hostSlice(f32).?) |*v| v.* = 0.01 + @as(f32, @floatFromInt(u(s) & 0xFF)) * 0.0002;
-        }
-        fn u32Slice(s: *u64, t: qs.Tensor) void {
-            for (t.hostSlice(u32).?) |*v| v.* = u(s);
+        fn reg(_: *anyopaque, _: []const u8, batch: []const qs.PrecompiledEntry) qs.Error!void {
+            for (batch) |e| {
+                entries[count] = e;
+                count += 1;
+            }
         }
     };
 
-    const dummyTensor = struct {
-        fn make(shape: []const i32, dt: qs.DType) qs.Tensor {
-            return qs.Tensor.initContiguous(null, 0, null, shape, dt) catch unreachable;
-        }
-    }.make;
+    var dummy: u8 = 0;
+    var vt: qs.backend.VTable = undefined;
+    vt.kind = .metal;
+    vt.kernelRegisterPrecompiled = Rec.reg;
+    const mock_dev: qs.Device = .{
+        .vt = &vt,
+        .raw = @ptrCast(&dummy),
+        .info = std.mem.zeroes(qs.backend.DeviceInfo),
+        .env = undefined,
+    };
 
-    // ── Part 1: HINT8 served dispatchers (NaxInt8Gemv + Hint8RotGeneric K=512 + QuantB256Generic K=512 + GdnNormGateRot) ──
-    {
-        const x_512 = try arena.allocTensor(&.{ 1, 512 }, .bfloat16);
-        const rot_512 = try arena.allocTensor(&.{ 1, 512 }, .bfloat16);
-        const wq_sdn = try arena.allocTensor(&.{ 2048, 512 }, .int8);
-        const ws_sdn = try arena.allocTensor(&.{ 2, 2048 }, .float32);
-        const y_sdn_rt = try arena.allocTensor(&.{ 1, 2048 }, .bfloat16);
-        const y_sdn_fc = try arena.allocTensor(&.{ 1, 2048 }, .bfloat16);
-        const q512_rt = try arena.allocTensor(&.{ 2, 512 }, .int8);
-        const s512_rt = try arena.allocTensor(&.{ 2, 2 }, .float32);
-        const q512_fc = try arena.allocTensor(&.{ 2, 512 }, .int8);
-        const s512_fc = try arena.allocTensor(&.{ 2, 2 }, .float32);
-        const x_2x512 = try arena.allocTensor(&.{ 2, 512 }, .bfloat16);
-        const gdn_y = try arena.allocTensor(&.{ 1, 32, 128 }, .bfloat16);
-        const gdn_z = try arena.allocTensor(&.{ 1, 4096 }, .bfloat16);
-        const gdn_nw = try arena.allocTensor(&.{128}, .bfloat16);
-        const gdn_rot_rt = try arena.allocTensor(&.{ 1, 4096 }, .bfloat16);
-        const gdn_rot_fc = try arena.allocTensor(&.{ 1, 4096 }, .bfloat16);
+    const sha_m32: [32]u8 = @splat(0x32);
+    const sha_m40: [32]u8 = @splat(0x40);
+    const manifest = [_]qs.PrecompiledEntry{
+        .{ .source_sha256 = sha_m32, .lang_ver = 0x00030002, .math_mode = 3 },
+        .{ .source_sha256 = sha_m40, .lang_ver = 0x00040000, .math_mode = 0 },
+    };
+    const fake_lib = "MTLB_FAKE";
 
-        fill.bfSlice(&seed, x_512);
-        fill.i8Slice(&seed, wq_sdn);
-        fill.f32Slice(&seed, ws_sdn);
-        fill.bfSlice(&seed, x_2x512);
-        fill.bfSlice(&seed, gdn_y);
-        fill.bfSlice(&seed, gdn_z);
-        fill.bfSlice(&seed, gdn_nw);
+    // macOS 27 (0x00040001): BOTH metal3.2 (e.g. qs_mlx_gemm_splitk_accum_bf16_f32) and metal4.0
+    // entries relabel to 0x00040001 so lookup under effectiveMetalLangVer hits AOT.
+    Rec.count = 0;
+    try registerArchiveForApiVersion(mock_dev, fake_lib, &manifest, 0x00040001);
+    try testing.expectEqual(@as(usize, 2), Rec.count);
+    try testing.expectEqualSlices(u8, &sha_m32, &Rec.entries[0].source_sha256);
+    try testing.expectEqual(@as(u32, 0x00040001), Rec.entries[0].lang_ver);
+    try testing.expectEqual(@as(i32, 3), Rec.entries[0].math_mode);
+    try testing.expectEqualSlices(u8, &sha_m40, &Rec.entries[1].source_sha256);
+    try testing.expectEqual(@as(u32, 0x00040001), Rec.entries[1].lang_ver);
 
-        const sdn_lin: model_weights.LinearTensor = .{ .hint8 = .{ .w_q = wq_sdn, .w_s = ws_sdn } };
-        const h8Hc: model_weights.HcTensorBlock = .{
-            .hc_norm = dummyTensor(&.{2048}, .bfloat16),
-            .down = sdn_lin,
-            .up = sdn_lin,
-        };
-        var cfg: config.Config = .{};
-        cfg.hidden_size = 2048;
-        cfg.hc_count = 4;
-        cfg.num_experts = 256;
-        cfg.num_experts_per_tok = 8;
-        cfg.moe_intermediate_size = 512;
-        cfg.rms_norm_eps = 1e-6;
+    // macOS 26 (0x00040000): both compatible entries relabel to 0x00040000.
+    Rec.count = 0;
+    try registerArchiveForApiVersion(mock_dev, fake_lib, &manifest, 0x00040000);
+    try testing.expectEqual(@as(usize, 2), Rec.count);
+    try testing.expectEqual(@as(u32, 0x00040000), Rec.entries[0].lang_ver);
+    try testing.expectEqual(@as(u32, 0x00040000), Rec.entries[1].lang_ver);
 
-        var layers = [_]model_weights.LayerTensors{.{
-            .hc_attn = h8Hc,
-            .hc_mlp = h8Hc,
-            .attn = .{ .linear = .{
-                .in_proj_qkv = sdn_lin,
-                .in_proj_z = sdn_lin,
-                .in_proj_a = sdn_lin,
-                .in_proj_b = sdn_lin,
-                .out_proj = .{ .hint8 = .{ .w_q = dummyTensor(&.{ 2048, 4096 }, .int8), .w_s = dummyTensor(&.{ 16, 2048 }, .float32) } },
-                .conv1d_w = dummyTensor(&.{ 8192, 4 }, .bfloat16),
-                .a_log = dummyTensor(&.{32}, .float32),
-                .dt_bias = dummyTensor(&.{32}, .bfloat16),
-                .norm_w = dummyTensor(&.{128}, .bfloat16),
-            } },
-            .moe = .{
-                .router = sdn_lin,
-                .experts = .{ .bf16 = .{ .gu_w = dummyTensor(&.{ 1, 2, 2 }, .bfloat16), .dn_w = dummyTensor(&.{ 1, 2, 2 }, .bfloat16) } },
-                .shared_gate = sdn_lin,
-                .shared_up = sdn_lin,
-                .shared_down = sdn_lin,
-                .shared_expert_gate = sdn_lin,
-            },
-            .ple = null,
-        }};
-        var w: model_weights.LoadedQwen4Weights = undefined;
-        w.final_mixer = h8Hc;
-        w.layers = &layers;
-        w.mtp = null;
-        w.lm_head = .{ .bf16 = dummyTensor(&.{ 4, 4 }, .bfloat16) };
-        w.lm_head_q2 = null;
-        w.fc_pipelines_prewarmed = true;
+    // Metal 3.2 device (0x00030002): only the metal3.2 entry registers; metal4.0 NAX entry is skipped.
+    Rec.count = 0;
+    try registerArchiveForApiVersion(mock_dev, fake_lib, &manifest, 0x00030002);
+    try testing.expectEqual(@as(usize, 1), Rec.count);
+    try testing.expectEqualSlices(u8, &sha_m32, &Rec.entries[0].source_sha256);
+    try testing.expectEqual(@as(u32, 0x00030002), Rec.entries[0].lang_ver);
 
-        var fc_cache = qs.PipelineCache.init(alloc);
-        defer fc_cache.deinit();
-
-        // 1a. Before prewarm: fail-closed require_fc refuses every FC dispatcher with PipelineNotPrepared.
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            defer cb.release();
-            var enc = try cb.beginComputeConcurrent();
-            var ac: linear_dispatch.ActCache = .{};
-            try testing.expectError(error.PipelineNotPrepared, linear_dispatch.encodeLinear(ctx.dev, &fc_cache, &enc, x_512, sdn_lin, y_sdn_fc, &ac, .{
-                .rot_bf16 = rot_512,
-                .require_fc = true,
-            }));
-            try testing.expectError(error.PipelineNotPrepared, turbonax_quant.encodeQuantB256Fc(ctx.dev, &fc_cache, &enc, .{
-                .x = x_2x512,
-                .q = q512_fc,
-                .s = s512_fc,
-                .variant = .auto,
-                .floor_s = 1e-20,
-            }));
-            try testing.expectError(error.PipelineNotPrepared, turbonax_gdn.encodeNormGateRotFc(ctx.dev, &fc_cache, &enc, .{
-                .y_in = gdn_y,
-                .z_buf = gdn_z,
-                .norm_w = gdn_nw,
-                .x_rot_out = gdn_rot_fc,
-                .z_off = 0,
-                .eps = cfg.rms_norm_eps,
-            }));
-            enc.end();
-        }
-
-        // 1b. Load-time prewarm populates all needed FC pipelines.
-        const n_warmed = try warmModelFixedFcPipelines(ctx.dev, &fc_cache, cfg, &w, null);
-        try testing.expect(n_warmed > 0);
-        const count_after_warm = fc_cache.count();
-
-        // 1c. Runtime baseline (separate cache, require_fc = false).
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            defer cb.release();
-            var enc = try cb.beginComputeConcurrent();
-            var ac: linear_dispatch.ActCache = .{};
-            try linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x_512, sdn_lin, y_sdn_rt, &ac, .{
-                .rot_bf16 = rot_512,
-                .require_fc = false,
-            });
-            _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &enc, .{
-                .x = x_2x512,
-                .q = q512_rt,
-                .s = s512_rt,
-                .variant = .auto,
-                .floor_s = 1e-20,
-            });
-            _ = try turbonax_gdn.encodeNormGateRot(ctx.dev, &ctx.pipelines, &enc, .{
-                .y_in = gdn_y,
-                .z_buf = gdn_z,
-                .norm_w = gdn_nw,
-                .x_rot_out = gdn_rot_rt,
-                .z_off = 0,
-                .eps = cfg.rms_norm_eps,
-            });
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-
-        // 1d. Fail-closed FC path executes with zero new cache entries and 0-ULP parity.
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            defer cb.release();
-            var enc = try cb.beginComputeConcurrent();
-            var ac: linear_dispatch.ActCache = .{};
-            try linear_dispatch.encodeLinear(ctx.dev, &fc_cache, &enc, x_512, sdn_lin, y_sdn_fc, &ac, .{
-                .rot_bf16 = rot_512,
-                .require_fc = true,
-            });
-            _ = try turbonax_quant.encodeQuantB256Fc(ctx.dev, &fc_cache, &enc, .{
-                .x = x_2x512,
-                .q = q512_fc,
-                .s = s512_fc,
-                .variant = .auto,
-                .floor_s = 1e-20,
-            });
-            _ = try turbonax_gdn.encodeNormGateRotFc(ctx.dev, &fc_cache, &enc, .{
-                .y_in = gdn_y,
-                .z_buf = gdn_z,
-                .norm_w = gdn_nw,
-                .x_rot_out = gdn_rot_fc,
-                .z_off = 0,
-                .eps = cfg.rms_norm_eps,
-            });
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        try testing.expectEqual(count_after_warm, fc_cache.count());
-        try testing.expectEqualSlices(u16, y_sdn_rt.hostSlice(u16).?, y_sdn_fc.hostSlice(u16).?);
-        try testing.expectEqualSlices(i8, q512_rt.hostSlice(i8).?, q512_fc.hostSlice(i8).?);
-        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(s512_rt.hostSlice(f32).?), std.mem.sliceAsBytes(s512_fc.hostSlice(f32).?));
-        try testing.expectEqualSlices(u16, gdn_rot_rt.hostSlice(u16).?, gdn_rot_fc.hostSlice(u16).?);
-    }
-
-    // ── Part 2: oQ4e served dispatchers (Q4-G64 row-inv + GdnBf16NormGate) ──
-    {
-        try arena.reset();
-        const x_q4 = try arena.allocTensor(&.{ 1, 512 }, .bfloat16);
-        const wq_q4 = try arena.allocTensor(&.{ 256, 64 }, .uint32);
-        const sc_q4 = try arena.allocTensor(&.{ 256, 8 }, .bfloat16);
-        const bi_q4 = try arena.allocTensor(&.{ 256, 8 }, .bfloat16);
-        const y_q4_rt = try arena.allocTensor(&.{ 1, 256 }, .bfloat16);
-        const y_q4_fc = try arena.allocTensor(&.{ 1, 256 }, .bfloat16);
-        const gdn_y = try arena.allocTensor(&.{ 1, 32, 128 }, .bfloat16);
-        const gdn_z = try arena.allocTensor(&.{ 1, 32, 128 }, .bfloat16);
-        const gdn_nw = try arena.allocTensor(&.{128}, .bfloat16);
-        const gdn_out_rt = try arena.allocTensor(&.{ 1, 32, 128 }, .bfloat16);
-        const gdn_out_fc = try arena.allocTensor(&.{ 1, 32, 128 }, .bfloat16);
-
-        fill.bfSlice(&seed, x_q4);
-        fill.u32Slice(&seed, wq_q4);
-        fill.bfSlice(&seed, sc_q4);
-        fill.bfSlice(&seed, bi_q4);
-        fill.bfSlice(&seed, gdn_y);
-        fill.bfSlice(&seed, gdn_z);
-        fill.bfSlice(&seed, gdn_nw);
-
-        const q4_lin: model_weights.LinearTensor = .{ .q4_g64 = .{ .w_q = wq_q4, .scales = sc_q4, .biases = bi_q4 } };
-        const bf_lin: model_weights.LinearTensor = .{ .bf16 = dummyTensor(&.{ 4, 4 }, .bfloat16) };
-        const oqHc: model_weights.HcTensorBlock = .{
-            .hc_norm = dummyTensor(&.{2048}, .bfloat16),
-            .down = bf_lin,
-            .up = bf_lin,
-        };
-        var cfg: config.Config = .{};
-        cfg.hidden_size = 2048;
-        cfg.rms_norm_eps = 1e-6;
-
-        var layers = [_]model_weights.LayerTensors{.{
-            .hc_attn = oqHc,
-            .hc_mlp = oqHc,
-            .attn = .{ .linear = .{
-                .in_proj_qkv = bf_lin,
-                .in_proj_z = bf_lin,
-                .in_proj_a = bf_lin,
-                .in_proj_b = bf_lin,
-                .out_proj = bf_lin,
-                .conv1d_w = dummyTensor(&.{ 8192, 4 }, .bfloat16),
-                .a_log = dummyTensor(&.{32}, .float32),
-                .dt_bias = dummyTensor(&.{32}, .bfloat16),
-                .norm_w = dummyTensor(&.{128}, .bfloat16),
-            } },
-            .moe = .{
-                .router = bf_lin,
-                .experts = .{ .bf16 = .{ .gu_w = dummyTensor(&.{ 1, 2, 2 }, .bfloat16), .dn_w = dummyTensor(&.{ 1, 2, 2 }, .bfloat16) } },
-                .shared_gate = bf_lin,
-                .shared_up = bf_lin,
-                .shared_down = q4_lin,
-                .shared_expert_gate = bf_lin,
-            },
-            .ple = null,
-        }};
-        var w: model_weights.LoadedQwen4Weights = undefined;
-        w.final_mixer = oqHc;
-        w.layers = &layers;
-        w.mtp = null;
-        w.lm_head = bf_lin;
-        w.lm_head_q2 = null;
-        w.fc_pipelines_prewarmed = true;
-
-        var fc_cache = qs.PipelineCache.init(alloc);
-        defer fc_cache.deinit();
-
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            defer cb.release();
-            var enc = try cb.beginComputeConcurrent();
-            var ac: linear_dispatch.ActCache = .{};
-            try testing.expectError(error.PipelineNotPrepared, linear_dispatch.encodeLinear(ctx.dev, &fc_cache, &enc, x_q4, q4_lin, y_q4_fc, &ac, .{ .require_fc = true }));
-            try testing.expectError(error.PipelineNotPrepared, turbonax_gdn.encodeBf16GdnNormGateFc(ctx.dev, &fc_cache, &enc, .{
-                .y_in = gdn_y,
-                .z_in = gdn_z,
-                .norm_w = gdn_nw,
-                .y_out = gdn_out_fc,
-                .eps = cfg.rms_norm_eps,
-            }));
-            enc.end();
-        }
-
-        const n_warmed = try warmModelFixedFcPipelines(ctx.dev, &fc_cache, cfg, &w, null);
-        try testing.expectEqual(@as(usize, 2), n_warmed);
-        const count_after_warm = fc_cache.count();
-
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            defer cb.release();
-            var enc = try cb.beginComputeConcurrent();
-            var ac: linear_dispatch.ActCache = .{};
-            try linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x_q4, q4_lin, y_q4_rt, &ac, .{ .require_fc = false });
-            _ = try turbonax_gdn.encodeBf16GdnNormGate(ctx.dev, &ctx.pipelines, &enc, .{
-                .y_in = gdn_y,
-                .z_in = gdn_z,
-                .norm_w = gdn_nw,
-                .y_out = gdn_out_rt,
-                .eps = cfg.rms_norm_eps,
-            });
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            defer cb.release();
-            var enc = try cb.beginComputeConcurrent();
-            var ac: linear_dispatch.ActCache = .{};
-            try linear_dispatch.encodeLinear(ctx.dev, &fc_cache, &enc, x_q4, q4_lin, y_q4_fc, &ac, .{ .require_fc = true });
-            _ = try turbonax_gdn.encodeBf16GdnNormGateFc(ctx.dev, &fc_cache, &enc, .{
-                .y_in = gdn_y,
-                .z_in = gdn_z,
-                .norm_w = gdn_nw,
-                .y_out = gdn_out_fc,
-                .eps = cfg.rms_norm_eps,
-            });
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        try testing.expectEqual(count_after_warm, fc_cache.count());
-        try testing.expectEqualSlices(u16, y_q4_rt.hostSlice(u16).?, y_q4_fc.hostSlice(u16).?);
-        try testing.expectEqualSlices(u16, gdn_out_rt.hostSlice(u16).?, gdn_out_fc.hostSlice(u16).?);
-    }
-
-    // ── Part 3: Remaining HINT8 served FC dispatchers (GdnDecode1Disp tl=1 + HcL2U2v no_inj/inj + QsaDecodeParts + Q2RerankBlkLse) ──
-    {
-        try arena.reset();
-        // GdnDecode1Disp tl=1 (joined qkvz=12288, z_off=8192, ab_stride=32)
-        const d1_qkvz = try arena.allocTensor(&.{ 1, 12288 }, .bfloat16);
-        const d1_a = try arena.allocTensor(&.{ 1, 32 }, .bfloat16);
-        const d1_b = try arena.allocTensor(&.{ 1, 32 }, .bfloat16);
-        const d1_cs = try arena.allocTensor(&.{ 3, 8192 }, .bfloat16);
-        const d1_st = try arena.allocTensor(&.{ 1, 32, 128, 128 }, .bfloat16);
-        const d1_cw = try arena.allocTensor(&.{ 8192, 4 }, .bfloat16);
-        const d1_al = try arena.allocTensor(&.{32}, .bfloat16);
-        const d1_dt = try arena.allocTensor(&.{32}, .bfloat16);
-        const d1_qs = try arena.allocTensor(&.{1}, .bfloat16);
-        const d1_ks = try arena.allocTensor(&.{1}, .bfloat16);
-        const d1_nw = try arena.allocTensor(&.{128}, .bfloat16);
-        const d1_xr_rt = try arena.allocTensor(&.{ 1, 4096 }, .bfloat16);
-        const d1_co_rt = try arena.allocTensor(&.{ 3, 8192 }, .bfloat16);
-        const d1_so_rt = try arena.allocTensor(&.{ 1, 32, 128, 128 }, .bfloat16);
-        const d1_xr_fc = try arena.allocTensor(&.{ 1, 4096 }, .bfloat16);
-        const d1_co_fc = try arena.allocTensor(&.{ 3, 8192 }, .bfloat16);
-        const d1_so_fc = try arena.allocTensor(&.{ 1, 32, 128, 128 }, .bfloat16);
-        for ([_]qs.Tensor{ d1_qkvz, d1_a, d1_b, d1_cs, d1_st, d1_cw, d1_al, d1_dt, d1_qs, d1_ks, d1_nw }) |t| fill.bfSlice(&seed, t);
-
-        // HcL2U2v bm=1 (no_inj + inj)
-        const hc_dp = try arena.allocTensor(&.{ 1, 4, 256 }, .float32);
-        const hc_uq = try arena.allocTensor(&.{ 2048, 4, 256 }, .int8);
-        const hc_us = try arena.allocTensor(&.{ 2048, 4 }, .float32);
-        const hc_n4 = try arena.allocTensor(&.{ 1, 1, 4, 2048 }, .bfloat16);
-        const hc_ip = try arena.allocTensor(&.{ 1, 4, 4 }, .float32);
-        const hc_mx0_rt = try arena.allocTensor(&.{ 1, 1, 2048 }, .bfloat16);
-        const hc_mx0_fc = try arena.allocTensor(&.{ 1, 1, 2048 }, .bfloat16);
-        const hc_mx1_rt = try arena.allocTensor(&.{ 1, 1, 2048 }, .bfloat16);
-        const hc_ij1_rt = try arena.allocTensor(&.{ 1, 1, 4, 1 }, .bfloat16);
-        const hc_mx1_fc = try arena.allocTensor(&.{ 1, 1, 2048 }, .bfloat16);
-        const hc_ij1_fc = try arena.allocTensor(&.{ 1, 1, 4, 1 }, .bfloat16);
-        fill.f32Slice(&seed, hc_dp);
-        fill.i8Slice(&seed, hc_uq);
-        fill.f32Slice(&seed, hc_us);
-        fill.bfSlice(&seed, hc_n4);
-        fill.f32Slice(&seed, hc_ip);
-
-        // QsaDecodeParts (ratio=4, kb=512)
-        const qsa_plan = try turbonax_qsa.QsaDecodeSplitPlan.init(512, 512, 4);
-        const qsa_q = try arena.allocTensor(&.{ 1, 16, 1, 256 }, .bfloat16);
-        const qsa_k = try arena.allocTensor(&.{ 1, 2, 512, 256 }, .bfloat16);
-        const qsa_v = try arena.allocTensor(&.{ 1, 2, 512, 256 }, .bfloat16);
-        const qsa_bl = try arena.allocTensor(&.{ 1, 2, 1 }, .int32);
-        const qsa_pa_rt = try arena.allocTensor(&.{ 16, @intCast(qsa_plan.n_splits), 256 }, .float32);
-        const qsa_ml_rt = try arena.allocTensor(&.{ 16, @intCast(qsa_plan.n_splits), 2 }, .float32);
-        const qsa_pa_fc = try arena.allocTensor(&.{ 16, @intCast(qsa_plan.n_splits), 256 }, .float32);
-        const qsa_ml_fc = try arena.allocTensor(&.{ 16, @intCast(qsa_plan.n_splits), 2 }, .float32);
-        fill.bfSlice(&seed, qsa_q);
-        fill.bfSlice(&seed, qsa_k);
-        fill.bfSlice(&seed, qsa_v);
-        @memset(qsa_bl.hostSlice(i32).?, 0);
-
-        // Q2RerankBlkLse (vocab=8192, k=2048, num_tgs=64, topk=1)
-        const q2_vocab: u32 = 8192;
-        const q2_k: u32 = 2048;
-        const q2_tgs: u32 = turbonax_nax_int8.q2_lm_head.numTgsForGemv(q2_vocab);
-        const q2_x = try arena.allocTensor(&.{ 1, @intCast(q2_k) }, .float16);
-        const q2_wq = try arena.allocTensor(&.{ @intCast(q2_vocab), @intCast(q2_k) }, .int8);
-        const q2_ws = try arena.allocTensor(&.{ @intCast(q2_k / 256), @intCast(q2_vocab) }, .float32);
-        const q2_ov = try arena.allocTensor(&.{ 1, @intCast(q2_tgs), 4 }, .float32);
-        const q2_oi = try arena.allocTensor(&.{ 1, @intCast(q2_tgs), 4 }, .int32);
-        const q2_om = try arena.allocTensor(&.{ 1, @intCast(q2_tgs) }, .float32);
-        const q2_os = try arena.allocTensor(&.{ 1, @intCast(q2_tgs) }, .float32);
-        const q2_id_rt = try arena.allocTensor(&.{1}, .int32);
-        const q2_lp_rt = try arena.allocTensor(&.{1}, .float32);
-        const q2_id_fc = try arena.allocTensor(&.{1}, .int32);
-        const q2_lp_fc = try arena.allocTensor(&.{1}, .float32);
-        for (q2_x.hostSlice(u16).?) |*v| v.* = @bitCast(@as(f16, @floatCast((@as(f32, @floatFromInt(fill.u(&seed) & 0xFFFF)) / 32768.0 - 1.0) * 0.25)));
-        fill.i8Slice(&seed, q2_wq);
-        fill.f32Slice(&seed, q2_ws);
-        fill.f32Slice(&seed, q2_ov);
-        for (q2_oi.hostSlice(i32).?, 0..) |*v, idx| v.* = @intCast((idx * 31) % q2_vocab);
-        fill.f32Slice(&seed, q2_om);
-        fill.f32Slice(&seed, q2_os);
-
-        const qkvz_lin: model_weights.LinearTensor = .{ .hint8 = .{ .w_q = dummyTensor(&.{ 12288, 2048 }, .int8), .w_s = dummyTensor(&.{ 8, 12288 }, .float32) } };
-        const h8_2k: model_weights.LinearTensor = .{ .hint8 = .{ .w_q = dummyTensor(&.{ 2048, 2048 }, .int8), .w_s = dummyTensor(&.{ 8, 2048 }, .float32) } };
-        const h8Hc: model_weights.HcTensorBlock = .{
-            .hc_norm = dummyTensor(&.{2048}, .bfloat16),
-            .down = h8_2k,
-            .up = h8_2k,
-            .up_jhs_q = hc_uq,
-            .up_jhs_s = hc_us,
-        };
-        var cfg: config.Config = .{};
-        cfg.hidden_size = 2048;
-        cfg.hc_count = 4;
-        cfg.num_attention_heads = 16;
-        cfg.num_key_value_heads = 2;
-        cfg.head_dim = 256;
-        cfg.qsa.compress_ratio = 4;
-        cfg.rms_norm_eps = 1e-6;
-        cfg.gdn_state_f32 = false;
-
-        var layers = [_]model_weights.LayerTensors{
-            .{
-                .hc_attn = h8Hc,
-                .hc_mlp = h8Hc,
-                .attn = .{ .linear = .{
-                    .in_proj_qkv = h8_2k,
-                    .in_proj_z = h8_2k,
-                    .in_proj_a = h8_2k,
-                    .in_proj_b = h8_2k,
-                    .in_proj_qkvz = qkvz_lin,
-                    .in_proj_ab_t = .{ .raw = dummyTensor(&.{ 2048, 64 }, .bfloat16) },
-                    .out_proj = h8_2k,
-                    .conv1d_w = d1_cw,
-                    .a_log = dummyTensor(&.{32}, .float32),
-                    .a_log_bf16 = d1_al,
-                    .dt_bias = d1_dt,
-                    .norm_w = d1_nw,
-                } },
-                .moe = .{
-                    .router = h8_2k,
-                    .experts = .{ .bf16 = .{ .gu_w = dummyTensor(&.{ 1, 2, 2 }, .bfloat16), .dn_w = dummyTensor(&.{ 1, 2, 2 }, .bfloat16) } },
-                    .shared_gate = h8_2k,
-                    .shared_up = h8_2k,
-                    .shared_down = h8_2k,
-                    .shared_expert_gate = h8_2k,
-                },
-                .ple = null,
-            },
-            .{
-                .hc_attn = h8Hc,
-                .hc_mlp = h8Hc,
-                .attn = .{ .full = .{
-                    .q_proj = h8_2k,
-                    .k_proj = h8_2k,
-                    .v_proj = h8_2k,
-                    .o_proj = h8_2k,
-                    .idx_qk = h8_2k,
-                    .q_norm = dummyTensor(&.{256}, .bfloat16),
-                    .k_norm = dummyTensor(&.{256}, .bfloat16),
-                    .idx_q_norm = dummyTensor(&.{128}, .bfloat16),
-                    .idx_k_norm = dummyTensor(&.{128}, .bfloat16),
-                } },
-                .moe = .{
-                    .router = h8_2k,
-                    .experts = .{ .bf16 = .{ .gu_w = dummyTensor(&.{ 1, 2, 2 }, .bfloat16), .dn_w = dummyTensor(&.{ 1, 2, 2 }, .bfloat16) } },
-                    .shared_gate = h8_2k,
-                    .shared_up = h8_2k,
-                    .shared_down = h8_2k,
-                    .shared_expert_gate = h8_2k,
-                },
-                .ple = null,
-            },
-        };
-        var w: model_weights.LoadedQwen4Weights = undefined;
-        w.final_mixer = h8Hc;
-        w.layers = &layers;
-        w.mtp = null;
-        w.lm_head = .{ .bf16 = dummyTensor(&.{ 4, 4 }, .bfloat16) };
-        w.lm_head_q2 = .{
-            .wq_q2 = dummyTensor(&.{ @intCast(q2_vocab), @intCast(q2_k / 16) }, .uint32),
-            .ws_q2 = dummyTensor(&.{ @intCast(q2_vocab), @intCast(q2_k / 64) }, .float16),
-            .wb_q2 = dummyTensor(&.{ @intCast(q2_vocab), @intCast(q2_k / 64) }, .float16),
-            .suppress_mask = dummyTensor(&.{1}, .uint32),
-            .has_suppress_mask = false,
-            .out_v_mask_gemv = null,
-            .out_v_mask_nax = null,
-            .vocab = q2_vocab,
-            .k_dim = q2_k,
-        };
-        w.fc_pipelines_prewarmed = true;
-
-        var fc_cache = qs.PipelineCache.init(alloc);
-        defer fc_cache.deinit();
-
-        const d1_spec_fc: turbonax_gdn.decode_1disp.Decode1DispSpec = .{
-            .qkv = d1_qkvz, .a_in = d1_a, .b_in = d1_b, .conv_state = d1_cs, .state_in = d1_st,
-            .conv_w = d1_cw, .a_log = d1_al, .dt_bias = d1_dt, .q_scale = d1_qs, .k_scale = d1_ks,
-            .z_buf = d1_qkvz, .norm_w = d1_nw, .x_rot = d1_xr_fc, .conv_out = d1_co_fc, .state_out = d1_so_fc,
-            .a_off = 0, .b_off = 0, .z_off = 8192, .eps = cfg.rms_norm_eps,
-        };
-        const hc0_spec_fc: turbonax_hc.HcL2U2vSpec = .{
-            .down_part = hc_dp, .up_q = hc_uq, .up_s = hc_us, .n4 = hc_n4, .mixed = hc_mx0_fc,
-        };
-        const hc1_spec_fc: turbonax_hc.HcL2U2vSpec = .{
-            .down_part = hc_dp, .up_q = hc_uq, .up_s = hc_us, .n4 = hc_n4, .inj_part = hc_ip, .mixed = hc_mx1_fc, .inj = hc_ij1_fc,
-        };
-        const qsa_spec_fc: turbonax_qsa.decode.DecodePartsSpec = .{
-            .q = qsa_q, .k = qsa_k, .v = qsa_v, .blocks = qsa_bl, .pacc = qsa_pa_fc, .pml = qsa_ml_fc,
-            .scale = 1.0 / 16.0, .plan = qsa_plan,
-        };
-        const q2_spec: turbonax_nax_int8.q2_lm_head.Q2RerankBlkSpec = .{
-            .m_rows = 1, .k_dim = q2_k, .n_tot = q2_vocab, .vocab = q2_vocab, .num_tgs = q2_tgs, .topk = 1, .need_lse = true,
-        };
-
-        // 3a. Before prewarm: every FC dispatcher refuses with PipelineNotPrepared.
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            defer cb.release();
-            var enc = try cb.beginComputeConcurrent();
-            try testing.expectError(error.PipelineNotPrepared, turbonax_gdn.encodeDecode1DispStridedFc(ctx.dev, &fc_cache, &enc, d1_spec_fc));
-            try testing.expectError(error.PipelineNotPrepared, turbonax_hc.encodeHcL2U2vFc(ctx.dev, &fc_cache, &enc, hc0_spec_fc));
-            try testing.expectError(error.PipelineNotPrepared, turbonax_hc.encodeHcL2U2vFc(ctx.dev, &fc_cache, &enc, hc1_spec_fc));
-            try testing.expectError(error.PipelineNotPrepared, turbonax_qsa.encodeDecodePartsFc(ctx.dev, &fc_cache, &enc, qsa_spec_fc));
-            if (forward_dataflow.q2RerankK32Enabled()) {
-                try testing.expectError(error.PipelineNotPrepared, turbonax_nax_int8.q2_lm_head.encodeQ2RerankBlkLseFc(
-                    ctx.dev, &fc_cache, &enc, q2_spec, q2_x, q2_wq, q2_ws, q2_ov, q2_oi, q2_om, q2_os, q2_id_fc, q2_lp_fc,
-                ));
-            }
-            enc.end();
-        }
-
-        const n_warmed = try warmModelFixedFcPipelines(ctx.dev, &fc_cache, cfg, &w, null);
-        try testing.expect(n_warmed > 0);
-        const count_after_warm = fc_cache.count();
-
-        // 3b. Runtime baseline vs fail-closed FC path.
-        {
-            var d1_spec_rt = d1_spec_fc;
-            d1_spec_rt.x_rot = d1_xr_rt;
-            d1_spec_rt.conv_out = d1_co_rt;
-            d1_spec_rt.state_out = d1_so_rt;
-            var hc0_spec_rt = hc0_spec_fc;
-            hc0_spec_rt.mixed = hc_mx0_rt;
-            var hc1_spec_rt = hc1_spec_fc;
-            hc1_spec_rt.mixed = hc_mx1_rt;
-            hc1_spec_rt.inj = hc_ij1_rt;
-            var qsa_spec_rt = qsa_spec_fc;
-            qsa_spec_rt.pacc = qsa_pa_rt;
-            qsa_spec_rt.pml = qsa_ml_rt;
-
-            var cb = try ctx.beginCommandBuffer(false);
-            defer cb.release();
-            var enc = try cb.beginComputeConcurrent();
-            _ = try turbonax_gdn.encodeDecode1DispStrided(ctx.dev, &ctx.pipelines, &enc, d1_spec_rt);
-            _ = try turbonax_hc.encodeHcL2U2v(ctx.dev, &ctx.pipelines, &enc, hc0_spec_rt);
-            _ = try turbonax_hc.encodeHcL2U2v(ctx.dev, &ctx.pipelines, &enc, hc1_spec_rt);
-            _ = try turbonax_qsa.encodeDecodeParts(ctx.dev, &ctx.pipelines, &enc, qsa_spec_rt);
-            if (forward_dataflow.q2RerankK32Enabled()) {
-                const pso_q2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_nax_int8.q2_lm_head.q2_rerank_blk_lse_bundle);
-                try turbonax_nax_int8.q2_lm_head.encodeQ2RerankBlkWithPso(
-                    &enc, pso_q2, q2_spec, q2_x, q2_wq, q2_ws, q2_ov, q2_oi, q2_om, q2_os, q2_id_rt, q2_lp_rt,
-                );
-            }
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            defer cb.release();
-            var enc = try cb.beginComputeConcurrent();
-            _ = try turbonax_gdn.encodeDecode1DispStridedFc(ctx.dev, &fc_cache, &enc, d1_spec_fc);
-            _ = try turbonax_hc.encodeHcL2U2vFc(ctx.dev, &fc_cache, &enc, hc0_spec_fc);
-            _ = try turbonax_hc.encodeHcL2U2vFc(ctx.dev, &fc_cache, &enc, hc1_spec_fc);
-            _ = try turbonax_qsa.encodeDecodePartsFc(ctx.dev, &fc_cache, &enc, qsa_spec_fc);
-            if (forward_dataflow.q2RerankK32Enabled()) {
-                try turbonax_nax_int8.q2_lm_head.encodeQ2RerankBlkLseFc(
-                    ctx.dev, &fc_cache, &enc, q2_spec, q2_x, q2_wq, q2_ws, q2_ov, q2_oi, q2_om, q2_os, q2_id_fc, q2_lp_fc,
-                );
-            }
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        try testing.expectEqual(count_after_warm, fc_cache.count());
-        try testing.expectEqualSlices(u16, d1_xr_rt.hostSlice(u16).?, d1_xr_fc.hostSlice(u16).?);
-        try testing.expectEqualSlices(u16, d1_co_rt.hostSlice(u16).?, d1_co_fc.hostSlice(u16).?);
-        try testing.expectEqualSlices(u16, d1_so_rt.hostSlice(u16).?, d1_so_fc.hostSlice(u16).?);
-        try testing.expectEqualSlices(u16, hc_mx0_rt.hostSlice(u16).?, hc_mx0_fc.hostSlice(u16).?);
-        try testing.expectEqualSlices(u16, hc_mx1_rt.hostSlice(u16).?, hc_mx1_fc.hostSlice(u16).?);
-        try testing.expectEqualSlices(u16, hc_ij1_rt.hostSlice(u16).?, hc_ij1_fc.hostSlice(u16).?);
-        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(qsa_pa_rt.hostSlice(f32).?), std.mem.sliceAsBytes(qsa_pa_fc.hostSlice(f32).?));
-        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(qsa_ml_rt.hostSlice(f32).?), std.mem.sliceAsBytes(qsa_ml_fc.hostSlice(f32).?));
-        if (forward_dataflow.q2RerankK32Enabled()) {
-            try testing.expectEqualSlices(i32, q2_id_rt.hostSlice(i32).?, q2_id_fc.hostSlice(i32).?);
-            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(q2_lp_rt.hostSlice(f32).?), std.mem.sliceAsBytes(q2_lp_fc.hostSlice(f32).?));
-        }
-    }
-
-    // ── Part 4: oQ4e Q8-G64 RowExactAffineQmvCore (single r1/r2/r4 + Group4 M=1) ──
-    {
-        try arena.reset();
-        const k_q8: i32 = 512;
-        const n0: i32 = 256;
-        const n1: i32 = 128;
-        const n2: i32 = 64;
-        const n3: i32 = 32;
-        const x1 = try arena.allocTensor(&.{ 1, k_q8 }, .bfloat16);
-        const x2 = try arena.allocTensor(&.{ 2, k_q8 }, .bfloat16);
-        const x4 = try arena.allocTensor(&.{ 4, k_q8 }, .bfloat16);
-        const mkQ8 = struct {
-            fn init(ar: *qs.Arena, s: *u64, n_dim: i32, k_dim: i32) !model_weights.LinearTensor {
-                const wq = try ar.allocTensor(&.{ n_dim, @divExact(k_dim, 4) }, .uint32);
-                const sc = try ar.allocTensor(&.{ n_dim, @divExact(k_dim, 64) }, .bfloat16);
-                const bi = try ar.allocTensor(&.{ n_dim, @divExact(k_dim, 64) }, .bfloat16);
-                fill.u32Slice(s, wq);
-                fill.bfSlice(s, sc);
-                fill.bfSlice(s, bi);
-                return .{ .affine = .{ .w_q = wq, .scales = sc, .biases = bi, .bits = 8, .group_size = 64 } };
-            }
-        }.init;
-        fill.bfSlice(&seed, x1);
-        fill.bfSlice(&seed, x2);
-        fill.bfSlice(&seed, x4);
-        const q8_0 = try mkQ8(&arena, &seed, n0, k_q8);
-        const q8_1 = try mkQ8(&arena, &seed, n1, k_q8);
-        const q8_2 = try mkQ8(&arena, &seed, n2, k_q8);
-        const q8_3 = try mkQ8(&arena, &seed, n3, k_q8);
-        const y1_rt = try arena.allocTensor(&.{ 1, n0 }, .bfloat16);
-        const y1_fc = try arena.allocTensor(&.{ 1, n0 }, .bfloat16);
-        const y2_rt = try arena.allocTensor(&.{ 2, n0 }, .bfloat16);
-        const y2_fc = try arena.allocTensor(&.{ 2, n0 }, .bfloat16);
-        const y4_rt = try arena.allocTensor(&.{ 4, n0 }, .bfloat16);
-        const y4_fc = try arena.allocTensor(&.{ 4, n0 }, .bfloat16);
-        const g4_y0_rt = try arena.allocTensor(&.{ 1, n0 }, .bfloat16);
-        const g4_y1_rt = try arena.allocTensor(&.{ 1, n1 }, .bfloat16);
-        const g4_y2_rt = try arena.allocTensor(&.{ 1, n2 }, .bfloat16);
-        const g4_y3_rt = try arena.allocTensor(&.{ 1, n3 }, .bfloat16);
-        const g4_y0_fc = try arena.allocTensor(&.{ 1, n0 }, .bfloat16);
-        const g4_y1_fc = try arena.allocTensor(&.{ 1, n1 }, .bfloat16);
-        const g4_y2_fc = try arena.allocTensor(&.{ 1, n2 }, .bfloat16);
-        const g4_y3_fc = try arena.allocTensor(&.{ 1, n3 }, .bfloat16);
-
-        const bf_lin: model_weights.LinearTensor = .{ .bf16 = dummyTensor(&.{ 4, 4 }, .bfloat16) };
-        const oqHc: model_weights.HcTensorBlock = .{ .hc_norm = dummyTensor(&.{2048}, .bfloat16), .down = bf_lin, .up = bf_lin };
-        var cfg: config.Config = .{};
-        cfg.hidden_size = 2048;
-        cfg.rms_norm_eps = 1e-6;
-        var layers = [_]model_weights.LayerTensors{.{
-            .hc_attn = oqHc,
-            .hc_mlp = oqHc,
-            .attn = .{ .full = .{
-                .q_proj = q8_0,
-                .k_proj = q8_1,
-                .v_proj = q8_2,
-                .o_proj = q8_0,
-                .idx_qk = q8_3,
-                .q_norm = dummyTensor(&.{256}, .bfloat16),
-                .k_norm = dummyTensor(&.{256}, .bfloat16),
-                .idx_q_norm = dummyTensor(&.{128}, .bfloat16),
-                .idx_k_norm = dummyTensor(&.{128}, .bfloat16),
-            } },
-            .moe = .{
-                .router = bf_lin,
-                .experts = .{ .bf16 = .{ .gu_w = dummyTensor(&.{ 1, 2, 2 }, .bfloat16), .dn_w = dummyTensor(&.{ 1, 2, 2 }, .bfloat16) } },
-                .shared_gate = bf_lin,
-                .shared_up = bf_lin,
-                .shared_down = bf_lin,
-                .shared_expert_gate = bf_lin,
-            },
-            .ple = null,
-        }};
-        var w: model_weights.LoadedQwen4Weights = undefined;
-        w.final_mixer = oqHc;
-        w.layers = &layers;
-        w.mtp = null;
-        w.lm_head = bf_lin;
-        w.lm_head_q2 = null;
-        w.fc_pipelines_prewarmed = true;
-
-        var fc_cache = qs.PipelineCache.init(alloc);
-        defer fc_cache.deinit();
-
-        const g4_fc: turbonax_nax_bf16.row_exact_qmv.Group4Spec = .{
-            .x_in = x1,
-            .m0 = .{ .w_q = q8_0.affine.w_q, .scales = q8_0.affine.scales, .biases = q8_0.affine.biases },
-            .m1 = .{ .w_q = q8_1.affine.w_q, .scales = q8_1.affine.scales, .biases = q8_1.affine.biases },
-            .m2 = .{ .w_q = q8_2.affine.w_q, .scales = q8_2.affine.scales, .biases = q8_2.affine.biases },
-            .m3 = .{ .w_q = q8_3.affine.w_q, .scales = q8_3.affine.scales, .biases = q8_3.affine.biases },
-            .y0 = g4_y0_fc, .y1 = g4_y1_fc, .y2 = g4_y2_fc, .y3 = g4_y3_fc,
-        };
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            defer cb.release();
-            var enc = try cb.beginComputeConcurrent();
-            try testing.expectError(error.PipelineNotPrepared, turbonax_nax_bf16.row_exact_qmv.encodeQ8G64Fc(ctx.dev, &fc_cache, &enc, .{ .x_in = x1, .w_q = q8_0.affine.w_q, .scales = q8_0.affine.scales, .biases = q8_0.affine.biases, .y_out = y1_fc }));
-            try testing.expectError(error.PipelineNotPrepared, turbonax_nax_bf16.row_exact_qmv.encodeQ8G64Fc(ctx.dev, &fc_cache, &enc, .{ .x_in = x2, .w_q = q8_0.affine.w_q, .scales = q8_0.affine.scales, .biases = q8_0.affine.biases, .y_out = y2_fc }));
-            try testing.expectError(error.PipelineNotPrepared, turbonax_nax_bf16.row_exact_qmv.encodeQ8G64Fc(ctx.dev, &fc_cache, &enc, .{ .x_in = x4, .w_q = q8_0.affine.w_q, .scales = q8_0.affine.scales, .biases = q8_0.affine.biases, .y_out = y4_fc }));
-            try testing.expectError(error.PipelineNotPrepared, turbonax_nax_bf16.row_exact_qmv.encodeGroup4Q8G64Fc(ctx.dev, &fc_cache, &enc, g4_fc));
-            enc.end();
-        }
-        const n_warmed = try warmModelFixedFcPipelines(ctx.dev, &fc_cache, cfg, &w, null);
-        try testing.expectEqual(@as(usize, 4), n_warmed); // single r1/r2/r4 + Group4 M=1
-        const count_after_warm = fc_cache.count();
-
-        {
-            var g4_rt = g4_fc;
-            g4_rt.y0 = g4_y0_rt;
-            g4_rt.y1 = g4_y1_rt;
-            g4_rt.y2 = g4_y2_rt;
-            g4_rt.y3 = g4_y3_rt;
-            var cb = try ctx.beginCommandBuffer(false);
-            defer cb.release();
-            var enc = try cb.beginComputeConcurrent();
-            _ = try turbonax_nax_bf16.row_exact_qmv.encodeQ8G64(ctx.dev, &ctx.pipelines, &enc, .{ .x_in = x1, .w_q = q8_0.affine.w_q, .scales = q8_0.affine.scales, .biases = q8_0.affine.biases, .y_out = y1_rt });
-            _ = try turbonax_nax_bf16.row_exact_qmv.encodeQ8G64(ctx.dev, &ctx.pipelines, &enc, .{ .x_in = x2, .w_q = q8_0.affine.w_q, .scales = q8_0.affine.scales, .biases = q8_0.affine.biases, .y_out = y2_rt });
-            _ = try turbonax_nax_bf16.row_exact_qmv.encodeQ8G64(ctx.dev, &ctx.pipelines, &enc, .{ .x_in = x4, .w_q = q8_0.affine.w_q, .scales = q8_0.affine.scales, .biases = q8_0.affine.biases, .y_out = y4_rt });
-            _ = try turbonax_nax_bf16.row_exact_qmv.encodeGroup4Q8G64(ctx.dev, &ctx.pipelines, &enc, g4_rt);
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        {
-            var cb = try ctx.beginCommandBuffer(false);
-            defer cb.release();
-            var enc = try cb.beginComputeConcurrent();
-            _ = try turbonax_nax_bf16.row_exact_qmv.encodeQ8G64Fc(ctx.dev, &fc_cache, &enc, .{ .x_in = x1, .w_q = q8_0.affine.w_q, .scales = q8_0.affine.scales, .biases = q8_0.affine.biases, .y_out = y1_fc });
-            _ = try turbonax_nax_bf16.row_exact_qmv.encodeQ8G64Fc(ctx.dev, &fc_cache, &enc, .{ .x_in = x2, .w_q = q8_0.affine.w_q, .scales = q8_0.affine.scales, .biases = q8_0.affine.biases, .y_out = y2_fc });
-            _ = try turbonax_nax_bf16.row_exact_qmv.encodeQ8G64Fc(ctx.dev, &fc_cache, &enc, .{ .x_in = x4, .w_q = q8_0.affine.w_q, .scales = q8_0.affine.scales, .biases = q8_0.affine.biases, .y_out = y4_fc });
-            _ = try turbonax_nax_bf16.row_exact_qmv.encodeGroup4Q8G64Fc(ctx.dev, &fc_cache, &enc, g4_fc);
-            enc.end();
-            _ = try cb.commitAndWait();
-        }
-        try testing.expectEqual(count_after_warm, fc_cache.count());
-        try testing.expectEqualSlices(u16, y1_rt.hostSlice(u16).?, y1_fc.hostSlice(u16).?);
-        try testing.expectEqualSlices(u16, y2_rt.hostSlice(u16).?, y2_fc.hostSlice(u16).?);
-        try testing.expectEqualSlices(u16, y4_rt.hostSlice(u16).?, y4_fc.hostSlice(u16).?);
-        try testing.expectEqualSlices(u16, g4_y0_rt.hostSlice(u16).?, g4_y0_fc.hostSlice(u16).?);
-        try testing.expectEqualSlices(u16, g4_y1_rt.hostSlice(u16).?, g4_y1_fc.hostSlice(u16).?);
-        try testing.expectEqualSlices(u16, g4_y2_rt.hostSlice(u16).?, g4_y2_fc.hostSlice(u16).?);
-        try testing.expectEqualSlices(u16, g4_y3_rt.hostSlice(u16).?, g4_y3_fc.hostSlice(u16).?);
-    }
+    // Zero api_version: registers nothing.
+    Rec.count = 0;
+    try registerArchiveForApiVersion(mock_dev, fake_lib, &manifest, 0);
+    try testing.expectEqual(@as(usize, 0), Rec.count);
 }

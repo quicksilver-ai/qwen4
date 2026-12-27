@@ -92,6 +92,20 @@ test "row invariance: GDN step, decode_1disp alone against verify_1disp" {
     fillBf16(norm_w, r, 1.0, 0.2);
     fillBf16(q_scale, r, 1.0 / 128.0, 0);
     fillBf16(k_scale, r, 1.0 / @sqrt(128.0), 0);
+    // The gate inputs are sums over 2048 products. Large products that cancel make each sum depend on the order in which
+    // the kernel adds, so two kernels with another order cannot agree by chance.
+    {
+        const xs = x.hostSlice(u16).?;
+        const ws = w_ab.hostSlice(u16).?;
+        for (0..1016) |k| {
+            @memcpy(ws[(k + 1024) * 64 ..][0..64], ws[k * 64 ..][0..64]);
+            for (0..MAX_M) |i| {
+                const v = (r.float(f32) - 0.5) * 6000.0;
+                xs[i * 2048 + k] = qs.f32ToBf16(v);
+                xs[i * 2048 + k + 1024] = qs.f32ToBf16(-v);
+            }
+        }
+    }
 
     // Plain decode: 8 steps of one row, each on the state of the step before.
     var conv: [MAX_M + 1]qs.Tensor = undefined;
@@ -108,7 +122,7 @@ test "row invariance: GDN step, decode_1disp alone against verify_1disp" {
         const row = try rowsView(qkvz, i, 1, 12288);
         var s = try qwen4.routes.gpu_step.StepScope.begin(&ctx, null);
         errdefer s.abort();
-        _ = try turbonax_gdn.encodeRotAndAb(ctx.dev, &ctx.pipelines, &s.enc, .{
+        _ = try turbonax_gdn.encodeRotAndAbParity(ctx.dev, &ctx.pipelines, &s.enc, .{
             .x = try rowsView(x, i, 1, 2048),
             .w_ab = w_ab,
             .x_rot = x_rot,
@@ -448,7 +462,7 @@ test "row invariance: read-only branching-tree verify keeps slot_state.ple_conv_
         .num_experts_per_tok = 8,
         .moe_intermediate_size = 512,
         .shared_expert_intermediate_size = 512,
-        .gdn_state_f32 = false,
+        .gdn_state_f32 = qwen4.config.gdnStateF32ForTrunk(.hint8),
         .qsa = .{
             .n_heads = 4,
             .head_dim = 128,
@@ -760,7 +774,7 @@ test "row invariance: read-only branching-tree verify keeps slot_state.ple_conv_
         .gdn_conv_states = &gdn_cv,
         .gdn_states_alt = &gdn_st_alt,
         .gdn_conv_states_alt = &gdn_cv_alt,
-        .gdn_buf_idx = 0,
+        .gdn_buf_idx = @splat(0),
         .kv_k_caches = &kvk,
         .kv_v_caches = &kvv,
         .qsa_k_pools = &qkp,
@@ -843,8 +857,6 @@ test "row invariance: read-only branching-tree verify keeps slot_state.ple_conv_
         tree.tokens[0..tree.len],
         null,
         &tree,
-        null,
-        null,
         &slot,
         true,
         null,
@@ -895,7 +907,7 @@ test "row invariance: read-only branching-tree verify keeps slot_state.ple_conv_
     try std.testing.expectEqual(@as(usize, 0), countByteDiffs(snap_qkp, tensorBytes(qkp[0])));
     try std.testing.expectEqual(@as(usize, 0), countByteDiffs(snap_qkt, tensorBytes(qkt[0])));
     try std.testing.expectEqual(@as(u32, 4), slot.kv_pos);
-    try std.testing.expectEqual(@as(u1, 0), slot.gdn_buf_idx);
+    try std.testing.expectEqual(@as([flow.SlotDataflowState.MAX_GDN_LAYERS]u1, @splat(0)), slot.gdn_buf_idx);
     try std.testing.expect(slot.ple_conv_valid);
     try std.testing.expect(slot.ple_prev_valid);
     try std.testing.expectEqualSlices(u32, &init_prev_toks, &slot.ple_prev_toks);
@@ -921,7 +933,7 @@ test "row invariance: read-only branching-tree verify keeps slot_state.ple_conv_
     );
     try std.testing.expectEqual(@as(usize, 0), countByteDiffs(snap_ple, tensorBytes(ple_cs)));
     try std.testing.expectEqual(@as(u32, 4), slot.kv_pos);
-    try std.testing.expectEqual(@as(u1, 0), slot.gdn_buf_idx);
+    try std.testing.expectEqual(@as([flow.SlotDataflowState.MAX_GDN_LAYERS]u1, @splat(0)), slot.gdn_buf_idx);
     try std.testing.expect(slot.ple_conv_valid);
     try std.testing.expectEqualSlices(u32, &init_prev_toks, &slot.ple_prev_toks);
 }

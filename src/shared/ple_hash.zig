@@ -6,6 +6,7 @@
 //! and `mlx-serve` `qwen4_exp`. Serves as the exact host oracle for the GPU `PleGatherCore`.
 
 const std = @import("std");
+const wval = @import("../routes/weights.zig");
 
 pub const MAX_HEADS: usize = 32;
 pub const MAX_NGRAM_SIZE: usize = 8;
@@ -15,12 +16,11 @@ const SPLITMIX_M1: u64 = 0xBF58476D1CE4E5B9;
 const SPLITMIX_M2: u64 = 0x94D049BB133111EB;
 const PRIME_1: u64 = 10007;
 
-/// Zero-copy Metal `uint64 [pages, 512]` wrap geometry (`4096 B/row = 512 u64s/row`).
-/// Keeps large resident PLE tables (e.g. 11.33 GiB HINT4XL, 22+ GiB BF16) below
-/// Quicksilver's `op_contract.index_limit` (`maxInt(u32)` elements = 32 GiB at 8 B/elem).
-pub const WRAP_ROW_BYTES: usize = 4096;
+/// Zero-copy Metal `uint64 [pages, 512]` wrap geometry (`4096 B/row = 512 u64s/row`),
+/// owned by `routes/weights.zig` (`MAX_PLE_WRAP_PAGES`, protecting `qs.Tensor.shape[0]: i32`).
+pub const WRAP_ROW_BYTES: usize = @intCast(wval.PLE_WRAP_PAGE_BYTES);
 pub const WRAP_ELEM_BYTES: usize = @sizeOf(u64);
-pub const WRAP_ROW_ELEMS: usize = WRAP_ROW_BYTES / WRAP_ELEM_BYTES;
+pub const WRAP_ROW_ELEMS: usize = @intCast(wval.PLE_WRAP_ROW_ELEMS);
 
 pub const PleConfig = struct {
     ngram_size: u32 = 3,
@@ -83,14 +83,10 @@ pub inline fn bf16Rne(v: f32) u16 {
 }
 
 /// Validates whether a resident host table `(ptr, len)` can be zero-copy wrapped as
-/// `uint64 [pages, 512]` under Quicksilver's `op_contract.index_limit` (`maxInt(u32)` elems).
+/// `uint64 [pages, 512]` under the single-owner `routes/weights.zig` `MAX_PLE_WRAP_PAGES` limit.
 pub fn validateZeroCopyWrap(ptr_addr: usize, len_bytes: usize, page_size: usize) ?struct { pages: u32, row_elems: u32 } {
     if (page_size == 0 or (ptr_addr % page_size) != 0) return null;
-    if (len_bytes < WRAP_ROW_BYTES or (len_bytes % WRAP_ROW_BYTES) != 0) return null;
-    const n_elems_u64 = len_bytes / WRAP_ELEM_BYTES;
-    const pages = len_bytes / WRAP_ROW_BYTES;
-    if (n_elems_u64 > std.math.maxInt(u32)) return null;
-    if (pages > std.math.maxInt(u32)) return null;
+    const pages = wval.validatePleTableWrap(len_bytes) catch return null;
     return .{ .pages = @intCast(pages), .row_elems = WRAP_ROW_ELEMS };
 }
 
@@ -202,28 +198,63 @@ pub const NgramHash = struct {
         }
     }
 
+    /// Computes the exact PLE table row ID for a single head `h` given an unpacked
+    /// `[ngram_size]` token window (`window[0]` = current token, `window[1]` = parent, ...).
+    /// Single owner shared by `rowIdsFromWindow` and `PleDiskTable` (0-ULP vs Metal kernel).
+    pub fn rowIdForHead(self: *const NgramHash, window: []const u32, h: usize) i64 {
+        std.debug.assert(window.len == self.ngram_size and h < self.n_heads);
+        const order: usize = 2 + h / self.heads_per_ngram;
+        var mixed: u64 = @as(u64, window[0]) *% @as(u64, @bitCast(self.multipliers[0]));
+        var cut = false;
+        for (1..order) |pos| {
+            const ptok = window[pos];
+            cut = cut or (ptok == self.eos);
+            const eff: u64 = if (cut) self.eos else ptok;
+            mixed ^= eff *% @as(u64, @bitCast(self.multipliers[pos]));
+        }
+        const signed_mixed: i64 = @bitCast(mixed);
+        var r: i64 = @rem(signed_mixed, self.vocab[h]);
+        if (r < 0) r += self.vocab[h];
+        return r + self.offsets[h];
+    }
+
     /// Computes exact per-head row IDs matching the Metal `PLE_GPU_GATHER` kernel directly from
     /// an unpacked `[total_tokens, ngram_size]` token window (where `win[0]` is current token,
     /// `win[1]` is parent, `win[2]` is grandparent, etc.).
     pub fn rowIdsFromWindow(self: *const NgramHash, window: []const u32, out_heads: []i64) void {
         std.debug.assert(window.len == self.ngram_size and out_heads.len == self.n_heads);
         for (0..self.n_heads) |h| {
-            const order: usize = 2 + h / self.heads_per_ngram;
-            var mixed: u64 = @as(u64, window[0]) *% @as(u64, @bitCast(self.multipliers[0]));
-            var cut = false;
-            for (1..order) |pos| {
-                const ptok = window[pos];
-                cut = cut or (ptok == self.eos);
-                const eff: u64 = if (cut) self.eos else ptok;
-                mixed ^= eff *% @as(u64, @bitCast(self.multipliers[pos]));
-            }
-            const signed_mixed: i64 = @bitCast(mixed);
-            var r: i64 = @rem(signed_mixed, self.vocab[h]);
-            if (r < 0) r += self.vocab[h];
-            out_heads[h] = r + self.offsets[h];
+            out_heads[h] = self.rowIdForHead(window, h);
         }
     }
 };
+
+/// Builds the exact `[ngram_size]` linear n-gram window for token `ti` in `tokens` given the
+/// preceding `ctx_len = ngram_size - 1` tokens `prev_ctx` (oldest -> newest).
+/// Single owner shared by `forward_dataflow` GPU prep and `PleDiskTable` CPU gather.
+pub fn buildLinearWindow(prev_ctx: []const u32, tokens: []const u32, ti: usize, out_window: []u32) void {
+    const nsz = out_window.len;
+    const ctx_len = prev_ctx.len;
+    std.debug.assert(nsz >= 2 and ctx_len == nsz - 1 and ti < tokens.len);
+    out_window[0] = tokens[ti];
+    for (1..nsz) |pos| {
+        out_window[pos] = if (ti >= pos)
+            tokens[ti - pos]
+        else
+            prev_ctx[ctx_len + ti - pos];
+    }
+}
+
+/// Advances the `ctx_len = ngram_size - 1` sliding token history `prev_ctx` across `tokens`.
+/// Single owner shared by `forward_dataflow` step preparation and `MetalExecutor` prefill lookahead.
+pub fn advancePrevCtx(prev_ctx: []const u32, tokens: []const u32, out_next: []u32) void {
+    const ctx_len = prev_ctx.len;
+    std.debug.assert(out_next.len == ctx_len);
+    for (0..ctx_len) |k| {
+        const idx_seq = tokens.len + k;
+        out_next[k] = if (idx_seq < ctx_len) prev_ctx[idx_seq] else tokens[idx_seq - ctx_len];
+    }
+}
 
 test "ple_hash: exact 0.2.1 NgramHash linear rowIds == GPU-form rowIdsFromWindow + EOS cut" {
     const testing = std.testing;
@@ -258,10 +289,13 @@ test "ple_hash: exact 0.2.1 NgramHash linear rowIds == GPU-form rowIdsFromWindow
     try testing.expectEqualSlices(i64, lin_out[2 * 8 ..][0..8], alt_out[2 * 8 ..][0..8]);
     try testing.expectEqualSlices(i64, lin_out[3 * 8 ..][0..8], alt_out[3 * 8 ..][0..8]);
 
-    // Verify zero-copy uint64 [pages, 512] wrapper validation up to 32 GiB.
+    // Verify zero-copy uint64 [pages, 512] wrapper validation using single-owner MAX_PLE_WRAP_PAGES (#127).
     const wrap_12g = validateZeroCopyWrap(16384 * 10, 12 * 1024 * 1024 * 1024, 16384);
     try testing.expect(wrap_12g != null);
     try testing.expectEqual(@as(u32, 512), wrap_12g.?.row_elems);
+    const wrap_hint8 = validateZeroCopyWrap(16384, 160_003_584 * 256, 16384);
+    try testing.expect(wrap_hint8 != null);
+    try testing.expectEqual(@as(u32, 10_000_224), wrap_hint8.?.pages);
     try testing.expect(validateZeroCopyWrap(16384 + 8, 4096, 16384) == null); // unaligned ptr refused
-    try testing.expect(validateZeroCopyWrap(16384, 33 * 1024 * 1024 * 1024, 16384) == null); // > 32 GiB refused
+    try testing.expect(validateZeroCopyWrap(16384, @intCast(wval.MAX_PLE_WRAP_BYTES + wval.PLE_WRAP_PAGE_BYTES), 16384) == null); // > i32 pages refused
 }

@@ -51,6 +51,25 @@ fi
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-package-qwen4.XXXXXX")"
 trap 'chmod -R u+rwx "$TMP" 2>/dev/null || true; rm -rf "$TMP"' EXIT
 
+# The archive holds exactly the files that the script lists, and every file below recipes/ of the
+# source tree, unchanged. The second check does not use the list, so a gap in the list is found.
+check_layout() {
+  local repo="$1" archive="$2" listed
+  listed="$(bash "$repo/scripts/package-qwen4.sh" --list-files)"
+  python3 - "$repo" "$archive" "$listed" <<'PY'
+import pathlib, sys, tarfile
+
+repo, archive, listed = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3].splitlines()
+with tarfile.open(archive, "r:gz") as tf:
+    names = [m.name for m in tf.getmembers()]
+    assert names == listed, f"archive has {names}, the script lists {listed}"
+    source = {p.relative_to(repo).as_posix(): p.read_bytes() for p in (repo / "recipes").rglob("*.yaml")}
+    packed = {n: tf.extractfile(n).read() for n in names if n.startswith("recipes/")}
+    assert "recipes/metal/default.yaml" in source
+    assert packed == source, f"packed recipes {sorted(packed)}, source tree {sorted(source)}"
+PY
+}
+
 if [ "$MODE" = "native" ]; then
   OUT_DIR="$TMP/out"
   rc=0
@@ -58,6 +77,7 @@ if [ "$MODE" = "native" ]; then
   printf '%s\n' "$out"
   archive="$OUT_DIR/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz"
   if [ "$rc" -eq 0 ] && [ -f "$archive" ] && [ -f "${archive}.sha256" ] && [ -f "${archive}.meta.json" ]; then
+    check_layout "$ROOT" "$archive"
     python3 - "$archive" "${archive}.meta.json" <<'PY'
 import hashlib, json, sys, tarfile
 
@@ -82,23 +102,11 @@ assert meta["binaries"][0]["path"] == "zig-out/lib/libqwen4.dylib"
 assert meta["toolchain"]["aot_unit_count"] > 0
 
 with tarfile.open(archive, "r:gz") as tf:
-    names = [m.name for m in tf.getmembers()]
-    assert names == [
-        "LICENSE",
-        "LICENSE-MIT",
-        "NOTICE",
-        "THIRD-PARTY-ATTN-NOTICE.txt",
-        "THIRD-PARTY-MLX.txt",
-        "THIRD-PARTY-TURBONAX-NOTICE.txt",
-        "quickpack.yaml",
-        "zig-out/lib/libqwen4.dylib",
-    ], f"unexpected archive layout: {names}"
     for m in tf.getmembers():
         assert m.isfile() and not m.issym() and not m.islnk()
     lic_text = tf.extractfile("LICENSE").read().decode("utf-8")
     assert "TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION" in lic_text
     assert len(tf.extractfile("LICENSE-MIT").read()) > 100
-    assert b"quickgroup-attn" in tf.extractfile("THIRD-PARTY-ATTN-NOTICE.txt").read()
     assert b"mlx-serve" in tf.extractfile("THIRD-PARTY-TURBONAX-NOTICE.txt").read()
     dylib_bytes = tf.extractfile("zig-out/lib/libqwen4.dylib").read()
     assert hashlib.sha256(dylib_bytes).hexdigest() == meta["binaries"][0]["sha256"]
@@ -121,6 +129,7 @@ cp "$ROOT/quickpack.yaml" "$SANDBOX/quickpack.yaml"
 cp "$ROOT/LICENSE" "$SANDBOX/LICENSE"
 cp "$ROOT/NOTICE" "$SANDBOX/NOTICE"
 cp "$ROOT/THIRD-PARTY-MLX.txt" "$SANDBOX/THIRD-PARTY-MLX.txt"
+cp -R "$ROOT/recipes" "$SANDBOX/recipes"
 
 FIXTURES="$TMP/fixtures"
 mkdir -p "$FIXTURES"
@@ -242,7 +251,6 @@ elf[18:20] = b"\xb7\x00"
     "archives": [{"name": "qwen4_served.metallib", "sha256": "c" * 64}],
 }, indent=2) + "\n", encoding="utf-8")
 
-(d / "THIRD-PARTY-ATTN-NOTICE.txt").write_text("quickgroup-attn NOTICE (mock)\n", encoding="utf-8")
 (d / "THIRD-PARTY-TURBONAX-NOTICE.txt").write_text("TurboNAX NOTICE (mock)\nmlx-serve\n", encoding="utf-8")
 (d / "LICENSE-MIT").write_text("MIT License (mock)\n", encoding="utf-8")
 PY
@@ -271,7 +279,6 @@ mkdir -p "$prefix/lib" "$prefix/share/qwen4"
 cp "$FAKE_ZIG_DYLIB" "$prefix/lib/libqwen4.dylib"
 chmod 755 "$prefix/lib/libqwen4.dylib"
 cp "$FAKE_ZIG_AOT_JSON" "$prefix/share/qwen4/aot-identity.json"
-cp "$(dirname "$FAKE_ZIG_AOT_JSON")/THIRD-PARTY-ATTN-NOTICE.txt" "$prefix/share/qwen4/THIRD-PARTY-ATTN-NOTICE.txt"
 cp "$(dirname "$FAKE_ZIG_AOT_JSON")/THIRD-PARTY-TURBONAX-NOTICE.txt" "$prefix/share/qwen4/THIRD-PARTY-TURBONAX-NOTICE.txt"
 cp "$(dirname "$FAKE_ZIG_AOT_JSON")/LICENSE-MIT" "$prefix/share/qwen4/LICENSE-MIT"
 SH
@@ -295,6 +302,7 @@ if [ "$rc" -eq 0 ] && [ "$rc2" -eq 0 ] \
    && grep -Fqx -- "-Dtarget=aarch64-macos.26.2" "$ARGS_LOG" \
    && grep -Fqx -- "-Dprecompile-metal=true" "$ARGS_LOG" \
    && grep -Fq "zero-Zig/zero-Xcode dlopen smoke PASS" <<< "$out"; then
+  check_layout "$SANDBOX" "$arc1"
   python3 - "$arc1" "${arc1}.meta.json" <<'PY'
 import hashlib, json, sys, tarfile
 arc, meta_p = sys.argv[1], sys.argv[2]
@@ -313,17 +321,6 @@ assert meta["abi"] == {"engine_abi": 2, "model_abi": 3}
 assert len(meta["binaries"]) == 1 and meta["binaries"][0]["path"] == "zig-out/lib/libqwen4.dylib"
 assert meta["toolchain"]["aot_unit_count"] == 41
 with tarfile.open(arc, "r:gz") as tf:
-    names = [m.name for m in tf.getmembers()]
-    assert names == [
-        "LICENSE",
-        "LICENSE-MIT",
-        "NOTICE",
-        "THIRD-PARTY-ATTN-NOTICE.txt",
-        "THIRD-PARTY-MLX.txt",
-        "THIRD-PARTY-TURBONAX-NOTICE.txt",
-        "quickpack.yaml",
-        "zig-out/lib/libqwen4.dylib",
-    ]
     dylib_sha = hashlib.sha256(tf.extractfile("zig-out/lib/libqwen4.dylib").read()).hexdigest()
     assert dylib_sha == meta["binaries"][0]["sha256"]
 PY
@@ -673,6 +670,20 @@ if [ "$rc" -ne 0 ] && [ ! -e "$OUT_P15/qwen4-${VERSION}-darwin-arm64-metal-apple
   pass "P15 self-referencing LC_LOAD_DYLIB on line 3+ refused"
 else
   fail "P15 self-referencing LC_LOAD_DYLIB refusal" "rc=$rc out=$out"
+fi
+
+# P16: a source tree without Metal recipes is refused.
+mv "$SANDBOX/recipes/metal" "$SANDBOX/recipes-metal.away"
+OUT_P16="$TMP/out-p16"
+rc=0
+out="$(ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libqwen4_ok.dylib" FAKE_ZIG_AOT_JSON="$FIXTURES/aot_ok.json" \
+  bash "$SANDBOX/scripts/package-qwen4.sh" --out-dir "$OUT_P16" darwin-arm64-metal-apple10 2>&1)" || rc=$?
+mv "$SANDBOX/recipes-metal.away" "$SANDBOX/recipes/metal"
+if [ "$rc" -ne 0 ] && [ ! -e "$OUT_P16/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz" ] \
+   && grep -Fq "no recipes in recipes/metal" <<< "$out"; then
+  pass "P16 source tree without Metal recipes refused"
+else
+  fail "P16 missing recipes refusal" "rc=$rc out=$out"
 fi
 
 echo "package-qwen4 tests: ${PASS} passed, ${FAIL} failed"

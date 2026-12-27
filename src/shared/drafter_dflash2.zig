@@ -285,6 +285,16 @@ pub const DFlash2Config = struct {
         {
             return error.InvalidDFlash2Config;
         }
+        // Far above every published drafter, and low enough that products of two sizes stay in range.
+        if (cfg.num_hidden_layers > 128 or cfg.block_size > 1024 or cfg.sliding_window > 1 << 20 or
+            cfg.selector_rank > 1 << 16 or cfg.conv_kernel_size > 64)
+        {
+            return error.InvalidDFlash2Config;
+        }
+        for ([_]f32{ cfg.rms_norm_eps, cfg.rope_theta, cfg.output_multiplier }) |v| {
+            if (!std.math.isFinite(v) or v <= 0.0) return error.InvalidDFlash2Config;
+        }
+        if (!std.math.isFinite(cfg.logit_softcap) or cfg.logit_softcap < 0.0) return error.InvalidDFlash2Config;
         return cfg;
     }
 };
@@ -388,28 +398,39 @@ fn loadBf16TensorEither(
     return loadBf16Tensor(sink, idx, key, count_out, bytes_out);
 }
 
+/// Finds the names under which `idx` holds a dynamic convolution of a layer. Packs use one of two
+/// spellings for each tensor. The names point into `bufs`.
+fn dynConvNames(idx: *const ckpt.CheckpointIndex, bufs: *[2][256]u8, layer_idx: usize, conv_name: []const u8) DFlash2Error!struct {
+    base_kernel: []const u8,
+    /// Ends in `.weight`.
+    kernel_projection: []const u8,
+} {
+    const pick = struct {
+        fn run(ix: *const ckpt.CheckpointIndex, buf: *[256]u8, li: usize, conv: []const u8, names: [2][]const u8) DFlash2Error![]const u8 {
+            const first = std.fmt.bufPrint(buf, "layers.{d}.{s}.{s}", .{ li, conv, names[0] }) catch return error.MissingRequiredWeight;
+            if (ix.get(first) != null) return first;
+            return std.fmt.bufPrint(buf, "layers.{d}.{s}.{s}", .{ li, conv, names[1] }) catch return error.MissingRequiredWeight;
+        }
+    }.run;
+    return .{
+        .base_kernel = try pick(idx, &bufs[0], layer_idx, conv_name, .{ "base_kernel", "weight" }),
+        .kernel_projection = try pick(idx, &bufs[1], layer_idx, conv_name, .{ "kernel_projection.weight", "gate_proj.weight" }),
+    };
+}
+
 fn loadDynConv(
     sink: *model_weights.WeightSink,
     idx: *const ckpt.CheckpointIndex,
     layer_idx: usize,
-    comptime conv_name: []const u8,
+    conv_name: []const u8,
     active_route: route.ActiveRoute,
     count_out: *u32,
     bytes_out: *u64,
 ) DFlash2Error!DynConvWeights {
-    var kb: [256]u8 = undefined;
-    var ab: [256]u8 = undefined;
-    const base_k = std.fmt.bufPrint(&kb, "layers.{d}." ++ conv_name ++ ".base_kernel", .{layer_idx}) catch return error.MissingRequiredWeight;
-    const alt_k = std.fmt.bufPrint(&ab, "layers.{d}." ++ conv_name ++ ".weight", .{layer_idx}) catch return error.MissingRequiredWeight;
-    const base = try loadBf16TensorEither(sink, idx, base_k, alt_k, count_out, bytes_out);
-
-    const proj_k = std.fmt.bufPrint(&kb, "layers.{d}." ++ conv_name ++ ".kernel_projection", .{layer_idx}) catch return error.MissingRequiredWeight;
-    var probe_buf: [280]u8 = undefined;
-    const probe_w = std.fmt.bufPrint(&probe_buf, "{s}.weight", .{proj_k}) catch return error.MissingRequiredWeight;
-    const proj_base = if (idx.get(probe_w) != null)
-        proj_k
-    else
-        std.fmt.bufPrint(&ab, "layers.{d}." ++ conv_name ++ ".gate_proj", .{layer_idx}) catch return error.MissingRequiredWeight;
+    var bufs: [2][256]u8 = undefined;
+    const names = try dynConvNames(idx, &bufs, layer_idx, conv_name);
+    const base = try loadBf16Tensor(sink, idx, names.base_kernel, count_out, bytes_out);
+    const proj_base = names.kernel_projection[0 .. names.kernel_projection.len - ".weight".len];
     const proj = try model_weights.loadLinearTensor(sink, idx, proj_base, active_route, count_out, bytes_out);
     return .{ .base_kernel = base, .kernel_projection = proj };
 }
@@ -643,6 +664,65 @@ pub fn validateGeometry(cfg: DFlash2Config, refusal_out: ?*model_weights.Refusal
     }
 }
 
+/// Refuses `name` if its header shape is not `dims`. An absent tensor is left to the loader, which
+/// knows the alternative names. The columns of an affine weight are packed, so only its rows count.
+fn requireShape(idx: *const ckpt.CheckpointIndex, name: []const u8, dims: []const u64, refusal_out: ?*model_weights.Refusal) DFlash2Error!void {
+    const entry = (idx.get(name) orelse return).entry;
+    const got = entry.shape[0..entry.ndim];
+    if (std.mem.eql(u64, got, dims)) return;
+    if (dims.len == 2 and got.len == 2 and got[0] == dims[0] and std.mem.endsWith(u8, name, ".weight")) {
+        var buf: [256]u8 = undefined;
+        const biases = std.fmt.bufPrint(&buf, "{s}.biases", .{name[0 .. name.len - ".weight".len]}) catch return error.MissingRequiredWeight;
+        if (idx.get(biases) != null) return;
+    }
+    model_weights.Refusal.setOpt(refusal_out, "dflash2 tensor '{s}' has shape {any}, but config.json needs {any}", .{ name, got, dims });
+    return error.UnsupportedDFlash2Geometry;
+}
+
+/// Compares the tensor headers with `cfg`, because the kernels take their sizes from `cfg`.
+fn validateTensorShapes(idx: *const ckpt.CheckpointIndex, cfg: DFlash2Config, refusal_out: ?*model_weights.Refusal) DFlash2Error!void {
+    const h: u64 = cfg.hidden_size;
+    const hd: u64 = cfg.head_dim;
+    const q = cfg.num_attention_heads * hd;
+    const kv = cfg.num_key_value_heads * hd;
+    const inter: u64 = cfg.intermediate_size;
+
+    try requireShape(idx, "fc.weight", &.{ h, h * cfg.num_target_layers }, refusal_out);
+    try requireShape(idx, "hidden_norm.weight", &.{h}, refusal_out);
+    try requireShape(idx, "norm.weight", &.{h}, refusal_out);
+    for (0..cfg.num_hidden_layers) |li| {
+        const tensors = [_]struct { []const u8, []const u64 }{
+            .{ "input_layernorm.weight", &.{h} },
+            .{ "post_attention_layernorm.weight", &.{h} },
+            .{ "self_attn.q_proj.weight", &.{ q, h } },
+            .{ "self_attn.k_proj.weight", &.{ kv, h } },
+            .{ "self_attn.v_proj.weight", &.{ kv, h } },
+            .{ "self_attn.o_proj.weight", &.{ h, q } },
+            .{ "self_attn.q_norm.weight", &.{hd} },
+            .{ "self_attn.k_norm.weight", &.{hd} },
+            .{ "mlp.gate_proj.weight", &.{ inter, h } },
+            .{ "mlp.up_proj.weight", &.{ inter, h } },
+            .{ "mlp.down_proj.weight", &.{ h, inter } },
+        };
+        var buf: [128]u8 = undefined;
+        for (tensors) |t| {
+            const name = std.fmt.bufPrint(&buf, "layers.{d}.{s}", .{ li, t[0] }) catch return error.MissingRequiredWeight;
+            try requireShape(idx, name, t[1], refusal_out);
+        }
+        if (cfg.conv_kernel_size == 0) continue;
+        const groups: u64 = if (cfg.conv_group_size > 0) h / cfg.conv_group_size else 0;
+        for ([_][]const u8{ "attention_conv", "mlp_conv" }) |conv| {
+            var bufs: [2][256]u8 = undefined;
+            const names = try dynConvNames(idx, &bufs, li, conv);
+            try requireShape(idx, names.base_kernel, &.{ 2, cfg.conv_kernel_size, h }, refusal_out);
+            try requireShape(idx, names.kernel_projection, &.{ 2 * @as(u64, cfg.conv_kernel_size) * groups, h }, refusal_out);
+        }
+    }
+    if (cfg.selector_rank > 0) {
+        try requireShape(idx, "candidate_selector.hidden_projection.weight", &.{ cfg.selector_rank, h }, refusal_out);
+    }
+}
+
 pub fn openDrafterPack(allocator: Allocator, dir_path: []const u8, refusal_out: ?*model_weights.Refusal) DFlash2Error!pack_fs.ModelPack {
     return pack_fs.ModelPack.open(allocator, dir_path) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -708,6 +788,7 @@ pub fn planWeightsMeta(
     refusal_out: ?*model_weights.Refusal,
 ) DFlash2Error!DFlash2OpenPlan {
     try validateGeometry(cfg, refusal_out);
+    try validateTensorShapes(idx, cfg, refusal_out);
     const q4_buf = try allocator.alloc(model_weights.PendingMtpQ4Job, q4JobCapacity(cfg));
     defer allocator.free(q4_buf);
     var q4_len: u32 = 0;
@@ -1206,7 +1287,7 @@ pub fn encodeAppendContext(
         std.mem.alignForward(usize, @as(usize, keep_in) * @as(usize, @intCast(kv_dim)) * 2, 256) +
         2 * std.mem.alignForward(usize, hkv_usize * @as(usize, keep_in) * d_usize * 2, 256) + 1024;
     const can_parallel_layers = n_layers > 1 and n_layers <= 16 and
-        (sc.arena.capacity() -| sc.offset) >= per_layer_bytes * n_layers;
+        (if (sc.arena) |ar| ar.capacity() -| sc.offset else std.math.maxInt(usize)) >= per_layer_bytes * n_layers;
 
     if (can_parallel_layers) {
         var kv_raws: [16]qs.Tensor = undefined;
@@ -1490,7 +1571,11 @@ pub fn encodeDraftHiddenWithQ4Mode(
         try pcache.getOrCompileBundle(dev, try turbonax_dflash2.dynConvBundleFor(0, q_len))
     else
         null;
-    const conv_s1_pso = if (cfg.conv_kernel_size > 0)
+    const can_fuse_dynconv_rmsnorm = cfg.hidden_size <= 4096 and
+        cfg.conv_kernel_size > 0 and
+        cfg.conv_group_size > 0 and
+        (cfg.hidden_size % cfg.conv_group_size) == 0;
+    const conv_s1_pso = if (cfg.conv_kernel_size > 0 and !can_fuse_dynconv_rmsnorm)
         try pcache.getOrCompileBundle(dev, try turbonax_dflash2.dynConvBundleFor(1, q_len))
     else
         null;
@@ -1499,11 +1584,17 @@ pub fn encodeDraftHiddenWithQ4Mode(
     enc.memoryBarrierBuffers();
 
     // 2. Run 5 DFlash2 sliding-window GQA + DynConv + SwiGLU layers.
-    for (w.layers, 0..) |lw, li| {
-        // 2a. Pre-attention RMSNorm + optional DynConv stage 0
-        try qs.ops.rmsNorm(dev, pcache, enc, x_cur, lw.input_layernorm, normed, cfg.rms_norm_eps, .mlx);
+    // Prime `normed` with layer 0 `input_layernorm`; subsequent stage-1 DynConvs fuse
+    // residual add + the next RMSNorm (`Dflash2DynConvRmsNormCore`, -10 dispatches / -10 barriers).
+    if (w.layers.len > 0) {
+        try qs.ops.rmsNorm(dev, pcache, enc, x_cur, w.layers[0].input_layernorm, normed, cfg.rms_norm_eps, .mlx);
         enc.memoryBarrierBuffers();
-
+    } else {
+        try qs.ops.rmsNorm(dev, pcache, enc, x_cur, w.norm, normed, cfg.rms_norm_eps, .mlx);
+        enc.memoryBarrierBuffers();
+    }
+    for (w.layers, 0..) |lw, li| {
+        // 2a. `normed` already holds `rmsNorm(x_cur, lw.input_layernorm)` + optional DynConv stage 0
         var attn_in = normed;
         if (lw.attention_conv) |ac| {
             var ac_cache: linear_dispatch.ActCache = .{};
@@ -1589,25 +1680,50 @@ pub fn encodeDraftHiddenWithQ4Mode(
         try linear_dispatch.encodeLinear(dev, pcache, enc, attn_out, lw.o_proj, o_out, &o_cache, lin_sc_h);
         enc.memoryBarrierBuffers();
         if (lw.attention_conv) |ac| {
-            try turbonax_dflash2.encodeDynConvWithPso(
-                enc,
-                conv_s1_pso.?,
-                .{ .l_len = q_len, .lb_len = q_len, .stage = 1 },
-                o_out,
-                dyn_flat.?,
-                ac.base_kernel,
-                x_cur,
-                x_nxt,
-            );
+            if (can_fuse_dynconv_rmsnorm) {
+                _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNorm(dev, pcache, enc, .{
+                    .x_in = o_out,
+                    .base_w = ac.base_kernel,
+                    .dyn_flat = dyn_flat.?,
+                    .res = x_cur,
+                    .norm_w = lw.post_attention_layernorm,
+                    .res_out = x_nxt,
+                    .norm_out = normed,
+                }, .{
+                    .b_dim = 1,
+                    .lb_dim = q_len,
+                    .h_dim = cfg.hidden_size,
+                    .ks_dim = cfg.conv_kernel_size,
+                    .gs_dim = cfg.conv_group_size,
+                    .eps = cfg.rms_norm_eps,
+                });
+                enc.memoryBarrierBuffers();
+                std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
+            } else {
+                try turbonax_dflash2.encodeDynConvWithPso(
+                    enc,
+                    conv_s1_pso.?,
+                    .{ .l_len = q_len, .lb_len = q_len, .stage = 1 },
+                    o_out,
+                    dyn_flat.?,
+                    ac.base_kernel,
+                    x_cur,
+                    x_nxt,
+                );
+                enc.memoryBarrierBuffers();
+                std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
+                try qs.ops.rmsNorm(dev, pcache, enc, x_cur, lw.post_attention_layernorm, normed, cfg.rms_norm_eps, .mlx);
+                enc.memoryBarrierBuffers();
+            }
         } else {
             try qs.ops.elemwiseBf16(dev, pcache, enc, x_cur, o_out, x_nxt, .add);
+            enc.memoryBarrierBuffers();
+            std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
+            try qs.ops.rmsNorm(dev, pcache, enc, x_cur, lw.post_attention_layernorm, normed, cfg.rms_norm_eps, .mlx);
+            enc.memoryBarrierBuffers();
         }
-        enc.memoryBarrierBuffers();
-        std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
 
-        // 2d. Post-attention RMSNorm + optional MLP DynConv stage 0
-        try qs.ops.rmsNorm(dev, pcache, enc, x_cur, lw.post_attention_layernorm, normed, cfg.rms_norm_eps, .mlx);
-        enc.memoryBarrierBuffers();
+        // 2d. `normed` already holds `rmsNorm(x_cur, lw.post_attention_layernorm)` + optional MLP DynConv stage 0
 
         var mlp_in = normed;
         if (lw.mlp_conv) |mc| {
@@ -1637,28 +1753,53 @@ pub fn encodeDraftHiddenWithQ4Mode(
         var dn_cache: linear_dispatch.ActCache = .{};
         try linear_dispatch.encodeLinear(dev, pcache, enc, act_buf, lw.mlp_down, o_out, &dn_cache, lin_sc_i);
         enc.memoryBarrierBuffers();
+        const next_norm_w = if (li + 1 < w.layers.len) w.layers[li + 1].input_layernorm else w.norm;
         if (lw.mlp_conv) |mc| {
-            try turbonax_dflash2.encodeDynConvWithPso(
-                enc,
-                conv_s1_pso.?,
-                .{ .l_len = q_len, .lb_len = q_len, .stage = 1 },
-                o_out,
-                dyn_flat.?,
-                mc.base_kernel,
-                x_cur,
-                x_nxt,
-            );
+            if (can_fuse_dynconv_rmsnorm) {
+                _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNorm(dev, pcache, enc, .{
+                    .x_in = o_out,
+                    .base_w = mc.base_kernel,
+                    .dyn_flat = dyn_flat.?,
+                    .res = x_cur,
+                    .norm_w = next_norm_w,
+                    .res_out = x_nxt,
+                    .norm_out = normed,
+                }, .{
+                    .b_dim = 1,
+                    .lb_dim = q_len,
+                    .h_dim = cfg.hidden_size,
+                    .ks_dim = cfg.conv_kernel_size,
+                    .gs_dim = cfg.conv_group_size,
+                    .eps = cfg.rms_norm_eps,
+                });
+                enc.memoryBarrierBuffers();
+                std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
+            } else {
+                try turbonax_dflash2.encodeDynConvWithPso(
+                    enc,
+                    conv_s1_pso.?,
+                    .{ .l_len = q_len, .lb_len = q_len, .stage = 1 },
+                    o_out,
+                    dyn_flat.?,
+                    mc.base_kernel,
+                    x_cur,
+                    x_nxt,
+                );
+                enc.memoryBarrierBuffers();
+                std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
+                try qs.ops.rmsNorm(dev, pcache, enc, x_cur, next_norm_w, normed, cfg.rms_norm_eps, .mlx);
+                enc.memoryBarrierBuffers();
+            }
         } else {
             try qs.ops.elemwiseBf16(dev, pcache, enc, x_cur, o_out, x_nxt, .add);
+            enc.memoryBarrierBuffers();
+            std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
+            try qs.ops.rmsNorm(dev, pcache, enc, x_cur, next_norm_w, normed, cfg.rms_norm_eps, .mlx);
+            enc.memoryBarrierBuffers();
         }
-        enc.memoryBarrierBuffers();
-        std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
     }
 
-    // 3. Final RMSNorm -> slice rows `1..q_len` (`[q_len - 1, 2048]`).
-    try qs.ops.rmsNorm(dev, pcache, enc, x_cur, w.norm, normed, cfg.rms_norm_eps, .mlx);
-    enc.memoryBarrierBuffers();
-
+    // 3. `normed` already holds final `rmsNorm(x_cur, w.norm)` -> slice rows `1..q_len`.
     return viewAs(try normed.advanceBytes(@as(usize, cfg.hidden_size) * 2), &.{ n_draft_i32, h }, .bfloat16);
 }
 
@@ -1881,7 +2022,6 @@ pub fn encodeDraftSelectorHead(
         anchor_1d,
         probs_1d,
     );
-    enc.memoryBarrierBuffers();
 }
 
 pub fn encodeDraftSelector(

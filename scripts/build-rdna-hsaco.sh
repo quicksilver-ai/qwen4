@@ -67,6 +67,7 @@ done
 FORM_A_UNITS=(
     "packages/groups/formats/kernels/qs_formats_quant.qk.hpp"
     "packages/groups/llm/kernels/qs_llm_argmax_partials.qk.hpp"
+    "packages/groups/llm/kernels/qs_llm_core.qk.hpp"
     "packages/groups/fusion/kernels/qs_fusion_moe_group_dedup.qk.hpp"
     "packages/groups/fusion/kernels/qs_fusion_head_pick.qk.hpp"
     "packages/groups/fusion/kernels/qs_fusion_rdna_decode_ops.qk.hpp"
@@ -86,6 +87,7 @@ for rel in "${FORM_A_UNITS[@]}"; do
         -S -nogpulib -nogpuinc -O3 -Wall -Wextra -Werror \
         -fno-fast-math -ffp-contract=off \
         -I "$QS_ROOT/packages/groups/common/include" \
+        -I "$(dirname "$src")" \
         "$src" -o "$s_out"
     "$LLVM_MC" -triple=amdgcn-amd-amdhsa -mcpu="$CHIP" -filetype=obj "$s_out" -o "$obj"
     OBJS+=("$obj")
@@ -95,16 +97,18 @@ done
 mkdir -p "$(dirname "$OUT_HSACO")"
 "$LD_LLD" -shared "${OBJS[@]}" -o "$OUT_HSACO"
 
-# 4. Verify all 68 required Qwen4 + DFlash-2 kernel symbols are present in the final HSACO
+# 4. Verify all 74 required Qwen4 + DFlash-2 kernel symbols are present in the final HSACO
 REQUIRED_SYMBOLS=(
-    pf_gemm_gdn_in_c512 pf_gemm_gdn_ba_c512 pf_gemm_qsa_in_c512 pf_gemm_out_c512
-    pf_gemm_hc_dn_c512 pf_gemm_hc_up_c512 pf_gemm_shexp_gu_c512 pf_gemm_shexp_dn_c512
+    pf_gemm_gdn_in_c512 pf_gemm_gdn_in_q8_c512 pf_gemm_gdn_ba_c512
+    pf_gemm_qsa_in_c512 pf_gemm_qsa_in_q8_c512 pf_gemm_out_c512 pf_gemm_out_q8_c512
+    pf_gemm_hc_dn_c512 pf_gemm_hc_up_c512
+    pf_gemm_shexp_gu_c512 pf_gemm_shexp_gu_q8_c512 pf_gemm_shexp_dn_c512 pf_gemm_shexp_dn_q8_c512
     pf_gemm_bf16_router_c512 pf_gemm_bf16_ple_c512 pf_gemm_bf16_indexer_c512
     pf_gemm_moe_gu_iq4xs_c512 pf_gemm_moe_gu_q4k_c512 pf_gemm_moe_gu_q5k_c512
     pf_gemm_moe_dn_q5k_c512 pf_gemm_moe_dn_q6k_c512 pf_gemm_moe_combine
     k_moe_gu_iq4xs_b8_sr_q8 k_moe_gu_q4k_b8_sr_q8 k_moe_gu_q5k_b8_sr_q8
     k_moe_dn_q5k_b8_pipe k_moe_dn_q6k_b8_pipe
-    k_gemv_q4_0_b8_fast k_gemv_q4_0_b8_k512 k_gemv_q8_b8_fast k_gemv_q8_b8_k8192
+    k_gemv_q4_0_b8_fast k_gemv_q4_0_b8_k512 k_gemv_q8 k_gemv_q8_b8_fast k_gemv_q8_b8_k8192
     k_hc_up_mix_b8 k_shexp_gu_q4_0_b8 k_lmhead_q4_0_b8_r128
     pf_gdn_scan k_delta128_b8_fast k_delta128_b8_sparse k_delta128_cb
     k_qsa_score k_qsa_topk k_qsa_attn k_qsa_combine k_qsa_attn_pf k_qsa_samp_topk
@@ -117,7 +121,8 @@ REQUIRED_SYMBOLS=(
     qs_fusion_scale_silu_q8_f32 qs_fusion_conv4_silu_f32 qs_fusion_ple_gate_f32
     qs_fusion_qsa_qk_rope_f32 qs_fusion_qsa_iprep_f32 qs_fusion_qsa_pool_f16
     qs_fusion_moe_router_f32 qs_fusion_swiglu_q8_f32 qs_fusion_rowdot_f32
-    qs_fusion_gemv_bf16_f32 qs_fusion_rmsnorm_q8_f32 qs_fusion_df_qk_norm_rope_f32
+    qs_fusion_gemv_bf16_f32 qs_fusion_gemv_f32_f32 qs_fusion_rmsnorm_q8_f32 qs_fusion_df_qk_norm_rope_f32
+    qs_fusion_copy_strided_f32 qs_llm_greedy_argmax_f32
 )
 
 SYMS="$("$LLVM_READELF" --dyn-syms "$OUT_HSACO" | awk '{print $NF}')"

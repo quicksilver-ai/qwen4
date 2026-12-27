@@ -10,6 +10,7 @@
 const std = @import("std");
 const qe_abi = @import("quickengine_abi");
 const engine_abi = qe_abi.engine_abi;
+const ModelSlot = qe_abi.ModelSlot;
 const lifecycle = @import("qslifecycle");
 const route_mod = @import("route.zig");
 const vtable_mod = @import("vtable.zig");
@@ -175,6 +176,9 @@ pub const ToolGateState = struct {
     }
 };
 
+/// Held from an open until the end of its close (quicksilver#1627).
+var g_model_slot: ModelSlot = .{};
+
 pub const Qwen4EngineRuntime = struct {
     allocator: std.mem.Allocator,
     model_handle: *anyopaque,
@@ -266,6 +270,17 @@ pub const Qwen4EngineRuntime = struct {
     }
 
     fn open(o: *const Open, out_info: *Info, out_verdict: *Verdict) ?*Qwen4EngineRuntime {
+        if (!g_model_slot.claim()) {
+            out_verdict.* = Verdict.refuse(.failed, ModelSlot.refusal);
+            return null;
+        }
+        return openInSlot(o, out_info, out_verdict) orelse {
+            g_model_slot.release();
+            return null;
+        };
+    }
+
+    fn openInSlot(o: *const Open, out_info: *Info, out_verdict: *Verdict) ?*Qwen4EngineRuntime {
         const alloc = std.heap.smp_allocator;
         const requested_conc = o.max_concurrent;
         var open_eff = o.*;
@@ -286,7 +301,7 @@ pub const Qwen4EngineRuntime = struct {
             if (!vtable_mod.supportsPromptLogprobs(mh)) {
                 alloc.free(dp);
                 vtable_mod.vtable.close.?(mh);
-                out_verdict.* = Verdict.refuse(.unsupported, "qwen4: prompt_logits_dump requires Metal all-rows prefill");
+                out_verdict.* = Verdict.refuse(.unsupported, "qwen4: prompt_logits_dump requires GPU all-rows prefill");
                 return null;
             }
             const dv = validateDumpPathAtOpen(alloc, dp);
@@ -427,6 +442,7 @@ pub const Qwen4EngineRuntime = struct {
         self.sampler_scratch.deinit(self.allocator);
         self.queue.deinit(self.allocator);
         self.allocator.destroy(self);
+        g_model_slot.release();
     }
 
     fn close(self: *Qwen4EngineRuntime) void {
@@ -1439,6 +1455,11 @@ pub const Qwen4EngineRuntime = struct {
         return @min(max_draft, @min(spec_decode.MAX_DRAFT_TOKENS, rem - 1));
     }
 
+    /// The longest draft at `kv_pos`: the drafter's limit, cut where plain decode changes to sparse attention (#84).
+    fn maxDraftAt(self: *const Qwen4EngineRuntime, kv_pos: u32) u32 {
+        return @min(self.internal_max_draft_tokens, vtable_mod.maxDraftAt(self.model_handle, kv_pos));
+    }
+
     const SpecFallbackOutcome = union(enum) {
         continued: u32,
         stopped: Reason,
@@ -1568,12 +1589,10 @@ pub const Qwen4EngineRuntime = struct {
         };
 
         const has_df2_tree = vtable_mod.usesDFlash2SelectorTree(self.model_handle);
-        const oq4e_prompt_ok = vtable_mod.oq4eCanDraftPrompt(self.model_handle, @intCast(req.prompt.len));
         const use_spec = !req.no_drafts and
             !req.prompt_logprobs and
             self.caps.drafts and
             self.internal_max_draft_tokens > 0 and
-            oq4e_prompt_ok and
             noSamplingPenalties(req.sampling) and
             (req.sampling.temperature <= 0.0 or has_df2_tree) and
             req.logprobs == 0;
@@ -1589,6 +1608,11 @@ pub const Qwen4EngineRuntime = struct {
         vtable_mod.setSlotMtpObserveEnabled(self.model_handle, slot, use_spec and spec_drafter_kind == .mtp);
 
         // Chunked prefill
+        // Note (N1): `ple_before` snapshots process-wide atomic counters on `PleRowCache`;
+        // the resulting `ple_hits`/`ple_misses` deltas are exact per request while
+        // `Qwen4EngineRuntime` serializes requests (`max_concurrent = 1`).
+        const ple_before = vtable_mod.pleCacheStats(self.model_handle);
+        var logged_ple_summary = false;
         const t0 = nowNs();
         const chunk_sz: usize = @max(@as(usize, self.model_info.prefill_chunk_size), 1);
         var pos: usize = cached;
@@ -1898,12 +1922,12 @@ pub const Qwen4EngineRuntime = struct {
                         }
                         cur_root = forced_toks.items[0];
                     }
-                    const use_chained_greedy = isPureGreedy(req.sampling);
+                    const is_pure_greedy = isPureGreedy(req.sampling);
+                    const use_chained_greedy = is_pure_greedy and !vtable_mod.usesCachedPle(self.model_handle);
                     const use_selector_tree = noSamplingPenalties(req.sampling) and has_df2_tree;
-                    const is_stochastic_spec = use_selector_tree and !use_chained_greedy;
-                    const use_gpu_topk_spec = is_stochastic_spec and usesGpuTopK(req.sampling, self.model_info.vocab_size);
+                    const is_stochastic_spec = use_selector_tree and !is_pure_greedy;
+                    const use_gpu_topk_spec = is_stochastic_spec and vtable_mod.supportsGpuTopK(self.model_handle) and usesGpuTopK(req.sampling, self.model_info.vocab_size);
                     var next_tree_opt: ?spec_tree.SpecTree = null;
-                    var mtp_capped = false;
                     while (emitted < req.max_tokens) {
                         if (req.cancelled.load(.acquire)) {
                             finish_reason = .cancelled;
@@ -1962,37 +1986,9 @@ pub const Qwen4EngineRuntime = struct {
                             break;
                         }
 
-                        // Once an oQ4e request crosses `PROVED_OQ4E_VERIFY_MAX_KEYS` mid-generation,
-                        // disable MTP trunk observe and stop planning rounds permanently (keys only grow).
-                        if (drafter_kind == .mtp and !has_df2_tree and (mtp_capped or !vtable_mod.oq4eCanVerifySlot(self.model_handle, slot))) {
-                            if (!mtp_capped) {
-                                mtp_capped = true;
-                                vtable_mod.setSlotMtpObserveEnabled(self.model_handle, slot, false);
-                                if (round_sess_opt) |*rs| {
-                                    rs.deinit();
-                                    round_sess_opt = null;
-                                }
-                            }
-                            switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, eos_all[0..n_eos], eos_i32[0..n_eos], rem, null, &rng, &stats, &kv_pos, &emitted, false)) {
-                                .continued => |t1| {
-                                    _ = tg_state.apply(t1);
-                                    cur_root = t1;
-                                    continue;
-                                },
-                                .stopped => |r_stop| {
-                                    finish_reason = r_stop;
-                                    break;
-                                },
-                                .failed => |fv| {
-                                    emitFinished(req.sink, req.id, .failed, &stats, fv);
-                                    return;
-                                },
-                            }
-                        }
-
                         // Drafter-agnostic speculative round (`2..MAX_VERIFY_TOKENS` rows) coordinated by `quickdraft`.
                         var rs_plan_opt: ?spec_decode.quickdraft.RoundPlan = null;
-                        var d_lim: u32 = nextSpecDraftLimit(emitted, req.max_tokens, kv_pos, ctx_win, self.internal_max_draft_tokens);
+                        var d_lim: u32 = nextSpecDraftLimit(emitted, req.max_tokens, kv_pos, ctx_win, self.maxDraftAt(kv_pos));
                         if (round_sess_opt) |*rs| {
                             const rplan = rs.planRound() catch .plain;
                             switch (rplan) {
@@ -2372,7 +2368,7 @@ pub const Qwen4EngineRuntime = struct {
                             req.max_tokens,
                             next_kv_pos,
                             ctx_win,
-                            self.internal_max_draft_tokens,
+                            self.maxDraftAt(next_kv_pos),
                         );
                         const will_continue = use_selector_tree and
                             !verdict.stopped_on_eos and
@@ -2480,8 +2476,9 @@ pub const Qwen4EngineRuntime = struct {
                         const avg_vis_rows = @as(f64, @floatFromInt(tot_vis_rows)) / denom;
                         const avg_chain_ms = @as(f64, @floatFromInt(tot_chain_ns)) / 1.0e6 / denom;
                         const avg_commit_ms = @as(f64, @floatFromInt(tot_commit_ns)) / 1.0e6 / denom;
+                        const ple_now = vtable_mod.pleCacheStats(self.model_handle);
                         std.debug.print(
-                            "qwen4[spec_summary]: mode={s} rounds={d} drafted={d} accepted={d} hit_pct={d:.2} avg_draft_ms={d:.2} avg_verify_ms={d:.2} avg_ver_gpu_ms={d:.2} avg_ver_cpu_ms={d:.2} avg_vis_rows={d:.2} avg_chain_ms={d:.2} avg_commit_ms={d:.2} fused_cd={d} avg_round_ms={d:.2} acc_hist=[{d},{d},{d},{d},{d},{d},{d},{d}]\n",
+                            "qwen4[spec_summary]: mode={s} rounds={d} drafted={d} accepted={d} hit_pct={d:.2} avg_draft_ms={d:.2} avg_verify_ms={d:.2} avg_ver_gpu_ms={d:.2} avg_ver_cpu_ms={d:.2} avg_vis_rows={d:.2} avg_chain_ms={d:.2} avg_commit_ms={d:.2} fused_cd={d} avg_round_ms={d:.2} acc_hist=[{d},{d},{d},{d},{d},{d},{d},{d}] ple_hits={d} ple_misses={d}\n",
                             .{
                                 stats.specModeSlice(),
                                 stats.rounds,
@@ -2505,8 +2502,11 @@ pub const Qwen4EngineRuntime = struct {
                                 acc_hist[5],
                                 acc_hist[6],
                                 acc_hist[7],
+                                ple_now.hits -| ple_before.hits,
+                                ple_now.misses -| ple_before.misses,
                             },
                         );
+                        logged_ple_summary = true;
                     }
                 }
             }
@@ -2549,7 +2549,11 @@ pub const Qwen4EngineRuntime = struct {
                     break;
                 }
 
-                if (gpuTopKRequest(req.sampling, req.logprobs, self.model_info.vocab_size)) |k_req| {
+                const topk_req = if (vtable_mod.supportsGpuTopK(self.model_handle))
+                    gpuTopKRequest(req.sampling, req.logprobs, self.model_info.vocab_size)
+                else
+                    null;
+                if (topk_req) |k_req| {
                     var tk_vals: [MAX_GPU_TOPK]f32 = undefined;
                     var tk_ids: [MAX_GPU_TOPK]i32 = undefined;
                     const t_dg0 = nowNs();
@@ -2605,10 +2609,12 @@ pub const Qwen4EngineRuntime = struct {
                 const d_s: f64 = @floatFromInt(plain_steps);
                 const ag = @as(f64, @floatFromInt(plain_dec_gpu_ns)) / 1.0e6 / d_s;
                 const ac = @as(f64, @floatFromInt(plain_sample_cpu_ns)) / 1.0e6 / d_s;
+                const ple_now = vtable_mod.pleCacheStats(self.model_handle);
                 std.debug.print(
-                    "qwen4[plain_sample_summary]: steps={d} avg_gpu_ms={d:.3} avg_cpu_ms={d:.3} avg_tot_ms={d:.3}\n",
-                    .{ plain_steps, ag, ac, ag + ac },
+                    "qwen4[plain_sample_summary]: steps={d} avg_gpu_ms={d:.3} avg_cpu_ms={d:.3} avg_tot_ms={d:.3} ple_hits={d} ple_misses={d}\n",
+                    .{ plain_steps, ag, ac, ag + ac, ple_now.hits -| ple_before.hits, ple_now.misses -| ple_before.misses },
                 );
+                logged_ple_summary = true;
             }
         }
 
@@ -2619,6 +2625,26 @@ pub const Qwen4EngineRuntime = struct {
             self.mu.lockUncancelable(io);
             self.decode_tps = dtps;
             self.mu.unlock(io);
+        }
+
+        if (!logged_ple_summary and vtable_mod.usesCachedPle(self.model_handle)) {
+            const ple_now = vtable_mod.pleCacheStats(self.model_handle);
+            const dh = ple_now.hits -| ple_before.hits;
+            const dm = ple_now.misses -| ple_before.misses;
+            if (dh + dm > 0) {
+                std.debug.print(
+                    "qwen4[req_summary]: req={d} prompt={d} gen={d} prefill_ms={d:.2} decode_ms={d:.2} ple_hits={d} ple_misses={d}\n",
+                    .{
+                        req.id,
+                        req.prompt.len,
+                        emitted,
+                        @as(f64, @floatFromInt(stats.prefill_ns)) / 1.0e6,
+                        @as(f64, @floatFromInt(stats.decode_ns)) / 1.0e6,
+                        dh,
+                        dm,
+                    },
+                );
+            }
         }
 
         keep_slot_cache = (finish_reason == .stop or finish_reason == .length);
@@ -2773,6 +2799,13 @@ fn cOpen(o: *const Open, info: *Info, out: *Verdict) callconv(.c) ?*anyopaque {
 
 fn cClose(e: *anyopaque) callconv(.c) void {
     EngineHandles.closeHandle(e);
+}
+
+/// Test-only helper returning planned vs observed runtime peak of MTP chained scratch (`#139` B3).
+pub fn mtpChainedScratchStatsForTest(e: *anyopaque) ?vtable_mod.MtpChainedScratchStats {
+    const rt = EngineHandles.acquireLive(e) orelse return null;
+    defer EngineHandles.releaseLive(rt);
+    return vtable_mod.mtpChainedScratchStatsForTest(rt.model_handle);
 }
 
 fn cSubmit(e: *anyopaque, id: u64, r: *const Request, sink: Sink) callconv(.c) Verdict {
@@ -2940,11 +2973,22 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
     try std.testing.expectEqual(@as(usize, 1), router_opt.applies_to.len);
     try std.testing.expectEqualStrings("hint8", router_opt.applies_to[0]);
 
+    const ple_opt = schema.find("ple_mode") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(os.OptionKind.choice, ple_opt.kind);
+    try std.testing.expectEqualStrings("\"auto\"", ple_opt.default_json);
+    try std.testing.expectEqual(@as(usize, 3), ple_opt.choices.len);
+
+    const cache_opt = schema.find("ple_cache_mb") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(os.OptionKind.integer, cache_opt.kind);
+    try std.testing.expectEqualStrings("256", cache_opt.default_json);
+    try std.testing.expectEqual(@as(?i64, 0), cache_opt.min_int);
+
     const draft_opt = schema.find("draft_model") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(os.OptionKind.path, draft_opt.kind);
     try std.testing.expectEqualStrings("\"\"", draft_opt.default_json);
-    try std.testing.expectEqual(@as(usize, 1), draft_opt.applies_to.len);
+    try std.testing.expectEqual(@as(usize, 2), draft_opt.applies_to.len);
     try std.testing.expectEqualStrings("hint8", draft_opt.applies_to[0]);
+    try std.testing.expectEqualStrings("rdna_gguf", draft_opt.applies_to[1]);
 
     const dump_opt = schema.find("prompt_logits_dump") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(os.OptionKind.path, dump_opt.kind);
@@ -2973,6 +3017,8 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
         .{ .json = "{\"route\":\"invalid_route\"}", .expect_key = "route", .expect_allowed = "hint8" },
         .{ .json = "{\"prefill_chunk\":\"not_an_int\"}", .expect_key = "prefill_chunk", .expect_allowed = "at least 1" },
         .{ .json = "{\"prefill_router\":\"fp16\"}", .expect_key = "prefill_router", .expect_allowed = "bf16" },
+        .{ .json = "{\"ple_mode\":\"mmap\"}", .expect_key = "ple_mode", .expect_allowed = "resident" },
+        .{ .json = "{\"ple_cache_mb\":-1}", .expect_key = "ple_cache_mb", .expect_allowed = "at least 0" },
         .{ .json = "{\"draft_model\":123}", .expect_key = "draft_model", .expect_allowed = "path string" },
         .{ .json = "{\"prompt_logits_dump\":\"\"}", .expect_key = "prompt_logits_dump", .expect_allowed = "non-empty" },
     };
@@ -4218,6 +4264,87 @@ test "engine_entry: prompt_logits_dump open validation, multi-chunk MSLGT001 par
         var loaded_kept = try pack_fs.readPromptLogitsDumpAlloc(alloc, dump_path, 1024 * 1024);
         defer loaded_kept.deinit(alloc);
         try testing.expectEqual(@as(u32, 10), loaded_kept.rows);
+    }
+
+    // 2e. Multi-row striped emission (8 + 8 + 3 matching RDNA MAX_DECODE_BATCH=8 on 19-token prompt):
+    //     dumps exact 18 MSLGT001 rows bit-for-bit and captures final row 18 for sampling.
+    {
+        const p_stripe = try std.fmt.allocPrint(alloc, "{s}/striped_dump.bin", .{dir_path});
+        defer alloc.free(p_stripe);
+        try testing.expect(Qwen4EngineRuntime.validateDumpPathAtOpen(alloc, p_stripe).isOk());
+
+        const StripedMock = struct {
+            fn hook(raw: ?*anyopaque, tokens: []const u32, row_sink: vtable_mod.PromptLogitsSink) Verdict {
+                _ = raw;
+                var buf: [8 * vocab]f32 = undefined;
+                var r0: usize = 0;
+                while (r0 < tokens.len) {
+                    const batch: usize = @min(@as(usize, 8), tokens.len - r0);
+                    for (0..batch) |b| {
+                        const row_idx = r0 + b;
+                        for (0..vocab) |v| {
+                            buf[b * vocab + v] = @as(f32, @floatFromInt(row_idx * 100 + v)) * 0.25;
+                        }
+                        if (row_idx == tokens.len - 1) buf[b * vocab + 11] = 999.0;
+                    }
+                    row_sink.on_rows(row_sink.ctx, r0, batch, buf[0 .. batch * vocab]) catch {
+                        return Verdict.refuse(.failed, "stripe sink failed");
+                    };
+                    r0 += batch;
+                }
+                return Verdict.ok;
+            }
+        };
+
+        var s_minfo = minfo;
+        s_minfo.prefill_chunk_size = 512;
+        var s_dummy: u8 = 0;
+        var s_rt: Qwen4EngineRuntime = .{
+            .allocator = alloc,
+            .model_handle = mh,
+            .model_info = s_minfo,
+            .host = host,
+            .caps = .{ .logprobs = true, .prompt_logprobs = true },
+            .prompt_logits_dump_path = try alloc.dupe(u8, p_stripe),
+            .test_prefill_all_logits_hook = StripedMock.hook,
+            .test_prefill_all_logits_ctx = @ptrCast(&s_dummy),
+        };
+        defer {
+            if (s_rt.prompt_logits_dump_path) |dp| alloc.free(dp);
+            s_rt.sampler_scratch.deinit(alloc);
+            s_rt.queue.deinit(alloc);
+        }
+
+        const prompt19 = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 1, 2, 3, 4 };
+        var rec_s: Rec = .{};
+        var q_s: QueuedReq = .{
+            .id = 5,
+            .sink = .{ .ctx = @ptrCast(&rec_s), .event = Rec.onEvent },
+            .prompt = @constCast(&prompt19),
+            .eos = &.{},
+            .max_tokens = 1,
+            .logprobs = 1,
+            .prompt_logprobs = true,
+            .sampling = .{ .temperature = 0.0 },
+            .cache = .{},
+        };
+        s_rt.runOneRequest(&q_s);
+        try testing.expectEqual(@as(u32, 1), rec_s.finished);
+        try testing.expectEqual(Reason.length, rec_s.last_reason);
+        try testing.expectEqual(@as(usize, 1), rec_s.n_toks);
+        try testing.expectEqual(@as(u32, 11), rec_s.toks[0]);
+
+        var loaded_s = try pack_fs.readPromptLogitsDumpAlloc(alloc, p_stripe, 1024 * 1024);
+        defer loaded_s.deinit(alloc);
+        try testing.expectEqual(@as(u32, prompt19.len - 1), loaded_s.rows);
+        try testing.expectEqual(@as(u32, vocab), loaded_s.vocab);
+        for (0..prompt19.len - 1) |row_idx| {
+            for (0..vocab) |v| {
+                const want: f32 = @as(f32, @floatFromInt(row_idx * 100 + v)) * 0.25;
+                const got = loaded_s.logits[row_idx * vocab + v];
+                try testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got)));
+            }
+        }
     }
 }
 

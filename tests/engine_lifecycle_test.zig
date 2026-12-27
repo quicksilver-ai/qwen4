@@ -97,14 +97,22 @@ test "engine: opens hint8 and oq4e model dirs, enforces fail-closed pins/budgets
         .options_json = "{\"route\":\"hint8\"}",
     }));
 
-    // 4. Slot lifecycle (alloc up to max_concurrent=2, reject 3rd, advance, rewind, free & reuse)
+    // 4. Slot lifecycle (alloc up to max_concurrent=2, reject 3rd, advance, refuse partial rewind, reset to 0, free & reuse)
     const s0 = try eng_h8.allocSlot(101);
     const s1 = try eng_h8.allocSlot(102);
     try testing.expect(s0 != s1);
     try testing.expectError(error.NoFreeSlots, eng_h8.allocSlot(103));
     try testing.expectEqual(@as(u32, 64), try eng_h8.advanceSlot(s0, 64));
-    try eng_h8.rewindSlot(s0, 32);
-    try testing.expectError(error.InvalidRewindLength, eng_h8.rewindSlot(s0, 48));
+    // Partial rewind (0 < new_len < seq_len) is refused fail-closed without moving seq_len (qwen4#14).
+    try testing.expectError(error.InvalidRewindLength, eng_h8.rewindSlot(s0, 32));
+    try testing.expectEqual(@as(u32, 64), eng_h8.slots[s0].seq_len);
+    // Rewind to current position is a no-op; rewind past seq_len is refused; rewind to 0 resets.
+    try eng_h8.rewindSlot(s0, 64);
+    try testing.expectEqual(@as(u32, 64), eng_h8.slots[s0].seq_len);
+    try testing.expectError(error.InvalidRewindLength, eng_h8.rewindSlot(s0, 80));
+    try eng_h8.rewindSlot(s0, 0);
+    try testing.expectEqual(@as(u32, 0), eng_h8.slots[s0].seq_len);
+    try testing.expect(eng_h8.slots[s0].usable);
     try eng_h8.freeSlot(s0);
     const s2 = try eng_h8.allocSlot(104);
     try testing.expectEqual(s0, s2);
@@ -254,6 +262,7 @@ test "engine: #42 generational handle retirement, double-close idempotency, conc
     eng.memory.?(h2, &mem2);
     try testing.expect(mem2.peak > 0);
     try testing.expect(eng.report_json.?(h2, .props, &rbuf, rbuf.len) > 0);
+    eng.close.?(h2);
 
     // 2. Concurrent readers + competing closers stress across 12 open/close generations.
     const ReaderCtx = struct {
@@ -370,6 +379,73 @@ test "engine: #42 generational handle retirement, double-close idempotency, conc
     try testing.expectEqual(@as(u32, 0), vt_bad.load(.acquire));
 }
 
+test "engine_entry quicksilver#1627: a second open is refused while a model is open, and a failed open or a close allows the next" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = HINT8_CONFIG_JSON });
+
+    const dir_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer testing.allocator.free(dir_path);
+
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const qwen4.vtable.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    var dummy_ctx: u8 = 0;
+    const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = DummyHost.log, .wake = DummyHost.wake };
+    const good_req: qwen4.vtable.Open = .{
+        .model_dir = qwen4.vtable.Str.of(dir_path),
+        .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+        .config_json = qwen4.vtable.Str.of(HINT8_CONFIG_JSON),
+        .context = 1024,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\"}"),
+        .host = &host,
+    };
+    var bad_req = good_req;
+    bad_req.options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\"}");
+    var next_req = good_req;
+    next_req.context = 2048;
+
+    const eng = qwen4.engine_entry.loadEngineV2();
+    var info: qwen4.engine_entry.Info = .{};
+    var v: qwen4.engine_entry.Verdict = .{};
+
+    // The open that fails inside the model gives its place back.
+    try testing.expect(eng.open.?(&bad_req, &info, &v) == null);
+    try testing.expect(std.mem.indexOf(u8, v.whySlice(), "already runs a model") == null);
+
+    const first = eng.open.?(&good_req, &info, &v) orelse return error.TestUnexpectedResult;
+    defer eng.close.?(first);
+    try testing.expectEqual(@as(u32, 1024), info.context_window);
+
+    // The refusal comes before the options are read, and the open model keeps running.
+    for ([_]*const qwen4.vtable.Open{ &next_req, &bad_req }) |req| {
+        v = .{};
+        if (eng.open.?(req, &info, &v)) |second| {
+            eng.close.?(second);
+            return error.SecondModelOpened;
+        }
+        try testing.expectEqual(qwen4.engine_entry.Verdict.Code.failed, v.code);
+        try testing.expectEqualStrings("this process already runs a model; start another process for the second one", v.whySlice());
+    }
+    var mem: qwen4.engine_entry.Memory = .{};
+    eng.memory.?(first, &mem);
+    try testing.expect(mem.peak > 0);
+
+    eng.close.?(first);
+    const next = eng.open.?(&next_req, &info, &v) orelse return error.TestUnexpectedResult;
+    defer eng.close.?(next);
+    try testing.expectEqual(@as(u32, 2048), info.context_window);
+
+    // A late second close of the first model does not free the place of the next one.
+    eng.close.?(first);
+    try testing.expect(eng.open.?(&good_req, &info, &v) == null);
+}
+
 test "engine_entry #51: submit refuses prompt of exact context_window tokens even when max_tokens == 0" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -423,5 +499,128 @@ test "engine_entry #51: submit refuses prompt of exact context_window tokens eve
         .max_tokens = 0,
     }, sink);
     try testing.expectEqual(qwen4.engine_entry.Verdict.Code.too_large, v_exact_zero.code);
+}
+
+test "vtable #14+#78: prefillAllLogitsSlice enforces slot-state, context overflow, mid-step poison, and rewind(0) recovery" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = HINT8_CONFIG_JSON });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPathFile(io, ".", &path_buf);
+    const dir_path = path_buf[0..dir_len];
+
+    const DummyHost = struct {
+        fn log(_: *anyopaque, _: *const qwen4.vtable.LogMsg) callconv(.c) void {}
+        fn wake(_: *anyopaque) callconv(.c) void {}
+    };
+    const DummySink = struct {
+        fn onRows(_: *anyopaque, _: usize, _: usize, _: []const f32) anyerror!void {}
+    };
+    const MockExec = struct {
+        fail_with: ?qwen4.metal_executor.ExecutorError = null,
+        calls: u32 = 0,
+        fn run(ctx: *anyopaque, _: u32, _: []const u32, _: qwen4.vtable.PromptLogitsSink) qwen4.metal_executor.ExecutorError!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            if (self.fail_with) |err| return err;
+        }
+    };
+
+    var dummy_ctx: u8 = 0;
+    const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = DummyHost.log, .wake = DummyHost.wake };
+    const row_sink: qwen4.vtable.PromptLogitsSink = .{ .ctx = @ptrCast(&dummy_ctx), .on_rows = DummySink.onRows };
+    const open_req: qwen4.vtable.Open = .{
+        .model_dir = qwen4.vtable.Str.of(dir_path),
+        .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+        .config_json = qwen4.vtable.Str.of(HINT8_CONFIG_JSON),
+        .context = 16,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\"}"),
+        .host = &host,
+    };
+
+    const vt = qwen4.vtable.loadVtableV3();
+    var info: qwen4.vtable.QsModelInfo = .{};
+    var ov: qwen4.vtable.Verdict = .{};
+    const mh = vt.open.?(&open_req, &info, &ov) orelse return error.TestUnexpectedResult;
+    defer vt.close.?(mh);
+    try testing.expect(ov.isOk());
+
+    var sl: u64 = 99;
+    var cached: u32 = 99;
+    const prompt4 = [_]u32{ 1, 2, 3, 4 };
+    const hint: qwen4.vtable.CacheHint = .{};
+    try testing.expect(vt.alloc_slot.?(mh, 1, qwen4.vtable.Span(u32).of(&prompt4), &hint, &sl, &cached).isOk());
+    defer vt.free_slot.?(mh, sl, 0, 0);
+    const slot_u32: u32 = @intCast(sl);
+
+    // 1. Invalid slot and empty token span refuse fail-closed without mutating live slot.
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.failed, qwen4.vtable.prefillAllLogitsSlice(mh, slot_u32 + 1, &prompt4, row_sink).code);
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.failed, qwen4.vtable.prefillAllLogitsSlice(mh, slot_u32, &.{}, row_sink).code);
+
+    // 2. Successful beginStep -> exec -> commitStep advances seq_len and keeps slot usable.
+    var mock_exec: MockExec = .{};
+    try testing.expect(qwen4.vtable.prefillAllLogitsWithExecForTest(mh, slot_u32, &prompt4, @ptrCast(&mock_exec), MockExec.run, row_sink).isOk());
+    try testing.expectEqual(@as(u32, 1), mock_exec.calls);
+    const snap_ok = qwen4.vtable.slotPositionSnapshotForTest(mh, slot_u32);
+    try testing.expectEqual(@as(u32, 4), snap_ok.seq_len);
+    try testing.expect(snap_ok.usable);
+
+    // 3. Upfront context overflow refuses BEFORE executing or poisoning the slot (seq_len=4, ctx=16, delta=13).
+    const prompt13: [13]u32 = @splat(9);
+    const v_ovf_direct = qwen4.vtable.prefillAllLogitsSlice(mh, slot_u32, &prompt13, row_sink);
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.failed, v_ovf_direct.code);
+    try testing.expect(std.mem.indexOf(u8, v_ovf_direct.whySlice(), "overflow") != null);
+    const v_ovf_exec = qwen4.vtable.prefillAllLogitsWithExecForTest(mh, slot_u32, &prompt13, @ptrCast(&mock_exec), MockExec.run, row_sink);
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.failed, v_ovf_exec.code);
+    try testing.expectEqual(@as(u32, 1), mock_exec.calls);
+    const snap_post_ovf = qwen4.vtable.slotPositionSnapshotForTest(mh, slot_u32);
+    try testing.expectEqual(@as(u32, 4), snap_post_ovf.seq_len);
+    try testing.expect(snap_post_ovf.usable);
+
+    // 4. Config-only `.unsupported` refusal on a healthy in-bounds slot does NOT poison it.
+    const v_unsup = qwen4.vtable.prefillAllLogitsSlice(mh, slot_u32, &prompt4, row_sink);
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, v_unsup.code);
+    try testing.expect(qwen4.vtable.slotPositionSnapshotForTest(mh, slot_u32).usable);
+
+    // 5. Partial rewind (0 < 2 < 4) is refused without moving seq_len or poisoning.
+    const v_partial = vt.rewind_slot.?(mh, sl, 2);
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, v_partial.code);
+    try testing.expectEqual(@as(u32, 4), qwen4.vtable.slotPositionSnapshotForTest(mh, slot_u32).seq_len);
+
+    // 6. Mid-step execution failure (e.g. PromptLogitsSinkFailed) MUST leave the slot poisoned
+    //    (usable == false, seq_len unchanged at 4), refusing subsequent prefillAllLogitsSlice,
+    //    prefill, and non-zero rewinds until rewind_slot(0)!
+    mock_exec.fail_with = error.PromptLogitsSinkFailed;
+    const v_fail = qwen4.vtable.prefillAllLogitsWithExecForTest(mh, slot_u32, &prompt4, @ptrCast(&mock_exec), MockExec.run, row_sink);
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.failed, v_fail.code);
+    try testing.expectEqual(@as(u32, 2), mock_exec.calls);
+    const snap_poisoned = qwen4.vtable.slotPositionSnapshotForTest(mh, slot_u32);
+    try testing.expect(!snap_poisoned.usable);
+    try testing.expectEqual(@as(u32, 4), snap_poisoned.seq_len);
+
+    // While poisoned, prefillAllLogitsSlice MUST fail with "unusable" (NOT config-only `.unsupported`)!
+    const v_poisoned = qwen4.vtable.prefillAllLogitsSlice(mh, slot_u32, &prompt4, row_sink);
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.failed, v_poisoned.code);
+    try testing.expect(std.mem.indexOf(u8, v_poisoned.whySlice(), "unusable") != null);
+
+    // No-op rewind to current pos (4) is also refused while poisoned.
+    const v_rw4 = vt.rewind_slot.?(mh, sl, 4);
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.failed, v_rw4.code);
+    try testing.expect(std.mem.indexOf(u8, v_rw4.whySlice(), "unusable") != null);
+
+    // Only rewind_slot(0) recovers usability at seq_len == 0, unblocking subsequent steps!
+    try testing.expect(vt.rewind_slot.?(mh, sl, 0).isOk());
+    const snap_reset = qwen4.vtable.slotPositionSnapshotForTest(mh, slot_u32);
+    try testing.expect(snap_reset.usable);
+    try testing.expectEqual(@as(u32, 0), snap_reset.seq_len);
+
+    mock_exec.fail_with = null;
+    try testing.expect(qwen4.vtable.prefillAllLogitsWithExecForTest(mh, slot_u32, &prompt4, @ptrCast(&mock_exec), MockExec.run, row_sink).isOk());
+    try testing.expectEqual(@as(u32, 4), qwen4.vtable.slotPositionSnapshotForTest(mh, slot_u32).seq_len);
+    try testing.expect(qwen4.vtable.slotPositionSnapshotForTest(mh, slot_u32).usable);
 }
 
