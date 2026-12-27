@@ -2,6 +2,8 @@
 
 Canonical reference implementation of a standalone Quicksilver `qpk` model runner repository for **Qwen4 (`qwen4_moe`, `qwen4_moe_text`, `qwen4_dense`)** on Apple Silicon Metal 4 (NAX). On AMD GPUs under x86_64 Linux, it runs only the Qwen4-35B-A3B MoE model from GGUF files (see [AMD GPUs (Linux)](#amd-gpus-linux)).
 
+For end-to-end model runner KGDAG execution order diagrams, single-base recipe & precision flag rules, and per-group fusion DAG breakdowns (`quant`, `hc`, `ple`, `gdn`, `qsa`, `moe`, `lm_head`), see [docs/kgdag-architecture.md](docs/kgdag-architecture.md).
+
 ## Package Ownership & Zero-Vendoring Architecture
 
 - **Zero MLX:** `libqwen4.dylib` exports `qs_engine_plugin_init_v2` (direct `qsrv` copy-out ABI v2) and `qs_model_vtable_v3` with zero `libmlx` / `libmlxc` symbols.
@@ -9,7 +11,7 @@ Canonical reference implementation of a standalone Quicksilver `qpk` model runne
 - **Build-Time AOT `.metallib` (`rt_jit == 0`):** Every served KGDAG variant is static and build-time AOT-compiled into ONE `qwen4_served.metallib` from a single capture source (`src/shared/served_capture.zig`); all GPU arenas are prefaulted at load (`qwen4_gpu_prefault_pages_u32`).
 - **Three Execution Routes (Fail-Closed Route-Pack Matching):** two Metal routes (`hint8` and `oq4e`, below) and one AMD route (`rdna_gguf`, see [AMD GPUs (Linux)](#amd-gpus-linux)).
   - **`routes/hint8` (INT8 NAX + HINT4L-G16 MoE):** Hadamard-rotated HINT8 trunk + B+ transient-unpack 4-bit HINT4L MoE (~35.9–36.3 GiB peak memory budget on 35B-A3B, zero permanently unpacked experts / zero +30.7 GiB cached INT8 copy) + INT8/BF16 QSA + GDN WY prefill & 1-dispatch decode/verify + PLE (`uint64 [pages, 512]`).
-  - **`routes/oq4e` (BF16 / oQ4e Affine):** Non-INT8 MLX affine (`q4_g64`/BF16, automatic in-place F16→BF16 coercion) checkpoints with **zero INT8 calls** and zero FWHT-256 + row-invariant Q4-G64 GEMV + composable `PleDecodeQ4G32Store` (`groups/qwen4_model/kernels/ple_gather.qkh.hpp`) streaming sharded Q4-G32/G64 PLE + BF16 attention/QSA/GDN/HC.
+  - **`routes/oq4e` (BF16 / oQ4e Affine):** MLX affine (`q4_g64`/BF16) checkpoints; F16 weights are rounded to BF16, a pack with F16 scales or biases is refused. INT8 only in the sparse attention of prompts above 2,051 tokens, zero FWHT-256 + row-invariant Q4-G64 GEMV + composable `PleDecodeQ4G32Store` (`groups/qwen4_model/kernels/ple_gather.qkh.hpp`) streaming sharded Q4-G32/G64 PLE + BF16 attention/QSA/GDN/HC.
   - `src/route.zig` enforces fail-closed route-pack matching: pinning `--variant hint8` on an `oQ4e` pack (or `--variant oq4e` on a `HINT8`/`HINT4L` pack) refuses cleanly at `open()` before allocating GPU memory.
 
 ## Unified `quickdraft` Speculative Drafting & Branching-Tree Verification
@@ -19,7 +21,7 @@ Both in-checkpoint **MTP** (`MtpController`, depth `1..7`) and block-parallel **
 - **Tree & Session Layer:** `SpecTree` (`src/shared/spec_tree.zig`) unifies linear MTP chains (`parent[i] = i - 1`) and arbitrary DFlash2 branching trees (`anc_masks`, `[6 * TL]` GDN tree table); `QuickDraftSession` (`src/shared/spec_decode.zig`) delegates round lifecycle, greedy verification, EOS/budget capping, and acceptance tracking to `quickdraft` (`BatchDraftPool`, `MtpController`, `DFlash2Controller`, `TreeDraft`, `verifyGreedyWithOptions`, `AcceptanceTracker`).
 - **Read-Only Tree Verify Kernels:**
   - `PleTreeConvAddCore` (`groups/qwen4_model/kernels/ple_tree_conv_add.qkh.hpp`) — composable 0-alloca branching-tree PLE dilated conv + SiLU + residual add.
-  - `turbonax_gdn.encodeVerify1DispTree` — 1-dispatch branching-tree GDN verify + replay prework.
+  - `turbonax_gdn.encodeStepSplit4VerifyTree2Disp` — unified split-4 branching-tree GDN verify + replay prework.
   - `turbonax_qsa.encodeTreeDecSoloMultiq` (`tree_mode=true` with `anc_masks`) for sparse QSA + `qs.ops.sdpaMlxBf16Masked(.full_nax_stock)` for dense masked tree SDPA.
 - **Single-CB 4-Subsystem Atomic Path-Gather Commit:** `draftStep` and `verifyStep` are strictly read-only on live slot state; ONE `commitSpeculativeRound` commits **GDN + Full-Attn KV/QSA + PLE + Drafter** atomically along any accepted tree path inside ONE CommandBuffer with zero per-subsystem rewind.
 
@@ -54,6 +56,8 @@ recipes/metal/default.yaml                      (Apple Silicon base: context=163
 - **Metal 4.0 LLVM AIR Audit (`tools/qwen4_air_check.zig`):** All **33** `qwen4_model` KGDAG shaders compile to Metal 4.0 LLVM AIR with **0 stack allocas** and **0 outlined helpers**, paired with the anti-stub-hook audit (`tests/model_kernel_audit_test.zig`).
 
 ## Usage
+
+You need the Quicksilver command `qsrv`. Today, build it from source as the [quickserve README](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickserve/README.md#build-from-source) shows. `qpk install qsrv` fails with qpk 0.6.0 ([quicksilver#1784](https://github.com/quicksilver-ai/quicksilver/issues/1784)). It works from qpk 0.7.0 on. For the `qpk` project store below, first [install `qpk`](https://github.com/quicksilver-ai/quicksilver/blob/main/packages/quickpack/README.md#install).
 
 From a local checkout (built with `zig build -Doptimize=ReleaseFast install`):
 
@@ -119,9 +123,9 @@ The engine looks for `qwen4_rdna_<chip>.hsaco` in the folder that holds `libqwen
 - Network access for the first engine build. That build downloads the Quicksilver and turbonax sources that `build.zig.zon` pins.
 - The LLVM tools `clang`, `llvm-mc`, `ld.lld` and `llvm-readelf`, with support for AMD GPU targets. Only the HSACO build uses them.
 - A Quicksilver source checkout at the commit that `build.zig.zon` pins (see [Build](#build)).
-- `qsrv`, the serving command of Quicksilver. The [Usage](#usage) section also runs `qsrv`. Build it on the same Linux computer, in the Quicksilver checkout of [Build](#build) step 1. The section "Build it" of `packages/quickserve/README.md` in that checkout gives the build commands.
+- `qsrv`, the serving command of Quicksilver. The [Usage](#usage) section also runs `qsrv`. Build it on the same Linux computer, in the Quicksilver checkout of [Build](#build) step 1. The file `packages/quickserve/README.md` in that checkout gives the build commands.
 
-The HSACO build script uses `clang-19`, `llvm-mc-19`, `ld.lld-19` and `llvm-readelf-19` if they are on your `PATH`. Otherwise it uses the names without `-19`. To use other tools, for example the LLVM tools of ROCm, set `CLANG`, `LLVM_MC`, `LD_LLD` and `LLVM_READELF` to their paths.
+The HSACO build script uses `clang-19` if it is on your `PATH`, otherwise `/opt/rocm/llvm/bin/clang` if present, otherwise `clang` on your `PATH`. It resolves `llvm-mc`, `ld.lld` and `llvm-readelf` from that same folder so all tools come from one toolchain. To override this selection, set `CLANG`, `LLVM_MC`, `LD_LLD` and `LLVM_READELF` to their paths.
 
 ### Model files
 
@@ -162,10 +166,16 @@ Run these commands from the root of this checkout. In the commands, `<chip>` is 
    git -C /path/to/quicksilver checkout <pinned-commit>
    ```
 
-2. Build the HSACO file for your chip. The command writes it into `zig-out/lib/`, the folder of the engine library.
+2. Build the HSACO file for your chip from the Quicksilver checkout at the exact commit pinned in `build.zig.zon`. The command writes it into `zig-out/lib/`, the folder of the engine library.
 
    ```bash
    scripts/build-rdna-hsaco.sh /path/to/quicksilver <chip> zig-out/lib/qwen4_rdna_<chip>.hsaco
+   ```
+
+   This form requires `zig` on your `PATH` so the script can generate `qs_fus__llm_greedy_argmax_f32` from the Quicksilver checkout. On a host without `zig`, export the generated unit once from this repo with `zig build rdna-argmax-unit` (`zig-out/share/qs_fus__llm_greedy_argmax_f32.qk.hpp`) and pass it as the fourth argument:
+
+   ```bash
+   scripts/build-rdna-hsaco.sh /path/to/quicksilver <chip> zig-out/lib/qwen4_rdna_<chip>.hsaco zig-out/share/qs_fus__llm_greedy_argmax_f32.qk.hpp
    ```
 
    The script assembles and compiles the AMD kernels of the Quicksilver checkout. It links them into one HSACO file. Then it checks that the file holds every kernel that the engine needs. On success, it prints a line that starts with `OK:`.
@@ -235,7 +245,7 @@ qsrv recipe show --engine ./zig-out/lib/libqwen4.so
 
 ### Run the AMD GPU test
 
-The GPU test `gpu-rdna-producer-domain` runs kernels from the HSACO file on an AMD GPU. It runs the MoE router, expert grouping and deduplication kernels, and the sparse-attention top-k kernel. It checks that every index that these kernels write is in its valid range. On a machine without a supported AMD GPU, the test fails.
+The GPU test `gpu-rdna-producer-domain` runs kernels from the HSACO file on an AMD GPU. It verifies every required kernel's HSACO kernarg size, runs the MoE router, expert grouping and deduplication kernels, the sparse-attention top-k kernel, the QSA pooling chain (`iprep -> pool_f16 -> score -> topk`), and the generated greedy argmax kernel (`qs_fus__llm_greedy_argmax_f32`). It checks that every index that these kernels write is in its valid range and that pooling and argmax match their host references. On a machine without a supported AMD GPU, the test fails.
 
 1. Build the test program.
 

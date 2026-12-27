@@ -6,8 +6,9 @@
 # - unit mode (default): compiles a tiny real arm64 Mach-O stub dylib exporting
 #   qs_engine_plugin_init_v2 and verifies happy path, determinism, LC_ID_DYLIB
 #   normalization, locked #1641 .meta.json schema, zero-Zig/zero-Xcode dlopen smoke,
-#   and fail-closed negative checks (non-system dylib dep, minos > 26.2, missing
-#   LC_CODE_SIGNATURE, wrong binary header, disabled/0-unit AOT receipt, ABI mismatch).
+#   and fail-closed negative checks (non-system dylib dep, library or kernel archives
+#   for another macOS than min_os, missing LC_CODE_SIGNATURE, wrong binary header,
+#   disabled/0-unit AOT receipt, ABI mismatch).
 # - --native mode: runs real scripts/package-qwen4.sh on Darwin-arm64, then
 #   scripts/test-qsrv-options.sh on the archive with the given qsrv.
 set -euo pipefail
@@ -94,7 +95,7 @@ with open(archive, "rb") as f:
 assert meta["sha256"] == h.hexdigest()
 assert meta["os"] == "macos"
 assert meta["arch"] == "arm64"
-assert meta["min_os"] == "26.2"
+assert meta["min_os"] == "27.2"
 assert meta["backend"] == "metal"
 assert meta["gpu_families"] == ["apple10"]
 assert meta["min_metal"] == "4.0"
@@ -144,7 +145,7 @@ cp "$ROOT/recipes/metal/default.yaml" "$SANDBOX/recipes/metal/other.yml"
 FIXTURES="$TMP/fixtures"
 mkdir -p "$FIXTURES"
 
-cat > "$FIXTURES/stub_ok.c" <<'EOF'
+cat > "$FIXTURES/stub.c" <<'EOF'
 #include <stdint.h>
 #include <string.h>
 typedef struct {
@@ -152,47 +153,42 @@ typedef struct {
     uint32_t version;
     uint64_t reserved[8];
 } FakeEngine;
+/* The start of a Metal kernel archive: macOS major at byte 12 (u16), minor at 14, patch at 15, size 96,
+   function list at 88. */
+#define ARCHIVE(major, minor, patch) { 'M','T','L','B', 1,0x80, 2,0, 9,0, 0,0x81, major,0, minor,patch, 96,0,0,0,0,0,0,0, 88 }
+#ifdef ARCHIVE_1
+__attribute__((used)) static const uint8_t archive_1[96] = ARCHIVE_1;
+#endif
+#ifdef ARCHIVE_2
+__attribute__((used)) static const uint8_t archive_2[96] = ARCHIVE_2;
+#endif
 int qs_engine_plugin_init_v2(void* out_table, uint32_t cap, uint32_t* out_written) {
     if (!out_table || !out_written || cap < sizeof(FakeEngine)) return -1;
     FakeEngine e;
     memset(&e, 0, sizeof(e));
     e.size = (uint32_t)sizeof(FakeEngine);
-    e.version = 2u;
+    e.version = ENGINE_VERSION;
     memcpy(out_table, &e, sizeof(e));
     *out_written = (uint32_t)sizeof(FakeEngine);
     return 0;
 }
 EOF
 
-cat > "$FIXTURES/stub_bad_abi.c" <<'EOF'
-#include <stdint.h>
-#include <string.h>
-typedef struct {
-    uint32_t size;
-    uint32_t version;
-    uint64_t reserved[8];
-} FakeEngine;
-int qs_engine_plugin_init_v2(void* out_table, uint32_t cap, uint32_t* out_written) {
-    if (!out_table || !out_written || cap < sizeof(FakeEngine)) return -1;
-    FakeEngine e;
-    memset(&e, 0, sizeof(e));
-    e.size = (uint32_t)sizeof(FakeEngine);
-    e.version = 1u;
-    memcpy(out_table, &e, sizeof(e));
-    *out_written = (uint32_t)sizeof(FakeEngine);
-    return 0;
+# build_stub <name> <minimum macOS> <install name> <cc flag>...
+build_stub() {
+  local name="$1" macos="$2" install_name="$3"
+  shift 3
+  /usr/bin/cc -dynamiclib -target "arm64-apple-macos$macos" -install_name "$install_name" "$@" \
+    -o "$FIXTURES/libqwen4_$name.dylib" "$FIXTURES/stub.c"
 }
-EOF
-
-/usr/bin/cc -dynamiclib -target arm64-apple-macos15.0 \
-  -install_name @rpath/libqwen4.dylib \
-  -o "$FIXTURES/libqwen4_ok.dylib" "$FIXTURES/stub_ok.c"
-/usr/bin/cc -dynamiclib -target arm64-apple-macos15.0 \
-  -install_name /tmp/leaked/build/libqwen4.dylib \
-  -o "$FIXTURES/libqwen4_bad_id.dylib" "$FIXTURES/stub_ok.c"
-/usr/bin/cc -dynamiclib -target arm64-apple-macos15.0 \
-  -install_name @rpath/libqwen4.dylib \
-  -o "$FIXTURES/libqwen4_bad_abi.dylib" "$FIXTURES/stub_bad_abi.c"
+ID="@rpath/libqwen4.dylib"
+build_stub ok 27.2 "$ID" -DENGINE_VERSION=2 "-DARCHIVE_1=ARCHIVE(27,2,0)"
+build_stub bad_id 27.2 /tmp/leaked/build/libqwen4.dylib -DENGINE_VERSION=2 "-DARCHIVE_1=ARCHIVE(27,2,0)"
+build_stub bad_abi 27.2 "$ID" -DENGINE_VERSION=1 "-DARCHIVE_1=ARCHIVE(27,2,0)"
+build_stub old_minos 26.2 "$ID" -DENGINE_VERSION=2 "-DARCHIVE_1=ARCHIVE(27,2,0)"
+build_stub mixed_archives 27.2 "$ID" -DENGINE_VERSION=2 "-DARCHIVE_1=ARCHIVE(27,2,0)" "-DARCHIVE_2=ARCHIVE(26,2,0)"
+build_stub patched_archive 27.2 "$ID" -DENGINE_VERSION=2 "-DARCHIVE_1=ARCHIVE(27,2,1)"
+build_stub no_archive 27.2 "$ID" -DENGINE_VERSION=2
 
 python3 - "$FIXTURES" <<'PY'
 import json, pathlib, sys
@@ -309,7 +305,7 @@ arc1="$OUT1/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz"
 arc2="$OUT2/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz"
 if [ "$rc" -eq 0 ] && [ "$rc2" -eq 0 ] \
    && cmp "$arc1" "$arc2" \
-   && grep -Fqx -- "-Dtarget=aarch64-macos.26.2" "$ARGS_LOG" \
+   && grep -Fqx -- "-Dtarget=aarch64-macos.27.2" "$ARGS_LOG" \
    && grep -Fqx -- "-Dprecompile-metal=true" "$ARGS_LOG" \
    && grep -Fq "zero-Zig/zero-Xcode dlopen smoke PASS" <<< "$out"; then
   check_layout "$SANDBOX" "$arc1"
@@ -323,7 +319,7 @@ allowed_top = {
 }
 assert set(meta.keys()) == allowed_top, f"unexpected keys: {set(meta.keys())}"
 assert meta["os"] == "macos" and meta["arch"] == "arm64"
-assert meta["min_os"] == "26.2" and meta["backend"] == "metal"
+assert meta["min_os"] == "27.2" and meta["backend"] == "metal"
 assert meta["gpu_families"] == ["apple10"]
 assert meta["min_metal"] == "4.0"
 assert meta["required_features"] == ["metal4", "nax_bf16", "nax_int8"]
@@ -414,35 +410,32 @@ else
   fail "P4b path-traversal dependency refusal" "rc=$rc out=$out"
 fi
 
-# P5: LC_BUILD_VERSION minos > 26.2 refused.
-MOCK_BAD_MINOS="$TMP/mock-bad-minos"
-mkdir -p "$MOCK_BAD_MINOS"
-cat > "$MOCK_BAD_MINOS/otool" <<'SH'
-#!/bin/sh
-if [ "$1" = "-l" ]; then
-  cat <<'EOF'
-      cmd LC_BUILD_VERSION
-  cmdsize 32
- platform 1
-    minos 27.0
-      sdk 27.2
-   ntools 1
-      cmd LC_CODE_SIGNATURE
-EOF
-  exit 0
-fi
-exec /usr/bin/otool "$@"
-SH
-chmod 755 "$MOCK_BAD_MINOS/otool"
+# P5: a library, or one kernel archive in it, for another macOS than min_os is refused.
 OUT_P5="$TMP/out-p5"
+refuse_macos() {
+  local label="$1" stub="$2" message="$3" out rc=0
+  out="$(ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libqwen4_$stub.dylib" FAKE_ZIG_AOT_JSON="$FIXTURES/aot_ok.json" \
+    bash "$SANDBOX/scripts/package-qwen4.sh" --out-dir "$OUT_P5" darwin-arm64-metal-apple10 2>&1)" || rc=$?
+  if [ "$rc" -ne 0 ] && [ ! -e "$OUT_P5/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz" ] \
+     && grep -Fq "$message" <<< "$out"; then
+    pass "$label"
+  else
+    fail "$label" "rc=$rc out=$out"
+  fi
+}
+refuse_macos "P5 library for macOS 26.2 refused" old_minos "minos is '26.2', expected '27.2'"
+refuse_macos "P5b one kernel archive for macOS 26.2 refused" mixed_archives "are for macOS ['26.2', '27.2'], expected ['27.2']"
+refuse_macos "P5c library without kernel archives refused" no_archive "are for macOS [], expected ['27.2']"
+
+# P5d: a patch version in the archive header is no other macOS version.
+OUT_P5D="$TMP/out-p5d"
 rc=0
-out="$(PATH="$MOCK_BAD_MINOS:$PATH" ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libqwen4_ok.dylib" FAKE_ZIG_AOT_JSON="$FIXTURES/aot_ok.json" \
-  bash "$SANDBOX/scripts/package-qwen4.sh" --out-dir "$OUT_P5" darwin-arm64-metal-apple10 2>&1)" || rc=$?
-if [ "$rc" -ne 0 ] && [ ! -e "$OUT_P5/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz" ] \
-   && grep -Fq "exceeds min_os '26.2'" <<< "$out"; then
-  pass "P5 LC_BUILD_VERSION minos 27.0 > 26.2 refused"
+out="$(ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libqwen4_patched_archive.dylib" FAKE_ZIG_AOT_JSON="$FIXTURES/aot_ok.json" \
+  bash "$SANDBOX/scripts/package-qwen4.sh" --out-dir "$OUT_P5D" darwin-arm64-metal-apple10 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq "1 embedded kernel archive(s) for macOS 27.2" <<< "$out"; then
+  pass "P5d kernel archive for macOS 27.2.1 accepted"
 else
-  fail "P5 minos > 26.2 refusal" "rc=$rc out=$out"
+  fail "P5d kernel archive for macOS 27.2.1" "rc=$rc out=$out"
 fi
 
 # P6: missing LC_CODE_SIGNATURE refused.
@@ -455,7 +448,7 @@ if [ "$1" = "-l" ]; then
       cmd LC_BUILD_VERSION
   cmdsize 32
  platform 1
-    minos 26.2
+    minos 27.2
       sdk 27.2
    ntools 1
 EOF
@@ -509,7 +502,7 @@ if [ "$1" = "-l" ]; then
       cmd LC_BUILD_VERSION
   cmdsize 32
  platform 1
-    minos 26.2
+    minos 27.2
       sdk 27.2
    ntools 1
       cmd LC_RPATH
@@ -533,17 +526,17 @@ else
   fail "P9 LC_RPATH refusal" "rc=$rc out=$out"
 fi
 
-# P9b: relative @loader_path/../lib LC_RPATH entry accepted (matching #1735).
-MOCK_OK_RPATH="$TMP/mock-ok-rpath"
-mkdir -p "$MOCK_OK_RPATH"
-cat > "$MOCK_OK_RPATH/otool" <<'SH'
+# P9b: `..` in LC_RPATH is refused, as qpk does for a published package.
+MOCK_DOTDOT_RPATH="$TMP/mock-dotdot-rpath"
+mkdir -p "$MOCK_DOTDOT_RPATH"
+cat > "$MOCK_DOTDOT_RPATH/otool" <<'SH'
 #!/bin/sh
 if [ "$1" = "-l" ]; then
   cat <<'EOF'
       cmd LC_BUILD_VERSION
   cmdsize 32
  platform 1
-    minos 26.2
+    minos 27.2
       sdk 27.2
    ntools 1
       cmd LC_RPATH
@@ -555,15 +548,16 @@ EOF
 fi
 exec /usr/bin/otool "$@"
 SH
-chmod 755 "$MOCK_OK_RPATH/otool"
+chmod 755 "$MOCK_DOTDOT_RPATH/otool"
 OUT_P9B="$TMP/out-p9b"
 rc=0
-out="$(PATH="$MOCK_OK_RPATH:$PATH" ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libqwen4_ok.dylib" FAKE_ZIG_AOT_JSON="$FIXTURES/aot_ok.json" \
+out="$(PATH="$MOCK_DOTDOT_RPATH:$PATH" ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libqwen4_ok.dylib" FAKE_ZIG_AOT_JSON="$FIXTURES/aot_ok.json" \
   bash "$SANDBOX/scripts/package-qwen4.sh" --out-dir "$OUT_P9B" darwin-arm64-metal-apple10 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] && [ -f "$OUT_P9B/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz" ]; then
-  pass "P9b @loader_path/../lib LC_RPATH entry accepted"
+if [ "$rc" -ne 0 ] && [ ! -e "$OUT_P9B/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz" ] \
+   && grep -Fq "forbidden LC_RPATH entry: @loader_path/../lib" <<< "$out"; then
+  pass "P9b LC_RPATH entry with '..' refused"
 else
-  fail "P9b @loader_path/../lib LC_RPATH acceptance" "rc=$rc out=$out"
+  fail "P9b LC_RPATH '..' refusal" "rc=$rc out=$out"
 fi
 
 # P10: bad LC_ID_DYLIB remaining after normalization refused.

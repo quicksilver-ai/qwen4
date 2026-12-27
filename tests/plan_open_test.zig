@@ -92,6 +92,28 @@ test "planOpen P01: F16 plain embed_tokens is accepted in plan mode" {
     try testing.expect(planned > 0);
 }
 
+test "planOpen (#146): an oQ4e pack with F16 scales or biases is refused naming the tensor" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "language_model.lm_head.scales",
+        "language_model.model.layers.0.linear_attn.in_proj_qkv.biases",
+        "language_model.model.layers.0.mlp.switch_mlp.gate_proj.scales",
+        "mtp.fc_hidden.scales",
+    }) |key| {
+        var built = try buildSmallIndex(a);
+        built.idx.tensors.getPtr(key).?.entry.dtype = "F16";
+        var r: mw.Refusal = .{};
+        try testing.expectError(
+            error.UnsupportedSafetensorsDType,
+            mw.planServableWeights(testing.allocator, &built.idx, built.cfg, .oq4e, &built.qm, M5_ULTRA, &r),
+        );
+        try testing.expect(std.mem.indexOf(u8, r.slice(), key) != null);
+        try testing.expect(std.mem.indexOf(u8, r.slice(), "F16") != null);
+    }
+}
+
 test "planOpen P03: F32 in_proj_a and F32 router are refused in plan mode naming the tensor" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

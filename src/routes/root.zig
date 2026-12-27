@@ -3,6 +3,7 @@
 
 pub const types = @import("types.zig");
 pub const weights = @import("weights.zig");
+pub const decoder_profile = @import("decoder_profile.zig");
 pub const forward_plan = @import("forward_plan.zig");
 pub const forward_dataflow = @import("forward_dataflow.zig");
 pub const gpu_step = @import("gpu_step.zig");
@@ -38,6 +39,7 @@ pub fn layerPlanForRoute(
 }
 
 test {
+    _ = decoder_profile;
     _ = gpu_step;
     _ = forward_dataflow;
 }

@@ -61,7 +61,7 @@ const Diff = struct {
     }
 };
 
-test "row invariance: GDN step, decode_1disp alone against verify_1disp" {
+test "row invariance: GDN step, StepSplit4Decode2Disp alone against StepSplit4VerifyLinear2Disp" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
@@ -131,24 +131,29 @@ test "row invariance: GDN step, decode_1disp alone against verify_1disp" {
             .b_out = b,
         });
         s.enc.memoryBarrierBuffers();
-        _ = try turbonax_gdn.encodeDecode1DispStrided(ctx.dev, &ctx.pipelines, &s.enc, .{
-            .qkv = row,
-            .a_in = a,
-            .b_in = b,
-            .conv_state = conv[i],
-            .state_in = state[i],
-            .conv_w = conv_w,
-            .a_log = a_log,
-            .dt_bias = dt_bias,
-            .q_scale = q_scale,
-            .k_scale = k_scale,
+        const y_tmp = try arena.allocTensor(&.{ 1, 1, 32, 128 }, .bfloat16);
+        _ = try turbonax_gdn.encodeStepSplit4Decode2Disp(ctx.dev, &ctx.pipelines, &s.enc, .{
+            .step = .{
+                .qkv = row,
+                .a_in = a,
+                .b_in = b,
+                .conv_state = conv[i],
+                .state_in = state[i],
+                .conv_w = conv_w,
+                .a_log = a_log,
+                .dt_bias = dt_bias,
+                .q_scale = q_scale,
+                .k_scale = k_scale,
+                .y_out = y_tmp,
+                .conv_out = conv[i + 1],
+                .state_out = state[i + 1],
+                .a_off = 0,
+                .b_off = 0,
+            },
             .z_buf = row,
             .norm_w = norm_w,
-            .x_rot = try rowsView(y_alone, i, 1, 4096),
-            .conv_out = conv[i + 1],
-            .state_out = state[i + 1],
-            .a_off = 0,
-            .b_off = 0,
+            .out = try rowsView(y_alone, i, 1, 4096),
+            .epilogue = .fwht256_rot,
             .z_off = 8192,
             .eps = 1e-6,
         });
@@ -167,26 +172,30 @@ test "row invariance: GDN step, decode_1disp alone against verify_1disp" {
         const rows = try rowsView(qkvz, 0, mi, 12288);
         var s = try qwen4.routes.gpu_step.StepScope.begin(&ctx, null);
         errdefer s.abort();
-        _ = try turbonax_gdn.encodeVerify1Disp(ctx.dev, &ctx.pipelines, &s.enc, .{
-            .qkv = rows,
-            .x_in = try rowsView(x, 0, mi, 2048),
-            .w_ab = w_ab,
-            .conv_state = conv0,
-            .state_in = state0,
-            .conv_w = conv_w,
-            .a_log = a_log,
-            .dt_bias = dt_bias,
-            .q_scale = q_scale,
-            .k_scale = k_scale,
+        const y_tmp = try arena.allocTensor(&.{ 1, mi, 32, 128 }, .bfloat16);
+        _ = try turbonax_gdn.encodeStepSplit4VerifyLinear2Disp(ctx.dev, &ctx.pipelines, &s.enc, .{
+            .step = .{
+                .qkv = rows,
+                .x_in = try rowsView(x, 0, mi, 2048),
+                .w_ab = w_ab,
+                .conv_state = conv0,
+                .state_in = state0,
+                .conv_w = conv_w,
+                .a_log = a_log,
+                .dt_bias = dt_bias,
+                .q_scale = q_scale,
+                .k_scale = k_scale,
+                .y_out = y_tmp,
+                .pk = try arena.allocTensor(&.{ mi, 16, 128 }, .float32),
+                .pv = try arena.allocTensor(&.{ mi, 32, 128 }, .float32),
+                .pg = try arena.allocTensor(&.{ mi, 32, 2 }, .float32),
+                .conv_in = try arena.allocTensor(&.{ 3 + mi, 8192 }, .bfloat16),
+                .conv_out = conv_out,
+                .state_out = state_out,
+            },
             .z_buf = rows,
             .norm_w = norm_w,
             .x_rot = y,
-            .pk = try arena.allocTensor(&.{ mi, 16, 128 }, .float32),
-            .pv = try arena.allocTensor(&.{ mi, 32, 128 }, .float32),
-            .pg = try arena.allocTensor(&.{ mi, 32, 2 }, .float32),
-            .conv_in = try arena.allocTensor(&.{ 3 + mi, 8192 }, .bfloat16),
-            .conv_out = conv_out,
-            .state_out = state_out,
             .z_off = 8192,
             .eps = 1e-6,
         });

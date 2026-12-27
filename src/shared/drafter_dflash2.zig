@@ -356,6 +356,7 @@ pub const DFlash2Weights = struct {
     norm: qs.Tensor,
     layers: []DFlash2LayerWeights,
     selector: ?CandidateSelectorWeights = null,
+    fc_pipelines_prewarmed: bool = false,
     loaded_tensors: u32 = 0,
     resident_bytes: u64 = 0,
 
@@ -1185,8 +1186,8 @@ pub const DFlash2HostStage = struct {
 };
 
 /// Projects committed target-layer taps `taps[0..num_taps]` (each `[>= n_rows, H] bf16`) through
-/// `w.fc` + `w.hidden_norm` + per-layer `kv_proj` + `turbonax_dflash2.kv_norm_rope`, and writes
-/// the resulting K/V rows into `slot.k_rings` / `slot.v_rings` according to `DFlash2SlotState.planAppend`.
+/// `w.fc` + `w.hidden_norm` + per-layer `kv_proj` + `turbonax_dflash2.kv_norm_rope_ring`, writing
+/// the resulting K/V rows directly into `slot.k_rings` / `slot.v_rings` according to `DFlash2SlotState.planAppend`.
 ///
 /// Caller MUST stage `host_pos_arr[0..2] = { first_pos + drop_in, keep_in }` BEFORE opening `enc`,
 /// and call `slot.commitAppendPlan(plan)` only after the enclosing CommandBuffer succeeds.
@@ -1241,43 +1242,44 @@ pub fn encodeAppendContext(
         .rot_bf16 = try sc.allocTensor(&.{ m, cat_cols }, .bfloat16),
         .quant_i8 = try sc.allocTensor(&.{ m, cat_cols }, .int8),
         .quant_s = try sc.allocTensor(&.{ @divExact(cat_cols, 256), m }, .float32),
-    } else .{};
+        .require_fc = w.fc_pipelines_prewarmed,
+    } else .{ .require_fc = w.fc_pipelines_prewarmed };
     try linear_dispatch.encodeLinear(dev, pcache, enc, cat_buf, w.fc, fc_out, &fc_cache, fc_lin_sc);
     enc.memoryBarrierBuffers();
     try qs_ops.ops.rmsNorm(dev, pcache, enc, fc_out, w.hidden_norm, ctx_hid, cfg.rms_norm_eps, .mlx);
     enc.memoryBarrierBuffers();
 
-    // 3. Per-layer kv_proj -> turbonax_dflash2.kv_norm_rope -> circular ring write.
+    // 3. Per-layer kv_proj -> fused turbonax_dflash2.kv_norm_rope_ring (direct circular ring write).
     //    All `L` layers read the exact same `ctx_hid` and write disjoint rings `k_rings[li]` /
     //    `v_rings[li]`, so when scratch headroom allows (`L <= 16`) we execute all `L` layers
-    //    horizontally in 3 concurrent waves (3 barriers total instead of `3 * L` = 15, 0-ULP exact).
+    //    horizontally in 2 concurrent waves (2 barriers total instead of `2 * L`, 0-ULP exact).
     const kv_lin_sc: linear_dispatch.LinearScratch = if (w.layers[0].kv_proj == .hint8) .{
         .rot_bf16 = try sc.allocTensor(&.{ m, h }, .bfloat16),
         .quant_i8 = try sc.allocTensor(&.{ m, h }, .int8),
         .quant_s = try sc.allocTensor(&.{ @divExact(h, 256), m }, .float32),
-    } else .{};
-    const kv_rope_pso = try pcache.getOrCompileBundle(dev, turbonax_dflash2.kv_norm_rope_bundle);
+        .require_fc = w.fc_pipelines_prewarmed,
+    } else .{ .require_fc = w.fc_pipelines_prewarmed };
+    const kv_rope_ring_pso = try pcache.getOrCompileBundle(dev, turbonax_dflash2.kv_norm_rope_ring_bundle);
 
     var ctx_cache: linear_dispatch.ActCache = .{};
-    const cap_usize: usize = @intCast(slot.ring_cap);
-    const d_usize: usize = @intCast(cfg.head_dim);
-    const hkv_usize: usize = @intCast(cfg.num_key_value_heads);
-
     const n_layers = w.layers.len;
     const per_layer_bytes: usize =
-        std.mem.alignForward(usize, @as(usize, keep_in) * @as(usize, @intCast(kv_dim)) * 2, 256) +
-        2 * std.mem.alignForward(usize, hkv_usize * @as(usize, keep_in) * d_usize * 2, 256) + 1024;
+        std.mem.alignForward(usize, @as(usize, keep_in) * @as(usize, @intCast(kv_dim)) * 2, 256) + 1024;
     const can_parallel_layers = n_layers > 1 and n_layers <= 16 and
         (if (sc.arena) |ar| ar.capacity() -| sc.offset else std.math.maxInt(usize)) >= per_layer_bytes * n_layers;
 
+    const ring_spec: turbonax_dflash2.KvNormRopeRingSpec = .{
+        .b_len = keep_in,
+        .write_start = plan.write_start,
+        .ring_cap = slot.ring_cap,
+        .eps = cfg.rms_norm_eps,
+        .rope_theta = cfg.rope_theta,
+    };
+
     if (can_parallel_layers) {
         var kv_raws: [16]qs.Tensor = undefined;
-        var k_outs: [16]qs.Tensor = undefined;
-        var v_outs: [16]qs.Tensor = undefined;
         for (0..n_layers) |li| {
             kv_raws[li] = try sc.allocTensor(&.{ m, kv_dim }, .bfloat16);
-            k_outs[li] = try sc.allocTensor(&.{ hkv, m, d }, .bfloat16);
-            v_outs[li] = try sc.allocTensor(&.{ hkv, m, d }, .bfloat16);
         }
 
         // Wave 3a: all `L` `kv_proj` GEMMs concurrently (layer 0 populates `ctx_cache` for `.hint8`, reused by layers `1..L-1`).
@@ -1286,106 +1288,37 @@ pub fn encodeAppendContext(
         }
         enc.memoryBarrierBuffers();
 
-        // Wave 3b: all `L` `kv_norm_rope` dispatches concurrently.
+        // Wave 3b: all `L` fused `kv_norm_rope_ring` dispatches concurrently (direct circular ring write).
         for (w.layers, 0..) |lw, li| {
-            try turbonax_dflash2.encodeKvNormRopeWithPso(
+            try turbonax_dflash2.encodeKvNormRopeRingWithPso(
                 enc,
-                kv_rope_pso,
-                .{ .b_len = keep_in, .eps = cfg.rms_norm_eps, .rope_theta = cfg.rope_theta },
+                kv_rope_ring_pso,
+                ring_spec,
                 kv_raws[li],
                 lw.k_norm,
                 host_pos_arr,
-                k_outs[li],
-                v_outs[li],
+                slot.k_rings[li],
+                slot.v_rings[li],
             );
-        }
-        enc.memoryBarrierBuffers();
-
-        // Wave 3c: all `L` circular ring writes concurrently.
-        for (0..n_layers) |li| {
-            const k_ring = slot.k_rings[li];
-            const v_ring = slot.v_rings[li];
-            const k_out = k_outs[li];
-            const v_out = v_outs[li];
-            for (0..hkv_usize) |hi| {
-                const src_head_b = hi * @as(usize, keep_in) * d_usize * 2;
-                const dst_head_b = hi * cap_usize * d_usize * 2;
-
-                if (plan.first_len > 0) {
-                    const fl_i32: i32 = @intCast(plan.first_len);
-                    const src_k1 = try viewAs(try k_out.advanceBytes(src_head_b), &.{ fl_i32, d }, .bfloat16);
-                    const dst_k1 = try viewAs(try k_ring.advanceBytes(dst_head_b + @as(usize, plan.write_start) * d_usize * 2), &.{ fl_i32, d }, .bfloat16);
-                    try qs_ops.ops.copyStrided(dev, pcache, enc, src_k1, dst_k1);
-
-                    const src_v1 = try viewAs(try v_out.advanceBytes(src_head_b), &.{ fl_i32, d }, .bfloat16);
-                    const dst_v1 = try viewAs(try v_ring.advanceBytes(dst_head_b + @as(usize, plan.write_start) * d_usize * 2), &.{ fl_i32, d }, .bfloat16);
-                    try qs_ops.ops.copyStrided(dev, pcache, enc, src_v1, dst_v1);
-                }
-                if (plan.wrap_len > 0) {
-                    const wl_i32: i32 = @intCast(plan.wrap_len);
-                    const wrap_src_b = src_head_b + @as(usize, plan.first_len) * d_usize * 2;
-                    const src_k2 = try viewAs(try k_out.advanceBytes(wrap_src_b), &.{ wl_i32, d }, .bfloat16);
-                    const dst_k2 = try viewAs(try k_ring.advanceBytes(dst_head_b), &.{ wl_i32, d }, .bfloat16);
-                    try qs_ops.ops.copyStrided(dev, pcache, enc, src_k2, dst_k2);
-
-                    const src_v2 = try viewAs(try v_out.advanceBytes(wrap_src_b), &.{ wl_i32, d }, .bfloat16);
-                    const dst_v2 = try viewAs(try v_ring.advanceBytes(dst_head_b), &.{ wl_i32, d }, .bfloat16);
-                    try qs_ops.ops.copyStrided(dev, pcache, enc, src_v2, dst_v2);
-                }
-            }
         }
         enc.memoryBarrierBuffers();
     } else {
         const kv_raw = try sc.allocTensor(&.{ m, kv_dim }, .bfloat16);
-        const k_out = try sc.allocTensor(&.{ hkv, m, d }, .bfloat16);
-        const v_out = try sc.allocTensor(&.{ hkv, m, d }, .bfloat16);
 
         for (w.layers, 0..) |lw, li| {
             try linear_dispatch.encodeLinear(dev, pcache, enc, ctx_hid, lw.kv_proj, kv_raw, &ctx_cache, kv_lin_sc);
             enc.memoryBarrierBuffers();
 
-            try turbonax_dflash2.encodeKvNormRopeWithPso(
+            try turbonax_dflash2.encodeKvNormRopeRingWithPso(
                 enc,
-                kv_rope_pso,
-                .{ .b_len = keep_in, .eps = cfg.rms_norm_eps, .rope_theta = cfg.rope_theta },
+                kv_rope_ring_pso,
+                ring_spec,
                 kv_raw,
                 lw.k_norm,
                 host_pos_arr,
-                k_out,
-                v_out,
+                slot.k_rings[li],
+                slot.v_rings[li],
             );
-            enc.memoryBarrierBuffers();
-
-            // Copy first contiguous segment `[0..first_len]` into ring `[write_start .. write_start + first_len]`,
-            // and wrap segment `[first_len..keep_in]` into ring `[0..wrap_len]` across both KV heads.
-            const k_ring = slot.k_rings[li];
-            const v_ring = slot.v_rings[li];
-            for (0..hkv_usize) |hi| {
-                const src_head_b = hi * @as(usize, keep_in) * d_usize * 2;
-                const dst_head_b = hi * cap_usize * d_usize * 2;
-
-                if (plan.first_len > 0) {
-                    const fl_i32: i32 = @intCast(plan.first_len);
-                    const src_k1 = try viewAs(try k_out.advanceBytes(src_head_b), &.{ fl_i32, d }, .bfloat16);
-                    const dst_k1 = try viewAs(try k_ring.advanceBytes(dst_head_b + @as(usize, plan.write_start) * d_usize * 2), &.{ fl_i32, d }, .bfloat16);
-                    try qs_ops.ops.copyStrided(dev, pcache, enc, src_k1, dst_k1);
-
-                    const src_v1 = try viewAs(try v_out.advanceBytes(src_head_b), &.{ fl_i32, d }, .bfloat16);
-                    const dst_v1 = try viewAs(try v_ring.advanceBytes(dst_head_b + @as(usize, plan.write_start) * d_usize * 2), &.{ fl_i32, d }, .bfloat16);
-                    try qs_ops.ops.copyStrided(dev, pcache, enc, src_v1, dst_v1);
-                }
-                if (plan.wrap_len > 0) {
-                    const wl_i32: i32 = @intCast(plan.wrap_len);
-                    const wrap_src_b = src_head_b + @as(usize, plan.first_len) * d_usize * 2;
-                    const src_k2 = try viewAs(try k_out.advanceBytes(wrap_src_b), &.{ wl_i32, d }, .bfloat16);
-                    const dst_k2 = try viewAs(try k_ring.advanceBytes(dst_head_b), &.{ wl_i32, d }, .bfloat16);
-                    try qs_ops.ops.copyStrided(dev, pcache, enc, src_k2, dst_k2);
-
-                    const src_v2 = try viewAs(try v_out.advanceBytes(wrap_src_b), &.{ wl_i32, d }, .bfloat16);
-                    const dst_v2 = try viewAs(try v_ring.advanceBytes(dst_head_b), &.{ wl_i32, d }, .bfloat16);
-                    try qs_ops.ops.copyStrided(dev, pcache, enc, src_v2, dst_v2);
-                }
-            }
             enc.memoryBarrierBuffers();
         }
     }
@@ -1529,13 +1462,15 @@ pub fn encodeDraftHiddenWithQ4Mode(
         .quant_i8 = try sc.allocTensor(&.{ m, h }, .int8),
         .quant_s = try sc.allocTensor(&.{ @divExact(h, 256), m }, .float32),
         .q4_force_row_inv = force_q4_row_inv,
-    } else .{ .q4_force_row_inv = force_q4_row_inv };
+        .require_fc = w.fc_pipelines_prewarmed,
+    } else .{ .q4_force_row_inv = force_q4_row_inv, .require_fc = w.fc_pipelines_prewarmed };
     const lin_sc_i: linear_dispatch.LinearScratch = if (w.layers[0].mlp_down == .hint8) .{
         .rot_bf16 = try sc.allocTensor(&.{ m, inter }, .bfloat16),
         .quant_i8 = try sc.allocTensor(&.{ m, inter }, .int8),
         .quant_s = try sc.allocTensor(&.{ @divExact(inter, 256), m }, .float32),
         .q4_force_row_inv = force_q4_row_inv,
-    } else .{ .q4_force_row_inv = force_q4_row_inv };
+        .require_fc = w.fc_pipelines_prewarmed,
+    } else .{ .q4_force_row_inv = force_q4_row_inv, .require_fc = w.fc_pipelines_prewarmed };
 
     // Resolve all AOT-compiled `turbonax_dflash2` PSOs once before the 5-layer loop.
     const qkv_rope_pso = try pcache.getOrCompileBundle(dev, turbonax_dflash2.qkv_norm_rope_bundle);
@@ -1826,6 +1761,7 @@ pub fn encodeDraftBlock(
             .top_lps = try sc.allocTensor(&.{n_draft_i32}, .float32),
             .part_val = try sc.allocTensor(&.{ n_draft_i32, 64 }, .float32),
             .part_idx = try sc.allocTensor(&.{ n_draft_i32, 64 }, .int32),
+            .require_fc = weights.fc_pipelines_prewarmed,
         };
         try forward_dataflow.encodeQ2LmHeadGreedyArgmax(
             dev,
@@ -1836,6 +1772,33 @@ pub fn encodeDraftBlock(
             q2.*,
             dst_ids,
             nonfinite_flag,
+            q2_sc,
+        );
+    } else if (model_weights.isAffineQ6G64(weights.lm_head) and weights.lm_head_q2 != null and (q_len - 1) <= forward_dataflow.OQ4E_Q2_LM_HEAD_MAX_M) {
+        // Wire fast Q2-G64 + exact Q6-G64 Top-32 rerank greedy argmax on oQ4e (matching `drafter_mtp.zig`),
+        // eliminating full 248K BF16 -> F32 cast + argmax on every DFlash2 draft block (`#208`, `#207`).
+        const q2 = &weights.lm_head_q2.?;
+        const max_tgs: i32 = @intCast(@max(
+            turbonax_nax_int8.q2_lm_head.numTgsForNaxSmallM(q2.vocab),
+            turbonax_nax_int8.q2_lm_head.numTgsForGemv(q2.vocab),
+        ));
+        const nf = nonfinite_flag orelse try sc.allocTensor(&.{1}, .uint32);
+        const q2_sc: forward_dataflow.Q2LmHeadScratch = .{
+            .x_rot_f16 = try sc.allocTensor(&.{ n_draft_i32, h }, .float16),
+            .out_v = try sc.allocTensor(&.{ n_draft_i32, max_tgs, 4 }, .float32),
+            .out_i = try sc.allocTensor(&.{ n_draft_i32, max_tgs, 4 }, .int32),
+            .part_val = try sc.allocTensor(&.{ n_draft_i32, 64 }, .float32),
+            .part_idx = try sc.allocTensor(&.{ n_draft_i32, 64 }, .int32),
+        };
+        try forward_dataflow.encodeOq4eQ2LmHeadGreedyArgmax(
+            dev,
+            pcache,
+            enc,
+            h_draft,
+            weights.lm_head.affine,
+            q2.*,
+            dst_ids,
+            nf,
             q2_sc,
         );
     } else {
@@ -1849,7 +1812,8 @@ pub fn encodeDraftBlock(
             .rot_bf16 = try sc.allocTensor(&.{ n_draft_i32, h }, .bfloat16),
             .quant_i8 = try sc.allocTensor(&.{ n_draft_i32, h }, .int8),
             .quant_s = try sc.allocTensor(&.{ @divExact(h, 256), n_draft_i32 }, .float32),
-        } else .{};
+            .require_fc = weights.fc_pipelines_prewarmed,
+        } else .{ .require_fc = weights.fc_pipelines_prewarmed };
         try linear_dispatch.encodeLinear(dev, pcache, enc, h_draft, weights.lm_head, lm_bf16, &lm_cache, lm_sc);
         enc.memoryBarrierBuffers();
         try qs_ops.ops.cast(dev, pcache, enc, lm_bf16, lm_f32);
@@ -1921,7 +1885,8 @@ pub fn encodeDraftSelectorHead(
         .rot_bf16 = try sc.allocTensor(&.{ n_draft_i32, h }, .bfloat16),
         .quant_i8 = try sc.allocTensor(&.{ n_draft_i32, h }, .int8),
         .quant_s = try sc.allocTensor(&.{ @divExact(h, 256), n_draft_i32 }, .float32),
-    } else .{};
+        .require_fc = w.fc_pipelines_prewarmed,
+    } else .{ .require_fc = w.fc_pipelines_prewarmed };
 
     const q2 = &weights.lm_head_q2.?;
     const max_tgs: i32 = @intCast(@max(
@@ -1937,6 +1902,7 @@ pub fn encodeDraftSelectorHead(
         .top_lps = null,
         .part_val = try sc.allocTensor(&.{ n_draft_i32, 64 }, .float32),
         .part_idx = try sc.allocTensor(&.{ n_draft_i32, 64 }, .int32),
+        .require_fc = weights.fc_pipelines_prewarmed,
     };
 
     // Concurrent wave: both `hidden_projection` and 248K Q2-G64 Top-K LM-Head read `h_draft`

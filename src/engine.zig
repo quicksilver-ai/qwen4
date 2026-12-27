@@ -45,7 +45,7 @@ pub const ProbeResult = struct {
     model_type: []const u8,
 };
 
-pub const OpenError = pack_config.LoadError || route.ParseError || route.ResolveError || ple_storage.ResolveModeError || routes.types.ValidationError || suppress.SuppressMaskError || error{
+pub const OpenError = pack_config.LoadError || route.ParseError || route.ResolveError || ple_storage.ResolveModeError || routes.types.ValidationError || routes.decoder_profile.PrecisionError || suppress.SuppressMaskError || error{
     InvalidConcurrency,
     InvalidQwen4NgramSize,
     InvalidQwen4NgramHeads,
@@ -120,6 +120,12 @@ pub const Engine = struct {
         const cfg = loaded.cfg;
 
         const active_route = try route.resolveRoute(opts.route, cfg.pack_format);
+        var prec_diag: [256]u8 = @splat(0);
+        _ = routes.decoder_profile.DecoderProfile.resolveAndValidatePrecision(active_route, cfg, opts, &prec_diag) catch |err| {
+            const msg = std.mem.sliceTo(&prec_diag, 0);
+            if (msg.len > 0) diag.setRefusalFmt("{s}", .{msg});
+            return err;
+        };
         const ple_mode = try ple_storage.pleModeForRoute(opts.ple_mode, active_route);
         const resolved_context = memory_plan.contextLength(cfg, params.context_window);
         const raw_chunk = route.resolvePrefillChunk(opts.prefill_chunk, resolved_context);
