@@ -1545,6 +1545,30 @@ pub fn encodeQsaScoreSelectTiledNax(
     }
 }
 
+/// RMSNorm + RoPE of the sparse-attention index query `[M, H, D]` -> `[1, H, M, D]`, for the
+/// path without a fused prep kernel. The norm rounds to BF16 once, as the fused kernels do.
+pub fn encodeIndexQueryNormRope(
+    dev: qs.Device,
+    pcache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    q_raw: qs.Tensor,
+    norm_w: qs.Tensor,
+    q_norm: qs.Tensor,
+    q_rot: qs.Tensor,
+    m: i32,
+    n_heads: i32,
+    head_dim: i32,
+    rope_dims: u32,
+    rope_theta: f32,
+    eps: f32,
+    offset: i32,
+) DataflowError!void {
+    const flat = [_]i32{ m * n_heads, head_dim };
+    try qs.ops.rmsNorm(dev, pcache, enc, try viewAs(q_raw, &flat, .bfloat16), norm_w, try viewAs(q_norm, &flat, .bfloat16), eps, .fast_lossless);
+    enc.memoryBarrierBuffers();
+    try qs.ops.rope(dev, pcache, enc, viewBhsdFromMhd(q_norm, m, n_heads, head_dim), q_rot, rope_dims, false, rope_theta, 1.0, offset, .mlx);
+}
+
 /// Tiles BF16 fallback QSA scoring (`encodeQsaScore` F32) and top-K block selection
 /// (`encodeQsaSelectTopK`) across query sub-chunks bounded by `qsa_scores.elemCount()`,
 /// staging per-head query slices into `qsa_q_staging` only when `tile_cap < m_u32`.
@@ -7672,9 +7696,7 @@ pub fn encodeForwardStepIntoEncoder(
                             try qs.ops.stridedSliceCopyBf16(dev, pcache, enc, qsa_qk_raw, try viewAs(qsa_q_raw_t, &.{ m, qsa_q_dim }, .bfloat16), m_u32, qsa_nh + 1, 0, qsa_nh, qsa_hd);
                             enc.memoryBarrierBuffers();
                         }
-                        try qs.ops.rmsNorm(dev, pcache, enc, try viewAs(qsa_q_raw_t, &.{ m * @as(i32, @intCast(qsa_nh)), @intCast(qsa_hd) }, .bfloat16), f.idx_q_norm, try viewAs(qsa_q_norm_t, &.{ m * @as(i32, @intCast(qsa_nh)), @intCast(qsa_hd) }, .bfloat16), cfg.rms_norm_eps, .mlx);
-                        enc.memoryBarrierBuffers();
-                        try qs.ops.rope(dev, pcache, enc, viewBhsdFromMhd(qsa_q_norm_t, m, @intCast(qsa_nh), @intCast(qsa_hd)), qsa_q_rot, qsa_rope_dim, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos), .mlx);
+                        try encodeIndexQueryNormRope(dev, pcache, enc, qsa_q_raw_t, f.idx_q_norm, qsa_q_norm_t, qsa_q_rot, m, @intCast(qsa_nh), @intCast(qsa_hd), qsa_rope_dim, cfg.rope_theta, cfg.rms_norm_eps, @intCast(slot_state.kv_pos));
                         enc.memoryBarrierBuffers();
                     }
                     const k_pool_active = try viewAs(slot_state.qsa_k_pools[full_idx], &.{ @intCast(nb_after), @intCast(qsa_hd) }, .bfloat16);
