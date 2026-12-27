@@ -95,6 +95,11 @@ pub const GdnTensorBlock = struct {
     dt_bias: qs.Tensor,
     /// Note: Qwen4 `linear_attn.norm.weight` uses plain 1.0 convention (NOT delta +1).
     norm_w: qs.Tensor,
+
+    /// True if the HINT8 steps can run `out_proj`. Their joined path has no buffer for another format.
+    pub fn hint8OutProjServed(self: *const GdnTensorBlock) bool {
+        return self.in_proj_qkvz == null or self.out_proj == .hint8;
+    }
 };
 
 pub const FullAttnTensorBlock = struct {
@@ -3363,6 +3368,8 @@ fn checkServable(w: *const LoadedQwen4Weights, cfg: config.Config, limits: Serve
                 trunk.sizes.set(.gdn_key, gate / @max(heads, 1));
                 trunk.sizes.set(.gdn_qkv, linearRows(g.in_proj_qkv));
                 try trunk.checkBlock(GdnTensorBlock, g, base);
+                if (w.active_route == .hint8 and !g.hint8OutProjServed())
+                    return refuse(refusal_out, base, ".linear_attn.out_proj", g.out_proj, "a HINT8 pack needs it in HINT8", .{});
             },
             .full => |*f| try trunk.checkBlock(FullAttnTensorBlock, f, base),
         }

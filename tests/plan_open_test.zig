@@ -654,8 +654,26 @@ fn writeVerifyReadyHintHeaderDirCustom(
     return writeHintHeaderDir(a, dir, io, num_experts, quant_section, expert_kind, .{}, false);
 }
 
-/// The GDN row counts of layer 1. The other layers have the default ones.
-const GdnRows = struct { a: u64 = 32, z: u64 = 4096, qkv: u64 = 8192 };
+/// The GDN row counts of layer 1 and the format of its output projection. The other layers have the defaults.
+const GdnRows = struct { a: u64 = 32, z: u64 = 4096, qkv: u64 = 8192, out_bf16: bool = false };
+
+test "planOpen: a HINT8 pack with a BF16 out_proj in a linear layer is refused, also without a drafter" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try qwen4.config.parseConfigJson(a, try writeHintHeaderDir(a, tmp.dir, io, 8, HINT8_EXPERTS_SECTION, .hint8, .{ .out_bf16 = true }, false));
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var r: mw.Refusal = .{};
+    if (exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, 0, null, null, true, null, &r)) |opened| {
+        var plan = opened;
+        plan.deinit();
+        return error.TestExpectedError;
+    } else |err| try testing.expectEqual(error.UnsupportedLinearLayout, err);
+    try testing.expect(std.mem.indexOf(u8, r.slice(), "layers.1.linear_attn.out_proj") != null);
+}
 
 fn writeHintHeaderDir(
     a: std.mem.Allocator,
@@ -715,7 +733,11 @@ fn writeHintHeaderDir(
             try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_z", .{lb}), g.z, 2048);
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_a.weight", .{lb}), .dtype = "BF16", .shape = heads_mat });
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_b.weight", .{lb}), .dtype = "BF16", .shape = heads_mat });
-            try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.linear_attn.out_proj", .{lb}), 2048, g.z);
+            if (g.out_bf16) {
+                try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.out_proj.weight", .{lb}), .dtype = "BF16", .shape = try a.dupe(u64, &.{ 2048, g.z }) });
+            } else {
+                try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.linear_attn.out_proj", .{lb}), 2048, g.z);
+            }
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.conv1d.weight", .{lb}), .dtype = "BF16", .shape = try a.dupe(u64, &.{ g.qkv, 4 }) });
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.A_log", .{lb}), .dtype = "F32", .shape = heads });
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.dt_bias", .{lb}), .dtype = "BF16", .shape = heads });

@@ -140,7 +140,7 @@ pub fn layerSupportsVerifyGdn(
         g.in_proj_qkvz != null and
         g.in_proj_ab_t != null and
         g.a_log_bf16 != null and
-        g.out_proj == .hint8 and
+        g.hint8OutProjServed() and
         g.out_proj.hint8.w_q.shape[0] <= @as(i32, @intCast(turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N)) and
         @mod(g.out_proj.hint8.w_q.shape[1], 256) == 0;
 }
