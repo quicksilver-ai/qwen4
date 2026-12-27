@@ -3457,8 +3457,8 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
 
     const chunk_opt = schema.find("prefill_chunk") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(os.OptionKind.integer, chunk_opt.kind);
-    try std.testing.expectEqualStrings("512", chunk_opt.default_json);
-    try std.testing.expectEqual(@as(?i64, 1), chunk_opt.min_int);
+    try std.testing.expectEqualStrings("0", chunk_opt.default_json); // the load plan picks it
+    try std.testing.expectEqual(@as(?i64, 0), chunk_opt.min_int);
     try std.testing.expectEqual(@as(?i64, std.math.maxInt(u32)), chunk_opt.max_int);
 
     const router_opt = schema.find("prefill_router") orelse return error.TestUnexpectedResult;
@@ -3531,13 +3531,13 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
     const bad_cases = [_]struct { json: []const u8, expect_key: []const u8, expect_allowed: []const u8, code: Verdict.Code = .unsupported }{
         .{ .json = "{\"unknown_knob\":true}", .expect_key = "unknown_knob", .expect_allowed = "prefill_chunk" },
         .{ .json = "{\"route\":\"invalid_route\"}", .expect_key = "route", .expect_allowed = "hint8" },
-        .{ .json = "{\"prefill_chunk\":\"not_an_int\"}", .expect_key = "prefill_chunk", .expect_allowed = "at least 1" },
+        .{ .json = "{\"prefill_chunk\":\"not_an_int\"}", .expect_key = "prefill_chunk", .expect_allowed = "at least 0" },
         .{ .json = "{\"prefill_router\":\"fp16\"}", .expect_key = "prefill_router", .expect_allowed = "bf16" },
         .{ .json = "{\"ple_mode\":\"mmap\"}", .expect_key = "ple_mode", .expect_allowed = "resident" },
         .{ .json = "{\"ple_cache_mb\":-1}", .expect_key = "ple_cache_mb", .expect_allowed = "at least 0" },
         .{ .json = "{\"draft_model\":123}", .expect_key = "draft_model", .expect_allowed = "path string" },
         .{ .json = "{\"prompt_logits_dump\":\"\"}", .expect_key = "prompt_logits_dump", .expect_allowed = "non-empty" },
-        .{ .json = "{\"prefill_chunk\":[[1]]}", .expect_key = "prefill_chunk", .expect_allowed = "at least 1" },
+        .{ .json = "{\"prefill_chunk\":[[1]]}", .expect_key = "prefill_chunk", .expect_allowed = "at least 0" },
         // #105: the refusal writes the value back, so a deep one must not end the process.
         .{ .json = "{\"prefill_chunk\":" ++ open_300 ++ "1" ++ close_300 ++ "}", .expect_key = "engine options", .expect_allowed = "nesting depth", .code = .failed },
     };

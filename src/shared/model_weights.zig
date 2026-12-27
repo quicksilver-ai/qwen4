@@ -3334,7 +3334,16 @@ pub fn validateExpertFormatAgainstWeights(w: *const LoadedQwen4Weights, cfg: con
     }
 }
 
-fn checkServable(w: *const LoadedQwen4Weights, cfg: config.Config, limits: ServeLimits, refusal_out: ?*Refusal) LoadModelError!void {
+/// Whether every matrix has a kernel for every row count up to `limits.max_rows`.
+pub fn servesRows(w: *const LoadedQwen4Weights, cfg: config.Config, limits: ServeLimits) LoadModelError!bool {
+    checkServable(w, cfg, limits, null) catch |err| switch (err) {
+        error.UnsupportedLinearLayout => return false,
+        else => return err,
+    };
+    return true;
+}
+
+fn checkServable(w:*const LoadedQwen4Weights, cfg: config.Config, limits: ServeLimits, refusal_out: ?*Refusal) LoadModelError!void {
     try validateExpertFormatAgainstWeights(w, cfg, refusal_out);
     var nb: [320]u8 = undefined;
     var lb: [256]u8 = undefined;

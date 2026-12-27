@@ -41,10 +41,10 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
     .{
         .name = "prefill_chunk",
         .kind = .integer,
-        .default_json = std.fmt.comptimePrint("{d}", .{DEFAULT_PREFILL_CHUNK}),
-        .min_int = 1,
+        .default_json = "0",
+        .min_int = 0,
         .max_int = std.math.maxInt(u32),
-        .help = "Prefill chunk size in tokens (clamped to context window).",
+        .help = std.fmt.comptimePrint("Most prompt tokens read in one step (never more than the context). With 0 the engine takes the largest of {d} to {d} that fits the memory budget (or the device's limit without a budget); AMD always uses at most {d}.", .{ DEFAULT_PREFILL_CHUNK, PREFILL_CHUNKS[0], DEFAULT_PREFILL_CHUNK }),
     },
     .{
         .name = "prefill_router",
@@ -155,7 +155,20 @@ pub const PackFormat = enum {
     unknown,
 };
 
+/// The prefill chunk where no load plan picks one: AMD, and a folder without weights. It is also the
+/// smallest size that a load plan picks.
 pub const DEFAULT_PREFILL_CHUNK: u32 = 512;
+
+/// The sizes that the Metal load plan tries, the largest first, if no option sets the chunk. A large
+/// chunk reads a long prompt faster, but needs more scratch memory (`MetalExecutor.OpenPlan.growChunk`).
+pub const PREFILL_CHUNKS = [_]u32{ 18432, 8192, 4096, 2048, DEFAULT_PREFILL_CHUNK };
+
+/// A chunk above the smallest one must leave this much of the memory limit free, because a running
+/// server takes more memory than its load plan says.
+pub const PREFILL_CHUNK_RESERVE_BYTES: u64 = 1 << 30;
+
+/// The largest chunk that a load plan picks if no memory limit is known.
+pub const PREFILL_CHUNK_WITHOUT_LIMIT: u32 = 2048;
 
 pub const PrefillRouter = enum {
     bf16,
@@ -259,7 +272,7 @@ pub fn det5CoopY2AccOverflowsSlc(tokens: u32, hidden_size: u32) bool {
 pub const EngineOptions = struct {
     route: RequestedRoute = .auto,
     /// Optional prefill chunk size from `serve.engine_options.prefill_chunk` / `--engine-options`.
-    /// When `null`, the engine uses `DEFAULT_PREFILL_CHUNK` (`512`).
+    /// When `null` (not set, or 0), the Metal load plan picks one of `PREFILL_CHUNKS`.
     prefill_chunk: ?u32 = null,
     /// Where the PLE table lives; `planOpen` resolves `auto`.
     ple_mode: ple_storage.PleModeOption = .auto,
@@ -328,7 +341,7 @@ pub const ResolveError = error{
 };
 
 /// Resolves the effective prefill chunk size from an optional requested chunk and `context_window`.
-/// Unset uses `DEFAULT_PREFILL_CHUNK` (`512`). A chunk larger than `context_window` is clamped
+/// Unset uses `DEFAULT_PREFILL_CHUNK` (`512`); a Metal load plan may then pick a larger one. A chunk larger than `context_window` is clamped
 /// to `context_window` (never refused as an error).
 pub fn resolvePrefillChunk(requested: ?u32, context_window: u32) u32 {
     const raw = requested orelse DEFAULT_PREFILL_CHUNK;
@@ -413,7 +426,8 @@ pub fn parseOptionsJsonWithDiag(
         if (std.mem.eql(u8, k, "route")) {
             opts.route = RequestedRoute.parse(v.string) orelse return error.InvalidRouteValue;
         } else if (std.mem.eql(u8, k, "prefill_chunk")) {
-            opts.prefill_chunk = std.math.cast(u32, v.integer) orelse return error.InvalidPrefillChunkValue;
+            const chunk = std.math.cast(u32, v.integer) orelse return error.InvalidPrefillChunkValue;
+            opts.prefill_chunk = if (chunk == 0) null else chunk;
         } else if (std.mem.eql(u8, k, "ple_mode")) {
             opts.ple_mode = ple_storage.PleModeOption.parse(v.string) orelse return error.InvalidPleModeValue;
         } else if (std.mem.eql(u8, k, "ple_cache_mb")) {
@@ -541,9 +555,9 @@ test "route: parseOptionsJson fails closed on unknown keys, bad types, bad value
     try testing.expectError(error.InvalidPleCacheMbValue, parseOptionsJson(testing.allocator, "{\"ple_cache_mb\":\"256\"}"));
     try testing.expectError(error.InvalidPleCacheMbValue, parseOptionsJson(testing.allocator, "{\"ple_cache_mb\":12.5}"));
     try testing.expectError(error.InvalidPleCacheMbValue, parseOptionsJson(testing.allocator, "{\"ple_cache_mb\":true}"));
-    try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prefill_chunk\":0}", &diag));
+    try testing.expectEqual(@as(?u32, null), (try parseOptionsJson(testing.allocator, "{\"prefill_chunk\":0}")).prefill_chunk);
+    try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prefill_chunk\":-16}", &diag));
     try testing.expectEqualStrings("prefill_chunk", diag.key());
-    try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJson(testing.allocator, "{\"prefill_chunk\":-16}"));
     try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJson(testing.allocator, "{\"prefill_chunk\":\"8192\"}"));
     try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJson(testing.allocator, "{\"prefill_chunk\":8192.5}"));
     try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJson(testing.allocator, "{\"prefill_chunk\":true}"));
@@ -626,9 +640,9 @@ test "route: ENGINE_OPTIONS passes checkOptionSpecs and parseOptionsJsonWithDiag
     try testing.expect(std.mem.indexOf(u8, diag.message(), "oq4e") != null);
     try testing.expect(std.mem.indexOf(u8, diag.message(), "rdna_gguf") != null);
 
-    try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prefill_chunk\":0}", &diag));
+    try testing.expectError(error.InvalidPrefillChunkValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prefill_chunk\":-1}", &diag));
     try testing.expectEqualStrings("prefill_chunk", diag.key());
-    try testing.expect(std.mem.indexOf(u8, diag.message(), "at least 1") != null);
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "at least 0") != null);
 
     try testing.expectError(error.InvalidPrefillRouterValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prefill_router\":\"fp16\"}", &diag));
     try testing.expectEqualStrings("prefill_router", diag.key());

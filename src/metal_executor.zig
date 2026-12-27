@@ -1923,7 +1923,11 @@ pub const MetalExecutor = struct {
         active_route: route.ActiveRoute,
         resolved_ple_mode: ple_storage.PleMode = .cached,
         ple_choice: ?ple_storage.PleChoice = null,
+        /// The prefill chunk that `memory` is sized for. `setChunk` is the only writer.
         resolved_chunk: u32,
+        /// The largest chunk whose row counts all have a kernel in this pack.
+        largest_served_chunk: u32,
+        context_window: u32,
         prefix: []const u8,
         load_opts: model_weights.LoadOptions,
         /// The PLE table folder outside the checkpoint, already open.
@@ -1936,6 +1940,8 @@ pub const MetalExecutor = struct {
         ple_cache_plan: ple_storage.PleRowCache.Plan = .{},
         /// Every size that `init` allocates, and the answer of `load_bytes`.
         memory: memory_plan.MemoryPlan,
+        /// The parts of `memory` that are the same for every prefill chunk.
+        fixed_memory: memory_plan.MemoryPlan,
         gdn_hv: u32,
         gdn_hk: u32,
         gdn_dk: u32,
@@ -1967,6 +1973,164 @@ pub const MetalExecutor = struct {
             if (self.df2_path) |p| self.allocator.free(p);
             if (self.df2_missing_path) |p| self.allocator.free(p);
             if (self.df2_unsupported_reason) |r| self.allocator.free(r);
+        }
+
+        /// Sizes the scratch arena with the drafter's part in it and the read-ahead buffer of a cached
+        /// PLE table, which depend on the prefill chunk, and the plain decode arenas. Reads no file.
+        fn setChunk(self: *OpenPlan, chunk: u32) ExecutorError!void {
+            const cfg = self.resolved_cfg;
+            const prefill_router = self.load_opts.prefill_router;
+            var memory = self.fixed_memory;
+            if (self.resolved_ple_mode == .cached and cfg.has_ple) {
+                try memory.add(.ple_read_ahead, ple_storage.hostAllocBytes(@as(u64, chunk) * self.ple_emb_dim * @sizeOf(u16)));
+            }
+
+            var drafter_standalone_scratch: u64 = 0;
+            var drafter_chained_scratch: u64 = 0;
+            if (self.df2_plan) |dp| {
+                const max_append_rows = @min(dp.config.sliding_window, @max(chunk, MAX_STEP_TOKENS));
+                const app_b = drafter_dflash2.maxAppendScratchBytes(dp.config, self.active_route, max_append_rows);
+                const drf_b = drafter_dflash2.maxDraftScratchBytes(dp.config, self.active_route, drafter_dflash2.MAX_BLOCK_SIZE);
+                drafter_standalone_scratch = app_b;
+                drafter_chained_scratch = app_b + drf_b;
+            } else if (self.state_spec.has_mtp) {
+                drafter_chained_scratch = drafter_mtp.requiredChainedScratchBytes(.{
+                    .cfg = cfg,
+                    .active_route = self.active_route,
+                    .max_prefill_chunk = chunk,
+                    .context_window = self.context_window,
+                    .sh_inter = self.sh_inter,
+                });
+            }
+
+            try memory.add(.scratch, forward_dataflow.computeExecutorScratchBytesFull(
+                cfg,
+                self.active_route,
+                self.context_window,
+                chunk,
+                MAX_STEP_TOKENS,
+                self.gdn_hv,
+                self.gdn_hk,
+                self.gdn_dk,
+                self.sh_inter,
+                self.ple_emb_dim,
+                self.ple_k_size,
+                self.has_ple_layer,
+                self.ple_n_heads,
+                self.fast_caps,
+                drafter_standalone_scratch,
+                drafter_chained_scratch,
+                prefill_router,
+            ));
+            const plain_scratch_one_bytes = forward_dataflow.computeExecutorScratchBytesFull(
+                cfg,
+                self.active_route,
+                self.context_window,
+                1,
+                1,
+                self.gdn_hv,
+                self.gdn_hk,
+                self.gdn_dk,
+                self.sh_inter,
+                self.ple_emb_dim,
+                self.ple_k_size,
+                self.has_ple_layer,
+                self.ple_n_heads,
+                self.fast_caps,
+                0,
+                0,
+                prefill_router,
+            );
+            for (0..PLAIN_SCRATCH_ARENAS) |_| try memory.add(.plain_scratch, plain_scratch_one_bytes);
+
+            // Prove inside `planOpen` (before allocating or reading weights) that `scratch_bytes`
+            // covers every step regime AND drafter standalone/chained scratch (P27, P31, NB3).
+            const prefill_spec: forward_dataflow.StepScratchSpec = .{
+                .cfg = cfg,
+                .active_route = self.active_route,
+                .regime = .prefill,
+                .tokens_in_step = chunk,
+                .qsa_nb = self.qsa_pool_blocks,
+                .gdn_hv = self.gdn_hv,
+                .gdn_hk = self.gdn_hk,
+                .gdn_dk = self.gdn_dk,
+                .sh_inter = self.sh_inter,
+                .ple_emb_dim = self.ple_emb_dim,
+                .ple_k_size = self.ple_k_size,
+                .has_ple = self.has_ple_layer,
+                .ple_n_heads = self.ple_n_heads,
+                .ple_ngram_size = @max(cfg.ple.ngram_size, 2),
+                .emit_logits = true,
+                .fast_caps = self.fast_caps,
+                .prefill_router = prefill_router,
+            };
+            var verify_spec = prefill_spec;
+            verify_spec.regime = .tree_verify;
+            verify_spec.tokens_in_step = MAX_STEP_TOKENS;
+            var verify8_spec = prefill_spec;
+            verify8_spec.regime = .tree_verify;
+            verify8_spec.tokens_in_step = @min(MAX_STEP_TOKENS, 8);
+            var decode_spec = prefill_spec;
+            decode_spec.regime = .decode_batch;
+            decode_spec.tokens_in_step = 1;
+            var sub_unpack_spec = prefill_spec;
+            sub_unpack_spec.regime = .prefill;
+            sub_unpack_spec.tokens_in_step = @min(chunk, forward_dataflow.HINT4L_UNPACK_MIN_M - 1);
+            var router_splitk_bytes: u64 = 0;
+            if (self.active_route == .hint8 and prefill_router == .bf16 and chunk >= 65) {
+                var splitk_spec = prefill_spec;
+                splitk_spec.regime = .prefill;
+                splitk_spec.tokens_in_step = @min(chunk, 1023);
+                router_splitk_bytes = forward_dataflow.exactStepScratchBytes(splitk_spec);
+            }
+
+            const verify8_chained = alignUp(
+                forward_dataflow.exactStepPersistentBytes(verify8_spec) + drafter_chained_scratch,
+                4096,
+            );
+            const prefill_mtp_observe: u64 = if (drafter_standalone_scratch == 0 and drafter_chained_scratch > 0)
+                @max(
+                    alignUp(forward_dataflow.exactStepPersistentBytes(prefill_spec) + drafter_chained_scratch, 4096),
+                    alignUp(forward_dataflow.exactStepPersistentBytes(sub_unpack_spec) + drafter_chained_scratch, 4096),
+                )
+            else
+                0;
+            const needed_scratch = @max(
+                @max(forward_dataflow.exactStepScratchBytes(prefill_spec), forward_dataflow.exactStepScratchBytes(verify_spec)),
+                @max(
+                    @max(forward_dataflow.exactStepScratchBytes(decode_spec), @max(forward_dataflow.exactStepScratchBytes(sub_unpack_spec), router_splitk_bytes)),
+                    @max(@max(verify8_chained, alignUp(drafter_standalone_scratch, 4096)), prefill_mtp_observe),
+                ),
+            );
+            const scratch_bytes = memory.bytes(.scratch);
+            std.debug.assert(scratch_bytes >= needed_scratch);
+            if (scratch_bytes < needed_scratch) return error.ArenaOutOfMemory;
+            const needed_plain_scratch = forward_dataflow.exactStepScratchBytes(decode_spec) + 2 * qs.arena.ARENA_ALIGN;
+            std.debug.assert(plain_scratch_one_bytes >= needed_plain_scratch);
+            if (plain_scratch_one_bytes < needed_plain_scratch) return error.ArenaOutOfMemory;
+
+            self.memory = memory;
+            self.resolved_chunk = chunk;
+            self.drafter_standalone_scratch_bytes = drafter_standalone_scratch;
+            self.drafter_chained_scratch_bytes = drafter_chained_scratch;
+        }
+
+        /// Takes the largest size of `route.PREFILL_CHUNKS` that the pack can run and that fits `limit`
+        /// with `route.PREFILL_CHUNK_RESERVE_BYTES` to spare. If none does, the chunk stays as it is.
+        pub fn growChunk(self: *OpenPlan, limit: ple_storage.MemoryLimit) ExecutorError!void {
+            const start = self.resolved_chunk;
+            for (route.PREFILL_CHUNKS) |size| {
+                const chunk = route.resolvePrefillChunk(size, self.context_window);
+                if (chunk <= start) break;
+                if (chunk > self.largest_served_chunk) continue;
+                if (limit.bytes == 0) {
+                    if (size > route.PREFILL_CHUNK_WITHOUT_LIMIT) continue;
+                    return self.setChunk(chunk);
+                }
+                try self.setChunk(chunk);
+                if (self.memory.loadBytes() +| route.PREFILL_CHUNK_RESERVE_BYTES <= limit.bytes) return;
+            }
+            try self.setChunk(start);
         }
     };
 
@@ -2078,8 +2242,10 @@ pub const MetalExecutor = struct {
         );
     }
 
-    /// `planOpen` with every engine option. Without a memory budget, `ple_mode` `auto` measures the
-    /// plan against `device_memory_limit_bytes` (0 = not known); no plan is refused for that limit.
+    /// `planOpen` with every engine option. Without a memory budget, `ple_mode` `auto` and the prefill
+    /// chunk measure the plan against `device_memory_limit_bytes` (0 = not known); no plan is refused
+    /// for that limit. If `prefill_chunk` is null, the plan picks the chunk after the PLE mode, so a
+    /// large chunk never pushes the PLE table out of memory.
     pub fn planOpenWithOptions(
         allocator: Allocator,
         model_dir: []const u8,
@@ -2088,7 +2254,7 @@ pub const MetalExecutor = struct {
         ple_mode_opt: ple_storage.PleModeOption,
         ple_cache_mb_opt: ?u32,
         context_window: u32,
-        prefill_chunk: u32,
+        prefill_chunk: ?u32,
         prefill_router: route.PrefillRouter,
         max_concurrent: u32,
         memory_budget_bytes: u64,
@@ -2102,26 +2268,24 @@ pub const MetalExecutor = struct {
         const requested = try ple_storage.pleModeForRoute(ple_mode_opt, active_route);
         const args = .{ allocator, model_dir, cfg, active_route, ple_cache_mb_opt, context_window, prefill_chunk, prefill_router, max_concurrent, ple_ngram, device_profile_opt, supports_nax, draft_model_path, refusal_out };
         const first: ple_storage.PleMode = if (requested == .cached) .cached else .resident;
+        const limit: ple_storage.MemoryLimit = .of(memory_budget_bytes, device_memory_limit_bytes);
         var plan = try @call(.auto, planOpenForPleMode, .{first} ++ args);
         errdefer plan.deinit();
 
-        plan.ple_choice = .{ .mode = first, .table_bytes = plan.ple_table_bytes, .plan_bytes = plan.memory.loadBytes() };
+        var choice: ple_storage.PleChoice = .{ .mode = first, .table_bytes = plan.ple_table_bytes, .plan_bytes = undefined };
         if (requested == .auto and plan.ple_table_bytes > 0) {
             const resident_plan_bytes = plan.memory.loadBytes();
-            const limit: ple_storage.MemoryLimit = .of(memory_budget_bytes, device_memory_limit_bytes);
-            const chosen = ple_storage.autoPleMode(resident_plan_bytes, limit);
-            if (chosen == .cached) {
+            choice.mode = ple_storage.autoPleMode(resident_plan_bytes, limit);
+            choice.auto = .{ .resident_plan_bytes = resident_plan_bytes, .limit = limit };
+            if (choice.mode == .cached) {
                 const cached_plan = try @call(.auto, planOpenForPleMode, .{ple_storage.PleMode.cached} ++ args);
                 plan.deinit();
                 plan = cached_plan;
             }
-            plan.ple_choice = .{
-                .mode = chosen,
-                .table_bytes = plan.ple_table_bytes,
-                .plan_bytes = plan.memory.loadBytes(),
-                .auto = .{ .resident_plan_bytes = resident_plan_bytes, .limit = limit },
-            };
         }
+        if (prefill_chunk == null) try plan.growChunk(limit);
+        choice.plan_bytes = plan.memory.loadBytes();
+        plan.ple_choice = choice;
 
         // The budget check includes the drafter and the PLE cache, and comes before any allocation
         // or weight read (P09, P10, R3).
@@ -2136,7 +2300,8 @@ pub const MetalExecutor = struct {
         return plan;
     }
 
-    /// The load plan for one PLE mode, without a memory check.
+    /// The load plan for one PLE mode, without a memory check. If `prefill_chunk` is null, it is
+    /// sized for the smallest chunk, and `OpenPlan.growChunk` may take a larger one.
     fn planOpenForPleMode(
         ple_mode: ple_storage.PleMode,
         allocator: Allocator,
@@ -2145,7 +2310,7 @@ pub const MetalExecutor = struct {
         active_route: route.ActiveRoute,
         ple_cache_mb_opt: ?u32,
         context_window: u32,
-        prefill_chunk: u32,
+        prefill_chunk: ?u32,
         prefill_router: route.PrefillRouter,
         max_concurrent: u32,
         ple_ngram: ?*const ple_hash.NgramHash,
@@ -2154,7 +2319,7 @@ pub const MetalExecutor = struct {
         draft_model_path: ?[]const u8,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!OpenPlan {
-        const resolved_chunk: u32 = route.resolvePrefillChunk(prefill_chunk, context_window);
+        const first_chunk: u32 = route.resolvePrefillChunk(prefill_chunk, context_window);
         const profile: turbonax_nax_bf16.affine_matmul.DeviceProfile = device_profile_opt orelse .{ .arch_size = 'd', .gpu_cores = 80 };
 
         // 1. Read every environment/runtime setting ONCE so plan and load never split (P22).
@@ -2191,10 +2356,21 @@ pub const MetalExecutor = struct {
         // 3. Plan target weights + kernel servability + plain dtypes + embed shape + P30 + P32.
         var planned_w = try model_weights.planServableWeightsDetailed(allocator, &idx, resolved_cfg, active_route, null, .{
             .profile = profile,
-            .max_rows = @max(resolved_chunk, MAX_STEP_TOKENS),
+            .max_rows = @max(first_chunk, MAX_STEP_TOKENS),
         }, plan_load_opts);
         defer planned_w.deinit();
         const weights = &planned_w.weights;
+        // A larger chunk can have row counts without a kernel, or that need more split-K scratch than
+        // there is. Then the plan takes a smaller chunk; it does not refuse the pack.
+        var largest_served_chunk = first_chunk;
+        if (prefill_chunk == null) for (route.PREFILL_CHUNKS) |size| {
+            const chunk = route.resolvePrefillChunk(size, context_window);
+            if (chunk <= first_chunk) break;
+            if (try model_weights.servesRows(weights, resolved_cfg, .{ .profile = profile, .max_rows = chunk })) {
+                largest_served_chunk = chunk;
+                break;
+            }
+        };
         // The Metal routes run only on Apple GPUs, which use the memory of the host.
         var memory: memory_plan.MemoryPlan = try .init(qs.types.APPLE_PAGE_SIZE, true);
         try memory.add(.weights, planned_w.planned_bytes);
@@ -2340,10 +2516,8 @@ pub const MetalExecutor = struct {
             );
         }
         try memory.add(.ple_cache, ple_cache_plan.allocated_bytes);
-        if (ple_mode == .cached and resolved_cfg.has_ple) {
-            try memory.add(.ple_read_ahead, ple_storage.hostAllocBytes(@as(u64, resolved_chunk) * ple_emb_dim * @sizeOf(u16)));
-        }
-        const kv_cap: u32 = @max(context_window, resolved_chunk);
+        // A chunk is never longer than the context, so the KV cache does not depend on it.
+        const kv_cap: u32 = @max(context_window, 1);
         const qsa_blk_sz: u32 = @max(resolved_cfg.qsa.compress_ratio, 1);
         const qsa_hd: u32 = @max(resolved_cfg.qsa.head_dim, 128);
         const qsa_pool_blocks: u32 = @max((kv_cap + qsa_blk_sz - 1) / qsa_blk_sz, MIN_QSA_POOL_BLOCKS);
@@ -2452,144 +2626,22 @@ pub const MetalExecutor = struct {
 
         var fast_caps = forward_dataflow.FastWeightCaps.fromWeights(weights, supports_nax);
         fast_caps.ple_host_rows = ple_mode == .cached and has_ple_layer;
-        var drafter_standalone_scratch: u64 = 0;
-        var drafter_chained_scratch: u64 = 0;
-        if (df2_plan_opt) |dp| {
-            const max_append_rows = @min(dp.config.sliding_window, @max(resolved_chunk, MAX_STEP_TOKENS));
-            const app_b = drafter_dflash2.maxAppendScratchBytes(dp.config, active_route, max_append_rows);
-            const drf_b = drafter_dflash2.maxDraftScratchBytes(dp.config, active_route, drafter_dflash2.MAX_BLOCK_SIZE);
-            drafter_standalone_scratch = app_b;
-            drafter_chained_scratch = app_b + drf_b;
-        } else if (state_spec.has_mtp) {
-            drafter_chained_scratch = drafter_mtp.requiredChainedScratchBytes(.{
-                .cfg = resolved_cfg,
-                .active_route = active_route,
-                .max_prefill_chunk = resolved_chunk,
-                .context_window = context_window,
-                .sh_inter = sh_inter,
-            });
-        }
 
-        try memory.add(.scratch, forward_dataflow.computeExecutorScratchBytesFull(
-            resolved_cfg,
-            active_route,
-            context_window,
-            resolved_chunk,
-            MAX_STEP_TOKENS,
-            gdn_hv,
-            gdn_hk,
-            gdn_dk,
-            sh_inter,
-            ple_emb_dim,
-            ple_k_size,
-            has_ple_layer,
-            ple_n_heads,
-            fast_caps,
-            drafter_standalone_scratch,
-            drafter_chained_scratch,
-            prefill_router,
-        ));
-        const plain_scratch_one_bytes = forward_dataflow.computeExecutorScratchBytesFull(
-            resolved_cfg,
-            active_route,
-            context_window,
-            1,
-            1,
-            gdn_hv,
-            gdn_hk,
-            gdn_dk,
-            sh_inter,
-            ple_emb_dim,
-            ple_k_size,
-            has_ple_layer,
-            ple_n_heads,
-            fast_caps,
-            0,
-            0,
-            prefill_router,
-        );
-        for (0..PLAIN_SCRATCH_ARENAS) |_| try memory.add(.plain_scratch, plain_scratch_one_bytes);
-
-        // Prove inside `planOpen` (before allocating or reading weights) that `scratch_bytes`
-        // covers every step regime AND drafter standalone/chained scratch (P27, P31, NB3).
-        {
-            const prefill_spec: forward_dataflow.StepScratchSpec = .{
-                .cfg = resolved_cfg,
-                .active_route = active_route,
-                .regime = .prefill,
-                .tokens_in_step = resolved_chunk,
-                .qsa_nb = qsa_pool_blocks,
-                .gdn_hv = gdn_hv,
-                .gdn_hk = gdn_hk,
-                .gdn_dk = gdn_dk,
-                .sh_inter = sh_inter,
-                .ple_emb_dim = ple_emb_dim,
-                .ple_k_size = ple_k_size,
-                .has_ple = has_ple_layer,
-                .ple_n_heads = ple_n_heads,
-                .ple_ngram_size = @max(resolved_cfg.ple.ngram_size, 2),
-                .emit_logits = true,
-                .fast_caps = fast_caps,
-                .prefill_router = prefill_router,
-            };
-            var verify_spec = prefill_spec;
-            verify_spec.regime = .tree_verify;
-            verify_spec.tokens_in_step = MAX_STEP_TOKENS;
-            var verify8_spec = prefill_spec;
-            verify8_spec.regime = .tree_verify;
-            verify8_spec.tokens_in_step = @min(MAX_STEP_TOKENS, 8);
-            var decode_spec = prefill_spec;
-            decode_spec.regime = .decode_batch;
-            decode_spec.tokens_in_step = 1;
-            var sub_unpack_spec = prefill_spec;
-            sub_unpack_spec.regime = .prefill;
-            sub_unpack_spec.tokens_in_step = @min(resolved_chunk, forward_dataflow.HINT4L_UNPACK_MIN_M - 1);
-            var router_splitk_bytes: u64 = 0;
-            if (active_route == .hint8 and prefill_router == .bf16 and resolved_chunk >= 65) {
-                var splitk_spec = prefill_spec;
-                splitk_spec.regime = .prefill;
-                splitk_spec.tokens_in_step = @min(resolved_chunk, 1023);
-                router_splitk_bytes = forward_dataflow.exactStepScratchBytes(splitk_spec);
-            }
-
-            const verify8_chained = alignUp(
-                forward_dataflow.exactStepPersistentBytes(verify8_spec) + drafter_chained_scratch,
-                4096,
-            );
-            const prefill_mtp_observe: u64 = if (drafter_standalone_scratch == 0 and drafter_chained_scratch > 0)
-                @max(
-                    alignUp(forward_dataflow.exactStepPersistentBytes(prefill_spec) + drafter_chained_scratch, 4096),
-                    alignUp(forward_dataflow.exactStepPersistentBytes(sub_unpack_spec) + drafter_chained_scratch, 4096),
-                )
-            else
-                0;
-            const needed_scratch = @max(
-                @max(forward_dataflow.exactStepScratchBytes(prefill_spec), forward_dataflow.exactStepScratchBytes(verify_spec)),
-                @max(
-                    @max(forward_dataflow.exactStepScratchBytes(decode_spec), @max(forward_dataflow.exactStepScratchBytes(sub_unpack_spec), router_splitk_bytes)),
-                    @max(@max(verify8_chained, alignUp(drafter_standalone_scratch, 4096)), prefill_mtp_observe),
-                ),
-            );
-            const scratch_bytes = memory.bytes(.scratch);
-            std.debug.assert(scratch_bytes >= needed_scratch);
-            if (scratch_bytes < needed_scratch) return error.ArenaOutOfMemory;
-            const needed_plain_scratch = forward_dataflow.exactStepScratchBytes(decode_spec) + 2 * qs.arena.ARENA_ALIGN;
-            std.debug.assert(plain_scratch_one_bytes >= needed_plain_scratch);
-            if (plain_scratch_one_bytes < needed_plain_scratch) return error.ArenaOutOfMemory;
-        }
-
-        return .{
+        var plan: OpenPlan = .{
             .allocator = allocator,
             .idx = idx,
             .resolved_cfg = resolved_cfg,
             .active_route = active_route,
             .resolved_ple_mode = ple_mode,
-            .resolved_chunk = resolved_chunk,
+            .resolved_chunk = first_chunk,
+            .largest_served_chunk = largest_served_chunk,
+            .context_window = context_window,
             .prefix = prefix,
             .load_opts = load_opts,
             .ext_ple_index = ext_ple_index,
             .ext_ple_prefix = ext_ple_prefix,
             .memory = memory,
+            .fixed_memory = memory,
             .ple_table_bytes = ple_table_bytes,
             .ple_total_rows = ple_total_rows,
             .ple_raw_bytes = ple_raw_bytes,
@@ -2617,9 +2669,11 @@ pub const MetalExecutor = struct {
             .df2_plan = df2_plan_opt,
             .verify_ready = is_verify_ready,
             .state_spec = state_spec,
-            .drafter_standalone_scratch_bytes = drafter_standalone_scratch,
-            .drafter_chained_scratch_bytes = drafter_chained_scratch,
+            .drafter_standalone_scratch_bytes = 0,
+            .drafter_chained_scratch_bytes = 0,
         };
+        try plan.setChunk(first_chunk);
+        return plan;
     }
 
     pub fn init(
@@ -2691,7 +2745,7 @@ pub const MetalExecutor = struct {
         ple_mode_opt: ple_storage.PleModeOption,
         ple_cache_mb_opt: ?u32,
         context_window: u32,
-        prefill_chunk: u32,
+        prefill_chunk: ?u32,
         prefill_router: route.PrefillRouter,
         max_concurrent: u32,
         memory_budget_bytes: u64,
