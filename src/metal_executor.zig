@@ -39,6 +39,7 @@ const spec_decode = @import("shared/spec_decode.zig");
 const step_kernels = @import("shared/step_kernels.zig");
 const drafter_mtp = @import("shared/drafter_mtp.zig");
 const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
+const gpu_token_ids = @import("shared/gpu_token_ids.zig");
 const served_capture = @import("shared/served_capture.zig");
 pub const served_aot = @import("qwen4_served_metallib");
 
@@ -3541,18 +3542,18 @@ pub const MetalExecutor = struct {
         // 5. GPU finite check (zero 248K-float CPU scans!)
         if (nonfinite_flag.hostSlice(u32).?[0] != 0) return error.NonFiniteLogits;
 
+        // 6. Read ONLY tiny token ID arrays (`cap` draft tokens + `1 + cap` verify argmaxes)
+        const dids_s = draft_ids_gpu.hostSlice(i32) orelse return error.InvalidShape;
+        try gpu_token_ids.read(dids_s[1..][0..cap], self.cfg.vocab_size, out_draft_tokens);
+        const vam_s = verify_argmax_gpu.hostSlice(i32) orelse return error.InvalidShape;
+        try gpu_token_ids.read(vam_s[0..m_verify], self.cfg.vocab_size, out_verify_argmax);
+
         if (df2_pending_opt) |pp| {
             const ds = &self.dflash2_slots[slot];
             ds.* = pp.ds_after;
             ds.pending_append_rows = 0;
             ds.pending_append_first_pos = 0;
         }
-
-        // 6. Read ONLY tiny token ID arrays (`cap` draft tokens + `1 + cap` verify argmaxes)
-        const dids_s = draft_ids_gpu.hostSlice(i32) orelse return error.InvalidShape;
-        for (0..cap) |di| out_draft_tokens[di] = @intCast(dids_s[1 + di]);
-        const vam_s = verify_argmax_gpu.hostSlice(i32) orelse return error.InvalidShape;
-        for (0..m_verify) |vi| out_verify_argmax[vi] = @intCast(vam_s[vi]);
 
         if (drafter_kind == .mtp) {
             const ms = &sl.mtp.?;
@@ -3699,6 +3700,8 @@ pub const MetalExecutor = struct {
         const t_after_commit_ns = gpu_step.monotonicNowNs();
 
         if (nonfinite_flag.hostSlice(u32).?[0] != 0) return error.NonFiniteLogits;
+        const cands_s = out_cands_i32.hostSlice(i32).?;
+        try gpu_token_ids.check(cands_s, self.cfg.vocab_size);
 
         if (pending_opt) |pp| {
             ds.* = pp.ds_after;
@@ -3712,7 +3715,7 @@ pub const MetalExecutor = struct {
         eff_budget.min_nodes = @min(sel_cfg.budget.min_nodes, eff_budget.max_nodes);
         const tree = spec_tree.expandBestFirstTree(
             root_token,
-            out_cands_i32.hostSlice(i32).?,
+            cands_s,
             out_probs_f32.hostSlice(f32).?,
             @intCast(q_len - 1),
             @intCast(k_sel),
@@ -4019,7 +4022,7 @@ pub const MetalExecutor = struct {
 
         if (out_verify_argmax) |oa| {
             const vam_s = verify_argmax_gpu.?.hostSlice(i32) orelse return error.InvalidShape;
-            for (0..m_verify) |vi| oa[vi] = @intCast(vam_s[vi]);
+            try gpu_token_ids.read(vam_s[0..m_verify], self.cfg.vocab_size, oa);
         }
         if (out_verify_logits) |ol| {
             const v_len: usize = @intCast(self.cfg.vocab_size);
@@ -4031,8 +4034,8 @@ pub const MetalExecutor = struct {
             const n_out: usize = @as(usize, m_verify) * @as(usize, tk.k_req);
             const gv = tk_out_val.?.hostSlice(f32) orelse return error.InvalidShape;
             const gi = tk_out_idx.?.hostSlice(i32) orelse return error.InvalidShape;
+            try gpu_token_ids.readTopK(gi[0..n_out], self.cfg.vocab_size, tk.out_ids);
             @memcpy(tk.out_vals[0..n_out], gv[0..n_out]);
-            @memcpy(tk.out_ids[0..n_out], gi[0..n_out]);
         }
 
         const vc = &sl.verify_capture.?;
@@ -4911,10 +4914,13 @@ pub const MetalExecutor = struct {
 
         // Check fused next-draft finiteness BEFORE mutating host slot cursors so `NonFiniteLogits`
         // never desyncs GPU slot state from `vtable.zig` (which skips `commitStep` on error).
-        const draft_nonfinite: bool = if (next_draft_opt != null)
-            (if (staged_next_opt) |sn| sn.nonfinite_flag.hostSlice(u32).?[0] != 0 else false)
-        else
-            false;
+        const draft_nonfinite: bool = blk_nf: {
+            if (next_draft_opt == null) break :blk_nf false;
+            const sn = staged_next_opt orelse break :blk_nf false;
+            if (sn.nonfinite_flag.hostSlice(u32).?[0] != 0) break :blk_nf true;
+            gpu_token_ids.check(sn.out_cands_i32.hostSlice(i32).?, self.cfg.vocab_size) catch break :blk_nf true;
+            break :blk_nf false;
+        };
         try finalizeCommitSlotCursors(
             sl,
             vc,

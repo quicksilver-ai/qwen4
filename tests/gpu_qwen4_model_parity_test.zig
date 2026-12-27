@@ -6977,6 +6977,47 @@ test "qwen4 D2+V1 GPU E2E: 1-CB runGreedySpeculativeRound with lm_head_q2 (V=204
     std.debug.print("[qwen4 D2+V1 Q2-G64 LM-Head E2E] PASS: V=2048 lm_head_q2 active, 100% parity vs separate & plain, 2x repeatable, cmd_bufs=1, rt_jit=0!\n", .{});
 }
 
+test "qwen4 #133 GPU: a drafted id at VOCAB and a NaN head row in a check step end with NonFiniteLogits" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "2", 1);
+    defer _ = unsetenv("MLX_SERVE_QWEN4_MTP_DEPTH");
+    const dir = "/tmp/qwen4_test_issue133_token_id_bound";
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    const VOCAB: u32 = 2048;
+    const cfg_json = try writeVerifyReady2LayerMtpPack(alloc, io, dir, VOCAB, true, 0x8000);
+    defer alloc.free(cfg_json);
+    const cfg = try qwen4.config.parseConfigJson(alloc, cfg_json);
+    var exec = try qwen4.metal_executor.MetalExecutor.init(alloc, dir, cfg, .hint8, 256, 64, 1, 2 * 1024 * 1024 * 1024, null, null);
+    defer exec.deinit();
+    try std.testing.expect(exec.weights.lm_head_q2 != null);
+
+    var tel: qwen4.call_telemetry.CallTelemetry = .{};
+    _ = try exec.runForwardStep(0, &.{ 13, 110, 207, 401, 789, 1371 }, .prefill, true, null, &tel);
+
+    var draft = [1]u32{0};
+    try std.testing.expectEqual(@as(u32, 1), try exec.draftStep(0, 42, 1, &draft));
+    const drafted = draft[0];
+    try std.testing.expect(drafted > 0);
+
+    // With the vocabulary lowered to the drafted id, the drafter returns exactly `VOCAB`.
+    exec.cfg.vocab_size = drafted;
+    draft[0] = 7;
+    try std.testing.expectError(error.NonFiniteLogits, exec.draftStep(0, 42, 1, &draft));
+    try std.testing.expectEqual(@as(u32, 7), draft[0]);
+    exec.cfg.vocab_size = drafted + 1;
+    try std.testing.expectEqual(@as(u32, 1), try exec.draftStep(0, 42, 1, &draft));
+    try std.testing.expectEqual(drafted, draft[0]);
+    exec.cfg.vocab_size = VOCAB;
+
+    // The Q2 table of the first pass was built at load, so this NaN is only in the exact HINT8 head.
+    exec.weights.lm_head.hint8.w_s.hostSlice(f32).?[drafted] = std.math.nan(f32);
+    const tree = try qwen4.spec_tree.SpecTree.fromLinearChain(42, &.{drafted});
+    var argmax: [2]u32 = @splat(0);
+    try std.testing.expectError(error.NonFiniteLogits, exec.verifySpeculativeTree(0, &tree, &argmax, null, &tel));
+}
+
 test "gpu-parity: M=1 HINT8 MoE decode Stage 1 + Stage 2 sum+shared vs f64 CPU oracle (256 & 2048/512) + fail-closed" {
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);

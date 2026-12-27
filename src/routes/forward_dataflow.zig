@@ -33,6 +33,7 @@ const spec_tree = @import("../shared/spec_tree.zig");
 const spec_decode = @import("../shared/spec_decode.zig");
 const step_kernels = @import("../shared/step_kernels.zig");
 const drafter_mtp = @import("../shared/drafter_mtp.zig");
+const gpu_token_ids = @import("../shared/gpu_token_ids.zig");
 const forward_plan = @import("forward_plan.zig");
 const gpu_step = @import("gpu_step.zig");
 const route_types = @import("types.zig");
@@ -9708,8 +9709,8 @@ pub fn executeForwardStepTreeWithTopKAndCachedPle(
         const n_out: usize = @as(usize, @intCast(meta.lm_rows)) * @as(usize, tk.k_req);
         const gv = tk_out_val.?.hostSlice(f32) orelse return error.InvalidShape;
         const gi = tk_out_idx.?.hostSlice(i32) orelse return error.InvalidShape;
+        try gpu_token_ids.readTopK(gi[0..n_out], cfg.vocab_size, tk.out_ids);
         @memcpy(tk.out_vals[0..n_out], gv[0..n_out]);
-        @memcpy(tk.out_ids[0..n_out], gi[0..n_out]);
     } else if (emit_logits) {
         const n_emitted: usize = @as(usize, @intCast(meta.lm_rows)) * @as(usize, @intCast(vocab));
         const lp = slot_state.logits_f32.hostSlice(f32) orelse return error.InvalidShape;
