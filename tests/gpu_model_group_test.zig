@@ -303,3 +303,231 @@ test "qwen4_model: encodeHint8MoeDecodeS1+S2 M=2,4,8,16 matches M=1 0-ULP on Met
         }
     }
 }
+
+test "qwen4_model: Hint8MoeDecodeS1+S2 function-constant specialization matches runtime 0-ULP with zero request-time compiles" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+
+    var arena = try ctx.createArena(32 * 1024 * 1024);
+    defer arena.deinit();
+
+    const e_dim: u32 = 16;
+    const h_dim: u32 = 256;
+    const i_dim: u32 = 256;
+    const n_dim: u32 = 512;
+    const topk: u32 = 4;
+
+    const w_gu = try arena.allocTensor(&.{ @intCast(e_dim), @intCast(n_dim), @intCast(h_dim) }, .int8);
+    const s_gu = try arena.allocTensor(&.{ @intCast(e_dim), @intCast(h_dim / 256), @intCast(n_dim) }, .float32);
+    const w_dn = try arena.allocTensor(&.{ @intCast(e_dim), @intCast(h_dim), @intCast(i_dim) }, .int8);
+    const s_dn = try arena.allocTensor(&.{ @intCast(e_dim), @intCast(i_dim / 256), @intCast(h_dim) }, .float32);
+
+    var seed: u64 = 0x51a7_7301;
+    const nextRand = struct {
+        fn u(s: *u64) u32 {
+            s.* = s.* *% 6364136223846793005 +% 1442695040888963407;
+            return @truncate(s.* >> 32);
+        }
+        fn bf(s: *u64) u16 {
+            const v: f32 = (@as(f32, @floatFromInt(u(s) & 0xFFFF)) / 32768.0 - 1.0) * 0.4;
+            const b: u32 = @bitCast(v);
+            return @truncate((b + 0x7fff + ((b >> 16) & 1)) >> 16);
+        }
+    };
+    for (w_gu.hostSlice(i8).?) |*v| v.* = @intCast(@as(i32, @intCast(nextRand.u(&seed) & 0xFF)) - 128);
+    for (s_gu.hostSlice(f32).?) |*v| v.* = 0.01 + @as(f32, @floatFromInt(nextRand.u(&seed) & 0xFF)) * 0.0002;
+    for (w_dn.hostSlice(i8).?) |*v| v.* = @intCast(@as(i32, @intCast(nextRand.u(&seed) & 0xFF)) - 128);
+    for (s_dn.hostSlice(f32).?) |*v| v.* = 0.01 + @as(f32, @floatFromInt(nextRand.u(&seed) & 0xFF)) * 0.0002;
+
+    const m: u32 = 4;
+    const x_rot = try arena.allocTensor(&.{ @intCast(m), @intCast(h_dim) }, .bfloat16);
+    const inds = try arena.allocTensor(&.{@intCast(m * topk)}, .uint32);
+    const scores = try arena.allocTensor(&.{@intCast(m * topk)}, .bfloat16);
+    const act_rot = try arena.allocTensor(&.{ @intCast(m * topk), @intCast(i_dim) }, .bfloat16);
+    const sh_down = try arena.allocTensor(&.{ @intCast(m), @intCast(h_dim) }, .bfloat16);
+    const sg_logit = try arena.allocTensor(&.{@intCast(m)}, .bfloat16);
+    const y1_base = try arena.allocTensor(&.{ @intCast(m * topk), @intCast(n_dim) }, .bfloat16);
+    const y2_base = try arena.allocTensor(&.{ @intCast(m), @intCast(h_dim) }, .bfloat16);
+    const y1_fc = try arena.allocTensor(&.{ @intCast(m * topk), @intCast(n_dim) }, .bfloat16);
+    const y2_fc = try arena.allocTensor(&.{ @intCast(m), @intCast(h_dim) }, .bfloat16);
+
+    for (x_rot.hostSlice(u16).?) |*v| v.* = nextRand.bf(&seed);
+    for (inds.hostSlice(u32).?) |*v| v.* = nextRand.u(&seed) % e_dim;
+    for (scores.hostSlice(u16).?) |*v| v.* = nextRand.bf(&seed);
+    for (act_rot.hostSlice(u16).?) |*v| v.* = nextRand.bf(&seed);
+    for (sh_down.hostSlice(u16).?) |*v| v.* = nextRand.bf(&seed);
+    for (sg_logit.hostSlice(u16).?) |*v| v.* = nextRand.bf(&seed);
+
+    // 1. Unprewarmed fail-closed FC dispatch returns PipelineNotPrepared; runtime path runs base PSO.
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        try std.testing.expectError(error.PipelineNotPrepared, dispatch.encodeHint8MoeDecodeS1Fc(ctx.dev, &ctx.pipelines, &enc, .{ .x_rot = x_rot, .w_q = w_gu, .w_s = s_gu, .inds = inds, .y_out = y1_fc }));
+        try std.testing.expectError(error.PipelineNotPrepared, dispatch.encodeHint8MoeDecodeS2WsumSharedFc(ctx.dev, &ctx.pipelines, &enc, .{ .act_rot = act_rot, .w_q = w_dn, .w_s = s_dn, .inds = inds, .scores = scores, .sh_down = sh_down, .sg_logit = sg_logit, .y_out = y2_fc }));
+        _ = try dispatch.encodeHint8MoeDecodeS1(ctx.dev, &ctx.pipelines, &enc, .{ .x_rot = x_rot, .w_q = w_gu, .w_s = s_gu, .inds = inds, .y_out = y1_base });
+        _ = try dispatch.encodeHint8MoeDecodeS2WsumShared(ctx.dev, &ctx.pipelines, &enc, .{ .act_rot = act_rot, .w_q = w_dn, .w_s = s_dn, .inds = inds, .scores = scores, .sh_down = sh_down, .sg_logit = sg_logit, .y_out = y2_base });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    const base_count = ctx.pipelines.count();
+
+    // 2. Load-time prewarm adds exactly 2 specialized FC pipelines (S1 + S2).
+    _ = try dispatch.prewarmHint8MoeDecodeS1Fc(ctx.dev, &ctx.pipelines, e_dim, n_dim, h_dim, topk);
+    _ = try dispatch.prewarmHint8MoeDecodeS2Fc(ctx.dev, &ctx.pipelines, e_dim, h_dim, i_dim, topk);
+    try std.testing.expectEqual(base_count + 2, ctx.pipelines.count());
+
+    // 3. Subsequent fail-closed FC dispatch hits prewarmed pipelines with zero request-time compiles & 0-ULP parity.
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        _ = try dispatch.encodeHint8MoeDecodeS1Fc(ctx.dev, &ctx.pipelines, &enc, .{ .x_rot = x_rot, .w_q = w_gu, .w_s = s_gu, .inds = inds, .y_out = y1_fc });
+        _ = try dispatch.encodeHint8MoeDecodeS2WsumSharedFc(ctx.dev, &ctx.pipelines, &enc, .{ .act_rot = act_rot, .w_q = w_dn, .w_s = s_dn, .inds = inds, .scores = scores, .sh_down = sh_down, .sg_logit = sg_logit, .y_out = y2_fc });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    try std.testing.expectEqual(base_count + 2, ctx.pipelines.count());
+    try std.testing.expectEqualSlices(u16, y1_base.hostSlice(u16).?, y1_fc.hostSlice(u16).?);
+    try std.testing.expectEqualSlices(u16, y2_base.hostSlice(u16).?, y2_fc.hostSlice(u16).?);
+}
+
+test "qwen4_model: Q4G64MoeDecodeS1+S2 function-constant specialization matches runtime 0-ULP and fails closed" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+
+    var arena = try ctx.createArena(32 * 1024 * 1024);
+    defer arena.deinit();
+
+    const e_dim: u32 = 16;
+    const h_dim: u32 = 256;
+    const i_dim: u32 = 128;
+    const topk: u32 = 4;
+
+    const w_gu = try arena.allocTensor(&.{ @intCast(e_dim), @intCast(2 * i_dim), @intCast(h_dim / 8) }, .uint32);
+    const sc_gu = try arena.allocTensor(&.{ @intCast(e_dim), @intCast(2 * i_dim), @intCast(h_dim / 64) }, .bfloat16);
+    const bi_gu = try arena.allocTensor(&.{ @intCast(e_dim), @intCast(2 * i_dim), @intCast(h_dim / 64) }, .bfloat16);
+    const w_dn = try arena.allocTensor(&.{ @intCast(e_dim), @intCast(h_dim), @intCast(i_dim / 8) }, .uint32);
+    const sc_dn = try arena.allocTensor(&.{ @intCast(e_dim), @intCast(h_dim), @intCast(i_dim / 64) }, .bfloat16);
+    const bi_dn = try arena.allocTensor(&.{ @intCast(e_dim), @intCast(h_dim), @intCast(i_dim / 64) }, .bfloat16);
+    const x_in = try arena.allocTensor(&.{ 1, @intCast(h_dim) }, .bfloat16);
+    const inds = try arena.allocTensor(&.{@intCast(topk)}, .uint32);
+    const scores = try arena.allocTensor(&.{@intCast(topk)}, .bfloat16);
+    const sh_down = try arena.allocTensor(&.{ 1, @intCast(h_dim) }, .bfloat16);
+    const sg_logit = try arena.allocTensor(&.{1}, .bfloat16);
+    const act_base = try arena.allocTensor(&.{ @intCast(topk), @intCast(i_dim) }, .bfloat16);
+    const act_fc = try arena.allocTensor(&.{ @intCast(topk), @intCast(i_dim) }, .bfloat16);
+    const y_base = try arena.allocTensor(&.{ 1, @intCast(h_dim) }, .bfloat16);
+    const y_fc = try arena.allocTensor(&.{ 1, @intCast(h_dim) }, .bfloat16);
+
+    var seed: u64 = 0x51a7_7305;
+    const nextRand = struct {
+        fn u(s: *u64) u32 {
+            s.* = s.* *% 6364136223846793005 +% 1442695040888963407;
+            return @truncate(s.* >> 32);
+        }
+        fn bf(s: *u64) u16 {
+            const v: f32 = (@as(f32, @floatFromInt(u(s) & 0xFFFF)) / 32768.0 - 1.0) * 0.35;
+            const b: u32 = @bitCast(v);
+            return @truncate((b + 0x7fff + ((b >> 16) & 1)) >> 16);
+        }
+    };
+    for (w_gu.hostSlice(u32).?) |*v| v.* = nextRand.u(&seed);
+    for (w_dn.hostSlice(u32).?) |*v| v.* = nextRand.u(&seed);
+    for ([_]qs.Tensor{ sc_gu, bi_gu, sc_dn, bi_dn, x_in, scores, sh_down, sg_logit }) |t| {
+        for (t.hostSlice(u16).?) |*v| v.* = nextRand.bf(&seed);
+    }
+    for (inds.hostSlice(u32).?) |*v| v.* = nextRand.u(&seed) % e_dim;
+
+    // 1. Fail-closed before prewarm + runtime reference.
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        try std.testing.expectError(error.PipelineNotPrepared, dispatch.encodeQ4G64MoeDecodeS1SwigluFc(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = x_in,
+            .w_q = w_gu,
+            .scales = sc_gu,
+            .biases = bi_gu,
+            .inds = inds,
+            .act_out = act_fc,
+        }));
+        try std.testing.expectError(error.PipelineNotPrepared, dispatch.encodeQ4G64MoeDecodeS2SumSharedFc(ctx.dev, &ctx.pipelines, &enc, .{
+            .act_in = act_base,
+            .w_q = w_dn,
+            .scales = sc_dn,
+            .biases = bi_dn,
+            .inds = inds,
+            .scores = scores,
+            .sh_down = sh_down,
+            .sg_logit = sg_logit,
+            .y_out = y_fc,
+        }));
+        _ = try dispatch.encodeQ4G64MoeDecodeS1Swiglu(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = x_in,
+            .w_q = w_gu,
+            .scales = sc_gu,
+            .biases = bi_gu,
+            .inds = inds,
+            .act_out = act_base,
+        });
+        enc.memoryBarrierBuffers();
+        _ = try dispatch.encodeQ4G64MoeDecodeS2SumShared(ctx.dev, &ctx.pipelines, &enc, .{
+            .act_in = act_base,
+            .w_q = w_dn,
+            .scales = sc_dn,
+            .biases = bi_dn,
+            .inds = inds,
+            .scores = scores,
+            .sh_down = sh_down,
+            .sg_logit = sg_logit,
+            .y_out = y_base,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    const base_count = ctx.pipelines.count();
+
+    // 2. Load-time prewarm adds exactly 2 specialized FC pipelines (S1 + S2).
+    _ = try dispatch.prewarmQ4G64MoeDecodeS1Fc(ctx.dev, &ctx.pipelines, e_dim, i_dim, h_dim, topk);
+    _ = try dispatch.prewarmQ4G64MoeDecodeS2Fc(ctx.dev, &ctx.pipelines, e_dim, h_dim, i_dim, topk);
+    try std.testing.expectEqual(base_count + 2, ctx.pipelines.count());
+
+    // 3. Fail-closed FC path executes with zero request-time compiles and 0-ULP parity.
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        _ = try dispatch.encodeQ4G64MoeDecodeS1SwigluFc(ctx.dev, &ctx.pipelines, &enc, .{
+            .x_in = x_in,
+            .w_q = w_gu,
+            .scales = sc_gu,
+            .biases = bi_gu,
+            .inds = inds,
+            .act_out = act_fc,
+        });
+        enc.memoryBarrierBuffers();
+        _ = try dispatch.encodeQ4G64MoeDecodeS2SumSharedFc(ctx.dev, &ctx.pipelines, &enc, .{
+            .act_in = act_fc,
+            .w_q = w_dn,
+            .scales = sc_dn,
+            .biases = bi_dn,
+            .inds = inds,
+            .scores = scores,
+            .sh_down = sh_down,
+            .sg_logit = sg_logit,
+            .y_out = y_fc,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    try std.testing.expectEqual(base_count + 2, ctx.pipelines.count());
+    try std.testing.expectEqualSlices(u16, act_base.hostSlice(u16).?, act_fc.hostSlice(u16).?);
+    try std.testing.expectEqualSlices(u16, y_base.hostSlice(u16).?, y_fc.hostSlice(u16).?);
+}
