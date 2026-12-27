@@ -952,6 +952,27 @@ pub fn build(b: *std.Build) void {
     gpu_step.dependOn(&run_dense_sdpa_tree_parity.step);
     b.step("gpu-dense-sdpa-tree-parity", "Run DenseSdpaTreeD256 0-ULP linear/tree GPU parity and repeatability tests (#84)").dependOn(&run_dense_sdpa_tree_parity.step);
 
+    // Issue #146: PleGateSigCore F8 sigmoid parity (65536 BF16), PleDecodeQ4G32Store F12 NaN + vectorized parity,
+    // and DenseSdpaTreeD256Core O4 NaN propagation + vectorized 0-ULP parity.
+    const issue146_model_kernels_test = b.addTest(.{
+        .name = "qwen4-gpu-issue146-model-kernels-parity-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_issue146_model_kernels_parity_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4_model", .module = qwen4_model_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_issue146_model_kernels = b.addRunArtifact(issue146_model_kernels_test);
+    run_issue146_model_kernels.setCwd(b.path("."));
+    gpu_step.dependOn(&run_issue146_model_kernels.step);
+    b.step("gpu-issue146-parity", "Run Issue #146 qwen4_model kernels GPU parity tests").dependOn(&run_issue146_model_kernels.step);
+    b.step("gpu-issue146-compile", "Build gpu-issue146-parity without running it").dependOn(&b.addInstallArtifact(issue146_model_kernels_test, .{}).step);
+
     // Tight-buffer Metal Shader Validation reach test for all 32 `qwen4_model` contracts.
     // Env vars are scoped strictly to this run step so validation does not leak into other GPU steps.
     const reach_validation_test = b.addTest(.{
@@ -1019,6 +1040,7 @@ pub fn build(b: *std.Build) void {
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue1_chunk_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue51_coverage_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(gpu_numerics_apd_router_ple_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(issue146_model_kernels_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(qsa_split_pool_parity_test, .{}).step);
 
     const gdn_prep_parity_test = b.addTest(.{
