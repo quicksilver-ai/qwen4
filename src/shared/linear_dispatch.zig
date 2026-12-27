@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const turbonax_dense_int8 = @import("turbonax_dense_int8");
 const turbonax_quant = @import("turbonax_quant");
@@ -129,7 +130,7 @@ pub fn encodeEmbedTake(
             );
         },
         .bf16 => |emb| {
-            try qs.ops.embedTake(dev, cache, enc, emb, tok_ids, out_2d);
+            try qs_ops.ops.embedTake(dev, cache, enc, emb, tok_ids, out_2d);
         },
     }
 }
@@ -185,10 +186,10 @@ pub fn encodeEmbedTakeTile(
             bcast.ndim = 3;
             bcast.shape = .{ m, @intCast(hc_cnt), h, 0, 0, 0, 0, 0 };
             bcast.strides = .{ @as(i64, h), 0, 1, 0, 0, 0, 0, 0 };
-            try qs.ops.copyStrided(dev, cache, enc, bcast, out_3d);
+            try qs_ops.ops.copyStrided(dev, cache, enc, bcast, out_3d);
         },
         .bf16 => |emb| {
-            try qs.ops.embedTakeTile(dev, cache, enc, emb, tok_ids, out_3d, hc_cnt);
+            try qs_ops.ops.embedTakeTile(dev, cache, enc, emb, tok_ids, out_3d, hc_cnt);
         },
     }
 }
@@ -210,14 +211,14 @@ pub fn encodeLinear(
 
     switch (weight) {
         .bf16 => |w| {
-            const split_floats = if (dev.info.supportsNax()) qs.mlx_nax_gemm.splitKScratchElemsFor(@intCast(m), @intCast(w.shape[0]), @intCast(w.shape[1]), true) else 0;
+            const split_floats = if (dev.info.supportsNax()) qs_ops.mlx_nax_gemm.splitKScratchElemsFor(@intCast(m), @intCast(w.shape[0]), @intCast(w.shape[1]), true) else 0;
             if (split_floats > 0) if (scratch.affine_splitk_scratch) |sk| {
                 // Stock MLX splits K at these row counts, which rounds differently from one pass.
-                try qs.mlx_nax_gemm.bf16GemmMlxNax(dev, cache, enc, x, w, y_out, sk, true, .mlx);
+                try qs_ops.mlx_nax_gemm.bf16GemmMlxNax(dev, cache, enc, x, w, y_out, sk, true, .mlx);
                 enc.memoryBarrierBuffers();
                 return;
             };
-            try qs.ops.bf16GemmNt(dev, cache, enc, x, w, y_out, .mlx);
+            try qs_ops.ops.bf16GemmNt(dev, cache, enc, x, w, y_out, .mlx);
         },
         .affine => |af| {
             const fmt: turbonax_nax_bf16.AffineFormat = .{ .bits = af.bits, .group_size = af.group_size };
@@ -253,7 +254,7 @@ pub fn encodeLinear(
                 const can_mlx_qmm = !scratch.q4_force_row_inv and
                     x.dtype == .bfloat16 and y_out.dtype == .bfloat16 and
                     q4.scales.dtype == .bfloat16 and q4.biases.dtype == .bfloat16 and
-                    qs.mlx_nax_qmm.scratchBytesNeeded(
+                    qs_ops.mlx_nax_qmm.scratchBytesNeeded(
                         dev,
                         m_u32,
                         n_u32,
@@ -266,7 +267,7 @@ pub fn encodeLinear(
                 if (can_mlx_qmm) {
                     // Row-reusing MLX Q4-G64 GEMM (`affine_qmv_nax` for M=4..16, N>=512, K>=1024;
                     // `qmv_wide` for M=2..3) — loads weights ONCE across all M rows instead of M times.
-                    try qs.ops.q4G64Gemm(dev, cache, enc, x, q4.w_q, q4.scales, q4.biases, y_out, .mlx);
+                    try qs_ops.ops.q4G64Gemm(dev, cache, enc, x, q4.w_q, q4.scales, q4.biases, y_out, .mlx);
                 } else {
                     if (!scratch.q4_force_row_inv) {
                         try fallback_guard.guardSlowFallbackRaw(.q4_g64_row_inv_fallback, @max(n_u32, k_u32) >= 2048, null, m_u32, "q4_g64", "q4_row_inv_unaligned");

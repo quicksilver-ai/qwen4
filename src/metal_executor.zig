@@ -13,6 +13,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const turbonax_gdn = @import("turbonax_gdn");
 const turbonax_hc = @import("turbonax_hc");
@@ -1244,12 +1245,12 @@ fn fillTensorZeroU32(
         if (rows == 0 or rows > std.math.maxInt(i32)) return error.InvalidShape;
         var view = try qs.Tensor.initContiguous(t.mtlBuf(), t.byteOffset(), t.hostPtr(), &.{ @intCast(rows), 1024 }, .uint32);
         view.owner = t.owner;
-        try qs.ops.fillU32(dev, pcache, enc, view, 0);
+        try qs_ops.ops.fillU32(dev, pcache, enc, view, 0);
         return;
     }
     var view = try qs.Tensor.initContiguous(t.mtlBuf(), t.byteOffset(), t.hostPtr(), &.{@intCast(count)}, .uint32);
     view.owner = t.owner;
-    try qs.ops.fillU32(dev, pcache, enc, view, 0);
+    try qs_ops.ops.fillU32(dev, pcache, enc, view, 0);
 }
 
 fn linearOutDim(lin: model_weights.LinearTensor) u32 {
@@ -1676,7 +1677,6 @@ pub const MetalExecutor = struct {
         const profile: turbonax_nax_bf16.affine_matmul.DeviceProfile = device_profile_opt orelse .{ .arch_size = 'd', .gpu_cores = 80 };
 
         // 1. Read every environment/runtime setting ONCE so plan and load never split (P22).
-        const q2_enabled = model_weights.q2LmHeadEnabled();
         const mtp_q4_enabled = model_weights.mtpQ4Enabled();
         const mtp_depth = configuredMtpDepthForRoute(active_route);
         const df2_tap_mode = spec_decode.DFlash2TapMode.fromEnv();
@@ -1699,7 +1699,6 @@ pub const MetalExecutor = struct {
             resolved_cfg.norm_convention = try model_weights.resolveNormConvention(&idx, prefix, cfg);
         }
         const load_opts: model_weights.LoadOptions = .{
-            .lm_head_q2_enabled = q2_enabled,
             .mtp_q4_enabled = mtp_q4_enabled,
             .load_ple_table_resident = (ple_mode == .resident),
             .norm_convention_override = resolved_cfg.norm_convention,
@@ -5311,7 +5310,7 @@ pub const MetalExecutor = struct {
                 kraw_list[fi] = kraw_contig;
                 wave1_wrote_kraw = true;
             } else {
-                try qs.ops.kvAppendPairBf16(dev, pcache, enc, ck, cv, sl.kv_k_caches[fi], sl.kv_v_caches[fi], base_pos);
+                try qs_ops.ops.kvAppendPairBf16(dev, pcache, enc, ck, cv, sl.kv_k_caches[fi], sl.kv_v_caches[fi], base_pos);
                 var kraw_v = try qs.Tensor.initContiguous(vc.attn_cand_kraw[fi].mtlBuf(), vc.attn_cand_kraw[fi].byteOffset(), vc.attn_cand_kraw[fi].hostPtr(), &.{ k_i, @intCast(qsa_hd) }, .bfloat16);
                 kraw_v.owner = vc.attn_cand_kraw[fi].owner;
                 kraw_list[fi] = kraw_v;
@@ -5346,7 +5345,7 @@ pub const MetalExecutor = struct {
                     const src_off_b: usize = @as(usize, k_commit) * row_b;
                     var src_sl = try qs.Tensor.initContiguous(pcat.mtlBuf(), pcat.byteOffset() + src_off_b, if (pcat.hostPtr()) |p| p + src_off_b else null, &.{ 1, @intCast(state_len), @intCast(c_tot) }, .bfloat16);
                     src_sl.owner = pcat.owner;
-                    try qs.ops.copyStrided(dev, pcache, enc, src_sl, pcs);
+                    try qs_ops.ops.copyStrided(dev, pcache, enc, src_sl, pcs);
                 } else {
                     var pcat_2d = try qs.Tensor.initContiguous(pcat.mtlBuf(), pcat.byteOffset(), pcat.hostPtr(), &.{ @intCast(state_len + vc.active_len), @intCast(c_tot) }, .bfloat16);
                     pcat_2d.owner = pcat.owner;
@@ -5425,7 +5424,7 @@ pub const MetalExecutor = struct {
                 var tail_src = try qs.Tensor.initContiguous(sl.qsa_k_raw_tails[idx_f].mtlBuf(), sl.qsa_k_raw_tails[idx_f].byteOffset(), sl.qsa_k_raw_tails[idx_f].hostPtr(), &.{ @intCast(t_len), @intCast(qsa_hd) }, .bfloat16);
                 tail_src.owner = sl.qsa_k_raw_tails[idx_f].owner;
                 const cat_buf = try sc_cur.allocTensor(&.{ @intCast(cat_len), @intCast(qsa_hd) }, .bfloat16);
-                try qs.ops.concatAxis2(dev, pcache, enc, tail_src, k_raw_v, cat_buf, 1, t_len, k_commit, qsa_hd);
+                try qs_ops.ops.concatAxis2(dev, pcache, enc, tail_src, k_raw_v, cat_buf, 1, t_len, k_commit, qsa_hd);
                 qsa_cat_list[idx_f] = cat_buf;
             } else {
                 qsa_cat_list[idx_f] = k_raw_v;
@@ -5471,22 +5470,22 @@ pub const MetalExecutor = struct {
                     mean_bf16_list[idx_f] = try sc_cur.allocTensor(&.{ nn, @intCast(qsa_hd) }, .bfloat16);
                     norm_bf16_list[idx_f] = try sc_cur.allocTensor(&.{ nn, @intCast(qsa_hd) }, .bfloat16);
                     rot_bf16_list[idx_f] = try sc_cur.allocTensor(&.{ nn, @intCast(qsa_hd) }, .bfloat16);
-                    try qs.ops.cast(dev, pcache, enc, full_k_3d, in_f32_list[idx_f]);
+                    try qs_ops.ops.cast(dev, pcache, enc, full_k_3d, in_f32_list[idx_f]);
                 }
                 enc.memoryBarrierBuffers();
                 for (0..n_full) |idx_f| {
                     if (qsa_nnew_list[idx_f] == 0) continue;
-                    try qs.ops.reduceAxis(dev, pcache, enc, in_f32_list[idx_f], mean_f32_list[idx_f], 1, .mean, .fast_lossless);
+                    try qs_ops.ops.reduceAxis(dev, pcache, enc, in_f32_list[idx_f], mean_f32_list[idx_f], 1, .mean, .fast_lossless);
                 }
                 enc.memoryBarrierBuffers();
                 for (0..n_full) |idx_f| {
                     if (qsa_nnew_list[idx_f] == 0) continue;
-                    try qs.ops.cast(dev, pcache, enc, mean_f32_list[idx_f], mean_bf16_list[idx_f]);
+                    try qs_ops.ops.cast(dev, pcache, enc, mean_f32_list[idx_f], mean_bf16_list[idx_f]);
                 }
                 enc.memoryBarrierBuffers();
                 for (0..n_full) |idx_f| {
                     if (qsa_nnew_list[idx_f] == 0) continue;
-                    try qs.ops.rmsNorm(dev, pcache, enc, mean_bf16_list[idx_f], full_layers[idx_f].idx_k_norm, norm_bf16_list[idx_f], self.cfg.rms_norm_eps, .fast_lossless);
+                    try qs_ops.ops.rmsNorm(dev, pcache, enc, mean_bf16_list[idx_f], full_layers[idx_f].idx_k_norm, norm_bf16_list[idx_f], self.cfg.rms_norm_eps, .fast_lossless);
                 }
                 enc.memoryBarrierBuffers();
                 for (0..n_full) |idx_f| {
@@ -5497,7 +5496,7 @@ pub const MetalExecutor = struct {
                     n4.owner = norm_bf16_list[idx_f].owner;
                     var r4 = try qs.Tensor.initContiguous(rot_bf16_list[idx_f].mtlBuf(), rot_bf16_list[idx_f].byteOffset(), rot_bf16_list[idx_f].hostPtr(), &.{ 1, 1, nn, @intCast(qsa_hd) }, .bfloat16);
                     r4.owner = rot_bf16_list[idx_f].owner;
-                    try qs.ops.rope(dev, pcache, enc, n4, r4, qsa_rope_dim, false, self.cfg.rope_theta, @floatFromInt(ratio), @intCast(sl.qsa_nb_cached[idx_f]), .mlx);
+                    try qs_ops.ops.rope(dev, pcache, enc, n4, r4, qsa_rope_dim, false, self.cfg.rope_theta, @floatFromInt(ratio), @intCast(sl.qsa_nb_cached[idx_f]), .mlx);
                 }
                 enc.memoryBarrierBuffers();
                 for (0..n_full) |idx_f| {
@@ -5508,7 +5507,7 @@ pub const MetalExecutor = struct {
                     const dst_pool = try sl.qsa_k_pools[idx_f].advanceBytes(pool_off_b);
                     var dst_v = try qs.Tensor.initContiguous(dst_pool.mtlBuf(), dst_pool.byteOffset(), dst_pool.hostPtr(), &.{ nn, @intCast(qsa_hd) }, .bfloat16);
                     dst_v.owner = dst_pool.owner;
-                    try qs.ops.copyStrided(dev, pcache, enc, rot_bf16_list[idx_f], dst_v);
+                    try qs_ops.ops.copyStrided(dev, pcache, enc, rot_bf16_list[idx_f], dst_v);
                 }
             }
         }
@@ -5524,7 +5523,7 @@ pub const MetalExecutor = struct {
                 rem_src.owner = rem_src_raw.owner;
                 var rem_dst = try qs.Tensor.initContiguous(sl.qsa_k_raw_tails[idx_f].mtlBuf(), sl.qsa_k_raw_tails[idx_f].byteOffset(), sl.qsa_k_raw_tails[idx_f].hostPtr(), &.{ @intCast(rem), @intCast(qsa_hd) }, .bfloat16);
                 rem_dst.owner = sl.qsa_k_raw_tails[idx_f].owner;
-                try qs.ops.copyStrided(dev, pcache, enc, rem_src, rem_dst);
+                try qs_ops.ops.copyStrided(dev, pcache, enc, rem_src, rem_dst);
             }
         }
         // 4. Active drafter commit (MTP head OR DFlash2 context KV ring append) in the SAME single CB.
@@ -6198,7 +6197,7 @@ test "metal_executor: real 40-layer Qwen4-35B-A3B-HINT4L arena plan (weights + s
     //    plus ~152 MiB for load-time Q2-G64 LM-head (`lm_head_q2`) when enabled.
     const raw_bytes = idx.totalTensorBytes();
     const planned_w = try model_weights.planWeightsArenaBytes(alloc, &idx, cfg, .hint8);
-    const q2_extra: u64 = if (model_weights.q2LmHeadEnabled()) 152 * 1024 * 1024 else 0;
+    const q2_extra: u64 = 152 * 1024 * 1024;
     try testing.expect(planned_w > raw_bytes + 600 * 1024 * 1024 + q2_extra);
     try testing.expect(planned_w < raw_bytes + 850 * 1024 * 1024 + q2_extra + 16 * 1024 * 1024);
 
