@@ -288,8 +288,7 @@ fn runMoeM1GenericOracleCheck(is_hint8_experts: bool) !void {
 
     // Synthetic dimensions (`E=128, topk=2, h=256, i_moe=256, sh_inter=256`) test branch wiring
     // and numerical parity of `encodeMoeM1`'s generic `.hint8` and `.bf16` fallback paths (not
-    // served 35B production shapes). `e_cnt=128` keeps `encodeMoeRouterDecode` on `nsg=8`
-    // (`tg=256 <= max_tg_threads`).
+    // served 35B production shapes).
     const h: i32 = 256;
     const e_cnt: i32 = 128;
     const topk: i32 = 2;

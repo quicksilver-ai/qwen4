@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const dispatch = @import("qwen4_model").dispatch;
 
 test "qwen4_model: encodeQsaPoolKPrep matches 6-op stock chain 0-ULP on Metal GPU" {
@@ -64,17 +65,17 @@ test "qwen4_model: encodeQsaPoolKPrep matches 6-op stock chain 0-ULP on Metal GP
         // Reference 6-op chain
         var k_3d = try qs.Tensor.initContiguous(k_cat.mtlBuf(), k_cat.byteOffset(), k_cat.hostPtr(), &.{ @intCast(tc.n_blocks), @intCast(ratio), 128 }, .bfloat16);
         k_3d.owner = k_cat.owner;
-        try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, k_3d, in_f32);
+        try qs_ops.ops.cast(ctx.dev, &ctx.pipelines, &enc, k_3d, in_f32);
         enc.memoryBarrierBuffers();
-        try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_f32, mean_f32, 1, .mean, .mlx);
+        try qs_ops.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_f32, mean_f32, 1, .mean, .mlx);
         enc.memoryBarrierBuffers();
-        try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, mean_f32, mean_bf16);
+        try qs_ops.ops.cast(ctx.dev, &ctx.pipelines, &enc, mean_f32, mean_bf16);
         enc.memoryBarrierBuffers();
-        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, mean_bf16, norm_w, norm_bf16, eps, .fast_lossless);
+        try qs_ops.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, mean_bf16, norm_w, norm_bf16, eps, .fast_lossless);
         enc.memoryBarrierBuffers();
         var norm_4d = try qs.Tensor.initContiguous(norm_bf16.mtlBuf(), norm_bf16.byteOffset(), norm_bf16.hostPtr(), &.{ 1, 1, @intCast(tc.n_blocks), 128 }, .bfloat16);
         norm_4d.owner = norm_bf16.owner;
-        try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, norm_4d, rot_bf16, tc.rope_dims, false, theta, @floatFromInt(ratio), @intCast(tc.nb_cached), .mlx);
+        try qs_ops.ops.rope(ctx.dev, &ctx.pipelines, &enc, norm_4d, rot_bf16, tc.rope_dims, false, theta, @floatFromInt(ratio), @intCast(tc.nb_cached), .mlx);
         enc.memoryBarrierBuffers();
         const dst_off_b: usize = @as(usize, tc.nb_cached) * 128 * 2;
         const dst_ref_adv = try k_pool_ref.advanceBytes(dst_off_b);
@@ -82,7 +83,7 @@ test "qwen4_model: encodeQsaPoolKPrep matches 6-op stock chain 0-ULP on Metal GP
         dst_ref.owner = dst_ref_adv.owner;
         var rot_2d = try qs.Tensor.initContiguous(rot_bf16.mtlBuf(), rot_bf16.byteOffset(), rot_bf16.hostPtr(), &.{ @intCast(tc.n_blocks), 128 }, .bfloat16);
         rot_2d.owner = rot_bf16.owner;
-        try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, rot_2d, dst_ref);
+        try qs_ops.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, rot_2d, dst_ref);
 
         // Fused 1-dispatch KGDAG
         _ = try dispatch.encodeQsaPoolKPrep(ctx.dev, &ctx.pipelines, &enc, .{
@@ -153,21 +154,21 @@ test "qwen4_model: encodeQsaPoolKPrep matches 6-op stock chain 0-ULP on Metal GP
 
         var k_3d = try qs.Tensor.initContiguous(k_cat.mtlBuf(), k_cat.byteOffset(), k_cat.hostPtr(), &.{ @intCast(batch_blocks), @intCast(ratio), 128 }, .bfloat16);
         k_3d.owner = k_cat.owner;
-        try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, k_3d, in_f32);
+        try qs_ops.ops.cast(ctx.dev, &ctx.pipelines, &enc, k_3d, in_f32);
         enc.memoryBarrierBuffers();
-        try qs.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_f32, mean_f32, 1, .mean, .mlx);
+        try qs_ops.ops.reduceAxis(ctx.dev, &ctx.pipelines, &enc, in_f32, mean_f32, 1, .mean, .mlx);
         enc.memoryBarrierBuffers();
-        try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, mean_f32, mean_bf16);
+        try qs_ops.ops.cast(ctx.dev, &ctx.pipelines, &enc, mean_f32, mean_bf16);
         enc.memoryBarrierBuffers();
-        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, mean_bf16, norm_w, norm_bf16, eps, .fast_lossless);
+        try qs_ops.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, mean_bf16, norm_w, norm_bf16, eps, .fast_lossless);
         enc.memoryBarrierBuffers();
         var norm_4d = try qs.Tensor.initContiguous(norm_bf16.mtlBuf(), norm_bf16.byteOffset(), norm_bf16.hostPtr(), &.{ 1, 1, @intCast(batch_blocks), 128 }, .bfloat16);
         norm_4d.owner = norm_bf16.owner;
-        try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, norm_4d, rot_bf16, rope_d, false, theta, @floatFromInt(ratio), 0, .mlx);
+        try qs_ops.ops.rope(ctx.dev, &ctx.pipelines, &enc, norm_4d, rot_bf16, rope_d, false, theta, @floatFromInt(ratio), 0, .mlx);
         enc.memoryBarrierBuffers();
         var rot_2d = try qs.Tensor.initContiguous(rot_bf16.mtlBuf(), rot_bf16.byteOffset(), rot_bf16.hostPtr(), &.{ @intCast(batch_blocks), 128 }, .bfloat16);
         rot_2d.owner = rot_bf16.owner;
-        try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, rot_2d, k_pool_ref);
+        try qs_ops.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, rot_2d, k_pool_ref);
 
         _ = try dispatch.encodeQsaPoolKPrep(ctx.dev, &ctx.pipelines, &enc, .{
             .k_cat = k_cat,

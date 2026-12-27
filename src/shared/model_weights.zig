@@ -234,21 +234,6 @@ pub fn mtpQ4Enabled() bool {
     return true;
 }
 
-/// Reads `MLX_SERVE_QWEN4_Q2_LM_HEAD` (default `true`; `"0"`, `"false"`, `"no"`, `"off"` disables it).
-pub fn q2LmHeadEnabled() bool {
-    if (std.c.getenv("MLX_SERVE_QWEN4_Q2_LM_HEAD")) |raw| {
-        const s = std.mem.trim(u8, std.mem.sliceTo(raw, 0), " \t\r\n");
-        if (std.mem.eql(u8, s, "0") or
-            std.ascii.eqlIgnoreCase(s, "false") or
-            std.ascii.eqlIgnoreCase(s, "no") or
-            std.ascii.eqlIgnoreCase(s, "off"))
-        {
-            return false;
-        }
-    }
-    return true;
-}
-
 pub const LmHeadQ2 = struct {
     wq_q2: qs.Tensor,
     ws_q2: qs.Tensor,
@@ -370,7 +355,6 @@ pub const Refusal = mw.Refusal;
 
 /// Options resolved once in `planOpen` and passed identically to plan and load (P21, P22).
 pub const LoadOptions = struct {
-    lm_head_q2_enabled: ?bool = null,
     mtp_q4_enabled: ?bool = null,
     load_ple_table_resident: bool = true,
     norm_convention_override: ?config.NormConvention = null,
@@ -1179,6 +1163,9 @@ pub fn loadLinearTensorWithQuant(
             };
 
             if (!spec.isQ4G64() and !isSupportedNaxBf16Affine(spec)) {
+                sink.setRefusalFmt("{s}: unsupported affine quant format bits={d} group_size={d} shape=[{d},{d}]", .{
+                    base, spec.bits, spec.group_size, w_rec.entry.shape[0], k_dim,
+                });
                 std.debug.print(
                     "qwen4[weight_validate]: tensor={s} validated as affine bits={d} group_size={d} (K={d}) — unsupported affine quant format\n",
                     .{ base, spec.bits, spec.group_size, k_dim },
@@ -3751,10 +3738,7 @@ fn loadModelWeightsWithSink(
     bytes += suppress_mask_gpu.nbytes();
 
     var lm_head_q2_opt: ?LmHeadQ2 = null;
-    const use_q2_lm_head = opts.lm_head_q2_enabled orelse q2LmHeadEnabled();
-    const q2_lm_dims: ?struct { vocab: u32, k: u32 } = if (!use_q2_lm_head)
-        null
-    else if (lm_head == .hint8)
+    const q2_lm_dims: ?struct { vocab: u32, k: u32 } = if (lm_head == .hint8)
         .{ .vocab = @intCast(lm_head.hint8.w_q.shape[0]), .k = @intCast(lm_head.hint8.w_q.shape[1]) }
     else if (active_route == .oq4e and isAffineQ6G64(lm_head))
         .{

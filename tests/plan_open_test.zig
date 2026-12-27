@@ -246,7 +246,7 @@ fn buildDFlash2Index(a: std.mem.Allocator, num_layers: u32, omit_key: ?[]const u
     var cfg: qwen4.drafter_dflash2.DFlash2Config = .{
         .num_hidden_layers = num_layers,
         .conv_kernel_size = 0,
-        .selector_rank = 0,
+        .selector_rank = 256,
     };
     _ = &cfg;
     var idx: ckpt.CheckpointIndex = .{
@@ -281,6 +281,9 @@ fn buildDFlash2Index(a: std.mem.Allocator, num_layers: u32, omit_key: ?[]const u
         try maybePut(&idx, a, omit_key, try std.fmt.allocPrint(a, "layers.{d}.mlp.up_proj.weight", .{li}), &.{ 6144, 2048 });
         try maybePut(&idx, a, omit_key, try std.fmt.allocPrint(a, "layers.{d}.mlp.down_proj.weight", .{li}), &.{ 2048, 6144 });
     }
+    try maybePut(&idx, a, omit_key, "candidate_selector.hidden_projection.weight", &.{ 256, 2048 });
+    try maybePut(&idx, a, omit_key, "candidate_selector.predecessor_codebook.weight", &.{ 512, 256 });
+    try maybePut(&idx, a, omit_key, "candidate_selector.successor_codebook.weight", &.{ 512, 256 });
     return .{ .idx = idx, .cfg = cfg };
 }
 
@@ -333,6 +336,27 @@ test "planOpen P12: DFlash2 wrong geometry (hidden=1024) and missing tensor are 
     // Case 2: missing required tensor
     {
         const built = try buildDFlash2Index(a, 2, "layers.1.mlp.down_proj.weight");
+        try testing.expectError(
+            error.TensorNotFound,
+            qwen4.drafter_dflash2.planWeightsMeta(testing.allocator, &built.idx, built.cfg, .hint8, true, null),
+        );
+    }
+
+    // Case 3: drafter without candidate_selector (`selector_rank = 0`) is refused at plan with a clear message.
+    {
+        var built = try buildDFlash2Index(a, 2, null);
+        built.cfg.selector_rank = 0;
+        var r: mw.Refusal = .{};
+        try testing.expectError(
+            error.UnsupportedDFlash2Geometry,
+            qwen4.drafter_dflash2.planWeightsMeta(testing.allocator, &built.idx, built.cfg, .hint8, true, &r),
+        );
+        try testing.expect(std.mem.indexOf(u8, r.slice(), "candidate_selector") != null);
+    }
+
+    // Case 4: missing candidate_selector codebook tensor is refused at plan.
+    {
+        const built = try buildDFlash2Index(a, 2, "candidate_selector.predecessor_codebook.weight");
         try testing.expectError(
             error.TensorNotFound,
             qwen4.drafter_dflash2.planWeightsMeta(testing.allocator, &built.idx, built.cfg, .hint8, true, null),
@@ -627,7 +651,7 @@ fn writeDFlash2HeaderDir(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, hidd
     const cfg_json = try std.fmt.allocPrint(a,
         \\{{"hidden_size":{d},"vocab_size":512,"num_hidden_layers":{d},"num_attention_heads":16,
         \\"num_key_value_heads":2,"head_dim":128,"intermediate_size":6144,"sliding_window":2048,
-        \\"block_size":8,"mask_token_id":1,"conv_kernel_size":0,"selector_rank":0,
+        \\"block_size":8,"mask_token_id":1,"conv_kernel_size":0,"selector_rank":256,
         \\"dflash_config":{{"target_layer_ids":[0,1,2]}}}}
     , .{ hidden_size, num_layers });
     try dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
@@ -654,6 +678,9 @@ fn writeDFlash2HeaderDir(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, hidd
         try maybeAdd(a, &entries, omit_key, try std.fmt.allocPrint(a, "layers.{d}.mlp.up_proj.weight", .{li}), &.{ 6144, 2048 });
         try maybeAdd(a, &entries, omit_key, try std.fmt.allocPrint(a, "layers.{d}.mlp.down_proj.weight", .{li}), &.{ 2048, 6144 });
     }
+    try maybeAdd(a, &entries, omit_key, "candidate_selector.hidden_projection.weight", &.{ 256, 2048 });
+    try maybeAdd(a, &entries, omit_key, "candidate_selector.predecessor_codebook.weight", &.{ 512, 256 });
+    try maybeAdd(a, &entries, omit_key, "candidate_selector.successor_codebook.weight", &.{ 512, 256 });
     try writeHeaderOnlySafetensors(a, dir, io, "model.safetensors", entries.items);
 }
 
@@ -1145,23 +1172,11 @@ test "planOpen P21/P22: planOpen resolves norm_convention once and snapshots Loa
         try shard.setLength(io, 1 << 32);
     }
 
-    const prev_q2 = std.c.getenv("MLX_SERVE_QWEN4_Q2_LM_HEAD");
-    defer {
-        if (prev_q2) |v| _ = c_env.setenv("MLX_SERVE_QWEN4_Q2_LM_HEAD", v, 1) else _ = c_env.unsetenv("MLX_SERVE_QWEN4_Q2_LM_HEAD");
-    }
-    _ = c_env.setenv("MLX_SERVE_QWEN4_Q2_LM_HEAD", "0", 1);
-
-    var plan0 = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, 0, null, null, true, null, null);
-    defer plan0.deinit();
-    try testing.expect(plan0.resolved_cfg.norm_convention != .unknown);
-    try testing.expectEqual(plan0.resolved_cfg.norm_convention, plan0.load_opts.norm_convention_override);
-    try testing.expect(!plan0.load_opts.lm_head_q2_enabled.?);
-
-    _ = c_env.setenv("MLX_SERVE_QWEN4_Q2_LM_HEAD", "1", 1);
-    var plan1 = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, 0, null, null, true, null, null);
-    defer plan1.deinit();
-    try testing.expect(plan1.load_opts.lm_head_q2_enabled.?);
-    try testing.expect(plan1.weights_arena_bytes >= plan0.weights_arena_bytes);
+    var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, 0, null, null, true, null, null);
+    defer plan.deinit();
+    try testing.expect(plan.resolved_cfg.norm_convention != .unknown);
+    try testing.expectEqual(plan.resolved_cfg.norm_convention, plan.load_opts.norm_convention_override);
+    try testing.expect(plan.weights_arena_bytes > 0);
 }
 
 test "planOpen P27: DFlash2 maxAppendScratchBytes and maxDraftScratchBytes scale with route and rows" {
@@ -2679,38 +2694,28 @@ test "planOpen #144: oQ4e affine Q6-G64 lm_head_q2 bytes accounted in OpenPlan /
     const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
     const cfg = try qwen4.config.parseConfigJson(a, pack.config_json);
 
-    const prev_q2 = std.c.getenv("MLX_SERVE_QWEN4_Q2_LM_HEAD");
-    defer {
-        if (prev_q2) |v| _ = c_env.setenv("MLX_SERVE_QWEN4_Q2_LM_HEAD", v, 1) else _ = c_env.unsetenv("MLX_SERVE_QWEN4_Q2_LM_HEAD");
-    }
-
-    _ = c_env.setenv("MLX_SERVE_QWEN4_Q2_LM_HEAD", "0", 1);
-    var plan0 = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 4096, 512, 1, 0, null, null, true, null, null);
-    defer plan0.deinit();
-    try testing.expect(!plan0.load_opts.lm_head_q2_enabled.?);
-
-    _ = c_env.setenv("MLX_SERVE_QWEN4_Q2_LM_HEAD", "1", 1);
-    var plan1 = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 4096, 512, 1, 0, null, null, true, null, null);
-    defer plan1.deinit();
-    try testing.expect(plan1.load_opts.lm_head_q2_enabled.?);
+    var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 4096, 512, 1, 0, null, null, true, null, null);
+    defer plan.deinit();
 
     // Exact Q2-G64 shadow tensor bytes for `[VOCAB, K]`:
     //   wq_q2 [V, K/4] u8 + ws_q2 [V, K/64] f16 + wb_q2 [V, K/64] f16 + out_v_mask_{gemv,nax}
     const q2_expected_min: u64 = @as(u64, VOCAB) * (K / 4) + 2 * (@as(u64, VOCAB) * (K / 64) * 2);
-    try testing.expect(plan1.weights_arena_bytes >= plan0.weights_arena_bytes + q2_expected_min);
 
-    // Also verify exact 248,320 x 2,048 Q2-G64 shadow accounting matches planServableWeightsDetailed.
+    // Also verify Q2-G64 shadow accounting matches planServableWeightsDetailed.
     var idx = try ckpt.indexCheckpointDir(testing.allocator, model_dir);
     defer idx.deinit();
-    var p0 = try mw.planServableWeightsDetailed(testing.allocator, &idx, cfg, .oq4e, null, M5_ULTRA, .{ .lm_head_q2_enabled = false });
-    defer p0.deinit();
-    var p1 = try mw.planServableWeightsDetailed(testing.allocator, &idx, cfg, .oq4e, null, M5_ULTRA, .{ .lm_head_q2_enabled = true });
-    defer p1.deinit();
-    try testing.expect(p0.weights.lm_head_q2 == null);
-    try testing.expect(p1.weights.lm_head_q2 != null);
-    try testing.expectEqual(VOCAB, p1.weights.lm_head_q2.?.vocab);
-    try testing.expectEqual(K, p1.weights.lm_head_q2.?.k_dim);
-    try testing.expect(p1.planned_bytes >= p0.planned_bytes + q2_expected_min);
+    var p = try mw.planServableWeightsDetailed(testing.allocator, &idx, cfg, .oq4e, null, M5_ULTRA, .{});
+    defer p.deinit();
+    try testing.expect(p.weights.lm_head_q2 != null);
+    const lq2 = p.weights.lm_head_q2.?;
+    try testing.expectEqual(VOCAB, lq2.vocab);
+    try testing.expectEqual(K, lq2.k_dim);
+    const q2_actual: u64 = lq2.wq_q2.nbytes() + lq2.ws_q2.nbytes() + lq2.wb_q2.nbytes() +
+        (if (lq2.out_v_mask_gemv) |t| t.nbytes() else 0) +
+        (if (lq2.out_v_mask_nax) |t| t.nbytes() else 0);
+    try testing.expect(q2_actual >= q2_expected_min);
+    try testing.expect(p.planned_bytes >= q2_actual);
+    try testing.expect(plan.weights_arena_bytes >= p.planned_bytes);
 }
 
 test "planOpen (#139): single-owner MTP scratch covers HINT8/oQ4e prefill observe while keeping MTP-off memory unchanged" {

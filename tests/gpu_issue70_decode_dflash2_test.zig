@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const qwen4 = @import("qwen4");
 const qwen4_model = @import("qwen4_model");
 const turbonax_dflash2 = @import("turbonax_dflash2");
@@ -86,7 +87,7 @@ test "qwen4 #70 GPU: fused Dflash2DynConvRmsNorm matches unfused stage-1 DynConv
             ref_res,
         );
         enc.memoryBarrierBuffers();
-        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, ref_res, norm_w, ref_norm, eps, .mlx);
+        try qs_ops.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, ref_res, norm_w, ref_norm, eps, .mlx);
 
         // Fused single-dispatch KGDAG: Dflash2DynConvRmsNormCore
         _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNorm(ctx.dev, &ctx.pipelines, &enc, .{
