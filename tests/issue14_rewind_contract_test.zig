@@ -724,8 +724,11 @@ test "issue14 P11: pre-GPU refusals across vtable and MetalExecutor validators n
     try testing.expect(qwen4.vtable.slotPositionSnapshotForTest(opened.handle, slot_u32).usable);
 
     var mtp_dbuf: [4]u32 = @splat(0);
+    var mtp_vbuf: [5]u32 = @splat(0);
     var mtp_nd: u32 = 99;
     try testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, qwen4.vtable.commitAndDraftNextMtp(opened.handle, slot_u32, 1, &verified, &path, 41, 2, &mtp_dbuf, &mtp_nd).code);
+    try testing.expect(qwen4.vtable.slotPositionSnapshotForTest(opened.handle, slot_u32).usable);
+    try testing.expectEqual(qwen4.vtable.Verdict.Code.unsupported, qwen4.vtable.commitAndDraftVerifyNextMtp(opened.handle, slot_u32, 1, &verified, &path, 41, 2, &mtp_dbuf, &mtp_vbuf, &mtp_nd).code);
     try testing.expect(qwen4.vtable.slotPositionSnapshotForTest(opened.handle, slot_u32).usable);
 
     // Follow-up `runGreedySpeculativeRound` (0 drafts in config-only) and `rewind_slot(10)` MUST succeed!
