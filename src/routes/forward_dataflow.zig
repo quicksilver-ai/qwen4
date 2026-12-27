@@ -6616,7 +6616,7 @@ pub fn encodeForwardStepIntoEncoder(
                             .schedule = .auto,
                         });
                     } else {
-                        const core: turbonax_nax_int8.generic_dispatch.CoreKind = if (m_u32 <= 16) .narrow_m16_bn64 else .dense_bm64;
+                        const core: turbonax_nax_int8.generic_dispatch.CoreKind = if (m_u32 <= 16 and @mod(g.out_proj.hint8.w_q.shape[0], 64) == 0) .narrow_m16_bn64 else .dense_bm64;
                         _ = try turbonax_nax_int8.generic_dispatch.encodeDense(dev, pcache, enc, core, .{ .x_q = yq, .x_scales = ys }, .{
                             .i8_b256f = .{ .w_q = g.out_proj.hint8.w_q, .w_s = g.out_proj.hint8.w_s },
                         }, .none, br_out);
@@ -6776,7 +6776,7 @@ pub fn encodeForwardStepIntoEncoder(
                         .floor_s = 1e-20,
                     });
                     enc.memoryBarrierBuffers();
-                    const core: turbonax_nax_int8.generic_dispatch.CoreKind = if (m_u32 <= 16) .narrow_m16_bn64 else .dense_bm64;
+                    const core: turbonax_nax_int8.generic_dispatch.CoreKind = if (m_u32 <= 16 and @mod(g.out_proj.hint8.w_q.shape[0], 64) == 0) .narrow_m16_bn64 else .dense_bm64;
                     _ = try turbonax_nax_int8.generic_dispatch.encodeDense(dev, pcache, enc, core, .{ .x_q = yq, .x_scales = ys }, .{
                         .i8_b256f = .{ .w_q = g.out_proj.hint8.w_q, .w_s = g.out_proj.hint8.w_s },
                     }, .none, br_out);

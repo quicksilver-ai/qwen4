@@ -112,7 +112,7 @@ expected_id="@rpath/${lib_basename}"
 # package, and starts without any recipe if the folder is missing.
 [[ -f recipes/metal/default.yaml ]] || { echo "package-qwen4: no recipes in recipes/metal" >&2; exit 1; }
 repo_files=(LICENSE NOTICE THIRD-PARTY-MLX.txt "$manifest_path" recipes/*/*.yaml)
-linked_files=(LICENSE-MIT THIRD-PARTY-ATTN-NOTICE.txt THIRD-PARTY-TURBONAX-NOTICE.txt)
+linked_files=(LICENSE-MIT THIRD-PARTY-TURBONAX-NOTICE.txt)
 archive_files="$(printf '%s\n' "${repo_files[@]}" "${linked_files[@]}" "$lib_rel" | LC_ALL=C sort)"
 if [[ "$list_files" -eq 1 ]]; then
   printf '%s\n' "$archive_files"

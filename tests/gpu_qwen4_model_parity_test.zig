@@ -3931,10 +3931,13 @@ test "qwen4 Stage 2: AOT qwen4_served.metallib covers all served kernels with ze
     try std.testing.expect(aot.enabled);
     try std.testing.expect(aot.unit_count >= 100);
     try std.testing.expect(aot.archives.len >= 1);
+    var total_manifest_entries: usize = 0;
     for (aot.archives) |arch| {
         try std.testing.expect(std.mem.startsWith(u8, arch.metallib, "MTLB"));
         try std.testing.expect(arch.manifest.len > 0);
+        total_manifest_entries += arch.manifest.len;
     }
+    try std.testing.expectEqual(aot.unit_count, total_manifest_entries);
 
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
@@ -3942,6 +3945,7 @@ test "qwen4 Stage 2: AOT qwen4_served.metallib covers all served kernels with ze
 
     try qwen4.metal_executor.registerServedMetallib(ctx.dev);
     const rt_before: u64 = if (@hasDecl(qs.Device, "runtimeCompileCount")) ctx.dev.runtimeCompileCount() else 0;
+    const misses_before: u64 = qs.precompiled_catalog.missCount();
     const w_h8 = try qwen4.served_capture.warmServedPipelines(std.testing.allocator, &ctx, .hint8);
     const w_o4 = try qwen4.served_capture.warmServedPipelines(std.testing.allocator, &ctx, .oq4e);
     try std.testing.expect(w_h8 > 0 and w_o4 > 0);
@@ -4018,9 +4022,10 @@ test "qwen4 Stage 2: AOT qwen4_served.metallib covers all served kernels with ze
             return error.UnexpectedRuntimeJitCompile;
         }
     }
+    try std.testing.expectEqual(misses_before, qs.precompiled_catalog.missCount());
     std.debug.print(
-        "[qwen4 Stage 2 AOT served metallib] PASS units={d} archives={d} warmed_h8={d} warmed_oq4e={d}\n",
-        .{ aot.unit_count, aot.archives.len, w_h8, w_o4 },
+        "[qwen4 Stage 2 AOT served metallib] PASS units={d} archives={d} warmed_h8={d} warmed_oq4e={d} misses={d}\n",
+        .{ aot.unit_count, aot.archives.len, w_h8, w_o4, qs.precompiled_catalog.missCount() - misses_before },
     );
 }
 
