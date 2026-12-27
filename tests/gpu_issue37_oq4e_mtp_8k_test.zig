@@ -623,7 +623,7 @@ test "qwen4 #168 GPU E2E: a sparse slot rewound to 0 drafts and decodes like a s
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const cfg_json = try buildOq4eMtpPack(alloc, io, tmp.dir);
+    const cfg_json = try oq4e_synth_pack.write(alloc, io, tmp.dir);
     defer alloc.free(cfg_json);
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
     defer alloc.free(dir_path);
@@ -638,7 +638,7 @@ test "qwen4 #168 GPU E2E: a sparse slot rewound to 0 drafts and decodes like a s
         .max_concurrent = 3,
         .memory_budget = 16 * 1024 * 1024 * 1024,
         .settings_json = .{},
-        .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":2048}"),
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":2048,\"prompt_reuse\":false}"),
         .host = &host,
     };
     const vt = qwen4.vtable.loadVtableV3();
