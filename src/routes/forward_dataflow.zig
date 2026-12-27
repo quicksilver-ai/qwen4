@@ -9039,7 +9039,7 @@ fn encodeBlockFullAttn(
                         });
                         enc.memoryBarrierBuffers();
 
-                        _ = try turbonax_qsa.encodePrefillNaxI8Paired(dev, pcache, enc, .{
+                        _ = try fc_dispatch.encodeQsaPrefillNaxI8Paired(dev, pcache, enc, .{
                             .q_q = qsa_attn_qq.?,
                             .q_s = qsa_attn_qs.?,
                             .k_q = kq_act,
@@ -9051,7 +9051,7 @@ fn encodeBlockFullAttn(
                             .offset = @intCast(slot_state.kv_pos),
                             .k_len = total_kv_u32,
                             .scale = sdpa_scale,
-                        });
+                        }, require_fc);
                     } else {
                         const dec_plan = try turbonax_qsa.QsaDecodeSplitPlan.init(total_kv_u32, 512, 4);
                         const pacc_act = try viewAs(qsa_pacc, &.{ 16, @intCast(dec_plan.n_splits), 256 }, .float32);
