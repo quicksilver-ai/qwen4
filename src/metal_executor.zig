@@ -775,32 +775,49 @@ pub fn executePendingMtpQ4Jobs(
     weights.pending_mtp_q4_len = 0;
 }
 
-/// Quantizes resident HINT8 `lm_head` once at load time into the pre-allocated Q2-G64
-/// buffers (`weights.lm_head_q2`) on GPU (`hint8_to_q2_g64`, ~152 MiB, ~1 ms).
+/// Quantizes resident HINT8 or affine Q6-G64 `lm_head` once at load time into the pre-allocated
+/// Q2-G64 buffers (`weights.lm_head_q2`) on GPU (~152 MiB for 248K vocab, ~1 ms).
 pub fn executeLmHeadQ2Quant(
     ctx: *qs.Context,
     weights: *const model_weights.LoadedQwen4Weights,
 ) ExecutorError!void {
     const q2 = weights.lm_head_q2 orelse return;
-    if (weights.lm_head != .hint8) return;
-    const h8 = weights.lm_head.hint8;
-    const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_nax_int8.q2_lm_head.hint8_to_q2_bundle);
-    var cb = try ctx.beginCommandBuffer(false);
-    errdefer cb.release();
-    var enc = try cb.beginCompute();
-    errdefer enc.end();
-    try turbonax_nax_int8.q2_lm_head.encodeHint8ToQ2WithPso(
-        &enc,
-        pso,
-        .{ .n_rows = q2.vocab, .k_dim = q2.k_dim },
-        h8.w_q,
-        h8.w_s,
-        q2.wq_q2,
-        q2.ws_q2,
-        q2.wb_q2,
-    );
-    enc.end();
-    _ = try cb.commitAndWait();
+    if (weights.lm_head == .hint8) {
+        const h8 = weights.lm_head.hint8;
+        const pso = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_nax_int8.q2_lm_head.hint8_to_q2_bundle);
+        var cb = try ctx.beginCommandBuffer(false);
+        errdefer cb.release();
+        var enc = try cb.beginCompute();
+        errdefer enc.end();
+        try turbonax_nax_int8.q2_lm_head.encodeHint8ToQ2WithPso(
+            &enc,
+            pso,
+            .{ .n_rows = q2.vocab, .k_dim = q2.k_dim },
+            h8.w_q,
+            h8.w_s,
+            q2.wq_q2,
+            q2.ws_q2,
+            q2.wb_q2,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+    } else if (model_weights.isAffineQ6G64(weights.lm_head)) {
+        const af = weights.lm_head.affine;
+        var cb = try ctx.beginCommandBuffer(false);
+        errdefer cb.release();
+        var enc = try cb.beginCompute();
+        errdefer enc.end();
+        _ = try qwen4_model.dispatch.encodeQ6G64ToQ2G64(ctx.dev, &ctx.pipelines, &enc, .{
+            .w_q = af.w_q,
+            .scales = af.scales,
+            .biases = af.biases,
+            .wq_q2 = q2.wq_q2,
+            .ws_q2 = q2.ws_q2,
+            .wb_q2 = q2.wb_q2,
+        });
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
 }
 
 pub const GreedySpecRoundResult = struct {
@@ -837,6 +854,7 @@ pub const MetalExecutor = struct {
     slot_states: []SlotGpuState,
     last_receipt: ?gpu_step.StepReceipt = null,
     last_runtime_compile_count: u64 = 0,
+    fused_commit_draft_rounds: u64 = 0,
     step_log_count: u32 = 0,
     verify_profile_calls: u32 = 0,
     verify_ready: bool = false,
@@ -3131,18 +3149,31 @@ pub const MetalExecutor = struct {
             var ms_sum: f32 = 0;
             var ms_ok: u32 = 0;
             var cur_tok: u32 = 10;
+            var prev_n_draft: u32 = 0;
             for (0..4) |rep| {
                 const t0 = gpu_step.monotonicNowNs();
-                const rr = self.runGreedySpeculativeRound(slot, cur_tok, @intCast(k), d_buf[0..k], a_buf[0 .. k + 1], ple_ngram, &tel) catch {
-                    self.resetSlotState(slot);
-                    return null;
-                };
-                if (rr.n_draft == 0) {
-                    self.resetSlotState(slot);
-                    return null;
+                if (prev_n_draft == k) {
+                    const tree = spec_tree.SpecTree.fromLinearChain(cur_tok, d_buf[0..k]) catch {
+                        self.resetSlotState(slot);
+                        return null;
+                    };
+                    _ = self.verifySpeculativeTree(slot, &tree, a_buf[0 .. k + 1], ple_ngram, &tel) catch {
+                        self.resetSlotState(slot);
+                        return null;
+                    };
+                } else {
+                    const rr = self.runGreedySpeculativeRound(slot, cur_tok, @intCast(k), d_buf[0..k], a_buf[0 .. k + 1], ple_ngram, &tel) catch {
+                        self.resetSlotState(slot);
+                        return null;
+                    };
+                    if (rr.n_draft == 0) {
+                        self.resetSlotState(slot);
+                        return null;
+                    }
                 }
                 const ctoks = [_]u32{cur_tok};
-                self.commitSpeculativeRound(slot, 0, &ctoks, ple_ngram, &tel) catch {
+                const next_tok_c = a_buf[0];
+                prev_n_draft = self.commitAndDraftNextMtp(slot, 0, &ctoks, null, next_tok_c, @intCast(k), d_buf[0..k], ple_ngram, &tel) catch {
                     self.resetSlotState(slot);
                     return null;
                 };
@@ -3151,7 +3182,7 @@ pub const MetalExecutor = struct {
                     ms_sum += ms;
                     ms_ok += 1;
                 }
-                cur_tok = a_buf[0];
+                cur_tok = next_tok_c;
             }
             if (ms_ok == 0) {
                 self.resetSlotState(slot);
@@ -4210,20 +4241,73 @@ pub const MetalExecutor = struct {
             accepted,
             verified_tokens,
             path,
-            .{
+            .{ .dflash2_tree = .{
                 .root_token = next_root_token,
                 .max_draft = next_max_draft,
                 .stop_tokens = stop_tokens,
-            },
+            } },
             ple_ngram,
             telemetry,
-        )).?;
+        )).dflash2_tree;
     }
 
-    const FusedNextDraftRequest = struct {
-        root_token: u32,
-        max_draft: u32,
-        stop_tokens: []const u32,
+    /// Fused 1-CommandBuffer 4-subsystem atomic commit PLUS Round `N+1` MTP draft chain
+    /// (`encodeMtpDraftChain`), eliminating the Commit->Draft CB boundary & host sync bubble
+    /// on continuing MTP rounds.
+    ///
+    /// Fail-closed: validates commit preconditions BEFORE GPU work; when MTP is unavailable,
+    /// `next_max_draft == 0`, `out_next_draft.len == 0`, or `next_kv_pos` exceeds context /
+    /// dense-sparse / oQ4e verify bounds, performs the atomic commit only and returns `0`.
+    pub fn commitAndDraftNextMtp(
+        self: *MetalExecutor,
+        slot: u32,
+        accepted: u32,
+        verified_tokens: []const u32,
+        accepted_path_opt: ?[]const u32,
+        next_root_token: u32,
+        next_max_draft: u32,
+        out_next_draft: []u32,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        telemetry: *telemetry_mod.CallTelemetry,
+    ) ExecutorError!u32 {
+        try self.validateCommitSpeculative(slot, accepted, verified_tokens, accepted_path_opt);
+        const k_commit: u32 = accepted + 1;
+        var default_path: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
+        for (0..k_commit) |pi| default_path[pi] = @intCast(pi);
+        const path: []const u32 = accepted_path_opt orelse default_path[0..k_commit];
+
+        return (try self.executeCommitFastPath(
+            slot,
+            accepted,
+            verified_tokens,
+            path,
+            .{ .mtp_chain = .{
+                .root_token = next_root_token,
+                .max_draft = next_max_draft,
+                .out_draft_tokens = out_next_draft,
+            } },
+            ple_ngram,
+            telemetry,
+        )).mtp_draft_count;
+    }
+
+    const FusedNextDraftRequest = union(enum) {
+        dflash2_tree: struct {
+            root_token: u32,
+            max_draft: u32,
+            stop_tokens: []const u32,
+        },
+        mtp_chain: struct {
+            root_token: u32,
+            max_draft: u32,
+            out_draft_tokens: []u32,
+        },
+    };
+
+    const FusedCommitResult = union(enum) {
+        none,
+        dflash2_tree: spec_tree.SpecTree,
+        mtp_draft_count: u32,
     };
 
     const StagedNextDraft = struct {
@@ -4238,6 +4322,14 @@ pub const MetalExecutor = struct {
         out_cands_i32: qs.Tensor,
         out_probs_f32: qs.Tensor,
         nonfinite_flag: qs.Tensor,
+    };
+
+    const StagedNextMtpDraft = struct {
+        n_draft: u32,
+        expected_head_pos_base: i32,
+        expected_head_seq_offset: u32,
+        host: drafter_mtp.MtpDraftChainHost,
+        out_draft_tokens: []u32,
     };
 
     const CommitProfileMode = enum { off, summary, phases };
@@ -4284,7 +4376,7 @@ pub const MetalExecutor = struct {
         next_draft_opt: ?FusedNextDraftRequest,
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
-    ) ExecutorError!?spec_tree.SpecTree {
+    ) ExecutorError!FusedCommitResult {
         const sl = &self.slot_states[slot];
         const vc = &sl.verify_capture.?;
         const k_commit: u32 = accepted + 1;
@@ -4384,53 +4476,102 @@ pub const MetalExecutor = struct {
         } else null;
 
         var staged_next_opt: ?StagedNextDraft = null;
-        if (next_draft_opt) |nd| {
-            const dw = &self.dflash2.?;
-            const ds = &self.dflash2_slots[slot];
-            const next_kv_pos: u32 = base_pos + k_commit;
-            const avail_next_draft: u32 = self.context_window -| (next_kv_pos + 1);
-            const max_draft_clamped: u32 = @min(nd.max_draft, @min(spec_decode.MAX_DRAFT_TOKENS, avail_next_draft));
-            const draft_cap: u32 = @min(max_draft_clamped, dw.config.draftCount());
-            if (draft_cap > 0) {
-                const q_len: u32 = draft_cap + 1;
-                const k_sel: u32 = @min(@max(dw.config.selector_top_k, 1), 16);
-                var ds_next = ds.*;
-                ds_next.commitAppendPlan(expected_df2_plan_opt.?);
-                const next_anchor_pos: u32 = ds_next.absLen();
-                const attn_plan = try drafter_dflash2.planDraftAttn(&ds_next, next_anchor_pos, q_len, dw.config.sliding_window);
+        var staged_next_mtp_opt: ?StagedNextMtpDraft = null;
+        if (next_draft_opt) |nd| switch (nd) {
+            .dflash2_tree => |dt| {
+                const dw = &self.dflash2.?;
+                const ds = &self.dflash2_slots[slot];
+                const next_kv_pos: u32 = base_pos + k_commit;
+                const avail_next_draft: u32 = self.context_window -| (next_kv_pos + 1);
+                const max_draft_clamped: u32 = @min(dt.max_draft, @min(spec_decode.MAX_DRAFT_TOKENS, avail_next_draft));
+                const draft_cap: u32 = @min(max_draft_clamped, dw.config.draftCount());
+                if (draft_cap > 0) {
+                    const q_len: u32 = draft_cap + 1;
+                    const k_sel: u32 = @min(@max(dw.config.selector_top_k, 1), 16);
+                    var ds_next = ds.*;
+                    ds_next.commitAppendPlan(expected_df2_plan_opt.?);
+                    const next_anchor_pos: u32 = ds_next.absLen();
+                    const attn_plan = try drafter_dflash2.planDraftAttn(&ds_next, next_anchor_pos, q_len, dw.config.sliding_window);
 
-                const draft_ids_gpu = try scratch.allocTensor(&.{@intCast(q_len)}, .int32);
-                const dids = draft_ids_gpu.hostSlice(i32).?;
-                dids[0] = @intCast(nd.root_token);
-                for (1..q_len) |di| dids[di] = @intCast(dw.config.mask_token_id);
+                    const draft_ids_gpu = try scratch.allocTensor(&.{@intCast(q_len)}, .int32);
+                    const dids = draft_ids_gpu.hostSlice(i32).?;
+                    dids[0] = @intCast(dt.root_token);
+                    for (1..q_len) |di| dids[di] = @intCast(dw.config.mask_token_id);
 
-                const q_pos = try scratch.allocTensor(&.{1}, .int32);
-                q_pos.hostSlice(i32).?[0] = @intCast(next_anchor_pos);
+                    const q_pos = try scratch.allocTensor(&.{1}, .int32);
+                    q_pos.hostSlice(i32).?[0] = @intCast(next_anchor_pos);
 
-                const attn_meta = try scratch.allocTensor(&.{5}, .int32);
-                const ms = attn_meta.hostSlice(i32).?;
-                for (0..5) |mi| ms[mi] = attn_plan.meta[mi];
+                    const attn_meta = try scratch.allocTensor(&.{5}, .int32);
+                    const ms = attn_meta.hostSlice(i32).?;
+                    for (0..5) |mi| ms[mi] = attn_plan.meta[mi];
 
-                const out_cands_i32 = try scratch.allocTensor(&.{@intCast((q_len - 1) * k_sel)}, .int32);
-                const out_probs_f32 = try scratch.allocTensor(&.{@intCast((q_len - 1) * k_sel * k_sel)}, .float32);
-                const nonfinite_flag = try scratch.allocTensor(&.{1}, .uint32);
-                nonfinite_flag.hostSlice(u32).?[0] = 0;
+                    const out_cands_i32 = try scratch.allocTensor(&.{@intCast((q_len - 1) * k_sel)}, .int32);
+                    const out_probs_f32 = try scratch.allocTensor(&.{@intCast((q_len - 1) * k_sel * k_sel)}, .float32);
+                    const nonfinite_flag = try scratch.allocTensor(&.{1}, .uint32);
+                    nonfinite_flag.hostSlice(u32).?[0] = 0;
 
-                staged_next_opt = .{
-                    .q_len = q_len,
-                    .k_sel = k_sel,
-                    .max_draft_clamped = max_draft_clamped,
-                    .ds_next = ds_next,
-                    .attn_plan = attn_plan,
-                    .draft_ids_gpu = draft_ids_gpu,
-                    .q_pos = q_pos,
-                    .attn_meta = attn_meta,
-                    .out_cands_i32 = out_cands_i32,
-                    .out_probs_f32 = out_probs_f32,
-                    .nonfinite_flag = nonfinite_flag,
-                };
-            }
-        }
+                    staged_next_opt = .{
+                        .q_len = q_len,
+                        .k_sel = k_sel,
+                        .max_draft_clamped = max_draft_clamped,
+                        .ds_next = ds_next,
+                        .attn_plan = attn_plan,
+                        .draft_ids_gpu = draft_ids_gpu,
+                        .q_pos = q_pos,
+                        .attn_meta = attn_meta,
+                        .out_cands_i32 = out_cands_i32,
+                        .out_probs_f32 = out_probs_f32,
+                        .nonfinite_flag = nonfinite_flag,
+                    };
+                }
+            },
+            .mtp_chain => |mt| {
+                if (sl.mtp) |*ms| {
+                    if (self.weights.mtp != null and vc.has_verify_h_stream) {
+                        const next_kv_pos: u32 = base_pos + k_commit;
+                        const avail_next_draft: u32 = self.context_window -| (next_kv_pos + 1);
+                        const max_at_pos: u32 = self.maxDraftAt(next_kv_pos);
+                        const cap: u32 = @min(
+                            mt.max_draft,
+                            @min(
+                                spec_decode.MAX_DRAFT_TOKENS,
+                                @min(avail_next_draft, @min(max_at_pos, @as(u32, @intCast(mt.out_draft_tokens.len)))),
+                            ),
+                        );
+                        const next_verify_ok = if (cap > 0)
+                            (if (self.checkVerifyAt(next_kv_pos, 1 + cap)) |_| true else |_| false)
+                        else
+                            false;
+                        if (next_verify_ok) {
+                            var preview_ms = ms.*;
+                            const pred_pos_base: i32 = if (ms.head_seq_offset == 0 and ms.head_pos_base < 0)
+                                @intCast(base_pos)
+                            else
+                                ms.head_pos_base;
+                            const pred_seq_offset: u32 = ms.head_seq_offset + k_commit;
+                            preview_ms.head_pos_base = pred_pos_base;
+                            preview_ms.head_seq_offset = pred_seq_offset;
+
+                            const dh = try drafter_mtp.stageMtpDraftChainHost(
+                                scratch,
+                                self.cfg,
+                                &preview_ms,
+                                mt.root_token,
+                                cap,
+                                1,
+                            );
+                            staged_next_mtp_opt = .{
+                                .n_draft = cap,
+                                .expected_head_pos_base = pred_pos_base,
+                                .expected_head_seq_offset = pred_seq_offset,
+                                .host = dh,
+                                .out_draft_tokens = mt.out_draft_tokens,
+                            };
+                        }
+                    }
+                }
+            },
+        };
 
         // All transient GPU allocations begin strictly AFTER all host-staged inputs & outputs.
         const t_stage_end_ns = gpu_step.monotonicNowNs();
@@ -4863,12 +5004,14 @@ pub const MetalExecutor = struct {
             );
         }
 
-        // 5. Fused Round `N+1` DFlash2 selector draft inside the SAME single CommandBuffer!
-        //    Barrier guarantees updated `ds.k_rings`/`ds.v_rings` are visible and all Wave A..D
-        //    transient scratch reads in `[post_stage_off ..)` have completed before rewinding `sc_cur`.
+        // 5. Fused Round `N+1` draft (DFlash2 selector OR MTP chain) inside the SAME single CommandBuffer!
+        //    Barrier guarantees updated commit outputs (`ds.{k,v}_rings` or `mtp_st.{k,v}_cache`,
+        //    `qsa_k_pool`, `qsa_k_raw_tail`, `last_stream`) are visible and all Wave A..D transient
+        //    scratch reads in `[post_stage_off ..)` have completed before rewinding `sc_cur`.
+        const has_fused_draft = staged_next_opt != null or staged_next_mtp_opt != null;
         if (prof_mode == .phases) {
-            try finishProfilePhase(&step, &self.ctx, &t_phase0_ns, &pt_df2_app, staged_next_opt != null);
-            if (staged_next_opt != null) enc = &step.enc;
+            try finishProfilePhase(&step, &self.ctx, &t_phase0_ns, &pt_df2_app, has_fused_draft);
+            if (has_fused_draft) enc = &step.enc;
         }
         if (staged_next_opt) |sn| {
             if (prof_mode != .phases) {
@@ -4936,6 +5079,43 @@ pub const MetalExecutor = struct {
                     sn.nonfinite_flag,
                 );
             }
+        } else if (staged_next_mtp_opt) |sm| {
+            const mc = mtp_commit_cursor_opt orelse return error.MtpPositionGap;
+            if (mc.head_pos_base != sm.expected_head_pos_base or mc.head_seq_offset != sm.expected_head_seq_offset) {
+                return error.MtpPositionGap;
+            }
+            if (prof_mode != .phases) enc.memoryBarrierBuffers();
+            var draft_sc = drafter_mtp.ScratchCursor.fromArenaAt(scratch, post_stage_off);
+            var mtp_next = sl.mtp.?;
+            mtp_next.applyCursorState(mc);
+            const vocab: i32 = @intCast(self.cfg.vocab_size);
+            var logits_row0 = try qs.Tensor.initContiguous(
+                sl.logits_f32.mtlBuf(),
+                sl.logits_f32.byteOffset(),
+                sl.logits_f32.hostPtr(),
+                &.{ 1, vocab },
+                .float32,
+            );
+            logits_row0.owner = sl.logits_f32.owner;
+            try drafter_mtp.encodeMtpDraftChain(
+                dev,
+                pcache,
+                enc,
+                &draft_sc,
+                sm.host,
+                &self.weights,
+                &self.weights.mtp.?,
+                self.cfg,
+                self.active_route,
+                &mtp_next,
+                logits_row0,
+                sm.n_draft,
+            );
+            sl.mtp.?.recordChainedScratchHighWater(@intCast(draft_sc.high_water));
+            if (draft_sc.high_water > sc_cur.high_water) sc_cur.high_water = draft_sc.high_water;
+            const pos_base: u32 = if (mc.head_pos_base >= 0) @intCast(mc.head_pos_base) else 1;
+            mtp_commit_cursor_opt.?.draft_pos0 = pos_base + mc.head_seq_offset;
+            mtp_commit_cursor_opt.?.draft_k0_valid = true;
         }
         if (sc_cur.high_water > scratch.offset) {
             scratch.offset = sc_cur.high_water;
@@ -4947,7 +5127,7 @@ pub const MetalExecutor = struct {
         const t_before_commit_ns = gpu_step.monotonicNowNs();
         var tm: qs.GpuTiming = .{ .start_s = 0.0, .end_s = 0.0 };
         if (prof_mode == .phases) {
-            if (staged_next_opt != null) {
+            if (has_fused_draft) {
                 try finishProfilePhase(&step, &self.ctx, &t_phase0_ns, &pt_df2_sel, false);
             }
         } else {
@@ -4955,13 +5135,26 @@ pub const MetalExecutor = struct {
         }
         const t_after_commit_ns = gpu_step.monotonicNowNs();
 
-        // Check fused next-draft finiteness BEFORE mutating host slot cursors so `NonFiniteLogits`
-        // never desyncs GPU slot state from `vtable.zig` (which skips `commitStep` on error).
+        // Check fused next-draft finiteness and token-id bounds BEFORE mutating host slot cursors
+        // so `NonFiniteLogits` never desyncs GPU slot state from `vtable.zig` (which skips
+        // `commitStep` on error) and never leaks an out-of-vocabulary token id to callers.
         const draft_nonfinite: bool = blk_nf: {
             if (next_draft_opt == null) break :blk_nf false;
-            const sn = staged_next_opt orelse break :blk_nf false;
-            if (sn.nonfinite_flag.hostSlice(u32).?[0] != 0) break :blk_nf true;
-            gpu_token_ids.check(sn.out_cands_i32.hostSlice(i32).?, self.cfg.vocab_size) catch break :blk_nf true;
+            if (staged_next_opt) |sn| {
+                if (sn.nonfinite_flag.hostSlice(u32).?[0] != 0) break :blk_nf true;
+                gpu_token_ids.check(sn.out_cands_i32.hostSlice(i32).?, self.cfg.vocab_size) catch break :blk_nf true;
+                break :blk_nf false;
+            }
+            if (staged_next_mtp_opt) |sm| {
+                const ids_s = sm.host.draft_ids_gpu.hostSlice(i32) orelse break :blk_nf true;
+                break :blk_nf checkAndReadFusedMtpDraftIds(
+                    sm.host.nonfinite_flag.hostSlice(u32).?[0],
+                    ids_s,
+                    sm.n_draft,
+                    self.cfg.vocab_size,
+                    sm.out_draft_tokens,
+                );
+            }
             break :blk_nf false;
         };
         try finalizeCommitSlotCursors(
@@ -4981,57 +5174,97 @@ pub const MetalExecutor = struct {
             draft_nonfinite,
         );
 
-        if (next_draft_opt) |nd| {
-            if (staged_next_opt) |sn| {
-                const sel_cfg = drafter_dflash2.configuredSelector();
-                var eff_budget = sel_cfg.budget;
-                eff_budget.max_nodes = @min(sel_cfg.budget.max_nodes, @as(u16, @intCast(sn.max_draft_clamped + 1)));
-                eff_budget.min_nodes = @min(sel_cfg.budget.min_nodes, eff_budget.max_nodes);
-                const t_tree0_ns = gpu_step.monotonicNowNs();
-                const next_tree = spec_tree.expandBestFirstTree(
-                    nd.root_token,
-                    sn.out_cands_i32.hostSlice(i32).?,
-                    sn.out_probs_f32.hostSlice(f32).?,
-                    @intCast(sn.q_len - 1),
-                    @intCast(sn.k_sel),
-                    eff_budget,
-                    sel_cfg.calib,
-                    nd.stop_tokens,
-                );
-                const t_tree1_ns = gpu_step.monotonicNowNs();
-                const cpu_tree_ms = gpu_step.elapsedMs(t_tree0_ns, t_tree1_ns);
-                if (prof_mode == .summary) {
-                    const enc_only_ms = gpu_step.elapsedMs(t_stage_end_ns, t_before_commit_ns);
-                    const wall_cb_ms = gpu_step.elapsedMs(t_stage_end_ns, t_after_commit_ns);
-                    const tot_ms = gpu_step.elapsedMs(t_start_ns, t_tree1_ns);
-                    std.debug.print(
-                        "qwen4[commit_prof_1cb]: kv_pos={d} k={d} seq={} qsa_new={} fused=1 cpu_stage={d:.3} encode={d:.3} gpu={d:.3} cb_wall={d:.3} cpu_tree={d:.3} total={d:.3}\n",
-                        .{ base_pos, k_commit, is_seq_prefix, any_qsa_new, cpu_stage_ms, enc_only_ms, tm.elapsedMs(), wall_cb_ms, cpu_tree_ms, tot_ms },
+        if (next_draft_opt) |nd| switch (nd) {
+            .dflash2_tree => |dt| {
+                if (staged_next_opt) |sn| {
+                    const sel_cfg = drafter_dflash2.configuredSelector();
+                    var eff_budget = sel_cfg.budget;
+                    eff_budget.max_nodes = @min(sel_cfg.budget.max_nodes, @as(u16, @intCast(sn.max_draft_clamped + 1)));
+                    eff_budget.min_nodes = @min(sel_cfg.budget.min_nodes, eff_budget.max_nodes);
+                    const t_tree0_ns = gpu_step.monotonicNowNs();
+                    const next_tree = spec_tree.expandBestFirstTree(
+                        dt.root_token,
+                        sn.out_cands_i32.hostSlice(i32).?,
+                        sn.out_probs_f32.hostSlice(f32).?,
+                        @intCast(sn.q_len - 1),
+                        @intCast(sn.k_sel),
+                        eff_budget,
+                        sel_cfg.calib,
+                        dt.stop_tokens,
                     );
-                } else if (prof_mode == .phases) {
-                    const sum_gpu = pt_gdn.gpu_ms + pt_kv_ple.gpu_ms + pt_qsa.gpu_ms + pt_df2_app.gpu_ms + pt_df2_5l.gpu_ms + pt_df2_sel.gpu_ms;
-                    const sum_enc = pt_gdn.enc_ms + pt_kv_ple.enc_ms + pt_qsa.enc_ms + pt_df2_app.enc_ms + pt_df2_5l.enc_ms + pt_df2_sel.enc_ms;
-                    const sum_wall = pt_gdn.wall_ms + pt_kv_ple.wall_ms + pt_qsa.wall_ms + pt_df2_app.wall_ms + pt_df2_5l.wall_ms + pt_df2_sel.wall_ms;
-                    std.debug.print(
-                        "qwen4[commit_prof_phases]: kv_pos={d} k={d} seq={} qsa_new={} cpu_stage={d:.3} gdn_gpu={d:.3} kv_ple_gpu={d:.3} qsa_gpu={d:.3} df2_app_gpu={d:.3} df2_5l_gpu={d:.3} df2_sel_gpu={d:.3} cpu_tree={d:.3} sum_gpu={d:.3} sum_enc={d:.3} sum_wall={d:.3}\n",
-                        .{ base_pos, k_commit, is_seq_prefix, any_qsa_new, cpu_stage_ms, pt_gdn.gpu_ms, pt_kv_ple.gpu_ms, pt_qsa.gpu_ms, pt_df2_app.gpu_ms, pt_df2_5l.gpu_ms, pt_df2_sel.gpu_ms, cpu_tree_ms, sum_gpu, sum_enc, sum_wall },
-                    );
+                    const t_tree1_ns = gpu_step.monotonicNowNs();
+                    const cpu_tree_ms = gpu_step.elapsedMs(t_tree0_ns, t_tree1_ns);
+                    if (prof_mode == .summary) {
+                        const enc_only_ms = gpu_step.elapsedMs(t_stage_end_ns, t_before_commit_ns);
+                        const wall_cb_ms = gpu_step.elapsedMs(t_stage_end_ns, t_after_commit_ns);
+                        const tot_ms = gpu_step.elapsedMs(t_start_ns, t_tree1_ns);
+                        std.debug.print(
+                            "qwen4[commit_prof_1cb]: kv_pos={d} k={d} seq={} qsa_new={} fused=1 cpu_stage={d:.3} encode={d:.3} gpu={d:.3} cb_wall={d:.3} cpu_tree={d:.3} total={d:.3}\n",
+                            .{ base_pos, k_commit, is_seq_prefix, any_qsa_new, cpu_stage_ms, enc_only_ms, tm.elapsedMs(), wall_cb_ms, cpu_tree_ms, tot_ms },
+                        );
+                    } else if (prof_mode == .phases) {
+                        const sum_gpu = pt_gdn.gpu_ms + pt_kv_ple.gpu_ms + pt_qsa.gpu_ms + pt_df2_app.gpu_ms + pt_df2_5l.gpu_ms + pt_df2_sel.gpu_ms;
+                        const sum_enc = pt_gdn.enc_ms + pt_kv_ple.enc_ms + pt_qsa.enc_ms + pt_df2_app.enc_ms + pt_df2_5l.enc_ms + pt_df2_sel.enc_ms;
+                        const sum_wall = pt_gdn.wall_ms + pt_kv_ple.wall_ms + pt_qsa.wall_ms + pt_df2_app.wall_ms + pt_df2_5l.wall_ms + pt_df2_sel.wall_ms;
+                        std.debug.print(
+                            "qwen4[commit_prof_phases]: kv_pos={d} k={d} seq={} qsa_new={} cpu_stage={d:.3} gdn_gpu={d:.3} kv_ple_gpu={d:.3} qsa_gpu={d:.3} df2_app_gpu={d:.3} df2_5l_gpu={d:.3} df2_sel_gpu={d:.3} cpu_tree={d:.3} sum_gpu={d:.3} sum_enc={d:.3} sum_wall={d:.3}\n",
+                            .{ base_pos, k_commit, is_seq_prefix, any_qsa_new, cpu_stage_ms, pt_gdn.gpu_ms, pt_kv_ple.gpu_ms, pt_qsa.gpu_ms, pt_df2_app.gpu_ms, pt_df2_5l.gpu_ms, pt_df2_sel.gpu_ms, cpu_tree_ms, sum_gpu, sum_enc, sum_wall },
+                        );
+                    }
+                    self.fused_commit_draft_rounds += 1;
+                    const rcpt: gpu_step.StepReceipt = .{
+                        .active_route = self.active_route,
+                        .command_buffers = step.total_cbs,
+                        .host_sync_drains = 0,
+                        .gpu_elapsed_ms = tm.elapsedMs(),
+                        .encode_elapsed_ms = gpu_step.elapsedMs(t_start_ns, t_before_commit_ns),
+                        .wall_elapsed_ms = gpu_step.elapsedMs(t_start_ns, t_after_commit_ns),
+                        .total_kernel_calls = telemetry.total(),
+                    };
+                    self.last_receipt = rcpt;
+                    self.logStepTiming("commit_draft", k_commit, base_pos, false, rcpt, rt0);
+                    return .{ .dflash2_tree = next_tree };
                 }
-                const rcpt: gpu_step.StepReceipt = .{
-                    .active_route = self.active_route,
-                    .command_buffers = step.total_cbs,
-                    .host_sync_drains = 0,
-                    .gpu_elapsed_ms = tm.elapsedMs(),
-                    .encode_elapsed_ms = gpu_step.elapsedMs(t_start_ns, t_before_commit_ns),
-                    .wall_elapsed_ms = gpu_step.elapsedMs(t_start_ns, t_after_commit_ns),
-                    .total_kernel_calls = telemetry.total(),
-                };
-                self.last_receipt = rcpt;
-                self.logStepTiming("commit_draft", k_commit, base_pos, false, rcpt, rt0);
-                return next_tree;
-            }
-            return spec_tree.SpecTree.fromLinearChain(nd.root_token, &.{}) catch unreachable;
-        }
+                return .{ .dflash2_tree = spec_tree.SpecTree.fromLinearChain(dt.root_token, &.{}) catch unreachable };
+            },
+            .mtp_chain => {
+                if (staged_next_mtp_opt) |sm| {
+                    // `sm.out_draft_tokens[0..sm.n_draft]` was validated and copied via
+                    // `gpu_token_ids.read` in `checkAndReadFusedMtpDraftIds` before
+                    // `finalizeCommitSlotCursors`.
+                    if (prof_mode == .summary) {
+                        const enc_only_ms = gpu_step.elapsedMs(t_stage_end_ns, t_before_commit_ns);
+                        const wall_cb_ms = gpu_step.elapsedMs(t_stage_end_ns, t_after_commit_ns);
+                        std.debug.print(
+                            "qwen4[commit_prof_1cb]: kv_pos={d} k={d} seq={} qsa_new={} fused=1 cpu_stage={d:.3} encode={d:.3} gpu={d:.3} cb_wall={d:.3} cpu_tree=0.000 total={d:.3}\n",
+                            .{ base_pos, k_commit, is_seq_prefix, any_qsa_new, cpu_stage_ms, enc_only_ms, tm.elapsedMs(), wall_cb_ms, gpu_step.elapsedMs(t_start_ns, t_after_commit_ns) },
+                        );
+                    } else if (prof_mode == .phases) {
+                        const sum_gpu = pt_gdn.gpu_ms + pt_kv_ple.gpu_ms + pt_qsa.gpu_ms + pt_df2_app.gpu_ms + pt_df2_sel.gpu_ms;
+                        const sum_enc = pt_gdn.enc_ms + pt_kv_ple.enc_ms + pt_qsa.enc_ms + pt_df2_app.enc_ms + pt_df2_sel.enc_ms;
+                        const sum_wall = pt_gdn.wall_ms + pt_kv_ple.wall_ms + pt_qsa.wall_ms + pt_df2_app.wall_ms + pt_df2_sel.wall_ms;
+                        std.debug.print(
+                            "qwen4[commit_prof_phases]: kv_pos={d} k={d} seq={} qsa_new={} cpu_stage={d:.3} gdn_gpu={d:.3} kv_ple_gpu={d:.3} qsa_gpu={d:.3} df2_app_gpu={d:.3} df2_5l_gpu=0.000 df2_sel_gpu={d:.3} cpu_tree=0.000 sum_gpu={d:.3} sum_enc={d:.3} sum_wall={d:.3}\n",
+                            .{ base_pos, k_commit, is_seq_prefix, any_qsa_new, cpu_stage_ms, pt_gdn.gpu_ms, pt_kv_ple.gpu_ms, pt_qsa.gpu_ms, pt_df2_app.gpu_ms, pt_df2_sel.gpu_ms, sum_gpu, sum_enc, sum_wall },
+                        );
+                    }
+                    self.fused_commit_draft_rounds += 1;
+                    const rcpt: gpu_step.StepReceipt = .{
+                        .active_route = self.active_route,
+                        .command_buffers = step.total_cbs,
+                        .host_sync_drains = 0,
+                        .gpu_elapsed_ms = tm.elapsedMs(),
+                        .encode_elapsed_ms = gpu_step.elapsedMs(t_start_ns, t_before_commit_ns),
+                        .wall_elapsed_ms = gpu_step.elapsedMs(t_start_ns, t_after_commit_ns),
+                        .total_kernel_calls = telemetry.total(),
+                    };
+                    self.last_receipt = rcpt;
+                    self.logStepTiming("commit_mtp", k_commit, base_pos, false, rcpt, rt0);
+                    return .{ .mtp_draft_count = sm.n_draft };
+                }
+                return .{ .mtp_draft_count = 0 };
+            },
+        };
         if (prof_mode == .summary) {
             const enc_only_ms = gpu_step.elapsedMs(t_stage_end_ns, t_before_commit_ns);
             const wall_cb_ms = gpu_step.elapsedMs(t_stage_end_ns, t_after_commit_ns);
@@ -5048,7 +5281,26 @@ pub const MetalExecutor = struct {
                 .{ base_pos, k_commit, is_seq_prefix, any_qsa_new, cpu_stage_ms, pt_gdn.gpu_ms, pt_kv_ple.gpu_ms, pt_qsa.gpu_ms, pt_df2_app.gpu_ms, sum_gpu, sum_enc, sum_wall },
             );
         }
-        return null;
+        return .none;
+    }
+
+    /// Validates fused next-MTP draft finiteness and copies checked draft token IDs into
+    /// `out_draft_tokens` via `gpu_token_ids.read` BEFORE `finalizeCommitSlotCursors`.
+    /// Returns `true` (`draft_nonfinite`) when `nonfinite_flag != 0` or any drafted ID is outside
+    /// `0..vocab_size` (including `id == vocab_size` from Q2 shortlist rerank or `id < 0`),
+    /// leaving `out_draft_tokens` untouched.
+    pub fn checkAndReadFusedMtpDraftIds(
+        nonfinite_flag: u32,
+        draft_ids_gpu: []const i32,
+        n_draft: u32,
+        vocab_size: u32,
+        out_draft_tokens: []u32,
+    ) bool {
+        if (nonfinite_flag != 0) return true;
+        const n: usize = @intCast(n_draft);
+        if (draft_ids_gpu.len < 1 + n or out_draft_tokens.len < n) return true;
+        gpu_token_ids.read(draft_ids_gpu[1..][0..n], vocab_size, out_draft_tokens) catch return true;
+        return false;
     }
 
     /// Finalizes host-side slot cursors after a commit CB completes. When `draft_nonfinite` is
@@ -5769,6 +6021,100 @@ test "metal_executor: finalizeCommitSlotCursors keeps GPU slot state unchanged o
     try testing.expectEqual(@as(u32, 1), qsa_tl[0]);
     try testing.expect(sl.ple_conv_valid);
     try testing.expectEqual(@as(u32, 7), df2_slot.ctx_len);
+    try testing.expectEqual(@as(u32, 0), vc.active_len);
+}
+
+test "metal_executor: checkAndReadFusedMtpDraftIds rejects VOCAB sentinel and negative ids before finalizeCommitSlotCursors (#133/#144)" {
+    const testing = std.testing;
+    const VOCAB: u32 = 1024;
+    var logits_storage: [4]f32 = @splat(0.0);
+    const logits_t = try qs.Tensor.initContiguous(null, 0, @ptrCast(&logits_storage), &.{ 1, 4 }, .float32);
+    var qsa_nb = [_]u32{10};
+    var qsa_tl = [_]u32{2};
+    var vc: spec_decode.VerifyCaptureState = .{
+        .active_kv_pos = 42,
+        .active_len = 4,
+    };
+    var gdn_states = [_]quickweights.GdnStateDvDk{.{ .raw = logits_t }};
+    var sl: forward_dataflow.SlotDataflowState = .{
+        .gdn_states = &gdn_states,
+        .gdn_conv_states = &.{},
+        .gdn_buf_idx = @splat(0),
+        .kv_k_caches = &.{},
+        .kv_v_caches = &.{},
+        .qsa_k_pools = &.{},
+        .qsa_k_raw_tails = &.{},
+        .qsa_k_tail_lens = &qsa_tl,
+        .qsa_nb_cached = &qsa_nb,
+        .ple_conv_state = null,
+        .ple_conv_valid = false,
+        .ple_prev_toks = @splat(0),
+        .ple_prev_valid = false,
+        .kv_pos = 42,
+        .dirty = false,
+        .logits_f32 = logits_t,
+        .mtp = .{
+            .k_cache = logits_t,
+            .v_cache = logits_t,
+            .qsa_k_pool = logits_t,
+            .qsa_k_raw_tail = logits_t,
+            .last_stream = logits_t,
+            .draft_k = logits_t,
+            .draft_v = logits_t,
+            .draft_kraw = logits_t,
+            .draft_stream = logits_t,
+            .head_seq_offset = 42,
+            .last_pos = 41,
+            .has_last_stream = true,
+        },
+    };
+    const mtp_next: spec_decode.MtpCursorState = .{ .head_seq_offset = 45, .last_pos = 44, .has_last_stream = true };
+    const pending_nb = [_]u32{11};
+    const pending_tl = [_]u32{1};
+
+    // Q2 shortlist rerank invalid sentinel (`id == VOCAB`), negative id (`-1`), and `nonfinite_flag != 0`
+    // must all fold into `draft_nonfinite == true`, leave `out_draft` untouched, and abort before cursors move.
+    const bad_cases = [_]struct { nf: u32, ids: [3]i32 }{
+        .{ .nf = 0, .ids = .{ 7, 13, @intCast(VOCAB) } },
+        .{ .nf = 0, .ids = .{ 7, -1, 13 } },
+        .{ .nf = 1, .ids = .{ 7, 13, 29 } },
+    };
+    for (bad_cases) |bc| {
+        vc.active_len = 4;
+        sl.dirty = false;
+        var out_draft = [_]u32{ 0xCAFE, 0xBEEF };
+        const draft_nf = MetalExecutor.checkAndReadFusedMtpDraftIds(bc.nf, &bc.ids, 2, VOCAB, &out_draft);
+        try testing.expect(draft_nf);
+        try testing.expectEqualSlices(u32, &.{ 0xCAFE, 0xBEEF }, &out_draft);
+        try testing.expectError(
+            error.NonFiniteLogits,
+            MetalExecutor.finalizeCommitSlotCursors(&sl, &vc, mtp_next, null, null, 42, 3, 1, &pending_nb, &pending_tl, true, null, &.{ 1, 2, 3 }, draft_nf),
+        );
+        try testing.expectEqual(@as(u32, 42), sl.kv_pos);
+        try testing.expectEqual(@as(u32, 42), sl.mtp.?.head_seq_offset);
+        try testing.expectEqual(@as(u1, 0), sl.gdnBufIdx(0));
+        try testing.expectEqual(@as(u32, 10), qsa_nb[0]);
+        try testing.expectEqual(@as(u32, 2), qsa_tl[0]);
+        try testing.expect(!sl.ple_conv_valid);
+        try testing.expectEqual(@as(u32, 0), vc.active_len);
+        try testing.expect(sl.dirty);
+    }
+
+    // Valid in-range draft IDs with `nonfinite_flag == 0`: copies into `out_draft` and advances cursors.
+    vc.active_len = 4;
+    sl.dirty = false;
+    var out_ok = [_]u32{ 0, 0 };
+    const ok_ids = [_]i32{ 7, 0, @intCast(VOCAB - 1) };
+    const ok_nf = MetalExecutor.checkAndReadFusedMtpDraftIds(0, &ok_ids, 2, VOCAB, &out_ok);
+    try testing.expect(!ok_nf);
+    try testing.expectEqualSlices(u32, &.{ 0, VOCAB - 1 }, &out_ok);
+    try MetalExecutor.finalizeCommitSlotCursors(&sl, &vc, mtp_next, null, null, 42, 3, 1, &pending_nb, &pending_tl, true, null, &.{ 1, 2, 3 }, ok_nf);
+    try testing.expectEqual(@as(u32, 45), sl.kv_pos);
+    try testing.expectEqual(@as(u32, 45), sl.mtp.?.head_seq_offset);
+    try testing.expectEqual(@as(u1, 1), sl.gdnBufIdx(0));
+    try testing.expectEqual(@as(u32, 11), qsa_nb[0]);
+    try testing.expectEqual(@as(u32, 1), qsa_tl[0]);
+    try testing.expect(sl.ple_conv_valid);
     try testing.expectEqual(@as(u32, 0), vc.active_len);
 }
 

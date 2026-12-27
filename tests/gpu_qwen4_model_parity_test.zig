@@ -4930,13 +4930,63 @@ test "qwen4 live GPU MTP + quickdraft E2E: read-only verify invariance, 0/1/2/3-
         defer alloc.free(mtp_k_before);
         const mtp_v_before = try snapBytes(alloc, sl0.mtp.?.v_cache);
         defer alloc.free(mtp_v_before);
+        const mtp_qpool_before = try snapBytes(alloc, sl0.mtp.?.qsa_k_pool);
+        defer alloc.free(mtp_qpool_before);
+        const mtp_qtail_before = try snapBytes(alloc, sl0.mtp.?.qsa_k_raw_tail);
+        defer alloc.free(mtp_qtail_before);
         const mtp_ls_before = try snapBytes(alloc, sl0.mtp.?.last_stream);
         defer alloc.free(mtp_ls_before);
         const kv_pos_before = sl0.kv_pos;
         const gdn_idx_before = sl0.gdn_buf_idx;
         const mtp_off_before = sl0.mtp.?.head_seq_offset;
+        const mtp_base_before = sl0.mtp.?.head_pos_base;
+        const mtp_nb_before = sl0.mtp.?.qsa_nb_cached;
+        const mtp_tail_before = sl0.mtp.?.qsa_tail_len;
+        const mtp_lpos_before = sl0.mtp.?.last_pos;
+
+        const MtpKvHelper = struct {
+            const bf16_qnan: u16 = 0x7FC0;
+
+            fn expectHeadRowsEqual(t: qs.Tensor, snap_bytes: []const u8, row_start: usize, row_end: usize) !void {
+                try std.testing.expectEqual(@as(@TypeOf(t.ndim), 4), t.ndim);
+                try std.testing.expectEqual(@as(i32, 1), t.shape[0]);
+                try std.testing.expectEqual(qs.DType.bfloat16, t.dtype);
+                const hkv: usize = @intCast(t.shape[1]);
+                const kv_cap: usize = @intCast(t.shape[2]);
+                const row_bytes: usize = @as(usize, @intCast(t.shape[3])) * 2;
+                try std.testing.expect(row_start <= row_end and row_end <= kv_cap);
+                const cur = t.hostPtr().?[0..t.nbytes()];
+                try std.testing.expectEqual(hkv * kv_cap * row_bytes, cur.len);
+                try std.testing.expectEqual(cur.len, snap_bytes.len);
+                for (0..hkv) |h| {
+                    const base = (h * kv_cap + row_start) * row_bytes;
+                    const len = (row_end - row_start) * row_bytes;
+                    try std.testing.expectEqualSlices(u8, snap_bytes[base .. base + len], cur[base .. base + len]);
+                }
+            }
+
+            fn poisonHeadRows(t: qs.Tensor, row_start: usize, row_end: usize) !void {
+                try std.testing.expectEqual(@as(@TypeOf(t.ndim), 4), t.ndim);
+                try std.testing.expectEqual(@as(i32, 1), t.shape[0]);
+                try std.testing.expectEqual(qs.DType.bfloat16, t.dtype);
+                const hkv: usize = @intCast(t.shape[1]);
+                const kv_cap: usize = @intCast(t.shape[2]);
+                const hd: usize = @intCast(t.shape[3]);
+                try std.testing.expect(row_start <= row_end and row_end <= kv_cap);
+                const dst = t.hostSlice(u16).?;
+                for (0..hkv) |h| {
+                    const base = (h * kv_cap + row_start) * hd;
+                    @memset(dst[base .. base + (row_end - row_start) * hd], bf16_qnan);
+                }
+            }
+        };
 
         // Call READ-ONLY draftStep(depth=3) + verifyLinearChain(4 rows) and assert 0 live bytes mutated!
+        // Note: zero-copy dense MTP drafting (`encodeMtpDraftChain`, `!use_sparse`) legitimately writes
+        // uncommitted scratch rows into the dead suffix `[live_len, live_len + depth)` of
+        // `mtp.{k,v}_cache` (`[1, hkv, kv_cap, head_dim] bf16`) without advancing `head_seq_offset`.
+        // Live rows `[0, live_len)` and untouched tail rows `[live_len + depth, kv_cap)` across EVERY
+        // KV head MUST have 0 bytes changed.
         var d_probe: [3]u32 = @splat(0);
         const nd_probe = try exec.draftStep(0, ref_toks[0], 3, &d_probe);
         try std.testing.expectEqual(@as(u32, 3), nd_probe);
@@ -4945,6 +4995,10 @@ test "qwen4 live GPU MTP + quickdraft E2E: read-only verify invariance, 0/1/2/3-
         try std.testing.expectEqual(kv_pos_before, sl0.kv_pos);
         try std.testing.expectEqual(gdn_idx_before, sl0.gdn_buf_idx);
         try std.testing.expectEqual(mtp_off_before, sl0.mtp.?.head_seq_offset);
+        try std.testing.expectEqual(mtp_base_before, sl0.mtp.?.head_pos_base);
+        try std.testing.expectEqual(mtp_nb_before, sl0.mtp.?.qsa_nb_cached);
+        try std.testing.expectEqual(mtp_tail_before, sl0.mtp.?.qsa_tail_len);
+        try std.testing.expectEqual(mtp_lpos_before, sl0.mtp.?.last_pos);
         const live_gdn_st_after = if (sl0.gdnBufIdx(0) == 1) sl0.gdn_states_alt.?[0].raw else sl0.gdn_states[0].raw;
         const live_gdn_cv_after = if (sl0.gdnBufIdx(0) == 1) sl0.gdn_conv_states_alt.?[0] else sl0.gdn_conv_states[0];
         try std.testing.expectEqualSlices(u8, gdn_st_before, live_gdn_st_after.hostPtr().?[0..live_gdn_st_after.nbytes()]);
@@ -4953,11 +5007,53 @@ test "qwen4 live GPU MTP + quickdraft E2E: read-only verify invariance, 0/1/2/3-
         try std.testing.expectEqualSlices(u8, kvv_before, sl0.kv_v_caches[0].hostPtr().?[0..sl0.kv_v_caches[0].nbytes()]);
         try std.testing.expectEqualSlices(u8, qpool_before, sl0.qsa_k_pools[0].hostPtr().?[0..sl0.qsa_k_pools[0].nbytes()]);
         try std.testing.expectEqualSlices(u8, qtail_before, sl0.qsa_k_raw_tails[0].hostPtr().?[0..sl0.qsa_k_raw_tails[0].nbytes()]);
-        try std.testing.expectEqualSlices(u8, mtp_k_before, sl0.mtp.?.k_cache.hostPtr().?[0..sl0.mtp.?.k_cache.nbytes()]);
-        try std.testing.expectEqualSlices(u8, mtp_v_before, sl0.mtp.?.v_cache.hostPtr().?[0..sl0.mtp.?.v_cache.nbytes()]);
+
+        const mtp_live_len: usize = mtp_off_before;
+        const mtp_kv_cap: usize = @intCast(sl0.mtp.?.k_cache.shape[2]);
+        try std.testing.expect(mtp_live_len > 0 and mtp_live_len + nd_probe <= mtp_kv_cap);
+        try MtpKvHelper.expectHeadRowsEqual(sl0.mtp.?.k_cache, mtp_k_before, 0, mtp_live_len);
+        try MtpKvHelper.expectHeadRowsEqual(sl0.mtp.?.v_cache, mtp_v_before, 0, mtp_live_len);
+        try MtpKvHelper.expectHeadRowsEqual(sl0.mtp.?.k_cache, mtp_k_before, mtp_live_len + nd_probe, mtp_kv_cap);
+        try MtpKvHelper.expectHeadRowsEqual(sl0.mtp.?.v_cache, mtp_v_before, mtp_live_len + nd_probe, mtp_kv_cap);
+        try std.testing.expectEqualSlices(u8, mtp_qpool_before, sl0.mtp.?.qsa_k_pool.hostPtr().?[0..sl0.mtp.?.qsa_k_pool.nbytes()]);
+        try std.testing.expectEqualSlices(u8, mtp_qtail_before, sl0.mtp.?.qsa_k_raw_tail.hostPtr().?[0..sl0.mtp.?.qsa_k_raw_tail.nbytes()]);
         try std.testing.expectEqualSlices(u8, mtp_ls_before, sl0.mtp.?.last_stream.hostPtr().?[0..sl0.mtp.?.last_stream.nbytes()]);
+        {
+            const hkv: usize = @intCast(sl0.mtp.?.k_cache.shape[1]);
+            const hd: usize = @intCast(sl0.mtp.?.k_cache.shape[3]);
+            const dk_cap: usize = @intCast(sl0.mtp.?.draft_k.shape[2]);
+            for (0..hkv) |h| {
+                const suf_off = (h * mtp_kv_cap + mtp_live_len) * hd;
+                const dk_off = h * dk_cap * hd;
+                try std.testing.expectEqualSlices(
+                    u16,
+                    sl0.mtp.?.k_cache.hostSlice(u16).?[suf_off .. suf_off + hd],
+                    sl0.mtp.?.draft_k.hostSlice(u16).?[dk_off .. dk_off + hd],
+                );
+                try std.testing.expectEqualSlices(
+                    u16,
+                    sl0.mtp.?.v_cache.hostSlice(u16).?[suf_off .. suf_off + hd],
+                    sl0.mtp.?.draft_v.hostSlice(u16).?[dk_off .. dk_off + hd],
+                );
+            }
+        }
+
+        // Dead-suffix invisibility check (1): poison `[live_len, kv_cap)` of `mtp.{k,v}_cache` with
+        // BF16 quiet NaN `0x7FC0` after the rejected draft, re-run `draftStep(depth=3)`, and assert
+        // bit-exact `d_probe2 == d_probe`, finite output, unchanged `head_seq_offset`, and 0B live mutation.
+        try MtpKvHelper.poisonHeadRows(sl0.mtp.?.k_cache, mtp_live_len, mtp_kv_cap);
+        try MtpKvHelper.poisonHeadRows(sl0.mtp.?.v_cache, mtp_live_len, mtp_kv_cap);
+        var d_probe2: [3]u32 = @splat(0);
+        const nd_probe2 = try exec.draftStep(0, ref_toks[0], 3, &d_probe2);
+        try std.testing.expectEqual(@as(u32, 3), nd_probe2);
+        try std.testing.expectEqualSlices(u32, &d_probe, &d_probe2);
+        try std.testing.expectEqual(mtp_off_before, sl0.mtp.?.head_seq_offset);
+        try MtpKvHelper.expectHeadRowsEqual(sl0.mtp.?.k_cache, mtp_k_before, 0, mtp_live_len);
+        try MtpKvHelper.expectHeadRowsEqual(sl0.mtp.?.v_cache, mtp_v_before, 0, mtp_live_len);
 
         // Forced 0, 1, 2, AND 3 accepted rounds coordinated through `quickdraft.QuickDraftSession`!
+        // Dead-suffix invisibility check (2): poison `[head_seq_offset, kv_cap)` with BF16 qNaN
+        // before every forced 0/1/2/3-accept round so any read of uncommitted suffix rows would fail.
         const qd_sess = try qwen4.spec_decode.QuickDraftSession.createMtp(alloc, sl0.kv_pos, 32, ref_toks[0], 3);
         defer qd_sess.destroy();
 
@@ -4969,6 +5065,9 @@ test "qwen4 live GPU MTP + quickdraft E2E: read-only verify invariance, 0/1/2/3-
             .{ .n_draft = 3, .want_acc = 3 },
         };
         for (forced_rounds) |fr| {
+            try MtpKvHelper.poisonHeadRows(sl0.mtp.?.k_cache, sl0.mtp.?.head_seq_offset, mtp_kv_cap);
+            try MtpKvHelper.poisonHeadRows(sl0.mtp.?.v_cache, sl0.mtp.?.head_seq_offset, mtp_kv_cap);
+
             var drafts: [3]u32 = @splat(0);
             for (0..fr.n_draft) |di| {
                 const true_tok = ref_toks[cur_idx + 1 + di];
@@ -4994,7 +5093,42 @@ test "qwen4 live GPU MTP + quickdraft E2E: read-only verify invariance, 0/1/2/3-
             try std.testing.expectEqual(sl0.kv_pos, kv_op.kv_new_pos);
             cur_idx += vr.k_commit;
         }
-        std.debug.print("[qwen4 GPU MTP + quickdraft] PART A+B PASS: read-only 0B mutated, 0/1/2/3-accept exact vs plain decode ({d} tokens)\n", .{cur_idx});
+        {
+            const post_commit_live: usize = sl0.mtp.?.head_seq_offset;
+            try MtpKvHelper.poisonHeadRows(sl0.mtp.?.k_cache, post_commit_live, mtp_kv_cap);
+            try MtpKvHelper.poisonHeadRows(sl0.mtp.?.v_cache, post_commit_live, mtp_kv_cap);
+            var d_post1: [3]u32 = @splat(0);
+            try std.testing.expectEqual(@as(u32, 3), try exec.draftStep(0, ref_toks[cur_idx], 3, &d_post1));
+            try MtpKvHelper.poisonHeadRows(sl0.mtp.?.k_cache, post_commit_live, mtp_kv_cap);
+            try MtpKvHelper.poisonHeadRows(sl0.mtp.?.v_cache, post_commit_live, mtp_kv_cap);
+            var d_post2: [3]u32 = @splat(0);
+            try std.testing.expectEqual(@as(u32, 3), try exec.draftStep(0, ref_toks[cur_idx], 3, &d_post2));
+            try std.testing.expectEqualSlices(u32, &d_post1, &d_post2);
+            try std.testing.expectEqual(@as(u32, @intCast(post_commit_live)), sl0.mtp.?.head_seq_offset);
+        }
+
+        // Dead-suffix invisibility check (3): poison the ENTIRE `[0, kv_cap)` of `mtp.{k,v}_cache`
+        // with BF16 qNaN, rewind slot 0 to 0 (`rewindSlotState(0, 0)`), and start a fresh request
+        // on the same slot -> prefill + `draftStep(depth=3)` must reproduce `ref_toks[0]`, `d_probe`,
+        // and the live prefix `[0, live_len)` bit-for-bit!
+        try MtpKvHelper.poisonHeadRows(sl0.mtp.?.k_cache, 0, mtp_kv_cap);
+        try MtpKvHelper.poisonHeadRows(sl0.mtp.?.v_cache, 0, mtp_kv_cap);
+        try exec.rewindSlotState(0, 0);
+        try std.testing.expectEqual(@as(u32, 0), sl0.kv_pos);
+        try std.testing.expectEqual(@as(u32, 0), sl0.mtp.?.head_seq_offset);
+        _ = try exec.runForwardStep(0, &prompt, .prefill, true, null, &tel_sp);
+        {
+            const p_ptr: [*]const f32 = @ptrCast(@alignCast(exec.logitsRowPtr(0, 0).?));
+            try std.testing.expectEqual(ref_toks[0], argmaxF32Slice(p_ptr[0..512]));
+        }
+        try std.testing.expectEqual(mtp_off_before, sl0.mtp.?.head_seq_offset);
+        var d_reuse: [3]u32 = @splat(0);
+        try std.testing.expectEqual(@as(u32, 3), try exec.draftStep(0, ref_toks[0], 3, &d_reuse));
+        try std.testing.expectEqualSlices(u32, &d_probe, &d_reuse);
+        try MtpKvHelper.expectHeadRowsEqual(sl0.mtp.?.k_cache, mtp_k_before, 0, mtp_live_len);
+        try MtpKvHelper.expectHeadRowsEqual(sl0.mtp.?.v_cache, mtp_v_before, 0, mtp_live_len);
+
+        std.debug.print("[qwen4 GPU MTP + quickdraft] PART A+B PASS: read-only 0B live mutated, qNaN dead-suffix invisible across reject/0-3-accept/rewind, exact vs plain decode ({d} tokens)\n", .{cur_idx});
     }
 
     // ── PART C: Full `qs_engine_plugin_init_v2` E2E (`no_drafts=false` via quickdraft vs `no_drafts=true`) ──

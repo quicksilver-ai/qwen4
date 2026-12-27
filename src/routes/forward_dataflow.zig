@@ -4746,6 +4746,147 @@ pub fn encodeQ2LmHeadGreedyArgmaxWithK(
     }
 }
 
+/// Shared zero-drain oQ4e Q2-G64 LM-Head Coarse Shortlist + Exact Q6-G64 Top-32 Rescore
+/// greedy argmax (`quicksilver-ai/qwen4#144`):
+///   1. Casts unrotated `x_bf16 [m, k_dim]` -> `x_f16 [m, k_dim]` (reusing `sc.x_rot_f16`).
+///   2. Pass 1 (`need_lse=false`):
+///      - `m <= 3` and `k_dim <= 2048`: `encodeQ2GemvTop32WithPso` (`BM=1..3`, `BN=128`)
+///      - `4 <= m <= 12` (or `k_dim > 2048`): `encodeQ2NaxSmallMWithPso` (`BN=64`)
+///   3. Pass 2: `qwen4_model.dispatch.encodeQ2Top32RerankQ6G64` selects global Top-32 from
+///      `(out_v, out_i)`, evaluates all 32 candidates with exact 32-lane affine Q6-G64
+///      (`0-ULP` identical to `RowExactAffineQmvCore` Q6-G64 + BF16 rounding), and writes the
+///      exact greedy argmax vocab ID into `dst_top_ids [m]`.
+///   4. Concurrently scans Pass-1 `out_v` via `encodeArgmaxFiniteF32Stage1` into `nonfinite_flag`.
+///
+/// NOTE: Used ONLY on the speculative draft proposal path (verification always runs exact full-vocab
+/// `encodeOq4eLmHeadDecode`, so greedy output is 100% lossless).
+pub fn encodeOq4eQ2LmHeadGreedyArgmax(
+    dev: qs.Device,
+    pcache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    x_bf16: qs.Tensor,
+    lm_head_af: @FieldType(model_weights.LinearTensor, "affine"),
+    q2: model_weights.LmHeadQ2,
+    dst_top_ids: qs.Tensor,
+    nonfinite_flag: qs.Tensor,
+    sc: Q2LmHeadScratch,
+) DataflowError!void {
+    const q2m = turbonax_nax_int8.q2_lm_head;
+    if (x_bf16.ndim != 2 or x_bf16.dtype != .bfloat16) return error.InvalidShape;
+    if (lm_head_af.bits != 6 or lm_head_af.group_size != 64) return error.InvalidShape;
+    const m_i32: i32 = x_bf16.shape[0];
+    if (m_i32 < 1 or m_i32 > 12) return error.InvalidShape;
+    const m_u32: u32 = @intCast(m_i32);
+    const k_u32: u32 = q2.k_dim;
+    const vocab: u32 = q2.vocab;
+    if (x_bf16.shape[1] != @as(i32, @intCast(k_u32)) or k_u32 < 256 or (k_u32 % 256) != 0) {
+        return error.InvalidShape;
+    }
+
+    const x_f16 = try viewAs(sc.x_rot_f16, &.{ m_i32, @intCast(k_u32) }, .float16);
+    _ = try qwen4_model.dispatch.encodeCastBf16ToF16(dev, pcache, enc, .{
+        .x_bf16 = x_bf16,
+        .x_f16 = x_f16,
+    });
+    enc.memoryBarrierBuffers();
+
+    const use_gemv = m_u32 <= 3 and k_u32 <= 2048;
+    const bn: u32 = if (use_gemv) 128 else 64;
+    const num_tgs: u32 = if (use_gemv) q2m.numTgsForGemv(vocab) else q2m.numTgsForNaxSmallM(vocab);
+    if (num_tgs < q2m.MIN_NUM_TGS) return error.InvalidShape;
+
+    const out_v = try viewAs(sc.out_v, &.{ m_i32, @intCast(num_tgs), 4 }, .float32);
+    const out_i = try viewAs(sc.out_i, &.{ m_i32, @intCast(num_tgs), 4 }, .int32);
+    const p1_spec: q2m.Q2Pass1Spec = .{
+        .m_rows = m_u32,
+        .k_dim = k_u32,
+        .n_tot = vocab,
+        .vocab = vocab,
+        .has_mask = q2.has_suppress_mask,
+        .need_lse = false,
+    };
+    if (use_gemv) {
+        qwen4_model.kernel_hook.emit(.{ .kernel = "q2_g64_gemv_top32_lse0+rerank_q6_g64", .stage = "lm_head", .m_rows = m_u32 });
+        const bundle = try q2m.q2GemvBundleFor(m_u32, false);
+        const pso = try pcache.getOrCompileBundle(dev, bundle);
+        try q2m.encodeQ2GemvTop32WithPso(enc, pso, p1_spec, x_f16, q2.wq_q2, q2.ws_q2, q2.wb_q2, q2.suppress_mask, out_v, out_i, null, null);
+    } else {
+        qwen4_model.kernel_hook.emit(.{ .kernel = "q2_g64_nax_smallm_lse0+rerank_q6_g64", .stage = "lm_head", .m_rows = m_u32 });
+        const pso = try pcache.getOrCompileBundle(dev, q2m.q2_nax_smallm_lse0_bundle);
+        try q2m.encodeQ2NaxSmallMWithPso(enc, pso, p1_spec, x_f16, q2.wq_q2, q2.ws_q2, q2.wb_q2, q2.suppress_mask, out_v, out_i, null, null);
+    }
+    enc.memoryBarrierBuffers();
+
+    // Pass 2: exact Q6-G64 Top-32 rescore -> `dst_top_ids [m]` + rescored non-finite guard.
+    _ = try qwen4_model.dispatch.encodeQ2Top32RerankQ6G64(dev, pcache, enc, .{
+        .x_bf16 = x_bf16,
+        .w_q = lm_head_af.w_q,
+        .scales = lm_head_af.scales,
+        .biases = lm_head_af.biases,
+        .out_v = out_v,
+        .out_i = out_i,
+        .top_ids = dst_top_ids,
+        .nonfinite_flag = nonfinite_flag,
+    });
+
+    // Concurrently in the same wave: scan Pass-1 `out_v` for NaN/Inf.
+    const ov_mask_opt: ?qs.Tensor = if (q2.has_suppress_mask)
+        (if (use_gemv) q2.out_v_mask_gemv else q2.out_v_mask_nax)
+    else
+        null;
+    if (ov_mask_opt) |ov_mask| {
+        const per_row: i32 = @intCast(@as(u64, num_tgs) * 4);
+        if (sc.part_val.elemCount() >= @as(u64, m_u32) * 64 and sc.part_idx.elemCount() >= @as(u64, m_u32) * 64) {
+            const out_v_2d = try viewAs(out_v, &.{ m_i32, per_row }, .float32);
+            _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32Stage1(dev, pcache, enc, .{
+                .logits = out_v_2d,
+                .part_val = sc.part_val,
+                .part_idx = sc.part_idx,
+                .nonfinite_flag = nonfinite_flag,
+                .suppress_mask = ov_mask,
+            });
+        } else {
+            const row_stride_b: usize = @as(usize, num_tgs) * 4 * 4;
+            for (0..m_u32) |r| {
+                if (r > 0) enc.memoryBarrierBuffers();
+                const row_v = try viewAs(try out_v.advanceBytes(r * row_stride_b), &.{ 1, per_row }, .float32);
+                _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32Stage1(dev, pcache, enc, .{
+                    .logits = row_v,
+                    .part_val = sc.part_val,
+                    .part_idx = sc.part_idx,
+                    .nonfinite_flag = nonfinite_flag,
+                    .suppress_mask = ov_mask,
+                });
+            }
+        }
+    } else {
+        const rem = vocab % bn;
+        if (rem == 0 or rem >= 4) {
+            const flat_elems: i32 = @intCast(@as(u64, m_u32) * @as(u64, num_tgs) * 4);
+            const out_v_flat = try viewAs(out_v, &.{ 1, flat_elems }, .float32);
+            _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32Stage1(dev, pcache, enc, .{
+                .logits = out_v_flat,
+                .part_val = sc.part_val,
+                .part_idx = sc.part_idx,
+                .nonfinite_flag = nonfinite_flag,
+            });
+        } else {
+            const valid_per_row: i32 = @intCast((@as(u64, num_tgs) - 1) * 4 + rem);
+            const row_stride_b: usize = @as(usize, num_tgs) * 4 * 4;
+            for (0..m_u32) |r| {
+                if (r > 0) enc.memoryBarrierBuffers();
+                const row_v = try viewAs(try out_v.advanceBytes(r * row_stride_b), &.{ 1, valid_per_row }, .float32);
+                _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32Stage1(dev, pcache, enc, .{
+                    .logits = row_v,
+                    .part_val = sc.part_val,
+                    .part_idx = sc.part_idx,
+                    .nonfinite_flag = nonfinite_flag,
+                });
+            }
+        }
+    }
+}
+
 /// Shared zero-drain Q2-G64 LM-Head + Exact HINT8 Top-K (`top_k in 1..32`, `need_lse=true`)
 /// returning exact top-K token IDs (`dst_top_ids [m, top_k] i32`) and exact logprobs
 /// (`dst_top_lps [m, top_k] f32`) for DFlash2 `candidate_selector`.
