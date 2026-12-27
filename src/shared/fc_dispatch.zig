@@ -334,6 +334,31 @@ pub fn encodeQsaDecodeParts(
     };
 }
 
+pub fn encodeQsaPrefillNaxI8Paired(
+    dev: qs.Device,
+    cache: FcCache,
+    enc: *qs.Encoder,
+    spec: turbonax_qsa.prefill.PrefillNaxI8PairedSpec,
+) !turbonax_qsa.prep.DispatchResult {
+    if (!cache.is_prewarmed) return turbonax_qsa.encodePrefillNaxI8Paired(dev, cache.raw, enc, spec);
+    return turbonax_qsa.encodePrefillNaxI8PairedFc(dev, cache.raw, enc, spec) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            const key: turbonax_qsa.PrefillNaxI8PairedFcKey = .{
+                .kb = @intCast(spec.blocks.shape[2]),
+                .bl_s1 = @intCast(spec.blocks.strides[1]),
+                .bl_s2 = @intCast(spec.blocks.strides[2]),
+                .vm_s1 = @intCast(spec.vm.strides[1]),
+                .vm_s2 = @intCast(spec.vm.strides[2]),
+            };
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization qsa_prefill_nax_i8_paired kb={d} bl_s1={d} vm_s1={d}", .{ key.kb, key.bl_s1, key.vm_s1 });
+            _ = try turbonax_qsa.prewarmPrefillNaxI8PairedFc(dev, cache.raw, key);
+            return turbonax_qsa.encodePrefillNaxI8PairedFc(dev, cache.raw, enc, spec);
+        },
+        else => return err,
+    };
+}
+
 pub fn encodeQ2RerankBlkLse(
     dev: qs.Device,
     cache: FcCache,
