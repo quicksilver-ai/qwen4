@@ -1889,7 +1889,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 turbonax_dflash2.dyn_conv_s1_lb3_bundle,
                 turbonax_dflash2.dyn_conv_s1_lb4_bundle,
                 turbonax_dflash2.dyn_conv_s1_lb8_bundle,
-                turbonax_dflash2.kv_norm_rope_bundle,
+                turbonax_dflash2.kv_norm_rope_ring_bundle,
                 turbonax_dflash2.qkv_norm_rope_bundle,
                 turbonax_dflash2.swiglu_bundle,
                 turbonax_dflash2.attn_part_bundle,
