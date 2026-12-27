@@ -61,6 +61,8 @@ pub fn build(b: *std.Build) void {
     const qs_mod = qs_dep.module("quicksilver");
     const fusion_mod = qs_dep.module("quickgroup_fusion");
     const ops_host_mod = qs_dep.module("quickgroup_ops_host");
+    const metal_cli_mod = qs_dep.module("metal_cli");
+    const metal_verify_record_mod = qs_dep.module("metal_verify_record");
 
     // Shared support modules from the unified `quicksilver` pin (reusing `qs_dep`'s exact
     // `quickdraft`, `qslifecycle` [including KillableRef.release UAF fix 3eff3b084], and
@@ -121,6 +123,8 @@ pub fn build(b: *std.Build) void {
         .@"precompile-metal" = false,
     });
     const fusion_host_mod = qs_host_dep.module("quickgroup_fusion");
+    const metal_cli_host_mod = qs_host_dep.module("metal_cli");
+    const metal_verify_record_host_mod = qs_host_dep.module("metal_verify_record");
 
     const qwen4_model_host_graphs = b.createModule(.{
         .root_source_file = b.path("groups/qwen4_model/src/graphs.zig"),
@@ -216,6 +220,8 @@ pub fn build(b: *std.Build) void {
                     .{ .name = "quicksilver", .module = qs_mod },
                     .{ .name = "served_capture", .module = served_capture_mod },
                     .{ .name = "quickengine_abi", .module = quickengine_abi_mod },
+                    .{ .name = "metal_cli", .module = metal_cli_mod },
+                    .{ .name = "metal_verify_record", .module = metal_verify_record_mod },
                 },
             }),
         });
@@ -459,6 +465,8 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "quicksilver", .module = aot_tool_stub_mod },
                 .{ .name = "served_capture", .module = aot_tool_stub_mod },
                 .{ .name = "quickengine_abi", .module = aot_abi_stub_mod },
+                .{ .name = "metal_cli", .module = metal_cli_host_mod },
+                .{ .name = "metal_verify_record", .module = metal_verify_record_host_mod },
             },
         }),
         .filters = filters,
