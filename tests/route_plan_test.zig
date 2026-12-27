@@ -204,7 +204,7 @@ test "routes/rdna: validates RDNA GGUF pack, binds Qwen4 RDNA HSACO kernels, and
     }));
     try testing.expect(qwen4.routes.rdna.resolveRoleKernel(.lm_head, .q6_k) == null);
     try testing.expect(qwen4.routes.rdna.resolveRoleKernel(.gdn_ba, .bf16) == null);
-    try testing.expectEqualStrings("k_gemv_q8_b8_fast", qwen4.routes.rdna.resolveRoleKernel(.gdn_ba, .q8_0).?.decode);
+    try testing.expectEqualStrings("k_gemv_q8_b8_exact", qwen4.routes.rdna.resolveRoleKernel(.gdn_ba, .q8_0).?.decode);
 
     try testing.expectError(error.RoutePackMismatch, qwen4.routes.rdna.validateAndSummarize(makeHint8Config(), 16384, 0));
     try testing.expectError(error.RoutePackMismatch, qwen4.routes.rdna.validateAndSummarize(makeOq4eConfig(), 16384, 0));

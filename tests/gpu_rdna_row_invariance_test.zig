@@ -17,12 +17,15 @@
 //!   `QWEN4_RDNA_MODEL_DIR=/path/to/model QWEN4_RDNA_DRAFT_DIR=/path/to/dflash2 ./qwen4-gpu-rdna-row-invariance-test`
 
 const std = @import("std");
+const qs = @import("quicksilver");
 const qwen4 = @import("qwen4");
 
 const engine_mod = qwen4.engine;
+const gpu_device = qwen4.gpu_device;
 const pack_config = qwen4.pack_config;
 const rdna_contracts = qwen4.rdna_contracts;
 const rdna_exec = qwen4.rdna_executor;
+const rdna_hsaco_abi = qwen4.rdna_hsaco_abi;
 
 fn f32ToF16(v: f32) u16 {
     const bits: u32 = @bitCast(v);
@@ -34,7 +37,12 @@ fn f32ToF16(v: f32) u16 {
     return @intCast(sign | (@as(u32, @intCast(exp)) << 10) | mant);
 }
 
-fn verifyQ8B8ExactKernelShapes(alloc: std.mem.Allocator, exec: *rdna_exec.RdnaExecutor) !void {
+fn verifyQ8B8ExactKernelShapes(
+    alloc: std.mem.Allocator,
+    ctx: *qs.Context,
+    p_b1: qs.Pipeline,
+    p_ex: qs.Pipeline,
+) !void {
     const Shape = struct { label: []const u8, m: u32, k: u32 };
     const shapes = [_]Shape{
         .{ .label = "hc_up_k256", .m = 256, .k = 256 },
@@ -47,8 +55,6 @@ fn verifyQ8B8ExactKernelShapes(alloc: std.mem.Allocator, exec: *rdna_exec.RdnaEx
         .{ .label = "hc_dn", .m = 260, .k = 8192 },
         .{ .label = "lm_head", .m = 248320, .k = 2048 },
     };
-    const p_b1 = exec.pipelines_by_id.get(.k_gemv_q8) orelse return error.KernelSymbolMissing;
-    const p_ex = exec.pipelines_by_id.get(.k_gemv_q8_b8_exact) orelse return error.KernelSymbolMissing;
 
     std.debug.print("\n[204-K] Kernel-level 0-ULP k_gemv_q8_b8_exact vs B=1 k_gemv_q8 across all 9 Qwen4 shapes:\n", .{});
     for (shapes) |sh| {
@@ -101,15 +107,15 @@ fn verifyQ8B8ExactKernelShapes(alloc: std.mem.Allocator, exec: *rdna_exec.RdnaEx
         const x_off: usize = std.mem.alignForward(usize, y_b1_off + y_bytes, 4096);
         const s_total: usize = std.mem.alignForward(usize, x_off + x_bytes, 4096);
 
-        var w_arena = try exec.ctx.createArena(std.mem.alignForward(usize, w_bytes, 4096));
+        var w_arena = try ctx.createArena(std.mem.alignForward(usize, w_bytes, 4096));
         defer w_arena.deinit();
-        var s_arena = try exec.ctx.createArena(s_total);
+        var s_arena = try ctx.createArena(s_total);
         defer s_arena.deinit();
 
-        try w_arena.buf.copyFromHost(exec.ctx.queue, 0, w_host);
-        try s_arena.buf.copyFromHost(exec.ctx.queue, y_ex_off, std.mem.sliceAsBytes(y_ex));
-        try s_arena.buf.copyFromHost(exec.ctx.queue, y_b1_off, std.mem.sliceAsBytes(y_b1));
-        try s_arena.buf.copyFromHost(exec.ctx.queue, x_off, x_host);
+        try w_arena.buf.copyFromHost(ctx.queue, 0, w_host);
+        try s_arena.buf.copyFromHost(ctx.queue, y_ex_off, std.mem.sliceAsBytes(y_ex));
+        try s_arena.buf.copyFromHost(ctx.queue, y_b1_off, std.mem.sliceAsBytes(y_b1));
+        try s_arena.buf.copyFromHost(ctx.queue, x_off, x_host);
 
         const arenas: rdna_contracts.ArenaBounds = .{
             .weights_id = @intFromPtr(w_arena.buf.raw),
@@ -119,7 +125,7 @@ fn verifyQ8B8ExactKernelShapes(alloc: std.mem.Allocator, exec: *rdna_exec.RdnaEx
             .scratch_id = @intFromPtr(s_arena.buf.raw),
             .scratch_cap = s_arena.capacity(),
         };
-        var cb = try exec.ctx.beginCommandBuffer(false);
+        var cb = try ctx.beginCommandBuffer(false);
         defer cb.release();
 
         // 1. B=1 reference (8 launches of k_gemv_q8)
@@ -168,8 +174,8 @@ fn verifyQ8B8ExactKernelShapes(alloc: std.mem.Allocator, exec: *rdna_exec.RdnaEx
         }
         _ = try cb.commitAndWait();
 
-        try s_arena.buf.copyToHost(exec.ctx.queue, std.mem.sliceAsBytes(y_b1), y_b1_off);
-        try s_arena.buf.copyToHost(exec.ctx.queue, std.mem.sliceAsBytes(y_ex), y_ex_off);
+        try s_arena.buf.copyToHost(ctx.queue, std.mem.sliceAsBytes(y_b1), y_b1_off);
+        try s_arena.buf.copyToHost(ctx.queue, std.mem.sliceAsBytes(y_ex), y_ex_off);
 
         var diffs: usize = 0;
         var pad_diffs: usize = 0;
@@ -284,6 +290,50 @@ fn greedyArgmax(row: []const f32) u32 {
     return best_i;
 }
 
+test "gpu rdna row invariance (#204-K): standalone 0-ULP k_gemv_q8_b8_exact vs k_gemv_q8 across all 9 Qwen4 shapes" {
+    const alloc = std.testing.allocator;
+    var ctx = try gpu_device.openRdnaContext(alloc);
+    defer ctx.deinit();
+
+    var arch_buf: [64]u8 = @splat(0);
+    const arch_str = ctx.dev.archName(&arch_buf);
+    const arch = rdna_exec.RdnaArch.fromArchName(arch_str) orelse return error.UnsupportedTargetChip;
+
+    const hsaco_path: []const u8 = if (std.c.getenv("QWEN4_RDNA_HSACO_PATH")) |p|
+        std.mem.span(p)
+    else
+        arch.hsacoBundleFileName();
+
+    var io_impl: std.Io.Threaded = .init(alloc, .{});
+    defer io_impl.deinit();
+    const io = io_impl.io();
+    const hsaco_bytes = try std.Io.Dir.cwd().readFileAlloc(io, hsaco_path, alloc, .limited(64 * 1024 * 1024));
+    defer alloc.free(hsaco_bytes);
+
+    var mismatch: rdna_hsaco_abi.MismatchDetail = .{};
+    rdna_hsaco_abi.verifyKernargSizes(
+        alloc,
+        hsaco_bytes,
+        &rdna_hsaco_abi.REQUIRED_HSACO_KERNEL_ABI,
+        &mismatch,
+    ) catch |err| {
+        std.debug.print("HSACO ABI mismatch: err={s} kernel={s} expected={d} actual={d}\n", .{
+            @errorName(err),
+            mismatch.name,
+            mismatch.expected_bytes,
+            mismatch.actual_bytes,
+        });
+        return err;
+    };
+
+    var p_b1 = try ctx.dev.compileKernel(.hsaco, hsaco_bytes, "k_gemv_q8", .fast);
+    defer p_b1.deinit();
+    var p_ex = try ctx.dev.compileKernel(.hsaco, hsaco_bytes, "k_gemv_q8_b8_exact", .fast);
+    defer p_ex.deinit();
+
+    try verifyQ8B8ExactKernelShapes(alloc, &ctx, p_b1, p_ex);
+}
+
 test "gpu rdna row invariance (#204): prefill, layer bisection, and full-step plain vs verify" {
     const model_dir_z = std.c.getenv("QWEN4_RDNA_MODEL_DIR") orelse return error.SkipZigTest;
     const draft_dir_z = std.c.getenv("QWEN4_RDNA_DRAFT_DIR") orelse return error.SkipZigTest;
@@ -327,7 +377,9 @@ test "gpu rdna row invariance (#204): prefill, layer bisection, and full-step pl
     const hc_elems: usize = 4 * @as(usize, exec.cfg.hidden_size);
 
     // 0. Kernel-level 0-ULP proof across all 9 Qwen4 Q8_0 shapes (including M=248320 LM head).
-    try verifyQ8B8ExactKernelShapes(alloc, &exec);
+    const p_b1 = exec.pipelines_by_id.get(.k_gemv_q8) orelse return error.KernelSymbolMissing;
+    const p_ex = exec.pipelines_by_id.get(.k_gemv_q8_b8_exact) orelse return error.KernelSymbolMissing;
+    try verifyQ8B8ExactKernelShapes(alloc, &exec.ctx, p_b1, p_ex);
 
     // Build deterministic 2560-token prompt (> 2048 so QSA sparse attention is active).
     const prompt_len: usize = 2560;
