@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Tight-buffer Metal Shader Validation reach test for all 32 `qwen4_model` contracts (42 graphs).
+//! Tight-buffer Metal Shader Validation reach test for all 36 `qwen4_model` contracts (46 graphs).
 //! Each argument gets its own dedicated `MTLBuffer` sized to the exact byte extent accepted by
 //! `OpContract.validate` at an edge shape, run through the served `.metallib` and real `dispatch.zig`.
 //!
 //! LIMITATION: `MTL_SHADER_VALIDATION=1` instruments plain `device`/`constant` pointer loads and
-//! stores only (0 of 32 `qwen4_model` contracts use MPP). Matrix (MPP `metal::tensor<..., tensor_inline>`)
+//! stores only (0 of 36 `qwen4_model` contracts use MPP). Matrix (MPP `metal::tensor<..., tensor_inline>`)
 //! reads and writes are NOT seen or reported by Metal Shader Validation; do NOT rely on this for `turbonax`.
 
 const std = @import("std");
@@ -96,7 +96,7 @@ fn fillPleParams(t: qs.Tensor, rb: i64, w_len: ?i64) void {
     if (w_len) |w| ps[80] = w;
 }
 
-test "qwen4_model: tight-buffer Metal Shader Validation covers all 32 contracts (42 graphs)" {
+test "qwen4_model: tight-buffer Metal Shader Validation covers all 36 contracts (46 graphs)" {
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
     var ctx = qs.Context.init(std.testing.allocator) catch return error.SkipZigTest;
     defer ctx.deinit();
@@ -195,5 +195,50 @@ test "qwen4_model: tight-buffer Metal Shader Validation covers all 32 contracts 
         _ = try d.encodeQsaPoolKPrep(dev, pc, &enc, .{ .k_cat = try p.t(&.{ 12, 128 }, .bfloat16), .norm_w = try p.t(&.{128}, .bfloat16), .k_pool = try p.t(&.{ 8, 128 }, .bfloat16), .n_blocks = 3, .ratio = 4, .nb_cached = 5, .rope_dims = 64, .eps = 1e-6, .rope_theta = 10_000_000.0 });
         _ = try d.encodeDenseSdpaTreeD256(dev, pc, &enc, .{ .q = try p.t(&.{ 1, 4, 5, 256 }, .bfloat16), .k_hist = try p.t(&.{ 1, 2, 19, 256 }, .bfloat16), .v_hist = try p.t(&.{ 1, 2, 19, 256 }, .bfloat16), .k_cand = try p.t(&.{ 1, 2, 5, 256 }, .bfloat16), .v_cand = try p.t(&.{ 1, 2, 5, 256 }, .bfloat16), .anc_masks = try p.t(&.{5}, .uint32), .out = try p.t(&.{ 1, 4, 5, 256 }, .bfloat16), .kv_pos = 19, .scale = 0.0625 });
         try finishClean("contracts_19_to_32", &cb, &enc);
+    }
+
+    // 33-36. Issue #144: Q6G64ToQ2G64, CastBf16ToF16, Q2Top32RerankQ6G64, MtpOq4ePrepQk.
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        _ = try d.encodeQ6G64ToQ2G64(dev, pc, &enc, .{
+            .w_q = try p.t(&.{ 7, 48 }, .uint32),
+            .scales = try p.t(&.{ 7, 4 }, .bfloat16),
+            .biases = try p.t(&.{ 7, 4 }, .bfloat16),
+            .wq_q2 = try p.t(&.{ 7, 64 }, .uint8),
+            .ws_q2 = try p.t(&.{ 7, 4 }, .float16),
+            .wb_q2 = try p.t(&.{ 7, 4 }, .float16),
+        });
+        _ = try d.encodeCastBf16ToF16(dev, pc, &enc, .{
+            .x_bf16 = try p.t(&.{ 3, 131 }, .bfloat16),
+            .x_f16 = try p.t(&.{ 3, 131 }, .float16),
+        });
+        _ = try d.encodeQ2Top32RerankQ6G64(dev, pc, &enc, .{
+            .x_bf16 = try p.t(&.{ 3, 256 }, .bfloat16),
+            .w_q = try p.t(&.{ 64, 48 }, .uint32),
+            .scales = try p.t(&.{ 64, 4 }, .bfloat16),
+            .biases = try p.t(&.{ 64, 4 }, .bfloat16),
+            .out_v = try p.t(&.{ 3, 8, 4 }, .float32),
+            .out_i = try p.fill(&.{ 3, 8, 4 }, .int32, i32, 63),
+            .top_ids = try p.t(&.{3}, .int32),
+            .nonfinite_flag = try p.t(&.{1}, .uint32),
+        });
+        _ = try d.encodeMtpOq4ePrepQk(dev, pc, &enc, .{
+            .q_proj = try p.t(&.{ 1, 8192 }, .bfloat16),
+            .k_proj = try p.t(&.{ 1, 512 }, .bfloat16),
+            .v_proj = try p.t(&.{ 1, 512 }, .bfloat16),
+            .q_scale = try p.t(&.{256}, .float32),
+            .k_scale = try p.t(&.{256}, .float32),
+            .inv_freq = try p.t(&.{32}, .float32),
+            .queries = try p.t(&.{ 1, 16, 1, 256 }, .bfloat16),
+            .kv_k_cache = try p.t(&.{ 1, 2, 7, 256 }, .bfloat16),
+            .kv_v_cache = try p.t(&.{ 1, 2, 7, 256 }, .bfloat16),
+            .gate_sig = try p.t(&.{ 1, 4096 }, .bfloat16),
+            .rope_pos = 7,
+            .kv_write_pos = 6,
+            .eps = 1e-6,
+        });
+        try finishClean("contracts_33_to_36", &cb, &enc);
     }
 }

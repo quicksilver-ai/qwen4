@@ -8,17 +8,20 @@
 #   normalization, locked #1641 .meta.json schema, zero-Zig/zero-Xcode dlopen smoke,
 #   and fail-closed negative checks (non-system dylib dep, minos > 26.2, missing
 #   LC_CODE_SIGNATURE, wrong binary header, disabled/0-unit AOT receipt, ABI mismatch).
-# - --native mode: runs real scripts/package-qwen4.sh on Darwin-arm64.
+# - --native mode: runs real scripts/package-qwen4.sh on Darwin-arm64, then
+#   scripts/test-qsrv-options.sh on the archive with the given qsrv.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 MODE="unit"
+QSRV=""
 if [ "$#" -gt 0 ]; then
-  if [ "$#" -eq 1 ] && [ "$1" = "--native" ]; then
+  if [ "$#" -eq 2 ] && [ "$1" = "--native" ]; then
     MODE="native"
+    QSRV="$2"
   else
-    echo "usage: scripts/test-package-qwen4.sh [--native]" >&2
+    echo "usage: scripts/test-package-qwen4.sh [--native <qsrv>]" >&2
     exit 2
   fi
 fi
@@ -63,7 +66,7 @@ repo, archive, listed = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3].spli
 with tarfile.open(archive, "r:gz") as tf:
     names = [m.name for m in tf.getmembers()]
     assert names == listed, f"archive has {names}, the script lists {listed}"
-    source = {p.relative_to(repo).as_posix(): p.read_bytes() for p in (repo / "recipes").rglob("*.yaml")}
+    source = {p.relative_to(repo).as_posix(): p.read_bytes() for p in (repo / "recipes").rglob("*") if p.suffix in (".yaml", ".yml")}
     packed = {n: tf.extractfile(n).read() for n in names if n.startswith("recipes/")}
     assert "recipes/metal/default.yaml" in source
     assert packed == source, f"packed recipes {sorted(packed)}, source tree {sorted(source)}"
@@ -112,6 +115,11 @@ with tarfile.open(archive, "r:gz") as tf:
     assert hashlib.sha256(dylib_bytes).hexdigest() == meta["binaries"][0]["sha256"]
 PY
     pass "N1 native package-qwen4.sh built, verified AOT/Mach-O/LC_CODE_SIGNATURE/dlopen smoke, and matched locked #1641 schema"
+    if bash "$ROOT/scripts/test-qsrv-options.sh" "$QSRV" "$archive"; then
+      pass "N2 a real qsrv lists and checks the engine options of the archive"
+    else
+      fail "N2 engine options with a real qsrv" "see above"
+    fi
   else
     fail "N1 native package-qwen4.sh" "rc=$rc"
   fi
@@ -130,6 +138,8 @@ cp "$ROOT/LICENSE" "$SANDBOX/LICENSE"
 cp "$ROOT/NOTICE" "$SANDBOX/NOTICE"
 cp "$ROOT/THIRD-PARTY-MLX.txt" "$SANDBOX/THIRD-PARTY-MLX.txt"
 cp -R "$ROOT/recipes" "$SANDBOX/recipes"
+# quickserve also loads recipes that end in .yml.
+cp "$ROOT/recipes/metal/default.yaml" "$SANDBOX/recipes/metal/other.yml"
 
 FIXTURES="$TMP/fixtures"
 mkdir -p "$FIXTURES"
