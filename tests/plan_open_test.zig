@@ -1378,7 +1378,7 @@ test "planOpen (#53): ple_mode cached omits wired PLE bytes, sizes the row cache
         try testing.expectEqual(plan_zero_cache.total_gpu_bytes + prefetch_bytes, plan_zero_cache.total_load_bytes);
 
         // A chunk of 9 rows needs 36 KiB; the allocation takes whole 16 KiB pages, so the plan counts 48 KiB.
-        var plan_small_chunk = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .cached, 0, 8192, 9, .bf16, 1, 0, 0, null, null, true, null, null);
+        var plan_small_chunk = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .cached, 0, 8192, 9, .bf16, true, 1, 0, 0, null, null, true, null, null);
         defer plan_small_chunk.deinit();
         try testing.expectEqual(@as(u64, 48 * 1024), plan_small_chunk.ple_prefetch_bytes);
         try testing.expectEqual(plan_small_chunk.total_gpu_bytes + 48 * 1024, plan_small_chunk.total_load_bytes);
