@@ -406,7 +406,7 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
         .max_concurrent = conc,
         .gdn_layers = summary.slot_budget.gdn_layers,
         .full_attn_layers = summary.slot_budget.full_attn_layers,
-        .use_gdn_pingpong = active == .hint8 and gdn_hv == 32 and gdn_dk == 128,
+        .use_gdn_pingpong = (active == .hint8 or active == .oq4e) and gdn_hv == 32 and gdn_dk == 128,
         .gdn_state_f32 = cfg.gdn_state_f32,
         .gdn_hv = gdn_hv,
         .gdn_hk = gdn_hk,

@@ -111,3 +111,100 @@ test "oq4e pack layout: a matrix without a kernel is refused at load with name, 
     try testing.expectError(error.UnsupportedLinearLayout, planPack(M5_MAX, .{ .base = mtp, .bits = 4, .group = 32 }, &r_mtp));
     try testing.expect(std.mem.startsWith(u8, r_mtp.slice(), mtp ++ ": affine bits=4 group_size=32"));
 }
+
+test "oq4e pack layout (#3): plan-mode loader joins GDN in_proj_qkvzab and BufferPlan accounts gdn_qkvzab for M=1 only" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pack = try layout.build(a, .{});
+    var idx: qwen4.checkpoint_loader.CheckpointIndex = .{
+        .allocator = a,
+        .shard_names = &.{},
+        .manifests = &.{},
+        .tensors = .empty,
+        .ple_shard_count = 0,
+        .skipped_vision_count = 0,
+        .has_mtp_tensors = true,
+        .has_dflash2_tensors = false,
+    };
+    for (pack.tensors) |t| {
+        var shape: [8]u64 = @splat(0);
+        @memcpy(shape[0..t.shape.len], t.shape);
+        try put(&idx, a, t.name, t.dtype, shape, t.shape.len);
+    }
+    const cfg = try qwen4.config.parseConfigJson(a, pack.config_json);
+    var qm = try qwen4.config.parseQuantConfig(testing.allocator, pack.config_json);
+    defer qm.deinit();
+
+    var sink = mw.WeightSink.forPlan(null);
+    var loaded = try mw.loadModelWeightsWithSink(testing.allocator, &sink, &idx, cfg, .oq4e, &qm, .{});
+    defer loaded.deinit();
+
+    const fd = qwen4.routes.forward_dataflow;
+    var gdn_cnt: usize = 0;
+    for (loaded.layers) |lw| {
+        switch (lw.attn) {
+            .linear => |g| {
+                gdn_cnt += 1;
+                try testing.expect(fd.canUseOq4eJoinedGdnQkvzab(g));
+                try testing.expect(g.in_proj_qkvzab != null);
+                try testing.expect(mw.isAffineQ8G64(g.in_proj_qkvzab.?));
+                try testing.expectEqual(@as(i32, @intCast(fd.OQ4E_GDN_JOINED_QKVZAB_N)), g.in_proj_qkvzab.?.affine.w_q.shape[0]);
+                try testing.expect(g.in_proj_qkvz != null);
+                try testing.expect(g.in_proj_ab != null);
+            },
+            .full => {},
+        }
+    }
+    try testing.expectEqual(@as(usize, 30), gdn_cnt);
+
+    // Decode M=1 enables gdn_qkvzab (`[1, 12352] bf16`); M=4 verify and M=512 prefill keep it disabled.
+    const caps = fd.FastWeightCaps.fromWeights(&loaded, true);
+    const dec_plan = fd.buildScratchBufferPlan(.{
+        .cfg = cfg,
+        .active_route = .oq4e,
+        .regime = .decode_batch,
+        .tokens_in_step = 1,
+        .qsa_nb = 4096,
+        .gdn_hv = 32,
+        .gdn_hk = 16,
+        .gdn_dk = 128,
+        .sh_inter = 512,
+        .ple_emb_dim = 2048,
+        .ple_k_size = 4,
+        .has_ple = true,
+        .ple_n_heads = 16,
+        .ple_ngram_size = 3,
+        .emit_logits = true,
+        .fast_caps = caps,
+        .has_persistent_qsa_pool_q = true,
+    });
+    try testing.expect(dec_plan.plan.slots[dec_plan.gdn_qkvzab].enabled);
+    try testing.expectEqual(@as(i32, @intCast(fd.OQ4E_GDN_JOINED_QKVZAB_N)), dec_plan.plan.slots[dec_plan.gdn_qkvzab].shape[1]);
+
+    for ([_]struct { regime: qwen4.routes.forward_plan.ExecRegime, m: u32 }{
+        .{ .regime = .decode_batch, .m = 4 },
+        .{ .regime = .prefill, .m = 512 },
+    }) |case| {
+        const plan = fd.buildScratchBufferPlan(.{
+            .cfg = cfg,
+            .active_route = .oq4e,
+            .regime = case.regime,
+            .tokens_in_step = case.m,
+            .qsa_nb = 4096,
+            .gdn_hv = 32,
+            .gdn_hk = 16,
+            .gdn_dk = 128,
+            .sh_inter = 512,
+            .ple_emb_dim = 2048,
+            .ple_k_size = 4,
+            .has_ple = true,
+            .ple_n_heads = 16,
+            .ple_ngram_size = 3,
+            .emit_logits = true,
+            .fast_caps = caps,
+            .has_persistent_qsa_pool_q = false,
+        });
+        try testing.expect(!plan.plan.slots[plan.gdn_qkvzab].enabled);
+    }
+}

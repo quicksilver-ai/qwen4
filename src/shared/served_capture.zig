@@ -528,6 +528,7 @@ fn buildSyntheticWeights(
         .in_proj_b = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 32, H) else try allocBf16Linear(arena, 32, H),
         .in_proj_qkvz = if (v.joined) (if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 12288, H) else try makeLin(arena, v.active_route, 12288, H)) else null,
         .in_proj_ab = if (v.joined) (if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, 64, H) else try allocBf16Linear(arena, 64, H)) else null,
+        .in_proj_qkvzab = if (v.joined and oq4e_real_q8) try allocAffineQ8G64Linear(arena, @intCast(forward_dataflow.OQ4E_GDN_JOINED_QKVZAB_N), H) else null,
         .in_proj_ab_t = if (v.joined and !oq4e_real_q8) .{ .raw = try arena.allocTensor(&.{ H, 64 }, .bfloat16) } else null,
         .out_proj = if (oq4e_real_q8) try allocAffineQ8G64Linear(arena, H, 4096) else try makeLin(arena, v.active_route, H, 4096),
         .conv1d_w = try arena.allocTensor(&.{ 8192, 4 }, .bfloat16),
@@ -1200,7 +1201,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         var sc_arena = try ctx.createArena(@intCast(scratch_bytes));
         defer sc_arena.deinit();
 
-        const use_gdn_pingpong = v.active_route == .hint8;
+        const use_gdn_pingpong = (v.active_route == .hint8 or v.active_route == .oq4e);
         const gdn_dt: qs.DType = if (cfg.gdn_state_f32) .float32 else .bfloat16;
         var gdn_states: [3]quickweights.GdnStateDvDk = undefined;
         var gdn_convs: [3]qs.Tensor = undefined;

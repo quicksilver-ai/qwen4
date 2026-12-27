@@ -101,6 +101,7 @@ pub fn warmModelFixedFcPipelines(
         alloc: Allocator,
         h8_shapes: std.ArrayListUnmanaged(ShapeNk) = .empty,
         q8_shapes: std.ArrayListUnmanaged(ShapeNk) = .empty,
+        q8_m1_shapes: std.ArrayListUnmanaged(ShapeNk) = .empty,
         g4_shapes: std.ArrayListUnmanaged(Group4Key) = .empty,
         q4_shapes: std.ArrayListUnmanaged(ShapeNk) = .empty,
         h8_rot_ks: std.ArrayListUnmanaged(u32) = .empty,
@@ -175,6 +176,21 @@ pub fn warmModelFixedFcPipelines(
             if ((k % 256) != 0) return;
             for (self.q8_shapes.items) |s| if (s.n == n and s.k == k) return;
             self.q8_shapes.append(self.alloc, .{ .n = n, .k = k }) catch return error.OutOfMemory;
+        }
+
+        fn addQ8M1(self: *@This(), lin: model_weights.LinearTensor) ExecutorError!void {
+            if (lin != .affine) return;
+            const af = lin.affine;
+            if (af.bits != 8 or af.group_size != 64) return;
+            const n_i = af.w_q.shape[0];
+            const k_pack = af.w_q.shape[1];
+            if (n_i <= 0 or k_pack <= 0) return;
+            const n: u32 = @intCast(n_i);
+            const k: u32 = @intCast(@as(u64, @intCast(k_pack)) * 4);
+            if ((k % 256) != 0) return;
+            for (self.q8_shapes.items) |s| if (s.n == n and s.k == k) return;
+            for (self.q8_m1_shapes.items) |s| if (s.n == n and s.k == k) return;
+            self.q8_m1_shapes.append(self.alloc, .{ .n = n, .k = k }) catch return error.OutOfMemory;
         }
 
         fn addG4(
@@ -362,6 +378,7 @@ pub fn warmModelFixedFcPipelines(
                 try st.addLinear(g.in_proj_a);
                 try st.addLinear(g.in_proj_b);
                 try st.addLinear(g.out_proj);
+                if (forward_dataflow.canUseOq4eJoinedGdnQkvzab(g)) try st.addQ8M1(g.in_proj_qkvzab.?);
                 try st.addQ8(g.out_proj);
                 try st.addG4(g.in_proj_qkv, g.in_proj_z, g.in_proj_b, g.in_proj_a);
 
@@ -529,6 +546,10 @@ pub fn warmModelFixedFcPipelines(
         for ([_]u32{ 1, 2, 4 }) |m_rep| {
             try pushTask(alloc, &tasks, .{ .q8_single = .{ .m_rep = m_rep, .n = s.n, .k = s.k } });
         }
+    }
+    // M=1-only joined Q8-G64 shapes (e.g. oQ4e GDN `in_proj_qkvzab` `[12352, K]`).
+    for (st.q8_m1_shapes.items) |s| {
+        try pushTask(alloc, &tasks, .{ .q8_single = .{ .m_rep = 1, .n = s.n, .k = s.k } });
     }
     // Tier-1 Rank 3b: RowExactAffineQmvCore Group4 Q8-G64 M=1 pipeline ONLY (r2/r4 stay runtime).
     for (st.g4_shapes.items) |g| {
@@ -4072,12 +4093,55 @@ pub const MetalExecutor = struct {
         }
         const plain_ms = plain_ms_sum / @as(f32, @floatFromInt(plain_ok));
 
-        // 2) Measure full MTP round latency (chained draft+verify + atomic commit) for k = 1..max_d.
+        // 2) Measure prompt-lookup `.copy` round latency (`verifySpeculativeTree` on `k+1` rows
+        //    + atomic commit, NO MTP draft chain) for `k = 1..max_d`.
         var drafts_ms: [spec_decode.quickdraft.rounds.MAX_ROWS]f32 = @splat(std.math.inf(f32));
         var copies_ms: [spec_decode.quickdraft.rounds.MAX_ROWS]f32 = @splat(std.math.inf(f32));
         copies_ms[0] = plain_ms;
         var d_buf: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0);
         var a_buf: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
+        const vocab_mod: u32 = @max(self.cfg.vocab_size, 1);
+        for (1..max_d + 1) |k| {
+            self.resetSlotState(slot);
+            _ = self.runForwardStep(slot, &seed_toks, .prefill, true, ple_ngram, &tel) catch {
+                self.resetSlotState(slot);
+                return null;
+            };
+            var copy_drafts: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0);
+            for (0..k) |di| copy_drafts[di] = (@as(u32, @intCast(11 + di))) % vocab_mod;
+            var ms_sum: f32 = 0;
+            var ms_ok: u32 = 0;
+            var cur_tok: u32 = 10 % vocab_mod;
+            for (0..4) |rep| {
+                const tree = spec_tree.SpecTree.fromLinearChain(cur_tok, copy_drafts[0..k]) catch {
+                    self.resetSlotState(slot);
+                    return null;
+                };
+                const t0 = gpu_step.monotonicNowNs();
+                _ = self.verifySpeculativeTree(slot, &tree, a_buf[0 .. k + 1], ple_ngram, &tel) catch {
+                    self.resetSlotState(slot);
+                    return null;
+                };
+                const ctoks = [_]u32{cur_tok};
+                self.commitSpeculativeRound(slot, 0, &ctoks, ple_ngram, &tel) catch {
+                    self.resetSlotState(slot);
+                    return null;
+                };
+                const ms: f32 = @floatCast(gpu_step.elapsedMs(t0, gpu_step.monotonicNowNs()));
+                if (rep > 0 and std.math.isFinite(ms) and ms > 0) {
+                    ms_sum += ms;
+                    ms_ok += 1;
+                }
+                cur_tok = a_buf[0] % vocab_mod;
+            }
+            if (ms_ok == 0) {
+                self.resetSlotState(slot);
+                return null;
+            }
+            copies_ms[k] = ms_sum / @as(f32, @floatFromInt(ms_ok));
+        }
+
+        // 3) Measure full MTP round latency (chained draft+verify + atomic commit) for k = 1..max_d.
         for (1..max_d + 1) |k| {
             self.resetSlotState(slot);
             _ = self.runForwardStep(slot, &seed_toks, .prefill, true, ple_ngram, &tel) catch {
@@ -4086,7 +4150,7 @@ pub const MetalExecutor = struct {
             };
             var ms_sum: f32 = 0;
             var ms_ok: u32 = 0;
-            var cur_tok: u32 = 10;
+            var cur_tok: u32 = 10 % vocab_mod;
             var prev_verified = false;
             for (0..4) |rep| {
                 const t0 = gpu_step.monotonicNowNs();
@@ -4123,7 +4187,7 @@ pub const MetalExecutor = struct {
                     ms_sum += ms;
                     ms_ok += 1;
                 }
-                cur_tok = next_tok_c;
+                cur_tok = next_tok_c % vocab_mod;
             }
             if (ms_ok == 0) {
                 self.resetSlotState(slot);
@@ -4131,7 +4195,14 @@ pub const MetalExecutor = struct {
             }
             drafts_ms[k] = ms_sum / @as(f32, @floatFromInt(ms_ok));
         }
-        drafts_ms[0] = drafts_ms[1];
+        var min_drafter_ms: f32 = std.math.inf(f32);
+        for (1..max_d + 1) |k| {
+            min_drafter_ms = @min(min_drafter_ms, drafts_ms[k] - copies_ms[k]);
+        }
+        drafts_ms[0] = if (std.math.isFinite(min_drafter_ms))
+            copies_ms[0] + @max(min_drafter_ms, 0.0)
+        else
+            drafts_ms[1];
         self.resetSlotState(slot);
 
         const lad: spec_decode.quickdraft.RoundLadder = .{
@@ -4142,10 +4213,14 @@ pub const MetalExecutor = struct {
         };
         self.round_ladder = lad;
         std.debug.print(
-            "qwen4[round_ladder]: route={s} plain_ms={d:.2} draft_ms=[{d:.2},{d:.2},{d:.2},{d:.2}] block={d}\n",
+            "qwen4[round_ladder]: route={s} plain_ms={d:.2} copy_ms=[{d:.2},{d:.2},{d:.2},{d:.2}] draft_ms=[{d:.2},{d:.2},{d:.2},{d:.2}] block={d}\n",
             .{
                 @tagName(self.active_route),
                 lad.plain,
+                lad.copies[1],
+                if (max_d >= 2) lad.copies[2] else 0.0,
+                if (max_d >= 3) lad.copies[3] else 0.0,
+                if (max_d >= 4) lad.copies[4] else 0.0,
                 lad.drafts[1],
                 if (max_d >= 2) lad.drafts[2] else 0.0,
                 if (max_d >= 3) lad.drafts[3] else 0.0,

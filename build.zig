@@ -692,6 +692,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "turbonax_nax_bf16", .module = turbonax_nax_bf16_mod },
                 .{ .name = "qwen4", .module = qwen4_mod },
             },
         }),
@@ -700,6 +701,7 @@ pub fn build(b: *std.Build) void {
     const run_oq4e_gdn_attn_lm = b.addRunArtifact(oq4e_gdn_attn_lm_test);
     run_oq4e_gdn_attn_lm.setCwd(b.path("."));
     gpu_step.dependOn(&run_oq4e_gdn_attn_lm.step);
+    b.step("gpu-oq4e-gdn-attn-lm-parity", "Run oQ4e GDN/Attn/LM reference GPU parity tests").dependOn(&run_oq4e_gdn_attn_lm.step);
 
     // One row alone against the same row in a verify step (GDN, HINT8 projections, linear dense
     // attention) plus read-only branching-tree verify PLE & slot state immutability (#84).
@@ -1201,6 +1203,7 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-reach-validation-compile", "Build gpu-reach-validation without running it").dependOn(&b.addInstallArtifact(reach_validation_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(reach_validation_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_decode_test, .{}).step);
+    b.step("gpu-oq4e-gdn-attn-lm-compile", "Build oQ4e GDN/Attn/LM reference GPU test without running it").dependOn(&b.addInstallArtifact(oq4e_gdn_attn_lm_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_gdn_attn_lm_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(row_invariance_test, .{}).step);
     b.step("gpu-step-row-invariance-compile", "Build gpu-step-row-invariance-parity without running it").dependOn(&b.addInstallArtifact(step_row_invariance_test, .{}).step);

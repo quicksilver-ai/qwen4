@@ -885,6 +885,18 @@ fn encodeHint4lUnpackHalf(
     });
 }
 
+/// Contiguous joined GDN input projection output width (`qkv(8192) + z(4096) + a(32) + b(32)`)
+/// served at `M = 1` on `routes/oq4e` via single-launch `fc_dispatch.encodeQ8G64`.
+pub const OQ4E_GDN_JOINED_QKVZAB_N: u32 = 12352;
+
+/// Single-owner eligibility predicate for oQ4e `M = 1` joined GDN `in_proj_qkvzab`
+/// (`[12352, K]` Q8-G64). Shared by `encodeOq4eGdnDecodeBlock` and `warmModelFixedFcPipelines`.
+pub fn canUseOq4eJoinedGdnQkvzab(g: model_weights.GdnTensorBlock) bool {
+    const jw = g.in_proj_qkvzab orelse return false;
+    return model_weights.isAffineQ8G64(jw) and
+        jw.affine.w_q.shape[0] == @as(i32, @intCast(OQ4E_GDN_JOINED_QKVZAB_N));
+}
+
 pub const Oq4eGdnDecodeScratch = struct {
     qkv: qs.Tensor,
     z: qs.Tensor,
@@ -893,13 +905,23 @@ pub const Oq4eGdnDecodeScratch = struct {
     conv_next: qs.Tensor,
     gated: qs.Tensor,
     require_fc: bool = false,
+    /// Optional `[1, 12352] bf16` contiguous output for single-launch `fc_dispatch.encodeQ8G64` on joined
+    /// `g.in_proj_qkvzab` (`[qkv(8192), z(4096), a(32), b(32)]`) at `M = 1`.
+    qkvzab: ?qs.Tensor = null,
+    /// Optional ping-pong alternate state/conv buffers (`gdn_conv_states_alt`, `gdn_states_alt`):
+    /// when both are non-null, `encodeOq4eDecodeStep` writes directly into `alt` and skips
+    /// `copyStrided(conv_next -> conv_state_io)` (caller flips `gdn_buf_idx` via `markGdnWroteAlt`).
+    conv_out_alt: ?qs.Tensor = null,
+    state_out_alt: ?qs.Tensor = null,
 };
 
 /// Fused oQ4e GDN decode block (`1..16` rows), bit-exact with Stock MLX 0.33.0.
-/// At `M = 1`, 4 concurrent Stock MLX `affine_qmv_fast` dispatches match `encodeGroup4Q8G64`
-/// bit-for-bit (0 ULP) while saving ~2.7 us/layer (~0.08 ms/token across 30 GDN layers).
-/// `sc.conv_next` is disjoint from `conv_state_io` (enforced by OpContract to avoid cross-TG read/write
-/// races on shared `hk` channels); copying `conv_next -> conv_state_io` overlaps concurrently with `out_proj`.
+/// - At `M = 1` with joined `g.in_proj_qkvzab` (`[12352, K]` Q8-G64) + `sc.qkvzab`: 1× `fc_dispatch.encodeQ8G64`
+///   eliminating 3 projection dispatches/layer (90 dispatches/tok across 30 GDN layers).
+/// - At `M = 1` unjoined fallback: 4 concurrent Stock MLX `affine_qmv_fast` dispatches (trunk exact, NEVER Group4 at M=1).
+/// - At `M = 2..16`: 1× `fc_dispatch.encodeGroup4Q8G64` (runtime `r2_rps4`/`r4_rps4`).
+/// - When `sc.conv_out_alt != null and sc.state_out_alt != null`: writes updated conv + recurrent state directly
+///   into `alt` buffers (eliminating 30× `copyStrided(conv_next -> conv_state_io)` per token!).
 pub fn encodeOq4eGdnDecodeBlock(
     dev: qs.Device,
     pcache: *qs.PipelineCache,
@@ -912,7 +934,30 @@ pub fn encodeOq4eGdnDecodeBlock(
     br_out: qs.Tensor,
     eps: f32,
 ) DataflowError!void {
-    if (x_in.shape[0] == 1) {
+    var qkv_t = sc.qkv;
+    var z_t = sc.z;
+    var b_t = sc.b;
+    var a_t = sc.a;
+    const use_joined_qkvzab = x_in.shape[0] == 1 and
+        sc.qkvzab != null and
+        canUseOq4eJoinedGdnQkvzab(g);
+    if (use_joined_qkvzab) {
+        const jw = g.in_proj_qkvzab.?.affine;
+        const y_all = try viewAs(sc.qkvzab.?, &.{ 1, @intCast(OQ4E_GDN_JOINED_QKVZAB_N) }, .bfloat16);
+        const qkvzab_spec: turbonax_nax_bf16.row_exact_qmv.SingleSpec = .{
+            .x_in = x_in,
+            .w_q = jw.w_q,
+            .scales = jw.scales,
+            .biases = jw.biases,
+            .y_out = y_all,
+        };
+        _ = try fc_dispatch.encodeQ8G64(dev, pcache, enc, qkvzab_spec, sc.require_fc);
+        // Contiguous channel layout `[qkv(8192), z(4096), a(32), b(32)]` (64B-aligned RO slices).
+        qkv_t = try viewAs(y_all, &.{ 1, 8192 }, .bfloat16);
+        z_t = try viewAs(try y_all.advanceBytes(8192 * 2), &.{ 1, 4096 }, .bfloat16);
+        a_t = try viewAs(try y_all.advanceBytes(12288 * 2), &.{ 1, 32 }, .bfloat16);
+        b_t = try viewAs(try y_all.advanceBytes(12320 * 2), &.{ 1, 32 }, .bfloat16);
+    } else if (x_in.shape[0] == 1) {
         const fmt: turbonax_nax_bf16.AffineFormat = .{ .bits = 8, .group_size = 64 };
         _ = try turbonax_nax_bf16.affine_matmul.encodeAffineMatmul(&dev, pcache, enc, fmt, x_in, g.in_proj_qkv.affine.w_q, g.in_proj_qkv.affine.scales, g.in_proj_qkv.affine.biases, sc.qkv, null);
         _ = try turbonax_nax_bf16.affine_matmul.encodeAffineMatmul(&dev, pcache, enc, fmt, x_in, g.in_proj_z.affine.w_q, g.in_proj_z.affine.scales, g.in_proj_z.affine.biases, sc.z, null);
@@ -934,19 +979,25 @@ pub fn encodeOq4eGdnDecodeBlock(
     }
     enc.memoryBarrierBuffers();
 
+    const use_alt_pingpong = (sc.conv_out_alt != null and sc.state_out_alt != null);
+    const conv_out_dst = if (use_alt_pingpong)
+        try viewAs(sc.conv_out_alt.?, &.{ 1, 3, 8192 }, .bfloat16)
+    else
+        sc.conv_next;
+    const state_out_dst = if (use_alt_pingpong) sc.state_out_alt.? else state_io;
     _ = try turbonax_gdn.encodeOq4eDecodeStep(dev, pcache, enc, .{
-        .qkv = sc.qkv,
-        .z_in = sc.z,
-        .b_in = sc.b,
-        .a_in = sc.a,
+        .qkv = qkv_t,
+        .z_in = z_t,
+        .b_in = b_t,
+        .a_in = a_t,
         .conv_state = conv_state_io,
         .conv_w = g.conv1d_w,
         .a_log = g.a_log_bf16.?,
         .dt_bias = g.dt_bias,
         .state_in = state_io,
         .norm_w = g.norm_w,
-        .conv_out = sc.conv_next,
-        .state_out = state_io,
+        .conv_out = conv_out_dst,
+        .state_out = state_out_dst,
         .out = sc.gated,
         .eps = eps,
     });
@@ -960,13 +1011,15 @@ pub fn encodeOq4eGdnDecodeBlock(
         .y_out = br_out,
     };
     _ = try fc_dispatch.encodeQ8G64(dev, pcache, enc, q8_spec, sc.require_fc);
-    try qs_ops.ops.copyStrided(
-        dev,
-        pcache,
-        enc,
-        try viewAs(sc.conv_next, &.{ 3, 8192 }, .bfloat16),
-        try viewAs(conv_state_io, &.{ 3, 8192 }, .bfloat16),
-    );
+    if (!use_alt_pingpong) {
+        try qs_ops.ops.copyStrided(
+            dev,
+            pcache,
+            enc,
+            try viewAs(sc.conv_next, &.{ 3, 8192 }, .bfloat16),
+            try viewAs(conv_state_io, &.{ 3, 8192 }, .bfloat16),
+        );
+    }
 }
 
 pub const Oq4eFullAttnPrepScratch = struct {
@@ -1930,6 +1983,7 @@ pub const StepScratchTensors = struct {
     gdn_y: qs.Tensor,
     gdn_gated: ?qs.Tensor,
     gdn_qkvz: ?qs.Tensor,
+    gdn_qkvzab: ?qs.Tensor,
     gdn_ab: ?qs.Tensor,
     gdn_wy_w: ?qs.Tensor,
     gdn_wy_u: ?qs.Tensor,
@@ -2133,6 +2187,7 @@ pub const StepScratchPlan = struct {
     gdn_y: usize,
     gdn_gated: usize,
     gdn_qkvz: usize,
+    gdn_qkvzab: usize,
     gdn_ab: usize,
     gdn_wy_w: usize,
     gdn_wy_u: usize,
@@ -2383,6 +2438,7 @@ pub const StepScratchPlan = struct {
             .gdn_y = slots[self.gdn_y].?,
             .gdn_gated = slots[self.gdn_gated],
             .gdn_qkvz = slots[self.gdn_qkvz],
+            .gdn_qkvzab = slots[self.gdn_qkvzab],
             .gdn_ab = slots[self.gdn_ab],
             .gdn_wy_w = slots[self.gdn_wy_w],
             .gdn_wy_u = slots[self.gdn_wy_u],
@@ -2732,6 +2788,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const has_oq4e_gdn_dec = spec.active_route == .oq4e and
         spec.tokens_in_step <= 16 and
         spec.gdn_hk == 16 and spec.gdn_hv == 32 and spec.gdn_dk == 128;
+    const gdn_qkvzab = plan.addInPhase("gdn_qkvzab", &.{ 1, @intCast(OQ4E_GDN_JOINED_QKVZAB_N) }, .bfloat16, has_oq4e_gdn_dec and spec.tokens_in_step == 1, PHASE_GDN) catch unreachable;
     const gdn_conv_next = plan.addInPhase("gdn_conv_next", &.{ 1, 3, 8192 }, .bfloat16, has_tnx_gdn or has_tnx_gdn_dec_1disp or has_oq4e_gdn_dec, PHASE_GDN) catch unreachable;
     const gdn_state_next = plan.addInPhase("gdn_state_next", &.{ 1, @intCast(spec.gdn_hv), @intCast(spec.gdn_dk), @intCast(spec.gdn_dk) }, .float32, !spec.cfg.gdn_state_f32 or has_tnx_gdn or (spec.gdn_hv == 32 and spec.gdn_dk == 128), PHASE_GDN) catch unreachable;
     const gdn_state_next_bf16 = plan.addInPhase("gdn_state_next_bf16", &.{ 1, 32, 128, 128 }, .bfloat16, has_tnx_gdn or has_tnx_gdn_dec_1disp, PHASE_GDN) catch unreachable;
@@ -3010,6 +3067,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .gdn_y = gdn_y,
         .gdn_gated = gdn_gated,
         .gdn_qkvz = gdn_qkvz,
+        .gdn_qkvzab = gdn_qkvzab,
         .gdn_ab = gdn_ab,
         .gdn_wy_w = gdn_wy_w,
         .gdn_wy_u = gdn_wy_u,
@@ -7404,8 +7462,8 @@ fn encodeBlockGdn(
                 const vc_z = try viewAs(vc.oq4e_gdn_z[gdn_idx], &.{ m, 4096 }, .bfloat16);
                 const vc_b = try viewAs(vc.oq4e_gdn_b[gdn_idx], &.{ m, 32 }, .bfloat16);
                 const vc_a = try viewAs(vc.oq4e_gdn_a[gdn_idx], &.{ m, 32 }, .bfloat16);
-                // oQ4e linear verify has `m_u32 >= 2`; Group4 FC is M=1 only (`qwen4#73`: M>=2 stays runtime).
-                _ = try turbonax_nax_bf16.row_exact_qmv.encodeGroup4Q8G64(dev, pcache, enc, .{
+                // oQ4e linear verify has `m_u32 >= 2`; Group4 FC is M=1 only (`fc_dispatch` keeps M>=2 runtime).
+                _ = try fc_dispatch.encodeGroup4Q8G64(dev, pcache, enc, .{
                     .x_in = mixed,
                     .m0 = .{ .w_q = g.in_proj_qkv.affine.w_q, .scales = g.in_proj_qkv.affine.scales, .biases = g.in_proj_qkv.affine.biases },
                     .m1 = .{ .w_q = g.in_proj_z.affine.w_q, .scales = g.in_proj_z.affine.scales, .biases = g.in_proj_z.affine.biases },
@@ -7415,7 +7473,7 @@ fn encodeBlockGdn(
                     .y1 = vc_z,
                     .y2 = vc_b,
                     .y3 = vc_a,
-                });
+                }, require_fc);
                 enc.memoryBarrierBuffers();
 
                 _ = try turbonax_gdn.encodeOq4eDecodeStep(dev, pcache, enc, .{
@@ -7851,7 +7909,10 @@ fn encodeBlockGdn(
                     model_weights.isAffineQ8G64(g.in_proj_a) and
                     model_weights.isAffineQ8G64(g.out_proj))
                 {
-                    // Fused oQ4e GDN decode (1..16 rows): 3 dispatches / 3 barriers, bit-exact with Stock MLX 0.33.0.
+                    // Fused oQ4e GDN decode (1..16 rows): joined `in_proj_qkvzab` via `fc_dispatch.encodeQ8G64`
+                    // at `M=1` + `gdn_conv_states_alt`/`gdn_states_alt` ping-pong (zero `copyStrided`),
+                    // bit-exact with Stock MLX 0.33.0.
+                    const oq4e_pingpong = (gdn_conv_alt_opt != null and gdn_st_alt_opt != null);
                     try encodeOq4eGdnDecodeBlock(dev, pcache, enc, mixed, g, gdn_conv_in, gdn_st_in, .{
                         .qkv = gdn_qkv.?,
                         .z = gdn_z.?,
@@ -7860,7 +7921,13 @@ fn encodeBlockGdn(
                         .conv_next = sc.gdn_conv_next.?,
                         .gated = gdn_gated.?,
                         .require_fc = require_fc,
+                        .qkvzab = if (m_u32 == 1) sc.gdn_qkvzab else null,
+                        .conv_out_alt = if (oq4e_pingpong) gdn_conv_alt_opt else null,
+                        .state_out_alt = if (oq4e_pingpong) gdn_st_alt_opt else null,
                     }, br_out, cfg.rms_norm_eps);
+                    if (oq4e_pingpong) {
+                        markGdnWroteAlt(&st.gdn_wrote_alt, gdn_idx);
+                    }
                     telemetry.record(.gdn_step);
                     telemetry.record(.sigtab_gate);
                     telemetry.record(.affine_small_m);
@@ -8615,7 +8682,23 @@ fn encodeBlockFullAttn(
                     .gate_sig = gate_sig_2d,
                     .require_fc = require_fc,
                 });
-                if (use_sparse_qsa and !use_tnx_qsa_fast) {
+                if (use_sparse_qsa and use_tnx_qsa_fast and qsa_pos_i32 != null) {
+                    // `encodeOq4eFullAttnPrep` already synced `qsa_qk_raw`; hoist `encodeQsaPrepIdxQ`
+                    // concurrently with `encodeOq4ePrepQk` and `qsa_k_raw` slice (disjoint outputs),
+                    // matching verify's concurrent launch and eliminating 10 serial barriers/tok @ >=16K.
+                    _ = try fc_dispatch.encodeQsaPrepIdxQ(dev, pcache, enc, .{
+                        .qk = try viewAs(qsa_qk_raw, &.{ 1, m, qsa_qk_dim }, .bfloat16),
+                        .q_norm = f.idx_q_norm,
+                        .pos = qsa_pos_i32.?,
+                        .out = qsa_q_rot,
+                        .rope_dims = 64,
+                        .rope_theta = cfg.rope_theta,
+                        .eps = cfg.rms_norm_eps,
+                        .use_offset = true,
+                        .offset = @intCast(slot_state.kv_pos),
+                    }, require_fc);
+                    did_prep_idx_q = true;
+                } else if (use_sparse_qsa and !use_tnx_qsa_fast) {
                     if (qsa_q_raw) |qqr| {
                         try qs_ops.ops.stridedSliceCopyBf16(dev, pcache, enc, qsa_qk_raw, try viewAs(qqr, &.{ m, qsa_q_dim }, .bfloat16), m_u32, qsa_nh + 1, 0, qsa_nh, qsa_hd);
                     }

@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const turbonax_nax_bf16 = @import("turbonax_nax_bf16");
 const qwen4 = @import("qwen4");
 const fx = @import("oq4e_gdn_attn_lm_fixture.zig");
 const flow = qwen4.routes.forward_dataflow;
@@ -301,4 +302,277 @@ test "oq4e gdn/attn/lm reference: Q6-G64 LM head direct F32 matches stock bits, 
         wrong += diffs;
     }
     try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "oq4e gdn decode: 1x fc_dispatch.encodeQ8G64 (N=12352) vs 4x stock encodeAffineMatmul + ping-pong M=1/M=4 0-ULP + a/b swap mutant" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (!nax(&ctx)) return error.SkipZigTest;
+
+    var arena = try ctx.createArena(192 * 1024 * 1024);
+    defer arena.deinit();
+
+    const in_qkv = try affine(&arena, fx.gdn.in_qkv);
+    const in_z = try affine(&arena, fx.gdn.in_z);
+    const in_a = try affine(&arena, fx.gdn.in_a);
+    const in_b = try affine(&arena, fx.gdn.in_b);
+
+    // Build contiguous [12352, 2048] Q8-G64 join in exact [qkv(8192), z(4096), a(32), b(32)] order.
+    const k_packed: usize = @intCast(in_qkv.affine.w_q.shape[1]);
+    const k_groups: usize = @intCast(in_qkv.affine.scales.shape[1]);
+    const n_tot: i32 = @intCast(flow.OQ4E_GDN_JOINED_QKVZAB_N);
+    const jw_q = try arena.allocTensor(&.{ n_tot, @intCast(k_packed) }, .uint32);
+    const jw_s = try arena.allocTensor(&.{ n_tot, @intCast(k_groups) }, .bfloat16);
+    const jw_b = try arena.allocTensor(&.{ n_tot, @intCast(k_groups) }, .bfloat16);
+    const copyPart = struct {
+        fn run(dst_w: qs.Tensor, dst_s: qs.Tensor, dst_b: qs.Tensor, src: weights.LinearTensor, row0: usize, kp: usize, kg: usize) void {
+            const nr: usize = @intCast(src.affine.w_q.shape[0]);
+            @memcpy(dst_w.hostSlice(u32).?[row0 * kp .. (row0 + nr) * kp], src.affine.w_q.hostSlice(u32).?[0 .. nr * kp]);
+            @memcpy(dst_s.hostSlice(u16).?[row0 * kg .. (row0 + nr) * kg], src.affine.scales.hostSlice(u16).?[0 .. nr * kg]);
+            @memcpy(dst_b.hostSlice(u16).?[row0 * kg .. (row0 + nr) * kg], src.affine.biases.hostSlice(u16).?[0 .. nr * kg]);
+        }
+    }.run;
+    copyPart(jw_q, jw_s, jw_b, in_qkv, 0, k_packed, k_groups);
+    copyPart(jw_q, jw_s, jw_b, in_z, 8192, k_packed, k_groups);
+    copyPart(jw_q, jw_s, jw_b, in_a, 12288, k_packed, k_groups);
+    copyPart(jw_q, jw_s, jw_b, in_b, 12320, k_packed, k_groups);
+
+    const g: weights.GdnTensorBlock = .{
+        .in_proj_qkv = in_qkv,
+        .in_proj_z = in_z,
+        .in_proj_a = in_a,
+        .in_proj_b = in_b,
+        .in_proj_qkvzab = .{ .affine = .{ .w_q = jw_q, .scales = jw_s, .biases = jw_b, .bits = 8, .group_size = 64 } },
+        .out_proj = try affine(&arena, fx.gdn.out_proj),
+        .conv1d_w = blk: {
+            const t = try arena.allocTensor(&.{ fx.GDN_C, 4 }, .bfloat16);
+            fx.gdn.convW(t.hostSlice(u16).?[0 .. fx.GDN_C * 4]);
+            break :blk t;
+        },
+        .a_log = try arena.allocTensor(&.{fx.GDN_HV}, .float32),
+        .a_log_bf16 = blk: {
+            const t = try arena.allocTensor(&.{fx.GDN_HV}, .bfloat16);
+            fx.gdn.aLog(t.hostSlice(u16).?[0..fx.GDN_HV]);
+            break :blk t;
+        },
+        .dt_bias = blk: {
+            const t = try arena.allocTensor(&.{fx.GDN_HV}, .bfloat16);
+            fx.gdn.dtBias(t.hostSlice(u16).?[0..fx.GDN_HV]);
+            break :blk t;
+        },
+        .norm_w = blk: {
+            const t = try arena.allocTensor(&.{fx.GDN_DV}, .bfloat16);
+            fx.gdn.normW(t.hostSlice(u16).?[0..fx.GDN_DV]);
+            break :blk t;
+        },
+    };
+    try std.testing.expect(flow.canUseOq4eJoinedGdnQkvzab(g));
+
+    // Prewarm the exact M=1 FC PSOs used on the served path (`in_proj_qkvzab` + `out_proj`).
+    _ = try turbonax_nax_bf16.prewarmQ8G64Fc(ctx.dev, &ctx.pipelines, 1, flow.OQ4E_GDN_JOINED_QKVZAB_N, fx.H);
+    _ = try turbonax_nax_bf16.prewarmQ8G64Fc(ctx.dev, &ctx.pipelines, 1, fx.H, fx.GDN_HV * fx.GDN_DV);
+    _ = try turbonax_nax_bf16.prewarmQ8G64Fc(ctx.dev, &ctx.pipelines, 4, fx.H, fx.GDN_HV * fx.GDN_DV);
+
+    const x_full = try arena.allocTensor(&.{ fx.ROWS, fx.H }, .bfloat16);
+    fx.gdn.input(x_full.hostSlice(u16).?[0 .. fx.ROWS * fx.H]);
+    const x1 = firstRows(x_full, 1);
+
+    // 1. Direct projection 0-ULP comparison: 1x `fc_dispatch.encodeQ8G64` (`require_fc=true`, N=12352)
+    //    directly against trunk's exact 4 separate stock `encodeAffineMatmul` launches (`qkv`, `z`, `b`, `a`).
+    const qkv_stock = try arena.allocTensor(&.{ 1, fx.GDN_C }, .bfloat16);
+    const z_stock = try arena.allocTensor(&.{ 1, fx.GDN_HV * fx.GDN_DV }, .bfloat16);
+    const b_stock = try arena.allocTensor(&.{ 1, fx.GDN_HV }, .bfloat16);
+    const a_stock = try arena.allocTensor(&.{ 1, fx.GDN_HV }, .bfloat16);
+    const qkvzab_buf = try arena.allocTensor(&.{ 1, n_tot }, .bfloat16);
+    const late0 = qwen4.fc_dispatch.lateFcSpecializations();
+    {
+        var cb_p = try ctx.beginCommandBuffer(true);
+        var enc_p = try cb_p.beginCompute();
+        const fmt: turbonax_nax_bf16.AffineFormat = .{ .bits = 8, .group_size = 64 };
+        _ = try turbonax_nax_bf16.affine_matmul.encodeAffineMatmul(&ctx.dev, &ctx.pipelines, &enc_p, fmt, x1, in_qkv.affine.w_q, in_qkv.affine.scales, in_qkv.affine.biases, qkv_stock, null);
+        _ = try turbonax_nax_bf16.affine_matmul.encodeAffineMatmul(&ctx.dev, &ctx.pipelines, &enc_p, fmt, x1, in_z.affine.w_q, in_z.affine.scales, in_z.affine.biases, z_stock, null);
+        _ = try turbonax_nax_bf16.affine_matmul.encodeAffineMatmul(&ctx.dev, &ctx.pipelines, &enc_p, fmt, x1, in_b.affine.w_q, in_b.affine.scales, in_b.affine.biases, b_stock, null);
+        _ = try turbonax_nax_bf16.affine_matmul.encodeAffineMatmul(&ctx.dev, &ctx.pipelines, &enc_p, fmt, x1, in_a.affine.w_q, in_a.affine.scales, in_a.affine.biases, a_stock, null);
+        _ = try qwen4.fc_dispatch.encodeQ8G64(ctx.dev, &ctx.pipelines, &enc_p, .{
+            .x_in = x1,
+            .w_q = jw_q,
+            .scales = jw_s,
+            .biases = jw_b,
+            .y_out = qkvzab_buf,
+        }, true);
+        enc_p.end();
+        _ = try cb_p.commitAndWait();
+    }
+    try std.testing.expectEqual(late0, qwen4.fc_dispatch.lateFcSpecializations());
+    const j_all = qkvzab_buf.hostSlice(u16).?[0..@intCast(n_tot)];
+    try std.testing.expectEqual(@as(usize, 0), fx.differing(j_all[0..8192], qkv_stock.hostSlice(u16).?[0..8192]));
+    try std.testing.expectEqual(@as(usize, 0), fx.differing(j_all[8192..12288], z_stock.hostSlice(u16).?[0..4096]));
+    try std.testing.expectEqual(@as(usize, 0), fx.differing(j_all[12288..12320], a_stock.hostSlice(u16).?[0..32]));
+    try std.testing.expectEqual(@as(usize, 0), fx.differing(j_all[12320..12352], b_stock.hostSlice(u16).?[0..32]));
+
+    // 2. Full `encodeOq4eGdnDecodeBlock` at M=1: joined + ping-pong (`require_fc=true`) vs unjoined
+    //    trunk 4x stock `encodeAffineMatmul` fallback (`in_proj_qkvzab = null`) vs Stock MLX 0.33.0 oracle.
+    const conv_io = try arena.allocTensor(&.{ 3, fx.GDN_C }, .bfloat16);
+    const conv_alt = try arena.allocTensor(&.{ 3, fx.GDN_C }, .bfloat16);
+    const conv_unjoined = try arena.allocTensor(&.{ 3, fx.GDN_C }, .bfloat16);
+    const conv_next_buf = try arena.allocTensor(&.{ 1, 3, fx.GDN_C }, .bfloat16);
+    const state_io = try arena.allocTensor(&.{ 1, fx.GDN_HV, fx.GDN_DV, fx.GDN_DK }, .float32);
+    const state_alt = try arena.allocTensor(&.{ 1, fx.GDN_HV, fx.GDN_DV, fx.GDN_DK }, .float32);
+    const state_unjoined = try arena.allocTensor(&.{ 1, fx.GDN_HV, fx.GDN_DV, fx.GDN_DK }, .float32);
+    const qkv_buf = try arena.allocTensor(&.{ 4, fx.GDN_C }, .bfloat16);
+    const z_buf = try arena.allocTensor(&.{ 4, fx.GDN_HV * fx.GDN_DV }, .bfloat16);
+    const b_buf = try arena.allocTensor(&.{ 4, fx.GDN_HV }, .bfloat16);
+    const a_buf = try arena.allocTensor(&.{ 4, fx.GDN_HV }, .bfloat16);
+    const gated_buf = try arena.allocTensor(&.{ 4, fx.GDN_HV * fx.GDN_DV }, .bfloat16);
+    const out_joined = try arena.allocTensor(&.{ 1, fx.H }, .bfloat16);
+    const out_unjoined = try arena.allocTensor(&.{ 1, fx.H }, .bfloat16);
+
+    fx.gdn.convState0(conv_io.hostSlice(u16).?[0 .. 3 * fx.GDN_C]);
+    fx.gdn.state0(state_io.hostSlice(f32).?[0 .. fx.GDN_HV * fx.GDN_DV * fx.GDN_DK]);
+    @memcpy(conv_unjoined.hostSlice(u16).?[0 .. 3 * fx.GDN_C], conv_io.hostSlice(u16).?[0 .. 3 * fx.GDN_C]);
+    @memcpy(state_unjoined.hostSlice(f32).?[0 .. fx.GDN_HV * fx.GDN_DV * fx.GDN_DK], state_io.hostSlice(f32).?[0 .. fx.GDN_HV * fx.GDN_DV * fx.GDN_DK]);
+    const orig_conv_sha = sha256Of(u16, conv_io.hostSlice(u16).?[0 .. 3 * fx.GDN_C]);
+    const orig_state_sha = sha256Of(f32, state_io.hostSlice(f32).?[0 .. fx.GDN_HV * fx.GDN_DV * fx.GDN_DK]);
+    @memset(conv_alt.hostSlice(u16).?, 0x7fc0);
+    @memset(state_alt.hostSlice(f32).?, std.math.nan(f32));
+
+    var g_unjoined = g;
+    g_unjoined.in_proj_qkvzab = null;
+    try std.testing.expect(!flow.canUseOq4eJoinedGdnQkvzab(g_unjoined));
+
+    {
+        var cb = try ctx.beginCommandBuffer(true);
+        var enc = try cb.beginCompute();
+        try flow.encodeOq4eGdnDecodeBlock(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            x1,
+            g,
+            conv_io,
+            state_io,
+            .{
+                .qkv = firstRows(qkv_buf, 1),
+                .z = firstRows(z_buf, 1),
+                .b = firstRows(b_buf, 1),
+                .a = firstRows(a_buf, 1),
+                .conv_next = conv_next_buf,
+                .gated = firstRows(gated_buf, 1),
+                .require_fc = true,
+                .qkvzab = qkvzab_buf,
+                .conv_out_alt = conv_alt,
+                .state_out_alt = state_alt,
+            },
+            out_joined,
+            fx.EPS,
+        );
+        enc.memoryBarrierBuffers();
+        try flow.encodeOq4eGdnDecodeBlock(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc,
+            x1,
+            g_unjoined,
+            conv_unjoined,
+            state_unjoined,
+            .{
+                .qkv = firstRows(qkv_buf, 1),
+                .z = firstRows(z_buf, 1),
+                .b = firstRows(b_buf, 1),
+                .a = firstRows(a_buf, 1),
+                .conv_next = conv_next_buf,
+                .gated = firstRows(gated_buf, 1),
+                .require_fc = true,
+            },
+            out_unjoined,
+            fx.EPS,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    try std.testing.expectEqual(late0, qwen4.fc_dispatch.lateFcSpecializations());
+
+    // 0-ULP match: joined+ping-pong vs unjoined 4x stock fallback AND vs Stock MLX 0.33.0 oracle.
+    try std.testing.expectEqual(@as(usize, 0), fx.differing(out_joined.hostSlice(u16).?[0..fx.H], out_unjoined.hostSlice(u16).?[0..fx.H]));
+    try std.testing.expectEqual(@as(usize, 0), fx.differing(out_joined.hostSlice(u16).?[0..fx.H], fx.gdn.output[0..fx.H]));
+    const c_alt_sha = sha256Of(u16, conv_alt.hostSlice(u16).?[0 .. 3 * fx.GDN_C]);
+    const s_alt_sha = sha256Of(f32, state_alt.hostSlice(f32).?[0 .. fx.GDN_HV * fx.GDN_DV * fx.GDN_DK]);
+    try std.testing.expectEqualSlices(u8, &c_alt_sha, &sha256Of(u16, conv_unjoined.hostSlice(u16).?[0 .. 3 * fx.GDN_C]));
+    try std.testing.expectEqualSlices(u8, &s_alt_sha, &sha256Of(f32, state_unjoined.hostSlice(f32).?[0 .. fx.GDN_HV * fx.GDN_DV * fx.GDN_DK]));
+    try std.testing.expectEqualSlices(u8, fx.gdn.convSha256(0), &c_alt_sha);
+    try std.testing.expectEqualSlices(u8, fx.gdn.stateSha256(0), &s_alt_sha);
+
+    // Live `conv_io` / `state_io` were NEVER mutated (ping-pong skips copyStrided & writes only alt!).
+    try std.testing.expectEqualSlices(u8, &orig_conv_sha, &sha256Of(u16, conv_io.hostSlice(u16).?[0 .. 3 * fx.GDN_C]));
+    try std.testing.expectEqualSlices(u8, &orig_state_sha, &sha256Of(f32, state_io.hostSlice(f32).?[0 .. fx.GDN_HV * fx.GDN_DV * fx.GDN_DK]));
+
+    // 3. Ping-pong at M=4 (batch/verify width): alt write vs in-place copyStrided -> 0-ULP vs Stock MLX 0.33.0 (M=4 = idx 3).
+    {
+        const out_m4_alt = try arena.allocTensor(&.{ 4, fx.H }, .bfloat16);
+        @memset(conv_alt.hostSlice(u16).?, 0x7fc0);
+        @memset(state_alt.hostSlice(f32).?, std.math.nan(f32));
+        var cb4 = try ctx.beginCommandBuffer(true);
+        var enc4 = try cb4.beginCompute();
+        try flow.encodeOq4eGdnDecodeBlock(
+            ctx.dev,
+            &ctx.pipelines,
+            &enc4,
+            firstRows(x_full, 4),
+            g,
+            conv_io,
+            state_io,
+            .{
+                .qkv = qkv_buf,
+                .z = z_buf,
+                .b = b_buf,
+                .a = a_buf,
+                .conv_next = conv_next_buf,
+                .gated = gated_buf,
+                .require_fc = true,
+                .conv_out_alt = conv_alt,
+                .state_out_alt = state_alt,
+            },
+            out_m4_alt,
+            fx.EPS,
+        );
+        enc4.end();
+        _ = try cb4.commitAndWait();
+        try std.testing.expectEqual(@as(usize, 0), fx.differing(out_m4_alt.hostSlice(u16).?[0 .. 4 * fx.H], fx.gdn.output[0 .. 4 * fx.H]));
+        try std.testing.expectEqualSlices(u8, fx.gdn.convSha256(3), &sha256Of(u16, conv_alt.hostSlice(u16).?[0 .. 3 * fx.GDN_C]));
+        try std.testing.expectEqualSlices(u8, fx.gdn.stateSha256(3), &sha256Of(f32, state_alt.hostSlice(f32).?[0 .. fx.GDN_HV * fx.GDN_DV * fx.GDN_DK]));
+        try std.testing.expectEqualSlices(u8, &orig_conv_sha, &sha256Of(u16, conv_io.hostSlice(u16).?[0 .. 3 * fx.GDN_C]));
+        try std.testing.expectEqualSlices(u8, &orig_state_sha, &sha256Of(f32, state_io.hostSlice(f32).?[0 .. fx.GDN_HV * fx.GDN_DV * fx.GDN_DK]));
+    }
+
+    // 4. Mutant check: swap `a` and `b` rows in `in_proj_qkvzab` -> MUST produce differing output!
+    copyPart(jw_q, jw_s, jw_b, in_b, 12288, k_packed, k_groups);
+    copyPart(jw_q, jw_s, jw_b, in_a, 12320, k_packed, k_groups);
+    var cb_m = try ctx.beginCommandBuffer(true);
+    var enc_m = try cb_m.beginCompute();
+    try flow.encodeOq4eGdnDecodeBlock(
+        ctx.dev,
+        &ctx.pipelines,
+        &enc_m,
+        x1,
+        g,
+        conv_io,
+        state_io,
+        .{
+            .qkv = firstRows(qkv_buf, 1),
+            .z = firstRows(z_buf, 1),
+            .b = firstRows(b_buf, 1),
+            .a = firstRows(a_buf, 1),
+            .conv_next = conv_next_buf,
+            .gated = firstRows(gated_buf, 1),
+            .require_fc = true,
+            .qkvzab = qkvzab_buf,
+            .conv_out_alt = conv_alt,
+            .state_out_alt = state_alt,
+        },
+        out_joined,
+        fx.EPS,
+    );
+    enc_m.end();
+    _ = try cb_m.commitAndWait();
+    try std.testing.expect(fx.differing(out_joined.hostSlice(u16).?[0..fx.H], fx.gdn.output[0..fx.H]) > 0);
 }
