@@ -3570,10 +3570,20 @@ fn loadModelWeightsWithSink(
 
     var lm_head_q2_opt: ?LmHeadQ2 = null;
     const use_q2_lm_head = opts.lm_head_q2_enabled orelse q2LmHeadEnabled();
-    if (use_q2_lm_head and lm_head == .hint8) {
-        const h8 = lm_head.hint8;
-        const vocab_u32: u32 = @intCast(h8.w_q.shape[0]);
-        const k_u32: u32 = @intCast(h8.w_q.shape[1]);
+    const q2_lm_dims: ?struct { vocab: u32, k: u32 } = if (!use_q2_lm_head)
+        null
+    else if (lm_head == .hint8)
+        .{ .vocab = @intCast(lm_head.hint8.w_q.shape[0]), .k = @intCast(lm_head.hint8.w_q.shape[1]) }
+    else if (active_route == .oq4e and isAffineQ6G64(lm_head))
+        .{
+            .vocab = @intCast(lm_head.affine.w_q.shape[0]),
+            .k = @intCast(lm_head.affine.scales.shape[1] * @as(i32, lm_head.affine.group_size)),
+        }
+    else
+        null;
+    if (q2_lm_dims) |qd| {
+        const vocab_u32: u32 = qd.vocab;
+        const k_u32: u32 = qd.k;
         if (k_u32 >= 256 and k_u32 % 256 == 0 and
             turbonax_nax_int8.q2_lm_head.numTgsForGemv(vocab_u32) >= turbonax_nax_int8.q2_lm_head.MIN_NUM_TGS)
         {
