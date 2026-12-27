@@ -8,7 +8,7 @@
 //!     `kv_proj`, `o_proj`, `gate_up_proj`, `mlp_down`) while keeping `dyn_conv.kernel_projection`
 //!     and `candidate_selector.hidden_projection` in BF16 (matching `MLX_SERVE_QWEN4_DFLASH2_BITS=4`)
 //!   - All GPU math runs through `turbonax_dflash2` (`DynConv` fixed-L bundles, `KvNormRope`,
-//!     `QkvNormRope`, `AttnPartSp` / `AttnPart` + `AttnMerge`, `Swiglu`), `linear_dispatch.encodeLinear`,
+//!     `QkvNormRope`, `AttnPart` + `AttnMerge`, `Swiglu`), `linear_dispatch.encodeLinear`,
 //!     and `forward_dataflow.encodeQ2LmHeadGreedyArgmax` directly into `draft_ids_gpu[1..W]` inside
 //!     an open `qs.Encoder` — ZERO host readbacks between draft and verify (single Metal CB!)
 //!   - Strictly READ-ONLY during `draftStep` / `verifyStep`; only the single-owner

@@ -494,18 +494,6 @@ fn isSupportedNaxBf16Affine(spec: wval.AffineQuantSpec) bool {
         (spec.bits == 4 and spec.group_size == 32);
 }
 
-/// Checks that an affine linear weight `[N, K]` is covered by the compiled `turbonax_nax_bf16`
-/// `affine_matmul` kernel set so unsupported odd alignments fail closed at load time rather than
-/// at the first forward step (`qmv_general` and non-64-aligned `Q8-G128`/`Q6-G64` are retired).
-fn isSupportedNaxBf16AffineShape(spec: wval.AffineQuantSpec, n_dim: u64, k_dim: u64) bool {
-    if (n_dim == 0 or k_dim == 0) return false;
-    if (spec.bits == 8 and spec.group_size == 64) return (k_dim % 256) == 0;
-    if (spec.bits == 8 and spec.group_size == 128) return (k_dim % 256) == 0 and (n_dim % 64) == 0;
-    if (spec.bits == 6 and spec.group_size == 64) return (k_dim % 512) == 0 and (n_dim % 64) == 0;
-    if (spec.bits == 4 and spec.group_size == 32) return (k_dim % 128) == 0 and (n_dim % 8) == 0;
-    return false;
-}
-
 fn qsDTypeToValTag(dt: qs.DType) LoadModelError!wval.DTypeTag {
     return switch (dt) {
         .float32 => .f32,
@@ -1197,16 +1185,6 @@ pub fn loadLinearTensorWithQuant(
                 std.debug.print(
                     "qwen4[weight_validate]: tensor={s} validated as affine bits={d} group_size={d} (K={d}) — unsupported affine quant format\n",
                     .{ base, spec.bits, spec.group_size, k_dim },
-                );
-                return error.UnsupportedAffineQuantFormat;
-            }
-            if (!spec.isQ4G64() and !isSupportedNaxBf16AffineShape(spec, w_rec.entry.shape[0], k_dim)) {
-                sink.setRefusalFmt("{s}: unsupported affine weight shape=[{d},{d}] for bits={d} group_size={d}", .{
-                    base, w_rec.entry.shape[0], k_dim, spec.bits, spec.group_size,
-                });
-                std.debug.print(
-                    "qwen4[weight_validate]: tensor={s} shape=[{d},{d}] affine bits={d} group_size={d} — unsupported affine weight alignment\n",
-                    .{ base, w_rec.entry.shape[0], k_dim, spec.bits, spec.group_size },
                 );
                 return error.UnsupportedAffineQuantFormat;
             }

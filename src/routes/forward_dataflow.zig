@@ -42,7 +42,6 @@ const fallback_guard = @import("../shared/fallback_guard.zig");
 
 pub const DataflowError = qs.Error ||
     linear_dispatch.DispatchError ||
-    turbonax_nax_int8.moe_router.DispatchError ||
     turbonax_nax_int8.moe_det_i32.DispatchError ||
     turbonax_nax_int8.DispatchError ||
     turbonax_nax_int8.q2_lm_head.Error ||

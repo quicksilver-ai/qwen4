@@ -270,7 +270,8 @@ pub fn encodeLinear(
             const m_u32: u32 = @intCast(m);
             const n_u32: u32 = @intCast(n_out);
             const k_u32: u32 = @intCast(k_in);
-            const is_lm_head = turbonax_nax_int8.dispatch.isServedLmHeadPair(m_u32, n_u32, k_u32, y_out.dtype);
+            const lm_head_check_m: u32 = if (y_out.dtype == .float32) @min(m_u32, 8) else m_u32;
+            const is_lm_head = turbonax_nax_int8.dispatch.isServedLmHeadPair(lm_head_check_m, n_u32, k_u32, y_out.dtype);
             const use_main_gemv = m_u32 <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM and
                 n_out > 0 and k_in > 0 and k_u32 <= turbonax_nax_int8.dispatch.MAX_GEMV_K and @mod(k_in, 256) == 0 and
                 (is_lm_head or (y_out.dtype == .bfloat16 and n_u32 <= turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N));
