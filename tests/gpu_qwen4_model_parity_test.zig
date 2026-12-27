@@ -12697,6 +12697,10 @@ test "qwen4 quicksilver#1627 GPU E2E: a model opened after another one was close
     defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
     const cfg_json = try writeVerifyReady2LayerMtpPack(alloc, io, dir, 512, true, 0x1627);
     defer alloc.free(cfg_json);
+    // Other weights, so that a weight or buffer left from the closed model changes the tokens.
+    const small_dir = ".zig-cache/test-qwen4-issue1627-reopen-small";
+    defer std.Io.Dir.cwd().deleteTree(io, small_dir) catch {};
+    alloc.free(try writeVerifyReady2LayerMtpPack(alloc, io, small_dir, 512, true, 0x1628));
 
     var dummy_ctx: u8 = 0;
     const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = noopLog, .wake = noopWake };
@@ -12714,6 +12718,7 @@ test "qwen4 quicksilver#1627 GPU E2E: a model opened after another one was close
     // The limit of the small model is exactly its own need, so the large one cannot open under it.
     var small = large;
     small.context = 32;
+    small.model_dir = qwen4.vtable.Str.of(small_dir);
     var small_bytes: u64 = 0;
     var large_bytes: u64 = 0;
     try std.testing.expect(qwen4.vtable.vtable.load_bytes.?(&small, &small_bytes).isOk());
@@ -12754,8 +12759,7 @@ test "qwen4 quicksilver#1627 GPU E2E: a model opened after another one was close
         }
     };
 
-    // The prompts begin alike, so a cached prefix of the closed model would match.
-    const prompts = [2][6]u32{ .{ 5, 19, 43, 87, 131, 211 }, .{ 5, 19, 43, 90, 17, 301 } };
+    const prompt = [_]u32{ 5, 19, 43, 87, 131, 211 };
     const eng = qwen4.engine_entry.loadEngineV2();
     var runs: [4]Run = @splat(.{});
     for (&runs, 0..) |*run, i| {
@@ -12769,7 +12773,7 @@ test "qwen4 quicksilver#1627 GPU E2E: a model opened after another one was close
         defer eng.close.?(h);
         try std.testing.expectEqual(req.context, info.context_window);
         try std.testing.expect(eng.submit.?(h, 1, &.{
-            .prompt = qwen4.vtable.Span(u32).of(&prompts[i % 2]),
+            .prompt = qwen4.vtable.Span(u32).of(&prompt),
             .max_tokens = N,
             .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
         }, .{ .ctx = @ptrCast(run), .event = Run.onEvent }).isOk());
@@ -12785,6 +12789,8 @@ test "qwen4 quicksilver#1627 GPU E2E: a model opened after another one was close
         try std.testing.expectEqualSlices(u32, &first.toks, &again.toks);
         try std.testing.expectEqual(first.mem, again.mem);
     }
+    // The checks above say something only if the two models differ.
+    try std.testing.expect(!std.mem.eql(u32, &runs[0].toks, &runs[1].toks));
     try std.testing.expect(runs[1].mem.peak < runs[0].mem.peak);
 }
 
