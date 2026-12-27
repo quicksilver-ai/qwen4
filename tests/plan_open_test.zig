@@ -1354,7 +1354,9 @@ test "planOpen (#53): ple_mode cached omits wired PLE bytes, sizes the row cache
         // ple_cache_mb=0 and .resident allocate 0; oversized ple_cache_mb is capped to table size.
         try testing.expect(plan_default.ple_cache_bytes > 0);
         try testing.expect(plan_default.ple_cache_bytes <= plan_default.ple_raw_bytes);
-        try testing.expectEqual(plan_default.total_gpu_bytes + plan_default.ple_cache_bytes, plan_default.total_load_bytes);
+        // The read-ahead buffer holds one chunk (512) of rows (2048 BF16 values), and counts too.
+        const prefetch_bytes: u64 = 512 * 2048 * 2;
+        try testing.expectEqual(plan_default.total_gpu_bytes + plan_default.ple_cache_bytes + prefetch_bytes, plan_default.total_load_bytes);
         try testing.expectEqual(@as(u64, 0), plan_res.ple_cache_bytes);
         try testing.expectEqual(plan_res.total_gpu_bytes, plan_res.total_load_bytes);
 
@@ -1373,7 +1375,13 @@ test "planOpen (#53): ple_mode cached omits wired PLE bytes, sizes the row cache
         var plan_zero_cache = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .cached, 0, 8192, 512, .bf16, 1, 0, 0, null, null, true, null, null);
         defer plan_zero_cache.deinit();
         try testing.expectEqual(@as(u64, 0), plan_zero_cache.ple_cache_bytes);
-        try testing.expectEqual(plan_zero_cache.total_gpu_bytes, plan_zero_cache.total_load_bytes);
+        try testing.expectEqual(plan_zero_cache.total_gpu_bytes + prefetch_bytes, plan_zero_cache.total_load_bytes);
+
+        // A chunk of 9 rows needs 36 KiB; the allocation takes whole 16 KiB pages, so the plan counts 48 KiB.
+        var plan_small_chunk = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .cached, 0, 8192, 9, .bf16, 1, 0, 0, null, null, true, null, null);
+        defer plan_small_chunk.deinit();
+        try testing.expectEqual(@as(u64, 48 * 1024), plan_small_chunk.ple_prefetch_bytes);
+        try testing.expectEqual(plan_small_chunk.total_gpu_bytes + 48 * 1024, plan_small_chunk.total_load_bytes);
 
         var plan_huge_cache = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .cached, 999_999, 8192, 512, .bf16, 1, 0, 0, null, null, true, null, null);
         defer plan_huge_cache.deinit();
@@ -1407,7 +1415,7 @@ test "planOpen (#53): ple_mode cached omits wired PLE bytes, sizes the row cache
         };
         try testing.expect(vt.load_bytes.?(&o_def, &lb_default).isOk());
         try testing.expectEqual(plan_default.total_load_bytes, lb_default);
-        try testing.expectEqual(plan_default.total_gpu_bytes + plan_default.ple_cache_bytes, lb_default);
+        try testing.expectEqual(plan_default.total_gpu_bytes + plan_default.ple_cache_bytes + prefetch_bytes, lb_default);
 
         var lb_zero_cache: u64 = 0;
         var o_zero_cache = o_def;
@@ -2364,12 +2372,12 @@ test "planOpen (#127): HINT8 real 128-shard 38.15 GiB BF16 PLE layout opens in p
         try testing.expect(plan.verify_ready);
 
         // #112 PLE hash size check passes on HINT8's exact 38.15 GiB table and refuses 1 row short of max head end.
-        try mw.requirePleHashInTable(&nh, plan.ple_arena_bytes, 256, &refusal);
+        try mw.requirePleHashInTable(&nh, plan.ple_total_rows, &refusal);
         const min_rows: u64 = @intCast(nh.offsets[nh.n_heads - 1] + nh.vocab[nh.n_heads - 1]);
         var short_refusal: mw.Refusal = .{};
         try testing.expectError(
             error.InvalidPleHashOverride,
-            mw.requirePleHashInTable(&nh, (min_rows - 1) * 256, 256, &short_refusal),
+            mw.requirePleHashInTable(&nh, min_rows - 1, &short_refusal),
         );
 
         // Plan mode via vtable load_bytes returns exact total bytes.
