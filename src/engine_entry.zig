@@ -207,6 +207,8 @@ pub const Qwen4EngineRuntime = struct {
     dump_poisoned: bool = false,
     last_fused_commit_draft_rounds: std.atomic.Value(u64) = .init(0),
     last_fused_mtp_verify_consumed_rounds: std.atomic.Value(u64) = .init(0),
+    last_plain_pipelined_steps: std.atomic.Value(u64) = .init(0),
+    last_plain_discarded_steps: std.atomic.Value(u64) = .init(0),
     test_before_commit_hook: ?TestBeforeCommitHook = null,
     test_before_commit_ctx: ?*anyopaque = null,
     test_prefill_all_logits_hook: ?TestPrefillAllLogitsHook = null,
@@ -1011,6 +1013,13 @@ pub const Qwen4EngineRuntime = struct {
         if (isGreedySampling(sampling)) return 1;
         if (usesGpuTopK(sampling, vocab_size)) return sampling.top_k;
         return null;
+    }
+
+    /// True when request sampling/logprob parameters allow 1-token-ahead plain greedy pipelining
+    /// (`qwen4#3`): greedy only, zero logprobs, zero penalties/logit_bias. Non-greedy sampling,
+    /// penalties, logit bias, and logprobs fall back to today's synchronous path.
+    pub fn shouldPipelinePlainGreedy(sampling: Sampling, logprobs: u32, vocab_size: u32) bool {
+        return logprobs == 0 and vocab_size > 0 and noSamplingPenalties(sampling) and isGreedySampling(sampling);
     }
 
     /// Exact filtered per-row target distribution built directly from GPU-sorted Top-K pairs
@@ -2771,6 +2780,22 @@ pub const Qwen4EngineRuntime = struct {
             var plain_dec_gpu_ns: u64 = 0;
             var plain_sample_cpu_ns: u64 = 0;
             var plain_steps: u64 = 0;
+            var plain_pipelined_steps: u64 = 0;
+            var plain_discarded_steps: u64 = 0;
+            const host_has_model_mask = self.model_suppress_mask != null;
+            const can_pipe_plain =
+                shouldPipelinePlainGreedy(req.sampling, req.logprobs, self.model_info.vocab_size) and
+                vtable_mod.supportsPlainGreedyPipeline(self.model_handle, slot, host_has_model_mask);
+            var pipe_inflight: u32 = 0;
+            defer {
+                if (pipe_inflight > 0) {
+                    vtable_mod.discardPlainGreedyPending(self.model_handle, slot);
+                    plain_discarded_steps += pipe_inflight;
+                    pipe_inflight = 0;
+                }
+                self.last_plain_pipelined_steps.store(plain_pipelined_steps, .release);
+                self.last_plain_discarded_steps.store(plain_discarded_steps, .release);
+            }
             while (emitted < req.max_tokens) {
                 if (req.cancelled.load(.acquire)) {
                     finish_reason = .cancelled;
@@ -2806,60 +2831,106 @@ pub const Qwen4EngineRuntime = struct {
                     break;
                 }
 
-                const topk_req = if (vtable_mod.supportsGpuTopK(self.model_handle))
-                    gpuTopKRequest(req.sampling, req.logprobs, self.model_info.vocab_size)
-                else
-                    null;
-                if (topk_req) |k_req| {
-                    var tk_vals: [MAX_GPU_TOPK]f32 = undefined;
-                    var tk_ids: [MAX_GPU_TOPK]i32 = undefined;
+                if (pipe_inflight > 0 or (can_pipe_plain and !tg_state.isForcing())) {
                     const t_dg0 = nowNs();
-                    const dv = vtable_mod.decodeStepTopK(
-                        self.model_handle,
-                        slot,
-                        next_tok,
-                        k_req,
-                        tk_vals[0..k_req],
-                        tk_ids[0..k_req],
-                    );
+                    if (pipe_inflight == 0) {
+                        const sv0 = vtable_mod.submitPlainGreedyFirst(self.model_handle, slot, next_tok, host_has_model_mask);
+                        if (!sv0.isOk()) {
+                            emitFinished(req.sink, req.id, .failed, &stats, sv0);
+                            return;
+                        }
+                        pipe_inflight = 1;
+                    }
+                    // Overlap token `t + 1` into the same Metal FIFO queue before awaiting step `t`
+                    // whenever another token remains in budget and the tool gate is not actively forcing.
+                    const rem_after_cur = stepTokenBudget(emitted + 1, req.max_tokens, kv_pos + 1, ctx_win);
+                    if (pipe_inflight == 1 and rem_after_cur > 0 and !tg_state.isForcing()) {
+                        const sv1 = vtable_mod.submitPlainGreedyNext(self.model_handle, slot, host_has_model_mask);
+                        if (!sv1.isOk()) {
+                            emitFinished(req.sink, req.id, .failed, &stats, sv1);
+                            return;
+                        }
+                        pipe_inflight = 2;
+                    }
+                    var raw_tok: u32 = 0;
+                    const fv = vtable_mod.finishPlainGreedyStep(self.model_handle, slot, &raw_tok);
                     plain_dec_gpu_ns += nowNs() -| t_dg0;
-                    if (!dv.isOk()) {
-                        emitFinished(req.sink, req.id, .failed, &stats, dv);
+                    if (!fv.isOk()) {
+                        // `finishPlainGreedyStep` already drained and discarded any queued `t + 1`.
+                        if (pipe_inflight > 1) plain_discarded_steps += pipe_inflight - 1;
+                        pipe_inflight = 0;
+                        emitFinished(req.sink, req.id, .failed, &stats, fv);
                         return;
                     }
+                    pipe_inflight -= 1;
                     kv_pos += 1;
-                    const t_sc0 = nowNs();
-                    next_tok = tg_state.apply(sampleNextTokenTopKWithMasks(
-                        self.allocator,
-                        &self.sampler_scratch,
-                        tk_vals[0..k_req],
-                        tk_ids[0..k_req],
-                        req.sampling,
-                        .{ .model = self.model_suppress_mask },
-                        &rng,
-                    ));
-                    plain_sample_cpu_ns += nowNs() -| t_sc0;
                     plain_steps += 1;
+                    plain_pipelined_steps += 1;
+                    const applied_tok = tg_state.apply(raw_tok);
+                    // R2 commit rule: commit queued `t + 1` only when it fed the exact token the
+                    // synchronous path would feed (`applied_tok == raw_tok`).
+                    if (applied_tok != raw_tok and pipe_inflight > 0) {
+                        vtable_mod.discardPlainGreedyPending(self.model_handle, slot);
+                        plain_discarded_steps += pipe_inflight;
+                        pipe_inflight = 0;
+                    }
+                    next_tok = applied_tok;
                 } else {
-                    var d_logits: ?[]const f32 = null;
-                    const t_dg0 = nowNs();
-                    const dv = vtable_mod.decodeStepSlice(
-                        self.model_handle,
-                        slot,
-                        next_tok,
-                        &d_logits,
-                    );
-                    plain_dec_gpu_ns += nowNs() -| t_dg0;
-                    if (!dv.isOk()) {
-                        emitFinished(req.sink, req.id, .failed, &stats, dv);
-                        return;
+                    const topk_req = if (vtable_mod.supportsGpuTopK(self.model_handle))
+                        gpuTopKRequest(req.sampling, req.logprobs, self.model_info.vocab_size)
+                    else
+                        null;
+                    if (topk_req) |k_req| {
+                        var tk_vals: [MAX_GPU_TOPK]f32 = undefined;
+                        var tk_ids: [MAX_GPU_TOPK]i32 = undefined;
+                        const t_dg0 = nowNs();
+                        const dv = vtable_mod.decodeStepTopK(
+                            self.model_handle,
+                            slot,
+                            next_tok,
+                            k_req,
+                            tk_vals[0..k_req],
+                            tk_ids[0..k_req],
+                        );
+                        plain_dec_gpu_ns += nowNs() -| t_dg0;
+                        if (!dv.isOk()) {
+                            emitFinished(req.sink, req.id, .failed, &stats, dv);
+                            return;
+                        }
+                        kv_pos += 1;
+                        const t_sc0 = nowNs();
+                        next_tok = tg_state.apply(sampleNextTokenTopKWithMasks(
+                            self.allocator,
+                            &self.sampler_scratch,
+                            tk_vals[0..k_req],
+                            tk_ids[0..k_req],
+                            req.sampling,
+                            .{ .model = self.model_suppress_mask },
+                            &rng,
+                        ));
+                        plain_sample_cpu_ns += nowNs() -| t_sc0;
+                        plain_steps += 1;
+                    } else {
+                        var d_logits: ?[]const f32 = null;
+                        const t_dg0 = nowNs();
+                        const dv = vtable_mod.decodeStepSlice(
+                            self.model_handle,
+                            slot,
+                            next_tok,
+                            &d_logits,
+                        );
+                        plain_dec_gpu_ns += nowNs() -| t_dg0;
+                        if (!dv.isOk()) {
+                            emitFinished(req.sink, req.id, .failed, &stats, dv);
+                            return;
+                        }
+                        kv_pos += 1;
+                        cur_logits = d_logits;
+                        const t_sc0 = nowNs();
+                        next_tok = tg_state.apply(self.sampleNextToken(cur_logits, req.sampling, &rng));
+                        plain_sample_cpu_ns += nowNs() -| t_sc0;
+                        plain_steps += 1;
                     }
-                    kv_pos += 1;
-                    cur_logits = d_logits;
-                    const t_sc0 = nowNs();
-                    next_tok = tg_state.apply(self.sampleNextToken(cur_logits, req.sampling, &rng));
-                    plain_sample_cpu_ns += nowNs() -| t_sc0;
-                    plain_steps += 1;
                 }
             }
             if (plain_steps > 0 and req.sampling.temperature > 0.0) {
@@ -3052,6 +3123,20 @@ pub fn lastFusedMtpVerifyConsumedRoundsForTest(handle: *anyopaque) u64 {
     const rt = EngineHandles.acquireLive(handle) orelse return 0;
     defer EngineHandles.releaseLive(rt);
     return rt.last_fused_mtp_verify_consumed_rounds.load(.acquire);
+}
+
+/// Returns the count of pipelined 1-token-ahead plain greedy steps executed by the most recent request.
+pub fn lastPlainPipelinedStepsForTest(handle: *anyopaque) u64 {
+    const rt = EngineHandles.acquireLive(handle) orelse return 0;
+    defer EngineHandles.releaseLive(rt);
+    return rt.last_plain_pipelined_steps.load(.acquire);
+}
+
+/// Returns the count of discarded in-flight plain-greedy `t + 1` steps on the most recent request.
+pub fn lastPlainDiscardedStepsForTest(handle: *anyopaque) u64 {
+    const rt = EngineHandles.acquireLive(handle) orelse return 0;
+    defer EngineHandles.releaseLive(rt);
+    return rt.last_plain_discarded_steps.load(.acquire);
 }
 
 fn cContextFor(o: *const Open, out: *u32) callconv(.c) Verdict {
@@ -4725,6 +4810,29 @@ test "engine_entry: #18 gpuTopKRequest routes plain greedy to k=1 and keeps logp
     try testing.expectEqual(@as(?u32, null), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.7, .top_k = 0 }, 0, vocab));
     try testing.expectEqual(@as(?u32, null), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.7, .top_k = 65 }, 0, vocab));
     try testing.expectEqual(@as(?u32, null), Qwen4EngineRuntime.gpuTopKRequest(.{ .temperature = 0.0 }, 0, 0));
+}
+
+test "engine_entry: #3 shouldPipelinePlainGreedy accepts greedy only and falls back on sampled/logprobs/penalties" {
+    const testing = std.testing;
+    const vocab: u32 = 248320;
+
+    try testing.expect(Qwen4EngineRuntime.shouldPipelinePlainGreedy(.{ .temperature = 0.0 }, 0, vocab));
+    try testing.expect(Qwen4EngineRuntime.shouldPipelinePlainGreedy(.{ .temperature = -1.0 }, 0, vocab));
+    try testing.expect(Qwen4EngineRuntime.shouldPipelinePlainGreedy(.{ .temperature = 0.8, .top_k = 1 }, 0, vocab));
+    try testing.expect(Qwen4EngineRuntime.shouldPipelinePlainGreedy(.{ .temperature = 0.8, .top_k = 20, .min_p = 1.0 }, 0, vocab));
+
+    // Sampled, logprobs, penalties, logit_bias, and empty vocab fall back to today's synchronous path.
+    try testing.expect(!Qwen4EngineRuntime.shouldPipelinePlainGreedy(.{ .temperature = 0.7, .top_k = 20, .top_p = 0.95 }, 0, vocab));
+    try testing.expect(!Qwen4EngineRuntime.shouldPipelinePlainGreedy(.{ .temperature = 0.0 }, 1, vocab));
+    try testing.expect(!Qwen4EngineRuntime.shouldPipelinePlainGreedy(.{ .temperature = 0.0, .repeat_penalty = 1.1 }, 0, vocab));
+    try testing.expect(!Qwen4EngineRuntime.shouldPipelinePlainGreedy(.{ .temperature = 0.0, .frequency_penalty = 0.2 }, 0, vocab));
+    try testing.expect(!Qwen4EngineRuntime.shouldPipelinePlainGreedy(.{ .temperature = 0.0, .presence_penalty = 0.2 }, 0, vocab));
+    const bias = [_]engine_abi.Bias{.{ .token = 7, .bias = -2.0 }};
+    try testing.expect(!Qwen4EngineRuntime.shouldPipelinePlainGreedy(.{
+        .temperature = 0.0,
+        .logit_bias = Span(engine_abi.Bias).of(&bias),
+    }, 0, vocab));
+    try testing.expect(!Qwen4EngineRuntime.shouldPipelinePlainGreedy(.{ .temperature = 0.0 }, 0, 0));
 }
 
 test "engine_entry (#87): ToolGateState forces opener at token 0 and after think_end, truncates speculative verdict cleanly, and validates submit" {
