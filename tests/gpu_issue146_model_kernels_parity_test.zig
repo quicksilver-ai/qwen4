@@ -13,6 +13,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const quickmlx = @import("quickmlx");
 const qwen4_model = @import("qwen4_model");
 
@@ -573,7 +574,7 @@ test "issue #146 item 3: DenseSdpaTreeD256Core O4 NaN propagation and 0-ULP fini
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
             var enc = try cb.beginComputeConcurrent();
-            try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q1, km_v, vm_v, out1, scale, true, @intCast(total_k - 1), .mlx);
+            try qs_ops.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q1, km_v, vm_v, out1, scale, true, @intCast(total_k - 1), .mlx);
             enc.end();
             _ = try cb.commitAndWait();
 

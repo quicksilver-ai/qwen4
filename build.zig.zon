@@ -18,18 +18,18 @@
         "THIRD-PARTY-MLX.txt",
     },
     .dependencies = .{
-        // Single unified Quicksilver pin (Batches 28-31 main 22136798: runtime, op_contract,
-        // quickgroup_fusion, quickdraft, quickcache, qslifecycle, quickpack, fsopen, qs_nonfinite.h,
-        // and Engine/Model ABI; aligned 1:1 with turbonax for single-copy module identity).
+        // Single unified Quicksilver pin (Batches 28-37 main dfdc76d5: runtime, op_contract,
+        // quickgroup_fusion, quickgroup_ops_host, quickgroup_llm, quickdraft, quickcache,
+        // qslifecycle, quickpack, fsopen, qs_nonfinite.h, and Engine/Model ABI; aligned 1:1 with turbonax).
         .quicksilver = .{
-            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#22136798f44808276695e4e289e9f6e07c82588f",
-            .hash = "quicksilver-0.1.0-v3PSM2VYwQIDoDfeMpHz4WQt49GoQI31iH-RCi6gyMgl",
+            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#dfdc76d5dcfe71237c0ac21aea6ef2c1a730307f",
+            .hash = "quicksilver-0.1.0-v3PSM-Z5ywLhcdY-VOqzWZNo3c9k7mtcwwwr0BUSFD6-",
         },
-        // Single pinned TurboNAX main (aligned with unified quicksilver 22136798; includes #144, #148,
-        // #150, #142, #149, #153, #162, #163, #134, #166, #167, #170, #151, #155, #157, #177, #111, #179).
+        // Single pinned TurboNAX main (aligned with unified quicksilver dfdc76d5; includes Batches 1-4:
+        // #116, #131, #168, #174, #175, #180, #182, #183, #188, #191, #193, #194, #196, #198, #200).
         .turbonax = .{
-            .url = "git+https://github.com/davidtai/turbonax.git#42fa6f446c5e386ccdb68cf84513c2249355d2d4",
-            .hash = "turbonax-0.1.0-1X9VxM8khAGaqhxkdd_MOWOa9fL0wyC3kR_Wv1Pth3nD",
+            .url = "git+https://github.com/davidtai/turbonax.git#3c8fe2d9134e1ddb2e6e66094c4e1fd3b54f5e51",
+            .hash = "turbonax-0.1.0-1X9VxLdZoAEINMnpARAsLwi3HEwIgVwFd4a6fNsiLhJt",
         },
     },
 }

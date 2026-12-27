@@ -9,6 +9,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const qwen4 = @import("qwen4");
 const qwen4_model = @import("qwen4_model");
 
@@ -164,7 +165,7 @@ fn runCaseAndCompare(
         var cb = try ctx.beginCommandBuffer(false);
         errdefer cb.release();
         var enc = try cb.beginComputeConcurrent();
-        try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q1, km_v, vm_v, out1, scale, true, @intCast(total_k - 1), .mlx);
+        try qs_ops.ops.sdpa(ctx.dev, &ctx.pipelines, &enc, q1, km_v, vm_v, out1, scale, true, @intCast(total_k - 1), .mlx);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -181,7 +182,7 @@ fn runCaseAndCompare(
     }
 }
 
-test "DenseSdpaTreeD256 #84: 0-ULP bit-exact vs M=1 qs.ops.sdpa(.mlx) across linear & branching trees, 20-repeat determinism, and rt_jit==0" {
+test "DenseSdpaTreeD256 #84: 0-ULP bit-exact vs M=1 qs_ops.ops.sdpa(.mlx) across linear & branching trees, 20-repeat determinism, and rt_jit==0" {
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
     var ctx = qs.Context.init(std.testing.allocator) catch return error.SkipZigTest;
     defer ctx.deinit();

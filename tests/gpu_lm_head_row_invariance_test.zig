@@ -17,6 +17,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const qwen4 = @import("qwen4");
 const qwen4_model = @import("qwen4_model");
 
@@ -119,7 +120,7 @@ fn plantBf16NearTie(wq_t: qs.Tensor, ws_t: qs.Tensor, win: usize, win_val: f32) 
     return .{ .lo = lo, .hi = hi };
 }
 
-test "LM-head #84: direct HINT8 M=2,3,4,8 BF16-rounded logits match M=1 plain decode 0 diffs (+ unrounded mutant)" {
+test "LM-head #84: direct HINT8 M=2,3,4,8,9,12 BF16-rounded logits match M=1 plain decode 0 diffs (+ unrounded mutant)" {
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
     var ctx = qs.Context.init(std.testing.allocator) catch return error.SkipZigTest;
     defer ctx.deinit();
@@ -131,7 +132,7 @@ test "LM-head #84: direct HINT8 M=2,3,4,8 BF16-rounded logits match M=1 plain de
     const rt_before = ctx.dev.runtimeCompileCount();
 
     const ROWS: usize = 64;
-    const MAX_M: usize = 8;
+    const MAX_M: usize = 12;
 
     var w_arena = try ctx.createArena(640 * 1024 * 1024);
     defer w_arena.deinit();
@@ -181,7 +182,7 @@ test "LM-head #84: direct HINT8 M=2,3,4,8 BF16-rounded logits match M=1 plain de
         var enc = try cb.beginComputeConcurrent();
         try linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x0, lm_head, lb1, &act_cache, lin_sc);
         enc.memoryBarrierBuffers();
-        try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, lb1, lf1);
+        try qs_ops.ops.cast(ctx.dev, &ctx.pipelines, &enc, lb1, lf1);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -212,7 +213,7 @@ test "LM-head #84: direct HINT8 M=2,3,4,8 BF16-rounded logits match M=1 plain de
         var enc = try cb.beginComputeConcurrent();
         try linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, xr, lm_head, lb1, &act_cache, lin_sc);
         enc.memoryBarrierBuffers();
-        try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, lb1, lf1);
+        try qs_ops.ops.cast(ctx.dev, &ctx.pipelines, &enc, lb1, lf1);
         enc.memoryBarrierBuffers();
         _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(ctx.dev, &ctx.pipelines, &enc, .{
             .logits = lf1,
@@ -238,8 +239,9 @@ test "LM-head #84: direct HINT8 M=2,3,4,8 BF16-rounded logits match M=1 plain de
         ref_ids[r] = cpu_id;
     }
 
-    // 2. Direct served HINT8 BF16-rounded (`encodeHint8LmHeadDirectF32Rounded`) at M=2, 3, 4, 8.
-    for ([_]usize{ 2, 3, 4, 8 }) |m| {
+    // 2. Direct served HINT8 BF16-rounded (`encodeHint8LmHeadDirectF32Rounded`) at M=2, 3, 4, 8, 9, 12.
+    // M=9 and M=12 exercise `linear_dispatch`'s <=8-row F32 GEMV chunking (8+1 and 8+4).
+    for ([_]usize{ 2, 3, 4, 8, 9, 12 }) |m| {
         var diffs_cpu: usize = 0;
         var diffs_argmax: usize = 0;
         var diffs_topk1: usize = 0;

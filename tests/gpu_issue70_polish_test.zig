@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const qwen4 = @import("qwen4");
 const qwen4_model = @import("qwen4_model");
 
@@ -411,7 +412,7 @@ test "issue70 polish: branching-tree RoPE single-dispatch RowGatherF32 matches m
             // Legacy m-copy path: rope(m) + m separate copyStrided dispatches.
             var depth_ref_4d = try qs.Tensor.initContiguous(depth_ang_ref.mtlBuf(), depth_ang_ref.byteOffset(), depth_ang_ref.hostPtr(), &.{ 1, 1, m, 64 }, .float32);
             depth_ref_4d.owner = depth_ang_ref.owner;
-            try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, probe_t, depth_ref_4d, 64, false, theta, 1.0, kv_pos, .mlx);
+            try qs_ops.ops.rope(ctx.dev, &ctx.pipelines, &enc, probe_t, depth_ref_4d, 64, false, theta, 1.0, kv_pos, .mlx);
             enc.memoryBarrierBuffers();
             for (0..tc.depths.len) |r| {
                 const d_idx: usize = @intCast(tc.depths[r]);
@@ -421,7 +422,7 @@ test "issue70 polish: branching-tree RoPE single-dispatch RowGatherF32 matches m
                 const dst_adv = try out_ref.advanceBytes(r * 64 * 4);
                 var dst_row = try qs.Tensor.initContiguous(dst_adv.mtlBuf(), dst_adv.byteOffset(), dst_adv.hostPtr(), &.{ 1, 64 }, .float32);
                 dst_row.owner = dst_adv.owner;
-                try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, src_row, dst_row);
+                try qs_ops.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, src_row, dst_row);
             }
 
             // Optimized single-dispatch path: rope(n_depths) + 1 native .float32 encodeRowGatherF32 (F11).
@@ -429,7 +430,7 @@ test "issue70 polish: branching-tree RoPE single-dispatch RowGatherF32 matches m
             probe_nd.owner = probe_t.owner;
             var depth_opt_4d = try qs.Tensor.initContiguous(depth_ang_opt.mtlBuf(), depth_ang_opt.byteOffset(), depth_ang_opt.hostPtr(), &.{ 1, 1, n_depths, 64 }, .float32);
             depth_opt_4d.owner = depth_ang_opt.owner;
-            try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, probe_nd, depth_opt_4d, 64, false, theta, 1.0, kv_pos, .mlx);
+            try qs_ops.ops.rope(ctx.dev, &ctx.pipelines, &enc, probe_nd, depth_opt_4d, 64, false, theta, 1.0, kv_pos, .mlx);
             enc.memoryBarrierBuffers();
 
             var src_f32 = try qs.Tensor.initContiguous(depth_ang_opt.mtlBuf(), depth_ang_opt.byteOffset(), depth_ang_opt.hostPtr(), &.{ n_depths, 64 }, .float32);

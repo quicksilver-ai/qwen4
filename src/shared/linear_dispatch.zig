@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const turbonax_dense_int8 = @import("turbonax_dense_int8");
 const turbonax_quant = @import("turbonax_quant");
@@ -54,6 +55,28 @@ pub fn firstUnservedRows(
         if (plan.scratch_bytes > scratch_bytes) return m;
     }
     return null;
+}
+
+/// Tile of turbonax's narrow INT8 dense core, read from the graph that generates the kernel.
+const NARROW_TILE = blk: {
+    @setEvalBranchQuota(200_000);
+    for (turbonax_nax_int8.graphs.GRAPHS) |entry| {
+        if (std.mem.eql(u8, entry.graph.single.id(), "nax_int8_narrow_m16_bn64_bf16")) break :blk entry.graph.single.matmul.tile_config;
+    }
+    @compileError("turbonax has no narrow INT8 dense graph");
+};
+
+/// The INT8 dense core for `m` rows and `n` output columns. The narrow core takes at most one tile
+/// of rows and writes only whole tiles of columns; every other shape needs the 64-row core.
+pub fn denseCoreFor(m: u32, n: u32) turbonax_nax_int8.generic_dispatch.CoreKind {
+    return if (m <= NARROW_TILE.bm and n % NARROW_TILE.bn == 0) .narrow_m16_bn64 else .dense_bm64;
+}
+
+test "linear_dispatch: denseCoreFor takes the narrow core only for few rows and whole column tiles" {
+    try std.testing.expectEqual(.narrow_m16_bn64, denseCoreFor(1, 64));
+    try std.testing.expectEqual(.narrow_m16_bn64, denseCoreFor(16, 2048));
+    try std.testing.expectEqual(.dense_bm64, denseCoreFor(17, 2048));
+    for ([_]u32{ 1, 32, 63, 65, 96 }) |n| try std.testing.expectEqual(.dense_bm64, denseCoreFor(16, n));
 }
 
 pub const ActCache = struct {
@@ -103,7 +126,7 @@ pub fn encodeEmbedTake(
             );
         },
         .bf16 => |emb| {
-            try qs.ops.embedTake(dev, cache, enc, emb, tok_ids, out_2d);
+            try qs_ops.ops.embedTake(dev, cache, enc, emb, tok_ids, out_2d);
         },
     }
 }
@@ -159,10 +182,10 @@ pub fn encodeEmbedTakeTile(
             bcast.ndim = 3;
             bcast.shape = .{ m, @intCast(hc_cnt), h, 0, 0, 0, 0, 0 };
             bcast.strides = .{ @as(i64, h), 0, 1, 0, 0, 0, 0, 0 };
-            try qs.ops.copyStrided(dev, cache, enc, bcast, out_3d);
+            try qs_ops.ops.copyStrided(dev, cache, enc, bcast, out_3d);
         },
         .bf16 => |emb| {
-            try qs.ops.embedTakeTile(dev, cache, enc, emb, tok_ids, out_3d, hc_cnt);
+            try qs_ops.ops.embedTakeTile(dev, cache, enc, emb, tok_ids, out_3d, hc_cnt);
         },
     }
 }
@@ -184,14 +207,14 @@ pub fn encodeLinear(
 
     switch (weight) {
         .bf16 => |w| {
-            const split_floats = if (dev.info.supportsNax()) qs.mlx_nax_gemm.splitKScratchElemsFor(@intCast(m), @intCast(w.shape[0]), @intCast(w.shape[1]), true) else 0;
+            const split_floats = if (dev.info.supportsNax()) qs_ops.mlx_nax_gemm.splitKScratchElemsFor(@intCast(m), @intCast(w.shape[0]), @intCast(w.shape[1]), true) else 0;
             if (split_floats > 0) if (scratch.affine_splitk_scratch) |sk| {
                 // Stock MLX splits K at these row counts, which rounds differently from one pass.
-                try qs.mlx_nax_gemm.bf16GemmMlxNax(dev, cache, enc, x, w, y_out, sk, true, .mlx);
+                try qs_ops.mlx_nax_gemm.bf16GemmMlxNax(dev, cache, enc, x, w, y_out, sk, true, .mlx);
                 enc.memoryBarrierBuffers();
                 return;
             };
-            try qs.ops.bf16GemmNt(dev, cache, enc, x, w, y_out, .mlx);
+            try qs_ops.ops.bf16GemmNt(dev, cache, enc, x, w, y_out, .mlx);
         },
         .affine => |af| {
             const fmt: turbonax_nax_bf16.AffineFormat = .{ .bits = af.bits, .group_size = af.group_size };
@@ -226,7 +249,7 @@ pub fn encodeLinear(
                 const can_mlx_qmm = !scratch.q4_force_row_inv and
                     x.dtype == .bfloat16 and y_out.dtype == .bfloat16 and
                     q4.scales.dtype == .bfloat16 and q4.biases.dtype == .bfloat16 and
-                    qs.mlx_nax_qmm.scratchBytesNeeded(
+                    qs_ops.mlx_nax_qmm.scratchBytesNeeded(
                         dev,
                         m_u32,
                         n_u32,
@@ -239,7 +262,7 @@ pub fn encodeLinear(
                 if (can_mlx_qmm) {
                     // Row-reusing MLX Q4-G64 GEMM (`affine_qmv_nax` for M=4..16, N>=512, K>=1024;
                     // `qmv_wide` for M=2..3) — loads weights ONCE across all M rows instead of M times.
-                    try qs.ops.q4G64Gemm(dev, cache, enc, x, q4.w_q, q4.scales, q4.biases, y_out, .mlx);
+                    try qs_ops.ops.q4G64Gemm(dev, cache, enc, x, q4.w_q, q4.scales, q4.biases, y_out, .mlx);
                 } else {
                     if (!scratch.q4_force_row_inv) {
                         try fallback_guard.guardSlowFallbackRaw(.q4_g64_row_inv_fallback, @max(n_u32, k_u32) >= 2048, null, m_u32, "q4_g64", "q4_row_inv_unaligned");
@@ -270,7 +293,8 @@ pub fn encodeLinear(
             const m_u32: u32 = @intCast(m);
             const n_u32: u32 = @intCast(n_out);
             const k_u32: u32 = @intCast(k_in);
-            const is_lm_head = turbonax_nax_int8.dispatch.isServedLmHeadPair(m_u32, n_u32, k_u32, y_out.dtype);
+            const lm_head_check_m: u32 = if (y_out.dtype == .float32) @min(m_u32, 8) else m_u32;
+            const is_lm_head = turbonax_nax_int8.dispatch.isServedLmHeadPair(lm_head_check_m, n_u32, k_u32, y_out.dtype);
             const use_main_gemv = m_u32 <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM and
                 n_out > 0 and k_in > 0 and k_u32 <= turbonax_nax_int8.dispatch.MAX_GEMV_K and @mod(k_in, 256) == 0 and
                 (is_lm_head or (y_out.dtype == .bfloat16 and n_u32 <= turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N));
@@ -295,12 +319,42 @@ pub fn encodeLinear(
                 };
                 if (use_main_gemv) {
                     qwen4_model.kernel_hook.emit(.{ .kernel = "tnx_nax_int8_gemv", .stage = "linear", .m_rows = m_u32 });
-                    _ = try turbonax_nax_int8.encodeGemv(dev, cache, enc, .{
-                        .x_in = x_rot,
-                        .w_q = h8.w_q,
-                        .w_s = h8.w_s,
-                        .y_out = y_out,
-                    });
+                    // F32 GEMV (`bm9..bm12`) is retired: chunk F32 rows at `<= 8` through `bm1..bm8`.
+                    const max_chunk: u32 = if (y_out.dtype == .float32) 8 else turbonax_nax_int8.dispatch.MAX_COMPILED_BM;
+                    if (m_u32 <= max_chunk) {
+                        _ = try turbonax_nax_int8.encodeGemv(dev, cache, enc, .{
+                            .x_in = x_rot,
+                            .w_q = h8.w_q,
+                            .w_s = h8.w_s,
+                            .y_out = y_out,
+                        });
+                    } else {
+                        const x_row_bytes: usize = @as(usize, k_u32) * x_rot.dtype.byteSize();
+                        const y_row_bytes: usize = @as(usize, n_u32) * y_out.dtype.byteSize();
+                        var row: u32 = 0;
+                        while (row < m_u32) {
+                            const chunk: u32 = @min(max_chunk, m_u32 - row);
+                            var x_sub = try x_rot.advanceBytes(@as(usize, row) * x_row_bytes);
+                            x_sub.ndim = 2;
+                            x_sub.shape[0] = @intCast(chunk);
+                            x_sub.shape[1] = k_in;
+                            x_sub.strides[0] = k_in;
+                            x_sub.strides[1] = 1;
+                            var y_sub = try y_out.advanceBytes(@as(usize, row) * y_row_bytes);
+                            y_sub.ndim = 2;
+                            y_sub.shape[0] = @intCast(chunk);
+                            y_sub.shape[1] = n_out;
+                            y_sub.strides[0] = n_out;
+                            y_sub.strides[1] = 1;
+                            _ = try turbonax_nax_int8.encodeGemv(dev, cache, enc, .{
+                                .x_in = x_sub,
+                                .w_q = h8.w_q,
+                                .w_s = h8.w_s,
+                                .y_out = y_sub,
+                            });
+                            row += chunk;
+                        }
+                    }
                 } else {
                     try fallback_guard.guardSlowFallbackRaw(.linear_staging_gemv, @max(n_u32, k_u32) >= 2048, null, m_u32, "hint8", "tnx_staging_int8_gemv");
                     _ = try turbonax_nax_int8.generic_dispatch.encodeGemv(
@@ -370,12 +424,11 @@ pub fn encodeLinear(
                     });
                 } else {
                     try fallback_guard.guardSlowFallbackRaw(.linear_staging_dense, @max(n_u32, k_u32) >= 2048, null, m_u32, "hint8", "tnx_staging_int8_dense");
-                    const core: turbonax_nax_int8.generic_dispatch.CoreKind = if (m <= 16 and (n_u32 % 64) == 0) .narrow_m16_bn64 else .dense_bm64;
                     _ = try turbonax_nax_int8.generic_dispatch.encodeDense(
                         dev,
                         cache,
                         enc,
-                        core,
+                        denseCoreFor(m_u32, n_u32),
                         act,
                         .{ .i8_b256f = .{ .w_q = h8.w_q, .w_s = h8.w_s } },
                         .none,

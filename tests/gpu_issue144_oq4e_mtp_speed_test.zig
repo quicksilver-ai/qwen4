@@ -21,6 +21,7 @@
 const std = @import("std");
 const testing = std.testing;
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const qwen4 = @import("qwen4");
 const qwen4_model = @import("qwen4_model");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
@@ -563,12 +564,12 @@ test "qwen4 #144 GPU parity: encodeMtpOq4ePrepQk decoupled rope_pos vs encodeOq4
         live_k.shape[2] = @intCast(live_len);
         var live_v = v_cache_ref;
         live_v.shape[2] = @intCast(live_len);
-        try qs.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, live_k, live_v, k_cat, v_cat, 0);
+        try qs_ops.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, live_k, live_v, k_cat, v_cat, 0);
         var ref_k1 = try k_cache_ref.advanceBytes(@as(usize, rope_pos) * 256 * 2);
         ref_k1.shape[2] = 1;
         var ref_v1 = try v_cache_ref.advanceBytes(@as(usize, rope_pos) * 256 * 2);
         ref_v1.shape[2] = 1;
-        try qs.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, ref_k1, ref_v1, k_cat, v_cat, live_len);
+        try qs_ops.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, ref_k1, ref_v1, k_cat, v_cat, live_len);
         enc.memoryBarrierBuffers();
 
         // Zero-copy dense SDPA directly on `k_cache_zc`/`v_cache_zc` vs explicit `k_cat`/`v_cat`.
