@@ -2911,6 +2911,8 @@ pub const ServeLimits = struct {
     profile: turbonax_nax_bf16.affine_matmul.DeviceProfile,
     /// Most rows one trunk step encodes (prefill chunk or verify step).
     max_rows: u32,
+    /// Most rows one MTP observe pass encodes.
+    max_observe_rows: u32 = drafter_mtp.MIN_OBSERVE_ROWS,
 };
 
 pub const PlannedWeights = struct {
@@ -3395,7 +3397,7 @@ fn checkServable(w: *const LoadedQwen4Weights, cfg: config.Config, limits: Serve
 
         // 1. MTP observe steps (pass `MTP_SPLITK_FLOATS` split-K scratch).
         var mtp = trunk;
-        mtp.rows = @min(limits.max_rows, drafter_mtp.MAX_OBSERVE_ROWS);
+        mtp.rows = @min(limits.max_rows, limits.max_observe_rows);
         mtp.splitk_floats = linear_dispatch.MTP_SPLITK_FLOATS;
         mtp.seen_len = 0;
         try mtp.checkBlock(MtpTensorBlock, t, t.prefix);

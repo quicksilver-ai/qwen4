@@ -17,6 +17,7 @@ const turbonax_quant = @import("turbonax_quant");
 const turbonax_nax_bf16 = @import("turbonax_nax_bf16");
 const qwen4 = @import("qwen4");
 const oq4e_pack_layout = @import("oq4e_pack_layout.zig");
+const mtp_observe_rows = @import("mtp_observe_rows.zig");
 const qwen4_model = @import("qwen4_model");
 
 const V1_DFLASH2_REF_MSL =
@@ -15413,8 +15414,17 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
         );
     }
 
-    // NB1: prove 0-ULP bit-equality between 512-row single-chunk observe (old 1024-row cap) and
-    // 256+256 chunked observe (new `MAX_OBSERVE_ROWS = 256`) on HINT8 MTP KV/QSA state.
+    // #145: the observe passes of the load plan leave the same state as passes of 256 rows.
+    {
+        const cfg = try qwen4.config.parseConfigJson(alloc, cfg_json);
+        var exec = try qwen4.metal_executor.MetalExecutor.init(alloc, dir, cfg, .hint8, 8192, 4096, 1, 16 * 1024 * 1024 * 1024, null, null);
+        defer exec.deinit();
+        var long: [4096 + 1701]u32 = undefined;
+        for (&long, 0..) |*t, i| t.* = @intCast(splitmix64(0x145 +% @as(u64, i)) % 512);
+        try mtp_observe_rows.expectSameState(alloc, &exec, null, &long, .same_bits, "hint8");
+    }
+
+    // NB1: prove 0-ULP bit-equality between a 512-row observe pass and 256+256 rows on HINT8 MTP KV/QSA state.
     {
         const cfg = try qwen4.config.parseConfigJson(alloc, cfg_json);
         var exec = try qwen4.metal_executor.MetalExecutor.init(
@@ -15500,7 +15510,7 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
             );
             enc.memoryBarrierBuffers();
             sc.rewind(sc_base);
-            // Candidate: two 256-row chunks (`MAX_OBSERVE_ROWS = 256`)
+            // Candidate: two 256-row passes
             const half: usize = 256;
             const h_lo = try viewT(h_all, 0, &.{ 256, kh }, .bfloat16);
             const h_hi = try viewT(h_all, half * @as(usize, @intCast(kh)) * 2, &.{ 256, kh }, .bfloat16);

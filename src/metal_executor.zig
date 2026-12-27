@@ -1927,6 +1927,9 @@ pub const MetalExecutor = struct {
         resolved_chunk: u32,
         /// The largest chunk whose row counts all have a kernel in this pack.
         largest_served_chunk: u32,
+        /// Most rows in one MTP observe pass, and the largest size that the pack has kernels for.
+        mtp_observe_rows: u32 = drafter_mtp.MIN_OBSERVE_ROWS,
+        largest_served_observe_rows: u32,
         context_window: u32,
         prefix: []const u8,
         load_opts: model_weights.LoadOptions,
@@ -1987,6 +1990,7 @@ pub const MetalExecutor = struct {
 
             var drafter_standalone_scratch: u64 = 0;
             var drafter_chained_scratch: u64 = 0;
+            var mtp_observe_rows: u32 = drafter_mtp.MIN_OBSERVE_ROWS;
             if (self.df2_plan) |dp| {
                 const max_append_rows = @min(dp.config.sliding_window, @max(chunk, MAX_STEP_TOKENS));
                 const app_b = drafter_dflash2.maxAppendScratchBytes(dp.config, self.active_route, max_append_rows);
@@ -1994,53 +1998,29 @@ pub const MetalExecutor = struct {
                 drafter_standalone_scratch = app_b;
                 drafter_chained_scratch = app_b + drf_b;
             } else if (self.state_spec.has_mtp) {
-                drafter_chained_scratch = drafter_mtp.requiredChainedScratchBytes(.{
+                var mtp_spec: drafter_mtp.MtpScratchSpec = .{
                     .cfg = cfg,
                     .active_route = self.active_route,
                     .max_prefill_chunk = chunk,
                     .context_window = self.context_window,
                     .sh_inter = self.sh_inter,
-                });
+                };
+                drafter_chained_scratch = drafter_mtp.requiredChainedScratchBytes(mtp_spec);
+                // Larger observe passes are free as long as they fit into the scratch of the trunk step.
+                const smallest_total = self.scratchBytes(chunk, MAX_STEP_TOKENS, 0, drafter_chained_scratch);
+                for (drafter_mtp.OBSERVE_ROWS) |rows| {
+                    if (rows > self.largest_served_observe_rows or rows / 2 >= chunk) continue;
+                    mtp_spec.observe_rows = rows;
+                    const chained = drafter_mtp.requiredChainedScratchBytes(mtp_spec);
+                    if (self.scratchBytes(chunk, MAX_STEP_TOKENS, 0, chained) > smallest_total) continue;
+                    mtp_observe_rows = rows;
+                    drafter_chained_scratch = chained;
+                    break;
+                }
             }
 
-            try memory.add(.scratch, forward_dataflow.computeExecutorScratchBytesFull(
-                cfg,
-                self.active_route,
-                self.context_window,
-                chunk,
-                MAX_STEP_TOKENS,
-                self.gdn_hv,
-                self.gdn_hk,
-                self.gdn_dk,
-                self.sh_inter,
-                self.ple_emb_dim,
-                self.ple_k_size,
-                self.has_ple_layer,
-                self.ple_n_heads,
-                self.fast_caps,
-                drafter_standalone_scratch,
-                drafter_chained_scratch,
-                prefill_router,
-            ));
-            const plain_scratch_one_bytes = forward_dataflow.computeExecutorScratchBytesFull(
-                cfg,
-                self.active_route,
-                self.context_window,
-                1,
-                1,
-                self.gdn_hv,
-                self.gdn_hk,
-                self.gdn_dk,
-                self.sh_inter,
-                self.ple_emb_dim,
-                self.ple_k_size,
-                self.has_ple_layer,
-                self.ple_n_heads,
-                self.fast_caps,
-                0,
-                0,
-                prefill_router,
-            );
+            try memory.add(.scratch, self.scratchBytes(chunk, MAX_STEP_TOKENS, drafter_standalone_scratch, drafter_chained_scratch));
+            const plain_scratch_one_bytes = self.scratchBytes(1, 1, 0, 0);
             for (0..PLAIN_SCRATCH_ARENAS) |_| try memory.add(.plain_scratch, plain_scratch_one_bytes);
 
             // Prove inside `planOpen` (before allocating or reading weights) that `scratch_bytes`
@@ -2111,8 +2091,31 @@ pub const MetalExecutor = struct {
 
             self.memory = memory;
             self.resolved_chunk = chunk;
+            self.mtp_observe_rows = mtp_observe_rows;
             self.drafter_standalone_scratch_bytes = drafter_standalone_scratch;
             self.drafter_chained_scratch_bytes = drafter_chained_scratch;
+        }
+
+        fn scratchBytes(self: *const OpenPlan, chunk: u32, step_tokens: u32, drafter_standalone: u64, drafter_chained: u64) u64 {
+            return forward_dataflow.computeExecutorScratchBytesFull(
+                self.resolved_cfg,
+                self.active_route,
+                self.context_window,
+                chunk,
+                step_tokens,
+                self.gdn_hv,
+                self.gdn_hk,
+                self.gdn_dk,
+                self.sh_inter,
+                self.ple_emb_dim,
+                self.ple_k_size,
+                self.has_ple_layer,
+                self.ple_n_heads,
+                self.fast_caps,
+                drafter_standalone,
+                drafter_chained,
+                self.load_opts.prefill_router,
+            );
         }
 
         /// Takes the largest size of `route.PREFILL_CHUNKS` that the pack can run and that fits `limit`
@@ -2368,6 +2371,13 @@ pub const MetalExecutor = struct {
             if (chunk <= first_chunk) break;
             if (try model_weights.servesRows(weights, resolved_cfg, .{ .profile = profile, .max_rows = chunk })) {
                 largest_served_chunk = chunk;
+                break;
+            }
+        };
+        var largest_served_observe_rows: u32 = drafter_mtp.MIN_OBSERVE_ROWS;
+        if (weights.mtp != null and mtp_depth > 0) for (drafter_mtp.OBSERVE_ROWS) |rows| {
+            if (try model_weights.servesRows(weights, resolved_cfg, .{ .profile = profile, .max_rows = rows, .max_observe_rows = rows })) {
+                largest_served_observe_rows = rows;
                 break;
             }
         };
@@ -2635,6 +2645,7 @@ pub const MetalExecutor = struct {
             .resolved_ple_mode = ple_mode,
             .resolved_chunk = first_chunk,
             .largest_served_chunk = largest_served_chunk,
+            .largest_served_observe_rows = largest_served_observe_rows,
             .context_window = context_window,
             .prefix = prefix,
             .load_opts = load_opts,
@@ -3090,6 +3101,9 @@ pub const MetalExecutor = struct {
 
         var state_sink: StateArenaSink = .{ .load = &state_arena };
         const slot_states = try buildSlotStatesWithSink(allocator, &state_sink, state_spec);
+        for (slot_states) |*sl| if (sl.mtp) |*mtp_st| {
+            mtp_st.observe_rows = open_plan.mtp_observe_rows;
+        };
         errdefer {
             for (slot_states) |*sl| freeSlotStateSlices(allocator, sl);
             allocator.free(slot_states);

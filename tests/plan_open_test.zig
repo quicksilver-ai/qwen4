@@ -1728,6 +1728,39 @@ test "planOpen: without an option the prefill chunk is the largest size that fit
     try testing.expectEqual(Mode.cached, cached.mode);
 }
 
+test "planOpen (#145): a large prefill chunk gives larger MTP observe passes, without more scratch" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const fd = qwen4.routes.forward_dataflow;
+    const mtp = qwen4.drafter_mtp;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg_json = try writeOq4eHeaderDir(a, tmp.dir, io, .{});
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+    const context: u32 = 32768;
+    for ([_]struct { chunk: u32, rows: u32 }{
+        .{ .chunk = 100, .rows = 256 },
+        .{ .chunk = 512, .rows = 256 },
+        .{ .chunk = 2048, .rows = 512 },
+        .{ .chunk = 8192, .rows = 2048 },
+        .{ .chunk = 18432, .rows = 4096 },
+    }) |tc| {
+        var p = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .oq4e, .auto, null, context, tc.chunk, .bf16, 1, 0, 0, null, null, true, null, null);
+        defer p.deinit();
+        try testing.expectEqual(tc.rows, p.mtp_observe_rows);
+        var spec: mtp.MtpScratchSpec = .{ .cfg = p.resolved_cfg, .active_route = .oq4e, .max_prefill_chunk = tc.chunk, .context_window = context, .sh_inter = p.sh_inter };
+        const with_256 = mtp.requiredChainedScratchBytes(spec);
+        spec.observe_rows = tc.rows;
+        try testing.expectEqual(mtp.requiredChainedScratchBytes(spec), p.drafter_chained_scratch_bytes);
+        const scratch_256 = fd.computeExecutorScratchBytesFull(p.resolved_cfg, .oq4e, context, tc.chunk, exec_mod.MAX_STEP_TOKENS, p.gdn_hv, p.gdn_hk, p.gdn_dk, p.sh_inter, p.ple_emb_dim, p.ple_k_size, p.has_ple_layer, p.ple_n_heads, p.fast_caps, 0, with_256, .bf16);
+        try testing.expectEqual(std.mem.alignForward(u64, scratch_256, 16384), p.memory.bytes(.scratch));
+    }
+}
+
 test "planOpen: a pack that cannot run a large prefill chunk gets a smaller one, not a refusal" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

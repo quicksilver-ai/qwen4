@@ -43,9 +43,12 @@ pub const MtpError = forward_dataflow.DataflowError || error{
 /// Unlike `qs.Arena.restore()` (which enforces cross-CB `waitForReuse()` and returns `Error.Busy`
 /// while an encoder is open), `ScratchCursor.rewind()` safely reuses scratch across sequential
 /// chunks inside ONE CommandBuffer after `enc.memoryBarrierBuffers()`.
-/// Rows one MTP observe step covers; the next step takes the rest.
-/// Unified across HINT8 and oQ4e (256 rows -> ~58 MiB HINT8 / ~68 MiB oQ4e, 0-ULP identical to larger chunks).
-pub const MAX_OBSERVE_ROWS: u32 = 256;
+/// Rows that one MTP observe pass can cover, the largest first; the next pass takes the rest. A pass reuses the
+/// scratch of the finished trunk step, so `MetalExecutor.OpenPlan` takes the largest size that needs no more
+/// scratch than the last one. A pass needs about 0.23 MiB for each row, and oQ4e 8 MiB more.
+pub const OBSERVE_ROWS = [_]u32{ 4096, 2048, 1024, 512, MIN_OBSERVE_ROWS };
+pub const MIN_OBSERVE_ROWS = spec_decode.MIN_OBSERVE_ROWS;
+pub const MAX_OBSERVE_ROWS: u32 = OBSERVE_ROWS[0];
 
 pub const ScratchCursor = struct {
     arena: ?*const qs.Arena,
@@ -876,7 +879,7 @@ pub fn encodeObserveTrunk(
 
     const obs_mark = scratch.save();
     _ = active_route;
-    const max_obs_chunk: usize = MAX_OBSERVE_ROWS;
+    const max_obs_chunk: usize = mtp_st.observe_rows;
     var qsa_offs_cursor: usize = 0;
     if (pos_offset > 0 and cur.has_last_stream and cur.last_pos + 1 == pos_offset) {
         if (m_u32 == 1) {
@@ -1339,6 +1342,8 @@ pub const MtpScratchSpec = struct {
     cfg: config.Config,
     active_route: route.ActiveRoute,
     max_prefill_chunk: u32,
+    /// The size of `OBSERVE_ROWS` in use.
+    observe_rows: u32 = spec_decode.MIN_OBSERVE_ROWS,
     context_window: u32,
     sh_inter: u32 = 0,
     /// When null, takes the conservative max over `{false, true}`.
@@ -1405,10 +1410,10 @@ pub fn requiredChainedScratchBytes(spec: MtpScratchSpec) u64 {
         peak = @max(peak, cur.high_water);
     }
 
-    // 2. `encodeObserveTrunk` chunk (`<= MAX_OBSERVE_ROWS`, rewound between chunks).
+    // 2. `encodeObserveTrunk` pass (`<= observe_rows`, rewound between passes).
     //    Also check `min(obs_rows, 16)` so `use_dec_fused` (`<= 16`) vs `use_pf_fused` (`> 16`)
-    //    allocations are strictly covered for every chunk size `1..MAX_OBSERVE_ROWS`.
-    const obs_rows: u32 = @min(@max(spec.max_prefill_chunk, 1), MAX_OBSERVE_ROWS);
+    //    allocations are strictly covered for every pass of `1..observe_rows`.
+    const obs_rows: u32 = @min(@max(spec.max_prefill_chunk, 1), spec.observe_rows);
     const flat_opts: []const bool = if (spec.fc_hid_flat) |f| (if (f) &.{true} else &.{false}) else &.{ false, true };
     for (flat_opts) |fc_flat| {
         for ([_]u32{ obs_rows, @min(obs_rows, 16) }) |r_obs| {
@@ -2647,22 +2652,21 @@ test "drafter_mtp: requiredChainedScratchBytes is single-owner zero-drift upper 
         .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
     };
 
-    try testing.expectEqual(@as(u32, 256), MAX_OBSERVE_ROWS);
-
     for ([_]route.ActiveRoute{ .hint8, .oq4e }) |rt| {
-        for ([_]u32{ 512, 2048, 18432 }) |chunk| {
+        for ([_]u32{ 512, 2048, 18432 }) |chunk| for (OBSERVE_ROWS) |observe_rows| {
             const spec: MtpScratchSpec = .{
                 .cfg = cfg,
                 .active_route = rt,
                 .max_prefill_chunk = chunk,
+                .observe_rows = observe_rows,
                 .context_window = 32768,
                 .sh_inter = 512,
             };
             const planned = requiredChainedScratchBytes(spec);
 
-            // Verify every runtime observe chunk size `1..min(chunk, MAX_OBSERVE_ROWS)` fits strictly inside `planned`.
+            // Verify every runtime observe pass of `1..min(chunk, observe_rows)` rows fits strictly inside `planned`.
             for ([_]bool{ false, true }) |fc_flat| {
-                for ([_]u32{ 1, 64, 65, @min(chunk, MAX_OBSERVE_ROWS) }) |s_rows| {
+                for ([_]u32{ 1, 64, 65, @min(chunk, observe_rows) }) |s_rows| {
                     var obs_cur = ScratchCursor.initPlan();
                     _ = try allocObservePairScratch(&obs_cur, cfg, rt == .oq4e, s_rows, fc_flat, false, null, null, null, 3, (3 + s_rows) / 4);
                     try testing.expect(obs_cur.high_water <= planned);
@@ -2672,7 +2676,7 @@ test "drafter_mtp: requiredChainedScratchBytes is single-owner zero-drift upper 
             var add4_cur = ScratchCursor.initPlan();
             _ = try add4_cur.allocTensor(&.{ @intCast(chunk), 4, 2048 }, .bfloat16);
             try testing.expect(add4_cur.high_water <= planned);
-        }
+        };
     }
 
     // Sanity bounds at chunk=512/2048: HINT8 ~57-58 MiB (replaces broken 16 MiB), oQ4e ~66 MiB (saves 2 MiB via #144 strided broadcast).
