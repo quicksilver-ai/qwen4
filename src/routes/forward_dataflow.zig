@@ -6445,7 +6445,7 @@ pub fn encodeForwardStepIntoEncoder(
                 });
                 enc.memoryBarrierBuffers();
             } else if (use_gdn_verify_1disp) {
-                // Strictly READ-ONLY speculative verify GDN (`encodeVerify1Disp` linear TL=2..8 or
+                // Strictly READ-ONLY speculative verify GDN (`encodeVerify1DispSplit2Disp` linear TL=2..8 or
                 // `encodeVerify1DispTree` branching tree TL=3..8): live `gdn_conv_in`/`gdn_st_in`
                 // are never mutated. Emits replay prework into `vc.gdn_{pk,pv,pg,conv_in}`.
                 const vc = &slot_state.verify_capture.?;
@@ -6482,7 +6482,7 @@ pub fn encodeForwardStepIntoEncoder(
                     });
                     vc_gdn_full_accept = false;
                 } else {
-                    _ = try turbonax_gdn.encodeVerify1Disp(dev, pcache, enc, .{
+                    _ = try turbonax_gdn.encodeVerify1DispSplit2Disp(dev, pcache, enc, .{
                         .qkv = gdn_qkvz.?,
                         .x_in = mixed,
                         .w_ab = g.in_proj_ab_t.?.raw,
@@ -6495,6 +6495,7 @@ pub fn encodeForwardStepIntoEncoder(
                         .k_scale = weights.gdn_k_scale_bf16.?,
                         .z_buf = gdn_qkvz.?,
                         .norm_w = g.norm_w,
+                        .y_scratch = gdn_y,
                         .x_rot = y_rot,
                         .pk = pk_v,
                         .pv = pv_v,
@@ -7012,6 +7013,21 @@ pub fn encodeForwardStepIntoEncoder(
                 m_u32 <= turbonax_qsa.attn_prefill_qkv_prep.MAX_SEQ_LEN and
                 rotary_dim == turbonax_qsa.attn_prefill_qkv_prep.ROPE_DIMS and
                 qsa_attn_qq != null and qsa_attn_qs != null;
+            const use_prefill_gate_quant_epi = active_route == .hint8 and f.o_proj == .hint8 and
+                hq == turbonax_qsa.attn_prefill_qkv_prep.HQ_SERVED and
+                hd == turbonax_qsa.attn_prefill_qkv_prep.HEAD_DIM and
+                m_u32 > turbonax_nax_int8.dispatch.MAX_COMPILED_BM and
+                m_u32 <= turbonax_qsa.attn_prefill_epilogue.MAX_M and
+                dev.info.supportsNax() and
+                turbonax_dense_int8.dense_fold.isSupportedShape(@intCast(f.o_proj.hint8.w_q.shape[0]), @intCast(f.o_proj.hint8.w_q.shape[1])) and
+                lin_sc_attn.quant_i8 != null and lin_sc_attn.quant_s != null;
+            const use_prefill_qkv_prep_bf16 = use_joined_qkvi and !use_sparse_qsa and
+                use_prefill_gate_quant_epi and
+                hkv == turbonax_qsa.attn_prefill_qkv_prep.HK_SERVED and
+                m_u32 >= turbonax_qsa.attn_prefill_qkv_prep.MIN_SEQ_LEN and
+                m_u32 <= turbonax_qsa.attn_prefill_qkv_prep.MAX_SEQ_LEN and
+                rotary_dim == turbonax_qsa.attn_prefill_qkv_prep.ROPE_DIMS and
+                attn_q_rot != null;
 
             var did_prep_idx_q = false;
             var did_prequant_q = false;
@@ -7498,6 +7514,32 @@ pub fn encodeForwardStepIntoEncoder(
                 try qs_ops.ops.stridedSliceCopyBf16(dev, pcache, enc, qkvi_buf, qsa_k_raw, m_u32, 77, 76, 1, 128);
                 enc.memoryBarrierBuffers();
                 did_prequant_q = true;
+            } else if (use_prefill_qkv_prep_bf16) {
+                // Fused dense prefill QKV prep (`turbonax#183` `encodeAttnPrefillQkvPrepKvBf16`, 64 <= M <= 2051):
+                // replaces `encodeQkviSplit` + 2x `rmsNorm` + 2x `rope` + `kvAppendPairBf16` (6 launches -> 1).
+                // Epilogue reads `q_gate` directly from `qkvi_buf` via `encodeAttnGateMulQuantPrefill`.
+                const qkvi_buf = sc.attn_qkvi.?;
+                try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.joined_qkvi.?, qkvi_buf, &attn_cache, lin_sc_h);
+                enc.memoryBarrierBuffers();
+                _ = try turbonax_qsa.encodeAttnPrefillQkvPrepKvBf16(dev, pcache, enc, .{
+                    .q_proj = qkvi_buf,
+                    .k_proj = qkvi_buf,
+                    .v_proj = qkvi_buf,
+                    .q_norm = f.q_norm,
+                    .k_norm = f.k_norm,
+                    .oq = attn_q_rot.?,
+                    .ok = kv_k_dst,
+                    .ov = kv_v_dst,
+                    .offset = @intCast(slot_state.kv_pos),
+                    .rope_theta = cfg.rope_theta,
+                    .eps = cfg.rms_norm_eps,
+                    .k_col_off = 8192,
+                    .v_col_off = 8704,
+                    .kv_write_off = slot_state.kv_pos,
+                });
+                telemetry.record(.kv_append);
+                try qs_ops.ops.stridedSliceCopyBf16(dev, pcache, enc, qkvi_buf, qsa_k_raw, m_u32, 77, 76, 1, 128);
+                enc.memoryBarrierBuffers();
             } else {
                 const attn_q_raw_t = attn_q_raw.?;
                 const attn_q_gate_t = attn_q_gate.?;
@@ -8021,13 +8063,7 @@ pub fn encodeForwardStepIntoEncoder(
                     .w_s = f.o_proj.hint8.w_s,
                     .y_out = br_out,
                 });
-            } else if (active_route == .hint8 and f.o_proj == .hint8 and hq == 16 and hd == 256 and has_gate_src and
-                m_u32 > turbonax_nax_int8.dispatch.MAX_COMPILED_BM and
-                m_u32 <= turbonax_qsa.attn_prefill_epilogue.MAX_M and
-                dev.info.supportsNax() and
-                turbonax_dense_int8.dense_fold.isSupportedShape(@intCast(f.o_proj.hint8.w_q.shape[0]), @intCast(f.o_proj.hint8.w_q.shape[1])) and
-                lin_sc_attn.quant_i8 != null and lin_sc_attn.quant_s != null)
-            {
+            } else if (has_gate_src and use_prefill_gate_quant_epi) {
                 const q_proj_gate_src: qs.Tensor = if (use_joined_qkvi) sc.attn_qkvi.? else attn_q_full.?;
                 const xq_o = lin_sc_attn.quant_i8.?;
                 const xs_o = lin_sc_attn.quant_s.?;
