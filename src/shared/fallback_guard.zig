@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const qwen4_model = @import("qwen4_model");
+const turbonax_gdn = @import("turbonax_gdn");
 const config = @import("../config.zig");
 const route = @import("../route.zig");
 
@@ -121,8 +122,23 @@ pub fn guardSlowFallbackRaw(
     }
 }
 
+/// Rows that the fused oQ4e decode and check steps take.
+const OQ4E_FUSED_MAX_ROWS: u32 = 16;
+
+/// Whether oQ4e has a faster path that a step of `m_rows` rows skipped to get to `site`.
+fn oq4eHasFasterPath(site: FallbackSite, m_rows: u32) bool {
+    return switch (site) {
+        // Missing: a fused path for short prompt chunks, as HINT8 has.
+        .gdn_scalar_fallback => m_rows <= OQ4E_FUSED_MAX_ROWS or m_rows >= turbonax_gdn.wy_prep.MIN_SEQ_LEN,
+        // Missing: the joined q/k/v/index projection and the fused output gate for prefill (#145).
+        .attn_unfused_prep, .attn_unfused_gate_oproj => m_rows <= OQ4E_FUSED_MAX_ROWS,
+        else => true,
+    };
+}
+
 /// Loudly reports (and in `strict` mode fails closed on) any real-model (`H >= 2048`)
 /// entry into a slow/generic fallback path. Zero overhead on fast paths.
+/// Silent where the route has no faster path to take.
 pub fn guardSlowFallback(
     site: FallbackSite,
     cfg: config.Config,
@@ -131,7 +147,33 @@ pub fn guardSlowFallback(
     active_route: route.ActiveRoute,
     detail: []const u8,
 ) GuardError!void {
+    if (active_route == .oq4e and !oq4eHasFasterPath(site, m_rows)) return;
     return guardSlowFallbackRaw(site, cfg.hidden_size >= 2048, layer_opt, m_rows, @tagName(active_route), detail);
+}
+
+test "fallback_guard: on oQ4e a site is refused only where a faster path exists (#146)" {
+    const scope = pushScopedFallbackDebugMode(.strict);
+    defer scope.restore();
+    var cfg: config.Config = .{};
+    cfg.hidden_size = 2048;
+
+    const Case = struct { site: FallbackSite, rows: u32, refused: bool };
+    for ([_]Case{
+        .{ .site = .gdn_scalar_fallback, .rows = 16, .refused = true },
+        .{ .site = .gdn_scalar_fallback, .rows = 17, .refused = false },
+        .{ .site = .gdn_scalar_fallback, .rows = 63, .refused = false },
+        .{ .site = .gdn_scalar_fallback, .rows = 64, .refused = true },
+        .{ .site = .attn_unfused_prep, .rows = 16, .refused = true },
+        .{ .site = .attn_unfused_prep, .rows = 2048, .refused = false },
+        .{ .site = .attn_unfused_gate_oproj, .rows = 16, .refused = true },
+        .{ .site = .attn_unfused_gate_oproj, .rows = 2048, .refused = false },
+        .{ .site = .moe_trunk_generic, .rows = 2048, .refused = true },
+        .{ .site = .lm_head_spec_no_q2, .rows = 1, .refused = true },
+    }) |c| {
+        const want: GuardError!void = if (c.refused) error.SlowFallbackRefused else {};
+        try std.testing.expectEqual(want, guardSlowFallback(c.site, cfg, 0, c.rows, .oq4e, "test"));
+        try std.testing.expectError(error.SlowFallbackRefused, guardSlowFallback(c.site, cfg, 0, c.rows, .hint8, "test"));
+    }
 }
 
 test "fallback_guard: strict refuses real-model sites and ignores synthetic H < 2048" {

@@ -2092,8 +2092,8 @@ pub fn encodeMtpDraftChain(
             );
             enc.memoryBarrierBuffers();
         } else {
-            if (active_route == .hint8 and weights.lm_head == .hint8) {
-                try forward_dataflow.guardSlowFallback(.lm_head_spec_no_q2, cfg, null, 1, active_route, "draft_full_hint8_lm_head");
+            if (weights.lm_head == .hint8 or model_weights.isAffineQ6G64(weights.lm_head)) {
+                try forward_dataflow.guardSlowFallback(.lm_head_spec_no_q2, cfg, null, 1, active_route, "draft_full_lm_head");
             }
             var lm_cache: linear_dispatch.ActCache = .{};
             if (oq4e_q6_direct_f32) {

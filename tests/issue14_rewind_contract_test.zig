@@ -768,19 +768,33 @@ test "issue14 P11: pre-GPU refusals across vtable and MetalExecutor validators n
     exec.dflash2 = null;
     exec.dflash2_slots = &.{};
     exec.weights.mtp = null;
+    var layers = [_]qwen4.model_weights.LayerTensors{undefined};
+    layers[0].moe.experts = .{ .hint8 = undefined };
+    exec.weights.layers = &layers;
     exec.cfg = .{};
     exec.cfg.qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 };
+    const chain = struct {
+        fn of(rows: usize) qwen4.spec_tree.SpecTree {
+            const toks: [8]u32 = @splat(41);
+            return qwen4.spec_tree.SpecTree.fromLinearChain(40, toks[0 .. rows - 1]) catch unreachable;
+        }
+    }.of;
 
     // Both HINT8 and oQ4e share one rule (`step_kernels.maxDraft`): dense up to 2051 tokens,
     // so at kv_pos=2046 a draft of 4 ends at 2051 and a draft of 5 crosses -> VerifyUnsupported pre-GPU!
     for ([_]qwen4.route.ActiveRoute{ .hint8, .oq4e }) |rt| {
         exec.active_route = rt;
         try exec.validateVerifyLinear(0, 4);
-        try exec.validateVerifyTree(0, 5, 5, null, null, null);
+        try exec.validateVerifyTree(0, &chain(5), 5, null, null, null);
         try testing.expectError(error.VerifyUnsupported, exec.validateVerifyLinear(0, 5));
-        try testing.expectError(error.VerifyUnsupported, exec.validateVerifyTree(0, 6, 6, null, null, null));
+        try testing.expectError(error.VerifyUnsupported, exec.validateVerifyTree(0, &chain(6), 6, null, null, null));
     }
+    // Only oQ4e has no kernels for a branching tree.
+    const branching = try qwen4.spec_tree.SpecTree.fromNodes(&.{ 40, 41, 42 }, &.{ -1, 0, 0 });
+    exec.active_route = .hint8;
+    try exec.validateVerifyTree(0, &branching, 3, null, null, null);
     exec.active_route = .oq4e;
+    try testing.expectError(error.VerifyUnsupported, exec.validateVerifyTree(0, &branching, 3, null, null, null));
     // Past the 2051 boundary (`kv_pos = 2051`, sparse), oQ4e allows full 7-draft linear verify with zero artificial cap.
     slots[0].kv_pos = 2051;
     try exec.validateVerifyLinear(0, 7);
@@ -788,13 +802,13 @@ test "issue14 P11: pre-GPU refusals across vtable and MetalExecutor validators n
     // verify_ready=false -> VerifyUnsupported.
     exec.verify_ready = false;
     try testing.expectError(error.VerifyUnsupported, exec.validateVerifyLinear(0, 1));
-    try testing.expectError(error.VerifyUnsupported, exec.validateVerifyTree(0, 2, 2, null, null, null));
+    try testing.expectError(error.VerifyUnsupported, exec.validateVerifyTree(0, &chain(2), 2, null, null, null));
     try testing.expectError(error.VerifyUnsupported, exec.validateGreedySpeculativeRound(0, 2, 2, 3));
     exec.verify_ready = true;
     // Tree verify crossing boundary -> VerifyUnsupported; bad shape -> InvalidShape.
-    try testing.expectError(error.VerifyUnsupported, exec.validateVerifyTree(0, 6, 6, null, null, null));
-    try testing.expectError(error.InvalidShape, exec.validateVerifyTree(0, 1, 1, null, null, null));
-    try testing.expectError(error.InvalidShape, exec.validateVerifyTree(0, 2, 1, null, null, null));
+    try testing.expectError(error.VerifyUnsupported, exec.validateVerifyTree(0, &chain(6), 6, null, null, null));
+    try testing.expectError(error.InvalidShape, exec.validateVerifyTree(0, &chain(1), 1, null, null, null));
+    try testing.expectError(error.InvalidShape, exec.validateVerifyTree(0, &chain(2), 1, null, null, null));
     // Draft speculative tree without DFlash2 -> UnsupportedDFlash2Geometry.
     try testing.expectError(error.UnsupportedDFlash2Geometry, exec.validateDraftSpeculativeTree(0));
     // Commit non-sequential path on oQ4e -> VerifyUnsupported; bad count -> InvalidAcceptedCount.
@@ -804,7 +818,7 @@ test "issue14 P11: pre-GPU refusals across vtable and MetalExecutor validators n
     // Missing verify_capture -> VerifyUnsupported / NoActiveVerifyCapture.
     slots[0].verify_capture = null;
     try testing.expectError(error.VerifyUnsupported, exec.validateVerifyLinear(0, 1));
-    try testing.expectError(error.NoActiveVerifyCapture, exec.validateVerifyTree(0, 2, 2, null, null, null));
+    try testing.expectError(error.NoActiveVerifyCapture, exec.validateVerifyTree(0, &chain(2), 2, null, null, null));
     try testing.expectError(error.NoActiveVerifyCapture, exec.validateCommitSpeculative(0, 1, &verified, null));
 
     // Zero mutation across all pre-GPU refusals!
