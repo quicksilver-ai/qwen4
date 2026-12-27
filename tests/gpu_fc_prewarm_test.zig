@@ -2569,8 +2569,8 @@ test "MetalExecutor: served steps (M=1..16, M=64, MTP observe+draft, DFlash2) on
             model_dir,
             parsed_cfg,
             .oq4e,
-            SERVED_TEST_CTX,
-            SERVED_TEST_CHUNK,
+            HINT8_SERVED_CTX,
+            HINT8_SERVED_CHUNK,
             1,
             8 * 1024 * 1024 * 1024,
             &ple_ng,
@@ -2581,11 +2581,15 @@ test "MetalExecutor: served steps (M=1..16, M=64, MTP observe+draft, DFlash2) on
 
         const RunOq4e = struct {
             logits_m12: [OQ_VOCAB]f32,
+            logits_plan2: [OQ_VOCAB]f32,
+            logits_sparse: [OQ_VOCAB]f32,
             mtp_draft: [4]u32,
 
             fn execWorkload(ex: *metal_executor.MetalExecutor, ng: *const qwen4.ple_hash.NgramHash) !@This() {
                 var out: @This() = .{
                     .logits_m12 = undefined,
+                    .logits_plan2 = undefined,
+                    .logits_sparse = undefined,
                     .mtp_draft = @splat(0),
                 };
                 var tel: qwen4.call_telemetry.CallTelemetry = .{};
@@ -2604,6 +2608,40 @@ test "MetalExecutor: served steps (M=1..16, M=64, MTP observe+draft, DFlash2) on
                 try testing.expect(mtp_res.n_draft > 0);
                 const mtp_commit = [_]u32{ 61, out.mtp_draft[0] };
                 try ex.commitSpeculativeRound(0, 1, &mtp_commit, ng, &tel);
+
+                // 3. oQ4e Plan-2 & split_p1_p2 dense SDPA: kv_pos=1022 with M=4 straddles
+                //    DENSE_SDPA_TWO_PASS_KEYS=1024 (`split_p1_p2`) and exercises non-zero tail_len=2
+                //    in `PoolKPrepWithTail`; follow-up M=1 decode hits pure `plan2`.
+                ex.resetSlotStateForce(0);
+                @memset(ex.slot_states[0].kv_k_caches[0].hostSlice(u16).?, 0);
+                @memset(ex.slot_states[0].kv_v_caches[0].hostSlice(u16).?, 0);
+                @memset(ex.slot_states[0].qsa_k_pools[0].hostSlice(u16).?, 0);
+                @memset(ex.slot_states[0].qsa_k_raw_tails[0].hostSlice(u16).?, 0);
+                ex.slot_states[0].kv_pos = 1022;
+                ex.slot_states[0].qsa_nb_cached[0] = 1022 / 4;
+                ex.slot_states[0].qsa_k_tail_lens[0] = 1022 % 4;
+                _ = try ex.runForwardStep(0, toks64[0..4], .prefill, true, ng, &tel);
+                _ = try ex.runForwardStep(0, &.{23}, .decode_batch, true, ng, &tel);
+                const r_p2 = @as([*]const f32, @ptrCast(@alignCast(ex.logitsRowPtr(0, 0).?)))[0..OQ_VOCAB];
+                @memcpy(&out.logits_plan2, r_p2);
+
+                // 4. oQ4e sparse prefill M=66 (kv_pos=2052 >= budget+ratio) + sparse decode M=1:
+                //    exercises QsaPrepIdxQ, QsaSelectPacked, QsaDecodeParts, QsaDecodeMergeGate(.bf16),
+                //    QsaAttnGateEpilogue(.bf16), and HcAffineQ8G64PrefillNorm/UpMix.
+                ex.resetSlotStateForce(0);
+                @memset(ex.slot_states[0].kv_k_caches[0].hostSlice(u16).?, 0);
+                @memset(ex.slot_states[0].kv_v_caches[0].hostSlice(u16).?, 0);
+                @memset(ex.slot_states[0].qsa_k_pools[0].hostSlice(u16).?, 0);
+                @memset(ex.slot_states[0].qsa_k_raw_tails[0].hostSlice(u16).?, 0);
+                ex.slot_states[0].kv_pos = 2052;
+                ex.slot_states[0].qsa_nb_cached[0] = 2052 / 4;
+                ex.slot_states[0].qsa_k_tail_lens[0] = 0;
+                var toks66: [66]u32 = undefined;
+                for (&toks66, 0..) |*t, i| t.* = @intCast((i * 7 + 3) % OQ_VOCAB);
+                _ = try ex.runForwardStep(0, &toks66, .prefill, true, ng, &tel);
+                _ = try ex.runForwardStep(0, &.{29}, .decode_batch, true, ng, &tel);
+                const r_sp = @as([*]const f32, @ptrCast(@alignCast(ex.logitsRowPtr(0, 0).?)))[0..OQ_VOCAB];
+                @memcpy(&out.logits_sparse, r_sp);
                 return out;
             }
         };
@@ -2618,7 +2656,7 @@ test "MetalExecutor: served steps (M=1..16, M=64, MTP observe+draft, DFlash2) on
         if (served_aot.enabled) try testing.expectEqual(rt0, rt1);
 
         // Pass 2: empty `PipelineCache` with `fc_pipelines_prewarmed = true` -> exercises every reached
-        // oQ4e/MTP late retry key copy (Q8G64, Group4, Q4RowInv, Unified MoE/GDN/QSA/HC)
+        // oQ4e/MTP/Plan-2/sparse late retry key copy (Q8G64, Group4, Q4RowInv, Unified MoE/GDN/QSA/HC)
         // with late > 0, rt_jit == 0, and 0-ULP bit-identical logits & draft tokens.
         exec.ctx.pipelines.deinit();
         exec.ctx.pipelines = qs.PipelineCache.init(alloc);
@@ -2630,8 +2668,10 @@ test "MetalExecutor: served steps (M=1..16, M=64, MTP observe+draft, DFlash2) on
         try testing.expect(late2_end > late2_start);
         if (served_aot.enabled) try testing.expectEqual(rt2_start, rt2_end);
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&warm_out.logits_m12), std.mem.sliceAsBytes(&cold_out.logits_m12));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&warm_out.logits_plan2), std.mem.sliceAsBytes(&cold_out.logits_plan2));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&warm_out.logits_sparse), std.mem.sliceAsBytes(&cold_out.logits_sparse));
         try testing.expectEqualSlices(u32, &warm_out.mtp_draft, &cold_out.mtp_draft);
-        std.debug.print("[qwen4-208-served] oQ4e (M=1..16,64 + MTP): prewarm_late_fc={d} unprewarmed_late_fc={d} rt_jit={d} parity_0ulp=true\n", .{
+        std.debug.print("[qwen4-208-served] oQ4e (M=1..16,64 + MTP + Plan2 + Sparse): prewarm_late_fc={d} unprewarmed_late_fc={d} rt_jit={d} parity_0ulp=true\n", .{
             late1 - late0, late2_end - late2_start, rt2_end -| rt0,
         });
     }
