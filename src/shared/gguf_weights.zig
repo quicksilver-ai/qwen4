@@ -357,31 +357,105 @@ fn computeTensorByteLen(dims: [4]u64, n_dims: u8, gt: GgmlType) ParseError!u64 {
     return std.math.mul(u64, rows, row_bytes) catch return error.IntegerOverflow;
 }
 
+pub const IndexDiag = struct {
+    buf: [512]u8 = @splat(0),
+    len: usize = 0,
+
+    pub fn message(self: *const IndexDiag) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    pub fn clear(self: *IndexDiag) void {
+        self.len = 0;
+    }
+
+    pub fn setFmt(self: *IndexDiag, comptime fmt: []const u8, args: anytype) void {
+        const s = std.fmt.bufPrint(&self.buf, fmt, args) catch self.buf[0..0];
+        self.len = s.len;
+    }
+};
+
+fn setIndexDiag(diag: ?*IndexDiag, comptime fmt: []const u8, args: anytype) void {
+    if (diag) |d| d.setFmt(fmt, args);
+}
+
 /// Parses a GGUF v2/v3 tensor directory header from `bytes` (KV metadata is owned solely
 /// by `src/shared/pack_config.zig` via `quickformats.gguf.GgufFile`).
 pub fn parseGgufHeader(allocator: Allocator, bytes: []const u8, shard_index: u32) ParseError!GgufShardManifest {
+    return parseGgufHeaderWithDiag(allocator, bytes, shard_index, "", null);
+}
+
+/// Parses a GGUF v2/v3 tensor directory header from `bytes`, writing exact shard & tensor
+/// diagnostics into `diag` on any error (#182).
+pub fn parseGgufHeaderWithDiag(
+    allocator: Allocator,
+    bytes: []const u8,
+    shard_index: u32,
+    shard_name: []const u8,
+    diag: ?*IndexDiag,
+) ParseError!GgufShardManifest {
+    const label = if (shard_name.len > 0) shard_name else "<gguf>";
     var cur: Cursor = .{ .buf = bytes };
-    const magic = try cur.readBytes(4);
-    if (!std.mem.eql(u8, magic, &GGUF_MAGIC)) return error.BadMagic;
+    const magic = cur.readBytes(4) catch |err| {
+        setIndexDiag(diag, "{s}: truncated GGUF magic header", .{label});
+        return err;
+    };
+    if (!std.mem.eql(u8, magic, &GGUF_MAGIC)) {
+        setIndexDiag(diag, "{s}: invalid GGUF magic", .{label});
+        return error.BadMagic;
+    }
 
-    const version = try cur.readInt(u32);
-    if (version < 2 or version > 3) return error.UnsupportedVersion;
+    const version = cur.readInt(u32) catch |err| {
+        setIndexDiag(diag, "{s}: truncated GGUF version field", .{label});
+        return err;
+    };
+    if (version < 2 or version > 3) {
+        setIndexDiag(diag, "{s}: unsupported GGUF version {d}", .{ label, version });
+        return error.UnsupportedVersion;
+    }
 
-    const tensor_count = try cur.readInt(u64);
-    const kv_count = try cur.readInt(u64);
-    if (tensor_count > MAX_TENSORS_PER_SHARD or kv_count > MAX_KV_ENTRIES) return error.TooManyEntries;
+    const tensor_count = cur.readInt(u64) catch |err| {
+        setIndexDiag(diag, "{s}: truncated GGUF tensor count", .{label});
+        return err;
+    };
+    const kv_count = cur.readInt(u64) catch |err| {
+        setIndexDiag(diag, "{s}: truncated GGUF KV count", .{label});
+        return err;
+    };
+    if (tensor_count > MAX_TENSORS_PER_SHARD or kv_count > MAX_KV_ENTRIES) {
+        setIndexDiag(diag, "{s}: GGUF header exceeds entry limits (tensors={d}, kvs={d})", .{ label, tensor_count, kv_count });
+        return error.TooManyEntries;
+    }
 
     var alignment: u64 = DEFAULT_ALIGNMENT;
     for (0..@intCast(kv_count)) |_| {
-        const key = try cur.readStringSlice();
-        const vtype_raw = try cur.readInt(u32);
-        const vtype = std.enums.fromInt(GgufValType, vtype_raw) orelse return error.InvalidGgufValueType;
+        const key = cur.readStringSlice() catch |err| {
+            setIndexDiag(diag, "{s}: truncated GGUF KV key", .{label});
+            return err;
+        };
+        const vtype_raw = cur.readInt(u32) catch |err| {
+            setIndexDiag(diag, "{s}: truncated GGUF KV value type for key '{s}'", .{ label, key });
+            return err;
+        };
+        const vtype = std.enums.fromInt(GgufValType, vtype_raw) orelse {
+            setIndexDiag(diag, "{s}: invalid GGUF value type {d} for key '{s}'", .{ label, vtype_raw, key });
+            return error.InvalidGgufValueType;
+        };
         if (std.mem.eql(u8, key, "general.alignment") and vtype == .u32_t) {
-            const a = try cur.readInt(u32);
-            if (a == 0 or (a & (a - 1)) != 0) return error.InvalidAlignment;
+            const a = cur.readInt(u32) catch |err| {
+                setIndexDiag(diag, "{s}: truncated GGUF general.alignment", .{label});
+                return err;
+            };
+            if (a == 0 or (a & (a - 1)) != 0) {
+                setIndexDiag(diag, "{s}: invalid general.alignment={d} (must be power of two)", .{ label, a });
+                return error.InvalidAlignment;
+            }
             alignment = a;
         } else {
-            try cur.skipValue(vtype, 0);
+            cur.skipValue(vtype, 0) catch |err| {
+                setIndexDiag(diag, "{s}: failed skipping GGUF KV '{s}' ({s})", .{ label, key, @errorName(err) });
+                return err;
+            };
         }
     }
 
@@ -393,15 +467,45 @@ pub fn parseGgufHeader(allocator: Allocator, bytes: []const u8, shard_index: u32
     }
 
     for (0..@intCast(tensor_count)) |ti| {
-        const name_raw = try cur.readStringSlice();
-        const n_dims_u32 = try cur.readInt(u32);
-        if (n_dims_u32 == 0 or n_dims_u32 > 4) return error.InvalidTensorDims;
+        const name_raw = cur.readStringSlice() catch |err| {
+            setIndexDiag(diag, "{s}: truncated GGUF tensor[{d}] name", .{ label, ti });
+            return err;
+        };
+        const n_dims_u32 = cur.readInt(u32) catch |err| {
+            setIndexDiag(diag, "{s}: tensor '{s}' truncated n_dims", .{ label, name_raw });
+            return err;
+        };
+        if (n_dims_u32 == 0 or n_dims_u32 > 4) {
+            setIndexDiag(diag, "{s}: tensor '{s}' has invalid n_dims={d}", .{ label, name_raw, n_dims_u32 });
+            return error.InvalidTensorDims;
+        }
         var dims: [4]u64 = .{ 1, 1, 1, 1 };
-        for (0..n_dims_u32) |di| dims[di] = try cur.readInt(u64);
-        const type_raw = try cur.readInt(u32);
-        const gt = GgmlType.fromU32(type_raw) orelse return error.UnsupportedGgmlType;
-        const rel_offset = try cur.readInt(u64);
-        const byte_len = try computeTensorByteLen(dims, @intCast(n_dims_u32), gt);
+        for (0..n_dims_u32) |di| {
+            dims[di] = cur.readInt(u64) catch |err| {
+                setIndexDiag(diag, "{s}: tensor '{s}' truncated dim[{d}]", .{ label, name_raw, di });
+                return err;
+            };
+        }
+        const type_raw = cur.readInt(u32) catch |err| {
+            setIndexDiag(diag, "{s}: tensor '{s}' truncated ggml_type", .{ label, name_raw });
+            return err;
+        };
+        const gt = GgmlType.fromU32(type_raw) orelse {
+            setIndexDiag(diag, "{s}: tensor '{s}' has unsupported ggml_type={d}", .{ label, name_raw, type_raw });
+            return error.UnsupportedGgmlType;
+        };
+        const rel_offset = cur.readInt(u64) catch |err| {
+            setIndexDiag(diag, "{s}: tensor '{s}' truncated data_offset", .{ label, name_raw });
+            return err;
+        };
+        const byte_len = computeTensorByteLen(dims, @intCast(n_dims_u32), gt) catch |err| {
+            switch (err) {
+                error.UnalignedBlockShape => setIndexDiag(diag, "{s}: tensor '{s}' inner dim {d} not divisible by {s} block size {d}", .{ label, name_raw, dims[0], @tagName(gt), gt.blockSize() }),
+                error.IntegerOverflow => setIndexDiag(diag, "{s}: tensor '{s}' byte length overflows u64", .{ label, name_raw }),
+                else => setIndexDiag(diag, "{s}: tensor '{s}' has invalid dimensions", .{ label, name_raw }),
+            }
+            return err;
+        };
 
         const name_copy = try allocator.dupe(u8, name_raw);
         tensors[ti] = .{
@@ -419,7 +523,10 @@ pub fn parseGgufHeader(allocator: Allocator, bytes: []const u8, shard_index: u32
     const pos_u64: u64 = @intCast(cur.pos);
     const data_start = std.mem.alignForward(u64, pos_u64, alignment);
     for (tensors) |*t| {
-        t.data_offset = std.math.add(u64, data_start, t.data_offset) catch return error.IntegerOverflow;
+        t.data_offset = std.math.add(u64, data_start, t.data_offset) catch {
+            setIndexDiag(diag, "{s}: tensor '{s}' data offset overflows u64", .{ label, t.name });
+            return error.IntegerOverflow;
+        };
     }
 
     return .{
@@ -655,18 +762,33 @@ pub fn probeGgufWeights(allocator: Allocator, model_dir: []const u8) error{ Weig
 
 /// Discovers and indexes all `.gguf` shards in `model_dir` (sorted deterministically by filename).
 pub fn indexGgufDir(allocator: Allocator, model_dir: []const u8) ParseError!GgufIndex {
-    var pack = pack_fs.ModelPack.open(allocator, model_dir) catch |err| return switch (err) {
-        error.NotFound => error.NoGgufFound,
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.ShardReadFailed,
+    return indexGgufDirWithDiag(allocator, model_dir, null);
+}
+
+/// Discovers and indexes all `.gguf` shards in `model_dir`, recording exact shard and tensor names
+/// into `diag` on any failure (#182).
+pub fn indexGgufDirWithDiag(allocator: Allocator, model_dir: []const u8, diag: ?*IndexDiag) ParseError!GgufIndex {
+    var pack = pack_fs.ModelPack.open(allocator, model_dir) catch |err| {
+        setIndexDiag(diag, "failed to open GGUF model_dir '{s}' ({s})", .{ model_dir, @errorName(err) });
+        return switch (err) {
+            error.NotFound => error.NoGgufFound,
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.ShardReadFailed,
+        };
     };
     errdefer pack.deinit();
-    const shard_names = pack.listBySuffix(allocator, ".gguf") catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.ShardReadFailed,
+    const shard_names = pack.listBySuffix(allocator, ".gguf") catch |err| {
+        setIndexDiag(diag, "failed to list GGUF shards in '{s}' ({s})", .{ model_dir, @errorName(err) });
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.ShardReadFailed,
+        };
     };
     errdefer pack_fs.freeNames(allocator, shard_names);
-    if (shard_names.len == 0) return error.NoGgufFound;
+    if (shard_names.len == 0) {
+        setIndexDiag(diag, "no .gguf shards found in '{s}'", .{model_dir});
+        return error.NoGgufFound;
+    }
 
     var open_shards = try allocator.alloc(pack_fs.Shard, shard_names.len);
     var s_opened: usize = 0;
@@ -690,18 +812,25 @@ pub fn indexGgufDir(allocator: Allocator, model_dir: []const u8) ParseError!Gguf
     var has_dflash2_tensors = false;
 
     for (shard_names, 0..) |name, si| {
-        open_shards[si] = try openGgufShard(&pack, name);
+        open_shards[si] = openGgufShard(&pack, name) catch |err| {
+            setIndexDiag(diag, "{s}: failed to open GGUF shard", .{name});
+            return err;
+        };
         s_opened = si + 1;
         const shard = &open_shards[si];
         const file_size = shard.size();
         const max_cap: u64 = @min(file_size, @as(u64, MAX_HEADER_BYTES));
         var read_cap: u64 = @min(max_cap, @as(u64, 16 * 1024 * 1024));
         const manifest = while (true) {
+            if (diag) |d| d.clear();
             const hdr_buf = try allocator.alloc(u8, @intCast(read_cap));
             defer allocator.free(hdr_buf);
-            shard.readAt(0, hdr_buf) catch return error.ShardReadFailed;
+            shard.readAt(0, hdr_buf) catch {
+                setIndexDiag(diag, "{s}: failed reading GGUF header", .{name});
+                return error.ShardReadFailed;
+            };
 
-            if (parseGgufHeader(allocator, hdr_buf, @intCast(si))) |m| {
+            if (parseGgufHeaderWithDiag(allocator, hdr_buf, @intCast(si), name, diag)) |m| {
                 break m;
             } else |err| {
                 if (err == error.TruncatedHeader and read_cap < max_cap) {
@@ -715,11 +844,24 @@ pub fn indexGgufDir(allocator: Allocator, model_dir: []const u8) ParseError!Gguf
         m_filled = si + 1;
 
         // Fail-closed payload bounds check: every tensor payload must lie inside the shard file.
-        if (manifests[si].data_start > file_size) return error.TruncatedHeader;
+        if (manifests[si].data_start > file_size) {
+            setIndexDiag(diag, "{s}: GGUF data_start ({d}) exceeds file size ({d})", .{ name, manifests[si].data_start, file_size });
+            return error.TruncatedHeader;
+        }
         for (manifests[si].tensors) |t| {
-            const end_off = std.math.add(u64, t.data_offset, t.byte_len) catch return error.IntegerOverflow;
-            if (end_off > file_size) return error.TruncatedHeader;
-            if (map.contains(t.name)) return error.DuplicateTensorName;
+            const end_off = std.math.add(u64, t.data_offset, t.byte_len) catch {
+                setIndexDiag(diag, "{s}: tensor '{s}' payload end overflows u64", .{ name, t.name });
+                return error.IntegerOverflow;
+            };
+            if (end_off > file_size) {
+                setIndexDiag(diag, "{s}: tensor '{s}' payload end ({d}) exceeds file size ({d})", .{ name, t.name, end_off, file_size });
+                return error.TruncatedHeader;
+            }
+            if (map.get(t.name)) |prev| {
+                const prev_shard = shard_names[prev.shard_index];
+                setIndexDiag(diag, "{s}: duplicate tensor '{s}' (already defined in '{s}')", .{ name, t.name, prev_shard });
+                return error.DuplicateTensorName;
+            }
             try map.put(allocator, t.name, t);
             if (std.mem.eql(u8, t.name, "per_layer_token_embd.weight")) has_ple_table = true;
             if (std.mem.indexOf(u8, t.name, ".nextn.") != null) has_mtp_tensors = true;

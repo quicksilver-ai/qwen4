@@ -13,6 +13,7 @@ const route = @import("route.zig");
 const kv_cache = @import("kv_cache.zig");
 const routes = @import("routes/root.zig");
 const ple_hash = @import("shared/ple_hash.zig");
+const ple_storage = @import("shared/ple_storage.zig");
 const pack_config = @import("shared/pack_config.zig");
 const suppress = @import("shared/suppress.zig");
 const call_telemetry = @import("shared/call_telemetry.zig");
@@ -44,7 +45,7 @@ pub const ProbeResult = struct {
     model_type: []const u8,
 };
 
-pub const OpenError = pack_config.LoadError || route.ParseError || route.ResolveError || routes.types.ValidationError || suppress.SuppressMaskError || error{
+pub const OpenError = pack_config.LoadError || route.ParseError || route.ResolveError || ple_storage.ResolveModeError || routes.types.ValidationError || suppress.SuppressMaskError || error{
     InvalidConcurrency,
     InvalidContextWindow,
     InvalidQwen4NgramSize,
@@ -65,6 +66,9 @@ pub const Engine = struct {
     allocator: Allocator,
     cfg: config.Config,
     active_route: route.ActiveRoute,
+    /// The option after the route check. `MetalExecutor.ple_mode` has the mode that `auto` chose.
+    ple_mode: ple_storage.PleModeOption = .auto,
+    ple_cache_mb: ?u32 = null,
     summary: routes.types.RouteManifestSummary,
     context_window: u32,
     prefill_chunk: u32,
@@ -118,6 +122,7 @@ pub const Engine = struct {
         const cfg = loaded.cfg;
 
         const active_route = try route.resolveRoute(opts.route, cfg.pack_format);
+        const ple_mode = try ple_storage.pleModeForRoute(opts.ple_mode, active_route);
         // Clamp requested context window to model's max_position_embeddings (matches cContextFor, #111 review a).
         const resolved_context: u32 = if (cfg.max_position_embeddings > 0)
             @min(params.context_window, cfg.max_position_embeddings)
@@ -156,6 +161,8 @@ pub const Engine = struct {
             .allocator = allocator,
             .cfg = cfg,
             .active_route = active_route,
+            .ple_mode = ple_mode,
+            .ple_cache_mb = opts.ple_cache_mb,
             .summary = summary,
             .context_window = resolved_context,
             .prefill_chunk = resolved_chunk,

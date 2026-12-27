@@ -4,9 +4,10 @@
 // Replaces ~230 tiny `copyStrided` dispatches during branching speculative-tree commit with two
 // bit-exact, zero-float-conversion, zero-alloca composable 2D KGDAGs:
 //
-// 1. `qwen4_row_gather_bf16` (`RowGather2dCore` + `IndexedRowBf16Loader` + `ContigRowBf16Store`):
+// 1. `qwen4_row_gather_bf16` (`RowGather2dCore` + `IndexedRowBf16Loader` + `ContigRowBf16Store`)
+//    and `qwen4_row_gather_f32` (`RowGather2dCore` + `IndexedRowF32Loader` + `ContigRowF32Store`):
 //    Gathers `n_rows` arbitrary rows from `src [src_rows, width]` indexed by `row_idx [n_rows]` (i32)
-//    into contiguous `dst [n_rows, width]` (BF16) in 1 dispatch (`qs_bf16` passthrough).
+//    into contiguous `dst [n_rows, width]` (native BF16 or F32, never re-labeled) in 1 dispatch.
 //    Grid: `(ceilDiv(width, 256), n_rows, 1)`, TG: `(256, 1, 1)`.
 //
 // 2. `qwen4_kv_path_gather_append_bf16` (`KvPathGatherAppendCore` + `KvPathGatherLoader` + `KvCacheAppendStore`):
@@ -23,6 +24,8 @@
 namespace qs_hooks {
 
 struct IndexedRowBf16Loader {
+    typedef qs_bf16 value_t;
+
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
         const qs_i32 sr = ctx.qs__op_row_idx[ctx.row_idx];
@@ -33,6 +36,24 @@ struct IndexedRowBf16Loader {
 struct ContigRowBf16Store {
     template <typename CtxT>
     static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_bf16 v, QS_CONST_REF(CtxT) ctx) {
+        ctx.qs__op_dst[(qs_u64)ctx.row_idx * (qs_u64)ctx.row_len + (qs_u64)ctx.col_idx] = v;
+        return v;
+    }
+};
+
+struct IndexedRowF32Loader {
+    typedef float value_t;
+
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(QS_CONST_REF(CtxT) ctx) {
+        const qs_i32 sr = ctx.qs__op_row_idx[ctx.row_idx];
+        return ctx.qs__op_src[(qs_u64)sr * (qs_u64)ctx.row_len + (qs_u64)ctx.col_idx];
+    }
+};
+
+struct ContigRowF32Store {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE float apply(float v, QS_CONST_REF(CtxT) ctx) {
         ctx.qs__op_dst[(qs_u64)ctx.row_idx * (qs_u64)ctx.row_len + (qs_u64)ctx.col_idx] = v;
         return v;
     }
@@ -89,7 +110,8 @@ struct KvCacheAppendStore {
 
 namespace qs_cores {
 
-/// Pure 2D `(row, col)` scheduler for indexed BF16 row gather (`Binding::eval_in -> Binding::eval_store`).
+/// Pure 2D `(row, col)` scheduler for indexed row gather (`Binding::eval_in -> Binding::eval_store`).
+/// Supports native BF16 (`IndexedRowBf16Loader`) and native F32 (`IndexedRowF32Loader`) without re-labeling.
 /// Grid: `(ceilDiv(width, 256), n_rows, 1)`, TG: `(256, 1, 1)`.
 struct RowGather2dCore {
     template <typename Binding, typename Bindings, typename Params>
@@ -99,6 +121,7 @@ struct RowGather2dCore {
         QS_METAL_MIN_ATTRS
     ) {
 #if defined(__METAL_VERSION__)
+        typedef typename Binding::in_t::value_t ValT;
         const qs_u32 r = qs_tgid3.y;
         const qs_u32 c = qs_tgid3.x * 256u + (QS_HW_WARP_ID() * 32u + QS_HW_LANE_ID());
         if (r >= p.qs__op_n_rows || c >= p.qs__op_width) return;
@@ -107,7 +130,7 @@ struct RowGather2dCore {
         coord.row_idx = r;
         coord.col_idx = c;
         coord.row_len = p.qs__op_width;
-        const qs_bf16 v = Binding::eval_in(b, p, coord);
+        const ValT v = Binding::eval_in(b, p, coord);
         (void)Binding::eval_store(v, b, p, coord);
 #else
         (void)b;

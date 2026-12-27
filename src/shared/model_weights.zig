@@ -85,7 +85,7 @@ pub const GdnTensorBlock = struct {
     in_proj_qkvz: ?LinearTensor = null,
     /// Pre-joined `[64, 2048]` (`in_proj_a` || `in_proj_b`) for `turbonax_gdn.encodeWyPrepV6`.
     in_proj_ab: ?LinearTensor = null,
-    /// Pre-transposed `[2048, 64]` BF16 (`in_proj_ab^T`, `[K, N]`) for `turbonax_gdn.encodeRotAndAb`.
+    /// Pre-transposed `[2048, 64]` BF16 (`in_proj_ab^T`, `[K, N]`) for `turbonax_gdn.encodeRotAndAbParity`.
     in_proj_ab_t: ?quickweights.WeightKN = null,
     out_proj: LinearTensor,
     conv1d_w: qs.Tensor,
@@ -295,8 +295,12 @@ pub const LoadedQwen4Weights = struct {
     /// Resident `[1]` BF16 `1/dk` (`1/128`) and `1/sqrt(dk)` (`1/sqrt(128)`) scalars for `turbonax_gdn.encodeWyPrepV6`.
     gdn_q_scale_bf16: ?qs.Tensor = null,
     gdn_k_scale_bf16: ?qs.Tensor = null,
-    /// Resident `uint64 [pages, 512]` wrapped PLE table when present.
+    /// Resident `uint64 [pages, 512]` wrapped PLE table when loaded in `.resident` mode (`null` in `.cached` mode).
     ple_table: ?qs.Tensor = null,
+    ple_has_table: bool = false,
+    ple_table_bytes: u64 = 0,
+    ple_total_rows: u64 = 0,
+    ple_raw_bytes: u64 = 0,
     ple_format: mw.WrappedPleFormat = .bf16,
     ple_row_bytes: u64 = 0,
     /// `[1, 1]` bf16 `ngram_embedding.weight_scale` of an MLX affine PLE table: stock multiplies every
@@ -368,6 +372,7 @@ pub const Refusal = mw.Refusal;
 pub const LoadOptions = struct {
     lm_head_q2_enabled: ?bool = null,
     mtp_q4_enabled: ?bool = null,
+    load_ple_table_resident: bool = true,
     norm_convention_override: ?config.NormConvention = null,
     prefill_router: route.PrefillRouter = route.DEFAULT_PREFILL_ROUTER,
     refusal: ?*Refusal = null,
@@ -3756,6 +3761,10 @@ fn loadModelWeightsWithSink(
     bytes += gdn_q_scale.nbytes() + gdn_k_scale.nbytes();
 
     var ple_table_opt: ?qs.Tensor = null;
+    var ple_has_table: bool = false;
+    var ple_table_bytes: u64 = 0;
+    var ple_total_rows: u64 = 0;
+    var ple_raw_bytes: u64 = 0;
     var ple_fmt: mw.WrappedPleFormat = .bf16;
     var ple_rb: u64 = 0;
     var ple_scale_opt: ?qs.Tensor = null;
@@ -3763,13 +3772,31 @@ fn loadModelWeightsWithSink(
         const ple_li: u32 = cfg.ple_layer_idx orelse 1;
         var pb: [320]u8 = undefined;
         if (std.fmt.bufPrint(&pb, "{s}.layers.{d}", .{ prefix, ple_li })) |lbase| {
-            if (try sink.loadWrappedPleTableAny(idx, lbase)) |res| {
-                ple_table_opt = res.table;
-                ple_fmt = res.format;
-                ple_rb = res.row_bytes;
-                count += res.shard_count;
-                bytes += res.table.nbytes();
-                if (res.format == .q4_g32) ple_scale_opt = try loadPleScale(sink, idx, lbase, &count, &bytes);
+            if (opts.load_ple_table_resident) {
+                if (try sink.loadWrappedPleTableAny(idx, lbase)) |res| {
+                    ple_table_opt = res.table;
+                    ple_has_table = true;
+                    ple_table_bytes = res.table.nbytes();
+                    ple_total_rows = res.total_rows;
+                    ple_raw_bytes = res.raw_bytes;
+                    ple_fmt = res.format;
+                    ple_rb = res.row_bytes;
+                    count += res.shard_count;
+                    bytes += res.table.nbytes();
+                    if (res.format == .q4_g32) ple_scale_opt = try loadPleScale(sink, idx, lbase, &count, &bytes);
+                }
+            } else {
+                // `.cached` mode (#53): validate PLE table metadata fail-closed without allocating
+                // wired GPU bytes in `weights_arena`; keep tiny 2-byte `ple_scale` when present.
+                if (try mw.planWrappedPleTableAnyWithRefusal(idx, lbase, opts.refusal)) |res| {
+                    ple_has_table = true;
+                    ple_table_bytes = res.table.nbytes();
+                    ple_total_rows = res.total_rows;
+                    ple_raw_bytes = res.raw_bytes;
+                    ple_fmt = res.format;
+                    ple_rb = res.row_bytes;
+                    if (res.format == .q4_g32) ple_scale_opt = try loadPleScale(sink, idx, lbase, &count, &bytes);
+                }
             }
         } else |_| {}
     }
@@ -3794,6 +3821,10 @@ fn loadModelWeightsWithSink(
         .gdn_q_scale_bf16 = gdn_q_scale,
         .gdn_k_scale_bf16 = gdn_k_scale,
         .ple_table = ple_table_opt,
+        .ple_has_table = ple_has_table,
+        .ple_table_bytes = ple_table_bytes,
+        .ple_total_rows = ple_total_rows,
+        .ple_raw_bytes = ple_raw_bytes,
         .ple_format = ple_fmt,
         .ple_row_bytes = ple_rb,
         .ple_scale = ple_scale_opt,
@@ -3832,12 +3863,11 @@ pub fn maybeOverridePleHash(idx: *const ckpt.CheckpointIndex, layer_base: []cons
 
 /// Refuses a hash that can give a row past the end of the loaded table, which the GPU would then read.
 /// The sizes and offsets must be valid, see `maybeOverridePleHash`.
-pub fn requirePleHashInTable(hash: *const ple_hash.NgramHash, table_bytes: u64, row_bytes: u64, refusal_out: ?*Refusal) error{InvalidPleHashOverride}!void {
-    const rows = table_bytes / @max(row_bytes, 1);
+pub fn requirePleHashInTable(hash: *const ple_hash.NgramHash, table_rows: u64, refusal_out: ?*Refusal) error{InvalidPleHashOverride}!void {
     for (hash.vocab[0..hash.n_heads], hash.offsets[0..hash.n_heads], 0..) |size, offset, head| {
         const end: u64 = @intCast(offset + size);
-        if (end > rows) {
-            Refusal.setOpt(refusal_out, "PLE hash head {d} needs {d} table rows, but the table has at most {d}", .{ head, end, rows });
+        if (end > table_rows) {
+            Refusal.setOpt(refusal_out, "PLE hash head {d} needs {d} table rows, but the table has {d}", .{ head, end, table_rows });
             return error.InvalidPleHashOverride;
         }
     }

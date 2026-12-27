@@ -177,8 +177,8 @@ test "model_weights (#44): PLE hash values from the pack that divide by zero or 
     const nh = try qwen4.ple_hash.NgramHash.init(248320, 3, 4, 1000, 512, 42, 0, 151645);
     const last = nh.n_heads - 1;
     const rows: u64 = @intCast(nh.offsets[last] + nh.vocab[last]);
-    try mw.requirePleHashInTable(&nh, rows * 72, 72, null);
-    try testing.expectError(error.InvalidPleHashOverride, mw.requirePleHashInTable(&nh, rows * 72 - 1, 72, null));
+    try mw.requirePleHashInTable(&nh, rows, null);
+    try testing.expectError(error.InvalidPleHashOverride, mw.requirePleHashInTable(&nh, rows - 1, null));
 }
 
 test "model_weights: pack-driven quant reader loads Q4/Q6/Q8 affine formats and fails closed on mismatch or unsupported bits" {

@@ -309,13 +309,11 @@ test "issue14 P6: rewindSlotState(0) forces full GPU reset even when kv_pos == 0
     exec.slot_states = &slots;
     exec.dflash2_slots = &.{};
 
-    // Even with kv_pos == 0 and dirty == false, rewindSlotState(0, 0) MUST zero primary AND alt buffers!
+    // Even with kv_pos == 0 and dirty == false, rewindSlotState(0, 0) MUST zero primary GDN buffers
+    // and reset gdn_buf_idx to 0 (write-only alt GDN and logits_f32 memsets are skipped per qwen4#70).
     try exec.rewindSlotState(0, 0);
     for (gdn_pri) |v| try testing.expectEqual(@as(f32, 0.0), v);
-    for (gdn_alt) |v| try testing.expectEqual(@as(f32, 0.0), v);
     for (conv_pri) |v| try testing.expectEqual(@as(u16, 0), v);
-    for (conv_alt) |v| try testing.expectEqual(@as(u16, 0), v);
-    for (logits_storage) |v| try testing.expectEqual(@as(f32, 0.0), v);
     try testing.expectEqual(@as(u1, 0), slots[0].gdn_buf_idx[0]);
     try testing.expectEqual(@as(u32, 0), qsa_nb[0]);
     try testing.expectEqual(@as(u32, 0), qsa_tl[0]);
