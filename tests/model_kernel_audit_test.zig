@@ -450,13 +450,17 @@ fn auditOneOwnerFcPrewarmInSrc(allocator: std.mem.Allocator, rel_path: []const u
         return;
     }
 
+    if (!std.mem.eql(u8, rel_path, "src/shared/fc_dispatch.zig") and
+        std.mem.indexOf(u8, prod, ".fromOwner(") != null)
+    {
+        return error.UnauthorizedFcCacheConstructionDetected;
+    }
+
     if (!isAllowedFcCacheConstructorFile(rel_path)) {
         if (containsIdentifier(prod, "is_prewarmed")) {
             return error.UnauthorizedFcCacheConstructionDetected;
         }
         for ([_][]const u8{
-            "FcCache.init(",
-            "FcContext.init(",
             ".runtimeOnly(",
             ".prewarmed(",
             "FcCache{",
@@ -509,6 +513,14 @@ test "qwen4 #208: red-first mutants catch per-call require_fc, duplicate owner, 
     );
     try testing.expectError(
         error.UnauthorizedFcCacheConstructionDetected,
+        auditOneOwnerFcPrewarmInSrc(testing.allocator, p, "try encodeQsaAppendRawKeys(dev, .fromOwner(pcache.raw, true), enc);"),
+    );
+    try testing.expectError(
+        error.UnauthorizedFcCacheConstructionDetected,
+        auditOneOwnerFcPrewarmInSrc(testing.allocator, "src/shared/served_capture.zig", "const c = fc_dispatch.FcCache.fromOwner(raw, true);"),
+    );
+    try testing.expectError(
+        error.UnauthorizedFcCacheConstructionDetected,
         auditOneOwnerFcPrewarmInSrc(testing.allocator, p, "try encodeQsaAppendRawKeys(dev, .runtimeOnly(raw), enc);"),
     );
     try testing.expectError(
@@ -519,7 +531,7 @@ test "qwen4 #208: red-first mutants catch per-call require_fc, duplicate owner, 
         error.LiveExecutorRuntimeOnlyFcCacheDetected,
         auditOneOwnerFcPrewarmInSrc(testing.allocator, "src/metal_executor.zig", "const c = fc_dispatch.FcCache.runtimeOnly(&self.ctx.pipelines);"),
     );
-    // Allowed: forwarding `pcache` in dispatchers and `.init(&self.ctx.pipelines, self.fc_pipelines_prewarmed)` in MetalExecutor.
+    // Allowed: forwarding `pcache` in dispatchers and `.fromOwner(&self.ctx.pipelines, self.fc_pipelines_prewarmed)` in MetalExecutor.
     try auditOneOwnerFcPrewarmInSrc(testing.allocator, p, "try encodeQsaAppendRawKeys(dev, pcache, enc);");
-    try auditOneOwnerFcPrewarmInSrc(testing.allocator, "src/metal_executor.zig", "return .init(&self.ctx.pipelines, self.fc_pipelines_prewarmed);");
+    try auditOneOwnerFcPrewarmInSrc(testing.allocator, "src/metal_executor.zig", "return .fromOwner(&self.ctx.pipelines, self.fc_pipelines_prewarmed);");
 }

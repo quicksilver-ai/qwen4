@@ -5317,8 +5317,7 @@ pub fn encodeQ2LmHeadGreedyArgmaxWithK(
             top_lps_opt.?,
         );
     } else {
-        const rerank_bundle = if (need_lse) q2m.q2_rerank_blk_lse_bundle else q2m.q2_rerank_blk_nolse_k16_bundle;
-        const rerank_pso = try pcache.raw.getOrCompileBundle(dev, rerank_bundle);
+        const rerank_pso = try pcache.raw.getOrCompileBundle(dev, q2m.q2_rerank_blk_nolse_k16_bundle);
         try q2m.encodeQ2RerankBlkWithPso(
             enc,
             rerank_pso,

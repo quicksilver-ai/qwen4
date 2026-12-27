@@ -43,7 +43,7 @@ pub const FcCache = struct {
     raw: *qs.PipelineCache,
     is_prewarmed: bool,
 
-    pub inline fn init(raw: *qs.PipelineCache, is_prewarmed: bool) FcCache {
+    pub inline fn fromOwner(raw: *qs.PipelineCache, is_prewarmed: bool) FcCache {
         return .{ .raw = raw, .is_prewarmed = is_prewarmed };
     }
 
@@ -66,16 +66,12 @@ pub const FcContext = struct {
     ctx: *qs.Context,
     is_prewarmed: bool,
 
-    pub inline fn init(ctx: *qs.Context, is_prewarmed: bool) FcContext {
+    pub inline fn fromOwner(ctx: *qs.Context, is_prewarmed: bool) FcContext {
         return .{ .ctx = ctx, .is_prewarmed = is_prewarmed };
     }
 
     pub inline fn runtimeOnly(ctx: *qs.Context) FcContext {
         return .{ .ctx = ctx, .is_prewarmed = false };
-    }
-
-    pub inline fn prewarmed(ctx: *qs.Context) FcContext {
-        return .{ .ctx = ctx, .is_prewarmed = true };
     }
 
     pub inline fn cache(self: FcContext) FcCache {

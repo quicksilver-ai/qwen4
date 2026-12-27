@@ -3027,13 +3027,13 @@ pub const MetalExecutor = struct {
     /// Returns the single-owner FC cache handle binding `&self.ctx.pipelines` to this executor's
     /// prewarmed state.
     pub inline fn fcCache(self: *MetalExecutor) fc_dispatch.FcCache {
-        return .init(&self.ctx.pipelines, self.fc_pipelines_prewarmed);
+        return .fromOwner(&self.ctx.pipelines, self.fc_pipelines_prewarmed);
     }
 
     /// Returns the single-owner FC context handle binding `&self.ctx` to this executor's
     /// prewarmed state.
     pub inline fn fcCtx(self: *MetalExecutor) fc_dispatch.FcContext {
-        return .init(&self.ctx, self.fc_pipelines_prewarmed);
+        return .fromOwner(&self.ctx, self.fc_pipelines_prewarmed);
     }
 
     pub const MtpChainedScratchStats = struct {
