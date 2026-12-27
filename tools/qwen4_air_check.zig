@@ -71,14 +71,17 @@ const EXPECTED_SHADERS = [_]ShaderSpec{
     // Two-stage deterministic F32 argmax + non-finite detector (2 graphs)
     .{ .graph_id = "qwen4_argmax_finite_f32_stage1" },
     .{ .graph_id = "qwen4_argmax_finite_f32_stage2" },
-    // Two-stage deterministic F32 Top-K (K <= 64) + non-finite detector (2 graphs)
+    // Two-stage deterministic F32 Top-K (K <= 64) + minimal-SMEM K=1 + non-finite detector (4 graphs)
     .{ .graph_id = "qwen4_topk_finite_f32_stage1" },
+    .{ .graph_id = "qwen4_topk_finite_f32_stage1_k1" },
     .{ .graph_id = "qwen4_topk_finite_f32_stage2" },
+    .{ .graph_id = "qwen4_topk_finite_f32_stage2_k1" },
     // M=1 HINT8 MoE decode Stage 1 + Stage 2 sum+shared (2 graphs)
     .{ .graph_id = "qwen4_hint8_moe_decode_s1" },
     .{ .graph_id = "qwen4_hint8_moe_decode_s2_wsum_shared" },
-    // Speculative-tree commit gather KGDAGs (2 graphs)
+    // Speculative-tree commit gather KGDAGs (3 graphs)
     .{ .graph_id = "qwen4_row_gather_bf16" },
+    .{ .graph_id = "qwen4_row_gather_f32" },
     .{ .graph_id = "qwen4_kv_path_gather_append_bf16" },
     // Fused QSA pooled-key prep KGDAG (1 graph)
     .{ .graph_id = "qwen4_qsa_pool_k_prep_bf16" },

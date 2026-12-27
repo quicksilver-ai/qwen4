@@ -2828,11 +2828,11 @@ test "qwen4_model live GPU: PleGateSigCore 0-ULP bit-exact vs CPU reference" {
         const g_sqrt = qs.bf16ToF32(qs.f32ToBf16(@sqrt(g_max)));
         const g_sign: f32 = if (g_sc > 0.0) 1.0 else if (g_sc < 0.0) -1.0 else 0.0;
         const g_signed = qs.bf16ToF32(qs.f32ToBf16(g_sqrt * g_sign));
-        const sig: f32 = if (g_signed >= 0.0)
-            1.0 / (1.0 + @exp(-g_signed))
-        else
-            @exp(g_signed) / (1.0 + @exp(g_signed));
-        const expected = qs.f32ToBf16(sig);
+        // Exact MLX Metal `Sigmoid<bfloat>` step-by-step BF16 rounding (Rule F8).
+        const ex_bf = qs.bf16ToF32(qs.f32ToBf16(@exp(@abs(g_signed))));
+        const den_bf = qs.bf16ToF32(qs.f32ToBf16(1.0 + ex_bf));
+        const y_u16 = qs.f32ToBf16(1.0 / den_bf);
+        const expected = if (g_signed < 0.0) y_u16 else qs.f32ToBf16(1.0 - qs.bf16ToF32(y_u16));
         if (out_u16[i] != expected) mismatches += 1;
     }
     try std.testing.expectEqual(@as(usize, 0), mismatches);
@@ -3931,10 +3931,13 @@ test "qwen4 Stage 2: AOT qwen4_served.metallib covers all served kernels with ze
     try std.testing.expect(aot.enabled);
     try std.testing.expect(aot.unit_count >= 100);
     try std.testing.expect(aot.archives.len >= 1);
+    var total_manifest_entries: usize = 0;
     for (aot.archives) |arch| {
         try std.testing.expect(std.mem.startsWith(u8, arch.metallib, "MTLB"));
         try std.testing.expect(arch.manifest.len > 0);
+        total_manifest_entries += arch.manifest.len;
     }
+    try std.testing.expectEqual(aot.unit_count, total_manifest_entries);
 
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
@@ -3942,6 +3945,7 @@ test "qwen4 Stage 2: AOT qwen4_served.metallib covers all served kernels with ze
 
     try qwen4.metal_executor.registerServedMetallib(ctx.dev);
     const rt_before: u64 = if (@hasDecl(qs.Device, "runtimeCompileCount")) ctx.dev.runtimeCompileCount() else 0;
+    const misses_before: u64 = qs.precompiled_catalog.missCount();
     const w_h8 = try qwen4.served_capture.warmServedPipelines(std.testing.allocator, &ctx, .hint8);
     const w_o4 = try qwen4.served_capture.warmServedPipelines(std.testing.allocator, &ctx, .oq4e);
     try std.testing.expect(w_h8 > 0 and w_o4 > 0);
@@ -4018,9 +4022,10 @@ test "qwen4 Stage 2: AOT qwen4_served.metallib covers all served kernels with ze
             return error.UnexpectedRuntimeJitCompile;
         }
     }
+    try std.testing.expectEqual(misses_before, qs.precompiled_catalog.missCount());
     std.debug.print(
-        "[qwen4 Stage 2 AOT served metallib] PASS units={d} archives={d} warmed_h8={d} warmed_oq4e={d}\n",
-        .{ aot.unit_count, aot.archives.len, w_h8, w_o4 },
+        "[qwen4 Stage 2 AOT served metallib] PASS units={d} archives={d} warmed_h8={d} warmed_oq4e={d} misses={d}\n",
+        .{ aot.unit_count, aot.archives.len, w_h8, w_o4, qs.precompiled_catalog.missCount() - misses_before },
     );
 }
 
@@ -13820,11 +13825,12 @@ test "gpu parity: gdn_prep_ple_nan — PleGateSigCore propagates NaN and stays 0
         const g_sqrt = qs.bf16ToF32(qs.f32ToBf16(@sqrt(g_max)));
         const g_sign: f32 = if (g_sc > 0.0) 1.0 else if (g_sc < 0.0) -1.0 else 0.0;
         const g_signed = qs.bf16ToF32(qs.f32ToBf16(g_sqrt * g_sign));
-        const sig: f32 = if (g_signed >= 0.0)
-            1.0 / (1.0 + @exp(-g_signed))
-        else
-            @exp(g_signed) / (1.0 + @exp(g_signed));
-        try std.testing.expectEqual(qs.f32ToBf16(sig), out_u16[i]);
+        // Exact MLX Metal `Sigmoid<bfloat>` step-by-step BF16 rounding (Rule F8).
+        const ex_bf = qs.bf16ToF32(qs.f32ToBf16(@exp(@abs(g_signed))));
+        const den_bf = qs.bf16ToF32(qs.f32ToBf16(1.0 + ex_bf));
+        const y_u16 = qs.f32ToBf16(1.0 / den_bf);
+        const expected = if (g_signed < 0.0) y_u16 else qs.f32ToBf16(1.0 - qs.bf16ToF32(y_u16));
+        try std.testing.expectEqual(expected, out_u16[i]);
     }
     try std.testing.expectEqual(qs.f32ToBf16(1.0), out_u16[254]);
     try std.testing.expectEqual(qs.f32ToBf16(0.0), out_u16[255]);

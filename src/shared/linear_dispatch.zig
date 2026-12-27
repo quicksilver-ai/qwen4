@@ -370,7 +370,7 @@ pub fn encodeLinear(
                     });
                 } else {
                     try fallback_guard.guardSlowFallbackRaw(.linear_staging_dense, @max(n_u32, k_u32) >= 2048, null, m_u32, "hint8", "tnx_staging_int8_dense");
-                    const core: turbonax_nax_int8.generic_dispatch.CoreKind = if (m <= 16) .narrow_m16_bn64 else .dense_bm64;
+                    const core: turbonax_nax_int8.generic_dispatch.CoreKind = if (m <= 16 and (n_u32 % 64) == 0) .narrow_m16_bn64 else .dense_bm64;
                     _ = try turbonax_nax_int8.generic_dispatch.encodeDense(
                         dev,
                         cache,
