@@ -3101,7 +3101,12 @@ test "served_capture: captures #208 unified dense tree SDPA and all 52 surviving
         "qs_fus__gdn_step_split4_ver_tree_bf16_tl6",
         "qs_fus__gdn_step_split4_ver_tree_bf16_tl7",
         "qs_fus__gdn_step_split4_ver_tree_bf16_tl8",
-        // QSA unified
+        // QSA unified + retained HINT legacy dense/1-row sparse kernels (`QsaServingPolicy`)
+        "qs_fus__qwen4_dense_sdpa_tree_d256_bf16",
+        "qs_fus__qsa_decode_merge_ns64_bf16",
+        "qs_fus__qsa_decode_merge_ns65_bf16",
+        "qs_fus__qsa_decode_merge_batched_ns65_bf16",
+        "qs_fus__qsa_attn_gate_mul_rot_bf16",
         "qs_fus__qsa_decode_merge_gate_bf16",
         "qs_fus__qsa_decode_merge_gate_rot_bf16",
         "qs_fus__qsa_attn_gate_epi_bf16",

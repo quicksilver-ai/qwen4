@@ -273,7 +273,7 @@ fn encodeQsaAppendRawKeysWithScratch(
     const pool_cap: u32 = @intCast(k_pool.shape[0]);
     const n_new_clamped: u32 = if (nb_cached.* < pool_cap) @min(n_new, pool_cap - nb_cached.*) else 0;
 
-    if (n_new == 0) {
+    if (!forward_dataflow.QsaServingPolicy.usePoolKWithTail(n_new)) {
         // Tail-only append (`t_len + n_rows < ratio`): copy `k_raw` directly into
         // `raw_tail[t_len .. t_len + n_rows]` via `copyStrided` (exact `main` launch).
         if (rem > 0) {
@@ -1978,7 +1978,9 @@ pub fn encodeMtpDraftChain(
                     .plan = tree_plan,
                 });
                 enc.memoryBarrierBuffers();
-                if (can_joined_prep and f.o_proj == .hint8) {
+                if (can_joined_prep and f.o_proj == .hint8 and
+                    !forward_dataflow.QsaServingPolicy.useLegacyHintMerge1Row(true, 1))
+                {
                     _ = try fc_dispatch.encodeQsaDecodeMergeGate(dev, pcache, enc, .{
                         .pacc = sp.pacc,
                         .pml = sp.pml,
@@ -2009,13 +2011,21 @@ pub fn encodeMtpDraftChain(
             if (can_joined_prep and f.o_proj == .hint8) {
                 const x_rot = lin_sc_attn.rot_bf16.?;
                 if (!did_mtp_fused_merge_gate) {
-                    _ = try fc_dispatch.encodeQsaAttnGateEpilogue(dev, pcache, enc, .{
-                        .attn_out = attn_sdpa,
-                        .gate_in = qkvi_buf_opt.?,
-                        .x_rot = x_rot,
-                        .epilogue = .fwht256_rot,
-                        .gate_mode = .raw_exact_exp,
-                    }, weights.fc_pipelines_prewarmed);
+                    if (forward_dataflow.QsaServingPolicy.useHintAttnGateEpilogue(1)) {
+                        _ = try fc_dispatch.encodeQsaAttnGateEpilogue(dev, pcache, enc, .{
+                            .attn_out = attn_sdpa,
+                            .gate_in = qkvi_buf_opt.?,
+                            .x_rot = x_rot,
+                            .epilogue = .fwht256_rot,
+                            .gate_mode = .raw_exact_exp,
+                        }, weights.fc_pipelines_prewarmed);
+                    } else {
+                        _ = try turbonax_qsa.encodeAttnGateMulRot(dev, pcache, enc, .{
+                            .attn_out = attn_sdpa,
+                            .q_proj = qkvi_buf_opt.?,
+                            .x_rot = x_rot,
+                        });
+                    }
                     enc.memoryBarrierBuffers();
                 }
                 var o_cache: linear_dispatch.ActCache = .{ .x_rot_bf16 = x_rot };

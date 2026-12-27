@@ -6004,7 +6004,7 @@ pub const MetalExecutor = struct {
         if (use_unified_qsa_pool_tail) {
             for (0..n_full) |idx_f| {
                 const t_len = qsa_tlen_list[idx_f];
-                if (qsa_nnew_list[idx_f] > 0) {
+                if (forward_dataflow.QsaServingPolicy.usePoolKWithTail(qsa_nnew_list[idx_f])) {
                     _ = try fc_dispatch.encodeQsaPoolKPrepWithTail(dev, pcache, enc, .{
                         .raw_tail = sl.qsa_k_raw_tails[idx_f],
                         .k_raw = kraw_list[idx_f],

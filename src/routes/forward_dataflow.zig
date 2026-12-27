@@ -3681,18 +3681,57 @@ fn encodeMoeUnifiedM1Core(
     }
 }
 
-/// Selects legacy `qwen4_model.dispatch.encodeDenseSdpaTreeD256` + `fc_dispatch.encodeQsaAttnGateEpilogue`
-/// (`.fwht256_rot`) over unified split-K `fc_dispatch.encodeQsaDenseSdpaUnified` on HINT8/HINT4L dense
-/// verify shapes:
-///   - `rows == 5` always uses legacy main (`encodeDenseSdpaTreeD256`).
-///   - `rows in 2..4` uses legacy main when `kv_pos < 800`, and unified when `kv_pos >= 800`.
-///   - `rows == 1` and `rows >= 6` always use unified (`encodeQsaDenseSdpaUnified`).
-///   - Non-HINT packs (`is_hint == false`, i.e. oQ4e) always use unified.
+/// Single-owner QSA serving policy for Apple Silicon Metal routes (HINT8/HINT4L vs oQ4e).
 ///
-/// NOTE: `kv_pos < 800` for `2..4` rows and `rows == 5` always main were measured on an 80-core GPU;
-/// another chip may want a different limit.
+/// Measured on an 80-core GPU (another chip may want different limits):
+///   1. Dense SDPA (`useLegacyHintDenseSdpa`):
+///      - HINT (`is_hint == true`): `1` row, `2..4` rows at `kv_pos >= 800`, and `6..8` rows use
+///        `fc_dispatch.encodeQsaDenseSdpaUnified`; `rows == 5`, `rows > 8` short prompt tails, and
+///        `2..4` rows at `kv_pos < 800` use `main`'s dense path (`encodeDenseSdpaTreeD256` on
+///        read-only verify; `mlx_sdpa_stock.dispatchFull` / `qs_ops.ops.sdpa` on non-verify).
+///      - oQ4e (`is_hint == false`): ALWAYS uses `fc_dispatch.encodeQsaDenseSdpaUnified`
+///        (internally sliced `<= 8` rows for `9..16`).
+///      - Gate launch behind legacy HINT dense/sparse (`useHintAttnGateEpilogue`):
+///        `rows in 2..8` (including `2..5` behind `encodeDenseSdpaTreeD256`, proven `-0.11%..-0.45%`
+///        paired) use `fc_dispatch.encodeQsaAttnGateEpilogue(.fwht256_rot)`; `rows == 1` and
+///        `rows > 8` keep `turbonax_qsa.encodeAttnGateMulRot`.
+///   2. Sparse Merge (`useLegacyHintMerge1Row`):
+///      - HINT `rows == 1`: `turbonax_qsa.encodeDecodeMerge` -> `memoryBarrierBuffers()` ->
+///        `turbonax_qsa.encodeAttnGateMulRot`.
+///      - oQ4e (all rows) and HINT `rows >= 2`: `fc_dispatch.encodeQsaDecodeMergeGate`.
+///   3. PoolK (`usePoolKWithTail`):
+///      - `n_new > 0`: single-launch `fc_dispatch.encodeQsaPoolKPrepWithTail`.
+///      - `n_new == 0`: direct `qs_ops.ops.copyStrided` tail append.
+pub const QsaServingPolicy = struct {
+    pub const HINT_DENSE_KV_CUTOFF: u32 = 800;
+
+    pub fn useLegacyHintDenseSdpa(is_hint: bool, rows: u32, kv_pos: u32) bool {
+        return is_hint and (rows == 5 or rows > 8 or (rows >= 2 and rows <= 4 and kv_pos < HINT_DENSE_KV_CUTOFF));
+    }
+
+    pub fn useHintAttnGateEpilogue(rows: u32) bool {
+        return rows >= 2 and rows <= 8;
+    }
+
+    pub fn useLegacyHintMerge1Row(is_hint: bool, rows: u32) bool {
+        return is_hint and rows == 1;
+    }
+
+    pub fn usePoolKWithTail(n_new: u32) bool {
+        return n_new > 0;
+    }
+};
+
 pub fn useLegacyHintDenseSdpa(is_hint: bool, rows: u32, kv_pos: u32) bool {
-    return is_hint and (rows == 5 or (rows >= 2 and rows <= 4 and kv_pos < 800));
+    return QsaServingPolicy.useLegacyHintDenseSdpa(is_hint, rows, kv_pos);
+}
+
+pub fn useLegacyHintMerge1Row(is_hint: bool, rows: u32) bool {
+    return QsaServingPolicy.useLegacyHintMerge1Row(is_hint, rows);
+}
+
+pub fn usePoolKWithTail(n_new: u32) bool {
+    return QsaServingPolicy.usePoolKWithTail(n_new);
 }
 
 fn encodeMoeUnifiedVerifyCore(
@@ -8470,7 +8509,7 @@ fn encodeBlockFullAttn(
                 } else {
                     if (check_kernels.?.dense != .sdpa_tree) return error.VerifyUnsupported;
                     const x_rot = lin_sc_attn.rot_bf16.?;
-                    if (!useLegacyHintDenseSdpa(true, m_u32, slot_state.kv_pos) and
+                    if (!QsaServingPolicy.useLegacyHintDenseSdpa(true, m_u32, slot_state.kv_pos) and
                         sc.oq4e_sdpa_maxs != null and sc.oq4e_sdpa_sums != null and sc.oq4e_sdpa_p1_outs != null and
                         turbonax_qsa.selectDenseSdpaUnifiedPlan(slot_state.kv_pos + 1, total_kv_u32, .fwht256_rot) != null)
                     {
@@ -8507,13 +8546,21 @@ fn encodeBlockFullAttn(
                             .scale = sdpa_scale,
                         });
                         enc.memoryBarrierBuffers();
-                        _ = try fc_dispatch.encodeQsaAttnGateEpilogue(dev, pcache, enc, .{
-                            .attn_out = attn_sdpa,
-                            .gate_in = qkvi_buf,
-                            .x_rot = x_rot,
-                            .epilogue = .fwht256_rot,
-                            .gate_mode = .raw_exact_exp,
-                        }, require_fc);
+                        if (QsaServingPolicy.useHintAttnGateEpilogue(m_u32)) {
+                            _ = try fc_dispatch.encodeQsaAttnGateEpilogue(dev, pcache, enc, .{
+                                .attn_out = attn_sdpa,
+                                .gate_in = qkvi_buf,
+                                .x_rot = x_rot,
+                                .epilogue = .fwht256_rot,
+                                .gate_mode = .raw_exact_exp,
+                            }, require_fc);
+                        } else {
+                            _ = try turbonax_qsa.encodeAttnGateMulRot(dev, pcache, enc, .{
+                                .attn_out = attn_sdpa,
+                                .q_proj = qkvi_buf,
+                                .x_rot = x_rot,
+                            });
+                        }
                     }
                 }
                 telemetry.record(.qsa_attn);
@@ -8719,7 +8766,7 @@ fn encodeBlockFullAttn(
             // Unified single-launch `QsaPoolKPrepWithTailCore` fuses tail concat + pool K prep + in-place
             // raw_tail update in 1 dispatch (eliminating `concatAxis2 + barrier + copyStrided`).
             const can_pool_k_with_tail = full_idx < slot_state.qsa_k_raw_tails.len and
-                n_new > 0 and
+                QsaServingPolicy.usePoolKWithTail(n_new) and
                 qsa_hd == 128 and
                 (qsa_rope_dim == 0 or qsa_rope_dim == 64 or qsa_rope_dim == 128) and
                 qsa_blk_sz >= 1 and qsa_blk_sz <= 64 and
@@ -8744,7 +8791,7 @@ fn encodeBlockFullAttn(
                 if (use_sparse_qsa and n_new_clamped > 0) {
                     enc.memoryBarrierBuffers();
                 }
-            } else if (n_new == 0) {
+            } else if (!QsaServingPolicy.usePoolKWithTail(n_new)) {
                 if (rem > 0 and full_idx < slot_state.qsa_k_raw_tails.len) {
                     const tail_off_b: usize = @as(usize, tail_len) * @as(usize, qsa_hd) * 2;
                     const tail_dst = try viewAs(try slot_state.qsa_k_raw_tails[full_idx].advanceBytes(tail_off_b), &.{ m, @intCast(qsa_hd) }, .bfloat16);
@@ -8863,6 +8910,7 @@ fn encodeBlockFullAttn(
                 }, br_out);
                 did_oq4e_dense_sdpa = true;
             } else if (!did_oq4e_prep_qk and !use_sparse_qsa and hint_rot_epi_ok and
+                !QsaServingPolicy.useLegacyHintDenseSdpa(true, m_u32, slot_state.kv_pos) and
                 attn_q_rot != null and
                 sc.oq4e_sdpa_maxs != null and sc.oq4e_sdpa_sums != null and sc.oq4e_sdpa_p1_outs != null and
                 turbonax_qsa.selectDenseSdpaUnifiedPlan(slot_state.kv_pos + 1, total_kv_u32, .fwht256_rot) != null)
@@ -9070,7 +9118,7 @@ fn encodeBlockFullAttn(
                                 .gate_mode = .pre_sigmoid_bf16,
                             }, require_fc);
                             did_fused_merge_gate = true;
-                        } else if (hint_rot_epi_ok) {
+                        } else if (hint_rot_epi_ok and !QsaServingPolicy.useLegacyHintMerge1Row(true, m_u32)) {
                             const q_proj_gate_src: qs.Tensor = if (use_joined_qkvi) sc.attn_qkvi.? else attn_q_full.?;
                             _ = try fc_dispatch.encodeQsaDecodeMergeGate(dev, pcache, enc, .{
                                 .pacc = pacc_act,
@@ -9251,13 +9299,21 @@ fn encodeBlockFullAttn(
                 const x_rot_o = lin_sc_attn.rot_bf16.?;
                 if (!did_fused_merge_gate) {
                     const q_proj_gate_src: qs.Tensor = if (use_joined_qkvi) sc.attn_qkvi.? else attn_q_full.?;
-                    _ = try fc_dispatch.encodeQsaAttnGateEpilogue(dev, pcache, enc, .{
-                        .attn_out = attn_sdpa,
-                        .gate_in = q_proj_gate_src,
-                        .x_rot = x_rot_o,
-                        .epilogue = .fwht256_rot,
-                        .gate_mode = .raw_exact_exp,
-                    }, require_fc);
+                    if (QsaServingPolicy.useHintAttnGateEpilogue(m_u32)) {
+                        _ = try fc_dispatch.encodeQsaAttnGateEpilogue(dev, pcache, enc, .{
+                            .attn_out = attn_sdpa,
+                            .gate_in = q_proj_gate_src,
+                            .x_rot = x_rot_o,
+                            .epilogue = .fwht256_rot,
+                            .gate_mode = .raw_exact_exp,
+                        }, require_fc);
+                    } else {
+                        _ = try turbonax_qsa.encodeAttnGateMulRot(dev, pcache, enc, .{
+                            .attn_out = attn_sdpa,
+                            .q_proj = q_proj_gate_src,
+                            .x_rot = x_rot_o,
+                        });
+                    }
                     enc.memoryBarrierBuffers();
                 }
                 const attn_o_spec: turbonax_nax_int8.dispatch.GemvSpec = .{
@@ -12607,18 +12663,48 @@ test "forward_dataflow: SlotDataflowState.applyQsaCursors single-owner writeback
     try testing.expectEqualSlices(u32, &.{ 0, 0 }, sl.qsa_k_pool_q_len);
 }
 
-test "forward_dataflow: useLegacyHintDenseSdpa edge table (rows=1..8 x kv_pos=799,800 x is_hint)" {
+test "forward_dataflow: QsaServingPolicy edge table (all 3 finalized QSA serving rules)" {
     const testing = std.testing;
-    const expected_hint_799 = [_]bool{ false, true, true, true, true, false, false, false };
-    const expected_hint_800 = [_]bool{ false, false, false, false, true, false, false, false };
+    // Rule 1a: Dense SDPA (rows=1..16 x kv_pos=799,800 x is_hint)
+    // HINT: 1 -> unified, 2..4 -> legacy (<800) / unified (>=800), 5 -> legacy, 6..8 -> unified, 9..16 -> legacy.
+    // oQ4e: always unified (internally sliced <=8 rows for 9..16).
+    const expected_hint_799 = [_]bool{
+        false, true, true, true, true, false, false, false,
+        true,  true, true, true, true, true,  true,  true,
+    };
+    const expected_hint_800 = [_]bool{
+        false, false, false, false, true, false, false, false,
+        true,  true,  true,  true,  true, true,  true,  true,
+    };
+    // Rule 1b: Gate launch behind legacy HINT dense/sparse (rows=1 -> MulRot, 2..8 -> AttnGateEpilogue, 9..16 -> MulRot).
+    const expected_hint_gate_epi = [_]bool{
+        false, true,  true,  true,  true,  true,  true,  true,
+        false, false, false, false, false, false, false, false,
+    };
     var rows: u32 = 1;
-    while (rows <= 8) : (rows += 1) {
+    while (rows <= 16) : (rows += 1) {
         const idx: usize = rows - 1;
+        try testing.expectEqual(expected_hint_799[idx], QsaServingPolicy.useLegacyHintDenseSdpa(true, rows, 799));
+        try testing.expectEqual(expected_hint_800[idx], QsaServingPolicy.useLegacyHintDenseSdpa(true, rows, 800));
         try testing.expectEqual(expected_hint_799[idx], useLegacyHintDenseSdpa(true, rows, 799));
         try testing.expectEqual(expected_hint_800[idx], useLegacyHintDenseSdpa(true, rows, 800));
-        try testing.expect(!useLegacyHintDenseSdpa(false, rows, 799));
-        try testing.expect(!useLegacyHintDenseSdpa(false, rows, 800));
+        try testing.expect(!QsaServingPolicy.useLegacyHintDenseSdpa(false, rows, 799));
+        try testing.expect(!QsaServingPolicy.useLegacyHintDenseSdpa(false, rows, 800));
+
+        try testing.expectEqual(expected_hint_gate_epi[idx], QsaServingPolicy.useHintAttnGateEpilogue(rows));
+
+        // Rule 2: Sparse Merge (`is_hint and rows == 1` -> legacy DecodeMerge + AttnGateMulRot; else MergeGate).
+        try testing.expectEqual(rows == 1, QsaServingPolicy.useLegacyHintMerge1Row(true, rows));
+        try testing.expectEqual(rows == 1, useLegacyHintMerge1Row(true, rows));
+        try testing.expect(!QsaServingPolicy.useLegacyHintMerge1Row(false, rows));
     }
+
+    // Rule 3: PoolK (`n_new > 0` -> PoolKPrepWithTail; `n_new == 0` -> direct copyStrided).
+    try testing.expect(!QsaServingPolicy.usePoolKWithTail(0));
+    try testing.expect(!usePoolKWithTail(0));
+    try testing.expect(QsaServingPolicy.usePoolKWithTail(1));
+    try testing.expect(usePoolKWithTail(1));
+    try testing.expect(QsaServingPolicy.usePoolKWithTail(4));
 }
 
 test "forward_dataflow: compiles cleanly against quicksilver ops, turbonax, and qwen4_model" {

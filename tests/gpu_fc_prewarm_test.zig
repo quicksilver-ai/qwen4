@@ -2458,6 +2458,7 @@ test "MetalExecutor: served steps (M=1..16, M=64, MTP observe+draft, DFlash2) on
                 for (&toks66, 0..) |*t, i| t.* = @intCast((i * 7 + 3) % SERVED_TEST_VOCAB);
                 _ = try ex.runForwardStep(0, &toks66, .prefill, true, null, &tel);
                 _ = try ex.runForwardStep(0, &.{29}, .decode_batch, true, null, &tel);
+                _ = try ex.runForwardStep(0, &.{31}, .decode_batch, true, null, &tel);
                 const r_sp = @as([*]const f32, @ptrCast(@alignCast(ex.logitsRowPtr(0, 0).?)))[0..SERVED_TEST_VOCAB];
                 @memcpy(&out.logits_sparse, r_sp);
                 return out;
