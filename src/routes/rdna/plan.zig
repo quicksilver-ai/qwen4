@@ -287,13 +287,12 @@ pub const RoleKernelPair = struct {
 
 /// Authoritative fail-closed table mapping `(TargetChip, TensorRole, WeightFormat)` to the exact
 /// AOT HSACO kernel pair `(prefill, decode)` and exact prefill workgroup grid `pf_grid_wg`.
-/// On verified `gfx1151`, Q8_0 batched decode roles route to `k_gemv_q8_b8_exact` (0-ULP
-/// bit-identical to B=1 `k_gemv_q8`, #204). `gfx1201` keeps `k_gemv_q8_b8_{fast,k8192}` and
-/// `k_gemv_q8` until verified live on RDNA 4 hardware.
-pub fn resolveRoleKernelForChip(chip: TargetChip, role: TensorRole, fmt: WeightFormat) ?RoleKernelPair {
-    const q8_b8_dec: [:0]const u8 = if (chip == .gfx1151) "k_gemv_q8_b8_exact" else "k_gemv_q8_b8_fast";
-    const q8_k8192_dec: [:0]const u8 = if (chip == .gfx1151) "k_gemv_q8_b8_exact" else "k_gemv_q8_b8_k8192";
-    const q8_shexp_dn_dec: [:0]const u8 = if (chip == .gfx1151) "k_gemv_q8_b8_exact" else "k_gemv_q8";
+/// Both `gfx1151` and `gfx1201` route Q8_0 batched decode roles to `k_gemv_q8_b8_exact` (0-ULP
+/// bit-identical to B=1 `k_gemv_q8`, #204).
+pub fn resolveRoleKernelForChip(_: TargetChip, role: TensorRole, fmt: WeightFormat) ?RoleKernelPair {
+    const q8_b8_dec: [:0]const u8 = "k_gemv_q8_b8_exact";
+    const q8_k8192_dec: [:0]const u8 = "k_gemv_q8_b8_exact";
+    const q8_shexp_dn_dec: [:0]const u8 = "k_gemv_q8_b8_exact";
     return switch (role) {
         .hc_dn => switch (fmt) {
             .q8_0 => .{ .prefill = "pf_gemm_hc_dn_c512", .decode = q8_k8192_dec, .pf_grid_wg = 80 },

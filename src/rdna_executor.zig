@@ -5142,7 +5142,7 @@ test "rdna_executor: memory plan, 75-kernel closure, and fail-closed E1-E11/N1/X
     try std.testing.expectEqualStrings("pf_gemm_moe_dn_q6k_c512", l0_q5k.pf_moe_dn);
     try std.testing.expectEqualStrings("k_gemv_q8_b8_exact", l0_q5k.dec_gdn_ba);
     const l0_g12 = try resolveLayerKernels(cfg, .gfx1201, 0, 0, .{ .moe_gu = .q5_k, .moe_dn = .q6_k });
-    try std.testing.expectEqualStrings("k_gemv_q8_b8_fast", l0_g12.dec_gdn_ba);
+    try std.testing.expectEqualStrings("k_gemv_q8_b8_exact", l0_g12.dec_gdn_ba);
     const l20_iq4 = try resolveLayerKernels(cfg, .gfx1151, 20, 0, .{ .moe_gu = .iq4_xs, .moe_dn = .q5_k });
     try std.testing.expectEqualStrings("pf_gemm_moe_gu_iq4xs_c512", l20_iq4.pf_moe_gu);
     try std.testing.expectEqualStrings("pf_gemm_moe_dn_q5k_c512", l20_iq4.pf_moe_dn);
@@ -5647,7 +5647,7 @@ test "rdna_executor: native Q8_0 trunk + F32 router + PLE norms & barrier pins (
         try std.testing.expectEqual(@as(usize, 1), saw_exact_lmhead);
     }
 
-    // 4. #204: Verify B=8 on gfx1201 keeps `k_gemv_q8_b8_{fast,k8192}` until live R9700 verification.
+    // 4. #204: Verify B=8 on gfx1201 also routes all Q8_0 decode/verify roles to `k_gemv_q8_b8_exact`.
     {
         fx.arch = .gfx1201;
         fx.bindings[0] = try resolveLayerKernels(fx.cfg, .gfx1201, 0, 0, q8_layer_types);
@@ -5668,9 +5668,9 @@ test "rdna_executor: native Q8_0 trunk + F32 router + PLE norms & barrier pins (
             if (std.mem.eql(u8, r.kernel, "k_gemv_q8_b8_fast")) saw_fast12 += 1;
             if (std.mem.eql(u8, r.kernel, "k_gemv_q8_b8_k8192")) saw_k8192_12 += 1;
         }
-        try std.testing.expectEqual(@as(usize, 0), saw_exact12);
-        try std.testing.expect(saw_fast12 > 0);
-        try std.testing.expectEqual(@as(usize, 5), saw_k8192_12);
+        try std.testing.expect(saw_exact12 > 0);
+        try std.testing.expectEqual(@as(usize, 0), saw_fast12);
+        try std.testing.expectEqual(@as(usize, 0), saw_k8192_12);
     }
 }
 
