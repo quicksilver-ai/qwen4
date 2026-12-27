@@ -741,18 +741,20 @@ test "qwen4 single-CommandBuffer E2E GPU step: BOTH routes/hint8 AND routes/oq4e
     fillBf16(qsa_q.hostSlice(u16).?, 0xE2E0_0020, 0.4);
     fillBf16(qsa_k.hostSlice(u16).?, 0xE2E0_0021, 0.4);
 
-    // Router (`MODE 27` F32 scores + sg_logit)
+    // General BF16 router + stock MLX top-K softmax
     const r_wr = try arena.allocTensor(&.{ @as(i32, H), @as(i32, E) }, .bfloat16);
     const r_wsg = try arena.allocTensor(&.{@as(i32, H)}, .bfloat16);
+    const r_logits = try arena.allocTensor(&.{ @as(i32, M), @as(i32, E) }, .bfloat16);
     const r_inds = try arena.allocTensor(&.{@as(i32, M * TOPK)}, .uint32);
-    const r_scores = try arena.allocTensor(&.{@as(i32, M * TOPK)}, .float32);
-    const r_sg = try arena.allocTensor(&.{@as(i32, M)}, .float32);
+    const r_scores = try arena.allocTensor(&.{@as(i32, M * TOPK)}, .bfloat16);
+    const r_sg = try arena.allocTensor(&.{@as(i32, M)}, .bfloat16);
     fillBf16(r_wr.hostSlice(u16).?, 0xE2E0_0030, 0.3);
     fillBf16(r_wsg.hostSlice(u16).?, 0xE2E0_0031, 0.3);
-    const router_spec: turbonax_nax_int8.moe_router.DecodeRouterSpec = .{
+    const router_spec: qwen4.routes.gpu_step.RouterStepBinding = .{
         .x_in = mixed_out,
         .w_r = r_wr,
         .w_sg = r_wsg,
+        .logits = r_logits,
         .inds = r_inds,
         .scores = r_scores,
         .sg_logit = r_sg,
@@ -814,17 +816,7 @@ test "qwen4 single-CommandBuffer E2E GPU step: BOTH routes/hint8 AND routes/oq4e
         @memset(lm_ws.hostSlice(f32).?, 0.01);
         @memset(lm_logits.hostSlice(u16).?, 0);
 
-        const r_sg_bf = try arena.allocTensor(&.{@as(i32, M)}, .bfloat16);
-        const r_sc_bf = try arena.allocTensor(&.{@as(i32, M * TOPK)}, .bfloat16);
-        const h8_router: turbonax_nax_int8.moe_router.DecodeRouterSpec = .{
-            .x_in = mixed_out,
-            .w_r = r_wr,
-            .w_sg = r_wsg,
-            .inds = r_inds,
-            .scores = r_sc_bf,
-            .sg_logit = r_sg_bf,
-            .topk = TOPK,
-        };
+        const h8_router = router_spec;
 
         const h8_layers = [_]qwen4.routes.gpu_step.Hint8LayerExecution{
             .{
@@ -2929,6 +2921,7 @@ test "qwen4 Step 3 live GPU: turbonax_gdn WY prefill (S=70) -> encodeGdnChunk de
 
     const qkvz = try arena.allocTensor(&.{ 1, s_pre, 12288 }, .bfloat16);
     const qkv_only = try arena.allocTensor(&.{ s_pre, 8192 }, .bfloat16);
+    const z_only = try arena.allocTensor(&.{ s_pre, 32, 128 }, .bfloat16);
     const ab_joined = try arena.allocTensor(&.{ 1, s_pre, 64 }, .bfloat16);
     const a_only = try arena.allocTensor(&.{ s_pre, 32 }, .bfloat16);
     const b_only = try arena.allocTensor(&.{ s_pre, 32 }, .bfloat16);
@@ -2946,12 +2939,17 @@ test "qwen4 Step 3 live GPU: turbonax_gdn WY prefill (S=70) -> encodeGdnChunk de
     const r = rng.random();
     const qkvz_s = qkvz.hostSlice(u16).?;
     const qkv_s = qkv_only.hostSlice(u16).?;
+    const z_s = z_only.hostSlice(u16).?;
     for (0..@as(usize, @intCast(s_pre))) |row| {
         for (0..12288) |col| {
             const fv: f32 = (r.float(f32) - 0.5) * 0.6;
             const bv = qs.f32ToBf16(fv);
             qkvz_s[row * 12288 + col] = bv;
-            if (col < 8192) qkv_s[row * 8192 + col] = bv;
+            if (col < 8192) {
+                qkv_s[row * 8192 + col] = bv;
+            } else {
+                z_s[row * 4096 + (col - 8192)] = bv;
+            }
         }
     }
     const ab_s = ab_joined.hostSlice(u16).?;
@@ -3011,9 +3009,10 @@ test "qwen4 Step 3 live GPU: turbonax_gdn WY prefill (S=70) -> encodeGdnChunk de
     const y_dec_fast = try arena.allocTensor(&.{ 1, 1, 32, 128 }, .bfloat16);
     const y_dec_ref = try arena.allocTensor(&.{ 1, 1, 32, 128 }, .bfloat16);
 
-    // Norm-gate-quant prefill parity (turbonax_gdn vs staging)
+    // Norm-gate-quant prefill parity (fused turbonax_gdn vs general Bf16GdnNormGate + QuantB256)
     const ngq_q_fast = try arena.allocTensor(&.{ s_pre, 4096 }, .int8);
     const ngq_s_fast = try arena.allocTensor(&.{ 16, s_pre }, .float32);
+    const ngq_gated_ref = try arena.allocTensor(&.{ s_pre, 32, 128 }, .bfloat16);
     const ngq_q_ref = try arena.allocTensor(&.{ s_pre, 4096 }, .int8);
     const ngq_s_ref = try arena.allocTensor(&.{ 16, s_pre }, .float32);
 
@@ -3059,15 +3058,20 @@ test "qwen4 Step 3 live GPU: turbonax_gdn WY prefill (S=70) -> encodeGdnChunk de
         .xs = ngq_s_fast,
     });
     const y_fast_3d = try qs.Tensor.initContiguous(y_fast.mtlBuf(), y_fast.byteOffset(), y_fast.hostPtr(), &.{ s_pre, 32, 128 }, .bfloat16);
-    const qkvz_2d = try qs.Tensor.initContiguous(qkvz.mtlBuf(), qkvz.byteOffset(), qkvz.hostPtr(), &.{ s_pre, 12288 }, .bfloat16);
-    _ = try turbonax_gdn.encodeNormGateQuant(ctx.dev, &ctx.pipelines, &enc, .{
+    _ = try turbonax_gdn.encodeBf16GdnNormGate(ctx.dev, &ctx.pipelines, &enc, .{
         .y_in = y_fast_3d,
-        .z_buf = qkvz_2d,
+        .z_in = z_only,
         .norm_w = norm_w,
-        .q_out = ngq_q_ref,
-        .s_out = ngq_s_ref,
-        .z_off = 8192,
+        .y_out = ngq_gated_ref,
         .eps = 1e-6,
+    });
+    enc.memoryBarrierBuffers();
+    const ngq_gated_2d = try qs.Tensor.initContiguous(ngq_gated_ref.mtlBuf(), ngq_gated_ref.byteOffset(), ngq_gated_ref.hostPtr(), &.{ s_pre, 4096 }, .bfloat16);
+    _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &enc, .{
+        .x = ngq_gated_2d,
+        .q = ngq_q_ref,
+        .s = ngq_s_ref,
+        .variant = .auto,
         .floor_s = 1e-20,
     });
 
@@ -9808,18 +9812,14 @@ test "qwen4 hint routing: experts of stock MLX 0.33.0 on rows with ties (both de
     var arena = try ctx.createArena(8 << 20);
     defer arena.deinit();
 
-    // The fused router multiplies: row r of the weights holds the logits of row r, and x picks it.
+    // Row r of w_r holds the logits of row r from the fixture.
     const w_r = try arena.allocTensor(&.{ K, E }, .bfloat16);
-    const w_sg = try arena.allocTensor(&.{K}, .bfloat16);
     @memset(w_r.hostSlice(u16).?, 0);
-    @memset(w_sg.hostSlice(u16).?, 0);
     for (0..rows) |r| @memcpy(std.mem.sliceAsBytes(w_r.hostSlice(u16).?[r * E ..][0..E]), TIES[r * ROW ..][0 .. E * 2]);
     const M = 16;
-    const x = try arena.allocTensor(&.{ M, K }, .bfloat16);
     const logits = try arena.allocTensor(&.{ M, E }, .bfloat16);
-    const inds = [2]qs.Tensor{ try arena.allocTensor(&.{ M, TOPK }, .uint32), try arena.allocTensor(&.{M * TOPK}, .uint32) };
-    const scores = [2]qs.Tensor{ try arena.allocTensor(&.{ M, TOPK }, .bfloat16), try arena.allocTensor(&.{M * TOPK}, .bfloat16) };
-    const sg = try arena.allocTensor(&.{M}, .bfloat16);
+    const inds = try arena.allocTensor(&.{ M, TOPK }, .uint32);
+    const scores = try arena.allocTensor(&.{ M, TOPK }, .bfloat16);
 
     // The experts of the rule itself: equal logits go to the highest index.
     const stock = try alloc.alloc([E]bool, rows);
@@ -9842,32 +9842,27 @@ test "qwen4 hint routing: experts of stock MLX 0.33.0 on rows with ties (both de
     }
     try std.testing.expectEqual(@as(usize, ROUNDED), rounded);
 
-    var wrong = [2]usize{ 0, 0 };
+    var wrong: usize = 0;
     var at: usize = 0;
     while (at < rows) : (at += M) {
-        @memset(x.hostSlice(u16).?, 0);
         for (0..M) |m| {
             const r: usize = @min(at + m, rows - 1);
-            x.hostSlice(u16).?[m * K + r] = 0x3F80;
             @memcpy(logits.hostSlice(u16).?[m * E ..][0..E], w_r.hostSlice(u16).?[r * E ..][0..E]);
         }
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
-        _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRouterSoftmax(ctx.dev, &ctx.pipelines, &enc, .{ .logits = logits, .inds = inds[0], .scores = scores[0] });
-        _ = try turbonax_nax_int8.moe_router.encodeMoeRouterDecode(ctx.dev, &ctx.pipelines, &enc, .{ .x_in = x, .w_r = w_r, .w_sg = w_sg, .inds = inds[1], .scores = scores[1], .sg_logit = sg, .topk = TOPK });
+        _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRouterSoftmax(ctx.dev, &ctx.pipelines, &enc, .{ .logits = logits, .inds = inds, .scores = scores });
         enc.end();
         _ = try cb.commitAndWait();
-        for (inds, &wrong) |got, *bad| {
-            const here: usize = @min(M, rows - at);
-            for (0..here) |m| {
-                var picked: [E]bool = @splat(false);
-                for (got.hostSlice(u32).?[m * TOPK ..][0..TOPK]) |e| picked[e] = true;
-                if (comparable[at + m] and !std.mem.eql(bool, &picked, &stock[at + m])) bad.* += 1;
-            }
+        const here: usize = @min(M, rows - at);
+        for (0..here) |m| {
+            var picked: [E]bool = @splat(false);
+            for (inds.hostSlice(u32).?[m * TOPK ..][0..TOPK]) |e| picked[e] = true;
+            if (comparable[at + m] and !std.mem.eql(bool, &picked, &stock[at + m])) wrong += 1;
         }
     }
-    std.debug.print("[hint-routing] rows with other experts than stock: softmax router {d}, fused router {d}, of {d}\n", .{ wrong[0], wrong[1], rows - rounded });
-    try std.testing.expectEqual([2]usize{ 0, 0 }, wrong);
+    std.debug.print("[hint-routing] rows with other experts than stock: softmax router {d}, of {d}\n", .{ wrong, rows - rounded });
+    try std.testing.expectEqual(@as(usize, 0), wrong);
 }
 
 test "qwen4 oQ4e reference pack: write it to QWEN4_OQ4E_PACK_OUT for tools/gen_oq4e_model_reference.py" {

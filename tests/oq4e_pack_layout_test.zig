@@ -94,7 +94,12 @@ test "oq4e pack layout: a matrix without a kernel is refused at load with name, 
     const gate = "language_model.model.layers.7.mlp.shared_expert_gate";
     var r_gate: mw.Refusal = .{};
     try testing.expectError(error.UnsupportedLinearLayout, planPack(M5_ULTRA, .{ .base = gate, .bits = 4, .group = 32 }, &r_gate));
-    try testing.expectEqualStrings(gate ++ ": affine bits=4 group_size=32 shape=[1,2048]: no kernel for 2 rows", r_gate.slice());
+    // Pinned turbonax still serves M=1 via unaligned Q4-G32 qmv_fast[1] (fails at 2 rows);
+    // once turbonax trims that odd-N bundle, M=1 is refused too (fails at 1 rows).
+    try testing.expect(
+        std.mem.eql(u8, r_gate.slice(), gate ++ ": affine bits=4 group_size=32 shape=[1,2048]: no kernel for 1 rows") or
+            std.mem.eql(u8, r_gate.slice(), gate ++ ": affine bits=4 group_size=32 shape=[1,2048]: no kernel for 2 rows"),
+    );
 
     const router = "language_model.model.layers.0.mlp.gate";
     var r_router: mw.Refusal = .{};
