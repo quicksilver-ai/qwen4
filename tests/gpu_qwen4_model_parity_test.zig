@@ -1162,26 +1162,6 @@ fn addSynthBf16Tensor(
     });
 }
 
-fn addSynthF16Tensor(
-    alloc: std.mem.Allocator,
-    list: *std.ArrayList(SynthTensor),
-    name: []const u8,
-    shape: []const u64,
-    val: f16,
-) !void {
-    var elems: usize = 1;
-    for (shape) |d| elems *= @intCast(d);
-    const data = try alloc.alloc(u8, elems * 2);
-    const bits: u16 = @bitCast(val);
-    for (std.mem.bytesAsSlice(u16, data)) |*v| v.* = bits;
-    try list.append(alloc, .{
-        .name = try alloc.dupe(u8, name),
-        .dtype = "F16",
-        .shape = try alloc.dupe(u64, shape),
-        .bytes = data,
-    });
-}
-
 fn addSynthHcBlock(alloc: std.mem.Allocator, list: *std.ArrayList(SynthTensor), base: []const u8, with_inject: bool) !void {
     var kb: [256]u8 = undefined;
     try addSynthBf16Tensor(alloc, list, try std.fmt.bufPrint(&kb, "{s}.hc_norm.weight", .{base}), &.{ 4, 256 }, 1.0);
@@ -1524,8 +1504,8 @@ test "qwen4 C-ABI qs_model_vtable_v3 live GPU E2E over real SafeTensors checkpoi
             try addSynthF32Tensor(alloc, &tensors, "lm_head.scales", &.{ 1, 512 }, 0.01);
         } else {
             try addSynthTensor(alloc, &tensors, "lm_head.weight", "U32", &.{ 512, 32 }, 0x33, 4);
-            try addSynthF16Tensor(alloc, &tensors, "lm_head.scales", &.{ 512, 4 }, 0.02);
-            try addSynthF16Tensor(alloc, &tensors, "lm_head.biases", &.{ 512, 4 }, 0.01);
+            try addSynthBf16Tensor(alloc, &tensors, "lm_head.scales", &.{ 512, 4 }, 0.02);
+            try addSynthBf16Tensor(alloc, &tensors, "lm_head.biases", &.{ 512, 4 }, 0.01);
         }
         try addSynthHcBlock(alloc, &tensors, "model.hyper_connection_mixer", false);
 
