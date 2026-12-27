@@ -467,6 +467,19 @@ pub fn build(b: *std.Build) void {
     run_pkg_qwen4_native.setCwd(b.path("."));
     pkg_qwen4_native_step.dependOn(&run_pkg_qwen4_native.step);
 
+    // The quicksilver dependency cannot build qsrv here: qsrv needs the tokenizer adapter that a
+    // quicksilver checkout fetches.
+    const qsrv_options_step = b.step("qsrv-options-test", "Test the engine options with a real qsrv (-Dqsrv=<path>; quicksilver#1656)");
+    if (b.option([]const u8, "qsrv", "Path of the qsrv command for qsrv-options-test")) |qsrv_path| {
+        const run_qsrv_options = b.addSystemCommand(&.{ "/bin/bash", "scripts/test-qsrv-options.sh", qsrv_path });
+        run_qsrv_options.addArtifactArg(lib);
+        run_qsrv_options.setCwd(b.path("."));
+        run_qsrv_options.has_side_effects = true;
+        qsrv_options_step.dependOn(&run_qsrv_options.step);
+    } else {
+        qsrv_options_step.dependOn(&b.addFail("qsrv-options-test needs -Dqsrv=<path of the qsrv command>").step);
+    }
+
     const air_check_exe = b.addExecutable(.{
         .name = "qwen4-air-check",
         .root_module = b.createModule(.{
