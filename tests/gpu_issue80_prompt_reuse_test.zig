@@ -133,6 +133,8 @@ const Conversation = struct {
 
 const Pack = enum {
     oq4e,
+    /// Reads the PLE rows of the next chunk from disk during a step, also over the copy.
+    oq4e_ple_cached,
     hint8,
     hint4l,
     hint8_dflash2,
@@ -144,7 +146,7 @@ const Pack = enum {
 
     /// Writes the pack to `dir` and returns its config.
     fn write(self: Pack, a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) ![]const u8 {
-        if (self == .oq4e) return oq4e_synth_pack.write(a, io, dir);
+        if (self == .oq4e or self == .oq4e_ple_cached) return oq4e_synth_pack.write(a, io, dir);
         const path = try dir.realPathFileAlloc(io, ".", a);
         if (self.hasDFlash2()) {
             try synth_pack.writeDFlash2Pack(a, io, try std.fs.path.join(a, &.{ path, "drafter" }), VOCAB, 0xDF20_0000);
@@ -159,8 +161,12 @@ const Pack = enum {
     }
 
     fn options(self: Pack) []const u8 {
-        if (self.hasDFlash2()) return "{\"route\":\"hint8\",\"draft_model\":\"drafter\"}";
-        return if (self == .oq4e) "{\"route\":\"oq4e\"}" else "{\"route\":\"hint8\",\"draft_model\":\"\"}";
+        return switch (self) {
+            .oq4e => "{\"route\":\"oq4e\"}",
+            .oq4e_ple_cached => "{\"route\":\"oq4e\",\"ple_mode\":\"cached\"}",
+            .hint8, .hint4l => "{\"route\":\"hint8\",\"draft_model\":\"\"}",
+            .hint8_dflash2, .hint4l_dflash2 => "{\"route\":\"hint8\",\"draft_model\":\"drafter\"}",
+        };
     }
 };
 

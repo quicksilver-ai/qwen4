@@ -265,7 +265,13 @@ pub const PackOptions = struct {
         /// All weights of all experts are the same. Enough for tests of the wiring.
         hint8_constant,
         hint8,
+        /// 256 experts, because the engine refuses short HINT4L steps with fewer. No MTP block: with that
+        /// many experts it would double the pack.
         hint4l,
+
+        fn count(self: Experts) u32 {
+            return if (self == .hint4l) 256 else 8;
+        }
     };
 };
 
@@ -301,6 +307,7 @@ pub fn writeMtpPack(alloc: std.mem.Allocator, io: std.Io, dir: []const u8, optio
     const vocab = options.vocab;
     const num_layers = options.layers;
     const seed_base = options.seed_base;
+    const experts = options.experts.count();
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, dir);
     const full_interval: usize = if (num_layers >= 4) 4 else 2;
@@ -314,10 +321,10 @@ pub fn writeMtpPack(alloc: std.mem.Allocator, io: std.Io, dir: []const u8, optio
         "{{\"model_type\":\"qwen4_moe\",\"vocab_size\":{d},\"hidden_size\":2048,\"num_hidden_layers\":{d}," ++
             "\"num_attention_heads\":16,\"num_key_value_heads\":2,\"head_dim\":256,\"max_position_embeddings\":4096," ++
             "\"full_attention_interval\":{d},\"hc_count\":4,\"hc_lowrank\":256,{s}," ++
-            "\"num_experts\":8,\"num_experts_per_tok\":8,\"moe_intermediate_size\":512,\"shared_expert_intermediate_size\":512," ++
+            "\"num_experts\":{d},\"num_experts_per_tok\":8,\"moe_intermediate_size\":512,\"shared_expert_intermediate_size\":512," ++
             "\"indexer_n_heads\":4,\"indexer_head_dim\":128,\"indexer_budget\":2048,\"indexer_compress_ratio\":4," ++
             "\"hint4l_quant\":{{\"expert_format\":\"{s}\",\"trunk_format\":\"hint8\",\"block_size\":256,\"hadamard\":256}}}}",
-        .{ vocab, num_layers, full_interval, ple_json, if (options.experts == .hint4l) "hint4l-g16" else "hint8" },
+        .{ vocab, num_layers, full_interval, ple_json, experts, if (options.experts == .hint4l) "hint4l-g16" else "hint8" },
     );
     errdefer alloc.free(cfg_json);
     const cfg_path = try std.fs.path.join(alloc, &.{ dir, "config.json" });
@@ -414,7 +421,7 @@ pub fn writeMtpPack(alloc: std.mem.Allocator, io: std.Io, dir: []const u8, optio
             try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.norm_conv.weight", .{base}), &.{8192}, 1.0);
             try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.conv1d.weight", .{base}), &.{ 8192, 2 }, lseed + 0x404, 0.15);
         };
-        try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.gate.weight", .{base}), &.{ 8, 2048 }, lseed + 0x301, 0.08);
+        try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.gate.weight", .{base}), &.{ experts, 2048 }, lseed + 0x301, 0.08);
         try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert_gate.weight", .{base}), &.{2048}, lseed + 0x311, 0.12);
         try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.gate_proj", .{base}), 512, 2048, lseed + 0x321, 0.008);
         try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.up_proj", .{base}), 512, 2048, lseed + 0x331, 0.008);
@@ -434,19 +441,19 @@ pub fn writeMtpPack(alloc: std.mem.Allocator, io: std.Io, dir: []const u8, optio
                 try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj.scales", .{base}), &.{ 8, 2, 2048 }, 0.001);
             },
             .hint4l => {
-                try addRandBytes(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj", .{base}), "U8", &.{ 8, 1024, 1024 }, 1, lseed + 0x361);
-                try addRandBytes(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj.mscales", .{base}), "U64", &.{ 8, 1024, 8 }, 8, lseed + 0x362);
-                try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj.scales", .{base}), &.{ 8, 1024, 8 }, 0.008);
-                try addRandBytes(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj", .{base}), "U8", &.{ 8, 2048, 256 }, 1, lseed + 0x363);
-                try addRandBytes(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj.mscales", .{base}), "U64", &.{ 8, 2048, 2 }, 8, lseed + 0x364);
-                try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj.scales", .{base}), &.{ 8, 2048, 2 }, 0.008);
+                try addRandBytes(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj", .{base}), "U8", &.{ experts, 1024, 1024 }, 1, lseed + 0x361);
+                try addRandBytes(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj.mscales", .{base}), "U64", &.{ experts, 1024, 8 }, 8, lseed + 0x362);
+                try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.gate_up_proj.scales", .{base}), &.{ experts, 1024, 8 }, 0.0015);
+                try addRandBytes(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj", .{base}), "U8", &.{ experts, 2048, 256 }, 1, lseed + 0x363);
+                try addRandBytes(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj.mscales", .{base}), "U64", &.{ experts, 2048, 2 }, 8, lseed + 0x364);
+                try addSynthF32Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.experts.down_proj.scales", .{base}), &.{ experts, 2048, 2 }, 0.0015);
             },
         }
     }
 
     const st_path = try std.fs.path.join(alloc, &.{ dir, "model.safetensors" });
     defer alloc.free(st_path);
-    if (options.ple != null) {
+    if (options.ple != null or options.experts == .hint4l) {
         try writeSyntheticSafetensors(alloc, io, st_path, tensors.items);
         return cfg_json;
     }
