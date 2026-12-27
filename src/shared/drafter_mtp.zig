@@ -273,10 +273,25 @@ fn encodeQsaAppendRawKeysWithScratch(
     const pool_cap: u32 = @intCast(k_pool.shape[0]);
     const n_new_clamped: u32 = if (nb_cached.* < pool_cap) @min(n_new, pool_cap - nb_cached.*) else 0;
 
+    if (n_new == 0) {
+        // Tail-only append (`t_len + n_rows < ratio`): copy `k_raw` directly into
+        // `raw_tail[t_len .. t_len + n_rows]` via `copyStrided` (exact `main` launch).
+        if (rem > 0) {
+            const k_raw_2d = try viewAs(k_raw, &.{ @intCast(n_rows), @intCast(qsa_hd) }, .bfloat16);
+            const tail_off_b: usize = @as(usize, t_len) * @as(usize, qsa_hd) * 2;
+            const tail_dst = try viewAs(try raw_tail.advanceBytes(tail_off_b), &.{ @intCast(n_rows), @intCast(qsa_hd) }, .bfloat16);
+            try qs_ops.ops.copyStrided(dev, pcache, enc, k_raw_2d, tail_dst);
+            enc.memoryBarrierBuffers();
+        }
+        tail_len.* = rem;
+        return;
+    }
+
     if (qsa_hd == 128 and
         (qsa_rope_dim == 0 or qsa_rope_dim == 64 or qsa_rope_dim == 128) and
         ratio >= 1 and ratio <= 64 and
         t_len < ratio and
+        n_new > 0 and
         n_new == n_new_clamped and
         raw_tail.shape[0] >= @as(i32, @intCast(ratio)))
     {

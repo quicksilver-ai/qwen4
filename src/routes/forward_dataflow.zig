@@ -2000,10 +2000,6 @@ pub const StepScratchTensors = struct {
     moe_dec_act: ?qs.Tensor,
     moe_u_sw_f32: ?qs.Tensor,
     moe_u_act: ?qs.Tensor,
-    moe_u_exp: ?qs.Tensor,
-    moe_u_off: ?qs.Tensor,
-    moe_u_pairs: ?qs.Tensor,
-    moe_u_meta: ?qs.Tensor,
     oq4e_moe_h: ?qs.Tensor,
     hyb_active_exp: ?qs.Tensor,
     hyb_exp_off: ?qs.Tensor,
@@ -2204,10 +2200,6 @@ pub const StepScratchPlan = struct {
     moe_dec_act: usize,
     moe_u_sw_f32: usize,
     moe_u_act: usize,
-    moe_u_exp: usize,
-    moe_u_off: usize,
-    moe_u_pairs: usize,
-    moe_u_meta: usize,
     oq4e_moe_h: usize,
     hyb_active_exp: usize,
     hyb_exp_off: usize,
@@ -2464,10 +2456,6 @@ pub const StepScratchPlan = struct {
             .moe_dec_act = slots[self.moe_dec_act],
             .moe_u_sw_f32 = slots[self.moe_u_sw_f32],
             .moe_u_act = slots[self.moe_u_act],
-            .moe_u_exp = slots[self.moe_u_exp],
-            .moe_u_off = slots[self.moe_u_off],
-            .moe_u_pairs = slots[self.moe_u_pairs],
-            .moe_u_meta = slots[self.moe_u_meta],
             .oq4e_moe_h = slots[self.oq4e_moe_h],
             .hyb_active_exp = slots[self.hyb_active_exp],
             .hyb_exp_off = slots[self.hyb_exp_off],
@@ -2888,16 +2876,19 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         spec.tokens_in_step >= 1 and
         spec.tokens_in_step <= turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M and
         spec.cfg.num_experts_per_tok == turbonax_nax_int8.moe_unified.TOPK;
-    const moe_u_slice_m: i32 = @intCast(@min(spec.tokens_in_step, turbonax_nax_int8.moe_unified.VERIFY_MAX_M));
-    const moe_u_row_elems: i32 = @intCast(@as(u64, turbonax_nax_int8.moe_unified.TOPK) * spec.cfg.moe_intermediate_size + @max(spec.sh_inter, 1));
-    const moe_u_total_elems: i32 = moe_u_slice_m * moe_u_row_elems;
-    const moe_u_sw_f32 = plan.addInPhase("moe_u_sw_f32", &.{moe_u_total_elems}, .float32, has_moe_unified and spec.active_route != .oq4e, PHASE_MOE) catch unreachable;
-    const moe_u_act = plan.addInPhase("moe_u_act", &.{moe_u_total_elems}, .bfloat16, has_moe_unified, PHASE_MOE) catch unreachable;
-    const has_moe_unified_verify = has_moe_unified and spec.tokens_in_step >= turbonax_nax_int8.moe_unified.VERIFY_MIN_M;
-    const moe_u_exp = plan.addInPhase("moe_u_exp", &.{@intCast(turbonax_nax_int8.moe_unified.VERIFY_MAX_PAIRS)}, .uint32, has_moe_unified_verify, PHASE_MOE) catch unreachable;
-    const moe_u_off = plan.addInPhase("moe_u_off", &.{@intCast(turbonax_nax_int8.moe_unified.VERIFY_MAX_PAIRS + 1)}, .uint32, has_moe_unified_verify, PHASE_MOE) catch unreachable;
-    const moe_u_pairs = plan.addInPhase("moe_u_pairs", &.{@intCast(turbonax_nax_int8.moe_unified.VERIFY_MAX_PAIRS)}, .uint32, has_moe_unified_verify, PHASE_MOE) catch unreachable;
-    const moe_u_meta = plan.addInPhase("moe_u_meta", &.{4}, .uint32, has_moe_unified_verify, PHASE_MOE) catch unreachable;
+    const moe_u_pack: turbonax_nax_int8.moe_unified.Pack = if (spec.active_route == .oq4e) .oq4e else .hint8;
+    const moe_u_m: u32 = @intCast(@min(spec.tokens_in_step, turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M));
+    const moe_u_sh: u32 = @max(spec.sh_inter, 1);
+    const moe_u_sw_elems: i32 = if (has_moe_unified and spec.active_route != .oq4e)
+        @intCast(turbonax_nax_int8.moe_unified.verifySwScratchElems(moe_u_pack, moe_u_m, spec.cfg.moe_intermediate_size, moe_u_sh))
+    else
+        1;
+    const moe_u_act_elems: i32 = if (has_moe_unified)
+        @intCast(turbonax_nax_int8.moe_unified.verifyActScratchElems(moe_u_pack, moe_u_m, spec.cfg.moe_intermediate_size, moe_u_sh))
+    else
+        1;
+    const moe_u_sw_f32 = plan.addInPhase("moe_u_sw_f32", &.{moe_u_sw_elems}, .float32, has_moe_unified and spec.active_route != .oq4e, PHASE_MOE) catch unreachable;
+    const moe_u_act = plan.addInPhase("moe_u_act", &.{moe_u_act_elems}, .bfloat16, has_moe_unified, PHASE_MOE) catch unreachable;
     const has_oq4e_dec_moe = spec.active_route == .oq4e and
         spec.tokens_in_step >= 1 and
         step_kernels.experts(.oq4e, spec.tokens_in_step) != null and
@@ -3099,10 +3090,6 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .moe_dec_act = moe_dec_act,
         .moe_u_sw_f32 = moe_u_sw_f32,
         .moe_u_act = moe_u_act,
-        .moe_u_exp = moe_u_exp,
-        .moe_u_off = moe_u_off,
-        .moe_u_pairs = moe_u_pairs,
-        .moe_u_meta = moe_u_meta,
         .oq4e_moe_h = oq4e_moe_h,
         .hyb_active_exp = hyb_active_exp,
         .hyb_exp_off = hyb_exp_off,
@@ -3694,6 +3681,20 @@ fn encodeMoeUnifiedM1Core(
     }
 }
 
+/// Selects legacy `qwen4_model.dispatch.encodeDenseSdpaTreeD256` + `fc_dispatch.encodeQsaAttnGateEpilogue`
+/// (`.fwht256_rot`) over unified split-K `fc_dispatch.encodeQsaDenseSdpaUnified` on HINT8/HINT4L dense
+/// verify shapes:
+///   - `rows == 5` always uses legacy main (`encodeDenseSdpaTreeD256`).
+///   - `rows in 2..4` uses legacy main when `kv_pos < 800`, and unified when `kv_pos >= 800`.
+///   - `rows == 1` and `rows >= 6` always use unified (`encodeQsaDenseSdpaUnified`).
+///   - Non-HINT packs (`is_hint == false`, i.e. oQ4e) always use unified.
+///
+/// NOTE: `kv_pos < 800` for `2..4` rows and `rows == 5` always main were measured on an 80-core GPU;
+/// another chip may want a different limit.
+pub fn useLegacyHintDenseSdpa(is_hint: bool, rows: u32, kv_pos: u32) bool {
+    return is_hint and (rows == 5 or (rows >= 2 and rows <= 4 and kv_pos < 800));
+}
+
 fn encodeMoeUnifiedVerifyCore(
     dev: qs.Device,
     pcache: *qs.PipelineCache,
@@ -3707,10 +3708,6 @@ fn encodeMoeUnifiedVerifyCore(
     inds: qs.Tensor,
     scores: qs.Tensor,
     gate: qs.Tensor,
-    u_exp: qs.Tensor,
-    u_off: qs.Tensor,
-    u_pairs: qs.Tensor,
-    u_meta: qs.Tensor,
     sw_scratch_f32: ?qs.Tensor,
     act_scratch: qs.Tensor,
     out: qs.Tensor,
@@ -3736,10 +3733,6 @@ fn encodeMoeUnifiedVerifyCore(
                 .inds = inds,
                 .scores = scores,
                 .gate = gate,
-                .u_exp = u_exp,
-                .u_off = u_off,
-                .u_pairs = u_pairs,
-                .u_meta = u_meta,
                 .w_gu_q = e8.gu_w,
                 .w_gu_s = e8.gu_s,
                 .w_sgu = sgu.w_q,
@@ -3769,10 +3762,6 @@ fn encodeMoeUnifiedVerifyCore(
                 .inds = inds,
                 .scores = scores,
                 .gate = gate,
-                .u_exp = u_exp,
-                .u_off = u_off,
-                .u_pairs = u_pairs,
-                .u_meta = u_meta,
                 .w_gu_q = e4.gu_w,
                 .w_gu_ms = e4.gu_m,
                 .w_gu_s = e4.gu_s_enb.?,
@@ -3805,11 +3794,6 @@ fn encodeMoeUnifiedVerifyCore(
                 .x_in = x_in,
                 .inds = inds,
                 .scores = scores,
-                .gate = gate,
-                .u_exp = u_exp,
-                .u_off = u_off,
-                .u_pairs = u_pairs,
-                .u_meta = u_meta,
                 .w_gu_q = q4.gu_w,
                 .w_gu_scales = q4.gu_s,
                 .w_gu_biases = q4.gu_b,
@@ -8486,7 +8470,8 @@ fn encodeBlockFullAttn(
                 } else {
                     if (check_kernels.?.dense != .sdpa_tree) return error.VerifyUnsupported;
                     const x_rot = lin_sc_attn.rot_bf16.?;
-                    if (sc.oq4e_sdpa_maxs != null and sc.oq4e_sdpa_sums != null and sc.oq4e_sdpa_p1_outs != null and
+                    if (!useLegacyHintDenseSdpa(true, m_u32, slot_state.kv_pos) and
+                        sc.oq4e_sdpa_maxs != null and sc.oq4e_sdpa_sums != null and sc.oq4e_sdpa_p1_outs != null and
                         turbonax_qsa.selectDenseSdpaUnifiedPlan(slot_state.kv_pos + 1, total_kv_u32, .fwht256_rot) != null)
                     {
                         _ = try fc_dispatch.encodeQsaDenseSdpaUnified(dev, pcache, enc, .{
@@ -8734,6 +8719,7 @@ fn encodeBlockFullAttn(
             // Unified single-launch `QsaPoolKPrepWithTailCore` fuses tail concat + pool K prep + in-place
             // raw_tail update in 1 dispatch (eliminating `concatAxis2 + barrier + copyStrided`).
             const can_pool_k_with_tail = full_idx < slot_state.qsa_k_raw_tails.len and
+                n_new > 0 and
                 qsa_hd == 128 and
                 (qsa_rope_dim == 0 or qsa_rope_dim == 64 or qsa_rope_dim == 128) and
                 qsa_blk_sz >= 1 and qsa_blk_sz <= 64 and
@@ -9504,11 +9490,6 @@ fn encodeBlockMoe(
     const unified_moe_pack: ?turbonax_nax_int8.MoeUnifiedPack = blk_um: {
         const pk = moeUnifiedPack(moe, cfg, m_u32, sh_inter) orelse break :blk_um null;
         if (sc.moe_u_act == null or r_scores.dtype != .bfloat16 or r_sg.dtype != .bfloat16) break :blk_um null;
-        if (m_u32 >= turbonax_nax_int8.moe_unified.VERIFY_MIN_M and
-            (sc.moe_u_exp == null or sc.moe_u_off == null or sc.moe_u_pairs == null or sc.moe_u_meta == null))
-        {
-            break :blk_um null;
-        }
         switch (pk) {
             .hint8, .hint4l => {
                 if (sc.moe_u_sw_f32 == null or lin_sc_h.rot_bf16 == null or r_logits_bf16 == null) break :blk_um null;
@@ -9524,9 +9505,8 @@ fn encodeBlockMoe(
 
     if (unified_moe_pack) |u_pack| {
         // Unified KGDAG MoE (`turbonax_nax_int8.moe_unified`, Epic #208):
-        //   - `M = 1` across HINT8, HINT4L, oQ4e: `encodeMoeUnifiedDecodeS1` -> barrier -> `encodeMoeUnifiedDecodeS2`
-        //   - `M = 2..16` across HINT8, HINT4L, oQ4e: single-owner `encodeMoeUnifiedVerify` (with internal
-        //     RoutePack, MidFwht, barriers, and `<= 8`-row slicing reusing strictly 8-row scratch).
+        //   - Form 2 (HINT8 & HINT4L, `M = 1..16`): single-launch `S1 -> MidFwht256 -> S2` (3 launches, zero RoutePack, zero slicing)
+        //   - Form 1 (oQ4e): `M = 1` unified `DecodeS1 -> DecodeS2` (2 launches); `M = 2..16` verbatim `nax_bf16.moe_decode` (2 launches).
         const x_for_moe: qs.Tensor = switch (u_pack) {
             .hint8, .hint4l => blk_hr: {
                 const x_rot_m = lin_sc_h.rot_bf16.?;
@@ -9605,10 +9585,6 @@ fn encodeBlockMoe(
                 r_inds_1d,
                 r_scores_1d,
                 r_sg_1d,
-                sc.moe_u_exp.?,
-                sc.moe_u_off.?,
-                sc.moe_u_pairs.?,
-                sc.moe_u_meta.?,
                 sc.moe_u_sw_f32,
                 sc.moe_u_act.?,
                 br_out,
@@ -12629,6 +12605,20 @@ test "forward_dataflow: SlotDataflowState.applyQsaCursors single-owner writeback
     try testing.expectEqualSlices(u32, &.{ 0, 0 }, sl.qsa_nb_cached);
     try testing.expectEqualSlices(u32, &.{ 0, 0 }, sl.qsa_k_tail_lens);
     try testing.expectEqualSlices(u32, &.{ 0, 0 }, sl.qsa_k_pool_q_len);
+}
+
+test "forward_dataflow: useLegacyHintDenseSdpa edge table (rows=1..8 x kv_pos=799,800 x is_hint)" {
+    const testing = std.testing;
+    const expected_hint_799 = [_]bool{ false, true, true, true, true, false, false, false };
+    const expected_hint_800 = [_]bool{ false, false, false, false, true, false, false, false };
+    var rows: u32 = 1;
+    while (rows <= 8) : (rows += 1) {
+        const idx: usize = rows - 1;
+        try testing.expectEqual(expected_hint_799[idx], useLegacyHintDenseSdpa(true, rows, 799));
+        try testing.expectEqual(expected_hint_800[idx], useLegacyHintDenseSdpa(true, rows, 800));
+        try testing.expect(!useLegacyHintDenseSdpa(false, rows, 799));
+        try testing.expect(!useLegacyHintDenseSdpa(false, rows, 800));
+    }
 }
 
 test "forward_dataflow: compiles cleanly against quicksilver ops, turbonax, and qwen4_model" {

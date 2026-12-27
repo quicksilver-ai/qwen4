@@ -2935,26 +2935,14 @@ test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under
 
     var saw_dec_s1 = false;
     var saw_dec_s2 = false;
-    var saw_ver_rp = false;
-    var saw_ver_s1 = false;
-    var saw_ver_s2_m2_4 = false;
-    var saw_ver_s2_m5_8 = false;
     var saw_mid_fwht = false;
     for (list.items) |it| {
         if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_moe_unified_decode_s1_hint8_bf16")) saw_dec_s1 = true;
         if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_moe_unified_decode_s2_hint8_bf16")) saw_dec_s2 = true;
-        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_moe_unified_verify_route_pack")) saw_ver_rp = true;
-        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_moe_unified_verify_s1_hint8_bf16")) saw_ver_s1 = true;
-        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_moe_unified_verify_s2_hint8_m2_4_bf16")) saw_ver_s2_m2_4 = true;
-        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_moe_unified_verify_s2_hint8_m5_8_bf16")) saw_ver_s2_m5_8 = true;
         if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_moe_unified_mid_fwht256_bf16")) saw_mid_fwht = true;
     }
     try std.testing.expect(saw_dec_s1);
     try std.testing.expect(saw_dec_s2);
-    try std.testing.expect(saw_ver_rp);
-    try std.testing.expect(saw_ver_s1);
-    try std.testing.expect(saw_ver_s2_m2_4);
-    try std.testing.expect(saw_ver_s2_m5_8);
     try std.testing.expect(saw_mid_fwht);
 
     // 3. Negative check: disconnecting the fast HINT8 small-M path (non-HINT8 shared_down)
@@ -3079,13 +3067,13 @@ test "served_capture: captures #84 LM-head f32->bf16 cast and omits unused BF16 
     try std.testing.expect(has_cast_f32_bf16);
 }
 
-test "served_capture: captures #208 unified dense tree SDPA and all 4 unified KGDAG groups" {
+test "served_capture: captures #208 unified dense tree SDPA and all 52 surviving unified KGDAG graphs" {
     if (comptime builtin.os.tag != .macos) return;
     const alloc = std.testing.allocator;
     var captured = try collectServedKernels(alloc);
     defer freeCaptured(alloc, &captured);
     const expected = [_][]const u8{
-        // MoE unified (HINT8, HINT4L, oQ4e)
+        // MoE unified (7 surviving graphs: Form 2 HINT8/HINT4L M=1..16 + Form 1 oQ4e M=1)
         "qs_fus__nax_int8_moe_unified_decode_s1_hint8_bf16",
         "qs_fus__nax_int8_moe_unified_decode_s2_hint8_bf16",
         "qs_fus__nax_int8_moe_unified_decode_s1_hint4l_bf16",
@@ -3093,16 +3081,7 @@ test "served_capture: captures #208 unified dense tree SDPA and all 4 unified KG
         "qs_fus__nax_int8_moe_unified_decode_s1_oq4e_bf16",
         "qs_fus__nax_int8_moe_unified_decode_s2_oq4e_bf16",
         "qs_fus__nax_int8_moe_unified_mid_fwht256_bf16",
-        "qs_fus__nax_int8_moe_unified_verify_route_pack",
-        "qs_fus__nax_int8_moe_unified_verify_s1_hint8_bf16",
-        "qs_fus__nax_int8_moe_unified_verify_s2_hint8_m2_4_bf16",
-        "qs_fus__nax_int8_moe_unified_verify_s2_hint8_m5_8_bf16",
-        "qs_fus__nax_int8_moe_unified_verify_s1_hint4l_bf16",
-        "qs_fus__nax_int8_moe_unified_verify_s2_hint4l_m2_4_bf16",
-        "qs_fus__nax_int8_moe_unified_verify_s2_hint4l_m5_8_bf16",
-        "qs_fus__nax_int8_moe_unified_verify_s1_oq4e_bf16",
-        "qs_fus__nax_int8_moe_unified_verify_s2_oq4e_bf16",
-        // GDN unified
+        // GDN unified (19 graphs)
         "qs_fus__gdn_norm_gate_unified_bf16",
         "qs_fus__gdn_norm_gate_unified_fwht256_rot_bf16",
         "qs_fus__gdn_norm_gate_unified_fwht256_quant_rps1_bf16",

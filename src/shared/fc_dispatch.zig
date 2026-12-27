@@ -127,7 +127,13 @@ pub fn encodeQ4RowInv(
             const k: u32 = @intCast(@as(u64, @intCast(spec.w_q.shape[1])) * 8);
             noteLateFc();
             std.log.warn("qwen4[fc]: late specialization q4_row_inv n={d} k={d} out={s}", .{ n, k, @tagName(spec.y_out.dtype) });
-            _ = try turbonax_nax_bf16.q4_row_inv.prewarmQ4RowInvFc(dev, cache, if (spec.y_out.dtype == .float32) .f32 else .bf16, n, k);
+            const out_dt: turbonax_nax_bf16.q4_row_inv.DTypeKind = switch (spec.y_out.dtype) {
+                .float32 => .f32,
+                .float16 => .f16,
+                .bfloat16 => .bf16,
+                else => return error.InvalidDType,
+            };
+            _ = try turbonax_nax_bf16.q4_row_inv.prewarmQ4RowInvFc(dev, cache, out_dt, n, k);
             return turbonax_nax_bf16.q4_row_inv.encodeFc(dev, cache, enc, spec);
         },
         else => return err,

@@ -629,7 +629,7 @@ pub fn warmModelFixedFcPipelines(
         }
     }
 
-    // Epic #208 Unified MoE (`prewarmMoeUnifiedPack` covers M=1 decode + M=2..16 verify slices).
+    // Epic #208 Unified MoE (`prewarmMoeUnifiedPack` covers Form 2 M=1..16 for HINT8/HINT4L and Form 1 M=1 unified + M=2..16 verbatim nax_bf16.moe_decode for oQ4e).
     for (st.unified_moe_shapes.items) |um| {
         try pushTask(alloc, &tasks, .{ .moe_unified_pack = um });
     }
@@ -6003,20 +6003,31 @@ pub const MetalExecutor = struct {
 
         if (use_unified_qsa_pool_tail) {
             for (0..n_full) |idx_f| {
-                _ = try fc_dispatch.encodeQsaPoolKPrepWithTail(dev, pcache, enc, .{
-                    .raw_tail = sl.qsa_k_raw_tails[idx_f],
-                    .k_raw = kraw_list[idx_f],
-                    .norm_w = full_layers[idx_f].idx_k_norm,
-                    .k_pool = sl.qsa_k_pools[idx_f],
-                    .t_len = qsa_tlen_list[idx_f],
-                    .k_commit = k_commit,
-                    .ratio = ratio,
-                    .nb_cached = sl.qsa_nb_cached[idx_f],
-                    .rope_dims = qsa_rope_dim,
-                    .pos_base = 0,
-                    .eps = self.cfg.rms_norm_eps,
-                    .rope_theta = self.cfg.rope_theta,
-                }, self.weights.fc_pipelines_prewarmed);
+                const t_len = qsa_tlen_list[idx_f];
+                if (qsa_nnew_list[idx_f] > 0) {
+                    _ = try fc_dispatch.encodeQsaPoolKPrepWithTail(dev, pcache, enc, .{
+                        .raw_tail = sl.qsa_k_raw_tails[idx_f],
+                        .k_raw = kraw_list[idx_f],
+                        .norm_w = full_layers[idx_f].idx_k_norm,
+                        .k_pool = sl.qsa_k_pools[idx_f],
+                        .t_len = t_len,
+                        .k_commit = k_commit,
+                        .ratio = ratio,
+                        .nb_cached = sl.qsa_nb_cached[idx_f],
+                        .rope_dims = qsa_rope_dim,
+                        .pos_base = 0,
+                        .eps = self.cfg.rms_norm_eps,
+                        .rope_theta = self.cfg.rope_theta,
+                    }, self.weights.fc_pipelines_prewarmed);
+                } else {
+                    // Tail-only commit (`t_len + k_commit < ratio`, `n_new == 0`): copy `k_raw` directly
+                    // into `raw_tail[t_len .. t_len + k_commit]` via `copyStrided` (exact `main` launch).
+                    const tail_off_b: usize = @as(usize, t_len) * @as(usize, qsa_hd) * 2;
+                    const dst_raw = try sl.qsa_k_raw_tails[idx_f].advanceBytes(tail_off_b);
+                    var tail_dst = try qs.Tensor.initContiguous(dst_raw.mtlBuf(), dst_raw.byteOffset(), dst_raw.hostPtr(), &.{ @intCast(k_commit), @intCast(qsa_hd) }, .bfloat16);
+                    tail_dst.owner = dst_raw.owner;
+                    try qs_ops.ops.copyStrided(dev, pcache, enc, kraw_list[idx_f], tail_dst);
+                }
             }
         } else {
         // Wave 2a (concurrent): QSA tail concat (only when `t_len > 0`).

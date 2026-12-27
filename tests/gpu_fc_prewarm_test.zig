@@ -274,7 +274,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
             }
         }
         try testing.expectEqual(count_after_h8, pcache.count());
-        const expected_h8: usize = if (forward_dataflow.q2RerankK32Enabled()) 253 else 251;
+        const expected_h8: usize = if (forward_dataflow.q2RerankK32Enabled()) 275 else 273;
         try testing.expectEqual(expected_h8, n_h8);
         if (served_aot.enabled) try testing.expectEqual(rt0, rt1);
         std.debug.print("[qwen4-208-warm] HINT8: fc_warmed={d} fc_warm_ms={d:.2} rt_jit={d}\n", .{ n_h8, gpu_step.elapsedMs(t0, t1), rt1 -| rt0 });
@@ -398,7 +398,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
             }
         }
         try testing.expectEqual(count_after_h4l, pcache.count());
-        const expected_h4l: usize = if (forward_dataflow.q2RerankK32Enabled()) 251 else 249;
+        const expected_h4l: usize = if (forward_dataflow.q2RerankK32Enabled()) 273 else 271;
         try testing.expectEqual(expected_h4l, n_h4l);
         if (served_aot.enabled) try testing.expectEqual(rt0, rt1);
         std.debug.print("[qwen4-208-warm] HINT4L: fc_warmed={d} fc_warm_ms={d:.2} rt_jit={d}\n", .{ n_h4l, gpu_step.elapsedMs(t0, t1), rt1 -| rt0 });
@@ -487,7 +487,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         const n_oq = try warmModelFixedFcPipelines(ctx.dev, &pcache, oq_cfg, &w, null);
         const t1 = gpu_step.monotonicNowNs();
         const rt1 = runtimeCompileCount(ctx.dev);
-        // Verify every active unified oQ4e graph across MoE (5), GDN (2), QSA (9), and HC (L1+L2 .q8g64 M=1..8)
+        // Verify every active unified oQ4e graph across MoE (6), GDN (2), QSA (9), and HC (L1+L2 .q8g64 M=1..8)
         // is ALREADY cached with zero additional PSO creations.
         const count_after_oq = pcache.count();
         _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &pcache, .oq4e, moe_spec);
@@ -516,8 +516,8 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         try testing.expectEqual(count_after_oq, pcache.count());
         // Exact oQ4e route count: 2 legacy q4_moe + 3 q8_single + 2 q8_group4_m1 + 1 qsa_decode_parts
         // + 1 qsa_prep_idx_q + 4 qsa_select_packed
-        // + 5 moe_unified(.oq4e Form 1) + 2 gdn_norm_gate_u_bf16 + 9 qsa_unified + 22 hc_unified(.q8g64: 16 L1 + 6 L2).
-        try testing.expectEqual(@as(usize, 51), n_oq);
+        // + 6 moe_unified(.oq4e Form 1) + 2 gdn_norm_gate_u_bf16 + 9 qsa_unified + 22 hc_unified(.q8g64: 16 L1 + 6 L2).
+        try testing.expectEqual(@as(usize, 52), n_oq);
         if (served_aot.enabled) try testing.expectEqual(rt0, rt1);
         std.debug.print("[qwen4-208-warm] oQ4e: fc_warmed={d} fc_warm_ms={d:.2} rt_jit={d}\n", .{ n_oq, gpu_step.elapsedMs(t0, t1), rt1 -| rt0 });
     }

@@ -8,12 +8,12 @@ Complete architectural reference for the unified Quicksilver Kernel-Group DAG (K
 
 `qwen4` executes **one canonical KGDAG structure per architectural block** (`HC`, `PLE`, `GDN`, `Full-Attn/QSA`, `MoE`, `LM-Head`) across all three served Apple Silicon quantization families (**HINT4L**, **HINT8**, and **oQ4e**). Pack-specific math never forks trunk control flow (`src/routes/forward_dataflow.zig`); instead, `DecoderProfile` (`src/routes/decoder_profile.zig`) resolves block capabilities once per step, and only stateless compile-time hooks (`WeightDecoder`, `ActPrep`, `OutEpilogue`) swap inside each composable TurboNAX / `qwen4_model` core.
 
-All served KGDAG variants — including the **61 served unified graphs** across MoE (16), GDN (19), QSA (14), and HC (12) in `davidtai/turbonax#214` (pruned from 76 after dropping 9 dead QSA graphs, 2 dead QSA FC modes, and 6 dead HC `.hint4l` graphs; see [Section 5](#5-served-unified-graph-table-davidtaiturbonax214)) — are statically generated at build time and AOT-compiled into a single `qwen4_served.metallib` (`src/shared/served_capture.zig` -> `tools/qwen4_aot_metallib.zig`) with **`rt_jit == 0`**, **0 LLVM AIR private stack allocas**, **0 outlined helpers**, and **0 runtime integer division/remainder** in hot loops. Every forward step (`prefill`, `decode_batch`, `tree_verify`) and 4-subsystem speculative commit encodes into ONE active Quicksilver `CommandBuffer` (`cmd_bufs == 1`, `host_sync_drains == 0`, with optional non-blocking async CB pipelining across layers).
+All served KGDAG variants — including the **52 served unified graphs** across MoE (7), GDN (19), QSA (14), and HC (12) in `davidtai/turbonax#214` (pruned from 76 after dropping 9 redundant MoE RoutePack/Verify graphs replaced by native Form 1/2, 9 dead QSA graphs, 2 dead QSA FC modes, and 6 dead HC `.hint4l` graphs; see [Section 5](#5-served-unified-graph-table-davidtaiturbonax214)) — are statically generated at build time and AOT-compiled into a single `qwen4_served.metallib` (`src/shared/served_capture.zig` -> `tools/qwen4_aot_metallib.zig`) with **`rt_jit == 0`**, **0 LLVM AIR private stack allocas**, **0 outlined helpers**, and **0 runtime integer division/remainder** in hot loops. Every forward step (`prefill`, `decode_batch`, `tree_verify`) and 4-subsystem speculative commit encodes into ONE active Quicksilver `CommandBuffer` (`cmd_bufs == 1`, `host_sync_drains == 0`, with optional non-blocking async CB pipelining across layers).
 
 ### Enforced Compile-Time & Runtime Invariants
 
 - **Rule 1 — 0-ULP Row Invariance (`M=1` == `M=2..8`):** Every multi-row decode or speculative-verify instantiation (`M = 2..8`) must produce bit-identical results for every row `m in 0..M-1` compared to running plain `M = 1` decode sequentially. This is enforced as code via `qs_hooks::QsReductionOrder` (13 canonical reduction-order tags in `groups/quant/kernels/quant_decoder_hooks.qkh.hpp`, mirrored by `decoder_hooks.ReductionOrder` in `groups/quant/src/decoder_hooks.zig`), `QsAssertRowInvariantOrder<kM1Order, kMultiRowOrder>`, `QS_ASSERT_ROW_INVARIANT_ORDER`, and `decoder_hooks.assertRowInvariantOrder`.
-- **Rule 2 — Strictly Reachable Decode/Verify Widths (`M = 1..8` Pipelines; `<= 8`-Row Slicing Above 8):** Single-owner `QS_QUANT_MAX_DECODE_VERIFY_M == 8u` (`decoder_hooks.MAX_DECODE_VERIFY_M == 8`) caps all decode and speculative-verify KGDAG pipeline specializations strictly to `M = 1..8` (`P <= 64` routed MoE pairs). Zero unreachable `M = 9..16` dead kernels are compiled or emitted, and **no legacy main kernels stay for `M = 9..16` (oQ4e) or `M = 9..12` (HINT8/HINT4L)**: the unified dispatchers (`encodeDenseSdpaUnified`, `encodeQsaDecodeMergeGate`, `encodeMoeUnifiedVerify`, `encodeHcUnifiedL1`, `encodeHcUnifiedL2`) encode `M = 9..16` as `<= 8`-row slices in the same command buffer with **zero new pipelines** and **0-ULP per-row identity**.
+- **Rule 2 — Strictly Reachable Decode/Verify Widths (`M = 1..8` GDN/QSA/HC Pipelines; Native `M = 1..16` MoE Form 1/2):** Single-owner `QS_QUANT_MAX_DECODE_VERIFY_M == 8u` (`decoder_hooks.MAX_DECODE_VERIFY_M == 8`) caps GDN, QSA, and HC decode/verify KGDAG pipeline specializations strictly to `M = 1..8`. For `M = 9..16`, `encodeDenseSdpaUnified`, `encodeQsaDecodeMergeGate`, `encodeHcUnifiedL1`, and `encodeHcUnifiedL2` slice rows into `<= 8`-row chunks in the same command buffer with **zero new pipelines** and **0-ULP per-row identity**. MoE `encodeMoeUnifiedVerify` executes **natively across `M = 2..16`** with zero slicing and zero RoutePack (Form 2 adjacent-row 3-launch `S1 -> MidFwht256 -> S2` on HINT8/HINT4L; Form 1 verbatim 2-launch `nax_bf16.moe_decode` on oQ4e).
 - **Rule 3 — Static AOT `.metallib` & Fail-Closed Contracts:** Recipes never override KGDAGs or math order (`tests/recipe_contract_test.zig`). Every runtime dispatch passes through Quicksilver `op_contract` validation (shapes, dtypes, byte alignment, aliasing, and occupancy floors) and binds Metal `[[function_constant]]` pipelines strictly through `fc_pipeline`.
 
 ### `DecoderProfile` Quant-Family Hook Matrix (`src/routes/decoder_profile.zig`)
@@ -118,7 +118,7 @@ flowchart TD
         GDN_BLK["encodeBlockGdn (30 Layers)\nin_proj_qkvzab ->\nDecode/Verify: GdnStepSplit4Core + GdnNormGateUnifiedCore\n  (or oQ4e 1-disp GdnOq4eDecodeStepCore)\nPrefill: GdnWyPrepV6Core -> GdnWyStateOutV6Dv8Core -> NormGate\n-> out_proj"]
         ATTN_BLK["encodeBlockFullAttn (10 Layers)\nqkvi / Group4 Q8 proj -> Prep + Direct KV Write ->\nDense (kv_pos <= 2051): AttnDenseSdpaUnifiedChains + Combine\nSparse (kv_pos >= 2052): PoolKPrepWithTail -> Score/Select\n  -> QsaDecodeParts -> QsaDecodeMergeGate\n-> o_proj"]
         HC_POST["encodeBlockPostAttnHcRead (Pre-MoE)\nHcL1UnifiedCore (fuses Mixer HC Write)\n-> HcL2UnifiedCore [-> encodeHint8Rot on HINT8/4L]"]
-        MOE_BLK["encodeBlockMoe (40 Layers)\nRouter (RowExactBf16Gemv / RotRouterGate)\n-> [MoeVerifyRoutePack M=2..8]\n-> S1 (Routed + Shared) [-> MidFwht256]\n-> S2 Weighted Sum + Inline Shared"]
+        MOE_BLK["encodeBlockMoe (40 Layers)\nRouter (RowExactBf16Gemv / RotRouterGate)\nForm 2 (HINT8/4L M=1..16): S1 -> MidFwht256 -> S2\nForm 1 (oQ4e): M=1 Unified S1->S2 | M=2..16 nax_bf16.moe_decode"]
         DEFER["Defer Post-MoE HC Write\nh_nxt = h_cur + br_out * inj_cur\n(fused into next layer HC L1 or final_mixer)"]
 
         PLE -- "Yes (li == 1)" --> PLE_BLK --> HC_PRE
@@ -143,8 +143,8 @@ flowchart TD
 | Regime | Row Width (`M`) | HC Path | PLE Path (Layer 1) | GDN Path (30L) | Full-Attn / QSA Path (10L) | MoE Path (40L) | LM-Head & Async CB |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | **Plain Decode** | `M = 1` | `HcL1Unified` + `HcL2Unified` (`+ Hint8Rot` on HINT) | `PleGateNormJoined` + `PleDilatedConvAdd` | HINT: `GdnStepSplit4` + `NormGate`; oQ4e: 1-disp `GdnOq4eDecodeStep` | Dense (`<= 2051`): `DenseSdpaUnified`; Sparse (`>= 2052`): `PoolKTail` + `Score/Select` + `DecodeParts` + `MergeGate` | `MoeUnifiedDecodeS1` `[+ MidFwht256]` + `DecodeS2Wsum` | Full logits (`M=1` direct F32); async flush after L0 + L19 (3 CBs) |
-| **Speculative Verify (Linear & DFlash2 Tree)** | `M = 2..8` (Rule 2 cap; strictly read-only) | `HcL1Unified` + `HcL2Unified` (`BM=2..8` FC) | Linear: `Joined + DilatedConv`; Tree: `Joined + PleTreeConvAddCore` | `GdnStepSplit4` (`VerifyFusedAbLinear` or `VerifyFusedAbTree` w/ `TreeKeptBank`) + replay prework | Dense: `DenseSdpaUnified` (`Linear`/`TreeMask`, `SepCand`); Sparse: `Score/Select` + `QsaTreeDecSoloMultiq` / `DecodeParts` + `MergeGate` | `MoeVerifyRoutePack` -> `MoeUnifiedVerifyS1` `[+ MidFwht256]` -> `VerifyS2Wsum` (0-ULP == `M=1`) | All `M` rows direct F32; followed by 1-CB atomic 4-subsystem commit |
-| **Short Prefill** | `M = 9..64` | `HcL1Unified` + `HcL2Unified` (`<=8`-row slices for `M <= 16` / `HC_DEC_MAX_M`) / Prefill HC | `PleGateNormJoined` + `PleDilatedConvAdd` (`M <= 64`) | `GdnWyPrepV6Core` -> `GdnWyStateOutV6Dv8Core` -> `GdnNormGateUnified` | `M = 9..16` (oQ4e) / `9..12` (HINT): `<=8`-row unified `DenseSdpaUnified` / `MergeGate` slices (or `AttnGateEpilogueUnified` on prefill SDPA); `M >= 13/17`: prefill QSA -> `AttnGateEpilogueUnified` | `M = 9..16` (oQ4e) / `9..12` (HINT): `<=8`-row `MoeUnifiedVerify` slices; above threshold: HINT4L inline `ko32_f2`/`ko64_f1` or transient unpack, HINT8 `CoopB256`, oQ4e `CompactQ4G64` | Last row only (`lm_rows = 1`, zero wasted `M-1` vocab compute) |
+| **Speculative Verify (Linear & DFlash2 Tree)** | `M = 2..8` (Rule 2 cap; strictly read-only) | `HcL1Unified` + `HcL2Unified` (`BM=2..8` FC) | Linear: `Joined + DilatedConv`; Tree: `Joined + PleTreeConvAddCore` | `GdnStepSplit4` (`VerifyFusedAbLinear` or `VerifyFusedAbTree` w/ `TreeKeptBank`) + replay prework | Dense: HINT shape rule (`rows==5` or `rows in 2..4 && kv_pos<800` -> `DenseSdpaTreeD256` + `AttnGateEpi`; else `DenseSdpaUnified`); oQ4e always `DenseSdpaUnified`. Sparse: `Score/Select` + `QsaTreeDecSoloMultiq` / `DecodeParts` + `MergeGate` | Form 2 (HINT8/4L `M=2..16`): 3-launch `S1 -> MidFwht256 -> S2`; Form 1 (oQ4e `M=2..16`): verbatim 2-launch `nax_bf16.moe_decode` (0-ULP == `M=1`) | All `M` rows direct F32; followed by 1-CB atomic 4-subsystem commit |
+| **Short Prefill** | `M = 9..64` | `HcL1Unified` + `HcL2Unified` (`<=8`-row slices for `M <= 16` / `HC_DEC_MAX_M`) / Prefill HC | `PleGateNormJoined` + `PleDilatedConvAdd` (`M <= 64`) | `GdnWyPrepV6Core` -> `GdnWyStateOutV6Dv8Core` -> `GdnNormGateUnified` | `M = 9..16` (oQ4e) / `9..12` (HINT): `<=8`-row unified `DenseSdpaUnified` / `MergeGate` slices (or `AttnGateEpilogueUnified` on prefill SDPA); `M >= 13/17`: prefill QSA -> `AttnGateEpilogueUnified` | `M = 9..16` (oQ4e Form 1) / `9..12` (HINT Form 2): native single-launch `encodeMoeUnifiedVerify`; above threshold: HINT4L inline `ko32_f2`/`ko64_f1` or transient unpack, HINT8 `CoopB256`, oQ4e `CompactQ4G64` | Last row only (`lm_rows = 1`, zero wasted `M-1` vocab compute) |
 | **Long Prefill** | `M > 64` (up to `prefill_chunk = 18432`) | Prefill HC (`HcUpMixPrefill` / `HcAffineQ8G64Prefill`) | Cold & Cont: `PleGateNormConvAddV2` (+ 9-row head repair when `has_prev`) | `GdnWyPrepV6Core` (`BT=64`) -> `GdnWyStateOutV6Dv8Core` (`DV_SPLIT=8`) -> `GdnNormGateUnified` (`RPS=4`) | Prefill QKV prep -> NAX INT8/BF16 Sparse QSA (tiled score/select + paired NAX) -> `AttnGateEpilogueUnified` (`RPT=8`) | HINT4L overlapped split-2 unpack + `CoopB256` + `DET5`; oQ4e `NaxBf16MoeCompactQ4G64Core` | Last row only (`lm_rows = 1`); 2-CB async flush after L3 |
 
 ---
@@ -341,10 +341,11 @@ Ten of Qwen4-35B-A3B's 40 layers are Full-Attention layers with **Query-Sparse A
   - **oQ4e:** `AttnOq4ePrepQkCore` (`groups/qsa/kernels/qsa_oq4e_attn_decode_core.qkh.hpp`, grid `(18, M, 1)`, `TG = 64`) fuses F32 `1+w` Q/K RMSNorm + MRoPE + direct persistent KV append + exact BF16 `sigmoid(gate)`.
 - **Dense Regime (`kv_pos <= 2051`, below QSA sparse threshold):**
   - `AttnDenseSdpaUnifiedChainsCore` (`groups/qsa/kernels/qsa_dense_sdpa_unified_core.qkh.hpp`, **`0 B` SMEM**, `0` barriers, 4-key register software prefetch) runs **Plan 1** (`Grid = (32, 2, M) = 64*M` TGs, `TG = 128`: oQ4e `n_keys < 1024` and HINT8/HINT4L `1..2051`) or **Plan 2** (`Grid = (2, M, 128) = 256*M` TGs, `TG = 256`: oQ4e `1024..2051`).
+  - **HINT Dense Verify Shape Rule (`useLegacyHintDenseSdpa` in `src/routes/forward_dataflow.zig`):** On HINT8/HINT4L dense verify (`is_hint == true`), `rows == 5` always and `rows in 2..4` when `kv_pos < 800` dispatch `qwen4_model.dispatch.encodeDenseSdpaTreeD256` + `fc_dispatch.encodeQsaAttnGateEpilogue` (`.fwht256_rot`), while `rows == 1`, `rows in 2..4` at `kv_pos >= 800`, and `rows >= 6` dispatch `fc_dispatch.encodeQsaDenseSdpaUnified` (oQ4e is always unified). The `kv_pos < 800` cutoff for `2..4` rows and `rows == 5` always-main rule were measured on an 80-core GPU; another chip may want a different limit.
   - **`kv_pos = 1024` Straddle Split (oQ4e):** When an oQ4e multi-row linear verify step straddles `n_keys = 1024` (e.g., rows at `1022, 1023` vs `1024, 1025`), `selectDenseSdpaUnifiedPlan` splits the batch into `.split_p1_p2` so every row executes the exact same Plan as `M = 1` (0-ULP Rule 1 invariance). Swappable hooks also cover HINT8/HINT4L Plan 1 separate candidate KV buffers (`p1_sep_chains` for linear verify `M=2..8` and `p1_sep_tree_chains` for DFlash2 tree verify `M=3..8`; `<= 8` candidates -> at most 1 candidate at the end of any chain, zero branches inside the history loop).
   - `AttnDenseSdpaUnifiedCombineCore` closes the split-K reduction and fuses gate + epilogue: **oQ4e (`AttnOutBf16Store`)** uses 4-way D-split swizzled combine (`64*M` TGs, `8,192 B` SMEM, Plan 1 & Plan 2), while **HINT8/HINT4L (`AttnOutFwht256RotStore`)** uses Plan 1 full-head `D = 256` combine (`16*M` TGs, **`512 B` SMEM**) + Warp-0 gate + FWHT-256.
 - **Sparse Regime (`kv_pos >= 2052`):**
-  - `QsaPoolKPrepWithTailCore` (`0 B` SMEM, `0` barriers, race-free in-place `raw_tail`) collapses the old 3-wave `concat + PoolKPrep + copyStrided` commit into ONE launch.
+  - `QsaPoolKPrepWithTailCore` (`0 B` SMEM, `0` barriers, race-free in-place `raw_tail`) collapses the old 3-wave `concat + PoolKPrep + copyStrided` commit into ONE launch whenever at least one compressed block completes (`n_new > 0`, i.e., `t_len + k_commit >= ratio`). When no block completes (`n_new == 0`, `t_len + k_commit < ratio`), the host dispatches `qs_ops.ops.copyStrided` directly into `raw_tail[t_len .. t_len + k_commit]` across `forward_dataflow.zig`, `metal_executor.zig`, and `drafter_mtp.zig` (matching `main`'s tail-only launch).
   - `QsaScoreDecodeCore` (`0 B` SMEM) + `QsaSelectPackedCore` (MSD-radix top-512 block selector) pick the top 512 compressed blocks (`2048` tokens).
   - `QsaDecodePartsCore` (or `QsaTreeDecSoloMultiq` for branching trees) gathers sparse KV blocks into split partials, followed by `QsaDecodeMergeGateCore` fusing split-KV merge + configurable sigmoid gate + swappable `AttnOutBf16Store` (oQ4e) / `AttnOutFwht256RotStore` (HINT8/HINT4L) (killing 10 separate gate/epilogue dispatches + 10 barriers/step). Prefill INT8 quantization (`AttnOutFwht256QuantI8Store`) lives exclusively on `AttnGateEpilogueUnifiedCore` (`qsa_attn_gate_epi_quant_i8`, `M >= 13`).
 
@@ -387,7 +388,7 @@ flowchart TD
 | `AttnDenseSdpaUnifiedChainsCore` (Plan 1) | Dense: oQ4e `< 1024`, HINT `1..2051` (`Contig`/`Sep`/`SepTree`) | `(32, 2, M)` (`64*M` TGs) | `(128, 1, 1)` | `0 B` | 4-key prefetch; 0 barriers; `<=8`-row slices for `M > 8` |
 | `AttnDenseSdpaUnifiedChainsCore` (Plan 2) | Dense: oQ4e `1024..2051` (contiguous KV) | `(2, M, 128)` (`256*M` TGs) | `(256, 1, 1)` | `0 B` | 4-key prefetch; straddle-split at `1024` for 0-ULP; `<=8`-row slices for `M > 8` |
 | `AttnDenseSdpaUnifiedCombineCore` | Dense combine + gate + epilogue | `oQ4e: (16,4,M)` / `HINT: (16,1,M)` | `(256, 1, 1)` | `8,192 B` (Bf16) / `512 B` (Fwht) | Fuses gate + Slice-1 epilogue store |
-| `QsaPoolKPrepWithTailCore` | Sparse QSA block pool + tail update | `(max(1, ceilDiv(nb, 8)), 1, 1)` | `(256, 1, 1)` | `0 B` | Fuses 3 waves into 1; in-place WAR-safe `raw_tail` |
+| `QsaPoolKPrepWithTailCore` | Sparse QSA block pool + tail update (`n_new > 0`) | `(max(1, ceilDiv(nb, 8)), 1, 1)` | `(256, 1, 1)` | `0 B` | Fuses 3 waves into 1 when `n_new > 0`; `n_new == 0` tail-only calls `copyStrided` directly |
 | `QsaScoreDecodeCore` | Sparse block scoring (`n_q = 1..8`) | `(ceilDiv(nb_hist, 16) + n_extra, 1, 1)` | `(256, 1, 1)` | `0 B` | Runtime `n_q`, zero shader explosion |
 | `QsaSelectPackedCore` | Sparse MSD-radix top-512 block select | `(1, seq_len, 1)` | `(512 or 128, 1, 1)` | `<= 16 KiB` | Handles odd `nb` + sentinel padding |
 | `QsaDecodePartsCore` | Sparse split-KV partial attention | `(NS, 2, M)` (`NS = 64` or `65`) | `(256, 1, 1)` | `0 B` | `GQA = 8`, `CH = 32` |
@@ -398,22 +399,25 @@ flowchart TD
 
 ### 4.6 Mixture of Experts (`groups/nax_int8`, 40 Layers)
 
-Every one of Qwen4-35B-A3B's 40 layers runs a Sparse MoE block (`E = 256` experts, `TOPK = 8`, `INTER = 512`, `NS = 512` shared expert intermediate, `H = 2048`). `groups/nax_int8/kernels/moe_unified_decode_core.qkh.hpp` and `moe_unified_verify_core.qkh.hpp` (`moe_unified_graphs.zig`, `moe_unified.zig`) unify plain decode (`M = 1`) and verify-width expert-dedup (`M = 2..8`) across **HINT4L**, **HINT8**, and **oQ4e** into **5 canonical cores** (**16 served static graphs**: `3` Decode S1 + `1` Mid-FWHT + `3` Decode S2 + `1` Verify Route Pack + `3` Verify S1 + `5` Verify S2, where HINT8 and HINT4L Verify S2 each split into `m2_4` P24 and `m5_8` P56), with all static model dimensions bound via Metal `[[function_constant]]`. For short-prompt widths `M = 9..16` (oQ4e) and `M = 9..12` (HINT8/HINT4L), `encodeMoeUnifiedVerify` slices rows into `<= 8`-row chunks inside the same command buffer with zero new pipelines and 0-ULP per-row identity.
+Every one of Qwen4-35B-A3B's 40 layers runs a Sparse MoE block (`E = 256` experts, `TOPK = 8`, `INTER = 512`, `NS = 512` shared expert intermediate, `H = 2048`). `groups/nax_int8/kernels/moe_unified_decode_core.qkh.hpp` (`moe_unified_graphs.zig`, `moe_unified.zig`) serves plain decode (`M = 1`) and verify (`M = 2..16`) across **HINT4L**, **HINT8**, and **oQ4e** with **3 canonical unified cores** (**7 surviving static graphs**: `3` Decode/Form-2 S1 + `1` Mid-FWHT + `3` Decode/Form-2 S2), **zero `RoutePack`**, **zero pair tables**, **zero parking SMEM**, and **zero `M = 9..16` slicing**:
 
+- **Form 2 (HINT8 & HINT4L, `M = 1..16`):** ONE adjacent-row kernel per stage with `M` bound via static Metal function constant (`FC_S1_M`, `FC_S2_M`) — **3 launches total** (`Form-2 S1 -> barrier -> MidFwht256 -> barrier -> Form-2 S2`) for ALL `M = 1..16`.
+- **Form 1 (oQ4e):**
+  - `M = 1` decode: unified 2-launch `MoeUnifiedDecodeS1Core -> barrier -> MoeUnifiedDecodeS2WsumCore` (re-folding `shared_expert_gate` Q8-G64 directly into S1).
+  - `M = 2..16` verify: verbatim 2-launch `turbonax_nax_bf16.moe_decode` (`MlxAffineMoeDecodeGateUpCore -> barrier -> MlxAffineMoeDecodeDownCombineCore`, 0-byte AIR diff vs `main`, supporting both Q8-G64 and dense BF16 shared gates, zero duplicated graphs).
 - **Router Prologue:**
   - **HINT8 / HINT4L:** `MoeRotRouterGateCore` (`Grid = (1 + E/8, M, 1) = (33, M, 1)`, `TG = 256`) fuses `tg_x == 0` FWHT-256 rotation + `shared_expert_gate` dot with `tg_x >= 1` BF16 Router GEMV (`X @ W_R`).
-  - **oQ4e:** `RowExactBf16GemvCore` (`kSplitK = 1` for `N = 256` router) produces exact `M=1`-identical router logits; `shared_expert_gate` (`[1, 2048]` Q8-G64) is **re-folded directly into `MoeUnified{Decode,Verify}S1Core`**, eliminating a separate dispatch!
-- **Verify Route Pack (`M = 2..8`, 100% quant-agnostic):** `MoeVerifyRoutePackCore` (`1` TG, `TG = 128`, `768 B` SMEM) compacts up to `P <= 64` `(token, topk)` routed slots into sorted unique active experts `u_exp[64]`, CSR offsets `u_off[65]`, packed pairs `u_pairs[64]`, and `u_meta[4]`.
-- **Stage 1 (`MoeUnified{Decode,Verify}S1Core`) — `0 B` SMEM, `0` Barriers Across All 3 Packs:**
-  - **HINT4L:** `TG = (32, 2, 1) = 64`, `2` cols/TG -> **`2,304` TGs** at `M = 1` (`(256, 9, 1)`), double-buffered software prefetch on both `M = 1` and verify colliding `batch8` dedup path (decodes packed nibbles via `TNX_MOEU_HINT4_LUT_G16_F32` ONCE per K-step and reuses across up to 8 colliding pairs); writes `swiglu_f32_hint` to SLC-resident `sw_out` f32 (`18 KiB * M`).
-  - **HINT8:** `TG = (32, 2, 1) = 64`, `8` cols/TG -> **`576` TGs** at `M = 1` (`(64, 9, 1)`), double-buffered prefetch + decode-once `batch8` dedup on verify; writes `sw_out` f32.
-  - **oQ4e:** `TG = (32, 2, 1) = 64`, `4` cols/TG -> **`1,153` active TGs** at `M = 1` (`(129, 9, 1)` grid; `128 * 9 = 1,152` routed/shared TGs + `1` active TG for the re-folded `shared_expert_gate` Q8-G64 projection), writes `swiglu_bf16_mlx` directly to `act_out` bf16 + `gate_out` bf16 (2 dispatches total for oQ4e MoE!).
-- **Mid-FWHT (`MoeUnifiedMidFwht256Core`, HINT8 & HINT4L Only):** **`0 B` SMEM**, `0` barriers, `TG = (32, 1, 1)` (1 SG holds 256 floats in registers), reads SLC-resident `sw_in` f32 (`18 KiB * M`), runs exact `Fwht256RotEpilogue` (`tnx_sign_mask8_lut` + 256-pt butterfly) -> writes `act_out` bf16 (`9 KiB * M`).
-- **Stage 2 (`MoeUnified{Decode,Verify}S2WsumCore`) — Fused Routed Down + Top-K Weighted Sum + Inline Shared Expert:**
-  - **HINT4L:** Decode `256` TGs (`TG = 256`, `8` cols/TG, `1,088 B` SMEM, `NB = 2` straight-line unroll); Verify `512` TGs (`TG = 128`, `4` cols/TG, **`5,632 B` (`5.5 KiB`) SMEM**, hoists `W_sdn` once across all `M` tokens + compact `MAX_PARK = 8` 4-token-group parked dedup).
-  - **HINT8:** Decode `256` TGs (`TG = 64`, `8` cols/TG, `64 B` SMEM); Verify `256` TGs (`TG = 64`, `8` cols/TG, **`2,560 B` (`2.5 KiB`) SMEM**).
-  - **oQ4e:** Decode & Verify **`1,024` TGs** (`H / 2 = 1024`, `TG = 320` = 10 warps: Warps `0..7` routed Q4-G64 down, Warps `8..9` **2-warp K-split Q8-G128 shared expert** rebalancing the shared tail), `800 B` decode / `6,400 B` verify SMEM, exact MLX `col_reduce_topk8_bf16` + `sigmoid_bf16`, 1 barrier total.
-- **Prefill MoE (`M > 8`):**
+  - **oQ4e:** `RowExactBf16GemvCore` (`kSplitK = 1` for `N = 256` router) produces exact `M=1`-identical router logits; `shared_expert_gate` (`[1, 2048]` Q8-G64) is folded directly into Stage 1.
+- **Stage 1 (`MoeUnifiedDecodeS1Core`) — `0 B` SMEM, `0` Barriers Across All 3 Packs:**
+  - **HINT4L (Form 2 `M = 1..16`):** `Grid = (M, 256, 9)` (`2,304 * M` TGs), `TG = (32, 2, 1) = 64`, `2` cols/TG, double-buffered software prefetch; writes `swiglu_f32_hint` to SLC-resident `sw_out` f32 (`18 KiB * M`).
+  - **HINT8 (Form 2 `M = 1..16`):** `Grid = (M, 64, 9)` (`576 * M` TGs), `TG = (32, 2, 1) = 64`, `8` cols/TG, double-buffered prefetch; writes `sw_out` f32.
+  - **oQ4e (Form 1 `M = 1`):** `Grid = (129, 9, 1)` (`1,153` active TGs: `1,152` routed/shared + `1` folded `shared_expert_gate`), `TG = (32, 2, 1) = 64`, `4` cols/TG; writes `swiglu_bf16_mlx` directly to `act_out` bf16 + `gate_out` bf16 (2 dispatches total).
+- **Mid-FWHT (`MoeUnifiedMidFwht256Core`, HINT8 & HINT4L Form 2 `M = 1..16`):** **`0 B` SMEM**, `0` barriers, `TG = (32, 1, 1)` (1 SG holds 256 floats in registers), reads SLC-resident `sw_in` f32 (`18 KiB * M`), runs exact `Fwht256RotEpilogue` (`tnx_sign_mask8_lut` + 256-pt butterfly) -> writes `act_out` bf16 (`9 KiB * M`).
+- **Stage 2 (`MoeUnifiedDecodeS2WsumCore`) — Fused Routed Down + Top-K Weighted Sum + Inline Shared Expert:**
+  - **HINT4L (Form 2 `M = 1..16`):** `Grid = (M, 256, 1)` (`256 * M` TGs), `TG = 256`, `8` cols/TG, **`1,088 B` SMEM**, `NB = 2` straight-line unroll.
+  - **HINT8 (Form 2 `M = 1..16`):** `Grid = (M, 256, 1)` (`256 * M` TGs), `TG = 64`, `8` cols/TG, **`64 B` SMEM**.
+  - **oQ4e (Form 1 `M = 1`):** `Grid = (1024, 1, 1)` (`H / 2 = 1024` TGs), `TG = 320` (10 warps: Warps `0..7` routed Q4-G64 down, Warps `8..9` 2-warp K-split Q8-G128 shared expert), `800 B` SMEM, exact MLX `col_reduce_topk8_bf16` + `sigmoid_bf16`, 1 barrier total.
+- **Prefill MoE (`M > 16` / above verify cap):**
   - **HINT8 / HINT4L:** NAX INT8 cooperative B256 (`MoeCoopStage1DirectB256` single-W / split-W, inline 4-bit HINT4L K-outer `ko32_f2` / `ko64_f1` or overlapped split-2 transient unpack via `Hint4lUnpackG16U64Core` into reusable `BufferPlan` scratch -> `MoeCoopStage2Det5RcB256` `BM=32/64` + `DET5` finalize).
   - **oQ4e:** `NaxBf16MoeCompactQ4G64Core` (`BM=64, BN=64, BK=64`, `TG=128`, `9,216 B` SMEM): 1 core serving both Gate+Up+`sigtab` SwiGLU (`Mapped=true, PairSwiglu=true`, zero `[TA, 2*I]` intermediate) and Down (`Mapped=false, PairSwiglu=false`, zero atomic scatter).
 
@@ -421,18 +425,21 @@ Every one of Qwen4-35B-A3B's 40 layers runs a Sparse MoE block (`E = 256` expert
 flowchart TD
     IN_M["Pre-MoE HC Output\nmixed [M, 2048] bf16"]
     RTR["Router Prologue\nHINT: MoeRotRouterGateCore (33 x M TGs, TG=256)\noQ4e: RowExactBf16GemvCore (N=256, kSplitK=1)"]
-    PATH{"Step Regime"}
+    PATH{"Pack & Step Regime"}
 
-    subgraph DV["Decode (M = 1) & Verify (M = 2..8)"]
-        RP["[M = 2..8 Only] MoeVerifyRoutePackCore\n1 TG, TG=128, SMEM=768 B\nQuant-agnostic CSR unique-expert pack (P <= 64)"]
-        S1["MoeUnified{Decode,Verify}S1Core\nSMEM: 0 B, 0 Barriers across all 3 packs!\nHINT4L: 2,304 TGs (M=1) / decode-once batch8 (M=2..8)\nHINT8: 576 TGs (M=1) / decode-once batch8 (M=2..8)\noQ4e: 1,153 active TGs (M=1) w/ folded shared_expert_gate"]
-        MID["[HINT8/4L Only] MoeUnifiedMidFwht256Core\nGrid: (2, M*9, 1), TG=32, SMEM: 0 B, 0 Barriers\nRegister-only SLC sw_in f32 -> act_out bf16"]
-        S2["MoeUnified{Decode,Verify}S2WsumCore\nHINT4L: 256 TGs (1,088 B) dec | 512 TGs (5,632 B) ver\nHINT8: 256 TGs (64 B) dec | 256 TGs (2,560 B) ver\noQ4e: 1,024 TGs TG=320 (800 B / 6,400 B) 2-warp K-split shared"]
-        RP --> S1 --> MID --> S2
-        S1 -- "oQ4e direct act_out + gate_out" --> S2
+    subgraph F2["Form 2: HINT8 & HINT4L (M = 1..16, 3 Launches, Zero RoutePack)"]
+        S1_H["MoeUnifiedDecodeS1Core (FC_S1_M = 1..16)\nSMEM: 0 B, 0 Barriers\nHINT4L: (M, 256, 9) | HINT8: (M, 64, 9)"]
+        MID["MoeUnifiedMidFwht256Core\nGrid: (2, M*9, 1), TG=32, SMEM: 0 B, 0 Barriers\nRegister-only SLC sw_in f32 -> act_out bf16"]
+        S2_H["MoeUnifiedDecodeS2WsumCore (FC_S2_M = 1..16)\nHINT4L: (M, 256, 1) TG=256 (1,088 B)\nHINT8: (M, 256, 1) TG=64 (64 B)"]
+        S1_H --> MID --> S2_H
     end
 
-    subgraph PF_MOE["Prefill NAX MoE (M > 8)"]
+    subgraph F1["Form 1: oQ4e (2 Launches, Zero RoutePack)"]
+        OQ_M1["M = 1: MoeUnifiedDecodeS1Core (1,153 active TGs, folded gate)\n-> MoeUnifiedDecodeS2WsumCore (1,024 TGs, TG=320, 800 B)"]
+        OQ_V["M = 2..16: Verbatim nax_bf16.moe_decode\nMlxAffineMoeDecodeGateUpCore -> DownCombineCore"]
+    end
+
+    subgraph PF_MOE["Prefill NAX MoE (Above Verify Cap)"]
         PF_H["HINT8 / HINT4L NAX INT8\nPrefillRouteSort -> Stage1 (DirectB256 / Inline HINT4L / Split-2 Unpack)\n-> SwiGLU-Rot-Quant -> Stage2 DET5 (BM=32/64) + Finalize"]
         PF_O["oQ4e NAX BF16\nNaxBf16MoeCompactQ4G64Core (BM=64, BN=64, BK=64, 9,216 B)\nGate+Up+sigtab SwiGLU -> Down -> GatherReduce + Shared"]
     end
@@ -440,24 +447,24 @@ flowchart TD
     OUT_M["br_out [M, 2048] bf16\n(Deferred into next HC L1 Write)"]
 
     IN_M --> RTR --> PATH
-    PATH -- "M = 1..8" --> RP
-    PATH -- "M > 8 (HINT)" --> PF_H --> OUT_M
-    PATH -- "M > 8 (oQ4e)" --> PF_O --> OUT_M
-    S2 --> OUT_M
+    PATH -- "HINT8/4L M = 1..16" --> S1_H
+    PATH -- "oQ4e M = 1" --> OQ_M1 --> OUT_M
+    PATH -- "oQ4e M = 2..16" --> OQ_V --> OUT_M
+    PATH -- "Prefill (HINT)" --> PF_H --> OUT_M
+    PATH -- "Prefill (oQ4e)" --> PF_O --> OUT_M
+    S2_H --> OUT_M
 ```
 
 | Core / Kernel | Pack & Width | Grid (`INTER=512, NS=512, H=2048`) | Threadgroup | Static SMEM | Key Design Detail |
 | --- | --- | --- | --- | --- | --- |
-| `MoeRotRouterGateCore` | HINT8/4L `M = 1..8` | `(33, M, 1)` (`1 + E/8`) | `(256, 1, 1)` | `~5 KiB` | Fuses FWHT-256 + `shared_expert_gate` (`tg_x=0`) + BF16 router (`tg_x>=1`) |
-| `RowExactBf16GemvCore` | oQ4e router `M = 1..8` | `(1, M, 32)` (`kSplitK=1`) | `(32, 2, 1)` (`64`) | `0 B` | 0-ULP vs Stock MLX `bf16GemmNt(M=1)` across `M=1..8` |
-| `MoeVerifyRoutePackCore` | All packs `M = 2..8` | `(1, 1, 1)` | `(32, 4, 1)` (`128`) | `768 B` | 100% quant-agnostic unique-expert CSR packer (`P <= 64`) |
-| `MoeUnifiedDecodeS1Core` | HINT4L / HINT8 / oQ4e `M = 1` | H4L: `(256,9,1)` `2,304` / H8: `(64,9,1)` `576` / oQ4e: `(129,9,1)` `1,153` active | `(32, 2, 1)` (`64`) | **`0 B`** | 0 barriers; oQ4e folds `shared_expert_gate` into extra `gx=128, gy=8` TG |
-| `MoeUnifiedVerifyS1Core` | HINT4L / HINT8 / oQ4e `M = 2..8` | `(ceilDiv(512, nt)[+1], M*8+1, 1)` | `(32, 2, 1)` (`64`) | **`0 B`** | 0 barriers; decode-once `batch8` weight reuse across colliding pairs |
-| `MoeUnifiedMidFwht256Core` | HINT4L / HINT8 `M = 1..8` | `(2, M * 9, 1)` | `(32, 1, 1)` (`32`) | **`0 B`** | 0 barriers; register-only SLC `sw_in` f32 -> `act_out` bf16 |
-| `MoeUnifiedDecodeS2WsumCore` | HINT4L / HINT8 / oQ4e `M = 1` | H4L: `(256,1,1)` / H8: `(256,1,1)` / oQ4e: `(1024,1,1)` | H4L: `256` / H8: `64` / oQ4e: `320` | H4L: `1,088 B` / H8: `64 B` / oQ4e: `800 B` | Inline shared expert; oQ4e uses 2-warp K-split Q8-G128 (`warps 8..9`) |
-| `MoeUnifiedVerifyS2WsumCore` | HINT4L / HINT8 / oQ4e `M = 2..8` | H4L: `(512,1,1)` / H8: `(256,1,1)` / oQ4e: `(1024,1,1)` | H4L: `128` / H8: `64` / oQ4e: `320` | H4L: `5,632 B` / H8: `2,560 B` / oQ4e: `6,400 B` | Hoisted `W_sdn`; 0-ULP identical reduction order to `M=1` |
-| `MoeCoopStage1` / `Stage2Det5` | HINT8/4L prefill (`M > 8`) | Active tiles x `N_TILES` | `256` (S1) / `128` (`ko`) | `<= 16 KiB` | Inline 4-bit `ko32_f2`/`ko64_f1` or overlapped split-2 transient unpack |
-| `NaxBf16MoeCompactQ4G64Core` | oQ4e prefill (`M > 8`) | `(half_n/32 or n/64, active_tiles, 1)` | `(128, 1, 1)` | `9,216 B` | Fuses `sigtab` SwiGLU on Gate+Up; zero atomic scatter on Down |
+| `MoeRotRouterGateCore` | HINT8/4L `M = 1..16` | `(33, M, 1)` (`1 + E/8`) | `(256, 1, 1)` | `~5 KiB` | Fuses FWHT-256 + `shared_expert_gate` (`tg_x=0`) + BF16 router (`tg_x>=1`) |
+| `RowExactBf16GemvCore` | oQ4e router `M = 1..16` | `(1, M, 32)` (`kSplitK=1`) | `(32, 2, 1)` (`64`) | `0 B` | 0-ULP vs Stock MLX `bf16GemmNt(M=1)` across `M=1..16` |
+| `MoeUnifiedDecodeS1Core` | Form 2 HINT4L / HINT8 (`M=1..16`) & Form 1 oQ4e (`M=1`) | H4L: `(M,256,9)` / H8: `(M,64,9)` / oQ4e: `(129,9,1)` `1,153` active | `(32, 2, 1)` (`64`) | **`0 B`** | 0 barriers; `FC_S1_M` binds `M=1..16` on HINT; oQ4e folds `shared_expert_gate` |
+| `MoeUnifiedMidFwht256Core` | Form 2 HINT4L / HINT8 (`M = 1..16`) | `(2, M * 9, 1)` | `(32, 1, 1)` (`32`) | **`0 B`** | 0 barriers; register-only SLC `sw_in` f32 -> `act_out` bf16 |
+| `MoeUnifiedDecodeS2WsumCore` | Form 2 HINT4L / HINT8 (`M=1..16`) & Form 1 oQ4e (`M=1`) | H4L: `(M,256,1)` / H8: `(M,256,1)` / oQ4e: `(1024,1,1)` | H4L: `256` / H8: `64` / oQ4e: `320` | H4L: `1,088 B` / H8: `64 B` / oQ4e: `800 B` | `FC_S2_M` binds `M=1..16` on HINT; oQ4e uses 2-warp K-split Q8-G128 (`warps 8..9`) |
+| `MlxAffineMoeDecode{GateUp,DownCombine}Core` | Form 1 oQ4e (`M = 2..16`) | Verbatim `nax_bf16.moe_decode` | Verbatim | `<= 80 B` | 2 launches total, 0-byte AIR diff vs `main`, native `M=2..16` |
+| `MoeCoopStage1` / `Stage2Det5` | HINT8/4L prefill (`M > 12`) | Active tiles x `N_TILES` | `256` (S1) / `128` (`ko`) | `<= 16 KiB` | Inline 4-bit `ko32_f2`/`ko64_f1` or overlapped split-2 transient unpack |
+| `NaxBf16MoeCompactQ4G64Core` | oQ4e prefill (`M > 16`) | `(half_n/32 or n/64, active_tiles, 1)` | `(128, 1, 1)` | `9,216 B` | Fuses `sigtab` SwiGLU on Gate+Up; zero atomic scatter on Down |
 
 ---
 
@@ -514,36 +521,27 @@ flowchart LR
 
 ## 5. Served Unified Graph Table (`davidtai/turbonax#214`)
 
-All **61 served unified KGDAG graphs** in `davidtai/turbonax#214` (pruned from **76** by dropping **9 dead QSA graphs**, **2 dead QSA FC modes**, and **6 dead HC `.hint4l` graphs**):
+All **52 served unified KGDAG graphs** in `davidtai/turbonax#214` (pruned from **76** by dropping **9 redundant MoE RoutePack/Verify graphs** replaced by native Form 1/2, **9 dead QSA graphs**, **2 dead QSA FC modes**, and **6 dead HC `.hint4l` graphs**):
 
 | Group | Before Prune | Dropped | Served Graphs | Notes |
 | --- | --- | --- | --- | --- |
-| **MoE (`nax_int8`)** | 16 | 0 | **16** | 3 Decode S1 + 1 Mid-FWHT + 3 Decode S2 + 1 Verify Route Pack + 3 Verify S1 + 5 Verify S2 (`m2_4`/`m5_8` P24/P56 on HINT) |
+| **MoE (`nax_int8`)** | 16 | 9 RoutePack/Verify graphs | **7** | Form 2 (HINT8 & HINT4L `M=1..16`): 3-launch `S1 -> MidFwht256 -> S2`; Form 1 (oQ4e): `M=1` unified `S1 -> S2` + `M=2..16` verbatim `nax_bf16.moe_decode` |
 | **GDN (`gdn`)** | 19 | 0 | **19** | 4 NormGate + 2 DecodeLinear (`tl1`, `tl8`) + 7 Linear Verify (`tl2..tl8`) + 6 Tree Verify (`tl3..tl8`) |
-| **QSA (`qsa`)** | 23 | 9 graphs, 2 FC modes | **14** | 2 MergeGate + 3 GateEpilogue + 4 DenseChains + 3 DenseCombine + 1 PoolKPrepWithTail + 1 AttnPrepJoinedDirectKv |
+| **QSA (`qsa`)** | 23 | 9 graphs, 2 FC modes | **14** | 2 MergeGate + 3 GateEpilogue + 4 DenseChains + 3 DenseCombine + 1 PoolKPrepWithTail (`n_new > 0`) + 1 AttnPrepJoinedDirectKv |
 | **HC (`hc`)** | 18 | 6 `.hint4l` graphs | **12** | 6 `hint8` graphs shared by **BOTH HINT8 & HINT4L** (all 81 HC blocks are INT8 on disk) + 6 `q8g64` graphs (oQ4e) |
-| **Total** | **76** | **15 graphs, 2 FC modes** | **61** | Zero dead unified pipelines in `qwen4_served.metallib` |
+| **Total** | **76** | **24 graphs, 2 FC modes** | **52** | Zero dead unified pipelines in `qwen4_served.metallib` |
 
-### 5.1 MoE (`nax_int8` — 16 Graphs)
+### 5.1 MoE (`nax_int8` — 7 Graphs)
 
 | Group | Form | Pack | Row range | Call site |
 | --- | --- | --- | --- | --- |
-| `nax_int8` | `nax_int8_moe_unified_decode_s1_hint8_bf16` | HINT8 (trunk + MTP) | `M = 1` (and 1-row tail slice `> 8`) | `src/routes/forward_dataflow.zig:8276,4051,4367`; `src/shared/drafter_mtp.zig:2009` |
-| `nax_int8` | `nax_int8_moe_unified_decode_s1_hint4l_bf16` | HINT4L (trunk + MTP) | `M = 1` (and 1-row tail slice `> 8`) | `src/routes/forward_dataflow.zig:8234,4175`; `src/shared/drafter_mtp.zig:2009` |
-| `nax_int8` | `nax_int8_moe_unified_decode_s1_oq4e_bf16` | oQ4e (trunk + MTP) | `M = 1` (and 1-row tail slice `> 8`) | `src/routes/forward_dataflow.zig:8303,3894,4148`; `src/shared/drafter_mtp.zig:2009` |
-| `nax_int8` | `nax_int8_moe_unified_mid_fwht256_bf16` | HINT8 & HINT4L | `M = 1..12` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:4069,4186,8247,8607` |
-| `nax_int8` | `nax_int8_moe_unified_decode_s2_hint8_bf16` | HINT8 (trunk + MTP) | `M = 1` (and 1-row tail slice `> 8`) | `src/routes/forward_dataflow.zig:8276,4081,4417`; `src/shared/drafter_mtp.zig:2009` |
-| `nax_int8` | `nax_int8_moe_unified_decode_s2_hint4l_bf16` | HINT4L (trunk + MTP) | `M = 1` (and 1-row tail slice `> 8`) | `src/routes/forward_dataflow.zig:8253,4191`; `src/shared/drafter_mtp.zig:2009` |
-| `nax_int8` | `nax_int8_moe_unified_decode_s2_oq4e_bf16` | oQ4e (trunk + MTP) | `M = 1` (and 1-row tail slice `> 8`) | `src/routes/forward_dataflow.zig:8303,3907,4148`; `src/shared/drafter_mtp.zig:2009` |
-| `nax_int8` | `nax_int8_moe_unified_verify_route_pack` | HINT8, HINT4L, oQ4e | `M = 2..16` (oQ4e) / `M = 2..12` (HINT) (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:8234,8276,8303,8575`; `src/shared/step_kernels.zig:77-87` |
-| `nax_int8` | `nax_int8_moe_unified_verify_s1_hint8_bf16` | HINT8 | `M = 2..12` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:8276,4051` |
-| `nax_int8` | `nax_int8_moe_unified_verify_s1_hint4l_bf16` | HINT4L | `M = 2..12` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:8234,8595`; `src/shared/step_kernels.zig:80-83,133` |
-| `nax_int8` | `nax_int8_moe_unified_verify_s1_oq4e_bf16` | oQ4e (linear) | `M = 2..16` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:8303,3894` |
-| `nax_int8` | `nax_int8_moe_unified_verify_s2_hint8_m2_4_bf16` | HINT8 (P24) | `M = 2..4` (and `2..4`-row slices `>8`) | `src/routes/forward_dataflow.zig:8276,4081` |
-| `nax_int8` | `nax_int8_moe_unified_verify_s2_hint8_m5_8_bf16` | HINT8 (P56) | `M = 5..8` (and `5..8`-row slices `>8`) | `src/routes/forward_dataflow.zig:8276,4081` |
-| `nax_int8` | `nax_int8_moe_unified_verify_s2_hint4l_m2_4_bf16` | HINT4L (P24) | `M = 2..4` (and `2..4`-row slices `>8`) | `src/routes/forward_dataflow.zig:8253,8612` |
-| `nax_int8` | `nax_int8_moe_unified_verify_s2_hint4l_m5_8_bf16` | HINT4L (P56) | `M = 5..8` (and `5..8`-row slices `>8`) | `src/routes/forward_dataflow.zig:8612` |
-| `nax_int8` | `nax_int8_moe_unified_verify_s2_oq4e_bf16` | oQ4e (linear) | `M = 2..16` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:8303,3907` |
+| `nax_int8` | `nax_int8_moe_unified_decode_s1_hint8_bf16` | HINT8 (Form 2, trunk + MTP) | `M = 1..16` (native, `FC_S1_M`) | `src/routes/forward_dataflow.zig` (`encodeMoeUnifiedM1Core`, `encodeMoeUnifiedVerifyCore`); `src/shared/drafter_mtp.zig` |
+| `nax_int8` | `nax_int8_moe_unified_decode_s1_hint4l_bf16` | HINT4L (Form 2, trunk + MTP) | `M = 1..16` (native, `FC_S1_M`) | `src/routes/forward_dataflow.zig` (`encodeMoeUnifiedM1Core`, `encodeMoeUnifiedVerifyCore`); `src/shared/drafter_mtp.zig` |
+| `nax_int8` | `nax_int8_moe_unified_decode_s1_oq4e_bf16` | oQ4e (Form 1, trunk + MTP) | `M = 1` (`M = 2..16` uses verbatim `nax_bf16.moe_decode`) | `src/routes/forward_dataflow.zig` (`encodeMoeUnifiedM1Core`); `src/shared/drafter_mtp.zig` |
+| `nax_int8` | `nax_int8_moe_unified_mid_fwht256_bf16` | HINT8 & HINT4L (Form 2) | `M = 1..16` (native) | `src/routes/forward_dataflow.zig` (`encodeMoeUnifiedM1Core`, `encodeMoeUnifiedVerifyCore`) |
+| `nax_int8` | `nax_int8_moe_unified_decode_s2_hint8_bf16` | HINT8 (Form 2, trunk + MTP) | `M = 1..16` (native, `FC_S2_M`) | `src/routes/forward_dataflow.zig` (`encodeMoeUnifiedM1Core`, `encodeMoeUnifiedVerifyCore`); `src/shared/drafter_mtp.zig` |
+| `nax_int8` | `nax_int8_moe_unified_decode_s2_hint4l_bf16` | HINT4L (Form 2, trunk + MTP) | `M = 1..16` (native, `FC_S2_M`) | `src/routes/forward_dataflow.zig` (`encodeMoeUnifiedM1Core`, `encodeMoeUnifiedVerifyCore`); `src/shared/drafter_mtp.zig` |
+| `nax_int8` | `nax_int8_moe_unified_decode_s2_oq4e_bf16` | oQ4e (Form 1, trunk + MTP) | `M = 1` (`M = 2..16` uses verbatim `nax_bf16.moe_decode`) | `src/routes/forward_dataflow.zig` (`encodeMoeUnifiedM1Core`); `src/shared/drafter_mtp.zig` |
 
 ### 5.2 GDN (`gdn` — 19 Graphs)
 
@@ -580,15 +578,15 @@ All **61 served unified KGDAG graphs** in `davidtai/turbonax#214` (pruned from *
 | `qsa` | `qsa_attn_gate_epi_quant_i8` | HINT8 & HINT4L (`raw_fast_exp`) | `M >= 13` (prefill `13..18432`) | `src/routes/forward_dataflow.zig:7019,8066-8075` |
 | `qsa` | `qsa_dense_sdpa_u_p1_chains_bf16` | oQ4e (`<1024`) + HINT8 & HINT4L (`1..2051`), contiguous KV | oQ4e: `M = 1..16` (`<=8`-row slices `>8`); HINT: `M = 1..12` (`<=8`-row slices `>8`, `M = 1` decode) | `src/routes/forward_dataflow.zig:1041,7218,7712,8005`; `src/shared/drafter_mtp.zig:1648,1924` |
 | `qsa` | `qsa_dense_sdpa_u_p2_chains_bf16` | oQ4e (`1024..2051`), contiguous KV | `M = 1..16` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:1041,7218,7712`; `src/shared/drafter_mtp.zig:1648` |
-| `qsa` | `qsa_dense_sdpa_u_p1_sep_chains_bf16` | HINT8 & HINT4L (`1..2051`), RO live KV + `cand_{k,v}` | `M = 2..8` (linear verify) | `src/routes/forward_dataflow.zig:7246-7247,7391` |
-| `qsa` | `qsa_dense_sdpa_u_p1_sep_tree_chains_bf16` | HINT8 & HINT4L (`1..2051`), RO live KV + `cand_{k,v}` | `M = 3..8` (tree verify) | `src/routes/forward_dataflow.zig:7246-7247,7391-7401` |
-| `qsa` | `qsa_dense_sdpa_u_p1_combine_bf16` | oQ4e (`<1024`, `pre_sigmoid_bf16`) | `M = 1..16` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:1041,7218,7712`; `src/shared/drafter_mtp.zig:1648` |
-| `qsa` | `qsa_dense_sdpa_u_p1_combine_rot_bf16` | HINT8 & HINT4L (`1..2051`, `raw_exact_exp`) | `M = 1..12` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:7391,7407,8005,8054`; `src/shared/drafter_mtp.zig:1924,1932` |
-| `qsa` | `qsa_dense_sdpa_u_p2_combine_bf16` | oQ4e (`1024..2051`, `pre_sigmoid_bf16`) | `M = 1..16` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:1041,7218,7712`; `src/shared/drafter_mtp.zig:1648` |
-| `qsa` | `qsa_pool_k_prep_with_tail_bf16` | HINT8, HINT4L, oQ4e (trunk, spec commit, MTP observe) | All `M` (`1..18432`) | `src/routes/forward_dataflow.zig:7615-7689`; `src/metal_executor.zig:4876`; `src/shared/drafter_mtp.zig:285` |
-| `qsa` | `qsa_attn_prep_joined_direct_kv_kraw_idxq_bf16` | HINT8 & HINT4L (trunk + MTP) | `M = 1..32` | `src/routes/forward_dataflow.zig:7266,7470`; `src/shared/drafter_mtp.zig:1768` |
+| `qsa` | `qsa_dense_sdpa_u_p1_sep_chains_bf16` | HINT8 & HINT4L (`1..2051`), RO live KV + `cand_{k,v}` | `M = 6..8`, and `M = 2..4` at `kv_pos >= 800` (`rows == 5` and `rows in 2..4 && kv_pos < 800` -> `encodeDenseSdpaTreeD256`) | `src/routes/forward_dataflow.zig` (`useLegacyHintDenseSdpa`, `encodeBlockFullAttn`) |
+| `qsa` | `qsa_dense_sdpa_u_p1_sep_tree_chains_bf16` | HINT8 & HINT4L (`1..2051`), RO live KV + `cand_{k,v}` | `M = 6..8`, and `M = 3..4` at `kv_pos >= 800` (`rows == 5` and `rows in 3..4 && kv_pos < 800` -> `encodeDenseSdpaTreeD256`) | `src/routes/forward_dataflow.zig` (`useLegacyHintDenseSdpa`, `encodeBlockFullAttn`) |
+| `qsa` | `qsa_dense_sdpa_u_p1_combine_bf16` | oQ4e (`<1024`, `pre_sigmoid_bf16`) | `M = 1..16` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:1041`; `src/shared/drafter_mtp.zig` |
+| `qsa` | `qsa_dense_sdpa_u_p1_combine_rot_bf16` | HINT8 & HINT4L (`1..2051`, `raw_exact_exp`) | `M = 1`, `M = 6..12`, and `M = 2..4` at `kv_pos >= 800` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig` (`useLegacyHintDenseSdpa`, `encodeBlockFullAttn`); `src/shared/drafter_mtp.zig` |
+| `qsa` | `qsa_dense_sdpa_u_p2_combine_bf16` | oQ4e (`1024..2051`, `pre_sigmoid_bf16`) | `M = 1..16` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:1041`; `src/shared/drafter_mtp.zig` |
+| `qsa` | `qsa_pool_k_prep_with_tail_bf16` | HINT8, HINT4L, oQ4e (trunk, spec commit, MTP observe) | All `M` when `n_new > 0` (`n_new == 0` tail-only calls `copyStrided` directly) | `src/routes/forward_dataflow.zig`; `src/metal_executor.zig`; `src/shared/drafter_mtp.zig` |
+| `qsa` | `qsa_attn_prep_joined_direct_kv_kraw_idxq_bf16` | HINT8 & HINT4L (trunk + MTP) | `M = 1..32` | `src/routes/forward_dataflow.zig`; `src/shared/drafter_mtp.zig` |
 
-> **Short-Prompt `<= 8`-Row Slicing Cutover (No Legacy `M = 9..16` Main Kernels):** No legacy main kernels remain for short-prompt / chunk-tail widths `M = 9..16` (oQ4e) or `M = 9..12` (HINT8/HINT4L). Instead, the unified dispatchers (`encodeDenseSdpaUnified`, `encodeQsaDecodeMergeGate`, `encodeMoeUnifiedVerify`, `encodeHcUnifiedL1`, `encodeHcUnifiedL2`) encode `M = 9..16` directly as `<= 8`-row slices inside the same command buffer using the exact same `M = 1..8` AOT pipelines — **zero new pipelines** and **0-ULP per-row identity** with single-row execution.
+> **Short-Prompt Slicing & Native MoE Form 1/2:** `encodeDenseSdpaUnified`, `encodeQsaDecodeMergeGate`, `encodeHcUnifiedL1`, and `encodeHcUnifiedL2` encode `M = 9..16` directly as `<= 8`-row slices inside the same command buffer using the exact same `M = 1..8` AOT pipelines (0-ULP per-row identity). `encodeMoeUnifiedVerify` executes natively across `M = 2..16` with zero slicing and zero RoutePack (Form 2 adjacent-row 3-launch on HINT8/HINT4L; Form 1 verbatim 2-launch `nax_bf16.moe_decode` on oQ4e).
 
 ### 5.4 HC (`hc` — 12 Graphs)
 
