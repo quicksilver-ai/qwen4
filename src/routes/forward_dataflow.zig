@@ -3813,6 +3813,26 @@ pub const QsaServingPolicy = struct {
     pub fn gateEpiloguePrewarmSpecs(is_hint: bool) []const GateEpiloguePrewarmSpec {
         return if (is_hint) &HINT_GATE_EPI_PREWARM else &OQ4E_GATE_EPI_PREWARM;
     }
+
+    /// Model-fixed eligibility for the TurboNAX sparse QSA fast path (`use_tnx_qsa_fast` in
+    /// `encodeBlockFullAttn`, including Rank 11 `QsaPrefillNaxI8PairedCore`).
+    /// Single owner shared by runtime dispatch and load-time FC prewarm:
+    ///   - `has_full_attn` (model executes `encodeBlockFullAttn`)
+    ///   - `hasTurbonaxQsa(cfg)` (`hq=16, hkv=2, hd=256, idx_heads=4, idx_dim=128, ratio=4`)
+    ///   - `cfg.qsa.budget / @max(cfg.qsa.compress_ratio, 1) >= PREFILL_TOPK_CAP` (necessary and
+    ///     sufficient for `min(max(budget/blk, 1), nb_after) == 512` to be reachable at `nb_after >= 512`,
+    ///     including models with `budget/blk > 512` at `nb_after == 512`)
+    ///   - `@min(cfg.qsa.head_dim, cfg.rotaryDims()) == 64`
+    ///   - `supports_nax`
+    pub fn canServeTnxQsaFast(cfg: config.Config, has_full_attn: bool, supports_nax: bool) bool {
+        const blk_sz: u32 = @max(cfg.qsa.compress_ratio, 1);
+        const qsa_rope_dim: u32 = @min(cfg.qsa.head_dim, cfg.rotaryDims());
+        return has_full_attn and
+            hasTurbonaxQsa(cfg) and
+            (cfg.qsa.budget / blk_sz) >= turbonax_qsa.graphs.PREFILL_TOPK_CAP and
+            qsa_rope_dim == 64 and
+            supports_nax;
+    }
 };
 
 fn encodeMoeUnifiedVerifyCore(
@@ -8060,11 +8080,10 @@ fn encodeBlockFullAttn(
             const block_topk: u32 = if (use_sparse_qsa) @min(@max(cfg.qsa.budget / qsa_blk_sz, 1), nb_after) else 0;
             const total_kv_u32: u32 = @intCast(total_kv);
             const l_pad: u32 = ((total_kv_u32 + 3) / 4) * 4;
-            const use_tnx_qsa_fast = use_sparse_qsa and has_tnx_qsa and
+            const use_tnx_qsa_fast = use_sparse_qsa and
+                QsaServingPolicy.canServeTnxQsaFast(cfg, true, dev.info.supportsNax()) and
                 block_topk == turbonax_qsa.graphs.PREFILL_TOPK_CAP and
                 nb_after >= turbonax_qsa.graphs.PREFILL_TOPK_CAP and
-                qsa_rope_dim == 64 and
-                dev.info.supportsNax() and
                 (m_u32 == 1 or l_pad <= @as(u32, @intCast(qsa_l_pad_cap)));
             const use_joined_qkvi = f.joined_qkvi != null and sc.attn_qkvi != null;
             const use_decode_joined_prep = use_joined_qkvi and
@@ -12727,6 +12746,79 @@ test "forward_dataflow: QsaServingPolicy edge table (dense, prompt epilogue, mer
     try testing.expectEqual(QsaServingPolicy.PoolKDispatch.unified_with_tail, QsaServingPolicy.selectPoolKDispatch(2, 2, true));
     try testing.expectEqual(QsaServingPolicy.PoolKDispatch.legacy_pool_full_fallback, QsaServingPolicy.selectPoolKDispatch(2, 1, true));
     try testing.expectEqual(QsaServingPolicy.PoolKDispatch.legacy_pool_full_fallback, QsaServingPolicy.selectPoolKDispatch(2, 2, false));
+
+    // Rule 5: Single-owner model-fixed eligibility for `use_tnx_qsa_fast` & Rank 11 FC prewarm.
+    const qsa_base_cfg: config.Config = .{
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .partial_rotary_factor = 0.25, // rotaryDims = 64
+        .qsa = .{
+            .n_heads = 4,
+            .head_dim = 128,
+            .compress_ratio = 4,
+            .budget = 2048, // budget / 4 = 512 == PREFILL_TOPK_CAP
+        },
+    };
+    try testing.expect(QsaServingPolicy.canServeTnxQsaFast(qsa_base_cfg, true, true));
+    // Budget > 512 blocks can still hit `min(budget/blk, nb_after) == 512` when `nb_after == 512`.
+    {
+        var cfg = qsa_base_cfg;
+        cfg.qsa.budget = 4096;
+        try testing.expect(QsaServingPolicy.canServeTnxQsaFast(cfg, true, true));
+    }
+    // Budget < 512 blocks can never reach `block_topk == 512`.
+    {
+        var cfg = qsa_base_cfg;
+        cfg.qsa.budget = 2044; // 511 blocks
+        try testing.expect(!QsaServingPolicy.canServeTnxQsaFast(cfg, true, true));
+    }
+    // Missing full attention or non-NAX device.
+    try testing.expect(!QsaServingPolicy.canServeTnxQsaFast(qsa_base_cfg, false, true));
+    try testing.expect(!QsaServingPolicy.canServeTnxQsaFast(qsa_base_cfg, true, false));
+    // Non-64 QSA rotary dimension.
+    {
+        var cfg = qsa_base_cfg;
+        cfg.partial_rotary_factor = 0.5; // rotaryDims = 128
+        try testing.expect(!QsaServingPolicy.canServeTnxQsaFast(cfg, true, true));
+    }
+    {
+        var cfg = qsa_base_cfg;
+        cfg.partial_rotary_factor = 0.125; // rotaryDims = 32
+        try testing.expect(!QsaServingPolicy.canServeTnxQsaFast(cfg, true, true));
+    }
+    // Each `hasTurbonaxQsa` structural field boundary.
+    {
+        var cfg = qsa_base_cfg;
+        cfg.num_attention_heads = 32;
+        try testing.expect(!QsaServingPolicy.canServeTnxQsaFast(cfg, true, true));
+    }
+    {
+        var cfg = qsa_base_cfg;
+        cfg.num_key_value_heads = 4;
+        try testing.expect(!QsaServingPolicy.canServeTnxQsaFast(cfg, true, true));
+    }
+    {
+        var cfg = qsa_base_cfg;
+        cfg.head_dim = 128;
+        try testing.expect(!QsaServingPolicy.canServeTnxQsaFast(cfg, true, true));
+    }
+    {
+        var cfg = qsa_base_cfg;
+        cfg.qsa.n_heads = 8;
+        try testing.expect(!QsaServingPolicy.canServeTnxQsaFast(cfg, true, true));
+    }
+    {
+        var cfg = qsa_base_cfg;
+        cfg.qsa.head_dim = 64;
+        try testing.expect(!QsaServingPolicy.canServeTnxQsaFast(cfg, true, true));
+    }
+    {
+        var cfg = qsa_base_cfg;
+        cfg.qsa.compress_ratio = 8;
+        cfg.qsa.budget = 4096;
+        try testing.expect(!QsaServingPolicy.canServeTnxQsaFast(cfg, true, true));
+    }
 }
 
 test "forward_dataflow: compiles cleanly against quicksilver ops, turbonax, and qwen4_model" {

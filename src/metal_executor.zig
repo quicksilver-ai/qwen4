@@ -600,11 +600,8 @@ pub fn warmModelFixedFcPipelines(
     }
 
     // Rank 11 (prefill): QsaPrefillNaxI8PairedCore (`kb=512`, contiguous `blocks` & `vm`).
-    if (st.has_full_attn and cfg.num_attention_heads == 16 and cfg.num_key_value_heads == 2 and
-        cfg.head_dim == 256 and @max(cfg.qsa.compress_ratio, 1) == 4 and
-        cfg.qsa.budget / 4 == turbonax_qsa.graphs.PREFILL_TOPK_CAP and
-        dev.info.supportsNax())
-    {
+    // Single-owner eligibility shared with `forward_dataflow.encodeBlockFullAttn` (`use_tnx_qsa_fast`).
+    if (forward_dataflow.QsaServingPolicy.canServeTnxQsaFast(cfg, st.has_full_attn, dev.info.supportsNax())) {
         try pushTask(alloc, &tasks, .{ .qsa_prefill_nax_i8_paired = .{} });
     }
 
