@@ -7036,23 +7036,7 @@ test "qwen4 D2+V1 GPU E2E: 1-CB runGreedySpeculativeRound with lm_head_q2 (V=204
             _ = unsetenv("MLX_SERVE_QWEN4_MTP_DEPTH");
         }
     }
-    var prev_q2_buf: [64:0]u8 = @splat(0);
-    const has_prev_q2 = if (std.c.getenv("MLX_SERVE_QWEN4_Q2_LM_HEAD")) |p| blk_q2: {
-        const s = std.mem.sliceTo(p, 0);
-        const n = @min(s.len, prev_q2_buf.len);
-        @memcpy(prev_q2_buf[0..n], s[0..n]);
-        prev_q2_buf[n] = 0;
-        break :blk_q2 true;
-    } else false;
-    defer {
-        if (has_prev_q2) {
-            _ = setenv("MLX_SERVE_QWEN4_Q2_LM_HEAD", &prev_q2_buf, 1);
-        } else {
-            _ = unsetenv("MLX_SERVE_QWEN4_Q2_LM_HEAD");
-        }
-    }
     _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "2", 1);
-    _ = setenv("MLX_SERVE_QWEN4_Q2_LM_HEAD", "1", 1);
 
     const dir = "/tmp/qwen4_test_mtp_q2_head_e2e";
     defer cwd.deleteTree(io, dir) catch {};
@@ -11630,23 +11614,7 @@ test "qwen4 #19 GPU E2E wiring: vtable/qs_engine_v1/MetalExecutor.initWithSuppre
             _ = unsetenv("MLX_SERVE_QWEN4_MTP_DEPTH");
         }
     }
-    var prev_q2_buf: [64:0]u8 = @splat(0);
-    const has_prev_q2 = if (std.c.getenv("MLX_SERVE_QWEN4_Q2_LM_HEAD")) |p| blk_q2: {
-        const s = std.mem.sliceTo(p, 0);
-        const n = @min(s.len, prev_q2_buf.len);
-        @memcpy(prev_q2_buf[0..n], s[0..n]);
-        prev_q2_buf[n] = 0;
-        break :blk_q2 true;
-    } else false;
-    defer {
-        if (has_prev_q2) {
-            _ = setenv("MLX_SERVE_QWEN4_Q2_LM_HEAD", &prev_q2_buf, 1);
-        } else {
-            _ = unsetenv("MLX_SERVE_QWEN4_Q2_LM_HEAD");
-        }
-    }
     _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "2", 1);
-    _ = setenv("MLX_SERVE_QWEN4_Q2_LM_HEAD", "1", 1);
 
     const dir = "/tmp/qwen4_test_suppress_wiring_e2e";
     defer cwd.deleteTree(io, dir) catch {};

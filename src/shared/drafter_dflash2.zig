@@ -72,7 +72,6 @@ pub fn configuredMaxDraft(default_drafts: u32) u32 {
 }
 
 pub const SelectorConfig = struct {
-    no_sel: bool = false,
     budget: spec_tree.TreeBudget = .{},
     calib: spec_tree.EdgeCalibration = .{},
 };
@@ -107,7 +106,6 @@ fn parseEnvF32Clamped(name: [*:0]const u8, default_val: f32, min_val: f32, max_v
 /// environment variables (100% compatible with `qwen4_hint4l.env`).
 pub fn configuredSelector() SelectorConfig {
     return .{
-        .no_sel = parseEnvBool("MLX_SERVE_QWEN4_DFLASH2_NO_SEL", false),
         .budget = .{
             .max_nodes = @intCast(parseEnvU32Clamped("MLX_SERVE_QWEN4_DFLASH2_TREE_W", 8, 2, MAX_BLOCK_SIZE)),
             .max_children = @intCast(parseEnvU32Clamped("MLX_SERVE_QWEN4_DFLASH2_TREE_MAX_CH", 3, 1, MAX_BLOCK_SIZE)),
@@ -123,9 +121,9 @@ pub fn configuredSelector() SelectorConfig {
     };
 }
 
-/// Returns true iff `w` carries `candidate_selector` weights and `MLX_SERVE_QWEN4_DFLASH2_NO_SEL` is not set.
+/// Returns true iff `w` carries `candidate_selector` weights.
 pub fn useSelectorTree(w: *const DFlash2Weights) bool {
-    return w.selector != null and !configuredSelector().no_sel;
+    return w.selector != null;
 }
 
 pub const DFlash2Config = struct {
@@ -586,37 +584,34 @@ pub fn loadWeightsWithSink(
         };
     }
 
-    var selector: ?CandidateSelectorWeights = null;
-    if (cfg.selector_rank > 0) {
-        const hp = try model_weights.loadLinearTensor(sink, idx, "candidate_selector.hidden_projection", active_route, &loaded_tensors, &resident_bytes);
-        const pred = try loadBf16TensorEither(
-            sink,
-            idx,
-            "candidate_selector.predecessor_codebook",
-            "candidate_selector.predecessor_codebook.weight",
-            &loaded_tensors,
-            &resident_bytes,
-        );
-        const succ = try loadBf16TensorEither(
-            sink,
-            idx,
-            "candidate_selector.successor_codebook",
-            "candidate_selector.successor_codebook.weight",
-            &loaded_tensors,
-            &resident_bytes,
-        );
-        if (pred.ndim != 2 or succ.ndim != 2 or
-            pred.shape[1] != @as(i32, @intCast(cfg.selector_rank)) or
-            succ.shape[1] != @as(i32, @intCast(cfg.selector_rank)))
-        {
-            return error.InvalidDFlash2Codebook;
-        }
-        selector = .{
-            .hidden_projection = hp,
-            .predecessor_codebook = pred,
-            .successor_codebook = succ,
-        };
+    const hp = try model_weights.loadLinearTensor(sink, idx, "candidate_selector.hidden_projection", active_route, &loaded_tensors, &resident_bytes);
+    const pred = try loadBf16TensorEither(
+        sink,
+        idx,
+        "candidate_selector.predecessor_codebook",
+        "candidate_selector.predecessor_codebook.weight",
+        &loaded_tensors,
+        &resident_bytes,
+    );
+    const succ = try loadBf16TensorEither(
+        sink,
+        idx,
+        "candidate_selector.successor_codebook",
+        "candidate_selector.successor_codebook.weight",
+        &loaded_tensors,
+        &resident_bytes,
+    );
+    if (pred.ndim != 2 or succ.ndim != 2 or
+        pred.shape[1] != @as(i32, @intCast(cfg.selector_rank)) or
+        succ.shape[1] != @as(i32, @intCast(cfg.selector_rank)))
+    {
+        return error.InvalidDFlash2Codebook;
     }
+    const selector: ?CandidateSelectorWeights = .{
+        .hidden_projection = hp,
+        .predecessor_codebook = pred,
+        .successor_codebook = succ,
+    };
 
     return .{
         .allocator = allocator,
@@ -658,6 +653,14 @@ pub fn validateGeometry(cfg: DFlash2Config, refusal_out: ?*model_weights.Refusal
             refusal_out,
             "dflash2 unsupported geometry: hidden={d} hq={d} hkv={d} hd={d} inter={d} causal={} (expected 2048/16/2/128/6144/true)",
             .{ cfg.hidden_size, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.intermediate_size, cfg.is_causal },
+        );
+        return error.UnsupportedDFlash2Geometry;
+    }
+    if (cfg.selector_rank != turbonax_dflash2.graphs.SUPPORTED_SELECTOR_RANK) {
+        model_weights.Refusal.setOpt(
+            refusal_out,
+            "dflash2 drafter requires candidate_selector with selector_rank={d} (got selector_rank={d})",
+            .{ turbonax_dflash2.graphs.SUPPORTED_SELECTOR_RANK, cfg.selector_rank },
         );
         return error.UnsupportedDFlash2Geometry;
     }
@@ -717,9 +720,7 @@ fn validateTensorShapes(idx: *const ckpt.CheckpointIndex, cfg: DFlash2Config, re
             try requireShape(idx, names.kernel_projection, &.{ 2 * @as(u64, cfg.conv_kernel_size) * groups, h }, refusal_out);
         }
     }
-    if (cfg.selector_rank > 0) {
-        try requireShape(idx, "candidate_selector.hidden_projection.weight", &.{ cfg.selector_rank, h }, refusal_out);
-    }
+    try requireShape(idx, "candidate_selector.hidden_projection.weight", &.{ cfg.selector_rank, h }, refusal_out);
 }
 
 pub fn openDrafterPack(allocator: Allocator, dir_path: []const u8, refusal_out: ?*model_weights.Refusal) DFlash2Error!pack_fs.ModelPack {
@@ -2153,7 +2154,6 @@ test "drafter_dflash2: DFlash2SlotState circular ring write + sliding-window evi
 test "drafter_dflash2: SelectorConfig defaults, useSelectorTree, and encodeDraftSelector type contract" {
     const testing = std.testing;
     const def: SelectorConfig = .{};
-    try testing.expect(!def.no_sel);
     try testing.expectEqual(@as(u16, 8), def.budget.max_nodes);
     try testing.expectEqual(@as(u16, 3), def.budget.max_children);
     try testing.expectEqual(@as(u16, 3), def.budget.min_nodes);
