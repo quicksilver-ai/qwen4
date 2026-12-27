@@ -476,6 +476,11 @@ pub const Qwen4EngineRuntime = struct {
         if (@as(u64, p_slice.len) + @as(u64, r.max_tokens) > @as(u64, self.model_info.context_window)) {
             return Verdict.refuse(.too_large, "prompt + max_tokens exceeds context_window");
         }
+        for (r.eos.slice()) |et| {
+            if ((self.model_info.vocab_size > 0 and et >= self.model_info.vocab_size) or et > std.math.maxInt(i32)) {
+                return Verdict.refuse(.unsupported, "eos token out of vocab range");
+            }
+        }
 
         var opener_src: []const u32 = &.{};
         var think_end: u32 = no_token;
@@ -1929,7 +1934,7 @@ pub const Qwen4EngineRuntime = struct {
                     const use_chained_greedy = is_pure_greedy and !vtable_mod.usesCachedPle(self.model_handle);
                     const use_selector_tree = noSamplingPenalties(req.sampling) and has_df2_tree;
                     const is_stochastic_spec = use_selector_tree and !is_pure_greedy;
-                    const use_gpu_topk_spec = is_stochastic_spec and vtable_mod.supportsGpuTopK(self.model_handle) and usesGpuTopK(req.sampling, self.model_info.vocab_size);
+                    const use_gpu_topk_spec = is_stochastic_spec and vtable_mod.supportsGpuTopKTree(self.model_handle) and usesGpuTopK(req.sampling, self.model_info.vocab_size);
                     const PendingMtpDraft = struct {
                         tokens: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0),
                         len: u32 = 0,
@@ -3980,7 +3985,7 @@ test "engine_entry: #33 submit validates context bounds, Caps.penalties, samplin
     var rt: Qwen4EngineRuntime = .{
         .allocator = alloc,
         .model_handle = @ptrCast(&dummy_handle),
-        .model_info = .{ .context_window = 16 },
+        .model_info = .{ .context_window = 16, .vocab_size = 100 },
         .host = .{
             .ctx = @ptrCast(&dummy_ctx),
             .log = DummyHost.log,
@@ -4031,10 +4036,19 @@ test "engine_entry: #33 submit validates context bounds, Caps.penalties, samplin
     }, sink);
     try testing.expectEqual(Verdict.Code.unsupported, v_opts.code);
 
-    // 6. Valid boundary: prompt.len + max_tokens == context_window with empty / "{}" options_json is accepted.
-    const v_ok1 = rt.submit(11, &.{ .prompt = Span(u32).of(&p12), .max_tokens = 4, .options_json = Str.of("") }, sink);
+    // 6. EOS token IDs >= vocab_size or >= 2^31 are refused with .unsupported; valid EOS < vocab_size is accepted.
+    const bad_eos_vocab = [_]u32{100};
+    const v_eos_vocab = rt.submit(11, &.{ .prompt = Span(u32).of(&p12), .eos = Span(u32).of(&bad_eos_vocab), .max_tokens = 2 }, sink);
+    try testing.expectEqual(Verdict.Code.unsupported, v_eos_vocab.code);
+    const bad_eos_hi = [_]u32{0x8000_0000};
+    const v_eos_hi = rt.submit(12, &.{ .prompt = Span(u32).of(&p12), .eos = Span(u32).of(&bad_eos_hi), .max_tokens = 2 }, sink);
+    try testing.expectEqual(Verdict.Code.unsupported, v_eos_hi.code);
+
+    // 7. Valid boundary: prompt.len + max_tokens == context_window with empty / "{}" options_json and valid EOS is accepted.
+    const ok_eos = [_]u32{99};
+    const v_ok1 = rt.submit(13, &.{ .prompt = Span(u32).of(&p12), .eos = Span(u32).of(&ok_eos), .max_tokens = 4, .options_json = Str.of("") }, sink);
     try testing.expect(v_ok1.isOk());
-    const v_ok2 = rt.submit(12, &.{ .prompt = Span(u32).of(&p12), .max_tokens = 4, .options_json = Str.of(" {} ") }, sink);
+    const v_ok2 = rt.submit(14, &.{ .prompt = Span(u32).of(&p12), .max_tokens = 4, .options_json = Str.of(" {} ") }, sink);
     try testing.expect(v_ok2.isOk());
     try testing.expectEqual(@as(usize, 2), rt.queue.items.len);
 }

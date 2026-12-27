@@ -27,6 +27,7 @@ const ckpt = @import("shared/checkpoint_loader.zig");
 const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
 const gguf = @import("shared/gguf_weights.zig");
 const pack_fs = @import("shared/pack_fs.zig");
+const rdna_contracts = @import("rdna_contracts.zig");
 const rdna_plan = @import("routes/rdna/plan.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 
@@ -101,6 +102,39 @@ pub const WeightLayout = struct {
     final_norm: u64, // [2048] f32
     layers: [DF_LAYERS]LayerWeightOffsets,
     total_bytes: u64,
+
+    /// Exact remaining byte length inside the single drafter weight tensor containing `off`,
+    /// or 0 if `off` falls outside every tensor (padding / out-of-bounds). Ensures strict
+    /// per-tensor view-region isolation for `rdna_contracts.validateDispatch` (#199).
+    pub fn weightRegionRemaining(self: WeightLayout, off: u64) u64 {
+        const check = struct {
+            fn f(o: u64, start: u64, len: u64) ?u64 {
+                if (o >= start and o < start + len) return (start + len) - o;
+                return null;
+            }
+        }.f;
+        if (check(off, self.fc, q8_0MatrixBytes(DF_HIDDEN, DF_TAPS_DIM))) |r| return r;
+        if (check(off, self.hidden_norm, DF_HIDDEN * @sizeOf(f32))) |r| return r;
+        if (check(off, self.final_norm, DF_HIDDEN * @sizeOf(f32))) |r| return r;
+        for (self.layers) |lw| {
+            if (check(off, lw.input_norm, DF_HIDDEN * @sizeOf(f32))) |r| return r;
+            if (check(off, lw.attn_conv_base, DF_CONV_BASE_ELEMS * @sizeOf(f32))) |r| return r;
+            if (check(off, lw.attn_conv_proj, q8_0MatrixBytes(DF_CONV_DYN_DIM, DF_HIDDEN))) |r| return r;
+            if (check(off, lw.q_proj, q8_0MatrixBytes(DF_HIDDEN, DF_HIDDEN))) |r| return r;
+            if (check(off, lw.k_proj, q8_0MatrixBytes(DF_KV_DIM, DF_HIDDEN))) |r| return r;
+            if (check(off, lw.v_proj, q8_0MatrixBytes(DF_KV_DIM, DF_HIDDEN))) |r| return r;
+            if (check(off, lw.q_norm, DF_HEAD_DIM * @sizeOf(f32))) |r| return r;
+            if (check(off, lw.k_norm, DF_HEAD_DIM * @sizeOf(f32))) |r| return r;
+            if (check(off, lw.o_proj, q8_0MatrixBytes(DF_HIDDEN, DF_HIDDEN))) |r| return r;
+            if (check(off, lw.post_norm, DF_HIDDEN * @sizeOf(f32))) |r| return r;
+            if (check(off, lw.mlp_conv_base, DF_CONV_BASE_ELEMS * @sizeOf(f32))) |r| return r;
+            if (check(off, lw.mlp_conv_proj, q8_0MatrixBytes(DF_CONV_DYN_DIM, DF_HIDDEN))) |r| return r;
+            if (check(off, lw.gate_proj, q8_0MatrixBytes(DF_INTER, DF_HIDDEN))) |r| return r;
+            if (check(off, lw.up_proj, q8_0MatrixBytes(DF_INTER, DF_HIDDEN))) |r| return r;
+            if (check(off, lw.down_proj, q8_0MatrixBytes(DF_HIDDEN, DF_INTER))) |r| return r;
+        }
+        return 0;
+    }
 };
 
 pub fn computeWeightLayout() WeightLayout {
@@ -169,6 +203,56 @@ pub const ScratchPlan = struct {
     argmax_idx_off: u64, // [8] u32
     argmax_val_off: u64, // [8] f32
     total_bytes: u64,
+
+    /// Exact remaining byte length inside the single drafter scratch sub-region containing `off`,
+    /// isolating `k_ctx`/`v_ctx` per-layer so concurrent layer dispatches cannot bleed across
+    /// adjacent buffers (#199). Returns 0 if `off` lies in padding or out of bounds.
+    pub fn scratchRegionRemaining(self: ScratchPlan, off: u64) u64 {
+        const check = struct {
+            fn f(o: u64, start: u64, len: u64) ?u64 {
+                if (o >= start and o < start + len) return (start + len) - o;
+                return null;
+            }
+        }.f;
+        const k_ctx_layer_bytes: u64 = @as(u64, DF_BLOCK_SIZE) * DF_KV_DIM * @sizeOf(f32);
+        const k_ctx_total: u64 = @as(u64, DF_LAYERS) * k_ctx_layer_bytes;
+        if (off >= self.k_ctx_off and off < self.k_ctx_off + k_ctx_total) {
+            return k_ctx_layer_bytes - ((off - self.k_ctx_off) % k_ctx_layer_bytes);
+        }
+        if (off >= self.v_ctx_off and off < self.v_ctx_off + k_ctx_total) {
+            return k_ctx_layer_bytes - ((off - self.v_ctx_off) % k_ctx_layer_bytes);
+        }
+        const regions = [_]struct { u64, u64 }{
+            .{ self.taps_pf_off, @as(u64, DF_MAX_PREFILL_CHUNK) * DF_TAPS_DIM * @sizeOf(f32) },
+            .{ self.taps_q8_off, @as(u64, DF_BLOCK_SIZE) * (DF_TAPS_DIM / Q8_1_BLOCK_ELEMS) * Q8_1_BLOCK_BYTES },
+            .{ self.th_f32_off, @as(u64, DF_BLOCK_SIZE) * DF_HIDDEN * @sizeOf(f32) },
+            .{ self.thn_f32_off, @as(u64, DF_BLOCK_SIZE) * DF_HIDDEN * @sizeOf(f32) },
+            .{ self.thn_q8_off, @as(u64, DF_BLOCK_SIZE) * (DF_HIDDEN / Q8_1_BLOCK_ELEMS) * Q8_1_BLOCK_BYTES },
+            .{ self.h_off, @as(u64, DF_BLOCK_SIZE) * DF_HIDDEN * @sizeOf(f32) },
+            .{ self.h2_off, @as(u64, DF_BLOCK_SIZE) * DF_HIDDEN * @sizeOf(f32) },
+            .{ self.x_f32_off, @as(u64, DF_BLOCK_SIZE) * DF_HIDDEN * @sizeOf(f32) },
+            .{ self.x_q8_off, @as(u64, DF_BLOCK_SIZE) * (DF_HIDDEN / Q8_1_BLOCK_ELEMS) * Q8_1_BLOCK_BYTES },
+            .{ self.xin_q8_off, @as(u64, DF_BLOCK_SIZE) * (DF_HIDDEN / Q8_1_BLOCK_ELEMS) * Q8_1_BLOCK_BYTES },
+            .{ self.dyn_off, @as(u64, DF_BLOCK_SIZE) * DF_CONV_DYN_DIM * @sizeOf(f32) },
+            .{ self.q_off, @as(u64, DF_BLOCK_SIZE) * DF_Q_HEADS * DF_HEAD_DIM * @sizeOf(f32) },
+            .{ self.k_off, @as(u64, DF_BLOCK_SIZE) * DF_KV_DIM * @sizeOf(f32) },
+            .{ self.v_off, @as(u64, DF_BLOCK_SIZE) * DF_KV_DIM * @sizeOf(f32) },
+            .{ self.pacc_off, @as(u64, DF_BLOCK_SIZE) * DF_Q_HEADS * DF_SPLITS * DF_HEAD_DIM * @sizeOf(f32) },
+            .{ self.pml_off, @as(u64, DF_BLOCK_SIZE) * DF_Q_HEADS * DF_SPLITS * 2 * @sizeOf(f32) },
+            .{ self.att_q8_off, @as(u64, DF_BLOCK_SIZE) * (DF_HIDDEN / Q8_1_BLOCK_ELEMS) * Q8_1_BLOCK_BYTES },
+            .{ self.attn_out_off, @as(u64, DF_BLOCK_SIZE) * DF_HIDDEN * @sizeOf(f32) },
+            .{ self.gate_off, @as(u64, DF_BLOCK_SIZE) * DF_INTER * @sizeOf(f32) },
+            .{ self.up_off, @as(u64, DF_BLOCK_SIZE) * DF_INTER * @sizeOf(f32) },
+            .{ self.act_q8_off, @as(u64, DF_BLOCK_SIZE) * (DF_INTER / Q8_1_BLOCK_ELEMS) * Q8_1_BLOCK_BYTES },
+            .{ self.down_off, @as(u64, DF_BLOCK_SIZE) * DF_HIDDEN * @sizeOf(f32) },
+            .{ self.argmax_idx_off, @as(u64, DF_BLOCK_SIZE) * @sizeOf(u32) },
+            .{ self.argmax_val_off, @as(u64, DF_BLOCK_SIZE) * @sizeOf(f32) },
+        };
+        for (regions) |reg| {
+            if (check(off, reg[0], reg[1])) |r| return r;
+        }
+        return 0;
+    }
 };
 
 pub fn computeScratchPlan() ScratchPlan {
@@ -496,7 +580,6 @@ const QsArgmaxParams = kg_llm.llm_abi.ArgmaxParams;
 pub const DfBufKind = enum {
     df_weights,
     df_scratch,
-    target_weights,
     target_state,
     target_scratch,
 };
@@ -636,7 +719,7 @@ pub fn encodeDraftBlockWith(
     wl: WeightLayout,
     sp: ScratchPlan,
     slot_df_base_off: u64,
-    target_lmhead_off: u64,
+    target_lmhead: rdna_contracts.TensorRegion,
     target_lmhead_scratch_off: u64,
     lm_head_kernel: [:0]const u8,
     vocab_size: u32,
@@ -958,7 +1041,7 @@ pub fn encodeDraftBlockWith(
         const k_h: u32 = DF_HIDDEN;
         const y_v_stride: u32 = vocab_size * @sizeOf(f32);
         try enc.setDfBuf(.target_scratch, @intCast(target_lmhead_scratch_off), 0);
-        try enc.setDfBuf(.target_weights, @intCast(target_lmhead_off), 1);
+        try enc.setWeight(target_lmhead, 1);
         try enc.setDfBuf(.df_scratch, @intCast(sp.x_q8_off), 2);
         try enc.setVal(u32, &vocab_size, 3);
         try enc.setVal(u32, &k_h, 4);
@@ -1044,6 +1127,7 @@ test "rdna_dflash2: absorb and 5-layer draft block dispatch sequence contracts" 
         last_wg: u32 = 0,
         const Enc = struct {
             s: *Self,
+            pub fn setWeight(_: *Enc, _: rdna_contracts.TensorRegion, _: u32) !void {}
             pub fn setDfBuf(_: *Enc, _: DfBufKind, _: usize, _: u32) !void {}
             pub fn setVal(_: *Enc, comptime T: type, _: *const T, _: u32) !void {}
             pub fn launch(self: *Enc, name: []const u8, grid_x: u32, wg_x: u32) !void {
@@ -1084,7 +1168,8 @@ test "rdna_dflash2: absorb and 5-layer draft block dispatch sequence contracts" 
     try std.testing.expectEqualStrings("qs_fusion_df_qk_norm_rope_f32", abs_sink.last_name);
 
     var dr_sink: MockSink = .{};
-    try encodeDraftBlockWith(&dr_sink, wl, sp, 0, 0, 0, "k_gemv_q8_b8_fast", 248320, 0, 64, 10_000_000.0, 1e-6);
+    const fake_lmhead: rdna_contracts.TensorRegion = .{ .off = 0, .len = q8_0MatrixBytes(248320, DF_HIDDEN) };
+    try encodeDraftBlockWith(&dr_sink, wl, sp, 0, fake_lmhead, 0, "k_gemv_q8_b8_fast", 248320, 0, 64, 10_000_000.0, 1e-6);
     // Per layer: 19 launches (3 concurrent QKV + 2 concurrent gate/up => 3 no-barrier/layer), 5 layers = 95 + final_norm + lmhead + argmax = 98
     try std.testing.expectEqual(@as(u32, 98), dr_sink.launches);
     try std.testing.expectEqual(@as(u32, 15), dr_sink.no_barrier);
