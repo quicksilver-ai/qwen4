@@ -25,6 +25,7 @@ const qwen4_model = @import("qwen4_model");
 const config = @import("../config.zig");
 const route = @import("../route.zig");
 const model_weights = @import("model_weights.zig");
+const fc_dispatch = @import("fc_dispatch.zig");
 const linear_dispatch = @import("linear_dispatch.zig");
 const spec_decode = @import("spec_decode.zig");
 const gpu_token_ids = @import("gpu_token_ids.zig");
@@ -1561,7 +1562,7 @@ pub fn encodeMtpDraftChain(
                 model_weights.isAffineQ8G64(f.v_proj) and
                 model_weights.isAffineQ8G64(f.idx_qk);
             if (use_oq4e_g4) {
-                _ = try turbonax_nax_bf16.row_exact_qmv.encodeGroup4Q8G64(dev, pcache, enc, .{
+                _ = try fc_dispatch.encodeGroup4Q8G64(dev, pcache, enc, .{
                     .x_in = mixed,
                     .m0 = .{ .w_q = f.q_proj.affine.w_q, .scales = f.q_proj.affine.scales, .biases = f.q_proj.affine.biases },
                     .m1 = .{ .w_q = f.k_proj.affine.w_q, .scales = f.k_proj.affine.scales, .biases = f.k_proj.affine.biases },
@@ -1571,7 +1572,7 @@ pub fn encodeMtpDraftChain(
                     .y1 = try viewAs(k_raw, &.{ 1, kv_tot }, .bfloat16),
                     .y2 = try viewAs(v_raw, &.{ 1, kv_tot }, .bfloat16),
                     .y3 = qsa_qk,
-                });
+                }, weights.fc_pipelines_prewarmed);
             } else {
                 try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.q_proj, q_full, &attn_cache, lin_sc_h);
                 try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.k_proj, try viewAs(k_raw, &.{ 1, kv_tot }, .bfloat16), &attn_cache, lin_sc_h);
@@ -1754,11 +1755,7 @@ pub fn encodeMtpDraftChain(
                     .biases = f.o_proj.affine.biases,
                     .y_out = br_out,
                 };
-                if (weights.fc_pipelines_prewarmed) {
-                    _ = try turbonax_nax_bf16.row_exact_qmv.encodeQ8G64Fc(dev, pcache, enc, mtp_q8_spec);
-                } else {
-                    _ = try turbonax_nax_bf16.row_exact_qmv.encodeQ8G64(dev, pcache, enc, mtp_q8_spec);
-                }
+                _ = try fc_dispatch.encodeQ8G64(dev, pcache, enc, mtp_q8_spec, weights.fc_pipelines_prewarmed);
             } else {
                 var o_cache: linear_dispatch.ActCache = .{};
                 try linear_dispatch.encodeLinear(dev, pcache, enc, attn_gated, f.o_proj, br_out, &o_cache, lin_sc_attn);

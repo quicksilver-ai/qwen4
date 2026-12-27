@@ -1346,14 +1346,17 @@ fn encodeQ4G64MoeDecodeS1SwigluImpl(
     const ticket = val.ticket();
     const pso = if (comptime require_fc) blk: {
         const fc = try buildQ4G64MoeDecodeS1FnConstants(p.e_dim, p.i_dim, p.h_dim, p.topk);
-        break :blk try fusion.params.requireAndBindSpecialized(root, dev, cache, enc, ticket, bundle, &fc, &p);
+        const pso_fc = try cache.requireBundleFc(dev, bundle, &fc);
+        if (pso_fc.max_tg_threads < 64) return error.OccupancyFloorViolated;
+        try fusion.params.bindSpecialized(root, enc, ticket, pso_fc, &p);
+        break :blk pso_fc;
     } else blk: {
         const pso_rt = try cache.getOrCompileBundle(dev, bundle);
+        if (pso_rt.max_tg_threads < 64) return error.OccupancyFloorViolated;
         try enc.bindPipeline(ticket, pso_rt);
         try enc.setValue(graphs.Q4G64MoeDecodeS1Params, &p, comptime paramsSlot(root));
         break :blk pso_rt;
     };
-    if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
     try enc.setTensorReadOnly(spec.w_q, comptime bufSlot(root, "w_q"));
     try enc.setTensorReadOnly(spec.x_in, comptime bufSlot(root, "x_in"));
     try enc.setTensorReadOnly(spec.scales, comptime bufSlot(root, "scales"));
@@ -1473,14 +1476,17 @@ fn encodeQ4G64MoeDecodeS2SumSharedImpl(
     const ticket = val.ticket();
     const pso = if (comptime require_fc) blk: {
         const fc = try buildQ4G64MoeDecodeS2FnConstants(p.e_dim, p.h_dim, p.i_dim, p.topk);
-        break :blk try fusion.params.requireAndBindSpecialized(root, dev, cache, enc, ticket, bundle, &fc, &p);
+        const pso_fc = try cache.requireBundleFc(dev, bundle, &fc);
+        if (pso_fc.max_tg_threads < 64) return error.OccupancyFloorViolated;
+        try fusion.params.bindSpecialized(root, enc, ticket, pso_fc, &p);
+        break :blk pso_fc;
     } else blk: {
         const pso_rt = try cache.getOrCompileBundle(dev, bundle);
+        if (pso_rt.max_tg_threads < 64) return error.OccupancyFloorViolated;
         try enc.bindPipeline(ticket, pso_rt);
         try enc.setValue(graphs.Q4G64MoeDecodeS2Params, &p, comptime paramsSlot(root));
         break :blk pso_rt;
     };
-    if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
     try enc.setTensorReadOnly(spec.w_q, comptime bufSlot(root, "w_q"));
     try enc.setTensorReadOnly(spec.act_in, comptime bufSlot(root, "act_in"));
     try enc.setTensorReadOnly(spec.scales, comptime bufSlot(root, "scales"));
@@ -1872,14 +1878,17 @@ fn encodeHint8MoeDecodeS1Impl(
     const ticket = val.ticket();
     const pso = if (comptime require_fc) blk: {
         const fc = try buildHint8MoeDecodeS1FnConstants(p.e_dim, p.n_dim, p.k_dim, p.topk);
-        break :blk try fusion.params.requireAndBindSpecialized(root, dev, cache, enc, ticket, bundle, &fc, &p);
+        const pso_fc = try cache.requireBundleFc(dev, bundle, &fc);
+        if (pso_fc.max_tg_threads < 64) return error.OccupancyFloorViolated;
+        try fusion.params.bindSpecialized(root, enc, ticket, pso_fc, &p);
+        break :blk pso_fc;
     } else blk: {
         const pso_rt = try cache.getOrCompileBundle(dev, bundle);
+        if (pso_rt.max_tg_threads < 64) return error.OccupancyFloorViolated;
         try enc.bindPipeline(ticket, pso_rt);
         try enc.setValue(graphs.Hint8MoeDecodeS1Params, &p, comptime paramsSlot(root));
         break :blk pso_rt;
     };
-    if (pso.max_tg_threads < 64) return error.OccupancyFloorViolated;
     try enc.setTensorReadOnly(spec.w_q, comptime bufSlot(root, "w_q"));
     try enc.setTensorReadOnly(spec.x_rot, comptime bufSlot(root, "x_rot"));
     try enc.setTensorReadOnly(spec.w_s, comptime bufSlot(root, "w_s"));
@@ -1995,14 +2004,17 @@ fn encodeHint8MoeDecodeS2WsumSharedImpl(
     const ticket = val.ticket();
     const pso = if (comptime require_fc) blk: {
         const fc = try buildHint8MoeDecodeS2FnConstants(p.e_dim, p.h_dim, p.i_dim, p.topk);
-        break :blk try fusion.params.requireAndBindSpecialized(root, dev, cache, enc, ticket, bundle, &fc, &p);
+        const pso_fc = try cache.requireBundleFc(dev, bundle, &fc);
+        if (pso_fc.max_tg_threads < 32) return error.OccupancyFloorViolated;
+        try fusion.params.bindSpecialized(root, enc, ticket, pso_fc, &p);
+        break :blk pso_fc;
     } else blk: {
         const pso_rt = try cache.getOrCompileBundle(dev, bundle);
+        if (pso_rt.max_tg_threads < 32) return error.OccupancyFloorViolated;
         try enc.bindPipeline(ticket, pso_rt);
         try enc.setValue(graphs.Hint8MoeDecodeS2Params, &p, comptime paramsSlot(root));
         break :blk pso_rt;
     };
-    if (pso.max_tg_threads < 32) return error.OccupancyFloorViolated;
     try enc.setTensorReadOnly(spec.w_q, comptime bufSlot(root, "w_q"));
     try enc.setTensorReadOnly(spec.act_rot, comptime bufSlot(root, "act_rot"));
     try enc.setTensorReadOnly(spec.w_s, comptime bufSlot(root, "w_s"));

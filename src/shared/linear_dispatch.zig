@@ -14,6 +14,7 @@ const turbonax_quant = @import("turbonax_quant");
 const turbonax_nax_bf16 = @import("turbonax_nax_bf16");
 const qwen4_model = @import("qwen4_model");
 const model_weights = @import("model_weights.zig");
+const fc_dispatch = @import("fc_dispatch.zig");
 const fallback_guard = @import("fallback_guard.zig");
 
 pub const DispatchError = qs.Error ||
@@ -222,11 +223,7 @@ pub fn encodeLinear(
                     .biases = q4.biases,
                     .y_out = y_out,
                 };
-                if (scratch.require_fc) {
-                    _ = try turbonax_nax_bf16.q4_row_inv.encodeFc(dev, cache, enc, q4_spec);
-                } else {
-                    _ = try turbonax_nax_bf16.q4_row_inv.encode(dev, cache, enc, q4_spec);
-                }
+                _ = try fc_dispatch.encodeQ4RowInv(dev, cache, enc, q4_spec, scratch.require_fc);
             } else if (m <= 16) {
                 const m_u32: u32 = @intCast(m);
                 const n_u32: u32 = @intCast(q4.w_q.shape[0]);
@@ -259,11 +256,7 @@ pub fn encodeLinear(
                         .biases = q4.biases,
                         .y_out = y_out,
                     };
-                    if (scratch.require_fc) {
-                        _ = try turbonax_nax_bf16.q4_row_inv.encodeFc(dev, cache, enc, q4_spec);
-                    } else {
-                        _ = try turbonax_nax_bf16.q4_row_inv.encode(dev, cache, enc, q4_spec);
-                    }
+                    _ = try fc_dispatch.encodeQ4RowInv(dev, cache, enc, q4_spec, scratch.require_fc);
                 }
             } else {
                 _ = try turbonax_nax_bf16.dispatch.encode(
@@ -297,11 +290,7 @@ pub fn encodeLinear(
                         .x = x,
                         .x_rot = dst,
                     };
-                    if (scratch.require_fc) {
-                        _ = try turbonax_quant.encodeHint8RotFc(dev, cache, enc, rot_spec);
-                    } else {
-                        _ = try turbonax_quant.encodeHint8Rot(dev, cache, enc, rot_spec);
-                    }
+                    _ = try fc_dispatch.encodeHint8Rot(dev, cache, enc, rot_spec, scratch.require_fc);
                     enc.memoryBarrierBuffers();
                     act_cache.x_rot_bf16 = dst;
                     break :blk dst;
@@ -314,11 +303,7 @@ pub fn encodeLinear(
                         .w_s = h8.w_s,
                         .y_out = y_out,
                     };
-                    if (scratch.require_fc) {
-                        _ = try turbonax_nax_int8.encodeGemvFc(dev, cache, enc, gemv_spec);
-                    } else {
-                        _ = try turbonax_nax_int8.encodeGemv(dev, cache, enc, gemv_spec);
-                    }
+                    _ = try fc_dispatch.encodeGemv(dev, cache, enc, gemv_spec, scratch.require_fc);
                 } else {
                     try fallback_guard.guardSlowFallbackRaw(.linear_staging_gemv, @max(n_u32, k_u32) >= 2048, null, m_u32, "hint8", "tnx_staging_int8_gemv");
                     _ = try turbonax_nax_int8.generic_dispatch.encodeGemv(
@@ -353,11 +338,7 @@ pub fn encodeLinear(
                             .variant = .auto,
                             .floor_s = 1e-20,
                         };
-                    if (scratch.require_fc) {
-                        _ = try turbonax_quant.encodeQuantB256Fc(dev, cache, enc, q_spec);
-                    } else {
-                        _ = try turbonax_quant.encodeQuantB256(dev, cache, enc, q_spec);
-                    }
+                    _ = try fc_dispatch.encodeQuantB256(dev, cache, enc, q_spec, scratch.require_fc);
                     enc.memoryBarrierBuffers();
                     act_cache.x_q = dst_q;
                     act_cache.x_s = dst_s;

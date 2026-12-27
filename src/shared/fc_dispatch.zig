@@ -1,0 +1,447 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Single-owner function-constant (FC) dispatch wrapper for `quicksilver-ai/qwen4`.
+//!
+//! Every served `encode*Fc` call site in `src/` routes through this file (enforced by a
+//! static host audit test in `tests/model_kernel_audit_test.zig`).
+//!
+//! Behaviour:
+//! - `require_fc == false`: dispatches the runtime-params `encode*` entry point directly.
+//! - `require_fc == true`: calls the family's `encode*Fc` (single-lookup fast path).
+//!   If the load-time prewarm missed a shape (`error.PipelineNotPrepared`), this wrapper
+//!   NEVER fails the user request: it increments `lateFcSpecializations()`, logs one
+//!   warning naming the exact kernel & key, specializes once from the already-registered
+//!   prebuilt `.metallib` via the family's own `prewarm*Fc` (`rt_jit == 0`; `PipelineCache.mu`
+//!   is unlocked across Metal PSO creation so other threads do not stall), caches the PSO,
+//!   and retries `encode*Fc`. Real errors (missing function, wrong constants, contract
+//!   violations) still fail closed.
+//!
+//! Tests assert `lateFcSpecializations() == 0` and `rt_jit == 0` across every served shape
+//! so the load-time prewarm list stays complete without turning an unforeseen shape into a
+//! served outage.
+
+const std = @import("std");
+const qs = @import("quicksilver");
+const turbonax_nax_int8 = @import("turbonax_nax_int8");
+const turbonax_nax_bf16 = @import("turbonax_nax_bf16");
+const turbonax_gdn = @import("turbonax_gdn");
+const turbonax_hc = @import("turbonax_hc");
+const turbonax_qsa = @import("turbonax_qsa");
+const turbonax_quant = @import("turbonax_quant");
+const qwen4_model = @import("qwen4_model");
+
+var g_late_fc_specializations = std.atomic.Value(u64).init(0);
+
+/// Monotonic count of late FC specializations performed on the request path because the
+/// load-time prewarm missed a key. Model tests assert delta == 0 after prewarm.
+pub fn lateFcSpecializations() u64 {
+    return g_late_fc_specializations.load(.monotonic);
+}
+
+fn noteLateFc() void {
+    _ = g_late_fc_specializations.fetchAdd(1, .monotonic);
+}
+
+fn autoHcL2Bm(m: u32) u32 {
+    if (m <= 8) return m;
+    if ((m % 8) == 0) return 8;
+    if ((m % 4) == 0) return 4;
+    if ((m % 2) == 0) return 2;
+    return 1;
+}
+
+pub fn encodeGemv(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_int8.dispatch.GemvSpec,
+    require_fc: bool,
+) !turbonax_nax_int8.dispatch.DispatchResult {
+    if (!require_fc) return turbonax_nax_int8.encodeGemv(dev, cache, enc, spec);
+    return turbonax_nax_int8.encodeGemvFc(dev, cache, enc, spec) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            const n: u32 = @intCast(spec.w_q.shape[0]);
+            const k: u32 = @intCast(spec.w_q.shape[1]);
+            const bm: u32 = @intCast(@divExact(spec.x_in.elemCount(), k));
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization gemv bm={d} n={d} k={d} y_dtype={s}", .{ bm, n, k, @tagName(spec.y_out.dtype) });
+            _ = try turbonax_nax_int8.prewarmGemvFc(dev, cache, bm, n, k, spec.y_out.dtype);
+            return turbonax_nax_int8.encodeGemvFc(dev, cache, enc, spec);
+        },
+        else => return err,
+    };
+}
+
+pub fn encodeQ8G64(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_bf16.row_exact_qmv.SingleSpec,
+    require_fc: bool,
+) !turbonax_nax_bf16.row_exact_qmv.DispatchResult {
+    if (!require_fc) return turbonax_nax_bf16.row_exact_qmv.encodeQ8G64(dev, cache, enc, spec);
+    return turbonax_nax_bf16.row_exact_qmv.encodeQ8G64Fc(dev, cache, enc, spec) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            const n: u32 = @intCast(spec.w_q.shape[0]);
+            const k: u32 = @intCast(@as(u64, @intCast(spec.w_q.shape[1])) * 4);
+            const m_rows: u32 = @intCast(@divExact(spec.x_in.elemCount(), k));
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization q8_g64 m={d} n={d} k={d}", .{ m_rows, n, k });
+            _ = try turbonax_nax_bf16.prewarmQ8G64Fc(dev, cache, m_rows, n, k);
+            return turbonax_nax_bf16.row_exact_qmv.encodeQ8G64Fc(dev, cache, enc, spec);
+        },
+        else => return err,
+    };
+}
+
+pub fn encodeGroup4Q8G64(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_bf16.row_exact_qmv.Group4Spec,
+    require_fc: bool,
+) !turbonax_nax_bf16.row_exact_qmv.DispatchResult {
+    // Group4 FC is M=1 only (`qwen4#73`: M>=2 stays runtime).
+    const k_g4: u64 = @as(u64, @intCast(spec.m0.w_q.shape[1])) * 4;
+    if (!require_fc or spec.x_in.elemCount() != k_g4) {
+        return turbonax_nax_bf16.row_exact_qmv.encodeGroup4Q8G64(dev, cache, enc, spec);
+    }
+    return turbonax_nax_bf16.row_exact_qmv.encodeGroup4Q8G64Fc(dev, cache, enc, spec) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            const k: u32 = @intCast(@as(u64, @intCast(spec.m0.w_q.shape[1])) * 4);
+            const n0: u32 = @intCast(spec.m0.w_q.shape[0]);
+            const n1: u32 = @intCast(spec.m1.w_q.shape[0]);
+            const n2: u32 = @intCast(spec.m2.w_q.shape[0]);
+            const n3: u32 = @intCast(spec.m3.w_q.shape[0]);
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization group4_q8_g64_m1 k={d} n=({d},{d},{d},{d})", .{ k, n0, n1, n2, n3 });
+            _ = try turbonax_nax_bf16.prewarmGroup4Q8G64M1Fc(dev, cache, k, n0, n1, n2, n3);
+            return turbonax_nax_bf16.row_exact_qmv.encodeGroup4Q8G64Fc(dev, cache, enc, spec);
+        },
+        else => return err,
+    };
+}
+
+pub fn encodeQ4RowInv(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_bf16.q4_row_inv.Q4RowInvSpec,
+    require_fc: bool,
+) !turbonax_nax_bf16.q4_row_inv.DispatchResult {
+    if (!require_fc) return turbonax_nax_bf16.q4_row_inv.encode(dev, cache, enc, spec);
+    return turbonax_nax_bf16.q4_row_inv.encodeFc(dev, cache, enc, spec) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            const n: u32 = @intCast(spec.w_q.shape[0]);
+            const k: u32 = @intCast(@as(u64, @intCast(spec.w_q.shape[1])) * 8);
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization q4_row_inv n={d} k={d} out={s}", .{ n, k, @tagName(spec.y_out.dtype) });
+            _ = try turbonax_nax_bf16.q4_row_inv.prewarmQ4RowInvFc(dev, cache, if (spec.y_out.dtype == .float32) .f32 else .bf16, n, k);
+            return turbonax_nax_bf16.q4_row_inv.encodeFc(dev, cache, enc, spec);
+        },
+        else => return err,
+    };
+}
+
+pub fn encodeHint8Rot(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: turbonax_quant.hint8_rot.Hint8RotSpec,
+    require_fc: bool,
+) !turbonax_quant.common.DispatchResult {
+    if (!require_fc) return turbonax_quant.encodeHint8Rot(dev, cache, enc, spec);
+    return turbonax_quant.encodeHint8RotFc(dev, cache, enc, spec) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            const k: u32 = @intCast(spec.x.shape[spec.x.ndim - 1]);
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization hint8_rot_generic k={d} out={s}", .{ k, @tagName(spec.x_rot.dtype) });
+            _ = try turbonax_quant.prewarmHint8RotGenericFc(dev, cache, k, spec.x_rot.dtype);
+            return turbonax_quant.encodeHint8RotFc(dev, cache, enc, spec);
+        },
+        else => return err,
+    };
+}
+
+pub fn encodeQuantB256(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: turbonax_quant.quant_b256.QuantB256Spec,
+    require_fc: bool,
+) !turbonax_quant.common.DispatchResult {
+    if (!require_fc) return turbonax_quant.encodeQuantB256(dev, cache, enc, spec);
+    return turbonax_quant.encodeQuantB256Fc(dev, cache, enc, spec) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            const k: u32 = @intCast(spec.x.shape[spec.x.ndim - 1]);
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization quant_b256_generic k={d}", .{k});
+            _ = try turbonax_quant.prewarmQuantB256GenericFc(dev, cache, k);
+            return turbonax_quant.encodeQuantB256Fc(dev, cache, enc, spec);
+        },
+        else => return err,
+    };
+}
+
+pub fn encodeGdnDecode1DispStrided(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: turbonax_gdn.decode_1disp.Decode1DispSpec,
+    require_fc: bool,
+) !turbonax_gdn.common.DispatchResult {
+    if (!require_fc) return turbonax_gdn.encodeDecode1DispStrided(dev, cache, enc, spec);
+    return turbonax_gdn.encodeDecode1DispStridedFc(dev, cache, enc, spec) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            const key: turbonax_gdn.Decode1DispFcKey = .{
+                .qs_stride = @intCast(spec.qkv.shape[spec.qkv.ndim - 1]),
+                .ab_stride = @intCast(spec.a_in.shape[spec.a_in.ndim - 1]),
+                .a_off = spec.a_off,
+                .b_off = spec.b_off,
+                .z_off = spec.z_off,
+                .z_stride = @intCast(spec.z_buf.shape[spec.z_buf.ndim - 1]),
+                .eps_bits = @bitCast(spec.eps),
+            };
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization gdn_decode_1disp_tl1 qs={d} ab={d} z=({d},{d})", .{ key.qs_stride, key.ab_stride, key.z_stride, key.z_off });
+            _ = try turbonax_gdn.prewarmDecode1DispTl1Fc(dev, cache, key);
+            return turbonax_gdn.encodeDecode1DispStridedFc(dev, cache, enc, spec);
+        },
+        else => return err,
+    };
+}
+
+pub fn encodeGdnNormGateRot(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: turbonax_gdn.norm_gate_rot.NormGateRotSpec,
+    require_fc: bool,
+) !turbonax_gdn.common.DispatchResult {
+    if (!require_fc) return turbonax_gdn.encodeNormGateRot(dev, cache, enc, spec);
+    return turbonax_gdn.encodeNormGateRotFc(dev, cache, enc, spec) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            const z_stride: u32 = if (spec.z_buf.ndim == 3 and spec.z_buf.shape[1] == turbonax_gdn.norm_gate_rot.SUPPORTED_HV and spec.z_buf.shape[2] == turbonax_gdn.norm_gate_rot.SUPPORTED_DV)
+                turbonax_gdn.norm_gate_rot.SUPPORTED_ROW_DIM
+            else
+                @intCast(spec.z_buf.shape[spec.z_buf.ndim - 1]);
+            const key: turbonax_gdn.NormGateRotFcKey = .{
+                .hv = turbonax_gdn.norm_gate_rot.SUPPORTED_HV,
+                .z_off = spec.z_off,
+                .z_stride = z_stride,
+                .eps_bits = @bitCast(spec.eps),
+            };
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization gdn_norm_gate_rot hv={d} z=({d},{d})", .{ key.hv, key.z_stride, key.z_off });
+            _ = try turbonax_gdn.prewarmNormGateRotFc(dev, cache, key);
+            return turbonax_gdn.encodeNormGateRotFc(dev, cache, enc, spec);
+        },
+        else => return err,
+    };
+}
+
+pub fn encodeGdnBf16NormGate(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: turbonax_gdn.bf16_norm_gate.Bf16GdnNormGateSpec,
+    require_fc: bool,
+) !turbonax_gdn.common.DispatchResult {
+    if (!require_fc) return turbonax_gdn.encodeBf16GdnNormGate(dev, cache, enc, spec);
+    return turbonax_gdn.encodeBf16GdnNormGateFc(dev, cache, enc, spec) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            const hv: u32 = @intCast(spec.y_in.shape[spec.y_in.ndim - 2]);
+            const dk: u32 = @intCast(spec.y_in.shape[spec.y_in.ndim - 1]);
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization gdn_bf16_norm_gate hv={d} dk={d}", .{ hv, dk });
+            _ = try turbonax_gdn.prewarmBf16GdnNormGateFc(dev, cache, hv, dk);
+            return turbonax_gdn.encodeBf16GdnNormGateFc(dev, cache, enc, spec);
+        },
+        else => return err,
+    };
+}
+
+pub fn encodeHcL2U2v(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: turbonax_hc.l2_u2v.HcL2U2vSpec,
+    require_fc: bool,
+) !turbonax_hc.common.DispatchResult {
+    if (!require_fc) return turbonax_hc.encodeHcL2U2v(dev, cache, enc, spec);
+    return turbonax_hc.encodeHcL2U2vFc(dev, cache, enc, spec) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            const m_rows: u32 = @intCast(spec.down_part.shape[0]);
+            const bm: u32 = spec.bm_override orelse autoHcL2Bm(m_rows);
+            const with_inj: bool = (spec.inj != null);
+            const n_parts: u32 = @intCast(spec.down_part.shape[1]);
+            const inj_dim2: u32 = if (with_inj) @intCast(spec.inj_part.?.shape[2]) else 0;
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization hc_l2_u2v bm={d} with_inj={} n_parts={d} inj_dim2={d}", .{ bm, with_inj, n_parts, inj_dim2 });
+            _ = try turbonax_hc.prewarmHcL2U2vFc(dev, cache, bm, with_inj, n_parts, inj_dim2);
+            return turbonax_hc.encodeHcL2U2vFc(dev, cache, enc, spec);
+        },
+        else => return err,
+    };
+}
+
+pub fn encodeQsaDecodeParts(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: turbonax_qsa.decode.DecodePartsSpec,
+    require_fc: bool,
+) !turbonax_qsa.prep.DispatchResult {
+    if (!require_fc) return turbonax_qsa.encodeDecodeParts(dev, cache, enc, spec);
+    return turbonax_qsa.encodeDecodePartsFc(dev, cache, enc, spec) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            const key: turbonax_qsa.DecodePartsFcKey = .{
+                .ratio = spec.plan.ratio,
+                .kb = spec.plan.kb,
+                .bl_s2 = @intCast(spec.blocks.strides[2]),
+                .q_s1 = @intCast(spec.q.strides[1]),
+                .q_s3 = @intCast(spec.q.strides[3]),
+                .k_s2 = @intCast(spec.k.strides[2]),
+                .k_s3 = @intCast(spec.k.strides[3]),
+                .v_s2 = @intCast(spec.v.strides[2]),
+                .v_s3 = @intCast(spec.v.strides[3]),
+            };
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization qsa_decode_parts ratio={d} kb={d}", .{ key.ratio, key.kb });
+            _ = try turbonax_qsa.prewarmDecodePartsFc(dev, cache, key);
+            return turbonax_qsa.encodeDecodePartsFc(dev, cache, enc, spec);
+        },
+        else => return err,
+    };
+}
+
+pub fn encodeQ2RerankBlkLse(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_int8.q2_lm_head.Q2RerankBlkSpec,
+    x_rot: qs.Tensor,
+    wq: qs.Tensor,
+    ws: qs.Tensor,
+    out_v: qs.Tensor,
+    out_i: qs.Tensor,
+    out_max: qs.Tensor,
+    out_sum: qs.Tensor,
+    top_ids: qs.Tensor,
+    top_lps: qs.Tensor,
+    require_fc: bool,
+) !void {
+    if (!require_fc) {
+        const pso = try cache.getOrCompileBundle(dev, turbonax_nax_int8.q2_lm_head.q2_rerank_blk_lse_bundle);
+        return turbonax_nax_int8.q2_lm_head.encodeQ2RerankBlkWithPso(enc, pso, spec, x_rot, wq, ws, out_v, out_i, out_max, out_sum, top_ids, top_lps);
+    }
+    return turbonax_nax_int8.q2_lm_head.encodeQ2RerankBlkLseFc(dev, cache, enc, spec, x_rot, wq, ws, out_v, out_i, out_max, out_sum, top_ids, top_lps) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            const key: turbonax_nax_int8.q2_lm_head.Q2RerankBlkFcKey = .{
+                .vocab = spec.vocab,
+                .num_tgs = spec.num_tgs,
+                .n_tot = spec.n_tot,
+                .k_dim = spec.k_dim,
+                .topk = spec.topk,
+            };
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization q2_rerank_lse vocab={d} num_tgs={d} k={d} topk={d}", .{ key.vocab, key.num_tgs, key.k_dim, key.topk });
+            _ = try turbonax_nax_int8.q2_lm_head.prewarmQ2RerankBlkLseFc(dev, cache, x_rot.dtype, key);
+            return turbonax_nax_int8.q2_lm_head.encodeQ2RerankBlkLseFc(dev, cache, enc, spec, x_rot, wq, ws, out_v, out_i, out_max, out_sum, top_ids, top_lps);
+        },
+        else => return err,
+    };
+}
+
+pub fn encodeHint8MoeDecodeS1(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: qwen4_model.dispatch.Hint8MoeDecodeS1Spec,
+    require_fc: bool,
+) !qwen4_model.dispatch.DispatchResult {
+    if (!require_fc) return qwen4_model.dispatch.encodeHint8MoeDecodeS1(dev, cache, enc, spec);
+    return qwen4_model.dispatch.encodeHint8MoeDecodeS1Fc(dev, cache, enc, spec) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            const e: u32 = @intCast(spec.w_q.shape[0]);
+            const n: u32 = @intCast(spec.w_q.shape[1]);
+            const k: u32 = @intCast(spec.w_q.shape[2]);
+            const m: u32 = @intCast(@divExact(spec.x_rot.elemCount(), k));
+            const topk: u32 = @intCast(@divExact(spec.inds.elemCount(), m));
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization hint8_moe_s1 e={d} n={d} k={d} topk={d}", .{ e, n, k, topk });
+            _ = try qwen4_model.dispatch.prewarmHint8MoeDecodeS1Fc(dev, cache, e, n, k, topk);
+            return qwen4_model.dispatch.encodeHint8MoeDecodeS1Fc(dev, cache, enc, spec);
+        },
+        else => return err,
+    };
+}
+
+pub fn encodeHint8MoeDecodeS2WsumShared(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: qwen4_model.dispatch.Hint8MoeDecodeS2WsumSharedSpec,
+    require_fc: bool,
+) !qwen4_model.dispatch.DispatchResult {
+    if (!require_fc) return qwen4_model.dispatch.encodeHint8MoeDecodeS2WsumShared(dev, cache, enc, spec);
+    return qwen4_model.dispatch.encodeHint8MoeDecodeS2WsumSharedFc(dev, cache, enc, spec) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            const e: u32 = @intCast(spec.w_q.shape[0]);
+            const h: u32 = @intCast(spec.w_q.shape[1]);
+            const i_dim: u32 = @intCast(spec.w_q.shape[2]);
+            const m: u32 = @intCast(@divExact(spec.y_out.elemCount(), h));
+            const topk: u32 = @intCast(@divExact(spec.inds.elemCount(), m));
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization hint8_moe_s2 e={d} h={d} i={d} topk={d}", .{ e, h, i_dim, topk });
+            _ = try qwen4_model.dispatch.prewarmHint8MoeDecodeS2Fc(dev, cache, e, h, i_dim, topk);
+            return qwen4_model.dispatch.encodeHint8MoeDecodeS2WsumSharedFc(dev, cache, enc, spec);
+        },
+        else => return err,
+    };
+}
+
+pub fn encodeQ4G64MoeDecodeS1Swiglu(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: qwen4_model.dispatch.Q4G64MoeDecodeS1SwigluSpec,
+    require_fc: bool,
+) !qwen4_model.dispatch.DispatchResult {
+    if (!require_fc) return qwen4_model.dispatch.encodeQ4G64MoeDecodeS1Swiglu(dev, cache, enc, spec);
+    return qwen4_model.dispatch.encodeQ4G64MoeDecodeS1SwigluFc(dev, cache, enc, spec) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            const e: u32 = @intCast(spec.w_q.shape[0]);
+            const i_dim: u32 = @intCast(@divExact(@as(u32, @intCast(spec.w_q.shape[1])), 2));
+            const h_dim: u32 = @intCast(@as(u64, @intCast(spec.w_q.shape[2])) * 8);
+            const topk: u32 = @intCast(spec.inds.shape[0]);
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization q4_g64_moe_s1 e={d} i={d} h={d} topk={d}", .{ e, i_dim, h_dim, topk });
+            _ = try qwen4_model.dispatch.prewarmQ4G64MoeDecodeS1Fc(dev, cache, e, i_dim, h_dim, topk);
+            return qwen4_model.dispatch.encodeQ4G64MoeDecodeS1SwigluFc(dev, cache, enc, spec);
+        },
+        else => return err,
+    };
+}
+
+pub fn encodeQ4G64MoeDecodeS2SumShared(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: qwen4_model.dispatch.Q4G64MoeDecodeS2SumSharedSpec,
+    require_fc: bool,
+) !qwen4_model.dispatch.DispatchResult {
+    if (!require_fc) return qwen4_model.dispatch.encodeQ4G64MoeDecodeS2SumShared(dev, cache, enc, spec);
+    return qwen4_model.dispatch.encodeQ4G64MoeDecodeS2SumSharedFc(dev, cache, enc, spec) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            const e: u32 = @intCast(spec.w_q.shape[0]);
+            const h_dim: u32 = @intCast(spec.w_q.shape[1]);
+            const i_dim: u32 = @intCast(@as(u64, @intCast(spec.w_q.shape[2])) * 8);
+            const topk: u32 = @intCast(spec.inds.shape[0]);
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization q4_g64_moe_s2 e={d} h={d} i={d} topk={d}", .{ e, h_dim, i_dim, topk });
+            _ = try qwen4_model.dispatch.prewarmQ4G64MoeDecodeS2Fc(dev, cache, e, h_dim, i_dim, topk);
+            return qwen4_model.dispatch.encodeQ4G64MoeDecodeS2SumSharedFc(dev, cache, enc, spec);
+        },
+        else => return err,
+    };
+}

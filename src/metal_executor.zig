@@ -71,8 +71,9 @@ fn logRuntimeCompiles(dev: qs.Device, since: u64, phase: []const u8) u64 {
 /// Pre-compiles model-fixed Metal `[[function_constant]]` pipelines once at model load from the
 /// already-registered AOT `.metallib` for all proven M5 Ultra qwen4#73 Tier-1 & Tier-2 kernels
 /// (Ranks 1, 2, 3, 5, 6, plus Q4-G64 row-inv, Q2 rerank LSE, Hint8Rot/QuantB256 generic,
-/// GDN norm-gate rot/bf16, HC L2 u2v, and QSA decode parts), deduplicating by unique weight
-/// shapes so zero pipelines are created during requests and failing load if any prewarm fails.
+/// GDN norm-gate rot/bf16, HC L2 u2v, and QSA decode parts), deduplicating dynamically by unique
+/// weight shapes so served steps hit prewarmed PSOs with `late_fc_specializations == 0` and
+/// `rt_jit == 0`.
 pub fn warmModelFixedFcPipelines(
     dev: qs.Device,
     pcache: *qs.PipelineCache,
@@ -83,81 +84,59 @@ pub fn warmModelFixedFcPipelines(
     if (dev.vt.kind != .metal) return 0;
     const before = pcache.count();
 
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
     const ShapeNk = struct { n: u32, k: u32 };
     const Group4Key = struct { k: u32, n0: u32, n1: u32, n2: u32, n3: u32 };
     const Hint8MoeKey = struct { e: u32, n: u32, k: u32, h: u32, i: u32, topk: u32 };
     const Q4MoeKey = struct { e: u32, h: u32, i: u32, topk: u32 };
     const GdnBf16Key = struct { hv: u32, dk: u32 };
 
-    var h8_shapes: [48]ShapeNk = undefined;
-    var h8_len: usize = 0;
-    var q8_shapes: [16]ShapeNk = undefined;
-    var q8_len: usize = 0;
-    var g4_shapes: [8]Group4Key = undefined;
-    var g4_len: usize = 0;
-    var q4_shapes: [32]ShapeNk = undefined;
-    var q4_len: usize = 0;
-    var h8_rot_ks: [16]u32 = undefined;
-    var h8_rot_k_len: usize = 0;
-    var quant_b256_ks: [16]u32 = undefined;
-    var quant_b256_k_len: usize = 0;
-    var hint8_moe_shapes: [4]Hint8MoeKey = undefined;
-    var hint8_moe_len: usize = 0;
-    var q4_moe_shapes: [4]Q4MoeKey = undefined;
-    var q4_moe_len: usize = 0;
-    var gdn_bf16_shapes: [4]GdnBf16Key = undefined;
-    var gdn_bf16_len: usize = 0;
+    const ScanState = struct {
+        alloc: Allocator,
+        h8_shapes: std.ArrayListUnmanaged(ShapeNk) = .empty,
+        q8_shapes: std.ArrayListUnmanaged(ShapeNk) = .empty,
+        g4_shapes: std.ArrayListUnmanaged(Group4Key) = .empty,
+        q4_shapes: std.ArrayListUnmanaged(ShapeNk) = .empty,
+        h8_rot_ks: std.ArrayListUnmanaged(u32) = .empty,
+        quant_b256_ks: std.ArrayListUnmanaged(u32) = .empty,
+        hint8_moe_shapes: std.ArrayListUnmanaged(Hint8MoeKey) = .empty,
+        q4_moe_shapes: std.ArrayListUnmanaged(Q4MoeKey) = .empty,
+        gdn_bf16_shapes: std.ArrayListUnmanaged(GdnBf16Key) = .empty,
+        has_any_hint8: bool = false,
+        has_gdn_d1d_joined: bool = false,
+        has_gdn_norm_gate_rot: bool = false,
+        has_hc_l2_u2v: bool = false,
+        has_full_attn: bool = false,
 
-    var has_any_hint8 = false;
-    var has_gdn_d1d_joined = false;
-    var has_gdn_norm_gate_rot = false;
-    var has_hc_l2_u2v = false;
-    var has_full_attn = false;
-
-    const addU32 = struct {
-        fn push(arr: *[16]u32, len: *usize, v: u32) ExecutorError!void {
+        fn addU32(self: *@This(), list: *std.ArrayListUnmanaged(u32), v: u32) ExecutorError!void {
             if (v < 256 or (v % 256) != 0) return;
-            for (arr[0..len.*]) |x| if (x == v) return;
-            if (len.* >= arr.len) return error.InvalidShape;
-            arr[len.*] = v;
-            len.* += 1;
+            for (list.items) |x| if (x == v) return;
+            list.append(self.alloc, v) catch return error.OutOfMemory;
         }
-    }.push;
 
-    const addH8 = struct {
-        fn push(
-            arr: *[48]ShapeNk,
-            len: *usize,
-            rot_ks: *[16]u32,
-            rot_k_len: *usize,
-            qb_ks: *[16]u32,
-            qb_k_len: *usize,
-            any_h8: *bool,
-            lin: model_weights.LinearTensor,
-        ) ExecutorError!void {
+        fn addH8(self: *@This(), lin: model_weights.LinearTensor) ExecutorError!void {
             if (lin != .hint8) return;
-            any_h8.* = true;
+            self.has_any_hint8 = true;
             const n_i = lin.hint8.w_q.shape[0];
             const k_i = lin.hint8.w_q.shape[1];
             if (n_i <= 0 or k_i <= 0) return;
             const n: u32 = @intCast(n_i);
             const k: u32 = @intCast(k_i);
             if (!turbonax_quant.hint8_rot.Domain.acceptsK(k)) {
-                try addU32(rot_ks, rot_k_len, k);
+                try self.addU32(&self.h8_rot_ks, k);
             }
-            try addU32(qb_ks, qb_k_len, k);
+            try self.addU32(&self.quant_b256_ks, k);
             if (n > turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N or
                 k > turbonax_nax_int8.dispatch.MAX_GEMV_K or
                 (k % turbonax_nax_int8.dispatch.ALIGN_GEMV_K) != 0) return;
-            for (arr[0..len.*]) |s| if (s.n == n and s.k == k) return;
-            if (len.* >= arr.len) return error.InvalidShape;
-            arr[len.*] = .{ .n = n, .k = k };
-            len.* += 1;
+            for (self.h8_shapes.items) |s| if (s.n == n and s.k == k) return;
+            self.h8_shapes.append(self.alloc, .{ .n = n, .k = k }) catch return error.OutOfMemory;
         }
-    }.push;
 
-    const addQ4 = struct {
-        fn push(arr: *[32]ShapeNk, len: *usize, lin: model_weights.LinearTensor) ExecutorError!void {
+        fn addQ4(self: *@This(), lin: model_weights.LinearTensor) ExecutorError!void {
             if (lin != .q4_g64) return;
             const q4 = lin.q4_g64;
             const n_i = q4.w_q.shape[0];
@@ -166,33 +145,16 @@ pub fn warmModelFixedFcPipelines(
             const n: u32 = @intCast(n_i);
             const k: u32 = @intCast(@as(u64, @intCast(k_pack)) * 8);
             if (k < 64 or (k % 64) != 0) return;
-            for (arr[0..len.*]) |s| if (s.n == n and s.k == k) return;
-            if (len.* >= arr.len) return error.InvalidShape;
-            arr[len.*] = .{ .n = n, .k = k };
-            len.* += 1;
+            for (self.q4_shapes.items) |s| if (s.n == n and s.k == k) return;
+            self.q4_shapes.append(self.alloc, .{ .n = n, .k = k }) catch return error.OutOfMemory;
         }
-    }.push;
 
-    const addLinear = struct {
-        fn scan(
-            h8_arr: *[48]ShapeNk,
-            h8_l: *usize,
-            rot_ks: *[16]u32,
-            rot_k_l: *usize,
-            qb_ks: *[16]u32,
-            qb_k_l: *usize,
-            any_h8: *bool,
-            q4_arr: *[32]ShapeNk,
-            q4_l: *usize,
-            lin: model_weights.LinearTensor,
-        ) ExecutorError!void {
-            try addH8(h8_arr, h8_l, rot_ks, rot_k_l, qb_ks, qb_k_l, any_h8, lin);
-            try addQ4(q4_arr, q4_l, lin);
+        fn addLinear(self: *@This(), lin: model_weights.LinearTensor) ExecutorError!void {
+            try self.addH8(lin);
+            try self.addQ4(lin);
         }
-    }.scan;
 
-    const addQ8 = struct {
-        fn push(arr: *[16]ShapeNk, len: *usize, lin: model_weights.LinearTensor) ExecutorError!void {
+        fn addQ8(self: *@This(), lin: model_weights.LinearTensor) ExecutorError!void {
             if (lin != .affine) return;
             const af = lin.affine;
             if (af.bits != 8 or af.group_size != 64) return;
@@ -202,17 +164,12 @@ pub fn warmModelFixedFcPipelines(
             const n: u32 = @intCast(n_i);
             const k: u32 = @intCast(@as(u64, @intCast(k_pack)) * 4);
             if ((k % 256) != 0) return;
-            for (arr[0..len.*]) |s| if (s.n == n and s.k == k) return;
-            if (len.* >= arr.len) return error.InvalidShape;
-            arr[len.*] = .{ .n = n, .k = k };
-            len.* += 1;
+            for (self.q8_shapes.items) |s| if (s.n == n and s.k == k) return;
+            self.q8_shapes.append(self.alloc, .{ .n = n, .k = k }) catch return error.OutOfMemory;
         }
-    }.push;
 
-    const addG4 = struct {
-        fn push(
-            arr: *[8]Group4Key,
-            len: *usize,
+        fn addG4(
+            self: *@This(),
             l0: model_weights.LinearTensor,
             l1: model_weights.LinearTensor,
             l2: model_weights.LinearTensor,
@@ -239,29 +196,17 @@ pub fn warmModelFixedFcPipelines(
                 .n2 = @intCast(a2.w_q.shape[0]),
                 .n3 = @intCast(a3.w_q.shape[0]),
             };
-            for (arr[0..len.*]) |g| {
+            for (self.g4_shapes.items) |g| {
                 if (g.k == key.k and g.n0 == key.n0 and g.n1 == key.n1 and g.n2 == key.n2 and g.n3 == key.n3) return;
             }
-            if (len.* >= arr.len) return error.InvalidShape;
-            arr[len.*] = key;
-            len.* += 1;
+            self.g4_shapes.append(self.alloc, key) catch return error.OutOfMemory;
         }
-    }.push;
 
-    const addMoe = struct {
-        fn scan(
-            h8_arr: *[4]Hint8MoeKey,
-            h8_l: *usize,
-            q4_arr: *[4]Q4MoeKey,
-            q4_l: *usize,
-            any_h8: *bool,
-            moe: *const model_weights.MoeTensorBlock,
-            topk: u32,
-        ) ExecutorError!void {
+        fn addMoe(self: *@This(), moe: *const model_weights.MoeTensorBlock, topk: u32) ExecutorError!void {
             if (topk == 0) return;
             switch (moe.experts) {
                 .hint8 => |e8| {
-                    any_h8.* = true;
+                    self.has_any_hint8 = true;
                     if (e8.gu_w.ndim == 3 and e8.dn_w.ndim == 3 and
                         e8.gu_w.shape[0] > 0 and e8.gu_w.shape[1] > 0 and e8.gu_w.shape[2] >= 256 and
                         e8.dn_w.shape[1] > 0 and e8.dn_w.shape[2] >= 256)
@@ -274,12 +219,10 @@ pub fn warmModelFixedFcPipelines(
                             .i = @intCast(e8.dn_w.shape[2]),
                             .topk = topk,
                         };
-                        for (h8_arr[0..h8_l.*]) |x| {
+                        for (self.hint8_moe_shapes.items) |x| {
                             if (x.e == k_val.e and x.n == k_val.n and x.k == k_val.k and x.h == k_val.h and x.i == k_val.i and x.topk == k_val.topk) return;
                         }
-                        if (h8_l.* >= h8_arr.len) return error.InvalidShape;
-                        h8_arr[h8_l.*] = k_val;
-                        h8_l.* += 1;
+                        self.hint8_moe_shapes.append(self.alloc, k_val) catch return error.OutOfMemory;
                     }
                 },
                 .q4_g64 => |q4| {
@@ -296,37 +239,41 @@ pub fn warmModelFixedFcPipelines(
                                 .i = i_dim,
                                 .topk = topk,
                             };
-                            for (q4_arr[0..q4_l.*]) |x| {
+                            for (self.q4_moe_shapes.items) |x| {
                                 if (x.e == k_val.e and x.h == k_val.h and x.i == k_val.i and x.topk == k_val.topk) return;
                             }
-                            if (q4_l.* >= q4_arr.len) return error.InvalidShape;
-                            q4_arr[q4_l.*] = k_val;
-                            q4_l.* += 1;
+                            self.q4_moe_shapes.append(self.alloc, k_val) catch return error.OutOfMemory;
                         }
                     }
                 },
                 .hint4l => {
-                    any_h8.* = true;
+                    self.has_any_hint8 = true;
                 },
                 .bf16 => {},
             }
         }
-    }.scan;
 
-    const checkHcBlock = struct {
-        fn hasU2v(hc: model_weights.HcTensorBlock) bool {
-            return hc.down == .hint8 and hc.up == .hint8 and hc.up_jhs_q != null and hc.up_jhs_s != null;
+        fn scanHcBlock(self: *@This(), hc: model_weights.HcTensorBlock) ExecutorError!void {
+            if (hc.down == .hint8 and hc.up == .hint8 and hc.up_jhs_q != null and hc.up_jhs_s != null) {
+                self.has_hc_l2_u2v = true;
+            }
+            try self.addLinear(hc.down);
+            try self.addLinear(hc.up);
         }
-    }.hasU2v;
+    };
 
-    if (checkHcBlock(weights.final_mixer)) has_hc_l2_u2v = true;
+    var st: ScanState = .{ .alloc = alloc };
+    try st.scanHcBlock(weights.final_mixer);
 
     for (weights.layers) |lw| {
-        if (checkHcBlock(lw.hc_attn) or checkHcBlock(lw.hc_mlp)) has_hc_l2_u2v = true;
+        try st.scanHcBlock(lw.hc_attn);
+        try st.scanHcBlock(lw.hc_mlp);
         switch (lw.attn) {
             .linear => |g| {
+                // Always scan BOTH joined `in_proj_qkvz` AND constituent `qkv`/`z`/`a`/`b` so
+                // non-verify small-M GDN fallback (`m in 2..7, 9..12`) never hits a late miss.
                 if (g.in_proj_qkvz) |qkvz| {
-                    try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, qkvz);
+                    try st.addLinear(qkvz);
                     if (g.a_log_bf16) |alb| {
                         if (g.in_proj_ab_t != null and
                             qkvz == .hint8 and
@@ -335,136 +282,112 @@ pub fn warmModelFixedFcPipelines(
                             g.conv1d_w.shape[0] == @as(i32, @intCast(turbonax_gdn.decode_1disp.SUPPORTED_CONV_DIM)) and
                             g.norm_w.shape[0] == @as(i32, @intCast(turbonax_gdn.decode_1disp.SUPPORTED_DV)))
                         {
-                            has_gdn_d1d_joined = true;
+                            st.has_gdn_d1d_joined = true;
                         }
                     }
-                } else {
-                    try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, g.in_proj_qkv);
-                    try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, g.in_proj_z);
-                    try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, g.in_proj_a);
-                    try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, g.in_proj_b);
                 }
-                try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, g.out_proj);
-                try addQ8(&q8_shapes, &q8_len, g.out_proj);
-                try addG4(&g4_shapes, &g4_len, g.in_proj_qkv, g.in_proj_z, g.in_proj_b, g.in_proj_a);
+                try st.addLinear(g.in_proj_qkv);
+                try st.addLinear(g.in_proj_z);
+                try st.addLinear(g.in_proj_a);
+                try st.addLinear(g.in_proj_b);
+                try st.addLinear(g.out_proj);
+                try st.addQ8(g.out_proj);
+                try st.addG4(g.in_proj_qkv, g.in_proj_z, g.in_proj_b, g.in_proj_a);
 
                 const gdn_hv: u32 = if (g.a_log.shape[0] > 0) @intCast(g.a_log.shape[0]) else 0;
                 const gdn_dk: u32 = if (g.norm_w.shape[0] > 0) @intCast(g.norm_w.shape[0]) else 0;
                 if (g.out_proj == .hint8) {
                     if (gdn_hv == turbonax_gdn.norm_gate_rot.SUPPORTED_HV and gdn_dk == turbonax_gdn.norm_gate_rot.SUPPORTED_DV) {
-                        has_gdn_norm_gate_rot = true;
+                        st.has_gdn_norm_gate_rot = true;
                     }
                 } else if (gdn_hv > 0 and gdn_dk > 0 and (gdn_dk % 128) == 0) {
                     var dup = false;
-                    for (gdn_bf16_shapes[0..gdn_bf16_len]) |x| {
+                    for (st.gdn_bf16_shapes.items) |x| {
                         if (x.hv == gdn_hv and x.dk == gdn_dk) {
                             dup = true;
                             break;
                         }
                     }
                     if (!dup) {
-                        if (gdn_bf16_len >= gdn_bf16_shapes.len) return error.InvalidShape;
-                        gdn_bf16_shapes[gdn_bf16_len] = .{ .hv = gdn_hv, .dk = gdn_dk };
-                        gdn_bf16_len += 1;
+                        st.gdn_bf16_shapes.append(alloc, .{ .hv = gdn_hv, .dk = gdn_dk }) catch return error.OutOfMemory;
                     }
                 }
             },
             .full => |f| {
-                has_full_attn = true;
-                if (f.joined_qkvi) |qkvi| {
-                    try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, qkvi);
-                } else {
-                    try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, f.q_proj);
-                    try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, f.k_proj);
-                    try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, f.v_proj);
-                    try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, f.idx_qk);
-                }
-                try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, f.o_proj);
-                try addQ8(&q8_shapes, &q8_len, f.o_proj);
-                try addG4(&g4_shapes, &g4_len, f.q_proj, f.k_proj, f.v_proj, f.idx_qk);
+                st.has_full_attn = true;
+                if (f.joined_qkvi) |qkvi| try st.addLinear(qkvi);
+                try st.addLinear(f.q_proj);
+                try st.addLinear(f.k_proj);
+                try st.addLinear(f.v_proj);
+                try st.addLinear(f.idx_qk);
+                try st.addLinear(f.o_proj);
+                try st.addQ8(f.o_proj);
+                try st.addG4(f.q_proj, f.k_proj, f.v_proj, f.idx_qk);
             },
         }
         if (lw.ple) |ple| {
-            if (ple.joined_kv) |jkv| {
-                try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, jkv);
-            } else {
-                try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, ple.key_proj);
-                try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, ple.value_proj);
-            }
+            if (ple.joined_kv) |jkv| try st.addLinear(jkv);
+            try st.addLinear(ple.key_proj);
+            try st.addLinear(ple.value_proj);
         }
-        if (lw.moe.shared_gate_up) |sgu| {
-            try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, sgu);
-        } else {
-            try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, lw.moe.shared_gate);
-            try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, lw.moe.shared_up);
-        }
-        try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, lw.moe.shared_down);
-        try addMoe(&hint8_moe_shapes, &hint8_moe_len, &q4_moe_shapes, &q4_moe_len, &has_any_hint8, &lw.moe, cfg.num_experts_per_tok);
+        if (lw.moe.shared_gate_up) |sgu| try st.addLinear(sgu);
+        try st.addLinear(lw.moe.shared_gate);
+        try st.addLinear(lw.moe.shared_up);
+        try st.addLinear(lw.moe.shared_down);
+        try st.addMoe(&lw.moe, cfg.num_experts_per_tok);
     }
 
     if (weights.mtp) |mtp| {
-        if (checkHcBlock(mtp.hc_attn) or checkHcBlock(mtp.hc_mlp) or checkHcBlock(mtp.mixer)) has_hc_l2_u2v = true;
-        try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, mtp.fc_emb);
-        try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, mtp.fc_hid);
-        if (mtp.self_attn.joined_qkvi) |qkvi| {
-            try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, qkvi);
-        } else {
-            try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, mtp.self_attn.q_proj);
-            try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, mtp.self_attn.k_proj);
-            try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, mtp.self_attn.v_proj);
-            try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, mtp.self_attn.idx_qk);
-        }
-        try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, mtp.self_attn.o_proj);
-        if (mtp.idx_k) |ik| {
-            try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, ik);
-        }
-        try addQ8(&q8_shapes, &q8_len, mtp.self_attn.o_proj);
-        if (mtp.moe.shared_gate_up) |sgu| {
-            try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, sgu);
-        } else {
-            try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, mtp.moe.shared_gate);
-            try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, mtp.moe.shared_up);
-        }
-        try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, mtp.moe.shared_down);
-        try addMoe(&hint8_moe_shapes, &hint8_moe_len, &q4_moe_shapes, &q4_moe_len, &has_any_hint8, &mtp.moe, cfg.num_experts_per_tok);
+        try st.scanHcBlock(mtp.hc_attn);
+        try st.scanHcBlock(mtp.hc_mlp);
+        try st.scanHcBlock(mtp.mixer);
+        try st.addLinear(mtp.fc_emb);
+        try st.addLinear(mtp.fc_hid);
+        // Always scan BOTH `joined_qkvi` AND separate `q_proj`/`k_proj`/`v_proj`/`idx_qk`
+        // (plus `idx_k` and Group4) so MTP observe (`k_proj`/`v_proj`/`idx_qk`) never misses.
+        if (mtp.self_attn.joined_qkvi) |qkvi| try st.addLinear(qkvi);
+        try st.addLinear(mtp.self_attn.q_proj);
+        try st.addLinear(mtp.self_attn.k_proj);
+        try st.addLinear(mtp.self_attn.v_proj);
+        try st.addLinear(mtp.self_attn.idx_qk);
+        try st.addLinear(mtp.self_attn.o_proj);
+        if (mtp.idx_k) |ik| try st.addLinear(ik);
+        try st.addQ8(mtp.self_attn.o_proj);
+        try st.addG4(mtp.self_attn.q_proj, mtp.self_attn.k_proj, mtp.self_attn.v_proj, mtp.self_attn.idx_qk);
+        if (mtp.moe.shared_gate_up) |sgu| try st.addLinear(sgu);
+        try st.addLinear(mtp.moe.shared_gate);
+        try st.addLinear(mtp.moe.shared_up);
+        try st.addLinear(mtp.moe.shared_down);
+        try st.addMoe(&mtp.moe, cfg.num_experts_per_tok);
     }
 
     if (dflash2_opt) |dw| {
-        try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, dw.fc);
+        try st.addLinear(dw.fc);
         for (dw.layers) |dlw| {
-            try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, dlw.qkv_proj);
-            try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, dlw.kv_proj);
-            try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, dlw.o_proj);
-            try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, dlw.gate_up_proj);
-            try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, dlw.mlp_down);
-            if (dlw.attention_conv) |ac| {
-                try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, ac.kernel_projection);
-            }
-            if (dlw.mlp_conv) |mc| {
-                try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, mc.kernel_projection);
-            }
+            try st.addLinear(dlw.qkv_proj);
+            try st.addLinear(dlw.kv_proj);
+            try st.addLinear(dlw.o_proj);
+            try st.addLinear(dlw.gate_up_proj);
+            try st.addLinear(dlw.mlp_down);
+            if (dlw.attention_conv) |ac| try st.addLinear(ac.kernel_projection);
+            if (dlw.mlp_conv) |mc| try st.addLinear(mc.kernel_projection);
         }
-        if (dw.selector) |sel| {
-            try addLinear(&h8_shapes, &h8_len, &h8_rot_ks, &h8_rot_k_len, &quant_b256_ks, &quant_b256_k_len, &has_any_hint8, &q4_shapes, &q4_len, sel.hidden_projection);
-        }
+        if (dw.selector) |sel| try st.addLinear(sel.hidden_projection);
     }
 
     if (weights.lm_head == .q4_g64) {
-        try addQ4(&q4_shapes, &q4_len, weights.lm_head);
+        try st.addQ4(weights.lm_head);
     } else if (weights.lm_head == .hint8) {
-        has_any_hint8 = true;
-        const k_lm: u32 = @intCast(weights.lm_head.hint8.w_q.shape[1]);
-        if (!turbonax_quant.hint8_rot.Domain.acceptsK(k_lm)) {
-            try addU32(&h8_rot_ks, &h8_rot_k_len, k_lm);
-        }
-        try addU32(&quant_b256_ks, &quant_b256_k_len, k_lm);
+        // Also records `(n, k)` in `h8_shapes` when `n <= MAX_SERVED_NSG4_N` (small-vocab models);
+        // full-vocab served LM heads (`n = 248320 > MAX_SERVED_NSG4_N`) are warmed below via `isServedLmHeadPair`.
+        try st.addH8(weights.lm_head);
     }
-    if (has_any_hint8) {
+    if (st.has_any_hint8) {
         if (!turbonax_quant.hint8_rot.Domain.acceptsK(cfg.moe_intermediate_size)) {
-            try addU32(&h8_rot_ks, &h8_rot_k_len, cfg.moe_intermediate_size);
+            try st.addU32(&st.h8_rot_ks, cfg.moe_intermediate_size);
         }
-        try addU32(&quant_b256_ks, &quant_b256_k_len, cfg.moe_intermediate_size);
-        try addU32(&quant_b256_ks, &quant_b256_k_len, cfg.hidden_size);
+        try st.addU32(&st.quant_b256_ks, cfg.moe_intermediate_size);
+        try st.addU32(&st.quant_b256_ks, cfg.hidden_size);
     }
 
     const FcTask = union(enum) {
@@ -486,65 +409,61 @@ pub fn warmModelFixedFcPipelines(
         qsa_decode_parts: turbonax_qsa.DecodePartsFcKey,
     };
 
-    var tasks: [256]FcTask = undefined;
-    var n_tasks: usize = 0;
+    var tasks: std.ArrayListUnmanaged(FcTask) = .empty;
     const pushTask = struct {
-        fn add(arr: *[256]FcTask, len: *usize, t: FcTask) ExecutorError!void {
-            if (len.* >= arr.len) return error.InvalidShape;
-            arr[len.*] = t;
-            len.* += 1;
+        fn add(a: Allocator, list: *std.ArrayListUnmanaged(FcTask), t: FcTask) ExecutorError!void {
+            list.append(a, t) catch return error.OutOfMemory;
         }
     }.add;
 
     // Tier-1 Rank 1: NaxInt8GemvCore across all compiled decode/verify widths (M=1..12),
-    // including the served HINT8 LM head (bm=1 bf16 + bm=1..12 f32) so encodeGemvFc covers every
-    // served NaxInt8GemvCore call site fail-closed with zero runtime fallback.
-    for (h8_shapes[0..h8_len]) |s| {
+    // including the served HINT8 LM head (bm=1 bf16 + bm=1..12 f32).
+    for (st.h8_shapes.items) |s| {
         var bm: u32 = 1;
         while (bm <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM) : (bm += 1) {
-            try pushTask(&tasks, &n_tasks, .{ .gemv = .{ .bm = bm, .n = s.n, .k = s.k, .y_dtype = .bfloat16 } });
+            try pushTask(alloc, &tasks, .{ .gemv = .{ .bm = bm, .n = s.n, .k = s.k, .y_dtype = .bfloat16 } });
         }
     }
     if (weights.lm_head == .hint8) {
         const n_lm: u32 = @intCast(weights.lm_head.hint8.w_q.shape[0]);
         const k_lm: u32 = @intCast(weights.lm_head.hint8.w_q.shape[1]);
         if (turbonax_nax_int8.dispatch.isServedLmHeadPair(1, n_lm, k_lm, .bfloat16)) {
-            try pushTask(&tasks, &n_tasks, .{ .gemv = .{ .bm = 1, .n = n_lm, .k = k_lm, .y_dtype = .bfloat16 } });
+            try pushTask(alloc, &tasks, .{ .gemv = .{ .bm = 1, .n = n_lm, .k = k_lm, .y_dtype = .bfloat16 } });
         }
         var bm: u32 = 1;
         while (bm <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM) : (bm += 1) {
             if (turbonax_nax_int8.dispatch.isServedLmHeadPair(bm, n_lm, k_lm, .float32)) {
-                try pushTask(&tasks, &n_tasks, .{ .gemv = .{ .bm = bm, .n = n_lm, .k = k_lm, .y_dtype = .float32 } });
+                try pushTask(alloc, &tasks, .{ .gemv = .{ .bm = bm, .n = n_lm, .k = k_lm, .y_dtype = .float32 } });
             }
         }
     }
 
     // Tier-1 Rank 2: Hint8MoeDecode S1 & S2 (2 pipelines per unique shape, covering all M=1..16).
-    for (hint8_moe_shapes[0..hint8_moe_len]) |m| {
-        try pushTask(&tasks, &n_tasks, .{ .hint8_moe_s1 = .{ .e = m.e, .n = m.n, .k = m.k, .topk = m.topk } });
-        try pushTask(&tasks, &n_tasks, .{ .hint8_moe_s2 = .{ .e = m.e, .h = m.h, .i = m.i, .topk = m.topk } });
+    for (st.hint8_moe_shapes.items) |m| {
+        try pushTask(alloc, &tasks, .{ .hint8_moe_s1 = .{ .e = m.e, .n = m.n, .k = m.k, .topk = m.topk } });
+        try pushTask(alloc, &tasks, .{ .hint8_moe_s2 = .{ .e = m.e, .h = m.h, .i = m.i, .topk = m.topk } });
     }
 
     // Tier-2 Rank 5: Q4G64MoeDecode S1 & S2 (2 pipelines per unique shape).
-    for (q4_moe_shapes[0..q4_moe_len]) |m| {
-        try pushTask(&tasks, &n_tasks, .{ .q4_moe_s1 = m });
-        try pushTask(&tasks, &n_tasks, .{ .q4_moe_s2 = m });
+    for (st.q4_moe_shapes.items) |m| {
+        try pushTask(alloc, &tasks, .{ .q4_moe_s1 = m });
+        try pushTask(alloc, &tasks, .{ .q4_moe_s2 = m });
     }
 
     // Tier-1 Rank 3a: RowExactAffineQmvCore single Q8-G64 (all 3 width kernels: r1_rps1, r2_rps2, r4_rps2).
-    for (q8_shapes[0..q8_len]) |s| {
+    for (st.q8_shapes.items) |s| {
         for ([_]u32{ 1, 2, 4 }) |m_rep| {
-            try pushTask(&tasks, &n_tasks, .{ .q8_single = .{ .m_rep = m_rep, .n = s.n, .k = s.k } });
+            try pushTask(alloc, &tasks, .{ .q8_single = .{ .m_rep = m_rep, .n = s.n, .k = s.k } });
         }
     }
     // Tier-1 Rank 3b: RowExactAffineQmvCore Group4 Q8-G64 M=1 pipeline ONLY (r2/r4 stay runtime).
-    for (g4_shapes[0..g4_len]) |g| {
-        try pushTask(&tasks, &n_tasks, .{ .q8_group4_m1 = g });
+    for (st.g4_shapes.items) |g| {
+        try pushTask(alloc, &tasks, .{ .q8_group4_m1 = g });
     }
 
     // Tier-2: Q4G64RowInvariantGemvCore (shared expert / MTP / DFlash2 Q4 projections).
-    for (q4_shapes[0..q4_len]) |s| {
-        try pushTask(&tasks, &n_tasks, .{ .q4_row_inv = s });
+    for (st.q4_shapes.items) |s| {
+        try pushTask(alloc, &tasks, .{ .q4_row_inv = s });
     }
 
     // Tier-2: Q2Top32RerankBlkCore LSE only (both GEMV M<=3 and NAX M>=4 num_tgs; nolse_k16 stays runtime).
@@ -552,38 +471,38 @@ pub fn warmModelFixedFcPipelines(
         const nt_gemv = turbonax_nax_int8.q2_lm_head.numTgsForGemv(q2.vocab);
         const nt_nax = turbonax_nax_int8.q2_lm_head.numTgsForNaxSmallM(q2.vocab);
         if (forward_dataflow.q2RerankK32Enabled()) {
-            try pushTask(&tasks, &n_tasks, .{ .q2_rerank_lse = .{ .vocab = q2.vocab, .num_tgs = nt_gemv, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = 1 } });
+            try pushTask(alloc, &tasks, .{ .q2_rerank_lse = .{ .vocab = q2.vocab, .num_tgs = nt_gemv, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = 1 } });
             if (nt_nax != nt_gemv) {
-                try pushTask(&tasks, &n_tasks, .{ .q2_rerank_lse = .{ .vocab = q2.vocab, .num_tgs = nt_nax, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = 1 } });
+                try pushTask(alloc, &tasks, .{ .q2_rerank_lse = .{ .vocab = q2.vocab, .num_tgs = nt_nax, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = 1 } });
             }
         }
         if (dflash2_opt) |dw| {
             if (dw.selector != null) {
                 const k_sel: u32 = @min(@max(dw.config.selector_top_k, 1), 16);
                 if (k_sel != 1 or !forward_dataflow.q2RerankK32Enabled()) {
-                    try pushTask(&tasks, &n_tasks, .{ .q2_rerank_lse = .{ .vocab = q2.vocab, .num_tgs = nt_gemv, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = k_sel } });
+                    try pushTask(alloc, &tasks, .{ .q2_rerank_lse = .{ .vocab = q2.vocab, .num_tgs = nt_gemv, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = k_sel } });
                     if (nt_nax != nt_gemv) {
-                        try pushTask(&tasks, &n_tasks, .{ .q2_rerank_lse = .{ .vocab = q2.vocab, .num_tgs = nt_nax, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = k_sel } });
+                        try pushTask(alloc, &tasks, .{ .q2_rerank_lse = .{ .vocab = q2.vocab, .num_tgs = nt_nax, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = k_sel } });
                     }
                 }
             }
         }
         if (!turbonax_quant.hint8_rot.Domain.acceptsK(q2.k_dim)) {
-            try pushTask(&tasks, &n_tasks, .{ .hint8_rot_generic = .{ .k = q2.k_dim, .out_dtype = .float16 } });
+            try pushTask(alloc, &tasks, .{ .hint8_rot_generic = .{ .k = q2.k_dim, .out_dtype = .float16 } });
         }
     }
 
     // Tier-2: Hint8RotGenericCore (non-2048/1024 K) & QuantB256GenericCore.
-    for (h8_rot_ks[0..h8_rot_k_len]) |k| {
-        try pushTask(&tasks, &n_tasks, .{ .hint8_rot_generic = .{ .k = k, .out_dtype = .bfloat16 } });
+    for (st.h8_rot_ks.items) |k| {
+        try pushTask(alloc, &tasks, .{ .hint8_rot_generic = .{ .k = k, .out_dtype = .bfloat16 } });
     }
-    for (quant_b256_ks[0..quant_b256_k_len]) |k| {
-        try pushTask(&tasks, &n_tasks, .{ .quant_b256_generic = k });
+    for (st.quant_b256_ks.items) |k| {
+        try pushTask(alloc, &tasks, .{ .quant_b256_generic = k });
     }
 
     // Tier-1 Rank 6: GdnDecode1DispCore tl=1 (joined qkvz=12288, separate a/b=32, z_off=8192).
-    if (has_gdn_d1d_joined and !cfg.gdn_state_f32) {
-        try pushTask(&tasks, &n_tasks, .{ .gdn_d1d_tl1 = .{
+    if (st.has_gdn_d1d_joined and !cfg.gdn_state_f32) {
+        try pushTask(alloc, &tasks, .{ .gdn_d1d_tl1 = .{
             .qs_stride = turbonax_gdn.graphs.SUPPORTED_QKV_STRIDE,
             .ab_stride = turbonax_gdn.decode_1disp.SUPPORTED_HV,
             .a_off = 0,
@@ -595,34 +514,34 @@ pub fn warmModelFixedFcPipelines(
     }
 
     // Tier-2: GdnNormGateRotCore (z_off=0, z_stride=4096) & GdnBf16NormGateCore.
-    if (has_gdn_norm_gate_rot) {
-        try pushTask(&tasks, &n_tasks, .{ .gdn_norm_gate_rot = .{
+    if (st.has_gdn_norm_gate_rot) {
+        try pushTask(alloc, &tasks, .{ .gdn_norm_gate_rot = .{
             .hv = turbonax_gdn.norm_gate_rot.SUPPORTED_HV,
             .z_off = 0,
             .z_stride = turbonax_gdn.norm_gate_rot.SUPPORTED_ROW_DIM,
             .eps_bits = @bitCast(cfg.rms_norm_eps),
         } });
     }
-    for (gdn_bf16_shapes[0..gdn_bf16_len]) |g| {
-        try pushTask(&tasks, &n_tasks, .{ .gdn_bf16_norm_gate = g });
+    for (st.gdn_bf16_shapes.items) |g| {
+        try pushTask(alloc, &tasks, .{ .gdn_bf16_norm_gate = g });
     }
 
     // Tier-2: HcL2U2vCore (`bm=1..8`, `with_inj={false, true}`, `n_parts=4`, `inj_dim2=4`).
-    if (has_hc_l2_u2v and cfg.hc_count == 4 and cfg.hidden_size == 2048 and
+    if (st.has_hc_l2_u2v and cfg.hc_count == 4 and cfg.hidden_size == 2048 and
         @as(u32, @bitCast(cfg.rms_norm_eps)) == turbonax_hc.graphs.SUPPORTED_EPS_BITS)
     {
         var bm: u32 = 1;
         while (bm <= turbonax_hc.graphs.SUPPORTED_L2_MAX_BM) : (bm += 1) {
-            try pushTask(&tasks, &n_tasks, .{ .hc_l2_u2v = .{ .bm = bm, .with_inj = false } });
-            try pushTask(&tasks, &n_tasks, .{ .hc_l2_u2v = .{ .bm = bm, .with_inj = true } });
+            try pushTask(alloc, &tasks, .{ .hc_l2_u2v = .{ .bm = bm, .with_inj = false } });
+            try pushTask(alloc, &tasks, .{ .hc_l2_u2v = .{ .bm = bm, .with_inj = true } });
         }
     }
 
-    // Tier-2: QsaDecodePartsCore (ratio=4, kb=512, bl_s2=1, q_s1=256, q_s3=1, k/v_s2=256, k/v_s3=1).
-    if (has_full_attn and cfg.num_attention_heads == 16 and cfg.num_key_value_heads == 2 and
+    // Tier-2: QsaDecodePartsCore (ratio=4, kb=512 matching `forward_dataflow.zig`, contiguous strides).
+    if (st.has_full_attn and cfg.num_attention_heads == 16 and cfg.num_key_value_heads == 2 and
         cfg.head_dim == 256 and @max(cfg.qsa.compress_ratio, 1) == 4)
     {
-        try pushTask(&tasks, &n_tasks, .{ .qsa_decode_parts = .{
+        try pushTask(alloc, &tasks, .{ .qsa_decode_parts = .{
             .ratio = 4,
             .kb = 512,
             .bl_s2 = 1,
@@ -658,8 +577,8 @@ pub fn warmModelFixedFcPipelines(
         }
     }.exec;
 
-    const work_slice = tasks[0..n_tasks];
-    const n_workers: usize = @min(n_tasks, 8);
+    const work_slice = tasks.items;
+    const n_workers: usize = @min(work_slice.len, 8);
     if (n_workers <= 1) {
         for (work_slice) |t| try runTask(dev, pcache, t);
     } else {

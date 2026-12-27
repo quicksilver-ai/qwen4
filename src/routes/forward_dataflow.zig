@@ -26,6 +26,7 @@ const config = @import("../config.zig");
 const route = @import("../route.zig");
 const model_weights = @import("../shared/model_weights.zig");
 const linear_dispatch = @import("../shared/linear_dispatch.zig");
+const fc_dispatch = @import("../shared/fc_dispatch.zig");
 const quickweights = @import("../shared/quickweights.zig");
 const ple_hash = @import("../shared/ple_hash.zig");
 const ple_storage = @import("../shared/ple_storage.zig");
@@ -908,11 +909,7 @@ pub fn encodeOq4eGdnDecodeBlock(
             .y2 = sc.b,
             .y3 = sc.a,
         };
-        if (sc.require_fc) {
-            _ = try turbonax_nax_bf16.row_exact_qmv.encodeGroup4Q8G64Fc(dev, pcache, enc, g4_spec);
-        } else {
-            _ = try turbonax_nax_bf16.row_exact_qmv.encodeGroup4Q8G64(dev, pcache, enc, g4_spec);
-        }
+        _ = try fc_dispatch.encodeGroup4Q8G64(dev, pcache, enc, g4_spec, sc.require_fc);
     }
     enc.memoryBarrierBuffers();
 
@@ -941,11 +938,7 @@ pub fn encodeOq4eGdnDecodeBlock(
         .biases = g.out_proj.affine.biases,
         .y_out = br_out,
     };
-    if (sc.require_fc) {
-        _ = try turbonax_nax_bf16.row_exact_qmv.encodeQ8G64Fc(dev, pcache, enc, q8_spec);
-    } else {
-        _ = try turbonax_nax_bf16.row_exact_qmv.encodeQ8G64(dev, pcache, enc, q8_spec);
-    }
+    _ = try fc_dispatch.encodeQ8G64(dev, pcache, enc, q8_spec, sc.require_fc);
     try qs.ops.copyStrided(
         dev,
         pcache,
@@ -1004,11 +997,7 @@ pub fn encodeOq4eFullAttnPrep(
         .y2 = sc.v_raw,
         .y3 = sc.idx_qk_raw,
     };
-    if (sc.require_fc) {
-        _ = try turbonax_nax_bf16.row_exact_qmv.encodeGroup4Q8G64Fc(dev, pcache, enc, g4_spec);
-    } else {
-        _ = try turbonax_nax_bf16.row_exact_qmv.encodeGroup4Q8G64(dev, pcache, enc, g4_spec);
-    }
+    _ = try fc_dispatch.encodeGroup4Q8G64(dev, pcache, enc, g4_spec, sc.require_fc);
     enc.memoryBarrierBuffers();
 
     _ = try turbonax_qsa.encodeOq4ePrepQk(dev, pcache, enc, .{
@@ -1064,11 +1053,7 @@ pub fn encodeOq4eFullAttnDenseSdpaAndOProj(
         .biases = f.o_proj.affine.biases,
         .y_out = br_out,
     };
-    if (sc.require_fc) {
-        _ = try turbonax_nax_bf16.row_exact_qmv.encodeQ8G64Fc(dev, pcache, enc, q8_spec);
-    } else {
-        _ = try turbonax_nax_bf16.row_exact_qmv.encodeQ8G64(dev, pcache, enc, q8_spec);
-    }
+    _ = try fc_dispatch.encodeQ8G64(dev, pcache, enc, q8_spec, sc.require_fc);
 }
 
 /// Fused oQ4e Q6-G64 LM head (`1..16` rows) directly emitting BF16-rounded FP32 logits.
@@ -1268,11 +1253,7 @@ pub fn encodeHcReadFused(
                 .mixed = mixed_sl,
                 .inj = inj_sl,
             };
-            if (sc.require_fc) {
-                _ = try turbonax_hc.encodeHcL2U2vFc(dev, cache, enc, l2_spec);
-            } else {
-                _ = try turbonax_hc.encodeHcL2U2v(dev, cache, enc, l2_spec);
-            }
+            _ = try fc_dispatch.encodeHcL2U2v(dev, cache, enc, l2_spec, sc.require_fc);
             enc.memoryBarrierBuffers();
             row_off += bm_u32;
         }
@@ -3982,11 +3963,7 @@ fn encodeGemvChunked(
             .w_s = w_s,
             .y_out = y_slice,
         };
-        if (require_fc) {
-            _ = try turbonax_nax_int8.encodeGemvFc(dev, pcache, enc, gemv_spec);
-        } else {
-            _ = try turbonax_nax_int8.encodeGemv(dev, pcache, enc, gemv_spec);
-        }
+        _ = try fc_dispatch.encodeGemv(dev, pcache, enc, gemv_spec, require_fc);
         row += bm;
     }
 }
@@ -4052,11 +4029,7 @@ pub fn encodeHint8SmallMMoe(
         .inds = try viewAs(sc.r_inds, &.{ta}, .uint32),
         .y_out = sc.moe_y1,
     };
-    if (sc.require_fc) {
-        _ = try qwen4_model.dispatch.encodeHint8MoeDecodeS1Fc(dev, pcache, enc, s1_spec);
-    } else {
-        _ = try qwen4_model.dispatch.encodeHint8MoeDecodeS1(dev, pcache, enc, s1_spec);
-    }
+    _ = try fc_dispatch.encodeHint8MoeDecodeS1(dev, pcache, enc, s1_spec, sc.require_fc);
     if (use_sh_gemv) {
         _ = try turbonax_nax_int8.swiglu_rot.encodeSwigluRot(dev, pcache, enc, .{
             .y1 = sc.sh_gu.?,
@@ -4090,11 +4063,7 @@ pub fn encodeHint8SmallMMoe(
         .sg_logit = try viewAs(sc.r_sg, &.{m}, .bfloat16),
         .y_out = br_out,
     };
-    if (sc.require_fc) {
-        _ = try qwen4_model.dispatch.encodeHint8MoeDecodeS2WsumSharedFc(dev, pcache, enc, s2_spec);
-    } else {
-        _ = try qwen4_model.dispatch.encodeHint8MoeDecodeS2WsumShared(dev, pcache, enc, s2_spec);
-    }
+    _ = try fc_dispatch.encodeHint8MoeDecodeS2WsumShared(dev, pcache, enc, s2_spec, sc.require_fc);
     telemetry.record(.moe_stage2);
 }
 
@@ -4256,11 +4225,7 @@ fn encodeMoeM1Impl(
             .inds = ms.r_inds,
             .act_out = ms.dec_act,
         };
-        if (require_fc) {
-            _ = try qwen4_model.dispatch.encodeQ4G64MoeDecodeS1SwigluFc(dev, pcache, enc, q4_s1_spec);
-        } else {
-            _ = try qwen4_model.dispatch.encodeQ4G64MoeDecodeS1Swiglu(dev, pcache, enc, q4_s1_spec);
-        }
+        _ = try fc_dispatch.encodeQ4G64MoeDecodeS1Swiglu(dev, pcache, enc, q4_s1_spec, require_fc);
         enc.memoryBarrierBuffers();
 
         // Wave 3: shared down projection (`q4_row_inv` when Q4-G64)
@@ -4280,11 +4245,7 @@ fn encodeMoeM1Impl(
             .sg_logit = ms.r_sg,
             .y_out = br_out,
         };
-        if (require_fc) {
-            _ = try qwen4_model.dispatch.encodeQ4G64MoeDecodeS2SumSharedFc(dev, pcache, enc, q4_s2_spec);
-        } else {
-            _ = try qwen4_model.dispatch.encodeQ4G64MoeDecodeS2SumShared(dev, pcache, enc, q4_s2_spec);
-        }
+        _ = try fc_dispatch.encodeQ4G64MoeDecodeS2SumShared(dev, pcache, enc, q4_s2_spec, require_fc);
         return;
     } else if (use_hint8_dec) {
         qwen4_model.kernel_hook.emit(.{ .kernel = "qwen4_hint8_moe_decode_s1+s2", .stage = "moe_m1", .m_rows = 1, .detail = "hint8_fast" });
@@ -4350,11 +4311,7 @@ fn encodeMoeM1Impl(
                 .x = mixed,
                 .x_rot = x_rot,
             };
-            if (weights.fc_pipelines_prewarmed) {
-                _ = try turbonax_quant.encodeHint8RotFc(dev, pcache, enc, rot_spec);
-            } else {
-                _ = try turbonax_quant.encodeHint8Rot(dev, pcache, enc, rot_spec);
-            }
+            _ = try fc_dispatch.encodeHint8Rot(dev, pcache, enc, rot_spec, weights.fc_pipelines_prewarmed);
             enc.memoryBarrierBuffers();
             moe_cache.x_rot_bf16 = x_rot;
         }
@@ -4368,11 +4325,7 @@ fn encodeMoeM1Impl(
                 .w_s = sgu.w_s,
                 .y_out = ms.sh_gu.?,
             };
-            if (require_fc) {
-                _ = try turbonax_nax_int8.encodeGemvFc(dev, pcache, enc, sgu_spec);
-            } else {
-                _ = try turbonax_nax_int8.encodeGemv(dev, pcache, enc, sgu_spec);
-            }
+            _ = try fc_dispatch.encodeGemv(dev, pcache, enc, sgu_spec, require_fc);
         } else if (moe.shared_gate_up) |sgu| {
             const sh_gu = ms.sh_gu.?;
             try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, sgu, sh_gu, &moe_cache, lin_sc_h);
@@ -4394,11 +4347,7 @@ fn encodeMoeM1Impl(
             .inds = ms.r_inds,
             .y_out = ms.dec_y1,
         };
-        if (require_fc) {
-            _ = try qwen4_model.dispatch.encodeHint8MoeDecodeS1Fc(dev, pcache, enc, h8_s1_spec);
-        } else {
-            _ = try qwen4_model.dispatch.encodeHint8MoeDecodeS1(dev, pcache, enc, h8_s1_spec);
-        }
+        _ = try fc_dispatch.encodeHint8MoeDecodeS1(dev, pcache, enc, h8_s1_spec, require_fc);
         if (use_fused_sh_swiglu_rot) {
             _ = try turbonax_nax_int8.swiglu_rot.encodeSwigluRot(dev, pcache, enc, .{
                 .y1 = ms.sh_gu.?,
@@ -4418,11 +4367,7 @@ fn encodeMoeM1Impl(
                 .w_s = sdn.w_s,
                 .y_out = ms.sh_down,
             };
-            if (require_fc) {
-                _ = try turbonax_nax_int8.encodeGemvFc(dev, pcache, enc, sdn_spec);
-            } else {
-                _ = try turbonax_nax_int8.encodeGemv(dev, pcache, enc, sdn_spec);
-            }
+            _ = try fc_dispatch.encodeGemv(dev, pcache, enc, sdn_spec, require_fc);
         } else {
             var sh_cache: linear_dispatch.ActCache = .{};
             try linear_dispatch.encodeLinear(dev, pcache, enc, ms.sh_act, moe.shared_down, ms.sh_down, &sh_cache, ms.lin_sc_sh);
@@ -4443,11 +4388,7 @@ fn encodeMoeM1Impl(
                 .x = ms.dec_sw.?,
                 .x_rot = ms.dec_act,
             };
-            if (require_fc) {
-                _ = try turbonax_quant.encodeHint8RotFc(dev, pcache, enc, sw_rot_spec);
-            } else {
-                _ = try turbonax_quant.encodeHint8Rot(dev, pcache, enc, sw_rot_spec);
-            }
+            _ = try fc_dispatch.encodeHint8Rot(dev, pcache, enc, sw_rot_spec, require_fc);
         }
         enc.memoryBarrierBuffers();
 
@@ -4462,11 +4403,7 @@ fn encodeMoeM1Impl(
             .sg_logit = ms.r_sg,
             .y_out = br_out,
         };
-        if (require_fc) {
-            _ = try qwen4_model.dispatch.encodeHint8MoeDecodeS2WsumSharedFc(dev, pcache, enc, h8_s2_spec);
-        } else {
-            _ = try qwen4_model.dispatch.encodeHint8MoeDecodeS2WsumShared(dev, pcache, enc, h8_s2_spec);
-        }
+        _ = try fc_dispatch.encodeHint8MoeDecodeS2WsumShared(dev, pcache, enc, h8_s2_spec, require_fc);
         return;
     }
 
@@ -4525,11 +4462,7 @@ fn encodeMoeM1Impl(
             const xq = lin_sc_h.quant_i8.?;
             const xs = lin_sc_h.quant_s.?;
             const q_m1_spec: turbonax_quant.quant_b256.QuantB256Spec = .{ .x = mixed, .q = xq, .s = xs, .variant = .auto, .floor_s = 1e-20 };
-            if (weights.fc_pipelines_prewarmed) {
-                _ = try turbonax_quant.encodeQuantB256Fc(dev, pcache, enc, q_m1_spec);
-            } else {
-                _ = try turbonax_quant.encodeQuantB256(dev, pcache, enc, q_m1_spec);
-            }
+            _ = try fc_dispatch.encodeQuantB256(dev, pcache, enc, q_m1_spec, weights.fc_pipelines_prewarmed);
             enc.memoryBarrierBuffers();
             const w1_spec: turbonax_nax_int8.generic_dispatch.WeightSpec = switch (moe.experts) {
                 .hint8 => |e| .{ .i8_b256f = .{ .w_q = try flatten3dTo2d(e.gu_w), .w_s = try flattenScales3dTo2d(e.gu_s) } },
@@ -4549,11 +4482,7 @@ fn encodeMoeM1Impl(
             try qs.ops.elemwiseBf16(dev, pcache, enc, ms.moe_g, ms.moe_u, ms.moe_mid, .silu_mul);
             enc.memoryBarrierBuffers();
             const q_m1_mid: turbonax_quant.quant_b256.QuantB256Spec = .{ .x = ms.moe_mid, .q = ms.mid_q.?, .s = ms.mid_s.?, .variant = .auto, .floor_s = 1e-20 };
-            if (weights.fc_pipelines_prewarmed) {
-                _ = try turbonax_quant.encodeQuantB256Fc(dev, pcache, enc, q_m1_mid);
-            } else {
-                _ = try turbonax_quant.encodeQuantB256(dev, pcache, enc, q_m1_mid);
-            }
+            _ = try fc_dispatch.encodeQuantB256(dev, pcache, enc, q_m1_mid, weights.fc_pipelines_prewarmed);
             try qs.ops.fillU32(dev, pcache, enc, try viewAs(ms.y2_acc, &.{h}, .uint32), 0);
             try qs.ops.fillU32(dev, pcache, enc, try viewAs(ms.y2_hi, &.{h}, .uint32), 0);
             try qs.ops.fillU32(dev, pcache, enc, ms.y2_ovf, 0);
@@ -4719,11 +4648,7 @@ pub fn encodeQ2LmHeadGreedyArgmaxWithK(
         .x = x_bf16,
         .x_rot = x_rot_f16,
     };
-    if (sc.require_fc) {
-        _ = try turbonax_quant.encodeHint8RotFc(dev, pcache, enc, q2_rot_spec);
-    } else {
-        _ = try turbonax_quant.encodeHint8Rot(dev, pcache, enc, q2_rot_spec);
-    }
+    _ = try fc_dispatch.encodeHint8Rot(dev, pcache, enc, q2_rot_spec, sc.require_fc);
     enc.memoryBarrierBuffers();
 
     const use_gemv = m_u32 <= 3 and k_u32 <= 2048;
@@ -4770,7 +4695,7 @@ pub fn encodeQ2LmHeadGreedyArgmaxWithK(
         .need_lse = need_lse,
     };
     if (need_lse and sc.require_fc) {
-        try q2m.encodeQ2RerankBlkLseFc(
+        try fc_dispatch.encodeQ2RerankBlkLse(
             dev,
             pcache,
             enc,
@@ -4784,6 +4709,7 @@ pub fn encodeQ2LmHeadGreedyArgmaxWithK(
             out_sum_opt.?,
             dst_top_ids,
             top_lps_opt.?,
+            true,
         );
     } else {
         const rerank_bundle = if (need_lse) q2m.q2_rerank_blk_lse_bundle else q2m.q2_rerank_blk_nolse_k16_bundle;
@@ -4897,11 +4823,7 @@ pub fn encodeQ2LmHeadTopK(
         .x = x_bf16,
         .x_rot = x_rot_f16,
     };
-    if (sc.require_fc) {
-        _ = try turbonax_quant.encodeHint8RotFc(dev, pcache, enc, q2_tk_rot_spec);
-    } else {
-        _ = try turbonax_quant.encodeHint8Rot(dev, pcache, enc, q2_tk_rot_spec);
-    }
+    _ = try fc_dispatch.encodeHint8Rot(dev, pcache, enc, q2_tk_rot_spec, sc.require_fc);
     enc.memoryBarrierBuffers();
 
     const use_gemv = m_u32 <= 3 and k_u32 <= 2048;
@@ -4943,39 +4865,22 @@ pub fn encodeQ2LmHeadTopK(
         .topk = top_k,
         .need_lse = true,
     };
-    if (sc.require_fc) {
-        try q2m.encodeQ2RerankBlkLseFc(
-            dev,
-            pcache,
-            enc,
-            rerank_tk_spec,
-            x_rot_f16,
-            lm_head_h8.w_q,
-            lm_head_h8.w_s,
-            out_v,
-            out_i,
-            out_max,
-            out_sum,
-            dst_top_ids,
-            dst_top_lps,
-        );
-    } else {
-        const rerank_pso = try pcache.getOrCompileBundle(dev, q2m.q2_rerank_blk_lse_bundle);
-        try q2m.encodeQ2RerankBlkWithPso(
-            enc,
-            rerank_pso,
-            rerank_tk_spec,
-            x_rot_f16,
-            lm_head_h8.w_q,
-            lm_head_h8.w_s,
-            out_v,
-            out_i,
-            out_max,
-            out_sum,
-            dst_top_ids,
-            dst_top_lps,
-        );
-    }
+    try fc_dispatch.encodeQ2RerankBlkLse(
+        dev,
+        pcache,
+        enc,
+        rerank_tk_spec,
+        x_rot_f16,
+        lm_head_h8.w_q,
+        lm_head_h8.w_s,
+        out_v,
+        out_i,
+        out_max,
+        out_sum,
+        dst_top_ids,
+        dst_top_lps,
+        sc.require_fc,
+    );
 
     if (nonfinite_flag) |nf| {
         const ov_mask_opt: ?qs.Tensor = if (q2.has_suppress_mask)
@@ -6374,6 +6279,7 @@ pub fn encodeForwardStepIntoEncoder(
                 const vc_z = try viewAs(vc.oq4e_gdn_z[gdn_idx], &.{ m, 4096 }, .bfloat16);
                 const vc_b = try viewAs(vc.oq4e_gdn_b[gdn_idx], &.{ m, 32 }, .bfloat16);
                 const vc_a = try viewAs(vc.oq4e_gdn_a[gdn_idx], &.{ m, 32 }, .bfloat16);
+                // oQ4e linear verify has `m_u32 >= 2`; Group4 FC is M=1 only (`qwen4#73`: M>=2 stays runtime).
                 _ = try turbonax_nax_bf16.row_exact_qmv.encodeGroup4Q8G64(dev, pcache, enc, .{
                     .x_in = mixed,
                     .m0 = .{ .w_q = g.in_proj_qkv.affine.w_q, .scales = g.in_proj_qkv.affine.scales, .biases = g.in_proj_qkv.affine.biases },
@@ -6415,11 +6321,7 @@ pub fn encodeForwardStepIntoEncoder(
                     .biases = g.out_proj.affine.biases,
                     .y_out = br_out,
                 };
-                if (require_fc) {
-                    _ = try turbonax_nax_bf16.row_exact_qmv.encodeQ8G64Fc(dev, pcache, enc, gdn_q8_spec);
-                } else {
-                    _ = try turbonax_nax_bf16.row_exact_qmv.encodeQ8G64(dev, pcache, enc, gdn_q8_spec);
-                }
+                _ = try fc_dispatch.encodeQ8G64(dev, pcache, enc, gdn_q8_spec, require_fc);
                 enc.memoryBarrierBuffers();
             } else if (use_gdn_verify_1disp) {
                 // Strictly READ-ONLY speculative verify GDN (`encodeVerify1Disp` linear TL=2..8 or
@@ -6491,11 +6393,7 @@ pub fn encodeForwardStepIntoEncoder(
                     .w_s = g.out_proj.hint8.w_s,
                     .y_out = br_out,
                 };
-                if (require_fc) {
-                    _ = try turbonax_nax_int8.encodeGemvFc(dev, pcache, enc, out_spec);
-                } else {
-                    _ = try turbonax_nax_int8.encodeGemv(dev, pcache, enc, out_spec);
-                }
+                _ = try fc_dispatch.encodeGemv(dev, pcache, enc, out_spec, require_fc);
                 enc.memoryBarrierBuffers();
             } else if (!is_readonly_verify and has_tnx_gdn and g.in_proj_qkvz != null and g.in_proj_ab != null and
                 weights.gdn_q_scale_bf16 != null and weights.gdn_k_scale_bf16 != null)
@@ -6624,11 +6522,7 @@ pub fn encodeForwardStepIntoEncoder(
                         .y_out = gdn_gated_3d,
                         .eps = cfg.rms_norm_eps,
                     };
-                    if (require_fc) {
-                        _ = try turbonax_gdn.encodeBf16GdnNormGateFc(dev, pcache, enc, ng_bf16_spec);
-                    } else {
-                        _ = try turbonax_gdn.encodeBf16GdnNormGate(dev, pcache, enc, ng_bf16_spec);
-                    }
+                    _ = try fc_dispatch.encodeGdnBf16NormGate(dev, pcache, enc, ng_bf16_spec, require_fc);
                     if (active_route == .oq4e) telemetry.record(.sigtab_gate);
                     enc.memoryBarrierBuffers();
                     var out_cache: linear_dispatch.ActCache = .{};
@@ -6677,11 +6571,7 @@ pub fn encodeForwardStepIntoEncoder(
                     .z_off = 8192,
                     .eps = cfg.rms_norm_eps,
                 };
-                if (require_fc) {
-                    _ = try turbonax_gdn.encodeDecode1DispStridedFc(dev, pcache, enc, d1d_spec);
-                } else {
-                    _ = try turbonax_gdn.encodeDecode1DispStrided(dev, pcache, enc, d1d_spec);
-                }
+                _ = try fc_dispatch.encodeGdnDecode1DispStrided(dev, pcache, enc, d1d_spec, require_fc);
                 telemetry.record(.gdn_step);
                 enc.memoryBarrierBuffers();
 
@@ -6699,11 +6589,7 @@ pub fn encodeForwardStepIntoEncoder(
                     .w_s = g.out_proj.hint8.w_s,
                     .y_out = br_out,
                 };
-                if (require_fc) {
-                    _ = try turbonax_nax_int8.encodeGemvFc(dev, pcache, enc, d1d_out_spec);
-                } else {
-                    _ = try turbonax_nax_int8.encodeGemv(dev, pcache, enc, d1d_out_spec);
-                }
+                _ = try fc_dispatch.encodeGemv(dev, pcache, enc, d1d_out_spec, require_fc);
                 enc.memoryBarrierBuffers();
             } else {
                 const use_gdn_small_pre = active_route == .hint8 and
@@ -6943,11 +6829,7 @@ pub fn encodeForwardStepIntoEncoder(
                             .z_off = 0,
                             .eps = cfg.rms_norm_eps,
                         };
-                        if (require_fc) {
-                            _ = try turbonax_gdn.encodeNormGateRotFc(dev, pcache, enc, ngr_spec);
-                        } else {
-                            _ = try turbonax_gdn.encodeNormGateRot(dev, pcache, enc, ngr_spec);
-                        }
+                        _ = try fc_dispatch.encodeGdnNormGateRot(dev, pcache, enc, ngr_spec, require_fc);
                     } else {
                         _ = try turbonax_gdn.encodeNormGateRotGeneric(dev, pcache, enc, .{
                             .y_in = gdn_y_3d,
@@ -6965,11 +6847,7 @@ pub fn encodeForwardStepIntoEncoder(
                         .w_s = g.out_proj.hint8.w_s,
                         .y_out = br_out,
                     };
-                    if (require_fc) {
-                        _ = try turbonax_nax_int8.encodeGemvFc(dev, pcache, enc, gdn_out_spec);
-                    } else {
-                        _ = try turbonax_nax_int8.encodeGemv(dev, pcache, enc, gdn_out_spec);
-                    }
+                    _ = try fc_dispatch.encodeGemv(dev, pcache, enc, gdn_out_spec, require_fc);
                 } else if (g.out_proj == .hint8 and gdn_dk == 128) {
                     const yq = lin_sc_gdn.quant_i8.?;
                     const ys = lin_sc_gdn.quant_s.?;
@@ -6998,11 +6876,7 @@ pub fn encodeForwardStepIntoEncoder(
                         .y_out = gdn_gated_3d,
                         .eps = cfg.rms_norm_eps,
                     };
-                    if (require_fc) {
-                        _ = try turbonax_gdn.encodeBf16GdnNormGateFc(dev, pcache, enc, ng_bf16_fb);
-                    } else {
-                        _ = try turbonax_gdn.encodeBf16GdnNormGate(dev, pcache, enc, ng_bf16_fb);
-                    }
+                    _ = try fc_dispatch.encodeGdnBf16NormGate(dev, pcache, enc, ng_bf16_fb, require_fc);
                     if (active_route == .oq4e) telemetry.record(.sigtab_gate);
                     enc.memoryBarrierBuffers();
                     var out_cache: linear_dispatch.ActCache = .{};
@@ -7239,11 +7113,7 @@ pub fn encodeForwardStepIntoEncoder(
                         .biases = f.o_proj.affine.biases,
                         .y_out = br_out,
                     };
-                    if (require_fc) {
-                        _ = try turbonax_nax_bf16.row_exact_qmv.encodeQ8G64Fc(dev, pcache, enc, q8_v_spec);
-                    } else {
-                        _ = try turbonax_nax_bf16.row_exact_qmv.encodeQ8G64(dev, pcache, enc, q8_v_spec);
-                    }
+                    _ = try fc_dispatch.encodeQ8G64(dev, pcache, enc, q8_v_spec, require_fc);
                     telemetry.record(.affine_small_m);
                     enc.memoryBarrierBuffers();
                 } else {
@@ -7904,11 +7774,7 @@ pub fn encodeForwardStepIntoEncoder(
                             .scale = sdpa_scale,
                             .plan = dec_plan,
                         };
-                        if (require_fc) {
-                            _ = try turbonax_qsa.encodeDecodePartsFc(dev, pcache, enc, dp_spec);
-                        } else {
-                            _ = try turbonax_qsa.encodeDecodeParts(dev, pcache, enc, dp_spec);
-                        }
+                        _ = try fc_dispatch.encodeQsaDecodeParts(dev, pcache, enc, dp_spec, require_fc);
                         enc.memoryBarrierBuffers();
                         _ = try turbonax_qsa.encodeDecodeMerge(dev, pcache, enc, .{
                             .pacc = pacc_act,
@@ -8060,11 +7926,7 @@ pub fn encodeForwardStepIntoEncoder(
                     .biases = f.o_proj.affine.biases,
                     .y_out = br_out,
                 };
-                if (require_fc) {
-                    _ = try turbonax_nax_bf16.row_exact_qmv.encodeQ8G64Fc(dev, pcache, enc, q8_o_spec);
-                } else {
-                    _ = try turbonax_nax_bf16.row_exact_qmv.encodeQ8G64(dev, pcache, enc, q8_o_spec);
-                }
+                _ = try fc_dispatch.encodeQ8G64(dev, pcache, enc, q8_o_spec, require_fc);
                 telemetry.record(.affine_small_m);
             } else if (active_route == .hint8 and f.o_proj == .hint8 and hq == 16 and hd == 256 and has_gate_src and
                 m_u32 <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM and
@@ -8084,11 +7946,7 @@ pub fn encodeForwardStepIntoEncoder(
                     .w_s = f.o_proj.hint8.w_s,
                     .y_out = br_out,
                 };
-                if (require_fc) {
-                    _ = try turbonax_nax_int8.encodeGemvFc(dev, pcache, enc, attn_o_spec);
-                } else {
-                    _ = try turbonax_nax_int8.encodeGemv(dev, pcache, enc, attn_o_spec);
-                }
+                _ = try fc_dispatch.encodeGemv(dev, pcache, enc, attn_o_spec, require_fc);
             } else if (active_route == .hint8 and f.o_proj == .hint8 and hq == 16 and hd == 256 and has_gate_src and
                 m_u32 > turbonax_nax_int8.dispatch.MAX_COMPILED_BM and
                 m_u32 <= turbonax_qsa.attn_prefill_epilogue.MAX_M and
@@ -8424,11 +8282,7 @@ pub fn encodeForwardStepIntoEncoder(
                 .s = xs_m,
                 .variant = .auto,
             };
-            if (require_fc) {
-                _ = try turbonax_quant.encodeQuantB256Fc(dev, pcache, enc, q_i8_spec);
-            } else {
-                _ = try turbonax_quant.encodeQuantB256(dev, pcache, enc, q_i8_spec);
-            }
+            _ = try fc_dispatch.encodeQuantB256(dev, pcache, enc, q_i8_spec, require_fc);
             moe_cache.x_q = xq_m;
             moe_cache.x_s = xs_m;
             if (use_hint4l_smallm_w4a16) {
@@ -8437,11 +8291,7 @@ pub fn encodeForwardStepIntoEncoder(
                     .x = mixed,
                     .x_rot = lin_sc_h.rot_bf16.?,
                 };
-                if (require_fc) {
-                    _ = try turbonax_quant.encodeHint8RotFc(dev, pcache, enc, rot_i8_spec);
-                } else {
-                    _ = try turbonax_quant.encodeHint8Rot(dev, pcache, enc, rot_i8_spec);
-                }
+                _ = try fc_dispatch.encodeHint8Rot(dev, pcache, enc, rot_i8_spec, require_fc);
             }
             enc.memoryBarrierBuffers();
             if (gu_unpack_opt) |gu| {
@@ -8497,11 +8347,7 @@ pub fn encodeForwardStepIntoEncoder(
                     .s = xs_m,
                     .variant = .auto,
                 };
-                if (require_fc) {
-                    _ = try turbonax_quant.encodeQuantB256Fc(dev, pcache, enc, q_bf16_spec);
-                } else {
-                    _ = try turbonax_quant.encodeQuantB256(dev, pcache, enc, q_bf16_spec);
-                }
+                _ = try fc_dispatch.encodeQuantB256(dev, pcache, enc, q_bf16_spec, require_fc);
                 moe_cache.x_q = xq_m;
                 moe_cache.x_s = xs_m;
             }
@@ -8510,11 +8356,7 @@ pub fn encodeForwardStepIntoEncoder(
                     .x = mixed,
                     .x_rot = lin_sc_h.rot_bf16.?,
                 };
-                if (require_fc) {
-                    _ = try turbonax_quant.encodeHint8RotFc(dev, pcache, enc, rot_bf16_spec);
-                } else {
-                    _ = try turbonax_quant.encodeHint8Rot(dev, pcache, enc, rot_bf16_spec);
-                }
+                _ = try fc_dispatch.encodeHint8Rot(dev, pcache, enc, rot_bf16_spec, require_fc);
             }
             var router_scratch = lin_sc_h;
             router_scratch.affine_splitk_scratch = sc.router_splitk_scratch;
@@ -8561,11 +8403,7 @@ pub fn encodeForwardStepIntoEncoder(
                     .s = xs_m,
                     .variant = .auto,
                 };
-                if (require_fc) {
-                    _ = try turbonax_quant.encodeQuantB256Fc(dev, pcache, enc, q_ds_spec);
-                } else {
-                    _ = try turbonax_quant.encodeQuantB256(dev, pcache, enc, q_ds_spec);
-                }
+                _ = try fc_dispatch.encodeQuantB256(dev, pcache, enc, q_ds_spec, require_fc);
                 moe_cache.x_q = xq_m;
                 moe_cache.x_s = xs_m;
                 enc.memoryBarrierBuffers();
@@ -8589,11 +8427,7 @@ pub fn encodeForwardStepIntoEncoder(
                     .x = mixed,
                     .x_rot = lin_sc_h.rot_bf16.?,
                 };
-                if (require_fc) {
-                    _ = try turbonax_quant.encodeHint8RotFc(dev, pcache, enc, rot_el_spec);
-                } else {
-                    _ = try turbonax_quant.encodeHint8Rot(dev, pcache, enc, rot_el_spec);
-                }
+                _ = try fc_dispatch.encodeHint8Rot(dev, pcache, enc, rot_el_spec, require_fc);
             }
             if (use_dense_stage1_shared) {
                 const sgu = lw.moe.shared_gate_up.?.hint8;
@@ -8853,11 +8687,7 @@ pub fn encodeForwardStepIntoEncoder(
                     .s = xs,
                     .variant = .auto,
                 };
-                if (require_fc) {
-                    _ = try turbonax_quant.encodeQuantB256Fc(dev, pcache, enc, q_coop_spec);
-                } else {
-                    _ = try turbonax_quant.encodeQuantB256(dev, pcache, enc, q_coop_spec);
-                }
+                _ = try fc_dispatch.encodeQuantB256(dev, pcache, enc, q_coop_spec, require_fc);
             }
 
             if (ta_u32 <= turbonax_nax_int8.prefill_route_sort.B256_SINGLE_TG_MAX_PAIRS) {
@@ -8981,11 +8811,7 @@ pub fn encodeForwardStepIntoEncoder(
                 .s = coop_mid_s,
                 .variant = .moe_fast2,
             };
-            if (require_fc) {
-                _ = try turbonax_quant.encodeQuantB256Fc(dev, pcache, enc, q_mid_spec);
-            } else {
-                _ = try turbonax_quant.encodeQuantB256(dev, pcache, enc, q_mid_spec);
-            }
+            _ = try fc_dispatch.encodeQuantB256(dev, pcache, enc, q_mid_spec, require_fc);
             enc.memoryBarrierBuffers();
 
             if (use_inline_h4l_s2) {
@@ -9182,11 +9008,7 @@ pub fn encodeForwardStepIntoEncoder(
                         .{ .x = mixed, .q = xq, .s = xs, .variant = .auto }
                     else
                         .{ .x = mixed, .q = xq, .s = xs, .variant = .auto, .floor_s = 1e-20 };
-                    if (require_fc) {
-                        _ = try turbonax_quant.encodeQuantB256Fc(dev, pcache, enc, q_leg_spec);
-                    } else {
-                        _ = try turbonax_quant.encodeQuantB256(dev, pcache, enc, q_leg_spec);
-                    }
+                    _ = try fc_dispatch.encodeQuantB256(dev, pcache, enc, q_leg_spec, require_fc);
                     enc.memoryBarrierBuffers();
                 }
                 const w1_spec: turbonax_nax_int8.generic_dispatch.WeightSpec = switch (lw.moe.experts) {
@@ -9214,11 +9036,7 @@ pub fn encodeForwardStepIntoEncoder(
                     .{ .x = moe_mid, .q = moe_mid_q_t, .s = moe_mid_s_t, .variant = .moe_fast2 }
                 else
                     .{ .x = moe_mid, .q = moe_mid_q_t, .s = moe_mid_s_t, .variant = .auto, .floor_s = 1e-20 };
-                if (require_fc) {
-                    _ = try turbonax_quant.encodeQuantB256Fc(dev, pcache, enc, q_leg_mid);
-                } else {
-                    _ = try turbonax_quant.encodeQuantB256(dev, pcache, enc, q_leg_mid);
-                }
+                _ = try fc_dispatch.encodeQuantB256(dev, pcache, enc, q_leg_mid, require_fc);
                 // Unbounded deterministic DET_I32=2 scatter + finalize (matches plugin Wave 17S;
                 // avoids bounded DET_I32=5 262,144-entry log / 524,288-slot hash-table qNaN poison).
                 try qs.ops.fillU32(dev, pcache, enc, try viewAs(moe_y2_acc_t, &.{m * h}, .uint32), 0);
