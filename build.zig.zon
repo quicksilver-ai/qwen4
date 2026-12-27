@@ -25,11 +25,11 @@
             .url = "git+https://github.com/quicksilver-ai/quicksilver.git#5c5d041795f671d862b6095a99e9ff50de2b5ccd",
             .hash = "quicksilver-0.1.0-v3PSM4YozwLRTIKyk_JWHjChGtkM36sY6CvX3Z16UPI-",
         },
-        // Single pinned TurboNAX (aligned with unified quicksilver 5c5d0417; includes Batches 1-10 + #225
-        // HcSiluQuantRfPart / QsaPrepIdxQ / QsaSelectPacked FC specialization).
+        // Single pinned TurboNAX main (aligned with unified quicksilver 5c5d0417; includes Batches 1-11
+        // main fa5d2e9b: #190, #225 HcSiluQuantRfPart / QsaPrepIdxQ / QsaSelectPacked FC specialization, #226).
         .turbonax = .{
-            .url = "git+https://github.com/davidtai/turbonax.git#274f0efa3d0897bed2ee53b4cd40e65a673e158a",
-            .hash = "turbonax-0.1.0-1X9VxCgfnwHERdqg2DDpOmkIJi8AdvjrpjxB_jg0Dv8V",
+            .url = "git+https://github.com/davidtai/turbonax.git#fa5d2e9b57e3c2af334a52269cbecec3e51230c0",
+            .hash = "turbonax-0.1.0-1X9VxElqoAGo5CnT5XR3VLUz4MGLdv1D92KLYDycwqx_",
         },
     },
 }
