@@ -8,7 +8,8 @@
 // selects the exact global Top-32 candidates (lowest-index tie-breaking), evaluates those 32 rows
 // with the exact 32-lane affine Q6-G64 dot product (`0-ULP` bit-identical to `RowExactAffineQmvCore`
 // Q6-G64 + BF16 rounding), detects any non-finite rescored logit via raw IEEE-754 exponent bits,
-// and writes the exact greedy argmax vocab ID to `top_ids[m]`.
+// and writes the exact greedy argmax vocab ID to `top_ids[m]` (or `VOCAB` on any non-finite
+// rescored logit or invalid shortlist so `gpu_token_ids.read` always fails closed, never token 0).
 //
 // Grid: `(1, M, 1)`, TG: `(256, 1, 1)` (8 simdgroups x 32 lanes), SMEM: 2,304 B.
 // Requires `K >= 256`, `K % 256 == 0`, `NUM_TGS >= 8`.
@@ -352,6 +353,7 @@ struct Q2Top32RerankQ6G64Core {
                         sm.tg_exact_v[r] = cval;
                     } else {
                         sm.tg_exact_v[r] = -INFINITY;
+                        sm.tg_cand_ids[r] = -1;
                         saw_nonfinite = true;
                     }
                 }
@@ -367,13 +369,15 @@ struct Q2Top32RerankQ6G64Core {
         metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
         // 5. Final exact greedy argmax over the 32 rescored rows (lowest-index tie-breaking).
+        //    Any non-finite rescored candidate or invalid shortlist writes `VOCAB` (never token 0).
         if (sgi != 0u) return;
         const float v = sm.tg_exact_v[lane];
         const int id = sm.tg_cand_ids[lane];
+        const bool any_nf = metal::simd_any(id < 0);
         const float best = metal::simd_max(v);
         const uint best_idu = metal::simd_min((v == best) ? uint(id) : 0xFFFFFFFFu);
         if (lane == 0u) {
-            IdStore::storeTopId(b, size_t(m), (isFiniteBits(best) && best_idu < uint(VOCAB)) ? int(best_idu) : 0);
+            IdStore::storeTopId(b, size_t(m), (!any_nf && isFiniteBits(best) && best_idu < uint(VOCAB)) ? int(best_idu) : VOCAB);
         }
 #else
         (void)b;

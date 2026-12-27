@@ -397,7 +397,8 @@ test "qwen4 #144 GPU parity: Q6-G64 -> Q2-G64 quantizer + Top-32 exact Q6-G64 re
         q2.has_suppress_mask = false;
     }
 
-    // 4. NaN guard: injecting NaN into x_bf16 MUST set nonfinite_flag = 1.
+    // 4. NaN guard: injecting NaN into x_bf16 MUST set nonfinite_flag = 1 AND emit VOCAB sentinel
+    //    (rejected by `gpu_token_ids.read` with `error.NonFiniteLogits`, leaving output unchanged).
     {
         x_s[0] = 0x7FC0; // BF16 NaN
         var xv1 = try qs.Tensor.initContiguous(x_bf16.mtlBuf(), x_bf16.byteOffset(), x_bf16.hostPtr(), &.{ 1, @intCast(K) }, .bfloat16);
@@ -429,6 +430,11 @@ test "qwen4 #144 GPU parity: Q6-G64 -> Q2-G64 quantizer + Top-32 exact Q6-G64 re
         enc.end();
         _ = try cb.commitAndWait();
         try testing.expectEqual(@as(u32, 1), nf_flag.hostSlice(u32).?[0]);
+        const got_nan = top_ids_q2.hostSlice(i32).?[0..1];
+        try testing.expectEqual(@as(i32, @intCast(VOCAB)), got_nan[0]);
+        var checked_out = [_]u32{0xBEEF};
+        try testing.expectError(error.NonFiniteLogits, qwen4.gpu_token_ids.read(got_nan, VOCAB, &checked_out));
+        try testing.expectEqual(@as(u32, 0xBEEF), checked_out[0]);
     }
 }
 
@@ -981,6 +987,42 @@ test "qwen4 #144 Part 2 GPU parity: single-sync commitAndDraftNextMtp vs unfused
             d1 = next_d1;
             cur_root = next_root;
             _ = r_idx;
+        }
+
+        // Negative / safety check: out-of-vocabulary fused MTP draft ID (`id == vocab_size` with
+        // `nonfinite_flag == 0`) MUST fail closed via `gpu_token_ids.read` BEFORE
+        // `finalizeCommitSlotCursors` advances host slot cursors or overwrites `out_next_draft`!
+        {
+            const tree_nf = try qwen4.spec_tree.SpecTree.fromLinearChain(cur_root, &d0);
+            var argmax_a: [5]u32 = @splat(0);
+            var argmax_b: [5]u32 = @splat(0);
+            _ = try exec.verifySpeculativeTree(0, &tree_nf, &argmax_a, &ple_nh, &tel);
+            _ = try exec.verifySpeculativeTree(1, &tree_nf, &argmax_b, &ple_nh, &tel);
+            const c0 = [_]u32{cur_root};
+            var ref_d = [_]u32{0};
+            try testing.expectEqual(@as(u32, 1), try exec.commitAndDraftNextMtp(0, 0, &c0, null, 0, 1, &ref_d, &ple_nh, &tel));
+            const drafted = ref_d[0];
+            try testing.expect(drafted > 0);
+
+            // Slot 1 starts at the identical pre-commit state; lowering `vocab_size` to `drafted`
+            // keeps `next_root (0) % vocab_size == 0` and `nonfinite_flag == 0` while making the
+            // GPU-produced draft token equal `vocab_size`.
+            const kv1_before = exec.slot_states[1].kv_pos;
+            const live1_before = exec.slot_states[1].mtp.?.head_seq_offset;
+            const saved_vocab = exec.cfg.vocab_size;
+            exec.cfg.vocab_size = drafted;
+            defer exec.cfg.vocab_size = saved_vocab;
+
+            var bad_d = [_]u32{0xCAFE};
+            try testing.expectError(
+                error.NonFiniteLogits,
+                exec.commitAndDraftNextMtp(1, 0, &c0, null, 0, 1, &bad_d, &ple_nh, &tel),
+            );
+            try testing.expectEqual(@as(u32, 0xCAFE), bad_d[0]);
+            try testing.expectEqual(kv1_before, exec.slot_states[1].kv_pos);
+            try testing.expectEqual(live1_before, exec.slot_states[1].mtp.?.head_seq_offset);
+            try testing.expect(exec.slot_states[1].dirty);
+            try testing.expectEqual(@as(u32, 0), exec.slot_states[1].verify_capture.?.active_len);
         }
 
         // Negative / safety check: `next_max_draft == 0` commits cleanly without drafting!

@@ -17,6 +17,7 @@ const vtable_mod = @import("vtable.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const spec_tree = @import("shared/spec_tree.zig");
 const suppress = @import("shared/suppress.zig");
+const gpu_token_ids = @import("shared/gpu_token_ids.zig");
 const pack_fs = @import("shared/pack_fs.zig");
 
 pub const engine_abi_version = engine_abi.version;
@@ -1044,7 +1045,7 @@ pub const Qwen4EngineRuntime = struct {
         var first_valid: ?usize = null;
         for (0..k) |idx| {
             const raw_id = ids[idx];
-            if (raw_id < 0 or raw_id == std.math.maxInt(i32)) break;
+            if (raw_id < 0 or raw_id == gpu_token_ids.EMPTY_TOPK_SLOT) break;
             const tok: u32 = @intCast(raw_id);
             if (masks.isSuppressed(tok)) continue;
             const v = vals[idx];
@@ -1067,7 +1068,7 @@ pub const Qwen4EngineRuntime = struct {
         scratch.cands.clearRetainingCapacity();
         for (fv..k) |idx| {
             const raw_id = ids[idx];
-            if (raw_id < 0 or raw_id == std.math.maxInt(i32)) break;
+            if (raw_id < 0 or raw_id == gpu_token_ids.EMPTY_TOPK_SLOT) break;
             const tok: u32 = @intCast(raw_id);
             if (masks.isSuppressed(tok)) continue;
             const v = vals[idx];
