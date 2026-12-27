@@ -1134,6 +1134,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
                 .{ .name = "quickgroup_fusion", .module = fusion_mod },
+                .{ .name = "quickgroup_llm", .module = quickgroup_llm_mod },
                 .{ .name = "qwen4", .module = qwen4_mod },
             },
         }),
@@ -1142,6 +1143,22 @@ pub fn build(b: *std.Build) void {
     const run_rdna_producer_domain = b.addRunArtifact(rdna_producer_domain_test);
     run_rdna_producer_domain.setCwd(b.path("."));
     b.step("gpu-rdna-producer-domain", "Run AMD RDNA producer output-domain GPU test (router/group/dedup/qsa_topk)").dependOn(&run_rdna_producer_domain.step);
+
+    // Export Quicksilver's generated `qs_fus__llm_greedy_argmax_f32` portable C++14 unit
+    // verbatim from the pinned `quicksilver` dependency for `scripts/build-rdna-hsaco.sh`.
+    const rdna_export_argmax_exe = b.addExecutable(.{
+        .name = "rdna-export-argmax",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/rdna_export_argmax.zig"),
+            .target = host_target,
+            .optimize = .ReleaseFast,
+            .imports = &.{.{ .name = "quicksilver", .module = qs_host_dep.module("quicksilver") }},
+        }),
+    });
+    const run_rdna_export_argmax = b.addRunArtifact(rdna_export_argmax_exe);
+    const argmax_unit_lp = run_rdna_export_argmax.addOutputFileArg("qs_fus__llm_greedy_argmax_f32.qk.hpp");
+    const install_argmax_unit = b.addInstallFile(argmax_unit_lp, "share/qs_fus__llm_greedy_argmax_f32.qk.hpp");
+    b.step("rdna-argmax-unit", "Export pinned quicksilver's generated qs_fus__llm_greedy_argmax_f32.qk.hpp for build-rdna-hsaco.sh").dependOn(&install_argmax_unit.step);
 
     const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
     gpu_compile_step.dependOn(&b.addInstallArtifact(model_group_gpu_test, .{}).step);

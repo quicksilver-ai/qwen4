@@ -14,7 +14,7 @@
 //!     using our verified `rdna_drafter` assembly kernels (`k_df_dyn_conv`, `k_df_gemv_q8_b8`,
 //!     `k_df_causal_gqa`) + `qs_fusion_rmsnorm_q8_f32` + `qs_fusion_df_qk_norm_rope_f32` +
 //!     `qs_fusion_swiglu_q8_f32` + target `output.weight` (`k_gemv_q8_b8_fast`) +
-//!     `qs_llm_greedy_argmax_f32` (28-byte host readback!).
+//!     `qs_fus__llm_greedy_argmax_f32` (28-byte host readback!).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -1050,7 +1050,7 @@ pub fn encodeDraftBlockWith(
         try enc.launch(lm_head_kernel, vocab_size, 64);
     }
 
-    // 18. Deterministic per-row GPU argmax (`qs_llm_greedy_argmax_f32`, 0-ULP Metal-identical) -> argmax_idx[0..7] (28 bytes!)
+    // 18. Deterministic per-row GPU argmax (`qs_fus__llm_greedy_argmax_f32`, 0-ULP Metal-identical) -> argmax_idx[0..7] (28 bytes!)
     {
         var enc = try sink.begin();
         const p_am: QsArgmaxParams = .{ .B = DF_DRAFT_TOKENS, .V = vocab_size };
@@ -1058,7 +1058,7 @@ pub fn encodeDraftBlockWith(
         try enc.setDfBuf(.df_scratch, @intCast(sp.argmax_idx_off), 1);
         try enc.setDfBuf(.df_scratch, @intCast(sp.argmax_val_off), 2);
         try enc.setVal(QsArgmaxParams, &p_am, 3);
-        try enc.launch("qs_llm_greedy_argmax_f32", DF_DRAFT_TOKENS, 256);
+        try enc.launch("qs_fus__llm_greedy_argmax_f32", DF_DRAFT_TOKENS, 256);
     }
 }
 
@@ -1173,7 +1173,7 @@ test "rdna_dflash2: absorb and 5-layer draft block dispatch sequence contracts" 
     // Per layer: 19 launches (3 concurrent QKV + 2 concurrent gate/up => 3 no-barrier/layer), 5 layers = 95 + final_norm + lmhead + argmax = 98
     try std.testing.expectEqual(@as(u32, 98), dr_sink.launches);
     try std.testing.expectEqual(@as(u32, 15), dr_sink.no_barrier);
-    try std.testing.expectEqualStrings("qs_llm_greedy_argmax_f32", dr_sink.last_name);
+    try std.testing.expectEqualStrings("qs_fus__llm_greedy_argmax_f32", dr_sink.last_name);
     try std.testing.expectEqual(@as(u32, 7), dr_sink.last_grid);
     try std.testing.expectEqual(@as(u32, 256), dr_sink.last_wg);
 }
