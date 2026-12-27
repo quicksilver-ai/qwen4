@@ -200,7 +200,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
             .k_dim = 2048,
         };
 
-        const expected_h8: usize = if (forward_dataflow.q2RerankK32Enabled()) 198 else 196;
+        const expected_h8: usize = if (forward_dataflow.q2RerankK32Enabled()) 205 else 203;
         const rt0 = runtimeCompileCount(ctx.dev);
         const t0 = gpu_step.monotonicNowNs();
         const n_h8 = try warmModelFixedFcPipelines(ctx.dev, &pcache, cfg, &w, null);
@@ -292,7 +292,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         const n_oq = try warmModelFixedFcPipelines(ctx.dev, &pcache, cfg, &w, null);
         const t1 = gpu_step.monotonicNowNs();
         const rt1 = runtimeCompileCount(ctx.dev);
-        try testing.expectEqual(@as(usize, 11), n_oq);
+        try testing.expectEqual(@as(usize, 16), n_oq);
         if (served_aot.enabled) try testing.expectEqual(rt0, rt1);
         std.debug.print("[qwen4-73-warm] oQ4e: fc_warmed={d} fc_warm_ms={d:.2} rt_jit={d}\n", .{ n_oq, gpu_step.elapsedMs(t0, t1), rt1 -| rt0 });
     }
@@ -1403,11 +1403,196 @@ test "fc_dispatch: late specialization on prewarm miss succeeds from metallib wi
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(q2_lp_rt.hostSlice(f32).?), std.mem.sliceAsBytes(q2_lp_fc.hostSlice(f32).?));
         try testing.expectEqualSlices(u16, m_y_rt.hostSlice(u16).?, m_y_fc.hostSlice(u16).?);
     }
+
+    // ── qwen4#73 winners: HcSiluQuantRfPartCore (no_inj & inj), QsaPrepIdxQCore, QsaSelectPackedCore (all 4 policies + auto) ──
+    {
+        try arena.reset();
+        var hc_cache = qs.PipelineCache.init(alloc);
+        defer hc_cache.deinit();
+
+        const SK: i32 = @intCast(turbonax_hc.graphs.SUPPORTED_PREFILL_SPLIT_K);
+        const M_HC: i32 = 64;
+        const down_part = try arena.allocTensor(&.{ SK, M_HC, 256 }, .float16);
+        const inj_part = try arena.allocTensor(&.{ SK, M_HC, 4 }, .float32);
+        const aq0_rt = try arena.allocTensor(&.{ M_HC, 256 }, .int8);
+        const as0_rt = try arena.allocTensor(&.{M_HC}, .float32);
+        const aq0_fc = try arena.allocTensor(&.{ M_HC, 256 }, .int8);
+        const as0_fc = try arena.allocTensor(&.{M_HC}, .float32);
+        const aq1_rt = try arena.allocTensor(&.{ M_HC, 256 }, .int8);
+        const as1_rt = try arena.allocTensor(&.{M_HC}, .float32);
+        const ij1_rt = try arena.allocTensor(&.{ M_HC, 4 }, .bfloat16);
+        const aq1_fc = try arena.allocTensor(&.{ M_HC, 256 }, .int8);
+        const as1_fc = try arena.allocTensor(&.{M_HC}, .float32);
+        const ij1_fc = try arena.allocTensor(&.{ M_HC, 4 }, .bfloat16);
+        for (down_part.hostSlice(u16).?) |*v| v.* = @bitCast(@as(f16, @floatCast((@as(f32, @floatFromInt(fill.u(&seed) & 0xFFFF)) / 32768.0 - 1.0) * 0.6)));
+        fill.f32Slice(&seed, inj_part);
+
+        const qk_in = try arena.allocTensor(&.{ 1, 4, 640 }, .bfloat16);
+        const q_norm = try arena.allocTensor(&.{128}, .bfloat16);
+        const pos = try arena.allocTensor(&.{1}, .int32);
+        const iq_rt = try arena.allocTensor(&.{ 1, 4, 4, 128 }, .bfloat16);
+        const iq_fc = try arena.allocTensor(&.{ 1, 4, 4, 128 }, .bfloat16);
+        fill.bfSlice(&seed, qk_in);
+        fill.bfSlice(&seed, q_norm);
+        pos.hostSlice(i32).?[0] = 0;
+
+        const sc_f16 = try arena.allocTensor(&.{ 1, 4, 1024 }, .float16);
+        const sc_f32 = try arena.allocTensor(&.{ 1, 4, 1024 }, .float32);
+        const ids_rt = try arena.allocTensor(&.{ 1, 4, 512 }, .int32);
+        const ids_fc = try arena.allocTensor(&.{ 1, 4, 512 }, .int32);
+        const ids_auto_fc = try arena.allocTensor(&.{ 1, 4, 512 }, .int32);
+        for (sc_f16.hostSlice(u16).?) |*v| v.* = @bitCast(@as(f16, @floatCast((@as(f32, @floatFromInt(fill.u(&seed) & 0xFFFF)) / 32768.0 - 1.0) * 8.0)));
+        fill.f32Slice(&seed, sc_f32);
+
+        const sq0_rt: turbonax_hc.silu_quant_rf_part.HcSiluQuantRfPartSpec = .{
+            .down_part = down_part,
+            .inj_part = null,
+            .act_q = aq0_rt,
+            .act_s = as0_rt,
+            .inj = null,
+        };
+        const sq1_rt: turbonax_hc.silu_quant_rf_part.HcSiluQuantRfPartSpec = .{
+            .down_part = down_part,
+            .inj_part = inj_part,
+            .act_q = aq1_rt,
+            .act_s = as1_rt,
+            .inj = ij1_rt,
+        };
+        const iq_spec_rt: turbonax_qsa.prep.PrepIdxQSpec = .{
+            .qk = qk_in,
+            .q_norm = q_norm,
+            .pos = pos,
+            .out = iq_rt,
+            .rope_dims = 64,
+            .use_offset = true,
+            .offset = 1024,
+        };
+
+        // 1. Fail-closed refusal before prewarm at the lower turbonax FC layer.
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            try testing.expectError(error.PipelineNotPrepared, turbonax_hc.encodeHcSiluQuantRfPartFc(ctx.dev, &hc_cache, &enc, sq0_rt));
+            try testing.expectError(error.PipelineNotPrepared, turbonax_hc.encodeHcSiluQuantRfPartFc(ctx.dev, &hc_cache, &enc, sq1_rt));
+            try testing.expectError(error.PipelineNotPrepared, turbonax_qsa.encodePrepIdxQFc(ctx.dev, &hc_cache, &enc, iq_spec_rt));
+            try testing.expectError(error.PipelineNotPrepared, turbonax_qsa.encodeSelectPackedFc(ctx.dev, &hc_cache, &enc, .{
+                .scores = sc_f16,
+                .ids = ids_fc,
+                .q_offset = 2048,
+                .ratio = 4,
+                .policy = .f16_t512_k512_d8,
+            }));
+            enc.end();
+        }
+
+        // 2. Unprewarmed `fc_dispatch` triggers late specialization (7 distinct PSOs: 2 HC + 1 PrepIdxQ + 4 SelectPacked)
+        //    with `rt_jit == 0` and 0-ULP bit-exact parity vs runtime.
+        const late_w0 = fc_dispatch.lateFcSpecializations();
+        const rt_w0 = runtimeCompileCount(ctx.dev);
+        {
+            var sq0_fc = sq0_rt;
+            sq0_fc.act_q = aq0_fc;
+            sq0_fc.act_s = as0_fc;
+            var sq1_fc = sq1_rt;
+            sq1_fc.act_q = aq1_fc;
+            sq1_fc.act_s = as1_fc;
+            sq1_fc.inj = ij1_fc;
+            var iq_spec_fc = iq_spec_rt;
+            iq_spec_fc.out = iq_fc;
+
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            _ = try fc_dispatch.encodeHcSiluQuantRfPart(ctx.dev, &ctx.pipelines, &enc, sq0_rt, false);
+            _ = try fc_dispatch.encodeHcSiluQuantRfPart(ctx.dev, &ctx.pipelines, &enc, sq1_rt, false);
+            _ = try fc_dispatch.encodeQsaPrepIdxQ(ctx.dev, &ctx.pipelines, &enc, iq_spec_rt, false);
+            _ = try fc_dispatch.encodeHcSiluQuantRfPart(ctx.dev, &hc_cache, &enc, sq0_fc, true);
+            _ = try fc_dispatch.encodeHcSiluQuantRfPart(ctx.dev, &hc_cache, &enc, sq1_fc, true);
+            _ = try fc_dispatch.encodeQsaPrepIdxQ(ctx.dev, &hc_cache, &enc, iq_spec_fc, true);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try testing.expectEqual(@as(u64, 3), fc_dispatch.lateFcSpecializations() - late_w0);
+        try testing.expectEqualSlices(i8, aq0_rt.hostSlice(i8).?, aq0_fc.hostSlice(i8).?);
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(as0_rt.hostSlice(f32).?), std.mem.sliceAsBytes(as0_fc.hostSlice(f32).?));
+        try testing.expectEqualSlices(i8, aq1_rt.hostSlice(i8).?, aq1_fc.hostSlice(i8).?);
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(as1_rt.hostSlice(f32).?), std.mem.sliceAsBytes(as1_fc.hostSlice(f32).?));
+        try testing.expectEqualSlices(u16, ij1_rt.hostSlice(u16).?, ij1_fc.hostSlice(u16).?);
+        try testing.expectEqualSlices(u16, iq_rt.hostSlice(u16).?, iq_fc.hostSlice(u16).?);
+
+        for ([_]turbonax_qsa.SelectPackedPolicy{
+            .f16_t512_k512_d8,
+            .f32_t512_k512_d11,
+            .f16_t128_k512_d8,
+            .f16_t512_k512_d11,
+        }) |policy| {
+            const sc = if (policy.dtype() == .float16) sc_f16 else sc_f32;
+            const late_p0 = fc_dispatch.lateFcSpecializations();
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            _ = try fc_dispatch.encodeQsaSelectPacked(ctx.dev, &ctx.pipelines, &enc, .{
+                .scores = sc,
+                .ids = ids_rt,
+                .q_offset = 2048,
+                .ratio = 4,
+                .policy = policy,
+            }, false);
+            _ = try fc_dispatch.encodeQsaSelectPacked(ctx.dev, &hc_cache, &enc, .{
+                .scores = sc,
+                .ids = ids_fc,
+                .q_offset = 2048,
+                .ratio = 4,
+                .policy = policy,
+            }, true);
+            const auto_res = try fc_dispatch.encodeQsaSelectAuto(ctx.dev, &hc_cache, &enc, .{
+                .scores = sc,
+                .ids = ids_auto_fc,
+                .q_offset = 2048,
+                .ratio = 4,
+                .policy = policy,
+            }, true);
+            try testing.expect(!auto_res.used_split);
+            enc.end();
+            _ = try cb.commitAndWait();
+            try testing.expectEqual(@as(u64, 1), fc_dispatch.lateFcSpecializations() - late_p0);
+            try testing.expectEqualSlices(i32, ids_rt.hostSlice(i32).?, ids_fc.hostSlice(i32).?);
+            try testing.expectEqualSlices(i32, ids_rt.hostSlice(i32).?, ids_auto_fc.hostSlice(i32).?);
+        }
+        try testing.expectEqual(@as(u64, 7), fc_dispatch.lateFcSpecializations() - late_w0);
+        if (served_aot.enabled) try testing.expectEqual(rt_w0, runtimeCompileCount(ctx.dev));
+
+        // 3. Re-running against the now-warm cache hits 0 late specializations and 0 new PSOs.
+        const count_warm = hc_cache.count();
+        const late_w1 = fc_dispatch.lateFcSpecializations();
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            _ = try fc_dispatch.encodeHcSiluQuantRfPart(ctx.dev, &hc_cache, &enc, sq0_rt, true);
+            _ = try fc_dispatch.encodeHcSiluQuantRfPart(ctx.dev, &hc_cache, &enc, sq1_rt, true);
+            _ = try fc_dispatch.encodeQsaPrepIdxQ(ctx.dev, &hc_cache, &enc, iq_spec_rt, true);
+            _ = try fc_dispatch.encodeQsaSelectAuto(ctx.dev, &hc_cache, &enc, .{
+                .scores = sc_f32,
+                .ids = ids_auto_fc,
+                .q_offset = 2048,
+                .ratio = 4,
+                .policy = .f32_t512_k512_d11,
+            }, true);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try testing.expectEqual(count_warm, hc_cache.count());
+        try testing.expectEqual(late_w1, fc_dispatch.lateFcSpecializations());
+    }
 }
 
 const SERVED_TEST_VOCAB: usize = 512;
 const SERVED_TEST_CTX: u32 = 256;
 const SERVED_TEST_CHUNK: u32 = 32;
+const HINT8_SERVED_CTX: u32 = 2304;
+const HINT8_SERVED_CHUNK: u32 = 72;
 const SERVED_TEST_DF2_WIN: u32 = 64;
 
 fn viewTensorAt(t: qs.Tensor, byte_off: usize, dims: []const i32, dt: qs.DType) !qs.Tensor {
@@ -1754,8 +1939,8 @@ test "MetalExecutor: served steps (M=1..12, M=16, MTP observe+draft, DFlash2) on
         const base_scratch = forward_dataflow.computeExecutorScratchBytesWithCaps(
             cfg,
             .hint8,
-            SERVED_TEST_CTX,
-            SERVED_TEST_CHUNK,
+            HINT8_SERVED_CTX,
+            HINT8_SERVED_CHUNK,
             metal_executor.MAX_STEP_TOKENS,
             32,
             16,
@@ -1771,8 +1956,8 @@ test "MetalExecutor: served steps (M=1..12, M=16, MTP observe+draft, DFlash2) on
         const mtp_scratch = qwen4.drafter_mtp.requiredChainedScratchBytes(.{
             .cfg = cfg,
             .active_route = .hint8,
-            .max_prefill_chunk = SERVED_TEST_CHUNK,
-            .context_window = SERVED_TEST_CTX,
+            .max_prefill_chunk = HINT8_SERVED_CHUNK,
+            .context_window = HINT8_SERVED_CTX,
             .sh_inter = 512,
             .fc_hid_flat = false,
         }) + 32 * 1024 * 1024;
@@ -1812,9 +1997,12 @@ test "MetalExecutor: served steps (M=1..12, M=16, MTP observe+draft, DFlash2) on
         const ck = try alloc.alloc(qs.Tensor, 1);
         const cv = try alloc.alloc(qs.Tensor, 1);
         const ckr = try alloc.alloc(qs.Tensor, 1);
-        kvk[0] = try state_arena.allocTensor(&.{ 1, 2, @intCast(SERVED_TEST_CTX), 256 }, .bfloat16);
-        kvv[0] = try state_arena.allocTensor(&.{ 1, 2, @intCast(SERVED_TEST_CTX), 256 }, .bfloat16);
-        qkp[0] = try state_arena.allocTensor(&.{ @intCast(SERVED_TEST_CTX / 4), 128 }, .bfloat16);
+        kvk[0] = try state_arena.allocTensor(&.{ 1, 2, @intCast(HINT8_SERVED_CTX), 256 }, .bfloat16);
+        kvv[0] = try state_arena.allocTensor(&.{ 1, 2, @intCast(HINT8_SERVED_CTX), 256 }, .bfloat16);
+        qkp[0] = try state_arena.allocTensor(&.{ @intCast(HINT8_SERVED_CTX / 4), 128 }, .bfloat16);
+        @memset(kvk[0].hostSlice(u16).?, 0);
+        @memset(kvv[0].hostSlice(u16).?, 0);
+        @memset(qkp[0].hostSlice(u16).?, 0);
         qkt[0] = try state_arena.allocTensor(&.{ 4, 128 }, .bfloat16);
         qtl[0] = 0;
         qnb[0] = 0;
@@ -1831,9 +2019,9 @@ test "MetalExecutor: served steps (M=1..12, M=16, MTP observe+draft, DFlash2) on
         }
         const dmax: i32 = @intCast(qwen4.spec_decode.MAX_DRAFT_TOKENS);
         const mtp_st: qwen4.spec_decode.MtpSlotState = .{
-            .k_cache = try state_arena.allocTensor(&.{ 1, 2, @intCast(SERVED_TEST_CTX), 256 }, .bfloat16),
-            .v_cache = try state_arena.allocTensor(&.{ 1, 2, @intCast(SERVED_TEST_CTX), 256 }, .bfloat16),
-            .qsa_k_pool = try state_arena.allocTensor(&.{ @intCast(SERVED_TEST_CTX / 4), 128 }, .bfloat16),
+            .k_cache = try state_arena.allocTensor(&.{ 1, 2, @intCast(HINT8_SERVED_CTX), 256 }, .bfloat16),
+            .v_cache = try state_arena.allocTensor(&.{ 1, 2, @intCast(HINT8_SERVED_CTX), 256 }, .bfloat16),
+            .qsa_k_pool = try state_arena.allocTensor(&.{ @intCast(HINT8_SERVED_CTX / 4), 128 }, .bfloat16),
             .qsa_k_raw_tail = try state_arena.allocTensor(&.{ 4, 128 }, .bfloat16),
             .last_stream = try state_arena.allocTensor(&.{ 1, 8192 }, .bfloat16),
             .draft_k = try state_arena.allocTensor(&.{ 1, 2, dmax, 256 }, .bfloat16),
@@ -1899,8 +2087,8 @@ test "MetalExecutor: served steps (M=1..12, M=16, MTP observe+draft, DFlash2) on
             .allocator = alloc,
             .cfg = cfg,
             .active_route = .hint8,
-            .context_window = SERVED_TEST_CTX,
-            .prefill_chunk = SERVED_TEST_CHUNK,
+            .context_window = HINT8_SERVED_CTX,
+            .prefill_chunk = HINT8_SERVED_CHUNK,
             .max_concurrent = 1,
             .ctx = ctx,
             .weights_arena = w_arena,
@@ -1925,6 +2113,7 @@ test "MetalExecutor: served steps (M=1..12, M=16, MTP observe+draft, DFlash2) on
         const RunHint8 = struct {
             logits_m12: [SERVED_TEST_VOCAB]f32,
             logits_df2: [SERVED_TEST_VOCAB]f32,
+            logits_sparse: [SERVED_TEST_VOCAB]f32,
             mtp_draft: [4]u32,
             df2_draft: [4]u32,
 
@@ -1936,6 +2125,7 @@ test "MetalExecutor: served steps (M=1..12, M=16, MTP observe+draft, DFlash2) on
                 var out: @This() = .{
                     .logits_m12 = undefined,
                     .logits_df2 = undefined,
+                    .logits_sparse = undefined,
                     .mtp_draft = @splat(0),
                     .df2_draft = @splat(0),
                 };
@@ -1977,6 +2167,24 @@ test "MetalExecutor: served steps (M=1..12, M=16, MTP observe+draft, DFlash2) on
                 try testing.expect(df2_res.n_draft > 0);
                 const df2_commit = [_]u32{ 23, out.df2_draft[0] };
                 try ex.commitSpeculativeRound(0, 1, &df2_commit, null, &tel);
+
+                // 5. Sparse prefill M=66 (prefill_1a m=65 > HC_DEC_MAX_M=64, kv_pos=2052 >= budget+ratio) + sparse decode M=1:
+                //    exercises HcSiluQuantRfPartCore (both with_inj=true & with_inj=false),
+                //    QsaPrepIdxQCore (qk_s1=640, pos_s0=1), and QsaSelectPackedCore (.f16_t128_k512_d8 + .f32_t512_k512_d11).
+                ex.dflash2 = null;
+                ex.dflash2_slots = &.{};
+                ex.resetSlotStateForce(0);
+                @memset(ex.slot_states[0].kv_k_caches[0].hostSlice(u16).?, 0);
+                @memset(ex.slot_states[0].kv_v_caches[0].hostSlice(u16).?, 0);
+                @memset(ex.slot_states[0].qsa_k_pools[0].hostSlice(u16).?, 0);
+                ex.slot_states[0].kv_pos = 2052;
+                ex.slot_states[0].qsa_nb_cached[0] = 2052 / 4;
+                var toks66: [66]u32 = undefined;
+                for (&toks66, 0..) |*t, i| t.* = @intCast((i * 7 + 3) % SERVED_TEST_VOCAB);
+                _ = try ex.runForwardStep(0, &toks66, .prefill, true, null, &tel);
+                _ = try ex.runForwardStep(0, &.{29}, .decode_batch, true, null, &tel);
+                const r_sp = @as([*]const f32, @ptrCast(@alignCast(ex.logitsRowPtr(0, 0).?)))[0..SERVED_TEST_VOCAB];
+                @memcpy(&out.logits_sparse, r_sp);
                 return out;
             }
         };
@@ -2004,6 +2212,7 @@ test "MetalExecutor: served steps (M=1..12, M=16, MTP observe+draft, DFlash2) on
         if (served_aot.enabled) try testing.expectEqual(rt2_start, rt2_end);
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&warm_out.logits_m12), std.mem.sliceAsBytes(&cold_out.logits_m12));
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&warm_out.logits_df2), std.mem.sliceAsBytes(&cold_out.logits_df2));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&warm_out.logits_sparse), std.mem.sliceAsBytes(&cold_out.logits_sparse));
         try testing.expectEqualSlices(u32, &warm_out.mtp_draft, &cold_out.mtp_draft);
         try testing.expectEqualSlices(u32, &warm_out.df2_draft, &cold_out.df2_draft);
         std.debug.print("[qwen4-82-served] HINT8 (M=1..12,16 + MTP + DFlash2): fc_warmed={d} prewarm_late_fc={d} unprewarmed_late_fc={d} rt_jit={d} parity_0ulp=true\n", .{

@@ -11235,6 +11235,7 @@ test "qwen4-1m: tiled QSA score+select bit-exact vs untiled on NAX INT8 and BF16
                 nb_after,
                 block_topk,
                 kv_pos,
+                false,
             );
             try fd.encodeQsaScoreSelectTiledNax(
                 ctx.dev,
@@ -11251,6 +11252,7 @@ test "qwen4-1m: tiled QSA score+select bit-exact vs untiled on NAX INT8 and BF16
                 nb_after,
                 block_topk,
                 kv_pos,
+                false,
             );
             enc.end();
             _ = try cb.commitAndWait();

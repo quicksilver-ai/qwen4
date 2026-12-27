@@ -1295,13 +1295,13 @@ pub fn encodeHcReadFused(
             .inj_part = if (inj_out != null) sc.inj_part_pf_f32.? else null,
         });
         enc.memoryBarrierBuffers();
-        _ = try turbonax_hc.encodeHcSiluQuantRfPart(dev, cache, enc, .{
+        _ = try fc_dispatch.encodeHcSiluQuantRfPart(dev, cache, enc, .{
             .down_part = sc.down_part_f16.?,
             .inj_part = if (inj_out != null) sc.inj_part_pf_f32.? else null,
             .act_q = sc.act_q_i8.?,
             .act_s = sc.act_s_f32.?,
             .inj = inj_out,
-        });
+        }, sc.require_fc);
         enc.memoryBarrierBuffers();
         _ = try turbonax_hc.encodeHcUpMixPrefillFromH(dev, cache, enc, .{
             .act_q = sc.act_q_i8.?,
@@ -1538,6 +1538,7 @@ pub fn encodeQsaScoreSelectTiledNax(
     nb_after: u32,
     block_topk: u32,
     kv_pos: u32,
+    require_fc: bool,
 ) DataflowError!void {
     const tile_cap: u32 = computeQsaScoreRuntimeTileRows(m_u32, nb_after, qsa_scores.elemCount());
     const sel_policy = selectQsaPackedPolicy(m_u32, nb_after);
@@ -1561,13 +1562,13 @@ pub fn encodeQsaScoreSelectTiledNax(
         });
         enc.memoryBarrierBuffers();
 
-        _ = try turbonax_qsa.encodeSelectPacked(dev, pcache, enc, .{
+        _ = try fc_dispatch.encodeQsaSelectPacked(dev, pcache, enc, .{
             .scores = scores_f16,
             .ids = ids_tile_3d,
             .q_offset = @intCast(kv_pos + r0),
             .ratio = 4,
             .policy = sel_policy,
-        });
+        }, require_fc);
         enc.memoryBarrierBuffers();
         r0 += tile_rows;
     }
@@ -7159,7 +7160,7 @@ pub fn encodeForwardStepIntoEncoder(
                 if (use_sparse_qsa_v) {
                     // `encodeOq4eFullAttnPrep` already synced `qsa_qk_raw`; run `encodePrepIdxQ`
                     // concurrently with `encodeOq4ePrepQk` and `cand_kraw` slice (disjoint outputs).
-                    _ = try turbonax_qsa.encodePrepIdxQ(dev, pcache, enc, .{
+                    _ = try fc_dispatch.encodeQsaPrepIdxQ(dev, pcache, enc, .{
                         .qk = try viewAs(qsa_qk_raw, &.{ 1, m, qsa_qk_dim }, .bfloat16),
                         .q_norm = f.idx_q_norm,
                         .pos = qsa_pos_i32.?,
@@ -7169,7 +7170,7 @@ pub fn encodeForwardStepIntoEncoder(
                         .eps = cfg.rms_norm_eps,
                         .use_offset = true,
                         .offset = @intCast(slot_state.kv_pos),
-                    });
+                    }, require_fc);
                 }
                 telemetry.record(.kv_append);
                 enc.memoryBarrierBuffers();
@@ -7225,7 +7226,7 @@ pub fn encodeForwardStepIntoEncoder(
                     enc.memoryBarrierBuffers();
 
                     const ids_3d = try viewAs(qsa_ids, &.{ 1, m, @intCast(block_topk_v) }, .int32);
-                    _ = try turbonax_qsa.encodeSelectAuto(dev, pcache, enc, .{
+                    _ = try fc_dispatch.encodeQsaSelectAuto(dev, pcache, enc, .{
                         .scores = scores_f32,
                         .ids = ids_3d,
                         .local_ids = if (turbonax_qsa.shouldUseSplitSelect(.float32, m_u32, nb_tot, block_topk_v)) sc.qsa_select_split_local else null,
@@ -7234,7 +7235,7 @@ pub fn encodeForwardStepIntoEncoder(
                         .q_offset = @intCast(slot_state.kv_pos),
                         .ratio = qsa_blk_sz,
                         .policy = .f32_t512_k512_d11,
-                    });
+                    }, require_fc);
                     enc.memoryBarrierBuffers();
 
                     const bat_plan = try turbonax_qsa.QsaDecodeBatchedSplitPlan.init(slot_state.kv_pos + 1, m_u32, block_topk_v, qsa_blk_sz);
@@ -7411,7 +7412,7 @@ pub fn encodeForwardStepIntoEncoder(
                         sc.qsa_select_split_local
                     else
                         null;
-                    _ = try turbonax_qsa.encodeSelectAuto(dev, pcache, enc, .{
+                    _ = try fc_dispatch.encodeQsaSelectAuto(dev, pcache, enc, .{
                         .scores = scores_f32,
                         .ids = ids_3d,
                         .local_ids = split_local_v,
@@ -7420,7 +7421,7 @@ pub fn encodeForwardStepIntoEncoder(
                         .q_offset = @intCast(nb_tot * qsa_blk_sz),
                         .ratio = qsa_blk_sz,
                         .policy = .f32_t512_k512_d11,
-                    });
+                    }, require_fc);
                     enc.memoryBarrierBuffers();
 
                     const ancb = prep.tree_qsa_ancb.?;
@@ -7796,7 +7797,7 @@ pub fn encodeForwardStepIntoEncoder(
                     const ids_3d = try viewAs(qsa_ids, &.{ 1, m, @intCast(block_topk) }, .int32);
 
                     if (!did_prep_idx_q) {
-                        _ = try turbonax_qsa.encodePrepIdxQ(dev, pcache, enc, .{
+                        _ = try fc_dispatch.encodeQsaPrepIdxQ(dev, pcache, enc, .{
                             .qk = try viewAs(qsa_qk_raw, &.{ 1, m, qsa_qk_dim }, .bfloat16),
                             .q_norm = f.idx_q_norm,
                             .pos = qsa_pos_i32.?,
@@ -7806,7 +7807,7 @@ pub fn encodeForwardStepIntoEncoder(
                             .eps = cfg.rms_norm_eps,
                             .use_offset = true,
                             .offset = @intCast(slot_state.kv_pos),
-                        });
+                        }, require_fc);
                         enc.memoryBarrierBuffers();
                         did_prep_idx_q = true;
                     }
@@ -7825,14 +7826,14 @@ pub fn encodeForwardStepIntoEncoder(
                             sc.qsa_select_split_local
                         else
                             null;
-                        _ = try turbonax_qsa.encodeSelectAuto(dev, pcache, enc, .{
+                        _ = try fc_dispatch.encodeQsaSelectAuto(dev, pcache, enc, .{
                             .scores = scores_f32,
                             .ids = ids_3d,
                             .local_ids = split_local_d,
                             .q_offset = @intCast(slot_state.kv_pos),
                             .ratio = 4,
                             .policy = .f32_t512_k512_d11,
-                        });
+                        }, require_fc);
                         enc.memoryBarrierBuffers();
                     } else {
                         // Fast composable `turbonax_qsa` NAX INT8 score/select (`#43`).
@@ -7889,6 +7890,7 @@ pub fn encodeForwardStepIntoEncoder(
                             nb_after,
                             block_topk,
                             slot_state.kv_pos,
+                            require_fc,
                         );
                     }
 

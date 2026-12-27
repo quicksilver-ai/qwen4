@@ -275,6 +275,87 @@ pub fn encodeHcL2U2v(
     };
 }
 
+pub fn encodeHcSiluQuantRfPart(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: turbonax_hc.silu_quant_rf_part.HcSiluQuantRfPartSpec,
+    require_fc: bool,
+) !turbonax_hc.common.DispatchResult {
+    if (!require_fc) return turbonax_hc.encodeHcSiluQuantRfPart(dev, cache, enc, spec);
+    return turbonax_hc.encodeHcSiluQuantRfPartFc(dev, cache, enc, spec) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            const with_inj: bool = (spec.inj != null);
+            const sk_cnt: u32 = @intCast(spec.down_part.shape[0]);
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization hc_silu_quant_rf_part with_inj={} sk_cnt={d}", .{ with_inj, sk_cnt });
+            _ = try turbonax_hc.prewarmHcSiluQuantRfPartFc(dev, cache, with_inj, sk_cnt);
+            return turbonax_hc.encodeHcSiluQuantRfPartFc(dev, cache, enc, spec);
+        },
+        else => return err,
+    };
+}
+
+pub fn encodeQsaPrepIdxQ(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: turbonax_qsa.prep.PrepIdxQSpec,
+    require_fc: bool,
+) !turbonax_qsa.prep.DispatchResult {
+    if (!require_fc) return turbonax_qsa.encodePrepIdxQ(dev, cache, enc, spec);
+    return turbonax_qsa.encodePrepIdxQFc(dev, cache, enc, spec) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            const qk_s1: u32 = @intCast(spec.qk.strides[1]);
+            const qk_s2: u32 = @intCast(spec.qk.strides[2]);
+            const pos_s0: u32 = @intCast(spec.pos.strides[0]);
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization qsa_prep_idx_q rope_dims={d} use_offset={} qk_s1={d} qk_s2={d} pos_s0={d}", .{ spec.rope_dims, spec.use_offset, qk_s1, qk_s2, pos_s0 });
+            _ = try turbonax_qsa.prewarmPrepIdxQFc(dev, cache, spec.rope_dims, spec.use_offset, qk_s1, qk_s2, pos_s0);
+            return turbonax_qsa.encodePrepIdxQFc(dev, cache, enc, spec);
+        },
+        else => return err,
+    };
+}
+
+pub fn encodeQsaSelectPacked(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: turbonax_qsa.SelectPackedSpec,
+    require_fc: bool,
+) !turbonax_qsa.prep.DispatchResult {
+    if (!require_fc) return turbonax_qsa.encodeSelectPacked(dev, cache, enc, spec);
+    return turbonax_qsa.encodeSelectPackedFc(dev, cache, enc, spec) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization qsa_select_packed policy={s} ratio={d}", .{ @tagName(spec.policy), spec.ratio });
+            _ = try turbonax_qsa.prewarmSelectPackedFc(dev, cache, spec.policy, spec.ratio);
+            return turbonax_qsa.encodeSelectPackedFc(dev, cache, enc, spec);
+        },
+        else => return err,
+    };
+}
+
+pub fn encodeQsaSelectAuto(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: turbonax_qsa.SelectAutoSpec,
+    require_fc: bool,
+) !turbonax_qsa.SelectAutoResult {
+    if (!require_fc) return turbonax_qsa.encodeSelectAuto(dev, cache, enc, spec);
+    return turbonax_qsa.encodeSelectAutoFc(dev, cache, enc, spec) catch |err| switch (err) {
+        error.PipelineNotPrepared => {
+            noteLateFc();
+            std.log.warn("qwen4[fc]: late specialization qsa_select_auto policy={s} ratio={d}", .{ @tagName(spec.policy), spec.ratio });
+            _ = try turbonax_qsa.prewarmSelectPackedFc(dev, cache, spec.policy, spec.ratio);
+            return turbonax_qsa.encodeSelectAutoFc(dev, cache, enc, spec);
+        },
+        else => return err,
+    };
+}
+
 pub fn encodeQsaDecodeParts(
     dev: qs.Device,
     cache: *qs.PipelineCache,

@@ -1716,14 +1716,14 @@ pub fn encodeMtpDraftChain(
                 }
                 enc.memoryBarrierBuffers();
 
-                _ = try turbonax_qsa.encodeSelectAuto(dev, pcache, enc, .{
+                _ = try fc_dispatch.encodeQsaSelectAuto(dev, pcache, enc, .{
                     .scores = sp.scores_f32,
                     .ids = sp.ids_1,
                     .local_ids = sp.split_local_m,
                     .q_offset = @intCast(total_kv - 1),
                     .ratio = qsa_blk_sz,
                     .policy = .f32_t512_k512_d11,
-                });
+                }, weights.fc_pipelines_prewarmed);
                 enc.memoryBarrierBuffers();
 
                 const ancb_1 = try viewAs(try host.mtp_ancb.advanceBytes(di * 4), &.{1}, .uint32);
@@ -1898,14 +1898,14 @@ pub fn encodeMtpDraftChain(
                 }
                 enc.memoryBarrierBuffers();
 
-                _ = try turbonax_qsa.encodeSelectAuto(dev, pcache, enc, .{
+                _ = try fc_dispatch.encodeQsaSelectAuto(dev, pcache, enc, .{
                     .scores = sp.scores_f32,
                     .ids = sp.ids_1,
                     .local_ids = sp.split_local_m,
                     .q_offset = @intCast(total_kv - 1),
                     .ratio = qsa_blk_sz,
                     .policy = .f32_t512_k512_d11,
-                });
+                }, weights.fc_pipelines_prewarmed);
                 enc.memoryBarrierBuffers();
 
                 const ancb_1 = try viewAs(try host.mtp_ancb.advanceBytes(di * 4), &.{1}, .uint32);
