@@ -1007,6 +1007,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "quickmlx", .module = qs_dep.module("quickmlx") },
                 .{ .name = "qwen4_model", .module = qwen4_model_mod },
             },
         }),

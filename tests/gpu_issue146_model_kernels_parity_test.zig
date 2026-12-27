@@ -2,7 +2,7 @@
 //! Issue #146 GPU parity tests for `groups/qwen4_model/kernels/*.qkh.hpp`:
 //!   1. `PleGateSigCore` (`ple_gate_sig.qkh.hpp`) — Rule F8 exact MLX `Sigmoid<bfloat>` parity
 //!      across all 65,536 BF16 bit patterns (including NaN, +/-Inf, +/-0, subnormals) against
-//!      stock MLX v0.33.0 `Sigmoid<bfloat>` (`qs.mlx.stock_unary.encodeUnary`).
+//!      stock MLX v0.33.0 `Sigmoid<bfloat>` (`quickmlx.mlx.stock_unary.encodeUnary`).
 //!   2. `PleGatherCore` / `PleDecodeQ4G32Store` (`ple_gather.qkh.hpp`) — Rule F12 NaN safety
 //!      (no `0x7FFFFFFF -> 0x8000` `-0.0` overflow) + 0-ULP finite parity across pow2 (`nh=16, hpn=8`),
 //!      non-pow2 (`nh=6, hpn=3`), and non-128 `dim=64` shapes on both host and device paths.
@@ -13,6 +13,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const qs = @import("quicksilver");
+const quickmlx = @import("quickmlx");
 const qwen4_model = @import("qwen4_model");
 
 fn bf16ToF32(bits: u16) f32 {
@@ -92,7 +93,7 @@ test "issue #146 item 1: PleGateSigCore matches stock MLX Sigmoid<bfloat> 0/6553
 
     const shape1 = [_]i32{@intCast(N)};
     const strides1 = [_]i64{1};
-    const unary_plan = try qs.mlx.stock_unary.planUnary(.Sigmoid, .bfloat16, &shape1, &strides1, N, N, true);
+    const unary_plan = try quickmlx.mlx.stock_unary.planUnary(.Sigmoid, .bfloat16, &shape1, &strides1, N, N, true);
 
     {
         var cb = try ctx.beginCommandBuffer(false);
@@ -103,7 +104,7 @@ test "issue #146 item 1: PleGateSigCore matches stock MLX Sigmoid<bfloat> 0/6553
             .g_sig_out = g_sig_out,
             .inv_sqrt_h = 1.0,
         });
-        try qs.mlx.stock_unary.encodeUnary(&ctx, &enc, g_signed_t, stock_sig_out, &unary_plan);
+        try quickmlx.mlx.stock_unary.encodeUnary(&ctx, &enc, g_signed_t, stock_sig_out, &unary_plan);
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -151,7 +152,7 @@ test "issue #146 item 1: PleGateSigCore matches stock MLX Sigmoid<bfloat> 0/6553
             .g_sig_out = g_sig_out,
             .inv_sqrt_h = inv_sqrt_h,
         });
-        try qs.mlx.stock_unary.encodeUnary(&ctx, &enc, g_signed_t, stock_sig_out, &unary_plan);
+        try quickmlx.mlx.stock_unary.encodeUnary(&ctx, &enc, g_signed_t, stock_sig_out, &unary_plan);
         enc.end();
         _ = try cb.commitAndWait();
     }
