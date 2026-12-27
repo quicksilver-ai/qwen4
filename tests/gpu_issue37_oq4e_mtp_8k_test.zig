@@ -100,7 +100,8 @@ test "qwen4 #37/#67 GPU E2E: >8K tokens oQ4e with MTP drafting on (engine_entry 
         .max_concurrent = 1,
         .memory_budget = 16 * 1024 * 1024 * 1024,
         .settings_json = .{},
-        .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":2048}"),
+        // Each prompt runs twice, and the second run must read all of it too.
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":2048,\"prompt_reuse\":false}"),
         .host = &host,
     };
 
@@ -362,7 +363,8 @@ test "qwen4 (#114) GPU: oQ4e sparse verify 0-ULP at 2K, 8K, 17.7K and every dens
         .max_concurrent = 2,
         .memory_budget = 16 * 1024 * 1024 * 1024,
         .settings_json = .{},
-        .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":2048}"),
+        // Each prompt runs twice, and the second run must read all of it too.
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":2048,\"prompt_reuse\":false}"),
         .host = &host,
     };
 

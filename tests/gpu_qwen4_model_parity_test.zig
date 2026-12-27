@@ -4634,7 +4634,7 @@ test "qwen4 live GPU MTP + quickdraft E2E: read-only verify invariance, 0/1/2/3-
             .max_concurrent = 2,
             .memory_budget = 512 * 1024 * 1024,
             .settings_json = .{},
-            .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\"}"),
+            .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\",\"prompt_reuse\":false}"),
             .host = &host,
         };
         const eng = qwen4.engine_entry.loadEngineV2();
@@ -11330,7 +11330,7 @@ test "qwen4 #33 GPU E2E: context_window boundary, subnormal temperature, and sub
         .max_concurrent = 1,
         .memory_budget = 512 * 1024 * 1024,
         .settings_json = .{},
-        .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\"}"),
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\",\"prompt_reuse\":false}"),
         .host = &host,
     };
 
@@ -11792,7 +11792,7 @@ test "qwen4 #37/#50 GPU E2E: oQ4e engine_entry n_draft==0 and cap-crossing plain
         .max_concurrent = 1,
         .memory_budget = 16 * 1024 * 1024 * 1024,
         .settings_json = .{},
-        .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":2048}"),
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":2048,\"prompt_reuse\":false}"),
         .host = &host,
     };
 
@@ -11934,7 +11934,7 @@ test "qwen4 #84 GPU E2E: draft_end_2052, drafts stop where plain decode changes 
         .memory_budget = 16 * 1024 * 1024 * 1024,
         .settings_json = .{},
         // Small chunks: the MTP head's pass over a chunk of 512 rows does not fit its scratch (ArenaOutOfMemory).
-        .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\",\"prefill_chunk\":64}"),
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\",\"prefill_chunk\":64,\"prompt_reuse\":false}"),
         .host = &host,
     };
     const eng = qwen4.engine_entry.loadEngineV2();
@@ -13721,7 +13721,7 @@ test "qwen4 #18 GPU parity: TopKFiniteF32 k=1 (V=248320 ties, suppress, suppress
             .max_concurrent = 1,
             .memory_budget = 512 * 1024 * 1024,
             .settings_json = .{},
-            .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\"}"),
+            .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\",\"prompt_reuse\":false}"),
             .host = &host,
         };
         const eng = qwen4.engine_entry.loadEngineV2();
@@ -13852,7 +13852,7 @@ test "qwen4 #87 GPU E2E: Request.tool_gate forces opener at token 0 and after th
         .max_concurrent = 1,
         .memory_budget = 512 * 1024 * 1024,
         .settings_json = .{},
-        .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\"}"),
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\",\"prompt_reuse\":false}"),
         .host = &host,
     };
 
