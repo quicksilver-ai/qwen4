@@ -1203,6 +1203,7 @@ pub fn build(b: *std.Build) void {
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_decode_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(oq4e_gdn_attn_lm_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(row_invariance_test, .{}).step);
+    b.step("gpu-step-row-invariance-compile", "Build gpu-step-row-invariance-parity without running it").dependOn(&b.addInstallArtifact(step_row_invariance_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(step_row_invariance_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue37_oq4e_mtp_8k_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue1_chunk_test, .{}).step);

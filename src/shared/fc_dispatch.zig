@@ -127,7 +127,13 @@ pub fn encodeQ4RowInv(
             const k: u32 = @intCast(@as(u64, @intCast(spec.w_q.shape[1])) * 8);
             noteLateFc();
             std.log.warn("qwen4[fc]: late specialization q4_row_inv n={d} k={d} out={s}", .{ n, k, @tagName(spec.y_out.dtype) });
-            _ = try turbonax_nax_bf16.q4_row_inv.prewarmQ4RowInvFc(dev, cache, if (spec.y_out.dtype == .float32) .f32 else .bf16, n, k);
+            const out_dt: turbonax_nax_bf16.q4_row_inv.DTypeKind = switch (spec.y_out.dtype) {
+                .float32 => .f32,
+                .float16 => .f16,
+                .bfloat16 => .bf16,
+                else => return error.InvalidDType,
+            };
+            _ = try turbonax_nax_bf16.q4_row_inv.prewarmQ4RowInvFc(dev, cache, out_dt, n, k);
             return turbonax_nax_bf16.q4_row_inv.encodeFc(dev, cache, enc, spec);
         },
         else => return err,
@@ -169,107 +175,6 @@ pub fn encodeQuantB256(
             std.log.warn("qwen4[fc]: late specialization quant_b256_generic k={d}", .{k});
             _ = try turbonax_quant.prewarmQuantB256GenericFc(dev, cache, k);
             return turbonax_quant.encodeQuantB256Fc(dev, cache, enc, spec);
-        },
-        else => return err,
-    };
-}
-
-pub fn encodeGdnDecode1DispStrided(
-    dev: qs.Device,
-    cache: *qs.PipelineCache,
-    enc: *qs.Encoder,
-    spec: turbonax_gdn.decode_1disp.Decode1DispSpec,
-    require_fc: bool,
-) !turbonax_gdn.common.DispatchResult {
-    if (!require_fc) return turbonax_gdn.encodeDecode1DispStrided(dev, cache, enc, spec);
-    return turbonax_gdn.encodeDecode1DispStridedFc(dev, cache, enc, spec) catch |err| switch (err) {
-        error.PipelineNotPrepared => {
-            const key: turbonax_gdn.Decode1DispFcKey = .{
-                .qs_stride = @intCast(spec.qkv.shape[spec.qkv.ndim - 1]),
-                .ab_stride = @intCast(spec.a_in.shape[spec.a_in.ndim - 1]),
-                .a_off = spec.a_off,
-                .b_off = spec.b_off,
-                .z_off = spec.z_off,
-                .z_stride = @intCast(spec.z_buf.shape[spec.z_buf.ndim - 1]),
-                .eps_bits = @bitCast(spec.eps),
-            };
-            noteLateFc();
-            std.log.warn("qwen4[fc]: late specialization gdn_decode_1disp_tl1 qs={d} ab={d} z=({d},{d})", .{ key.qs_stride, key.ab_stride, key.z_stride, key.z_off });
-            _ = try turbonax_gdn.prewarmDecode1DispTl1Fc(dev, cache, key);
-            return turbonax_gdn.encodeDecode1DispStridedFc(dev, cache, enc, spec);
-        },
-        else => return err,
-    };
-}
-
-pub fn encodeGdnNormGateRot(
-    dev: qs.Device,
-    cache: *qs.PipelineCache,
-    enc: *qs.Encoder,
-    spec: turbonax_gdn.norm_gate_rot.NormGateRotSpec,
-    require_fc: bool,
-) !turbonax_gdn.common.DispatchResult {
-    if (!require_fc) return turbonax_gdn.encodeNormGateRot(dev, cache, enc, spec);
-    return turbonax_gdn.encodeNormGateRotFc(dev, cache, enc, spec) catch |err| switch (err) {
-        error.PipelineNotPrepared => {
-            const z_stride: u32 = if (spec.z_buf.ndim == 3 and spec.z_buf.shape[1] == turbonax_gdn.norm_gate_rot.SUPPORTED_HV and spec.z_buf.shape[2] == turbonax_gdn.norm_gate_rot.SUPPORTED_DV)
-                turbonax_gdn.norm_gate_rot.SUPPORTED_ROW_DIM
-            else
-                @intCast(spec.z_buf.shape[spec.z_buf.ndim - 1]);
-            const key: turbonax_gdn.NormGateRotFcKey = .{
-                .hv = turbonax_gdn.norm_gate_rot.SUPPORTED_HV,
-                .z_off = spec.z_off,
-                .z_stride = z_stride,
-                .eps_bits = @bitCast(spec.eps),
-            };
-            noteLateFc();
-            std.log.warn("qwen4[fc]: late specialization gdn_norm_gate_rot hv={d} z=({d},{d})", .{ key.hv, key.z_stride, key.z_off });
-            _ = try turbonax_gdn.prewarmNormGateRotFc(dev, cache, key);
-            return turbonax_gdn.encodeNormGateRotFc(dev, cache, enc, spec);
-        },
-        else => return err,
-    };
-}
-
-pub fn encodeGdnBf16NormGate(
-    dev: qs.Device,
-    cache: *qs.PipelineCache,
-    enc: *qs.Encoder,
-    spec: turbonax_gdn.bf16_norm_gate.Bf16GdnNormGateSpec,
-    require_fc: bool,
-) !turbonax_gdn.common.DispatchResult {
-    if (!require_fc) return turbonax_gdn.encodeBf16GdnNormGate(dev, cache, enc, spec);
-    return turbonax_gdn.encodeBf16GdnNormGateFc(dev, cache, enc, spec) catch |err| switch (err) {
-        error.PipelineNotPrepared => {
-            const hv: u32 = @intCast(spec.y_in.shape[spec.y_in.ndim - 2]);
-            const dk: u32 = @intCast(spec.y_in.shape[spec.y_in.ndim - 1]);
-            noteLateFc();
-            std.log.warn("qwen4[fc]: late specialization gdn_bf16_norm_gate hv={d} dk={d}", .{ hv, dk });
-            _ = try turbonax_gdn.prewarmBf16GdnNormGateFc(dev, cache, hv, dk);
-            return turbonax_gdn.encodeBf16GdnNormGateFc(dev, cache, enc, spec);
-        },
-        else => return err,
-    };
-}
-
-pub fn encodeHcL2U2v(
-    dev: qs.Device,
-    cache: *qs.PipelineCache,
-    enc: *qs.Encoder,
-    spec: turbonax_hc.l2_u2v.HcL2U2vSpec,
-    require_fc: bool,
-) !turbonax_hc.common.DispatchResult {
-    if (!require_fc) return turbonax_hc.encodeHcL2U2v(dev, cache, enc, spec);
-    return turbonax_hc.encodeHcL2U2vFc(dev, cache, enc, spec) catch |err| switch (err) {
-        error.PipelineNotPrepared => {
-            const bm: u32 = spec.bm_override orelse @intCast(spec.down_part.shape[0]);
-            const with_inj: bool = (spec.inj != null);
-            const n_parts: u32 = @intCast(spec.down_part.shape[1]);
-            const inj_dim2: u32 = if (with_inj) @intCast(spec.inj_part.?.shape[2]) else 0;
-            noteLateFc();
-            std.log.warn("qwen4[fc]: late specialization hc_l2_u2v bm={d} with_inj={} n_parts={d} inj_dim2={d}", .{ bm, with_inj, n_parts, inj_dim2 });
-            _ = try turbonax_hc.prewarmHcL2U2vFc(dev, cache, bm, with_inj, n_parts, inj_dim2);
-            return turbonax_hc.encodeHcL2U2vFc(dev, cache, enc, spec);
         },
         else => return err,
     };
@@ -516,4 +421,323 @@ pub fn encodeQ4G64MoeDecodeS2SumShared(
         },
         else => return err,
     };
+}
+
+// =============================================================================
+// Epic #208 Unified KGDAG Wrappers (MoE, GDN, QSA, HC)
+// =============================================================================
+// All unified kernels compile/bind strictly through `fc_pipeline.compileStaticFc`
+// against the prebuilt `.metallib` (`rt_jit == 0`). When `require_fc == true`
+// (load-time prewarm completed), any `PipelineCache.count()` increase on the
+// request path is recorded via `noteLateFc()` so `gpu-fc-prewarm-parity` catches
+// any prewarm omission without failing a live user request.
+
+fn checkLateCacheGrowth(
+    cache: *qs.PipelineCache,
+    before: usize,
+    require_fc: bool,
+    comptime label: []const u8,
+) void {
+    if (require_fc and cache.count() > before) {
+        noteLateFc();
+        std.log.warn("qwen4[fc]: late specialization {s} (cache {d} -> {d})", .{ label, before, cache.count() });
+    }
+}
+
+pub fn encodeMoeUnifiedDecodeS1(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_int8.MoeUnifiedS1Spec,
+    require_fc: bool,
+) !turbonax_nax_int8.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_nax_int8.encodeMoeUnifiedDecodeS1(dev, cache, enc, spec);
+    checkLateCacheGrowth(cache, before, require_fc, "moe_unified_decode_s1");
+    return res;
+}
+
+pub fn encodeMoeUnifiedDecodeS2(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_int8.MoeUnifiedS2Spec,
+    require_fc: bool,
+) !turbonax_nax_int8.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_nax_int8.encodeMoeUnifiedDecodeS2(dev, cache, enc, spec);
+    checkLateCacheGrowth(cache, before, require_fc, "moe_unified_decode_s2");
+    return res;
+}
+
+pub fn encodeMoeUnifiedVerify(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: turbonax_nax_int8.MoeUnifiedVerifySpec,
+    require_fc: bool,
+) !turbonax_nax_int8.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_nax_int8.encodeMoeUnifiedVerify(dev, cache, enc, spec);
+    checkLateCacheGrowth(cache, before, require_fc, "moe_unified_verify");
+    return res;
+}
+
+pub fn encodeGdnNormGateUnifiedBf16(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: turbonax_gdn.NormGateUnifiedBf16Spec,
+    require_fc: bool,
+) !turbonax_gdn.DispatchResult {
+    if (!require_fc) return turbonax_gdn.encodeNormGateUnifiedBf16(dev, cache, enc, spec);
+    const before = cache.count();
+    const res = try turbonax_gdn.encodeNormGateUnifiedBf16Fc(dev, cache, enc, spec);
+    checkLateCacheGrowth(cache, before, require_fc, "gdn_norm_gate_unified_bf16");
+    return res;
+}
+
+pub fn encodeGdnNormGateUnifiedRot(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: turbonax_gdn.NormGateUnifiedRotSpec,
+    require_fc: bool,
+) !turbonax_gdn.DispatchResult {
+    if (!require_fc) return turbonax_gdn.encodeNormGateUnifiedRot(dev, cache, enc, spec);
+    const before = cache.count();
+    const res = try turbonax_gdn.encodeNormGateUnifiedRotFc(dev, cache, enc, spec);
+    checkLateCacheGrowth(cache, before, require_fc, "gdn_norm_gate_unified_rot");
+    return res;
+}
+
+pub fn encodeGdnNormGateUnifiedQuant(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: turbonax_gdn.NormGateUnifiedQuantSpec,
+    require_fc: bool,
+) !turbonax_gdn.DispatchResult {
+    if (!require_fc) return turbonax_gdn.encodeNormGateUnifiedQuant(dev, cache, enc, spec);
+    const before = cache.count();
+    const res = try turbonax_gdn.encodeNormGateUnifiedQuantFc(dev, cache, enc, spec);
+    checkLateCacheGrowth(cache, before, require_fc, "gdn_norm_gate_unified_quant");
+    return res;
+}
+
+pub fn encodeGdnStepSplit4Decode2Disp(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: turbonax_gdn.StepSplit4Decode2DispSpec,
+    require_fc: bool,
+) !turbonax_gdn.DispatchResult {
+    if (!require_fc) return turbonax_gdn.encodeStepSplit4Decode2Disp(dev, cache, enc, spec);
+    // Upfront Stage 2 validation before launching Stage 1 (preserves fail-closed atomicity).
+    switch (spec.epilogue) {
+        .bf16 => {
+            const f2: qs.op_contract.Facts(turbonax_gdn.gdn_unified.NormGateUnifiedBf16Arg) = .init(.{
+                .y_in = spec.step.y_out.facts(),
+                .z_buf = spec.z_buf.facts(),
+                .norm_w = spec.norm_w.facts(),
+                .y_out = spec.out.facts(),
+            });
+            _ = try qs.op_contract.validate(&turbonax_gdn.gdn_unified.NORM_GATE_UNIFIED_BF16_CONTRACT, .metal, &f2, .{
+                .z_off = spec.z_off,
+                .eps = spec.eps,
+            });
+        },
+        .fwht256_rot => {
+            const f2: qs.op_contract.Facts(turbonax_gdn.gdn_unified.NormGateUnifiedRotArg) = .init(.{
+                .y_in = spec.step.y_out.facts(),
+                .z_buf = spec.z_buf.facts(),
+                .norm_w = spec.norm_w.facts(),
+                .x_rot = spec.out.facts(),
+            });
+            _ = try qs.op_contract.validate(&turbonax_gdn.gdn_unified.NORM_GATE_UNIFIED_ROT_CONTRACT, .metal, &f2, .{
+                .z_off = spec.z_off,
+                .eps = spec.eps,
+            });
+        },
+    }
+    const before1 = cache.count();
+    const res1 = try turbonax_gdn.encodeStepSplit4DecodeFc(dev, cache, enc, spec.step);
+    checkLateCacheGrowth(cache, before1, require_fc, "gdn_step_split4_dec");
+    enc.memoryBarrierBuffers();
+    switch (spec.epilogue) {
+        .bf16 => _ = try encodeGdnNormGateUnifiedBf16(dev, cache, enc, .{
+            .y_in = spec.step.y_out,
+            .z_buf = spec.z_buf,
+            .norm_w = spec.norm_w,
+            .y_out = spec.out,
+            .z_off = spec.z_off,
+            .eps = spec.eps,
+        }, true),
+        .fwht256_rot => _ = try encodeGdnNormGateUnifiedRot(dev, cache, enc, .{
+            .y_in = spec.step.y_out,
+            .z_buf = spec.z_buf,
+            .norm_w = spec.norm_w,
+            .x_rot_out = spec.out,
+            .z_off = spec.z_off,
+            .eps = spec.eps,
+        }, true),
+    }
+    return res1;
+}
+
+pub fn encodeGdnStepSplit4VerifyLinear2Disp(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: turbonax_gdn.StepSplit4VerifyLinear2DispSpec,
+    require_fc: bool,
+) !turbonax_gdn.DispatchResult {
+    if (!require_fc) return turbonax_gdn.encodeStepSplit4VerifyLinear2Disp(dev, cache, enc, spec);
+    const f2: qs.op_contract.Facts(turbonax_gdn.gdn_unified.NormGateUnifiedRotArg) = .init(.{
+        .y_in = spec.step.y_out.facts(),
+        .z_buf = spec.z_buf.facts(),
+        .norm_w = spec.norm_w.facts(),
+        .x_rot = spec.x_rot.facts(),
+    });
+    _ = try qs.op_contract.validate(&turbonax_gdn.gdn_unified.NORM_GATE_UNIFIED_ROT_CONTRACT, .metal, &f2, .{
+        .z_off = spec.z_off,
+        .eps = spec.eps,
+    });
+    const before1 = cache.count();
+    const res1 = try turbonax_gdn.encodeStepSplit4VerifyLinear(dev, cache, enc, spec.step);
+    checkLateCacheGrowth(cache, before1, require_fc, "gdn_step_split4_ver_lin");
+    enc.memoryBarrierBuffers();
+    _ = try encodeGdnNormGateUnifiedRot(dev, cache, enc, .{
+        .y_in = spec.step.y_out,
+        .z_buf = spec.z_buf,
+        .norm_w = spec.norm_w,
+        .x_rot_out = spec.x_rot,
+        .z_off = spec.z_off,
+        .eps = spec.eps,
+    }, true);
+    return res1;
+}
+
+pub fn encodeGdnStepSplit4VerifyTree2Disp(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: turbonax_gdn.StepSplit4VerifyTree2DispSpec,
+    require_fc: bool,
+) !turbonax_gdn.DispatchResult {
+    if (!require_fc) return turbonax_gdn.encodeStepSplit4VerifyTree2Disp(dev, cache, enc, spec);
+    const f2: qs.op_contract.Facts(turbonax_gdn.gdn_unified.NormGateUnifiedRotArg) = .init(.{
+        .y_in = spec.step.y_out.facts(),
+        .z_buf = spec.z_buf.facts(),
+        .norm_w = spec.norm_w.facts(),
+        .x_rot = spec.x_rot.facts(),
+    });
+    _ = try qs.op_contract.validate(&turbonax_gdn.gdn_unified.NORM_GATE_UNIFIED_ROT_CONTRACT, .metal, &f2, .{
+        .z_off = spec.z_off,
+        .eps = spec.eps,
+    });
+    const before1 = cache.count();
+    const res1 = try turbonax_gdn.encodeStepSplit4VerifyTree(dev, cache, enc, spec.step);
+    checkLateCacheGrowth(cache, before1, require_fc, "gdn_step_split4_ver_tree");
+    enc.memoryBarrierBuffers();
+    _ = try encodeGdnNormGateUnifiedRot(dev, cache, enc, .{
+        .y_in = spec.step.y_out,
+        .z_buf = spec.z_buf,
+        .norm_w = spec.norm_w,
+        .x_rot_out = spec.x_rot,
+        .z_off = spec.z_off,
+        .eps = spec.eps,
+    }, true);
+    return res1;
+}
+
+pub fn encodeQsaDecodeMergeGate(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: turbonax_qsa.DecodeMergeGateSpec,
+    require_fc: bool,
+) !turbonax_qsa.prep.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_qsa.encodeDecodeMergeGate(dev, cache, enc, spec);
+    checkLateCacheGrowth(cache, before, require_fc, "qsa_decode_merge_gate");
+    return res;
+}
+
+pub fn encodeQsaAttnGateEpilogue(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: turbonax_qsa.AttnGateEpilogueSpec,
+    require_fc: bool,
+) !turbonax_qsa.prep.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_qsa.encodeAttnGateEpilogue(dev, cache, enc, spec);
+    checkLateCacheGrowth(cache, before, require_fc, "qsa_attn_gate_epilogue");
+    return res;
+}
+
+pub fn encodeQsaDenseSdpaUnified(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: turbonax_qsa.DenseSdpaUnifiedSpec,
+    require_fc: bool,
+) !turbonax_qsa.prep.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_qsa.encodeDenseSdpaUnified(dev, cache, enc, spec);
+    checkLateCacheGrowth(cache, before, require_fc, "qsa_dense_sdpa_unified");
+    return res;
+}
+
+pub fn encodeQsaPoolKPrepWithTail(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: turbonax_qsa.PoolKPrepWithTailSpec,
+    require_fc: bool,
+) !turbonax_qsa.prep.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_qsa.encodePoolKPrepWithTail(dev, cache, enc, spec);
+    checkLateCacheGrowth(cache, before, require_fc, "qsa_pool_k_prep_with_tail");
+    return res;
+}
+
+pub fn encodeQsaAttnPrepJoinedDirectKv(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: turbonax_qsa.AttnPrepJoinedDirectKvSpec,
+    require_fc: bool,
+) !turbonax_qsa.prep.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_qsa.encodeAttnPrepJoinedDirectKv(dev, cache, enc, spec);
+    checkLateCacheGrowth(cache, before, require_fc, "qsa_attn_prep_joined_direct_kv");
+    return res;
+}
+
+pub fn encodeHcL1Unified(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: turbonax_hc.HcL1UnifiedSpec,
+    require_fc: bool,
+) !turbonax_hc.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_hc.encodeHcL1Unified(dev, cache, enc, spec);
+    checkLateCacheGrowth(cache, before, require_fc, "hc_l1_unified");
+    return res;
+}
+
+pub fn encodeHcL2Unified(
+    dev: qs.Device,
+    cache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    spec: turbonax_hc.HcL2UnifiedSpec,
+    require_fc: bool,
+) !turbonax_hc.DispatchResult {
+    const before = cache.count();
+    const res = try turbonax_hc.encodeHcL2Unified(dev, cache, enc, spec);
+    checkLateCacheGrowth(cache, before, require_fc, "hc_l2_unified");
+    return res;
 }

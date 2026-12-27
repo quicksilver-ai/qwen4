@@ -1722,6 +1722,9 @@ pub const Qwen4EngineRuntime = struct {
             dump_complete = true;
             last_logits = buf;
         } else {
+            // Drain any in-flight `.cached` PLE lookahead gather before exiting (cancellation,
+            // error, or completion) so the async worker never reads a freed `req.prompt` slice.
+            defer vtable_mod.drainPendingPlePrefetch(self.model_handle);
             while (pos < req.prompt.len) {
                 if (req.cancelled.load(.acquire)) {
                     emitFinished(req.sink, req.id, .cancelled, &stats, Verdict.ok);
@@ -1729,14 +1732,28 @@ pub const Qwen4EngineRuntime = struct {
                 }
                 const end = @min(pos + chunk_sz, req.prompt.len);
                 const is_last = (end == req.prompt.len);
+                const rem_after_chunk = req.prompt.len - end;
                 if (use_spec and df2_win > 0) {
-                    const rem_after_chunk = req.prompt.len - end;
                     vtable_mod.setSlotDFlash2TapEnabled(self.model_handle, slot, rem_after_chunk < df2_win);
                 }
-                const pf_v = vtable_mod.prefillSlice(
+                // Pass exact next-chunk lookahead slice for `.cached` PLE async disk overlap.
+                // When the next chunk is the final chunk with >1 token, `MetalExecutor` splits it
+                // into Phase 1A (`len - 1`) + Phase 1B (`1`), so prefetch Phase 1A's exact slice!
+                const next_prefetch_tokens: []const u32 = if (!is_last) blk_np: {
+                    const next_end = @min(end + chunk_sz, req.prompt.len);
+                    const next_is_last = (next_end == req.prompt.len);
+                    const next_len = next_end - end;
+                    if (next_is_last and next_len > 1) {
+                        break :blk_np req.prompt[end .. next_end - 1];
+                    }
+                    break :blk_np req.prompt[end..next_end];
+                } else &.{};
+                const pf_v = vtable_mod.prefillSliceWithLookahead(
                     self.model_handle,
                     slot,
                     req.prompt[pos..end],
+                    next_prefetch_tokens,
+                    rem_after_chunk,
                     is_last,
                     &last_logits,
                 );
@@ -3196,6 +3213,23 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
     try std.testing.expectEqual(os.OptionKind.path, dump_opt.kind);
     try std.testing.expectEqualStrings("\"\"", dump_opt.default_json);
     try std.testing.expectEqual(@as(usize, 0), dump_opt.applies_to.len);
+
+    const pp_opt = schema.find("prefill_precision") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(os.OptionKind.choice, pp_opt.kind);
+    try std.testing.expectEqualStrings("\"auto\"", pp_opt.default_json);
+    try std.testing.expectEqual(@as(usize, 3), pp_opt.choices.len);
+
+    const kv_opt = schema.find("kv_cache") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(os.OptionKind.choice, kv_opt.kind);
+    try std.testing.expectEqualStrings("\"auto\"", kv_opt.default_json);
+    try std.testing.expectEqual(@as(usize, 2), kv_opt.choices.len);
+    try std.testing.expectEqualStrings("auto", kv_opt.choices[0]);
+    try std.testing.expectEqualStrings("bf16", kv_opt.choices[1]);
+
+    const dp_opt = schema.find("decode_precision") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(os.OptionKind.choice, dp_opt.kind);
+    try std.testing.expectEqualStrings("\"auto\"", dp_opt.default_json);
+    try std.testing.expectEqual(@as(usize, 3), dp_opt.choices.len);
 
     // 3. Host-side validateOptionsJson agrees with direct open() refusal on unknown key, wrong type, invalid choice.
     try os.validateOptionsJson(alloc, &schema, "{\"route\":\"oq4e\",\"prefill_chunk\":2048,\"prefill_router\":\"int8\",\"draft_model\":\"../df2\",\"prompt_logits_dump\":\"/tmp/kld.bin\"}", &diag);

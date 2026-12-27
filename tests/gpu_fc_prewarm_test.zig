@@ -65,6 +65,22 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         }
     }.make;
 
+    const bf16Lin = struct {
+        fn make(n: i32, k: i32) model_weights.LinearTensor {
+            return .{ .bf16 = dummyTensor(&.{ n, k }, .bfloat16) };
+        }
+    }.make;
+    const q8g128Lin = struct {
+        fn make(n: i32, k: i32) model_weights.LinearTensor {
+            return .{ .affine = .{
+                .w_q = dummyTensor(&.{ n, @divExact(k, 4) }, .uint32),
+                .scales = dummyTensor(&.{ n, @divExact(k, 128) }, .bfloat16),
+                .biases = dummyTensor(&.{ n, @divExact(k, 128) }, .bfloat16),
+                .bits = 8,
+                .group_size = 128,
+            } };
+        }
+    }.make;
     const q4Lin = struct {
         fn make(n: i32, k: i32) model_weights.LinearTensor {
             return .{ .q4_g64 = .{
@@ -91,6 +107,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
                 .hc_norm = dummyTensor(&.{2048}, .bfloat16),
                 .down = q8Lin(256, 8192),
                 .up = q8Lin(8192, 256),
+                .inject = q8Lin(4, 8192),
             };
         }
     }.make;
@@ -106,8 +123,17 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
     cfg.num_experts_per_tok = 8;
     cfg.moe_intermediate_size = 512;
     cfg.rms_norm_eps = 1e-6;
+    const eps_bits: u32 = @bitCast(cfg.rms_norm_eps);
+    const floor_s_bits: u32 = @bitCast(@as(f32, 1e-20));
+    const moe_spec: turbonax_nax_int8.MoeUnifiedPrewarmSpec = .{
+        .k_dim = 2048,
+        .h_dim = 2048,
+        .inter = 512,
+        .ns = 512,
+        .e_dim = 256,
+    };
 
-    // 1. HINT8 synthetic Qwen4-35B-A3B layer pair (GDN + FullAttn w/ PLE, HC JHS, Q2 LM head) -> 100 FC PSOs (98 if k32 off).
+    // 1. HINT8 synthetic Qwen4-35B-A3B real-pack layout (GDN + FullAttn w/ PLE, HC JHS, BF16 router, Q2 LM head)
     {
         var pcache = qs.PipelineCache.init(alloc);
         defer pcache.deinit();
@@ -118,8 +144,8 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
                 .attn = .{ .linear = .{
                     .in_proj_qkv = h8Lin(8192, 2048),
                     .in_proj_z = h8Lin(4096, 2048),
-                    .in_proj_a = h8Lin(32, 2048),
-                    .in_proj_b = h8Lin(32, 2048),
+                    .in_proj_a = bf16Lin(32, 2048),
+                    .in_proj_b = bf16Lin(32, 2048),
                     .in_proj_qkvz = h8Lin(12288, 2048),
                     .in_proj_ab_t = .{ .raw = dummyTensor(&.{ 2048, 64 }, .bfloat16) },
                     .out_proj = h8Lin(2048, 4096),
@@ -130,7 +156,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
                     .norm_w = dummyTensor(&.{128}, .bfloat16),
                 } },
                 .moe = .{
-                    .router = h8Lin(256, 2048),
+                    .router = bf16Lin(256, 2048),
                     .experts = .{ .hint8 = .{
                         .gu_w = dummyTensor(&.{ 256, 1024, 2048 }, .int8),
                         .gu_s = dummyTensor(&.{ 256, 8, 1024 }, .float32),
@@ -141,7 +167,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
                     .shared_up = h8Lin(512, 2048),
                     .shared_gate_up = h8Lin(1024, 2048),
                     .shared_down = h8Lin(2048, 512),
-                    .shared_expert_gate = h8Lin(1, 2048),
+                    .shared_expert_gate = bf16Lin(1, 2048),
                 },
                 .ple = .{
                     .key_proj = h8Lin(8192, 2048),
@@ -169,7 +195,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
                     .joined_qkvi = h8Lin(9856, 2048),
                 } },
                 .moe = .{
-                    .router = h8Lin(256, 2048),
+                    .router = bf16Lin(256, 2048),
                     .experts = .{ .hint8 = .{
                         .gu_w = dummyTensor(&.{ 256, 1024, 2048 }, .int8),
                         .gu_s = dummyTensor(&.{ 256, 8, 1024 }, .float32),
@@ -180,7 +206,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
                     .shared_up = h8Lin(512, 2048),
                     .shared_gate_up = h8Lin(1024, 2048),
                     .shared_down = h8Lin(2048, 512),
-                    .shared_expert_gate = h8Lin(1, 2048),
+                    .shared_expert_gate = bf16Lin(1, 2048),
                 },
                 .ple = null,
             },
@@ -200,21 +226,209 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
             .k_dim = 2048,
         };
 
-        const expected_h8: usize = if (forward_dataflow.q2RerankK32Enabled()) 205 else 203;
         const rt0 = runtimeCompileCount(ctx.dev);
         const t0 = gpu_step.monotonicNowNs();
         const n_h8 = try warmModelFixedFcPipelines(ctx.dev, &pcache, cfg, &w, null);
         const t1 = gpu_step.monotonicNowNs();
         const rt1 = runtimeCompileCount(ctx.dev);
+        // Verify every active unified HINT8 graph across MoE (policy-derived max_m=4: 9), GDN (19), QSA (9), and HC (L1+L2 M=1..8)
+        // is ALREADY cached with zero additional PSO creations.
+        const count_after_h8 = pcache.count();
+        var moe_spec_h8 = moe_spec;
+        moe_spec_h8.max_m = forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint8);
+        const h8_moe_warmed = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &pcache, .hint8, moe_spec_h8);
+        try testing.expectEqual(@as(u32, 1 + 2 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint8)), h8_moe_warmed);
+        _ = try turbonax_gdn.prewarmNormGateUnifiedBf16Fc(ctx.dev, &pcache, .{ .hv = 32, .head_dim = 128, .z_off = 0, .z_stride = 4096, .eps_bits = eps_bits });
+        _ = try turbonax_gdn.prewarmNormGateUnifiedBf16Fc(ctx.dev, &pcache, .{ .hv = 32, .head_dim = 128, .z_off = 8192, .z_stride = 12288, .eps_bits = eps_bits });
+        _ = try turbonax_gdn.prewarmNormGateUnifiedRotFc(ctx.dev, &pcache, .{ .hv = 32, .z_off = 0, .z_stride = 4096, .eps_bits = eps_bits });
+        _ = try turbonax_gdn.prewarmNormGateUnifiedRotFc(ctx.dev, &pcache, .{ .hv = 32, .z_off = 8192, .z_stride = 12288, .eps_bits = eps_bits });
+        for ([_]u32{ 1, 4 }) |rps| {
+            _ = try turbonax_gdn.prewarmNormGateUnifiedQuantFc(ctx.dev, &pcache, .{ .hv = 32, .z_off = 8192, .z_stride = 12288, .eps_bits = eps_bits, .floor_s_bits = floor_s_bits, .rows_per_sg = rps });
+        }
+        for (turbonax_gdn.gdn_unified.DEC_BF16_TLS) |tl| {
+            _ = try turbonax_gdn.prewarmStepSplit4DecFc(ctx.dev, &pcache, .{ .state_dtype = .bfloat16, .tl = tl, .qs_stride = 12288, .ab_stride = 32, .a_off = 0, .b_off = 0 });
+        }
+        for (turbonax_gdn.gdn_unified.VER_LIN_BF16_TLS) |tl| {
+            _ = try pcache.getOrCompileBundle(ctx.dev, try turbonax_gdn.gdn_unified.stepVerLinBundle(tl));
+        }
+        for (turbonax_gdn.gdn_unified.VER_TREE_BF16_TLS) |tl| {
+            _ = try pcache.getOrCompileBundle(ctx.dev, try turbonax_gdn.gdn_unified.stepVerTreeBundle(tl));
+        }
+        _ = try turbonax_qsa.prewarmPoolKPrepWithTail(ctx.dev, &pcache, 4, @min(@as(u32, 128), cfg.rotaryDims()));
+        _ = try pcache.getOrCompileBundle(ctx.dev, turbonax_qsa.qsa_unified.PREP_DIRECT_KV_KRAW_IDXQ_BUNDLE);
+        for ([_]u32{ 64, 65 }) |ns| {
+            _ = try turbonax_qsa.prewarmDecodeMergeGate(ctx.dev, &pcache, .fwht256_rot, turbonax_qsa.qsa_unified.JOINED_Q_STRIDE, .raw_exact_exp, ns);
+        }
+        for (forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true)) |ge| {
+            _ = try turbonax_qsa.prewarmAttnGateEpilogue(ctx.dev, &pcache, ge.epi, turbonax_qsa.qsa_unified.JOINED_Q_STRIDE, ge.gate_mode, ge.rpt);
+        }
+        _ = try turbonax_qsa.prewarmDenseSdpaUnifiedChains(ctx.dev, &pcache, .plan1, false, false);
+        _ = try turbonax_qsa.prewarmDenseSdpaUnifiedChains(ctx.dev, &pcache, .plan1, false, true);
+        _ = try turbonax_qsa.prewarmDenseSdpaUnifiedChains(ctx.dev, &pcache, .plan1, true, true);
+        _ = try turbonax_qsa.prewarmDenseSdpaUnifiedCombine(ctx.dev, &pcache, .plan1, .fwht256_rot, turbonax_qsa.qsa_unified.JOINED_Q_STRIDE, .raw_exact_exp);
+        var m_hc: u32 = 1;
+        while (m_hc <= 8) : (m_hc += 1) {
+            for ([_]bool{ false, true }) |wi| {
+                for ([_]bool{ false, true }) |ww| {
+                    _ = try turbonax_hc.prewarmHcL1UnifiedFc(ctx.dev, &pcache, .hint8, ww, wi, m_hc);
+                }
+                _ = try turbonax_hc.prewarmHcL2UnifiedFc(ctx.dev, &pcache, .hint8, wi, m_hc);
+            }
+        }
+        try testing.expectEqual(count_after_h8, pcache.count());
+        // Derive expected HINT8 prewarm count from serving policy helpers (non-policy base + MoE Form 2 + QSA gate epi):
+        // base = 237 (239 with k32), MoE = 1 + 2 * maxUnifiedM(.hint8) (=9, dropping 24 unused M=5..16 pipelines),
+        // QSA gate epi = gateEpiloguePrewarmSpecs(true).len (=2, dropping unused .fwht256_quant_i8).
+        const h8_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 239 else 237;
+        const expected_h8: usize = h8_base +
+            @as(usize, 1 + 2 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint8)) +
+            forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;
         try testing.expectEqual(expected_h8, n_h8);
         if (served_aot.enabled) try testing.expectEqual(rt0, rt1);
-        std.debug.print("[qwen4-73-warm] HINT8: fc_warmed={d} fc_warm_ms={d:.2} rt_jit={d}\n", .{ n_h8, gpu_step.elapsedMs(t0, t1), rt1 -| rt0 });
+        std.debug.print("[qwen4-208-warm] HINT8: fc_warmed={d} (moe_max_m={d}) fc_warm_ms={d:.2} rt_jit={d}\n", .{
+            n_h8, moe_spec_h8.max_m, gpu_step.elapsedMs(t0, t1), rt1 -| rt0,
+        });
     }
 
-    // 2. oQ4e synthetic Qwen4-35B-A3B layer pair -> 11 FC PSOs (3 Q8 o_proj + 2 Group4 M=1 + 2 Q4 MoE + 2 Q4 row-inv + 1 GDN BF16 norm-gate + 1 QSA decode parts).
+    // 2. HINT4L synthetic Qwen4-35B-A3B real-pack layout (HINT4L experts + HINT8 shared expert & HC + BF16 router, Q2 LM head)
     {
         var pcache = qs.PipelineCache.init(alloc);
         defer pcache.deinit();
+        var layers = [_]model_weights.LayerTensors{
+            .{
+                .hc_attn = h8Hc(),
+                .hc_mlp = h8Hc(),
+                .attn = .{ .linear = .{
+                    .in_proj_qkv = h8Lin(8192, 2048),
+                    .in_proj_z = h8Lin(4096, 2048),
+                    .in_proj_a = bf16Lin(32, 2048),
+                    .in_proj_b = bf16Lin(32, 2048),
+                    .in_proj_qkvz = h8Lin(12288, 2048),
+                    .in_proj_ab_t = .{ .raw = dummyTensor(&.{ 2048, 64 }, .bfloat16) },
+                    .out_proj = h8Lin(2048, 4096),
+                    .conv1d_w = dummyTensor(&.{ 8192, 4 }, .bfloat16),
+                    .a_log = dummyTensor(&.{32}, .float32),
+                    .a_log_bf16 = dummyTensor(&.{32}, .bfloat16),
+                    .dt_bias = dummyTensor(&.{32}, .bfloat16),
+                    .norm_w = dummyTensor(&.{128}, .bfloat16),
+                } },
+                .moe = .{
+                    .router = bf16Lin(256, 2048),
+                    .experts = .{ .hint4l = .{
+                        .gu_w = dummyTensor(&.{ 256, 1024, 1024 }, .uint8),
+                        .gu_m = dummyTensor(&.{ 256, 1024, 8 }, .uint64),
+                        .gu_s = dummyTensor(&.{ 256, 8, 1024 }, .float32),
+                        .gu_s_enb = dummyTensor(&.{ 256, 1024, 8 }, .float32),
+                        .dn_w = dummyTensor(&.{ 256, 2048, 256 }, .uint8),
+                        .dn_m = dummyTensor(&.{ 256, 2048, 2 }, .uint64),
+                        .dn_s = dummyTensor(&.{ 256, 2, 2048 }, .float32),
+                        .dn_s_enb = dummyTensor(&.{ 256, 2048, 2 }, .float32),
+                    } },
+                    .shared_gate = h8Lin(512, 2048),
+                    .shared_up = h8Lin(512, 2048),
+                    .shared_gate_up = h8Lin(1024, 2048),
+                    .shared_down = h8Lin(2048, 512),
+                    .shared_expert_gate = bf16Lin(1, 2048),
+                },
+                .ple = .{
+                    .key_proj = h8Lin(8192, 2048),
+                    .value_proj = h8Lin(2048, 2048),
+                    .joined_kv = h8Lin(10240, 2048),
+                    .norm_key = dummyTensor(&.{128}, .bfloat16),
+                    .norm_query = dummyTensor(&.{128}, .bfloat16),
+                    .norm_conv = dummyTensor(&.{128}, .bfloat16),
+                    .conv_w = dummyTensor(&.{ 8192, 4 }, .bfloat16),
+                },
+            },
+            .{
+                .hc_attn = h8Hc(),
+                .hc_mlp = h8Hc(),
+                .attn = .{ .full = .{
+                    .q_proj = h8Lin(8192, 2048),
+                    .k_proj = h8Lin(512, 2048),
+                    .v_proj = h8Lin(512, 2048),
+                    .o_proj = h8Lin(2048, 4096),
+                    .q_norm = dummyTensor(&.{256}, .bfloat16),
+                    .k_norm = dummyTensor(&.{256}, .bfloat16),
+                    .idx_qk = h8Lin(640, 2048),
+                    .idx_q_norm = dummyTensor(&.{128}, .bfloat16),
+                    .idx_k_norm = dummyTensor(&.{128}, .bfloat16),
+                    .joined_qkvi = h8Lin(9856, 2048),
+                } },
+                .moe = .{
+                    .router = bf16Lin(256, 2048),
+                    .experts = .{ .hint4l = .{
+                        .gu_w = dummyTensor(&.{ 256, 1024, 1024 }, .uint8),
+                        .gu_m = dummyTensor(&.{ 256, 1024, 8 }, .uint64),
+                        .gu_s = dummyTensor(&.{ 256, 8, 1024 }, .float32),
+                        .gu_s_enb = dummyTensor(&.{ 256, 1024, 8 }, .float32),
+                        .dn_w = dummyTensor(&.{ 256, 2048, 256 }, .uint8),
+                        .dn_m = dummyTensor(&.{ 256, 2048, 2 }, .uint64),
+                        .dn_s = dummyTensor(&.{ 256, 2, 2048 }, .float32),
+                        .dn_s_enb = dummyTensor(&.{ 256, 2048, 2 }, .float32),
+                    } },
+                    .shared_gate = h8Lin(512, 2048),
+                    .shared_up = h8Lin(512, 2048),
+                    .shared_gate_up = h8Lin(1024, 2048),
+                    .shared_down = h8Lin(2048, 512),
+                    .shared_expert_gate = bf16Lin(1, 2048),
+                },
+                .ple = null,
+            },
+        };
+        var w: model_weights.LoadedQwen4Weights = undefined;
+        w.final_mixer = h8Hc();
+        w.layers = &layers;
+        w.mtp = null;
+        w.fc_pipelines_prewarmed = false;
+        w.lm_head = h8Lin(248320, 2048);
+        w.lm_head_q2 = .{
+            .wq_q2 = dummyTensor(&.{ 248320, 128 }, .uint32),
+            .ws_q2 = dummyTensor(&.{ 248320, 32 }, .bfloat16),
+            .wb_q2 = dummyTensor(&.{ 248320, 32 }, .bfloat16),
+            .suppress_mask = dummyTensor(&.{248320}, .uint8),
+            .vocab = 248320,
+            .k_dim = 2048,
+        };
+
+        const rt0 = runtimeCompileCount(ctx.dev);
+        const t0 = gpu_step.monotonicNowNs();
+        const n_h4l = try warmModelFixedFcPipelines(ctx.dev, &pcache, cfg, &w, null);
+        const t1 = gpu_step.monotonicNowNs();
+        const rt1 = runtimeCompileCount(ctx.dev);
+        const count_after_h4l = pcache.count();
+        var moe_spec_h4l = moe_spec;
+        moe_spec_h4l.max_m = forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4l);
+        const h4l_moe_warmed = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &pcache, .hint4l, moe_spec_h4l);
+        try testing.expectEqual(@as(u32, 1 + 2 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4l)), h4l_moe_warmed);
+        var m_hc: u32 = 1;
+        while (m_hc <= 8) : (m_hc += 1) {
+            for ([_]bool{ false, true }) |wi| {
+                for ([_]bool{ false, true }) |ww| {
+                    _ = try turbonax_hc.prewarmHcL1UnifiedFc(ctx.dev, &pcache, .hint8, ww, wi, m_hc);
+                }
+                _ = try turbonax_hc.prewarmHcL2UnifiedFc(ctx.dev, &pcache, .hint8, wi, m_hc);
+            }
+        }
+        try testing.expectEqual(count_after_h4l, pcache.count());
+        // Derive expected HINT4L prewarm count from serving policy helpers (2 fewer legacy hint8_moe tasks than HINT8 base).
+        const h4l_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 237 else 235;
+        const expected_h4l: usize = h4l_base +
+            @as(usize, 1 + 2 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4l)) +
+            forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;
+        try testing.expectEqual(expected_h4l, n_h4l);
+        if (served_aot.enabled) try testing.expectEqual(rt0, rt1);
+        std.debug.print("[qwen4-208-warm] HINT4L: fc_warmed={d} (moe_max_m={d}) fc_warm_ms={d:.2} rt_jit={d}\n", .{
+            n_h4l, moe_spec_h4l.max_m, gpu_step.elapsedMs(t0, t1), rt1 -| rt0,
+        });
+    }
+
+    // 3. oQ4e synthetic Qwen4-35B-A3B real-pack layout (Q4-G64 experts + Q8-G128 shared + Q8-G64 HC/attn + BF16 router)
+    {
+        var pcache = qs.PipelineCache.init(alloc);
+        defer pcache.deinit();
+        var oq_cfg = cfg;
+        oq_cfg.gdn_state_f32 = true;
         var layers = [_]model_weights.LayerTensors{
             .{
                 .hc_attn = q8Hc(),
@@ -231,7 +445,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
                     .norm_w = dummyTensor(&.{128}, .bfloat16),
                 } },
                 .moe = .{
-                    .router = q8Lin(256, 2048),
+                    .router = bf16Lin(256, 2048),
                     .experts = .{ .q4_g64 = .{
                         .gu_w = dummyTensor(&.{ 256, 1024, 256 }, .uint32),
                         .gu_s = dummyTensor(&.{ 256, 1024, 32 }, .bfloat16),
@@ -240,9 +454,9 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
                         .dn_s = dummyTensor(&.{ 256, 2048, 8 }, .bfloat16),
                         .dn_b = dummyTensor(&.{ 256, 2048, 8 }, .bfloat16),
                     } },
-                    .shared_gate = q4Lin(512, 2048),
-                    .shared_up = q4Lin(512, 2048),
-                    .shared_down = q4Lin(2048, 512),
+                    .shared_gate = q8g128Lin(512, 2048),
+                    .shared_up = q8g128Lin(512, 2048),
+                    .shared_down = q8g128Lin(2048, 512),
                     .shared_expert_gate = q8Lin(1, 2048),
                 },
                 .ple = null,
@@ -262,7 +476,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
                     .idx_k_norm = dummyTensor(&.{128}, .bfloat16),
                 } },
                 .moe = .{
-                    .router = q8Lin(256, 2048),
+                    .router = bf16Lin(256, 2048),
                     .experts = .{ .q4_g64 = .{
                         .gu_w = dummyTensor(&.{ 256, 1024, 256 }, .uint32),
                         .gu_s = dummyTensor(&.{ 256, 1024, 32 }, .bfloat16),
@@ -271,9 +485,9 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
                         .dn_s = dummyTensor(&.{ 256, 2048, 8 }, .bfloat16),
                         .dn_b = dummyTensor(&.{ 256, 2048, 8 }, .bfloat16),
                     } },
-                    .shared_gate = q4Lin(512, 2048),
-                    .shared_up = q4Lin(512, 2048),
-                    .shared_down = q4Lin(2048, 512),
+                    .shared_gate = q8g128Lin(512, 2048),
+                    .shared_up = q8g128Lin(512, 2048),
+                    .shared_down = q8g128Lin(2048, 512),
                     .shared_expert_gate = q8Lin(1, 2048),
                 },
                 .ple = null,
@@ -289,13 +503,53 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
 
         const rt0 = runtimeCompileCount(ctx.dev);
         const t0 = gpu_step.monotonicNowNs();
-        const n_oq = try warmModelFixedFcPipelines(ctx.dev, &pcache, cfg, &w, null);
+        const n_oq = try warmModelFixedFcPipelines(ctx.dev, &pcache, oq_cfg, &w, null);
         const t1 = gpu_step.monotonicNowNs();
         const rt1 = runtimeCompileCount(ctx.dev);
-        try testing.expectEqual(@as(usize, 16), n_oq);
+        // Verify every active unified oQ4e graph across MoE (6), GDN (2), QSA (9), and HC (L1+L2 .q8g64 M=1..8)
+        // is ALREADY cached with zero additional PSO creations.
+        const count_after_oq = pcache.count();
+        var moe_spec_oq = moe_spec;
+        moe_spec_oq.max_m = forward_dataflow.MoeServingPolicy.maxUnifiedM(.oq4e);
+        const oq_moe_warmed = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &pcache, .oq4e, moe_spec_oq);
+        try testing.expectEqual(@as(u32, 2 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.oq4e) + 4), oq_moe_warmed);
+        _ = try turbonax_gdn.prewarmNormGateUnifiedBf16Fc(ctx.dev, &pcache, .{ .hv = 32, .head_dim = 128, .z_off = 0, .z_stride = 4096, .eps_bits = eps_bits });
+        _ = try turbonax_gdn.prewarmNormGateUnifiedBf16Fc(ctx.dev, &pcache, .{ .hv = 32, .head_dim = 128, .z_off = 8192, .z_stride = 12288, .eps_bits = eps_bits });
+        _ = try turbonax_qsa.prewarmPoolKPrepWithTail(ctx.dev, &pcache, 4, @min(@as(u32, 128), oq_cfg.rotaryDims()));
+        for ([_]u32{ 64, 65 }) |ns| {
+            _ = try turbonax_qsa.prewarmDecodeMergeGate(ctx.dev, &pcache, .bf16, turbonax_qsa.qsa_unified.OUT_DIM, .pre_sigmoid_bf16, ns);
+        }
+        for (forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(false)) |ge| {
+            _ = try turbonax_qsa.prewarmAttnGateEpilogue(ctx.dev, &pcache, ge.epi, turbonax_qsa.qsa_unified.OUT_DIM, ge.gate_mode, ge.rpt);
+        }
+        _ = try turbonax_qsa.prewarmDenseSdpaUnifiedChains(ctx.dev, &pcache, .plan1, false, false);
+        _ = try turbonax_qsa.prewarmDenseSdpaUnifiedChains(ctx.dev, &pcache, .plan2, false, false);
+        _ = try turbonax_qsa.prewarmDenseSdpaUnifiedCombine(ctx.dev, &pcache, .plan1, .bf16, turbonax_qsa.qsa_unified.OUT_DIM, .pre_sigmoid_bf16);
+        _ = try turbonax_qsa.prewarmDenseSdpaUnifiedCombine(ctx.dev, &pcache, .plan2, .bf16, turbonax_qsa.qsa_unified.OUT_DIM, .pre_sigmoid_bf16);
+        var m_hc: u32 = 1;
+        while (m_hc <= 8) : (m_hc += 1) {
+            for ([_]bool{ false, true }) |wi| {
+                for ([_]bool{ false, true }) |ww| {
+                    _ = try turbonax_hc.prewarmHcL1UnifiedFc(ctx.dev, &pcache, .q8g64, ww, wi, m_hc);
+                }
+                _ = try turbonax_hc.prewarmHcL2UnifiedFc(ctx.dev, &pcache, .q8g64, wi, m_hc);
+            }
+        }
+        try testing.expectEqual(count_after_oq, pcache.count());
+        // Derive expected oQ4e prewarm count from serving policy helpers:
+        // base = 44 (2 q4_moe + 3 q8_single + 2 q8_group4_m1 + 1 qsa_decode_parts + 1 qsa_prep_idx_q
+        // + 4 qsa_select_packed + 2 gdn_norm_gate_u_bf16 + 7 other qsa_unified + 22 hc_unified),
+        // MoE Form 1 = 2 * maxUnifiedM(.oq4e) + 4 (=6), QSA gate epi = gateEpiloguePrewarmSpecs(false).len (=2).
+        const expected_oq: usize = 44 +
+            @as(usize, 2 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.oq4e) + 4) +
+            forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(false).len;
+        try testing.expectEqual(expected_oq, n_oq);
         if (served_aot.enabled) try testing.expectEqual(rt0, rt1);
-        std.debug.print("[qwen4-73-warm] oQ4e: fc_warmed={d} fc_warm_ms={d:.2} rt_jit={d}\n", .{ n_oq, gpu_step.elapsedMs(t0, t1), rt1 -| rt0 });
+        std.debug.print("[qwen4-208-warm] oQ4e: fc_warmed={d} (moe_max_m={d}) fc_warm_ms={d:.2} rt_jit={d}\n", .{
+            n_oq, moe_spec_oq.max_m, gpu_step.elapsedMs(t0, t1), rt1 -| rt0,
+        });
     }
+    _ = q4Lin;
 }
 
 test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and matches runtime 0-ULP after warmModelFixedFcPipelines" {
@@ -440,14 +694,6 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
                 .variant = .auto,
                 .floor_s = 1e-20,
             }));
-            try testing.expectError(error.PipelineNotPrepared, turbonax_gdn.encodeNormGateRotFc(ctx.dev, &fc_cache, &enc, .{
-                .y_in = gdn_y,
-                .z_buf = gdn_z,
-                .norm_w = gdn_nw,
-                .x_rot_out = gdn_rot_fc,
-                .z_off = 0,
-                .eps = cfg.rms_norm_eps,
-            }));
             enc.end();
         }
 
@@ -473,7 +719,7 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
                 .variant = .auto,
                 .floor_s = 1e-20,
             });
-            _ = try turbonax_gdn.encodeNormGateRot(ctx.dev, &ctx.pipelines, &enc, .{
+            _ = try turbonax_gdn.encodeNormGateUnifiedRot(ctx.dev, &ctx.pipelines, &enc, .{
                 .y_in = gdn_y,
                 .z_buf = gdn_z,
                 .norm_w = gdn_nw,
@@ -502,7 +748,7 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
                 .variant = .auto,
                 .floor_s = 1e-20,
             });
-            _ = try turbonax_gdn.encodeNormGateRotFc(ctx.dev, &fc_cache, &enc, .{
+            _ = try turbonax_gdn.encodeNormGateUnifiedRotFc(ctx.dev, &fc_cache, &enc, .{
                 .y_in = gdn_y,
                 .z_buf = gdn_z,
                 .norm_w = gdn_nw,
@@ -600,18 +846,12 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
                 .biases = bi_q4,
                 .y_out = y_q4_fc,
             }));
-            try testing.expectError(error.PipelineNotPrepared, turbonax_gdn.encodeBf16GdnNormGateFc(ctx.dev, &fc_cache, &enc, .{
-                .y_in = gdn_y,
-                .z_in = gdn_z,
-                .norm_w = gdn_nw,
-                .y_out = gdn_out_fc,
-                .eps = cfg.rms_norm_eps,
-            }));
             enc.end();
         }
 
         const n_warmed = try warmModelFixedFcPipelines(ctx.dev, &fc_cache, cfg, &w, null);
-        try testing.expectEqual(@as(usize, 2), n_warmed);
+        // 1 q4_row_inv + 2 unified gdn_norm_gate_u_bf16 (z_off=0 & 8192)
+        try testing.expectEqual(@as(usize, 3), n_warmed);
         const count_after_warm = fc_cache.count();
 
         {
@@ -620,11 +860,12 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
             var enc = try cb.beginComputeConcurrent();
             var ac: linear_dispatch.ActCache = .{};
             try linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x_q4, q4_lin, y_q4_rt, &ac, .{ .require_fc = false });
-            _ = try turbonax_gdn.encodeBf16GdnNormGate(ctx.dev, &ctx.pipelines, &enc, .{
+            _ = try turbonax_gdn.encodeNormGateUnifiedBf16(ctx.dev, &ctx.pipelines, &enc, .{
                 .y_in = gdn_y,
-                .z_in = gdn_z,
+                .z_buf = gdn_z,
                 .norm_w = gdn_nw,
                 .y_out = gdn_out_rt,
+                .z_off = 0,
                 .eps = cfg.rms_norm_eps,
             });
             enc.end();
@@ -637,11 +878,12 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
             var enc = try cb.beginComputeConcurrent();
             var ac: linear_dispatch.ActCache = .{};
             try linear_dispatch.encodeLinear(ctx.dev, &fc_cache, &enc, x_q4, q4_lin, y_q4_fc, &ac, .{ .require_fc = true });
-            _ = try turbonax_gdn.encodeBf16GdnNormGateFc(ctx.dev, &fc_cache, &enc, .{
+            _ = try turbonax_gdn.encodeNormGateUnifiedBf16Fc(ctx.dev, &fc_cache, &enc, .{
                 .y_in = gdn_y,
-                .z_in = gdn_z,
+                .z_buf = gdn_z,
                 .norm_w = gdn_nw,
                 .y_out = gdn_out_fc,
+                .z_off = 0,
                 .eps = cfg.rms_norm_eps,
             });
             enc.end();
@@ -824,17 +1066,27 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
         var fc_cache = qs.PipelineCache.init(alloc);
         defer fc_cache.deinit();
 
-        const d1_spec_fc: turbonax_gdn.decode_1disp.Decode1DispSpec = .{
-            .qkv = d1_qkvz, .a_in = d1_a, .b_in = d1_b, .conv_state = d1_cs, .state_in = d1_st,
-            .conv_w = d1_cw, .a_log = d1_al, .dt_bias = d1_dt, .q_scale = d1_qs, .k_scale = d1_ks,
-            .z_buf = d1_qkvz, .norm_w = d1_nw, .x_rot = d1_xr_fc, .conv_out = d1_co_fc, .state_out = d1_so_fc,
-            .a_off = 0, .b_off = 0, .z_off = 8192, .eps = cfg.rms_norm_eps,
+        const d1_y_rt = try arena.allocTensor(&.{ 1, 32, 128 }, .bfloat16);
+        const d1_y_fc = try arena.allocTensor(&.{ 1, 32, 128 }, .bfloat16);
+        const d1_spec_fc: turbonax_gdn.StepSplit4Decode2DispSpec = .{
+            .step = .{
+                .qkv = d1_qkvz, .a_in = d1_a, .b_in = d1_b, .conv_state = d1_cs, .state_in = d1_st,
+                .conv_w = d1_cw, .a_log = d1_al, .dt_bias = d1_dt, .q_scale = d1_qs, .k_scale = d1_ks,
+                .y_out = d1_y_fc, .conv_out = d1_co_fc, .state_out = d1_so_fc,
+                .a_off = 0, .b_off = 0,
+            },
+            .z_buf = d1_qkvz,
+            .norm_w = d1_nw,
+            .out = d1_xr_fc,
+            .epilogue = .fwht256_rot,
+            .z_off = 8192,
+            .eps = cfg.rms_norm_eps,
         };
-        const hc0_spec_fc: turbonax_hc.HcL2U2vSpec = .{
-            .down_part = hc_dp, .up_q = hc_uq, .up_s = hc_us, .n4 = hc_n4, .mixed = hc_mx0_fc,
+        const hc0_spec_fc: turbonax_hc.HcL2UnifiedSpec = .{
+            .quant = .hint8, .down_part = hc_dp, .up_w = hc_uq, .up_s = hc_us, .n4 = hc_n4, .mixed = hc_mx0_fc,
         };
-        const hc1_spec_fc: turbonax_hc.HcL2U2vSpec = .{
-            .down_part = hc_dp, .up_q = hc_uq, .up_s = hc_us, .n4 = hc_n4, .inj_part = hc_ip, .mixed = hc_mx1_fc, .inj = hc_ij1_fc,
+        const hc1_spec_fc: turbonax_hc.HcL2UnifiedSpec = .{
+            .quant = .hint8, .down_part = hc_dp, .up_w = hc_uq, .up_s = hc_us, .n4 = hc_n4, .inj_part = hc_ip, .mixed = hc_mx1_fc, .inj = hc_ij1_fc,
         };
         const qsa_spec_fc: turbonax_qsa.decode.DecodePartsSpec = .{
             .q = qsa_q, .k = qsa_k, .v = qsa_v, .blocks = qsa_bl, .pacc = qsa_pa_fc, .pml = qsa_ml_fc,
@@ -844,14 +1096,11 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
             .m_rows = 1, .k_dim = q2_k, .n_tot = q2_vocab, .vocab = q2_vocab, .num_tgs = q2_tgs, .topk = 1, .need_lse = true,
         };
 
-        // 3a. Before prewarm: every FC dispatcher refuses with PipelineNotPrepared.
+        // 3a. Before prewarm: fail-closed FC dispatchers refuse with PipelineNotPrepared.
         {
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
             var enc = try cb.beginComputeConcurrent();
-            try testing.expectError(error.PipelineNotPrepared, turbonax_gdn.encodeDecode1DispStridedFc(ctx.dev, &fc_cache, &enc, d1_spec_fc));
-            try testing.expectError(error.PipelineNotPrepared, turbonax_hc.encodeHcL2U2vFc(ctx.dev, &fc_cache, &enc, hc0_spec_fc));
-            try testing.expectError(error.PipelineNotPrepared, turbonax_hc.encodeHcL2U2vFc(ctx.dev, &fc_cache, &enc, hc1_spec_fc));
             try testing.expectError(error.PipelineNotPrepared, turbonax_qsa.encodeDecodePartsFc(ctx.dev, &fc_cache, &enc, qsa_spec_fc));
             if (forward_dataflow.q2RerankK32Enabled()) {
                 try testing.expectError(error.PipelineNotPrepared, turbonax_nax_int8.q2_lm_head.encodeQ2RerankBlkLseFc(
@@ -865,12 +1114,13 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
         try testing.expect(n_warmed > 0);
         const count_after_warm = fc_cache.count();
 
-        // 3b. Runtime baseline vs fail-closed FC path.
+        // 3b. Runtime baseline vs fail-closed / prewarmed unified FC path.
         {
             var d1_spec_rt = d1_spec_fc;
-            d1_spec_rt.x_rot = d1_xr_rt;
-            d1_spec_rt.conv_out = d1_co_rt;
-            d1_spec_rt.state_out = d1_so_rt;
+            d1_spec_rt.step.y_out = d1_y_rt;
+            d1_spec_rt.out = d1_xr_rt;
+            d1_spec_rt.step.conv_out = d1_co_rt;
+            d1_spec_rt.step.state_out = d1_so_rt;
             var hc0_spec_rt = hc0_spec_fc;
             hc0_spec_rt.mixed = hc_mx0_rt;
             var hc1_spec_rt = hc1_spec_fc;
@@ -883,9 +1133,9 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
             var enc = try cb.beginComputeConcurrent();
-            _ = try turbonax_gdn.encodeDecode1DispStrided(ctx.dev, &ctx.pipelines, &enc, d1_spec_rt);
-            _ = try turbonax_hc.encodeHcL2U2v(ctx.dev, &ctx.pipelines, &enc, hc0_spec_rt);
-            _ = try turbonax_hc.encodeHcL2U2v(ctx.dev, &ctx.pipelines, &enc, hc1_spec_rt);
+            _ = try fc_dispatch.encodeGdnStepSplit4Decode2Disp(ctx.dev, &ctx.pipelines, &enc, d1_spec_rt, false);
+            _ = try fc_dispatch.encodeHcL2Unified(ctx.dev, &ctx.pipelines, &enc, hc0_spec_rt, false);
+            _ = try fc_dispatch.encodeHcL2Unified(ctx.dev, &ctx.pipelines, &enc, hc1_spec_rt, false);
             _ = try turbonax_qsa.encodeDecodeParts(ctx.dev, &ctx.pipelines, &enc, qsa_spec_rt);
             if (forward_dataflow.q2RerankK32Enabled()) {
                 const pso_q2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_nax_int8.q2_lm_head.q2_rerank_blk_lse_bundle);
@@ -900,9 +1150,9 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
             var enc = try cb.beginComputeConcurrent();
-            _ = try turbonax_gdn.encodeDecode1DispStridedFc(ctx.dev, &fc_cache, &enc, d1_spec_fc);
-            _ = try turbonax_hc.encodeHcL2U2vFc(ctx.dev, &fc_cache, &enc, hc0_spec_fc);
-            _ = try turbonax_hc.encodeHcL2U2vFc(ctx.dev, &fc_cache, &enc, hc1_spec_fc);
+            _ = try fc_dispatch.encodeGdnStepSplit4Decode2Disp(ctx.dev, &fc_cache, &enc, d1_spec_fc, true);
+            _ = try fc_dispatch.encodeHcL2Unified(ctx.dev, &fc_cache, &enc, hc0_spec_fc, true);
+            _ = try fc_dispatch.encodeHcL2Unified(ctx.dev, &fc_cache, &enc, hc1_spec_fc, true);
             _ = try turbonax_qsa.encodeDecodePartsFc(ctx.dev, &fc_cache, &enc, qsa_spec_fc);
             if (forward_dataflow.q2RerankK32Enabled()) {
                 try turbonax_nax_int8.q2_lm_head.encodeQ2RerankBlkLseFc(
@@ -1030,7 +1280,7 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
             enc.end();
         }
         const n_warmed = try warmModelFixedFcPipelines(ctx.dev, &fc_cache, cfg, &w, null);
-        try testing.expectEqual(@as(usize, 4), n_warmed); // single r1/r2/r4 + Group4 M=1
+        try testing.expectEqual(@as(usize, 5), n_warmed); // single r1/r2/r4 + Group4 M=1 + QsaPoolKPrepWithTail
         const count_after_warm = fc_cache.count();
 
         {
@@ -1166,11 +1416,12 @@ test "fc_dispatch: late specialization on prewarm miss succeeds from metallib wi
             .variant = .auto,
             .floor_s = 1e-20,
         }, false);
-        _ = try fc_dispatch.encodeGdnBf16NormGate(ctx.dev, &ctx.pipelines, &enc, .{
+        _ = try fc_dispatch.encodeGdnNormGateUnifiedBf16(ctx.dev, &ctx.pipelines, &enc, .{
             .y_in = gdn_y,
-            .z_in = gdn_z,
+            .z_buf = gdn_z,
             .norm_w = gdn_nw,
             .y_out = gdn_out_rt,
+            .z_off = 0,
             .eps = 1e-6,
         }, false);
         enc.end();
@@ -1202,11 +1453,12 @@ test "fc_dispatch: late specialization on prewarm miss succeeds from metallib wi
             .variant = .auto,
             .floor_s = 1e-20,
         }, true);
-        _ = try fc_dispatch.encodeGdnBf16NormGate(ctx.dev, &fc_cache, &enc, .{
+        _ = try fc_dispatch.encodeGdnNormGateUnifiedBf16(ctx.dev, &fc_cache, &enc, .{
             .y_in = gdn_y,
-            .z_in = gdn_z,
+            .z_buf = gdn_z,
             .norm_w = gdn_nw,
             .y_out = gdn_out_fc,
+            .z_off = 0,
             .eps = 1e-6,
         }, true);
         enc.end();
@@ -1244,11 +1496,12 @@ test "fc_dispatch: late specialization on prewarm miss succeeds from metallib wi
             .variant = .auto,
             .floor_s = 1e-20,
         }, true);
-        _ = try fc_dispatch.encodeGdnBf16NormGate(ctx.dev, &fc_cache, &enc, .{
+        _ = try fc_dispatch.encodeGdnNormGateUnifiedBf16(ctx.dev, &fc_cache, &enc, .{
             .y_in = gdn_y,
-            .z_in = gdn_z,
+            .z_buf = gdn_z,
             .norm_w = gdn_nw,
             .y_out = gdn_out_fc,
+            .z_off = 0,
             .eps = 1e-6,
         }, true);
         enc.end();
@@ -1589,8 +1842,8 @@ test "fc_dispatch: late specialization on prewarm miss succeeds from metallib wi
 }
 
 const SERVED_TEST_VOCAB: usize = 512;
-const SERVED_TEST_CTX: u32 = 256;
-const SERVED_TEST_CHUNK: u32 = 32;
+const SERVED_TEST_CTX: u32 = 384;
+const SERVED_TEST_CHUNK: u32 = 64;
 const HINT8_SERVED_CTX: u32 = 2304;
 const HINT8_SERVED_CHUNK: u32 = 72;
 const SERVED_TEST_DF2_WIN: u32 = 64;
@@ -1741,6 +1994,54 @@ const Hint8ServedBuilder = struct {
             .shared_expert_gate = .{ .bf16 = sg },
         };
     }
+
+    fn moeHint4l(self: Hint8ServedBuilder, ctx: *qs.Context) !model_weights.MoeTensorBlock {
+        const a = self.a;
+        const router = try self.bf16(&.{ 2048, 256 }, 0, 0.15);
+        const router_ek = try self.transposed(router);
+        const sg = try self.bf16(&.{ 1, 2048 }, 0, 0.04);
+        const router_q = try a.allocTensor(&.{ 256, 2048 }, .int8);
+        const router_s = try a.allocTensor(&.{ 8, 256 }, .float32);
+        const sg_rot = try a.allocTensor(&.{2048}, .float32);
+        var s = try gpu_step.StepScope.begin(ctx, null);
+        errdefer s.abort();
+        _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &s.enc, .{ .x = router_ek, .q = router_q, .s = router_s, .variant = .r1 });
+        _ = try turbonax_quant.encodeHint8Rot(ctx.dev, &ctx.pipelines, &s.enc, .{ .x = sg, .x_rot = try viewTensorAt(sg_rot, 0, &.{ 1, 2048 }, .float32) });
+        _ = try s.commitAndWait();
+
+        const gu_w = try a.allocTensor(&.{ 256, 1024, 1024 }, .uint8);
+        self.r.bytes(gu_w.hostSlice(u8).?);
+        const gu_m = try a.allocTensor(&.{ 256, 1024, 8 }, .uint64);
+        @memset(gu_m.hostSlice(u64).?, 0x1111_1111_1111_1111);
+        const dn_w = try a.allocTensor(&.{ 256, 2048, 256 }, .uint8);
+        self.r.bytes(dn_w.hostSlice(u8).?);
+        const dn_m = try a.allocTensor(&.{ 256, 2048, 2 }, .uint64);
+        @memset(dn_m.hostSlice(u64).?, 0x1111_1111_1111_1111);
+
+        const gu = try self.h8(1024, 2048, 0.0006);
+        return .{
+            .router = .{ .bf16 = router },
+            .router_ek = router_ek,
+            .router_q = router_q,
+            .router_s = router_s,
+            .sg_rot_f32 = sg_rot,
+            .experts = .{ .hint4l = .{
+                .gu_w = gu_w,
+                .gu_m = gu_m,
+                .gu_s = try self.f32Const(&.{ 256, 8, 1024 }, 0.0015),
+                .gu_s_enb = try self.f32Const(&.{ 256, 1024, 8 }, 0.0015),
+                .dn_w = dn_w,
+                .dn_m = dn_m,
+                .dn_s = try self.f32Const(&.{ 256, 2, 2048 }, 0.0015),
+                .dn_s_enb = try self.f32Const(&.{ 256, 2048, 2 }, 0.0015),
+            } },
+            .shared_gate = try self.part(gu, 0, 512),
+            .shared_up = try self.part(gu, 512, 512),
+            .shared_gate_up = gu,
+            .shared_down = try self.h8(2048, 512, 0.0006),
+            .shared_expert_gate = .{ .bf16 = sg },
+        };
+    }
 };
 
 const SynthTensor = struct {
@@ -1793,15 +2094,16 @@ fn writeSynthSafetensors(
     try f.writeStreamingAll(io, buf);
 }
 
-test "MetalExecutor: served steps (M=1..12, M=16, MTP observe+draft, DFlash2) on HINT8 and oQ4e hit late_fc_specializations == 0 and rt_jit == 0" {
+test "MetalExecutor: served steps (M=1..16, M=64, MTP observe+draft, DFlash2) on HINT8, HINT4L, and oQ4e hit late_fc_specializations == 0 and rt_jit == 0" {
     const builtin = @import("builtin");
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
     const testing = std.testing;
     const alloc = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
 
-    // ── Part A: HINT8 MetalExecutor (GDN + FullAttn + HINT8 MoE + MTP + DFlash2) ──
-    {
+    // ── Parts A & B: HINT8 and HINT4L MetalExecutor (GDN + FullAttn + Unified MoE + MTP + DFlash2) ──
+    inline for (.{ false, true }) |is_hint4l| {
+        const route_label = if (is_hint4l) "HINT4L" else "HINT8";
         var owns_raw = true;
         var ctx = try qs.Context.init(alloc);
         errdefer if (owns_raw) ctx.deinit();
@@ -1813,7 +2115,7 @@ test "MetalExecutor: served steps (M=1..12, M=16, MTP observe+draft, DFlash2) on
 
         var w_arena = try ctx.createArena(1400 * 1024 * 1024);
         errdefer if (owns_raw) w_arena.deinit();
-        var prng = std.Random.DefaultPrng.init(0x82_5e7f_0001);
+        var prng = std.Random.DefaultPrng.init(if (is_hint4l) 0x82_5e7f_0002 else 0x82_5e7f_0001);
         const m: Hint8ServedBuilder = .{ .a = &w_arena, .r = prng.random() };
 
         const cfg: config.Config = .{
@@ -1835,7 +2137,7 @@ test "MetalExecutor: served steps (M=1..12, M=16, MTP observe+draft, DFlash2) on
             .shared_expert_intermediate_size = 512,
             .gdn_state_f32 = false,
             .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
-            .hint8 = .{ .is_hint4l_experts = false, .block_size = 256, .hadamard = 256 },
+            .hint8 = .{ .is_hint4l_experts = is_hint4l, .block_size = 256, .hadamard = 256 },
         };
 
         const embed = try m.bf16(&.{ SERVED_TEST_VOCAB, 2048 }, 0, 0.25);
@@ -1845,7 +2147,7 @@ test "MetalExecutor: served steps (M=1..12, M=16, MTP observe+draft, DFlash2) on
         const mixer = try m.hc(false);
         const gdn_blk = try m.gdn();
         const full_blk = try m.full();
-        const moe_blk = try m.moeHint8(&ctx);
+        const moe_blk = if (is_hint4l) try m.moeHint4l(&ctx) else try m.moeHint8(&ctx);
         const q_scale = try m.bf16(&.{1}, 1.0 / 128.0, 0);
         const k_scale = try m.bf16(&.{1}, 1.0 / @sqrt(128.0), 0);
 
@@ -2112,6 +2414,8 @@ test "MetalExecutor: served steps (M=1..12, M=16, MTP observe+draft, DFlash2) on
 
         const RunHint8 = struct {
             logits_m12: [SERVED_TEST_VOCAB]f32,
+            logits_verify_lt800: [SERVED_TEST_VOCAB]f32,
+            logits_verify_ge800: [SERVED_TEST_VOCAB]f32,
             logits_df2: [SERVED_TEST_VOCAB]f32,
             logits_sparse: [SERVED_TEST_VOCAB]f32,
             mtp_draft: [4]u32,
@@ -2124,29 +2428,64 @@ test "MetalExecutor: served steps (M=1..12, M=16, MTP observe+draft, DFlash2) on
             ) !@This() {
                 var out: @This() = .{
                     .logits_m12 = undefined,
+                    .logits_verify_lt800 = undefined,
+                    .logits_verify_ge800 = undefined,
                     .logits_df2 = undefined,
                     .logits_sparse = undefined,
                     .mtp_draft = @splat(0),
                     .df2_draft = @splat(0),
                 };
                 var tel: qwen4.call_telemetry.CallTelemetry = .{};
-                const toks16 = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+                var toks64: [64]u32 = undefined;
+                for (&toks64, 0..) |*t, i| t.* = @intCast((i % 250) + 1);
+                const verify_draft = [_]u32{ 31, 37, 41, 43, 47, 53, 59 };
 
                 ex.dflash2 = null;
                 ex.dflash2_slots = &.{};
                 ex.resetSlotStateForce(0);
 
-                // 1. M = 16 prefill (above MAX_COMPILED_BM = 12, exercises QuantB256 + dense narrow + MTP observe).
-                _ = try ex.runForwardStep(0, &toks16, .prefill, true, null, &tel);
+                // 1. M = 64 prefill (exercises GdnNormGateUnifiedQuant, encodeAttnGateMulQuantPrefill, QuantB256, MTP observe).
+                _ = try ex.runForwardStep(0, &toks64, .prefill, true, null, &tel);
 
-                // 2. Every width M = 1..12 (covers decode M=1 GdnDecode1Disp, small-M GDN fallback 2..7 & 9..12,
-                //    all MAX_COMPILED_BM gemv buckets, HcL2U2v bm=1..8, Hint8MoeDecode S1/S2, MTP observe).
+                // 2. Every width M = 1..16 (covers M=1 decode, M=2..8 unified verify/HC/MoE, M=9..12 GEMV+sliced unified,
+                //    M=13..16 sliced unified MoE/HC + GDN quant/norm-gate + encodeAttnGateMulQuantPrefill).
                 var width: usize = 1;
-                while (width <= 12) : (width += 1) {
-                    _ = try ex.runForwardStep(0, toks16[0..width], if (width == 1) .decode_batch else .prefill, true, null, &tel);
+                while (width <= 16) : (width += 1) {
+                    _ = try ex.runForwardStep(0, toks64[0..width], if (width == 1) .decode_batch else .prefill, true, null, &tel);
                 }
                 const r_m12 = @as([*]const f32, @ptrCast(@alignCast(ex.logitsRowPtr(0, 0).?)))[0..SERVED_TEST_VOCAB];
                 @memcpy(&out.logits_m12, r_m12);
+
+                // 2b. Real read-only `.tree_verify` (`verifyLinearChain`) across ALL verify widths M = 2..8
+                //     at `kv_pos < 800` (hits HINT8 MoE 4/5 policy boundary + legacy dense SDPA for M=2..5 + unified dense M=6..8).
+                for (1..verify_draft.len + 1) |d_len| {
+                    _ = try ex.verifyLinearChain(0, 11, verify_draft[0..d_len], null, &tel);
+                    if (d_len == 4) {
+                        const r_v = @as([*]const f32, @ptrCast(@alignCast(ex.logitsRowPtr(0, 4).?)))[0..SERVED_TEST_VOCAB];
+                        @memcpy(&out.logits_verify_lt800, r_v);
+                    }
+                }
+
+                // 2c. Real read-only `.tree_verify` (`verifyLinearChain`) across ALL verify widths M = 2..8
+                //     at `kv_pos == 800` (crosses the QSA dense 799/800 cutoff: M=2..4 & 6..8 unified dense SDPA,
+                //     M=5 legacy dense SDPA + HINT8 small-M MoE).
+                ex.resetSlotStateForce(0);
+                @memset(ex.slot_states[0].kv_k_caches[0].hostSlice(u16).?, 0);
+                @memset(ex.slot_states[0].kv_v_caches[0].hostSlice(u16).?, 0);
+                @memset(ex.slot_states[0].qsa_k_pools[0].hostSlice(u16).?, 0);
+                ex.slot_states[0].kv_pos = forward_dataflow.QsaServingPolicy.HINT_DENSE_KV_CUTOFF;
+                ex.slot_states[0].qsa_nb_cached[0] = forward_dataflow.QsaServingPolicy.HINT_DENSE_KV_CUTOFF / 4;
+                for (1..verify_draft.len + 1) |d_len| {
+                    _ = try ex.verifyLinearChain(0, 13, verify_draft[0..d_len], null, &tel);
+                    if (d_len == 3) {
+                        const r_v = @as([*]const f32, @ptrCast(@alignCast(ex.logitsRowPtr(0, 3).?)))[0..SERVED_TEST_VOCAB];
+                        @memcpy(&out.logits_verify_ge800, r_v);
+                    }
+                }
+
+                // Restore clean post-prefill state for MTP speculative round.
+                ex.resetSlotStateForce(0);
+                _ = try ex.runForwardStep(0, &toks64, .prefill, true, null, &tel);
 
                 // 3. MTP greedy speculative round (MTP observe + MTP draft chain + verify + commit).
                 var verify_toks: [5]u32 = @splat(0);
@@ -2159,7 +2498,7 @@ test "MetalExecutor: served steps (M=1..12, M=16, MTP observe+draft, DFlash2) on
                 ex.dflash2 = dw_val;
                 ex.dflash2_slots = ds_val;
                 ex.resetSlotStateForce(0);
-                _ = try ex.runForwardStep(0, toks16[0..12], .prefill, true, null, &tel);
+                _ = try ex.runForwardStep(0, toks64[0..12], .prefill, true, null, &tel);
                 _ = try ex.runForwardStep(0, &.{19}, .decode_batch, true, null, &tel);
                 const r_df2 = @as([*]const f32, @ptrCast(@alignCast(ex.logitsRowPtr(0, 0).?)))[0..SERVED_TEST_VOCAB];
                 @memcpy(&out.logits_df2, r_df2);
@@ -2168,9 +2507,10 @@ test "MetalExecutor: served steps (M=1..12, M=16, MTP observe+draft, DFlash2) on
                 const df2_commit = [_]u32{ 23, out.df2_draft[0] };
                 try ex.commitSpeculativeRound(0, 1, &df2_commit, null, &tel);
 
-                // 5. Sparse prefill M=66 (prefill_1a m=65 > HC_DEC_MAX_M=64, kv_pos=2052 >= budget+ratio) + sparse decode M=1:
+                // 5. Sparse prefill M=66 (prefill_1a m=65 > HC_DEC_MAX_M=64, kv_pos=2052 >= budget+ratio) + sparse decode M=1
+                //    + sparse verify M=4 & M=5 (across HINT8 MoE 4/5 boundary in sparse QSA regime):
                 //    exercises HcSiluQuantRfPartCore (both with_inj=true & with_inj=false),
-                //    QsaPrepIdxQCore (qk_s1=640, pos_s0=1), and QsaSelectPackedCore (.f16_t128_k512_d8 + .f32_t512_k512_d11).
+                //    QsaPrepIdxQCore (qk_s1=640, pos_s0=1), QsaSelectPackedCore, and QsaDecodeMergeGate.
                 ex.dflash2 = null;
                 ex.dflash2_slots = &.{};
                 ex.resetSlotStateForce(0);
@@ -2182,7 +2522,10 @@ test "MetalExecutor: served steps (M=1..12, M=16, MTP observe+draft, DFlash2) on
                 var toks66: [66]u32 = undefined;
                 for (&toks66, 0..) |*t, i| t.* = @intCast((i * 7 + 3) % SERVED_TEST_VOCAB);
                 _ = try ex.runForwardStep(0, &toks66, .prefill, true, null, &tel);
+                _ = try ex.verifyLinearChain(0, 29, verify_draft[0..3], null, &tel); // M=4 sparse verify
+                _ = try ex.verifyLinearChain(0, 29, verify_draft[0..4], null, &tel); // M=5 sparse verify
                 _ = try ex.runForwardStep(0, &.{29}, .decode_batch, true, null, &tel);
+                _ = try ex.runForwardStep(0, &.{31}, .decode_batch, true, null, &tel);
                 const r_sp = @as([*]const f32, @ptrCast(@alignCast(ex.logitsRowPtr(0, 0).?)))[0..SERVED_TEST_VOCAB];
                 @memcpy(&out.logits_sparse, r_sp);
                 return out;
@@ -2199,7 +2542,7 @@ test "MetalExecutor: served steps (M=1..12, M=16, MTP observe+draft, DFlash2) on
         if (served_aot.enabled) try testing.expectEqual(rt0, rt1);
 
         // Pass 2: unprewarmed cache with `fc_pipelines_prewarmed = true` (no warmModelFixedFcPipelines call)
-        // exercises EVERY reached HINT8/MTP/DFlash2 family's late retry key copy -> late > 0, rt_jit == 0,
+        // exercises EVERY reached HINT/MTP/DFlash2 family's late retry key copy -> late > 0, rt_jit == 0,
         // and 0-ULP bit-identical logits & draft tokens vs Pass 1.
         exec.ctx.pipelines.deinit();
         exec.ctx.pipelines = qs.PipelineCache.init(alloc);
@@ -2211,12 +2554,14 @@ test "MetalExecutor: served steps (M=1..12, M=16, MTP observe+draft, DFlash2) on
         try testing.expect(late2_end > late2_start);
         if (served_aot.enabled) try testing.expectEqual(rt2_start, rt2_end);
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&warm_out.logits_m12), std.mem.sliceAsBytes(&cold_out.logits_m12));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&warm_out.logits_verify_lt800), std.mem.sliceAsBytes(&cold_out.logits_verify_lt800));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&warm_out.logits_verify_ge800), std.mem.sliceAsBytes(&cold_out.logits_verify_ge800));
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&warm_out.logits_df2), std.mem.sliceAsBytes(&cold_out.logits_df2));
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&warm_out.logits_sparse), std.mem.sliceAsBytes(&cold_out.logits_sparse));
         try testing.expectEqualSlices(u32, &warm_out.mtp_draft, &cold_out.mtp_draft);
         try testing.expectEqualSlices(u32, &warm_out.df2_draft, &cold_out.df2_draft);
-        std.debug.print("[qwen4-82-served] HINT8 (M=1..12,16 + MTP + DFlash2): fc_warmed={d} prewarm_late_fc={d} unprewarmed_late_fc={d} rt_jit={d} parity_0ulp=true\n", .{
-            n_warm, late1 - late0, late2_end - late2_start, rt2_end -| rt0,
+        std.debug.print("[qwen4-208-served] {s} (M=1..16,64 + verify M=2..8@<800/>=800/sparse + MTP + DFlash2): fc_warmed={d} prewarm_late_fc={d} unprewarmed_late_fc={d} rt_jit={d} parity_0ulp=true\n", .{
+            route_label, n_warm, late1 - late0, late2_end - late2_start, rt2_end -| rt0,
         });
     }
 
@@ -2294,8 +2639,8 @@ test "MetalExecutor: served steps (M=1..12, M=16, MTP observe+draft, DFlash2) on
             model_dir,
             parsed_cfg,
             .oq4e,
-            SERVED_TEST_CTX,
-            SERVED_TEST_CHUNK,
+            HINT8_SERVED_CTX,
+            HINT8_SERVED_CHUNK,
             1,
             8 * 1024 * 1024 * 1024,
             &ple_ng,
@@ -2306,20 +2651,25 @@ test "MetalExecutor: served steps (M=1..12, M=16, MTP observe+draft, DFlash2) on
 
         const RunOq4e = struct {
             logits_m12: [OQ_VOCAB]f32,
+            logits_plan2: [OQ_VOCAB]f32,
+            logits_sparse: [OQ_VOCAB]f32,
             mtp_draft: [4]u32,
 
             fn execWorkload(ex: *metal_executor.MetalExecutor, ng: *const qwen4.ple_hash.NgramHash) !@This() {
                 var out: @This() = .{
                     .logits_m12 = undefined,
+                    .logits_plan2 = undefined,
+                    .logits_sparse = undefined,
                     .mtp_draft = @splat(0),
                 };
                 var tel: qwen4.call_telemetry.CallTelemetry = .{};
-                const toks16 = [_]u32{ 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59 };
+                var toks64: [64]u32 = undefined;
+                for (&toks64, 0..) |*t, i| t.* = @intCast((i % 250) + 3);
                 ex.resetSlotStateForce(0);
-                _ = try ex.runForwardStep(0, &toks16, .prefill, true, ng, &tel);
+                _ = try ex.runForwardStep(0, &toks64, .prefill, true, ng, &tel);
                 var width: usize = 1;
-                while (width <= 12) : (width += 1) {
-                    _ = try ex.runForwardStep(0, toks16[0..width], if (width == 1) .decode_batch else .prefill, true, ng, &tel);
+                while (width <= 16) : (width += 1) {
+                    _ = try ex.runForwardStep(0, toks64[0..width], if (width == 1) .decode_batch else .prefill, true, ng, &tel);
                 }
                 const r_m12 = @as([*]const f32, @ptrCast(@alignCast(ex.logitsRowPtr(0, 0).?)))[0..OQ_VOCAB];
                 @memcpy(&out.logits_m12, r_m12);
@@ -2328,6 +2678,40 @@ test "MetalExecutor: served steps (M=1..12, M=16, MTP observe+draft, DFlash2) on
                 try testing.expect(mtp_res.n_draft > 0);
                 const mtp_commit = [_]u32{ 61, out.mtp_draft[0] };
                 try ex.commitSpeculativeRound(0, 1, &mtp_commit, ng, &tel);
+
+                // 3. oQ4e Plan-2 & split_p1_p2 dense SDPA: kv_pos=1022 with M=4 straddles
+                //    DENSE_SDPA_TWO_PASS_KEYS=1024 (`split_p1_p2`) and exercises non-zero tail_len=2
+                //    in `PoolKPrepWithTail`; follow-up M=1 decode hits pure `plan2`.
+                ex.resetSlotStateForce(0);
+                @memset(ex.slot_states[0].kv_k_caches[0].hostSlice(u16).?, 0);
+                @memset(ex.slot_states[0].kv_v_caches[0].hostSlice(u16).?, 0);
+                @memset(ex.slot_states[0].qsa_k_pools[0].hostSlice(u16).?, 0);
+                @memset(ex.slot_states[0].qsa_k_raw_tails[0].hostSlice(u16).?, 0);
+                ex.slot_states[0].kv_pos = 1022;
+                ex.slot_states[0].qsa_nb_cached[0] = 1022 / 4;
+                ex.slot_states[0].qsa_k_tail_lens[0] = 1022 % 4;
+                _ = try ex.runForwardStep(0, toks64[0..4], .prefill, true, ng, &tel);
+                _ = try ex.runForwardStep(0, &.{23}, .decode_batch, true, ng, &tel);
+                const r_p2 = @as([*]const f32, @ptrCast(@alignCast(ex.logitsRowPtr(0, 0).?)))[0..OQ_VOCAB];
+                @memcpy(&out.logits_plan2, r_p2);
+
+                // 4. oQ4e sparse prefill M=66 (kv_pos=2052 >= budget+ratio) + sparse decode M=1:
+                //    exercises QsaPrepIdxQ, QsaSelectPacked, QsaDecodeParts, QsaDecodeMergeGate(.bf16),
+                //    QsaAttnGateEpilogue(.bf16), and HcAffineQ8G64PrefillNorm/UpMix.
+                ex.resetSlotStateForce(0);
+                @memset(ex.slot_states[0].kv_k_caches[0].hostSlice(u16).?, 0);
+                @memset(ex.slot_states[0].kv_v_caches[0].hostSlice(u16).?, 0);
+                @memset(ex.slot_states[0].qsa_k_pools[0].hostSlice(u16).?, 0);
+                @memset(ex.slot_states[0].qsa_k_raw_tails[0].hostSlice(u16).?, 0);
+                ex.slot_states[0].kv_pos = 2052;
+                ex.slot_states[0].qsa_nb_cached[0] = 2052 / 4;
+                ex.slot_states[0].qsa_k_tail_lens[0] = 0;
+                var toks66: [66]u32 = undefined;
+                for (&toks66, 0..) |*t, i| t.* = @intCast((i * 7 + 3) % OQ_VOCAB);
+                _ = try ex.runForwardStep(0, &toks66, .prefill, true, ng, &tel);
+                _ = try ex.runForwardStep(0, &.{29}, .decode_batch, true, ng, &tel);
+                const r_sp = @as([*]const f32, @ptrCast(@alignCast(ex.logitsRowPtr(0, 0).?)))[0..OQ_VOCAB];
+                @memcpy(&out.logits_sparse, r_sp);
                 return out;
             }
         };
@@ -2342,7 +2726,7 @@ test "MetalExecutor: served steps (M=1..12, M=16, MTP observe+draft, DFlash2) on
         if (served_aot.enabled) try testing.expectEqual(rt0, rt1);
 
         // Pass 2: empty `PipelineCache` with `fc_pipelines_prewarmed = true` -> exercises every reached
-        // oQ4e/MTP late retry key copy (Q8G64, Group4, Q4RowInv, GdnBf16NormGate, Q4G64Moe S1/S2)
+        // oQ4e/MTP/Plan-2/sparse late retry key copy (Q8G64, Group4, Q4RowInv, Unified MoE/GDN/QSA/HC)
         // with late > 0, rt_jit == 0, and 0-ULP bit-identical logits & draft tokens.
         exec.ctx.pipelines.deinit();
         exec.ctx.pipelines = qs.PipelineCache.init(alloc);
@@ -2354,8 +2738,10 @@ test "MetalExecutor: served steps (M=1..12, M=16, MTP observe+draft, DFlash2) on
         try testing.expect(late2_end > late2_start);
         if (served_aot.enabled) try testing.expectEqual(rt2_start, rt2_end);
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&warm_out.logits_m12), std.mem.sliceAsBytes(&cold_out.logits_m12));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&warm_out.logits_plan2), std.mem.sliceAsBytes(&cold_out.logits_plan2));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&warm_out.logits_sparse), std.mem.sliceAsBytes(&cold_out.logits_sparse));
         try testing.expectEqualSlices(u32, &warm_out.mtp_draft, &cold_out.mtp_draft);
-        std.debug.print("[qwen4-82-served] oQ4e (M=1..12,16 + MTP): prewarm_late_fc={d} unprewarmed_late_fc={d} rt_jit={d} parity_0ulp=true\n", .{
+        std.debug.print("[qwen4-208-served] oQ4e (M=1..16,64 + MTP + Plan2 + Sparse): prewarm_late_fc={d} unprewarmed_late_fc={d} rt_jit={d} parity_0ulp=true\n", .{
             late1 - late0, late2_end - late2_start, rt2_end -| rt0,
         });
     }

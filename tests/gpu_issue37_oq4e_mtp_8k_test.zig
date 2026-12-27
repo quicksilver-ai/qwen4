@@ -1143,6 +1143,7 @@ test "qwen4 (#114) GPU: ScoreDecodeExtra same-step completed block selection and
                     0,
                     plain_cfg,
                     off_r,
+                    false,
                 );
                 enc.memoryBarrierBuffers();
 
@@ -1562,4 +1563,289 @@ test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cu
         try std.testing.expectEqualSlices(u16, st1.draft_stream.hostSlice(u16).?[0..kh], st0.draft_stream.hostSlice(u16).?[0..kh]);
         std.debug.print("[#67 points 2-4] PASS: idx_k 0-ULP, post-commit cursors, M=1 sparse MTP 5-step chain ({any}) 0-ULP vs sequential live-KV\n", .{chain_toks});
     }
+}
+
+// Edges of the serving rules (#208).
+
+const EDGE_TEXT = 72;
+
+/// One greedy request.
+const EdgeRequest = struct {
+    mu: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    done: bool = false,
+    reason: qwen4.engine_entry.Reason = .failed,
+    drafted: u64 = 0,
+    accepted: u64 = 0,
+    toks: [EDGE_TEXT]u32 = @splat(0),
+    len: usize = 0,
+
+    fn onEvent(ctx_ptr: *anyopaque, _: u64, ev: *const qwen4.engine_entry.Event) callconv(.c) qwen4.engine_entry.Action {
+        const st: *EdgeRequest = @ptrCast(@alignCast(ctx_ptr));
+        const io = std.Io.Threaded.global_single_threaded.io();
+        st.mu.lockUncancelable(io);
+        defer st.mu.unlock(io);
+        switch (ev.kind) {
+            .tokens => for (ev.tokensSlice()) |tk| {
+                if (st.len < st.toks.len) {
+                    st.toks[st.len] = tk;
+                    st.len += 1;
+                }
+            },
+            .finished => {
+                st.done = true;
+                st.reason = ev.reason;
+                if (ev.has_stats != 0) {
+                    st.drafted = ev.stats.drafted;
+                    st.accepted = ev.stats.accepted;
+                }
+                st.cond.broadcast(io);
+            },
+            else => {},
+        }
+        return .go;
+    }
+
+    fn run(self: *EdgeRequest, eng: qwen4.engine_entry.Engine, eh: *anyopaque, id: u64, prompt: []const u32, drafts: bool) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.* = .{};
+        try std.testing.expect(eng.submit.?(eh, id, &.{
+            .prompt = qwen4.vtable.Span(u32).of(prompt),
+            .max_tokens = EDGE_TEXT,
+            .no_drafts = !drafts,
+            .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+        }, .{ .ctx = @ptrCast(self), .event = onEvent }).isOk());
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        while (!self.done) self.cond.waitUncancelable(io, &self.mu);
+    }
+};
+
+/// Cancels a request between the check and the commit of one of its draft rounds.
+const EdgeCancel = struct {
+    eng: qwen4.engine_entry.Engine,
+    eh: *anyopaque,
+    at_round: u32 = 0,
+    rounds: u32 = 0,
+
+    fn beforeCommit(ctx_ptr: ?*anyopaque, id: u64) void {
+        const self: *EdgeCancel = @ptrCast(@alignCast(ctx_ptr.?));
+        self.rounds += 1;
+        if (self.rounds == self.at_round) self.eng.cancel.?(self.eh, id);
+    }
+};
+
+/// The text without drafts, with drafts, and with drafts in a slot in which another request was cancelled in a draft
+/// round. With chunks of 64 the last step of the prompt has `(length - 1) % 64` rows.
+fn expectEdgeTexts(eng: qwen4.engine_entry.Engine, eh: *anyopaque, vocab: u32, label: []const u8) !void {
+    var prompt: [4096]u32 = undefined;
+    var other: [2100]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast((i * 19 + 13) % vocab);
+    for (&other, 0..) |*t, i| t.* = @intCast((i * 23 + 5) % vocab);
+    var cancel: EdgeCancel = .{ .eng = eng, .eh = eh };
+    qwen4.engine_entry.setTestBeforeCommitHook(eh, EdgeCancel.beforeCommit, @ptrCast(&cancel));
+    defer qwen4.engine_entry.setTestBeforeCommitHook(eh, null, null);
+
+    var wrong: usize = 0;
+    var id: u64 = 1;
+    // Tails of 9 to 16 rows below 800, then starts from which the text runs over 800, 1024, 2048, 2052 and 4096.
+    const starts = [_]usize{ 714, 715, 716, 717, 718, 719, 720, 721, 778, 785, 970, 973, 976, 1994, 1997, 2000, 2001, 4042, 4048 };
+    for (starts, 0..) |plen, i| {
+        var plain: EdgeRequest = .{};
+        try plain.run(eng, eh, id, prompt[0..plen], false);
+        try std.testing.expectEqual(qwen4.engine_entry.Reason.length, plain.reason);
+        var drafted: EdgeRequest = .{};
+        try drafted.run(eng, eh, id + 1, prompt[0..plen], true);
+        try std.testing.expectEqual(qwen4.engine_entry.Reason.length, drafted.reason);
+        try std.testing.expect(drafted.drafted > 0);
+
+        cancel.rounds = 0;
+        cancel.at_round = @intCast(1 + i % 3);
+        var stopped: EdgeRequest = .{};
+        try stopped.run(eng, eh, id + 2, other[0 .. other.len - i], true);
+        cancel.at_round = 0;
+        try std.testing.expectEqual(qwen4.engine_entry.Reason.cancelled, stopped.reason);
+        var again: EdgeRequest = .{};
+        try again.run(eng, eh, id + 3, prompt[0..plen], true);
+        try std.testing.expectEqual(qwen4.engine_entry.Reason.length, again.reason);
+        id += 4;
+
+        const same = std.mem.eql(u32, &plain.toks, &drafted.toks);
+        const same_again = std.mem.eql(u32, &plain.toks, &again.toks);
+        wrong += @intFromBool(!same) + @as(usize, @intFromBool(!same_again));
+        std.debug.print("[edges] {s} prompt {d} (last step {d} rows): text {x:0>16}, {d} of {d} drafts accepted, with drafts {s}, after a cancelled request {s}\n", .{
+            label, plen, (plen - 1) % 64, std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(&plain.toks)), drafted.accepted, drafted.drafted,
+            if (same) "same" else "DIFFERENT", if (same_again) "same" else "DIFFERENT",
+        });
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
+fn withOq4eEdgePack(body: *const fn (model_dir: []const u8, cfg_json: []const u8) anyerror!void) !void {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var probe_ctx = qs.Context.init(alloc) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    const ok_nax = probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax();
+    probe_ctx.deinit();
+    if (!ok_nax) return error.SkipZigTest;
+
+    const depth = SavedEnv.save("MLX_SERVE_QWEN4_MTP_DEPTH");
+    defer depth.restore();
+    const ladder = SavedEnv.save("MLX_SERVE_QWEN4_ROUND_LADDER");
+    defer ladder.restore();
+    _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "4", 1);
+    _ = setenv("MLX_SERVE_QWEN4_ROUND_LADDER", "10;10,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000,1000;10.5,10.5,11,11.5,12", 1);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg_json = try buildOq4eMtpPack(alloc, io, tmp.dir);
+    defer alloc.free(cfg_json);
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(model_dir);
+    try body(model_dir, cfg_json);
+}
+
+test "edges: oQ4e text with drafts is the text without, over every kernel limit and in a used slot" {
+    try withOq4eEdgePack(struct {
+        fn body(model_dir: []const u8, cfg_json: []const u8) anyerror!void {
+            var dummy: u8 = 0;
+            const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy), .log = noopLog, .wake = noopWake };
+            const eng = qwen4.engine_entry.loadEngineV2();
+            var info: qwen4.engine_entry.Info = .{};
+            var v: qwen4.engine_entry.Verdict = .{};
+            const eh = eng.open.?(&.{
+                .model_dir = qwen4.vtable.Str.of(model_dir),
+                .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+                .config_json = qwen4.vtable.Str.of(cfg_json),
+                .context = 4400,
+                .max_concurrent = 1,
+                .memory_budget = 16 * 1024 * 1024 * 1024,
+                .settings_json = .{},
+                .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":64}"),
+                .host = &host,
+            }, &info, &v) orelse {
+                std.debug.print("open failed: {s}\n", .{v.whySlice()});
+                return error.TestUnexpectedResult;
+            };
+            defer eng.close.?(eh);
+            try std.testing.expect(info.caps.drafts);
+            try expectEdgeTexts(eng, eh, VOCAB, "oq4e");
+        }
+    }.body);
+}
+
+test "edges: oQ4e check steps of 2 to 8 rows on both sides of every kernel limit" {
+    try withOq4eEdgePack(struct {
+        fn body(model_dir: []const u8, cfg_json: []const u8) anyerror!void {
+            const vt = qwen4.vtable.loadVtableV3();
+            const h = try openOq4eMtp(vt, model_dir, cfg_json, 8300);
+            defer vt.close.?(h);
+            const prompt = try std.testing.allocator.alloc(u32, 8192);
+            defer std.testing.allocator.free(prompt);
+            for (prompt, 0..) |*t, i| t.* = @intCast((i * 19 + 13) % VOCAB);
+            const toks = [_]u32{ 90, 17, 31, 47, 61, 79, 97, 113 };
+            var wrong: usize = 0;
+            var steps: usize = 0;
+            for ([_]u32{ 1, 3, 8, 255, 256, 795, 797, 798, 799, 800, 1016, 1017, 1020, 1021, 1022, 1023, 1024, 1025, 2040, 2043, 2044, 2047, 2048, 2049, 2052, 2053, 4088, 4091, 4092, 4093, 4094, 4095, 4096, 8191, 8192 }) |kv| {
+                const slot = try prefillSlot(vt, h, prompt[0..kv]);
+                defer vt.free_slot.?(h, slot, 0, 0);
+                const sl: u32 = @intCast(slot);
+                // Check steps change nothing, so all of them and plain decode can use one slot.
+                var got: [9][8][VOCAB]f32 = undefined;
+                for (2..9) |n| {
+                    var rows: [8]?[]const f32 = @splat(null);
+                    const ok = qwen4.vtable.verifyLinearSlice(h, sl, toks[0], qwen4.vtable.Span(u32).of(toks[1..n]), &rows).isOk();
+                    try std.testing.expectEqual(kv >= 2051 or kv + n < 2052, ok);
+                    if (!ok) continue;
+                    steps += 1;
+                    for (got[n][0..n], rows[0..n]) |*g, r| @memcpy(g, r.?[0..VOCAB]);
+                }
+                for (toks, 0..) |tok, ri| {
+                    var row: ?[]const f32 = null;
+                    try std.testing.expect(qwen4.vtable.decodeStepSlice(h, sl, tok, &row).isOk());
+                    for (@max(ri + 1, 2)..9) |n| {
+                        if (!(kv >= 2051 or kv + n < 2052)) continue;
+                        if (std.mem.eql(u8, std.mem.sliceAsBytes(row.?[0..VOCAB]), std.mem.asBytes(&got[n][ri]))) continue;
+                        wrong += 1;
+                        std.debug.print("[edges] oq4e, at {d} tokens, {d} rows: row {d} differs from plain decode\n", .{ kv, n, ri });
+                    }
+                }
+            }
+            std.debug.print("[edges] oq4e: {d} check steps, {d} wrong rows\n", .{ steps, wrong });
+            try std.testing.expectEqual(@as(usize, 0), wrong);
+        }
+    }.body);
+}
+
+test "edges: oQ4e commits of partly accepted drafts over every kernel limit, in a slot that is used again" {
+    try withOq4eEdgePack(struct {
+        const ROUNDS = 60;
+
+        fn body(model_dir: []const u8, cfg_json: []const u8) anyerror!void {
+            const vt = qwen4.vtable.loadVtableV3();
+            const h = try openOq4eMtp(vt, model_dir, cfg_json, 4600);
+            defer vt.close.?(h);
+            var prng = std.Random.DefaultPrng.init(0x208_3000);
+            const r = prng.random();
+            var prompt: [4085]u32 = undefined;
+            for (&prompt, 0..) |*t, i| t.* = @intCast((i * 19 + 13) % VOCAB);
+            var wrong: usize = 0;
+            var commits: usize = 0;
+            var partial: usize = 0;
+            for ([_]u32{ 9, 760, 790, 985, 1010, 1990, 2020, 4060, 4085 }) |start| {
+                var toks: [ROUNDS * 8]u32 = undefined;
+                var hashes: [ROUNDS * 8]u64 = undefined;
+                var len: usize = 0;
+                {
+                    const slot = try prefillSlot(vt, h, prompt[0..start]);
+                    defer vt.free_slot.?(h, slot, 0, 0);
+                    const sl: u32 = @intCast(slot);
+                    for (0..ROUNDS + 1) |round| {
+                        const kv: u32 = @intCast(start + len);
+                        const most: u32 = @min(qwen4.vtable.maxDraftAt(h, kv), 7);
+                        var step: [8]u32 = undefined;
+                        for (&step) |*t| t.* = r.uintLessThan(u32, VOCAB);
+                        if (most == 0) {
+                            if (round == ROUNDS) break;
+                            var row: ?[]const f32 = null;
+                            try std.testing.expect(qwen4.vtable.decodeStepSlice(h, sl, step[0], &row).isOk());
+                            toks[len] = step[0];
+                            hashes[len] = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(row.?[0..VOCAB]));
+                            len += 1;
+                            continue;
+                        }
+                        const drafts = 1 + r.uintLessThan(u32, most);
+                        var rows: [8]?[]const f32 = @splat(null);
+                        try std.testing.expect(qwen4.vtable.verifyLinearSlice(h, sl, step[0], qwen4.vtable.Span(u32).of(step[1 .. drafts + 1]), &rows).isOk());
+                        if (round == ROUNDS) break; // the last round gets no commit, like a cancelled request
+                        const accepted = r.uintAtMost(u32, drafts);
+                        for (0..accepted + 1) |i| {
+                            toks[len + i] = step[i];
+                            hashes[len + i] = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(rows[i].?[0..VOCAB]));
+                        }
+                        len += accepted + 1;
+                        try std.testing.expect(qwen4.vtable.commitSpeculative(h, sl, accepted, step[0 .. accepted + 1]).isOk());
+                        commits += 1;
+                        partial += @intFromBool(accepted < drafts);
+                    }
+                }
+                // Plain decode of the same tokens, in the slot that was just used.
+                const slot = try prefillSlot(vt, h, prompt[0..start]);
+                defer vt.free_slot.?(h, slot, 0, 0);
+                for (toks[0..len], hashes[0..len], 0..) |t, want, i| {
+                    var row: ?[]const f32 = null;
+                    try std.testing.expect(qwen4.vtable.decodeStepSlice(h, @intCast(slot), t, &row).isOk());
+                    if (std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(row.?[0..VOCAB])) == want) continue;
+                    wrong += 1;
+                    std.debug.print("[edges] oq4e, start {d}: the logits at {d} tokens differ from plain decode\n", .{ start, start + i });
+                }
+            }
+            std.debug.print("[edges] oq4e: {d} commits, {d} partly accepted, {d} wrong rows\n", .{ commits, partial, wrong });
+            try std.testing.expect(partial > 0);
+            try std.testing.expectEqual(@as(usize, 0), wrong);
+        }
+    }.body);
 }

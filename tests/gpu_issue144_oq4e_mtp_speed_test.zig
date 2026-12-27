@@ -10,7 +10,7 @@
 //!   2. `qwen4_mtp_oq4e_prep_qk_bf16` (decoupled `rope_pos != kv_write_pos`):
 //!      - Matches `turbonax_qsa.encodeOq4ePrepQk` 0-ULP bit-for-bit across `queries`, `k_cache`,
 //!        `v_cache`, and `gate_sig`.
-//!   3. Zero-copy dense MTP draft KV (`live_len + d_idx` dead suffix + `encodeOq4eDenseSdpaGate`)
+//!   3. Zero-copy dense MTP draft KV (`live_len + d_idx` dead suffix + `encodeDenseSdpaUnified`)
 //!      vs explicit `k_cat`/`v_cat` copy:
 //!      - 0-ULP bit-identical SDPA+gate outputs on both Plan 1 (`< 1024` keys) and Plan 2 (`>= 1024` keys).
 //!      - End-to-end synthetic real-layout oQ4e + MTP pack (`VOCAB=1024`): `lm_head_q2` active,
@@ -573,14 +573,16 @@ test "qwen4 #144 GPU parity: encodeMtpOq4ePrepQk decoupled rope_pos vs encodeOq4
         enc.memoryBarrierBuffers();
 
         // Zero-copy dense SDPA directly on `k_cache_zc`/`v_cache_zc` vs explicit `k_cat`/`v_cat`.
-        _ = try turbonax_qsa.encodeOq4eDenseSdpaGate(ctx.dev, &ctx.pipelines, &enc, .{
+        _ = try turbonax_qsa.encodeDenseSdpaUnified(ctx.dev, &ctx.pipelines, &enc, .{
             .queries = q_mtp,
             .kv_k_cache = k_cache_zc,
             .kv_v_cache = v_cache_zc,
-            .gate_sig = gate_mtp,
+            .gate_in = gate_mtp,
             .out = sdpa_out_zc,
             .n_keys = total_kv,
             .scale = sdpa_scale,
+            .epilogue = .bf16,
+            .gate_mode = .pre_sigmoid_bf16,
             .scratch = .{
                 .maxs = sdpa_maxs,
                 .sums = sdpa_sums,
@@ -589,14 +591,16 @@ test "qwen4 #144 GPU parity: encodeMtpOq4ePrepQk decoupled rope_pos vs encodeOq4
             },
         });
         enc.memoryBarrierBuffers();
-        _ = try turbonax_qsa.encodeOq4eDenseSdpaGate(ctx.dev, &ctx.pipelines, &enc, .{
+        _ = try turbonax_qsa.encodeDenseSdpaUnified(ctx.dev, &ctx.pipelines, &enc, .{
             .queries = q_ref,
             .kv_k_cache = k_cat,
             .kv_v_cache = v_cat,
-            .gate_sig = gate_ref,
+            .gate_in = gate_ref,
             .out = sdpa_out_cat,
             .n_keys = total_kv,
             .scale = sdpa_scale,
+            .epilogue = .bf16,
+            .gate_mode = .pre_sigmoid_bf16,
             .scratch = .{
                 .maxs = sdpa_maxs,
                 .sums = sdpa_sums,

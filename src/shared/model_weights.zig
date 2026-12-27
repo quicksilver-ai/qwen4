@@ -63,16 +63,16 @@ pub fn isAffineQ6G64(lin: LinearTensor) bool {
 pub const HcTensorBlock = struct {
     hc_norm: qs.Tensor,
     /// Unshifted raw delta `hc_norm` weight (`[8192]` BF16, before `+1.0` mutation) when loaded from a
-    /// `.delta` affine Q8-G64 checkpoint so `encodeHcAffineQ8G64L1` computes `1.0f + float(w)` in FP32
-    /// matching Stock MLX 0.33.0 bit-for-bit without changing `hc_norm` for prefill.
+    /// `.delta` affine Q8-G64 checkpoint so `turbonax_hc.encodeHcL1Unified(.q8g64)` computes `1.0f + float(w)`
+    /// in FP32 matching Stock MLX 0.33.0 bit-for-bit without changing `hc_norm` for prefill.
     hc_norm_raw: ?qs.Tensor = null,
     down: LinearTensor,
     up: LinearTensor,
     inject: ?LinearTensor = null,
-    /// Pre-transposed JHS up weights (`[2048, 4, 256]` I8 + `[2048, 4]` F32) for `turbonax_hc.encodeHcL2U2v` (decode `M=1..8`).
+    /// Pre-transposed JHS up weights (`[2048, 4, 256]` I8 + `[2048, 4]` F32) for `turbonax_hc.encodeHcL2Unified(.hint8)` (decode/verify `M=1..16`).
     up_jhs_q: ?qs.Tensor = null,
     up_jhs_s: ?qs.Tensor = null,
-    /// Pre-transposed inject weights (`[8192, 4]` BF16, `[K, HC]`) for `turbonax_hc.encodeHcL1Fast` / `encodeHcPrefillDown`.
+    /// Pre-transposed inject weights (`[8192, 4]` BF16, `[K, HC]`) for `turbonax_hc.encodeHcL1Unified(.hint8)` / `encodeHcPrefillDown`.
     inject_t: ?quickweights.WeightKN = null,
 };
 
@@ -90,7 +90,7 @@ pub const GdnTensorBlock = struct {
     out_proj: LinearTensor,
     conv1d_w: qs.Tensor,
     a_log: qs.Tensor,
-    /// Pre-converted `[32]` BF16 copy of `a_log` for `turbonax_gdn.encodeDecode1DispStrided`.
+    /// Pre-converted `[32]` BF16 copy of `a_log` for `turbonax_gdn.encodeStepSplit4Decode2Disp` / `encodeOq4eDecodeStep`.
     a_log_bf16: ?qs.Tensor = null,
     dt_bias: qs.Tensor,
     /// Note: Qwen4 `linear_attn.norm.weight` uses plain 1.0 convention (NOT delta +1).

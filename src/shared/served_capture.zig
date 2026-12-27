@@ -387,6 +387,13 @@ fn allocAffineQ8G64Linear(arena: *qs.Arena, out_dim: i32, in_dim: i32) !model_we
     return .{ .affine = .{ .w_q = wq, .scales = sc, .biases = bi, .bits = 8, .group_size = 64 } };
 }
 
+fn allocAffineQ8G128Linear(arena: *qs.Arena, out_dim: i32, in_dim: i32) !model_weights.LinearTensor {
+    const wq = try arena.allocTensor(&.{ out_dim, @divExact(in_dim, 4) }, .uint32);
+    const sc = try arena.allocTensor(&.{ out_dim, @divExact(in_dim, 128) }, .bfloat16);
+    const bi = try arena.allocTensor(&.{ out_dim, @divExact(in_dim, 128) }, .bfloat16);
+    return .{ .affine = .{ .w_q = wq, .scales = sc, .biases = bi, .bits = 8, .group_size = 128 } };
+}
+
 fn allocAffineQ6G64Linear(arena: *qs.Arena, out_dim: i32, in_dim: i32) !model_weights.LinearTensor {
     const wq = try arena.allocTensor(&.{ out_dim, @divExact(in_dim * 6, 32) }, .uint32);
     const sc = try arena.allocTensor(&.{ out_dim, @divExact(in_dim, 64) }, .bfloat16);
@@ -587,10 +594,10 @@ fn buildSyntheticWeights(
         .router_s = if (v.active_route == .hint8 and v.joined) try arena.allocTensor(&.{ @divExact(H, 256), E }, .float32) else null,
         .sg_rot_f32 = if (v.active_route == .hint8 and v.joined) try arena.allocTensor(&.{H}, .float32) else null,
         .experts = experts,
-        .shared_gate = try makeLin(arena, v.active_route, SH, H),
-        .shared_up = try makeLin(arena, v.active_route, SH, H),
+        .shared_gate = if (oq4e_real_q8) try allocAffineQ8G128Linear(arena, SH, H) else try makeLin(arena, v.active_route, SH, H),
+        .shared_up = if (oq4e_real_q8) try allocAffineQ8G128Linear(arena, SH, H) else try makeLin(arena, v.active_route, SH, H),
         .shared_gate_up = if (v.active_route == .hint8 and v.joined) try allocHint8Linear(arena, 2 * SH, H) else null,
-        .shared_down = try makeLin(arena, v.active_route, H, SH),
+        .shared_down = if (oq4e_real_q8) try allocAffineQ8G128Linear(arena, H, SH) else try makeLin(arena, v.active_route, H, SH),
         .shared_expert_gate = if (v.quant_gate) .{ .affine = .{
             .w_q = try arena.allocTensor(&.{ 1, @divExact(H, 4) }, .uint32),
             .scales = try arena.allocTensor(&.{ 1, @divExact(H, 64) }, .bfloat16),
@@ -673,13 +680,6 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         const up_w = try prep_arena.allocTensor(&.{ 1, 64, 1024 }, .uint8);
         const up_m = try prep_arena.allocTensor(&.{ 1, 64, 8 }, .uint64);
         const up_q = try prep_arena.allocTensor(&.{ 1, 64, 2048 }, .int8);
-        const hc_h = try prep_arena.allocTensor(&.{ 1, 4, 2048 }, .bfloat16);
-        const hc_nw = try prep_arena.allocTensor(&.{ 4, 2048 }, .bfloat16);
-        const hc_dq = try prep_arena.allocTensor(&.{ 256, 8192 }, .int8);
-        const hc_ds = try prep_arena.allocTensor(&.{ 32, 256 }, .float32);
-        const hc_n4 = try prep_arena.allocTensor(&.{ 1, 4, 2048 }, .bfloat16);
-        const hc_dp = try prep_arena.allocTensor(&.{ 1, 4, 256 }, .float32);
-        const hc_ip = try prep_arena.allocTensor(&.{ 1, 4, 4 }, .float32);
         var cb = try ctx.beginCommandBuffer(false);
         defer cb.release();
         var enc = try cb.beginComputeConcurrent();
@@ -699,20 +699,6 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .q_out = up_q,
             .total_rows = 64,
             .k_dim = 2048,
-        });
-        // Capture `hc_l1_fast_noinj_row0` (`deferred == null, inj_w == null`) so non-deferred final_mixer calls never JIT.
-        _ = try turbonax_hc.encodeHcL1Fast(ctx.dev, &ctx.pipelines, &enc, .{
-            .h_in = hc_h,
-            .norm_w = hc_nw,
-            .down_q = hc_dq,
-            .down_s = hc_ds,
-            .inj_w = null,
-            .prev_out = null,
-            .prev_inj = null,
-            .h_next = null,
-            .n4 = hc_n4,
-            .down_part = hc_dp,
-            .inj_part = hc_ip,
         });
         enc.end();
         _ = try cb.commitAndWait();
@@ -1066,7 +1052,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .ms = &.{ 1, 64 },
             .kv_positions = &.{0},
         },
-        // PLE K=6 fallback + `.hint4l_g16` gather variant + unjoined HINT4L fallback:
+        // PLE K=6 fallback + `.hint4l_g16` gather variant + unjoined HINT4L prefill fallback
+        // (`M = 1..16` HINT4L fails closed with `UnifiedMoePreconditionFailed` when ENB scales / joined `shared_gate_up` are absent):
         .{
             .active_route = .hint8,
             .expert_kind = .hint4l,
@@ -1074,11 +1061,12 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .ple_format = .hint4l_g16,
             .ple_k4 = false,
             .ple_emb_dim = 2048,
-            .ms = &.{ 1, 64 },
+            .ms = &.{64},
             .kv_positions = &.{0},
         },
         // Pure HINT8 served route (BF16 GDN SSM state via `gdnStateF32ForTrunk(.hint8)` + joined QKVZ/AB/QKVI + Small-M Decode & Coop MoE):
-        // captures `qwen4_hint8_moe_decode_s1/s2` at M=1..16 alongside BF16 GDN decode/small-prefill/WY paths.
+        // captures `qwen4_hint8_moe_decode_s1/s2` at M=1..16 alongside BF16 GDN decode/small-prefill/WY paths
+        // and sparse continuation (`has_prev=true, M=512`) so HINT8 runs with `rt_jit == 0` across all context lengths.
         .{
             .active_route = .hint8,
             .expert_kind = .hint8,
@@ -1087,7 +1075,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .ple_k4 = true,
             .ple_emb_dim = 1024,
             .ms = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 32, 62, 64, 512 },
-            .kv_positions = &.{0},
+            .kv_positions = &sparse_pair_kv_positions,
         },
         // Recipe-selected INT8 prefill router override (`prefill_router=int8`) on `routes/hint8`:
         // captures `encodeMoeRouterTopkGatePrefillI8` into `qwen4_served.metallib` alongside the
@@ -1437,7 +1425,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             // (`encodeDenseSdpaTreeD256`, one kernel for every width and position)
             // AND sparse QSA (`kv_pos = 2060, 2062, 2063` hitting `n_new = 0, 1, 2`),
             // PLUS both `ple_conv_valid = false` (`has_prev = false`) and `true` (`has_prev = true`)
-            // so `encodeVerify1DispTree` (TL=3..8), `encodeDecodePartsTree(tree_mode=true)` (W=3..8),
+            // so `encodeStepSplit4VerifyTree2Disp` (TL=3..8), `encodeDecodePartsTree(tree_mode=true)` (W=3..8),
             // `encodeScoreDecodeExtra` (`n_new=0,1,2`), and `encodePleTreeConvAdd` are all AOT-captured.
             const branch_parents_3 = [_]i16{ -1, 0, 0 };
             const branch_parents_4 = [_]i16{ -1, 0, 0, 1 };
@@ -1772,7 +1760,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             _ = try q4_cb.commitAndWait();
 
             // Capture D3 1-CB chained verify across ALL MTP (`m=2..3`) and DFlash2 (`m=2..8`) widths
-            // (`turbonax_gdn.verify_1disp` TL=2..8, QSA W=2..8, Q2 GEMV m=1..3 + Q2 NAX SmallM m=4..8,
+            // (`turbonax_gdn.gdn_unified` TL=2..8, QSA W=2..8, Q2 GEMV m=1..3 + Q2 NAX SmallM m=4..8,
             // and DFlash2 target-layer tap capture modes `.attn_mix`/`.mlp_mix`/`.mean`/`.sum`/`.stream0`).
             const df2_tap_buf = try s_arena.allocTensor(&.{ @intCast(spec_decode.MAX_VERIFY_TOKENS), 2048 }, .bfloat16);
             const df2_tap_arr = [_]qs.Tensor{df2_tap_buf};
@@ -2209,13 +2197,19 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 return err;
             };
         }
+        // Capture unified oQ4e Dense SDPA Plan 2 (`>= 1024` keys), standalone BF16 gate epilogue,
+        // and HC L1 Q8-G64 no-write/no-inj (used by MTP final mixer) so `rt_jit == 0`.
+        _ = try turbonax_qsa.prewarmDenseSdpaUnifiedChains(ctx.dev, &ctx.pipelines, .plan2, false, false);
+        _ = try turbonax_qsa.prewarmDenseSdpaUnifiedCombine(ctx.dev, &ctx.pipelines, .plan2, .bf16, turbonax_qsa.qsa_unified.OUT_DIM, .pre_sigmoid_bf16);
+        _ = try turbonax_qsa.prewarmAttnGateEpilogue(ctx.dev, &ctx.pipelines, .bf16, turbonax_qsa.qsa_unified.OUT_DIM, .pre_sigmoid_bf16, 1);
+        _ = try turbonax_qsa.prewarmAttnGateEpilogue(ctx.dev, &ctx.pipelines, .bf16, turbonax_qsa.qsa_unified.OUT_DIM, .pre_sigmoid_bf16, 8);
+        _ = try turbonax_hc.prewarmHcL1UnifiedFc(ctx.dev, &ctx.pipelines, .q8g64, false, false, 1);
         // Pre-warm sparse QSA verify + MTP sparse draft bundles for `routes/oq4e` (`rt_jit == 0` past 2K).
         for ([_]qs.KernelBundle{
             turbonax_qsa.verify_score_decode.SCORE_DECODE_BUNDLE,
             turbonax_qsa.verify_score_decode.SCORE_DECODE_EXTRA_BUNDLE,
             turbonax_qsa.decode.DECODE_PARTS_BATCHED_BUNDLE,
             turbonax_qsa.decode.DECODE_PARTS_TREE_BUNDLE,
-            turbonax_qsa.decode.DECODE_MERGE_BATCHED_BUNDLE,
         }) |bundle| {
             _ = ctx.pipelines.getOrCompileBundle(ctx.dev, bundle) catch |err| {
                 std.debug.print("served_capture: turbonax_qsa sparse verify bundle {s} failed: {s}\n", .{ bundle.fn_name_z, @errorName(err) });
@@ -2349,51 +2343,13 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         const hc_nw = try hc_arena.allocTensor(&.{ 4, 2048 }, .bfloat16);
         const hc_po = try hc_arena.allocTensor(&.{ 1, 2048 }, .bfloat16);
         const hc_pi = try hc_arena.allocTensor(&.{ 1, 4 }, .bfloat16);
-        const hc_parts = try hc_arena.allocTensor(&.{ 1, 4, turbonax_hc.graphs.AFFINE_Q8G64_PARTS_COLS }, .float32);
         const hc_mix = try hc_arena.allocTensor(&.{ 1, 2048 }, .bfloat16);
         const hc_ij = try hc_arena.allocTensor(&.{ 1, 4 }, .bfloat16);
-        const hc_down = try allocAffineQ8G64Linear(&hc_arena, 256, 8192);
         const hc_up = try allocAffineQ8G64Linear(&hc_arena, 8192, 256);
         const hc_inj = try allocAffineQ8G64Linear(&hc_arena, 4, 8192);
         var hc_cb = try ctx.beginCommandBuffer(false);
         defer hc_cb.release();
         var hc_enc = try hc_cb.beginComputeConcurrent();
-        for ([_]bool{ false, true }) |with_wr| {
-            for ([_]bool{ false, true }) |with_ij| {
-                for ([_]u32{ 1, 2, 4 }) |rps| {
-                    _ = try turbonax_hc.encodeHcAffineQ8G64L1(ctx.dev, &ctx.pipelines, &hc_enc, .{
-                        .h_in = hc_h,
-                        .norm_w = hc_nw,
-                        .down_w = hc_down.affine.w_q,
-                        .down_s = hc_down.affine.scales,
-                        .down_b = hc_down.affine.biases,
-                        .inject_w = if (with_ij) hc_inj.affine.w_q else null,
-                        .inject_s = if (with_ij) hc_inj.affine.scales else null,
-                        .inject_b = if (with_ij) hc_inj.affine.biases else null,
-                        .prev_out = if (with_wr) hc_po else null,
-                        .prev_inj = if (with_wr) hc_pi else null,
-                        .h_next = if (with_wr) hc_hn else null,
-                        .xn = hc_xn,
-                        .parts = hc_parts,
-                        .rps_override = rps,
-                    });
-                }
-            }
-        }
-        for ([_]bool{ false, true }) |with_ij| {
-            for ([_]u32{ 32, 64, 128 }) |no| {
-                _ = try turbonax_hc.encodeHcAffineQ8G64L2(ctx.dev, &ctx.pipelines, &hc_enc, .{
-                    .xn = hc_xn,
-                    .parts = hc_parts,
-                    .up_w = hc_up.affine.w_q,
-                    .up_s = hc_up.affine.scales,
-                    .up_b = hc_up.affine.biases,
-                    .mixed = hc_mix,
-                    .inj = if (with_ij) hc_ij else null,
-                    .no_override = no,
-                });
-            }
-        }
         const hc_sigtab = try hc_arena.allocTensor(&.{65536}, .bfloat16);
         const hc_act = try hc_arena.allocTensor(&.{ 1, 256 }, .bfloat16);
         for ([_]bool{ false, true }) |with_wr| {
@@ -2918,14 +2874,17 @@ test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under
         );
     }
 
-    var saw_s1 = false;
-    var saw_s2 = false;
+    var saw_dec_s1 = false;
+    var saw_dec_s2 = false;
+    var saw_mid_fwht = false;
     for (list.items) |it| {
-        if (std.mem.eql(u8, it.fn_name, "qs_fus__qwen4_hint8_moe_decode_s1")) saw_s1 = true;
-        if (std.mem.eql(u8, it.fn_name, "qs_fus__qwen4_hint8_moe_decode_s2_wsum_shared")) saw_s2 = true;
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_moe_unified_decode_s1_hint8_bf16")) saw_dec_s1 = true;
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_moe_unified_decode_s2_hint8_bf16")) saw_dec_s2 = true;
+        if (std.mem.eql(u8, it.fn_name, "qs_fus__nax_int8_moe_unified_mid_fwht256_bf16")) saw_mid_fwht = true;
     }
-    try std.testing.expect(saw_s1);
-    try std.testing.expect(saw_s2);
+    try std.testing.expect(saw_dec_s1);
+    try std.testing.expect(saw_dec_s2);
+    try std.testing.expect(saw_mid_fwht);
 
     // 3. Negative check: disconnecting the fast HINT8 small-M path (non-HINT8 shared_down)
     //    must hit `moe_trunk_generic` and be refused under `.strict` mode at M=1, M=8, and M=16.
@@ -3049,14 +3008,85 @@ test "served_capture: captures #84 LM-head f32->bf16 cast and omits unused BF16 
     try std.testing.expect(has_cast_f32_bf16);
 }
 
-test "served_capture: captures #84 dense tree SDPA kernel" {
+test "served_capture: captures #208 unified dense tree SDPA and all 52 surviving unified KGDAG graphs" {
     if (comptime builtin.os.tag != .macos) return;
     const alloc = std.testing.allocator;
     var captured = try collectServedKernels(alloc);
     defer freeCaptured(alloc, &captured);
-    var has_dense_tree = false;
-    for (captured.items) |it| {
-        if (std.mem.eql(u8, it.fn_name, "qs_fus__qwen4_dense_sdpa_tree_d256_bf16")) has_dense_tree = true;
+    const expected = [_][]const u8{
+        // MoE unified (7 surviving graphs: Form 2 HINT8/HINT4L M=1..16 + Form 1 oQ4e M=1)
+        "qs_fus__nax_int8_moe_unified_decode_s1_hint8_bf16",
+        "qs_fus__nax_int8_moe_unified_decode_s2_hint8_bf16",
+        "qs_fus__nax_int8_moe_unified_decode_s1_hint4l_bf16",
+        "qs_fus__nax_int8_moe_unified_decode_s2_hint4l_bf16",
+        "qs_fus__nax_int8_moe_unified_decode_s1_oq4e_bf16",
+        "qs_fus__nax_int8_moe_unified_decode_s2_oq4e_bf16",
+        "qs_fus__nax_int8_moe_unified_mid_fwht256_bf16",
+        // GDN unified (19 graphs)
+        "qs_fus__gdn_norm_gate_unified_bf16",
+        "qs_fus__gdn_norm_gate_unified_fwht256_rot_bf16",
+        "qs_fus__gdn_norm_gate_unified_fwht256_quant_rps1_bf16",
+        "qs_fus__gdn_norm_gate_unified_fwht256_quant_rps4_bf16",
+        "qs_fus__gdn_step_split4_dec_bf16_tl1",
+        "qs_fus__gdn_step_split4_dec_bf16_tl8",
+        "qs_fus__gdn_step_split4_ver_lin_bf16_tl2",
+        "qs_fus__gdn_step_split4_ver_lin_bf16_tl3",
+        "qs_fus__gdn_step_split4_ver_lin_bf16_tl4",
+        "qs_fus__gdn_step_split4_ver_lin_bf16_tl5",
+        "qs_fus__gdn_step_split4_ver_lin_bf16_tl6",
+        "qs_fus__gdn_step_split4_ver_lin_bf16_tl7",
+        "qs_fus__gdn_step_split4_ver_lin_bf16_tl8",
+        "qs_fus__gdn_step_split4_ver_tree_bf16_tl3",
+        "qs_fus__gdn_step_split4_ver_tree_bf16_tl4",
+        "qs_fus__gdn_step_split4_ver_tree_bf16_tl5",
+        "qs_fus__gdn_step_split4_ver_tree_bf16_tl6",
+        "qs_fus__gdn_step_split4_ver_tree_bf16_tl7",
+        "qs_fus__gdn_step_split4_ver_tree_bf16_tl8",
+        // QSA unified + retained HINT legacy dense/1-row sparse/prompt-epilogue kernels (`QsaServingPolicy`)
+        "qs_fus__qwen4_dense_sdpa_tree_d256_bf16",
+        "qs_fus__qsa_decode_merge_ns64_bf16",
+        "qs_fus__qsa_decode_merge_ns65_bf16",
+        "qs_fus__qsa_attn_gate_mul_quant_prefill_bf16",
+        "qs_fus__qsa_decode_merge_gate_bf16",
+        "qs_fus__qsa_decode_merge_gate_rot_bf16",
+        "qs_fus__qsa_attn_gate_epi_bf16",
+        "qs_fus__qsa_attn_gate_epi_rot_bf16",
+        "qs_fus__qsa_dense_sdpa_u_p1_chains_bf16",
+        "qs_fus__qsa_dense_sdpa_u_p2_chains_bf16",
+        "qs_fus__qsa_dense_sdpa_u_p1_sep_chains_bf16",
+        "qs_fus__qsa_dense_sdpa_u_p1_sep_tree_chains_bf16",
+        "qs_fus__qsa_dense_sdpa_u_p1_combine_bf16",
+        "qs_fus__qsa_dense_sdpa_u_p1_combine_rot_bf16",
+        "qs_fus__qsa_dense_sdpa_u_p2_combine_bf16",
+        "qs_fus__qsa_pool_k_prep_with_tail_bf16",
+        "qs_fus__qsa_attn_prep_joined_direct_kv_kraw_idxq_bf16",
+        // HC unified
+        "qs_fus__hc_unified_l1_hint8_noinj",
+        "qs_fus__hc_unified_l1_hint8_inj",
+        "qs_fus__hc_unified_l1_hint8_write_noinj",
+        "qs_fus__hc_unified_l1_hint8_write_inj",
+        "qs_fus__hc_unified_l2_hint8_noinj",
+        "qs_fus__hc_unified_l2_hint8_inj",
+        "qs_fus__hc_unified_l1_q8g64_noinj",
+        "qs_fus__hc_unified_l1_q8g64_inj",
+        "qs_fus__hc_unified_l1_q8g64_write_noinj",
+        "qs_fus__hc_unified_l1_q8g64_write_inj",
+        "qs_fus__hc_unified_l2_q8g64_noinj",
+        "qs_fus__hc_unified_l2_q8g64_inj",
+    };
+    var missing: usize = 0;
+    for (expected) |want| {
+        var found = false;
+        for (captured.items) |it| {
+            if (std.mem.eql(u8, it.fn_name, want)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            std.debug.print("served_capture: missing expected #208 unified kernel {s}\n", .{want});
+            missing += 1;
+        }
     }
-    try std.testing.expect(has_dense_tree);
+    try std.testing.expectEqual(@as(usize, 0), missing);
 }
