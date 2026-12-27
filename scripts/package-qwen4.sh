@@ -305,6 +305,11 @@ PY
 bad_rpaths=0
 while IFS= read -r rpath_val; do
   [[ -z "$rpath_val" ]] && continue
+  if has_dotdot_segment "$rpath_val"; then
+    echo "package-qwen4: forbidden LC_RPATH entry: $rpath_val" >&2
+    bad_rpaths=1
+    continue
+  fi
   case "$rpath_val" in
     @loader_path|@loader_path/*|@executable_path|@executable_path/*) ;;
     *)
