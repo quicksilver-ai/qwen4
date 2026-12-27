@@ -17,6 +17,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const turbonax_dflash2 = @import("turbonax_dflash2");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const qwen4_model = @import("qwen4_model");
@@ -1246,7 +1247,7 @@ pub fn encodeAppendContext(
     for (0..n_taps) |ti| {
         src_taps[ti] = try viewAs(try taps[ti].advanceBytes(src_row_off_b), &.{ m, h }, .bfloat16);
     }
-    try qs.ops.concatAxis(dev, pcache, enc, src_taps[0..n_taps], cat_buf, 1);
+    try qs_ops.ops.concatAxis(dev, pcache, enc, src_taps[0..n_taps], cat_buf, 1);
     enc.memoryBarrierBuffers();
 
     // 2. fc ([keep_in, 10240] -> [keep_in, 2048]) + hidden_norm -> ctx_hid [keep_in, 2048]
@@ -1260,7 +1261,7 @@ pub fn encodeAppendContext(
     } else .{};
     try linear_dispatch.encodeLinear(dev, pcache, enc, cat_buf, w.fc, fc_out, &fc_cache, fc_lin_sc);
     enc.memoryBarrierBuffers();
-    try qs.ops.rmsNorm(dev, pcache, enc, fc_out, w.hidden_norm, ctx_hid, cfg.rms_norm_eps, .mlx);
+    try qs_ops.ops.rmsNorm(dev, pcache, enc, fc_out, w.hidden_norm, ctx_hid, cfg.rms_norm_eps, .mlx);
     enc.memoryBarrierBuffers();
 
     // 3. Per-layer kv_proj -> turbonax_dflash2.kv_norm_rope -> circular ring write.
@@ -1331,22 +1332,22 @@ pub fn encodeAppendContext(
                     const fl_i32: i32 = @intCast(plan.first_len);
                     const src_k1 = try viewAs(try k_out.advanceBytes(src_head_b), &.{ fl_i32, d }, .bfloat16);
                     const dst_k1 = try viewAs(try k_ring.advanceBytes(dst_head_b + @as(usize, plan.write_start) * d_usize * 2), &.{ fl_i32, d }, .bfloat16);
-                    try qs.ops.copyStrided(dev, pcache, enc, src_k1, dst_k1);
+                    try qs_ops.ops.copyStrided(dev, pcache, enc, src_k1, dst_k1);
 
                     const src_v1 = try viewAs(try v_out.advanceBytes(src_head_b), &.{ fl_i32, d }, .bfloat16);
                     const dst_v1 = try viewAs(try v_ring.advanceBytes(dst_head_b + @as(usize, plan.write_start) * d_usize * 2), &.{ fl_i32, d }, .bfloat16);
-                    try qs.ops.copyStrided(dev, pcache, enc, src_v1, dst_v1);
+                    try qs_ops.ops.copyStrided(dev, pcache, enc, src_v1, dst_v1);
                 }
                 if (plan.wrap_len > 0) {
                     const wl_i32: i32 = @intCast(plan.wrap_len);
                     const wrap_src_b = src_head_b + @as(usize, plan.first_len) * d_usize * 2;
                     const src_k2 = try viewAs(try k_out.advanceBytes(wrap_src_b), &.{ wl_i32, d }, .bfloat16);
                     const dst_k2 = try viewAs(try k_ring.advanceBytes(dst_head_b), &.{ wl_i32, d }, .bfloat16);
-                    try qs.ops.copyStrided(dev, pcache, enc, src_k2, dst_k2);
+                    try qs_ops.ops.copyStrided(dev, pcache, enc, src_k2, dst_k2);
 
                     const src_v2 = try viewAs(try v_out.advanceBytes(wrap_src_b), &.{ wl_i32, d }, .bfloat16);
                     const dst_v2 = try viewAs(try v_ring.advanceBytes(dst_head_b), &.{ wl_i32, d }, .bfloat16);
-                    try qs.ops.copyStrided(dev, pcache, enc, src_v2, dst_v2);
+                    try qs_ops.ops.copyStrided(dev, pcache, enc, src_v2, dst_v2);
                 }
             }
         }
@@ -1384,22 +1385,22 @@ pub fn encodeAppendContext(
                     const fl_i32: i32 = @intCast(plan.first_len);
                     const src_k1 = try viewAs(try k_out.advanceBytes(src_head_b), &.{ fl_i32, d }, .bfloat16);
                     const dst_k1 = try viewAs(try k_ring.advanceBytes(dst_head_b + @as(usize, plan.write_start) * d_usize * 2), &.{ fl_i32, d }, .bfloat16);
-                    try qs.ops.copyStrided(dev, pcache, enc, src_k1, dst_k1);
+                    try qs_ops.ops.copyStrided(dev, pcache, enc, src_k1, dst_k1);
 
                     const src_v1 = try viewAs(try v_out.advanceBytes(src_head_b), &.{ fl_i32, d }, .bfloat16);
                     const dst_v1 = try viewAs(try v_ring.advanceBytes(dst_head_b + @as(usize, plan.write_start) * d_usize * 2), &.{ fl_i32, d }, .bfloat16);
-                    try qs.ops.copyStrided(dev, pcache, enc, src_v1, dst_v1);
+                    try qs_ops.ops.copyStrided(dev, pcache, enc, src_v1, dst_v1);
                 }
                 if (plan.wrap_len > 0) {
                     const wl_i32: i32 = @intCast(plan.wrap_len);
                     const wrap_src_b = src_head_b + @as(usize, plan.first_len) * d_usize * 2;
                     const src_k2 = try viewAs(try k_out.advanceBytes(wrap_src_b), &.{ wl_i32, d }, .bfloat16);
                     const dst_k2 = try viewAs(try k_ring.advanceBytes(dst_head_b), &.{ wl_i32, d }, .bfloat16);
-                    try qs.ops.copyStrided(dev, pcache, enc, src_k2, dst_k2);
+                    try qs_ops.ops.copyStrided(dev, pcache, enc, src_k2, dst_k2);
 
                     const src_v2 = try viewAs(try v_out.advanceBytes(wrap_src_b), &.{ wl_i32, d }, .bfloat16);
                     const dst_v2 = try viewAs(try v_ring.advanceBytes(dst_head_b), &.{ wl_i32, d }, .bfloat16);
-                    try qs.ops.copyStrided(dev, pcache, enc, src_v2, dst_v2);
+                    try qs_ops.ops.copyStrided(dev, pcache, enc, src_v2, dst_v2);
                 }
             }
             enc.memoryBarrierBuffers();
@@ -1582,10 +1583,10 @@ pub fn encodeDraftHiddenWithQ4Mode(
     // Prime `normed` with layer 0 `input_layernorm`; subsequent stage-1 DynConvs fuse
     // residual add + the next RMSNorm (`Dflash2DynConvRmsNormCore`, -10 dispatches / -10 barriers).
     if (w.layers.len > 0) {
-        try qs.ops.rmsNorm(dev, pcache, enc, x_cur, w.layers[0].input_layernorm, normed, cfg.rms_norm_eps, .mlx);
+        try qs_ops.ops.rmsNorm(dev, pcache, enc, x_cur, w.layers[0].input_layernorm, normed, cfg.rms_norm_eps, .mlx);
         enc.memoryBarrierBuffers();
     } else {
-        try qs.ops.rmsNorm(dev, pcache, enc, x_cur, w.norm, normed, cfg.rms_norm_eps, .mlx);
+        try qs_ops.ops.rmsNorm(dev, pcache, enc, x_cur, w.norm, normed, cfg.rms_norm_eps, .mlx);
         enc.memoryBarrierBuffers();
     }
     for (w.layers, 0..) |lw, li| {
@@ -1707,14 +1708,14 @@ pub fn encodeDraftHiddenWithQ4Mode(
                 );
                 enc.memoryBarrierBuffers();
                 std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
-                try qs.ops.rmsNorm(dev, pcache, enc, x_cur, lw.post_attention_layernorm, normed, cfg.rms_norm_eps, .mlx);
+                try qs_ops.ops.rmsNorm(dev, pcache, enc, x_cur, lw.post_attention_layernorm, normed, cfg.rms_norm_eps, .mlx);
                 enc.memoryBarrierBuffers();
             }
         } else {
-            try qs.ops.elemwiseBf16(dev, pcache, enc, x_cur, o_out, x_nxt, .add);
+            try qs_ops.ops.elemwiseBf16(dev, pcache, enc, x_cur, o_out, x_nxt, .add);
             enc.memoryBarrierBuffers();
             std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
-            try qs.ops.rmsNorm(dev, pcache, enc, x_cur, lw.post_attention_layernorm, normed, cfg.rms_norm_eps, .mlx);
+            try qs_ops.ops.rmsNorm(dev, pcache, enc, x_cur, lw.post_attention_layernorm, normed, cfg.rms_norm_eps, .mlx);
             enc.memoryBarrierBuffers();
         }
 
@@ -1782,14 +1783,14 @@ pub fn encodeDraftHiddenWithQ4Mode(
                 );
                 enc.memoryBarrierBuffers();
                 std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
-                try qs.ops.rmsNorm(dev, pcache, enc, x_cur, next_norm_w, normed, cfg.rms_norm_eps, .mlx);
+                try qs_ops.ops.rmsNorm(dev, pcache, enc, x_cur, next_norm_w, normed, cfg.rms_norm_eps, .mlx);
                 enc.memoryBarrierBuffers();
             }
         } else {
-            try qs.ops.elemwiseBf16(dev, pcache, enc, x_cur, o_out, x_nxt, .add);
+            try qs_ops.ops.elemwiseBf16(dev, pcache, enc, x_cur, o_out, x_nxt, .add);
             enc.memoryBarrierBuffers();
             std.mem.swap(qs.Tensor, &x_cur, &x_nxt);
-            try qs.ops.rmsNorm(dev, pcache, enc, x_cur, next_norm_w, normed, cfg.rms_norm_eps, .mlx);
+            try qs_ops.ops.rmsNorm(dev, pcache, enc, x_cur, next_norm_w, normed, cfg.rms_norm_eps, .mlx);
             enc.memoryBarrierBuffers();
         }
     }
@@ -1887,7 +1888,7 @@ pub fn encodeDraftBlock(
         } else .{};
         try linear_dispatch.encodeLinear(dev, pcache, enc, h_draft, weights.lm_head, lm_bf16, &lm_cache, lm_sc);
         enc.memoryBarrierBuffers();
-        try qs.ops.cast(dev, pcache, enc, lm_bf16, lm_f32);
+        try qs_ops.ops.cast(dev, pcache, enc, lm_bf16, lm_f32);
         enc.memoryBarrierBuffers();
         const part_val = try sc.allocTensor(&.{ n_draft_i32, 64 }, .float32);
         const part_idx = try sc.allocTensor(&.{ n_draft_i32, 64 }, .int32);
