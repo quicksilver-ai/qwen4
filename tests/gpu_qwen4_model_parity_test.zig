@@ -12682,6 +12682,113 @@ test "qwen4 #84 GPU E2E: draft_end_2052, drafts stop where plain decode changes 
     }
 }
 
+test "qwen4 quicksilver#1627 GPU E2E: a model opened after another one was closed behaves as if opened first" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var probe_ctx = qs.Context.init(alloc) catch |err| switch (err) {
+        error.NoMetalDevice, error.BackendUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    const ok_nax = probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax();
+    probe_ctx.deinit();
+    if (!ok_nax) return error.SkipZigTest;
+
+    const dir = ".zig-cache/test-qwen4-issue1627-reopen";
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    const cfg_json = try writeVerifyReady2LayerMtpPack(alloc, io, dir, 512, true, 0x1627);
+    defer alloc.free(cfg_json);
+
+    var dummy_ctx: u8 = 0;
+    const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = noopLog, .wake = noopWake };
+    const large: qwen4.vtable.Open = .{
+        .model_dir = qwen4.vtable.Str.of(dir),
+        .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+        .config_json = qwen4.vtable.Str.of(cfg_json),
+        .context = 256,
+        .max_concurrent = 1,
+        .memory_budget = 0,
+        .settings_json = .{},
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"hint8\"}"),
+        .host = &host,
+    };
+    // The limit of the small model is exactly its own need, so the large one cannot open under it.
+    var small = large;
+    small.context = 32;
+    var small_bytes: u64 = 0;
+    var large_bytes: u64 = 0;
+    try std.testing.expect(qwen4.vtable.vtable.load_bytes.?(&small, &small_bytes).isOk());
+    try std.testing.expect(qwen4.vtable.vtable.load_bytes.?(&large, &large_bytes).isOk());
+    try std.testing.expect(small_bytes < large_bytes);
+    small.memory_budget = small_bytes;
+
+    const N = 8;
+    const Run = struct {
+        mu: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        done: bool = false,
+        reason: qwen4.engine_entry.Reason = .failed,
+        toks: [N]u32 = @splat(0),
+        len: usize = 0,
+        mem: qwen4.engine_entry.Memory = .{},
+
+        fn onEvent(ctx_ptr: *anyopaque, _: u64, ev: *const qwen4.engine_entry.Event) callconv(.c) qwen4.engine_entry.Action {
+            const st: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            const t_io = std.Io.Threaded.global_single_threaded.io();
+            st.mu.lockUncancelable(t_io);
+            defer st.mu.unlock(t_io);
+            switch (ev.kind) {
+                .tokens => for (ev.tokensSlice()) |tk| {
+                    if (st.len < N) {
+                        st.toks[st.len] = tk;
+                        st.len += 1;
+                    }
+                },
+                .finished => {
+                    st.done = true;
+                    st.reason = ev.reason;
+                    st.cond.broadcast(t_io);
+                },
+                else => {},
+            }
+            return .go;
+        }
+    };
+
+    // The prompts begin alike, so a cached prefix of the closed model would match.
+    const prompts = [2][6]u32{ .{ 5, 19, 43, 87, 131, 211 }, .{ 5, 19, 43, 90, 17, 301 } };
+    const eng = qwen4.engine_entry.loadEngineV2();
+    var runs: [4]Run = @splat(.{});
+    for (&runs, 0..) |*run, i| {
+        const req = if (i % 2 == 0) &large else &small;
+        var info: qwen4.engine_entry.Info = .{};
+        var v: qwen4.engine_entry.Verdict = .{};
+        const h = eng.open.?(req, &info, &v) orelse {
+            std.debug.print("open {d} (context {d}) refused: {s}\n", .{ i, req.context, v.whySlice() });
+            return error.TestUnexpectedResult;
+        };
+        defer eng.close.?(h);
+        try std.testing.expectEqual(req.context, info.context_window);
+        try std.testing.expect(eng.submit.?(h, 1, &.{
+            .prompt = qwen4.vtable.Span(u32).of(&prompts[i % 2]),
+            .max_tokens = N,
+            .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
+        }, .{ .ctx = @ptrCast(run), .event = Run.onEvent }).isOk());
+        run.mu.lockUncancelable(io);
+        while (!run.done) run.cond.waitUncancelable(io, &run.mu);
+        run.mu.unlock(io);
+        try std.testing.expectEqual(qwen4.engine_entry.Reason.length, run.reason);
+        try std.testing.expectEqual(@as(usize, N), run.len);
+        eng.memory.?(h, &run.mem);
+        try std.testing.expect(run.mem.active > 0);
+    }
+    for (runs[0..2], runs[2..4]) |*first, *again| {
+        try std.testing.expectEqualSlices(u32, &first.toks, &again.toks);
+        try std.testing.expectEqual(first.mem, again.mem);
+    }
+    try std.testing.expect(runs[1].mem.peak < runs[0].mem.peak);
+}
+
 test "qwen4 #18 step 5 GPU: verify early async CB flush is 0-ULP bit-exact and zero-drain" {
     var probe_ctx = try qs.Context.init(std.testing.allocator);
     const has_nax = (probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax());
