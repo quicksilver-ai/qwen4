@@ -180,7 +180,7 @@ test "LM-head #84: direct HINT8 M=2,3,4,8,9,12 BF16-rounded logits match M=1 pla
         var cb = try ctx.beginCommandBuffer(false);
         errdefer cb.release();
         var enc = try cb.beginComputeConcurrent();
-        try linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x0, lm_head, lb1, &act_cache, lin_sc);
+        try linear_dispatch.encodeLinear(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, x0, lm_head, lb1, &act_cache, lin_sc);
         enc.memoryBarrierBuffers();
         try qs_ops.ops.cast(ctx.dev, &ctx.pipelines, &enc, lb1, lf1);
         enc.end();
@@ -211,7 +211,7 @@ test "LM-head #84: direct HINT8 M=2,3,4,8,9,12 BF16-rounded logits match M=1 pla
         var cb = try ctx.beginCommandBuffer(false);
         errdefer cb.release();
         var enc = try cb.beginComputeConcurrent();
-        try linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, xr, lm_head, lb1, &act_cache, lin_sc);
+        try linear_dispatch.encodeLinear(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, xr, lm_head, lb1, &act_cache, lin_sc);
         enc.memoryBarrierBuffers();
         try qs_ops.ops.cast(ctx.dev, &ctx.pipelines, &enc, lb1, lf1);
         enc.memoryBarrierBuffers();
@@ -268,7 +268,7 @@ test "LM-head #84: direct HINT8 M=2,3,4,8,9,12 BF16-rounded logits match M=1 pla
             var cb = try ctx.beginCommandBuffer(false);
             errdefer cb.release();
             var enc = try cb.beginComputeConcurrent();
-            try forward_dataflow.encodeHint8LmHeadDirectF32Rounded(ctx.dev, &ctx.pipelines, &enc, xm, lm_head, lfm, lbm, &act_cache, lin_sc);
+            try forward_dataflow.encodeHint8LmHeadDirectF32Rounded(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, xm, lm_head, lfm, lbm, &act_cache, lin_sc);
             enc.memoryBarrierBuffers();
             _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(ctx.dev, &ctx.pipelines, &enc, .{
                 .logits = lfm,
@@ -354,7 +354,7 @@ test "LM-head #84: direct HINT8 M=2,3,4,8,9,12 BF16-rounded logits match M=1 pla
         var cb = try ctx.beginCommandBuffer(false);
         errdefer cb.release();
         var enc = try cb.beginComputeConcurrent();
-        try linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, xm, lm_head, lfm, &act_cache, lin_sc);
+        try linear_dispatch.encodeLinear(ctx.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, xm, lm_head, lfm, &act_cache, lin_sc);
         enc.memoryBarrierBuffers();
         _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(ctx.dev, &ctx.pipelines, &enc, .{
             .logits = lfm,
@@ -742,7 +742,7 @@ test "LM-head #84: served verify path (M=2,3,4,8) matches M=1 plain decode 0 dif
         var tel: call_telemetry.CallTelemetry = .{};
         _ = try forward_dataflow.encodeForwardStepIntoEncoder(
             ctx.dev,
-            &ctx.pipelines,
+            qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
             &enc,
             null,
             null,
@@ -797,7 +797,7 @@ test "LM-head #84: served verify path (M=2,3,4,8) matches M=1 plain decode 0 dif
         var tel: call_telemetry.CallTelemetry = .{};
         const meta = try forward_dataflow.encodeForwardStepIntoEncoder(
             ctx.dev,
-            &ctx.pipelines,
+            qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
             &enc,
             null,
             null,
@@ -884,7 +884,7 @@ test "LM-head #84: served verify path (M=2,3,4,8) matches M=1 plain decode 0 dif
             var tel: call_telemetry.CallTelemetry = .{};
             const meta = try forward_dataflow.encodeForwardStepIntoEncoder(
                 ctx.dev,
-                &ctx.pipelines,
+                qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
                 &enc,
                 null,
                 null,

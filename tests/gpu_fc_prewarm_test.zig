@@ -215,7 +215,6 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         w.final_mixer = h8Hc();
         w.layers = &layers;
         w.mtp = null;
-        w.fc_pipelines_prewarmed = false;
         w.lm_head = h8Lin(248320, 2048);
         w.lm_head_q2 = .{
             .wq_q2 = dummyTensor(&.{ 248320, 128 }, .uint32),
@@ -380,7 +379,6 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         w.final_mixer = h8Hc();
         w.layers = &layers;
         w.mtp = null;
-        w.fc_pipelines_prewarmed = false;
         w.lm_head = h8Lin(248320, 2048);
         w.lm_head_q2 = .{
             .wq_q2 = dummyTensor(&.{ 248320, 128 }, .uint32),
@@ -497,7 +495,6 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         w.final_mixer = q8Hc();
         w.layers = &layers;
         w.mtp = null;
-        w.fc_pipelines_prewarmed = false;
         w.lm_head = q8Lin(248320, 2048);
         w.lm_head_q2 = null;
 
@@ -667,7 +664,6 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
         w.mtp = null;
         w.lm_head = .{ .bf16 = dummyTensor(&.{ 4, 4 }, .bfloat16) };
         w.lm_head_q2 = null;
-        w.fc_pipelines_prewarmed = true;
 
         var fc_cache = qs.PipelineCache.init(alloc);
         defer fc_cache.deinit();
@@ -702,15 +698,14 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
         try testing.expect(n_warmed > 0);
         const count_after_warm = fc_cache.count();
 
-        // 1c. Runtime baseline (separate cache, require_fc = false).
+        // 1c. Runtime baseline (separate cache, runtimeOnly).
         {
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
             var enc = try cb.beginComputeConcurrent();
             var ac: linear_dispatch.ActCache = .{};
-            try linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x_512, sdn_lin, y_sdn_rt, &ac, .{
+            try linear_dispatch.encodeLinear(ctx.dev, fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, x_512, sdn_lin, y_sdn_rt, &ac, .{
                 .rot_bf16 = rot_512,
-                .require_fc = false,
             });
             _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, &enc, .{
                 .x = x_2x512,
@@ -737,9 +732,8 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
             defer cb.release();
             var enc = try cb.beginComputeConcurrent();
             var ac: linear_dispatch.ActCache = .{};
-            try linear_dispatch.encodeLinear(ctx.dev, &fc_cache, &enc, x_512, sdn_lin, y_sdn_fc, &ac, .{
+            try linear_dispatch.encodeLinear(ctx.dev, fc_dispatch.FcCache.prewarmed(&fc_cache), &enc, x_512, sdn_lin, y_sdn_fc, &ac, .{
                 .rot_bf16 = rot_512,
-                .require_fc = true,
             });
             _ = try turbonax_quant.encodeQuantB256Fc(ctx.dev, &fc_cache, &enc, .{
                 .x = x_2x512,
@@ -830,7 +824,6 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
         w.mtp = null;
         w.lm_head = bf_lin;
         w.lm_head_q2 = null;
-        w.fc_pipelines_prewarmed = true;
 
         var fc_cache = qs.PipelineCache.init(alloc);
         defer fc_cache.deinit();
@@ -859,7 +852,7 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
             defer cb.release();
             var enc = try cb.beginComputeConcurrent();
             var ac: linear_dispatch.ActCache = .{};
-            try linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x_q4, q4_lin, y_q4_rt, &ac, .{ .require_fc = false });
+            try linear_dispatch.encodeLinear(ctx.dev, fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, x_q4, q4_lin, y_q4_rt, &ac, .{});
             _ = try turbonax_gdn.encodeNormGateUnifiedBf16(ctx.dev, &ctx.pipelines, &enc, .{
                 .y_in = gdn_y,
                 .z_buf = gdn_z,
@@ -877,7 +870,7 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
             defer cb.release();
             var enc = try cb.beginComputeConcurrent();
             var ac: linear_dispatch.ActCache = .{};
-            try linear_dispatch.encodeLinear(ctx.dev, &fc_cache, &enc, x_q4, q4_lin, y_q4_fc, &ac, .{ .require_fc = true });
+            try linear_dispatch.encodeLinear(ctx.dev, fc_dispatch.FcCache.prewarmed(&fc_cache), &enc, x_q4, q4_lin, y_q4_fc, &ac, .{});
             _ = try turbonax_gdn.encodeNormGateUnifiedBf16Fc(ctx.dev, &fc_cache, &enc, .{
                 .y_in = gdn_y,
                 .z_buf = gdn_z,
@@ -1061,7 +1054,6 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
             .vocab = q2_vocab,
             .k_dim = q2_k,
         };
-        w.fc_pipelines_prewarmed = true;
 
         var fc_cache = qs.PipelineCache.init(alloc);
         defer fc_cache.deinit();
@@ -1133,9 +1125,9 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
             var enc = try cb.beginComputeConcurrent();
-            _ = try fc_dispatch.encodeGdnStepSplit4Decode2Disp(ctx.dev, &ctx.pipelines, &enc, d1_spec_rt, false);
-            _ = try fc_dispatch.encodeHcL2Unified(ctx.dev, &ctx.pipelines, &enc, hc0_spec_rt, false);
-            _ = try fc_dispatch.encodeHcL2Unified(ctx.dev, &ctx.pipelines, &enc, hc1_spec_rt, false);
+            _ = try fc_dispatch.encodeGdnStepSplit4Decode2Disp(ctx.dev, fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, d1_spec_rt);
+            _ = try fc_dispatch.encodeHcL2Unified(ctx.dev, fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, hc0_spec_rt);
+            _ = try fc_dispatch.encodeHcL2Unified(ctx.dev, fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &enc, hc1_spec_rt);
             _ = try turbonax_qsa.encodeDecodeParts(ctx.dev, &ctx.pipelines, &enc, qsa_spec_rt);
             if (forward_dataflow.q2RerankK32Enabled()) {
                 const pso_q2 = try ctx.pipelines.getOrCompileBundle(ctx.dev, turbonax_nax_int8.q2_lm_head.q2_rerank_blk_lse_bundle);
@@ -1150,9 +1142,9 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
             var enc = try cb.beginComputeConcurrent();
-            _ = try fc_dispatch.encodeGdnStepSplit4Decode2Disp(ctx.dev, &fc_cache, &enc, d1_spec_fc, true);
-            _ = try fc_dispatch.encodeHcL2Unified(ctx.dev, &fc_cache, &enc, hc0_spec_fc, true);
-            _ = try fc_dispatch.encodeHcL2Unified(ctx.dev, &fc_cache, &enc, hc1_spec_fc, true);
+            _ = try fc_dispatch.encodeGdnStepSplit4Decode2Disp(ctx.dev, fc_dispatch.FcCache.prewarmed(&fc_cache), &enc, d1_spec_fc);
+            _ = try fc_dispatch.encodeHcL2Unified(ctx.dev, fc_dispatch.FcCache.prewarmed(&fc_cache), &enc, hc0_spec_fc);
+            _ = try fc_dispatch.encodeHcL2Unified(ctx.dev, fc_dispatch.FcCache.prewarmed(&fc_cache), &enc, hc1_spec_fc);
             _ = try turbonax_qsa.encodeDecodePartsFc(ctx.dev, &fc_cache, &enc, qsa_spec_fc);
             if (forward_dataflow.q2RerankK32Enabled()) {
                 try turbonax_nax_int8.q2_lm_head.encodeQ2RerankBlkLseFc(
@@ -1256,7 +1248,6 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
         w.mtp = null;
         w.lm_head = bf_lin;
         w.lm_head_q2 = null;
-        w.fc_pipelines_prewarmed = true;
 
         var fc_cache = qs.PipelineCache.init(alloc);
         defer fc_cache.deinit();
@@ -1397,33 +1388,33 @@ test "fc_dispatch: late specialization on prewarm miss succeeds from metallib wi
     const sdn_lin: model_weights.LinearTensor = .{ .hint8 = .{ .w_q = wq_sdn, .w_s = ws_sdn } };
     const q4_lin: model_weights.LinearTensor = .{ .q4_g64 = .{ .w_q = wq_q4, .scales = sc_q4, .biases = bi_q4 } };
 
-    // 1. Runtime reference (`require_fc = false`).
+    // 1. Runtime reference (`FcCache.runtimeOnly`).
     {
         var cb = try ctx.beginCommandBuffer(false);
         defer cb.release();
         var enc = try cb.beginComputeConcurrent();
         var ac_h8: linear_dispatch.ActCache = .{};
         var ac_q4: linear_dispatch.ActCache = .{};
-        try linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x_512, sdn_lin, y_sdn_rt, &ac_h8, .{
+        const rt_fc = fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines);
+        try linear_dispatch.encodeLinear(ctx.dev, rt_fc, &enc, x_512, sdn_lin, y_sdn_rt, &ac_h8, .{
             .rot_bf16 = rot_512,
-            .require_fc = false,
         });
-        try linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x_q4, q4_lin, y_q4_rt, &ac_q4, .{ .require_fc = false });
-        _ = try fc_dispatch.encodeQuantB256(ctx.dev, &ctx.pipelines, &enc, .{
+        try linear_dispatch.encodeLinear(ctx.dev, rt_fc, &enc, x_q4, q4_lin, y_q4_rt, &ac_q4, .{});
+        _ = try fc_dispatch.encodeQuantB256(ctx.dev, rt_fc, &enc, .{
             .x = x_2x512,
             .q = q512_rt,
             .s = s512_rt,
             .variant = .auto,
             .floor_s = 1e-20,
-        }, false);
-        _ = try fc_dispatch.encodeGdnNormGateUnifiedBf16(ctx.dev, &ctx.pipelines, &enc, .{
+        });
+        _ = try fc_dispatch.encodeGdnNormGateUnifiedBf16(ctx.dev, rt_fc, &enc, .{
             .y_in = gdn_y,
             .z_buf = gdn_z,
             .norm_w = gdn_nw,
             .y_out = gdn_out_rt,
             .z_off = 0,
             .eps = 1e-6,
-        }, false);
+        });
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -1432,6 +1423,7 @@ test "fc_dispatch: late specialization on prewarm miss succeeds from metallib wi
     //    (rt_jit == 0), caches every PSO, and matches runtime 0-ULP without returning PipelineNotPrepared.
     var fc_cache = qs.PipelineCache.init(alloc);
     defer fc_cache.deinit();
+    const pre_fc = fc_dispatch.FcCache.prewarmed(&fc_cache);
 
     const late0 = fc_dispatch.lateFcSpecializations();
     const rt0 = runtimeCompileCount(ctx.dev);
@@ -1441,26 +1433,25 @@ test "fc_dispatch: late specialization on prewarm miss succeeds from metallib wi
         var enc = try cb.beginComputeConcurrent();
         var ac_h8: linear_dispatch.ActCache = .{};
         var ac_q4: linear_dispatch.ActCache = .{};
-        try linear_dispatch.encodeLinear(ctx.dev, &fc_cache, &enc, x_512, sdn_lin, y_sdn_fc, &ac_h8, .{
+        try linear_dispatch.encodeLinear(ctx.dev, pre_fc, &enc, x_512, sdn_lin, y_sdn_fc, &ac_h8, .{
             .rot_bf16 = rot_512,
-            .require_fc = true,
         });
-        try linear_dispatch.encodeLinear(ctx.dev, &fc_cache, &enc, x_q4, q4_lin, y_q4_fc, &ac_q4, .{ .require_fc = true });
-        _ = try fc_dispatch.encodeQuantB256(ctx.dev, &fc_cache, &enc, .{
+        try linear_dispatch.encodeLinear(ctx.dev, pre_fc, &enc, x_q4, q4_lin, y_q4_fc, &ac_q4, .{});
+        _ = try fc_dispatch.encodeQuantB256(ctx.dev, pre_fc, &enc, .{
             .x = x_2x512,
             .q = q512_fc,
             .s = s512_fc,
             .variant = .auto,
             .floor_s = 1e-20,
-        }, true);
-        _ = try fc_dispatch.encodeGdnNormGateUnifiedBf16(ctx.dev, &fc_cache, &enc, .{
+        });
+        _ = try fc_dispatch.encodeGdnNormGateUnifiedBf16(ctx.dev, pre_fc, &enc, .{
             .y_in = gdn_y,
             .z_buf = gdn_z,
             .norm_w = gdn_nw,
             .y_out = gdn_out_fc,
             .z_off = 0,
             .eps = 1e-6,
-        }, true);
+        });
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -1484,26 +1475,25 @@ test "fc_dispatch: late specialization on prewarm miss succeeds from metallib wi
         var enc = try cb.beginComputeConcurrent();
         var ac_h8: linear_dispatch.ActCache = .{};
         var ac_q4: linear_dispatch.ActCache = .{};
-        try linear_dispatch.encodeLinear(ctx.dev, &fc_cache, &enc, x_512, sdn_lin, y_sdn_fc, &ac_h8, .{
+        try linear_dispatch.encodeLinear(ctx.dev, pre_fc, &enc, x_512, sdn_lin, y_sdn_fc, &ac_h8, .{
             .rot_bf16 = rot_512,
-            .require_fc = true,
         });
-        try linear_dispatch.encodeLinear(ctx.dev, &fc_cache, &enc, x_q4, q4_lin, y_q4_fc, &ac_q4, .{ .require_fc = true });
-        _ = try fc_dispatch.encodeQuantB256(ctx.dev, &fc_cache, &enc, .{
+        try linear_dispatch.encodeLinear(ctx.dev, pre_fc, &enc, x_q4, q4_lin, y_q4_fc, &ac_q4, .{});
+        _ = try fc_dispatch.encodeQuantB256(ctx.dev, pre_fc, &enc, .{
             .x = x_2x512,
             .q = q512_fc,
             .s = s512_fc,
             .variant = .auto,
             .floor_s = 1e-20,
-        }, true);
-        _ = try fc_dispatch.encodeGdnNormGateUnifiedBf16(ctx.dev, &fc_cache, &enc, .{
+        });
+        _ = try fc_dispatch.encodeGdnNormGateUnifiedBf16(ctx.dev, pre_fc, &enc, .{
             .y_in = gdn_y,
             .z_buf = gdn_z,
             .norm_w = gdn_nw,
             .y_out = gdn_out_fc,
             .z_off = 0,
             .eps = 1e-6,
-        }, true);
+        });
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -1515,12 +1505,12 @@ test "fc_dispatch: late specialization on prewarm miss succeeds from metallib wi
         var cb = try ctx.beginCommandBuffer(false);
         defer cb.release();
         var enc = try cb.beginComputeConcurrent();
-        try testing.expectError(error.InvalidShape, fc_dispatch.encodeGemv(ctx.dev, &fc_cache, &enc, .{
+        try testing.expectError(error.InvalidShape, fc_dispatch.encodeGemv(ctx.dev, pre_fc, &enc, .{
             .x_in = x_bad_k,
             .w_q = wq_sdn,
             .w_s = ws_sdn,
             .y_out = y_sdn_fc,
-        }, true));
+        }));
         enc.end();
     }
     try testing.expectEqual(late1, fc_dispatch.lateFcSpecializations());
@@ -1616,11 +1606,12 @@ test "fc_dispatch: late specialization on prewarm miss succeeds from metallib wi
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
             var enc = try cb.beginComputeConcurrent();
-            _ = try fc_dispatch.encodeQsaDecodeParts(ctx.dev, &ctx.pipelines, &enc, qsa_spec_rt, false);
-            try fc_dispatch.encodeQ2RerankBlkLse(ctx.dev, &ctx.pipelines, &enc, q2_spec, q2_x, q2_wq, q2_ws, q2_ov, q2_oi, q2_om, q2_os, q2_id_rt, q2_lp_rt, false);
-            _ = try fc_dispatch.encodeQ4G64MoeDecodeS1Swiglu(ctx.dev, &ctx.pipelines, &enc, s1_rt, false);
+            const rt_fc = fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines);
+            _ = try fc_dispatch.encodeQsaDecodeParts(ctx.dev, rt_fc, &enc, qsa_spec_rt);
+            try fc_dispatch.encodeQ2RerankBlkLse(ctx.dev, rt_fc, &enc, q2_spec, q2_x, q2_wq, q2_ws, q2_ov, q2_oi, q2_om, q2_os, q2_id_rt, q2_lp_rt);
+            _ = try fc_dispatch.encodeQ4G64MoeDecodeS1Swiglu(ctx.dev, rt_fc, &enc, s1_rt);
             enc.memoryBarrierBuffers();
-            _ = try fc_dispatch.encodeQ4G64MoeDecodeS2SumShared(ctx.dev, &ctx.pipelines, &enc, s2_rt, false);
+            _ = try fc_dispatch.encodeQ4G64MoeDecodeS2SumShared(ctx.dev, rt_fc, &enc, s2_rt);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -1640,11 +1631,11 @@ test "fc_dispatch: late specialization on prewarm miss succeeds from metallib wi
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
             var enc = try cb.beginComputeConcurrent();
-            _ = try fc_dispatch.encodeQsaDecodeParts(ctx.dev, &fc_cache, &enc, qsa_spec_fc, true);
-            try fc_dispatch.encodeQ2RerankBlkLse(ctx.dev, &fc_cache, &enc, q2_spec, q2_x, q2_wq, q2_ws, q2_ov, q2_oi, q2_om, q2_os, q2_id_fc, q2_lp_fc, true);
-            _ = try fc_dispatch.encodeQ4G64MoeDecodeS1Swiglu(ctx.dev, &fc_cache, &enc, s1_fc, true);
+            _ = try fc_dispatch.encodeQsaDecodeParts(ctx.dev, pre_fc, &enc, qsa_spec_fc);
+            try fc_dispatch.encodeQ2RerankBlkLse(ctx.dev, pre_fc, &enc, q2_spec, q2_x, q2_wq, q2_ws, q2_ov, q2_oi, q2_om, q2_os, q2_id_fc, q2_lp_fc);
+            _ = try fc_dispatch.encodeQ4G64MoeDecodeS1Swiglu(ctx.dev, pre_fc, &enc, s1_fc);
             enc.memoryBarrierBuffers();
-            _ = try fc_dispatch.encodeQ4G64MoeDecodeS2SumShared(ctx.dev, &fc_cache, &enc, s2_fc, true);
+            _ = try fc_dispatch.encodeQ4G64MoeDecodeS2SumShared(ctx.dev, pre_fc, &enc, s2_fc);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -1757,12 +1748,14 @@ test "fc_dispatch: late specialization on prewarm miss succeeds from metallib wi
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
             var enc = try cb.beginComputeConcurrent();
-            _ = try fc_dispatch.encodeHcSiluQuantRfPart(ctx.dev, &ctx.pipelines, &enc, sq0_rt, false);
-            _ = try fc_dispatch.encodeHcSiluQuantRfPart(ctx.dev, &ctx.pipelines, &enc, sq1_rt, false);
-            _ = try fc_dispatch.encodeQsaPrepIdxQ(ctx.dev, &ctx.pipelines, &enc, iq_spec_rt, false);
-            _ = try fc_dispatch.encodeHcSiluQuantRfPart(ctx.dev, &hc_cache, &enc, sq0_fc, true);
-            _ = try fc_dispatch.encodeHcSiluQuantRfPart(ctx.dev, &hc_cache, &enc, sq1_fc, true);
-            _ = try fc_dispatch.encodeQsaPrepIdxQ(ctx.dev, &hc_cache, &enc, iq_spec_fc, true);
+            const rt_fc = fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines);
+            const hc_fc = fc_dispatch.FcCache.prewarmed(&hc_cache);
+            _ = try fc_dispatch.encodeHcSiluQuantRfPart(ctx.dev, rt_fc, &enc, sq0_rt);
+            _ = try fc_dispatch.encodeHcSiluQuantRfPart(ctx.dev, rt_fc, &enc, sq1_rt);
+            _ = try fc_dispatch.encodeQsaPrepIdxQ(ctx.dev, rt_fc, &enc, iq_spec_rt);
+            _ = try fc_dispatch.encodeHcSiluQuantRfPart(ctx.dev, hc_fc, &enc, sq0_fc);
+            _ = try fc_dispatch.encodeHcSiluQuantRfPart(ctx.dev, hc_fc, &enc, sq1_fc);
+            _ = try fc_dispatch.encodeQsaPrepIdxQ(ctx.dev, hc_fc, &enc, iq_spec_fc);
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -1785,27 +1778,29 @@ test "fc_dispatch: late specialization on prewarm miss succeeds from metallib wi
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
             var enc = try cb.beginComputeConcurrent();
-            _ = try fc_dispatch.encodeQsaSelectPacked(ctx.dev, &ctx.pipelines, &enc, .{
+            const rt_fc = fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines);
+            const hc_fc = fc_dispatch.FcCache.prewarmed(&hc_cache);
+            _ = try fc_dispatch.encodeQsaSelectPacked(ctx.dev, rt_fc, &enc, .{
                 .scores = sc,
                 .ids = ids_rt,
                 .q_offset = 2048,
                 .ratio = 4,
                 .policy = policy,
-            }, false);
-            _ = try fc_dispatch.encodeQsaSelectPacked(ctx.dev, &hc_cache, &enc, .{
+            });
+            _ = try fc_dispatch.encodeQsaSelectPacked(ctx.dev, hc_fc, &enc, .{
                 .scores = sc,
                 .ids = ids_fc,
                 .q_offset = 2048,
                 .ratio = 4,
                 .policy = policy,
-            }, true);
-            const auto_res = try fc_dispatch.encodeQsaSelectAuto(ctx.dev, &hc_cache, &enc, .{
+            });
+            const auto_res = try fc_dispatch.encodeQsaSelectAuto(ctx.dev, hc_fc, &enc, .{
                 .scores = sc,
                 .ids = ids_auto_fc,
                 .q_offset = 2048,
                 .ratio = 4,
                 .policy = policy,
-            }, true);
+            });
             try testing.expect(!auto_res.used_split);
             enc.end();
             _ = try cb.commitAndWait();
@@ -1823,16 +1818,17 @@ test "fc_dispatch: late specialization on prewarm miss succeeds from metallib wi
             var cb = try ctx.beginCommandBuffer(false);
             defer cb.release();
             var enc = try cb.beginComputeConcurrent();
-            _ = try fc_dispatch.encodeHcSiluQuantRfPart(ctx.dev, &hc_cache, &enc, sq0_rt, true);
-            _ = try fc_dispatch.encodeHcSiluQuantRfPart(ctx.dev, &hc_cache, &enc, sq1_rt, true);
-            _ = try fc_dispatch.encodeQsaPrepIdxQ(ctx.dev, &hc_cache, &enc, iq_spec_rt, true);
-            _ = try fc_dispatch.encodeQsaSelectAuto(ctx.dev, &hc_cache, &enc, .{
+            const hc_fc = fc_dispatch.FcCache.prewarmed(&hc_cache);
+            _ = try fc_dispatch.encodeHcSiluQuantRfPart(ctx.dev, hc_fc, &enc, sq0_rt);
+            _ = try fc_dispatch.encodeHcSiluQuantRfPart(ctx.dev, hc_fc, &enc, sq1_rt);
+            _ = try fc_dispatch.encodeQsaPrepIdxQ(ctx.dev, hc_fc, &enc, iq_spec_rt);
+            _ = try fc_dispatch.encodeQsaSelectAuto(ctx.dev, hc_fc, &enc, .{
                 .scores = sc_f32,
                 .ids = ids_auto_fc,
                 .q_offset = 2048,
                 .ratio = 4,
                 .policy = .f32_t512_k512_d11,
-            }, true);
+            });
             enc.end();
             _ = try cb.commitAndWait();
         }
@@ -2234,7 +2230,6 @@ test "MetalExecutor: served steps (M=1..16, M=64, MTP observe+draft, DFlash2) on
             .hidden_norm = df2_ln,
             .norm = df2_ln,
             .layers = df2_layers,
-            .fc_pipelines_prewarmed = true,
         };
 
         const fast_caps = forward_dataflow.FastWeightCaps.fromWeights(&weights, true);
@@ -2380,10 +2375,9 @@ test "MetalExecutor: served steps (M=1..16, M=64, MTP observe+draft, DFlash2) on
             .sliding_window = SERVED_TEST_DF2_WIN,
         };
 
-        // Prewarm model-fixed FC pipelines once at load, then enable FC dispatch.
+        // Prewarm model-fixed FC pipelines once at load, then enable FC dispatch on the single owner (`exec`).
         const n_warm = try warmModelFixedFcPipelines(ctx.dev, &ctx.pipelines, cfg, &weights, &df2_w);
         try testing.expect(n_warm > 0);
-        weights.fc_pipelines_prewarmed = true;
 
         var exec: metal_executor.MetalExecutor = .{
             .allocator = alloc,
@@ -2399,6 +2393,7 @@ test "MetalExecutor: served steps (M=1..16, M=64, MTP observe+draft, DFlash2) on
             .scratch_arena = scratch_arena,
             .weights = weights,
             .slot_states = slot_states,
+            .fc_pipelines_prewarmed = true,
             .dflash2 = null,
             .dflash2_slots = &.{},
             .dflash2_layer_shift = 0,
@@ -2647,7 +2642,7 @@ test "MetalExecutor: served steps (M=1..16, M=64, MTP observe+draft, DFlash2) on
             null,
         );
         defer exec.deinit();
-        try testing.expect(exec.weights.fc_pipelines_prewarmed);
+        try testing.expect(exec.fc_pipelines_prewarmed);
 
         const RunOq4e = struct {
             logits_m12: [OQ_VOCAB]f32,
@@ -2745,4 +2740,147 @@ test "MetalExecutor: served steps (M=1..16, M=64, MTP observe+draft, DFlash2) on
             late1 - late0, late2_end - late2_start, rt2_end -| rt0,
         });
     }
+}
+
+test "qwen4 #208: MTP commit encodeQsaAppendRawKeys tracks late FC specializations via FcCache one-owner" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    try registerServedMetallib(ctx.dev);
+
+    var arena = try ctx.createArena(16 * 1024 * 1024);
+    defer arena.deinit();
+    var rng = std.Random.DefaultPrng.init(0x208C_0001);
+    const rand = rng.random();
+
+    const cfg: config.Config = .{
+        .vocab_size = 512,
+        .hidden_size = 2048,
+        .num_hidden_layers = 4,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .hc_count = 4,
+        .hc_lowrank = 256,
+        .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 },
+    };
+
+    const norm_w = try arena.allocTensor(&.{128}, .bfloat16);
+    for (norm_w.hostSlice(u16).?) |*e| e.* = qs.f32ToBf16(1.0 + rand.floatNorm(f32) * 0.05);
+    const k_raw = try arena.allocTensor(&.{ 1, 128 }, .bfloat16);
+    for (k_raw.hostSlice(u16).?) |*e| e.* = qs.f32ToBf16(rand.floatNorm(f32) * 0.25);
+    const tail_init = try arena.allocTensor(&.{ 4, 128 }, .bfloat16);
+    for (tail_init.hostSlice(u16).?) |*e| e.* = qs.f32ToBf16(rand.floatNorm(f32) * 0.25);
+
+    const tail_rt = try arena.allocTensor(&.{ 4, 128 }, .bfloat16);
+    const tail_fc = try arena.allocTensor(&.{ 4, 128 }, .bfloat16);
+    @memcpy(tail_rt.hostSlice(u16).?, tail_init.hostSlice(u16).?);
+    @memcpy(tail_fc.hostSlice(u16).?, tail_init.hostSlice(u16).?);
+
+    const pool_rt = try arena.allocTensor(&.{ 16, 128 }, .bfloat16);
+    const pool_fc = try arena.allocTensor(&.{ 16, 128 }, .bfloat16);
+    @memset(pool_rt.hostSlice(u16).?, 0);
+    @memset(pool_fc.hostSlice(u16).?, 0);
+
+    // 1. Runtime-only cache (`is_prewarmed == false`): completing a QSA block does NOT count as late FC.
+    const late_rt0 = fc_dispatch.lateFcSpecializations();
+    var nb_rt: u32 = 2;
+    var tl_rt: u32 = 3; // tail_len=3 + n_rows=1 == ratio=4 -> completes a block via PoolKPrepWithTail!
+    {
+        var sc_cur = qwen4.drafter_mtp.ScratchCursor.fromArena(&arena);
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        try qwen4.drafter_mtp.encodeQsaAppendRawKeys(
+            ctx.dev,
+            fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
+            &enc,
+            &sc_cur,
+            norm_w,
+            k_raw,
+            pool_rt,
+            tail_rt,
+            &nb_rt,
+            &tl_rt,
+            1,
+            1,
+            cfg,
+            null,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    try testing.expectEqual(@as(u32, 3), nb_rt);
+    try testing.expectEqual(@as(u32, 0), tl_rt);
+    try testing.expectEqual(late_rt0, fc_dispatch.lateFcSpecializations());
+
+    // 2. Prewarmed-flagged empty cache (`is_prewarmed == true` without prewarm): MUST record +1 late FC
+    //    (proves MTP commit QSA block completion is no longer blind on `lateFcSpecializations()`).
+    var fc_cache = qs.PipelineCache.init(alloc);
+    defer fc_cache.deinit();
+    const late_fc0 = fc_dispatch.lateFcSpecializations();
+    var nb_fc: u32 = 2;
+    var tl_fc: u32 = 3;
+    {
+        var sc_cur = qwen4.drafter_mtp.ScratchCursor.fromArena(&arena);
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        try qwen4.drafter_mtp.encodeQsaAppendRawKeys(
+            ctx.dev,
+            fc_dispatch.FcCache.prewarmed(&fc_cache),
+            &enc,
+            &sc_cur,
+            norm_w,
+            k_raw,
+            pool_fc,
+            tail_fc,
+            &nb_fc,
+            &tl_fc,
+            1,
+            1,
+            cfg,
+            null,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    try testing.expectEqual(@as(u32, 3), nb_fc);
+    try testing.expectEqual(@as(u32, 0), tl_fc);
+    try testing.expectEqual(@as(u64, 1), fc_dispatch.lateFcSpecializations() - late_fc0);
+    try testing.expectEqualSlices(u16, pool_rt.hostSlice(u16).?, pool_fc.hostSlice(u16).?);
+
+    // 3. Second call against the now-populated cache records 0 late FC specializations.
+    const late_fc1 = fc_dispatch.lateFcSpecializations();
+    var nb_fc2: u32 = 2;
+    var tl_fc2: u32 = 3;
+    {
+        var sc_cur = qwen4.drafter_mtp.ScratchCursor.fromArena(&arena);
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        try qwen4.drafter_mtp.encodeQsaAppendRawKeys(
+            ctx.dev,
+            fc_dispatch.FcCache.prewarmed(&fc_cache),
+            &enc,
+            &sc_cur,
+            norm_w,
+            k_raw,
+            pool_fc,
+            tail_fc,
+            &nb_fc2,
+            &tl_fc2,
+            1,
+            1,
+            cfg,
+            null,
+        );
+        enc.end();
+        _ = try cb.commitAndWait();
+    }
+    try testing.expectEqual(late_fc1, fc_dispatch.lateFcSpecializations());
 }

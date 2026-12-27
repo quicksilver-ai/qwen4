@@ -243,7 +243,7 @@ test "row invariance: dense HINT8 projection" {
                 var act: qwen4.linear_dispatch.ActCache = .{};
                 var s = try qwen4.routes.gpu_step.StepScope.begin(c, null);
                 errdefer s.abort();
-                try qwen4.linear_dispatch.encodeLinear(c.dev, &c.pipelines, &s.enc, x_in, wt, out, &act, .{ .rot_bf16 = rot });
+                try qwen4.linear_dispatch.encodeLinear(c.dev, qwen4.fc_dispatch.FcCache.runtimeOnly(&c.pipelines), &s.enc, x_in, wt, out, &act, .{ .rot_bf16 = rot });
                 _ = try s.commitAndWait();
             }
         }.call;
@@ -877,7 +877,7 @@ test "row invariance: read-only branching-tree verify keeps slot_state.ple_conv_
     var tel: qwen4.call_telemetry.CallTelemetry = .{};
     const meta = try flow.encodeForwardStepIntoEncoder(
         ctx.dev,
-        &ctx.pipelines,
+        qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
         &step.enc,
         &ctx,
         &step,
@@ -927,7 +927,7 @@ test "row invariance: read-only branching-tree verify keeps slot_state.ple_conv_
     // 2) Also verify `executeForwardStepTree` end-to-end leaves every live slot byte immutable.
     var tel_exec: qwen4.call_telemetry.CallTelemetry = .{};
     _ = try flow.executeForwardStepTree(
-        &ctx,
+        qwen4.fc_dispatch.FcContext.runtimeOnly(&ctx),
         &sc_arena,
         &weights,
         cfg,

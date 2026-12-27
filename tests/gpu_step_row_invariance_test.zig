@@ -500,7 +500,7 @@ fn runAll(kind: Experts) !void {
         const Run = struct {
             fn plain(c: *qs.Context, a: *qs.Arena, w: *const mw.LoadedQwen4Weights, cf: qwen4.config.Config, st: *fd.SlotDataflowState, n: ?*const qwen4.ple_hash.NgramHash, tok: u32, out: *[VOCAB]u16) !void {
                 var tel: qwen4.call_telemetry.CallTelemetry = .{};
-                _ = try fd.executeForwardStep(c, a, w, cf, .hint8, .decode_batch, &.{tok}, st, true, null, n, &tel);
+                _ = try fd.executeForwardStep(qwen4.fc_dispatch.FcContext.runtimeOnly(c), a, w, cf, .hint8, .decode_batch, &.{tok}, st, true, null, n, &tel);
                 for (out, st.logits_f32.hostSlice(f32).?[0..VOCAB]) |*o, l| o.* = qs.f32ToBf16(l);
             }
         };
@@ -520,7 +520,7 @@ fn runAll(kind: Experts) !void {
                 if (crosses(v, tree.max_depth + 1)) {
                     var st = work.state(&pristine, v.pos, v.ple, true);
                     var tel: qwen4.call_telemetry.CallTelemetry = .{};
-                    try std.testing.expectError(error.VerifyUnsupported, fd.executeForwardStepTree(&ctx, &sc, &weights, cfg, .hint8, .tree_verify, tokens[0..n], &tree, &st, true, null, nh_opt, &tel));
+                    try std.testing.expectError(error.VerifyUnsupported, fd.executeForwardStepTree(qwen4.fc_dispatch.FcContext.runtimeOnly(&ctx), &sc, &weights, cfg, .hint8, .tree_verify, tokens[0..n], &tree, &st, true, null, nh_opt, &tel));
                     refused += 1;
                     continue;
                 }
@@ -529,7 +529,7 @@ fn runAll(kind: Experts) !void {
                 for (0..RUNS) |run| {
                     var st = work.state(&pristine, v.pos, v.ple, true);
                     var tel: qwen4.call_telemetry.CallTelemetry = .{};
-                    _ = try fd.executeForwardStepTree(&ctx, &sc, &weights, cfg, .hint8, .tree_verify, tokens[0..n], &tree, &st, true, null, nh_opt, &tel);
+                    _ = try fd.executeForwardStepTree(qwen4.fc_dispatch.FcContext.runtimeOnly(&ctx), &sc, &weights, cfg, .hint8, .tree_verify, tokens[0..n], &tree, &st, true, null, nh_opt, &tel);
                     const now = st.logits_f32.hostSlice(f32).?[0 .. n * VOCAB];
                     if (run == 0) {
                         @memcpy(first[0..now.len], now);
@@ -682,7 +682,7 @@ fn runCommits(kind: Experts, starts: []const u32, reuse: bool) !void {
                     var t: qwen4.call_telemetry.CallTelemetry = .{};
                     var prompt: [16]u32 = undefined;
                     for (&prompt, 0..) |*x, xi| x.* = @intCast((xi * 37 + si * 5 + 11) % VOCAB);
-                    _ = try fd.executeForwardStep(&exec.ctx, &exec.scratch_arena, &exec.weights, cfg, .hint8, .prefill, prompt[0 .. 9 + si % 8], s, true, null, &nh, &t);
+                    _ = try fd.executeForwardStep(exec.fcCtx(), &exec.scratch_arena, &exec.weights, cfg, .hint8, .prefill, prompt[0 .. 9 + si % 8], s, true, null, &nh, &t);
                 }
                 for (compareStates(plain, drafted)) |d| {
                     if (d.bad == 0) continue;
@@ -695,7 +695,7 @@ fn runCommits(kind: Experts, starts: []const u32, reuse: bool) !void {
                 const tok = [_]u32{r.uintLessThan(u32, VOCAB)};
                 for (&slots) |*s| {
                     var t: qwen4.call_telemetry.CallTelemetry = .{};
-                    _ = try fd.executeForwardStep(&exec.ctx, &exec.scratch_arena, &exec.weights, cfg, .hint8, .decode_batch, &tok, s, true, null, &nh, &t);
+                    _ = try fd.executeForwardStep(exec.fcCtx(), &exec.scratch_arena, &exec.weights, cfg, .hint8, .decode_batch, &tok, s, true, null, &nh, &t);
                 }
                 continue;
             }
@@ -729,7 +729,7 @@ fn runCommits(kind: Experts, starts: []const u32, reuse: bool) !void {
             var first_wrong: u32 = 99;
             for (path_toks[0..k], path[0..k]) |tok, row| {
                 var t: qwen4.call_telemetry.CallTelemetry = .{};
-                _ = try fd.executeForwardStep(&exec.ctx, &exec.scratch_arena, &exec.weights, cfg, .hint8, .decode_batch, &.{tok}, plain, true, null, &nh, &t);
+                _ = try fd.executeForwardStep(exec.fcCtx(), &exec.scratch_arena, &exec.weights, cfg, .hint8, .decode_batch, &.{tok}, plain, true, null, &nh, &t);
                 const want = plain.logits_f32.hostSlice(f32).?[0..VOCAB];
                 const got = drafted.logits_f32.hostSlice(f32).?[row * VOCAB ..][0..VOCAB];
                 if (!std.mem.eql(u32, @ptrCast(want), @ptrCast(got)) or bestToken(want) != picks[row]) {
@@ -850,12 +850,12 @@ const Edge = struct {
 
     fn step(self: *Edge, st: *fd.SlotDataflowState, comptime kind: @TypeOf(.decode_batch), toks: []const u32) !void {
         var tel: qwen4.call_telemetry.CallTelemetry = .{};
-        _ = try fd.executeForwardStep(&self.ctx, &self.sc, &self.weights, self.cfg, .hint8, kind, toks, st, true, null, &self.nh, &tel);
+        _ = try fd.executeForwardStep(qwen4.fc_dispatch.FcContext.runtimeOnly(&self.ctx), &self.sc, &self.weights, self.cfg, .hint8, kind, toks, st, true, null, &self.nh, &tel);
     }
 
     fn check(self: *Edge, st: *fd.SlotDataflowState, tree: *const qwen4.spec_tree.SpecTree, toks: []const u32) !void {
         var tel: qwen4.call_telemetry.CallTelemetry = .{};
-        _ = try fd.executeForwardStepTree(&self.ctx, &self.sc, &self.weights, self.cfg, .hint8, .tree_verify, toks, tree, st, true, null, &self.nh, &tel);
+        _ = try fd.executeForwardStepTree(qwen4.fc_dispatch.FcContext.runtimeOnly(&self.ctx), &self.sc, &self.weights, self.cfg, .hint8, .tree_verify, toks, tree, st, true, null, &self.nh, &tel);
     }
 };
 

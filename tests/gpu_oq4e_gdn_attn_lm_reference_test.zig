@@ -96,7 +96,7 @@ test "oq4e gdn/attn/lm reference: GDN decode block matches stock bits, 1 to 16 r
         var enc = try cb.beginCompute();
         try flow.encodeOq4eGdnDecodeBlock(
             ctx.dev,
-            &ctx.pipelines,
+            qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
             &enc,
             firstRows(x_full, m),
             g,
@@ -225,7 +225,7 @@ test "oq4e gdn/attn/lm reference: full attention dense decode (Plan 1 & Plan 2) 
             var enc = try cb.beginCompute();
             try flow.encodeOq4eFullAttnPrep(
                 ctx.dev,
-                &ctx.pipelines,
+                qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
                 &enc,
                 firstRows(x_full, m),
                 f,
@@ -246,7 +246,7 @@ test "oq4e gdn/attn/lm reference: full attention dense decode (Plan 1 & Plan 2) 
             enc.memoryBarrierBuffers();
             try flow.encodeOq4eFullAttnDenseSdpaAndOProj(
                 ctx.dev,
-                &ctx.pipelines,
+                qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
                 &enc,
                 f,
                 kv_k,
