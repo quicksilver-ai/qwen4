@@ -172,6 +172,13 @@ pub const DFlash2Config = struct {
         }
     }
 
+    /// The mask token is a row of the trunk's embedding table, and the kernels take it as an i32.
+    pub fn validateMaskToken(self: *const DFlash2Config, trunk_vocab: u32, refusal_out: ?*model_weights.Refusal) DFlash2Error!void {
+        if (self.mask_token_id < trunk_vocab and self.mask_token_id <= std.math.maxInt(i32)) return;
+        model_weights.Refusal.setOpt(refusal_out, "dflash2 mask_token_id={d} is not a token of the model (vocab_size={d})", .{ self.mask_token_id, trunk_vocab });
+        return error.InvalidDFlash2Config;
+    }
+
     pub fn toTapSpec(
         self: *const DFlash2Config,
         mode: spec_decode.DFlash2TapMode,
@@ -666,6 +673,17 @@ pub fn validateGeometry(cfg: DFlash2Config, refusal_out: ?*model_weights.Refusal
         );
         return error.UnsupportedDFlash2Geometry;
     }
+    // Kernel size 0 means that the drafter has no convolutions.
+    if (cfg.conv_kernel_size != 0 and
+        (cfg.conv_kernel_size != turbonax_dflash2.graphs.SUPPORTED_CONV_KS or cfg.conv_group_size != turbonax_dflash2.graphs.SUPPORTED_CONV_GS))
+    {
+        model_weights.Refusal.setOpt(
+            refusal_out,
+            "dflash2 unsupported convolution: conv_kernel_size={d} conv_group_size={d} (expected {d}/{d})",
+            .{ cfg.conv_kernel_size, cfg.conv_group_size, turbonax_dflash2.graphs.SUPPORTED_CONV_KS, turbonax_dflash2.graphs.SUPPORTED_CONV_GS },
+        );
+        return error.UnsupportedDFlash2Geometry;
+    }
 }
 
 /// Refuses `name` if its header shape is not `dims`. An absent tensor is left to the loader, which
@@ -777,6 +795,7 @@ pub fn planFromDir(
     active_route: route.ActiveRoute,
     quantize_to_q4: bool,
     trunk_layers: u32,
+    trunk_vocab: u32,
     layer_shift: i32,
     refusal_out: ?*model_weights.Refusal,
 ) DFlash2Error!DFlash2OpenPlan {
@@ -785,6 +804,7 @@ pub fn planFromDir(
         errdefer pack.deinit();
         const parsed = try readDrafterConfig(allocator, &pack, refusal_out);
         try parsed.validateTrunkLayers(trunk_layers, layer_shift);
+        try parsed.validateMaskToken(trunk_vocab, refusal_out);
         try validateGeometry(parsed, refusal_out);
         break :blk parsed;
     };
@@ -1054,9 +1074,10 @@ pub fn loadFromDir(
     active_route: route.ActiveRoute,
     quantize_to_q4: bool,
     trunk_layers: u32,
+    trunk_vocab: u32,
     layer_shift: i32,
 ) DFlash2Error!DFlash2Weights {
-    const plan = try planFromDir(allocator, dir_path, active_route, quantize_to_q4, trunk_layers, layer_shift, null);
+    const plan = try planFromDir(allocator, dir_path, active_route, quantize_to_q4, trunk_layers, trunk_vocab, layer_shift, null);
     return loadFromDirWithPlan(allocator, ctx, scratch, dir_path, active_route, quantize_to_q4, plan);
 }
 
@@ -2225,6 +2246,6 @@ test "drafter_dflash2: loadFromDir accepts trunk_layers and layer_shift instead 
     var dummy_scratch: qs.Arena = undefined;
     try testing.expectError(
         error.DFlash2DirNotFound,
-        loadFromDir(testing.allocator, &dummy_ctx, &dummy_scratch, "/nonexistent-dflash2-dir", .hint8, false, 40, 0),
+        loadFromDir(testing.allocator, &dummy_ctx, &dummy_scratch, "/nonexistent-dflash2-dir", .hint8, false, 40, 248320, 0),
     );
 }

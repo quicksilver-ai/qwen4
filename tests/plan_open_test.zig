@@ -505,6 +505,27 @@ test "DFlash2 (#44): a tensor whose shape does not match config.json is refused 
         }
     }
 
+    // Tensors that match config.json, but a convolution that the kernels do not have.
+    var opened: u32 = 0;
+    for ([_][2]u32{ .{ 2, 15 }, .{ 2, 32 }, .{ 3, 16 }, .{ 2, 0 } }) |c| {
+        const ks, const gs = c;
+        var built = try buildDFlash2Index(a, 1, null);
+        built.cfg.conv_kernel_size = ks;
+        built.cfg.conv_group_size = gs;
+        const groups: u64 = if (gs > 0) 2048 / gs else 0;
+        for ([_][]const u8{ "attention_conv", "mlp_conv" }) |conv| {
+            try putHeader(&built.idx, a, try std.fmt.allocPrint(a, "layers.0.{s}.base_kernel", .{conv}), "BF16", try a.dupe(u64, &.{ 2, ks, 2048 }));
+            try putHeader(&built.idx, a, try std.fmt.allocPrint(a, "layers.0.{s}.kernel_projection.weight", .{conv}), "BF16", try a.dupe(u64, &.{ 2 * ks * groups, 2048 }));
+        }
+        var r: mw.Refusal = .{};
+        const result = qwen4.drafter_dflash2.planWeightsMeta(testing.allocator, &built.idx, built.cfg, .hint8, true, &r);
+        if (std.mem.indexOf(u8, r.slice(), "conv_group_size") == null) {
+            std.debug.print("CONV ks={d} gs={d}: got {any}, refusal '{s}'\n", .{ ks, gs, if (result) |_| null else |err| @as(?anyerror, err), r.slice() });
+            opened += 1;
+        } else try testing.expectError(error.UnsupportedDFlash2Geometry, result);
+    }
+    try testing.expectEqual(@as(u32, 0), opened);
+
     const base = "{\"hidden_size\":2048,\"num_attention_heads\":16,\"num_key_value_heads\":2,\"head_dim\":128";
     for ([_][]const u8{
         ",\"num_hidden_layers\":4294967295",
@@ -1074,6 +1095,35 @@ test "planOpen P09 & P12: memory budget includes DFlash2 drafter and wrong DFlas
         );
         try testing.expect(std.mem.indexOf(u8, ref_bm.slice(), bm_dir) != null);
     }
+
+    // The mask token is a row of the trunk's embedding table.
+    var failed: u32 = 0;
+    for ([_]struct { mask: u32, ok: bool }{
+        .{ .mask = cfg.vocab_size - 1, .ok = true },
+        .{ .mask = cfg.vocab_size, .ok = false },
+        .{ .mask = 3_000_000_000, .ok = false },
+    }) |c| {
+        const written = try df2_tmp.dir.readFileAlloc(io, "config.json", a, .limited(1 << 16));
+        const key = "\"mask_token_id\":";
+        const from = (std.mem.indexOf(u8, written, key) orelse return error.TestKeyMissing) + key.len;
+        const to = std.mem.indexOfScalarPos(u8, written, from, ',') orelse return error.TestKeyMissing;
+        try df2_tmp.dir.writeFile(io, .{
+            .sub_path = "config.json",
+            .data = try std.fmt.allocPrint(a, "{s}{d}{s}", .{ written[0..from], c.mask, written[to..] }),
+        });
+        var r: mw.Refusal = .{};
+        const got: ?anyerror = if (exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, 0, null, null, true, df2_dir, &r)) |opened| blk: {
+            var p = opened;
+            p.deinit();
+            break :blk null;
+        } else |err| err;
+        const want: ?anyerror = if (c.ok) null else error.InvalidDFlash2Config;
+        if (!std.meta.eql(got, want) or (!c.ok and std.mem.indexOf(u8, r.slice(), "mask_token_id") == null)) {
+            std.debug.print("MASK {d}: got {any}, want {any}, refusal '{s}'\n", .{ c.mask, got, want, r.slice() });
+            failed += 1;
+        }
+    }
+    try testing.expectEqual(@as(u32, 0), failed);
 }
 
 test "planOpen P11: vtable load_bytes equals exact planOpen total bytes for chunk 512 and 18432" {

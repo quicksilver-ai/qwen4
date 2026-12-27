@@ -2175,6 +2175,8 @@ pub const MetalExecutor = struct {
                         return refuseDraftModel(refusal_out, df2_dir, err);
                     dcfg.validateTrunkLayers(resolved_cfg.num_hidden_layers, df2_layer_shift) catch |err|
                         return refuseDraftModel(refusal_out, df2_dir, err);
+                    dcfg.validateMaskToken(resolved_cfg.vocab_size, refusal_out) catch |err|
+                        return refuseDraftModel(refusal_out, df2_dir, err);
                     var rbuf: [256]u8 = undefined;
                     const reason: []const u8 = if (!is_verify_ready)
                         vr.unsupported.formatMessage(&rbuf)
@@ -2184,7 +2186,7 @@ pub const MetalExecutor = struct {
                     allocator.free(df2_dir);
                     df2_path_owned = null;
                 } else {
-                    df2_plan_opt = drafter_dflash2.planFromDir(allocator, df2_dir, active_route, df2_q4, resolved_cfg.num_hidden_layers, df2_layer_shift, refusal_out) catch |err|
+                    df2_plan_opt = drafter_dflash2.planFromDir(allocator, df2_dir, active_route, df2_q4, resolved_cfg.num_hidden_layers, resolved_cfg.vocab_size, df2_layer_shift, refusal_out) catch |err|
                         return refuseDraftModel(refusal_out, df2_dir, err);
                 }
             } else |err| switch (err) {
