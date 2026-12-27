@@ -723,6 +723,20 @@ fn validateTensorShapes(idx: *const ckpt.CheckpointIndex, cfg: DFlash2Config, re
         }
     }
     try requireShape(idx, "candidate_selector.hidden_projection.weight", &.{ cfg.selector_rank, h }, refusal_out);
+
+    // The loader reads only what `cfg` names. Without a layer or its convolutions, the drafts are bad.
+    var it = idx.tensors.keyIterator();
+    while (it.next()) |kp| {
+        const layers = "layers.";
+        if (!std.mem.startsWith(u8, kp.*, layers)) continue;
+        const rest = kp.*[layers.len..];
+        const dot = std.mem.indexOfScalar(u8, rest, '.') orelse continue;
+        const layer = std.fmt.parseInt(u32, rest[0..dot], 10) catch continue;
+        const conv = std.mem.startsWith(u8, rest[dot..], ".attention_conv.") or std.mem.startsWith(u8, rest[dot..], ".mlp_conv.");
+        if (layer < cfg.num_hidden_layers and !(conv and cfg.conv_kernel_size == 0)) continue;
+        model_weights.Refusal.setOpt(refusal_out, "dflash2 tensor '{s}' does not fit config.json (num_hidden_layers={d}, conv_kernel_size={d})", .{ kp.*, cfg.num_hidden_layers, cfg.conv_kernel_size });
+        return error.UnsupportedDFlash2Geometry;
+    }
 }
 
 pub fn openDrafterPack(allocator: Allocator, dir_path: []const u8, refusal_out: ?*model_weights.Refusal) DFlash2Error!pack_fs.ModelPack {

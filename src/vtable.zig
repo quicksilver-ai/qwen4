@@ -210,7 +210,7 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.UnknownOptionKey => withDetail(.unsupported, "unknown key in options_json", detail),
         error.MemoryBudgetExceeded, error.ArenaOutOfMemory => withDetail(.too_large, "qwen4 memory requirement exceeds memory_budget", detail),
         error.MissingPleTable => withDetail(.unsupported, "qwen4 config has PLE layers but no PLE table was found", detail),
-        error.UnexpectedPleTensors => withDetail(.unsupported, "qwen4 checkpoint has PLE tensors but config has no ple_layer_ids", detail),
+        error.UnexpectedPleTensors => withDetail(.unsupported, "qwen4 checkpoint has PLE tensors on a layer that ple_layer_ids does not name", detail),
         error.InvalidPleHashOverride => withDetail(.unsupported, "qwen4 PLE hash override tensor has invalid dtype or length", detail),
         error.PleRowWidthMismatch => withDetail(.unsupported, "qwen4 PLE gather row width does not match PLE table row width", detail),
         error.PleCachePlanMismatch => withDetail(.failed, "qwen4 PLE row cache plan does not match on-disk PLE table layout", detail),

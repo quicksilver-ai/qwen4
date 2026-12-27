@@ -6017,7 +6017,7 @@ pub fn prepareForwardStepTreeWithCachedPle(
     } else null;
     // The table is on disk, so the caller must bring the rows. Without them the step would silently skip the PLE.
     if (ple_opt == null and cached_ple_opt == null and weights.ple_has_table and weights.ple_table == null) return error.PleRowsMissing;
-    if (active_ple_bind == null and cfg.has_ple and ple_ngram != null and (weights.ple_table != null or cached_ple_opt != null)) {
+    if (active_ple_bind == null and has_ple_layer and ple_ngram != null and (weights.ple_table != null or cached_ple_opt != null)) {
         const nh = ple_ngram.?;
         const n_heads = nh.n_heads;
         const nsz = nh.ngram_size;

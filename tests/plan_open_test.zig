@@ -242,6 +242,55 @@ test "planOpen P32: PLE tensors present when config has_ple=false is refused in 
     try testing.expect(std.mem.indexOf(u8, r.slice(), "ple_layer_ids") != null);
 }
 
+test "planOpen: an optional part is there completely or not at all, and PLE is on the layer config.json names" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l1 = "language_model.model.layers.1.ple.";
+    const l2 = "language_model.model.layers.2.ple.";
+    const Case = struct {
+        /// Every tensor whose name starts with this is removed.
+        remove: []const u8 = "",
+        add: []const u8 = "",
+        ple_layer: u32 = 1,
+        err: ?anyerror,
+        named: []const u8 = "",
+    };
+    var failed: u32 = 0;
+    for ([_]Case{
+        .{ .err = null },
+        .{ .remove = l1 ++ "key_proj.", .err = error.TensorNotFound, .named = l1 ++ "key_proj.weight" },
+        .{ .remove = l1 ++ "value_proj.", .err = error.TensorNotFound, .named = l1 ++ "value_proj.weight" },
+        .{ .remove = l1 ++ "norm_conv.", .err = error.TensorNotFound, .named = l1 ++ "norm_conv.weight" },
+        .{ .remove = l1 ++ "conv1d.", .err = error.TensorNotFound, .named = l1 ++ "conv1d.weight" },
+        .{ .add = l2 ++ "norm_key.weight", .err = error.UnexpectedPleTensors, .named = l2 ++ "norm_key.weight" },
+        .{ .ple_layer = 2, .err = error.UnexpectedPleTensors, .named = l1 },
+        .{ .remove = "mtp.fc_hidden.", .err = error.TensorNotFound, .named = "mtp.fc_hidden.weight" },
+        .{ .remove = "mtp.pre_fc_norm_hidden.", .err = error.TensorNotFound, .named = "mtp.pre_fc_norm_hidden.weight" },
+        // A pack without the drafter is served without it, also when config.json still names it.
+        .{ .remove = "mtp.", .err = null },
+    }) |c| {
+        var built = try buildSmallIndex(a);
+        built.cfg.ple_layer_idx = c.ple_layer;
+        if (c.remove.len > 0) {
+            var names: std.ArrayList([]const u8) = .empty;
+            var it = built.idx.tensors.keyIterator();
+            while (it.next()) |k| if (std.mem.startsWith(u8, k.*, c.remove)) try names.append(a, k.*);
+            try testing.expect(names.items.len > 0);
+            for (names.items) |n| _ = built.idx.tensors.remove(n);
+        }
+        if (c.add.len > 0) try putHeader(&built.idx, a, c.add, "BF16", &.{8192});
+
+        var r: mw.Refusal = .{};
+        const got: ?anyerror = if (mw.planServableWeights(testing.allocator, &built.idx, built.cfg, .oq4e, &built.qm, M5_ULTRA, &r)) |_| null else |err| err;
+        if (!std.meta.eql(got, c.err) or std.mem.indexOf(u8, r.slice(), c.named) == null) {
+            std.debug.print("PARTS remove='{s}' add='{s}' ple_layer={d}: got {any}, want {any}, refusal '{s}'\n", .{ c.remove, c.add, c.ple_layer, got, c.err, r.slice() });
+            failed += 1;
+        }
+    }
+    try testing.expectEqual(@as(u32, 0), failed);
+}
+
 fn buildDFlash2Index(a: std.mem.Allocator, num_layers: u32, omit_key: ?[]const u8) !struct { idx: ckpt.CheckpointIndex, cfg: qwen4.drafter_dflash2.DFlash2Config } {
     var cfg: qwen4.drafter_dflash2.DFlash2Config = .{
         .num_hidden_layers = num_layers,
@@ -361,6 +410,18 @@ test "planOpen P12: DFlash2 wrong geometry (hidden=1024) and missing tensor are 
             error.TensorNotFound,
             qwen4.drafter_dflash2.planWeightsMeta(testing.allocator, &built.idx, built.cfg, .hint8, true, null),
         );
+    }
+
+    // Case 5: tensors that config.json does not name (a layer too many, convolutions with kernel size 0).
+    for ([_][]const u8{ "layers.2.mlp.down_proj.weight", "layers.1.mlp_conv.base_kernel" }) |name| {
+        var built = try buildDFlash2Index(a, 2, null);
+        try putHeader(&built.idx, a, name, "BF16", &.{ 2048, 6144 });
+        var r: mw.Refusal = .{};
+        try testing.expectError(
+            error.UnsupportedDFlash2Geometry,
+            qwen4.drafter_dflash2.planWeightsMeta(testing.allocator, &built.idx, built.cfg, .hint8, true, &r),
+        );
+        try testing.expect(std.mem.indexOf(u8, r.slice(), name) != null);
     }
 }
 
@@ -486,12 +547,14 @@ fn writeHeaderOnlySafetensors(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io,
 
 fn writeOq4eHeaderDir(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, opts: struct {
     omit_ple_table: bool = false,
+    omit_ple_key: bool = false,
     bad_ple_hash_i32: bool = false,
 }) ![]const u8 {
     const pack = try layout.build(a, SMALL_SIZE);
     var entries: std.ArrayList(HdrEntry) = .empty;
     for (pack.tensors) |t| {
         if (opts.omit_ple_table and std.mem.indexOf(u8, t.name, ".ple.ple_embedding.") != null) continue;
+        if (opts.omit_ple_key and std.mem.indexOf(u8, t.name, ".ple.key_proj.") != null) continue;
         if (opts.bad_ple_hash_i32 and std.mem.endsWith(u8, t.name, ".ngram_heads_offsets")) {
             try entries.append(a, .{ .name = t.name, .dtype = "I32", .shape = t.shape });
             continue;
@@ -737,6 +800,28 @@ test "planOpen P07: pack with PLE layers and no PLE table is refused at open pla
         error.MissingPleTable,
         exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 8192, 512, 1, 0, null, null, true, null, null),
     );
+}
+
+test "planOpen: a pack with a PLE table and no PLE key_proj is refused at open plan, not at the first token" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var model_tmp = testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+    const cfg_json = try writeOq4eHeaderDir(a, model_tmp.dir, io, .{ .omit_ple_key = true });
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+    _ = c_env.unsetenv("MLX_SERVE_QWEN4_NGRAM_TABLE");
+
+    const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
+    var r: mw.Refusal = .{};
+    if (exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 8192, 512, 1, 0, null, null, true, null, &r)) |opened| {
+        var plan = opened;
+        plan.deinit();
+        return error.TestExpectedError;
+    } else |err| try testing.expectEqual(error.TensorNotFound, err);
+    try testing.expect(std.mem.indexOf(u8, r.slice(), "layers.1.ple.key_proj.weight") != null);
 }
 
 test "planOpen (#44): the PLE table that config.json names is loaded from the folder beside the model" {

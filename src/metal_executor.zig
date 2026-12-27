@@ -4431,7 +4431,7 @@ pub const MetalExecutor = struct {
         out_verify_argmax_len: usize,
     ) ExecutorError!void {
         if (!self.verify_ready) return error.VerifyUnsupported;
-        if (self.cfg.has_ple and self.weights.ple_table == null and self.ple_disk != null) {
+        if (self.weights.ple_table == null and self.ple_disk != null) {
             // Chained GPU-only draft->verify requires resident GPU PLE; cached PLE uses host-token
             // verify (`verifySpeculativeTree*`) so draft tokens are already on host.
             return error.VerifyUnsupported;
@@ -4551,7 +4551,7 @@ pub const MetalExecutor = struct {
 
         const verify_argmax_gpu = try self.scratch_arena.allocTensor(&.{@intCast(m_verify)}, .int32);
         var ple_prev_hist_opt: ?qs.Tensor = null;
-        if (self.cfg.has_ple and self.weights.ple_table != null) {
+        if (self.weights.ple_table != null) {
             if (ple_ngram) |nh| {
                 if (nh.n_heads > 0 and nh.ngram_size >= 2 and nh.ngram_size <= ple_hash.MAX_NGRAM_SIZE) {
                     const ctx_len: usize = @intCast(nh.ngram_size - 1);
