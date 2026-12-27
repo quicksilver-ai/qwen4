@@ -2204,18 +2204,9 @@ pub const MetalExecutor = struct {
             }
         }
         for (sl.gdn_conv_states) |cs| @memset(cs.hostSlice(u16).?, 0);
-        if (sl.gdn_states_alt) |alts| {
-            for (alts) |st| {
-                if (st.raw.dtype == .bfloat16) {
-                    @memset(st.raw.hostSlice(u16).?, 0);
-                } else {
-                    @memset(st.raw.hostSlice(f32).?, 0.0);
-                }
-            }
-        }
-        if (sl.gdn_conv_states_alt) |calts| {
-            for (calts) |cs| @memset(cs.hostSlice(u16).?, 0);
-        }
+        // `gdn_states_alt` / `gdn_conv_states_alt` (30–60 MiB) are write-only on the first step
+        // after `gdn_buf_idx = @splat(0)`, and `logits_f32` (63.6 MiB) is overwritten before any
+        // read on `emit_logits = true`; skip their synchronous CPU memsets (qwen4#70).
         sl.gdn_buf_idx = @splat(0);
         // KV caches (`kv_k_caches`, `kv_v_caches`) and QSA pools/tails (`qsa_k_pools`, `qsa_k_raw_tails`)
         // are never read past `kv_pos` / `qsa_nb_cached` / `qsa_k_tail_lens`, so skipping the 640 MB
@@ -2225,7 +2216,6 @@ pub const MetalExecutor = struct {
         sl.ple_conv_valid = false;
         sl.ple_prev_toks = @splat(0);
         sl.ple_prev_valid = false;
-        @memset(sl.logits_f32.hostSlice(f32).?, 0.0);
         if (sl.verify_capture) |*vc| vc.clearActive();
         if (sl.mtp) |*ms| {
             ms.reset();
@@ -4841,7 +4831,14 @@ pub const MetalExecutor = struct {
             if (staged_next_opt != null) enc = &step.enc;
         }
         if (staged_next_opt) |sn| {
-            if (prof_mode != .phases) enc.memoryBarrierBuffers();
+            if (prof_mode != .phases) {
+                // Flush commit+append asynchronously so the GPU starts Wave 1 + QSA + append while
+                // CPU encodes the 5-layer DFlash2 selector draft; CB boundary orders ring writes (qwen4#70).
+                const cbs_before = step.total_cbs;
+                try step.flushAsync(&self.ctx);
+                if (step.total_cbs == cbs_before) enc.memoryBarrierBuffers();
+                enc = &step.enc;
+            }
             sc_cur.rewind(post_stage_off);
             const dw = &self.dflash2.?;
             if (prof_mode == .phases) {
@@ -5464,7 +5461,6 @@ test "metal_executor: rewindSlotState(new_len=0) performs full reset including G
     try testing.expectEqual(@as(u32, 0), qsa_tl[0]);
     try testing.expect(!slots[0].ple_conv_valid);
     try testing.expect(!slots[0].ple_prev_valid);
-    try testing.expectEqual(@as(f32, 0.0), logits_storage[0]);
     try testing.expectEqual(@as(u32, 0), df2_slots[0].head);
     try testing.expectEqual(@as(u32, 0), df2_slots[0].ctx_len);
     try testing.expectEqual(@as(u32, 0), df2_slots[0].base_pos);
