@@ -134,6 +134,76 @@ test "planOpen P14: plain embed_tokens one row short is refused in plan mode" {
     try testing.expect(std.mem.indexOf(u8, r.slice(), "embed_tokens") != null);
 }
 
+test "planOpen #170: a tensor whose shape or type config.json does not allow is refused by name" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l0 = "language_model.model.layers.0.";
+    const l1 = "language_model.model.layers.1.";
+    const Case = struct { name: []const u8, dtype: []const u8 = "BF16", shape: []const u64, err: anyerror = error.InvalidDimensions };
+    const cases = [_]Case{
+        .{ .name = l0 ++ "attn_hyper_connection.hc_norm.weight", .shape = &.{2048} },
+        .{ .name = l0 ++ "attn_hyper_connection.hc_norm.weight", .shape = &.{ 2048, 4 } },
+        .{ .name = l0 ++ "linear_attn.dt_bias", .shape = &.{4} },
+        .{ .name = l0 ++ "linear_attn.norm.weight", .shape = &.{16} },
+        .{ .name = l0 ++ "linear_attn.conv1d.weight", .shape = &.{ 4096, 1, 4 } },
+        .{ .name = l1 ++ "ple.norm_key.weight", .shape = &.{2048} },
+        .{ .name = "mtp.pre_fc_norm_hidden.weight", .shape = &.{2048} },
+        .{ .name = l1 ++ "ple.ple_embedding.ngram_embedding.shards.1.weight", .shape = &.{ 64, 128 }, .err = error.UnsupportedSafetensorsDType },
+    };
+    for (cases) |c| {
+        var built = try buildSmallIndex(a);
+        try putHeader(&built.idx, a, c.name, c.dtype, c.shape);
+        var r: mw.Refusal = .{};
+        try testing.expectError(c.err, mw.planServableWeights(testing.allocator, &built.idx, built.cfg, .oq4e, &built.qm, M5_ULTRA, &r));
+        try testing.expect(std.mem.startsWith(u8, r.slice(), c.name));
+    }
+
+    // The matrices of the pack are quantized: change the rows of all three tensors.
+    for ([_][]const u8{ "language_model.lm_head", "mtp.layers.0.mlp.shared_expert.gate_proj", l0 ++ "linear_attn.in_proj_b" }) |base| {
+        var built = try buildSmallIndex(a);
+        for ([_][]const u8{ "weight", "scales", "biases" }) |part| {
+            const name = try std.fmt.allocPrint(a, "{s}.{s}", .{ base, part });
+            const e = built.idx.get(name).?.entry;
+            try putHeader(&built.idx, a, name, e.dtype, &.{ e.shape[0] * 2, e.shape[1] });
+        }
+        var r: mw.Refusal = .{};
+        try testing.expectError(error.InvalidDimensions, mw.planServableWeights(testing.allocator, &built.idx, built.cfg, .oq4e, &built.qm, M5_ULTRA, &r));
+        const site = if (std.mem.eql(u8, base, "language_model.lm_head")) "lm_head" else base;
+        try testing.expect(std.mem.startsWith(u8, r.slice(), site));
+    }
+}
+
+test "planOpen #170: a PLE table with parts 0, 1 and 3 is refused and names part 2" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parts = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.";
+    for ([_]bool{ true, false }) |affine| {
+        var built = try buildSmallIndex(a);
+        const layer = "language_model.model.layers.1";
+        const kind = if (affine) "shards." else "shard_";
+        if (!affine) for ([_][]const u8{ "weight", "scales", "biases" }) |f| {
+            _ = built.idx.tensors.remove(try std.fmt.allocPrint(a, parts ++ "shards.0.{s}", .{f}));
+        };
+        for ([_]u32{ 0, 1, 3 }) |p| {
+            const base = try std.fmt.allocPrint(a, parts ++ "{s}{d}.", .{ kind, p });
+            if (affine) {
+                try putHeader(&built.idx, a, try std.fmt.allocPrint(a, "{s}weight", .{base}), "U32", &.{ 64, 16 });
+                try putHeader(&built.idx, a, try std.fmt.allocPrint(a, "{s}scales", .{base}), "BF16", &.{ 64, 4 });
+                try putHeader(&built.idx, a, try std.fmt.allocPrint(a, "{s}biases", .{base}), "BF16", &.{ 64, 4 });
+            } else {
+                try putHeader(&built.idx, a, try std.fmt.allocPrint(a, "{s}weight", .{base}), "BF16", &.{ 64, 128 });
+            }
+        }
+        const missing = try std.fmt.allocPrint(a, parts ++ "{s}2.weight", .{kind});
+        var r: mw.Refusal = .{};
+        try testing.expectError(error.TensorNotFound, qwen4.metal_weights.planWrappedPleTableAnyWithRefusal(&built.idx, layer, &r));
+        try testing.expect(std.mem.startsWith(u8, r.slice(), missing));
+        try testing.expectError(error.TensorNotFound, qwen4.metal_weights.collectPleDiskLayout(testing.allocator, &built.idx, layer));
+    }
+}
+
 test "planOpen P32: PLE tensors present when config has_ple=false is refused in plan mode" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -482,15 +552,18 @@ fn writeHintHeaderDir(
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.self_attn.indexer.q_layernorm.weight", .{lb}), .dtype = "BF16", .shape = &.{128} });
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.self_attn.indexer.k_layernorm.weight", .{lb}), .dtype = "BF16", .shape = &.{128} });
         } else {
-            try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_qkv", .{lb}), if (li == 1) layer1.qkv else 8192, 2048);
-            try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_z", .{lb}), if (li == 1) layer1.z else 4096, 2048);
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_a.weight", .{lb}), .dtype = "BF16", .shape = try a.dupe(u64, &.{ if (li == 1) layer1.a else 32, 2048 }) });
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_b.weight", .{lb}), .dtype = "BF16", .shape = &.{ 32, 2048 } });
-            try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.linear_attn.out_proj", .{lb}), 2048, 4096);
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.conv1d.weight", .{lb}), .dtype = "BF16", .shape = &.{ 8192, 4 } });
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.A_log", .{lb}), .dtype = "F32", .shape = &.{32} });
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.dt_bias", .{lb}), .dtype = "BF16", .shape = &.{32} });
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.norm.weight", .{lb}), .dtype = "BF16", .shape = &.{128} });
+            const g: GdnRows = if (li == 1) layer1 else .{};
+            const heads = try a.dupe(u64, &.{g.a});
+            const heads_mat = try a.dupe(u64, &.{ g.a, 2048 });
+            try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_qkv", .{lb}), g.qkv, 2048);
+            try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_z", .{lb}), g.z, 2048);
+            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_a.weight", .{lb}), .dtype = "BF16", .shape = heads_mat });
+            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_b.weight", .{lb}), .dtype = "BF16", .shape = heads_mat });
+            try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.linear_attn.out_proj", .{lb}), 2048, g.z);
+            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.conv1d.weight", .{lb}), .dtype = "BF16", .shape = try a.dupe(u64, &.{ g.qkv, 4 }) });
+            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.A_log", .{lb}), .dtype = "F32", .shape = heads });
+            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.dt_bias", .{lb}), .dtype = "BF16", .shape = heads });
+            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.norm.weight", .{lb}), .dtype = "BF16", .shape = try a.dupe(u64, &.{g.z / @max(g.a, 1)}) });
         }
         try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.mlp.gate.weight", .{lb}), .dtype = "BF16", .shape = &.{ num_experts, 2048 } });
         switch (expert_kind) {
@@ -517,9 +590,9 @@ fn writeHintHeaderDir(
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.ple_embedding.weight", .{lb}), .dtype = "BF16", .shape = &.{ 1_000_000, 128 } });
             try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.ple.key_proj", .{lb}), 8192, 2048);
             try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.ple.value_proj", .{lb}), 2048, 2048);
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.norm_key.weight", .{lb}), .dtype = "BF16", .shape = &.{2048} });
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.norm_query.weight", .{lb}), .dtype = "BF16", .shape = &.{2048} });
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.norm_conv.weight", .{lb}), .dtype = "BF16", .shape = &.{2048} });
+            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.norm_key.weight", .{lb}), .dtype = "BF16", .shape = &.{8192} });
+            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.norm_query.weight", .{lb}), .dtype = "BF16", .shape = &.{8192} });
+            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.norm_conv.weight", .{lb}), .dtype = "BF16", .shape = &.{8192} });
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.conv1d.weight", .{lb}), .dtype = "BF16", .shape = &.{ 8192, 2 } });
         }
     }
@@ -716,7 +789,7 @@ test "planOpen (#44): GDN projection sizes that do not fit together, or differ b
         .{ .a = 32, .z = 4096, .qkv = 8192, .ok = true },
         .{ .a = 0, .z = 4096, .qkv = 8192, .ok = false },
         .{ .a = 32, .z = 0, .qkv = 8192, .ok = false },
-        .{ .a = 32, .z = 4100, .qkv = 8192, .ok = false },
+        .{ .a = 48, .z = 4096, .qkv = 8192, .ok = false },
         .{ .a = 32, .z = 4096, .qkv = 2048, .ok = false },
         .{ .a = 32, .z = 4096, .qkv = 4096, .ok = false },
         .{ .a = 32, .z = 4096, .qkv = 8200, .ok = false },
@@ -2237,7 +2310,7 @@ fn writeHint8WithPleHeaderDir(
         try appendHcHint8(a, &entries, try std.fmt.allocPrint(a, "{s}.mlp_hyper_connection", .{lb}), true);
         if (li == 1) {
             try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.ple.key_proj", .{lb}), 8192, 2048);
-            try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.ple.value_proj", .{lb}), 8192, 2048);
+            try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.ple.value_proj", .{lb}), 2048, 2048);
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.norm_key.weight", .{lb}), .dtype = "BF16", .shape = &.{ 4, 2048 } });
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.norm_query.weight", .{lb}), .dtype = "BF16", .shape = &.{ 4, 2048 } });
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.norm_conv.weight", .{lb}), .dtype = "BF16", .shape = &.{ 4, 2048 } });

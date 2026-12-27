@@ -1169,26 +1169,7 @@ pub const DFlash2SlotState = struct {
     }
 };
 
-fn viewAs(base: qs.Tensor, dims: []const i32, dt: qs.DType) qs.Error!qs.Tensor {
-    var t = base;
-    t.dtype = dt;
-    t.ndim = @intCast(dims.len);
-    var total: usize = 1;
-    for (dims, 0..) |d, i| {
-        if (d <= 0) return error.InvalidShape;
-        t.shape[i] = d;
-        total *= @intCast(d);
-    }
-    var stride: usize = 1;
-    var i: usize = dims.len;
-    while (i > 0) {
-        i -= 1;
-        t.strides[i] = @intCast(stride);
-        stride *= @intCast(dims[i]);
-    }
-    if (total * dt.byteSize() > base.nbytes()) return error.InvalidShape;
-    return t;
-}
+const viewAs = forward_dataflow.viewAs;
 
 /// Host-staged tiny int32 buffers populated BEFORE opening a Metal CommandBuffer for
 /// `encodeAppendContext` (`pos_arr[2]`) and `encodeDraftBlock` (`pos_arr[1]`, `meta[5]`).
