@@ -6450,9 +6450,11 @@ pub fn encodeForwardStepIntoEncoder(
                 enc.memoryBarrierBuffers();
             } else if (!is_readonly_verify and use_gdn_1disp) {
                 // Fast 4-dispatch GDN decode path (`turbonax#55` `decode_1disp` TL=1/8 + joined QKVZ + ping-pong BF16 state):
-                // 1) encodeRotAndAb -> 2) in_proj_qkvz -> 3) encodeDecode1DispStrided -> 4) out_proj encodeGemv.
+                // 1) encodeRotAndAbParity -> 2) in_proj_qkvz -> 3) encodeDecode1DispStrided -> 4) out_proj encodeGemv.
+                // The `Parity` kernel adds the gate inputs in the order of `encodeVerify1Disp`, so a check step has
+                // these bits (#84). `encodeRotAndAb` adds them in another order.
                 const x_rot = lin_sc_h.rot_bf16.?;
-                _ = try turbonax_gdn.encodeRotAndAb(dev, pcache, enc, .{
+                _ = try turbonax_gdn.encodeRotAndAbParity(dev, pcache, enc, .{
                     .x = mixed,
                     .w_ab = g.in_proj_ab_t.?.raw,
                     .x_rot = x_rot,
@@ -6657,7 +6659,7 @@ pub fn encodeForwardStepIntoEncoder(
                 const gdn_gated_t = gdn_gated.?;
                 if (m_u32 <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM and h_u32 == 2048 and gdn_hv == 32 and g.in_proj_ab_t != null and g.in_proj_qkv == .hint8) {
                     const x_rot = lin_sc_h.rot_bf16.?;
-                    _ = try turbonax_gdn.encodeRotAndAb(dev, pcache, enc, .{
+                    _ = try turbonax_gdn.encodeRotAndAbParity(dev, pcache, enc, .{
                         .x = mixed,
                         .w_ab = g.in_proj_ab_t.?.raw,
                         .x_rot = x_rot,

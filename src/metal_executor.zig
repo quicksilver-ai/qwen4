@@ -832,6 +832,8 @@ pub const MetalExecutor = struct {
         ple_cache_mb: u32 = 0,
         ple_cache_plan: ple_storage.PleRowCache.Plan = .{},
         ple_cache_bytes: u64 = 0,
+        /// Host buffer for the rows of the next chunk, read ahead in cached mode.
+        ple_prefetch_bytes: u64 = 0,
         weights_arena_bytes: u64,
         gdn_hv: u32,
         gdn_hk: u32,
@@ -861,7 +863,7 @@ pub const MetalExecutor = struct {
         drafter_standalone_scratch_bytes: u64,
         drafter_chained_scratch_bytes: u64,
         total_gpu_bytes: u64,
-        /// Total load-time memory including GPU arenas AND fixed-at-load host PLE row cache (`cLoadBytes` / `memory_budget`).
+        /// Total load-time memory: GPU arenas, host PLE row cache and read-ahead buffer (`cLoadBytes` / `memory_budget`).
         total_load_bytes: u64,
 
         pub fn deinit(self: *OpenPlan) void {
@@ -1031,8 +1033,8 @@ pub const MetalExecutor = struct {
         if (memory_budget_bytes > 0 and plan.total_load_bytes > memory_budget_bytes) {
             model_weights.Refusal.setOpt(
                 refusal_out,
-                "memory budget exceeded for ctx={d} chunk={d}: needed={d} (weights={d} ple={d} ple_cache={d} state={d} scratch={d} drafter={d}) > budget={d}",
-                .{ context_window, plan.resolved_chunk, plan.total_load_bytes, plan.weights_arena_bytes, plan.ple_arena_bytes, plan.ple_cache_bytes, plan.state_arena_bytes, plan.scratch_arena_bytes, plan.dflash2_arena_bytes, memory_budget_bytes },
+                "memory budget exceeded for ctx={d} chunk={d}: needed={d} (weights={d} ple={d} ple_cache={d} ple_prefetch={d} state={d} scratch={d} drafter={d}) > budget={d}",
+                .{ context_window, plan.resolved_chunk, plan.total_load_bytes, plan.weights_arena_bytes, plan.ple_arena_bytes, plan.ple_cache_bytes, plan.ple_prefetch_bytes, plan.state_arena_bytes, plan.scratch_arena_bytes, plan.dflash2_arena_bytes, memory_budget_bytes },
             );
             return error.MemoryBudgetExceeded;
         }
@@ -1244,6 +1246,10 @@ pub const MetalExecutor = struct {
             );
         }
         const ple_cache_bytes: u64 = ple_cache_plan.allocated_bytes;
+        const ple_prefetch_bytes: u64 = if (ple_mode == .cached and resolved_cfg.has_ple)
+            ple_storage.hostAllocBytes(@as(u64, resolved_chunk) * ple_emb_dim * @sizeOf(u16))
+        else
+            0;
         const kv_cap: u32 = @max(context_window, resolved_chunk);
         const qsa_blk_sz: u32 = @max(resolved_cfg.qsa.compress_ratio, 1);
         const qsa_hd: u32 = @max(resolved_cfg.qsa.head_dim, 128);
@@ -1453,7 +1459,7 @@ pub const MetalExecutor = struct {
 
         // 8. Total load bytes; `planOpenWithOptions` checks them against the memory budget.
         const total_gpu_bytes: u64 = w_arena_bytes + ple_arena_bytes + total_state_bytes + scratch_bytes + df2_arena_bytes;
-        const total_load_bytes: u64 = total_gpu_bytes + ple_cache_bytes;
+        const total_load_bytes: u64 = total_gpu_bytes + ple_cache_bytes + ple_prefetch_bytes;
 
         return .{
             .allocator = allocator,
@@ -1473,6 +1479,7 @@ pub const MetalExecutor = struct {
             .ple_cache_mb = effective_ple_cache_mb,
             .ple_cache_plan = ple_cache_plan,
             .ple_cache_bytes = ple_cache_bytes,
+            .ple_prefetch_bytes = ple_prefetch_bytes,
             .weights_arena_bytes = w_arena_bytes,
             .gdn_hv = gdn_hv,
             .gdn_hk = gdn_hk,
@@ -1694,10 +1701,7 @@ pub const MetalExecutor = struct {
             weights.ple_table_bytes = open_plan.ple_table_bytes;
             weights.ple_format = pd.format;
             weights.ple_row_bytes = pd.row_bytes;
-            const prefetch_elems: usize = @as(usize, resolved_chunk) * @as(usize, open_plan.ple_emb_dim);
-            if (prefetch_elems > 0) {
-                ple_prefetch_buf = try allocator.alloc(u16, prefetch_elems);
-            }
+            ple_prefetch_buf = try allocator.alloc(u16, @intCast(open_plan.ple_prefetch_bytes / @sizeOf(u16)));
         }
 
         if (ple_ngram_mut) |nh| {
@@ -1707,7 +1711,7 @@ pub const MetalExecutor = struct {
                 const lbase = std.fmt.bufPrint(&lb, "{s}.layers.{d}", .{ weights.prefix, ple_li }) catch return error.InvalidPleHashOverride;
                 try model_weights.maybeOverridePleHash(idx, lbase, nh, refusal_out);
                 if (weights.ple_has_table) {
-                    try model_weights.requirePleHashInTable(nh, weights.ple_table_bytes, weights.ple_row_bytes, refusal_out);
+                    try model_weights.requirePleHashInTable(nh, open_plan.ple_total_rows, refusal_out);
                 }
             }
         }
@@ -2142,9 +2146,14 @@ pub const MetalExecutor = struct {
         return total;
     }
 
-    /// Total fixed-at-load memory across GPU arenas AND host `PleRowCache` (matches `OpenPlan.total_load_bytes` / `cLoadBytes`).
+    /// Host memory of cached mode: the row cache and the read-ahead buffer. 0 in resident mode.
+    pub fn pleHostBytes(self: *const MetalExecutor) u64 {
+        return self.pleCacheBytes() + self.ple_prefetch_buf.len * @sizeOf(u16);
+    }
+
+    /// Total fixed-at-load memory across GPU arenas and `pleHostBytes` (matches `OpenPlan.total_load_bytes` / `cLoadBytes`).
     pub fn allocatedLoadBytes(self: *const MetalExecutor) u64 {
-        return self.allocatedGpuArenaBytes() + self.pleCacheBytes();
+        return self.allocatedGpuArenaBytes() + self.pleHostBytes();
     }
 
     pub fn deinit(self: *MetalExecutor) void {
@@ -3229,7 +3238,7 @@ pub const MetalExecutor = struct {
         }
         if (slot >= self.slot_states.len) return error.InvalidSlot;
         const sl = &self.slot_states[slot];
-        const has_drafter =self.activeDrafterKind() != null or
+        const has_drafter = self.activeDrafterKind() != null or
             (self.dflash2 != null and slot < self.dflash2_slots.len) or
             (self.weights.mtp != null and sl.mtp != null);
         if (!has_drafter) return;
