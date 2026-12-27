@@ -33,6 +33,7 @@ const spec_tree = @import("../shared/spec_tree.zig");
 const spec_decode = @import("../shared/spec_decode.zig");
 const step_kernels = @import("../shared/step_kernels.zig");
 const drafter_mtp = @import("../shared/drafter_mtp.zig");
+const gpu_token_ids = @import("../shared/gpu_token_ids.zig");
 const forward_plan = @import("forward_plan.zig");
 const gpu_step = @import("gpu_step.zig");
 const route_types = @import("types.zig");
@@ -1543,6 +1544,30 @@ pub fn encodeQsaScoreSelectTiledNax(
         enc.memoryBarrierBuffers();
         r0 += tile_rows;
     }
+}
+
+/// RMSNorm + RoPE of the sparse-attention index query `[M, H, D]` -> `[1, H, M, D]`, for the
+/// path without a fused prep kernel. The norm rounds to BF16 once, as the fused kernels do.
+pub fn encodeIndexQueryNormRope(
+    dev: qs.Device,
+    pcache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    q_raw: qs.Tensor,
+    norm_w: qs.Tensor,
+    q_norm: qs.Tensor,
+    q_rot: qs.Tensor,
+    m: i32,
+    n_heads: i32,
+    head_dim: i32,
+    rope_dims: u32,
+    rope_theta: f32,
+    eps: f32,
+    offset: i32,
+) DataflowError!void {
+    const flat = [_]i32{ m * n_heads, head_dim };
+    try qs.ops.rmsNorm(dev, pcache, enc, try viewAs(q_raw, &flat, .bfloat16), norm_w, try viewAs(q_norm, &flat, .bfloat16), eps, .fast_lossless);
+    enc.memoryBarrierBuffers();
+    try qs.ops.rope(dev, pcache, enc, viewBhsdFromMhd(q_norm, m, n_heads, head_dim), q_rot, rope_dims, false, rope_theta, 1.0, offset, .mlx);
 }
 
 /// Tiles BF16 fallback QSA scoring (`encodeQsaScore` F32) and top-K block selection
@@ -7699,9 +7724,7 @@ pub fn encodeForwardStepIntoEncoder(
                             try qs.ops.stridedSliceCopyBf16(dev, pcache, enc, qsa_qk_raw, try viewAs(qsa_q_raw_t, &.{ m, qsa_q_dim }, .bfloat16), m_u32, qsa_nh + 1, 0, qsa_nh, qsa_hd);
                             enc.memoryBarrierBuffers();
                         }
-                        try qs.ops.rmsNorm(dev, pcache, enc, try viewAs(qsa_q_raw_t, &.{ m * @as(i32, @intCast(qsa_nh)), @intCast(qsa_hd) }, .bfloat16), f.idx_q_norm, try viewAs(qsa_q_norm_t, &.{ m * @as(i32, @intCast(qsa_nh)), @intCast(qsa_hd) }, .bfloat16), cfg.rms_norm_eps, .mlx);
-                        enc.memoryBarrierBuffers();
-                        try qs.ops.rope(dev, pcache, enc, viewBhsdFromMhd(qsa_q_norm_t, m, @intCast(qsa_nh), @intCast(qsa_hd)), qsa_q_rot, qsa_rope_dim, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos), .mlx);
+                        try encodeIndexQueryNormRope(dev, pcache, enc, qsa_q_raw_t, f.idx_q_norm, qsa_q_norm_t, qsa_q_rot, m, @intCast(qsa_nh), @intCast(qsa_hd), qsa_rope_dim, cfg.rope_theta, cfg.rms_norm_eps, @intCast(slot_state.kv_pos));
                         enc.memoryBarrierBuffers();
                     }
                     const k_pool_active = try viewAs(slot_state.qsa_k_pools[full_idx], &.{ @intCast(nb_after), @intCast(qsa_hd) }, .bfloat16);
@@ -9735,8 +9758,8 @@ pub fn executeForwardStepTreeWithTopKAndCachedPle(
         const n_out: usize = @as(usize, @intCast(meta.lm_rows)) * @as(usize, tk.k_req);
         const gv = tk_out_val.?.hostSlice(f32) orelse return error.InvalidShape;
         const gi = tk_out_idx.?.hostSlice(i32) orelse return error.InvalidShape;
+        try gpu_token_ids.readTopK(gi[0..n_out], cfg.vocab_size, tk.out_ids);
         @memcpy(tk.out_vals[0..n_out], gv[0..n_out]);
-        @memcpy(tk.out_ids[0..n_out], gi[0..n_out]);
     } else if (emit_logits) {
         const n_emitted: usize = @as(usize, @intCast(meta.lm_rows)) * @as(usize, @intCast(vocab));
         const lp = slot_state.logits_f32.hostSlice(f32) orelse return error.InvalidShape;

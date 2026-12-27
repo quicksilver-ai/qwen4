@@ -38,6 +38,7 @@ const gguf = @import("shared/gguf_weights.zig");
 const gpu_device = @import("shared/gpu_device.zig");
 const pack_fs = @import("shared/pack_fs.zig");
 const ple_hash = @import("shared/ple_hash.zig");
+const gpu_token_ids = @import("shared/gpu_token_ids.zig");
 const rdna_dflash2 = @import("rdna_dflash2.zig");
 const rdna_plan = @import("routes/rdna/plan.zig");
 const route_types = @import("routes/types.zig");
@@ -2199,13 +2200,13 @@ pub const RdnaExecutor = struct {
         );
         _ = try cb.commitAndWait();
 
-        var ids: [rdna_dflash2.DF_DRAFT_TOKENS]u32 = undefined;
+        var ids: [rdna_dflash2.DF_DRAFT_TOKENS]i32 = undefined;
         try df.scratch_arena.buf.copyToHost(
             self.ctx.queue,
             std.mem.sliceAsBytes(&ids),
             @intCast(df.scratch_plan.argmax_idx_off),
         );
-        for (0..cap) |i| out_draft_tokens[i] = ids[i];
+        try gpu_token_ids.read(ids[0..cap], self.cfg.vocab_size, out_draft_tokens);
         self.last_receipt = .{
             .cmd_bufs = 1,
             .host_sync_drains = 0,
@@ -2252,13 +2253,13 @@ pub const RdnaExecutor = struct {
         if (out_greedy_argmax) |am_dst| {
             if (use_gpu_argmax) {
                 const df = &self.dflash2.?;
-                var ids: [MAX_DECODE_BATCH]u32 = undefined;
+                var ids: [MAX_DECODE_BATCH]i32 = undefined;
                 try df.scratch_arena.buf.copyToHost(
                     self.ctx.queue,
                     std.mem.sliceAsBytes(ids[0..total]),
                     @intCast(df.scratch_plan.argmax_idx_off),
                 );
-                for (0..total) |i| am_dst[i] = ids[i];
+                try gpu_token_ids.read(ids[0..total], self.cfg.vocab_size, am_dst);
             } else {
                 const v_elems = total * @as(usize, self.cfg.vocab_size);
                 try self.scratch_arena.buf.copyToHost(
