@@ -28,7 +28,7 @@ const pack_fs = @import("shared/pack_fs.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const spec_tree = @import("shared/spec_tree.zig");
 const TurnState = @import("turn_state.zig").TurnState;
-const TurnSnapshot = @import("dev_turn_snapshot.zig").TurnSnapshot;
+const TurnSnapshot = qs.kv.TurnSnapshot;
 
 pub const model_abi_version = model_vtable.model_abi_version;
 pub const qwen4_version = "0.1.0";
