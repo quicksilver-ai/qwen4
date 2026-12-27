@@ -3592,6 +3592,65 @@ test "qwen4 Step 4 live GPU parity: linear_dispatch hint8 uses turbonax_nax_int8
     std.debug.print("[qwen4 Step 4 turbonax_nax_int8.encodeGemv BM=1,4,12 0-ULP parity] PASS\n", .{});
 }
 
+test "qwen4#174: a HINT8 linear with a partial column tile writes every column, M=13 and 16" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    var arena = try ctx.createArena(8 * 1024 * 1024);
+    defer arena.deinit();
+
+    // N = 96 is one and a half column tiles. The reference has 32 more output columns, so a core
+    // computes it in whole tiles; its first 96 columns are the expected bits. Above K = 256 the
+    // two cores add the weight blocks in a different order, so there the reference is the same core.
+    const N = 96;
+    const N_REF = 128;
+    // Up to 12 rows take the GEMV kernels; 13 to 16 rows are where the dense core is chosen.
+    const Case = struct { M: i32, K: i32, ref: turbonax_nax_int8.generic_dispatch.CoreKind };
+    for ([_]Case{
+        .{ .M = 13, .K = 256, .ref = .narrow_m16_bn64 },
+        .{ .M = 16, .K = 256, .ref = .narrow_m16_bn64 },
+        .{ .M = 13, .K = 512, .ref = .dense_bm64 },
+        .{ .M = 16, .K = 512, .ref = .dense_bm64 },
+    }) |c| {
+        const M = c.M;
+        const K = c.K;
+        const wide = try makeTinyHint8Linear(&arena, N_REF, K, 0x174);
+        for (wide.hint8.w_s.hostSlice(f32).?, 0..) |*v, i| v.* = 0.001 + 0.00001 * @as(f32, @floatFromInt(i));
+        const lin = try makeTinyHint8Linear(&arena, N, K, 0x174);
+        const w_q = lin.hint8.w_q.hostSlice(i8).?;
+        @memcpy(w_q, wide.hint8.w_q.hostSlice(i8).?[0..w_q.len]);
+        for (0..@intCast(@divExact(K, 256))) |b| {
+            @memcpy(lin.hint8.w_s.hostSlice(f32).?[b * N ..][0..N], wide.hint8.w_s.hostSlice(f32).?[b * N_REF ..][0..N]);
+        }
+
+        const x = try arena.allocTensor(&.{ M, K }, .bfloat16);
+        fillBf16(x.hostSlice(u16).?, 0x1740 +% @as(u64, @intCast(M)), 0.35);
+        const y = try arena.allocTensor(&.{ M, N }, .bfloat16);
+        const y_ref = try arena.allocTensor(&.{ M, N_REF }, .bfloat16);
+        @memset(y.hostSlice(u16).?, 0xA5A5);
+        const lin_sc: qwen4.linear_dispatch.LinearScratch = .{
+            .quant_i8 = try arena.allocTensor(&.{ M, K }, .int8),
+            .quant_s = try arena.allocTensor(&.{ @divExact(K, 256), M }, .float32),
+        };
+        var act_cache: qwen4.linear_dispatch.ActCache = .{};
+
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        try qwen4.linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x, lin, y, &act_cache, lin_sc);
+        _ = try turbonax_nax_int8.generic_dispatch.encodeDense(ctx.dev, &ctx.pipelines, &enc, c.ref, .{
+            .x_q = act_cache.x_q.?,
+            .x_scales = act_cache.x_s.?,
+        }, .{ .i8_b256f = .{ .w_q = wide.hint8.w_q, .w_s = wide.hint8.w_s } }, .none, y_ref);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        for (0..@intCast(M)) |row| {
+            try std.testing.expectEqualSlices(u16, y_ref.hostSlice(u16).?[row * N_REF ..][0..N], y.hostSlice(u16).?[row * N ..][0..N]);
+        }
+    }
+}
+
 test "qwen4 MoE Stage-2 DET_I32=2 vs bounded det5 overflow: >262144 Q22 overflows poison det5 with NaN while unbounded DET_I32=2 stays exact" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
