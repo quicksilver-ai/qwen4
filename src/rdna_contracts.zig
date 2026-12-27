@@ -173,7 +173,7 @@ pub const BoundSlot = struct {
     }
 };
 
-/// Complete list of all 63 HSACO kernels dispatched on trunk by `src/rdna_executor.zig`.
+/// Complete list of all 64 HSACO kernels dispatched on trunk by `src/rdna_executor.zig`.
 pub const DISPATCHED_TRUNK_KERNELS = [_][:0]const u8{
     // Prefill matmul (16)
     "pf_gemm_gdn_in_c512",
@@ -217,12 +217,13 @@ pub const DISPATCHED_TRUNK_KERNELS = [_][:0]const u8{
     "pf_gdn_scan",
     "k_delta128_b8_fast",
     "k_delta128_cb",
-    // QSA sparse attention (5)
+    // QSA sparse attention & sampling (6)
     "k_qsa_score",
     "k_qsa_topk",
     "k_qsa_attn",
     "k_qsa_combine",
     "k_qsa_attn_pf",
+    "k_qsa_samp_topk",
     // DFlash-2 drafter asm ops (3)
     "k_df_gemv_q8_b8",
     "k_df_dyn_conv",
@@ -1402,6 +1403,51 @@ fn validateQsaTopk(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot, grid
         .topk = try checkedBufFacts(arenas, btk, tk_b, 4, true),
     });
     return op_contract.validate(&QSA_TOPK_CONTRACT, .rdna4, &facts, .{ .sc = sc_b, .tk = tk_b });
+}
+
+const QsaSampTopkArg = enum(u8) { logits, out_buf };
+const QsaSampTopkScalars = struct { lg: u64, ob: u64 };
+fn validateQsaSampTopkDims(_: *const op_contract.Facts(QsaSampTopkArg), s: QsaSampTopkScalars) op_contract.Error!op_contract.Need(QsaSampTopkArg, void) {
+    return .{ .dims = {}, .elems = .init(.{ .logits = s.lg, .out_buf = s.ob }) };
+}
+const QSA_SAMP_TOPK_CONTRACT: op_contract.OpContract(QsaSampTopkArg, RdnaRoute, QsaSampTopkScalars, void) = .{
+    .args = .init(.{
+        .logits = makeArg(.buffer_ro, null),
+        .out_buf = makeArg(.buffer_wo, null),
+    }),
+    .kernels = .init(.{ .rdna4 = &.{"k_qsa_samp_topk"} }),
+    .index = indexU32(),
+    .dims = validateQsaSampTopkDims,
+};
+
+pub const SAMP_TOPK_MAX_VOCAB: u32 = 16 * 65535;
+pub const SAMP_TOPK_ROW_BYTES: u64 = 4096;
+
+fn validateQsaSampTopk(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot, grid_x: u32) op_contract.Error!ValidatedDispatch {
+    try requireArity(slots, 6);
+    const blg = try readBufSlot(slots, 0);
+    const bob = try readBufSlot(slots, 1);
+    const vocab_size = try readValSlot(u32, slots, 2);
+    const batch_size = try readValSlot(u32, slots, 3);
+    const reserved_0 = try readValSlot(u32, slots, 4);
+    const reserved_1 = try readValSlot(u32, slots, 5);
+    if (vocab_size == 0 or vocab_size > SAMP_TOPK_MAX_VOCAB) return error.InvalidShape;
+    if (batch_size == 0 or batch_size > MAX_DECODE_BATCH or grid_x != batch_size) return error.InvalidShape;
+    if (reserved_0 != 0 or reserved_1 != 0) return error.InvalidShape;
+    // `qsa_samp_topk.s` computes row offsets in u32 bytes and reads 4-float b128 tiles.
+    const last_row: u64 = @as(u64, batch_size) - 1;
+    const last_lg_off = try op_contract.checkedMulU64(try op_contract.checkedMulU64(last_row, vocab_size), 4);
+    const last_ob_off = try op_contract.checkedMulU64(last_row, SAMP_TOPK_ROW_BYTES);
+    if (last_lg_off > std.math.maxInt(u32) or last_ob_off > std.math.maxInt(u32)) return error.InvalidShape;
+    const padded_last_elems: u64 = (@as(u64, vocab_size) + 3) & ~@as(u64, 3);
+    const total_lg_elems = try op_contract.checkedAddU64(try op_contract.checkedMulU64(last_row, vocab_size), padded_last_elems);
+    const lg_b = try op_contract.checkedMulU64(total_lg_elems, 4);
+    const ob_b = try op_contract.checkedMulU64(batch_size, SAMP_TOPK_ROW_BYTES);
+    const facts: op_contract.Facts(QsaSampTopkArg) = .init(.{
+        .logits = try checkedBufFacts(arenas, blg, lg_b, 4, false),
+        .out_buf = try checkedBufFacts(arenas, bob, ob_b, 4, true),
+    });
+    return op_contract.validate(&QSA_SAMP_TOPK_CONTRACT, .rdna4, &facts, .{ .lg = lg_b, .ob = ob_b });
 }
 
 const QsaAttnArg = enum(u8) { q, k_cache, v_cache, topk, part_o, part_ml };
@@ -2887,7 +2933,7 @@ fn validateGreedyArgmax(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot,
 
 // ── Single-Owner Dispatch Router (Zero Wildcard Fallback) ────────────────────
 
-const KernelId = enum {
+pub const KernelId = enum {
     pf_gemm_gdn_in_c512,
     pf_gemm_gdn_in_q8_c512,
     pf_gemm_gdn_ba_c512,
@@ -2930,6 +2976,7 @@ const KernelId = enum {
     k_qsa_attn,
     k_qsa_combine,
     k_qsa_attn_pf,
+    k_qsa_samp_topk,
     k_df_gemv_q8_b8,
     k_df_dyn_conv,
     k_df_causal_gqa,
@@ -3002,6 +3049,7 @@ const KERNEL_MAP = std.StaticStringMap(KernelId).initComptime(.{
     .{ "k_qsa_attn", .k_qsa_attn },
     .{ "k_qsa_combine", .k_qsa_combine },
     .{ "k_qsa_attn_pf", .k_qsa_attn_pf },
+    .{ "k_qsa_samp_topk", .k_qsa_samp_topk },
     .{ "k_df_gemv_q8_b8", .k_df_gemv_q8_b8 },
     .{ "k_df_dyn_conv", .k_df_dyn_conv },
     .{ "k_df_causal_gqa", .k_df_causal_gqa },
@@ -3045,7 +3093,7 @@ pub const KernelSpec = struct {
     offset_width: OffsetWidth,
 };
 
-/// Single-owner per-kernel workgroup size and index-width table covering all 63 dispatched trunk kernels (#108, #111).
+/// Single-owner per-kernel workgroup size and index-width table covering all 64 dispatched trunk kernels (#108, #111).
 pub const KERNEL_SPECS: std.enums.EnumArray(KernelId, KernelSpec) = .init(.{
     // Prefill matmul (16 asm kernels: wg=128, u32 offsets)
     .pf_gemm_gdn_in_c512 = .{ .wg_x = 128, .offset_width = .u32_bytes },
@@ -3089,12 +3137,13 @@ pub const KERNEL_SPECS: std.enums.EnumArray(KernelId, KernelSpec) = .init(.{
     .pf_gdn_scan = .{ .wg_x = 64, .offset_width = .u32_bytes },
     .k_delta128_b8_fast = .{ .wg_x = 32, .offset_width = .u32_bytes },
     .k_delta128_cb = .{ .wg_x = 32, .offset_width = .u32_bytes },
-    // QSA sparse attention (5 asm kernels: 3 u32, 2 u32 + 64-bit KV)
+    // QSA sparse attention & sampling (6 asm kernels: 4 u32, 2 u32 + 64-bit KV)
     .k_qsa_score = .{ .wg_x = 128, .offset_width = .u32_bytes },
     .k_qsa_topk = .{ .wg_x = 1024, .offset_width = .u32_bytes },
     .k_qsa_attn = .{ .wg_x = 256, .offset_width = .u32_bytes_kv64 },
     .k_qsa_combine = .{ .wg_x = 32, .offset_width = .u32_bytes },
     .k_qsa_attn_pf = .{ .wg_x = 256, .offset_width = .u32_bytes_kv64 },
+    .k_qsa_samp_topk = .{ .wg_x = 1024, .offset_width = .u32_bytes },
     // DFlash-2 drafter asm ops (3 asm kernels: u32 offsets)
     .k_df_gemv_q8_b8 = .{ .wg_x = 32, .offset_width = .u32_bytes },
     .k_df_dyn_conv = .{ .wg_x = 256, .offset_width = .u32_bytes },
@@ -3126,6 +3175,10 @@ pub const KERNEL_SPECS: std.enums.EnumArray(KernelId, KernelSpec) = .init(.{
     .qs_llm_greedy_argmax_f32 = .{ .wg_x = 256, .offset_width = .u64_elems },
 });
 
+pub fn kernelIdFromName(kernel_name: []const u8) ?KernelId {
+    return KERNEL_MAP.get(kernel_name);
+}
+
 /// Validates every bound buffer view region, byte extent, alignment, writeability, overlap,
 /// launch geometry (`grid_x`, `wg_x`), index width, and scalar precondition for `kernel_name`,
 /// returning an `op_contract.Validated` authorized exclusively for `kernel_name`.
@@ -3137,8 +3190,20 @@ pub fn validateDispatch(
     grid_x: u32,
     wg_x: u32,
 ) op_contract.Error!ValidatedDispatch {
-    if (grid_x == 0 or wg_x == 0) return error.InvalidShape;
     const kid = KERNEL_MAP.get(kernel_name) orelse return error.InvalidShape;
+    return validateDispatchById(kid, arenas, slots, grid_x, wg_x);
+}
+
+/// O(1) enum-dispatched contract validation for pre-resolved `KernelId` handles (zero per-dispatch
+/// string hashing; identical fail-closed contract checks to `validateDispatch`).
+pub fn validateDispatchById(
+    kid: KernelId,
+    arenas: ArenaBounds,
+    slots: *const [MAX_SLOTS]BoundSlot,
+    grid_x: u32,
+    wg_x: u32,
+) op_contract.Error!ValidatedDispatch {
+    if (grid_x == 0 or wg_x == 0) return error.InvalidShape;
     const spec = KERNEL_SPECS.get(kid);
     if (wg_x != spec.wg_x) return error.InvalidShape;
     return switch (kid) {
@@ -3184,6 +3249,7 @@ pub fn validateDispatch(
         .k_qsa_attn => validateQsaAttn(arenas, slots, grid_x),
         .k_qsa_combine => validateQsaCombine(arenas, slots, grid_x),
         .k_qsa_attn_pf => validateQsaAttnPf(arenas, slots, grid_x),
+        .k_qsa_samp_topk => validateQsaSampTopk(arenas, slots, grid_x),
         .k_df_gemv_q8_b8 => validateDfGemvQ8B8(arenas, slots, grid_x),
         .k_df_dyn_conv => validateDfDynConv(arenas, slots, grid_x),
         .k_df_causal_gqa => validateDfCausalGqa(arenas, slots, grid_x),
@@ -3227,8 +3293,8 @@ fn testArenas(w: u64, st: u64, sc: u64) ArenaBounds {
     };
 }
 
-test "rdna_contracts: exhaustiveness covers all 69 dispatched trunk + DFlash-2 kernels and rejects unknown kernels" {
-    try std.testing.expectEqual(@as(usize, 69), DISPATCHED_TRUNK_KERNELS.len);
+test "rdna_contracts: exhaustiveness covers all 70 dispatched trunk + DFlash-2 kernels and rejects unknown kernels" {
+    try std.testing.expectEqual(@as(usize, 70), DISPATCHED_TRUNK_KERNELS.len);
     var n_u32: usize = 0;
     var n_u32_kv64: usize = 0;
     var n_u64: usize = 0;
@@ -3242,13 +3308,52 @@ test "rdna_contracts: exhaustiveness covers all 69 dispatched trunk + DFlash-2 k
             .u64_elems => n_u64 += 1,
         }
     }
-    try std.testing.expectEqual(@as(usize, 43), n_u32);
+    try std.testing.expectEqual(@as(usize, 44), n_u32);
     try std.testing.expectEqual(@as(usize, 2), n_u32_kv64);
     try std.testing.expectEqual(@as(usize, 24), n_u64);
     const empty_slots: [MAX_SLOTS]BoundSlot = @splat(.{});
     try std.testing.expectError(error.InvalidShape, validateDispatch("not_a_real_kernel", testArenas(1 << 20, 1 << 20, 1 << 20), &empty_slots, 1, 64));
     // Contracted DFlash-2 kernel with empty slots still fails closed (no wildcard fallback).
     try std.testing.expectError(error.InvalidShape, validateDispatch("k_df_causal_gqa", testArenas(1 << 20, 1 << 20, 1 << 20), &empty_slots, 1024, 32));
+}
+
+test "rdna_contracts: k_qsa_samp_topk positive and fail-closed negative contracts" {
+    var slots: [MAX_SLOTS]BoundSlot = @splat(.{});
+    const v: u32 = 248_320;
+    const b: u32 = 1;
+    const z0: u32 = 0;
+    const z1: u32 = 0;
+    const lg_bytes: u64 = @as(u64, v) * 4;
+    slots[0] = BoundSlot.buffer(.scratch, 0, lg_bytes);
+    slots[1] = BoundSlot.buffer(.scratch, lg_bytes, 4096);
+    slots[2] = BoundSlot.value(u32, &v);
+    slots[3] = BoundSlot.value(u32, &b);
+    slots[4] = BoundSlot.value(u32, &z0);
+    slots[5] = BoundSlot.value(u32, &z1);
+    const arenas = testArenas(4096, 4096, lg_bytes + 4096);
+    const val = try validateDispatchById(.k_qsa_samp_topk, arenas, &slots, 1, 1024);
+    try op_contract.checkBind(val.ticket(), op_contract.kernelId("k_qsa_samp_topk"));
+    // Wrong wg_x or grid_x fails closed.
+    try std.testing.expectError(error.InvalidShape, validateDispatchById(.k_qsa_samp_topk, arenas, &slots, 1, 256));
+    try std.testing.expectError(error.InvalidShape, validateDispatchById(.k_qsa_samp_topk, arenas, &slots, 2, 1024));
+    // Unpadded non-multiple-of-4 vocab (V=257 needs 260*4=1040 bytes for b128 load) fails closed at 257*4=1028.
+    const v_odd: u32 = 257;
+    var odd_slots = slots;
+    odd_slots[0] = BoundSlot.buffer(.scratch, 0, 257 * 4);
+    odd_slots[1] = BoundSlot.buffer(.scratch, 4096, 4096);
+    odd_slots[2] = BoundSlot.value(u32, &v_odd);
+    try std.testing.expectError(error.InvalidShape, validateDispatchById(.k_qsa_samp_topk, testArenas(4096, 4096, 8192), &odd_slots, 1, 1024));
+    odd_slots[0] = BoundSlot.buffer(.scratch, 0, 260 * 4);
+    _ = try validateDispatchById(.k_qsa_samp_topk, testArenas(4096, 4096, 8192), &odd_slots, 1, 1024);
+    // Overlapping logits and out_buf fails closed.
+    var ov_slots = slots;
+    ov_slots[1] = BoundSlot.buffer(.scratch, 0, 4096);
+    try std.testing.expectError(error.InvalidShape, validateDispatchById(.k_qsa_samp_topk, arenas, &ov_slots, 1, 1024));
+    // Non-zero reserved word fails closed.
+    const bad_res: u32 = 1;
+    var res_slots = slots;
+    res_slots[4] = BoundSlot.value(u32, &bad_res);
+    try std.testing.expectError(error.InvalidShape, validateDispatchById(.k_qsa_samp_topk, arenas, &res_slots, 1, 1024));
 }
 
 test "rdna_contracts: narrow ticket authorizes ONLY the validated kernel" {

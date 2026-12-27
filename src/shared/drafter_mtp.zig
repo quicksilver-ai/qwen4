@@ -90,11 +90,7 @@ pub const ScratchCursor = struct {
     }
 };
 
-fn viewAs(t: qs.Tensor, dims: []const i32, dt: qs.DType) qs.Error!qs.Tensor {
-    var out = try qs.Tensor.initContiguous(t.mtlBuf(), t.byteOffset(), t.hostPtr(), dims, dt);
-    out.owner = t.owner;
-    return out;
-}
+const viewAs = forward_dataflow.viewAs;
 
 fn viewBhsdFromMhd(t: qs.Tensor, m: i32, h: i32, d: i32) qs.Tensor {
     var out = t;

@@ -322,6 +322,67 @@ fn formatPleQ4Key(buf: *[384]u8, layer_base: []const u8, kind: PleQ4Kind, shard_
     };
 }
 
+const MAX_PLE_PARTS: u32 = 4096;
+
+/// Refuses a PLE table that does not end after its first `n_parts` parts: the next part has another
+/// type, or it is missing and a later one exists. The table would otherwise load with too few rows.
+fn requireLastPlePart(
+    idx: *const ckpt.CheckpointIndex,
+    layer_base: []const u8,
+    kind: PleQ4Kind,
+    n_parts: u32,
+    refusal_out: ?*Refusal,
+) LoadTensorError!void {
+    if (kind == .single) return;
+    var next_buf: [384]u8 = undefined;
+    const next = formatPleQ4Key(&next_buf, layer_base, kind, n_parts, "weight") orelse return;
+    if (idx.get(next)) |rec| {
+        Refusal.setOpt(refusal_out, "{s}: type {s} does not fit this PLE table", .{ next, rec.entry.dtype });
+        return error.UnsupportedSafetensorsDType;
+    }
+    var later_buf: [384]u8 = undefined;
+    for (n_parts + 1..MAX_PLE_PARTS) |i| {
+        const later = formatPleQ4Key(&later_buf, layer_base, kind, @intCast(i), "weight") orelse return;
+        if (idx.get(later) == null) continue;
+        Refusal.setOpt(refusal_out, "{s}: missing, but part {d} of the PLE table exists", .{ next, i });
+        return error.TensorNotFound;
+    }
+}
+
+/// Refuses a table of `kind` whose part 0 is missing or, for the names only MLX affine packs use, of
+/// another type. Call it when part 0 is not MLX affine.
+fn requireNoPlePart(idx: *const ckpt.CheckpointIndex, layer_base: []const u8, kind: PleQ4Kind, refusal_out: ?*Refusal) LoadTensorError!void {
+    var buf: [384]u8 = undefined;
+    const first = formatPleQ4Key(&buf, layer_base, kind, 0, "weight") orelse return;
+    if (kind == .shard_under and idx.get(first) != null) return;
+    try requireLastPlePart(idx, layer_base, kind, 0, refusal_out);
+}
+
+const PlePartsTotal = struct { parts: u32, rows: u64, bytes: u64 };
+
+/// Counts the parts `ngram_embedding.shard_0.weight ..` of a table that is not MLX affine.
+fn countPleParts(
+    idx: *const ckpt.CheckpointIndex,
+    layer_base: []const u8,
+    first: ckpt.IndexedTensor,
+    refusal_out: ?*Refusal,
+) LoadTensorError!PlePartsTotal {
+    var buf: [384]u8 = undefined;
+    var total: PlePartsTotal = .{ .parts = 0, .rows = 0, .bytes = 0 };
+    while (total.parts < MAX_PLE_PARTS) : (total.parts += 1) {
+        const name = formatPleQ4Key(&buf, layer_base, .shard_under, total.parts, "weight") orelse break;
+        const rec = idx.get(name) orelse break;
+        if (rec.entry.ndim != 2 or !std.mem.eql(u8, rec.entry.dtype, first.entry.dtype) or rec.entry.shape[1] != first.entry.shape[1]) {
+            Refusal.setOpt(refusal_out, "{s}: type or row width differs from part 0", .{name});
+            return error.ByteLengthMismatch;
+        }
+        total.bytes = std.math.add(u64, total.bytes, rec.entry.byteLen()) catch return refusePleSizeOverflow(name, refusal_out);
+        total.rows += rec.entry.shape[0];
+    }
+    try requireLastPlePart(idx, layer_base, .shard_under, total.parts, refusal_out);
+    return total;
+}
+
 fn validatePleQ4Shard(
     idx: *const ckpt.CheckpointIndex,
     layer_base: []const u8,
@@ -404,7 +465,10 @@ pub fn collectPleDiskLayout(
     // 0. MLX affine Q4-G32/G64 (`shards.{d}`, `shard_{d}`, or single)
     const kinds = [_]PleQ4Kind{ .shards_dot, .shard_under, .single };
     for (kinds) |kind| {
-        const sh0 = (try validatePleQ4Shard(idx, layer_base, kind, 0)) orelse continue;
+        const sh0 = (try validatePleQ4Shard(idx, layer_base, kind, 0)) orelse {
+            try requireNoPlePart(idx, layer_base, kind, null);
+            continue;
+        };
         var list: std.ArrayList(PleShardLocation) = .empty;
         errdefer list.deinit(allocator);
         var cur_row: u64 = 0;
@@ -439,6 +503,7 @@ pub fn collectPleDiskLayout(
                 });
                 cur_row += sh.rows;
             }
+            try requireLastPlePart(idx, layer_base, kind, si, null);
         }
         return .{
             .allocator = allocator,
@@ -475,6 +540,7 @@ pub fn collectPleDiskLayout(
             });
             cur_row += rows;
         }
+        try requireLastPlePart(idx, layer_base, .shard_under, si, null);
         if (cur_row == 0) return error.ByteLengthMismatch;
         return .{
             .allocator = allocator,
@@ -521,7 +587,10 @@ fn loadOrPlanQuantizedPle(
 ) LoadTensorError!?WrappedPleResult {
     const kinds = [_]PleQ4Kind{ .shards_dot, .shard_under, .single };
     for (kinds) |kind| {
-        const sh0 = (try validatePleQ4Shard(idx, layer_base, kind, 0)) orelse continue;
+        const sh0 = (try validatePleQ4Shard(idx, layer_base, kind, 0)) orelse {
+            try requireNoPlePart(idx, layer_base, kind, refusal_out);
+            continue;
+        };
         var name_buf: [384]u8 = undefined;
         const tensor_label = formatPleQ4Key(&name_buf, layer_base, kind, 0, "weight") orelse layer_base;
         var total_rows: u64 = sh0.rows;
@@ -531,6 +600,7 @@ fn loadOrPlanQuantizedPle(
                 const sh = (try validatePleQ4Shard(idx, layer_base, kind, n_shards)) orelse break;
                 total_rows = std.math.add(u64, total_rows, sh.rows) catch return refusePleSizeOverflow(tensor_label, refusal_out);
             }
+            try requireLastPlePart(idx, layer_base, kind, n_shards, refusal_out);
         }
         const total_bytes: u64 = std.math.mul(u64, total_rows, 80) catch return refusePleSizeOverflow(tensor_label, refusal_out);
         const pages_i32 = try pleWrapPagesForBytesWithRefusal(tensor_label, total_bytes, refusal_out);
@@ -648,31 +718,20 @@ pub fn loadWrappedPleTableAnyCachedWithRefusal(
     if (idx.get(s0_key)) |rec0| {
         if (rec0.entry.ndim != 2) return error.RankTooHigh;
         const det = try detectPleFormat(rec0.entry.dtype, rec0.entry.shape[1]);
-        var total_bytes: u64 = 0;
-        var total_rows: u64 = 0;
-        var n_shards: u32 = 0;
-        while (n_shards < 4096) : (n_shards += 1) {
-            const sk = std.fmt.bufPrint(&kb, "{s}.ple.ple_embedding.ngram_embedding.shard_{d}.weight", .{ layer_base, n_shards }) catch break;
-            const rec = idx.get(sk) orelse break;
-            if (rec.entry.ndim != 2 or !std.mem.eql(u8, rec.entry.dtype, rec0.entry.dtype) or rec.entry.shape[1] != rec0.entry.shape[1]) {
-                return error.ByteLengthMismatch;
-            }
-            total_bytes = std.math.add(u64, total_bytes, rec.entry.byteLen()) catch return refusePleSizeOverflow(s0_key, refusal_out);
-            total_rows += rec.entry.shape[0];
-        }
-        const pages_i32 = try pleWrapPagesForBytesWithRefusal(s0_key, total_bytes, refusal_out);
+        const total = try countPleParts(idx, layer_base, rec0, refusal_out);
+        const pages_i32 = try pleWrapPagesForBytesWithRefusal(s0_key, total.bytes, refusal_out);
         const t = try arena.allocTensor(&.{ pages_i32, 512 }, .uint64);
         const dst_all = std.mem.sliceAsBytes(t.hostSlice(u64) orelse return error.HostSliceUnavailable);
-        @memset(dst_all[@intCast(total_bytes)..], 0);
+        @memset(dst_all[@intCast(total.bytes)..], 0);
         var off: usize = 0;
-        for (0..n_shards) |si| {
+        for (0..total.parts) |si| {
             const sk = std.fmt.bufPrint(&kb, "{s}.ple.ple_embedding.ngram_embedding.shard_{d}.weight", .{ layer_base, si }) catch unreachable;
             const rec = idx.get(sk).?;
             const len: usize = @intCast(rec.entry.byteLen());
             try readShardExact(shards_opt, idx, rec.shard_index, rec.file_offset, dst_all[off .. off + len]);
             off += len;
         }
-        return .{ .table = t, .format = det.fmt, .row_bytes = det.row_bytes, .shard_count = n_shards, .total_rows = total_rows, .raw_bytes = total_bytes };
+        return .{ .table = t, .format = det.fmt, .row_bytes = det.row_bytes, .shard_count = total.parts, .total_rows = total.rows, .raw_bytes = total.bytes };
     }
 
     // 2. Fallback: single `ple_embedding.weight` or `ple_embedding.weight_q`
@@ -710,21 +769,10 @@ pub fn planWrappedPleTableAnyWithRefusal(
     if (idx.get(s0_key)) |rec0| {
         if (rec0.entry.ndim != 2) return error.RankTooHigh;
         const det = try detectPleFormat(rec0.entry.dtype, rec0.entry.shape[1]);
-        var total_bytes: u64 = 0;
-        var total_rows: u64 = 0;
-        var n_shards: u32 = 0;
-        while (n_shards < 4096) : (n_shards += 1) {
-            const sk = std.fmt.bufPrint(&kb, "{s}.ple.ple_embedding.ngram_embedding.shard_{d}.weight", .{ layer_base, n_shards }) catch break;
-            const rec = idx.get(sk) orelse break;
-            if (rec.entry.ndim != 2 or !std.mem.eql(u8, rec.entry.dtype, rec0.entry.dtype) or rec.entry.shape[1] != rec0.entry.shape[1]) {
-                return error.ByteLengthMismatch;
-            }
-            total_bytes = std.math.add(u64, total_bytes, rec.entry.byteLen()) catch return refusePleSizeOverflow(s0_key, refusal_out);
-            total_rows += rec.entry.shape[0];
-        }
-        const pages_i32 = try pleWrapPagesForBytesWithRefusal(s0_key, total_bytes, refusal_out);
+        const total = try countPleParts(idx, layer_base, rec0, refusal_out);
+        const pages_i32 = try pleWrapPagesForBytesWithRefusal(s0_key, total.bytes, refusal_out);
         const t = try qs.Tensor.initContiguous(null, 0, null, &.{ pages_i32, 512 }, .uint64);
-        return .{ .table = t, .format = det.fmt, .row_bytes = det.row_bytes, .shard_count = n_shards, .total_rows = total_rows, .raw_bytes = total_bytes };
+        return .{ .table = t, .format = det.fmt, .row_bytes = det.row_bytes, .shard_count = total.parts, .total_rows = total.rows, .raw_bytes = total.bytes };
     }
 
     for ([_][]const u8{ "weight", "weight_q" }) |sfx| {
