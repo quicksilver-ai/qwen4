@@ -894,10 +894,10 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
         try testing.expectEqualSlices(u16, gdn_out_rt.hostSlice(u16).?, gdn_out_fc.hostSlice(u16).?);
     }
 
-    // ── Part 3: Remaining HINT8 served FC dispatchers (GdnDecode1Disp tl=1 + HcL2U2v no_inj/inj + QsaDecodeParts + Q2RerankBlkLse) ──
+    // ── Part 3: Remaining HINT8 served FC dispatchers (GDN StepSplit4 tl=1 + Unified HC L2 no_inj/inj + QsaDecodeParts + Q2RerankBlkLse) ──
     {
         try arena.reset();
-        // GdnDecode1Disp tl=1 (joined qkvz=12288, z_off=8192, ab_stride=32)
+        // GDN StepSplit4 tl=1 (joined qkvz=12288, z_off=8192, ab_stride=32)
         const d1_qkvz = try arena.allocTensor(&.{ 1, 12288 }, .bfloat16);
         const d1_a = try arena.allocTensor(&.{ 1, 32 }, .bfloat16);
         const d1_b = try arena.allocTensor(&.{ 1, 32 }, .bfloat16);
@@ -917,7 +917,7 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
         const d1_so_fc = try arena.allocTensor(&.{ 1, 32, 128, 128 }, .bfloat16);
         for ([_]qs.Tensor{ d1_qkvz, d1_a, d1_b, d1_cs, d1_st, d1_cw, d1_al, d1_dt, d1_qs, d1_ks, d1_nw }) |t| fill.bfSlice(&seed, t);
 
-        // HcL2U2v bm=1 (no_inj + inj)
+        // Unified HC L2 bm=1 (no_inj + inj)
         const hc_dp = try arena.allocTensor(&.{ 1, 4, 256 }, .float32);
         const hc_uq = try arena.allocTensor(&.{ 2048, 4, 256 }, .int8);
         const hc_us = try arena.allocTensor(&.{ 2048, 4 }, .float32);

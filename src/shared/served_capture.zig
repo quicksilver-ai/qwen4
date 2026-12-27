@@ -1091,7 +1091,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .ms = &.{ 16, 32, 64, 512, 1024 },
             .kv_positions = &.{0},
         },
-        // Unjoined fallback paths (`joined=false`, `.bf16` PLE) so synthetic/test fixtures also hit 0 JIT:
+        // Unjoined fallback paths (`joined=false`, `.bf16` PLE) so synthetic/test fixtures also hit 0 JIT
+        // (`M = 1..4` served HINT8 fails closed with `UnifiedMoePreconditionFailed` when joined `shared_gate_up` is absent):
         .{
             .active_route = .hint8,
             .expert_kind = .hint8,
@@ -1099,7 +1100,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .ple_format = .bf16,
             .ple_k4 = false,
             .ple_emb_dim = 2048,
-            .ms = &.{ 1, 16, 64 },
+            .ms = &.{ 5, 16, 64 },
             .kv_positions = &sparse_pair_kv_positions,
         },
         // Secondary served `routes/oq4e` (BF16 / MLX affine Q4-G64 + sharded Q4-G32 PLE):
@@ -2887,11 +2888,12 @@ test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under
     try std.testing.expect(saw_mid_fwht);
 
     // 3. Negative check: disconnecting the fast HINT8 small-M path (non-HINT8 shared_down)
-    //    must hit `moe_trunk_generic` and be refused under `.strict` mode at M=1, M=8, and M=16.
+    //    must fail closed with `UnifiedMoePreconditionFailed` for M=1..4 (`MoeServingPolicy.useUnifiedMoe(.hint8, m)`)
+    //    and hit `moe_trunk_generic` (`SlowFallbackRefused` under `.strict` mode) at M=8 and M=16.
     const saved_sdn = weights.layers[3].moe.shared_down;
     defer weights.layers[3].moe.shared_down = saved_sdn;
     weights.layers[3].moe.shared_down = .{ .bf16 = try w_arena.allocTensor(&.{ 2048, 512 }, .bfloat16) };
-    for ([_]usize{ 1, 8, 16 }) |neg_m| {
+    for ([_]usize{ 1, 4, 8, 16 }) |neg_m| {
         var slot_neg: forward_dataflow.SlotDataflowState = .{
             .gdn_states = &gdn_states,
             .gdn_conv_states = &gdn_convs,
@@ -2912,8 +2914,12 @@ test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under
             .logits_f32 = logits,
         };
         var tel_neg: telemetry_mod.CallTelemetry = .{};
+        const expected_err = if (forward_dataflow.MoeServingPolicy.useUnifiedMoe(.hint8, @intCast(neg_m)))
+            error.UnifiedMoePreconditionFailed
+        else
+            error.SlowFallbackRefused;
         try std.testing.expectError(
-            error.SlowFallbackRefused,
+            expected_err,
             forward_dataflow.executeForwardStep(
                 &mc.ctx,
                 &sc_arena,
@@ -2929,6 +2935,145 @@ test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under
                 &tel_neg,
             ),
         );
+    }
+}
+
+test "served_capture: served HINT full-attention prompt step launches exact QsaServingPolicy gate epilogue at M=5 and M=13" {
+    if (comptime builtin.os.tag != .macos) return;
+    const alloc = std.testing.allocator;
+    _ = std.c.pthread_mutex_lock(&g_state_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_state_mu);
+
+    forward_dataflow.setFallbackDebugModeForTest(.strict);
+    defer forward_dataflow.setFallbackDebugModeForTest(null);
+
+    const cases = [_]struct {
+        m: usize,
+        kv_pos: u32,
+        want_epi_rot: bool,
+        want_prefill_mul_quant: bool,
+    }{
+        .{ .m = 5, .kv_pos = 0, .want_epi_rot = true, .want_prefill_mul_quant = false },
+        .{ .m = 13, .kv_pos = 0, .want_epi_rot = false, .want_prefill_mul_quant = true },
+        .{ .m = 5, .kv_pos = 2048, .want_epi_rot = true, .want_prefill_mul_quant = false },
+        .{ .m = 13, .kv_pos = 2048, .want_epi_rot = false, .want_prefill_mul_quant = true },
+    };
+
+    const tok_ids = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 };
+    for (cases) |tc| {
+        var list: std.ArrayList(CapturedKernel) = .empty;
+        defer freeCaptured(alloc, &list);
+        var state: CaptureState = .{ .allocator = alloc, .captured = &list };
+        defer state.allocs.deinit(alloc);
+        g_state = &state;
+        defer g_state = null;
+
+        var mc = try makeMockContext(alloc, null);
+        defer {
+            mc.ctx.deinit();
+            if (mc.owned_facts) |of| {
+                of.ledger.deinit();
+                alloc.destroy(of);
+            }
+        }
+
+        const v: SyntheticVariant = .{
+            .active_route = .hint8,
+            .expert_kind = .hint4l,
+            .joined = true,
+            .ple_format = .hint4xl_g16_m8,
+            .ple_k4 = true,
+            .ple_emb_dim = 1024,
+            .ms = &.{tc.m},
+            .kv_positions = &.{tc.kv_pos},
+        };
+        var cfg = makeConfig(v.ple_k4);
+        cfg.gdn_state_f32 = config.gdnStateF32ForTrunk(.hint8);
+        const ctx_win: u32 = 8192;
+
+        var w_arena = try mc.ctx.createArena(4 * 1024 * 1024 * 1024);
+        defer w_arena.deinit();
+        var s_arena = try mc.ctx.createArena(1024 * 1024 * 1024);
+        defer s_arena.deinit();
+
+        var weights = try buildSyntheticWeights(alloc, &w_arena, cfg, v);
+        defer weights.deinit();
+
+        // Single served full-attention layer (`L3`) so every captured attention gate epilogue kernel
+        // comes directly from `encodeBlockFullAttn` on a real served HINT prompt step.
+        var fa_cfg = cfg;
+        fa_cfg.num_hidden_layers = 1;
+        fa_cfg.full_attention_interval = 1;
+        fa_cfg.has_ple = false;
+        var fa_weights = weights;
+        fa_weights.layers = weights.layers[3..4];
+
+        const scratch_bytes = forward_dataflow.computeExecutorScratchBytesWithCaps(
+            fa_cfg,
+            .hint8,
+            ctx_win,
+            64,
+            64,
+            32,
+            16,
+            128,
+            fa_cfg.shared_expert_intermediate_size,
+            @intCast(v.ple_emb_dim),
+            fa_cfg.ple_conv_kernel,
+            false,
+            0,
+            forward_dataflow.FastWeightCaps.fromWeights(&fa_weights, true),
+        );
+        var sc_arena = try mc.ctx.createArena(@intCast(scratch_bytes));
+        defer sc_arena.deinit();
+
+        var kvk = [_]qs.Tensor{try s_arena.allocTensor(&.{ 1, 2, @intCast(ctx_win), 256 }, .bfloat16)};
+        var kvv = [_]qs.Tensor{try s_arena.allocTensor(&.{ 1, 2, @intCast(ctx_win), 256 }, .bfloat16)};
+        var qsa_kp = [_]qs.Tensor{try s_arena.allocTensor(&.{ @intCast(ctx_win / 4), 128 }, .bfloat16)};
+        var qsa_kt = [_]qs.Tensor{try s_arena.allocTensor(&.{ 4, 128 }, .bfloat16)};
+        var qsa_tl = [_]u32{0};
+        var qsa_nb = [_]u32{tc.kv_pos / 4};
+        const logits = try s_arena.allocTensor(&.{ 64, @intCast(fa_cfg.vocab_size) }, .float32);
+
+        var slot: forward_dataflow.SlotDataflowState = .{
+            .gdn_states = &.{},
+            .gdn_conv_states = &.{},
+            .kv_k_caches = &kvk,
+            .kv_v_caches = &kvv,
+            .qsa_k_pools = &qsa_kp,
+            .qsa_k_raw_tails = &qsa_kt,
+            .qsa_k_tail_lens = &qsa_tl,
+            .qsa_nb_cached = &qsa_nb,
+            .kv_pos = tc.kv_pos,
+            .logits_f32 = logits,
+        };
+        var tel: telemetry_mod.CallTelemetry = .{};
+        _ = try forward_dataflow.executeForwardStep(
+            &mc.ctx,
+            &sc_arena,
+            &fa_weights,
+            fa_cfg,
+            .hint8,
+            .prefill,
+            tok_ids[0..tc.m],
+            &slot,
+            true,
+            null,
+            null,
+            &tel,
+        );
+
+        var saw_epi_rot = false;
+        var saw_prefill_mul_quant = false;
+        var saw_epi_quant_i8 = false;
+        for (list.items) |it| {
+            if (std.mem.eql(u8, it.fn_name, "qs_fus__qsa_attn_gate_epi_rot_bf16")) saw_epi_rot = true;
+            if (std.mem.eql(u8, it.fn_name, "qs_fus__qsa_attn_gate_mul_quant_prefill_bf16")) saw_prefill_mul_quant = true;
+            if (std.mem.eql(u8, it.fn_name, "qs_fus__qsa_attn_gate_epi_quant_i8")) saw_epi_quant_i8 = true;
+        }
+        try std.testing.expectEqual(tc.want_epi_rot, saw_epi_rot);
+        try std.testing.expectEqual(tc.want_prefill_mul_quant, saw_prefill_mul_quant);
+        try std.testing.expect(!saw_epi_quant_i8);
     }
 }
 test "served_capture: oq4e_compact_moe captures compact MoE prefill bundles and qmm_dq_thin dequant + thin BF16 NAX GEMM" {
@@ -3089,4 +3234,7 @@ test "served_capture: captures #208 unified dense tree SDPA and all 52 surviving
         }
     }
     try std.testing.expectEqual(@as(usize, 0), missing);
+    for (captured.items) |it| {
+        try std.testing.expect(!std.mem.eql(u8, it.fn_name, "qs_fus__qsa_attn_gate_epi_quant_i8"));
+    }
 }
