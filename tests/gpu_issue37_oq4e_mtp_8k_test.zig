@@ -1779,6 +1779,46 @@ test "edges: oQ4e check steps of 2 to 8 rows on both sides of every kernel limit
     }.body);
 }
 
+test "edges: oQ4e prompt sizes around every step size, then check and decode steps" {
+    try withOq4eEdgePack(struct {
+        fn body(model_dir: []const u8, cfg_json: []const u8) anyerror!void {
+            const vt = qwen4.vtable.loadVtableV3();
+            const h = try openOq4eMtp(vt, model_dir, cfg_json, 4200);
+            defer vt.close.?(h);
+            var prompt: [4096]u32 = undefined;
+            for (&prompt, 0..) |*t, i| t.* = @intCast((i * 19 + 13) % VOCAB);
+            const toks = [_]u32{ 90, 17, 31, 47, 61, 79, 97, 113 };
+            var wrong: usize = 0;
+            for ([_]u32{ 17, 33, 62, 63, 64, 65, 66, 127, 128, 129, 130, 511, 512, 513, 514, 1024, 1025, 2047, 2048, 2049, 2050, 2052, 2053, 2114, 4096 }) |n| {
+                const slot = try prefillSlot(vt, h, prompt[0..n]);
+                defer vt.free_slot.?(h, slot, 0, 0);
+                const sl: u32 = @intCast(slot);
+                const drafts: usize = @min(qwen4.vtable.maxDraftAt(h, n), 7);
+                const rows = drafts + 1;
+                var checked: [8]?[]const f32 = @splat(null);
+                var copy: [8][VOCAB]f32 = undefined;
+                if (rows > 1) {
+                    try std.testing.expect(qwen4.vtable.verifyLinearSlice(h, sl, toks[0], qwen4.vtable.Span(u32).of(toks[1..rows]), &checked).isOk());
+                    for (copy[0..rows], checked[0..rows]) |*c, x| @memcpy(c, x.?[0..VOCAB]);
+                }
+                var sum: u64 = 0;
+                for (toks, 0..) |tok, ri| {
+                    var row: ?[]const f32 = null;
+                    try std.testing.expect(qwen4.vtable.decodeStepSlice(h, sl, tok, &row).isOk());
+                    const bytes = std.mem.sliceAsBytes(row.?[0..VOCAB]);
+                    sum = std.hash.Wyhash.hash(sum, bytes);
+                    for (row.?[0..VOCAB]) |x| try std.testing.expect(std.math.isFinite(x));
+                    if (rows == 1 or ri >= rows or std.mem.eql(u8, bytes, std.mem.asBytes(&copy[ri]))) continue;
+                    wrong += 1;
+                    std.debug.print("[prompts] oq4e, {d} tokens: row {d} of {d} differs from plain decode\n", .{ n, ri, rows });
+                }
+                std.debug.print("[prompts] oq4e, {d} tokens: {x:0>16}\n", .{ n, sum });
+            }
+            try std.testing.expectEqual(@as(usize, 0), wrong);
+        }
+    }.body);
+}
+
 test "edges: oQ4e commits of partly accepted drafts over every kernel limit, in a slot that is used again" {
     try withOq4eEdgePack(struct {
         const ROUNDS = 60;

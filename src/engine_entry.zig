@@ -1736,25 +1736,21 @@ pub const Qwen4EngineRuntime = struct {
                 if (use_spec and df2_win > 0) {
                     vtable_mod.setSlotDFlash2TapEnabled(self.model_handle, slot, rem_after_chunk < df2_win);
                 }
-                // Pass exact next-chunk lookahead slice for `.cached` PLE async disk overlap.
-                // When the next chunk is the final chunk with >1 token, `MetalExecutor` splits it
-                // into Phase 1A (`len - 1`) + Phase 1B (`1`), so prefetch Phase 1A's exact slice!
-                const next_prefetch_tokens: []const u32 = if (!is_last) blk_np: {
-                    const next_end = @min(end + chunk_sz, req.prompt.len);
-                    const next_is_last = (next_end == req.prompt.len);
-                    const next_len = next_end - end;
-                    if (next_is_last and next_len > 1) {
-                        break :blk_np req.prompt[end .. next_end - 1];
-                    }
-                    break :blk_np req.prompt[end..next_end];
-                } else &.{};
-                const pf_v = vtable_mod.prefillSliceWithLookahead(
+                // Pass the plain next chunk; `MetalExecutor` owns `planPrefillSplit` (1A/1B split
+                // and skipping 1-token final-chunk async prefetch) via `planLookaheadPrefetchSlice`.
+                const next_end = @min(end + chunk_sz, req.prompt.len);
+                const lookahead: vtable_mod.PrefillLookahead = .{
+                    .next_tokens = if (!is_last) req.prompt[end..next_end] else &.{},
+                    .rem_after_chunk = rem_after_chunk,
+                    .next_emit_logits = !is_last and (next_end == req.prompt.len),
+                };
+                const pf_v = vtable_mod.prefillSliceAt(
                     self.model_handle,
                     slot,
                     req.prompt[pos..end],
-                    next_prefetch_tokens,
-                    rem_after_chunk,
+                    null,
                     is_last,
+                    lookahead,
                     &last_logits,
                 );
                 if (!pf_v.isOk()) {

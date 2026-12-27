@@ -637,8 +637,10 @@ test "LM-head #84: served verify path (M=2,3,4,8) matches M=1 plain decode 0 dif
     }};
     const gdn_q_scale = try w_arena.allocTensor(&.{1}, .bfloat16);
     const gdn_k_scale = try w_arena.allocTensor(&.{1}, .bfloat16);
-    gdn_q_scale.hostSlice(u16).?[0] = qs.f32ToBf16(1.0);
-    gdn_k_scale.hostSlice(u16).?[0] = qs.f32ToBf16(1.0);
+    // Match the real model loader (`model_weights.zig`: `1/dk` and `1/sqrt(dk)` for `dk = 128`)
+    // so GDN recurrence does not overflow `|k|^2` to NaN in the state tensor.
+    gdn_q_scale.hostSlice(u16).?[0] = qs.f32ToBf16(1.0 / 128.0);
+    gdn_k_scale.hostSlice(u16).?[0] = qs.f32ToBf16(1.0 / @sqrt(128.0));
 
     // Real served HINT8 LM head (`w_s` is `[GROUPS_K, V_SERVED]`).
     const lm_wq = try w_arena.allocTensor(&.{ @intCast(V_SERVED), @intCast(K_SERVED) }, .int8);

@@ -815,7 +815,8 @@ const Edge = struct {
     a: Slot,
     b: Slot,
 
-    fn init(self: *Edge, alloc: std.mem.Allocator, kind: Experts) !void {
+    /// `chunk`: the most rows of one prompt step.
+    fn init(self: *Edge, alloc: std.mem.Allocator, kind: Experts, chunk: u32) !void {
         self.ctx = try qs.Context.init(alloc);
         errdefer self.ctx.deinit();
         if (self.ctx.dev.vt.kind != .metal or !self.ctx.dev.info.supportsNax()) return error.SkipZigTest;
@@ -836,7 +837,7 @@ const Edge = struct {
         self.weights = try parts.loaded(alloc, 2, try pleTable(&self.s_arena, m.r, &self.nh));
         errdefer self.weights.deinit();
         const caps = fd.FastWeightCaps.fromWeights(&self.weights, true);
-        const bytes = fd.computeExecutorScratchBytesWithCaps(self.cfg, .hint8, CTX_WIN, 16, 16, 32, 16, 128, 512, PLE_EMB, 4, true, self.nh.n_heads, caps);
+        const bytes = fd.computeExecutorScratchBytesWithCaps(self.cfg, .hint8, CTX_WIN, chunk, 16, 32, 16, 128, 512, PLE_EMB, 4, true, self.nh.n_heads, caps);
         self.sc = try self.ctx.createArena(@intCast(bytes));
     }
 
@@ -931,7 +932,7 @@ fn compareNodes(e: *Edge, from: *const Slot, pos: u32, nodes: usize, parents: []
 
 fn runEdges(kind: Experts) !void {
     var e: Edge = undefined;
-    try e.init(std.testing.allocator, kind);
+    try e.init(std.testing.allocator, kind, 16);
     defer e.deinit();
     var wrong: usize = 0;
     var steps: usize = 0;
@@ -949,9 +950,71 @@ fn runEdges(kind: Experts) !void {
     try std.testing.expectEqual(@as(usize, 0), wrong);
 }
 
+/// Whole prompts as they are served: all tokens but the last in prompt steps of at most 2048 rows, the last one as a
+/// decode step. Then four decode steps, and check steps from that state. All values must be finite. The printed sums
+/// cover the state and the logits after every step; the same sums on two builds mean the same bits.
+fn runPrompts(kind: Experts) !void {
+    const CHUNK = 2048;
+    var e: Edge = undefined;
+    try e.init(std.testing.allocator, kind, CHUNK);
+    defer e.deinit();
+    // A new slot: the state is zero, and what is never read is NaN.
+    var empty = try Slot.init(&e.s_arena);
+    for (empty.live()) |t| @memset(t.hostSlice(u16).?, 0x7FC0);
+    for ([_]qs.Tensor{ empty.st[0].raw, empty.cv[0], empty.ple_cs }) |t| @memset(t.hostSlice(u16).?, 0);
+    var after = try Slot.init(&e.s_arena);
+    var r = std.Random.DefaultPrng.init(0x208_4000);
+    var toks: [4100]u32 = undefined;
+    for (&toks) |*t| t.* = r.random().uintLessThan(u32, VOCAB);
+
+    var wrong: usize = 0;
+    for ([_]u32{ 17, 33, 62, 63, 64, 65, 66, 127, 128, 129, 130, 511, 512, 513, 514, 1024, 1025, 2047, 2048, 2049, 2050, 2052, 2053, 2114, 4096 }) |n| {
+        var st = after.state(&empty, 0, true, false);
+        st.ple_conv_valid = false;
+        st.ple_prev_valid = false;
+        st.ple_prev_toks = @splat(0);
+        var pos: u32 = 0;
+        while (pos < n - 1) {
+            const m = @min(n - 1 - pos, CHUNK);
+            var tel: qwen4.call_telemetry.CallTelemetry = .{};
+            _ = try fd.executeForwardStep(qwen4.fc_dispatch.FcContext.runtimeOnly(&e.ctx), &e.sc, &e.weights, e.cfg, .hint8, .prefill, toks[pos..][0..m], &st, false, null, &e.nh, &tel);
+            pos += m;
+        }
+        var sums: [5]u64 = undefined;
+        for (&sums, 0..) |*s, i| {
+            try e.step(&st, .decode_batch, toks[pos + i ..][0..1]);
+            s.* = hashState(&st);
+            var bad: usize = 0;
+            for (firstRow(&st)) |x| bad += @intFromBool(!std.math.isFinite(x));
+            const gdn = if (st.gdnBufIdx(0) == 1) after.st_alt[0].raw else after.st[0].raw;
+            for (gdn.hostSlice(u16).?) |x| bad += @intFromBool(!std.math.isFinite(qs.bf16ToF32(x)));
+            if (bad == 0) continue;
+            wrong += 1;
+            std.debug.print("[prompts] {s}, {d} tokens, decode step {d}: {d} logits or GDN state values are not finite\n", .{ @tagName(kind), n, i, bad });
+        }
+        std.debug.print("[prompts] {s}, {d} tokens: {x:0>16} {x:0>16}\n", .{ @tagName(kind), n, sums[0], sums[4] });
+        if (st.gdnBufIdx(0) == 1) {
+            @memcpy(after.st[0].raw.hostSlice(u16).?, after.st_alt[0].raw.hostSlice(u16).?);
+            @memcpy(after.cv[0].hostSlice(u16).?, after.cv_alt[0].hostSlice(u16).?);
+        }
+        for ([_]usize{ 0, 5 }) |ti| for ([_]usize{ 4, 5, 8 }) |rows| {
+            wrong += try compareNodes(&e, &after, st.kv_pos, rows, &EDGE_TREES[ti], "after a prompt");
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "edges: prompt sizes around every step size, then decode and check steps, HINT8 experts" {
+    try runPrompts(.hint8);
+}
+
+test "edges: prompt sizes around every step size, then decode and check steps, HINT4L experts" {
+    try runPrompts(.hint4l);
+}
+
 fn runTails(kind: Experts) !void {
     var e: Edge = undefined;
-    try e.init(std.testing.allocator, kind);
+    try e.init(std.testing.allocator, kind, 16);
     defer e.deinit();
     var after = try Slot.init(&e.s_arena);
     var r = std.Random.DefaultPrng.init(0x208_2000);
