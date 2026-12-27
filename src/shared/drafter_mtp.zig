@@ -27,6 +27,7 @@ const route = @import("../route.zig");
 const model_weights = @import("model_weights.zig");
 const linear_dispatch = @import("linear_dispatch.zig");
 const spec_decode = @import("spec_decode.zig");
+const gpu_token_ids = @import("gpu_token_ids.zig");
 const forward_dataflow = @import("../routes/forward_dataflow.zig");
 
 pub const MtpError = forward_dataflow.DataflowError || error{
@@ -1907,16 +1908,13 @@ pub fn runMtpDraftStep(
     _ = try cb.commitAndWait();
 
     if (host.nonfinite_flag.hostSlice(u32).?[0] != 0) return error.NonFiniteLogits;
+    const ids_s = host.draft_ids_gpu.hostSlice(i32) orelse return error.InvalidShape;
+    try gpu_token_ids.read(ids_s[1..][0..n_draft], cfg.vocab_size, out_draft_tokens);
 
     const live_len: u32 = mtp_st.head_seq_offset;
     const pos_base: u32 = if (mtp_st.head_pos_base >= 0) @intCast(mtp_st.head_pos_base) else 1;
     mtp_st.draft_pos0 = pos_base + live_len;
     mtp_st.draft_k0_valid = true;
-
-    const ids_s = host.draft_ids_gpu.hostSlice(i32) orelse return error.InvalidShape;
-    for (0..n_draft) |di| {
-        out_draft_tokens[di] = @intCast(ids_s[1 + di]);
-    }
     return n_draft;
 }
 
