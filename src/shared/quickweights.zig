@@ -372,7 +372,7 @@ pub fn BufferPlan(comptime max_slots: usize) type {
         }
 
         /// Resets `arena`, dry-run allocates all enabled slots across persistent + all transient
-        /// phases, verifies `peak <= exactBytes()`, and resets `arena` cleanly.
+        /// phases, verifies `peak == exactBytes()`, and resets `arena` cleanly.
         pub fn dryRunVerify(self: *const @This(), arena: *qs.Arena) Error!u64 {
             try arena.reset();
             const budget = self.exactBytes();
@@ -392,7 +392,8 @@ pub fn BufferPlan(comptime max_slots: usize) type {
                 }
                 if (arena.offset > peak_end) peak_end = arena.offset;
             }
-            if (peak_end > budget) return error.ArenaOutOfMemory;
+            // The arena was empty, so the plan and the arena must end at the same byte.
+            if (peak_end != budget) return error.ArenaOutOfMemory;
             try arena.reset();
             return peak_end;
         }

@@ -1385,9 +1385,6 @@ pub const LoadSizing = struct {
     memory: memory_plan.MemoryPlan,
 };
 
-/// The page size that `load_bytes` plans with, because it does not open the device.
-const HOST_PAGE_BYTES: u64 = 4096;
-
 pub fn computeLoadSizing(
     page: u64,
     idx: *const gguf.GgufIndex,
@@ -1467,7 +1464,8 @@ pub const RdnaExecutor = struct {
         defer idx.deinit();
         const df_path_opt = try resolveRdnaDFlash2Path(allocator, model_dir, draft_model_path);
         defer if (df_path_opt) |p| allocator.free(p);
-        const sizing = try computeLoadSizing(HOST_PAGE_BYTES, &idx, cfg, ple_ngram, context_window, prefill_chunk, max_concurrent, df_path_opt != null);
+        // `load_bytes` does not open the device. An AMD device reports the page size of the host.
+        const sizing = try computeLoadSizing(std.heap.pageSize(),&idx, cfg, ple_ngram, context_window, prefill_chunk, max_concurrent, df_path_opt != null);
         return sizing.memory.loadBytes();
     }
 
