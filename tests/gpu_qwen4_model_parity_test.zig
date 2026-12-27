@@ -14408,6 +14408,8 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
             try std.testing.expect(eng.submit.?(eh, @intCast(ci * 10 + arm + 1), &.{
                 .prompt = qwen4.vtable.Span(u32).of(&prompt),
                 .max_tokens = N,
+                // Request 2 must read the whole prompt, and not reuse request 1.
+                .cache = .{ .cold = true },
                 .no_drafts = (arm == 0),
                 .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
             }, .{ .ctx = @ptrCast(c), .event = Col.onEvent }).isOk());
