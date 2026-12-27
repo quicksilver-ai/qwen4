@@ -197,6 +197,12 @@ pub fn layerSupportsVerifyFullAttnOq4e(
         model_weights.isAffineQ8G64(f.o_proj);
 }
 
+/// The pack for which `step_kernels` chooses the kernels.
+pub fn kernelPack(active_route: route.ActiveRoute, weights: *const model_weights.LoadedQwen4Weights) step_kernels.Pack {
+    if (active_route == .oq4e) return .oq4e;
+    return if (weights.layers[0].moe.experts == .hint4l) .hint4l else .hint8;
+}
+
 /// oQ4e-specific verify readiness check (isolated from HINT8 `verifyReady`).
 /// Linear MTP verify is proved row-exact (`M = 2..8` vs `M = 1`); branching tree stays refused on oQ4e.
 pub fn verifyReadyOq4e(
@@ -5930,8 +5936,7 @@ pub fn encodeForwardStepIntoEncoder(
     const check_kernels: ?step_kernels.Kernels = if (!is_readonly_verify) null else blk: {
         const n_draft: u32 = if (is_branching_tree) prep.verify_tree.?.max_depth else m_u32 -| 1;
         if (n_draft > step_kernels.maxDraft(denseTokens(cfg.qsa.budget, cfg.qsa.compress_ratio), slot_state.kv_pos)) return error.VerifyUnsupported;
-        const pack: step_kernels.Pack = if (active_route == .oq4e) .oq4e else if (weights.layers[0].moe.experts == .hint4l) .hint4l else .hint8;
-        break :blk step_kernels.choose(pack, if (is_branching_tree) .tree else .line, m_u32) orelse return error.VerifyUnsupported;
+        break :blk step_kernels.choose(kernelPack(active_route, weights), if (is_branching_tree) .tree else .line, m_u32) orelse return error.VerifyUnsupported;
     };
     var vc_gdn_full_accept = is_readonly_verify and !is_branching_tree;
     const vc_gdn_replay_valid = is_readonly_verify;
@@ -7143,9 +7148,10 @@ pub fn encodeForwardStepIntoEncoder(
                     enc.memoryBarrierBuffers();
 
                     const ids_3d = try viewAs(qsa_ids, &.{ 1, m, @intCast(block_topk_v) }, .int32);
-                    _ = try turbonax_qsa.encodeSelectPacked(dev, pcache, enc, .{
+                    _ = try turbonax_qsa.encodeSelectAuto(dev, pcache, enc, .{
                         .scores = scores_f32,
                         .ids = ids_3d,
+                        .local_ids = if (turbonax_qsa.shouldUseSplitSelect(.float32, m_u32, nb_tot, block_topk_v)) sc.qsa_select_split_local else null,
                         // Linear chain: row `r` sits at `kv_pos + r`, giving the exact same `vb`
                         // (`(kv_pos + r + 1) / 4`) as sequential `M=1` plain decode.
                         .q_offset = @intCast(slot_state.kv_pos),
