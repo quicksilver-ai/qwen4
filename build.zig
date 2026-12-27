@@ -910,10 +910,38 @@ pub fn build(b: *std.Build) void {
         }),
         .filters = filters,
     });
+    const fc_prewarm_test = b.addTest(.{
+        .name = "qwen4-gpu-fc-prewarm-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_fc_prewarm_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+                .{ .name = "qwen4_model", .module = qwen4_model_mod },
+                .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
+                .{ .name = "turbonax_nax_bf16", .module = turbonax_nax_bf16_mod },
+                .{ .name = "turbonax_gdn", .module = turbonax_gdn_mod },
+                .{ .name = "turbonax_hc", .module = turbonax_hc_mod },
+                .{ .name = "turbonax_qsa", .module = turbonax_qsa_mod },
+                .{ .name = "turbonax_quant", .module = turbonax_quant_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_fc_prewarm = b.addRunArtifact(fc_prewarm_test);
+    run_fc_prewarm.setCwd(b.path("."));
+    b.step("gpu-fc-prewarm-parity", "Run load-time FC prewarm and fail-closed 12-family GPU parity tests (#73/#82)").dependOn(&run_fc_prewarm.step);
+    b.step("gpu-fc-prewarm-compile", "Build gpu-fc-prewarm-parity without running it").dependOn(&b.addInstallArtifact(fc_prewarm_test, .{}).step);
+    const device_compile_step = b.step("gpu-device-compile", "Build gpu-device-parity without running it");
+    device_compile_step.dependOn(&b.addInstallArtifact(fc_prewarm_test, .{}).step);
+    device_test_step.dependOn(&run_fc_prewarm.step);
     for ([_]*std.Build.Step.Compile{ model_group_gpu_test, executor_arena_test }) |t| {
         const run_t = b.addRunArtifact(t);
         run_t.setCwd(b.path("."));
         device_test_step.dependOn(&run_t.step);
+        device_compile_step.dependOn(&b.addInstallArtifact(t, .{}).step);
     }
     gpu_step.dependOn(device_test_step);
 
@@ -1118,6 +1146,7 @@ pub fn build(b: *std.Build) void {
     const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
     gpu_compile_step.dependOn(&b.addInstallArtifact(model_group_gpu_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(executor_arena_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(fc_prewarm_test, .{}).step);
     b.step("gpu-rdna-producer-domain-compile", "Build gpu-rdna-producer-domain without running it").dependOn(&b.addInstallArtifact(rdna_producer_domain_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(rdna_producer_domain_test, .{}).step);
     b.step("gpu-model-compile", "Build gpu-model-parity without running it").dependOn(&b.addInstallArtifact(gpu_parity_test, .{}).step);

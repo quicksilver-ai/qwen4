@@ -1414,6 +1414,8 @@ fn noopWake(_: *anyopaque) callconv(.c) void {}
 test "qwen4 C-ABI qs_model_vtable_v3 live GPU E2E over real SafeTensors checkpoints (BOTH routes/hint8 AND routes/oq4e)" {
     var probe_ctx = try qs.Context.init(std.testing.allocator);
     const has_nax = (probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax());
+    const rt_before_vtable = if (@hasDecl(qs.Device, "runtimeCompileCount")) probe_ctx.dev.runtimeCompileCount() else 0;
+    const late_fc_before = qwen4.fc_dispatch.lateFcSpecializations();
     probe_ctx.deinit();
     if (!has_nax) return error.SkipZigTest;
 
@@ -1750,6 +1752,12 @@ test "qwen4 C-ABI qs_model_vtable_v3 live GPU E2E over real SafeTensors checkpoi
                 if (case.is_hint8) "hint8" else "oq4e", ss.n_tokens,
             });
         }
+    }
+    try std.testing.expectEqual(late_fc_before, qwen4.fc_dispatch.lateFcSpecializations());
+    if (qwen4.metal_executor.served_aot.enabled and @hasDecl(qs.Device, "runtimeCompileCount")) {
+        var post_ctx = try qs.Context.init(std.testing.allocator);
+        defer post_ctx.deinit();
+        try std.testing.expectEqual(rt_before_vtable, post_ctx.dev.runtimeCompileCount());
     }
 }
 
@@ -2583,6 +2591,8 @@ test "qwen4 forward_dataflow live GPU: executePrefillAllLogits served-shape 0-UL
         defer exec.deinit();
         try std.testing.expect(exec.weights.lm_head == .hint8);
         try std.testing.expect(exec.weights.final_mixer.down == .hint8);
+        const late_before = qwen4.fc_dispatch.lateFcSpecializations();
+        const rt_before = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec.ctx.dev.runtimeCompileCount() else 0;
 
         const all_buf = try alloc.alloc(f32, prompt.len * vocab);
         defer alloc.free(all_buf);
@@ -2653,7 +2663,11 @@ test "qwen4 forward_dataflow live GPU: executePrefillAllLogits served-shape 0-UL
             }
         }
         try std.testing.expect(worst_causal_diff < 0.05);
-        std.debug.print("[qwen4 executePrefillAllLogits served HINT8 248320] PASS: k=1..4 0-ULP bit-exact, all 4 rows BF16-rounded, worst_causal_diff={d:.6}\n", .{worst_causal_diff});
+        try std.testing.expectEqual(late_before, qwen4.fc_dispatch.lateFcSpecializations());
+        if (qwen4.metal_executor.served_aot.enabled and @hasDecl(qs.Device, "runtimeCompileCount")) {
+            try std.testing.expectEqual(rt_before, exec.ctx.dev.runtimeCompileCount());
+        }
+        std.debug.print("[qwen4 executePrefillAllLogits served HINT8 248320] PASS: k=1..4 0-ULP bit-exact, all 4 rows BF16-rounded, worst_causal_diff={d:.6}, late_fc=0, rt_jit=0\n", .{worst_causal_diff});
     }
 
     // 2. oQ4e served shape: H=2048, hc=4, real-layout Q6-G64 lm_head + Q8-G64 final_mixer.
@@ -2694,6 +2708,8 @@ test "qwen4 forward_dataflow live GPU: executePrefillAllLogits served-shape 0-UL
         try std.testing.expect(qwen4.model_weights.isAffineQ6G64(exec.weights.lm_head));
         try std.testing.expect(qwen4.model_weights.isAffineQ8G64(exec.weights.final_mixer.down));
         try std.testing.expect(qwen4.model_weights.isAffineQ8G64(exec.weights.final_mixer.up));
+        const late_before = qwen4.fc_dispatch.lateFcSpecializations();
+        const rt_before = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec.ctx.dev.runtimeCompileCount() else 0;
 
         const all_buf = try alloc.alloc(f32, prompt.len * vocab);
         defer alloc.free(all_buf);
@@ -2758,7 +2774,11 @@ test "qwen4 forward_dataflow live GPU: executePrefillAllLogits served-shape 0-UL
             }
         }
         try std.testing.expect(worst_causal_diff < 0.05);
-        std.debug.print("[qwen4 executePrefillAllLogits served oQ4e Q6/Q8] PASS: k=1..4 0-ULP bit-exact, worst_causal_diff={d:.6}\n", .{worst_causal_diff});
+        try std.testing.expectEqual(late_before, qwen4.fc_dispatch.lateFcSpecializations());
+        if (qwen4.metal_executor.served_aot.enabled and @hasDecl(qs.Device, "runtimeCompileCount")) {
+            try std.testing.expectEqual(rt_before, exec.ctx.dev.runtimeCompileCount());
+        }
+        std.debug.print("[qwen4 executePrefillAllLogits served oQ4e Q6/Q8] PASS: k=1..4 0-ULP bit-exact, worst_causal_diff={d:.6}, late_fc=0, rt_jit=0\n", .{worst_causal_diff});
     }
 }
 
@@ -6710,6 +6730,7 @@ test "qwen4 D1+D3 GPU E2E: load-time BF16 -> Q4-G64 MTP SafeTensors + 1-CB chain
 
     // 2. Run plain decode vs multi-round 1-CB chained greedy speculative decode (x2 repeatability!)
     const prompt = [_]u32{ 5, 19, 43, 87, 131, 211 };
+    const late_before = qwen4.fc_dispatch.lateFcSpecializations();
     const rt_before = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec.ctx.dev.runtimeCompileCount() else 0;
 
     var plain_out: [10]u32 = undefined;
@@ -6799,8 +6820,9 @@ test "qwen4 D1+D3 GPU E2E: load-time BF16 -> Q4-G64 MTP SafeTensors + 1-CB chain
     try std.testing.expectEqualSlices(u32, &run_drafts[0], &run_drafts[1]);
 
     const rt_after = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec.ctx.dev.runtimeCompileCount() else 0;
+    try std.testing.expectEqual(late_before, qwen4.fc_dispatch.lateFcSpecializations());
     try std.testing.expectEqual(rt_before, rt_after);
-    std.debug.print("[qwen4 D1+D3 BF16->Q4-G64 MTP SafeTensors E2E] PASS: all Q4-G64, pending=0, 0-ULP vs plain & separate, 2x repeatable, cmd_bufs=1, rt_jit=0!\n", .{});
+    std.debug.print("[qwen4 D1+D3 BF16->Q4-G64 MTP SafeTensors E2E] PASS: all Q4-G64, pending=0, 0-ULP vs plain & separate, 2x repeatable, cmd_bufs=1, late_fc=0, rt_jit=0!\n", .{});
 }
 
 test "qwen4 D2+V1 GPU parity: encodeHint8ToQ2WithPso + encodeQ2LmHeadGreedyArgmax (V=2048, K=2048, M=1,2,3,8 + NaN guard)" {
@@ -7051,6 +7073,7 @@ test "qwen4 D2+V1 GPU E2E: 1-CB runGreedySpeculativeRound with lm_head_q2 (V=204
     try std.testing.expectEqual(@as(u32, 2048), exec.weights.lm_head_q2.?.k_dim);
 
     const prompt = [_]u32{ 13, 110, 207, 401, 789, 1371 };
+    const late_before = qwen4.fc_dispatch.lateFcSpecializations();
     const rt_before = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec.ctx.dev.runtimeCompileCount() else 0;
 
     var plain_out: [10]u32 = undefined;
@@ -7140,8 +7163,9 @@ test "qwen4 D2+V1 GPU E2E: 1-CB runGreedySpeculativeRound with lm_head_q2 (V=204
     try std.testing.expectEqualSlices(u32, &run_drafts[0], &run_drafts[1]);
 
     const rt_after = if (@hasDecl(qs.Device, "runtimeCompileCount")) exec.ctx.dev.runtimeCompileCount() else 0;
+    try std.testing.expectEqual(late_before, qwen4.fc_dispatch.lateFcSpecializations());
     try std.testing.expectEqual(rt_before, rt_after);
-    std.debug.print("[qwen4 D2+V1 Q2-G64 LM-Head E2E] PASS: V=2048 lm_head_q2 active, 100% parity vs separate & plain, 2x repeatable, cmd_bufs=1, rt_jit=0!\n", .{});
+    std.debug.print("[qwen4 D2+V1 Q2-G64 LM-Head E2E] PASS: V=2048 lm_head_q2 active, 100% parity vs separate & plain, 2x repeatable, cmd_bufs=1, late_fc=0, rt_jit=0!\n", .{});
 }
 
 test "qwen4 #133 GPU: a drafted id at VOCAB and a NaN head row in a check step end with NonFiniteLogits" {
@@ -9955,6 +9979,7 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
     var probe_ctx = try qs.Context.init(std.testing.allocator);
     const has_nax = (probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax());
     const rt_before = probe_ctx.dev.runtimeCompileCount();
+    const late_before = qwen4.fc_dispatch.lateFcSpecializations();
     probe_ctx.deinit();
     if (!has_nax) return error.SkipZigTest;
 
@@ -10408,8 +10433,9 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
 
     var post_ctx = try qs.Context.init(std.testing.allocator);
     defer post_ctx.deinit();
+    try std.testing.expectEqual(late_before, qwen4.fc_dispatch.lateFcSpecializations());
     try std.testing.expectEqual(rt_before, post_ctx.dev.runtimeCompileCount());
-    std.debug.print("[oq4e-real-layout] PASS (rt_jit=0)\n", .{});
+    std.debug.print("[oq4e-real-layout] PASS (late_fc=0, rt_jit=0)\n", .{});
 }
 
 test "qwen4_model GPU 0-ULP parity & sampler bit-equality: encodeTopKFiniteF32 (M=1..12, V=248320, k=1/20/64, ties, min_p, +/-Inf & qNaN)" {
@@ -13264,7 +13290,8 @@ test "qwen4 HINT8 small-M trunk MoE: M=1 matches encodeMoeM1 & M=2..8,12,13,16 m
             .quant_i8 = try s_arena.allocTensor(&.{ 1, H }, .int8),
             .quant_s = try s_arena.allocTensor(&.{ H / 256, 1 }, .float32),
         };
-        const dummy_weights: qwen4.model_weights.LoadedQwen4Weights = undefined;
+        var dummy_weights: qwen4.model_weights.LoadedQwen4Weights = undefined;
+        dummy_weights.fc_pipelines_prewarmed = false;
         var cb = try ctx.beginCommandBuffer(false);
         defer cb.release();
         var enc = try cb.beginComputeConcurrent();
@@ -15090,6 +15117,8 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
         else => return err,
     };
     const ok_nax = probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax();
+    const rt_before_139 = if (@hasDecl(qs.Device, "runtimeCompileCount")) probe_ctx.dev.runtimeCompileCount() else 0;
+    const late_before_139 = qwen4.fc_dispatch.lateFcSpecializations();
     probe_ctx.deinit();
     if (!ok_nax) return error.SkipZigTest;
 
@@ -15348,6 +15377,10 @@ test "qwen4 #139 GPU E2E: HINT8 with MTP on survives 2044-token prefill at chunk
         try std.testing.expectEqualSlices(u8, s0.k_cache.hostSlice(u8).?, s1.k_cache.hostSlice(u8).?);
         try std.testing.expectEqualSlices(u8, s0.v_cache.hostSlice(u8).?, s1.v_cache.hostSlice(u8).?);
         try std.testing.expectEqualSlices(u8, s0.qsa_k_pool.hostSlice(u8).?, s1.qsa_k_pool.hostSlice(u8).?);
-        std.debug.print("[qwen4 #139 GPU NB1] PASS: 512-row single chunk vs 256+256 chunked HINT8 observe 0-ULP bit-exact (k_cache, v_cache, qsa_k_pool)\n", .{});
+        try std.testing.expectEqual(late_before_139, qwen4.fc_dispatch.lateFcSpecializations());
+        if (qwen4.metal_executor.served_aot.enabled and @hasDecl(qs.Device, "runtimeCompileCount")) {
+            try std.testing.expectEqual(rt_before_139, exec.ctx.dev.runtimeCompileCount());
+        }
+        std.debug.print("[qwen4 #139 GPU NB1] PASS: 512-row single chunk vs 256+256 chunked HINT8 observe 0-ULP bit-exact (k_cache, v_cache, qsa_k_pool, late_fc=0, rt_jit=0)\n", .{});
     }
 }

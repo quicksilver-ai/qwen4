@@ -331,3 +331,72 @@ test "qwen4 #90: red-first mutants catch hand-made/zeroed tickets, exemption min
         auditProdDispatchSource(testing.allocator, p, "try self.enc.setBytes(@ptrCast(ptr), @sizeOf(T), slot);"),
     );
 }
+
+fn isAllowedFcWrapperFile(rel_path: []const u8) bool {
+    return std.mem.eql(u8, rel_path, "src/shared/fc_dispatch.zig");
+}
+
+/// Scans stripped Zig source for any direct `encode*Fc(` call (including `encodeFc(`).
+/// Outside `src/shared/fc_dispatch.zig`, production `src/` MUST route all function-constant
+/// dispatches through `fc_dispatch` so a prewarm miss specializes once from the prebuilt
+/// `.metallib` instead of failing a live request with `PipelineNotPrepared`.
+fn auditNoDirectFcEncodeInSrc(allocator: std.mem.Allocator, rel_path: []const u8, src: []const u8) !void {
+    if (isAllowedFcWrapperFile(rel_path)) return;
+    const code = try stripZigLineComments(allocator, src);
+    defer allocator.free(code);
+
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, code, pos, "encode")) |idx| {
+        const before_ok = idx == 0 or !(std.ascii.isAlphanumeric(code[idx - 1]) or code[idx - 1] == '_');
+        if (before_ok) {
+            var end = idx + "encode".len;
+            while (end < code.len and (std.ascii.isAlphanumeric(code[end]) or code[end] == '_')) : (end += 1) {}
+            const ident = code[idx..end];
+            if (std.mem.endsWith(u8, ident, "Fc") and end < code.len and code[end] == '(') {
+                return error.DirectFcEncodeOutsideWrapperDetected;
+            }
+            pos = end;
+        } else {
+            pos = idx + "encode".len;
+        }
+    }
+}
+
+test "qwen4 #82: production src/ routes 100% of encode*Fc calls through src/shared/fc_dispatch.zig" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+    var scanned: usize = 0;
+
+    var dir = try cwd.openDir(io, "src", .{ .iterate = true });
+    defer dir.close(io);
+    var walker = try dir.walk(testing.allocator);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
+        const rel = try std.fs.path.join(testing.allocator, &.{ "src", entry.path });
+        defer testing.allocator.free(rel);
+        const bytes = try cwd.readFileAlloc(io, rel, testing.allocator, .limited(4 * 1024 * 1024));
+        defer testing.allocator.free(bytes);
+        auditNoDirectFcEncodeInSrc(testing.allocator, rel, bytes) catch |err| {
+            std.debug.print("[qwen4-fc-audit] FAIL in {s}: {s}\n", .{ rel, @errorName(err) });
+            return err;
+        };
+        scanned += 1;
+    }
+    try testing.expect(scanned >= 15);
+}
+
+test "qwen4 #82: red-first mutants catch direct encode*Fc calls outside src/shared/fc_dispatch.zig" {
+    const p = "src/routes/zz_fc_probe.zig";
+    try testing.expectError(
+        error.DirectFcEncodeOutsideWrapperDetected,
+        auditNoDirectFcEncodeInSrc(testing.allocator, p, "_ = try turbonax_nax_int8.encodeGemvFc(dev, cache, enc, spec);"),
+    );
+    try testing.expectError(
+        error.DirectFcEncodeOutsideWrapperDetected,
+        auditNoDirectFcEncodeInSrc(testing.allocator, p, "_ = try turbonax_nax_bf16.q4_row_inv.encodeFc(dev, cache, enc, spec);"),
+    );
+    // Allowed inside the single-owner wrapper itself, and non-FC encode calls are allowed everywhere.
+    try auditNoDirectFcEncodeInSrc(testing.allocator, "src/shared/fc_dispatch.zig", "_ = try turbonax_nax_int8.encodeGemvFc(dev, cache, enc, spec);");
+    try auditNoDirectFcEncodeInSrc(testing.allocator, p, "_ = try fc_dispatch.encodeGemv(dev, cache, enc, spec, true);");
+}

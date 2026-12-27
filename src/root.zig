@@ -29,6 +29,7 @@ pub const gpu_device = @import("shared/gpu_device.zig");
 pub const checkpoint_loader = @import("shared/checkpoint_loader.zig");
 pub const metal_weights = @import("shared/metal_weights.zig");
 pub const model_weights = @import("shared/model_weights.zig");
+pub const fc_dispatch = @import("shared/fc_dispatch.zig");
 pub const linear_dispatch = @import("shared/linear_dispatch.zig");
 pub const quickweights = @import("shared/quickweights.zig");
 pub const qwen4_math_ref = @import("shared/qwen4_math_ref.zig");
@@ -71,6 +72,7 @@ test {
     _ = checkpoint_loader;
     _ = metal_weights;
     _ = model_weights;
+    _ = fc_dispatch;
     _ = linear_dispatch;
     _ = quickweights;
     _ = qwen4_math_ref;
