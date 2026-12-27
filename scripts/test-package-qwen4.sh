@@ -533,10 +533,10 @@ else
   fail "P9 LC_RPATH refusal" "rc=$rc out=$out"
 fi
 
-# P9b: relative @loader_path/../lib LC_RPATH entry accepted (matching #1735).
-MOCK_OK_RPATH="$TMP/mock-ok-rpath"
-mkdir -p "$MOCK_OK_RPATH"
-cat > "$MOCK_OK_RPATH/otool" <<'SH'
+# P9b: `..` in LC_RPATH is refused, as qpk does for a published package.
+MOCK_DOTDOT_RPATH="$TMP/mock-dotdot-rpath"
+mkdir -p "$MOCK_DOTDOT_RPATH"
+cat > "$MOCK_DOTDOT_RPATH/otool" <<'SH'
 #!/bin/sh
 if [ "$1" = "-l" ]; then
   cat <<'EOF'
@@ -555,15 +555,16 @@ EOF
 fi
 exec /usr/bin/otool "$@"
 SH
-chmod 755 "$MOCK_OK_RPATH/otool"
+chmod 755 "$MOCK_DOTDOT_RPATH/otool"
 OUT_P9B="$TMP/out-p9b"
 rc=0
-out="$(PATH="$MOCK_OK_RPATH:$PATH" ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libqwen4_ok.dylib" FAKE_ZIG_AOT_JSON="$FIXTURES/aot_ok.json" \
+out="$(PATH="$MOCK_DOTDOT_RPATH:$PATH" ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libqwen4_ok.dylib" FAKE_ZIG_AOT_JSON="$FIXTURES/aot_ok.json" \
   bash "$SANDBOX/scripts/package-qwen4.sh" --out-dir "$OUT_P9B" darwin-arm64-metal-apple10 2>&1)" || rc=$?
-if [ "$rc" -eq 0 ] && [ -f "$OUT_P9B/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz" ]; then
-  pass "P9b @loader_path/../lib LC_RPATH entry accepted"
+if [ "$rc" -ne 0 ] && [ ! -e "$OUT_P9B/qwen4-${VERSION}-darwin-arm64-metal-apple10.tar.gz" ] \
+   && grep -Fq "forbidden LC_RPATH entry: @loader_path/../lib" <<< "$out"; then
+  pass "P9b LC_RPATH entry with '..' refused"
 else
-  fail "P9b @loader_path/../lib LC_RPATH acceptance" "rc=$rc out=$out"
+  fail "P9b LC_RPATH '..' refusal" "rc=$rc out=$out"
 fi
 
 # P10: bad LC_ID_DYLIB remaining after normalization refused.
