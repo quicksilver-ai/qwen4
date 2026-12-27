@@ -29,11 +29,7 @@ pub const QWEN4_MODEL_GRAPHS = [_][]const u8{
 /// Validates that `cfg` is a legal BF16 affine (`oQ4e`/`oQ8e`/BF16) Qwen4 pack and produces
 /// its route summary. Refuses HINT8/HINT4L packs (`error.RoutePackMismatch`), unsupported
 /// bit-widths (only 2, 4, 8 for affine), and unsupported group sizes (only 64).
-pub fn validateAndSummarize(
-    cfg: config.Config,
-    context_window: u32,
-    memory_budget_bytes: u64,
-) types.ValidationError!types.RouteManifestSummary {
+pub fn validateAndSummarize(cfg: config.Config) types.ValidationError!types.RouteManifestSummary {
     if (cfg.pack_format != .oq4e or cfg.hint8.enabled) {
         return error.RoutePackMismatch;
     }
@@ -50,20 +46,19 @@ pub fn validateAndSummarize(
     } else {
         if (cfg.hidden_size == 0) return error.InvalidLayerGeometry;
     }
-    const slot_budget = try types.checkMemoryBudget(cfg, context_window, memory_budget_bytes);
+    const counts = try types.checkLayerCounts(cfg);
     return .{
         .active_route = .oq4e,
         .pack_format = cfg.pack_format,
         .num_layers = cfg.num_hidden_layers,
-        .full_attn_layers = slot_budget.full_attn_layers,
-        .gdn_layers = slot_budget.gdn_layers,
+        .full_attn_layers = counts.full_attn_layers,
+        .gdn_layers = counts.gdn_layers,
         .uses_int8_activations = false,
         .uses_fwht256 = false,
         .uses_sigtab_bf16_gates = true,
         .uses_q4_row_invariant = cfg.affine.enabled and cfg.affine.bits == 4,
         .turbonax_groups = &TURBONAX_GROUPS,
         .qwen4_model_graphs = &QWEN4_MODEL_GRAPHS,
-        .slot_budget = slot_budget,
     };
 }
 

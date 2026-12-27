@@ -52,7 +52,7 @@ test "engine: opens hint8 and oq4e model dirs, enforces fail-closed pins/budgets
     const p_bad = qwen4.engine.Engine.probeConfigJson(testing.allocator, "{\"model_type\":\"llama\"}");
     try testing.expect(!p_bad.supported);
 
-    // 2. Open HINT8 pack (auto + pinned hint8), refuse pinned oq4e + unknown options key + tiny memory budget
+    // 2. Open HINT8 pack (auto + pinned hint8), refuse pinned oq4e + unknown options key
     var eng_h8 = try qwen4.engine.Engine.openFromDir(testing.allocator, .{
         .model_dir = dir_hint8,
         .options_json = "{\"route\":\"hint8\"}",
@@ -71,12 +71,6 @@ test "engine: opens hint8 and oq4e model dirs, enforces fail-closed pins/budgets
     try testing.expectError(error.UnknownOptionKey, qwen4.engine.Engine.openFromDir(testing.allocator, .{
         .model_dir = dir_hint8,
         .options_json = "{\"route\":\"hint8\",\"bad\":1}",
-    }));
-    try testing.expectError(error.MemoryBudgetExceeded, qwen4.engine.Engine.openFromDir(testing.allocator, .{
-        .model_dir = dir_hint8,
-        .context_window = 16384,
-        .max_concurrent = 2,
-        .memory_budget_bytes = 1024 * 1024,
     }));
 
     // 3. Open oQ4e pack (auto -> oq4e), refuse pinned hint8
@@ -223,10 +217,10 @@ test "engine: #42 generational handle retirement, double-close idempotency, conc
     const h1 = eng.open.?(&open_req, &info1, &v1) orelse return error.TestUnexpectedResult;
     try testing.expect(v1.isOk());
 
-    var mem1: qwen4.engine_entry.Memory = .{};
+    // The folder has no weights, so the model holds no planned memory (#176).
+    var mem1: qwen4.engine_entry.Memory = .{ .active = 9, .cache = 9, .peak = 9 };
     eng.memory.?(h1, &mem1);
-    try testing.expect(mem1.peak > 0);
-    try testing.expectEqual(mem1.peak, mem1.active + mem1.cache);
+    try testing.expectEqual(@as(u64, 0), mem1.active + mem1.cache + mem1.peak);
 
     var rbuf: [1024]u8 = undefined;
     const rlen1 = eng.report_json.?(h1, .metrics, &rbuf, rbuf.len);
@@ -258,9 +252,6 @@ test "engine: #42 generational handle retirement, double-close idempotency, conc
     try testing.expectEqual(@as(usize, 0), eng.report_json.?(h1, .props, &rbuf, rbuf.len));
 
     // h2 must remain live and intact.
-    var mem2: qwen4.engine_entry.Memory = .{};
-    eng.memory.?(h2, &mem2);
-    try testing.expect(mem2.peak > 0);
     try testing.expect(eng.report_json.?(h2, .props, &rbuf, rbuf.len) > 0);
     eng.close.?(h2);
 
@@ -353,7 +344,7 @@ test "engine: #42 generational handle retirement, double-close idempotency, conc
             while (!stop.load(.acquire)) {
                 var mem: qwen4.vtable.Memory = .{};
                 vtable.memory_stats.?(handle, &mem);
-                if (mem.peak == 0 or mem.active + mem.cache != mem.peak) {
+                if (mem.active + mem.cache != mem.peak) {
                     _ = bad.fetchAdd(1, .acq_rel);
                 }
                 const n = vtable.report_json.?(handle, .metrics, &jbuf, jbuf.len);
@@ -432,9 +423,9 @@ test "engine_entry quicksilver#1627: a second open is refused while a model is o
         try testing.expectEqual(qwen4.engine_entry.Verdict.Code.failed, v.code);
         try testing.expectEqualStrings("this process already runs a model; start another process for the second one", v.whySlice());
     }
-    var mem: qwen4.engine_entry.Memory = .{};
-    eng.memory.?(first, &mem);
-    try testing.expect(mem.peak > 0);
+    // A closed model reports nothing.
+    var report: [1024]u8 = undefined;
+    try testing.expect(eng.report_json.?(first, .props, &report, report.len) > 0);
 
     eng.close.?(first);
     const next = eng.open.?(&next_req, &info, &v) orelse return error.TestUnexpectedResult;

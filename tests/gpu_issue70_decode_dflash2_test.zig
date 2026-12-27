@@ -526,6 +526,7 @@ fn buildSynthExecutor(alloc: std.mem.Allocator, seed: u64) !qwen4.metal_executor
         .prefill_chunk = RESET_CHUNK,
         .max_concurrent = 1,
         .ctx = ctx,
+        .memory = try .init(16384, true),
         .weights_arena = w_arena,
         .ple_arena = null,
         .state_arena = state_arena,

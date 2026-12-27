@@ -40,7 +40,6 @@ pub const RouteManifestSummary = struct {
     uses_q4_row_invariant: bool,
     turbonax_groups: []const []const u8,
     qwen4_model_graphs: []const []const u8,
-    slot_budget: kv_cache.SlotBudget,
 };
 
 pub const MAX_GDN_LAYERS: u32 = 128;
@@ -53,21 +52,13 @@ pub const ValidationError = error{
     UnsupportedHadamard,
     InvalidLayerGeometry,
     TooManyGdnLayers,
-    MemoryBudgetExceeded,
 };
 
-/// Validates that a single active slot's KV + GDN + QSA budget fits inside `memory_budget_bytes`
-/// (0 means unlimited / caller-managed) and that the model's GDN layer count fits within the
-/// fixed per-layer ping-pong tracking bound (`MAX_GDN_LAYERS`).
-pub fn checkMemoryBudget(cfg: config.Config, context_window: u32, memory_budget_bytes: u64) ValidationError!kv_cache.SlotBudget {
-    const budget = kv_cache.estimateSlotBudget(cfg, context_window);
-    if (budget.gdn_layers > MAX_GDN_LAYERS) {
-        return error.TooManyGdnLayers;
-    }
-    if (memory_budget_bytes != 0 and budget.totalBytes() > memory_budget_bytes) {
-        return error.MemoryBudgetExceeded;
-    }
-    return budget;
+/// Counts the layers. Refuses more GDN layers than the fixed per-layer ping-pong tracking holds (`MAX_GDN_LAYERS`).
+pub fn checkLayerCounts(cfg: config.Config) ValidationError!kv_cache.LayerCounts {
+    const counts = kv_cache.countLayers(cfg);
+    if (counts.gdn_layers > MAX_GDN_LAYERS) return error.TooManyGdnLayers;
+    return counts;
 }
 
 pub fn layerKindFor(cfg: config.Config, layer_idx: u32) LayerKind {

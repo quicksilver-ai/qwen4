@@ -40,6 +40,7 @@ const pack_fs = @import("shared/pack_fs.zig");
 const ple_hash = @import("shared/ple_hash.zig");
 const gpu_token_ids = @import("shared/gpu_token_ids.zig");
 const rdna_dflash2 = @import("rdna_dflash2.zig");
+const memory_plan = @import("memory_plan.zig");
 const rdna_plan = @import("routes/rdna/plan.zig");
 const route_types = @import("routes/types.zig");
 const forward_dataflow = @import("routes/forward_dataflow.zig");
@@ -99,7 +100,8 @@ pub const PrefillLaunchSpec = struct {
     pub const moe_combine_wg: u32 = 256; // 256 threads x 8 floats = 2048 hidden dims (`E2`)
 };
 
-pub const RdnaExecutorError = qs.Error || gguf.ParseError || rdna_dflash2.RdnaDFlash2Error || route_types.ValidationError || error{
+pub const RdnaExecutorError = qs.Error || gguf.ParseError || rdna_dflash2.RdnaDFlash2Error || route_types.ValidationError || memory_plan.Error || error{
+    MemoryPlanMismatch,
     RdnaHsaUnavailable,
     UnsupportedTargetChip,
     InvalidRoute,
@@ -244,10 +246,6 @@ pub const RdnaMemoryPlan = struct {
 
     pub fn stateZeroRowOffset(self: RdnaMemoryPlan, max_concurrent: u32) u64 {
         return self.per_slot_total_bytes * @as(u64, max_concurrent);
-    }
-
-    pub fn totalNonWeightBytes(self: RdnaMemoryPlan, max_concurrent: u32) u64 {
-        return self.stateArenaBytes(max_concurrent) + self.scratch_bytes + self.logits_host_bytes;
     }
 
     pub fn scratchRegionCount() comptime_int {
@@ -1381,13 +1379,17 @@ pub fn formatRouteAuditLine(
 pub const LoadSizing = struct {
     resolved_chunk: u32,
     conc: u32,
+    /// Where each region lies inside the state and scratch arenas.
     plan: RdnaMemoryPlan,
-    weight_bytes: u64,
-    df_est_bytes: u64,
-    total_bytes: u64,
+    /// Every size that `init` allocates, and the answer of `load_bytes`.
+    memory: memory_plan.MemoryPlan,
 };
 
+/// The page size that `load_bytes` plans with, because it does not open the device.
+const HOST_PAGE_BYTES: u64 = 4096;
+
 pub fn computeLoadSizing(
+    page: u64,
     idx: *const gguf.GgufIndex,
     cfg: config.Config,
     ple_ngram: ?ple_hash.NgramHash,
@@ -1400,22 +1402,19 @@ pub fn computeLoadSizing(
     const conc = try validateConcurrency(max_concurrent);
     try gguf.validateQwen4GgufIndex(idx, cfg, ple_ngram);
     const plan = computeRdnaMemoryPlan(cfg, context_window, resolved_chunk, conc);
+    // No part of this route is `host_budget`, so it does not matter here whether the GPU uses the memory of the host.
+    var memory: memory_plan.MemoryPlan = try .init(page, false);
     const aligned_weights = try idx.alignedDeviceWeightBytes(256);
-    const weight_bytes = alignUp(@max(aligned_weights, 65_536), 65_536);
-    const df_est_bytes: u64 = if (include_dflash2)
-        std.math.add(u64, rdna_dflash2.computeWeightLayout().total_bytes, rdna_dflash2.computeScratchPlan().total_bytes) catch return error.IntegerOverflow
-    else
-        0;
-    const base_bytes = std.math.add(u64, weight_bytes, plan.totalNonWeightBytes(conc)) catch return error.IntegerOverflow;
-    const total_bytes = std.math.add(u64, base_bytes, df_est_bytes) catch return error.IntegerOverflow;
-    return .{
-        .resolved_chunk = resolved_chunk,
-        .conc = conc,
-        .plan = plan,
-        .weight_bytes = weight_bytes,
-        .df_est_bytes = df_est_bytes,
-        .total_bytes = total_bytes,
-    };
+    try memory.add(.weights, std.mem.alignForward(u64, @max(aligned_weights, 65_536), 65_536));
+    try memory.add(.slot_state, plan.stateArenaBytes(conc));
+    try memory.add(.scratch, plan.scratch_bytes);
+    if (include_dflash2) {
+        try memory.add(.drafter, rdna_dflash2.computeWeightLayout().total_bytes);
+        try memory.add(.drafter, rdna_dflash2.computeScratchPlan().total_bytes);
+    }
+    try memory.add(.staging, plan.logits_host_bytes);
+    try memory.add(.staging, embStageBufElems(resolved_chunk, cfg.hidden_size) * @sizeOf(f32));
+    return .{ .resolved_chunk = resolved_chunk, .conc = conc, .plan = plan, .memory = memory };
 }
 
 pub const RdnaExecutor = struct {
@@ -1428,6 +1427,8 @@ pub const RdnaExecutor = struct {
     max_concurrent: u32,
     mem_plan: RdnaMemoryPlan,
     ctx: qs.Context,
+    /// The memory of this model. The arenas below have exactly the planned sizes.
+    memory: memory_plan.MemoryPlan,
     weights_arena: qs.Arena,
     state_arena: qs.Arena,
     scratch_arena: qs.Arena,
@@ -1461,13 +1462,13 @@ pub const RdnaExecutor = struct {
         max_concurrent: u32,
         draft_model_path: ?[]const u8,
     ) RdnaExecutorError!u64 {
-        _ = try rdna_plan.validateAndSummarize(cfg, context_window, 0);
+        _ = try rdna_plan.validateAndSummarize(cfg);
         var idx = try gguf.indexGgufDir(allocator, model_dir);
         defer idx.deinit();
         const df_path_opt = try resolveRdnaDFlash2Path(allocator, model_dir, draft_model_path);
         defer if (df_path_opt) |p| allocator.free(p);
-        const sizing = try computeLoadSizing(&idx, cfg, ple_ngram, context_window, prefill_chunk, max_concurrent, df_path_opt != null);
-        return sizing.total_bytes;
+        const sizing = try computeLoadSizing(HOST_PAGE_BYTES, &idx, cfg, ple_ngram, context_window, prefill_chunk, max_concurrent, df_path_opt != null);
+        return sizing.memory.loadBytes();
     }
 
     pub fn init(
@@ -1484,7 +1485,7 @@ pub const RdnaExecutor = struct {
     ) RdnaExecutorError!RdnaExecutor {
         clearRefusal();
         if (active_route != .rdna_gguf) return error.InvalidRoute;
-        _ = try rdna_plan.validateAndSummarize(cfg, context_window, 0);
+        _ = try rdna_plan.validateAndSummarize(cfg);
 
         var ctx = try gpu_device.openRdnaContext(allocator);
         errdefer ctx.deinit();
@@ -1497,14 +1498,12 @@ pub const RdnaExecutor = struct {
         errdefer idx.deinit();
         const df_path_opt = try resolveRdnaDFlash2Path(allocator, model_dir, draft_model_path);
         defer if (df_path_opt) |p| allocator.free(p);
-        const sizing = try computeLoadSizing(&idx, cfg, ple_ngram, context_window, prefill_chunk, max_concurrent, df_path_opt != null);
+        const sizing = try computeLoadSizing(try ctx.dev.pageSize(), &idx, cfg, ple_ngram, context_window, prefill_chunk, max_concurrent, df_path_opt != null);
         const resolved_chunk = sizing.resolved_chunk;
         const conc = sizing.conc;
         const plan = sizing.plan;
-        const weight_bytes = sizing.weight_bytes;
-        if (memory_budget_bytes > 0 and sizing.total_bytes > memory_budget_bytes) {
-            return error.MemoryBudgetExceeded;
-        }
+        const memory = sizing.memory;
+        if (!memory.fits(memory_budget_bytes)) return error.MemoryBudgetExceeded;
 
         // Load precompiled AOT HSACO bundle (fail-closed, rt_jit == 0) via `pack_fs`:
         // 1. Sibling to `libqwen4.so` (deployed `qsrv` layout)
@@ -1560,11 +1559,11 @@ pub const RdnaExecutor = struct {
             }
         }
 
-        var weights_arena = try ctx.createArena(@intCast(weight_bytes));
+        var weights_arena = try ctx.createArena(@intCast(memory.bytes(.weights)));
         errdefer weights_arena.deinit();
-        var state_arena = try ctx.createArena(@intCast(plan.stateArenaBytes(conc)));
+        var state_arena = try ctx.createArena(@intCast(memory.bytes(.slot_state)));
         errdefer state_arena.deinit();
-        var scratch_arena = try ctx.createArena(@intCast(plan.scratch_bytes));
+        var scratch_arena = try ctx.createArena(@intCast(memory.bytes(.scratch)));
         errdefer scratch_arena.deinit();
 
         // Initialize the permanent 4 KiB zero row at the tail of `state_arena` once for GPU zeroing (#69 P1-7).
@@ -1679,6 +1678,21 @@ pub const RdnaExecutor = struct {
             dflash2_state = try rdna_dflash2.RdnaDFlash2State.initFromDir(allocator, &ctx, df_path, cfg.num_hidden_layers, &idx);
         }
 
+        // Every arena exists now. The model must not hold other memory than `load_bytes` promised.
+        var reserved = memory.count();
+        try reserved.add(.weights, weights_arena.capacity());
+        try reserved.add(.slot_state, state_arena.capacity());
+        try reserved.add(.scratch, scratch_arena.capacity());
+        if (dflash2_state) |*df| {
+            try reserved.add(.drafter, df.weights_arena.capacity());
+            try reserved.add(.drafter, df.scratch_arena.capacity());
+        }
+        if (memory.verify(&reserved)) |m| {
+            var msg: memory_plan.quickplan.MessageBuffer = undefined;
+            setRefusal("{s}", .{m.message(&msg)});
+            return error.MemoryPlanMismatch;
+        }
+
         var audit_buf: [256]u8 = undefined;
         std.debug.print(
             "{s}\n",
@@ -1695,6 +1709,7 @@ pub const RdnaExecutor = struct {
             .max_concurrent = conc,
             .mem_plan = plan,
             .ctx = ctx,
+            .memory = memory,
             .weights_arena = weights_arena,
             .state_arena = state_arena,
             .scratch_arena = scratch_arena,
@@ -2150,17 +2165,6 @@ pub const RdnaExecutor = struct {
         sl.ple_prev_tokens = sl.ple_verify_prev[@intCast(keep_k)];
         sl.verify_len = 0;
         sl.pos = new_len;
-    }
-
-    /// Fixed non-slot memory footprint (weights + permanent zero row + scratch + DFlash-2 + logits)
-    /// so `publishSnapshots` computes `active = nonSlotMemoryBytes + active_slots * per_slot_total_bytes`
-    /// with zero double-counting (#69 P0-3).
-    pub fn nonSlotMemoryBytes(self: *const RdnaExecutor) u64 {
-        return @as(u64, self.weights_arena.capacity()) +
-            STATE_ZERO_ROW_BYTES +
-            @as(u64, self.scratch_arena.capacity()) +
-            (if (self.dflash2) |*df| df.totalArenaBytes() else 0) +
-            self.mem_plan.logits_host_bytes;
     }
 
     pub fn maxDraftTokens(self: *const RdnaExecutor) u32 {

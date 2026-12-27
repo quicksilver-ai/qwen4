@@ -107,9 +107,11 @@ test "vtable: open, load_bytes, cross-route refusal, slot lifecycle, memory_stat
         .options_json = vt.Str.of("{\"route\":\"hint8\"}"),
         .host = &host,
     };
+    // The folder has no weights, so there is no size to report. A guess would pass a check that the real load fails (#176).
     var bytes: u64 = 0;
-    try testing.expect(ptr.load_bytes.?(&open_args, &bytes).isOk());
-    try testing.expect(bytes > 0);
+    const no_size = ptr.load_bytes.?(&open_args, &bytes);
+    try testing.expectEqual(vt.Verdict.Code.failed, no_size.code);
+    try testing.expect(std.mem.indexOf(u8, no_size.whySlice(), "no weights") != null);
 
     var ctx_out: u32 = 0;
     try testing.expect(ptr.context_for.?(&open_args, &ctx_out).isOk());
@@ -139,10 +141,9 @@ test "vtable: open, load_bytes, cross-route refusal, slot lifecycle, memory_stat
     try testing.expectEqual(@as(u64, 0), slot0);
     try testing.expectEqual(@as(u32, 0), cached);
 
-    var mem: vt.Memory = .{};
+    var mem: vt.Memory = .{ .active = 9, .cache = 9, .peak = 9 };
     ptr.memory_stats.?(model, &mem);
-    try testing.expect(mem.active > 0);
-    try testing.expectEqual(mem.peak, mem.active + mem.cache);
+    try testing.expectEqual(@as(u64, 0), mem.active + mem.cache + mem.peak);
 
     var rep_buf: [1024]u8 = undefined;
     const n_props = ptr.report_json.?(model, .props, &rep_buf, rep_buf.len);
@@ -152,8 +153,6 @@ test "vtable: open, load_bytes, cross-route refusal, slot lifecycle, memory_stat
 
     try testing.expectEqual(vt.Verdict.Code.ok, ptr.rewind_slot.?(model, slot0, 0).code);
     ptr.free_slot.?(model, slot0, 0, 0);
-    ptr.memory_stats.?(model, &mem);
-    try testing.expectEqual(@as(u64, 0), mem.active);
 }
 
 test "routes/weights: native NT/col-major detection, full Q4/HINT8/HINT4L shape checks, F32 router, PLE wrap" {

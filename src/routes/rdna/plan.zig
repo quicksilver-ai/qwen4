@@ -92,8 +92,8 @@ pub fn isSupportedGeometry(cfg: config.Config) bool {
         (!cfg.has_ple or cfg.ple_conv_kernel == SUPPORTED_PLE_CONV_KERNEL);
 }
 
-/// Single-owner per-slot GPU state breakdown shared between `estimateRdnaSlotBudget`
-/// (`validateAndSummarize`) and `RdnaExecutor` (`computeRdnaMemoryPlan` + `stateRegionRemaining`).
+/// Single-owner per-slot GPU state breakdown of `RdnaExecutor` (`computeRdnaMemoryPlan` + `stateRegionRemaining`): F32 KV, QSA
+/// indexer and pool, GDN + conv1d + PLE state with 9-slot checkpoints, and the DFlash-2 ring and taps.
 pub const RdnaSlotLayout = struct {
     full_attn_layers: u32,
     gdn_layers: u32,
@@ -116,17 +116,6 @@ pub const RdnaSlotLayout = struct {
     ple_ckpt_bytes: u64,
     dflash2_bytes: u64,
     total_bytes: u64,
-
-    pub fn toSlotBudget(self: RdnaSlotLayout) kv_cache.SlotBudget {
-        return .{
-            .full_attn_layers = self.full_attn_layers,
-            .gdn_layers = self.gdn_layers,
-            .kv_cache_bytes = self.kv_bytes,
-            .gdn_state_bytes = self.gdn_state_bytes + self.gdn_ckpt_bytes + self.conv_bytes + self.conv_ckpt_bytes +
-                self.ple_bytes + self.ple_ckpt_bytes + self.dflash2_bytes,
-            .qsa_pool_bytes = self.qsa_ik_bytes + self.qsa_idx_bytes,
-        };
-    }
 };
 
 pub fn computeRdnaSlotLayout(cfg: config.Config, context_window: u32) RdnaSlotLayout {
@@ -188,12 +177,6 @@ pub fn computeRdnaSlotLayout(cfg: config.Config, context_window: u32) RdnaSlotLa
         .dflash2_bytes = per_slot_df,
         .total_bytes = total,
     };
-}
-
-/// Exact per-slot GPU state breakdown for the AMD RDNA executor (F32 KV, QSA indexer/pool,
-/// GDN + conv1d + PLE state and 9-slot checkpoints, plus DFlash-2 ring/taps).
-pub fn estimateRdnaSlotBudget(cfg: config.Config, context_window: u32) kv_cache.SlotBudget {
-    return computeRdnaSlotLayout(cfg, context_window).toSlotBudget();
 }
 
 pub const RDNA_KERNEL_GROUPS = [_][]const u8{
@@ -372,34 +355,26 @@ pub const LayerTensorFormats = struct {
 /// Validates that `cfg` is a legal AMD RDNA GGUF Qwen4 pack and produces its route summary.
 /// Refuses non-GGUF packs, non-MoE configs, and any geometry unsupported by the fixed RDNA
 /// assembly kernels fail-closed (`error.RoutePackMismatch` / `error.InvalidLayerGeometry`).
-pub fn validateAndSummarize(
-    cfg: config.Config,
-    context_window: u32,
-    memory_budget_bytes: u64,
-) types.ValidationError!types.RouteManifestSummary {
+pub fn validateAndSummarize(cfg: config.Config) types.ValidationError!types.RouteManifestSummary {
     if (cfg.pack_format != .rdna_gguf) {
         return error.RoutePackMismatch;
     }
     if (!isSupportedGeometry(cfg)) {
         return error.InvalidLayerGeometry;
     }
-    const slot_budget = estimateRdnaSlotBudget(cfg, context_window);
-    if (memory_budget_bytes != 0 and slot_budget.totalBytes() > memory_budget_bytes) {
-        return error.MemoryBudgetExceeded;
-    }
+    const counts = kv_cache.countLayers(cfg);
     return .{
         .active_route = .rdna_gguf,
         .pack_format = cfg.pack_format,
         .num_layers = cfg.num_hidden_layers,
-        .full_attn_layers = slot_budget.full_attn_layers,
-        .gdn_layers = slot_budget.gdn_layers,
+        .full_attn_layers = counts.full_attn_layers,
+        .gdn_layers = counts.gdn_layers,
         .uses_int8_activations = true, // 40-byte F32-scale Q8_1 activation blocks
         .uses_fwht256 = false,
         .uses_sigtab_bf16_gates = false,
         .uses_q4_row_invariant = false,
         .turbonax_groups = &RDNA_KERNEL_GROUPS,
         .qwen4_model_graphs = &QWEN4_MODEL_GRAPHS,
-        .slot_budget = slot_budget,
     };
 }
 
@@ -480,9 +455,9 @@ test "routes/rdna/plan (#108): sparse budget <= 2048 accepted, > 2048 refused be
         .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = MAX_QSA_SPARSE_BUDGET, .compress_ratio = 4 },
     };
     try std.testing.expect(isSupportedGeometry(cfg));
-    _ = try validateAndSummarize(cfg, 4096, 0);
+    _ = try validateAndSummarize(cfg);
 
     cfg.qsa.budget = MAX_QSA_SPARSE_BUDGET + 1;
     try std.testing.expect(!isSupportedGeometry(cfg));
-    try std.testing.expectError(error.InvalidLayerGeometry, validateAndSummarize(cfg, 4096, 0));
+    try std.testing.expectError(error.InvalidLayerGeometry, validateAndSummarize(cfg));
 }

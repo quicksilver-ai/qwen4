@@ -643,6 +643,7 @@ fn runCommits(kind: Experts) !void {
         .prefill_chunk = 1024,
         .max_concurrent = 2,
         .ctx = ctx,
+        .memory = try .init(16384, true),
         .weights_arena = w_arena,
         .state_arena = s_arena,
         .scratch_arena = scratch_arena,

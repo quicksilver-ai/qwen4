@@ -377,10 +377,6 @@ pub const RdnaDFlash2State = struct {
         self.weights_arena.deinit();
     }
 
-    pub fn totalArenaBytes(self: *const RdnaDFlash2State) u64 {
-        return @as(u64, self.weights_arena.capacity()) + @as(u64, self.scratch_arena.capacity());
-    }
-
     /// Loads HF `Qwen4-35B-A3B-Dflash2` (`config.json` + `model.safetensors`) onto GPU in lossless Q8_0.
     pub fn initFromDir(
         allocator: Allocator,
