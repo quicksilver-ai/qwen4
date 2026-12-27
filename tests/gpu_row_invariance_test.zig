@@ -92,6 +92,20 @@ test "row invariance: GDN step, decode_1disp alone against verify_1disp" {
     fillBf16(norm_w, r, 1.0, 0.2);
     fillBf16(q_scale, r, 1.0 / 128.0, 0);
     fillBf16(k_scale, r, 1.0 / @sqrt(128.0), 0);
+    // The gate inputs are sums over 2048 products. Large products that cancel make each sum depend on the order in which
+    // the kernel adds, so two kernels with another order cannot agree by chance.
+    {
+        const xs = x.hostSlice(u16).?;
+        const ws = w_ab.hostSlice(u16).?;
+        for (0..1016) |k| {
+            @memcpy(ws[(k + 1024) * 64 ..][0..64], ws[k * 64 ..][0..64]);
+            for (0..MAX_M) |i| {
+                const v = (r.float(f32) - 0.5) * 6000.0;
+                xs[i * 2048 + k] = qs.f32ToBf16(v);
+                xs[i * 2048 + k + 1024] = qs.f32ToBf16(-v);
+            }
+        }
+    }
 
     // Plain decode: 8 steps of one row, each on the state of the step before.
     var conv: [MAX_M + 1]qs.Tensor = undefined;
@@ -108,7 +122,7 @@ test "row invariance: GDN step, decode_1disp alone against verify_1disp" {
         const row = try rowsView(qkvz, i, 1, 12288);
         var s = try qwen4.routes.gpu_step.StepScope.begin(&ctx, null);
         errdefer s.abort();
-        _ = try turbonax_gdn.encodeRotAndAb(ctx.dev, &ctx.pipelines, &s.enc, .{
+        _ = try turbonax_gdn.encodeRotAndAbParity(ctx.dev, &ctx.pipelines, &s.enc, .{
             .x = try rowsView(x, i, 1, 2048),
             .w_ab = w_ab,
             .x_rot = x_rot,

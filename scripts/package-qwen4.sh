@@ -111,7 +111,9 @@ expected_id="@rpath/${lib_basename}"
 # linked packages, which the build installs into share/qwen4. qsrv reads recipes/ of an installed
 # package, and starts without any recipe if the folder is missing.
 [[ -f recipes/metal/default.yaml ]] || { echo "package-qwen4: no recipes in recipes/metal" >&2; exit 1; }
-repo_files=(LICENSE NOTICE THIRD-PARTY-MLX.txt "$manifest_path" recipes/*/*.yaml)
+shopt -s nullglob
+repo_files=(LICENSE NOTICE THIRD-PARTY-MLX.txt "$manifest_path" recipes/*/*.yaml recipes/*/*.yml)
+shopt -u nullglob
 linked_files=(LICENSE-MIT THIRD-PARTY-TURBONAX-NOTICE.txt)
 archive_files="$(printf '%s\n' "${repo_files[@]}" "${linked_files[@]}" "$lib_rel" | LC_ALL=C sort)"
 if [[ "$list_files" -eq 1 ]]; then
