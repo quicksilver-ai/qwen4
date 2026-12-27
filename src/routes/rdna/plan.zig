@@ -67,7 +67,7 @@ pub fn usesWave1Prefill(chip: TargetChip) bool {
 /// Fail-closed check that `cfg.rope_theta` matches the built-in `1e7` frequency of
 /// `k_qsa_qk_rope_kv16` before `gfx1151` Wave 1 QSA KV16 execution is selected.
 pub fn isWave1RopeThetaSupported(rope_theta: f32) bool {
-    return std.math.isFinite(rope_theta) and @abs(rope_theta - WAVE1_QK_ROPE_THETA) <= 1.0;
+    return rope_theta == WAVE1_QK_ROPE_THETA;
 }
 
 fn alignUp(v: u64, a: u64) u64 {
@@ -203,6 +203,7 @@ pub fn computeRdnaSlotLayoutForChip(chip: TargetChip, cfg: config.Config, contex
 pub fn computeRdnaSlotLayout(cfg: config.Config, context_window: u32) RdnaSlotLayout {
     return computeRdnaSlotLayoutForChip(.gfx1201, cfg, context_window);
 }
+
 pub const RDNA_KERNEL_GROUPS = [_][]const u8{
     "quickgroup_rdna_matmul",
     "quickgroup_rdna_attn",

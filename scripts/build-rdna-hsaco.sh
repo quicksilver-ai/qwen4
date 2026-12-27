@@ -95,7 +95,11 @@ for grp in "${ASM_GROUPS[@]}"; do
         [ -f "$sfile" ] || continue
         base="${grp}_$(basename "$sfile" .s)"
         obj="$TMP_DIR/${base}.o"
-        "$LLVM_MC" -triple=amdgcn-amd-amdhsa -mcpu="$CHIP" -mattr=+wavefrontsize32 -filetype=obj "$sfile" -o "$obj"
+        if [ "$CHIP" = "gfx1151" ]; then
+            "$LLVM_MC" -triple=amdgcn-amd-amdhsa -mcpu="$CHIP" -mattr=+wavefrontsize32 -filetype=obj "$sfile" -o "$obj"
+        else
+            "$LLVM_MC" -triple=amdgcn-amd-amdhsa -mcpu="$CHIP" -filetype=obj "$sfile" -o "$obj"
+        fi
         OBJS+=("$obj")
     done
 done
@@ -200,7 +204,7 @@ REQUIRED_SYMBOLS=(
 
 if [ "$CHIP" = "gfx1151" ]; then
     REQUIRED_SYMBOLS+=(
-        # Wave 1A ROCm/plasm 63fd4bb FP16-WMMA prefill (22 gfx1151 kernels)
+        # Wave 1A ROCm/plasm 63fd4bb FP16-WMMA prefill (21 gfx1151 kernels)
         pf_gemm_h16o_gdn_in_c2048 pf_gemm_h16o_gdn_in_q8_c2048
         pf_gemm_h16_qsa_in_c2048 pf_gemm_h16_qsa_in_q8_c2048
         pf_gemm_h16_out_c2048 pf_gemm_h16_out_q8_c2048
@@ -209,7 +213,7 @@ if [ "$CHIP" = "gfx1151" ]; then
         pf_gemm_ba_c2048 pf_gemm_hc_dn_c2048 pf_gemm_hc_upmix_c2048
         pf_gemm_bf16_router_c2048 pf_gemm_bf16_ple_c2048 pf_gemm_bf16_indexer_c2048
         pf_gemm_moe_hgu_iq4xs_c2048 pf_gemm_moe_hgu_q4k_c2048 pf_gemm_moe_hgu_q5k_c2048
-        pf_gemm_moe_hdn_q5k_y16_c2048 pf_gemm_moe_hdn_q6k_y16_c2048 pf_gemm_moe_combine_h
+        pf_gemm_moe_hdn_q5k_y16_c2048 pf_gemm_moe_hdn_q6k_y16_c2048
         # Wave 1B ROCm/plasm 63fd4bb auxiliary prefill & KV16 QSA (11 gfx1151 kernels)
         pf_gdn_scan_h pf_conv_c pf_hc_cn pf_hc_silu
         pf_misc_ple_gate pf_misc_ple_conv pf_misc_rowdot pf_misc_rowcopy

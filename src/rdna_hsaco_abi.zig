@@ -139,7 +139,7 @@ pub const REQUIRED_HSACO_KERNEL_ABI = [_]KernelAbiExpectation{
     .{ .name = "qs_fus__llm_greedy_argmax_f32", .expected_visible_kernarg_bytes = formABytes(3, kg_llm.ArgmaxParams) },
 };
 
-/// Wave 1A + 1B `ROCm/plasm` `63fd4bb` `gfx1151` HSACO kernarg byte sizes (33 kernels).
+/// Wave 1A + 1B `ROCm/plasm` `63fd4bb` `gfx1151` HSACO kernarg byte sizes (32 kernels).
 pub const WAVE1_GFX1151_HSACO_KERNEL_ABI = [_]KernelAbiExpectation{
     // Wave 1A: FP16-WMMA dense / HC / BF16 prefill (`rdna_matmul`, 16 kernels)
     .{ .name = "pf_gemm_h16o_gdn_in_c2048", .expected_visible_kernarg_bytes = 32 },
@@ -158,13 +158,12 @@ pub const WAVE1_GFX1151_HSACO_KERNEL_ABI = [_]KernelAbiExpectation{
     .{ .name = "pf_gemm_bf16_router_c2048", .expected_visible_kernarg_bytes = 32 },
     .{ .name = "pf_gemm_bf16_ple_c2048", .expected_visible_kernarg_bytes = 48 },
     .{ .name = "pf_gemm_bf16_indexer_c2048", .expected_visible_kernarg_bytes = 48 },
-    // Wave 1A: FP16-WMMA MoE prefill (`rdna_moe`, 6 kernels)
+    // Wave 1A: FP16-WMMA MoE prefill (`rdna_moe`, 5 kernels)
     .{ .name = "pf_gemm_moe_hgu_iq4xs_c2048", .expected_visible_kernarg_bytes = 56 },
     .{ .name = "pf_gemm_moe_hgu_q4k_c2048", .expected_visible_kernarg_bytes = 56 },
     .{ .name = "pf_gemm_moe_hgu_q5k_c2048", .expected_visible_kernarg_bytes = 56 },
     .{ .name = "pf_gemm_moe_hdn_q5k_y16_c2048", .expected_visible_kernarg_bytes = 48 },
     .{ .name = "pf_gemm_moe_hdn_q6k_y16_c2048", .expected_visible_kernarg_bytes = 48 },
-    .{ .name = "pf_gemm_moe_combine_h", .expected_visible_kernarg_bytes = 24 },
     // Wave 1B: auxiliary prefill & KV16 QSA (`rdna_recurrent` + `rdna_attn`, 11 kernels)
     .{ .name = "pf_gdn_scan_h", .expected_visible_kernarg_bytes = 96 },
     .{ .name = "pf_conv_c", .expected_visible_kernarg_bytes = 40 },

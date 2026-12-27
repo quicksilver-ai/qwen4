@@ -173,12 +173,6 @@ pub const RdnaArch = enum {
     pub fn usesWave1Prefill(self: RdnaArch) bool {
         return rdna_plan.usesWave1Prefill(self.toTargetChip());
     }
-
-    /// Per ROCm/plasm PR #104: gfx1151 uses split-KV (`k_qsa_attn` + `k_qsa_combine`) during prefill,
-    /// while gfx1201 uses single-pass `k_qsa_attn_pf`.
-    pub fn usesSinglePassQsaPrefill(self: RdnaArch) bool {
-        return self == .gfx1201;
-    }
 };
 
 fn alignUp(v: u64, a: u64) u64 {
@@ -433,10 +427,11 @@ pub fn computeRdnaMemoryPlanForArch(
     cur = alignUp(cur + padded_chunk * 16 * QSA_SPLIT_CHUNKS * head_dim * @sizeOf(f32), 4096);
     const qsa_part_ml_off = cur;
     cur = alignUp(cur + (rdna_contracts.qsaCombinePartMlReachBytes(padded_chunk) catch unreachable), 4096);
+    const qsa_ks_bytes: u64 = if (arch.usesWave1Prefill()) n_blocks * 4096 * @sizeOf(u16) else 0;
     const qsa_ks_off = cur;
-    cur = alignUp(cur + n_blocks * 4096 * @sizeOf(u16), 4096);
+    cur = alignUp(cur + qsa_ks_bytes, 4096);
     const qsa_vs_off = cur;
-    cur = alignUp(cur + n_blocks * 4096 * @sizeOf(u16), 4096);
+    cur = alignUp(cur + qsa_ks_bytes, 4096);
     const ple_emb_off = cur;
     cur = alignUp(cur + padded_chunk * hidden * @sizeOf(f32), 4096);
     const ple_val_off = cur;
@@ -655,8 +650,6 @@ pub const LayerKernelBinding = struct {
     pf_in_proj_grid: u32,
     pf_core: [:0]const u8,
     pf_core_id: rdna_contracts.KernelId,
-    pf_core_epilogue: ?[:0]const u8,
-    pf_core_epilogue_id: ?rdna_contracts.KernelId,
     pf_out_proj: [:0]const u8,
     pf_out_proj_id: rdna_contracts.KernelId,
     pf_out_proj_grid: u32,
@@ -777,10 +770,9 @@ pub fn resolveLayerKernels(
     const pf_core: [:0]const u8 = if (arch.usesWave1Prefill())
         (if (is_full) "pf_qsa_fattn_kv16" else "pf_gdn_scan_h")
     else if (is_full)
-        (if (arch.usesSinglePassQsaPrefill()) "k_qsa_attn_pf" else "k_qsa_attn")
+        "k_qsa_attn_pf"
     else
         "pf_gdn_scan";
-    const pf_core_ep: ?[:0]const u8 = if (!arch.usesWave1Prefill() and is_full and !arch.usesSinglePassQsaPrefill()) "k_qsa_combine" else null;
     const dec_core: [:0]const u8 = if (is_full)
         (if (arch.usesWave1Prefill()) "k_qsa_attn_kv16" else "k_qsa_attn")
     else
@@ -813,8 +805,6 @@ pub fn resolveLayerKernels(
         .pf_in_proj_grid = in_pair.pf_grid_wg,
         .pf_core = pf_core,
         .pf_core_id = try mustKernelId(pf_core),
-        .pf_core_epilogue = pf_core_ep,
-        .pf_core_epilogue_id = if (pf_core_ep) |ep| try mustKernelId(ep) else null,
         .pf_out_proj = out_pair.prefill,
         .pf_out_proj_id = try mustKernelId(out_pair.prefill),
         .pf_out_proj_grid = out_pair.pf_grid_wg,
@@ -1035,7 +1025,7 @@ pub const REQUIRED_HSACO_KERNELS = [_][:0]const u8{
     "qs_fus__llm_greedy_argmax_f32",
 };
 
-/// Wave 1A + 1B `ROCm/plasm` `63fd4bb` `gfx1151` HSACO kernels (33 kernels).
+/// Wave 1A + 1B `ROCm/plasm` `63fd4bb` `gfx1151` HSACO kernels (32 kernels).
 pub const WAVE1_GFX1151_HSACO_KERNELS = [_][:0]const u8{
     // Wave 1A: FP16-WMMA dense / HC / BF16 prefill (`rdna_matmul`, 16)
     "pf_gemm_h16o_gdn_in_c2048",
@@ -1054,13 +1044,12 @@ pub const WAVE1_GFX1151_HSACO_KERNELS = [_][:0]const u8{
     "pf_gemm_bf16_router_c2048",
     "pf_gemm_bf16_ple_c2048",
     "pf_gemm_bf16_indexer_c2048",
-    // Wave 1A: FP16-WMMA MoE prefill (`rdna_moe`, 6)
+    // Wave 1A: FP16-WMMA MoE prefill (`rdna_moe`, 5)
     "pf_gemm_moe_hgu_iq4xs_c2048",
     "pf_gemm_moe_hgu_q4k_c2048",
     "pf_gemm_moe_hgu_q5k_c2048",
     "pf_gemm_moe_hdn_q5k_y16_c2048",
     "pf_gemm_moe_hdn_q6k_y16_c2048",
-    "pf_gemm_moe_combine_h",
     // Wave 1B: auxiliary prefill & KV16 QSA (`rdna_recurrent` + `rdna_attn`, 11)
     "pf_gdn_scan_h",
     "pf_conv_c",
@@ -1602,7 +1591,9 @@ pub const RdnaExecutor = struct {
         return try route.resolveDraftModelPath(allocator, model_dir, draft_model_path);
     }
 
-    /// Single-owner exact byte planner for `cLoadBytes` and `RdnaExecutor.init` (#69 P0-3 / B1).
+    /// Single-owner load-time byte planner for `cLoadBytes` and `RdnaExecutor.init` (#69 P0-3 / B1).
+    /// Probes the active AMD chip when ROCr HSA is available (exact F16 KV on `gfx1151`, F32 KV on
+    /// `gfx1201`), and falls back to the conservative `gfx1201` F32-KV upper bound on hosts without a GPU.
     pub fn planLoadBytes(
         allocator: Allocator,
         model_dir: []const u8,
@@ -1618,8 +1609,16 @@ pub const RdnaExecutor = struct {
         defer idx.deinit();
         const df_path_opt = try resolveRdnaDFlash2Path(allocator, model_dir, draft_model_path);
         defer if (df_path_opt) |p| allocator.free(p);
-        // `load_bytes` does not open the device. An AMD device reports the page size of the host.
-        const sizing = try computeLoadSizing(std.heap.pageSize(), &idx, cfg, ple_ngram, context_window, prefill_chunk, max_concurrent, df_path_opt != null);
+        var probed_arch: RdnaArch = .gfx1201;
+        var page: u64 = std.heap.pageSize();
+        if (gpu_device.openRdnaContext(allocator)) |ctx_val| {
+            var ctx = ctx_val;
+            defer ctx.deinit();
+            var arch_buf: [64]u8 = @splat(0);
+            if (RdnaArch.fromArchName(ctx.dev.archName(&arch_buf))) |a| probed_arch = a;
+            if (ctx.dev.pageSize()) |ps| page = ps else |_| {}
+        } else |_| {}
+        const sizing = try computeLoadSizingForArch(page, probed_arch, &idx, cfg, ple_ngram, context_window, prefill_chunk, max_concurrent, df_path_opt != null);
         return sizing.memory.loadBytes();
     }
 
@@ -4315,33 +4314,9 @@ pub fn encodeChunkedForwardWith(
                 }
             }
 
-            // B4. QSA Attention (split-KV + combine on gfx1151, single-pass pf on gfx1201)
+            // B4. QSA Attention (single-pass `k_qsa_attn_pf` on `gfx1201`; `gfx1151` exits earlier via Wave 1)
             const scale: f32 = QSA_ATTN_SCALE;
-            if (lb.pf_core_epilogue_id) |ep_id| {
-                {
-                    var enc = try sink.begin();
-                    try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_q_off), 0);
-                    try enc.setBuf(.state, kv_off, 1);
-                    try enc.setBuf(.state, kv_off + one_kv_layer / 2, 2);
-                    try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_topk_off), 3);
-                    try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_part_o_off), 4);
-                    try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_part_ml_off), 5);
-                    try enc.setVal(u32, &pos_offset, 6);
-                    try enc.setVal(u32, &c, 7);
-                    try enc.setVal(f32, &scale, 8);
-                    try enc.launchId(lb.pf_core_id, c * 2 * QSA_SPLIT_CHUNKS, 256);
-                }
-                {
-                    var enc = try sink.begin();
-                    try enc.setBuf(.scratch, @intCast(mp.scratch_qkv_conv_off), 0);
-                    try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_gate_off), 1);
-                    try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_part_o_off), 2);
-                    try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_part_ml_off), 3);
-                    try enc.setVal(u32, &pos_offset, 4);
-                    try enc.setVal(u32, &c, 5);
-                    try enc.launchId(ep_id, c * 16, 32);
-                }
-            } else {
+            {
                 var enc = try sink.begin();
                 try enc.setBuf(.scratch, @intCast(mp.scratch_qkv_conv_off), 0);
                 try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_q_off), 1);
@@ -5926,8 +5901,8 @@ test "rdna_executor: memory plan, 75-kernel closure, and fail-closed E1-E11/N1/X
     };
 
     try std.testing.expectEqual(@as(usize, 78), REQUIRED_HSACO_KERNELS.len);
-    try std.testing.expectEqual(@as(usize, 33), WAVE1_GFX1151_HSACO_KERNELS.len);
-    try std.testing.expectEqual(@as(usize, 111), REQUIRED_HSACO_KERNELS_GFX1151.len);
+    try std.testing.expectEqual(@as(usize, 32), WAVE1_GFX1151_HSACO_KERNELS.len);
+    try std.testing.expectEqual(@as(usize, 110), REQUIRED_HSACO_KERNELS_GFX1151.len);
     const plan = computeRdnaMemoryPlan(cfg, 32768, 512, 2);
 
     // X1: concurrency cap matches MAX_DECODE_BATCH = 8 (refuses > 8 at open).
@@ -5989,7 +5964,7 @@ test "rdna_executor: memory plan, 75-kernel closure, and fail-closed E1-E11/N1/X
     try std.testing.expectError(error.RewindOutOfVerifyWindow, DispatchGeometry.validateRewindTarget(sl_ver, 9));
 }
 
-test "rdna_executor: X4 recording encoder proves legacy gfx1201 c512 prefill/verify and gfx1151 decode B=2/B=5" {
+test "rdna_executor: X4 recording encoder proves legacy gfx1201 c512 prefill/verify and decode B=2/B=5" {
     const a = std.testing.allocator;
     var fx = try buildSyntheticDispatchFixture(a, .gfx1201, 5);
     defer fx.deinit(a);
@@ -7253,21 +7228,28 @@ test "rdna_executor (Point 2): encodeSampTopkWith contract, pre-resolved weights
     try std.testing.expectEqual(@as(u32, 2), shexp_dn_after_moe_dn);
 }
 
-test "rdna_executor (Wave 1 gfx1151): FP16-WMMA prefill, QSA_KV_F16 decode/verify, F16 KV savings, and fail-closed guards" {
+test "rdna_executor (Wave 1 gfx1151): FP16-WMMA prefill, QSA_KV_F16 decode B=1/2/5 & verify, F16 KV savings, and fail-closed guards" {
     const a = std.testing.allocator;
-    var fx = try buildSyntheticDispatchFixture(a, .gfx1151, 2);
+    var fx = try buildSyntheticDispatchFixture(a, .gfx1151, 5);
     defer fx.deinit(a);
     const mp = fx.mp;
 
-    // 1. F16 KV cache on gfx1151 is half of gfx1201 F32 KV cache, padded to whole 4-token blocks.
+    // 1. F16 KV cache on gfx1151 is half of gfx1201 F32 KV cache, padded to whole 4-token blocks,
+    //    and gfx1201 reserves 0 bytes for Wave 1 `scratch_qsa_ks`/`scratch_qsa_vs` (B2).
     const layout11_4096 = rdna_plan.computeRdnaSlotLayoutForChip(.gfx1151, fx.cfg, 4096);
     const layout12_4096 = rdna_plan.computeRdnaSlotLayoutForChip(.gfx1201, fx.cfg, 4096);
     try std.testing.expectEqual(layout12_4096.one_kv_plane_bytes / 2, layout11_4096.one_kv_plane_bytes);
     const layout11_4097 = rdna_plan.computeRdnaSlotLayoutForChip(.gfx1151, fx.cfg, 4097);
     try std.testing.expectEqual(@as(u64, 4100 * 512 * 2), layout11_4097.one_kv_plane_bytes);
+    const mp12_16k = computeRdnaMemoryPlanForArch(.gfx1201, fx.cfg, 16384, 512, 1);
+    const mp11_16k = computeRdnaMemoryPlanForArch(.gfx1151, fx.cfg, 16384, 512, 1);
+    try std.testing.expectEqual(mp12_16k.scratch_qsa_ks_off, mp12_16k.scratch_qsa_vs_off);
+    try std.testing.expectEqual(mp12_16k.scratch_qsa_vs_off, mp12_16k.scratch_ple_emb_off);
+    try std.testing.expectEqual(@as(u64, 32 * 1024 * 1024), mp11_16k.scratch_qsa_vs_off - mp11_16k.scratch_qsa_ks_off);
+    try std.testing.expectEqual(@as(u64, 32 * 1024 * 1024), mp11_16k.scratch_ple_emb_off - mp11_16k.scratch_qsa_vs_off);
 
-    // 2. Full Wave 1 prefill (c=13, non-multiple-of-4 boundary) launches all expected Wave 1A + 1B kernels
-    //    and zero legacy c512 prefill kernels.
+    // 2. Full Wave 1 prefill (c=13, non-multiple-of-4 boundary) launches all expected Wave 1A + 1B kernels,
+    //    zero legacy c512 kernels, and exact barrier/overlap ordering (B6).
     {
         const dctx = fx.dctx();
         var sink: RecordingSink = .{ .allocator = a, .dctx = &dctx, .arenas = fx.arenas() };
@@ -7321,50 +7303,163 @@ test "rdna_executor (Wave 1 gfx1151): FP16-WMMA prefill, QSA_KV_F16 decode/verif
             try std.testing.expect(!std.mem.eql(u8, r.kernel, "k_qsa_attn_pf"));
         }
 
-        // Verify pf_qsa_fattn_kv16 mode 1 covers ceil4(2050 + 13) = 516 blocks and mode 0 launches ceil2(13)*2 = 14 WGs.
+        // Verify pf_qsa_fattn_kv16 mode 1/0 geometry AND strict barrier vs concurrent-overlap ordering (B6).
         var saw_m1_blocks: ?u32 = null;
         var saw_m0_grid: ?u32 = null;
         var rowcopy_n: usize = 0;
-        for (sink.records.items) |*r| {
-            if (std.mem.eql(u8, r.kernel, "pf_qsa_fattn_kv16")) {
-                if (r.readU32(60) == 1) saw_m1_blocks = r.grid_x;
-                if (r.readU32(60) == 0) saw_m0_grid = r.grid_x;
+        var gdn_scan_idx: ?usize = null;
+        var conv_c_idx: ?usize = null;
+        var fattn_m1_idx: ?usize = null;
+        var fattn_m0_idx: ?usize = null;
+        var shexp_gu_overlap: usize = 0;
+        var rowdot_overlap: usize = 0;
+        var shexp_dn_overlap: usize = 0;
+        var ba_overlap: usize = 0;
+        var indexer_overlap: usize = 0;
+        var gdn_out_overlap: usize = 0;
+        for (sink.records.items, 0..) |*r, idx| {
+            if (std.mem.eql(u8, r.kernel, "pf_gdn_scan_h")) {
+                try std.testing.expect(r.barrier_before);
+                gdn_scan_idx = idx;
             }
-            if (std.mem.eql(u8, r.kernel, "pf_misc_rowcopy")) rowcopy_n += 1;
+            if (std.mem.eql(u8, r.kernel, "pf_conv_c")) {
+                try std.testing.expect(r.barrier_before);
+                conv_c_idx = idx;
+            }
+            if (std.mem.eql(u8, r.kernel, "pf_hc_cn")) {
+                try std.testing.expect(r.barrier_before);
+            }
+            if (std.mem.eql(u8, r.kernel, "pf_qsa_fattn_kv16")) {
+                try std.testing.expect(r.barrier_before);
+                if (r.readU32(60) == 1) {
+                    saw_m1_blocks = r.grid_x;
+                    fattn_m1_idx = idx;
+                }
+                if (r.readU32(60) == 0) {
+                    saw_m0_grid = r.grid_x;
+                    fattn_m0_idx = idx;
+                }
+            }
+            if (std.mem.eql(u8, r.kernel, "pf_gemm_ba_c2048")) {
+                try std.testing.expect(!r.barrier_before);
+                ba_overlap += 1;
+            }
+            if (std.mem.eql(u8, r.kernel, "pf_gemm_bf16_indexer_c2048")) {
+                try std.testing.expect(!r.barrier_before);
+                indexer_overlap += 1;
+            }
+            if (std.mem.eql(u8, r.kernel, "pf_misc_rowcopy")) {
+                try std.testing.expectEqual(rowcopy_n == 0, r.barrier_before);
+                rowcopy_n += 1;
+            }
+            if (std.mem.eql(u8, r.kernel, "pf_gemm_h16_shexp_gu_c2048")) {
+                try std.testing.expect(!r.barrier_before);
+                shexp_gu_overlap += 1;
+            }
+            if (std.mem.eql(u8, r.kernel, "pf_misc_rowdot")) {
+                try std.testing.expect(!r.barrier_before);
+                rowdot_overlap += 1;
+            }
+            if (std.mem.eql(u8, r.kernel, "pf_gemm_h16a_shexp_dn_c2048")) {
+                try std.testing.expect(!r.barrier_before);
+                shexp_dn_overlap += 1;
+            }
+            if (std.mem.eql(u8, r.kernel, "pf_gemm_h16_out_c2048") and idx > 0 and std.mem.eql(u8, sink.records.items[idx - 1].kernel, "pf_conv_c")) {
+                try std.testing.expect(!r.barrier_before);
+                gdn_out_overlap += 1;
+            }
         }
         try std.testing.expectEqual(@as(?u32, (2050 + 13 + 3) / 4), saw_m1_blocks);
         try std.testing.expectEqual(@as(?u32, ((13 + 1) / 2) * 2), saw_m0_grid);
         try std.testing.expectEqual(@as(usize, 2), rowcopy_n);
+        try std.testing.expect(gdn_scan_idx.? < conv_c_idx.?);
+        try std.testing.expect(fattn_m1_idx.? < fattn_m0_idx.?);
+        try std.testing.expectEqual(@as(usize, 1), ba_overlap);
+        try std.testing.expectEqual(@as(usize, 1), indexer_overlap);
+        try std.testing.expectEqual(@as(usize, 1), gdn_out_overlap);
+        try std.testing.expectEqual(@as(usize, 2), shexp_gu_overlap);
+        try std.testing.expectEqual(@as(usize, 2), rowdot_overlap);
+        try std.testing.expectEqual(@as(usize, 2), shexp_dn_overlap);
     }
 
-    // 3. Decode & verify on gfx1151 dispatch k_qsa_qk_rope_kv16 + k_qsa_attn_kv16 (nrows=1) + k_qsa_combine
-    //    and zero F32-KV QSA kernels.
+    // 3. Decode B=1, B=2, B=5 on gfx1151 dispatch k_qsa_qk_rope_kv16 + k_qsa_attn_kv16 (nrows=1)
+    //    + k_qsa_combine with distinct per-slot KV offsets and zero F32-KV QSA kernels (B5).
+    {
+        for (fx.slots, 0..) |*s, si| s.pos = 2060 + @as(u32, @intCast(si));
+        const dctx = fx.dctx();
+        for ([_][]const u32{ &.{0}, &.{ 0, 1 }, &.{ 0, 1, 2, 3, 4 } }) |sids| {
+            var sink: RecordingSink = .{ .allocator = a, .dctx = &dctx, .arenas = fx.arenas() };
+            defer sink.deinit();
+            try encodeDecodeStepWith(&dctx, &sink, sids);
+
+            var rope_kv_offs: [5]usize = @splat(0);
+            var attn_kv_offs: [5]usize = @splat(0);
+            var rope_n: usize = 0;
+            var attn_n: usize = 0;
+            var combine_n: usize = 0;
+            for (sink.records.items) |*r| {
+                if (std.mem.eql(u8, r.kernel, "k_qsa_qk_rope_kv16")) {
+                    try std.testing.expectEqual(@as(u32, 18), r.grid_x);
+                    try std.testing.expectEqual(@as(u32, 32), r.wg_x);
+                    rope_kv_offs[rope_n] = r.buf_slots[5].?.off;
+                    rope_n += 1;
+                }
+                if (std.mem.eql(u8, r.kernel, "k_qsa_attn_kv16")) {
+                    try std.testing.expectEqual(@as(u32, 2 * QSA_SPLIT_CHUNKS), r.grid_x);
+                    try std.testing.expectEqual(@as(u32, 256), r.wg_x);
+                    attn_kv_offs[attn_n] = r.buf_slots[1].?.off;
+                    attn_n += 1;
+                }
+                if (std.mem.eql(u8, r.kernel, "k_qsa_combine")) combine_n += 1;
+                try std.testing.expect(!std.mem.eql(u8, r.kernel, "qs_fusion_qsa_qk_rope_f32"));
+                try std.testing.expect(!std.mem.eql(u8, r.kernel, "k_qsa_attn"));
+            }
+            try std.testing.expectEqual(sids.len, rope_n);
+            try std.testing.expectEqual(sids.len, attn_n);
+            try std.testing.expectEqual(sids.len, combine_n);
+            for (sids, 0..) |sid, si| {
+                const want_kv: usize = @intCast(fx.slots[sid].kv_base_offset);
+                try std.testing.expectEqual(want_kv, rope_kv_offs[si]);
+                try std.testing.expectEqual(want_kv, attn_kv_offs[si]);
+                for (0..si) |pj| {
+                    try std.testing.expect(rope_kv_offs[si] != rope_kv_offs[pj]);
+                }
+            }
+        }
+    }
+
+    // 3b. Speculative verify chain past 2,048 tokens on gfx1151 (`pos=2060`, `b=4`) dispatches
+    //     F16-KV QSA (`k_qsa_qk_rope_kv16` -> `k_qsa_score` -> `k_qsa_topk` -> `k_qsa_attn_kv16`
+    //     -> `k_qsa_combine`) + `k_delta128_b8_fast` with zero F32-KV kernels (B5).
     {
         fx.slots[0].pos = 2060;
         const dctx = fx.dctx();
         var sink: RecordingSink = .{ .allocator = a, .dctx = &dctx, .arenas = fx.arenas() };
         defer sink.deinit();
-        try encodeDecodeStepWith(&dctx, &sink, &.{0});
+        try encodeVerifyChainWith(&dctx, &sink, 0, 4, false);
 
-        var saw_rope_kv16 = false;
-        var saw_attn_kv16 = false;
-        var saw_combine = false;
+        var rope_n: usize = 0;
+        var score_n: usize = 0;
+        var topk_n: usize = 0;
+        var attn_n: usize = 0;
+        var combine_n: usize = 0;
+        var delta_n: usize = 0;
         for (sink.records.items) |*r| {
-            if (std.mem.eql(u8, r.kernel, "k_qsa_qk_rope_kv16")) {
-                saw_rope_kv16 = true;
-                try std.testing.expectEqual(@as(u32, 18), r.grid_x);
-                try std.testing.expectEqual(@as(u32, 32), r.wg_x);
-            }
-            if (std.mem.eql(u8, r.kernel, "k_qsa_attn_kv16")) {
-                saw_attn_kv16 = true;
-                try std.testing.expectEqual(@as(u32, 2 * QSA_SPLIT_CHUNKS), r.grid_x);
-                try std.testing.expectEqual(@as(u32, 256), r.wg_x);
-            }
-            if (std.mem.eql(u8, r.kernel, "k_qsa_combine")) saw_combine = true;
+            if (std.mem.eql(u8, r.kernel, "k_qsa_qk_rope_kv16")) rope_n += 1;
+            if (std.mem.eql(u8, r.kernel, "k_qsa_score")) score_n += 1;
+            if (std.mem.eql(u8, r.kernel, "k_qsa_topk")) topk_n += 1;
+            if (std.mem.eql(u8, r.kernel, "k_qsa_attn_kv16")) attn_n += 1;
+            if (std.mem.eql(u8, r.kernel, "k_qsa_combine")) combine_n += 1;
+            if (std.mem.eql(u8, r.kernel, "k_delta128_b8_fast")) delta_n += 1;
             try std.testing.expect(!std.mem.eql(u8, r.kernel, "qs_fusion_qsa_qk_rope_f32"));
             try std.testing.expect(!std.mem.eql(u8, r.kernel, "k_qsa_attn"));
         }
-        try std.testing.expect(saw_rope_kv16 and saw_attn_kv16 and saw_combine);
+        try std.testing.expectEqual(@as(usize, 4), rope_n);
+        try std.testing.expectEqual(@as(usize, 4), score_n);
+        try std.testing.expectEqual(@as(usize, 4), topk_n);
+        try std.testing.expectEqual(@as(usize, 4), attn_n);
+        try std.testing.expectEqual(@as(usize, 4), combine_n);
+        try std.testing.expectEqual(@as(usize, 1), delta_n);
     }
 
     // 4. gfx1201 launches ZERO Wave 1 kernels in prefill or decode.
@@ -7385,19 +7480,39 @@ test "rdna_executor (Wave 1 gfx1151): FP16-WMMA prefill, QSA_KV_F16 decode/verif
 
     // 5. Fail-closed guards on gfx1151:
     //    - is_verify=true via encodeChunkedForwardWith refused (verify must go through encodeVerifyChainWith)
-    //    - non-1e7 rope_theta refused in both prefill and decode
+    //    - non-1e7 rope_theta (including +-1 off 1e7, B8) refused in both prefill and decode
+    //    - pf_conv_c mode 0 refused by op_contract (B3)
     //    - k_qsa_attn_kv16 nrows=65 refused by op_contract
     //    - pf_qsa_fattn_kv16 mode 1 with unpadded KV plane (3 tokens instead of 4-token block) refused by op_contract
     {
+        try std.testing.expect(!rdna_plan.isWave1RopeThetaSupported(9_999_999.0));
+        try std.testing.expect(!rdna_plan.isWave1RopeThetaSupported(10_000_001.0));
+        try std.testing.expect(rdna_plan.isWave1RopeThetaSupported(10_000_000.0));
+
         const dctx = fx.dctx();
         var sink: RecordingSink = .{ .allocator = a, .dctx = &dctx, .arenas = fx.arenas() };
         defer sink.deinit();
         try std.testing.expectError(error.InvalidRoute, encodeChunkedForwardWith(&dctx, &sink, 0, 4, 0, true, true));
 
         var bad_dctx = dctx;
-        bad_dctx.cfg.rope_theta = 1_000_000.0;
+        bad_dctx.cfg.rope_theta = 10_000_001.0;
         try std.testing.expectError(error.InvalidLayerGeometry, encodeChunkedForwardWith(&bad_dctx, &sink, 0, 4, 0, false, false));
         try std.testing.expectError(error.InvalidLayerGeometry, encodeDecodeStepWith(&bad_dctx, &sink, &.{0}));
+    }
+    {
+        var slots: [rdna_contracts.MAX_SLOTS]rdna_contracts.BoundSlot = @splat(.{});
+        const n4: u32 = 4;
+        const mode0: u32 = 0;
+        slots[0] = rdna_contracts.BoundSlot.buffer(.scratch, mp.scratch_qkv_conv_off, 4 * 8192 * 4);
+        slots[1] = rdna_contracts.BoundSlot.buffer(.scratch, mp.scratch_qkv_off, 4 * 12288 * 4);
+        slots[2] = rdna_contracts.BoundSlot.buffer(.state, fx.slots[0].conv_state_base_offset, 3 * 8192 * 4);
+        slots[3] = rdna_contracts.BoundSlot.buffer(.weights, 0, 8192 * 4 * 4);
+        slots[4] = rdna_contracts.BoundSlot.value(u32, &n4);
+        slots[5] = rdna_contracts.BoundSlot.value(u32, &mode0);
+        try std.testing.expectError(
+            error.InvalidShape,
+            rdna_contracts.validateDispatchById(.pf_conv_c, fx.arenas(), &slots, 4 * 8, 256),
+        );
     }
     {
         var slots: [rdna_contracts.MAX_SLOTS]rdna_contracts.BoundSlot = @splat(.{});
