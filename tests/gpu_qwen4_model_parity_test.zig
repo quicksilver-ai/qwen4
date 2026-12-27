@@ -1225,7 +1225,7 @@ fn writeVerifyReadyNLayerMtpPack(
         "{{\"model_type\":\"qwen4_moe\",\"vocab_size\":{d},\"hidden_size\":2048,\"num_hidden_layers\":{d}," ++
             "\"num_attention_heads\":16,\"num_key_value_heads\":2,\"head_dim\":256,\"max_position_embeddings\":4096," ++
             "\"full_attention_interval\":{d},\"hc_count\":4,\"hc_lowrank\":256,{s}," ++
-            "\"num_experts\":8,\"num_experts_per_tok\":2,\"moe_intermediate_size\":512,\"shared_expert_intermediate_size\":512," ++
+            "\"num_experts\":8,\"num_experts_per_tok\":8,\"moe_intermediate_size\":512,\"shared_expert_intermediate_size\":512," ++
             "\"indexer_n_heads\":4,\"indexer_head_dim\":128,\"indexer_budget\":2048,\"indexer_compress_ratio\":4," ++
             "\"hint4l_quant\":{{\"expert_format\":\"hint8\",\"trunk_format\":\"hint8\",\"block_size\":256,\"hadamard\":256}}}}",
         .{ vocab, num_layers, full_interval, ple_json },
