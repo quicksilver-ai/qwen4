@@ -4087,19 +4087,10 @@ pub const MetalExecutor = struct {
             var ms_sum: f32 = 0;
             var ms_ok: u32 = 0;
             var cur_tok: u32 = 10;
-            var prev_n_draft: u32 = 0;
+            var prev_verified = false;
             for (0..4) |rep| {
                 const t0 = gpu_step.monotonicNowNs();
-                if (prev_n_draft == k) {
-                    const tree = spec_tree.SpecTree.fromLinearChain(cur_tok, d_buf[0..k]) catch {
-                        self.resetSlotState(slot);
-                        return null;
-                    };
-                    _ = self.verifySpeculativeTree(slot, &tree, a_buf[0 .. k + 1], ple_ngram, &tel) catch {
-                        self.resetSlotState(slot);
-                        return null;
-                    };
-                } else {
+                if (!prev_verified) {
                     const rr = self.runGreedySpeculativeRound(slot, cur_tok, @intCast(k), d_buf[0..k], a_buf[0 .. k + 1], ple_ngram, &tel) catch {
                         self.resetSlotState(slot);
                         return null;
@@ -4111,10 +4102,22 @@ pub const MetalExecutor = struct {
                 }
                 const ctoks = [_]u32{cur_tok};
                 const next_tok_c = a_buf[0];
-                prev_n_draft = self.commitAndDraftNextMtp(slot, 0, &ctoks, null, next_tok_c, @intCast(k), d_buf[0..k], ple_ngram, &tel) catch {
+                const fv = self.commitAndDraftVerifyNextMtp(
+                    slot,
+                    0,
+                    &ctoks,
+                    null,
+                    next_tok_c,
+                    @intCast(k),
+                    d_buf[0..k],
+                    a_buf[0 .. k + 1],
+                    ple_ngram,
+                    &tel,
+                ) catch {
                     self.resetSlotState(slot);
                     return null;
                 };
+                prev_verified = (fv.n_draft == k);
                 const ms: f32 = @floatCast(gpu_step.elapsedMs(t0, gpu_step.monotonicNowNs()));
                 if (rep > 0 and std.math.isFinite(ms) and ms > 0) {
                     ms_sum += ms;
@@ -5233,6 +5236,100 @@ pub const MetalExecutor = struct {
         )).mtp_draft_count;
     }
 
+    /// Single-owner N+1 draft width cap for `commitAndDraftVerifyNextMtp`, shared by pre-GPU
+    /// validation and `.mtp_chain_verify` staging so both enforce identical bounds.
+    fn resolveNextMtpVerifyCap(
+        self: *const MetalExecutor,
+        next_kv_pos: u32,
+        next_max_draft: u32,
+        out_next_draft_len: usize,
+        out_next_verify_argmax_len: usize,
+    ) u32 {
+        const avail_next_draft: u32 = self.context_window -| (next_kv_pos + 1);
+        const max_at_pos: u32 = self.maxDraftAt(next_kv_pos);
+        const out_cap: u32 = @intCast(@min(
+            @as(usize, spec_decode.MAX_DRAFT_TOKENS),
+            @min(out_next_draft_len, out_next_verify_argmax_len -| 1),
+        ));
+        return @min(next_max_draft, @min(avail_next_draft, @min(max_at_pos, out_cap)));
+    }
+
+    /// Pre-GPU validation for `commitAndDraftVerifyNextMtp` (zero GPU or slot state mutation).
+    /// Shared with `vtable.commitAndDraftVerifyNextMtp` so clean refusals happen BEFORE `beginStep`.
+    pub fn validateCommitAndDraftVerifyNextMtp(
+        self: *const MetalExecutor,
+        slot: u32,
+        accepted: u32,
+        verified_tokens: []const u32,
+        accepted_path_opt: ?[]const u32,
+        next_max_draft: u32,
+        out_next_draft_len: usize,
+        out_next_verify_argmax_len: usize,
+    ) ExecutorError!void {
+        try self.validateCommitSpeculative(slot, accepted, verified_tokens, accepted_path_opt);
+        if (next_max_draft == 0) return;
+        if (self.cfg.has_ple and self.weights.ple_table == null and self.ple_disk != null) {
+            return error.VerifyUnsupported;
+        }
+        const sl = &self.slot_states[slot];
+        if (sl.mtp == null or self.weights.mtp == null) return;
+        const vc = &sl.verify_capture.?;
+        if (!vc.has_verify_h_stream) return;
+        const next_kv_pos: u32 = vc.active_kv_pos + accepted + 1;
+        // Compute wanted draft width from `out_next_draft_len` so an undersized
+        // `out_next_verify_argmax` (`< 1 + wanted_cap`) fails closed with `error.BatchTooLarge`.
+        const wanted_cap = self.resolveNextMtpVerifyCap(next_kv_pos, next_max_draft, out_next_draft_len, std.math.maxInt(usize));
+        if (wanted_cap == 0) return;
+        if (out_next_verify_argmax_len < 1 + wanted_cap) return error.BatchTooLarge;
+    }
+
+    /// Single-sync fused 4-subsystem atomic commit of Round `N` PLUS Round `N+1` MTP draft chain
+    /// PLUS read-only Round `N+1` target linear verify + GPU argmax+finite inside ONE `StepScope`
+    /// (`qwen4#207` item 2: eliminates the steady-state 2nd host-GPU sync per MTP round, 0 new kernels,
+    /// 0 extra GPU memory, 0-ULP bit-identical to unfused commit + draft + verify).
+    pub fn commitAndDraftVerifyNextMtp(
+        self: *MetalExecutor,
+        slot: u32,
+        accepted: u32,
+        verified_tokens: []const u32,
+        accepted_path_opt: ?[]const u32,
+        next_root_token: u32,
+        next_max_draft: u32,
+        out_next_draft: []u32,
+        out_next_verify_argmax: []u32,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        telemetry: *telemetry_mod.CallTelemetry,
+    ) ExecutorError!GreedySpecRoundResult {
+        try self.validateCommitAndDraftVerifyNextMtp(
+            slot,
+            accepted,
+            verified_tokens,
+            accepted_path_opt,
+            next_max_draft,
+            out_next_draft.len,
+            out_next_verify_argmax.len,
+        );
+        const k_commit: u32 = accepted + 1;
+        var default_path: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
+        for (0..k_commit) |pi| default_path[pi] = @intCast(pi);
+        const path: []const u32 = accepted_path_opt orelse default_path[0..k_commit];
+
+        return (try self.executeCommitFastPath(
+            slot,
+            accepted,
+            verified_tokens,
+            path,
+            .{ .mtp_chain_verify = .{
+                .root_token = next_root_token,
+                .max_draft = next_max_draft,
+                .out_draft_tokens = out_next_draft,
+                .out_verify_argmax = out_next_verify_argmax,
+            } },
+            ple_ngram,
+            telemetry,
+        )).mtp_verify;
+    }
+
     const FusedNextDraftRequest = union(enum) {
         dflash2_tree: struct {
             root_token: u32,
@@ -5244,12 +5341,19 @@ pub const MetalExecutor = struct {
             max_draft: u32,
             out_draft_tokens: []u32,
         },
+        mtp_chain_verify: struct {
+            root_token: u32,
+            max_draft: u32,
+            out_draft_tokens: []u32,
+            out_verify_argmax: []u32,
+        },
     };
 
     const FusedCommitResult = union(enum) {
         none,
         dflash2_tree: spec_tree.SpecTree,
         mtp_draft_count: u32,
+        mtp_verify: GreedySpecRoundResult,
     };
 
     const StagedNextDraft = struct {
@@ -5272,6 +5376,20 @@ pub const MetalExecutor = struct {
         expected_head_seq_offset: u32,
         host: drafter_mtp.MtpDraftChainHost,
         out_draft_tokens: []u32,
+    };
+
+    const StagedNextMtpVerify = struct {
+        n_draft: u32,
+        root_token: u32,
+        expected_head_pos_base: i32,
+        expected_head_seq_offset: u32,
+        host: drafter_mtp.MtpDraftChainHost,
+        verify_argmax_gpu: qs.Tensor,
+        verify_nonfinite_flag: qs.Tensor,
+        stage_prefix_bytes: u64,
+        prep: forward_dataflow.PreparedForwardStep,
+        out_draft_tokens: []u32,
+        out_verify_argmax: []u32,
     };
 
     const CommitProfileMode = enum { off, summary, phases };
@@ -5417,8 +5535,47 @@ pub const MetalExecutor = struct {
             break :blk_dfp p;
         } else null;
 
+        // Pre-compute post-commit QSA block/tail cursors and PLE conv commit flag on CPU so
+        // fused `.mtp_chain_verify` can prepare Round `N+1` verify against exact post-commit cursors
+        // BEFORE opening the Metal CommandBuffer (zero GPU/CPU races).
+        var pending_nb: [128]u32 = @splat(0);
+        var pending_tl: [128]u32 = @splat(0);
+        var full_layers: [128]*const model_weights.FullAttnTensorBlock = undefined;
+        var qsa_nnew_list: [128]u32 = @splat(0);
+        var qsa_rem_list: [128]u32 = @splat(0);
+        var qsa_tlen_list: [128]u32 = @splat(0);
+        const ratio: u32 = @max(self.cfg.qsa.compress_ratio, 1);
+        const qsa_hd: u32 = @max(self.cfg.qsa.head_dim, 128);
+        const qsa_rope_dim: u32 = @min(self.cfg.rotaryDims(), qsa_hd);
+        var n_full: usize = 0;
+        var any_qsa_concat = false;
+        var any_qsa_new = false;
+        var any_qsa_rem = false;
+        for (self.weights.layers) |*lw| {
+            if (lw.attn != .full) continue;
+            full_layers[n_full] = &lw.attn.full;
+            const t_len = sl.qsa_k_tail_lens[n_full];
+            const cat_len = t_len + k_commit;
+            const n_new = cat_len / ratio;
+            const rem = cat_len % ratio;
+            const pool_cap: u32 = @intCast(sl.qsa_k_pools[n_full].shape[0]);
+            const n_new_clamped: u32 = if (sl.qsa_nb_cached[n_full] < pool_cap) @min(n_new, pool_cap - sl.qsa_nb_cached[n_full]) else 0;
+            qsa_tlen_list[n_full] = t_len;
+            qsa_nnew_list[n_full] = n_new_clamped;
+            qsa_rem_list[n_full] = rem;
+            pending_nb[n_full] = sl.qsa_nb_cached[n_full] + n_new_clamped;
+            pending_tl[n_full] = rem;
+            if (t_len > 0) any_qsa_concat = true;
+            if (n_new_clamped > 0) any_qsa_new = true;
+            if (rem > 0) any_qsa_rem = true;
+            n_full += 1;
+        }
+        const ple_conv_will_commit = (sl.ple_conv_state != null and vc.ple_conv_cat != null);
+
         var staged_next_opt: ?StagedNextDraft = null;
         var staged_next_mtp_opt: ?StagedNextMtpDraft = null;
+        var staged_next_mtp_verify_opt: ?StagedNextMtpVerify = null;
+        var preview_sl: forward_dataflow.SlotDataflowState = undefined;
         if (next_draft_opt) |nd| switch (nd) {
             .dflash2_tree => |dt| {
                 const dw = &self.dflash2.?;
@@ -5513,15 +5670,113 @@ pub const MetalExecutor = struct {
                     }
                 }
             },
+            .mtp_chain_verify => |mv| {
+                if (sl.mtp) |*ms| {
+                    const cached_ple = self.cfg.has_ple and self.weights.ple_table == null and self.ple_disk != null;
+                    if (!cached_ple and self.weights.mtp != null and vc.has_verify_h_stream) {
+                        const next_kv_pos: u32 = base_pos + k_commit;
+                        const cap: u32 = self.resolveNextMtpVerifyCap(
+                            next_kv_pos,
+                            mv.max_draft,
+                            mv.out_draft_tokens.len,
+                            mv.out_verify_argmax.len,
+                        );
+                        const next_verify_ok = if (cap > 0)
+                            (if (self.checkVerifyAt(next_kv_pos, 1 + cap)) |_| true else |_| false)
+                        else
+                            false;
+                        if (next_verify_ok) {
+                            const m_verify: u32 = 1 + cap;
+                            var preview_ms = ms.*;
+                            const pred_pos_base: i32 = if (ms.head_seq_offset == 0 and ms.head_pos_base < 0)
+                                @intCast(base_pos)
+                            else
+                                ms.head_pos_base;
+                            const pred_seq_offset: u32 = ms.head_seq_offset + k_commit;
+                            preview_ms.head_pos_base = pred_pos_base;
+                            preview_ms.head_seq_offset = pred_seq_offset;
+
+                            const dh = try drafter_mtp.stageMtpDraftChainHost(
+                                scratch,
+                                self.cfg,
+                                &preview_ms,
+                                mv.root_token,
+                                cap,
+                                m_verify,
+                            );
+                            const verify_argmax_gpu = try scratch.allocTensor(&.{@intCast(m_verify)}, .int32);
+                            const verify_nonfinite_flag = try scratch.allocTensor(&.{1}, .uint32);
+                            verify_nonfinite_flag.hostSlice(u32).?[0] = 0;
+
+                            preview_sl = sl.*;
+                            preview_sl.kv_pos = next_kv_pos;
+                            var all_alt_p: [forward_dataflow.SlotDataflowState.MAX_GDN_LAYERS]bool = @splat(true);
+                            preview_sl.applyGdnPingPongFlip(all_alt_p[0..@min(sl.gdn_states.len, all_alt_p.len)]);
+                            preview_sl.qsa_nb_cached = pending_nb[0..n_full];
+                            preview_sl.qsa_k_tail_lens = pending_tl[0..n_full];
+                            if (ple_conv_will_commit) preview_sl.ple_conv_valid = true;
+
+                            var ple_prev_hist_opt: ?qs.Tensor = null;
+                            if (ple_ngram) |nh| {
+                                preview_sl.ple_prev_toks = advancePlePrevToks(sl.ple_prev_toks, sl.ple_prev_valid, nh, verified_tokens);
+                                preview_sl.ple_prev_valid = true;
+                                if (self.cfg.has_ple and self.weights.ple_table != null and nh.n_heads > 0 and nh.ngram_size >= 2 and nh.ngram_size <= ple_hash.MAX_NGRAM_SIZE) {
+                                    const ctx_len: usize = @intCast(nh.ngram_size - 1);
+                                    const ph = try scratch.allocTensor(&.{ 1, @intCast(ctx_len) }, .uint32);
+                                    const ph_s = ph.hostSlice(u32).?;
+                                    for (0..ctx_len) |k| ph_s[k] = preview_sl.ple_prev_toks[k];
+                                    ple_prev_hist_opt = ph;
+                                }
+                            }
+
+                            const stage_prefix_bytes: u64 = @intCast(scratch.offset);
+                            const dev_in: forward_dataflow.DeviceVerifyInput = .{
+                                .ids_i32 = dh.draft_ids_gpu,
+                                .ple_prev_hist = ple_prev_hist_opt,
+                            };
+                            const prep = try forward_dataflow.prepareForwardStep(
+                                dev,
+                                scratch,
+                                &self.weights,
+                                self.cfg,
+                                self.active_route,
+                                .tree_verify,
+                                null,
+                                dev_in,
+                                &preview_sl,
+                                true,
+                                null,
+                                ple_ngram,
+                            );
+                            staged_next_mtp_verify_opt = .{
+                                .n_draft = cap,
+                                .root_token = mv.root_token,
+                                .expected_head_pos_base = pred_pos_base,
+                                .expected_head_seq_offset = pred_seq_offset,
+                                .host = dh,
+                                .verify_argmax_gpu = verify_argmax_gpu,
+                                .verify_nonfinite_flag = verify_nonfinite_flag,
+                                .stage_prefix_bytes = stage_prefix_bytes,
+                                .prep = prep,
+                                .out_draft_tokens = mv.out_draft_tokens,
+                                .out_verify_argmax = mv.out_verify_argmax,
+                            };
+                        }
+                    }
+                }
+            },
         };
 
-        // All transient GPU allocations begin strictly AFTER all host-staged inputs & outputs.
+        // All transient GPU allocations begin strictly AFTER all host-staged inputs & outputs
+        // (and after Round `N+1` verify's `PHASE_PERSISTENT` region when `.mtp_chain_verify` is active).
         const t_stage_end_ns = gpu_step.monotonicNowNs();
         const cpu_stage_ms = gpu_step.elapsedMs(t_start_ns, t_stage_end_ns);
-        var sc_cur = drafter_mtp.ScratchCursor.fromArena(scratch);
+        const transient_base: usize = if (staged_next_mtp_verify_opt) |smv| smv.prep.sc.persistent_end else scratch.offset;
+        var sc_cur = drafter_mtp.ScratchCursor.fromArenaAt(scratch, transient_base);
         const post_stage_off = sc_cur.offset;
 
         var step = try gpu_step.StepScope.begin(&self.ctx, scratch);
+        step.track_inflight = if (staged_next_mtp_verify_opt) |smv| self.willLogStepTiming(1 + smv.n_draft) else false;
         errdefer step.abort();
         var enc = &step.enc;
 
@@ -5626,29 +5881,16 @@ pub const MetalExecutor = struct {
         }
 
         // 2. Full-Attention KV + kraw gather (10 layers, 1 dispatch/layer in Wave 1):
-        var pending_nb: [128]u32 = @splat(0);
-        var pending_tl: [128]u32 = @splat(0);
-        var full_layers: [128]*const model_weights.FullAttnTensorBlock = undefined;
         var kraw_list: [128]qs.Tensor = undefined;
         var qsa_cat_list: [128]qs.Tensor = undefined;
-        var qsa_nnew_list: [128]u32 = @splat(0);
-        var qsa_rem_list: [128]u32 = @splat(0);
-        var qsa_tlen_list: [128]u32 = @splat(0);
         const hkv: i32 = @intCast(self.cfg.num_key_value_heads);
         const hd: i32 = @intCast(self.cfg.head_dim);
         const active_i: i32 = @intCast(vc.active_len);
         const k_i: i32 = @intCast(k_commit);
-        const ratio: u32 = @max(self.cfg.qsa.compress_ratio, 1);
-        const qsa_hd: u32 = @max(self.cfg.qsa.head_dim, 128);
-        const qsa_rope_dim: u32 = @min(self.cfg.rotaryDims(), qsa_hd);
         var fi: usize = 0;
         var wave1_wrote_kraw = false;
-        var any_qsa_concat = false;
-        var any_qsa_new = false;
-        var any_qsa_rem = false;
         for (self.weights.layers) |*lw| {
             if (lw.attn != .full) continue;
-            full_layers[fi] = &lw.attn.full;
             var ck = try qs.Tensor.initContiguous(vc.attn_cand_k[fi].mtlBuf(), vc.attn_cand_k[fi].byteOffset(), vc.attn_cand_k[fi].hostPtr(), &.{ 1, hkv, active_i, hd }, .bfloat16);
             ck.owner = vc.attn_cand_k[fi].owner;
             var cv = try qs.Tensor.initContiguous(vc.attn_cand_v[fi].mtlBuf(), vc.attn_cand_v[fi].byteOffset(), vc.attn_cand_v[fi].hostPtr(), &.{ 1, hkv, active_i, hd }, .bfloat16);
@@ -5689,24 +5931,8 @@ pub const MetalExecutor = struct {
                 kraw_v.owner = vc.attn_cand_kraw[fi].owner;
                 kraw_list[fi] = kraw_v;
             }
-
-            const t_len = sl.qsa_k_tail_lens[fi];
-            const cat_len = t_len + k_commit;
-            const n_new = cat_len / ratio;
-            const rem = cat_len % ratio;
-            const pool_cap: u32 = @intCast(sl.qsa_k_pools[fi].shape[0]);
-            const n_new_clamped: u32 = if (sl.qsa_nb_cached[fi] < pool_cap) @min(n_new, pool_cap - sl.qsa_nb_cached[fi]) else 0;
-            qsa_tlen_list[fi] = t_len;
-            qsa_nnew_list[fi] = n_new_clamped;
-            qsa_rem_list[fi] = rem;
-            pending_nb[fi] = sl.qsa_nb_cached[fi] + n_new_clamped;
-            pending_tl[fi] = rem;
-            if (t_len > 0) any_qsa_concat = true;
-            if (n_new_clamped > 0) any_qsa_new = true;
-            if (rem > 0) any_qsa_rem = true;
             fi += 1;
         }
-        const n_full: usize = fi;
 
         // 3. PLE rolling conv state (Layer 1) concurrently in Wave 1 (1 dispatch for both linear & branching!).
         var ple_conv_committed = false;
@@ -5990,11 +6216,14 @@ pub const MetalExecutor = struct {
             );
         }
 
-        // 5. Fused Round `N+1` draft (DFlash2 selector OR MTP chain) inside the SAME single CommandBuffer!
+        // 5. Fused Round `N+1` draft (DFlash2 selector OR MTP chain OR MTP chain + target verify)
+        //    inside the SAME single `StepScope`!
         //    Barrier guarantees updated commit outputs (`ds.{k,v}_rings` or `mtp_st.{k,v}_cache`,
-        //    `qsa_k_pool`, `qsa_k_raw_tail`, `last_stream`) are visible and all Wave A..D transient
-        //    scratch reads in `[post_stage_off ..)` have completed before rewinding `sc_cur`.
-        const has_fused_draft = staged_next_opt != null or staged_next_mtp_opt != null;
+        //    `qsa_k_pool`, `qsa_k_raw_tail`, `last_stream`, `gdn_states_alt`, `ple_conv_state`) are
+        //    visible and all Wave A..D transient scratch reads in `[post_stage_off ..)` have completed
+        //    before rewinding `sc_cur`.
+        const has_fused_draft = staged_next_opt != null or staged_next_mtp_opt != null or staged_next_mtp_verify_opt != null;
+        var verify_meta_opt: ?forward_dataflow.EncodedForwardMeta = null;
         if (prof_mode == .phases) {
             try finishProfilePhase(&step, &self.ctx, &t_phase0_ns, &pt_df2_app, has_fused_draft);
             if (has_fused_draft) enc = &step.enc;
@@ -6102,6 +6331,91 @@ pub const MetalExecutor = struct {
             const pos_base: u32 = if (mc.head_pos_base >= 0) @intCast(mc.head_pos_base) else 1;
             mtp_commit_cursor_opt.?.draft_pos0 = pos_base + mc.head_seq_offset;
             mtp_commit_cursor_opt.?.draft_k0_valid = true;
+        } else if (staged_next_mtp_verify_opt) |smv| {
+            const mc = mtp_commit_cursor_opt orelse return error.MtpPositionGap;
+            if (mc.head_pos_base != smv.expected_head_pos_base or mc.head_seq_offset != smv.expected_head_seq_offset) {
+                return error.MtpPositionGap;
+            }
+            sl.mtp.?.recordChainedScratchHighWater(smv.stage_prefix_bytes + @as(u64, @intCast(sc_cur.high_water -| post_stage_off)));
+            if (prof_mode != .phases) enc.memoryBarrierBuffers();
+            var draft_sc = drafter_mtp.ScratchCursor.fromArenaAt(scratch, post_stage_off);
+            var mtp_next = sl.mtp.?;
+            mtp_next.applyCursorState(mc);
+            const vocab: i32 = @intCast(self.cfg.vocab_size);
+            var logits_row0 = try qs.Tensor.initContiguous(
+                sl.logits_f32.mtlBuf(),
+                sl.logits_f32.byteOffset(),
+                sl.logits_f32.hostPtr(),
+                &.{ 1, vocab },
+                .float32,
+            );
+            logits_row0.owner = sl.logits_f32.owner;
+            try drafter_mtp.encodeMtpDraftChain(
+                dev,
+                pcache,
+                enc,
+                &draft_sc,
+                smv.host,
+                &self.weights,
+                &self.weights.mtp.?,
+                self.cfg,
+                self.active_route,
+                &mtp_next,
+                logits_row0,
+                smv.n_draft,
+            );
+            sl.mtp.?.recordChainedScratchHighWater(smv.stage_prefix_bytes + @as(u64, @intCast(draft_sc.high_water -| post_stage_off)));
+            if (draft_sc.high_water > sc_cur.high_water) sc_cur.high_water = draft_sc.high_water;
+            const pos_base: u32 = if (mc.head_pos_base >= 0) @intCast(mc.head_pos_base) else 1;
+            mtp_commit_cursor_opt.?.draft_pos0 = pos_base + mc.head_seq_offset;
+            mtp_commit_cursor_opt.?.draft_k0_valid = true;
+
+            if (prof_mode == .phases) {
+                try finishProfilePhase(&step, &self.ctx, &t_phase0_ns, &pt_df2_5l, true);
+                enc = &step.enc;
+            } else {
+                enc.memoryBarrierBuffers();
+            }
+
+            // Read-only target verify of Round `N+1` (`[1 + smv.n_draft]` rows) directly consuming
+            // `smv.host.draft_ids_gpu` on GPU against exact post-commit cursors in `preview_sl`.
+            const m_verify: u32 = 1 + smv.n_draft;
+            verify_meta_opt = try forward_dataflow.encodeForwardStepIntoEncoder(
+                dev,
+                pcache,
+                enc,
+                if (prof_mode == .phases) null else &self.ctx,
+                if (prof_mode == .phases) null else &step,
+                false,
+                scratch,
+                &smv.prep,
+                &self.weights,
+                self.cfg,
+                self.active_route,
+                .tree_verify,
+                null,
+                &preview_sl,
+                true,
+                telemetry,
+            );
+            enc.memoryBarrierBuffers();
+            var logits_m = try qs.Tensor.initContiguous(
+                sl.logits_f32.mtlBuf(),
+                sl.logits_f32.byteOffset(),
+                sl.logits_f32.hostPtr(),
+                &.{ @intCast(m_verify), vocab },
+                .float32,
+            );
+            logits_m.owner = sl.logits_f32.owner;
+            _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(dev, pcache, enc, .{
+                .logits = logits_m,
+                .part_val = smv.host.part_val,
+                .part_idx = smv.host.part_idx,
+                .out_ids = smv.verify_argmax_gpu,
+                .nonfinite_flag = smv.verify_nonfinite_flag,
+                .dst_offset = 0,
+                .suppress_mask = self.weights.suppressMaskGpuOpt(),
+            });
         }
         if (sc_cur.high_water > scratch.offset) {
             scratch.offset = sc_cur.high_water;
@@ -6121,9 +6435,14 @@ pub const MetalExecutor = struct {
         }
         const t_after_commit_ns = gpu_step.monotonicNowNs();
 
-        // Check fused next-draft finiteness and token-id bounds BEFORE mutating host slot cursors
-        // so `NonFiniteLogits` never desyncs GPU slot state from `vtable.zig` (which skips
-        // `commitStep` on error) and never leaks an out-of-vocabulary token id to callers.
+        // Check fused next-draft finiteness and token-id bounds BEFORE mutating host slot cursors.
+        // For `.mtp_chain_verify` (#207 item 2), Round `N+1` MUST NEVER decide Round `N`'s outcome:
+        // when Round `N+1`'s speculative draft or read-only verify produces a non-finite value or
+        // out-of-range token ID, we discard Round `N+1` (leaving both output slices untouched and
+        // clearing `draft_k0_valid`), finalize Round `N`'s cursors normally, and return `n_draft = 0`.
+        // The engine then emits Round `N`'s already-verified tokens identically to unfused execution
+        // and encounters the exact same `NonFiniteLogits` on Round `N+1`'s `runGreedySpeculativeRound`.
+        var mtp_verify_next_nonfinite = false;
         const draft_nonfinite: bool = blk_nf: {
             if (next_draft_opt == null) break :blk_nf false;
             if (staged_next_opt) |sn| {
@@ -6140,6 +6459,30 @@ pub const MetalExecutor = struct {
                     self.cfg.vocab_size,
                     sm.out_draft_tokens,
                 );
+            }
+            if (staged_next_mtp_verify_opt) |smv| {
+                const ids_s = smv.host.draft_ids_gpu.hostSlice(i32);
+                const vam_s = smv.verify_argmax_gpu.hostSlice(i32);
+                const m_verify: usize = 1 + @as(usize, smv.n_draft);
+                const ok = blk_ok: {
+                    if (ids_s == null or vam_s == null) break :blk_ok false;
+                    if (smv.host.nonfinite_flag.hostSlice(u32).?[0] != 0) break :blk_ok false;
+                    if (smv.verify_nonfinite_flag.hostSlice(u32).?[0] != 0) break :blk_ok false;
+                    if (ids_s.?.len < m_verify or smv.out_draft_tokens.len < smv.n_draft) break :blk_ok false;
+                    if (vam_s.?.len < m_verify or smv.out_verify_argmax.len < m_verify) break :blk_ok false;
+                    gpu_token_ids.check(ids_s.?[1..m_verify], self.cfg.vocab_size) catch break :blk_ok false;
+                    gpu_token_ids.check(vam_s.?[0..m_verify], self.cfg.vocab_size) catch break :blk_ok false;
+                    gpu_token_ids.read(ids_s.?[1..m_verify], self.cfg.vocab_size, smv.out_draft_tokens) catch break :blk_ok false;
+                    gpu_token_ids.read(vam_s.?[0..m_verify], self.cfg.vocab_size, smv.out_verify_argmax) catch break :blk_ok false;
+                    break :blk_ok true;
+                };
+                if (!ok) {
+                    mtp_verify_next_nonfinite = true;
+                    if (mtp_commit_cursor_opt != null) {
+                        mtp_commit_cursor_opt.?.draft_k0_valid = false;
+                    }
+                }
+                break :blk_nf false;
             }
             break :blk_nf false;
         };
@@ -6250,6 +6593,55 @@ pub const MetalExecutor = struct {
                 }
                 return .{ .mtp_draft_count = 0 };
             },
+            .mtp_chain_verify => {
+                if (staged_next_mtp_verify_opt) |smv| {
+                    if (mtp_verify_next_nonfinite) {
+                        return .{ .mtp_verify = .{ .n_draft = 0, .receipt = null } };
+                    }
+                    const verify_meta = verify_meta_opt.?;
+                    const m_verify: u32 = 1 + smv.n_draft;
+                    vc.active_len = m_verify;
+                    vc.active_kv_pos = sl.kv_pos;
+                    vc.active_tokens[0] = smv.root_token;
+                    @memcpy(vc.active_tokens[1 .. 1 + smv.n_draft], smv.out_draft_tokens[0..smv.n_draft]);
+                    vc.gdn_full_accept_valid = verify_meta.vc_gdn_full_accept;
+                    vc.gdn_replay_valid = verify_meta.vc_gdn_replay_valid;
+
+                    try smv.prep.plan.expected_calls.verify(telemetry);
+                    if (prof_mode == .summary) {
+                        const enc_only_ms = gpu_step.elapsedMs(t_stage_end_ns, t_before_commit_ns);
+                        const wall_cb_ms = gpu_step.elapsedMs(t_stage_end_ns, t_after_commit_ns);
+                        std.debug.print(
+                            "qwen4[commit_prof_1cb]: kv_pos={d} k={d} seq={} qsa_new={} fused=2 cpu_stage={d:.3} encode={d:.3} gpu={d:.3} cb_wall={d:.3} cpu_tree=0.000 total={d:.3}\n",
+                            .{ base_pos, k_commit, is_seq_prefix, any_qsa_new, cpu_stage_ms, enc_only_ms, tm.elapsedMs(), wall_cb_ms, gpu_step.elapsedMs(t_start_ns, t_after_commit_ns) },
+                        );
+                    } else if (prof_mode == .phases) {
+                        const sum_gpu = pt_gdn.gpu_ms + pt_kv_ple.gpu_ms + pt_qsa.gpu_ms + pt_df2_app.gpu_ms + pt_df2_5l.gpu_ms + pt_df2_sel.gpu_ms;
+                        const sum_enc = pt_gdn.enc_ms + pt_kv_ple.enc_ms + pt_qsa.enc_ms + pt_df2_app.enc_ms + pt_df2_5l.enc_ms + pt_df2_sel.enc_ms;
+                        const sum_wall = pt_gdn.wall_ms + pt_kv_ple.wall_ms + pt_qsa.wall_ms + pt_df2_app.wall_ms + pt_df2_5l.wall_ms + pt_df2_sel.wall_ms;
+                        std.debug.print(
+                            "qwen4[commit_prof_phases]: kv_pos={d} k={d} seq={} qsa_new={} cpu_stage={d:.3} gdn_gpu={d:.3} kv_ple_gpu={d:.3} qsa_gpu={d:.3} df2_app_gpu={d:.3} df2_5l_gpu={d:.3} df2_sel_gpu={d:.3} cpu_tree=0.000 sum_gpu={d:.3} sum_enc={d:.3} sum_wall={d:.3}\n",
+                            .{ base_pos, k_commit, is_seq_prefix, any_qsa_new, cpu_stage_ms, pt_gdn.gpu_ms, pt_kv_ple.gpu_ms, pt_qsa.gpu_ms, pt_df2_app.gpu_ms, pt_df2_5l.gpu_ms, pt_df2_sel.gpu_ms, sum_gpu, sum_enc, sum_wall },
+                        );
+                    }
+                    self.fused_commit_draft_rounds += 1;
+                    const rcpt: gpu_step.StepReceipt = .{
+                        .active_route = self.active_route,
+                        .command_buffers = step.total_cbs,
+                        .host_sync_drains = 0,
+                        .gpu_elapsed_ms = tm.elapsedMs(),
+                        .encode_elapsed_ms = gpu_step.elapsedMs(t_start_ns, t_before_commit_ns),
+                        .wall_elapsed_ms = gpu_step.elapsedMs(t_start_ns, t_after_commit_ns),
+                        .total_kernel_calls = telemetry.total(),
+                        .max_inflight = step.max_inflight,
+                        .cap_waits = step.cap_waits,
+                    };
+                    self.last_receipt = rcpt;
+                    self.logStepTiming("commit_mtp_ver", m_verify, base_pos, true, rcpt, rt0);
+                    return .{ .mtp_verify = .{ .n_draft = smv.n_draft, .receipt = rcpt } };
+                }
+                return .{ .mtp_verify = .{ .n_draft = 0, .receipt = null } };
+            },
         };
         if (prof_mode == .summary) {
             const enc_only_ms = gpu_step.elapsedMs(t_stage_end_ns, t_before_commit_ns);
@@ -6333,22 +6725,33 @@ pub const MetalExecutor = struct {
         });
         if (ple_conv_committed) sl.ple_conv_valid = true;
         if (ple_ngram) |nh| {
-            const ctx_len: usize = @intCast(@max(nh.ngram_size -| 1, 1));
-            var prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32 = @splat(nh.eos);
-            if (sl.ple_prev_valid) {
-                for (0..ctx_len) |k| prev_ctx[k] = sl.ple_prev_toks[k];
-            }
-            for (verified_tokens) |tok| {
-                if (ctx_len > 1) {
-                    var k: usize = 0;
-                    while (k + 1 < ctx_len) : (k += 1) prev_ctx[k] = prev_ctx[k + 1];
-                }
-                prev_ctx[ctx_len - 1] = tok;
-            }
-            for (0..ctx_len) |k| sl.ple_prev_toks[k] = prev_ctx[k];
+            sl.ple_prev_toks = advancePlePrevToks(sl.ple_prev_toks, sl.ple_prev_valid, nh, verified_tokens);
             sl.ple_prev_valid = true;
         }
         vc.clearActive();
+    }
+
+    fn advancePlePrevToks(
+        cur_toks: [8]u32,
+        cur_valid: bool,
+        nh: *const ple_hash.NgramHash,
+        verified_tokens: []const u32,
+    ) [8]u32 {
+        const ctx_len: usize = @intCast(@max(nh.ngram_size -| 1, 1));
+        var prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32 = @splat(nh.eos);
+        if (cur_valid) {
+            for (0..ctx_len) |k| prev_ctx[k] = cur_toks[k];
+        }
+        for (verified_tokens) |tok| {
+            if (ctx_len > 1) {
+                var k: usize = 0;
+                while (k + 1 < ctx_len) : (k += 1) prev_ctx[k] = prev_ctx[k + 1];
+            }
+            prev_ctx[ctx_len - 1] = tok;
+        }
+        var out = cur_toks;
+        for (0..ctx_len) |k| out[k] = prev_ctx[k];
+        return out;
     }
 };
 

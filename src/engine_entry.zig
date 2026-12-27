@@ -206,6 +206,7 @@ pub const Qwen4EngineRuntime = struct {
     prompt_logits_dump_path: ?[]u8 = null,
     dump_poisoned: bool = false,
     last_fused_commit_draft_rounds: std.atomic.Value(u64) = .init(0),
+    last_fused_mtp_verify_consumed_rounds: std.atomic.Value(u64) = .init(0),
     test_before_commit_hook: ?TestBeforeCommitHook = null,
     test_before_commit_ctx: ?*anyopaque = null,
     test_prefill_all_logits_hook: ?TestPrefillAllLogitsHook = null,
@@ -1532,6 +1533,7 @@ pub const Qwen4EngineRuntime = struct {
 
     fn runOneRequest(self: *Qwen4EngineRuntime, req: *QueuedReq) void {
         self.last_fused_commit_draft_rounds.store(0, .release);
+        self.last_fused_mtp_verify_consumed_rounds.store(0, .release);
         var stats: Stats = .{};
         if (req.cancelled.load(.acquire)) {
             emitFinished(req.sink, req.id, .cancelled, &stats, Verdict.ok);
@@ -1888,6 +1890,7 @@ pub const Qwen4EngineRuntime = struct {
                     var tot_chain_ns: u64 = 0;
                     var tot_commit_ns: u64 = 0;
                     var fused_commit_draft_rounds: u64 = 0;
+                    var fused_mtp_verify_consumed_rounds: u64 = 0;
                     var spec_rounds: u64 = 0;
                     const trace_rounds = blk_tr: {
                         const raw = std.c.getenv("MLX_SERVE_QWEN4_MTP_ROUND_TRACE") orelse break :blk_tr false;
@@ -1927,13 +1930,21 @@ pub const Qwen4EngineRuntime = struct {
                         len: u32 = 0,
                         root_token: u32 = 0,
                     };
+                    const PendingMtpVerified = struct {
+                        tokens: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0),
+                        verify_argmax: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0),
+                        len: u32 = 0,
+                        root_token: u32 = 0,
+                    };
                     var next_tree_opt: ?spec_tree.SpecTree = null;
                     var next_mtp_draft_opt: ?PendingMtpDraft = null;
+                    var next_mtp_verified_opt: ?PendingMtpVerified = null;
                     var next_rs_plan_opt: ?spec_decode.quickdraft.RoundPlan = null;
                     while (emitted < req.max_tokens) {
                         if (req.cancelled.load(.acquire)) {
                             next_tree_opt = null;
                             next_mtp_draft_opt = null;
+                            next_mtp_verified_opt = null;
                             next_rs_plan_opt = null;
                             finish_reason = .cancelled;
                             break;
@@ -1942,6 +1953,7 @@ pub const Qwen4EngineRuntime = struct {
                         if (rem == 0) {
                             next_tree_opt = null;
                             next_mtp_draft_opt = null;
+                            next_mtp_verified_opt = null;
                             next_rs_plan_opt = null;
                             finish_reason = .length;
                             break;
@@ -1952,6 +1964,7 @@ pub const Qwen4EngineRuntime = struct {
                             // resume full speculation immediately after the last opener token.
                             next_tree_opt = null;
                             next_mtp_draft_opt = null;
+                            next_mtp_verified_opt = null;
                             const had_pre_plan = next_rs_plan_opt != null;
                             next_rs_plan_opt = null;
                             const forced_t = tg_state.apply(0);
@@ -1974,6 +1987,7 @@ pub const Qwen4EngineRuntime = struct {
                             // Final single token: plain decode_step (never draft past max_tokens or context_window).
                             next_tree_opt = null;
                             next_mtp_draft_opt = null;
+                            next_mtp_verified_opt = null;
                             next_rs_plan_opt = null;
                             stats.rounds += 1;
                             var d_logits: ?[]const f32 = null;
@@ -2011,6 +2025,7 @@ pub const Qwen4EngineRuntime = struct {
                             switch (rplan) {
                                 .plain => {
                                     next_mtp_draft_opt = null;
+                                    next_mtp_verified_opt = null;
                                     switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, req.eos, eos_i32, rem, null, &rng, &stats, &kv_pos, &emitted, false)) {
                                         .continued => |t1| {
                                             _ = tg_state.apply(t1);
@@ -2033,6 +2048,7 @@ pub const Qwen4EngineRuntime = struct {
                                 },
                                 .copy => {
                                     next_mtp_draft_opt = null;
+                                    next_mtp_verified_opt = null;
                                     switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, req.eos, eos_i32, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
                                         .continued => |t1| {
                                             _ = tg_state.apply(t1);
@@ -2152,11 +2168,30 @@ pub const Qwen4EngineRuntime = struct {
                                 finish_reason = .cancelled;
                                 break;
                             }
+                        } else if (next_mtp_verified_opt != null and
+                            next_mtp_verified_opt.?.root_token == cur_root and
+                            next_mtp_verified_opt.?.len > 0 and
+                            next_mtp_verified_opt.?.len <= d_lim)
+                        {
+                            // Round N+1 greedy MTP 1-sync path: BOTH draft AND read-only target verify
+                            // already completed inside Round N's fused `commitAndDraftVerifyNextMtp` StepScope.
+                            const pre = next_mtp_verified_opt.?;
+                            next_mtp_verified_opt = null;
+                            next_mtp_draft_opt = null;
+                            fused_mtp_verify_consumed_rounds += 1;
+                            n_draft = pre.len;
+                            @memcpy(draft_buf[0..n_draft], pre.tokens[0..n_draft]);
+                            @memcpy(target_argmax[0 .. 1 + n_draft], pre.verify_argmax[0 .. 1 + n_draft]);
+                            packed_round = qd_sess.packLinearRound(cur_root, draft_buf[0..n_draft]) catch {
+                                emitFinished(req.sink, req.id, .failed, &stats, Verdict.refuse(.failed, "quickdraft packTrees failed"));
+                                return;
+                            };
                         } else if (next_mtp_draft_opt != null and next_mtp_draft_opt.?.root_token == cur_root and next_mtp_draft_opt.?.len > 0) {
                             // Round N+1 MTP linear path: consumes the draft chain already produced inside
                             // Round N's fused `commitAndDraftNextMtp` CB and runs verify ONLY (zero draft CB!).
                             const pre_draft = next_mtp_draft_opt.?;
                             next_mtp_draft_opt = null;
+                            next_mtp_verified_opt = null;
                             n_draft = @min(pre_draft.len, d_lim);
                             if (n_draft == 0) {
                                 switch (self.runSpecPlainFallback(req, slot, qd_sess, &round_sess_opt, cur_root, req.eos, eos_i32, rem, null, &rng, &stats, &kv_pos, &emitted, true)) {
@@ -2237,6 +2272,7 @@ pub const Qwen4EngineRuntime = struct {
                         } else if (use_chained_greedy) {
                             // D3: 1-CB chained GPU-argmax draft -> verify -> finite check (0 mid-round readbacks!).
                             next_mtp_draft_opt = null;
+                            next_mtp_verified_opt = null;
                             const t_ch0 = nowNs();
                             const ch_v = vtable_mod.runGreedySpeculativeRound(
                                 self.model_handle,
@@ -2502,6 +2538,7 @@ pub const Qwen4EngineRuntime = struct {
                             qd_sess.abortRound(packed_round.round);
                             next_tree_opt = null;
                             next_mtp_draft_opt = null;
+                            next_mtp_verified_opt = null;
                             next_rs_plan_opt = null;
                             finish_reason = .cancelled;
                             break;
@@ -2534,11 +2571,13 @@ pub const Qwen4EngineRuntime = struct {
                             }
                         }
 
-                        // Commit GPU 4 subsystems atomically first (fusing Round N+1 DFlash2 tree or MTP draft
-                        // when continuing), then commit `quickdraft.BatchDraftPool`.
+                        // Commit GPU 4 subsystems atomically first (fusing Round N+1 DFlash2 tree, or
+                        // 1-sync greedy MTP draft+verify, or sampled/cached-PLE MTP draft), then commit
+                        // `quickdraft.BatchDraftPool`.
                         const t_cm0 = nowNs();
                         const cv = if (will_continue_tree) blk_cm: {
                             next_mtp_draft_opt = null;
+                            next_mtp_verified_opt = null;
                             var next_tree: spec_tree.SpecTree = undefined;
                             const v = vtable_mod.commitAndDraftNextTree(
                                 self.model_handle,
@@ -2556,8 +2595,39 @@ pub const Qwen4EngineRuntime = struct {
                                 fused_commit_draft_rounds += 1;
                             }
                             break :blk_cm v;
+                        } else if (next_mtp_cap > 0 and use_chained_greedy) blk_cm: {
+                            next_tree_opt = null;
+                            next_mtp_draft_opt = null;
+                            var next_mtp_buf: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0);
+                            var next_ver_buf: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
+                            var next_mtp_n: u32 = 0;
+                            const v = vtable_mod.commitAndDraftVerifyNextMtp(
+                                self.model_handle,
+                                slot,
+                                verdict.accepted,
+                                verdict.committed_tokens[0..verdict.k_commit],
+                                verdict.acceptedPathSlice(),
+                                next_root,
+                                next_mtp_cap,
+                                next_mtp_buf[0..next_mtp_cap],
+                                next_ver_buf[0 .. 1 + next_mtp_cap],
+                                &next_mtp_n,
+                            );
+                            if (v.isOk() and next_mtp_n > 0) {
+                                next_mtp_verified_opt = .{
+                                    .tokens = next_mtp_buf,
+                                    .verify_argmax = next_ver_buf,
+                                    .len = next_mtp_n,
+                                    .root_token = next_root,
+                                };
+                                fused_commit_draft_rounds += 1;
+                            } else {
+                                next_mtp_verified_opt = null;
+                            }
+                            break :blk_cm v;
                         } else if (next_mtp_cap > 0) blk_cm: {
                             next_tree_opt = null;
+                            next_mtp_verified_opt = null;
                             var next_mtp_buf: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0);
                             var next_mtp_n: u32 = 0;
                             const v = vtable_mod.commitAndDraftNextMtp(
@@ -2585,6 +2655,7 @@ pub const Qwen4EngineRuntime = struct {
                         } else blk_cm: {
                             next_tree_opt = null;
                             next_mtp_draft_opt = null;
+                            next_mtp_verified_opt = null;
                             break :blk_cm vtable_mod.commitSpeculativeTree(
                                 self.model_handle,
                                 slot,
@@ -2597,6 +2668,7 @@ pub const Qwen4EngineRuntime = struct {
                         if (!cv.isOk()) {
                             next_tree_opt = null;
                             next_mtp_draft_opt = null;
+                            next_mtp_verified_opt = null;
                             next_rs_plan_opt = null;
                             qd_sess.abortRound(packed_round.round);
                             emitFinished(req.sink, req.id, .failed, &stats, cv);
@@ -2633,6 +2705,7 @@ pub const Qwen4EngineRuntime = struct {
                             if (act == .stop) {
                                 next_tree_opt = null;
                                 next_mtp_draft_opt = null;
+                                next_mtp_verified_opt = null;
                                 next_rs_plan_opt = null;
                                 finish_reason = if (req.cancelled.load(.acquire)) .cancelled else .stop;
                                 break;
@@ -2641,6 +2714,7 @@ pub const Qwen4EngineRuntime = struct {
                         if (verdict.stopped_on_eos) {
                             next_tree_opt = null;
                             next_mtp_draft_opt = null;
+                            next_mtp_verified_opt = null;
                             next_rs_plan_opt = null;
                             finish_reason = .stop;
                             break;
@@ -2648,6 +2722,7 @@ pub const Qwen4EngineRuntime = struct {
                         cur_root = next_root;
                     }
                     self.last_fused_commit_draft_rounds.store(fused_commit_draft_rounds, .release);
+                    self.last_fused_mtp_verify_consumed_rounds.store(fused_mtp_verify_consumed_rounds, .release);
                     if (stats.drafted > 0) {
                         const hit_pct = 100.0 * @as(f64, @floatFromInt(stats.accepted)) / @as(f64, @floatFromInt(stats.drafted));
                         const denom: f64 = @floatFromInt(@max(spec_rounds, 1));
@@ -2969,6 +3044,14 @@ pub fn lastFusedCommitDraftRoundsForTest(handle: *anyopaque) u64 {
     const rt = EngineHandles.acquireLive(handle) orelse return 0;
     defer EngineHandles.releaseLive(rt);
     return rt.last_fused_commit_draft_rounds.load(.acquire);
+}
+
+/// Returns the count of 1-sync `commitAndDraftVerifyNextMtp` rounds consumed by the most recent
+/// request on `handle` (incremented only inside the `next_mtp_verified_opt` consume branch).
+pub fn lastFusedMtpVerifyConsumedRoundsForTest(handle: *anyopaque) u64 {
+    const rt = EngineHandles.acquireLive(handle) orelse return 0;
+    defer EngineHandles.releaseLive(rt);
+    return rt.last_fused_mtp_verify_consumed_rounds.load(.acquire);
 }
 
 fn cContextFor(o: *const Open, out: *u32) callconv(.c) Verdict {
