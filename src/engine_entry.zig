@@ -1882,6 +1882,7 @@ pub const Qwen4EngineRuntime = struct {
 
                     var cur_root = next_tok;
                     var acc_hist: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
+                    var depth_hist: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
                     var tot_draft_ns: u64 = 0;
                     var tot_verify_ns: u64 = 0;
                     var tot_verify_gpu_ns: u64 = 0;
@@ -2698,6 +2699,7 @@ pub const Qwen4EngineRuntime = struct {
                         stats.drafted += effective_drafted;
                         stats.accepted += verdict.accepted;
                         acc_hist[@min(verdict.accepted, spec_decode.MAX_VERIFY_TOKENS - 1)] += 1;
+                        depth_hist[@min(n_draft, spec_decode.MAX_VERIFY_TOKENS - 1)] += 1;
 
                         if (emit_cnt > 0) {
                             const act = emitTokens(req.sink, req.id, verdict.emitted[0..emit_cnt], &.{});
@@ -2734,8 +2736,10 @@ pub const Qwen4EngineRuntime = struct {
                         const avg_chain_ms = @as(f64, @floatFromInt(tot_chain_ns)) / 1.0e6 / denom;
                         const avg_commit_ms = @as(f64, @floatFromInt(tot_commit_ns)) / 1.0e6 / denom;
                         const ple_now = vtable_mod.pleCacheStats(self.model_handle);
+                        // Index 0 counts the plain steps between drafted rounds.
+                        depth_hist[0] = @intCast(stats.rounds -| spec_rounds);
                         std.debug.print(
-                            "qwen4[spec_summary]: mode={s} rounds={d} drafted={d} accepted={d} hit_pct={d:.2} avg_draft_ms={d:.2} avg_verify_ms={d:.2} avg_ver_gpu_ms={d:.2} avg_ver_cpu_ms={d:.2} avg_vis_rows={d:.2} avg_chain_ms={d:.2} avg_commit_ms={d:.2} fused_cd={d} avg_round_ms={d:.2} acc_hist=[{d},{d},{d},{d},{d},{d},{d},{d}] ple_hits={d} ple_misses={d}\n",
+                            "qwen4[spec_summary]: mode={s} rounds={d} drafted={d} accepted={d} hit_pct={d:.2} avg_draft_ms={d:.2} avg_verify_ms={d:.2} avg_ver_gpu_ms={d:.2} avg_ver_cpu_ms={d:.2} avg_vis_rows={d:.2} avg_chain_ms={d:.2} avg_commit_ms={d:.2} fused_cd={d} avg_round_ms={d:.2} acc_hist=[{d},{d},{d},{d},{d},{d},{d},{d}] ple_hits={d} ple_misses={d} depth_hist=[{d},{d},{d},{d},{d},{d},{d},{d}]\n",
                             .{
                                 stats.specModeSlice(),
                                 stats.rounds,
@@ -2761,6 +2765,14 @@ pub const Qwen4EngineRuntime = struct {
                                 acc_hist[7],
                                 ple_now.hits -| ple_before.hits,
                                 ple_now.misses -| ple_before.misses,
+                                depth_hist[0],
+                                depth_hist[1],
+                                depth_hist[2],
+                                depth_hist[3],
+                                depth_hist[4],
+                                depth_hist[5],
+                                depth_hist[6],
+                                depth_hist[7],
                             },
                         );
                         logged_ple_summary = true;
