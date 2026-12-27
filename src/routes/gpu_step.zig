@@ -251,6 +251,43 @@ pub const MoeStage2DetMode = union(enum) {
     },
 };
 
+pub const RouterStepBinding = struct {
+    x_in: qs.Tensor,
+    w_r: qs.Tensor,
+    w_sg: qs.Tensor,
+    logits: qs.Tensor,
+    inds: qs.Tensor,
+    scores: qs.Tensor,
+    sg_logit: qs.Tensor,
+    topk: u32,
+};
+
+fn encodeRouterStep(ctx: *qs.Context, enc: *qs.Encoder, r: RouterStepBinding) !void {
+    try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, enc, r.x_in, r.w_r, r.logits, .mlx);
+    const w_sg_2d = try qs.Tensor.initContiguous(
+        r.w_sg.mtlBuf(),
+        r.w_sg.byteOffset(),
+        r.w_sg.hostPtr(),
+        &.{ 1, r.x_in.shape[1] },
+        .bfloat16,
+    );
+    const sg_2d = try qs.Tensor.initContiguous(
+        r.sg_logit.mtlBuf(),
+        r.sg_logit.byteOffset(),
+        r.sg_logit.hostPtr(),
+        &.{ r.x_in.shape[0], 1 },
+        .bfloat16,
+    );
+    try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, enc, r.x_in, w_sg_2d, sg_2d, .mlx);
+    enc.memoryBarrierBuffers();
+    _ = try qwen4_model.dispatch.encodeMoeRouterTopkMlx(ctx.dev, &ctx.pipelines, enc, .{
+        .logits = r.logits,
+        .inds = r.inds,
+        .scores = r.scores,
+        .topk = r.topk,
+    });
+}
+
 pub const Hint8LayerExecution = struct {
     is_full_attn: bool,
     pre_attn_hc: HcMixStepBinding,
@@ -264,8 +301,8 @@ pub const Hint8LayerExecution = struct {
     qsa_q_offset: u32 = 0,
     // Pre-MLP HC
     pre_mlp_hc: HcMixStepBinding,
-    // 1-launch fused MoE Router (`MODE 27` decode)
-    router: turbonax_nax_int8.moe_router.DecodeRouterSpec,
+    // General BF16 router + stock MLX top-K softmax
+    router: RouterStepBinding,
     // MoE Stage-1 (grouped BF16) + Stage-2 (`DET_I32=2` or served `DET_I32=5` + shared-gate finalize)
     moe_routing: turbonax_nax_int8.generic_dispatch.MoeRoutingSpec,
     moe_act: turbonax_nax_int8.generic_dispatch.Int8ActSpec,
@@ -374,8 +411,8 @@ pub fn executeHint8SingleCmdBufStep(
         telemetry.record(.hc_mix);
         enc.memoryBarrierBuffers();
 
-        // 4. 1-launch fused MoE Router (strict F32 logits + softmax + top-K + renorm + SG_LOGIT)
-        _ = try turbonax_nax_int8.moe_router.encodeMoeRouterDecode(ctx.dev, &ctx.pipelines, enc, layer.router);
+        // 4. General BF16 MoE Router (BF16 GEMM + stock MLX top-K softmax)
+        try encodeRouterStep(ctx, enc, layer.router);
         telemetry.record(.moe_router);
         enc.memoryBarrierBuffers();
 
@@ -513,8 +550,8 @@ pub const Oq4eLayerExecution = struct {
     sigtab_gate: turbonax_nax_bf16.sigtab_gates.SigmoidGateMulSpec,
     // Pre-MLP HC
     pre_mlp_hc: HcMixStepBinding,
-    // 1-launch BF16 Router + BF16/Affine MoE Stage-1 -> sigtab_swiglu -> Stage-2
-    router: turbonax_nax_int8.moe_router.DecodeRouterSpec,
+    // General BF16 Router + BF16/Affine MoE Stage-1 -> sigtab_swiglu -> Stage-2
+    router: RouterStepBinding,
     swiglu: turbonax_nax_bf16.sigtab_gates.SwigluSpec,
     moe_x: qs.Tensor,
     moe_w1: qs.Tensor,
@@ -625,7 +662,7 @@ pub fn executeOq4eSingleCmdBufStep(
         enc.memoryBarrierBuffers();
 
         // 5. BF16 Router + BF16 Stage-1 + exact `sigtab[65536]` SwiGLU + Stage-2
-        _ = try turbonax_nax_int8.moe_router.encodeMoeRouterDecode(ctx.dev, &ctx.pipelines, enc, layer.router);
+        try encodeRouterStep(ctx, enc, layer.router);
         telemetry.record(.moe_router);
         enc.memoryBarrierBuffers();
 

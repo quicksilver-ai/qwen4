@@ -295,12 +295,42 @@ pub fn encodeLinear(
                 };
                 if (use_main_gemv) {
                     qwen4_model.kernel_hook.emit(.{ .kernel = "tnx_nax_int8_gemv", .stage = "linear", .m_rows = m_u32 });
-                    _ = try turbonax_nax_int8.encodeGemv(dev, cache, enc, .{
-                        .x_in = x_rot,
-                        .w_q = h8.w_q,
-                        .w_s = h8.w_s,
-                        .y_out = y_out,
-                    });
+                    // F32 GEMV (`bm9..bm12`) is retired: chunk F32 rows at `<= 8` through `bm1..bm8`.
+                    const max_chunk: u32 = if (y_out.dtype == .float32) 8 else turbonax_nax_int8.dispatch.MAX_COMPILED_BM;
+                    if (m_u32 <= max_chunk) {
+                        _ = try turbonax_nax_int8.encodeGemv(dev, cache, enc, .{
+                            .x_in = x_rot,
+                            .w_q = h8.w_q,
+                            .w_s = h8.w_s,
+                            .y_out = y_out,
+                        });
+                    } else {
+                        const x_row_bytes: usize = @as(usize, k_u32) * x_rot.dtype.byteSize();
+                        const y_row_bytes: usize = @as(usize, n_u32) * y_out.dtype.byteSize();
+                        var row: u32 = 0;
+                        while (row < m_u32) {
+                            const chunk: u32 = @min(max_chunk, m_u32 - row);
+                            var x_sub = try x_rot.advanceBytes(@as(usize, row) * x_row_bytes);
+                            x_sub.ndim = 2;
+                            x_sub.shape[0] = @intCast(chunk);
+                            x_sub.shape[1] = k_in;
+                            x_sub.strides[0] = k_in;
+                            x_sub.strides[1] = 1;
+                            var y_sub = try y_out.advanceBytes(@as(usize, row) * y_row_bytes);
+                            y_sub.ndim = 2;
+                            y_sub.shape[0] = @intCast(chunk);
+                            y_sub.shape[1] = n_out;
+                            y_sub.strides[0] = n_out;
+                            y_sub.strides[1] = 1;
+                            _ = try turbonax_nax_int8.encodeGemv(dev, cache, enc, .{
+                                .x_in = x_sub,
+                                .w_q = h8.w_q,
+                                .w_s = h8.w_s,
+                                .y_out = y_sub,
+                            });
+                            row += chunk;
+                        }
+                    }
                 } else {
                     try fallback_guard.guardSlowFallbackRaw(.linear_staging_gemv, @max(n_u32, k_u32) >= 2048, null, m_u32, "hint8", "tnx_staging_int8_gemv");
                     _ = try turbonax_nax_int8.generic_dispatch.encodeGemv(
