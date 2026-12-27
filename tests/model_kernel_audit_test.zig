@@ -24,6 +24,9 @@ const MODEL_KERNEL_UNITS = [_][]const u8{
     "groups/qwen4_model/kernels/argmax_finite_f32.qkh.hpp",
     "groups/qwen4_model/kernels/spec_commit_gather.qkh.hpp",
     "groups/qwen4_model/kernels/dense_sdpa_tree.qkh.hpp",
+    "groups/qwen4_model/kernels/q6_g64_to_q2_g64.qkh.hpp",
+    "groups/qwen4_model/kernels/q2_top32_rerank_q6_g64.qkh.hpp",
+    "groups/qwen4_model/kernels/mtp_oq4e_prep_qk.qkh.hpp",
 };
 
 fn auditCoresInSource(src: []const u8) !usize {
@@ -78,7 +81,7 @@ test "qwen4_model: 100% of model kernel cores invoke real Binding:: hooks and ha
         try testing.expect(n > 0);
         total_cores += n;
     }
-    try testing.expectEqual(@as(usize, 20), total_cores); // PleGatherCore, PleGateSigCore, PleTreeConvAddCore, Dflash2DynConvCore, Dflash2DynConvRmsNormCore, Dflash2TargetTapCore, MoeRouteSortCore, GdnConvQkNormCore, GdnDecayBetaCore, GdnStockLinearCore, QkviSplitCore, QuantBf16ToQ4G64Core, Q4G64MoeDecodeS1SwigluCore, Q4G64MoeDecodeS2SumSharedCore, ArgmaxFiniteF32Stage1Core, ArgmaxFiniteF32Stage2Core, RowGather2dCore, KvPathGatherAppendCore, MoeRouterTopkMlxCore, DenseSdpaTreeD256Core
+    try testing.expectEqual(@as(usize, 24), total_cores); // PleGatherCore, PleGateSigCore, PleTreeConvAddCore, Dflash2DynConvCore, Dflash2DynConvRmsNormCore, Dflash2TargetTapCore, MoeRouteSortCore, GdnConvQkNormCore, GdnDecayBetaCore, GdnStockLinearCore, QkviSplitCore, QuantBf16ToQ4G64Core, Q4G64MoeDecodeS1SwigluCore, Q4G64MoeDecodeS2SumSharedCore, ArgmaxFiniteF32Stage1Core, ArgmaxFiniteF32Stage2Core, RowGather2dCore, KvPathGatherAppendCore, MoeRouterTopkMlxCore, DenseSdpaTreeD256Core, Q6G64ToQ2G64Core, CastBf16ToF16Core, Q2Top32RerankQ6G64Core, MtpOq4ePrepQkCore
 }
 
 test "qwen4_model: red-first mutant catches stub core omitting Binding::" {
