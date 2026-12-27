@@ -40,6 +40,7 @@ const quickweights = @import("shared/quickweights.zig");
 const spec_tree = @import("shared/spec_tree.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const step_kernels = @import("shared/step_kernels.zig");
+const round_costs = @import("shared/round_costs.zig");
 const drafter_mtp = @import("shared/drafter_mtp.zig");
 const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
 const fc_dispatch = @import("shared/fc_dispatch.zig");
@@ -1698,8 +1699,8 @@ pub const MetalExecutor = struct {
     step_log_count: u32 = 0,
     verify_profile_calls: u32 = 0,
     verify_ready: bool = false,
-    /// Startup-measured (or env-pinned) speculative round latency ladder for `quickdraft.RoundSession`.
-    round_ladder: ?spec_decode.quickdraft.RoundLadder = null,
+    /// MTP round times: measured at open (or pinned by the environment), then corrected by served rounds.
+    mtp_round_costs: ?round_costs.RoundCosts = null,
     /// Planned MTP chained scratch budget (`drafter_mtp.requiredChainedScratchBytes`), retained for
     /// `#139` runtime high-water <= planned verification.
     planned_drafter_chained_scratch: u64 = 0,
@@ -3974,11 +3975,13 @@ pub const MetalExecutor = struct {
     }
 
     /// Reads `MLX_SERVE_QWEN4_MTP_DEPTH` (`0` = OFF; `1..7` = max MTP draft depth).
-    /// When unset, defaults to `4` on `routes/oq4e` (dynamically chosen by `quickdraft.RoundSession`
-    /// on measured round times) and `0` on `routes/hint8`.
+    /// When unset, defaults to `OQ4E_MAX_DRAFTS` on `routes/oq4e` (dynamically chosen by
+    /// `quickdraft.RoundSession` on measured round times) and `0` on `routes/hint8`.
     pub fn configuredMtpDepth() u32 {
         return configuredMtpDepthForRoute(.hint8);
     }
+
+    pub const OQ4E_MAX_DRAFTS: u32 = 6;
 
     pub fn configuredMtpDepthForRoute(active_route: route.ActiveRoute) u32 {
         if (std.c.getenv("MLX_SERVE_QWEN4_MTP_DEPTH")) |raw| {
@@ -3987,12 +3990,12 @@ pub const MetalExecutor = struct {
                 return @min(d, spec_decode.MAX_DRAFT_TOKENS);
             } else |_| {}
         }
-        return if (active_route == .oq4e) 4 else 0;
+        return if (active_route == .oq4e) OQ4E_MAX_DRAFTS else 0;
     }
 
     /// Configured speculative draft depth (`0` = OFF by default on non-oQ4e routes; opt-in via
     /// `serve.engine_options.draft_model` or `MLX_SERVE_QWEN4_MTP_DEPTH`; on `routes/oq4e` with
-    /// MTP weights loaded, defaults to `4` unless overridden by `MLX_SERVE_QWEN4_MTP_DEPTH`).
+    /// MTP weights loaded, defaults to `OQ4E_MAX_DRAFTS` unless overridden by `MLX_SERVE_QWEN4_MTP_DEPTH`).
     pub fn maxDraftTokens(self: *const MetalExecutor) u32 {
         if (!self.verify_ready) return 0;
         if (self.dflash2) |dw| return drafter_dflash2.configuredMaxDraft(dw.config.draftCount());
@@ -4017,142 +4020,92 @@ pub const MetalExecutor = struct {
         }
     }
 
-    /// Returns the cached `quickdraft.RoundLadder` measured at engine open (never calibrates on request path).
-    pub fn getMtpRoundLadder(self: *const MetalExecutor) ?spec_decode.quickdraft.RoundLadder {
-        return self.round_ladder;
+    fn attentionAt(self: *const MetalExecutor, kv_pos: u32) round_costs.Attention {
+        return if (kv_pos >= forward_dataflow.denseTokens(self.cfg.qsa.budget, self.cfg.qsa.compress_ratio)) .sparse else .dense;
     }
 
-    /// Returns the measured (or env-pinned) `quickdraft.RoundLadder` for MTP, calibrating once
-    /// on slot 0 before real traffic if not yet calibrated. Slot 0 is reset cleanly afterward.
-    pub fn ensureMtpRoundLadder(self: *MetalExecutor, slot: u32, ple_ngram: ?*const ple_hash.NgramHash) ?spec_decode.quickdraft.RoundLadder {
-        if (self.round_ladder) |lad| return lad;
-        if (!self.verify_ready or self.activeDrafterKind() != .mtp) return null;
+    /// The round times that hold for a round at `kv_pos`; null before `calibrateMtpRounds` (never times here).
+    pub fn mtpRoundLadderAt(self: *const MetalExecutor, kv_pos: u32) ?spec_decode.quickdraft.RoundLadder {
+        return if (self.mtp_round_costs) |*costs| costs.ladder(self.attentionAt(kv_pos)) else null;
+    }
+
+    /// Records the time of a served round at `kv_pos` with `drafts` drafts (0: a plain step).
+    pub fn observeMtpRound(self: *MetalExecutor, kv_pos: u32, drafts: u32, ms: f32) void {
+        if (self.mtp_round_costs) |*costs| costs.observe(self.attentionAt(kv_pos), drafts, ms);
+    }
+
+    /// Times the MTP rounds once (or takes the ladder of the environment) on slot 0 before real traffic.
+    /// Slot 0 is reset cleanly afterward.
+    pub fn calibrateMtpRounds(self: *MetalExecutor, slot: u32, ple_ngram: ?*const ple_hash.NgramHash) void {
+        if (self.mtp_round_costs != null) return;
+        if (!self.verify_ready or self.activeDrafterKind() != .mtp) return;
         if (std.c.getenv("MLX_SERVE_QWEN4_ROUND_LADDER")) |raw| {
             const s = std.mem.trim(u8, std.mem.sliceTo(raw, 0), " \t\r\n");
             if (s.len > 0) {
                 if (spec_decode.quickdraft.RoundLadder.parseFixed(s)) |parsed| {
-                    self.round_ladder = parsed;
-                    return parsed;
+                    self.mtp_round_costs = .{ .startup = parsed, .pinned = true };
+                    return;
                 } else |_| {}
             }
         }
-        const max_d = @min(self.maxDraftTokens(), spec_decode.MAX_DRAFT_TOKENS);
-        if (max_d == 0 or slot >= self.slot_states.len) return null;
-
-        // Calibrate on a clean temporary reset of `slot` only when slot is idle (`kv_pos == 0`).
-        // Caller invokes this BEFORE prefill on the first speculative request so slot state is untouched.
-        if (self.slot_states[slot].kv_pos != 0) return null;
-        var tel: telemetry_mod.CallTelemetry = .{};
-        const seed_toks = [_]u32{ 1, 2, 3, 4 };
-
-        // 1) Measure plain M=1 decode latency (1 warmup + 4 timed reps).
-        var plain_ms_sum: f32 = 0;
-        var plain_ok: u32 = 0;
-        self.resetSlotState(slot);
-        _ = self.runForwardStep(slot, &seed_toks, .prefill, true, ple_ngram, &tel) catch {
-            self.resetSlotState(slot);
-            return null;
+        // Only an idle slot: the timing runs before the first prefill, so no request state is touched.
+        if (slot >= self.slot_states.len or self.slot_states[slot].kv_pos != 0) return;
+        const lad = self.timeMtpRounds(slot, ple_ngram) catch |err| {
+            std.debug.print("qwen4[round_ladder]: timing failed ({s}), requests run without drafts\n", .{@errorName(err)});
+            return;
         };
-        for (0..5) |rep| {
+        self.mtp_round_costs = .{ .startup = lad };
+        const d = &lad.drafts;
+        std.debug.print(
+            "qwen4[round_ladder]: route={s} plain_ms={d:.2} draft_ms=[{d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2}] block={d}\n",
+            .{ @tagName(self.active_route), lad.plain, d[1], d[2], d[3], d[4], d[5], d[6], d[7], lad.block },
+        );
+    }
+
+    /// The fastest of `REPS` steady rounds for each number of drafts, after one that is not counted.
+    fn timeMtpRounds(self: *MetalExecutor, slot: u32, ple_ngram: ?*const ple_hash.NgramHash) ExecutorError!spec_decode.quickdraft.RoundLadder {
+        const REPS = spec_decode.quickdraft.rounds.Timing.REPS;
+        const inf = std.math.inf(f32);
+        const seed_toks = [_]u32{ 1, 2, 3, 4 };
+        var tel: telemetry_mod.CallTelemetry = .{};
+        var lad: spec_decode.quickdraft.RoundLadder = .{
+            .plain = inf,
+            .copies = @splat(inf),
+            .drafts = @splat(inf),
+            .block = @min(self.maxDraftTokens(), spec_decode.MAX_DRAFT_TOKENS),
+        };
+        defer self.resetSlotState(slot);
+
+        self.resetSlotState(slot);
+        _ = try self.runForwardStep(slot, &seed_toks, .prefill, true, ple_ngram, &tel);
+        for (0..REPS + 1) |rep| {
             const one = [_]u32{@intCast(5 + rep)};
             const t0 = gpu_step.monotonicNowNs();
-            _ = self.runForwardStep(slot, &one, .decode_batch, true, ple_ngram, &tel) catch {
-                self.resetSlotState(slot);
-                return null;
-            };
+            _ = try self.runForwardStep(slot, &one, .decode_batch, true, ple_ngram, &tel);
             const ms: f32 = @floatCast(gpu_step.elapsedMs(t0, gpu_step.monotonicNowNs()));
-            if (rep > 0 and std.math.isFinite(ms) and ms > 0) {
-                plain_ms_sum += ms;
-                plain_ok += 1;
-            }
+            if (rep > 0) lad.plain = @min(lad.plain, ms);
         }
-        if (plain_ok == 0) {
-            self.resetSlotState(slot);
-            return null;
-        }
-        const plain_ms = plain_ms_sum / @as(f32, @floatFromInt(plain_ok));
+        lad.copies[0] = lad.plain;
 
-        // 2) Measure full MTP round latency (chained draft+verify + atomic commit) for k = 1..max_d.
-        var drafts_ms: [spec_decode.quickdraft.rounds.MAX_ROWS]f32 = @splat(std.math.inf(f32));
-        var copies_ms: [spec_decode.quickdraft.rounds.MAX_ROWS]f32 = @splat(std.math.inf(f32));
-        copies_ms[0] = plain_ms;
         var d_buf: [spec_decode.MAX_DRAFT_TOKENS]u32 = @splat(0);
         var a_buf: [spec_decode.MAX_VERIFY_TOKENS]u32 = @splat(0);
-        for (1..max_d + 1) |k| {
+        for (1..lad.block + 1) |k| {
             self.resetSlotState(slot);
-            _ = self.runForwardStep(slot, &seed_toks, .prefill, true, ple_ngram, &tel) catch {
-                self.resetSlotState(slot);
-                return null;
-            };
-            var ms_sum: f32 = 0;
-            var ms_ok: u32 = 0;
-            var cur_tok: u32 = 10;
-            var prev_verified = false;
-            for (0..4) |rep| {
+            _ = try self.runForwardStep(slot, &seed_toks, .prefill, true, ple_ngram, &tel);
+            var root: u32 = 10;
+            const first = try self.runGreedySpeculativeRound(slot, root, @intCast(k), d_buf[0..k], a_buf[0 .. k + 1], ple_ngram, &tel);
+            if (first.n_draft != k) return error.VerifyUnsupported;
+            for (0..REPS + 1) |rep| {
+                const committed = [_]u32{root};
+                root = a_buf[0];
                 const t0 = gpu_step.monotonicNowNs();
-                if (!prev_verified) {
-                    const rr = self.runGreedySpeculativeRound(slot, cur_tok, @intCast(k), d_buf[0..k], a_buf[0 .. k + 1], ple_ngram, &tel) catch {
-                        self.resetSlotState(slot);
-                        return null;
-                    };
-                    if (rr.n_draft == 0) {
-                        self.resetSlotState(slot);
-                        return null;
-                    }
-                }
-                const ctoks = [_]u32{cur_tok};
-                const next_tok_c = a_buf[0];
-                const fv = self.commitAndDraftVerifyNextMtp(
-                    slot,
-                    0,
-                    &ctoks,
-                    null,
-                    next_tok_c,
-                    @intCast(k),
-                    d_buf[0..k],
-                    a_buf[0 .. k + 1],
-                    ple_ngram,
-                    &tel,
-                ) catch {
-                    self.resetSlotState(slot);
-                    return null;
-                };
-                prev_verified = (fv.n_draft == k);
+                const next = try self.commitAndDraftVerifyNextMtp(slot, 0, &committed, null, root, @intCast(k), d_buf[0..k], a_buf[0 .. k + 1], ple_ngram, &tel);
                 const ms: f32 = @floatCast(gpu_step.elapsedMs(t0, gpu_step.monotonicNowNs()));
-                if (rep > 0 and std.math.isFinite(ms) and ms > 0) {
-                    ms_sum += ms;
-                    ms_ok += 1;
-                }
-                cur_tok = next_tok_c;
+                if (next.n_draft != k) return error.VerifyUnsupported;
+                if (rep > 0) lad.drafts[k] = @min(lad.drafts[k], ms);
             }
-            if (ms_ok == 0) {
-                self.resetSlotState(slot);
-                return null;
-            }
-            drafts_ms[k] = ms_sum / @as(f32, @floatFromInt(ms_ok));
         }
-        drafts_ms[0] = drafts_ms[1];
-        self.resetSlotState(slot);
-
-        const lad: spec_decode.quickdraft.RoundLadder = .{
-            .plain = plain_ms,
-            .copies = copies_ms,
-            .drafts = drafts_ms,
-            .block = max_d,
-        };
-        self.round_ladder = lad;
-        std.debug.print(
-            "qwen4[round_ladder]: route={s} plain_ms={d:.2} draft_ms=[{d:.2},{d:.2},{d:.2},{d:.2}] block={d}\n",
-            .{
-                @tagName(self.active_route),
-                lad.plain,
-                lad.drafts[1],
-                if (max_d >= 2) lad.drafts[2] else 0.0,
-                if (max_d >= 3) lad.drafts[3] else 0.0,
-                if (max_d >= 4) lad.drafts[4] else 0.0,
-                lad.block,
-            },
-        );
+        lad.drafts[0] = lad.drafts[1];
         return lad;
     }
 

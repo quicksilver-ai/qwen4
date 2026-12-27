@@ -74,6 +74,10 @@ fn nowNs() u64 {
     return @intCast(std.Io.Clock.awake.now(io).nanoseconds);
 }
 
+fn msSince(t0: u64) f32 {
+    return @as(f32, @floatFromInt(nowNs() -| t0)) / 1.0e6;
+}
+
 const QueuedReq = struct {
     id: u64,
     sink: Sink,
@@ -331,7 +335,7 @@ pub const Qwen4EngineRuntime = struct {
             (vtable_mod.activeDrafterKind(mh) orelse .mtp) == .mtp and
             !vtable_mod.usesDFlash2SelectorTree(mh))
         {
-            _ = vtable_mod.ensureMtpRoundLadder(mh, 0);
+            vtable_mod.calibrateMtpRounds(mh, 0);
         }
         const caps: Caps = .{
             .logprobs = true,
@@ -1459,6 +1463,14 @@ pub const Qwen4EngineRuntime = struct {
         return @min(self.internal_max_draft_tokens, vtable_mod.maxDraftAt(self.model_handle, kv_pos));
     }
 
+    /// Plans the next MTP round with the round times that hold at its position.
+    fn planMtpRound(self: *const Qwen4EngineRuntime, rs: *spec_decode.quickdraft.RoundSession) spec_decode.quickdraft.RoundPlan {
+        if (rs.policy == .controlled) {
+            if (vtable_mod.mtpRoundLadderAt(self.model_handle, rs.pos)) |ladder| rs.policy.controlled.ladder = ladder;
+        }
+        return rs.planRound() catch .plain;
+    }
+
     const SpecFallbackOutcome = union(enum) {
         continued: u32,
         stopped: Reason,
@@ -1497,6 +1509,7 @@ pub const Qwen4EngineRuntime = struct {
         }
         stats.rounds += 1;
         var d_logits: ?[]const f32 = null;
+        const t_plain0 = nowNs();
         const dv = vtable_mod.decodeStepSlice(self.model_handle, slot, cur_root, &d_logits);
         if (!dv.isOk()) {
             if (!clear_pending_plan) {
@@ -1512,6 +1525,9 @@ pub const Qwen4EngineRuntime = struct {
             return .{ .stopped = .cancelled };
         }
         const t1 = forced_tok orelse self.sampleNextToken(d_logits, req.sampling, rng);
+        if (round_sess_opt.* != null and forced_tok == null) {
+            vtable_mod.observeMtpRound(self.model_handle, kv_pos.* - 1, 0, msSince(t_plain0));
+        }
         _ = qd_sess.advancePlainStep(cur_root, t1, eos_tokens, rem) catch {
             if (!clear_pending_plan) {
                 if (round_sess_opt.*) |*rs| rs.clearPendingPlan();
@@ -1601,7 +1617,7 @@ pub const Qwen4EngineRuntime = struct {
         // Always take the ladder measured at engine open (for both cold and prefix-cached requests);
         // never calibrate on the request path. Without a ladder, `RoundSession` runs plain only.
         const mtp_ladder_opt: ?spec_decode.quickdraft.RoundLadder = if (use_spec and spec_drafter_kind == .mtp and !has_df2_tree)
-            vtable_mod.getMtpRoundLadder(self.model_handle)
+            vtable_mod.mtpRoundLadderAt(self.model_handle, @intCast(req.prompt.len))
         else
             null;
         const df2_win: usize = vtable_mod.dflash2SlidingWindow(self.model_handle);
@@ -2022,7 +2038,7 @@ pub const Qwen4EngineRuntime = struct {
                             const rplan = if (next_rs_plan_opt) |pre_plan| blk_pre: {
                                 next_rs_plan_opt = null;
                                 break :blk_pre pre_plan;
-                            } else rs.planRound() catch .plain;
+                            } else self.planMtpRound(rs);
                             switch (rplan) {
                                 .plain => {
                                     next_mtp_draft_opt = null;
@@ -2561,7 +2577,7 @@ pub const Qwen4EngineRuntime = struct {
                                     };
                                     rs_committed_early = true;
                                 }
-                                const pre_plan = rs.planRound() catch .plain;
+                                const pre_plan = self.planMtpRound(rs);
                                 next_rs_plan_opt = pre_plan;
                                 next_mtp_cap = switch (pre_plan) {
                                     .draft => |dr| @min(next_d_lim, dr.cap),
@@ -2615,6 +2631,7 @@ pub const Qwen4EngineRuntime = struct {
                                 &next_mtp_n,
                             );
                             if (v.isOk() and next_mtp_n > 0) {
+                                vtable_mod.observeMtpRound(self.model_handle, next_kv_pos, next_mtp_n, msSince(t_cm0));
                                 next_mtp_verified_opt = .{
                                     .tokens = next_mtp_buf,
                                     .verify_argmax = next_ver_buf,
@@ -2776,6 +2793,15 @@ pub const Qwen4EngineRuntime = struct {
                             },
                         );
                         logged_ple_summary = true;
+                        if (round_sess_opt != null) {
+                            if (vtable_mod.mtpRoundLadderAt(self.model_handle, kv_pos)) |ladder| {
+                                const d = &ladder.drafts;
+                                std.debug.print(
+                                    "qwen4[round_ms]: kv_pos={d} plain={d:.2} draft=[{d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2},{d:.2}] block={d}\n",
+                                    .{ kv_pos, ladder.plain, d[1], d[2], d[3], d[4], d[5], d[6], d[7], ladder.block },
+                                );
+                            }
+                        }
                     }
                 }
             }
