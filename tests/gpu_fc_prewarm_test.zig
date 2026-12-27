@@ -200,7 +200,7 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
             .k_dim = 2048,
         };
 
-        const expected_h8: usize = if (forward_dataflow.q2RerankK32Enabled()) 201 else 199;
+        const expected_h8: usize = if (forward_dataflow.q2RerankK32Enabled()) 198 else 196;
         const rt0 = runtimeCompileCount(ctx.dev);
         const t0 = gpu_step.monotonicNowNs();
         const n_h8 = try warmModelFixedFcPipelines(ctx.dev, &pcache, cfg, &w, null);
@@ -1327,6 +1327,7 @@ test "fc_dispatch: late specialization on prewarm miss succeeds from metallib wi
         const m_inds = try arena.allocTensor(&.{ 1, moe_tk }, .uint32);
         const m_scores = try arena.allocTensor(&.{ 1, moe_tk }, .bfloat16);
         const m_shared = try arena.allocTensor(&.{ 1, moe_h }, .bfloat16);
+        const m_sg_logit = try arena.allocTensor(&.{1}, .bfloat16);
         const m_act_rt = try arena.allocTensor(&.{ moe_tk, moe_i }, .bfloat16);
         const m_act_fc = try arena.allocTensor(&.{ moe_tk, moe_i }, .bfloat16);
         const m_y_rt = try arena.allocTensor(&.{ 1, moe_h }, .bfloat16);
@@ -1342,6 +1343,7 @@ test "fc_dispatch: late specialization on prewarm miss succeeds from metallib wi
         m_inds.hostSlice(u32).?[1] = 3;
         fill.bfSlice(&seed, m_scores);
         fill.bfSlice(&seed, m_shared);
+        fill.bfSlice(&seed, m_sg_logit);
 
         const qsa_spec_rt: turbonax_qsa.decode.DecodePartsSpec = .{
             .q = qsa_q, .k = qsa_k, .v = qsa_v, .blocks = qsa_bl, .pacc = qsa_pa_rt, .pml = qsa_ml_rt,
@@ -1354,7 +1356,7 @@ test "fc_dispatch: late specialization on prewarm miss succeeds from metallib wi
             .w_q = m_gu_w, .x_in = m_x, .scales = m_gu_s, .biases = m_gu_b, .inds = m_inds, .act_out = m_act_rt,
         };
         const s2_rt: qwen4_model.dispatch.Q4G64MoeDecodeS2SumSharedSpec = .{
-            .w_q = m_dn_w, .act_in = m_act_rt, .scales = m_dn_s, .biases = m_dn_b, .inds = m_inds, .scores = m_scores, .shared = m_shared, .y_out = m_y_rt,
+            .w_q = m_dn_w, .act_in = m_act_rt, .scales = m_dn_s, .biases = m_dn_b, .inds = m_inds, .scores = m_scores, .sh_down = m_shared, .sg_logit = m_sg_logit, .y_out = m_y_rt,
         };
 
         {

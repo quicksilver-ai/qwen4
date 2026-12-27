@@ -301,7 +301,8 @@ pub fn warmModelFixedFcPipelines(
                     if (gdn_hv == turbonax_gdn.norm_gate_rot.SUPPORTED_HV and gdn_dk == turbonax_gdn.norm_gate_rot.SUPPORTED_DV) {
                         st.has_gdn_norm_gate_rot = true;
                     }
-                } else if (gdn_hv > 0 and gdn_dk > 0 and (gdn_dk % 128) == 0) {
+                }
+                if (gdn_hv > 0 and gdn_dk > 0 and (gdn_dk % 128) == 0) {
                     var dup = false;
                     for (st.gdn_bf16_shapes.items) |x| {
                         if (x.hv == gdn_hv and x.dk == gdn_dk) {
@@ -431,8 +432,9 @@ pub fn warmModelFixedFcPipelines(
         if (turbonax_nax_int8.dispatch.isServedLmHeadPair(1, n_lm, k_lm, .bfloat16)) {
             try pushTask(alloc, &tasks, .{ .gemv = .{ .bm = 1, .n = n_lm, .k = k_lm, .y_dtype = .bfloat16 } });
         }
+        // F32 GEMV (`bm9..bm12`) is retired (`#201`); `linear_dispatch` chunks F32 rows at `<= 8`.
         var bm: u32 = 1;
-        while (bm <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM) : (bm += 1) {
+        while (bm <= 8) : (bm += 1) {
             if (turbonax_nax_int8.dispatch.isServedLmHeadPair(bm, n_lm, k_lm, .float32)) {
                 try pushTask(alloc, &tasks, .{ .gemv = .{ .bm = bm, .n = n_lm, .k = k_lm, .y_dtype = .float32 } });
             }

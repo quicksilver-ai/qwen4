@@ -1167,6 +1167,9 @@ pub fn loadLinearTensorWithQuant(
             };
 
             if (!spec.isQ4G64() and !isSupportedNaxBf16Affine(spec)) {
+                sink.setRefusalFmt("{s}: unsupported affine quant format bits={d} group_size={d} shape=[{d},{d}]", .{
+                    base, spec.bits, spec.group_size, w_rec.entry.shape[0], k_dim,
+                });
                 std.debug.print(
                     "qwen4[weight_validate]: tensor={s} validated as affine bits={d} group_size={d} (K={d}) — unsupported affine quant format\n",
                     .{ base, spec.bits, spec.group_size, k_dim },
