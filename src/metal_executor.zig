@@ -458,10 +458,6 @@ pub fn warmModelFixedFcPipelines(
         q2_rerank_lse: turbonax_nax_int8.q2_lm_head.Q2RerankBlkFcKey,
         hint8_rot_generic: struct { k: u32, out_dtype: qs.op_contract.DType },
         quant_b256_generic: u32,
-        gdn_d1d_tl1: turbonax_gdn.Decode1DispFcKey,
-        gdn_norm_gate_rot: turbonax_gdn.NormGateRotFcKey,
-        gdn_bf16_norm_gate: GdnBf16Key,
-        hc_l2_u2v: struct { bm: u32, with_inj: bool },
         hc_silu_quant_rf_part: struct { with_inj: bool, sk_cnt: u32 },
         qsa_decode_parts: turbonax_qsa.DecodePartsFcKey,
         qsa_prep_idx_q: struct { rope_dims: u32, use_offset: bool, qk_s1: u32, qk_s2: u32, pos_s0: u32 },
@@ -574,43 +570,6 @@ pub fn warmModelFixedFcPipelines(
     }
     for (st.quant_b256_ks.items) |k| {
         try pushTask(alloc, &tasks, .{ .quant_b256_generic = k });
-    }
-
-    // Tier-1 Rank 6: GdnDecode1DispCore tl=1 (joined qkvz=12288, separate a/b=32, z_off=8192).
-    if (st.has_gdn_d1d_joined and !cfg.gdn_state_f32) {
-        try pushTask(alloc, &tasks, .{ .gdn_d1d_tl1 = .{
-            .qs_stride = turbonax_gdn.graphs.SUPPORTED_QKV_STRIDE,
-            .ab_stride = turbonax_gdn.decode_1disp.SUPPORTED_HV,
-            .a_off = 0,
-            .b_off = 0,
-            .z_off = turbonax_gdn.graphs.SUPPORTED_Z_OFF,
-            .z_stride = turbonax_gdn.graphs.SUPPORTED_Z_STRIDE,
-            .eps_bits = @bitCast(cfg.rms_norm_eps),
-        } });
-    }
-
-    // Tier-2: GdnNormGateRotCore (z_off=0, z_stride=4096) & GdnBf16NormGateCore.
-    if (st.has_gdn_norm_gate_rot) {
-        try pushTask(alloc, &tasks, .{ .gdn_norm_gate_rot = .{
-            .hv = turbonax_gdn.norm_gate_rot.SUPPORTED_HV,
-            .z_off = 0,
-            .z_stride = turbonax_gdn.norm_gate_rot.SUPPORTED_ROW_DIM,
-            .eps_bits = @bitCast(cfg.rms_norm_eps),
-        } });
-    }
-    for (st.gdn_bf16_shapes.items) |g| {
-        try pushTask(alloc, &tasks, .{ .gdn_bf16_norm_gate = g });
-    }
-
-    // Tier-2: HcL2U2vCore (`bm=1..8`, `with_inj={false, true}`, `n_parts=4`, `inj_dim2=4`).
-    if (st.has_hc_l2_u2v and cfg.hc_count == 4 and cfg.hidden_size == 2048 and
-        @as(u32, @bitCast(cfg.rms_norm_eps)) == turbonax_hc.graphs.SUPPORTED_EPS_BITS)
-    {
-        var bm: u32 = 1;
-        while (bm <= turbonax_hc.graphs.SUPPORTED_L2_MAX_BM) : (bm += 1) {
-            try pushTask(alloc, &tasks, .{ .hc_l2_u2v = .{ .bm = bm, .with_inj = false } });
-            try pushTask(alloc, &tasks, .{ .hc_l2_u2v = .{ .bm = bm, .with_inj = true } });
-        }
     }
 
     // Rank 21 (prefill): HcSiluQuantRfPartCore (`with_inj={false, true}`, `sk_cnt=4`).
@@ -873,10 +832,6 @@ pub fn warmModelFixedFcPipelines(
                 .q2_rerank_lse => |rk| _ = try turbonax_nax_int8.q2_lm_head.prewarmQ2RerankBlkLseFc(d, pc, .float16, rk),
                 .hint8_rot_generic => |hr| _ = try turbonax_quant.prewarmHint8RotGenericFc(d, pc, hr.k, hr.out_dtype),
                 .quant_b256_generic => |k| _ = try turbonax_quant.prewarmQuantB256GenericFc(d, pc, k),
-                .gdn_d1d_tl1 => |dk| _ = try turbonax_gdn.prewarmDecode1DispTl1Fc(d, pc, dk),
-                .gdn_norm_gate_rot => |ng| _ = try turbonax_gdn.prewarmNormGateRotFc(d, pc, ng),
-                .gdn_bf16_norm_gate => |gb| _ = try turbonax_gdn.prewarmBf16GdnNormGateFc(d, pc, gb.hv, gb.dk),
-                .hc_l2_u2v => |hc| _ = try turbonax_hc.prewarmHcL2U2vFc(d, pc, hc.bm, hc.with_inj, turbonax_hc.l2_u2v.SUPPORTED_HC, turbonax_hc.l2_u2v.SUPPORTED_HC),
                 .hc_silu_quant_rf_part => |hs| _ = try turbonax_hc.prewarmHcSiluQuantRfPartFc(d, pc, hs.with_inj, hs.sk_cnt),
                 .qsa_decode_parts => |qp| _ = try turbonax_qsa.prewarmDecodePartsFc(d, pc, qp),
                 .qsa_prep_idx_q => |pi| _ = try turbonax_qsa.prewarmPrepIdxQFc(d, pc, pi.rope_dims, pi.use_offset, pi.qk_s1, pi.qk_s2, pi.pos_s0),
