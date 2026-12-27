@@ -319,3 +319,92 @@ test "model_weights: pack-driven quant reader loads Q4/Q6/Q8 affine formats and 
     const empty_qm = try qwen4.config.loadQuantConfigFromDir(testing.allocator, empty_dir);
     try testing.expect(empty_qm == null);
 }
+
+test "model_weights: refuses unaligned affine linear shapes at load with tensor name and shape" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cfg_json =
+        \\{
+        \\  "model_type": "qwen4_moe",
+        \\  "text_config": {
+        \\    "vocab_size": 64,
+        \\    "hidden_size": 2048,
+        \\    "num_hidden_layers": 1,
+        \\    "num_attention_heads": 16,
+        \\    "num_key_value_heads": 2,
+        \\    "head_dim": 128
+        \\  },
+        \\  "quantization": {
+        \\    "group_size": 64,
+        \\    "bits": 4,
+        \\    "mode": "affine",
+        \\    "language_model.model.layers.0.ok_sg_q8g64": {"bits": 8, "group_size": 64, "mode": "affine"},
+        \\    "language_model.model.layers.0.bad_k_q8g64": {"bits": 8, "group_size": 64, "mode": "affine"},
+        \\    "language_model.model.layers.0.bad_n_q8g128": {"bits": 8, "group_size": 128, "mode": "affine"},
+        \\    "language_model.model.layers.0.bad_n_q6g64": {"bits": 6, "group_size": 64, "mode": "affine"},
+        \\    "language_model.model.layers.0.bad_k_q6g64": {"bits": 6, "group_size": 64, "mode": "affine"}
+        \\  }
+        \\}
+    ;
+    // Logical shapes:
+    // - ok_sg_q8g64:  [1, 2048]  Q8-G64  (w=[1,512] u32,  s/b=[1,32] bf16)  -> accepted (N=1 allowed on Q8-G64)
+    // - bad_k_q8g64:  [64, 128]  Q8-G64  (w=[64,32] u32,  s/b=[64,2] bf16)  -> refused (K=128 % 256 != 0)
+    // - bad_n_q8g128: [32, 512]  Q8-G128 (w=[32,128] u32, s/b=[32,4] bf16)  -> refused (N=32 % 64 != 0)
+    // - bad_n_q6g64:  [32, 2048] Q6-G64  (w=[32,384] u32, s/b=[32,32] bf16) -> refused (N=32 % 64 != 0)
+    // - bad_k_q6g64:  [64, 256]  Q6-G64  (w=[64,48] u32,  s/b=[64,4] bf16)  -> refused (K=256 % 512 != 0)
+    const shard_hdr =
+        \\{"language_model.model.layers.0.ok_sg_q8g64.weight":{"dtype":"U32","shape":[1,512],"data_offsets":[0,2048]},
+        \\"language_model.model.layers.0.ok_sg_q8g64.scales":{"dtype":"BF16","shape":[1,32],"data_offsets":[2048,2112]},
+        \\"language_model.model.layers.0.ok_sg_q8g64.biases":{"dtype":"BF16","shape":[1,32],"data_offsets":[2112,2176]},
+        \\"language_model.model.layers.0.bad_k_q8g64.weight":{"dtype":"U32","shape":[64,32],"data_offsets":[2176,10368]},
+        \\"language_model.model.layers.0.bad_k_q8g64.scales":{"dtype":"BF16","shape":[64,2],"data_offsets":[10368,10624]},
+        \\"language_model.model.layers.0.bad_k_q8g64.biases":{"dtype":"BF16","shape":[64,2],"data_offsets":[10624,10880]},
+        \\"language_model.model.layers.0.bad_n_q8g128.weight":{"dtype":"U32","shape":[32,128],"data_offsets":[10880,27264]},
+        \\"language_model.model.layers.0.bad_n_q8g128.scales":{"dtype":"BF16","shape":[32,4],"data_offsets":[27264,27520]},
+        \\"language_model.model.layers.0.bad_n_q8g128.biases":{"dtype":"BF16","shape":[32,4],"data_offsets":[27520,27776]},
+        \\"language_model.model.layers.0.bad_n_q6g64.weight":{"dtype":"U32","shape":[32,384],"data_offsets":[27776,76928]},
+        \\"language_model.model.layers.0.bad_n_q6g64.scales":{"dtype":"BF16","shape":[32,32],"data_offsets":[76928,78976]},
+        \\"language_model.model.layers.0.bad_n_q6g64.biases":{"dtype":"BF16","shape":[32,32],"data_offsets":[78976,81024]},
+        \\"language_model.model.layers.0.bad_k_q6g64.weight":{"dtype":"U32","shape":[64,48],"data_offsets":[81024,93312]},
+        \\"language_model.model.layers.0.bad_k_q6g64.scales":{"dtype":"BF16","shape":[64,4],"data_offsets":[93312,93824]},
+        \\"language_model.model.layers.0.bad_k_q6g64.biases":{"dtype":"BF16","shape":[64,4],"data_offsets":[93824,94336]}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+    try writeSyntheticShard(tmp.dir, io, "model.safetensors", shard_hdr, 94336);
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(dir_path);
+
+    const cfg = try qwen4.config.parseConfigJson(testing.allocator, cfg_json);
+    var qm = (try qwen4.config.loadQuantConfigFromDir(testing.allocator, dir_path)).?;
+    defer qm.deinit();
+    var idx = try loader.indexCheckpointDir(testing.allocator, dir_path);
+    defer idx.deinit();
+
+    var refusal: qwen4.model_weights.Refusal = .{};
+    var sink = qwen4.model_weights.WeightSink.forPlan(&refusal);
+    var count: u32 = 0;
+    var bytes: u64 = 0;
+
+    // Q8-G64 with N=1, K=2048 (`shared_expert_gate`) loads cleanly.
+    const ok_sg = try qwen4.model_weights.loadLinearTensorWithQuant(&sink, &idx, "language_model.model.layers.0.ok_sg_q8g64", .oq4e, &qm, cfg.affine, &count, &bytes);
+    try testing.expect(ok_sg == .affine);
+
+    const cases = [_]struct { name: []const u8, shape: []const u8 }{
+        .{ .name = "language_model.model.layers.0.bad_k_q8g64", .shape = "[64,128]" },
+        .{ .name = "language_model.model.layers.0.bad_n_q8g128", .shape = "[32,512]" },
+        .{ .name = "language_model.model.layers.0.bad_n_q6g64", .shape = "[32,2048]" },
+        .{ .name = "language_model.model.layers.0.bad_k_q6g64", .shape = "[64,256]" },
+    };
+    for (cases) |c| {
+        refusal = .{};
+        try testing.expectError(
+            error.UnsupportedAffineQuantFormat,
+            qwen4.model_weights.loadLinearTensorWithQuant(&sink, &idx, c.name, .oq4e, &qm, cfg.affine, &count, &bytes),
+        );
+        const msg = refusal.slice();
+        try testing.expect(std.mem.indexOf(u8, msg, c.name) != null);
+        try testing.expect(std.mem.indexOf(u8, msg, c.shape) != null);
+    }
+}

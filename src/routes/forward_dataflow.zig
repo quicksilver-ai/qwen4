@@ -4780,7 +4780,7 @@ pub fn encodeOq4eQ2LmHeadGreedyArgmax(
     });
     enc.memoryBarrierBuffers();
 
-    const use_gemv = m_u32 <= 3 and k_u32 <= 2048;
+    const use_gemv = m_u32 == 1 and k_u32 <= 2048;
     const bn: u32 = if (use_gemv) 128 else 64;
     const num_tgs: u32 = if (use_gemv) q2m.numTgsForGemv(vocab) else q2m.numTgsForNaxSmallM(vocab);
     if (num_tgs < q2m.MIN_NUM_TGS) return error.InvalidShape;
