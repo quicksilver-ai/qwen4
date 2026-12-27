@@ -25,6 +25,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const qwen4 = @import("qwen4");
 const qwen4_model = @import("qwen4_model");
 const turbonax_quant = @import("turbonax_quant");
@@ -1120,18 +1121,18 @@ fn runFullAttnPrepSdpaCheck(ctx: *qs.Context, m_tot: i32) !void {
         .m_rows = @intCast(m_tot),
     });
     enc.memoryBarrierBuffers();
-    try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, try viewAt(q_raw, 0, &.{ m_tot * 16, 256 }, .bfloat16), qn, try viewAt(q_norm, 0, &.{ m_tot * 16, 256 }, .bfloat16), 1e-6, .fast_lossless);
-    try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, try viewAt(k_raw, 0, &.{ m_tot * 2, 256 }, .bfloat16), kn, try viewAt(k_norm, 0, &.{ m_tot * 2, 256 }, .bfloat16), 1e-6, .fast_lossless);
+    try qs_ops.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, try viewAt(q_raw, 0, &.{ m_tot * 16, 256 }, .bfloat16), qn, try viewAt(q_norm, 0, &.{ m_tot * 16, 256 }, .bfloat16), 1e-6, .fast_lossless);
+    try qs_ops.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, try viewAt(k_raw, 0, &.{ m_tot * 2, 256 }, .bfloat16), kn, try viewAt(k_norm, 0, &.{ m_tot * 2, 256 }, .bfloat16), 1e-6, .fast_lossless);
     enc.memoryBarrierBuffers();
     const q_bhsd = viewBhsdFromMhdLocal(q_norm, m_tot, 16, 256);
     const k_bhsd = viewBhsdFromMhdLocal(k_norm, m_tot, 2, 256);
     const v_bhsd = viewBhsdFromMhdLocal(v_raw, m_tot, 2, 256);
-    try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, q_bhsd, q_rot_a, 64, false, 10_000_000.0, 1.0, 0, .mlx);
-    try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, k_bhsd, k_rot_a, 64, false, 10_000_000.0, 1.0, 0, .mlx);
+    try qs_ops.ops.rope(ctx.dev, &ctx.pipelines, &enc, q_bhsd, q_rot_a, 64, false, 10_000_000.0, 1.0, 0, .mlx);
+    try qs_ops.ops.rope(ctx.dev, &ctx.pipelines, &enc, k_bhsd, k_rot_a, 64, false, 10_000_000.0, 1.0, 0, .mlx);
     enc.memoryBarrierBuffers();
-    try qs.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, k_rot_a, v_bhsd, kvk_a, kvv_a, 0);
+    try qs_ops.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, k_rot_a, v_bhsd, kvk_a, kvv_a, 0);
     enc.memoryBarrierBuffers();
-    try qs.mlx_sdpa_stock.dispatchFull(ctx.dev, &ctx.pipelines, &enc, q_rot_a, kvk_a, kvv_a, null, .{ 0, 0, 0 }, null, sdpa_a, scale, true, -1, true, 64, 32, 4, 2, .mlx_abi);
+    try qs_ops.mlx_sdpa_stock.dispatchFull(ctx.dev, &ctx.pipelines, &enc, q_rot_a, kvk_a, kvv_a, null, .{ 0, 0, 0 }, null, sdpa_a, scale, true, -1, true, 64, 32, 4, 2, .mlx_abi);
     enc.memoryBarrierBuffers();
 
     // Path B (tiled 32)
@@ -1141,7 +1142,7 @@ fn runFullAttnPrepSdpaCheck(ctx: *qs.Context, m_tot: i32) !void {
         const ru: usize = @intCast(row);
         const pr_sl = try viewAt(probe, 0, &.{ 1, 1, bm, 64 }, .float32);
         const an_sl = try viewAt(angles, 0, &.{ bm, 64 }, .float32);
-        try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc, pr_sl, try viewAt(an_sl, 0, &.{ 1, 1, bm, 64 }, .float32), 64, false, 10_000_000.0, 1.0, @intCast(row), .mlx);
+        try qs_ops.ops.rope(ctx.dev, &ctx.pipelines, &enc, pr_sl, try viewAt(an_sl, 0, &.{ 1, 1, bm, 64 }, .float32), 64, false, 10_000_000.0, 1.0, @intCast(row), .mlx);
         enc.memoryBarrierBuffers();
         const j_sl = try viewAt(qkvi, ru * 9856 * 2, &.{ bm, 9856 }, .bfloat16);
         const oq_sl = try viewAt(q_rot_b, 0, &.{ 1, 16, bm, 256 }, .bfloat16);
@@ -1163,7 +1164,7 @@ fn runFullAttnPrepSdpaCheck(ctx: *qs.Context, m_tot: i32) !void {
             .eps = 1e-6,
         });
         enc.memoryBarrierBuffers();
-        try qs.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, ok_sl, ov_sl, kvk_b, kvv_b, @intCast(row));
+        try qs_ops.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, ok_sl, ov_sl, kvk_b, kvv_b, @intCast(row));
         enc.memoryBarrierBuffers();
 
         var k_act = kvk_b;
@@ -1171,13 +1172,13 @@ fn runFullAttnPrepSdpaCheck(ctx: *qs.Context, m_tot: i32) !void {
         var v_act = kvv_b;
         v_act.shape[2] = row + bm;
         const out_sl = try viewAt(sdpa_b_tile, 0, &.{ 1, 16, bm, 256 }, .bfloat16);
-        try qs.mlx_sdpa_stock.dispatchFull(ctx.dev, &ctx.pipelines, &enc, oq_sl, k_act, v_act, null, .{ 0, 0, 0 }, null, out_sl, scale, true, -1, true, 64, 32, 4, 2, .mlx_abi);
+        try qs_ops.mlx_sdpa_stock.dispatchFull(ctx.dev, &ctx.pipelines, &enc, oq_sl, k_act, v_act, null, .{ 0, 0, 0 }, null, out_sl, scale, true, -1, true, 64, 32, 4, 2, .mlx_abi);
         enc.memoryBarrierBuffers();
         // Copy [1, 16, bm, 256] into [1, 16, m_tot, 256] at seq offset `row`
         for (0..16) |h_i| {
             const src_h = try viewAt(out_sl, h_i * @as(usize, @intCast(bm)) * 256 * 2, &.{ bm, 256 }, .bfloat16);
             const dst_h = try viewAt(sdpa_b_all, (h_i * @as(usize, @intCast(m_tot)) + ru) * 256 * 2, &.{ bm, 256 }, .bfloat16);
-            try qs.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, src_h, dst_h);
+            try qs_ops.ops.copyStrided(ctx.dev, &ctx.pipelines, &enc, src_h, dst_h);
         }
         enc.memoryBarrierBuffers();
         row += bm;
@@ -1220,7 +1221,7 @@ fn runFullAttnPrepSdpaCheck(ctx: *qs.Context, m_tot: i32) !void {
             const pr_sl = try viewAt(probe, 0, &.{ 1, 1, bm, 64 }, .float32);
             const an_sl = try viewAt(angles, 0, &.{ bm, 64 }, .float32);
             // Intentional defect: RoPE position offset reset to 0 on every chunk!
-            try qs.ops.rope(ctx.dev, &ctx.pipelines, &enc_b, pr_sl, try viewAt(an_sl, 0, &.{ 1, 1, bm, 64 }, .float32), 64, false, 10_000_000.0, 1.0, 0, .mlx);
+            try qs_ops.ops.rope(ctx.dev, &ctx.pipelines, &enc_b, pr_sl, try viewAt(an_sl, 0, &.{ 1, 1, bm, 64 }, .float32), 64, false, 10_000_000.0, 1.0, 0, .mlx);
             enc_b.memoryBarrierBuffers();
             _ = try turbonax_qsa.encodeAttnPrepJoinedKrawIdxQ(ctx.dev, &ctx.pipelines, &enc_b, .{
                 .j_all = try viewAt(qkvi, ru * 9856 * 2, &.{ bm, 9856 }, .bfloat16),
@@ -1236,7 +1237,7 @@ fn runFullAttnPrepSdpaCheck(ctx: *qs.Context, m_tot: i32) !void {
                 .eps = 1e-6,
             });
             enc_b.memoryBarrierBuffers();
-            try qs.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc_b, try viewAt(k_rot_b, 0, &.{ 1, 2, bm, 256 }, .bfloat16), try viewAt(v_b, 0, &.{ 1, 2, bm, 256 }, .bfloat16), kvk_bug, kvv_b, @intCast(rb));
+            try qs_ops.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc_b, try viewAt(k_rot_b, 0, &.{ 1, 2, bm, 256 }, .bfloat16), try viewAt(v_b, 0, &.{ 1, 2, bm, 256 }, .bfloat16), kvk_bug, kvv_b, @intCast(rb));
             enc_b.memoryBarrierBuffers();
             rb += bm;
         }
@@ -1767,12 +1768,12 @@ fn encodeCoopH8Range(
         .rmap = rmap,
         .act_sw = moe_mid,
     });
-    try qs.ops.fillU32(ctx.dev, &ctx.pipelines, enc, try viewAt(y2_acc, 0, &.{m * 2048}, .uint32), 0);
-    try qs.ops.fillU32(ctx.dev, &ctx.pipelines, enc, ovf_cnt, 0);
-    try qs.ops.fillU32(ctx.dev, &ctx.pipelines, enc, ht_key, 0);
-    try qs.ops.fillU32(ctx.dev, &ctx.pipelines, enc, try viewAt(ht_val, 0, &.{ht_val.shape[0]}, .uint32), 0);
-    try qs.ops.fillU32(ctx.dev, &ctx.pipelines, enc, ovf_bloom, 0);
-    try qs.ops.fillU32(ctx.dev, &ctx.pipelines, enc, ht_stat, 0);
+    try qs_ops.ops.fillU32(ctx.dev, &ctx.pipelines, enc, try viewAt(y2_acc, 0, &.{m * 2048}, .uint32), 0);
+    try qs_ops.ops.fillU32(ctx.dev, &ctx.pipelines, enc, ovf_cnt, 0);
+    try qs_ops.ops.fillU32(ctx.dev, &ctx.pipelines, enc, ht_key, 0);
+    try qs_ops.ops.fillU32(ctx.dev, &ctx.pipelines, enc, try viewAt(ht_val, 0, &.{ht_val.shape[0]}, .uint32), 0);
+    try qs_ops.ops.fillU32(ctx.dev, &ctx.pipelines, enc, ovf_bloom, 0);
+    try qs_ops.ops.fillU32(ctx.dev, &ctx.pipelines, enc, ht_stat, 0);
     enc.memoryBarrierBuffers();
     _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, enc, .{ .x = moe_mid, .q = moe_mid_q, .s = moe_mid_s, .variant = .moe_fast2 });
     enc.memoryBarrierBuffers();

@@ -18,6 +18,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const turbonax_hc = @import("turbonax_hc");
 const turbonax_gdn = @import("turbonax_gdn");
@@ -982,7 +983,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         const emb_tbl = try pf_arena.allocTensor(&.{ 16, 2048 }, .bfloat16);
         const emb_ids = try pf_arena.allocTensor(&.{3}, .int32);
         const emb_out = try pf_arena.allocTensor(&.{ 3, 4, 2048 }, .bfloat16);
-        try qs.ops.embedTakeTile(ctx.dev, &ctx.pipelines, &enc, emb_tbl, emb_ids, emb_out, 4);
+        try qs_ops.ops.embedTakeTile(ctx.dev, &ctx.pipelines, &enc, emb_tbl, emb_ids, emb_out, 4);
         // Capture `turbonax#119` + `#130` 16-way split QSA top-K select (nb >= 16,384, >= 64K context)
         // so long-context decode/verify/MTP hit `rt_jit == 0` without allocating a 64K synthetic KV cache.
         const split_nb: i32 = @intCast(turbonax_qsa.SELECT_SPLIT_MIN_NB);
@@ -1000,7 +1001,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         // Capture `cast(f32 -> bf16)` used by `encodeHint8LmHeadDirectF32Rounded` (`#84`).
         const cast_f32 = try pf_arena.allocTensor(&.{ 1, 256 }, .float32);
         const cast_bf16 = try pf_arena.allocTensor(&.{ 1, 256 }, .bfloat16);
-        try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, cast_f32, cast_bf16);
+        try qs_ops.ops.cast(ctx.dev, &ctx.pipelines, &enc, cast_f32, cast_bf16);
         enc.end();
         _ = try cb.commitAndWait();
     }
@@ -2336,7 +2337,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             k_row.shape[2] = 1;
             var v_row = try mp_vc.advanceBytes(0);
             v_row.shape[2] = 1;
-            try qs.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &oq2_enc, k_row, v_row, mp_dk, mp_dv, 0);
+            try qs_ops.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &oq2_enc, k_row, v_row, mp_dk, mp_dv, 0);
             oq2_enc.end();
             _ = try oq2_cb.commitAndWait();
         }

@@ -60,6 +60,7 @@ pub fn build(b: *std.Build) void {
     });
     const qs_mod = qs_dep.module("quicksilver");
     const fusion_mod = qs_dep.module("quickgroup_fusion");
+    const ops_host_mod = qs_dep.module("quickgroup_ops_host");
 
     // Shared support modules from the unified `quicksilver` pin (reusing `qs_dep`'s exact
     // `quickdraft`, `qslifecycle` [including KillableRef.release UAF fix 3eff3b084], and
@@ -68,7 +69,7 @@ pub fn build(b: *std.Build) void {
     const qslifecycle_mod = quickdraft_mod.import_table.get("qslifecycle").?;
     const fsopen_mod = qs_mod.import_table.get("fsopen").?;
     const quickformats_mod = qs_mod.import_table.get("quickformats").?;
-    const quickgroup_llm_mod = qs_mod.import_table.get("quickgroup_llm").?;
+    const quickgroup_llm_mod = qs_dep.module("quickgroup_llm");
     const abi_pb_mod = qs_mod.import_table.get("plugin_boundary").?;
     const abi_wf = b.addWriteFiles();
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/engine_abi.zig"), "engine_abi.zig");
@@ -190,6 +191,7 @@ pub fn build(b: *std.Build) void {
             .optimize = .Debug,
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
                 .{ .name = "fsopen", .module = fsopen_mod },
                 .{ .name = "quickengine_abi", .module = quickengine_abi_mod },
                 .{ .name = "quickdraft", .module = quickdraft_mod },
@@ -284,6 +286,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "quickgroup_llm", .module = quickgroup_llm_mod },
             .{ .name = "quickformats", .module = quickformats_mod },
@@ -633,6 +636,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
                 .{ .name = "quickdraft", .module = quickdraft_mod },
                 .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
                 .{ .name = "turbonax_dense_int8", .module = turbonax_dense_int8_mod },
@@ -699,6 +703,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
                 .{ .name = "qwen4", .module = qwen4_mod },
                 .{ .name = "turbonax_gdn", .module = turbonax_gdn_mod },
                 .{ .name = "turbonax_quant", .module = turbonax_quant_mod },
@@ -740,6 +745,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
                 .{ .name = "turbonax_quant", .module = turbonax_quant_mod },
                 .{ .name = "turbonax_gdn", .module = turbonax_gdn_mod },
                 .{ .name = "turbonax_hc", .module = turbonax_hc_mod },
@@ -877,6 +883,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
                 .{ .name = "qwen4_model", .module = qwen4_model_mod },
             },
         }),
@@ -932,6 +939,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
                 .{ .name = "qwen4", .module = qwen4_mod },
                 .{ .name = "qwen4_model", .module = qwen4_model_mod },
                 .{ .name = "turbonax_dflash2", .module = turbonax_dflash2_mod },
@@ -955,6 +963,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
                 .{ .name = "qwen4", .module = qwen4_mod },
                 .{ .name = "qwen4_model", .module = qwen4_model_mod },
             },
@@ -976,6 +985,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
                 .{ .name = "qwen4", .module = qwen4_mod },
                 .{ .name = "qwen4_model", .module = qwen4_model_mod },
             },
@@ -996,6 +1006,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
                 .{ .name = "qwen4", .module = qwen4_mod },
                 .{ .name = "qwen4_model", .module = qwen4_model_mod },
             },
@@ -1016,6 +1027,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
                 .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
                 .{ .name = "turbonax_qsa", .module = turbonax_qsa_mod },
                 .{ .name = "qwen4_model", .module = qwen4_model_mod },
@@ -1040,6 +1052,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
                 .{ .name = "quickmlx", .module = qs_dep.module("quickmlx") },
                 .{ .name = "qwen4_model", .module = qwen4_model_mod },
             },

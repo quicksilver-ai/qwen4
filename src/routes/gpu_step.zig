@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const turbonax_nax_bf16 = @import("turbonax_nax_bf16");
 const turbonax_qsa = @import("turbonax_qsa");
@@ -263,7 +264,7 @@ pub const RouterStepBinding = struct {
 };
 
 fn encodeRouterStep(ctx: *qs.Context, enc: *qs.Encoder, r: RouterStepBinding) !void {
-    try qs.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, enc, r.x_in, r.w_r, r.logits, .mlx);
+    try qs_ops.ops.bf16GemmNn(ctx.dev, &ctx.pipelines, enc, r.x_in, r.w_r, r.logits, .mlx);
     const w_sg_2d = try qs.Tensor.initContiguous(
         r.w_sg.mtlBuf(),
         r.w_sg.byteOffset(),
@@ -278,7 +279,7 @@ fn encodeRouterStep(ctx: *qs.Context, enc: *qs.Encoder, r: RouterStepBinding) !v
         &.{ r.x_in.shape[0], 1 },
         .bfloat16,
     );
-    try qs.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, enc, r.x_in, w_sg_2d, sg_2d, .mlx);
+    try qs_ops.ops.bf16GemmNt(ctx.dev, &ctx.pipelines, enc, r.x_in, w_sg_2d, sg_2d, .mlx);
     enc.memoryBarrierBuffers();
     _ = try qwen4_model.dispatch.encodeMoeRouterTopkMlx(ctx.dev, &ctx.pipelines, enc, .{
         .logits = r.logits,
