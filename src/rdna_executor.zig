@@ -45,6 +45,7 @@ const route_types = @import("routes/types.zig");
 const forward_dataflow = @import("routes/forward_dataflow.zig");
 pub const PromptLogitsSink = forward_dataflow.PromptLogitsSink;
 pub const rdna_contracts = @import("rdna_contracts.zig");
+pub const rdna_hsaco_abi = @import("rdna_hsaco_abi.zig");
 
 pub const MAX_PREFILL_CHUNK: u32 = rdna_plan.MAX_PREFILL_CHUNK;
 pub const MAX_DECODE_BATCH: u32 = rdna_plan.MAX_DECODE_BATCH;
@@ -110,7 +111,9 @@ pub const RdnaExecutorError = qs.Error || gguf.ParseError || rdna_dflash2.RdnaDF
     MemoryBudgetExceeded,
     HsacoBundleMissing,
     HsacoBundleReadFailed,
+    InvalidHsacoFormat,
     KernelSymbolMissing,
+    KernargSizeMismatch,
     TensorAddressMissing,
     NonFiniteLogits,
     PromptLogitsSinkFailed,
@@ -955,8 +958,15 @@ pub const REQUIRED_HSACO_KERNELS = [_][:0]const u8{
     "qs_fusion_rmsnorm_q8_f32",
     "qs_fusion_df_qk_norm_rope_f32",
     "qs_fusion_copy_strided_f32",
-    "qs_llm_greedy_argmax_f32",
+    "qs_fus__llm_greedy_argmax_f32",
 };
+
+comptime {
+    std.debug.assert(REQUIRED_HSACO_KERNELS.len == rdna_hsaco_abi.REQUIRED_HSACO_KERNEL_ABI.len);
+    for (REQUIRED_HSACO_KERNELS, rdna_hsaco_abi.REQUIRED_HSACO_KERNEL_ABI) |kname, abi| {
+        std.debug.assert(std.mem.eql(u8, kname, abi.name));
+    }
+}
 
 pub const StepReceipt = struct {
     cmd_bufs: u32 = 1,
@@ -1540,6 +1550,36 @@ pub const RdnaExecutor = struct {
             return error.HsacoBundleMissing;
         };
         defer allocator.free(hsaco_slice);
+
+        // Fail-closed load-time kernarg ABI verification (#186): compare every required kernel's
+        // declared visible kernarg size against the HSACO ELF64 metadata (rejects both too-short
+        // and too-long mismatches before any pipeline is compiled or dispatched).
+        var abi_mismatch: rdna_hsaco_abi.MismatchDetail = .{};
+        rdna_hsaco_abi.verifyKernargSizes(
+            allocator,
+            hsaco_slice,
+            &rdna_hsaco_abi.REQUIRED_HSACO_KERNEL_ABI,
+            &abi_mismatch,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidHsacoFormat => {
+                setRefusal("HSACO bundle {s} has invalid ELF64/AMDGPU metadata", .{hsaco_path_owned orelse arch.hsacoBundleFileName()});
+                return error.InvalidHsacoFormat;
+            },
+            error.KernelSymbolMissing => {
+                setRefusal("HSACO bundle {s} missing kernarg metadata for required kernel {s}", .{ hsaco_path_owned orelse arch.hsacoBundleFileName(), abi_mismatch.name });
+                return error.KernelSymbolMissing;
+            },
+            error.KernargSizeMismatch => {
+                setRefusal("HSACO bundle {s} kernarg ABI mismatch for {s}: host expects {d} B, HSACO declares {d} B", .{
+                    hsaco_path_owned orelse arch.hsacoBundleFileName(),
+                    abi_mismatch.name,
+                    abi_mismatch.expected_bytes,
+                    abi_mismatch.actual_bytes,
+                });
+                return error.KernargSizeMismatch;
+            },
+        };
 
         var pipelines: std.StringHashMapUnmanaged(qs.Pipeline) = .empty;
         errdefer {
@@ -3158,6 +3198,62 @@ pub fn encodeFinalLmHeadWith(
     }
 }
 
+/// Single-owner QSA indexer Q-prep + raw-K append + 4-token block pool (`#186`).
+/// Shared across prefill, decode, verify, and post-rewind continuation so every path
+/// follows the HF / llama.cpp / mlx-serve / Metal order:
+///   1. `qs_fusion_qsa_iprep_f32`: RMSNorm(q_norm) + partial NeoX RoPE(64) on query heads 0..3;
+///      append raw (pre-norm, pre-RoPE) indexer key head 4 to `ik_cache[pos0 .. pos0 + c)`.
+///   2. `qs_fusion_qsa_pool_f16`: for every 4-token block completed by `[pos0, pos0 + c)`
+///      (`blk_start = pos0 / 4 .. blk_end = (pos0 + c) / 4`), compute
+///      `F32 mean(4 raw keys) -> F32 RMSNorm(k_norm, eps) -> F32 partial NeoX RoPE(64, 4*b) -> F16`
+///      into `ip_f16[b]`.
+/// Because `ip_f16[b]` is always recomputed on token `4*b + 3` before `k_qsa_score` runs,
+/// rewinding inside or across a 4-token block boundary never exposes stale speculative pooled keys.
+/// Returns `nv_max = blk_end = (pos0 + c) / 4`.
+fn encodeQsaIndexPrepAndPoolWith(
+    sink: anytype,
+    iqk_off: usize,
+    iq_off: usize,
+    ik_off: usize,
+    ip_off: usize,
+    iqn_w: TensorRegion,
+    ikn_w: TensorRegion,
+    pos0: u32,
+    c: u32,
+    rope_theta: f32,
+    eps: f32,
+    iprep_no_barrier: bool,
+) !u32 {
+    {
+        var enc = if (iprep_no_barrier) try sink.beginNoBarrier() else try sink.begin();
+        const p_ip: QsaIprepParams = .{ .B = c, .pos0 = pos0, .rope_theta = rope_theta, .eps = eps };
+        try enc.setBuf(.scratch, iqk_off, 0);
+        try enc.setBuf(.scratch, iq_off, 1);
+        try enc.setBuf(.state, ik_off, 2);
+        try enc.setWeight(iqn_w, 3);
+        try enc.setVal(QsaIprepParams, &p_ip, 4);
+        try enc.launchId(.qs_fusion_qsa_iprep_f32, c * 5, 128);
+    }
+
+    const blk_start = pos0 / QSA_POOL_STRIDE;
+    const blk_end = (pos0 + c) / QSA_POOL_STRIDE;
+    if (blk_end > blk_start) {
+        var enc = try sink.begin();
+        const p_pl: QsaPoolF16Params = .{
+            .first_block = blk_start,
+            .n_blocks = blk_end - blk_start,
+            .rope_theta = rope_theta,
+            .eps = eps,
+        };
+        try enc.setBuf(.state, ip_off, 0);
+        try enc.setBuf(.state, ik_off, 1);
+        try enc.setWeight(ikn_w, 2);
+        try enc.setVal(QsaPoolF16Params, &p_pl, 3);
+        try enc.launchId(.qs_fusion_qsa_pool_f16, blk_end - blk_start, 128);
+    }
+    return blk_end;
+}
+
 pub fn encodeChunkedForwardWith(
     dctx: *const DispatchContext,
     sink: anytype,
@@ -3384,29 +3480,20 @@ pub fn encodeChunkedForwardWith(
                     try enc.setBuf(.scratch, @intCast(idx_offs.k_off), 5);
                     try enc.launchId(lb.pf_indexer_id, PrefillLaunchSpec.indexer_grid, PrefillLaunchSpec.gemm_wg);
                 }
-                {
-                    var enc = try sink.begin();
-                    const p_ip: QsaIprepParams = .{ .B = c, .pos0 = pos_offset, .rope_theta = dctx.cfg.rope_theta, .eps = dctx.cfg.rms_norm_eps };
-                    try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_iqk_off), 0);
-                    try enc.setBuf(.scratch, @intCast(mp.scratch_qsa_iq_off), 1);
-                    try enc.setBuf(.state, ik_off, 2);
-                    try enc.setWeight(try resolveLayerW(lb, lb.weights.indexer_q_norm, dctx, "blk.{d}.indexer.q_norm.weight", .{l}), 3);
-                    try enc.setWeight(try resolveLayerW(lb, lb.weights.indexer_k_norm, dctx, "blk.{d}.indexer.k_norm.weight", .{l}), 4);
-                    try enc.setVal(QsaIprepParams, &p_ip, 5);
-                    try enc.launchId(.qs_fusion_qsa_iprep_f32, c * 5, 128);
-                }
-
-                const blk_start = pos_offset / QSA_POOL_STRIDE;
-                const blk_end = (pos_offset + c) / QSA_POOL_STRIDE;
-                if (blk_end > blk_start) {
-                    var enc = try sink.begin();
-                    const p_pl: QsaPoolF16Params = .{ .first_block = blk_start, .n_blocks = blk_end - blk_start };
-                    try enc.setBuf(.state, ip_off, 0);
-                    try enc.setBuf(.state, ik_off, 1);
-                    try enc.setVal(QsaPoolF16Params, &p_pl, 2);
-                    try enc.launchId(.qs_fusion_qsa_pool_f16, blk_end - blk_start, 128);
-                }
-                const nv_max = blk_end;
+                const nv_max = try encodeQsaIndexPrepAndPoolWith(
+                    sink,
+                    @intCast(mp.scratch_qsa_iqk_off),
+                    @intCast(mp.scratch_qsa_iq_off),
+                    ik_off,
+                    ip_off,
+                    try resolveLayerW(lb, lb.weights.indexer_q_norm, dctx, "blk.{d}.indexer.q_norm.weight", .{l}),
+                    try resolveLayerW(lb, lb.weights.indexer_k_norm, dctx, "blk.{d}.indexer.k_norm.weight", .{l}),
+                    pos_offset,
+                    c,
+                    dctx.cfg.rope_theta,
+                    dctx.cfg.rms_norm_eps,
+                    false,
+                );
                 if (nv_max > QSA_KEEP_BLOCKS) {
                     {
                         var enc = try sink.begin();
@@ -4166,29 +4253,20 @@ fn encodeFastB8StepWith(
                     const sc_row_off: usize = @intCast(mp.scratch_qsa_scores_off + @as(u64, si) * score_stride * @sizeOf(f32));
 
                     // Disjoint inputs/outputs from `qs_fusion_qsa_qk_rope_f32` (both wait on the GEMV barrier above).
-                    {
-                        var enc = try sink.beginNoBarrier();
-                        const p_ip: QsaIprepParams = .{ .B = 1, .pos0 = tok_pos, .rope_theta = dctx.cfg.rope_theta, .eps = dctx.cfg.rms_norm_eps };
-                        try enc.setBuf(.scratch, iqk_row_off, 0);
-                        try enc.setBuf(.scratch, iq_row_off, 1);
-                        try enc.setBuf(.state, ik_off, 2);
-                        try enc.setWeight(iqn_w.?, 3);
-                        try enc.setWeight(ikn_w.?, 4);
-                        try enc.setVal(QsaIprepParams, &p_ip, 5);
-                        try enc.launchId(.qs_fusion_qsa_iprep_f32, 5, 128);
-                    }
-
-                    if ((tok_pos + 1) % QSA_POOL_STRIDE == 0) {
-                        var enc = try sink.begin();
-                        const blk_idx = tok_pos / QSA_POOL_STRIDE;
-                        const p_pl: QsaPoolF16Params = .{ .first_block = blk_idx, .n_blocks = 1 };
-                        try enc.setBuf(.state, ip_off, 0);
-                        try enc.setBuf(.state, ik_off, 1);
-                        try enc.setVal(QsaPoolF16Params, &p_pl, 2);
-                        try enc.launchId(.qs_fusion_qsa_pool_f16, 1, 128);
-                    }
-
-                    const nv_max = (tok_pos + 1) / QSA_POOL_STRIDE;
+                    const nv_max = try encodeQsaIndexPrepAndPoolWith(
+                        sink,
+                        iqk_row_off,
+                        iq_row_off,
+                        ik_off,
+                        ip_off,
+                        iqn_w.?,
+                        ikn_w.?,
+                        tok_pos,
+                        1,
+                        dctx.cfg.rope_theta,
+                        dctx.cfg.rms_norm_eps,
+                        true,
+                    );
                     if (nv_max > QSA_KEEP_BLOCKS) {
                         {
                             var enc = try sink.begin();
@@ -4680,7 +4758,7 @@ fn encodeFastB8StepWith(
             try enc.setDfBuf(.df_scratch, @intCast(df.sp.argmax_idx_off), 1);
             try enc.setDfBuf(.df_scratch, @intCast(df.sp.argmax_val_off), 2);
             try enc.setVal(QsArgmaxParams, &p_am, 3);
-            try enc.launch("qs_llm_greedy_argmax_f32", b, 256);
+            try enc.launch("qs_fus__llm_greedy_argmax_f32", b, 256);
         }
     }
 }
@@ -5676,7 +5754,7 @@ test "rdna_executor (#199): DFlash-2 prefill tap, absorb, draft, and verify chai
             1e-6,
         );
         try std.testing.expectEqual(@as(usize, 98), sink.records.items.len);
-        try std.testing.expectEqualStrings("qs_llm_greedy_argmax_f32", sink.records.items[97].kernel);
+        try std.testing.expectEqualStrings("qs_fus__llm_greedy_argmax_f32", sink.records.items[97].kernel);
     }
 
     // 4. Verify chain (b=8) with tap capture into target_state + greedy argmax into df_scratch.
@@ -5690,7 +5768,7 @@ test "rdna_executor (#199): DFlash-2 prefill tap, absorb, draft, and verify chai
         for (sink.records.items) |r| {
             if (std.mem.eql(u8, r.kernel, "qs_fusion_copy_strided_f32") and
                 r.buf_slots[0] != null and r.buf_slots[0].?.kind == .state) saw_verify_tap += 1;
-            if (std.mem.eql(u8, r.kernel, "qs_llm_greedy_argmax_f32")) saw_argmax += 1;
+            if (std.mem.eql(u8, r.kernel, "qs_fus__llm_greedy_argmax_f32")) saw_argmax += 1;
         }
         try std.testing.expectEqual(@as(u32, 2), saw_verify_tap);
         try std.testing.expectEqual(@as(u32, 1), saw_argmax);

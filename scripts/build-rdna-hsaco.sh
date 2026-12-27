@@ -4,21 +4,28 @@
 #
 # Links all Form B native RDNA assembly kernels (`rdna_matmul`, `rdna_moe`, `rdna_recurrent`,
 # `rdna_attn`, `rdna_sampling`, `rdna_drafter`) and all Form A portable C++14 kernels
-# (`fusion`, `formats`, `llm`) from a `quicksilver` tree into a single verified AMDGPU COv6
+# (`fusion`, `formats`, `llm`, including Quicksilver's KGDAG-generated
+# `qs_fus__llm_greedy_argmax_f32`) from a `quicksilver` tree into a single verified AMDGPU COv6
 # HSACO archive (`qwen4_rdna_<chip>.hsaco`) for `gfx1151` (Strix Halo) or `gfx1201` (R9700).
 #
 # Usage:
-#   scripts/build-rdna-hsaco.sh <quicksilver_root> <gfx1151|gfx1201> <output.hsaco>
+#   scripts/build-rdna-hsaco.sh <quicksilver_root> <gfx1151|gfx1201> <output.hsaco> [argmax_unit.qk.hpp]
+#
+# If `[argmax_unit.qk.hpp]` is omitted and `zig` is installed, this script generates
+# `qs_fus__llm_greedy_argmax_f32` directly from `<quicksilver_root>` via `qs-fusion-gen`.
+# On hosts without `zig`, generate it once from `qwen4` with `zig build rdna-argmax-unit`
+# (`zig-out/share/qs_fus__llm_greedy_argmax_f32.qk.hpp`) and pass it as the 4th argument.
 set -euo pipefail
 
-if [ "$#" -ne 3 ]; then
-    echo "usage: $0 <quicksilver_root> <gfx1151|gfx1201> <output.hsaco>" >&2
+if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
+    echo "usage: $0 <quicksilver_root> <gfx1151|gfx1201> <output.hsaco> [argmax_unit.qk.hpp]" >&2
     exit 2
 fi
 
 QS_ROOT="$1"
 CHIP="$2"
 OUT_HSACO="$3"
+ARGMAX_UNIT="${4:-}"
 
 case "$CHIP" in
     gfx1151|gfx1201) ;;
@@ -28,10 +35,40 @@ case "$CHIP" in
         ;;
 esac
 
-CLANG="${CLANG:-$(command -v clang-19 || command -v clang)}"
-LLVM_MC="${LLVM_MC:-$(command -v llvm-mc-19 || command -v llvm-mc)}"
-LD_LLD="${LD_LLD:-$(command -v ld.lld-19 || command -v ld.lld)}"
-LLVM_READELF="${LLVM_READELF:-$(command -v llvm-readelf-19 || command -v llvm-readelf)}"
+if [ ! -f "$QS_ROOT/src/metal/qs_nonfinite.h" ]; then
+    echo "error: missing required header: $QS_ROOT/src/metal/qs_nonfinite.h" >&2
+    exit 1
+fi
+
+# Resolve a matched LLVM toolchain (`clang` + `llvm-mc` + `ld.lld` + `llvm-readelf`) from
+# the same bin directory so assembler directives always match the compiler version.
+if [ -z "${CLANG:-}" ]; then
+    if command -v clang-19 >/dev/null 2>&1; then
+        CLANG="$(command -v clang-19)"
+    elif [ -x /opt/rocm/llvm/bin/clang ]; then
+        CLANG="/opt/rocm/llvm/bin/clang"
+    else
+        CLANG="$(command -v clang)"
+    fi
+fi
+LLVM_BIN_DIR="$(dirname "$CLANG")"
+LLVM_SUFFIX=""
+case "$(basename "$CLANG")" in
+    clang-*) LLVM_SUFFIX="-${CLANG##*-}" ;;
+esac
+resolve_llvm_tool() {
+    local name="$1"
+    if [ -x "$LLVM_BIN_DIR/${name}${LLVM_SUFFIX}" ]; then
+        printf '%s\n' "$LLVM_BIN_DIR/${name}${LLVM_SUFFIX}"
+    elif [ -x "$LLVM_BIN_DIR/${name}" ]; then
+        printf '%s\n' "$LLVM_BIN_DIR/${name}"
+    else
+        command -v "${name}${LLVM_SUFFIX}" || command -v "$name"
+    fi
+}
+LLVM_MC="${LLVM_MC:-$(resolve_llvm_tool llvm-mc)}"
+LD_LLD="${LD_LLD:-$(resolve_llvm_tool ld.lld)}"
+LLVM_READELF="${LLVM_READELF:-$(resolve_llvm_tool llvm-readelf)}"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -67,12 +104,27 @@ done
 FORM_A_UNITS=(
     "packages/groups/formats/kernels/qs_formats_quant.qk.hpp"
     "packages/groups/llm/kernels/qs_llm_argmax_partials.qk.hpp"
-    "packages/groups/llm/kernels/qs_llm_core.qk.hpp"
     "packages/groups/fusion/kernels/qs_fusion_moe_group_dedup.qk.hpp"
     "packages/groups/fusion/kernels/qs_fusion_head_pick.qk.hpp"
     "packages/groups/fusion/kernels/qs_fusion_rdna_decode_ops.qk.hpp"
     "packages/groups/fusion/kernels/qs_fusion_rdna_qwen4_aux.qk.hpp"
 )
+
+compile_form_a() {
+    local src="$1"
+    local base="$2"
+    local s_out="$TMP_DIR/${base}.s"
+    local obj="$TMP_DIR/${base}.o"
+    "$CLANG" -x hip --offload-arch="$CHIP" --cuda-device-only --no-offload-new-driver \
+        -S -nogpulib -nogpuinc -O3 -Wall -Wextra -Werror \
+        -fno-fast-math -ffp-contract=off \
+        -I "$QS_ROOT/packages/groups/common/include" \
+        -I "$QS_ROOT/src/metal" \
+        -I "$(dirname "$src")" \
+        "$src" -o "$s_out"
+    "$LLVM_MC" -triple=amdgcn-amd-amdhsa -mcpu="$CHIP" -filetype=obj "$s_out" -o "$obj"
+    OBJS+=("$obj")
+}
 
 for rel in "${FORM_A_UNITS[@]}"; do
     src="$QS_ROOT/$rel"
@@ -80,24 +132,45 @@ for rel in "${FORM_A_UNITS[@]}"; do
         echo "error: missing Form A kernel unit: $src" >&2
         exit 1
     fi
-    base="forma_$(basename "$rel" .qk.hpp)"
-    s_out="$TMP_DIR/${base}.s"
-    obj="$TMP_DIR/${base}.o"
-    "$CLANG" -x hip --offload-arch="$CHIP" --cuda-device-only --no-offload-new-driver \
-        -S -nogpulib -nogpuinc -O3 -Wall -Wextra -Werror \
-        -fno-fast-math -ffp-contract=off \
-        -I "$QS_ROOT/packages/groups/common/include" \
-        -I "$(dirname "$src")" \
-        "$src" -o "$s_out"
-    "$LLVM_MC" -triple=amdgcn-amd-amdhsa -mcpu="$CHIP" -filetype=obj "$s_out" -o "$obj"
-    OBJS+=("$obj")
+    compile_form_a "$src" "forma_$(basename "$rel" .qk.hpp)"
 done
+
+# 2b. Compile Quicksilver's KGDAG-generated `qs_fus__llm_greedy_argmax_f32` unit
+if [ -n "$ARGMAX_UNIT" ]; then
+    if [ ! -f "$ARGMAX_UNIT" ]; then
+        echo "error: missing generated argmax unit: $ARGMAX_UNIT" >&2
+        exit 1
+    fi
+else
+    if ! command -v zig >/dev/null 2>&1; then
+        echo "error: zig not in PATH and no 4th arg [argmax_unit.qk.hpp] provided; run 'zig build rdna-argmax-unit' in qwen4 and pass zig-out/share/qs_fus__llm_greedy_argmax_f32.qk.hpp" >&2
+        exit 1
+    fi
+    GEN_DIR="$TMP_DIR/qs_fusion_gen_out"
+    ONLY_LIST="$TMP_DIR/argmax_only.txt"
+    printf 'qs_fus__llm_greedy_argmax_f32\n' > "$ONLY_LIST"
+    (cd "$QS_ROOT" && zig build qs-fusion-gen -Dprecompile-metal=false --prefix "$TMP_DIR/qs_prefix")
+    "$TMP_DIR/qs_prefix/bin/qs-fusion-gen" --device-msl "$GEN_DIR" \
+        --backend metal --only-file "$ONLY_LIST" \
+        "$QS_ROOT/packages/groups/llm/kernels/llm_core.qkh.hpp"
+    ARGMAX_UNIT="$GEN_DIR/llm_greedy_argmax_f32_metal.metal"
+    if [ ! -f "$ARGMAX_UNIT" ]; then
+        echo "error: qs-fusion-gen did not emit $ARGMAX_UNIT" >&2
+        exit 1
+    fi
+fi
+
+if ! grep -q "qs_fus__llm_greedy_argmax_f32" "$ARGMAX_UNIT"; then
+    echo "error: argmax unit '$ARGMAX_UNIT' does not define qs_fus__llm_greedy_argmax_f32" >&2
+    exit 1
+fi
+compile_form_a "$ARGMAX_UNIT" "forma_qs_fus__llm_greedy_argmax_f32"
 
 # 3. Link single AOT HSACO bundle
 mkdir -p "$(dirname "$OUT_HSACO")"
 "$LD_LLD" -shared "${OBJS[@]}" -o "$OUT_HSACO"
 
-# 4. Verify all 74 required Qwen4 + DFlash-2 kernel symbols are present in the final HSACO
+# 4. Verify all 77 required Qwen4 + DFlash-2 kernel symbols are present in the final HSACO
 REQUIRED_SYMBOLS=(
     pf_gemm_gdn_in_c512 pf_gemm_gdn_in_q8_c512 pf_gemm_gdn_ba_c512
     pf_gemm_qsa_in_c512 pf_gemm_qsa_in_q8_c512 pf_gemm_out_c512 pf_gemm_out_q8_c512
@@ -122,7 +195,7 @@ REQUIRED_SYMBOLS=(
     qs_fusion_qsa_qk_rope_f32 qs_fusion_qsa_iprep_f32 qs_fusion_qsa_pool_f16
     qs_fusion_moe_router_f32 qs_fusion_swiglu_q8_f32 qs_fusion_rowdot_f32
     qs_fusion_gemv_bf16_f32 qs_fusion_gemv_f32_f32 qs_fusion_rmsnorm_q8_f32 qs_fusion_df_qk_norm_rope_f32
-    qs_fusion_copy_strided_f32 qs_llm_greedy_argmax_f32
+    qs_fusion_copy_strided_f32 qs_fus__llm_greedy_argmax_f32
 )
 
 SYMS="$("$LLVM_READELF" --dyn-syms "$OUT_HSACO" | awk '{print $NF}')"

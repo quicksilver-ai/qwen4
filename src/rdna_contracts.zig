@@ -252,7 +252,7 @@ pub const DISPATCHED_TRUNK_KERNELS = [_][:0]const u8{
     "qs_fusion_swiglu_q8_f32",
     "qs_fusion_rmsnorm_q8_f32",
     "qs_fusion_df_qk_norm_rope_f32",
-    "qs_llm_greedy_argmax_f32",
+    "qs_fus__llm_greedy_argmax_f32",
 };
 
 // ── Shared `op_contract` constructors & slice validators ─────────────────────
@@ -2113,10 +2113,10 @@ fn validateQsaQkRope(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot, gr
     });
 }
 
-const QsaIprepArg = enum(u8) { iqk_in, iq_out, ik_cache, q_norm, k_norm };
+const QsaIprepArg = enum(u8) { iqk_in, iq_out, ik_cache, q_norm };
 const QsaIprepScalars = struct { iqk: u64, iq: u64, ik: u64, norm: u64 };
 fn validateQsaIprepDims(_: *const op_contract.Facts(QsaIprepArg), s: QsaIprepScalars) op_contract.Error!op_contract.Need(QsaIprepArg, void) {
-    return .{ .dims = {}, .elems = .init(.{ .iqk_in = s.iqk, .iq_out = s.iq, .ik_cache = s.ik, .q_norm = s.norm, .k_norm = s.norm }) };
+    return .{ .dims = {}, .elems = .init(.{ .iqk_in = s.iqk, .iq_out = s.iq, .ik_cache = s.ik, .q_norm = s.norm }) };
 }
 const QSA_IPREP_CONTRACT: op_contract.OpContract(QsaIprepArg, RdnaRoute, QsaIprepScalars, void) = .{
     .args = .init(.{
@@ -2124,7 +2124,6 @@ const QSA_IPREP_CONTRACT: op_contract.OpContract(QsaIprepArg, RdnaRoute, QsaIpre
         .iq_out = makeArg(.buffer_wo, null),
         .ik_cache = makeArg(.buffer_wo, null),
         .q_norm = makeArg(.buffer_ro, null),
-        .k_norm = makeArg(.buffer_ro, null),
     }),
     .kernels = .init(.{ .rdna4 = &.{"qs_fusion_qsa_iprep_f32"} }),
     .index = indexI64(),
@@ -2132,13 +2131,12 @@ const QSA_IPREP_CONTRACT: op_contract.OpContract(QsaIprepArg, RdnaRoute, QsaIpre
 };
 
 fn validateQsaIprep(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot, grid_x: u32) op_contract.Error!ValidatedDispatch {
-    try requireArity(slots, 6);
+    try requireArity(slots, 5);
     const biqk = try readBufSlot(slots, 0);
     const biq = try readBufSlot(slots, 1);
     const bik = try readBufSlot(slots, 2);
     const bqn = try readBufSlot(slots, 3);
-    const bkn = try readBufSlot(slots, 4);
-    const p = try readValSlot(QsaIprepParams, slots, 5);
+    const p = try readValSlot(QsaIprepParams, slots, 4);
     if (p.B == 0 or !std.math.isFinite(p.rope_theta) or p.rope_theta <= 0.0 or !std.math.isFinite(p.eps) or p.eps <= 0.0) {
         return error.InvalidShape;
     }
@@ -2154,7 +2152,6 @@ fn validateQsaIprep(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot, gri
         .iq_out = try checkedBufFacts(arenas, biq, iq_b, 4, true),
         .ik_cache = try checkedBufFacts(arenas, bik, ik_b, 4, true),
         .q_norm = try checkedBufFacts(arenas, bqn, norm_b, 4, false),
-        .k_norm = try checkedBufFacts(arenas, bkn, norm_b, 4, false),
     });
     return op_contract.validate(&QSA_IPREP_CONTRACT, .rdna4, &facts, .{
         .iqk = iqk_b,
@@ -2164,34 +2161,43 @@ fn validateQsaIprep(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot, gri
     });
 }
 
-const QsaPoolArg = enum(u8) { ip_f16, ik_cache };
-const QsaPoolScalars = struct { ip: u64, ik: u64 };
+const QsaPoolArg = enum(u8) { ip_f16, ik_cache, k_norm };
+const QsaPoolScalars = struct { ip: u64, ik: u64, norm: u64 };
 fn validateQsaPoolDims(_: *const op_contract.Facts(QsaPoolArg), s: QsaPoolScalars) op_contract.Error!op_contract.Need(QsaPoolArg, void) {
-    return .{ .dims = {}, .elems = .init(.{ .ip_f16 = s.ip, .ik_cache = s.ik }) };
+    return .{ .dims = {}, .elems = .init(.{ .ip_f16 = s.ip, .ik_cache = s.ik, .k_norm = s.norm }) };
 }
 const QSA_POOL_F16_CONTRACT: op_contract.OpContract(QsaPoolArg, RdnaRoute, QsaPoolScalars, void) = .{
-    .args = .init(.{ .ip_f16 = makeArg(.buffer_wo, null), .ik_cache = makeArg(.buffer_ro, null) }),
+    .args = .init(.{
+        .ip_f16 = makeArg(.buffer_wo, null),
+        .ik_cache = makeArg(.buffer_ro, null),
+        .k_norm = makeArg(.buffer_ro, null),
+    }),
     .kernels = .init(.{ .rdna4 = &.{"qs_fusion_qsa_pool_f16"} }),
     .index = indexI64(),
     .dims = validateQsaPoolDims,
 };
 
 fn validateQsaPoolF16(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot, grid_x: u32) op_contract.Error!ValidatedDispatch {
-    try requireArity(slots, 3);
+    try requireArity(slots, 4);
     const bip = try readBufSlot(slots, 0);
     const bik = try readBufSlot(slots, 1);
-    const p = try readValSlot(QsaPoolF16Params, slots, 2);
-    if (p.n_blocks == 0 or grid_x != p.n_blocks) return error.InvalidShape;
+    const bkn = try readBufSlot(slots, 2);
+    const p = try readValSlot(QsaPoolF16Params, slots, 3);
+    if (p.n_blocks == 0 or grid_x != p.n_blocks or !std.math.isFinite(p.rope_theta) or p.rope_theta <= 0.0 or !std.math.isFinite(p.eps) or p.eps <= 0.0) {
+        return error.InvalidShape;
+    }
     // u32 wrap check matching Metal #118 QSA_POOL_K_PREP_CONTRACT.
     const end_blk = std.math.add(u32, p.first_block, p.n_blocks) catch return error.InvalidShape;
     const end_tok = std.math.mul(u32, end_blk, @intCast(QSA_POOL_STRIDE)) catch return error.InvalidShape;
     const ip_b = try op_contract.checkedMulU64(end_blk, 128 * 2);
     const ik_b = try op_contract.checkedMulU64(end_tok, 128 * 4);
+    const norm_b = 128 * 4;
     const facts: op_contract.Facts(QsaPoolArg) = .init(.{
         .ip_f16 = try checkedBufFacts(arenas, bip, ip_b, 2, true),
         .ik_cache = try checkedBufFacts(arenas, bik, ik_b, 4, false),
+        .k_norm = try checkedBufFacts(arenas, bkn, norm_b, 4, false),
     });
-    return op_contract.validate(&QSA_POOL_F16_CONTRACT, .rdna4, &facts, .{ .ip = ip_b, .ik = ik_b });
+    return op_contract.validate(&QSA_POOL_F16_CONTRACT, .rdna4, &facts, .{ .ip = ip_b, .ik = ik_b, .norm = norm_b });
 }
 
 const MoeRouterArg = enum(u8) { topk_ids, topk_w, logits };
@@ -2897,7 +2903,7 @@ fn validateDfQkNormRope(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot,
     return error.InvalidShape;
 }
 
-// `qs_llm_greedy_argmax_f32` (4 slots: logits, out_idx, out_val, ArgmaxParams; grid = B, wg = 256)
+// `qs_fus__llm_greedy_argmax_f32` (4 slots: logits, out_idx, out_val, ArgmaxParams; grid = B, wg = 256)
 const GreedyArgmaxArg = enum(u8) { logits, out_idx, out_val };
 const GreedyArgmaxScalars = struct { logits_b: u64, out_b: u64 };
 fn validateGreedyArgmaxDims(_: *const op_contract.Facts(GreedyArgmaxArg), s: GreedyArgmaxScalars) op_contract.Error!op_contract.Need(GreedyArgmaxArg, void) {
@@ -2909,7 +2915,7 @@ const GREEDY_ARGMAX_CONTRACT: op_contract.OpContract(GreedyArgmaxArg, RdnaRoute,
         .out_idx = makeArg(.buffer_wo, null),
         .out_val = makeArg(.buffer_wo, null),
     }),
-    .kernels = .init(.{ .rdna4 = &.{"qs_llm_greedy_argmax_f32"} }),
+    .kernels = .init(.{ .rdna4 = &.{"qs_fus__llm_greedy_argmax_f32"} }),
     .index = indexI64(),
     .dims = validateGreedyArgmaxDims,
 };
@@ -3003,7 +3009,7 @@ pub const KernelId = enum {
     qs_fusion_swiglu_q8_f32,
     qs_fusion_rmsnorm_q8_f32,
     qs_fusion_df_qk_norm_rope_f32,
-    qs_llm_greedy_argmax_f32,
+    qs_fus__llm_greedy_argmax_f32,
 };
 
 const KERNEL_MAP = std.StaticStringMap(KernelId).initComptime(.{
@@ -3076,7 +3082,7 @@ const KERNEL_MAP = std.StaticStringMap(KernelId).initComptime(.{
     .{ "qs_fusion_swiglu_q8_f32", .qs_fusion_swiglu_q8_f32 },
     .{ "qs_fusion_rmsnorm_q8_f32", .qs_fusion_rmsnorm_q8_f32 },
     .{ "qs_fusion_df_qk_norm_rope_f32", .qs_fusion_df_qk_norm_rope_f32 },
-    .{ "qs_llm_greedy_argmax_f32", .qs_llm_greedy_argmax_f32 },
+    .{ "qs_fus__llm_greedy_argmax_f32", .qs_fus__llm_greedy_argmax_f32 },
 });
 
 pub const OffsetWidth = enum(u8) {
@@ -3172,7 +3178,7 @@ pub const KERNEL_SPECS: std.enums.EnumArray(KernelId, KernelSpec) = .init(.{
     .qs_fusion_swiglu_q8_f32 = .{ .wg_x = 256, .offset_width = .u64_elems },
     .qs_fusion_rmsnorm_q8_f32 = .{ .wg_x = 256, .offset_width = .u64_elems },
     .qs_fusion_df_qk_norm_rope_f32 = .{ .wg_x = 128, .offset_width = .u64_elems },
-    .qs_llm_greedy_argmax_f32 = .{ .wg_x = 256, .offset_width = .u64_elems },
+    .qs_fus__llm_greedy_argmax_f32 = .{ .wg_x = 256, .offset_width = .u64_elems },
 });
 
 pub fn kernelIdFromName(kernel_name: []const u8) ?KernelId {
@@ -3276,7 +3282,7 @@ pub fn validateDispatchById(
         .qs_fusion_swiglu_q8_f32 => validateSwigluQ8(arenas, slots, grid_x),
         .qs_fusion_rmsnorm_q8_f32 => validateRmsNormQ8(arenas, slots, grid_x),
         .qs_fusion_df_qk_norm_rope_f32 => validateDfQkNormRope(arenas, slots, grid_x),
-        .qs_llm_greedy_argmax_f32 => validateGreedyArgmax(arenas, slots, grid_x),
+        .qs_fus__llm_greedy_argmax_f32 => validateGreedyArgmax(arenas, slots, grid_x),
     };
 }
 
@@ -3400,10 +3406,11 @@ test "rdna_contracts: rule 2 - read-only weights arena refuses any written slot"
 
 test "rdna_contracts: rule 3 - alignment check refuses misaligned f32 (4 B) and f16/quant (2 B) offsets" {
     var slots: [MAX_SLOTS]BoundSlot = @splat(.{});
-    const p: QsaPoolF16Params = .{ .first_block = 0, .n_blocks = 1 };
+    const p: QsaPoolF16Params = .{ .first_block = 0, .n_blocks = 1, .rope_theta = 10_000_000.0, .eps = 1.0e-6 };
     slots[0] = BoundSlot.buffer(.state, 0, 256);
     slots[1] = BoundSlot.buffer(.state, 4096, 2048);
-    slots[2] = BoundSlot.value(QsaPoolF16Params, &p);
+    slots[2] = BoundSlot.buffer(.weights, 0, 512);
+    slots[3] = BoundSlot.value(QsaPoolF16Params, &p);
     _ = try validateDispatch("qs_fusion_qsa_pool_f16", testArenas(4096, 8192, 4096), &slots, 1, 128);
     // Odd offset on f16 output fails closed.
     slots[0] = BoundSlot.buffer(.state, 1, 256);
@@ -3411,6 +3418,10 @@ test "rdna_contracts: rule 3 - alignment check refuses misaligned f32 (4 B) and 
     // 2-byte-only offset on f32 input fails closed.
     slots[0] = BoundSlot.buffer(.state, 0, 256);
     slots[1] = BoundSlot.buffer(.state, 4098, 2048);
+    try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_qsa_pool_f16", testArenas(4096, 8192, 4096), &slots, 1, 128));
+    // 2-byte-only offset on f32 k_norm weight fails closed.
+    slots[1] = BoundSlot.buffer(.state, 4096, 2048);
+    slots[2] = BoundSlot.buffer(.weights, 2, 512);
     try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_qsa_pool_f16", testArenas(4096, 8192, 4096), &slots, 1, 128));
 }
 
@@ -3503,14 +3514,25 @@ test "rdna_contracts: rule 6 - written-buffer aliasing fails closed except expli
 }
 
 test "rdna_contracts: rule 7 - u32 wrap checks on QSA positions and pool blocks + 2 GiB 1M-ctx KV slice" {
-    // QSA pool u32 wrap: first_block + n_blocks wraps u32 or * 4 wraps u32 -> fail closed.
+    // QSA pool u32 wrap + non-finite/non-positive rope_theta/eps -> fail closed (#186).
     {
         var slots: [MAX_SLOTS]BoundSlot = @splat(.{});
-        const p: QsaPoolF16Params = .{ .first_block = 0x4000_0000, .n_blocks = 1 };
+        const p: QsaPoolF16Params = .{ .first_block = 0x4000_0000, .n_blocks = 1, .rope_theta = 10_000_000.0, .eps = 1.0e-6 };
         slots[0] = BoundSlot.buffer(.state, 0, 1 << 36);
         slots[1] = BoundSlot.buffer(.state, 1 << 37, 1 << 38);
-        slots[2] = BoundSlot.value(QsaPoolF16Params, &p);
+        slots[2] = BoundSlot.buffer(.weights, 0, 512);
+        slots[3] = BoundSlot.value(QsaPoolF16Params, &p);
         try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_qsa_pool_f16", testArenas(4096, 1 << 40, 4096), &slots, 1, 128));
+
+        const bad_theta: QsaPoolF16Params = .{ .first_block = 0, .n_blocks = 1, .rope_theta = 0.0, .eps = 1.0e-6 };
+        slots[0] = BoundSlot.buffer(.state, 0, 256);
+        slots[1] = BoundSlot.buffer(.state, 4096, 2048);
+        slots[3] = BoundSlot.value(QsaPoolF16Params, &bad_theta);
+        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_qsa_pool_f16", testArenas(4096, 8192, 4096), &slots, 1, 128));
+
+        const bad_eps: QsaPoolF16Params = .{ .first_block = 0, .n_blocks = 1, .rope_theta = 10_000_000.0, .eps = std.math.nan(f32) };
+        slots[3] = BoundSlot.value(QsaPoolF16Params, &bad_eps);
+        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fusion_qsa_pool_f16", testArenas(4096, 8192, 4096), &slots, 1, 128));
     }
     // QSA attn u32 pos0 + nrows wrap -> fail closed.
     {
@@ -4016,7 +4038,7 @@ test "rdna_contracts (#199): DFlash-2 drafter arenas enforce read-only df_weight
         try std.testing.expectError(error.InvalidShape, validateDispatch("k_df_gemv_q8_b8", df_arenas, &slots, m, 32));
     }
 
-    // 2. `qs_llm_greedy_argmax_f32`: valid passes, bad grid fails closed, aliased outputs fail closed.
+    // 2. `qs_fus__llm_greedy_argmax_f32`: valid passes, bad grid fails closed, aliased outputs fail closed.
     {
         var slots: [MAX_SLOTS]BoundSlot = @splat(.{});
         const p: QsArgmaxParams = .{ .B = 7, .V = 1024 };
@@ -4024,10 +4046,10 @@ test "rdna_contracts (#199): DFlash-2 drafter arenas enforce read-only df_weight
         slots[1] = BoundSlot.buffer(.df_scratch, 0, 32);
         slots[2] = BoundSlot.buffer(.df_scratch, 4096, 32);
         slots[3] = BoundSlot.value(QsArgmaxParams, &p);
-        const val = try validateDispatch("qs_llm_greedy_argmax_f32", df_arenas, &slots, 7, 256);
-        try op_contract.checkBind(val.ticket(), op_contract.kernelId("qs_llm_greedy_argmax_f32"));
-        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_llm_greedy_argmax_f32", df_arenas, &slots, 8, 256));
+        const val = try validateDispatch("qs_fus__llm_greedy_argmax_f32", df_arenas, &slots, 7, 256);
+        try op_contract.checkBind(val.ticket(), op_contract.kernelId("qs_fus__llm_greedy_argmax_f32"));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fus__llm_greedy_argmax_f32", df_arenas, &slots, 8, 256));
         slots[2] = slots[1]; // alias out_val with out_idx
-        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_llm_greedy_argmax_f32", df_arenas, &slots, 7, 256));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("qs_fus__llm_greedy_argmax_f32", df_arenas, &slots, 7, 256));
     }
 }

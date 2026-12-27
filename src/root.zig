@@ -38,6 +38,7 @@ pub const metal_executor = @import("metal_executor.zig");
 pub const rdna_dflash2 = @import("rdna_dflash2.zig");
 pub const rdna_executor = @import("rdna_executor.zig");
 pub const rdna_contracts = @import("rdna_contracts.zig");
+pub const rdna_hsaco_abi = @import("rdna_hsaco_abi.zig");
 pub const served_capture = @import("shared/served_capture.zig");
 
 comptime {
@@ -78,6 +79,7 @@ test {
     _ = qwen4_math_ref;
     _ = gguf_weights;
     _ = metal_executor;
+    _ = rdna_hsaco_abi;
     _ = rdna_dflash2;
     _ = rdna_executor;
     _ = rdna_contracts;
