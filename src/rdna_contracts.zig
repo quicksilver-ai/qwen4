@@ -209,6 +209,7 @@ pub const DISPATCHED_TRUNK_KERNELS = [_][:0]const u8{
     "k_gemv_q4_0_b8_fast",
     "k_gemv_q4_0_b8_k512",
     "k_gemv_q8",
+    "k_gemv_q8_b8_exact",
     "k_gemv_q8_b8_fast",
     "k_gemv_q8_b8_k8192",
     "k_hc_up_mix_b8",
@@ -918,12 +919,14 @@ fn gemvB8Contract(comptime kname: [:0]const u8) op_contract.OpContract(GemvB8Arg
 }
 const GEMV_Q4_0_B8_FAST_CONTRACT = gemvB8Contract("k_gemv_q4_0_b8_fast");
 const GEMV_Q4_0_B8_K512_CONTRACT = gemvB8Contract("k_gemv_q4_0_b8_k512");
+const GEMV_Q8_B8_EXACT_CONTRACT = gemvB8Contract("k_gemv_q8_b8_exact");
 const GEMV_Q8_B8_FAST_CONTRACT = gemvB8Contract("k_gemv_q8_b8_fast");
 const GEMV_Q8_B8_K8192_CONTRACT = gemvB8Contract("k_gemv_q8_b8_k8192");
 
 /// Every `_b8` GEMV reads/writes all 8 batch rows (`0..7`), takes its actual row count from
-/// `grid_x` (ignoring kernarg `m`), and for `_fast` executes `max(1, k >> 11)` 2048-element passes
-/// (requiring `k >= 2048 and k % 2048 == 0` so neither over-read nor under-read can occur, #108).
+/// `grid_x` (ignoring kernarg `m`), and executes `k / k_step` passes (`k_step = 2048` for
+/// `_fast`, `k_step = 256` for `_exact`, or `fixed_k` when exact-K specialized) so neither
+/// over-read nor under-read can occur (#108, #204).
 fn validateGemvB8(
     comptime contract_ptr: anytype,
     arenas: ArenaBounds,
@@ -932,6 +935,7 @@ fn validateGemvB8(
     rows_per_wg: u32,
     w_blk_bytes: u64,
     fixed_k: ?u32,
+    k_step: u32,
 ) op_contract.Error!ValidatedDispatch {
     try requireArity(slots, 7);
     const by = try readBufSlot(slots, 0);
@@ -946,8 +950,7 @@ fn validateGemvB8(
     if (fixed_k) |fk| {
         if (k != fk) return error.InvalidShape;
     } else {
-        // `_fast` GEMVs unroll 64 blocks = 2048 elements per pass (`max(1, k >> 11)` passes).
-        if (k < 2048 or (k % 2048) != 0) return error.InvalidShape;
+        if (k < k_step or (k % k_step) != 0) return error.InvalidShape;
     }
     const y_row = try op_contract.checkedMulU64(m, 4);
     const x_row = try op_contract.checkedMulU64(k / Q8_1_ELEMS, Q8_1_BYTES);
@@ -2970,6 +2973,7 @@ pub const KernelId = enum {
     k_gemv_q4_0_b8_fast,
     k_gemv_q4_0_b8_k512,
     k_gemv_q8,
+    k_gemv_q8_b8_exact,
     k_gemv_q8_b8_fast,
     k_gemv_q8_b8_k8192,
     k_hc_up_mix_b8,
@@ -3043,6 +3047,7 @@ const KERNEL_MAP = std.StaticStringMap(KernelId).initComptime(.{
     .{ "k_gemv_q4_0_b8_fast", .k_gemv_q4_0_b8_fast },
     .{ "k_gemv_q4_0_b8_k512", .k_gemv_q4_0_b8_k512 },
     .{ "k_gemv_q8", .k_gemv_q8 },
+    .{ "k_gemv_q8_b8_exact", .k_gemv_q8_b8_exact },
     .{ "k_gemv_q8_b8_fast", .k_gemv_q8_b8_fast },
     .{ "k_gemv_q8_b8_k8192", .k_gemv_q8_b8_k8192 },
     .{ "k_hc_up_mix_b8", .k_hc_up_mix_b8 },
@@ -3135,6 +3140,7 @@ pub const KERNEL_SPECS: std.enums.EnumArray(KernelId, KernelSpec) = .init(.{
     .k_gemv_q4_0_b8_fast = .{ .wg_x = 64, .offset_width = .u32_bytes },
     .k_gemv_q4_0_b8_k512 = .{ .wg_x = 32, .offset_width = .u32_bytes },
     .k_gemv_q8 = .{ .wg_x = 32, .offset_width = .u32_bytes },
+    .k_gemv_q8_b8_exact = .{ .wg_x = 32, .offset_width = .u32_bytes },
     .k_gemv_q8_b8_fast = .{ .wg_x = 64, .offset_width = .u32_bytes },
     .k_gemv_q8_b8_k8192 = .{ .wg_x = 256, .offset_width = .u32_bytes },
     .k_hc_up_mix_b8 = .{ .wg_x = 1024, .offset_width = .u32_bytes },
@@ -3183,6 +3189,16 @@ pub const KERNEL_SPECS: std.enums.EnumArray(KernelId, KernelSpec) = .init(.{
 
 pub fn kernelIdFromName(kernel_name: []const u8) ?KernelId {
     return KERNEL_MAP.get(kernel_name);
+}
+
+/// Authoritative workgroup size (`wg_x`) from `KERNEL_SPECS` so call sites never hardcode literals.
+pub fn kernelWgX(kid: KernelId) u32 {
+    return KERNEL_SPECS.get(kid).wg_x;
+}
+
+pub fn kernelWgXByName(kernel_name: []const u8) ?u32 {
+    const kid = KERNEL_MAP.get(kernel_name) orelse return null;
+    return KERNEL_SPECS.get(kid).wg_x;
 }
 
 /// Validates every bound buffer view region, byte extent, alignment, writeability, overlap,
@@ -3240,11 +3256,12 @@ pub fn validateDispatchById(
         .k_moe_gu_q5k_b8_sr_q8 => validateDecMoeGu(&DEC_MOE_GU_Q5K_CONTRACT, arenas, slots, grid_x, EXP_GU_Q5_K_BYTES),
         .k_moe_dn_q5k_b8_pipe => validateDecMoeDn(&DEC_MOE_DN_Q5K_CONTRACT, arenas, slots, grid_x, EXP_DN_Q5_K_BYTES),
         .k_moe_dn_q6k_b8_pipe => validateDecMoeDn(&DEC_MOE_DN_Q6K_CONTRACT, arenas, slots, grid_x, EXP_DN_Q6_K_BYTES),
-        .k_gemv_q4_0_b8_fast => validateGemvB8(&GEMV_Q4_0_B8_FAST_CONTRACT, arenas, slots, grid_x, 1, Q4_0_BYTES, null),
-        .k_gemv_q4_0_b8_k512 => validateGemvB8(&GEMV_Q4_0_B8_K512_CONTRACT, arenas, slots, grid_x, 2, Q4_0_BYTES, 512),
+        .k_gemv_q4_0_b8_fast => validateGemvB8(&GEMV_Q4_0_B8_FAST_CONTRACT, arenas, slots, grid_x, 1, Q4_0_BYTES, null, 2048),
+        .k_gemv_q4_0_b8_k512 => validateGemvB8(&GEMV_Q4_0_B8_K512_CONTRACT, arenas, slots, grid_x, 2, Q4_0_BYTES, 512, 512),
         .k_gemv_q8 => validateGemvQ8B1(arenas, slots, grid_x),
-        .k_gemv_q8_b8_fast => validateGemvB8(&GEMV_Q8_B8_FAST_CONTRACT, arenas, slots, grid_x, 1, Q8_0_BYTES, null),
-        .k_gemv_q8_b8_k8192 => validateGemvB8(&GEMV_Q8_B8_K8192_CONTRACT, arenas, slots, grid_x, 1, Q8_0_BYTES, 8192),
+        .k_gemv_q8_b8_exact => validateGemvB8(&GEMV_Q8_B8_EXACT_CONTRACT, arenas, slots, grid_x, 1, Q8_0_BYTES, null, 256),
+        .k_gemv_q8_b8_fast => validateGemvB8(&GEMV_Q8_B8_FAST_CONTRACT, arenas, slots, grid_x, 1, Q8_0_BYTES, null, 2048),
+        .k_gemv_q8_b8_k8192 => validateGemvB8(&GEMV_Q8_B8_K8192_CONTRACT, arenas, slots, grid_x, 1, Q8_0_BYTES, 8192, 8192),
         .k_hc_up_mix_b8 => validateHcUpMixB8(arenas, slots, grid_x),
         .k_shexp_gu_q4_0_b8 => validateShexpGuB8(arenas, slots, grid_x),
         .pf_gdn_scan => validatePfGdnScan(arenas, slots, grid_x),
@@ -3299,8 +3316,8 @@ fn testArenas(w: u64, st: u64, sc: u64) ArenaBounds {
     };
 }
 
-test "rdna_contracts: exhaustiveness covers all 70 dispatched trunk + DFlash-2 kernels and rejects unknown kernels" {
-    try std.testing.expectEqual(@as(usize, 70), DISPATCHED_TRUNK_KERNELS.len);
+test "rdna_contracts: exhaustiveness covers all 71 dispatched trunk + DFlash-2 kernels and rejects unknown kernels" {
+    try std.testing.expectEqual(@as(usize, 71), DISPATCHED_TRUNK_KERNELS.len);
     var n_u32: usize = 0;
     var n_u32_kv64: usize = 0;
     var n_u64: usize = 0;
@@ -3314,7 +3331,7 @@ test "rdna_contracts: exhaustiveness covers all 70 dispatched trunk + DFlash-2 k
             .u64_elems => n_u64 += 1,
         }
     }
-    try std.testing.expectEqual(@as(usize, 44), n_u32);
+    try std.testing.expectEqual(@as(usize, 45), n_u32);
     try std.testing.expectEqual(@as(usize, 2), n_u32_kv64);
     try std.testing.expectEqual(@as(usize, 24), n_u64);
     const empty_slots: [MAX_SLOTS]BoundSlot = @splat(.{});
@@ -3900,6 +3917,26 @@ test "rdna_contracts (#108): launch geometry (grid_x, wg_x, k) checked across al
         _ = try validateDispatch("k_gemv_q4_0_b8_k512", big, &slots, m / 2, 32);
         try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q4_0_b8_k512", big, &slots, m, 32));
         try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q4_0_b8_k512", big, &slots, m / 2, 64));
+        // k_gemv_q8_b8_exact requires grid_x == m, wg_x == 32, k >= 256 and k % 256 == 0 (#204).
+        for ([_]u32{ 256, 512, 2048, 4096, 8192 }) |k_ok| {
+            k = k_ok;
+            xs = (k / 32) * 40;
+            slots[4] = BoundSlot.value(u32, &k);
+            slots[6] = BoundSlot.value(u32, &xs);
+            _ = try validateDispatch("k_gemv_q8_b8_exact", big, &slots, m, 32);
+        }
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q8_b8_exact", big, &slots, m + 1, 32));
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q8_b8_exact", big, &slots, m, 64));
+        k = 32;
+        xs = (k / 32) * 40;
+        slots[4] = BoundSlot.value(u32, &k);
+        slots[6] = BoundSlot.value(u32, &xs);
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q8_b8_exact", big, &slots, m, 32));
+        k = 288;
+        xs = (k / 32) * 40;
+        slots[4] = BoundSlot.value(u32, &k);
+        slots[6] = BoundSlot.value(u32, &xs);
+        try std.testing.expectError(error.InvalidShape, validateDispatch("k_gemv_q8_b8_exact", big, &slots, m, 32));
     }
 
     // 5. Recurrent GDN family (`pf_gdn_scan`: grid=64, wg=64; `k_delta128_b8_fast`: grid=256, wg=32)

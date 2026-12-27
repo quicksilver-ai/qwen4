@@ -652,19 +652,24 @@ pub const FinalKernelBinding = struct {
     weights: FinalWeightRegions = .{},
 };
 
-fn resolveRoleChecked(role: rdna_plan.TensorRole, gt: gguf.GgmlType) RdnaExecutorError!rdna_plan.RoleKernelPair {
+fn resolveRoleCheckedForArch(arch: RdnaArch, role: rdna_plan.TensorRole, gt: gguf.GgmlType) RdnaExecutorError!rdna_plan.RoleKernelPair {
     const wf = gt.toRdnaWeightFormat() orelse return error.UnsupportedGgmlType;
-    return rdna_plan.resolveRoleKernel(role, wf) orelse error.UnsupportedGgmlType;
+    const chip: rdna_plan.TargetChip = switch (arch) {
+        .gfx1151 => .gfx1151,
+        .gfx1201 => .gfx1201,
+    };
+    return rdna_plan.resolveRoleKernelForChip(chip, role, wf) orelse error.UnsupportedGgmlType;
 }
 
 pub fn resolveFinalKernels(
+    arch: RdnaArch,
     hc_dn_type: gguf.GgmlType,
     hc_up_type: gguf.GgmlType,
     lm_head_type: gguf.GgmlType,
 ) RdnaExecutorError!FinalKernelBinding {
-    const hc_dn = try resolveRoleChecked(.hc_dn, hc_dn_type);
-    const hc_up = try resolveRoleChecked(.hc_up, hc_up_type);
-    const lm = try resolveRoleChecked(.lm_head, lm_head_type);
+    const hc_dn = try resolveRoleCheckedForArch(arch, .hc_dn, hc_dn_type);
+    const hc_up = try resolveRoleCheckedForArch(arch, .hc_up, hc_up_type);
+    const lm = try resolveRoleCheckedForArch(arch, .lm_head, lm_head_type);
     return .{
         .dec_hc_dn = hc_dn.decode,
         .dec_hc_dn_id = try mustKernelId(hc_dn.decode),
@@ -685,26 +690,26 @@ pub fn resolveLayerKernels(
     const is_full = cfg.isFullAttnLayer(layer_idx);
     const is_ple = cfg.isPleLayer(layer_idx);
 
-    const hc_attn_dn = try resolveRoleChecked(.hc_dn, t.hc_attn_dn);
-    const hc_attn_up = try resolveRoleChecked(.hc_up, t.hc_attn_up);
-    const hc_ffn_dn = try resolveRoleChecked(.hc_dn, t.hc_ffn_dn);
-    const hc_ffn_up = try resolveRoleChecked(.hc_up, t.hc_ffn_up);
-    const in_pair = try resolveRoleChecked(if (is_full) .qsa_q else .gdn_in, t.in_proj);
-    const out_pair = try resolveRoleChecked(if (is_full) .qsa_out else .gdn_out, t.out_proj);
+    const hc_attn_dn = try resolveRoleCheckedForArch(arch, .hc_dn, t.hc_attn_dn);
+    const hc_attn_up = try resolveRoleCheckedForArch(arch, .hc_up, t.hc_attn_up);
+    const hc_ffn_dn = try resolveRoleCheckedForArch(arch, .hc_dn, t.hc_ffn_dn);
+    const hc_ffn_up = try resolveRoleCheckedForArch(arch, .hc_up, t.hc_ffn_up);
+    const in_pair = try resolveRoleCheckedForArch(arch, if (is_full) .qsa_q else .gdn_in, t.in_proj);
+    const out_pair = try resolveRoleCheckedForArch(arch, if (is_full) .qsa_out else .gdn_out, t.out_proj);
     const ba_pair = if (is_full)
-        try resolveRoleChecked(.gdn_ba, .q8_0)
+        try resolveRoleCheckedForArch(arch, .gdn_ba, .q8_0)
     else
-        try resolveRoleChecked(.gdn_ba, t.gdn_ba);
-    const idx_pair = try resolveRoleChecked(.indexer_q, t.indexer);
-    const ple_pair = try resolveRoleChecked(.ple_key, t.ple);
-    const router_pair = try resolveRoleChecked(.router, t.router);
-    const gu_pair = try resolveRoleChecked(.moe_gu, t.moe_gu);
-    const dn_pair = try resolveRoleChecked(.moe_dn, t.moe_dn);
+        try resolveRoleCheckedForArch(arch, .gdn_ba, t.gdn_ba);
+    const idx_pair = try resolveRoleCheckedForArch(arch, .indexer_q, t.indexer);
+    const ple_pair = try resolveRoleCheckedForArch(arch, .ple_key, t.ple);
+    const router_pair = try resolveRoleCheckedForArch(arch, .router, t.router);
+    const gu_pair = try resolveRoleCheckedForArch(arch, .moe_gu, t.moe_gu);
+    const dn_pair = try resolveRoleCheckedForArch(arch, .moe_dn, t.moe_dn);
     if (gu_pair.pf_moe_tile_list == .none or dn_pair.pf_moe_tile_list == .none) {
         return error.UnsupportedGgmlType;
     }
-    const sh_gu_pair = try resolveRoleChecked(.shexp_gu, t.shexp_gu);
-    const sh_dn_pair = try resolveRoleChecked(.shexp_dn, t.shexp_dn);
+    const sh_gu_pair = try resolveRoleCheckedForArch(arch, .shexp_gu, t.shexp_gu);
+    const sh_dn_pair = try resolveRoleCheckedForArch(arch, .shexp_dn, t.shexp_dn);
 
     const pf_core: [:0]const u8 = if (is_full)
         (if (arch.usesSinglePassQsaPrefill()) "k_qsa_attn_pf" else "k_qsa_attn")
@@ -908,6 +913,7 @@ pub const REQUIRED_HSACO_KERNELS = [_][:0]const u8{
     "k_gemv_q4_0_b8_fast",
     "k_gemv_q4_0_b8_k512",
     "k_gemv_q8",
+    "k_gemv_q8_b8_exact",
     "k_gemv_q8_b8_fast",
     "k_gemv_q8_b8_k8192",
     "k_hc_up_mix_b8",
@@ -1702,7 +1708,7 @@ pub const RdnaExecutor = struct {
         const out_hc_dn_t = (idx.get("output_hc_down.weight") orelse return error.MissingRequiredTensor).ggml_type;
         const out_hc_up_t = (idx.get("output_hc_up.weight") orelse return error.MissingRequiredTensor).ggml_type;
         const lm_head_t = (idx.get("output.weight") orelse return error.MissingRequiredTensor).ggml_type;
-        var final_binding = try resolveFinalKernels(out_hc_dn_t, out_hc_up_t, lm_head_t);
+        var final_binding = try resolveFinalKernels(arch, out_hc_dn_t, out_hc_up_t, lm_head_t);
         final_binding.weights = populateFinalWeightRegions(&tensor_offsets, &idx);
 
         const slots = try allocator.alloc(SlotState, conc);
@@ -3007,10 +3013,9 @@ fn encodeQ8GemvWith(
     k: u32,
     y_stride: u32,
     x_stride: u32,
-    wg_b8: u32,
     no_barrier: bool,
 ) RdnaExecutorError!void {
-    const is_q8_b8 = kernel_b8_id == .k_gemv_q8_b8_fast or kernel_b8_id == .k_gemv_q8_b8_k8192;
+    const is_q8_b8 = kernel_b8_id == .k_gemv_q8_b8_fast or kernel_b8_id == .k_gemv_q8_b8_k8192 or kernel_b8_id == .k_gemv_q8_b8_exact;
     const w_bytes: u64 = @as(u64, m) * @as(u64, k / Q8_1_BLOCK_ELEMS) * 34;
     if (b == 1 and is_q8_b8 and (k % 256) == 0 and (m % 2) == 0 and w_bytes <= std.math.maxInt(u32)) {
         var enc = if (no_barrier) try sink.beginNoBarrier() else try sink.begin();
@@ -3019,7 +3024,7 @@ fn encodeQ8GemvWith(
         try enc.setBuf(.scratch, @intCast(x_q8_off), 2);
         try enc.setVal(u32, &m, 3);
         try enc.setVal(u32, &k, 4);
-        try enc.launchId(.k_gemv_q8, m / 2, 32);
+        try enc.launchId(.k_gemv_q8, m / 2, rdna_contracts.kernelWgX(.k_gemv_q8));
         return;
     }
     var enc = if (no_barrier) try sink.beginNoBarrier() else try sink.begin();
@@ -3030,7 +3035,7 @@ fn encodeQ8GemvWith(
     try enc.setVal(u32, &k, 4);
     try enc.setVal(u32, &y_stride, 5);
     try enc.setVal(u32, &x_stride, 6);
-    try enc.launchId(kernel_b8_id, m, wg_b8);
+    try enc.launchId(kernel_b8_id, m, rdna_contracts.kernelWgX(kernel_b8_id));
 }
 
 pub fn encodeHcPreMixWith(
@@ -3075,7 +3080,7 @@ pub fn encodeHcPreMixWith(
             const k_hc: u32 = 4 * h;
             const ys: u32 = 512 * 4;
             const xs: u32 = (k_hc / Q8_1_BLOCK_ELEMS) * Q8_1_BLOCK_BYTES;
-            try encodeQ8GemvWith(sink, dn_kernel_id, mp.scratch_hc_lo_off, dn_w, mp.scratch_q8_off, c, m_lo, k_hc, ys, xs, 256, false);
+            try encodeQ8GemvWith(sink, dn_kernel_id, mp.scratch_hc_lo_off, dn_w, mp.scratch_q8_off, c, m_lo, k_hc, ys, xs, false);
         }
 
         if (up_w_opt) |up_w| {
@@ -3164,7 +3169,6 @@ pub fn encodeFinalLmHeadWith(
             k_hc,
             ys_lo,
             xs_hc,
-            256,
             false,
         );
     }
@@ -3192,7 +3196,6 @@ pub fn encodeFinalLmHeadWith(
             h,
             y_vocab_stride,
             x_stride,
-            64,
             false,
         );
     }
@@ -4147,7 +4150,6 @@ fn encodeFastB8StepWith(
                     h,
                     y_q_stride,
                     x_stride,
-                    64,
                     false,
                 );
             }
@@ -4164,7 +4166,6 @@ fn encodeFastB8StepWith(
                 h,
                 y_kv_stride,
                 x_stride,
-                64,
                 true,
             );
             try encodeQ8GemvWith(
@@ -4178,7 +4179,6 @@ fn encodeFastB8StepWith(
                 h,
                 y_kv_stride,
                 x_stride,
-                64,
                 true,
             );
 
@@ -4339,7 +4339,6 @@ fn encodeFastB8StepWith(
                     k_out,
                     y_stride,
                     x_out_s,
-                    64,
                     false,
                 );
             }
@@ -4359,7 +4358,6 @@ fn encodeFastB8StepWith(
                     h,
                     y_qkvz_s,
                     x_stride,
-                    64,
                     false,
                 );
             }
@@ -4377,7 +4375,6 @@ fn encodeFastB8StepWith(
                     h,
                     y_ba_s,
                     x_stride,
-                    64,
                     true,
                 );
             }
@@ -4514,7 +4511,6 @@ fn encodeFastB8StepWith(
                     k_out,
                     y_stride,
                     x_out_s,
-                    64,
                     false,
                 );
             }
@@ -4563,7 +4559,7 @@ fn encodeFastB8StepWith(
             const sg_w_opt = resolveLayerWOpt(lb, lb.weights.ffn_gate_shexp, dctx, "blk.{d}.ffn_gate_shexp.weight", .{l});
             const has_shexp: u32 = if (sg_w_opt != null) 1 else 0;
             const su_w_opt: ?TensorRegion = if (sg_w_opt != null) try resolveLayerW(lb, lb.weights.ffn_up_shexp, dctx, "blk.{d}.ffn_up_shexp.weight", .{l}) else null;
-            const is_q8_shexp_gu = lb.dec_shexp_gu_id == .k_gemv_q8_b8_fast;
+            const is_q8_shexp_gu = lb.dec_shexp_gu_id == .k_gemv_q8_b8_fast or lb.dec_shexp_gu_id == .k_gemv_q8_b8_exact;
 
             // Phase 1 (concurrent): router GEMV + shexp gate/up reading immutable `scratch_cur*`.
             {
@@ -4580,8 +4576,8 @@ fn encodeFastB8StepWith(
                 if (is_q8_shexp_gu) {
                     const m_sh: u32 = 512;
                     const y_sh_stride: u32 = m_sh * 4;
-                    try encodeQ8GemvWith(sink, lb.dec_shexp_gu_id, mp.scratch_shexp_out_off, sg_w, mp.scratch_cur_q8_off, b, m_sh, h, y_sh_stride, x_stride, 64, true);
-                    try encodeQ8GemvWith(sink, lb.dec_shexp_gu_id, mp.scratch_shexp_up_off, su_w, mp.scratch_cur_q8_off, b, m_sh, h, y_sh_stride, x_stride, 64, true);
+                    try encodeQ8GemvWith(sink, lb.dec_shexp_gu_id, mp.scratch_shexp_out_off, sg_w, mp.scratch_cur_q8_off, b, m_sh, h, y_sh_stride, x_stride, true);
+                    try encodeQ8GemvWith(sink, lb.dec_shexp_gu_id, mp.scratch_shexp_up_off, su_w, mp.scratch_cur_q8_off, b, m_sh, h, y_sh_stride, x_stride, true);
                 } else {
                     var enc = try sink.beginNoBarrier();
                     const y_shexp_stride: u32 = 512 * 4;
@@ -4685,7 +4681,11 @@ fn encodeFastB8StepWith(
             }
             if (has_shexp != 0) {
                 const w_dn = try resolveLayerW(lb, lb.weights.ffn_down_shexp, dctx, "blk.{d}.ffn_down_shexp.weight", .{l});
-                if (lb.dec_shexp_dn_id == .k_gemv_q8) {
+                if (lb.dec_shexp_dn_id == .k_gemv_q8_b8_exact) {
+                    const k_sh: u32 = 512;
+                    const x_sh_s: u32 = (k_sh / Q8_1_BLOCK_ELEMS) * Q8_1_BLOCK_BYTES;
+                    try encodeQ8GemvWith(sink, .k_gemv_q8_b8_exact, mp.scratch_shexp_out_off, w_dn, mp.scratch_shexp_q8_off, b, h, k_sh, y_stride, x_sh_s, true);
+                } else if (lb.dec_shexp_dn_id == .k_gemv_q8) {
                     const k_sh: u32 = 512;
                     const x_sh_s: u64 = (k_sh / Q8_1_BLOCK_ELEMS) * Q8_1_BLOCK_BYTES;
                     const y_row_b: u64 = @as(u64, h) * @sizeOf(f32);
@@ -4696,7 +4696,7 @@ fn encodeFastB8StepWith(
                         try enc.setBuf(.scratch, @intCast(mp.scratch_shexp_q8_off + @as(u64, bi) * x_sh_s), 2);
                         try enc.setVal(u32, &h, 3);
                         try enc.setVal(u32, &k_sh, 4);
-                        try enc.launchId(.k_gemv_q8, h / 2, 32);
+                        try enc.launchId(.k_gemv_q8, h / 2, rdna_contracts.kernelWgX(.k_gemv_q8));
                     }
                 } else {
                     var enc = try sink.beginNoBarrier();
@@ -5079,7 +5079,7 @@ fn buildSyntheticDispatchFixture(
     bindings[1] = try resolveLayerKernels(cfg, arch, 1, 0, .{ .moe_gu = .q4_k, .moe_dn = .q6_k });
     bindings[1].weights = populateLayerWeightRegions(&offsets, &idx, 1);
     bindings[1].ple_idx = 0;
-    var final_binding = try resolveFinalKernels(.q8_0, .q8_0, .q4_0);
+    var final_binding = try resolveFinalKernels(arch, .q8_0, .q8_0, .q4_0);
     final_binding.weights = populateFinalWeightRegions(&offsets, &idx);
 
     const slots = try allocator.alloc(SlotState, n_slots);
@@ -5114,7 +5114,7 @@ test "rdna_executor: memory plan, 75-kernel closure, and fail-closed E1-E11/N1/X
         .full_attention_interval = 4,
     };
 
-    try std.testing.expectEqual(@as(usize, 77), REQUIRED_HSACO_KERNELS.len);
+    try std.testing.expectEqual(@as(usize, 78), REQUIRED_HSACO_KERNELS.len);
     const plan = computeRdnaMemoryPlan(cfg, 32768, 512, 2);
 
     // X1: concurrency cap matches MAX_DECODE_BATCH = 8 (refuses > 8 at open).
@@ -5140,7 +5140,9 @@ test "rdna_executor: memory plan, 75-kernel closure, and fail-closed E1-E11/N1/X
     const l0_q5k = try resolveLayerKernels(cfg, .gfx1151, 0, 0, .{ .moe_gu = .q5_k, .moe_dn = .q6_k });
     try std.testing.expectEqualStrings("pf_gemm_moe_gu_q5k_c512", l0_q5k.pf_moe_gu);
     try std.testing.expectEqualStrings("pf_gemm_moe_dn_q6k_c512", l0_q5k.pf_moe_dn);
-    try std.testing.expectEqualStrings("k_gemv_q8_b8_fast", l0_q5k.dec_gdn_ba);
+    try std.testing.expectEqualStrings("k_gemv_q8_b8_exact", l0_q5k.dec_gdn_ba);
+    const l0_g12 = try resolveLayerKernels(cfg, .gfx1201, 0, 0, .{ .moe_gu = .q5_k, .moe_dn = .q6_k });
+    try std.testing.expectEqualStrings("k_gemv_q8_b8_fast", l0_g12.dec_gdn_ba);
     const l20_iq4 = try resolveLayerKernels(cfg, .gfx1151, 20, 0, .{ .moe_gu = .iq4_xs, .moe_dn = .q5_k });
     try std.testing.expectEqualStrings("pf_gemm_moe_gu_iq4xs_c512", l20_iq4.pf_moe_gu);
     try std.testing.expectEqualStrings("pf_gemm_moe_dn_q5k_c512", l20_iq4.pf_moe_dn);
@@ -5151,8 +5153,8 @@ test "rdna_executor: memory plan, 75-kernel closure, and fail-closed E1-E11/N1/X
     try std.testing.expectError(error.UnsupportedGgmlType, resolveLayerKernels(cfg, .gfx1151, 0, 0, .{ .hc_ffn_up = .bf16 }));
     try std.testing.expectError(error.UnsupportedGgmlType, resolveLayerKernels(cfg, .gfx1151, 0, 0, .{ .router = .q8_0 }));
     try std.testing.expectError(error.UnsupportedGgmlType, resolveLayerKernels(cfg, .gfx1151, 0, 0, .{ .shexp_dn = .q6_k }));
-    try std.testing.expectError(error.UnsupportedGgmlType, resolveFinalKernels(.q8_0, .q8_0, .q6_k));
-    try std.testing.expectError(error.UnsupportedGgmlType, resolveFinalKernels(.q4_0, .q8_0, .q4_0));
+    try std.testing.expectError(error.UnsupportedGgmlType, resolveFinalKernels(.gfx1151, .q8_0, .q8_0, .q6_k));
+    try std.testing.expectError(error.UnsupportedGgmlType, resolveFinalKernels(.gfx1151, .q4_0, .q8_0, .q4_0));
 
     // N1: Fail-closed rewindSlot window enforcement.
     const sl_idle: SlotState = .{ .pos = 10, .active = true, .verify_base_pos = 0, .verify_len = 0 };
@@ -5340,7 +5342,7 @@ test "rdna_executor: X4 recording encoder proves real prefill c=3, PLE c=12 micr
                 if (n_conv == 0) conv_st0 = r.buf_slots[2].?.off else conv_st1 = r.buf_slots[2].?.off;
                 n_conv += 1;
             }
-            if (std.mem.eql(u8, r.kernel, "k_gemv_q8_b8_fast")) saw_ba_q8 = true;
+            if (std.mem.eql(u8, r.kernel, "k_gemv_q8_b8_exact")) saw_ba_q8 = true;
             if (std.mem.eql(u8, r.kernel, "k_gemv_q4_0_b8_k512")) {
                 saw_shexp_dn = true;
                 try std.testing.expectEqual(@as(u32, 1024), r.grid_x);
@@ -5460,7 +5462,7 @@ test "rdna_executor: native Q8_0 trunk + F32 router + PLE norms & barrier pins (
     fx.bindings[0] = try resolveLayerKernels(fx.cfg, .gfx1151, 0, 0, q8_layer_types);
     fx.bindings[1] = try resolveLayerKernels(fx.cfg, .gfx1151, 1, 0, q8_layer_types);
     fx.bindings[1].ple_idx = 0;
-    fx.final_binding = try resolveFinalKernels(.q8_0, .q8_0, .q8_0);
+    fx.final_binding = try resolveFinalKernels(.gfx1151, .q8_0, .q8_0, .q8_0);
 
     // 1. Prefill uses exact Q8_0 prefill GEMM grids, F32 router, and all 3 PLE norms before ple_gate/ple_conv_add.
     {
@@ -5603,6 +5605,72 @@ test "rdna_executor: native Q8_0 trunk + F32 router + PLE norms & barrier pins (
         try std.testing.expect(saw_ple_key_barrier);
         try std.testing.expectEqual(@as(usize, 2), saw_hc_norm_write_q8);
         try std.testing.expect(saw_concurrent_no_barrier >= 15);
+    }
+
+    // 3. #204: Verify B=8 on gfx1151 routes ALL Q8_0 projections (including K=512 shexp_dn,
+    //    K=8192 hc_dn, and output.weight lm_head) to `k_gemv_q8_b8_exact` (wg=32, 0 b8_fast/k8192/b1).
+    {
+        fx.slots[0].pos = 12;
+        const dctx = fx.dctx();
+        var sink: RecordingSink = .{ .allocator = a, .dctx = &dctx, .arenas = fx.arenas() };
+        defer sink.deinit();
+        try encodeVerifyChainWith(&dctx, &sink, 0, 8, false);
+
+        var saw_exact: usize = 0;
+        var saw_exact_k512: usize = 0;
+        var saw_exact_k8192: usize = 0;
+        var saw_exact_lmhead: usize = 0;
+        var saw_old_q8: usize = 0;
+        const vocab = dctx.cfg.vocab_size;
+        for (sink.records.items) |*r| {
+            if (std.mem.eql(u8, r.kernel, "k_gemv_q8_b8_exact")) {
+                try std.testing.expectEqual(@as(u32, 32), r.wg_x);
+                const m_arg = r.readU32(24);
+                const k_arg = r.readU32(28);
+                try std.testing.expectEqual(m_arg, r.grid_x);
+                saw_exact += 1;
+                if (m_arg == 2048 and k_arg == 512) saw_exact_k512 += 1;
+                if (k_arg == 8192) saw_exact_k8192 += 1;
+                if (m_arg == vocab and k_arg == 2048) saw_exact_lmhead += 1;
+            }
+            if (std.mem.eql(u8, r.kernel, "k_gemv_q8_b8_fast") or
+                std.mem.eql(u8, r.kernel, "k_gemv_q8_b8_k8192") or
+                std.mem.eql(u8, r.kernel, "k_gemv_q8"))
+            {
+                saw_old_q8 += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 0), saw_old_q8);
+        try std.testing.expect(saw_exact >= 18);
+        try std.testing.expectEqual(@as(usize, 2), saw_exact_k512);
+        try std.testing.expectEqual(@as(usize, 5), saw_exact_k8192);
+        try std.testing.expectEqual(@as(usize, 1), saw_exact_lmhead);
+    }
+
+    // 4. #204: Verify B=8 on gfx1201 keeps `k_gemv_q8_b8_{fast,k8192}` until live R9700 verification.
+    {
+        fx.arch = .gfx1201;
+        fx.bindings[0] = try resolveLayerKernels(fx.cfg, .gfx1201, 0, 0, q8_layer_types);
+        fx.bindings[1] = try resolveLayerKernels(fx.cfg, .gfx1201, 1, 0, q8_layer_types);
+        fx.bindings[1].ple_idx = 0;
+        fx.final_binding = try resolveFinalKernels(.gfx1201, .q8_0, .q8_0, .q8_0);
+        fx.slots[0].pos = 12;
+        const dctx12 = fx.dctx();
+        var sink12: RecordingSink = .{ .allocator = a, .dctx = &dctx12, .arenas = fx.arenas() };
+        defer sink12.deinit();
+        try encodeVerifyChainWith(&dctx12, &sink12, 0, 8, false);
+
+        var saw_exact12: usize = 0;
+        var saw_fast12: usize = 0;
+        var saw_k8192_12: usize = 0;
+        for (sink12.records.items) |*r| {
+            if (std.mem.eql(u8, r.kernel, "k_gemv_q8_b8_exact")) saw_exact12 += 1;
+            if (std.mem.eql(u8, r.kernel, "k_gemv_q8_b8_fast")) saw_fast12 += 1;
+            if (std.mem.eql(u8, r.kernel, "k_gemv_q8_b8_k8192")) saw_k8192_12 += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 0), saw_exact12);
+        try std.testing.expect(saw_fast12 > 0);
+        try std.testing.expectEqual(@as(usize, 5), saw_k8192_12);
     }
 }
 
