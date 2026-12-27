@@ -2536,7 +2536,8 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const has_tnx_gdn = hasTurbonaxGdnPrefill(spec.tokens_in_step, spec.gdn_hk, spec.gdn_hv, spec.gdn_dk);
     const has_tnx_qsa = hasTurbonaxQsa(spec.cfg);
     const has_tnx_qsa_pre = has_tnx_qsa and spec.tokens_in_step > 1;
-    const use_tnx_qsa_scores_f16 = m > 1 and has_tnx_qsa and spec.fast_caps.nax_qsa and
+    // Bench only (#146): oQ4e prefill scores and attends in BF16, so it needs the F32 scores and the raw query.
+    const use_tnx_qsa_scores_f16 = m > 1 and spec.active_route != .oq4e and has_tnx_qsa and spec.fast_caps.nax_qsa and
         qsa_nb >= @as(i32, @intCast(turbonax_qsa.graphs.PREFILL_TOPK_CAP)) and
         spec.cfg.qsa.budget == turbonax_qsa.graphs.PREFILL_TOPK_CAP * turbonax_qsa.graphs.RATIO_SERVED and
         @min(qsa_hd, spec.cfg.rotaryDims()) == 64;
@@ -7001,7 +7002,9 @@ pub fn encodeForwardStepIntoEncoder(
             const block_topk: u32 = if (use_sparse_qsa) @min(@max(cfg.qsa.budget / qsa_blk_sz, 1), nb_after) else 0;
             const total_kv_u32: u32 = @intCast(total_kv);
             const l_pad: u32 = ((total_kv_u32 + 3) / 4) * 4;
+            // Bench only (#146): oQ4e prefill takes the BF16 path below; its decode step (one row) is BF16 already.
             const use_tnx_qsa_fast = use_sparse_qsa and has_tnx_qsa and
+                (m_u32 == 1 or active_route != .oq4e) and
                 block_topk == turbonax_qsa.graphs.PREFILL_TOPK_CAP and
                 nb_after >= turbonax_qsa.graphs.PREFILL_TOPK_CAP and
                 qsa_rope_dim == 64 and

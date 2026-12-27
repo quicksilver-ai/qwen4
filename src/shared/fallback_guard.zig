@@ -132,6 +132,8 @@ fn oq4eHasFasterPath(site: FallbackSite, m_rows: u32) bool {
         .gdn_scalar_fallback => m_rows <= OQ4E_FUSED_MAX_ROWS or m_rows >= turbonax_gdn.wy_prep.MIN_SEQ_LEN,
         // Missing: the joined q/k/v/index projection and the fused output gate for prefill (#145).
         .attn_unfused_prep, .attn_unfused_gate_oproj => m_rows <= OQ4E_FUSED_MAX_ROWS,
+        // Bench only (#146): BF16 sparse prefill is the path under test, not a fallback.
+        .qsa_sparse_fallback => m_rows == 1,
         else => true,
     };
 }
