@@ -18,18 +18,19 @@
         "THIRD-PARTY-MLX.txt",
     },
     .dependencies = .{
-        // Single unified Quicksilver pin (Batches 28-40 main 5c5d0417: runtime, op_contract,
+        // Single unified Quicksilver pin (Batches 28-41 main 1ba9d4ff: runtime, op_contract,
         // quickgroup_fusion, quickgroup_ops_host, quickgroup_llm, quickdraft, quickcache,
-        // qslifecycle, quickpack, fsopen, qs_nonfinite.h, and Engine/Model ABI; aligned 1:1 with turbonax).
+        // qslifecycle, quickpack, fsopen, qs_nonfinite.h, Engine/Model ABI, plus #1933
+        // k_gemv_q8_b8_exact and #1952 hc_comb_norm barrier; aligned 1:1 with turbonax).
         .quicksilver = .{
-            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#5c5d041795f671d862b6095a99e9ff50de2b5ccd",
-            .hash = "quicksilver-0.1.0-v3PSM4YozwLRTIKyk_JWHjChGtkM36sY6CvX3Z16UPI-",
+            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#1ba9d4ffaf8955fcb8f2413dfec87e16fa5e8de2",
+            .hash = "quicksilver-0.1.0-v3PSM2Sq1AJeHhPzlIsDX5d_Vk3S19EFFGQYrQXqfE_l",
         },
-        // Single pinned TurboNAX main (aligned with unified quicksilver 5c5d0417; includes Batches 1-11
-        // main fa5d2e9b: #190, #225 HcSiluQuantRfPart / QsaPrepIdxQ / QsaSelectPacked FC specialization, #226).
+        // Single pinned TurboNAX main (aligned with unified quicksilver 1ba9d4ff; includes Batches 1-12
+        // main 9bf0231f: #190, #222, #224, #225 HcSiluQuantRfPart / QsaPrepIdxQ / QsaSelectPacked, #226).
         .turbonax = .{
-            .url = "git+https://github.com/davidtai/turbonax.git#fa5d2e9b57e3c2af334a52269cbecec3e51230c0",
-            .hash = "turbonax-0.1.0-1X9VxElqoAGo5CnT5XR3VLUz4MGLdv1D92KLYDycwqx_",
+            .url = "git+https://github.com/davidtai/turbonax.git#9bf0231f10e8c3d9b52ee4dcf3c6b767eb312743",
+            .hash = "turbonax-0.1.0-1X9VxB2coQFQe8HEnOiGeL56ZTygaKCsVawUp3zZyOUq",
         },
     },
 }

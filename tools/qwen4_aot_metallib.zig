@@ -89,7 +89,7 @@ pub fn verifyLinkedMetallib(
     if (info.platform_version.major > max_ver.major or
         (info.platform_version.major == max_ver.major and info.platform_version.minor > max_ver.minor))
     {
-        return error.MetallibVersionAboveTarget;
+        return error.MetallibVersionAboveMaxOs;
     }
     return info;
 }
@@ -883,14 +883,14 @@ test "qwen4_aot_metallib: verifyLinkedMetallib accepts target/patch and refuses 
         .{ .major = 2, .minor = 9 },
     });
     defer a.free(newer_27_3);
-    try std.testing.expectError(error.MetallibVersionAboveTarget, verifyLinkedMetallib(newer_27_3, "27.2", "27.2"));
-    try std.testing.expectError(error.MetallibVersionAboveTarget, verifyLinkedMetallib(newer_27_3, "26.0", "27.2"));
+    try std.testing.expectError(error.MetallibVersionAboveMaxOs, verifyLinkedMetallib(newer_27_3, "27.2", "27.2"));
+    try std.testing.expectError(error.MetallibVersionAboveMaxOs, verifyLinkedMetallib(newer_27_3, "26.0", "27.2"));
 
     const newer_28_0 = try buildSyntheticMetallibForTest(a, metal_cli.METALLIB_PLATFORM_MACOS, .{ .major = 28, .minor = 0 }, &.{
         .{ .major = 2, .minor = 9 },
     });
     defer a.free(newer_28_0);
-    try std.testing.expectError(error.MetallibVersionAboveTarget, verifyLinkedMetallib(newer_28_0, "27.2", "27.2"));
+    try std.testing.expectError(error.MetallibVersionAboveMaxOs, verifyLinkedMetallib(newer_28_0, "27.2", "27.2"));
 
     // 5. Mixed AIR (2.9 + 2.8) fails closed via metal_cli.
     const mixed_air = try buildSyntheticMetallibForTest(a, metal_cli.METALLIB_PLATFORM_MACOS, .{ .major = 27, .minor = 2 }, &.{

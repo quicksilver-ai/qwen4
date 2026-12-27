@@ -48,7 +48,7 @@ fn formABytes(comptime num_ptrs: u32, comptime ParamsT: type) u32 {
     return num_ptrs * 8 + @as(u32, @intCast(@sizeOf(ParamsT)));
 }
 
-/// Complete single-owner visible kernarg byte size table for all 77 required Qwen4 + DFlash-2
+/// Complete single-owner visible kernarg byte size table for all 78 required Qwen4 + DFlash-2
 /// HSACO kernels. Form A sizes are derived directly from `quickgroup_fusion` / `quickgroup_llm`
 /// ABI param structs; Form B sizes match `.amdhsa_kernarg_size` in `quicksilver`'s `.s` kernels.
 pub const REQUIRED_HSACO_KERNEL_ABI = [_]KernelAbiExpectation{
@@ -85,6 +85,7 @@ pub const REQUIRED_HSACO_KERNEL_ABI = [_]KernelAbiExpectation{
     .{ .name = "k_gemv_q4_0_b8_fast", .expected_visible_kernarg_bytes = 48 },
     .{ .name = "k_gemv_q4_0_b8_k512", .expected_visible_kernarg_bytes = 48 },
     .{ .name = "k_gemv_q8", .expected_visible_kernarg_bytes = 32 },
+    .{ .name = "k_gemv_q8_b8_exact", .expected_visible_kernarg_bytes = 48 },
     .{ .name = "k_gemv_q8_b8_fast", .expected_visible_kernarg_bytes = 48 },
     .{ .name = "k_gemv_q8_b8_k8192", .expected_visible_kernarg_bytes = 48 },
     .{ .name = "k_hc_up_mix_b8", .expected_visible_kernarg_bytes = 48 },

@@ -170,7 +170,7 @@ compile_form_a "$ARGMAX_UNIT" "forma_qs_fus__llm_greedy_argmax_f32"
 mkdir -p "$(dirname "$OUT_HSACO")"
 "$LD_LLD" -shared "${OBJS[@]}" -o "$OUT_HSACO"
 
-# 4. Verify all 77 required Qwen4 + DFlash-2 kernel symbols are present in the final HSACO
+# 4. Verify all 78 required Qwen4 + DFlash-2 kernel symbols are present in the final HSACO
 REQUIRED_SYMBOLS=(
     pf_gemm_gdn_in_c512 pf_gemm_gdn_in_q8_c512 pf_gemm_gdn_ba_c512
     pf_gemm_qsa_in_c512 pf_gemm_qsa_in_q8_c512 pf_gemm_out_c512 pf_gemm_out_q8_c512
@@ -181,7 +181,7 @@ REQUIRED_SYMBOLS=(
     pf_gemm_moe_dn_q5k_c512 pf_gemm_moe_dn_q6k_c512 pf_gemm_moe_combine
     k_moe_gu_iq4xs_b8_sr_q8 k_moe_gu_q4k_b8_sr_q8 k_moe_gu_q5k_b8_sr_q8
     k_moe_dn_q5k_b8_pipe k_moe_dn_q6k_b8_pipe
-    k_gemv_q4_0_b8_fast k_gemv_q4_0_b8_k512 k_gemv_q8 k_gemv_q8_b8_fast k_gemv_q8_b8_k8192
+    k_gemv_q4_0_b8_fast k_gemv_q4_0_b8_k512 k_gemv_q8 k_gemv_q8_b8_exact k_gemv_q8_b8_fast k_gemv_q8_b8_k8192
     k_hc_up_mix_b8 k_shexp_gu_q4_0_b8 k_lmhead_q4_0_b8_r128
     pf_gdn_scan k_delta128_b8_fast k_delta128_b8_sparse k_delta128_cb
     k_qsa_score k_qsa_topk k_qsa_attn k_qsa_combine k_qsa_attn_pf k_qsa_samp_topk
