@@ -720,8 +720,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         // Capture Q2-G64 LM-Head + Top-16 HINT8 Rerank (D2 + V1):
         //   - `hint8_to_q2_g64`
         //   - `quant_hint8_rot_f16` (K=2048) & `qwen4_int8_h256_rot_f16` (non-2048 fallback)
-        //   - `q2_g64_gemv_top32_bm{1,2,3}_lse0_f16`
-        //   - `q2_g64_nax_smallm_lse0_f16` (`M=4, 8`)
+        //   - `q2_g64_gemv_top32_bm1_lse0_f16`
+        //   - `q2_g64_nax_smallm_lse0_f16` (`M=2, 3, 4, 8`)
         //   - `q2_top32_rerank_blk_nolse_k16_f16`
         var q2_arena = try ctx.createArena(16 * 1024 * 1024);
         defer q2_arena.deinit();
@@ -1877,7 +1877,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 _ = try d3_cb.commitAndWait();
             }
 
-            // Capture ALL 20 `turbonax_dflash2` bundles AOT so DFlash2 runs with `rt_jit == 0`.
+            // Capture ALL 19 `turbonax_dflash2` bundles AOT so DFlash2 runs with `rt_jit == 0`.
             const df2_bundles = [_]qs.KernelBundle{
                 turbonax_dflash2.dyn_conv_s0_bundle,
                 turbonax_dflash2.dyn_conv_s1_bundle,
@@ -1893,7 +1893,6 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 turbonax_dflash2.qkv_norm_rope_bundle,
                 turbonax_dflash2.swiglu_bundle,
                 turbonax_dflash2.attn_part_bundle,
-                turbonax_dflash2.attn_part_sp_bundle,
                 turbonax_dflash2.attn_merge_bundle,
                 turbonax_dflash2.edges_probs_bundle,
                 turbonax_dflash2.scatter_probs_bundle,
