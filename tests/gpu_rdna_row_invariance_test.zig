@@ -411,79 +411,88 @@ test "gpu rdna row invariance (#204): prefill, layer bisection, and full-step pl
     }
     exec.layer_bindings = orig_layers;
 
-    // 3. Full 40-layer 32-step comparison: plain decodeStep vs DFlash-2 draft+verify+commit
+    // 3. Full 40-layer 32-step comparison across both bitonic (P=2560) and radix (P=5120) QSA regimes:
+    //    plain decodeStep(B=1) vs DFlash-2 draft+verify+commit.
     const n_steps: usize = 32;
     const plain_toks = try alloc.alloc(u32, n_steps + 1);
     defer alloc.free(plain_toks);
     const plain_logits = try alloc.alloc(f32, n_steps * vocab);
     defer alloc.free(plain_logits);
 
-    try exec.resetSlot(0);
-    exec.setSlotDFlash2TapEnabled(0, false);
-    const pf0 = try exec.prefill(0, prompt, 0, true);
-    plain_toks[0] = greedyArgmax(pf0);
-    for (0..n_steps) |s| {
-        try exec.decodeStep(&.{0}, &.{plain_toks[s]});
-        const row = exec.logitsRow(0).?;
-        @memcpy(plain_logits[s * vocab ..][0..vocab], row);
-        plain_toks[s + 1] = greedyArgmax(row);
-    }
+    for ([_]usize{ 2560, 5120 }) |regime_p| {
+        const regime_prompt = try alloc.alloc(u32, regime_p);
+        defer alloc.free(regime_prompt);
+        for (regime_prompt, 0..) |*p, i| {
+            p.* = 100 + @as(u32, @intCast((i * 7919 + 17) % 50000));
+        }
 
-    // Now run DFlash-2 speculative rounds on identical prompt!
-    try exec.resetSlot(0);
-    exec.setSlotDFlash2TapEnabled(0, true);
-    const pfd = try exec.prefill(0, prompt, 0, true);
-    var cur_root: u32 = greedyArgmax(pfd);
-    var step_idx: usize = 0;
-    var round_idx: usize = 0;
-    var diverged = false;
-    std.debug.print("[204-B] Step-by-step plain decodeStep(B=1) vs DFlash-2 verifyLinearChain(B=8) + commit:\n", .{});
-    while (step_idx < n_steps and !diverged) : (round_idx += 1) {
-        var draft_buf: [7]u32 = undefined;
-        const n_draft = try exec.draftStep(0, cur_root, 7, &draft_buf);
-        try exec.verifyLinearChain(0, cur_root, draft_buf[0..n_draft]);
+        try exec.resetSlot(0);
+        exec.setSlotDFlash2TapEnabled(0, false);
+        const pf0 = try exec.prefill(0, regime_prompt, 0, true);
+        plain_toks[0] = greedyArgmax(pf0);
+        for (0..n_steps) |s| {
+            try exec.decodeStep(&.{0}, &.{plain_toks[s]});
+            const row = exec.logitsRow(0).?;
+            @memcpy(plain_logits[s * vocab ..][0..vocab], row);
+            plain_toks[s + 1] = greedyArgmax(row);
+        }
 
-        var accepted: u32 = 0;
-        var verified: [8]u32 = undefined;
-        verified[0] = cur_root;
-        var next_root: u32 = cur_root;
-        for (0..1 + n_draft) |r| {
-            const vrow = exec.logitsRow(r).?;
-            const vtok = greedyArgmax(vrow);
-            if (step_idx + r < n_steps) {
-                const prow = plain_logits[(step_idx + r) * vocab ..][0..vocab];
-                const cmp = compareF32(prow, vrow);
-                const same = (cmp.t1a == cmp.t1b);
-                if (!same or cmp.diff_elems != 0 or round_idx < 3 or r == 0) {
-                    std.debug.print(
-                        "  step={d:2} rnd={d:2} row={d}: same={s:5} plain={d:6} verify={d:6} gap={d:.5} max_abs={d:.5} d_top1={d:.5} d_top2={d:.5} diff={d}/{d} max_ulp={d}\n",
-                        .{ step_idx + r, round_idx, r, if (same) "true" else "FALSE", cmp.t1a, cmp.t1b, cmp.gap_a, cmp.max_abs, cmp.d_top1, cmp.d_top2, cmp.diff_elems, vocab, cmp.max_ulp },
-                    );
+        // Now run DFlash-2 speculative rounds on identical prompt!
+        try exec.resetSlot(0);
+        exec.setSlotDFlash2TapEnabled(0, true);
+        const pfd = try exec.prefill(0, regime_prompt, 0, true);
+        var cur_root: u32 = greedyArgmax(pfd);
+        var step_idx: usize = 0;
+        var round_idx: usize = 0;
+        var diverged = false;
+        std.debug.print("[204-B] Step-by-step plain decodeStep(B=1) vs DFlash-2 verifyLinearChain(B=8) + commit (P={d}):\n", .{regime_p});
+        while (step_idx < n_steps and !diverged) : (round_idx += 1) {
+            var draft_buf: [7]u32 = undefined;
+            const n_draft = try exec.draftStep(0, cur_root, 7, &draft_buf);
+            try exec.verifyLinearChain(0, cur_root, draft_buf[0..n_draft]);
+
+            var accepted: u32 = 0;
+            var verified: [8]u32 = undefined;
+            verified[0] = cur_root;
+            var next_root: u32 = cur_root;
+            for (0..1 + n_draft) |r| {
+                const vrow = exec.logitsRow(r).?;
+                const vtok = greedyArgmax(vrow);
+                if (step_idx + r < n_steps) {
+                    const prow = plain_logits[(step_idx + r) * vocab ..][0..vocab];
+                    const cmp = compareF32(prow, vrow);
+                    const same = (cmp.t1a == cmp.t1b);
+                    if (!same or cmp.diff_elems != 0 or round_idx < 3 or r == 0) {
+                        std.debug.print(
+                            "  step={d:2} rnd={d:2} row={d}: same={s:5} plain={d:6} verify={d:6} gap={d:.5} max_abs={d:.5} d_top1={d:.5} d_top2={d:.5} diff={d}/{d} max_ulp={d}\n",
+                            .{ step_idx + r, round_idx, r, if (same) "true" else "FALSE", cmp.t1a, cmp.t1b, cmp.gap_a, cmp.max_abs, cmp.d_top1, cmp.d_top2, cmp.diff_elems, vocab, cmp.max_ulp },
+                        );
+                    }
+                    try std.testing.expectEqual(@as(usize, 0), cmp.diff_elems);
+                    try std.testing.expectEqual(@as(u32, 0), cmp.max_ulp);
+                    try std.testing.expectEqual(cmp.t1a, cmp.t1b);
+                    if (!same) {
+                        diverged = true;
+                        break;
+                    }
                 }
-                try std.testing.expectEqual(@as(usize, 0), cmp.diff_elems);
-                try std.testing.expectEqual(@as(u32, 0), cmp.max_ulp);
-                try std.testing.expectEqual(cmp.t1a, cmp.t1b);
-                if (!same) {
-                    diverged = true;
+                if (r < n_draft and vtok == draft_buf[r]) {
+                    accepted += 1;
+                    verified[r + 1] = draft_buf[r];
+                } else {
+                    next_root = vtok;
                     break;
                 }
+                if (r == n_draft) next_root = vtok;
             }
-            if (r < n_draft and vtok == draft_buf[r]) {
-                accepted += 1;
-                verified[r + 1] = draft_buf[r];
-            } else {
-                next_root = vtok;
-                break;
+            if (!diverged) {
+                try exec.commitSpeculativeRound(0, accepted, verified[0 .. 1 + accepted]);
+                step_idx += 1 + accepted;
+                cur_root = next_root;
             }
-            if (r == n_draft) next_root = vtok;
         }
         if (!diverged) {
-            try exec.commitSpeculativeRound(0, accepted, verified[0 .. 1 + accepted]);
-            step_idx += 1 + accepted;
-            cur_root = next_root;
+            std.debug.print("  ALL {d} steps matched plain greedy on P={d}!\n", .{ n_steps, regime_p });
         }
-    }
-    if (!diverged) {
-        std.debug.print("  ALL {d} steps matched plain greedy on P={d}!\n", .{ n_steps, prompt_len });
     }
 }
