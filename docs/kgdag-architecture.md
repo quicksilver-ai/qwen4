@@ -1,0 +1,608 @@
+# `qwen4` KGDAG Architecture & Fusion Breakdown
+
+Complete architectural reference for the unified Quicksilver Kernel-Group DAG (KGDAG) runner in `quicksilver-ai/qwen4` across **HINT4L**, **HINT8**, and **oQ4e** model packs on Apple Silicon Metal 4 (NAX).
+
+---
+
+## 1. Overview & Unification Invariants
+
+`qwen4` executes **one canonical KGDAG structure per architectural block** (`HC`, `PLE`, `GDN`, `Full-Attn/QSA`, `MoE`, `LM-Head`) across all three served Apple Silicon quantization families (**HINT4L**, **HINT8**, and **oQ4e**). Pack-specific math never forks trunk control flow (`src/routes/forward_dataflow.zig`); instead, `DecoderProfile` (`src/routes/decoder_profile.zig`) resolves block capabilities once per step, and only stateless compile-time hooks (`WeightDecoder`, `ActPrep`, `OutEpilogue`) swap inside each composable TurboNAX / `qwen4_model` core.
+
+All served KGDAG variants — including the **61 served unified graphs** across MoE (16), GDN (19), QSA (14), and HC (12) in `davidtai/turbonax#214` (pruned from 76 after dropping 9 dead QSA graphs, 2 dead QSA FC modes, and 6 dead HC `.hint4l` graphs; see [Section 5](#5-served-unified-graph-table-davidtaiturbonax214)) — are statically generated at build time and AOT-compiled into a single `qwen4_served.metallib` (`src/shared/served_capture.zig` -> `tools/qwen4_aot_metallib.zig`) with **`rt_jit == 0`**, **0 LLVM AIR private stack allocas**, **0 outlined helpers**, and **0 runtime integer division/remainder** in hot loops. Every forward step (`prefill`, `decode_batch`, `tree_verify`) and 4-subsystem speculative commit encodes into ONE active Quicksilver `CommandBuffer` (`cmd_bufs == 1`, `host_sync_drains == 0`, with optional non-blocking async CB pipelining across layers).
+
+### Enforced Compile-Time & Runtime Invariants
+
+- **Rule 1 — 0-ULP Row Invariance (`M=1` == `M=2..8`):** Every multi-row decode or speculative-verify instantiation (`M = 2..8`) must produce bit-identical results for every row `m in 0..M-1` compared to running plain `M = 1` decode sequentially. This is enforced as code via `qs_hooks::QsReductionOrder` (13 canonical reduction-order tags in `groups/quant/kernels/quant_decoder_hooks.qkh.hpp`, mirrored by `decoder_hooks.ReductionOrder` in `groups/quant/src/decoder_hooks.zig`), `QsAssertRowInvariantOrder<kM1Order, kMultiRowOrder>`, `QS_ASSERT_ROW_INVARIANT_ORDER`, and `decoder_hooks.assertRowInvariantOrder`.
+- **Rule 2 — Strictly Reachable Decode/Verify Widths (`M = 1..8` Pipelines; `<= 8`-Row Slicing Above 8):** Single-owner `QS_QUANT_MAX_DECODE_VERIFY_M == 8u` (`decoder_hooks.MAX_DECODE_VERIFY_M == 8`) caps all decode and speculative-verify KGDAG pipeline specializations strictly to `M = 1..8` (`P <= 64` routed MoE pairs). Zero unreachable `M = 9..16` dead kernels are compiled or emitted, and **no legacy main kernels stay for `M = 9..16` (oQ4e) or `M = 9..12` (HINT8/HINT4L)**: the unified dispatchers (`encodeDenseSdpaUnified`, `encodeQsaDecodeMergeGate`, `encodeMoeUnifiedVerify`, `encodeHcUnifiedL1`, `encodeHcUnifiedL2`) encode `M = 9..16` as `<= 8`-row slices in the same command buffer with **zero new pipelines** and **0-ULP per-row identity**.
+- **Rule 3 — Static AOT `.metallib` & Fail-Closed Contracts:** Recipes never override KGDAGs or math order (`tests/recipe_contract_test.zig`). Every runtime dispatch passes through Quicksilver `op_contract` validation (shapes, dtypes, byte alignment, aliasing, and occupancy floors) and binds Metal `[[function_constant]]` pipelines strictly through `fc_pipeline`.
+
+### `DecoderProfile` Quant-Family Hook Matrix (`src/routes/decoder_profile.zig`)
+
+| Architectural Block / Hook Axis | **HINT4L** (`pack = .hint4l`, `route = .hint8`) | **HINT8** (`pack = .hint8`, `route = .hint8`) | **oQ4e** (`pack = .oq4e`, `route = .oq4e`) |
+| --- | --- | --- | --- |
+| **Trunk Linear Weight Format** | `HINT8-B256F` (`Hint8B256RowDecoder`, `i8` + `f32` block-major scales) | `HINT8-B256F` (`Hint8B256RowDecoder`, `i8` + `f32` block-major scales) | `Affine Q8-G64` (`AffineQ8G64RowDecoder`, `u32` + `bf16` scales/biases) |
+| **MoE Routed Experts** | `HINT4L-G16` (`Hint4lG16RowDecoder`, packed `u8` nibbles + `u64` G16 micro-scales + `f32` B256 scales) | `HINT8-B256F` (`Hint8B256RowDecoder`, `i8` + `f32` scales) | `Affine Q4-G64` (`AffineQ4G64RowDecoder`, `u32` + `bf16` scales/biases) |
+| **MoE Shared Expert** | `HINT8-B256F` (`i8` + `f32` scales) | `HINT8-B256F` (`i8` + `f32` scales) | `Affine Q8-G128` (`AffineQ8G128RowDecoder`, `u32` + `bf16` scales/biases) |
+| **LM-Head & Drafter Shortlist** | `HINT8-B256F` (`Bf16RoundedF32Epilogue`) + `Q2-G64` shortlist | `HINT8-B256F` (`Bf16RoundedF32Epilogue`) + `Q2-G64` shortlist | `Affine Q6-G64` (`AffineQ6G64RowDecoder`, `RowExactStoreBf16AsF32`) + `Q2-G64` shortlist |
+| **Decode Activation Prep (`M <= 8`)** | `Fwht256RotActPrep` (SplitMix64 + FWHT-256 -> `bf16`) | `Fwht256RotActPrep` (SplitMix64 + FWHT-256 -> `bf16`) | `Bf16IdentityActPrep` (plain `bf16`, zero rotation) |
+| **Prefill Output Epilogue (`M > 8`)** | `Fwht256QuantI8BmEpilogue` (FWHT-256 + symmetric B256F `i8`/`f32`) | `Fwht256QuantI8BmEpilogue` (FWHT-256 + symmetric B256F `i8`/`f32`) | `Bf16IdentityEpilogue` (plain `bf16`, zero INT8 calls) |
+| **HC Capability (`hc_kind`)** | `.hint8_nax` (`HcL1UnifiedCore` + `HcL2UnifiedCore` + `encodeHint8Rot`) | `.hint8_nax` (`HcL1UnifiedCore` + `HcL2UnifiedCore` + `encodeHint8Rot`) | `.oq4e_affine_q8` (`HcL1UnifiedCore` + `HcL2UnifiedCore`, no rotation) |
+| **PLE Capability (`ple_kind`)** | `.hint8_joined` (`joined_kv` + `PleGateNormConvAddV2` / `Joined+DilatedConv`) | `.hint8_joined` (`joined_kv` + `PleGateNormConvAddV2` / `Joined+DilatedConv`) | `.oq4e_affine_q8` (`PleDecodeQ4G32Store` + `RowExactQ8G64` `key`/`value`) |
+| **GDN State & Gate (`gdn_kind`)** | `.hint8_bf16_state` (`bf16` state, `GdnStepSplit4Core` + `GdnNormGateUnifiedCore`) | `.hint8_bf16_state` (`bf16` state, `GdnStepSplit4Core` + `GdnNormGateUnifiedCore`) | `.oq4e_f32_state` (`f32` state, 1-dispatch `GdnOq4eDecodeStepCore` / `Split4` F32) |
+| **QSA / Full-Attn (`qsa_kind`)** | `.hint8_joined_qkvi` (`bf16` KV cache, `QsaAttnPrepJoinedDirectKvCore`, `Fwht256*` epilogue) | `.hint8_joined_qkvi` (`bf16` KV cache, `QsaAttnPrepJoinedDirectKvCore`, `Fwht256*` epilogue) | `.oq4e_group4_q8` (`bf16` KV cache, `AttnOq4ePrepQkCore`, `AttnOutBf16Store` epilogue) |
+| **Branching Tree Verify (DFlash2)** | Supported (`allowsBranchingTreeVerify() == true`) | Supported (`allowsBranchingTreeVerify() == true`) | Refused fail-closed (linear MTP verify `M=2..8` supported) |
+
+---
+
+## 2. Single-Base Recipe Hierarchy & Orthogonal Precision Flags
+
+Metal serving recipes live in `recipes/metal/*.yaml` (Schema 2). Every quant-pinned variant extends the single Apple10 base (`apple10.yaml`) directly — flat single-base inheritance with zero sideways cross-quant chains and zero `@int8`/`@bf16` precision recipes.
+
+All 9 Metal recipes are validated against Quicksilver's `quickdevice.recipes.loadRecipes` + `devmatch.seal` + `selectChain` (`tests/recipe_contract_test.zig`), enforcing `devmatch.seal` Rule 3 compliance:
+- Every child repeats all parent `target:` predicates (`vendor: apple`, `os: macos`, `arch: arm64`, `gpu_family: apple10`, `required_features: [metal4, nax_int8, nax_bf16, simdgroup_matrix]`).
+- Forbidden keys (`math_order`, `min_*`, `max_*`, `recipe.name`, top-level `options:`) are rejected fail-closed.
+- `prefill_chunk: 18432` on all four M5 Ultra 512 GiB recipes is honored verbatim (`route.resolvePrefillChunk` never silently clamps it to a smaller SLC threshold; `det5CoopY2AccOverflowsSlc` is strictly diagnostic).
+
+```mermaid
+flowchart LR
+    def["default.yaml\nApple Silicon base\ncontext=16384, max_concurrent=1\nroute=auto"]
+    a10["apple10.yaml\nextends: default\ngpu_family=apple10, NAX\ncontext=32768"]
+    u512["apple10-m5-ultra-512.yaml\nextends: apple10\nmemory_gb=512, unified\nprefill_chunk=18432"]
+
+    h4l["apple10@hint4l.yaml\nextends: apple10\nroute=hint8"]
+    h8["apple10@hint8.yaml\nextends: apple10\nroute=hint8"]
+    oq["apple10@oq4e.yaml\nextends: apple10\nroute=oq4e"]
+
+    u512_h4l["apple10-m5-ultra-512@hint4l.yaml\nextends: apple10@hint4l\nmemory_gb=512, route=hint8\nprefill_chunk=18432"]
+    u512_h8["apple10-m5-ultra-512@hint8.yaml\nextends: apple10@hint8\nmemory_gb=512, route=hint8\nprefill_chunk=18432"]
+    u512_oq["apple10-m5-ultra-512@oq4e.yaml\nextends: apple10@oq4e\nmemory_gb=512, route=oq4e\nprefill_chunk=18432"]
+
+    def --> a10
+    a10 --> u512
+    a10 --> h4l --> u512_h4l
+    a10 --> h8 --> u512_h8
+    a10 --> oq --> u512_oq
+```
+
+### Orthogonal Fail-Closed Precision Flags (`src/route.zig` `ENGINE_OPTIONS`)
+
+Precision selection is decoupled from recipe names via three orthogonal self-registered `ENGINE_OPTIONS` switches validated fail-closed by `DecoderProfile.validatePrecisionOptions` (`src/routes/decoder_profile.zig`):
+
+| Option Flag | Allowed Values (Default) | **HINT4L / HINT8** Pack Behavior | **oQ4e** Pack Behavior | Failure Policy |
+| --- | --- | --- | --- | --- |
+| `prefill_precision` | `"auto"` (default), `"int8"`, `"bf16"` | `auto` / `int8`: wired (FWHT-256 W8A8 NAX). `bf16`: **Refused**. | `auto` / `bf16`: wired (BF16 NAX affine). `int8`: **Refused**. | `error.UnsupportedPrecisionCombination` (never falls back) |
+| `kv_cache` | `"auto"` (default), `"bf16"`, `"q8_5"` | `auto` / `bf16`: wired (BF16 KV cache). `q8_5`: **Refused** (Q8.5 KV kernels not yet wired). | `auto` / `bf16`: wired (BF16 KV cache). `q8_5`: **Refused**. | `error.UnsupportedPrecisionCombination` |
+| `decode_precision` | `"auto"` (default), `"int8"`, `"bf16"` | `auto` / `int8`: wired (FWHT-256 NAX / HINT4L). `bf16`: **Refused**. | `auto` / `bf16`: wired (Row-exact affine Q4/Q6/Q8). `int8`: **Refused**. | `error.UnsupportedPrecisionCombination` |
+
+Additional complementary `ENGINE_OPTIONS` keys (`src/route.zig`): `route` (`auto|hint8|oq4e|rdna_gguf`), `prefill_chunk` (`>= 1`, default `512`), `prefill_router` (`bf16|int8`, HINT8/HINT4L only), `ple_mode` (`auto|resident|cached`), `ple_cache_mb` (`>= 0`, default `256`), `draft_model` (DFlash2 directory), and `prompt_logits_dump` (`MSLGT001` diagnostic dump path).
+
+### `qsrv` Usage Examples
+
+```bash
+# Auto-select recipe and route from the model pack (canonical defaults: all precision flags = auto)
+qsrv --engine qwen4 --model /path/to/Qwen4-35B-A3B-HINT4L
+
+# Pin a quant recipe variant and explicitly assert orthogonal precision flags
+qsrv --engine qwen4 --variant hint4l --model /path/to/Qwen4-35B-A3B-HINT4L \
+  --engine-options '{"prefill_precision":"int8","kv_cache":"bf16","decode_precision":"int8"}'
+
+# oQ4e pack with explicit BF16 precision flags and custom chunk size
+qsrv --engine qwen4 --variant oq4e --model /path/to/Qwen4-35B-A3B-oQ4e-mtp \
+  --engine-options '{"prefill_precision":"bf16","kv_cache":"bf16","decode_precision":"bf16","prefill_chunk":18432}'
+
+# Fail-closed example: rejected immediately at open() before allocating GPU arenas
+qsrv --engine qwen4 --variant oq4e --model /path/to/Qwen4-35B-A3B-oQ4e-mtp \
+  --engine-options '{"prefill_precision":"int8"}'
+```
+
+---
+
+## 3. Full Model Runner KGDAG Execution Order
+
+Qwen4-35B-A3B comprises **40 transformer layers** (`30` Gated DeltaNet linear-attention layers + `10` Full-Attention / QSA layers, repeating a 3:1 GDN:Full-Attn pattern) operating on a **4-stream Hyper-Connections residual highway (`H = 4 x 2048 = 8192`)**, with Per-Layer Embedding (**PLE**) injection immediately preceding Layer 1's pre-attention HC read.
+
+`encodeForwardStepIntoEncoder` (`src/routes/forward_dataflow.zig`) drives every step through 8 unified block helpers (`encodeBlockPle`, `encodeBlockHcRead`, `encodeBlockGdn`, `encodeBlockFullAttn`, `encodeBlockPostAttnHcRead`, `encodeBlockMoe`, `encodeBlockHcWrite`, `encodeFinalLmHead`) with deferred HC residual writes folded directly into the next block's L1 HC read.
+
+```mermaid
+flowchart TD
+    IN["Input Tokens [M]\nHost u32 or GPU i32 (Speculative Chained CB)"]
+    EMB["Token Embed + Stream Replicate\nH_cur = [M, 4, 2048] bf16\n(Affine Q8-G64 EmbedGather or BF16 TakeTile)"]
+    ROPE["GPU Exact RoPE Angle Table\nqs_rope_mlx_f32 [M, 64] f32\n(Tree mode: depth-table + RowGatherF32)"]
+
+    subgraph LAYER["Per-Layer Trunk Loop (li = 0 .. 39)"]
+        direction TB
+        PLE{"Layer == 1\n(Has PLE)?"}
+        PLE_BLK["encodeBlockPle\nPleGatherCore -> joined_kv ->\nPleGateNormConvAddV2 (prefill) |\nPleGateNormJoined + PleDilatedConvAdd / PleTreeConvAddCore"]
+        HC_PRE["encodeBlockHcRead (Pre-Mixer)\nHcL1UnifiedCore (fuses prev Post-MoE HC Write)\n-> HcL2UnifiedCore [-> encodeHint8Rot on HINT8/4L]"]
+        MIX_SEL{"Layer Type\n(30 GDN vs 10 Full)"}
+        GDN_BLK["encodeBlockGdn (30 Layers)\nin_proj_qkvzab ->\nDecode/Verify: GdnStepSplit4Core + GdnNormGateUnifiedCore\n  (or oQ4e 1-disp GdnOq4eDecodeStepCore)\nPrefill: GdnWyPrepV6Core -> GdnWyStateOutV6Dv8Core -> NormGate\n-> out_proj"]
+        ATTN_BLK["encodeBlockFullAttn (10 Layers)\nqkvi / Group4 Q8 proj -> Prep + Direct KV Write ->\nDense (kv_pos <= 2051): AttnDenseSdpaUnifiedChains + Combine\nSparse (kv_pos >= 2052): PoolKPrepWithTail -> Score/Select\n  -> QsaDecodeParts -> QsaDecodeMergeGate\n-> o_proj"]
+        HC_POST["encodeBlockPostAttnHcRead (Pre-MoE)\nHcL1UnifiedCore (fuses Mixer HC Write)\n-> HcL2UnifiedCore [-> encodeHint8Rot on HINT8/4L]"]
+        MOE_BLK["encodeBlockMoe (40 Layers)\nRouter (RowExactBf16Gemv / RotRouterGate)\n-> [MoeVerifyRoutePack M=2..8]\n-> S1 (Routed + Shared) [-> MidFwht256]\n-> S2 Weighted Sum + Inline Shared"]
+        DEFER["Defer Post-MoE HC Write\nh_nxt = h_cur + br_out * inj_cur\n(fused into next layer HC L1 or final_mixer)"]
+
+        PLE -- "Yes (li == 1)" --> PLE_BLK --> HC_PRE
+        PLE -- "No" --> HC_PRE
+        HC_PRE --> MIX_SEL
+        MIX_SEL -- "GDN (30L)" --> GDN_BLK --> HC_POST
+        MIX_SEL -- "Full-Attn/QSA (10L)" --> ATTN_BLK --> HC_POST
+        HC_POST --> MOE_BLK --> DEFER
+    end
+
+    FINAL_HC["Final Hyper-Connection Mixer (final_mixer)\nFuses Layer 39 Post-MoE HC Write + Stream Reduce\n-> mix_final [1 or M, 2048] bf16"]
+    LM["encodeFinalLmHead\noQ4e: RowExactQ6G64 (direct F32)\nHINT8/4L: HINT8 direct F32 (Bf16RoundedF32Epilogue)\nDrafters: Q2-G64 Shortlist + Top-32/16 Rerank"]
+    OUT["Sampler / Speculative Verify & 1-CB 4-Subsystem Commit\nMTP (linear depth 1..7) | DFlash2 (tree W=3..8) | .copy Prompt Lookup"]
+
+    IN --> EMB --> ROPE --> PLE
+    DEFER -- "Next layer (li + 1)" --> PLE
+    DEFER -- "After li == 39" --> FINAL_HC --> LM --> OUT
+```
+
+### Execution Regime Breakdown
+
+| Regime | Row Width (`M`) | HC Path | PLE Path (Layer 1) | GDN Path (30L) | Full-Attn / QSA Path (10L) | MoE Path (40L) | LM-Head & Async CB |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **Plain Decode** | `M = 1` | `HcL1Unified` + `HcL2Unified` (`+ Hint8Rot` on HINT) | `PleGateNormJoined` + `PleDilatedConvAdd` | HINT: `GdnStepSplit4` + `NormGate`; oQ4e: 1-disp `GdnOq4eDecodeStep` | Dense (`<= 2051`): `DenseSdpaUnified`; Sparse (`>= 2052`): `PoolKTail` + `Score/Select` + `DecodeParts` + `MergeGate` | `MoeUnifiedDecodeS1` `[+ MidFwht256]` + `DecodeS2Wsum` | Full logits (`M=1` direct F32); async flush after L0 + L19 (3 CBs) |
+| **Speculative Verify (Linear & DFlash2 Tree)** | `M = 2..8` (Rule 2 cap; strictly read-only) | `HcL1Unified` + `HcL2Unified` (`BM=2..8` FC) | Linear: `Joined + DilatedConv`; Tree: `Joined + PleTreeConvAddCore` | `GdnStepSplit4` (`VerifyFusedAbLinear` or `VerifyFusedAbTree` w/ `TreeKeptBank`) + replay prework | Dense: `DenseSdpaUnified` (`Linear`/`TreeMask`, `SepCand`); Sparse: `Score/Select` + `QsaTreeDecSoloMultiq` / `DecodeParts` + `MergeGate` | `MoeVerifyRoutePack` -> `MoeUnifiedVerifyS1` `[+ MidFwht256]` -> `VerifyS2Wsum` (0-ULP == `M=1`) | All `M` rows direct F32; followed by 1-CB atomic 4-subsystem commit |
+| **Short Prefill** | `M = 9..64` | `HcL1Unified` + `HcL2Unified` (`<=8`-row slices for `M <= 16` / `HC_DEC_MAX_M`) / Prefill HC | `PleGateNormJoined` + `PleDilatedConvAdd` (`M <= 64`) | `GdnWyPrepV6Core` -> `GdnWyStateOutV6Dv8Core` -> `GdnNormGateUnified` | `M = 9..16` (oQ4e) / `9..12` (HINT): `<=8`-row unified `DenseSdpaUnified` / `MergeGate` slices (or `AttnGateEpilogueUnified` on prefill SDPA); `M >= 13/17`: prefill QSA -> `AttnGateEpilogueUnified` | `M = 9..16` (oQ4e) / `9..12` (HINT): `<=8`-row `MoeUnifiedVerify` slices; above threshold: HINT4L inline `ko32_f2`/`ko64_f1` or transient unpack, HINT8 `CoopB256`, oQ4e `CompactQ4G64` | Last row only (`lm_rows = 1`, zero wasted `M-1` vocab compute) |
+| **Long Prefill** | `M > 64` (up to `prefill_chunk = 18432`) | Prefill HC (`HcUpMixPrefill` / `HcAffineQ8G64Prefill`) | Cold & Cont: `PleGateNormConvAddV2` (+ 9-row head repair when `has_prev`) | `GdnWyPrepV6Core` (`BT=64`) -> `GdnWyStateOutV6Dv8Core` (`DV_SPLIT=8`) -> `GdnNormGateUnified` (`RPS=4`) | Prefill QKV prep -> NAX INT8/BF16 Sparse QSA (tiled score/select + paired NAX) -> `AttnGateEpilogueUnified` (`RPT=8`) | HINT4L overlapped split-2 unpack + `CoopB256` + `DET5`; oQ4e `NaxBf16MoeCompactQ4G64Core` | Last row only (`lm_rows = 1`); 2-CB async flush after L3 |
+
+---
+
+## 4. Per-Group Fusion DAG Breakdowns
+
+### 4.1 Quant Decoder & Epilogue Hooks (`groups/quant`)
+
+`groups/quant/kernels/quant_decoder_hooks.qkh.hpp` and `groups/quant/src/decoder_hooks.zig` provide the single-owner stateless hook layer shared by every block core (`hc`, `gdn`, `qsa`, `nax_int8`, `lm_head`). Only the **7 strictly served** weight formats exist (zero dead hooks; `Q4-G32` is PLE table gather only via `PleGatherCore`).
+
+```mermaid
+flowchart LR
+    subgraph WD["7 Served WeightDecoder Hooks (qs_hooks)"]
+        W1["Hint8B256RowDecoder / Hint8B256RmRowDecoder\n8b i8, GS=256, F32 scale, Rot"]
+        W2["Hint4lG16RowDecoder / Hint4lG16BmRowDecoder\n4b u8 + u64 G16 mscales + F32 scale, Rot"]
+        W3["AffineQ2G64RowDecoder\n2b u32, GS=64, BF16 s/b (LM shortlist)"]
+        W4["AffineQ4G64RowDecoder\n4b u32, GS=64, BF16 s/b (MoE routed)"]
+        W5["AffineQ6G64RowDecoder\n6b u32, GS=64, BF16 s/b (LM-Head)"]
+        W6["AffineQ8G64RowDecoder\n8b u32, GS=64, BF16 s/b (Trunk dense)"]
+        W7["AffineQ8G128RowDecoder\n8b u32, GS=128, BF16 s/b (MoE shared)"]
+    end
+
+    subgraph AP["2 ActPrep Hooks"]
+        A1["Bf16IdentityActPrep\nuint4 8xBF16 -> F32"]
+        A2["Fwht256RotActPrep\nSplitMix64 + FWHT-256 (* 0.0625)"]
+    end
+
+    RULE["Rule 1 + Rule 2 Guards\nQsReductionOrder (13 tags)\nQS_ASSERT_ROW_INVARIANT_ORDER\nMAX_DECODE_VERIFY_M == 8"]
+
+    CORE["Block Core (MapCore / MatmulCore)\nHC | GDN | QSA | MoE | LM-Head"]
+
+    subgraph EPI["5 OutEpilogue Hooks"]
+        E1["Bf16IdentityEpilogue\nF32 -> BF16 RNE"]
+        E2["Bf16RoundedF32Epilogue\nfloat(bfloat(acc)) -> F32"]
+        E3["Fwht256RotEpilogue\nSplitMix64 + FWHT-256 -> BF16"]
+        E4["Fwht256QuantI8BmEpilogue\nFWHT-256 + B256F i8 + BM F32 scale"]
+        E5["Fwht256QuantI8RmEpilogue\nFWHT-256 + B256F i8 + RM F32 scale"]
+    end
+
+    WD --> RULE --> CORE
+    AP --> CORE
+    CORE --> EPI
+```
+
+| Hook / Core Component | Role & Served Consumers | Weight / Scale Operands | `QsReductionOrder` Tag(s) | Grid / TG / SMEM |
+| --- | --- | --- | --- | --- |
+| `Hint8B256RowDecoder` / `Hint8B256RmRowDecoder` | HINT8 trunk, HC, GDN, QSA, MoE shared/routed | `w_q [i8]`, `w_s [f32]` (`GS=256`, BM or RM) | `kHint8B256Lane16F32`, `kHint8B256Lane8F32`, `kHint4lSharedI8SimdSum` | Inlined in core (`0 B` hook overhead) |
+| `Hint4lG16RowDecoder` / `Hint4lG16BmRowDecoder` | HINT4L routed MoE Stage-1/Stage-2 (`qs_hint4_lut_g16[256]`) | `w_q [u8]`, `w_ms [u64]`, `w_s [f32]` (`GS=256, sub=16`) | `kHint4lG16B256F32` | Inlined in core (`0 B` hook overhead) |
+| `AffineQ2G64RowDecoder` | Load-time quantized LM-Head shortlist (`Q2LmHeadCore`) | `w_q [u32]`, `w_s [bf16]`, `w_b [bf16]` (`GS=64`) | `kAffineG64Quad32` | Inlined in core (`0 B` hook overhead) |
+| `AffineQ4G64RowDecoder` | oQ4e `switch_mlp` + MTP `switch_mlp` | `w_q [u32]`, `w_s [bf16]`, `w_b [bf16]` (`GS=64`) | `kAffineG64Quad32` | Inlined in core (`0 B` hook overhead) |
+| `AffineQ6G64RowDecoder` | oQ4e `lm_head` (`248320 x 2048`) | `w_q [u32]`, `w_s [bf16]`, `w_b [bf16]` (`GS=64`) | `kAffineG64Quad32` | Inlined in core (`0 B` hook overhead) |
+| `AffineQ8G64RowDecoder` | oQ4e embed, HC, GDN, Full-Attn, PLE, MTP dense | `w_q [u32]`, `w_s [bf16]`, `w_b [bf16]` (`GS=64`) | `kAffineG64Quad32` | Inlined in core (`0 B` hook overhead) |
+| `AffineQ8G128RowDecoder` | oQ4e `shared_expert` + MTP `shared_expert` | `w_q [u32]`, `w_s [bf16]`, `w_b [bf16]` (`GS=128`) | `kAffineG128Quad32` | Inlined in core (`0 B` hook overhead) |
+| `Fwht256RotEpilogue` / `Fwht256QuantI8{Bm,Rm}Epilogue` | Reuses `fwht_butterfly.qkh.hpp` + `tnx_sign_mask8_lut` + `qs_nonfinite.h` (`floor_s = 1e-20f`) | `x_rot [bf16]` or `x_q [i8], x_s [f32]` | Block-local 32-lane butterfly (`H=256`) | Standalone `encodeHint8Rot`: `(K/256, M, 1)`, TG `32`, `0 B` SMEM |
+
+---
+
+### 4.2 Hyper-Connections (`groups/hc`)
+
+`groups/hc/kernels/hc_unified_core.qkh.hpp` (`groups/hc/src/unified_graphs.zig`, `hc_unified.zig`) unifies Hyper-Connection Launch 1 and Launch 2 across **HINT8**, **HINT4L**, and **oQ4e** into **12 served static KGDAG graphs** (8 L1 + 4 L2, pruned from 18 by dropping the 6 dead `.hint4l` HC graphs because all 81 HC blocks on disk are INT8 — both **HINT8** and **HINT4L** share the 6 `hint8` graphs), specialized over `BM = 1..8` (`grid.z == 1`) via static Metal function constant `tnx_fc_hc_unified_rows [[function_constant(0)]]`. For short-prompt widths `M = 9..16` (and up to `HC_DEC_MAX_M`), `encodeHcUnifiedL1` and `encodeHcUnifiedL2` slice rows into `<= 8`-row chunks inside the same command buffer with zero new pipelines and 0-ULP per-row identity.
+
+- **Fused Deferred Residual Write (L1):** `HcL1UnifiedCore` optionally folds the previous block's residual write (`h_next = h_in + prev_out * prev_inj`) directly into stream loading, computes per-stream RMSNorm (`n4`), and evaluates the 4-way split `down` (`8192 -> 256`) and `inject` (`8192 -> 4`) partial dot products into `down_part` / `inj_part` (`parts [M, 4, 260]` on oQ4e).
+- **Hoisted Unpack & `BM = 1..4` `xnv` Preload (L2):** `HcL2UnifiedCore` reduces L1 partials + SiLU into `act_tg[8 * 256]` (`4,096 B` SMEM, zero `qw[NO * 33]` SMEM staging), hoists `up` weight loads and `char4 -> float4` unpacks outside the row loop across all `BM = 1..8` rows, and uses compile-time FC-folded pre-barrier `n4` prefetch (`xnv0..xnv3`) for `BM = 1..4` while switching to on-demand epilogue loads for `BM = 5..8` to stay below the AGX register-pressure occupancy cliff.
+- **Why FWHT-256 Is Decoupled on HINT8/HINT4L (`encodeHint8Rot`):** `HcL2UnifiedCore` runs at **128 TGs** (16 output columns/TG) to saturate full GPU DRAM bandwidth while streaming the 2 MiB `up_w` matrix. Fusing a 256-point FWHT across `mixed [M, 2048]` inside L2 would require grouping 256 output columns per TG, collapsing the GEMV grid from **128 TGs down to 8 TGs** and starving ~90% of an 80-core GPU during the weight read. Keeping `HcL2UnifiedCore` at 128 TGs writes only `4 KiB` (`M = 1`) of `mixed` directly into SLC, which the decoupled `encodeHint8Rot` reads at SLC speed in a few microseconds.
+
+```mermaid
+flowchart LR
+    H_IN["h_in [M, 4, 2048]\n+ optional prev_out, prev_inj"]
+    L1["HcL1UnifiedCore\nGrid: 128 or 132 TGs, TG=256\nSMEM: 4,160 B (red[16] + stage[2048])\nHooks: Hint8 (HINT8 & HINT4L) | AffineQ8G64 (oQ4e)\nFused Write + RMSNorm + Down/Inj Partials"]
+    BAR1["Buffer Barrier\nn4 [M,4,2048] + down_part + inj_part"]
+    L2["HcL2UnifiedCore (u2v Register Shuffle)\nGrid: 128 TGs, TG=256, SMEM: 4,096 B\nHoisted unpack + BM=1..4 xnv preload\nSiLU + Up-Proj + Sigmoid Mix -> mixed, inj"]
+    SPLIT{"Quant Family"}
+    OQ_OUT["oQ4e Output\nmixed [M, 2048] bf16\n(2 dispatches total)"]
+    ROT["encodeHint8Rot (SLC-resident mixed)\nGrid: (8, M, 1), TG=32, SMEM: 0 B\nSplitMix64 + FWHT-256 -> mixed_rot bf16"]
+
+    H_IN --> L1 --> BAR1 --> L2 --> SPLIT
+    SPLIT -- "oQ4e" --> OQ_OUT
+    SPLIT -- "HINT8 / HINT4L" --> ROT
+```
+
+| Core / Kernel | Served Graphs / Variants | Grid (`BM = 1..8`) | Threadgroup | Static SMEM | `QsReductionOrder` / Notes |
+| --- | --- | --- | --- | --- | --- |
+| `HcL1UnifiedCore` (HINT8 & HINT4L) | `hc_unified_l1_hint8{,_write}_{noinj,inj}` (4 graphs; shared by both HINT8 & HINT4L) | `(132, 1, 1)` (4 stream + 128 down TGs) | `(256, 1, 1)` | `4,160 B` | `kHcHintL1B256Simd32`; all 81 HC blocks are INT8 on disk; FC slot 0 = `m_rows` |
+| `HcL1UnifiedCore` (oQ4e Q8-G64) | `hc_unified_l1_q8g64{,_write}_{noinj,inj}` (4 graphs) | `(128, 1, 1)` no-inj / `(132, 1, 1)` inj | `(256, 1, 1)` | `4,160 B` | `kHcAffineL1G64Simd32`; exact MLX bf16 intermediate write rounding |
+| `HcL2UnifiedCore` (HINT8 & HINT4L) | `hc_unified_l2_hint8_{noinj,inj}` (2 graphs; shared by both HINT8 & HINT4L) | `(128, 1, 1)` (16 cols/TG) | `(256, 1, 1)` | `4,096 B` | `kHcHintL2U2vXor12Xor48`; hoisted unpack; `BM=1..4` `xnv` preload |
+| `HcL2UnifiedCore` (oQ4e Q8-G64) | `hc_unified_l2_q8g64_{noinj,inj}` (2 graphs) | `(128, 1, 1)` (16 cols/TG) | `(256, 1, 1)` | `4,096 B` | `kHcAffineL2U2vSeq32Xor48`; left-to-right `c=0..31` shuffle sum |
+| `Hint8RotCore` (`encodeHint8Rot`) | Decoupled HINT8/HINT4L post-L2 rotation | `(8, M, 1)` (`K/256`) | `(32, 1, 1)` | `0 B` | Reads `4 KiB * M` `mixed` from SLC without starving L2 GEMV |
+| Prefill HC Cores (`M > 64`) | `HcUpMixPrefillFromHCore` / `HcAffineQ8G64Prefill{Norm,UpMix}Core` | Tiled over `M` | `(256, 1, 1)` | `<= 16 KiB` | Hooks reserved for `HcPrefillUpMixQuantB256Store` & `HcAffineQ8PrefillSiluActLoader` |
+
+---
+
+### 4.3 Per-Layer Embeddings (`PLE`, Layer 1)
+
+Layer 1 injects token n-gram Per-Layer Embeddings (`k_size = 4`, `dilation = 3`, rolling `STATE_LEN = 9`, `HC * H = 8192`) immediately before Layer 1's pre-attention HC read (`encodeBlockPle` in `src/routes/forward_dataflow.zig`, kernels in `groups/qwen4_model/kernels/ple_*.qkh.hpp` and `groups/hc/kernels/ple_core.qkh.hpp`).
+
+- **Table Gather & Storage Modes (`ple_mode`):** In `resident` mode, `PleGatherCore` (`BF16`, `HINT4L`, `HINT4XL`, or `PleDecodeQ4G32Store` on oQ4e) gathers n-gram hashed rows directly on GPU. In `cached` mode, rows are read from disk into a bounded LRU (`ple_cache_mb`) and overlapped asynchronously across prefill chunks (`ple_prefetch_buf`).
+- **Bypassed-PLE Disk-Prefetch Safety:** `MetalExecutor.runPrefillChunkWithLookahead` (`src/metal_executor.zig`) overlaps chunk `i+1`'s `.cached` PLE disk gather with chunk `i`'s GPU execution. To prevent stale or mismatched prefetches across cancellations, slot resets, or non-matching continuations, `takeMatchingChunkPlePrefetch` strictly validates `(slot, expected_kv_pos, tokens, prev_ctx)` before consuming `ple_prefetch_buf`, and `discardPendingChunkPlePrefetch` drains `pd.waitGatherAsync()` on every return, error (`errdefer`), slot reset, or teardown so host buffers are always quiescent.
+- **Cold & Continuation Prefill (`PleGateNormConvAddV2Core`):** On cold chunks (`!has_prev`, `M >= 64`), `joined_kv` (`[M, 10240]`) feeds `PleGateNormConvAddV2Core` in ONE fused dispatch (folding Layer 0's deferred post-MLP HC write and writing `new_state` directly into `slot_state.ple_conv_state`). On continuation chunks (`has_prev && M > 64`), `PleGateNormConvAddV2Core` runs across all `M` rows (exact for `t in 9..M-1` and `new_state`), followed by a tiny 9-row (`STATE_LEN`) head repair via already-AOT-captured `PleGateNormJoinedCore` + `PleDilatedConvAddCore(prev_state)`, eliminating the 17-dispatch generic fallback.
+- **Decode & Verify (`M = 1..8`, up to `64`):** Uses `joined_kv` -> `PleGateNormJoinedCore` -> `PleDilatedConvAddCore` (linear decode/verify) or `PleTreeConvAddCore` (0-alloca branching-tree verify with `tree_ple_taps` over `ple_conv_cat`).
+
+```mermaid
+flowchart LR
+    TOK["Tokens + NgramHash\n(Resident GPU or Cached Disk Prefetch)"]
+    GATH["PleGatherCore\nBF16 | HINT4L | HINT4XL | PleDecodeQ4G32Store\n(Skipped if pregathered_host valid)"]
+    PROJ["PLE Projection\nHINT8/4L: joined_kv [M, 10240]\noQ4e: RowExactQ8G64 key_proj + value_proj"]
+    REG{"Step Regime"}
+
+    V2["Prefill (M >= 64)\nPleGateNormConvAddV2Core\nFuses L0 HC Write + Gate + Norm + Conv + Add\n(Cont chunk: + 9-row Joined+DilatedConv head repair)"]
+    LIN["Decode / Linear Verify (M = 1..64)\nPleGateNormJoinedCore\n-> PleDilatedConvAddCore (prev_state)"]
+    TREE["DFlash2 Tree Verify (W = 3..8)\nPleGateNormJoinedCore\n-> concat(prev, gvn) -> PleTreeConvAddCore"]
+    OUT["Updated H_cur [M, 4, 2048]\n+ Rolling ple_conv_state [1, 9, 8192]"]
+
+    TOK --> GATH --> PROJ --> REG
+    REG -- "Prefill (M >= 64)" --> V2 --> OUT
+    REG -- "Linear (M = 1..64)" --> LIN --> OUT
+    REG -- "Branching Tree" --> TREE --> OUT
+```
+
+| Core / Kernel | Role & Regime | Grid | Threadgroup | Static SMEM | Notes |
+| --- | --- | --- | --- | --- | --- |
+| `PleGatherCore` (`groups/qwen4_model`) | GPU n-gram PLE row gather (`BF16`/`HINT4L`/`HINT4XL`/`PleDecodeQ4G32Store`) | `(ceilDiv(dim, 256), M, 1)` | `(256, 1, 1)` | `0 B` | Skipped when `pregathered_host` hits validated `.cached` prefetch |
+| `PleGateNormConvAddV2Core` (`groups/hc`) | Cold & continuation prefill (`M >= 64`, optional fused L0 HC write) | `(4, 3 * ceilDiv(S, 96), 1)` | `(256, 1, 1)` | `128 B` | Direct write to `ple_conv_state` on cold chunk 0; 9-row head repair on continuation |
+| `PleGateNormJoinedCore` (`groups/hc`) | Decode/verify (`M = 1..64`) + continuation 9-row head repair | `(4, M, 1)` | `(256, 1, 1)` | `128 B` | Consumes joined `ple_kv [M, 10240]`, emits `gv` and `gvn` |
+| `PleDilatedConvAddCore` (`groups/hc`) | Linear dilated depthwise Conv1D (`k=4, d=3`) + SiLU + residual add | `(8, max(S, 9), 1)` | `(256, 1, 1)` | `0 B` | Exact rolling state update `[1, 9, 8192]` |
+| `PleTreeConvAddCore` (`groups/qwen4_model`) | Branching-tree read-only verify (`W = 3..8`) | `(ceilDiv(8192, 256), W, 1)` | `(256, 1, 1)` | `0 B` | Zero-alloca `PleTreeConvTapDotLoader` over `ple_conv_cat` |
+
+---
+
+### 4.4 Gated DeltaNet (`groups/gdn`, 30 Layers)
+
+Thirty of Qwen4-35B-A3B's 40 layers are Gated DeltaNet linear-attention layers (`HK = 16`, `HV = 32`, `DK = 128`, `DV = 128`, `CONV_DIM = 8192`, `conv_k = 4`).
+
+- **Joined Input Projection:** `in_proj_qkvzab` (or joined `in_proj_qkvz` + fused `in_proj_ab_t` on HINT8/HINT4L verify; `RowExactGroup4Q8G64` on oQ4e) projects `mixed [M, 2048]` into QKV (`8192`), gate `z` (`4096`), and decay/beta inputs `a, b` (`32 + 32`).
+- **HINT8 / HINT4L Decode & Verify (`GdnStepSplit4Core` -> `GdnNormGateUnifiedCore`):**
+  - `GdnStepSplit4Core` (`groups/gdn/kernels/gdn_step_unified_core.qkh.hpp`, **15 served graphs** across `TL = 1..8`; **19 served unified GDN graphs** total including the 4 `GdnNormGateUnifiedCore` graphs) splits `DV = 128` 4-way (`DV_SPLIT = 4`, **`Grid = (4, 32, B) = 128 TGs`**, `TG = (32, 8, 1) = 256`), eliminating the 16-TG / 20%-chip starvation of earlier 1-dispatch kernels while preserving exact 0-ULP row invariance (`kGdn32LaneFloat4SimdSum`).
+  - Supports three comptime modes via `GdnStepSplit4Loader` on BF16 state: `DecodeLinear` (`TL in {1, 8}`), `VerifyFusedAbLinear` (`TL = 2..8`, fused 128-chunk binary-tree `a/b` + replay prework), and `VerifyFusedAbTree` (`TL = 3..8`, DFlash2 branching trees using zero-alloca branchless-select SSA register bank `TreeKeptBank<SlotVec, TL - 2>`).
+  - Writes SLC-resident `y_out` (`8..64 KiB`), consumed immediately by `GdnNormGateUnifiedCore` (`0 B` SMEM, `0` barriers) with swappable store hook: `GdnOutBf16Store` (strided `z_off`/`z_stride` eliminating `stridedSliceCopyBf16`), `GdnOutFwht256RotStore` (HINT decode/verify), or `GdnOutFwht256QuantI8Rps{1,4}Store` (HINT prefill).
+- **oQ4e Decode (`GdnOq4eDecodeStepCore`):** Because oQ4e needs no FWHT-256 rotation before `out_proj`, it fuses Conv1D + SiLU + L2 Q/K norm + F32 decay/beta + packed-btree F32 state recurrence + RMSNorm*sigmoid(z) into **ONE single dispatch** (`Grid = (1, 1, 32)`, `TG = (32, 16, 1) = 512`), achieving ~95% DRAM roofline on the `32 x 128 x 128 x 4 B = 2 MiB` F32 state read/write.
+- **Prefill WY Pipeline (`M > 8`):** All packs share the 2-stage NAX WY chunked recurrence: `GdnWyPrepV6Core` (`BT = 64`, Conv1D + SiLU + Q/K norm + NAX `K@K^T` & `Q@K^T` + Neumann inverse + `W`/`U`) -> `GdnWyStateOutV6Dv8Core` (`DV_SPLIT = 8`, `256` TGs, `<= 8 KiB` SMEM serial chunk scan) -> `GdnNormGateUnifiedCore` -> `out_proj`.
+
+```mermaid
+flowchart TD
+    X_IN["Pre-Mixer HC Output\nmixed / mixed_rot [M, 2048]"]
+    IN_PROJ["Input Projection\nin_proj_qkvzab (joined QKVZ + A/B)\nHINT: HINT8-B256F | oQ4e: Group4 Q8-G64"]
+    MODE{"Pack & Step Regime"}
+
+    subgraph HINT_DEC["HINT8 / HINT4L Decode & Verify (TL = 1..8)"]
+        S4["GdnStepSplit4Core (DV_SPLIT=4)\nGrid: (4, 32, B) = 128 TGs, TG=256\nSMEM: 592..4,736 B\nDecodeLinear | VerifyFusedAbLinear | VerifyFusedAbTree (TreeKeptBank)\nWrites SLC y_out [TL, 32, 128] + state/conv/replay"]
+        NG_ROT["GdnNormGateUnifiedCore\nStore: GdnOutFwht256RotStore\nGrid: (16, TL, 1), TG=32, SMEM: 0 B"]
+        S4 --> NG_ROT
+    end
+
+    subgraph OQ_DEC["oQ4e Plain Decode / Linear Verify"]
+        OQ1["GdnOq4eDecodeStepCore (1-Dispatch Fused)\nGrid: (1, 1, 32) = 32 TGs, TG=(32,16,1)\nF32 State + Exact MLX Gate + NormGate -> BF16\n(~95% DRAM Roofline, Zero FWHT)"]
+    end
+
+    subgraph PF["Prefill WY Pipeline (M > 8, All Packs)"]
+        WYP["GdnWyPrepV6Core (BT=64)\nGrid: (16, ceilDiv(S,64), B), TG=256\nSMEM <= 16 KiB\nConv+SiLU+Norm+NAX KKT/QKT+Neumann -> W,U,A,g_cum"]
+        WYS["GdnWyStateOutV6Dv8Core (DV_SPLIT=8)\nGrid: (256, B, 1), TG=128, SMEM <= 8 KiB\nSerial NAX Chunk Scan -> y_out, state_out"]
+        NG_PF["GdnNormGateUnifiedCore\nHINT: GdnOutFwht256QuantI8Rps4Store (TG=256, 0 B)\noQ4e: GdnOutBf16Store strided z (TG=128, 0 B)"]
+        WYP --> WYS --> NG_PF
+    end
+
+    OUT_P["out_proj [M, 4096] -> [M, 2048]\nHINT: HINT8-B256F | oQ4e: Affine Q8-G64"]
+
+    X_IN --> IN_PROJ --> MODE
+    MODE -- "HINT8/4L M=1..8" --> S4
+    MODE -- "oQ4e M=1..8" --> OQ1
+    MODE -- "Prefill M>8" --> WYP
+    NG_ROT --> OUT_P
+    OQ1 --> OUT_P
+    NG_PF --> OUT_P
+```
+
+| Core / Kernel | Pack / Mode | Grid | Threadgroup | Static SMEM | Notes |
+| --- | --- | --- | --- | --- | --- |
+| `GdnStepSplit4Core` (DecodeLinear) | HINT8/4L `TL in {1, 8}` (BF16 state) | `(4, 32, B)` (`128` TGs) | `(32, 8, 1)` (`256`) | `ceil16(TL * 584)` (`592..4,672 B`) | `DV_SPLIT=4`; `kGdn32LaneFloat4SimdSum`; 0 allocas |
+| `GdnStepSplit4Core` (VerifyFusedAb Linear/Tree) | HINT8/4L `TL=2..8` (Linear) / `TL=3..8` (Tree) | `(4, 32, B)` (`128` TGs) | `(32, 8, 1)` (`256`) | `ceil16(TL * 584 + 64)` (`1,232..4,736 B`) | Fused binary-tree `a/b` + replay prework + zero-alloca `TreeKeptBank` |
+| `GdnNormGateUnifiedCore` (`GdnOutBf16Store`) | oQ4e prefill / decode | `(ceilDiv(HV, 4), M, 1)` | `(32, 4, 1)` (`128`) | `0 B` | Strided `z_off`/`z_stride` kills 30x `stridedSliceCopyBf16` |
+| `GdnNormGateUnifiedCore` (`GdnOutFwht256RotStore`) | HINT8/4L decode & verify | `(HV/2, M, 1)` (`16 * M` TGs) | `(32, 1, 1)` (`32`) | `0 B` | 1 SG = 2 heads = 1 FWHT-256 block |
+| `GdnNormGateUnifiedCore` (`GdnOutFwht256QuantI8Rps{1,4}`) | HINT8/4L prefill | `(HV/2, ceilDiv(M, 8*RPS), 1)` | `(256, 1, 1)` | `0 B` | Prefetches next row overlapping DRAM fetch with FWHT shuffles |
+| `GdnOq4eDecodeStepCore` | oQ4e 1-dispatch decode (`S <= 16`) | `(1, 1, 32)` (`32` TGs) | `(32, 16, 1)` (`512`) | `~10 KiB` (`S=1..16`) | Single launch conv+norm+F32-recur+norm_gate (~95% DRAM BW) |
+| `GdnWyPrepV6Core` | Prefill Stage 1 (`BT=64`) | `(16, ceilDiv(S, 64), B)` | `(256, 1, 1)` | `<= 16 KiB` | NAX `matmul2d` `K@K^T`, `Q@K^T`, Neumann inverse, `W`/`U` |
+| `GdnWyStateOutV6Dv8Core` | Prefill Stage 2 (`DV_SPLIT=8`) | `(256, B, 1)` | `(128, 1, 1)` | `<= 8 KiB` | 4 TGs/core occupancy; `u_pref` software-pipelined chunk scan |
+
+---
+
+### 4.5 Full-Attention / QSA (`groups/qsa`, 10 Layers)
+
+Ten of Qwen4-35B-A3B's 40 layers are Full-Attention layers with **Query-Sparse Attention (QSA)** (`HQ = 16`, `HKV = 2`, `GQA = 8`, `HEAD_DIM = 256`, `ROPE_DIM = 64`, `QSA_NH = 4`, `QSA_HD = 128`, `compress_ratio = 4`, `budget = 2048` = `512` blocks), served by **14 unified QSA graphs** (pruned from 23 after dropping 9 dead QSA graphs and 2 dead QSA FC modes). For short-prompt widths `M = 9..16` (oQ4e) and `M = 9..12` (HINT8/HINT4L), `encodeDenseSdpaUnified` and `encodeQsaDecodeMergeGate` slice rows into `<= 8`-row chunks inside the same command buffer with zero new pipelines and zero legacy main kernels.
+
+- **Fused Prep + Direct Persistent KV Write:**
+  - **HINT8 / HINT4L:** `QsaAttnPrepJoinedDirectKvCore` (`groups/qsa/kernels/qsa_attn_prep_joined_direct_kv_core.qkh.hpp`, 2D grid `(21 or 25, S, 1)`, `TG = 64`, `16 B` SMEM) reads joined `qkvi`, applies Q/K RMSNorm + RoPE (+ optional `idx_q` norm/RoPE), and writes K/V **directly into persistent `kv_k_cache`/`kv_v_cache`** (eliminating 10 `kvAppendPairBf16` dispatches + 10 barriers/step).
+  - **oQ4e:** `AttnOq4ePrepQkCore` (`groups/qsa/kernels/qsa_oq4e_attn_decode_core.qkh.hpp`, grid `(18, M, 1)`, `TG = 64`) fuses F32 `1+w` Q/K RMSNorm + MRoPE + direct persistent KV append + exact BF16 `sigmoid(gate)`.
+- **Dense Regime (`kv_pos <= 2051`, below QSA sparse threshold):**
+  - `AttnDenseSdpaUnifiedChainsCore` (`groups/qsa/kernels/qsa_dense_sdpa_unified_core.qkh.hpp`, **`0 B` SMEM**, `0` barriers, 4-key register software prefetch) runs **Plan 1** (`Grid = (32, 2, M) = 64*M` TGs, `TG = 128`: oQ4e `n_keys < 1024` and HINT8/HINT4L `1..2051`) or **Plan 2** (`Grid = (2, M, 128) = 256*M` TGs, `TG = 256`: oQ4e `1024..2051`).
+  - **`kv_pos = 1024` Straddle Split (oQ4e):** When an oQ4e multi-row linear verify step straddles `n_keys = 1024` (e.g., rows at `1022, 1023` vs `1024, 1025`), `selectDenseSdpaUnifiedPlan` splits the batch into `.split_p1_p2` so every row executes the exact same Plan as `M = 1` (0-ULP Rule 1 invariance). Swappable hooks also cover HINT8/HINT4L Plan 1 separate candidate KV buffers (`p1_sep_chains` for linear verify `M=2..8` and `p1_sep_tree_chains` for DFlash2 tree verify `M=3..8`; `<= 8` candidates -> at most 1 candidate at the end of any chain, zero branches inside the history loop).
+  - `AttnDenseSdpaUnifiedCombineCore` closes the split-K reduction and fuses gate + epilogue: **oQ4e (`AttnOutBf16Store`)** uses 4-way D-split swizzled combine (`64*M` TGs, `8,192 B` SMEM, Plan 1 & Plan 2), while **HINT8/HINT4L (`AttnOutFwht256RotStore`)** uses Plan 1 full-head `D = 256` combine (`16*M` TGs, **`512 B` SMEM**) + Warp-0 gate + FWHT-256.
+- **Sparse Regime (`kv_pos >= 2052`):**
+  - `QsaPoolKPrepWithTailCore` (`0 B` SMEM, `0` barriers, race-free in-place `raw_tail`) collapses the old 3-wave `concat + PoolKPrep + copyStrided` commit into ONE launch.
+  - `QsaScoreDecodeCore` (`0 B` SMEM) + `QsaSelectPackedCore` (MSD-radix top-512 block selector) pick the top 512 compressed blocks (`2048` tokens).
+  - `QsaDecodePartsCore` (or `QsaTreeDecSoloMultiq` for branching trees) gathers sparse KV blocks into split partials, followed by `QsaDecodeMergeGateCore` fusing split-KV merge + configurable sigmoid gate + swappable `AttnOutBf16Store` (oQ4e) / `AttnOutFwht256RotStore` (HINT8/HINT4L) (killing 10 separate gate/epilogue dispatches + 10 barriers/step). Prefill INT8 quantization (`AttnOutFwht256QuantI8Store`) lives exclusively on `AttnGateEpilogueUnifiedCore` (`qsa_attn_gate_epi_quant_i8`, `M >= 13`).
+
+```mermaid
+flowchart TD
+    PROJ["QKV / Indexer Projection\nHINT: joined_qkvi (HINT8) | oQ4e: Group4 Q8-G64"]
+    PREP["Fused Prep + Direct Persistent KV Write\nHINT: QsaAttnPrepJoinedDirectKvCore (21/25 x M, 16 B)\noQ4e: AttnOq4ePrepQkCore (18 x M)"]
+    REG{"kv_pos Regime"}
+
+    subgraph DENSE["Dense Regime (kv_pos <= 2051, M = 1..8)"]
+        PSEL{"n_keys vs 1024\n(Straddle -> Split P1+P2)"}
+        P1["AttnDenseSdpaUnifiedChainsCore Plan 1\nGrid: (32, 2, M) = 64*M TGs, TG=128\nSMEM: 0 B, 4-key prefetch"]
+        P2["AttnDenseSdpaUnifiedChainsCore Plan 2\nGrid: (2, M, 128) = 256*M TGs, TG=256\nSMEM: 0 B, 4-key prefetch"]
+        COMB["AttnDenseSdpaUnifiedCombineCore\noQ4e (Bf16): 64*M TGs, 8,192 B SMEM\nHINT (Fwht256): 16*M TGs, 512 B SMEM"]
+        PSEL -- "< 1024" --> P1 --> COMB
+        PSEL -- ">= 1024" --> P2 --> COMB
+    end
+
+    subgraph SPARSE["Sparse QSA Regime (kv_pos >= 2052)"]
+        POOL["QsaPoolKPrepWithTailCore\nGrid: (max(1, ceilDiv(nb,8)), 1, 1), TG=256\nSMEM: 0 B, race-free in-place raw_tail"]
+        SCORE["QsaScoreDecodeCore -> QsaSelectPackedCore\nTop-512 blocks (2048 token budget)"]
+        PARTS["QsaDecodePartsCore / QsaTreeDecSoloMultiq\nSplit-KV sparse gather (NS=64 or 65)"]
+        MG["QsaDecodeMergeGateCore\nGrid: (16, M, 1), TG=256\nSMEM: 528 B (Bf16) | 1,040 B (Fwht256)\nFused Merge + Gate + Swappable Store"]
+        POOL --> SCORE --> PARTS --> MG
+    end
+
+    OPROJ["o_proj [M, 4096] -> [M, 2048]\nHINT: HINT8-B256F | oQ4e: Affine Q8-G64"]
+
+    PROJ --> PREP --> REG
+    REG -- "Dense (<= 2051)" --> PSEL
+    REG -- "Sparse (>= 2052)" --> POOL
+    COMB --> OPROJ
+    MG --> OPROJ
+```
+
+| Core / Kernel | Regime / Hook | Grid | Threadgroup | Static SMEM | Notes |
+| --- | --- | --- | --- | --- | --- |
+| `QsaAttnPrepJoinedDirectKvCore` | HINT8/4L joined QKVI prep | `(21 or 25, S, 1)` | `(64, 1, 1)` | `16 B` | Direct KV cache write; zero `udiv/urem` via 2D grid |
+| `AttnOq4ePrepQkCore` | oQ4e Q/K prep + KV append + gate sig | `(18, M, 1)` | `(64, 1, 1)` | `656 B` | Replaces 9 dispatches & 4 barriers in 1 launch |
+| `AttnDenseSdpaUnifiedChainsCore` (Plan 1) | Dense: oQ4e `< 1024`, HINT `1..2051` (`Contig`/`Sep`/`SepTree`) | `(32, 2, M)` (`64*M` TGs) | `(128, 1, 1)` | `0 B` | 4-key prefetch; 0 barriers; `<=8`-row slices for `M > 8` |
+| `AttnDenseSdpaUnifiedChainsCore` (Plan 2) | Dense: oQ4e `1024..2051` (contiguous KV) | `(2, M, 128)` (`256*M` TGs) | `(256, 1, 1)` | `0 B` | 4-key prefetch; straddle-split at `1024` for 0-ULP; `<=8`-row slices for `M > 8` |
+| `AttnDenseSdpaUnifiedCombineCore` | Dense combine + gate + epilogue | `oQ4e: (16,4,M)` / `HINT: (16,1,M)` | `(256, 1, 1)` | `8,192 B` (Bf16) / `512 B` (Fwht) | Fuses gate + Slice-1 epilogue store |
+| `QsaPoolKPrepWithTailCore` | Sparse QSA block pool + tail update | `(max(1, ceilDiv(nb, 8)), 1, 1)` | `(256, 1, 1)` | `0 B` | Fuses 3 waves into 1; in-place WAR-safe `raw_tail` |
+| `QsaScoreDecodeCore` | Sparse block scoring (`n_q = 1..8`) | `(ceilDiv(nb_hist, 16) + n_extra, 1, 1)` | `(256, 1, 1)` | `0 B` | Runtime `n_q`, zero shader explosion |
+| `QsaSelectPackedCore` | Sparse MSD-radix top-512 block select | `(1, seq_len, 1)` | `(512 or 128, 1, 1)` | `<= 16 KiB` | Handles odd `nb` + sentinel padding |
+| `QsaDecodePartsCore` | Sparse split-KV partial attention | `(NS, 2, M)` (`NS = 64` or `65`) | `(256, 1, 1)` | `0 B` | `GQA = 8`, `CH = 32` |
+| `QsaDecodeMergeGateCore` | Sparse split-KV merge + gate + epilogue | `(16, M, 1)` | `(256, 1, 1)` | `528 B` (Bf16) / `1,040 B` (Fwht) | FCs: `q_stride`, `gate_mode`, `mg_ns`, `mg_layout` |
+| `AttnGateEpilogueUnifiedCore` | Standalone prefill/dense gate + epilogue | `(16, ceilDiv(M, RPT), 1)` | `32 * RPT` (`32` or `256`) | `0 B` | Reuses exact same 3 `AttnOut*Store` hooks |
+
+---
+
+### 4.6 Mixture of Experts (`groups/nax_int8`, 40 Layers)
+
+Every one of Qwen4-35B-A3B's 40 layers runs a Sparse MoE block (`E = 256` experts, `TOPK = 8`, `INTER = 512`, `NS = 512` shared expert intermediate, `H = 2048`). `groups/nax_int8/kernels/moe_unified_decode_core.qkh.hpp` and `moe_unified_verify_core.qkh.hpp` (`moe_unified_graphs.zig`, `moe_unified.zig`) unify plain decode (`M = 1`) and verify-width expert-dedup (`M = 2..8`) across **HINT4L**, **HINT8**, and **oQ4e** into **5 canonical cores** (**16 served static graphs**: `3` Decode S1 + `1` Mid-FWHT + `3` Decode S2 + `1` Verify Route Pack + `3` Verify S1 + `5` Verify S2, where HINT8 and HINT4L Verify S2 each split into `m2_4` P24 and `m5_8` P56), with all static model dimensions bound via Metal `[[function_constant]]`. For short-prompt widths `M = 9..16` (oQ4e) and `M = 9..12` (HINT8/HINT4L), `encodeMoeUnifiedVerify` slices rows into `<= 8`-row chunks inside the same command buffer with zero new pipelines and 0-ULP per-row identity.
+
+- **Router Prologue:**
+  - **HINT8 / HINT4L:** `MoeRotRouterGateCore` (`Grid = (1 + E/8, M, 1) = (33, M, 1)`, `TG = 256`) fuses `tg_x == 0` FWHT-256 rotation + `shared_expert_gate` dot with `tg_x >= 1` BF16 Router GEMV (`X @ W_R`).
+  - **oQ4e:** `RowExactBf16GemvCore` (`kSplitK = 1` for `N = 256` router) produces exact `M=1`-identical router logits; `shared_expert_gate` (`[1, 2048]` Q8-G64) is **re-folded directly into `MoeUnified{Decode,Verify}S1Core`**, eliminating a separate dispatch!
+- **Verify Route Pack (`M = 2..8`, 100% quant-agnostic):** `MoeVerifyRoutePackCore` (`1` TG, `TG = 128`, `768 B` SMEM) compacts up to `P <= 64` `(token, topk)` routed slots into sorted unique active experts `u_exp[64]`, CSR offsets `u_off[65]`, packed pairs `u_pairs[64]`, and `u_meta[4]`.
+- **Stage 1 (`MoeUnified{Decode,Verify}S1Core`) — `0 B` SMEM, `0` Barriers Across All 3 Packs:**
+  - **HINT4L:** `TG = (32, 2, 1) = 64`, `2` cols/TG -> **`2,304` TGs** at `M = 1` (`(256, 9, 1)`), double-buffered software prefetch on both `M = 1` and verify colliding `batch8` dedup path (decodes packed nibbles via `TNX_MOEU_HINT4_LUT_G16_F32` ONCE per K-step and reuses across up to 8 colliding pairs); writes `swiglu_f32_hint` to SLC-resident `sw_out` f32 (`18 KiB * M`).
+  - **HINT8:** `TG = (32, 2, 1) = 64`, `8` cols/TG -> **`576` TGs** at `M = 1` (`(64, 9, 1)`), double-buffered prefetch + decode-once `batch8` dedup on verify; writes `sw_out` f32.
+  - **oQ4e:** `TG = (32, 2, 1) = 64`, `4` cols/TG -> **`1,153` active TGs** at `M = 1` (`(129, 9, 1)` grid; `128 * 9 = 1,152` routed/shared TGs + `1` active TG for the re-folded `shared_expert_gate` Q8-G64 projection), writes `swiglu_bf16_mlx` directly to `act_out` bf16 + `gate_out` bf16 (2 dispatches total for oQ4e MoE!).
+- **Mid-FWHT (`MoeUnifiedMidFwht256Core`, HINT8 & HINT4L Only):** **`0 B` SMEM**, `0` barriers, `TG = (32, 1, 1)` (1 SG holds 256 floats in registers), reads SLC-resident `sw_in` f32 (`18 KiB * M`), runs exact `Fwht256RotEpilogue` (`tnx_sign_mask8_lut` + 256-pt butterfly) -> writes `act_out` bf16 (`9 KiB * M`).
+- **Stage 2 (`MoeUnified{Decode,Verify}S2WsumCore`) — Fused Routed Down + Top-K Weighted Sum + Inline Shared Expert:**
+  - **HINT4L:** Decode `256` TGs (`TG = 256`, `8` cols/TG, `1,088 B` SMEM, `NB = 2` straight-line unroll); Verify `512` TGs (`TG = 128`, `4` cols/TG, **`5,632 B` (`5.5 KiB`) SMEM**, hoists `W_sdn` once across all `M` tokens + compact `MAX_PARK = 8` 4-token-group parked dedup).
+  - **HINT8:** Decode `256` TGs (`TG = 64`, `8` cols/TG, `64 B` SMEM); Verify `256` TGs (`TG = 64`, `8` cols/TG, **`2,560 B` (`2.5 KiB`) SMEM**).
+  - **oQ4e:** Decode & Verify **`1,024` TGs** (`H / 2 = 1024`, `TG = 320` = 10 warps: Warps `0..7` routed Q4-G64 down, Warps `8..9` **2-warp K-split Q8-G128 shared expert** rebalancing the shared tail), `800 B` decode / `6,400 B` verify SMEM, exact MLX `col_reduce_topk8_bf16` + `sigmoid_bf16`, 1 barrier total.
+- **Prefill MoE (`M > 8`):**
+  - **HINT8 / HINT4L:** NAX INT8 cooperative B256 (`MoeCoopStage1DirectB256` single-W / split-W, inline 4-bit HINT4L K-outer `ko32_f2` / `ko64_f1` or overlapped split-2 transient unpack via `Hint4lUnpackG16U64Core` into reusable `BufferPlan` scratch -> `MoeCoopStage2Det5RcB256` `BM=32/64` + `DET5` finalize).
+  - **oQ4e:** `NaxBf16MoeCompactQ4G64Core` (`BM=64, BN=64, BK=64`, `TG=128`, `9,216 B` SMEM): 1 core serving both Gate+Up+`sigtab` SwiGLU (`Mapped=true, PairSwiglu=true`, zero `[TA, 2*I]` intermediate) and Down (`Mapped=false, PairSwiglu=false`, zero atomic scatter).
+
+```mermaid
+flowchart TD
+    IN_M["Pre-MoE HC Output\nmixed [M, 2048] bf16"]
+    RTR["Router Prologue\nHINT: MoeRotRouterGateCore (33 x M TGs, TG=256)\noQ4e: RowExactBf16GemvCore (N=256, kSplitK=1)"]
+    PATH{"Step Regime"}
+
+    subgraph DV["Decode (M = 1) & Verify (M = 2..8)"]
+        RP["[M = 2..8 Only] MoeVerifyRoutePackCore\n1 TG, TG=128, SMEM=768 B\nQuant-agnostic CSR unique-expert pack (P <= 64)"]
+        S1["MoeUnified{Decode,Verify}S1Core\nSMEM: 0 B, 0 Barriers across all 3 packs!\nHINT4L: 2,304 TGs (M=1) / decode-once batch8 (M=2..8)\nHINT8: 576 TGs (M=1) / decode-once batch8 (M=2..8)\noQ4e: 1,153 active TGs (M=1) w/ folded shared_expert_gate"]
+        MID["[HINT8/4L Only] MoeUnifiedMidFwht256Core\nGrid: (2, M*9, 1), TG=32, SMEM: 0 B, 0 Barriers\nRegister-only SLC sw_in f32 -> act_out bf16"]
+        S2["MoeUnified{Decode,Verify}S2WsumCore\nHINT4L: 256 TGs (1,088 B) dec | 512 TGs (5,632 B) ver\nHINT8: 256 TGs (64 B) dec | 256 TGs (2,560 B) ver\noQ4e: 1,024 TGs TG=320 (800 B / 6,400 B) 2-warp K-split shared"]
+        RP --> S1 --> MID --> S2
+        S1 -- "oQ4e direct act_out + gate_out" --> S2
+    end
+
+    subgraph PF_MOE["Prefill NAX MoE (M > 8)"]
+        PF_H["HINT8 / HINT4L NAX INT8\nPrefillRouteSort -> Stage1 (DirectB256 / Inline HINT4L / Split-2 Unpack)\n-> SwiGLU-Rot-Quant -> Stage2 DET5 (BM=32/64) + Finalize"]
+        PF_O["oQ4e NAX BF16\nNaxBf16MoeCompactQ4G64Core (BM=64, BN=64, BK=64, 9,216 B)\nGate+Up+sigtab SwiGLU -> Down -> GatherReduce + Shared"]
+    end
+
+    OUT_M["br_out [M, 2048] bf16\n(Deferred into next HC L1 Write)"]
+
+    IN_M --> RTR --> PATH
+    PATH -- "M = 1..8" --> RP
+    PATH -- "M > 8 (HINT)" --> PF_H --> OUT_M
+    PATH -- "M > 8 (oQ4e)" --> PF_O --> OUT_M
+    S2 --> OUT_M
+```
+
+| Core / Kernel | Pack & Width | Grid (`INTER=512, NS=512, H=2048`) | Threadgroup | Static SMEM | Key Design Detail |
+| --- | --- | --- | --- | --- | --- |
+| `MoeRotRouterGateCore` | HINT8/4L `M = 1..8` | `(33, M, 1)` (`1 + E/8`) | `(256, 1, 1)` | `~5 KiB` | Fuses FWHT-256 + `shared_expert_gate` (`tg_x=0`) + BF16 router (`tg_x>=1`) |
+| `RowExactBf16GemvCore` | oQ4e router `M = 1..8` | `(1, M, 32)` (`kSplitK=1`) | `(32, 2, 1)` (`64`) | `0 B` | 0-ULP vs Stock MLX `bf16GemmNt(M=1)` across `M=1..8` |
+| `MoeVerifyRoutePackCore` | All packs `M = 2..8` | `(1, 1, 1)` | `(32, 4, 1)` (`128`) | `768 B` | 100% quant-agnostic unique-expert CSR packer (`P <= 64`) |
+| `MoeUnifiedDecodeS1Core` | HINT4L / HINT8 / oQ4e `M = 1` | H4L: `(256,9,1)` `2,304` / H8: `(64,9,1)` `576` / oQ4e: `(129,9,1)` `1,153` active | `(32, 2, 1)` (`64`) | **`0 B`** | 0 barriers; oQ4e folds `shared_expert_gate` into extra `gx=128, gy=8` TG |
+| `MoeUnifiedVerifyS1Core` | HINT4L / HINT8 / oQ4e `M = 2..8` | `(ceilDiv(512, nt)[+1], M*8+1, 1)` | `(32, 2, 1)` (`64`) | **`0 B`** | 0 barriers; decode-once `batch8` weight reuse across colliding pairs |
+| `MoeUnifiedMidFwht256Core` | HINT4L / HINT8 `M = 1..8` | `(2, M * 9, 1)` | `(32, 1, 1)` (`32`) | **`0 B`** | 0 barriers; register-only SLC `sw_in` f32 -> `act_out` bf16 |
+| `MoeUnifiedDecodeS2WsumCore` | HINT4L / HINT8 / oQ4e `M = 1` | H4L: `(256,1,1)` / H8: `(256,1,1)` / oQ4e: `(1024,1,1)` | H4L: `256` / H8: `64` / oQ4e: `320` | H4L: `1,088 B` / H8: `64 B` / oQ4e: `800 B` | Inline shared expert; oQ4e uses 2-warp K-split Q8-G128 (`warps 8..9`) |
+| `MoeUnifiedVerifyS2WsumCore` | HINT4L / HINT8 / oQ4e `M = 2..8` | H4L: `(512,1,1)` / H8: `(256,1,1)` / oQ4e: `(1024,1,1)` | H4L: `128` / H8: `64` / oQ4e: `320` | H4L: `5,632 B` / H8: `2,560 B` / oQ4e: `6,400 B` | Hoisted `W_sdn`; 0-ULP identical reduction order to `M=1` |
+| `MoeCoopStage1` / `Stage2Det5` | HINT8/4L prefill (`M > 8`) | Active tiles x `N_TILES` | `256` (S1) / `128` (`ko`) | `<= 16 KiB` | Inline 4-bit `ko32_f2`/`ko64_f1` or overlapped split-2 transient unpack |
+| `NaxBf16MoeCompactQ4G64Core` | oQ4e prefill (`M > 8`) | `(half_n/32 or n/64, active_tiles, 1)` | `(128, 1, 1)` | `9,216 B` | Fuses `sigtab` SwiGLU on Gate+Up; zero atomic scatter on Down |
+
+---
+
+### 4.7 LM-Head & Speculative Decoding
+
+After Layer 39, `encodeFinalLmHead` (`src/routes/forward_dataflow.zig`) fuses Layer 39's deferred post-MoE HC write into `final_mixer` (projecting **only the final row** on `prefill` so `M - 1` rows incur zero `[248320]` vocab compute, and all `M` rows on `decode_batch`/`tree_verify`).
+
+- **Full-Vocabulary Target LM-Head (Exact `M = 1` Parity):**
+  - **oQ4e:** `RowExactAffineQmvCore` with `RowExactQ6G64` + `RowExactStoreBf16AsF32` projects `mix_final [M, 2048]` directly to F32 logits (`float(bfloat(v))`) with bit-exact `M = 1 == M = 2..8` parity.
+  - **HINT8 / HINT4L:** Direct-F32 served HINT8 LM-Head (`encodeHint8LmHeadDirectF32Rounded`, using `Bf16RoundedF32Epilogue`) matches `M = 1` BF16 logit rounding across every `M >= 2` step with zero separate BF16->F32 cast pass.
+- **Q2-G64 Shortlist Drafter LM-Head:** At load time, `Hint8ToQ2G64Core` quantizes the 248,320-row LM-Head into an ultra-compact 2-bit `Q2-G64` copy (`weights.lm_head_q2`). Speculative drafters (MTP & DFlash2) run `Q2G64GemvTop32Core` (`BM = 1..3`) or `Q2G64NaxSmallMCore` to shortlist top-32/top-16 candidates per block, followed by `Q2Top32RerankBlkCore` exact reranking against full-precision HINT8 or Q6-G64 rows.
+- **Unified `quickdraft` Speculative Pipeline (`src/shared/spec_decode.zig`, `spec_tree.zig`, `engine_entry.zig`):**
+  - **MTP (`MtpController`, `drafter_mtp.zig`):** In-checkpoint Lightning MTP drafter producing linear chains of depth `1..7` (`parent[i] = i - 1`), observed inline inside the committed trunk CB (`encodeObserveTrunk`).
+  - **DFlash2 (`DFlash2Controller`, `drafter_dflash2.zig`):** 5-layer sliding-window GQA block-parallel drafter (`DynConv`, `KvNormRope`, `QkvNormRope`, `AttnPartSp`/`AttnMerge`, `Swiglu`) + `candidate_selector` + `buildBestFirstTreeEv` building branching trees (`W = 3..8`, arbitrary `anc_masks`). Target-layer features are captured concurrently during trunk execution (`Dflash2TargetTapCore`, zero extra barriers).
+  - **`.copy` Prompt Lookup Fallback (`engine_entry.zig`):** When `RoundSession` selects `.plain` or `.copy` (e.g., non-draftable step or copy-mode fallback), `runSpecPlainFallback` bypasses speculative drafting cleanly and advances with a single `M = 1` trunk step.
+  - **Single-CB 4-Subsystem Atomic Path-Gather Commit (`commitSpeculativeRound`):** `draftStep` and `verifyStep` never mutate live GPU slot state. Once greedy verification picks the accepted tree path, ONE single CommandBuffer commits **GDN** (ping-pong flip on full-accept linear chain or `encodeDecodeReplay` path-gather) + **Full-Attn KV/QSA** (path-gather append + `encodeQsaAppendRawKeys`) + **PLE** (rolling `ple_conv_cat` slice) + **Drafter** (MTP/DFlash2 KV-ring commit) atomically with zero per-subsystem rollback.
+
+```mermaid
+flowchart LR
+    FM["final_mixer\nFuses L39 Post-MoE HC Write\n-> mix_final [1 or M, 2048] bf16"]
+    HEAD{"LM-Head Path"}
+
+    OQ_LM["oQ4e Target LM-Head\nRowExactAffineQmvCore\nRowExactQ6G64 + RowExactStoreBf16AsF32\n-> logits_f32 [M, 248320]"]
+    H8_LM["HINT8 / HINT4L Target LM-Head\nHINT8 Direct-F32 (Bf16RoundedF32Epilogue)\n-> logits_f32 [M, 248320]"]
+    Q2_LM["Drafter Q2-G64 Shortlist\nQ2G64GemvTop32Core / Q2G64NaxSmallMCore\n-> Q2Top32RerankBlkCore (k=16 or 32)\n-> draft_ids_gpu / Top-K candidates"]
+
+    SPEC{"Speculative Mode"}
+    MTP["MTP Drafter\nLinear chain (depth 1..7)\nSpecTree parent[i] = i - 1"]
+    DF2["DFlash2 Drafter\n5L sliding-window GQA + candidate_selector\nBranching tree (W = 3..8, anc_masks)"]
+    COPY[".copy / .plain Fallback\nSingle M=1 step (no verify overhead)"]
+
+    COMMIT["1-CB 4-Subsystem Atomic Path-Gather Commit\nGDN (ping-pong/replay) + KV/QSA + PLE + Drafter"]
+
+    FM --> HEAD
+    HEAD -- "oQ4e Target" --> OQ_LM --> SPEC
+    HEAD -- "HINT8/4L Target" --> H8_LM --> SPEC
+    HEAD -- "MTP / DFlash2 Draft" --> Q2_LM --> SPEC
+    SPEC -- "MTP" --> MTP --> COMMIT
+    SPEC -- "DFlash2" --> DF2 --> COMMIT
+    SPEC -- ".copy / .plain" --> COPY
+```
+
+| Core / Kernel | Role & Consumer | Grid | Threadgroup | Static SMEM | Notes |
+| --- | --- | --- | --- | --- | --- |
+| `RowExactAffineQmvCore` (`RowExactQ6G64`) | oQ4e Target LM-Head (`248320 x 2048`, `M = 1..8`) | `(1, ceilDiv(M, ROWS), ceilDiv(248320, 2*RPS))` | `(32, 2, 1)` (`64`) | `0 B` | `RowExactStoreBf16AsF32`; 0-ULP `M=1 == M=2..8` |
+| `NaxInt8GemvCore` / `NaxW8A16Core` (`Bf16RoundedF32`) | HINT8 / HINT4L Target LM-Head (`248320 x 2048`) | Tiled over `248320` vocab rows | `128..256` | `<= 16 KiB` | Direct F32 (`float(bfloat(acc))`); no separate cast pass |
+| `Hint8ToQ2G64Core` | Load-time 2-bit LM-Head quantization | Tiled over `248320 x 2048` | `(256, 1, 1)` | `0 B` | Runs once at model open |
+| `Q2G64GemvTop32Core` | MTP / DFlash2 `M = 1..3` shortlist | `(numTgsForGemv(248320), M, 1)` | `(256, 1, 1)` | `STAGE_X` (`<= 8 KiB`) | Per-TG top-32 block shortlist |
+| `Q2G64NaxSmallMCore` | DFlash2 `M = 2..8` NAX shortlist | `(numTgsForNaxSmallM(248320), 1, 1)` | `(128, 1, 1)` | `9,216 B` | Wide NAX small-M Q2 shortlist |
+| `Q2Top32RerankBlkCore` | Exact HINT8 / Q6-G64 rerank (`k = 16` or `32`) | `(1, M, 1)` / block-reduced | `(256, 1, 1)` | `<= 4 KiB` | `lse` (`k=32`) & `nolse_k16` (`k=16`); IEEE-safe NaN checks |
+| `ArgmaxFiniteF32Core` (`groups/qwen4_model`) | 2-stage finite greedy argmax | `(num_blocks, M, 1)` -> `(1, M, 1)` | `(256, 1, 1)` | `<= 2 KiB` | Fails closed on non-finite logits |
+
+---
+
+## 5. Served Unified Graph Table (`davidtai/turbonax#214`)
+
+All **61 served unified KGDAG graphs** in `davidtai/turbonax#214` (pruned from **76** by dropping **9 dead QSA graphs**, **2 dead QSA FC modes**, and **6 dead HC `.hint4l` graphs**):
+
+| Group | Before Prune | Dropped | Served Graphs | Notes |
+| --- | --- | --- | --- | --- |
+| **MoE (`nax_int8`)** | 16 | 0 | **16** | 3 Decode S1 + 1 Mid-FWHT + 3 Decode S2 + 1 Verify Route Pack + 3 Verify S1 + 5 Verify S2 (`m2_4`/`m5_8` P24/P56 on HINT) |
+| **GDN (`gdn`)** | 19 | 0 | **19** | 4 NormGate + 2 DecodeLinear (`tl1`, `tl8`) + 7 Linear Verify (`tl2..tl8`) + 6 Tree Verify (`tl3..tl8`) |
+| **QSA (`qsa`)** | 23 | 9 graphs, 2 FC modes | **14** | 2 MergeGate + 3 GateEpilogue + 4 DenseChains + 3 DenseCombine + 1 PoolKPrepWithTail + 1 AttnPrepJoinedDirectKv |
+| **HC (`hc`)** | 18 | 6 `.hint4l` graphs | **12** | 6 `hint8` graphs shared by **BOTH HINT8 & HINT4L** (all 81 HC blocks are INT8 on disk) + 6 `q8g64` graphs (oQ4e) |
+| **Total** | **76** | **15 graphs, 2 FC modes** | **61** | Zero dead unified pipelines in `qwen4_served.metallib` |
+
+### 5.1 MoE (`nax_int8` — 16 Graphs)
+
+| Group | Form | Pack | Row range | Call site |
+| --- | --- | --- | --- | --- |
+| `nax_int8` | `nax_int8_moe_unified_decode_s1_hint8_bf16` | HINT8 (trunk + MTP) | `M = 1` (and 1-row tail slice `> 8`) | `src/routes/forward_dataflow.zig:8276,4051,4367`; `src/shared/drafter_mtp.zig:2009` |
+| `nax_int8` | `nax_int8_moe_unified_decode_s1_hint4l_bf16` | HINT4L (trunk + MTP) | `M = 1` (and 1-row tail slice `> 8`) | `src/routes/forward_dataflow.zig:8234,4175`; `src/shared/drafter_mtp.zig:2009` |
+| `nax_int8` | `nax_int8_moe_unified_decode_s1_oq4e_bf16` | oQ4e (trunk + MTP) | `M = 1` (and 1-row tail slice `> 8`) | `src/routes/forward_dataflow.zig:8303,3894,4148`; `src/shared/drafter_mtp.zig:2009` |
+| `nax_int8` | `nax_int8_moe_unified_mid_fwht256_bf16` | HINT8 & HINT4L | `M = 1..12` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:4069,4186,8247,8607` |
+| `nax_int8` | `nax_int8_moe_unified_decode_s2_hint8_bf16` | HINT8 (trunk + MTP) | `M = 1` (and 1-row tail slice `> 8`) | `src/routes/forward_dataflow.zig:8276,4081,4417`; `src/shared/drafter_mtp.zig:2009` |
+| `nax_int8` | `nax_int8_moe_unified_decode_s2_hint4l_bf16` | HINT4L (trunk + MTP) | `M = 1` (and 1-row tail slice `> 8`) | `src/routes/forward_dataflow.zig:8253,4191`; `src/shared/drafter_mtp.zig:2009` |
+| `nax_int8` | `nax_int8_moe_unified_decode_s2_oq4e_bf16` | oQ4e (trunk + MTP) | `M = 1` (and 1-row tail slice `> 8`) | `src/routes/forward_dataflow.zig:8303,3907,4148`; `src/shared/drafter_mtp.zig:2009` |
+| `nax_int8` | `nax_int8_moe_unified_verify_route_pack` | HINT8, HINT4L, oQ4e | `M = 2..16` (oQ4e) / `M = 2..12` (HINT) (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:8234,8276,8303,8575`; `src/shared/step_kernels.zig:77-87` |
+| `nax_int8` | `nax_int8_moe_unified_verify_s1_hint8_bf16` | HINT8 | `M = 2..12` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:8276,4051` |
+| `nax_int8` | `nax_int8_moe_unified_verify_s1_hint4l_bf16` | HINT4L | `M = 2..12` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:8234,8595`; `src/shared/step_kernels.zig:80-83,133` |
+| `nax_int8` | `nax_int8_moe_unified_verify_s1_oq4e_bf16` | oQ4e (linear) | `M = 2..16` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:8303,3894` |
+| `nax_int8` | `nax_int8_moe_unified_verify_s2_hint8_m2_4_bf16` | HINT8 (P24) | `M = 2..4` (and `2..4`-row slices `>8`) | `src/routes/forward_dataflow.zig:8276,4081` |
+| `nax_int8` | `nax_int8_moe_unified_verify_s2_hint8_m5_8_bf16` | HINT8 (P56) | `M = 5..8` (and `5..8`-row slices `>8`) | `src/routes/forward_dataflow.zig:8276,4081` |
+| `nax_int8` | `nax_int8_moe_unified_verify_s2_hint4l_m2_4_bf16` | HINT4L (P24) | `M = 2..4` (and `2..4`-row slices `>8`) | `src/routes/forward_dataflow.zig:8253,8612` |
+| `nax_int8` | `nax_int8_moe_unified_verify_s2_hint4l_m5_8_bf16` | HINT4L (P56) | `M = 5..8` (and `5..8`-row slices `>8`) | `src/routes/forward_dataflow.zig:8612` |
+| `nax_int8` | `nax_int8_moe_unified_verify_s2_oq4e_bf16` | oQ4e (linear) | `M = 2..16` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:8303,3907` |
+
+### 5.2 GDN (`gdn` — 19 Graphs)
+
+| Group | Form | Pack | Row range | Call site |
+| --- | --- | --- | --- | --- |
+| `gdn` | `gdn_norm_gate_unified_bf16` | oQ4e | `M = 17..18432` (prefill `M >= 64` + `M = 17..63` fallback) | `src/routes/forward_dataflow.zig:6639,6957` |
+| `gdn` | `gdn_norm_gate_unified_fwht256_rot_bf16` | HINT8 & HINT4L | `M = 1..12` (decode, verify, short prompt) | `src/routes/forward_dataflow.zig:6461,6485,6673,6939` |
+| `gdn` | `gdn_norm_gate_unified_fwht256_quant_rps1_bf16` | HINT8 & HINT4L | `M = 13..63` (small prefill) | `src/routes/forward_dataflow.zig:6783` |
+| `gdn` | `gdn_norm_gate_unified_fwht256_quant_rps4_bf16` | HINT8 & HINT4L | `M = 64..18432` (WY prefill) | `src/routes/forward_dataflow.zig:6593` |
+| `gdn` | `gdn_step_split4_dec_bf16_tl1` | HINT8 & HINT4L (BF16 state) | `M = 1` (decode) | `src/routes/forward_dataflow.zig:5784,6361,6652,6673` |
+| `gdn` | `gdn_step_split4_dec_bf16_tl8` | HINT8 & HINT4L (BF16 state) | `M = 8` (non-verify exact prompt tail) | `src/routes/forward_dataflow.zig:5784,6361,6652,6673` |
+| `gdn` | `gdn_step_split4_ver_lin_bf16_tl2` | HINT8 & HINT4L (BF16 state, linear verify) | `M = 2` | `src/routes/forward_dataflow.zig:6376,6485` |
+| `gdn` | `gdn_step_split4_ver_lin_bf16_tl3` | HINT8 & HINT4L (BF16 state, linear verify) | `M = 3` | `src/routes/forward_dataflow.zig:6376,6485` |
+| `gdn` | `gdn_step_split4_ver_lin_bf16_tl4` | HINT8 & HINT4L (BF16 state, linear verify) | `M = 4` | `src/routes/forward_dataflow.zig:6376,6485` |
+| `gdn` | `gdn_step_split4_ver_lin_bf16_tl5` | HINT8 & HINT4L (BF16 state, linear verify) | `M = 5` | `src/routes/forward_dataflow.zig:6376,6485` |
+| `gdn` | `gdn_step_split4_ver_lin_bf16_tl6` | HINT8 & HINT4L (BF16 state, linear verify) | `M = 6` | `src/routes/forward_dataflow.zig:6376,6485` |
+| `gdn` | `gdn_step_split4_ver_lin_bf16_tl7` | HINT8 & HINT4L (BF16 state, linear verify) | `M = 7` | `src/routes/forward_dataflow.zig:6376,6485` |
+| `gdn` | `gdn_step_split4_ver_lin_bf16_tl8` | HINT8 & HINT4L (BF16 state, linear verify) | `M = 8` | `src/routes/forward_dataflow.zig:6376,6485` |
+| `gdn` | `gdn_step_split4_ver_tree_bf16_tl3` | HINT8 & HINT4L (BF16 state, DFlash2 tree verify) | `M = 3` | `src/routes/forward_dataflow.zig:6374,6461` |
+| `gdn` | `gdn_step_split4_ver_tree_bf16_tl4` | HINT8 & HINT4L (BF16 state, DFlash2 tree verify) | `M = 4` | `src/routes/forward_dataflow.zig:6374,6461` |
+| `gdn` | `gdn_step_split4_ver_tree_bf16_tl5` | HINT8 & HINT4L (BF16 state, DFlash2 tree verify) | `M = 5` | `src/routes/forward_dataflow.zig:6374,6461` |
+| `gdn` | `gdn_step_split4_ver_tree_bf16_tl6` | HINT8 & HINT4L (BF16 state, DFlash2 tree verify) | `M = 6` | `src/routes/forward_dataflow.zig:6374,6461` |
+| `gdn` | `gdn_step_split4_ver_tree_bf16_tl7` | HINT8 & HINT4L (BF16 state, DFlash2 tree verify) | `M = 7` | `src/routes/forward_dataflow.zig:6374,6461` |
+| `gdn` | `gdn_step_split4_ver_tree_bf16_tl8` | HINT8 & HINT4L (BF16 state, DFlash2 tree verify) | `M = 8` | `src/routes/forward_dataflow.zig:6374,6461` |
+
+### 5.3 QSA (`qsa` — 14 Graphs)
+
+| Group | Form | Pack | Row range | Call site |
+| --- | --- | --- | --- | --- |
+| `qsa` | `qsa_decode_merge_gate_bf16` | oQ4e (sparse + MTP; `pre_sigmoid_bf16`, `row_major_m_hq`) | `M = 1..16` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:7191,7201,7897,8033`; `src/shared/drafter_mtp.zig:1730,1738` |
+| `qsa` | `qsa_decode_merge_gate_rot_bf16` | HINT8 & HINT4L (sparse + MTP; `raw_exact_exp`, `row_major_m_hq`) | `M = 1..12` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:7381,7407,7897,8054`; `src/shared/drafter_mtp.zig:1913,1932` |
+| `qsa` | `qsa_attn_gate_epi_bf16` | oQ4e (standalone gate+transpose) | `M = 9..16` | `src/routes/forward_dataflow.zig:8033` |
+| `qsa` | `qsa_attn_gate_epi_rot_bf16` | HINT8 & HINT4L (standalone gate+rot) | `M = 9..12` | `src/routes/forward_dataflow.zig:7975,8049-8058` |
+| `qsa` | `qsa_attn_gate_epi_quant_i8` | HINT8 & HINT4L (`raw_fast_exp`) | `M >= 13` (prefill `13..18432`) | `src/routes/forward_dataflow.zig:7019,8066-8075` |
+| `qsa` | `qsa_dense_sdpa_u_p1_chains_bf16` | oQ4e (`<1024`) + HINT8 & HINT4L (`1..2051`), contiguous KV | oQ4e: `M = 1..16` (`<=8`-row slices `>8`); HINT: `M = 1..12` (`<=8`-row slices `>8`, `M = 1` decode) | `src/routes/forward_dataflow.zig:1041,7218,7712,8005`; `src/shared/drafter_mtp.zig:1648,1924` |
+| `qsa` | `qsa_dense_sdpa_u_p2_chains_bf16` | oQ4e (`1024..2051`), contiguous KV | `M = 1..16` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:1041,7218,7712`; `src/shared/drafter_mtp.zig:1648` |
+| `qsa` | `qsa_dense_sdpa_u_p1_sep_chains_bf16` | HINT8 & HINT4L (`1..2051`), RO live KV + `cand_{k,v}` | `M = 2..8` (linear verify) | `src/routes/forward_dataflow.zig:7246-7247,7391` |
+| `qsa` | `qsa_dense_sdpa_u_p1_sep_tree_chains_bf16` | HINT8 & HINT4L (`1..2051`), RO live KV + `cand_{k,v}` | `M = 3..8` (tree verify) | `src/routes/forward_dataflow.zig:7246-7247,7391-7401` |
+| `qsa` | `qsa_dense_sdpa_u_p1_combine_bf16` | oQ4e (`<1024`, `pre_sigmoid_bf16`) | `M = 1..16` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:1041,7218,7712`; `src/shared/drafter_mtp.zig:1648` |
+| `qsa` | `qsa_dense_sdpa_u_p1_combine_rot_bf16` | HINT8 & HINT4L (`1..2051`, `raw_exact_exp`) | `M = 1..12` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:7391,7407,8005,8054`; `src/shared/drafter_mtp.zig:1924,1932` |
+| `qsa` | `qsa_dense_sdpa_u_p2_combine_bf16` | oQ4e (`1024..2051`, `pre_sigmoid_bf16`) | `M = 1..16` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:1041,7218,7712`; `src/shared/drafter_mtp.zig:1648` |
+| `qsa` | `qsa_pool_k_prep_with_tail_bf16` | HINT8, HINT4L, oQ4e (trunk, spec commit, MTP observe) | All `M` (`1..18432`) | `src/routes/forward_dataflow.zig:7615-7689`; `src/metal_executor.zig:4876`; `src/shared/drafter_mtp.zig:285` |
+| `qsa` | `qsa_attn_prep_joined_direct_kv_kraw_idxq_bf16` | HINT8 & HINT4L (trunk + MTP) | `M = 1..32` | `src/routes/forward_dataflow.zig:7266,7470`; `src/shared/drafter_mtp.zig:1768` |
+
+> **Short-Prompt `<= 8`-Row Slicing Cutover (No Legacy `M = 9..16` Main Kernels):** No legacy main kernels remain for short-prompt / chunk-tail widths `M = 9..16` (oQ4e) or `M = 9..12` (HINT8/HINT4L). Instead, the unified dispatchers (`encodeDenseSdpaUnified`, `encodeQsaDecodeMergeGate`, `encodeMoeUnifiedVerify`, `encodeHcUnifiedL1`, `encodeHcUnifiedL2`) encode `M = 9..16` directly as `<= 8`-row slices inside the same command buffer using the exact same `M = 1..8` AOT pipelines — **zero new pipelines** and **0-ULP per-row identity** with single-row execution.
+
+### 5.4 HC (`hc` — 12 Graphs)
+
+| Group | Form | Pack | Row range | Call site |
+| --- | --- | --- | --- | --- |
+| `hc` | `hc_unified_l1_hint8_noinj` | **BOTH HINT8 & HINT4L** (trunk + MTP; all 81 HC blocks are INT8 on disk) | `M = 1..16` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:1241`; `src/shared/drafter_mtp.zig:748,1588`; `src/shared/model_weights.zig:1935-1978` |
+| `hc` | `hc_unified_l1_hint8_inj` | **BOTH HINT8 & HINT4L** (trunk + MTP; all 81 HC blocks are INT8 on disk) | `M = 1..16` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:1241`; `src/shared/drafter_mtp.zig:748,1588`; `src/shared/model_weights.zig:1935-1978` |
+| `hc` | `hc_unified_l1_hint8_write_noinj` | **BOTH HINT8 & HINT4L** (trunk + MTP; all 81 HC blocks are INT8 on disk) | `M = 1..16` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:1241`; `src/shared/drafter_mtp.zig:748,1588`; `src/shared/model_weights.zig:1935-1978` |
+| `hc` | `hc_unified_l1_hint8_write_inj` | **BOTH HINT8 & HINT4L** (trunk + MTP; all 81 HC blocks are INT8 on disk) | `M = 1..16` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:1241`; `src/shared/drafter_mtp.zig:748,1588`; `src/shared/model_weights.zig:1935-1978` |
+| `hc` | `hc_unified_l2_hint8_noinj` | **BOTH HINT8 & HINT4L** (trunk + MTP) | `M = 1..16` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:1255`; `src/shared/drafter_mtp.zig:748,1588` |
+| `hc` | `hc_unified_l2_hint8_inj` | **BOTH HINT8 & HINT4L** (trunk + MTP) | `M = 1..16` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:1255`; `src/shared/drafter_mtp.zig:748,1588` |
+| `hc` | `hc_unified_l1_q8g64_noinj` | oQ4e (trunk + MTP) | `M = 1..16` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:1118`; `src/shared/drafter_mtp.zig:748,1588` |
+| `hc` | `hc_unified_l1_q8g64_inj` | oQ4e (trunk + MTP) | `M = 1..16` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:1118`; `src/shared/drafter_mtp.zig:748,1588` |
+| `hc` | `hc_unified_l1_q8g64_write_noinj` | oQ4e (trunk + MTP) | `M = 1..16` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:1118`; `src/shared/drafter_mtp.zig:748,1588` |
+| `hc` | `hc_unified_l1_q8g64_write_inj` | oQ4e (trunk + MTP) | `M = 1..16` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:1118`; `src/shared/drafter_mtp.zig:748,1588` |
+| `hc` | `hc_unified_l2_q8g64_noinj` | oQ4e (trunk + MTP) | `M = 1..16` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:1136`; `src/shared/drafter_mtp.zig:748,1588` |
+| `hc` | `hc_unified_l2_q8g64_inj` | oQ4e (trunk + MTP) | `M = 1..16` (`<=8`-row slices `>8`) | `src/routes/forward_dataflow.zig:1136`; `src/shared/drafter_mtp.zig:748,1588` |
