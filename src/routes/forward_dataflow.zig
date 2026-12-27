@@ -11312,10 +11312,15 @@ pub fn executeForwardStepTreeWithTopKAndCachedPle(
         });
     }
 
+    var ple_prefetch_submitted = false;
+    errdefer if (ple_prefetch_submitted) {
+        if (post_commit_prefetch) |pf| pf.ple_disk.waitGatherAsync() catch {};
+    };
     const t_before_commit_ns = gpu_step.monotonicNowNs();
     const tm = if (post_commit_prefetch) |pf| blk_pf: {
         try step.commitAsyncFinal();
         pf.ple_disk.submitGatherLinearAsync(pf.nh, pf.prev_ctx, pf.next_tokens, pf.head_dim, pf.out_bf16);
+        ple_prefetch_submitted = true;
         break :blk_pf try step.waitSubmitted();
     } else try step.commitAndWait();
     const t_after_commit_ns = gpu_step.monotonicNowNs();

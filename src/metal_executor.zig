@@ -3581,10 +3581,8 @@ pub const MetalExecutor = struct {
     /// `runPrefillChunkWithLookahead` call so `ple_prefetch_buf` and caller prompt slices are
     /// always quiescent before returning, cancelling, resetting, or destroying `MetalExecutor`.
     pub fn discardPendingChunkPlePrefetch(self: *MetalExecutor) void {
-        if (self.pending_chunk_ple_prefetch != null) {
-            if (self.ple_disk) |pd| pd.waitGatherAsync() catch {};
-            self.pending_chunk_ple_prefetch = null;
-        }
+        if (self.ple_disk) |pd| pd.waitGatherAsync() catch {};
+        self.pending_chunk_ple_prefetch = null;
     }
 
     fn takeMatchingChunkPlePrefetch(

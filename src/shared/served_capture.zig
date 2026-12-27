@@ -2230,7 +2230,6 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             turbonax_qsa.verify_score_decode.SCORE_DECODE_EXTRA_BUNDLE,
             turbonax_qsa.decode.DECODE_PARTS_BATCHED_BUNDLE,
             turbonax_qsa.decode.DECODE_PARTS_TREE_BUNDLE,
-            turbonax_qsa.decode.DECODE_MERGE_BATCHED_BUNDLE,
         }) |bundle| {
             _ = ctx.pipelines.getOrCompileBundle(ctx.dev, bundle) catch |err| {
                 std.debug.print("served_capture: turbonax_qsa sparse verify bundle {s} failed: {s}\n", .{ bundle.fn_name_z, @errorName(err) });
@@ -3105,7 +3104,6 @@ test "served_capture: captures #208 unified dense tree SDPA and all 52 surviving
         "qs_fus__qwen4_dense_sdpa_tree_d256_bf16",
         "qs_fus__qsa_decode_merge_ns64_bf16",
         "qs_fus__qsa_decode_merge_ns65_bf16",
-        "qs_fus__qsa_decode_merge_batched_ns65_bf16",
         "qs_fus__qsa_attn_gate_mul_rot_bf16",
         "qs_fus__qsa_decode_merge_gate_bf16",
         "qs_fus__qsa_decode_merge_gate_rot_bf16",

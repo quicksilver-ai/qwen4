@@ -1991,11 +1991,16 @@ pub fn encodeMtpDraftChain(
                     }, weights.fc_pipelines_prewarmed);
                     did_mtp_fused_merge_gate = true;
                 } else {
-                    _ = try turbonax_qsa.encodeDecodeMergeTree(dev, pcache, enc, .{
-                        .pacc = sp.pacc,
-                        .pml = sp.pml,
+                    const merge_plan = try turbonax_qsa.QsaDecodeSplitPlan.init(
+                        tree_plan.kb * tree_plan.ratio + 1,
+                        tree_plan.kb,
+                        tree_plan.ratio,
+                    );
+                    _ = try turbonax_qsa.encodeDecodeMerge(dev, pcache, enc, .{
+                        .pacc = try viewAs(sp.pacc, &.{ 16, @intCast(tree_plan.n_splits), 256 }, .float32),
+                        .pml = try viewAs(sp.pml, &.{ 16, @intCast(tree_plan.n_splits), 2 }, .float32),
                         .out = attn_sdpa,
-                        .plan = tree_plan,
+                        .plan = merge_plan,
                     });
                 }
             } else {
@@ -2143,6 +2148,7 @@ pub fn encodeMtpDraftChain(
                     .top_lps = lq2.top_lps.?,
                     .part_val = host.part_val,
                     .part_idx = host.part_idx,
+                    .require_fc = weights.fc_pipelines_prewarmed,
                 },
             );
             enc.memoryBarrierBuffers();

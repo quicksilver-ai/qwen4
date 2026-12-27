@@ -313,17 +313,22 @@ pub const DecoderProfile = struct {
         switch (opts.prefill_precision) {
             .auto => {},
             .int8 => if (self.pack != .hint8 and self.pack != .hint4l) {
+                const rec = if (self.pack == .rdna_gguf) "auto" else "auto or bf16";
                 return fail(
                     diag_buf,
-                    "qwen4: prefill_precision=int8 is not wired for pack '{s}' (supported on hint8/hint4l; use prefill_precision=auto or bf16)",
-                    .{self.pack.name()},
+                    "qwen4: prefill_precision=int8 is not wired for pack '{s}' (supported on hint8/hint4l; use prefill_precision={s})",
+                    .{ self.pack.name(), rec },
                 );
             },
-            .bf16 => if (self.pack == .hint8 or self.pack == .hint4l) {
+            .bf16 => if (self.pack != .oq4e) {
+                const detail = if (self.pack == .rdna_gguf)
+                    "use prefill_precision=auto"
+                else
+                    "HINT8/HINT4L prefill uses FWHT-256 W8A8; use prefill_precision=auto or int8";
                 return fail(
                     diag_buf,
-                    "qwen4: prefill_precision=bf16 is not wired for pack '{s}' (HINT8/HINT4L prefill uses FWHT-256 W8A8; use prefill_precision=auto or int8)",
-                    .{self.pack.name()},
+                    "qwen4: prefill_precision=bf16 is not wired for pack '{s}' ({s})",
+                    .{ self.pack.name(), detail },
                 );
             },
         }
@@ -331,17 +336,22 @@ pub const DecoderProfile = struct {
         switch (opts.decode_precision) {
             .auto => {},
             .int8 => if (self.pack != .hint8 and self.pack != .hint4l) {
+                const rec = if (self.pack == .rdna_gguf) "auto" else "auto or bf16";
                 return fail(
                     diag_buf,
-                    "qwen4: decode_precision=int8 is not wired for pack '{s}' (supported on hint8/hint4l; use decode_precision=auto or bf16)",
-                    .{self.pack.name()},
+                    "qwen4: decode_precision=int8 is not wired for pack '{s}' (supported on hint8/hint4l; use decode_precision={s})",
+                    .{ self.pack.name(), rec },
                 );
             },
-            .bf16 => if (self.pack == .hint8 or self.pack == .hint4l) {
+            .bf16 => if (self.pack != .oq4e) {
+                const detail = if (self.pack == .rdna_gguf)
+                    "use decode_precision=auto"
+                else
+                    "HINT8/HINT4L decode uses FWHT-256 NAX; use decode_precision=auto or int8";
                 return fail(
                     diag_buf,
-                    "qwen4: decode_precision=bf16 is not wired for pack '{s}' (HINT8/HINT4L decode uses FWHT-256 NAX; use decode_precision=auto or int8)",
-                    .{self.pack.name()},
+                    "qwen4: decode_precision=bf16 is not wired for pack '{s}' ({s})",
+                    .{ self.pack.name(), detail },
                 );
             },
         }
@@ -452,4 +462,27 @@ test "decoder_profile: validatePrecisionOptions allows auto/wired combos and fai
     @memset(&diag, 0);
     try testing.expectError(error.UnsupportedPrecisionCombination, p_h4l.validatePrecisionOptions(.{ .decode_precision = .bf16 }, &diag));
     try testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&diag, 0), "decode_precision=bf16") != null);
+
+    // RDNA GGUF accepts only `auto` (and `kv_cache=bf16`); both explicit `bf16` and `int8`
+    // prefill/decode overrides fail closed and recommend `auto`.
+    const p_rdna = DecoderProfile.resolveFromConfig(.rdna_gguf, .{});
+    _ = try p_rdna.validatePrecisionOptions(.{}, &diag);
+
+    @memset(&diag, 0);
+    try testing.expectError(error.UnsupportedPrecisionCombination, p_rdna.validatePrecisionOptions(.{ .prefill_precision = .bf16 }, &diag));
+    try testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&diag, 0), "prefill_precision=bf16") != null);
+    try testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&diag, 0), "use prefill_precision=auto)") != null);
+
+    @memset(&diag, 0);
+    try testing.expectError(error.UnsupportedPrecisionCombination, p_rdna.validatePrecisionOptions(.{ .decode_precision = .bf16 }, &diag));
+    try testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&diag, 0), "decode_precision=bf16") != null);
+    try testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&diag, 0), "use decode_precision=auto)") != null);
+
+    @memset(&diag, 0);
+    try testing.expectError(error.UnsupportedPrecisionCombination, p_rdna.validatePrecisionOptions(.{ .prefill_precision = .int8 }, &diag));
+    try testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&diag, 0), "use prefill_precision=auto)") != null);
+
+    @memset(&diag, 0);
+    try testing.expectError(error.UnsupportedPrecisionCombination, p_rdna.validatePrecisionOptions(.{ .decode_precision = .int8 }, &diag));
+    try testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&diag, 0), "use decode_precision=auto)") != null);
 }
