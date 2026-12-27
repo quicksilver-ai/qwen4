@@ -4930,6 +4930,7 @@ pub const PreparedForwardStep = struct {
     is_branching_tree: bool = false,
     tree_rope_depth_angles: ?qs.Tensor = null,
     tree_rope_depths: ?qs.Tensor = null,
+    tree_rope_n_depths: u32 = 0,
     tree_gdn_parents: ?qs.Tensor = null,
     tree_ple_taps: ?qs.Tensor = null,
     tree_qsa_ancb: ?qs.Tensor = null,
@@ -5379,6 +5380,7 @@ pub fn prepareForwardStepTreeWithCachedPle(
     // buffers BEFORE opening the Metal CommandBuffer (zero monotonic `scratch.allocTensor` in verify, P31).
     var tree_rope_depth_angles: ?qs.Tensor = null;
     var tree_rope_depths: ?qs.Tensor = null;
+    var tree_rope_n_depths: u32 = 0;
     var tree_gdn_parents: ?qs.Tensor = null;
     var tree_ple_taps: ?qs.Tensor = null;
     var tree_qsa_ancb: ?qs.Tensor = null;
@@ -5397,10 +5399,15 @@ pub fn prepareForwardStepTreeWithCachedPle(
                 tree_rope_depth_angles = sc.verify_tree_rope_angles.?;
                 const rd = sc.verify_tree_rope_depths.?;
                 const rd_s = rd.hostSlice(i32).?;
+                var max_d: u32 = 0;
                 for (0..@as(usize, @intCast(m_u32))) |r| {
-                    rd_s[r] = @intCast(vt.depths[r]);
+                    const d: u32 = vt.depths[r];
+                    if (d >= m_u32) return error.InvalidShape;
+                    rd_s[r] = @intCast(d);
+                    if (d > max_d) max_d = d;
                 }
                 tree_rope_depths = rd;
+                tree_rope_n_depths = max_d + 1;
             }
             if (turbonax_gdn.verify_1disp.isServedTreeTl(m_u32)) {
                 const gtp = sc.verify_tree_gdn_parents.?;
@@ -5469,6 +5476,7 @@ pub fn prepareForwardStepTreeWithCachedPle(
         .is_branching_tree = is_branching_tree,
         .tree_rope_depth_angles = tree_rope_depth_angles,
         .tree_rope_depths = tree_rope_depths,
+        .tree_rope_n_depths = tree_rope_n_depths,
         .tree_gdn_parents = tree_gdn_parents,
         .tree_ple_taps = tree_ple_taps,
         .tree_qsa_ancb = tree_qsa_ancb,
@@ -5690,8 +5698,7 @@ pub fn encodeForwardStepIntoEncoder(
             if (is_branching_tree) {
                 const depth_ang = prep.tree_rope_depth_angles.?;
                 const depth_idx = prep.tree_rope_depths.?;
-                const vt = &prep.verify_tree.?;
-                const n_depths: i32 = @intCast(@min(vt.max_depth + 1, m_u32));
+                const n_depths: i32 = @intCast(prep.tree_rope_n_depths);
                 try qs.ops.rope(dev, pcache, enc, try viewAs(probe_t, &.{ 1, 1, n_depths, 64 }, .float32), try viewAs(depth_ang, &.{ 1, 1, n_depths, 64 }, .float32), 64, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos), .mlx);
                 enc.memoryBarrierBuffers();
                 _ = try qwen4_model.dispatch.encodeRowGatherF32(dev, pcache, enc, .{
