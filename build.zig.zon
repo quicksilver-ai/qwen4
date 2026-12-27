@@ -18,21 +18,19 @@
         "THIRD-PARTY-MLX.txt",
     },
     .dependencies = .{
-        // Pinned Quicksilver runtime + op_contract + quickgroup_fusion matching turbonax main (3bce9200).
+        // Single unified Quicksilver pin (Batches 28-41 main 1ba9d4ff: runtime, op_contract,
+        // quickgroup_fusion, quickgroup_ops_host, quickgroup_llm, quickdraft, quickcache,
+        // qslifecycle, quickpack, fsopen, qs_nonfinite.h, Engine/Model ABI, plus #1933
+        // k_gemv_q8_b8_exact and #1952 hc_comb_norm barrier; aligned 1:1 with turbonax#214).
         .quicksilver = .{
-            .url = "https://github.com/quicksilver-ai/quicksilver/archive/124d398fd7c106eb828db25909b81478fe63fdf1.tar.gz",
-            .hash = "quicksilver-0.1.0-v3PSM8SCkgGzBLJ_c3gGyRpMOilsDqMTj0doMkY21NWu",
+            .url = "git+https://github.com/quicksilver-ai/quicksilver.git#1ba9d4ffaf8955fcb8f2413dfec87e16fa5e8de2",
+            .hash = "quicksilver-0.1.0-v3PSM2Sq1AJeHhPzlIsDX5d_Vk3S19EFFGQYrQXqfE_l",
         },
-        // Merged TurboNAX main (3bce9200): turbonax_qsa (#43), turbonax_gdn (#42), turbonax_nax_int8 (#40/#41).
+        // Merged davidtai/turbonax#214 on main (0b4ec703af94f750539f3e1627ed6882d5ca546a,
+        // Epic #208 unified KGDAGs + 95 deleted legacy kernels; aligned 1:1 with quicksilver 1ba9d4ff).
         .turbonax = .{
-            .url = "git+https://github.com/davidtai/turbonax.git#3bce92008d57253fee75ae8f5ec82dff782c492a",
-            .hash = "turbonax-0.1.0-1X9VxMESygBZEdPXc3fO-4Y2ar8o1SeMMj-KcpZTYv_T",
-        },
-        // Staging branch (#33, aligned to quicksilver 124d398f) ONLY for not-yet-split families
-        // (nax_bf16, dense/MoE int8, HC, PLE, D=128/256 row quant); shrinks as remaining PRs land on main.
-        .turbonax_staging = .{
-            .url = "git+https://github.com/davidtai/turbonax.git#b215413879119ec813888093a4bea33e4f3663e1",
-            .hash = "turbonax-0.2.0-1X9VxOG0MAD5WZULB-K_IM7smmjlQVOO4Bs3qWlja2M5",
+            .url = "git+https://github.com/davidtai/turbonax.git#0b4ec703af94f750539f3e1627ed6882d5ca546a",
+            .hash = "turbonax-0.1.0-1X9VxPqZpgFEVTU5-ZO9gz_Bu9ufFGUeOI64iWjT00O0",
         },
     },
 }

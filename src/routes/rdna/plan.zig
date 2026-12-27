@@ -1,0 +1,503 @@
+// SPDX-License-Identifier: Apache-2.0
+//! `routes/rdna` — Native AMD RDNA (gfx1151 Strix Halo & gfx1201 R9700) Direct-ROCr HSA
+//! execution route for `quicksilver-ai/qwen4` (quicksilver-ai/qwen4#9, #207, #310).
+//!
+//! Single-owner fail-closed `(TensorRole, WeightFormat)` -> HSACO kernel binding table:
+//! every prefill and decode GEMM/MoE/LM-head tensor must match an entry in `resolveRoleKernel`
+//! or checkpoint open refuses it fail-closed (`error.UnsupportedTensorFormat`).
+
+const std = @import("std");
+const config = @import("../../config.zig");
+const kv_cache = @import("../../kv_cache.zig");
+const types = @import("../types.zig");
+
+pub const MAX_PREFILL_CHUNK: u32 = 512;
+pub const MAX_DECODE_BATCH: u32 = 8;
+pub const QSA_POOL_STRIDE: u32 = 4;
+/// Maximum QSA sparse token budget supported by the compiled 33-chunk split-KV kernels
+/// (`k_qsa_attn` / `k_qsa_combine`: 512 top-k blocks * 4 tokens/block = 2048 -> `n_cells <= 2051`
+/// -> `n_chunks = ceil(2051 / 64) = 33`; budget > 2048 would overflow the 33-entry stride).
+pub const MAX_QSA_SPARSE_BUDGET: u32 = 2048;
+pub const GDN_V_HEADS: u32 = 32;
+pub const GDN_HEAD_DIM: u32 = 128;
+pub const GDN_CONV_HISTORY: u32 = 3;
+pub const GDN_CONV_CHANNELS: u32 = 8192;
+pub const PLE_CONV_HISTORY: u32 = 9;
+pub const DFLASH2_WINDOW: u32 = 2048;
+pub const DFLASH2_KV_HEADS: u32 = 2;
+pub const DFLASH2_HEAD_DIM: u32 = 128;
+pub const DFLASH2_TAPS: u32 = 5;
+pub const MAX_DFLASH2_DRAFT: u32 = 7;
+pub const Q8_0_BLOCK_ELEMS: u32 = 32;
+pub const Q8_0_BLOCK_BYTES: u32 = 34;
+pub const Q8_1_BLOCK_ELEMS: u32 = 32;
+pub const Q8_1_BLOCK_BYTES: u32 = 40;
+pub const SUPPORTED_HIDDEN_SIZE: u32 = 2048;
+pub const SUPPORTED_Q_HEADS: u32 = 16;
+pub const SUPPORTED_KV_HEADS: u32 = 2;
+pub const SUPPORTED_HEAD_DIM: u32 = 256;
+pub const SUPPORTED_HC_COUNT: u32 = 4;
+pub const SUPPORTED_HC_LOWRANK: u32 = 256;
+pub const SUPPORTED_MOE_EXPERTS: u32 = 256;
+pub const SUPPORTED_MOE_TOPK: u32 = 8;
+pub const SUPPORTED_MOE_INTER: u32 = 512;
+pub const SUPPORTED_SHARED_INTER: u32 = 512;
+pub const SUPPORTED_ROTARY_DIMS: u32 = 64;
+pub const SUPPORTED_QSA_HEADS: u32 = 4;
+pub const SUPPORTED_QSA_HEAD_DIM: u32 = 128;
+pub const SUPPORTED_QSA_BUDGET: u32 = 2048;
+pub const SUPPORTED_QSA_COMPRESS_RATIO: u32 = 4;
+pub const SUPPORTED_PLE_CONV_KERNEL: u32 = 4;
+pub const SUPPORTED_PLE_NGRAM_SIZE: u32 = 3;
+pub const SUPPORTED_PLE_HEADS_PER_NGRAM: u32 = 8;
+pub const SUPPORTED_PLE_HEAD_DIM: u32 = 128;
+pub const SUPPORTED_RMS_EPS: f32 = 1.0e-6;
+/// Single-owner `einfo` scratch buffer size (64 KiB) shared by `rdna_executor` and `rdna_contracts`.
+pub const EINFO_BYTES: u64 = 65_536;
+
+fn alignUp(v: u64, a: u64) u64 {
+    return (v + a - 1) & ~(a - 1);
+}
+
+/// Single-owner geometry predicate shared between `validateAndSummarize` and `gguf_weights`.
+/// Enforces every fixed dimension baked into the compiled RDNA assembly and portable kernels
+/// (including `hc_lowrank == 256`, `shared_expert_intermediate_size == 512`, `rotaryDims == 64`,
+/// `qsa.{n_heads=4, head_dim=128, budget=2048, compress_ratio=4}`, `rms_norm_eps == 1e-6`, and
+/// `ple_conv_kernel == 4` matching `qs_fusion_ple_conv_add_f32`'s 4-tap read).
+pub fn isSupportedGeometry(cfg: config.Config) bool {
+    const qsa_ok = (cfg.qsa.n_heads == 0 and cfg.qsa.budget == 0) or
+        (cfg.qsa.n_heads == SUPPORTED_QSA_HEADS and
+            cfg.qsa.head_dim == SUPPORTED_QSA_HEAD_DIM and
+            cfg.qsa.budget == SUPPORTED_QSA_BUDGET and
+            cfg.qsa.compress_ratio == SUPPORTED_QSA_COMPRESS_RATIO);
+    return cfg.num_hidden_layers > 0 and
+        cfg.vocab_size > 0 and
+        cfg.hidden_size == SUPPORTED_HIDDEN_SIZE and
+        cfg.num_attention_heads == SUPPORTED_Q_HEADS and
+        cfg.num_key_value_heads == SUPPORTED_KV_HEADS and
+        cfg.head_dim == SUPPORTED_HEAD_DIM and
+        cfg.rotaryDims() == SUPPORTED_ROTARY_DIMS and
+        cfg.hc_count == SUPPORTED_HC_COUNT and
+        cfg.hc_lowrank == SUPPORTED_HC_LOWRANK and
+        cfg.isMoe() and
+        cfg.num_experts == SUPPORTED_MOE_EXPERTS and
+        cfg.num_experts_per_tok == SUPPORTED_MOE_TOPK and
+        cfg.moe_intermediate_size == SUPPORTED_MOE_INTER and
+        cfg.shared_expert_intermediate_size == SUPPORTED_SHARED_INTER and
+        qsa_ok and
+        std.math.isFinite(cfg.rms_norm_eps) and
+        @abs(cfg.rms_norm_eps - SUPPORTED_RMS_EPS) <= 1.0e-9 and
+        std.math.isFinite(cfg.rope_theta) and
+        cfg.rope_theta > 0.0 and
+        (!cfg.has_ple or cfg.ple_conv_kernel == SUPPORTED_PLE_CONV_KERNEL);
+}
+
+/// Single-owner per-slot GPU state breakdown shared between `estimateRdnaSlotBudget`
+/// (`validateAndSummarize`) and `RdnaExecutor` (`computeRdnaMemoryPlan` + `stateRegionRemaining`).
+pub const RdnaSlotLayout = struct {
+    full_attn_layers: u32,
+    gdn_layers: u32,
+    ple_layers: u32,
+    /// Per-layer unit sizes (single owner for `stateRegionRemaining`, #142 review a).
+    one_kv_plane_bytes: u64,
+    one_qsa_ik_bytes: u64,
+    one_qsa_idx_bytes: u64,
+    one_gdn_state_bytes: u64,
+    one_conv_state_bytes: u64,
+    one_ple_state_bytes: u64,
+    kv_bytes: u64,
+    qsa_ik_bytes: u64,
+    qsa_idx_bytes: u64,
+    gdn_state_bytes: u64,
+    gdn_ckpt_bytes: u64,
+    conv_bytes: u64,
+    conv_ckpt_bytes: u64,
+    ple_bytes: u64,
+    ple_ckpt_bytes: u64,
+    dflash2_bytes: u64,
+    total_bytes: u64,
+
+    pub fn toSlotBudget(self: RdnaSlotLayout) kv_cache.SlotBudget {
+        return .{
+            .full_attn_layers = self.full_attn_layers,
+            .gdn_layers = self.gdn_layers,
+            .kv_cache_bytes = self.kv_bytes,
+            .gdn_state_bytes = self.gdn_state_bytes + self.gdn_ckpt_bytes + self.conv_bytes + self.conv_ckpt_bytes +
+                self.ple_bytes + self.ple_ckpt_bytes + self.dflash2_bytes,
+            .qsa_pool_bytes = self.qsa_ik_bytes + self.qsa_idx_bytes,
+        };
+    }
+};
+
+pub fn computeRdnaSlotLayout(cfg: config.Config, context_window: u32) RdnaSlotLayout {
+    const ctx: u64 = @max(context_window, 1);
+    const hidden: u64 = @max(cfg.hidden_size, 256);
+    const kv_heads: u64 = @max(cfg.num_key_value_heads, 1);
+    const head_dim: u64 = @max(cfg.head_dim, 128);
+
+    var n_full: u32 = 0;
+    var n_gdn: u32 = 0;
+    var n_ple: u32 = 0;
+    for (0..cfg.num_hidden_layers) |l| {
+        if (cfg.isFullAttnLayer(@intCast(l))) n_full += 1 else n_gdn += 1;
+        if (cfg.isPleLayer(@intCast(l))) n_ple += 1;
+    }
+
+    const one_kv_plane = ctx * kv_heads * head_dim * @sizeOf(f32);
+    const per_slot_kv = alignUp(@as(u64, n_full) * 2 * one_kv_plane, 4096);
+    const n_blocks = (ctx + QSA_POOL_STRIDE - 1) / QSA_POOL_STRIDE;
+    const one_qsa_ik = ctx * 128 * @sizeOf(f32);
+    const per_slot_qsa_ik = alignUp(@as(u64, n_full) * one_qsa_ik, 4096);
+    const one_qsa_idx = n_blocks * 128 * @sizeOf(u16);
+    const per_slot_qsa_idx = alignUp(@as(u64, n_full) * one_qsa_idx, 4096);
+    const one_gdn_state = @as(u64, GDN_V_HEADS) * GDN_HEAD_DIM * GDN_HEAD_DIM * @sizeOf(f32);
+    const per_slot_gdn_state = alignUp(@as(u64, n_gdn) * one_gdn_state, 4096);
+    const per_slot_gdn_ckpt = alignUp(@as(u64, n_gdn) * (1 + MAX_DECODE_BATCH) * one_gdn_state, 4096);
+    const one_conv_state = @as(u64, GDN_CONV_HISTORY) * GDN_CONV_CHANNELS * @sizeOf(f32);
+    const per_slot_conv = alignUp(@as(u64, n_gdn) * one_conv_state, 4096);
+    const per_slot_conv_ckpt = alignUp(@as(u64, n_gdn) * (1 + MAX_DECODE_BATCH) * one_conv_state, 4096);
+    const one_ple_state = @as(u64, PLE_CONV_HISTORY) * (4 * hidden) * @sizeOf(f32);
+    const per_slot_ple = alignUp(@as(u64, n_ple) * one_ple_state, 4096);
+    const per_slot_ple_ckpt = alignUp(@as(u64, n_ple) * (1 + MAX_DECODE_BATCH) * one_ple_state, 4096);
+    const per_slot_df = alignUp(5 * 2 * DFLASH2_WINDOW * DFLASH2_KV_HEADS * DFLASH2_HEAD_DIM * @sizeOf(f32) +
+        MAX_DECODE_BATCH * DFLASH2_TAPS * hidden * @sizeOf(f32), 4096);
+
+    const total = per_slot_kv + per_slot_qsa_ik + per_slot_qsa_idx +
+        per_slot_gdn_state + per_slot_gdn_ckpt + per_slot_conv + per_slot_conv_ckpt +
+        per_slot_ple + per_slot_ple_ckpt + per_slot_df;
+
+    return .{
+        .full_attn_layers = n_full,
+        .gdn_layers = n_gdn,
+        .ple_layers = n_ple,
+        .one_kv_plane_bytes = one_kv_plane,
+        .one_qsa_ik_bytes = one_qsa_ik,
+        .one_qsa_idx_bytes = one_qsa_idx,
+        .one_gdn_state_bytes = one_gdn_state,
+        .one_conv_state_bytes = one_conv_state,
+        .one_ple_state_bytes = one_ple_state,
+        .kv_bytes = per_slot_kv,
+        .qsa_ik_bytes = per_slot_qsa_ik,
+        .qsa_idx_bytes = per_slot_qsa_idx,
+        .gdn_state_bytes = per_slot_gdn_state,
+        .gdn_ckpt_bytes = per_slot_gdn_ckpt,
+        .conv_bytes = per_slot_conv,
+        .conv_ckpt_bytes = per_slot_conv_ckpt,
+        .ple_bytes = per_slot_ple,
+        .ple_ckpt_bytes = per_slot_ple_ckpt,
+        .dflash2_bytes = per_slot_df,
+        .total_bytes = total,
+    };
+}
+
+/// Exact per-slot GPU state breakdown for the AMD RDNA executor (F32 KV, QSA indexer/pool,
+/// GDN + conv1d + PLE state and 9-slot checkpoints, plus DFlash-2 ring/taps).
+pub fn estimateRdnaSlotBudget(cfg: config.Config, context_window: u32) kv_cache.SlotBudget {
+    return computeRdnaSlotLayout(cfg, context_window).toSlotBudget();
+}
+
+pub const RDNA_KERNEL_GROUPS = [_][]const u8{
+    "quickgroup_rdna_matmul",
+    "quickgroup_rdna_attn",
+    "quickgroup_rdna_moe",
+    "quickgroup_rdna_recurrent",
+    "quickgroup_rdna_sampling",
+    "quickgroup_rdna_drafter",
+    "quickgroup_formats",
+};
+
+pub const QWEN4_MODEL_GRAPHS = [_][]const u8{
+    "qwen4_ple_gather_host_bf16",
+    "qwen4_ple_gather_dev_bf16",
+    "qwen4_dflash2_dyn_conv_stage0",
+    "qwen4_dflash2_dyn_conv_stage1",
+    "qwen4_dflash2_dyn_conv_rmsnorm",
+};
+
+/// Lossless native GGUF weight formats recognized by the RDNA contract table.
+pub const WeightFormat = enum(u32) {
+    f32 = 0,
+    f16 = 1,
+    q4_0 = 2,
+    q8_0 = 8,
+    q4_k = 12,
+    q5_k = 13,
+    q6_k = 14,
+    iq4_nl = 20,
+    iq4_xs = 23,
+    bf16 = 30,
+};
+
+/// Every matrix/projection role dispatched by the Qwen4 AMD RDNA executor.
+pub const TensorRole = enum {
+    hc_dn,
+    hc_up,
+    qsa_q,
+    qsa_k,
+    qsa_v,
+    qsa_out,
+    gdn_in,
+    gdn_ba,
+    gdn_out,
+    indexer_q,
+    indexer_k,
+    ple_key,
+    ple_val,
+    router,
+    moe_gu,
+    moe_dn,
+    shexp_gu,
+    shexp_dn,
+    lm_head,
+};
+
+/// Which `einfo` grouped-MoE tile list a prefill MoE kernel walks (`#120`):
+/// - `tiles_16`: count at `einfo + 0x800`, 16-row tile descriptors at `einfo + 0x1000`
+/// - `tiles_32`: count at `einfo + 0x804`, 32-row tile descriptors at `einfo + 0x3000`
+pub const MoeTileList = enum(u8) {
+    none = 0,
+    tiles_16 = 16,
+    tiles_32 = 32,
+};
+
+/// Single-owner safe upper-bound tile count for `c * SUPPORTED_MOE_TOPK` routed slots grouped
+/// into the tile list walked by the chosen prefill MoE kernel (`tiles_16` vs `tiles_32`, #120/#108).
+pub fn pfMoeMaxTiles(c: u32, tile_list: MoeTileList) u32 {
+    const n_slots: u32 = c * SUPPORTED_MOE_TOPK;
+    if (n_slots == 0) return 0;
+    const tile_rows: u32 = switch (tile_list) {
+        .tiles_16 => 16,
+        .tiles_32 => 32,
+        .none => unreachable,
+    };
+    return @min(n_slots, SUPPORTED_MOE_EXPERTS + (n_slots - 1) / tile_rows);
+}
+
+pub const TargetChip = enum {
+    gfx1151,
+    gfx1201,
+};
+
+pub const RoleKernelPair = struct {
+    prefill: [:0]const u8,
+    decode: [:0]const u8,
+    pf_grid_wg: u32 = 0,
+    pf_moe_tile_list: MoeTileList = .none,
+};
+
+/// Authoritative fail-closed table mapping `(TargetChip, TensorRole, WeightFormat)` to the exact
+/// AOT HSACO kernel pair `(prefill, decode)` and exact prefill workgroup grid `pf_grid_wg`.
+/// On verified `gfx1151`, Q8_0 batched decode roles route to `k_gemv_q8_b8_exact` (0-ULP
+/// bit-identical to B=1 `k_gemv_q8`, #204). `gfx1201` keeps `k_gemv_q8_b8_{fast,k8192}` and
+/// `k_gemv_q8` until verified live on RDNA 4 hardware.
+pub fn resolveRoleKernelForChip(chip: TargetChip, role: TensorRole, fmt: WeightFormat) ?RoleKernelPair {
+    const q8_b8_dec: [:0]const u8 = if (chip == .gfx1151) "k_gemv_q8_b8_exact" else "k_gemv_q8_b8_fast";
+    const q8_k8192_dec: [:0]const u8 = if (chip == .gfx1151) "k_gemv_q8_b8_exact" else "k_gemv_q8_b8_k8192";
+    const q8_shexp_dn_dec: [:0]const u8 = if (chip == .gfx1151) "k_gemv_q8_b8_exact" else "k_gemv_q8";
+    return switch (role) {
+        .hc_dn => switch (fmt) {
+            .q8_0 => .{ .prefill = "pf_gemm_hc_dn_c512", .decode = q8_k8192_dec, .pf_grid_wg = 80 },
+            else => null,
+        },
+        .hc_up => switch (fmt) {
+            .q8_0 => .{ .prefill = "pf_gemm_hc_up_c512", .decode = "k_hc_up_mix_b8", .pf_grid_wg = 2048 },
+            else => null,
+        },
+        .qsa_q, .qsa_k, .qsa_v => switch (fmt) {
+            .q4_0 => .{ .prefill = "pf_gemm_qsa_in_c512", .decode = "k_gemv_q4_0_b8_fast", .pf_grid_wg = 1152 },
+            .q8_0 => .{ .prefill = "pf_gemm_qsa_in_q8_c512", .decode = q8_b8_dec, .pf_grid_wg = 2304 },
+            else => null,
+        },
+        .qsa_out => switch (fmt) {
+            .q4_0 => .{ .prefill = "pf_gemm_out_c512", .decode = "k_gemv_q4_0_b8_fast", .pf_grid_wg = 256 },
+            .q8_0 => .{ .prefill = "pf_gemm_out_q8_c512", .decode = q8_b8_dec, .pf_grid_wg = 512 },
+            else => null,
+        },
+        .gdn_in => switch (fmt) {
+            .q4_0 => .{ .prefill = "pf_gemm_gdn_in_c512", .decode = "k_gemv_q4_0_b8_fast", .pf_grid_wg = 1536 },
+            .q8_0 => .{ .prefill = "pf_gemm_gdn_in_q8_c512", .decode = q8_b8_dec, .pf_grid_wg = 3072 },
+            else => null,
+        },
+        .gdn_ba => switch (fmt) {
+            .q8_0 => .{ .prefill = "pf_gemm_gdn_ba_c512", .decode = q8_b8_dec, .pf_grid_wg = 16 },
+            else => null,
+        },
+        .gdn_out => switch (fmt) {
+            .q4_0 => .{ .prefill = "pf_gemm_out_c512", .decode = "k_gemv_q4_0_b8_fast", .pf_grid_wg = 256 },
+            .q8_0 => .{ .prefill = "pf_gemm_out_q8_c512", .decode = q8_b8_dec, .pf_grid_wg = 512 },
+            else => null,
+        },
+        .indexer_q, .indexer_k => switch (fmt) {
+            .bf16 => .{ .prefill = "pf_gemm_bf16_indexer_c512", .decode = "qs_fusion_gemv_bf16_f32", .pf_grid_wg = 160 },
+            else => null,
+        },
+        .ple_key, .ple_val => switch (fmt) {
+            .bf16 => .{ .prefill = "pf_gemm_bf16_ple_c512", .decode = "qs_fusion_gemv_bf16_f32", .pf_grid_wg = 2560 },
+            else => null,
+        },
+        .router => switch (fmt) {
+            .bf16 => .{ .prefill = "pf_gemm_bf16_router_c512", .decode = "qs_fusion_gemv_bf16_f32", .pf_grid_wg = 64 },
+            .f32 => .{ .prefill = "qs_fusion_gemv_f32_f32", .decode = "qs_fusion_gemv_f32_f32", .pf_grid_wg = 256 },
+            else => null,
+        },
+        .moe_gu => switch (fmt) {
+            .iq4_xs => .{ .prefill = "pf_gemm_moe_gu_iq4xs_c512", .decode = "k_moe_gu_iq4xs_b8_sr_q8", .pf_moe_tile_list = .tiles_32 },
+            .q4_k => .{ .prefill = "pf_gemm_moe_gu_q4k_c512", .decode = "k_moe_gu_q4k_b8_sr_q8", .pf_moe_tile_list = .tiles_32 },
+            .q5_k => .{ .prefill = "pf_gemm_moe_gu_q5k_c512", .decode = "k_moe_gu_q5k_b8_sr_q8", .pf_moe_tile_list = .tiles_16 },
+            else => null,
+        },
+        .moe_dn => switch (fmt) {
+            .q5_k => .{ .prefill = "pf_gemm_moe_dn_q5k_c512", .decode = "k_moe_dn_q5k_b8_pipe", .pf_moe_tile_list = .tiles_16 },
+            .q6_k => .{ .prefill = "pf_gemm_moe_dn_q6k_c512", .decode = "k_moe_dn_q6k_b8_pipe", .pf_moe_tile_list = .tiles_16 },
+            else => null,
+        },
+        .shexp_gu => switch (fmt) {
+            .q4_0 => .{ .prefill = "pf_gemm_shexp_gu_c512", .decode = "k_shexp_gu_q4_0_b8", .pf_grid_wg = 128 },
+            .q8_0 => .{ .prefill = "pf_gemm_shexp_gu_q8_c512", .decode = q8_b8_dec, .pf_grid_wg = 256 },
+            else => null,
+        },
+        .shexp_dn => switch (fmt) {
+            .q4_0 => .{ .prefill = "pf_gemm_shexp_dn_c512", .decode = "k_gemv_q4_0_b8_k512", .pf_grid_wg = 256 },
+            .q8_0 => .{ .prefill = "pf_gemm_shexp_dn_q8_c512", .decode = q8_shexp_dn_dec, .pf_grid_wg = 512 },
+            else => null,
+        },
+        .lm_head => switch (fmt) {
+            .q4_0 => .{ .prefill = "k_gemv_q4_0_b8_fast", .decode = "k_gemv_q4_0_b8_fast" },
+            .q8_0 => .{ .prefill = q8_b8_dec, .decode = q8_b8_dec },
+            else => null,
+        },
+    };
+}
+
+/// Chip-independent role/format compatibility lookup (delegates to `.gfx1201` defaults;
+/// callers selecting live decode kernels must call `resolveRoleKernelForChip`).
+pub fn resolveRoleKernel(role: TensorRole, fmt: WeightFormat) ?RoleKernelPair {
+    return resolveRoleKernelForChip(.gfx1201, role, fmt);
+}
+
+pub const LayerTensorFormats = struct {
+    in_proj: WeightFormat = .q4_0,
+    out_proj: WeightFormat = .q4_0,
+    moe_gu: WeightFormat = .q4_k,
+    moe_dn: WeightFormat = .q5_k,
+    shexp_gu: WeightFormat = .q4_0,
+    shexp_dn: WeightFormat = .q4_0,
+};
+
+/// Validates that `cfg` is a legal AMD RDNA GGUF Qwen4 pack and produces its route summary.
+/// Refuses non-GGUF packs, non-MoE configs, and any geometry unsupported by the fixed RDNA
+/// assembly kernels fail-closed (`error.RoutePackMismatch` / `error.InvalidLayerGeometry`).
+pub fn validateAndSummarize(
+    cfg: config.Config,
+    context_window: u32,
+    memory_budget_bytes: u64,
+) types.ValidationError!types.RouteManifestSummary {
+    if (cfg.pack_format != .rdna_gguf) {
+        return error.RoutePackMismatch;
+    }
+    if (!isSupportedGeometry(cfg)) {
+        return error.InvalidLayerGeometry;
+    }
+    const slot_budget = estimateRdnaSlotBudget(cfg, context_window);
+    if (memory_budget_bytes != 0 and slot_budget.totalBytes() > memory_budget_bytes) {
+        return error.MemoryBudgetExceeded;
+    }
+    return .{
+        .active_route = .rdna_gguf,
+        .pack_format = cfg.pack_format,
+        .num_layers = cfg.num_hidden_layers,
+        .full_attn_layers = slot_budget.full_attn_layers,
+        .gdn_layers = slot_budget.gdn_layers,
+        .uses_int8_activations = true, // 40-byte F32-scale Q8_1 activation blocks
+        .uses_fwht256 = false,
+        .uses_sigtab_bf16_gates = false,
+        .uses_q4_row_invariant = false,
+        .turbonax_groups = &RDNA_KERNEL_GROUPS,
+        .qwen4_model_graphs = &QWEN4_MODEL_GRAPHS,
+        .slot_budget = slot_budget,
+    };
+}
+
+/// Resolves layer kernel bindings directly from the layer's actual GGUF tensor formats,
+/// failing closed with `error.UnsupportedTensorFormat` if any tensor format is not supported.
+pub fn layerPlanForFormats(
+    cfg: config.Config,
+    layer_idx: u32,
+    is_prefill: bool,
+    fmts: LayerTensorFormats,
+) error{UnsupportedTensorFormat}!types.LayerGraphBinding {
+    const kind = types.layerKindFor(cfg, layer_idx);
+    const has_ple = cfg.isPleLayer(layer_idx);
+    const is_full = cfg.isFullAttnLayer(layer_idx);
+    const is_moe = cfg.isMoe();
+
+    const in_pair = resolveRoleKernel(if (is_full) .qsa_q else .gdn_in, fmts.in_proj) orelse
+        return error.UnsupportedTensorFormat;
+    const out_pair = resolveRoleKernel(if (is_full) .qsa_out else .gdn_out, fmts.out_proj) orelse
+        return error.UnsupportedTensorFormat;
+    // Validate shared-expert tensors on both dense and MoE layers (Qwen4 MoE always carries shared experts).
+    const shexp_gu_pair = resolveRoleKernel(.shexp_gu, fmts.shexp_gu) orelse
+        return error.UnsupportedTensorFormat;
+    _ = resolveRoleKernel(.shexp_dn, fmts.shexp_dn) orelse
+        return error.UnsupportedTensorFormat;
+    const mlp_pair = if (is_moe) blk: {
+        const gu = resolveRoleKernel(.moe_gu, fmts.moe_gu) orelse return error.UnsupportedTensorFormat;
+        _ = resolveRoleKernel(.moe_dn, fmts.moe_dn) orelse return error.UnsupportedTensorFormat;
+        break :blk gu;
+    } else shexp_gu_pair;
+
+    return .{
+        .layer_idx = layer_idx,
+        .kind = kind,
+        .has_ple = has_ple,
+        .qkv_graph = if (is_prefill) in_pair.prefill else in_pair.decode,
+        .attn_or_gdn_graph = if (is_full)
+            (if (is_prefill) "k_qsa_attn_pf" else "k_qsa_attn")
+        else
+            (if (is_prefill) "pf_gdn_scan" else "k_delta128_b8_fast"),
+        .o_proj_graph = if (is_prefill) out_pair.prefill else out_pair.decode,
+        .mlp_or_moe_graph = if (is_prefill) mlp_pair.prefill else mlp_pair.decode,
+        .epilogue_graph = if (is_full)
+            "k_qsa_combine"
+        else
+            "qs_fmt_quant_q8_1_f32",
+    };
+}
+
+/// Canonical Qwen4 Q4_K_M GGUF layer plan for static config-only inspection (before GGUF header load).
+/// Actual GPU execution MUST call `layerPlanForFormats` / `resolveRoleKernel` with the real
+/// per-tensor GGUF types from the checkpoint header and fail closed on any unsupported type.
+pub fn layerPlan(cfg: config.Config, layer_idx: u32, is_prefill: bool) types.LayerGraphBinding {
+    return layerPlanForFormats(cfg, layer_idx, is_prefill, .{
+        .in_proj = .q4_0,
+        .out_proj = .q4_0,
+        .moe_gu = if (layer_idx < 8) .iq4_xs else .q4_k,
+        .moe_dn = .q5_k,
+        .shexp_gu = .q4_0,
+        .shexp_dn = .q4_0,
+    }) catch unreachable;
+}
+
+test "routes/rdna/plan (#108): sparse budget <= 2048 accepted, > 2048 refused before open" {
+    var cfg: config.Config = .{
+        .pack_format = .rdna_gguf,
+        .hidden_size = 2048,
+        .num_hidden_layers = 4,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .vocab_size = 248_320,
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+        .full_attention_interval = 4,
+        .qsa = .{ .n_heads = 4, .head_dim = 128, .budget = MAX_QSA_SPARSE_BUDGET, .compress_ratio = 4 },
+    };
+    try std.testing.expect(isSupportedGeometry(cfg));
+    _ = try validateAndSummarize(cfg, 4096, 0);
+
+    cfg.qsa.budget = MAX_QSA_SPARSE_BUDGET + 1;
+    try std.testing.expect(!isSupportedGeometry(cfg));
+    try std.testing.expectError(error.InvalidLayerGeometry, validateAndSummarize(cfg, 4096, 0));
+}

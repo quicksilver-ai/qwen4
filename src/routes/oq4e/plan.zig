@@ -2,7 +2,7 @@
 //! `routes/oq4e` — Standard BF16 non-INT8 MLX affine (`q4_g64`/`q8_g64`/BF16) execution route
 //! for `quicksilver-ai/qwen4`, based on `mlx-serve` `qwen4_exp` (e.g. `Qwen4-35B-A3B-oQ4e-mtp`).
 //!
-//! Zero MLX, zero INT8 quantization, zero FWHT-256: binds 100% composable KGDAG graphs from
+//! Zero MLX, zero FWHT-256, INT8 only in the sparse attention of prompts above 2,051 tokens: binds 100% composable KGDAG graphs from
 //! `davidtai/turbonax` (`nax_bf16` dense/narrow/MoE + `Q4G64RowInvariantGemvCore` + exact
 //! `sigtab[65536]` BF16 gates/SwiGLU, `attn` BF16 NAX/Lane/QSA, `qwen4` shared/bf16) and
 //! `groups/qwen4_model` (`PleGatherCore`, `Dflash2DynConvCore`).
@@ -38,13 +38,13 @@ pub fn validateAndSummarize(
         return error.RoutePackMismatch;
     }
     if (cfg.affine.enabled) {
-        if (cfg.affine.bits != 4 and cfg.affine.bits != 8 and cfg.affine.bits != 2) {
+        if (cfg.affine.bits != 4 and cfg.affine.bits != 6 and cfg.affine.bits != 8 and cfg.affine.bits != 2) {
             return error.UnsupportedQuantBits;
         }
-        if (cfg.affine.group_size != 64) {
+        if (cfg.affine.group_size != 32 and cfg.affine.group_size != 64 and cfg.affine.group_size != 128) {
             return error.UnsupportedGroupSize;
         }
-        if (cfg.hidden_size == 0 or (cfg.hidden_size % 64) != 0) {
+        if (cfg.hidden_size == 0 or (cfg.hidden_size % cfg.affine.group_size) != 0) {
             return error.InvalidLayerGeometry;
         }
     } else {

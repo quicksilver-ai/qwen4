@@ -12,6 +12,8 @@
 //       * `PleDecodeBf16Store`       (`fmt=0`: raw BF16 table)
 //       * `PleDecodeHint4lG16Store`  (`fmt=1`: 72 B/row L4G16-B128F, `qs_hint4_lut_g16[256]`)
 //       * `PleDecodeHint4xlG16M8Store` (`fmt=2`: 76 B/row L4G16M8-B128F, `qs_hint4_lut_g16_m8[4096]`)
+//       * `PleDecodeQ4G32Store`      (`fmt=3`: 80 B/row interleaved MLX affine Q4-G32/G64:
+//                                     64 B packed u4 + 8 B bf16 scales[4] + 8 B bf16 biases[4])
 //
 // Resident table is wrapped as `uint64 [pages, 512]` (8 B/elem) so 11–32 GiB tables stay below
 // Quicksilver's `op_contract.index_limit` (`maxInt(u32)` elements = 32 GiB).
@@ -22,16 +24,6 @@
 #define QS_QWEN4_MODEL_PLE_GATHER_QKH_HPP
 
 namespace qs_hooks {
-
-#if defined(__METAL_VERSION__)
-static inline ushort q4_ple_u16(const device uchar* b, ulong o) {
-    return ushort(b[o]) | ushort(ushort(b[o + 1ul]) << 8);
-}
-
-static inline uint q4_ple_u32(const device uchar* b, ulong o) {
-    return uint(b[o]) | (uint(b[o + 1ul]) << 8) | (uint(b[o + 2ul]) << 16) | (uint(b[o + 3ul]) << 24);
-}
-#endif
 
 /// `Binding::in_t` loader for unpacked `[total_tokens, ngram_size]` tree or linear token windows.
 /// Reads `params_i64` layout:
@@ -48,28 +40,28 @@ struct PleHostToksHashLoader {
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE ulong resolve_row_id(
         QS_CONST_REF(Bindings) b,
-        ulong t_flat,
-        ulong h,
-        ulong hpn,
-        ulong ngram_sz,
+        uint t_flat,
+        uint h,
+        uint hpn,
+        uint ngram_sz,
         uint eos
     ) {
         const device long* params = reinterpret_cast<const device long*>(b.qs__op_params_i64);
         const device uint* toks = reinterpret_cast<const device uint*>(b.qs__op_toks);
 
-        const ulong tok_base = t_flat * ngram_sz;
+        const ulong tok_base = ulong(t_flat) * ulong(ngram_sz);
         ulong mixed = ulong(toks[tok_base]) * ulong(params[8]);
         bool cut = false;
-        const ulong order = 2ul + h / hpn;
-        for (ulong pos = 1ul; pos < order; ++pos) {
-            const uint ptok = toks[tok_base + pos];
+        const uint order = 2u + (((hpn & (hpn - 1u)) == 0u) ? (h >> metal::ctz(hpn)) : (h / hpn));
+        for (uint pos = 1u; pos < order; ++pos) {
+            const uint ptok = toks[tok_base + ulong(pos)];
             cut = cut || (ptok == eos);
-            mixed ^= ulong(cut ? eos : ptok) * ulong(params[8ul + pos]);
+            mixed ^= ulong(cut ? eos : ptok) * ulong(params[8u + pos]);
         }
-        const long vocab = params[16ul + h];
+        const long vocab = params[16u + h];
         long r = long(mixed) % vocab;
         if (r < 0l) r += vocab;
-        return ulong(r + params[48ul + h]);
+        return ulong(r + params[48u + h]);
     }
 #endif
 };
@@ -86,38 +78,46 @@ struct PleDeviceIdsHashLoader {
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE ulong resolve_row_id(
         QS_CONST_REF(Bindings) b,
-        ulong t_flat,
-        ulong h,
-        ulong hpn,
-        ulong ngram_sz,
+        uint t_flat,
+        uint h,
+        uint hpn,
+        uint ngram_sz,
         uint eos
     ) {
         const device long* params = reinterpret_cast<const device long*>(b.qs__op_params_i64);
         const device int* ids_2d = reinterpret_cast<const device int*>(b.qs__op_ids_2d);
         const device uint* prev_hist = reinterpret_cast<const device uint*>(b.qs__op_prev_hist);
 
-        const ulong w_len = ulong(params[80]);
-        const ulong b_idx = t_flat / w_len;
-        const ulong ti = t_flat % w_len;
-        const ulong ctx_len = ngram_sz - 1ul;
-        const ulong id_base = b_idx * w_len;
-        const ulong prev_base = b_idx * ctx_len;
+        const uint w_len = uint(params[80]);
+        uint b_idx;
+        uint ti;
+        if ((w_len & (w_len - 1u)) == 0u) {
+            const uint w_shift = metal::ctz(w_len);
+            b_idx = t_flat >> w_shift;
+            ti = t_flat & (w_len - 1u);
+        } else {
+            b_idx = t_flat / w_len;
+            ti = t_flat % w_len;
+        }
+        const uint ctx_len = ngram_sz - 1u;
+        const uint id_base = b_idx * w_len;
+        const ulong prev_base = ulong(b_idx) * ulong(ctx_len);
 
         const uint tok0 = uint(ids_2d[id_base + ti]);
         ulong mixed = ulong(tok0) * ulong(params[8]);
         bool cut = false;
-        const ulong order = 2ul + h / hpn;
-        for (ulong pos = 1ul; pos < order; ++pos) {
+        const uint order = 2u + (((hpn & (hpn - 1u)) == 0u) ? (h >> metal::ctz(hpn)) : (h / hpn));
+        for (uint pos = 1u; pos < order; ++pos) {
             const uint ptok = (ti >= pos)
                 ? uint(ids_2d[id_base + ti - pos])
-                : prev_hist[prev_base + ctx_len + ti - pos];
+                : prev_hist[prev_base + ulong(ctx_len + ti - pos)];
             cut = cut || (ptok == eos);
-            mixed ^= ulong(cut ? eos : ptok) * ulong(params[8ul + pos]);
+            mixed ^= ulong(cut ? eos : ptok) * ulong(params[8u + pos]);
         }
-        const long vocab = params[16ul + h];
+        const long vocab = params[16u + h];
         long r = long(mixed) % vocab;
         if (r < 0l) r += vocab;
-        return ulong(r + params[48ul + h]);
+        return ulong(r + params[48u + h]);
     }
 #endif
 };
@@ -133,6 +133,10 @@ struct PleDecodeBf16Store {
     }
 
 #if defined(__METAL_VERSION__)
+    static QS_DEVICE QS_FORCEINLINE ushort load_u16_unaligned(const device uchar* b, ulong o) {
+        return ushort(b[o]) | ushort(ushort(b[o + 1ul]) << 8);
+    }
+
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void decode_and_store(
         QS_CONST_REF(Bindings) b,
@@ -143,8 +147,13 @@ struct PleDecodeBf16Store {
     ) {
         const device uchar* tb = reinterpret_cast<const device uchar*>(b.qs__op_table);
         device bfloat* out = reinterpret_cast<device bfloat*>(b.qs__op_out);
+        if (dim == 128u && (row_off & 7ul) == 0ul) {
+            const vec<bfloat, 4> v = *reinterpret_cast<const device vec<bfloat, 4>*>(tb + row_off + ulong(lane * 8u));
+            *reinterpret_cast<device vec<bfloat, 4>*>(out + out_base + ulong(lane * 4u)) = v;
+            return;
+        }
         for (uint i = lane; i < dim; i += 32u) {
-            const ushort q16 = q4_ple_u16(tb, row_off + ulong(i) * 2ul);
+            const ushort q16 = load_u16_unaligned(tb, row_off + ulong(i) * 2ul);
             out[out_base + ulong(i)] = as_type<bfloat>(q16);
         }
     }
@@ -163,6 +172,10 @@ struct PleDecodeHint4lG16Store {
     }
 
 #if defined(__METAL_VERSION__)
+    static QS_DEVICE QS_FORCEINLINE uint load_u32_unaligned(const device uchar* b, ulong o) {
+        return uint(b[o]) | (uint(b[o + 1ul]) << 8) | (uint(b[o + 2ul]) << 16) | (uint(b[o + 3ul]) << 24);
+    }
+
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void decode_and_store(
         QS_CONST_REF(Bindings) b,
@@ -176,8 +189,14 @@ struct PleDecodeHint4lG16Store {
         uint sel_word = 0u;
         uint sc_bits = 0u;
         if (lane == 0u) {
-            sel_word = q4_ple_u32(tb, row_off + 64ul);
-            sc_bits = q4_ple_u32(tb, row_off + 68ul);
+            if ((row_off & 7ul) == 0ul) {
+                const uint2 meta = *reinterpret_cast<const device uint2*>(tb + row_off + 64ul);
+                sel_word = meta.x;
+                sc_bits = meta.y;
+            } else {
+                sel_word = load_u32_unaligned(tb, row_off + 64ul);
+                sc_bits = load_u32_unaligned(tb, row_off + 68ul);
+            }
         }
         sel_word = simd_broadcast(sel_word, ushort(0));
         sc_bits = simd_broadcast(sc_bits, ushort(0));
@@ -188,9 +207,7 @@ struct PleDecodeHint4lG16Store {
             const uint code = ((i & 1u) == 0u) ? (cb & 0xFu) : (cb >> 4);
             const uint lr = (sel_word >> (4u * g)) & 0xFu;
             const int8_t lv_i8 = qs_hint4_lut_g16[(lr << 4) + code];
-            const uint u = as_type<uint>(sc * float(lv_i8));
-            const ushort q16 = ushort((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
-            out[out_base + ulong(i)] = as_type<bfloat>(q16);
+            out[out_base + ulong(i)] = bfloat(sc * float(lv_i8));
         }
     }
 #endif
@@ -208,6 +225,10 @@ struct PleDecodeHint4xlG16M8Store {
     }
 
 #if defined(__METAL_VERSION__)
+    static QS_DEVICE QS_FORCEINLINE uint load_u32_unaligned(const device uchar* b, ulong o) {
+        return uint(b[o]) | (uint(b[o + 1ul]) << 8) | (uint(b[o + 2ul]) << 16) | (uint(b[o + 3ul]) << 24);
+    }
+
     template <typename Bindings>
     static QS_DEVICE QS_FORCEINLINE void decode_and_store(
         QS_CONST_REF(Bindings) b,
@@ -220,7 +241,9 @@ struct PleDecodeHint4xlG16M8Store {
         device bfloat* out = reinterpret_cast<device bfloat*>(b.qs__op_out);
         uint sc_bits = 0u;
         if (lane == 0u) {
-            sc_bits = q4_ple_u32(tb, row_off + 72ul);
+            sc_bits = ((row_off & 3ul) == 0ul)
+                ? *reinterpret_cast<const device uint*>(tb + row_off + 72ul)
+                : load_u32_unaligned(tb, row_off + 72ul);
         }
         sc_bits = simd_broadcast(sc_bits, ushort(0));
         const float sc = as_type<float>(sc_bits);
@@ -230,9 +253,93 @@ struct PleDecodeHint4xlG16M8Store {
             const uint code = ((i & 1u) == 0u) ? (cb & 0xFu) : (cb >> 4);
             const uint lr = uint(tb[row_off + 64ul + ulong(g)]);
             const int8_t lv_i8 = qs_hint4_lut_g16_m8[(lr << 4) + code];
-            const uint u = as_type<uint>(sc * float(lv_i8));
-            const ushort q16 = ushort((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
-            out[out_base + ulong(i)] = as_type<bfloat>(q16);
+            out[out_base + ulong(i)] = bfloat(sc * float(lv_i8));
+        }
+    }
+#endif
+};
+
+/// `Binding::store_t` MLX affine Q4-G32/G64 80 B/row interleaved decoder (`fmt=3`):
+///   `[0..64)` packed 4-bit nibbles (16 x u32, low nibble = even elem, high nibble = odd elem),
+///   `[64..72)` 4 x bf16 scales (`g = i >> 5`, `g in 0..3`),
+///   `[72..80)` 4 x bf16 biases (`g = i >> 5`, `g in 0..3`).
+/// Decodes `bfloat(float(code) * float(scale_bf16[g]) + float(bias_bf16[g]))` (0-ULP MLX affine, Rule F12 NaN-safe).
+struct PleDecodeQ4G32Store {
+    template <typename CtxT>
+    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(qs_u32 v, QS_CONST_REF(CtxT) ctx) {
+        qs_bf16 out;
+        out.bits = (qs_u16)v;
+        ctx.qs__op_out[ctx.col_idx] = out;
+        return out;
+    }
+
+#if defined(__METAL_VERSION__)
+    static QS_DEVICE QS_FORCEINLINE ushort load_u16_unaligned(const device uchar* b, ulong o) {
+        return ushort(b[o]) | ushort(ushort(b[o + 1ul]) << 8);
+    }
+
+    template <typename Bindings>
+    static QS_DEVICE QS_FORCEINLINE void decode_and_store(
+        QS_CONST_REF(Bindings) b,
+        ulong row_off,
+        ulong out_base,
+        uint dim,
+        uint lane
+    ) {
+        const device uchar* tb = reinterpret_cast<const device uchar*>(b.qs__op_table);
+        device bfloat* out = reinterpret_cast<device bfloat*>(b.qs__op_out);
+
+        // Vectorized served fast path (dim == 128, 8-byte-aligned row_off, e.g. 80 B/row):
+        //   - Lane 0 loads all 4 bf16 scales + 4 bf16 biases via 2 x uint2 (16 B) and broadcasts.
+        //   - Each lane reads 1 x ushort (4 contiguous nibbles, 64 B coalesced across 32 lanes,
+        //     zero duplicate byte reads), decodes 4 values in the same group `g = lane >> 3`
+        //     with hardware `bfloat(...)` (Rule F12 NaN-safe), and writes 1 x `vec<bfloat, 4>`.
+        if (dim == 128u && (row_off & 7ul) == 0ul) {
+            uint2 s_vec = uint2(0u);
+            uint2 b_vec = uint2(0u);
+            if (lane == 0u) {
+                const device uint2* sb_ptr = reinterpret_cast<const device uint2*>(tb + row_off + 64ul);
+                s_vec = sb_ptr[0];
+                b_vec = sb_ptr[1];
+            }
+            const uint s01 = simd_broadcast(s_vec.x, ushort(0));
+            const uint s23 = simd_broadcast(s_vec.y, ushort(0));
+            const uint b01 = simd_broadcast(b_vec.x, ushort(0));
+            const uint b23 = simd_broadcast(b_vec.y, ushort(0));
+
+            const uint g = lane >> 3;
+            const uint g_shift = (g & 1u) << 4;
+            const ushort s_bits = ushort(((g < 2u ? s01 : s23) >> g_shift) & 0xFFFFu);
+            const ushort b_bits = ushort(((g < 2u ? b01 : b23) >> g_shift) & 0xFFFFu);
+            const float sc = float(as_type<bfloat>(s_bits));
+            const float bi = float(as_type<bfloat>(b_bits));
+
+            const ushort packed = *reinterpret_cast<const device ushort*>(tb + row_off + ulong(lane * 2u));
+            const uint c0 = uint(packed & 0xFu);
+            const uint c1 = uint((packed >> 4) & 0xFu);
+            const uint c2 = uint((packed >> 8) & 0xFu);
+            const uint c3 = uint(packed >> 12);
+
+            const vec<bfloat, 4> out4(
+                bfloat(float(c0) * sc + bi),
+                bfloat(float(c1) * sc + bi),
+                bfloat(float(c2) * sc + bi),
+                bfloat(float(c3) * sc + bi)
+            );
+            *reinterpret_cast<device vec<bfloat, 4>*>(out + out_base + ulong(lane * 4u)) = out4;
+            return;
+        }
+
+        // General fallback for non-128 dim or non-8B-aligned custom row_bytes.
+        for (uint i = lane; i < dim; i += 32u) {
+            const uint g = i >> 5;
+            const ushort s_bits = load_u16_unaligned(tb, row_off + 64ul + ulong(g * 2u));
+            const ushort b_bits = load_u16_unaligned(tb, row_off + 72ul + ulong(g * 2u));
+            const float sc = float(as_type<bfloat>(s_bits));
+            const float bi = float(as_type<bfloat>(b_bits));
+            const uint cb = uint(tb[row_off + ulong(i >> 1)]);
+            const uint code = ((i & 1u) == 0u) ? (cb & 0xFu) : (cb >> 4);
+            out[out_base + ulong(i)] = bfloat(float(code) * sc + bi);
         }
     }
 #endif
@@ -257,17 +364,26 @@ struct PleGatherCore {
 
         const uint sg_local = QS_HW_WARP_ID();
         const uint lane = QS_HW_LANE_ID();
-        const ulong sg_global = ulong(qs_tgid3.x) * 4ul + ulong(sg_local);
+        const uint sg_global = qs_tgid3.x * 4u + sg_local;
 
         const device long* params = reinterpret_cast<const device long*>(b.qs__op_params_i64);
-        const ulong total_toks = ulong(params[0]);
-        const ulong nh = ulong(params[1]);
+        const uint total_toks = uint(params[0]);
+        const uint nh = uint(params[1]);
         if (sg_global >= total_toks * nh) return;
 
-        const ulong t_flat = sg_global / nh;
-        const ulong h = sg_global % nh;
-        const ulong hpn = ulong(params[2]);
-        const ulong ngram_sz = ulong(params[3]);
+        // 32-bit power-of-2 fast path (`nh = 16` served), with 32-bit fallback for non-pow2 `nh`.
+        uint t_flat;
+        uint h;
+        if ((nh & (nh - 1u)) == 0u) {
+            const uint nh_shift = metal::ctz(nh);
+            t_flat = sg_global >> nh_shift;
+            h = sg_global & (nh - 1u);
+        } else {
+            t_flat = sg_global / nh;
+            h = sg_global % nh;
+        }
+        const uint hpn = uint(params[2]);
+        const uint ngram_sz = uint(params[3]);
         const uint eos = uint(params[4]);
         const uint dim = uint(params[5]);
         const ulong row_bytes = ulong(params[6]);
@@ -284,7 +400,7 @@ struct PleGatherCore {
         const ulong row_id = (ulong(row_hi) << 32) | ulong(row_lo);
 
         const ulong row_off = row_id * row_bytes;
-        const ulong out_base = (t_flat * nh + h) * ulong(dim);
+        const ulong out_base = ulong(sg_global) * ulong(dim);
         RowDecoder::decode_and_store(b, row_off, out_base, dim, lane);
         (void)p;
 #else

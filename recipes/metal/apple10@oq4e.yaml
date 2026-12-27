@@ -1,7 +1,7 @@
 recipe:
   schema: 2
   extends: apple10
-  description: "Qwen4 oq4e BF16 route pin (refuses HINT8 packs)"
+  description: "Qwen4 oQ4e quant route pin (extends apple10; refuses HINT8/HINT4L packs)"
 
 target:
   vendor: apple

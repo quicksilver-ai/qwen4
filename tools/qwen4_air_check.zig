@@ -27,14 +27,17 @@ const ShaderSpec = struct {
 /// Canonical 17 `qwen4_model` KGDAG shaders. Adding a new graph to `groups/qwen4_model/src/graphs.zig`
 /// without updating this table fails closed because the directory scan verifies exact coverage.
 const EXPECTED_SHADERS = [_]ShaderSpec{
-    // PLE n-gram table gather & gate activation (7 graphs)
+    // PLE n-gram table gather, gate activation & tree dilated conv add (10 graphs)
     .{ .graph_id = "qwen4_ple_gather_host_bf16" },
     .{ .graph_id = "qwen4_ple_gather_host_hint4l" },
     .{ .graph_id = "qwen4_ple_gather_host_hint4xl" },
+    .{ .graph_id = "qwen4_ple_gather_host_q4_g32" },
     .{ .graph_id = "qwen4_ple_gather_dev_bf16" },
     .{ .graph_id = "qwen4_ple_gather_dev_hint4l" },
     .{ .graph_id = "qwen4_ple_gather_dev_hint4xl" },
+    .{ .graph_id = "qwen4_ple_gather_dev_q4_g32" },
     .{ .graph_id = "qwen4_ple_gate_sig_bf16" },
+    .{ .graph_id = "qwen4_ple_tree_conv_add_bf16" },
     // DFlash2 grouped dynamic conv & fused RMSNorm (3 graphs)
     .{ .graph_id = "qwen4_dflash2_dyn_conv_stage0" },
     .{ .graph_id = "qwen4_dflash2_dyn_conv_stage1" },
@@ -46,9 +49,54 @@ const EXPECTED_SHADERS = [_]ShaderSpec{
     // Deterministic single-TG MoE routing CSR sort (2 graphs)
     .{ .graph_id = "qwen4_moe_route_sort_bf16" },
     .{ .graph_id = "qwen4_moe_route_sort_f32" },
-    // GDN pre-recurrence preparation (2 graphs)
+    .{ .graph_id = "qwen4_moe_router_topk_mlx_bf16" },
+    // GDN pre-recurrence preparation & 13..63 linear-decay stock recurrence (5 graphs)
     .{ .graph_id = "qwen4_gdn_conv_qk_norm_bf16" },
     .{ .graph_id = "qwen4_gdn_decay_beta_bf16" },
+    .{ .graph_id = "qwen4_gdn_decay_beta_linear_bf16" },
+    .{ .graph_id = "qwen4_gdn_stock_bf16" },
+    .{ .graph_id = "qwen4_gdn_stock_f32" },
+    // Single-pass vectorized joined Q/K/V/IdxQK split (1 graph)
+    .{ .graph_id = "qwen4_qkvi_split_bf16" },
+    // Load-time HINT4L G16-U64 -> INT8 unpack (1 graph)
+    .{ .graph_id = "qwen4_hint4l_unpack_g16_u64" },
+    // Load-time all-arena 16 KiB GPU page-table prefault & write-touch (2 graphs)
+    .{ .graph_id = "qwen4_gpu_prefault_pages_u32" },
+    .{ .graph_id = "qwen4_gpu_write_touch_pages_u32" },
+    // Load-time BF16 -> MLX affine Q4-G64 quantizer (1 graph)
+    .{ .graph_id = "qwen4_quant_bf16_to_q4_g64" },
+    // M=1 affine Q4-G64 MoE decode Stage 1 SwiGLU + Stage 2 sum+shared (2 graphs)
+    .{ .graph_id = "qwen4_q4_g64_moe_decode_s1_swiglu" },
+    .{ .graph_id = "qwen4_q4_g64_moe_decode_s2_sum_shared" },
+    // Two-stage deterministic F32 argmax + non-finite detector (2 graphs)
+    .{ .graph_id = "qwen4_argmax_finite_f32_stage1" },
+    .{ .graph_id = "qwen4_argmax_finite_f32_stage2" },
+    // Two-stage deterministic F32 Top-K (K <= 64) + minimal-SMEM K=1 + non-finite detector (4 graphs)
+    .{ .graph_id = "qwen4_topk_finite_f32_stage1" },
+    .{ .graph_id = "qwen4_topk_finite_f32_stage1_k1" },
+    .{ .graph_id = "qwen4_topk_finite_f32_stage2" },
+    .{ .graph_id = "qwen4_topk_finite_f32_stage2_k1" },
+    // M=1 HINT8 MoE decode Stage 1 + Stage 2 sum+shared (2 graphs)
+    .{ .graph_id = "qwen4_hint8_moe_decode_s1" },
+    .{ .graph_id = "qwen4_hint8_moe_decode_s2_wsum_shared" },
+    // Speculative-tree commit gather KGDAGs (3 graphs)
+    .{ .graph_id = "qwen4_row_gather_bf16" },
+    .{ .graph_id = "qwen4_row_gather_f32" },
+    .{ .graph_id = "qwen4_kv_path_gather_append_bf16" },
+    // Fused QSA pooled-key prep KGDAG (1 graph)
+    .{ .graph_id = "qwen4_qsa_pool_k_prep_bf16" },
+    // Load-time MLX-exact FP32 RoPE inverse frequencies (1 graph)
+    .{ .graph_id = "qwen4_rope_inv_freq_f32" },
+    // Tree-aware dense GQA SDPA D=256 (1 graph)
+    .{ .graph_id = "qwen4_dense_sdpa_tree_d256_bf16" },
+    // Load-time affine Q6-G64 -> Q2-G64 LM-head quantizer (1 graph)
+    .{ .graph_id = "qwen4_q6_g64_to_q2_g64" },
+    // Q2 Pass-2 Top-32 exact affine Q6-G64 rescore + greedy argmax (1 graph)
+    .{ .graph_id = "qwen4_q2_top32_rerank_q6_g64" },
+    // Fused oQ4e MTP Q/K prep + decoupled-position MRoPE + KV append (1 graph)
+    .{ .graph_id = "qwen4_mtp_oq4e_prep_qk_bf16" },
+    // Vectorized BF16 -> FP16 cast for oQ4e Q2 LM-head Pass 1 (1 graph)
+    .{ .graph_id = "qwen4_cast_bf16_to_f16" },
 };
 
 const MetalToolchain = struct {
@@ -109,10 +157,18 @@ pub fn auditAirIr(
         summary.lines += 1;
 
         if (parseDefinedFnName(line)) |fn_name| {
-            in_fn = true;
             if (std.mem.eql(u8, fn_name, expected_fn_name)) {
+                in_fn = true;
                 summary.found_kernel_entry = true;
+            } else if (std.mem.startsWith(u8, fn_name, "_GLOBAL__sub_I_") and
+                std.mem.indexOf(u8, line, "section \"air.static_init\"") != null)
+            {
+                // Metal 4.0 emits a compiler-generated `_GLOBAL__sub_I_*` static-init stub
+                // in `section "air.static_init"` whenever `[[function_constant]]` globals
+                // exist in the TU; it runs once at library specialization, not per thread.
+                in_fn = false;
             } else {
+                in_fn = true;
                 summary.outlined_count += 1;
                 if (verbose_errors) {
                     std.debug.print(
