@@ -1706,6 +1706,15 @@ pub const MetalExecutor = struct {
         pregathered: forward_dataflow.PreGatheredPle,
     };
 
+    /// Caller-supplied lookahead metadata for chunked `.prefill` execution.
+    /// Carries the plain (unsplit) next chunk so `MetalExecutor` remains the single owner of
+    /// `planPrefillSplit` (1A/1B split + skipping 1-token final-chunk async prefetch).
+    pub const ChunkPleLookahead = struct {
+        next_tokens: []const u32 = &.{},
+        rem_after_chunk: usize = 0,
+        next_emit_logits: bool = false,
+    };
+
     pub const OpenPlan = struct {
         allocator: Allocator,
         idx: ckpt.CheckpointIndex,
@@ -3210,6 +3219,25 @@ pub const MetalExecutor = struct {
         };
     }
 
+    /// Single owner for translating a caller-supplied plain next-chunk lookahead into the exact
+    /// token slice that the next prefill call will consume at `pos == 0`:
+    /// - Interior next chunk (`next_emit_logits == false`): `next_tokens[0..@min(len, exec_chunk)]`.
+    /// - Multi-token final next chunk (`next_emit_logits == true, len > 1`): Phase 1A's first
+    ///   sub-chunk `next_tokens[0..@min(len - 1, exec_chunk)]`.
+    /// - 1-token final next chunk (`next_emit_logits == true, len == 1`): `prefix_len == 0` -> `&.{}`
+    ///   (skips async prefetch since Phase 1B runs `m = 1` with `prefix_len == 0` and would never
+    ///   consume a cross-chunk prefix prefetch).
+    pub fn planLookaheadPrefetchSlice(
+        lookahead: ?ChunkPleLookahead,
+        exec_chunk: usize,
+    ) []const u32 {
+        const la = lookahead orelse return &.{};
+        if (la.next_tokens.len == 0) return &.{};
+        const next_split = planPrefillSplit(.prefill, la.next_emit_logits, la.next_tokens.len);
+        const take = @min(next_split.prefix_len, @max(exec_chunk, 1));
+        return la.next_tokens[0..take];
+    }
+
     fn willLogStepTiming(self: *const MetalExecutor, m: usize) bool {
         return self.step_log_count < 16 or m >= 512;
     }
@@ -3574,7 +3602,7 @@ pub const MetalExecutor = struct {
     }
 
     /// Drains and discards any in-flight `.cached` PLE lookahead gather started by a prior
-    /// `runPrefillChunkWithLookahead` call so `ple_prefetch_buf` and caller prompt slices are
+    /// `runForwardStepWithLookahead` call so `ple_prefetch_buf` and caller prompt slices are
     /// always quiescent before returning, cancelling, resetting, or destroying `MetalExecutor`.
     pub fn discardPendingChunkPlePrefetch(self: *MetalExecutor) void {
         if (self.ple_disk) |pd| pd.waitGatherAsync() catch {};
@@ -3627,236 +3655,23 @@ pub const MetalExecutor = struct {
                 .tap_row_offset = ds.pending_append_rows,
             };
         }
+        // When prior deferred rows exist and the new chunk alone does not cover `keep_budget`,
+        // overwriting `prefill_taps[0..]` with `defer_append = true` would drop live rows still
+        // inside the sliding window. Flush pending rows into the KV ring first (`defer_append = false`).
+        if (ds.pending_append_rows > 0 and chunk_len < keep_budget) {
+            return .{
+                .allow_tap = true,
+                .defer_append = false,
+                .max_rows_override = keep_budget,
+                .tap_row_offset = 0,
+            };
+        }
         return .{
             .allow_tap = true,
             .defer_append = true,
             .max_rows_override = keep_budget,
             .tap_row_offset = 0,
         };
-    }
-
-    /// Executes one prefill chunk (`tokens`) with optional lookahead slice (`next_chunk_tokens`)
-    /// so `.cached` PLE async disk prefetch overlaps chunk `i + 1` with chunk `i`'s GPU execution
-    /// even when the caller (`engine_entry.zig`) chunks prompts to check cancellation between chunks,
-    /// and defers DFlash2 context taps across chunks within `sliding_window` (0 sync drains!).
-    ///
-    /// Caller MUST call `discardPendingChunkPlePrefetch()` before freeing the backing prompt buffer
-    /// (e.g. via `defer` around the prefill loop).
-    pub fn runPrefillChunkWithLookahead(
-        self: *MetalExecutor,
-        slot: u32,
-        tokens: []const u32,
-        next_chunk_tokens: []const u32,
-        rem_after_chunk: usize,
-        emit_logits: bool,
-        ple_ngram: ?*const ple_hash.NgramHash,
-        telemetry: *telemetry_mod.CallTelemetry,
-    ) ExecutorError!gpu_step.StepReceipt {
-        if (slot >= self.slot_states.len) return error.InvalidSlot;
-        if (tokens.len == 0) return error.InvalidTokenSpan;
-        if (@as(u64, self.slot_states[slot].kv_pos) + @as(u64, tokens.len) > @as(u64, self.context_window)) {
-            return error.ContextOverflow;
-        }
-        self.slot_states[slot].dirty = true;
-        errdefer self.discardPendingChunkPlePrefetch();
-
-        const exec_chunk: usize = @max(@as(usize, self.prefill_chunk), 1);
-        const split = planPrefillSplit(.prefill, emit_logits, tokens.len);
-
-        var cur_prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32 = @splat(if (ple_ngram) |nh| nh.eos else 0);
-        const ple_ctx_len: usize = if (ple_ngram) |nh| @intCast(nh.ngram_size -| 1) else 0;
-        if (ple_ngram != null and self.slot_states[slot].ple_prev_valid) {
-            for (0..ple_ctx_len) |k| cur_prev_ctx[k] = self.slot_states[slot].ple_prev_toks[k];
-        }
-
-        if (split.tail_decode_one) {
-            const prefix = tokens[0..split.prefix_len];
-            var pending_pf: ?forward_dataflow.PreGatheredPle = null;
-            var pos: usize = 0;
-            while (pos < prefix.len) {
-                const end = @min(pos + exec_chunk, prefix.len);
-                const cur_chunk = prefix[pos..end];
-                const rem_sub: usize = (prefix.len - end) + 1 + rem_after_chunk;
-                const tap_policy = self.deferredChunkDFlash2Policy(slot, cur_chunk.len, rem_sub);
-
-                var pregathered: ?forward_dataflow.PreGatheredPle = null;
-                if (pos == 0 and self.pending_chunk_ple_prefetch != null) {
-                    pregathered = try self.takeMatchingChunkPlePrefetch(slot, self.slot_states[slot].kv_pos, cur_chunk, cur_prev_ctx, ple_ctx_len);
-                } else if (pending_pf) |pf| {
-                    try self.ple_disk.?.waitGatherAsync();
-                    pregathered = pf;
-                    pending_pf = null;
-                }
-
-                var next_prev_ctx = cur_prev_ctx;
-                if (ple_ctx_len > 0) ple_hash.advancePrevCtx(cur_prev_ctx[0..ple_ctx_len], cur_chunk, next_prev_ctx[0..ple_ctx_len]);
-                const next_slice: []const u32 = if (end < prefix.len)
-                    prefix[end..@min(end + exec_chunk, prefix.len)]
-                else
-                    tokens[tokens.len - 1 .. tokens.len];
-                const next_pf = self.buildNextChunkPlePrefetch(ple_ngram, next_prev_ctx, next_slice);
-                if (next_pf) |np| {
-                    pending_pf = .{
-                        .bf16 = np.out_bf16,
-                        .prev_ctx = np.prev_ctx,
-                        .tokens = np.next_tokens,
-                    };
-                }
-
-                const kv0 = self.slot_states[slot].kv_pos;
-                const rt0 = self.last_runtime_compile_count;
-                const chunk_rcpt = try self.executeForwardAndUpdateDFlash2WithPrefetch(
-                    slot,
-                    cur_chunk,
-                    .prefill,
-                    false,
-                    pregathered,
-                    next_pf,
-                    ple_ngram,
-                    telemetry,
-                    tap_policy,
-                );
-                if (pregathered != null) self.ple_prefetch_hits += 1;
-                self.logStepTiming("prefill_1a", end - pos, kv0, false, chunk_rcpt, rt0);
-                cur_prev_ctx = next_prev_ctx;
-                pos = end;
-            }
-            var tail_pregathered: ?forward_dataflow.PreGatheredPle = null;
-            if (pending_pf) |pf| {
-                try self.ple_disk.?.waitGatherAsync();
-                tail_pregathered = pf;
-                pending_pf = null;
-            }
-            const tail_policy = self.deferredChunkDFlash2Policy(slot, 1, rem_after_chunk);
-            const kv1 = self.slot_states[slot].kv_pos;
-            const rt1 = self.last_runtime_compile_count;
-            const rcpt = try self.executeForwardAndUpdateDFlash2WithPrefetch(
-                slot,
-                tokens[tokens.len - 1 .. tokens.len],
-                .decode_batch,
-                true,
-                tail_pregathered,
-                null,
-                ple_ngram,
-                telemetry,
-                tail_policy,
-            );
-            if (tail_pregathered != null) self.ple_prefetch_hits += 1;
-            self.last_receipt = rcpt;
-            self.logStepTiming("prefill_1b", 1, kv1, true, rcpt, rt1);
-            return rcpt;
-        }
-
-        if (tokens.len > exec_chunk) {
-            var pending_pf: ?forward_dataflow.PreGatheredPle = null;
-            var pos: usize = 0;
-            var last_rcpt: gpu_step.StepReceipt = undefined;
-            while (pos < tokens.len) {
-                const end = @min(pos + exec_chunk, tokens.len);
-                const cur_chunk = tokens[pos..end];
-                const is_last_sub = (end == tokens.len);
-                const chunk_emit = emit_logits and is_last_sub;
-                const rem_sub: usize = (tokens.len - end) + rem_after_chunk;
-                const tap_policy = self.deferredChunkDFlash2Policy(slot, cur_chunk.len, rem_sub);
-
-                var pregathered: ?forward_dataflow.PreGatheredPle = null;
-                if (pos == 0 and self.pending_chunk_ple_prefetch != null) {
-                    pregathered = try self.takeMatchingChunkPlePrefetch(slot, self.slot_states[slot].kv_pos, cur_chunk, cur_prev_ctx, ple_ctx_len);
-                } else if (pending_pf) |pf| {
-                    try self.ple_disk.?.waitGatherAsync();
-                    pregathered = pf;
-                    pending_pf = null;
-                }
-
-                var next_prev_ctx = cur_prev_ctx;
-                if (ple_ctx_len > 0) ple_hash.advancePrevCtx(cur_prev_ctx[0..ple_ctx_len], cur_chunk, next_prev_ctx[0..ple_ctx_len]);
-                const next_slice: []const u32 = if (!is_last_sub)
-                    tokens[end..@min(end + exec_chunk, tokens.len)]
-                else
-                    next_chunk_tokens;
-                const next_pf = if (next_slice.len > 0)
-                    self.buildNextChunkPlePrefetch(ple_ngram, next_prev_ctx, next_slice)
-                else
-                    null;
-                const kv_after: u32 = self.slot_states[slot].kv_pos + @as(u32, @intCast(cur_chunk.len));
-                if (next_pf) |np| {
-                    const pre: forward_dataflow.PreGatheredPle = .{
-                        .bf16 = np.out_bf16,
-                        .prev_ctx = np.prev_ctx,
-                        .tokens = np.next_tokens,
-                    };
-                    if (!is_last_sub) {
-                        pending_pf = pre;
-                    } else {
-                        self.pending_chunk_ple_prefetch = .{
-                            .slot = slot,
-                            .expected_kv_pos = kv_after,
-                            .pregathered = pre,
-                        };
-                    }
-                }
-
-                const kv0 = self.slot_states[slot].kv_pos;
-                const rt0 = self.last_runtime_compile_count;
-                last_rcpt = try self.executeForwardAndUpdateDFlash2WithPrefetch(
-                    slot,
-                    cur_chunk,
-                    .prefill,
-                    chunk_emit,
-                    pregathered,
-                    next_pf,
-                    ple_ngram,
-                    telemetry,
-                    tap_policy,
-                );
-                if (pregathered != null) self.ple_prefetch_hits += 1;
-                self.logStepTiming("prefill", end - pos, kv0, chunk_emit, last_rcpt, rt0);
-                cur_prev_ctx = next_prev_ctx;
-                pos = end;
-            }
-            self.last_receipt = last_rcpt;
-            return last_rcpt;
-        }
-
-        // Single chunk (`tokens.len <= exec_chunk`, non-split): consume prior lookahead prefetch
-        // and launch async prefetch for `next_chunk_tokens` overlapped with this chunk's GPU execution!
-        const pregathered = try self.takeMatchingChunkPlePrefetch(slot, self.slot_states[slot].kv_pos, tokens, cur_prev_ctx, ple_ctx_len);
-        var next_prev_ctx = cur_prev_ctx;
-        if (ple_ctx_len > 0) ple_hash.advancePrevCtx(cur_prev_ctx[0..ple_ctx_len], tokens, next_prev_ctx[0..ple_ctx_len]);
-        const next_pf = if (!emit_logits and next_chunk_tokens.len > 0)
-            self.buildNextChunkPlePrefetch(ple_ngram, next_prev_ctx, next_chunk_tokens)
-        else
-            null;
-        const kv0 = self.slot_states[slot].kv_pos;
-        const kv_after: u32 = kv0 + @as(u32, @intCast(tokens.len));
-        if (next_pf) |np| {
-            self.pending_chunk_ple_prefetch = .{
-                .slot = slot,
-                .expected_kv_pos = kv_after,
-                .pregathered = .{
-                    .bf16 = np.out_bf16,
-                    .prev_ctx = np.prev_ctx,
-                    .tokens = np.next_tokens,
-                },
-            };
-        }
-        const tap_policy = self.deferredChunkDFlash2Policy(slot, tokens.len, rem_after_chunk);
-        const rt0 = self.last_runtime_compile_count;
-        const rcpt = try self.executeForwardAndUpdateDFlash2WithPrefetch(
-            slot,
-            tokens,
-            .prefill,
-            emit_logits,
-            pregathered,
-            next_pf,
-            ple_ngram,
-            telemetry,
-            tap_policy,
-        );
-        if (pregathered != null) self.ple_prefetch_hits += 1;
-        self.last_receipt = rcpt;
-        self.logStepTiming("prefill", tokens.len, kv0, emit_logits, rcpt, rt0);
-        return rcpt;
     }
 
     pub fn runForwardStep(
@@ -3868,7 +3683,29 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!gpu_step.StepReceipt {
-        self.discardPendingChunkPlePrefetch();
+        return self.runForwardStepWithLookahead(slot, tokens, regime, emit_logits, null, ple_ngram, telemetry);
+    }
+
+    /// Single-owner forward-step executor for `.prefill`, `.decode_batch`, and `.tree_verify`.
+    /// For `.prefill`, optional `lookahead` carries the caller's plain (unsplit) next chunk plus
+    /// `rem_after_chunk` so `.cached` PLE async disk prefetch overlaps chunk `i + 1` with chunk `i`
+    /// and DFlash2 context taps defer across chunks within `sliding_window` (zero sync drains).
+    ///
+    /// When `lookahead != null`, caller MUST call `discardPendingChunkPlePrefetch()` before freeing
+    /// the backing prompt buffer (e.g. via `defer` around the prefill loop).
+    pub fn runForwardStepWithLookahead(
+        self: *MetalExecutor,
+        slot: u32,
+        tokens: []const u32,
+        regime: forward_plan.ExecRegime,
+        emit_logits: bool,
+        lookahead: ?ChunkPleLookahead,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        telemetry: *telemetry_mod.CallTelemetry,
+    ) ExecutorError!gpu_step.StepReceipt {
+        if (regime != .prefill or lookahead == null) {
+            self.discardPendingChunkPlePrefetch();
+        }
         if (slot >= self.slot_states.len) return error.InvalidSlot;
         if (tokens.len == 0) return error.InvalidTokenSpan;
         if (regime != .prefill and tokens.len > MAX_STEP_TOKENS) return error.BatchTooLarge;
@@ -3877,88 +3714,124 @@ pub const MetalExecutor = struct {
         }
         if (regime == .tree_verify) try self.checkVerifyAt(self.slot_states[slot].kv_pos, @intCast(tokens.len));
         self.slot_states[slot].dirty = true;
-        errdefer if (self.ple_disk) |pd| {
-            pd.waitGatherAsync() catch {};
-        };
+        errdefer self.discardPendingChunkPlePrefetch();
+
+        if (regime != .prefill) {
+            const kv0 = self.slot_states[slot].kv_pos;
+            const rt0 = self.last_runtime_compile_count;
+            const rcpt = try self.executeForwardAndUpdateDFlash2(
+                slot,
+                tokens,
+                regime,
+                emit_logits,
+                ple_ngram,
+                telemetry,
+                .{},
+            );
+            self.last_receipt = rcpt;
+            self.logStepTiming(@tagName(regime), tokens.len, kv0, emit_logits, rcpt, rt0);
+            return rcpt;
+        }
 
         const exec_chunk: usize = @max(@as(usize, self.prefill_chunk), 1);
-        const df2_win = self.dflash2SlidingWindow();
-        const split = planPrefillSplit(regime, emit_logits, tokens.len);
-        if (split.tail_decode_one) {
-            // Phase 1A: prefill prefix tokens[0 .. tokens.len - 1] in chunks of exec_chunk.
-            // In `.cached` PLE mode, overlap chunk `i + 1` (and Phase 1B's tail token) disk reads
-            // with chunk `i`'s GPU execution using the pageable `ple_prefetch_buf` staging buffer.
-            const prefix = tokens[0..split.prefix_len];
-            var cur_prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32 = @splat(if (ple_ngram) |nh| nh.eos else 0);
-            const ple_ctx_len: usize = if (ple_ngram) |nh| @intCast(nh.ngram_size -| 1) else 0;
-            if (ple_ngram != null and self.slot_states[slot].ple_prev_valid) {
-                for (0..ple_ctx_len) |k| cur_prev_ctx[k] = self.slot_states[slot].ple_prev_toks[k];
+        const split = planPrefillSplit(.prefill, emit_logits, tokens.len);
+        const rem_after_call: usize = if (lookahead) |la| la.rem_after_chunk else 0;
+        const next_chunk_prefetch: []const u32 = if (!emit_logits)
+            planLookaheadPrefetchSlice(lookahead, exec_chunk)
+        else
+            &.{};
+
+        var cur_prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32 = @splat(if (ple_ngram) |nh| nh.eos else 0);
+        const ple_ctx_len: usize = if (ple_ngram) |nh| @intCast(nh.ngram_size -| 1) else 0;
+        if (ple_ngram != null and self.slot_states[slot].ple_prev_valid) {
+            for (0..ple_ctx_len) |k| cur_prev_ctx[k] = self.slot_states[slot].ple_prev_toks[k];
+        }
+
+        const prefix = tokens[0..split.prefix_len];
+        const phase_label: []const u8 = if (split.tail_decode_one) "prefill_1a" else "prefill";
+        var pending_pf: ?forward_dataflow.PreGatheredPle = null;
+        var last_rcpt: gpu_step.StepReceipt = undefined;
+        var pos: usize = 0;
+        while (pos < prefix.len) {
+            const end = @min(pos + exec_chunk, prefix.len);
+            const cur_chunk = prefix[pos..end];
+            const is_last_sub = (end == prefix.len);
+            const chunk_emit = emit_logits and !split.tail_decode_one and is_last_sub;
+            const tail_extra: usize = if (split.tail_decode_one) 1 else 0;
+            const rem_sub: usize = (prefix.len - end) + tail_extra + rem_after_call;
+            const tap_policy = self.deferredChunkDFlash2Policy(slot, cur_chunk.len, rem_sub);
+
+            var pregathered: ?forward_dataflow.PreGatheredPle = null;
+            if (pos == 0 and self.pending_chunk_ple_prefetch != null) {
+                pregathered = try self.takeMatchingChunkPlePrefetch(slot, self.slot_states[slot].kv_pos, cur_chunk, cur_prev_ctx, ple_ctx_len);
+            } else if (pending_pf) |pf| {
+                try self.ple_disk.?.waitGatherAsync();
+                pregathered = pf;
+                pending_pf = null;
             }
-            var pending_pf: ?forward_dataflow.PreGatheredPle = null;
-            var pos: usize = 0;
-            while (pos < prefix.len) {
-                const end = @min(pos + exec_chunk, prefix.len);
-                const cur_chunk = prefix[pos..end];
-                const rem_after_chunk: usize = (prefix.len - end) + 1;
-                const tap_policy = self.deferredChunkDFlash2Policy(slot, cur_chunk.len, rem_after_chunk);
 
-                var pregathered: ?forward_dataflow.PreGatheredPle = null;
-                if (pending_pf) |pf| {
-                    try self.ple_disk.?.waitGatherAsync();
-                    pregathered = pf;
-                    pending_pf = null;
-                }
-
-                var next_prev_ctx = cur_prev_ctx;
-                if (ple_ctx_len > 0) ple_hash.advancePrevCtx(cur_prev_ctx[0..ple_ctx_len], cur_chunk, next_prev_ctx[0..ple_ctx_len]);
-                const next_slice: []const u32 = if (end < prefix.len)
-                    prefix[end..@min(end + exec_chunk, prefix.len)]
-                else
-                    tokens[tokens.len - 1 .. tokens.len];
-                const next_pf = self.buildNextChunkPlePrefetch(ple_ngram, next_prev_ctx, next_slice);
-                if (next_pf) |np| {
-                    pending_pf = .{
-                        .bf16 = np.out_bf16,
-                        .prev_ctx = np.prev_ctx,
-                        .tokens = np.next_tokens,
+            var next_prev_ctx = cur_prev_ctx;
+            if (ple_ctx_len > 0) ple_hash.advancePrevCtx(cur_prev_ctx[0..ple_ctx_len], cur_chunk, next_prev_ctx[0..ple_ctx_len]);
+            const next_slice: []const u32 = if (!is_last_sub)
+                prefix[end..@min(end + exec_chunk, prefix.len)]
+            else if (split.tail_decode_one)
+                tokens[tokens.len - 1 .. tokens.len]
+            else
+                next_chunk_prefetch;
+            const next_pf = if (next_slice.len > 0)
+                self.buildNextChunkPlePrefetch(ple_ngram, next_prev_ctx, next_slice)
+            else
+                null;
+            const kv0 = self.slot_states[slot].kv_pos;
+            const kv_after: u32 = kv0 + @as(u32, @intCast(cur_chunk.len));
+            if (next_pf) |np| {
+                const pre: forward_dataflow.PreGatheredPle = .{
+                    .bf16 = np.out_bf16,
+                    .prev_ctx = np.prev_ctx,
+                    .tokens = np.next_tokens,
+                };
+                if (!is_last_sub or split.tail_decode_one) {
+                    pending_pf = pre;
+                } else {
+                    self.pending_chunk_ple_prefetch = .{
+                        .slot = slot,
+                        .expected_kv_pos = kv_after,
+                        .pregathered = pre,
                     };
                 }
-
-                const kv0 = self.slot_states[slot].kv_pos;
-                const rt0 = self.last_runtime_compile_count;
-                const chunk_rcpt = try self.executeForwardAndUpdateDFlash2WithPrefetch(
-                    slot,
-                    cur_chunk,
-                    .prefill,
-                    false,
-                    pregathered,
-                    next_pf,
-                    ple_ngram,
-                    telemetry,
-                    tap_policy,
-                );
-                if (pregathered != null) self.ple_prefetch_hits += 1;
-                self.logStepTiming("prefill_1a", end - pos, kv0, false, chunk_rcpt, rt0);
-                cur_prev_ctx = next_prev_ctx;
-                pos = end;
             }
+
+            const rt0 = self.last_runtime_compile_count;
+            last_rcpt = try self.executeForwardAndUpdateDFlash2WithPrefetch(
+                slot,
+                cur_chunk,
+                .prefill,
+                chunk_emit,
+                pregathered,
+                next_pf,
+                ple_ngram,
+                telemetry,
+                tap_policy,
+            );
+            if (pregathered != null) self.ple_prefetch_hits += 1;
+            self.logStepTiming(phase_label, cur_chunk.len, kv0, chunk_emit, last_rcpt, rt0);
+            cur_prev_ctx = next_prev_ctx;
+            pos = end;
+        }
+
+        if (split.tail_decode_one) {
             // Phase 1B: forward final prompt token alone (`m = 1`, `.decode_batch`, `emit_logits = true`).
+            // If `prefix.len == 0` (1-token final chunk), drain any stale cross-chunk prefetch.
+            if (prefix.len == 0) {
+                self.discardPendingChunkPlePrefetch();
+            }
             var tail_pregathered: ?forward_dataflow.PreGatheredPle = null;
             if (pending_pf) |pf| {
                 try self.ple_disk.?.waitGatherAsync();
                 tail_pregathered = pf;
                 pending_pf = null;
             }
-            const ds_pending: u32 = if (slot < self.dflash2_slots.len) self.dflash2_slots[slot].pending_append_rows else 0;
-            const tail_policy: DFlash2TapPolicy = if (df2_win > 0 and ds_pending < df2_win)
-                .{
-                    .allow_tap = true,
-                    .defer_append = true,
-                    .max_rows_override = 1,
-                    .tap_row_offset = ds_pending,
-                }
-            else
-                .{};
+            const tail_policy = self.deferredChunkDFlash2Policy(slot, 1, rem_after_call);
             const kv1 = self.slot_states[slot].kv_pos;
             const rt1 = self.last_runtime_compile_count;
             const rcpt = try self.executeForwardAndUpdateDFlash2WithPrefetch(
@@ -3978,82 +3851,8 @@ pub const MetalExecutor = struct {
             return rcpt;
         }
 
-        if (regime == .prefill and tokens.len > exec_chunk) {
-            var cur_prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32 = @splat(if (ple_ngram) |nh| nh.eos else 0);
-            const ple_ctx_len: usize = if (ple_ngram) |nh| @intCast(nh.ngram_size -| 1) else 0;
-            if (ple_ngram != null and self.slot_states[slot].ple_prev_valid) {
-                for (0..ple_ctx_len) |k| cur_prev_ctx[k] = self.slot_states[slot].ple_prev_toks[k];
-            }
-            var pending_pf: ?forward_dataflow.PreGatheredPle = null;
-            var pos: usize = 0;
-            var last_rcpt: gpu_step.StepReceipt = undefined;
-            while (pos < tokens.len) {
-                const end = @min(pos + exec_chunk, tokens.len);
-                const cur_chunk = tokens[pos..end];
-                const chunk_emit = emit_logits and (end == tokens.len);
-                const rem_after_chunk: usize = tokens.len - end;
-                const tap_policy: DFlash2TapPolicy = if (df2_win > 0 and rem_after_chunk >= df2_win)
-                    .{ .allow_tap = false }
-                else
-                    .{};
-
-                var pregathered: ?forward_dataflow.PreGatheredPle = null;
-                if (pending_pf) |pf| {
-                    try self.ple_disk.?.waitGatherAsync();
-                    pregathered = pf;
-                    pending_pf = null;
-                }
-
-                var next_prev_ctx = cur_prev_ctx;
-                if (ple_ctx_len > 0) ple_hash.advancePrevCtx(cur_prev_ctx[0..ple_ctx_len], cur_chunk, next_prev_ctx[0..ple_ctx_len]);
-                const next_pf = if (end < tokens.len)
-                    self.buildNextChunkPlePrefetch(ple_ngram, next_prev_ctx, tokens[end..@min(end + exec_chunk, tokens.len)])
-                else
-                    null;
-                if (next_pf) |np| {
-                    pending_pf = .{
-                        .bf16 = np.out_bf16,
-                        .prev_ctx = np.prev_ctx,
-                        .tokens = np.next_tokens,
-                    };
-                }
-
-                const kv0 = self.slot_states[slot].kv_pos;
-                const rt0 = self.last_runtime_compile_count;
-                last_rcpt = try self.executeForwardAndUpdateDFlash2WithPrefetch(
-                    slot,
-                    cur_chunk,
-                    .prefill,
-                    chunk_emit,
-                    pregathered,
-                    next_pf,
-                    ple_ngram,
-                    telemetry,
-                    tap_policy,
-                );
-                if (pregathered != null) self.ple_prefetch_hits += 1;
-                self.logStepTiming("prefill", end - pos, kv0, chunk_emit, last_rcpt, rt0);
-                cur_prev_ctx = next_prev_ctx;
-                pos = end;
-            }
-            self.last_receipt = last_rcpt;
-            return last_rcpt;
-        }
-
-        const kv0 = self.slot_states[slot].kv_pos;
-        const rt0 = self.last_runtime_compile_count;
-        const rcpt = try self.executeForwardAndUpdateDFlash2(
-            slot,
-            tokens,
-            regime,
-            emit_logits,
-            ple_ngram,
-            telemetry,
-            .{},
-        );
-        self.last_receipt = rcpt;
-        self.logStepTiming(@tagName(regime), tokens.len, kv0, emit_logits, rcpt, rt0);
-        return rcpt;
+        self.last_receipt = last_rcpt;
+        return last_rcpt;
     }
 
     /// Diagnostic all-rows prefill step for KLD prompt-logits dumping: runs one prefill chunk
@@ -5027,6 +4826,7 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!gpu_step.StepReceipt {
+        self.discardPendingChunkPlePrefetch();
         const m_verify = tree.len;
         try self.validateVerifyTree(
             slot,
@@ -6579,6 +6379,129 @@ test "metal_executor: planPrefillSplit splits final prompt token to 1-token deco
     try testing.expect(!s_ver.tail_decode_one);
 }
 
+test "metal_executor: planLookaheadPrefetchSlice owns 1A/1B split and skips 1-token final tail" {
+    const testing = std.testing;
+    const toks = [_]u32{ 10, 20, 30, 40, 50, 60, 70, 80, 90, 100 };
+
+    // Null / empty lookahead -> empty slice.
+    try testing.expectEqual(@as(usize, 0), MetalExecutor.planLookaheadPrefetchSlice(null, 8).len);
+    try testing.expectEqual(@as(usize, 0), MetalExecutor.planLookaheadPrefetchSlice(.{
+        .next_tokens = &.{},
+        .rem_after_chunk = 0,
+        .next_emit_logits = false,
+    }, 8).len);
+
+    // Interior chunk <= exec_chunk -> full next chunk.
+    try testing.expectEqualSlices(u32, toks[0..8], MetalExecutor.planLookaheadPrefetchSlice(.{
+        .next_tokens = toks[0..8],
+        .rem_after_chunk = 16,
+        .next_emit_logits = false,
+    }, 8));
+
+    // Interior chunk > exec_chunk -> capped to first exec_chunk sub-chunk.
+    try testing.expectEqualSlices(u32, toks[0..8], MetalExecutor.planLookaheadPrefetchSlice(.{
+        .next_tokens = &toks,
+        .rem_after_chunk = 20,
+        .next_emit_logits = false,
+    }, 8));
+
+    // Multi-token final chunk <= exec_chunk -> trimmed to Phase 1A (`len - 1`).
+    try testing.expectEqualSlices(u32, toks[0..3], MetalExecutor.planLookaheadPrefetchSlice(.{
+        .next_tokens = toks[0..4],
+        .rem_after_chunk = 4,
+        .next_emit_logits = true,
+    }, 8));
+
+    // Multi-token final chunk > exec_chunk -> first Phase 1A sub-chunk (`exec_chunk`).
+    try testing.expectEqualSlices(u32, toks[0..8], MetalExecutor.planLookaheadPrefetchSlice(.{
+        .next_tokens = &toks,
+        .rem_after_chunk = 10,
+        .next_emit_logits = true,
+    }, 8));
+
+    // 1-token final chunk (`prefix_len == 0`) -> empty (skips wasted async prefetch).
+    try testing.expectEqual(@as(usize, 0), MetalExecutor.planLookaheadPrefetchSlice(.{
+        .next_tokens = toks[0..1],
+        .rem_after_chunk = 1,
+        .next_emit_logits = true,
+    }, 8).len);
+
+    // 1-token non-final chunk (`next_emit_logits == false`) -> prefetched (runs prefix loop).
+    try testing.expectEqualSlices(u32, toks[0..1], MetalExecutor.planLookaheadPrefetchSlice(.{
+        .next_tokens = toks[0..1],
+        .rem_after_chunk = 2,
+        .next_emit_logits = false,
+    }, 8));
+}
+
+test "metal_executor: deferredChunkDFlash2Policy defers contiguous chunks and flushes instead of dropping on plain overflow" {
+    const testing = std.testing;
+    var logits_storage = [_]f32{0.0};
+    const logits_t = try qs.Tensor.initContiguous(@ptrCast(&logits_storage), 0, @ptrCast(&logits_storage), &.{ 1, 1 }, .float32);
+    var slots = [_]forward_dataflow.SlotDataflowState{.{
+        .gdn_states = &.{},
+        .gdn_conv_states = &.{},
+        .kv_k_caches = &.{},
+        .kv_v_caches = &.{},
+        .qsa_k_pools = &.{},
+        .qsa_k_raw_tails = &.{},
+        .qsa_k_tail_lens = &.{},
+        .qsa_nb_cached = &.{},
+        .kv_pos = 0,
+        .dirty = false,
+        .logits_f32 = logits_t,
+    }};
+    var df2_slots = [_]drafter_dflash2.DFlash2SlotState{.{
+        .ring_cap = 24,
+        .sliding_window = 24,
+    }};
+    var exec: MetalExecutor = undefined;
+    exec.slot_states = &slots;
+    exec.dflash2_slots = &df2_slots;
+    var dummy_df2: drafter_dflash2.DFlash2Weights = undefined;
+    dummy_df2.config = .{ .sliding_window = 24 };
+    exec.dflash2 = dummy_df2;
+
+    // 1. Chunk completely outside sliding window (`rem >= win`) -> tap disabled.
+    const p_skip = exec.deferredChunkDFlash2Policy(0, 8, 24);
+    try testing.expect(!p_skip.allow_tap);
+
+    // 2. First chunk entering window (`rem = 20`, `keep_budget = 4`) -> deferred at offset 0.
+    slots[0].kv_pos = 8;
+    const p_enter = exec.deferredChunkDFlash2Policy(0, 8, 20);
+    try testing.expect(p_enter.allow_tap);
+    try testing.expect(p_enter.defer_append);
+    try testing.expectEqual(@as(u32, 0), p_enter.tap_row_offset);
+    try testing.expectEqual(@as(?u32, 4), p_enter.max_rows_override);
+
+    // 3. Next contiguous chunk (`pending = [12..16)`, `kv_pos = 16`, `chunk = 8`, `rem = 12`, `keep = 12`).
+    slots[0].kv_pos = 16;
+    df2_slots[0].pending_append_first_pos = 12;
+    df2_slots[0].pending_append_rows = 4;
+    const p_cont = exec.deferredChunkDFlash2Policy(0, 8, 12);
+    try testing.expect(p_cont.allow_tap);
+    try testing.expect(p_cont.defer_append);
+    try testing.expectEqual(@as(u32, 4), p_cont.tap_row_offset);
+    try testing.expectEqual(@as(?u32, 8), p_cont.max_rows_override);
+
+    // 4. Plain chunk-by-chunk overflow (`rem = 0`, `keep = 24`, `pending = 24`, `chunk = 8 < 24`):
+    //    MUST set `defer_append = false` so live pending rows flush into the ring instead of dropping!
+    slots[0].kv_pos = 24;
+    df2_slots[0].pending_append_first_pos = 0;
+    df2_slots[0].pending_append_rows = 24;
+    const p_ovf = exec.deferredChunkDFlash2Policy(0, 8, 0);
+    try testing.expect(p_ovf.allow_tap);
+    try testing.expect(!p_ovf.defer_append);
+    try testing.expectEqual(@as(u32, 0), p_ovf.tap_row_offset);
+    try testing.expectEqual(@as(?u32, 24), p_ovf.max_rows_override);
+
+    // 5. Same for a 1-token final chunk after a full pending buffer (`chunk = 1 < 24`).
+    const p_ovf1 = exec.deferredChunkDFlash2Policy(0, 1, 0);
+    try testing.expect(p_ovf1.allow_tap);
+    try testing.expect(!p_ovf1.defer_append);
+    try testing.expectEqual(@as(u32, 0), p_ovf1.tap_row_offset);
+}
+
 // `tests/gpu_executor_arena_test.zig` allocates these arenas on a device.
 test "metal_executor: scratch arena size from (context=32768, chunk=512..18432) grows with the chunk and stays under its limits" {
     const testing = std.testing;
@@ -6920,6 +6843,8 @@ test "metal_executor: rewindSlotState(new_len=0) performs full reset including G
     var exec: MetalExecutor = undefined;
     exec.cfg = std.mem.zeroes(config.Config);
     exec.cfg.qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 };
+    exec.ple_disk = null;
+    exec.pending_chunk_ple_prefetch = null;
     exec.slot_states = &slots;
     exec.dflash2_slots = &df2_slots;
 

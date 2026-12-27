@@ -1092,13 +1092,17 @@ fn logitsRowSlice(gpu: *const metal_exec.MetalExecutor, slot: u32, row_idx: usiz
     return f32_ptr[0..vocab];
 }
 
+/// Lookahead hint passed to `prefillSliceAt` for `.cached` PLE async disk overlap and deferred
+/// DFlash2 context taps across chunks. Re-exported from `MetalExecutor.ChunkPleLookahead`.
+pub const PrefillLookahead = metal_exec.MetalExecutor.ChunkPleLookahead;
+
 /// Drains any in-flight `.cached` PLE lookahead gather on `model` (safe no-op when inactive or RDNA).
 pub fn drainPendingPlePrefetch(model: *anyopaque) void {
     const h: *Handle = @ptrCast(@alignCast(model));
     if (h.gpu) |*g| g.discardPendingChunkPlePrefetch();
 }
 
-/// Internal zero-copy prefill helper used by in-library `engine_entry.zig`.
+/// Internal zero-copy prefill helper used by in-library `engine_entry.zig` and tests.
 pub fn prefillSlice(
     model: *anyopaque,
     slot: u32,
@@ -1106,36 +1110,51 @@ pub fn prefillSlice(
     is_last_chunk: bool,
     out_row: *?[]const f32,
 ) Verdict {
-    return prefillSliceAt(model, slot, tokens, null, is_last_chunk, out_row);
+    return prefillSliceAt(model, slot, tokens, null, is_last_chunk, null, out_row);
 }
 
-/// Internal zero-copy chunked prefill helper passing `next_chunk_tokens` lookahead + `rem_after_chunk`
-/// so `.cached` PLE async disk prefetch overlaps chunk `i + 1` with chunk `i`'s GPU execution and
-/// DFlash2 context taps defer across chunks inside `sliding_window` (zero sync drains).
-pub fn prefillSliceWithLookahead(
+/// Single-owner prefill entry point shared by `cPrefill`, `prefillSlice`, and `engine_entry.zig`.
+/// Optional `lookahead` carries the plain next chunk and `rem_after_chunk` for `.cached` PLE
+/// async prefetch overlap and deferred DFlash2 taps across chunks.
+pub fn prefillSliceAt(
     model: *anyopaque,
     slot: u32,
     tokens: []const u32,
-    next_chunk_tokens: []const u32,
-    rem_after_chunk: usize,
+    expected_pos: ?u32,
     is_last_chunk: bool,
+    lookahead: ?PrefillLookahead,
     out_row: *?[]const f32,
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
     out_row.* = null;
-    if (tokens.len == 0) return Verdict.refuse(.failed, "empty prefill token span");
-    if (tokens.len > std.math.maxInt(u32)) return Verdict.refuse(.failed, "prefill token span overflow");
+    if (tokens.len == 0) {
+        if (h.gpu) |*g| g.discardPendingChunkPlePrefetch();
+        return Verdict.refuse(.failed, "empty prefill token span");
+    }
+    if (tokens.len > std.math.maxInt(u32)) {
+        if (h.gpu) |*g| g.discardPendingChunkPlePrefetch();
+        return Verdict.refuse(.failed, "prefill token span overflow");
+    }
     const delta: u32 = @intCast(tokens.len);
 
-    h.engine.checkStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
+    // Validate slot ownership, usability, pos_offset, and context bounds BEFORE backend checks
+    // or `beginStep` so clean pre-GPU refusals (`.unsupported`, overflow, mismatch) never poison!
+    h.engine.checkStep(slot, expected_pos, delta) catch |err| {
+        if (h.gpu) |*g| g.discardPendingChunkPlePrefetch();
+        return verdictFromSlotError(err);
+    };
     if (h.rdna_gpu == null and h.gpu == null) {
         return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     }
 
-    h.engine.beginStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
+    h.engine.beginStep(slot, expected_pos, delta) catch |err| {
+        if (h.gpu) |*g| g.discardPendingChunkPlePrefetch();
+        return verdictFromSlotError(err);
+    };
     const pos_offset = h.engine.slots[slot].seq_len;
     if (executorSlotPos(h, slot)) |exec_pos| {
         if (exec_pos != pos_offset) {
+            if (h.gpu) |*g| g.discardPendingChunkPlePrefetch();
             return Verdict.refuse(.failed, "qwen4 slot executor position diverged from engine position");
         }
     }
@@ -1158,12 +1177,12 @@ pub fn prefillSliceWithLookahead(
     }
     const gpu = &h.gpu.?;
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
-    _ = gpu.runPrefillChunkWithLookahead(
+    _ = gpu.runForwardStepWithLookahead(
         slot,
         tokens,
-        next_chunk_tokens,
-        rem_after_chunk,
+        .prefill,
         is_last_chunk,
+        lookahead,
         ple_ptr,
         &h.engine.telemetry,
     ) catch |err| {
@@ -1172,69 +1191,7 @@ pub fn prefillSliceWithLookahead(
         return Verdict.named(.failed, @errorName(err));
     };
     _ = h.engine.commitStep(slot, delta) catch |err| {
-        h.publishSnapshots();
-        return verdictFromSlotError(err);
-    };
-    if (is_last_chunk) {
-        out_row.* = logitsRowSlice(gpu, slot, 0, h.engine.cfg.vocab_size);
-    }
-    h.publishSnapshots();
-    return Verdict.ok;
-}
-
-fn prefillSliceAt(
-    model: *anyopaque,
-    slot: u32,
-    tokens: []const u32,
-    expected_pos: ?u32,
-    is_last_chunk: bool,
-    out_row: *?[]const f32,
-) Verdict {
-    const h: *Handle = @ptrCast(@alignCast(model));
-    out_row.* = null;
-    if (tokens.len == 0) return Verdict.refuse(.failed, "empty prefill token span");
-    if (tokens.len > std.math.maxInt(u32)) return Verdict.refuse(.failed, "prefill token span overflow");
-    const delta: u32 = @intCast(tokens.len);
-
-    // Validate slot ownership, usability, pos_offset, and context bounds BEFORE backend checks
-    // or `beginStep` so clean pre-GPU refusals (`.unsupported`, overflow, mismatch) never poison!
-    h.engine.checkStep(slot, expected_pos, delta) catch |err| return verdictFromSlotError(err);
-    if (h.rdna_gpu == null and h.gpu == null) {
-        return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
-    }
-
-    h.engine.beginStep(slot, expected_pos, delta) catch |err| return verdictFromSlotError(err);
-    const pos_offset = h.engine.slots[slot].seq_len;
-    if (executorSlotPos(h, slot)) |exec_pos| {
-        if (exec_pos != pos_offset) {
-            return Verdict.refuse(.failed, "qwen4 slot executor position diverged from engine position");
-        }
-    }
-
-    if (h.rdna_gpu) |*r| {
-        const logits = r.prefill(slot, tokens, pos_offset, is_last_chunk) catch |err| {
-            std.log.err("qwen4 rdna prefill failed: {s}", .{@errorName(err)});
-            h.publishSnapshots();
-            return Verdict.named(.failed, @errorName(err));
-        };
-        _ = h.engine.commitStep(slot, delta) catch |err| {
-            h.publishSnapshots();
-            return verdictFromSlotError(err);
-        };
-        if (is_last_chunk) {
-            out_row.* = logits[0..h.engine.cfg.vocab_size];
-        }
-        h.publishSnapshots();
-        return Verdict.ok;
-    }
-    const gpu = &h.gpu.?;
-    const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
-    _ = gpu.runForwardStep(slot, tokens, .prefill, is_last_chunk, ple_ptr, &h.engine.telemetry) catch |err| {
-        std.log.err("qwen4 metal prefill failed: {s}", .{@errorName(err)});
-        h.publishSnapshots();
-        return Verdict.named(.failed, @errorName(err));
-    };
-    _ = h.engine.commitStep(slot, delta) catch |err| {
+        gpu.discardPendingChunkPlePrefetch();
         h.publishSnapshots();
         return verdictFromSlotError(err);
     };
@@ -1375,7 +1332,7 @@ fn cPrefill(
         }
     }
     var row_opt: ?[]const f32 = null;
-    const v = prefillSliceAt(model, slot, tokens.slice(), pos_offset, is_last_chunk, &row_opt);
+    const v = prefillSliceAt(model, slot, tokens.slice(), pos_offset, is_last_chunk, null, &row_opt);
     if (!v.isOk()) return v;
     if (is_last_chunk) {
         const row = row_opt orelse return Verdict.refuse(.failed, "prefill produced no logits on last chunk");
