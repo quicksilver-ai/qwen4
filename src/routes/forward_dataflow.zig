@@ -4188,10 +4188,38 @@ fn encodeMoeM1Impl(
         // 4-wave fast affine Q4-G64 M=1 MoE decode (no route-sort, no staging scatter, zero CPU writes).
         const q4 = moe.experts.q4_g64;
         const ms = try allocMoeM1Q4G64Scratch(scratch, cfg, sh_inter, stock_routing, moe.shared_gate_up != null, moe.shared_down == .hint8);
+        const use_fused_rot_router = !stock_routing and
+            wsg_t != null and
+            lin_sc_h.rot_bf16 != null and
+            h_u32 == turbonax_nax_int8.moe_route_gate.ROUTER_K_DIM and
+            num_e == turbonax_nax_int8.moe_route_gate.ROUTER_E_DIM and
+            topk == turbonax_nax_int8.moe_route_gate.SUPPORTED_TOPK and
+            wr_t.ndim == 2 and wr_t.shape[0] == h and wr_t.shape[1] == @as(i32, @intCast(num_e));
 
-        // Wave 1 (concurrent): router + shared gate/up
+        // Wave 1: served 35B router pair (`encodeMoeRotRouterGate` + `encodeMoeRouterSoftmax`) on
+        // HINT8 MTP (matching the HINT4L/HINT8 M=1 branches, zero extra dispatches on served routes),
+        // or `encodeStockRouting` on oQ4e / non-35B shapes, overlapped with shared gate/up.
         var moe_cache: linear_dispatch.ActCache = .{};
-        try encodeStockRouting(dev, pcache, enc, mixed, moe, ms.r_logits.?, ms.r_inds, ms.r_scores, ms.r_sg, topk, lin_sc_h);
+        if (use_fused_rot_router) {
+            const x_rot = lin_sc_h.rot_bf16.?;
+            _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRotRouterGate(dev, pcache, enc, .{
+                .x_in = mixed,
+                .w_r = wr_t,
+                .w_sg = wsg_t.?,
+                .x_rot = x_rot,
+                .r_logits = ms.r_logits.?,
+                .sg_logit = ms.r_sg,
+            });
+            enc.memoryBarrierBuffers();
+            moe_cache.x_rot_bf16 = x_rot;
+            _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRouterSoftmax(dev, pcache, enc, .{
+                .logits = ms.r_logits.?,
+                .inds = try viewAs(ms.r_inds, &.{ 1, ta }, .uint32),
+                .scores = try viewAs(ms.r_scores, &.{ 1, ta }, .bfloat16),
+            });
+        } else {
+            try encodeStockRouting(dev, pcache, enc, mixed, moe, ms.r_logits.?, ms.r_inds, ms.r_scores, ms.r_sg, topk, lin_sc_h);
+        }
         var sh_g_v: qs.Tensor = undefined;
         var sh_u_v: qs.Tensor = undefined;
         if (moe.shared_gate_up) |sgu| {
