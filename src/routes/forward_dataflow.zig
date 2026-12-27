@@ -6307,15 +6307,38 @@ fn encodeBlockPle(
                     hc_u32 == turbonax_hc.ple.SUPPORTED_HC and h_u32 == turbonax_hc.ple.SUPPORTED_HIDDEN and
                     ple_k_size_u32 == turbonax_hc.ple.K_SIZE and ple_dilation == turbonax_hc.ple.DILATION;
                 const can_ple_v2 = ple_geom_ok and !has_prev and m_u32 >= 64 and m_u32 <= turbonax_hc.ple.V2_MAX_S;
-                const can_ple_joined = ple_geom_ok and !can_ple_v2 and
+                // Continuation prefill (`M > 64 && has_prev`): run `encodePleGateNormConvAddV2` for all
+                // `M` rows (exact for `t in 9..M-1` and `new_state` `M-9..M-1`) plus a tiny 9-row
+                // (`STATE_LEN`) head repair via already-AOT-captured `encodePleGateNormJoined` +
+                // `encodePleDilatedConvAdd(prev_state)`, eliminating the 17-dispatch / 14-barrier
+                // generic PLE fallback on chunks 1..N across all multi-chunk prefills (`#208`, `#207`,
+                // `rt_jit == 0`).
+                // TODO(#208 Slice 2): pass `prev_state` directly into `encodePleGateNormConvAddV2`
+                // once turbonax pin bumps, removing the 9-row head repair completely.
+                const can_ple_v2_cont = ple_geom_ok and has_prev and !is_readonly_verify and !is_branching_tree and
+                    m_u32 > turbonax_hc.ple.JOINED_MAX_M and m_u32 <= turbonax_hc.ple.V2_MAX_S;
+                const can_ple_joined = ple_geom_ok and !can_ple_v2 and !can_ple_v2_cont and
                     m_u32 >= turbonax_hc.ple.JOINED_MIN_M and m_u32 <= turbonax_hc.ple.JOINED_MAX_M;
+                const can_direct_write_pcs = !is_readonly_verify and !has_prev and
+                    slot_state.ple_conv_state != null and
+                    slot_state.ple_conv_state.?.ndim == 3 and
+                    slot_state.ple_conv_state.?.shape[0] == 1 and
+                    slot_state.ple_conv_state.?.shape[1] == @as(i32, @intCast(turbonax_hc.ple.STATE_LEN)) and
+                    slot_state.ple_conv_state.?.shape[2] == kh;
 
                 var ple_conv_cat_built = false;
-                if (can_ple_v2 and !is_branching_tree) {
-                    // Plugin-exact `L311` (deferred_write fused) / `L753` (`encodePleGateNormConvAddV2`, M >= 64, !has_prev).
+                var ple_state_written_direct = false;
+                if ((can_ple_v2 or can_ple_v2_cont) and !is_branching_tree) {
+                    // Plugin-exact `L311` (deferred_write fused) / `L753` (`encodePleGateNormConvAddV2`).
+                    // On cold chunk 0 (`!has_prev`), write `new_state` directly into `slot_state.ple_conv_state`
+                    // when shape-compatible (eliminating a `copyStrided` + barrier).
                     const pkv = sc.ple_kv.?;
                     try linear_dispatch.encodeLinear(dev, pcache, enc, ple_emb, pw.joined_kv.?, pkv, &ple_emb_cache, lin_sc_ple);
                     enc.memoryBarrierBuffers();
+                    const v2_state_dst = if (can_ple_v2 and can_direct_write_pcs)
+                        slot_state.ple_conv_state.?
+                    else
+                        ple_conv_next;
                     _ = try turbonax_hc.encodePleGateNormConvAddV2(dev, pcache, enc, .{
                         .j_out = pkv,
                         .stream_in = st.h_cur,
@@ -6326,10 +6349,56 @@ fn encodeBlockPle(
                         .prev_out = if (st.deferred_write) br_out else null,
                         .prev_inj = if (st.deferred_write) st.inj_cur else null,
                         .out = st.h_nxt,
-                        .new_state = ple_conv_next,
+                        .new_state = v2_state_dst,
                         .eps = cfg.rms_norm_eps,
                     });
                     enc.memoryBarrierBuffers();
+                    if (can_ple_v2 and can_direct_write_pcs) {
+                        ple_state_written_direct = true;
+                        st.ple_conv_updated = true;
+                    }
+                    if (can_ple_v2_cont) {
+                        // Repair only rows `0..STATE_LEN-1` (`9` rows, 144 KiB) that read `prev_state`.
+                        // Rows `9..M-1` in `st.h_nxt` and `ple_conv_next` (`M-9..M-1`) are already exact!
+                        const st_len_u32: u32 = turbonax_hc.ple.STATE_LEN;
+                        const st_len_i: i32 = @intCast(st_len_u32);
+                        const h_cur_head = try viewAs(st.h_cur, &.{ st_len_i, hc, h }, .bfloat16);
+                        const h_nxt_head = try viewAs(st.h_nxt, &.{ st_len_i, hc, h }, .bfloat16);
+                        const pkv_head = try viewAs(pkv, &.{ st_len_i, @intCast(turbonax_hc.ple.JOINED_COLS) }, .bfloat16);
+                        const gv_head = try viewAs(ple_tmp_a, &.{ st_len_i, hc, h }, .bfloat16);
+                        const gvn_head = try viewAs(ple_tmp_c, &.{ st_len_i, hc, h }, .bfloat16);
+                        const dummy_st_off_b: usize = @as(usize, st_len_u32) * @as(usize, @intCast(kh)) * 2;
+                        const dummy_st = try viewAs(try ple_tmp_b.advanceBytes(dummy_st_off_b), &.{ 1, st_len_i, kh }, .bfloat16);
+                        var h_pre_head = h_cur_head;
+                        if (st.deferred_write) {
+                            const br_head = try viewAs(br_out, &.{ st_len_i, h }, .bfloat16);
+                            const inj_head = try viewAs(st.inj_cur, &.{ st_len_i, hc }, .bfloat16);
+                            const pre_head = try viewAs(ple_tmp_b, &.{ st_len_i, hc, h }, .bfloat16);
+                            try encodeBlockHcWrite(bctx, h_cur_head, br_head, inj_head, pre_head, gv_head);
+                            h_pre_head = pre_head;
+                        }
+                        _ = try turbonax_hc.encodePleGateNormJoined(dev, pcache, enc, .{
+                            .j_out = pkv_head,
+                            .stream_in = h_pre_head,
+                            .norm_key = pw.norm_key,
+                            .norm_query = pw.norm_query,
+                            .norm_conv = pw.norm_conv,
+                            .gv = gv_head,
+                            .gvn = gvn_head,
+                            .eps = cfg.rms_norm_eps,
+                        });
+                        enc.memoryBarrierBuffers();
+                        _ = try turbonax_hc.encodePleDilatedConvAdd(dev, pcache, enc, .{
+                            .prev_state = slot_state.ple_conv_state.?,
+                            .gvn = gvn_head,
+                            .gv = gv_head,
+                            .stream_in = h_pre_head,
+                            .conv_w = pw.conv_w,
+                            .out = h_nxt_head,
+                            .new_state = dummy_st,
+                        });
+                        enc.memoryBarrierBuffers();
+                    }
                     std.mem.swap(qs.Tensor, &st.h_cur, &st.h_nxt);
                     st.deferred_write = false;
                 } else if (can_ple_joined) {
@@ -6384,6 +6453,10 @@ fn encodeBlockPle(
                             .k_size = ple_k_size_u32,
                         });
                     } else {
+                        const joined_state_dst = if (can_direct_write_pcs)
+                            slot_state.ple_conv_state.?
+                        else
+                            ple_conv_next;
                         _ = try turbonax_hc.encodePleDilatedConvAdd(dev, pcache, enc, .{
                             .prev_state = if (has_prev) slot_state.ple_conv_state.? else null,
                             .gvn = ple_tmp_c,
@@ -6391,8 +6464,12 @@ fn encodeBlockPle(
                             .stream_in = st.h_cur,
                             .conv_w = pw.conv_w,
                             .out = st.h_nxt,
-                            .new_state = ple_conv_next,
+                            .new_state = joined_state_dst,
                         });
+                        if (can_direct_write_pcs) {
+                            ple_state_written_direct = true;
+                            st.ple_conv_updated = true;
+                        }
                     }
                     enc.memoryBarrierBuffers();
                     std.mem.swap(qs.Tensor, &st.h_cur, &st.h_nxt);
@@ -6527,10 +6604,12 @@ fn encodeBlockPle(
                             enc.memoryBarrierBuffers();
                         }
                     }
-                } else if (slot_state.ple_conv_state) |pcs| {
-                    try qs_ops.ops.copyStrided(dev, pcache, enc, ple_conv_next, pcs);
-                    enc.memoryBarrierBuffers();
-                    st.ple_conv_updated = true;
+                } else if (!ple_state_written_direct) {
+                    if (slot_state.ple_conv_state) |pcs| {
+                        try qs_ops.ops.copyStrided(dev, pcache, enc, ple_conv_next, pcs);
+                        enc.memoryBarrierBuffers();
+                        st.ple_conv_updated = true;
+                    }
                 }
             }
 }

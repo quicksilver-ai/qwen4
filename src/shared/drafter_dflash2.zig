@@ -1773,6 +1773,33 @@ pub fn encodeDraftBlock(
             nonfinite_flag,
             q2_sc,
         );
+    } else if (model_weights.isAffineQ6G64(weights.lm_head) and weights.lm_head_q2 != null and (q_len - 1) <= 12) {
+        // Wire fast Q2-G64 + exact Q6-G64 Top-32 rerank greedy argmax on oQ4e (matching `drafter_mtp.zig`),
+        // eliminating full 248K BF16 -> F32 cast + argmax on every DFlash2 draft block (`#208`, `#207`).
+        const q2 = &weights.lm_head_q2.?;
+        const max_tgs: i32 = @intCast(@max(
+            turbonax_nax_int8.q2_lm_head.numTgsForNaxSmallM(q2.vocab),
+            turbonax_nax_int8.q2_lm_head.numTgsForGemv(q2.vocab),
+        ));
+        const nf = nonfinite_flag orelse try sc.allocTensor(&.{1}, .uint32);
+        const q2_sc: forward_dataflow.Q2LmHeadScratch = .{
+            .x_rot_f16 = try sc.allocTensor(&.{ n_draft_i32, h }, .float16),
+            .out_v = try sc.allocTensor(&.{ n_draft_i32, max_tgs, 4 }, .float32),
+            .out_i = try sc.allocTensor(&.{ n_draft_i32, max_tgs, 4 }, .int32),
+            .part_val = try sc.allocTensor(&.{ n_draft_i32, 64 }, .float32),
+            .part_idx = try sc.allocTensor(&.{ n_draft_i32, 64 }, .int32),
+        };
+        try forward_dataflow.encodeOq4eQ2LmHeadGreedyArgmax(
+            dev,
+            pcache,
+            enc,
+            h_draft,
+            weights.lm_head.affine,
+            q2.*,
+            dst_ids,
+            nf,
+            q2_sc,
+        );
     } else {
         if (weights.lm_head == .hint8) {
             try forward_dataflow.guardSlowFallbackRaw(.dflash2_lm_head_no_q2, h >= 2048, null, @intCast(n_draft_i32), "hint8", "dflash2_full_248k_lm_head");

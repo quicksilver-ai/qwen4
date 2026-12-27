@@ -79,6 +79,30 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .help = "Optional DFlash2 draft model directory (relative to model_dir; empty disables).",
     },
     .{
+        .name = "prefill_precision",
+        .kind = .choice,
+        .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(PrefillPrecision.auto)}),
+        .choices = enumChoiceNames(PrefillPrecision),
+        .applies_to = &.{ "hint8", "oq4e" },
+        .help = "Prefill activation/compute precision (auto selects the pack's canonical kernel; fail-closed on unsupported combinations).",
+    },
+    .{
+        .name = "kv_cache",
+        .kind = .choice,
+        .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(KvCachePrecision.auto)}),
+        .choices = enumChoiceNames(KvCachePrecision),
+        .applies_to = &.{ "hint8", "oq4e" },
+        .help = "Full-attention KV cache storage format (auto uses bf16; q8_5 fails closed until Q8.5 KV kernels land).",
+    },
+    .{
+        .name = "decode_precision",
+        .kind = .choice,
+        .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(DecodePrecision.auto)}),
+        .choices = enumChoiceNames(DecodePrecision),
+        .applies_to = &.{ "hint8", "oq4e" },
+        .help = "Decode/attention precision path (auto selects the pack's canonical decoder; fail-closed on unsupported combinations).",
+    },
+    .{
         .name = "prompt_logits_dump",
         .kind = .path,
         .default_json = "\"\"",
@@ -153,6 +177,85 @@ pub const PrefillRouter = enum {
 
 pub const DEFAULT_PREFILL_ROUTER: PrefillRouter = .bf16;
 
+/// Orthogonal prefill compute/activation precision switch (`serve.engine_options.prefill_precision`).
+pub const PrefillPrecision = enum {
+    auto,
+    bf16,
+    int8,
+
+    pub fn parse(s: []const u8) ?PrefillPrecision {
+        if (std.mem.eql(u8, s, "auto")) return .auto;
+        if (std.mem.eql(u8, s, "bf16")) return .bf16;
+        if (std.mem.eql(u8, s, "int8")) return .int8;
+        return null;
+    }
+
+    pub fn name(self: PrefillPrecision) []const u8 {
+        return switch (self) {
+            .auto => "auto",
+            .bf16 => "bf16",
+            .int8 => "int8",
+        };
+    }
+};
+
+/// Orthogonal full-attention KV cache storage format switch (`serve.engine_options.kv_cache`).
+pub const KvCachePrecision = enum {
+    auto,
+    bf16,
+    q8_5,
+
+    pub fn parse(s: []const u8) ?KvCachePrecision {
+        if (std.mem.eql(u8, s, "auto")) return .auto;
+        if (std.mem.eql(u8, s, "bf16")) return .bf16;
+        if (std.mem.eql(u8, s, "q8_5")) return .q8_5;
+        return null;
+    }
+
+    pub fn name(self: KvCachePrecision) []const u8 {
+        return switch (self) {
+            .auto => "auto",
+            .bf16 => "bf16",
+            .q8_5 => "q8_5",
+        };
+    }
+};
+
+/// Orthogonal decode/attention precision path switch (`serve.engine_options.decode_precision`).
+pub const DecodePrecision = enum {
+    auto,
+    bf16,
+    int8,
+
+    pub fn parse(s: []const u8) ?DecodePrecision {
+        if (std.mem.eql(u8, s, "auto")) return .auto;
+        if (std.mem.eql(u8, s, "bf16")) return .bf16;
+        if (std.mem.eql(u8, s, "int8")) return .int8;
+        return null;
+    }
+
+    pub fn name(self: DecodePrecision) []const u8 {
+        return switch (self) {
+            .auto => "auto",
+            .bf16 => "bf16",
+            .int8 => "int8",
+        };
+    }
+};
+
+/// Usable Apple Silicon SLC ceiling for DET5 atomic scatter (`coop_y2_acc = M * H * 4B`).
+/// Diagnostic helpers only — NEVER silently clamp a recipe's `prefill_chunk` (e.g. M5 Ultra
+/// `prefill_chunk: 18432` runs 16K prompts in a single chunk with 1x weight reads).
+pub const DET5_SLC_BUDGET_BYTES: u64 = 80 * 1024 * 1024;
+
+pub fn det5CoopY2AccBytes(tokens: u32, hidden_size: u32) u64 {
+    return @as(u64, tokens) * @as(u64, hidden_size) * @sizeOf(i32);
+}
+
+pub fn det5CoopY2AccOverflowsSlc(tokens: u32, hidden_size: u32) bool {
+    return det5CoopY2AccBytes(tokens, hidden_size) > DET5_SLC_BUDGET_BYTES;
+}
+
 pub const EngineOptions = struct {
     route: RequestedRoute = .auto,
     /// Optional prefill chunk size from `serve.engine_options.prefill_chunk` / `--engine-options`.
@@ -165,6 +268,11 @@ pub const EngineOptions = struct {
     /// Optional prefill router precision from `serve.engine_options.prefill_router` / `--engine-options`.
     /// Applies to `routes/hint8` (HINT8 and HINT4L packs); defaults to `bf16` (`int8` is the override).
     prefill_router: ?PrefillRouter = null,
+    /// Orthogonal precision switches (`auto` preserves each pack's canonical default; explicit
+    /// non-`auto` values are validated fail-closed by `DecoderProfile.validatePrecisionOptions`).
+    prefill_precision: PrefillPrecision = .auto,
+    kv_cache: KvCachePrecision = .auto,
+    decode_precision: DecodePrecision = .auto,
     /// Optional DFlash2 draft model directory from `serve.engine_options.draft_model` / `--engine-options`.
     /// Relative paths resolve against the model folder (`model_dir`). Empty string `""` or `null`
     /// disables DFlash2. Owned by `allocator` when non-null; release with `deinit`.
@@ -195,6 +303,9 @@ pub const ParseError = error{
     InvalidDraftModelValue,
     InvalidPromptLogitsDumpValue,
     InvalidPrefillRouterValue,
+    InvalidPrefillPrecisionValue,
+    InvalidKvCacheValue,
+    InvalidDecodePrecisionValue,
     OutOfMemory,
 };
 
@@ -275,6 +386,9 @@ pub fn parseOptionsJsonWithDiag(
             if (std.mem.eql(u8, bad_key, "route")) return error.InvalidRouteValue;
             if (std.mem.eql(u8, bad_key, "prefill_chunk")) return error.InvalidPrefillChunkValue;
             if (std.mem.eql(u8, bad_key, "prefill_router")) return error.InvalidPrefillRouterValue;
+            if (std.mem.eql(u8, bad_key, "prefill_precision")) return error.InvalidPrefillPrecisionValue;
+            if (std.mem.eql(u8, bad_key, "kv_cache")) return error.InvalidKvCacheValue;
+            if (std.mem.eql(u8, bad_key, "decode_precision")) return error.InvalidDecodePrecisionValue;
             if (std.mem.eql(u8, bad_key, "ple_mode")) return error.InvalidPleModeValue;
             if (std.mem.eql(u8, bad_key, "ple_cache_mb")) return error.InvalidPleCacheMbValue;
             if (std.mem.eql(u8, bad_key, "draft_model")) return error.InvalidDraftModelValue;
@@ -306,6 +420,12 @@ pub fn parseOptionsJsonWithDiag(
             opts.ple_cache_mb = std.math.cast(u32, v.integer) orelse return error.InvalidPleCacheMbValue;
         } else if (std.mem.eql(u8, k, "prefill_router")) {
             opts.prefill_router = PrefillRouter.parse(v.string) orelse return error.InvalidPrefillRouterValue;
+        } else if (std.mem.eql(u8, k, "prefill_precision")) {
+            opts.prefill_precision = PrefillPrecision.parse(v.string) orelse return error.InvalidPrefillPrecisionValue;
+        } else if (std.mem.eql(u8, k, "kv_cache")) {
+            opts.kv_cache = KvCachePrecision.parse(v.string) orelse return error.InvalidKvCacheValue;
+        } else if (std.mem.eql(u8, k, "decode_precision")) {
+            opts.decode_precision = DecodePrecision.parse(v.string) orelse return error.InvalidDecodePrecisionValue;
         } else if (std.mem.eql(u8, k, "draft_model")) {
             if (opts.draft_model) |old| {
                 allocator.free(old);
@@ -561,4 +681,37 @@ test "route: prefill_router parsing, validation, and startup formatting" {
     try testing.expectEqualStrings("bf16", formatRouterStartup(.rdna_gguf, null, &buf));
     try testing.expectEqualStrings("bf16", formatRouterStartup(.rdna_gguf, .bf16, &buf));
     try testing.expectEqualStrings("bf16 (prefill_router=int8 does not apply to rdna_gguf)", formatRouterStartup(.rdna_gguf, .int8, &buf));
+}
+
+test "route: self-registered precision options parse, default to auto, and fail closed on invalid values" {
+    const testing = std.testing;
+    const def = try parseOptionsJson(testing.allocator, "{}");
+    try testing.expectEqual(PrefillPrecision.auto, def.prefill_precision);
+    try testing.expectEqual(KvCachePrecision.auto, def.kv_cache);
+    try testing.expectEqual(DecodePrecision.auto, def.decode_precision);
+
+    const explicit = try parseOptionsJson(
+        testing.allocator,
+        "{\"prefill_precision\":\"int8\",\"kv_cache\":\"q8_5\",\"decode_precision\":\"bf16\"}",
+    );
+    try testing.expectEqual(PrefillPrecision.int8, explicit.prefill_precision);
+    try testing.expectEqual(KvCachePrecision.q8_5, explicit.kv_cache);
+    try testing.expectEqual(DecodePrecision.bf16, explicit.decode_precision);
+
+    var diag: options_schema.OptionsDiagnostic = .{};
+    try testing.expectError(error.InvalidPrefillPrecisionValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prefill_precision\":\"fp8\"}", &diag));
+    try testing.expectEqualStrings("prefill_precision", diag.key());
+    try testing.expectError(error.InvalidKvCacheValue, parseOptionsJsonWithDiag(testing.allocator, "{\"kv_cache\":\"q4\"}", &diag));
+    try testing.expectEqualStrings("kv_cache", diag.key());
+    try testing.expectError(error.InvalidDecodePrecisionValue, parseOptionsJsonWithDiag(testing.allocator, "{\"decode_precision\":8}", &diag));
+    try testing.expectEqualStrings("decode_precision", diag.key());
+}
+
+test "route: DET5 coop_y2_acc SLC diagnostic reports footprint without altering resolvePrefillChunk" {
+    const testing = std.testing;
+    try testing.expectEqual(@as(u64, 67_108_864), det5CoopY2AccBytes(8192, 2048));
+    try testing.expect(!det5CoopY2AccOverflowsSlc(8192, 2048));
+    try testing.expectEqual(@as(u64, 150_994_944), det5CoopY2AccBytes(18432, 2048));
+    try testing.expect(det5CoopY2AccOverflowsSlc(18432, 2048));
+    try testing.expectEqual(@as(u32, 18432), resolvePrefillChunk(18432, 32768));
 }

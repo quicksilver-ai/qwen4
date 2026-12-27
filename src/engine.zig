@@ -45,7 +45,7 @@ pub const ProbeResult = struct {
     model_type: []const u8,
 };
 
-pub const OpenError = pack_config.LoadError || route.ParseError || route.ResolveError || ple_storage.ResolveModeError || routes.types.ValidationError || suppress.SuppressMaskError || error{
+pub const OpenError = pack_config.LoadError || route.ParseError || route.ResolveError || ple_storage.ResolveModeError || routes.types.ValidationError || routes.decoder_profile.PrecisionError || suppress.SuppressMaskError || error{
     InvalidConcurrency,
     InvalidContextWindow,
     InvalidQwen4NgramSize,
@@ -122,6 +122,17 @@ pub const Engine = struct {
         const cfg = loaded.cfg;
 
         const active_route = try route.resolveRoute(opts.route, cfg.pack_format);
+        var prec_diag: [256]u8 = @splat(0);
+        const prof = routes.decoder_profile.DecoderProfile.resolveFromConfig(active_route, cfg);
+        _ = prof.validatePrecisionOptions(.{
+            .prefill_precision = opts.prefill_precision,
+            .kv_cache = opts.kv_cache,
+            .decode_precision = opts.decode_precision,
+        }, &prec_diag) catch |err| {
+            const msg = std.mem.sliceTo(&prec_diag, 0);
+            if (msg.len > 0) diag.setRefusalFmt("{s}", .{msg});
+            return err;
+        };
         const ple_mode = try ple_storage.pleModeForRoute(opts.ple_mode, active_route);
         // Clamp requested context window to model's max_position_embeddings (matches cContextFor, #111 review a).
         const resolved_context: u32 = if (cfg.max_position_embeddings > 0)

@@ -203,6 +203,10 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.InvalidDraftModelValue => withDetail(.unsupported, "invalid options_json value for 'draft_model'", detail),
         error.InvalidPromptLogitsDumpValue => withDetail(.unsupported, "invalid options_json value for 'prompt_logits_dump'", detail),
         error.InvalidPrefillRouterValue => withDetail(.unsupported, "invalid options_json value for 'prefill_router'", detail),
+        error.InvalidPrefillPrecisionValue => withDetail(.unsupported, "invalid options_json value for 'prefill_precision'", detail),
+        error.InvalidKvCacheValue => withDetail(.unsupported, "invalid options_json value for 'kv_cache'", detail),
+        error.InvalidDecodePrecisionValue => withDetail(.unsupported, "invalid options_json value for 'decode_precision'", detail),
+        error.UnsupportedPrecisionCombination => withDetail(.unsupported, "unsupported precision option combination for this qwen4 pack", detail),
         error.UnknownOptionKey => withDetail(.unsupported, "unknown key in options_json", detail),
         error.MemoryBudgetExceeded, error.ArenaOutOfMemory => withDetail(.too_large, "qwen4 memory requirement exceeds memory_budget", detail),
         error.MissingPleTable => withDetail(.unsupported, "qwen4 config has PLE layers but no PLE table was found", detail),
@@ -299,6 +303,17 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
     };
     defer opts.deinit(alloc);
     const active = route_mod.resolveRoute(opts.route, cfg.pack_format) catch |err| {
+        return verdictFromOpenError(err, &refusal);
+    };
+    var prec_diag: [256]u8 = @splat(0);
+    const prof = routes_mod.decoder_profile.DecoderProfile.resolveFromConfig(active, cfg);
+    _ = prof.validatePrecisionOptions(.{
+        .prefill_precision = opts.prefill_precision,
+        .kv_cache = opts.kv_cache,
+        .decode_precision = opts.decode_precision,
+    }, &prec_diag) catch |err| {
+        const msg = std.mem.sliceTo(&prec_diag, 0);
+        if (msg.len > 0) refusal.setFmt("{s}", .{msg});
         return verdictFromOpenError(err, &refusal);
     };
     const ple_mode = ple_storage.pleModeForRoute(opts.ple_mode, active) catch |err| {
@@ -1082,6 +1097,12 @@ fn logitsRowSlice(gpu: *const metal_exec.MetalExecutor, slot: u32, row_idx: usiz
     return f32_ptr[0..vocab];
 }
 
+/// Drains any in-flight `.cached` PLE lookahead gather on `model` (safe no-op when inactive or RDNA).
+pub fn drainPendingPlePrefetch(model: *anyopaque) void {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (h.gpu) |*g| g.discardPendingChunkPlePrefetch();
+}
+
 /// Internal zero-copy prefill helper used by in-library `engine_entry.zig`.
 pub fn prefillSlice(
     model: *anyopaque,
@@ -1091,6 +1112,79 @@ pub fn prefillSlice(
     out_row: *?[]const f32,
 ) Verdict {
     return prefillSliceAt(model, slot, tokens, null, is_last_chunk, out_row);
+}
+
+/// Internal zero-copy chunked prefill helper passing `next_chunk_tokens` lookahead + `rem_after_chunk`
+/// so `.cached` PLE async disk prefetch overlaps chunk `i + 1` with chunk `i`'s GPU execution and
+/// DFlash2 context taps defer across chunks inside `sliding_window` (zero sync drains).
+pub fn prefillSliceWithLookahead(
+    model: *anyopaque,
+    slot: u32,
+    tokens: []const u32,
+    next_chunk_tokens: []const u32,
+    rem_after_chunk: usize,
+    is_last_chunk: bool,
+    out_row: *?[]const f32,
+) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    out_row.* = null;
+    if (tokens.len == 0) return Verdict.refuse(.failed, "empty prefill token span");
+    if (tokens.len > std.math.maxInt(u32)) return Verdict.refuse(.failed, "prefill token span overflow");
+    const delta: u32 = @intCast(tokens.len);
+
+    h.engine.checkStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
+    if (h.rdna_gpu == null and h.gpu == null) {
+        return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    }
+
+    h.engine.beginStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
+    const pos_offset = h.engine.slots[slot].seq_len;
+    if (executorSlotPos(h, slot)) |exec_pos| {
+        if (exec_pos != pos_offset) {
+            return Verdict.refuse(.failed, "qwen4 slot executor position diverged from engine position");
+        }
+    }
+
+    if (h.rdna_gpu) |*r| {
+        const logits = r.prefill(slot, tokens, pos_offset, is_last_chunk) catch |err| {
+            std.log.err("qwen4 rdna prefill failed: {s}", .{@errorName(err)});
+            h.publishSnapshots();
+            return Verdict.named(.failed, @errorName(err));
+        };
+        _ = h.engine.commitStep(slot, delta) catch |err| {
+            h.publishSnapshots();
+            return verdictFromSlotError(err);
+        };
+        if (is_last_chunk) {
+            out_row.* = logits[0..h.engine.cfg.vocab_size];
+        }
+        h.publishSnapshots();
+        return Verdict.ok;
+    }
+    const gpu = &h.gpu.?;
+    const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
+    _ = gpu.runPrefillChunkWithLookahead(
+        slot,
+        tokens,
+        next_chunk_tokens,
+        rem_after_chunk,
+        is_last_chunk,
+        ple_ptr,
+        &h.engine.telemetry,
+    ) catch |err| {
+        std.log.err("qwen4 metal prefill failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
+        return Verdict.named(.failed, @errorName(err));
+    };
+    _ = h.engine.commitStep(slot, delta) catch |err| {
+        h.publishSnapshots();
+        return verdictFromSlotError(err);
+    };
+    if (is_last_chunk) {
+        out_row.* = logitsRowSlice(gpu, slot, 0, h.engine.cfg.vocab_size);
+    }
+    h.publishSnapshots();
+    return Verdict.ok;
 }
 
 fn prefillSliceAt(

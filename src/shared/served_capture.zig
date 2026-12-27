@@ -1078,7 +1078,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .kv_positions = &.{0},
         },
         // Pure HINT8 served route (BF16 GDN SSM state via `gdnStateF32ForTrunk(.hint8)` + joined QKVZ/AB/QKVI + Small-M Decode & Coop MoE):
-        // captures `qwen4_hint8_moe_decode_s1/s2` at M=1..16 alongside BF16 GDN decode/small-prefill/WY paths.
+        // captures `qwen4_hint8_moe_decode_s1/s2` at M=1..16 alongside BF16 GDN decode/small-prefill/WY paths
+        // and sparse continuation (`has_prev=true, M=512`) so HINT8 runs with `rt_jit == 0` across all context lengths.
         .{
             .active_route = .hint8,
             .expert_kind = .hint8,
@@ -1087,7 +1088,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .ple_k4 = true,
             .ple_emb_dim = 1024,
             .ms = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 32, 62, 64, 512 },
-            .kv_positions = &.{0},
+            .kv_positions = &sparse_pair_kv_positions,
         },
         // Recipe-selected INT8 prefill router override (`prefill_router=int8`) on `routes/hint8`:
         // captures `encodeMoeRouterTopkGatePrefillI8` into `qwen4_served.metallib` alongside the

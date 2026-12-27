@@ -124,6 +124,16 @@ pub const GdnGateDtype = enum {
     f32,
 };
 
+pub const PrecisionError = error{
+    UnsupportedPrecisionCombination,
+};
+
+pub const PrecisionOptions = struct {
+    prefill_precision: route.PrefillPrecision = .auto,
+    kv_cache: route.KvCachePrecision = .auto,
+    decode_precision: route.DecodePrecision = .auto,
+};
+
 /// Canonical per-pack block capability profile resolved once per forward step / model open.
 pub const DecoderProfile = struct {
     active_route: route.ActiveRoute,
@@ -271,6 +281,73 @@ pub const DecoderProfile = struct {
             .check_kernels = check_kernels,
         };
     }
+
+    /// Validates explicit orthogonal precision flags (`prefill_precision`, `kv_cache`,
+    /// `decode_precision`) against this pack's wired kernels.
+    ///
+    /// - `.auto` ALWAYS succeeds (preserves 100% canonical per-pack defaults).
+    /// - Any explicit non-`auto` option that has no wired kernel on this pack fails closed
+    ///   with `error.UnsupportedPrecisionCombination` and populates `diag_out` (never falls back!).
+    pub fn validatePrecisionOptions(
+        self: DecoderProfile,
+        opts: PrecisionOptions,
+        diag_buf: ?[]u8,
+    ) PrecisionError![]const u8 {
+        const fail = struct {
+            fn f(buf: ?[]u8, comptime fmt: []const u8, args: anytype) PrecisionError![]const u8 {
+                if (buf) |b| {
+                    _ = std.fmt.bufPrint(b, fmt, args) catch {};
+                }
+                return error.UnsupportedPrecisionCombination;
+            }
+        }.f;
+
+        if (opts.kv_cache == .q8_5) {
+            return fail(
+                diag_buf,
+                "qwen4: kv_cache=q8_5 is not wired yet for pack '{s}' (requires Q8.5 KV kernels; use kv_cache=auto or bf16)",
+                .{self.pack.name()},
+            );
+        }
+
+        switch (opts.prefill_precision) {
+            .auto => {},
+            .int8 => if (self.pack != .hint8 and self.pack != .hint4l) {
+                return fail(
+                    diag_buf,
+                    "qwen4: prefill_precision=int8 is not wired for pack '{s}' (supported on hint8/hint4l; use prefill_precision=auto or bf16)",
+                    .{self.pack.name()},
+                );
+            },
+            .bf16 => if (self.pack == .hint8 or self.pack == .hint4l) {
+                return fail(
+                    diag_buf,
+                    "qwen4: prefill_precision=bf16 is not wired for pack '{s}' (HINT8/HINT4L prefill uses FWHT-256 W8A8; use prefill_precision=auto or int8)",
+                    .{self.pack.name()},
+                );
+            },
+        }
+
+        switch (opts.decode_precision) {
+            .auto => {},
+            .int8 => if (self.pack != .hint8 and self.pack != .hint4l) {
+                return fail(
+                    diag_buf,
+                    "qwen4: decode_precision=int8 is not wired for pack '{s}' (supported on hint8/hint4l; use decode_precision=auto or bf16)",
+                    .{self.pack.name()},
+                );
+            },
+            .bf16 => if (self.pack == .hint8 or self.pack == .hint4l) {
+                return fail(
+                    diag_buf,
+                    "qwen4: decode_precision=bf16 is not wired for pack '{s}' (HINT8/HINT4L decode uses FWHT-256 NAX; use decode_precision=auto or int8)",
+                    .{self.pack.name()},
+                );
+            },
+        }
+
+        return "";
+    }
 };
 
 /// Per-step resolved block execution plan combining `DecoderProfile` with step row count & verify mode.
@@ -336,4 +413,43 @@ test "decoder_profile: resolveFromConfig maps HINT8, HINT4L, oQ4e, and RDNA GGUF
     const p_rdna = DecoderProfile.resolveFromConfig(.rdna_gguf, .{});
     try testing.expectEqual(PackKind.rdna_gguf, p_rdna.pack);
     try testing.expectEqual(@as(?step_kernels.Pack, null), p_rdna.stepKernelPack());
+}
+
+test "decoder_profile: validatePrecisionOptions allows auto/wired combos and fails closed on unwired combos" {
+    const testing = std.testing;
+    var hint4l_cfg: config.Config = .{};
+    hint4l_cfg.hint8.is_hint4l_experts = true;
+    hint4l_cfg.hint8.expert_format = .hint4l_g16;
+    const p_h4l = DecoderProfile.resolveFromConfig(.hint8, hint4l_cfg);
+    const p_oq = DecoderProfile.resolveFromConfig(.oq4e, .{});
+
+    var diag: [256]u8 = @splat(0);
+
+    // Defaults (all auto) always succeed across every pack.
+    _ = try p_h4l.validatePrecisionOptions(.{}, &diag);
+    _ = try p_oq.validatePrecisionOptions(.{}, &diag);
+
+    // Wired explicit combos succeed.
+    _ = try p_h4l.validatePrecisionOptions(.{ .prefill_precision = .int8, .kv_cache = .bf16, .decode_precision = .int8 }, &diag);
+    _ = try p_oq.validatePrecisionOptions(.{ .prefill_precision = .bf16, .kv_cache = .bf16, .decode_precision = .bf16 }, &diag);
+
+    // Unwired combos fail closed with clear diagnostics (never silently fall back).
+    try testing.expectError(error.UnsupportedPrecisionCombination, p_h4l.validatePrecisionOptions(.{ .kv_cache = .q8_5 }, &diag));
+    try testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&diag, 0), "q8_5") != null);
+
+    @memset(&diag, 0);
+    try testing.expectError(error.UnsupportedPrecisionCombination, p_oq.validatePrecisionOptions(.{ .prefill_precision = .int8 }, &diag));
+    try testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&diag, 0), "prefill_precision=int8") != null);
+
+    @memset(&diag, 0);
+    try testing.expectError(error.UnsupportedPrecisionCombination, p_h4l.validatePrecisionOptions(.{ .prefill_precision = .bf16 }, &diag));
+    try testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&diag, 0), "prefill_precision=bf16") != null);
+
+    @memset(&diag, 0);
+    try testing.expectError(error.UnsupportedPrecisionCombination, p_oq.validatePrecisionOptions(.{ .decode_precision = .int8 }, &diag));
+    try testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&diag, 0), "decode_precision=int8") != null);
+
+    @memset(&diag, 0);
+    try testing.expectError(error.UnsupportedPrecisionCombination, p_h4l.validatePrecisionOptions(.{ .decode_precision = .bf16 }, &diag));
+    try testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&diag, 0), "decode_precision=bf16") != null);
 }
