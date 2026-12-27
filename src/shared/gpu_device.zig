@@ -33,3 +33,10 @@ pub fn openDefaultDevice() ?qs.Device {
     if (isHostTest()) return null;
     return qs.Device.initDefault() catch null;
 }
+
+/// The most memory that the device lets this process allocate; 0 if it is not known. A server
+/// without a configured budget uses the same limit.
+pub fn memoryLimitBytes(dev: qs.Device) u64 {
+    const ledger = dev.ledger() catch return 0;
+    return ledger.effectiveAllocLimitBytes();
+}

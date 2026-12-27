@@ -267,12 +267,19 @@ pub fn writeDFlash2Pack(alloc: std.mem.Allocator, io: std.Io, dir: []const u8, v
     try writeSyntheticSafetensors(alloc, io, st_path, tensors.items);
 }
 
+/// A PLE on layer 1 (16 heads of width 128, BF16 table), and no MTP block.
+pub const SynthPle = struct {
+    ngram_vocab_size_base: u32,
+    table_rows: usize,
+};
+
 pub const PackOptions = struct {
     vocab: usize,
     layers: usize,
     structured_lm_head: bool,
     seed_base: u64,
     experts: Experts = .hint8_constant,
+    ple: ?SynthPle = null,
 
     pub const Experts = enum {
         /// All weights of all experts are the same. Enough for tests of the wiring.
@@ -293,7 +300,7 @@ pub fn writeVerifyReady2LayerMtpPack(
     structured_lm_head: bool,
     seed_base: u64,
 ) ![]u8 {
-    return writeVerifyReadyNLayerMtpPack(alloc, io, dir, vocab, 2, structured_lm_head, seed_base);
+    return writeVerifyReadyNLayerMtpPack(alloc, io, dir, vocab, 2, structured_lm_head, seed_base, null);
 }
 
 pub fn writeVerifyReadyNLayerMtpPack(
@@ -304,8 +311,9 @@ pub fn writeVerifyReadyNLayerMtpPack(
     num_layers: usize,
     structured_lm_head: bool,
     seed_base: u64,
+    ple: ?SynthPle,
 ) ![]u8 {
-    return writeMtpPack(alloc, io, dir, .{ .vocab = vocab, .layers = num_layers, .structured_lm_head = structured_lm_head, .seed_base = seed_base });
+    return writeMtpPack(alloc, io, dir, .{ .vocab = vocab, .layers = num_layers, .structured_lm_head = structured_lm_head, .seed_base = seed_base, .ple = ple });
 }
 
 /// Writes `config.json` and `model.safetensors` to `dir`. Returns the config; the caller frees it.
@@ -316,15 +324,20 @@ pub fn writeMtpPack(alloc: std.mem.Allocator, io: std.Io, dir: []const u8, optio
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, dir);
     const full_interval: usize = if (num_layers >= 4) 4 else 2;
+    var ple_buf: [160]u8 = undefined;
+    const ple_json: []const u8 = if (options.ple) |p|
+        try std.fmt.bufPrint(&ple_buf, "\"ple_layer_ids\":[2],\"ngram_size\":3,\"heads_per_ngram\":8,\"ngram_vocab_size_base\":{d}", .{p.ngram_vocab_size_base})
+    else
+        "\"has_ple\":false";
     const cfg_json = try std.fmt.allocPrint(
         alloc,
         "{{\"model_type\":\"qwen4_moe\",\"vocab_size\":{d},\"hidden_size\":2048,\"num_hidden_layers\":{d}," ++
             "\"num_attention_heads\":16,\"num_key_value_heads\":2,\"head_dim\":256,\"max_position_embeddings\":4096," ++
-            "\"full_attention_interval\":{d},\"hc_count\":4,\"hc_lowrank\":256,\"has_ple\":false," ++
+            "\"full_attention_interval\":{d},\"hc_count\":4,\"hc_lowrank\":256,{s}," ++
             "\"num_experts\":8,\"num_experts_per_tok\":2,\"moe_intermediate_size\":512,\"shared_expert_intermediate_size\":512," ++
             "\"indexer_n_heads\":4,\"indexer_head_dim\":128,\"indexer_budget\":2048,\"indexer_compress_ratio\":4," ++
             "\"hint4l_quant\":{{\"expert_format\":\"{s}\",\"trunk_format\":\"hint8\",\"block_size\":256,\"hadamard\":256}}}}",
-        .{ vocab, num_layers, full_interval, if (options.experts == .hint4l) "hint4l-g16" else "hint8" },
+        .{ vocab, num_layers, full_interval, ple_json, if (options.experts == .hint4l) "hint4l-g16" else "hint8" },
     );
     errdefer alloc.free(cfg_json);
     const cfg_path = try std.fs.path.join(alloc, &.{ dir, "config.json" });
@@ -412,6 +425,15 @@ pub fn writeMtpPack(alloc: std.mem.Allocator, io: std.Io, dir: []const u8, optio
             try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.q_layernorm.weight", .{base}), &.{128}, 1.0);
             try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.self_attn.indexer.k_layernorm.weight", .{base}), &.{128}, 1.0);
         }
+        if (options.ple) |ple| if (li == 1) {
+            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.ple_embedding.weight", .{base}), &.{ @intCast(ple.table_rows), 128 }, lseed + 0x401, 0.5);
+            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.key_proj", .{base}), 8192, 2048, lseed + 0x402, 0.008);
+            try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.value_proj", .{base}), 2048, 2048, lseed + 0x403, 0.008);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.norm_key.weight", .{base}), &.{2048}, 1.0);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.norm_query.weight", .{base}), &.{2048}, 1.0);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.norm_conv.weight", .{base}), &.{2048}, 1.0);
+            try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.conv1d.weight", .{base}), &.{ 8192, 2 }, lseed + 0x404, 0.15);
+        };
         try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.gate.weight", .{base}), &.{ 8, 2048 }, lseed + 0x301, 0.08);
         try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert_gate.weight", .{base}), &.{2048}, lseed + 0x311, 0.12);
         try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.shared_expert.gate_proj", .{base}), 512, 2048, lseed + 0x321, 0.008);
@@ -442,6 +464,13 @@ pub fn writeMtpPack(alloc: std.mem.Allocator, io: std.Io, dir: []const u8, optio
         }
     }
 
+    const st_path = try std.fs.path.join(alloc, &.{ dir, "model.safetensors" });
+    defer alloc.free(st_path);
+    if (options.ple != null) {
+        try writeSyntheticSafetensors(alloc, io, st_path, tensors.items);
+        return cfg_json;
+    }
+
     // BF16 `mtp.*` block (all K % 64 == 0) — quantized at load to Q4-G64 when `MLX_SERVE_QWEN4_MTP_Q4=1`.
     try addSynthBf16Tensor(alloc, &tensors, "mtp.pre_fc_norm_embedding.weight", &.{2048}, 1.0);
     try addSynthBf16Tensor(alloc, &tensors, "mtp.pre_fc_norm_hidden.weight", &.{8192}, 1.0);
@@ -467,8 +496,6 @@ pub fn writeMtpPack(alloc: std.mem.Allocator, io: std.Io, dir: []const u8, optio
     try addRandBf16(alloc, &tensors, "mtp.layers.0.mlp.experts.gate_up_proj.weight", &.{ 8, 1024, 2048 }, seed_base + 0x50D, 0.05);
     try addRandBf16(alloc, &tensors, "mtp.layers.0.mlp.experts.down_proj.weight", &.{ 8, 2048, 512 }, seed_base + 0x50E, 0.05);
 
-    const st_path = try std.fs.path.join(alloc, &.{ dir, "model.safetensors" });
-    defer alloc.free(st_path);
     try writeSyntheticSafetensors(alloc, io, st_path, tensors.items);
     return cfg_json;
 }

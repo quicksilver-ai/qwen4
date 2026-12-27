@@ -170,6 +170,15 @@ pub const LoadError = config.ParseError || error{
     BadMagic,
     UnsupportedVersion,
     TruncatedHeader,
+    TooManyEntries,
+    InvalidGgufValueType,
+    UnsupportedGgmlType,
+    InvalidTensorDims,
+    UnalignedBlockShape,
+    IntegerOverflow,
+    InvalidAlignment,
+    DuplicateTensorName,
+    IncompleteSplitSet,
     ConflictingShardMetadata,
     MissingRequiredMetadata,
     ContradictsTensorShape,
@@ -722,6 +731,70 @@ fn loadFromGgufPack(
 
     const primary_shard = gguf_names[0];
 
+    // 1b. Validate GGUF split set (#182 item 1): when `split.count` or `split.no` is present,
+    // parts must be exact `0..split.count-1` with no gaps, no duplicates, and no out-of-range
+    // `split.no`. Total tensor count vs `split.tensors.count` is verified right after indexing.
+    const MAX_SPLIT_COUNT: u32 = 4096;
+    var any_split_no = false;
+    var first_split_no_shard: []const u8 = primary_shard;
+    for (shards) |*sh| {
+        if (sh.gf.metadata.get("split.no") != null) {
+            if (!any_split_no) first_split_no_shard = sh.shard_name;
+            any_split_no = true;
+        }
+    }
+    const split_count_ent = merged.get("split.count");
+    if (any_split_no or split_count_ent != null) {
+        const sc_ent = split_count_ent orelse {
+            diag.setRefusalFmt("{s}: shard declares GGUF 'split.no' without 'split.count'", .{first_split_no_shard});
+            return error.IncompleteSplitSet;
+        };
+        const split_count = exactCastInt(u32, sc_ent.val) orelse {
+            diag.setRefusalFmt("{s}: invalid GGUF 'split.count' value (type {s})", .{ sc_ent.shard_name, @tagName(sc_ent.val) });
+            return error.MetadataOutOfRange;
+        };
+        if (split_count == 0 or split_count > MAX_SPLIT_COUNT) {
+            diag.setRefusalFmt("{s}: GGUF 'split.count'={d} out of supported range [1, {d}]", .{ sc_ent.shard_name, split_count, MAX_SPLIT_COUNT });
+            return error.MetadataOutOfRange;
+        }
+
+        const seen_by = try allocator.alloc(?[]const u8, split_count);
+        defer allocator.free(seen_by);
+        @memset(seen_by, null);
+
+        for (shards) |*sh| {
+            const no_val = sh.gf.metadata.get("split.no") orelse {
+                if (split_count == 1 and shards.len == 1) {
+                    seen_by[0] = sh.shard_name;
+                    continue;
+                }
+                diag.setRefusalFmt("{s}: missing GGUF 'split.no' in {d}-part split set", .{ sh.shard_name, split_count });
+                return error.IncompleteSplitSet;
+            };
+            const part_no = exactCastInt(u32, no_val) orelse {
+                diag.setRefusalFmt("{s}: invalid GGUF 'split.no' value (type {s})", .{ sh.shard_name, @tagName(no_val) });
+                return error.MetadataOutOfRange;
+            };
+            if (part_no >= split_count) {
+                diag.setRefusalFmt("{s}: GGUF 'split.no'={d} out of range for split.count={d}", .{ sh.shard_name, part_no, split_count });
+                return error.IncompleteSplitSet;
+            }
+            if (seen_by[part_no]) |prev_shard| {
+                diag.setRefusalFmt("duplicate GGUF split.no={d} in '{s}' and '{s}' (split.count={d})", .{ part_no, prev_shard, sh.shard_name, split_count });
+                return error.IncompleteSplitSet;
+            }
+            seen_by[part_no] = sh.shard_name;
+        }
+        for (seen_by, 0..) |present, part_idx| {
+            if (present == null) {
+                diag.setRefusalFmt("incomplete GGUF split set: missing part {d} of {d} (declared split.count={d}, found {d} shard(s))", .{
+                    part_idx, split_count, split_count, shards.len,
+                });
+                return error.IncompleteSplitSet;
+            }
+        }
+    }
+
     // 2. Architecture check (refusal 1: cannot identify model).
     const arch_ent = merged.get("general.architecture") orelse {
         diag.setRefusalFmt("{s}: missing required GGUF key 'general.architecture' (cannot identify model architecture)", .{primary_shard});
@@ -734,16 +807,48 @@ fn loadFromGgufPack(
     }
 
     // Index tensor shapes across all shards (reads headers only, zero weight payload I/O)
-    // so derivable keys follow tensor shapes and contradictions fail closed.
-    var idx = gguf_weights.indexGgufDir(allocator, model_dir) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.BadMagic => error.BadMagic,
-        error.UnsupportedVersion => error.UnsupportedVersion,
-        error.TruncatedHeader => error.TruncatedHeader,
-        error.NoGgufFound => error.NoGgufFound,
-        else => error.ShardReadFailed,
+    // preserving distinct errors and exact shard + tensor names (#182 item 2).
+    var idx_diag: gguf_weights.IndexDiag = .{};
+    var idx = gguf_weights.indexGgufDirWithDiag(allocator, model_dir, &idx_diag) catch |err| {
+        if (idx_diag.message().len > 0) {
+            diag.setRefusalFmt("{s}", .{idx_diag.message()});
+        } else {
+            diag.setRefusalFmt("{s}: failed to index GGUF shards ({s})", .{ primary_shard, @errorName(err) });
+        }
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.BadMagic => error.BadMagic,
+            error.UnsupportedVersion => error.UnsupportedVersion,
+            error.TruncatedHeader => error.TruncatedHeader,
+            error.TooManyEntries => error.TooManyEntries,
+            error.InvalidGgufValueType => error.InvalidGgufValueType,
+            error.UnsupportedGgmlType => error.UnsupportedGgmlType,
+            error.InvalidTensorDims => error.InvalidTensorDims,
+            error.UnalignedBlockShape => error.UnalignedBlockShape,
+            error.IntegerOverflow => error.IntegerOverflow,
+            error.InvalidAlignment => error.InvalidAlignment,
+            error.DuplicateTensorName => error.DuplicateTensorName,
+            error.NoGgufFound => error.NoGgufFound,
+            else => error.ShardReadFailed,
+        };
     };
     defer idx.deinit();
+
+    // Verify total indexed tensor count against `split.tensors.count` when declared (#182 item 1).
+    if (merged.get("split.tensors.count")) |stc_ent| {
+        const declared_tensors = exactCastInt(u64, stc_ent.val) orelse {
+            diag.setRefusalFmt("{s}: invalid GGUF 'split.tensors.count' value (type {s})", .{ stc_ent.shard_name, @tagName(stc_ent.val) });
+            return error.MetadataOutOfRange;
+        };
+        var indexed_tensors: u64 = 0;
+        for (idx.manifests) |m| indexed_tensors += m.tensors.len;
+        if (indexed_tensors != declared_tensors) {
+            diag.setRefusalFmt("{s}: GGUF split.tensors.count={d} does not match indexed tensor count {d} across {d} shard(s)", .{
+                stc_ent.shard_name, declared_tensors, indexed_tensors, idx.manifests.len,
+            });
+            return error.IncompleteSplitSet;
+        }
+    }
 
     // 3. Layer count (`block_count`, refusal 2: non-derivable).
     const block_count = readU32Key(&merged, "qwen4exp.block_count", diag) orelse {
@@ -1147,6 +1252,17 @@ fn loadFromGgufPack(
             }
         }
 
+        // Refuse `qwen4exp.ple.layers` when present with length != 1 (#182 item 3; matches
+        // `llama.cpp@3a4d30417d94` `qwen4exp.cpp:94-97`), keeping fallback when genuinely absent.
+        if (merged.get("qwen4exp.ple.layers")) |ple_ent| {
+            if (ple_ent.val == .array and ple_ent.val.array.len != 1) {
+                diag.setRefusalFmt("{s}: GGUF key 'qwen4exp.ple.layers' lists {d} layers, but only 1 PLE layer is supported", .{
+                    ple_ent.shard_name, ple_ent.val.array.len,
+                });
+                return error.MetadataOutOfRange;
+            }
+        }
+
         var tmp_ple_layer: [1]u64 = .{0};
         if (readArrayU64Fixed(&merged, "qwen4exp.ple.layers", .int32, &tmp_ple_layer, diag)) {
             const pl = std.math.cast(u32, tmp_ple_layer[0]) orelse {
@@ -1232,18 +1348,21 @@ fn loadFromGgufPack(
             });
             return error.MetadataOutOfRange;
         }
+        // Match `llama.cpp@3a4d30417d94` `qwen4exp.cpp:139-146`: PLE head vocab, offset, and
+        // offset + vocab must fit within INT32_MAX (#182 item 4).
+        const max_ple_i32: u64 = std.math.maxInt(i32);
         var max_end: u64 = 0;
         for (0..16) |i| {
-            if (vocabs[i] == 0 or vocabs[i] > std.math.maxInt(i64) or offsets[i] > std.math.maxInt(i64)) {
-                diag.setRefusalFmt("{s}: qwen4exp.ple head[{d}] vocab={d} offset={d} out of i64 range", .{ primary_shard, i, vocabs[i], offsets[i] });
+            if (vocabs[i] == 0 or vocabs[i] > max_ple_i32 or offsets[i] > max_ple_i32) {
+                diag.setRefusalFmt("{s}: qwen4exp.ple head[{d}] vocab={d} offset={d} out of INT32_MAX range", .{ primary_shard, i, vocabs[i], offsets[i] });
                 return error.MetadataOutOfRange;
             }
             const end = std.math.add(u64, offsets[i], vocabs[i]) catch {
                 diag.setRefusalFmt("{s}: qwen4exp.ple.head_offsets[{d}] + head_vocab_sizes[{d}] overflows u64", .{ primary_shard, i, i });
                 return error.IndexOutOfBounds;
             };
-            if (end > std.math.maxInt(i64)) {
-                diag.setRefusalFmt("{s}: qwen4exp.ple head[{d}] end {d} exceeds i64 range", .{ primary_shard, i, end });
+            if (end > max_ple_i32) {
+                diag.setRefusalFmt("{s}: qwen4exp.ple head[{d}] end {d} exceeds INT32_MAX ({d})", .{ primary_shard, i, end, max_ple_i32 });
                 return error.IndexOutOfBounds;
             }
             if (end > max_end) max_end = end;
@@ -1445,7 +1564,25 @@ const TestGgufBuilder = struct {
         }
     }
 
+    fn putU16(self: *TestGgufBuilder, k: []const u8, v: u16) !void {
+        try self.putKey(k, 2);
+        var b: [2]u8 = undefined;
+        std.mem.writeInt(u16, &b, v, .little);
+        try self.kvs.appendSlice(self.allocator, &b);
+    }
+
+    fn putI32(self: *TestGgufBuilder, k: []const u8, v: i32) !void {
+        try self.putKey(k, 5);
+        var b: [4]u8 = undefined;
+        std.mem.writeInt(i32, &b, v, .little);
+        try self.kvs.appendSlice(self.allocator, &b);
+    }
+
     fn addTensor(self: *TestGgufBuilder, name: []const u8, dims: []const u64, ggml_type: u32) !void {
+        return self.addTensorAt(name, dims, ggml_type, 0);
+    }
+
+    fn addTensorAt(self: *TestGgufBuilder, name: []const u8, dims: []const u64, ggml_type: u32, rel_offset: u64) !void {
         var b8: [8]u8 = undefined;
         var b4: [4]u8 = undefined;
         std.mem.writeInt(u64, &b8, name.len, .little);
@@ -1459,7 +1596,7 @@ const TestGgufBuilder = struct {
         }
         std.mem.writeInt(u32, &b4, ggml_type, .little);
         try self.tensors.appendSlice(self.allocator, &b4);
-        std.mem.writeInt(u64, &b8, 0, .little); // data_offset = 0
+        std.mem.writeInt(u64, &b8, rel_offset, .little);
         try self.tensors.appendSlice(self.allocator, &b8);
         self.tensor_count += 1;
     }
@@ -1811,6 +1948,343 @@ test "pack_config (#111): wrong numeric type exact conversion vs non-exact fallb
         try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "rope.freq_base") != null);
         try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "model.gguf") != null);
         try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "model-2.gguf") != null);
+    }
+}
+
+test "pack_config (#182 item 1): validates GGUF split set (missing part, duplicate split.no, out-of-range, split.tensors.count, valid 2-shard)" {
+    const a = std.testing.allocator;
+
+    // 1a. Missing part: only split.no=0 with split.count=2 -> IncompleteSplitSet naming missing part 1 and declared count 2.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+        defer a.free(dir_path);
+
+        var b: TestGgufBuilder = .{ .allocator = a };
+        defer b.deinit();
+        try b.putStr("general.architecture", "qwen4exp");
+        try b.putU32("qwen4exp.block_count", 4);
+        try b.putU16("split.no", 0);
+        try b.putU16("split.count", 2);
+        try b.putI32("split.tensors.count", 2);
+        try b.addTensor("token_embd.weight", &.{ 2048, 4 }, 2);
+        const bytes = try b.finish(a);
+        defer a.free(bytes);
+        try writeSparseGguf(tmp.dir, "qwen4-00001-of-00002.gguf", bytes);
+
+        var d: PackConfigDiag = .{ .emit_logs = false };
+        try std.testing.expectError(error.IncompleteSplitSet, loadPackConfig(a, dir_path, "", &d));
+        try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "part 1") != null);
+        try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "2") != null);
+    }
+
+    // 1b. Duplicate split.no across two shards -> IncompleteSplitSet naming duplicate part and both shard filenames.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+        defer a.free(dir_path);
+
+        var b1: TestGgufBuilder = .{ .allocator = a };
+        defer b1.deinit();
+        try b1.putStr("general.architecture", "qwen4exp");
+        try b1.putU32("qwen4exp.block_count", 4);
+        try b1.putU16("split.no", 0);
+        try b1.putU16("split.count", 2);
+        try b1.addTensor("token_embd.weight", &.{ 2048, 4 }, 2);
+        const s1 = try b1.finish(a);
+        defer a.free(s1);
+
+        var b2: TestGgufBuilder = .{ .allocator = a };
+        defer b2.deinit();
+        try b2.putU16("split.no", 0);
+        try b2.putU16("split.count", 2);
+        try b2.addTensor("blk.0.attn_qkv_gate.weight", &.{ 2048, 12288 }, 2);
+        const s2 = try b2.finish(a);
+        defer a.free(s2);
+
+        try writeSparseGguf(tmp.dir, "part-a.gguf", s1);
+        try writeSparseGguf(tmp.dir, "part-b.gguf", s2);
+        var d: PackConfigDiag = .{ .emit_logs = false };
+        try std.testing.expectError(error.IncompleteSplitSet, loadPackConfig(a, dir_path, "", &d));
+        try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "duplicate") != null);
+        try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "part-a.gguf") != null);
+        try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "part-b.gguf") != null);
+    }
+
+    // 1c. split.no >= split.count -> IncompleteSplitSet naming shard and split.no.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+        defer a.free(dir_path);
+
+        var b: TestGgufBuilder = .{ .allocator = a };
+        defer b.deinit();
+        try b.putStr("general.architecture", "qwen4exp");
+        try b.putU32("qwen4exp.block_count", 4);
+        try b.putU16("split.no", 2);
+        try b.putU16("split.count", 2);
+        try b.addTensor("token_embd.weight", &.{ 2048, 4 }, 2);
+        const bytes = try b.finish(a);
+        defer a.free(bytes);
+        try writeSparseGguf(tmp.dir, "bad-part.gguf", bytes);
+
+        var d: PackConfigDiag = .{ .emit_logs = false };
+        try std.testing.expectError(error.IncompleteSplitSet, loadPackConfig(a, dir_path, "", &d));
+        try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "bad-part.gguf") != null);
+    }
+
+    // 1d. split.tensors.count mismatch across complete 2-shard split -> IncompleteSplitSet naming declared vs indexed count.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+        defer a.free(dir_path);
+
+        var b1: TestGgufBuilder = .{ .allocator = a };
+        defer b1.deinit();
+        try b1.putStr("general.architecture", "qwen4exp");
+        try b1.putU32("qwen4exp.block_count", 4);
+        try b1.putU16("split.no", 0);
+        try b1.putU16("split.count", 2);
+        try b1.putI32("split.tensors.count", 99);
+        try b1.addTensor("token_embd.weight", &.{ 2048, 4 }, 2);
+        const s1 = try b1.finish(a);
+        defer a.free(s1);
+
+        var b2: TestGgufBuilder = .{ .allocator = a };
+        defer b2.deinit();
+        try b2.putU16("split.no", 1);
+        try b2.putU16("split.count", 2);
+        try b2.putI32("split.tensors.count", 99);
+        try b2.addTensor("blk.0.attn_qkv_gate.weight", &.{ 2048, 12288 }, 2);
+        const s2 = try b2.finish(a);
+        defer a.free(s2);
+
+        try writeSparseGguf(tmp.dir, "split-0.gguf", s1);
+        try writeSparseGguf(tmp.dir, "split-1.gguf", s2);
+        var d: PackConfigDiag = .{ .emit_logs = false };
+        try std.testing.expectError(error.IncompleteSplitSet, loadPackConfig(a, dir_path, "", &d));
+        try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "99") != null);
+        try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "2") != null);
+    }
+
+    // 1e. Valid complete 2-shard split matching published layout (split.no 0 & 1, split.count=2, split.tensors.count=2) -> opens cleanly.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+        defer a.free(dir_path);
+
+        var b1: TestGgufBuilder = .{ .allocator = a };
+        defer b1.deinit();
+        try b1.putStr("general.architecture", "qwen4exp");
+        try b1.putU32("qwen4exp.block_count", 4);
+        try b1.putU16("split.no", 0);
+        try b1.putU16("split.count", 2);
+        try b1.putI32("split.tensors.count", 2);
+        try b1.addTensor("token_embd.weight", &.{ 2048, 4 }, 2);
+        const s1 = try b1.finish(a);
+        defer a.free(s1);
+
+        var b2: TestGgufBuilder = .{ .allocator = a };
+        defer b2.deinit();
+        try b2.putU16("split.no", 1);
+        try b2.putU16("split.count", 2);
+        try b2.putI32("split.tensors.count", 2);
+        try b2.addTensor("blk.0.attn_qkv_gate.weight", &.{ 2048, 12288 }, 2);
+        const s2 = try b2.finish(a);
+        defer a.free(s2);
+
+        try writeSparseGguf(tmp.dir, "split-0.gguf", s1);
+        try writeSparseGguf(tmp.dir, "split-1.gguf", s2);
+        var d: PackConfigDiag = .{ .emit_logs = false };
+        var loaded = try loadPackConfig(a, dir_path, "", &d);
+        defer loaded.deinit(a);
+        try std.testing.expectEqual(@as(u32, 4), loaded.cfg.num_hidden_layers);
+    }
+}
+
+test "pack_config (#182 item 2): preserves distinct indexGgufDir errors with exact shard and tensor names" {
+    const a = std.testing.allocator;
+
+    // 2a. Truncated tensor payload past EOF -> TruncatedHeader naming shard + tensor.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+        defer a.free(dir_path);
+
+        var b: TestGgufBuilder = .{ .allocator = a };
+        defer b.deinit();
+        try b.putStr("general.architecture", "qwen4exp");
+        try b.putU32("qwen4exp.block_count", 4);
+        try b.addTensor("blk.0.trunc_tensor.weight", &.{ 2048, 64 }, 0); // f32 = 524 KiB, file is only ~200 B
+        const bytes = try b.finish(a);
+        defer a.free(bytes);
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "trunc-shard.gguf", .data = bytes });
+
+        var d: PackConfigDiag = .{ .emit_logs = false };
+        try std.testing.expectError(error.TruncatedHeader, loadPackConfig(a, dir_path, "", &d));
+        try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "trunc-shard.gguf") != null);
+        try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "blk.0.trunc_tensor.weight") != null);
+    }
+
+    // 2b. UnsupportedGgmlType -> distinct error naming shard + tensor.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+        defer a.free(dir_path);
+
+        var b: TestGgufBuilder = .{ .allocator = a };
+        defer b.deinit();
+        try b.putStr("general.architecture", "qwen4exp");
+        try b.putU32("qwen4exp.block_count", 4);
+        try b.addTensor("blk.2.weird_quant.weight", &.{ 2048, 4 }, 999);
+        const bytes = try b.finish(a);
+        defer a.free(bytes);
+        try writeSparseGguf(tmp.dir, "badtype-shard.gguf", bytes);
+
+        var d: PackConfigDiag = .{ .emit_logs = false };
+        try std.testing.expectError(error.UnsupportedGgmlType, loadPackConfig(a, dir_path, "", &d));
+        try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "badtype-shard.gguf") != null);
+        try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "blk.2.weird_quant.weight") != null);
+    }
+
+    // 2c. DuplicateTensorName across two shards -> distinct error naming shard + tensor.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+        defer a.free(dir_path);
+
+        var b1: TestGgufBuilder = .{ .allocator = a };
+        defer b1.deinit();
+        try b1.putStr("general.architecture", "qwen4exp");
+        try b1.putU32("qwen4exp.block_count", 4);
+        try b1.addTensor("blk.1.dup_tensor.weight", &.{ 2048, 4 }, 2);
+        const s1 = try b1.finish(a);
+        defer a.free(s1);
+
+        var b2: TestGgufBuilder = .{ .allocator = a };
+        defer b2.deinit();
+        try b2.addTensor("blk.1.dup_tensor.weight", &.{ 2048, 4 }, 2);
+        const s2 = try b2.finish(a);
+        defer a.free(s2);
+
+        try writeSparseGguf(tmp.dir, "dup-0.gguf", s1);
+        try writeSparseGguf(tmp.dir, "dup-1.gguf", s2);
+
+        var d: PackConfigDiag = .{ .emit_logs = false };
+        try std.testing.expectError(error.DuplicateTensorName, loadPackConfig(a, dir_path, "", &d));
+        try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "dup-1.gguf") != null);
+        try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "blk.1.dup_tensor.weight") != null);
+    }
+
+    // 2d. IntegerOverflow on tensor data_offset -> distinct error naming shard + tensor.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+        defer a.free(dir_path);
+
+        var b: TestGgufBuilder = .{ .allocator = a };
+        defer b.deinit();
+        try b.putStr("general.architecture", "qwen4exp");
+        try b.putU32("qwen4exp.block_count", 4);
+        try b.addTensorAt("blk.3.ovf_tensor.weight", &.{ 2048, 4 }, 2, std.math.maxInt(u64) - 8);
+        const bytes = try b.finish(a);
+        defer a.free(bytes);
+        try writeSparseGguf(tmp.dir, "ovf-shard.gguf", bytes);
+
+        var d: PackConfigDiag = .{ .emit_logs = false };
+        try std.testing.expectError(error.IntegerOverflow, loadPackConfig(a, dir_path, "", &d));
+        try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "ovf-shard.gguf") != null);
+        try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "blk.3.ovf_tensor.weight") != null);
+    }
+}
+
+test "pack_config (#182 item 3): refuses qwen4exp.ple.layers when present with len != 1 (0 or 2)" {
+    const a = std.testing.allocator;
+
+    for ([_][]const i32{ &.{}, &.{ 1, 3 } }) |bad_layers| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+        defer a.free(dir_path);
+
+        var b: TestGgufBuilder = .{ .allocator = a };
+        defer b.deinit();
+        try b.putStr("general.architecture", "qwen4exp");
+        try b.putU32("qwen4exp.block_count", 4);
+        try b.putI32Arr("qwen4exp.ple.layers", bad_layers);
+        try b.putU64Arr("qwen4exp.ple.layer_multipliers", &.{ 3, 5, 7 });
+        var offs: [16]u64 = undefined;
+        var vocs: [16]u64 = undefined;
+        for (0..16) |i| {
+            offs[i] = i * 64;
+            vocs[i] = 64;
+        }
+        try b.putU64Arr("qwen4exp.ple.head_offsets", &offs);
+        try b.putU64Arr("qwen4exp.ple.head_vocab_sizes", &vocs);
+        try b.addTensor("token_embd.weight", &.{ 2048, 4 }, 2);
+        try b.addTensor("per_layer_token_embd.weight", &.{ 128, 1024 }, 20);
+        try b.addTensor("blk.1.ple_key.weight", &.{ 2048, 8192 }, 30);
+        const bytes = try b.finish(a);
+        defer a.free(bytes);
+        try writeSparseGguf(tmp.dir, "ple-bad.gguf", bytes);
+
+        var d: PackConfigDiag = .{ .emit_logs = false };
+        try std.testing.expectError(error.MetadataOutOfRange, loadPackConfig(a, dir_path, "", &d));
+        try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "qwen4exp.ple.layers") != null);
+        try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "ple-bad.gguf") != null);
+    }
+}
+
+test "pack_config (#182 item 4): refuses PLE head offset, vocab, and offset+vocab exceeding INT32_MAX" {
+    const a = std.testing.allocator;
+    const i32_max: u64 = std.math.maxInt(i32);
+
+    const Case = struct {
+        off: u64,
+        voc: u64,
+        expected: LoadError,
+    };
+    const cases = [_]Case{
+        .{ .off = i32_max + 1, .voc = 16, .expected = error.MetadataOutOfRange },
+        .{ .off = 0, .voc = i32_max + 1, .expected = error.MetadataOutOfRange },
+        .{ .off = i32_max - 8, .voc = 16, .expected = error.IndexOutOfBounds },
+    };
+
+    for (cases) |tc| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+        defer a.free(dir_path);
+
+        var b: TestGgufBuilder = .{ .allocator = a };
+        defer b.deinit();
+        try b.putStr("general.architecture", "qwen4exp");
+        try b.putU32("qwen4exp.block_count", 4);
+        try b.putI32Arr("qwen4exp.ple.layers", &.{1});
+        try b.putU64Arr("qwen4exp.ple.layer_multipliers", &.{ 3, 5, 7 });
+        var offs: [16]u64 = @splat(0);
+        var vocs: [16]u64 = @splat(64);
+        offs[0] = tc.off;
+        vocs[0] = tc.voc;
+        try b.putU64Arr("qwen4exp.ple.head_offsets", &offs);
+        try b.putU64Arr("qwen4exp.ple.head_vocab_sizes", &vocs);
+        try b.addTensor("token_embd.weight", &.{ 2048, 4 }, 2);
+        const bytes = try b.finish(a);
+        defer a.free(bytes);
+        try writeSparseGguf(tmp.dir, "ple-i32.gguf", bytes);
+
+        var d: PackConfigDiag = .{ .emit_logs = false };
+        try std.testing.expectError(tc.expected, loadPackConfig(a, dir_path, "", &d));
+        try std.testing.expect(std.mem.indexOf(u8, d.refusal(), "INT32_MAX") != null);
     }
 }
 
