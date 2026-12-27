@@ -82,7 +82,7 @@ const RdnaHarness = struct {
         const hsaco_bytes = try std.Io.Dir.cwd().readFileAlloc(io, hsaco_path, allocator, .limited(64 * 1024 * 1024));
         defer allocator.free(hsaco_bytes);
 
-        // Verify all 77 required kernels' exact visible kernarg sizes against the real HSACO (#186).
+        // Verify all 78 required kernels' exact visible kernarg sizes against the real HSACO (#186).
         var mismatch: rdna_hsaco_abi.MismatchDetail = .{};
         rdna_hsaco_abi.verifyKernargSizes(
             allocator,

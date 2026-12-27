@@ -121,7 +121,7 @@ The engine looks for `qwen4_rdna_<chip>.hsaco` in the folder that holds `libqwen
 - A Quicksilver source checkout at the commit that `build.zig.zon` pins (see [Build](#build)).
 - `qsrv`, the serving command of Quicksilver. The [Usage](#usage) section also runs `qsrv`. Build it on the same Linux computer, in the Quicksilver checkout of [Build](#build) step 1. The section "Build it" of `packages/quickserve/README.md` in that checkout gives the build commands.
 
-The HSACO build script uses `clang-19`, `llvm-mc-19`, `ld.lld-19` and `llvm-readelf-19` if they are on your `PATH`. Otherwise it uses the names without `-19`. To use other tools, for example the LLVM tools of ROCm, set `CLANG`, `LLVM_MC`, `LD_LLD` and `LLVM_READELF` to their paths.
+The HSACO build script uses `clang-19` if it is on your `PATH`, otherwise `/opt/rocm/llvm/bin/clang` if present, otherwise `clang` on your `PATH`. It resolves `llvm-mc`, `ld.lld` and `llvm-readelf` from that same folder so all tools come from one toolchain. To override this selection, set `CLANG`, `LLVM_MC`, `LD_LLD` and `LLVM_READELF` to their paths.
 
 ### Model files
 
@@ -162,10 +162,16 @@ Run these commands from the root of this checkout. In the commands, `<chip>` is 
    git -C /path/to/quicksilver checkout <pinned-commit>
    ```
 
-2. Build the HSACO file for your chip. The command writes it into `zig-out/lib/`, the folder of the engine library.
+2. Build the HSACO file for your chip from the Quicksilver checkout at the exact commit pinned in `build.zig.zon`. The command writes it into `zig-out/lib/`, the folder of the engine library.
 
    ```bash
    scripts/build-rdna-hsaco.sh /path/to/quicksilver <chip> zig-out/lib/qwen4_rdna_<chip>.hsaco
+   ```
+
+   This form requires `zig` on your `PATH` so the script can generate `qs_fus__llm_greedy_argmax_f32` from the Quicksilver checkout. On a host without `zig`, export the generated unit once from this repo with `zig build rdna-argmax-unit` (`zig-out/share/qs_fus__llm_greedy_argmax_f32.qk.hpp`) and pass it as the fourth argument:
+
+   ```bash
+   scripts/build-rdna-hsaco.sh /path/to/quicksilver <chip> zig-out/lib/qwen4_rdna_<chip>.hsaco zig-out/share/qs_fus__llm_greedy_argmax_f32.qk.hpp
    ```
 
    The script assembles and compiles the AMD kernels of the Quicksilver checkout. It links them into one HSACO file. Then it checks that the file holds every kernel that the engine needs. On success, it prints a line that starts with `OK:`.
@@ -235,7 +241,7 @@ qsrv recipe show --engine ./zig-out/lib/libqwen4.so
 
 ### Run the AMD GPU test
 
-The GPU test `gpu-rdna-producer-domain` runs kernels from the HSACO file on an AMD GPU. It runs the MoE router, expert grouping and deduplication kernels, and the sparse-attention top-k kernel. It checks that every index that these kernels write is in its valid range. On a machine without a supported AMD GPU, the test fails.
+The GPU test `gpu-rdna-producer-domain` runs kernels from the HSACO file on an AMD GPU. It verifies every required kernel's HSACO kernarg size, runs the MoE router, expert grouping and deduplication kernels, the sparse-attention top-k kernel, the QSA pooling chain (`iprep -> pool_f16 -> score -> topk`), and the generated greedy argmax kernel (`qs_fus__llm_greedy_argmax_f32`). It checks that every index that these kernels write is in its valid range and that pooling and argmax match their host references. On a machine without a supported AMD GPU, the test fails.
 
 1. Build the test program.
 
