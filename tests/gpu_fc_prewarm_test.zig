@@ -1582,8 +1582,8 @@ test "MetalExecutor: served steps (M=1..12, M=16, MTP observe+draft, DFlash2) on
             .block_size = 8,
             .mask_token_id = 0,
             .num_target_layers = 2,
-            .conv_kernel_size = 4,
-            .conv_group_size = 128,
+            .conv_kernel_size = 2,
+            .conv_group_size = 16,
         };
         df2_cfg.target_layer_ids = @splat(0);
         df2_cfg.target_layer_ids[0] = 0;
@@ -1591,8 +1591,8 @@ test "MetalExecutor: served steps (M=1..12, M=16, MTP observe+draft, DFlash2) on
 
         const df2_ln = try m.bf16(&.{2048}, 1.0, 0.1);
         const df2_qk_n = try m.bf16(&.{128}, 1.0, 0.1);
-        const df2_cbase = try m.bf16(&.{ 2, 4, 2048 }, 0, 0.1);
-        const df2_cproj = try m.bf16(&.{ 128, 2048 }, 0, 0.05);
+        const df2_cbase = try m.bf16(&.{ 2, 2, 2048 }, 0, 0.1);
+        const df2_cproj = try m.bf16(&.{ 512, 2048 }, 0, 0.05);
         const df2_layers = try alloc.alloc(df2.DFlash2LayerWeights, 1);
         errdefer if (owns_raw) alloc.free(df2_layers);
         df2_layers[0] = .{
@@ -1615,6 +1615,7 @@ test "MetalExecutor: served steps (M=1..12, M=16, MTP observe+draft, DFlash2) on
             .hidden_norm = df2_ln,
             .norm = df2_ln,
             .layers = df2_layers,
+            .fc_pipelines_prewarmed = true,
         };
 
         const fast_caps = forward_dataflow.FastWeightCaps.fromWeights(&weights, true);

@@ -919,11 +919,14 @@ pub fn build(b: *std.Build) void {
     run_fc_prewarm.setCwd(b.path("."));
     b.step("gpu-fc-prewarm-parity", "Run load-time FC prewarm and fail-closed 12-family GPU parity tests (#73/#82)").dependOn(&run_fc_prewarm.step);
     b.step("gpu-fc-prewarm-compile", "Build gpu-fc-prewarm-parity without running it").dependOn(&b.addInstallArtifact(fc_prewarm_test, .{}).step);
+    const device_compile_step = b.step("gpu-device-compile", "Build gpu-device-parity without running it");
+    device_compile_step.dependOn(&b.addInstallArtifact(fc_prewarm_test, .{}).step);
     device_test_step.dependOn(&run_fc_prewarm.step);
     for ([_]*std.Build.Step.Compile{ model_group_gpu_test, executor_arena_test }) |t| {
         const run_t = b.addRunArtifact(t);
         run_t.setCwd(b.path("."));
         device_test_step.dependOn(&run_t.step);
+        device_compile_step.dependOn(&b.addInstallArtifact(t, .{}).step);
     }
     gpu_step.dependOn(device_test_step);
 
