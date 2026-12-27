@@ -183,6 +183,10 @@ test "qwen4 #37/#67 GPU E2E: >8K tokens oQ4e with MTP drafting on (engine_entry 
     probe_ctx.deinit();
     if (!ok_nax) return error.SkipZigTest;
 
+    // #146: a step that skips a faster path fails here instead of only warning.
+    qwen4.routes.forward_dataflow.setFallbackDebugModeForTest(.strict);
+    defer qwen4.routes.forward_dataflow.setFallbackDebugModeForTest(null);
+
     const prev_depth = SavedEnv.save("MLX_SERVE_QWEN4_MTP_DEPTH");
     defer prev_depth.restore();
     const prev_lad = SavedEnv.save("MLX_SERVE_QWEN4_ROUND_LADDER");
