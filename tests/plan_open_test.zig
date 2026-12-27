@@ -134,6 +134,76 @@ test "planOpen P14: plain embed_tokens one row short is refused in plan mode" {
     try testing.expect(std.mem.indexOf(u8, r.slice(), "embed_tokens") != null);
 }
 
+test "planOpen #170: a tensor whose shape or type config.json does not allow is refused by name" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l0 = "language_model.model.layers.0.";
+    const l1 = "language_model.model.layers.1.";
+    const Case = struct { name: []const u8, dtype: []const u8 = "BF16", shape: []const u64, err: anyerror = error.InvalidDimensions };
+    const cases = [_]Case{
+        .{ .name = l0 ++ "attn_hyper_connection.hc_norm.weight", .shape = &.{2048} },
+        .{ .name = l0 ++ "attn_hyper_connection.hc_norm.weight", .shape = &.{ 2048, 4 } },
+        .{ .name = l0 ++ "linear_attn.dt_bias", .shape = &.{4} },
+        .{ .name = l0 ++ "linear_attn.norm.weight", .shape = &.{16} },
+        .{ .name = l0 ++ "linear_attn.conv1d.weight", .shape = &.{ 4096, 1, 4 } },
+        .{ .name = l1 ++ "ple.norm_key.weight", .shape = &.{2048} },
+        .{ .name = "mtp.pre_fc_norm_hidden.weight", .shape = &.{2048} },
+        .{ .name = l1 ++ "ple.ple_embedding.ngram_embedding.shards.1.weight", .shape = &.{ 64, 128 }, .err = error.UnsupportedSafetensorsDType },
+    };
+    for (cases) |c| {
+        var built = try buildSmallIndex(a);
+        try putHeader(&built.idx, a, c.name, c.dtype, c.shape);
+        var r: mw.Refusal = .{};
+        try testing.expectError(c.err, mw.planServableWeights(testing.allocator, &built.idx, built.cfg, .oq4e, &built.qm, M5_ULTRA, &r));
+        try testing.expect(std.mem.startsWith(u8, r.slice(), c.name));
+    }
+
+    // The matrices of the pack are quantized: change the rows of all three tensors.
+    for ([_][]const u8{ "language_model.lm_head", "mtp.layers.0.mlp.shared_expert.gate_proj", l0 ++ "linear_attn.in_proj_b" }) |base| {
+        var built = try buildSmallIndex(a);
+        for ([_][]const u8{ "weight", "scales", "biases" }) |part| {
+            const name = try std.fmt.allocPrint(a, "{s}.{s}", .{ base, part });
+            const e = built.idx.get(name).?.entry;
+            try putHeader(&built.idx, a, name, e.dtype, &.{ e.shape[0] * 2, e.shape[1] });
+        }
+        var r: mw.Refusal = .{};
+        try testing.expectError(error.InvalidDimensions, mw.planServableWeights(testing.allocator, &built.idx, built.cfg, .oq4e, &built.qm, M5_ULTRA, &r));
+        const site = if (std.mem.eql(u8, base, "language_model.lm_head")) "lm_head" else base;
+        try testing.expect(std.mem.startsWith(u8, r.slice(), site));
+    }
+}
+
+test "planOpen #170: a PLE table with parts 0, 1 and 3 is refused and names part 2" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parts = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.";
+    for ([_]bool{ true, false }) |affine| {
+        var built = try buildSmallIndex(a);
+        const layer = "language_model.model.layers.1";
+        const kind = if (affine) "shards." else "shard_";
+        if (!affine) for ([_][]const u8{ "weight", "scales", "biases" }) |f| {
+            _ = built.idx.tensors.remove(try std.fmt.allocPrint(a, parts ++ "shards.0.{s}", .{f}));
+        };
+        for ([_]u32{ 0, 1, 3 }) |p| {
+            const base = try std.fmt.allocPrint(a, parts ++ "{s}{d}.", .{ kind, p });
+            if (affine) {
+                try putHeader(&built.idx, a, try std.fmt.allocPrint(a, "{s}weight", .{base}), "U32", &.{ 64, 16 });
+                try putHeader(&built.idx, a, try std.fmt.allocPrint(a, "{s}scales", .{base}), "BF16", &.{ 64, 4 });
+                try putHeader(&built.idx, a, try std.fmt.allocPrint(a, "{s}biases", .{base}), "BF16", &.{ 64, 4 });
+            } else {
+                try putHeader(&built.idx, a, try std.fmt.allocPrint(a, "{s}weight", .{base}), "BF16", &.{ 64, 128 });
+            }
+        }
+        const missing = try std.fmt.allocPrint(a, parts ++ "{s}2.weight", .{kind});
+        var r: mw.Refusal = .{};
+        try testing.expectError(error.TensorNotFound, qwen4.metal_weights.planWrappedPleTableAnyWithRefusal(&built.idx, layer, &r));
+        try testing.expect(std.mem.startsWith(u8, r.slice(), missing));
+        try testing.expectError(error.TensorNotFound, qwen4.metal_weights.collectPleDiskLayout(testing.allocator, &built.idx, layer));
+    }
+}
+
 test "planOpen P32: PLE tensors present when config has_ple=false is refused in plan mode" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -154,7 +224,7 @@ fn buildDFlash2Index(a: std.mem.Allocator, num_layers: u32, omit_key: ?[]const u
     var cfg: qwen4.drafter_dflash2.DFlash2Config = .{
         .num_hidden_layers = num_layers,
         .conv_kernel_size = 0,
-        .selector_rank = 0,
+        .selector_rank = 256,
     };
     _ = &cfg;
     var idx: ckpt.CheckpointIndex = .{
@@ -189,6 +259,9 @@ fn buildDFlash2Index(a: std.mem.Allocator, num_layers: u32, omit_key: ?[]const u
         try maybePut(&idx, a, omit_key, try std.fmt.allocPrint(a, "layers.{d}.mlp.up_proj.weight", .{li}), &.{ 6144, 2048 });
         try maybePut(&idx, a, omit_key, try std.fmt.allocPrint(a, "layers.{d}.mlp.down_proj.weight", .{li}), &.{ 2048, 6144 });
     }
+    try maybePut(&idx, a, omit_key, "candidate_selector.hidden_projection.weight", &.{ 256, 2048 });
+    try maybePut(&idx, a, omit_key, "candidate_selector.predecessor_codebook.weight", &.{ 512, 256 });
+    try maybePut(&idx, a, omit_key, "candidate_selector.successor_codebook.weight", &.{ 512, 256 });
     return .{ .idx = idx, .cfg = cfg };
 }
 
@@ -238,25 +311,30 @@ test "planOpen P12: DFlash2 wrong geometry (hidden=1024) and missing tensor are 
         try testing.expect(std.mem.indexOf(u8, r.slice(), "hidden=1024") != null);
     }
 
-    // A selector of a rank without kernels is refused at open. Rank 0 means no selector.
+    // Case 2: missing required tensor
+    {
+        const built = try buildDFlash2Index(a, 2, "layers.1.mlp.down_proj.weight");
+        try testing.expectError(
+            error.TensorNotFound,
+            qwen4.drafter_dflash2.planWeightsMeta(testing.allocator, &built.idx, built.cfg, .hint8, true, null),
+        );
+    }
+
+    // Case 3: drafter without candidate_selector (`selector_rank = 0`) is refused at plan with a clear message.
     {
         var built = try buildDFlash2Index(a, 2, null);
-        built.cfg.selector_rank = 128;
+        built.cfg.selector_rank = 0;
         var r: mw.Refusal = .{};
         try testing.expectError(
             error.UnsupportedDFlash2Geometry,
             qwen4.drafter_dflash2.planWeightsMeta(testing.allocator, &built.idx, built.cfg, .hint8, true, &r),
         );
-        try testing.expect(std.mem.indexOf(u8, r.slice(), "selector_rank=128") != null);
-        for ([_]u32{ 0, 256 }) |rank| {
-            built.cfg.selector_rank = rank;
-            try qwen4.drafter_dflash2.validateGeometry(built.cfg, null);
-        }
+        try testing.expect(std.mem.indexOf(u8, r.slice(), "candidate_selector") != null);
     }
 
-    // Case 2: missing required tensor
+    // Case 4: missing candidate_selector codebook tensor is refused at plan.
     {
-        const built = try buildDFlash2Index(a, 2, "layers.1.mlp.down_proj.weight");
+        const built = try buildDFlash2Index(a, 2, "candidate_selector.predecessor_codebook.weight");
         try testing.expectError(
             error.TensorNotFound,
             qwen4.drafter_dflash2.planWeightsMeta(testing.allocator, &built.idx, built.cfg, .hint8, true, null),
@@ -498,15 +576,18 @@ fn writeHintHeaderDir(
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.self_attn.indexer.q_layernorm.weight", .{lb}), .dtype = "BF16", .shape = &.{128} });
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.self_attn.indexer.k_layernorm.weight", .{lb}), .dtype = "BF16", .shape = &.{128} });
         } else {
-            try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_qkv", .{lb}), if (li == 1) layer1.qkv else 8192, 2048);
-            try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_z", .{lb}), if (li == 1) layer1.z else 4096, 2048);
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_a.weight", .{lb}), .dtype = "BF16", .shape = try a.dupe(u64, &.{ if (li == 1) layer1.a else 32, 2048 }) });
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_b.weight", .{lb}), .dtype = "BF16", .shape = &.{ 32, 2048 } });
-            try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.linear_attn.out_proj", .{lb}), 2048, 4096);
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.conv1d.weight", .{lb}), .dtype = "BF16", .shape = &.{ 8192, 4 } });
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.A_log", .{lb}), .dtype = "F32", .shape = &.{32} });
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.dt_bias", .{lb}), .dtype = "BF16", .shape = &.{32} });
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.norm.weight", .{lb}), .dtype = "BF16", .shape = &.{128} });
+            const g: GdnRows = if (li == 1) layer1 else .{};
+            const heads = try a.dupe(u64, &.{g.a});
+            const heads_mat = try a.dupe(u64, &.{ g.a, 2048 });
+            try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_qkv", .{lb}), g.qkv, 2048);
+            try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_z", .{lb}), g.z, 2048);
+            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_a.weight", .{lb}), .dtype = "BF16", .shape = heads_mat });
+            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_b.weight", .{lb}), .dtype = "BF16", .shape = heads_mat });
+            try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.linear_attn.out_proj", .{lb}), 2048, g.z);
+            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.conv1d.weight", .{lb}), .dtype = "BF16", .shape = try a.dupe(u64, &.{ g.qkv, 4 }) });
+            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.A_log", .{lb}), .dtype = "F32", .shape = heads });
+            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.dt_bias", .{lb}), .dtype = "BF16", .shape = heads });
+            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.norm.weight", .{lb}), .dtype = "BF16", .shape = try a.dupe(u64, &.{g.z / @max(g.a, 1)}) });
         }
         try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.mlp.gate.weight", .{lb}), .dtype = "BF16", .shape = &.{ num_experts, 2048 } });
         switch (expert_kind) {
@@ -533,9 +614,9 @@ fn writeHintHeaderDir(
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.ple_embedding.weight", .{lb}), .dtype = "BF16", .shape = &.{ 1_000_000, 128 } });
             try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.ple.key_proj", .{lb}), 8192, 2048);
             try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.ple.value_proj", .{lb}), 2048, 2048);
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.norm_key.weight", .{lb}), .dtype = "BF16", .shape = &.{2048} });
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.norm_query.weight", .{lb}), .dtype = "BF16", .shape = &.{2048} });
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.norm_conv.weight", .{lb}), .dtype = "BF16", .shape = &.{2048} });
+            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.norm_key.weight", .{lb}), .dtype = "BF16", .shape = &.{8192} });
+            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.norm_query.weight", .{lb}), .dtype = "BF16", .shape = &.{8192} });
+            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.norm_conv.weight", .{lb}), .dtype = "BF16", .shape = &.{8192} });
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.conv1d.weight", .{lb}), .dtype = "BF16", .shape = &.{ 8192, 2 } });
         }
     }
@@ -548,7 +629,7 @@ fn writeDFlash2HeaderDir(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, hidd
     const cfg_json = try std.fmt.allocPrint(a,
         \\{{"hidden_size":{d},"vocab_size":512,"num_hidden_layers":{d},"num_attention_heads":16,
         \\"num_key_value_heads":2,"head_dim":128,"intermediate_size":6144,"sliding_window":2048,
-        \\"block_size":8,"mask_token_id":1,"conv_kernel_size":0,"selector_rank":0,
+        \\"block_size":8,"mask_token_id":1,"conv_kernel_size":0,"selector_rank":256,
         \\"dflash_config":{{"target_layer_ids":[0,1,2]}}}}
     , .{ hidden_size, num_layers });
     try dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
@@ -575,6 +656,9 @@ fn writeDFlash2HeaderDir(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, hidd
         try maybeAdd(a, &entries, omit_key, try std.fmt.allocPrint(a, "layers.{d}.mlp.up_proj.weight", .{li}), &.{ 6144, 2048 });
         try maybeAdd(a, &entries, omit_key, try std.fmt.allocPrint(a, "layers.{d}.mlp.down_proj.weight", .{li}), &.{ 2048, 6144 });
     }
+    try maybeAdd(a, &entries, omit_key, "candidate_selector.hidden_projection.weight", &.{ 256, 2048 });
+    try maybeAdd(a, &entries, omit_key, "candidate_selector.predecessor_codebook.weight", &.{ 512, 256 });
+    try maybeAdd(a, &entries, omit_key, "candidate_selector.successor_codebook.weight", &.{ 512, 256 });
     try writeHeaderOnlySafetensors(a, dir, io, "model.safetensors", entries.items);
 }
 
@@ -732,7 +816,7 @@ test "planOpen (#44): GDN projection sizes that do not fit together, or differ b
         .{ .a = 32, .z = 4096, .qkv = 8192, .ok = true },
         .{ .a = 0, .z = 4096, .qkv = 8192, .ok = false },
         .{ .a = 32, .z = 0, .qkv = 8192, .ok = false },
-        .{ .a = 32, .z = 4100, .qkv = 8192, .ok = false },
+        .{ .a = 48, .z = 4096, .qkv = 8192, .ok = false },
         .{ .a = 32, .z = 4096, .qkv = 2048, .ok = false },
         .{ .a = 32, .z = 4096, .qkv = 4096, .ok = false },
         .{ .a = 32, .z = 4096, .qkv = 8200, .ok = false },
@@ -1066,23 +1150,11 @@ test "planOpen P21/P22: planOpen resolves norm_convention once and snapshots Loa
         try shard.setLength(io, 1 << 32);
     }
 
-    const prev_q2 = std.c.getenv("MLX_SERVE_QWEN4_Q2_LM_HEAD");
-    defer {
-        if (prev_q2) |v| _ = c_env.setenv("MLX_SERVE_QWEN4_Q2_LM_HEAD", v, 1) else _ = c_env.unsetenv("MLX_SERVE_QWEN4_Q2_LM_HEAD");
-    }
-    _ = c_env.setenv("MLX_SERVE_QWEN4_Q2_LM_HEAD", "0", 1);
-
-    var plan0 = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, 0, null, null, true, null, null);
-    defer plan0.deinit();
-    try testing.expect(plan0.resolved_cfg.norm_convention != .unknown);
-    try testing.expectEqual(plan0.resolved_cfg.norm_convention, plan0.load_opts.norm_convention_override);
-    try testing.expect(!plan0.load_opts.lm_head_q2_enabled.?);
-
-    _ = c_env.setenv("MLX_SERVE_QWEN4_Q2_LM_HEAD", "1", 1);
-    var plan1 = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, 0, null, null, true, null, null);
-    defer plan1.deinit();
-    try testing.expect(plan1.load_opts.lm_head_q2_enabled.?);
-    try testing.expect(plan1.weights_arena_bytes >= plan0.weights_arena_bytes);
+    var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 8192, 512, 1, 0, null, null, true, null, null);
+    defer plan.deinit();
+    try testing.expect(plan.resolved_cfg.norm_convention != .unknown);
+    try testing.expectEqual(plan.resolved_cfg.norm_convention, plan.load_opts.norm_convention_override);
+    try testing.expect(plan.weights_arena_bytes > 0);
 }
 
 test "planOpen P27: DFlash2 maxAppendScratchBytes and maxDraftScratchBytes scale with route and rows" {
@@ -2253,7 +2325,7 @@ fn writeHint8WithPleHeaderDir(
         try appendHcHint8(a, &entries, try std.fmt.allocPrint(a, "{s}.mlp_hyper_connection", .{lb}), true);
         if (li == 1) {
             try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.ple.key_proj", .{lb}), 8192, 2048);
-            try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.ple.value_proj", .{lb}), 8192, 2048);
+            try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.ple.value_proj", .{lb}), 2048, 2048);
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.norm_key.weight", .{lb}), .dtype = "BF16", .shape = &.{ 4, 2048 } });
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.norm_query.weight", .{lb}), .dtype = "BF16", .shape = &.{ 4, 2048 } });
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.norm_conv.weight", .{lb}), .dtype = "BF16", .shape = &.{ 4, 2048 } });
@@ -2600,38 +2672,28 @@ test "planOpen #144: oQ4e affine Q6-G64 lm_head_q2 bytes accounted in OpenPlan /
     const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
     const cfg = try qwen4.config.parseConfigJson(a, pack.config_json);
 
-    const prev_q2 = std.c.getenv("MLX_SERVE_QWEN4_Q2_LM_HEAD");
-    defer {
-        if (prev_q2) |v| _ = c_env.setenv("MLX_SERVE_QWEN4_Q2_LM_HEAD", v, 1) else _ = c_env.unsetenv("MLX_SERVE_QWEN4_Q2_LM_HEAD");
-    }
-
-    _ = c_env.setenv("MLX_SERVE_QWEN4_Q2_LM_HEAD", "0", 1);
-    var plan0 = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 4096, 512, 1, 0, null, null, true, null, null);
-    defer plan0.deinit();
-    try testing.expect(!plan0.load_opts.lm_head_q2_enabled.?);
-
-    _ = c_env.setenv("MLX_SERVE_QWEN4_Q2_LM_HEAD", "1", 1);
-    var plan1 = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 4096, 512, 1, 0, null, null, true, null, null);
-    defer plan1.deinit();
-    try testing.expect(plan1.load_opts.lm_head_q2_enabled.?);
+    var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .oq4e, 4096, 512, 1, 0, null, null, true, null, null);
+    defer plan.deinit();
 
     // Exact Q2-G64 shadow tensor bytes for `[VOCAB, K]`:
     //   wq_q2 [V, K/4] u8 + ws_q2 [V, K/64] f16 + wb_q2 [V, K/64] f16 + out_v_mask_{gemv,nax}
     const q2_expected_min: u64 = @as(u64, VOCAB) * (K / 4) + 2 * (@as(u64, VOCAB) * (K / 64) * 2);
-    try testing.expect(plan1.weights_arena_bytes >= plan0.weights_arena_bytes + q2_expected_min);
 
-    // Also verify exact 248,320 x 2,048 Q2-G64 shadow accounting matches planServableWeightsDetailed.
+    // Also verify Q2-G64 shadow accounting matches planServableWeightsDetailed.
     var idx = try ckpt.indexCheckpointDir(testing.allocator, model_dir);
     defer idx.deinit();
-    var p0 = try mw.planServableWeightsDetailed(testing.allocator, &idx, cfg, .oq4e, null, M5_ULTRA, .{ .lm_head_q2_enabled = false });
-    defer p0.deinit();
-    var p1 = try mw.planServableWeightsDetailed(testing.allocator, &idx, cfg, .oq4e, null, M5_ULTRA, .{ .lm_head_q2_enabled = true });
-    defer p1.deinit();
-    try testing.expect(p0.weights.lm_head_q2 == null);
-    try testing.expect(p1.weights.lm_head_q2 != null);
-    try testing.expectEqual(VOCAB, p1.weights.lm_head_q2.?.vocab);
-    try testing.expectEqual(K, p1.weights.lm_head_q2.?.k_dim);
-    try testing.expect(p1.planned_bytes >= p0.planned_bytes + q2_expected_min);
+    var p = try mw.planServableWeightsDetailed(testing.allocator, &idx, cfg, .oq4e, null, M5_ULTRA, .{});
+    defer p.deinit();
+    try testing.expect(p.weights.lm_head_q2 != null);
+    const lq2 = p.weights.lm_head_q2.?;
+    try testing.expectEqual(VOCAB, lq2.vocab);
+    try testing.expectEqual(K, lq2.k_dim);
+    const q2_actual: u64 = lq2.wq_q2.nbytes() + lq2.ws_q2.nbytes() + lq2.wb_q2.nbytes() +
+        (if (lq2.out_v_mask_gemv) |t| t.nbytes() else 0) +
+        (if (lq2.out_v_mask_nax) |t| t.nbytes() else 0);
+    try testing.expect(q2_actual >= q2_expected_min);
+    try testing.expect(p.planned_bytes >= q2_actual);
+    try testing.expect(plan.weights_arena_bytes >= p.planned_bytes);
 }
 
 test "planOpen (#139): single-owner MTP scratch covers HINT8/oQ4e prefill observe while keeping MTP-off memory unchanged" {

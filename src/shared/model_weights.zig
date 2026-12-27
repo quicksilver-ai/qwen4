@@ -234,21 +234,6 @@ pub fn mtpQ4Enabled() bool {
     return true;
 }
 
-/// Reads `MLX_SERVE_QWEN4_Q2_LM_HEAD` (default `true`; `"0"`, `"false"`, `"no"`, `"off"` disables it).
-pub fn q2LmHeadEnabled() bool {
-    if (std.c.getenv("MLX_SERVE_QWEN4_Q2_LM_HEAD")) |raw| {
-        const s = std.mem.trim(u8, std.mem.sliceTo(raw, 0), " \t\r\n");
-        if (std.mem.eql(u8, s, "0") or
-            std.ascii.eqlIgnoreCase(s, "false") or
-            std.ascii.eqlIgnoreCase(s, "no") or
-            std.ascii.eqlIgnoreCase(s, "off"))
-        {
-            return false;
-        }
-    }
-    return true;
-}
-
 pub const LmHeadQ2 = struct {
     wq_q2: qs.Tensor,
     ws_q2: qs.Tensor,
@@ -370,7 +355,6 @@ pub const Refusal = mw.Refusal;
 
 /// Options resolved once in `planOpen` and passed identically to plan and load (P21, P22).
 pub const LoadOptions = struct {
-    lm_head_q2_enabled: ?bool = null,
     mtp_q4_enabled: ?bool = null,
     load_ple_table_resident: bool = true,
     norm_convention_override: ?config.NormConvention = null,
@@ -2995,58 +2979,163 @@ const LinearUse = enum {
     shared_gate,
 };
 
-const LinearSite = struct { field: []const u8, suffix: []const u8, use: LinearUse = .dense };
+/// A size that a tensor must have. The kernels take sizes from here and read the tensor without a
+/// further check, so a tensor of another shape would be read past its end.
+const Dim = enum {
+    /// Not checked here: a join of checked parts, or a size that the engine takes from the tensor.
+    any,
+    one,
+    hc,
+    hidden,
+    /// `hc * hidden`.
+    streams,
+    lowrank,
+    vocab,
+    experts,
+    shared,
+    /// Queries of all heads, and the same with their gate.
+    query,
+    gated_query,
+    kv,
+    head,
+    index_key,
+    index_query_key,
+    /// Linear attention sizes. `config.json` does not give them to the engine; the projections do.
+    gdn_heads,
+    gdn_key,
+    gdn_gate,
+    gdn_qkv,
+    /// Columns of `ple.key_proj`.
+    ple_width,
 
-/// Checkpoint name and kernel of every matrix field. `checkBlock` does not compile when a block has a
-/// `LinearTensor` field that is missing here, so a new matrix cannot load unchecked.
+    const Sizes = std.EnumArray(Dim, u32);
+
+    fn sizes(cfg: config.Config) Sizes {
+        const hc = @max(cfg.hc_count, 1);
+        const query = cfg.num_attention_heads * cfg.head_dim;
+        const index_key = @max(cfg.qsa.head_dim, 128);
+        var s: Sizes = .initFill(0);
+        s.set(.one, 1);
+        s.set(.hc, hc);
+        s.set(.hidden, cfg.hidden_size);
+        s.set(.streams, hc * cfg.hidden_size);
+        s.set(.lowrank, cfg.hc_lowrank);
+        s.set(.vocab, cfg.vocab_size);
+        s.set(.experts, cfg.num_experts);
+        s.set(.shared, if (cfg.shared_expert_intermediate_size > 0) cfg.shared_expert_intermediate_size else cfg.moe_intermediate_size);
+        s.set(.query, query);
+        s.set(.gated_query, 2 * query);
+        s.set(.kv, cfg.num_key_value_heads * cfg.head_dim);
+        s.set(.head, cfg.head_dim);
+        s.set(.index_key, index_key);
+        s.set(.index_query_key, (@max(cfg.qsa.n_heads, 1) + 1) * index_key);
+        return s;
+    }
+};
+
+const LinearSite = struct { field: []const u8, suffix: []const u8, rows: Dim, cols: Dim, use: LinearUse = .dense };
+
+/// Checkpoint name, shape and kernel of every matrix field. `checkBlock` does not compile when a block
+/// has a `LinearTensor` field that is missing here, so a new matrix cannot load unchecked.
 fn linearSites(comptime Block: type) []const LinearSite {
     return switch (Block) {
         HcTensorBlock => &.{
-            .{ .field = "down", .suffix = ".input_mix_weight_down" },
-            .{ .field = "up", .suffix = ".input_mix_weight_up" },
-            .{ .field = "inject", .suffix = ".block_inject_weight" },
+            .{ .field = "down", .suffix = ".input_mix_weight_down", .rows = .lowrank, .cols = .streams },
+            .{ .field = "up", .suffix = ".input_mix_weight_up", .rows = .streams, .cols = .lowrank },
+            .{ .field = "inject", .suffix = ".block_inject_weight", .rows = .hc, .cols = .streams },
         },
         GdnTensorBlock => &.{
-            .{ .field = "in_proj_qkv", .suffix = ".linear_attn.in_proj_qkv" },
-            .{ .field = "in_proj_z", .suffix = ".linear_attn.in_proj_z" },
-            .{ .field = "in_proj_a", .suffix = ".linear_attn.in_proj_a" },
-            .{ .field = "in_proj_b", .suffix = ".linear_attn.in_proj_b" },
-            .{ .field = "in_proj_qkvz", .suffix = ".linear_attn.in_proj_{qkv,z}" },
-            .{ .field = "in_proj_ab", .suffix = ".linear_attn.in_proj_{a,b}" },
-            .{ .field = "out_proj", .suffix = ".linear_attn.out_proj" },
+            .{ .field = "in_proj_qkv", .suffix = ".linear_attn.in_proj_qkv", .rows = .gdn_qkv, .cols = .hidden },
+            .{ .field = "in_proj_z", .suffix = ".linear_attn.in_proj_z", .rows = .gdn_gate, .cols = .hidden },
+            .{ .field = "in_proj_a", .suffix = ".linear_attn.in_proj_a", .rows = .gdn_heads, .cols = .hidden },
+            .{ .field = "in_proj_b", .suffix = ".linear_attn.in_proj_b", .rows = .gdn_heads, .cols = .hidden },
+            .{ .field = "in_proj_qkvz", .suffix = ".linear_attn.in_proj_{qkv,z}", .rows = .any, .cols = .hidden },
+            .{ .field = "in_proj_ab", .suffix = ".linear_attn.in_proj_{a,b}", .rows = .any, .cols = .hidden },
+            .{ .field = "out_proj", .suffix = ".linear_attn.out_proj", .rows = .hidden, .cols = .gdn_gate },
         },
         FullAttnTensorBlock => &.{
-            .{ .field = "q_proj", .suffix = ".self_attn.q_proj" },
-            .{ .field = "k_proj", .suffix = ".self_attn.k_proj" },
-            .{ .field = "v_proj", .suffix = ".self_attn.v_proj" },
-            .{ .field = "o_proj", .suffix = ".self_attn.o_proj" },
-            .{ .field = "idx_qk", .suffix = ".self_attn.indexer.index_qk_proj" },
-            .{ .field = "joined_qkvi", .suffix = ".self_attn.{q,k,v,index_qk}_proj" },
+            .{ .field = "q_proj", .suffix = ".self_attn.q_proj", .rows = .gated_query, .cols = .hidden },
+            .{ .field = "k_proj", .suffix = ".self_attn.k_proj", .rows = .kv, .cols = .hidden },
+            .{ .field = "v_proj", .suffix = ".self_attn.v_proj", .rows = .kv, .cols = .hidden },
+            .{ .field = "o_proj", .suffix = ".self_attn.o_proj", .rows = .hidden, .cols = .query },
+            .{ .field = "idx_qk", .suffix = ".self_attn.indexer.index_qk_proj", .rows = .index_query_key, .cols = .hidden },
+            .{ .field = "joined_qkvi", .suffix = ".self_attn.{q,k,v,index_qk}_proj", .rows = .any, .cols = .hidden },
         },
         MoeTensorBlock => &.{
-            .{ .field = "router", .suffix = ".mlp.gate", .use = .router },
-            .{ .field = "shared_gate", .suffix = ".mlp.shared_expert.gate_proj" },
-            .{ .field = "shared_up", .suffix = ".mlp.shared_expert.up_proj" },
-            .{ .field = "shared_gate_up", .suffix = ".mlp.shared_expert.{gate,up}_proj" },
-            .{ .field = "shared_down", .suffix = ".mlp.shared_expert.down_proj" },
-            .{ .field = "shared_expert_gate", .suffix = ".mlp.shared_expert_gate", .use = .shared_gate },
+            .{ .field = "router", .suffix = ".mlp.gate", .rows = .experts, .cols = .hidden, .use = .router },
+            .{ .field = "shared_gate", .suffix = ".mlp.shared_expert.gate_proj", .rows = .shared, .cols = .hidden },
+            .{ .field = "shared_up", .suffix = ".mlp.shared_expert.up_proj", .rows = .shared, .cols = .hidden },
+            .{ .field = "shared_gate_up", .suffix = ".mlp.shared_expert.{gate,up}_proj", .rows = .any, .cols = .hidden },
+            .{ .field = "shared_down", .suffix = ".mlp.shared_expert.down_proj", .rows = .hidden, .cols = .shared },
+            .{ .field = "shared_expert_gate", .suffix = ".mlp.shared_expert_gate", .rows = .one, .cols = .hidden, .use = .shared_gate },
         },
         PleLayerTensors => &.{
-            .{ .field = "key_proj", .suffix = ".ple.key_proj" },
-            .{ .field = "value_proj", .suffix = ".ple.value_proj" },
-            .{ .field = "joined_kv", .suffix = ".ple.{key,value}_proj" },
+            .{ .field = "key_proj", .suffix = ".ple.key_proj", .rows = .streams, .cols = .ple_width },
+            .{ .field = "value_proj", .suffix = ".ple.value_proj", .rows = .hidden, .cols = .ple_width },
+            .{ .field = "joined_kv", .suffix = ".ple.{key,value}_proj", .rows = .any, .cols = .ple_width },
         },
         MtpTensorBlock => &.{
-            .{ .field = "fc_emb", .suffix = ".fc_embedding" },
-            .{ .field = "fc_hid", .suffix = ".fc_hidden", .use = .per_stream },
-            .{ .field = "idx_k", .suffix = ".layers.0.self_attn.indexer.index_k_proj" },
+            .{ .field = "fc_emb", .suffix = ".fc_embedding", .rows = .hidden, .cols = .hidden },
+            // `loadMtpBlock` accepts one stream or all of them as columns.
+            .{ .field = "fc_hid", .suffix = ".fc_hidden", .rows = .hidden, .cols = .any, .use = .per_stream },
+            .{ .field = "idx_k", .suffix = ".layers.0.self_attn.indexer.index_k_proj", .rows = .index_key, .cols = .hidden },
         },
         LoadedQwen4Weights => &.{
-            .{ .field = "lm_head", .suffix = "lm_head" },
+            .{ .field = "lm_head", .suffix = "lm_head", .rows = .vocab, .cols = .hidden },
         },
         LayerTensors => &.{},
         else => @compileError("no linear sites for " ++ @typeName(Block)),
     };
+}
+
+const PlainSite = struct { field: []const u8, suffix: []const u8, rows: Dim = .one, cols: Dim };
+
+/// Checkpoint name and shape of every tensor that is not a matrix, with the same compile-time rule.
+/// Optional fields are copies that the loader makes from tensors listed here.
+fn plainSites(comptime Block: type) []const PlainSite {
+    return switch (Block) {
+        HcTensorBlock => &.{
+            .{ .field = "hc_norm", .suffix = ".hc_norm.weight", .rows = .hc, .cols = .hidden },
+        },
+        GdnTensorBlock => &.{
+            .{ .field = "conv1d_w", .suffix = ".linear_attn.conv1d.weight", .rows = .gdn_qkv, .cols = .any },
+            .{ .field = "a_log", .suffix = ".linear_attn.A_log", .cols = .gdn_heads },
+            .{ .field = "dt_bias", .suffix = ".linear_attn.dt_bias", .cols = .gdn_heads },
+            .{ .field = "norm_w", .suffix = ".linear_attn.norm.weight", .cols = .gdn_key },
+        },
+        FullAttnTensorBlock => &.{
+            .{ .field = "q_norm", .suffix = ".self_attn.q_norm.weight", .cols = .head },
+            .{ .field = "k_norm", .suffix = ".self_attn.k_norm.weight", .cols = .head },
+            .{ .field = "idx_q_norm", .suffix = ".self_attn.indexer.q_layernorm.weight", .cols = .index_key },
+            .{ .field = "idx_k_norm", .suffix = ".self_attn.indexer.k_layernorm.weight", .cols = .index_key },
+        },
+        PleLayerTensors => &.{
+            .{ .field = "norm_key", .suffix = ".ple.norm_key.weight", .rows = .hc, .cols = .hidden },
+            .{ .field = "norm_query", .suffix = ".ple.norm_query.weight", .rows = .hc, .cols = .hidden },
+            .{ .field = "norm_conv", .suffix = ".ple.norm_conv.weight", .rows = .hc, .cols = .hidden },
+            .{ .field = "conv_w", .suffix = ".ple.conv1d.weight", .rows = .streams, .cols = .any },
+        },
+        MtpTensorBlock => &.{
+            .{ .field = "pre_norm_emb", .suffix = ".pre_fc_norm_embedding.weight", .cols = .hidden },
+            .{ .field = "pre_norm_hid", .suffix = ".pre_fc_norm_hidden.weight", .rows = .hc, .cols = .hidden },
+        },
+        MoeTensorBlock, LoadedQwen4Weights, LayerTensors => &.{},
+        else => @compileError("no plain sites for " ++ @typeName(Block)),
+    };
+}
+
+fn linearRows(lt: LinearTensor) u32 {
+    return switch (lt) {
+        .bf16 => |w| if (w.ndim == 1) 1 else @intCast(w.shape[0]),
+        .hint8 => |h8| @intCast(h8.w_q.shape[0]),
+        .q4_g64 => |q4| @intCast(q4.w_q.shape[0]),
+        .affine => |af| @intCast(af.w_q.shape[0]),
+    };
+}
+
+fn refuseShape(refusal_out: ?*Refusal, base: []const u8, suffix: []const u8, have: []const i32, rows: u32, cols: u32) LoadModelError {
+    Refusal.setOpt(refusal_out, "{s}{s}: shape {any}, expected [{d}, {d}]", .{ base, suffix, have, rows, cols });
+    return error.InvalidDimensions;
 }
 
 const ServeCheck = struct {
@@ -3056,16 +3145,22 @@ const ServeCheck = struct {
     hc: u32,
     splitk_floats: i32,
     refusal: ?*Refusal = null,
+    sizes: Dim.Sizes,
     /// Shapes already accepted: a pack repeats about 15 of them over 40 layers.
     seen: [64][5]u32 = undefined,
     seen_len: usize = 0,
 
     fn checkBlock(self: *ServeCheck, comptime Block: type, block: *const Block, base: []const u8) LoadModelError!void {
-        const sites = comptime linearSites(Block);
         const info = @typeInfo(Block).@"struct";
         inline for (info.field_names, info.field_types) |name, T| {
+            if (T == qs.Tensor) {
+                const site = comptime for (plainSites(Block)) |s| {
+                    if (std.mem.eql(u8, s.field, name)) break s;
+                } else @compileError("add " ++ @typeName(Block) ++ "." ++ name ++ " to plainSites");
+                try self.checkPlain(base, site, @field(block, name));
+            }
             if (T != LinearTensor and T != ?LinearTensor) continue;
-            const site = comptime for (sites) |s| {
+            const site = comptime for (linearSites(Block)) |s| {
                 if (std.mem.eql(u8, s.field, name)) break s;
             } else @compileError("add " ++ @typeName(Block) ++ "." ++ name ++ " to linearSites");
             const lt: ?LinearTensor = @field(block, name);
@@ -3073,7 +3168,54 @@ const ServeCheck = struct {
         }
     }
 
+    /// A tensor of `[rows, cols]` may also be stored flat.
+    fn checkPlain(self: *const ServeCheck, base: []const u8, site: PlainSite, t: qs.Tensor) LoadModelError!void {
+        const rows = self.sizes.get(site.rows);
+        const cols = self.sizes.get(site.cols);
+        const have = t.shape[0..t.ndim];
+        const ok = switch (have.len) {
+            1 => site.cols != .any and have[0] == @as(i64, rows) * cols,
+            2 => have[0] == rows and (site.cols == .any or have[1] == cols),
+            else => false,
+        };
+        if (!ok) return refuseShape(self.refusal, base, site.suffix, have, rows, cols);
+    }
+
+    fn checkMatrixShape(self: *const ServeCheck, base: []const u8, site: LinearSite, lt: LinearTensor) LoadModelError!void {
+        // The HINT8 loader stores the router transposed.
+        const transposed = site.use == .router and self.active_route == .hint8 and lt == .bf16;
+        const have_rows = linearRows(lt);
+        const have_cols: u32 = if (lt == .bf16 and lt.bf16.ndim == 1) @intCast(lt.bf16.shape[0]) else linearInCols(lt);
+        const rows = if (site.rows == .any) have_rows else self.sizes.get(if (transposed) site.cols else site.rows);
+        const cols = if (site.cols == .any) have_cols else self.sizes.get(if (transposed) site.rows else site.cols);
+        if (rows != have_rows or cols != have_cols) {
+            return refuseShape(self.refusal, base, site.suffix, &.{ @intCast(have_rows), @intCast(have_cols) }, rows, cols);
+        }
+    }
+
+    fn checkExperts(self: *const ServeCheck, base: []const u8, ex: RoutedExpertsTensor, cfg: config.Config) LoadModelError!void {
+        // `per`: columns in one stored element.
+        const gu: qs.Tensor, const dn: qs.Tensor, const per: u32 = switch (ex) {
+            .hint4l => |x| .{ x.gu_w, x.dn_w, 2 },
+            .hint8 => |x| .{ x.gu_w, x.dn_w, 1 },
+            .q4_g64 => |x| .{ x.gu_w, x.dn_w, 8 },
+            .bf16 => |x| .{ x.gu_w, x.dn_w, 1 },
+        };
+        const inter = cfg.moe_intermediate_size;
+        const want = [2][3]u32{
+            .{ cfg.num_experts, 2 * inter, cfg.hidden_size / per },
+            .{ cfg.num_experts, cfg.hidden_size, inter / per },
+        };
+        for ([_]qs.Tensor{ gu, dn }, want, [_][]const u8{ "gate_up_proj", "down_proj" }) |t, w, name| {
+            const have = t.shape[0..t.ndim];
+            if (have.len == 3 and have[0] == w[0] and have[1] == w[1] and have[2] == w[2]) continue;
+            Refusal.setOpt(self.refusal, "{s}.mlp.experts.{s}: shape {any}, expected {any}", .{ base, name, have, w });
+            return error.InvalidDimensions;
+        }
+    }
+
     fn checkLinear(self: *ServeCheck, base: []const u8, site: LinearSite, lt: LinearTensor) LoadModelError!void {
+        try self.checkMatrixShape(base, site, lt);
         switch (site.use) {
             .router => {
                 if (lt != .bf16) return refuse(self.refusal, base, site.suffix, lt, "the router kernels read bf16 only", .{});
@@ -3183,6 +3325,7 @@ fn checkServable(w: *const LoadedQwen4Weights, cfg: config.Config, limits: Serve
         .hc = hc,
         .splitk_floats = linear_dispatch.TRUNK_SPLITK_FLOATS,
         .refusal = refusal_out,
+        .sizes = Dim.sizes(cfg),
     };
     try trunk.checkBlock(LoadedQwen4Weights, w, "");
     try trunk.checkBlock(HcTensorBlock, &w.final_mixer, try joinName(&nb, w.prefix, ".hyper_connection_mixer"));
@@ -3192,11 +3335,23 @@ fn checkServable(w: *const LoadedQwen4Weights, cfg: config.Config, limits: Serve
         try trunk.checkBlock(HcTensorBlock, &l.hc_attn, try joinName(&nb, base, ".attn_hyper_connection"));
         try trunk.checkBlock(HcTensorBlock, &l.hc_mlp, try joinName(&nb, base, ".mlp_hyper_connection"));
         switch (l.attn) {
-            .linear => |*g| try trunk.checkBlock(GdnTensorBlock, g, base),
+            .linear => |*g| {
+                const heads = linearRows(g.in_proj_a);
+                const gate = linearRows(g.in_proj_z);
+                trunk.sizes.set(.gdn_heads, heads);
+                trunk.sizes.set(.gdn_gate, gate);
+                trunk.sizes.set(.gdn_key, gate / @max(heads, 1));
+                trunk.sizes.set(.gdn_qkv, linearRows(g.in_proj_qkv));
+                try trunk.checkBlock(GdnTensorBlock, g, base);
+            },
             .full => |*f| try trunk.checkBlock(FullAttnTensorBlock, f, base),
         }
         try trunk.checkBlock(MoeTensorBlock, &l.moe, base);
-        if (l.ple) |*p| try trunk.checkBlock(PleLayerTensors, p, base);
+        try trunk.checkExperts(base, l.moe.experts, cfg);
+        if (l.ple) |*p| {
+            trunk.sizes.set(.ple_width, linearInCols(p.key_proj));
+            try trunk.checkBlock(PleLayerTensors, p, base);
+        }
     }
     if (w.mtp) |*t| {
         const base = try joinName(&lb, t.prefix, ".layers.0");
@@ -3217,6 +3372,7 @@ fn checkServable(w: *const LoadedQwen4Weights, cfg: config.Config, limits: Serve
         try mtp.checkBlock(HcTensorBlock, &t.hc_mlp, hc_mlp_name);
         try mtp.checkBlock(FullAttnTensorBlock, &t.self_attn, base);
         try mtp.checkBlock(MoeTensorBlock, &t.moe, base);
+        try mtp.checkExperts(base, t.moe.experts, cfg);
 
         // 2. MTP draft steps (`encodeMtpDraftChain` passes zero split-K scratch for 1..hc rows; P30).
         var mtp_draft = trunk;
@@ -3569,10 +3725,7 @@ fn loadModelWeightsWithSink(
     bytes += suppress_mask_gpu.nbytes();
 
     var lm_head_q2_opt: ?LmHeadQ2 = null;
-    const use_q2_lm_head = opts.lm_head_q2_enabled orelse q2LmHeadEnabled();
-    const q2_lm_dims: ?struct { vocab: u32, k: u32 } = if (!use_q2_lm_head)
-        null
-    else if (lm_head == .hint8)
+    const q2_lm_dims: ?struct { vocab: u32, k: u32 } = if (lm_head == .hint8)
         .{ .vocab = @intCast(lm_head.hint8.w_q.shape[0]), .k = @intCast(lm_head.hint8.w_q.shape[1]) }
     else if (active_route == .oq4e and isAffineQ6G64(lm_head))
         .{

@@ -491,10 +491,21 @@ fn encodeHcGroupNorm(
     enc.memoryBarrierBuffers();
 }
 
-fn viewAs(t: qs.Tensor, dims: []const i32, dtype: qs.DType) qs.Error!qs.Tensor {
+/// Contiguous view of the start of `t`. Refuses a view that is larger than `t`: a kernel would read
+/// the tensors after it.
+pub fn viewAs(t: qs.Tensor, dims: []const i32, dtype: qs.DType) qs.Error!qs.Tensor {
     var v = try qs.Tensor.initContiguous(t.mtlBuf(), t.byteOffset(), t.hostPtr(), dims, dtype);
+    if (v.nbytes() > t.nbytes()) return error.InvalidShape;
     v.owner = t.owner;
     return v;
+}
+
+test "forward_dataflow: viewAs refuses a view larger than its source (#170)" {
+    var storage: [8]u16 = @splat(0);
+    const t = try qs.Tensor.initContiguous(null, 0, @ptrCast(&storage), &.{8}, .bfloat16);
+    try std.testing.expectEqual(@as(i32, 4), (try viewAs(t, &.{ 2, 4 }, .bfloat16)).shape[1]);
+    try std.testing.expectError(error.InvalidShape, viewAs(t, &.{ 1, 4, 8 }, .bfloat16));
+    try std.testing.expectError(error.InvalidShape, viewAs(t, &.{8}, .float32));
 }
 
 /// Zero-copy strided transpose view `[M, H, D]` -> `[1, H, M, D]`.
@@ -6787,7 +6798,7 @@ pub fn encodeForwardStepIntoEncoder(
                             .schedule = .auto,
                         });
                     } else {
-                        const core: turbonax_nax_int8.generic_dispatch.CoreKind = if (m_u32 <= 16 and @mod(g.out_proj.hint8.w_q.shape[0], 64) == 0) .narrow_m16_bn64 else .dense_bm64;
+                        const core = linear_dispatch.denseCoreFor(m_u32, @intCast(g.out_proj.hint8.w_q.shape[0]));
                         _ = try turbonax_nax_int8.generic_dispatch.encodeDense(dev, pcache, enc, core, .{ .x_q = yq, .x_scales = ys }, .{
                             .i8_b256f = .{ .w_q = g.out_proj.hint8.w_q, .w_s = g.out_proj.hint8.w_s },
                         }, .none, br_out);
@@ -6947,7 +6958,7 @@ pub fn encodeForwardStepIntoEncoder(
                         .floor_s = 1e-20,
                     });
                     enc.memoryBarrierBuffers();
-                    const core: turbonax_nax_int8.generic_dispatch.CoreKind = if (m_u32 <= 16 and @mod(g.out_proj.hint8.w_q.shape[0], 64) == 0) .narrow_m16_bn64 else .dense_bm64;
+                    const core = linear_dispatch.denseCoreFor(m_u32, @intCast(g.out_proj.hint8.w_q.shape[0]));
                     _ = try turbonax_nax_int8.generic_dispatch.encodeDense(dev, pcache, enc, core, .{ .x_q = yq, .x_scales = ys }, .{
                         .i8_b256f = .{ .w_q = g.out_proj.hint8.w_q, .w_s = g.out_proj.hint8.w_s },
                     }, .none, br_out);

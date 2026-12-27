@@ -1119,7 +1119,6 @@ pub const MetalExecutor = struct {
         const profile: turbonax_nax_bf16.affine_matmul.DeviceProfile = device_profile_opt orelse .{ .arch_size = 'd', .gpu_cores = 80 };
 
         // 1. Read every environment/runtime setting ONCE so plan and load never split (P22).
-        const q2_enabled = model_weights.q2LmHeadEnabled();
         const mtp_q4_enabled = model_weights.mtpQ4Enabled();
         const mtp_depth = configuredMtpDepthForRoute(active_route);
         const df2_tap_mode = spec_decode.DFlash2TapMode.fromEnv();
@@ -1142,7 +1141,6 @@ pub const MetalExecutor = struct {
             resolved_cfg.norm_convention = try model_weights.resolveNormConvention(&idx, prefix, cfg);
         }
         const load_opts: model_weights.LoadOptions = .{
-            .lm_head_q2_enabled = q2_enabled,
             .mtp_q4_enabled = mtp_q4_enabled,
             .load_ple_table_resident = (ple_mode == .resident),
             .norm_convention_override = resolved_cfg.norm_convention,
@@ -5632,7 +5630,7 @@ test "metal_executor: real 40-layer Qwen4-35B-A3B-HINT4L arena plan (weights + s
     //    plus ~152 MiB for load-time Q2-G64 LM-head (`lm_head_q2`) when enabled.
     const raw_bytes = idx.totalTensorBytes();
     const planned_w = try model_weights.planWeightsArenaBytes(alloc, &idx, cfg, .hint8);
-    const q2_extra: u64 = if (model_weights.q2LmHeadEnabled()) 152 * 1024 * 1024 else 0;
+    const q2_extra: u64 = 152 * 1024 * 1024;
     try testing.expect(planned_w > raw_bytes + 600 * 1024 * 1024 + q2_extra);
     try testing.expect(planned_w < raw_bytes + 850 * 1024 * 1024 + q2_extra + 16 * 1024 * 1024);
 

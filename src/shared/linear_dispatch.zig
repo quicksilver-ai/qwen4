@@ -56,6 +56,28 @@ pub fn firstUnservedRows(
     return null;
 }
 
+/// Tile of turbonax's narrow INT8 dense core, read from the graph that generates the kernel.
+const NARROW_TILE = blk: {
+    @setEvalBranchQuota(200_000);
+    for (turbonax_nax_int8.graphs.GRAPHS) |entry| {
+        if (std.mem.eql(u8, entry.graph.single.id(), "nax_int8_narrow_m16_bn64_bf16")) break :blk entry.graph.single.matmul.tile_config;
+    }
+    @compileError("turbonax has no narrow INT8 dense graph");
+};
+
+/// The INT8 dense core for `m` rows and `n` output columns. The narrow core takes at most one tile
+/// of rows and writes only whole tiles of columns; every other shape needs the 64-row core.
+pub fn denseCoreFor(m: u32, n: u32) turbonax_nax_int8.generic_dispatch.CoreKind {
+    return if (m <= NARROW_TILE.bm and n % NARROW_TILE.bn == 0) .narrow_m16_bn64 else .dense_bm64;
+}
+
+test "linear_dispatch: denseCoreFor takes the narrow core only for few rows and whole column tiles" {
+    try std.testing.expectEqual(.narrow_m16_bn64, denseCoreFor(1, 64));
+    try std.testing.expectEqual(.narrow_m16_bn64, denseCoreFor(16, 2048));
+    try std.testing.expectEqual(.dense_bm64, denseCoreFor(17, 2048));
+    for ([_]u32{ 1, 32, 63, 65, 96 }) |n| try std.testing.expectEqual(.dense_bm64, denseCoreFor(16, n));
+}
+
 pub const ActCache = struct {
     /// Pre-rotated `[M, K]` bf16 activation (reused by `M <= 12` HINT8 GEMV).
     x_rot_bf16: ?qs.Tensor = null,
@@ -370,12 +392,11 @@ pub fn encodeLinear(
                     });
                 } else {
                     try fallback_guard.guardSlowFallbackRaw(.linear_staging_dense, @max(n_u32, k_u32) >= 2048, null, m_u32, "hint8", "tnx_staging_int8_dense");
-                    const core: turbonax_nax_int8.generic_dispatch.CoreKind = if (m <= 16 and (n_u32 % 64) == 0) .narrow_m16_bn64 else .dense_bm64;
                     _ = try turbonax_nax_int8.generic_dispatch.encodeDense(
                         dev,
                         cache,
                         enc,
-                        core,
+                        denseCoreFor(m_u32, n_u32),
                         act,
                         .{ .i8_b256f = .{ .w_q = h8.w_q, .w_s = h8.w_s } },
                         .none,

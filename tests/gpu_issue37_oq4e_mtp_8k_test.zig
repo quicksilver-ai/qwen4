@@ -639,6 +639,7 @@ test "qwen4 (#114) GPU: oQ4e sparse verify 0-ULP at 2K, 8K, 17.7K and every dens
 
     // Part 2: End-to-end `engine_entry` greedy token equality (drafting vs `no_drafts=true`)
     // across EVERY dense->sparse switch start (2044..2051) AND at 17.7K (17,725 tokens).
+    // The MTP head holds one token less than the prompt: 2052 starts its draft chain at 2051 (#168).
     {
         const eng = qwen4.engine_entry.loadEngineV2();
         var e_info: qwen4.engine_entry.Info = .{};
@@ -687,7 +688,7 @@ test "qwen4 (#114) GPU: oQ4e sparse verify 0-ULP at 2K, 8K, 17.7K and every dens
             }
         };
 
-        const starts = [_]usize{ 2044, 2045, 2046, 2047, 2048, 2049, 2050, 2051, PROMPT_17K };
+        const starts = [_]usize{ 2044, 2045, 2046, 2047, 2048, 2049, 2050, 2051, 2052, PROMPT_17K };
         for (starts, 0..) |plen, si| {
             var cols: [2]SyncCol = .{ .{}, .{} };
             for (&cols, 0..) |*c, arm| {
@@ -707,7 +708,7 @@ test "qwen4 (#114) GPU: oQ4e sparse verify 0-ULP at 2K, 8K, 17.7K and every dens
             try std.testing.expect(cols[1].drafted > 0);
             try std.testing.expectEqualSlices(u32, &cols[0].toks, &cols[1].toks);
         }
-        std.debug.print("[oq4e-114] engine_entry E2E PASS across 2044..2051 switches + 17.7K ({d})\n", .{PROMPT_17K});
+        std.debug.print("[oq4e-114] engine_entry E2E PASS across 2044..2052 switches + 17.7K ({d})\n", .{PROMPT_17K});
     }
 
     var after_ctx = try qs.Context.init(alloc);
@@ -875,6 +876,126 @@ test "qwen4 GPU: an oQ4e check step past 64K has the bits of plain decode" {
     var after_ctx = try qs.Context.init(alloc);
     defer after_ctx.deinit();
     try std.testing.expectEqual(rt_before, after_ctx.dev.runtimeCompileCount());
+}
+
+test "qwen4 #168 GPU E2E: a sparse slot rewound to 0 drafts and decodes like a slot that was never used" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var probe_ctx = qs.Context.init(alloc) catch return error.SkipZigTest;
+    const has_nax = probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax();
+    probe_ctx.deinit();
+    if (!has_nax) return error.SkipZigTest;
+
+    const prev_depth = SavedEnv.save("MLX_SERVE_QWEN4_MTP_DEPTH");
+    defer prev_depth.restore();
+    _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "4", 1);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg_json = try buildOq4eMtpPack(alloc, io, tmp.dir);
+    defer alloc.free(cfg_json);
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir_path);
+
+    var dummy_ctx: u8 = 0;
+    const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = noopLog, .wake = noopWake };
+    const open_req: qwen4.vtable.Open = .{
+        .model_dir = qwen4.vtable.Str.of(dir_path),
+        .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+        .config_json = qwen4.vtable.Str.of(cfg_json),
+        .context = 3072,
+        .max_concurrent = 3,
+        .memory_budget = 16 * 1024 * 1024 * 1024,
+        .settings_json = .{},
+        .options_json = qwen4.vtable.Str.of("{\"route\":\"oq4e\",\"prefill_chunk\":2048}"),
+        .host = &host,
+    };
+    const vt = qwen4.vtable.loadVtableV3();
+    var info: qwen4.vtable.QsModelInfo = .{};
+    var ov: qwen4.vtable.Verdict = .{};
+    const h = vt.open.?(&open_req, &info, &ov) orelse {
+        std.debug.print("[oq4e-168] open failed: {s}\n", .{ov.whySlice()});
+        return error.TestUnexpectedResult;
+    };
+    defer vt.close.?(h);
+
+    const Run = struct {
+        vt: qwen4.vtable.QsModelVtable,
+        h: *anyopaque,
+
+        const Round = struct { drafts: [4]u32 = @splat(0), argmax: [5]u32 = @splat(0) };
+
+        fn prefill(self: @This(), slot: u64, tokens: []const u32) !void {
+            var logits: [VOCAB]f32 = undefined;
+            var len: usize = 0;
+            var pos: usize = 0;
+            while (pos < tokens.len) {
+                const n = @min(tokens.len - pos, 2048);
+                const last = pos + n == tokens.len;
+                try std.testing.expect(self.vt.prefill.?(self.h, slot, qwen4.vtable.Span(u32).of(tokens[pos..][0..n]), @intCast(pos), last, if (last) &logits else null, if (last) VOCAB else 0, &len).isOk());
+                pos += n;
+            }
+        }
+
+        fn draft(self: @This(), slot: u64) !Round {
+            var r: Round = .{};
+            var n: u32 = 0;
+            try std.testing.expect(qwen4.vtable.runGreedySpeculativeRound(self.h, @intCast(slot), ROOT, 4, &r.drafts, &r.argmax, &n).isOk());
+            try std.testing.expectEqual(@as(u32, 4), n);
+            return r;
+        }
+
+        fn decode(self: @This(), slot: u64, token: u32) ![VOCAB]f32 {
+            var row: ?[]const f32 = null;
+            try std.testing.expect(qwen4.vtable.decodeStepSlice(self.h, @intCast(slot), token, &row).isOk());
+            return row.?[0..VOCAB].*;
+        }
+
+        const ROOT: u32 = 42;
+    };
+    const run: Run = .{ .vt = vt, .h = h };
+
+    var old_prompt: [2060]u32 = undefined;
+    for (&old_prompt, 0..) |*t, i| t.* = @intCast((i * 19 + 13) % VOCAB);
+    var new_prompt: [2060]u32 = undefined;
+    for (&new_prompt, 0..) |*t, i| t.* = @intCast((i * 29 + 5) % VOCAB);
+
+    // One reused slot and, for each prompt length, a slot that no earlier step has touched.
+    var slots: [3]u64 = undefined;
+    const hint: qwen4.vtable.CacheHint = .{};
+    for (&slots, 0..) |*s, i| {
+        var cached: u32 = 0;
+        try std.testing.expect(vt.alloc_slot.?(h, @intCast(1 + i), qwen4.vtable.Span(u32).of(&old_prompt), &hint, s, &cached).isOk());
+    }
+    defer for (slots) |s| vt.free_slot.?(h, s, 0, 0);
+    const reused = slots[0];
+
+    for ([_]usize{ 2060, 64 }, slots[1..]) |len, unused| {
+        // Fill the sparse attention pools, their tails and the draft overlay, and commit a round.
+        try run.prefill(reused, &old_prompt);
+        const old = try run.draft(reused);
+        const old_commit = [_]u32{Run.ROOT} ++ old.drafts[0..2].*;
+        try std.testing.expect(qwen4.vtable.commitSpeculative(h, @intCast(reused), 2, &old_commit).isOk());
+        try std.testing.expect(vt.rewind_slot.?(h, reused, 0).isOk());
+
+        try run.prefill(reused, new_prompt[0..len]);
+        try run.prefill(unused, new_prompt[0..len]);
+        const got = try run.draft(reused);
+        try std.testing.expectEqual(try run.draft(unused), got);
+
+        // The check step of the reused slot against plain decode of the same tokens.
+        const seq = [_]u32{Run.ROOT} ++ got.drafts;
+        try std.testing.expect(qwen4.vtable.commitSpeculative(h, @intCast(reused), 4, &seq).isOk());
+        for (seq, got.argmax) |token, want| {
+            const row = try run.decode(unused, token);
+            try std.testing.expectEqual(std.mem.findMax(f32, &row), want);
+        }
+        const plain = try run.decode(unused, 211);
+        const after = try run.decode(reused, 211);
+        try std.testing.expectEqualSlices(u8, std.mem.asBytes(&plain), std.mem.asBytes(&after));
+        try std.testing.expect(vt.rewind_slot.?(h, reused, 0).isOk());
+    }
 }
 
 test "qwen4 (#114) GPU: ScoreDecodeExtra same-step completed block selection and 0-ULP logits" {
