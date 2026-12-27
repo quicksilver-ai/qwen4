@@ -2970,13 +2970,18 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
         .log = NoopHost.log,
         .wake = NoopHost.wake,
     };
-    const bad_cases = [_]struct { json: []const u8, expect_key: []const u8, expect_allowed: []const u8 }{
+    const open_300: [300]u8 = @splat('[');
+    const close_300: [300]u8 = @splat(']');
+    const bad_cases = [_]struct { json: []const u8, expect_key: []const u8, expect_allowed: []const u8, code: Verdict.Code = .unsupported }{
         .{ .json = "{\"unknown_knob\":true}", .expect_key = "unknown_knob", .expect_allowed = "prefill_chunk" },
         .{ .json = "{\"route\":\"invalid_route\"}", .expect_key = "route", .expect_allowed = "hint8" },
         .{ .json = "{\"prefill_chunk\":\"not_an_int\"}", .expect_key = "prefill_chunk", .expect_allowed = "at least 1" },
         .{ .json = "{\"prefill_router\":\"fp16\"}", .expect_key = "prefill_router", .expect_allowed = "bf16" },
         .{ .json = "{\"draft_model\":123}", .expect_key = "draft_model", .expect_allowed = "path string" },
         .{ .json = "{\"prompt_logits_dump\":\"\"}", .expect_key = "prompt_logits_dump", .expect_allowed = "non-empty" },
+        .{ .json = "{\"prefill_chunk\":[[1]]}", .expect_key = "prefill_chunk", .expect_allowed = "at least 1" },
+        // #105: the refusal writes the value back, so a deep one must not end the process.
+        .{ .json = "{\"prefill_chunk\":" ++ open_300 ++ "1" ++ close_300 ++ "}", .expect_key = "engine options", .expect_allowed = "nesting depth", .code = .failed },
     };
     for (bad_cases) |tc| {
         const o: Open = .{
@@ -2993,7 +2998,7 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
         var info: Info = undefined;
         var v: Verdict = .{};
         try std.testing.expectEqual(@as(?*anyopaque, null), eng.open.?(&o, &info, &v));
-        try std.testing.expectEqual(Verdict.Code.unsupported, v.code);
+        try std.testing.expectEqual(tc.code, v.code);
         try std.testing.expect(std.mem.indexOf(u8, v.whySlice(), tc.expect_key) != null);
         try std.testing.expect(std.mem.indexOf(u8, v.whySlice(), tc.expect_allowed) != null);
     }
