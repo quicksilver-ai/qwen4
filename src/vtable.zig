@@ -2172,6 +2172,61 @@ pub fn commitAndDraftNextMtp(
     return Verdict.ok;
 }
 
+/// Single-sync fused 4-subsystem atomic commit PLUS Round `N+1` MTP draft chain PLUS
+/// read-only Round `N+1` linear verify + GPU argmax+finite (`qwen4#207` item 2).
+pub fn commitAndDraftVerifyNextMtp(
+    model: *anyopaque,
+    slot: u32,
+    accepted: u32,
+    verified_tokens: []const u32,
+    accepted_path: []const u32,
+    next_root_token: u32,
+    next_max_draft: u32,
+    out_next_draft: []u32,
+    out_next_verify_argmax: []u32,
+    out_next_n_draft: *u32,
+) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const delta: u32 = accepted + 1;
+    h.engine.checkStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    const cap = @min(next_max_draft, gpu.maxDraftTokens());
+    gpu.validateCommitAndDraftVerifyNextMtp(
+        slot,
+        accepted,
+        verified_tokens,
+        accepted_path,
+        cap,
+        out_next_draft.len,
+        out_next_verify_argmax.len,
+    ) catch |err| return verdictFromPreGpuError(err);
+    h.engine.beginStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
+    const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
+    const res = gpu.commitAndDraftVerifyNextMtp(
+        slot,
+        accepted,
+        verified_tokens,
+        accepted_path,
+        next_root_token,
+        cap,
+        out_next_draft,
+        out_next_verify_argmax,
+        ple_ptr,
+        &h.engine.telemetry,
+    ) catch |err| {
+        std.log.err("qwen4 metal commitAndDraftVerifyNextMtp failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
+        return Verdict.named(.failed, @errorName(err));
+    };
+    out_next_n_draft.* = res.n_draft;
+    _ = h.engine.commitStep(slot, delta) catch |err| {
+        h.publishSnapshots();
+        return verdictFromSlotError(err);
+    };
+    h.publishSnapshots();
+    return Verdict.ok;
+}
+
 fn cMemoryStats(model: *anyopaque, out: *Memory) callconv(.c) void {
     const h: *Handle = @ptrCast(@alignCast(model));
     const snap = h.mem_snap.read();
