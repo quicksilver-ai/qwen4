@@ -7036,23 +7036,7 @@ test "qwen4 D2+V1 GPU E2E: 1-CB runGreedySpeculativeRound with lm_head_q2 (V=204
             _ = unsetenv("MLX_SERVE_QWEN4_MTP_DEPTH");
         }
     }
-    var prev_q2_buf: [64:0]u8 = @splat(0);
-    const has_prev_q2 = if (std.c.getenv("MLX_SERVE_QWEN4_Q2_LM_HEAD")) |p| blk_q2: {
-        const s = std.mem.sliceTo(p, 0);
-        const n = @min(s.len, prev_q2_buf.len);
-        @memcpy(prev_q2_buf[0..n], s[0..n]);
-        prev_q2_buf[n] = 0;
-        break :blk_q2 true;
-    } else false;
-    defer {
-        if (has_prev_q2) {
-            _ = setenv("MLX_SERVE_QWEN4_Q2_LM_HEAD", &prev_q2_buf, 1);
-        } else {
-            _ = unsetenv("MLX_SERVE_QWEN4_Q2_LM_HEAD");
-        }
-    }
     _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "2", 1);
-    _ = setenv("MLX_SERVE_QWEN4_Q2_LM_HEAD", "1", 1);
 
     const dir = "/tmp/qwen4_test_mtp_q2_head_e2e";
     defer cwd.deleteTree(io, dir) catch {};
@@ -11630,23 +11614,7 @@ test "qwen4 #19 GPU E2E wiring: vtable/qs_engine_v1/MetalExecutor.initWithSuppre
             _ = unsetenv("MLX_SERVE_QWEN4_MTP_DEPTH");
         }
     }
-    var prev_q2_buf: [64:0]u8 = @splat(0);
-    const has_prev_q2 = if (std.c.getenv("MLX_SERVE_QWEN4_Q2_LM_HEAD")) |p| blk_q2: {
-        const s = std.mem.sliceTo(p, 0);
-        const n = @min(s.len, prev_q2_buf.len);
-        @memcpy(prev_q2_buf[0..n], s[0..n]);
-        prev_q2_buf[n] = 0;
-        break :blk_q2 true;
-    } else false;
-    defer {
-        if (has_prev_q2) {
-            _ = setenv("MLX_SERVE_QWEN4_Q2_LM_HEAD", &prev_q2_buf, 1);
-        } else {
-            _ = unsetenv("MLX_SERVE_QWEN4_Q2_LM_HEAD");
-        }
-    }
     _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "2", 1);
-    _ = setenv("MLX_SERVE_QWEN4_Q2_LM_HEAD", "1", 1);
 
     const dir = "/tmp/qwen4_test_suppress_wiring_e2e";
     defer cwd.deleteTree(io, dir) catch {};
@@ -12463,6 +12431,14 @@ test "qwen4 #34 GPU E2E: single-stream clamp + startup log, 16-queue busy cap, i
 }
 
 test "qwen4 #37/#50 GPU E2E: oQ4e engine_entry n_draft==0 and cap-crossing plain fallback parity" {
+    try expectDraftsMatchPlainToWindow(2053);
+}
+
+test "qwen4 #168 GPU E2E: drafts match plain decode up to context_window=2052, where sparse attention starts" {
+    try expectDraftsMatchPlainToWindow(2052);
+}
+
+fn expectDraftsMatchPlainToWindow(context_window: u32) !void {
     const alloc = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const cwd = std.Io.Dir.cwd();
@@ -12492,7 +12468,7 @@ test "qwen4 #37/#50 GPU E2E: oQ4e engine_entry n_draft==0 and cap-crossing plain
         .model_dir = qwen4.vtable.Str.of(dir),
         .model_type = qwen4.vtable.Str.of("qwen4_moe"),
         .config_json = qwen4.vtable.Str.of(cfg_json),
-        .context = 2053,
+        .context = context_window,
         .max_concurrent = 1,
         .memory_budget = 16 * 1024 * 1024 * 1024,
         .settings_json = .{},
@@ -12506,7 +12482,7 @@ test "qwen4 #37/#50 GPU E2E: oQ4e engine_entry n_draft==0 and cap-crossing plain
     const eh = eng.open.?(&open_req, &e_info, &e_v) orelse return error.TestUnexpectedResult;
     defer eng.close.?(eh);
     try std.testing.expect(e_v.isOk());
-    try std.testing.expectEqual(@as(u32, 2053), e_info.context_window);
+    try std.testing.expectEqual(context_window, e_info.context_window);
     try std.testing.expect(e_info.caps.drafts);
 
     const SyncCol = struct {
@@ -12546,17 +12522,16 @@ test "qwen4 #37/#50 GPU E2E: oQ4e engine_entry n_draft==0 and cap-crossing plain
     var prompt_buf: [2050]u32 = undefined;
     for (0..prompt_buf.len) |i| prompt_buf[i] = @intCast((i * 13 + 7) % 512);
 
-    const Case = struct { plen: usize, max_toks: u32, expect_drafted: bool };
+    // Every case fills the context window exactly.
+    const Case = struct { plen: u32, max_toks: u32, expect_drafted: bool };
     const cases = [_]Case{
-        // Remaining boundary + context cap: at `kv_pos=2050` with `rem=2`, `step_kernels.maxDraft(2051, 2050) == 0`
-        // forces `n_draft == 0` plain fallback on round 1, and `rem=1` caps round 2 (`drafted == 0`, plain == spec).
-        .{ .plen = 2050, .max_toks = 3, .expect_drafted = false },
-        // After #114 lifts the 2048 cap, `plen=2046` drafts across 2048 up to the dense->sparse boundary
-        // and finishes through exact `context_window = 2053` (`2046 + 7 == 2053`, plain == spec exact).
-        .{ .plen = 2046, .max_toks = 7, .expect_drafted = true },
-        // Drafts below and across 2048, then crosses the 2051 boundary through exact `context_window = 2053`
-        // (`2040 + 13 == 2053`, plain == spec exact).
-        .{ .plen = 2040, .max_toks = 13, .expect_drafted = true },
+        // At `kv_pos=2050` `step_kernels.maxDraft(2051, 2050) == 0` forces `n_draft == 0` and the plain
+        // fallback; the round after it has one token left.
+        .{ .plen = 2050, .max_toks = context_window - 2050, .expect_drafted = false },
+        // Drafts across 2048 up to the dense->sparse boundary.
+        .{ .plen = 2046, .max_toks = context_window - 2046, .expect_drafted = true },
+        // Drafts below and across 2048, then crosses the 2051 boundary.
+        .{ .plen = 2040, .max_toks = context_window - 2040, .expect_drafted = true },
     };
 
     for (cases, 0..) |tc, ci| {
@@ -12591,7 +12566,7 @@ test "qwen4 #37/#50 GPU E2E: oQ4e engine_entry n_draft==0 and cap-crossing plain
             try std.testing.expectEqual(@as(u64, 0), c_spec.drafted);
         }
         try std.testing.expectEqualSlices(u32, c_plain.toks[0..tc.max_toks], c_spec.toks[0..tc.max_toks]);
-        std.debug.print("[qwen4 #37/#50 GPU E2E] PASS plen={d} max_tokens={d} drafted={d} (plain == spec exact through boundary, cap, and context_window=2053)\n", .{ tc.plen, tc.max_toks, c_spec.drafted });
+        std.debug.print("[qwen4 #37/#50 GPU E2E] PASS plen={d} max_tokens={d} drafted={d} (plain == spec exact through boundary, cap, and context_window={d})\n", .{ tc.plen, tc.max_toks, c_spec.drafted, context_window });
     }
 }
 
