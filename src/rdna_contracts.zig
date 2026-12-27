@@ -254,6 +254,41 @@ pub const DISPATCHED_TRUNK_KERNELS = [_][:0]const u8{
     "qs_fusion_rmsnorm_q8_f32",
     "qs_fusion_df_qk_norm_rope_f32",
     "qs_fus__llm_greedy_argmax_f32",
+    // Wave 1A ROCm/plasm 63fd4bb FP16-WMMA prefill (22 gfx1151 kernels)
+    "pf_gemm_h16o_gdn_in_c2048",
+    "pf_gemm_h16o_gdn_in_q8_c2048",
+    "pf_gemm_h16_qsa_in_c2048",
+    "pf_gemm_h16_qsa_in_q8_c2048",
+    "pf_gemm_h16_out_c2048",
+    "pf_gemm_h16_out_q8_c2048",
+    "pf_gemm_h16_shexp_gu_c2048",
+    "pf_gemm_h16_shexp_gu_q8_c2048",
+    "pf_gemm_h16a_shexp_dn_c2048",
+    "pf_gemm_h16a_shexp_dn_q8_c2048",
+    "pf_gemm_ba_c2048",
+    "pf_gemm_hc_dn_c2048",
+    "pf_gemm_hc_upmix_c2048",
+    "pf_gemm_bf16_router_c2048",
+    "pf_gemm_bf16_ple_c2048",
+    "pf_gemm_bf16_indexer_c2048",
+    "pf_gemm_moe_hgu_iq4xs_c2048",
+    "pf_gemm_moe_hgu_q4k_c2048",
+    "pf_gemm_moe_hgu_q5k_c2048",
+    "pf_gemm_moe_hdn_q5k_y16_c2048",
+    "pf_gemm_moe_hdn_q6k_y16_c2048",
+    "pf_gemm_moe_combine_h",
+    // Wave 1B ROCm/plasm 63fd4bb auxiliary prefill & KV16 QSA (11 gfx1151 kernels)
+    "pf_gdn_scan_h",
+    "pf_conv_c",
+    "pf_hc_cn",
+    "pf_hc_silu",
+    "pf_misc_ple_gate",
+    "pf_misc_ple_conv",
+    "pf_misc_rowdot",
+    "pf_misc_rowcopy",
+    "pf_qsa_fattn_kv16",
+    "k_qsa_qk_rope_kv16",
+    "k_qsa_attn_kv16",
 };
 
 // ── Shared `op_contract` constructors & slice validators ─────────────────────
@@ -2942,6 +2977,1070 @@ fn validateGreedyArgmax(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot,
 
 // ── Single-Owner Dispatch Router (Zero Wildcard Fallback) ────────────────────
 
+// ── 8. Wave 1A + 1B ROCm/plasm 63fd4bb `gfx1151` Contracts (33 kernels) ──────
+
+const WAVE1_MAX_PREFILL_CHUNK: u32 = 2048;
+const WAVE1_ATTN_KV16_MAX_ROWS: u32 = 64;
+const WAVE1_QK_ROPE_KV16_MAX_ROWS: u32 = 261_111;
+pub const PF_GDN_SCAN_H_SCRATCH_BYTES: u64 = 524_288;
+pub const PF_HC_LO_PACK_STRIDE_BYTES: u32 = 260 * 4; // 1040 B
+
+const PF_H16O_GDN_IN_C2048_CONTRACT = pf1Contract("pf_gemm_h16o_gdn_in_c2048");
+const PF_H16O_GDN_IN_Q8_C2048_CONTRACT = pf1Contract("pf_gemm_h16o_gdn_in_q8_c2048");
+const PF_H16_QSA_IN_C2048_CONTRACT = pf3Contract("pf_gemm_h16_qsa_in_c2048");
+const PF_H16_QSA_IN_Q8_C2048_CONTRACT = pf3Contract("pf_gemm_h16_qsa_in_q8_c2048");
+const PF_H16_OUT_C2048_CONTRACT = pf1Contract("pf_gemm_h16_out_c2048");
+const PF_H16_OUT_Q8_C2048_CONTRACT = pf1Contract("pf_gemm_h16_out_q8_c2048");
+const PF_H16_SHEXP_GU_C2048_CONTRACT = pfShexpGuContract("pf_gemm_h16_shexp_gu_c2048");
+const PF_H16_SHEXP_GU_Q8_C2048_CONTRACT = pfShexpGuContract("pf_gemm_h16_shexp_gu_q8_c2048");
+const PF_H16A_SHEXP_DN_C2048_CONTRACT = pf1Contract("pf_gemm_h16a_shexp_dn_c2048");
+const PF_H16A_SHEXP_DN_Q8_C2048_CONTRACT = pf1Contract("pf_gemm_h16a_shexp_dn_q8_c2048");
+const PF_BA_C2048_CONTRACT = pf1Contract("pf_gemm_ba_c2048");
+const PF_HC_DN_C2048_CONTRACT = pf1Contract("pf_gemm_hc_dn_c2048");
+const PF_BF16_ROUTER_C2048_CONTRACT = pf1Contract("pf_gemm_bf16_router_c2048");
+
+const PF_BF16_PLE_C2048_CONTRACT: op_contract.OpContract(Pf2Arg, RdnaRoute, Pf2Scalars, void) = .{
+    .args = .init(.{
+        .x = makeArg(.buffer_ro, null),
+        .w0 = makeArg(.buffer_ro, null),
+        .y0 = makeArg(.buffer_wo, null),
+        .w1 = makeArg(.buffer_ro, null),
+        .y1 = makeArg(.buffer_wo, null),
+    }),
+    .kernels = .init(.{ .rdna4 = &.{"pf_gemm_bf16_ple_c2048"} }),
+    .index = indexU32(),
+    .dims = validatePf2Dims,
+};
+
+const PF_BF16_INDEXER_C2048_CONTRACT: op_contract.OpContract(Pf2Arg, RdnaRoute, Pf2Scalars, void) = .{
+    .args = .init(.{
+        .x = makeArg(.buffer_ro, null),
+        .w0 = makeArg(.buffer_ro, null),
+        .y0 = makeArg(.buffer_wo, null),
+        .w1 = makeArg(.buffer_ro, null),
+        .y1 = makeArg(.buffer_wo, null),
+    }),
+    .kernels = .init(.{ .rdna4 = &.{"pf_gemm_bf16_indexer_c2048"} }),
+    .index = indexU32(),
+    .dims = validatePf2Dims,
+};
+
+fn validatePf1C2048(
+    comptime contract_ptr: anytype,
+    arenas: ArenaBounds,
+    slots: *const [MAX_SLOTS]BoundSlot,
+    grid_x: u32,
+    expected_grid_x: u32,
+    x_row_bytes: u64,
+    x_align: u64,
+    w_bytes: u64,
+    y_row_stride_bytes: u64,
+    y_row_write_bytes: u64,
+    y_align: u64,
+) op_contract.Error!ValidatedDispatch {
+    if (grid_x != expected_grid_x) return error.InvalidShape;
+    try requireArity(slots, 4);
+    const bx = try readBufSlot(slots, 0);
+    const c = try readValSlot(u32, slots, 1);
+    const bw = try readBufSlot(slots, 2);
+    const by = try readBufSlot(slots, 3);
+    if (c == 0 or c > WAVE1_MAX_PREFILL_CHUNK) return error.InvalidShape;
+    const x_bytes = try op_contract.checkedMulU64(c, x_row_bytes);
+    const y_bytes = try stridedReachBytes(c, y_row_stride_bytes, y_row_write_bytes);
+    const facts: op_contract.Facts(Pf1Arg) = .init(.{
+        .x = try checkedBufFacts(arenas, bx, x_bytes, x_align, false),
+        .w = try checkedBufFacts(arenas, bw, w_bytes, 2, false),
+        .y = try checkedBufFacts(arenas, by, y_bytes, y_align, true),
+    });
+    return op_contract.validate(contract_ptr, .rdna4, &facts, .{
+        .x_bytes = x_bytes,
+        .w_bytes = w_bytes,
+        .y_bytes = y_bytes,
+    });
+}
+
+fn validatePfQsaInC2048(
+    comptime contract_ptr: anytype,
+    arenas: ArenaBounds,
+    slots: *const [MAX_SLOTS]BoundSlot,
+    grid_x: u32,
+    w_blk_elems: u64,
+    w_blk_bytes: u64,
+) op_contract.Error!ValidatedDispatch {
+    if (grid_x != 1152) return error.InvalidShape;
+    try requireArity(slots, 8);
+    const bx = try readBufSlot(slots, 0);
+    const c = try readValSlot(u32, slots, 1);
+    const bwq = try readBufSlot(slots, 2);
+    const byq = try readBufSlot(slots, 3);
+    const bwk = try readBufSlot(slots, 4);
+    const byk = try readBufSlot(slots, 5);
+    const bwv = try readBufSlot(slots, 6);
+    const byv = try readBufSlot(slots, 7);
+    if (c == 0 or c > WAVE1_MAX_PREFILL_CHUNK) return error.InvalidShape;
+    const x_b = try op_contract.checkedMulU64(c, (HIDDEN / Q8_1_ELEMS) * Q8_1_BYTES);
+    const wq_b = ggmlMatrixBytes(8192, HIDDEN, w_blk_elems, w_blk_bytes);
+    const wkv_b = ggmlMatrixBytes(512, HIDDEN, w_blk_elems, w_blk_bytes);
+    const yq_b = try op_contract.checkedMulU64(c, 8192 * 4);
+    const ykv_b = try op_contract.checkedMulU64(c, 512 * 4);
+    const facts: op_contract.Facts(Pf3Arg) = .init(.{
+        .x = try checkedBufFacts(arenas, bx, x_b, 4, false),
+        .w0 = try checkedBufFacts(arenas, bwq, wq_b, 2, false),
+        .y0 = try checkedBufFacts(arenas, byq, yq_b, 4, true),
+        .w1 = try checkedBufFacts(arenas, bwk, wkv_b, 2, false),
+        .y1 = try checkedBufFacts(arenas, byk, ykv_b, 4, true),
+        .w2 = try checkedBufFacts(arenas, bwv, wkv_b, 2, false),
+        .y2 = try checkedBufFacts(arenas, byv, ykv_b, 4, true),
+    });
+    return op_contract.validate(contract_ptr, .rdna4, &facts, .{
+        .x = x_b,
+        .w0 = wq_b,
+        .y0 = yq_b,
+        .w1 = wkv_b,
+        .y1 = ykv_b,
+        .w2 = wkv_b,
+        .y2 = ykv_b,
+    });
+}
+
+fn validatePfShexpGuH16(
+    comptime contract_ptr: anytype,
+    arenas: ArenaBounds,
+    slots: *const [MAX_SLOTS]BoundSlot,
+    grid_x: u32,
+    w_blk_elems: u64,
+    w_blk_bytes: u64,
+) op_contract.Error!ValidatedDispatch {
+    if (grid_x != 128) return error.InvalidShape;
+    try requireArity(slots, 6);
+    const bx = try readBufSlot(slots, 0);
+    const c = try readValSlot(u32, slots, 1);
+    const bwg = try readBufSlot(slots, 2);
+    const by0 = try readBufSlot(slots, 3);
+    const bwu = try readBufSlot(slots, 4);
+    const by1 = try readBufSlot(slots, 5);
+    if (c == 0 or c > WAVE1_MAX_PREFILL_CHUNK) return error.InvalidShape;
+    const x_b = try op_contract.checkedMulU64(c, (HIDDEN / Q8_1_ELEMS) * Q8_1_BYTES);
+    const w_b = ggmlMatrixBytes(MOE_INTER, HIDDEN, w_blk_elems, w_blk_bytes);
+    const y_b = try op_contract.checkedMulU64(c, MOE_INTER * 2); // f16 sigma_col
+    const facts: op_contract.Facts(PfShexpGuArg) = .init(.{
+        .x = try checkedBufFacts(arenas, bx, x_b, 4, false),
+        .wg = try checkedBufFacts(arenas, bwg, w_b, 2, false),
+        .y0 = try checkedBufFacts(arenas, by0, y_b, 2, true),
+        .wu = try checkedBufFacts(arenas, bwu, w_b, 2, false),
+        .y1_alias = try checkedBufFacts(arenas, by1, y_b, 2, false),
+    });
+    return op_contract.validate(contract_ptr, .rdna4, &facts, .{ .x = x_b, .w = w_b, .y = y_b });
+}
+
+fn validatePfPleC2048(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot, grid_x: u32) op_contract.Error!ValidatedDispatch {
+    if (grid_x != 10240) return error.InvalidShape;
+    try requireArity(slots, 6);
+    const bx = try readBufSlot(slots, 0);
+    const c = try readValSlot(u32, slots, 1);
+    const bwk = try readBufSlot(slots, 2);
+    const byk = try readBufSlot(slots, 3);
+    const bwv = try readBufSlot(slots, 4);
+    const byv = try readBufSlot(slots, 5);
+    if (c == 0 or c > WAVE1_MAX_PREFILL_CHUNK) return error.InvalidShape;
+    const x_b = try op_contract.checkedMulU64(c, HIDDEN * 4);
+    const wk_b = HC_TOTAL * HIDDEN * 2;
+    const wv_b = HIDDEN * HIDDEN * 2;
+    const yk_b = try op_contract.checkedMulU64(c, HC_TOTAL * 4);
+    const yv_b = try op_contract.checkedMulU64(c, HIDDEN * 4);
+    const facts: op_contract.Facts(Pf2Arg) = .init(.{
+        .x = try checkedBufFacts(arenas, bx, x_b, 4, false),
+        .w0 = try checkedBufFacts(arenas, bwk, wk_b, 2, false),
+        .y0 = try checkedBufFacts(arenas, byk, yk_b, 4, true),
+        .w1 = try checkedBufFacts(arenas, bwv, wv_b, 2, false),
+        .y1 = try checkedBufFacts(arenas, byv, yv_b, 4, true),
+    });
+    return op_contract.validate(&PF_BF16_PLE_C2048_CONTRACT, .rdna4, &facts, .{
+        .x = x_b,
+        .w0 = wk_b,
+        .y0 = yk_b,
+        .w1 = wv_b,
+        .y1 = yv_b,
+    });
+}
+
+fn validatePfIndexerC2048(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot, grid_x: u32) op_contract.Error!ValidatedDispatch {
+    if (grid_x != 640) return error.InvalidShape;
+    try requireArity(slots, 6);
+    const bx = try readBufSlot(slots, 0);
+    const c = try readValSlot(u32, slots, 1);
+    const bwq = try readBufSlot(slots, 2);
+    const byq = try readBufSlot(slots, 3);
+    const bwk = try readBufSlot(slots, 4);
+    const byk = try readBufSlot(slots, 5);
+    if (c == 0 or c > WAVE1_MAX_PREFILL_CHUNK) return error.InvalidShape;
+    const x_b = try op_contract.checkedMulU64(c, HIDDEN * 4);
+    const wq_b = 512 * HIDDEN * 2;
+    const wk_b = 128 * HIDDEN * 2;
+    const yq_b = try op_contract.checkedMulU64(c, 512 * 4);
+    const yk_b = try op_contract.checkedMulU64(c, 128 * 4);
+    const facts: op_contract.Facts(Pf2Arg) = .init(.{
+        .x = try checkedBufFacts(arenas, bx, x_b, 4, false),
+        .w0 = try checkedBufFacts(arenas, bwq, wq_b, 2, false),
+        .y0 = try checkedBufFacts(arenas, byq, yq_b, 4, true),
+        .w1 = try checkedBufFacts(arenas, bwk, wk_b, 2, false),
+        .y1 = try checkedBufFacts(arenas, byk, yk_b, 4, true),
+    });
+    return op_contract.validate(&PF_BF16_INDEXER_C2048_CONTRACT, .rdna4, &facts, .{
+        .x = x_b,
+        .w0 = wq_b,
+        .y0 = yq_b,
+        .w1 = wk_b,
+        .y1 = yk_b,
+    });
+}
+
+// `pf_gemm_hc_upmix_c2048`: X(Q8_1[c][256]), C, W(Q8_0[8192,256]), Y(f32[c][2048]), res(f32[c][8192]), rstd(f32[c][4]), nw(f32[8192]), cq8(Q8_1[c][2048])
+const PfHcUpmixArg = enum(u8) { x, w, y, res, rstd, nw, cq8 };
+const PfHcUpmixScalars = struct { x: u64, w: u64, y: u64, res: u64, rstd: u64, nw: u64, cq8: u64 };
+fn validatePfHcUpmixDims(_: *const op_contract.Facts(PfHcUpmixArg), s: PfHcUpmixScalars) op_contract.Error!op_contract.Need(PfHcUpmixArg, void) {
+    return .{ .dims = {}, .elems = .init(.{ .x = s.x, .w = s.w, .y = s.y, .res = s.res, .rstd = s.rstd, .nw = s.nw, .cq8 = s.cq8 }) };
+}
+const PF_HC_UPMIX_C2048_CONTRACT: op_contract.OpContract(PfHcUpmixArg, RdnaRoute, PfHcUpmixScalars, void) = .{
+    .args = .init(.{
+        .x = makeArg(.buffer_ro, null),
+        .w = makeArg(.buffer_ro, null),
+        .y = makeArg(.buffer_wo, null),
+        .res = makeArg(.buffer_ro, null),
+        .rstd = makeArg(.buffer_ro, null),
+        .nw = makeArg(.buffer_ro, null),
+        .cq8 = makeArg(.buffer_wo, null),
+    }),
+    .kernels = .init(.{ .rdna4 = &.{"pf_gemm_hc_upmix_c2048"} }),
+    .index = indexU32(),
+    .dims = validatePfHcUpmixDims,
+};
+
+fn validatePfHcUpmixC2048(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot, grid_x: u32) op_contract.Error!ValidatedDispatch {
+    if (grid_x != 4096) return error.InvalidShape;
+    try requireArity(slots, 8);
+    const bx = try readBufSlot(slots, 0);
+    const c = try readValSlot(u32, slots, 1);
+    const bw = try readBufSlot(slots, 2);
+    const by = try readBufSlot(slots, 3);
+    const bres = try readBufSlot(slots, 4);
+    const brstd = try readBufSlot(slots, 5);
+    const bnw = try readBufSlot(slots, 6);
+    const bcq8 = try readBufSlot(slots, 7);
+    if (c == 0 or c > WAVE1_MAX_PREFILL_CHUNK) return error.InvalidShape;
+    const x_b = try op_contract.checkedMulU64(c, (256 / Q8_1_ELEMS) * Q8_1_BYTES);
+    const w_b = ggmlMatrixBytes(HC_TOTAL, 256, Q8_0_ELEMS, Q8_0_BYTES);
+    const y_b = try op_contract.checkedMulU64(c, HIDDEN * 4);
+    const res_b = try op_contract.checkedMulU64(c, HC_TOTAL * 4);
+    const rstd_b = try op_contract.checkedMulU64(c, HC_STREAMS * 4);
+    const nw_b = HC_TOTAL * 4;
+    const cq8_b = try op_contract.checkedMulU64(c, (HIDDEN / Q8_1_ELEMS) * Q8_1_BYTES);
+    const facts: op_contract.Facts(PfHcUpmixArg) = .init(.{
+        .x = try checkedBufFacts(arenas, bx, x_b, 4, false),
+        .w = try checkedBufFacts(arenas, bw, w_b, 2, false),
+        .y = try checkedBufFacts(arenas, by, y_b, 4, true),
+        .res = try checkedBufFacts(arenas, bres, res_b, 4, false),
+        .rstd = try checkedBufFacts(arenas, brstd, rstd_b, 4, false),
+        .nw = try checkedBufFacts(arenas, bnw, nw_b, 4, false),
+        .cq8 = try checkedBufFacts(arenas, bcq8, cq8_b, 4, true),
+    });
+    return op_contract.validate(&PF_HC_UPMIX_C2048_CONTRACT, .rdna4, &facts, .{
+        .x = x_b,
+        .w = w_b,
+        .y = y_b,
+        .res = res_b,
+        .rstd = rstd_b,
+        .nw = nw_b,
+        .cq8 = cq8_b,
+    });
+}
+
+// Wave 1A MoE FP16-WMMA (`pf_gemm_moe_hgu_*_c2048`, `pf_gemm_moe_hdn_*_y16_c2048`, `pf_gemm_moe_combine_h`)
+const PF_MOE_HGU_IQ4XS_C2048_CONTRACT = pfMoeGuContract("pf_gemm_moe_hgu_iq4xs_c2048");
+const PF_MOE_HGU_Q4K_C2048_CONTRACT = pfMoeGuContract("pf_gemm_moe_hgu_q4k_c2048");
+const PF_MOE_HGU_Q5K_C2048_CONTRACT = pfMoeGuContract("pf_gemm_moe_hgu_q5k_c2048");
+const PF_MOE_HDN_Q5K_Y16_C2048_CONTRACT = pfMoeDnContract("pf_gemm_moe_hdn_q5k_y16_c2048");
+const PF_MOE_HDN_Q6K_Y16_C2048_CONTRACT = pfMoeDnContract("pf_gemm_moe_hdn_q6k_y16_c2048");
+const PF_MOE_COMBINE_H_CONTRACT: op_contract.OpContract(PfMoeCombArg, RdnaRoute, PfMoeCombScalars, void) = .{
+    .args = .init(.{
+        .y_out = makeArg(.buffer_wo, null),
+        .ypair = makeArg(.buffer_ro, null),
+        .tok_slot = makeArg(.buffer_ro, null),
+    }),
+    .kernels = .init(.{ .rdna4 = &.{"pf_gemm_moe_combine_h"} }),
+    .index = indexU32(),
+    .dims = validatePfMoeCombDims,
+};
+
+fn validatePfMoeHguC2048(
+    comptime contract_ptr: anytype,
+    arenas: ArenaBounds,
+    slots: *const [MAX_SLOTS]BoundSlot,
+    grid_x: u32,
+    per_exp_bytes: u64,
+) op_contract.Error!ValidatedDispatch {
+    if (grid_x != 2048) return error.InvalidShape;
+    try requireArity(slots, 7);
+    const bx = try readBufSlot(slots, 0);
+    const c = try readValSlot(u32, slots, 1);
+    const bwg = try readBufSlot(slots, 2);
+    const bwu = try readBufSlot(slots, 3);
+    const bh = try readBufSlot(slots, 4);
+    const beinfo = try readBufSlot(slots, 5);
+    const bsltok = try readBufSlot(slots, 6);
+    if (c == 0 or c > WAVE1_MAX_PREFILL_CHUNK) return error.InvalidShape;
+    const x_b = try op_contract.checkedMulU64(c, (HIDDEN / Q8_1_ELEMS) * Q8_1_BYTES);
+    const w_b = MOE_EXPERTS * per_exp_bytes;
+    const h_b = try op_contract.checkedMulU64(c, MOE_TOPK * MOE_INTER * 2); // f16 sigma_col
+    const einfo_b: u64 = MOE_EXPERTS * 8;
+    const st_b = try op_contract.checkedMulU64(c, MOE_TOPK * 4);
+    const facts: op_contract.Facts(PfMoeGuArg) = .init(.{
+        .x = try checkedBufFacts(arenas, bx, x_b, 4, false),
+        .wg = try checkedBufFacts(arenas, bwg, w_b, 2, false),
+        .wu = try checkedBufFacts(arenas, bwu, w_b, 2, false),
+        .h_q8 = try checkedBufFacts(arenas, bh, h_b, 2, true),
+        .einfo = try checkedBufFacts(arenas, beinfo, einfo_b, 4, false),
+        .slot_tok = try checkedBufFacts(arenas, bsltok, st_b, 4, false),
+    });
+    return op_contract.validate(contract_ptr, .rdna4, &facts, .{
+        .x = x_b,
+        .w = w_b,
+        .h = h_b,
+        .einfo = einfo_b,
+        .slot_tok = st_b,
+    });
+}
+
+fn validatePfMoeHdnC2048(
+    comptime contract_ptr: anytype,
+    arenas: ArenaBounds,
+    slots: *const [MAX_SLOTS]BoundSlot,
+    grid_x: u32,
+    per_exp_bytes: u64,
+) op_contract.Error!ValidatedDispatch {
+    if (grid_x != 4096) return error.InvalidShape;
+    try requireArity(slots, 6);
+    const bh = try readBufSlot(slots, 0);
+    const c = try readValSlot(u32, slots, 1);
+    const bwd = try readBufSlot(slots, 2);
+    const byp = try readBufSlot(slots, 3);
+    const beinfo = try readBufSlot(slots, 4);
+    const bsw = try readBufSlot(slots, 5);
+    if (c == 0 or c > WAVE1_MAX_PREFILL_CHUNK) return error.InvalidShape;
+    const h_b = try op_contract.checkedMulU64(c, MOE_TOPK * MOE_INTER * 2); // f16 sigma_col
+    const w_b = MOE_EXPERTS * per_exp_bytes;
+    const y_b = try op_contract.checkedMulU64(c, MOE_TOPK * HIDDEN * 2); // f16 Ypair
+    const einfo_b: u64 = MOE_EXPERTS * 8;
+    const sw_b = try op_contract.checkedMulU64(c, MOE_TOPK * 4);
+    const facts: op_contract.Facts(PfMoeDnArg) = .init(.{
+        .h_q8 = try checkedBufFacts(arenas, bh, h_b, 2, false),
+        .wd = try checkedBufFacts(arenas, bwd, w_b, 2, false),
+        .ypair = try checkedBufFacts(arenas, byp, y_b, 2, true),
+        .einfo = try checkedBufFacts(arenas, beinfo, einfo_b, 4, false),
+        .slot_w = try checkedBufFacts(arenas, bsw, sw_b, 4, false),
+    });
+    return op_contract.validate(contract_ptr, .rdna4, &facts, .{
+        .h = h_b,
+        .w = w_b,
+        .y = y_b,
+        .einfo = einfo_b,
+        .slot_w = sw_b,
+    });
+}
+
+fn validatePfMoeCombineH(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot, grid_x: u32) op_contract.Error!ValidatedDispatch {
+    try requireArity(slots, 3);
+    if (grid_x == 0 or grid_x > WAVE1_MAX_PREFILL_CHUNK) return error.InvalidShape;
+    const by = try readBufSlot(slots, 0);
+    const byp = try readBufSlot(slots, 1);
+    const bts = try readBufSlot(slots, 2);
+    const y_b = try op_contract.checkedMulU64(grid_x, HIDDEN * 4);
+    const yp_b = try op_contract.checkedMulU64(grid_x, MOE_TOPK * HIDDEN * 2); // f16 Ypair
+    const ts_b = try op_contract.checkedMulU64(grid_x, MOE_TOPK * 4);
+    const facts: op_contract.Facts(PfMoeCombArg) = .init(.{
+        .y_out = try checkedBufFacts(arenas, by, y_b, 4, true),
+        .ypair = try checkedBufFacts(arenas, byp, yp_b, 2, false),
+        .tok_slot = try checkedBufFacts(arenas, bts, ts_b, 4, false),
+    });
+    return op_contract.validate(&PF_MOE_COMBINE_H_CONTRACT, .rdna4, &facts, .{
+        .y_out = y_b,
+        .ypair = yp_b,
+        .tok_slot = ts_b,
+    });
+}
+
+// Wave 1B: `pf_gdn_scan_h`
+const PfGdnScanHArg = enum(u8) { out_q8, qkvz, z, ba, state, dt_bias, ssm_a, ssm_norm, conv_st, conv_w, qk_rows };
+const PfGdnScanHScalars = struct {
+    out_q8: u64,
+    qkvz: u64,
+    z: u64,
+    ba: u64,
+    state: u64,
+    dt_bias: u64,
+    ssm_a: u64,
+    ssm_norm: u64,
+    conv_st: u64,
+    conv_w: u64,
+    qk_rows: u64,
+};
+fn validatePfGdnScanHDims(_: *const op_contract.Facts(PfGdnScanHArg), s: PfGdnScanHScalars) op_contract.Error!op_contract.Need(PfGdnScanHArg, void) {
+    return .{ .dims = {}, .elems = .init(.{
+        .out_q8 = s.out_q8,
+        .qkvz = s.qkvz,
+        .z = s.z,
+        .ba = s.ba,
+        .state = s.state,
+        .dt_bias = s.dt_bias,
+        .ssm_a = s.ssm_a,
+        .ssm_norm = s.ssm_norm,
+        .conv_st = s.conv_st,
+        .conv_w = s.conv_w,
+        .qk_rows = s.qk_rows,
+    }) };
+}
+const PF_GDN_SCAN_H_CONTRACT: op_contract.OpContract(PfGdnScanHArg, RdnaRoute, PfGdnScanHScalars, void) = .{
+    .args = .init(.{
+        .out_q8 = makeArg(.buffer_wo, null),
+        .qkvz = makeArg(.buffer_ro, null),
+        .z = makeArg(.buffer_ro, null),
+        .ba = makeArg(.buffer_ro, null),
+        .state = makeArg(.buffer_rw, null),
+        .dt_bias = makeArg(.buffer_ro, null),
+        .ssm_a = makeArg(.buffer_ro, null),
+        .ssm_norm = makeArg(.buffer_ro, null),
+        .conv_st = makeArg(.buffer_ro, null),
+        .conv_w = makeArg(.buffer_ro, null),
+        .qk_rows = makeArg(.buffer_wo, null),
+    }),
+    .kernels = .init(.{ .rdna4 = &.{"pf_gdn_scan_h"} }),
+    .index = indexU32(),
+    .dims = validatePfGdnScanHDims,
+};
+
+fn validatePfGdnScanH(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot, grid_x: u32) op_contract.Error!ValidatedDispatch {
+    if (grid_x != 32) return error.InvalidShape;
+    try requireArity(slots, 12);
+    const bo = try readBufSlot(slots, 0);
+    const bqkvz = try readBufSlot(slots, 1);
+    const bz = try readBufSlot(slots, 2);
+    const bba = try readBufSlot(slots, 3);
+    const bst = try readBufSlot(slots, 4);
+    const bdt = try readBufSlot(slots, 5);
+    const bsa = try readBufSlot(slots, 6);
+    const bsn = try readBufSlot(slots, 7);
+    const n_tok = try readValSlot(u32, slots, 8);
+    const bcst = try readBufSlot(slots, 9);
+    const bcw = try readBufSlot(slots, 10);
+    const bqkr = try readBufSlot(slots, 11);
+    if (n_tok == 0 or n_tok > WAVE1_MAX_PREFILL_CHUNK) return error.InvalidShape;
+    // `z` points to QKVZ + 16384 B (offset 8192 f16s inside each [12288] f16 QKVZ row).
+    if (bz.kind != bqkvz.kind or bz.off != bqkvz.off + GDN_CONV_CHANNELS * 2) return error.InvalidShape;
+    const padded_rows = ((@as(u64, n_tok) + 15) / 16) * 16;
+    const out_b = try op_contract.checkedMulU64(n_tok, (4096 / Q8_1_ELEMS) * Q8_1_BYTES);
+    const qkvz_b = try op_contract.checkedMulU64(padded_rows, GDN_QKVZ_ROW_ELEMS * 2);
+    const z_b = try stridedReachBytes(n_tok, GDN_QKVZ_ROW_ELEMS * 2, 4096 * 2);
+    const ba_b = try op_contract.checkedMulU64(n_tok, 64 * 4);
+    const conv_st_b: u64 = 3 * GDN_CONV_CHANNELS * 4;
+    const conv_w_b: u64 = GDN_CONV_CHANNELS * 4 * 4;
+    const facts: op_contract.Facts(PfGdnScanHArg) = .init(.{
+        .out_q8 = try checkedBufFacts(arenas, bo, out_b, 4, true),
+        .qkvz = try checkedBufFacts(arenas, bqkvz, qkvz_b, 2, false),
+        .z = try checkedBufFacts(arenas, bz, z_b, 2, false),
+        .ba = try checkedBufFacts(arenas, bba, ba_b, 4, false),
+        .state = try checkedBufFacts(arenas, bst, GDN_STATE_BYTES, 4, true),
+        .dt_bias = try checkedBufFacts(arenas, bdt, 32 * 4, 4, false),
+        .ssm_a = try checkedBufFacts(arenas, bsa, 32 * 4, 4, false),
+        .ssm_norm = try checkedBufFacts(arenas, bsn, 128 * 4, 4, false),
+        .conv_st = try checkedBufFacts(arenas, bcst, conv_st_b, 4, false),
+        .conv_w = try checkedBufFacts(arenas, bcw, conv_w_b, 4, false),
+        .qk_rows = try checkedBufFacts(arenas, bqkr, PF_GDN_SCAN_H_SCRATCH_BYTES, 4, true),
+    });
+    return op_contract.validate(&PF_GDN_SCAN_H_CONTRACT, .rdna4, &facts, .{
+        .out_q8 = out_b,
+        .qkvz = qkvz_b,
+        .z = z_b,
+        .ba = ba_b,
+        .state = GDN_STATE_BYTES,
+        .dt_bias = 32 * 4,
+        .ssm_a = 32 * 4,
+        .ssm_norm = 128 * 4,
+        .conv_st = conv_st_b,
+        .conv_w = conv_w_b,
+        .qk_rows = PF_GDN_SCAN_H_SCRATCH_BYTES,
+    });
+}
+
+// Wave 1B: `pf_conv_c` (mode 0 f32 conv+silu, mode 1 f32 carry, mode 2 f16 carry)
+const PfConvCArg = enum(u8) { out, qkvz, state, w };
+const PfConvCScalars = struct { out: u64, qkvz: u64, state: u64, w: u64 };
+fn validatePfConvCDims(_: *const op_contract.Facts(PfConvCArg), s: PfConvCScalars) op_contract.Error!op_contract.Need(PfConvCArg, void) {
+    return .{ .dims = {}, .elems = .init(.{ .out = s.out, .qkvz = s.qkvz, .state = s.state, .w = s.w }) };
+}
+const PF_CONV_C_CARRY_CONTRACT: op_contract.OpContract(PfConvCArg, RdnaRoute, PfConvCScalars, void) = .{
+    .args = .init(.{
+        .out = makeArg(.buffer_ro, null), // unused in mode 1/2
+        .qkvz = makeArg(.buffer_ro, null),
+        .state = makeArg(.buffer_rw, null),
+        .w = makeArg(.buffer_ro, null),
+    }),
+    .kernels = .init(.{ .rdna4 = &.{"pf_conv_c"} }),
+    .index = indexU32(),
+    .dims = validatePfConvCDims,
+};
+const PF_CONV_C_M0_CONTRACT: op_contract.OpContract(PfConvCArg, RdnaRoute, PfConvCScalars, void) = .{
+    .args = .init(.{
+        .out = makeArg(.buffer_wo, null),
+        .qkvz = makeArg(.buffer_ro, null),
+        .state = makeArg(.buffer_ro, null),
+        .w = makeArg(.buffer_ro, null),
+    }),
+    .kernels = .init(.{ .rdna4 = &.{"pf_conv_c"} }),
+    .index = indexU32(),
+    .dims = validatePfConvCDims,
+};
+
+fn validatePfConvC(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot, grid_x: u32) op_contract.Error!ValidatedDispatch {
+    try requireArity(slots, 6);
+    const bout = try readBufSlot(slots, 0);
+    const bqkvz = try readBufSlot(slots, 1);
+    const bst = try readBufSlot(slots, 2);
+    const bw = try readBufSlot(slots, 3);
+    const n_tok = try readValSlot(u32, slots, 4);
+    const mode = try readValSlot(u32, slots, 5);
+    if (n_tok == 0 or n_tok > WAVE1_MAX_PREFILL_CHUNK or mode > 2) return error.InvalidShape;
+    const conv_st_b: u64 = 3 * GDN_CONV_CHANNELS * 4;
+    const conv_w_b: u64 = GDN_CONV_CHANNELS * 4 * 4;
+    if (mode == 0) {
+        if (grid_x != n_tok * 8) return error.InvalidShape;
+        const out_b = try op_contract.checkedMulU64(n_tok, GDN_CONV_CHANNELS * 4);
+        const qkvz_b = try stridedReachBytes(n_tok, GDN_QKVZ_ROW_ELEMS * 4, GDN_CONV_CHANNELS * 4);
+        const facts: op_contract.Facts(PfConvCArg) = .init(.{
+            .out = try checkedBufFacts(arenas, bout, out_b, 4, true),
+            .qkvz = try checkedBufFacts(arenas, bqkvz, qkvz_b, 4, false),
+            .state = try checkedBufFacts(arenas, bst, conv_st_b, 4, false),
+            .w = try checkedBufFacts(arenas, bw, conv_w_b, 4, false),
+        });
+        return op_contract.validate(&PF_CONV_C_M0_CONTRACT, .rdna4, &facts, .{ .out = out_b, .qkvz = qkvz_b, .state = conv_st_b, .w = conv_w_b });
+    }
+    if (grid_x != 8) return error.InvalidShape;
+    const elem_sz: u64 = if (mode == 2) 2 else 4;
+    const qkvz_b = try stridedReachBytes(n_tok, GDN_QKVZ_ROW_ELEMS * elem_sz, GDN_CONV_CHANNELS * elem_sz);
+    const facts: op_contract.Facts(PfConvCArg) = .init(.{
+        .out = try checkedBufFacts(arenas, bout, 4, 4, false),
+        .qkvz = try checkedBufFacts(arenas, bqkvz, qkvz_b, elem_sz, false),
+        .state = try checkedBufFacts(arenas, bst, conv_st_b, 4, true),
+        .w = try checkedBufFacts(arenas, bw, conv_w_b, 4, false),
+    });
+    return op_contract.validate(&PF_CONV_C_CARRY_CONTRACT, .rdna4, &facts, .{ .out = 4, .qkvz = qkvz_b, .state = conv_st_b, .w = conv_w_b });
+}
+
+// Wave 1B: `pf_hc_cn` (optional combine + optional norm -> res_hc, out_q8, out_rstd)
+const PfHcCnArg = enum(u8) { res_hc, out_q8, out_rstd };
+const PfHcCnScalars = struct { res_hc: u64, out_q8: u64, out_rstd: u64 };
+fn validatePfHcCnDims(_: *const op_contract.Facts(PfHcCnArg), s: PfHcCnScalars) op_contract.Error!op_contract.Need(PfHcCnArg, void) {
+    return .{ .dims = {}, .elems = .init(.{ .res_hc = s.res_hc, .out_q8 = s.out_q8, .out_rstd = s.out_rstd }) };
+}
+const PF_HC_CN_CONTRACT: op_contract.OpContract(PfHcCnArg, RdnaRoute, PfHcCnScalars, void) = .{
+    .args = .init(.{
+        .res_hc = makeArg(.buffer_rw, null),
+        .out_q8 = makeArg(.buffer_wo, null),
+        .out_rstd = makeArg(.buffer_wo, null),
+    }),
+    .kernels = .init(.{ .rdna4 = &.{"pf_hc_cn"} }),
+    .index = indexU32(),
+    .dims = validatePfHcCnDims,
+};
+
+fn isNullPtrSlot(slots: *const [MAX_SLOTS]BoundSlot, idx: usize) op_contract.Error!bool {
+    const s = slots[idx];
+    if (!s.bound) return error.InvalidShape;
+    if (s.is_buf) return false;
+    const v = try readValSlot(u64, slots, idx);
+    if (v != 0) return error.InvalidShape;
+    return true;
+}
+
+fn validatePfHcCn(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot, grid_x: u32) op_contract.Error!ValidatedDispatch {
+    try requireArity(slots, 12);
+    if (grid_x == 0 or (grid_x & 3) != 0) return error.InvalidShape;
+    const n_tok: u32 = grid_x / 4;
+    if (n_tok > WAVE1_MAX_PREFILL_CHUNK) return error.InvalidShape;
+    const bres = try readBufSlot(slots, 0);
+    const has_comb = !(try isNullPtrSlot(slots, 1));
+    const has_shexp = !(try isNullPtrSlot(slots, 3));
+    const has_norm = !(try isNullPtrSlot(slots, 5));
+    const has_xn = !(try isNullPtrSlot(slots, 6));
+    const has_ypair = !(try isNullPtrSlot(slots, 10));
+    const inj_stride = try readValSlot(u32, slots, 9);
+    if (!has_comb and !has_norm) return error.InvalidShape;
+    const res_b = try op_contract.checkedMulU64(n_tok, HC_TOTAL * 4);
+    const q8_b = try op_contract.checkedMulU64(n_tok, HC_STREAMS * (HIDDEN / Q8_1_ELEMS) * Q8_1_BYTES);
+    const rstd_b = try op_contract.checkedMulU64(n_tok, HC_STREAMS * 4);
+    if (has_comb) {
+        if (inj_stride < 16 or (inj_stride & 3) != 0) return error.InvalidShape;
+        const binj = try readBufSlot(slots, 2);
+        _ = try checkedBufFacts(arenas, binj, try stridedReachBytes(n_tok, inj_stride, 16), 4, false);
+        if (has_ypair) {
+            const byp = try readBufSlot(slots, 10);
+            const bts = try readBufSlot(slots, 11);
+            _ = try checkedBufFacts(arenas, byp, try op_contract.checkedMulU64(n_tok, MOE_TOPK * HIDDEN * 2), 2, false);
+            _ = try checkedBufFacts(arenas, bts, try op_contract.checkedMulU64(n_tok, MOE_TOPK * 4), 4, false);
+        } else {
+            const bblk = try readBufSlot(slots, 1);
+            _ = try checkedBufFacts(arenas, bblk, try op_contract.checkedMulU64(n_tok, HIDDEN * 4), 4, false);
+        }
+        if (has_shexp) {
+            const bsh = try readBufSlot(slots, 3);
+            const bsg = try readBufSlot(slots, 4);
+            _ = try checkedBufFacts(arenas, bsh, try op_contract.checkedMulU64(n_tok, HIDDEN * 4), 4, false);
+            _ = try checkedBufFacts(arenas, bsg, try op_contract.checkedMulU64(n_tok, 16), 4, false);
+        }
+    }
+    if (has_norm) {
+        const bnw = try readBufSlot(slots, 5);
+        _ = try checkedBufFacts(arenas, bnw, HC_TOTAL * 4, 4, false);
+        if (has_xn) {
+            const bxn = try readBufSlot(slots, 6);
+            _ = try checkedBufFacts(arenas, bxn, res_b, 4, true);
+        }
+    }
+    const bq8 = try readBufSlot(slots, 7);
+    const brs = try readBufSlot(slots, 8);
+    const facts: op_contract.Facts(PfHcCnArg) = .init(.{
+        .res_hc = try checkedBufFacts(arenas, bres, res_b, 4, true),
+        .out_q8 = try checkedBufFacts(arenas, bq8, if (has_norm) q8_b else 4, 4, true),
+        .out_rstd = try checkedBufFacts(arenas, brs, if (has_norm) rstd_b else 4, 4, true),
+    });
+    return op_contract.validate(&PF_HC_CN_CONTRACT, .rdna4, &facts, .{
+        .res_hc = res_b,
+        .out_q8 = if (has_norm) q8_b else 4,
+        .out_rstd = if (has_norm) rstd_b else 4,
+    });
+}
+
+// Wave 1B: `pf_hc_silu`
+const PfHcSiluArg = enum(u8) { out_q8, in_f32 };
+const PfHcSiluScalars = struct { out_q8: u64, in_f32: u64 };
+fn validatePfHcSiluDims(_: *const op_contract.Facts(PfHcSiluArg), s: PfHcSiluScalars) op_contract.Error!op_contract.Need(PfHcSiluArg, void) {
+    return .{ .dims = {}, .elems = .init(.{ .out_q8 = s.out_q8, .in_f32 = s.in_f32 }) };
+}
+const PF_HC_SILU_CONTRACT: op_contract.OpContract(PfHcSiluArg, RdnaRoute, PfHcSiluScalars, void) = .{
+    .args = .init(.{ .out_q8 = makeArg(.buffer_wo, null), .in_f32 = makeArg(.buffer_ro, null) }),
+    .kernels = .init(.{ .rdna4 = &.{"pf_hc_silu"} }),
+    .index = indexU32(),
+    .dims = validatePfHcSiluDims,
+};
+
+fn validatePfHcSilu(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot, grid_x: u32) op_contract.Error!ValidatedDispatch {
+    try requireArity(slots, 3);
+    if (grid_x == 0 or grid_x > WAVE1_MAX_PREFILL_CHUNK) return error.InvalidShape;
+    const bo = try readBufSlot(slots, 0);
+    const bi = try readBufSlot(slots, 1);
+    const in_stride = try readValSlot(u32, slots, 2);
+    if (in_stride < 256 * 4 or (in_stride & 3) != 0) return error.InvalidShape;
+    const out_b = try op_contract.checkedMulU64(grid_x, (256 / Q8_1_ELEMS) * Q8_1_BYTES);
+    const in_b = try stridedReachBytes(grid_x, in_stride, 256 * 4);
+    const facts: op_contract.Facts(PfHcSiluArg) = .init(.{
+        .out_q8 = try checkedBufFacts(arenas, bo, out_b, 4, true),
+        .in_f32 = try checkedBufFacts(arenas, bi, in_b, 4, false),
+    });
+    return op_contract.validate(&PF_HC_SILU_CONTRACT, .rdna4, &facts, .{ .out_q8 = out_b, .in_f32 = in_b });
+}
+
+// Wave 1B: `pf_misc_ple_gate`
+const PfMiscPleGateArg = enum(u8) { gated, key_n, qry_n, val };
+const PfMiscPleGateScalars = struct { hc: u64, val: u64 };
+fn validatePfMiscPleGateDims(_: *const op_contract.Facts(PfMiscPleGateArg), s: PfMiscPleGateScalars) op_contract.Error!op_contract.Need(PfMiscPleGateArg, void) {
+    return .{ .dims = {}, .elems = .init(.{ .gated = s.hc, .key_n = s.hc, .qry_n = s.hc, .val = s.val }) };
+}
+const PF_MISC_PLE_GATE_CONTRACT: op_contract.OpContract(PfMiscPleGateArg, RdnaRoute, PfMiscPleGateScalars, void) = .{
+    .args = .init(.{
+        .gated = makeArg(.buffer_wo, null),
+        .key_n = makeArg(.buffer_ro, null),
+        .qry_n = makeArg(.buffer_ro, null),
+        .val = makeArg(.buffer_ro, null),
+    }),
+    .kernels = .init(.{ .rdna4 = &.{"pf_misc_ple_gate"} }),
+    .index = indexU32(),
+    .dims = validatePfMiscPleGateDims,
+};
+
+fn validatePfMiscPleGate(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot, grid_x: u32) op_contract.Error!ValidatedDispatch {
+    try requireArity(slots, 4);
+    if (grid_x == 0 or (grid_x & 3) != 0) return error.InvalidShape;
+    const n_tok: u32 = grid_x / 4;
+    if (n_tok > WAVE1_MAX_PREFILL_CHUNK) return error.InvalidShape;
+    const bg = try readBufSlot(slots, 0);
+    const bk = try readBufSlot(slots, 1);
+    const bq = try readBufSlot(slots, 2);
+    const bv = try readBufSlot(slots, 3);
+    const hc_b = try op_contract.checkedMulU64(n_tok, HC_TOTAL * 4);
+    const val_b = try op_contract.checkedMulU64(n_tok, HIDDEN * 4);
+    const facts: op_contract.Facts(PfMiscPleGateArg) = .init(.{
+        .gated = try checkedBufFacts(arenas, bg, hc_b, 4, true),
+        .key_n = try checkedBufFacts(arenas, bk, hc_b, 4, false),
+        .qry_n = try checkedBufFacts(arenas, bq, hc_b, 4, false),
+        .val = try checkedBufFacts(arenas, bv, val_b, 4, false),
+    });
+    return op_contract.validate(&PF_MISC_PLE_GATE_CONTRACT, .rdna4, &facts, .{ .hc = hc_b, .val = val_b });
+}
+
+// Wave 1B: `pf_misc_ple_conv` (mode 0 conv+add, mode 1 9-row state carry)
+const PfMiscPleConvArg = enum(u8) { res_hc, gated, in_f32, state, w_f16 };
+const PfMiscPleConvScalars = struct { res_hc: u64, gated: u64, in_f32: u64, state: u64, w_f16: u64 };
+fn validatePfMiscPleConvDims(_: *const op_contract.Facts(PfMiscPleConvArg), s: PfMiscPleConvScalars) op_contract.Error!op_contract.Need(PfMiscPleConvArg, void) {
+    return .{ .dims = {}, .elems = .init(.{ .res_hc = s.res_hc, .gated = s.gated, .in_f32 = s.in_f32, .state = s.state, .w_f16 = s.w_f16 }) };
+}
+const PF_MISC_PLE_CONV_M0_CONTRACT: op_contract.OpContract(PfMiscPleConvArg, RdnaRoute, PfMiscPleConvScalars, void) = .{
+    .args = .init(.{
+        .res_hc = makeArg(.buffer_rw, null),
+        .gated = makeArg(.buffer_ro, null),
+        .in_f32 = makeArg(.buffer_ro, null),
+        .state = makeArg(.buffer_ro, null),
+        .w_f16 = makeArg(.buffer_ro, null),
+    }),
+    .kernels = .init(.{ .rdna4 = &.{"pf_misc_ple_conv"} }),
+    .index = indexU32(),
+    .dims = validatePfMiscPleConvDims,
+};
+const PF_MISC_PLE_CONV_M1_CONTRACT: op_contract.OpContract(PfMiscPleConvArg, RdnaRoute, PfMiscPleConvScalars, void) = .{
+    .args = .init(.{
+        .res_hc = makeArg(.buffer_ro, null),
+        .gated = makeArg(.buffer_ro, null),
+        .in_f32 = makeArg(.buffer_ro, null),
+        .state = makeArg(.buffer_rw, null),
+        .w_f16 = makeArg(.buffer_ro, null),
+    }),
+    .kernels = .init(.{ .rdna4 = &.{"pf_misc_ple_conv"} }),
+    .index = indexU32(),
+    .dims = validatePfMiscPleConvDims,
+};
+
+fn validatePfMiscPleConv(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot, grid_x: u32) op_contract.Error!ValidatedDispatch {
+    try requireArity(slots, 7);
+    const bres = try readBufSlot(slots, 0);
+    const bg = try readBufSlot(slots, 1);
+    const bi = try readBufSlot(slots, 2);
+    const bst = try readBufSlot(slots, 3);
+    const bw = try readBufSlot(slots, 4);
+    const n_tok = try readValSlot(u32, slots, 5);
+    const mode = try readValSlot(u32, slots, 6);
+    if (n_tok == 0 or n_tok > WAVE1_MAX_PREFILL_CHUNK or mode > 1) return error.InvalidShape;
+    const expected_grid: u32 = if (mode == 0) (std.math.mul(u32, n_tok, 8) catch return error.InvalidShape) else 8;
+    if (grid_x != expected_grid) return error.InvalidShape;
+    const hc_b = try op_contract.checkedMulU64(n_tok, HC_TOTAL * 4);
+    const st_b: u64 = 9 * HC_TOTAL * 4;
+    const w_b: u64 = HC_TOTAL * 4 * 2; // f16
+    if (mode == 0) {
+        const facts: op_contract.Facts(PfMiscPleConvArg) = .init(.{
+            .res_hc = try checkedBufFacts(arenas, bres, hc_b, 4, true),
+            .gated = try checkedBufFacts(arenas, bg, hc_b, 4, false),
+            .in_f32 = try checkedBufFacts(arenas, bi, hc_b, 4, false),
+            .state = try checkedBufFacts(arenas, bst, st_b, 4, false),
+            .w_f16 = try checkedBufFacts(arenas, bw, w_b, 2, false),
+        });
+        return op_contract.validate(&PF_MISC_PLE_CONV_M0_CONTRACT, .rdna4, &facts, .{ .res_hc = hc_b, .gated = hc_b, .in_f32 = hc_b, .state = st_b, .w_f16 = w_b });
+    }
+    const facts: op_contract.Facts(PfMiscPleConvArg) = .init(.{
+        .res_hc = try checkedBufFacts(arenas, bres, 4, 4, false),
+        .gated = try checkedBufFacts(arenas, bg, 4, 4, false),
+        .in_f32 = try checkedBufFacts(arenas, bi, hc_b, 4, false),
+        .state = try checkedBufFacts(arenas, bst, st_b, 4, true),
+        .w_f16 = try checkedBufFacts(arenas, bw, w_b, 2, false),
+    });
+    return op_contract.validate(&PF_MISC_PLE_CONV_M1_CONTRACT, .rdna4, &facts, .{ .res_hc = 4, .gated = 4, .in_f32 = hc_b, .state = st_b, .w_f16 = w_b });
+}
+
+// Wave 1B: `pf_misc_rowdot`
+const PfMiscRowdotArg = enum(u8) { y, w, x };
+const PfMiscRowdotScalars = struct { y: u64, w: u64, x: u64 };
+fn validatePfMiscRowdotDims(_: *const op_contract.Facts(PfMiscRowdotArg), s: PfMiscRowdotScalars) op_contract.Error!op_contract.Need(PfMiscRowdotArg, void) {
+    return .{ .dims = {}, .elems = .init(.{ .y = s.y, .w = s.w, .x = s.x }) };
+}
+const PF_MISC_ROWDOT_CONTRACT: op_contract.OpContract(PfMiscRowdotArg, RdnaRoute, PfMiscRowdotScalars, void) = .{
+    .args = .init(.{ .y = makeArg(.buffer_wo, null), .w = makeArg(.buffer_ro, null), .x = makeArg(.buffer_ro, null) }),
+    .kernels = .init(.{ .rdna4 = &.{"pf_misc_rowdot"} }),
+    .index = indexU32(),
+    .dims = validatePfMiscRowdotDims,
+};
+
+fn validatePfMiscRowdot(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot, grid_x: u32) op_contract.Error!ValidatedDispatch {
+    try requireArity(slots, 3);
+    if (grid_x == 0 or grid_x > WAVE1_MAX_PREFILL_CHUNK) return error.InvalidShape;
+    const by = try readBufSlot(slots, 0);
+    const bw = try readBufSlot(slots, 1);
+    const bx = try readBufSlot(slots, 2);
+    const y_b = try op_contract.checkedMulU64(grid_x, 16);
+    const w_b: u64 = HIDDEN * 4;
+    const x_b = try op_contract.checkedMulU64(grid_x, HIDDEN * 4);
+    const facts: op_contract.Facts(PfMiscRowdotArg) = .init(.{
+        .y = try checkedBufFacts(arenas, by, y_b, 4, true),
+        .w = try checkedBufFacts(arenas, bw, w_b, 4, false),
+        .x = try checkedBufFacts(arenas, bx, x_b, 4, false),
+    });
+    return op_contract.validate(&PF_MISC_ROWDOT_CONTRACT, .rdna4, &facts, .{ .y = y_b, .w = w_b, .x = x_b });
+}
+
+// Wave 1B: `pf_misc_rowcopy`
+const PfMiscRowcopyArg = enum(u8) { dst, src };
+const PfMiscRowcopyScalars = struct { dst: u64, src: u64 };
+fn validatePfMiscRowcopyDims(_: *const op_contract.Facts(PfMiscRowcopyArg), s: PfMiscRowcopyScalars) op_contract.Error!op_contract.Need(PfMiscRowcopyArg, void) {
+    return .{ .dims = {}, .elems = .init(.{ .dst = s.dst, .src = s.src }) };
+}
+const PF_MISC_ROWCOPY_CONTRACT: op_contract.OpContract(PfMiscRowcopyArg, RdnaRoute, PfMiscRowcopyScalars, void) = .{
+    .args = .init(.{ .dst = makeArg(.buffer_wo, null), .src = makeArg(.buffer_ro, null) }),
+    .kernels = .init(.{ .rdna4 = &.{"pf_misc_rowcopy"} }),
+    .index = indexU32(),
+    .dims = validatePfMiscRowcopyDims,
+};
+
+fn validatePfMiscRowcopy(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot, grid_x: u32) op_contract.Error!ValidatedDispatch {
+    try requireArity(slots, 5);
+    if (grid_x == 0 or grid_x > WAVE1_MAX_PREFILL_CHUNK) return error.InvalidShape;
+    const bdst = try readBufSlot(slots, 0);
+    const bsrc = try readBufSlot(slots, 1);
+    const ds = try readValSlot(u32, slots, 2);
+    const ss = try readValSlot(u32, slots, 3);
+    const n16 = try readValSlot(u32, slots, 4);
+    if (n16 == 0 or n16 > 256) return error.InvalidShape;
+    const row_bytes = try op_contract.checkedMulU64(n16, 16);
+    if (ds < row_bytes or ss < row_bytes or (ds & 3) != 0 or (ss & 3) != 0) return error.InvalidShape;
+    const dst_b = try stridedReachBytes(grid_x, ds, row_bytes);
+    const src_b = try stridedReachBytes(grid_x, ss, row_bytes);
+    const facts: op_contract.Facts(PfMiscRowcopyArg) = .init(.{
+        .dst = try checkedBufFacts(arenas, bdst, dst_b, 4, true),
+        .src = try checkedBufFacts(arenas, bsrc, src_b, 4, false),
+    });
+    return op_contract.validate(&PF_MISC_ROWCOPY_CONTRACT, .rdna4, &facts, .{ .dst = dst_b, .src = src_b });
+}
+
+// Wave 1B: `pf_qsa_fattn_kv16` (mode 0 attention + mode 1 whole-4-token-block F16 K/V -> hi/lo split)
+const PfQsaFattnM0Arg = enum(u8) { q, ks, vs, sel, out, gate };
+const PfQsaFattnM0Scalars = struct { q: u64, split: u64, sel: u64 };
+fn validatePfQsaFattnM0Dims(_: *const op_contract.Facts(PfQsaFattnM0Arg), s: PfQsaFattnM0Scalars) op_contract.Error!op_contract.Need(PfQsaFattnM0Arg, void) {
+    return .{ .dims = {}, .elems = .init(.{ .q = s.q, .ks = s.split, .vs = s.split, .sel = s.sel, .out = s.q, .gate = s.q }) };
+}
+const PF_QSA_FATTN_KV16_M0_CONTRACT: op_contract.OpContract(PfQsaFattnM0Arg, RdnaRoute, PfQsaFattnM0Scalars, void) = .{
+    .args = .init(.{
+        .q = makeArg(.buffer_ro, null),
+        .ks = makeArg(.buffer_ro, null),
+        .vs = makeArg(.buffer_ro, null),
+        .sel = makeArg(.buffer_ro, null),
+        .out = makeArg(.buffer_wo, null),
+        .gate = makeArg(.buffer_ro, null),
+    }),
+    .kernels = .init(.{ .rdna4 = &.{"pf_qsa_fattn_kv16"} }),
+    .index = indexI64(),
+    .dims = validatePfQsaFattnM0Dims,
+};
+const PfQsaFattnM1Arg = enum(u8) { ks, k_cache, v_cache, vs };
+const PfQsaFattnM1Scalars = struct { kv: u64, split: u64 };
+fn validatePfQsaFattnM1Dims(_: *const op_contract.Facts(PfQsaFattnM1Arg), s: PfQsaFattnM1Scalars) op_contract.Error!op_contract.Need(PfQsaFattnM1Arg, void) {
+    return .{ .dims = {}, .elems = .init(.{ .ks = s.split, .k_cache = s.kv, .v_cache = s.kv, .vs = s.split }) };
+}
+const PF_QSA_FATTN_KV16_M1_CONTRACT: op_contract.OpContract(PfQsaFattnM1Arg, RdnaRoute, PfQsaFattnM1Scalars, void) = .{
+    .args = .init(.{
+        .ks = makeArg(.buffer_wo, null),
+        .k_cache = makeArg(.buffer_ro, null),
+        .v_cache = makeArg(.buffer_ro, null),
+        .vs = makeArg(.buffer_wo, null),
+    }),
+    .kernels = .init(.{ .rdna4 = &.{"pf_qsa_fattn_kv16"} }),
+    .index = indexI64(),
+    .dims = validatePfQsaFattnM1Dims,
+};
+
+fn validatePfQsaFattnKv16(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot, grid_x: u32) op_contract.Error!ValidatedDispatch {
+    try requireArity(slots, 10);
+    const mode = try readValSlot(u32, slots, 9);
+    if (mode == 1) {
+        // Mode 1: F16 K/V -> hi/lo split over whole 4-token blocks [first_block .. first_block + n_blocks).
+        // Mirrors `rdna_attn.validatePfQsaFattnKv16SplitDispatch`: K/V caches must be readable up to
+        // `(first_block + n_blocks) * 4` rows (up to 3 rows past the last token).
+        const bks = try readBufSlot(slots, 0);
+        const bk = try readBufSlot(slots, 1);
+        const bv = try readBufSlot(slots, 2);
+        const bvs = try readBufSlot(slots, 3);
+        if (!(try isNullPtrSlot(slots, 4)) or !(try isNullPtrSlot(slots, 5))) return error.InvalidShape;
+        const first_block = try readValSlot(u32, slots, 6);
+        const n_blocks = try readValSlot(u32, slots, 7);
+        if (n_blocks == 0 or grid_x != n_blocks) return error.InvalidShape;
+        const end_block: u64 = @as(u64, first_block) + @as(u64, n_blocks);
+        if (end_block > std.math.maxInt(u32) or end_block * 4 > std.math.maxInt(u32)) return error.InvalidShape;
+        const kv_b = try op_contract.checkedMulU64(end_block, 4 * 512 * 2); // whole 4-token F16 blocks
+        const split_b = try op_contract.checkedMulU64(end_block, 4096 * 2); // 8192 B/block for both KS and VS
+        const facts: op_contract.Facts(PfQsaFattnM1Arg) = .init(.{
+            .ks = try checkedBufFacts(arenas, bks, split_b, 4, true),
+            .k_cache = try checkedBufFacts(arenas, bk, kv_b, 2, false),
+            .v_cache = try checkedBufFacts(arenas, bv, kv_b, 2, false),
+            .vs = try checkedBufFacts(arenas, bvs, split_b, 4, true),
+        });
+        return op_contract.validate(&PF_QSA_FATTN_KV16_M1_CONTRACT, .rdna4, &facts, .{ .kv = kv_b, .split = split_b });
+    }
+    if (mode != 0) return error.InvalidShape;
+    // Mode 0: gathered 3-WMMA flash attention. Mirrors `rdna_attn.validatePfQsaFattnKv16Dispatch`.
+    const bq = try readBufSlot(slots, 0);
+    const bks = try readBufSlot(slots, 1);
+    const bvs = try readBufSlot(slots, 2);
+    const bsel = try readBufSlot(slots, 3);
+    const bout = try readBufSlot(slots, 4);
+    const bgate = try readBufSlot(slots, 5);
+    const pos0 = try readValSlot(u32, slots, 6);
+    const nrows = try readValSlot(u32, slots, 7);
+    const scale = try readValSlot(f32, slots, 8);
+    if (nrows == 0 or nrows > WAVE1_MAX_PREFILL_CHUNK or !std.math.isFinite(scale) or scale <= 0.0) return error.InvalidShape;
+    const expected_grid = ((nrows + 1) / 2) * 2;
+    if (grid_x != expected_grid) return error.InvalidShape;
+    const total_kv = std.math.add(u32, pos0, nrows) catch return error.InvalidShape;
+    const nblocks: u64 = (@as(u64, total_kv) + 3) / 4;
+    const q_b = try op_contract.checkedMulU64(nrows, 4096 * 4);
+    const split_b = try op_contract.checkedMulU64(nblocks, 4096 * 2);
+    const sel_b = try op_contract.checkedMulU64(nrows, 1024 * 4);
+    try requireU32ByteExtent(q_b);
+    try requireU32ByteExtent(sel_b);
+    const facts: op_contract.Facts(PfQsaFattnM0Arg) = .init(.{
+        .q = try checkedBufFacts(arenas, bq, q_b, 4, false),
+        .ks = try checkedBufFacts(arenas, bks, split_b, 4, false),
+        .vs = try checkedBufFacts(arenas, bvs, split_b, 4, false),
+        .sel = try checkedBufFacts(arenas, bsel, sel_b, 4, false),
+        .out = try checkedBufFacts(arenas, bout, q_b, 4, true),
+        .gate = try checkedBufFacts(arenas, bgate, q_b, 4, false),
+    });
+    return op_contract.validate(&PF_QSA_FATTN_KV16_M0_CONTRACT, .rdna4, &facts, .{ .q = q_b, .split = split_b, .sel = sel_b });
+}
+
+// Wave 1B: `k_qsa_qk_rope_kv16` (built-in `rope_theta = 1e7`, writes F16 KV cache)
+const QsaQkRopeKv16Arg = enum(u8) { q_out, gate_out, qfull, k_in, v_in, k_cache, v_cache, q_norm, k_norm };
+const QsaQkRopeKv16Scalars = struct { q: u64, qf: u64, kvin: u64, kv: u64, norm: u64 };
+fn validateQsaQkRopeKv16Dims(_: *const op_contract.Facts(QsaQkRopeKv16Arg), s: QsaQkRopeKv16Scalars) op_contract.Error!op_contract.Need(QsaQkRopeKv16Arg, void) {
+    return .{ .dims = {}, .elems = .init(.{
+        .q_out = s.q,
+        .gate_out = s.q,
+        .qfull = s.qf,
+        .k_in = s.kvin,
+        .v_in = s.kvin,
+        .k_cache = s.kv,
+        .v_cache = s.kv,
+        .q_norm = s.norm,
+        .k_norm = s.norm,
+    }) };
+}
+const QSA_QK_ROPE_KV16_CONTRACT: op_contract.OpContract(QsaQkRopeKv16Arg, RdnaRoute, QsaQkRopeKv16Scalars, void) = .{
+    .args = .init(.{
+        .q_out = makeArg(.buffer_wo, null),
+        .gate_out = makeArg(.buffer_wo, null),
+        .qfull = makeArg(.buffer_ro, null),
+        .k_in = makeArg(.buffer_ro, null),
+        .v_in = makeArg(.buffer_ro, null),
+        .k_cache = makeArg(.buffer_wo, null),
+        .v_cache = makeArg(.buffer_wo, null),
+        .q_norm = makeArg(.buffer_ro, null),
+        .k_norm = makeArg(.buffer_ro, null),
+    }),
+    .kernels = .init(.{ .rdna4 = &.{"k_qsa_qk_rope_kv16"} }),
+    .index = indexI64(),
+    .dims = validateQsaQkRopeKv16Dims,
+};
+
+fn validateQsaQkRopeKv16(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot, grid_x: u32) op_contract.Error!ValidatedDispatch {
+    try requireArity(slots, 11);
+    const bqo = try readBufSlot(slots, 0);
+    const bgo = try readBufSlot(slots, 1);
+    const bqf = try readBufSlot(slots, 2);
+    const bki = try readBufSlot(slots, 3);
+    const bvi = try readBufSlot(slots, 4);
+    const bkc = try readBufSlot(slots, 5);
+    const bvc = try readBufSlot(slots, 6);
+    const bqn = try readBufSlot(slots, 7);
+    const bkn = try readBufSlot(slots, 8);
+    const pos0 = try readValSlot(u32, slots, 9);
+    const nrows = try readValSlot(u32, slots, 10);
+    if (nrows == 0 or nrows > WAVE1_QK_ROPE_KV16_MAX_ROWS) return error.InvalidShape;
+    const expected_grid = std.math.mul(u32, nrows, 18) catch return error.InvalidShape;
+    if (grid_x != expected_grid) return error.InvalidShape;
+    const end_pos = std.math.add(u32, pos0, nrows) catch return error.InvalidShape;
+    const q_b = try op_contract.checkedMulU64(nrows, 4096 * 4);
+    const qf_b = try op_contract.checkedMulU64(nrows, 8192 * 4);
+    const kvin_b = try op_contract.checkedMulU64(nrows, 512 * 4);
+    const kv_b = try op_contract.checkedMulU64(end_pos, 512 * 2); // F16 KV cache
+    const norm_b: u64 = 256 * 4;
+    const facts: op_contract.Facts(QsaQkRopeKv16Arg) = .init(.{
+        .q_out = try checkedBufFacts(arenas, bqo, q_b, 4, true),
+        .gate_out = try checkedBufFacts(arenas, bgo, q_b, 4, true),
+        .qfull = try checkedBufFacts(arenas, bqf, qf_b, 4, false),
+        .k_in = try checkedBufFacts(arenas, bki, kvin_b, 4, false),
+        .v_in = try checkedBufFacts(arenas, bvi, kvin_b, 4, false),
+        .k_cache = try checkedBufFacts(arenas, bkc, kv_b, 2, true),
+        .v_cache = try checkedBufFacts(arenas, bvc, kv_b, 2, true),
+        .q_norm = try checkedBufFacts(arenas, bqn, norm_b, 4, false),
+        .k_norm = try checkedBufFacts(arenas, bkn, norm_b, 4, false),
+    });
+    return op_contract.validate(&QSA_QK_ROPE_KV16_CONTRACT, .rdna4, &facts, .{
+        .q = q_b,
+        .qf = qf_b,
+        .kvin = kvin_b,
+        .kv = kv_b,
+        .norm = norm_b,
+    });
+}
+
+// Wave 1B: `k_qsa_attn_kv16` (decode split-KV over F16 KV cache; enforces `1 <= nrows <= 64`)
+const QSA_ATTN_KV16_CONTRACT: op_contract.OpContract(QsaAttnArg, RdnaRoute, QsaAttnScalars, void) = .{
+    .args = .init(.{
+        .q = makeArg(.buffer_ro, null),
+        .k_cache = makeArg(.buffer_ro, null),
+        .v_cache = makeArg(.buffer_ro, null),
+        .topk = makeArg(.buffer_ro, null),
+        .part_o = makeArg(.buffer_wo, null),
+        .part_ml = makeArg(.buffer_wo, null),
+    }),
+    .kernels = .init(.{ .rdna4 = &.{"k_qsa_attn_kv16"} }),
+    .index = indexI64(),
+    .dims = validateQsaAttnDims,
+};
+
+fn validateQsaAttnKv16(arenas: ArenaBounds, slots: *const [MAX_SLOTS]BoundSlot, grid_x: u32) op_contract.Error!ValidatedDispatch {
+    try requireArity(slots, 9);
+    const bq = try readBufSlot(slots, 0);
+    const bk = try readBufSlot(slots, 1);
+    const bv = try readBufSlot(slots, 2);
+    const btk = try readBufSlot(slots, 3);
+    const bpo = try readBufSlot(slots, 4);
+    const bpml = try readBufSlot(slots, 5);
+    const pos0 = try readValSlot(u32, slots, 6);
+    const nrows = try readValSlot(u32, slots, 7);
+    const scale = try readValSlot(f32, slots, 8);
+    if (nrows == 0 or nrows > WAVE1_ATTN_KV16_MAX_ROWS or !std.math.isFinite(scale) or scale <= 0.0) return error.InvalidShape;
+    const expected_grid = std.math.mul(u32, nrows, @intCast(2 * QSA_SPLIT_CHUNKS)) catch return error.InvalidShape;
+    if (grid_x != expected_grid) return error.InvalidShape;
+    const end_pos = std.math.add(u32, pos0, nrows) catch return error.InvalidShape;
+    const q_b = try op_contract.checkedMulU64(nrows, 4096 * 4);
+    const kv_b = try op_contract.checkedMulU64(end_pos, 512 * 2); // F16 KV cache
+    const tk_b = try op_contract.checkedMulU64(nrows, 1024 * 4);
+    const po_b = try op_contract.checkedMulU64(nrows, 16 * QSA_SPLIT_CHUNKS * 256 * 4);
+    const pml_b = try op_contract.checkedMulU64(nrows, 16 * QSA_SPLIT_CHUNKS * 2 * 4);
+    try requireU32ByteExtent(q_b);
+    try requireU32ByteExtent(tk_b);
+    try requireU32ByteExtent(po_b);
+    try requireU32ByteExtent(pml_b);
+    const facts: op_contract.Facts(QsaAttnArg) = .init(.{
+        .q = try checkedBufFacts(arenas, bq, q_b, 4, false),
+        .k_cache = try checkedBufFacts(arenas, bk, kv_b, 2, false),
+        .v_cache = try checkedBufFacts(arenas, bv, kv_b, 2, false),
+        .topk = try checkedBufFacts(arenas, btk, tk_b, 4, false),
+        .part_o = try checkedBufFacts(arenas, bpo, po_b, 4, true),
+        .part_ml = try checkedBufFacts(arenas, bpml, pml_b, 4, true),
+    });
+    return op_contract.validate(&QSA_ATTN_KV16_CONTRACT, .rdna4, &facts, .{
+        .q = q_b,
+        .kv = kv_b,
+        .tk = tk_b,
+        .po = po_b,
+        .pml = pml_b,
+    });
+}
+
 pub const KernelId = enum {
     pf_gemm_gdn_in_c512,
     pf_gemm_gdn_in_q8_c512,
@@ -3014,6 +4113,40 @@ pub const KernelId = enum {
     qs_fusion_rmsnorm_q8_f32,
     qs_fusion_df_qk_norm_rope_f32,
     qs_fus__llm_greedy_argmax_f32,
+    // Wave 1A + 1B gfx1151 kernels (33)
+    pf_gemm_h16o_gdn_in_c2048,
+    pf_gemm_h16o_gdn_in_q8_c2048,
+    pf_gemm_h16_qsa_in_c2048,
+    pf_gemm_h16_qsa_in_q8_c2048,
+    pf_gemm_h16_out_c2048,
+    pf_gemm_h16_out_q8_c2048,
+    pf_gemm_h16_shexp_gu_c2048,
+    pf_gemm_h16_shexp_gu_q8_c2048,
+    pf_gemm_h16a_shexp_dn_c2048,
+    pf_gemm_h16a_shexp_dn_q8_c2048,
+    pf_gemm_ba_c2048,
+    pf_gemm_hc_dn_c2048,
+    pf_gemm_hc_upmix_c2048,
+    pf_gemm_bf16_router_c2048,
+    pf_gemm_bf16_ple_c2048,
+    pf_gemm_bf16_indexer_c2048,
+    pf_gemm_moe_hgu_iq4xs_c2048,
+    pf_gemm_moe_hgu_q4k_c2048,
+    pf_gemm_moe_hgu_q5k_c2048,
+    pf_gemm_moe_hdn_q5k_y16_c2048,
+    pf_gemm_moe_hdn_q6k_y16_c2048,
+    pf_gemm_moe_combine_h,
+    pf_gdn_scan_h,
+    pf_conv_c,
+    pf_hc_cn,
+    pf_hc_silu,
+    pf_misc_ple_gate,
+    pf_misc_ple_conv,
+    pf_misc_rowdot,
+    pf_misc_rowcopy,
+    pf_qsa_fattn_kv16,
+    k_qsa_qk_rope_kv16,
+    k_qsa_attn_kv16,
 };
 
 const KERNEL_MAP = std.StaticStringMap(KernelId).initComptime(.{
@@ -3088,6 +4221,40 @@ const KERNEL_MAP = std.StaticStringMap(KernelId).initComptime(.{
     .{ "qs_fusion_rmsnorm_q8_f32", .qs_fusion_rmsnorm_q8_f32 },
     .{ "qs_fusion_df_qk_norm_rope_f32", .qs_fusion_df_qk_norm_rope_f32 },
     .{ "qs_fus__llm_greedy_argmax_f32", .qs_fus__llm_greedy_argmax_f32 },
+    // Wave 1A + 1B gfx1151 kernels (33)
+    .{ "pf_gemm_h16o_gdn_in_c2048", .pf_gemm_h16o_gdn_in_c2048 },
+    .{ "pf_gemm_h16o_gdn_in_q8_c2048", .pf_gemm_h16o_gdn_in_q8_c2048 },
+    .{ "pf_gemm_h16_qsa_in_c2048", .pf_gemm_h16_qsa_in_c2048 },
+    .{ "pf_gemm_h16_qsa_in_q8_c2048", .pf_gemm_h16_qsa_in_q8_c2048 },
+    .{ "pf_gemm_h16_out_c2048", .pf_gemm_h16_out_c2048 },
+    .{ "pf_gemm_h16_out_q8_c2048", .pf_gemm_h16_out_q8_c2048 },
+    .{ "pf_gemm_h16_shexp_gu_c2048", .pf_gemm_h16_shexp_gu_c2048 },
+    .{ "pf_gemm_h16_shexp_gu_q8_c2048", .pf_gemm_h16_shexp_gu_q8_c2048 },
+    .{ "pf_gemm_h16a_shexp_dn_c2048", .pf_gemm_h16a_shexp_dn_c2048 },
+    .{ "pf_gemm_h16a_shexp_dn_q8_c2048", .pf_gemm_h16a_shexp_dn_q8_c2048 },
+    .{ "pf_gemm_ba_c2048", .pf_gemm_ba_c2048 },
+    .{ "pf_gemm_hc_dn_c2048", .pf_gemm_hc_dn_c2048 },
+    .{ "pf_gemm_hc_upmix_c2048", .pf_gemm_hc_upmix_c2048 },
+    .{ "pf_gemm_bf16_router_c2048", .pf_gemm_bf16_router_c2048 },
+    .{ "pf_gemm_bf16_ple_c2048", .pf_gemm_bf16_ple_c2048 },
+    .{ "pf_gemm_bf16_indexer_c2048", .pf_gemm_bf16_indexer_c2048 },
+    .{ "pf_gemm_moe_hgu_iq4xs_c2048", .pf_gemm_moe_hgu_iq4xs_c2048 },
+    .{ "pf_gemm_moe_hgu_q4k_c2048", .pf_gemm_moe_hgu_q4k_c2048 },
+    .{ "pf_gemm_moe_hgu_q5k_c2048", .pf_gemm_moe_hgu_q5k_c2048 },
+    .{ "pf_gemm_moe_hdn_q5k_y16_c2048", .pf_gemm_moe_hdn_q5k_y16_c2048 },
+    .{ "pf_gemm_moe_hdn_q6k_y16_c2048", .pf_gemm_moe_hdn_q6k_y16_c2048 },
+    .{ "pf_gemm_moe_combine_h", .pf_gemm_moe_combine_h },
+    .{ "pf_gdn_scan_h", .pf_gdn_scan_h },
+    .{ "pf_conv_c", .pf_conv_c },
+    .{ "pf_hc_cn", .pf_hc_cn },
+    .{ "pf_hc_silu", .pf_hc_silu },
+    .{ "pf_misc_ple_gate", .pf_misc_ple_gate },
+    .{ "pf_misc_ple_conv", .pf_misc_ple_conv },
+    .{ "pf_misc_rowdot", .pf_misc_rowdot },
+    .{ "pf_misc_rowcopy", .pf_misc_rowcopy },
+    .{ "pf_qsa_fattn_kv16", .pf_qsa_fattn_kv16 },
+    .{ "k_qsa_qk_rope_kv16", .k_qsa_qk_rope_kv16 },
+    .{ "k_qsa_attn_kv16", .k_qsa_attn_kv16 },
 });
 
 pub const OffsetWidth = enum(u8) {
@@ -3185,6 +4352,40 @@ pub const KERNEL_SPECS: std.enums.EnumArray(KernelId, KernelSpec) = .init(.{
     .qs_fusion_rmsnorm_q8_f32 = .{ .wg_x = 256, .offset_width = .u64_elems },
     .qs_fusion_df_qk_norm_rope_f32 = .{ .wg_x = 128, .offset_width = .u64_elems },
     .qs_fus__llm_greedy_argmax_f32 = .{ .wg_x = 256, .offset_width = .u64_elems },
+    // Wave 1A + 1B gfx1151 kernels (33)
+    .pf_gemm_h16o_gdn_in_c2048 = .{ .wg_x = 128, .offset_width = .u32_bytes },
+    .pf_gemm_h16o_gdn_in_q8_c2048 = .{ .wg_x = 128, .offset_width = .u32_bytes },
+    .pf_gemm_h16_qsa_in_c2048 = .{ .wg_x = 128, .offset_width = .u32_bytes },
+    .pf_gemm_h16_qsa_in_q8_c2048 = .{ .wg_x = 128, .offset_width = .u32_bytes },
+    .pf_gemm_h16_out_c2048 = .{ .wg_x = 128, .offset_width = .u32_bytes },
+    .pf_gemm_h16_out_q8_c2048 = .{ .wg_x = 128, .offset_width = .u32_bytes },
+    .pf_gemm_h16_shexp_gu_c2048 = .{ .wg_x = 128, .offset_width = .u32_bytes },
+    .pf_gemm_h16_shexp_gu_q8_c2048 = .{ .wg_x = 128, .offset_width = .u32_bytes },
+    .pf_gemm_h16a_shexp_dn_c2048 = .{ .wg_x = 128, .offset_width = .u32_bytes },
+    .pf_gemm_h16a_shexp_dn_q8_c2048 = .{ .wg_x = 128, .offset_width = .u32_bytes },
+    .pf_gemm_ba_c2048 = .{ .wg_x = 128, .offset_width = .u32_bytes },
+    .pf_gemm_hc_dn_c2048 = .{ .wg_x = 128, .offset_width = .u32_bytes },
+    .pf_gemm_hc_upmix_c2048 = .{ .wg_x = 128, .offset_width = .u32_bytes },
+    .pf_gemm_bf16_router_c2048 = .{ .wg_x = 128, .offset_width = .u32_bytes },
+    .pf_gemm_bf16_ple_c2048 = .{ .wg_x = 128, .offset_width = .u32_bytes },
+    .pf_gemm_bf16_indexer_c2048 = .{ .wg_x = 128, .offset_width = .u32_bytes },
+    .pf_gemm_moe_hgu_iq4xs_c2048 = .{ .wg_x = 128, .offset_width = .u32_bytes },
+    .pf_gemm_moe_hgu_q4k_c2048 = .{ .wg_x = 128, .offset_width = .u32_bytes },
+    .pf_gemm_moe_hgu_q5k_c2048 = .{ .wg_x = 128, .offset_width = .u32_bytes },
+    .pf_gemm_moe_hdn_q5k_y16_c2048 = .{ .wg_x = 128, .offset_width = .u32_bytes },
+    .pf_gemm_moe_hdn_q6k_y16_c2048 = .{ .wg_x = 128, .offset_width = .u32_bytes },
+    .pf_gemm_moe_combine_h = .{ .wg_x = 256, .offset_width = .u32_bytes },
+    .pf_gdn_scan_h = .{ .wg_x = 128, .offset_width = .u32_bytes },
+    .pf_conv_c = .{ .wg_x = 256, .offset_width = .u32_bytes },
+    .pf_hc_cn = .{ .wg_x = 256, .offset_width = .u32_bytes },
+    .pf_hc_silu = .{ .wg_x = 256, .offset_width = .u32_bytes },
+    .pf_misc_ple_gate = .{ .wg_x = 256, .offset_width = .u32_bytes },
+    .pf_misc_ple_conv = .{ .wg_x = 256, .offset_width = .u32_bytes },
+    .pf_misc_rowdot = .{ .wg_x = 32, .offset_width = .u32_bytes },
+    .pf_misc_rowcopy = .{ .wg_x = 256, .offset_width = .u32_bytes },
+    .pf_qsa_fattn_kv16 = .{ .wg_x = 128, .offset_width = .u32_bytes_kv64 },
+    .k_qsa_qk_rope_kv16 = .{ .wg_x = 32, .offset_width = .u32_bytes_kv64 },
+    .k_qsa_attn_kv16 = .{ .wg_x = 256, .offset_width = .u32_bytes_kv64 },
 });
 
 pub fn kernelIdFromName(kernel_name: []const u8) ?KernelId {
@@ -3300,6 +4501,40 @@ pub fn validateDispatchById(
         .qs_fusion_rmsnorm_q8_f32 => validateRmsNormQ8(arenas, slots, grid_x),
         .qs_fusion_df_qk_norm_rope_f32 => validateDfQkNormRope(arenas, slots, grid_x),
         .qs_fus__llm_greedy_argmax_f32 => validateGreedyArgmax(arenas, slots, grid_x),
+        // Wave 1A + 1B gfx1151 kernels (33)
+        .pf_gemm_h16o_gdn_in_c2048 => validatePf1C2048(&PF_H16O_GDN_IN_C2048_CONTRACT, arenas, slots, grid_x, 1536, (HIDDEN / Q8_1_ELEMS) * Q8_1_BYTES, 4, ggmlMatrixBytes(GDN_QKVZ_ROW_ELEMS, HIDDEN, Q4_0_ELEMS, Q4_0_BYTES), GDN_QKVZ_ROW_ELEMS * 2, GDN_QKVZ_ROW_ELEMS * 2, 2),
+        .pf_gemm_h16o_gdn_in_q8_c2048 => validatePf1C2048(&PF_H16O_GDN_IN_Q8_C2048_CONTRACT, arenas, slots, grid_x, 1536, (HIDDEN / Q8_1_ELEMS) * Q8_1_BYTES, 4, ggmlMatrixBytes(GDN_QKVZ_ROW_ELEMS, HIDDEN, Q8_0_ELEMS, Q8_0_BYTES), GDN_QKVZ_ROW_ELEMS * 2, GDN_QKVZ_ROW_ELEMS * 2, 2),
+        .pf_gemm_h16_qsa_in_c2048 => validatePfQsaInC2048(&PF_H16_QSA_IN_C2048_CONTRACT, arenas, slots, grid_x, Q4_0_ELEMS, Q4_0_BYTES),
+        .pf_gemm_h16_qsa_in_q8_c2048 => validatePfQsaInC2048(&PF_H16_QSA_IN_Q8_C2048_CONTRACT, arenas, slots, grid_x, Q8_0_ELEMS, Q8_0_BYTES),
+        .pf_gemm_h16_out_c2048 => validatePf1C2048(&PF_H16_OUT_C2048_CONTRACT, arenas, slots, grid_x, 256, (4096 / Q8_1_ELEMS) * Q8_1_BYTES, 4, ggmlMatrixBytes(HIDDEN, 4096, Q4_0_ELEMS, Q4_0_BYTES), HIDDEN * 4, HIDDEN * 4, 4),
+        .pf_gemm_h16_out_q8_c2048 => validatePf1C2048(&PF_H16_OUT_Q8_C2048_CONTRACT, arenas, slots, grid_x, 256, (4096 / Q8_1_ELEMS) * Q8_1_BYTES, 4, ggmlMatrixBytes(HIDDEN, 4096, Q8_0_ELEMS, Q8_0_BYTES), HIDDEN * 4, HIDDEN * 4, 4),
+        .pf_gemm_h16_shexp_gu_c2048 => validatePfShexpGuH16(&PF_H16_SHEXP_GU_C2048_CONTRACT, arenas, slots, grid_x, Q4_0_ELEMS, Q4_0_BYTES),
+        .pf_gemm_h16_shexp_gu_q8_c2048 => validatePfShexpGuH16(&PF_H16_SHEXP_GU_Q8_C2048_CONTRACT, arenas, slots, grid_x, Q8_0_ELEMS, Q8_0_BYTES),
+        .pf_gemm_h16a_shexp_dn_c2048 => validatePf1C2048(&PF_H16A_SHEXP_DN_C2048_CONTRACT, arenas, slots, grid_x, 256, MOE_INTER * 2, 2, ggmlMatrixBytes(HIDDEN, MOE_INTER, Q4_0_ELEMS, Q4_0_BYTES), HIDDEN * 4, HIDDEN * 4, 4),
+        .pf_gemm_h16a_shexp_dn_q8_c2048 => validatePf1C2048(&PF_H16A_SHEXP_DN_Q8_C2048_CONTRACT, arenas, slots, grid_x, 256, MOE_INTER * 2, 2, ggmlMatrixBytes(HIDDEN, MOE_INTER, Q8_0_ELEMS, Q8_0_BYTES), HIDDEN * 4, HIDDEN * 4, 4),
+        .pf_gemm_ba_c2048 => validatePf1C2048(&PF_BA_C2048_CONTRACT, arenas, slots, grid_x, 32, (HIDDEN / Q8_1_ELEMS) * Q8_1_BYTES, 4, ggmlMatrixBytes(64, HIDDEN, Q8_0_ELEMS, Q8_0_BYTES), 64 * 4, 64 * 4, 4),
+        .pf_gemm_hc_dn_c2048 => validatePf1C2048(&PF_HC_DN_C2048_CONTRACT, arenas, slots, grid_x, 640, (HC_TOTAL / Q8_1_ELEMS) * Q8_1_BYTES, 4, ggmlMatrixBytes(260, HC_TOTAL, Q8_0_ELEMS, Q8_0_BYTES), PF_HC_LO_PACK_STRIDE_BYTES, PF_HC_LO_PACK_STRIDE_BYTES, 4),
+        .pf_gemm_hc_upmix_c2048 => validatePfHcUpmixC2048(arenas, slots, grid_x),
+        .pf_gemm_bf16_router_c2048 => validatePf1C2048(&PF_BF16_ROUTER_C2048_CONTRACT, arenas, slots, grid_x, 256, HIDDEN * 4, 4, MOE_EXPERTS * HIDDEN * 2, MOE_EXPERTS * 4, MOE_EXPERTS * 4, 4),
+        .pf_gemm_bf16_ple_c2048 => validatePfPleC2048(arenas, slots, grid_x),
+        .pf_gemm_bf16_indexer_c2048 => validatePfIndexerC2048(arenas, slots, grid_x),
+        .pf_gemm_moe_hgu_iq4xs_c2048 => validatePfMoeHguC2048(&PF_MOE_HGU_IQ4XS_C2048_CONTRACT, arenas, slots, grid_x, EXP_GU_IQ4_XS_BYTES),
+        .pf_gemm_moe_hgu_q4k_c2048 => validatePfMoeHguC2048(&PF_MOE_HGU_Q4K_C2048_CONTRACT, arenas, slots, grid_x, EXP_GU_Q4_K_BYTES),
+        .pf_gemm_moe_hgu_q5k_c2048 => validatePfMoeHguC2048(&PF_MOE_HGU_Q5K_C2048_CONTRACT, arenas, slots, grid_x, EXP_GU_Q5_K_BYTES),
+        .pf_gemm_moe_hdn_q5k_y16_c2048 => validatePfMoeHdnC2048(&PF_MOE_HDN_Q5K_Y16_C2048_CONTRACT, arenas, slots, grid_x, EXP_DN_Q5_K_BYTES),
+        .pf_gemm_moe_hdn_q6k_y16_c2048 => validatePfMoeHdnC2048(&PF_MOE_HDN_Q6K_Y16_C2048_CONTRACT, arenas, slots, grid_x, EXP_DN_Q6_K_BYTES),
+        .pf_gemm_moe_combine_h => validatePfMoeCombineH(arenas, slots, grid_x),
+        .pf_gdn_scan_h => validatePfGdnScanH(arenas, slots, grid_x),
+        .pf_conv_c => validatePfConvC(arenas, slots, grid_x),
+        .pf_hc_cn => validatePfHcCn(arenas, slots, grid_x),
+        .pf_hc_silu => validatePfHcSilu(arenas, slots, grid_x),
+        .pf_misc_ple_gate => validatePfMiscPleGate(arenas, slots, grid_x),
+        .pf_misc_ple_conv => validatePfMiscPleConv(arenas, slots, grid_x),
+        .pf_misc_rowdot => validatePfMiscRowdot(arenas, slots, grid_x),
+        .pf_misc_rowcopy => validatePfMiscRowcopy(arenas, slots, grid_x),
+        .pf_qsa_fattn_kv16 => validatePfQsaFattnKv16(arenas, slots, grid_x),
+        .k_qsa_qk_rope_kv16 => validateQsaQkRopeKv16(arenas, slots, grid_x),
+        .k_qsa_attn_kv16 => validateQsaAttnKv16(arenas, slots, grid_x),
     };
 }
 
@@ -3316,8 +4551,8 @@ fn testArenas(w: u64, st: u64, sc: u64) ArenaBounds {
     };
 }
 
-test "rdna_contracts: exhaustiveness covers all 71 dispatched trunk + DFlash-2 kernels and rejects unknown kernels" {
-    try std.testing.expectEqual(@as(usize, 71), DISPATCHED_TRUNK_KERNELS.len);
+test "rdna_contracts: exhaustiveness covers all 104 dispatched trunk + Wave 1 + DFlash-2 kernels and rejects unknown kernels" {
+    try std.testing.expectEqual(@as(usize, 104), DISPATCHED_TRUNK_KERNELS.len);
     var n_u32: usize = 0;
     var n_u32_kv64: usize = 0;
     var n_u64: usize = 0;
@@ -3331,8 +4566,8 @@ test "rdna_contracts: exhaustiveness covers all 71 dispatched trunk + DFlash-2 k
             .u64_elems => n_u64 += 1,
         }
     }
-    try std.testing.expectEqual(@as(usize, 45), n_u32);
-    try std.testing.expectEqual(@as(usize, 2), n_u32_kv64);
+    try std.testing.expectEqual(@as(usize, 75), n_u32);
+    try std.testing.expectEqual(@as(usize, 5), n_u32_kv64);
     try std.testing.expectEqual(@as(usize, 24), n_u64);
     const empty_slots: [MAX_SLOTS]BoundSlot = @splat(.{});
     try std.testing.expectError(error.InvalidShape, validateDispatch("not_a_real_kernel", testArenas(1 << 20, 1 << 20, 1 << 20), &empty_slots, 1, 64));

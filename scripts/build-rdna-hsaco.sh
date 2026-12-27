@@ -95,7 +95,7 @@ for grp in "${ASM_GROUPS[@]}"; do
         [ -f "$sfile" ] || continue
         base="${grp}_$(basename "$sfile" .s)"
         obj="$TMP_DIR/${base}.o"
-        "$LLVM_MC" -triple=amdgcn-amd-amdhsa -mcpu="$CHIP" -filetype=obj "$sfile" -o "$obj"
+        "$LLVM_MC" -triple=amdgcn-amd-amdhsa -mcpu="$CHIP" -mattr=+wavefrontsize32 -filetype=obj "$sfile" -o "$obj"
         OBJS+=("$obj")
     done
 done
@@ -170,7 +170,7 @@ compile_form_a "$ARGMAX_UNIT" "forma_qs_fus__llm_greedy_argmax_f32"
 mkdir -p "$(dirname "$OUT_HSACO")"
 "$LD_LLD" -shared "${OBJS[@]}" -o "$OUT_HSACO"
 
-# 4. Verify all 78 required Qwen4 + DFlash-2 kernel symbols are present in the final HSACO
+# 4. Verify all required Qwen4 + DFlash-2 kernel symbols are present in the final HSACO
 REQUIRED_SYMBOLS=(
     pf_gemm_gdn_in_c512 pf_gemm_gdn_in_q8_c512 pf_gemm_gdn_ba_c512
     pf_gemm_qsa_in_c512 pf_gemm_qsa_in_q8_c512 pf_gemm_out_c512 pf_gemm_out_q8_c512
@@ -197,6 +197,25 @@ REQUIRED_SYMBOLS=(
     qs_fusion_gemv_bf16_f32 qs_fusion_gemv_f32_f32 qs_fusion_rmsnorm_q8_f32 qs_fusion_df_qk_norm_rope_f32
     qs_fusion_copy_strided_f32 qs_fus__llm_greedy_argmax_f32
 )
+
+if [ "$CHIP" = "gfx1151" ]; then
+    REQUIRED_SYMBOLS+=(
+        # Wave 1A ROCm/plasm 63fd4bb FP16-WMMA prefill (22 gfx1151 kernels)
+        pf_gemm_h16o_gdn_in_c2048 pf_gemm_h16o_gdn_in_q8_c2048
+        pf_gemm_h16_qsa_in_c2048 pf_gemm_h16_qsa_in_q8_c2048
+        pf_gemm_h16_out_c2048 pf_gemm_h16_out_q8_c2048
+        pf_gemm_h16_shexp_gu_c2048 pf_gemm_h16_shexp_gu_q8_c2048
+        pf_gemm_h16a_shexp_dn_c2048 pf_gemm_h16a_shexp_dn_q8_c2048
+        pf_gemm_ba_c2048 pf_gemm_hc_dn_c2048 pf_gemm_hc_upmix_c2048
+        pf_gemm_bf16_router_c2048 pf_gemm_bf16_ple_c2048 pf_gemm_bf16_indexer_c2048
+        pf_gemm_moe_hgu_iq4xs_c2048 pf_gemm_moe_hgu_q4k_c2048 pf_gemm_moe_hgu_q5k_c2048
+        pf_gemm_moe_hdn_q5k_y16_c2048 pf_gemm_moe_hdn_q6k_y16_c2048 pf_gemm_moe_combine_h
+        # Wave 1B ROCm/plasm 63fd4bb auxiliary prefill & KV16 QSA (11 gfx1151 kernels)
+        pf_gdn_scan_h pf_conv_c pf_hc_cn pf_hc_silu
+        pf_misc_ple_gate pf_misc_ple_conv pf_misc_rowdot pf_misc_rowcopy
+        pf_qsa_fattn_kv16 k_qsa_qk_rope_kv16 k_qsa_attn_kv16
+    )
+fi
 
 SYMS="$("$LLVM_READELF" --dyn-syms "$OUT_HSACO" | awk '{print $NF}')"
 MISSING=0
