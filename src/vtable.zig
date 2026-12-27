@@ -777,8 +777,12 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         handle.engine.close();
         alloc.destroy(handle);
     }
+    if (handle.gpu) |*g| if (model_weights.missingMtpLine(&g.weights, handle.engine.cfg)) |line| {
+        const log_msg = LogMsg.from(1, line);
+        o.host.log(o.host.ctx, &log_msg);
+    };
 
-    const has_gguf = handle.engine.active_route == .rdna_gguf and
+    const has_gguf =handle.engine.active_route == .rdna_gguf and
         (gguf_weights.probeGgufWeights(alloc, o.model_dir.slice()) catch |err| {
             out_verdict.* = verdictFromOpenError(err, &refusal);
             return err;

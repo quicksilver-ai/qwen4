@@ -459,7 +459,14 @@ pub fn probeModelPrefix(idx: *const ckpt.CheckpointIndex) ?[]const u8 {
     return null;
 }
 
-/// One tensor of the MTP drafter is enough: the loader then needs all of them and names a missing one.
+/// The line to print at open when config.json names an MTP drafter and the pack has none. Such a pack is
+/// served without a drafter.
+pub fn missingMtpLine(weights: *const LoadedQwen4Weights, cfg: config.Config) ?[]const u8 {
+    if (weights.mtp != null or cfg.num_nextn_predict_layers == 0) return null;
+    return "qwen4: config.json names an MTP drafter, but the pack has no mtp.* tensors; serving without it";
+}
+
+/// One tensor of the MTP drafter is enough:the loader then needs all of them and names a missing one.
 pub fn probeMtpPrefix(idx: *const ckpt.CheckpointIndex) ?[]const u8 {
     inline for (.{ "mtp", "language_model.mtp", "model.language_model.mtp" }) |pfx| {
         var it = idx.tensors.keyIterator();

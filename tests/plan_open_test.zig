@@ -291,6 +291,32 @@ test "planOpen: an optional part is there completely or not at all, and PLE is o
     try testing.expectEqual(@as(u32, 0), failed);
 }
 
+test "planOpen: a pack without the MTP drafter that its config.json names gets one line at open" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var built = try buildSmallIndex(a);
+    const Line = struct {
+        fn get(b: anytype, cfg: qwen4.config.Config) !?[]const u8 {
+            var planned = try mw.planServableWeightsDetailed(testing.allocator, &b.idx, cfg, .oq4e, &b.qm, M5_ULTRA, .{});
+            defer planned.deinit();
+            return mw.missingMtpLine(&planned.weights, cfg);
+        }
+    };
+    try testing.expect(try Line.get(&built, built.cfg) == null);
+
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = built.idx.tensors.keyIterator();
+    while (it.next()) |k| if (std.mem.startsWith(u8, k.*, "mtp.")) try names.append(a, k.*);
+    for (names.items) |n| _ = built.idx.tensors.remove(n);
+    const line = try Line.get(&built, built.cfg) orelse return error.TestExpectedLine;
+    try testing.expect(std.mem.indexOf(u8, line, "no mtp.* tensors") != null);
+
+    var no_mtp = built.cfg;
+    no_mtp.num_nextn_predict_layers = 0;
+    try testing.expect(try Line.get(&built, no_mtp) == null);
+}
+
 fn buildDFlash2Index(a: std.mem.Allocator, num_layers: u32, omit_key: ?[]const u8) !struct { idx: ckpt.CheckpointIndex, cfg: qwen4.drafter_dflash2.DFlash2Config } {
     var cfg: qwen4.drafter_dflash2.DFlash2Config = .{
         .num_hidden_layers = num_layers,
