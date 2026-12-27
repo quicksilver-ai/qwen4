@@ -782,7 +782,7 @@ fn openHandleWithAllocator(alloc: std.mem.Allocator, o: *const Open, out_info: *
         o.host.log(o.host.ctx, &log_msg);
     };
 
-    const has_gguf =handle.engine.active_route == .rdna_gguf and
+    const has_gguf = handle.engine.active_route == .rdna_gguf and
         (gguf_weights.probeGgufWeights(alloc, o.model_dir.slice()) catch |err| {
             out_verdict.* = verdictFromOpenError(err, &refusal);
             return err;

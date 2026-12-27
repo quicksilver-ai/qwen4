@@ -466,7 +466,7 @@ pub fn missingMtpLine(weights: *const LoadedQwen4Weights, cfg: config.Config) ?[
     return "qwen4: config.json names an MTP drafter, but the pack has no mtp.* tensors; serving without it";
 }
 
-/// One tensor of the MTP drafter is enough:the loader then needs all of them and names a missing one.
+/// One tensor of the MTP drafter is enough: the loader then needs all of them and names a missing one.
 pub fn probeMtpPrefix(idx: *const ckpt.CheckpointIndex) ?[]const u8 {
     inline for (.{ "mtp", "language_model.mtp", "model.language_model.mtp" }) |pfx| {
         var it = idx.tensors.keyIterator();
