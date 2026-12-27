@@ -1271,6 +1271,136 @@ test "fc_dispatch: late specialization on prewarm miss succeeds from metallib wi
         enc.end();
     }
     try testing.expectEqual(late1, fc_dispatch.lateFcSpecializations());
+
+    // 5. Direct late-path proof for QsaDecodeParts, Q2RerankBlkLse, and Q4G64 MoE S1+S2 with 2D `[1, topk]` inds
+    //    (proves `inds.elemCount()` key match and exercises the remaining families not hit at ctx=256/vocab=512).
+    {
+        try arena.reset();
+        const qsa_plan = try turbonax_qsa.QsaDecodeSplitPlan.init(2048, 512, 4);
+        const qsa_q = try arena.allocTensor(&.{ 1, 16, 1, 256 }, .bfloat16);
+        const qsa_k = try arena.allocTensor(&.{ 1, 2, 2048, 256 }, .bfloat16);
+        const qsa_v = try arena.allocTensor(&.{ 1, 2, 2048, 256 }, .bfloat16);
+        const qsa_bl = try arena.allocTensor(&.{ 1, 1, 512 }, .int32);
+        const qsa_pa_rt = try arena.allocTensor(&.{ 16, @intCast(qsa_plan.n_splits), 256 }, .float32);
+        const qsa_ml_rt = try arena.allocTensor(&.{ 16, @intCast(qsa_plan.n_splits), 2 }, .float32);
+        const qsa_pa_fc = try arena.allocTensor(&.{ 16, @intCast(qsa_plan.n_splits), 256 }, .float32);
+        const qsa_ml_fc = try arena.allocTensor(&.{ 16, @intCast(qsa_plan.n_splits), 2 }, .float32);
+        fill.bfSlice(&seed, qsa_q);
+        fill.bfSlice(&seed, qsa_k);
+        fill.bfSlice(&seed, qsa_v);
+        for (qsa_bl.hostSlice(i32).?, 0..) |*v, idx| v.* = @intCast(idx % 512);
+
+        const q2_vocab: u32 = 8192;
+        const q2_k: u32 = 2048;
+        const q2_tgs: u32 = turbonax_nax_int8.q2_lm_head.numTgsForGemv(q2_vocab);
+        const q2_x = try arena.allocTensor(&.{ 1, @intCast(q2_k) }, .float16);
+        const q2_wq = try arena.allocTensor(&.{ @intCast(q2_vocab), @intCast(q2_k) }, .int8);
+        const q2_ws = try arena.allocTensor(&.{ @intCast(q2_k / 256), @intCast(q2_vocab) }, .float32);
+        const q2_ov = try arena.allocTensor(&.{ 1, @intCast(q2_tgs), 4 }, .float32);
+        const q2_oi = try arena.allocTensor(&.{ 1, @intCast(q2_tgs), 4 }, .int32);
+        const q2_om = try arena.allocTensor(&.{ 1, @intCast(q2_tgs) }, .float32);
+        const q2_os = try arena.allocTensor(&.{ 1, @intCast(q2_tgs) }, .float32);
+        const q2_id_rt = try arena.allocTensor(&.{1}, .int32);
+        const q2_lp_rt = try arena.allocTensor(&.{1}, .float32);
+        const q2_id_fc = try arena.allocTensor(&.{1}, .int32);
+        const q2_lp_fc = try arena.allocTensor(&.{1}, .float32);
+        for (q2_x.hostSlice(u16).?) |*v| v.* = @bitCast(@as(f16, @floatCast((@as(f32, @floatFromInt(fill.u(&seed) & 0xFFFF)) / 32768.0 - 1.0) * 0.25)));
+        fill.i8Slice(&seed, q2_wq);
+        fill.f32Slice(&seed, q2_ws);
+        fill.f32Slice(&seed, q2_ov);
+        for (q2_oi.hostSlice(i32).?, 0..) |*v, idx| v.* = @intCast((idx * 31) % q2_vocab);
+        fill.f32Slice(&seed, q2_om);
+        fill.f32Slice(&seed, q2_os);
+
+        // Q4G64 MoE S1+S2 with 2D `[1, topk]` inds (`e=4, i=128, h=256, topk=2`)
+        const moe_e: i32 = 4;
+        const moe_i: i32 = 128;
+        const moe_h: i32 = 256;
+        const moe_tk: i32 = 2;
+        const m_gu_w = try arena.allocTensor(&.{ moe_e, 2 * moe_i, @divExact(moe_h, 8) }, .uint32);
+        const m_gu_s = try arena.allocTensor(&.{ moe_e, 2 * moe_i, @divExact(moe_h, 64) }, .bfloat16);
+        const m_gu_b = try arena.allocTensor(&.{ moe_e, 2 * moe_i, @divExact(moe_h, 64) }, .bfloat16);
+        const m_dn_w = try arena.allocTensor(&.{ moe_e, moe_h, @divExact(moe_i, 8) }, .uint32);
+        const m_dn_s = try arena.allocTensor(&.{ moe_e, moe_h, @divExact(moe_i, 64) }, .bfloat16);
+        const m_dn_b = try arena.allocTensor(&.{ moe_e, moe_h, @divExact(moe_i, 64) }, .bfloat16);
+        const m_x = try arena.allocTensor(&.{ 1, moe_h }, .bfloat16);
+        const m_inds = try arena.allocTensor(&.{ 1, moe_tk }, .uint32);
+        const m_scores = try arena.allocTensor(&.{ 1, moe_tk }, .bfloat16);
+        const m_shared = try arena.allocTensor(&.{ 1, moe_h }, .bfloat16);
+        const m_act_rt = try arena.allocTensor(&.{ moe_tk, moe_i }, .bfloat16);
+        const m_act_fc = try arena.allocTensor(&.{ moe_tk, moe_i }, .bfloat16);
+        const m_y_rt = try arena.allocTensor(&.{ 1, moe_h }, .bfloat16);
+        const m_y_fc = try arena.allocTensor(&.{ 1, moe_h }, .bfloat16);
+        fill.u32Slice(&seed, m_gu_w);
+        fill.bfSlice(&seed, m_gu_s);
+        fill.bfSlice(&seed, m_gu_b);
+        fill.u32Slice(&seed, m_dn_w);
+        fill.bfSlice(&seed, m_dn_s);
+        fill.bfSlice(&seed, m_dn_b);
+        fill.bfSlice(&seed, m_x);
+        m_inds.hostSlice(u32).?[0] = 1;
+        m_inds.hostSlice(u32).?[1] = 3;
+        fill.bfSlice(&seed, m_scores);
+        fill.bfSlice(&seed, m_shared);
+
+        const qsa_spec_rt: turbonax_qsa.decode.DecodePartsSpec = .{
+            .q = qsa_q, .k = qsa_k, .v = qsa_v, .blocks = qsa_bl, .pacc = qsa_pa_rt, .pml = qsa_ml_rt,
+            .scale = 1.0 / 16.0, .plan = qsa_plan,
+        };
+        const q2_spec: turbonax_nax_int8.q2_lm_head.Q2RerankBlkSpec = .{
+            .m_rows = 1, .k_dim = q2_k, .n_tot = q2_vocab, .vocab = q2_vocab, .num_tgs = q2_tgs, .topk = 1, .need_lse = true,
+        };
+        const s1_rt: qwen4_model.dispatch.Q4G64MoeDecodeS1SwigluSpec = .{
+            .w_q = m_gu_w, .x_in = m_x, .scales = m_gu_s, .biases = m_gu_b, .inds = m_inds, .act_out = m_act_rt,
+        };
+        const s2_rt: qwen4_model.dispatch.Q4G64MoeDecodeS2SumSharedSpec = .{
+            .w_q = m_dn_w, .act_in = m_act_rt, .scales = m_dn_s, .biases = m_dn_b, .inds = m_inds, .scores = m_scores, .shared = m_shared, .y_out = m_y_rt,
+        };
+
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            _ = try fc_dispatch.encodeQsaDecodeParts(ctx.dev, &ctx.pipelines, &enc, qsa_spec_rt, false);
+            try fc_dispatch.encodeQ2RerankBlkLse(ctx.dev, &ctx.pipelines, &enc, q2_spec, q2_x, q2_wq, q2_ws, q2_ov, q2_oi, q2_om, q2_os, q2_id_rt, q2_lp_rt, false);
+            _ = try fc_dispatch.encodeQ4G64MoeDecodeS1Swiglu(ctx.dev, &ctx.pipelines, &enc, s1_rt, false);
+            enc.memoryBarrierBuffers();
+            _ = try fc_dispatch.encodeQ4G64MoeDecodeS2SumShared(ctx.dev, &ctx.pipelines, &enc, s2_rt, false);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+
+        const late_b = fc_dispatch.lateFcSpecializations();
+        const rt_b = runtimeCompileCount(ctx.dev);
+        {
+            var qsa_spec_fc = qsa_spec_rt;
+            qsa_spec_fc.pacc = qsa_pa_fc;
+            qsa_spec_fc.pml = qsa_ml_fc;
+            var s1_fc = s1_rt;
+            s1_fc.act_out = m_act_fc;
+            var s2_fc = s2_rt;
+            s2_fc.act_in = m_act_fc;
+            s2_fc.y_out = m_y_fc;
+
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            _ = try fc_dispatch.encodeQsaDecodeParts(ctx.dev, &fc_cache, &enc, qsa_spec_fc, true);
+            try fc_dispatch.encodeQ2RerankBlkLse(ctx.dev, &fc_cache, &enc, q2_spec, q2_x, q2_wq, q2_ws, q2_ov, q2_oi, q2_om, q2_os, q2_id_fc, q2_lp_fc, true);
+            _ = try fc_dispatch.encodeQ4G64MoeDecodeS1Swiglu(ctx.dev, &fc_cache, &enc, s1_fc, true);
+            enc.memoryBarrierBuffers();
+            _ = try fc_dispatch.encodeQ4G64MoeDecodeS2SumShared(ctx.dev, &fc_cache, &enc, s2_fc, true);
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try testing.expectEqual(@as(u64, 4), fc_dispatch.lateFcSpecializations() - late_b);
+        if (served_aot.enabled) try testing.expectEqual(rt_b, runtimeCompileCount(ctx.dev));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(qsa_pa_rt.hostSlice(f32).?), std.mem.sliceAsBytes(qsa_pa_fc.hostSlice(f32).?));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(qsa_ml_rt.hostSlice(f32).?), std.mem.sliceAsBytes(qsa_ml_fc.hostSlice(f32).?));
+        try testing.expectEqualSlices(i32, q2_id_rt.hostSlice(i32).?, q2_id_fc.hostSlice(i32).?);
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(q2_lp_rt.hostSlice(f32).?), std.mem.sliceAsBytes(q2_lp_fc.hostSlice(f32).?));
+        try testing.expectEqualSlices(u16, m_y_rt.hostSlice(u16).?, m_y_fc.hostSlice(u16).?);
+    }
 }
 
 const SERVED_TEST_VOCAB: usize = 512;
@@ -1790,45 +1920,93 @@ test "MetalExecutor: served steps (M=1..12, M=16, MTP observe+draft, DFlash2) on
             exec.deinit();
         }
 
+        const RunHint8 = struct {
+            logits_m12: [SERVED_TEST_VOCAB]f32,
+            logits_df2: [SERVED_TEST_VOCAB]f32,
+            mtp_draft: [4]u32,
+            df2_draft: [4]u32,
+
+            fn execWorkload(
+                ex: *metal_executor.MetalExecutor,
+                dw_val: df2.DFlash2Weights,
+                ds_val: []df2.DFlash2SlotState,
+            ) !@This() {
+                var out: @This() = .{
+                    .logits_m12 = undefined,
+                    .logits_df2 = undefined,
+                    .mtp_draft = @splat(0),
+                    .df2_draft = @splat(0),
+                };
+                var tel: qwen4.call_telemetry.CallTelemetry = .{};
+                const toks16 = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+
+                ex.dflash2 = null;
+                ex.dflash2_slots = &.{};
+                ex.resetSlotStateForce(0);
+
+                // 1. M = 16 prefill (above MAX_COMPILED_BM = 12, exercises QuantB256 + dense narrow + MTP observe).
+                _ = try ex.runForwardStep(0, &toks16, .prefill, true, null, &tel);
+
+                // 2. Every width M = 1..12 (covers decode M=1 GdnDecode1Disp, small-M GDN fallback 2..7 & 9..12,
+                //    all MAX_COMPILED_BM gemv buckets, HcL2U2v bm=1..8, Hint8MoeDecode S1/S2, MTP observe).
+                var width: usize = 1;
+                while (width <= 12) : (width += 1) {
+                    _ = try ex.runForwardStep(0, toks16[0..width], if (width == 1) .decode_batch else .prefill, true, null, &tel);
+                }
+                const r_m12 = @as([*]const f32, @ptrCast(@alignCast(ex.logitsRowPtr(0, 0).?)))[0..SERVED_TEST_VOCAB];
+                @memcpy(&out.logits_m12, r_m12);
+
+                // 3. MTP greedy speculative round (MTP observe + MTP draft chain + verify + commit).
+                var verify_toks: [5]u32 = @splat(0);
+                const mtp_res = try ex.runGreedySpeculativeRound(0, 17, 4, &out.mtp_draft, &verify_toks, null, &tel);
+                try testing.expect(mtp_res.n_draft > 0);
+                const mtp_commit = [_]u32{ 17, out.mtp_draft[0] };
+                try ex.commitSpeculativeRound(0, 1, &mtp_commit, null, &tel);
+
+                // 4. DFlash2 round on the same executor (reset slot -> prefill -> decode -> DFlash2 verify + commit).
+                ex.dflash2 = dw_val;
+                ex.dflash2_slots = ds_val;
+                ex.resetSlotStateForce(0);
+                _ = try ex.runForwardStep(0, toks16[0..12], .prefill, true, null, &tel);
+                _ = try ex.runForwardStep(0, &.{19}, .decode_batch, true, null, &tel);
+                const r_df2 = @as([*]const f32, @ptrCast(@alignCast(ex.logitsRowPtr(0, 0).?)))[0..SERVED_TEST_VOCAB];
+                @memcpy(&out.logits_df2, r_df2);
+                const df2_res = try ex.runGreedySpeculativeRound(0, 23, 4, &out.df2_draft, &verify_toks, null, &tel);
+                try testing.expect(df2_res.n_draft > 0);
+                const df2_commit = [_]u32{ 23, out.df2_draft[0] };
+                try ex.commitSpeculativeRound(0, 1, &df2_commit, null, &tel);
+                return out;
+            }
+        };
+
+        // Pass 1: prewarmed executor -> 0 late FC specializations, rt_jit == 0.
         const late0 = fc_dispatch.lateFcSpecializations();
         const rt0 = runtimeCompileCount(exec.ctx.dev);
-        var tel: qwen4.call_telemetry.CallTelemetry = .{};
-
-        // 1. M = 16 prefill (above MAX_COMPILED_BM = 12, exercises QuantB256 + dense narrow + MTP observe).
-        const toks16 = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
-        _ = try exec.runForwardStep(0, &toks16, .prefill, true, null, &tel);
-
-        // 2. Every width M = 1..12 (covers decode M=1 GdnDecode1Disp, small-M GDN fallback 2..7 & 9..12,
-        //    all MAX_COMPILED_BM gemv buckets, HcL2U2v bm=1..8, Hint8MoeDecode S1/S2, MTP observe).
-        var width: usize = 1;
-        while (width <= 12) : (width += 1) {
-            _ = try exec.runForwardStep(0, toks16[0..width], if (width == 1) .decode_batch else .prefill, true, null, &tel);
-        }
-
-        // 3. MTP greedy speculative round (MTP observe + MTP draft chain + verify + commit).
-        var draft_toks: [4]u32 = @splat(0);
-        var verify_toks: [5]u32 = @splat(0);
-        const mtp_res = try exec.runGreedySpeculativeRound(0, 17, 4, &draft_toks, &verify_toks, null, &tel);
-        try testing.expect(mtp_res.n_draft > 0);
-        const mtp_commit = [_]u32{ 17, draft_toks[0] };
-        try exec.commitSpeculativeRound(0, 1, &mtp_commit, null, &tel);
-
-        // 4. DFlash2 round on the same warmed executor (reset slot -> prefill -> decode -> DFlash2 verify + commit).
-        exec.dflash2 = df2_w;
-        exec.dflash2_slots = df2_slots;
-        exec.resetSlotStateForce(0);
-        _ = try exec.runForwardStep(0, toks16[0..12], .prefill, true, null, &tel);
-        _ = try exec.runForwardStep(0, &.{19}, .decode_batch, true, null, &tel);
-        const df2_res = try exec.runGreedySpeculativeRound(0, 23, 4, &draft_toks, &verify_toks, null, &tel);
-        try testing.expect(df2_res.n_draft > 0);
-        const df2_commit = [_]u32{ 23, draft_toks[0] };
-        try exec.commitSpeculativeRound(0, 1, &df2_commit, null, &tel);
-
+        const warm_out = try RunHint8.execWorkload(&exec, df2_w, df2_slots);
         const late1 = fc_dispatch.lateFcSpecializations();
         const rt1 = runtimeCompileCount(exec.ctx.dev);
         try testing.expectEqual(late0, late1);
         if (served_aot.enabled) try testing.expectEqual(rt0, rt1);
-        std.debug.print("[qwen4-82-served] HINT8 (M=1..12,16 + MTP + DFlash2): fc_warmed={d} late_fc={d} rt_jit={d}\n", .{ n_warm, late1 - late0, rt1 -| rt0 });
+
+        // Pass 2: unprewarmed cache with `fc_pipelines_prewarmed = true` (no warmModelFixedFcPipelines call)
+        // exercises EVERY reached HINT8/MTP/DFlash2 family's late retry key copy -> late > 0, rt_jit == 0,
+        // and 0-ULP bit-identical logits & draft tokens vs Pass 1.
+        exec.ctx.pipelines.deinit();
+        exec.ctx.pipelines = qs.PipelineCache.init(alloc);
+        const late2_start = fc_dispatch.lateFcSpecializations();
+        const rt2_start = runtimeCompileCount(exec.ctx.dev);
+        const cold_out = try RunHint8.execWorkload(&exec, df2_w, df2_slots);
+        const late2_end = fc_dispatch.lateFcSpecializations();
+        const rt2_end = runtimeCompileCount(exec.ctx.dev);
+        try testing.expect(late2_end > late2_start);
+        if (served_aot.enabled) try testing.expectEqual(rt2_start, rt2_end);
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&warm_out.logits_m12), std.mem.sliceAsBytes(&cold_out.logits_m12));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&warm_out.logits_df2), std.mem.sliceAsBytes(&cold_out.logits_df2));
+        try testing.expectEqualSlices(u32, &warm_out.mtp_draft, &cold_out.mtp_draft);
+        try testing.expectEqualSlices(u32, &warm_out.df2_draft, &cold_out.df2_draft);
+        std.debug.print("[qwen4-82-served] HINT8 (M=1..12,16 + MTP + DFlash2): fc_warmed={d} prewarm_late_fc={d} unprewarmed_late_fc={d} rt_jit={d} parity_0ulp=true\n", .{
+            n_warm, late1 - late0, late2_end - late2_start, rt2_end -| rt0,
+        });
     }
 
     // ── Part B: oQ4e + MTP MetalExecutor via real `MetalExecutor.init` on `oq4e_pack_layout` ──
@@ -1915,30 +2093,59 @@ test "MetalExecutor: served steps (M=1..12, M=16, MTP observe+draft, DFlash2) on
         defer exec.deinit();
         try testing.expect(exec.weights.fc_pipelines_prewarmed);
 
+        const RunOq4e = struct {
+            logits_m12: [OQ_VOCAB]f32,
+            mtp_draft: [4]u32,
+
+            fn execWorkload(ex: *metal_executor.MetalExecutor, ng: *const qwen4.ple_hash.NgramHash) !@This() {
+                var out: @This() = .{
+                    .logits_m12 = undefined,
+                    .mtp_draft = @splat(0),
+                };
+                var tel: qwen4.call_telemetry.CallTelemetry = .{};
+                const toks16 = [_]u32{ 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59 };
+                ex.resetSlotStateForce(0);
+                _ = try ex.runForwardStep(0, &toks16, .prefill, true, ng, &tel);
+                var width: usize = 1;
+                while (width <= 12) : (width += 1) {
+                    _ = try ex.runForwardStep(0, toks16[0..width], if (width == 1) .decode_batch else .prefill, true, ng, &tel);
+                }
+                const r_m12 = @as([*]const f32, @ptrCast(@alignCast(ex.logitsRowPtr(0, 0).?)))[0..OQ_VOCAB];
+                @memcpy(&out.logits_m12, r_m12);
+                var verify_toks: [5]u32 = @splat(0);
+                const mtp_res = try ex.runGreedySpeculativeRound(0, 61, 4, &out.mtp_draft, &verify_toks, ng, &tel);
+                try testing.expect(mtp_res.n_draft > 0);
+                const mtp_commit = [_]u32{ 61, out.mtp_draft[0] };
+                try ex.commitSpeculativeRound(0, 1, &mtp_commit, ng, &tel);
+                return out;
+            }
+        };
+
+        // Pass 1: prewarmed by `MetalExecutor.init` -> 0 late FC specializations, rt_jit == 0.
         const late0 = fc_dispatch.lateFcSpecializations();
         const rt0 = runtimeCompileCount(exec.ctx.dev);
-        var tel: qwen4.call_telemetry.CallTelemetry = .{};
-
-        const toks16 = [_]u32{ 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59 };
-        _ = try exec.runForwardStep(0, &toks16, .prefill, true, &ple_ng, &tel);
-
-        var width: usize = 1;
-        while (width <= 12) : (width += 1) {
-            _ = try exec.runForwardStep(0, toks16[0..width], if (width == 1) .decode_batch else .prefill, true, &ple_ng, &tel);
-        }
-
-        // MTP greedy speculative round on oQ4e (MTP observe + MTP draft chain + verify + commit).
-        var draft_toks: [4]u32 = @splat(0);
-        var verify_toks: [5]u32 = @splat(0);
-        const mtp_res = try exec.runGreedySpeculativeRound(0, 61, 4, &draft_toks, &verify_toks, &ple_ng, &tel);
-        try testing.expect(mtp_res.n_draft > 0);
-        const mtp_commit = [_]u32{ 61, draft_toks[0] };
-        try exec.commitSpeculativeRound(0, 1, &mtp_commit, &ple_ng, &tel);
-
+        const warm_out = try RunOq4e.execWorkload(&exec, &ple_ng);
         const late1 = fc_dispatch.lateFcSpecializations();
         const rt1 = runtimeCompileCount(exec.ctx.dev);
         try testing.expectEqual(late0, late1);
         if (served_aot.enabled) try testing.expectEqual(rt0, rt1);
-        std.debug.print("[qwen4-82-served] oQ4e (M=1..12,16 + MTP): late_fc={d} rt_jit={d}\n", .{ late1 - late0, rt1 -| rt0 });
+
+        // Pass 2: empty `PipelineCache` with `fc_pipelines_prewarmed = true` -> exercises every reached
+        // oQ4e/MTP late retry key copy (Q8G64, Group4, Q4RowInv, GdnBf16NormGate, Q4G64Moe S1/S2)
+        // with late > 0, rt_jit == 0, and 0-ULP bit-identical logits & draft tokens.
+        exec.ctx.pipelines.deinit();
+        exec.ctx.pipelines = qs.PipelineCache.init(alloc);
+        const late2_start = fc_dispatch.lateFcSpecializations();
+        const rt2_start = runtimeCompileCount(exec.ctx.dev);
+        const cold_out = try RunOq4e.execWorkload(&exec, &ple_ng);
+        const late2_end = fc_dispatch.lateFcSpecializations();
+        const rt2_end = runtimeCompileCount(exec.ctx.dev);
+        try testing.expect(late2_end > late2_start);
+        if (served_aot.enabled) try testing.expectEqual(rt2_start, rt2_end);
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&warm_out.logits_m12), std.mem.sliceAsBytes(&cold_out.logits_m12));
+        try testing.expectEqualSlices(u32, &warm_out.mtp_draft, &cold_out.mtp_draft);
+        std.debug.print("[qwen4-82-served] oQ4e (M=1..12,16 + MTP): prewarm_late_fc={d} unprewarmed_late_fc={d} rt_jit={d} parity_0ulp=true\n", .{
+            late1 - late0, late2_end - late2_start, rt2_end -| rt0,
+        });
     }
 }

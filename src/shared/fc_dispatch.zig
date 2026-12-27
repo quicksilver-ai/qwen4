@@ -41,14 +41,6 @@ fn noteLateFc() void {
     _ = g_late_fc_specializations.fetchAdd(1, .monotonic);
 }
 
-fn autoHcL2Bm(m: u32) u32 {
-    if (m <= 8) return m;
-    if ((m % 8) == 0) return 8;
-    if ((m % 4) == 0) return 4;
-    if ((m % 2) == 0) return 2;
-    return 1;
-}
-
 pub fn encodeGemv(
     dev: qs.Device,
     cache: *qs.PipelineCache,
@@ -270,8 +262,7 @@ pub fn encodeHcL2U2v(
     if (!require_fc) return turbonax_hc.encodeHcL2U2v(dev, cache, enc, spec);
     return turbonax_hc.encodeHcL2U2vFc(dev, cache, enc, spec) catch |err| switch (err) {
         error.PipelineNotPrepared => {
-            const m_rows: u32 = @intCast(spec.down_part.shape[0]);
-            const bm: u32 = spec.bm_override orelse autoHcL2Bm(m_rows);
+            const bm: u32 = spec.bm_override orelse @intCast(spec.down_part.shape[0]);
             const with_inj: bool = (spec.inj != null);
             const n_parts: u32 = @intCast(spec.down_part.shape[1]);
             const inj_dim2: u32 = if (with_inj) @intCast(spec.inj_part.?.shape[2]) else 0;
@@ -413,7 +404,7 @@ pub fn encodeQ4G64MoeDecodeS1Swiglu(
             const e: u32 = @intCast(spec.w_q.shape[0]);
             const i_dim: u32 = @intCast(@divExact(@as(u32, @intCast(spec.w_q.shape[1])), 2));
             const h_dim: u32 = @intCast(@as(u64, @intCast(spec.w_q.shape[2])) * 8);
-            const topk: u32 = @intCast(spec.inds.shape[0]);
+            const topk: u32 = @intCast(spec.inds.elemCount());
             noteLateFc();
             std.log.warn("qwen4[fc]: late specialization q4_g64_moe_s1 e={d} i={d} h={d} topk={d}", .{ e, i_dim, h_dim, topk });
             _ = try qwen4_model.dispatch.prewarmQ4G64MoeDecodeS1Fc(dev, cache, e, i_dim, h_dim, topk);
@@ -436,7 +427,7 @@ pub fn encodeQ4G64MoeDecodeS2SumShared(
             const e: u32 = @intCast(spec.w_q.shape[0]);
             const h_dim: u32 = @intCast(spec.w_q.shape[1]);
             const i_dim: u32 = @intCast(@as(u64, @intCast(spec.w_q.shape[2])) * 8);
-            const topk: u32 = @intCast(spec.inds.shape[0]);
+            const topk: u32 = @intCast(spec.inds.elemCount());
             noteLateFc();
             std.log.warn("qwen4[fc]: late specialization q4_g64_moe_s2 e={d} h={d} i={d} topk={d}", .{ e, h_dim, i_dim, topk });
             _ = try qwen4_model.dispatch.prewarmQ4G64MoeDecodeS2Fc(dev, cache, e, h_dim, i_dim, topk);
