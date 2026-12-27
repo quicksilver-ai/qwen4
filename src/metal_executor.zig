@@ -110,6 +110,7 @@ pub fn warmModelFixedFcPipelines(
         has_gdn_d1d_joined: bool = false,
         has_gdn_norm_gate_rot: bool = false,
         has_hc_l2_u2v: bool = false,
+        has_hc_hint8: bool = false,
         has_full_attn: bool = false,
 
         fn addU32(self: *@This(), list: *std.ArrayListUnmanaged(u32), v: u32) ExecutorError!void {
@@ -255,8 +256,11 @@ pub fn warmModelFixedFcPipelines(
         }
 
         fn scanHcBlock(self: *@This(), hc: model_weights.HcTensorBlock) ExecutorError!void {
-            if (hc.down == .hint8 and hc.up == .hint8 and hc.up_jhs_q != null and hc.up_jhs_s != null) {
-                self.has_hc_l2_u2v = true;
+            if (hc.down == .hint8 and hc.up == .hint8) {
+                self.has_hc_hint8 = true;
+                if (hc.up_jhs_q != null and hc.up_jhs_s != null) {
+                    self.has_hc_l2_u2v = true;
+                }
             }
             try self.addLinear(hc.down);
             try self.addLinear(hc.up);
@@ -408,7 +412,10 @@ pub fn warmModelFixedFcPipelines(
         gdn_norm_gate_rot: turbonax_gdn.NormGateRotFcKey,
         gdn_bf16_norm_gate: GdnBf16Key,
         hc_l2_u2v: struct { bm: u32, with_inj: bool },
+        hc_silu_quant_rf_part: struct { with_inj: bool, sk_cnt: u32 },
         qsa_decode_parts: turbonax_qsa.DecodePartsFcKey,
+        qsa_prep_idx_q: struct { rope_dims: u32, use_offset: bool, qk_s1: u32, qk_s2: u32, pos_s0: u32 },
+        qsa_select_packed: struct { policy: turbonax_qsa.SelectPackedPolicy, ratio: u32 },
     };
 
     var tasks: std.ArrayListUnmanaged(FcTask) = .empty;
@@ -540,6 +547,14 @@ pub fn warmModelFixedFcPipelines(
         }
     }
 
+    // Rank 21 (prefill): HcSiluQuantRfPartCore (`with_inj={false, true}`, `sk_cnt=4`).
+    if (st.has_hc_hint8 and cfg.hc_count == 4 and cfg.hidden_size == 2048 and
+        @as(u32, @bitCast(cfg.rms_norm_eps)) == turbonax_hc.graphs.SUPPORTED_EPS_BITS)
+    {
+        try pushTask(alloc, &tasks, .{ .hc_silu_quant_rf_part = .{ .with_inj = false, .sk_cnt = turbonax_hc.graphs.SUPPORTED_PREFILL_SPLIT_K } });
+        try pushTask(alloc, &tasks, .{ .hc_silu_quant_rf_part = .{ .with_inj = true, .sk_cnt = turbonax_hc.graphs.SUPPORTED_PREFILL_SPLIT_K } });
+    }
+
     // Tier-2: QsaDecodePartsCore (ratio=4, kb=512 matching `forward_dataflow.zig`, contiguous strides).
     if (st.has_full_attn and cfg.num_attention_heads == 16 and cfg.num_key_value_heads == 2 and
         cfg.head_dim == 256 and @max(cfg.qsa.compress_ratio, 1) == 4)
@@ -555,6 +570,38 @@ pub fn warmModelFixedFcPipelines(
             .v_s2 = 256,
             .v_s3 = 1,
         } });
+    }
+
+    // Rank 26b: QsaPrepIdxQCore (`rope_dims=64`, `use_offset=true`, `qk_s1=(idx_heads+1)*idx_dim=640`).
+    if (st.has_full_attn and cfg.num_attention_heads == 16 and cfg.num_key_value_heads == 2 and
+        cfg.head_dim == 256 and cfg.qsa.n_heads == turbonax_qsa.graphs.IDX_HEADS and
+        cfg.qsa.head_dim == turbonax_qsa.graphs.IDX_DIM)
+    {
+        try pushTask(alloc, &tasks, .{ .qsa_prep_idx_q = .{
+            .rope_dims = 64,
+            .use_offset = true,
+            .qk_s1 = (cfg.qsa.n_heads + 1) * cfg.qsa.head_dim,
+            .qk_s2 = 1,
+            .pos_s0 = 1,
+        } });
+    }
+
+    // Rank 26a: QsaSelectPackedCore (all 4 served policies, `ratio=4`).
+    if ((st.has_full_attn or weights.mtp != null) and cfg.num_attention_heads == 16 and
+        cfg.num_key_value_heads == 2 and cfg.head_dim == 256 and
+        @max(cfg.qsa.compress_ratio, 1) == turbonax_qsa.graphs.RATIO_SERVED)
+    {
+        for ([_]turbonax_qsa.SelectPackedPolicy{
+            .f16_t512_k512_d8,
+            .f32_t512_k512_d11,
+            .f16_t128_k512_d8,
+            .f16_t512_k512_d11,
+        }) |policy| {
+            try pushTask(alloc, &tasks, .{ .qsa_select_packed = .{
+                .policy = policy,
+                .ratio = turbonax_qsa.graphs.RATIO_SERVED,
+            } });
+        }
     }
 
     const runTask = struct {
@@ -575,7 +622,10 @@ pub fn warmModelFixedFcPipelines(
                 .gdn_norm_gate_rot => |ng| _ = try turbonax_gdn.prewarmNormGateRotFc(d, pc, ng),
                 .gdn_bf16_norm_gate => |gb| _ = try turbonax_gdn.prewarmBf16GdnNormGateFc(d, pc, gb.hv, gb.dk),
                 .hc_l2_u2v => |hc| _ = try turbonax_hc.prewarmHcL2U2vFc(d, pc, hc.bm, hc.with_inj, turbonax_hc.l2_u2v.SUPPORTED_HC, turbonax_hc.l2_u2v.SUPPORTED_HC),
+                .hc_silu_quant_rf_part => |hs| _ = try turbonax_hc.prewarmHcSiluQuantRfPartFc(d, pc, hs.with_inj, hs.sk_cnt),
                 .qsa_decode_parts => |qp| _ = try turbonax_qsa.prewarmDecodePartsFc(d, pc, qp),
+                .qsa_prep_idx_q => |pi| _ = try turbonax_qsa.prewarmPrepIdxQFc(d, pc, pi.rope_dims, pi.use_offset, pi.qk_s1, pi.qk_s2, pi.pos_s0),
+                .qsa_select_packed => |sp| _ = try turbonax_qsa.prewarmSelectPackedFc(d, pc, sp.policy, sp.ratio),
             }
         }
     }.exec;
