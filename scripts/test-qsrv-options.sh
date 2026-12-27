@@ -2,15 +2,16 @@
 # Copyright 2026 Quicksilver AI
 # SPDX-License-Identifier: Apache-2.0
 #
-# End-to-end test of the engine options with a real qsrv and the built engine library
-# (quicksilver#1656). It needs no model and opens no GPU device.
+# End-to-end test of the engine options with a real qsrv and the release archive
+# (quicksilver#1656). scripts/test-package-qwen4.sh --native runs it before a release.
+# It needs no model and opens no GPU device.
 #   Q1: `qsrv recipe help --engine qwen4` lists every option that the library declares, with the
 #       value and the recipe that sets it.
 #   Q2: qsrv refuses a wrong option name, value or type before it reads the model folder.
 set -euo pipefail
 
 if [ "$#" -ne 2 ]; then
-  echo "usage: scripts/test-qsrv-options.sh <qsrv> <libqwen4.dylib>" >&2
+  echo "usage: scripts/test-qsrv-options.sh <qsrv> <qwen4 archive.tar.gz>" >&2
   exit 2
 fi
 if [ "$(uname -s)" != "Darwin" ]; then
@@ -18,19 +19,16 @@ if [ "$(uname -s)" != "Darwin" ]; then
   exit 2
 fi
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 QSRV="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
-LIB="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-qsrv-options.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
 # A project with the package installed, as `qpk install` leaves it.
 PKG="$TMP/project/.quickpack/models/qwen4"
-mkdir -p "$PKG/zig-out/lib" "$TMP/empty-model"
-cp "$ROOT/quickpack.yaml" "$PKG/quickpack.yaml"
-cp -R "$ROOT/recipes" "$PKG/recipes"
-cp "$LIB" "$PKG/zig-out/lib/libqwen4.dylib"
+LIB="$PKG/zig-out/lib/libqwen4.dylib"
+mkdir -p "$PKG" "$TMP/empty-model"
+tar -xzf "$2" -C "$PKG"
 
 cat > "$TMP/device.yaml" <<'EOF'
 device_id: apple-m5-ultra
@@ -101,8 +99,9 @@ refuse() {
   fi
 }
 refuse '{"prefil_chunk":1}' 'unknown engine option "prefil_chunk"; the engine accepts: route, prefill_chunk'
-refuse '{"prefill_chunk":0}' 'prefill_chunk'
-refuse '{"route":"fast"}' 'route'
+refuse '{"prefill_chunk":0}' 'engine option "prefill_chunk" must be an integer, at least 1, at most 4294967295, got 0'
+refuse '{"prefill_chunk":"512"}' 'engine option "prefill_chunk" must be an integer, at least 1, at most 4294967295, got "512"'
+refuse '{"route":"fast"}' 'engine option "route" must be one of: auto, hint8, oq4e, rdna_gguf, got "fast"'
 
 # The same command with a valid option gets past the check and stops at the empty model folder.
 if run_qsrv --engine qwen4 --model "$TMP/empty-model" --host 127.0.0.1 --port 0 --engine-options '{"prefill_chunk":1}'; then
