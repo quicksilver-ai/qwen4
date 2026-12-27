@@ -28,7 +28,7 @@ const pack_fs = @import("shared/pack_fs.zig");
 const spec_decode = @import("shared/spec_decode.zig");
 const spec_tree = @import("shared/spec_tree.zig");
 const TurnState = @import("turn_state.zig").TurnState;
-const TurnSnapshot = qs.kv.TurnSnapshot;
+const TurnSnapshot = @import("quickcache").TurnSnapshot;
 
 pub const model_abi_version = model_vtable.model_abi_version;
 pub const qwen4_version = "0.1.0";
@@ -192,7 +192,7 @@ const Handle = struct {
         const p = self.pending_capture orelse return;
         self.pending_capture = null;
         const g = if (self.gpu) |*g| g else return;
-        if (g.captureTurn(p.slot, p.handle)) {
+        if (g.captureTurn(p.slot, p.handle, p.tail)) {
             self.turn.finishCapture(p.handle) catch self.turn.evict(p.slot);
         } else |err| {
             // The slot itself is fine.
@@ -269,6 +269,10 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.InvalidPromptLogitsDumpValue => withDetail(.unsupported, "invalid options_json value for 'prompt_logits_dump'", detail),
         error.InvalidPrefillRouterValue => withDetail(.unsupported, "invalid options_json value for 'prefill_router'", detail),
         error.InvalidPromptReuseValue => withDetail(.unsupported, "invalid options_json value for 'prompt_reuse'", detail),
+        error.InvalidPrefillPrecisionValue => withDetail(.unsupported, "invalid options_json value for 'prefill_precision'", detail),
+        error.InvalidKvCacheValue => withDetail(.unsupported, "invalid options_json value for 'kv_cache'", detail),
+        error.InvalidDecodePrecisionValue => withDetail(.unsupported, "invalid options_json value for 'decode_precision'", detail),
+        error.UnsupportedPrecisionCombination => withDetail(.unsupported, "unsupported precision option combination for this qwen4 pack", detail),
         error.UnknownOptionKey => withDetail(.unsupported, "unknown key in options_json", detail),
         error.MemoryBudgetExceeded, error.ArenaOutOfMemory => withDetail(.too_large, "qwen4 memory requirement exceeds memory_budget", detail),
         error.MissingPleTable => withDetail(.unsupported, "qwen4 config has PLE layers but no PLE table was found", detail),
@@ -365,6 +369,12 @@ fn cLoadBytes(o: *const Open, bytes: *u64) callconv(.c) Verdict {
     };
     defer opts.deinit(alloc);
     const active = route_mod.resolveRoute(opts.route, cfg.pack_format) catch |err| {
+        return verdictFromOpenError(err, &refusal);
+    };
+    var prec_diag: [256]u8 = @splat(0);
+    _ = routes_mod.decoder_profile.DecoderProfile.resolveAndValidatePrecision(active, cfg, opts, &prec_diag) catch |err| {
+        const msg = std.mem.sliceTo(&prec_diag, 0);
+        if (msg.len > 0) refusal.setFmt("{s}", .{msg});
         return verdictFromOpenError(err, &refusal);
     };
     const ple_mode = ple_storage.pleModeForRoute(opts.ple_mode, active) catch |err| {
@@ -1121,8 +1131,9 @@ fn cFreeSlot(model: *anyopaque, seq: u64, keep: u32, _: u64) callconv(.c) void {
     }
     const may_keep = keep != 0 and h.engine.slots[slot].usable;
     if (h.gpu) |*g| g.completeTurn(slot, may_keep);
-    // A kept slot is reset too, here where nobody waits, and not before the first token of the next request.
-    // The reset leaves the KV caches and the pooled keys, and `restoreTurn` brings back the rest.
+    // A kept slot is reset too, here and not before the first token of the next request. The engine calls this
+    // after the finish event. The reset leaves the KV caches and the pooled keys, and `restoreTurn` brings
+    // back the rest.
     _ = h.turn.release(slot, may_keep);
     if (h.rdna_gpu) |*r| r.resetSlot(slot) catch {};
     if (h.gpu) |*g| {
@@ -1183,7 +1194,17 @@ fn logitsRowSlice(gpu: *const metal_exec.MetalExecutor, slot: u32, row_idx: usiz
     return f32_ptr[0..vocab];
 }
 
-/// Internal zero-copy prefill helper used by in-library `engine_entry.zig`.
+/// Lookahead hint passed to `prefillSliceAt` for `.cached` PLE async disk overlap and deferred
+/// DFlash2 context taps across chunks. Re-exported from `MetalExecutor.ChunkPleLookahead`.
+pub const PrefillLookahead = metal_exec.MetalExecutor.ChunkPleLookahead;
+
+/// Drains any in-flight `.cached` PLE lookahead gather on `model` (safe no-op when inactive or RDNA).
+pub fn drainPendingPlePrefetch(model: *anyopaque) void {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (h.gpu) |*g| g.discardPendingChunkPlePrefetch();
+}
+
+/// Internal zero-copy prefill helper used by in-library `engine_entry.zig` and tests.
 pub fn prefillSlice(
     model: *anyopaque,
     slot: u32,
@@ -1191,26 +1212,39 @@ pub fn prefillSlice(
     is_last_chunk: bool,
     out_row: *?[]const f32,
 ) Verdict {
-    return prefillSliceAt(model, slot, tokens, null, is_last_chunk, out_row);
+    return prefillSliceAt(model, slot, tokens, null, is_last_chunk, null, out_row);
 }
 
-fn prefillSliceAt(
+/// Single-owner prefill entry point shared by `cPrefill`, `prefillSlice`, and `engine_entry.zig`.
+/// Optional `lookahead` carries the plain next chunk and `rem_after_chunk` for `.cached` PLE
+/// async prefetch overlap and deferred DFlash2 taps across chunks.
+pub fn prefillSliceAt(
     model: *anyopaque,
     slot: u32,
     tokens: []const u32,
     expected_pos: ?u32,
     is_last_chunk: bool,
+    lookahead: ?PrefillLookahead,
     out_row: *?[]const f32,
 ) Verdict {
     const h: *Handle = @ptrCast(@alignCast(model));
     out_row.* = null;
-    if (tokens.len == 0) return Verdict.refuse(.failed, "empty prefill token span");
-    if (tokens.len > std.math.maxInt(u32)) return Verdict.refuse(.failed, "prefill token span overflow");
+    if (tokens.len == 0) {
+        if (h.gpu) |*g| g.discardPendingChunkPlePrefetch();
+        return Verdict.refuse(.failed, "empty prefill token span");
+    }
+    if (tokens.len > std.math.maxInt(u32)) {
+        if (h.gpu) |*g| g.discardPendingChunkPlePrefetch();
+        return Verdict.refuse(.failed, "prefill token span overflow");
+    }
     const delta: u32 = @intCast(tokens.len);
 
     // Validate slot ownership, usability, pos_offset, and context bounds BEFORE backend checks
     // or `beginStep` so clean pre-GPU refusals (`.unsupported`, overflow, mismatch) never poison!
-    h.engine.checkStep(slot, expected_pos, delta) catch |err| return verdictFromSlotError(err);
+    h.engine.checkStep(slot, expected_pos, delta) catch |err| {
+        if (h.gpu) |*g| g.discardPendingChunkPlePrefetch();
+        return verdictFromSlotError(err);
+    };
     if (h.rdna_gpu == null and h.gpu == null) {
         return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     }
@@ -1219,15 +1253,24 @@ fn prefillSliceAt(
         const before: usize = at - pos_offset;
         // The last token gives the logits, so the copy always comes before it.
         if (before < tokens.len) {
-            const v = prefillSliceAt(model, slot, tokens[0..before], null, false, out_row);
+            const to_cut: ?PrefillLookahead = if (lookahead) |la| .{
+                .next_tokens = tokens[before..],
+                .rem_after_chunk = tokens.len - before + la.rem_after_chunk,
+                .next_emit_logits = is_last_chunk,
+            } else null;
+            const v = prefillSliceAt(model, slot, tokens[0..before], null, false, to_cut, out_row);
             if (!v.isOk()) return v;
-            return prefillSliceAt(model, slot, tokens[before..], null, is_last_chunk, out_row);
+            return prefillSliceAt(model, slot, tokens[before..], null, is_last_chunk, lookahead, out_row);
         }
     }
 
-    h.engine.beginStep(slot, expected_pos, delta) catch |err| return verdictFromSlotError(err);
+    h.engine.beginStep(slot, expected_pos, delta) catch |err| {
+        if (h.gpu) |*g| g.discardPendingChunkPlePrefetch();
+        return verdictFromSlotError(err);
+    };
     if (executorSlotPos(h, slot)) |exec_pos| {
         if (exec_pos != pos_offset) {
+            if (h.gpu) |*g| g.discardPendingChunkPlePrefetch();
             return Verdict.refuse(.failed, "qwen4 slot executor position diverged from engine position");
         }
     }
@@ -1251,14 +1294,27 @@ fn prefillSliceAt(
     const gpu = &h.gpu.?;
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     const at_cut = h.captureDue(slot, pos_offset, delta) != null;
-    gpu.turn_cut_defers = at_cut and h.pending_capture.?.tail <= metal_exec.TURN_TAIL_MAX;
-    defer gpu.turn_cut_defers = false;
-    _ = gpu.runForwardStep(slot, tokens, .prefill, is_last_chunk, ple_ptr, &h.engine.telemetry) catch |err| {
+    // The drafter also needs its window of rows before the copy, not only the one before the end of the prompt.
+    var step_lookahead = lookahead;
+    if (step_lookahead) |*la| if (h.pending_capture) |p| {
+        const end = pos_offset + delta;
+        if (p.slot == slot and p.at >= end) la.rem_after_chunk = @min(la.rem_after_chunk, p.at - end);
+    };
+    _ = gpu.runForwardStepWithLookahead(
+        slot,
+        tokens,
+        .prefill,
+        is_last_chunk,
+        step_lookahead,
+        ple_ptr,
+        &h.engine.telemetry,
+    ) catch |err| {
         std.log.err("qwen4 metal prefill failed: {s}", .{@errorName(err)});
         h.publishSnapshots();
         return Verdict.named(.failed, @errorName(err));
     };
     _ = h.engine.commitStep(slot, delta) catch |err| {
+        gpu.discardPendingChunkPlePrefetch();
         h.publishSnapshots();
         return verdictFromSlotError(err);
     };
@@ -1437,7 +1493,7 @@ fn cPrefill(
         }
     }
     var row_opt: ?[]const f32 = null;
-    const v = prefillSliceAt(model, slot, tokens.slice(), pos_offset, is_last_chunk, &row_opt);
+    const v = prefillSliceAt(model, slot, tokens.slice(), pos_offset, is_last_chunk, null, &row_opt);
     if (!v.isOk()) return v;
     if (is_last_chunk) {
         const row = row_opt orelse return Verdict.refuse(.failed, "prefill produced no logits on last chunk");
@@ -1874,7 +1930,7 @@ pub fn verifySpeculativeTree(
     const h: *Handle = @ptrCast(@alignCast(model));
     h.engine.checkStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
-    gpu.validateVerifyTree(slot, tree.len, out_verify_argmax.len, null, null, null) catch |err| return verdictFromPreGpuError(err);
+    gpu.validateVerifyTree(slot, tree,out_verify_argmax.len, null, null, null) catch |err| return verdictFromPreGpuError(err);
     h.engine.beginStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.verifySpeculativeTree(slot, tree, out_verify_argmax, ple_ptr, &h.engine.telemetry) catch |err| {
@@ -1903,7 +1959,7 @@ pub fn verifySpeculativeTreeLogits(
     h.engine.checkStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     if (out_verify_logits.len < tree.len) return Verdict.refuse(.failed, "out_verify_logits buffer too small");
-    gpu.validateVerifyTree(slot, tree.len, null, out_verify_logits.len, null, null) catch |err| return verdictFromPreGpuError(err);
+    gpu.validateVerifyTree(slot, tree,null, out_verify_logits.len, null, null) catch |err| return verdictFromPreGpuError(err);
     h.engine.beginStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.verifySpeculativeTreeLogits(slot, tree, out_verify_logits[0..tree.len], ple_ptr, &h.engine.telemetry) catch |err| {
@@ -1938,7 +1994,7 @@ pub fn verifySpeculativeTreeTopK(
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     const need = @as(usize, tree.len) * @as(usize, k_req);
     if (out_vals.len < need or out_ids.len < need) return Verdict.refuse(.failed, "out_verify_topk buffer too small");
-    gpu.validateVerifyTree(slot, tree.len, null, null, k_req, @min(out_vals.len, out_ids.len)) catch |err| return verdictFromPreGpuError(err);
+    gpu.validateVerifyTree(slot, tree,null, null, k_req, @min(out_vals.len, out_ids.len)) catch |err| return verdictFromPreGpuError(err);
     h.engine.beginStep(slot, null, 0) catch |err| return verdictFromSlotError(err);
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     _ = gpu.verifySpeculativeTreeTopK(slot, tree, k_req, out_vals[0..need], out_ids[0..need], ple_ptr, &h.engine.telemetry) catch |err| {
@@ -2164,10 +2220,11 @@ pub fn commitAndDraftNextTree(
     h.engine.checkStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
     gpu.validateCommitSpeculative(slot, accepted, verified_tokens, accepted_path) catch |err| return verdictFromPreGpuError(err);
+    gpu.validateDraftSpeculativeTree(slot) catch |err| return verdictFromPreGpuError(err);
     h.engine.beginStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
     const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
     const cap = @min(next_max_draft, gpu.maxDraftTokens());
-    out_next_tree.* = gpu.commitAndDraftNextTree(
+    out_next_tree.*= gpu.commitAndDraftNextTree(
         slot,
         accepted,
         verified_tokens,

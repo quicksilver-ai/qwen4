@@ -11,6 +11,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const metal_executor = @import("metal_executor.zig");
 const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
 
@@ -153,15 +154,15 @@ pub const TurnState = struct {
         for (self.gdn, self.gdn_conv, 0..) |state, conv, gi| {
             const alt = sl.gdnBufIdx(gi) == 1;
             if (alt and (sl.gdn_states_alt == null or sl.gdn_conv_states_alt == null)) return error.InvalidShape;
-            try qs.ops.copyStrided(dev, cache, enc, if (alt) sl.gdn_states_alt.?[gi].raw else sl.gdn_states[gi].raw, state);
-            try qs.ops.copyStrided(dev, cache, enc, if (alt) sl.gdn_conv_states_alt.?[gi] else sl.gdn_conv_states[gi], conv);
+            try qs_ops.ops.copyStrided(dev, cache, enc, if (alt) sl.gdn_states_alt.?[gi].raw else sl.gdn_states[gi].raw, state);
+            try qs_ops.ops.copyStrided(dev, cache, enc, if (alt) sl.gdn_conv_states_alt.?[gi] else sl.gdn_conv_states[gi], conv);
         }
     }
 
     /// Copies the DFlash2 rings. `setRings` says which rows of them are valid.
     pub fn encodeRings(self: *const TurnState, dev: qs.Device, cache: *qs.PipelineCache, enc: *qs.Encoder, df2: *const DFlash2SlotState) qs.Error!void {
-        for (self.df2_k, df2.k_rings) |dst, src| try qs.ops.copyStrided(dev, cache, enc, src, dst);
-        for (self.df2_v, df2.v_rings) |dst, src| try qs.ops.copyStrided(dev, cache, enc, src, dst);
+        for (self.df2_k, df2.k_rings) |dst, src| try qs_ops.ops.copyStrided(dev, cache, enc, src, dst);
+        for (self.df2_v, df2.v_rings) |dst, src| try qs_ops.ops.copyStrided(dev, cache, enc, src, dst);
     }
 
     pub fn setRings(self: *TurnState, df2: *const DFlash2SlotState) void {

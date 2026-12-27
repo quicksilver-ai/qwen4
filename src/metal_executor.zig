@@ -13,8 +13,11 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
 const turbonax_gdn = @import("turbonax_gdn");
+const turbonax_hc = @import("turbonax_hc");
+const turbonax_qsa = @import("turbonax_qsa");
 const turbonax_quant = @import("turbonax_quant");
 const turbonax_nax_bf16 = @import("turbonax_nax_bf16");
 const qwen4_model = @import("qwen4_model");
@@ -39,6 +42,7 @@ const spec_decode = @import("shared/spec_decode.zig");
 const step_kernels = @import("shared/step_kernels.zig");
 const drafter_mtp = @import("shared/drafter_mtp.zig");
 const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
+const fc_dispatch = @import("shared/fc_dispatch.zig");
 const gpu_token_ids = @import("shared/gpu_token_ids.zig");
 const served_capture = @import("shared/served_capture.zig");
 const TurnState = @import("turn_state.zig").TurnState;
@@ -65,6 +69,833 @@ fn logRuntimeCompiles(dev: qs.Device, since: u64, phase: []const u8) u64 {
         }
     }
     return now;
+}
+
+/// Pre-compiles model-fixed Metal `[[function_constant]]` pipelines once at model load from the
+/// already-registered AOT `.metallib` for all proven M5 Ultra qwen4#73 Tier-1 & Tier-2 kernels
+/// (Ranks 1, 2, 3, 5, 6, plus Q4-G64 row-inv, Q2 rerank LSE, Hint8Rot/QuantB256 generic,
+/// GDN norm-gate rot/bf16, HC L2 u2v, and QSA decode parts), deduplicating dynamically by unique
+/// weight shapes so served steps hit prewarmed PSOs with `late_fc_specializations == 0` and
+/// `rt_jit == 0`.
+pub fn warmModelFixedFcPipelines(
+    dev: qs.Device,
+    pcache: *qs.PipelineCache,
+    cfg: config.Config,
+    weights: *const model_weights.LoadedQwen4Weights,
+    dflash2_opt: ?*const drafter_dflash2.DFlash2Weights,
+) ExecutorError!usize {
+    if (dev.vt.kind != .metal) return 0;
+    const before = pcache.count();
+
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    const ShapeNk = struct { n: u32, k: u32 };
+    const Group4Key = struct { k: u32, n0: u32, n1: u32, n2: u32, n3: u32 };
+    const Hint8MoeKey = struct { e: u32, n: u32, k: u32, h: u32, i: u32, topk: u32 };
+    const Q4MoeKey = struct { e: u32, h: u32, i: u32, topk: u32 };
+    const UnifiedMoeKey = struct { pack: turbonax_nax_int8.MoeUnifiedPack, spec: turbonax_nax_int8.MoeUnifiedPrewarmSpec };
+    const GdnBf16Key = struct { hv: u32, dk: u32 };
+
+    const ScanState = struct {
+        alloc: Allocator,
+        h8_shapes: std.ArrayListUnmanaged(ShapeNk) = .empty,
+        q8_shapes: std.ArrayListUnmanaged(ShapeNk) = .empty,
+        g4_shapes: std.ArrayListUnmanaged(Group4Key) = .empty,
+        q4_shapes: std.ArrayListUnmanaged(ShapeNk) = .empty,
+        h8_rot_ks: std.ArrayListUnmanaged(u32) = .empty,
+        quant_b256_ks: std.ArrayListUnmanaged(u32) = .empty,
+        hint8_moe_shapes: std.ArrayListUnmanaged(Hint8MoeKey) = .empty,
+        q4_moe_shapes: std.ArrayListUnmanaged(Q4MoeKey) = .empty,
+        unified_moe_shapes: std.ArrayListUnmanaged(UnifiedMoeKey) = .empty,
+        gdn_bf16_shapes: std.ArrayListUnmanaged(GdnBf16Key) = .empty,
+        has_any_hint8: bool = false,
+        has_gdn_d1d_joined: bool = false,
+        has_gdn_norm_gate_rot: bool = false,
+        has_hc_l2_u2v: bool = false,
+        has_hc_hint8: bool = false,
+        has_hc_unified_q8g64: bool = false,
+        has_full_attn: bool = false,
+        has_full_attn_oq4e: bool = false,
+        has_full_attn_hint_joined: bool = false,
+        has_full_attn_hint_standalone: bool = false,
+
+        fn addU32(self: *@This(), list: *std.ArrayListUnmanaged(u32), v: u32) ExecutorError!void {
+            if (v < 256 or (v % 256) != 0) return;
+            for (list.items) |x| if (x == v) return;
+            list.append(self.alloc, v) catch return error.OutOfMemory;
+        }
+
+        fn addH8(self: *@This(), lin: model_weights.LinearTensor) ExecutorError!void {
+            if (lin != .hint8) return;
+            self.has_any_hint8 = true;
+            const n_i = lin.hint8.w_q.shape[0];
+            const k_i = lin.hint8.w_q.shape[1];
+            if (n_i <= 0 or k_i <= 0) return;
+            const n: u32 = @intCast(n_i);
+            const k: u32 = @intCast(k_i);
+            if (!turbonax_quant.hint8_rot.Domain.acceptsK(k)) {
+                try self.addU32(&self.h8_rot_ks, k);
+            }
+            try self.addU32(&self.quant_b256_ks, k);
+            if (n > turbonax_nax_int8.dispatch.MAX_SERVED_NSG4_N or
+                k > turbonax_nax_int8.dispatch.MAX_GEMV_K or
+                (k % turbonax_nax_int8.dispatch.ALIGN_GEMV_K) != 0) return;
+            for (self.h8_shapes.items) |s| if (s.n == n and s.k == k) return;
+            self.h8_shapes.append(self.alloc, .{ .n = n, .k = k }) catch return error.OutOfMemory;
+        }
+
+        fn addQ4(self: *@This(), lin: model_weights.LinearTensor) ExecutorError!void {
+            if (lin != .q4_g64) return;
+            const q4 = lin.q4_g64;
+            const n_i = q4.w_q.shape[0];
+            const k_pack = q4.w_q.shape[1];
+            if (n_i <= 0 or k_pack <= 0) return;
+            const n: u32 = @intCast(n_i);
+            const k: u32 = @intCast(@as(u64, @intCast(k_pack)) * 8);
+            if (k < 64 or (k % 64) != 0) return;
+            for (self.q4_shapes.items) |s| if (s.n == n and s.k == k) return;
+            self.q4_shapes.append(self.alloc, .{ .n = n, .k = k }) catch return error.OutOfMemory;
+        }
+
+        fn addLinear(self: *@This(), lin: model_weights.LinearTensor) ExecutorError!void {
+            try self.addH8(lin);
+            try self.addQ4(lin);
+        }
+
+        fn addQ8(self: *@This(), lin: model_weights.LinearTensor) ExecutorError!void {
+            if (lin != .affine) return;
+            const af = lin.affine;
+            if (af.bits != 8 or af.group_size != 64) return;
+            const n_i = af.w_q.shape[0];
+            const k_pack = af.w_q.shape[1];
+            if (n_i <= 0 or k_pack <= 0) return;
+            const n: u32 = @intCast(n_i);
+            const k: u32 = @intCast(@as(u64, @intCast(k_pack)) * 4);
+            if ((k % 256) != 0) return;
+            for (self.q8_shapes.items) |s| if (s.n == n and s.k == k) return;
+            self.q8_shapes.append(self.alloc, .{ .n = n, .k = k }) catch return error.OutOfMemory;
+        }
+
+        fn addG4(
+            self: *@This(),
+            l0: model_weights.LinearTensor,
+            l1: model_weights.LinearTensor,
+            l2: model_weights.LinearTensor,
+            l3: model_weights.LinearTensor,
+        ) ExecutorError!void {
+            if (l0 != .affine or l1 != .affine or l2 != .affine or l3 != .affine) return;
+            const a0 = l0.affine;
+            const a1 = l1.affine;
+            const a2 = l2.affine;
+            const a3 = l3.affine;
+            if (a0.bits != 8 or a0.group_size != 64 or
+                a1.bits != 8 or a1.group_size != 64 or
+                a2.bits != 8 or a2.group_size != 64 or
+                a3.bits != 8 or a3.group_size != 64) return;
+            if (a0.w_q.shape[1] <= 0 or a0.w_q.shape[1] != a1.w_q.shape[1] or
+                a0.w_q.shape[1] != a2.w_q.shape[1] or a0.w_q.shape[1] != a3.w_q.shape[1]) return;
+            if (a0.w_q.shape[0] <= 0 or a1.w_q.shape[0] <= 0 or a2.w_q.shape[0] <= 0 or a3.w_q.shape[0] <= 0) return;
+            const k: u32 = @intCast(@as(u64, @intCast(a0.w_q.shape[1])) * 4);
+            if ((k % 256) != 0) return;
+            const key: Group4Key = .{
+                .k = k,
+                .n0 = @intCast(a0.w_q.shape[0]),
+                .n1 = @intCast(a1.w_q.shape[0]),
+                .n2 = @intCast(a2.w_q.shape[0]),
+                .n3 = @intCast(a3.w_q.shape[0]),
+            };
+            for (self.g4_shapes.items) |g| {
+                if (g.k == key.k and g.n0 == key.n0 and g.n1 == key.n1 and g.n2 == key.n2 and g.n3 == key.n3) return;
+            }
+            self.g4_shapes.append(self.alloc, key) catch return error.OutOfMemory;
+        }
+
+        fn addMoe(self: *@This(), moe: *const model_weights.MoeTensorBlock, model_cfg: config.Config) ExecutorError!void {
+            const topk = model_cfg.num_experts_per_tok;
+            if (topk == 0) return;
+            const sh_inter: i32 = switch (moe.shared_gate) {
+                .bf16 => |w| w.shape[0],
+                .hint8 => |h8| h8.w_q.shape[0],
+                .q4_g64 => |q4| q4.w_q.shape[0],
+                .affine => |af| af.w_q.shape[0],
+            };
+            if (forward_dataflow.moeUnifiedPack(moe, model_cfg, 1, sh_inter)) |u_pack| {
+                const u_key: UnifiedMoeKey = .{
+                    .pack = u_pack,
+                    .spec = .{
+                        .k_dim = model_cfg.hidden_size,
+                        .h_dim = model_cfg.hidden_size,
+                        .inter = model_cfg.moe_intermediate_size,
+                        .ns = @intCast(sh_inter),
+                        .e_dim = model_cfg.num_experts,
+                        .max_m = forward_dataflow.MoeServingPolicy.maxUnifiedM(u_pack),
+                    },
+                };
+                var u_dup = false;
+                for (self.unified_moe_shapes.items) |x| {
+                    if (x.pack == u_key.pack and
+                        x.spec.k_dim == u_key.spec.k_dim and
+                        x.spec.h_dim == u_key.spec.h_dim and
+                        x.spec.inter == u_key.spec.inter and
+                        x.spec.ns == u_key.spec.ns and
+                        x.spec.e_dim == u_key.spec.e_dim)
+                    {
+                        u_dup = true;
+                        break;
+                    }
+                }
+                if (!u_dup) {
+                    self.unified_moe_shapes.append(self.alloc, u_key) catch return error.OutOfMemory;
+                }
+            }
+            switch (moe.experts) {
+                .hint8 => |e8| {
+                    self.has_any_hint8 = true;
+                    if (e8.gu_w.ndim == 3 and e8.dn_w.ndim == 3 and
+                        e8.gu_w.shape[0] > 0 and e8.gu_w.shape[1] > 0 and e8.gu_w.shape[2] >= 256 and
+                        e8.dn_w.shape[1] > 0 and e8.dn_w.shape[2] >= 256)
+                    {
+                        const k_val: Hint8MoeKey = .{
+                            .e = @intCast(e8.gu_w.shape[0]),
+                            .n = @intCast(e8.gu_w.shape[1]),
+                            .k = @intCast(e8.gu_w.shape[2]),
+                            .h = @intCast(e8.dn_w.shape[1]),
+                            .i = @intCast(e8.dn_w.shape[2]),
+                            .topk = topk,
+                        };
+                        for (self.hint8_moe_shapes.items) |x| {
+                            if (x.e == k_val.e and x.n == k_val.n and x.k == k_val.k and x.h == k_val.h and x.i == k_val.i and x.topk == k_val.topk) return;
+                        }
+                        self.hint8_moe_shapes.append(self.alloc, k_val) catch return error.OutOfMemory;
+                    }
+                },
+                .q4_g64 => |q4| {
+                    if (q4.gu_w.ndim == 3 and q4.dn_w.ndim == 3 and
+                        q4.gu_w.shape[0] > 0 and q4.gu_w.shape[1] > 0 and q4.gu_w.shape[2] > 0 and
+                        q4.dn_w.shape[1] > 0 and q4.dn_w.shape[2] > 0)
+                    {
+                        const h_dim: u32 = @intCast(@as(u64, @intCast(q4.gu_w.shape[2])) * 8);
+                        const i_dim: u32 = @intCast(@as(u64, @intCast(q4.dn_w.shape[2])) * 8);
+                        if (h_dim >= 64 and (h_dim % 64) == 0 and i_dim >= 64 and (i_dim % 64) == 0) {
+                            const k_val: Q4MoeKey = .{
+                                .e = @intCast(q4.gu_w.shape[0]),
+                                .h = h_dim,
+                                .i = i_dim,
+                                .topk = topk,
+                            };
+                            for (self.q4_moe_shapes.items) |x| {
+                                if (x.e == k_val.e and x.h == k_val.h and x.i == k_val.i and x.topk == k_val.topk) return;
+                            }
+                            self.q4_moe_shapes.append(self.alloc, k_val) catch return error.OutOfMemory;
+                        }
+                    }
+                },
+                .hint4l => {
+                    self.has_any_hint8 = true;
+                },
+                .bf16 => {},
+            }
+        }
+
+        fn scanHcBlock(self: *@This(), hc: model_weights.HcTensorBlock) ExecutorError!void {
+            if (hc.down == .hint8 and hc.up == .hint8) {
+                self.has_hc_hint8 = true;
+                if (hc.up_jhs_q != null and hc.up_jhs_s != null) {
+                    self.has_hc_l2_u2v = true;
+                }
+            }
+            if (forward_dataflow.isAffineQ8HcBlock(hc, false)) {
+                self.has_hc_unified_q8g64 = true;
+            }
+            try self.addLinear(hc.down);
+            try self.addLinear(hc.up);
+        }
+
+        fn scanFullAttn(self: *@This(), f: model_weights.FullAttnTensorBlock) ExecutorError!void {
+            self.has_full_attn = true;
+            if (f.joined_qkvi) |qkvi| {
+                try self.addLinear(qkvi);
+                if (f.o_proj == .hint8) self.has_full_attn_hint_joined = true;
+            } else if (f.o_proj == .hint8) {
+                self.has_full_attn_hint_standalone = true;
+            }
+            if (model_weights.isAffineQ8G64(f.q_proj) and model_weights.isAffineQ8G64(f.o_proj)) {
+                self.has_full_attn_oq4e = true;
+            }
+            try self.addLinear(f.q_proj);
+            try self.addLinear(f.k_proj);
+            try self.addLinear(f.v_proj);
+            try self.addLinear(f.idx_qk);
+            try self.addLinear(f.o_proj);
+            try self.addQ8(f.o_proj);
+            try self.addG4(f.q_proj, f.k_proj, f.v_proj, f.idx_qk);
+        }
+    };
+
+    var st: ScanState = .{ .alloc = alloc };
+    try st.scanHcBlock(weights.final_mixer);
+
+    for (weights.layers) |lw| {
+        try st.scanHcBlock(lw.hc_attn);
+        try st.scanHcBlock(lw.hc_mlp);
+        switch (lw.attn) {
+            .linear => |g| {
+                // Always scan BOTH joined `in_proj_qkvz` AND constituent `qkv`/`z`/`a`/`b` so
+                // non-verify small-M GDN fallback (`m in 2..7, 9..12`) never hits a late miss.
+                if (g.in_proj_qkvz) |qkvz| {
+                    try st.addLinear(qkvz);
+                    if (g.a_log_bf16) |alb| {
+                        if (g.in_proj_ab_t != null and
+                            qkvz == .hint8 and
+                            qkvz.hint8.w_q.shape[0] == @as(i32, @intCast(turbonax_gdn.gdn_unified.SUPPORTED_QKV_STRIDE)) and
+                            alb.shape[0] == @as(i32, @intCast(turbonax_gdn.gdn_unified.SUPPORTED_HV)) and
+                            g.conv1d_w.shape[0] == @as(i32, @intCast(turbonax_gdn.gdn_unified.SUPPORTED_CONV_DIM)) and
+                            g.norm_w.shape[0] == @as(i32, @intCast(turbonax_gdn.gdn_unified.SUPPORTED_DV)))
+                        {
+                            st.has_gdn_d1d_joined = true;
+                        }
+                    }
+                }
+                try st.addLinear(g.in_proj_qkv);
+                try st.addLinear(g.in_proj_z);
+                try st.addLinear(g.in_proj_a);
+                try st.addLinear(g.in_proj_b);
+                try st.addLinear(g.out_proj);
+                try st.addQ8(g.out_proj);
+                try st.addG4(g.in_proj_qkv, g.in_proj_z, g.in_proj_b, g.in_proj_a);
+
+                const gdn_hv: u32 = if (g.a_log.shape[0] > 0) @intCast(g.a_log.shape[0]) else 0;
+                const gdn_dk: u32 = if (g.norm_w.shape[0] > 0) @intCast(g.norm_w.shape[0]) else 0;
+                if (g.out_proj == .hint8) {
+                    if (gdn_hv == turbonax_gdn.gdn_unified.SUPPORTED_HV and gdn_dk == turbonax_gdn.gdn_unified.SUPPORTED_DV) {
+                        st.has_gdn_norm_gate_rot = true;
+                    }
+                }
+                if (gdn_hv > 0 and gdn_dk > 0) {
+                    var dup = false;
+                    for (st.gdn_bf16_shapes.items) |x| {
+                        if (x.hv == gdn_hv and x.dk == gdn_dk) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        st.gdn_bf16_shapes.append(alloc, .{ .hv = gdn_hv, .dk = gdn_dk }) catch return error.OutOfMemory;
+                    }
+                }
+            },
+            .full => |f| {
+                try st.scanFullAttn(f);
+            },
+        }
+        if (lw.ple) |ple| {
+            if (ple.joined_kv) |jkv| try st.addLinear(jkv);
+            try st.addLinear(ple.key_proj);
+            try st.addLinear(ple.value_proj);
+        }
+        if (lw.moe.shared_gate_up) |sgu| try st.addLinear(sgu);
+        try st.addLinear(lw.moe.shared_gate);
+        try st.addLinear(lw.moe.shared_up);
+        try st.addLinear(lw.moe.shared_down);
+        try st.addMoe(&lw.moe, cfg);
+    }
+
+    if (weights.mtp) |mtp| {
+        try st.scanHcBlock(mtp.hc_attn);
+        try st.scanHcBlock(mtp.hc_mlp);
+        try st.scanHcBlock(mtp.mixer);
+        try st.addLinear(mtp.fc_emb);
+        try st.addLinear(mtp.fc_hid);
+        // Always scan BOTH `joined_qkvi` AND separate `q_proj`/`k_proj`/`v_proj`/`idx_qk`
+        // (plus `idx_k` and Group4) so MTP observe (`k_proj`/`v_proj`/`idx_qk`) never misses.
+        try st.scanFullAttn(mtp.self_attn);
+        if (mtp.idx_k) |ik| try st.addLinear(ik);
+        if (mtp.moe.shared_gate_up) |sgu| try st.addLinear(sgu);
+        try st.addLinear(mtp.moe.shared_gate);
+        try st.addLinear(mtp.moe.shared_up);
+        try st.addLinear(mtp.moe.shared_down);
+        try st.addMoe(&mtp.moe, cfg);
+    }
+
+    if (dflash2_opt) |dw| {
+        try st.addLinear(dw.fc);
+        for (dw.layers) |dlw| {
+            try st.addLinear(dlw.qkv_proj);
+            try st.addLinear(dlw.kv_proj);
+            try st.addLinear(dlw.o_proj);
+            try st.addLinear(dlw.gate_up_proj);
+            try st.addLinear(dlw.mlp_down);
+            if (dlw.attention_conv) |ac| try st.addLinear(ac.kernel_projection);
+            if (dlw.mlp_conv) |mc| try st.addLinear(mc.kernel_projection);
+        }
+        if (dw.selector) |sel| try st.addLinear(sel.hidden_projection);
+    }
+
+    if (weights.lm_head == .q4_g64) {
+        try st.addQ4(weights.lm_head);
+    } else if (weights.lm_head == .hint8) {
+        // Also records `(n, k)` in `h8_shapes` when `n <= MAX_SERVED_NSG4_N` (small-vocab models);
+        // full-vocab served LM heads (`n = 248320 > MAX_SERVED_NSG4_N`) are warmed below via `isServedLmHeadPair`.
+        try st.addH8(weights.lm_head);
+    }
+    if (st.has_any_hint8) {
+        if (!turbonax_quant.hint8_rot.Domain.acceptsK(cfg.moe_intermediate_size)) {
+            try st.addU32(&st.h8_rot_ks, cfg.moe_intermediate_size);
+        }
+        try st.addU32(&st.quant_b256_ks, cfg.moe_intermediate_size);
+        try st.addU32(&st.quant_b256_ks, cfg.hidden_size);
+    }
+
+    const FcTask = union(enum) {
+        gemv: struct { bm: u32, n: u32, k: u32, y_dtype: qs.op_contract.DType },
+        hint8_moe_s1: struct { e: u32, n: u32, k: u32, topk: u32 },
+        hint8_moe_s2: struct { e: u32, h: u32, i: u32, topk: u32 },
+        q4_moe_s1: Q4MoeKey,
+        q4_moe_s2: Q4MoeKey,
+        q8_single: struct { m_rep: u32, n: u32, k: u32 },
+        q8_group4_m1: Group4Key,
+        q4_row_inv: ShapeNk,
+        q2_rerank_lse: turbonax_nax_int8.q2_lm_head.Q2RerankBlkFcKey,
+        hint8_rot_generic: struct { k: u32, out_dtype: qs.op_contract.DType },
+        quant_b256_generic: u32,
+        hc_silu_quant_rf_part: struct { with_inj: bool, sk_cnt: u32 },
+        qsa_decode_parts: turbonax_qsa.DecodePartsFcKey,
+        qsa_prep_idx_q: struct { rope_dims: u32, use_offset: bool, qk_s1: u32, qk_s2: u32, pos_s0: u32 },
+        qsa_select_packed: struct { policy: turbonax_qsa.SelectPackedPolicy, ratio: u32 },
+        // Epic #208 Unified KGDAG Prewarm Tasks (MoE, GDN, QSA, HC)
+        moe_unified_pack: UnifiedMoeKey,
+        gdn_norm_gate_u_bf16: turbonax_gdn.NormGateUnifiedBf16FcKey,
+        gdn_norm_gate_u_rot: turbonax_gdn.NormGateUnifiedRotFcKey,
+        gdn_norm_gate_u_quant: turbonax_gdn.NormGateUnifiedQuantFcKey,
+        gdn_step_split4_dec: turbonax_gdn.StepSplit4DecFcKey,
+        gdn_step_split4_ver_lin: u32,
+        gdn_step_split4_ver_tree: u32,
+        qsa_decode_merge_gate: struct { epi: turbonax_qsa.OutEpilogueKind, q_stride: u32, gate_mode: turbonax_qsa.GateMode, ns: u32 },
+        qsa_attn_gate_epi: struct { epi: turbonax_qsa.OutEpilogueKind, q_stride: u32, gate_mode: turbonax_qsa.GateMode, rpt: u32 },
+        qsa_dense_sdpa_chains: struct { plan: turbonax_qsa.DenseSdpaUnifiedPlan, has_tree: bool, has_sep: bool },
+        qsa_dense_sdpa_combine: struct { plan: turbonax_qsa.DenseSdpaUnifiedPlan, epi: turbonax_qsa.OutEpilogueKind, q_stride: u32, gate_mode: turbonax_qsa.GateMode },
+        qsa_pool_k_with_tail: struct { ratio: u32, rope_dims: u32 },
+        qsa_prep_direct_kv: void,
+        hc_l1_unified: struct { quant: turbonax_hc.HcQuant, with_write: bool, with_inj: bool, m: u32 },
+        hc_l2_unified: struct { quant: turbonax_hc.HcQuant, with_inj: bool, m: u32 },
+    };
+
+    var tasks: std.ArrayListUnmanaged(FcTask) = .empty;
+    const pushTask = struct {
+        fn add(a: Allocator, list: *std.ArrayListUnmanaged(FcTask), t: FcTask) ExecutorError!void {
+            list.append(a, t) catch return error.OutOfMemory;
+        }
+    }.add;
+
+    // Tier-1 Rank 1: NaxInt8GemvCore across all compiled decode/verify widths (M=1..12),
+    // including the served HINT8 LM head (bm=1 bf16 + bm=1..12 f32).
+    for (st.h8_shapes.items) |s| {
+        var bm: u32 = 1;
+        while (bm <= turbonax_nax_int8.dispatch.MAX_COMPILED_BM) : (bm += 1) {
+            try pushTask(alloc, &tasks, .{ .gemv = .{ .bm = bm, .n = s.n, .k = s.k, .y_dtype = .bfloat16 } });
+        }
+    }
+    if (weights.lm_head == .hint8) {
+        const n_lm: u32 = @intCast(weights.lm_head.hint8.w_q.shape[0]);
+        const k_lm: u32 = @intCast(weights.lm_head.hint8.w_q.shape[1]);
+        if (turbonax_nax_int8.dispatch.isServedLmHeadPair(1, n_lm, k_lm, .bfloat16)) {
+            try pushTask(alloc, &tasks, .{ .gemv = .{ .bm = 1, .n = n_lm, .k = k_lm, .y_dtype = .bfloat16 } });
+        }
+        // F32 GEMV (`bm9..bm12`) is retired (`#201`); `linear_dispatch` chunks F32 rows at `<= 8`.
+        var bm: u32 = 1;
+        while (bm <= 8) : (bm += 1) {
+            if (turbonax_nax_int8.dispatch.isServedLmHeadPair(bm, n_lm, k_lm, .float32)) {
+                try pushTask(alloc, &tasks, .{ .gemv = .{ .bm = bm, .n = n_lm, .k = k_lm, .y_dtype = .float32 } });
+            }
+        }
+    }
+
+    // Tier-1 Rank 2: Hint8MoeDecode S1 & S2 (2 pipelines per unique shape, covering all M=1..16).
+    for (st.hint8_moe_shapes.items) |m| {
+        try pushTask(alloc, &tasks, .{ .hint8_moe_s1 = .{ .e = m.e, .n = m.n, .k = m.k, .topk = m.topk } });
+        try pushTask(alloc, &tasks, .{ .hint8_moe_s2 = .{ .e = m.e, .h = m.h, .i = m.i, .topk = m.topk } });
+    }
+
+    // Tier-2 Rank 5: Q4G64MoeDecode S1 & S2 (2 pipelines per unique shape).
+    for (st.q4_moe_shapes.items) |m| {
+        try pushTask(alloc, &tasks, .{ .q4_moe_s1 = m });
+        try pushTask(alloc, &tasks, .{ .q4_moe_s2 = m });
+    }
+
+    // Tier-1 Rank 3a: RowExactAffineQmvCore single Q8-G64 (all 3 width kernels: r1_rps1, r2_rps2, r4_rps2).
+    for (st.q8_shapes.items) |s| {
+        for ([_]u32{ 1, 2, 4 }) |m_rep| {
+            try pushTask(alloc, &tasks, .{ .q8_single = .{ .m_rep = m_rep, .n = s.n, .k = s.k } });
+        }
+    }
+    // Tier-1 Rank 3b: RowExactAffineQmvCore Group4 Q8-G64 M=1 pipeline ONLY (r2/r4 stay runtime).
+    for (st.g4_shapes.items) |g| {
+        try pushTask(alloc, &tasks, .{ .q8_group4_m1 = g });
+    }
+
+    // Tier-2: Q4G64RowInvariantGemvCore (shared expert / MTP / DFlash2 Q4 projections).
+    for (st.q4_shapes.items) |s| {
+        try pushTask(alloc, &tasks, .{ .q4_row_inv = s });
+    }
+
+    // Tier-2: Q2Top32RerankBlkCore LSE only (both GEMV M<=3 and NAX M>=4 num_tgs; nolse_k16 stays runtime).
+    if (weights.lm_head_q2) |q2| {
+        const nt_gemv = turbonax_nax_int8.q2_lm_head.numTgsForGemv(q2.vocab);
+        const nt_nax = turbonax_nax_int8.q2_lm_head.numTgsForNaxSmallM(q2.vocab);
+        if (forward_dataflow.q2RerankK32Enabled()) {
+            try pushTask(alloc, &tasks, .{ .q2_rerank_lse = .{ .vocab = q2.vocab, .num_tgs = nt_gemv, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = 1 } });
+            if (nt_nax != nt_gemv) {
+                try pushTask(alloc, &tasks, .{ .q2_rerank_lse = .{ .vocab = q2.vocab, .num_tgs = nt_nax, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = 1 } });
+            }
+        }
+        if (dflash2_opt) |dw| {
+            if (dw.selector != null) {
+                const k_sel: u32 = @min(@max(dw.config.selector_top_k, 1), 16);
+                if (k_sel != 1 or !forward_dataflow.q2RerankK32Enabled()) {
+                    try pushTask(alloc, &tasks, .{ .q2_rerank_lse = .{ .vocab = q2.vocab, .num_tgs = nt_gemv, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = k_sel } });
+                    if (nt_nax != nt_gemv) {
+                        try pushTask(alloc, &tasks, .{ .q2_rerank_lse = .{ .vocab = q2.vocab, .num_tgs = nt_nax, .n_tot = q2.vocab, .k_dim = q2.k_dim, .topk = k_sel } });
+                    }
+                }
+            }
+        }
+        if (!turbonax_quant.hint8_rot.Domain.acceptsK(q2.k_dim)) {
+            try pushTask(alloc, &tasks, .{ .hint8_rot_generic = .{ .k = q2.k_dim, .out_dtype = .float16 } });
+        }
+    }
+
+    // Tier-2: Hint8RotGenericCore (non-2048/1024 K) & QuantB256GenericCore.
+    for (st.h8_rot_ks.items) |k| {
+        try pushTask(alloc, &tasks, .{ .hint8_rot_generic = .{ .k = k, .out_dtype = .bfloat16 } });
+    }
+    for (st.quant_b256_ks.items) |k| {
+        try pushTask(alloc, &tasks, .{ .quant_b256_generic = k });
+    }
+
+    // Rank 21 (prefill): HcSiluQuantRfPartCore (`with_inj={false, true}`, `sk_cnt=4`).
+    if (st.has_hc_hint8 and cfg.hc_count == 4 and cfg.hidden_size == 2048 and
+        @as(u32, @bitCast(cfg.rms_norm_eps)) == turbonax_hc.graphs.SUPPORTED_EPS_BITS)
+    {
+        try pushTask(alloc, &tasks, .{ .hc_silu_quant_rf_part = .{ .with_inj = false, .sk_cnt = turbonax_hc.graphs.SUPPORTED_PREFILL_SPLIT_K } });
+        try pushTask(alloc, &tasks, .{ .hc_silu_quant_rf_part = .{ .with_inj = true, .sk_cnt = turbonax_hc.graphs.SUPPORTED_PREFILL_SPLIT_K } });
+    }
+
+    // Tier-2: QsaDecodePartsCore (ratio=4, kb=512 matching `forward_dataflow.zig`, contiguous strides).
+    if (st.has_full_attn and cfg.num_attention_heads == 16 and cfg.num_key_value_heads == 2 and
+        cfg.head_dim == 256 and @max(cfg.qsa.compress_ratio, 1) == 4)
+    {
+        try pushTask(alloc, &tasks, .{ .qsa_decode_parts = .{
+            .ratio = 4,
+            .kb = 512,
+            .bl_s2 = 1,
+            .q_s1 = 256,
+            .q_s3 = 1,
+            .k_s2 = 256,
+            .k_s3 = 1,
+            .v_s2 = 256,
+            .v_s3 = 1,
+        } });
+    }
+
+    // Rank 26b: QsaPrepIdxQCore (`rope_dims=64`, `use_offset=true`, `qk_s1=(idx_heads+1)*idx_dim=640`).
+    if (st.has_full_attn and cfg.num_attention_heads == 16 and cfg.num_key_value_heads == 2 and
+        cfg.head_dim == 256 and cfg.qsa.n_heads == turbonax_qsa.graphs.IDX_HEADS and
+        cfg.qsa.head_dim == turbonax_qsa.graphs.IDX_DIM)
+    {
+        try pushTask(alloc, &tasks, .{ .qsa_prep_idx_q = .{
+            .rope_dims = 64,
+            .use_offset = true,
+            .qk_s1 = (cfg.qsa.n_heads + 1) * cfg.qsa.head_dim,
+            .qk_s2 = 1,
+            .pos_s0 = 1,
+        } });
+    }
+
+    // Rank 26a: QsaSelectPackedCore (all 4 served policies, `ratio=4`).
+    if ((st.has_full_attn or weights.mtp != null) and cfg.num_attention_heads == 16 and
+        cfg.num_key_value_heads == 2 and cfg.head_dim == 256 and
+        @max(cfg.qsa.compress_ratio, 1) == turbonax_qsa.graphs.RATIO_SERVED)
+    {
+        for ([_]turbonax_qsa.SelectPackedPolicy{
+            .f16_t512_k512_d8,
+            .f32_t512_k512_d11,
+            .f16_t128_k512_d8,
+            .f16_t512_k512_d11,
+        }) |policy| {
+            try pushTask(alloc, &tasks, .{ .qsa_select_packed = .{
+                .policy = policy,
+                .ratio = turbonax_qsa.graphs.RATIO_SERVED,
+            } });
+        }
+    }
+
+    // Epic #208 Unified MoE (`prewarmMoeUnifiedPack` derives `max_m` directly from `MoeServingPolicy`:
+    // HINT8 M=1..4, HINT4L M=1..16, oQ4e Form 1 M=1 unified + M=2..16 verbatim nax_bf16.moe_decode).
+    for (st.unified_moe_shapes.items) |um| {
+        try pushTask(alloc, &tasks, .{ .moe_unified_pack = um });
+    }
+
+    // Epic #208 Unified GDN (`GdnNormGateUnifiedCore` + `GdnStepSplit4Core` BF16).
+    const eps_bits: u32 = @bitCast(cfg.rms_norm_eps);
+    const floor_s_bits: u32 = @bitCast(@as(f32, 1e-20));
+    for (st.gdn_bf16_shapes.items) |g| {
+        try pushTask(alloc, &tasks, .{ .gdn_norm_gate_u_bf16 = .{
+            .hv = g.hv,
+            .head_dim = g.dk,
+            .z_off = 0,
+            .z_stride = g.hv * g.dk,
+            .eps_bits = eps_bits,
+        } });
+        if (g.hv == turbonax_gdn.gdn_unified.SUPPORTED_HV and g.dk == turbonax_gdn.gdn_unified.SUPPORTED_DK) {
+            try pushTask(alloc, &tasks, .{ .gdn_norm_gate_u_bf16 = .{
+                .hv = g.hv,
+                .head_dim = g.dk,
+                .z_off = turbonax_gdn.gdn_unified.SUPPORTED_Z_OFF,
+                .z_stride = turbonax_gdn.gdn_unified.SUPPORTED_Z_STRIDE,
+                .eps_bits = eps_bits,
+            } });
+        }
+    }
+    if (st.has_gdn_norm_gate_rot or st.has_gdn_d1d_joined) {
+        try pushTask(alloc, &tasks, .{ .gdn_norm_gate_u_rot = .{
+            .hv = turbonax_gdn.gdn_unified.SUPPORTED_HV,
+            .z_off = 0,
+            .z_stride = turbonax_gdn.gdn_unified.SUPPORTED_ROW_DIM,
+            .eps_bits = eps_bits,
+        } });
+        try pushTask(alloc, &tasks, .{ .gdn_norm_gate_u_rot = .{
+            .hv = turbonax_gdn.gdn_unified.SUPPORTED_HV,
+            .z_off = turbonax_gdn.gdn_unified.SUPPORTED_Z_OFF,
+            .z_stride = turbonax_gdn.gdn_unified.SUPPORTED_Z_STRIDE,
+            .eps_bits = eps_bits,
+        } });
+        for ([_]u32{ 1, 4 }) |rps| {
+            try pushTask(alloc, &tasks, .{ .gdn_norm_gate_u_quant = .{
+                .hv = turbonax_gdn.gdn_unified.SUPPORTED_HV,
+                .z_off = turbonax_gdn.gdn_unified.SUPPORTED_Z_OFF,
+                .z_stride = turbonax_gdn.gdn_unified.SUPPORTED_Z_STRIDE,
+                .eps_bits = eps_bits,
+                .floor_s_bits = floor_s_bits,
+                .rows_per_sg = rps,
+            } });
+        }
+    }
+    if (st.has_gdn_d1d_joined and !cfg.gdn_state_f32) {
+        for (turbonax_gdn.gdn_unified.DEC_BF16_TLS) |tl| {
+            try pushTask(alloc, &tasks, .{ .gdn_step_split4_dec = .{
+                .state_dtype = .bfloat16,
+                .tl = tl,
+                .qs_stride = turbonax_gdn.gdn_unified.SUPPORTED_QKV_STRIDE,
+                .ab_stride = turbonax_gdn.gdn_unified.SUPPORTED_HV,
+                .a_off = 0,
+                .b_off = 0,
+            } });
+        }
+        for (turbonax_gdn.gdn_unified.VER_LIN_BF16_TLS) |tl| {
+            try pushTask(alloc, &tasks, .{ .gdn_step_split4_ver_lin = tl });
+        }
+        for (turbonax_gdn.gdn_unified.VER_TREE_BF16_TLS) |tl| {
+            try pushTask(alloc, &tasks, .{ .gdn_step_split4_ver_tree = tl });
+        }
+    }
+
+    // Epic #208 Unified QSA (`DecodeMergeGate`, `AttnGateEpilogue`, `DenseSdpaUnified`, `PoolKPrepWithTail`, `AttnPrepJoinedDirectKv`).
+    if (st.has_full_attn) {
+        const qsa_hd: u32 = @max(cfg.qsa.head_dim, 128);
+        const qsa_ratio: u32 = @max(cfg.qsa.compress_ratio, 1);
+        const qsa_rope_dim: u32 = @min(qsa_hd, cfg.rotaryDims());
+        if (qsa_hd == 128 and qsa_ratio >= 1 and qsa_ratio <= 64 and
+            (qsa_rope_dim == 0 or qsa_rope_dim == 64 or qsa_rope_dim == 128))
+        {
+            try pushTask(alloc, &tasks, .{ .qsa_pool_k_with_tail = .{ .ratio = qsa_ratio, .rope_dims = qsa_rope_dim } });
+        }
+        if (cfg.num_attention_heads == turbonax_qsa.qsa_unified.HQ and
+            cfg.num_key_value_heads == turbonax_qsa.qsa_unified.HKV and
+            cfg.head_dim == turbonax_qsa.qsa_unified.HEAD_DIM)
+        {
+            if (st.has_full_attn_oq4e) {
+                for ([_]u32{ turbonax_qsa.graphs.DECODE_NS_64, turbonax_qsa.graphs.DECODE_NS_65 }) |ns| {
+                    try pushTask(alloc, &tasks, .{ .qsa_decode_merge_gate = .{
+                        .epi = .bf16,
+                        .q_stride = turbonax_qsa.qsa_unified.OUT_DIM,
+                        .gate_mode = .pre_sigmoid_bf16,
+                        .ns = ns,
+                    } });
+                }
+                for (forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(false)) |ge| {
+                    try pushTask(alloc, &tasks, .{ .qsa_attn_gate_epi = .{
+                        .epi = ge.epi,
+                        .q_stride = turbonax_qsa.qsa_unified.OUT_DIM,
+                        .gate_mode = ge.gate_mode,
+                        .rpt = ge.rpt,
+                    } });
+                }
+                try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_chains = .{ .plan = .plan1, .has_tree = false, .has_sep = false } });
+                try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_chains = .{ .plan = .plan2, .has_tree = false, .has_sep = false } });
+                try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_combine = .{
+                    .plan = .plan1,
+                    .epi = .bf16,
+                    .q_stride = turbonax_qsa.qsa_unified.OUT_DIM,
+                    .gate_mode = .pre_sigmoid_bf16,
+                } });
+                try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_combine = .{
+                    .plan = .plan2,
+                    .epi = .bf16,
+                    .q_stride = turbonax_qsa.qsa_unified.OUT_DIM,
+                    .gate_mode = .pre_sigmoid_bf16,
+                } });
+            }
+            if (st.has_full_attn_hint_joined or st.has_full_attn_hint_standalone) {
+                if (st.has_full_attn_hint_joined) {
+                    try pushTask(alloc, &tasks, .{ .qsa_prep_direct_kv = {} });
+                }
+                const q_strides = [_]struct { active: bool, stride: u32 }{
+                    .{ .active = st.has_full_attn_hint_joined, .stride = turbonax_qsa.qsa_unified.JOINED_Q_STRIDE },
+                    .{ .active = st.has_full_attn_hint_standalone, .stride = turbonax_qsa.qsa_unified.STANDALONE_Q_STRIDE },
+                };
+                for (q_strides) |qs_e| {
+                    if (!qs_e.active) continue;
+                    for ([_]u32{ turbonax_qsa.graphs.DECODE_NS_64, turbonax_qsa.graphs.DECODE_NS_65 }) |ns| {
+                        try pushTask(alloc, &tasks, .{ .qsa_decode_merge_gate = .{
+                            .epi = .fwht256_rot,
+                            .q_stride = qs_e.stride,
+                            .gate_mode = .raw_exact_exp,
+                            .ns = ns,
+                        } });
+                    }
+                    for (forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true)) |ge| {
+                        try pushTask(alloc, &tasks, .{ .qsa_attn_gate_epi = .{
+                            .epi = ge.epi,
+                            .q_stride = qs_e.stride,
+                            .gate_mode = ge.gate_mode,
+                            .rpt = ge.rpt,
+                        } });
+                    }
+                    try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_combine = .{
+                        .plan = .plan1,
+                        .epi = .fwht256_rot,
+                        .q_stride = qs_e.stride,
+                        .gate_mode = .raw_exact_exp,
+                    } });
+                }
+                try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_chains = .{ .plan = .plan1, .has_tree = false, .has_sep = false } });
+                try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_chains = .{ .plan = .plan1, .has_tree = false, .has_sep = true } });
+                try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_chains = .{ .plan = .plan1, .has_tree = true, .has_sep = true } });
+            }
+        }
+    }
+
+    // Epic #208 Unified HC (`HcL1UnifiedCore` + `HcL2UnifiedCore`, M=1..8 covers M=1..16 chunked).
+    if (cfg.hc_count == turbonax_hc.hc_unified.SUPPORTED_HC and
+        cfg.hidden_size == turbonax_hc.hc_unified.SUPPORTED_HIDDEN)
+    {
+        if (st.has_hc_l2_u2v and eps_bits == turbonax_hc.graphs.SUPPORTED_EPS_BITS) {
+            var m_hc: u32 = 1;
+            while (m_hc <= turbonax_hc.hc_unified.MAX_KERNEL_M_ROWS) : (m_hc += 1) {
+                for ([_]bool{ false, true }) |with_inj| {
+                    for ([_]bool{ false, true }) |with_write| {
+                        try pushTask(alloc, &tasks, .{ .hc_l1_unified = .{ .quant = .hint8, .with_write = with_write, .with_inj = with_inj, .m = m_hc } });
+                    }
+                    try pushTask(alloc, &tasks, .{ .hc_l2_unified = .{ .quant = .hint8, .with_inj = with_inj, .m = m_hc } });
+                }
+            }
+        }
+        if (st.has_hc_unified_q8g64) {
+            var m_hc: u32 = 1;
+            while (m_hc <= turbonax_hc.hc_unified.MAX_KERNEL_M_ROWS) : (m_hc += 1) {
+                for ([_]bool{ false, true }) |with_inj| {
+                    for ([_]bool{ false, true }) |with_write| {
+                        try pushTask(alloc, &tasks, .{ .hc_l1_unified = .{ .quant = .q8g64, .with_write = with_write, .with_inj = with_inj, .m = m_hc } });
+                    }
+                    try pushTask(alloc, &tasks, .{ .hc_l2_unified = .{ .quant = .q8g64, .with_inj = with_inj, .m = m_hc } });
+                }
+            }
+        }
+    }
+
+    const runTask = struct {
+        fn exec(d: qs.Device, pc: *qs.PipelineCache, t: FcTask) ExecutorError!void {
+            switch (t) {
+                .gemv => |g| _ = try turbonax_nax_int8.prewarmGemvFc(d, pc, g.bm, g.n, g.k, g.y_dtype),
+                .hint8_moe_s1 => |s1| _ = try qwen4_model.dispatch.prewarmHint8MoeDecodeS1Fc(d, pc, s1.e, s1.n, s1.k, s1.topk),
+                .hint8_moe_s2 => |s2| _ = try qwen4_model.dispatch.prewarmHint8MoeDecodeS2Fc(d, pc, s2.e, s2.h, s2.i, s2.topk),
+                .q4_moe_s1 => |m| _ = try qwen4_model.dispatch.prewarmQ4G64MoeDecodeS1Fc(d, pc, m.e, m.i, m.h, m.topk),
+                .q4_moe_s2 => |m| _ = try qwen4_model.dispatch.prewarmQ4G64MoeDecodeS2Fc(d, pc, m.e, m.h, m.i, m.topk),
+                .q8_single => |q| _ = try turbonax_nax_bf16.prewarmQ8G64Fc(d, pc, q.m_rep, q.n, q.k),
+                .q8_group4_m1 => |g4| _ = try turbonax_nax_bf16.prewarmGroup4Q8G64M1Fc(d, pc, g4.k, g4.n0, g4.n1, g4.n2, g4.n3),
+                .q4_row_inv => |q4| _ = try turbonax_nax_bf16.q4_row_inv.prewarmQ4RowInvFc(d, pc, .bf16, q4.n, q4.k),
+                .q2_rerank_lse => |rk| _ = try turbonax_nax_int8.q2_lm_head.prewarmQ2RerankBlkLseFc(d, pc, .float16, rk),
+                .hint8_rot_generic => |hr| _ = try turbonax_quant.prewarmHint8RotGenericFc(d, pc, hr.k, hr.out_dtype),
+                .quant_b256_generic => |k| _ = try turbonax_quant.prewarmQuantB256GenericFc(d, pc, k),
+                .hc_silu_quant_rf_part => |hs| _ = try turbonax_hc.prewarmHcSiluQuantRfPartFc(d, pc, hs.with_inj, hs.sk_cnt),
+                .qsa_decode_parts => |qp| _ = try turbonax_qsa.prewarmDecodePartsFc(d, pc, qp),
+                .qsa_prep_idx_q => |pi| _ = try turbonax_qsa.prewarmPrepIdxQFc(d, pc, pi.rope_dims, pi.use_offset, pi.qk_s1, pi.qk_s2, pi.pos_s0),
+                .qsa_select_packed => |sp| _ = try turbonax_qsa.prewarmSelectPackedFc(d, pc, sp.policy, sp.ratio),
+                .moe_unified_pack => |um| _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(d, pc, um.pack, um.spec),
+                .gdn_norm_gate_u_bf16 => |gk| _ = try turbonax_gdn.prewarmNormGateUnifiedBf16Fc(d, pc, gk),
+                .gdn_norm_gate_u_rot => |gk| _ = try turbonax_gdn.prewarmNormGateUnifiedRotFc(d, pc, gk),
+                .gdn_norm_gate_u_quant => |gk| _ = try turbonax_gdn.prewarmNormGateUnifiedQuantFc(d, pc, gk),
+                .gdn_step_split4_dec => |dk| _ = try turbonax_gdn.prewarmStepSplit4DecFc(d, pc, dk),
+                .gdn_step_split4_ver_lin => |tl| _ = try pc.getOrCompileBundle(d, try turbonax_gdn.gdn_unified.stepVerLinBundle(tl)),
+                .gdn_step_split4_ver_tree => |tl| _ = try pc.getOrCompileBundle(d, try turbonax_gdn.gdn_unified.stepVerTreeBundle(tl)),
+                .qsa_decode_merge_gate => |mg| _ = try turbonax_qsa.prewarmDecodeMergeGate(d, pc, mg.epi, mg.q_stride, mg.gate_mode, mg.ns),
+                .qsa_attn_gate_epi => |ge| _ = try turbonax_qsa.prewarmAttnGateEpilogue(d, pc, ge.epi, ge.q_stride, ge.gate_mode, ge.rpt),
+                .qsa_dense_sdpa_chains => |dc| _ = try turbonax_qsa.prewarmDenseSdpaUnifiedChains(d, pc, dc.plan, dc.has_tree, dc.has_sep),
+                .qsa_dense_sdpa_combine => |dm| _ = try turbonax_qsa.prewarmDenseSdpaUnifiedCombine(d, pc, dm.plan, dm.epi, dm.q_stride, dm.gate_mode),
+                .qsa_pool_k_with_tail => |pk| _ = try turbonax_qsa.prewarmPoolKPrepWithTail(d, pc, pk.ratio, pk.rope_dims),
+                .qsa_prep_direct_kv => _ = try pc.getOrCompileBundle(d, turbonax_qsa.qsa_unified.PREP_DIRECT_KV_KRAW_IDXQ_BUNDLE),
+                .hc_l1_unified => |h1| _ = try turbonax_hc.prewarmHcL1UnifiedFc(d, pc, h1.quant, h1.with_write, h1.with_inj, h1.m),
+                .hc_l2_unified => |h2| _ = try turbonax_hc.prewarmHcL2UnifiedFc(d, pc, h2.quant, h2.with_inj, h2.m),
+            }
+        }
+    }.exec;
+
+    const work_slice = tasks.items;
+    const n_workers: usize = @min(work_slice.len, 8);
+    if (n_workers <= 1) {
+        for (work_slice) |t| try runTask(dev, pcache, t);
+    } else {
+        const WorkerState = struct {
+            dev: qs.Device,
+            pcache: *qs.PipelineCache,
+            tasks: []const FcTask,
+            next_idx: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+            first_err: ?ExecutorError = null,
+            err_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+
+            fn run(self: *@This()) void {
+                while (true) {
+                    const idx = self.next_idx.fetchAdd(1, .monotonic);
+                    if (idx >= self.tasks.len) break;
+                    runTask(self.dev, self.pcache, self.tasks[idx]) catch |err| {
+                        _ = std.c.pthread_mutex_lock(&self.err_mu);
+                        if (self.first_err == null) self.first_err = err;
+                        _ = std.c.pthread_mutex_unlock(&self.err_mu);
+                        break;
+                    };
+                }
+            }
+        };
+        var wst: WorkerState = .{ .dev = dev, .pcache = pcache, .tasks = work_slice };
+        var threads: [8]?std.Thread = @splat(null);
+        var spawned: usize = 0;
+        for (0..n_workers) |wi| {
+            threads[wi] = std.Thread.spawn(.{}, WorkerState.run, .{&wst}) catch null;
+            if (threads[wi] != null) spawned += 1;
+        }
+        if (spawned == 0) {
+            wst.run();
+        } else {
+            for (threads[0..n_workers]) |mt| {
+                if (mt) |t| t.join();
+            }
+        }
+        if (wst.first_err) |err| return err;
+    }
+
+    return pcache.count() -| before;
 }
 
 /// Registers every manifest entry compatible with `api_ver` (`entry.lang_ver <= api_ver`)
@@ -285,7 +1116,7 @@ pub fn buildSlotStatesWithSink(
         const gdn_dt: qs.DType = if (spec.gdn_state_f32) .float32 else .bfloat16;
         for (gdn_arr, conv_arr, 0..) |*st, *cs, li| {
             // Match plugin `MLX_SERVE_GDN_STATE_F32=0` (BF16 SSM state by default; F32 opt-in) so
-            // prefill `wy_state_out_v6_dv8_bf16` and decode `decode_1disp_strided_tl{1,8}_bf16`
+            // prefill `wy_state_out_v6_dv8_bf16` and decode `gdn_step_split4_dec_bf16_tl{1,8}`
             // are 0-ULP bit-equal with zero mid-step state copy when ping-pong is active.
             const raw_st = try sink.allocTensor(&.{ 1, @intCast(spec.gdn_hv), @intCast(spec.gdn_dk), @intCast(spec.gdn_dk) }, gdn_dt);
             if (!sink.isPlan()) {
@@ -695,12 +1526,12 @@ fn fillTensorZeroU32(
         if (rows == 0 or rows > std.math.maxInt(i32)) return error.InvalidShape;
         var view = try qs.Tensor.initContiguous(t.mtlBuf(), t.byteOffset(), t.hostPtr(), &.{ @intCast(rows), 1024 }, .uint32);
         view.owner = t.owner;
-        try qs.ops.fillU32(dev, pcache, enc, view, 0);
+        try qs_ops.ops.fillU32(dev, pcache, enc, view, 0);
         return;
     }
     var view = try qs.Tensor.initContiguous(t.mtlBuf(), t.byteOffset(), t.hostPtr(), &.{@intCast(count)}, .uint32);
     view.owner = t.owner;
-    try qs.ops.fillU32(dev, pcache, enc, view, 0);
+    try qs_ops.ops.fillU32(dev, pcache, enc, view, 0);
 }
 
 fn linearOutDim(lin: model_weights.LinearTensor) u32 {
@@ -847,6 +1678,7 @@ pub const MetalExecutor = struct {
     ple_disk: ?*ple_storage.PleDiskTable = null,
     ple_prefetch_buf: []u16 = &.{},
     ple_prefetch_hits: u64 = 0,
+    pending_chunk_ple_prefetch: ?PendingChunkPlePrefetch = null,
     ple_emb_dim: u32 = 0,
     ple_table_bytes: u64 = 0,
     state_arena: qs.Arena,
@@ -871,8 +1703,6 @@ pub const MetalExecutor = struct {
     /// The DFlash2 rows of the copy still wait in `prefill_taps`, so that the first token does not wait for
     /// them. `finishTurnRings` appends and copies them.
     turn_rings_due: ?TurnRingsDue = null,
-    /// Set for the prefill step that ends at the copy: DFlash2 does not append its rows.
-    turn_cut_defers: bool = false,
     state_spec: ?SlotStateSpec = null,
     last_receipt: ?gpu_step.StepReceipt = null,
     last_runtime_compile_count: u64 = 0,
@@ -890,6 +1720,21 @@ pub const MetalExecutor = struct {
     /// Pre-allocates weight arena, persistent per-slot state arena, and reusable scratch arena once.
     /// Single-owner open plan computed once from headers and config BEFORE any weight bytes are
     /// read or GPU arenas allocated (`work/quicksilver-bees/recipes/designs/qwen4-plan-load.md`).
+    pub const PendingChunkPlePrefetch = struct {
+        slot: u32,
+        expected_kv_pos: u32,
+        pregathered: forward_dataflow.PreGatheredPle,
+    };
+
+    /// Caller-supplied lookahead metadata for chunked `.prefill` execution.
+    /// Carries the plain (unsplit) next chunk so `MetalExecutor` remains the single owner of
+    /// `planPrefillSplit` (1A/1B split + skipping 1-token final-chunk async prefetch).
+    pub const ChunkPleLookahead = struct {
+        next_tokens: []const u32 = &.{},
+        rem_after_chunk: usize = 0,
+        next_emit_logits: bool = false,
+    };
+
     pub const OpenPlan = struct {
         allocator: Allocator,
         idx: ckpt.CheckpointIndex,
@@ -1989,6 +2834,16 @@ pub const MetalExecutor = struct {
             }
         }
         const t_after_dflash2 = gpu_step.monotonicNowNs();
+        const fc_warmed_psos = try warmModelFixedFcPipelines(
+            ctx.dev,
+            &ctx.pipelines,
+            resolved_cfg,
+            &weights,
+            if (dflash2_opt) |*dw| dw else null,
+        );
+        weights.fc_pipelines_prewarmed = (ctx.dev.vt.kind == .metal);
+        if (dflash2_opt) |*dw| dw.fc_pipelines_prewarmed = (ctx.dev.vt.kind == .metal);
+        const t_after_fc_warm = gpu_step.monotonicNowNs();
 
         var state_sink: StateArenaSink = .{ .load = &state_arena };
         const slot_states = try buildSlotStatesWithSink(allocator, &state_sink, state_spec);
@@ -2098,11 +2953,13 @@ pub const MetalExecutor = struct {
             "off";
         const gib_div: f64 = 1024.0 * 1024.0 * 1024.0;
         std.debug.print(
-            "qwen4[init_timing]: metallib_ms={d:.2} warm_pso_ms={d:.2} warmed={d} weights_ms={d:.2} unpack_ms={d:.2} state_scratch_ms={d:.2} prefault_ms={d:.2} total_ms={d:.2} scratch_mb={d:.1} rt_jit={d} ple_ms={d:.2} alloc_ms={d:.2} mtp_q4_ms={d:.2} lm_q2_ms={d:.2} dflash2_ms={d:.2} slots_ms={d:.2} pre_first_cb_rset={d} pre_first_cb_wired_gib={d:.2} rset_slots={d} wired_arenas={d}/{d} wired_gib={d:.2} wired_limit_gib={d:.2} wired_status={s}\n",
+            "qwen4[init_timing]: metallib_ms={d:.2} warm_pso_ms={d:.2} warmed={d} fc_warm_ms={d:.2} fc_warmed={d} weights_ms={d:.2} unpack_ms={d:.2} state_scratch_ms={d:.2} prefault_ms={d:.2} total_ms={d:.2} scratch_mb={d:.1} rt_jit={d} ple_ms={d:.2} alloc_ms={d:.2} mtp_q4_ms={d:.2} lm_q2_ms={d:.2} dflash2_ms={d:.2} slots_ms={d:.2} pre_first_cb_rset={d} pre_first_cb_wired_gib={d:.2} rset_slots={d} wired_arenas={d}/{d} wired_gib={d:.2} wired_limit_gib={d:.2} wired_status={s}\n",
             .{
                 gpu_step.elapsedMs(t_init_0, t_after_metallib),
                 gpu_step.elapsedMs(t_after_metallib, t_after_warm),
                 warmed_psos,
+                gpu_step.elapsedMs(t_after_dflash2, t_after_fc_warm),
+                fc_warmed_psos,
                 gpu_step.elapsedMs(t_after_warm, t_after_weights),
                 gpu_step.elapsedMs(t_prep_0, t_prep_1),
                 gpu_step.elapsedMs(t_after_weights, t_before_prefault),
@@ -2115,7 +2972,7 @@ pub const MetalExecutor = struct {
                 gpu_step.elapsedMs(t_prep_1, t_after_mtp_q4),
                 gpu_step.elapsedMs(t_after_mtp_q4, t_after_lm_q2),
                 gpu_step.elapsedMs(t_after_lm_q2, t_after_dflash2),
-                gpu_step.elapsedMs(t_after_dflash2, t_before_prefault),
+                gpu_step.elapsedMs(t_after_fc_warm, t_before_prefault),
                 pre_first_cb_rset_slots,
                 @as(f64, @floatFromInt(pre_first_cb_wired_bytes)) / gib_div,
                 residency_audit.rset_slots,
@@ -2274,10 +3131,13 @@ pub const MetalExecutor = struct {
 
     /// Copies the state of `slot` for the next turn, under the handle of `TurnSnapshot`. It does not wait for
     /// the GPU: the next step runs after the copy. An error of the GPU shows up as a miss in `restoreTurn`.
-    pub fn captureTurn(self: *MetalExecutor, slot: u32, handle: u64) ExecutorError!void {
+    /// `tail`: the prompt tokens after the copy. If their DFlash2 rows fit behind the waiting ones, the rings
+    /// are copied after the first token, else now.
+    pub fn captureTurn(self: *MetalExecutor, slot: u32, handle: u64, tail: u32) ExecutorError!void {
         if (slot >= self.slot_states.len) return error.InvalidSlot;
         self.settleTurnCopy();
         self.turn_rings_due = null;
+        if (tail > TURN_TAIL_MAX) try self.flushPendingDFlash2AppendSync(slot);
         if (self.turn == null) {
             const spec = self.state_spec orelse return error.InvalidSlot;
             self.turn = try TurnStateArena.init(self.allocator, &self.ctx, spec, self.turn_arena_bytes);
@@ -2403,6 +3263,7 @@ pub const MetalExecutor = struct {
     }
 
     pub fn deinit(self: *MetalExecutor) void {
+        self.discardPendingChunkPlePrefetch();
         _ = self.trimTurnState();
         if (self.ple_disk) |pd| {
             pd.destroy();
@@ -2439,6 +3300,9 @@ pub const MetalExecutor = struct {
     }
 
     fn resetSlotStateImpl(self: *MetalExecutor, slot: u32, force: bool) void {
+        if (self.pending_chunk_ple_prefetch) |pf| {
+            if (pf.slot == slot) self.discardPendingChunkPlePrefetch();
+        }
         if (slot >= self.slot_states.len) return;
         const sl = &self.slot_states[slot];
         sl.dflash2_tap_enabled = true;
@@ -2536,13 +3400,14 @@ pub const MetalExecutor = struct {
     /// `.decode_batch`, `m=1`, `emit_logits=true`), matching upstream `qwen4_hint8`
     /// (`plugins/qwen4_hint8/src/qs_engine_v1.zig:1058-1176`) and `mlx-serve`
     /// (`generate/init.zig:573`, `plugin/driver.zig:1356-1361,1600-1619`).
+    /// 2 to `joined_max` tokens stay one step (`joinedTailMax`).
     pub const PrefillSplit = struct {
         prefix_len: usize,
         tail_decode_one: bool,
     };
 
-    pub fn planPrefillSplit(regime: forward_plan.ExecRegime, emit_logits: bool, token_len: usize) PrefillSplit {
-        if (regime == .prefill and emit_logits and token_len > 0) {
+    pub fn planPrefillSplit(regime: forward_plan.ExecRegime, emit_logits: bool, token_len: usize, joined_max: usize) PrefillSplit {
+        if (regime == .prefill and emit_logits and (token_len == 1 or token_len > joined_max)) {
             return .{
                 .prefix_len = token_len - 1,
                 .tail_decode_one = true,
@@ -2552,6 +3417,33 @@ pub const MetalExecutor = struct {
             .prefix_len = token_len,
             .tail_decode_one = false,
         };
+    }
+
+    /// With prompt reuse, the prompt already ended one step before its last few tokens. They run in one step,
+    /// not two, so that a first turn has as many steps as without reuse.
+    fn joinedTailMax(self: *const MetalExecutor, kv_pos: u32) usize {
+        if (self.turn_arena_bytes == 0 or kv_pos == 0) return 0;
+        return @min(TURN_TAIL_MAX, self.prefill_chunk);
+    }
+
+    /// Single owner for translating a caller-supplied plain next-chunk lookahead into the exact
+    /// token slice that the next prefill call will consume at `pos == 0`:
+    /// - Interior next chunk (`next_emit_logits == false`): `next_tokens[0..@min(len, exec_chunk)]`.
+    /// - Multi-token final next chunk (`next_emit_logits == true, len > 1`): Phase 1A's first
+    ///   sub-chunk `next_tokens[0..@min(len - 1, exec_chunk)]`.
+    /// - 1-token final next chunk (`next_emit_logits == true, len == 1`): `prefix_len == 0` -> `&.{}`
+    ///   (skips async prefetch since Phase 1B runs `m = 1` with `prefix_len == 0` and would never
+    ///   consume a cross-chunk prefix prefetch).
+    pub fn planLookaheadPrefetchSlice(
+        lookahead: ?ChunkPleLookahead,
+        exec_chunk: usize,
+        joined_max: usize,
+    ) []const u32 {
+        const la = lookahead orelse return &.{};
+        if (la.next_tokens.len == 0) return &.{};
+        const next_split = planPrefillSplit(.prefill, la.next_emit_logits, la.next_tokens.len, joined_max);
+        const take = @min(next_split.prefix_len, @max(exec_chunk, 1));
+        return la.next_tokens[0..take];
     }
 
     fn willLogStepTiming(self: *const MetalExecutor, m: usize) bool {
@@ -2922,6 +3814,91 @@ pub const MetalExecutor = struct {
         };
     }
 
+    /// Drains and discards any in-flight `.cached` PLE lookahead gather started by a prior
+    /// `runForwardStepWithLookahead` call so `ple_prefetch_buf` and caller prompt slices are
+    /// always quiescent before returning, cancelling, resetting, or destroying `MetalExecutor`.
+    pub fn discardPendingChunkPlePrefetch(self: *MetalExecutor) void {
+        if (self.ple_disk) |pd| pd.waitGatherAsync() catch {};
+        self.pending_chunk_ple_prefetch = null;
+    }
+
+    fn takeMatchingChunkPlePrefetch(
+        self: *MetalExecutor,
+        slot: u32,
+        kv_pos: u32,
+        tokens: []const u32,
+        cur_prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32,
+        ple_ctx_len: usize,
+    ) ExecutorError!?forward_dataflow.PreGatheredPle {
+        const pf = self.pending_chunk_ple_prefetch orelse return null;
+        self.pending_chunk_ple_prefetch = null;
+        const pd = self.ple_disk orelse return null;
+        try pd.waitGatherAsync();
+        if (pf.slot != slot or pf.expected_kv_pos != kv_pos) return null;
+        if (pf.pregathered.tokens.len != tokens.len or !std.mem.eql(u32, pf.pregathered.tokens, tokens)) return null;
+        if (ple_ctx_len > 0 and !std.mem.eql(u32, pf.pregathered.prev_ctx[0..ple_ctx_len], cur_prev_ctx[0..ple_ctx_len])) return null;
+        return pf.pregathered;
+    }
+
+    /// While the rows before the copy of the turn wait, the next ones go behind them, into the extra rows of
+    /// `prefill_taps`, and never replace them. Without room the step first appends the waiting rows.
+    fn ringsDueDFlash2Policy(self: *const MetalExecutor, slot: u32, chunk_len: usize) DFlash2TapPolicy {
+        const ds = &self.dflash2_slots[slot];
+        const pending = ds.pending_append_rows;
+        const room = ds.tapRows() -| pending;
+        const contiguous = ds.pending_append_first_pos + pending == self.slot_states[slot].kv_pos;
+        if (pending == 0 or !contiguous or chunk_len > room) return .{};
+        return .{ .defer_append = true, .max_rows_override = room, .tap_row_offset = pending };
+    }
+
+    fn deferredChunkDFlash2Policy(
+        self: *const MetalExecutor,
+        slot: u32,
+        chunk_len: usize,
+        rem_after_chunk: usize,
+    ) DFlash2TapPolicy {
+        const df2_win = self.dflash2SlidingWindow();
+        if (df2_win == 0) return .{};
+        if (self.turn_rings_due) |due| if (due.slot == slot) return self.ringsDueDFlash2Policy(slot, chunk_len);
+        if (rem_after_chunk >= df2_win) return .{ .allow_tap = false };
+        if (slot >= self.dflash2_slots.len) return .{};
+        const ds = &self.dflash2_slots[slot];
+        const kv0 = self.slot_states[slot].kv_pos;
+        const win_u: u32 = df2_win;
+        const rem_u: u32 = @intCast(rem_after_chunk);
+        const keep_budget: u32 = win_u -| rem_u;
+        if (keep_budget == 0) return .{ .allow_tap = false };
+        const contiguous_pending = ds.pending_append_rows > 0 and
+            ds.pending_append_first_pos + ds.pending_append_rows == kv0 and
+            ds.pending_append_rows < keep_budget and
+            @as(usize, ds.pending_append_rows) + chunk_len <= @as(usize, keep_budget);
+        if (contiguous_pending) {
+            return .{
+                .allow_tap = true,
+                .defer_append = true,
+                .max_rows_override = keep_budget - ds.pending_append_rows,
+                .tap_row_offset = ds.pending_append_rows,
+            };
+        }
+        // When prior deferred rows exist and the new chunk alone does not cover `keep_budget`,
+        // overwriting `prefill_taps[0..]` with `defer_append = true` would drop live rows still
+        // inside the sliding window. Flush pending rows into the KV ring first (`defer_append = false`).
+        if (ds.pending_append_rows > 0 and chunk_len < keep_budget) {
+            return .{
+                .allow_tap = true,
+                .defer_append = false,
+                .max_rows_override = keep_budget,
+                .tap_row_offset = 0,
+            };
+        }
+        return .{
+            .allow_tap = true,
+            .defer_append = true,
+            .max_rows_override = keep_budget,
+            .tap_row_offset = 0,
+        };
+    }
+
     pub fn runForwardStep(
         self: *MetalExecutor,
         slot: u32,
@@ -2931,6 +3908,29 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!gpu_step.StepReceipt {
+        return self.runForwardStepWithLookahead(slot, tokens, regime, emit_logits, null, ple_ngram, telemetry);
+    }
+
+    /// Single-owner forward-step executor for `.prefill`, `.decode_batch`, and `.tree_verify`.
+    /// For `.prefill`, optional `lookahead` carries the caller's plain (unsplit) next chunk plus
+    /// `rem_after_chunk` so `.cached` PLE async disk prefetch overlaps chunk `i + 1` with chunk `i`
+    /// and DFlash2 context taps defer across chunks within `sliding_window` (zero sync drains).
+    ///
+    /// When `lookahead != null`, caller MUST call `discardPendingChunkPlePrefetch()` before freeing
+    /// the backing prompt buffer (e.g. via `defer` around the prefill loop).
+    pub fn runForwardStepWithLookahead(
+        self: *MetalExecutor,
+        slot: u32,
+        tokens: []const u32,
+        regime: forward_plan.ExecRegime,
+        emit_logits: bool,
+        lookahead: ?ChunkPleLookahead,
+        ple_ngram: ?*const ple_hash.NgramHash,
+        telemetry: *telemetry_mod.CallTelemetry,
+    ) ExecutorError!gpu_step.StepReceipt {
+        if (regime != .prefill or lookahead == null) {
+            self.discardPendingChunkPlePrefetch();
+        }
         if (slot >= self.slot_states.len) return error.InvalidSlot;
         if (tokens.len == 0) return error.InvalidTokenSpan;
         if (regime != .prefill and tokens.len > MAX_STEP_TOKENS) return error.BatchTooLarge;
@@ -2939,124 +3939,125 @@ pub const MetalExecutor = struct {
         }
         if (regime == .tree_verify) try self.checkVerifyAt(self.slot_states[slot].kv_pos, @intCast(tokens.len));
         self.slot_states[slot].dirty = true;
-        errdefer if (self.ple_disk) |pd| {
-            pd.waitGatherAsync() catch {};
-        };
+        errdefer self.discardPendingChunkPlePrefetch();
 
-        const df2_win = self.dflash2SlidingWindow();
-        // The rows of this step go after those that wait for the copy of the turn.
-        const ds_pending: u32 = if (slot < self.dflash2_slots.len) self.dflash2_slots[slot].pending_append_rows else 0;
-        const ds_room: u32 = if (slot < self.dflash2_slots.len) self.dflash2_slots[slot].tapRows() -| ds_pending else 0;
-        const at_cut: DFlash2TapPolicy = if (self.turn_cut_defers and df2_win > 0)
-            .{ .defer_append = true, .max_rows_override = df2_win }
-        else
-            .{};
-
-        // With prompt reuse, the prompt already ended one step before these few tokens. One step for them, and
-        // not two, so that a first turn has as many steps as without reuse.
-        const one_tail = regime == .prefill and emit_logits and self.turn_arena_bytes > 0 and
-            self.slot_states[slot].kv_pos > 0 and tokens.len > 1 and tokens.len <= @min(TURN_TAIL_MAX, self.prefill_chunk);
-        if (one_tail) {
-            const n: u32 = @intCast(tokens.len);
-            const policy: DFlash2TapPolicy = if (df2_win > 0 and ds_room >= n)
-                .{ .defer_append = true, .max_rows_override = @min(n, df2_win), .tap_row_offset = ds_pending }
-            else
-                .{};
+        if (regime != .prefill) {
             const kv0 = self.slot_states[slot].kv_pos;
             const rt0 = self.last_runtime_compile_count;
-            const rcpt = try self.executeForwardAndUpdateDFlash2(slot, tokens, .prefill, true, ple_ngram, telemetry, policy);
+            const rcpt = try self.executeForwardAndUpdateDFlash2(
+                slot,
+                tokens,
+                regime,
+                emit_logits,
+                ple_ngram,
+                telemetry,
+                .{},
+            );
             self.last_receipt = rcpt;
-            self.logStepTiming("prefill_tail", tokens.len, kv0, true, rcpt, rt0);
+            self.logStepTiming(@tagName(regime), tokens.len, kv0, emit_logits, rcpt, rt0);
             return rcpt;
         }
 
-        const split = planPrefillSplit(regime, emit_logits, tokens.len);
-        if (split.tail_decode_one) {
-            // Phase 1A: prefill prefix tokens[0 .. tokens.len - 1] in chunks of self.prefill_chunk.
-            // In `.cached` PLE mode, overlap chunk `i + 1` (and Phase 1B's tail token) disk reads
-            // with chunk `i`'s GPU execution using the pageable `ple_prefetch_buf` staging buffer.
-            const prefix = tokens[0..split.prefix_len];
-            var cur_prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32 = @splat(if (ple_ngram) |nh| nh.eos else 0);
-            const ple_ctx_len: usize = if (ple_ngram) |nh| @intCast(nh.ngram_size -| 1) else 0;
-            if (ple_ngram != null and self.slot_states[slot].ple_prev_valid) {
-                for (0..ple_ctx_len) |k| cur_prev_ctx[k] = self.slot_states[slot].ple_prev_toks[k];
+        const exec_chunk: usize = @max(@as(usize, self.prefill_chunk), 1);
+        const kv_start = self.slot_states[slot].kv_pos;
+        const split = planPrefillSplit(.prefill, emit_logits, tokens.len, self.joinedTailMax(kv_start));
+        const rem_after_call: usize = if (lookahead) |la| la.rem_after_chunk else 0;
+        const next_chunk_prefetch: []const u32 = if (!emit_logits)
+            planLookaheadPrefetchSlice(lookahead, exec_chunk, self.joinedTailMax(kv_start + @as(u32, @intCast(tokens.len))))
+        else
+            &.{};
+
+        var cur_prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32 = @splat(if (ple_ngram) |nh| nh.eos else 0);
+        const ple_ctx_len: usize = if (ple_ngram) |nh| @intCast(nh.ngram_size -| 1) else 0;
+        if (ple_ngram != null and self.slot_states[slot].ple_prev_valid) {
+            for (0..ple_ctx_len) |k| cur_prev_ctx[k] = self.slot_states[slot].ple_prev_toks[k];
+        }
+
+        const prefix = tokens[0..split.prefix_len];
+        const phase_label: []const u8 = if (split.tail_decode_one) "prefill_1a" else if (emit_logits) "prefill_tail" else "prefill";
+        var pending_pf: ?forward_dataflow.PreGatheredPle = null;
+        var last_rcpt: gpu_step.StepReceipt = undefined;
+        var pos: usize = 0;
+        while (pos < prefix.len) {
+            const end = @min(pos + exec_chunk, prefix.len);
+            const cur_chunk = prefix[pos..end];
+            const is_last_sub = (end == prefix.len);
+            const chunk_emit = emit_logits and !split.tail_decode_one and is_last_sub;
+            const tail_extra: usize = if (split.tail_decode_one) 1 else 0;
+            const rem_sub: usize = (prefix.len - end) + tail_extra + rem_after_call;
+            const tap_policy = self.deferredChunkDFlash2Policy(slot, cur_chunk.len, rem_sub);
+
+            var pregathered: ?forward_dataflow.PreGatheredPle = null;
+            if (pos == 0 and self.pending_chunk_ple_prefetch != null) {
+                pregathered = try self.takeMatchingChunkPlePrefetch(slot, self.slot_states[slot].kv_pos, cur_chunk, cur_prev_ctx, ple_ctx_len);
+            } else if (pending_pf) |pf| {
+                try self.ple_disk.?.waitGatherAsync();
+                pregathered = pf;
+                pending_pf = null;
             }
-            var pending_pf: ?forward_dataflow.PreGatheredPle = null;
-            var pos: usize = 0;
-            while (pos < prefix.len) {
-                const end = @min(pos + self.prefill_chunk, prefix.len);
-                const cur_chunk = prefix[pos..end];
-                const rem_after_chunk: usize = (prefix.len - end) + 1;
-                const is_last_prefix_chunk = (end == prefix.len);
-                const tap_policy: DFlash2TapPolicy = if (df2_win > 0 and rem_after_chunk >= df2_win)
-                    .{ .allow_tap = false }
-                else if (is_last_prefix_chunk and df2_win > 1)
-                    .{
-                        .allow_tap = true,
-                        .defer_append = true,
-                        .max_rows_override = df2_win - 1,
-                        .tap_row_offset = 0,
-                    }
-                else
-                    .{};
 
-                var pregathered: ?forward_dataflow.PreGatheredPle = null;
-                if (pending_pf) |pf| {
-                    try self.ple_disk.?.waitGatherAsync();
-                    pregathered = pf;
-                    pending_pf = null;
-                }
-
-                var next_prev_ctx = cur_prev_ctx;
-                if (ple_ctx_len > 0) ple_hash.advancePrevCtx(cur_prev_ctx[0..ple_ctx_len], cur_chunk, next_prev_ctx[0..ple_ctx_len]);
-                const next_slice: []const u32 = if (end < prefix.len)
-                    prefix[end..@min(end + self.prefill_chunk, prefix.len)]
-                else
-                    tokens[tokens.len - 1 .. tokens.len];
-                const next_pf = self.buildNextChunkPlePrefetch(ple_ngram, next_prev_ctx, next_slice);
-                if (next_pf) |np| {
-                    pending_pf = .{
-                        .bf16 = np.out_bf16,
-                        .prev_ctx = np.prev_ctx,
-                        .tokens = np.next_tokens,
+            var next_prev_ctx = cur_prev_ctx;
+            if (ple_ctx_len > 0) ple_hash.advancePrevCtx(cur_prev_ctx[0..ple_ctx_len], cur_chunk, next_prev_ctx[0..ple_ctx_len]);
+            const next_slice: []const u32 = if (!is_last_sub)
+                prefix[end..@min(end + exec_chunk, prefix.len)]
+            else if (split.tail_decode_one)
+                tokens[tokens.len - 1 .. tokens.len]
+            else
+                next_chunk_prefetch;
+            const next_pf = if (next_slice.len > 0)
+                self.buildNextChunkPlePrefetch(ple_ngram, next_prev_ctx, next_slice)
+            else
+                null;
+            const kv0 = self.slot_states[slot].kv_pos;
+            const kv_after: u32 = kv0 + @as(u32, @intCast(cur_chunk.len));
+            if (next_pf) |np| {
+                const pre: forward_dataflow.PreGatheredPle = .{
+                    .bf16 = np.out_bf16,
+                    .prev_ctx = np.prev_ctx,
+                    .tokens = np.next_tokens,
+                };
+                if (!is_last_sub or split.tail_decode_one) {
+                    pending_pf = pre;
+                } else {
+                    self.pending_chunk_ple_prefetch = .{
+                        .slot = slot,
+                        .expected_kv_pos = kv_after,
+                        .pregathered = pre,
                     };
                 }
-
-                const kv0 = self.slot_states[slot].kv_pos;
-                const rt0 = self.last_runtime_compile_count;
-                const chunk_rcpt = try self.executeForwardAndUpdateDFlash2WithPrefetch(
-                    slot,
-                    cur_chunk,
-                    .prefill,
-                    false,
-                    pregathered,
-                    next_pf,
-                    ple_ngram,
-                    telemetry,
-                    tap_policy,
-                );
-                if (pregathered != null) self.ple_prefetch_hits += 1;
-                self.logStepTiming("prefill_1a", end - pos, kv0, false, chunk_rcpt, rt0);
-                cur_prev_ctx = next_prev_ctx;
-                pos = end;
             }
+
+            const rt0 = self.last_runtime_compile_count;
+            last_rcpt = try self.executeForwardAndUpdateDFlash2WithPrefetch(
+                slot,
+                cur_chunk,
+                .prefill,
+                chunk_emit,
+                pregathered,
+                next_pf,
+                ple_ngram,
+                telemetry,
+                tap_policy,
+            );
+            if (pregathered != null) self.ple_prefetch_hits += 1;
+            self.logStepTiming(phase_label, cur_chunk.len, kv0, chunk_emit, last_rcpt, rt0);
+            cur_prev_ctx = next_prev_ctx;
+            pos = end;
+        }
+
+        if (split.tail_decode_one) {
             // Phase 1B: forward final prompt token alone (`m = 1`, `.decode_batch`, `emit_logits = true`).
+            // If `prefix.len == 0` (1-token final chunk), drain any stale cross-chunk prefetch.
+            if (prefix.len == 0) {
+                self.discardPendingChunkPlePrefetch();
+            }
             var tail_pregathered: ?forward_dataflow.PreGatheredPle = null;
             if (pending_pf) |pf| {
                 try self.ple_disk.?.waitGatherAsync();
                 tail_pregathered = pf;
                 pending_pf = null;
             }
-            const ds_tail: u32 = if (slot < self.dflash2_slots.len) self.dflash2_slots[slot].pending_append_rows else 0;
-            const tail_policy: DFlash2TapPolicy = if (df2_win > 0 and ds_tail < self.dflash2_slots[slot].tapRows())
-                .{
-                    .allow_tap = true,
-                    .defer_append = true,
-                    .max_rows_override = 1,
-                    .tap_row_offset = ds_tail,
-                }
-            else
-                .{};
+            const tail_policy = self.deferredChunkDFlash2Policy(slot, 1, rem_after_call);
             const kv1 = self.slot_states[slot].kv_pos;
             const rt1 = self.last_runtime_compile_count;
             const rcpt = try self.executeForwardAndUpdateDFlash2WithPrefetch(
@@ -3076,84 +4077,8 @@ pub const MetalExecutor = struct {
             return rcpt;
         }
 
-        if (regime == .prefill and tokens.len > self.prefill_chunk) {
-            var cur_prev_ctx: [ple_hash.MAX_NGRAM_SIZE]u32 = @splat(if (ple_ngram) |nh| nh.eos else 0);
-            const ple_ctx_len: usize = if (ple_ngram) |nh| @intCast(nh.ngram_size -| 1) else 0;
-            if (ple_ngram != null and self.slot_states[slot].ple_prev_valid) {
-                for (0..ple_ctx_len) |k| cur_prev_ctx[k] = self.slot_states[slot].ple_prev_toks[k];
-            }
-            var pending_pf: ?forward_dataflow.PreGatheredPle = null;
-            var pos: usize = 0;
-            var last_rcpt: gpu_step.StepReceipt = undefined;
-            while (pos < tokens.len) {
-                const end = @min(pos + self.prefill_chunk, tokens.len);
-                const cur_chunk = tokens[pos..end];
-                const chunk_emit = emit_logits and (end == tokens.len);
-                const rem_after_chunk: usize = tokens.len - end;
-                const tap_policy: DFlash2TapPolicy = if (df2_win > 0 and rem_after_chunk >= df2_win)
-                    .{ .allow_tap = false }
-                else if (end == tokens.len)
-                    at_cut
-                else
-                    .{};
-
-                var pregathered: ?forward_dataflow.PreGatheredPle = null;
-                if (pending_pf) |pf| {
-                    try self.ple_disk.?.waitGatherAsync();
-                    pregathered = pf;
-                    pending_pf = null;
-                }
-
-                var next_prev_ctx = cur_prev_ctx;
-                if (ple_ctx_len > 0) ple_hash.advancePrevCtx(cur_prev_ctx[0..ple_ctx_len], cur_chunk, next_prev_ctx[0..ple_ctx_len]);
-                const next_pf = if (end < tokens.len)
-                    self.buildNextChunkPlePrefetch(ple_ngram, next_prev_ctx, tokens[end..@min(end + self.prefill_chunk, tokens.len)])
-                else
-                    null;
-                if (next_pf) |np| {
-                    pending_pf = .{
-                        .bf16 = np.out_bf16,
-                        .prev_ctx = np.prev_ctx,
-                        .tokens = np.next_tokens,
-                    };
-                }
-
-                const kv0 = self.slot_states[slot].kv_pos;
-                const rt0 = self.last_runtime_compile_count;
-                last_rcpt = try self.executeForwardAndUpdateDFlash2WithPrefetch(
-                    slot,
-                    cur_chunk,
-                    .prefill,
-                    chunk_emit,
-                    pregathered,
-                    next_pf,
-                    ple_ngram,
-                    telemetry,
-                    tap_policy,
-                );
-                if (pregathered != null) self.ple_prefetch_hits += 1;
-                self.logStepTiming("prefill", end - pos, kv0, chunk_emit, last_rcpt, rt0);
-                cur_prev_ctx = next_prev_ctx;
-                pos = end;
-            }
-            self.last_receipt = last_rcpt;
-            return last_rcpt;
-        }
-
-        const kv0 = self.slot_states[slot].kv_pos;
-        const rt0 = self.last_runtime_compile_count;
-        const rcpt = try self.executeForwardAndUpdateDFlash2(
-            slot,
-            tokens,
-            regime,
-            emit_logits,
-            ple_ngram,
-            telemetry,
-            at_cut,
-        );
-        self.last_receipt = rcpt;
-        self.logStepTiming(@tagName(regime), tokens.len, kv0, emit_logits, rcpt, rt0);
-        return rcpt;
+        self.last_receipt = last_rcpt;
+        return last_rcpt;
     }
 
     /// Diagnostic all-rows prefill step for KLD prompt-logits dumping: runs one prefill chunk
@@ -3167,6 +4092,7 @@ pub const MetalExecutor = struct {
         telemetry: *telemetry_mod.CallTelemetry,
         row_sink: forward_dataflow.PromptLogitsSink,
     ) ExecutorError!gpu_step.StepReceipt {
+        self.discardPendingChunkPlePrefetch();
         if (slot >= self.slot_states.len) return error.InvalidSlot;
         if (tokens.len == 0) return error.InvalidTokenSpan;
         if (tokens.len > self.prefill_chunk) return error.BatchTooLarge;
@@ -3208,6 +4134,7 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!gpu_step.StepReceipt {
+        self.discardPendingChunkPlePrefetch();
         if (slot >= self.slot_states.len) return error.InvalidSlot;
         if (k_req == 0 or k_req > qwen4_model.dispatch.MAX_GPU_TOPK) return error.InvalidShape;
         if (out_vals.len < k_req or out_ids.len < k_req) return error.InvalidShape;
@@ -4093,7 +5020,7 @@ pub const MetalExecutor = struct {
     pub fn validateVerifyTree(
         self: *const MetalExecutor,
         slot: u32,
-        m_verify: u32,
+        tree: *const spec_tree.SpecTree,
         argmax_len: ?usize,
         logits_len: ?usize,
         topk_k: ?u32,
@@ -4102,7 +5029,10 @@ pub const MetalExecutor = struct {
         if (!self.verify_ready) return error.VerifyUnsupported;
         if (slot >= self.slot_states.len) return error.InvalidSlot;
         const sl = &self.slot_states[slot];
+        const m_verify: u32 = tree.len;
         if (m_verify < 2 or m_verify > spec_decode.MAX_VERIFY_TOKENS) return error.InvalidShape;
+        const shape: step_kernels.Shape = if (tree.isLinearChain()) .line else .tree;
+        if (step_kernels.choose(forward_dataflow.kernelPack(self.active_route, &self.weights), shape, m_verify) == null) return error.VerifyUnsupported;
         try self.checkVerifyAt(sl.kv_pos, m_verify);
         if (argmax_len) |l| if (l < m_verify) return error.InvalidShape;
         if (logits_len) |l| if (l < m_verify) return error.InvalidShape;
@@ -4124,10 +5054,11 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!gpu_step.StepReceipt {
+        self.discardPendingChunkPlePrefetch();
         const m_verify = tree.len;
         try self.validateVerifyTree(
             slot,
-            m_verify,
+            tree,
             if (out_verify_argmax) |oa| oa.len else null,
             if (out_verify_logits) |ol| ol.len else null,
             if (out_verify_topk) |tk| tk.k_req else null,
@@ -4441,12 +5372,12 @@ pub const MetalExecutor = struct {
         ple_ngram: ?*const ple_hash.NgramHash,
         telemetry: *telemetry_mod.CallTelemetry,
     ) ExecutorError!spec_tree.SpecTree {
-        if (slot >= self.slot_states.len) return error.InvalidSlot;
+        try self.validateDraftSpeculativeTree(slot);
         const sl = &self.slot_states[slot];
         const vc = if (sl.verify_capture) |*v| v else return error.NoActiveVerifyCapture;
         if (!vc.gdn_replay_valid) return error.NoActiveVerifyCapture;
 
-        if (!self.usesDFlash2SelectorTree() or slot >= self.dflash2_slots.len or vc.dflash2_num_taps == 0) {
+        if (vc.dflash2_num_taps == 0) {
             try self.commitSpeculativeTree(slot, accepted, verified_tokens, accepted_path_opt, ple_ngram, telemetry);
             return self.draftSpeculativeTree(slot, next_root_token, next_max_draft, stop_tokens, telemetry);
         }
@@ -4973,7 +5904,7 @@ pub const MetalExecutor = struct {
                 kraw_list[fi] = kraw_contig;
                 wave1_wrote_kraw = true;
             } else {
-                try qs.ops.kvAppendPairBf16(dev, pcache, enc, ck, cv, sl.kv_k_caches[fi], sl.kv_v_caches[fi], base_pos);
+                try qs_ops.ops.kvAppendPairBf16(dev, pcache, enc, ck, cv, sl.kv_k_caches[fi], sl.kv_v_caches[fi], base_pos);
                 var kraw_v = try qs.Tensor.initContiguous(vc.attn_cand_kraw[fi].mtlBuf(), vc.attn_cand_kraw[fi].byteOffset(), vc.attn_cand_kraw[fi].hostPtr(), &.{ k_i, @intCast(qsa_hd) }, .bfloat16);
                 kraw_v.owner = vc.attn_cand_kraw[fi].owner;
                 kraw_list[fi] = kraw_v;
@@ -5008,7 +5939,7 @@ pub const MetalExecutor = struct {
                     const src_off_b: usize = @as(usize, k_commit) * row_b;
                     var src_sl = try qs.Tensor.initContiguous(pcat.mtlBuf(), pcat.byteOffset() + src_off_b, if (pcat.hostPtr()) |p| p + src_off_b else null, &.{ 1, @intCast(state_len), @intCast(c_tot) }, .bfloat16);
                     src_sl.owner = pcat.owner;
-                    try qs.ops.copyStrided(dev, pcache, enc, src_sl, pcs);
+                    try qs_ops.ops.copyStrided(dev, pcache, enc, src_sl, pcs);
                 } else {
                     var pcat_2d = try qs.Tensor.initContiguous(pcat.mtlBuf(), pcat.byteOffset(), pcat.hostPtr(), &.{ @intCast(state_len + vc.active_len), @intCast(c_tot) }, .bfloat16);
                     pcat_2d.owner = pcat.owner;
@@ -5078,6 +6009,49 @@ pub const MetalExecutor = struct {
             enc.memoryBarrierBuffers();
         }
 
+        // Unified single-wave QSA pool prep + in-place tail update across all Full-Attn layers
+        // (eliminates Wave 2a concat + barrier + Wave D tail copy -> 1 concurrent wave of 10 dispatches).
+        const use_unified_qsa_pool_tail: bool = blk_upt: {
+            if (k_commit == 0 or qsa_hd != 128 or ratio == 0 or ratio > 64) break :blk_upt false;
+            if (qsa_rope_dim != 0 and qsa_rope_dim != 64 and qsa_rope_dim != 128) break :blk_upt false;
+            for (0..n_full) |idx_f| {
+                const t_len = qsa_tlen_list[idx_f];
+                if (t_len >= ratio) break :blk_upt false;
+                if (qsa_nnew_list[idx_f] != (t_len + k_commit) / ratio) break :blk_upt false;
+                if (sl.qsa_k_raw_tails[idx_f].shape[0] < @as(i32, @intCast(ratio))) break :blk_upt false;
+            }
+            break :blk_upt true;
+        };
+
+        if (use_unified_qsa_pool_tail) {
+            for (0..n_full) |idx_f| {
+                const t_len = qsa_tlen_list[idx_f];
+                if (forward_dataflow.QsaServingPolicy.usePoolKWithTail(qsa_nnew_list[idx_f])) {
+                    _ = try fc_dispatch.encodeQsaPoolKPrepWithTail(dev, pcache, enc, .{
+                        .raw_tail = sl.qsa_k_raw_tails[idx_f],
+                        .k_raw = kraw_list[idx_f],
+                        .norm_w = full_layers[idx_f].idx_k_norm,
+                        .k_pool = sl.qsa_k_pools[idx_f],
+                        .t_len = t_len,
+                        .k_commit = k_commit,
+                        .ratio = ratio,
+                        .nb_cached = sl.qsa_nb_cached[idx_f],
+                        .rope_dims = qsa_rope_dim,
+                        .pos_base = 0,
+                        .eps = self.cfg.rms_norm_eps,
+                        .rope_theta = self.cfg.rope_theta,
+                    }, self.weights.fc_pipelines_prewarmed);
+                } else {
+                    // Tail-only commit (`t_len + k_commit < ratio`, `n_new == 0`): copy `k_raw` directly
+                    // into `raw_tail[t_len .. t_len + k_commit]` via `copyStrided` (exact `main` launch).
+                    const tail_off_b: usize = @as(usize, t_len) * @as(usize, qsa_hd) * 2;
+                    const dst_raw = try sl.qsa_k_raw_tails[idx_f].advanceBytes(tail_off_b);
+                    var tail_dst = try qs.Tensor.initContiguous(dst_raw.mtlBuf(), dst_raw.byteOffset(), dst_raw.hostPtr(), &.{ @intCast(k_commit), @intCast(qsa_hd) }, .bfloat16);
+                    tail_dst.owner = dst_raw.owner;
+                    try qs_ops.ops.copyStrided(dev, pcache, enc, kraw_list[idx_f], tail_dst);
+                }
+            }
+        } else {
         // Wave 2a (concurrent): QSA tail concat (only when `t_len > 0`).
         for (0..n_full) |idx_f| {
             const t_len = qsa_tlen_list[idx_f];
@@ -5087,7 +6061,7 @@ pub const MetalExecutor = struct {
                 var tail_src = try qs.Tensor.initContiguous(sl.qsa_k_raw_tails[idx_f].mtlBuf(), sl.qsa_k_raw_tails[idx_f].byteOffset(), sl.qsa_k_raw_tails[idx_f].hostPtr(), &.{ @intCast(t_len), @intCast(qsa_hd) }, .bfloat16);
                 tail_src.owner = sl.qsa_k_raw_tails[idx_f].owner;
                 const cat_buf = try sc_cur.allocTensor(&.{ @intCast(cat_len), @intCast(qsa_hd) }, .bfloat16);
-                try qs.ops.concatAxis2(dev, pcache, enc, tail_src, k_raw_v, cat_buf, 1, t_len, k_commit, qsa_hd);
+                try qs_ops.ops.concatAxis2(dev, pcache, enc, tail_src, k_raw_v, cat_buf, 1, t_len, k_commit, qsa_hd);
                 qsa_cat_list[idx_f] = cat_buf;
             } else {
                 qsa_cat_list[idx_f] = k_raw_v;
@@ -5133,22 +6107,22 @@ pub const MetalExecutor = struct {
                     mean_bf16_list[idx_f] = try sc_cur.allocTensor(&.{ nn, @intCast(qsa_hd) }, .bfloat16);
                     norm_bf16_list[idx_f] = try sc_cur.allocTensor(&.{ nn, @intCast(qsa_hd) }, .bfloat16);
                     rot_bf16_list[idx_f] = try sc_cur.allocTensor(&.{ nn, @intCast(qsa_hd) }, .bfloat16);
-                    try qs.ops.cast(dev, pcache, enc, full_k_3d, in_f32_list[idx_f]);
+                    try qs_ops.ops.cast(dev, pcache, enc, full_k_3d, in_f32_list[idx_f]);
                 }
                 enc.memoryBarrierBuffers();
                 for (0..n_full) |idx_f| {
                     if (qsa_nnew_list[idx_f] == 0) continue;
-                    try qs.ops.reduceAxis(dev, pcache, enc, in_f32_list[idx_f], mean_f32_list[idx_f], 1, .mean, .fast_lossless);
+                    try qs_ops.ops.reduceAxis(dev, pcache, enc, in_f32_list[idx_f], mean_f32_list[idx_f], 1, .mean, .fast_lossless);
                 }
                 enc.memoryBarrierBuffers();
                 for (0..n_full) |idx_f| {
                     if (qsa_nnew_list[idx_f] == 0) continue;
-                    try qs.ops.cast(dev, pcache, enc, mean_f32_list[idx_f], mean_bf16_list[idx_f]);
+                    try qs_ops.ops.cast(dev, pcache, enc, mean_f32_list[idx_f], mean_bf16_list[idx_f]);
                 }
                 enc.memoryBarrierBuffers();
                 for (0..n_full) |idx_f| {
                     if (qsa_nnew_list[idx_f] == 0) continue;
-                    try qs.ops.rmsNorm(dev, pcache, enc, mean_bf16_list[idx_f], full_layers[idx_f].idx_k_norm, norm_bf16_list[idx_f], self.cfg.rms_norm_eps, .fast_lossless);
+                    try qs_ops.ops.rmsNorm(dev, pcache, enc, mean_bf16_list[idx_f], full_layers[idx_f].idx_k_norm, norm_bf16_list[idx_f], self.cfg.rms_norm_eps, .fast_lossless);
                 }
                 enc.memoryBarrierBuffers();
                 for (0..n_full) |idx_f| {
@@ -5159,7 +6133,7 @@ pub const MetalExecutor = struct {
                     n4.owner = norm_bf16_list[idx_f].owner;
                     var r4 = try qs.Tensor.initContiguous(rot_bf16_list[idx_f].mtlBuf(), rot_bf16_list[idx_f].byteOffset(), rot_bf16_list[idx_f].hostPtr(), &.{ 1, 1, nn, @intCast(qsa_hd) }, .bfloat16);
                     r4.owner = rot_bf16_list[idx_f].owner;
-                    try qs.ops.rope(dev, pcache, enc, n4, r4, qsa_rope_dim, false, self.cfg.rope_theta, @floatFromInt(ratio), @intCast(sl.qsa_nb_cached[idx_f]), .mlx);
+                    try qs_ops.ops.rope(dev, pcache, enc, n4, r4, qsa_rope_dim, false, self.cfg.rope_theta, @floatFromInt(ratio), @intCast(sl.qsa_nb_cached[idx_f]), .mlx);
                 }
                 enc.memoryBarrierBuffers();
                 for (0..n_full) |idx_f| {
@@ -5170,7 +6144,7 @@ pub const MetalExecutor = struct {
                     const dst_pool = try sl.qsa_k_pools[idx_f].advanceBytes(pool_off_b);
                     var dst_v = try qs.Tensor.initContiguous(dst_pool.mtlBuf(), dst_pool.byteOffset(), dst_pool.hostPtr(), &.{ nn, @intCast(qsa_hd) }, .bfloat16);
                     dst_v.owner = dst_pool.owner;
-                    try qs.ops.copyStrided(dev, pcache, enc, rot_bf16_list[idx_f], dst_v);
+                    try qs_ops.ops.copyStrided(dev, pcache, enc, rot_bf16_list[idx_f], dst_v);
                 }
             }
         }
@@ -5186,8 +6160,9 @@ pub const MetalExecutor = struct {
                 rem_src.owner = rem_src_raw.owner;
                 var rem_dst = try qs.Tensor.initContiguous(sl.qsa_k_raw_tails[idx_f].mtlBuf(), sl.qsa_k_raw_tails[idx_f].byteOffset(), sl.qsa_k_raw_tails[idx_f].hostPtr(), &.{ @intCast(rem), @intCast(qsa_hd) }, .bfloat16);
                 rem_dst.owner = sl.qsa_k_raw_tails[idx_f].owner;
-                try qs.ops.copyStrided(dev, pcache, enc, rem_src, rem_dst);
+                try qs_ops.ops.copyStrided(dev, pcache, enc, rem_src, rem_dst);
             }
+        }
         }
         // 4. Active drafter commit (MTP head OR DFlash2 context KV ring append) in the SAME single CB.
         //    No barrier needed before DFlash2 `encodeAppendContext`: `df2_taps_use` was already synced at
@@ -5604,32 +6579,187 @@ test "metal_executor: compiles cleanly and checks non-existent checkpoint dir fa
 test "metal_executor: planPrefillSplit splits final prompt token to 1-token decode matching upstream qwen4_hint8" {
     const testing = std.testing;
     // p14 single-chunk prefill (17,787 tok at chunk=18432): Phase 1A = 17,786 + Phase 1B = 1 decode token.
-    const s_p14 = MetalExecutor.planPrefillSplit(.prefill, true, 17787);
+    const s_p14 = MetalExecutor.planPrefillSplit(.prefill, true, 17787, 0);
     try testing.expectEqual(@as(usize, 17786), s_p14.prefix_len);
     try testing.expect(s_p14.tail_decode_one);
 
     // Last chunk of chunk=512 (379 tok): Phase 1A = 378 + Phase 1B = 1 decode token.
-    const s_tail = MetalExecutor.planPrefillSplit(.prefill, true, 379);
+    const s_tail = MetalExecutor.planPrefillSplit(.prefill, true, 379, 0);
     try testing.expectEqual(@as(usize, 378), s_tail.prefix_len);
     try testing.expect(s_tail.tail_decode_one);
 
     // Single-token prompt or prompt_len % chunk == 1: Phase 1A empty, Phase 1B = 1 decode token.
-    const s_one = MetalExecutor.planPrefillSplit(.prefill, true, 1);
+    const s_one = MetalExecutor.planPrefillSplit(.prefill, true, 1, 0);
     try testing.expectEqual(@as(usize, 0), s_one.prefix_len);
     try testing.expect(s_one.tail_decode_one);
 
     // Non-final prefill chunk (emit_logits=false): never splits.
-    const s_mid = MetalExecutor.planPrefillSplit(.prefill, false, 512);
+    const s_mid = MetalExecutor.planPrefillSplit(.prefill, false, 512, 0);
     try testing.expectEqual(@as(usize, 512), s_mid.prefix_len);
     try testing.expect(!s_mid.tail_decode_one);
 
+    // With prompt reuse a short tail stays one step, and a single token is still a decode step.
+    const s_joined = MetalExecutor.planPrefillSplit(.prefill, true, 64, 64);
+    try testing.expectEqual(@as(usize, 64), s_joined.prefix_len);
+    try testing.expect(!s_joined.tail_decode_one);
+    try testing.expect(MetalExecutor.planPrefillSplit(.prefill, true, 65, 64).tail_decode_one);
+    try testing.expect(MetalExecutor.planPrefillSplit(.prefill, true, 1, 64).tail_decode_one);
+
     // Decode & tree_verify regimes: never split.
-    const s_dec = MetalExecutor.planPrefillSplit(.decode_batch, true, 4);
+    const s_dec = MetalExecutor.planPrefillSplit(.decode_batch, true, 4, 0);
     try testing.expectEqual(@as(usize, 4), s_dec.prefix_len);
     try testing.expect(!s_dec.tail_decode_one);
-    const s_ver = MetalExecutor.planPrefillSplit(.tree_verify, true, 8);
+    const s_ver = MetalExecutor.planPrefillSplit(.tree_verify, true, 8, 0);
     try testing.expectEqual(@as(usize, 8), s_ver.prefix_len);
     try testing.expect(!s_ver.tail_decode_one);
+}
+
+test "metal_executor: planLookaheadPrefetchSlice owns 1A/1B split and skips 1-token final tail" {
+    const testing = std.testing;
+    const toks = [_]u32{ 10, 20, 30, 40, 50, 60, 70, 80, 90, 100 };
+
+    // Null / empty lookahead -> empty slice.
+    try testing.expectEqual(@as(usize, 0), MetalExecutor.planLookaheadPrefetchSlice(null, 8, 0).len);
+    try testing.expectEqual(@as(usize, 0), MetalExecutor.planLookaheadPrefetchSlice(.{
+        .next_tokens = &.{},
+        .rem_after_chunk = 0,
+        .next_emit_logits = false,
+    }, 8, 0).len);
+
+    // Interior chunk <= exec_chunk -> full next chunk.
+    try testing.expectEqualSlices(u32, toks[0..8], MetalExecutor.planLookaheadPrefetchSlice(.{
+        .next_tokens = toks[0..8],
+        .rem_after_chunk = 16,
+        .next_emit_logits = false,
+    }, 8, 0));
+
+    // Interior chunk > exec_chunk -> capped to first exec_chunk sub-chunk.
+    try testing.expectEqualSlices(u32, toks[0..8], MetalExecutor.planLookaheadPrefetchSlice(.{
+        .next_tokens = &toks,
+        .rem_after_chunk = 20,
+        .next_emit_logits = false,
+    }, 8, 0));
+
+    // Multi-token final chunk <= exec_chunk -> trimmed to Phase 1A (`len - 1`).
+    try testing.expectEqualSlices(u32, toks[0..3], MetalExecutor.planLookaheadPrefetchSlice(.{
+        .next_tokens = toks[0..4],
+        .rem_after_chunk = 4,
+        .next_emit_logits = true,
+    }, 8, 0));
+
+    // The same final chunk with prompt reuse runs in one step -> all of it.
+    try testing.expectEqualSlices(u32, toks[0..4], MetalExecutor.planLookaheadPrefetchSlice(.{
+        .next_tokens = toks[0..4],
+        .rem_after_chunk = 4,
+        .next_emit_logits = true,
+    }, 8, 8));
+
+    // Multi-token final chunk > exec_chunk -> first Phase 1A sub-chunk (`exec_chunk`).
+    try testing.expectEqualSlices(u32, toks[0..8], MetalExecutor.planLookaheadPrefetchSlice(.{
+        .next_tokens = &toks,
+        .rem_after_chunk = 10,
+        .next_emit_logits = true,
+    }, 8, 0));
+
+    // 1-token final chunk (`prefix_len == 0`) -> empty (skips wasted async prefetch).
+    try testing.expectEqual(@as(usize, 0), MetalExecutor.planLookaheadPrefetchSlice(.{
+        .next_tokens = toks[0..1],
+        .rem_after_chunk = 1,
+        .next_emit_logits = true,
+    }, 8, 0).len);
+
+    // 1-token non-final chunk (`next_emit_logits == false`) -> prefetched (runs prefix loop).
+    try testing.expectEqualSlices(u32, toks[0..1], MetalExecutor.planLookaheadPrefetchSlice(.{
+        .next_tokens = toks[0..1],
+        .rem_after_chunk = 2,
+        .next_emit_logits = false,
+    }, 8, 0));
+}
+
+test "metal_executor: deferredChunkDFlash2Policy defers contiguous chunks and flushes instead of dropping on plain overflow" {
+    const testing = std.testing;
+    var logits_storage = [_]f32{0.0};
+    const logits_t = try qs.Tensor.initContiguous(@ptrCast(&logits_storage), 0, @ptrCast(&logits_storage), &.{ 1, 1 }, .float32);
+    var slots = [_]forward_dataflow.SlotDataflowState{.{
+        .gdn_states = &.{},
+        .gdn_conv_states = &.{},
+        .kv_k_caches = &.{},
+        .kv_v_caches = &.{},
+        .qsa_k_pools = &.{},
+        .qsa_k_raw_tails = &.{},
+        .qsa_k_tail_lens = &.{},
+        .qsa_nb_cached = &.{},
+        .kv_pos = 0,
+        .dirty = false,
+        .logits_f32 = logits_t,
+    }};
+    var df2_slots = [_]drafter_dflash2.DFlash2SlotState{.{
+        .ring_cap = 24,
+        .sliding_window = 24,
+    }};
+    var exec: MetalExecutor = undefined;
+    exec.slot_states = &slots;
+    exec.dflash2_slots = &df2_slots;
+    var dummy_df2: drafter_dflash2.DFlash2Weights = undefined;
+    dummy_df2.config = .{ .sliding_window = 24 };
+    exec.dflash2 = dummy_df2;
+    exec.turn_rings_due = null;
+
+    // 1. Chunk completely outside sliding window (`rem >= win`) -> tap disabled.
+    const p_skip = exec.deferredChunkDFlash2Policy(0, 8, 24);
+    try testing.expect(!p_skip.allow_tap);
+
+    // 2. First chunk entering window (`rem = 20`, `keep_budget = 4`) -> deferred at offset 0.
+    slots[0].kv_pos = 8;
+    const p_enter = exec.deferredChunkDFlash2Policy(0, 8, 20);
+    try testing.expect(p_enter.allow_tap);
+    try testing.expect(p_enter.defer_append);
+    try testing.expectEqual(@as(u32, 0), p_enter.tap_row_offset);
+    try testing.expectEqual(@as(?u32, 4), p_enter.max_rows_override);
+
+    // 3. Next contiguous chunk (`pending = [12..16)`, `kv_pos = 16`, `chunk = 8`, `rem = 12`, `keep = 12`).
+    slots[0].kv_pos = 16;
+    df2_slots[0].pending_append_first_pos = 12;
+    df2_slots[0].pending_append_rows = 4;
+    const p_cont = exec.deferredChunkDFlash2Policy(0, 8, 12);
+    try testing.expect(p_cont.allow_tap);
+    try testing.expect(p_cont.defer_append);
+    try testing.expectEqual(@as(u32, 4), p_cont.tap_row_offset);
+    try testing.expectEqual(@as(?u32, 8), p_cont.max_rows_override);
+
+    // 4. Plain chunk-by-chunk overflow (`rem = 0`, `keep = 24`, `pending = 24`, `chunk = 8 < 24`):
+    //    MUST set `defer_append = false` so live pending rows flush into the ring instead of dropping!
+    slots[0].kv_pos = 24;
+    df2_slots[0].pending_append_first_pos = 0;
+    df2_slots[0].pending_append_rows = 24;
+    const p_ovf = exec.deferredChunkDFlash2Policy(0, 8, 0);
+    try testing.expect(p_ovf.allow_tap);
+    try testing.expect(!p_ovf.defer_append);
+    try testing.expectEqual(@as(u32, 0), p_ovf.tap_row_offset);
+    try testing.expectEqual(@as(?u32, 24), p_ovf.max_rows_override);
+
+    // 5. Same for a 1-token final chunk after a full pending buffer (`chunk = 1 < 24`).
+    const p_ovf1 = exec.deferredChunkDFlash2Policy(0, 1, 0);
+    try testing.expect(p_ovf1.allow_tap);
+    try testing.expect(!p_ovf1.defer_append);
+    try testing.expectEqual(@as(u32, 0), p_ovf1.tap_row_offset);
+
+    // 6. The 24 rows wait for the copy of the turn (#80), and the taps hold 4 rows more than the window.
+    var tap_storage: [28]f32 = @splat(0);
+    var taps = [_]qs.Tensor{try qs.Tensor.initContiguous(@ptrCast(&tap_storage), 0, @ptrCast(&tap_storage), &.{ 28, 1 }, .float32)};
+    df2_slots[0].prefill_taps = &taps;
+    exec.turn_rings_due = .{ .slot = 0, .rows = 24 };
+    const p_tail = exec.deferredChunkDFlash2Policy(0, 4, 0);
+    try testing.expect(p_tail.allow_tap and p_tail.defer_append);
+    try testing.expectEqual(@as(u32, 24), p_tail.tap_row_offset);
+    try testing.expectEqual(@as(?u32, 4), p_tail.max_rows_override);
+    // Without room the waiting rows are appended first. Not even a chunk that covers the window replaces them.
+    for ([_]usize{ 5, 24, 100 }) |len| {
+        for ([_]usize{ 0, 24 }) |rem| {
+            const p_full = exec.deferredChunkDFlash2Policy(0, len, rem);
+            try testing.expect(p_full.allow_tap and !p_full.defer_append);
+        }
+    }
 }
 
 // `tests/gpu_executor_arena_test.zig` allocates these arenas on a device.
@@ -5973,6 +7103,8 @@ test "metal_executor: rewindSlotState(new_len=0) performs full reset including G
     var exec: MetalExecutor = undefined;
     exec.cfg = std.mem.zeroes(config.Config);
     exec.cfg.qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 };
+    exec.ple_disk = null;
+    exec.pending_chunk_ple_prefetch = null;
     exec.slot_states = &slots;
     exec.dflash2_slots = &df2_slots;
 

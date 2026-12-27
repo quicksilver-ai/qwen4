@@ -1566,12 +1566,12 @@ pub const Qwen4EngineRuntime = struct {
             emitFinished(req.sink, req.id, .failed, &stats, alloc_v);
             return;
         }
-        var slot_open = true;
         var keep_slot_cache = false;
-        defer if (slot_open) {
+        // Runs after every finish event below, so that the caller does not wait for the reset of the slot.
+        defer {
             const keep: u32 = if (keep_slot_cache and eff_cache.keep) 1 else 0;
             vtable_mod.vtable.free_slot.?(self.model_handle, seq, keep, eff_cache.key);
-        };
+        }
         if (req.prompt_logprobs and cached != 0) {
             emitFinished(req.sink, req.id, .failed, &stats, Verdict.refuse(.failed, "prompt_logprobs requires uncached prefill"));
             return;
@@ -1721,6 +1721,9 @@ pub const Qwen4EngineRuntime = struct {
             dump_complete = true;
             last_logits = buf;
         } else {
+            // Drain any in-flight `.cached` PLE lookahead gather before exiting (cancellation,
+            // error, or completion) so the async worker never reads a freed `req.prompt` slice.
+            defer vtable_mod.drainPendingPlePrefetch(self.model_handle);
             while (pos < req.prompt.len) {
                 if (req.cancelled.load(.acquire)) {
                     emitFinished(req.sink, req.id, .cancelled, &stats, Verdict.ok);
@@ -1730,6 +1733,7 @@ pub const Qwen4EngineRuntime = struct {
                 // computes the same chunks, and gives the same tokens, as this one.
                 const end = vtable_mod.capturePointIn(self.model_handle, slot, pos, @min(pos + chunk_sz, req.prompt.len));
                 const is_last = (end == req.prompt.len);
+                const rem_after_chunk = req.prompt.len - end;
                 if (use_spec and df2_win > 0) {
                     vtable_mod.setSlotDFlash2TapEnabled(
                         self.model_handle,
@@ -1737,11 +1741,21 @@ pub const Qwen4EngineRuntime = struct {
                         vtable_mod.dflash2NeedsChunk(self.model_handle, slot, pos, end, req.prompt.len, df2_win),
                     );
                 }
-                const pf_v = vtable_mod.prefillSlice(
+                // Pass the plain next chunk; `MetalExecutor` owns `planPrefillSplit` (1A/1B split
+                // and skipping 1-token final-chunk async prefetch) via `planLookaheadPrefetchSlice`.
+                const next_end = vtable_mod.capturePointIn(self.model_handle, slot, end, @min(end + chunk_sz, req.prompt.len));
+                const lookahead: vtable_mod.PrefillLookahead = .{
+                    .next_tokens = if (!is_last) req.prompt[end..next_end] else &.{},
+                    .rem_after_chunk = rem_after_chunk,
+                    .next_emit_logits = !is_last and (next_end == req.prompt.len),
+                };
+                const pf_v = vtable_mod.prefillSliceAt(
                     self.model_handle,
                     slot,
                     req.prompt[pos..end],
+                    null,
                     is_last,
+                    lookahead,
                     &last_logits,
                 );
                 if (!pf_v.isOk()) {
@@ -1774,16 +1788,12 @@ pub const Qwen4EngineRuntime = struct {
         if (req.sink.event(req.sink.ctx, req.id, &pf_ev) == .stop) {
             const rsn: Reason = if (req.cancelled.load(.acquire)) .cancelled else .stop;
             keep_slot_cache = (rsn == .stop);
-            slot_open = false;
-            vtable_mod.vtable.free_slot.?(self.model_handle, seq, if (keep_slot_cache and eff_cache.keep) 1 else 0, eff_cache.key);
             emitFinished(req.sink, req.id, rsn, &stats, Verdict.ok);
             return;
         }
 
         if (req.max_tokens == 0) {
             keep_slot_cache = true;
-            slot_open = false;
-            vtable_mod.vtable.free_slot.?(self.model_handle, seq, if (eff_cache.keep) 1 else 0, eff_cache.key);
             emitFinished(req.sink, req.id, .length, &stats, Verdict.ok);
             return;
         }
@@ -2847,8 +2857,6 @@ pub const Qwen4EngineRuntime = struct {
         }
 
         keep_slot_cache = (finish_reason == .stop or finish_reason == .length);
-        slot_open = false;
-        vtable_mod.vtable.free_slot.?(self.model_handle, seq, if (keep_slot_cache and eff_cache.keep) 1 else 0, eff_cache.key);
         emitFinished(req.sink, req.id, finish_reason, &stats, Verdict.ok);
     }
 
@@ -3213,6 +3221,23 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
     try std.testing.expectEqual(os.OptionKind.path, dump_opt.kind);
     try std.testing.expectEqualStrings("\"\"", dump_opt.default_json);
     try std.testing.expectEqual(@as(usize, 0), dump_opt.applies_to.len);
+
+    const pp_opt = schema.find("prefill_precision") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(os.OptionKind.choice, pp_opt.kind);
+    try std.testing.expectEqualStrings("\"auto\"", pp_opt.default_json);
+    try std.testing.expectEqual(@as(usize, 3), pp_opt.choices.len);
+
+    const kv_opt = schema.find("kv_cache") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(os.OptionKind.choice, kv_opt.kind);
+    try std.testing.expectEqualStrings("\"auto\"", kv_opt.default_json);
+    try std.testing.expectEqual(@as(usize, 2), kv_opt.choices.len);
+    try std.testing.expectEqualStrings("auto", kv_opt.choices[0]);
+    try std.testing.expectEqualStrings("bf16", kv_opt.choices[1]);
+
+    const dp_opt = schema.find("decode_precision") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(os.OptionKind.choice, dp_opt.kind);
+    try std.testing.expectEqualStrings("\"auto\"", dp_opt.default_json);
+    try std.testing.expectEqual(@as(usize, 3), dp_opt.choices.len);
 
     // 3. Host-side validateOptionsJson agrees with direct open() refusal on unknown key, wrong type, invalid choice.
     try os.validateOptionsJson(alloc, &schema, "{\"route\":\"oq4e\",\"prefill_chunk\":2048,\"prefill_router\":\"int8\",\"draft_model\":\"../df2\",\"prompt_logits_dump\":\"/tmp/kld.bin\"}", &diag);

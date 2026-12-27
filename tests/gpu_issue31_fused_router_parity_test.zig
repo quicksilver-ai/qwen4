@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Issue #31 GPU parity test: both TurboNAX decode MoE routers (`encodeMoeRouterSoftmax` and
-//! `encodeMoeRouterDecode`) rank BF16-rounded softmax probabilities with highest-index tie-break
-//! (`davidtai/turbonax#135`), matching stock MLX 0.33.0 on 500 of 500 rows (0 mismatches),
-//! including all 29 synthetic rows where BF16 probability rounding turns unequal logits into ties.
+//! Issue #31 GPU parity test: the served TurboNAX decode MoE router (`encodeMoeRouterSoftmax`)
+//! ranks BF16-rounded softmax probabilities with highest-index tie-break (`davidtai/turbonax#135`),
+//! matching stock MLX 0.33.0 on 500 of 500 rows (0 mismatches), including all 29 synthetic rows
+//! where BF16 probability rounding turns unequal logits into ties.
 //!
 //! Uses only compile-time `@embedFile` fixture data (zero raw filesystem opens; `#64` pack_fs rule).
 
@@ -50,17 +50,9 @@ test "qwen4 #31 hint routing: both decode routers match stock MLX 0.33.0 on all 
     }
 
     const M = 16;
-    const x = try arena.allocTensor(&.{ M, K }, .bfloat16);
     const logits = try arena.allocTensor(&.{ M, E }, .bfloat16);
-    const inds = [2]qs.Tensor{
-        try arena.allocTensor(&.{ M, TOPK }, .uint32),
-        try arena.allocTensor(&.{M * TOPK}, .uint32),
-    };
-    const scores = [2]qs.Tensor{
-        try arena.allocTensor(&.{ M, TOPK }, .bfloat16),
-        try arena.allocTensor(&.{M * TOPK}, .bfloat16),
-    };
-    const sg = try arena.allocTensor(&.{M}, .bfloat16);
+    const inds = try arena.allocTensor(&.{ M, TOPK }, .uint32);
+    const scores = try arena.allocTensor(&.{ M, TOPK }, .bfloat16);
 
     const stock = try alloc.alloc([E]bool, rows);
     defer alloc.free(stock);
@@ -85,47 +77,34 @@ test "qwen4 #31 hint routing: both decode routers match stock MLX 0.33.0 on all 
     }
     try std.testing.expectEqual(EXPECTED_BF16_PROB_TIE_ROWS, logit_rank_diff);
 
-    var wrong = [2]usize{ 0, 0 };
+    var wrong: usize = 0;
     var at: usize = 0;
     while (at < rows) : (at += M) {
-        @memset(x.hostSlice(u16).?, 0);
         for (0..M) |m| {
             const r: usize = @min(at + m, rows - 1);
-            x.hostSlice(u16).?[m * K + r] = 0x3F80;
             @memcpy(logits.hostSlice(u16).?[m * E ..][0..E], w_r.hostSlice(u16).?[r * E ..][0..E]);
         }
         var cb = try ctx.beginCommandBuffer(true);
         var enc = try cb.beginCompute();
         _ = try turbonax_nax_int8.moe_route_gate.encodeMoeRouterSoftmax(ctx.dev, &ctx.pipelines, &enc, .{
             .logits = logits,
-            .inds = inds[0],
-            .scores = scores[0],
-        });
-        _ = try turbonax_nax_int8.moe_router.encodeMoeRouterDecode(ctx.dev, &ctx.pipelines, &enc, .{
-            .x_in = x,
-            .w_r = w_r,
-            .w_sg = w_sg,
-            .inds = inds[1],
-            .scores = scores[1],
-            .sg_logit = sg,
-            .topk = TOPK,
+            .inds = inds,
+            .scores = scores,
         });
         enc.end();
         _ = try cb.commitAndWait();
 
         const here: usize = @min(M, rows - at);
-        for (inds, &wrong) |got, *bad| {
-            for (0..here) |m| {
-                var picked: [E]bool = @splat(false);
-                for (got.hostSlice(u32).?[m * TOPK ..][0..TOPK]) |e| picked[e] = true;
-                if (!std.mem.eql(bool, &picked, &stock[at + m])) bad.* += 1;
-            }
+        for (0..here) |m| {
+            var picked: [E]bool = @splat(false);
+            for (inds.hostSlice(u32).?[m * TOPK ..][0..TOPK]) |e| picked[e] = true;
+            if (!std.mem.eql(bool, &picked, &stock[at + m])) wrong += 1;
         }
     }
 
     std.debug.print(
-        "[issue31-routing] rows with other experts than stock: softmax router {d}, fused router {d}, of {d} (includes {d} BF16-prob-tie rows)\n",
-        .{ wrong[0], wrong[1], rows, logit_rank_diff },
+        "[issue31-routing] rows with other experts than stock: softmax router {d}, of {d} (includes {d} BF16-prob-tie rows)\n",
+        .{ wrong, rows, logit_rank_diff },
     );
-    try std.testing.expectEqual([2]usize{ 0, 0 }, wrong);
+    try std.testing.expectEqual(@as(usize, 0), wrong);
 }

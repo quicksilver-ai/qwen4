@@ -299,8 +299,10 @@ test "qwen4 #21 GPU parity: prefill_router default=bf16 matches stock routing on
         const embed = try Helpers.allocBf(&w_arena, VOCAB_U32, H_U32, 0x2180, 0.35);
         const gdn_q_sc = try w_arena.allocTensor(&.{1}, .bfloat16);
         const gdn_k_sc = try w_arena.allocTensor(&.{1}, .bfloat16);
-        Helpers.fillBf16Const(gdn_q_sc, 1.0);
-        Helpers.fillBf16Const(gdn_k_sc, 1.0);
+        // Match the real model loader (`model_weights.zig`: `1/dk` and `1/sqrt(dk)` for `dk = 128`)
+        // so the M >= 64 GDN WY recurrence does not overflow `|k|^2` to NaN in the state tensor.
+        Helpers.fillBf16Const(gdn_q_sc, 1.0 / 128.0);
+        Helpers.fillBf16Const(gdn_k_sc, 1.0 / @sqrt(128.0));
         var weights: qwen4.model_weights.LoadedQwen4Weights = .{
             .allocator = alloc,
             .prefix = "model.language_model",

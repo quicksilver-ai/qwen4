@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const qwen4 = @import("qwen4");
 const qwen4_model = @import("qwen4_model");
 const turbonax_dflash2 = @import("turbonax_dflash2");
@@ -86,7 +87,7 @@ test "qwen4 #70 GPU: fused Dflash2DynConvRmsNorm matches unfused stage-1 DynConv
             ref_res,
         );
         enc.memoryBarrierBuffers();
-        try qs.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, ref_res, norm_w, ref_norm, eps, .mlx);
+        try qs_ops.ops.rmsNorm(ctx.dev, &ctx.pipelines, &enc, ref_res, norm_w, ref_norm, eps, .mlx);
 
         // Fused single-dispatch KGDAG: Dflash2DynConvRmsNormCore
         _ = try qwen4_model.dispatch.encodeDflash2DynConvRmsNorm(ctx.dev, &ctx.pipelines, &enc, .{
@@ -287,16 +288,36 @@ const SynthBuilder = struct {
     }
 };
 
+const SynthExecutorOpts = struct {
+    prefill_chunk: u32 = RESET_CHUNK,
+    df2_win: u32 = RESET_DF2_WIN,
+    ple_dir_path: ?[]const u8 = null,
+    ple_emb_dim: u32 = 1024,
+    ple_conv_kernel: u32 = 4,
+};
+
 fn buildSynthExecutor(alloc: std.mem.Allocator, seed: u64) !qwen4.metal_executor.MetalExecutor {
+    return buildSynthExecutorOpts(alloc, seed, .{});
+}
+
+fn buildSynthExecutorOpts(
+    alloc: std.mem.Allocator,
+    seed: u64,
+    opts: SynthExecutorOpts,
+) !qwen4.metal_executor.MetalExecutor {
     var ctx = try qs.Context.init(alloc);
     errdefer ctx.deinit();
     if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
     try qwen4.metal_executor.registerServedMetallib(ctx.dev);
 
-    var w_arena = try ctx.createArena(800 * 1024 * 1024);
+    var w_arena = try ctx.createArena(860 * 1024 * 1024);
     errdefer w_arena.deinit();
     var prng = std.Random.DefaultPrng.init(seed);
     const m: SynthBuilder = .{ .a = &w_arena, .r = prng.random() };
+
+    const has_ple = opts.ple_dir_path != null;
+    const ple_emb_dim: u32 = if (has_ple) opts.ple_emb_dim else 0;
+    const ple_conv_k: u32 = if (has_ple) opts.ple_conv_kernel else 0;
 
     const cfg: qwen4.config.Config = .{
         .vocab_size = RESET_VOCAB,
@@ -308,9 +329,20 @@ fn buildSynthExecutor(alloc: std.mem.Allocator, seed: u64) !qwen4.metal_executor
         .max_position_embeddings = RESET_CTX_WIN,
         .full_attention_interval = 4,
         .rms_norm_eps = 1e-6,
+        .ngram_eos = 0,
         .hc_count = 4,
         .hc_lowrank = 256,
-        .has_ple = false,
+        .ple = .{
+            .ngram_size = 3,
+            .heads_per_ngram = 4,
+            .ngram_vocab_size_base = 256,
+            .divisible_by = 64,
+            .split_parts = 1,
+            .seed = 1337,
+        },
+        .has_ple = has_ple,
+        .ple_layer_idx = if (has_ple) 1 else null,
+        .ple_conv_kernel = if (has_ple) opts.ple_conv_kernel else 4,
         .num_experts = 256,
         .num_experts_per_tok = 8,
         .moe_intermediate_size = 512,
@@ -331,10 +363,40 @@ fn buildSynthExecutor(alloc: std.mem.Allocator, seed: u64) !qwen4.metal_executor
     const q_scale = try m.bf16(&.{1}, 1.0 / 128.0, 0);
     const k_scale = try m.bf16(&.{1}, 1.0 / @sqrt(128.0), 0);
 
+    const ple_layer: ?mw.PleLayerTensors = if (has_ple) blk_ple: {
+        const k_dim: i32 = @intCast(ple_emb_dim);
+        break :blk_ple .{
+            .key_proj = try m.h8(8192, k_dim, 0.002),
+            .value_proj = try m.h8(2048, k_dim, 0.002),
+            .norm_key = try m.bf16(&.{8192}, 1.0, 0.1),
+            .norm_query = try m.bf16(&.{8192}, 1.0, 0.1),
+            .norm_conv = try m.bf16(&.{8192}, 1.0, 0.1),
+            .conv_w = try m.bf16(&.{ 8192, @intCast(ple_conv_k) }, 0, 0.15),
+        };
+    } else null;
+
+    var ple_disk_opt: ?*qwen4.ple_storage.PleDiskTable = null;
+    errdefer if (ple_disk_opt) |pd| pd.destroy();
+    var ple_prefetch_buf: []u16 = &.{};
+    errdefer if (ple_prefetch_buf.len > 0) alloc.free(ple_prefetch_buf);
+    var ple_table_bytes: u64 = 0;
+    var ple_format: qwen4.metal_weights.WrappedPleFormat = .bf16;
+    var ple_row_bytes: u64 = 0;
+    if (opts.ple_dir_path) |pdir| {
+        var idx = try qwen4.checkpoint_loader.indexCheckpointDir(alloc, pdir);
+        defer idx.deinit();
+        const pd = try qwen4.ple_storage.PleDiskTable.createWithCacheBytes(alloc, &idx, "model.layers.1", null, 2 * 1024 * 1024);
+        ple_disk_opt = pd;
+        ple_table_bytes = pd.total_rows * pd.row_bytes;
+        ple_format = pd.format;
+        ple_row_bytes = pd.row_bytes;
+        ple_prefetch_buf = try alloc.alloc(u16, @as(usize, opts.prefill_chunk) * @as(usize, ple_emb_dim));
+    }
+
     const layers = try alloc.alloc(mw.LayerTensors, 4);
     errdefer alloc.free(layers);
     layers[0] = .{ .hc_attn = hc_attn, .hc_mlp = hc_mlp, .attn = .{ .linear = gdn_blk }, .moe = moe_blk };
-    layers[1] = .{ .hc_attn = hc_attn, .hc_mlp = hc_mlp, .attn = .{ .linear = gdn_blk }, .moe = moe_blk };
+    layers[1] = .{ .hc_attn = hc_attn, .hc_mlp = hc_mlp, .attn = .{ .linear = gdn_blk }, .moe = moe_blk, .ple = ple_layer };
     layers[2] = .{ .hc_attn = hc_attn, .hc_mlp = hc_mlp, .attn = .{ .linear = gdn_blk }, .moe = moe_blk };
     layers[3] = .{ .hc_attn = hc_attn, .hc_mlp = hc_mlp, .attn = .{ .full = full_blk }, .moe = moe_blk };
 
@@ -346,6 +408,11 @@ fn buildSynthExecutor(alloc: std.mem.Allocator, seed: u64) !qwen4.metal_executor
         .lm_head = lm_head,
         .final_mixer = mixer,
         .layers = layers,
+        .ple_table = null,
+        .ple_has_table = has_ple,
+        .ple_table_bytes = ple_table_bytes,
+        .ple_format = ple_format,
+        .ple_row_bytes = ple_row_bytes,
         .gdn_q_scale_bf16 = q_scale,
         .gdn_k_scale_bf16 = k_scale,
     };
@@ -358,7 +425,7 @@ fn buildSynthExecutor(alloc: std.mem.Allocator, seed: u64) !qwen4.metal_executor
         .num_key_value_heads = 2,
         .head_dim = 128,
         .intermediate_size = 256,
-        .sliding_window = RESET_DF2_WIN,
+        .sliding_window = opts.df2_win,
         .block_size = 8,
         .mask_token_id = 0,
         .num_target_layers = 2,
@@ -401,14 +468,14 @@ fn buildSynthExecutor(alloc: std.mem.Allocator, seed: u64) !qwen4.metal_executor
         cfg,
         .hint8,
         RESET_CTX_WIN,
-        RESET_CHUNK,
+        opts.prefill_chunk,
         qwen4.metal_executor.MAX_STEP_TOKENS,
         32,
         16,
         128,
         512,
-        0,
-        0,
+        ple_emb_dim,
+        ple_conv_k,
         false,
         0,
         fast_caps,
@@ -460,6 +527,13 @@ fn buildSynthExecutor(alloc: std.mem.Allocator, seed: u64) !qwen4.metal_executor
     cv[0] = try state_arena.allocTensor(&.{ 1, 2, 8, 256 }, .bfloat16);
     ckr[0] = try state_arena.allocTensor(&.{ 8, 128 }, .bfloat16);
 
+    const ple_conv_state: ?qs.Tensor = if (has_ple) blk_pcs: {
+        const ple_state_len: i32 = @intCast(@max((ple_conv_k -| 1) * @max(cfg.ple.ngram_size, 1), 1));
+        const pcs = try state_arena.allocTensor(&.{ 1, ple_state_len, 8192 }, .bfloat16);
+        @memset(pcs.hostSlice(u16).?, 0);
+        break :blk_pcs pcs;
+    } else null;
+
     const logits_t = try state_arena.allocTensor(&.{ qwen4.metal_executor.MAX_STEP_TOKENS, RESET_VOCAB }, .float32);
     @memset(logits_t.hostSlice(f32).?, 0.0);
     const vh_stream = try state_arena.allocTensor(&.{ 8, 8192 }, .bfloat16);
@@ -480,6 +554,7 @@ fn buildSynthExecutor(alloc: std.mem.Allocator, seed: u64) !qwen4.metal_executor
         .qsa_k_raw_tails = qkt,
         .qsa_k_tail_lens = qtl,
         .qsa_nb_cached = qnb,
+        .ple_conv_state = ple_conv_state,
         .kv_pos = 0,
         .dirty = false,
         .logits_f32 = logits_t,
@@ -502,17 +577,17 @@ fn buildSynthExecutor(alloc: std.mem.Allocator, seed: u64) !qwen4.metal_executor
     const k_rings = try alloc.alloc(qs.Tensor, 1);
     const v_rings = try alloc.alloc(qs.Tensor, 1);
     const pf_taps = try alloc.alloc(qs.Tensor, df2_cfg.num_target_layers);
-    k_rings[0] = try state_arena.allocTensor(&.{ 2, @intCast(RESET_DF2_WIN), 128 }, .bfloat16);
-    v_rings[0] = try state_arena.allocTensor(&.{ 2, @intCast(RESET_DF2_WIN), 128 }, .bfloat16);
+    k_rings[0] = try state_arena.allocTensor(&.{ 2, @intCast(opts.df2_win), 128 }, .bfloat16);
+    v_rings[0] = try state_arena.allocTensor(&.{ 2, @intCast(opts.df2_win), 128 }, .bfloat16);
     for (0..df2_cfg.num_target_layers) |ti| {
-        pf_taps[ti] = try state_arena.allocTensor(&.{ @intCast(RESET_DF2_WIN), 2048 }, .bfloat16);
+        pf_taps[ti] = try state_arena.allocTensor(&.{ @intCast(opts.df2_win), 2048 }, .bfloat16);
     }
     df2_slots[0] = .{
         .k_rings = k_rings,
         .v_rings = v_rings,
         .prefill_taps = pf_taps,
-        .ring_cap = RESET_DF2_WIN,
-        .sliding_window = RESET_DF2_WIN,
+        .ring_cap = opts.df2_win,
+        .sliding_window = opts.df2_win,
     };
 
     try std.testing.expect(fd.verifyReady(.hint8, cfg, &weights, @divExact(RESET_CTX_WIN, 4)) == .ready);
@@ -522,11 +597,16 @@ fn buildSynthExecutor(alloc: std.mem.Allocator, seed: u64) !qwen4.metal_executor
         .cfg = cfg,
         .active_route = .hint8,
         .context_window = RESET_CTX_WIN,
-        .prefill_chunk = RESET_CHUNK,
+        .prefill_chunk = opts.prefill_chunk,
         .max_concurrent = 1,
         .ctx = ctx,
         .weights_arena = w_arena,
         .ple_arena = null,
+        .ple_mode = .cached,
+        .ple_disk = ple_disk_opt,
+        .ple_prefetch_buf = ple_prefetch_buf,
+        .ple_emb_dim = ple_emb_dim,
+        .ple_table_bytes = ple_table_bytes,
         .state_arena = state_arena,
         .scratch_arena = scratch_arena,
         .weights = weights,
@@ -679,4 +759,295 @@ test "qwen4 #70 GPU: NaN-poisoned alt/logits + pending DFlash2 rewindSlotState(0
         reused_cap.state.kv_pos,
         reused_cap.state.df2_ctx_len,
     });
+}
+
+fn writeSinglePleSafetensors(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    rows: usize,
+    head_dim: usize,
+    seed: u64,
+) ![:0]u8 {
+    const ple_u16 = try alloc.alloc(u16, rows * head_dim);
+    defer alloc.free(ple_u16);
+    fillBf16(ple_u16, seed, 0.35);
+    const data_bytes = std.mem.sliceAsBytes(ple_u16);
+
+    const hdr = try std.fmt.allocPrint(
+        alloc,
+        "{{\"model.layers.1.ple.ple_embedding.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}}}}",
+        .{ rows, head_dim, data_bytes.len },
+    );
+    defer alloc.free(hdr);
+
+    const total = 8 + hdr.len + data_bytes.len;
+    const buf = try alloc.alloc(u8, total);
+    defer alloc.free(buf);
+    std.mem.writeInt(u64, buf[0..8], hdr.len, .little);
+    @memcpy(buf[8 .. 8 + hdr.len], hdr);
+    @memcpy(buf[8 + hdr.len ..], data_bytes);
+
+    const f = try dir.createFile(io, "model.safetensors", .{ .truncate = true });
+    defer f.close(io);
+    try f.writeStreamingAll(io, buf);
+    return try dir.realPathFileAlloc(io, ".", alloc);
+}
+
+const Df2LogicalCtxCapture = struct {
+    alloc: std.mem.Allocator,
+    ctx_len: u32,
+    base_pos: u32,
+    k_logical: []u16, // [Hkv, ctx_len, D] ordered logically from oldest (`base_pos`) to newest
+    v_logical: []u16,
+
+    fn capture(alloc: std.mem.Allocator, ds: *const df2.DFlash2SlotState) !Df2LogicalCtxCapture {
+        const hkv: usize = @intCast(ds.k_rings[0].shape[0]);
+        const ring_cap: usize = ds.ring_cap;
+        const d: usize = @intCast(ds.k_rings[0].shape[2]);
+        const n: usize = ds.ctx_len;
+        const k_out = try alloc.alloc(u16, hkv * n * d);
+        errdefer alloc.free(k_out);
+        const v_out = try alloc.alloc(u16, hkv * n * d);
+        errdefer alloc.free(v_out);
+        const k_src = ds.k_rings[0].hostSlice(u16).?;
+        const v_src = ds.v_rings[0].hostSlice(u16).?;
+        for (0..hkv) |hi| {
+            for (0..n) |i| {
+                const phys = (@as(usize, ds.head) + i) % ring_cap;
+                const src_off = (hi * ring_cap + phys) * d;
+                const dst_off = (hi * n + i) * d;
+                @memcpy(k_out[dst_off .. dst_off + d], k_src[src_off .. src_off + d]);
+                @memcpy(v_out[dst_off .. dst_off + d], v_src[src_off .. src_off + d]);
+            }
+        }
+        return .{
+            .alloc = alloc,
+            .ctx_len = ds.ctx_len,
+            .base_pos = ds.base_pos,
+            .k_logical = k_out,
+            .v_logical = v_out,
+        };
+    }
+
+    fn deinit(self: *Df2LogicalCtxCapture) void {
+        self.alloc.free(self.k_logical);
+        self.alloc.free(self.v_logical);
+    }
+
+    fn expectBitEqual(self: *const Df2LogicalCtxCapture, other: *const Df2LogicalCtxCapture) !void {
+        try std.testing.expectEqual(self.ctx_len, other.ctx_len);
+        try std.testing.expectEqual(self.base_pos, other.base_pos);
+        try std.testing.expectEqualSlices(u16, self.k_logical, other.k_logical);
+        try std.testing.expectEqualSlices(u16, self.v_logical, other.v_logical);
+    }
+
+    fn expectWithinBf16Ulp(self: *const Df2LogicalCtxCapture, other: *const Df2LogicalCtxCapture, max_ulp: u16) !void {
+        try std.testing.expectEqual(self.ctx_len, other.ctx_len);
+        try std.testing.expectEqual(self.base_pos, other.base_pos);
+        try std.testing.expectEqual(self.k_logical.len, other.k_logical.len);
+        try std.testing.expectEqual(self.v_logical.len, other.v_logical.len);
+        for (self.k_logical, other.k_logical) |a, b| {
+            const d: u16 = if (a >= b) a - b else b - a;
+            try std.testing.expect(d <= max_ulp);
+        }
+        for (self.v_logical, other.v_logical) |a, b| {
+            const d: u16 = if (a >= b) a - b else b - a;
+            try std.testing.expect(d <= max_ulp);
+        }
+    }
+};
+
+test "qwen4 #208 GPU: multi-chunk cached-PLE + DFlash2 lookahead vs plain prefill 0-ULP parity (1A/1B split + 1-token tail)" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const CHUNK: u32 = 8;
+    const DF2_WIN: u32 = 24;
+    const PLE_EMB_DIM: u32 = 1024;
+    const PLE_HEAD_DIM: usize = 128;
+
+    const nh = try qwen4.ple_hash.NgramHash.init(RESET_VOCAB, 3, 4, 256, 64, 1337, 0, 0);
+    try std.testing.expectEqual(@as(u32, 8), nh.n_heads);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ple_dir = try writeSinglePleSafetensors(alloc, io, tmp.dir, @intCast(nh.total_rows), PLE_HEAD_DIM, 0x208_0003);
+    defer alloc.free(ple_dir);
+
+    var exec = try buildSynthExecutorOpts(alloc, 0x208_F003, .{
+        .prefill_chunk = CHUNK,
+        .df2_win = DF2_WIN,
+        .ple_dir_path = ple_dir,
+        .ple_emb_dim = PLE_EMB_DIM,
+        .ple_conv_kernel = 4,
+    });
+    defer exec.deinit();
+    try std.testing.expect(exec.usesCachedPle());
+    try std.testing.expectEqual(qwen4.ple_storage.PleMode.cached, exec.ple_mode);
+    try std.testing.expectEqual(DF2_WIN, exec.dflash2SlidingWindow());
+
+    // Exercise BOTH within-window (`<= DF2_WIN=24`) and sliding-window-trimmed (`> DF2_WIN=24`) prompts,
+    // each with BOTH a multi-token final chunk (`1A/1B` split) and a 1-token final chunk (`prefix_len == 0`).
+    var prompt_buf: [36]u32 = undefined;
+    for (&prompt_buf, 0..) |*tk, i| tk.* = @intCast((i * 29 + 13) % RESET_VOCAB);
+
+    const cases = [_]struct {
+        name: []const u8,
+        len: usize,
+        want_la_hits: u64,
+        want_plain_full_hits: u64,
+        expect_pending_after_penultimate: bool,
+    }{
+        .{
+            .name = "in-window-multi-token-1A-1B",
+            .len = 20, // chunks: 8, 8, 4 (1A=3, 1B=1) -> 3 prefetches (ch1, ch2_1a, ch2_1b)
+            .want_la_hits = 3,
+            .want_plain_full_hits = 3,
+            .expect_pending_after_penultimate = true,
+        },
+        .{
+            .name = "in-window-single-token-tail",
+            .len = 17, // chunks: 8, 8, 1 -> 1 prefetch (ch1); ch1 skips 1-token tail!
+            .want_la_hits = 1,
+            .want_plain_full_hits = 2, // single-call full prompt runs 1A(16)=8+8 -> prefetches ch1 + 1B(1)
+            .expect_pending_after_penultimate = false,
+        },
+        .{
+            .name = "trimmed-multi-token-1A-1B",
+            .len = 36, // chunks: 8, 8, 8, 8, 4 (> DF2_WIN=24) -> 5 prefetches (ch1, ch2, ch3, ch4_1a, ch4_1b)
+            .want_la_hits = 5,
+            .want_plain_full_hits = 5,
+            .expect_pending_after_penultimate = true,
+        },
+        .{
+            .name = "trimmed-single-token-tail",
+            .len = 33, // chunks: 8, 8, 8, 8, 1 (> DF2_WIN=24) -> 3 prefetches (ch1, ch2, ch3); ch3 skips 1-token tail!
+            .want_la_hits = 3,
+            .want_plain_full_hits = 4, // single-call full prompt runs 1A(32)=8+8+8+8 -> prefetches ch1,ch2,ch3 + 1B(1)
+            .expect_pending_after_penultimate = false,
+        },
+    };
+
+    for (cases) |c| {
+        const prompt = prompt_buf[0..c.len];
+        const expected_pending: u32 = @intCast(@min(c.len, DF2_WIN));
+        const expected_first_pos: u32 = @intCast(c.len -| DF2_WIN);
+        const expected_ctx_after_dec: u32 = @intCast(@min(c.len + 1, DF2_WIN));
+        const expected_base_after_dec: u32 = @intCast((c.len + 1) -| DF2_WIN);
+        const tap_elems: usize = @as(usize, expected_pending) * 2048;
+        var tel: qwen4.call_telemetry.CallTelemetry = .{};
+
+        // 1. Lookahead chunk-by-chunk path (passing plain unsplit next chunk, matching `engine_entry.zig`).
+        exec.resetSlotState(0);
+        const la_hits0 = exec.ple_prefetch_hits;
+        {
+            defer exec.discardPendingChunkPlePrefetch();
+            var pos: usize = 0;
+            while (pos < prompt.len) {
+                const end = @min(pos + CHUNK, prompt.len);
+                const is_last = (end == prompt.len);
+                const rem_after_chunk = prompt.len - end;
+                const next_end = @min(end + CHUNK, prompt.len);
+                const lookahead: qwen4.metal_executor.MetalExecutor.ChunkPleLookahead = .{
+                    .next_tokens = if (!is_last) prompt[end..next_end] else &.{},
+                    .rem_after_chunk = rem_after_chunk,
+                    .next_emit_logits = !is_last and (next_end == prompt.len),
+                };
+                _ = try exec.runForwardStepWithLookahead(0, prompt[pos..end], .prefill, is_last, lookahead, &nh, &tel);
+                if (!is_last and next_end == prompt.len) {
+                    try std.testing.expectEqual(c.expect_pending_after_penultimate, exec.pending_chunk_ple_prefetch != null);
+                }
+                pos = end;
+            }
+        }
+        try std.testing.expectEqual(la_hits0 + c.want_la_hits, exec.ple_prefetch_hits);
+        try std.testing.expect(exec.pending_chunk_ple_prefetch == null);
+        try std.testing.expectEqual(expected_pending, exec.dflash2_slots[0].pending_append_rows);
+        try std.testing.expectEqual(expected_first_pos, exec.dflash2_slots[0].pending_append_first_pos);
+        try std.testing.expectEqual(@as(u32, 0), exec.dflash2_slots[0].ctx_len);
+
+        var la_pf_logits: [RESET_VOCAB]u32 = undefined;
+        @memcpy(&la_pf_logits, @as([*]const u32, @ptrCast(@alignCast(exec.logitsRowPtr(0, 0).?)))[0..RESET_VOCAB]);
+        const la_tap0 = try alloc.dupe(u16, exec.dflash2_slots[0].prefill_taps[0].hostSlice(u16).?[0..tap_elems]);
+        defer alloc.free(la_tap0);
+        const la_tap1 = try alloc.dupe(u16, exec.dflash2_slots[0].prefill_taps[1].hostSlice(u16).?[0..tap_elems]);
+        defer alloc.free(la_tap1);
+
+        // Flush deferred DFlash2 append via 1 decode step and capture decode logits + logical K/V ring rows.
+        const dec_tok: u32 = argmaxF32(@as([*]const f32, @ptrCast(@alignCast(&la_pf_logits)))[0..RESET_VOCAB]);
+        _ = try exec.runForwardStep(0, &.{dec_tok}, .decode_batch, true, &nh, &tel);
+        var la_dec_logits: [RESET_VOCAB]u32 = undefined;
+        @memcpy(&la_dec_logits, @as([*]const u32, @ptrCast(@alignCast(exec.logitsRowPtr(0, 0).?)))[0..RESET_VOCAB]);
+        var la_ctx = try Df2LogicalCtxCapture.capture(alloc, &exec.dflash2_slots[0]);
+        defer la_ctx.deinit();
+        try std.testing.expectEqual(expected_ctx_after_dec, la_ctx.ctx_len);
+        try std.testing.expectEqual(expected_base_after_dec, la_ctx.base_pos);
+
+        // 2. Plain single-call full-prompt path (`lookahead == null`): 0-ULP bit-exact on logits,
+        //    DFlash2 `prefill_taps`, decode logits, and flushed DFlash2 K/V ring rows!
+        exec.resetSlotState(0);
+        const pf_hits0 = exec.ple_prefetch_hits;
+        _ = try exec.runForwardStep(0, prompt, .prefill, true, &nh, &tel);
+        try std.testing.expectEqual(pf_hits0 + c.want_plain_full_hits, exec.ple_prefetch_hits);
+        try std.testing.expect(exec.pending_chunk_ple_prefetch == null);
+        try std.testing.expectEqual(expected_pending, exec.dflash2_slots[0].pending_append_rows);
+        try std.testing.expectEqual(expected_first_pos, exec.dflash2_slots[0].pending_append_first_pos);
+
+        const full_pf_logits = @as([*]const u32, @ptrCast(@alignCast(exec.logitsRowPtr(0, 0).?)))[0..RESET_VOCAB];
+        try std.testing.expectEqualSlices(u32, &la_pf_logits, full_pf_logits);
+        try std.testing.expectEqualSlices(u16, la_tap0, exec.dflash2_slots[0].prefill_taps[0].hostSlice(u16).?[0..tap_elems]);
+        try std.testing.expectEqualSlices(u16, la_tap1, exec.dflash2_slots[0].prefill_taps[1].hostSlice(u16).?[0..tap_elems]);
+
+        _ = try exec.runForwardStep(0, &.{dec_tok}, .decode_batch, true, &nh, &tel);
+        const full_dec_logits = @as([*]const u32, @ptrCast(@alignCast(exec.logitsRowPtr(0, 0).?)))[0..RESET_VOCAB];
+        try std.testing.expectEqualSlices(u32, &la_dec_logits, full_dec_logits);
+        var full_ctx = try Df2LogicalCtxCapture.capture(alloc, &exec.dflash2_slots[0]);
+        defer full_ctx.deinit();
+        try la_ctx.expectBitEqual(&full_ctx);
+
+        // 3. Plain chunk-by-chunk path (`lookahead == null` on every chunk):
+        //    - Always 0-ULP bit-exact on prefill logits and decode logits.
+        //    - When `len <= DF2_WIN` (no mid-prefill overflow flush), 0-ULP bit-exact on `prefill_taps`
+        //      and flushed K/V ring rows.
+        //    - When `len > DF2_WIN`, verifies `deferredChunkDFlash2Policy` flushes into the ring
+        //      instead of dropping live context rows (exact `ctx_len`/`base_pos`, `<= 1` BF16 ULP
+        //      from smaller-M `bf16GemmNt` reduction order during incremental ring append).
+        exec.resetSlotState(0);
+        {
+            var pos: usize = 0;
+            while (pos < prompt.len) {
+                const end = @min(pos + CHUNK, prompt.len);
+                const is_last = (end == prompt.len);
+                _ = try exec.runForwardStep(0, prompt[pos..end], .prefill, is_last, &nh, &tel);
+                pos = end;
+            }
+        }
+        try std.testing.expect(exec.pending_chunk_ple_prefetch == null);
+        const plain_chunk_pf_logits = @as([*]const u32, @ptrCast(@alignCast(exec.logitsRowPtr(0, 0).?)))[0..RESET_VOCAB];
+        try std.testing.expectEqualSlices(u32, &la_pf_logits, plain_chunk_pf_logits);
+        if (c.len <= DF2_WIN) {
+            try std.testing.expectEqual(expected_pending, exec.dflash2_slots[0].pending_append_rows);
+            try std.testing.expectEqualSlices(u16, la_tap0, exec.dflash2_slots[0].prefill_taps[0].hostSlice(u16).?[0..tap_elems]);
+            try std.testing.expectEqualSlices(u16, la_tap1, exec.dflash2_slots[0].prefill_taps[1].hostSlice(u16).?[0..tap_elems]);
+        }
+
+        _ = try exec.runForwardStep(0, &.{dec_tok}, .decode_batch, true, &nh, &tel);
+        const plain_chunk_dec_logits = @as([*]const u32, @ptrCast(@alignCast(exec.logitsRowPtr(0, 0).?)))[0..RESET_VOCAB];
+        try std.testing.expectEqualSlices(u32, &la_dec_logits, plain_chunk_dec_logits);
+        var plain_chunk_ctx = try Df2LogicalCtxCapture.capture(alloc, &exec.dflash2_slots[0]);
+        defer plain_chunk_ctx.deinit();
+        if (c.len <= DF2_WIN) {
+            try la_ctx.expectBitEqual(&plain_chunk_ctx);
+        } else {
+            try la_ctx.expectWithinBf16Ulp(&plain_chunk_ctx, 1);
+        }
+
+        std.debug.print("[issue208-lookahead] {s} (len={d}, chunk={d}, df2_win={d}) PASS: 0-ULP logits + DFlash2 context rows (la_hits={d})\n", .{
+            c.name,
+            c.len,
+            CHUNK,
+            DF2_WIN,
+            c.want_la_hits,
+        });
+    }
 }

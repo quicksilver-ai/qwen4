@@ -2446,7 +2446,7 @@ pub const graph_qwen4_q4_g64_moe_decode_s1_swiglu: tree.Graph = .{
                     .supports_load_before_prologue = false,
                 },
             },
-        ),
+        ).withFnConstParams(&.{ "e_dim", "i_dim", "h_dim", "topk" }),
     },
 };
 
@@ -2566,7 +2566,7 @@ pub const graph_qwen4_q4_g64_moe_decode_s2_sum_shared: tree.Graph = .{
                     .supports_load_before_prologue = false,
                 },
             },
-        ),
+        ).withFnConstParams(&.{ "e_dim", "h_dim", "i_dim", "topk" }),
     },
 };
 
@@ -3288,7 +3288,7 @@ pub const graph_qwen4_hint8_moe_decode_s1: tree.Graph = .{
                     .supports_load_before_prologue = false,
                 },
             },
-        ),
+        ).withFnConstParams(&.{ "e_dim", "n_dim", "k_dim", "topk" }),
     },
 };
 
@@ -3407,7 +3407,7 @@ pub const graph_qwen4_hint8_moe_decode_s2_wsum_shared: tree.Graph = .{
                     .supports_load_before_prologue = false,
                 },
             },
-        ),
+        ).withFnConstParams(&.{ "e_dim", "h_dim", "i_dim", "topk" }),
     },
 };
 

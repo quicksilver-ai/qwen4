@@ -10,7 +10,7 @@
 //!   2. `qwen4_mtp_oq4e_prep_qk_bf16` (decoupled `rope_pos != kv_write_pos`):
 //!      - Matches `turbonax_qsa.encodeOq4ePrepQk` 0-ULP bit-for-bit across `queries`, `k_cache`,
 //!        `v_cache`, and `gate_sig`.
-//!   3. Zero-copy dense MTP draft KV (`live_len + d_idx` dead suffix + `encodeOq4eDenseSdpaGate`)
+//!   3. Zero-copy dense MTP draft KV (`live_len + d_idx` dead suffix + `encodeDenseSdpaUnified`)
 //!      vs explicit `k_cat`/`v_cat` copy:
 //!      - 0-ULP bit-identical SDPA+gate outputs on both Plan 1 (`< 1024` keys) and Plan 2 (`>= 1024` keys).
 //!      - End-to-end synthetic real-layout oQ4e + MTP pack (`VOCAB=1024`): `lm_head_q2` active,
@@ -21,6 +21,7 @@
 const std = @import("std");
 const testing = std.testing;
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const qwen4 = @import("qwen4");
 const qwen4_model = @import("qwen4_model");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
@@ -563,23 +564,25 @@ test "qwen4 #144 GPU parity: encodeMtpOq4ePrepQk decoupled rope_pos vs encodeOq4
         live_k.shape[2] = @intCast(live_len);
         var live_v = v_cache_ref;
         live_v.shape[2] = @intCast(live_len);
-        try qs.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, live_k, live_v, k_cat, v_cat, 0);
+        try qs_ops.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, live_k, live_v, k_cat, v_cat, 0);
         var ref_k1 = try k_cache_ref.advanceBytes(@as(usize, rope_pos) * 256 * 2);
         ref_k1.shape[2] = 1;
         var ref_v1 = try v_cache_ref.advanceBytes(@as(usize, rope_pos) * 256 * 2);
         ref_v1.shape[2] = 1;
-        try qs.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, ref_k1, ref_v1, k_cat, v_cat, live_len);
+        try qs_ops.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, ref_k1, ref_v1, k_cat, v_cat, live_len);
         enc.memoryBarrierBuffers();
 
         // Zero-copy dense SDPA directly on `k_cache_zc`/`v_cache_zc` vs explicit `k_cat`/`v_cat`.
-        _ = try turbonax_qsa.encodeOq4eDenseSdpaGate(ctx.dev, &ctx.pipelines, &enc, .{
+        _ = try turbonax_qsa.encodeDenseSdpaUnified(ctx.dev, &ctx.pipelines, &enc, .{
             .queries = q_mtp,
             .kv_k_cache = k_cache_zc,
             .kv_v_cache = v_cache_zc,
-            .gate_sig = gate_mtp,
+            .gate_in = gate_mtp,
             .out = sdpa_out_zc,
             .n_keys = total_kv,
             .scale = sdpa_scale,
+            .epilogue = .bf16,
+            .gate_mode = .pre_sigmoid_bf16,
             .scratch = .{
                 .maxs = sdpa_maxs,
                 .sums = sdpa_sums,
@@ -588,14 +591,16 @@ test "qwen4 #144 GPU parity: encodeMtpOq4ePrepQk decoupled rope_pos vs encodeOq4
             },
         });
         enc.memoryBarrierBuffers();
-        _ = try turbonax_qsa.encodeOq4eDenseSdpaGate(ctx.dev, &ctx.pipelines, &enc, .{
+        _ = try turbonax_qsa.encodeDenseSdpaUnified(ctx.dev, &ctx.pipelines, &enc, .{
             .queries = q_ref,
             .kv_k_cache = k_cat,
             .kv_v_cache = v_cat,
-            .gate_sig = gate_ref,
+            .gate_in = gate_ref,
             .out = sdpa_out_cat,
             .n_keys = total_kv,
             .scale = sdpa_scale,
+            .epilogue = .bf16,
+            .gate_mode = .pre_sigmoid_bf16,
             .scratch = .{
                 .maxs = sdpa_maxs,
                 .sums = sdpa_sums,

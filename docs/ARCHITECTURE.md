@@ -21,7 +21,7 @@ This repository is the canonical reference implementation for standalone Quicksi
      - Single B+ transient-unpack memory path (~35.9–36.3 GiB peak memory budget on 35B-A3B, zero permanently unpacked experts / zero +30.7 GiB cached INT8 copy): decode (`M <= 3`) reads packed 4-bit HINT4L directly via fused inline-shared kernels; medium/large prefill overlaps transient unpack into reusable `BufferPlan` scratch.
    - **`routes/oq4e`** (Standard BF16 / oQ4e Affine):
      - Consumes `turbonax` BF16 NAX (`Q4G64RowInvariantGemvCore`, `sigtab[65536]` exact BF16 gates/SwiGLU, dense/narrow/MoE affine loaders), BF16 attention/QSA, GDN, HC, and `groups/qwen4_model`.
-     - **Zero INT8 calls**, zero FWHT-256 rotation; in-place F16→BF16 coercion on weights, norms, and Q4-G64 scales/biases; composable `PleDecodeQ4G32Store` (`groups/qwen4_model/kernels/ple_gather.qkh.hpp`) paired with streaming sharded Q4-G32/G64 PLE loading (`src/shared/model_weights.zig`); supports `quickdraft` speculative decoding on the same shared interface.
+     - INT8 only in the sparse attention of prompts above 2,051 tokens, zero FWHT-256 rotation; F16 weights and norms are rounded to BF16 in place, a pack with F16 scales or biases is refused; composable `PleDecodeQ4G32Store` (`groups/qwen4_model/kernels/ple_gather.qkh.hpp`) paired with streaming sharded Q4-G32/G64 PLE loading (`src/shared/model_weights.zig`); supports `quickdraft` speculative decoding on the same shared interface.
    - **Fail-Closed Route-Pack Matching (`src/route.zig`):**
      - `route: auto` selects `hint8` or `oq4e` from `config.json`.
      - Pinning `route: hint8` (`--variant hint8`) on an `oQ4e` checkpoint (or `route: oq4e` / `--variant oq4e` on a `HINT8`/`HINT4L` checkpoint) refuses loudly (`error.RoutePackMismatch`) at `open()` before allocating GPU memory.
@@ -33,7 +33,7 @@ This repository is the canonical reference implementation for standalone Quicksi
    - `quickweights` (`src/shared/quickweights.zig`) enforces comptime-typed layouts and single-owner arena planning (`planWeightsArenaBytes` in lockstep with `loadModelWeights`).
 
 5. **Unified `quickdraft` Speculative Drafting & Branching-Tree Verification (MTP + DFlash2)**
-   - **Single Tree Representation (`src/shared/spec_tree.zig`):** `SpecTree` represents both in-checkpoint MTP linear chains (`parent[i] = i - 1`, depth `1..7`) and DFlash2 branching trees (`W=3..8`, arbitrary topological parent array, per-node `anc_masks` bitmask, and `[6 * TL]` i32 packed table `fillGdnTreeTable` matching `gdn_verify_1disp_core.qkh.hpp` bit-for-bit).
+   - **Single Tree Representation (`src/shared/spec_tree.zig`):** `SpecTree` represents both in-checkpoint MTP linear chains (`parent[i] = i - 1`, depth `1..7`) and DFlash2 branching trees (`W=3..8`, arbitrary topological parent array, per-node `anc_masks` bitmask, and `[6 * TL]` i32 packed table `fillGdnTreeTable` matching `gdn_step_split4_core.qkh.hpp` bit-for-bit).
    - **Unified Session Coordinator (`src/shared/spec_decode.zig`):** `QuickDraftSession` delegates all tree construction, slot round lifecycle, verification, EOS/budget capping, and acceptance tracking directly to `quicksilver`'s `quickdraft` package (`BatchDraftPool`, `MtpController`, `DFlash2Controller`, `TreeDraft`, `verifyGreedyWithOptions`, `AcceptanceTracker`).
    - **Two Drafters Behind One Interface:**
      - **MTP (`src/shared/drafter_mtp.zig`, `MtpController`):** In-checkpoint Lightning MTP drafter supporting depth `1..7`.
@@ -41,7 +41,7 @@ This repository is the canonical reference implementation for standalone Quicksi
    - **Strictly Read-Only Branching-Tree Verify:**
      - `draftStep` and `verifyStep` (`W=2..8`) never mutate live GPU slot state.
      - **PLE:** Composable 0-alloca `PleTreeConvAddCore` (`groups/qwen4_model/kernels/ple_tree_conv_add.qkh.hpp`: `PleTreeConvTapDotLoader` → `PleTreeConvAddCore` → `PleTreeConvResidualStore`).
-     - **GDN:** `turbonax_gdn.encodeVerify1DispTree` (branching-tree 1-dispatch verify + per-layer replay prework `pk`, `pv`, `pg`, `conv_in`).
+     - **GDN:** `turbonax_gdn.encodeStepSplit4VerifyTree2Disp` (unified split-4 branching-tree verify + per-layer replay prework `pk`, `pv`, `pg`, `conv_in`).
      - **Full Attention / QSA:** `turbonax_qsa.encodeTreeDecSoloMultiq` (`tree_mode=true` using `SpecTree.anc_masks`) for sparse QSA, and `qs.ops.sdpaMlxBf16Masked(.full_nax_stock)` for dense masked tree SDPA.
    - **Single-CB 4-Subsystem Atomic Path-Gather Commit:**
      - ONE single-owner `commitSpeculativeRound` advances **GDN + Full-Attn KV/QSA + PLE + Drafter** atomically along any accepted tree path inside ONE CommandBuffer:
