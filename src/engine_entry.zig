@@ -1927,7 +1927,7 @@ pub const Qwen4EngineRuntime = struct {
                     const use_chained_greedy = is_pure_greedy and !vtable_mod.usesCachedPle(self.model_handle);
                     const use_selector_tree = noSamplingPenalties(req.sampling) and has_df2_tree;
                     const is_stochastic_spec = use_selector_tree and !is_pure_greedy;
-                    const use_gpu_topk_spec = is_stochastic_spec and vtable_mod.supportsGpuTopK(self.model_handle) and usesGpuTopK(req.sampling, self.model_info.vocab_size);
+                    const use_gpu_topk_spec = is_stochastic_spec and vtable_mod.supportsGpuTopKTree(self.model_handle) and usesGpuTopK(req.sampling, self.model_info.vocab_size);
                     var next_tree_opt: ?spec_tree.SpecTree = null;
                     while (emitted < req.max_tokens) {
                         if (req.cancelled.load(.acquire)) {
