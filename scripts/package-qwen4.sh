@@ -281,6 +281,7 @@ fi
 echo "qwen4: minos $minos"
 
 # An older macOS cannot load the Metal kernel archives in the library, so min_os must be their macOS version.
+# Temporary: quicksilver's metal_cli owns this header check. Remove this reader once the build uses it.
 python3 - "$staged_dylib" "$macos_min" <<'PY'
 import struct, sys
 
@@ -290,9 +291,9 @@ pos = data.find(b"MTLB")
 while pos >= 0:
     if pos + 88 <= len(data):
         platform = data[pos + 11] & 0x7f
-        major, minor, size, functions = struct.unpack_from("<HHQQ", data, pos + 12)
-        # A real header, not the four letters in other data: macOS, functions right behind the header.
-        if platform == 1 and functions == 88 <= size <= len(data) - pos:
+        major, minor, _patch, size, function_list_offset = struct.unpack_from("<HBBQQ", data, pos + 12)
+        # A real header, not the four letters in other data: macOS, function list right behind the header.
+        if platform == 1 and function_list_offset == 88 <= size <= len(data) - pos:
             found.append(f"{major}.{minor}")
     pos = data.find(b"MTLB", pos + 4)
 if set(found) != {want}:

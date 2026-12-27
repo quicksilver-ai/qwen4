@@ -153,8 +153,9 @@ typedef struct {
     uint32_t version;
     uint64_t reserved[8];
 } FakeEngine;
-/* The start of a Metal kernel archive: macOS version at byte 12, size 96, functions at 88. */
-#define ARCHIVE(major, minor) { 'M','T','L','B', 1,0x80, 2,0, 9,0, 0,0x81, major,0, minor,0, 96,0,0,0,0,0,0,0, 88 }
+/* The start of a Metal kernel archive: macOS major at byte 12 (u16), minor at 14, patch at 15, size 96,
+   function list at 88. */
+#define ARCHIVE(major, minor, patch) { 'M','T','L','B', 1,0x80, 2,0, 9,0, 0,0x81, major,0, minor,patch, 96,0,0,0,0,0,0,0, 88 }
 #ifdef ARCHIVE_1
 __attribute__((used)) static const uint8_t archive_1[96] = ARCHIVE_1;
 #endif
@@ -181,11 +182,12 @@ build_stub() {
     -o "$FIXTURES/libqwen4_$name.dylib" "$FIXTURES/stub.c"
 }
 ID="@rpath/libqwen4.dylib"
-build_stub ok 27.2 "$ID" -DENGINE_VERSION=2 "-DARCHIVE_1=ARCHIVE(27,2)"
-build_stub bad_id 27.2 /tmp/leaked/build/libqwen4.dylib -DENGINE_VERSION=2 "-DARCHIVE_1=ARCHIVE(27,2)"
-build_stub bad_abi 27.2 "$ID" -DENGINE_VERSION=1 "-DARCHIVE_1=ARCHIVE(27,2)"
-build_stub old_minos 26.2 "$ID" -DENGINE_VERSION=2 "-DARCHIVE_1=ARCHIVE(27,2)"
-build_stub mixed_archives 27.2 "$ID" -DENGINE_VERSION=2 "-DARCHIVE_1=ARCHIVE(27,2)" "-DARCHIVE_2=ARCHIVE(26,2)"
+build_stub ok 27.2 "$ID" -DENGINE_VERSION=2 "-DARCHIVE_1=ARCHIVE(27,2,0)"
+build_stub bad_id 27.2 /tmp/leaked/build/libqwen4.dylib -DENGINE_VERSION=2 "-DARCHIVE_1=ARCHIVE(27,2,0)"
+build_stub bad_abi 27.2 "$ID" -DENGINE_VERSION=1 "-DARCHIVE_1=ARCHIVE(27,2,0)"
+build_stub old_minos 26.2 "$ID" -DENGINE_VERSION=2 "-DARCHIVE_1=ARCHIVE(27,2,0)"
+build_stub mixed_archives 27.2 "$ID" -DENGINE_VERSION=2 "-DARCHIVE_1=ARCHIVE(27,2,0)" "-DARCHIVE_2=ARCHIVE(26,2,0)"
+build_stub patched_archive 27.2 "$ID" -DENGINE_VERSION=2 "-DARCHIVE_1=ARCHIVE(27,2,1)"
 build_stub no_archive 27.2 "$ID" -DENGINE_VERSION=2
 
 python3 - "$FIXTURES" <<'PY'
@@ -424,6 +426,17 @@ refuse_macos() {
 refuse_macos "P5 library for macOS 26.2 refused" old_minos "minos is '26.2', expected '27.2'"
 refuse_macos "P5b one kernel archive for macOS 26.2 refused" mixed_archives "are for macOS ['26.2', '27.2'], expected ['27.2']"
 refuse_macos "P5c library without kernel archives refused" no_archive "are for macOS [], expected ['27.2']"
+
+# P5d: a patch version in the archive header is no other macOS version.
+OUT_P5D="$TMP/out-p5d"
+rc=0
+out="$(ZIG="$FAKE_ZIG" FAKE_ZIG_DYLIB="$FIXTURES/libqwen4_patched_archive.dylib" FAKE_ZIG_AOT_JSON="$FIXTURES/aot_ok.json" \
+  bash "$SANDBOX/scripts/package-qwen4.sh" --out-dir "$OUT_P5D" darwin-arm64-metal-apple10 2>&1)" || rc=$?
+if [ "$rc" -eq 0 ] && grep -Fq "1 embedded kernel archive(s) for macOS 27.2" <<< "$out"; then
+  pass "P5d kernel archive for macOS 27.2.1 accepted"
+else
+  fail "P5d kernel archive for macOS 27.2.1" "rc=$rc out=$out"
+fi
 
 # P6: missing LC_CODE_SIGNATURE refused.
 MOCK_NO_SIG="$TMP/mock-no-sig"
