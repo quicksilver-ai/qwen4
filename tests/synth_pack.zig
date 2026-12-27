@@ -429,9 +429,9 @@ pub fn writeMtpPack(alloc: std.mem.Allocator, io: std.Io, dir: []const u8, optio
             try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.ple_embedding.weight", .{base}), &.{ @intCast(ple.table_rows), 128 }, lseed + 0x401, 0.5);
             try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.key_proj", .{base}), 8192, 2048, lseed + 0x402, 0.008);
             try addHint8(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.value_proj", .{base}), 2048, 2048, lseed + 0x403, 0.008);
-            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.norm_key.weight", .{base}), &.{2048}, 1.0);
-            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.norm_query.weight", .{base}), &.{2048}, 1.0);
-            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.norm_conv.weight", .{base}), &.{2048}, 1.0);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.norm_key.weight", .{base}), &.{8192}, 1.0);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.norm_query.weight", .{base}), &.{8192}, 1.0);
+            try addSynthBf16Tensor(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.norm_conv.weight", .{base}), &.{8192}, 1.0);
             try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.ple.conv1d.weight", .{base}), &.{ 8192, 2 }, lseed + 0x404, 0.15);
         };
         try addRandBf16(alloc, &tensors, try std.fmt.bufPrint(&kb, "{s}.mlp.gate.weight", .{base}), &.{ 8, 2048 }, lseed + 0x301, 0.08);
