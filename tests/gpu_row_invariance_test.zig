@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const qwen4 = @import("qwen4");
 const turbonax_gdn = @import("turbonax_gdn");
 const turbonax_quant = @import("turbonax_quant");
@@ -299,7 +300,7 @@ test "row invariance: dense attention, one row with .mlx against a linear verify
         const v1 = try slice(&arena, v, 0, POS + i + 1);
         var s = try qwen4.routes.gpu_step.StepScope.begin(&ctx, null);
         errdefer s.abort();
-        try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &s.enc, q1, k1, v1, alone[i], scale, true, @intCast(POS + i), .mlx);
+        try qs_ops.ops.sdpa(ctx.dev, &ctx.pipelines, &s.enc, q1, k1, v1, alone[i], scale, true, @intCast(POS + i), .mlx);
         _ = try s.commitAndWait();
     }
     var served: Diff = .{ .family = "dense attention, served orders" };
@@ -312,7 +313,7 @@ test "row invariance: dense attention, one row with .mlx against a linear verify
             const y = try arena.allocTensor(&.{ 1, HQ, @intCast(m), HD }, .bfloat16);
             var s = try qwen4.routes.gpu_step.StepScope.begin(&ctx, null);
             errdefer s.abort();
-            try qs.ops.sdpa(ctx.dev, &ctx.pipelines, &s.enc, qm, km, vm, y, scale, true, POS, order);
+            try qs_ops.ops.sdpa(ctx.dev, &ctx.pipelines, &s.enc, qm, km, vm, y, scale, true, POS, order);
             _ = try s.commitAndWait();
             for (0..m) |i| for (0..HQ) |h| {
                 d.add(m, alone[i].hostSlice(u16).?[h * HD ..][0..HD], y.hostSlice(u16).?[(h * m + i) * HD ..][0..HD]);

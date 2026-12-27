@@ -17,6 +17,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const qs = @import("quicksilver");
+const qs_ops = @import("quickgroup_ops_host");
 const qwen4 = @import("qwen4");
 const qwen4_model = @import("qwen4_model");
 
@@ -181,7 +182,7 @@ test "LM-head #84: direct HINT8 M=2,3,4,8 BF16-rounded logits match M=1 plain de
         var enc = try cb.beginComputeConcurrent();
         try linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, x0, lm_head, lb1, &act_cache, lin_sc);
         enc.memoryBarrierBuffers();
-        try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, lb1, lf1);
+        try qs_ops.ops.cast(ctx.dev, &ctx.pipelines, &enc, lb1, lf1);
         enc.end();
         _ = try cb.commitAndWait();
 
@@ -212,7 +213,7 @@ test "LM-head #84: direct HINT8 M=2,3,4,8 BF16-rounded logits match M=1 plain de
         var enc = try cb.beginComputeConcurrent();
         try linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &enc, xr, lm_head, lb1, &act_cache, lin_sc);
         enc.memoryBarrierBuffers();
-        try qs.ops.cast(ctx.dev, &ctx.pipelines, &enc, lb1, lf1);
+        try qs_ops.ops.cast(ctx.dev, &ctx.pipelines, &enc, lb1, lf1);
         enc.memoryBarrierBuffers();
         _ = try qwen4_model.dispatch.encodeArgmaxFiniteF32(ctx.dev, &ctx.pipelines, &enc, .{
             .logits = lf1,
