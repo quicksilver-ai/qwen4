@@ -1739,17 +1739,19 @@ test "planOpen: a pack that cannot run a large prefill chunk gets a smaller one,
     try testing.expect(try mw.servesRows(&planned.weights, built.cfg, .{ .profile = profile, .max_rows = qwen4.route.PREFILL_CHUNKS[0] }));
 
     // A matrix of the wrong size is an error for every chunk, not a reason to take a smaller one.
-    const gate = &planned.weights.layers[0].moe.shared_expert_gate.affine;
-    gate.bits = 4;
-    gate.group_size = 32;
+    const mat = &planned.weights.layers[0].attn.linear.in_proj_a.affine;
+    mat.bits = 4;
+    mat.group_size = 32;
     try testing.expectError(error.InvalidDimensions, mw.servesRows(&planned.weights, built.cfg, .{ .profile = profile, .max_rows = 1 }));
 
-    // The right size for 4 bits and groups of 32, but no kernel for 2 rows.
-    gate.w_q.shape[1] = 2048 * 4 / 32;
-    gate.scales.shape[1] = 2048 / 32;
-    gate.biases.shape[1] = 2048 / 32;
-    try testing.expect(try mw.servesRows(&planned.weights, built.cfg, .{ .profile = profile, .max_rows = 1 }));
-    try testing.expect(!try mw.servesRows(&planned.weights, built.cfg, .{ .profile = profile, .max_rows = 2 }));
+    // The right size for 4 bits and groups of 32, which has kernels for few rows only.
+    mat.w_q.shape[1] = 2048 * 4 / 32;
+    mat.scales.shape[1] = 2048 / 32;
+    mat.biases.shape[1] = 2048 / 32;
+    const unserved = qwen4.linear_dispatch.firstUnservedRows(profile, 4, 32, @intCast(mat.w_q.shape[0]), 2048, 512, qwen4.linear_dispatch.TRUNK_SPLITK_FLOATS) orelse return error.TestUnexpectedResult;
+    try testing.expect(unserved > 1);
+    try testing.expect(try mw.servesRows(&planned.weights, built.cfg, .{ .profile = profile, .max_rows = unserved - 1 }));
+    try testing.expect(!try mw.servesRows(&planned.weights, built.cfg, .{ .profile = profile, .max_rows = unserved }));
 }
 
 test "vtable (#177): load_bytes, context_for and open use one context length, never more than the model's maximum" {
