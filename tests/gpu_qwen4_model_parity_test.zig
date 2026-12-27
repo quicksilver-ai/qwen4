@@ -12972,7 +12972,7 @@ test "qwen4 #61 GPU E2E: cached PLE rows survive the layers before the PLE layer
     var want: [LENS.len][2]Logits = undefined;
     var want_rows: [65]Logits = undefined;
     {
-        var exec = try Exec.initWithOptions(alloc, dir_path, cfg, .hint8, .resident, null, CONTEXT, CHUNK, .bf16, 1, 0, &nh, null, null, null);
+        var exec = try Exec.initWithOptions(alloc, dir_path, cfg, .hint8, .resident, null, CONTEXT, CHUNK, .bf16, true, 1, 0, &nh, null, null, null);
         defer exec.deinit();
         try std.testing.expect(!exec.usesCachedPle());
         for (LENS, &want) |len, *w| {
@@ -12993,7 +12993,7 @@ test "qwen4 #61 GPU E2E: cached PLE rows survive the layers before the PLE layer
         try std.testing.expect(seen > 0);
     }
 
-    var exec = try Exec.initWithOptions(alloc, dir_path, cfg, .hint8, .cached, 1, CONTEXT, CHUNK, .bf16, 1, 0, &nh, null, null, null);
+    var exec = try Exec.initWithOptions(alloc, dir_path, cfg, .hint8, .cached, 1, CONTEXT, CHUNK, .bf16, true, 1, 0, &nh, null, null, null);
     defer exec.deinit();
     try std.testing.expect(exec.usesCachedPle());
     var wrong: usize = 0;
@@ -13063,15 +13063,15 @@ test "qwen4 #53 GPU E2E: MetalExecutor cached default vs resident is 0-ULP bit-e
     // `.cached` with the default hot-row cache, against `.cached` with `ple_cache_mb = 0` and `.resident`.
     var nh_nocache = nh_res;
     var exec_cached = try qwen4.metal_executor.MetalExecutor.initWithOptions(
-        alloc, dir_path, cfg, .hint8, .cached, null, 256, 8, .bf16, 1, 0, &nh_cached, null, null, null,
+        alloc, dir_path, cfg, .hint8, .cached, null, 256, 8, .bf16, true, 1, 0, &nh_cached, null, null, null,
     );
     defer exec_cached.deinit();
     var exec_nocache = try qwen4.metal_executor.MetalExecutor.initWithOptions(
-        alloc, dir_path, cfg, .hint8, .cached, 0, 256, 8, .bf16, 1, 0, &nh_nocache, null, null, null,
+        alloc, dir_path, cfg, .hint8, .cached, 0, 256, 8, .bf16, true, 1, 0, &nh_nocache, null, null, null,
     );
     defer exec_nocache.deinit();
     var exec_res = try qwen4.metal_executor.MetalExecutor.initWithOptions(
-        alloc, dir_path, cfg, .hint8, .resident, null, 256, 8, .bf16, 1, 0, &nh_res, null, null, null,
+        alloc, dir_path, cfg, .hint8, .resident, null, 256, 8, .bf16, true, 1, 0, &nh_res, null, null, null,
     );
     defer exec_res.deinit();
 
@@ -13096,7 +13096,7 @@ test "qwen4 #53 GPU E2E: MetalExecutor cached default vs resident is 0-ULP bit-e
     nh_past.offsets[last_head] = @as(i64, @intCast(nh_res.total_rows)) - nh_past.vocab[last_head] + 1;
     for ([_]qwen4.ple_storage.PleModeOption{ .cached, .resident }) |mode| {
         try std.testing.expectError(error.InvalidPleHashOverride, qwen4.metal_executor.MetalExecutor.initWithOptions(
-            alloc, dir_path, cfg, .hint8, mode, null, 256, 8, .bf16, 1, 0, &nh_past, null, null, null,
+            alloc, dir_path, cfg, .hint8, mode, null, 256, 8, .bf16, true, 1, 0, &nh_past, null, null, null,
         ));
     }
 

@@ -1262,7 +1262,7 @@ test "planOpen (#61): ple_mode auto is resident if the whole load plan fits the 
 
     const planFor = struct {
         fn run(dir: []const u8, c: qwen4.config.Config, mode: qwen4.ple_storage.PleModeOption, budget: u64, device_limit: u64) !exec_mod.MetalExecutor.OpenPlan {
-            return exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, dir, c, .hint8, mode, 1, 8192, 512, .bf16, 1, budget, device_limit, null, null, true, null, null);
+            return exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, dir, c, .hint8, mode, 1, 8192, 512, .bf16, true, 1,budget, device_limit, null, null, true, null, null);
         }
     }.run;
     var resident = try planFor(model_dir, cfg, .resident, 0, 0);
@@ -1338,9 +1338,9 @@ test "planOpen (#53): ple_mode cached omits wired PLE bytes, sizes the row cache
         const model_dir = try tmp.dir.realPathFileAlloc(io, ".", a);
         const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
 
-        var plan_default = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .cached, null, 8192, 512, .bf16, 1, 0, 0, null, null, true, null, null);
+        var plan_default = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .cached, null, 8192, 512, .bf16, true, 1,0, 0, null, null, true, null, null);
         defer plan_default.deinit();
-        var plan_res = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .resident, null, 8192, 512, .bf16, 1, 0, 0, null, null, true, null, null);
+        var plan_res = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .resident, null, 8192, 512, .bf16, true, 1,0, 0, null, null, true, null, null);
         defer plan_res.deinit();
 
         try testing.expectEqual(qwen4.ple_storage.PleMode.cached, plan_default.resolved_ple_mode);
@@ -1366,13 +1366,13 @@ test "planOpen (#53): ple_mode cached omits wired PLE bytes, sizes the row cache
         var ref_r3: mw.Refusal = .{};
         try testing.expectError(
             error.MemoryBudgetExceeded,
-            exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .cached, null, 8192, 512, .bf16, 1, plan_default.total_load_bytes - 1, 0, null, null, true, null, &ref_r3),
+            exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .cached, null, 8192, 512, .bf16, true, 1,plan_default.total_load_bytes - 1, 0, null, null, true, null, &ref_r3),
         );
         try testing.expect(std.mem.indexOf(u8, ref_r3.slice(), "ple_cache=") != null);
-        var plan_exact_r3 = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .cached, null, 8192, 512, .bf16, 1, plan_default.total_load_bytes, 0, null, null, true, null, null);
+        var plan_exact_r3 = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .cached, null, 8192, 512, .bf16, true, 1,plan_default.total_load_bytes, 0, null, null, true, null, null);
         defer plan_exact_r3.deinit();
 
-        var plan_zero_cache = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .cached, 0, 8192, 512, .bf16, 1, 0, 0, null, null, true, null, null);
+        var plan_zero_cache = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .cached, 0, 8192, 512, .bf16, true, 1,0, 0, null, null, true, null, null);
         defer plan_zero_cache.deinit();
         try testing.expectEqual(@as(u64, 0), plan_zero_cache.ple_cache_bytes);
         try testing.expectEqual(plan_zero_cache.total_gpu_bytes + prefetch_bytes, plan_zero_cache.total_load_bytes);
@@ -1383,12 +1383,12 @@ test "planOpen (#53): ple_mode cached omits wired PLE bytes, sizes the row cache
         try testing.expectEqual(@as(u64, 48 * 1024), plan_small_chunk.ple_prefetch_bytes);
         try testing.expectEqual(plan_small_chunk.total_gpu_bytes + 48 * 1024, plan_small_chunk.total_load_bytes);
 
-        var plan_huge_cache = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .cached, 999_999, 8192, 512, .bf16, 1, 0, 0, null, null, true, null, null);
+        var plan_huge_cache = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .cached, 999_999, 8192, 512, .bf16, true, 1,0, 0, null, null, true, null, null);
         defer plan_huge_cache.deinit();
         try testing.expect(plan_huge_cache.ple_cache_bytes > 0);
         try testing.expect(plan_huge_cache.ple_cache_bytes <= plan_huge_cache.ple_raw_bytes);
 
-        var plan_res_with_mb = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .resident, 256, 8192, 512, .bf16, 1, 0, 0, null, null, true, null, null);
+        var plan_res_with_mb = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .hint8, .resident, 256, 8192, 512, .bf16, true, 1,0, 0, null, null, true, null, null);
         defer plan_res_with_mb.deinit();
         try testing.expectEqual(@as(u64, 0), plan_res_with_mb.ple_cache_bytes);
 
@@ -1466,9 +1466,9 @@ test "planOpen (#53): ple_mode cached omits wired PLE bytes, sizes the row cache
         defer _ = c_env.unsetenv("MLX_SERVE_QWEN4_NGRAM_TABLE");
 
         const cfg = try qwen4.config.parseConfigJson(a, cfg_json);
-        var plan_oq_def = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .oq4e, .auto, null, 8192, 512, .bf16, 1, 0, 0, null, null, true, null, null);
+        var plan_oq_def = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .oq4e, .auto, null, 8192, 512, .bf16, true, 1,0, 0, null, null, true, null, null);
         defer plan_oq_def.deinit();
-        var plan_oq_cached = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .oq4e, .cached, null, 8192, 512, .bf16, 1, 0, 0, null, null, true, null, null);
+        var plan_oq_cached = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .oq4e, .cached, null, 8192, 512, .bf16, true, 1,0, 0, null, null, true, null, null);
         defer plan_oq_cached.deinit();
 
         try testing.expectEqual(qwen4.ple_storage.PleMode.resident, plan_oq_def.resolved_ple_mode);
@@ -1502,7 +1502,7 @@ test "planOpen (#53): ple_mode cached omits wired PLE bytes, sizes the row cache
         var ref_r1: mw.Refusal = .{};
         try testing.expectError(
             error.PleRowWidthMismatch,
-            exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .oq4e, .cached, 256, 8192, 512, .bf16, 1, 0, 0, null, null, true, null, &ref_r1),
+            exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, model_dir, cfg, .oq4e, .cached, 256, 8192, 512, .bf16, true, 1,0, 0, null, null, true, null, &ref_r1),
         );
         try testing.expect(std.mem.indexOf(u8, ref_r1.slice(), "64") != null);
 
