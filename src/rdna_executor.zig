@@ -2847,6 +2847,41 @@ pub const RdnaExecutor = struct {
 
 // ── Shared Zero-Overhead Generic Encoders (Live HSA + Headless CI Recording) ──
 
+inline fn insertTopKCandidate(
+    v: f32,
+    tok_i32: i32,
+    k_req: usize,
+    filled: *usize,
+    out_vals: []f32,
+    out_ids: []i32,
+) void {
+    const f = filled.*;
+    if (f == k_req) {
+        const last_v = out_vals[k_req - 1];
+        const last_id = out_ids[k_req - 1];
+        if (v < last_v or (v == last_v and tok_i32 >= last_id)) return;
+    }
+    var pos: usize = f;
+    if (f < k_req) {
+        filled.* = f + 1;
+    } else {
+        pos = k_req - 1;
+    }
+    while (pos > 0) {
+        const prev_v = out_vals[pos - 1];
+        const prev_id = out_ids[pos - 1];
+        if (v > prev_v or (v == prev_v and tok_i32 < prev_id)) {
+            out_vals[pos] = prev_v;
+            out_ids[pos] = prev_id;
+            pos -= 1;
+        } else {
+            break;
+        }
+    }
+    out_vals[pos] = v;
+    out_ids[pos] = tok_i32;
+}
+
 /// Selects the exact top `k_req` (`1..64`) unsuppressed finite candidates from `k_qsa_samp_topk`'s
 /// output row `(ids[0..n], vals[0..n])`, ordered by `(val DESC, id ASC)`.
 /// Unfilled trailing slots are set to `(-inf, gpu_token_ids.EMPTY_TOPK_SLOT)`.
@@ -2904,31 +2939,7 @@ pub fn selectTopKFromSamp512(
         if (suppress_mask) |sm| {
             if (tok < sm.len and sm[tok]) continue;
         }
-        const tok_i32: i32 = @intCast(tok);
-        if (filled == k_req) {
-            const last_v = out_vals[k_req - 1];
-            const last_id = out_ids[k_req - 1];
-            if (v < last_v or (v == last_v and tok_i32 >= last_id)) continue;
-        }
-        var pos: usize = filled;
-        if (filled < k_req) {
-            filled += 1;
-        } else {
-            pos = k_req - 1;
-        }
-        while (pos > 0) {
-            const prev_v = out_vals[pos - 1];
-            const prev_id = out_ids[pos - 1];
-            if (v > prev_v or (v == prev_v and tok_i32 < prev_id)) {
-                out_vals[pos] = prev_v;
-                out_ids[pos] = prev_id;
-                pos -= 1;
-            } else {
-                break;
-            }
-        }
-        out_vals[pos] = v;
-        out_ids[pos] = tok_i32;
+        insertTopKCandidate(v, @intCast(tok), k_req, &filled, out_vals, out_ids);
     }
     for (filled..k_req) |i| {
         out_vals[i] = neg_inf;
@@ -2954,31 +2965,7 @@ fn selectTopKFromFullLogits(
         if (suppress_mask) |sm| {
             if (idx < sm.len and sm[idx]) continue;
         }
-        const tok_i32: i32 = @intCast(idx);
-        if (filled == k_req) {
-            const last_v = out_vals[k_req - 1];
-            const last_id = out_ids[k_req - 1];
-            if (v < last_v or (v == last_v and tok_i32 >= last_id)) continue;
-        }
-        var pos: usize = filled;
-        if (filled < k_req) {
-            filled += 1;
-        } else {
-            pos = k_req - 1;
-        }
-        while (pos > 0) {
-            const prev_v = out_vals[pos - 1];
-            const prev_id = out_ids[pos - 1];
-            if (v > prev_v or (v == prev_v and tok_i32 < prev_id)) {
-                out_vals[pos] = prev_v;
-                out_ids[pos] = prev_id;
-                pos -= 1;
-            } else {
-                break;
-            }
-        }
-        out_vals[pos] = v;
-        out_ids[pos] = tok_i32;
+        insertTopKCandidate(v, @intCast(idx), k_req, &filled, out_vals, out_ids);
     }
     for (filled..k_req) |i| {
         out_vals[i] = neg_inf;
@@ -6138,6 +6125,17 @@ test "rdna_executor (Point 2): selectTopKFromSamp512 greedy, top-k, tie-break, s
     const ok_vals = [_]f32{ 1.0, 2.0 };
     try std.testing.expectError(error.NonFiniteLogits, selectTopKFromSamp512(&oob_ids, &ok_vals, 100, 1, null, &out_v1, &out_i1));
     try std.testing.expectError(error.NonFiniteLogits, selectTopKFromSamp512(&oob_ids, &ok_vals, 100, 2, null, out_v5[0..2], out_i5[0..2]));
+
+    // 4. Full-logits fallback shares the exact same (val DESC, id ASC), suppress, NaN/-inf, +inf, and sentinel rules.
+    const full_logits = [_]f32{ 1.0, 2.0, std.math.nan(f32), 9.0, 2.0, -std.math.inf(f32) };
+    var full_sup: [6]bool = @splat(false);
+    full_sup[3] = true;
+    const nf = try selectTopKFromFullLogits(&full_logits, 5, &full_sup, &out_v5, &out_i5);
+    try std.testing.expectEqual(@as(usize, 3), nf);
+    try std.testing.expectEqualSlices(f32, &.{ 2.0, 2.0, 1.0, -std.math.inf(f32), -std.math.inf(f32) }, &out_v5);
+    try std.testing.expectEqualSlices(i32, &.{ 1, 4, 0, gpu_token_ids.EMPTY_TOPK_SLOT, gpu_token_ids.EMPTY_TOPK_SLOT }, &out_i5);
+    const full_inf = [_]f32{ 1.0, std.math.inf(f32) };
+    try std.testing.expectError(error.NonFiniteLogits, selectTopKFromFullLogits(&full_inf, 2, null, out_v5[0..2], out_i5[0..2]));
 }
 
 test "rdna_executor (Point 2): encodeSampTopkWith contract, pre-resolved weights, and eliminated decode barriers" {

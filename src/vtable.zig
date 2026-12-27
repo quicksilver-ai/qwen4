@@ -561,10 +561,17 @@ pub fn supportsGpuTopK(model: *anyopaque) bool {
     return supportsGpuTopKFor(h.gpu != null, h.rdna_gpu != null, h.engine.active_route);
 }
 
+/// Pure route/backend predicate for Metal stochastic speculative tree verify Top-K
+/// (`verifySpeculativeTreeTopK`). Never enabled for `.rdna_gguf` even when a GPU is bound.
+pub fn supportsGpuTopKTreeFor(has_metal_gpu: bool, has_rdna_gpu: bool, active_route: route_mod.ActiveRoute) bool {
+    _ = has_rdna_gpu;
+    return has_metal_gpu and active_route != .rdna_gguf;
+}
+
 /// True when the active route supports Metal stochastic speculative tree verify Top-K (`verifySpeculativeTreeTopK`).
 pub fn supportsGpuTopKTree(model: *anyopaque) bool {
     const h: *Handle = @ptrCast(@alignCast(model));
-    return h.gpu != null and h.engine.active_route != .rdna_gguf;
+    return supportsGpuTopKTreeFor(h.gpu != null, h.rdna_gpu != null, h.engine.active_route);
 }
 
 pub fn usesCachedPle(model: *anyopaque) bool {
@@ -2032,6 +2039,49 @@ pub fn commitAndDraftNextTree(
     return Verdict.ok;
 }
 
+/// Fused 1-CB 4-subsystem atomic commit PLUS Round `N+1` MTP draft chain.
+pub fn commitAndDraftNextMtp(
+    model: *anyopaque,
+    slot: u32,
+    accepted: u32,
+    verified_tokens: []const u32,
+    accepted_path: []const u32,
+    next_root_token: u32,
+    next_max_draft: u32,
+    out_next_draft: []u32,
+    out_next_n_draft: *u32,
+) Verdict {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    const delta: u32 = accepted + 1;
+    h.engine.checkStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
+    const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
+    gpu.validateCommitSpeculative(slot, accepted, verified_tokens, accepted_path) catch |err| return verdictFromPreGpuError(err);
+    h.engine.beginStep(slot, null, delta) catch |err| return verdictFromSlotError(err);
+    const ple_ptr = if (h.engine.ple_ngram) |*p| p else null;
+    const cap = @min(next_max_draft, gpu.maxDraftTokens());
+    out_next_n_draft.* = gpu.commitAndDraftNextMtp(
+        slot,
+        accepted,
+        verified_tokens,
+        accepted_path,
+        next_root_token,
+        cap,
+        out_next_draft,
+        ple_ptr,
+        &h.engine.telemetry,
+    ) catch |err| {
+        std.log.err("qwen4 metal commitAndDraftNextMtp failed: {s}", .{@errorName(err)});
+        h.publishSnapshots();
+        return Verdict.named(.failed, @errorName(err));
+    };
+    _ = h.engine.commitStep(slot, delta) catch |err| {
+        h.publishSnapshots();
+        return verdictFromSlotError(err);
+    };
+    h.publishSnapshots();
+    return Verdict.ok;
+}
+
 fn cMemoryStats(model: *anyopaque, out: *Memory) callconv(.c) void {
     const h: *Handle = @ptrCast(@alignCast(model));
     const snap = h.mem_snap.read();
@@ -2617,12 +2667,22 @@ test "vtable (#111): supportsGpuTopK returns false on rdna_gguf and config-only 
     try testing.expect(supportsGpuTopKFor(true, false, .oq4e));
     try testing.expect(!supportsGpuTopKFor(false, true, .hint8));
     try testing.expect(!supportsGpuTopKFor(false, false, .hint8));
+    // Tree-verify GPU Top-K is Metal-only and must stay false on `.rdna_gguf` regardless of bound GPU.
+    try testing.expect(!supportsGpuTopKTree(mh));
+    try testing.expect(!supportsGpuTopKTreeFor(true, false, .rdna_gguf));
+    try testing.expect(!supportsGpuTopKTreeFor(false, true, .rdna_gguf));
+    try testing.expect(!supportsGpuTopKTreeFor(true, true, .rdna_gguf));
+    try testing.expect(supportsGpuTopKTreeFor(true, false, .hint8));
+    try testing.expect(supportsGpuTopKTreeFor(true, false, .oq4e));
+    try testing.expect(!supportsGpuTopKTreeFor(false, true, .hint8));
+    try testing.expect(!supportsGpuTopKTreeFor(false, false, .hint8));
     // Config-only handle with rdna_gguf active route (no rdna_gpu bound) still returns false.
     const h: *Handle = @ptrCast(@alignCast(mh));
     const saved_route = h.engine.active_route;
     defer h.engine.active_route = saved_route;
     h.engine.active_route = .rdna_gguf;
     try testing.expect(!supportsGpuTopK(mh));
+    try testing.expect(!supportsGpuTopKTree(mh));
 }
 
 test "vtable: supportsPromptLogprobs and prefillAllLogitsSlice fail closed without bound GPU" {

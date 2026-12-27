@@ -29,6 +29,9 @@ const qwen4_model_kernel_units = [_][]const u8{
     "groups/qwen4_model/kernels/qsa_pool_k_prep.qkh.hpp",
     "groups/qwen4_model/kernels/rope_inv_freq_f32.qkh.hpp",
     "groups/qwen4_model/kernels/dense_sdpa_tree.qkh.hpp",
+    "groups/qwen4_model/kernels/q6_g64_to_q2_g64.qkh.hpp",
+    "groups/qwen4_model/kernels/q2_top32_rerank_q6_g64.qkh.hpp",
+    "groups/qwen4_model/kernels/mtp_oq4e_prep_qk.qkh.hpp",
 };
 
 pub fn build(b: *std.Build) void {
@@ -463,10 +466,17 @@ pub fn build(b: *std.Build) void {
     run_pkg_qwen4_unit.setCwd(b.path("."));
     test_step.dependOn(&run_pkg_qwen4_unit.step);
 
-    const pkg_qwen4_native_step = b.step("package-qwen4-test", "Build and verify native ready-built qwen4 archive + .meta.json (#1641)");
-    const run_pkg_qwen4_native = b.addSystemCommand(&.{ "/bin/bash", "scripts/test-package-qwen4.sh", "--native" });
-    run_pkg_qwen4_native.setCwd(b.path("."));
-    pkg_qwen4_native_step.dependOn(&run_pkg_qwen4_native.step);
+    // The quicksilver dependency cannot build qsrv here: qsrv needs the tokenizer adapter that a
+    // quicksilver checkout fetches.
+    const pkg_qwen4_native_step = b.step("package-qwen4-test", "Before a release: build the qwen4 archive, verify it, and test it with a real qsrv (-Dqsrv=<path>)");
+    if (b.option([]const u8, "qsrv", "Path of the qsrv command for package-qwen4-test")) |qsrv_path| {
+        const run_pkg_qwen4_native = b.addSystemCommand(&.{ "/bin/bash", "scripts/test-package-qwen4.sh", "--native", qsrv_path });
+        run_pkg_qwen4_native.setCwd(b.path("."));
+        run_pkg_qwen4_native.has_side_effects = true;
+        pkg_qwen4_native_step.dependOn(&run_pkg_qwen4_native.step);
+    } else {
+        pkg_qwen4_native_step.dependOn(&b.addFail("package-qwen4-test needs -Dqsrv=<path of the qsrv command>").step);
+    }
 
     const air_check_exe = b.addExecutable(.{
         .name = "qwen4-air-check",
@@ -997,6 +1007,29 @@ pub fn build(b: *std.Build) void {
     gpu_step.dependOn(&run_dense_sdpa_tree_parity.step);
     b.step("gpu-dense-sdpa-tree-parity", "Run DenseSdpaTreeD256 0-ULP linear/tree GPU parity and repeatability tests (#84)").dependOn(&run_dense_sdpa_tree_parity.step);
 
+    // Issue #144: oQ4e MTP P0 wins (Q2 coarse LM-head + exact Q6-G64 rescore, zero-copy dense KV + fused prep/SDPA).
+    const issue144_oq4e_mtp_speed_test = b.addTest(.{
+        .name = "qwen4-gpu-issue144-oq4e-mtp-speed-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_issue144_oq4e_mtp_speed_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "turbonax_nax_int8", .module = turbonax_nax_int8_mod },
+                .{ .name = "turbonax_qsa", .module = turbonax_qsa_mod },
+                .{ .name = "qwen4_model", .module = qwen4_model_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_issue144_oq4e_mtp_speed = b.addRunArtifact(issue144_oq4e_mtp_speed_test);
+    run_issue144_oq4e_mtp_speed.setCwd(b.path("."));
+    gpu_step.dependOn(&run_issue144_oq4e_mtp_speed.step);
+    b.step("gpu-issue144-parity", "Run Issue #144 oQ4e MTP Q2 LM-head + zero-copy dense KV GPU parity tests").dependOn(&run_issue144_oq4e_mtp_speed.step);
+    b.step("gpu-issue144-compile", "Compile-check Issue #144 oQ4e MTP GPU parity tests").dependOn(&b.addInstallArtifact(issue144_oq4e_mtp_speed_test, .{}).step);
+
     // Issue #146: PleGateSigCore F8 sigmoid parity (65536 BF16), PleDecodeQ4G32Store F12 NaN + vectorized parity,
     // and DenseSdpaTreeD256Core O4 NaN propagation + vectorized 0-ULP parity.
     const issue146_model_kernels_test = b.addTest(.{
@@ -1019,7 +1052,7 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-issue146-parity", "Run Issue #146 qwen4_model kernels GPU parity tests").dependOn(&run_issue146_model_kernels.step);
     b.step("gpu-issue146-compile", "Build gpu-issue146-parity without running it").dependOn(&b.addInstallArtifact(issue146_model_kernels_test, .{}).step);
 
-    // Tight-buffer Metal Shader Validation reach test for all 32 `qwen4_model` contracts.
+    // Tight-buffer Metal Shader Validation reach test for all 36 `qwen4_model` contracts (49 graphs).
     // Env vars are scoped strictly to this run step so validation does not leak into other GPU steps.
     const reach_validation_test = b.addTest(.{
         .name = "qwen4-gpu-reach-validation-test",
@@ -1040,7 +1073,7 @@ pub fn build(b: *std.Build) void {
     run_reach_validation.setEnvironmentVariable("MTL_SHADER_VALIDATION", "1");
     run_reach_validation.setEnvironmentVariable("MTL_SHADER_VALIDATION_REPORT_TO_STDERR", "1");
     gpu_step.dependOn(&run_reach_validation.step);
-    b.step("gpu-reach-validation", "Run tight-buffer Metal Shader Validation reach test for all 32 qwen4_model contracts").dependOn(&run_reach_validation.step);
+    b.step("gpu-reach-validation", "Run tight-buffer Metal Shader Validation reach test for all 36 qwen4_model contracts").dependOn(&run_reach_validation.step);
 
     // RDNA producer output-domain GPU test (closes the 36 data-dependent GPU-produced index rows on AMD HSA).
     const rdna_producer_domain_test = b.addTest(.{
@@ -1087,6 +1120,7 @@ pub fn build(b: *std.Build) void {
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue37_oq4e_mtp_8k_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue1_chunk_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue51_coverage_test, .{}).step);
+    gpu_compile_step.dependOn(&b.addInstallArtifact(issue144_oq4e_mtp_speed_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(gpu_numerics_apd_router_ple_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(issue146_model_kernels_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(qsa_split_pool_parity_test, .{}).step);
