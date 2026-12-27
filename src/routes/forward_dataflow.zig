@@ -3489,7 +3489,7 @@ fn allocMoeM1UnifiedScratch(
 }
 
 /// Returns the unified MoE KGDAG pack (`.hint8`, `.hint4l`, or `.oq4e`) when `moe` + `cfg` + `m_u32`
-/// satisfy every `turbonax_nax_int8.moe_unified` S1/S2 contract precondition (`1 <= M <= 16`).
+/// satisfy every `turbonax_nax_int8.moe_unified` S1/S2 contract precondition AND `MoeServingPolicy`.
 pub fn moeUnifiedPack(
     moe: *const model_weights.MoeTensorBlock,
     cfg: config.Config,
@@ -3506,30 +3506,32 @@ pub fn moeUnifiedPack(
     const ns: u32 = @intCast(sh_inter);
     if (k_dim == 0 or inter == 0) return null;
 
-    switch (moe.experts) {
-        .hint8 => {
+    const pack: turbonax_nax_int8.MoeUnifiedPack = switch (moe.experts) {
+        .hint8 => blk_h8: {
             if ((k_dim % 256) != 0 or (inter % 256) != 0 or inter > 16384 or (ns % 256) != 0 or ns > 16384) return null;
             if (moe.shared_gate_up == null or moe.shared_gate_up.? != .hint8 or moe.shared_down != .hint8) return null;
             if (moe.shared_expert_gate != .bf16) return null;
-            return .hint8;
+            break :blk_h8 .hint8;
         },
-        .hint4l => |e| {
+        .hint4l => |e| blk_h4: {
             if ((k_dim % 1024) != 0 or (inter % 256) != 0 or inter > 16384 or (ns % 256) != 0 or ns > 16384) return null;
             if (e.gu_s_enb == null or e.dn_s_enb == null) return null;
             if (moe.shared_gate_up == null or moe.shared_gate_up.? != .hint8 or moe.shared_down != .hint8) return null;
             if (moe.shared_expert_gate != .bf16) return null;
-            return .hint4l;
+            break :blk_h4 .hint4l;
         },
-        .q4_g64 => {
+        .q4_g64 => blk_oq: {
             if ((k_dim % 512) != 0 or (inter % 512) != 0 or (ns % 256) != 0) return null;
             if (moe.shared_gate != .affine or moe.shared_gate.affine.bits != 8 or moe.shared_gate.affine.group_size != 128) return null;
             if (moe.shared_up != .affine or moe.shared_up.affine.bits != 8 or moe.shared_up.affine.group_size != 128) return null;
             if (moe.shared_down != .affine or moe.shared_down.affine.bits != 8 or moe.shared_down.affine.group_size != 128) return null;
             if (moe.shared_expert_gate != .affine or moe.shared_expert_gate.affine.bits != 8 or moe.shared_expert_gate.affine.group_size != 64) return null;
-            return .oq4e;
+            break :blk_oq .oq4e;
         },
         .bf16 => return null,
-    }
+    };
+    if (!MoeServingPolicy.useUnifiedMoe(pack, m_u32)) return null;
+    return pack;
 }
 
 fn encodeMoeUnifiedM1Core(
@@ -3680,6 +3682,28 @@ fn encodeMoeUnifiedM1Core(
         },
     }
 }
+
+/// Single-owner MoE serving policy for Apple Silicon Metal routes (HINT4L, HINT8, oQ4e).
+///
+/// Measured on an 80-core GPU (another chip may want different limits):
+///   - `.hint4l`: Form 2 unified MoE across all `1..16` rows (-5.1% real-weighted and fixes #84
+///     0-ULP row invariance across all widths).
+///   - `.hint8`: Form 2 unified MoE at `1..4` rows (`HINT8_UNIFIED_MAX_M = 4`, -1.8..-4.0%);
+///     `5..16` rows route to `main`'s served HINT8 MoE path (`encodeHint8MoeDecodeS1` +
+///     `encodeSwigluRot` + `encodeHint8MoeDecodeS2WsumShared` + `encodeGemv` shared).
+///   - `.oq4e`: Form 1 unified MoE across all `1..16` rows (`M = 1` unified `DecodeS1/S2` -8.2%,
+///     `M = 2..16` verbatim `nax_bf16.moe_decode` inside `encodeMoeUnifiedVerify`).
+pub const MoeServingPolicy = struct {
+    pub const HINT8_UNIFIED_MAX_M: u32 = 4;
+
+    pub fn useUnifiedMoe(pack: turbonax_nax_int8.MoeUnifiedPack, rows: u32) bool {
+        if (rows < 1 or rows > turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M) return false;
+        return switch (pack) {
+            .hint4l, .oq4e => true,
+            .hint8 => rows <= HINT8_UNIFIED_MAX_M,
+        };
+    }
+};
 
 /// Single-owner QSA serving policy for Apple Silicon Metal routes (HINT8/HINT4L vs oQ4e).
 ///
@@ -9560,8 +9584,9 @@ fn encodeBlockMoe(
     };
 
     if (unified_moe_pack) |u_pack| {
-        // Unified KGDAG MoE (`turbonax_nax_int8.moe_unified`, Epic #208):
-        //   - Form 2 (HINT8 & HINT4L, `M = 1..16`): single-launch `S1 -> MidFwht256 -> S2` (3 launches, zero RoutePack, zero slicing)
+        // Unified KGDAG MoE (`turbonax_nax_int8.moe_unified`, Epic #208; `MoeServingPolicy`):
+        //   - Form 2: HINT4L `M = 1..16`, HINT8 `M = 1..4`: single-launch `S1 -> MidFwht256 -> S2` (3 launches, zero RoutePack, zero slicing);
+        //     HINT8 `M = 5..16` routes to `encodeHint8SmallMMoe` (`main`'s served HINT8 MoE kernels).
         //   - Form 1 (oQ4e): `M = 1` unified `DecodeS1 -> DecodeS2` (2 launches); `M = 2..16` verbatim `nax_bf16.moe_decode` (2 launches).
         const x_for_moe: qs.Tensor = switch (u_pack) {
             .hint8, .hint4l => blk_hr: {
@@ -12661,6 +12686,36 @@ test "forward_dataflow: SlotDataflowState.applyQsaCursors single-owner writeback
     try testing.expectEqualSlices(u32, &.{ 0, 0 }, sl.qsa_nb_cached);
     try testing.expectEqualSlices(u32, &.{ 0, 0 }, sl.qsa_k_tail_lens);
     try testing.expectEqualSlices(u32, &.{ 0, 0 }, sl.qsa_k_pool_q_len);
+}
+
+test "forward_dataflow: MoeServingPolicy edge table (HINT8/HINT4L/oQ4e)" {
+    const testing = std.testing;
+    // Out-of-range widths (0 and >16) always return false across every pack.
+    for ([_]turbonax_nax_int8.MoeUnifiedPack{ .hint8, .hint4l, .oq4e }) |pk| {
+        try testing.expect(!MoeServingPolicy.useUnifiedMoe(pk, 0));
+        try testing.expect(!MoeServingPolicy.useUnifiedMoe(pk, 17));
+    }
+
+    // HINT8: Form 2 unified at rows 1..4; rows 5..16 route to `main`'s HINT8 MoE path.
+    try testing.expect(MoeServingPolicy.useUnifiedMoe(.hint8, 1));
+    try testing.expect(MoeServingPolicy.useUnifiedMoe(.hint8, 4));
+    try testing.expect(!MoeServingPolicy.useUnifiedMoe(.hint8, 5));
+    try testing.expect(!MoeServingPolicy.useUnifiedMoe(.hint8, 8));
+    try testing.expect(!MoeServingPolicy.useUnifiedMoe(.hint8, 9));
+    try testing.expect(!MoeServingPolicy.useUnifiedMoe(.hint8, 16));
+
+    // HINT4L: Form 2 unified across all 1..16 rows.
+    var rows: u32 = 1;
+    while (rows <= 16) : (rows += 1) {
+        try testing.expectEqual(rows <= 4, MoeServingPolicy.useUnifiedMoe(.hint8, rows));
+        try testing.expect(MoeServingPolicy.useUnifiedMoe(.hint4l, rows));
+        try testing.expect(MoeServingPolicy.useUnifiedMoe(.oq4e, rows));
+    }
+
+    // Explicit oQ4e edge points (1, 2, 16).
+    try testing.expect(MoeServingPolicy.useUnifiedMoe(.oq4e, 1));
+    try testing.expect(MoeServingPolicy.useUnifiedMoe(.oq4e, 2));
+    try testing.expect(MoeServingPolicy.useUnifiedMoe(.oq4e, 16));
 }
 
 test "forward_dataflow: QsaServingPolicy edge table (all 3 finalized QSA serving rules)" {

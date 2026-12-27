@@ -22,8 +22,10 @@ pub const Experts = enum {
     hint4l_grouped,
     oq4e,
 
-    pub fn equalsDecode(self: Experts) bool {
-        return self != .hint4l_grouped;
+    /// All served expert kernels (including HINT4L Form 2 unified across M=1..16) now keep
+    /// 0-ULP bit equality with plain M=1 decode (closes #84).
+    pub fn equalsDecode(_: Experts) bool {
+        return true;
     }
 };
 
@@ -122,7 +124,7 @@ test "step_kernels: a draft ends where plain decode changes to sparse attention"
     try std.testing.expect(maxDraft(no_limit, 1 << 20) > spec_decode.MAX_DRAFT_TOKENS);
 }
 
-test "step_kernels: plain decode keeps the rule, and the open defects of #84 are exactly these" {
+test "step_kernels: plain decode and every check width keep the 0-ULP decode rule (#84 closed)" {
     for (std.enums.values(Pack)) |pack| {
         const one = choose(pack, .decode, 1).?;
         try std.testing.expect(one.experts.equalsDecode() and one.ple.equalsDecode() and one.dense.equalsDecode() and one.sparse.?.equalsDecode());
@@ -130,12 +132,12 @@ test "step_kernels: plain decode keeps the rule, and the open defects of #84 are
             const rows: u32 = @intCast(n);
             const line = choose(pack, .line, rows).?;
             try std.testing.expect(line.ple.equalsDecode() and line.dense.equalsDecode());
-            try std.testing.expectEqual(pack == .hint4l and rows > 3, !line.experts.equalsDecode());
+            try std.testing.expect(line.experts.equalsDecode());
             try std.testing.expect(line.sparse.?.equalsDecode());
             try std.testing.expectEqual(if (pack == .oq4e) SparseAttention.decode_parts_batched else SparseAttention.decode_parts_tree, line.sparse.?);
             const tree = choose(pack, .tree, rows);
             try std.testing.expectEqual(pack == .oq4e, tree == null);
-            if (tree) |t| try std.testing.expect(t.ple.equalsDecode() and t.dense.equalsDecode());
+            if (tree) |t| try std.testing.expect(t.experts.equalsDecode() and t.ple.equalsDecode() and t.dense.equalsDecode());
         }
     }
 }
