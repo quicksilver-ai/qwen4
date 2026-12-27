@@ -3693,6 +3693,16 @@ fn loadModelWeightsWithSink(
             return error.UnexpectedPleTensors;
         }
     }
+    if (active_route == .oq4e) {
+        var it = idx.tensors.iterator();
+        while (it.next()) |t| {
+            const name = t.key_ptr.*;
+            if (!std.mem.endsWith(u8, name, ".scales") and !std.mem.endsWith(u8, name, ".biases")) continue;
+            if (!std.mem.eql(u8, t.value_ptr.entry.dtype, "F16")) continue;
+            sink.setRefusalFmt("{s}: F16 scales and biases are not supported (BF16 would lose 3 bits); convert the pack to BF16", .{name});
+            return error.UnsupportedSafetensorsDType;
+        }
+    }
     var count: u32 = 0;
     var bytes: u64 = 0;
     var nb: [320]u8 = undefined;

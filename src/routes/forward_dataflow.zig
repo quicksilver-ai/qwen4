@@ -6856,9 +6856,7 @@ pub fn encodeForwardStepIntoEncoder(
                     enc.memoryBarrierBuffers();
                 }
 
-                if (active_route == .hint8) {
-                    try guardSlowFallback(.gdn_scalar_fallback, cfg, li, m_u32, active_route, "decode_prefill_scalar_gdn");
-                }
+                try guardSlowFallback(.gdn_scalar_fallback, cfg, li, m_u32, active_route, "decode_prefill_scalar_gdn");
                 _ = try qwen4_model.dispatch.encodeGdnConvQkNorm(dev, pcache, enc, .{
                     .qkv_in = gdn_qkv_t,
                     .conv_w = g.conv1d_w,
@@ -7529,9 +7527,7 @@ pub fn encodeForwardStepIntoEncoder(
                     });
                     enc.memoryBarrierBuffers();
                 } else {
-                    if (active_route == .hint8) {
-                        try guardSlowFallback(.attn_unfused_prep, cfg, li, m_u32, active_route, "unfused_qkvi");
-                    }
+                    try guardSlowFallback(.attn_unfused_prep, cfg, li, m_u32, active_route, "unfused_qkvi");
                     const attn_q_full_t = attn_q_full.?;
                     try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.q_proj, attn_q_full_t, &attn_cache, lin_sc_h);
                     try linear_dispatch.encodeLinear(dev, pcache, enc, mixed, f.k_proj, try viewAs(attn_k_raw_t, &.{ m, kv_tot }, .bfloat16), &attn_cache, lin_sc_h);
@@ -8067,7 +8063,7 @@ pub fn encodeForwardStepIntoEncoder(
                 });
             } else {
                 // Generic fallback (`routes/oq4e` or non-16x256 synthetic geometry).
-                if (active_route == .hint8 and f.o_proj == .hint8) {
+                if (active_route == .oq4e or f.o_proj == .hint8) {
                     try guardSlowFallback(.attn_unfused_gate_oproj, cfg, li, m_u32, active_route, "unfused_gate_mul_oproj");
                 }
                 const attn_mhd_t = attn_mhd.?;
@@ -9067,9 +9063,7 @@ pub fn encodeForwardStepIntoEncoder(
         }
 
         // Routed experts (Stage 1 + SwiGLU + Stage 2 + shared-gate merge -> br_out)
-        if (active_route == .hint8) {
-            try guardSlowFallback(.moe_trunk_generic, cfg, li, m_u32, active_route, @tagName(lw.moe.experts));
-        }
+        try guardSlowFallback(.moe_trunk_generic, cfg, li, m_u32, active_route, @tagName(lw.moe.experts));
         const max_m_tiles: u32 = @max((m_u32 + 31) / 32, 1);
         switch (lw.moe.experts) {
             .hint8, .hint4l => {
