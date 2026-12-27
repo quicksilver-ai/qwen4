@@ -67,6 +67,7 @@ const NARROW_TILE = blk: {
 
 /// The INT8 dense core for `m` rows and `n` output columns. The narrow core takes at most one tile
 /// of rows and writes only whole tiles of columns; every other shape needs the 64-row core.
+/// Their last bits can differ, so a check step must not get more rows than the narrow tile has.
 pub fn denseCoreFor(m: u32, n: u32) turbonax_nax_int8.generic_dispatch.CoreKind {
     return if (m <= NARROW_TILE.bm and n % NARROW_TILE.bn == 0) .narrow_m16_bn64 else .dense_bm64;
 }
