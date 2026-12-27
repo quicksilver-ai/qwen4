@@ -5428,6 +5428,24 @@ pub const MetalExecutor = struct {
         )).mtp_draft_count;
     }
 
+    /// Single-owner N+1 draft width cap for `commitAndDraftVerifyNextMtp`, shared by pre-GPU
+    /// validation and `.mtp_chain_verify` staging so both enforce identical bounds.
+    fn resolveNextMtpVerifyCap(
+        self: *const MetalExecutor,
+        next_kv_pos: u32,
+        next_max_draft: u32,
+        out_next_draft_len: usize,
+        out_next_verify_argmax_len: usize,
+    ) u32 {
+        const avail_next_draft: u32 = self.context_window -| (next_kv_pos + 1);
+        const max_at_pos: u32 = self.maxDraftAt(next_kv_pos);
+        const out_cap: u32 = @intCast(@min(
+            @as(usize, spec_decode.MAX_DRAFT_TOKENS),
+            @min(out_next_draft_len, out_next_verify_argmax_len -| 1),
+        ));
+        return @min(next_max_draft, @min(avail_next_draft, @min(max_at_pos, out_cap)));
+    }
+
     /// Pre-GPU validation for `commitAndDraftVerifyNextMtp` (zero GPU or slot state mutation).
     /// Shared with `vtable.commitAndDraftVerifyNextMtp` so clean refusals happen BEFORE `beginStep`.
     pub fn validateCommitAndDraftVerifyNextMtp(
@@ -5450,13 +5468,11 @@ pub const MetalExecutor = struct {
         const vc = &sl.verify_capture.?;
         if (!vc.has_verify_h_stream) return;
         const next_kv_pos: u32 = vc.active_kv_pos + accepted + 1;
-        const avail_next_draft: u32 = self.context_window -| (next_kv_pos + 1);
-        const cap: u32 = @min(
-            next_max_draft,
-            @min(spec_decode.MAX_DRAFT_TOKENS, @min(avail_next_draft, @min(self.maxDraftAt(next_kv_pos), @as(u32, @intCast(out_next_draft_len))))),
-        );
-        if (cap == 0) return;
-        if (out_next_verify_argmax_len < 1 + cap) return error.BatchTooLarge;
+        // Compute wanted draft width from `out_next_draft_len` so an undersized
+        // `out_next_verify_argmax` (`< 1 + wanted_cap`) fails closed with `error.BatchTooLarge`.
+        const wanted_cap = self.resolveNextMtpVerifyCap(next_kv_pos, next_max_draft, out_next_draft_len, std.math.maxInt(usize));
+        if (wanted_cap == 0) return;
+        if (out_next_verify_argmax_len < 1 + wanted_cap) return error.BatchTooLarge;
     }
 
     /// Single-sync fused 4-subsystem atomic commit of Round `N` PLUS Round `N+1` MTP draft chain
@@ -5851,15 +5867,11 @@ pub const MetalExecutor = struct {
                     const cached_ple = self.cfg.has_ple and self.weights.ple_table == null and self.ple_disk != null;
                     if (!cached_ple and self.weights.mtp != null and vc.has_verify_h_stream) {
                         const next_kv_pos: u32 = base_pos + k_commit;
-                        const avail_next_draft: u32 = self.context_window -| (next_kv_pos + 1);
-                        const max_at_pos: u32 = self.maxDraftAt(next_kv_pos);
-                        const out_cap: u32 = @min(
-                            @as(u32, @intCast(mv.out_draft_tokens.len)),
-                            @as(u32, @intCast(mv.out_verify_argmax.len -| 1)),
-                        );
-                        const cap: u32 = @min(
+                        const cap: u32 = self.resolveNextMtpVerifyCap(
+                            next_kv_pos,
                             mv.max_draft,
-                            @min(spec_decode.MAX_DRAFT_TOKENS, @min(avail_next_draft, @min(max_at_pos, out_cap))),
+                            mv.out_draft_tokens.len,
+                            mv.out_verify_argmax.len,
                         );
                         const next_verify_ok = if (cap > 0)
                             (if (self.checkVerifyAt(next_kv_pos, 1 + cap)) |_| true else |_| false)
@@ -6615,9 +6627,14 @@ pub const MetalExecutor = struct {
         }
         const t_after_commit_ns = gpu_step.monotonicNowNs();
 
-        // Check fused next-draft (and fused verify) finiteness and token-id bounds BEFORE mutating
-        // host slot cursors so `NonFiniteLogits` never desyncs GPU slot state from `vtable.zig`
-        // (which skips `commitStep` on error) and never leaks an out-of-vocabulary token id to callers.
+        // Check fused next-draft finiteness and token-id bounds BEFORE mutating host slot cursors.
+        // For `.mtp_chain_verify` (#207 item 2), Round `N+1` MUST NEVER decide Round `N`'s outcome:
+        // when Round `N+1`'s speculative draft or read-only verify produces a non-finite value or
+        // out-of-range token ID, we discard Round `N+1` (leaving both output slices untouched and
+        // clearing `draft_k0_valid`), finalize Round `N`'s cursors normally, and return `n_draft = 0`.
+        // The engine then emits Round `N`'s already-verified tokens identically to unfused execution
+        // and encounters the exact same `NonFiniteLogits` on Round `N+1`'s `runGreedySpeculativeRound`.
+        var mtp_verify_next_nonfinite = false;
         const draft_nonfinite: bool = blk_nf: {
             if (next_draft_opt == null) break :blk_nf false;
             if (staged_next_opt) |sn| {
@@ -6636,17 +6653,27 @@ pub const MetalExecutor = struct {
                 );
             }
             if (staged_next_mtp_verify_opt) |smv| {
-                const ids_s = smv.host.draft_ids_gpu.hostSlice(i32) orelse break :blk_nf true;
-                const vam_s = smv.verify_argmax_gpu.hostSlice(i32) orelse break :blk_nf true;
+                const ids_s = smv.host.draft_ids_gpu.hostSlice(i32);
+                const vam_s = smv.verify_argmax_gpu.hostSlice(i32);
                 const m_verify: usize = 1 + @as(usize, smv.n_draft);
-                if (smv.host.nonfinite_flag.hostSlice(u32).?[0] != 0) break :blk_nf true;
-                if (smv.verify_nonfinite_flag.hostSlice(u32).?[0] != 0) break :blk_nf true;
-                if (ids_s.len < m_verify or smv.out_draft_tokens.len < smv.n_draft) break :blk_nf true;
-                if (vam_s.len < m_verify or smv.out_verify_argmax.len < m_verify) break :blk_nf true;
-                gpu_token_ids.check(ids_s[1..m_verify], self.cfg.vocab_size) catch break :blk_nf true;
-                gpu_token_ids.check(vam_s[0..m_verify], self.cfg.vocab_size) catch break :blk_nf true;
-                gpu_token_ids.read(ids_s[1..m_verify], self.cfg.vocab_size, smv.out_draft_tokens) catch break :blk_nf true;
-                gpu_token_ids.read(vam_s[0..m_verify], self.cfg.vocab_size, smv.out_verify_argmax) catch break :blk_nf true;
+                const ok = blk_ok: {
+                    if (ids_s == null or vam_s == null) break :blk_ok false;
+                    if (smv.host.nonfinite_flag.hostSlice(u32).?[0] != 0) break :blk_ok false;
+                    if (smv.verify_nonfinite_flag.hostSlice(u32).?[0] != 0) break :blk_ok false;
+                    if (ids_s.?.len < m_verify or smv.out_draft_tokens.len < smv.n_draft) break :blk_ok false;
+                    if (vam_s.?.len < m_verify or smv.out_verify_argmax.len < m_verify) break :blk_ok false;
+                    gpu_token_ids.check(ids_s.?[1..m_verify], self.cfg.vocab_size) catch break :blk_ok false;
+                    gpu_token_ids.check(vam_s.?[0..m_verify], self.cfg.vocab_size) catch break :blk_ok false;
+                    gpu_token_ids.read(ids_s.?[1..m_verify], self.cfg.vocab_size, smv.out_draft_tokens) catch break :blk_ok false;
+                    gpu_token_ids.read(vam_s.?[0..m_verify], self.cfg.vocab_size, smv.out_verify_argmax) catch break :blk_ok false;
+                    break :blk_ok true;
+                };
+                if (!ok) {
+                    mtp_verify_next_nonfinite = true;
+                    if (mtp_commit_cursor_opt != null) {
+                        mtp_commit_cursor_opt.?.draft_k0_valid = false;
+                    }
+                }
                 break :blk_nf false;
             }
             break :blk_nf false;
@@ -6760,6 +6787,9 @@ pub const MetalExecutor = struct {
             },
             .mtp_chain_verify => {
                 if (staged_next_mtp_verify_opt) |smv| {
+                    if (mtp_verify_next_nonfinite) {
+                        return .{ .mtp_verify = .{ .n_draft = 0, .receipt = null } };
+                    }
                     const verify_meta = verify_meta_opt.?;
                     const m_verify: u32 = 1 + smv.n_draft;
                     vc.active_len = m_verify;

@@ -1465,20 +1465,32 @@ pub fn requiredChainedScratchBytes(spec: MtpScratchSpec) u64 {
     _ = host_cur.allocTensor(&.{1}, .uint32) catch unreachable; // verify_nonfinite_flag
     _ = host_cur.allocTensor(&.{ 1, @intCast(@max(cfg.ple.ngram_size, 2)) }, .uint32) catch unreachable; // ple_prev_hist
 
-    // Fused commit Wave 1 (per-GDN-layer replay dummy_out on oQ4e + optional gather) + `encodeMtpCommit`
-    // transient scratch running at `prep.sc.persistent_end` BEFORE rewinding for `encodeMtpDraftChain`.
+    // Fused commit Wave 1 (per-GDN-layer replay dummy_out on oQ4e + optional gather / QSA concat)
+    // + `encodeMtpCommit` transient scratch running at `prep.sc.persistent_end` BEFORE rewinding
+    // for `encodeMtpDraftChain`.
     {
         var n_gdn: usize = 0;
+        var n_full: usize = 0;
         for (0..cfg.num_hidden_layers) |li| {
-            if (!cfg.isFullAttnLayer(@intCast(li))) n_gdn += 1;
+            if (cfg.isFullAttnLayer(@intCast(li))) {
+                n_full += 1;
+            } else {
+                n_gdn += 1;
+            }
         }
         const kh_i: i32 = @intCast(hc * h);
+        const qsa_hd_i: i32 = @intCast(@max(cfg.qsa.head_dim, 128));
+        const max_cat_i: i32 = @intCast(qsa_tail_worst + spec_decode.MAX_VERIFY_TOKENS);
         for (flat_opts) |fc_flat| {
             var w1 = ScratchCursor.initPlan();
             if (is_oq4e) {
                 for (0..n_gdn) |_| {
                     _ = w1.allocTensor(&.{ max_v, 4096 }, .bfloat16) catch unreachable;
                 }
+            }
+            for (0..n_full) |_| {
+                _ = w1.allocTensor(&.{ max_v, qsa_hd_i }, .bfloat16) catch unreachable; // optional kraw_contig
+                _ = w1.allocTensor(&.{ max_cat_i, qsa_hd_i }, .bfloat16) catch unreachable; // optional qsa cat_buf
             }
             _ = w1.allocTensor(&.{ max_v, kh_i }, .bfloat16) catch unreachable; // optional gathered verify_h_stream
             const cm_d: u32 = spec_decode.MAX_DRAFT_TOKENS;

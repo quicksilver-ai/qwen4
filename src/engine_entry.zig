@@ -204,6 +204,7 @@ pub const Qwen4EngineRuntime = struct {
     prompt_logits_dump_path: ?[]u8 = null,
     dump_poisoned: bool = false,
     last_fused_commit_draft_rounds: std.atomic.Value(u64) = .init(0),
+    last_fused_mtp_verify_consumed_rounds: std.atomic.Value(u64) = .init(0),
     test_before_commit_hook: ?TestBeforeCommitHook = null,
     test_before_commit_ctx: ?*anyopaque = null,
     test_prefill_all_logits_hook: ?TestPrefillAllLogitsHook = null,
@@ -1541,6 +1542,7 @@ pub const Qwen4EngineRuntime = struct {
 
     fn runOneRequest(self: *Qwen4EngineRuntime, req: *QueuedReq) void {
         self.last_fused_commit_draft_rounds.store(0, .release);
+        self.last_fused_mtp_verify_consumed_rounds.store(0, .release);
         var stats: Stats = .{};
         if (req.cancelled.load(.acquire)) {
             emitFinished(req.sink, req.id, .cancelled, &stats, Verdict.ok);
@@ -1918,6 +1920,7 @@ pub const Qwen4EngineRuntime = struct {
                     var tot_chain_ns: u64 = 0;
                     var tot_commit_ns: u64 = 0;
                     var fused_commit_draft_rounds: u64 = 0;
+                    var fused_mtp_verify_consumed_rounds: u64 = 0;
                     var spec_rounds: u64 = 0;
                     const trace_rounds = blk_tr: {
                         const raw = std.c.getenv("MLX_SERVE_QWEN4_MTP_ROUND_TRACE") orelse break :blk_tr false;
@@ -2205,6 +2208,7 @@ pub const Qwen4EngineRuntime = struct {
                             const pre = next_mtp_verified_opt.?;
                             next_mtp_verified_opt = null;
                             next_mtp_draft_opt = null;
+                            fused_mtp_verify_consumed_rounds += 1;
                             n_draft = pre.len;
                             @memcpy(draft_buf[0..n_draft], pre.tokens[0..n_draft]);
                             @memcpy(target_argmax[0 .. 1 + n_draft], pre.verify_argmax[0 .. 1 + n_draft]);
@@ -2748,6 +2752,7 @@ pub const Qwen4EngineRuntime = struct {
                         cur_root = next_root;
                     }
                     self.last_fused_commit_draft_rounds.store(fused_commit_draft_rounds, .release);
+                    self.last_fused_mtp_verify_consumed_rounds.store(fused_mtp_verify_consumed_rounds, .release);
                     if (stats.drafted > 0) {
                         const hit_pct = 100.0 * @as(f64, @floatFromInt(stats.accepted)) / @as(f64, @floatFromInt(stats.drafted));
                         const denom: f64 = @floatFromInt(@max(spec_rounds, 1));
@@ -3069,6 +3074,14 @@ pub fn lastFusedCommitDraftRoundsForTest(handle: *anyopaque) u64 {
     const rt = EngineHandles.acquireLive(handle) orelse return 0;
     defer EngineHandles.releaseLive(rt);
     return rt.last_fused_commit_draft_rounds.load(.acquire);
+}
+
+/// Returns the count of 1-sync `commitAndDraftVerifyNextMtp` rounds consumed by the most recent
+/// request on `handle` (incremented only inside the `next_mtp_verified_opt` consume branch).
+pub fn lastFusedMtpVerifyConsumedRoundsForTest(handle: *anyopaque) u64 {
+    const rt = EngineHandles.acquireLive(handle) orelse return 0;
+    defer EngineHandles.releaseLive(rt);
+    return rt.last_fused_mtp_verify_consumed_rounds.load(.acquire);
 }
 
 fn cContextFor(o: *const Open, out: *u32) callconv(.c) Verdict {
