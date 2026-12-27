@@ -39,6 +39,7 @@ const spec_decode = @import("shared/spec_decode.zig");
 const step_kernels = @import("shared/step_kernels.zig");
 const drafter_mtp = @import("shared/drafter_mtp.zig");
 const drafter_dflash2 = @import("shared/drafter_dflash2.zig");
+const gpu_token_ids = @import("shared/gpu_token_ids.zig");
 const served_capture = @import("shared/served_capture.zig");
 const TurnState = @import("turn_state.zig").TurnState;
 pub const served_aot = @import("qwen4_served_metallib");
@@ -2439,18 +2440,9 @@ pub const MetalExecutor = struct {
             }
         }
         for (sl.gdn_conv_states) |cs| @memset(cs.hostSlice(u16).?, 0);
-        if (sl.gdn_states_alt) |alts| {
-            for (alts) |st| {
-                if (st.raw.dtype == .bfloat16) {
-                    @memset(st.raw.hostSlice(u16).?, 0);
-                } else {
-                    @memset(st.raw.hostSlice(f32).?, 0.0);
-                }
-            }
-        }
-        if (sl.gdn_conv_states_alt) |calts| {
-            for (calts) |cs| @memset(cs.hostSlice(u16).?, 0);
-        }
+        // `gdn_states_alt` / `gdn_conv_states_alt` (30–60 MiB) are write-only on the first step
+        // after `gdn_buf_idx = @splat(0)`, and `logits_f32` (63.6 MiB) is overwritten before any
+        // read on `emit_logits = true`; skip their synchronous CPU memsets (qwen4#70).
         sl.gdn_buf_idx = @splat(0);
         // KV caches (`kv_k_caches`, `kv_v_caches`) and QSA pools/tails (`qsa_k_pools`, `qsa_k_raw_tails`)
         // are never read past `kv_pos` / `qsa_nb_cached` / `qsa_k_tail_lens`, so skipping the 640 MB
@@ -2460,7 +2452,6 @@ pub const MetalExecutor = struct {
         sl.ple_conv_valid = false;
         sl.ple_prev_toks = @splat(0);
         sl.ple_prev_valid = false;
-        @memset(sl.logits_f32.hostSlice(f32).?, 0.0);
         if (sl.verify_capture) |*vc| vc.clearActive();
         if (sl.mtp) |*ms| {
             ms.reset();
@@ -3819,18 +3810,18 @@ pub const MetalExecutor = struct {
         // 5. GPU finite check (zero 248K-float CPU scans!)
         if (nonfinite_flag.hostSlice(u32).?[0] != 0) return error.NonFiniteLogits;
 
+        // 6. Read ONLY tiny token ID arrays (`cap` draft tokens + `1 + cap` verify argmaxes)
+        const dids_s = draft_ids_gpu.hostSlice(i32) orelse return error.InvalidShape;
+        try gpu_token_ids.read(dids_s[1..][0..cap], self.cfg.vocab_size, out_draft_tokens);
+        const vam_s = verify_argmax_gpu.hostSlice(i32) orelse return error.InvalidShape;
+        try gpu_token_ids.read(vam_s[0..m_verify], self.cfg.vocab_size, out_verify_argmax);
+
         if (df2_pending_opt) |pp| {
             const ds = &self.dflash2_slots[slot];
             ds.* = pp.ds_after;
             ds.pending_append_rows = 0;
             ds.pending_append_first_pos = 0;
         }
-
-        // 6. Read ONLY tiny token ID arrays (`cap` draft tokens + `1 + cap` verify argmaxes)
-        const dids_s = draft_ids_gpu.hostSlice(i32) orelse return error.InvalidShape;
-        for (0..cap) |di| out_draft_tokens[di] = @intCast(dids_s[1 + di]);
-        const vam_s = verify_argmax_gpu.hostSlice(i32) orelse return error.InvalidShape;
-        for (0..m_verify) |vi| out_verify_argmax[vi] = @intCast(vam_s[vi]);
 
         if (drafter_kind == .mtp) {
             const ms = &sl.mtp.?;
@@ -3978,6 +3969,8 @@ pub const MetalExecutor = struct {
         const t_after_commit_ns = gpu_step.monotonicNowNs();
 
         if (nonfinite_flag.hostSlice(u32).?[0] != 0) return error.NonFiniteLogits;
+        const cands_s = out_cands_i32.hostSlice(i32).?;
+        try gpu_token_ids.check(cands_s, self.cfg.vocab_size);
 
         if (pending_opt) |pp| {
             ds.* = pp.ds_after;
@@ -3991,7 +3984,7 @@ pub const MetalExecutor = struct {
         eff_budget.min_nodes = @min(sel_cfg.budget.min_nodes, eff_budget.max_nodes);
         const tree = spec_tree.expandBestFirstTree(
             root_token,
-            out_cands_i32.hostSlice(i32).?,
+            cands_s,
             out_probs_f32.hostSlice(f32).?,
             @intCast(q_len - 1),
             @intCast(k_sel),
@@ -4298,7 +4291,7 @@ pub const MetalExecutor = struct {
 
         if (out_verify_argmax) |oa| {
             const vam_s = verify_argmax_gpu.?.hostSlice(i32) orelse return error.InvalidShape;
-            for (0..m_verify) |vi| oa[vi] = @intCast(vam_s[vi]);
+            try gpu_token_ids.read(vam_s[0..m_verify], self.cfg.vocab_size, oa);
         }
         if (out_verify_logits) |ol| {
             const v_len: usize = @intCast(self.cfg.vocab_size);
@@ -4310,8 +4303,8 @@ pub const MetalExecutor = struct {
             const n_out: usize = @as(usize, m_verify) * @as(usize, tk.k_req);
             const gv = tk_out_val.?.hostSlice(f32) orelse return error.InvalidShape;
             const gi = tk_out_idx.?.hostSlice(i32) orelse return error.InvalidShape;
+            try gpu_token_ids.readTopK(gi[0..n_out], self.cfg.vocab_size, tk.out_ids);
             @memcpy(tk.out_vals[0..n_out], gv[0..n_out]);
-            @memcpy(tk.out_ids[0..n_out], gi[0..n_out]);
         }
 
         const vc = &sl.verify_capture.?;
@@ -5111,7 +5104,14 @@ pub const MetalExecutor = struct {
             if (staged_next_opt != null) enc = &step.enc;
         }
         if (staged_next_opt) |sn| {
-            if (prof_mode != .phases) enc.memoryBarrierBuffers();
+            if (prof_mode != .phases) {
+                // Flush commit+append asynchronously so the GPU starts Wave 1 + QSA + append while
+                // CPU encodes the 5-layer DFlash2 selector draft; CB boundary orders ring writes (qwen4#70).
+                const cbs_before = step.total_cbs;
+                try step.flushAsync(&self.ctx);
+                if (step.total_cbs == cbs_before) enc.memoryBarrierBuffers();
+                enc = &step.enc;
+            }
             sc_cur.rewind(post_stage_off);
             const dw = &self.dflash2.?;
             if (prof_mode == .phases) {
@@ -5190,10 +5190,13 @@ pub const MetalExecutor = struct {
 
         // Check fused next-draft finiteness BEFORE mutating host slot cursors so `NonFiniteLogits`
         // never desyncs GPU slot state from `vtable.zig` (which skips `commitStep` on error).
-        const draft_nonfinite: bool = if (next_draft_opt != null)
-            (if (staged_next_opt) |sn| sn.nonfinite_flag.hostSlice(u32).?[0] != 0 else false)
-        else
-            false;
+        const draft_nonfinite: bool = blk_nf: {
+            if (next_draft_opt == null) break :blk_nf false;
+            const sn = staged_next_opt orelse break :blk_nf false;
+            if (sn.nonfinite_flag.hostSlice(u32).?[0] != 0) break :blk_nf true;
+            gpu_token_ids.check(sn.out_cands_i32.hostSlice(i32).?, self.cfg.vocab_size) catch break :blk_nf true;
+            break :blk_nf false;
+        };
         try finalizeCommitSlotCursors(
             sl,
             vc,
@@ -5734,7 +5737,6 @@ test "metal_executor: rewindSlotState(new_len=0) performs full reset including G
     try testing.expectEqual(@as(u32, 0), qsa_tl[0]);
     try testing.expect(!slots[0].ple_conv_valid);
     try testing.expect(!slots[0].ple_prev_valid);
-    try testing.expectEqual(@as(f32, 0.0), logits_storage[0]);
     try testing.expectEqual(@as(u32, 0), df2_slots[0].head);
     try testing.expectEqual(@as(u32, 0), df2_slots[0].ctx_len);
     try testing.expectEqual(@as(u32, 0), df2_slots[0].base_pos);

@@ -33,6 +33,7 @@ const spec_tree = @import("../shared/spec_tree.zig");
 const spec_decode = @import("../shared/spec_decode.zig");
 const step_kernels = @import("../shared/step_kernels.zig");
 const drafter_mtp = @import("../shared/drafter_mtp.zig");
+const gpu_token_ids = @import("../shared/gpu_token_ids.zig");
 const forward_plan = @import("forward_plan.zig");
 const gpu_step = @import("gpu_step.zig");
 const route_types = @import("types.zig");
@@ -1545,6 +1546,30 @@ pub fn encodeQsaScoreSelectTiledNax(
     }
 }
 
+/// RMSNorm + RoPE of the sparse-attention index query `[M, H, D]` -> `[1, H, M, D]`, for the
+/// path without a fused prep kernel. The norm rounds to BF16 once, as the fused kernels do.
+pub fn encodeIndexQueryNormRope(
+    dev: qs.Device,
+    pcache: *qs.PipelineCache,
+    enc: *qs.Encoder,
+    q_raw: qs.Tensor,
+    norm_w: qs.Tensor,
+    q_norm: qs.Tensor,
+    q_rot: qs.Tensor,
+    m: i32,
+    n_heads: i32,
+    head_dim: i32,
+    rope_dims: u32,
+    rope_theta: f32,
+    eps: f32,
+    offset: i32,
+) DataflowError!void {
+    const flat = [_]i32{ m * n_heads, head_dim };
+    try qs.ops.rmsNorm(dev, pcache, enc, try viewAs(q_raw, &flat, .bfloat16), norm_w, try viewAs(q_norm, &flat, .bfloat16), eps, .fast_lossless);
+    enc.memoryBarrierBuffers();
+    try qs.ops.rope(dev, pcache, enc, viewBhsdFromMhd(q_norm, m, n_heads, head_dim), q_rot, rope_dims, false, rope_theta, 1.0, offset, .mlx);
+}
+
 /// Tiles BF16 fallback QSA scoring (`encodeQsaScore` F32) and top-K block selection
 /// (`encodeQsaSelectTopK`) across query sub-chunks bounded by `qsa_scores.elemCount()`,
 /// staging per-head query slices into `qsa_q_staging` only when `tile_cap < m_u32`.
@@ -2006,6 +2031,7 @@ pub const StepScratchTensors = struct {
     mtp_two_s: ?qs.Tensor,
     // Pre-planned verify buffers (P31 + SLC Rank #5: reused across all full-attn layers, zero monotonic allocs).
     verify_tree_rope_angles: ?qs.Tensor,
+    verify_tree_rope_depths: ?qs.Tensor,
     verify_tree_gdn_parents: ?qs.Tensor,
     verify_tree_ple_taps: ?qs.Tensor,
     verify_qsa_ancb: ?qs.Tensor,
@@ -2204,6 +2230,7 @@ pub const StepScratchPlan = struct {
     embed_tok_i32: usize,
     affine_splitk_scratch: usize,
     verify_tree_rope_angles: usize,
+    verify_tree_rope_depths: usize,
     verify_tree_gdn_parents: usize,
     verify_tree_ple_taps: usize,
     verify_qsa_ancb: usize,
@@ -2453,6 +2480,7 @@ pub const StepScratchPlan = struct {
             .mtp_ones_lr = slots[self.mtp_ones_lr],
             .mtp_two_s = slots[self.mtp_two_s],
             .verify_tree_rope_angles = slots[self.verify_tree_rope_angles],
+            .verify_tree_rope_depths = slots[self.verify_tree_rope_depths],
             .verify_tree_gdn_parents = slots[self.verify_tree_gdn_parents],
             .verify_tree_ple_taps = slots[self.verify_tree_ple_taps],
             .verify_qsa_ancb = slots[self.verify_qsa_ancb],
@@ -2608,6 +2636,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
     const affine_splitk_scratch = plan.addInPhase("affine_splitk_scratch", &.{linear_dispatch.TRUNK_SPLITK_FLOATS}, .float32, spec.active_route == .oq4e, PHASE_PERSISTENT) catch unreachable;
     const is_verify_step = spec.regime == .tree_verify and spec.tokens_in_step <= spec_decode.MAX_VERIFY_TOKENS;
     const verify_tree_rope_angles = plan.addInPhase("verify_tree_rope_angles", &.{ m, 64 }, .float32, is_verify_step and has_attn_rope_angles, PHASE_PERSISTENT) catch unreachable;
+    const verify_tree_rope_depths = plan.addInPhase("verify_tree_rope_depths", &.{m}, .int32, is_verify_step and has_attn_rope_angles, PHASE_PERSISTENT) catch unreachable;
     const verify_tree_gdn_parents = plan.addInPhase("verify_tree_gdn_parents", &.{6 * m}, .int32, is_verify_step, PHASE_PERSISTENT) catch unreachable;
     const verify_tree_ple_taps = plan.addInPhase("verify_tree_ple_taps", &.{m * @as(i32, @intCast(@max(spec.ple_k_size, 2)))}, .int32, is_verify_step and spec.has_ple, PHASE_PERSISTENT) catch unreachable;
     const verify_qsa_ancb = plan.addInPhase("verify_qsa_ancb", &.{m}, .uint32, is_verify_step, PHASE_PERSISTENT) catch unreachable;
@@ -3053,6 +3082,7 @@ pub fn buildScratchBufferPlan(spec: StepScratchSpec) StepScratchPlan {
         .embed_tok_i32 = embed_tok_i32,
         .affine_splitk_scratch = affine_splitk_scratch,
         .verify_tree_rope_angles = verify_tree_rope_angles,
+        .verify_tree_rope_depths = verify_tree_rope_depths,
         .verify_tree_gdn_parents = verify_tree_gdn_parents,
         .verify_tree_ple_taps = verify_tree_ple_taps,
         .verify_qsa_ancb = verify_qsa_ancb,
@@ -4924,6 +4954,8 @@ pub const PreparedForwardStep = struct {
     verify_tree: ?spec_tree.SpecTree = null,
     is_branching_tree: bool = false,
     tree_rope_depth_angles: ?qs.Tensor = null,
+    tree_rope_depths: ?qs.Tensor = null,
+    tree_rope_n_depths: u32 = 0,
     tree_gdn_parents: ?qs.Tensor = null,
     tree_ple_taps: ?qs.Tensor = null,
     tree_qsa_ancb: ?qs.Tensor = null,
@@ -5372,6 +5404,8 @@ pub fn prepareForwardStepTreeWithCachedPle(
     // Stage all verify metadata (branching-tree AND linear-chain) into pre-planned `PHASE_PERSISTENT`
     // buffers BEFORE opening the Metal CommandBuffer (zero monotonic `scratch.allocTensor` in verify, P31).
     var tree_rope_depth_angles: ?qs.Tensor = null;
+    var tree_rope_depths: ?qs.Tensor = null;
+    var tree_rope_n_depths: u32 = 0;
     var tree_gdn_parents: ?qs.Tensor = null;
     var tree_ple_taps: ?qs.Tensor = null;
     var tree_qsa_ancb: ?qs.Tensor = null;
@@ -5388,6 +5422,17 @@ pub fn prepareForwardStepTreeWithCachedPle(
             const vt = verify_tree_opt.?;
             if (sc.attn_rope_angles != null and sc.attn_rope_probe != null) {
                 tree_rope_depth_angles = sc.verify_tree_rope_angles.?;
+                const rd = sc.verify_tree_rope_depths.?;
+                const rd_s = rd.hostSlice(i32).?;
+                var max_d: u32 = 0;
+                for (0..@as(usize, @intCast(m_u32))) |r| {
+                    const d: u32 = vt.depths[r];
+                    if (d >= m_u32) return error.InvalidShape;
+                    rd_s[r] = @intCast(d);
+                    if (d > max_d) max_d = d;
+                }
+                tree_rope_depths = rd;
+                tree_rope_n_depths = max_d + 1;
             }
             if (turbonax_gdn.verify_1disp.isServedTreeTl(m_u32)) {
                 const gtp = sc.verify_tree_gdn_parents.?;
@@ -5455,6 +5500,8 @@ pub fn prepareForwardStepTreeWithCachedPle(
         .verify_tree = if (verify_tree_opt) |vt| vt.* else null,
         .is_branching_tree = is_branching_tree,
         .tree_rope_depth_angles = tree_rope_depth_angles,
+        .tree_rope_depths = tree_rope_depths,
+        .tree_rope_n_depths = tree_rope_n_depths,
         .tree_gdn_parents = tree_gdn_parents,
         .tree_ple_taps = tree_ple_taps,
         .tree_qsa_ancb = tree_qsa_ancb,
@@ -5675,15 +5722,18 @@ pub fn encodeForwardStepIntoEncoder(
         if (sc.attn_rope_probe) |probe_t| {
             if (is_branching_tree) {
                 const depth_ang = prep.tree_rope_depth_angles.?;
-                const vt = &prep.verify_tree.?;
-                try qs.ops.rope(dev, pcache, enc, probe_t, try viewAs(depth_ang, &.{ 1, 1, m, 64 }, .float32), 64, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos), .mlx);
+                const depth_idx = prep.tree_rope_depths.?;
+                const n_depths: i32 = @intCast(prep.tree_rope_n_depths);
+                try qs.ops.rope(dev, pcache, enc, try viewAs(probe_t, &.{ 1, 1, n_depths, 64 }, .float32), try viewAs(depth_ang, &.{ 1, 1, n_depths, 64 }, .float32), 64, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos), .mlx);
                 enc.memoryBarrierBuffers();
-                for (0..@as(usize, @intCast(m_u32))) |r| {
-                    const d_idx: usize = @intCast(vt.depths[r]);
-                    const src_row = try viewAs(try depth_ang.advanceBytes(d_idx * 64 * 4), &.{ 1, 64 }, .float32);
-                    const dst_row = try viewAs(try ang_t.advanceBytes(r * 64 * 4), &.{ 1, 64 }, .float32);
-                    try qs.ops.copyStrided(dev, pcache, enc, src_row, dst_row);
-                }
+                _ = try qwen4_model.dispatch.encodeRowGatherF32(dev, pcache, enc, .{
+                    .src = try viewAs(depth_ang, &.{ n_depths, 64 }, .float32),
+                    .row_idx = depth_idx,
+                    .dst = try viewAs(ang_t, &.{ m, 64 }, .float32),
+                    .src_rows = @intCast(n_depths),
+                    .n_rows = m_u32,
+                    .width = 64,
+                });
                 enc.memoryBarrierBuffers();
             } else {
                 try qs.ops.rope(dev, pcache, enc, probe_t, try viewAs(ang_t, &.{ 1, 1, m, 64 }, .float32), 64, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos), .mlx);
@@ -7674,9 +7724,7 @@ pub fn encodeForwardStepIntoEncoder(
                             try qs.ops.stridedSliceCopyBf16(dev, pcache, enc, qsa_qk_raw, try viewAs(qsa_q_raw_t, &.{ m, qsa_q_dim }, .bfloat16), m_u32, qsa_nh + 1, 0, qsa_nh, qsa_hd);
                             enc.memoryBarrierBuffers();
                         }
-                        try qs.ops.rmsNorm(dev, pcache, enc, try viewAs(qsa_q_raw_t, &.{ m * @as(i32, @intCast(qsa_nh)), @intCast(qsa_hd) }, .bfloat16), f.idx_q_norm, try viewAs(qsa_q_norm_t, &.{ m * @as(i32, @intCast(qsa_nh)), @intCast(qsa_hd) }, .bfloat16), cfg.rms_norm_eps, .mlx);
-                        enc.memoryBarrierBuffers();
-                        try qs.ops.rope(dev, pcache, enc, viewBhsdFromMhd(qsa_q_norm_t, m, @intCast(qsa_nh), @intCast(qsa_hd)), qsa_q_rot, qsa_rope_dim, false, cfg.rope_theta, 1.0, @intCast(slot_state.kv_pos), .mlx);
+                        try encodeIndexQueryNormRope(dev, pcache, enc, qsa_q_raw_t, f.idx_q_norm, qsa_q_norm_t, qsa_q_rot, m, @intCast(qsa_nh), @intCast(qsa_hd), qsa_rope_dim, cfg.rope_theta, cfg.rms_norm_eps, @intCast(slot_state.kv_pos));
                         enc.memoryBarrierBuffers();
                     }
                     const k_pool_active = try viewAs(slot_state.qsa_k_pools[full_idx], &.{ @intCast(nb_after), @intCast(qsa_hd) }, .bfloat16);
@@ -9710,8 +9758,8 @@ pub fn executeForwardStepTreeWithTopKAndCachedPle(
         const n_out: usize = @as(usize, @intCast(meta.lm_rows)) * @as(usize, tk.k_req);
         const gv = tk_out_val.?.hostSlice(f32) orelse return error.InvalidShape;
         const gi = tk_out_idx.?.hostSlice(i32) orelse return error.InvalidShape;
+        try gpu_token_ids.readTopK(gi[0..n_out], cfg.vocab_size, tk.out_ids);
         @memcpy(tk.out_vals[0..n_out], gv[0..n_out]);
-        @memcpy(tk.out_ids[0..n_out], gi[0..n_out]);
     } else if (emit_logits) {
         const n_emitted: usize = @as(usize, @intCast(meta.lm_rows)) * @as(usize, @intCast(vocab));
         const lp = slot_state.logits_f32.hostSlice(f32) orelse return error.InvalidShape;

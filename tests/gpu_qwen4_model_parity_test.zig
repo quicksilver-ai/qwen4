@@ -2453,11 +2453,11 @@ test "qwen4_model live GPU: PleGateSigCore 0-ULP bit-exact vs CPU reference" {
         const g_sqrt = qs.bf16ToF32(qs.f32ToBf16(@sqrt(g_max)));
         const g_sign: f32 = if (g_sc > 0.0) 1.0 else if (g_sc < 0.0) -1.0 else 0.0;
         const g_signed = qs.bf16ToF32(qs.f32ToBf16(g_sqrt * g_sign));
-        const sig: f32 = if (g_signed >= 0.0)
-            1.0 / (1.0 + @exp(-g_signed))
-        else
-            @exp(g_signed) / (1.0 + @exp(g_signed));
-        const expected = qs.f32ToBf16(sig);
+        // Exact MLX Metal `Sigmoid<bfloat>` step-by-step BF16 rounding (Rule F8).
+        const ex_bf = qs.bf16ToF32(qs.f32ToBf16(@exp(@abs(g_signed))));
+        const den_bf = qs.bf16ToF32(qs.f32ToBf16(1.0 + ex_bf));
+        const y_u16 = qs.f32ToBf16(1.0 / den_bf);
+        const expected = if (g_signed < 0.0) y_u16 else qs.f32ToBf16(1.0 - qs.bf16ToF32(y_u16));
         if (out_u16[i] != expected) mismatches += 1;
     }
     try std.testing.expectEqual(@as(usize, 0), mismatches);
@@ -6607,6 +6607,47 @@ test "qwen4 D2+V1 GPU E2E: 1-CB runGreedySpeculativeRound with lm_head_q2 (V=204
     std.debug.print("[qwen4 D2+V1 Q2-G64 LM-Head E2E] PASS: V=2048 lm_head_q2 active, 100% parity vs separate & plain, 2x repeatable, cmd_bufs=1, rt_jit=0!\n", .{});
 }
 
+test "qwen4 #133 GPU: a drafted id at VOCAB and a NaN head row in a check step end with NonFiniteLogits" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    _ = setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "2", 1);
+    defer _ = unsetenv("MLX_SERVE_QWEN4_MTP_DEPTH");
+    const dir = "/tmp/qwen4_test_issue133_token_id_bound";
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    const VOCAB: u32 = 2048;
+    const cfg_json = try writeVerifyReady2LayerMtpPack(alloc, io, dir, VOCAB, true, 0x8000);
+    defer alloc.free(cfg_json);
+    const cfg = try qwen4.config.parseConfigJson(alloc, cfg_json);
+    var exec = try qwen4.metal_executor.MetalExecutor.init(alloc, dir, cfg, .hint8, 256, 64, 1, 2 * 1024 * 1024 * 1024, null, null);
+    defer exec.deinit();
+    try std.testing.expect(exec.weights.lm_head_q2 != null);
+
+    var tel: qwen4.call_telemetry.CallTelemetry = .{};
+    _ = try exec.runForwardStep(0, &.{ 13, 110, 207, 401, 789, 1371 }, .prefill, true, null, &tel);
+
+    var draft = [1]u32{0};
+    try std.testing.expectEqual(@as(u32, 1), try exec.draftStep(0, 42, 1, &draft));
+    const drafted = draft[0];
+    try std.testing.expect(drafted > 0);
+
+    // With the vocabulary lowered to the drafted id, the drafter returns exactly `VOCAB`.
+    exec.cfg.vocab_size = drafted;
+    draft[0] = 7;
+    try std.testing.expectError(error.NonFiniteLogits, exec.draftStep(0, 42, 1, &draft));
+    try std.testing.expectEqual(@as(u32, 7), draft[0]);
+    exec.cfg.vocab_size = drafted + 1;
+    try std.testing.expectEqual(@as(u32, 1), try exec.draftStep(0, 42, 1, &draft));
+    try std.testing.expectEqual(drafted, draft[0]);
+    exec.cfg.vocab_size = VOCAB;
+
+    // The Q2 table of the first pass was built at load, so this NaN is only in the exact HINT8 head.
+    exec.weights.lm_head.hint8.w_s.hostSlice(f32).?[drafted] = std.math.nan(f32);
+    const tree = try qwen4.spec_tree.SpecTree.fromLinearChain(42, &.{drafted});
+    var argmax: [2]u32 = @splat(0);
+    try std.testing.expectError(error.NonFiniteLogits, exec.verifySpeculativeTree(0, &tree, &argmax, null, &tel));
+}
+
 test "gpu-parity: M=1 HINT8 MoE decode Stage 1 + Stage 2 sum+shared vs f64 CPU oracle (256 & 2048/512) + fail-closed" {
     const alloc = std.testing.allocator;
     var ctx = try qs.Context.init(alloc);
@@ -10391,6 +10432,101 @@ test "qwen4 #11 regression (RED on pre-fix): oQ4e M=1 decode past 2051 tokens us
     try std.testing.expect(max_control_diff > 1e-3);
 }
 
+test "qwen4#155: the unfused index query norm has the bits of the fused prep kernels" {
+    var ctx = try qs.Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
+
+    const J: usize = 9856; // joined q/k/v/index row
+    const IDX_OFF: usize = 9216; // index query (4 x 128), then the index key (128)
+    const theta: f32 = 10_000_000.0;
+    const eps: f32 = 1e-6;
+
+    // Position 0 has no rotation, so all 128 dims show the norm. At other positions RoPE
+    // leaves dims 64..127 alone.
+    const Case = struct { m: i32, pos: i32, first_dim: usize };
+    for ([_]Case{
+        .{ .m = 1, .pos = 0, .first_dim = 0 },
+        .{ .m = 32, .pos = 2100, .first_dim = 64 },
+    }) |c| {
+        var arena = try ctx.createArena(16 * 1024 * 1024);
+        defer arena.deinit();
+        const m: usize = @intCast(c.m);
+
+        const joined = try arena.allocTensor(&.{ c.m, @intCast(J) }, .bfloat16);
+        const norm_256 = try arena.allocTensor(&.{256}, .bfloat16);
+        const norm_idx = try arena.allocTensor(&.{128}, .bfloat16);
+        const qk = try arena.allocTensor(&.{ 1, c.m, 640 }, .bfloat16);
+        const q_raw = try arena.allocTensor(&.{ c.m, 4, 128 }, .bfloat16);
+        const pos = try arena.allocTensor(&.{1}, .int32);
+        const angles = try arena.allocTensor(&.{ c.m, 64 }, .float32);
+
+        var rng = std.Random.DefaultPrng.init(0x155);
+        const r = rng.random();
+        for (joined.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16((r.float(f32) - 0.5) * 1.2);
+        for (norm_256.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(1.0);
+        for (norm_idx.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(0.8 + r.float(f32) * 0.4);
+        pos.hostSlice(i32).?[0] = c.pos;
+        for (0..m) |row| {
+            const src = joined.hostSlice(u16).?[row * J + IDX_OFF ..][0..640];
+            @memcpy(qk.hostSlice(u16).?[row * 640 ..][0..640], src);
+            @memcpy(q_raw.hostSlice(u16).?[row * 512 ..][0..512], src[0..512]);
+            for (0..64) |d| {
+                const freq = std.math.pow(f64, theta, -@as(f64, @floatFromInt(d % 32)) / 32.0);
+                const angle = @as(f64, @floatFromInt(@as(usize, @intCast(c.pos)) + row)) * freq;
+                angles.hostSlice(f32).?[row * 64 + d] = @floatCast(if (d < 32) @cos(angle) else @sin(angle));
+            }
+        }
+
+        const rot_shape = [_]i32{ 1, 4, c.m, 128 };
+        const joined_prep = try arena.allocTensor(&rot_shape, .bfloat16);
+        const index_prep = try arena.allocTensor(&rot_shape, .bfloat16);
+        const unfused = try arena.allocTensor(&rot_shape, .bfloat16);
+        const q_norm = try arena.allocTensor(&.{ c.m, 4, 128 }, .bfloat16);
+
+        var cb = try ctx.beginCommandBuffer(false);
+        var enc = try cb.beginCompute();
+        _ = try turbonax_qsa.encodeAttnPrepJoinedKrawIdxQ(ctx.dev, &ctx.pipelines, &enc, .{
+            .j_all = joined,
+            .qw = norm_256,
+            .kw = norm_256,
+            .angles = angles,
+            .iqw = norm_idx,
+            .oq = try arena.allocTensor(&.{ 1, 16, c.m, 256 }, .bfloat16),
+            .ok = try arena.allocTensor(&.{ 1, 2, c.m, 256 }, .bfloat16),
+            .ov = try arena.allocTensor(&.{ 1, 2, c.m, 256 }, .bfloat16),
+            .ok_raw = try arena.allocTensor(&.{ c.m, 128 }, .bfloat16),
+            .oq_idx = joined_prep,
+            .eps = eps,
+        });
+        _ = try turbonax_qsa.encodePrepIdxQ(ctx.dev, &ctx.pipelines, &enc, .{
+            .qk = qk,
+            .q_norm = norm_idx,
+            .pos = pos,
+            .out = index_prep,
+            .rope_dims = 64,
+            .rope_theta = theta,
+            .eps = eps,
+            .use_offset = true,
+            .offset = c.pos,
+        });
+        try qwen4.routes.forward_dataflow.encodeIndexQueryNormRope(ctx.dev, &ctx.pipelines, &enc, q_raw, norm_idx, q_norm, unfused, c.m, 4, 128, 64, theta, eps, c.pos);
+        enc.end();
+        _ = try cb.commitAndWait();
+
+        var diff_joined: usize = 0;
+        var diff_index: usize = 0;
+        for (unfused.hostSlice(u16).?, joined_prep.hostSlice(u16).?, index_prep.hostSlice(u16).?, 0..) |got, a, b, i| {
+            if (i % 128 < c.first_dim) continue;
+            diff_joined += @intFromBool(got != a);
+            diff_index += @intFromBool(got != b);
+        }
+        std.debug.print("[#155 m={d} pos={d}] values that differ: joined prep {d}, index prep {d}\n", .{ c.m, c.pos, diff_joined, diff_index });
+        try std.testing.expectEqual(@as(usize, 0), diff_joined);
+        try std.testing.expectEqual(@as(usize, 0), diff_index);
+    }
+}
+
 test "qwen4-1m: tiled QSA score+select bit-exact vs untiled on NAX INT8 and BF16 fallback paths" {
     const testing = std.testing;
     const fd = qwen4.routes.forward_dataflow;
@@ -13450,11 +13586,12 @@ test "gpu parity: gdn_prep_ple_nan — PleGateSigCore propagates NaN and stays 0
         const g_sqrt = qs.bf16ToF32(qs.f32ToBf16(@sqrt(g_max)));
         const g_sign: f32 = if (g_sc > 0.0) 1.0 else if (g_sc < 0.0) -1.0 else 0.0;
         const g_signed = qs.bf16ToF32(qs.f32ToBf16(g_sqrt * g_sign));
-        const sig: f32 = if (g_signed >= 0.0)
-            1.0 / (1.0 + @exp(-g_signed))
-        else
-            @exp(g_signed) / (1.0 + @exp(g_signed));
-        try std.testing.expectEqual(qs.f32ToBf16(sig), out_u16[i]);
+        // Exact MLX Metal `Sigmoid<bfloat>` step-by-step BF16 rounding (Rule F8).
+        const ex_bf = qs.bf16ToF32(qs.f32ToBf16(@exp(@abs(g_signed))));
+        const den_bf = qs.bf16ToF32(qs.f32ToBf16(1.0 + ex_bf));
+        const y_u16 = qs.f32ToBf16(1.0 / den_bf);
+        const expected = if (g_signed < 0.0) y_u16 else qs.f32ToBf16(1.0 - qs.bf16ToF32(y_u16));
+        try std.testing.expectEqual(expected, out_u16[i]);
     }
     try std.testing.expectEqual(qs.f32ToBf16(1.0), out_u16[254]);
     try std.testing.expectEqual(qs.f32ToBf16(0.0), out_u16[255]);

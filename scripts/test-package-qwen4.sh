@@ -63,7 +63,7 @@ repo, archive, listed = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3].spli
 with tarfile.open(archive, "r:gz") as tf:
     names = [m.name for m in tf.getmembers()]
     assert names == listed, f"archive has {names}, the script lists {listed}"
-    source = {p.relative_to(repo).as_posix(): p.read_bytes() for p in (repo / "recipes").rglob("*.yaml")}
+    source = {p.relative_to(repo).as_posix(): p.read_bytes() for p in (repo / "recipes").rglob("*") if p.suffix in (".yaml", ".yml")}
     packed = {n: tf.extractfile(n).read() for n in names if n.startswith("recipes/")}
     assert "recipes/metal/default.yaml" in source
     assert packed == source, f"packed recipes {sorted(packed)}, source tree {sorted(source)}"
@@ -130,6 +130,8 @@ cp "$ROOT/LICENSE" "$SANDBOX/LICENSE"
 cp "$ROOT/NOTICE" "$SANDBOX/NOTICE"
 cp "$ROOT/THIRD-PARTY-MLX.txt" "$SANDBOX/THIRD-PARTY-MLX.txt"
 cp -R "$ROOT/recipes" "$SANDBOX/recipes"
+# quickserve also loads recipes that end in .yml.
+cp "$ROOT/recipes/metal/default.yaml" "$SANDBOX/recipes/metal/other.yml"
 
 FIXTURES="$TMP/fixtures"
 mkdir -p "$FIXTURES"
