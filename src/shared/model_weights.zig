@@ -3343,7 +3343,7 @@ pub fn servesRows(w: *const LoadedQwen4Weights, cfg: config.Config, limits: Serv
     return true;
 }
 
-fn checkServable(w:*const LoadedQwen4Weights, cfg: config.Config, limits: ServeLimits, refusal_out: ?*Refusal) LoadModelError!void {
+fn checkServable(w: *const LoadedQwen4Weights, cfg: config.Config, limits: ServeLimits, refusal_out: ?*Refusal) LoadModelError!void {
     try validateExpertFormatAgainstWeights(w, cfg, refusal_out);
     var nb: [320]u8 = undefined;
     var lb: [256]u8 = undefined;
