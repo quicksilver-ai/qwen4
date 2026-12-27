@@ -680,12 +680,14 @@ fn runGdnNgqCheck(ctx: *qs.Context, m_tot: i32) !void {
     var cb = try ctx.beginCommandBuffer(false);
     defer cb.release();
     var enc = try cb.beginComputeConcurrent();
-    _ = try turbonax_gdn.encodeNormGateQuantPrefill(ctx.dev, &ctx.pipelines, &enc, .{
-        .y = y,
+    _ = try turbonax_gdn.encodeNormGateUnifiedQuant(ctx.dev, &ctx.pipelines, &enc, .{
+        .y_in = y,
         .z_buf = z_buf,
         .norm_w = norm_w,
-        .xq = xq_big,
-        .xs = xs_big,
+        .xq_out = xq_big,
+        .xs_out = xs_big,
+        .z_off = 8192,
+        .eps = 1e-6,
     });
     enc.end();
     _ = try cb.commitAndWait();
@@ -703,12 +705,14 @@ fn runGdnNgqCheck(ctx: *qs.Context, m_tot: i32) !void {
         const z_sl = try viewAt(z_buf, ru * 12288 * 2, &.{ bm, 12288 }, .bfloat16);
         const xq_sl = try viewAt(xq_ref, ru * 4096, &.{ bm, 4096 }, .int8);
         const xs_sl = try viewAt(xs_ref_t, 0, &.{ 16, bm }, .float32);
-        _ = try turbonax_gdn.encodeNormGateQuantPrefill(ctx.dev, &ctx.pipelines, &enc_t, .{
-            .y = y_sl,
+        _ = try turbonax_gdn.encodeNormGateUnifiedQuant(ctx.dev, &ctx.pipelines, &enc_t, .{
+            .y_in = y_sl,
             .z_buf = z_sl,
             .norm_w = norm_w,
-            .xq = xq_sl,
-            .xs = xs_sl,
+            .xq_out = xq_sl,
+            .xs_out = xs_sl,
+            .z_off = 8192,
+            .eps = 1e-6,
         });
         enc_t.end();
         _ = try cb_t.commitAndWait();
@@ -1084,7 +1088,7 @@ fn runFullAttnPrepSdpaCheck(ctx: *qs.Context, m_tot: i32) !void {
     const kvv_a = try arena.allocTensor(&.{ 1, 2, m_tot, 256 }, .bfloat16);
     const sdpa_a = try arena.allocTensor(&.{ 1, 16, m_tot, 256 }, .bfloat16);
 
-    // Path B: Tiled M=32 (`encodeAttnPrepJoinedKrawIdxQ` + `kvAppendPairBf16` + `mlx_sdpa_stock.dispatchFull`)
+    // Path B: Tiled M=32 (`encodeAttnPrepJoinedDirectKv` + `mlx_sdpa_stock.dispatchFull`)
     const probe = try arena.allocTensor(&.{ 1, 1, 32, 64 }, .float32);
     {
         const dst = probe.hostSlice(f32).?;
@@ -1095,8 +1099,6 @@ fn runFullAttnPrepSdpaCheck(ctx: *qs.Context, m_tot: i32) !void {
     }
     const angles = try arena.allocTensor(&.{ 32, 64 }, .float32);
     const q_rot_b = try arena.allocTensor(&.{ 1, 16, 32, 256 }, .bfloat16);
-    const k_rot_b = try arena.allocTensor(&.{ 1, 2, 32, 256 }, .bfloat16);
-    const v_b = try arena.allocTensor(&.{ 1, 2, 32, 256 }, .bfloat16);
     const qsa_k_b = try arena.allocTensor(&.{ 32, 128 }, .bfloat16);
     const qsa_q_b = try arena.allocTensor(&.{ 1, 4, 32, 128 }, .bfloat16);
     const kvk_b = try arena.allocTensor(&.{ 1, 2, m_tot, 256 }, .bfloat16);
@@ -1146,25 +1148,22 @@ fn runFullAttnPrepSdpaCheck(ctx: *qs.Context, m_tot: i32) !void {
         enc.memoryBarrierBuffers();
         const j_sl = try viewAt(qkvi, ru * 9856 * 2, &.{ bm, 9856 }, .bfloat16);
         const oq_sl = try viewAt(q_rot_b, 0, &.{ 1, 16, bm, 256 }, .bfloat16);
-        const ok_sl = try viewAt(k_rot_b, 0, &.{ 1, 2, bm, 256 }, .bfloat16);
-        const ov_sl = try viewAt(v_b, 0, &.{ 1, 2, bm, 256 }, .bfloat16);
         const okr_sl = try viewAt(qsa_k_b, 0, &.{ bm, 128 }, .bfloat16);
         const oqi_sl = try viewAt(qsa_q_b, 0, &.{ 1, 4, bm, 128 }, .bfloat16);
-        _ = try turbonax_qsa.encodeAttnPrepJoinedKrawIdxQ(ctx.dev, &ctx.pipelines, &enc, .{
+        _ = try turbonax_qsa.encodeAttnPrepJoinedDirectKv(ctx.dev, &ctx.pipelines, &enc, .{
             .j_all = j_sl,
             .qw = qn,
             .kw = kn,
             .angles = an_sl,
             .iqw = iqn,
             .oq = oq_sl,
-            .ok = ok_sl,
-            .ov = ov_sl,
+            .kv_k_cache = kvk_b,
+            .kv_v_cache = kvv_b,
             .ok_raw = okr_sl,
             .oq_idx = oqi_sl,
+            .kv_write_off = @intCast(row),
             .eps = 1e-6,
         });
-        enc.memoryBarrierBuffers();
-        try qs_ops.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc, ok_sl, ov_sl, kvk_b, kvv_b, @intCast(row));
         enc.memoryBarrierBuffers();
 
         var k_act = kvk_b;
@@ -1223,21 +1222,20 @@ fn runFullAttnPrepSdpaCheck(ctx: *qs.Context, m_tot: i32) !void {
             // Intentional defect: RoPE position offset reset to 0 on every chunk!
             try qs_ops.ops.rope(ctx.dev, &ctx.pipelines, &enc_b, pr_sl, try viewAt(an_sl, 0, &.{ 1, 1, bm, 64 }, .float32), 64, false, 10_000_000.0, 1.0, 0, .mlx);
             enc_b.memoryBarrierBuffers();
-            _ = try turbonax_qsa.encodeAttnPrepJoinedKrawIdxQ(ctx.dev, &ctx.pipelines, &enc_b, .{
+            _ = try turbonax_qsa.encodeAttnPrepJoinedDirectKv(ctx.dev, &ctx.pipelines, &enc_b, .{
                 .j_all = try viewAt(qkvi, ru * 9856 * 2, &.{ bm, 9856 }, .bfloat16),
                 .qw = qn,
                 .kw = kn,
                 .angles = an_sl,
                 .iqw = iqn,
                 .oq = try viewAt(q_rot_b, 0, &.{ 1, 16, bm, 256 }, .bfloat16),
-                .ok = try viewAt(k_rot_b, 0, &.{ 1, 2, bm, 256 }, .bfloat16),
-                .ov = try viewAt(v_b, 0, &.{ 1, 2, bm, 256 }, .bfloat16),
+                .kv_k_cache = kvk_bug,
+                .kv_v_cache = kvv_b,
                 .ok_raw = try viewAt(qsa_k_b, 0, &.{ bm, 128 }, .bfloat16),
                 .oq_idx = try viewAt(qsa_q_b, 0, &.{ 1, 4, bm, 128 }, .bfloat16),
+                .kv_write_off = @intCast(rb),
                 .eps = 1e-6,
             });
-            enc_b.memoryBarrierBuffers();
-            try qs_ops.ops.kvAppendPairBf16(ctx.dev, &ctx.pipelines, &enc_b, try viewAt(k_rot_b, 0, &.{ 1, 2, bm, 256 }, .bfloat16), try viewAt(v_b, 0, &.{ 1, 2, bm, 256 }, .bfloat16), kvk_bug, kvv_b, @intCast(rb));
             enc_b.memoryBarrierBuffers();
             rb += bm;
         }
@@ -1978,6 +1976,10 @@ fn encodeHybridH4lRange(
     dn_w: qs.Tensor,
     dn_m: qs.Tensor,
     dn_s_enb: qs.Tensor,
+    sgu_w: qs.Tensor,
+    sgu_s: qs.Tensor,
+    sdn_w: qs.Tensor,
+    sdn_s: qs.Tensor,
     out_sl: qs.Tensor,
     hyb_ae_buf: qs.Tensor,
     hyb_eo_buf: qs.Tensor,
@@ -1989,6 +1991,8 @@ fn encodeHybridH4lRange(
     y1_buf: qs.Tensor,
     mid_buf: qs.Tensor,
     y2_buf: qs.Tensor,
+    u_sw_buf: qs.Tensor,
+    u_act_buf: qs.Tensor,
 ) !void {
     const ta: i32 = m * 8;
     const ta_u32: u32 = @intCast(ta);
@@ -2004,47 +2008,75 @@ fn encodeHybridH4lRange(
     const y2 = try viewAt(y2_buf, 0, &.{ ta, 2048 }, .bfloat16);
 
     if (m <= 16) {
-        _ = try turbonax_nax_int8.moe_route_gate.encodeMoeGroupSmallMDesc(ctx.dev, &ctx.pipelines, enc, .{
-            .inds = inds_sl,
-            .active_exp = hyb_ae,
-            .exp_off = hyb_eo,
-            .num_active = hyb_na,
-            .sorted_pair = hyb_sp,
-        });
-        enc.memoryBarrierBuffers();
-        _ = try turbonax_nax_int8.hint4l_moe_grouped.encodeHint4lMoeGroupedS1(ctx.dev, &ctx.pipelines, enc, .{
-            .x_rot = x_rot_sl,
-            .w = gu_w,
-            .ms = gu_m,
-            .ws = gu_s_enb,
-            .active_exp = hyb_ae,
-            .exp_off = hyb_eo,
-            .num_active = hyb_na,
-            .sorted_pair = hyb_sp,
-            .y = y1,
-        });
-        enc.memoryBarrierBuffers();
-        _ = try turbonax_nax_int8.swiglu_rot.encodeSwigluRot(ctx.dev, &ctx.pipelines, enc, .{ .y1 = y1, .act_rot = mid });
-        enc.memoryBarrierBuffers();
-        _ = try turbonax_nax_int8.hint4l_moe_grouped.encodeHint4lMoeGroupedS2(ctx.dev, &ctx.pipelines, enc, .{
-            .x_rot = mid,
-            .w = dn_w,
-            .ms = dn_m,
-            .ws = dn_s_enb,
-            .active_exp = hyb_ae,
-            .exp_off = hyb_eo,
-            .num_active = hyb_na,
-            .sorted_pair = hyb_sp,
-            .scores = scores_2d_sl,
-            .y = y2,
-        });
-        enc.memoryBarrierBuffers();
-        _ = try turbonax_nax_int8.sum_topk_shared.encodeSumTopkShared(ctx.dev, &ctx.pipelines, enc, .{
-            .y_pairs = y2,
-            .shared = sh_down_sl,
-            .gate = sg_sl,
-            .out = out_sl,
-        });
+        const m_u32: u32 = @intCast(m);
+        const sw_elems: i32 = @intCast(turbonax_nax_int8.moe_unified.verifySwScratchElems(.hint4l, m_u32, 512, 512));
+        const act_elems: i32 = @intCast(turbonax_nax_int8.moe_unified.verifyActScratchElems(.hint4l, m_u32, 512, 512));
+        const sw_sl = try viewAt(u_sw_buf, 0, &.{sw_elems}, .float32);
+        const act_sl = try viewAt(u_act_buf, 0, &.{act_elems}, .bfloat16);
+        const scores_1d = try viewAt(scores_2d_sl, 0, &.{ta}, .bfloat16);
+        if (m_u32 == 1) {
+            _ = try turbonax_nax_int8.encodeMoeUnifiedDecodeS1(ctx.dev, &ctx.pipelines, enc, .{
+                .pack = .hint4l,
+                .k_dim = 2048,
+                .inter = 512,
+                .ns = 512,
+                .e_dim = 256,
+                .x_in = x_rot_sl,
+                .inds = inds_sl,
+                .w_q = gu_w,
+                .w_ms = gu_m,
+                .w_s = gu_s_enb,
+                .w_sgu = sgu_w,
+                .ws_sgu = sgu_s,
+                .sw_scratch_f32 = sw_sl,
+                .act_out = act_sl,
+            });
+            enc.memoryBarrierBuffers();
+            _ = try turbonax_nax_int8.encodeMoeUnifiedDecodeS2(ctx.dev, &ctx.pipelines, enc, .{
+                .pack = .hint4l,
+                .h_dim = 2048,
+                .inter = 512,
+                .ns = 512,
+                .e_dim = 256,
+                .act_in = act_sl,
+                .inds = inds_sl,
+                .scores = scores_1d,
+                .gate = sg_sl,
+                .w_q = dn_w,
+                .w_ms = dn_m,
+                .w_s = dn_s_enb,
+                .w_sdn = sdn_w,
+                .ws_sdn = sdn_s,
+                .out = out_sl,
+            });
+        } else {
+            _ = try turbonax_nax_int8.encodeMoeUnifiedVerify(ctx.dev, &ctx.pipelines, enc, .{
+                .pack = .hint4l,
+                .m_rows = m_u32,
+                .k_dim = 2048,
+                .h_dim = 2048,
+                .inter = 512,
+                .ns = 512,
+                .e_dim = 256,
+                .x_in = x_rot_sl,
+                .inds = inds_sl,
+                .scores = scores_1d,
+                .gate = sg_sl,
+                .w_gu_q = gu_w,
+                .w_gu_ms = gu_m,
+                .w_gu_s = gu_s_enb,
+                .w_sgu = sgu_w,
+                .ws_sgu = sgu_s,
+                .w_dn_q = dn_w,
+                .w_dn_ms = dn_m,
+                .w_dn_s = dn_s_enb,
+                .w_sdn = sdn_w,
+                .ws_sdn = sdn_s,
+                .sw_scratch_f32 = sw_sl,
+                .act_scratch = act_sl,
+                .out = out_sl,
+            });
+        }
         enc.memoryBarrierBuffers();
     } else {
         _ = try turbonax_nax_int8.moe_route_gate.encodeMoeGroupSmallMHybrid(ctx.dev, &ctx.pipelines, enc, .{
@@ -2121,7 +2153,8 @@ fn encodeHybridH4lRange(
 
 fn runMoeHybridH4lChecks(ctx: *qs.Context) !void {
     // Allocate 256 COMPLETELY DISTINCT HINT4L experts (varied weights + microscales + block scales)
-    // and test M = 64, 81, 82, 128 Hybrid vs BOTH tiled M = 32 Hybrid AND tiled M = 16 Grouped!
+    // plus real HINT8 shared expert weights, and test M = 64, 81, 82, 128 Hybrid vs BOTH tiled
+    // M = 32 Hybrid AND tiled M = 1..16 Form-2 Unified HINT4L (`encodeMoeUnifiedVerify`/`Decode`).
     var arena = try ctx.createArena(768 * 1024 * 1024);
     defer arena.deinit();
 
@@ -2131,12 +2164,20 @@ fn runMoeHybridH4lChecks(ctx: *qs.Context) !void {
     const dn_w = try arena.allocTensor(&.{ 256, 2048, 256 }, .uint8);
     const dn_m = try arena.allocTensor(&.{ 256, 2048, 2 }, .uint64);
     const dn_s_enb = try arena.allocTensor(&.{ 256, 2048, 2 }, .float32);
+    const sgu_w = try arena.allocTensor(&.{ 1024, 2048 }, .int8);
+    const sgu_s = try arena.allocTensor(&.{ 8, 1024 }, .float32);
+    const sdn_w = try arena.allocTensor(&.{ 2048, 512 }, .int8);
+    const sdn_s = try arena.allocTensor(&.{ 2, 2048 }, .float32);
     fillU8(gu_w, 0xB301);
     fillU64MicroscalesVaried(gu_m, 0xB302);
     fillF32Varied(gu_s_enb, 0xB303, 0.0015, 0.0007);
     fillU8(dn_w, 0xB304);
     fillU64MicroscalesVaried(dn_m, 0xB305);
     fillF32Varied(dn_s_enb, 0xB306, 0.0015, 0.0007);
+    fillI8(sgu_w, 0xB307);
+    fillF32Varied(sgu_s, 0xB308, 0.0015, 0.0005);
+    fillI8(sdn_w, 0xB309);
+    fillF32Varied(sdn_s, 0xB30A, 0.0015, 0.0005);
 
     const max_m: i32 = 128;
     const max_ta: i32 = max_m * 8;
@@ -2144,12 +2185,52 @@ fn runMoeHybridH4lChecks(ctx: *qs.Context) !void {
     const inds_all = try arena.allocTensor(&.{max_ta}, .uint32);
     const scores_all = try arena.allocTensor(&.{ max_m, 8 }, .bfloat16);
     const sg_all = try arena.allocTensor(&.{max_m}, .bfloat16);
+    const sh_gu_all = try arena.allocTensor(&.{ max_m, 1024 }, .bfloat16);
+    const sh_act_all = try arena.allocTensor(&.{ max_m, 512 }, .bfloat16);
     const sh_down_all = try arena.allocTensor(&.{ max_m, 2048 }, .bfloat16);
     fillBf16(x_rot_all.hostSlice(u16).?, 0xB310, 0.5);
     fillHotColdInds(inds_all.hostSlice(u32).?, @intCast(max_m), 0xB311);
     fillBf16Varied(scores_all, 0xB312, 0.125, 0.08);
     fillBf16(sg_all.hostSlice(u16).?, 0xB313, 1.0);
-    fillBf16(sh_down_all.hostSlice(u16).?, 0xB314, 0.3);
+    // Compute `sh_down_all` once from `(sgu_w, sgu_s, sdn_w, sdn_s)` so Hybrid (`SumTopkSharedInv`)
+    // and Form-2 Unified (`encodeMoeUnifiedVerify`) evaluate identical shared-expert outputs.
+    {
+        var sh_cb = try ctx.beginCommandBuffer(false);
+        defer sh_cb.release();
+        var sh_enc = try sh_cb.beginComputeConcurrent();
+        var r_sh: i32 = 0;
+        while (r_sh < max_m) {
+            const bm: i32 = @min(8, max_m - r_sh);
+            const ru: usize = @intCast(r_sh);
+            _ = try turbonax_nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &sh_enc, .{
+                .x_in = try viewAt(x_rot_all, ru * 2048 * 2, &.{ bm, 2048 }, .bfloat16),
+                .w_q = sgu_w,
+                .w_s = sgu_s,
+                .y_out = try viewAt(sh_gu_all, ru * 1024 * 2, &.{ bm, 1024 }, .bfloat16),
+            });
+            r_sh += bm;
+        }
+        sh_enc.memoryBarrierBuffers();
+        _ = try turbonax_nax_int8.swiglu_rot.encodeSwigluRot(ctx.dev, &ctx.pipelines, &sh_enc, .{
+            .y1 = sh_gu_all,
+            .act_rot = sh_act_all,
+        });
+        sh_enc.memoryBarrierBuffers();
+        r_sh = 0;
+        while (r_sh < max_m) {
+            const bm: i32 = @min(8, max_m - r_sh);
+            const ru: usize = @intCast(r_sh);
+            _ = try turbonax_nax_int8.encodeGemv(ctx.dev, &ctx.pipelines, &sh_enc, .{
+                .x_in = try viewAt(sh_act_all, ru * 512 * 2, &.{ bm, 512 }, .bfloat16),
+                .w_q = sdn_w,
+                .w_s = sdn_s,
+                .y_out = try viewAt(sh_down_all, ru * 2048 * 2, &.{ bm, 2048 }, .bfloat16),
+            });
+            r_sh += bm;
+        }
+        sh_enc.end();
+        _ = try sh_cb.commitAndWait();
+    }
 
     const out_big = try arena.allocTensor(&.{ max_m, 2048 }, .bfloat16);
     const out_ref32 = try arena.allocTensor(&.{ max_m, 2048 }, .bfloat16);
@@ -2166,6 +2247,8 @@ fn runMoeHybridH4lChecks(ctx: *qs.Context) !void {
     const y1_buf = try arena.allocTensor(&.{ max_ta, 1024 }, .bfloat16);
     const mid_buf = try arena.allocTensor(&.{ max_ta, 512 }, .bfloat16);
     const y2_buf = try arena.allocTensor(&.{ max_ta, 2048 }, .bfloat16);
+    const u_sw_buf = try arena.allocTensor(&.{@intCast(turbonax_nax_int8.moe_unified.verifySwScratchElems(.hint4l, 16, 512, 512))}, .float32);
+    const u_act_buf = try arena.allocTensor(&.{@intCast(turbonax_nax_int8.moe_unified.verifyActScratchElems(.hint4l, 16, 512, 512))}, .bfloat16);
 
     for ([_]i32{ 64, 81, 82, 128 }) |m_tot| {
         var cb = try ctx.beginCommandBuffer(false);
@@ -2186,6 +2269,10 @@ fn runMoeHybridH4lChecks(ctx: *qs.Context) !void {
             dn_w,
             dn_m,
             dn_s_enb,
+            sgu_w,
+            sgu_s,
+            sdn_w,
+            sdn_s,
             try viewAt(out_big, 0, &.{ m_tot, 2048 }, .bfloat16),
             hyb_ae_buf,
             hyb_eo_buf,
@@ -2197,20 +2284,18 @@ fn runMoeHybridH4lChecks(ctx: *qs.Context) !void {
             y1_buf,
             mid_buf,
             y2_buf,
+            u_sw_buf,
+            u_act_buf,
         );
 
-        for ([_]struct { tile: i32, dst: qs.Tensor, keep_grouped_min: bool }{
-            .{ .tile = 32, .dst = out_ref32, .keep_grouped_min = false },
-            .{ .tile = 16, .dst = out_ref16, .keep_grouped_min = true },
+        for ([_]struct { tile: i32, dst: qs.Tensor }{
+            .{ .tile = 32, .dst = out_ref32 },
+            .{ .tile = 16, .dst = out_ref16 },
         }) |ref_cfg| {
             var row: i32 = 0;
             while (row < m_tot) {
                 const rem = m_tot - row;
-                // Keep every ref16 tile inside HINT4L Grouped's [13, 16] contract domain.
-                const bm: i32 = if (ref_cfg.keep_grouped_min and rem > 16 and rem < 29)
-                    @divTrunc(rem, 2)
-                else
-                    @min(ref_cfg.tile, rem);
+                const bm: i32 = @min(ref_cfg.tile, rem);
                 const ru: usize = @intCast(row);
                 try encodeHybridH4lRange(
                     ctx,
@@ -2227,6 +2312,10 @@ fn runMoeHybridH4lChecks(ctx: *qs.Context) !void {
                     dn_w,
                     dn_m,
                     dn_s_enb,
+                    sgu_w,
+                    sgu_s,
+                    sdn_w,
+                    sdn_s,
                     try viewAt(ref_cfg.dst, ru * 2048 * 2, &.{ bm, 2048 }, .bfloat16),
                     hyb_ae_buf,
                     hyb_eo_buf,
@@ -2238,6 +2327,8 @@ fn runMoeHybridH4lChecks(ctx: *qs.Context) !void {
                     y1_buf,
                     mid_buf,
                     y2_buf,
+                    u_sw_buf,
+                    u_act_buf,
                 );
                 row += bm;
             }
@@ -2245,8 +2336,8 @@ fn runMoeHybridH4lChecks(ctx: *qs.Context) !void {
         enc.end();
         _ = try cb.commitAndWait();
 
-        // Derived relative bound for HINT4L Hybrid vs tiled M=32 Hybrid and M=13..16 Grouped:
-        // Hot tiles (>=4 tokens/expert) use 4-row NAX accumulation order vs per-row Cold/Grouped
+        // Derived relative bound for HINT4L Hybrid vs tiled M=32 Hybrid and M=1..16 Form-2 Unified:
+        // Hot tiles (>=4 tokens/expert) use 4-row NAX accumulation order vs per-row Cold/Unified
         // accumulation before BF16 cast -> <= 3 BF16 ULPs of peak output magnitude.
         const out_big_v = try viewAt(out_big, 0, &.{ m_tot, 2048 }, .bfloat16);
         const out_ref32_v = try viewAt(out_ref32, 0, &.{ m_tot, 2048 }, .bfloat16);
@@ -2256,7 +2347,7 @@ fn runMoeHybridH4lChecks(ctx: *qs.Context) !void {
         const mag = @max(maxMagBf16(out_ref32_v), 1e-3);
         const bound = 3.0 * BF16_ULP * mag;
         var lbl: [112]u8 = undefined;
-        const s = std.fmt.bufPrint(&lbl, "MOE_HYBRID_H4L M={d} (vs32={d:.5} vs16grp={d:.5} mag={d:.3})", .{ m_tot, d32, d16, mag }) catch "MOE_HYBRID_H4L";
+        const s = std.fmt.bufPrint(&lbl, "MOE_HYBRID_H4L M={d} (vs32={d:.5} vs16uni={d:.5} mag={d:.3})", .{ m_tot, d32, d16, mag }) catch "MOE_HYBRID_H4L";
         try expectClose(s, @max(d32, d16), bound, true);
 
         // Inline defect-rejection proof (once, on M=82):
@@ -2284,6 +2375,10 @@ fn runMoeHybridH4lChecks(ctx: *qs.Context) !void {
                 dn_w,
                 dn_m,
                 dn_s_enb,
+                sgu_w,
+                sgu_s,
+                sdn_w,
+                sdn_s,
                 out_bug,
                 hyb_ae_buf,
                 hyb_eo_buf,
@@ -2295,6 +2390,8 @@ fn runMoeHybridH4lChecks(ctx: *qs.Context) !void {
                 y1_buf,
                 mid_buf,
                 y2_buf,
+                u_sw_buf,
+                u_act_buf,
             );
             enc_b.end();
             _ = try cb_b.commitAndWait();

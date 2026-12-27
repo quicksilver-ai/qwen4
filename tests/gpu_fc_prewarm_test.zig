@@ -231,10 +231,13 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         const n_h8 = try warmModelFixedFcPipelines(ctx.dev, &pcache, cfg, &w, null);
         const t1 = gpu_step.monotonicNowNs();
         const rt1 = runtimeCompileCount(ctx.dev);
-        // Verify every active unified HINT8 graph across MoE (33), GDN (19), QSA (10), and HC (L1+L2 M=1..8)
+        // Verify every active unified HINT8 graph across MoE (policy-derived max_m=4: 9), GDN (19), QSA (9), and HC (L1+L2 M=1..8)
         // is ALREADY cached with zero additional PSO creations.
         const count_after_h8 = pcache.count();
-        _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &pcache, .hint8, moe_spec);
+        var moe_spec_h8 = moe_spec;
+        moe_spec_h8.max_m = forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint8);
+        const h8_moe_warmed = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &pcache, .hint8, moe_spec_h8);
+        try testing.expectEqual(@as(u32, 1 + 2 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint8)), h8_moe_warmed);
         _ = try turbonax_gdn.prewarmNormGateUnifiedBf16Fc(ctx.dev, &pcache, .{ .hv = 32, .head_dim = 128, .z_off = 0, .z_stride = 4096, .eps_bits = eps_bits });
         _ = try turbonax_gdn.prewarmNormGateUnifiedBf16Fc(ctx.dev, &pcache, .{ .hv = 32, .head_dim = 128, .z_off = 8192, .z_stride = 12288, .eps_bits = eps_bits });
         _ = try turbonax_gdn.prewarmNormGateUnifiedRotFc(ctx.dev, &pcache, .{ .hv = 32, .z_off = 0, .z_stride = 4096, .eps_bits = eps_bits });
@@ -256,10 +259,9 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         for ([_]u32{ 64, 65 }) |ns| {
             _ = try turbonax_qsa.prewarmDecodeMergeGate(ctx.dev, &pcache, .fwht256_rot, turbonax_qsa.qsa_unified.JOINED_Q_STRIDE, .raw_exact_exp, ns);
         }
-        for ([_]u32{ 1, 8 }) |rpt| {
-            _ = try turbonax_qsa.prewarmAttnGateEpilogue(ctx.dev, &pcache, .fwht256_rot, turbonax_qsa.qsa_unified.JOINED_Q_STRIDE, .raw_exact_exp, rpt);
+        for (forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true)) |ge| {
+            _ = try turbonax_qsa.prewarmAttnGateEpilogue(ctx.dev, &pcache, ge.epi, turbonax_qsa.qsa_unified.JOINED_Q_STRIDE, ge.gate_mode, ge.rpt);
         }
-        _ = try turbonax_qsa.prewarmAttnGateEpilogue(ctx.dev, &pcache, .fwht256_quant_i8, turbonax_qsa.qsa_unified.JOINED_Q_STRIDE, .raw_fast_exp, 8);
         _ = try turbonax_qsa.prewarmDenseSdpaUnifiedChains(ctx.dev, &pcache, .plan1, false, false);
         _ = try turbonax_qsa.prewarmDenseSdpaUnifiedChains(ctx.dev, &pcache, .plan1, false, true);
         _ = try turbonax_qsa.prewarmDenseSdpaUnifiedChains(ctx.dev, &pcache, .plan1, true, true);
@@ -274,10 +276,18 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
             }
         }
         try testing.expectEqual(count_after_h8, pcache.count());
-        const expected_h8: usize = if (forward_dataflow.q2RerankK32Enabled()) 275 else 273;
+        // Derive expected HINT8 prewarm count from serving policy helpers (non-policy base + MoE Form 2 + QSA gate epi):
+        // base = 237 (239 with k32), MoE = 1 + 2 * maxUnifiedM(.hint8) (=9, dropping 24 unused M=5..16 pipelines),
+        // QSA gate epi = gateEpiloguePrewarmSpecs(true).len (=2, dropping unused .fwht256_quant_i8).
+        const h8_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 239 else 237;
+        const expected_h8: usize = h8_base +
+            @as(usize, 1 + 2 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint8)) +
+            forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;
         try testing.expectEqual(expected_h8, n_h8);
         if (served_aot.enabled) try testing.expectEqual(rt0, rt1);
-        std.debug.print("[qwen4-208-warm] HINT8: fc_warmed={d} fc_warm_ms={d:.2} rt_jit={d}\n", .{ n_h8, gpu_step.elapsedMs(t0, t1), rt1 -| rt0 });
+        std.debug.print("[qwen4-208-warm] HINT8: fc_warmed={d} (moe_max_m={d}) fc_warm_ms={d:.2} rt_jit={d}\n", .{
+            n_h8, moe_spec_h8.max_m, gpu_step.elapsedMs(t0, t1), rt1 -| rt0,
+        });
     }
 
     // 2. HINT4L synthetic Qwen4-35B-A3B real-pack layout (HINT4L experts + HINT8 shared expert & HC + BF16 router, Q2 LM head)
@@ -387,7 +397,10 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         const t1 = gpu_step.monotonicNowNs();
         const rt1 = runtimeCompileCount(ctx.dev);
         const count_after_h4l = pcache.count();
-        _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &pcache, .hint4l, moe_spec);
+        var moe_spec_h4l = moe_spec;
+        moe_spec_h4l.max_m = forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4l);
+        const h4l_moe_warmed = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &pcache, .hint4l, moe_spec_h4l);
+        try testing.expectEqual(@as(u32, 1 + 2 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4l)), h4l_moe_warmed);
         var m_hc: u32 = 1;
         while (m_hc <= 8) : (m_hc += 1) {
             for ([_]bool{ false, true }) |wi| {
@@ -398,10 +411,16 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
             }
         }
         try testing.expectEqual(count_after_h4l, pcache.count());
-        const expected_h4l: usize = if (forward_dataflow.q2RerankK32Enabled()) 273 else 271;
+        // Derive expected HINT4L prewarm count from serving policy helpers (2 fewer legacy hint8_moe tasks than HINT8 base).
+        const h4l_base: usize = if (forward_dataflow.q2RerankK32Enabled()) 237 else 235;
+        const expected_h4l: usize = h4l_base +
+            @as(usize, 1 + 2 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.hint4l)) +
+            forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true).len;
         try testing.expectEqual(expected_h4l, n_h4l);
         if (served_aot.enabled) try testing.expectEqual(rt0, rt1);
-        std.debug.print("[qwen4-208-warm] HINT4L: fc_warmed={d} fc_warm_ms={d:.2} rt_jit={d}\n", .{ n_h4l, gpu_step.elapsedMs(t0, t1), rt1 -| rt0 });
+        std.debug.print("[qwen4-208-warm] HINT4L: fc_warmed={d} (moe_max_m={d}) fc_warm_ms={d:.2} rt_jit={d}\n", .{
+            n_h4l, moe_spec_h4l.max_m, gpu_step.elapsedMs(t0, t1), rt1 -| rt0,
+        });
     }
 
     // 3. oQ4e synthetic Qwen4-35B-A3B real-pack layout (Q4-G64 experts + Q8-G128 shared + Q8-G64 HC/attn + BF16 router)
@@ -490,15 +509,18 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         // Verify every active unified oQ4e graph across MoE (6), GDN (2), QSA (9), and HC (L1+L2 .q8g64 M=1..8)
         // is ALREADY cached with zero additional PSO creations.
         const count_after_oq = pcache.count();
-        _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &pcache, .oq4e, moe_spec);
+        var moe_spec_oq = moe_spec;
+        moe_spec_oq.max_m = forward_dataflow.MoeServingPolicy.maxUnifiedM(.oq4e);
+        const oq_moe_warmed = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &pcache, .oq4e, moe_spec_oq);
+        try testing.expectEqual(@as(u32, 2 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.oq4e) + 4), oq_moe_warmed);
         _ = try turbonax_gdn.prewarmNormGateUnifiedBf16Fc(ctx.dev, &pcache, .{ .hv = 32, .head_dim = 128, .z_off = 0, .z_stride = 4096, .eps_bits = eps_bits });
         _ = try turbonax_gdn.prewarmNormGateUnifiedBf16Fc(ctx.dev, &pcache, .{ .hv = 32, .head_dim = 128, .z_off = 8192, .z_stride = 12288, .eps_bits = eps_bits });
         _ = try turbonax_qsa.prewarmPoolKPrepWithTail(ctx.dev, &pcache, 4, @min(@as(u32, 128), oq_cfg.rotaryDims()));
         for ([_]u32{ 64, 65 }) |ns| {
             _ = try turbonax_qsa.prewarmDecodeMergeGate(ctx.dev, &pcache, .bf16, turbonax_qsa.qsa_unified.OUT_DIM, .pre_sigmoid_bf16, ns);
         }
-        for ([_]u32{ 1, 8 }) |rpt| {
-            _ = try turbonax_qsa.prewarmAttnGateEpilogue(ctx.dev, &pcache, .bf16, turbonax_qsa.qsa_unified.OUT_DIM, .pre_sigmoid_bf16, rpt);
+        for (forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(false)) |ge| {
+            _ = try turbonax_qsa.prewarmAttnGateEpilogue(ctx.dev, &pcache, ge.epi, turbonax_qsa.qsa_unified.OUT_DIM, ge.gate_mode, ge.rpt);
         }
         _ = try turbonax_qsa.prewarmDenseSdpaUnifiedChains(ctx.dev, &pcache, .plan1, false, false);
         _ = try turbonax_qsa.prewarmDenseSdpaUnifiedChains(ctx.dev, &pcache, .plan2, false, false);
@@ -514,12 +536,18 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
             }
         }
         try testing.expectEqual(count_after_oq, pcache.count());
-        // Exact oQ4e route count: 2 legacy q4_moe + 3 q8_single + 2 q8_group4_m1 + 1 qsa_decode_parts
-        // + 1 qsa_prep_idx_q + 4 qsa_select_packed
-        // + 6 moe_unified(.oq4e Form 1) + 2 gdn_norm_gate_u_bf16 + 9 qsa_unified + 22 hc_unified(.q8g64: 16 L1 + 6 L2).
-        try testing.expectEqual(@as(usize, 52), n_oq);
+        // Derive expected oQ4e prewarm count from serving policy helpers:
+        // base = 44 (2 q4_moe + 3 q8_single + 2 q8_group4_m1 + 1 qsa_decode_parts + 1 qsa_prep_idx_q
+        // + 4 qsa_select_packed + 2 gdn_norm_gate_u_bf16 + 7 other qsa_unified + 22 hc_unified),
+        // MoE Form 1 = 2 * maxUnifiedM(.oq4e) + 4 (=6), QSA gate epi = gateEpiloguePrewarmSpecs(false).len (=2).
+        const expected_oq: usize = 44 +
+            @as(usize, 2 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.oq4e) + 4) +
+            forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(false).len;
+        try testing.expectEqual(expected_oq, n_oq);
         if (served_aot.enabled) try testing.expectEqual(rt0, rt1);
-        std.debug.print("[qwen4-208-warm] oQ4e: fc_warmed={d} fc_warm_ms={d:.2} rt_jit={d}\n", .{ n_oq, gpu_step.elapsedMs(t0, t1), rt1 -| rt0 });
+        std.debug.print("[qwen4-208-warm] oQ4e: fc_warmed={d} (moe_max_m={d}) fc_warm_ms={d:.2} rt_jit={d}\n", .{
+            n_oq, moe_spec_oq.max_m, gpu_step.elapsedMs(t0, t1), rt1 -| rt0,
+        });
     }
     _ = q4Lin;
 }
@@ -2386,6 +2414,8 @@ test "MetalExecutor: served steps (M=1..16, M=64, MTP observe+draft, DFlash2) on
 
         const RunHint8 = struct {
             logits_m12: [SERVED_TEST_VOCAB]f32,
+            logits_verify_lt800: [SERVED_TEST_VOCAB]f32,
+            logits_verify_ge800: [SERVED_TEST_VOCAB]f32,
             logits_df2: [SERVED_TEST_VOCAB]f32,
             logits_sparse: [SERVED_TEST_VOCAB]f32,
             mtp_draft: [4]u32,
@@ -2398,6 +2428,8 @@ test "MetalExecutor: served steps (M=1..16, M=64, MTP observe+draft, DFlash2) on
             ) !@This() {
                 var out: @This() = .{
                     .logits_m12 = undefined,
+                    .logits_verify_lt800 = undefined,
+                    .logits_verify_ge800 = undefined,
                     .logits_df2 = undefined,
                     .logits_sparse = undefined,
                     .mtp_draft = @splat(0),
@@ -2406,22 +2438,54 @@ test "MetalExecutor: served steps (M=1..16, M=64, MTP observe+draft, DFlash2) on
                 var tel: qwen4.call_telemetry.CallTelemetry = .{};
                 var toks64: [64]u32 = undefined;
                 for (&toks64, 0..) |*t, i| t.* = @intCast((i % 250) + 1);
+                const verify_draft = [_]u32{ 31, 37, 41, 43, 47, 53, 59 };
 
                 ex.dflash2 = null;
                 ex.dflash2_slots = &.{};
                 ex.resetSlotStateForce(0);
 
-                // 1. M = 64 prefill (exercises GdnNormGateUnifiedQuant, AttnGateEpilogue quant_i8, QuantB256, MTP observe).
+                // 1. M = 64 prefill (exercises GdnNormGateUnifiedQuant, encodeAttnGateMulQuantPrefill, QuantB256, MTP observe).
                 _ = try ex.runForwardStep(0, &toks64, .prefill, true, null, &tel);
 
                 // 2. Every width M = 1..16 (covers M=1 decode, M=2..8 unified verify/HC/MoE, M=9..12 GEMV+sliced unified,
-                //    M=13..16 sliced unified MoE/HC + GDN quant/norm-gate).
+                //    M=13..16 sliced unified MoE/HC + GDN quant/norm-gate + encodeAttnGateMulQuantPrefill).
                 var width: usize = 1;
                 while (width <= 16) : (width += 1) {
                     _ = try ex.runForwardStep(0, toks64[0..width], if (width == 1) .decode_batch else .prefill, true, null, &tel);
                 }
                 const r_m12 = @as([*]const f32, @ptrCast(@alignCast(ex.logitsRowPtr(0, 0).?)))[0..SERVED_TEST_VOCAB];
                 @memcpy(&out.logits_m12, r_m12);
+
+                // 2b. Real read-only `.tree_verify` (`verifyLinearChain`) across ALL verify widths M = 2..8
+                //     at `kv_pos < 800` (hits HINT8 MoE 4/5 policy boundary + legacy dense SDPA for M=2..5 + unified dense M=6..8).
+                for (1..verify_draft.len + 1) |d_len| {
+                    _ = try ex.verifyLinearChain(0, 11, verify_draft[0..d_len], null, &tel);
+                    if (d_len == 4) {
+                        const r_v = @as([*]const f32, @ptrCast(@alignCast(ex.logitsRowPtr(0, 4).?)))[0..SERVED_TEST_VOCAB];
+                        @memcpy(&out.logits_verify_lt800, r_v);
+                    }
+                }
+
+                // 2c. Real read-only `.tree_verify` (`verifyLinearChain`) across ALL verify widths M = 2..8
+                //     at `kv_pos == 800` (crosses the QSA dense 799/800 cutoff: M=2..4 & 6..8 unified dense SDPA,
+                //     M=5 legacy dense SDPA + HINT8 small-M MoE).
+                ex.resetSlotStateForce(0);
+                @memset(ex.slot_states[0].kv_k_caches[0].hostSlice(u16).?, 0);
+                @memset(ex.slot_states[0].kv_v_caches[0].hostSlice(u16).?, 0);
+                @memset(ex.slot_states[0].qsa_k_pools[0].hostSlice(u16).?, 0);
+                ex.slot_states[0].kv_pos = forward_dataflow.QsaServingPolicy.HINT_DENSE_KV_CUTOFF;
+                ex.slot_states[0].qsa_nb_cached[0] = forward_dataflow.QsaServingPolicy.HINT_DENSE_KV_CUTOFF / 4;
+                for (1..verify_draft.len + 1) |d_len| {
+                    _ = try ex.verifyLinearChain(0, 13, verify_draft[0..d_len], null, &tel);
+                    if (d_len == 3) {
+                        const r_v = @as([*]const f32, @ptrCast(@alignCast(ex.logitsRowPtr(0, 3).?)))[0..SERVED_TEST_VOCAB];
+                        @memcpy(&out.logits_verify_ge800, r_v);
+                    }
+                }
+
+                // Restore clean post-prefill state for MTP speculative round.
+                ex.resetSlotStateForce(0);
+                _ = try ex.runForwardStep(0, &toks64, .prefill, true, null, &tel);
 
                 // 3. MTP greedy speculative round (MTP observe + MTP draft chain + verify + commit).
                 var verify_toks: [5]u32 = @splat(0);
@@ -2443,9 +2507,10 @@ test "MetalExecutor: served steps (M=1..16, M=64, MTP observe+draft, DFlash2) on
                 const df2_commit = [_]u32{ 23, out.df2_draft[0] };
                 try ex.commitSpeculativeRound(0, 1, &df2_commit, null, &tel);
 
-                // 5. Sparse prefill M=66 (prefill_1a m=65 > HC_DEC_MAX_M=64, kv_pos=2052 >= budget+ratio) + sparse decode M=1:
+                // 5. Sparse prefill M=66 (prefill_1a m=65 > HC_DEC_MAX_M=64, kv_pos=2052 >= budget+ratio) + sparse decode M=1
+                //    + sparse verify M=4 & M=5 (across HINT8 MoE 4/5 boundary in sparse QSA regime):
                 //    exercises HcSiluQuantRfPartCore (both with_inj=true & with_inj=false),
-                //    QsaPrepIdxQCore (qk_s1=640, pos_s0=1), and QsaSelectPackedCore (.f16_t128_k512_d8 + .f32_t512_k512_d11).
+                //    QsaPrepIdxQCore (qk_s1=640, pos_s0=1), QsaSelectPackedCore, and QsaDecodeMergeGate.
                 ex.dflash2 = null;
                 ex.dflash2_slots = &.{};
                 ex.resetSlotStateForce(0);
@@ -2457,6 +2522,8 @@ test "MetalExecutor: served steps (M=1..16, M=64, MTP observe+draft, DFlash2) on
                 var toks66: [66]u32 = undefined;
                 for (&toks66, 0..) |*t, i| t.* = @intCast((i * 7 + 3) % SERVED_TEST_VOCAB);
                 _ = try ex.runForwardStep(0, &toks66, .prefill, true, null, &tel);
+                _ = try ex.verifyLinearChain(0, 29, verify_draft[0..3], null, &tel); // M=4 sparse verify
+                _ = try ex.verifyLinearChain(0, 29, verify_draft[0..4], null, &tel); // M=5 sparse verify
                 _ = try ex.runForwardStep(0, &.{29}, .decode_batch, true, null, &tel);
                 _ = try ex.runForwardStep(0, &.{31}, .decode_batch, true, null, &tel);
                 const r_sp = @as([*]const f32, @ptrCast(@alignCast(ex.logitsRowPtr(0, 0).?)))[0..SERVED_TEST_VOCAB];
@@ -2487,11 +2554,13 @@ test "MetalExecutor: served steps (M=1..16, M=64, MTP observe+draft, DFlash2) on
         try testing.expect(late2_end > late2_start);
         if (served_aot.enabled) try testing.expectEqual(rt2_start, rt2_end);
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&warm_out.logits_m12), std.mem.sliceAsBytes(&cold_out.logits_m12));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&warm_out.logits_verify_lt800), std.mem.sliceAsBytes(&cold_out.logits_verify_lt800));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&warm_out.logits_verify_ge800), std.mem.sliceAsBytes(&cold_out.logits_verify_ge800));
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&warm_out.logits_df2), std.mem.sliceAsBytes(&cold_out.logits_df2));
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&warm_out.logits_sparse), std.mem.sliceAsBytes(&cold_out.logits_sparse));
         try testing.expectEqualSlices(u32, &warm_out.mtp_draft, &cold_out.mtp_draft);
         try testing.expectEqualSlices(u32, &warm_out.df2_draft, &cold_out.df2_draft);
-        std.debug.print("[qwen4-208-served] {s} (M=1..16,64 + MTP + DFlash2): fc_warmed={d} prewarm_late_fc={d} unprewarmed_late_fc={d} rt_jit={d} parity_0ulp=true\n", .{
+        std.debug.print("[qwen4-208-served] {s} (M=1..16,64 + verify M=2..8@<800/>=800/sparse + MTP + DFlash2): fc_warmed={d} prewarm_late_fc={d} unprewarmed_late_fc={d} rt_jit={d} parity_0ulp=true\n", .{
             route_label, n_warm, late1 - late0, late2_end - late2_start, rt2_end -| rt0,
         });
     }

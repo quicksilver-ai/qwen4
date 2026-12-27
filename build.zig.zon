@@ -26,10 +26,11 @@
             .url = "git+https://github.com/quicksilver-ai/quicksilver.git#1ba9d4ffaf8955fcb8f2413dfec87e16fa5e8de2",
             .hash = "quicksilver-0.1.0-v3PSM2Sq1AJeHhPzlIsDX5d_Vk3S19EFFGQYrQXqfE_l",
         },
-        // Local development path to turbonax#214 (43375ec0, rebased onto Batch 12 main 9bf0231f)
-        // pending turbonax#214 merge URL+hash.
+        // Merged davidtai/turbonax#214 on main (0b4ec703af94f750539f3e1627ed6882d5ca546a,
+        // Epic #208 unified KGDAGs + 95 deleted legacy kernels; aligned 1:1 with quicksilver 1ba9d4ff).
         .turbonax = .{
-            .path = "../../turbonax/epic-208-unified-all",
+            .url = "git+https://github.com/davidtai/turbonax.git#0b4ec703af94f750539f3e1627ed6882d5ca546a",
+            .hash = "turbonax-0.1.0-1X9VxPqZpgFEVTU5-ZO9gz_Bu9ufFGUeOI64iWjT00O0",
         },
     },
 }

@@ -229,6 +229,7 @@ pub fn warmModelFixedFcPipelines(
                         .inter = model_cfg.moe_intermediate_size,
                         .ns = @intCast(sh_inter),
                         .e_dim = model_cfg.num_experts,
+                        .max_m = forward_dataflow.MoeServingPolicy.maxUnifiedM(u_pack),
                     },
                 };
                 var u_dup = false;
@@ -347,10 +348,10 @@ pub fn warmModelFixedFcPipelines(
                     if (g.a_log_bf16) |alb| {
                         if (g.in_proj_ab_t != null and
                             qkvz == .hint8 and
-                            qkvz.hint8.w_q.shape[0] == @as(i32, @intCast(turbonax_gdn.graphs.SUPPORTED_QKV_STRIDE)) and
-                            alb.shape[0] == @as(i32, @intCast(turbonax_gdn.decode_1disp.SUPPORTED_HV)) and
-                            g.conv1d_w.shape[0] == @as(i32, @intCast(turbonax_gdn.decode_1disp.SUPPORTED_CONV_DIM)) and
-                            g.norm_w.shape[0] == @as(i32, @intCast(turbonax_gdn.decode_1disp.SUPPORTED_DV)))
+                            qkvz.hint8.w_q.shape[0] == @as(i32, @intCast(turbonax_gdn.gdn_unified.SUPPORTED_QKV_STRIDE)) and
+                            alb.shape[0] == @as(i32, @intCast(turbonax_gdn.gdn_unified.SUPPORTED_HV)) and
+                            g.conv1d_w.shape[0] == @as(i32, @intCast(turbonax_gdn.gdn_unified.SUPPORTED_CONV_DIM)) and
+                            g.norm_w.shape[0] == @as(i32, @intCast(turbonax_gdn.gdn_unified.SUPPORTED_DV)))
                         {
                             st.has_gdn_d1d_joined = true;
                         }
@@ -367,7 +368,7 @@ pub fn warmModelFixedFcPipelines(
                 const gdn_hv: u32 = if (g.a_log.shape[0] > 0) @intCast(g.a_log.shape[0]) else 0;
                 const gdn_dk: u32 = if (g.norm_w.shape[0] > 0) @intCast(g.norm_w.shape[0]) else 0;
                 if (g.out_proj == .hint8) {
-                    if (gdn_hv == turbonax_gdn.norm_gate_rot.SUPPORTED_HV and gdn_dk == turbonax_gdn.norm_gate_rot.SUPPORTED_DV) {
+                    if (gdn_hv == turbonax_gdn.gdn_unified.SUPPORTED_HV and gdn_dk == turbonax_gdn.gdn_unified.SUPPORTED_DV) {
                         st.has_gdn_norm_gate_rot = true;
                     }
                 }
@@ -629,7 +630,8 @@ pub fn warmModelFixedFcPipelines(
         }
     }
 
-    // Epic #208 Unified MoE (`prewarmMoeUnifiedPack` covers Form 2 M=1..16 for HINT8/HINT4L and Form 1 M=1 unified + M=2..16 verbatim nax_bf16.moe_decode for oQ4e).
+    // Epic #208 Unified MoE (`prewarmMoeUnifiedPack` derives `max_m` directly from `MoeServingPolicy`:
+    // HINT8 M=1..4, HINT4L M=1..16, oQ4e Form 1 M=1 unified + M=2..16 verbatim nax_bf16.moe_decode).
     for (st.unified_moe_shapes.items) |um| {
         try pushTask(alloc, &tasks, .{ .moe_unified_pack = um });
     }
@@ -649,8 +651,8 @@ pub fn warmModelFixedFcPipelines(
             try pushTask(alloc, &tasks, .{ .gdn_norm_gate_u_bf16 = .{
                 .hv = g.hv,
                 .head_dim = g.dk,
-                .z_off = turbonax_gdn.graphs.SUPPORTED_Z_OFF,
-                .z_stride = turbonax_gdn.graphs.SUPPORTED_Z_STRIDE,
+                .z_off = turbonax_gdn.gdn_unified.SUPPORTED_Z_OFF,
+                .z_stride = turbonax_gdn.gdn_unified.SUPPORTED_Z_STRIDE,
                 .eps_bits = eps_bits,
             } });
         }
@@ -664,15 +666,15 @@ pub fn warmModelFixedFcPipelines(
         } });
         try pushTask(alloc, &tasks, .{ .gdn_norm_gate_u_rot = .{
             .hv = turbonax_gdn.gdn_unified.SUPPORTED_HV,
-            .z_off = turbonax_gdn.graphs.SUPPORTED_Z_OFF,
-            .z_stride = turbonax_gdn.graphs.SUPPORTED_Z_STRIDE,
+            .z_off = turbonax_gdn.gdn_unified.SUPPORTED_Z_OFF,
+            .z_stride = turbonax_gdn.gdn_unified.SUPPORTED_Z_STRIDE,
             .eps_bits = eps_bits,
         } });
         for ([_]u32{ 1, 4 }) |rps| {
             try pushTask(alloc, &tasks, .{ .gdn_norm_gate_u_quant = .{
                 .hv = turbonax_gdn.gdn_unified.SUPPORTED_HV,
-                .z_off = turbonax_gdn.graphs.SUPPORTED_Z_OFF,
-                .z_stride = turbonax_gdn.graphs.SUPPORTED_Z_STRIDE,
+                .z_off = turbonax_gdn.gdn_unified.SUPPORTED_Z_OFF,
+                .z_stride = turbonax_gdn.gdn_unified.SUPPORTED_Z_STRIDE,
                 .eps_bits = eps_bits,
                 .floor_s_bits = floor_s_bits,
                 .rows_per_sg = rps,
@@ -684,7 +686,7 @@ pub fn warmModelFixedFcPipelines(
             try pushTask(alloc, &tasks, .{ .gdn_step_split4_dec = .{
                 .state_dtype = .bfloat16,
                 .tl = tl,
-                .qs_stride = turbonax_gdn.graphs.SUPPORTED_QKV_STRIDE,
+                .qs_stride = turbonax_gdn.gdn_unified.SUPPORTED_QKV_STRIDE,
                 .ab_stride = turbonax_gdn.gdn_unified.SUPPORTED_HV,
                 .a_off = 0,
                 .b_off = 0,
@@ -721,12 +723,12 @@ pub fn warmModelFixedFcPipelines(
                         .ns = ns,
                     } });
                 }
-                for ([_]u32{ 1, 8 }) |rpt| {
+                for (forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(false)) |ge| {
                     try pushTask(alloc, &tasks, .{ .qsa_attn_gate_epi = .{
-                        .epi = .bf16,
+                        .epi = ge.epi,
                         .q_stride = turbonax_qsa.qsa_unified.OUT_DIM,
-                        .gate_mode = .pre_sigmoid_bf16,
-                        .rpt = rpt,
+                        .gate_mode = ge.gate_mode,
+                        .rpt = ge.rpt,
                     } });
                 }
                 try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_chains = .{ .plan = .plan1, .has_tree = false, .has_sep = false } });
@@ -762,20 +764,14 @@ pub fn warmModelFixedFcPipelines(
                             .ns = ns,
                         } });
                     }
-                    for ([_]u32{ 1, 8 }) |rpt| {
+                    for (forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(true)) |ge| {
                         try pushTask(alloc, &tasks, .{ .qsa_attn_gate_epi = .{
-                            .epi = .fwht256_rot,
+                            .epi = ge.epi,
                             .q_stride = qs_e.stride,
-                            .gate_mode = .raw_exact_exp,
-                            .rpt = rpt,
+                            .gate_mode = ge.gate_mode,
+                            .rpt = ge.rpt,
                         } });
                     }
-                    try pushTask(alloc, &tasks, .{ .qsa_attn_gate_epi = .{
-                        .epi = .fwht256_quant_i8,
-                        .q_stride = qs_e.stride,
-                        .gate_mode = .raw_fast_exp,
-                        .rpt = 8,
-                    } });
                     try pushTask(alloc, &tasks, .{ .qsa_dense_sdpa_combine = .{
                         .plan = .plan1,
                         .epi = .fwht256_rot,
@@ -1112,7 +1108,7 @@ pub fn buildSlotStatesWithSink(
         const gdn_dt: qs.DType = if (spec.gdn_state_f32) .float32 else .bfloat16;
         for (gdn_arr, conv_arr, 0..) |*st, *cs, li| {
             // Match plugin `MLX_SERVE_GDN_STATE_F32=0` (BF16 SSM state by default; F32 opt-in) so
-            // prefill `wy_state_out_v6_dv8_bf16` and decode `decode_1disp_strided_tl{1,8}_bf16`
+            // prefill `wy_state_out_v6_dv8_bf16` and decode `gdn_step_split4_dec_bf16_tl{1,8}`
             // are 0-ULP bit-equal with zero mid-step state copy when ping-pong is active.
             const raw_st = try sink.allocTensor(&.{ 1, @intCast(spec.gdn_hv), @intCast(spec.gdn_dk), @intCast(spec.gdn_dk) }, gdn_dt);
             if (!sink.isPlan()) {

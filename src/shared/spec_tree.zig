@@ -152,11 +152,11 @@ pub const SpecTree = struct {
         return false;
     }
 
-    /// Fills the `[6 * TL]` i32 packed table required by `turbonax_gdn.encodeVerify1DispTree`:
+    /// Fills the `[6 * TL]` i32 packed table required by `turbonax_gdn.encodeStepSplit4VerifyTree2Disp`:
     ///   - `[0 .. TL)`:      parent index (`-1` for root `0`, else `0..t-1`)
     ///   - `[TL .. 5*TL)`:   4 conv1d tap rows for each node `t` (`0..2` = `conv_state`, `3..3+TL-1` = `3 + ancestor`)
     ///   - `[5*TL .. 6*TL)`: keep flag (`1` if any later node `u > t` has `parents[u] == t` with `u != t + 1`, else `0`)
-    /// Matches `gdn_verify_1disp_core.qkh.hpp:238-242` and `:456-489` bit-for-bit.
+    /// Matches `gdn_step_split4_core.qkh.hpp` bit-for-bit.
     pub fn fillGdnTreeTable(self: *const SpecTree, out: []i32) void {
         const tl: usize = self.len;
         std.debug.assert(out.len >= 6 * tl);

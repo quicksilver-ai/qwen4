@@ -151,10 +151,16 @@ test "recipe_contract: all 9 Metal schema-2 recipes pass inheritance, feature, r
         const bytes = try cwd.readFileAlloc(io, spec.path, testing.allocator, .limited(64 * 1024));
         defer testing.allocator.free(bytes);
         try validateRecipeBytes(bytes, spec.parent, spec.expected_route, spec.expected_prefill_chunk, spec.expected_draft_model);
-        // Flat single-base quant rule (#208): every base-tier `@<quant>` extends `apple10` directly
+        // Flat single-base quant rule (#208): every base-tier `@<quant>` extends `apple10` directly,
+        // and every `apple10-m5-ultra-512@<quant>` extends its matching `apple10@<quant>` directly
         // (no sideways multi-hop chains across quants, and no `@int8`/`@bf16` precision recipe variants).
         if (std.mem.startsWith(u8, spec.stem, "apple10@")) {
             try testing.expectEqualStrings("apple10", spec.parent.?);
+        } else if (std.mem.startsWith(u8, spec.stem, "apple10-m5-ultra-512@")) {
+            const suffix = spec.stem["apple10-m5-ultra-512@".len..];
+            var par_buf: [64]u8 = undefined;
+            const expected_par = std.fmt.bufPrint(&par_buf, "apple10@{s}", .{suffix}) catch unreachable;
+            try testing.expectEqualStrings(expected_par, spec.parent.?);
         }
     }
 }
@@ -528,5 +534,10 @@ test "recipe_contract: exported qs_engine_options_schema_v1 validates every reci
     // Validate orthogonal self-registered precision flags (#208) against exported schema.
     try os.validateOptionsJson(alloc, &schema, "{\"prefill_precision\":\"auto\",\"kv_cache\":\"auto\",\"decode_precision\":\"auto\"}", &diag);
     try os.validateOptionsJson(alloc, &schema, "{\"prefill_precision\":\"int8\",\"kv_cache\":\"bf16\",\"decode_precision\":\"int8\"}", &diag);
-    try os.validateOptionsJson(alloc, &schema, "{\"prefill_precision\":\"bf16\",\"kv_cache\":\"q8_5\",\"decode_precision\":\"bf16\"}", &diag);
+    try os.validateOptionsJson(alloc, &schema, "{\"prefill_precision\":\"bf16\",\"kv_cache\":\"bf16\",\"decode_precision\":\"bf16\"}", &diag);
+    // `kv_cache=q8_5` is removed from valid schema choices until Q8.5 KV kernels exist (fails closed).
+    try testing.expectError(
+        error.InvalidOptions,
+        os.validateOptionsJson(alloc, &schema, "{\"prefill_precision\":\"bf16\",\"kv_cache\":\"q8_5\",\"decode_precision\":\"bf16\"}", &diag),
+    );
 }

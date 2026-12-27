@@ -84,15 +84,15 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(PrefillPrecision.auto)}),
         .choices = enumChoiceNames(PrefillPrecision),
         .applies_to = &.{ "hint8", "oq4e" },
-        .help = "Prefill activation/compute precision (auto selects the pack's canonical kernel; fail-closed on unsupported combinations).",
+        .help = "Asserts the pack's wired prefill compute precision (checked fail-closed alias of auto; never switches a pack to unsupported kernels).",
     },
     .{
         .name = "kv_cache",
         .kind = .choice,
         .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(KvCachePrecision.auto)}),
-        .choices = enumChoiceNames(KvCachePrecision),
+        .choices = &.{ "auto", "bf16" },
         .applies_to = &.{ "hint8", "oq4e" },
-        .help = "Full-attention KV cache storage format (auto uses bf16; q8_5 fails closed until Q8.5 KV kernels land).",
+        .help = "Asserts the pack's wired full-attention KV cache storage format (checked fail-closed alias of auto; only bf16 is wired, never switches to unsupported kernels).",
     },
     .{
         .name = "decode_precision",
@@ -100,7 +100,7 @@ pub const ENGINE_OPTIONS = [_]options_schema.OptionSpec{
         .default_json = std.fmt.comptimePrint("\"{s}\"", .{@tagName(DecodePrecision.auto)}),
         .choices = enumChoiceNames(DecodePrecision),
         .applies_to = &.{ "hint8", "oq4e" },
-        .help = "Decode/attention precision path (auto selects the pack's canonical decoder; fail-closed on unsupported combinations).",
+        .help = "Asserts the pack's wired decode/attention precision path (checked fail-closed alias of auto; never switches a pack to unsupported kernels).",
     },
     .{
         .name = "prompt_logits_dump",
@@ -692,15 +692,17 @@ test "route: self-registered precision options parse, default to auto, and fail 
 
     const explicit = try parseOptionsJson(
         testing.allocator,
-        "{\"prefill_precision\":\"int8\",\"kv_cache\":\"q8_5\",\"decode_precision\":\"bf16\"}",
+        "{\"prefill_precision\":\"int8\",\"kv_cache\":\"bf16\",\"decode_precision\":\"bf16\"}",
     );
     try testing.expectEqual(PrefillPrecision.int8, explicit.prefill_precision);
-    try testing.expectEqual(KvCachePrecision.q8_5, explicit.kv_cache);
+    try testing.expectEqual(KvCachePrecision.bf16, explicit.kv_cache);
     try testing.expectEqual(DecodePrecision.bf16, explicit.decode_precision);
 
     var diag: options_schema.OptionsDiagnostic = .{};
     try testing.expectError(error.InvalidPrefillPrecisionValue, parseOptionsJsonWithDiag(testing.allocator, "{\"prefill_precision\":\"fp8\"}", &diag));
     try testing.expectEqualStrings("prefill_precision", diag.key());
+    try testing.expectError(error.InvalidKvCacheValue, parseOptionsJsonWithDiag(testing.allocator, "{\"kv_cache\":\"q8_5\"}", &diag));
+    try testing.expectEqualStrings("kv_cache", diag.key());
     try testing.expectError(error.InvalidKvCacheValue, parseOptionsJsonWithDiag(testing.allocator, "{\"kv_cache\":\"q4\"}", &diag));
     try testing.expectEqualStrings("kv_cache", diag.key());
     try testing.expectError(error.InvalidDecodePrecisionValue, parseOptionsJsonWithDiag(testing.allocator, "{\"decode_precision\":8}", &diag));

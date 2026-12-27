@@ -3050,19 +3050,22 @@ test "qwen4 Step 3 live GPU: turbonax_gdn WY prefill (S=70) -> encodeGdnChunk de
         .state_out = state_fast,
     });
     enc.memoryBarrierBuffers();
-    _ = try turbonax_gdn.encodeNormGateQuantPrefill(ctx.dev, &ctx.pipelines, &enc, .{
-        .y = y_fast,
+    _ = try turbonax_gdn.encodeNormGateUnifiedQuant(ctx.dev, &ctx.pipelines, &enc, .{
+        .y_in = y_fast,
         .z_buf = qkvz,
         .norm_w = norm_w,
-        .xq = ngq_q_fast,
-        .xs = ngq_s_fast,
+        .xq_out = ngq_q_fast,
+        .xs_out = ngq_s_fast,
+        .z_off = 8192,
+        .eps = 1e-6,
     });
     const y_fast_3d = try qs.Tensor.initContiguous(y_fast.mtlBuf(), y_fast.byteOffset(), y_fast.hostPtr(), &.{ s_pre, 32, 128 }, .bfloat16);
-    _ = try turbonax_gdn.encodeBf16GdnNormGate(ctx.dev, &ctx.pipelines, &enc, .{
+    _ = try turbonax_gdn.encodeNormGateUnifiedBf16(ctx.dev, &ctx.pipelines, &enc, .{
         .y_in = y_fast_3d,
-        .z_in = z_only,
+        .z_buf = z_only,
         .norm_w = norm_w,
         .y_out = ngq_gated_ref,
+        .z_off = 0,
         .eps = 1e-6,
     });
     enc.memoryBarrierBuffers();
@@ -4316,8 +4319,8 @@ test "qwen4 Stage 3 + #54 Decode MoE live GPU: StepScope.flushAsync + HINT4L-G16
             gate.hostSlice(u16).?[ti] = qs.f32ToBf16((r.float(f32) - 0.5) * 2.0);
         }
 
-        const dec_y1 = try arena.allocTensor(&.{ m * 9, n_gu }, .bfloat16);
-        const dec_act = try arena.allocTensor(&.{ m * 9, inter }, .bfloat16);
+        const u_sw = try arena.allocTensor(&.{@intCast(turbonax_nax_int8.moe_unified.verifySwScratchElems(.hint4l, @intCast(m), @intCast(inter), @intCast(inter)))}, .float32);
+        const u_act = try arena.allocTensor(&.{@intCast(turbonax_nax_int8.moe_unified.verifyActScratchElems(.hint4l, @intCast(m), @intCast(inter), @intCast(inter)))}, .bfloat16);
         const out_fast = try arena.allocTensor(&.{ m, h }, .bfloat16);
         const moe_offs = try arena.allocTensor(&.{e_cnt + 1}, .uint32);
         const moe_toks = try arena.allocTensor(&.{ta}, .uint32);
@@ -4348,15 +4351,69 @@ test "qwen4 Stage 3 + #54 Decode MoE live GPU: StepScope.flushAsync + HINT4L-G16
         _ = try turbonax_quant.encodeQuantB256(ctx.dev, &ctx.pipelines, enc, .{ .x = x_in, .q = x_q, .s = x_s, .variant = .auto, .floor_s = 1e-20 });
         enc.memoryBarrierBuffers();
 
-        _ = try turbonax_nax_int8.hint4l_moe_decode.encodeHint4lMoeDecodeS1SharedFast(ctx.dev, &ctx.pipelines, enc, .{
-            .x_rot = x_rot, .w = gu_w, .ms = gu_m, .ws = gu_s_enb, .inds = inds, .w_sgu = sgu_w, .ws_sgu = sgu_s, .y = dec_y1,
-        });
-        enc.memoryBarrierBuffers();
-        _ = try turbonax_nax_int8.swiglu_rot.encodeSwigluRot(ctx.dev, &ctx.pipelines, enc, .{ .y1 = dec_y1, .act_rot = dec_act });
-        enc.memoryBarrierBuffers();
-        _ = try turbonax_nax_int8.hint4l_moe_decode.encodeHint4lMoeDecodeS2WsumInlineShared(ctx.dev, &ctx.pipelines, enc, .{
-            .act_rot = dec_act, .w_dn = dn_w, .ms_dn = dn_m, .ws_dn = dn_s_enb, .inds = inds, .scores = scores, .w_sdn = sdn_w, .ws_sdn = sdn_s, .gate = gate, .out = out_fast,
-        });
+        if (m == 1) {
+            _ = try turbonax_nax_int8.encodeMoeUnifiedDecodeS1(ctx.dev, &ctx.pipelines, enc, .{
+                .pack = .hint4l,
+                .k_dim = @intCast(h),
+                .inter = @intCast(inter),
+                .ns = @intCast(inter),
+                .e_dim = @intCast(e_cnt),
+                .x_in = x_rot,
+                .inds = inds,
+                .w_q = gu_w,
+                .w_ms = gu_m,
+                .w_s = gu_s_enb,
+                .w_sgu = sgu_w,
+                .ws_sgu = sgu_s,
+                .sw_scratch_f32 = u_sw,
+                .act_out = u_act,
+            });
+            enc.memoryBarrierBuffers();
+            _ = try turbonax_nax_int8.encodeMoeUnifiedDecodeS2(ctx.dev, &ctx.pipelines, enc, .{
+                .pack = .hint4l,
+                .h_dim = @intCast(h),
+                .inter = @intCast(inter),
+                .ns = @intCast(inter),
+                .e_dim = @intCast(e_cnt),
+                .act_in = u_act,
+                .inds = inds,
+                .scores = scores,
+                .gate = gate,
+                .w_q = dn_w,
+                .w_ms = dn_m,
+                .w_s = dn_s_enb,
+                .w_sdn = sdn_w,
+                .ws_sdn = sdn_s,
+                .out = out_fast,
+            });
+        } else {
+            _ = try turbonax_nax_int8.encodeMoeUnifiedVerify(ctx.dev, &ctx.pipelines, enc, .{
+                .pack = .hint4l,
+                .m_rows = @intCast(m),
+                .k_dim = @intCast(h),
+                .h_dim = @intCast(h),
+                .inter = @intCast(inter),
+                .ns = @intCast(inter),
+                .e_dim = @intCast(e_cnt),
+                .x_in = x_rot,
+                .inds = inds,
+                .scores = scores,
+                .gate = gate,
+                .w_gu_q = gu_w,
+                .w_gu_ms = gu_m,
+                .w_gu_s = gu_s_enb,
+                .w_sgu = sgu_w,
+                .ws_sgu = sgu_s,
+                .w_dn_q = dn_w,
+                .w_dn_ms = dn_m,
+                .w_dn_s = dn_s_enb,
+                .w_sdn = sdn_w,
+                .ws_sdn = sdn_s,
+                .sw_scratch_f32 = u_sw,
+                .act_scratch = u_act,
+                .out = out_fast,
+            });
+        }
 
         try qs_ops.ops.fillU32(ctx.dev, &ctx.pipelines, enc, try qs.Tensor.initContiguous(moe_y2_acc.mtlBuf(), moe_y2_acc.byteOffset(), moe_y2_acc.hostPtr(), &.{m * h}, .uint32), 0);
         try qs_ops.ops.fillU32(ctx.dev, &ctx.pipelines, enc, try qs.Tensor.initContiguous(moe_y2_hi.mtlBuf(), moe_y2_hi.byteOffset(), moe_y2_hi.hostPtr(), &.{m * h}, .uint32), 0);
@@ -4417,7 +4474,7 @@ test "qwen4 Stage 3 + #54 Decode MoE live GPU: StepScope.flushAsync + HINT4L-G16
     }
 }
 
-test "qwen4 live GPU: turbonax#55 decode_1disp (TL=1 & TL=8, joined QKVZ, BF16 ping-pong state) parity vs 4-pass reference" {
+test "qwen4 live GPU: unified GdnStepSplit4Decode2Disp (TL=1 & TL=8, joined QKVZ, BF16 ping-pong state) parity vs 4-pass reference" {
     var ctx = try qs.Context.init(std.testing.allocator);
     defer ctx.deinit();
     if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) return error.SkipZigTest;
@@ -4499,24 +4556,29 @@ test "qwen4 live GPU: turbonax#55 decode_1disp (TL=1 & TL=8, joined QKVZ, BF16 p
         errdefer s.abort();
         const enc = &s.enc;
 
-        _ = try turbonax_gdn.encodeDecode1DispStrided(ctx.dev, &ctx.pipelines, enc, .{
-            .qkv = qkvz,
-            .a_in = a_in,
-            .b_in = b_in,
-            .conv_state = conv_in,
-            .state_in = st_in_bf16,
-            .conv_w = conv_w,
-            .a_log = a_log_bf16,
-            .dt_bias = dt_bias,
-            .q_scale = q_scale,
-            .k_scale = k_scale,
+        const gdn_y_fast = try arena.allocTensor(&.{ 1, tl, 32, 128 }, .bfloat16);
+        _ = try turbonax_gdn.encodeStepSplit4Decode2Disp(ctx.dev, &ctx.pipelines, enc, .{
+            .step = .{
+                .qkv = qkvz,
+                .a_in = a_in,
+                .b_in = b_in,
+                .conv_state = conv_in,
+                .state_in = st_in_bf16,
+                .conv_w = conv_w,
+                .a_log = a_log_bf16,
+                .dt_bias = dt_bias,
+                .q_scale = q_scale,
+                .k_scale = k_scale,
+                .y_out = gdn_y_fast,
+                .conv_out = conv_out_fast,
+                .state_out = st_out_bf16,
+                .a_off = 0,
+                .b_off = 0,
+            },
             .z_buf = qkvz,
             .norm_w = norm_w,
-            .x_rot = x_rot_fast,
-            .conv_out = conv_out_fast,
-            .state_out = st_out_bf16,
-            .a_off = 0,
-            .b_off = 0,
+            .out = x_rot_fast,
+            .epilogue = .fwht256_rot,
             .z_off = 8192,
             .eps = 1e-6,
         });
@@ -4557,7 +4619,7 @@ test "qwen4 live GPU: turbonax#55 decode_1disp (TL=1 & TL=8, joined QKVZ, BF16 p
         });
         enc.memoryBarrierBuffers();
         const gdn_y_3d = try qs.Tensor.initContiguous(gdn_y.mtlBuf(), gdn_y.byteOffset(), gdn_y.hostPtr(), &.{ tl, 32, 128 }, .bfloat16);
-        _ = try turbonax_gdn.encodeNormGateRot(ctx.dev, &ctx.pipelines, enc, .{
+        _ = try turbonax_gdn.encodeNormGateUnifiedRot(ctx.dev, &ctx.pipelines, enc, .{
             .y_in = gdn_y_3d,
             .z_buf = z_ref,
             .norm_w = norm_w,
@@ -4581,7 +4643,7 @@ test "qwen4 live GPU: turbonax#55 decode_1disp (TL=1 & TL=8, joined QKVZ, BF16 p
         for (conv_out_fast.hostSlice(u16).?, conv_io_ref.hostSlice(u16).?) |a_v, b_v| {
             if (a_v != b_v) conv_bad += 1;
         }
-        std.debug.print("[qwen4 GDN decode_1disp BF16 state TL={d}] PASS max_xrot={d:.5} max_st={d:.5} conv_bad={d}\n", .{ tl, max_xr, max_st, conv_bad });
+        std.debug.print("[qwen4 GDN StepSplit4Decode2Disp BF16 state TL={d}] PASS max_xrot={d:.5} max_st={d:.5} conv_bad={d}\n", .{ tl, max_xr, max_st, conv_bad });
         try std.testing.expect(max_xr < 5e-2);
         try std.testing.expect(max_st < 2e-2);
         try std.testing.expectEqual(@as(usize, 0), conv_bad);
@@ -11043,17 +11105,18 @@ test "qwen4#155: the unfused index query norm has the bits of the fused prep ker
 
         var cb = try ctx.beginCommandBuffer(false);
         var enc = try cb.beginCompute();
-        _ = try turbonax_qsa.encodeAttnPrepJoinedKrawIdxQ(ctx.dev, &ctx.pipelines, &enc, .{
+        _ = try turbonax_qsa.encodeAttnPrepJoinedDirectKv(ctx.dev, &ctx.pipelines, &enc, .{
             .j_all = joined,
             .qw = norm_256,
             .kw = norm_256,
             .angles = angles,
             .iqw = norm_idx,
             .oq = try arena.allocTensor(&.{ 1, 16, c.m, 256 }, .bfloat16),
-            .ok = try arena.allocTensor(&.{ 1, 2, c.m, 256 }, .bfloat16),
-            .ov = try arena.allocTensor(&.{ 1, 2, c.m, 256 }, .bfloat16),
+            .kv_k_cache = try arena.allocTensor(&.{ 1, 2, c.m, 256 }, .bfloat16),
+            .kv_v_cache = try arena.allocTensor(&.{ 1, 2, c.m, 256 }, .bfloat16),
             .ok_raw = try arena.allocTensor(&.{ c.m, 128 }, .bfloat16),
             .oq_idx = joined_prep,
+            .kv_write_off = 0,
             .eps = eps,
         });
         _ = try turbonax_qsa.encodePrepIdxQ(ctx.dev, &ctx.pipelines, &enc, .{

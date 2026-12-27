@@ -8,19 +8,55 @@
 
 const std = @import("std");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
-const turbonax_nax_bf16 = @import("turbonax_nax_bf16");
 const spec_decode = @import("spec_decode.zig");
 
 pub const Pack = enum { hint8, hint4l, oq4e };
+
+/// Single-owner MoE serving policy for Apple Silicon Metal routes (HINT4L, HINT8, oQ4e).
+///
+/// Measured on an 80-core GPU (another chip may want different limits):
+///   - `.hint4l`: Form 2 unified MoE across all `1..16` rows (-5.1% real-weighted and fixes #84
+///     0-ULP row invariance across all widths).
+///   - `.hint8`: Form 2 unified MoE at `1..4` rows (`HINT8_UNIFIED_MAX_M = 4`, -1.8..-4.0%);
+///     `5..16` rows route to `main`'s served HINT8 MoE path (`encodeHint8MoeDecodeS1` +
+///     `encodeSwigluRot` + `encodeHint8MoeDecodeS2WsumShared` + `encodeGemv` shared).
+///   - `.oq4e`: Form 1 unified MoE across all `1..16` rows (`M = 1` unified `DecodeS1/S2` -8.2%,
+///     `M = 2..16` verbatim `nax_bf16.moe_decode` inside `encodeMoeUnifiedVerify`).
+pub const MoeServingPolicy = struct {
+    pub const HINT8_UNIFIED_MAX_M: u32 = 4;
+
+    pub fn useUnifiedMoe(pack: turbonax_nax_int8.MoeUnifiedPack, rows: u32) bool {
+        if (rows < 1 or rows > turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M) return false;
+        return switch (pack) {
+            .hint4l, .oq4e => true,
+            .hint8 => rows <= HINT8_UNIFIED_MAX_M,
+        };
+    }
+
+    /// Derives the maximum unified `M` width to prewarm for `pack` directly from `useUnifiedMoe`:
+    ///   - `.hint8` -> `4` (drops 24 unused `M = 5..16` S1+S2 pipelines)
+    ///   - `.hint4l` -> `16`
+    ///   - `.oq4e` -> `1` (`M = 1` unified + 4 verbatim `nax_bf16.moe_decode` pipelines covering `M = 2..16`)
+    pub fn maxUnifiedM(pack: turbonax_nax_int8.MoeUnifiedPack) u32 {
+        var max_m: u32 = 0;
+        var m: u32 = 1;
+        while (m <= turbonax_nax_int8.moe_unified.VERIFY_DISPATCH_MAX_M) : (m += 1) {
+            if (useUnifiedMoe(pack, m)) {
+                max_m = if (pack == .oq4e) 1 else m;
+            }
+        }
+        return max_m;
+    }
+};
 
 /// `line`: every drafted token follows the one before it. `tree`: the draft branches.
 pub const Shape = enum { decode, line, tree };
 
 pub const Experts = enum {
-    hint8,
-    hint4l_decode,
-    hint4l_grouped,
-    oq4e,
+    hint8_unified,
+    hint8_small_m,
+    hint4l_unified,
+    oq4e_unified,
 
     /// All served expert kernels (including HINT4L Form 2 unified across M=1..16) now keep
     /// 0-ULP bit equality with plain M=1 decode (closes #84).
@@ -76,16 +112,24 @@ pub const Kernels = struct {
 };
 
 /// The experts of a step of up to 16 rows, short prompts included. Null: the prefill kernels run.
+/// Single-owner delegation to `MoeServingPolicy` so scratch sizing and dispatch never diverge.
 pub fn experts(pack: Pack, rows: u32) ?Experts {
+    if (rows == 0) return null;
     return switch (pack) {
-        .hint8 => if (rows <= turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M) .hint8 else null,
-        .hint4l => if (rows <= turbonax_nax_int8.hint4l_moe_decode.HINT4L_DECODE_S1_DOMAIN.max_m)
-            .hint4l_decode
-        else if (rows <= turbonax_nax_int8.hint4l_moe_grouped.GROUPED_MAX_M)
-            .hint4l_grouped
+        .hint8 => if (MoeServingPolicy.useUnifiedMoe(.hint8, rows))
+            .hint8_unified
+        else if (rows <= turbonax_nax_int8.moe_route_gate.ROUTER_MAX_M)
+            .hint8_small_m
         else
             null,
-        .oq4e => if (rows <= turbonax_nax_bf16.moe_decode.MAX_ROWS) .oq4e else null,
+        .hint4l => if (MoeServingPolicy.useUnifiedMoe(.hint4l, rows))
+            .hint4l_unified
+        else
+            null,
+        .oq4e => if (MoeServingPolicy.useUnifiedMoe(.oq4e, rows))
+            .oq4e_unified
+        else
+            null,
     };
 }
 

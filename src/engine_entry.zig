@@ -3222,7 +3222,9 @@ test "engine_entry: qs_engine_options_schema_v1 exports schema:1 copy-out and op
     const kv_opt = schema.find("kv_cache") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(os.OptionKind.choice, kv_opt.kind);
     try std.testing.expectEqualStrings("\"auto\"", kv_opt.default_json);
-    try std.testing.expectEqual(@as(usize, 3), kv_opt.choices.len);
+    try std.testing.expectEqual(@as(usize, 2), kv_opt.choices.len);
+    try std.testing.expectEqualStrings("auto", kv_opt.choices[0]);
+    try std.testing.expectEqualStrings("bf16", kv_opt.choices[1]);
 
     const dp_opt = schema.find("decode_precision") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(os.OptionKind.choice, dp_opt.kind);

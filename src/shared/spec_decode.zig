@@ -95,15 +95,15 @@ pub const VerifyCaptureState = struct {
     active_tokens: [MAX_VERIFY_TOKENS]u32 = @splat(0),
 
     /// True iff `verifyStep` wrote full-accept final GDN states directly into
-    /// `slot.gdn_states_alt` / `slot.gdn_conv_states_alt` (via `encodeVerify1Disp`),
+    /// `slot.gdn_states_alt` / `slot.gdn_conv_states_alt` (via `encodeStepSplit4VerifyLinear2Disp`),
     /// allowing `k_commit == active_len` to commit GDN via a zero-cost ping-pong flip.
     gdn_full_accept_valid: bool = false,
     /// True iff `verifyStep` populated per-layer GDN replay prework (`pk, pv, pg, conv_in`)
-    /// via `encodeVerify1Disp` (linear) or `encodeVerify1DispTree` (branching tree), allowing
-    /// single-CB `encodeDecodeReplay` commit along any accepted tree path.
+    /// via `encodeStepSplit4VerifyLinear2Disp` (linear) or `encodeStepSplit4VerifyTree2Disp`
+    /// (branching tree), allowing single-CB `encodeDecodeReplay` commit along any accepted tree path.
     gdn_replay_valid: bool = false,
 
-    /// Per-GDN-layer replay prework written by `encodeVerify1Disp`:
+    /// Per-GDN-layer replay prework written by `GdnStepSplit4Core` verify:
     ///   `pk`: `[MAX_VERIFY_TOKENS, hk(16), dk(128)] f32`
     ///   `pv`: `[MAX_VERIFY_TOKENS, hv(32), dv(128)] f32`
     ///   `pg`: `[MAX_VERIFY_TOKENS, hv(32), 2] f32`

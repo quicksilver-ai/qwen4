@@ -1143,6 +1143,7 @@ test "qwen4 (#114) GPU: ScoreDecodeExtra same-step completed block selection and
                     0,
                     plain_cfg,
                     off_r,
+                    false,
                 );
                 enc.memoryBarrierBuffers();
 

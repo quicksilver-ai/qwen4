@@ -123,12 +123,7 @@ pub const Engine = struct {
 
         const active_route = try route.resolveRoute(opts.route, cfg.pack_format);
         var prec_diag: [256]u8 = @splat(0);
-        const prof = routes.decoder_profile.DecoderProfile.resolveFromConfig(active_route, cfg);
-        _ = prof.validatePrecisionOptions(.{
-            .prefill_precision = opts.prefill_precision,
-            .kv_cache = opts.kv_cache,
-            .decode_precision = opts.decode_precision,
-        }, &prec_diag) catch |err| {
+        _ = routes.decoder_profile.DecoderProfile.resolveAndValidatePrecision(active_route, cfg, opts, &prec_diag) catch |err| {
             const msg = std.mem.sliceTo(&prec_diag, 0);
             if (msg.len > 0) diag.setRefusalFmt("{s}", .{msg});
             return err;

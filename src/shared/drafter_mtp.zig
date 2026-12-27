@@ -232,6 +232,7 @@ pub fn encodeQsaAppendRawKeys(
     pos_base: u32,
     cfg: config.Config,
     offs_host: ?qs.Tensor,
+    require_fc: bool,
 ) MtpError!void {
     if (n_rows == 0) return;
     const ratio: u32 = @max(cfg.qsa.compress_ratio, 1);
@@ -241,7 +242,7 @@ pub fn encodeQsaAppendRawKeys(
     const pool_cap: u32 = @intCast(k_pool.shape[0]);
     const n_new_clamped: u32 = if (nb_cached.* < pool_cap) @min(n_new, pool_cap - nb_cached.*) else 0;
     const sc = try allocQsaAppendScratch(scratch, cfg, n_rows, t_len, n_new_clamped);
-    try encodeQsaAppendRawKeysWithScratch(dev, pcache, enc, sc, idx_k_norm, k_raw, k_pool, raw_tail, nb_cached, tail_len, n_rows, pos_base, cfg, offs_host, false);
+    try encodeQsaAppendRawKeysWithScratch(dev, pcache, enc, sc, idx_k_norm, k_raw, k_pool, raw_tail, nb_cached, tail_len, n_rows, pos_base, cfg, offs_host, require_fc);
 }
 
 fn encodeQsaAppendRawKeysWithScratch(
@@ -1237,7 +1238,10 @@ fn allocDraftStepScratch(
 
     if (sc_cfg.can_oq4e_fused_attn) {
         const dense_sdpa: ?DraftStepScratch.Oq4eDenseSdpa = if (!sc_cfg.use_sparse) blk_od: {
-            const p_blocks: i32 = if (sc_cfg.oq4e_dense_is_plan1) 32 else @intCast(turbonax_qsa.oq4e_attn_decode.TWO_PASS_BLOCKS);
+            const p_blocks: i32 = if (sc_cfg.oq4e_dense_is_plan1)
+                @intCast(turbonax_qsa.qsa_unified.DENSE_SDPA_P1_BLOCKS)
+            else
+                @intCast(turbonax_qsa.qsa_unified.DENSE_SDPA_P2_BLOCKS);
             break :blk_od .{
                 .maxs = try scratch.allocTensor(&.{ @as(i32, @intCast(hq)) * p_blocks }, .float32),
                 .sums = try scratch.allocTensor(&.{ @as(i32, @intCast(hq)) * p_blocks }, .float32),
@@ -1918,7 +1922,6 @@ pub fn encodeMtpDraftChain(
             }
             const attn_sdpa = ds.attn_sdpa.?;
             const lin_sc_attn = ds.lin_sc_attn;
-            var did_mtp_fused_merge_gate = false;
             if (use_sparse) {
                 const sp = ds.sparse_attn.?;
                 if (n_extra_blk == 0) {
@@ -1978,31 +1981,20 @@ pub fn encodeMtpDraftChain(
                     .plan = tree_plan,
                 });
                 enc.memoryBarrierBuffers();
-                if (can_joined_prep and f.o_proj == .hint8 and
-                    !forward_dataflow.QsaServingPolicy.useLegacyHintMerge1Row(true, 1))
-                {
-                    _ = try fc_dispatch.encodeQsaDecodeMergeGate(dev, pcache, enc, .{
-                        .pacc = sp.pacc,
-                        .pml = sp.pml,
-                        .gate_in = qkvi_buf_opt.?,
-                        .x_rot = lin_sc_attn.rot_bf16.?,
-                        .epilogue = .fwht256_rot,
-                        .gate_mode = .raw_exact_exp,
-                    }, weights.fc_pipelines_prewarmed);
-                    did_mtp_fused_merge_gate = true;
-                } else {
-                    const merge_plan = try turbonax_qsa.QsaDecodeSplitPlan.init(
-                        tree_plan.kb * tree_plan.ratio + 1,
-                        tree_plan.kb,
-                        tree_plan.ratio,
-                    );
-                    _ = try turbonax_qsa.encodeDecodeMerge(dev, pcache, enc, .{
-                        .pacc = try viewAs(sp.pacc, &.{ 16, @intCast(tree_plan.n_splits), 256 }, .float32),
-                        .pml = try viewAs(sp.pml, &.{ 16, @intCast(tree_plan.n_splits), 2 }, .float32),
-                        .out = attn_sdpa,
-                        .plan = merge_plan,
-                    });
-                }
+                // MTP draft is strictly 1-row; `QsaServingPolicy.useLegacyHintMerge1Row(true, 1) == true`
+                // keeps `encodeDecodeMerge` -> `encodeQsaAttnGateEpilogue(.fwht256_rot)` on HINT.
+                std.debug.assert(forward_dataflow.QsaServingPolicy.useLegacyHintMerge1Row(true, 1));
+                const merge_plan = try turbonax_qsa.QsaDecodeSplitPlan.init(
+                    tree_plan.kb * tree_plan.ratio + 1,
+                    tree_plan.kb,
+                    tree_plan.ratio,
+                );
+                _ = try turbonax_qsa.encodeDecodeMerge(dev, pcache, enc, .{
+                    .pacc = try viewAs(sp.pacc, &.{ 16, @intCast(tree_plan.n_splits), 256 }, .float32),
+                    .pml = try viewAs(sp.pml, &.{ 16, @intCast(tree_plan.n_splits), 2 }, .float32),
+                    .out = attn_sdpa,
+                    .plan = merge_plan,
+                });
             } else {
                 var k_act = mtp_st.k_cache;
                 k_act.shape[2] = @intCast(total_kv);
@@ -2015,24 +2007,14 @@ pub fn encodeMtpDraftChain(
             // Output gate * attn_out -> o_proj
             if (can_joined_prep and f.o_proj == .hint8) {
                 const x_rot = lin_sc_attn.rot_bf16.?;
-                if (!did_mtp_fused_merge_gate) {
-                    if (forward_dataflow.QsaServingPolicy.useHintAttnGateEpilogue(1)) {
-                        _ = try fc_dispatch.encodeQsaAttnGateEpilogue(dev, pcache, enc, .{
-                            .attn_out = attn_sdpa,
-                            .gate_in = qkvi_buf_opt.?,
-                            .x_rot = x_rot,
-                            .epilogue = .fwht256_rot,
-                            .gate_mode = .raw_exact_exp,
-                        }, weights.fc_pipelines_prewarmed);
-                    } else {
-                        _ = try turbonax_qsa.encodeAttnGateMulRot(dev, pcache, enc, .{
-                            .attn_out = attn_sdpa,
-                            .q_proj = qkvi_buf_opt.?,
-                            .x_rot = x_rot,
-                        });
-                    }
-                    enc.memoryBarrierBuffers();
-                }
+                _ = try fc_dispatch.encodeQsaAttnGateEpilogue(dev, pcache, enc, .{
+                    .attn_out = attn_sdpa,
+                    .gate_in = qkvi_buf_opt.?,
+                    .x_rot = x_rot,
+                    .epilogue = .fwht256_rot,
+                    .gate_mode = .raw_exact_exp,
+                }, weights.fc_pipelines_prewarmed);
+                enc.memoryBarrierBuffers();
                 var o_cache: linear_dispatch.ActCache = .{ .x_rot_bf16 = x_rot };
                 try linear_dispatch.encodeLinear(dev, pcache, enc, x_rot, f.o_proj, br_out, &o_cache, lin_sc_attn);
             } else {
@@ -2327,6 +2309,7 @@ pub fn encodeMtpCommit(
             pos_base,
             cfg,
             try viewAs(try host.qsa_offs.advanceBytes(qsa_offs_cursor * 4), &.{1}, .int32),
+            weights.fc_pipelines_prewarmed,
         );
         qsa_offs_cursor += @intCast(cur.qsa_nb_cached - nb_before);
         cur.head_seq_offset += 1;

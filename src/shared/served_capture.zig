@@ -680,13 +680,6 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         const up_w = try prep_arena.allocTensor(&.{ 1, 64, 1024 }, .uint8);
         const up_m = try prep_arena.allocTensor(&.{ 1, 64, 8 }, .uint64);
         const up_q = try prep_arena.allocTensor(&.{ 1, 64, 2048 }, .int8);
-        const hc_h = try prep_arena.allocTensor(&.{ 1, 4, 2048 }, .bfloat16);
-        const hc_nw = try prep_arena.allocTensor(&.{ 4, 2048 }, .bfloat16);
-        const hc_dq = try prep_arena.allocTensor(&.{ 256, 8192 }, .int8);
-        const hc_ds = try prep_arena.allocTensor(&.{ 32, 256 }, .float32);
-        const hc_n4 = try prep_arena.allocTensor(&.{ 1, 4, 2048 }, .bfloat16);
-        const hc_dp = try prep_arena.allocTensor(&.{ 1, 4, 256 }, .float32);
-        const hc_ip = try prep_arena.allocTensor(&.{ 1, 4, 4 }, .float32);
         var cb = try ctx.beginCommandBuffer(false);
         defer cb.release();
         var enc = try cb.beginComputeConcurrent();
@@ -706,20 +699,6 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .q_out = up_q,
             .total_rows = 64,
             .k_dim = 2048,
-        });
-        // Capture `hc_l1_fast_noinj_row0` (`deferred == null, inj_w == null`) so non-deferred final_mixer calls never JIT.
-        _ = try turbonax_hc.encodeHcL1Fast(ctx.dev, &ctx.pipelines, &enc, .{
-            .h_in = hc_h,
-            .norm_w = hc_nw,
-            .down_q = hc_dq,
-            .down_s = hc_ds,
-            .inj_w = null,
-            .prev_out = null,
-            .prev_inj = null,
-            .h_next = null,
-            .n4 = hc_n4,
-            .down_part = hc_dp,
-            .inj_part = hc_ip,
         });
         enc.end();
         _ = try cb.commitAndWait();
@@ -1073,7 +1052,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .ms = &.{ 1, 64 },
             .kv_positions = &.{0},
         },
-        // PLE K=6 fallback + `.hint4l_g16` gather variant + unjoined HINT4L fallback:
+        // PLE K=6 fallback + `.hint4l_g16` gather variant + unjoined HINT4L prefill fallback
+        // (`M = 1..16` HINT4L fails closed with `UnifiedMoePreconditionFailed` when ENB scales / joined `shared_gate_up` are absent):
         .{
             .active_route = .hint8,
             .expert_kind = .hint4l,
@@ -1081,7 +1061,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .ple_format = .hint4l_g16,
             .ple_k4 = false,
             .ple_emb_dim = 2048,
-            .ms = &.{ 1, 64 },
+            .ms = &.{64},
             .kv_positions = &.{0},
         },
         // Pure HINT8 served route (BF16 GDN SSM state via `gdnStateF32ForTrunk(.hint8)` + joined QKVZ/AB/QKVI + Small-M Decode & Coop MoE):
@@ -1445,7 +1425,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             // (`encodeDenseSdpaTreeD256`, one kernel for every width and position)
             // AND sparse QSA (`kv_pos = 2060, 2062, 2063` hitting `n_new = 0, 1, 2`),
             // PLUS both `ple_conv_valid = false` (`has_prev = false`) and `true` (`has_prev = true`)
-            // so `encodeVerify1DispTree` (TL=3..8), `encodeDecodePartsTree(tree_mode=true)` (W=3..8),
+            // so `encodeStepSplit4VerifyTree2Disp` (TL=3..8), `encodeDecodePartsTree(tree_mode=true)` (W=3..8),
             // `encodeScoreDecodeExtra` (`n_new=0,1,2`), and `encodePleTreeConvAdd` are all AOT-captured.
             const branch_parents_3 = [_]i16{ -1, 0, 0 };
             const branch_parents_4 = [_]i16{ -1, 0, 0, 1 };
@@ -1780,7 +1760,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             _ = try q4_cb.commitAndWait();
 
             // Capture D3 1-CB chained verify across ALL MTP (`m=2..3`) and DFlash2 (`m=2..8`) widths
-            // (`turbonax_gdn.verify_1disp` TL=2..8, QSA W=2..8, Q2 GEMV m=1..3 + Q2 NAX SmallM m=4..8,
+            // (`turbonax_gdn.gdn_unified` TL=2..8, QSA W=2..8, Q2 GEMV m=1..3 + Q2 NAX SmallM m=4..8,
             // and DFlash2 target-layer tap capture modes `.attn_mix`/`.mlp_mix`/`.mean`/`.sum`/`.stream0`).
             const df2_tap_buf = try s_arena.allocTensor(&.{ @intCast(spec_decode.MAX_VERIFY_TOKENS), 2048 }, .bfloat16);
             const df2_tap_arr = [_]qs.Tensor{df2_tap_buf};
@@ -2363,51 +2343,13 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         const hc_nw = try hc_arena.allocTensor(&.{ 4, 2048 }, .bfloat16);
         const hc_po = try hc_arena.allocTensor(&.{ 1, 2048 }, .bfloat16);
         const hc_pi = try hc_arena.allocTensor(&.{ 1, 4 }, .bfloat16);
-        const hc_parts = try hc_arena.allocTensor(&.{ 1, 4, turbonax_hc.graphs.AFFINE_Q8G64_PARTS_COLS }, .float32);
         const hc_mix = try hc_arena.allocTensor(&.{ 1, 2048 }, .bfloat16);
         const hc_ij = try hc_arena.allocTensor(&.{ 1, 4 }, .bfloat16);
-        const hc_down = try allocAffineQ8G64Linear(&hc_arena, 256, 8192);
         const hc_up = try allocAffineQ8G64Linear(&hc_arena, 8192, 256);
         const hc_inj = try allocAffineQ8G64Linear(&hc_arena, 4, 8192);
         var hc_cb = try ctx.beginCommandBuffer(false);
         defer hc_cb.release();
         var hc_enc = try hc_cb.beginComputeConcurrent();
-        for ([_]bool{ false, true }) |with_wr| {
-            for ([_]bool{ false, true }) |with_ij| {
-                for ([_]u32{ 1, 2, 4 }) |rps| {
-                    _ = try turbonax_hc.encodeHcAffineQ8G64L1(ctx.dev, &ctx.pipelines, &hc_enc, .{
-                        .h_in = hc_h,
-                        .norm_w = hc_nw,
-                        .down_w = hc_down.affine.w_q,
-                        .down_s = hc_down.affine.scales,
-                        .down_b = hc_down.affine.biases,
-                        .inject_w = if (with_ij) hc_inj.affine.w_q else null,
-                        .inject_s = if (with_ij) hc_inj.affine.scales else null,
-                        .inject_b = if (with_ij) hc_inj.affine.biases else null,
-                        .prev_out = if (with_wr) hc_po else null,
-                        .prev_inj = if (with_wr) hc_pi else null,
-                        .h_next = if (with_wr) hc_hn else null,
-                        .xn = hc_xn,
-                        .parts = hc_parts,
-                        .rps_override = rps,
-                    });
-                }
-            }
-        }
-        for ([_]bool{ false, true }) |with_ij| {
-            for ([_]u32{ 32, 64, 128 }) |no| {
-                _ = try turbonax_hc.encodeHcAffineQ8G64L2(ctx.dev, &ctx.pipelines, &hc_enc, .{
-                    .xn = hc_xn,
-                    .parts = hc_parts,
-                    .up_w = hc_up.affine.w_q,
-                    .up_s = hc_up.affine.scales,
-                    .up_b = hc_up.affine.biases,
-                    .mixed = hc_mix,
-                    .inj = if (with_ij) hc_ij else null,
-                    .no_override = no,
-                });
-            }
-        }
         const hc_sigtab = try hc_arena.allocTensor(&.{65536}, .bfloat16);
         const hc_act = try hc_arena.allocTensor(&.{ 1, 256 }, .bfloat16);
         for ([_]bool{ false, true }) |with_wr| {
@@ -3100,16 +3042,15 @@ test "served_capture: captures #208 unified dense tree SDPA and all 52 surviving
         "qs_fus__gdn_step_split4_ver_tree_bf16_tl6",
         "qs_fus__gdn_step_split4_ver_tree_bf16_tl7",
         "qs_fus__gdn_step_split4_ver_tree_bf16_tl8",
-        // QSA unified + retained HINT legacy dense/1-row sparse kernels (`QsaServingPolicy`)
+        // QSA unified + retained HINT legacy dense/1-row sparse/prompt-epilogue kernels (`QsaServingPolicy`)
         "qs_fus__qwen4_dense_sdpa_tree_d256_bf16",
         "qs_fus__qsa_decode_merge_ns64_bf16",
         "qs_fus__qsa_decode_merge_ns65_bf16",
-        "qs_fus__qsa_attn_gate_mul_rot_bf16",
+        "qs_fus__qsa_attn_gate_mul_quant_prefill_bf16",
         "qs_fus__qsa_decode_merge_gate_bf16",
         "qs_fus__qsa_decode_merge_gate_rot_bf16",
         "qs_fus__qsa_attn_gate_epi_bf16",
         "qs_fus__qsa_attn_gate_epi_rot_bf16",
-        "qs_fus__qsa_attn_gate_epi_quant_i8",
         "qs_fus__qsa_dense_sdpa_u_p1_chains_bf16",
         "qs_fus__qsa_dense_sdpa_u_p2_chains_bf16",
         "qs_fus__qsa_dense_sdpa_u_p1_sep_chains_bf16",

@@ -1773,7 +1773,7 @@ pub fn encodeDraftBlock(
             nonfinite_flag,
             q2_sc,
         );
-    } else if (model_weights.isAffineQ6G64(weights.lm_head) and weights.lm_head_q2 != null and (q_len - 1) <= 12) {
+    } else if (model_weights.isAffineQ6G64(weights.lm_head) and weights.lm_head_q2 != null and (q_len - 1) <= forward_dataflow.OQ4E_Q2_LM_HEAD_MAX_M) {
         // Wire fast Q2-G64 + exact Q6-G64 Top-32 rerank greedy argmax on oQ4e (matching `drafter_mtp.zig`),
         // eliminating full 248K BF16 -> F32 cast + argmax on every DFlash2 draft block (`#208`, `#207`).
         const q2 = &weights.lm_head_q2.?;

@@ -5,9 +5,8 @@
 //! with a single declarative per-pack capability descriptor covering HC, PLE, GDN, Full-Attn/QSA,
 //! MoE, LM-Head, activation epilogue, and GDN gate dtype.
 //!
-//! Plug-in hooks (`TODO(#208)`) allow unified TurboNAX cores (Slices 2–4: `hc_unified`,
-//! `gdn_unified`, `qsa_unified`, `moe_unified`) to swap in cleanly without duplicating
-//! trunk control flow.
+//! Unified TurboNAX cores (`hc_unified`, `gdn_unified`, `qsa_unified`, `moe_unified`) swap
+//! compile-time hooks cleanly inside each block without duplicating trunk control flow.
 
 const std = @import("std");
 const turbonax_nax_int8 = @import("turbonax_nax_int8");
@@ -39,11 +38,9 @@ pub const PackKind = enum {
 
 /// Hyper-Connection (HC) block dispatch capability.
 pub const HcKind = enum {
-    /// HINT8/HINT4L NAX fused HC (`turbonax_hc` with FWHT-256).
-    /// TODO(#208 Slice 2): swap to unified `turbonax_hc.hc_unified` once turbonax pin bumps.
+    /// HINT8/HINT4L NAX fused HC (`turbonax_hc.hc_unified` `.hint8` + FWHT-256).
     hint8_nax,
-    /// oQ4e affine Q8-G64 fused HC (`encodeHcAffineQ8G64*`).
-    /// TODO(#208 Slice 2): swap to unified `turbonax_hc.hc_unified` once turbonax pin bumps.
+    /// oQ4e affine Q8-G64 fused HC (`turbonax_hc.hc_unified` `.q8g64` + prefill norm/upmix).
     oq4e_affine_q8,
     /// Generic BF16/fallback HC read+write.
     generic,
@@ -52,7 +49,6 @@ pub const HcKind = enum {
 /// Per-Layer Embedding (PLE) block dispatch capability.
 pub const PleKind = enum {
     /// HINT8/HINT4L joined-KV + `encodePleGateNormConvAddV2` / `encodePleGateNormJoined`.
-    /// TODO(#208 Slice 2): enable native `prev_state` in V2 once turbonax pin bumps.
     hint8_joined,
     /// oQ4e row-exact Q8-G64 PLE key/value projection + generic/conv path.
     oq4e_affine_q8,
@@ -62,11 +58,9 @@ pub const PleKind = enum {
 
 /// Gated DeltaNet (GDN) linear-attention block dispatch capability.
 pub const GdnKind = enum {
-    /// HINT8/HINT4L BF16-state GDN (`decode_1disp`, `verify_1disp`, WY prefill, small-M prefill).
-    /// TODO(#208 Slice 3a): swap to unified `turbonax_gdn.gdn_unified` once turbonax pin bumps.
+    /// HINT8/HINT4L BF16-state GDN (`turbonax_gdn.gdn_unified`, WY prefill, small-M prefill).
     hint8_bf16_state,
     /// oQ4e F32-state GDN (`encodeOq4eDecodeStep` 1..16, WY prefill, generic fallback).
-    /// TODO(#208 Slice 3a): swap to unified `turbonax_gdn.gdn_unified` once turbonax pin bumps.
     oq4e_f32_state,
     /// Generic GDN fallback.
     generic,
@@ -74,11 +68,9 @@ pub const GdnKind = enum {
 
 /// Full-Attention / QSA block dispatch capability.
 pub const QsaKind = enum {
-    /// HINT8/HINT4L joined QKVI + `encodeAttnPrepJoinedKrawIdxQ` / `encodeAttnPrefillQkvPrepQuant`.
-    /// TODO(#208 Slice 3b): swap to unified `turbonax_qsa.qsa_unified` once turbonax pin bumps.
+    /// HINT8/HINT4L joined QKVI + `turbonax_qsa.qsa_unified` / `encodeAttnPrefillQkvPrepQuant`.
     hint8_joined_qkvi,
-    /// oQ4e Group4 Q8-G64 + `encodeOq4ePrepQk` + dense/sparse SDPA + `encodeOq4eAttnGateMul`.
-    /// TODO(#208 Slice 3b): swap to unified `turbonax_qsa.qsa_unified` once turbonax pin bumps.
+    /// oQ4e Group4 Q8-G64 + `encodeOq4ePrepQk` + `turbonax_qsa.qsa_unified` dense/sparse SDPA.
     oq4e_group4_q8,
     /// Generic attention fallback.
     generic,
@@ -86,13 +78,11 @@ pub const QsaKind = enum {
 
 /// MoE router + routed-expert block dispatch capability.
 pub const MoeKind = enum {
-    /// HINT4L-G16 routed experts (`decode_s1/s2`, `grouped`, `hybrid`, `coop_b256` inline/unpacked).
-    /// TODO(#208 Slice 4): collapse into unified `turbonax_nax_int8.moe_unified` once turbonax pin bumps.
+    /// HINT4L-G16 routed experts (Form 2 `turbonax_nax_int8.moe_unified` 1..16, `hybrid` 17..511, `coop_b256`).
     hint4l_g16,
-    /// HINT8-B256 routed experts (`hint8_small_m`, `coop_b256`).
-    /// TODO(#208 Slice 4): collapse into unified `turbonax_nax_int8.moe_unified` once turbonax pin bumps.
+    /// HINT8-B256 routed experts (Form 2 `moe_unified` 1..4, `hint8_small_m` 5..16, `coop_b256`).
     hint8_i8,
-    /// oQ4e MLX affine Q4-G64 routed experts (`moe_decode` 1..16, `moe_prefill_dispatch` compact > 16).
+    /// oQ4e MLX affine Q4-G64 routed experts (Form 1 `moe_unified` 1..16, `moe_prefill_dispatch` compact > 16).
     oq4e_q4_g64,
     /// Generic BF16/fallback MoE.
     generic,
@@ -280,6 +270,24 @@ pub const DecoderProfile = struct {
             .is_branching_tree = is_branching_tree,
             .check_kernels = check_kernels,
         };
+    }
+
+    /// Single-owner helper shared by `engine.zig` and `vtable.zig`: resolves `DecoderProfile`
+    /// from `(active_route, cfg)` and validates explicit precision options fail-closed, copying
+    /// any refusal diagnostic into `diag_buf`.
+    pub fn resolveAndValidatePrecision(
+        active_route: route.ActiveRoute,
+        cfg: config.Config,
+        opts: route.EngineOptions,
+        diag_buf: ?[]u8,
+    ) PrecisionError!DecoderProfile {
+        const prof = resolveFromConfig(active_route, cfg);
+        _ = try prof.validatePrecisionOptions(.{
+            .prefill_precision = opts.prefill_precision,
+            .kv_cache = opts.kv_cache,
+            .decode_precision = opts.decode_precision,
+        }, diag_buf);
+        return prof;
     }
 
     /// Validates explicit orthogonal precision flags (`prefill_precision`, `kv_cache`,
