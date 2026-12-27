@@ -413,16 +413,21 @@ test "engine_entry quicksilver#1627: a second open is refused while a model is o
     defer eng.close.?(first);
     try testing.expectEqual(@as(u32, 1024), info.context_window);
 
-    // The refusal comes before the options are read, and the open model keeps running.
-    for ([_]*const qwen4.vtable.Open{ &next_req, &bad_req }) |req| {
-        v = .{};
-        if (eng.open.?(req, &info, &v)) |second| {
-            eng.close.?(second);
-            return error.SecondModelOpened;
+    const expectRefused = struct {
+        fn check(e: *const qwen4.engine_entry.Engine, req: *const qwen4.vtable.Open) !void {
+            var i: qwen4.engine_entry.Info = .{};
+            var why: qwen4.engine_entry.Verdict = .{};
+            if (e.open.?(req, &i, &why)) |second| {
+                e.close.?(second);
+                return error.SecondModelOpened;
+            }
+            try testing.expectEqual(qwen4.engine_entry.Verdict.Code.failed, why.code);
+            try testing.expectEqualStrings("this process already runs a model; start another process for the second one", why.whySlice());
         }
-        try testing.expectEqual(qwen4.engine_entry.Verdict.Code.failed, v.code);
-        try testing.expectEqualStrings("this process already runs a model; start another process for the second one", v.whySlice());
-    }
+    }.check;
+
+    // The refusal comes before the options are read, and the open model keeps running.
+    for ([_]*const qwen4.vtable.Open{ &next_req, &bad_req }) |req| try expectRefused(&eng, req);
     // A closed model reports nothing.
     var report: [1024]u8 = undefined;
     try testing.expect(eng.report_json.?(first, .props, &report, report.len) > 0);
@@ -434,7 +439,7 @@ test "engine_entry quicksilver#1627: a second open is refused while a model is o
 
     // A late second close of the first model does not free the place of the next one.
     eng.close.?(first);
-    try testing.expect(eng.open.?(&good_req, &info, &v) == null);
+    try expectRefused(&eng, &good_req);
 }
 
 test "engine_entry #51: submit refuses prompt of exact context_window tokens even when max_tokens == 0" {
