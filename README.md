@@ -34,6 +34,21 @@ metal/default.yaml                      (Apple Silicon base: context=16384, max_
 - `route` (`"auto"` | `"hint8"` | `"oq4e"`, default `"auto"`): selects or pins the execution route; refuses mismatched packs fail-closed.
 - `prefill_chunk` (integer `>= 1`, default `512`): maximum tokens processed per prefill chunk. Values larger than the active `context` are clamped to `context`. The scratch arena is sized from `(context, prefill_chunk)` at load and refuses at load if the budget is insufficient (never lowered silently). Any unknown key or invalid value is refused fail-closed.
 
+### Install `qpk` and `qsrv`
+
+Install `qpk` (and `quickdevice`) with Homebrew or the signed installer script, then install `qsrv` with `qpk`:
+
+```bash
+# Homebrew (macOS arm64 and Linux)
+brew install quicksilver-ai/tap/qpk
+
+# Installer script (verifies SHA256SUMS.sig against the pinned key)
+curl -fsSL https://raw.githubusercontent.com/quicksilver-ai/quicksilver/main/scripts/install-qpk.sh | sh
+
+# Install qsrv via qpk (see quicksilver/packages/quickserve/README.md to build from source if needed)
+qpk install qsrv
+```
+
 ### Usage
 
 From a local checkout (built with `zig build -Doptimize=ReleaseFast install`):
