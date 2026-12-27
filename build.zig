@@ -466,10 +466,17 @@ pub fn build(b: *std.Build) void {
     run_pkg_qwen4_unit.setCwd(b.path("."));
     test_step.dependOn(&run_pkg_qwen4_unit.step);
 
-    const pkg_qwen4_native_step = b.step("package-qwen4-test", "Build and verify native ready-built qwen4 archive + .meta.json (#1641)");
-    const run_pkg_qwen4_native = b.addSystemCommand(&.{ "/bin/bash", "scripts/test-package-qwen4.sh", "--native" });
-    run_pkg_qwen4_native.setCwd(b.path("."));
-    pkg_qwen4_native_step.dependOn(&run_pkg_qwen4_native.step);
+    // The quicksilver dependency cannot build qsrv here: qsrv needs the tokenizer adapter that a
+    // quicksilver checkout fetches.
+    const pkg_qwen4_native_step = b.step("package-qwen4-test", "Before a release: build the qwen4 archive, verify it, and test it with a real qsrv (-Dqsrv=<path>)");
+    if (b.option([]const u8, "qsrv", "Path of the qsrv command for package-qwen4-test")) |qsrv_path| {
+        const run_pkg_qwen4_native = b.addSystemCommand(&.{ "/bin/bash", "scripts/test-package-qwen4.sh", "--native", qsrv_path });
+        run_pkg_qwen4_native.setCwd(b.path("."));
+        run_pkg_qwen4_native.has_side_effects = true;
+        pkg_qwen4_native_step.dependOn(&run_pkg_qwen4_native.step);
+    } else {
+        pkg_qwen4_native_step.dependOn(&b.addFail("package-qwen4-test needs -Dqsrv=<path of the qsrv command>").step);
+    }
 
     const air_check_exe = b.addExecutable(.{
         .name = "qwen4-air-check",
