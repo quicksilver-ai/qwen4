@@ -461,6 +461,7 @@ pub fn warmModelFixedFcPipelines(
         quant_b256_generic: u32,
         hc_silu_quant_rf_part: struct { with_inj: bool, sk_cnt: u32 },
         qsa_decode_parts: turbonax_qsa.DecodePartsFcKey,
+        qsa_prefill_nax_i8_paired: turbonax_qsa.PrefillNaxI8PairedFcKey,
         qsa_prep_idx_q: struct { rope_dims: u32, use_offset: bool, qk_s1: u32, qk_s2: u32, pos_s0: u32 },
         qsa_select_packed: struct { policy: turbonax_qsa.SelectPackedPolicy, ratio: u32 },
         // Epic #208 Unified KGDAG Prewarm Tasks (MoE, GDN, QSA, HC)
@@ -596,6 +597,12 @@ pub fn warmModelFixedFcPipelines(
             .v_s2 = 256,
             .v_s3 = 1,
         } });
+    }
+
+    // Rank 11 (prefill): QsaPrefillNaxI8PairedCore (`kb=512`, contiguous `blocks` & `vm`).
+    // Single-owner eligibility shared with `forward_dataflow.encodeBlockFullAttn` (`use_tnx_qsa_fast`).
+    if (forward_dataflow.QsaServingPolicy.canServeTnxQsaFast(cfg, st.has_full_attn, dev.info.supportsNax())) {
+        try pushTask(alloc, &tasks, .{ .qsa_prefill_nax_i8_paired = .{} });
     }
 
     // Rank 26b: QsaPrepIdxQCore (`rope_dims=64`, `use_offset=true`, `qk_s1=(idx_heads+1)*idx_dim=640`).
@@ -830,6 +837,7 @@ pub fn warmModelFixedFcPipelines(
                 .quant_b256_generic => |k| _ = try turbonax_quant.prewarmQuantB256GenericFc(d, pc, k),
                 .hc_silu_quant_rf_part => |hs| _ = try turbonax_hc.prewarmHcSiluQuantRfPartFc(d, pc, hs.with_inj, hs.sk_cnt),
                 .qsa_decode_parts => |qp| _ = try turbonax_qsa.prewarmDecodePartsFc(d, pc, qp),
+                .qsa_prefill_nax_i8_paired => |kp| _ = try turbonax_qsa.prewarmPrefillNaxI8PairedFc(d, pc, kp),
                 .qsa_prep_idx_q => |pi| _ = try turbonax_qsa.prewarmPrepIdxQFc(d, pc, pi.rope_dims, pi.use_offset, pi.qk_s1, pi.qk_s2, pi.pos_s0),
                 .qsa_select_packed => |sp| _ = try turbonax_qsa.prewarmSelectPackedFc(d, pc, sp.policy, sp.ratio),
                 .moe_unified_pack => |um| _ = try turbonax_nax_int8.prewarmMoeUnifiedPack(d, pc, um.pack, um.spec),
