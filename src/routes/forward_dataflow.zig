@@ -3637,6 +3637,28 @@ fn isServedUnifiedRouterDims(cfg: config.Config) bool {
         cfg.num_experts_per_tok == turbonax_nax_int8.moe_unified.TOPK;
 }
 
+/// Says why the unified MoE kernels cannot run the experts of a HINT4L or HINT8 pack, or null. It looks only at the
+/// pack, so `planOpen` refuses with it before any weight is read, and every step asks it again.
+/// A HINT8 pack of another size than the served one has other kernels, so it has no fault here.
+pub fn unifiedMoePackFault(moe: *const model_weights.MoeTensorBlock, cfg: config.Config, sh_inter: i32) ?[]const u8 {
+    switch (moe.experts) {
+        .bf16, .q4_g64 => return null,
+        .hint8 => if (!isServedUnifiedRouterDims(cfg)) return null,
+        .hint4l => |e| {
+            if (!isServedUnifiedRouterDims(cfg)) return "HINT4L experts need hidden_size 2048, num_experts 256 and num_experts_per_tok 8";
+            if (e.gu_s_enb == null or e.dn_s_enb == null) return "the scales of the HINT4L experts are missing";
+        },
+    }
+    if (moe.router != .bf16) return "mlp.gate must be BF16";
+    if (moe.shared_expert_gate != .bf16 or moe.shared_expert_gate.bf16.dtype != .bfloat16) return "mlp.shared_expert_gate must be BF16";
+    if (moe.shared_gate_up == null or moe.shared_gate_up.? != .hint8 or moe.shared_down != .hint8) return "the projections of mlp.shared_expert must be INT8";
+    if (cfg.moe_intermediate_size == 0 or cfg.moe_intermediate_size % 256 != 0 or cfg.moe_intermediate_size > 16384)
+        return "moe_intermediate_size must be a multiple of 256, at most 16384";
+    if (sh_inter <= 0 or @mod(sh_inter, 256) != 0 or sh_inter > 16384)
+        return "the inner size of mlp.shared_expert must be a multiple of 256, at most 16384";
+    return null;
+}
+
 /// Single-owner unified MoE pack resolver + fail-closed validator used by BOTH `encodeMoeM1Impl`
 /// and `encodeBlockMoe`.
 ///
@@ -3671,26 +3693,7 @@ pub fn resolveValidatedUnifiedMoePack(
             if (ctx.r_scores_dtype != .bfloat16 or ctx.r_sg_dtype != .bfloat16) {
                 return error.UnifiedMoePreconditionFailed;
             }
-            if (pack == .hint4l) {
-                const e4 = moe.experts.hint4l;
-                if (e4.gu_s_enb == null or e4.dn_s_enb == null) return error.UnifiedMoePreconditionFailed;
-            }
-            if (moe.router != .bf16) return error.UnifiedMoePreconditionFailed;
-            if (moe.shared_expert_gate != .bf16 or moe.shared_expert_gate.bf16.dtype != .bfloat16) {
-                return error.UnifiedMoePreconditionFailed;
-            }
-            if (moe.shared_gate_up == null or moe.shared_gate_up.? != .hint8 or moe.shared_down != .hint8) {
-                return error.UnifiedMoePreconditionFailed;
-            }
-            if (!isServedUnifiedRouterDims(cfg)) {
-                return error.UnifiedMoePreconditionFailed;
-            }
-            if (cfg.moe_intermediate_size == 0 or (cfg.moe_intermediate_size % 256) != 0 or cfg.moe_intermediate_size > 16384) {
-                return error.UnifiedMoePreconditionFailed;
-            }
-            if (sh_inter <= 0 or @mod(sh_inter, 256) != 0 or sh_inter > 16384) {
-                return error.UnifiedMoePreconditionFailed;
-            }
+            if (unifiedMoePackFault(moe, cfg, sh_inter) != null) return error.UnifiedMoePreconditionFailed;
             if (moeUnifiedPack(moe, cfg, m_u32, sh_inter) != pack) {
                 return error.UnifiedMoePreconditionFailed;
             }
