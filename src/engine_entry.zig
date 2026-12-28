@@ -2827,9 +2827,10 @@ pub const Qwen4EngineRuntime = struct {
                                 &next_mtp_n,
                             );
                             if (is_copy_round and v.isOk()) {
-                                // The commit counts for the next round, as for rounds with drafts (`commit_ms`).
+                                // With drafts the commit counts for the next round (`commit_ms`), as for rounds with drafts.
                                 copy_round_ms = @as(f32, @floatFromInt(copy_verify_ns)) / 1.0e6;
-                                if (round_sess_opt != null and forced_toks.items.len == 0 and next_mtp_n > 0) {
+                                if (next_mtp_n == 0) copy_round_ms += msSince(t_cm0);
+                                if (round_sess_opt != null and forced_toks.items.len == 0 and n_draft > 0) {
                                     vtable_mod.observeMtpCopyRound(self.model_handle, kv_pos, n_draft, copy_round_ms);
                                 }
                             }
