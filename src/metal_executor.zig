@@ -2959,7 +2959,7 @@ pub const MetalExecutor = struct {
             if (dflash2_slots.len > 0) allocator.free(dflash2_slots);
         }
 
-        var live_arenas_buf: [5]*const qs.Arena = undefined;
+        var live_arenas_buf: [7]*const qs.Arena = undefined;
         var live_arenas_len: usize = 0;
         live_arenas_buf[live_arenas_len] = &weights_arena;
         live_arenas_len += 1;
@@ -2977,6 +2977,12 @@ pub const MetalExecutor = struct {
         live_arenas_len += 1;
         live_arenas_buf[live_arenas_len] = &scratch_arena;
         live_arenas_len += 1;
+        for (&plain_scratch_arenas) |*pa_opt| {
+            if (pa_opt.*) |*pa| {
+                live_arenas_buf[live_arenas_len] = pa;
+                live_arenas_len += 1;
+            }
+        }
         const residency_audit = inspectArenaResidency(&ctx, live_arenas_buf[0..live_arenas_len]);
 
         // Load-time GPU prefault + residency flush AFTER every arena exists (`weights_arena`,
@@ -3006,6 +3012,11 @@ pub const MetalExecutor = struct {
             try prefaultArenaPages(ctx.dev, &ctx.pipelines, &pf_enc, &state_arena, &scratch_arena);
             pf_enc.memoryBarrierBuffers();
             try writeTouchArenaPages(ctx.dev, &ctx.pipelines, &pf_enc, &scratch_arena);
+            for (&plain_scratch_arenas) |*pa_opt| {
+                if (pa_opt.*) |*pa| {
+                    try writeTouchArenaPages(ctx.dev, &ctx.pipelines, &pf_enc, pa);
+                }
+            }
             for (slot_states) |sl| {
                 for (sl.kv_k_caches) |t| try writeTouchTensorPages(ctx.dev, &ctx.pipelines, &pf_enc, t);
                 for (sl.kv_v_caches) |t| try writeTouchTensorPages(ctx.dev, &ctx.pipelines, &pf_enc, t);
