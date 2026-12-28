@@ -1101,18 +1101,19 @@ test "edges: the state after a prompt piece of 2 to 12 rows is that of plain dec
 
     var wrong: usize = 0;
     for ([_]u32{ 0, 100, 799, 2052, 4095 }) |pos| {
-        for (2..13) |m| {
+        for (2..13) |first| {
             var piece = e.a.state(&e.pristine, pos, true, false);
             var plain = e.b.state(&e.pristine, pos, true, false);
-            // The second piece starts from the buffer that the first one left.
-            for (0..2) |round| {
-                const part = toks[round * m ..][0..m];
+            // Up to 8 rows leave the state in the other buffer pair. Every size of 9 to 12 also starts from that pair.
+            const second = if (first <= 8) 9 + first % 4 else first - 7;
+            for ([_]usize{ first, second }, 0..) |m, round| {
+                const part = toks[round * first ..][0..m];
                 try e.step(&piece, .prefill, part);
                 for (part) |*t| try e.step(&plain, .decode_batch, t[0..1]);
                 for (compareStates(&plain, &piece)) |d| {
                     if (d.bad == 0) continue;
                     wrong += 1;
-                    std.debug.print("[pieces] {d} rows at {d} tokens, piece {d}: {s}: {d} values differ\n", .{ m, pos, round, d.name, d.bad });
+                    std.debug.print("[pieces] {d} rows after {d}, from {d} tokens: {s}: {d} values differ\n", .{ m, round * first, pos, d.name, d.bad });
                 }
             }
         }
