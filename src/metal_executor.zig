@@ -2147,14 +2147,15 @@ pub const MetalExecutor = struct {
         const ChunkSizes = struct {
             chunk: u32,
             memory: memory_plan.MemoryPlan,
-            scratch_need_bytes: u64,
+            scratch_peak: forward_dataflow.ScratchPeak,
             drafter_chained_scratch_bytes: u64,
         };
 
-        /// Sizes the scratch arena and the read-ahead buffer of a cached PLE table for `chunk`. Reads no file.
-        /// `scratch_peak` only grows, so ask for the smaller chunks first.
-        fn sizesFor(self: *OpenPlan, chunk: u32) ExecutorError!ChunkSizes {
-            std.debug.assert(chunk >= self.scratch_peak.prefill_rows);
+        /// Sizes the scratch arena and the read-ahead buffer of a cached PLE table for `chunk`, which is not
+        /// smaller than the chunk of the plan. Reads no file and leaves the plan as it is.
+        fn sizesFor(self: *const OpenPlan, chunk: u32) ExecutorError!ChunkSizes {
+            var scratch_peak = self.scratch_peak;
+            std.debug.assert(chunk >= scratch_peak.prefill_rows);
             var memory = self.fixed_memory;
             if (self.resolved_ple_mode == .cached and self.resolved_cfg.has_ple) {
                 try memory.add(.ple_read_ahead, ple_storage.hostAllocBytes(@as(u64, chunk) * self.ple_emb_dim * @sizeOf(u16)));
@@ -2169,15 +2170,15 @@ pub const MetalExecutor = struct {
                     .context_window = self.context_window,
                     .sh_inter = self.sh_inter,
                 });
-                self.scratch_peak.extras.after_verify = @max(chained, self.mtp_keep_commit_bytes);
-                self.scratch_peak.extras.after_prefill = chained;
+                scratch_peak.extras.after_verify = @max(chained, self.mtp_keep_commit_bytes);
+                scratch_peak.extras.after_prefill = chained;
             }
-            self.scratch_peak.extendPrefill(chunk);
-            try memory.add(.scratch, self.scratch_peak.arenaBytes());
+            scratch_peak.extendPrefill(chunk);
+            try memory.add(.scratch, scratch_peak.arenaBytes());
             return .{
                 .chunk = chunk,
                 .memory = memory,
-                .scratch_need_bytes = self.scratch_peak.needBytes(),
+                .scratch_peak = scratch_peak,
                 .drafter_chained_scratch_bytes = chained,
             };
         }
@@ -2185,7 +2186,8 @@ pub const MetalExecutor = struct {
         fn setChunk(self: *OpenPlan, sizes: ChunkSizes) void {
             self.resolved_chunk = sizes.chunk;
             self.memory = sizes.memory;
-            self.scratch_need_bytes = sizes.scratch_need_bytes;
+            self.scratch_peak = sizes.scratch_peak;
+            self.scratch_need_bytes = sizes.scratch_peak.needBytes();
             self.drafter_chained_scratch_bytes = sizes.drafter_chained_scratch_bytes;
         }
 

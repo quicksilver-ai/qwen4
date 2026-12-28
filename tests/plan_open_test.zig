@@ -1968,6 +1968,9 @@ test "planOpen: with prefill_chunk 0 the chunk is the largest size that fits the
             var plan = try exec_mod.MetalExecutor.planOpenWithOptions(testing.allocator, dir, c, .hint8, mode, 1, ctx, chunk, .bf16, 1, budget, device_limit, null, null, true, null, null);
             defer plan.deinit();
             try testing.expectEqual(plan.memory.loadBytes(), plan.ple_choice.?.plan_bytes);
+            // A larger chunk that was tried and did not fit leaves nothing behind.
+            try testing.expectEqual(plan.resolved_chunk, plan.scratch_peak.prefill_rows);
+            try testing.expectEqual(plan.scratch_need_bytes, plan.scratch_peak.needBytes());
             return .{ .chunk = plan.resolved_chunk, .bytes = plan.memory.loadBytes(), .mode = plan.resolved_ple_mode };
         }
     }.run;
