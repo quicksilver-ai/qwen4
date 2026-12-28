@@ -908,7 +908,7 @@ fn writeHintHeaderDir(
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.norm_key.weight", .{lb}), .dtype = "BF16", .shape = &.{8192} });
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.norm_query.weight", .{lb}), .dtype = "BF16", .shape = &.{8192} });
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.norm_conv.weight", .{lb}), .dtype = "BF16", .shape = &.{8192} });
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.conv1d.weight", .{lb}), .dtype = "BF16", .shape = &.{ 8192, 2 } });
+            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.conv1d.weight", .{lb}), .dtype = "BF16", .shape = &.{ 8192, 4 } });
         }
     }
     try dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
@@ -2839,7 +2839,7 @@ fn writeHint8WithPleHeaderDir(
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.norm_key.weight", .{lb}), .dtype = "BF16", .shape = &.{ 4, 2048 } });
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.norm_query.weight", .{lb}), .dtype = "BF16", .shape = &.{ 4, 2048 } });
             try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.norm_conv.weight", .{lb}), .dtype = "BF16", .shape = &.{ 4, 2048 } });
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.conv1d.weight", .{lb}), .dtype = "BF16", .shape = &.{ 8192, 2 } });
+            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.conv1d.weight", .{lb}), .dtype = "BF16", .shape = &.{ 8192, 4 } });
             if (inline_ple_shards) |sh| {
                 for (0..sh.count) |si| {
                     try entries.append(a, .{
@@ -3512,6 +3512,63 @@ test "planOpen (#274 B1): DFlash2 1-sync stage bytes are planned at small chunk 
         };
         const ver8_need = std.mem.alignForward(u64, stage_bytes + fd.exactStepScratchBytes(ver8_spec), 4096);
         try testing.expect(plan.memory.bytes(.scratch) >= ver8_need);
+    }
+}
+
+test "planOpen: PLE conv1d refuses width != 4 and dilation (ngram_size) != 3 by name" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const conv_name = "language_model.model.layers.1.ple.conv1d.weight";
+
+    // Baseline width 4 + dilation 3 (`ngram_size == 3`) is accepted.
+    {
+        var built = try buildSmallIndex(a);
+        const planned = try mw.planServableWeights(testing.allocator, &built.idx, built.cfg, .oq4e, &built.qm, M5_ULTRA, null);
+        try testing.expect(planned > 0);
+    }
+
+    // Width != 4 (2D width 2, 3D width 2, 2D width 6) is refused by tensor name.
+    for ([_][]const u64{
+        &.{ 8192, 2 },
+        &.{ 8192, 1, 2 },
+        &.{ 8192, 6 },
+    }) |bad_shape| {
+        var built = try buildSmallIndex(a);
+        try putHeader(&built.idx, a, conv_name, "BF16", bad_shape);
+        var r: mw.Refusal = .{};
+        try testing.expectError(
+            error.InvalidDimensions,
+            mw.planServableWeights(testing.allocator, &built.idx, built.cfg, .oq4e, &built.qm, M5_ULTRA, &r),
+        );
+        try testing.expect(std.mem.startsWith(u8, r.slice(), conv_name));
+        try testing.expect(std.mem.indexOf(u8, r.slice(), "[8192, 4]") != null);
+    }
+
+    // Config `ple_conv_kernel_size` != 4 (with width-4 weights) is refused by tensor name.
+    for ([_]u32{ 2, 6 }) |bad_k| {
+        var built = try buildSmallIndex(a);
+        built.cfg.ple_conv_kernel = bad_k;
+        var r: mw.Refusal = .{};
+        try testing.expectError(
+            error.InvalidDimensions,
+            mw.planServableWeights(testing.allocator, &built.idx, built.cfg, .oq4e, &built.qm, M5_ULTRA, &r),
+        );
+        try testing.expect(std.mem.startsWith(u8, r.slice(), conv_name));
+        try testing.expect(std.mem.indexOf(u8, r.slice(), "ple_conv_kernel_size=") != null);
+    }
+
+    // Dilation (`ngram_size`) != 3 is refused by tensor name.
+    for ([_]u32{ 2, 4, 5 }) |bad_dil| {
+        var built = try buildSmallIndex(a);
+        built.cfg.ple.ngram_size = bad_dil;
+        var r: mw.Refusal = .{};
+        try testing.expectError(
+            error.InvalidDimensions,
+            mw.planServableWeights(testing.allocator, &built.idx, built.cfg, .oq4e, &built.qm, M5_ULTRA, &r),
+        );
+        try testing.expect(std.mem.startsWith(u8, r.slice(), conv_name));
+        try testing.expect(std.mem.indexOf(u8, r.slice(), "ngram_size=") != null);
     }
 }
 
