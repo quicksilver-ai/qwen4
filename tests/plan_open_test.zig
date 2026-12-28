@@ -101,6 +101,10 @@ test "planOpen (#146): an oQ4e pack with F16 scales or biases is refused naming 
         "language_model.model.layers.0.linear_attn.in_proj_qkv.biases",
         "language_model.model.layers.0.mlp.switch_mlp.gate_proj.scales",
         "mtp.fc_hidden.scales",
+        "language_model.model.embed_tokens.scales",
+        "language_model.model.embed_tokens.biases",
+        "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.0.scales",
+        "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.0.biases",
     }) |key| {
         var built = try buildSmallIndex(a);
         built.idx.tensors.getPtr(key).?.entry.dtype = "F16";
@@ -108,6 +112,42 @@ test "planOpen (#146): an oQ4e pack with F16 scales or biases is refused naming 
         try testing.expectError(
             error.UnsupportedSafetensorsDType,
             mw.planServableWeights(testing.allocator, &built.idx, built.cfg, .oq4e, &built.qm, M5_ULTRA, &r),
+        );
+        try testing.expect(std.mem.indexOf(u8, r.slice(), key) != null);
+        try testing.expect(std.mem.indexOf(u8, r.slice(), "F16") != null);
+    }
+}
+
+test "planOpen (#146): a Q4-G64 embedding with F16 scales is accepted, because it is dequantized exactly" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var built = try buildSmallIndex(a);
+    const base = "language_model.model.embed_tokens";
+    try testing.expect(built.qm.overrides.remove(base));
+    try putHeader(&built.idx, a, base ++ ".weight", "U32", &.{ SMALL_SIZE.vocab, 2048 / 8 });
+    try putHeader(&built.idx, a, base ++ ".scales", "F16", &.{ SMALL_SIZE.vocab, 2048 / 64 });
+    try putHeader(&built.idx, a, base ++ ".biases", "F16", &.{ SMALL_SIZE.vocab, 2048 / 64 });
+
+    const planned = try mw.planServableWeights(testing.allocator, &built.idx, built.cfg, .oq4e, &built.qm, M5_ULTRA, null);
+    try testing.expect(planned > 0);
+}
+
+test "planOpen (#146): a DFlash2 drafter with F16 scales or biases is refused naming the tensor" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = "candidate_selector.hidden_projection";
+    for ([_][]const u8{ base ++ ".scales", base ++ ".biases" }) |key| {
+        var built = try buildDFlash2Index(a, 2, null);
+        try putHeader(&built.idx, a, base ++ ".weight", "U32", &.{ 256, 2048 / 8 });
+        try putHeader(&built.idx, a, base ++ ".scales", "BF16", &.{ 256, 2048 / 64 });
+        try putHeader(&built.idx, a, base ++ ".biases", "BF16", &.{ 256, 2048 / 64 });
+        built.idx.tensors.getPtr(key).?.entry.dtype = "F16";
+        var r: mw.Refusal = .{};
+        try testing.expectError(
+            error.UnsupportedSafetensorsDType,
+            qwen4.drafter_dflash2.planWeightsMeta(testing.allocator, &built.idx, built.cfg, .oq4e, true, &r),
         );
         try testing.expect(std.mem.indexOf(u8, r.slice(), key) != null);
         try testing.expect(std.mem.indexOf(u8, r.slice(), "F16") != null);

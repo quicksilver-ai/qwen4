@@ -622,10 +622,13 @@ fn validateAffineMoe3dHeader(
     expected_n: u64,
     expected_k: u64,
     spec: wval.AffineQuantSpec,
+    refusal_out: ?*Refusal,
 ) LoadModelError!wval.DTypeTag {
     if (w_rec.entry.ndim != 3 or s_rec.entry.ndim != 3 or b_rec.entry.ndim != 3) {
         return error.InvalidDimensions;
     }
+    try mw.refuseF16Scales(s_rec, refusal_out);
+    try mw.refuseF16Scales(b_rec, refusal_out);
     const s_dt = parseSafetensorsValTag(s_rec.entry.dtype) orelse return error.UnsupportedSafetensorsDType;
     const b_dt = parseSafetensorsValTag(b_rec.entry.dtype) orelse return error.UnsupportedSafetensorsDType;
 
@@ -1199,6 +1202,8 @@ pub fn loadLinearTensorWithQuant(
             if (w_rec.entry.ndim != 2 or s_rec.entry.ndim != 2 or b_rec.entry.ndim != 2) {
                 return error.InvalidDimensions;
             }
+            try mw.refuseF16Scales(s_rec, sink.refusal);
+            try mw.refuseF16Scales(b_rec, sink.refusal);
             const spec = resolveQuantSpec(quant_map, default_affine, base);
             const s_dt = parseSafetensorsValTag(s_rec.entry.dtype) orelse return error.UnsupportedSafetensorsDType;
             const b_dt = parseSafetensorsValTag(b_rec.entry.dtype) orelse return error.UnsupportedSafetensorsDType;
@@ -1271,14 +1276,10 @@ pub fn loadLinearTensorWithQuant(
             if (s_dt == .f32) return error.ScaleDtypeMismatch;
 
             const w = try sink.loadTensor(idx, w_name);
-            var s = try sink.loadTensor(idx, s_name);
-            var b = try sink.loadTensor(idx, b_name);
+            const s = try sink.loadTensor(idx, s_name);
+            const b = try sink.loadTensor(idx, b_name);
             count_out.* += 3;
             bytes_out.* += w.nbytes() + s.nbytes() + b.nbytes();
-            // Normalize f16 scales/biases to bf16 in-place so `q4_g64` and `turbonax_nax_bf16`
-            // match bf16 activations without extra GPU memory.
-            coerceF16ToBf16InPlace(&s);
-            coerceF16ToBf16InPlace(&b);
             if (spec.isQ4G64()) {
                 return .{ .q4_g64 = .{ .w_q = w, .scales = s, .biases = b } };
             }
@@ -1789,8 +1790,6 @@ pub fn tryLoadJoinedLinearGroup(
 
     if (std.mem.eql(u8, rec0.entry.dtype, "U32")) {
         var specs: [N]wval.AffineQuantSpec = undefined;
-        var s_f16: [N]bool = undefined;
-        var b_f16: [N]bool = undefined;
         var k_packed: u64 = 0;
         var k_groups: u64 = 0;
         var n_tot: u64 = 0;
@@ -1809,7 +1808,7 @@ pub fn tryLoadJoinedLinearGroup(
             if (!spec.isQ4G64() and !isSupportedNaxBf16Affine(spec)) return null;
             const s_dt = parseSafetensorsValTag(s_rec.entry.dtype) orelse return null;
             const b_dt = parseSafetensorsValTag(b_rec.entry.dtype) orelse return null;
-            if (s_dt == .f32 or b_dt == .f32) return null;
+            if (s_dt != .bf16 or b_dt != .bf16) return null;
             const k_dim = wval.inferLogicalK(w_rec.entry.shape[1], s_rec.entry.shape[1], spec) catch return null;
             wval.validateAffineQuant(
                 w_rec.entry.shape[0],
@@ -1839,8 +1838,6 @@ pub fn tryLoadJoinedLinearGroup(
             s_keys[i] = sk;
             b_keys[i] = bk;
             specs[i] = spec;
-            s_f16[i] = (s_dt == .f16);
-            b_f16[i] = (b_dt == .f16);
             part_ns[i] = ni;
             n_tot += ni;
         }
@@ -1864,27 +1861,25 @@ pub fn tryLoadJoinedLinearGroup(
                 v.owner = joined_w.owner;
                 break :blk_pw v;
             };
-            var ps = if (sink.isPlan())
-                try qs.Tensor.initContiguous(null, 0, null, &.{ @intCast(ni), @intCast(k_groups) }, if (s_f16[i]) .float16 else .bfloat16)
+            const ps = if (sink.isPlan())
+                try qs.Tensor.initContiguous(null, 0, null, &.{ @intCast(ni), @intCast(k_groups) }, .bfloat16)
             else blk_ps: {
                 const adv = try joined_s.advanceBytes(row_off * kg_u * 2);
-                var v = try qs.Tensor.initContiguous(adv.mtlBuf(), adv.byteOffset(), adv.hostPtr(), &.{ @intCast(ni), @intCast(k_groups) }, if (s_f16[i]) .float16 else .bfloat16);
+                var v = try qs.Tensor.initContiguous(adv.mtlBuf(), adv.byteOffset(), adv.hostPtr(), &.{ @intCast(ni), @intCast(k_groups) }, .bfloat16);
                 v.owner = joined_s.owner;
                 break :blk_ps v;
             };
-            var pb = if (sink.isPlan())
-                try qs.Tensor.initContiguous(null, 0, null, &.{ @intCast(ni), @intCast(k_groups) }, if (b_f16[i]) .float16 else .bfloat16)
+            const pb = if (sink.isPlan())
+                try qs.Tensor.initContiguous(null, 0, null, &.{ @intCast(ni), @intCast(k_groups) }, .bfloat16)
             else blk_pb: {
                 const adv = try joined_b.advanceBytes(row_off * kg_u * 2);
-                var v = try qs.Tensor.initContiguous(adv.mtlBuf(), adv.byteOffset(), adv.hostPtr(), &.{ @intCast(ni), @intCast(k_groups) }, if (b_f16[i]) .float16 else .bfloat16);
+                var v = try qs.Tensor.initContiguous(adv.mtlBuf(), adv.byteOffset(), adv.hostPtr(), &.{ @intCast(ni), @intCast(k_groups) }, .bfloat16);
                 v.owner = joined_b.owner;
                 break :blk_pb v;
             };
             try sink.loadTensorInto(pw, idx, w_keys[i]);
             try sink.loadTensorInto(ps, idx, s_keys[i]);
             try sink.loadTensorInto(pb, idx, b_keys[i]);
-            coerceF16ToBf16InPlace(&ps);
-            coerceF16ToBf16InPlace(&pb);
             count_out.* += 3;
 
             parts[i] = if (specs[0].isQ4G64())
@@ -2353,9 +2348,9 @@ fn loadSwitchMlpRoutedExperts(
         const up_spec = resolveQuantSpec(quant_map, cfg.affine, up_base);
         const dn_spec = resolveQuantSpec(quant_map, cfg.affine, dn_base);
 
-        const g_sdt = try validateAffineMoe3dHeader(gate_base, gate_rec, gate_s_rec, gate_b_rec, cfg.num_experts, cfg.moe_intermediate_size, cfg.hidden_size, gate_spec);
-        const u_sdt = try validateAffineMoe3dHeader(up_base, up_rec, up_s_rec, up_b_rec, cfg.num_experts, cfg.moe_intermediate_size, cfg.hidden_size, up_spec);
-        const d_sdt = try validateAffineMoe3dHeader(dn_base, dn_rec, dn_s_rec, dn_b_rec, cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size, dn_spec);
+        const g_sdt = try validateAffineMoe3dHeader(gate_base, gate_rec, gate_s_rec, gate_b_rec, cfg.num_experts, cfg.moe_intermediate_size, cfg.hidden_size, gate_spec, sink.refusal);
+        const u_sdt = try validateAffineMoe3dHeader(up_base, up_rec, up_s_rec, up_b_rec, cfg.num_experts, cfg.moe_intermediate_size, cfg.hidden_size, up_spec, sink.refusal);
+        const d_sdt = try validateAffineMoe3dHeader(dn_base, dn_rec, dn_s_rec, dn_b_rec, cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size, dn_spec, sink.refusal);
         if (g_sdt == .f32 or u_sdt == .f32 or d_sdt == .f32) return error.ScaleDtypeMismatch;
 
         const e_cnt: usize = @intCast(cfg.num_experts);
@@ -2370,13 +2365,8 @@ fn loadSwitchMlpRoutedExperts(
             const w_half_bytes = inter * k_packed * 4;
             const sb_half_bytes = inter * k_groups * 2;
             const gu_w_bytes = std.mem.sliceAsBytes(gu_w.hostSlice(u32) orelse return error.HostSliceUnavailable);
-            const gu_s_u16 = gu_s.hostSlice(u16) orelse return error.HostSliceUnavailable;
-            const gu_b_u16 = gu_b.hostSlice(u16) orelse return error.HostSliceUnavailable;
-            const gu_s_bytes = std.mem.sliceAsBytes(gu_s_u16);
-            const gu_b_bytes = std.mem.sliceAsBytes(gu_b_u16);
-            const g_is_f16 = (g_sdt == .f16);
-            const u_is_f16 = (u_sdt == .f16);
-            const sb_half_elems = inter * k_groups;
+            const gu_s_bytes = std.mem.sliceAsBytes(gu_s.hostSlice(u16) orelse return error.HostSliceUnavailable);
+            const gu_b_bytes = std.mem.sliceAsBytes(gu_b.hostSlice(u16) orelse return error.HostSliceUnavailable);
             for (0..e_cnt) |e| {
                 const w_dst_g = gu_w_bytes[e * 2 * w_half_bytes .. e * 2 * w_half_bytes + w_half_bytes];
                 const w_dst_u = gu_w_bytes[e * 2 * w_half_bytes + w_half_bytes .. (e + 1) * 2 * w_half_bytes];
@@ -2392,23 +2382,12 @@ fn loadSwitchMlpRoutedExperts(
                 const b_dst_u = gu_b_bytes[e * 2 * sb_half_bytes + sb_half_bytes .. (e + 1) * 2 * sb_half_bytes];
                 try sink.readShardExactAt(idx, gate_b_rec.shard_index, gate_b_rec.file_offset + @as(u64, e) * sb_half_bytes, b_dst_g);
                 try sink.readShardExactAt(idx, up_b_rec.shard_index, up_b_rec.file_offset + @as(u64, e) * sb_half_bytes, b_dst_u);
-
-                if (g_is_f16) {
-                    coerceF16SliceToBf16InPlace(gu_s_u16[e * 2 * sb_half_elems .. e * 2 * sb_half_elems + sb_half_elems]);
-                    coerceF16SliceToBf16InPlace(gu_b_u16[e * 2 * sb_half_elems .. e * 2 * sb_half_elems + sb_half_elems]);
-                }
-                if (u_is_f16) {
-                    coerceF16SliceToBf16InPlace(gu_s_u16[e * 2 * sb_half_elems + sb_half_elems .. (e + 1) * 2 * sb_half_elems]);
-                    coerceF16SliceToBf16InPlace(gu_b_u16[e * 2 * sb_half_elems + sb_half_elems .. (e + 1) * 2 * sb_half_elems]);
-                }
             }
         }
 
         const dn_w = try sink.loadTensor(idx, dn_w_key);
-        var dn_s = try sink.loadTensor(idx, dn_s_key);
-        var dn_b = try sink.loadTensor(idx, dn_b_key);
-        coerceF16ToBf16InPlace(&dn_s);
-        coerceF16ToBf16InPlace(&dn_b);
+        const dn_s = try sink.loadTensor(idx, dn_s_key);
+        const dn_b = try sink.loadTensor(idx, dn_b_key);
         count_out.* += 9;
         bytes_out.* += gu_w.nbytes() + gu_s.nbytes() + gu_b.nbytes() + dn_w.nbytes() + dn_s.nbytes() + dn_b.nbytes();
         return .{ .q4_g64 = .{ .gu_w = gu_w, .gu_s = gu_s, .gu_b = gu_b, .dn_w = dn_w, .dn_s = dn_s, .dn_b = dn_b } };
@@ -2579,23 +2558,18 @@ fn loadRoutedExperts(
 
             const gu_spec = resolveQuantSpec(quant_map, cfg.affine, gu_base);
             const dn_spec = resolveQuantSpec(quant_map, cfg.affine, dn_base);
-            const gu_sdt = try validateAffineMoe3dHeader(gu_base, gu_rec, gu_s_rec, gu_b_rec, cfg.num_experts, cfg.moe_intermediate_size * 2, cfg.hidden_size, gu_spec);
-            const dn_sdt = try validateAffineMoe3dHeader(dn_base, dn_rec, dn_s_rec, dn_b_rec, cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size, dn_spec);
+            const gu_sdt = try validateAffineMoe3dHeader(gu_base, gu_rec, gu_s_rec, gu_b_rec, cfg.num_experts, cfg.moe_intermediate_size * 2, cfg.hidden_size, gu_spec, sink.refusal);
+            const dn_sdt = try validateAffineMoe3dHeader(dn_base, dn_rec, dn_s_rec, dn_b_rec, cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size, dn_spec, sink.refusal);
             if (gu_sdt == .f32 or dn_sdt == .f32) return error.ScaleDtypeMismatch;
 
             const gu_w = try sink.loadTensor(idx, gu_key);
-            var gu_s = try sink.loadTensor(idx, gu_s_key);
-            var gu_b = try sink.loadTensor(idx, gu_b_key);
+            const gu_s = try sink.loadTensor(idx, gu_s_key);
+            const gu_b = try sink.loadTensor(idx, gu_b_key);
             const dn_w = try sink.loadTensor(idx, dn_key);
-            var dn_s = try sink.loadTensor(idx, dn_s_key);
-            var dn_b = try sink.loadTensor(idx, dn_b_key);
+            const dn_s = try sink.loadTensor(idx, dn_s_key);
+            const dn_b = try sink.loadTensor(idx, dn_b_key);
             count_out.* += 6;
             bytes_out.* += gu_w.nbytes() + gu_s.nbytes() + gu_b.nbytes() + dn_w.nbytes() + dn_s.nbytes() + dn_b.nbytes();
-            // Normalize f16 Q4-G64 expert scales/biases to bf16 in-place (0 extra GPU memory).
-            coerceF16ToBf16InPlace(&gu_s);
-            coerceF16ToBf16InPlace(&gu_b);
-            coerceF16ToBf16InPlace(&dn_s);
-            coerceF16ToBf16InPlace(&dn_b);
             return .{ .q4_g64 = .{ .gu_w = gu_w, .gu_s = gu_s, .gu_b = gu_b, .dn_w = dn_w, .dn_s = dn_s, .dn_b = dn_b } };
         }
     }
@@ -3637,6 +3611,11 @@ fn loadEmbedTokens(
     if (vocab_u64 == 0 or h_u64 == 0) return error.InvalidDimensions;
 
     const spec = resolveQuantSpec(quant_map, default_affine, embed_base);
+    // The Q4-G64 table is dequantized here and reads F16 exactly.
+    if (!spec.isQ4G64()) {
+        try mw.refuseF16Scales(s_rec, sink.refusal);
+        try mw.refuseF16Scales(b_rec, sink.refusal);
+    }
     const s_dt = parseSafetensorsValTag(s_rec.entry.dtype) orelse return error.UnsupportedSafetensorsDType;
     const b_dt = parseSafetensorsValTag(b_rec.entry.dtype) orelse return error.UnsupportedSafetensorsDType;
 
@@ -3701,12 +3680,10 @@ fn loadEmbedTokens(
     // Native zero-dequant GPU `turbonax_nax_bf16.embed_gather` path for Q8-G64, Q8-G128, Q6-G64, Q4-G32.
     if (isSupportedNaxBf16Affine(spec)) {
         const w = try sink.loadTensor(idx, w_name);
-        var s = try sink.loadTensor(idx, s_name);
-        var b = try sink.loadTensor(idx, b_name);
+        const s = try sink.loadTensor(idx, s_name);
+        const b = try sink.loadTensor(idx, b_name);
         count_out.* += 3;
         bytes_out.* += w.nbytes() + s.nbytes() + b.nbytes();
-        coerceF16ToBf16InPlace(&s);
-        coerceF16ToBf16InPlace(&b);
         return .{ .affine = .{
             .w_q = w,
             .scales = s,
@@ -3792,16 +3769,6 @@ fn loadModelWeightsWithSink(
     if (findUnnamedPleTensor(idx, prefix, cfg)) |ple_key| {
         sink.setRefusalFmt("checkpoint contains PLE tensor {s}, but ple_layer_ids in config.json does not name its layer first", .{ple_key});
         return error.UnexpectedPleTensors;
-    }
-    if (active_route == .oq4e) {
-        var it = idx.tensors.iterator();
-        while (it.next()) |t| {
-            const name = t.key_ptr.*;
-            if (!std.mem.endsWith(u8, name, ".scales") and !std.mem.endsWith(u8, name, ".biases")) continue;
-            if (!std.mem.eql(u8, t.value_ptr.entry.dtype, "F16")) continue;
-            sink.setRefusalFmt("{s}: F16 scales and biases are not supported (BF16 would lose 3 bits); convert the pack to BF16", .{name});
-            return error.UnsupportedSafetensorsDType;
-        }
     }
     var count: u32 = 0;
     var bytes: u64 = 0;
