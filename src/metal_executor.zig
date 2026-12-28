@@ -1001,6 +1001,8 @@ pub const ExecutorError = qs.Error || ckpt.LoadIndexError || model_weights.LoadM
     /// The arenas do not have the planned size. The refusal names the part.
     MemoryPlanMismatch,
     MetalNaxUnavailable,
+    UnsupportedMacos,
+    HostTestWithoutGpu,
     InvalidSlot,
     InvalidTokenSpan,
     InvalidTokenCount,
@@ -2907,11 +2909,8 @@ pub const MetalExecutor = struct {
         draft_model_path: ?[]const u8,
         refusal_out: ?*model_weights.Refusal,
     ) ExecutorError!MetalExecutor {
-        var ctx = try gpu_device.openMetalContext(allocator);
+        var ctx = try gpu_device.openMetalContext(allocator, refusal_out);
         errdefer ctx.deinit();
-        if (ctx.dev.vt.kind != .metal or !ctx.dev.info.supportsNax()) {
-            return error.MetalNaxUnavailable;
-        }
 
         // Single-owner open plan BEFORE warming PSOs, allocating arenas, or reading any weight bytes.
         var open_plan = try planOpenWithOptions(
