@@ -1083,6 +1083,27 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-issue144-parity", "Run Issue #144 oQ4e MTP Q2 LM-head + zero-copy dense KV GPU parity tests").dependOn(&run_issue144_oq4e_mtp_speed.step);
     b.step("gpu-issue144-compile", "Compile-check Issue #144 oQ4e MTP GPU parity tests").dependOn(&b.addInstallArtifact(issue144_oq4e_mtp_speed_test, .{}).step);
 
+    // Issue #3: Plain greedy decode 1-token-ahead GPU parity, drain, ToolGate, suppress mask, and NaN contracts.
+    const plain_1ahead_parity_test = b.addTest(.{
+        .name = "qwen4-gpu-plain-1ahead-parity-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_plain_1ahead_parity_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4_model", .module = qwen4_model_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_plain_1ahead_parity = b.addRunArtifact(plain_1ahead_parity_test);
+    run_plain_1ahead_parity.setCwd(b.path("."));
+    gpu_step.dependOn(&run_plain_1ahead_parity.step);
+    b.step("gpu-plain-1ahead-parity", "Run Issue #3 plain greedy decode 1-token-ahead GPU parity & contract tests").dependOn(&run_plain_1ahead_parity.step);
+    b.step("gpu-plain-1ahead-compile", "Compile-check Issue #3 plain greedy decode 1-token-ahead GPU parity tests").dependOn(&b.addInstallArtifact(plain_1ahead_parity_test, .{}).step);
+
     // Issue #146: PleGateSigCore F8 sigmoid parity (65536 BF16), PleDecodeQ4G32Store F12 NaN + vectorized parity,
     // and DenseSdpaTreeD256Core O4 NaN propagation + vectorized 0-ULP parity.
     const issue146_model_kernels_test = b.addTest(.{

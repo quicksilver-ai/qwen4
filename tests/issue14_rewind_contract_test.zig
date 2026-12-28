@@ -176,6 +176,8 @@ test "issue14 P3: MetalExecutor.rewindSlotState refuses partial rewind without m
     var exec: qwen4.metal_executor.MetalExecutor = undefined;
     exec.cfg = std.mem.zeroes(qwen4.config.Config);
     exec.cfg.qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 };
+    exec.pending_plain = .{ null, null };
+    exec.pending_plain_len = 0;
     exec.slot_states = &slots;
     exec.dflash2_slots = &df2_slots;
 
@@ -306,6 +308,8 @@ test "issue14 P6: rewindSlotState(0) forces full GPU reset even when kv_pos == 0
     }};
     var exec: qwen4.metal_executor.MetalExecutor = undefined;
     exec.cfg = std.mem.zeroes(qwen4.config.Config);
+    exec.pending_plain = .{ null, null };
+    exec.pending_plain_len = 0;
     exec.slot_states = &slots;
     exec.dflash2_slots = &.{};
 

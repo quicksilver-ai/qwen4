@@ -411,6 +411,11 @@ pub const SlotDataflowState = struct {
     /// Per-request gate: false on non-speculative requests so `encodeObserveTrunk` adds zero
     /// overhead when drafting cannot run.
     mtp_observe_enabled: bool = true,
+    /// Optional per-slot host-visible buffers for 1-token-ahead plain greedy decode (`qwen4#3`).
+    plain_pipe: ?PlainPipeBuffers = null,
+    /// True after a speculative plain-greedy `t+1` step was drained and discarded on this slot;
+    /// fails closed on any further decode/verify/noop-rewind until `resetSlotState` clears it.
+    plain_pipe_discarded: bool = false,
 
     pub fn gdnBufIdx(self: *const SlotDataflowState, gdn_layer_idx: usize) u1 {
         return if (gdn_layer_idx < self.gdn_buf_idx.len) self.gdn_buf_idx[gdn_layer_idx] else 0;
@@ -465,6 +470,69 @@ pub const SlotDataflowState = struct {
         @memset(self.qsa_k_tail_lens, 0);
         @memset(self.qsa_k_pool_q_len, 0);
     }
+
+    pub const StepCursorUpdate = struct {
+        next_kv_pos: u32,
+        gdn_wrote_alt: []const bool,
+        qsa: QsaCursorWrite,
+        ple_conv_updated: bool,
+        ple_prev_toks: ?[8]u32 = null,
+    };
+
+    /// Single owner for advancing persistent slot cursors (`kv_pos`, GDN ping-pong flip, QSA
+    /// `nb_cached`/`tail_lens`/`pool_q_len`, `ple_conv_valid`, `ple_prev_toks`). Shared by
+    /// `applyForwardStepMeta`, `finalizeCommitSlotCursors`, `#237`'s `preview_sl`, and plain-greedy
+    /// 1-token-ahead `submitPlainGreedyNext`/`finishPlainGreedyStep` (R1).
+    pub fn applyStepCursors(self: *SlotDataflowState, upd: StepCursorUpdate) void {
+        self.kv_pos = upd.next_kv_pos;
+        self.applyGdnPingPongFlip(upd.gdn_wrote_alt);
+        self.applyQsaCursors(upd.qsa);
+        if (upd.ple_conv_updated) self.ple_conv_valid = true;
+        if (upd.ple_prev_toks) |toks| {
+            self.ple_prev_toks = toks;
+            self.ple_prev_valid = true;
+        }
+    }
+
+    /// Single-owner post-step cursor advancement for committed forward steps (`.prefill`,
+    /// `.decode_batch`). Delegates core cursor writes to `applyStepCursors`.
+    pub fn applyForwardStepMeta(self: *SlotDataflowState, meta: *const EncodedForwardMeta, m_u32: u32) void {
+        self.applyStepCursors(.{
+            .next_kv_pos = self.kv_pos + m_u32,
+            .gdn_wrote_alt = meta.gdnWroteAltSlice(),
+            .qsa = .{
+                .nb_cached = meta.pending_qsa_nb[0..meta.full_idx],
+                .tail_lens = meta.pending_qsa_rem[0..meta.full_idx],
+                .pool_q_len = meta.pending_qsa_q_len[0..meta.full_idx],
+            },
+            .ple_conv_updated = meta.ple_conv_updated,
+            .ple_prev_toks = if (meta.ple_prev_updated) meta.ple_next_prev_toks else null,
+        });
+        if (meta.pending_mtp_cursor) |mc| {
+            if (self.mtp) |*m_st| {
+                m_st.applyCursorState(mc);
+                m_st.recordChainedScratchHighWater(meta.mtp_chained_used);
+            }
+        }
+    }
+};
+
+/// Per-slot host-visible buffers for 1-token-ahead plain greedy decode (`qwen4#3`).
+/// Immutable `M = 1` constant tensors live outside `scratch_arena` so encoding step `t + 1`
+/// performs ZERO `hostSlice` writes into `scratch_arena` while step `t` executes on GPU.
+/// `[2]` ping-pong tensors keep step `t` and step `t + 1` disjoint on all host-visible I/O.
+pub const PlainPipeBuffers = struct {
+    ones_lr: qs.Tensor,
+    two_s: qs.Tensor,
+    qsa_pos_i32: qs.Tensor,
+    attn_rope_probe: qs.Tensor,
+    moe_id_toks: qs.Tensor,
+    ple_params: ?qs.Tensor = null,
+    ple_params_ready: bool = false,
+    tok_id: [2]qs.Tensor,
+    tok_val: [2]qs.Tensor,
+    nonfinite: [2]qs.Tensor,
+    ple_prev_hist: [2]qs.Tensor,
 };
 
 /// Records that GDN layer `gdn_layer_idx` wrote its next state into the ping-pong alternate buffer.
@@ -5906,6 +5974,103 @@ pub fn prepareForwardStepTree(
     );
 }
 
+fn fillPleParamsI64(
+    ps: []i64,
+    m: i32,
+    nh: *const ple_hash.NgramHash,
+    ple_head_dim: u32,
+    row_bytes: u64,
+    ple_fmt: qwen4_model.dispatch.PleRowFormat,
+) void {
+    const n_heads = nh.n_heads;
+    const nsz = nh.ngram_size;
+    @memset(ps, 0);
+    ps[0] = m;
+    ps[1] = @intCast(n_heads);
+    ps[2] = @intCast(nh.heads_per_ngram);
+    ps[3] = @intCast(nsz);
+    ps[4] = @intCast(nh.eos);
+    ps[5] = @intCast(ple_head_dim);
+    ps[6] = @intCast(row_bytes);
+    ps[7] = @intFromEnum(ple_fmt);
+    for (0..@as(usize, @intCast(nsz))) |k| ps[8 + k] = nh.multipliers[k];
+    for (0..@as(usize, @intCast(n_heads))) |hi| {
+        ps[16 + hi] = nh.vocab[hi];
+        ps[48 + hi] = nh.offsets[hi];
+    }
+    // `ps[80] = W` is consumed by `PleDeviceIdsHashLoader` (`encodePleGatherDevice`).
+    ps[80] = m;
+}
+
+/// Initializes the immutable `M = 1` PLE `params_i64` buffer on `pp` once while the slot is idle
+/// so overlapped plain-greedy `submit` never writes `ple_params` into `scratch_arena`.
+pub fn populatePlainPipePleParams(
+    pp: *PlainPipeBuffers,
+    weights: *const model_weights.LoadedQwen4Weights,
+    cfg: config.Config,
+    ple_ngram: ?*const ple_hash.NgramHash,
+) void {
+    if (pp.ple_params_ready) return;
+    const ple_params = pp.ple_params orelse {
+        pp.ple_params_ready = true;
+        return;
+    };
+    if (!cfg.has_ple or ple_ngram == null or weights.ple_table == null) {
+        pp.ple_params_ready = true;
+        return;
+    }
+    const nh = ple_ngram.?;
+    if (nh.n_heads == 0 or nh.ngram_size < 2 or nh.ngram_size > ple_hash.MAX_NGRAM_SIZE) {
+        pp.ple_params_ready = true;
+        return;
+    }
+    var ple_emb_dim_i32: i32 = @intCast(cfg.hidden_size);
+    for (weights.layers) |lw| {
+        if (lw.ple) |pw| {
+            ple_emb_dim_i32 = linearInDim(pw.key_proj);
+            break;
+        }
+    }
+    const emb_u32: u32 = @intCast(ple_emb_dim_i32);
+    const ple_head_dim: u32 = @max(emb_u32 / nh.n_heads, 1);
+    const row_bytes: u64 = if (weights.ple_row_bytes > 0) weights.ple_row_bytes else @as(u64, ple_head_dim) * 2;
+    const ple_fmt: qwen4_model.dispatch.PleRowFormat = @enumFromInt(@intFromEnum(weights.ple_format));
+    fillPleParamsI64(ple_params.hostSlice(i64).?, 1, nh, ple_head_dim, row_bytes, ple_fmt);
+    pp.ple_params_ready = true;
+}
+
+/// Prepares an `M = 1` `.decode_batch` step using immutable per-slot constants (`PlainPipeBuffers`)
+/// and GPU-resident `device_ids`, performing ZERO `hostSlice` writes into `scratch_arena`.
+pub fn preparePlainPipelinedStep(
+    dev: qs.Device,
+    scratch: *qs.Arena,
+    weights: *const model_weights.LoadedQwen4Weights,
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    device_ids: DeviceVerifyInput,
+    slot_state: *const SlotDataflowState,
+    plain_pipe: *const PlainPipeBuffers,
+    ple_ngram: ?*const ple_hash.NgramHash,
+) DataflowError!PreparedForwardStep {
+    return prepareForwardStepImpl(
+        dev,
+        scratch,
+        weights,
+        cfg,
+        active_route,
+        .decode_batch,
+        null,
+        device_ids,
+        null,
+        slot_state,
+        true,
+        null,
+        null,
+        plain_pipe,
+        ple_ngram,
+    );
+}
+
 pub fn prepareForwardStepTreeWithCachedPle(
     dev: qs.Device,
     scratch: *qs.Arena,
@@ -5920,6 +6085,42 @@ pub fn prepareForwardStepTreeWithCachedPle(
     emit_logits: bool,
     ple_opt: ?gpu_step.PleStepBinding,
     cached_ple_opt: ?PleCachedStepInput,
+    ple_ngram: ?*const ple_hash.NgramHash,
+) DataflowError!PreparedForwardStep {
+    return prepareForwardStepImpl(
+        dev,
+        scratch,
+        weights,
+        cfg,
+        active_route,
+        regime,
+        tokens_opt,
+        device_ids_opt,
+        verify_tree_opt,
+        slot_state,
+        emit_logits,
+        ple_opt,
+        cached_ple_opt,
+        null,
+        ple_ngram,
+    );
+}
+
+fn prepareForwardStepImpl(
+    dev: qs.Device,
+    scratch: *qs.Arena,
+    weights: *const model_weights.LoadedQwen4Weights,
+    cfg: config.Config,
+    active_route: route.ActiveRoute,
+    regime: forward_plan.ExecRegime,
+    tokens_opt: ?[]const u32,
+    device_ids_opt: ?DeviceVerifyInput,
+    verify_tree_opt: ?*const spec_tree.SpecTree,
+    slot_state: *const SlotDataflowState,
+    emit_logits: bool,
+    ple_opt: ?gpu_step.PleStepBinding,
+    cached_ple_opt: ?PleCachedStepInput,
+    plain_pipe_opt: ?*const PlainPipeBuffers,
     ple_ngram: ?*const ple_hash.NgramHash,
 ) DataflowError!PreparedForwardStep {
     const m_u32: u32 = if (verify_tree_opt) |vt|
@@ -6013,7 +6214,27 @@ pub fn prepareForwardStepTreeWithCachedPle(
         .prefill_router = weights.prefill_router,
         .has_persistent_qsa_pool_q = slot_state.qsa_k_pool_q.len > 0 and slot_state.qsa_k_pool_s.len > 0 and slot_state.qsa_k_pool_q_len.len > 0,
     });
-    const sc = try step_scratch_plan.allocTensors(scratch);
+    var sc = try step_scratch_plan.allocTensors(scratch);
+    if (plain_pipe_opt) |pp| {
+        if (m_u32 != 1 or regime != .decode_batch or device_ids_opt == null or use_cached_ple or is_branching_tree) {
+            return error.InvalidShape;
+        }
+        if (sc.ones_lr != null) {
+            sc.ones_lr = pp.ones_lr;
+            sc.hc_sc.ones_lr = pp.ones_lr;
+        }
+        if (sc.two_s != null) {
+            sc.two_s = pp.two_s;
+            sc.hc_sc.two_s = pp.two_s;
+        }
+        if (sc.qsa_pos_i32 != null) sc.qsa_pos_i32 = pp.qsa_pos_i32;
+        if (sc.moe_id_toks != null) sc.moe_id_toks = pp.moe_id_toks;
+        if (sc.attn_rope_probe != null) sc.attn_rope_probe = pp.attn_rope_probe;
+        if (sc.ple_params != null) {
+            if (!pp.ple_params_ready) return error.InvalidShape;
+            sc.ple_params = pp.ple_params orelse return error.InvalidShape;
+        }
+    }
 
     // Populate initial HC stream from `embed_tokens` on host when host tokens are provided
     // (or stage token IDs for GPU gather when `.affine` or `.bf16` prefill `m >= GPU_EMBED_TAKE_MIN_M`).
@@ -6051,17 +6272,20 @@ pub fn prepareForwardStepTreeWithCachedPle(
         }
     }
 
-    if (sc.ones_lr) |ol| @memset(ol.hostSlice(u16).?, qs.f32ToBf16(1.0));
-    if (sc.two_s) |ts| ts.hostSlice(u16).?[0] = qs.f32ToBf16(2.0);
-    if (sc.qsa_pos_i32) |qp| qp.hostSlice(i32).?[0] = 0;
-    if (sc.moe_id_toks) |mit| {
-        for (0..@as(usize, @intCast(ta))) |idx| mit.hostSlice(u32).?[idx] = @intCast(idx);
+    if (plain_pipe_opt == null) {
+        if (sc.ones_lr) |ol| @memset(ol.hostSlice(u16).?, qs.f32ToBf16(1.0));
+        if (sc.two_s) |ts| ts.hostSlice(u16).?[0] = qs.f32ToBf16(2.0);
+        if (sc.qsa_pos_i32) |qp| qp.hostSlice(i32).?[0] = 0;
+        if (sc.moe_id_toks) |mit| {
+            for (0..@as(usize, @intCast(ta))) |idx| mit.hostSlice(u32).?[idx] = @intCast(idx);
+        }
     }
 
     var active_ple_bind: ?gpu_step.PleStepBinding = ple_opt;
     var ple_prev_updated = false;
     var ple_next_prev_toks: [8]u32 = slot_state.ple_prev_toks;
     const ple_zero_state_hoisted: ?qs.Tensor = if (has_ple_layer and (slot_state.ple_conv_state == null or !slot_state.ple_conv_valid)) blk_pz: {
+        if (plain_pipe_opt != null) return error.InvalidShape;
         const z = sc.ple_zero_state.?;
         @memset(z.hostSlice(u16).?, 0);
         break :blk_pz z;
@@ -6163,23 +6387,9 @@ pub fn prepareForwardStepTreeWithCachedPle(
                 };
             } else {
                 const row_bytes: u64 = if (weights.ple_row_bytes > 0) weights.ple_row_bytes else @as(u64, ple_head_dim) * 2;
-                const ps = ple_params.hostSlice(i64).?;
-                @memset(ps, 0);
-                ps[0] = m;
-                ps[1] = @intCast(n_heads);
-                ps[2] = @intCast(nh.heads_per_ngram);
-                ps[3] = @intCast(nsz);
-                ps[4] = @intCast(nh.eos);
-                ps[5] = @intCast(ple_head_dim);
-                ps[6] = @intCast(row_bytes);
-                ps[7] = @intFromEnum(ple_fmt);
-                for (0..@as(usize, @intCast(nsz))) |k| ps[8 + k] = nh.multipliers[k];
-                for (0..@as(usize, @intCast(n_heads))) |hi| {
-                    ps[16 + hi] = nh.vocab[hi];
-                    ps[48 + hi] = nh.offsets[hi];
+                if (plain_pipe_opt == null) {
+                    fillPleParamsI64(ple_params.hostSlice(i64).?, m, nh, ple_head_dim, row_bytes, ple_fmt);
                 }
-                // `ps[80] = W` is consumed by `PleDeviceIdsHashLoader` (`encodePleGatherDevice`).
-                ps[80] = m;
                 active_ple_bind = .{
                     .table = weights.ple_table.?,
                     .toks = ple_toks,
@@ -6199,12 +6409,14 @@ pub fn prepareForwardStepTreeWithCachedPle(
     // Stage F32 unit probe `[1..1 (32), 0..0 (32)]` per row so `encodeForwardStepIntoEncoder` computes
     // `sc.attn_rope_angles` on GPU via `qs.ops.rope(..., .mlx)` (`qs_rope_mlx_f32`), matching served plugin
     // `qk_norm_rope.ropeAngleRows` 64/64 bit-exact at every `pos` (zero CPU trig).
-    if (sc.attn_rope_probe) |probe_t| {
-        const dst = probe_t.hostSlice(f32).?;
-        for (0..@as(usize, @intCast(m_u32))) |s_i| {
-            const row = dst[s_i * 64 .. (s_i + 1) * 64];
-            @memset(row[0..32], 1.0);
-            @memset(row[32..64], 0.0);
+    if (plain_pipe_opt == null) {
+        if (sc.attn_rope_probe) |probe_t| {
+            const dst = probe_t.hostSlice(f32).?;
+            for (0..@as(usize, @intCast(m_u32))) |s_i| {
+                const row = dst[s_i * 64 .. (s_i + 1) * 64];
+                @memset(row[0..32], 1.0);
+                @memset(row[32..64], 0.0);
+            }
         }
     }
 
@@ -11187,25 +11399,8 @@ pub fn executeForwardStepTreeWithTopKAndCachedPle(
         vc.gdn_full_accept_valid = meta.vc_gdn_full_accept;
         vc.gdn_replay_valid = meta.vc_gdn_replay_valid;
     } else {
-        // Advance persistent KV, per-layer GDN ping-pong, QSA pool/tail, and PLE state cursors AFTER GPU completion
-        slot_state.kv_pos += m_u32;
-        slot_state.applyGdnPingPongFlip(meta.gdnWroteAltSlice());
-        slot_state.applyQsaCursors(.{
-            .nb_cached = meta.pending_qsa_nb[0..meta.full_idx],
-            .tail_lens = meta.pending_qsa_rem[0..meta.full_idx],
-            .pool_q_len = meta.pending_qsa_q_len[0..meta.full_idx],
-        });
-        if (meta.ple_conv_updated) slot_state.ple_conv_valid = true;
-        if (meta.ple_prev_updated) {
-            slot_state.ple_prev_toks = meta.ple_next_prev_toks;
-            slot_state.ple_prev_valid = true;
-        }
-        if (meta.pending_mtp_cursor) |mc| {
-            if (slot_state.mtp) |*m_st| {
-                m_st.applyCursorState(mc);
-                m_st.recordChainedScratchHighWater(meta.mtp_chained_used);
-            }
-        }
+        // Advance persistent KV, per-layer GDN ping-pong, QSA pool/tail, and PLE state cursors AFTER GPU completion.
+        slot_state.applyForwardStepMeta(&meta, m_u32);
     }
 
     try prep.plan.expected_calls.verify(telemetry);
