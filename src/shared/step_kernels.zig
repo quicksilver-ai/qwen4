@@ -35,15 +35,17 @@ pub const MoeServingPolicy = struct {
 
     /// Single-owner gate for folding exact 0-ULP Router Softmax + Top-8 directly into
     /// `MoeUnifiedDecodeS1Core` (`turbonax#250`: `encodeMoeUnifiedDecodeS1FusedRouter` at `M = 1`,
-    /// `encodeMoeUnifiedVerify` with `.r_logits` at `M = 2..maxUnifiedM`):
-    ///   - `.hint8`: `M = 1..4` (`HINT8_UNIFIED_MAX_M`)
-    ///   - `.hint4l`: `M = 1..16` (`VERIFY_DISPATCH_MAX_M`)
+    /// `encodeMoeUnifiedVerify` with `.r_logits` at `M >= 2`). Untimed row counts keep the
+    /// standalone router until measured:
+    ///   - `.hint8`: `M in {1, 2, 4}` (`M = 3` keeps standalone router)
+    ///   - `.hint4l`: `M = 1..8` (`M = 9..16` keep standalone router)
     ///   - `.oq4e`: `M = 1` ONLY (`M = 2..16` runs verbatim `nax_bf16.moe_decode` Form 1, which
     ///     has no inline router prologue and fails closed if `.r_logits != null`).
     pub fn useFusedRouterInS1(pack: turbonax_nax_int8.MoeUnifiedPack, rows: u32) bool {
         if (!useUnifiedMoe(pack, rows)) return false;
         return switch (pack) {
-            .hint8, .hint4l => true,
+            .hint8 => rows == 1 or rows == 2 or rows == 4,
+            .hint4l => rows >= 1 and rows <= 8,
             .oq4e => rows == 1,
         };
     }

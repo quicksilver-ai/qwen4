@@ -4,7 +4,7 @@
 //! Proves on live Apple Metal GPU (`rt_jit == 0`, `late_fc == 0`, 0-ULP bit-exact):
 //!   1. Direct KGDAG kernel parity:
 //!      - `qwen4_mtp_lazy_verdict` (0/partial/full accept, EOS stop, verify_nonfinite abort, OOB argmax abort)
-//!      - `qwen4_mtp_oq4e_prep_qk_dyn_bf16` vs static `qwen4_mtp_oq4e_prep_qk_bf16` (0-ULP)
+//!      - `qwen4_mtp_oq4e_prep_qk_dyn_bf16` vs static `turbonax_qsa.encodeOq4ePrepQk` (0-ULP)
 //!      - `qwen4_qsa_q_norm_rope_dev_bf16` vs `rmsNorm(.fast_lossless) + rope(.mlx)` (0-ULP)
 //!   2. Design-review numerical proofs:
 //!      - Point 1 (Observe row count invariance): for EVERY `active_len in 2..8` and EVERY `k_commit in 1..active_len`,
@@ -28,6 +28,7 @@ const std = @import("std");
 const testing = std.testing;
 const qs = @import("quicksilver");
 const qs_ops = @import("quickgroup_ops_host");
+const turbonax_qsa = @import("turbonax_qsa");
 const qwen4 = @import("qwen4");
 const qwen4_model = @import("qwen4_model");
 const oq4e_pack_layout = @import("oq4e_pack_layout.zig");
@@ -282,7 +283,7 @@ test "mtp lazy kernels: direct 0-ULP GPU parity for verdict, prep_qk_dyn, and qs
         }
     }
 
-    // ── 2. `qwen4_mtp_oq4e_prep_qk_dyn_bf16` vs static `qwen4_mtp_oq4e_prep_qk_bf16` (0-ULP) ──
+    // ── 2. `qwen4_mtp_oq4e_prep_qk_dyn_bf16` vs static `turbonax_qsa.encodeOq4ePrepQk` (0-ULP) ──
     {
         var rng = std.Random.DefaultPrng.init(0xD14E55);
         const r = rng.random();
@@ -317,7 +318,7 @@ test "mtp lazy kernels: direct 0-ULP GPU parity for verdict, prep_qk_dyn, and qs
         var enc = try cb.beginComputeConcurrent();
         _ = try qwen4_model.dispatch.encodeRopeInvFreqF32(ctx.dev, &ctx.pipelines, &enc, .{ .out_f32 = inv_f, .theta = 10_000_000.0 });
         enc.memoryBarrierBuffers();
-        _ = try qwen4_model.dispatch.encodeMtpOq4ePrepQk(ctx.dev, &ctx.pipelines, &enc, .{
+        _ = try turbonax_qsa.encodeOq4ePrepQk(ctx.dev, &ctx.pipelines, &enc, .{
             .q_proj = qp,
             .k_proj = kp,
             .v_proj = vp,
@@ -328,7 +329,7 @@ test "mtp lazy kernels: direct 0-ULP GPU parity for verdict, prep_qk_dyn, and qs
             .kv_k_cache = k_a,
             .kv_v_cache = v_a,
             .gate_sig = g_a,
-            .rope_pos = 2059 + 3,
+            .kv_pos = 2059 + 3,
             .kv_write_pos = 8,
             .eps = 1e-6,
         });

@@ -18,51 +18,6 @@
 
 namespace qs_hooks {
 
-struct MtpOq4ePrepQkLoader {
-    QS_STATIC_CONSTEXPR int kQh = 16;
-    QS_STATIC_CONSTEXPR int kKh = 2;
-    QS_STATIC_CONSTEXPR int kD = 256;
-    QS_STATIC_CONSTEXPR int kRot = 64;
-    QS_STATIC_CONSTEXPR bool kUseDevicePos = false;
-
-    template <typename CtxT>
-    static QS_DEVICE QS_FORCEINLINE qs_bf16 apply(QS_CONST_REF(CtxT) ctx) {
-        return ctx.qs__op_q_proj[ctx.col_idx];
-    }
-
-#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-    template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE const device bfloat* qProjPtr(QS_CONST_REF(Bindings) b) {
-        return reinterpret_cast<const device bfloat*>(b.qs__op_q_proj);
-    }
-
-    template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE const device bfloat* kProjPtr(QS_CONST_REF(Bindings) b) {
-        return reinterpret_cast<const device bfloat*>(b.qs__op_k_proj);
-    }
-
-    template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE const device bfloat* vProjPtr(QS_CONST_REF(Bindings) b) {
-        return reinterpret_cast<const device bfloat*>(b.qs__op_v_proj);
-    }
-
-    template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE const device float* qScalePtr(QS_CONST_REF(Bindings) b) {
-        return reinterpret_cast<const device float*>(b.qs__op_q_scale);
-    }
-
-    template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE const device float* kScalePtr(QS_CONST_REF(Bindings) b) {
-        return reinterpret_cast<const device float*>(b.qs__op_k_scale);
-    }
-
-    template <typename Bindings>
-    static QS_DEVICE QS_FORCEINLINE const device float* invFreqPtr(QS_CONST_REF(Bindings) b) {
-        return reinterpret_cast<const device float*>(b.qs__op_inv_freq);
-    }
-#endif
-};
-
 struct MtpOq4ePrepQkDynLoader {
     QS_STATIC_CONSTEXPR int kQh = 16;
     QS_STATIC_CONSTEXPR int kKh = 2;

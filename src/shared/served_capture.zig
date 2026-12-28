@@ -2307,7 +2307,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
         }
         // Capture oQ4e MTP P0 kernels (#144): load-time affine Q6-G64 -> Q2-G64 quantizer,
         // Q2 Pass-1 (lse0 GEMV M=1..3 + NAX SmallM M=4..8) + exact Q6-G64 Top-32 rescore,
-        // and fused decoupled-position `encodeMtpOq4ePrepQk` so `rt_jit == 0`.
+        // and decoupled-position `turbonax_qsa.encodeOq4ePrepQk` (#252) so `rt_jit == 0`.
         {
             var oq2_arena = try ctx.createArena(16 * 1024 * 1024);
             defer oq2_arena.deinit();

@@ -4487,39 +4487,7 @@ pub const graph_qwen4_q2_top32_rerank_q6_g64: tree.Graph = .{
     },
 };
 
-// ── 24. Fused oQ4e MTP Q/K Prep + Decoupled-Position MRoPE + KV Append (1 graph)
-
-pub const node_mtp_oq4e_prep_qk_loader: tree.KernelNode = tree.KernelNode.init(
-    "mtp_oq4e_prep_qk_loader",
-    .{
-        .role = .source_loader,
-        .in_arity = 0,
-        .out_arity = 1,
-        .granularity = .row_segment,
-        .supported_tiles = &TILE_1D,
-        .type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
-        .width_ratio = RATIO_1_1,
-        .output_transform = .none,
-        .operands = &.{
-            .{ .name = "q_proj", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
-            .{ .name = "k_proj", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
-            .{ .name = "v_proj", .spec = .{ .buffer_ro = .{ .value_type = VT_BF16, .addr_space = .device_global, .index_domain = .tile } }, .required = true },
-            .{ .name = "q_scale", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .col } }, .required = true },
-            .{ .name = "k_scale", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .col } }, .required = true },
-            .{ .name = "inv_freq", .spec = .{ .buffer_ro = .{ .value_type = VT_F32, .addr_space = .device_global, .index_domain = .col } }, .required = true },
-        },
-        .needs_context = CTX_COL_ONLY,
-        .load_schedule = .default,
-        .block_m = 1,
-        .block_k = 1,
-        .cpp_symbol = "MtpOq4ePrepQkLoader",
-        .cpp_header = "qwen4_model/mtp_oq4e_prep_qk.qkh.hpp",
-    },
-    makeRefFn("mtp_oq4e_prep_qk_loader"),
-    METAL_ONLY_BACKEND,
-    null,
-    null,
-);
+// ── 24. Shared store + operands for Device-Position oQ4e MTP Q/K Prep ────────
 
 pub const node_mtp_oq4e_prep_qk_store: tree.KernelNode = tree.KernelNode.init(
     "mtp_oq4e_prep_qk_store",
@@ -4557,58 +4525,6 @@ const MTP_OQ4E_PREP_QK_ROOT_OPERANDS = [_]c.OperandDecl{
     .{ .name = "kv_write_pos", .spec = .scalar_u32, .required = true },
     .{ .name = "kv_max_seq", .spec = .scalar_u32, .required = true },
     .{ .name = "eps_bits", .spec = .scalar_u32, .required = true },
-};
-
-pub const graph_qwen4_mtp_oq4e_prep_qk_bf16: tree.Graph = .{
-    .single = .{
-        .map = tree.MapCore.initMinimalMetal(
-            "qwen4_mtp_oq4e_prep_qk_bf16",
-            .{
-                .role = .core_map,
-                .in_arity = 1,
-                .out_arity = 1,
-                .granularity = .row_segment,
-                .supported_tiles = &TILE_1D,
-                .type_pairs = &.{.{ .in = VT_BF16, .out = VT_F32 }},
-                .width_ratio = RATIO_1_1,
-                .output_transform = .none,
-                .operands = &MTP_OQ4E_PREP_QK_ROOT_OPERANDS,
-                .needs_context = c.ContextMask.empty,
-                .load_schedule = .default,
-                .block_m = 1,
-                .block_k = 1,
-                .cpp_symbol = "MtpOq4ePrepQkCore",
-                .cpp_header = "qwen4_model/mtp_oq4e_prep_qk.qkh.hpp",
-            },
-            CONSTRAINTS_10,
-            656, // local_inv_mean[4] (16 B) + local_sums[32] (128 B) + normed[256] bf16 (512 B)
-            makeRefFn("mtp_oq4e_prep_qk_core"),
-            METAL_ONLY_BACKEND,
-            .{ .in = &node_mtp_oq4e_prep_qk_loader, .store = &node_mtp_oq4e_prep_qk_store },
-            .{
-                .in = .{
-                    .accepted_granularity = .row_segment,
-                    .accepted_tiles = &TILE_1D,
-                    .accepted_type_pairs = &.{.{ .in = VT_BF16, .out = VT_BF16 }},
-                    .accepted_width_ratio = RATIO_1_1,
-                    .accepted_transforms = c.TransformSet.only_none,
-                    .available_context = CTX_FULL,
-                    .operand_constraints = CONSTRAINTS_10,
-                    .supports_load_before_prologue = false,
-                },
-                .store = .{
-                    .accepted_granularity = .row_segment,
-                    .accepted_tiles = &TILE_1D,
-                    .accepted_type_pairs = &.{.{ .in = VT_F32, .out = VT_BF16 }},
-                    .accepted_width_ratio = RATIO_1_1,
-                    .accepted_transforms = c.TransformSet.only_none,
-                    .available_context = CTX_FULL,
-                    .operand_constraints = CONSTRAINTS_10,
-                    .supports_load_before_prologue = false,
-                },
-            },
-        ),
-    },
 };
 
 // ── 25. Vectorized BF16 -> FP16 Cast for oQ4e Q2 LM-Head Pass 1 (1 graph) ───
@@ -5113,13 +5029,12 @@ pub const RopeInvFreqF32Params = params.HostParamsType(graph_qwen4_rope_inv_freq
 pub const DenseSdpaTreeD256Params = params.HostParamsType(graph_qwen4_dense_sdpa_tree_d256_bf16.single);
 pub const Q6G64ToQ2G64Params = params.HostParamsType(graph_qwen4_q6_g64_to_q2_g64.single);
 pub const Q2Top32RerankQ6G64Params = params.HostParamsType(graph_qwen4_q2_top32_rerank_q6_g64.single);
-pub const MtpOq4ePrepQkParams = params.HostParamsType(graph_qwen4_mtp_oq4e_prep_qk_bf16.single);
 pub const MtpOq4ePrepQkDynParams = params.HostParamsType(graph_qwen4_mtp_oq4e_prep_qk_dyn_bf16.single);
 pub const CastBf16ToF16Params = params.HostParamsType(graph_qwen4_cast_bf16_to_f16.single);
 pub const MtpLazyVerdictParams = params.HostParamsType(graph_qwen4_mtp_lazy_verdict.single);
 pub const QsaQNormRopeDevParams = params.HostParamsType(graph_qwen4_qsa_q_norm_rope_dev_bf16.single);
 
-// ── Complete Graph Catalog (53 Composable Qwen4-Model Graphs) ────────────────
+// ── Complete Graph Catalog (52 Composable Qwen4-Model Graphs) ────────────────
 
 pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_ple_gather_host_bf16 },
@@ -5170,7 +5085,6 @@ pub const GRAPHS = [_]GraphEntry{
     .{ .graph = graph_qwen4_dense_sdpa_tree_d256_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_qwen4_q6_g64_to_q2_g64, .math_mode = "precise" },
     .{ .graph = graph_qwen4_q2_top32_rerank_q6_g64, .math_mode = "mlx_safe" },
-    .{ .graph = graph_qwen4_mtp_oq4e_prep_qk_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_qwen4_mtp_oq4e_prep_qk_dyn_bf16, .math_mode = "mlx_safe" },
     .{ .graph = graph_qwen4_cast_bf16_to_f16, .math_mode = "mlx_safe" },
     .{ .graph = graph_qwen4_mtp_lazy_verdict, .math_mode = "precise" },
@@ -5212,7 +5126,6 @@ comptime {
     if (@sizeOf(DenseSdpaTreeD256Params) != 28) @compileError("DenseSdpaTreeD256Params must be 7 u32 words (28 bytes)");
     if (@sizeOf(Q6G64ToQ2G64Params) != 8) @compileError("Q6G64ToQ2G64Params must be 2 u32 words (8 bytes)");
     if (@sizeOf(Q2Top32RerankQ6G64Params) != 16) @compileError("Q2Top32RerankQ6G64Params must be 4 u32 words (16 bytes)");
-    if (@sizeOf(MtpOq4ePrepQkParams) != 20) @compileError("MtpOq4ePrepQkParams must be 5 u32 words (20 bytes)");
     if (@sizeOf(MtpOq4ePrepQkDynParams) != 20) @compileError("MtpOq4ePrepQkDynParams must be 5 u32 words (20 bytes)");
     if (@sizeOf(CastBf16ToF16Params) != 4) @compileError("CastBf16ToF16Params must be 1 u32 word (4 bytes)");
     if (@sizeOf(MtpLazyVerdictParams) != 32) @compileError("MtpLazyVerdictParams must be 8 u32 words (32 bytes)");

@@ -1125,6 +1125,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "quicksilver", .module = qs_mod },
                 .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
+                .{ .name = "turbonax_qsa", .module = turbonax_qsa_mod },
                 .{ .name = "qwen4_model", .module = qwen4_model_mod },
                 .{ .name = "qwen4", .module = qwen4_mod },
             },
