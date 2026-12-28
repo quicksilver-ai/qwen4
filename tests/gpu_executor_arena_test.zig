@@ -5,6 +5,7 @@
 const std = @import("std");
 const qs = @import("quicksilver");
 const qwen4 = @import("qwen4");
+const oq4e_pack_layout = @import("oq4e_pack_layout.zig");
 const config = qwen4.config;
 const kv_cache = qwen4.kv_cache;
 const forward_dataflow = qwen4.routes.forward_dataflow;
@@ -301,4 +302,161 @@ test "metal_executor: arena residency audit proves empty pre-wire, full wire, an
     try testing.expectEqual(@as(usize, 2), after.rset_slots);
     try testing.expectEqual(@as(u64, a1.capacity() + a2.capacity()), after.wired_bytes);
     try testing.expectEqualStrings("all_wired", after.statusTag());
+}
+
+const CountingAllocator = struct {
+    parent: std.mem.Allocator,
+    /// Loader threads allocate too.
+    live: std.atomic.Value(usize) = .init(0),
+
+    fn allocator(self: *CountingAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn count(self: *CountingAllocator, old_len: usize, new_len: usize) void {
+        if (new_len > old_len) {
+            _ = self.live.fetchAdd(new_len - old_len, .monotonic);
+        } else _ = self.live.fetchSub(old_len - new_len, .monotonic);
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        const p = self.parent.rawAlloc(len, alignment, ra) orelse return null;
+        self.count(0, len);
+        return p;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        if (!self.parent.rawResize(memory, alignment, new_len, ra)) return false;
+        self.count(memory.len, new_len);
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        const p = self.parent.rawRemap(memory, alignment, new_len, ra) orelse return null;
+        self.count(memory.len, new_len);
+        return p;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        self.parent.rawFree(memory, alignment, ra);
+        self.count(memory.len, 0);
+    }
+};
+
+/// A small copy of the real oQ4e pack with the real vocabulary, so that a buffer of one logits row counts with its real size.
+/// All weights are zero (a hole in the file), except the tables of the PLE hash, which open checks.
+fn writeZeroOq4ePack(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !void {
+    const VOCAB = 248320;
+    const PLE_BASE = 20000;
+    const hash = try qwen4.ple_hash.NgramHash.init(VOCAB, 3, 8, PLE_BASE, 512, (qwen4.ple_hash.PleConfig{}).seed, 0, 248044);
+    const pack = try oq4e_pack_layout.build(a, .{
+        .layers = 4,
+        .vocab = VOCAB,
+        .experts = 16,
+        .ple_shards = 2,
+        .ple_shard_rows = @divExact(hash.total_rows, 2),
+        .ple_base = PLE_BASE,
+    });
+    // Zero weights do not show the norm convention, so the config names it. The padded vocabulary gives the engine a suppress mask.
+    const model_type = "{\"model_type\":\"qwen4_moe\",";
+    try std.testing.expect(std.mem.startsWith(u8, pack.config_json, model_type));
+    try dir.writeFile(io, .{ .sub_path = "config.json", .data = try std.mem.concat(a, u8, &.{
+        model_type, "\"norm_convention\":\"delta\",\"unpadded_vocab_size\":248000,", pack.config_json[model_type.len..],
+    }) });
+
+    const Table = struct { offset: u64, values: []const i64 };
+    var tables: std.ArrayList(Table) = .empty;
+    var header: std.ArrayList(u8) = .empty;
+    var end: u64 = 0;
+    for (pack.tensors, 0..) |t, i| {
+        const begin = end;
+        const item_bytes: u64 = if (std.mem.eql(u8, t.dtype, "BF16")) 2 else if (std.mem.eql(u8, t.dtype, "U32")) 4 else 8;
+        var elems: u64 = 1;
+        for (t.shape) |d| elems *= d;
+        end += elems * item_bytes;
+        try header.print(a, "{s}\"{s}\":{{\"dtype\":\"{s}\",\"shape\":{f},\"data_offsets\":[{d},{d}]}}", .{
+            if (i == 0) "{" else ",", t.name, t.dtype, std.json.fmt(t.shape, .{}), begin, end,
+        });
+        if (std.mem.eql(u8, t.dtype, "I64")) {
+            const values: []const i64 = if (std.mem.endsWith(u8, t.name, "vocab_sizes"))
+                &hash.vocab
+            else if (std.mem.endsWith(u8, t.name, "offsets"))
+                &hash.offsets
+            else
+                &hash.multipliers;
+            try tables.append(a, .{ .offset = begin, .values = try a.dupe(i64, values[0..@intCast(elems)]) });
+        }
+    }
+    try header.append(a, '}');
+
+    const file = try dir.createFile(io, "model.safetensors", .{});
+    defer file.close(io);
+    const data_start: u64 = 8 + header.items.len;
+    try file.setLength(io, data_start + end);
+    var len_le: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_le, header.items.len, .little);
+    try file.writePositionalAll(io, &len_le, 0);
+    try file.writePositionalAll(io, header.items, 8);
+    for (tables.items) |t| try file.writePositionalAll(io, std.mem.sliceAsBytes(t.values), data_start + t.offset);
+}
+
+test "metal_executor: the host memory that stays after open is in the memory plan (#176)" {
+    const testing = std.testing;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    {
+        var ctx = qs.Context.init(testing.allocator) catch return error.SkipZigTest;
+        defer ctx.deinit();
+        if (!ctx.dev.info.supportsNax()) return error.SkipZigTest;
+    }
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeZeroOq4ePack(arena.allocator(), io, tmp.dir);
+    const model_dir = try tmp.dir.realPathFileAlloc(io, ".", arena.allocator());
+
+    for ([_][]const u8{
+        "{\"prefill_chunk\":2048,\"ple_mode\":\"resident\"}",
+        "{\"prefill_chunk\":2048,\"ple_mode\":\"cached\",\"ple_cache_mb\":4}",
+    }) |options| {
+        var counting: CountingAllocator = .{ .parent = testing.allocator };
+        {
+            const alloc = counting.allocator();
+            var eng = try qwen4.engine.Engine.openFromDir(alloc, .{ .model_dir = model_dir, .options_json = options, .context_window = 8192 });
+            defer eng.close();
+            try testing.expect(eng.suppress_mask != null);
+            var exec = try metal_executor.MetalExecutor.initWithOptions(
+                alloc,
+                model_dir,
+                eng.cfg,
+                eng.active_route,
+                eng.ple_mode,
+                eng.ple_cache_mb,
+                eng.context_window,
+                eng.prefill_chunk,
+                eng.prefill_router,
+                1,
+                0,
+                &eng.ple_ngram.?,
+                eng.suppress_mask,
+                eng.draft_model,
+                null,
+            );
+            defer exec.deinit();
+
+            var planned: u64 = 0;
+            for ([_]qwen4.memory_plan.Part{ .ple_cache, .ple_read_ahead, .staging }) |part| planned += exec.memory.bytes(part);
+            const live: u64 = counting.live.load(.monotonic);
+            std.debug.print("[qwen4 #176] host memory after open, ple_mode={s}: allocated={d} planned={d}\n", .{ @tagName(exec.ple_mode), live, planned });
+            try testing.expectEqual(exec.ple_mode == .cached, planned > 0);
+            try testing.expect(live >= planned);
+            // The plan names every buffer of 1 MiB or more. The small ones stay below that together.
+            try testing.expect(live - planned < 1024 * 1024);
+        }
+        try testing.expectEqual(@as(usize, 0), counting.live.load(.monotonic));
+    }
 }

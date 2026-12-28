@@ -1978,10 +1978,18 @@ test "oQ4e perf-3: live copies_ms ladder calibration, .copy prompt-lookup E2E pa
         qwen4.vtable.calibrateMtpRounds(mh, 0);
         const lad = qwen4.vtable.mtpRoundLadderAt(mh, 0) orelse return error.TestUnexpectedResult;
         try std.testing.expect(std.math.isFinite(lad.plain) and lad.plain > 0.0);
-        try std.testing.expect(lad.block >= 1);
+        try std.testing.expectEqual(qwen4.metal_executor.MetalExecutor.OQ4E_MAX_DRAFTS, lad.block);
+        const max_copy_d = qwen4.vtable.internalMaxCopyDraftTokens(mh);
+        try std.testing.expectEqual(qwen4.spec_decode.MAX_DRAFT_TOKENS, max_copy_d);
         for (1..lad.block + 1) |k| {
-            try std.testing.expect(std.math.isFinite(lad.copies[k]) and lad.copies[k] > 0.0);
             try std.testing.expect(std.math.isFinite(lad.drafts[k]) and lad.drafts[k] > 0.0);
+        }
+        for (lad.block + 1..max_copy_d + 1) |k| {
+            try std.testing.expect(std.math.isInf(lad.drafts[k]));
+        }
+        // Decoupled copy ladder must time `k = 1..7` (`M = 2..8` verify rows, including 5..8 row kernels).
+        for (1..max_copy_d + 1) |k| {
+            try std.testing.expect(std.math.isFinite(lad.copies[k]) and lad.copies[k] > 0.0);
         }
 
         // Direct zero-draft-cost verify + commit (`.copy` GPU kernel sequence) across 0-accept,
@@ -2116,24 +2124,25 @@ test "oQ4e perf-3: live copies_ms ladder calibration, .copy prompt-lookup E2E pa
             }
         };
 
-        // Guaranteed `.copy` firing test:
-        // Prompt embeds `[100..117, 118, 119, 120, 121]` at the front; `tool_gate` forces `100..117`
-        // for the first 18 tokens so at token 18 `rs.lookup` has committed `[..., 100..116]` (17
-        // committed matching tokens >= `STRONG_SUFFIX = 16`) with `anchor = 117` -> exact 18-token
-        // suffix match with continuation `[118..121]`.
-        // Because `drafts_ms = 500ms >> plain_ms = 10ms`, `.draft` NEVER fires: `drafted >= 4` is
-        // ONLY possible via our real `.copy` GPU verify+commit path!
-        const opener_18 = [_]u32{
-            100, 101, 102, 103, 104, 105, 106, 107, 108, 109,
-            110, 111, 112, 113, 114, 115, 116, 117,
+        // Guaranteed `.copy` firing test under V1 (`CopyRule.mtp_lookup`, `copy_min_suffix = 16`):
+        // Prompt embeds `[100..116, 117..123]` (`opener_17` forces 17 tokens so 16 tokens `100..115`
+        // are committed in `rs.lookup` with `tailAgreement() == 16 == STRONG_SUFFIX` and
+        // `anchor = 116`, followed by 7 continuation tokens `117..123` exceeding MTP's
+        // `OQ4E_MAX_DRAFTS = 4`).
+        // Because `drafts_ms = 500ms >> plain_ms = 10ms`, `.draft` NEVER fires: `drafted >= 7` and
+        // `lastCopyRoundsForTest >= 1` are ONLY possible via our real `.copy` GPU verify+commit path!
+        const opener_17 = [_]u32{
+            100, 101, 102, 103, 104, 105, 106, 107, 108,
+            109, 110, 111, 112, 113, 114, 115, 116,
         };
         const p_copy = [_]u32{
-            100, 101, 102, 103, 104, 105, 106, 107, 108, 109,
-            110, 111, 112, 113, 114, 115, 116, 117, 118, 119,
-            120, 121, 1,   2,   3,   4,   5,   6,   7,   8,
+            100, 101, 102, 103, 104, 105, 106, 107, 108,
+            109, 110, 111, 112, 113, 114, 115, 116, 117,
+            118, 119, 120, 121, 122, 123, 1,   2,   3,
+            4,   5,   6,   7,   8,
         };
         var tg: qwen4.engine_entry.ToolGate = .{
-            .opener = qwen4.vtable.Span(u32).of(&opener_18),
+            .opener = qwen4.vtable.Span(u32).of(&opener_17),
             .names = .{},
             .think_end = qwen4.engine_entry.no_token,
         };
@@ -2141,7 +2150,7 @@ test "oQ4e perf-3: live copies_ms ladder calibration, .copy prompt-lookup E2E pa
         var c_plain: SyncCol = .{};
         try std.testing.expect(eng.submit.?(eh, 100, &.{
             .prompt = qwen4.vtable.Span(u32).of(&p_copy),
-            .max_tokens = 24,
+            .max_tokens = 28,
             .no_drafts = true,
             .tool_gate = &tg,
             .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
@@ -2150,13 +2159,13 @@ test "oQ4e perf-3: live copies_ms ladder calibration, .copy prompt-lookup E2E pa
         while (!c_plain.done) c_plain.cond.waitUncancelable(io, &c_plain.mu);
         c_plain.mu.unlock(io);
         try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c_plain.reason);
-        try std.testing.expectEqual(@as(usize, 24), c_plain.len);
+        try std.testing.expectEqual(@as(usize, 28), c_plain.len);
         try std.testing.expectEqual(@as(u64, 0), c_plain.drafted);
 
         var c_copy: SyncCol = .{};
         try std.testing.expect(eng.submit.?(eh, 101, &.{
             .prompt = qwen4.vtable.Span(u32).of(&p_copy),
-            .max_tokens = 24,
+            .max_tokens = 28,
             .no_drafts = false,
             .tool_gate = &tg,
             .sampling = .{ .temperature = 0.0, .seed = 1, .seeded = true },
@@ -2165,23 +2174,24 @@ test "oQ4e perf-3: live copies_ms ladder calibration, .copy prompt-lookup E2E pa
         while (!c_copy.done) c_copy.cond.waitUncancelable(io, &c_copy.mu);
         c_copy.mu.unlock(io);
         try std.testing.expectEqual(qwen4.engine_entry.Reason.length, c_copy.reason);
-        try std.testing.expectEqual(@as(usize, 24), c_copy.len);
-        try std.testing.expect(c_copy.drafted >= 4);
-        try std.testing.expectEqualSlices(u32, c_plain.toks[0..24], c_copy.toks[0..24]);
+        try std.testing.expectEqual(@as(usize, 28), c_copy.len);
+        try std.testing.expect(c_copy.drafted >= 7);
+        try std.testing.expect(qwen4.engine_entry.lastCopyRoundsForTest(eh) >= 1);
+        try std.testing.expectEqualSlices(u32, c_plain.toks[0..28], c_copy.toks[0..28]);
 
         // EOS stop parity inside/after a `.copy` round: pick the first post-opener token not in
-        // `opener_18` and assert exact stop at that index, bit-identical to plain decode.
-        var eos_idx: usize = 18;
-        while (eos_idx < 24) : (eos_idx += 1) {
+        // `opener_17` and assert exact stop at that index, bit-identical to plain decode.
+        var eos_idx: usize = 17;
+        while (eos_idx < 28) : (eos_idx += 1) {
             const cand = c_plain.toks[eos_idx];
-            if (cand < 100 or cand > 117) break;
+            if (cand < 100 or cand > 116) break;
         }
-        try std.testing.expect(eos_idx < 24);
+        try std.testing.expect(eos_idx < 28);
         const eos_tok = [_]u32{c_plain.toks[eos_idx]};
         var c_eos: SyncCol = .{};
         try std.testing.expect(eng.submit.?(eh, 102, &.{
             .prompt = qwen4.vtable.Span(u32).of(&p_copy),
-            .max_tokens = 24,
+            .max_tokens = 28,
             .no_drafts = false,
             .tool_gate = &tg,
             .eos = qwen4.vtable.Span(u32).of(&eos_tok),
@@ -2192,10 +2202,10 @@ test "oQ4e perf-3: live copies_ms ladder calibration, .copy prompt-lookup E2E pa
         c_eos.mu.unlock(io);
         try std.testing.expectEqual(qwen4.engine_entry.Reason.stop, c_eos.reason);
         try std.testing.expectEqual(eos_idx, c_eos.len);
-        try std.testing.expect(c_eos.drafted >= 4);
+        try std.testing.expect(c_eos.drafted >= 7);
         try std.testing.expectEqualSlices(u32, c_plain.toks[0..eos_idx], c_eos.toks[0..eos_idx]);
 
-        std.debug.print("[perf-3] PASS: live copies_ms < +Inf, .copy fired (drafted={d}) + 0/partial/full accept + EOS + max_tokens 0-ULP parity\n", .{c_copy.drafted});
+        std.debug.print("[perf-3] PASS: live copies_ms[1..7] < +Inf, V1 CopyRule.mtp_lookup (min_suffix=16) 7-draft .copy fired (drafted={d}) + 0/partial/full accept + EOS + max_tokens 0-ULP parity\n", .{c_copy.drafted});
     }
 
     var after_ctx = try qs.Context.init(alloc);

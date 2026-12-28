@@ -199,6 +199,7 @@ fn verdictFromOpenError(err: anyerror, refusal: *const model_weights.Refusal) Ve
         error.UnsupportedPleModeForRoute => withDetail(.unsupported, "ple_mode='cached' is not supported on route 'rdna_gguf'", detail),
         error.InvalidDraftModelValue => withDetail(.unsupported, "invalid options_json value for 'draft_model'", detail),
         error.InvalidPromptLogitsDumpValue => withDetail(.unsupported, "invalid options_json value for 'prompt_logits_dump'", detail),
+        error.InvalidCopyTraceValue => withDetail(.unsupported, "invalid options_json value for 'copy_trace'", detail),
         error.InvalidPrefillRouterValue => withDetail(.unsupported, "invalid options_json value for 'prefill_router'", detail),
         error.InvalidPrefillPrecisionValue => withDetail(.unsupported, "invalid options_json value for 'prefill_precision'", detail),
         error.InvalidKvCacheValue => withDetail(.unsupported, "invalid options_json value for 'kv_cache'", detail),
@@ -1537,7 +1538,7 @@ pub fn verifyLinearSlice(
         return Verdict.ok;
     }
     const gpu = if (h.gpu) |*g| g else return Verdict.refuse(.unsupported, "metal gpu executor not bound in config-only mode");
-    const max_d = gpu.maxDraftTokens();
+    const max_d = @max(gpu.maxDraftTokens(), gpu.maxCopyDraftTokens());
     if (validateVerifyStepArgs(draft_tokens.len, gpu.verify_ready, max_d, max_d)) |refusal| {
         return refusal;
     }
@@ -1638,11 +1639,18 @@ pub fn observeMtpRound(model: *anyopaque, kv_pos: u32, drafts: u32, ms: f32) voi
     gpu.observeMtpRound(kv_pos, drafts, ms);
 }
 
-/// Records the time of a served `.copy` round at `kv_pos` (`1..block` copied drafts).
+/// Records the time of a served `.copy` round at `kv_pos` (`1..internalMaxCopyDraftTokens()` copied drafts).
 pub fn observeMtpCopyRound(model: *anyopaque, kv_pos: u32, drafts: u32, ms: f32) void {
     const h: *Handle = @ptrCast(@alignCast(model));
     const gpu = if (h.gpu) |*g| g else return;
     gpu.observeMtpCopyRound(kv_pos, drafts, ms);
+}
+
+/// Maximum copied drafts supported by verify for `.copy` prompt-lookup rounds (decoupled from MTP depth).
+pub fn internalMaxCopyDraftTokens(model: *anyopaque) u32 {
+    const h: *Handle = @ptrCast(@alignCast(model));
+    if (h.gpu) |*g| return g.maxCopyDraftTokens();
+    return 0;
 }
 
 /// The drafted tokens that a check step at `kv_pos` may hold.
