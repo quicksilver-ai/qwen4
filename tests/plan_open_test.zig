@@ -6,6 +6,7 @@ const std = @import("std");
 const testing = std.testing;
 const qwen4 = @import("qwen4");
 const layout = @import("oq4e_pack_layout.zig");
+const hint_layout = @import("hint_pack_layout.zig");
 
 const mw = qwen4.model_weights;
 const ckpt = qwen4.checkpoint_loader;
@@ -101,6 +102,10 @@ test "planOpen (#146): an oQ4e pack with F16 scales or biases is refused naming 
         "language_model.model.layers.0.linear_attn.in_proj_qkv.biases",
         "language_model.model.layers.0.mlp.switch_mlp.gate_proj.scales",
         "mtp.fc_hidden.scales",
+        "language_model.model.embed_tokens.scales",
+        "language_model.model.embed_tokens.biases",
+        "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.0.scales",
+        "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.0.biases",
     }) |key| {
         var built = try buildSmallIndex(a);
         built.idx.tensors.getPtr(key).?.entry.dtype = "F16";
@@ -108,6 +113,42 @@ test "planOpen (#146): an oQ4e pack with F16 scales or biases is refused naming 
         try testing.expectError(
             error.UnsupportedSafetensorsDType,
             mw.planServableWeights(testing.allocator, &built.idx, built.cfg, .oq4e, &built.qm, M5_ULTRA, &r),
+        );
+        try testing.expect(std.mem.indexOf(u8, r.slice(), key) != null);
+        try testing.expect(std.mem.indexOf(u8, r.slice(), "F16") != null);
+    }
+}
+
+test "planOpen (#146): a Q4-G64 embedding with F16 scales is accepted, because it is dequantized exactly" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var built = try buildSmallIndex(a);
+    const base = "language_model.model.embed_tokens";
+    try testing.expect(built.qm.overrides.remove(base));
+    try putHeader(&built.idx, a, base ++ ".weight", "U32", &.{ SMALL_SIZE.vocab, 2048 / 8 });
+    try putHeader(&built.idx, a, base ++ ".scales", "F16", &.{ SMALL_SIZE.vocab, 2048 / 64 });
+    try putHeader(&built.idx, a, base ++ ".biases", "F16", &.{ SMALL_SIZE.vocab, 2048 / 64 });
+
+    const planned = try mw.planServableWeights(testing.allocator, &built.idx, built.cfg, .oq4e, &built.qm, M5_ULTRA, null);
+    try testing.expect(planned > 0);
+}
+
+test "planOpen (#146): a DFlash2 drafter with F16 scales or biases is refused naming the tensor" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = "candidate_selector.hidden_projection";
+    for ([_][]const u8{ base ++ ".scales", base ++ ".biases" }) |key| {
+        var built = try buildDFlash2Index(a, 2, null);
+        try putHeader(&built.idx, a, base ++ ".weight", "U32", &.{ 256, 2048 / 8 });
+        try putHeader(&built.idx, a, base ++ ".scales", "BF16", &.{ 256, 2048 / 64 });
+        try putHeader(&built.idx, a, base ++ ".biases", "BF16", &.{ 256, 2048 / 64 });
+        built.idx.tensors.getPtr(key).?.entry.dtype = "F16";
+        var r: mw.Refusal = .{};
+        try testing.expectError(
+            error.UnsupportedSafetensorsDType,
+            qwen4.drafter_dflash2.planWeightsMeta(testing.allocator, &built.idx, built.cfg, .oq4e, true, &r),
         );
         try testing.expect(std.mem.indexOf(u8, r.slice(), key) != null);
         try testing.expect(std.mem.indexOf(u8, r.slice(), "F16") != null);
@@ -643,51 +684,19 @@ test "DFlash2 (#44): a tensor whose shape does not match config.json is refused 
     _ = try qwen4.drafter_dflash2.DFlash2Config.parseFromJson(a, base ++ "}");
 }
 
-const HdrEntry = struct {
-    name: []const u8,
-    dtype: []const u8,
-    shape: []const u64,
-};
-
-fn dtypeByteSize(dt: []const u8) u64 {
-    if (std.mem.eql(u8, dt, "BF16") or std.mem.eql(u8, dt, "F16")) return 2;
-    if (std.mem.eql(u8, dt, "I64") or std.mem.eql(u8, dt, "U64")) return 8;
-    if (std.mem.eql(u8, dt, "I8") or std.mem.eql(u8, dt, "U8")) return 1;
-    return 4;
-}
+const HdrEntry = hint_layout.Entry;
 
 /// Writes a valid SafeTensors header. The payload has its full length but is a hole in the file, so
 /// it takes no disk space. A weight that is read by accident is zero.
 fn writeHeaderOnlySafetensors(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, filename: []const u8, entries: []const HdrEntry) !void {
-    var hdr: std.ArrayList(u8) = .empty;
-    defer hdr.deinit(a);
-    try hdr.append(a, '{');
-    var off: u64 = 0;
-    for (entries, 0..) |e, ei| {
-        if (ei > 0) try hdr.append(a, ',');
-        var nbytes: u64 = dtypeByteSize(e.dtype);
-        for (e.shape) |d| nbytes *= d;
-        const end = off + nbytes;
-        try hdr.print(a, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[", .{ e.name, e.dtype });
-        for (e.shape, 0..) |d, di| {
-            if (di > 0) try hdr.append(a, ',');
-            try hdr.print(a, "{d}", .{d});
-        }
-        try hdr.print(a, "],\"data_offsets\":[{d},{d}]}}", .{ off, end });
-        off = end;
-    }
-    try hdr.append(a, '}');
-
-    var file_buf: std.ArrayList(u8) = .empty;
-    defer file_buf.deinit(a);
-    var len_le: [8]u8 = undefined;
-    std.mem.writeInt(u64, &len_le, hdr.items.len, .little);
-    try file_buf.appendSlice(a, &len_le);
-    try file_buf.appendSlice(a, hdr.items);
-    try dir.writeFile(io, .{ .sub_path = filename, .data = file_buf.items });
+    const hdr = try hint_layout.header(a, entries);
+    defer a.free(hdr);
+    var len: u64 = hdr.len;
+    for (entries) |e| len += hint_layout.byteLen(e);
+    try dir.writeFile(io, .{ .sub_path = filename, .data = hdr });
     var file = try dir.openFile(io, filename, .{ .mode = .read_write });
     defer file.close(io);
-    try file.setLength(io, file_buf.items.len + off);
+    try file.setLength(io, len);
 }
 
 fn writeOq4eHeaderDir(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, opts: struct {
@@ -719,20 +728,18 @@ fn writeOq4eHeaderDir(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, opts: s
 }
 
 fn appendHint8Mat(a: std.mem.Allocator, entries: *std.ArrayList(HdrEntry), base: []const u8, n: u64, k: u64) !void {
-    try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.weight", .{base}), .dtype = "I8", .shape = try a.dupe(u64, &.{ n, k }) });
-    try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.scales", .{base}), .dtype = "F32", .shape = try a.dupe(u64, &.{ k / 256, n }) });
+    var l: hint_layout.List = .{ .a = a, .items = entries.* };
+    defer entries.* = l.items;
+    try l.hint8(base, n, k);
 }
 
 fn appendHcHint8(a: std.mem.Allocator, entries: *std.ArrayList(HdrEntry), base: []const u8, with_inject: bool) !void {
-    try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.hc_norm.weight", .{base}), .dtype = "BF16", .shape = &.{ 4, 2048 } });
-    try appendHint8Mat(a, entries, try std.fmt.allocPrint(a, "{s}.input_mix_weight_down", .{base}), 256, 8192);
-    try appendHint8Mat(a, entries, try std.fmt.allocPrint(a, "{s}.input_mix_weight_up", .{base}), 8192, 256);
-    if (with_inject) {
-        try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.block_inject_weight.weight", .{base}), .dtype = "BF16", .shape = &.{ 4, 8192 } });
-    }
+    var l: hint_layout.List = .{ .a = a, .items = entries.* };
+    defer entries.* = l.items;
+    try l.hyperConnection(base, with_inject);
 }
 
-const SynthExpertKind = enum { hint8, hint4l };
+const SynthExpertKind = hint_layout.ExpertKind;
 
 fn writeVerifyReadyHint4lHeaderDir(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io) ![]const u8 {
     return writeVerifyReadyHint4lHeaderDirOpts(a, dir, io, false, 8);
@@ -742,9 +749,8 @@ fn writeVerifyReadyHint4lHeaderDirOpts(a: std.mem.Allocator, dir: std.Io.Dir, io
     return writeHintHeaderDir(a, dir, io, num_experts, HINT8_EXPERTS_SECTION, .hint8, .{}, with_ple);
 }
 
-const HINT8_EXPERTS_SECTION = "\"hint4l_quant\":{\"expert_format\":\"hint8\",\"trunk_format\":\"hint8\",\"block_size\":256,\"hadamard\":256}";
-
-const HINT4L_EXPERTS_SECTION = "\"hint4l_quant\":{\"expert_format\":\"hint4l-g16\",\"trunk_format\":\"hint8\",\"trunk_layout\":\"I8-H256-B256F\",\"expert_layout\":\"L4G16-H256-B256F\",\"block_size\":256,\"hadamard\":256}";
+const HINT8_EXPERTS_SECTION = hint_layout.HINT8_SECTION;
+const HINT4L_EXPERTS_SECTION = hint_layout.HINT4L_SECTION;
 
 test "planOpen: a HINT4L pack that no MoE step can run is refused at open and says why" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -791,8 +797,7 @@ fn writeVerifyReadyHintHeaderDirCustom(
     return writeHintHeaderDir(a, dir, io, num_experts, quant_section, expert_kind, .{}, false);
 }
 
-/// The GDN row counts of layer 1 and the format of its output projection. The other layers have the defaults.
-const GdnRows = struct { a: u64 = 32, z: u64 = 4096, qkv: u64 = 8192, out_bf16: bool = false };
+const GdnRows = hint_layout.GdnRows;
 
 test "planOpen: a HINT8 pack with a BF16 out_proj in a linear layer is refused, also without a drafter" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -823,133 +828,27 @@ fn writeHintHeaderDir(
     with_ple: bool,
 ) ![]const u8 {
     // The norm convention is given, because the header-only shard has no norm weights to read.
-    const cfg_prefix =
-        \\{"model_type":"qwen4_moe","norm_convention":"delta","text_config":{"model_type":"qwen4_moe_text","vocab_size":512,
-        \\"hidden_size":2048,"num_hidden_layers":4,"num_attention_heads":16,"num_key_value_heads":2,
-        \\"head_dim":256,"max_position_embeddings":32768,"full_attention_interval":4,"hc_count":4,
-        \\"hc_lowrank":256,"linear_conv_kernel_dim":4,"linear_key_head_dim":128,"linear_num_key_heads":16,
-        \\"linear_num_value_heads":32,"linear_value_head_dim":128,"indexer_n_heads":4,"indexer_head_dim":128,
-        \\"indexer_budget":2048,"indexer_compress_ratio":4,"indexer_kv_heads":1,"num_experts":@EXPERTS@,
-        \\"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
-        \\"mamba_ssm_dtype":"float32","rms_norm_eps":1e-06,"rope_parameters":{"rope_theta":10000000,"partial_rotary_factor":0.25}@PLE@}
-    ;
-    const ple_keys = if (with_ple)
-        \\,"ple_layer_ids":[2],"ngram_size":3,"heads_per_ngram":8,"ngram_vocab_size_base":1024
-    else
-        "";
-    const cfg_experts = try std.mem.replaceOwned(u8, a, cfg_prefix, "@EXPERTS@", std.fmt.comptimePrint("{d}", .{num_experts}));
-    const cfg_head = try std.mem.replaceOwned(u8, a, cfg_experts, "@PLE@", ple_keys);
-    const cfg_json = if (quant_section.len > 0)
-        try std.fmt.allocPrint(a, "{s},{s}}}", .{ cfg_head, quant_section })
-    else
-        try std.fmt.allocPrint(a, "{s}}}", .{cfg_head});
-    var entries: std.ArrayList(HdrEntry) = .empty;
-    const pfx = "model.language_model";
-    try entries.append(a, .{ .name = pfx ++ ".embed_tokens.weight", .dtype = "BF16", .shape = &.{ 512, 2048 } });
-    try appendHint8Mat(a, &entries, "lm_head", 512, 2048);
-    try appendHcHint8(a, &entries, pfx ++ ".hyper_connection_mixer", false);
-    for (0..4) |li| {
-        const lb = try std.fmt.allocPrint(a, "{s}.layers.{d}", .{ pfx, li });
-        try appendHcHint8(a, &entries, try std.fmt.allocPrint(a, "{s}.attn_hyper_connection", .{lb}), true);
-        try appendHcHint8(a, &entries, try std.fmt.allocPrint(a, "{s}.mlp_hyper_connection", .{lb}), true);
-        if (li % 4 == 3) {
-            try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.self_attn.q_proj", .{lb}), 8192, 2048);
-            try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.self_attn.k_proj", .{lb}), 512, 2048);
-            try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.self_attn.v_proj", .{lb}), 512, 2048);
-            try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.self_attn.o_proj", .{lb}), 2048, 4096);
-            try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.self_attn.indexer.index_qk_proj", .{lb}), 640, 2048);
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.self_attn.q_norm.weight", .{lb}), .dtype = "BF16", .shape = &.{256} });
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.self_attn.k_norm.weight", .{lb}), .dtype = "BF16", .shape = &.{256} });
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.self_attn.indexer.q_layernorm.weight", .{lb}), .dtype = "BF16", .shape = &.{128} });
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.self_attn.indexer.k_layernorm.weight", .{lb}), .dtype = "BF16", .shape = &.{128} });
-        } else {
-            const g: GdnRows = if (li == 1) layer1 else .{};
-            const heads = try a.dupe(u64, &.{g.a});
-            const heads_mat = try a.dupe(u64, &.{ g.a, 2048 });
-            try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_qkv", .{lb}), g.qkv, 2048);
-            try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_z", .{lb}), g.z, 2048);
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_a.weight", .{lb}), .dtype = "BF16", .shape = heads_mat });
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.in_proj_b.weight", .{lb}), .dtype = "BF16", .shape = heads_mat });
-            if (g.out_bf16) {
-                try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.out_proj.weight", .{lb}), .dtype = "BF16", .shape = try a.dupe(u64, &.{ 2048, g.z }) });
-            } else {
-                try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.linear_attn.out_proj", .{lb}), 2048, g.z);
-            }
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.conv1d.weight", .{lb}), .dtype = "BF16", .shape = try a.dupe(u64, &.{ g.qkv, 4 }) });
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.A_log", .{lb}), .dtype = "F32", .shape = heads });
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.dt_bias", .{lb}), .dtype = "BF16", .shape = heads });
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.linear_attn.norm.weight", .{lb}), .dtype = "BF16", .shape = try a.dupe(u64, &.{g.z / @max(g.a, 1)}) });
-        }
-        try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.mlp.gate.weight", .{lb}), .dtype = "BF16", .shape = &.{ num_experts, 2048 } });
-        switch (expert_kind) {
-            .hint8 => {
-                try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.mlp.experts.gate_up_proj", .{lb}), .dtype = "I8", .shape = &.{ num_experts, 1024, 2048 } });
-                try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.mlp.experts.gate_up_proj.scales", .{lb}), .dtype = "F32", .shape = &.{ num_experts, 8, 1024 } });
-                try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.mlp.experts.down_proj", .{lb}), .dtype = "I8", .shape = &.{ num_experts, 2048, 512 } });
-                try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.mlp.experts.down_proj.scales", .{lb}), .dtype = "F32", .shape = &.{ num_experts, 2, 2048 } });
-            },
-            .hint4l => {
-                try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.mlp.experts.gate_up_proj", .{lb}), .dtype = "U8", .shape = &.{ num_experts, 1024, 1024 } });
-                try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.mlp.experts.gate_up_proj.mscales", .{lb}), .dtype = "U64", .shape = &.{ num_experts, 1024, 8 } });
-                try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.mlp.experts.gate_up_proj.scales", .{lb}), .dtype = "F32", .shape = &.{ num_experts, 1024, 8 } });
-                try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.mlp.experts.down_proj", .{lb}), .dtype = "U8", .shape = &.{ num_experts, 2048, 256 } });
-                try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.mlp.experts.down_proj.mscales", .{lb}), .dtype = "U64", .shape = &.{ num_experts, 2048, 2 } });
-                try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.mlp.experts.down_proj.scales", .{lb}), .dtype = "F32", .shape = &.{ num_experts, 2048, 2 } });
-            },
-        }
-        try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.mlp.shared_expert.gate_proj", .{lb}), 512, 2048);
-        try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.mlp.shared_expert.up_proj", .{lb}), 512, 2048);
-        try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.mlp.shared_expert.down_proj", .{lb}), 2048, 512);
-        try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.mlp.shared_expert_gate.weight", .{lb}), .dtype = "BF16", .shape = &.{ 1, 2048 } });
-        if (with_ple and li == 1) {
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.ple_embedding.weight", .{lb}), .dtype = "BF16", .shape = &.{ 1_000_000, 128 } });
-            try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.ple.key_proj", .{lb}), 8192, 2048);
-            try appendHint8Mat(a, &entries, try std.fmt.allocPrint(a, "{s}.ple.value_proj", .{lb}), 2048, 2048);
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.norm_key.weight", .{lb}), .dtype = "BF16", .shape = &.{8192} });
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.norm_query.weight", .{lb}), .dtype = "BF16", .shape = &.{8192} });
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.norm_conv.weight", .{lb}), .dtype = "BF16", .shape = &.{8192} });
-            try entries.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.ple.conv1d.weight", .{lb}), .dtype = "BF16", .shape = &.{ 8192, 4 } });
-        }
-    }
-    try dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
-    try writeHeaderOnlySafetensors(a, dir, io, "model.safetensors", entries.items);
-    return cfg_json;
+    const pack = try hint_layout.model(a, .{
+        .experts = num_experts,
+        .kind = expert_kind,
+        .quant_section = quant_section,
+        .layer1 = layer1,
+        .ple_rows = if (with_ple) 1_000_000 else null,
+    });
+    try dir.writeFile(io, .{ .sub_path = "config.json", .data = pack.config_json });
+    try writeHeaderOnlySafetensors(a, dir, io, "model.safetensors", pack.entries);
+    return pack.config_json;
 }
 
 fn writeDFlash2HeaderDir(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, hidden_size: u32, num_layers: u32, omit_key: ?[]const u8) !void {
-    const cfg_json = try std.fmt.allocPrint(a,
-        \\{{"hidden_size":{d},"vocab_size":512,"num_hidden_layers":{d},"num_attention_heads":16,
-        \\"num_key_value_heads":2,"head_dim":128,"intermediate_size":6144,"sliding_window":2048,
-        \\"block_size":8,"mask_token_id":1,"conv_kernel_size":0,"selector_rank":256,
-        \\"dflash_config":{{"target_layer_ids":[0,1,2]}}}}
-    , .{ hidden_size, num_layers });
-    try dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+    const pack = try hint_layout.drafter(a, .{ .hidden_size = hidden_size, .layers = num_layers });
     var entries: std.ArrayList(HdrEntry) = .empty;
-    const maybeAdd = struct {
-        fn run(al: std.mem.Allocator, list: *std.ArrayList(HdrEntry), omit: ?[]const u8, name: []const u8, shape: []const u64) !void {
-            if (omit) |o| if (std.mem.eql(u8, o, name)) return;
-            try list.append(al, .{ .name = name, .dtype = "BF16", .shape = shape });
-        }
-    }.run;
-    try maybeAdd(a, &entries, omit_key, "fc.weight", &.{ 2048, 6144 });
-    try maybeAdd(a, &entries, omit_key, "hidden_norm.weight", &.{2048});
-    try maybeAdd(a, &entries, omit_key, "norm.weight", &.{2048});
-    for (0..num_layers) |li| {
-        try maybeAdd(a, &entries, omit_key, try std.fmt.allocPrint(a, "layers.{d}.input_layernorm.weight", .{li}), &.{2048});
-        try maybeAdd(a, &entries, omit_key, try std.fmt.allocPrint(a, "layers.{d}.post_attention_layernorm.weight", .{li}), &.{2048});
-        try maybeAdd(a, &entries, omit_key, try std.fmt.allocPrint(a, "layers.{d}.self_attn.q_proj.weight", .{li}), &.{ 2048, 2048 });
-        try maybeAdd(a, &entries, omit_key, try std.fmt.allocPrint(a, "layers.{d}.self_attn.k_proj.weight", .{li}), &.{ 256, 2048 });
-        try maybeAdd(a, &entries, omit_key, try std.fmt.allocPrint(a, "layers.{d}.self_attn.v_proj.weight", .{li}), &.{ 256, 2048 });
-        try maybeAdd(a, &entries, omit_key, try std.fmt.allocPrint(a, "layers.{d}.self_attn.o_proj.weight", .{li}), &.{ 2048, 2048 });
-        try maybeAdd(a, &entries, omit_key, try std.fmt.allocPrint(a, "layers.{d}.self_attn.q_norm.weight", .{li}), &.{128});
-        try maybeAdd(a, &entries, omit_key, try std.fmt.allocPrint(a, "layers.{d}.self_attn.k_norm.weight", .{li}), &.{128});
-        try maybeAdd(a, &entries, omit_key, try std.fmt.allocPrint(a, "layers.{d}.mlp.gate_proj.weight", .{li}), &.{ 6144, 2048 });
-        try maybeAdd(a, &entries, omit_key, try std.fmt.allocPrint(a, "layers.{d}.mlp.up_proj.weight", .{li}), &.{ 6144, 2048 });
-        try maybeAdd(a, &entries, omit_key, try std.fmt.allocPrint(a, "layers.{d}.mlp.down_proj.weight", .{li}), &.{ 2048, 6144 });
+    for (pack.entries) |e| {
+        if (omit_key) |o| if (std.mem.eql(u8, o, e.name)) continue;
+        try entries.append(a, e);
     }
-    try maybeAdd(a, &entries, omit_key, "candidate_selector.hidden_projection.weight", &.{ 256, 2048 });
-    try maybeAdd(a, &entries, omit_key, "candidate_selector.predecessor_codebook.weight", &.{ 512, 256 });
-    try maybeAdd(a, &entries, omit_key, "candidate_selector.successor_codebook.weight", &.{ 512, 256 });
+    try testing.expectEqual(pack.entries.len - @intFromBool(omit_key != null), entries.items.len);
+    try dir.writeFile(io, .{ .sub_path = "config.json", .data = pack.config_json });
     try writeHeaderOnlySafetensors(a, dir, io, "model.safetensors", entries.items);
 }
 

@@ -1302,6 +1302,26 @@ pub fn build(b: *std.Build) void {
     run_rdna_row_invariance.setCwd(b.path("."));
     b.step("gpu-rdna-row-invariance", "Run AMD RDNA M=1 vs M=2..8 row-invariance GPU test (#204)").dependOn(&run_rdna_row_invariance.step);
 
+    // HINT8 and HINT4L packs with a DFlash2 drafter, opened and served by the engine.
+    const dflash2_engine_test = addStrictTest(b, runner, .{
+        .name = "qwen4-gpu-dflash2-engine-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/gpu_dflash2_engine_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "quicksilver", .module = qs_mod },
+                .{ .name = "qwen4", .module = qwen4_mod },
+            },
+        }),
+        .filters = filters,
+    });
+    const run_dflash2_engine = b.addRunArtifact(dflash2_engine_test);
+    run_dflash2_engine.setCwd(b.path("."));
+    gpu_step.dependOn(&run_dflash2_engine.step);
+    b.step("gpu-dflash2-engine-parity", "Serve small HINT packs with a DFlash2 drafter: answers with drafts are the answers without").dependOn(&run_dflash2_engine.step);
+    b.step("gpu-dflash2-engine-compile", "Build gpu-dflash2-engine-parity without running it").dependOn(&b.addInstallArtifact(dflash2_engine_test, .{}).step);
+
     // Served draft rounds against plain decode on a real pack; needs QWEN4_REAL_PACK, so it is not in gpu-test.
     const real_pack_rounds_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-real-pack-rounds-test",
@@ -1319,6 +1339,7 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-real-pack-rounds-compile", "Build gpu-real-pack-rounds without running it").dependOn(&b.addInstallArtifact(real_pack_rounds_test, .{}).step);
 
     const gpu_compile_step = b.step("gpu-compile", "Compile-check GPU parity test binary without touching GPU");
+    gpu_compile_step.dependOn(&b.addInstallArtifact(dflash2_engine_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(real_pack_rounds_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(model_group_gpu_test, .{}).step);
     gpu_compile_step.dependOn(&b.addInstallArtifact(executor_arena_test, .{}).step);

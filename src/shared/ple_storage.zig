@@ -214,7 +214,6 @@ pub fn decodePleRowBf16(
     raw_s: []const u8,
     raw_b: []const u8,
     q4_g_cols: u8,
-    q4_is_f16: bool,
     out_bf16: []u16,
 ) PleReadError!void {
     const dim = out_bf16.len;
@@ -265,15 +264,15 @@ pub fn decodePleRowBf16(
             var bi_f32: [4]f32 = undefined;
             if (q4_g_cols == 4) {
                 for (0..4) |g| {
-                    const s_bf = mw.q4PleSbToBf16(std.mem.readInt(u16, raw_s[g * 2 ..][0..2], .little), q4_is_f16);
-                    const b_bf = mw.q4PleSbToBf16(std.mem.readInt(u16, raw_b[g * 2 ..][0..2], .little), q4_is_f16);
+                    const s_bf = std.mem.readInt(u16, raw_s[g * 2 ..][0..2], .little);
+                    const b_bf = std.mem.readInt(u16, raw_b[g * 2 ..][0..2], .little);
                     sc_f32[g] = @bitCast(@as(u32, s_bf) << 16);
                     bi_f32[g] = @bitCast(@as(u32, b_bf) << 16);
                 }
             } else {
                 for (0..2) |g2| {
-                    const s_bf = mw.q4PleSbToBf16(std.mem.readInt(u16, raw_s[g2 * 2 ..][0..2], .little), q4_is_f16);
-                    const b_bf = mw.q4PleSbToBf16(std.mem.readInt(u16, raw_b[g2 * 2 ..][0..2], .little), q4_is_f16);
+                    const s_bf = std.mem.readInt(u16, raw_s[g2 * 2 ..][0..2], .little);
+                    const b_bf = std.mem.readInt(u16, raw_b[g2 * 2 ..][0..2], .little);
                     const sf: f32 = @bitCast(@as(u32, s_bf) << 16);
                     const bf: f32 = @bitCast(@as(u32, b_bf) << 16);
                     sc_f32[g2 * 2 + 0] = sf;
@@ -635,7 +634,6 @@ pub const PleDiskTable = struct {
         b_file_idx: u32 = 0,
         b_file_offset: u64 = 0,
         q4_g_cols: u8 = 0,
-        q4_is_f16: bool = false,
     };
 
     const JobKind = enum(u8) {
@@ -845,7 +843,6 @@ pub const PleDiskTable = struct {
                 .b_file_idx = b_fid,
                 .b_file_offset = sh.b_file_offset,
                 .q4_g_cols = sh.q4_g_cols,
-                .q4_is_f16 = sh.q4_is_f16,
             };
         }
 
@@ -956,7 +953,7 @@ pub const PleDiskTable = struct {
                 const t0 = monotonicNowNs();
                 try self.store.preadExact(sh.w_file_idx, off, raw_w_buf[0..rb]);
                 tally.read_ns += monotonicNowNs() -| t0;
-                try decodePleRowBf16(self.format, raw_w_buf[0..rb], &.{}, &.{}, 0, false, out_bf16);
+                try decodePleRowBf16(self.format, raw_w_buf[0..rb], &.{}, &.{}, 0, out_bf16);
             },
             .q4_g32 => {
                 var raw_s_buf: [8]u8 = undefined;
@@ -968,7 +965,7 @@ pub const PleDiskTable = struct {
                 try self.store.preadExact(sh.s_file_idx, sh.s_file_offset + local_row * sb_bytes, raw_s_buf[0..sb_bytes]);
                 try self.store.preadExact(sh.b_file_idx, sh.b_file_offset + local_row * sb_bytes, raw_b_buf[0..sb_bytes]);
                 tally.read_ns += monotonicNowNs() -| t0;
-                try decodePleRowBf16(.q4_g32, raw_w_buf[0..64], raw_s_buf[0..sb_bytes], raw_b_buf[0..sb_bytes], sh.q4_g_cols, sh.q4_is_f16, out_bf16);
+                try decodePleRowBf16(.q4_g32, raw_w_buf[0..64], raw_s_buf[0..sb_bytes], raw_b_buf[0..sb_bytes], sh.q4_g_cols, out_bf16);
             },
         }
     }
