@@ -209,8 +209,13 @@ pub const MtpCursorState = struct {
     }
 };
 
+/// Rows of an MTP observe pass that every plan has scratch for (`drafter_mtp.OBSERVE_ROWS`).
+pub const MIN_OBSERVE_ROWS: u32 = 256;
+
 /// Per-slot GPU state owned by the in-checkpoint MTP drafter (supports any draft depth `1..MAX_DRAFT_TOKENS`).
 pub const MtpSlotState = struct {
+    /// Most rows in one observe pass. The scratch arena must have been planned for it.
+    observe_rows: u32 = MIN_OBSERVE_ROWS,
     /// Live MTP head KV caches (`[1, hkv, kv_cap, head_dim] bf16`).
     k_cache: qs.Tensor,
     v_cache: qs.Tensor,

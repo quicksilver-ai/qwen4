@@ -3677,6 +3677,8 @@ pub const ScratchPeak = struct {
     bytes: u64 = 0,
     /// The longest prompt step in `bytes`.
     prefill_rows: u32 = 0,
+    /// The most that a prompt step keeps for the drafter behind it.
+    prefill_kept: u64 = 0,
 
     /// Room above the largest step.
     const MARGIN: u64 = 16 * 1024 * 1024;
@@ -3702,6 +3704,11 @@ pub const ScratchPeak = struct {
         }
     }
 
+    /// Whether `after` more bytes behind any prompt step fit without a larger arena.
+    pub fn fitsAfterPrefill(self: ScratchPeak, after: u64) bool {
+        return self.prefill_kept + after <= self.bytes;
+    }
+
     pub fn arenaBytes(self: ScratchPeak) u64 {
         return alignUp4096(self.bytes + MARGIN);
     }
@@ -3712,10 +3719,9 @@ pub const ScratchPeak = struct {
         spec.tokens_in_step = rows;
         const plan = buildScratchBufferPlan(spec).plan;
         self.bytes = @max(self.bytes, alignUp4096(before + plan.exactBytes()));
-        if (after > 0) {
-            const kept = std.mem.alignForward(u64, plan.persistentBytes(), qs.arena.ARENA_ALIGN);
-            self.bytes = @max(self.bytes, alignUp4096(before + kept + after));
-        }
+        const kept = std.mem.alignForward(u64, plan.persistentBytes(), qs.arena.ARENA_ALIGN);
+        if (after > 0) self.bytes = @max(self.bytes, alignUp4096(before + kept + after));
+        if (regime == .prefill) self.prefill_kept = @max(self.prefill_kept, kept);
     }
 };
 

@@ -2089,6 +2089,8 @@ pub const MetalExecutor = struct {
         resolved_ple_mode: ple_storage.PleMode = .cached,
         ple_choice: ?ple_storage.PleChoice = null,
         resolved_chunk: u32,
+        /// Most rows in one MTP observe pass.
+        mtp_observe_rows: u32 = drafter_mtp.MIN_OBSERVE_ROWS,
         prefix: []const u8,
         load_opts: model_weights.LoadOptions,
         /// The PLE table folder outside the checkpoint, already open.
@@ -2627,6 +2629,13 @@ pub const MetalExecutor = struct {
         const has_mtp_lazy_pipeline = has_step_ahead and state_spec.has_mtp and active_route == .oq4e;
         var drafter_chained_scratch: u64 = 0;
         var scratch_extras: forward_dataflow.ScratchExtras = .{};
+        var mtp_spec: drafter_mtp.MtpScratchSpec = .{
+            .cfg = resolved_cfg,
+            .active_route = active_route,
+            .max_prefill_chunk = resolved_chunk,
+            .context_window = context_window,
+            .sh_inter = sh_inter,
+        };
         if (df2_plan_opt) |dp| {
             const stage = planDf21SyncStageBytes(if (has_ple_layer) ple_k_size else 0, drafter_dflash2.MAX_BLOCK_SIZE, 16);
             // A commit keeps what it gathers until the accepted rows are in the context.
@@ -2644,13 +2653,7 @@ pub const MetalExecutor = struct {
                 .after_verify = drafter_chained_scratch,
             };
         } else if (state_spec.has_mtp) {
-            drafter_chained_scratch = drafter_mtp.requiredChainedScratchBytes(.{
-                .cfg = resolved_cfg,
-                .active_route = active_route,
-                .max_prefill_chunk = resolved_chunk,
-                .context_window = context_window,
-                .sh_inter = sh_inter,
-            });
+            drafter_chained_scratch = drafter_mtp.requiredChainedScratchBytes(mtp_spec);
             const keep_commit: u64 = if (has_mtp_lazy_pipeline) planLazyKeepCommitScratchBytes(resolved_cfg, counts.gdn_layers) else 0;
             scratch_extras = .{
                 .before_verify = drafter_mtp.hostStageBytes(resolved_cfg),
@@ -2682,6 +2685,20 @@ pub const MetalExecutor = struct {
         scratch_peak.extendPrefill(resolved_chunk);
         try memory.add(.scratch, scratch_peak.arenaBytes());
 
+        // The arena is sized for observe passes of `MIN_OBSERVE_ROWS`. Longer passes are free where they fit into it.
+        var mtp_observe_rows: u32 = drafter_mtp.MIN_OBSERVE_ROWS;
+        if (df2_plan_opt == null and state_spec.has_mtp) for (drafter_mtp.OBSERVE_ROWS) |rows| {
+            if (rows / 2 >= resolved_chunk) continue; // The next size also takes the whole chunk in one pass.
+            mtp_spec.observe_rows = rows;
+            const chained = drafter_mtp.requiredChainedScratchBytes(mtp_spec);
+            if (!scratch_peak.fitsAfterPrefill(chained)) continue;
+            const limits: model_weights.ServeLimits = .{ .profile = profile, .max_rows = @max(resolved_chunk, MAX_STEP_TOKENS), .max_observe_rows = rows };
+            if (!try model_weights.servesRows(weights, resolved_cfg, limits)) continue;
+            mtp_observe_rows = rows;
+            drafter_chained_scratch = chained;
+            break;
+        };
+
         // A queued plain step is one decode row.
         const plain_peak = forward_dataflow.ScratchPeak.init(prefill_spec, 1, .{});
         for (0..PLAIN_SCRATCH_ARENAS) |_| try memory.add(.plain_scratch, if (has_step_ahead) plain_peak.arenaBytes() else 0);
@@ -2704,6 +2721,7 @@ pub const MetalExecutor = struct {
             .active_route = active_route,
             .resolved_ple_mode = ple_mode,
             .resolved_chunk = resolved_chunk,
+            .mtp_observe_rows = mtp_observe_rows,
             .prefix = prefix,
             .load_opts = load_opts,
             .ext_ple_index = ext_ple_index,
@@ -3097,6 +3115,9 @@ pub const MetalExecutor = struct {
 
         var state_sink: StateArenaSink = .{ .load = &state_arena };
         const slot_states = try buildSlotStatesWithSink(allocator, &state_sink, state_spec);
+        for (slot_states) |*sl| if (sl.mtp) |*mtp_st| {
+            mtp_st.observe_rows = open_plan.mtp_observe_rows;
+        };
         errdefer {
             for (slot_states) |*sl| freeSlotStateSlices(allocator, sl);
             allocator.free(slot_states);
