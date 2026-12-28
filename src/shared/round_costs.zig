@@ -3,7 +3,8 @@
 //! The startup timing runs at a context of a few tokens. Served rounds (plain, `.draft`, and `.copy`)
 //! correct it, in two groups, because sparse attention (from `denseTokens` on) adds a cost that the
 //! startup rounds do not have. A number of drafts that was not served yet moves with the others, so it
-//! is not chosen or avoided only because its time is old.
+//! is not chosen or avoided only because its time is old. A plain step does not move with them: with a
+//! cached PLE table a round with drafts can take twice its startup time while a plain step keeps its own.
 
 const std = @import("std");
 const quickdraft = @import("quickdraft");
@@ -58,12 +59,16 @@ pub fn buildLadder(
 }
 
 pub const RoundCosts = struct {
-    /// A round counts this much less with each later round of its group.
+    /// A round counts this much less with each later round of its kind (plain, drafts or copy).
     const KEEP: f32 = 0.97;
+    /// The same between plain steps and rounds with drafts. It is slow, because a request that decodes plainly
+    /// must remember what drafts cost. Copy rounds fade only with copy rounds.
+    const KEEP_OTHER: f32 = 0.997;
     /// Rounds of weight that hold the group at the startup timing, and one number of drafts at its group.
     const GROUP_WEIGHT: f32 = 2;
     const DEPTH_WEIGHT: f32 = 4;
-    /// Limits of one round against the startup timing, so that a pause of the machine moves little.
+    /// Limits of one round, so that a pause of the machine moves little: the lowest against the startup timing,
+    /// the highest against the time that the round has now, so that rounds that stay slow get their real time.
     const LOWEST: f32 = 0.5;
     const HIGHEST: f32 = 1.5;
     /// Cold `.sparse` prior for unobserved `.copy` rounds: covers sparse attention + `#262`
@@ -79,6 +84,60 @@ pub const RoundCosts = struct {
         rounds: [MAX_ROWS]f32 = @splat(0),
         copy_over: [MAX_ROWS]f32 = @splat(0),
         copy_rounds: [MAX_ROWS]f32 = @splat(0),
+
+        fn fade(self: *Group, block: u32, plain_step: bool) void {
+            const plain_keep = if (plain_step) KEEP else KEEP_OTHER;
+            const draft_keep = if (plain_step) KEEP_OTHER else KEEP;
+            self.over[0] *= plain_keep;
+            self.rounds[0] *= plain_keep;
+            for (1..block + 1) |k| {
+                self.over[k] *= draft_keep;
+                self.rounds[k] *= draft_keep;
+            }
+        }
+
+        fn fadeCopies(self: *Group, copy_block: u32) void {
+            for (1..copy_block + 1) |k| {
+                self.copy_over[k] *= KEEP;
+                self.copy_rounds[k] *= KEEP;
+            }
+        }
+
+        /// Only plain steps count. If this makes plain look too cheap, it is served and corrects itself.
+        /// A plain step that looks too dear would never be served again.
+        fn plainOver(self: *const Group) f32 {
+            return self.over[0] / (self.rounds[0] + GROUP_WEIGHT);
+        }
+
+        /// What the rounds with drafts have in common. Before the first one it is what plain steps show.
+        fn draftShift(self: *const Group, block: u32) f32 {
+            var over = GROUP_WEIGHT * self.plainOver();
+            var rounds = GROUP_WEIGHT;
+            for (1..block + 1) |k| {
+                over += self.over[k];
+                rounds += self.rounds[k];
+            }
+            return over / rounds;
+        }
+
+        fn draftOver(self: *const Group, block: u32, k: usize) f32 {
+            return (self.over[k] + DEPTH_WEIGHT * self.draftShift(block)) / (self.rounds[k] + DEPTH_WEIGHT);
+        }
+
+        /// Decoupled `.copy` group excess over each width's prior (`0` in dense; proportional
+        /// row-scaled sparse + transition prior in sparse) so unobserved sparse copies stay realistic
+        /// and served `.copy` rounds converge cleanly without being decayed away by MTP rounds.
+        fn copyOver(self: *const Group, attention: Attention, block: u32, copy_block: u32, k: usize) f32 {
+            const draft_shift = self.draftShift(block);
+            var excess: f32 = 0;
+            var rounds: f32 = GROUP_WEIGHT;
+            for (1..copy_block + 1) |i| {
+                excess += self.copy_over[i] - self.copy_rounds[i] * sparseCopyPriorOver(attention, i, block, draft_shift);
+                rounds += self.copy_rounds[i];
+            }
+            const prior = sparseCopyPriorOver(attention, k, block, draft_shift) + excess / rounds;
+            return (self.copy_over[k] + DEPTH_WEIGHT * prior) / (self.copy_rounds[k] + DEPTH_WEIGHT);
+        }
     };
 
     startup: RoundLadder,
@@ -113,20 +172,13 @@ pub const RoundCosts = struct {
         return if (drafts == 0) self.startup.plain else self.startup.drafts[drafts];
     }
 
-    fn decayDraftGroup(group: *Group, lim_drafts: u32) void {
-        const lim: usize = @min(lim_drafts, MAX_DRAFTS) + 1;
-        for (0..lim) |k| {
-            group.over[k] *= KEEP;
-            group.rounds[k] *= KEEP;
-        }
+    fn timeNow(base: f32, over: f32) f32 {
+        return @max(base + over, base * LOWEST);
     }
 
-    fn decayCopyGroup(group: *Group, lim_copies: u32) void {
-        const lim: usize = @min(lim_copies, MAX_DRAFTS) + 1;
-        for (1..lim) |k| {
-            group.copy_over[k] *= KEEP;
-            group.copy_rounds[k] *= KEEP;
-        }
+    /// One round as its excess over the startup time, inside the limits. `over` is the excess it has now.
+    fn sample(base: f32, over: f32, ms: f32) f32 {
+        return std.math.clamp(ms, base * LOWEST, timeNow(base, over) * HIGHEST) - base;
     }
 
     fn sparseCopyPriorOver(attention: Attention, k: usize, block: u32, draft_shift: f32) f32 {
@@ -139,23 +191,28 @@ pub const RoundCosts = struct {
     }
 
     pub fn observe(self: *RoundCosts, attention: Attention, drafts: u32, ms: f32) void {
-        if (self.pinned or drafts > self.startup.block or drafts > MAX_DRAFTS or !std.math.isFinite(ms) or ms <= 0) return;
+        const block = self.startup.block;
+        if (self.pinned or block > MAX_DRAFTS or drafts > block or !std.math.isFinite(ms) or ms <= 0) return;
         const base = self.startupMs(drafts);
         if (!std.math.isFinite(base) or base <= 0) return;
         const group = self.groups.getPtr(attention);
-        decayDraftGroup(group, self.startup.block);
-        group.over[drafts] += std.math.clamp(ms, base * LOWEST, base * HIGHEST) - base;
+        const over = sample(base, if (drafts == 0) group.plainOver() else group.draftOver(block, drafts), ms);
+        group.fade(block, drafts == 0);
+        group.over[drafts] += over;
         group.rounds[drafts] += 1;
     }
 
     pub fn observeCopy(self: *RoundCosts, attention: Attention, drafts: u32, ms: f32) void {
-        const copy_lim = self.maxCopyDrafts();
-        if (self.pinned or drafts == 0 or drafts > copy_lim or drafts > MAX_DRAFTS or !std.math.isFinite(ms) or ms <= 0) return;
+        const block = self.startup.block;
+        const copy_block = self.maxCopyDrafts();
+        if (self.pinned or block > MAX_DRAFTS or copy_block > MAX_DRAFTS) return;
+        if (drafts == 0 or drafts > copy_block or !std.math.isFinite(ms) or ms <= 0) return;
         const base = self.startup.copies[drafts];
         if (!std.math.isFinite(base) or base <= 0) return;
         const group = self.groups.getPtr(attention);
-        decayCopyGroup(group, copy_lim);
-        group.copy_over[drafts] += std.math.clamp(ms, base * LOWEST, base * HIGHEST) - base;
+        const over = sample(base, group.copyOver(attention, block, copy_block, drafts), ms);
+        group.fadeCopies(copy_block);
+        group.copy_over[drafts] += over;
         group.copy_rounds[drafts] += 1;
     }
 
@@ -165,52 +222,21 @@ pub const RoundCosts = struct {
         const copy_block = self.maxCopyDrafts();
         if (block > MAX_DRAFTS or copy_block > MAX_DRAFTS or copy_block < block) return null;
         const group = self.groups.getPtrConst(attention);
-
-        // Decoupled draft/plain group shift: `.copy` timings never perturb `drafts[k]` or `plain`.
-        var draft_over_all: f32 = 0;
-        var draft_rounds_all: f32 = GROUP_WEIGHT;
-        for (0..block + 1) |k| {
-            draft_over_all += group.over[k];
-            draft_rounds_all += group.rounds[k];
-        }
-        const draft_shift = draft_over_all / draft_rounds_all;
-
-        // Decoupled `.copy` group excess over each width's prior (`0` in dense; proportional
-        // row-scaled sparse + transition prior in sparse) so unobserved sparse copies stay realistic
-        // and served `.copy` rounds converge cleanly without being decayed away by MTP rounds.
-        var copy_excess_all: f32 = 0;
-        var copy_rounds_all: f32 = GROUP_WEIGHT;
-        for (1..copy_block + 1) |k| {
-            const prior_k = sparseCopyPriorOver(attention, k, block, draft_shift);
-            copy_excess_all += group.copy_over[k] - group.copy_rounds[k] * prior_k;
-            copy_rounds_all += group.copy_rounds[k];
-        }
-        const copy_shift_excess = copy_excess_all / copy_rounds_all;
-
-        var plain: f32 = self.startup.plain;
+        const p_base = self.startup.plain;
+        if (!std.math.isFinite(p_base) or p_base <= 0) return null;
+        const plain = timeNow(p_base, group.plainOver());
         var copies: [MAX_ROWS]f32 = @splat(std.math.inf(f32));
         var drafts: [MAX_ROWS]f32 = @splat(std.math.inf(f32));
-
-        {
-            const base = self.startup.plain;
-            if (!std.math.isFinite(base) or base <= 0) return null;
-            const over = (group.over[0] + DEPTH_WEIGHT * draft_shift) / (group.rounds[0] + DEPTH_WEIGHT);
-            const ms = @max(base + over, base * LOWEST);
-            plain = ms;
-            copies[0] = ms;
-        }
+        copies[0] = plain;
         for (1..block + 1) |k| {
             const d_base = self.startup.drafts[k];
             if (!std.math.isFinite(d_base) or d_base <= 0) return null;
-            const d_over = (group.over[k] + DEPTH_WEIGHT * draft_shift) / (group.rounds[k] + DEPTH_WEIGHT);
-            drafts[k] = @max(d_base + d_over, d_base * LOWEST);
+            drafts[k] = timeNow(d_base, group.draftOver(block, k));
         }
         for (1..copy_block + 1) |k| {
             const c_base = self.startup.copies[k];
             if (!std.math.isFinite(c_base) or c_base <= 0) return null;
-            const prior_k = sparseCopyPriorOver(attention, k, block, draft_shift);
-            const c_over = (group.copy_over[k] + DEPTH_WEIGHT * (prior_k + copy_shift_excess)) / (group.copy_rounds[k] + DEPTH_WEIGHT);
-            copies[k] = @max(c_base + c_over, c_base * LOWEST);
+            copies[k] = timeNow(c_base, group.copyOver(attention, block, copy_block, k));
         }
         return buildLadderWithCopy(plain, copies, drafts, block, copy_block);
     }
@@ -256,12 +282,47 @@ test "round_costs: served rounds correct their own group, and depths that were n
     const sparse = c.ladder(.sparse).?;
     try testing.expectApproxEqAbs(@as(f32, 12), sparse.drafts[3], 0.05);
     try testing.expectApproxEqAbs(@as(f32, 16.5), sparse.drafts[6], 0.1);
-    try testing.expectApproxEqAbs(@as(f32, 7), sparse.plain, 0.1);
+    try testing.expectEqual(c.startup.plain, sparse.plain);
     // Unobserved sparse `copies[3]` scales proportionally with positive sparse draft shift + transition prior.
     const exp_c3 = c.startup.copies[3] + 1.0 * (4.0 / 7.0) + RoundCosts.SPARSE_COPY_TRANSITION_MS + RoundCosts.SPARSE_COPY_ROW_SLOPE_MS * 3.0;
     try testing.expectApproxEqAbs(exp_c3, sparse.copies[3], 0.1);
     try testing.expectEqualSlices(f32, c.startup.drafts[1..7], c.ladder(.dense).?.drafts[1..7]);
     try testing.expectEqualSlices(f32, c.startup.copies[0..7], c.ladder(.dense).?.copies[0..7]);
+}
+
+test "round_costs: a request whose rounds cost twice the startup time goes back to plain steps and remembers why" {
+    // Measured with a cached PLE table (oQ4e, 16K): startup times, how often each draft was accepted, a round of 19.7 ms.
+    var drafts: [MAX_ROWS]f32 = @splat(std.math.inf(f32));
+    for (drafts[1..5], [_]f32{ 7.52, 8.88, 9.92, 10.66 }) |*d, ms| d.* = ms;
+    var copies: [MAX_ROWS]f32 = @splat(std.math.inf(f32));
+    for (copies[0..5], [_]f32{ 5.87, 7.13, 7.69, 8.20, 8.43 }) |*c, ms| c.* = ms;
+    var c: RoundCosts = .{ .startup = buildLadder(5.87, copies, drafts, 4).? };
+    const accepted = [_]f32{ 0.780, 0.763, 0.675, 0.555 };
+
+    try testing.expect(quickdraft.rounds.chooseRows(&accepted, &c.startup.draftCosts()).rows > 1);
+    var rounds: u32 = 0;
+    while (quickdraft.rounds.chooseRows(&accepted, &c.ladder(.sparse).?.draftCosts()).rows > 1) : (rounds += 1) {
+        try testing.expect(rounds < 20);
+        c.observe(.sparse, 4, 19.7);
+    }
+    for (0..300) |_| c.observe(.sparse, 4, 19.7);
+    try testing.expectApproxEqAbs(@as(f32, 19.7), c.ladder(.sparse).?.drafts[4], 0.2);
+    try testing.expectEqual(@as(f32, 5.87), c.ladder(.sparse).?.plain);
+
+    // Plain steps do not make drafts look cheap again at once, but in the end they are worth a new try.
+    for (0..50) |_| c.observe(.sparse, 0, 6.1);
+    try testing.expectApproxEqAbs(@as(f32, 6.1), c.ladder(.sparse).?.plain, 0.05);
+    try testing.expect(c.ladder(.sparse).?.drafts[4] > 19);
+    for (0..3000) |_| c.observe(.sparse, 0, 6.1);
+    try testing.expect(c.ladder(.sparse).?.drafts[4] < 11.5);
+}
+
+test "round_costs: plain steps move the drafts that were not served yet" {
+    var c = testCosts();
+    for (0..200) |_| c.observe(.sparse, 0, 7);
+    const sparse = c.ladder(.sparse).?;
+    try testing.expectApproxEqAbs(@as(f32, 7), sparse.plain, 0.1);
+    try testing.expectApproxEqAbs(@as(f32, 12), sparse.drafts[3], 0.1);
 }
 
 test "round_costs: a wrong startup time of one depth is corrected by its own rounds" {
@@ -311,7 +372,7 @@ test "round_costs: served .copy rounds update copies_ms in dense vs sparse separ
     try testing.expectApproxEqAbs(@as(f32, 9.8), c.ladder(.sparse).?.copies[3], 0.05);
 }
 
-test "round_costs: extreme slow and fast .copy rounds are clamped to 0.5..1.5x startup time" {
+test "round_costs: .copy rounds that stay slow are learned, and fast ones stop at half the startup time" {
     // One long pause moves a steady copy time by less than 2 %.
     {
         var c = testCosts();
@@ -319,13 +380,11 @@ test "round_costs: extreme slow and fast .copy rounds are clamped to 0.5..1.5x s
         c.observeCopy(.dense, 3, 5000);
         try testing.expect(c.ladder(.dense).?.copies[3] < 6.8 * 1.02);
     }
-    // Sustained extreme slow copy rounds saturate at <= 1.5x startup.
+    // Copy rounds that keep taking twice the startup time get that time.
     {
         var c = testCosts();
-        for (0..300) |_| c.observeCopy(.dense, 3, 5000);
-        const l = c.ladder(.dense).?;
-        try testing.expect(l.copies[3] <= 6.8 * RoundCosts.HIGHEST + 1e-4);
-        try testing.expect(l.copies[3] > 6.8 * 1.4);
+        for (0..300) |_| c.observeCopy(.dense, 3, 13.6);
+        try testing.expectApproxEqAbs(@as(f32, 13.6), c.ladder(.dense).?.copies[3], 0.1);
     }
     // Sustained extreme fast copy rounds clamp at >= 0.5x startup.
     {

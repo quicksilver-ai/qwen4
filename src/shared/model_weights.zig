@@ -18,6 +18,7 @@ const mw = @import("metal_weights.zig");
 const wval = @import("../routes/weights.zig");
 const ple_hash = @import("ple_hash.zig");
 const quickweights = @import("quickweights.zig");
+const turbonax_hc = @import("turbonax_hc");
 const turbonax_nax_bf16 = @import("turbonax_nax_bf16");
 const linear_dispatch = @import("linear_dispatch.zig");
 const drafter_mtp = @import("drafter_mtp.zig");
@@ -3117,6 +3118,8 @@ const Dim = enum {
     gdn_qkv,
     /// Columns of `ple.key_proj`.
     ple_width,
+    /// Fixed served PLE causal depthwise conv1d width (`turbonax_hc.ple.K_SIZE == 4`).
+    ple_conv_k,
 
     const Sizes = std.EnumArray(Dim, u32);
 
@@ -3139,6 +3142,7 @@ const Dim = enum {
         s.set(.head, cfg.head_dim);
         s.set(.index_key, index_key);
         s.set(.index_query_key, (@max(cfg.qsa.n_heads, 1) + 1) * index_key);
+        s.set(.ple_conv_k, turbonax_hc.ple.K_SIZE);
         return s;
     }
 };
@@ -3225,7 +3229,7 @@ fn plainSites(comptime Block: type) []const PlainSite {
             .{ .field = "norm_key", .suffix = ".ple.norm_key.weight", .rows = .hc, .cols = .hidden },
             .{ .field = "norm_query", .suffix = ".ple.norm_query.weight", .rows = .hc, .cols = .hidden },
             .{ .field = "norm_conv", .suffix = ".ple.norm_conv.weight", .rows = .hc, .cols = .hidden },
-            .{ .field = "conv_w", .suffix = ".ple.conv1d.weight", .rows = .streams, .cols = .any },
+            .{ .field = "conv_w", .suffix = ".ple.conv1d.weight", .rows = .streams, .cols = .ple_conv_k },
         },
         MtpTensorBlock => &.{
             .{ .field = "pre_norm_emb", .suffix = ".pre_fc_norm_embedding.weight", .cols = .hidden },
@@ -3463,6 +3467,24 @@ fn checkServable(w: *const LoadedQwen4Weights, cfg: config.Config, limits: Serve
         try trunk.checkBlock(MoeTensorBlock, &l.moe, base);
         try trunk.checkExperts(base, l.moe.experts, cfg);
         if (l.ple) |*p| {
+            // Only width 4 and dilation 3 (`ngram_size == 3`) are served with 0-ULP parity across
+            // plain decode and branching-tree verify (`PleDilatedConvAddCore` / `PleTreeConvAddCore`).
+            if (cfg.ple_conv_kernel != turbonax_hc.ple.K_SIZE) {
+                Refusal.setOpt(
+                    refusal_out,
+                    "{s}.ple.conv1d.weight: config ple_conv_kernel_size={d} is unsupported, expected {d}",
+                    .{ base, cfg.ple_conv_kernel, turbonax_hc.ple.K_SIZE },
+                );
+                return error.InvalidDimensions;
+            }
+            if (cfg.ple.ngram_size != turbonax_hc.ple.DILATION) {
+                Refusal.setOpt(
+                    refusal_out,
+                    "{s}.ple.conv1d.weight: PLE dilation (ngram_size={d}) is unsupported, expected {d}",
+                    .{ base, cfg.ple.ngram_size, turbonax_hc.ple.DILATION },
+                );
+                return error.InvalidDimensions;
+            }
             trunk.sizes.set(.ple_width, linearInCols(p.key_proj));
             try trunk.checkBlock(PleLayerTensors, p, base);
         }
