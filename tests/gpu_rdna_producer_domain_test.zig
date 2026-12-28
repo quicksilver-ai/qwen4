@@ -32,6 +32,7 @@ const std = @import("std");
 const qs = @import("quicksilver");
 const fusion = @import("quickgroup_fusion");
 const kg_llm = @import("quickgroup_llm");
+const rdna_attn = @import("quickgroup_rdna_attn");
 const qwen4 = @import("qwen4");
 
 const rdna_contracts = qwen4.rdna_contracts;
@@ -54,6 +55,7 @@ const QsArgmaxParams = kg_llm.llm_abi.ArgmaxParams;
 const RdnaHarness = struct {
     allocator: std.mem.Allocator,
     ctx: qs.Context,
+    arch: rdna_exec.RdnaArch,
     p_router: qs.Pipeline,
     p_group: qs.Pipeline,
     p_dedup: qs.Pipeline,
@@ -119,6 +121,7 @@ const RdnaHarness = struct {
         return .{
             .allocator = allocator,
             .ctx = ctx,
+            .arch = arch,
             .p_router = p_router,
             .p_group = p_group,
             .p_dedup = p_dedup,
@@ -657,6 +660,21 @@ fn dispatchMultiArena(
     grid_x: u32,
     wg_x: u32,
 ) !void {
+    return dispatchMultiArenaForArch(cb, false, weights_arena, state_arena, scratch_arena, name, pipeline, slots, grid_x, wg_x);
+}
+
+fn dispatchMultiArenaForArch(
+    cb: *qs.CommandBuffer,
+    is_gfx1151: bool,
+    weights_arena: *const qs.Arena,
+    state_arena: *const qs.Arena,
+    scratch_arena: *const qs.Arena,
+    name: []const u8,
+    pipeline: qs.Pipeline,
+    slots: *const [rdna_contracts.MAX_SLOTS]rdna_contracts.BoundSlot,
+    grid_x: u32,
+    wg_x: u32,
+) !void {
     const bounds: rdna_contracts.ArenaBounds = .{
         .weights_id = @intFromPtr(weights_arena.buf.raw),
         .weights_cap = weights_arena.capacity(),
@@ -665,7 +683,7 @@ fn dispatchMultiArena(
         .scratch_id = @intFromPtr(scratch_arena.buf.raw),
         .scratch_cap = scratch_arena.capacity(),
     };
-    const val = try rdna_contracts.validateDispatch(name, bounds, slots, grid_x, wg_x);
+    const val = try rdna_contracts.validateDispatchForArch(name, is_gfx1151, bounds, slots, grid_x, wg_x);
     const ticket = val.ticket();
     var enc = try cb.beginCompute();
     defer enc.end();
@@ -813,7 +831,9 @@ test "gpu rdna (#186): QSA iprep -> pool_f16 -> score -> topk matches f64 HF ref
                     slots[4] = rdna_contracts.BoundSlot.value(u32, &c);
                     slots[5] = rdna_contracts.BoundSlot.value(u32, &stride);
                     slots[6] = rdna_contracts.BoundSlot.value(u32, &nv_max);
-                    try dispatchMultiArena(&cb, &w_arena, &st_arena, &sc_arena, "k_qsa_score", h.p_score, &slots, (nv_max + 127) / 128, 128);
+                    const is_gfx1151 = h.arch == .gfx1151;
+                    const score_grid = try rdna_attn.qsaScoreGridX(is_gfx1151, c, nv_max);
+                    try dispatchMultiArenaForArch(&cb, is_gfx1151, &w_arena, &st_arena, &sc_arena, "k_qsa_score", h.p_score, &slots, score_grid, 128);
                 }
                 {
                     var slots: [rdna_contracts.MAX_SLOTS]rdna_contracts.BoundSlot = @splat(.{});
@@ -969,7 +989,9 @@ test "gpu rdna (#186): QSA iprep -> pool_f16 -> score -> topk matches f64 HF ref
                         slots[4] = rdna_contracts.BoundSlot.value(u32, &c);
                         slots[5] = rdna_contracts.BoundSlot.value(u32, &stride);
                         slots[6] = rdna_contracts.BoundSlot.value(u32, &nv_max);
-                        try dispatchMultiArena(&cb, &w_arena, &st_arena, &sc_arena, "k_qsa_score", h.p_score, &slots, (nv_max + 127) / 128, 128);
+                        const is_gfx1151 = h.arch == .gfx1151;
+                        const score_grid = try rdna_attn.qsaScoreGridX(is_gfx1151, c, nv_max);
+                        try dispatchMultiArenaForArch(&cb, is_gfx1151, &w_arena, &st_arena, &sc_arena, "k_qsa_score", h.p_score, &slots, score_grid, 128);
                     }
                     {
                         var slots: [rdna_contracts.MAX_SLOTS]rdna_contracts.BoundSlot = @splat(.{});

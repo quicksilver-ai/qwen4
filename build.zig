@@ -94,6 +94,7 @@ pub fn build(b: *std.Build) void {
     const fsopen_mod = qs_mod.import_table.get("fsopen").?;
     const quickformats_mod = qs_mod.import_table.get("quickformats").?;
     const quickgroup_llm_mod = qs_dep.module("quickgroup_llm");
+    const quickgroup_rdna_attn_mod = qs_dep.module("quickgroup_rdna_attn");
     const abi_pb_mod = qs_mod.import_table.get("plugin_boundary").?;
     const abi_wf = b.addWriteFiles();
     _ = abi_wf.addCopyFile(qs_dep.path("packages/quickengine/src/engine_abi.zig"), "engine_abi.zig");
@@ -326,6 +327,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quickgroup_ops_host", .module = ops_host_mod },
             .{ .name = "quickgroup_fusion", .module = fusion_mod },
             .{ .name = "quickgroup_llm", .module = quickgroup_llm_mod },
+            .{ .name = "quickgroup_rdna_attn", .module = quickgroup_rdna_attn_mod },
             .{ .name = "quickformats", .module = quickformats_mod },
             .{ .name = "quickdraft", .module = quickdraft_mod },
             .{ .name = "qslifecycle", .module = qslifecycle_mod },
@@ -1263,6 +1265,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "quicksilver", .module = qs_mod },
                 .{ .name = "quickgroup_fusion", .module = fusion_mod },
                 .{ .name = "quickgroup_llm", .module = quickgroup_llm_mod },
+                .{ .name = "quickgroup_rdna_attn", .module = quickgroup_rdna_attn_mod },
                 .{ .name = "qwen4", .module = qwen4_mod },
             },
         }),
