@@ -869,7 +869,7 @@ fn appendInBatches(exec: *qwen4.metal_executor.MetalExecutor, rows: [2][]const u
         var sc = df2.ScratchCursor.fromArena(&exec.scratch_arena);
         var s = try qwen4.routes.gpu_step.StepScope.begin(&exec.ctx, null);
         errdefer s.abort();
-        const plan = try df2.encodeAppendContext(exec.ctx.dev, &exec.ctx.pipelines, &s.enc, &sc, pos, &exec.dflash2.?, ds, ds.prefill_taps, n);
+        const plan = try df2.encodeAppendContext(exec.ctx.dev, exec.fcCache(), &s.enc, &sc, pos, &exec.dflash2.?, ds, ds.prefill_taps, n);
         _ = try s.commitAndWait();
         ds.commitAppendPlan(plan);
         first += n;

@@ -1274,7 +1274,7 @@ fn runSelectorTrees(kind: Experts) !void {
                 dirtyScratch(&exec);
                 _ = try exec.runForwardStep(1, tok, .decode_batch, true, &nh, &tel);
                 var t: qwen4.call_telemetry.CallTelemetry = .{};
-                _ = try fd.executeForwardStep(&exec.ctx, &exec.scratch_arena, &exec.weights, cfg, .hint8, .decode_batch, tok, plain, true, null, &nh, &t);
+                _ = try fd.executeForwardStep(exec.fcCtx(), &exec.scratch_arena, &exec.weights, cfg, .hint8, .decode_batch, tok, plain, true, null, &nh, &t);
                 tel = .{};
                 dirtyScratch(&exec);
                 tree = try exec.draftSpeculativeTree(1, next_root, @min(7, exec.maxDraftAt(drafted.kv_pos)), &.{}, &tel);
@@ -1310,7 +1310,7 @@ fn runSelectorTrees(kind: Experts) !void {
             var bad: usize = 0;
             for (path_toks[0..k], path[0..k]) |tok, row| {
                 var t: qwen4.call_telemetry.CallTelemetry = .{};
-                _ = try fd.executeForwardStep(&exec.ctx, &exec.scratch_arena, &exec.weights, cfg, .hint8, .decode_batch, &.{tok}, plain, true, null, &nh, &t);
+                _ = try fd.executeForwardStep(exec.fcCtx(), &exec.scratch_arena, &exec.weights, cfg, .hint8, .decode_batch, &.{tok}, plain, true, null, &nh, &t);
                 bad += @intFromBool(!std.mem.eql(u8, std.mem.sliceAsBytes(firstRow(plain)), std.mem.asBytes(&got[row])));
             }
             const next_most = @min(@as(u32, @intCast(2 + round % 6)), exec.maxDraftAt(from + @as(u32, @intCast(k))));
