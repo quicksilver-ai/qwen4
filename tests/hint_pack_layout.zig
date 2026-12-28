@@ -200,6 +200,7 @@ pub const Drafter = struct {
     layers: u32,
     /// Outputs of these layers of the model go into the drafter.
     target_layers: []const u32 = &.{ 0, 1, 2 },
+    window: u32 = 2048,
     /// With the dynamic convolution of the published drafter (kernel 2, groups of 16).
     conv: bool = false,
 };
@@ -209,10 +210,10 @@ pub fn drafter(a: Allocator, o: Drafter) !Pack {
     for (o.target_layers, 0..) |t, i| try ids.print(a, "{s}{d}", .{ if (i > 0) "," else "", t });
     const config_json = try std.fmt.allocPrint(a,
         \\{{"hidden_size":{d},"vocab_size":{d},"num_hidden_layers":{d},"num_attention_heads":16,
-        \\"num_key_value_heads":2,"head_dim":128,"intermediate_size":6144,"sliding_window":2048,
+        \\"num_key_value_heads":2,"head_dim":128,"intermediate_size":6144,"sliding_window":{d},
         \\"block_size":8,"mask_token_id":1,"conv_kernel_size":{d},"selector_rank":256,
         \\"dflash_config":{{"target_layer_ids":[{s}]}}}}
-    , .{ o.hidden_size, o.vocab, o.layers, @as(u32, if (o.conv) 2 else 0), ids.items });
+    , .{ o.hidden_size, o.vocab, o.layers, o.window, @as(u32, if (o.conv) 2 else 0), ids.items });
     var l: List = .{ .a = a };
     try l.add("fc.weight", .{}, "BF16", &.{ 2048, 2048 * o.target_layers.len });
     try l.add("hidden_norm.weight", .{}, "BF16", &.{2048});
