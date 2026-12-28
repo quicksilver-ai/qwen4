@@ -6,7 +6,7 @@ This engine runs the model Qwen4-35B-A3B in `qsrv`, the OpenAI-compatible server
 
 ### What you need
 
-- A Mac with an M5-family chip and macOS 27.2 or newer. The engine uses the neural accelerators of the M5 GPU. On other chips it does not open the model.
+- A Mac with an M5-family chip and macOS 27.2 or newer. The engine needs the neural accelerators of the M5 GPU. Other chips are not supported.
 - Enough memory for the pack (see [Memory and speed](#memory-and-speed)) and enough disk space for its files (see [Get a model pack](#get-a-model-pack)).
 
 Tested Macs: M5 Ultra with 512 GB (full GPU test suite) and M5 Max with 128 GB (host tests and build). Other M5 Macs are not tested.
