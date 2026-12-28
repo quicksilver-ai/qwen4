@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND MIT
-// Portions adapted from Apple MLX quantized.h (6-bit load_vector / qdot / qmv_fast_impl),
+// Portions adapted from Apple MLX quantized.h (qmv_fast_impl),
 // Copyright © 2023-2026 Apple Inc. (MIT License, see THIRD-PARTY-MLX.txt).
 // Composable Apple Metal 4.0 Q2 Pass-2 Top-32 Exact Affine Q6-G64 Rescore + Greedy Argmax
 // (`Q2Top32RerankQ6G64Core`, 2,304 B SMEM, 0 private stack allocas, TG `(256, 1, 1)`).
@@ -13,6 +13,7 @@
 //
 // Grid: `(1, M, 1)`, TG: `(256, 1, 1)` (8 simdgroups x 32 lanes), SMEM: 2,304 B.
 // Requires `K >= 256`, `K % 256 == 0`, `NUM_TGS >= 8`.
+// Needs `nax_bf16/nax_bf16_row_exact_qmv_core.qkh.hpp` in front.
 
 #ifndef QS_QWEN4_MODEL_Q2_TOP32_RERANK_Q6_G64_QKH_HPP
 #define QS_QWEN4_MODEL_Q2_TOP32_RERANK_Q6_G64_QKH_HPP
@@ -104,6 +105,9 @@ struct Q2Top32RerankQ6G64Core {
         return (as_type<uint>(v) & 0x7F800000u) < 0x7F800000u;
     }
 
+    // The Q6-G64 format of turbonax's one-row kernel, which reads the weights byte by byte.
+    typedef qs_hooks::RowExactQmvTraits<6, 1, 4, false, false> Q6;
+
     static QS_DEVICE QS_FORCEINLINE float dotQ6G64RowExact(
         const device bfloat* x_row,
         const device uint8_t* w_row,
@@ -119,58 +123,15 @@ struct Q2Top32RerankQ6G64Core {
 
         float acc = 0.0f;
         for (int k = 0; k < k_dim; k += 256) {
-            const float a0 = float(xp[0]);
-            const float a1 = float(xp[1]);
-            const float a2 = float(xp[2]);
-            const float a3 = float(xp[3]);
-            float sum = a0 + a1 + a2 + a3;
-            const float xv0 = a0;
-            const float xv1 = a1 / 64.0f;
-            const float xv2 = a2 / 16.0f;
-            const float xv3 = a3 / 4.0f;
-
-            const float b0 = float(xp[4]);
-            const float b1 = float(xp[5]);
-            const float b2 = float(xp[6]);
-            const float b3 = float(xp[7]);
-            sum += b0 + b1 + b2 + b3;
-            const float xv4 = b0;
-            const float xv5 = b1 / 64.0f;
-            const float xv6 = b2 / 16.0f;
-            const float xv7 = b3 / 4.0f;
+            float sum = 0.0f;
+            const qs_hooks::QsRowExactF8 xv = Q6::load_x8(xp, sum);
             xp += 256;
-
-            const float w0  = float(ws[0] & 0x3fu);
-            const float w1  = float(ws[0] & 0xc0u);
-            const float w2  = float(ws[1] & 0x0fu);
-            const float w3  = float(ws[1] & 0xf0u);
-            const float w4  = float(ws[2] & 0x03u);
-            const float w5  = float(ws[2] & 0xfcu);
-            const float w6  = float(ws[3] & 0x3fu);
-            const float w7  = float(ws[3] & 0xc0u);
-            const float w8  = float(ws[4] & 0x0fu);
-            const float w9  = float(ws[4] & 0xf0u);
-            const float w10 = float(ws[5] & 0x03u);
-            const float w11 = float(ws[5] & 0xfcu);
+            const qs_hooks::QsRowExactW12 wq = Q6::decode_w6(ws);
             ws += 192;
-
-            float d = 0.0f;
-            d += w0 * xv0;
-            d += w1 * xv1;
-            d += w2 * (xv1 * 256.0f);
-            d += w3 * xv2;
-            d += w4 * (xv2 * 256.0f);
-            d += w5 * xv3;
-            d += w6 * xv4;
-            d += w7 * xv5;
-            d += w8 * (xv5 * 256.0f);
-            d += w9 * xv6;
-            d += w10 * (xv6 * 256.0f);
-            d += w11 * xv7;
 
             const float sv = float(sc[0]);
             const float bv = float(bs[0]);
-            acc += sv * d + sum * bv;
+            acc += sv * Q6::wdot6(wq, xv) + sum * bv;
             sc += 4;
             bs += 4;
         }

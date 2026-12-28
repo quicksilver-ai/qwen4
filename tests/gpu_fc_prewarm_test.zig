@@ -580,11 +580,11 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         // + 2 gdn_norm_gate_u_bf16 + 8 other qsa_unified incl. turbonax#264 PoolKPrepWithTailDyn + 16 hc_l1_unified),
         // q8_single = 3 unique shapes ((2048,4096) out/o_proj + (8192,2048) ple.key_proj
         // + (2048,2048) ple.value_proj) * Q8G64_KERNEL_ROWS.len (=18 for {1, 2, 4, 5, 6, 7} after turbonax#255),
-        // HC L2 .q8g64 = 2 (unspecialized x 2 inj after turbonax#243),
+        // HC L2 .q8g64 = 6 (1 unspecialized kernel, and those of 3 and 6 rows from turbonax#272, x 2 inj),
         // MoE Form 1 = expected_oq_moe (=9, incl. #250 Router-in-S1 & both _m4 GateUp PSOs),
         // QSA gate epi = gateEpiloguePrewarmSpecs(false).len (=2).
         const q8_single_count: usize = 3 * turbonax_nax_bf16.row_exact_qmv.Q8G64_KERNEL_ROWS.len;
-        const hc_l2_q8_count: usize = 2;
+        const hc_l2_q8_count: usize = 6;
         const expected_oq: usize = 37 + q8_single_count + hc_l2_q8_count +
             @as(usize, expected_oq_moe) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(false).len;

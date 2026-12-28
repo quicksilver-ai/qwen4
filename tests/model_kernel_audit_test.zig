@@ -61,7 +61,9 @@ test "qwen4_model: 100% of model kernel cores invoke real Binding:: hooks and ha
         try testing.expect(std.mem.indexOf(u8, bytes, "mlx/") == null);
         try testing.expect(std.mem.indexOf(u8, bytes, "mlx_array") == null);
         const n = try auditCoresInSource(bytes);
-        try testing.expect(n > 0);
+        // A file with hooks only runs a turbonax core.
+        const has_cores = std.mem.indexOf(u8, bytes, "namespace qs_cores") != null;
+        try testing.expectEqual(has_cores, n > 0);
         total_cores += n;
     }
     // A lower limit, so that an empty list fails. A new kernel does not have to change it.

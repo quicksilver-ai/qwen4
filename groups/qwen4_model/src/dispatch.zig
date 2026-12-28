@@ -2690,7 +2690,7 @@ pub fn encodeMtpOq4ePrepQkDyn(
         .rope_pos = args.rope_pos_delta,
         .kv_write_pos = args.kv_write_pos,
         .kv_max_seq = d.kv_max_seq,
-        .eps_bits = @bitCast(args.eps),
+        .eps = args.eps,
     };
     const grid = [3]u32{ 18, d.rows, 1 };
     const tg = [3]u32{ 64, 1, 1 };
