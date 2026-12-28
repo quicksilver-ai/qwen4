@@ -252,11 +252,6 @@ const MockVTable = struct {
     fn cmdBeginCompute(_: *anyopaque) qs.Error!*anyopaque {
         return @ptrCast(&g_dummy_enc_tok);
     }
-    fn encSetBuffer(_: *anyopaque, _: *anyopaque, _: usize, _: u32) void {}
-    fn encSetBuffers(_: *anyopaque, _: [*]const *anyopaque, _: [*]const usize, _: u32, _: u32) qs.Error!void {}
-    fn encSetBytes(_: *anyopaque, _: *const anyopaque, _: usize, _: u32) void {}
-    fn encSetSharedMem(_: *anyopaque, _: usize, _: u32) void {}
-    fn encLaunch(_: *anyopaque, _: [3]u32, _: [3]u32) void {}
     fn cmdAddCompletedHandler(_: *anyopaque, fn_ptr: qs.backend.CmdCompletedFn, ctx_ptr: ?*anyopaque) qs.Error!void {
         fn_ptr(ctx_ptr, 0);
     }
@@ -275,6 +270,8 @@ fn buildMockVTable() qs.backend.VTable {
     vt.deviceInitDefault = MockVTable.deviceInitDefault;
     vt.deviceRelease = MockVTable.noop1;
     vt.deviceArchName = MockVTable.archName;
+    if (@hasField(qs.backend.VTable, "captureStart")) vt.captureStart = null;
+    if (@hasField(qs.backend.VTable, "captureStop")) vt.captureStop = null;
     vt.streamCreate = MockVTable.streamCreate;
     vt.streamRelease = MockVTable.noop1;
     vt.residencyAdd = null;
@@ -304,16 +301,7 @@ fn buildMockVTable() qs.backend.VTable {
     vt.cmdSignalEvent = MockVTable.cmdEv;
     vt.cmdBeginCompute = MockVTable.cmdBeginCompute;
     vt.cmdBeginComputeConcurrent = MockVTable.cmdBeginCompute;
-    vt.encSetKernel = MockVTable.noop2;
-    vt.encSetBuffer = MockVTable.encSetBuffer;
-    vt.encSetBuffers = MockVTable.encSetBuffers;
-    vt.encReplayBatch = null;
-    vt.encSetBytes = MockVTable.encSetBytes;
-    vt.encSetSharedMem = MockVTable.encSetSharedMem;
-    vt.encBarrier = MockVTable.noop1;
-    vt.encLaunchBlocks = MockVTable.encLaunch;
-    vt.encLaunchThreads = MockVTable.encLaunch;
-    vt.encEnd = MockVTable.noop1;
+    qs.backend.setNoopEncoderHooks(&vt);
     vt.cmdAddCompletedHandler = MockVTable.cmdAddCompletedHandler;
     vt.cmdCommitAsync = MockVTable.cmdCommitAsync;
     vt.cmdWait = MockVTable.cmdWait;

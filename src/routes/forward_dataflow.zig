@@ -12959,12 +12959,12 @@ test "forward_dataflow: QsaServingPolicy edge table (dense, prompt epilogue, mer
             try testing.expect(QsaServingPolicy.useMainAttnGateMulQuantPrefill(chunk_m));
         }
     }
-    // Prewarm table NEVER includes `.fwht256_quant_i8` (zero launches).
+    // Prewarm table only includes active QSA epilogues (`.bf16` / `.fwht256_rot`; dead `.fwht256_quant_i8` removed in turbonax#236).
     for ([_]bool{ false, true }) |is_hint| {
         const specs = QsaServingPolicy.gateEpiloguePrewarmSpecs(is_hint);
         try testing.expectEqual(@as(usize, 2), specs.len);
         for (specs) |sp| {
-            try testing.expect(sp.epi != .fwht256_quant_i8);
+            try testing.expect(sp.epi == .bf16 or sp.epi == .fwht256_rot);
         }
     }
 

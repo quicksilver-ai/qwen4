@@ -7369,6 +7369,8 @@ test "metal_executor: errdefer enc.end() closes encoder before cb.release() on e
     vt.deviceInitDefault = Trace.deviceInitDefault;
     vt.deviceRelease = Trace.noop1;
     vt.deviceArchName = Trace.archName;
+    if (@hasField(qs.backend.VTable, "captureStart")) vt.captureStart = null;
+    if (@hasField(qs.backend.VTable, "captureStop")) vt.captureStop = null;
     vt.streamCreate = Trace.streamCreate;
     vt.streamRelease = Trace.noop1;
     vt.residencyAdd = null;
@@ -7394,16 +7396,7 @@ test "metal_executor: errdefer enc.end() closes encoder before cb.release() on e
     vt.cmdSignalEvent = Trace.cmdEv;
     vt.cmdBeginCompute = Trace.cmdBeginCompute;
     vt.cmdBeginComputeConcurrent = Trace.cmdBeginCompute;
-    vt.encSetKernel = Trace.noop2;
-    vt.encSetBuffer = Trace.encSetBuffer;
-    vt.encSetBuffers = Trace.encSetBuffers;
-    vt.encReplayBatch = null;
-    vt.encSetBytes = Trace.encSetBytes;
-    vt.encSetSharedMem = Trace.encSetSharedMem;
-    vt.encBarrier = Trace.noop1;
-    vt.encLaunchBlocks = Trace.encLaunch;
-    vt.encLaunchThreads = Trace.encLaunch;
-    vt.encEnd = Trace.encEnd;
+    qs.backend.setTestEncoderHooksForTest(&vt, .{ .encEnd = Trace.encEnd });
     vt.cmdAddCompletedHandler = Trace.cmdAddCompletedHandler;
     vt.cmdCommitAsync = Trace.cmdCommitAsync;
     vt.cmdWait = Trace.cmdWait;
