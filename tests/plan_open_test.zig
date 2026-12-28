@@ -841,10 +841,14 @@ fn writeHintHeaderDir(
 }
 
 fn writeDFlash2HeaderDir(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, hidden_size: u32, num_layers: u32, omit_key: ?[]const u8) !void {
-    const pack = try hint_layout.drafter(a, .{ .hidden_size = hidden_size, .layers = num_layers });
+    return writeDrafterHeaderDir(a, dir, io, .{ .hidden_size = hidden_size, .layers = num_layers }, omit_key);
+}
+
+fn writeDrafterHeaderDir(a: std.mem.Allocator, dir: std.Io.Dir, io: std.Io, o: hint_layout.Drafter, omit_key: ?[]const u8) !void {
+    const pack = try hint_layout.drafter(a, o);
     var entries: std.ArrayList(HdrEntry) = .empty;
     for (pack.entries) |e| {
-        if (omit_key) |o| if (std.mem.eql(u8, o, e.name)) continue;
+        if (omit_key) |key| if (std.mem.eql(u8, key, e.name)) continue;
         try entries.append(a, e);
     }
     try testing.expectEqual(pack.entries.len - @intFromBool(omit_key != null), entries.items.len);
@@ -1539,7 +1543,154 @@ test "planOpen P21/P22: planOpen resolves norm_convention once and snapshots Loa
     try testing.expect(plan.memory.bytes(.weights) > 0);
 }
 
-test "planOpen P27: DFlash2 maxAppendScratchBytes and maxDraftScratchBytes scale with route and rows" {
+test "planOpen: the scratch arena holds a full DFlash2 window of prompt rows for every chunk" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var df2_tmp = testing.tmpDir(.{});
+    defer df2_tmp.cleanup();
+    // Five taps, like the drafter we ship. This small trunk has only four layers, so one is named three times.
+    try writeDrafterHeaderDir(a, df2_tmp.dir, io, .{ .layers = 2, .target_layers = &.{ 0, 1, 2, 2, 2 } }, null);
+    const df2_dir = try df2_tmp.dir.realPathFileAlloc(io, ".", a);
+
+    var failed: u32 = 0;
+    for ([_]SynthExpertKind{ .hint8, .hint4l }) |kind| {
+        var model_tmp = testing.tmpDir(.{});
+        defer model_tmp.cleanup();
+        const section = if (kind == .hint8) HINT8_EXPERTS_SECTION else HINT4L_EXPERTS_SECTION;
+        const cfg = try qwen4.config.parseConfigJson(a, try writeVerifyReadyHintHeaderDirCustom(a, model_tmp.dir, io, 256, section, kind));
+        const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+
+        for ([_]u32{ 4096, 32768 }) |context| for ([_]u32{ 64, 256, 512, 2048 }) |chunk| {
+            var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, context, chunk, 1, 0, null, null, true, df2_dir, null);
+            defer plan.deinit();
+
+            // The prompt rows wait until the first draft, up to the window. `encodeAppendContext` then takes these
+            // buffers, with one layer at a time as its smallest form. BF16 weights become Q4, which needs no more.
+            const dc = plan.df2_plan.?.config;
+            const rows: i32 = @intCast(dc.sliding_window);
+            const h: i32 = @intCast(dc.hidden_size);
+            var cur = qwen4.drafter_dflash2.ScratchCursor.initPlan();
+            _ = try cur.allocTensor(&.{2}, .int32); // the positions
+            _ = try cur.allocTensor(&.{ rows, @as(i32, @intCast(dc.num_target_layers)) * h }, .bfloat16); // the taps side by side
+            _ = try cur.allocTensor(&.{ rows, h }, .bfloat16); // fc
+            _ = try cur.allocTensor(&.{ rows, h }, .bfloat16); // hidden_norm
+            _ = try cur.allocTensor(&.{ rows, @intCast(2 * dc.num_key_value_heads * dc.head_dim) }, .bfloat16); // K and V
+
+            const arena_bytes = plan.memory.bytes(.scratch);
+            if (cur.high_water > arena_bytes) {
+                std.debug.print("{t} context {d} chunk {d}: the arena has {d} KiB, {d} waiting rows need {d} KiB\n", .{ kind, context, chunk, arena_bytes / 1024, dc.sliding_window, cur.high_water / 1024 });
+                failed += 1;
+            }
+        };
+    }
+    try testing.expectEqual(@as(u32, 0), failed);
+}
+
+test "planOpen: a small DFlash2 window leaves room for the commit behind the check" {
+    const df2 = qwen4.drafter_dflash2;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    // With 8 rows and the most taps, the commit takes more than the context. The draft still takes more than both.
+    var taps: [df2.MAX_TARGET_LAYERS]u32 = @splat(2);
+    taps[0] = 0;
+    taps[1] = 1;
+    var df2_tmp = testing.tmpDir(.{});
+    defer df2_tmp.cleanup();
+    try writeDrafterHeaderDir(a, df2_tmp.dir, io, .{ .layers = 2, .target_layers = &taps, .window = 8 }, null);
+    const df2_dir = try df2_tmp.dir.realPathFileAlloc(io, ".", a);
+    var model_tmp = testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+    const cfg = try qwen4.config.parseConfigJson(a, try writeVerifyReadyHint4lHeaderDir(a, model_tmp.dir, io));
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+    var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 1024, 8, 1, 0, null, null, true, df2_dir, null);
+    defer plan.deinit();
+
+    const dp = plan.df2_plan.?;
+    const context = df2.maxAppendScratchBytes(dp.config, dp.scratch_forms, dp.config.maxWaitingRows());
+    const commit = exec_mod.MetalExecutor.planDFlash2CommitBytes(plan.resolved_cfg, plan.active_route, @intCast(plan.state_spec.gdn_layers), @intCast(plan.state_spec.full_attn_layers), dp.config) + context;
+    try testing.expect(commit > context);
+    try testing.expect(plan.drafter_chained_scratch_bytes >= commit);
+    try testing.expect(plan.scratch_need_bytes >= plan.drafter_chained_scratch_bytes);
+}
+
+test "planOpen: no prompt step and no check needs more scratch than the arena has, at any row count" {
+    const fd = qwen4.routes.forward_dataflow;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var failed: u32 = 0;
+    for ([_]SynthExpertKind{ .hint8, .hint4l }) |kind| {
+        var model_tmp = testing.tmpDir(.{});
+        defer model_tmp.cleanup();
+        const section = if (kind == .hint8) HINT8_EXPERTS_SECTION else HINT4L_EXPERTS_SECTION;
+        const cfg = try qwen4.config.parseConfigJson(a, try writeVerifyReadyHintHeaderDirCustom(a, model_tmp.dir, io, 256, section, kind));
+        const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+
+        for ([_]u32{ 32768, 131072 }) |context| for ([_]u32{ 600, 2052, 2300 }) |chunk| {
+            var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, context, chunk, 1, 0, null, null, true, null, null);
+            defer plan.deinit();
+            var spec: fd.StepScratchSpec = .{
+                .cfg = plan.resolved_cfg,
+                .active_route = plan.active_route,
+                .regime = .prefill,
+                .tokens_in_step = 1,
+                .qsa_nb = plan.qsa_pool_blocks,
+                .gdn_hv = plan.gdn_hv,
+                .gdn_hk = plan.gdn_hk,
+                .gdn_dk = plan.gdn_dk,
+                .sh_inter = plan.sh_inter,
+                .ple_emb_dim = plan.ple_emb_dim,
+                .ple_k_size = plan.ple_k_size,
+                .has_ple = plan.has_ple_layer,
+                .ple_n_heads = plan.ple_n_heads,
+                .ple_ngram_size = @max(plan.resolved_cfg.ple.ngram_size, 2),
+                .emit_logits = true,
+                .fast_caps = plan.fast_caps,
+                .prefill_router = plan.load_opts.prefill_router,
+            };
+            var worst: struct { rows: u32 = 0, bytes: u64 = 0 } = .{};
+            for ([_]struct { @TypeOf(spec.regime), u32 }{ .{ .prefill, chunk }, .{ .tree_verify, exec_mod.MAX_STEP_TOKENS } }) |steps| {
+                spec.regime = steps[0];
+                for (1..steps[1] + 1) |rows| {
+                    spec.tokens_in_step = @intCast(rows);
+                    const bytes = fd.exactStepScratchBytes(spec);
+                    if (bytes > worst.bytes) worst = .{ .rows = @intCast(rows), .bytes = bytes };
+                }
+            }
+            const arena_bytes = plan.memory.bytes(.scratch);
+            if (worst.bytes > arena_bytes) {
+                std.debug.print("{t} context {d} chunk {d}: the arena has {d} KiB, a step of {d} rows needs {d} KiB\n", .{ kind, context, chunk, arena_bytes / 1024, worst.rows, worst.bytes / 1024 });
+                failed += 1;
+            }
+        };
+    }
+    try testing.expectEqual(@as(u32, 0), failed);
+}
+
+test "ScratchPeak: a pass that goes on where it stopped answers each chunk like a pass of its own" {
+    const fd = qwen4.routes.forward_dataflow;
+    var cfg: qwen4.config.Config = .{ .vocab_size = 248320, .hidden_size = 2048, .num_attention_heads = 16, .num_key_value_heads = 2, .head_dim = 256 };
+    cfg.qsa = .{ .n_heads = 4, .head_dim = 128, .budget = 2048, .compress_ratio = 4 };
+    const spec: fd.StepScratchSpec = .{ .cfg = cfg, .active_route = .hint8, .regime = .prefill, .tokens_in_step = 1, .qsa_nb = 8192, .gdn_hv = 32, .gdn_hk = 16, .gdn_dk = 128, .sh_inter = 512, .ple_emb_dim = 1024, .ple_k_size = 2, .has_ple = true, .ple_n_heads = 16, .ple_ngram_size = 2, .emit_logits = true, .fast_caps = .all_fast };
+    const extras: fd.ScratchExtras = .{ .alone = 1, .after_verify = 60 << 20, .after_prefill = 60 << 20 };
+    var one = fd.ScratchPeak.init(spec, 64, extras);
+    for ([_]u32{ 64, 512, 2052, 3000 }) |chunk| {
+        one.extendPrefill(chunk);
+        var fresh = fd.ScratchPeak.init(spec, 64, extras);
+        fresh.extendPrefill(chunk);
+        try testing.expectEqual(fresh.bytes, one.bytes);
+    }
+}
+
+test "planOpen P27: DFlash2 maxAppendScratchBytes and maxDraftScratchBytes scale with the weight formats and rows" {
     const df2 = qwen4.drafter_dflash2;
     const df2_cfg: df2.DFlash2Config = .{
         .hidden_size = 2048,
@@ -1551,13 +1702,16 @@ test "planOpen P27: DFlash2 maxAppendScratchBytes and maxDraftScratchBytes scale
         .sliding_window = 512,
         .num_target_layers = 5,
     };
-    const app_h8 = df2.maxAppendScratchBytes(df2_cfg, .hint8, 256);
-    const app_o4 = df2.maxAppendScratchBytes(df2_cfg, .oq4e, 256);
-    const drf_h8 = df2.maxDraftScratchBytes(df2_cfg, .hint8, df2.MAX_BLOCK_SIZE);
-    const drf_o4 = df2.maxDraftScratchBytes(df2_cfg, .oq4e, df2.MAX_BLOCK_SIZE);
-    try testing.expect(app_h8 > app_o4 and app_o4 > 0);
-    try testing.expect(drf_h8 > drf_o4 and drf_o4 > 0);
-    try testing.expectEqual(@as(u64, 0), df2.maxAppendScratchBytes(df2_cfg, .hint8, 0));
+    const plain: df2.ScratchForms = .{ .fc_hint8 = false, .kv_hint8 = false, .qkv_hint8 = false, .down_hint8 = false, .selector_hint8 = false };
+    const app_h8 = df2.maxAppendScratchBytes(df2_cfg, .all_hint8, 256);
+    const app_plain = df2.maxAppendScratchBytes(df2_cfg, plain, 256);
+    // The rotated taps in BF16 and INT8, and the same for the context rows.
+    try testing.expect(app_h8 >= app_plain + 256 * (5 * 2048 + 2048) * 3);
+    // A tiny vocabulary, so that the full LM head does not hide the transformer.
+    try testing.expect(df2.maxDraftScratchBytes(df2_cfg, .all_hint8, 256) > df2.maxDraftScratchBytes(df2_cfg, plain, 256));
+    try testing.expectEqual(@as(u64, 0), df2.maxAppendScratchBytes(df2_cfg, .all_hint8, 0));
+    // No more rows wait than the window has.
+    try testing.expectEqual(df2.maxAppendScratchBytes(df2_cfg, plain, 512), df2.maxAppendScratchBytes(df2_cfg, plain, 4096));
 }
 
 test "planOpen P30: checkServable exercises MTP matrices with zero split-K scratch for 1..hc rows" {
@@ -3569,14 +3723,12 @@ test "planOpen (#274 B1): DFlash2 1-sync planned scratch MiB per pack (HINT8, HI
     };
     const dcfg: df2.DFlash2Config = .{};
     const stage_bytes = exec_mod.MetalExecutor.planDf21SyncStageBytes(4, df2.MAX_BLOCK_SIZE, 16);
-    const wave1_gather_bytes = exec_mod.MetalExecutor.planDf21SyncWave1GatherBytes(
-        10,
-        @max(cfg.qsa.head_dim, 128),
-        dcfg.num_target_layers,
-        dcfg.hidden_size,
-    );
+    const commit_bytes = exec_mod.MetalExecutor.planDFlash2CommitBytes(cfg, .hint8, 30, 10, dcfg);
     try testing.expectEqual(@as(u64, 15_376), stage_bytes);
-    try testing.expectEqual(@as(u64, 184_320), wave1_gather_bytes);
+    // The gathered keys and taps alone, as #274 counts them.
+    try testing.expect(commit_bytes >= 184_320);
+    // As shipped: BF16 weights that become Q4. And a drafter with HINT8 weights.
+    const q4: df2.ScratchForms = .{ .fc_hint8 = false, .kv_hint8 = false, .qkv_hint8 = false, .down_hint8 = false, .selector_hint8 = false };
 
     const Case = struct {
         label: []const u8,
@@ -3602,57 +3754,11 @@ test "planOpen (#274 B1): DFlash2 1-sync planned scratch MiB per pack (HINT8, HI
     const contexts = [_]u32{ 4096, 16384, 131072, 1048576 };
 
     for (packs) |pk| {
-        const drf_b = df2.maxDraftScratchBytes(dcfg, pk.route, df2.MAX_BLOCK_SIZE);
-        for (contexts) |ctx| {
+        for ([_]df2.ScratchForms{ q4, .all_hint8 }) |forms| for (contexts) |ctx| {
+            const window = df2.maxAppendScratchBytes(dcfg, forms, dcfg.maxWaitingRows());
+            const round = @max(window, df2.maxDraftScratchBytes(dcfg, forms, cfg.vocab_size));
             const chunks = [_]u32{ 512, @min(ctx, 18432) };
             for (chunks) |chunk| {
-                const max_append_rows = @min(dcfg.sliding_window, @max(chunk, exec_mod.MAX_STEP_TOKENS));
-                const app_b = df2.maxAppendScratchBytes(dcfg, pk.route, max_append_rows);
-                const chained_b = app_b + drf_b;
-                const standalone_before = app_b;
-                const standalone_after = @max(app_b + wave1_gather_bytes, drf_b) + stage_bytes;
-
-                const sc_before = fd.computeExecutorScratchBytesFull(
-                    cfg,
-                    pk.route,
-                    ctx,
-                    chunk,
-                    64,
-                    32,
-                    16,
-                    128,
-                    512,
-                    1024,
-                    2,
-                    true,
-                    16,
-                    pk.fast_caps,
-                    standalone_before,
-                    chained_b,
-                    .bf16,
-                );
-                const sc_after = fd.computeExecutorScratchBytesFullWithVerifyStage(
-                    cfg,
-                    pk.route,
-                    ctx,
-                    chunk,
-                    64,
-                    32,
-                    16,
-                    128,
-                    512,
-                    1024,
-                    2,
-                    true,
-                    16,
-                    pk.fast_caps,
-                    standalone_after,
-                    chained_b,
-                    .bf16,
-                    stage_bytes,
-                );
-                try testing.expect(sc_after >= sc_before);
-                try testing.expect(sc_after >= standalone_after);
                 const qsa_nb: u32 = @max((@max(ctx, chunk) + 3) / 4, 16);
                 const ver8_spec: fd.StepScratchSpec = .{
                     .cfg = cfg,
@@ -3674,17 +3780,13 @@ test "planOpen (#274 B1): DFlash2 1-sync planned scratch MiB per pack (HINT8, HI
                     .prefill_router = .bf16,
                 };
                 const ver8_need = std.mem.alignForward(u64, stage_bytes + fd.exactStepScratchBytes(ver8_spec), 4096);
-                try testing.expect(sc_after >= ver8_need);
+                var peak = fd.ScratchPeak.init(ver8_spec, exec_mod.MAX_STEP_TOKENS, .{ .alone = stage_bytes + round, .before_verify = stage_bytes, .after_verify = round });
+                peak.extendPrefill(chunk);
+                try testing.expect(peak.bytes >= ver8_need);
+                try testing.expect(peak.bytes >= stage_bytes + fd.exactStepPersistentBytes(ver8_spec) + window);
 
-                std.debug.print(
-                    "[plan-274] pack={s} ctx={d} chunk={d} standalone_before={d} standalone_after={d} sc_before={d} sc_after={d} delta={d}\n",
-                    .{ pk.label, ctx, chunk, standalone_before, standalone_after, sc_before, sc_after, sc_after - sc_before },
-                );
+                std.debug.print("[scratch] pack={s} hint8_drafter={} ctx={d} chunk={d} window={d} arena={d}\n", .{ pk.label, forms.fc_hint8, ctx, chunk, window, peak.arenaBytes() });
             }
-        }
+        };
     }
 }
-
-
-
-

@@ -1199,7 +1199,7 @@ fn runSelectorTrees(kind: Experts) !void {
     weights.lm_head_q2 = try q2Head(&w_arena, &ctx, weights.lm_head);
     const caps = fd.FastWeightCaps.fromWeights(&weights, true);
     const trunk_bytes = fd.computeExecutorScratchBytesWithCaps(cfg, .hint8, CTX_WIN, 16, 16, 32, 16, 128, 512, PLE_EMB, 4, true, nh.n_heads, caps);
-    const draft_bytes = df2.maxDraftScratchBytes(df2_weights.config, .hint8, df2.MAX_BLOCK_SIZE) + 32 * 1024 * 1024;
+    const draft_bytes = df2.maxDraftScratchBytes(df2_weights.config, .of(&df2_weights), cfg.vocab_size) + 32 * 1024 * 1024;
     var scratch_arena = try ctx.createArena(@intCast(@max(trunk_bytes, draft_bytes)));
     defer scratch_arena.deinit();
 

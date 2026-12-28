@@ -1183,8 +1183,8 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             .conv_kernel_size = 2,
             .conv_group_size = 16,
         };
-        const df2_standalone_bytes = drafter_dflash2.maxAppendScratchBytes(df2_cap_cfg, v.active_route, 2048);
-        const df2_chained_bytes = df2_standalone_bytes + drafter_dflash2.maxDraftScratchBytes(df2_cap_cfg, v.active_route, drafter_dflash2.MAX_BLOCK_SIZE);
+        const df2_standalone_bytes = drafter_dflash2.maxAppendScratchBytes(df2_cap_cfg, .all_hint8, 2048);
+        const df2_chained_bytes = df2_standalone_bytes + drafter_dflash2.maxDraftScratchBytes(df2_cap_cfg, .all_hint8, cfg.vocab_size);
         const scratch_bytes = forward_dataflow.computeExecutorScratchBytesFull(
             cfg,
             v.active_route,
