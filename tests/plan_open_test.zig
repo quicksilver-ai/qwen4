@@ -1589,6 +1589,36 @@ test "planOpen: the scratch arena holds a full DFlash2 window of prompt rows for
     try testing.expectEqual(@as(u32, 0), failed);
 }
 
+test "planOpen: a small DFlash2 window leaves room for the commit behind the check" {
+    const df2 = qwen4.drafter_dflash2;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    // With 8 rows and the most taps, the commit takes more than the context. The draft still takes more than both.
+    var taps: [df2.MAX_TARGET_LAYERS]u32 = @splat(2);
+    taps[0] = 0;
+    taps[1] = 1;
+    var df2_tmp = testing.tmpDir(.{});
+    defer df2_tmp.cleanup();
+    try writeDrafterHeaderDir(a, df2_tmp.dir, io, .{ .layers = 2, .target_layers = &taps, .window = 8 }, null);
+    const df2_dir = try df2_tmp.dir.realPathFileAlloc(io, ".", a);
+    var model_tmp = testing.tmpDir(.{});
+    defer model_tmp.cleanup();
+    const cfg = try qwen4.config.parseConfigJson(a, try writeVerifyReadyHint4lHeaderDir(a, model_tmp.dir, io));
+    const model_dir = try model_tmp.dir.realPathFileAlloc(io, ".", a);
+    var plan = try exec_mod.MetalExecutor.planOpen(testing.allocator, model_dir, cfg, .hint8, 1024, 8, 1, 0, null, null, true, df2_dir, null);
+    defer plan.deinit();
+
+    const dp = plan.df2_plan.?;
+    const context = df2.maxAppendScratchBytes(dp.config, dp.scratch_forms, dp.config.maxWaitingRows());
+    const commit = exec_mod.MetalExecutor.planDFlash2CommitBytes(plan.resolved_cfg, plan.active_route, @intCast(plan.state_spec.gdn_layers), @intCast(plan.state_spec.full_attn_layers), dp.config) + context;
+    try testing.expect(commit > context);
+    try testing.expect(plan.drafter_chained_scratch_bytes >= commit);
+    try testing.expect(plan.scratch_need_bytes >= plan.drafter_chained_scratch_bytes);
+}
+
 test "planOpen: no prompt step and no check needs more scratch than the arena has, at any row count" {
     const fd = qwen4.routes.forward_dataflow;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

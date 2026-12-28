@@ -2629,16 +2629,17 @@ pub const MetalExecutor = struct {
         var scratch_extras: forward_dataflow.ScratchExtras = .{};
         if (df2_plan_opt) |dp| {
             const stage = planDf21SyncStageBytes(if (has_ple_layer) ple_k_size else 0, drafter_dflash2.MAX_BLOCK_SIZE, 16);
-            // The context rows go first and give their buffers back to the draft.
-            drafter_chained_scratch = @max(
-                drafter_dflash2.maxAppendScratchBytes(dp.config, dp.scratch_forms, dp.config.maxWaitingRows()),
-                drafter_dflash2.maxDraftScratchBytes(dp.config, dp.scratch_forms, resolved_cfg.vocab_size),
-            );
             // A commit keeps what it gathers until the accepted rows are in the context.
             const commit = planDFlash2CommitBytes(resolved_cfg, active_route, counts.gdn_layers, counts.full_attn_layers, dp.config) +
                 drafter_dflash2.maxAppendScratchBytes(dp.config, dp.scratch_forms, spec_decode.MAX_VERIFY_TOKENS);
+            // The context rows go first and give their buffers back to the draft.
+            drafter_chained_scratch = @max(
+                commit,
+                drafter_dflash2.maxAppendScratchBytes(dp.config, dp.scratch_forms, dp.config.maxWaitingRows()),
+                drafter_dflash2.maxDraftScratchBytes(dp.config, dp.scratch_forms, resolved_cfg.vocab_size),
+            );
             scratch_extras = .{
-                .alone = stage + @max(drafter_chained_scratch, commit),
+                .alone = stage + drafter_chained_scratch,
                 .before_verify = stage,
                 .after_verify = drafter_chained_scratch,
             };
