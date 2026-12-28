@@ -1176,7 +1176,7 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-mtp-lazy-compile", "Compile-check oQ4e sparse lazy MTP pre-draft GPU parity tests").dependOn(&b.addInstallArtifact(mtp_lazy_parity_test, .{}).step);
 
     // Issue #207 item 2 Part 2: Single-sync greedy DFlash2 GPU parity, abort zero-write, ToolGate, and NaN contracts.
-    const df2_1sync_parity_test = b.addTest(.{
+    const df2_1sync_parity_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-df2-1sync-parity-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gpu_df2_1sync_parity_test.zig"),
@@ -1303,7 +1303,7 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-rdna-row-invariance", "Run AMD RDNA M=1 vs M=2..8 row-invariance GPU test (#204)").dependOn(&run_rdna_row_invariance.step);
 
     // Served draft rounds against plain decode on a real pack; needs QWEN4_REAL_PACK, so it is not in gpu-test.
-    const real_pack_rounds_test = b.addTest(.{
+    const real_pack_rounds_test = addStrictTest(b, runner, .{
         .name = "qwen4-gpu-real-pack-rounds-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/gpu_real_pack_rounds_test.zig"),
