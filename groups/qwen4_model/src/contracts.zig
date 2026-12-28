@@ -476,7 +476,7 @@ pub const GDN_CONV_QK_NORM_CONTRACT: op_contract.OpContract(GdnConvQkNormArg, Me
     .dims = validateGdnConvQkNormDims,
 };
 
-pub const GdnDecayBetaRoute = enum(u8) { default, linear };
+pub const GdnDecayBetaRoute = enum(u8) { default, linear, f32_gate };
 pub const GdnDecayBetaArg = enum(u8) { a_in, b_in, a_log, dt_bias, g_out, beta_out };
 pub const GdnDecayBetaScalars = struct { m_rows: u32, hv: u32, a_stride: u32, b_stride: u32, b_off: u32 };
 pub const GdnDecayBetaDims = struct { total: u32 };
@@ -526,6 +526,7 @@ pub const GDN_DECAY_BETA_CONTRACT: op_contract.OpContract(GdnDecayBetaArg, GdnDe
     .kernels = .init(.{
         .default = &.{fusion_gen.qwen4_gdn_decay_beta_bf16_metal_fn},
         .linear = &.{fusion_gen.qwen4_gdn_decay_beta_linear_bf16_metal_fn},
+        .f32_gate = &.{fusion_gen.qwen4_gdn_decay_beta_f32_gate_bf16_metal_fn},
     }),
     .index = indexU32(GdnDecayBetaRoute),
     .dims = validateGdnDecayBetaDims,
@@ -2016,6 +2017,15 @@ test "qwen4_model contracts: valid facts mint exact kernel tickets and refuse wr
         });
         try op_contract.checkBind(v.ticket(), op_contract.pipelineKernelId(fusion_gen.qwen4_gdn_decay_beta_linear_bf16_metal_fn));
         try std.testing.expectError(error.UnvalidatedDispatch, op_contract.checkBind(v.ticket(), op_contract.pipelineKernelId(fusion_gen.qwen4_gdn_decay_beta_bf16_metal_fn)));
+        const vf32 = try op_contract.validate(&GDN_DECAY_BETA_CONTRACT, .f32_gate, &facts, .{
+            .m_rows = 4,
+            .hv = 32,
+            .a_stride = 64,
+            .b_stride = 64,
+            .b_off = 32,
+        });
+        try op_contract.checkBind(vf32.ticket(), op_contract.pipelineKernelId(fusion_gen.qwen4_gdn_decay_beta_f32_gate_bf16_metal_fn));
+        try std.testing.expectError(error.UnvalidatedDispatch, op_contract.checkBind(vf32.ticket(), op_contract.pipelineKernelId(fusion_gen.qwen4_gdn_decay_beta_bf16_metal_fn)));
         // #109 item 3: b_stride == 0 with b_off > 0 MUST fail closed; b_stride == 0 with b_off == 0 accepted
         try std.testing.expectError(error.InvalidShape, op_contract.validate(&GDN_DECAY_BETA_CONTRACT, .linear, &facts, .{
             .m_rows = 4,
@@ -2091,7 +2101,7 @@ test "qwen4_model contracts: every graph in graphs.GRAPHS is declared by a contr
         break :blk final_ids[0..n].*;
     };
 
-    try std.testing.expectEqual(@as(usize, 49), graphs.GRAPHS.len);
+    try std.testing.expectEqual(@as(usize, 50), graphs.GRAPHS.len);
     for (graphs.GRAPHS) |g| {
         const graph_id = g.graph.single.map.id;
         const fn_name = try std.fmt.allocPrintSentinel(std.testing.allocator, "qs_fus__{s}", .{graph_id}, 0);
