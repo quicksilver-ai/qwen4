@@ -9695,6 +9695,11 @@ const GateForm = enum { quantized, same_in_bf16, other_in_bf16 };
 /// weights: every name, format and matrix shape comes from the committed layout, with a smaller
 /// vocabulary, expert count and PLE table.
 fn buildOq4ePack(dir: []const u8, gate_form: GateForm) ![]const u8 {
+    return buildOq4ePackWithTable(dir, null, gate_form);
+}
+
+/// With `table_dir`, the PLE table and its scale go to a folder of their own.
+fn buildOq4ePackWithTable(dir: []const u8, table_dir: ?[]const u8, gate_form: GateForm) ![]const u8 {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -9766,8 +9771,88 @@ fn buildOq4ePack(dir: []const u8, gate_form: GateForm) ![]const u8 {
     const f = try cwd.createFile(io, try std.fs.path.join(a, &.{ dir, "config.json" }), .{ .truncate = true });
     try f.writeStreamingAll(io, pack.config_json);
     f.close(io);
+    if (table_dir) |td| {
+        var table: std.ArrayList(SynthTensor) = .empty;
+        var rest: std.ArrayList(SynthTensor) = .empty;
+        for (out.items) |t| try (if (std.mem.indexOf(u8, t.name, ".ngram_embedding.") != null) &table else &rest).append(a, t);
+        try cwd.createDirPath(io, td);
+        try writeSyntheticSafetensors(a, io, try std.fs.path.join(a, &.{ td, "model.safetensors" }), table.items);
+        out = rest;
+    }
     try writeSyntheticSafetensors(a, io, try std.fs.path.join(a, &.{ dir, "model.safetensors" }), out.items);
     return std.testing.allocator.dupe(u8, pack.config_json);
+}
+
+test "qwen4 #256: a PLE table with a scale of 0.5 gives the same logits in the checkpoint and in its own folder" {
+    var probe_ctx = try qs.Context.init(std.testing.allocator);
+    const has_nax = (probe_ctx.dev.vt.kind == .metal and probe_ctx.dev.info.supportsNax());
+    probe_ctx.deinit();
+    if (!has_nax) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const env = struct {
+        extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
+        extern "c" fn unsetenv([*:0]const u8) c_int;
+    };
+    _ = env.setenv("MLX_SERVE_QWEN4_MTP_DEPTH", "0", 1);
+    defer _ = env.unsetenv("MLX_SERVE_QWEN4_MTP_DEPTH");
+    defer _ = env.unsetenv("MLX_SERVE_QWEN4_NGRAM_TABLE");
+    const VOCAB = 1024;
+    const PROMPT = 65;
+    const vt = qwen4.vtable.loadVtableV3();
+    // The last row of the prompt, then one decode step. Run 0: the table in the checkpoint.
+    var logits: [3][2][VOCAB]f32 = undefined;
+    for (&logits, [_][]const u8{ "resident", "resident", "cached" }, 0..) |*view, mode, run| {
+        const dir = ".zig-cache/test-qwen4-table-scale";
+        const table_dir = ".zig-cache/test-qwen4-table-scale-ngram";
+        defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+        defer std.Io.Dir.cwd().deleteTree(io, table_dir) catch {};
+        const cfg_json = try buildOq4ePackWithTable(dir, if (run == 0) null else table_dir, .quantized);
+        defer alloc.free(cfg_json);
+        if (run > 0) _ = env.setenv("MLX_SERVE_QWEN4_NGRAM_TABLE", table_dir, 1);
+
+        var options_buf: [96]u8 = undefined;
+        var dummy_ctx: u8 = 0;
+        const host: qwen4.vtable.Host = .{ .ctx = @ptrCast(&dummy_ctx), .log = noopLog, .wake = noopWake };
+        const open_req: qwen4.vtable.Open = .{
+            .model_dir = qwen4.vtable.Str.of(dir),
+            .model_type = qwen4.vtable.Str.of("qwen4_moe"),
+            .config_json = qwen4.vtable.Str.of(cfg_json),
+            .context = 8192,
+            .max_concurrent = 1,
+            .memory_budget = 16 * 1024 * 1024 * 1024,
+            .settings_json = .{},
+            .options_json = qwen4.vtable.Str.of(try std.fmt.bufPrint(&options_buf, "{{\"route\":\"oq4e\",\"prefill_chunk\":2048,\"ple_mode\":\"{s}\"}}", .{mode})),
+            .host = &host,
+        };
+        var info: qwen4.vtable.QsModelInfo = .{};
+        var ov: qwen4.vtable.Verdict = .{};
+        const handle = vt.open.?(&open_req, &info, &ov) orelse {
+            std.debug.print("[table-scale] run {d}: open failed: {s}\n", .{ run, ov.whySlice() });
+            return error.TestUnexpectedResult;
+        };
+        defer vt.close.?(handle);
+        var prompt: [PROMPT]u32 = undefined;
+        for (&prompt, 0..) |*p, i| p.* = @intCast(splitmix64(i) % VOCAB);
+        const toks = qwen4.vtable.Span(u32).of(&prompt);
+        var slot: u64 = 99;
+        var cached: u32 = 99;
+        const hint: qwen4.vtable.CacheHint = .{};
+        try std.testing.expect(vt.alloc_slot.?(handle, 1, toks, &hint, &slot, &cached).isOk());
+        defer vt.free_slot.?(handle, slot, 0, 0);
+        var n: usize = 0;
+        try std.testing.expect(vt.prefill.?(handle, slot, toks, 0, true, &view[0], VOCAB, &n).isOk());
+        const slots = [_]u64{slot};
+        const next = [_]u32{77};
+        try std.testing.expect(vt.decode_step.?(handle, qwen4.vtable.Span(u64).of(&slots), qwen4.vtable.Span(u32).of(&next), &view[1], VOCAB, &n).isOk());
+    }
+    for (logits[1..], 1..) |*view, run| for (0..2) |step| {
+        var wrong: usize = 0;
+        for (view[step], logits[0][step]) |got, want| wrong += @intFromBool(@as(u32, @bitCast(got)) != @as(u32, @bitCast(want)));
+        std.debug.print("[table-scale] run {d} step {d}: {d} of {d} logits differ\n", .{ run, step, wrong, VOCAB });
+        try std.testing.expectEqual(@as(usize, 0), wrong);
+    };
 }
 
 test "qwen4 oq4e routing: experts, order and scores of stock MLX 0.33.0 (synthetic routers at every step size, rows with ties)" {
