@@ -4,9 +4,14 @@
 //! Every served `encode*Fc` call site in `src/` routes through this file (enforced by a
 //! static host audit test in `tests/model_kernel_audit_test.zig`).
 //!
-//! Behaviour:
-//! - `require_fc == false`: dispatches the runtime-params `encode*` entry point directly.
-//! - `require_fc == true`: calls the family's `encode*Fc` (single-lookup fast path).
+//! Single-owner prewarm state:
+//! - Callers never pass a per-call `require_fc: bool` or carry `require_fc: bool = false`
+//!   defaults on scratch structs. Instead, every FC-capable dispatcher accepts an `FcCache`
+//!   (or `FcContext` for step runners) that carries the `*qs.PipelineCache` together with
+//!   its prewarmed state (`is_prewarmed`), owned in one place by `MetalExecutor`.
+//! - `cache.is_prewarmed == false`: dispatches the runtime-params `encode*` entry point directly.
+//! - `cache.is_prewarmed == true`: calls the family's `encode*Fc` (single-lookup fast path)
+//!   and tracks any unexpected `PipelineCache.count()` growth on unified static-FC kernels.
 //!   If the load-time prewarm missed a shape (`error.PipelineNotPrepared`), this wrapper
 //!   NEVER fails the user request: it increments `lateFcSpecializations()`, logs one
 //!   warning naming the exact kernel & key, specializes once from the already-registered
@@ -29,6 +34,51 @@ const turbonax_qsa = @import("turbonax_qsa");
 const turbonax_quant = @import("turbonax_quant");
 const qwen4_model = @import("qwen4_model");
 
+/// Single-owner handle binding a `*qs.PipelineCache` to its prewarmed state.
+///
+/// Constructed by `MetalExecutor.fcCache()` for live serving (or `FcCache.runtimeOnly` in
+/// offline AOT capture / tests). Dispatch helpers in `src/routes/` and `src/shared/` forward
+/// this handle directly without constructing it or carrying per-call booleans.
+pub const FcCache = struct {
+    raw: *qs.PipelineCache,
+    is_prewarmed: bool,
+
+    pub inline fn fromOwner(raw: *qs.PipelineCache, is_prewarmed: bool) FcCache {
+        return .{ .raw = raw, .is_prewarmed = is_prewarmed };
+    }
+
+    pub inline fn runtimeOnly(raw: *qs.PipelineCache) FcCache {
+        return .{ .raw = raw, .is_prewarmed = false };
+    }
+
+    pub inline fn prewarmed(raw: *qs.PipelineCache) FcCache {
+        return .{ .raw = raw, .is_prewarmed = true };
+    }
+
+    pub inline fn count(self: FcCache) usize {
+        return self.raw.count();
+    }
+};
+
+/// Single-owner handle binding a `*qs.Context` to its pipeline cache's prewarmed state,
+/// used by step runners (`executeForwardStep*`, `executePrefillAllLogits`, `runMtpDraftStep`).
+pub const FcContext = struct {
+    ctx: *qs.Context,
+    is_prewarmed: bool,
+
+    pub inline fn fromOwner(ctx: *qs.Context, is_prewarmed: bool) FcContext {
+        return .{ .ctx = ctx, .is_prewarmed = is_prewarmed };
+    }
+
+    pub inline fn runtimeOnly(ctx: *qs.Context) FcContext {
+        return .{ .ctx = ctx, .is_prewarmed = false };
+    }
+
+    pub inline fn cache(self: FcContext) FcCache {
+        return .{ .raw = &self.ctx.pipelines, .is_prewarmed = self.is_prewarmed };
+    }
+};
+
 var g_late_fc_specializations = std.atomic.Value(u64).init(0);
 
 /// Monotonic count of late FC specializations performed on the request path because the
@@ -43,21 +93,20 @@ fn noteLateFc() void {
 
 pub fn encodeGemv(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     enc: *qs.Encoder,
     spec: turbonax_nax_int8.dispatch.GemvSpec,
-    require_fc: bool,
 ) !turbonax_nax_int8.dispatch.DispatchResult {
-    if (!require_fc) return turbonax_nax_int8.encodeGemv(dev, cache, enc, spec);
-    return turbonax_nax_int8.encodeGemvFc(dev, cache, enc, spec) catch |err| switch (err) {
+    if (!cache.is_prewarmed) return turbonax_nax_int8.encodeGemv(dev, cache.raw, enc, spec);
+    return turbonax_nax_int8.encodeGemvFc(dev, cache.raw, enc, spec) catch |err| switch (err) {
         error.PipelineNotPrepared => {
             const n: u32 = @intCast(spec.w_q.shape[0]);
             const k: u32 = @intCast(spec.w_q.shape[1]);
             const bm: u32 = @intCast(@divExact(spec.x_in.elemCount(), k));
             noteLateFc();
             std.log.warn("qwen4[fc]: late specialization gemv bm={d} n={d} k={d} y_dtype={s}", .{ bm, n, k, @tagName(spec.y_out.dtype) });
-            _ = try turbonax_nax_int8.prewarmGemvFc(dev, cache, bm, n, k, spec.y_out.dtype);
-            return turbonax_nax_int8.encodeGemvFc(dev, cache, enc, spec);
+            _ = try turbonax_nax_int8.prewarmGemvFc(dev, cache.raw, bm, n, k, spec.y_out.dtype);
+            return turbonax_nax_int8.encodeGemvFc(dev, cache.raw, enc, spec);
         },
         else => return err,
     };
@@ -65,21 +114,20 @@ pub fn encodeGemv(
 
 pub fn encodeQ8G64(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     enc: *qs.Encoder,
     spec: turbonax_nax_bf16.row_exact_qmv.SingleSpec,
-    require_fc: bool,
 ) !turbonax_nax_bf16.row_exact_qmv.DispatchResult {
-    if (!require_fc) return turbonax_nax_bf16.row_exact_qmv.encodeQ8G64(dev, cache, enc, spec);
-    return turbonax_nax_bf16.row_exact_qmv.encodeQ8G64Fc(dev, cache, enc, spec) catch |err| switch (err) {
+    if (!cache.is_prewarmed) return turbonax_nax_bf16.row_exact_qmv.encodeQ8G64(dev, cache.raw, enc, spec);
+    return turbonax_nax_bf16.row_exact_qmv.encodeQ8G64Fc(dev, cache.raw, enc, spec) catch |err| switch (err) {
         error.PipelineNotPrepared => {
             const n: u32 = @intCast(spec.w_q.shape[0]);
             const k: u32 = @intCast(@as(u64, @intCast(spec.w_q.shape[1])) * 4);
             const m_rows: u32 = @intCast(@divExact(spec.x_in.elemCount(), k));
             noteLateFc();
             std.log.warn("qwen4[fc]: late specialization q8_g64 m={d} n={d} k={d}", .{ m_rows, n, k });
-            _ = try turbonax_nax_bf16.prewarmQ8G64Fc(dev, cache, m_rows, n, k);
-            return turbonax_nax_bf16.row_exact_qmv.encodeQ8G64Fc(dev, cache, enc, spec);
+            _ = try turbonax_nax_bf16.prewarmQ8G64Fc(dev, cache.raw, m_rows, n, k);
+            return turbonax_nax_bf16.row_exact_qmv.encodeQ8G64Fc(dev, cache.raw, enc, spec);
         },
         else => return err,
     };
@@ -87,17 +135,16 @@ pub fn encodeQ8G64(
 
 pub fn encodeGroup4Q8G64(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     enc: *qs.Encoder,
     spec: turbonax_nax_bf16.row_exact_qmv.Group4Spec,
-    require_fc: bool,
 ) !turbonax_nax_bf16.row_exact_qmv.DispatchResult {
     // Group4 FC is M=1 only (`qwen4#73`: M>=2 stays runtime).
     const k_g4: u64 = @as(u64, @intCast(spec.m0.w_q.shape[1])) * 4;
-    if (!require_fc or spec.x_in.elemCount() != k_g4) {
-        return turbonax_nax_bf16.row_exact_qmv.encodeGroup4Q8G64(dev, cache, enc, spec);
+    if (!cache.is_prewarmed or spec.x_in.elemCount() != k_g4) {
+        return turbonax_nax_bf16.row_exact_qmv.encodeGroup4Q8G64(dev, cache.raw, enc, spec);
     }
-    return turbonax_nax_bf16.row_exact_qmv.encodeGroup4Q8G64Fc(dev, cache, enc, spec) catch |err| switch (err) {
+    return turbonax_nax_bf16.row_exact_qmv.encodeGroup4Q8G64Fc(dev, cache.raw, enc, spec) catch |err| switch (err) {
         error.PipelineNotPrepared => {
             const k: u32 = @intCast(@as(u64, @intCast(spec.m0.w_q.shape[1])) * 4);
             const n0: u32 = @intCast(spec.m0.w_q.shape[0]);
@@ -106,8 +153,8 @@ pub fn encodeGroup4Q8G64(
             const n3: u32 = @intCast(spec.m3.w_q.shape[0]);
             noteLateFc();
             std.log.warn("qwen4[fc]: late specialization group4_q8_g64_m1 k={d} n=({d},{d},{d},{d})", .{ k, n0, n1, n2, n3 });
-            _ = try turbonax_nax_bf16.prewarmGroup4Q8G64M1Fc(dev, cache, k, n0, n1, n2, n3);
-            return turbonax_nax_bf16.row_exact_qmv.encodeGroup4Q8G64Fc(dev, cache, enc, spec);
+            _ = try turbonax_nax_bf16.prewarmGroup4Q8G64M1Fc(dev, cache.raw, k, n0, n1, n2, n3);
+            return turbonax_nax_bf16.row_exact_qmv.encodeGroup4Q8G64Fc(dev, cache.raw, enc, spec);
         },
         else => return err,
     };
@@ -115,13 +162,12 @@ pub fn encodeGroup4Q8G64(
 
 pub fn encodeQ4RowInv(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     enc: *qs.Encoder,
     spec: turbonax_nax_bf16.q4_row_inv.Q4RowInvSpec,
-    require_fc: bool,
 ) !turbonax_nax_bf16.q4_row_inv.DispatchResult {
-    if (!require_fc) return turbonax_nax_bf16.q4_row_inv.encode(dev, cache, enc, spec);
-    return turbonax_nax_bf16.q4_row_inv.encodeFc(dev, cache, enc, spec) catch |err| switch (err) {
+    if (!cache.is_prewarmed) return turbonax_nax_bf16.q4_row_inv.encode(dev, cache.raw, enc, spec);
+    return turbonax_nax_bf16.q4_row_inv.encodeFc(dev, cache.raw, enc, spec) catch |err| switch (err) {
         error.PipelineNotPrepared => {
             const n: u32 = @intCast(spec.w_q.shape[0]);
             const k: u32 = @intCast(@as(u64, @intCast(spec.w_q.shape[1])) * 8);
@@ -133,8 +179,8 @@ pub fn encodeQ4RowInv(
                 .bfloat16 => .bf16,
                 else => return error.InvalidDType,
             };
-            _ = try turbonax_nax_bf16.q4_row_inv.prewarmQ4RowInvFc(dev, cache, out_dt, n, k);
-            return turbonax_nax_bf16.q4_row_inv.encodeFc(dev, cache, enc, spec);
+            _ = try turbonax_nax_bf16.q4_row_inv.prewarmQ4RowInvFc(dev, cache.raw, out_dt, n, k);
+            return turbonax_nax_bf16.q4_row_inv.encodeFc(dev, cache.raw, enc, spec);
         },
         else => return err,
     };
@@ -142,19 +188,18 @@ pub fn encodeQ4RowInv(
 
 pub fn encodeHint8Rot(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     enc: *qs.Encoder,
     spec: turbonax_quant.hint8_rot.Hint8RotSpec,
-    require_fc: bool,
 ) !turbonax_quant.common.DispatchResult {
-    if (!require_fc) return turbonax_quant.encodeHint8Rot(dev, cache, enc, spec);
-    return turbonax_quant.encodeHint8RotFc(dev, cache, enc, spec) catch |err| switch (err) {
+    if (!cache.is_prewarmed) return turbonax_quant.encodeHint8Rot(dev, cache.raw, enc, spec);
+    return turbonax_quant.encodeHint8RotFc(dev, cache.raw, enc, spec) catch |err| switch (err) {
         error.PipelineNotPrepared => {
             const k: u32 = @intCast(spec.x.shape[spec.x.ndim - 1]);
             noteLateFc();
             std.log.warn("qwen4[fc]: late specialization hint8_rot_generic k={d} out={s}", .{ k, @tagName(spec.x_rot.dtype) });
-            _ = try turbonax_quant.prewarmHint8RotGenericFc(dev, cache, k, spec.x_rot.dtype);
-            return turbonax_quant.encodeHint8RotFc(dev, cache, enc, spec);
+            _ = try turbonax_quant.prewarmHint8RotGenericFc(dev, cache.raw, k, spec.x_rot.dtype);
+            return turbonax_quant.encodeHint8RotFc(dev, cache.raw, enc, spec);
         },
         else => return err,
     };
@@ -162,19 +207,18 @@ pub fn encodeHint8Rot(
 
 pub fn encodeQuantB256(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     enc: *qs.Encoder,
     spec: turbonax_quant.quant_b256.QuantB256Spec,
-    require_fc: bool,
 ) !turbonax_quant.common.DispatchResult {
-    if (!require_fc) return turbonax_quant.encodeQuantB256(dev, cache, enc, spec);
-    return turbonax_quant.encodeQuantB256Fc(dev, cache, enc, spec) catch |err| switch (err) {
+    if (!cache.is_prewarmed) return turbonax_quant.encodeQuantB256(dev, cache.raw, enc, spec);
+    return turbonax_quant.encodeQuantB256Fc(dev, cache.raw, enc, spec) catch |err| switch (err) {
         error.PipelineNotPrepared => {
             const k: u32 = @intCast(spec.x.shape[spec.x.ndim - 1]);
             noteLateFc();
             std.log.warn("qwen4[fc]: late specialization quant_b256_generic k={d}", .{k});
-            _ = try turbonax_quant.prewarmQuantB256GenericFc(dev, cache, k);
-            return turbonax_quant.encodeQuantB256Fc(dev, cache, enc, spec);
+            _ = try turbonax_quant.prewarmQuantB256GenericFc(dev, cache.raw, k);
+            return turbonax_quant.encodeQuantB256Fc(dev, cache.raw, enc, spec);
         },
         else => return err,
     };
@@ -182,20 +226,19 @@ pub fn encodeQuantB256(
 
 pub fn encodeHcSiluQuantRfPart(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     enc: *qs.Encoder,
     spec: turbonax_hc.silu_quant_rf_part.HcSiluQuantRfPartSpec,
-    require_fc: bool,
 ) !turbonax_hc.common.DispatchResult {
-    if (!require_fc) return turbonax_hc.encodeHcSiluQuantRfPart(dev, cache, enc, spec);
-    return turbonax_hc.encodeHcSiluQuantRfPartFc(dev, cache, enc, spec) catch |err| switch (err) {
+    if (!cache.is_prewarmed) return turbonax_hc.encodeHcSiluQuantRfPart(dev, cache.raw, enc, spec);
+    return turbonax_hc.encodeHcSiluQuantRfPartFc(dev, cache.raw, enc, spec) catch |err| switch (err) {
         error.PipelineNotPrepared => {
             const with_inj: bool = (spec.inj != null);
             const sk_cnt: u32 = @intCast(spec.down_part.shape[0]);
             noteLateFc();
             std.log.warn("qwen4[fc]: late specialization hc_silu_quant_rf_part with_inj={} sk_cnt={d}", .{ with_inj, sk_cnt });
-            _ = try turbonax_hc.prewarmHcSiluQuantRfPartFc(dev, cache, with_inj, sk_cnt);
-            return turbonax_hc.encodeHcSiluQuantRfPartFc(dev, cache, enc, spec);
+            _ = try turbonax_hc.prewarmHcSiluQuantRfPartFc(dev, cache.raw, with_inj, sk_cnt);
+            return turbonax_hc.encodeHcSiluQuantRfPartFc(dev, cache.raw, enc, spec);
         },
         else => return err,
     };
@@ -203,21 +246,20 @@ pub fn encodeHcSiluQuantRfPart(
 
 pub fn encodeQsaPrepIdxQ(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     enc: *qs.Encoder,
     spec: turbonax_qsa.prep.PrepIdxQSpec,
-    require_fc: bool,
 ) !turbonax_qsa.prep.DispatchResult {
-    if (!require_fc) return turbonax_qsa.encodePrepIdxQ(dev, cache, enc, spec);
-    return turbonax_qsa.encodePrepIdxQFc(dev, cache, enc, spec) catch |err| switch (err) {
+    if (!cache.is_prewarmed) return turbonax_qsa.encodePrepIdxQ(dev, cache.raw, enc, spec);
+    return turbonax_qsa.encodePrepIdxQFc(dev, cache.raw, enc, spec) catch |err| switch (err) {
         error.PipelineNotPrepared => {
             const qk_s1: u32 = @intCast(spec.qk.strides[1]);
             const qk_s2: u32 = @intCast(spec.qk.strides[2]);
             const pos_s0: u32 = @intCast(spec.pos.strides[0]);
             noteLateFc();
             std.log.warn("qwen4[fc]: late specialization qsa_prep_idx_q rope_dims={d} use_offset={} qk_s1={d} qk_s2={d} pos_s0={d}", .{ spec.rope_dims, spec.use_offset, qk_s1, qk_s2, pos_s0 });
-            _ = try turbonax_qsa.prewarmPrepIdxQFc(dev, cache, spec.rope_dims, spec.use_offset, qk_s1, qk_s2, pos_s0);
-            return turbonax_qsa.encodePrepIdxQFc(dev, cache, enc, spec);
+            _ = try turbonax_qsa.prewarmPrepIdxQFc(dev, cache.raw, spec.rope_dims, spec.use_offset, qk_s1, qk_s2, pos_s0);
+            return turbonax_qsa.encodePrepIdxQFc(dev, cache.raw, enc, spec);
         },
         else => return err,
     };
@@ -225,18 +267,17 @@ pub fn encodeQsaPrepIdxQ(
 
 pub fn encodeQsaSelectPacked(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     enc: *qs.Encoder,
     spec: turbonax_qsa.SelectPackedSpec,
-    require_fc: bool,
 ) !turbonax_qsa.prep.DispatchResult {
-    if (!require_fc) return turbonax_qsa.encodeSelectPacked(dev, cache, enc, spec);
-    return turbonax_qsa.encodeSelectPackedFc(dev, cache, enc, spec) catch |err| switch (err) {
+    if (!cache.is_prewarmed) return turbonax_qsa.encodeSelectPacked(dev, cache.raw, enc, spec);
+    return turbonax_qsa.encodeSelectPackedFc(dev, cache.raw, enc, spec) catch |err| switch (err) {
         error.PipelineNotPrepared => {
             noteLateFc();
             std.log.warn("qwen4[fc]: late specialization qsa_select_packed policy={s} ratio={d}", .{ @tagName(spec.policy), spec.ratio });
-            _ = try turbonax_qsa.prewarmSelectPackedFc(dev, cache, spec.policy, spec.ratio);
-            return turbonax_qsa.encodeSelectPackedFc(dev, cache, enc, spec);
+            _ = try turbonax_qsa.prewarmSelectPackedFc(dev, cache.raw, spec.policy, spec.ratio);
+            return turbonax_qsa.encodeSelectPackedFc(dev, cache.raw, enc, spec);
         },
         else => return err,
     };
@@ -244,18 +285,17 @@ pub fn encodeQsaSelectPacked(
 
 pub fn encodeQsaSelectAuto(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     enc: *qs.Encoder,
     spec: turbonax_qsa.SelectAutoSpec,
-    require_fc: bool,
 ) !turbonax_qsa.SelectAutoResult {
-    if (!require_fc) return turbonax_qsa.encodeSelectAuto(dev, cache, enc, spec);
-    return turbonax_qsa.encodeSelectAutoFc(dev, cache, enc, spec) catch |err| switch (err) {
+    if (!cache.is_prewarmed) return turbonax_qsa.encodeSelectAuto(dev, cache.raw, enc, spec);
+    return turbonax_qsa.encodeSelectAutoFc(dev, cache.raw, enc, spec) catch |err| switch (err) {
         error.PipelineNotPrepared => {
             noteLateFc();
             std.log.warn("qwen4[fc]: late specialization qsa_select_auto policy={s} ratio={d}", .{ @tagName(spec.policy), spec.ratio });
-            _ = try turbonax_qsa.prewarmSelectPackedFc(dev, cache, spec.policy, spec.ratio);
-            return turbonax_qsa.encodeSelectAutoFc(dev, cache, enc, spec);
+            _ = try turbonax_qsa.prewarmSelectPackedFc(dev, cache.raw, spec.policy, spec.ratio);
+            return turbonax_qsa.encodeSelectAutoFc(dev, cache.raw, enc, spec);
         },
         else => return err,
     };
@@ -263,13 +303,12 @@ pub fn encodeQsaSelectAuto(
 
 pub fn encodeQsaDecodeParts(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     enc: *qs.Encoder,
     spec: turbonax_qsa.decode.DecodePartsSpec,
-    require_fc: bool,
 ) !turbonax_qsa.prep.DispatchResult {
-    if (!require_fc) return turbonax_qsa.encodeDecodeParts(dev, cache, enc, spec);
-    return turbonax_qsa.encodeDecodePartsFc(dev, cache, enc, spec) catch |err| switch (err) {
+    if (!cache.is_prewarmed) return turbonax_qsa.encodeDecodeParts(dev, cache.raw, enc, spec);
+    return turbonax_qsa.encodeDecodePartsFc(dev, cache.raw, enc, spec) catch |err| switch (err) {
         error.PipelineNotPrepared => {
             const key: turbonax_qsa.DecodePartsFcKey = .{
                 .ratio = spec.plan.ratio,
@@ -284,8 +323,8 @@ pub fn encodeQsaDecodeParts(
             };
             noteLateFc();
             std.log.warn("qwen4[fc]: late specialization qsa_decode_parts ratio={d} kb={d}", .{ key.ratio, key.kb });
-            _ = try turbonax_qsa.prewarmDecodePartsFc(dev, cache, key);
-            return turbonax_qsa.encodeDecodePartsFc(dev, cache, enc, spec);
+            _ = try turbonax_qsa.prewarmDecodePartsFc(dev, cache.raw, key);
+            return turbonax_qsa.encodeDecodePartsFc(dev, cache.raw, enc, spec);
         },
         else => return err,
     };
@@ -293,13 +332,12 @@ pub fn encodeQsaDecodeParts(
 
 pub fn encodeQsaPrefillNaxI8Paired(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     enc: *qs.Encoder,
     spec: turbonax_qsa.prefill.PrefillNaxI8PairedSpec,
-    require_fc: bool,
 ) !turbonax_qsa.prep.DispatchResult {
-    if (!require_fc) return turbonax_qsa.encodePrefillNaxI8Paired(dev, cache, enc, spec);
-    return turbonax_qsa.encodePrefillNaxI8PairedFc(dev, cache, enc, spec) catch |err| switch (err) {
+    if (!cache.is_prewarmed) return turbonax_qsa.encodePrefillNaxI8Paired(dev, cache.raw, enc, spec);
+    return turbonax_qsa.encodePrefillNaxI8PairedFc(dev, cache.raw, enc, spec) catch |err| switch (err) {
         error.PipelineNotPrepared => {
             const key: turbonax_qsa.PrefillNaxI8PairedFcKey = .{
                 .kb = @intCast(spec.blocks.shape[2]),
@@ -310,8 +348,8 @@ pub fn encodeQsaPrefillNaxI8Paired(
             };
             noteLateFc();
             std.log.warn("qwen4[fc]: late specialization qsa_prefill_nax_i8_paired kb={d} bl_s1={d} vm_s1={d}", .{ key.kb, key.bl_s1, key.vm_s1 });
-            _ = try turbonax_qsa.prewarmPrefillNaxI8PairedFc(dev, cache, key);
-            return turbonax_qsa.encodePrefillNaxI8PairedFc(dev, cache, enc, spec);
+            _ = try turbonax_qsa.prewarmPrefillNaxI8PairedFc(dev, cache.raw, key);
+            return turbonax_qsa.encodePrefillNaxI8PairedFc(dev, cache.raw, enc, spec);
         },
         else => return err,
     };
@@ -319,7 +357,7 @@ pub fn encodeQsaPrefillNaxI8Paired(
 
 pub fn encodeQ2RerankBlkLse(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     enc: *qs.Encoder,
     spec: turbonax_nax_int8.q2_lm_head.Q2RerankBlkSpec,
     x_rot: qs.Tensor,
@@ -331,13 +369,12 @@ pub fn encodeQ2RerankBlkLse(
     out_sum: qs.Tensor,
     top_ids: qs.Tensor,
     top_lps: qs.Tensor,
-    require_fc: bool,
 ) !void {
-    if (!require_fc) {
-        const pso = try cache.getOrCompileBundle(dev, turbonax_nax_int8.q2_lm_head.q2_rerank_blk_lse_bundle);
+    if (!cache.is_prewarmed) {
+        const pso = try cache.raw.getOrCompileBundle(dev, turbonax_nax_int8.q2_lm_head.q2_rerank_blk_lse_bundle);
         return turbonax_nax_int8.q2_lm_head.encodeQ2RerankBlkWithPso(enc, pso, spec, x_rot, wq, ws, out_v, out_i, out_max, out_sum, top_ids, top_lps);
     }
-    return turbonax_nax_int8.q2_lm_head.encodeQ2RerankBlkLseFc(dev, cache, enc, spec, x_rot, wq, ws, out_v, out_i, out_max, out_sum, top_ids, top_lps) catch |err| switch (err) {
+    return turbonax_nax_int8.q2_lm_head.encodeQ2RerankBlkLseFc(dev, cache.raw, enc, spec, x_rot, wq, ws, out_v, out_i, out_max, out_sum, top_ids, top_lps) catch |err| switch (err) {
         error.PipelineNotPrepared => {
             const key: turbonax_nax_int8.q2_lm_head.Q2RerankBlkFcKey = .{
                 .vocab = spec.vocab,
@@ -348,8 +385,8 @@ pub fn encodeQ2RerankBlkLse(
             };
             noteLateFc();
             std.log.warn("qwen4[fc]: late specialization q2_rerank_lse vocab={d} num_tgs={d} k={d} topk={d}", .{ key.vocab, key.num_tgs, key.k_dim, key.topk });
-            _ = try turbonax_nax_int8.q2_lm_head.prewarmQ2RerankBlkLseFc(dev, cache, x_rot.dtype, key);
-            return turbonax_nax_int8.q2_lm_head.encodeQ2RerankBlkLseFc(dev, cache, enc, spec, x_rot, wq, ws, out_v, out_i, out_max, out_sum, top_ids, top_lps);
+            _ = try turbonax_nax_int8.q2_lm_head.prewarmQ2RerankBlkLseFc(dev, cache.raw, x_rot.dtype, key);
+            return turbonax_nax_int8.q2_lm_head.encodeQ2RerankBlkLseFc(dev, cache.raw, enc, spec, x_rot, wq, ws, out_v, out_i, out_max, out_sum, top_ids, top_lps);
         },
         else => return err,
     };
@@ -357,13 +394,12 @@ pub fn encodeQ2RerankBlkLse(
 
 pub fn encodeHint8MoeDecodeS1(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     enc: *qs.Encoder,
     spec: qwen4_model.dispatch.Hint8MoeDecodeS1Spec,
-    require_fc: bool,
 ) !qwen4_model.dispatch.DispatchResult {
-    if (!require_fc) return qwen4_model.dispatch.encodeHint8MoeDecodeS1(dev, cache, enc, spec);
-    return qwen4_model.dispatch.encodeHint8MoeDecodeS1Fc(dev, cache, enc, spec) catch |err| switch (err) {
+    if (!cache.is_prewarmed) return qwen4_model.dispatch.encodeHint8MoeDecodeS1(dev, cache.raw, enc, spec);
+    return qwen4_model.dispatch.encodeHint8MoeDecodeS1Fc(dev, cache.raw, enc, spec) catch |err| switch (err) {
         error.PipelineNotPrepared => {
             const e: u32 = @intCast(spec.w_q.shape[0]);
             const n: u32 = @intCast(spec.w_q.shape[1]);
@@ -372,8 +408,8 @@ pub fn encodeHint8MoeDecodeS1(
             const topk: u32 = @intCast(@divExact(spec.inds.elemCount(), m));
             noteLateFc();
             std.log.warn("qwen4[fc]: late specialization hint8_moe_s1 e={d} n={d} k={d} topk={d}", .{ e, n, k, topk });
-            _ = try qwen4_model.dispatch.prewarmHint8MoeDecodeS1Fc(dev, cache, e, n, k, topk);
-            return qwen4_model.dispatch.encodeHint8MoeDecodeS1Fc(dev, cache, enc, spec);
+            _ = try qwen4_model.dispatch.prewarmHint8MoeDecodeS1Fc(dev, cache.raw, e, n, k, topk);
+            return qwen4_model.dispatch.encodeHint8MoeDecodeS1Fc(dev, cache.raw, enc, spec);
         },
         else => return err,
     };
@@ -381,13 +417,12 @@ pub fn encodeHint8MoeDecodeS1(
 
 pub fn encodeHint8MoeDecodeS2WsumShared(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     enc: *qs.Encoder,
     spec: qwen4_model.dispatch.Hint8MoeDecodeS2WsumSharedSpec,
-    require_fc: bool,
 ) !qwen4_model.dispatch.DispatchResult {
-    if (!require_fc) return qwen4_model.dispatch.encodeHint8MoeDecodeS2WsumShared(dev, cache, enc, spec);
-    return qwen4_model.dispatch.encodeHint8MoeDecodeS2WsumSharedFc(dev, cache, enc, spec) catch |err| switch (err) {
+    if (!cache.is_prewarmed) return qwen4_model.dispatch.encodeHint8MoeDecodeS2WsumShared(dev, cache.raw, enc, spec);
+    return qwen4_model.dispatch.encodeHint8MoeDecodeS2WsumSharedFc(dev, cache.raw, enc, spec) catch |err| switch (err) {
         error.PipelineNotPrepared => {
             const e: u32 = @intCast(spec.w_q.shape[0]);
             const h: u32 = @intCast(spec.w_q.shape[1]);
@@ -396,8 +431,8 @@ pub fn encodeHint8MoeDecodeS2WsumShared(
             const topk: u32 = @intCast(@divExact(spec.inds.elemCount(), m));
             noteLateFc();
             std.log.warn("qwen4[fc]: late specialization hint8_moe_s2 e={d} h={d} i={d} topk={d}", .{ e, h, i_dim, topk });
-            _ = try qwen4_model.dispatch.prewarmHint8MoeDecodeS2Fc(dev, cache, e, h, i_dim, topk);
-            return qwen4_model.dispatch.encodeHint8MoeDecodeS2WsumSharedFc(dev, cache, enc, spec);
+            _ = try qwen4_model.dispatch.prewarmHint8MoeDecodeS2Fc(dev, cache.raw, e, h, i_dim, topk);
+            return qwen4_model.dispatch.encodeHint8MoeDecodeS2WsumSharedFc(dev, cache.raw, enc, spec);
         },
         else => return err,
     };
@@ -405,13 +440,12 @@ pub fn encodeHint8MoeDecodeS2WsumShared(
 
 pub fn encodeQ4G64MoeDecodeS1Swiglu(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     enc: *qs.Encoder,
     spec: qwen4_model.dispatch.Q4G64MoeDecodeS1SwigluSpec,
-    require_fc: bool,
 ) !qwen4_model.dispatch.DispatchResult {
-    if (!require_fc) return qwen4_model.dispatch.encodeQ4G64MoeDecodeS1Swiglu(dev, cache, enc, spec);
-    return qwen4_model.dispatch.encodeQ4G64MoeDecodeS1SwigluFc(dev, cache, enc, spec) catch |err| switch (err) {
+    if (!cache.is_prewarmed) return qwen4_model.dispatch.encodeQ4G64MoeDecodeS1Swiglu(dev, cache.raw, enc, spec);
+    return qwen4_model.dispatch.encodeQ4G64MoeDecodeS1SwigluFc(dev, cache.raw, enc, spec) catch |err| switch (err) {
         error.PipelineNotPrepared => {
             const e: u32 = @intCast(spec.w_q.shape[0]);
             const i_dim: u32 = @intCast(@divExact(@as(u32, @intCast(spec.w_q.shape[1])), 2));
@@ -419,8 +453,8 @@ pub fn encodeQ4G64MoeDecodeS1Swiglu(
             const topk: u32 = @intCast(spec.inds.elemCount());
             noteLateFc();
             std.log.warn("qwen4[fc]: late specialization q4_g64_moe_s1 e={d} i={d} h={d} topk={d}", .{ e, i_dim, h_dim, topk });
-            _ = try qwen4_model.dispatch.prewarmQ4G64MoeDecodeS1Fc(dev, cache, e, i_dim, h_dim, topk);
-            return qwen4_model.dispatch.encodeQ4G64MoeDecodeS1SwigluFc(dev, cache, enc, spec);
+            _ = try qwen4_model.dispatch.prewarmQ4G64MoeDecodeS1Fc(dev, cache.raw, e, i_dim, h_dim, topk);
+            return qwen4_model.dispatch.encodeQ4G64MoeDecodeS1SwigluFc(dev, cache.raw, enc, spec);
         },
         else => return err,
     };
@@ -428,13 +462,12 @@ pub fn encodeQ4G64MoeDecodeS1Swiglu(
 
 pub fn encodeQ4G64MoeDecodeS2SumShared(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     enc: *qs.Encoder,
     spec: qwen4_model.dispatch.Q4G64MoeDecodeS2SumSharedSpec,
-    require_fc: bool,
 ) !qwen4_model.dispatch.DispatchResult {
-    if (!require_fc) return qwen4_model.dispatch.encodeQ4G64MoeDecodeS2SumShared(dev, cache, enc, spec);
-    return qwen4_model.dispatch.encodeQ4G64MoeDecodeS2SumSharedFc(dev, cache, enc, spec) catch |err| switch (err) {
+    if (!cache.is_prewarmed) return qwen4_model.dispatch.encodeQ4G64MoeDecodeS2SumShared(dev, cache.raw, enc, spec);
+    return qwen4_model.dispatch.encodeQ4G64MoeDecodeS2SumSharedFc(dev, cache.raw, enc, spec) catch |err| switch (err) {
         error.PipelineNotPrepared => {
             const e: u32 = @intCast(spec.w_q.shape[0]);
             const h_dim: u32 = @intCast(spec.w_q.shape[1]);
@@ -442,8 +475,8 @@ pub fn encodeQ4G64MoeDecodeS2SumShared(
             const topk: u32 = @intCast(spec.inds.elemCount());
             noteLateFc();
             std.log.warn("qwen4[fc]: late specialization q4_g64_moe_s2 e={d} h={d} i={d} topk={d}", .{ e, h_dim, i_dim, topk });
-            _ = try qwen4_model.dispatch.prewarmQ4G64MoeDecodeS2Fc(dev, cache, e, h_dim, i_dim, topk);
-            return qwen4_model.dispatch.encodeQ4G64MoeDecodeS2SumSharedFc(dev, cache, enc, spec);
+            _ = try qwen4_model.dispatch.prewarmQ4G64MoeDecodeS2Fc(dev, cache.raw, e, h_dim, i_dim, topk);
+            return qwen4_model.dispatch.encodeQ4G64MoeDecodeS2SumSharedFc(dev, cache.raw, enc, spec);
         },
         else => return err,
     };
@@ -453,112 +486,104 @@ pub fn encodeQ4G64MoeDecodeS2SumShared(
 // Epic #208 Unified KGDAG Wrappers (MoE, GDN, QSA, HC)
 // =============================================================================
 // All unified kernels compile/bind strictly through `fc_pipeline.compileStaticFc`
-// against the prebuilt `.metallib` (`rt_jit == 0`). When `require_fc == true`
+// against the prebuilt `.metallib` (`rt_jit == 0`). When `cache.is_prewarmed == true`
 // (load-time prewarm completed), any `PipelineCache.count()` increase on the
 // request path is recorded via `noteLateFc()` so `gpu-fc-prewarm-parity` catches
 // any prewarm omission without failing a live user request.
 
 fn checkLateCacheGrowth(
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     before: usize,
-    require_fc: bool,
     comptime label: []const u8,
 ) void {
-    if (require_fc and cache.count() > before) {
+    if (cache.is_prewarmed and cache.raw.count() > before) {
         noteLateFc();
-        std.log.warn("qwen4[fc]: late specialization {s} (cache {d} -> {d})", .{ label, before, cache.count() });
+        std.log.warn("qwen4[fc]: late specialization {s} (cache {d} -> {d})", .{ label, before, cache.raw.count() });
     }
 }
 
 pub fn encodeMoeUnifiedDecodeS1(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     enc: *qs.Encoder,
     spec: turbonax_nax_int8.MoeUnifiedS1Spec,
-    require_fc: bool,
 ) !turbonax_nax_int8.DispatchResult {
     const before = cache.count();
-    const res = try turbonax_nax_int8.encodeMoeUnifiedDecodeS1(dev, cache, enc, spec);
-    checkLateCacheGrowth(cache, before, require_fc, "moe_unified_decode_s1");
+    const res = try turbonax_nax_int8.encodeMoeUnifiedDecodeS1(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "moe_unified_decode_s1");
     return res;
 }
 
 pub fn encodeMoeUnifiedDecodeS2(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     enc: *qs.Encoder,
     spec: turbonax_nax_int8.MoeUnifiedS2Spec,
-    require_fc: bool,
 ) !turbonax_nax_int8.DispatchResult {
     const before = cache.count();
-    const res = try turbonax_nax_int8.encodeMoeUnifiedDecodeS2(dev, cache, enc, spec);
-    checkLateCacheGrowth(cache, before, require_fc, "moe_unified_decode_s2");
+    const res = try turbonax_nax_int8.encodeMoeUnifiedDecodeS2(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "moe_unified_decode_s2");
     return res;
 }
 
 pub fn encodeMoeUnifiedVerify(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     enc: *qs.Encoder,
     spec: turbonax_nax_int8.MoeUnifiedVerifySpec,
-    require_fc: bool,
 ) !turbonax_nax_int8.DispatchResult {
     const before = cache.count();
-    const res = try turbonax_nax_int8.encodeMoeUnifiedVerify(dev, cache, enc, spec);
-    checkLateCacheGrowth(cache, before, require_fc, "moe_unified_verify");
+    const res = try turbonax_nax_int8.encodeMoeUnifiedVerify(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "moe_unified_verify");
     return res;
 }
 
 pub fn encodeGdnNormGateUnifiedBf16(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     enc: *qs.Encoder,
     spec: turbonax_gdn.NormGateUnifiedBf16Spec,
-    require_fc: bool,
 ) !turbonax_gdn.DispatchResult {
-    if (!require_fc) return turbonax_gdn.encodeNormGateUnifiedBf16(dev, cache, enc, spec);
+    if (!cache.is_prewarmed) return turbonax_gdn.encodeNormGateUnifiedBf16(dev, cache.raw, enc, spec);
     const before = cache.count();
-    const res = try turbonax_gdn.encodeNormGateUnifiedBf16Fc(dev, cache, enc, spec);
-    checkLateCacheGrowth(cache, before, require_fc, "gdn_norm_gate_unified_bf16");
+    const res = try turbonax_gdn.encodeNormGateUnifiedBf16Fc(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "gdn_norm_gate_unified_bf16");
     return res;
 }
 
 pub fn encodeGdnNormGateUnifiedRot(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     enc: *qs.Encoder,
     spec: turbonax_gdn.NormGateUnifiedRotSpec,
-    require_fc: bool,
 ) !turbonax_gdn.DispatchResult {
-    if (!require_fc) return turbonax_gdn.encodeNormGateUnifiedRot(dev, cache, enc, spec);
+    if (!cache.is_prewarmed) return turbonax_gdn.encodeNormGateUnifiedRot(dev, cache.raw, enc, spec);
     const before = cache.count();
-    const res = try turbonax_gdn.encodeNormGateUnifiedRotFc(dev, cache, enc, spec);
-    checkLateCacheGrowth(cache, before, require_fc, "gdn_norm_gate_unified_rot");
+    const res = try turbonax_gdn.encodeNormGateUnifiedRotFc(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "gdn_norm_gate_unified_rot");
     return res;
 }
 
 pub fn encodeGdnNormGateUnifiedQuant(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     enc: *qs.Encoder,
     spec: turbonax_gdn.NormGateUnifiedQuantSpec,
-    require_fc: bool,
 ) !turbonax_gdn.DispatchResult {
-    if (!require_fc) return turbonax_gdn.encodeNormGateUnifiedQuant(dev, cache, enc, spec);
+    if (!cache.is_prewarmed) return turbonax_gdn.encodeNormGateUnifiedQuant(dev, cache.raw, enc, spec);
     const before = cache.count();
-    const res = try turbonax_gdn.encodeNormGateUnifiedQuantFc(dev, cache, enc, spec);
-    checkLateCacheGrowth(cache, before, require_fc, "gdn_norm_gate_unified_quant");
+    const res = try turbonax_gdn.encodeNormGateUnifiedQuantFc(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "gdn_norm_gate_unified_quant");
     return res;
 }
 
 pub fn encodeGdnStepSplit4Decode2Disp(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     enc: *qs.Encoder,
     spec: turbonax_gdn.StepSplit4Decode2DispSpec,
-    require_fc: bool,
 ) !turbonax_gdn.DispatchResult {
-    if (!require_fc) return turbonax_gdn.encodeStepSplit4Decode2Disp(dev, cache, enc, spec);
+    if (!cache.is_prewarmed) return turbonax_gdn.encodeStepSplit4Decode2Disp(dev, cache.raw, enc, spec);
     // Upfront Stage 2 validation before launching Stage 1 (preserves fail-closed atomicity).
     switch (spec.epilogue) {
         .bf16 => {
@@ -587,8 +612,8 @@ pub fn encodeGdnStepSplit4Decode2Disp(
         },
     }
     const before1 = cache.count();
-    const res1 = try turbonax_gdn.encodeStepSplit4DecodeFc(dev, cache, enc, spec.step);
-    checkLateCacheGrowth(cache, before1, require_fc, "gdn_step_split4_dec");
+    const res1 = try turbonax_gdn.encodeStepSplit4DecodeFc(dev, cache.raw, enc, spec.step);
+    checkLateCacheGrowth(cache, before1, "gdn_step_split4_dec");
     enc.memoryBarrierBuffers();
     switch (spec.epilogue) {
         .bf16 => _ = try encodeGdnNormGateUnifiedBf16(dev, cache, enc, .{
@@ -598,7 +623,7 @@ pub fn encodeGdnStepSplit4Decode2Disp(
             .y_out = spec.out,
             .z_off = spec.z_off,
             .eps = spec.eps,
-        }, true),
+        }),
         .fwht256_rot => _ = try encodeGdnNormGateUnifiedRot(dev, cache, enc, .{
             .y_in = spec.step.y_out,
             .z_buf = spec.z_buf,
@@ -606,19 +631,18 @@ pub fn encodeGdnStepSplit4Decode2Disp(
             .x_rot_out = spec.out,
             .z_off = spec.z_off,
             .eps = spec.eps,
-        }, true),
+        }),
     }
     return res1;
 }
 
 pub fn encodeGdnStepSplit4VerifyLinear2Disp(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     enc: *qs.Encoder,
     spec: turbonax_gdn.StepSplit4VerifyLinear2DispSpec,
-    require_fc: bool,
 ) !turbonax_gdn.DispatchResult {
-    if (!require_fc) return turbonax_gdn.encodeStepSplit4VerifyLinear2Disp(dev, cache, enc, spec);
+    if (!cache.is_prewarmed) return turbonax_gdn.encodeStepSplit4VerifyLinear2Disp(dev, cache.raw, enc, spec);
     const f2: qs.op_contract.Facts(turbonax_gdn.gdn_unified.NormGateUnifiedRotArg) = .init(.{
         .y_in = spec.step.y_out.facts(),
         .z_buf = spec.z_buf.facts(),
@@ -630,8 +654,8 @@ pub fn encodeGdnStepSplit4VerifyLinear2Disp(
         .eps = spec.eps,
     });
     const before1 = cache.count();
-    const res1 = try turbonax_gdn.encodeStepSplit4VerifyLinear(dev, cache, enc, spec.step);
-    checkLateCacheGrowth(cache, before1, require_fc, "gdn_step_split4_ver_lin");
+    const res1 = try turbonax_gdn.encodeStepSplit4VerifyLinear(dev, cache.raw, enc, spec.step);
+    checkLateCacheGrowth(cache, before1, "gdn_step_split4_ver_lin");
     enc.memoryBarrierBuffers();
     _ = try encodeGdnNormGateUnifiedRot(dev, cache, enc, .{
         .y_in = spec.step.y_out,
@@ -640,18 +664,17 @@ pub fn encodeGdnStepSplit4VerifyLinear2Disp(
         .x_rot_out = spec.x_rot,
         .z_off = spec.z_off,
         .eps = spec.eps,
-    }, true);
+    });
     return res1;
 }
 
 pub fn encodeGdnStepSplit4VerifyTree2Disp(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     enc: *qs.Encoder,
     spec: turbonax_gdn.StepSplit4VerifyTree2DispSpec,
-    require_fc: bool,
 ) !turbonax_gdn.DispatchResult {
-    if (!require_fc) return turbonax_gdn.encodeStepSplit4VerifyTree2Disp(dev, cache, enc, spec);
+    if (!cache.is_prewarmed) return turbonax_gdn.encodeStepSplit4VerifyTree2Disp(dev, cache.raw, enc, spec);
     const f2: qs.op_contract.Facts(turbonax_gdn.gdn_unified.NormGateUnifiedRotArg) = .init(.{
         .y_in = spec.step.y_out.facts(),
         .z_buf = spec.z_buf.facts(),
@@ -663,8 +686,8 @@ pub fn encodeGdnStepSplit4VerifyTree2Disp(
         .eps = spec.eps,
     });
     const before1 = cache.count();
-    const res1 = try turbonax_gdn.encodeStepSplit4VerifyTree(dev, cache, enc, spec.step);
-    checkLateCacheGrowth(cache, before1, require_fc, "gdn_step_split4_ver_tree");
+    const res1 = try turbonax_gdn.encodeStepSplit4VerifyTree(dev, cache.raw, enc, spec.step);
+    checkLateCacheGrowth(cache, before1, "gdn_step_split4_ver_tree");
     enc.memoryBarrierBuffers();
     _ = try encodeGdnNormGateUnifiedRot(dev, cache, enc, .{
         .y_in = spec.step.y_out,
@@ -673,97 +696,90 @@ pub fn encodeGdnStepSplit4VerifyTree2Disp(
         .x_rot_out = spec.x_rot,
         .z_off = spec.z_off,
         .eps = spec.eps,
-    }, true);
+    });
     return res1;
 }
 
 pub fn encodeQsaDecodeMergeGate(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     enc: *qs.Encoder,
     spec: turbonax_qsa.DecodeMergeGateSpec,
-    require_fc: bool,
 ) !turbonax_qsa.prep.DispatchResult {
     const before = cache.count();
-    const res = try turbonax_qsa.encodeDecodeMergeGate(dev, cache, enc, spec);
-    checkLateCacheGrowth(cache, before, require_fc, "qsa_decode_merge_gate");
+    const res = try turbonax_qsa.encodeDecodeMergeGate(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "qsa_decode_merge_gate");
     return res;
 }
 
 pub fn encodeQsaAttnGateEpilogue(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     enc: *qs.Encoder,
     spec: turbonax_qsa.AttnGateEpilogueSpec,
-    require_fc: bool,
 ) !turbonax_qsa.prep.DispatchResult {
     const before = cache.count();
-    const res = try turbonax_qsa.encodeAttnGateEpilogue(dev, cache, enc, spec);
-    checkLateCacheGrowth(cache, before, require_fc, "qsa_attn_gate_epilogue");
+    const res = try turbonax_qsa.encodeAttnGateEpilogue(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "qsa_attn_gate_epilogue");
     return res;
 }
 
 pub fn encodeQsaDenseSdpaUnified(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     enc: *qs.Encoder,
     spec: turbonax_qsa.DenseSdpaUnifiedSpec,
-    require_fc: bool,
 ) !turbonax_qsa.prep.DispatchResult {
     const before = cache.count();
-    const res = try turbonax_qsa.encodeDenseSdpaUnified(dev, cache, enc, spec);
-    checkLateCacheGrowth(cache, before, require_fc, "qsa_dense_sdpa_unified");
+    const res = try turbonax_qsa.encodeDenseSdpaUnified(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "qsa_dense_sdpa_unified");
     return res;
 }
 
 pub fn encodeQsaPoolKPrepWithTail(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     enc: *qs.Encoder,
     spec: turbonax_qsa.PoolKPrepWithTailSpec,
-    require_fc: bool,
 ) !turbonax_qsa.prep.DispatchResult {
     const before = cache.count();
-    const res = try turbonax_qsa.encodePoolKPrepWithTail(dev, cache, enc, spec);
-    checkLateCacheGrowth(cache, before, require_fc, "qsa_pool_k_prep_with_tail");
+    const res = try turbonax_qsa.encodePoolKPrepWithTail(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "qsa_pool_k_prep_with_tail");
     return res;
 }
 
 pub fn encodeQsaAttnPrepJoinedDirectKv(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     enc: *qs.Encoder,
     spec: turbonax_qsa.AttnPrepJoinedDirectKvSpec,
-    require_fc: bool,
 ) !turbonax_qsa.prep.DispatchResult {
     const before = cache.count();
-    const res = try turbonax_qsa.encodeAttnPrepJoinedDirectKv(dev, cache, enc, spec);
-    checkLateCacheGrowth(cache, before, require_fc, "qsa_attn_prep_joined_direct_kv");
+    const res = try turbonax_qsa.encodeAttnPrepJoinedDirectKv(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "qsa_attn_prep_joined_direct_kv");
     return res;
 }
 
 pub fn encodeHcL1Unified(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     enc: *qs.Encoder,
     spec: turbonax_hc.HcL1UnifiedSpec,
-    require_fc: bool,
 ) !turbonax_hc.DispatchResult {
     const before = cache.count();
-    const res = try turbonax_hc.encodeHcL1Unified(dev, cache, enc, spec);
-    checkLateCacheGrowth(cache, before, require_fc, "hc_l1_unified");
+    const res = try turbonax_hc.encodeHcL1Unified(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "hc_l1_unified");
     return res;
 }
 
 pub fn encodeHcL2Unified(
     dev: qs.Device,
-    cache: *qs.PipelineCache,
+    cache: FcCache,
     enc: *qs.Encoder,
     spec: turbonax_hc.HcL2UnifiedSpec,
-    require_fc: bool,
 ) !turbonax_hc.DispatchResult {
     const before = cache.count();
-    const res = try turbonax_hc.encodeHcL2Unified(dev, cache, enc, spec);
-    checkLateCacheGrowth(cache, before, require_fc, "hc_l2_unified");
+    const res = try turbonax_hc.encodeHcL2Unified(dev, cache.raw, enc, spec);
+    checkLateCacheGrowth(cache, before, "hc_l2_unified");
     return res;
 }

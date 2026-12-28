@@ -1130,7 +1130,7 @@ test "qwen4 (#114) GPU: ScoreDecodeExtra same-step completed block selection and
                 } else null;
                 try qwen4.drafter_mtp.encodeQsaAppendRawKeys(
                     ctx.dev,
-                    &ctx.pipelines,
+                    qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
                     &enc,
                     &sc,
                     knorm,
@@ -1143,7 +1143,6 @@ test "qwen4 (#114) GPU: ScoreDecodeExtra same-step completed block selection and
                     0,
                     plain_cfg,
                     off_r,
-                    false,
                 );
                 enc.memoryBarrierBuffers();
 
@@ -1396,7 +1395,7 @@ test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cu
                 errdefer enc.end();
                 const next_cur = try qwen4.drafter_mtp.encodeObserveTrunk(
                     ex.ctx.dev,
-                    &ex.ctx.pipelines,
+                    ex.fcCache(),
                     &enc,
                     &sc_cur,
                     host,
@@ -1488,7 +1487,7 @@ test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cu
         const root_tok: u32 = 42;
         var chain_toks: [5]u32 = @splat(0);
         const n_chain = try qwen4.drafter_mtp.runMtpDraftStep(
-            &exec.ctx,
+            exec.fcCtx(),
             &exec.scratch_arena,
             &exec.weights,
             mtp_w,
@@ -1511,7 +1510,7 @@ test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cu
         for (0..5) |di| {
             var one: [1]u32 = @splat(0);
             const n1 = try qwen4.drafter_mtp.runMtpDraftStep(
-                &exec.ctx,
+                exec.fcCtx(),
                 &exec.scratch_arena,
                 &exec.weights,
                 mtp_w,
@@ -1539,7 +1538,7 @@ test "qwen4 (#67 points 2-4): single-row sparse MTP draft parity, post-commit cu
                 const base_pos = st1.draft_pos0;
                 const next_c = try qwen4.drafter_mtp.encodeMtpCommit(
                     exec.ctx.dev,
-                    &exec.ctx.pipelines,
+                    exec.fcCache(),
                     &enc,
                     &cm_cur,
                     cm_host,

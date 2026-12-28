@@ -32,6 +32,7 @@ const config = @import("../config.zig");
 const route = @import("../route.zig");
 const mw = @import("metal_weights.zig");
 const model_weights = @import("model_weights.zig");
+const fc_dispatch = @import("fc_dispatch.zig");
 const linear_dispatch = @import("linear_dispatch.zig");
 const forward_plan = @import("../routes/forward_plan.zig");
 const forward_dataflow = @import("../routes/forward_dataflow.zig");
@@ -763,7 +764,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             for ([_]bool{ true, false }) |use_k32| {
                 try forward_dataflow.encodeQ2LmHeadGreedyArgmaxWithK(
                     ctx.dev,
-                    &ctx.pipelines,
+                    fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
                     &q2_enc,
                     xv,
                     .{ .w_q = q2_wq, .w_s = q2_ws },
@@ -1256,7 +1257,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 const emit_logits = (m <= 64);
                 var tel: telemetry_mod.CallTelemetry = .{};
                 _ = forward_dataflow.executeForwardStep(
-                    ctx,
+                    fc_dispatch.FcContext.runtimeOnly(ctx),
                     &sc_arena,
                     &weights,
                     cfg,
@@ -1392,7 +1393,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 qsa_tl[0] = vc_case.kv % 4;
                 var tel_v: telemetry_mod.CallTelemetry = .{};
                 _ = forward_dataflow.executeForwardStep(
-                    ctx,
+                    fc_dispatch.FcContext.runtimeOnly(ctx),
                     &sc_arena,
                     &weights,
                     cfg,
@@ -1478,7 +1479,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                     qsa_tl[0] = br.kv % 4;
                     var tel_bt: telemetry_mod.CallTelemetry = .{};
                     _ = forward_dataflow.executeForwardStepTree(
-                        ctx,
+                        fc_dispatch.FcContext.runtimeOnly(ctx),
                         &sc_arena,
                         &weights,
                         cfg,
@@ -1504,7 +1505,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             // Capture MTP draftStep (dense + sparse) + encodeDecodeReplay + encodeObserveTrunk (ropeDynamic) + encodeMtpCommit
             var mtp_cap = mtp_st;
             var d_out: [2]u32 = @splat(0);
-            _ = drafter_mtp.runMtpDraftStep(ctx, &sc_arena, &weights, &mtp_w, cfg, .hint8, &mtp_cap, logits, 1, 2, &d_out) catch |err| {
+            _ = drafter_mtp.runMtpDraftStep(fc_dispatch.FcContext.runtimeOnly(ctx), &sc_arena, &weights, &mtp_w, cfg, .hint8, &mtp_cap, logits, 1, 2, &d_out) catch |err| {
                 std.debug.print("served_capture: MTP draft dense failed: {s}\n", .{@errorName(err)});
                 return err;
             };
@@ -1512,7 +1513,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             mtp_cap.qsa_nb_cached = (min_sparse_pos + 2) / 4;
             mtp_cap.qsa_tail_len = (min_sparse_pos + 2) % 4;
             mtp_cap.last_pos = min_sparse_pos + 2;
-            _ = drafter_mtp.runMtpDraftStep(ctx, &sc_arena, &weights, &mtp_w, cfg, .hint8, &mtp_cap, logits, 1, 2, &d_out) catch |err| {
+            _ = drafter_mtp.runMtpDraftStep(fc_dispatch.FcContext.runtimeOnly(ctx), &sc_arena, &weights, &mtp_w, cfg, .hint8, &mtp_cap, logits, 1, 2, &d_out) catch |err| {
                 std.debug.print("served_capture: MTP draft sparse failed: {s}\n", .{@errorName(err)});
                 return err;
             };
@@ -1637,19 +1638,19 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 .qsa_offs = try sc_arena.allocTensor(&.{4}, .int32),
             };
             var mtp_sc_cur = drafter_mtp.ScratchCursor.fromArena(&sc_arena);
-            _ = drafter_mtp.encodeObserveTrunk(ctx.dev, &ctx.pipelines, &c_enc, &mtp_sc_cur, mtp_cap_host_small, &weights, &mtp_w, cfg, .hint8, &mtp_obs, vh_stream, tok_buf[0..8], 0) catch |err| {
+            _ = drafter_mtp.encodeObserveTrunk(ctx.dev, fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &c_enc, &mtp_sc_cur, mtp_cap_host_small, &weights, &mtp_w, cfg, .hint8, &mtp_obs, vh_stream, tok_buf[0..8], 0) catch |err| {
                 std.debug.print("served_capture: MTP encodeObserveTrunk (m=8) failed: {s}\n", .{@errorName(err)});
                 return err;
             };
             // Also capture prefill observe (`s_len = 65 > HC_DEC_MAX_M=64`) so both tiled and
             // prefill MTP observe kernels are AOT-compiled into the single `.metallib` (`rt_jit == 0`!).
             mtp_obs.reset();
-            const mtp_obs_after_pf = drafter_mtp.encodeObserveTrunk(ctx.dev, &ctx.pipelines, &c_enc, &mtp_sc_cur, mtp_cap_host_pf, &weights, &mtp_w, cfg, .hint8, &mtp_obs, vh_stream, tok_buf[0..66], 0) catch |err| {
+            const mtp_obs_after_pf = drafter_mtp.encodeObserveTrunk(ctx.dev, fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &c_enc, &mtp_sc_cur, mtp_cap_host_pf, &weights, &mtp_w, cfg, .hint8, &mtp_obs, vh_stream, tok_buf[0..66], 0) catch |err| {
                 std.debug.print("served_capture: MTP encodeObserveTrunk (m=66) failed: {s}\n", .{@errorName(err)});
                 return err;
             };
             mtp_obs.applyCursorState(mtp_obs_after_pf);
-            _ = drafter_mtp.encodeMtpCommit(ctx.dev, &ctx.pipelines, &c_enc, &mtp_sc_cur, mtp_cap_host_cm, &weights, &mtp_w, cfg, &mtp_obs, 2, tok_buf[0..3], vh_stream, 66) catch |err| {
+            _ = drafter_mtp.encodeMtpCommit(ctx.dev, fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &c_enc, &mtp_sc_cur, mtp_cap_host_cm, &weights, &mtp_w, cfg, &mtp_obs, 2, tok_buf[0..3], vh_stream, 66) catch |err| {
                 std.debug.print("served_capture: MTP encodeMtpCommit failed: {s}\n", .{@errorName(err)});
                 return err;
             };
@@ -1699,7 +1700,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             weights.mtp = mtp_w_q4;
 
             var mtp_q4_cap = mtp_st;
-            _ = drafter_mtp.runMtpDraftStep(ctx, &sc_arena, &weights, &mtp_w_q4, cfg, .hint8, &mtp_q4_cap, logits, 1, 2, &d_out) catch |err| {
+            _ = drafter_mtp.runMtpDraftStep(fc_dispatch.FcContext.runtimeOnly(ctx), &sc_arena, &weights, &mtp_w_q4, cfg, .hint8, &mtp_q4_cap, logits, 1, 2, &d_out) catch |err| {
                 std.debug.print("served_capture: Q4-G64 MTP draft dense failed: {s}\n", .{@errorName(err)});
                 return err;
             };
@@ -1707,7 +1708,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             mtp_q4_cap.qsa_nb_cached = (min_sparse_pos + 2) / 4;
             mtp_q4_cap.qsa_tail_len = (min_sparse_pos + 2) % 4;
             mtp_q4_cap.last_pos = min_sparse_pos + 2;
-            _ = drafter_mtp.runMtpDraftStep(ctx, &sc_arena, &weights, &mtp_w_q4, cfg, .hint8, &mtp_q4_cap, logits, 1, 2, &d_out) catch |err| {
+            _ = drafter_mtp.runMtpDraftStep(fc_dispatch.FcContext.runtimeOnly(ctx), &sc_arena, &weights, &mtp_w_q4, cfg, .hint8, &mtp_q4_cap, logits, 1, 2, &d_out) catch |err| {
                 std.debug.print("served_capture: Q4-G64 MTP draft sparse failed: {s}\n", .{@errorName(err)});
                 return err;
             };
@@ -1731,17 +1732,17 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
             var q4_sc_cur = drafter_mtp.ScratchCursor.fromArena(&sc_arena);
             var mtp_q4_obs = mtp_st;
             mtp_q4_obs.reset();
-            _ = drafter_mtp.encodeObserveTrunk(ctx.dev, &ctx.pipelines, &q4_enc, &q4_sc_cur, q4_host_sm, &weights, &mtp_w_q4, cfg, .oq4e, &mtp_q4_obs, vh_stream, tok_buf[0..8], 0) catch |err| {
+            _ = drafter_mtp.encodeObserveTrunk(ctx.dev, fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &q4_enc, &q4_sc_cur, q4_host_sm, &weights, &mtp_w_q4, cfg, .oq4e, &mtp_q4_obs, vh_stream, tok_buf[0..8], 0) catch |err| {
                 std.debug.print("served_capture: Q4-G64 MTP encodeObserveTrunk (m=8) failed: {s}\n", .{@errorName(err)});
                 return err;
             };
             mtp_q4_obs.reset();
-            const mtp_q4_obs_after_pf = drafter_mtp.encodeObserveTrunk(ctx.dev, &ctx.pipelines, &q4_enc, &q4_sc_cur, q4_host_pf, &weights, &mtp_w_q4, cfg, .oq4e, &mtp_q4_obs, vh_stream, tok_buf[0..66], 0) catch |err| {
+            const mtp_q4_obs_after_pf = drafter_mtp.encodeObserveTrunk(ctx.dev, fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &q4_enc, &q4_sc_cur, q4_host_pf, &weights, &mtp_w_q4, cfg, .oq4e, &mtp_q4_obs, vh_stream, tok_buf[0..66], 0) catch |err| {
                 std.debug.print("served_capture: Q4-G64 MTP encodeObserveTrunk (m=66) failed: {s}\n", .{@errorName(err)});
                 return err;
             };
             mtp_q4_obs.applyCursorState(mtp_q4_obs_after_pf);
-            _ = drafter_mtp.encodeMtpCommit(ctx.dev, &ctx.pipelines, &q4_enc, &q4_sc_cur, q4_host_cm, &weights, &mtp_w_q4, cfg, &mtp_q4_obs, 2, tok_buf[0..3], vh_stream, 66) catch |err| {
+            _ = drafter_mtp.encodeMtpCommit(ctx.dev, fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &q4_enc, &q4_sc_cur, q4_host_cm, &weights, &mtp_w_q4, cfg, &mtp_q4_obs, 2, tok_buf[0..3], vh_stream, 66) catch |err| {
                 std.debug.print("served_capture: Q4-G64 MTP encodeMtpCommit failed: {s}\n", .{@errorName(err)});
                 return err;
             };
@@ -1834,7 +1835,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 var tel_d3: telemetry_mod.CallTelemetry = .{};
                 _ = try forward_dataflow.encodeForwardStepIntoEncoder(
                     ctx.dev,
-                    &ctx.pipelines,
+                    fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
                     &d3_enc,
                     null,
                     null,
@@ -2015,7 +2016,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                         var df2_enc = try df2_cb.beginComputeConcurrent();
                         _ = drafter_dflash2.encodeAppendContext(
                             ctx.dev,
-                            &ctx.pipelines,
+                            fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
                             &df2_enc,
                             &df2_sc,
                             df2_pos2,
@@ -2057,7 +2058,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                         var df2_enc = try df2_cb.beginComputeConcurrent();
                         drafter_dflash2.encodeDraftBlock(
                             ctx.dev,
-                            &ctx.pipelines,
+                            fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
                             &df2_enc,
                             &df2_sc,
                             df2_qpos,
@@ -2105,7 +2106,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                         var df2_enc = try df2_cb.beginComputeConcurrent();
                         drafter_dflash2.encodeDraftSelector(
                             ctx.dev,
-                            &ctx.pipelines,
+                            fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
                             &df2_enc,
                             &df2_sc,
                             df2_qpos,
@@ -2152,7 +2153,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                             const x_t = try sc_arena.allocTensor(&.{ m_cap, k_i }, .bfloat16);
                             const y_t = try sc_arena.allocTensor(&.{ m_cap, n_i }, .bfloat16);
                             var ac_q4: linear_dispatch.ActCache = .{};
-                            try linear_dispatch.encodeLinear(ctx.dev, &ctx.pipelines, &df2_q4_enc, x_t, w_q4, y_t, &ac_q4, .{});
+                            try linear_dispatch.encodeLinear(ctx.dev, fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines), &df2_q4_enc, x_t, w_q4, y_t, &ac_q4, .{});
                         }
                         df2_q4_enc.end();
                         _ = try df2_q4_cb.commitAndWait();
@@ -2332,7 +2333,7 @@ fn driveAllServedRegimes(allocator: Allocator, ctx: *qs.Context, filter_route: ?
                 idv.owner = oq2_ids.owner;
                 try forward_dataflow.encodeOq4eQ2LmHeadGreedyArgmax(
                     ctx.dev,
-                    &ctx.pipelines,
+                    fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
                     &oq2_enc,
                     xv,
                     lm_q6.affine,
@@ -2801,7 +2802,7 @@ test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under
         };
         var tel: telemetry_mod.CallTelemetry = .{};
         _ = try forward_dataflow.executeForwardStep(
-            &mc.ctx,
+            fc_dispatch.FcContext.runtimeOnly(&mc.ctx),
             &sc_arena,
             &weights,
             cfg,
@@ -2851,7 +2852,7 @@ test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under
         qsa_tl[0] = 0;
         var tel_v: telemetry_mod.CallTelemetry = .{};
         _ = try forward_dataflow.executeForwardStep(
-            &mc.ctx,
+            fc_dispatch.FcContext.runtimeOnly(&mc.ctx),
             &sc_arena,
             &weights,
             cfg,
@@ -2897,7 +2898,7 @@ test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under
         qsa_tl[0] = 0;
         var tel_fa: telemetry_mod.CallTelemetry = .{};
         _ = try forward_dataflow.executeForwardStep(
-            &mc.ctx,
+            fc_dispatch.FcContext.runtimeOnly(&mc.ctx),
             &sc_arena,
             &fa_weights,
             fa_cfg,
@@ -2958,7 +2959,7 @@ test "served_capture: pure HINT8 trunk M=1..16 executes zero SLOW_FALLBACK under
         try std.testing.expectError(
             expected_err,
             forward_dataflow.executeForwardStep(
-                &mc.ctx,
+                fc_dispatch.FcContext.runtimeOnly(&mc.ctx),
                 &sc_arena,
                 &fa_weights,
                 fa_cfg,
@@ -3086,7 +3087,7 @@ test "served_capture: served HINT full-attention prompt step launches exact QsaS
         };
         var tel: telemetry_mod.CallTelemetry = .{};
         _ = try forward_dataflow.executeForwardStep(
-            &mc.ctx,
+            fc_dispatch.FcContext.runtimeOnly(&mc.ctx),
             &sc_arena,
             &fa_weights,
             fa_cfg,

@@ -104,7 +104,7 @@ test "oq4e gdn/attn/lm reference: GDN decode block F32 gate plain == drafts 0-UL
         var enc = try cb.beginCompute();
         try flow.encodeOq4eGdnDecodeBlock(
             ctx.dev,
-            &ctx.pipelines,
+            qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
             &enc,
             x_one,
             g,
@@ -147,7 +147,7 @@ test "oq4e gdn/attn/lm reference: GDN decode block F32 gate plain == drafts 0-UL
         var enc = try cb.beginCompute();
         try flow.encodeOq4eGdnDecodeBlock(
             ctx.dev,
-            &ctx.pipelines,
+            qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
             &enc,
             firstRows(x_full, m),
             g,
@@ -508,7 +508,7 @@ test "oq4e gdn/attn/lm reference: full attention dense decode (Plan 1 & Plan 2) 
             var enc = try cb.beginCompute();
             try flow.encodeOq4eFullAttnPrep(
                 ctx.dev,
-                &ctx.pipelines,
+                qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
                 &enc,
                 firstRows(x_full, m),
                 f,
@@ -529,7 +529,7 @@ test "oq4e gdn/attn/lm reference: full attention dense decode (Plan 1 & Plan 2) 
             enc.memoryBarrierBuffers();
             try flow.encodeOq4eFullAttnDenseSdpaAndOProj(
                 ctx.dev,
-                &ctx.pipelines,
+                qwen4.fc_dispatch.FcCache.runtimeOnly(&ctx.pipelines),
                 &enc,
                 f,
                 kv_k,
@@ -662,7 +662,7 @@ test "oq4e gdn decode: ping-pong alt state/conv at M=1 and M=4 matches in-place 
         var enc = try cb.beginCompute();
         try flow.encodeOq4eGdnDecodeBlock(
             ctx.dev,
-            &ctx.pipelines,
+            qwen4.fc_dispatch.FcCache.prewarmed(&ctx.pipelines),
             &enc,
             x1,
             g,
@@ -675,7 +675,6 @@ test "oq4e gdn decode: ping-pong alt state/conv at M=1 and M=4 matches in-place 
                 .a = firstRows(a_buf, 1),
                 .conv_next = conv_next_buf,
                 .gated = firstRows(gated_buf, 1),
-                .require_fc = true,
                 .conv_out_alt = conv_alt,
                 .state_out_alt = state_alt,
             },
@@ -685,7 +684,7 @@ test "oq4e gdn decode: ping-pong alt state/conv at M=1 and M=4 matches in-place 
         enc.memoryBarrierBuffers();
         try flow.encodeOq4eGdnDecodeBlock(
             ctx.dev,
-            &ctx.pipelines,
+            qwen4.fc_dispatch.FcCache.prewarmed(&ctx.pipelines),
             &enc,
             x1,
             g,
@@ -698,7 +697,6 @@ test "oq4e gdn decode: ping-pong alt state/conv at M=1 and M=4 matches in-place 
                 .a = firstRows(a_buf, 1),
                 .conv_next = conv_next_buf,
                 .gated = firstRows(gated_buf, 1),
-                .require_fc = true,
             },
             out_inplace,
             fx.EPS,
@@ -732,7 +730,7 @@ test "oq4e gdn decode: ping-pong alt state/conv at M=1 and M=4 matches in-place 
         var enc4 = try cb4.beginCompute();
         try flow.encodeOq4eGdnDecodeBlock(
             ctx.dev,
-            &ctx.pipelines,
+            qwen4.fc_dispatch.FcCache.prewarmed(&ctx.pipelines),
             &enc4,
             firstRows(x_full, 4),
             g,
@@ -745,7 +743,6 @@ test "oq4e gdn decode: ping-pong alt state/conv at M=1 and M=4 matches in-place 
                 .a = a_buf,
                 .conv_next = conv_next_buf,
                 .gated = gated_buf,
-                .require_fc = true,
                 .conv_out_alt = conv_alt,
                 .state_out_alt = state_alt,
             },
@@ -755,7 +752,7 @@ test "oq4e gdn decode: ping-pong alt state/conv at M=1 and M=4 matches in-place 
         enc4.memoryBarrierBuffers();
         try flow.encodeOq4eGdnDecodeBlock(
             ctx.dev,
-            &ctx.pipelines,
+            qwen4.fc_dispatch.FcCache.prewarmed(&ctx.pipelines),
             &enc4,
             firstRows(x_full, 4),
             g,
@@ -768,7 +765,6 @@ test "oq4e gdn decode: ping-pong alt state/conv at M=1 and M=4 matches in-place 
                 .a = a_buf,
                 .conv_next = conv_next_buf,
                 .gated = gated_buf,
-                .require_fc = true,
             },
             out_m4_inplace,
             fx.EPS,
