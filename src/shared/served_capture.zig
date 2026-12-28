@@ -271,8 +271,6 @@ fn buildMockVTable() qs.backend.VTable {
     vt.deviceInitDefault = MockVTable.deviceInitDefault;
     vt.deviceRelease = MockVTable.noop1;
     vt.deviceArchName = MockVTable.archName;
-    if (@hasField(qs.backend.VTable, "captureStart")) vt.captureStart = null;
-    if (@hasField(qs.backend.VTable, "captureStop")) vt.captureStop = null;
     vt.streamCreate = MockVTable.streamCreate;
     vt.streamRelease = MockVTable.noop1;
     vt.residencyAdd = null;
@@ -3266,6 +3264,29 @@ test "served_capture: captures #208 unified dense tree SDPA and all 52 surviving
         "qs_fus__gdn_wy_prep_v6_f32_alog_f32_gate",
         "qs_fus__gdn_wy_prep_v6_f32_alog_init_f32_gate",
         "qs_fus__qwen4_gdn_decay_beta_f32_gate_bf16",
+        // Batch 17 (#246 oQ4e _m4 GateUp MoE decode + #248 ROWS=5..8 Q8/Q6/Group4/BF16 router)
+        "qs_fus__nax_bf16_moe_dec_gu_q4g64_sh_q8g128_g_q8g64_m4_bf16",
+        "qs_fus__nax_bf16_moe_dec_gu_q4g64_sh_q8g128_g_bf16_m4_bf16",
+        "qs_fus__nax_bf16_row_exact_q8_g64_r5_rps2_bf16",
+        "qs_fus__nax_bf16_row_exact_q8_g64_r6_rps2_bf16",
+        "qs_fus__nax_bf16_row_exact_q8_g64_r7_rps2_bf16",
+        "qs_fus__nax_bf16_row_exact_q8_g64_r8_rps2_bf16",
+        "qs_fus__nax_bf16_row_exact_group4_q8_g64_r5_rps2_bf16",
+        "qs_fus__nax_bf16_row_exact_group4_q8_g64_r6_rps2_bf16",
+        "qs_fus__nax_bf16_row_exact_group4_q8_g64_r7_rps2_bf16",
+        "qs_fus__nax_bf16_row_exact_group4_q8_g64_r8_rps2_bf16",
+        "qs_fus__nax_bf16_row_exact_q6_g64_r5_rps2_bf16",
+        "qs_fus__nax_bf16_row_exact_q6_g64_r6_rps2_bf16",
+        "qs_fus__nax_bf16_row_exact_q6_g64_r7_rps2_bf16",
+        "qs_fus__nax_bf16_row_exact_q6_g64_r8_rps2_bf16",
+        "qs_fus__nax_bf16_row_exact_q6_g64_r5_rps2_f32",
+        "qs_fus__nax_bf16_row_exact_q6_g64_r6_rps2_f32",
+        "qs_fus__nax_bf16_row_exact_q6_g64_r7_rps2_f32",
+        "qs_fus__nax_bf16_row_exact_q6_g64_r8_rps2_f32",
+        "qs_fus__nax_bf16_row_exact_bf16_r5_rps2_bf16",
+        "qs_fus__nax_bf16_row_exact_bf16_r6_rps2_bf16",
+        "qs_fus__nax_bf16_row_exact_bf16_r7_rps2_bf16",
+        "qs_fus__nax_bf16_row_exact_bf16_r8_rps2_bf16",
     };
     var missing: usize = 0;
     for (expected) |want| {

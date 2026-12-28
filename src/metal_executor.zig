@@ -525,9 +525,9 @@ pub fn warmModelFixedFcPipelines(
         try pushTask(alloc, &tasks, .{ .q4_moe_s2 = m });
     }
 
-    // Tier-1 Rank 3a: RowExactAffineQmvCore single Q8-G64 (all 3 width kernels: r1_rps1, r2_rps2, r4_rps2).
+    // Tier-1 Rank 3a: RowExactAffineQmvCore single Q8-G64 (single-owner `Q8G64_KERNEL_ROWS`).
     for (st.q8_shapes.items) |s| {
-        for ([_]u32{ 1, 2, 4 }) |m_rep| {
+        for (turbonax_nax_bf16.row_exact_qmv.Q8G64_KERNEL_ROWS) |m_rep| {
             try pushTask(alloc, &tasks, .{ .q8_single = .{ .m_rep = m_rep, .n = s.n, .k = s.k } });
         }
     }
@@ -7873,8 +7873,6 @@ test "metal_executor: errdefer enc.end() closes encoder before cb.release() on e
     vt.deviceInitDefault = Trace.deviceInitDefault;
     vt.deviceRelease = Trace.noop1;
     vt.deviceArchName = Trace.archName;
-    if (@hasField(qs.backend.VTable, "captureStart")) vt.captureStart = null;
-    if (@hasField(qs.backend.VTable, "captureStop")) vt.captureStop = null;
     vt.streamCreate = Trace.streamCreate;
     vt.streamRelease = Trace.noop1;
     vt.residencyAdd = null;

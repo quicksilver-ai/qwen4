@@ -23,12 +23,12 @@
             .url = "git+https://github.com/quicksilver-ai/quicksilver.git#d430a27ce666aa0f5d4a937a037c6ed3dd2aec98",
             .hash = "quicksilver-0.1.0-v3PSM2cmAQNBwpnAYwOtxHmYXWC8x8E0G8NkZtfSNaRy",
         },
-        // Merged davidtai/turbonax Batch 16 on main (cd7bdd94509621e1983e08ba0e1a81ed5510ff2f:
-        // Batch 15 #240 [#212 oQ4e wins + F32 GDN gate, #237, Batch 14 #235/#236] + #243 HcL2 q8g64
-        // 4736 B SMEM / TG=256; aligned 1:1 with quicksilver d430a27c).
+        // Merged davidtai/turbonax Batch 17 on batch/17 (68f72a0a5bd828171d60324bfdc8d9a000e7c690:
+        // Batch 16 cd7bdd94 + #246 oQ4e `_m4` multi-row GateUp MoE decode + #248 `ROWS=5..8`
+        // row-exact Q8/Q6/Group4/BF16 router kernels; aligned 1:1 with quicksilver d430a27c).
         .turbonax = .{
-            .url = "git+https://github.com/davidtai/turbonax.git#cd7bdd94509621e1983e08ba0e1a81ed5510ff2f",
-            .hash = "turbonax-0.1.0-1X9VxPtqowGmttn4tz256-HTZtOB3fsC7gphkGZsKoVc",
+            .url = "git+https://github.com/davidtai/turbonax.git#68f72a0a5bd828171d60324bfdc8d9a000e7c690",
+            .hash = "turbonax-0.1.0-1X9VxIy5pAHLqnx4Pqsr5v-o6pF4Jty1DwRuCfZVUgCo",
         },
     },
 }

@@ -505,13 +505,24 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         const n_oq = try warmModelFixedFcPipelines(ctx.dev, &pcache, oq_cfg, &w, null);
         const t1 = gpu_step.monotonicNowNs();
         const rt1 = runtimeCompileCount(ctx.dev);
-        // Verify every active unified oQ4e graph across MoE (6), GDN (2), QSA (9), and HC (L1+L2 .q8g64 M=1..8)
-        // is ALREADY cached with zero additional PSO creations.
+        // Verify every active unified oQ4e graph across MoE (8, incl. _m4 GateUp PSOs), GDN (2), QSA (9),
+        // and HC (L1+L2 .q8g64 M=1..8) is ALREADY cached with zero additional PSO creations.
         const count_after_oq = pcache.count();
+        const expected_oq_moe: u32 = comptime blk: {
+            var n: u32 = 0;
+            for (turbonax_nax_int8.MOE_UNIFIED_PREWARM_LIST) |entry| {
+                if (entry.pack == .oq4e and entry.m_rows <= forward_dataflow.MoeServingPolicy.maxUnifiedM(.oq4e)) n += 1;
+            }
+            break :blk n;
+        };
+        try testing.expectEqual(@as(u32, 2 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.oq4e) + 6), expected_oq_moe);
         var moe_spec_oq = moe_spec;
         moe_spec_oq.max_m = forward_dataflow.MoeServingPolicy.maxUnifiedM(.oq4e);
         const oq_moe_warmed = try turbonax_nax_int8.prewarmMoeUnifiedPack(ctx.dev, &pcache, .oq4e, moe_spec_oq);
-        try testing.expectEqual(@as(u32, 2 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.oq4e) + 4), oq_moe_warmed);
+        try testing.expectEqual(expected_oq_moe, oq_moe_warmed);
+        // Explicitly confirm both `_m4` GateUp PSOs (M=4..16) are already cached with zero new entries.
+        _ = try pcache.getOrCompileBundle(ctx.dev, turbonax_nax_bf16.moe_decode.bundle_gu_q8g128_g_q8g64_m4);
+        _ = try pcache.getOrCompileBundle(ctx.dev, turbonax_nax_bf16.moe_decode.bundle_gu_q8g128_g_bf16_m4);
         _ = try turbonax_gdn.prewarmNormGateUnifiedBf16Fc(ctx.dev, &pcache, .{ .hv = 32, .head_dim = 128, .z_off = 0, .z_stride = 4096, .eps_bits = eps_bits });
         _ = try turbonax_gdn.prewarmNormGateUnifiedBf16Fc(ctx.dev, &pcache, .{ .hv = 32, .head_dim = 128, .z_off = 8192, .z_stride = 12288, .eps_bits = eps_bits });
         _ = try turbonax_qsa.prewarmPoolKPrepWithTail(ctx.dev, &pcache, 4, @min(@as(u32, 128), oq_cfg.rotaryDims()));
@@ -536,14 +547,18 @@ test "metal_executor: warmModelFixedFcPipelines prewarms exact route counts with
         }
         _ = try turbonax_qsa.prewarmPrefillNaxI8PairedFc(ctx.dev, &pcache, .{});
         try testing.expectEqual(count_after_oq, pcache.count());
-        // Derive expected oQ4e prewarm count from serving policy helpers:
-        // non-HC-L2 base = 39 (2 q4_moe + 3 q8_single + 2 q8_group4_m1 + 1 qsa_decode_parts + 1 qsa_prefill_nax_i8_paired
-        // + 1 qsa_prep_idx_q + 4 qsa_select_packed + 2 gdn_norm_gate_u_bf16 + 7 other qsa_unified + 16 hc_l1_unified),
-        // HC L2 .q8g64 = 6 (NO in {32,64,128} x 2 inj on Batch 15) or 2 (unspecialized x 2 inj after turbonax#243),
-        // MoE Form 1 = 2 * maxUnifiedM(.oq4e) + 4 (=6), QSA gate epi = gateEpiloguePrewarmSpecs(false).len (=2).
-        const hc_l2_q8_count: usize = if (@hasDecl(turbonax_hc.unified_graphs, "FC_SLOT_NO")) 6 else 2;
-        const expected_oq: usize = 39 + hc_l2_q8_count +
-            @as(usize, 2 * forward_dataflow.MoeServingPolicy.maxUnifiedM(.oq4e) + 4) +
+        // Derive expected oQ4e prewarm count from single-owner lists and serving policy helpers:
+        // non-q8_single non-HC-L2 base = 36 (2 q4_moe + 2 q8_group4_m1 + 1 qsa_decode_parts
+        // + 1 qsa_prefill_nax_i8_paired + 1 qsa_prep_idx_q + 4 qsa_select_packed
+        // + 2 gdn_norm_gate_u_bf16 + 7 other qsa_unified + 16 hc_l1_unified),
+        // q8_single = Q8G64_KERNEL_ROWS.len (=7 for {1, 2, 4, 5, 6, 7, 8}),
+        // HC L2 .q8g64 = 2 (unspecialized x 2 inj after turbonax#243),
+        // MoE Form 1 = expected_oq_moe (=8, incl. both _m4 GateUp PSOs),
+        // QSA gate epi = gateEpiloguePrewarmSpecs(false).len (=2).
+        const q8_single_count: usize = turbonax_nax_bf16.row_exact_qmv.Q8G64_KERNEL_ROWS.len;
+        const hc_l2_q8_count: usize = 2;
+        const expected_oq: usize = 36 + q8_single_count + hc_l2_q8_count +
+            @as(usize, expected_oq_moe) +
             forward_dataflow.QsaServingPolicy.gateEpiloguePrewarmSpecs(false).len;
         try testing.expectEqual(expected_oq, n_oq);
         if (served_aot.enabled) try testing.expectEqual(rt0, rt1);
@@ -1276,7 +1291,8 @@ test "metal_executor: fail-closed require_fc refuses unprewarmed dispatch and ma
             enc.end();
         }
         const n_warmed = try warmModelFixedFcPipelines(ctx.dev, &fc_cache, cfg, &w, null);
-        try testing.expectEqual(@as(usize, 5), n_warmed); // single r1/r2/r4 + Group4 M=1 + QsaPoolKPrepWithTail
+        // single Q8G64_KERNEL_ROWS + Group4 M=1 + QsaPoolKPrepWithTail
+        try testing.expectEqual(turbonax_nax_bf16.row_exact_qmv.Q8G64_KERNEL_ROWS.len + 2, n_warmed);
         const count_after_warm = fc_cache.count();
 
         {
@@ -2938,4 +2954,181 @@ test "qwen4 #208: MTP commit encodeQsaAppendRawKeys tracks late FC specializatio
         _ = try cb.commitAndWait();
     }
     try testing.expectEqual(late_fc1, fc_dispatch.lateFcSpecializations());
+}
+
+test "metal_executor: warmModelFixedFcPipelines covers Q8G64_KERNEL_ROWS (M=1,2,4,5,6,7,8 and 3,9..16) with rt_jit == 0, prewarm_late_fc == 0, and 0-ULP parity" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var ctx = try qs.Context.init(alloc);
+    defer ctx.deinit();
+    try registerServedMetallib(ctx.dev);
+
+    var arena = try ctx.createArena(64 * 1024 * 1024);
+    defer arena.deinit();
+
+    var seed: u64 = 0x248_0864_5678;
+    const fill = struct {
+        fn u(s: *u64) u32 {
+            s.* = s.* *% 6364136223846793005 +% 1442695040888963407;
+            return @truncate(s.* >> 32);
+        }
+        fn bf(s: *u64) u16 {
+            const v: f32 = (@as(f32, @floatFromInt(u(s) & 0xFFFF)) / 32768.0 - 1.0) * 0.25;
+            return qs.f32ToBf16(v);
+        }
+        fn bfSlice(s: *u64, t: qs.Tensor) void {
+            for (t.hostSlice(u16).?) |*v| v.* = bf(s);
+        }
+        fn u32Slice(s: *u64, t: qs.Tensor) void {
+            for (t.hostSlice(u32).?) |*v| v.* = u(s);
+        }
+    };
+    const dummyTensor = struct {
+        fn make(shape: []const i32, dt: qs.DType) qs.Tensor {
+            return qs.Tensor.initContiguous(null, 0, null, shape, dt) catch unreachable;
+        }
+    }.make;
+
+    const k_q8: i32 = 1024;
+    const n_q8: i32 = 512;
+    const wq = try arena.allocTensor(&.{ n_q8, @divExact(k_q8, 4) }, .uint32);
+    const sc = try arena.allocTensor(&.{ n_q8, @divExact(k_q8, 64) }, .bfloat16);
+    const bi = try arena.allocTensor(&.{ n_q8, @divExact(k_q8, 64) }, .bfloat16);
+    fill.u32Slice(&seed, wq);
+    fill.bfSlice(&seed, sc);
+    fill.bfSlice(&seed, bi);
+    const q8_lin: model_weights.LinearTensor = .{ .affine = .{
+        .w_q = wq,
+        .scales = sc,
+        .biases = bi,
+        .bits = 8,
+        .group_size = 64,
+    } };
+    const bf_lin: model_weights.LinearTensor = .{ .bf16 = dummyTensor(&.{ 4, 4 }, .bfloat16) };
+    const oq_hc: model_weights.HcTensorBlock = .{ .hc_norm = dummyTensor(&.{2048}, .bfloat16), .down = bf_lin, .up = bf_lin };
+
+    var cfg: config.Config = .{};
+    cfg.hidden_size = 2048;
+    cfg.rms_norm_eps = 1e-6;
+    var layers = [_]model_weights.LayerTensors{.{
+        .hc_attn = oq_hc,
+        .hc_mlp = oq_hc,
+        .attn = .{ .full = .{
+            .q_proj = q8_lin,
+            .k_proj = q8_lin,
+            .v_proj = q8_lin,
+            .o_proj = q8_lin,
+            .idx_qk = q8_lin,
+            .q_norm = dummyTensor(&.{256}, .bfloat16),
+            .k_norm = dummyTensor(&.{256}, .bfloat16),
+            .idx_q_norm = dummyTensor(&.{128}, .bfloat16),
+            .idx_k_norm = dummyTensor(&.{128}, .bfloat16),
+        } },
+        .moe = .{
+            .router = bf_lin,
+            .experts = .{ .bf16 = .{ .gu_w = dummyTensor(&.{ 1, 2, 2 }, .bfloat16), .dn_w = dummyTensor(&.{ 1, 2, 2 }, .bfloat16) } },
+            .shared_gate = bf_lin,
+            .shared_up = bf_lin,
+            .shared_down = bf_lin,
+            .shared_expert_gate = bf_lin,
+        },
+        .ple = null,
+    }};
+    var w: model_weights.LoadedQwen4Weights = undefined;
+    w.final_mixer = oq_hc;
+    w.layers = &layers;
+    w.mtp = null;
+    w.lm_head = bf_lin;
+    w.lm_head_q2 = null;
+
+    var fc_cache = qs.PipelineCache.init(alloc);
+    defer fc_cache.deinit();
+
+    // 1. Before load-time prewarm: every kernel row width in Q8G64_KERNEL_ROWS (incl. M=5..8)
+    //    must fail closed with PipelineNotPrepared.
+    {
+        var cb = try ctx.beginCommandBuffer(false);
+        defer cb.release();
+        var enc = try cb.beginComputeConcurrent();
+        for (turbonax_nax_bf16.row_exact_qmv.Q8G64_KERNEL_ROWS) |m_rows| {
+            const mi: i32 = @intCast(m_rows);
+            const x = try arena.allocTensor(&.{ mi, k_q8 }, .bfloat16);
+            const y = try arena.allocTensor(&.{ mi, n_q8 }, .bfloat16);
+            try testing.expectError(error.PipelineNotPrepared, turbonax_nax_bf16.row_exact_qmv.encodeQ8G64Fc(ctx.dev, &fc_cache, &enc, .{
+                .x_in = x,
+                .w_q = wq,
+                .scales = sc,
+                .biases = bi,
+                .y_out = y,
+            }));
+        }
+        enc.end();
+    }
+
+    // 2. Load-time prewarm must populate every Q8G64_KERNEL_ROWS specialization in one pass.
+    const rt_warm0 = runtimeCompileCount(ctx.dev);
+    const n_warmed = try warmModelFixedFcPipelines(ctx.dev, &fc_cache, cfg, &w, null);
+    const rt_warm1 = runtimeCompileCount(ctx.dev);
+    try testing.expectEqual(turbonax_nax_bf16.row_exact_qmv.Q8G64_KERNEL_ROWS.len + 2, n_warmed);
+    if (served_aot.enabled) try testing.expectEqual(rt_warm0, rt_warm1);
+
+    // 3. Served `fc_dispatch.encodeQ8G64` across M=1,2,4,5,6,7,8 (and padded/2-pass 3,9,10,12,16)
+    //    must hit 0 late FC specializations, 0 new cache entries, rt_jit == 0, and 0-ULP parity
+    //    against runtime `encodeQ8G64`.
+    const count_after_warm = fc_cache.count();
+    const late0 = fc_dispatch.lateFcSpecializations();
+    const rt0 = runtimeCompileCount(ctx.dev);
+    for ([_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16 }) |m_rows| {
+        const mi: i32 = @intCast(m_rows);
+        const x = try arena.allocTensor(&.{ mi, k_q8 }, .bfloat16);
+        const y_rt = try arena.allocTensor(&.{ mi, n_q8 }, .bfloat16);
+        const y_fc = try arena.allocTensor(&.{ mi, n_q8 }, .bfloat16);
+        fill.bfSlice(&seed, x);
+        @memset(y_rt.hostSlice(u16).?, 0x7fc0);
+        @memset(y_fc.hostSlice(u16).?, 0x7fc0);
+
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            _ = try turbonax_nax_bf16.row_exact_qmv.encodeQ8G64(ctx.dev, &ctx.pipelines, &enc, .{
+                .x_in = x,
+                .w_q = wq,
+                .scales = sc,
+                .biases = bi,
+                .y_out = y_rt,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        {
+            var cb = try ctx.beginCommandBuffer(false);
+            defer cb.release();
+            var enc = try cb.beginComputeConcurrent();
+            _ = try fc_dispatch.encodeQ8G64(ctx.dev, fc_dispatch.FcCache.prewarmed(&fc_cache), &enc, .{
+                .x_in = x,
+                .w_q = wq,
+                .scales = sc,
+                .biases = bi,
+                .y_out = y_fc,
+            });
+            enc.end();
+            _ = try cb.commitAndWait();
+        }
+        try testing.expectEqualSlices(u16, y_rt.hostSlice(u16).?, y_fc.hostSlice(u16).?);
+    }
+    const late1 = fc_dispatch.lateFcSpecializations();
+    const rt1 = runtimeCompileCount(ctx.dev);
+    try testing.expectEqual(late0, late1);
+    try testing.expectEqual(count_after_warm, fc_cache.count());
+    if (served_aot.enabled) try testing.expectEqual(rt0, rt1);
+    std.debug.print("[qwen4-248-q8g64] M=1..16 (Q8G64_KERNEL_ROWS len={d}): prewarm_late_fc={d} cache_delta={d} rt_jit={d} parity_0ulp=true\n", .{
+        turbonax_nax_bf16.row_exact_qmv.Q8G64_KERNEL_ROWS.len,
+        late1 - late0,
+        fc_cache.count() - count_after_warm,
+        rt1 -| rt0,
+    });
 }
