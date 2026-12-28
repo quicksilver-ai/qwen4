@@ -7601,7 +7601,7 @@ test "qwen4 DFlash2 Step 1 zero-MLX GPU E2E: encodeAppendContext (incl. wrap) + 
     fillBf16(qk_norm.hostSlice(u16).?, 0xDF11, 1.0);
     const conv_base = try w_arena.allocTensor(&.{ 2, 2, h }, .bfloat16);
     fillBf16(conv_base.hostSlice(u16).?, 0xDF12, 0.15);
-    const conv_proj = try w_arena.allocTensor(&.{ 64, h }, .bfloat16);
+    const conv_proj = try w_arena.allocTensor(&.{ 512, h }, .bfloat16); // 2 * conv_kernel_size * (h / conv_group_size), as the loader demands
     fillBf16(conv_proj.hostSlice(u16).?, 0xDF13, 0.05);
 
     var q4_layers = [_]qwen4.drafter_dflash2.DFlash2LayerWeights{.{
@@ -9111,7 +9111,7 @@ test "qwen4 DFlash2 candidate_selector + expandBestFirstTree GPU E2E (2x bit-exa
     fillBf16(qk_norm.hostSlice(u16).?, 0x5E11, 1.0);
     const conv_base = try w_arena.allocTensor(&.{ 2, 2, h }, .bfloat16);
     fillBf16(conv_base.hostSlice(u16).?, 0x5E12, 0.15);
-    const conv_proj = try w_arena.allocTensor(&.{ 64, h }, .bfloat16);
+    const conv_proj = try w_arena.allocTensor(&.{ 512, h }, .bfloat16); // 2 * conv_kernel_size * (h / conv_group_size), as the loader demands
     fillBf16(conv_proj.hostSlice(u16).?, 0x5E13, 0.05);
 
     const sel_hp = try w_arena.allocTensor(&.{ rank, h }, .bfloat16);
@@ -9367,7 +9367,7 @@ test "qwen4 DFlash2 Q4-G64 M=2..16 qs_ops.ops.q4G64Gemm(.mlx) vs q4_row_inv (dfl
     var v_rings: [NUM_LAYERS]qs.Tensor = undefined;
     const conv_base = try w_arena.allocTensor(&.{ 2, 2, H }, .bfloat16);
     fillBf16(conv_base.hostSlice(u16).?, 0xC001, 0.05);
-    const conv_proj_w = try w_arena.allocTensor(&.{ 64, H }, .bfloat16);
+    const conv_proj_w = try w_arena.allocTensor(&.{ 512, H }, .bfloat16); // 2 * conv_kernel_size * (H / conv_group_size), as the loader demands
     fillBf16(conv_proj_w.hostSlice(u16).?, 0xC002, 0.02);
     const ln_w = try w_arena.allocTensor(&.{H}, .bfloat16);
     for (ln_w.hostSlice(u16).?) |*v| v.* = qs.f32ToBf16(1.0);

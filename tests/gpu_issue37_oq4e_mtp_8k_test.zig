@@ -1836,19 +1836,30 @@ test "edges: oQ4e commits of partly accepted drafts over every kernel limit, in 
             var wrong: usize = 0;
             var commits: usize = 0;
             var partial: usize = 0;
+            var fused: usize = 0;
+            var fused_checks: usize = 0;
             for ([_]u32{ 9, 760, 790, 985, 1010, 1990, 2020, 4060, 4085 }) |start| {
                 var toks: [ROUNDS * 8]u32 = undefined;
                 var hashes: [ROUNDS * 8]u64 = undefined;
+                var best: [ROUNDS * 8]?u32 = @splat(null);
                 var len: usize = 0;
                 {
                     const slot = try prefillSlot(vt, h, prompt[0..start]);
                     defer vt.free_slot.?(h, slot, 0, 0);
                     const sl: u32 = @intCast(slot);
+                    // The root and the drafts that the last commit made in the same command.
+                    var next: [5]u32 = undefined;
+                    var next_len: u32 = 0;
+                    // True if that command also checked them; `picks` are then the best tokens after each row.
+                    var checked = false;
+                    var picks: [5]u32 = undefined;
                     for (0..ROUNDS + 1) |round| {
                         const kv: u32 = @intCast(start + len);
-                        const most: u32 = @min(qwen4.vtable.maxDraftAt(h, kv), 7);
+                        const most: u32 = if (next_len > 0) next_len else @min(qwen4.vtable.maxDraftAt(h, kv), 7);
                         var step: [8]u32 = undefined;
                         for (&step) |*t| t.* = r.uintLessThan(u32, VOCAB);
+                        if (next_len > 0) @memcpy(step[0 .. next_len + 1], next[0 .. next_len + 1]);
+                        next_len = 0;
                         if (most == 0) {
                             if (round == ROUNDS) break;
                             var row: ?[]const f32 = null;
@@ -1858,17 +1869,37 @@ test "edges: oQ4e commits of partly accepted drafts over every kernel limit, in 
                             len += 1;
                             continue;
                         }
-                        const drafts = 1 + r.uintLessThan(u32, most);
+                        const drafts = if (checked) most else 1 + r.uintLessThan(u32, most);
                         var rows: [8]?[]const f32 = @splat(null);
-                        try std.testing.expect(qwen4.vtable.verifyLinearSlice(h, sl, step[0], qwen4.vtable.Span(u32).of(step[1 .. drafts + 1]), &rows).isOk());
+                        if (!checked) try std.testing.expect(qwen4.vtable.verifyLinearSlice(h, sl, step[0], qwen4.vtable.Span(u32).of(step[1 .. drafts + 1]), &rows).isOk());
                         if (round == ROUNDS) break; // the last round gets no commit, like a cancelled request
                         const accepted = r.uintAtMost(u32, drafts);
                         for (0..accepted + 1) |i| {
                             toks[len + i] = step[i];
-                            hashes[len + i] = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(rows[i].?[0..VOCAB]));
+                            if (checked) {
+                                best[len + i] = picks[i];
+                            } else hashes[len + i] = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(rows[i].?[0..VOCAB]));
                         }
                         len += accepted + 1;
-                        try std.testing.expect(qwen4.vtable.commitSpeculative(h, sl, accepted, step[0 .. accepted + 1]).isOk());
+                        checked = false;
+                        const path = [_]u32{ 0, 1, 2, 3, 4, 5, 6, 7 };
+                        const cap: u32 = @min(qwen4.vtable.maxDraftAt(h, @intCast(start + len)), 4);
+                        switch (round % 8) {
+                            0, 1 => try std.testing.expect(qwen4.vtable.commitSpeculative(h, sl, accepted, step[0 .. accepted + 1]).isOk()),
+                            // One command commits and drafts the next chain.
+                            2, 3 => {
+                                next[0] = r.uintLessThan(u32, VOCAB);
+                                try std.testing.expect(qwen4.vtable.commitAndDraftNextMtp(h, sl, accepted, step[0 .. accepted + 1], path[0 .. accepted + 1], next[0], cap, next[1..][0..cap], &next_len).isOk());
+                                fused += @intFromBool(next_len > 0);
+                            },
+                            // One command commits, drafts the next chain and checks it. It returns the best tokens, not the logits.
+                            else => {
+                                next[0] = r.uintLessThan(u32, VOCAB);
+                                try std.testing.expect(qwen4.vtable.commitAndDraftVerifyNextMtp(h, sl, accepted, step[0 .. accepted + 1], path[0 .. accepted + 1], next[0], cap, next[1..][0..cap], &picks, &next_len).isOk());
+                                checked = next_len > 0;
+                                fused_checks += @intFromBool(checked);
+                            },
+                        }
                         commits += 1;
                         partial += @intFromBool(accepted < drafts);
                     }
@@ -1876,16 +1907,19 @@ test "edges: oQ4e commits of partly accepted drafts over every kernel limit, in 
                 // Plain decode of the same tokens, in the slot that was just used.
                 const slot = try prefillSlot(vt, h, prompt[0..start]);
                 defer vt.free_slot.?(h, slot, 0, 0);
-                for (toks[0..len], hashes[0..len], 0..) |t, want, i| {
+                for (toks[0..len], hashes[0..len], best[0..len], 0..) |t, want, pick, i| {
                     var row: ?[]const f32 = null;
                     try std.testing.expect(qwen4.vtable.decodeStepSlice(h, @intCast(slot), t, &row).isOk());
-                    if (std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(row.?[0..VOCAB])) == want) continue;
+                    const logits = row.?[0..VOCAB];
+                    if (pick) |p| {
+                        if (logits[p] == std.mem.max(f32, logits)) continue;
+                    } else if (std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(logits)) == want) continue;
                     wrong += 1;
                     std.debug.print("[edges] oq4e, start {d}: the logits at {d} tokens differ from plain decode\n", .{ start, start + i });
                 }
             }
-            std.debug.print("[edges] oq4e: {d} commits, {d} partly accepted, {d} wrong rows\n", .{ commits, partial, wrong });
-            try std.testing.expect(partial > 0);
+            std.debug.print("[edges] oq4e: {d} commits, {d} partly accepted, {d} with the next draft in the same command, {d} with the next draft and its check, {d} wrong rows\n", .{ commits, partial, fused, fused_checks, wrong });
+            try std.testing.expect(partial > 0 and fused > 0 and fused_checks > 0);
             try std.testing.expectEqual(@as(usize, 0), wrong);
         }
     }.body);
