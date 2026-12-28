@@ -4545,7 +4545,7 @@ pub const MetalExecutor = struct {
         return configuredMtpDepthForRoute(.hint8);
     }
 
-    pub const OQ4E_MAX_DRAFTS: u32 = 4;
+    pub const OQ4E_MAX_DRAFTS: u32 = 6;
 
     pub fn configuredMtpDepthForRoute(active_route: route.ActiveRoute) u32 {
         if (std.c.getenv("MLX_SERVE_QWEN4_MTP_DEPTH")) |raw| {

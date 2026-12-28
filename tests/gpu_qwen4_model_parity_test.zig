@@ -10436,7 +10436,7 @@ test "qwen4 oQ4e real-layout live GPU E2E (first 4 layers of the pack's tensor t
         defer vt.close.?(handle);
         try std.testing.expect(ov.isOk());
         try std.testing.expectEqual(@as(u32, 0), info.max_draft_tokens);
-        try std.testing.expectEqual(@as(u32, 4), qwen4.vtable.internalMaxDraftTokens(handle));
+        try std.testing.expectEqual(qwen4.metal_executor.MetalExecutor.OQ4E_MAX_DRAFTS, qwen4.vtable.internalMaxDraftTokens(handle));
         try std.testing.expect(std.mem.indexOf(u8, info.startupSlice(), "drafter=mtp (dflash2: ") != null);
 
         const li = 2;
