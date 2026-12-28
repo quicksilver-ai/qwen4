@@ -751,6 +751,10 @@ pub const GdnDecayBetaSpec = struct {
     b_stride: u32 = 0,
     /// Optional column offset into `b_in` per row (e.g. `hv` when reading joined `[m, 2*hv]` `gdn_ab`).
     b_off: u32 = 0,
+    /// Opt-in overflow-safe exact F32 gate `g = -(exp(a_log) * softplus_f32_exact(a + dt_bias))`
+    /// matching oQ4e `GdnOq4eDecodeStepCore` (`M=1..16`) and `GdnWyPrepV6Core(GateF32=true)` (`M>=64`).
+    /// Defaults to `false` so HINT8/HINT4L callers keep 0-byte AIR parity.
+    gate_f32: bool = false,
 };
 
 pub fn encodeGdnDecayBeta(
@@ -767,7 +771,8 @@ pub fn encodeGdnDecayBeta(
         .g_out = spec.g_out.facts(),
         .beta_out = spec.beta_out.facts(),
     });
-    const val = try op_contract.validate(&contracts.GDN_DECAY_BETA_CONTRACT, .default, &facts, .{
+    const route: contracts.GdnDecayBetaRoute = if (spec.gate_f32) .f32_gate else .default;
+    const val = try op_contract.validate(&contracts.GDN_DECAY_BETA_CONTRACT, route, &facts, .{
         .m_rows = spec.m_rows,
         .hv = spec.hv,
         .a_stride = spec.a_stride,
@@ -775,11 +780,26 @@ pub fn encodeGdnDecayBeta(
         .b_off = spec.b_off,
     });
     const root = graphs.graph_qwen4_gdn_decay_beta_bf16.single;
-    const pso = try cache.getOrCompileBundle(dev, .{
+    const root_f32 = graphs.graph_qwen4_gdn_decay_beta_f32_gate_bf16.single;
+    comptime {
+        std.debug.assert(bufSlot(root, "a_in") == bufSlot(root_f32, "a_in"));
+        std.debug.assert(bufSlot(root, "a_log") == bufSlot(root_f32, "a_log"));
+        std.debug.assert(bufSlot(root, "dt_bias") == bufSlot(root_f32, "dt_bias"));
+        std.debug.assert(bufSlot(root, "b_in") == bufSlot(root_f32, "b_in"));
+        std.debug.assert(bufSlot(root, "g_out") == bufSlot(root_f32, "g_out"));
+        std.debug.assert(bufSlot(root, "beta_out") == bufSlot(root_f32, "beta_out"));
+        std.debug.assert(paramsSlot(root) == paramsSlot(root_f32));
+    }
+    const bundle: qs.KernelBundle = if (spec.gate_f32) .{
+        .fn_name_z = fusion_gen.qwen4_gdn_decay_beta_f32_gate_bf16_metal_fn,
+        .msl_source = fusion_gen.qwen4_gdn_decay_beta_f32_gate_bf16_metal_msl,
+        .math_mode = fusion_gen.qwen4_gdn_decay_beta_f32_gate_bf16_metal_math_mode,
+    } else .{
         .fn_name_z = fusion_gen.qwen4_gdn_decay_beta_bf16_metal_fn,
         .msl_source = fusion_gen.qwen4_gdn_decay_beta_bf16_metal_msl,
         .math_mode = fusion_gen.qwen4_gdn_decay_beta_bf16_metal_math_mode,
-    });
+    };
+    const pso = try cache.getOrCompileBundle(dev, bundle);
     if (pso.max_tg_threads < 256) return error.OccupancyFloorViolated;
     const p: GdnDecayBetaParams = .{
         .m_rows = spec.m_rows,
@@ -799,7 +819,7 @@ pub fn encodeGdnDecayBeta(
     try enc.setTensor(spec.g_out, comptime bufSlot(root, "g_out"));
     try enc.setTensor(spec.beta_out, comptime bufSlot(root, "beta_out"));
     try enc.setValue(GdnDecayBetaParams, &p, comptime paramsSlot(root));
-    try dispatchWithHook(enc, ticket, root.map.id, grid, tg);
+    try dispatchWithHook(enc, ticket, if (spec.gate_f32) root_f32.map.id else root.map.id, grid, tg);
     return .{ .grid = grid, .tg = tg, .max_tg_threads = pso.max_tg_threads };
 }
 

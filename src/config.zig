@@ -662,7 +662,13 @@ pub fn parseConfigJson(allocator: Allocator, raw: []const u8) ParseError!Config 
     if (getU32(text_obj, "num_experts_per_tok") orelse getU32(root, "num_experts_per_tok")) |v| cfg.num_experts_per_tok = v;
     if (getU32(text_obj, "moe_intermediate_size") orelse getU32(root, "moe_intermediate_size")) |v| cfg.moe_intermediate_size = v;
     if (getU32(text_obj, "shared_expert_intermediate_size") orelse getU32(root, "shared_expert_intermediate_size")) |v| cfg.shared_expert_intermediate_size = v;
-    if (getU32(text_obj, "num_nextn_predict_layers") orelse getU32(root, "num_nextn_predict_layers")) |v| cfg.num_nextn_predict_layers = v;
+    // The published packs use the second name.
+    for ([_][]const u8{ "num_nextn_predict_layers", "mtp_num_hidden_layers" }) |key| {
+        if (getU32(text_obj, key) orelse getU32(root, key)) |v| {
+            cfg.num_nextn_predict_layers = v;
+            break;
+        }
+    }
 
     // Explicit norm convention marker if present (`qwen4_norm_convention` or `norm_convention`).
     if (text_obj.get("qwen4_norm_convention") orelse root.get("qwen4_norm_convention") orelse text_obj.get("norm_convention") orelse root.get("norm_convention")) |nv| {
